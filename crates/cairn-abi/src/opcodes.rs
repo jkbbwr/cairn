@@ -1,0 +1,157 @@
+//! Opcodes, capability identifiers, trust tiers, flags, and error codes.
+
+/// Index into a Domain's 2-level L1->L2 capability table (CSpace).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct CapId(pub u32);
+
+impl CapId {
+    pub const INVALID: Self = Self(u32::MAX);
+    pub const SELF_DOMAIN: Self = Self(0);
+    pub const SELF_CSPACE: Self = Self(1);
+    pub const SELF_QUOTA: Self = Self(2);
+    pub const SELF_SYSTEM_RING: Self = Self(3);
+
+    #[inline]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+/// Immutable minimum trust tier assigned to a Domain at spawn time.
+/// Lower numeric value == higher privilege. One-way narrowing only.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TrustTier {
+    Kernel = 0,
+    System = 1,
+    User = 2,
+    Untrusted = 3,
+}
+
+impl TrustTier {
+    /// Static O(1) DAG trust-inversion check for `park_wait`:
+    /// A higher-trust domain may NEVER block waiting on a lower-trust domain.
+    /// Equal-tier peer dependencies are allowed here and verified by the off-path cycle watchdog.
+    #[inline]
+    pub const fn can_park_wait_on(self, target: TrustTier) -> bool {
+        (self as u8) >= (target as u8)
+    }
+
+    /// True if `child` is a legal (same or narrowed) trust tier derived from `self`.
+    #[inline]
+    pub const fn can_spawn(self, child: TrustTier) -> bool {
+        (child as u8) >= (self as u8)
+    }
+}
+
+/// Capability rights bitmask (attenuated monotonically along CDT derivations).
+pub mod cap_rights {
+    pub const READ: u32 = 1 << 0;
+    pub const WRITE: u32 = 1 << 1;
+    pub const EXEC: u32 = 1 << 2;
+    pub const MAP: u32 = 1 << 3;
+    pub const GRANT: u32 = 1 << 4;
+    pub const REVOKE: u32 = 1 << 5;
+    pub const SIGNAL: u32 = 1 << 6;
+    pub const WAIT: u32 = 1 << 7;
+    pub const DMA: u32 = 1 << 8;
+    pub const INSPECT: u32 = 1 << 9;
+    pub const TAP: u32 = 1 << 10;
+    pub const SQPOLL: u32 = 1 << 11;
+    pub const ALL: u32 = (1 << 12) - 1;
+}
+
+/// System SQ opcodes (fixed 16-bit namespace).
+pub mod opcode {
+    pub const OP_NOP: u16 = 0x0000;
+
+    // Memory & BufferSlab operations
+    pub const OP_MEM_ALLOC: u16 = 0x0010;
+    pub const OP_MEM_MAP: u16 = 0x0011;
+    pub const OP_MEM_UNMAP: u16 = 0x0012;
+    pub const OP_SLAB_CREATE: u16 = 0x0013;
+    pub const OP_SLAB_MAP: u16 = 0x0014;
+    pub const OP_SLAB_UNMAP: u16 = 0x0015;
+
+    // Capability, CSpace & Transfer operations
+    pub const OP_CAP_MINT: u16 = 0x0020;
+    pub const OP_CAP_REVOKE: u16 = 0x0021;
+    pub const OP_CAP_CLOSE: u16 = 0x0022;
+    pub const OP_CAP_SEND: u16 = 0x0023;
+    pub const OP_CAP_RECV: u16 = 0x0024;
+    pub const OP_CAP_CANCEL_GRANT: u16 = 0x0025;
+    pub const OP_QUOTA_SPLIT: u16 = 0x0026;
+
+    // Rings, Doorbells & Multishot Watches
+    pub const OP_RING_CREATE: u16 = 0x0030;
+    pub const OP_DOORBELL_RING: u16 = 0x0031;
+    pub const OP_WATCH_ADD: u16 = 0x0032;
+    pub const OP_WATCH_DEL: u16 = 0x0033;
+    pub const OP_TIMER_ARM: u16 = 0x0034;
+
+    // Domain & VCore lifecycle
+    pub const OP_DOMAIN_CREATE: u16 = 0x0040;
+    pub const OP_VCORE_CREATE: u16 = 0x0041;
+    pub const OP_VCORE_START: u16 = 0x0042;
+    pub const OP_VCORE_STOP: u16 = 0x0043;
+
+    // Hardware, IRQ & IOMMU DMA
+    pub const OP_IOMMU_MAP: u16 = 0x0050;
+    pub const OP_IOMMU_UNMAP: u16 = 0x0051;
+    pub const OP_IRQ_ACK: u16 = 0x0052;
+    pub const OP_DMA_DRAIN_CONFIRM: u16 = 0x0053;
+
+    // Faults, Inspection & Live Interposition
+    pub const OP_FAULT_REPLY: u16 = 0x0060;
+    pub const OP_INSPECT: u16 = 0x0061;
+    pub const OP_RING_TAP_ATTACH: u16 = 0x0062;
+    pub const OP_RING_TAP_DETACH: u16 = 0x0063;
+}
+
+/// SQE flags.
+pub mod sqe_flags {
+    /// Request force-cascade teardown when revoking a `MemoryQuota` cap.
+    pub const FORCE_CASCADE: u16 = 1 << 0;
+    /// Arm a multishot watch (continues emitting CQEs until unwatched or revoked).
+    pub const MULTISHOT: u16 = 1 << 1;
+    /// Attach an `OP_RING_TAP` in explicit `RESYNC_COUNTERS` mode rather than strict 1:1 mode.
+    pub const TAP_RESYNC_MODE: u16 = 1 << 2;
+}
+
+/// CQE flags (invariant at byte offset 16 of `Cqe`).
+pub mod cqe_flags {
+    /// Payload encodes a `BufferSlab` reference in `aux32`/`aux64`.
+    pub const SLAB: u32 = 1 << 0;
+    /// Multishot watch remains armed; more CQEs may follow.
+    pub const MORE: u32 = 1 << 1;
+    /// CQE is an `OP_FAULT` pager notification (`result = fault_addr`, `aux64 = fault_pc`).
+    pub const FAULT: u32 = 1 << 2;
+    /// CQE is a coalesced `ActiveBitmap` or watch notification.
+    pub const WATCH: u32 = 1 << 3;
+    /// CQE notifies a driver that a DMA-mapped memory region is being revoked (graceful drain).
+    pub const REVOKED: u32 = 1 << 4;
+    /// Fault access modifiers (valid when `FAULT` is set).
+    pub const FAULT_READ: u32 = 1 << 8;
+    pub const FAULT_WRITE: u32 = 1 << 9;
+    pub const FAULT_EXEC: u32 = 1 << 10;
+}
+
+/// Negative error codes returned in `Cqe.result` or `ring_enter`.
+pub mod errno {
+    pub const OK: i64 = 0;
+    pub const ERR_INVAL: i64 = -1;
+    pub const ERR_PERM: i64 = -2;
+    pub const ERR_BADCAP: i64 = -3;
+    pub const ERR_REVOKED: i64 = -4;
+    pub const ERR_NOMEM: i64 = -5;
+    pub const ERR_QUOTA: i64 = -6;
+    pub const ERR_AGAIN: i64 = -7;
+    pub const ERR_BUSY: i64 = -8;
+    pub const ERR_DEADLOCK: i64 = -9;
+    pub const ERR_GRANT_EXPIRED: i64 = -10;
+    pub const ERR_DUP_SLOT: i64 = -11;
+    pub const ERR_TIMEOUT: i64 = -12;
+    pub const ERR_OVERFLOW: i64 = -13;
+    pub const ERR_NOSYS: i64 = -14;
+}

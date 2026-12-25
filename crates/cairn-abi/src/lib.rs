@@ -1,0 +1,27 @@
+#![no_std]
+
+#[cfg(test)]
+extern crate std;
+
+pub mod bitmap;
+pub mod opcodes;
+pub mod ring;
+
+pub use bitmap::ActiveBitmap;
+pub use opcodes::*;
+pub use ring::{ConsumerControl, Cqe, ProducerControl, RingConsumer, RingFull, RingProducer, Sqe};
+
+/// Fixed hardware page size used for asymmetric control pages, ActiveBitmap, and BufferSlabs.
+pub const PAGE_SIZE: usize = 4096;
+
+/// Single-trap `ring_enter` flags.
+pub mod enter_flags {
+    /// Drain/kick the System SQ on entry.
+    pub const SUBMIT: u64 = 1 << 0;
+    /// Park the calling VCore until `min_complete` CQEs are available or `deadline_ns` expires.
+    pub const WAIT: u64 = 1 << 1;
+    /// Declare a DAG-checked downstream wait intent (`park_wait`).
+    pub const PARK_WAIT: u64 = 1 << 2;
+    /// Voluntary yield of the remaining time slice without waiting on completions.
+    pub const YIELD: u64 = 1 << 3;
+}
