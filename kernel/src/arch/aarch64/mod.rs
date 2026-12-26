@@ -5,7 +5,9 @@ pub mod gic;
 pub mod mm;
 pub mod timer;
 pub mod uart;
+pub mod user;
 pub mod vectors;
+pub mod vspace;
 
 use core::arch::global_asm;
 

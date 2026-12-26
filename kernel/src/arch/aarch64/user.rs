@@ -1,0 +1,339 @@
+#![allow(dead_code)]
+//! AArch64 EL0 user-mode transition and `svc #0` (`ring_enter`) trap interface.
+//!
+//! # Vector Table Integration
+//! Wire the Lower-EL AArch64 slots in `vectors.rs` directly to the global entry
+//! labels exported by this module:
+//! ```text
+//!     // Lower EL using AArch64
+//!     VECTOR_ENTRY cairn_el0_sync_entry
+//!     VECTOR_ENTRY cairn_el0_irq_entry
+//!     VECTOR_ENTRY cairn_el0_fiq_entry
+//!     VECTOR_ENTRY cairn_el0_serror_entry
+//! ```
+//! Because `SP_EL1` is untouched while executing in EL0, any exception taken from
+//! EL0 lands with `SP` pointing directly to the 112-byte kernel frame established by
+//! `run_el0_once`. `cairn_el0_trap_exit` saves the full EL0 architectural state back
+//! into `UserContext`, acknowledges GICv3 IRQs on `TRAP_IRQ`, restores EL1 callee-saved
+//! registers `x19..x30`, and returns the trap reason to `run_el0_once`'s caller.
+
+use core::arch::{asm, global_asm};
+use core::mem::{offset_of, size_of};
+use core::sync::atomic::Ordering;
+
+/// Trap reason returned by `run_el0_once` for a synchronous EL0 exception (`svc`, page fault, etc.).
+pub const TRAP_SYNC: u64 = 0;
+/// Trap reason returned by `run_el0_once` when an IRQ preempted EL0 (GICv3 IRQ already handled).
+pub const TRAP_IRQ: u64 = 1;
+/// Trap reason returned by `run_el0_once` when a FIQ interrupted EL0.
+pub const TRAP_FIQ: u64 = 2;
+/// Trap reason returned by `run_el0_once` when an SError interrupted EL0.
+pub const TRAP_SERROR: u64 = 3;
+
+/// `ESR_EL1.EC` values for AArch64 EL0 synchronous traps.
+const EC_SVC_AARCH64: u64 = 0x15;
+const EC_INST_ABORT_LOWER_EL: u64 = 0x20;
+const EC_DATA_ABORT_LOWER_EL: u64 = 0x24;
+
+/// Full EL0 architectural register context saved/restored across `eret` and traps.
+#[repr(C)]
+#[derive(Clone, Debug)]
+pub struct UserContext {
+    pub x: [u64; 31],
+    pub sp_el0: u64,
+    pub elr_el1: u64,
+    pub spsr_el1: u64,
+}
+
+const _: () = {
+    assert!(offset_of!(UserContext, x) == 0);
+    assert!(offset_of!(UserContext, sp_el0) == 248);
+    assert!(offset_of!(UserContext, elr_el1) == 256);
+    assert!(offset_of!(UserContext, spsr_el1) == 264);
+    assert!(size_of::<UserContext>() == 272);
+};
+
+impl UserContext {
+    /// Creates an initial EL0t user context with DAIF unmasked (`spsr_el1 = 0x0`)
+    /// so hardware timer IRQs preempt EL0 cleanly, with `arg0` passed in `x0`.
+    pub const fn new(entry_va: u64, stack_top_va: u64, arg0: u64) -> Self {
+        let mut x = [0u64; 31];
+        x[0] = arg0;
+        Self {
+            x,
+            sp_el0: stack_top_va,
+            elr_el1: entry_va,
+            spsr_el1: 0x0,
+        }
+    }
+
+    /// Sets the `ring_enter` return value delivered to EL0 in `x0`.
+    #[inline]
+    pub fn set_return(&mut self, value: i64) {
+        self.x[0] = value as u64;
+    }
+}
+
+/// Decoded reason why EL0 execution returned to the EL1 microkernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserExit {
+    /// EL0 invoked `svc #0` (`ring_enter(flags, min_complete, deadline_ns)`).
+    RingEnter {
+        flags: u64,
+        min_complete: u64,
+        deadline_ns: u64,
+    },
+    /// A timer or external IRQ preempted EL0 (already acknowledged and EOI'd).
+    Irq,
+    /// EL0 triggered an instruction or data abort (page fault).
+    PageFault {
+        far: u64,
+        pc: u64,
+        esr: u64,
+        is_write: bool,
+        is_exec: bool,
+    },
+    /// Any other EL0 synchronous exception, FIQ, or SError.
+    Exception {
+        ec: u64,
+        esr: u64,
+        elr: u64,
+        far: u64,
+    },
+}
+
+global_asm!(
+    ".section .text, \"ax\"",
+    ".balign 4",
+    ".global cairn_run_el0_once",
+    "cairn_run_el0_once:",
+    // Save caller DAIF and mask IRQ/FIQ so switching to EL0 state is atomic.
+    "mrs x9, daif",
+    "msr daifset, #0x3",
+    // Allocate 112-byte (7 * 16, 16-byte aligned) kernel frame on SP_EL1:
+    //   [sp, #0..96]  = callee-saved x19..x30
+    //   [sp, #96]     = ctx (*mut UserContext)
+    //   [sp, #104]    = caller saved DAIF
+    "sub sp, sp, #112",
+    "stp x19, x20, [sp, #0]",
+    "stp x21, x22, [sp, #16]",
+    "stp x23, x24, [sp, #32]",
+    "stp x25, x26, [sp, #48]",
+    "stp x27, x28, [sp, #64]",
+    "stp x29, x30, [sp, #80]",
+    "stp x0,  x9,  [sp, #96]",
+
+    // Load EL0 system registers from ctx (x0).
+    "ldp x10, x11, [x0, #248]",
+    "ldr x12,      [x0, #264]",
+    "msr sp_el0,   x10",
+    "msr elr_el1,  x11",
+    "msr spsr_el1, x12",
+
+    // Load EL0 general-purpose registers x2..x30, then x0..x1 last.
+    "ldp x2,  x3,  [x0, #16]",
+    "ldp x4,  x5,  [x0, #32]",
+    "ldp x6,  x7,  [x0, #48]",
+    "ldp x8,  x9,  [x0, #64]",
+    "ldp x10, x11, [x0, #80]",
+    "ldp x12, x13, [x0, #96]",
+    "ldp x14, x15, [x0, #112]",
+    "ldp x16, x17, [x0, #128]",
+    "ldp x18, x19, [x0, #144]",
+    "ldp x20, x21, [x0, #160]",
+    "ldp x22, x23, [x0, #176]",
+    "ldp x24, x25, [x0, #192]",
+    "ldp x26, x27, [x0, #208]",
+    "ldp x28, x29, [x0, #224]",
+    "ldr x30,      [x0, #240]",
+    "ldp x0,  x1,  [x0, #0]",
+    "eret",
+
+    // Lower-EL AArch64 vector entry trampolines (wired from VBAR_EL1).
+    ".balign 4",
+    ".global cairn_el0_sync_entry",
+    "cairn_el0_sync_entry:",
+    "stp x0, x1, [sp, #-16]!",
+    "mov x1, #0",
+    "b cairn_el0_trap_exit",
+
+    ".balign 4",
+    ".global cairn_el0_irq_entry",
+    "cairn_el0_irq_entry:",
+    "stp x0, x1, [sp, #-16]!",
+    "mov x1, #1",
+    "b cairn_el0_trap_exit",
+
+    ".balign 4",
+    ".global cairn_el0_fiq_entry",
+    "cairn_el0_fiq_entry:",
+    "stp x0, x1, [sp, #-16]!",
+    "mov x1, #2",
+    "b cairn_el0_trap_exit",
+
+    ".balign 4",
+    ".global cairn_el0_serror_entry",
+    "cairn_el0_serror_entry:",
+    "stp x0, x1, [sp, #-16]!",
+    "mov x1, #3",
+    "b cairn_el0_trap_exit",
+
+    // Shared EL0 trap exit trampoline:
+    //   [sp, #0..16]  = temporarily pushed user x0, x1
+    //   [sp, #16..128] = 112-byte kernel frame from cairn_run_el0_once
+    //   x1            = trap reason (TRAP_SYNC / TRAP_IRQ / TRAP_FIQ / TRAP_SERROR)
+    ".balign 4",
+    ".global cairn_el0_trap_exit",
+    "cairn_el0_trap_exit:",
+    // Recover ctx (*mut UserContext) from [sp, #112] (16 + 96).
+    "ldr x0, [sp, #112]",
+
+    // Save EL0 general-purpose registers x2..x30 directly into ctx.
+    "stp x2,  x3,  [x0, #16]",
+    "stp x4,  x5,  [x0, #32]",
+    "stp x6,  x7,  [x0, #48]",
+    "stp x8,  x9,  [x0, #64]",
+    "stp x10, x11, [x0, #80]",
+    "stp x12, x13, [x0, #96]",
+    "stp x14, x15, [x0, #112]",
+    "stp x16, x17, [x0, #128]",
+    "stp x18, x19, [x0, #144]",
+    "stp x20, x21, [x0, #160]",
+    "stp x22, x23, [x0, #176]",
+    "stp x24, x25, [x0, #192]",
+    "stp x26, x27, [x0, #208]",
+    "stp x28, x29, [x0, #224]",
+    "str x30,      [x0, #240]",
+
+    // Pop temporarily saved user x0, x1 and store them into ctx.x[0..2].
+    // After this post-index load, sp points back to the 112-byte kernel frame.
+    "ldp x2, x3, [sp], #16",
+    "stp x2, x3, [x0, #0]",
+
+    // Save EL0 SP_EL0, ELR_EL1, and SPSR_EL1 into ctx.
+    "mrs x2, sp_el0",
+    "mrs x3, elr_el1",
+    "mrs x4, spsr_el1",
+    "stp x2, x3, [x0, #248]",
+    "str x4,     [x0, #264]",
+
+    // If an IRQ preempted EL0 (x1 == TRAP_IRQ), ack/handle/EOI it while IRQs are masked.
+    "cmp x1, #1",
+    "b.ne 1f",
+    "bl cairn_handle_el0_irq",
+    "mov x1, #1",
+
+    "1:",
+    // Return trap reason in x0, restore EL1 callee-saved registers, SP, and DAIF.
+    "mov x0, x1",
+    "ldr x9,       [sp, #104]",
+    "ldp x19, x20, [sp, #0]",
+    "ldp x21, x22, [sp, #16]",
+    "ldp x23, x24, [sp, #32]",
+    "ldp x25, x26, [sp, #48]",
+    "ldp x27, x28, [sp, #64]",
+    "ldp x29, x30, [sp, #80]",
+    "add sp, sp, #112",
+    "msr daif, x9",
+    "ret",
+);
+
+unsafe extern "C" {
+    fn cairn_run_el0_once(ctx: *mut UserContext) -> u64;
+}
+
+/// Handles a GICv3 IRQ that preempted EL0 before returning `TRAP_IRQ` to the scheduler.
+#[unsafe(no_mangle)]
+extern "C" fn cairn_handle_el0_irq() {
+    let cpu = super::cpu::current_cpu();
+    cpu.irq_nesting.fetch_add(1, Ordering::Relaxed);
+
+    let intid = super::gic::ack_irq();
+    if intid < 1020 {
+        if intid == super::timer::TIMER_PPI_INTID {
+            super::timer::handle_irq();
+        }
+        super::gic::eoi_irq(intid);
+    }
+
+    cpu.irq_nesting.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// Enters EL0 using `ctx`, executes until the next EL0 trap (`svc #0`, IRQ, or fault),
+/// saves the full EL0 state back into `ctx`, and returns the raw trap reason (`TRAP_*`).
+///
+/// # Safety
+/// - The target `VSpace` must already be active in `TTBR0_EL1`.
+/// - `VBAR_EL1` lower-EL AArch64 vectors must dispatch to `cairn_el0_*_entry`.
+/// - `ctx` must hold a valid EL0 `spsr_el1` (mode bits `0b0000`).
+#[inline]
+pub unsafe fn run_el0_once(ctx: &mut UserContext) -> u64 {
+    unsafe { cairn_run_el0_once(ctx as *mut UserContext) }
+}
+
+/// Decodes a synchronous EL0 trap (`TRAP_SYNC`) into a structured `UserExit`.
+pub fn decode_sync_exit(ctx: &UserContext, esr: u64, far: u64) -> UserExit {
+    let ec = (esr >> 26) & 0x3F;
+    match ec {
+        EC_SVC_AARCH64 if (esr & 0xFFFF) == 0 => UserExit::RingEnter {
+            flags: ctx.x[0],
+            min_complete: ctx.x[1],
+            deadline_ns: ctx.x[2],
+        },
+        EC_INST_ABORT_LOWER_EL => UserExit::PageFault {
+            far,
+            pc: ctx.elr_el1,
+            esr,
+            is_write: false,
+            is_exec: true,
+        },
+        EC_DATA_ABORT_LOWER_EL => UserExit::PageFault {
+            far,
+            pc: ctx.elr_el1,
+            esr,
+            is_write: ((esr >> 6) & 1) != 0,
+            is_exec: false,
+        },
+        _ => UserExit::Exception {
+            ec,
+            esr,
+            elr: ctx.elr_el1,
+            far,
+        },
+    }
+}
+
+/// Runs EL0 once and returns the decoded `UserExit`.
+///
+/// Masks EL1 IRQs around the trap return so `ESR_EL1` and `FAR_EL1` are captured
+/// atomically before restoring the caller's `DAIF` state. (EL0 itself runs with
+/// `ctx.spsr_el1`, which leaves IRQs unmasked.)
+///
+/// # Safety
+/// Same requirements as [`run_el0_once`].
+pub unsafe fn run_user(ctx: &mut UserContext) -> UserExit {
+    let saved_daif: u64;
+    let esr: u64;
+    let far: u64;
+    let trap_kind: u64;
+
+    unsafe {
+        asm!("mrs {0}, daif", out(reg) saved_daif, options(nomem, nostack));
+        asm!("msr daifset, #2", options(nomem, nostack));
+        trap_kind = run_el0_once(ctx);
+        asm!("mrs {0}, esr_el1", out(reg) esr, options(nomem, nostack));
+        asm!("mrs {0}, far_el1", out(reg) far, options(nomem, nostack));
+        asm!("msr daif, {0}", in(reg) saved_daif, options(nomem, nostack));
+    }
+
+    match trap_kind {
+        TRAP_SYNC => decode_sync_exit(ctx, esr, far),
+        TRAP_IRQ => UserExit::Irq,
+        _ => UserExit::Exception {
+            ec: (esr >> 26) & 0x3F,
+            esr,
+            elr: ctx.elr_el1,
+            far,
+        },
+    }
+}

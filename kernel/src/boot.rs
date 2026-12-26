@@ -1,6 +1,7 @@
 //! Zero-dependency, stable-Rust Limine boot protocol (Base Revision 3).
 
 use core::cell::UnsafeCell;
+use core::ffi::{CStr, c_char};
 use core::ptr::null_mut;
 
 const COMMON_MAGIC: [u64; 2] = [0xc7b1dd30df4c8b88, 0x0a82e883a194f07b];
@@ -124,6 +125,43 @@ pub struct BootloaderInfoResponse {
     pub version: *const u8,
 }
 
+#[repr(C)]
+pub struct LimineFile {
+    pub revision: u64,
+    pub address: *const u8,
+    pub size: u64,
+    pub path: *const c_char,
+    pub cmdline: *const c_char,
+}
+
+impl LimineFile {
+    pub fn data(&self) -> &'static [u8] {
+        unsafe { core::slice::from_raw_parts(self.address, self.size as usize) }
+    }
+
+    pub fn path(&self) -> &'static str {
+        if self.path.is_null() {
+            return "";
+        }
+        unsafe { CStr::from_ptr(self.path).to_str().unwrap_or("") }
+    }
+}
+
+#[repr(C)]
+pub struct ModulesResponse {
+    pub revision: u64,
+    pub module_count: u64,
+    pub modules: *const *const LimineFile,
+}
+
+impl ModulesResponse {
+    pub fn modules(&self) -> impl Iterator<Item = &'static LimineFile> {
+        let count = self.module_count as usize;
+        let ptrs = self.modules;
+        (0..count).map(move |i| unsafe { &**ptrs.add(i) })
+    }
+}
+
 #[used]
 #[unsafe(link_section = ".limine_requests_start")]
 static REQUESTS_START: RequestsStartMarker = RequestsStartMarker([
@@ -168,6 +206,11 @@ pub static RSDP_REQUEST: Request<RsdpResponse> =
     Request::new([0xc5e77b6b397e7b43, 0x27637845accdcf3c], 0);
 
 #[used]
+#[unsafe(link_section = ".limine_requests")]
+pub static MODULES_REQUEST: Request<ModulesResponse> =
+    Request::new([0x3e7e279702be32af, 0xca1c4f3bd1280cee], 0);
+
+#[used]
 #[unsafe(link_section = ".limine_requests_end")]
 static REQUESTS_END: RequestsEndMarker =
     RequestsEndMarker([0xadc0e0531bb10d03, 0x9572709f31764c62]);
@@ -181,6 +224,17 @@ pub struct BootInfo {
     pub usable_regions: usize,
     pub dtb_addr: Option<u64>,
     pub rsdp_addr: Option<u64>,
+    pub module_count: usize,
+}
+
+pub fn find_module(path_suffix: &str) -> Option<&'static [u8]> {
+    let resp = MODULES_REQUEST.response()?;
+    for file in resp.modules() {
+        if file.path().ends_with(path_suffix) {
+            return Some(file.data());
+        }
+    }
+    None
 }
 
 pub fn collect() -> BootInfo {
@@ -213,6 +267,10 @@ pub fn collect() -> BootInfo {
         .response()
         .map(|r| r.address as u64)
         .filter(|&p| p != 0);
+    let module_count = MODULES_REQUEST
+        .response()
+        .map(|r| r.module_count as usize)
+        .unwrap_or(0);
 
     BootInfo {
         hhdm_offset,
@@ -222,5 +280,6 @@ pub fn collect() -> BootInfo {
         usable_regions,
         dtb_addr,
         rsdp_addr,
+        module_count,
     }
 }

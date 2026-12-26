@@ -7,7 +7,39 @@ name = "cairn-abi"
 version = "0.1.0"
 
 [[package]]
+name = "cairn-core"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+]
+
+[[package]]
 name = "cairn-kernel"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-core",
+ "cairn-rt",
+]
+
+[[package]]
+name = "cairn-ping"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+]
+
+[[package]]
+name = "cairn-pong"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+]
+
+[[package]]
+name = "cairn-rt"
 version = "0.1.0"
 dependencies = [
  "cairn-abi",

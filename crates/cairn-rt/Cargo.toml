@@ -1,0 +1,8 @@
+[package]
+name = "cairn-rt"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+cairn-abi = { path = "../cairn-abi" }

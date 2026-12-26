@@ -1,0 +1,377 @@
+//! Physical 4 KiB frame allocator backed by an intrusive free-list in HHDM RAM.
+//!
+//! Seeded from Limine's `MemmapResponse` (`USABLE` regions), this allocator stores the
+//! next-frame physical pointer inside the first 8 bytes of each free frame via the
+//! higher-half direct map (HHDM). It has zero static memory cap, O(1) single-frame
+//! allocation and deallocation, and zeroes every allocated frame before returning.
+
+use core::cell::UnsafeCell;
+use core::hint::spin_loop;
+use core::ops::{Deref, DerefMut};
+use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::boot::{MemmapResponse, memmap_kind};
+
+/// Hardware page / physical frame size (4 KiB).
+pub const PAGE_SIZE: usize = 4096;
+/// Bit shift corresponding to `PAGE_SIZE` (`1 << 12 == 4096`).
+pub const PAGE_SHIFT: usize = 12;
+const PAGE_MASK: u64 = (PAGE_SIZE as u64) - 1;
+
+/// Physical memory address (byte-granular, with 4 KiB page-alignment helpers).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct PhysAddr(pub u64);
+
+impl PhysAddr {
+    pub const ZERO: Self = Self(0);
+
+    #[inline]
+    pub const fn new(addr: u64) -> Self {
+        Self(addr)
+    }
+
+    #[inline]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn is_null(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn is_aligned(self) -> bool {
+        (self.0 & PAGE_MASK) == 0
+    }
+
+    #[inline]
+    pub const fn align_down(self) -> Self {
+        Self(self.0 & !PAGE_MASK)
+    }
+
+    #[inline]
+    pub const fn align_up(self) -> Self {
+        Self((self.0.saturating_add(PAGE_MASK)) & !PAGE_MASK)
+    }
+
+    #[inline]
+    pub const fn frame_index(self) -> u64 {
+        self.0 >> PAGE_SHIFT
+    }
+
+    #[inline]
+    pub const fn from_frame_index(idx: u64) -> Self {
+        Self(idx << PAGE_SHIFT)
+    }
+
+    #[inline]
+    pub const fn add(self, offset: u64) -> Self {
+        Self(self.0 + offset)
+    }
+}
+
+/// Minimal dependency-free spinlock for kernel-internal mutual exclusion.
+struct SpinLock<T> {
+    locked: AtomicBool,
+    data: UnsafeCell<T>,
+}
+
+unsafe impl<T: Send> Sync for SpinLock<T> {}
+unsafe impl<T: Send> Send for SpinLock<T> {}
+
+impl<T> SpinLock<T> {
+    const fn new(val: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            data: UnsafeCell::new(val),
+        }
+    }
+
+    #[inline]
+    fn lock(&self) -> SpinLockGuard<'_, T> {
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            while self.locked.load(Ordering::Relaxed) {
+                spin_loop();
+            }
+        }
+        SpinLockGuard { lock: self }
+    }
+}
+
+struct SpinLockGuard<'a, T> {
+    lock: &'a SpinLock<T>,
+}
+
+impl<T> Deref for SpinLockGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> DerefMut for SpinLockGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for SpinLockGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+    }
+}
+
+/// Intrusive free-list physical 4 KiB frame allocator.
+///
+/// Physical address `0` is never placed on the free-list and serves as the list
+/// terminator sentinel.
+pub struct FrameAllocator {
+    hhdm_offset: u64,
+    /// Physical address of the head free frame, or `0` when empty.
+    head: u64,
+    total_frames: usize,
+    free_frames: usize,
+}
+
+impl FrameAllocator {
+    /// Creates an empty, uninitialized allocator.
+    pub const fn new() -> Self {
+        Self {
+            hhdm_offset: 0,
+            head: 0,
+            total_frames: 0,
+            free_frames: 0,
+        }
+    }
+
+    #[inline]
+    fn frame_ptr(&self, pa: u64) -> *mut u8 {
+        (self.hhdm_offset + pa) as *mut u8
+    }
+
+    #[inline]
+    unsafe fn read_next(&self, pa: u64) -> u64 {
+        unsafe { (self.frame_ptr(pa) as *const u64).read_volatile() }
+    }
+
+    #[inline]
+    unsafe fn write_next(&self, pa: u64, next: u64) {
+        unsafe { (self.frame_ptr(pa) as *mut u64).write_volatile(next) }
+    }
+
+    /// Seeds the free-list from all `USABLE` regions in Limine's memory map.
+    ///
+    /// Region starts are aligned up to 4 KiB, ends are aligned down to 4 KiB,
+    /// and physical frame `0` is explicitly skipped if present.
+    pub fn init_from_memmap(&mut self, hhdm_offset: u64, memmap: &MemmapResponse) {
+        self.hhdm_offset = hhdm_offset;
+        self.head = 0;
+        self.total_frames = 0;
+        self.free_frames = 0;
+
+        for entry in memmap.entries() {
+            if entry.kind != memmap_kind::USABLE || entry.length == 0 {
+                continue;
+            }
+
+            let raw_end = entry.base.saturating_add(entry.length);
+            let mut start = PhysAddr(entry.base).align_up().0;
+            let end = PhysAddr(raw_end).align_down().0;
+
+            // Never hand out physical address 0 (reserved as free-list sentinel / null PA).
+            if start == 0 {
+                start = PAGE_SIZE as u64;
+            }
+            if start >= end {
+                continue;
+            }
+
+            // Push frames from high to low so each region forms an ascending contiguous
+            // chain in the free-list, enabling fast contiguous multi-page allocation.
+            let mut addr = end;
+            while addr > start {
+                addr -= PAGE_SIZE as u64;
+                unsafe {
+                    self.write_next(addr, self.head);
+                }
+                self.head = addr;
+                self.total_frames += 1;
+                self.free_frames += 1;
+            }
+        }
+    }
+
+    /// Allocates a single zeroed 4 KiB physical frame in O(1) time.
+    pub fn alloc_frame(&mut self) -> Option<PhysAddr> {
+        let pa = self.head;
+        if pa == 0 {
+            return None;
+        }
+        unsafe {
+            self.head = self.read_next(pa);
+            ptr::write_bytes(self.frame_ptr(pa), 0, PAGE_SIZE);
+        }
+        self.free_frames -= 1;
+        Some(PhysAddr(pa))
+    }
+
+    /// Allocates `pages` physically contiguous, zeroed 4 KiB frames.
+    pub fn alloc_contiguous(&mut self, pages: usize) -> Option<PhysAddr> {
+        if pages == 0 {
+            return None;
+        }
+        if pages == 1 {
+            return self.alloc_frame();
+        }
+        if self.free_frames < pages || self.head == 0 {
+            return None;
+        }
+
+        let mut run_prev: u64 = 0;
+        let mut run_start: u64 = self.head;
+        let mut cur: u64 = self.head;
+        let mut run_len: usize = 1;
+
+        loop {
+            let next = unsafe { self.read_next(cur) };
+            if next == cur + PAGE_SIZE as u64 {
+                cur = next;
+                run_len += 1;
+                if run_len == pages {
+                    let after = unsafe { self.read_next(cur) };
+                    if run_prev == 0 {
+                        self.head = after;
+                    } else {
+                        unsafe {
+                            self.write_next(run_prev, after);
+                        }
+                    }
+                    self.free_frames -= pages;
+                    unsafe {
+                        ptr::write_bytes(self.frame_ptr(run_start), 0, pages * PAGE_SIZE);
+                    }
+                    return Some(PhysAddr(run_start));
+                }
+            } else {
+                if next == 0 {
+                    return None;
+                }
+                run_prev = cur;
+                run_start = next;
+                cur = next;
+                run_len = 1;
+            }
+        }
+    }
+
+    /// Returns a 4 KiB physical frame to the free-list in O(1) time.
+    ///
+    /// Ignores null or unaligned addresses defensively.
+    pub fn free_frame(&mut self, pa: PhysAddr) {
+        if pa.is_null() || !pa.is_aligned() {
+            return;
+        }
+        unsafe {
+            self.write_next(pa.0, self.head);
+        }
+        self.head = pa.0;
+        self.free_frames += 1;
+    }
+
+    /// Returns `pages` physically contiguous 4 KiB frames to the free-list,
+    /// preserving their ascending contiguous link order at the head.
+    pub fn free_contiguous(&mut self, pa: PhysAddr, pages: usize) {
+        if pages == 0 || pa.is_null() || !pa.is_aligned() {
+            return;
+        }
+        for i in (0..pages).rev() {
+            self.free_frame(pa.add((i * PAGE_SIZE) as u64));
+        }
+    }
+
+    /// Returns `(total_frames, free_frames)`.
+    #[inline]
+    pub const fn stats(&self) -> (usize, usize) {
+        (self.total_frames, self.free_frames)
+    }
+
+    #[inline]
+    pub const fn total_frames(&self) -> usize {
+        self.total_frames
+    }
+
+    #[inline]
+    pub const fn free_frames(&self) -> usize {
+        self.free_frames
+    }
+}
+
+static HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_ALLOCATOR: SpinLock<FrameAllocator> = SpinLock::new(FrameAllocator::new());
+
+/// Initializes the global physical frame allocator from Limine boot information.
+pub fn init(hhdm_offset: u64, memmap: &MemmapResponse) {
+    HHDM_OFFSET.store(hhdm_offset, Ordering::Release);
+    GLOBAL_ALLOCATOR
+        .lock()
+        .init_from_memmap(hhdm_offset, memmap);
+}
+
+/// Allocates a single zeroed 4 KiB physical frame from the global allocator.
+#[inline]
+pub fn alloc_frame() -> Option<PhysAddr> {
+    GLOBAL_ALLOCATOR.lock().alloc_frame()
+}
+
+/// Allocates `pages` physically contiguous, zeroed 4 KiB frames from the global allocator.
+#[inline]
+pub fn alloc_contiguous(pages: usize) -> Option<PhysAddr> {
+    GLOBAL_ALLOCATOR.lock().alloc_contiguous(pages)
+}
+
+/// Frees a single 4 KiB physical frame back to the global allocator.
+#[inline]
+pub fn free_frame(pa: PhysAddr) {
+    GLOBAL_ALLOCATOR.lock().free_frame(pa);
+}
+
+/// Frees `pages` physically contiguous 4 KiB frames back to the global allocator.
+#[inline]
+pub fn free_contiguous(pa: PhysAddr, pages: usize) {
+    GLOBAL_ALLOCATOR.lock().free_contiguous(pa, pages);
+}
+
+/// Returns the Limine Higher-Half Direct Map (HHDM) base offset.
+#[inline]
+pub fn hhdm_offset() -> u64 {
+    HHDM_OFFSET.load(Ordering::Acquire)
+}
+
+/// Converts a physical address into a writable virtual pointer via the HHDM.
+#[inline]
+pub fn phys_to_virt(pa: PhysAddr) -> *mut u8 {
+    (hhdm_offset() + pa.0) as *mut u8
+}
+
+/// Converts an HHDM virtual address back into its underlying physical address.
+#[inline]
+pub fn virt_to_phys(va: u64) -> PhysAddr {
+    PhysAddr(va.wrapping_sub(hhdm_offset()))
+}
+
+/// Returns `(total_frames, free_frames)` tracked by the global frame allocator.
+#[inline]
+pub fn stats() -> (usize, usize) {
+    GLOBAL_ALLOCATOR.lock().stats()
+}

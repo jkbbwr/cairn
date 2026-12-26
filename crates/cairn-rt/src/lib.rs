@@ -1,0 +1,744 @@
+#![no_std]
+
+//! Cairn OS userspace runtime (`cairn-rt`).
+//!
+//! Provides the single-trap `ring_enter` ABI, the initial `UserBootstrap` descriptor,
+//! high-level `SystemRing` submission/completion helpers, safe `SlabView` slicing over
+//! mapped `BufferSlab` memory, and a private `InflightSlotSet` bitset for consumer-side
+//! anti-duplicate-slot enforcement (§3.3).
+
+use core::ptr::NonNull;
+
+pub use cairn_abi::{
+    ActiveBitmap, CapId, ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, RingConsumer, RingFull,
+    RingProducer, Sqe, TrustTier, bitmap::ACTIVE_BITMAP_WORDS, cap_rights, cqe_flags, enter_flags,
+    errno, opcode, sqe_flags,
+};
+
+/// Default well-known virtual address where the kernel may map `UserBootstrap`
+/// if not passed dynamically in `_start`'s first argument register (`x0`/`rdi`/`a0`).
+pub const USER_BOOTSTRAP_VA: usize = 0x0000_0000_0020_0000;
+
+/// Single-trap syscall into the Cairn microkernel (§4).
+///
+/// Kicks the calling VCore's System SQ (when `enter_flags::SUBMIT` is set) and/or
+/// parks the VCore until `min_complete` CQEs arrive or `deadline_ns` expires
+/// (when `enter_flags::WAIT` is set).
+#[inline]
+pub fn ring_enter(flags: u64, min_complete: u64, deadline_ns: u64) -> i64 {
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    {
+        let ret: u64;
+        unsafe {
+            core::arch::asm!(
+                "svc #0",
+                inout("x0") flags => ret,
+                in("x1") min_complete,
+                in("x2") deadline_ns,
+                options(nostack),
+            );
+        }
+        ret as i64
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        let ret: u64;
+        unsafe {
+            core::arch::asm!(
+                "syscall",
+                in("rdi") flags,
+                in("rsi") min_complete,
+                in("rdx") deadline_ns,
+                lateout("rax") ret,
+                lateout("rcx") _,
+                lateout("r11") _,
+                options(nostack),
+            );
+        }
+        ret as i64
+    }
+
+    #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+    {
+        let ret: u64;
+        unsafe {
+            core::arch::asm!(
+                "ecall",
+                inout("a0") flags => ret,
+                in("a1") min_complete,
+                in("a2") deadline_ns,
+                options(nostack),
+            );
+        }
+        ret as i64
+    }
+
+    #[cfg(not(all(
+        target_os = "none",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            target_arch = "riscv64"
+        )
+    )))]
+    {
+        let _ = (flags, min_complete, deadline_ns);
+        errno::ERR_NOSYS
+    }
+}
+
+/// Bootstrap descriptor mapped into a new userspace Domain and passed via `_start(boot_ptr)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct UserBootstrap {
+    pub sys_prod_va: usize,
+    pub sys_cons_va: usize,
+    pub sys_sq_va: usize,
+    pub sys_cq_va: usize,
+    pub sys_sq_len: u32,
+    pub sys_cq_len: u32,
+    pub active_bitmap_va: usize,
+    pub peer_prod_va: usize,
+    pub peer_cons_va: usize,
+    pub peer_sq_va: usize,
+    pub peer_cq_va: usize,
+    pub peer_ring_len: u32,
+    pub slab_va: usize,
+    pub slab_slot: u16,
+    pub slab_gen: u16,
+    pub slab_slot_size: u32,
+    pub slab_slot_count: u32,
+    pub peer_doorbell_cap: u32,
+    pub cap_endpoint_cap: u32,
+    pub peer_watch_idx: u32,
+    pub domain_id: u32,
+    /// `1` for producer role (`ping`), `0` for consumer role (`pong`).
+    pub is_producer: u32,
+}
+
+impl UserBootstrap {
+    /// Reads the `UserBootstrap` header from `boot_ptr` (falling back to `USER_BOOTSTRAP_VA` if 0).
+    ///
+    /// # Safety
+    /// The resolved virtual address must point to a valid, initialized `UserBootstrap` mapped readable.
+    #[inline]
+    pub unsafe fn from_entry_arg(boot_ptr: usize) -> Self {
+        let addr = if boot_ptr != 0 {
+            boot_ptr
+        } else {
+            USER_BOOTSTRAP_VA
+        };
+        unsafe { core::ptr::read_volatile(addr as *const Self) }
+    }
+
+    /// Constructs the VCore's `SystemRing` handle from bootstrap mappings.
+    ///
+    /// # Safety
+    /// Must be called at most once per VCore; the system ring mappings must be valid.
+    pub unsafe fn system_ring(&self) -> SystemRing {
+        let prod = unsafe { NonNull::new_unchecked(self.sys_prod_va as *mut ProducerControl) };
+        let cons = unsafe { NonNull::new_unchecked(self.sys_cons_va as *mut ConsumerControl) };
+        let sq = unsafe { NonNull::new_unchecked(self.sys_sq_va as *mut Sqe) };
+        let cq = unsafe { NonNull::new_unchecked(self.sys_cq_va as *mut Cqe) };
+        let inner =
+            unsafe { RingProducer::new(prod, cons, sq, self.sys_sq_len, cq, self.sys_cq_len) };
+        SystemRing::new(inner)
+    }
+
+    /// Returns a reference to the VCore's kernel-RW / consumer-RW `ActiveBitmap` page.
+    ///
+    /// # Safety
+    /// `active_bitmap_va` must point to a mapped, page-aligned `ActiveBitmap`.
+    #[inline]
+    pub unsafe fn active_bitmap(&self) -> &'static ActiveBitmap {
+        unsafe { &*(self.active_bitmap_va as *const ActiveBitmap) }
+    }
+
+    /// Constructs the producer side of the direct user-to-user peer SPSC ring pair.
+    ///
+    /// # Safety
+    /// Must only be called by the producer domain and at most once.
+    pub unsafe fn peer_producer(&self) -> RingProducer {
+        let prod = unsafe { NonNull::new_unchecked(self.peer_prod_va as *mut ProducerControl) };
+        let cons = unsafe { NonNull::new_unchecked(self.peer_cons_va as *mut ConsumerControl) };
+        let sq = unsafe { NonNull::new_unchecked(self.peer_sq_va as *mut Sqe) };
+        let cq = unsafe { NonNull::new_unchecked(self.peer_cq_va as *mut Cqe) };
+        unsafe {
+            RingProducer::new(
+                prod,
+                cons,
+                sq,
+                self.peer_ring_len,
+                cq,
+                self.peer_ring_len,
+            )
+        }
+    }
+
+    /// Constructs the consumer side of the direct user-to-user peer SPSC ring pair.
+    ///
+    /// # Safety
+    /// Must only be called by the consumer domain and at most once.
+    pub unsafe fn peer_consumer(&self) -> RingConsumer {
+        let prod = unsafe { NonNull::new_unchecked(self.peer_prod_va as *mut ProducerControl) };
+        let cons = unsafe { NonNull::new_unchecked(self.peer_cons_va as *mut ConsumerControl) };
+        let sq = unsafe { NonNull::new_unchecked(self.peer_sq_va as *mut Sqe) };
+        let cq = unsafe { NonNull::new_unchecked(self.peer_cq_va as *mut Cqe) };
+        unsafe {
+            RingConsumer::new(
+                prod,
+                cons,
+                sq,
+                self.peer_ring_len,
+                cq,
+                self.peer_ring_len,
+            )
+        }
+    }
+
+    /// Constructs a `SlabView` over the mapped shared `BufferSlab`.
+    ///
+    /// # Safety
+    /// `slab_va` must point to at least `slab_slot_size * slab_slot_count` mapped bytes.
+    #[inline]
+    pub unsafe fn slab_view(&self) -> SlabView {
+        unsafe {
+            SlabView::new(
+                self.slab_va as *mut u8,
+                self.slab_slot,
+                self.slab_gen,
+                self.slab_slot_size,
+                self.slab_slot_count,
+            )
+        }
+    }
+}
+
+/// High-level wrapper around a VCore's kernel-mapped System SQ/CQ ring pair.
+pub struct SystemRing {
+    ring: RingProducer,
+}
+
+impl SystemRing {
+    #[inline]
+    pub const fn new(ring: RingProducer) -> Self {
+        Self { ring }
+    }
+
+    /// Direct mutable access to the underlying `RingProducer`.
+    #[inline]
+    pub fn inner_mut(&mut self) -> &mut RingProducer {
+        &mut self.ring
+    }
+
+    /// Stages a raw `Sqe` onto the System SQ.
+    #[inline]
+    pub fn push_sqe(&mut self, sqe: Sqe) -> Result<(), RingFull> {
+        self.ring.push_sqe(sqe)
+    }
+
+    /// Stages an `OP_NOP` SQE with the given `user_data`.
+    #[inline]
+    pub fn push_nop(&mut self, user_data: u64) -> Result<(), RingFull> {
+        self.ring.push_sqe(Sqe::nop(user_data))
+    }
+
+    /// Stages an `OP_DOORBELL_RING` SQE targeting `doorbell_cap`.
+    #[inline]
+    pub fn push_doorbell_ring(
+        &mut self,
+        doorbell_cap: CapId,
+        user_data: u64,
+    ) -> Result<(), RingFull> {
+        self.ring.push_sqe(Sqe {
+            opcode: opcode::OP_DOORBELL_RING,
+            cap_or_grant: doorbell_cap.raw(),
+            user_data,
+            ..Sqe::default()
+        })
+    }
+
+    /// Stages an `OP_CAP_SEND` SQE transferring `src_cap` with `attenuated_rights`
+    /// through `endpoint_cap`.
+    ///
+    /// Encoding:
+    /// - `cap_or_grant = endpoint_cap.raw()`
+    /// - `args[0] = src_cap.raw() as u64`
+    /// - `args[1] = attenuated_rights as u64`
+    ///
+    /// On success, the completion CQE carries the non-zero escrow `grant_id`
+    /// (see [`extract_grant_id`]).
+    #[inline]
+    pub fn push_cap_send(
+        &mut self,
+        endpoint_cap: CapId,
+        src_cap: CapId,
+        attenuated_rights: u32,
+        user_data: u64,
+    ) -> Result<(), RingFull> {
+        self.ring.push_sqe(Sqe {
+            opcode: opcode::OP_CAP_SEND,
+            cap_or_grant: endpoint_cap.raw(),
+            user_data,
+            args: [src_cap.raw() as u64, attenuated_rights as u64, 0, 0],
+            ..Sqe::default()
+        })
+    }
+
+    /// Stages an `OP_CAP_RECV` SQE claiming escrow `grant_id` from `endpoint_cap`
+    /// into receiver-chosen slot `dst_cap`.
+    ///
+    /// Encoding:
+    /// - `cap_or_grant = endpoint_cap.raw()`
+    /// - `args[0] = grant_id as u64`
+    /// - `args[1] = dst_cap.raw() as u64`
+    #[inline]
+    pub fn push_cap_recv(
+        &mut self,
+        endpoint_cap: CapId,
+        grant_id: u32,
+        dst_cap: CapId,
+        user_data: u64,
+    ) -> Result<(), RingFull> {
+        self.ring.push_sqe(Sqe {
+            opcode: opcode::OP_CAP_RECV,
+            cap_or_grant: endpoint_cap.raw(),
+            user_data,
+            args: [grant_id as u64, dst_cap.raw() as u64, 0, 0],
+            ..Sqe::default()
+        })
+    }
+
+    /// Stages an `OP_INSPECT` SQE writing kernel metadata into a mapped `BufferSlab` slot.
+    #[inline]
+    pub fn push_inspect(
+        &mut self,
+        target_cap: CapId,
+        slab_slot: u16,
+        slab_gen: u16,
+        slot_idx: u32,
+        slab_offset: u32,
+        len: u32,
+        user_data: u64,
+    ) -> Result<(), RingFull> {
+        self.ring.push_sqe(Sqe {
+            opcode: opcode::OP_INSPECT,
+            cap_or_grant: target_cap.raw(),
+            user_data,
+            slab_slot,
+            slab_gen,
+            slot_idx,
+            slab_offset,
+            len,
+            ..Sqe::default()
+        })
+    }
+
+    /// Flushes staged System SQEs and traps with `SUBMIT` so the kernel drains them.
+    #[inline]
+    pub fn submit(&mut self) -> i64 {
+        let _ = self.ring.flush_sq();
+        ring_enter(enter_flags::SUBMIT, 0, 0)
+    }
+
+    /// Flushes staged System SQEs and traps with `SUBMIT | WAIT`.
+    #[inline]
+    pub fn submit_and_wait(&mut self, min_complete: u64, deadline_ns: u64) -> i64 {
+        let _ = self.ring.flush_sq();
+        ring_enter(enter_flags::SUBMIT | enter_flags::WAIT, min_complete, deadline_ns)
+    }
+
+    /// Parks the calling VCore until at least `min_complete` CQEs arrive or `deadline_ns` expires.
+    #[inline]
+    pub fn wait(&mut self, min_complete: u64, deadline_ns: u64) -> i64 {
+        ring_enter(enter_flags::WAIT, min_complete, deadline_ns)
+    }
+
+    /// Voluntarily yields the VCore's remaining time slice.
+    #[inline]
+    pub fn yield_now(&mut self) -> i64 {
+        ring_enter(enter_flags::YIELD, 0, 0)
+    }
+
+    /// Pops one `Cqe` from the System CQ (remember to call [`commit_cq`] afterwards).
+    #[inline]
+    pub fn pop_cqe(&mut self) -> Option<Cqe> {
+        self.ring.pop_cqe()
+    }
+
+    /// Publishes `cq_head` after consuming System CQEs.
+    #[inline]
+    pub fn commit_cq(&mut self) {
+        self.ring.commit_cq();
+    }
+
+    /// Drains all currently queued System CQEs, passing each to `f`, and commits `cq_head`.
+    #[inline]
+    pub fn drain_cq(&mut self, mut f: impl FnMut(Cqe)) -> usize {
+        let mut count = 0usize;
+        while let Some(cqe) = self.ring.pop_cqe() {
+            f(cqe);
+            count += 1;
+        }
+        if count > 0 {
+            self.ring.commit_cq();
+        }
+        count
+    }
+
+    /// Submits a single `Sqe` synchronously and waits for the matching non-watch `Cqe`.
+    ///
+    /// Any interleaved `cqe_flags::WATCH` wakeups are ignored because the corresponding
+    /// bit remains set in `ActiveBitmap` until drained by userspace.
+    pub fn submit_sync(&mut self, sqe: Sqe) -> Result<Cqe, i64> {
+        let target_ud = sqe.user_data;
+        if self.ring.push_sqe(sqe).is_err() {
+            return Err(errno::ERR_AGAIN);
+        }
+        let rc = self.submit_and_wait(1, 0);
+        if rc < 0 {
+            return Err(rc);
+        }
+        loop {
+            let mut found = None;
+            let mut popped = false;
+            while let Some(cqe) = self.ring.pop_cqe() {
+                popped = true;
+                if (cqe.flags & cqe_flags::WATCH) == 0 && cqe.user_data == target_ud {
+                    found = Some(cqe);
+                    break;
+                }
+            }
+            if popped {
+                self.ring.commit_cq();
+            }
+            if let Some(cqe) = found {
+                return Ok(cqe);
+            }
+            let rc = self.wait(1, 0);
+            if rc < 0 {
+                return Err(rc);
+            }
+        }
+    }
+
+    /// Convenience synchronous `OP_NOP`.
+    #[inline]
+    pub fn nop(&mut self, user_data: u64) -> Result<Cqe, i64> {
+        self.submit_sync(Sqe::nop(user_data))
+    }
+
+    /// Convenience synchronous `OP_DOORBELL_RING`.
+    #[inline]
+    pub fn doorbell_ring(&mut self, doorbell_cap: CapId, user_data: u64) -> Result<Cqe, i64> {
+        self.submit_sync(Sqe {
+            opcode: opcode::OP_DOORBELL_RING,
+            cap_or_grant: doorbell_cap.raw(),
+            user_data,
+            ..Sqe::default()
+        })
+    }
+
+    /// Convenience synchronous `OP_CAP_SEND`, returning the assigned `grant_id`.
+    pub fn cap_send(
+        &mut self,
+        endpoint_cap: CapId,
+        src_cap: CapId,
+        attenuated_rights: u32,
+        user_data: u64,
+    ) -> Result<u32, i64> {
+        let cqe = self.submit_sync(Sqe {
+            opcode: opcode::OP_CAP_SEND,
+            cap_or_grant: endpoint_cap.raw(),
+            user_data,
+            args: [src_cap.raw() as u64, attenuated_rights as u64, 0, 0],
+            ..Sqe::default()
+        })?;
+        extract_grant_id(&cqe)
+    }
+
+    /// Convenience synchronous `OP_CAP_RECV`.
+    pub fn cap_recv(
+        &mut self,
+        endpoint_cap: CapId,
+        grant_id: u32,
+        dst_cap: CapId,
+        user_data: u64,
+    ) -> Result<Cqe, i64> {
+        let cqe = self.submit_sync(Sqe {
+            opcode: opcode::OP_CAP_RECV,
+            cap_or_grant: endpoint_cap.raw(),
+            user_data,
+            args: [grant_id as u64, dst_cap.raw() as u64, 0, 0],
+            ..Sqe::default()
+        })?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe)
+        }
+    }
+}
+
+/// Extracts the non-zero escrow `grant_id` from a successful `OP_CAP_SEND` completion `Cqe`.
+#[inline]
+pub fn extract_grant_id(cqe: &Cqe) -> Result<u32, i64> {
+    if cqe.result < 0 {
+        return Err(cqe.result);
+    }
+    if cqe.result > 0 {
+        return Ok(cqe.result as u32);
+    }
+    if cqe.aux32 != 0 {
+        return Ok(cqe.aux32);
+    }
+    if cqe.aux64 != 0 {
+        return Ok(cqe.aux64 as u32);
+    }
+    Err(errno::ERR_INVAL)
+}
+
+/// Bounds-checked view over a mapped shared `BufferSlab`.
+#[derive(Clone, Copy, Debug)]
+pub struct SlabView {
+    base: *mut u8,
+    slab_slot: u16,
+    slab_gen: u16,
+    slot_size: u32,
+    slot_count: u32,
+}
+
+impl SlabView {
+    /// Creates a new `SlabView` over a mapped `BufferSlab`.
+    ///
+    /// # Safety
+    /// `base` must point to a valid read/write mapping of at least `slot_size * slot_count` bytes
+    /// that outlives this view.
+    #[inline]
+    pub const unsafe fn new(
+        base: *mut u8,
+        slab_slot: u16,
+        slab_gen: u16,
+        slot_size: u32,
+        slot_count: u32,
+    ) -> Self {
+        Self {
+            base,
+            slab_slot,
+            slab_gen,
+            slot_size,
+            slot_count,
+        }
+    }
+
+    #[inline]
+    pub const fn slab_slot(&self) -> u16 {
+        self.slab_slot
+    }
+
+    #[inline]
+    pub const fn slab_gen(&self) -> u16 {
+        self.slab_gen
+    }
+
+    #[inline]
+    pub const fn slot_size(&self) -> u32 {
+        self.slot_size
+    }
+
+    #[inline]
+    pub const fn slot_count(&self) -> u32 {
+        self.slot_count
+    }
+
+    /// Validates `(slot_idx, offset, len)` against slab geometry using overflow-checked math,
+    /// returning the byte offset from `base` on success.
+    #[inline]
+    pub fn validate_range(&self, slot_idx: u32, offset: u32, len: u32) -> Option<usize> {
+        if self.base.is_null() || slot_idx >= self.slot_count {
+            return None;
+        }
+        let end = offset.checked_add(len)?;
+        if end > self.slot_size {
+            return None;
+        }
+        let slot_base = (slot_idx as usize).checked_mul(self.slot_size as usize)?;
+        slot_base.checked_add(offset as usize)
+    }
+
+    /// Returns a shared byte slice for `(slot_idx, offset, len)` if in bounds.
+    ///
+    /// Callers must ensure the slot is currently owned by this domain (SPSC handoff discipline).
+    #[inline]
+    pub fn slot_slice(&self, slot_idx: u32, offset: u32, len: u32) -> Option<&[u8]> {
+        let byte_off = self.validate_range(slot_idx, offset, len)?;
+        unsafe {
+            Some(core::slice::from_raw_parts(
+                self.base.add(byte_off),
+                len as usize,
+            ))
+        }
+    }
+
+    /// Returns a mutable byte slice for `(slot_idx, offset, len)` if in bounds.
+    ///
+    /// Callers must ensure the slot is exclusively owned by this domain (SPSC handoff discipline).
+    #[inline]
+    pub fn slot_slice_mut(&mut self, slot_idx: u32, offset: u32, len: u32) -> Option<&mut [u8]> {
+        let byte_off = self.validate_range(slot_idx, offset, len)?;
+        unsafe {
+            Some(core::slice::from_raw_parts_mut(
+                self.base.add(byte_off),
+                len as usize,
+            ))
+        }
+    }
+
+    /// Copies bytes from `(slot_idx, offset, dst.len())` into `dst`.
+    #[inline]
+    pub fn read_into(&self, slot_idx: u32, offset: u32, dst: &mut [u8]) -> bool {
+        let Ok(len) = u32::try_from(dst.len()) else {
+            return false;
+        };
+        if let Some(src) = self.slot_slice(slot_idx, offset, len) {
+            dst.copy_from_slice(src);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Copies bytes from `src` into `(slot_idx, offset, src.len())`.
+    #[inline]
+    pub fn write_from(&mut self, slot_idx: u32, offset: u32, src: &[u8]) -> bool {
+        let Ok(len) = u32::try_from(src.len()) else {
+            return false;
+        };
+        if let Some(dst) = self.slot_slice_mut(slot_idx, offset, len) {
+            dst.copy_from_slice(src);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Private consumer-side bitset tracking in-flight `BufferSlab` slots (§3.3).
+///
+/// Rejects duplicate concurrent submissions referencing the same `slot_idx`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InflightSlotSet {
+    words: [u64; 4],
+}
+
+impl InflightSlotSet {
+    pub const MAX_SLOTS: u32 = 256;
+
+    #[inline]
+    pub const fn new() -> Self {
+        Self { words: [0; 4] }
+    }
+
+    /// Marks `slot_idx` in-flight. Returns `false` if out of range or already in-flight.
+    #[inline]
+    pub fn acquire(&mut self, slot_idx: u32) -> bool {
+        if slot_idx >= Self::MAX_SLOTS {
+            return false;
+        }
+        let word = (slot_idx / 64) as usize;
+        let mask = 1u64 << (slot_idx % 64);
+        if (self.words[word] & mask) != 0 {
+            return false;
+        }
+        self.words[word] |= mask;
+        true
+    }
+
+    /// Releases `slot_idx`. Returns `true` if it was previously marked in-flight.
+    #[inline]
+    pub fn release(&mut self, slot_idx: u32) -> bool {
+        if slot_idx >= Self::MAX_SLOTS {
+            return false;
+        }
+        let word = (slot_idx / 64) as usize;
+        let mask = 1u64 << (slot_idx % 64);
+        let was_set = (self.words[word] & mask) != 0;
+        self.words[word] &= !mask;
+        was_set
+    }
+
+    /// Returns `true` if `slot_idx` is currently in-flight.
+    #[inline]
+    pub const fn is_inflight(&self, slot_idx: u32) -> bool {
+        if slot_idx >= Self::MAX_SLOTS {
+            return false;
+        }
+        let word = (slot_idx / 64) as usize;
+        let mask = 1u64 << (slot_idx % 64);
+        (self.words[word] & mask) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_ring_enter_returns_nosys() {
+        assert_eq!(ring_enter(enter_flags::SUBMIT, 0, 0), errno::ERR_NOSYS);
+    }
+
+    #[test]
+    fn slab_view_bounds_and_overflow_checks() {
+        let mut backing = [0u8; 256];
+        let mut view = unsafe { SlabView::new(backing.as_mut_ptr(), 1, 7, 64, 4) };
+
+        assert_eq!(view.slab_slot(), 1);
+        assert_eq!(view.slab_gen(), 7);
+        assert_eq!(view.validate_range(0, 0, 64), Some(0));
+        assert_eq!(view.validate_range(3, 16, 48), Some(3 * 64 + 16));
+        assert_eq!(view.validate_range(4, 0, 1), None);
+        assert_eq!(view.validate_range(0, 64, 1), None);
+        assert_eq!(view.validate_range(0, u32::MAX, 1), None);
+
+        assert!(view.write_from(2, 8, b"cairn"));
+        let mut out = [0u8; 5];
+        assert!(view.read_into(2, 8, &mut out));
+        assert_eq!(&out, b"cairn");
+    }
+
+    #[test]
+    fn inflight_slot_set_rejects_duplicates() {
+        let mut set = InflightSlotSet::new();
+        assert!(set.acquire(0));
+        assert!(!set.acquire(0));
+        assert!(set.is_inflight(0));
+        assert!(set.acquire(255));
+        assert!(!set.acquire(256));
+        assert!(set.release(0));
+        assert!(!set.release(0));
+        assert!(set.acquire(0));
+    }
+
+    #[test]
+    fn extract_grant_id_variants() {
+        assert_eq!(extract_grant_id(&Cqe::simple(1, 42, 0)), Ok(42));
+        let aux32_cqe = Cqe {
+            user_data: 1,
+            result: 0,
+            flags: 0,
+            aux32: 99,
+            aux64: 0,
+        };
+        assert_eq!(extract_grant_id(&aux32_cqe), Ok(99));
+        assert_eq!(
+            extract_grant_id(&Cqe::simple(1, errno::ERR_QUOTA, 0)),
+            Err(errno::ERR_QUOTA)
+        );
+        assert_eq!(
+            extract_grant_id(&Cqe::simple(1, 0, 0)),
+            Err(errno::ERR_INVAL)
+        );
+    }
+}

@@ -21,21 +21,23 @@ case "$ARCH" in
         EDK2_FW="/opt/homebrew/share/qemu/edk2-aarch64-code.fd"
         ;;
     *)
-        echo "Unsupported arch in M0: $ARCH (M0 targets aarch64; x86_64/riscv64 arrive in M2)" >&2
+        echo "Unsupported arch in M1: $ARCH (x86_64/riscv64 arrive in M2)" >&2
         exit 1
         ;;
 esac
 
-echo "[cairn] Building cairn-kernel ($TARGET)..."
-cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel --target "$TARGET"
+echo "[cairn] Building cairn-kernel, ping, and pong ($TARGET)..."
+cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-ping -p cairn-pong --target "$TARGET"
 
-KERNEL_ELF="$ROOT_DIR/target/$TARGET/debug/cairn-kernel"
+BIN_DIR="$ROOT_DIR/target/$TARGET/debug"
 ESP_DIR="$ROOT_DIR/build/esp-$ARCH"
 rm -rf "$ESP_DIR"
 mkdir -p "$ESP_DIR/EFI/BOOT" "$ESP_DIR/boot/limine"
 
 cp "$EFI_SRC" "$ESP_DIR/EFI/BOOT/$EFI_DST"
-cp "$KERNEL_ELF" "$ESP_DIR/boot/cairn-kernel.elf"
+cp "$BIN_DIR/cairn-kernel" "$ESP_DIR/boot/cairn-kernel.elf"
+cp "$BIN_DIR/ping" "$ESP_DIR/boot/ping.elf"
+cp "$BIN_DIR/pong" "$ESP_DIR/boot/pong.elf"
 
 cat > "$ESP_DIR/boot/limine/limine.conf" <<'EOF'
 timeout: 0
@@ -44,6 +46,8 @@ serial: yes
 /Cairn
     protocol: limine
     path: boot():/boot/cairn-kernel.elf
+    module_path: boot():/boot/ping.elf
+    module_path: boot():/boot/pong.elf
 EOF
 
 echo "[cairn] Booting QEMU ($ARCH + GICv3 + SMMUv3)..."

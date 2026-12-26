@@ -82,11 +82,11 @@ global_asm!(
     "VECTOR_ENTRY vec_irq_el1",
     "VECTOR_ENTRY vec_sync_unhandled",
     "VECTOR_ENTRY vec_sync_unhandled",
-    // Lower EL using AArch64 (EL0 traps & ring_enter in M1)
-    "VECTOR_ENTRY vec_sync_el0",
-    "VECTOR_ENTRY vec_irq_el1",
-    "VECTOR_ENTRY vec_sync_unhandled",
-    "VECTOR_ENTRY vec_sync_unhandled",
+    // Lower EL using AArch64 (EL0 traps & ring_enter trampoline in user.rs)
+    "VECTOR_ENTRY cairn_el0_sync_entry",
+    "VECTOR_ENTRY cairn_el0_irq_entry",
+    "VECTOR_ENTRY cairn_el0_fiq_entry",
+    "VECTOR_ENTRY cairn_el0_serror_entry",
     // Lower EL using AArch32 (unused)
     "VECTOR_ENTRY vec_sync_unhandled",
     "VECTOR_ENTRY vec_sync_unhandled",

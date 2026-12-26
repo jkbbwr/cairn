@@ -2,10 +2,16 @@
 resolver = "3"
 members = [
     "crates/cairn-abi",
+    "crates/cairn-core",
+    "crates/cairn-rt",
     "kernel",
+    "userspace/ping",
+    "userspace/pong",
 ]
 default-members = [
     "crates/cairn-abi",
+    "crates/cairn-core",
+    "crates/cairn-rt",
 ]
 
 [workspace.package]
@@ -15,6 +21,8 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 cairn-abi = { path = "crates/cairn-abi" }
+cairn-core = { path = "crates/cairn-core" }
+cairn-rt = { path = "crates/cairn-rt" }
 
 [profile.dev]
 panic = "abort"
