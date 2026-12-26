@@ -13,5 +13,8 @@ cairn-abi = { path = "../../crates/cairn-abi" }
 cairn-rt = { path = "../../crates/cairn-rt" }
 cairn-std.workspace = true
 cairn-fs.workspace = true
+cairn-ext4.workspace = true
+cairn-store.workspace = true
+cairn-posix.workspace = true
 cairn-sh.workspace = true
 cairn-test = { path = "../../crates/cairn-test" }

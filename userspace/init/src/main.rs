@@ -9,7 +9,7 @@
 //!   domain purely in userspace via [`cairn_std::elf::spawn_elf_from_bytes`]
 //!   (`OP_DOMAIN_CREATE` + `OP_MEM_ALLOC` + strict-W^X `OP_MEM_MAP` + `OP_VCORE_START`).
 //! - Queries `OP_SYS_INFO(3)` (`BOOT_MODE_AND_CLOCK`) to select between:
-//!   - `boot_mode == 0`: CI integration test suite (11 tests) followed by `OP_SYSTEM_SHUTDOWN`.
+//!   - `boot_mode == 0`: CI integration test suite (14 tests) followed by `OP_SYSTEM_SHUTDOWN`.
 //!   - `boot_mode == 1`: Interactive fish-like `cairn-sh` capability shell.
 
 extern crate alloc;
@@ -22,15 +22,22 @@ use core::fmt::Write as _;
 use core::hint::{black_box, spin_loop};
 use core::panic::PanicInfo;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 
+use cairn_ext4::{Ext4Stat, Ext4Volume};
 use cairn_fs::fat::SECTOR_SIZE;
 use cairn_fs::virtio::DMA_LEN;
 use cairn_fs::{FatKind, FatVolume, VirtioBlkDriver};
-use cairn_sh::{
-    ShellCapEntry, ShellDomainEntry, ShellFsEntry, ShellHost, ShellPciDev, ShellSysInfo,
-    ShellTapSnapshot,
+use cairn_posix::{
+    CLOCK_MONOTONIC, Dirent, EACCES, EINVAL, ENOENT, ENOTEMPTY, O_CREAT, O_DIRECTORY, O_RDONLY,
+    O_RDWR, O_TRUNC, POLLIN, PROT_READ, PROT_WRITE, PollFd, PosixClock, PosixEnv, PosixMount,
+    PosixResult, SEEK_CUR, SEEK_SET, Stat, from_cairn_errno,
 };
+use cairn_sh::{
+    ShellCapEntry, ShellDomainEntry, ShellFsEntry, ShellHost, ShellPciDev, ShellStoreObj,
+    ShellStoreSnap, ShellSysInfo, ShellTapSnapshot,
+};
+use cairn_store::CairnStore;
 use cairn_std::{
     DEFAULT_LOADER_SCRATCH_VA, DemandZeroHeap, SpawnConfig, TarArchive, spawn_elf_from_bytes,
 };
@@ -52,9 +59,20 @@ static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
 const HEAP_SIZE_BYTES: usize = 8 * 1024 * 1024;
 const INITRD_VA: u64 = 0x0000_0000_0C00_0000;
-const DMA_BUF_VA: u64 = 0x0000_0000_0A00_0000;
-const BAR_MAP_BASE_VA: u64 = 0x0000_0000_0B00_0000;
-const DMA_IOVA: u64 = 0x0000_0000_2400_0000;
+
+// Disjoint DMA buffer, BAR mapping, and non-identity IOVA windows for 3 concurrent
+// VirtIO-PCI block devices (blk0 = ESP FAT, blk1 = RW ext4, blk2 = RW cairn-store).
+const BLK0_DMA_VA: u64 = 0x0000_0000_0A00_0000;
+const BLK0_BAR_VA: u64 = 0x0000_0000_0B00_0000;
+const BLK0_IOVA: u64 = 0x0000_0000_2400_0000;
+
+const BLK1_DMA_VA: u64 = 0x0000_0000_0A01_0000;
+const BLK1_BAR_VA: u64 = 0x0000_0000_0B80_0000;
+const BLK1_IOVA: u64 = 0x0000_0000_2500_0000;
+
+const BLK2_DMA_VA: u64 = 0x0000_0000_0A02_0000;
+const BLK2_BAR_VA: u64 = 0x0000_0000_0D00_0000;
+const BLK2_IOVA: u64 = 0x0000_0000_2600_0000;
 
 // Non-overlapping CSpace slots within the initial L2 slab (slots 32..63), well
 // above bootstrap capabilities (0..31) and dynamically allocated domain caps.
@@ -107,7 +125,7 @@ const MAX_SQPOLL_SPIN_ITERS: usize = 50_000_000;
 
 const INPUT_POLL_SLICE_NS: u64 = 5_000_000; // 5 ms sleep slice for snappy interactive RX
 
-static DMA_BUF_READY: AtomicBool = AtomicBool::new(false);
+static DMA_BUF_READY_MASK: AtomicU8 = AtomicU8::new(0);
 
 #[derive(Clone, Copy, Default)]
 struct DiscoveredEnv {
@@ -130,25 +148,30 @@ fn submit_checked(sys: &mut SystemRing, sqe: Sqe) -> Result<Cqe, i64> {
     }
 }
 
-fn ensure_dma_buffer_backed(sys: &mut SystemRing, next_ud: &mut u64) -> Result<(), i64> {
-    if DMA_BUF_READY.load(Ordering::Acquire) {
+fn ensure_dma_buffer_at(
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+    dma_va: u64,
+) -> Result<(), i64> {
+    let bit: u8 = match dma_va {
+        BLK0_DMA_VA => 1 << 0,
+        BLK1_DMA_VA => 1 << 1,
+        BLK2_DMA_VA => 1 << 2,
+        _ => return Err(errno::ERR_INVAL),
+    };
+    if (DMA_BUF_READY_MASK.load(Ordering::Acquire) & bit) != 0 {
         return Ok(());
     }
     let _ = submit_checked(
         sys,
-        sqe_anon_range_add(
-            CapId::SELF_DOMAIN,
-            DMA_BUF_VA,
-            DMA_LEN,
-            bump_ud(next_ud),
-        ),
+        sqe_anon_range_add(CapId::SELF_DOMAIN, dma_va, DMA_LEN, bump_ud(next_ud)),
     )?;
     // Touch both 4 KiB pages once so demand-zero backs them with physical frames before OP_IOMMU_MAP.
     unsafe {
-        ptr::write_volatile(DMA_BUF_VA as *mut u8, 0);
-        ptr::write_volatile((DMA_BUF_VA + PAGE_SIZE as u64) as *mut u8, 0);
+        ptr::write_volatile(dma_va as *mut u64, 0);
+        ptr::write_volatile((dma_va + PAGE_SIZE as u64) as *mut u64, 0);
     }
-    DMA_BUF_READY.store(true, Ordering::Release);
+    DMA_BUF_READY_MASK.fetch_or(bit, Ordering::Release);
     Ok(())
 }
 
@@ -208,7 +231,7 @@ fn spawn_elf_from_initrd(
 }
 
 // ---------------------------------------------------------------------------
-// CI Integration Test Suite (11 Tests)
+// CI Integration Test Suite (14 Tests)
 // ---------------------------------------------------------------------------
 
 fn test_sys_info_and_boot_modules(
@@ -971,11 +994,11 @@ fn test_userspace_elf_loader_and_fat_fs_read(ctx: &mut TestCtx<'_>) -> Result<()
 
     // 3. Mount the live QEMU ESP disk over the native hardware IOMMU & read limine.conf.
     let (sys, next_ud) = ctx.sys_and_next_ud();
-    ensure_dma_buffer_backed(sys, next_ud)
-        .map_err(|_| "OP_ANON_RANGE_ADD for VirtioBlkDriver DMA buffer failed")?;
+    ensure_dma_buffer_at(sys, next_ud, BLK0_DMA_VA)
+        .map_err(|_| "OP_ANON_RANGE_ADD for BLK0 DMA buffer failed")?;
 
     let mut drv =
-        VirtioBlkDriver::probe_and_init(sys, next_ud, BAR_MAP_BASE_VA, DMA_BUF_VA, DMA_IOVA)
+        VirtioBlkDriver::probe_and_init(sys, next_ud, BLK0_BAR_VA, BLK0_DMA_VA, BLK0_IOVA)
             .map_err(|_| "VirtioBlkDriver::probe_and_init failed")?;
 
     let fs_res: Result<(), &'static str> = (|| {
@@ -1016,6 +1039,530 @@ fn test_userspace_elf_loader_and_fat_fs_read(ctx: &mut TestCtx<'_>) -> Result<()
     let shutdown_res = drv.shutdown_and_unmap(sys, next_ud);
     fs_res?;
     shutdown_res.map_err(|_| "VirtioBlkDriver::shutdown_and_unmap failed")?;
+    Ok(())
+}
+
+const EXT4_MOTD_BYTES: &[u8] = b"Hello from Cairn ext4 over hardware IOMMU!\n";
+
+fn test_ext4_rw_interop_over_hardware_iommu(ctx: &mut TestCtx<'_>) -> Result<(), &'static str> {
+    let (sys, next_ud) = ctx.sys_and_next_ud();
+    ensure_dma_buffer_at(sys, next_ud, BLK1_DMA_VA)
+        .map_err(|_| "OP_ANON_RANGE_ADD for BLK1 DMA buffer failed")?;
+
+    let drv = VirtioBlkDriver::probe_nth(sys, next_ud, 1, BLK1_BAR_VA, BLK1_DMA_VA, BLK1_IOVA)
+        .map_err(|_| "VirtioBlkDriver::probe_nth(blk1) failed")?;
+    if drv.capacity_sectors() == 0
+        || drv.iommu_kind() < iommu_kind::ARM_SMMUV3
+        || drv.iommu_kind() > iommu_kind::RISCV_IOMMU
+    {
+        let _ = drv.shutdown_and_unmap(sys, next_ud);
+        return Err("blk1 missing capacity or native hardware IOMMU");
+    }
+
+    let mut vol = Ext4Volume::format(drv, "cairn-ext4").map_err(|_| "Ext4Volume::format failed")?;
+
+    // 10 KiB multi-block payload spanning 3 x 4 KiB blocks.
+    let mut big_payload = Vec::with_capacity(10 * 1024);
+    for i in 0..(10 * 1024usize) {
+        big_payload.push(((i.wrapping_mul(37).wrapping_add(13)) & 0xFF) as u8);
+    }
+
+    let write_res: Result<(), &'static str> = (|| {
+        vol.mkdir("/etc").map_err(|_| "ext4 mkdir(/etc) failed")?;
+        vol.write_file("/etc/motd", EXT4_MOTD_BYTES)
+            .map_err(|_| "ext4 write_file(/etc/motd) failed")?;
+        vol.write_file("/etc/big.bin", &big_payload)
+            .map_err(|_| "ext4 write_file(/etc/big.bin) failed")?;
+        vol.symlink("/etc/motd", "/etc/motd.lnk")
+            .map_err(|_| "ext4 symlink(/etc/motd.lnk) failed")?;
+
+        let target = vol
+            .readlink("/etc/motd.lnk")
+            .map_err(|_| "ext4 readlink(/etc/motd.lnk) failed")?;
+        cairn_check_eq!(target.as_str(), "/etc/motd", "ext4 symlink target mismatch");
+
+        let entries = vol
+            .list_dir("/etc")
+            .map_err(|_| "ext4 list_dir(/etc) failed")?;
+        cairn_check!(
+            entries.iter().any(|e| e.name == "motd" && !e.is_dir),
+            "/etc/motd missing from list_dir"
+        );
+        cairn_check!(
+            entries.iter().any(|e| e.name == "big.bin" && !e.is_dir),
+            "/etc/big.bin missing from list_dir"
+        );
+        cairn_check!(
+            entries.iter().any(|e| e.name == "motd.lnk" && e.is_symlink),
+            "/etc/motd.lnk missing from list_dir"
+        );
+        Ok(())
+    })();
+
+    let drv = vol.into_inner();
+    if let Err(e) = write_res {
+        let _ = drv.shutdown_and_unmap(sys, next_ud);
+        return Err(e);
+    }
+
+    // Remount fresh from raw VirtIO block device to verify full on-disk persistence.
+    let mut vol = Ext4Volume::mount(drv).map_err(|_| "Ext4Volume::mount (remount) failed")?;
+    let verify_res: Result<(), &'static str> = (|| {
+        cairn_check_eq!(vol.label(), "cairn-ext4", "ext4 volume label mismatch");
+
+        let motd = vol
+            .read_file("/etc/motd")
+            .map_err(|_| "ext4 read_file(/etc/motd) after remount failed")?;
+        cairn_check_eq!(
+            motd.as_slice(),
+            EXT4_MOTD_BYTES,
+            "ext4 /etc/motd mismatch after remount"
+        );
+
+        let via_lnk = vol
+            .read_file("/etc/motd.lnk")
+            .map_err(|_| "ext4 read_file(/etc/motd.lnk) after remount failed")?;
+        cairn_check_eq!(
+            via_lnk.as_slice(),
+            EXT4_MOTD_BYTES,
+            "ext4 symlink follow read mismatch after remount"
+        );
+
+        let big_read = vol
+            .read_file("/etc/big.bin")
+            .map_err(|_| "ext4 read_file(/etc/big.bin) after remount failed")?;
+        cairn_check_eq!(
+            big_read.len(),
+            big_payload.len(),
+            "ext4 /etc/big.bin length mismatch after remount"
+        );
+        cairn_check!(
+            big_read == big_payload,
+            "ext4 /etc/big.bin byte-for-byte mismatch after remount"
+        );
+        Ok(())
+    })();
+
+    let shutdown_res = vol.into_inner().shutdown_and_unmap(sys, next_ud);
+    verify_res?;
+    shutdown_res.map_err(|_| "blk1 shutdown_and_unmap failed")?;
+    Ok(())
+}
+
+fn test_cairn_store_cow_tags_and_snapshots(ctx: &mut TestCtx<'_>) -> Result<(), &'static str> {
+    let (sys, next_ud) = ctx.sys_and_next_ud();
+    ensure_dma_buffer_at(sys, next_ud, BLK2_DMA_VA)
+        .map_err(|_| "OP_ANON_RANGE_ADD for BLK2 DMA buffer failed")?;
+
+    let drv = VirtioBlkDriver::probe_nth(sys, next_ud, 2, BLK2_BAR_VA, BLK2_DMA_VA, BLK2_IOVA)
+        .map_err(|_| "VirtioBlkDriver::probe_nth(blk2) failed")?;
+    if drv.capacity_sectors() == 0
+        || drv.iommu_kind() < iommu_kind::ARM_SMMUV3
+        || drv.iommu_kind() > iommu_kind::RISCV_IOMMU
+    {
+        let _ = drv.shutdown_and_unmap(sys, next_ud);
+        return Err("blk2 missing capacity or native hardware IOMMU");
+    }
+
+    let mut store = CairnStore::format(drv).map_err(|_| "CairnStore::format failed")?;
+
+    let phase1: Result<(), &'static str> = (|| {
+        let httpd_id = store
+            .put_named(
+                "httpd.conf",
+                &[("tag", "config"), ("app", "httpd"), ("created_at", "100")],
+                b"port = 8080\n",
+            )
+            .map_err(|_| "store.put_named(httpd.conf) failed")?;
+
+        let secret_id = store
+            .put_named("secret.key", &[("tag", "secret")], b"sealed-key")
+            .map_err(|_| "store.put_named(secret.key) failed")?;
+        store
+            .seal(secret_id)
+            .map_err(|_| "store.seal(secret.key) failed")?;
+
+        cairn_check_eq!(
+            store.write_all(secret_id, b"tampered"),
+            Err(errno::ERR_PERM),
+            "write_all on sealed object must fail with ERR_PERM"
+        );
+        cairn_check_eq!(
+            store.delete(secret_id),
+            Err(errno::ERR_PERM),
+            "delete on sealed object must fail with ERR_PERM"
+        );
+
+        let hits = store.query(&[("tag", "config"), ("app", "httpd")]);
+        cairn_check_eq!(hits.len(), 1, "expected exactly 1 tag query match");
+        cairn_check_eq!(hits[0].id, httpd_id, "tag query returned wrong ObjId");
+        cairn_check_eq!(hits[0].name(), Some("httpd.conf"), "tag query name mismatch");
+
+        store
+            .snapshot("v1")
+            .map_err(|_| "store.snapshot(v1) failed")?;
+
+        store
+            .update(httpd_id, |b| {
+                b.extend_from_slice(b"workers = 4\n");
+                Ok(())
+            })
+            .map_err(|_| "store.update(httpd.conf) failed")?;
+
+        let updated = store
+            .read_all(httpd_id)
+            .map_err(|_| "store.read_all after update failed")?;
+        cairn_check_eq!(
+            updated.as_slice(),
+            b"port = 8080\nworkers = 4\n",
+            "updated httpd.conf content mismatch"
+        );
+
+        let aborted = store.update(httpd_id, |b| {
+            b.extend_from_slice(b"corrupt = true\n");
+            Err(errno::ERR_INVAL)
+        });
+        cairn_check_eq!(
+            aborted,
+            Err(errno::ERR_INVAL),
+            "aborted transactional update must propagate error"
+        );
+        let untouched = store
+            .read_all(httpd_id)
+            .map_err(|_| "store.read_all after aborted update failed")?;
+        cairn_check_eq!(
+            untouched.as_slice(),
+            b"port = 8080\nworkers = 4\n",
+            "aborted update mutated persisted object"
+        );
+
+        store
+            .rollback("v1")
+            .map_err(|_| "store.rollback(v1) failed")?;
+        let reverted = store
+            .read_all(httpd_id)
+            .map_err(|_| "store.read_all after rollback failed")?;
+        cairn_check_eq!(
+            reverted.as_slice(),
+            b"port = 8080\n",
+            "rollback did not revert httpd.conf to v1"
+        );
+        Ok(())
+    })();
+
+    let drv = store.into_inner();
+    if let Err(e) = phase1 {
+        let _ = drv.shutdown_and_unmap(sys, next_ud);
+        return Err(e);
+    }
+
+    // Remount fresh from raw VirtIO disk and verify CRC32C reads, seal, and snapshot persistence.
+    let mut store = CairnStore::mount(drv).map_err(|_| "CairnStore::mount (remount) failed")?;
+    let phase2: Result<(), &'static str> = (|| {
+        let httpd = store
+            .find_by_name("httpd.conf")
+            .ok_or("httpd.conf missing after remount")?
+            .id;
+        let data = store
+            .read_all(httpd)
+            .map_err(|_| "CRC32C read_all(httpd.conf) after remount failed")?;
+        cairn_check_eq!(
+            data.as_slice(),
+            b"port = 8080\n",
+            "httpd.conf content mismatch after remount"
+        );
+
+        let secret = store
+            .find_by_name("secret.key")
+            .ok_or("secret.key missing after remount")?;
+        cairn_check!(secret.sealed, "secret.key seal did not persist after remount");
+        let secret_id = secret.id;
+        cairn_check_eq!(
+            store.delete(secret_id),
+            Err(errno::ERR_PERM),
+            "sealed secret.key deletable after remount"
+        );
+
+        let snaps = store.list_snapshots();
+        cairn_check!(
+            snaps.iter().any(|s| s.name == "v1"),
+            "snapshot v1 did not persist after remount"
+        );
+        Ok(())
+    })();
+
+    let shutdown_res = store.into_inner().shutdown_and_unmap(sys, next_ud);
+    phase2?;
+    shutdown_res.map_err(|_| "blk2 shutdown_and_unmap failed")?;
+    Ok(())
+}
+
+struct Ext4PosixMount<'a>(&'a mut Ext4Volume<VirtioBlkDriver>);
+
+#[inline]
+fn ext4_stat_to_posix(st: Ext4Stat) -> Stat {
+    Stat {
+        st_ino: st.ino as u64,
+        st_mode: st.mode as u32,
+        st_nlink: st.links as u32,
+        st_size: st.size,
+    }
+}
+
+#[inline]
+fn map_ext4_path_err(e: i64) -> i32 {
+    match e {
+        errno::ERR_INVAL => ENOENT,
+        errno::ERR_BUSY => ENOTEMPTY,
+        other => from_cairn_errno(other),
+    }
+}
+
+impl PosixMount for Ext4PosixMount<'_> {
+    fn stat(&mut self, path: &str) -> PosixResult<Stat> {
+        self.0
+            .stat(path)
+            .map(ext4_stat_to_posix)
+            .map_err(map_ext4_path_err)
+    }
+
+    fn list_dir(&mut self, path: &str) -> PosixResult<Vec<Dirent>> {
+        let entries = self.0.list_dir(path).map_err(map_ext4_path_err)?;
+        Ok(entries
+            .into_iter()
+            .map(|e| Dirent {
+                d_ino: e.ino as u64,
+                d_name: e.name,
+                is_dir: e.is_dir,
+            })
+            .collect())
+    }
+
+    fn create_file(&mut self, path: &str) -> PosixResult<u64> {
+        self.0
+            .create_file(path)
+            .map(|ino| ino as u64)
+            .map_err(map_ext4_path_err)
+    }
+
+    fn read_at(&mut self, ino: u64, offset: u64, dst: &mut [u8]) -> PosixResult<usize> {
+        let ino32 = u32::try_from(ino).map_err(|_| EINVAL)?;
+        self.0.read_at(ino32, offset, dst).map_err(from_cairn_errno)
+    }
+
+    fn write_at(&mut self, ino: u64, offset: u64, src: &[u8]) -> PosixResult<usize> {
+        let ino32 = u32::try_from(ino).map_err(|_| EINVAL)?;
+        self.0
+            .write_at(ino32, offset, src)
+            .map_err(from_cairn_errno)
+    }
+
+    fn truncate(&mut self, ino: u64, new_size: u64) -> PosixResult<()> {
+        let ino32 = u32::try_from(ino).map_err(|_| EINVAL)?;
+        self.0.truncate(ino32, new_size).map_err(from_cairn_errno)
+    }
+
+    fn stat_ino(&mut self, ino: u64) -> PosixResult<Stat> {
+        let ino32 = u32::try_from(ino).map_err(|_| EINVAL)?;
+        self.0
+            .stat_ino(ino32)
+            .map(ext4_stat_to_posix)
+            .map_err(map_ext4_path_err)
+    }
+
+    fn mkdir(&mut self, path: &str) -> PosixResult<()> {
+        self.0
+            .mkdir(path)
+            .map(|_| ())
+            .map_err(map_ext4_path_err)
+    }
+
+    fn unlink(&mut self, path: &str) -> PosixResult<()> {
+        self.0.unlink(path).map_err(map_ext4_path_err)
+    }
+}
+
+struct SystemClock<'a> {
+    sys: &'a mut SystemRing,
+    next_ud: &'a mut u64,
+}
+
+impl PosixClock for SystemClock<'_> {
+    fn monotonic_ns(&mut self) -> u64 {
+        let sqe = sqe_sys_info(sys_info_query::BOOT_MODE_AND_CLOCK, bump_ud(self.next_ud));
+        match submit_checked(self.sys, sqe) {
+            Ok(cqe) => cqe.aux64,
+            Err(_) => 0,
+        }
+    }
+}
+
+fn test_posix_level1_shim_on_ext4_and_pipes(ctx: &mut TestCtx<'_>) -> Result<(), &'static str> {
+    let (sys, next_ud) = ctx.sys_and_next_ud();
+    ensure_dma_buffer_at(sys, next_ud, BLK1_DMA_VA)
+        .map_err(|_| "OP_ANON_RANGE_ADD for BLK1 DMA buffer failed")?;
+
+    let drv = VirtioBlkDriver::probe_nth(sys, next_ud, 1, BLK1_BAR_VA, BLK1_DMA_VA, BLK1_IOVA)
+        .map_err(|_| "VirtioBlkDriver::probe_nth(blk1) failed")?;
+    let mut vol = Ext4Volume::mount(drv).map_err(|_| "Ext4Volume::mount(blk1) failed")?;
+
+    let posix_res: Result<(), &'static str> = {
+        let mut posix = PosixEnv::new(
+            Ext4PosixMount(&mut vol),
+            SystemClock { sys, next_ud },
+        );
+
+        (|| {
+            // 1. Read /etc/motd created in Test 12 through POSIX open + read.
+            let motd_fd = posix
+                .open("/etc/motd", O_RDONLY, 0)
+                .map_err(|_| "posix open(/etc/motd) failed")?;
+            let mut motd_buf = [0u8; 64];
+            let n = posix
+                .read(motd_fd, &mut motd_buf)
+                .map_err(|_| "posix read(/etc/motd) failed")?;
+            cairn_check_eq!(
+                &motd_buf[..n],
+                EXT4_MOTD_BYTES,
+                "posix /etc/motd read content mismatch"
+            );
+            posix
+                .close(motd_fd)
+                .map_err(|_| "posix close(/etc/motd) failed")?;
+
+            // 2. Strict capability confinement rejects escaping mount root with EACCES.
+            cairn_check_eq!(
+                posix.open("/etc/../../secret", O_RDONLY, 0),
+                Err(EACCES),
+                "capability confinement must reject /etc/../../secret with EACCES"
+            );
+
+            // 3. Full POSIX RW file + dir lifecycle on live ext4 over hardware IOMMU.
+            posix
+                .mkdir("/posix", 0o755)
+                .map_err(|_| "posix mkdir(/posix) failed")?;
+            let fd = posix
+                .open("/posix/hello.txt", O_RDWR | O_CREAT | O_TRUNC, 0o644)
+                .map_err(|_| "posix open(/posix/hello.txt, O_CREAT) failed")?;
+            let payload = b"posix-on-ext4";
+            let nw = posix
+                .write(fd, payload)
+                .map_err(|_| "posix write(/posix/hello.txt) failed")?;
+            cairn_check_eq!(nw, payload.len(), "posix write short count");
+
+            let off = posix
+                .lseek(fd, 0, SEEK_SET)
+                .map_err(|_| "posix lseek(0, SEEK_SET) failed")?;
+            cairn_check_eq!(off, 0, "posix lseek(0) mismatch");
+
+            let mut rbuf = [0u8; 32];
+            let nr = posix
+                .read(fd, &mut rbuf)
+                .map_err(|_| "posix read(/posix/hello.txt) failed")?;
+            cairn_check_eq!(&rbuf[..nr], payload, "posix read mismatch");
+
+            let mut pbuf = [0u8; 7];
+            let np = posix
+                .pread(fd, &mut pbuf, 6)
+                .map_err(|_| "posix pread failed")?;
+            cairn_check_eq!(&pbuf[..np], b"on-ext4", "posix pread content mismatch");
+            cairn_check_eq!(
+                posix.lseek(fd, 0, SEEK_CUR),
+                Ok(payload.len() as u64),
+                "posix pread altered file cursor"
+            );
+
+            let st = posix.fstat(fd).map_err(|_| "posix fstat failed")?;
+            cairn_check!(st.is_file(), "posix fstat expected regular file");
+            cairn_check_eq!(st.st_size, payload.len() as u64, "posix fstat size mismatch");
+            posix.close(fd).map_err(|_| "posix close(fd) failed")?;
+
+            let dirfd = posix
+                .open("/posix", O_RDONLY | O_DIRECTORY, 0)
+                .map_err(|_| "posix open(/posix, O_DIRECTORY) failed")?;
+            let entries = posix
+                .readdir(dirfd)
+                .map_err(|_| "posix readdir(/posix) failed")?;
+            cairn_check!(
+                entries.iter().any(|e| e.d_name == "hello.txt" && !e.is_dir),
+                "posix readdir missing hello.txt"
+            );
+            posix
+                .close(dirfd)
+                .map_err(|_| "posix close(dirfd) failed")?;
+
+            posix
+                .unlink("/posix/hello.txt")
+                .map_err(|_| "posix unlink(/posix/hello.txt) failed")?;
+            cairn_check_eq!(
+                posix.stat("/posix/hello.txt"),
+                Err(ENOENT),
+                "unlinked file still present"
+            );
+            posix
+                .unlink("/posix")
+                .map_err(|_| "posix unlink(/posix) failed")?;
+
+            // 4. Userspace pipe + poll + mmap_anon + clock_gettime(CLOCK_MONOTONIC).
+            let (rfd, wfd) = posix.pipe().map_err(|_| "posix pipe() failed")?;
+            let pw = posix
+                .write(wfd, b"ring-pipe")
+                .map_err(|_| "posix pipe write failed")?;
+            cairn_check_eq!(pw, 9, "posix pipe write count mismatch");
+
+            let mut pfds = [PollFd {
+                fd: rfd,
+                events: POLLIN,
+                revents: 0,
+            }];
+            let ready = posix
+                .poll(&mut pfds, 0)
+                .map_err(|_| "posix poll(POLLIN) failed")?;
+            cairn_check_eq!(ready, 1, "posix poll expected 1 ready fd");
+            cairn_check!(
+                (pfds[0].revents & POLLIN) != 0,
+                "posix poll missing POLLIN revent"
+            );
+
+            let mut pipe_out = [0u8; 16];
+            let pr = posix
+                .read(rfd, &mut pipe_out)
+                .map_err(|_| "posix pipe read failed")?;
+            cairn_check_eq!(&pipe_out[..pr], b"ring-pipe", "posix pipe read mismatch");
+            posix.close(rfd).map_err(|_| "posix close(rfd) failed")?;
+            posix.close(wfd).map_err(|_| "posix close(wfd) failed")?;
+
+            let map_id = posix
+                .mmap_anon(4096, PROT_READ | PROT_WRITE)
+                .map_err(|_| "posix mmap_anon failed")?;
+            posix
+                .mmap_slice_mut(map_id)
+                .map_err(|_| "posix mmap_slice_mut failed")?[..4]
+                .copy_from_slice(b"M5OK");
+            let mapped = posix
+                .mmap_slice(map_id)
+                .map_err(|_| "posix mmap_slice failed")?;
+            cairn_check_eq!(&mapped[..4], b"M5OK", "posix mmap readback mismatch");
+            posix.munmap(map_id).map_err(|_| "posix munmap failed")?;
+
+            let ts = posix
+                .clock_gettime(CLOCK_MONOTONIC)
+                .map_err(|_| "posix clock_gettime(CLOCK_MONOTONIC) failed")?;
+            cairn_check!(
+                ts.tv_sec >= 0 && ts.tv_nsec >= 0 && ts.tv_nsec < 1_000_000_000,
+                "invalid CLOCK_MONOTONIC timespec"
+            );
+            cairn_check!(
+                ts.tv_sec > 0 || ts.tv_nsec > 0,
+                "expected non-zero CLOCK_MONOTONIC uptime"
+            );
+            Ok(())
+        })()
+    };
+
+    let shutdown_res = vol.into_inner().shutdown_and_unmap(sys, next_ud);
+    posix_res?;
+    shutdown_res.map_err(|_| "blk1 shutdown_and_unmap failed")?;
     Ok(())
 }
 
@@ -1064,6 +1611,15 @@ fn run_all_tests(suite: &mut TestSuite, archive: TarArchive<'_>) {
     suite.run("userspace_elf_loader_and_fat_fs_read", |ctx| {
         test_userspace_elf_loader_and_fat_fs_read(ctx)
     });
+    suite.run("ext4_rw_interop_over_hardware_iommu", |ctx| {
+        test_ext4_rw_interop_over_hardware_iommu(ctx)
+    });
+    suite.run("cairn_store_cow_tags_and_snapshots", |ctx| {
+        test_cairn_store_cow_tags_and_snapshots(ctx)
+    });
+    suite.run("posix_level1_shim_on_ext4_and_pipes", |ctx| {
+        test_posix_level1_shim_on_ext4_and_pipes(ctx)
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1089,6 +1645,8 @@ struct InitShellHost {
     rx_len: usize,
     tracked: Vec<TrackedDomain>,
     blk: Option<(VirtioBlkDriver, FatVolume)>,
+    ext4: Option<Ext4Volume<VirtioBlkDriver>>,
+    store: Option<CairnStore<VirtioBlkDriver>>,
 }
 
 impl InitShellHost {
@@ -1118,6 +1676,8 @@ impl InitShellHost {
             rx_len: 0,
             tracked,
             blk: None,
+            ext4: None,
+            store: None,
         }
     }
 
@@ -1172,13 +1732,13 @@ impl InitShellHost {
             return Ok(());
         }
         let sys = self.sys.as_mut().expect("SystemRing missing");
-        ensure_dma_buffer_backed(sys, &mut self.next_ud)?;
+        ensure_dma_buffer_at(sys, &mut self.next_ud, BLK0_DMA_VA)?;
         let mut drv = VirtioBlkDriver::probe_and_init(
             sys,
             &mut self.next_ud,
-            BAR_MAP_BASE_VA,
-            DMA_BUF_VA,
-            DMA_IOVA,
+            BLK0_BAR_VA,
+            BLK0_DMA_VA,
+            BLK0_IOVA,
         )?;
         match FatVolume::mount(&mut drv) {
             Ok(vol) => {
@@ -1192,11 +1752,79 @@ impl InitShellHost {
         }
     }
 
-    fn shutdown_blk_if_mounted(&mut self) {
+    fn ensure_ext4(&mut self) -> Result<(), i64> {
+        if self.ext4.is_some() {
+            return Ok(());
+        }
+        let sys = self.sys.as_mut().expect("SystemRing missing");
+        ensure_dma_buffer_at(sys, &mut self.next_ud, BLK1_DMA_VA)?;
+        let drv = VirtioBlkDriver::probe_nth(
+            sys,
+            &mut self.next_ud,
+            1,
+            BLK1_BAR_VA,
+            BLK1_DMA_VA,
+            BLK1_IOVA,
+        )?;
+        let vol = Ext4Volume::open_or_format(drv, "cairn-ext4")?;
+        self.ext4 = Some(vol);
+        Ok(())
+    }
+
+    fn ensure_store(&mut self) -> Result<(), i64> {
+        if self.store.is_some() {
+            return Ok(());
+        }
+        let sys = self.sys.as_mut().expect("SystemRing missing");
+        ensure_dma_buffer_at(sys, &mut self.next_ud, BLK2_DMA_VA)?;
+        let drv = VirtioBlkDriver::probe_nth(
+            sys,
+            &mut self.next_ud,
+            2,
+            BLK2_BAR_VA,
+            BLK2_DMA_VA,
+            BLK2_IOVA,
+        )?;
+        let store = CairnStore::open_or_format(drv)?;
+        self.store = Some(store);
+        Ok(())
+    }
+
+    fn shutdown_all_blk_if_mounted(&mut self) {
         if let Some((drv, _vol)) = self.blk.take() {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = drv.shutdown_and_unmap(sys, &mut self.next_ud);
         }
+        if let Some(vol) = self.ext4.take() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = vol.into_inner().shutdown_and_unmap(sys, &mut self.next_ud);
+        }
+        if let Some(store) = self.store.take() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = store.into_inner().shutdown_and_unmap(sys, &mut self.next_ud);
+        }
+    }
+
+    fn has_ext4_disk(&mut self) -> bool {
+        if self.ext4.is_some() {
+            return true;
+        }
+        let sys = self.sys.as_mut().expect("SystemRing missing");
+        VirtioBlkDriver::count_blk_devices(sys, &mut self.next_ud) >= 2
+    }
+
+    fn resolve_store_obj_id(&self, name: &str) -> Result<u64, i64> {
+        let store = self.store.as_ref().ok_or(errno::ERR_INVAL)?;
+        if let Some(meta) = store.find_by_name(name) {
+            return Ok(meta.id);
+        }
+        if let Some(id_str) = name.strip_prefix('#')
+            && let Ok(id) = id_str.parse::<u64>()
+            && store.meta(id).is_ok()
+        {
+            return Ok(id);
+        }
+        Err(errno::ERR_INVAL)
     }
 
     fn alloc_shell_quota_slot(&mut self) -> Result<CapId, i64> {
@@ -1251,6 +1879,20 @@ fn arch_name() -> &'static str {
     {
         "unknown"
     }
+}
+
+fn strip_ext4_prefix(path: &str) -> Option<&str> {
+    if path == "/ext4" || path == "/ext4/" {
+        Some("/")
+    } else if path.starts_with("/ext4/") {
+        Some(&path[5..])
+    } else {
+        None
+    }
+}
+
+fn ext4_subpath(path: &str) -> &str {
+    strip_ext4_prefix(path).unwrap_or(path)
 }
 
 fn fat_kind_name(kind: FatKind) -> &'static str {
@@ -1635,20 +2277,68 @@ impl ShellHost for InitShellHost {
     }
 
     fn fs_ls(&mut self, path: &str) -> Result<Vec<ShellFsEntry>, i64> {
+        if let Some(sub) = strip_ext4_prefix(path) {
+            self.ensure_ext4()?;
+            let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+            let raw = ext4.list_dir(sub)?;
+            let mut entries = Vec::new();
+            for e in raw {
+                if e.name == "." || e.name == ".." {
+                    continue;
+                }
+                let size = if e.is_dir {
+                    0
+                } else {
+                    ext4.stat_ino(e.ino)
+                        .map(|s| s.size.min(u32::MAX as u64) as u32)
+                        .unwrap_or(0)
+                };
+                entries.push(ShellFsEntry {
+                    name: e.name,
+                    size,
+                    is_dir: e.is_dir,
+                });
+            }
+            return Ok(entries);
+        }
+
         self.ensure_blk_mounted()?;
-        let (drv, vol) = self.blk.as_mut().ok_or(errno::ERR_INVAL)?;
         let mut entries = Vec::new();
-        vol.list_dir(drv, path, |e| {
+        {
+            let (drv, vol) = self.blk.as_mut().ok_or(errno::ERR_INVAL)?;
+            vol.list_dir(drv, path, |e| {
+                entries.push(ShellFsEntry {
+                    name: String::from(e.name_str()),
+                    size: e.size,
+                    is_dir: e.is_dir,
+                });
+            })?;
+        }
+
+        if (path == "/" || path.is_empty())
+            && self.has_ext4_disk()
+            && !entries.iter().any(|e| e.name == "ext4")
+        {
             entries.push(ShellFsEntry {
-                name: String::from(e.name_str()),
-                size: e.size,
-                is_dir: e.is_dir,
+                name: String::from("ext4"),
+                size: 0,
+                is_dir: true,
             });
-        })?;
+        }
         Ok(entries)
     }
 
     fn fs_cat(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>, i64> {
+        if let Some(sub) = strip_ext4_prefix(path) {
+            self.ensure_ext4()?;
+            let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+            let mut bytes = ext4.read_file(sub)?;
+            if bytes.len() > max_bytes {
+                bytes.truncate(max_bytes);
+            }
+            return Ok(bytes);
+        }
+
         self.ensure_blk_mounted()?;
         let (drv, vol) = self.blk.as_mut().ok_or(errno::ERR_INVAL)?;
         let meta = vol.stat(drv, path)?;
@@ -1667,9 +2357,156 @@ impl ShellHost for InitShellHost {
         core::str::from_utf8(bytes).ok().map(String::from)
     }
 
+    fn store_query(&mut self, filters: &[(&str, &str)]) -> Result<Vec<ShellStoreObj>, i64> {
+        self.ensure_store()?;
+        let store = self.store.as_ref().ok_or(errno::ERR_INVAL)?;
+        let out = store
+            .query(filters)
+            .into_iter()
+            .map(|m| {
+                let name = m
+                    .name()
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("#{}", m.id));
+                let tags = m.tags.into_iter().map(|t| (t.key, t.val)).collect();
+                ShellStoreObj {
+                    id: m.id,
+                    name,
+                    size: m.size,
+                    generation: m.generation,
+                    sealed: m.sealed,
+                    tags,
+                }
+            })
+            .collect();
+        Ok(out)
+    }
+
+    fn store_put(
+        &mut self,
+        name: &str,
+        tags: &[(&str, &str)],
+        data: &[u8],
+    ) -> Result<u64, i64> {
+        let has_created_at = tags.iter().any(|(k, _)| *k == "created_at");
+        let ts_str = if has_created_at {
+            String::new()
+        } else {
+            format!("{}", self.monotonic_ns() / 1_000_000)
+        };
+        self.ensure_store()?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        if has_created_at {
+            store.put_named(name, tags, data)
+        } else {
+            let mut merged: Vec<(&str, &str)> = Vec::with_capacity(tags.len() + 1);
+            merged.extend_from_slice(tags);
+            merged.push(("created_at", ts_str.as_str()));
+            store.put_named(name, &merged, data)
+        }
+    }
+
+    fn store_append(&mut self, name: &str, data: &[u8]) -> Result<(), i64> {
+        self.ensure_store()?;
+        let id = self.resolve_store_obj_id(name)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        store.append(id, data)
+    }
+
+    fn store_get(&mut self, name: &str) -> Result<Vec<u8>, i64> {
+        self.ensure_store()?;
+        let id = self.resolve_store_obj_id(name)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        store.read_all(id)
+    }
+
+    fn store_tag_edit(
+        &mut self,
+        name: &str,
+        add: &[(&str, &str)],
+        remove: &[(&str, &str)],
+    ) -> Result<Vec<(String, String)>, i64> {
+        self.ensure_store()?;
+        let id = self.resolve_store_obj_id(name)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        for &(k, v) in add {
+            store.add_tag(id, k, v)?;
+        }
+        for &(k, v) in remove {
+            store.remove_tag(id, k, v)?;
+        }
+        let meta = store.meta(id)?;
+        Ok(meta
+            .tags
+            .iter()
+            .map(|t| (t.key.clone(), t.val.clone()))
+            .collect())
+    }
+
+    fn store_seal(&mut self, name: &str) -> Result<(), i64> {
+        self.ensure_store()?;
+        let id = self.resolve_store_obj_id(name)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        store.seal(id)
+    }
+
+    fn store_delete(&mut self, name: &str) -> Result<(), i64> {
+        self.ensure_store()?;
+        let id = self.resolve_store_obj_id(name)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        store.delete(id)
+    }
+
+    fn store_snap_create(&mut self, name: &str) -> Result<u64, i64> {
+        self.ensure_store()?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        store.snapshot(name)
+    }
+
+    fn store_snap_list(&mut self) -> Result<Vec<ShellStoreSnap>, i64> {
+        self.ensure_store()?;
+        let store = self.store.as_ref().ok_or(errno::ERR_INVAL)?;
+        Ok(store
+            .list_snapshots()
+            .into_iter()
+            .map(|s| ShellStoreSnap {
+                name: s.name,
+                txg: s.txg,
+                object_count: s.object_count,
+            })
+            .collect())
+    }
+
+    fn store_rollback(&mut self, name: &str) -> Result<(), i64> {
+        self.ensure_store()?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        store.rollback(name)
+    }
+
+    fn ext4_mkdir(&mut self, path: &str) -> Result<(), i64> {
+        self.ensure_ext4()?;
+        let sub = ext4_subpath(path);
+        let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+        ext4.mkdir(sub).map(|_| ())
+    }
+
+    fn ext4_write(&mut self, path: &str, data: &[u8]) -> Result<(), i64> {
+        self.ensure_ext4()?;
+        let sub = ext4_subpath(path);
+        let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+        ext4.write_file(sub, data)
+    }
+
+    fn ext4_rm(&mut self, path: &str) -> Result<(), i64> {
+        self.ensure_ext4()?;
+        let sub = ext4_subpath(path);
+        let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+        ext4.unlink(sub)
+    }
+
     fn run_self_tests(&mut self) -> (u32, u32, u32) {
-        // Release our mounted virtio-blk driver so tests 9 & 11 own the device cleanly.
-        self.shutdown_blk_if_mounted();
+        // Release all mounted virtio-blk drivers so tests 9 & 11..14 own PCI devices cleanly.
+        self.shutdown_all_blk_if_mounted();
 
         let sys = self.sys.take().expect("SystemRing missing");
         let mut suite = TestSuite::with_next_ud(self.boot, sys, self.slab, self.next_ud);
@@ -1681,7 +2518,7 @@ impl ShellHost for InitShellHost {
     }
 
     fn shutdown(&mut self, exit_code: u32) -> ! {
-        self.shutdown_blk_if_mounted();
+        self.shutdown_all_blk_if_mounted();
         let ud = self.alloc_ud();
         let sqe = sqe_system_shutdown(exit_code, ud);
         let sys = self.sys_mut();

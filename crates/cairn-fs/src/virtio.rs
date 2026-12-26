@@ -2,9 +2,8 @@
 //!
 //! Uses Cairn's PCIe discovery, BAR mapping, and native hardware IOMMU opcodes
 //! (`OP_PCI_ENUM_INFO`, `OP_PCI_BAR_MAP`, `OP_IOMMU_DOMAIN_CREATE`, `OP_IOMMU_MAP`,
-//! `OP_IOMMU_UNMAP`) to perform DMA-isolated sector reads over a split virtqueue,
-//! implementing [`BlockReader`] so a driver instance can be passed directly into
-//! [`crate::fat::FatVolume::mount`].
+//! `OP_IOMMU_UNMAP`) to perform DMA-isolated sector reads, writes, and flushes over
+//! a split virtqueue, implementing [`BlockReader`] and [`BlockDevice`].
 
 use core::hint::spin_loop;
 use core::mem::{offset_of, size_of};
@@ -14,6 +13,7 @@ use core::sync::atomic::{Ordering, fence};
 use cairn_abi::{errno, iommu_kind, opcode, pci_query};
 use cairn_rt::{CapId, Sqe, SystemRing, enter_flags, ring_enter};
 
+use crate::BlockDevice;
 use crate::fat::{BlockReader, SECTOR_SIZE};
 
 /// Default non-identity IOVA used for VirtIO DMA mappings.
@@ -58,6 +58,9 @@ const STATUS_DRIVER: u8 = 1 << 1;
 const STATUS_DRIVER_OK: u8 = 1 << 2;
 const STATUS_FEATURES_OK: u8 = 1 << 3;
 
+// Feature word 0 bits (feature bits 0..31).
+const VIRTIO_BLK_F_FLUSH_LO: u32 = 1 << 9; // bit 9
+
 // Feature word 1 bits (feature bits 32..63).
 const VIRTIO_F_VERSION_1_HI: u32 = 1 << 0; // bit 32
 const VIRTIO_F_ACCESS_PLATFORM_HI: u32 = 1 << 1; // bit 33 (QEMU iommu_platform=on)
@@ -75,6 +78,8 @@ const VRING_DESC_F_NEXT: u16 = 1 << 0;
 const VRING_DESC_F_WRITE: u16 = 1 << 1;
 
 const VIRTIO_BLK_T_IN: u32 = 0;
+const VIRTIO_BLK_T_OUT: u32 = 1;
+const VIRTIO_BLK_T_FLUSH: u32 = 4;
 const VIRTIO_BLK_S_OK: u8 = 0;
 
 const MAX_RESET_SPINS: usize = 1_000_000;
@@ -145,6 +150,14 @@ struct VirtioCapLoc {
 fn bump_ud(seq: &mut u64) -> u64 {
     *seq = seq.wrapping_add(1);
     *seq
+}
+
+#[inline]
+fn is_virtio_blk_identity(packed: u64) -> bool {
+    let vendor = ((packed >> 16) & 0xFFFF) as u16;
+    let device = (packed & 0xFFFF) as u16;
+    vendor == VIRTIO_VENDOR_ID
+        && (device == VIRTIO_DEV_BLK_TRANSITIONAL || device == VIRTIO_DEV_BLK_MODERN)
 }
 
 fn query_virtio_cap(
@@ -246,6 +259,7 @@ pub struct VirtioBlkDriver {
     iommu_cap: CapId,
     iommu_kind: u32,
     capacity_sectors: u64,
+    supports_flush: bool,
     common_cfg: *mut u8,
     notify_addr: *mut u16,
     dma_va: *mut u8,
@@ -255,12 +269,52 @@ pub struct VirtioBlkDriver {
 }
 
 impl VirtioBlkDriver {
-    /// Discovers `virtio-blk-pci`, maps its modern PCIe BARs, attaches a native hardware
-    /// `IommuDomain`, maps 8 KiB of DMA memory (`dma_user_va` -> `dma_iova`), and
-    /// initializes split virtqueue 0.
+    /// Counts the number of VirtIO block PCIe devices (`0x1AF4:0x1001` or
+    /// `0x1AF4:0x1042`) discovered across PCIe device indices `0..32`.
+    pub fn count_blk_devices(sys: &mut SystemRing, next_ud: &mut u64) -> usize {
+        let mut count = 0usize;
+        for dev_idx in 0..MAX_PCI_DEVICES {
+            let Ok(cqe) = sys.submit_sync(Sqe {
+                opcode: opcode::OP_PCI_ENUM_INFO,
+                user_data: bump_ud(next_ud),
+                args: [dev_idx, pci_query::IDENTITY, 0, 0],
+                ..Sqe::default()
+            }) else {
+                break;
+            };
+            if cqe.result < 0 {
+                break;
+            }
+            if is_virtio_blk_identity(cqe.result as u64) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Discovers the first `virtio-blk-pci` device (ordinal `0`), maps its modern
+    /// PCIe BARs, attaches a native hardware `IommuDomain`, maps 8 KiB of DMA memory
+    /// (`dma_user_va` -> `dma_iova`), and initializes split virtqueue 0.
     pub fn probe_and_init(
         sys: &mut SystemRing,
         next_ud: &mut u64,
+        bar_map_base_va: u64,
+        dma_user_va: u64,
+        dma_iova: u64,
+    ) -> Result<Self, i64> {
+        Self::probe_nth(sys, next_ud, 0, bar_map_base_va, dma_user_va, dma_iova)
+    }
+
+    /// Discovers the `blk_ordinal`-th `virtio-blk-pci` device (`0` = first, `1` = second,
+    /// etc.), maps its modern PCIe BARs, attaches a native hardware `IommuDomain`, maps
+    /// 8 KiB of DMA memory (`dma_user_va` -> `dma_iova`), and initializes split virtqueue 0.
+    ///
+    /// Returns `Err(errno::ERR_INVAL)` if fewer than `blk_ordinal + 1` VirtIO block
+    /// devices exist.
+    pub fn probe_nth(
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        blk_ordinal: usize,
         bar_map_base_va: u64,
         dma_user_va: u64,
         dma_iova: u64,
@@ -269,8 +323,9 @@ impl VirtioBlkDriver {
             return Err(errno::ERR_INVAL);
         }
 
-        // Step 1: Discover `virtio-blk-pci` via OP_PCI_ENUM_INFO.
+        // Step 1: Discover the `blk_ordinal`-th `virtio-blk-pci` via OP_PCI_ENUM_INFO.
         let mut found_dev: Option<u64> = None;
+        let mut seen: usize = 0;
         for dev_idx in 0..MAX_PCI_DEVICES {
             let cqe = sys.submit_sync(Sqe {
                 opcode: opcode::OP_PCI_ENUM_INFO,
@@ -284,14 +339,12 @@ impl VirtioBlkDriver {
             if cqe.result < 0 {
                 return Err(cqe.result);
             }
-            let packed = cqe.result as u64;
-            let vendor = ((packed >> 16) & 0xFFFF) as u16;
-            let device = (packed & 0xFFFF) as u16;
-            if vendor == VIRTIO_VENDOR_ID
-                && (device == VIRTIO_DEV_BLK_TRANSITIONAL || device == VIRTIO_DEV_BLK_MODERN)
-            {
-                found_dev = Some(dev_idx);
-                break;
+            if is_virtio_blk_identity(cqe.result as u64) {
+                if seen == blk_ordinal {
+                    found_dev = Some(dev_idx);
+                    break;
+                }
+                seen += 1;
             }
         }
         let dev_idx = found_dev.ok_or(errno::ERR_INVAL)?;
@@ -401,8 +454,8 @@ impl VirtioBlkDriver {
         let init_res = unsafe {
             Self::init_modern_device(common_cfg, notify_base, notify_cap.notify_mult, dma_iova)
         };
-        let notify_addr = match init_res {
-            Ok(addr) => addr,
+        let (notify_addr, supports_flush) = match init_res {
+            Ok(res) => res,
             Err(err) => {
                 unsafe {
                     mmio_write8(common_cfg, COMMON_DEVICE_STATUS, 0);
@@ -424,6 +477,7 @@ impl VirtioBlkDriver {
             iommu_cap,
             iommu_kind: kind,
             capacity_sectors,
+            supports_flush,
             common_cfg,
             notify_addr,
             dma_va,
@@ -438,7 +492,7 @@ impl VirtioBlkDriver {
         notify_base: *mut u8,
         notify_mult: u32,
         dma_iova: u64,
-    ) -> Result<*mut u16, i64> {
+    ) -> Result<(*mut u16, bool), i64> {
         // 5.1 Reset device and wait for device_status == 0.
         unsafe {
             mmio_write8(common_cfg, COMMON_DEVICE_STATUS, 0);
@@ -469,7 +523,12 @@ impl VirtioBlkDriver {
         }
 
         // 5.3 Feature negotiation: require VIRTIO_F_VERSION_1 (bit 32), accept
-        // VIRTIO_F_ACCESS_PLATFORM (bit 33) when advertised.
+        // VIRTIO_F_ACCESS_PLATFORM (bit 33) and VIRTIO_BLK_F_FLUSH (bit 9) when advertised.
+        let dev_feat_lo = unsafe {
+            mmio_write32(common_cfg, COMMON_DEVICE_FEATURE_SELECT, 0);
+            fence(Ordering::SeqCst);
+            mmio_read32(common_cfg, COMMON_DEVICE_FEATURE)
+        };
         let dev_feat_hi = unsafe {
             mmio_write32(common_cfg, COMMON_DEVICE_FEATURE_SELECT, 1);
             fence(Ordering::SeqCst);
@@ -478,12 +537,14 @@ impl VirtioBlkDriver {
         if (dev_feat_hi & VIRTIO_F_VERSION_1_HI) == 0 {
             return Err(errno::ERR_INVAL);
         }
+        let driver_feat_lo = dev_feat_lo & VIRTIO_BLK_F_FLUSH_LO;
         let driver_feat_hi =
             dev_feat_hi & (VIRTIO_F_VERSION_1_HI | VIRTIO_F_ACCESS_PLATFORM_HI);
+        let supports_flush = (driver_feat_lo & VIRTIO_BLK_F_FLUSH_LO) != 0;
 
         unsafe {
             mmio_write32(common_cfg, COMMON_DRIVER_FEATURE_SELECT, 0);
-            mmio_write32(common_cfg, COMMON_DRIVER_FEATURE, 0);
+            mmio_write32(common_cfg, COMMON_DRIVER_FEATURE, driver_feat_lo);
             mmio_write32(common_cfg, COMMON_DRIVER_FEATURE_SELECT, 1);
             mmio_write32(common_cfg, COMMON_DRIVER_FEATURE, driver_feat_hi);
             fence(Ordering::SeqCst);
@@ -548,8 +609,59 @@ impl VirtioBlkDriver {
             );
             fence(Ordering::SeqCst);
 
-            Ok(notify_base.add(notify_off) as *mut u16)
+            Ok((notify_base.add(notify_off) as *mut u16, supports_flush))
         }
+    }
+
+    /// Submits descriptor chain starting at head `0`, notifies queue 0, polls the
+    /// used ring until completion, and validates the VirtIO status byte.
+    unsafe fn submit_and_wait(&mut self) -> Result<(), i64> {
+        unsafe {
+            // Post descriptor head 0 into the next available ring slot.
+            let avail = self.dma_va.add(AVAIL_OFF) as *mut VirtqAvail;
+            let ring_slot = (self.next_avail_idx as usize) % QUEUE_SIZE;
+            ptr::write_volatile(ptr::addr_of_mut!((*avail).flags), 0u16);
+            ptr::write_volatile(ptr::addr_of_mut!((*avail).ring[ring_slot]), 0u16);
+            fence(Ordering::SeqCst);
+
+            let new_avail = self.next_avail_idx.wrapping_add(1);
+            ptr::write_volatile(ptr::addr_of_mut!((*avail).idx), new_avail);
+            self.next_avail_idx = new_avail;
+            fence(Ordering::SeqCst);
+
+            // Notify queue 0 via VirtIO notify BAR.
+            ptr::write_volatile(self.notify_addr, 0u16);
+            fence(Ordering::SeqCst);
+
+            // Poll Used Ring until the device advances `used.idx`.
+            let used = self.dma_va.add(USED_OFF) as *const VirtqUsed;
+            let mut completed = false;
+            let mut cur_used = self.last_used_idx;
+            for spin in 0..MAX_IO_SPINS {
+                fence(Ordering::Acquire);
+                cur_used = ptr::read_volatile(ptr::addr_of!((*used).idx));
+                if cur_used != self.last_used_idx {
+                    completed = true;
+                    break;
+                }
+                if (spin + 1) % YIELD_EVERY_SPINS == 0 {
+                    let _ = ring_enter(enter_flags::YIELD, 0, 0);
+                } else {
+                    spin_loop();
+                }
+            }
+            if !completed {
+                return Err(errno::ERR_TIMEOUT);
+            }
+            self.last_used_idx = cur_used;
+
+            fence(Ordering::Acquire);
+            let status_byte = ptr::read_volatile(self.dma_va.add(STATUS_OFF));
+            if status_byte != VIRTIO_BLK_S_OK {
+                return Err(errno::ERR_INVAL);
+            }
+        }
+        Ok(())
     }
 
     /// Reads a single 512-byte sector at logical block address `lba` into `buf`.
@@ -603,49 +715,7 @@ impl VirtioBlkDriver {
                 },
             );
 
-            // Post descriptor head 0 into the next available ring slot.
-            let avail = self.dma_va.add(AVAIL_OFF) as *mut VirtqAvail;
-            let ring_slot = (self.next_avail_idx as usize) % QUEUE_SIZE;
-            ptr::write_volatile(ptr::addr_of_mut!((*avail).flags), 0u16);
-            ptr::write_volatile(ptr::addr_of_mut!((*avail).ring[ring_slot]), 0u16);
-            fence(Ordering::SeqCst);
-
-            let new_avail = self.next_avail_idx.wrapping_add(1);
-            ptr::write_volatile(ptr::addr_of_mut!((*avail).idx), new_avail);
-            self.next_avail_idx = new_avail;
-            fence(Ordering::SeqCst);
-
-            // Notify queue 0 via VirtIO notify BAR.
-            ptr::write_volatile(self.notify_addr, 0u16);
-            fence(Ordering::SeqCst);
-
-            // Poll Used Ring until the device advances `used.idx`.
-            let used = self.dma_va.add(USED_OFF) as *const VirtqUsed;
-            let mut completed = false;
-            let mut cur_used = self.last_used_idx;
-            for spin in 0..MAX_IO_SPINS {
-                fence(Ordering::Acquire);
-                cur_used = ptr::read_volatile(ptr::addr_of!((*used).idx));
-                if cur_used != self.last_used_idx {
-                    completed = true;
-                    break;
-                }
-                if (spin + 1) % YIELD_EVERY_SPINS == 0 {
-                    let _ = ring_enter(enter_flags::YIELD, 0, 0);
-                } else {
-                    spin_loop();
-                }
-            }
-            if !completed {
-                return Err(errno::ERR_TIMEOUT);
-            }
-            self.last_used_idx = cur_used;
-
-            fence(Ordering::Acquire);
-            let status_byte = ptr::read_volatile(self.dma_va.add(STATUS_OFF));
-            if status_byte != VIRTIO_BLK_S_OK {
-                return Err(errno::ERR_INVAL);
-            }
+            self.submit_and_wait()?;
 
             let data_ptr = self.dma_va.add(DATA_BUF_OFF);
             for (i, byte) in buf.iter_mut().enumerate() {
@@ -654,6 +724,109 @@ impl VirtioBlkDriver {
         }
 
         Ok(())
+    }
+
+    /// Writes a single 512-byte sector at logical block address `lba` from `buf`.
+    pub fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+        if lba >= self.capacity_sectors {
+            return Err(errno::ERR_INVAL);
+        }
+
+        unsafe {
+            // Populate VirtIO block write request header, data payload, and status sentinel.
+            ptr::write_volatile(
+                self.dma_va.add(REQ_HDR_OFF) as *mut VirtioBlkReqHeader,
+                VirtioBlkReqHeader {
+                    req_type: VIRTIO_BLK_T_OUT,
+                    reserved: 0,
+                    sector: lba,
+                },
+            );
+            let data_ptr = self.dma_va.add(DATA_BUF_OFF);
+            for (i, &byte) in buf.iter().enumerate() {
+                ptr::write_volatile(data_ptr.add(i), byte);
+            }
+            ptr::write_volatile(self.dma_va.add(STATUS_OFF), 0xFFu8);
+
+            // Populate 3-descriptor chain (0 -> 1 -> 2).
+            // Desc 1 omits VRING_DESC_F_WRITE because the device reads sector data from guest RAM.
+            let desc_tbl = self.dma_va.add(DESC_OFF) as *mut VirtqDesc;
+            ptr::write_volatile(
+                desc_tbl.add(0),
+                VirtqDesc {
+                    addr: self.dma_iova + REQ_HDR_OFF as u64,
+                    len: size_of::<VirtioBlkReqHeader>() as u32,
+                    flags: VRING_DESC_F_NEXT,
+                    next: 1,
+                },
+            );
+            ptr::write_volatile(
+                desc_tbl.add(1),
+                VirtqDesc {
+                    addr: self.dma_iova + DATA_BUF_OFF as u64,
+                    len: SECTOR_SIZE as u32,
+                    flags: VRING_DESC_F_NEXT,
+                    next: 2,
+                },
+            );
+            ptr::write_volatile(
+                desc_tbl.add(2),
+                VirtqDesc {
+                    addr: self.dma_iova + STATUS_OFF as u64,
+                    len: 1,
+                    flags: VRING_DESC_F_WRITE,
+                    next: 0,
+                },
+            );
+
+            self.submit_and_wait()
+        }
+    }
+
+    /// Flushes volatile device write caches (`VIRTIO_BLK_T_FLUSH`).
+    ///
+    /// If the device did not advertise `VIRTIO_BLK_F_FLUSH` (feature bit 9),
+    /// returns `Ok(())` without submitting an unsupported command.
+    pub fn flush(&mut self) -> Result<(), i64> {
+        if !self.supports_flush {
+            return Ok(());
+        }
+
+        unsafe {
+            // Populate VirtIO block flush request header (sector MUST be 0) and status sentinel.
+            ptr::write_volatile(
+                self.dma_va.add(REQ_HDR_OFF) as *mut VirtioBlkReqHeader,
+                VirtioBlkReqHeader {
+                    req_type: VIRTIO_BLK_T_FLUSH,
+                    reserved: 0,
+                    sector: 0,
+                },
+            );
+            ptr::write_volatile(self.dma_va.add(STATUS_OFF), 0xFFu8);
+
+            // Populate 2-descriptor chain (0 -> 1): header -> status.
+            let desc_tbl = self.dma_va.add(DESC_OFF) as *mut VirtqDesc;
+            ptr::write_volatile(
+                desc_tbl.add(0),
+                VirtqDesc {
+                    addr: self.dma_iova + REQ_HDR_OFF as u64,
+                    len: size_of::<VirtioBlkReqHeader>() as u32,
+                    flags: VRING_DESC_F_NEXT,
+                    next: 1,
+                },
+            );
+            ptr::write_volatile(
+                desc_tbl.add(1),
+                VirtqDesc {
+                    addr: self.dma_iova + STATUS_OFF as u64,
+                    len: 1,
+                    flags: VRING_DESC_F_WRITE,
+                    next: 0,
+                },
+            );
+
+            self.submit_and_wait()
+        }
     }
 
     /// Returns the block device capacity in 512-byte sectors.
@@ -710,5 +883,181 @@ impl BlockReader for VirtioBlkDriver {
     #[inline]
     fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
         VirtioBlkDriver::read_sector(self, lba, buf)
+    }
+}
+
+impl BlockDevice for VirtioBlkDriver {
+    #[inline]
+    fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+        VirtioBlkDriver::write_sector(self, lba, buf)
+    }
+
+    #[inline]
+    fn flush(&mut self) -> Result<(), i64> {
+        VirtioBlkDriver::flush(self)
+    }
+
+    #[inline]
+    fn sector_count(&self) -> u64 {
+        self.capacity_sectors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::boxed::Box;
+    use std::thread;
+
+    #[repr(align(4096))]
+    struct AlignedDma([u8; DMA_LEN as usize]);
+
+    fn make_test_driver(
+        dma: &mut AlignedDma,
+        notify: &mut u16,
+        capacity_sectors: u64,
+        supports_flush: bool,
+    ) -> VirtioBlkDriver {
+        VirtioBlkDriver {
+            pci_dev_idx: 0,
+            iommu_cap: CapId(1),
+            iommu_kind: iommu_kind::ARM_SMMUV3,
+            capacity_sectors,
+            supports_flush,
+            common_cfg: ptr::null_mut(),
+            notify_addr: notify as *mut u16,
+            dma_va: dma.0.as_mut_ptr(),
+            dma_iova: DEFAULT_DMA_IOVA,
+            next_avail_idx: 0,
+            last_used_idx: 0,
+        }
+    }
+
+    #[test]
+    fn virtio_blk_identity_matching() {
+        assert!(is_virtio_blk_identity(0x1AF4_1001));
+        assert!(is_virtio_blk_identity(0x1AF4_1042));
+        assert!(!is_virtio_blk_identity(0x1AF4_1000));
+        assert!(!is_virtio_blk_identity(0x8086_1001));
+        assert!(!is_virtio_blk_identity(0));
+    }
+
+    #[test]
+    fn write_sector_bounds_and_flush_noop() {
+        let mut dma = Box::new(AlignedDma([0u8; DMA_LEN as usize]));
+        let mut notify = 0u16;
+        let mut drv = make_test_driver(&mut dma, &mut notify, 4, false);
+
+        let payload = [0xA5u8; SECTOR_SIZE];
+        assert_eq!(drv.write_sector(4, &payload), Err(errno::ERR_INVAL));
+        assert_eq!(drv.write_sector(u64::MAX, &payload), Err(errno::ERR_INVAL));
+
+        // When VIRTIO_BLK_F_FLUSH was not negotiated, flush() returns Ok(()) without touching queues.
+        assert_eq!(drv.flush(), Ok(()));
+        assert_eq!(drv.next_avail_idx, 0);
+        assert_eq!(<VirtioBlkDriver as BlockDevice>::sector_count(&drv), 4);
+    }
+
+    #[test]
+    fn write_sector_and_flush_descriptor_chains() {
+        let mut dma = Box::new(AlignedDma([0u8; DMA_LEN as usize]));
+        let mut notify = 0xFFFFu16;
+        let dma_addr = dma.0.as_mut_ptr() as usize;
+
+        let dev_thread = thread::spawn(move || {
+            let base = dma_addr as *mut u8;
+            let avail = unsafe { base.add(AVAIL_OFF) as *const VirtqAvail };
+            let used = unsafe { base.add(USED_OFF) as *mut VirtqUsed };
+            let descs = unsafe { base.add(DESC_OFF) as *const VirtqDesc };
+
+            // Wait for request 1 (write_sector).
+            for _ in 0..10_000_000 {
+                fence(Ordering::Acquire);
+                if unsafe { ptr::read_volatile(ptr::addr_of!((*avail).idx)) } == 1 {
+                    break;
+                }
+                spin_loop();
+            }
+            unsafe {
+                let hdr = ptr::read_volatile(base.add(REQ_HDR_OFF) as *const VirtioBlkReqHeader);
+                assert_eq!(hdr.req_type, VIRTIO_BLK_T_OUT);
+                assert_eq!(hdr.reserved, 0);
+                assert_eq!(hdr.sector, 3);
+
+                let d0 = ptr::read_volatile(descs.add(0));
+                let d1 = ptr::read_volatile(descs.add(1));
+                let d2 = ptr::read_volatile(descs.add(2));
+                assert_eq!(d0.addr, DEFAULT_DMA_IOVA + REQ_HDR_OFF as u64);
+                assert_eq!(d0.len, 16);
+                assert_eq!(d0.flags, VRING_DESC_F_NEXT);
+                assert_eq!(d0.next, 1);
+
+                assert_eq!(d1.addr, DEFAULT_DMA_IOVA + DATA_BUF_OFF as u64);
+                assert_eq!(d1.len, SECTOR_SIZE as u32);
+                assert_eq!(d1.flags, VRING_DESC_F_NEXT);
+                assert_eq!(d1.flags & VRING_DESC_F_WRITE, 0);
+                assert_eq!(d1.next, 2);
+
+                assert_eq!(d2.addr, DEFAULT_DMA_IOVA + STATUS_OFF as u64);
+                assert_eq!(d2.len, 1);
+                assert_eq!(d2.flags, VRING_DESC_F_WRITE);
+                assert_eq!(d2.next, 0);
+
+                for i in 0..SECTOR_SIZE {
+                    assert_eq!(ptr::read_volatile(base.add(DATA_BUF_OFF + i)), (i & 0xFF) as u8);
+                }
+
+                ptr::write_volatile(base.add(STATUS_OFF), VIRTIO_BLK_S_OK);
+                fence(Ordering::SeqCst);
+                ptr::write_volatile(ptr::addr_of_mut!((*used).idx), 1);
+                fence(Ordering::SeqCst);
+            }
+
+            // Wait for request 2 (flush).
+            for _ in 0..10_000_000 {
+                fence(Ordering::Acquire);
+                if unsafe { ptr::read_volatile(ptr::addr_of!((*avail).idx)) } == 2 {
+                    break;
+                }
+                spin_loop();
+            }
+            unsafe {
+                let hdr = ptr::read_volatile(base.add(REQ_HDR_OFF) as *const VirtioBlkReqHeader);
+                assert_eq!(hdr.req_type, VIRTIO_BLK_T_FLUSH);
+                assert_eq!(hdr.reserved, 0);
+                assert_eq!(hdr.sector, 0);
+
+                let d0 = ptr::read_volatile(descs.add(0));
+                let d1 = ptr::read_volatile(descs.add(1));
+                assert_eq!(d0.addr, DEFAULT_DMA_IOVA + REQ_HDR_OFF as u64);
+                assert_eq!(d0.len, 16);
+                assert_eq!(d0.flags, VRING_DESC_F_NEXT);
+                assert_eq!(d0.next, 1);
+
+                assert_eq!(d1.addr, DEFAULT_DMA_IOVA + STATUS_OFF as u64);
+                assert_eq!(d1.len, 1);
+                assert_eq!(d1.flags, VRING_DESC_F_WRITE);
+                assert_eq!(d1.next, 0);
+
+                ptr::write_volatile(base.add(STATUS_OFF), VIRTIO_BLK_S_OK);
+                fence(Ordering::SeqCst);
+                ptr::write_volatile(ptr::addr_of_mut!((*used).idx), 2);
+                fence(Ordering::SeqCst);
+            }
+        });
+
+        let mut drv = make_test_driver(&mut dma, &mut notify, 8, true);
+        let mut payload = [0u8; SECTOR_SIZE];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = (i & 0xFF) as u8;
+        }
+
+        let dev: &mut dyn BlockDevice = &mut drv;
+        assert_eq!(dev.sector_count(), 8);
+        assert_eq!(dev.write_sector(3, &payload), Ok(()));
+        assert_eq!(dev.flush(), Ok(()));
+
+        dev_thread.join().expect("mock virtio device thread failed");
+        assert_eq!(notify, 0);
     }
 }

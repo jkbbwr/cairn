@@ -9,13 +9,16 @@ use core::fmt::Write;
 
 use crate::ShellHost;
 use crate::commands::KNOWN_COMMANDS;
-use crate::highlight::{BOLD_CYAN, BOLD_GREEN, DIM_GRAY, RESET, render_highlighted};
+use crate::highlight::{BOLD_CYAN, BOLD_GREEN, CYAN, DIM_GRAY, RESET, render_highlighted};
 
 /// Maximum number of history entries retained by [`LineEditor`].
 pub const MAX_HISTORY: usize = 64;
 
 /// Fish-inspired prompt: `cairn` (bold cyan) + `▸ ` (bold green).
 pub const PROMPT: &str = "\x1b[1;36mcairn \x1b[1;32m▸ \x1b[0m";
+
+/// Visible display width (in characters) of [`PROMPT`]: `"cairn ▸ "`.
+const BASE_PROMPT_VISIBLE_WIDTH: usize = 8;
 
 /// Built-in autosuggestion templates used when history does not provide a match.
 const BUILTIN_SUGGESTIONS: &[&str] = &[
@@ -33,8 +36,19 @@ const BUILTIN_SUGGESTIONS: &[&str] = &[
     "blk info",
     "blk read 0",
     "ls /",
+    "ls /ext4",
     "cat /",
     "hexdump /",
+    "use ",
+    "put ",
+    "append ",
+    "tag ",
+    "seal ",
+    "rm ",
+    "snap ",
+    "rollback ",
+    "mkdir /ext4/",
+    "write /ext4/",
     "initrd",
     "revoke ",
     "test",
@@ -54,8 +68,8 @@ const DEFAULT_INITRD_BINS: &[&str] = &[
     "virtio-blk.elf",
 ];
 
-/// Default FAT filesystem paths offered for `ls`, `cat`, and `hexdump` tab completion.
-const DEFAULT_FS_PATHS: &[&str] = &["/", "/boot", "/boot/limine", "/EFI"];
+/// Default mounted filesystem paths offered for `ls`, `cat`, `use`, and `hexdump` tab completion.
+const DEFAULT_FS_PATHS: &[&str] = &["/", "/boot", "/boot/limine", "/EFI", "/ext4"];
 
 /// Dynamic context passed to [`LineEditor`] for syntax highlighting and tab completion.
 #[derive(Clone, Debug, Default)]
@@ -64,6 +78,12 @@ pub struct CompletionContext {
     pub aliases: Vec<String>,
     /// Bundled initrd ELF binary names (e.g. `ping.elf`, `pong.elf`, ...).
     pub initrd_bins: Vec<String>,
+    /// Live `cairn-store` object names (e.g. `httpd.conf`, `notes.md`).
+    pub store_objects: Vec<String>,
+    /// Live `cairn-store` tags formatted as `#label` or `key=val`.
+    pub store_tags: Vec<String>,
+    /// Live `cairn-store` snapshot names (e.g. `baseline`, `v1`).
+    pub store_snaps: Vec<String>,
 }
 
 /// Outcome of processing an input byte in [`LineEditor::handle_byte`].
@@ -101,6 +121,8 @@ pub struct LineEditor {
     buf: String,
     /// Byte offset inside `buf` (always on a valid UTF-8 char boundary).
     cursor: usize,
+    /// Optional active working scope label rendered in the prompt (`cairn [scope] ▸ `).
+    scope_label: String,
     history: Vec<String>,
     /// Current navigation index into `history` (`None` = editing live draft).
     history_pos: Option<usize>,
@@ -122,12 +144,56 @@ impl LineEditor {
         Self {
             buf: String::new(),
             cursor: 0,
+            scope_label: String::new(),
             history: Vec::new(),
             history_pos: None,
             saved_draft: String::new(),
             esc: EscState::Normal,
             search: None,
             last_was_cr: false,
+        }
+    }
+
+    /// Set the active working scope label shown in the prompt (`cairn [<label>] ▸ `).
+    /// Pass an empty string to restore the default `cairn ▸ ` prompt.
+    pub fn set_scope_label(&mut self, label: impl Into<String>) {
+        self.scope_label = label.into();
+    }
+
+    /// Current active scope label rendered in the prompt (empty when unscoped).
+    pub fn scope_label(&self) -> &str {
+        &self.scope_label
+    }
+
+    /// Exact visible character width of the current prompt (excluding ANSI escape codes).
+    pub fn prompt_visible_width(&self) -> usize {
+        if self.scope_label.is_empty() {
+            BASE_PROMPT_VISIBLE_WIDTH
+        } else {
+            // "cairn [" (7) + scope + "] ▸ " (4) = 11 + scope chars
+            BASE_PROMPT_VISIBLE_WIDTH + 3 + self.scope_label.chars().count()
+        }
+    }
+
+    /// Current visible 0-based terminal column of the edit cursor (prompt + prefix).
+    pub fn cursor_column(&self) -> usize {
+        self.prompt_visible_width() + self.buf[..self.cursor].chars().count()
+    }
+
+    /// Append the ANSI-styled prompt (including optional `[scope]`) into `out`.
+    pub fn render_prompt(&self, out: &mut String) {
+        if self.scope_label.is_empty() {
+            out.push_str(PROMPT);
+        } else {
+            out.push_str(BOLD_CYAN);
+            out.push_str("cairn ");
+            out.push_str(CYAN);
+            out.push('[');
+            out.push_str(&self.scope_label);
+            out.push_str("] ");
+            out.push_str(BOLD_GREEN);
+            out.push_str("▸ ");
+            out.push_str(RESET);
         }
     }
 
@@ -725,7 +791,86 @@ impl LineEditor {
                         pool.push("manifest".to_string());
                     }
                 }
-                "ls" | "cat" | "hexdump" => {
+                "ls" => {
+                    for t in &ctx.store_tags {
+                        pool.push(t.clone());
+                    }
+                    for &p in DEFAULT_FS_PATHS {
+                        pool.push(p.to_string());
+                    }
+                }
+                "use" => {
+                    for t in &ctx.store_tags {
+                        pool.push(t.clone());
+                    }
+                    pool.push("clear".to_string());
+                    for &p in DEFAULT_FS_PATHS {
+                        pool.push(p.to_string());
+                    }
+                }
+                "cat" => {
+                    for obj in &ctx.store_objects {
+                        pool.push(obj.clone());
+                    }
+                    for &p in DEFAULT_FS_PATHS {
+                        pool.push(p.to_string());
+                    }
+                }
+                "tag" => {
+                    if tok_idx == 1 {
+                        for obj in &ctx.store_objects {
+                            pool.push(obj.clone());
+                        }
+                    } else {
+                        for t in &ctx.store_tags {
+                            pool.push(alloc::format!("+{t}"));
+                            pool.push(alloc::format!("-{t}"));
+                        }
+                    }
+                }
+                "seal" | "append" => {
+                    if tok_idx == 1 {
+                        for obj in &ctx.store_objects {
+                            pool.push(obj.clone());
+                        }
+                    }
+                }
+                "rm" => {
+                    for obj in &ctx.store_objects {
+                        pool.push(obj.clone());
+                    }
+                    pool.push("/ext4".to_string());
+                }
+                "put" => {
+                    if tok_idx == 1 {
+                        for obj in &ctx.store_objects {
+                            pool.push(obj.clone());
+                        }
+                    } else if tok_idx >= 3 {
+                        for t in &ctx.store_tags {
+                            pool.push(t.clone());
+                        }
+                    }
+                }
+                "rollback" => {
+                    if tok_idx == 1 {
+                        for s in &ctx.store_snaps {
+                            pool.push(s.clone());
+                        }
+                    }
+                }
+                "snap" => {
+                    if tok_idx == 1 {
+                        pool.push("ls".to_string());
+                        pool.push("create".to_string());
+                    }
+                }
+                "mkdir" | "write" => {
+                    if tok_idx == 1 {
+                        pool.push("/ext4".to_string());
+                    }
+                }
+                "hexdump" => {
                     for &p in DEFAULT_FS_PATHS {
                         pool.push(p.to_string());
                     }
@@ -793,7 +938,7 @@ impl LineEditor {
         let alias_refs: Vec<&str> = ctx.aliases.iter().map(String::as_str).collect();
 
         out.push('\r');
-        out.push_str(PROMPT);
+        self.render_prompt(out);
         render_highlighted(&self.buf, &alias_refs, out);
 
         let ghost = if show_ghost && !self.buf.is_empty() {
@@ -872,6 +1017,9 @@ pub fn default_context(aliases: Vec<String>, initrd_bins: Vec<String>) -> Comple
             aliases
         },
         initrd_bins,
+        store_objects: Vec::new(),
+        store_tags: Vec::new(),
+        store_snaps: Vec::new(),
     }
 }
 
@@ -888,6 +1036,9 @@ mod tests {
                 "fault-probe.elf".into(),
                 "virtio-blk.elf".into(),
             ],
+            store_objects: vec!["httpd.conf".into(), "notes.md".into(), "httpd.log".into()],
+            store_tags: vec!["#config".into(), "app=httpd".into(), "#notes".into()],
+            store_snaps: vec!["baseline".into(), "pre-upgrade".into()],
         }
     }
 
@@ -1101,5 +1252,87 @@ mod tests {
         assert_eq!(ed.history().len(), MAX_HISTORY);
         assert_eq!(ed.history()[0], "cmd10");
         assert_eq!(ed.history()[MAX_HISTORY - 1], "cmd73");
+    }
+
+    #[test]
+    fn scope_prompt_width_rendering_and_store_tab_completion() {
+        let ctx = test_ctx();
+        let mut ed = LineEditor::new();
+
+        // Unscoped prompt: "cairn ▸ " (width 8).
+        assert_eq!(ed.prompt_visible_width(), 8);
+        let mut p = String::new();
+        ed.render_prompt(&mut p);
+        assert_eq!(p, PROMPT);
+
+        // Scoped prompt: "cairn [#config app=httpd] ▸ " (width 11 + 17 = 28).
+        ed.set_scope_label("#config app=httpd");
+        assert_eq!(ed.scope_label(), "#config app=httpd");
+        assert_eq!(ed.prompt_visible_width(), 11 + "#config app=httpd".len());
+        p.clear();
+        ed.render_prompt(&mut p);
+        assert!(p.contains("\x1b[36m[#config app=httpd] "));
+        assert!(p.contains("▸ "));
+
+        // Cursor math with scoped prompt stays exact.
+        feed(&mut ed, b"ls", &ctx);
+        assert_eq!(ed.cursor_column(), ed.prompt_visible_width() + 2);
+        feed(&mut ed, b"\x1b[D", &ctx);
+        assert_eq!(ed.cursor_column(), ed.prompt_visible_width() + 1);
+
+        // Clearing scope restores base prompt.
+        ed.set_scope_label("");
+        assert_eq!(ed.prompt_visible_width(), 8);
+
+        // Tab completion for live store objects: cat / tag / seal / rm / append.
+        feed(&mut ed, &[0x05, 0x15], &ctx);
+        let (_, out) = feed(&mut ed, b"cat htt\t", &ctx);
+        assert_eq!(ed.buffer(), "cat httpd.");
+        assert!(out.contains("httpd.conf"));
+        assert!(out.contains("httpd.log"));
+        feed(&mut ed, b"c\t", &ctx);
+        assert_eq!(ed.buffer(), "cat httpd.conf ");
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"seal not\t", &ctx);
+        assert_eq!(ed.buffer(), "seal notes.md ");
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"rm not\t", &ctx);
+        assert_eq!(ed.buffer(), "rm notes.md ");
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"append httpd.l\t", &ctx);
+        assert_eq!(ed.buffer(), "append httpd.log ");
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"tag not\t", &ctx);
+        assert_eq!(ed.buffer(), "tag notes.md ");
+
+        // Tab completion for ls/use tags and /ext4 path.
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"ls #co\t", &ctx);
+        assert_eq!(ed.buffer(), "ls #config ");
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"use app=\t", &ctx);
+        assert_eq!(ed.buffer(), "use app=httpd ");
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"ls /ex\t", &ctx);
+        assert_eq!(ed.buffer(), "ls /ext4 ");
+
+        // Tab completion for live snapshots & snap subcommands.
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"rollback ba\t", &ctx);
+        assert_eq!(ed.buffer(), "rollback baseline ");
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"snap c\t", &ctx);
+        assert_eq!(ed.buffer(), "snap create ");
+
+        // Built-in autosuggestion templates for storage verbs.
+        assert_eq!(ed.suggest("roll").as_deref(), Some("back "));
+        assert_eq!(ed.suggest("ls /e").as_deref(), Some("xt4"));
     }
 }

@@ -14,6 +14,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-ext4"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-fs",
+]
+
+[[package]]
 name = "cairn-fault-probe"
 version = "0.1.0"
 dependencies = [
@@ -34,10 +42,13 @@ name = "cairn-init"
 version = "0.1.0"
 dependencies = [
  "cairn-abi",
+ "cairn-ext4",
  "cairn-fs",
+ "cairn-posix",
  "cairn-rt",
  "cairn-sh",
  "cairn-std",
+ "cairn-store",
  "cairn-test",
 ]
 
@@ -67,6 +78,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-posix"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+]
+
+[[package]]
 name = "cairn-rt"
 version = "0.1.0"
 dependencies = [
@@ -86,6 +104,14 @@ version = "0.1.0"
 dependencies = [
  "cairn-abi",
  "cairn-rt",
+]
+
+[[package]]
+name = "cairn-store"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-fs",
 ]
 
 [[package]]

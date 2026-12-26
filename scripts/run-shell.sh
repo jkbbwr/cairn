@@ -59,9 +59,19 @@ BIN_DIR="$ROOT_DIR/target/$TARGET/debug"
 INITRD_STAGE="$ROOT_DIR/build/initrd-stage-$ARCH"
 INITRD_TAR="$ROOT_DIR/build/initrd-$ARCH.tar"
 ESP_DIR="$ROOT_DIR/build/esp-shell-$ARCH"
+EXT4_IMG="$ROOT_DIR/build/ext4-$ARCH.img"
+STORE_IMG="$ROOT_DIR/build/store-$ARCH.img"
 
 rm -rf "$INITRD_STAGE" "$INITRD_TAR" "$ESP_DIR"
 mkdir -p "$INITRD_STAGE" "$ESP_DIR/EFI/BOOT" "$ESP_DIR/boot/limine"
+
+# Create persistent 4 MiB raw disks only if absent so /ext4 & cairn-store survive reboots.
+if [[ ! -f "$EXT4_IMG" ]]; then
+    dd if=/dev/zero of="$EXT4_IMG" bs=1048576 count=4 status=none
+fi
+if [[ ! -f "$STORE_IMG" ]]; then
+    dd if=/dev/zero of="$STORE_IMG" bs=1048576 count=4 status=none
+fi
 
 cp "$ROOT_DIR/userspace/boot.tree" "$INITRD_STAGE/boot.tree"
 cp "$BIN_DIR/ping" "$INITRD_STAGE/ping.elf"
@@ -101,6 +111,10 @@ case "$ARCH" in
             -bios "$EDK2_FW"
             -drive "format=raw,file=fat:rw:$ESP_DIR,if=none,id=esp"
             -device virtio-blk-pci,drive=esp,disable-legacy=on,iommu_platform=on
+            -drive "format=raw,file=$EXT4_IMG,if=none,id=ext4disk"
+            -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
+            -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
+            -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
         )
         ;;
     x86_64)
@@ -117,6 +131,10 @@ case "$ARCH" in
             -drive "if=pflash,format=raw,readonly=on,file=$EDK2_FW"
             -drive "format=raw,file=fat:rw:$ESP_DIR,if=none,id=esp"
             -device virtio-blk-pci,drive=esp,disable-legacy=on,iommu_platform=on
+            -drive "format=raw,file=$EXT4_IMG,if=none,id=ext4disk"
+            -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
+            -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
+            -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
         )
         ;;
     riscv64)
@@ -134,6 +152,10 @@ case "$ARCH" in
             -drive "if=pflash,format=raw,file=$RISCV_VARS"
             -drive "format=raw,file=fat:rw:$ESP_DIR,if=none,id=esp"
             -device virtio-blk-pci,drive=esp,disable-legacy=on,iommu_platform=on
+            -drive "format=raw,file=$EXT4_IMG,if=none,id=ext4disk"
+            -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
+            -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
+            -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
         )
         ;;
 esac

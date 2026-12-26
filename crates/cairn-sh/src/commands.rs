@@ -9,7 +9,10 @@ use cairn_abi::{CapId, PAGE_SIZE, TrustTier};
 
 use crate::boottree::{parse_boot_tree, render_supervision_tree};
 use crate::editor::{CompletionContext, EditEvent, LineEditor};
-use crate::highlight::{BOLD_CYAN, BOLD_GREEN, BOLD_RED, BOLD_WHITE, DIM_GRAY, RESET, YELLOW};
+use crate::highlight::{
+    BOLD_CYAN, BOLD_GREEN, BOLD_MAGENTA, BOLD_RED, BOLD_WHITE, CYAN, DIM_GRAY, RESET, YELLOW,
+    split_kv_token,
+};
 use crate::{
     ShellDomainEntry, ShellHost, cap_kind_name, domain_state_name, errno_name, flight_event_name,
     format_cap_rights, iommu_kind_name, trust_tier_name,
@@ -34,6 +37,16 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "ls",
     "cat",
     "hexdump",
+    "use",
+    "put",
+    "append",
+    "tag",
+    "seal",
+    "rm",
+    "snap",
+    "rollback",
+    "mkdir",
+    "write",
     "initrd",
     "spawn",
     "revoke",
@@ -41,6 +54,60 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "shutdown",
     "exit",
 ];
+
+/// Persistent interactive shell session state (such as active `cairn-store` working scope).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShellState {
+    /// Active working scope tags set by `use` (auto-applied to `ls` queries and `put` objects).
+    pub scope: Vec<(String, String)>,
+}
+
+impl ShellState {
+    /// Render the active scope as a concise prompt label (e.g. `#config app=httpd`),
+    /// or an empty string when no scope is active.
+    pub fn scope_label(&self) -> String {
+        format_tags_inline(&self.scope)
+    }
+}
+
+/// Build a live [`CompletionContext`] by querying domains, initrd binaries, `cairn-store`
+/// objects/tags, and snapshots from `host`.
+pub fn build_completion_context<H: ShellHost>(host: &mut H) -> CompletionContext {
+    let domains = host.list_domains();
+    let mut aliases: Vec<String> = Vec::with_capacity(domains.len() * 2);
+    for d in &domains {
+        aliases.push(d.alias.clone());
+        aliases.push(format!("@{}", d.cap_id));
+    }
+    let initrd_bins: Vec<String> = host.list_initrd().into_iter().map(|(n, _)| n).collect();
+
+    let mut store_objects = Vec::new();
+    let mut store_tags = Vec::new();
+    if let Ok(objs) = host.store_query(&[]) {
+        for obj in objs {
+            store_objects.push(obj.name);
+            for (k, v) in &obj.tags {
+                let formatted = format_tag_pair(k, v);
+                if !store_tags.contains(&formatted) {
+                    store_tags.push(formatted);
+                }
+            }
+        }
+    }
+
+    let store_snaps: Vec<String> = host
+        .store_snap_list()
+        .map(|snaps| snaps.into_iter().map(|s| s.name).collect())
+        .unwrap_or_default();
+
+    CompletionContext {
+        aliases,
+        initrd_bins,
+        store_objects,
+        store_tags,
+        store_snaps,
+    }
+}
 
 /// Default memory quota for `spawn` when `--quota` is omitted (4 MiB).
 const DEFAULT_SPAWN_QUOTA_BYTES: u64 = 4 * 1024 * 1024;
@@ -86,23 +153,15 @@ pub fn run_shell<H: ShellHost>(host: &mut H) -> ! {
     );
     host.write_str(&banner);
 
+    let mut state = ShellState::default();
     let mut editor = LineEditor::new();
     loop {
-        let domains = host.list_domains();
-        let mut aliases: Vec<String> = Vec::with_capacity(domains.len() * 2);
-        for d in &domains {
-            aliases.push(d.alias.clone());
-            aliases.push(format!("@{}", d.cap_id));
-        }
-        let initrd_bins: Vec<String> = host.list_initrd().into_iter().map(|(n, _)| n).collect();
-        let ctx = CompletionContext {
-            aliases,
-            initrd_bins,
-        };
+        editor.set_scope_label(state.scope_label());
+        let ctx = build_completion_context(host);
 
         match editor.read_line(host, &ctx) {
             EditEvent::Submit(line) => {
-                exec_command(host, &line);
+                exec_command_with_state(host, &mut state, &line);
             }
             EditEvent::Cancel | EditEvent::Continue => {}
             EditEvent::Eof => {
@@ -113,8 +172,18 @@ pub fn run_shell<H: ShellHost>(host: &mut H) -> ! {
     }
 }
 
-/// Parse and execute a single command line against `host`.
+/// Parse and execute a single command line against `host` using a fresh default [`ShellState`].
 pub fn exec_command<H: ShellHost>(host: &mut H, line: &str) {
+    let mut state = ShellState::default();
+    exec_command_with_state(host, &mut state, line);
+}
+
+/// Parse and execute a single command line against `host` with persistent [`ShellState`].
+pub fn exec_command_with_state<H: ShellHost>(
+    host: &mut H,
+    state: &mut ShellState,
+    line: &str,
+) {
     let args = parse_args(line);
     let Some(cmd) = args.first().map(String::as_str) else {
         return;
@@ -140,9 +209,19 @@ pub fn exec_command<H: ShellHost>(host: &mut H, line: &str) {
         "lspci" => cmd_lspci(host),
         "iommu" => cmd_iommu(host),
         "blk" => cmd_blk(host, rest),
-        "ls" => cmd_ls(host, rest),
+        "ls" => cmd_ls(host, state, rest),
         "cat" => cmd_cat(host, rest),
         "hexdump" => cmd_hexdump(host, rest),
+        "use" => cmd_use(host, state, rest),
+        "put" => cmd_put(host, state, rest),
+        "append" => cmd_append(host, rest),
+        "tag" => cmd_tag(host, rest),
+        "seal" => cmd_seal(host, rest),
+        "rm" => cmd_rm(host, rest),
+        "snap" => cmd_snap(host, rest),
+        "rollback" => cmd_rollback(host, rest),
+        "mkdir" => cmd_mkdir(host, rest),
+        "write" => cmd_write(host, rest),
         "initrd" => cmd_initrd(host),
         "spawn" => cmd_spawn(host, rest),
         "revoke" => cmd_revoke(host, rest),
@@ -187,11 +266,21 @@ fn cmd_help<H: ShellHost>(host: &mut H) {
     let _ = writeln!(out, "    {BOLD_GREEN}lspci{RESET}                        List PCIe ECAM devices & VirtIO caps");
     let _ = writeln!(out, "    {BOLD_GREEN}iommu{RESET}                        Show active hardware IOMMU isolation status\n");
 
-    let _ = writeln!(out, "  {BOLD_CYAN}Block & FAT Filesystem{RESET}");
+    let _ = writeln!(out, "  {BOLD_CYAN}Storage (cairn-store & /ext4 Interop){RESET}");
+    let _ = writeln!(out, "    {BOLD_GREEN}use{RESET} [#label|k=v ...|clear]   Set or clear active tag scope in prompt");
+    let _ = writeln!(out, "    {BOLD_GREEN}ls{RESET} [#label|k=v...|/path]     Query store objects or list /boot, /ext4 dir");
+    let _ = writeln!(out, "    {BOLD_GREEN}cat{RESET} <name|/path>             Print store object or /path file contents");
+    let _ = writeln!(out, "    {BOLD_GREEN}put{RESET} <name> <text> [tags...]  Save store object (auto-tags active scope)");
+    let _ = writeln!(out, "    {BOLD_GREEN}append{RESET} <name> <text>         Append text to an existing store object");
+    let _ = writeln!(out, "    {BOLD_GREEN}tag{RESET} <name> [+...|-...]       Show or edit #label / k=v tags on an object");
+    let _ = writeln!(out, "    {BOLD_GREEN}seal{RESET} <name>                  Seal store object immutable");
+    let _ = writeln!(out, "    {BOLD_GREEN}rm{RESET} <name|/ext4/...>          Delete store object or /ext4 entry");
+    let _ = writeln!(out, "    {BOLD_GREEN}snap{RESET} [ls|<name>]             List or create O(1) CoW store snapshots");
+    let _ = writeln!(out, "    {BOLD_GREEN}rollback{RESET} <name>              Roll back store atomically to a snapshot");
+    let _ = writeln!(out, "    {BOLD_GREEN}mkdir{RESET} </ext4/...>            Create a directory on RW /ext4 volume");
+    let _ = writeln!(out, "    {BOLD_GREEN}write{RESET} </ext4/...> <text>     Write a file on RW /ext4 volume");
     let _ = writeln!(out, "    {BOLD_GREEN}blk info{RESET}                     Block device capacity, IOMMU & FS summary");
     let _ = writeln!(out, "    {BOLD_GREEN}blk read{RESET} <lba>               Hex+ASCII dump of a 512-byte disk sector");
-    let _ = writeln!(out, "    {BOLD_GREEN}ls{RESET} [path]                    List FAT directory entries (default: /)");
-    let _ = writeln!(out, "    {BOLD_GREEN}cat{RESET} <path>                   Print file contents from FAT disk");
     let _ = writeln!(out, "    {BOLD_GREEN}hexdump{RESET} <path> [bytes]       Hex+ASCII dump of a file (default: 512B)\n");
 
     let _ = writeln!(out, "  {BOLD_CYAN}Domains & Lifecycle{RESET}");
@@ -720,28 +809,95 @@ fn cmd_blk<H: ShellHost>(host: &mut H, args: &[String]) {
     }
 }
 
-fn cmd_ls<H: ShellHost>(host: &mut H, args: &[String]) {
-    let path = args.first().map(String::as_str).unwrap_or("/");
-    match host.fs_ls(path) {
-        Ok(entries) => {
-            let mut out = String::new();
-            let _ = writeln!(out, "{BOLD_WHITE}Directory {BOLD_CYAN}{path}{RESET}:");
-            if entries.is_empty() {
-                let _ = writeln!(out, "  {DIM_GRAY}(empty){RESET}");
-            } else {
-                for e in &entries {
-                    if e.is_dir {
-                        let _ = writeln!(out, "  {DIM_GRAY}<DIR>{RESET}  {:>9}  {BOLD_CYAN}{}/{RESET}", "-", e.name);
+fn cmd_ls<H: ShellHost>(host: &mut H, state: &ShellState, args: &[String]) {
+    if let Some(first) = args.first().map(String::as_str) {
+        if first.starts_with('/') {
+            match host.fs_ls(first) {
+                Ok(entries) => {
+                    let mut out = String::new();
+                    let _ = writeln!(out, "{BOLD_WHITE}Directory {BOLD_CYAN}{first}{RESET}:");
+                    if entries.is_empty() {
+                        let _ = writeln!(out, "  {DIM_GRAY}(empty){RESET}");
                     } else {
-                        let _ = writeln!(out, "  {DIM_GRAY}FILE {RESET}  {:>9}  {}", e.size, e.name);
+                        for e in &entries {
+                            if e.is_dir {
+                                let _ = writeln!(
+                                    out,
+                                    "  {DIM_GRAY}<DIR>{RESET}  {:>9}  {BOLD_CYAN}{}/{RESET}",
+                                    "-", e.name
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "  {DIM_GRAY}FILE {RESET}  {:>9}  {}",
+                                    e.size, e.name
+                                );
+                            }
+                        }
                     }
+                    host.write_str(&out);
+                }
+                Err(e) => {
+                    host.write_str(&format!(
+                        "{BOLD_RED}ls:{RESET} '{first}' failed: {} ({e})\n",
+                        errno_name(e)
+                    ));
+                }
+            }
+            return;
+        }
+    }
+
+    let mut arg_filters = Vec::with_capacity(args.len());
+    for arg in args {
+        match parse_tag_token(arg) {
+            Some(pair) => arg_filters.push(pair),
+            None => {
+                host.write_str(&format!(
+                    "{BOLD_RED}ls:{RESET} invalid filter '{arg}' (use /path, #label, or key=val)\n"
+                ));
+                return;
+            }
+        }
+    }
+
+    let merged = merge_tags(&state.scope, &arg_filters);
+    let filter_refs: Vec<(&str, &str)> = merged
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    match host.store_query(&filter_refs) {
+        Ok(objs) => {
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "{BOLD_WHITE}{:<20} {:>8} {:>5}  {:<7} {}{RESET}",
+                "NAME", "SIZE", "GEN", "FLAGS", "TAGS"
+            );
+            if objs.is_empty() {
+                let _ = writeln!(out, "  {DIM_GRAY}(no matching objects){RESET}");
+            } else {
+                for obj in &objs {
+                    let size_str = format_human_size(obj.size);
+                    let flags_col = if obj.sealed {
+                        format!("{YELLOW}{:<7}{RESET}", "SEALED")
+                    } else {
+                        format!("{DIM_GRAY}{:<7}{RESET}", "-")
+                    };
+                    let tags_col = format_tags_colored(&obj.tags);
+                    let _ = writeln!(
+                        out,
+                        "{BOLD_CYAN}{:<20}{RESET} {:>8} {:>5}  {} {}",
+                        obj.name, size_str, obj.generation, flags_col, tags_col
+                    );
                 }
             }
             host.write_str(&out);
         }
         Err(e) => {
             host.write_str(&format!(
-                "{BOLD_RED}ls:{RESET} '{path}' failed: {} ({e})\n",
+                "{BOLD_RED}ls:{RESET} store query failed: {} ({e})\n",
                 errno_name(e)
             ));
         }
@@ -749,28 +905,445 @@ fn cmd_ls<H: ShellHost>(host: &mut H, args: &[String]) {
 }
 
 fn cmd_cat<H: ShellHost>(host: &mut H, args: &[String]) {
-    let Some(path) = args.first().map(String::as_str) else {
-        host.write_str("usage: cat <path>\n");
+    let Some(target) = args.first().map(String::as_str) else {
+        host.write_str("usage: cat <name|/path>\n");
         return;
     };
-    match host.fs_cat(path, MAX_CAT_BYTES) {
-        Ok(bytes) => {
-            let mut out = String::with_capacity(bytes.len() + 1);
-            for &b in &bytes {
-                if b == b'\n' || b == b'\r' || b == b'\t' || (0x20..=0x7e).contains(&b) {
-                    out.push(b as char);
-                } else {
-                    out.push('.');
+    if target.starts_with('/') {
+        match host.fs_cat(target, MAX_CAT_BYTES) {
+            Ok(bytes) => {
+                let mut out = String::with_capacity(bytes.len() + 1);
+                for &b in &bytes {
+                    if b == b'\n' || b == b'\r' || b == b'\t' || (0x20..=0x7e).contains(&b) {
+                        out.push(b as char);
+                    } else {
+                        out.push('.');
+                    }
                 }
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                host.write_str(&out);
             }
-            if !out.ends_with('\n') {
-                out.push('\n');
+            Err(e) => {
+                host.write_str(&format!(
+                    "{BOLD_RED}cat:{RESET} '{target}' failed: {} ({e})\n",
+                    errno_name(e)
+                ));
             }
-            host.write_str(&out);
+        }
+        return;
+    }
+
+    match host.store_get(target) {
+        Ok(bytes) => {
+            if let Some(text) = as_printable_utf8(&bytes) {
+                let mut out = String::with_capacity(text.len() + 1);
+                out.push_str(text);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                host.write_str(&out);
+            } else {
+                let mut out = String::new();
+                let _ = writeln!(
+                    out,
+                    "{DIM_GRAY}{target} ({} binary bytes):{RESET}",
+                    bytes.len()
+                );
+                format_hex_dump(&bytes, 0, &mut out);
+                host.write_str(&out);
+            }
         }
         Err(e) => {
             host.write_str(&format!(
-                "{BOLD_RED}cat:{RESET} '{path}' failed: {} ({e})\n",
+                "{BOLD_RED}cat:{RESET} '{target}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_use<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) {
+    if args.is_empty()
+        || (args.len() == 1 && matches!(args[0].as_str(), "/" | "clear" | "none"))
+    {
+        state.scope.clear();
+        host.write_str(&format!("{DIM_GRAY}scope cleared{RESET}\n"));
+        return;
+    }
+
+    let mut next_scope = Vec::with_capacity(args.len());
+    for arg in args {
+        match parse_tag_token(arg) {
+            Some(pair) => next_scope.push(pair),
+            None => {
+                host.write_str(&format!(
+                    "{BOLD_RED}use:{RESET} invalid tag '{arg}' (expected #label or key=val)\n"
+                ));
+                return;
+            }
+        }
+    }
+    state.scope = merge_tags(&[], &next_scope);
+    host.write_str(&format!(
+        "{BOLD_GREEN}scope:{RESET} {}\n",
+        format_tags_colored(&state.scope)
+    ));
+}
+
+fn cmd_put<H: ShellHost>(host: &mut H, state: &ShellState, args: &[String]) {
+    if args.len() < 2 {
+        host.write_str("usage: put <name> <text> [#label|key=val ...]\n");
+        return;
+    }
+    let name = args[0].as_str();
+    if name.starts_with('/') {
+        host.write_str(&format!(
+            "{BOLD_RED}put:{RESET} '{name}' looks like a filesystem path (use 'write /ext4/...' for ext4 files)\n"
+        ));
+        return;
+    }
+    let text = args[1].as_str();
+
+    let mut inline_tags = Vec::with_capacity(args.len().saturating_sub(2));
+    for arg in &args[2..] {
+        match parse_tag_token(arg) {
+            Some(pair) => inline_tags.push(pair),
+            None => {
+                host.write_str(&format!(
+                    "{BOLD_RED}put:{RESET} invalid tag '{arg}' (expected #label or key=val)\n"
+                ));
+                return;
+            }
+        }
+    }
+
+    let merged = merge_tags(&state.scope, &inline_tags);
+    let tag_refs: Vec<(&str, &str)> = merged
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    match host.store_put(name, &tag_refs, text.as_bytes()) {
+        Ok(id) => {
+            if merged.is_empty() {
+                host.write_str(&format!(
+                    "{BOLD_GREEN}saved{RESET} {BOLD_CYAN}{name}{RESET} (id=#{id}, {} bytes)\n",
+                    text.len()
+                ));
+            } else {
+                host.write_str(&format!(
+                    "{BOLD_GREEN}saved{RESET} {BOLD_CYAN}{name}{RESET} (id=#{id}, {} bytes, {})\n",
+                    text.len(),
+                    format_tags_colored(&merged)
+                ));
+            }
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}put:{RESET} '{name}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_append<H: ShellHost>(host: &mut H, args: &[String]) {
+    if args.len() < 2 {
+        host.write_str("usage: append <name> <text>\n");
+        return;
+    }
+    let name = args[0].as_str();
+    let payload = args[1..].join(" ");
+    match host.store_append(name, payload.as_bytes()) {
+        Ok(()) => {
+            host.write_str(&format!(
+                "{BOLD_GREEN}appended{RESET} {} bytes to {BOLD_CYAN}{name}{RESET}\n",
+                payload.len()
+            ));
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}append:{RESET} '{name}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_tag<H: ShellHost>(host: &mut H, args: &[String]) {
+    let Some(name) = args.first().map(String::as_str) else {
+        host.write_str("usage: tag <name> [+#label|+key=val|-#label|-key=val|-key ...]\n");
+        return;
+    };
+
+    if args.len() == 1 {
+        match host.store_query(&[]) {
+            Ok(objs) => match objs.into_iter().find(|o| o.name == name) {
+                Some(obj) => {
+                    if obj.tags.is_empty() {
+                        host.write_str(&format!(
+                            "{BOLD_CYAN}{name}{RESET}: {DIM_GRAY}(no tags){RESET}\n"
+                        ));
+                    } else {
+                        host.write_str(&format!(
+                            "{BOLD_CYAN}{name}{RESET}: {}\n",
+                            format_tags_colored(&obj.tags)
+                        ));
+                    }
+                }
+                None => {
+                    host.write_str(&format!("{BOLD_RED}tag:{RESET} object '{name}' not found\n"));
+                }
+            },
+            Err(e) => {
+                host.write_str(&format!(
+                    "{BOLD_RED}tag:{RESET} '{name}' failed: {} ({e})\n",
+                    errno_name(e)
+                ));
+            }
+        }
+        return;
+    }
+
+    let mut add_owned: Vec<(String, String)> = Vec::new();
+    let mut rem_owned: Vec<(String, String)> = Vec::new();
+    for arg in &args[1..] {
+        match parse_tag_edit_token(arg) {
+            Ok(TagEdit::Add(k, v)) => add_owned.push((k, v)),
+            Ok(TagEdit::RemoveExact(k, v)) => rem_owned.push((k, v)),
+            Ok(TagEdit::RemoveKeyOrLabel(key)) => {
+                rem_owned.push(("tag".to_string(), key.clone()));
+                rem_owned.push((key, String::new()));
+            }
+            Err(msg) => {
+                host.write_str(&format!("{BOLD_RED}tag:{RESET} {msg}\n"));
+                return;
+            }
+        }
+    }
+
+    let add_refs: Vec<(&str, &str)> = add_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let rem_refs: Vec<(&str, &str)> = rem_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    match host.store_tag_edit(name, &add_refs, &rem_refs) {
+        Ok(updated) => {
+            if updated.is_empty() {
+                host.write_str(&format!(
+                    "{BOLD_GREEN}tagged{RESET} {BOLD_CYAN}{name}{RESET}: {DIM_GRAY}(no tags){RESET}\n"
+                ));
+            } else {
+                host.write_str(&format!(
+                    "{BOLD_GREEN}tagged{RESET} {BOLD_CYAN}{name}{RESET}: {}\n",
+                    format_tags_colored(&updated)
+                ));
+            }
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}tag:{RESET} '{name}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_seal<H: ShellHost>(host: &mut H, args: &[String]) {
+    let Some(name) = args.first().map(String::as_str) else {
+        host.write_str("usage: seal <name>\n");
+        return;
+    };
+    match host.store_seal(name) {
+        Ok(()) => {
+            host.write_str(&format!(
+                "{BOLD_GREEN}sealed{RESET} {BOLD_CYAN}{name}{RESET} {YELLOW}[IMMUTABLE]{RESET}\n"
+            ));
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}seal:{RESET} '{name}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_rm<H: ShellHost>(host: &mut H, args: &[String]) {
+    let Some(target) = args.first().map(String::as_str) else {
+        host.write_str("usage: rm <name|/ext4/...>\n");
+        return;
+    };
+    if target.starts_with("/ext4") {
+        match host.ext4_rm(target) {
+            Ok(()) => {
+                host.write_str(&format!(
+                    "{BOLD_GREEN}removed{RESET} {BOLD_CYAN}{target}{RESET}\n"
+                ));
+            }
+            Err(e) => {
+                host.write_str(&format!(
+                    "{BOLD_RED}rm:{RESET} '{target}' failed: {} ({e})\n",
+                    errno_name(e)
+                ));
+            }
+        }
+        return;
+    }
+    if target.starts_with('/') {
+        host.write_str(&format!(
+            "{BOLD_RED}rm:{RESET} '{target}' is not under /ext4 (only /ext4 paths and cairn-store objects can be removed)\n"
+        ));
+        return;
+    }
+
+    match host.store_delete(target) {
+        Ok(()) => {
+            host.write_str(&format!(
+                "{BOLD_GREEN}deleted{RESET} {BOLD_CYAN}{target}{RESET}\n"
+            ));
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}rm:{RESET} '{target}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_snap<H: ShellHost>(host: &mut H, args: &[String]) {
+    match args.first().map(String::as_str) {
+        None | Some("ls") => match host.store_snap_list() {
+            Ok(snaps) => {
+                let mut out = String::new();
+                let _ = writeln!(
+                    out,
+                    "{BOLD_WHITE}{:<20} {:>6} {:>9}{RESET}",
+                    "NAME", "TXG", "OBJECTS"
+                );
+                if snaps.is_empty() {
+                    let _ = writeln!(out, "  {DIM_GRAY}(no snapshots){RESET}");
+                } else {
+                    for s in &snaps {
+                        let _ = writeln!(
+                            out,
+                            "{BOLD_CYAN}{:<20}{RESET} {:>6} {:>9}",
+                            s.name, s.txg, s.object_count
+                        );
+                    }
+                }
+                host.write_str(&out);
+            }
+            Err(e) => {
+                host.write_str(&format!(
+                    "{BOLD_RED}snap:{RESET} list failed: {} ({e})\n",
+                    errno_name(e)
+                ));
+            }
+        },
+        Some("create") => {
+            let Some(name) = args.get(1).map(String::as_str) else {
+                host.write_str("usage: snap [ls|<name>|create <name>]\n");
+                return;
+            };
+            create_snapshot(host, name);
+        }
+        Some(name) => create_snapshot(host, name),
+    }
+}
+
+fn create_snapshot<H: ShellHost>(host: &mut H, name: &str) {
+    match host.store_snap_create(name) {
+        Ok(txg) => {
+            host.write_str(&format!(
+                "{BOLD_GREEN}snapshot{RESET} {BOLD_CYAN}{name}{RESET} created (txg={txg})\n"
+            ));
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}snap:{RESET} create '{name}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_rollback<H: ShellHost>(host: &mut H, args: &[String]) {
+    let Some(name) = args.first().map(String::as_str) else {
+        host.write_str("usage: rollback <snapshot>\n");
+        return;
+    };
+    match host.store_rollback(name) {
+        Ok(()) => {
+            host.write_str(&format!(
+                "{BOLD_GREEN}rolled back{RESET} store to snapshot {BOLD_CYAN}{name}{RESET}\n"
+            ));
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}rollback:{RESET} '{name}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_mkdir<H: ShellHost>(host: &mut H, args: &[String]) {
+    let Some(path) = args.first().map(String::as_str) else {
+        host.write_str("usage: mkdir </ext4/...>\n");
+        return;
+    };
+    if !path.starts_with("/ext4") {
+        host.write_str(&format!(
+            "{BOLD_RED}mkdir:{RESET} path must be under /ext4 (got '{path}')\n"
+        ));
+        return;
+    }
+    match host.ext4_mkdir(path) {
+        Ok(()) => {
+            host.write_str(&format!(
+                "{BOLD_GREEN}created{RESET} directory {BOLD_CYAN}{path}{RESET}\n"
+            ));
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}mkdir:{RESET} '{path}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_write<H: ShellHost>(host: &mut H, args: &[String]) {
+    if args.len() < 2 {
+        host.write_str("usage: write </ext4/...> <text>\n");
+        return;
+    }
+    let path = args[0].as_str();
+    if !path.starts_with("/ext4") {
+        host.write_str(&format!(
+            "{BOLD_RED}write:{RESET} path must be under /ext4 (got '{path}')\n"
+        ));
+        return;
+    }
+    let payload = args[1..].join(" ");
+    match host.ext4_write(path, payload.as_bytes()) {
+        Ok(()) => {
+            host.write_str(&format!(
+                "{BOLD_GREEN}wrote{RESET} {} bytes to {BOLD_CYAN}{path}{RESET}\n",
+                payload.len()
+            ));
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}write:{RESET} '{path}' failed: {} ({e})\n",
                 errno_name(e)
             ));
         }
@@ -984,6 +1557,146 @@ fn cmd_test<H: ShellHost>(host: &mut H) {
 }
 
 // --- Parsing & Formatting Helpers ---
+
+/// Parse an inline tag token:
+/// - `#foo` -> `Some(("tag", "foo"))`
+/// - `key=val` or `key:val` (non-empty key & val, not starting with `/`, `-`, `+`, `#`) -> `Some((key, val))`
+pub fn parse_tag_token(tok: &str) -> Option<(String, String)> {
+    if let Some(label) = tok.strip_prefix('#') {
+        if !label.is_empty() {
+            return Some(("tag".to_string(), label.to_string()));
+        }
+        return None;
+    }
+    split_kv_token(tok).map(|(k, _, v)| (k.to_string(), v.to_string()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TagEdit {
+    Add(String, String),
+    RemoveExact(String, String),
+    RemoveKeyOrLabel(String),
+}
+
+fn parse_tag_edit_token(tok: &str) -> Result<TagEdit, String> {
+    if let Some(rest) = tok.strip_prefix('+') {
+        if rest.is_empty() {
+            return Err("empty '+' tag modifier".to_string());
+        }
+        if let Some(label) = rest.strip_prefix('#') {
+            if label.is_empty() {
+                return Err(format!("invalid tag modifier '{tok}'"));
+            }
+            return Ok(TagEdit::Add("tag".to_string(), label.to_string()));
+        }
+        if let Some((k, _, v)) = split_kv_token(rest) {
+            return Ok(TagEdit::Add(k.to_string(), v.to_string()));
+        }
+        if !rest.contains('=') && !rest.contains(':') {
+            return Ok(TagEdit::Add("tag".to_string(), rest.to_string()));
+        }
+        return Err(format!(
+            "invalid tag modifier '{tok}' (expected +#label or +key=val)"
+        ));
+    }
+
+    if let Some(rest) = tok.strip_prefix('-') {
+        if rest.is_empty() {
+            return Err("empty '-' tag modifier".to_string());
+        }
+        if let Some(label) = rest.strip_prefix('#') {
+            if label.is_empty() {
+                return Err(format!("invalid tag modifier '{tok}'"));
+            }
+            return Ok(TagEdit::RemoveExact("tag".to_string(), label.to_string()));
+        }
+        if let Some((k, _, v)) = split_kv_token(rest) {
+            return Ok(TagEdit::RemoveExact(k.to_string(), v.to_string()));
+        }
+        if !rest.contains('=') && !rest.contains(':') {
+            return Ok(TagEdit::RemoveKeyOrLabel(rest.to_string()));
+        }
+        return Err(format!(
+            "invalid tag modifier '{tok}' (expected -#label, -key=val, or -key)"
+        ));
+    }
+
+    Err(format!(
+        "invalid tag modifier '{tok}' (must start with '+' or '-')"
+    ))
+}
+
+/// Merge base tags (e.g. active working scope) with overlay tags (e.g. inline args).
+/// Deduplicates bare `#label` tags and lets overlay `key=val` override matching `key`.
+fn merge_tags(base: &[(String, String)], overlay: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::with_capacity(base.len() + overlay.len());
+    for (k, v) in base.iter().chain(overlay.iter()) {
+        if k == "tag" {
+            if !out.iter().any(|(ek, ev)| ek == "tag" && ev == v) {
+                out.push((k.clone(), v.clone()));
+            }
+        } else if let Some(slot) = out.iter_mut().find(|(ek, _)| ek == k) {
+            slot.1 = v.clone();
+        } else {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    out
+}
+
+/// Format a single `(key, val)` tag pair cleanly (`#foo` for `tag=foo`, `key=val` otherwise).
+pub fn format_tag_pair(key: &str, val: &str) -> String {
+    if key == "tag" {
+        format!("#{val}")
+    } else {
+        format!("{key}={val}")
+    }
+}
+
+/// Format a slice of tags as plain space-separated inline tokens (`#config app=httpd`).
+pub fn format_tags_inline(tags: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (i, (k, v)) in tags.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if k == "tag" {
+            out.push('#');
+            out.push_str(v);
+        } else {
+            out.push_str(k);
+            out.push('=');
+            out.push_str(v);
+        }
+    }
+    out
+}
+
+fn format_tags_colored(tags: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (i, (k, v)) in tags.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if k == "tag" {
+            let _ = write!(out, "{BOLD_MAGENTA}#{v}{RESET}");
+        } else {
+            let _ = write!(out, "{CYAN}{k}{RESET}{DIM_GRAY}={RESET}{v}");
+        }
+    }
+    out
+}
+
+fn as_printable_utf8(bytes: &[u8]) -> Option<&str> {
+    let s = core::str::from_utf8(bytes).ok()?;
+    if s.chars()
+        .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+    {
+        Some(s)
+    } else {
+        None
+    }
+}
 
 /// Split a shell command line into arguments, respecting single and double quotes.
 pub fn parse_args(line: &str) -> Vec<String> {
@@ -1203,7 +1916,27 @@ mod tests {
     use alloc::vec;
     use cairn_abi::{FlightRecord, cap_rights, errno, flight_event, iommu_kind};
 
-    use crate::{ShellCapEntry, ShellFsEntry, ShellPciDev, ShellSysInfo, ShellTapSnapshot};
+    use crate::{
+        ShellCapEntry, ShellFsEntry, ShellPciDev, ShellStoreObj, ShellStoreSnap, ShellSysInfo,
+        ShellTapSnapshot,
+    };
+
+    #[derive(Clone)]
+    struct MockStoreEntry {
+        id: u64,
+        name: String,
+        generation: u64,
+        sealed: bool,
+        tags: Vec<(String, String)>,
+        data: Vec<u8>,
+    }
+
+    #[derive(Clone)]
+    struct MockSnap {
+        name: String,
+        txg: u64,
+        entries: Vec<MockStoreEntry>,
+    }
 
     struct MockHost {
         rx: VecDeque<u8>,
@@ -1216,6 +1949,12 @@ mod tests {
         revoked: Vec<CapId>,
         deny_revoke: bool,
         boot_tree: Option<String>,
+        store: Vec<MockStoreEntry>,
+        snaps: Vec<MockSnap>,
+        next_obj_id: u64,
+        txg: u64,
+        ext4_dirs: Vec<String>,
+        ext4_files: Vec<(String, Vec<u8>)>,
     }
 
     impl MockHost {
@@ -1294,6 +2033,12 @@ mod tests {
                 revoked: Vec::new(),
                 deny_revoke: false,
                 boot_tree: None,
+                store: Vec::new(),
+                snaps: Vec::new(),
+                next_obj_id: 1,
+                txg: 1,
+                ext4_dirs: vec!["/ext4".into()],
+                ext4_files: Vec::new(),
             }
         }
 
@@ -1421,7 +2166,38 @@ mod tests {
             Ok(buf)
         }
 
-        fn fs_ls(&mut self, _path: &str) -> Result<Vec<ShellFsEntry>, i64> {
+        fn fs_ls(&mut self, path: &str) -> Result<Vec<ShellFsEntry>, i64> {
+            if path.starts_with("/ext4") {
+                let norm = path.trim_end_matches('/');
+                if !self.ext4_dirs.iter().any(|d| d == norm) {
+                    return Err(errno::ERR_INVAL);
+                }
+                let prefix = format!("{norm}/");
+                let mut entries = Vec::new();
+                for d in &self.ext4_dirs {
+                    if let Some(rest) = d.strip_prefix(&prefix) {
+                        if !rest.is_empty() && !rest.contains('/') {
+                            entries.push(ShellFsEntry {
+                                name: rest.into(),
+                                size: 0,
+                                is_dir: true,
+                            });
+                        }
+                    }
+                }
+                for (f, data) in &self.ext4_files {
+                    if let Some(rest) = f.strip_prefix(&prefix) {
+                        if !rest.is_empty() && !rest.contains('/') {
+                            entries.push(ShellFsEntry {
+                                name: rest.into(),
+                                size: data.len() as u32,
+                                is_dir: false,
+                            });
+                        }
+                    }
+                }
+                return Ok(entries);
+            }
             Ok(vec![
                 ShellFsEntry {
                     name: "boot".into(),
@@ -1437,6 +2213,12 @@ mod tests {
         }
 
         fn fs_cat(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>, i64> {
+            if path.starts_with("/ext4") {
+                if let Some((_, data)) = self.ext4_files.iter().find(|(p, _)| p == path) {
+                    return Ok(data[..data.len().min(max_bytes)].to_vec());
+                }
+                return Err(errno::ERR_INVAL);
+            }
             if path == "/README.TXT" {
                 let data = b"Hello from Cairn!\n";
                 Ok(data[..data.len().min(max_bytes)].to_vec())
@@ -1447,6 +2229,204 @@ mod tests {
 
         fn boot_tree_source(&mut self) -> Option<String> {
             self.boot_tree.clone()
+        }
+
+        fn store_query(&mut self, filters: &[(&str, &str)]) -> Result<Vec<ShellStoreObj>, i64> {
+            let mut out = Vec::new();
+            for e in &self.store {
+                let matches = filters
+                    .iter()
+                    .all(|(fk, fv)| e.tags.iter().any(|(k, v)| k == fk && v == fv));
+                if matches {
+                    out.push(ShellStoreObj {
+                        id: e.id,
+                        name: e.name.clone(),
+                        size: e.data.len() as u64,
+                        generation: e.generation,
+                        sealed: e.sealed,
+                        tags: e.tags.clone(),
+                    });
+                }
+            }
+            Ok(out)
+        }
+
+        fn store_put(
+            &mut self,
+            name: &str,
+            tags: &[(&str, &str)],
+            data: &[u8],
+        ) -> Result<u64, i64> {
+            self.txg += 1;
+            let owned_tags: Vec<(String, String)> = tags
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect();
+            if let Some(existing) = self.store.iter_mut().find(|e| e.name == name) {
+                if existing.sealed {
+                    return Err(errno::ERR_PERM);
+                }
+                existing.generation += 1;
+                existing.tags = owned_tags;
+                existing.data = data.to_vec();
+                return Ok(existing.id);
+            }
+            let id = self.next_obj_id;
+            self.next_obj_id += 1;
+            self.store.push(MockStoreEntry {
+                id,
+                name: name.into(),
+                generation: 1,
+                sealed: false,
+                tags: owned_tags,
+                data: data.to_vec(),
+            });
+            Ok(id)
+        }
+
+        fn store_append(&mut self, name: &str, data: &[u8]) -> Result<(), i64> {
+            let Some(entry) = self.store.iter_mut().find(|e| e.name == name) else {
+                return Err(errno::ERR_INVAL);
+            };
+            if entry.sealed {
+                return Err(errno::ERR_PERM);
+            }
+            self.txg += 1;
+            entry.generation += 1;
+            entry.data.extend_from_slice(data);
+            Ok(())
+        }
+
+        fn store_get(&mut self, name: &str) -> Result<Vec<u8>, i64> {
+            self.store
+                .iter()
+                .find(|e| e.name == name)
+                .map(|e| e.data.clone())
+                .ok_or(errno::ERR_INVAL)
+        }
+
+        fn store_tag_edit(
+            &mut self,
+            name: &str,
+            add: &[(&str, &str)],
+            remove: &[(&str, &str)],
+        ) -> Result<Vec<(String, String)>, i64> {
+            let Some(entry) = self.store.iter_mut().find(|e| e.name == name) else {
+                return Err(errno::ERR_INVAL);
+            };
+            if entry.sealed {
+                return Err(errno::ERR_PERM);
+            }
+            for (rk, rv) in remove {
+                if rv.is_empty() {
+                    entry
+                        .tags
+                        .retain(|(k, v)| !(k == rk || (k == "tag" && v == rk)));
+                } else {
+                    entry.tags.retain(|(k, v)| !(k == rk && v == rv));
+                }
+            }
+            for (ak, av) in add {
+                if *ak == "tag" {
+                    if !entry.tags.iter().any(|(k, v)| k == "tag" && v == av) {
+                        entry.tags.push(((*ak).into(), (*av).into()));
+                    }
+                } else if let Some(slot) = entry.tags.iter_mut().find(|(k, _)| k == ak) {
+                    slot.1 = (*av).into();
+                } else {
+                    entry.tags.push(((*ak).into(), (*av).into()));
+                }
+            }
+            entry.generation += 1;
+            Ok(entry.tags.clone())
+        }
+
+        fn store_seal(&mut self, name: &str) -> Result<(), i64> {
+            let Some(entry) = self.store.iter_mut().find(|e| e.name == name) else {
+                return Err(errno::ERR_INVAL);
+            };
+            entry.sealed = true;
+            Ok(())
+        }
+
+        fn store_delete(&mut self, name: &str) -> Result<(), i64> {
+            let Some(idx) = self.store.iter().position(|e| e.name == name) else {
+                return Err(errno::ERR_INVAL);
+            };
+            if self.store[idx].sealed {
+                return Err(errno::ERR_PERM);
+            }
+            self.store.remove(idx);
+            self.txg += 1;
+            Ok(())
+        }
+
+        fn store_snap_create(&mut self, name: &str) -> Result<u64, i64> {
+            self.txg += 1;
+            self.snaps.retain(|s| s.name != name);
+            self.snaps.push(MockSnap {
+                name: name.into(),
+                txg: self.txg,
+                entries: self.store.clone(),
+            });
+            Ok(self.txg)
+        }
+
+        fn store_snap_list(&mut self) -> Result<Vec<ShellStoreSnap>, i64> {
+            Ok(self
+                .snaps
+                .iter()
+                .map(|s| ShellStoreSnap {
+                    name: s.name.clone(),
+                    txg: s.txg,
+                    object_count: s.entries.len(),
+                })
+                .collect())
+        }
+
+        fn store_rollback(&mut self, name: &str) -> Result<(), i64> {
+            let Some(snap) = self.snaps.iter().find(|s| s.name == name).cloned() else {
+                return Err(errno::ERR_INVAL);
+            };
+            self.store = snap.entries;
+            self.txg += 1;
+            Ok(())
+        }
+
+        fn ext4_mkdir(&mut self, path: &str) -> Result<(), i64> {
+            let norm = path.trim_end_matches('/');
+            if !norm.starts_with("/ext4/") {
+                return Err(errno::ERR_INVAL);
+            }
+            if !self.ext4_dirs.iter().any(|d| d == norm) {
+                self.ext4_dirs.push(norm.into());
+            }
+            Ok(())
+        }
+
+        fn ext4_write(&mut self, path: &str, data: &[u8]) -> Result<(), i64> {
+            if !path.starts_with("/ext4/") {
+                return Err(errno::ERR_INVAL);
+            }
+            if let Some(slot) = self.ext4_files.iter_mut().find(|(p, _)| p == path) {
+                slot.1 = data.to_vec();
+            } else {
+                self.ext4_files.push((path.into(), data.to_vec()));
+            }
+            Ok(())
+        }
+
+        fn ext4_rm(&mut self, path: &str) -> Result<(), i64> {
+            let norm = path.trim_end_matches('/');
+            if let Some(idx) = self.ext4_files.iter().position(|(p, _)| p == norm) {
+                self.ext4_files.remove(idx);
+                return Ok(());
+            }
+            if let Some(idx) = self.ext4_dirs.iter().position(|d| d == norm && d != "/ext4") {
+                self.ext4_dirs.remove(idx);
+                return Ok(());
+            }
+            Err(errno::ERR_INVAL)
         }
 
         fn run_self_tests(&mut self) -> (u32, u32, u32) {
@@ -1672,5 +2652,252 @@ mod tests {
 
         exec_command(&mut host, "help");
         assert!(host.take_out().contains("sv"));
+    }
+
+    #[test]
+    fn tag_grammar_parsing_and_formatting() {
+        assert_eq!(
+            parse_tag_token("#config"),
+            Some(("tag".into(), "config".into()))
+        );
+        assert_eq!(
+            parse_tag_token("app=httpd"),
+            Some(("app".into(), "httpd".into()))
+        );
+        assert_eq!(
+            parse_tag_token("env:prod"),
+            Some(("env".into(), "prod".into()))
+        );
+        assert_eq!(parse_tag_token("#"), None);
+        assert_eq!(parse_tag_token("/ext4/a:b"), None);
+        assert_eq!(parse_tag_token("-foo=bar"), None);
+        assert_eq!(parse_tag_token("+foo=bar"), None);
+        assert_eq!(parse_tag_token("=val"), None);
+        assert_eq!(parse_tag_token("key="), None);
+        assert_eq!(parse_tag_token("plainword"), None);
+
+        assert_eq!(
+            parse_tag_edit_token("+#prod"),
+            Ok(TagEdit::Add("tag".into(), "prod".into()))
+        );
+        assert_eq!(
+            parse_tag_edit_token("+prod"),
+            Ok(TagEdit::Add("tag".into(), "prod".into()))
+        );
+        assert_eq!(
+            parse_tag_edit_token("+app=httpd"),
+            Ok(TagEdit::Add("app".into(), "httpd".into()))
+        );
+        assert_eq!(
+            parse_tag_edit_token("+env:staging"),
+            Ok(TagEdit::Add("env".into(), "staging".into()))
+        );
+        assert_eq!(
+            parse_tag_edit_token("-#draft"),
+            Ok(TagEdit::RemoveExact("tag".into(), "draft".into()))
+        );
+        assert_eq!(
+            parse_tag_edit_token("-env=dev"),
+            Ok(TagEdit::RemoveExact("env".into(), "dev".into()))
+        );
+        assert_eq!(
+            parse_tag_edit_token("-app"),
+            Ok(TagEdit::RemoveKeyOrLabel("app".into()))
+        );
+        assert!(parse_tag_edit_token("bare").is_err());
+
+        assert_eq!(format_tag_pair("tag", "config"), "#config");
+        assert_eq!(format_tag_pair("app", "httpd"), "app=httpd");
+    }
+
+    #[test]
+    fn store_scope_put_ls_cat_append_tag_seal_snap_rollback_rm() {
+        let mut host = MockHost::new();
+        let mut state = ShellState::default();
+
+        // Set working scope and verify prompt label.
+        exec_command_with_state(&mut host, &mut state, "use #config app=httpd");
+        let out = host.take_out();
+        assert!(out.contains("#config"));
+        assert!(out.contains("app"));
+        assert_eq!(state.scope_label(), "#config app=httpd");
+
+        // `put` auto-applies active scope + inline tags.
+        exec_command_with_state(
+            &mut host,
+            &mut state,
+            "put httpd.conf \"port = 8080\" env:prod",
+        );
+        let out = host.take_out();
+        assert!(out.contains("saved"));
+        assert!(out.contains("httpd.conf"));
+        assert!(out.contains("11 bytes"));
+        assert!(out.contains("#config"));
+
+        // Create a second object outside the current scope by clearing scope first.
+        exec_command_with_state(&mut host, &mut state, "use clear");
+        assert_eq!(state.scope_label(), "");
+        let _ = host.take_out();
+
+        exec_command_with_state(&mut host, &mut state, "put notes.md \"hello cairn\" #notes");
+        let _ = host.take_out();
+
+        // Unscoped `ls` lists both objects.
+        exec_command_with_state(&mut host, &mut state, "ls");
+        let out = host.take_out();
+        assert!(out.contains("httpd.conf"));
+        assert!(out.contains("notes.md"));
+        assert!(out.contains("NAME"));
+        assert!(out.contains("FLAGS"));
+
+        // Scoped `ls` auto-filters to active scope.
+        exec_command_with_state(&mut host, &mut state, "use #config app=httpd");
+        let _ = host.take_out();
+        exec_command_with_state(&mut host, &mut state, "ls");
+        let out = host.take_out();
+        assert!(out.contains("httpd.conf"));
+        assert!(!out.contains("notes.md"));
+
+        // Clear scope with `use /` and verify inline filter works.
+        exec_command_with_state(&mut host, &mut state, "use /");
+        assert_eq!(state.scope_label(), "");
+        let _ = host.take_out();
+        exec_command_with_state(&mut host, &mut state, "ls #notes");
+        let out = host.take_out();
+        assert!(out.contains("notes.md"));
+        assert!(!out.contains("httpd.conf"));
+
+        // `cat` reads store objects (UTF-8) and falls back to hex dump for binary payloads.
+        exec_command_with_state(&mut host, &mut state, "cat httpd.conf");
+        assert_eq!(host.take_out(), "port = 8080\n");
+
+        host.store_put("blob.bin", &[("tag", "bin")], &[0xde, 0xad, 0xbe, 0xef, 0x00])
+            .unwrap();
+        exec_command_with_state(&mut host, &mut state, "cat blob.bin");
+        let out = host.take_out();
+        assert!(out.contains("binary bytes"));
+        assert!(out.contains("de ad be ef 00"));
+
+        // `append` extends an object.
+        exec_command_with_state(&mut host, &mut state, "append notes.md \" + more\"");
+        assert!(host.take_out().contains("appended"));
+        exec_command_with_state(&mut host, &mut state, "cat notes.md");
+        assert_eq!(host.take_out(), "hello cairn + more\n");
+
+        // `tag` displays and edits tags (+label, +k=v, -#label, -key).
+        exec_command_with_state(&mut host, &mut state, "tag httpd.conf");
+        let out = host.take_out();
+        assert!(out.contains("#config"));
+        assert!(out.contains("httpd"));
+        assert!(out.contains("prod"));
+
+        exec_command_with_state(
+            &mut host,
+            &mut state,
+            "tag httpd.conf +#pinned +tier=edge -env",
+        );
+        let out = host.take_out();
+        assert!(out.contains("#pinned"));
+        assert!(out.contains("edge"));
+        assert!(!out.contains("prod"));
+
+        // `snap` creates & lists O(1) snapshots; `rollback` restores previous state.
+        exec_command_with_state(&mut host, &mut state, "snap baseline");
+        assert!(host.take_out().contains("snapshot"));
+        exec_command_with_state(&mut host, &mut state, "snap ls");
+        let out = host.take_out();
+        assert!(out.contains("NAME"));
+        assert!(out.contains("baseline"));
+
+        // Mutate + delete after snapshot, then roll back.
+        exec_command_with_state(&mut host, &mut state, "rm notes.md");
+        assert!(host.take_out().contains("deleted"));
+        exec_command_with_state(&mut host, &mut state, "cat notes.md");
+        assert!(host.take_out().contains("ERR_INVAL"));
+
+        exec_command_with_state(&mut host, &mut state, "rollback baseline");
+        assert!(host.take_out().contains("rolled back"));
+        exec_command_with_state(&mut host, &mut state, "cat notes.md");
+        assert_eq!(host.take_out(), "hello cairn + more\n");
+
+        // `seal` marks object immutable; `rm` reports ERR_PERM cleanly and `ls` shows SEALED.
+        exec_command_with_state(&mut host, &mut state, "seal httpd.conf");
+        assert!(host.take_out().contains("IMMUTABLE"));
+
+        exec_command_with_state(&mut host, &mut state, "ls");
+        assert!(host.take_out().contains("SEALED"));
+
+        exec_command_with_state(&mut host, &mut state, "rm httpd.conf");
+        assert!(host.take_out().contains("ERR_PERM"));
+    }
+
+    #[test]
+    fn ext4_rw_interop_and_live_tab_completion() {
+        let mut host = MockHost::new();
+        let mut state = ShellState::default();
+
+        // /ext4 mkdir, write, ls, cat, rm workflow.
+        exec_command_with_state(&mut host, &mut state, "mkdir /ext4/logs");
+        assert!(host.take_out().contains("created"));
+
+        exec_command_with_state(&mut host, &mut state, "write /ext4/logs/boot.txt \"cairn ok\"");
+        let out = host.take_out();
+        assert!(out.contains("wrote"));
+        assert!(out.contains("8 bytes"));
+
+        exec_command_with_state(&mut host, &mut state, "ls /ext4");
+        assert!(host.take_out().contains("logs/"));
+
+        exec_command_with_state(&mut host, &mut state, "ls /ext4/logs");
+        assert!(host.take_out().contains("boot.txt"));
+
+        exec_command_with_state(&mut host, &mut state, "cat /ext4/logs/boot.txt");
+        assert_eq!(host.take_out(), "cairn ok\n");
+
+        exec_command_with_state(&mut host, &mut state, "rm /ext4/logs/boot.txt");
+        assert!(host.take_out().contains("removed"));
+
+        exec_command_with_state(&mut host, &mut state, "cat /ext4/logs/boot.txt");
+        assert!(host.take_out().contains("ERR_INVAL"));
+
+        // Non-/ext4 paths are rejected cleanly by mkdir/write/rm.
+        exec_command_with_state(&mut host, &mut state, "mkdir /boot/nope");
+        assert!(host.take_out().contains("must be under /ext4"));
+        exec_command_with_state(&mut host, &mut state, "rm /README.TXT");
+        assert!(host.take_out().contains("not under /ext4"));
+
+        // Populate store + snapshots and verify live build_completion_context + Tab completion.
+        exec_command_with_state(&mut host, &mut state, "put service.cfg \"ok\" #svc app=api");
+        exec_command_with_state(&mut host, &mut state, "snap release-1");
+        let _ = host.take_out();
+
+        let ctx = build_completion_context(&mut host);
+        assert!(ctx.store_objects.contains(&"service.cfg".to_string()));
+        assert!(ctx.store_tags.contains(&"#svc".to_string()));
+        assert!(ctx.store_tags.contains(&"app=api".to_string()));
+        assert!(ctx.store_snaps.contains(&"release-1".to_string()));
+
+        let mut ed = LineEditor::new();
+        let mut out = String::new();
+        for &b in b"cat ser\t" {
+            ed.handle_byte(b, &ctx, &mut out);
+        }
+        assert_eq!(ed.buffer(), "cat service.cfg ");
+
+        let mut ed2 = LineEditor::new();
+        out.clear();
+        for &b in b"rollback rel\t" {
+            ed2.handle_byte(b, &ctx, &mut out);
+        }
+        assert_eq!(ed2.buffer(), "rollback release-1 ");
+
+        // Help groups all new storage verbs cleanly.
+        exec_command_with_state(&mut host, &mut state, "help");
+        let help = host.take_out();
+        for verb in [
+            "use", "put", "append", "tag", "seal", "rm", "snap", "rollback", "mkdir", "write",
+        ] {
+            assert!(help.contains(verb), "help missing verb '{verb}'");
+        }
     }
 }

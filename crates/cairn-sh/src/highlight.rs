@@ -13,6 +13,10 @@ pub const BOLD_GREEN: &str = "\x1b[1;32m";
 pub const BOLD_RED: &str = "\x1b[1;31m";
 pub const YELLOW: &str = "\x1b[33m";
 pub const BOLD_CYAN: &str = "\x1b[1;36m";
+pub const CYAN: &str = "\x1b[36m";
+pub const GREEN: &str = "\x1b[32m";
+pub const RED: &str = "\x1b[31m";
+pub const BOLD_MAGENTA: &str = "\x1b[1;35m";
 pub const MAGENTA: &str = "\x1b[35m";
 pub const BLUE: &str = "\x1b[34m";
 pub const DIM_GRAY: &str = "\x1b[90m";
@@ -21,6 +25,38 @@ pub const BOLD_WHITE: &str = "\x1b[1;37m";
 /// Returns `true` if `tok` is a known built-in shell command.
 pub fn is_known_command(tok: &str) -> bool {
     KNOWN_COMMANDS.contains(&tok)
+}
+
+/// Returns `true` if `tok` is a bare `#label` tag token (e.g. `#config`).
+pub fn is_label_token(tok: &str) -> bool {
+    tok.starts_with('#') && tok.len() >= 2
+}
+
+/// Splits a `key=val` or `key:val` tag token into `(key, sep, val)` when both sides are
+/// non-empty and the token does not start with `/`, `-`, `+`, `#`, or `@`.
+pub fn split_kv_token(tok: &str) -> Option<(&str, char, &str)> {
+    if tok.is_empty()
+        || tok.starts_with('/')
+        || tok.starts_with('-')
+        || tok.starts_with('+')
+        || tok.starts_with('#')
+        || tok.starts_with('@')
+    {
+        return None;
+    }
+    let (sep_idx, sep_ch) = if let Some(idx) = tok.find('=') {
+        (idx, '=')
+    } else if let Some(idx) = tok.find(':') {
+        (idx, ':')
+    } else {
+        return None;
+    };
+    let key = &tok[..sep_idx];
+    let val = &tok[sep_idx + 1..];
+    if key.is_empty() || val.is_empty() {
+        return None;
+    }
+    Some((key, sep_ch, val))
 }
 
 /// Returns `true` if `tok` looks like a local capability handle (`@0`, `@12`, ...).
@@ -133,10 +169,24 @@ pub fn render_highlighted(buf: &str, known_aliases: &[&str], out: &mut String) {
             } else {
                 write_colored(out, BOLD_RED, tok);
             }
-        } else if tok.starts_with('-') && tok.len() >= 2 {
+        } else if tok.starts_with("--") && tok.len() >= 3 {
             write_colored(out, YELLOW, tok);
+        } else if tok.starts_with('+') && tok.len() >= 2 {
+            write_colored(out, GREEN, tok);
+        } else if tok.starts_with('-') && tok.len() >= 2 {
+            write_colored(out, RED, tok);
+        } else if is_label_token(tok) {
+            write_colored(out, BOLD_MAGENTA, tok);
         } else if is_cap_handle(tok) || known_aliases.contains(&tok) {
             write_colored(out, BOLD_CYAN, tok);
+        } else if let Some((key, sep, val)) = split_kv_token(tok) {
+            out.push_str(CYAN);
+            out.push_str(key);
+            out.push_str(DIM_GRAY);
+            out.push(sep);
+            out.push_str(BOLD_WHITE);
+            out.push_str(val);
+            out.push_str(RESET);
         } else if is_number_or_size(tok) {
             write_colored(out, BLUE, tok);
         } else {
@@ -189,6 +239,39 @@ mod tests {
         assert!(out.contains("\x1b[34m0x2000\x1b[0m"));
         assert!(out.contains("\x1b[35m\"hello world\"\x1b[0m"));
         assert!(out.contains("\x1b[35m'raw'\x1b[0m"));
+    }
+
+    #[test]
+    fn highlights_store_tags_labels_kv_and_modifiers() {
+        let mut out = String::new();
+        render_highlighted(
+            "put httpd.conf \"port = 8080\" #config app=httpd env:prod",
+            &[],
+            &mut out,
+        );
+        assert!(out.contains("\x1b[1;32mput\x1b[0m"));
+        assert!(out.contains("\x1b[1;35m#config\x1b[0m"));
+        assert!(out.contains("\x1b[36mapp\x1b[90m=\x1b[1;37mhttpd\x1b[0m"));
+        assert!(out.contains("\x1b[36menv\x1b[90m:\x1b[1;37mprod\x1b[0m"));
+
+        out.clear();
+        render_highlighted(
+            "tag httpd.conf +#prod +tier=edge -#draft -old -env=dev",
+            &[],
+            &mut out,
+        );
+        assert!(out.contains("\x1b[1;32mtag\x1b[0m"));
+        assert!(out.contains("\x1b[32m+#prod\x1b[0m"));
+        assert!(out.contains("\x1b[32m+tier=edge\x1b[0m"));
+        assert!(out.contains("\x1b[31m-#draft\x1b[0m"));
+        assert!(out.contains("\x1b[31m-old\x1b[0m"));
+        assert!(out.contains("\x1b[31m-env=dev\x1b[0m"));
+
+        // Paths with colons or slashes are not mistaken for k=v tags.
+        assert_eq!(split_kv_token("/ext4/a:b"), None);
+        assert_eq!(split_kv_token("=nonempty"), None);
+        assert_eq!(split_kv_token("nonempty="), None);
+        assert_eq!(split_kv_token("url=http://a:80"), Some(("url", '=', "http://a:80")));
     }
 
     #[test]

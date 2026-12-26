@@ -62,10 +62,16 @@ run_arch() {
     local INITRD_STAGE="$ROOT_DIR/build/initrd-stage-$ARCH"
     local INITRD_TAR="$ROOT_DIR/build/initrd-$ARCH.tar"
     local ESP_DIR="$ROOT_DIR/build/esp-$ARCH"
+    local EXT4_IMG="$ROOT_DIR/build/ext4-$ARCH.img"
+    local STORE_IMG="$ROOT_DIR/build/store-$ARCH.img"
     local LOG_FILE="$ROOT_DIR/build/test-$ARCH.log"
 
     rm -rf "$INITRD_STAGE" "$INITRD_TAR" "$ESP_DIR"
     mkdir -p "$INITRD_STAGE" "$ESP_DIR/EFI/BOOT" "$ESP_DIR/boot/limine"
+
+    # Fresh zeroed 4 MiB raw disks for deterministic ext4 & cairn-store CI tests.
+    dd if=/dev/zero of="$EXT4_IMG" bs=1048576 count=4 status=none
+    dd if=/dev/zero of="$STORE_IMG" bs=1048576 count=4 status=none
 
     cp "$ROOT_DIR/userspace/boot.tree" "$INITRD_STAGE/boot.tree"
     cp "$BIN_DIR/ping" "$INITRD_STAGE/ping.elf"
@@ -105,6 +111,10 @@ EOF
                 -bios "$EDK2_FW"
                 -drive "format=raw,file=fat:rw:$ESP_DIR,if=none,id=esp"
                 -device virtio-blk-pci,drive=esp,disable-legacy=on,iommu_platform=on
+                -drive "format=raw,file=$EXT4_IMG,if=none,id=ext4disk"
+                -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
+                -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
+                -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
             )
             ;;
         x86_64)
@@ -121,6 +131,10 @@ EOF
                 -drive "if=pflash,format=raw,readonly=on,file=$EDK2_FW"
                 -drive "format=raw,file=fat:rw:$ESP_DIR,if=none,id=esp"
                 -device virtio-blk-pci,drive=esp,disable-legacy=on,iommu_platform=on
+                -drive "format=raw,file=$EXT4_IMG,if=none,id=ext4disk"
+                -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
+                -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
+                -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
             )
             ;;
         riscv64)
@@ -138,6 +152,10 @@ EOF
                 -drive "if=pflash,format=raw,file=$RISCV_VARS"
                 -drive "format=raw,file=fat:rw:$ESP_DIR,if=none,id=esp"
                 -device virtio-blk-pci,drive=esp,disable-legacy=on,iommu_platform=on
+                -drive "format=raw,file=$EXT4_IMG,if=none,id=ext4disk"
+                -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
+                -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
+                -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
             )
             ;;
     esac
@@ -155,8 +173,8 @@ EOF
         echo "[cairn-test] FAIL ($ARCH): one or more userspace tests failed" >&2
         return 1
     fi
-    if ! grep -q "\[TEST-SUMMARY\] passed=11 failed=0 skipped=0" "$LOG_FILE"; then
-        echo "[cairn-test] FAIL ($ARCH): expected passed=11 failed=0 skipped=0 (full M4 SMP+IOMMU+initrd+FAT parity)" >&2
+    if ! grep -q "\[TEST-SUMMARY\] passed=14 failed=0 skipped=0" "$LOG_FILE"; then
+        echo "[cairn-test] FAIL ($ARCH): expected passed=14 failed=0 skipped=0 (full M5 SMP+IOMMU+ext4+store+POSIX parity)" >&2
         return 1
     fi
     echo "[cairn-test] PASS ($ARCH): $(grep '\[TEST-SUMMARY\]' "$LOG_FILE" | tail -n 1)"
@@ -169,7 +187,7 @@ if [[ "$MODE" == "all" ]]; then
     run_arch x86_64
     run_arch riscv64
     echo ""
-    echo "[cairn-test] ALL HOST TESTS + AARCH64 + X86_64 + RISCV64 (ALL -smp 2 + NATIVE IOMMU, 11/11 PASS, 0 SKIP) PASSED!"
+    echo "[cairn-test] ALL HOST TESTS + AARCH64 + X86_64 + RISCV64 (ALL -smp 2 + NATIVE IOMMU, 14/14 PASS, 0 SKIP) PASSED!"
 else
     run_arch "$MODE"
 fi

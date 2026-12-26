@@ -105,6 +105,25 @@ pub struct ShellFsEntry {
     pub is_dir: bool,
 }
 
+/// Pathless `cairn-store` object metadata returned by [`ShellHost::store_query`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellStoreObj {
+    pub id: u64,
+    pub name: String,
+    pub size: u64,
+    pub generation: u64,
+    pub sealed: bool,
+    pub tags: Vec<(String, String)>,
+}
+
+/// O(1) CoW snapshot metadata returned by [`ShellHost::store_snap_list`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellStoreSnap {
+    pub name: String,
+    pub txg: u64,
+    pub object_count: usize,
+}
+
 /// Runtime host abstraction decoupling `cairn-sh` from userspace syscalls and QEMU I/O.
 ///
 /// `userspace/init` implements this trait over Cairn's asynchronous `ring_enter` ABI,
@@ -184,6 +203,95 @@ pub trait ShellHost {
     /// Optional declarative `boot.tree` supervision manifest source text.
     fn boot_tree_source(&mut self) -> Option<String> {
         None
+    }
+
+    // --- Pathless Native Storage (`cairn-store`) & RW `ext4` Interop ---
+
+    /// Query `cairn-store` objects matching all `(key, val)` filters (empty = all objects).
+    fn store_query(&mut self, filters: &[(&str, &str)]) -> Result<Vec<ShellStoreObj>, i64> {
+        let _ = filters;
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
+    /// Create or atomically overwrite a named `cairn-store` object with extra tags.
+    fn store_put(
+        &mut self,
+        name: &str,
+        tags: &[(&str, &str)],
+        data: &[u8],
+    ) -> Result<u64, i64> {
+        let _ = (name, tags, data);
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
+    /// Append bytes to an existing named `cairn-store` object.
+    fn store_append(&mut self, name: &str, data: &[u8]) -> Result<(), i64> {
+        let _ = (name, data);
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
+    /// Read full CRC32C-verified payload of a named `cairn-store` object.
+    fn store_get(&mut self, name: &str) -> Result<Vec<u8>, i64> {
+        let _ = name;
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
+    /// Add/remove `(key, val)` tags on a named `cairn-store` object and return updated tags.
+    fn store_tag_edit(
+        &mut self,
+        name: &str,
+        add: &[(&str, &str)],
+        remove: &[(&str, &str)],
+    ) -> Result<Vec<(String, String)>, i64> {
+        let _ = (name, add, remove);
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
+    /// Seal a named `cairn-store` object immutable.
+    fn store_seal(&mut self, name: &str) -> Result<(), i64> {
+        let _ = name;
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
+    /// Delete a named `cairn-store` object (rejected with `ERR_PERM` if sealed).
+    fn store_delete(&mut self, name: &str) -> Result<(), i64> {
+        let _ = name;
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
+    /// Create an O(1) CoW snapshot of `cairn-store`, returning its `txg`.
+    fn store_snap_create(&mut self, name: &str) -> Result<u64, i64> {
+        let _ = name;
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
+    /// List all `cairn-store` snapshots.
+    fn store_snap_list(&mut self) -> Result<Vec<ShellStoreSnap>, i64> {
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
+    /// Roll back `cairn-store` atomically to a named snapshot.
+    fn store_rollback(&mut self, name: &str) -> Result<(), i64> {
+        let _ = name;
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
+    /// Create a directory on the RW `ext4` interop volume (path under `/ext4/...`).
+    fn ext4_mkdir(&mut self, path: &str) -> Result<(), i64> {
+        let _ = path;
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
+    /// Write/overwrite a file on the RW `ext4` interop volume (path under `/ext4/...`).
+    fn ext4_write(&mut self, path: &str, data: &[u8]) -> Result<(), i64> {
+        let _ = (path, data);
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
+    /// Remove a file or empty directory on the RW `ext4` interop volume (path under `/ext4/...`).
+    fn ext4_rm(&mut self, path: &str) -> Result<(), i64> {
+        let _ = path;
+        Err(cairn_abi::errno::ERR_NOSYS)
     }
 
     // --- Actions ---
