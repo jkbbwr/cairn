@@ -51,6 +51,7 @@ struct BootStack([u8; 64 * 1024]);
 #[unsafe(no_mangle)]
 static mut BOOT_STACK: BootStack = BootStack([0; 64 * 1024]);
 
+#[cfg(not(feature = "direct-boot"))]
 global_asm!(
     ".section .text._start, \"ax\"",
     ".global _start",
@@ -77,6 +78,267 @@ global_asm!(
     "call kmain",
     "1: wfi",
     "j 1b",
+);
+
+/// Returns the physical `[start, end)` range reserved for OpenSBI + boot trampoline + kernel.
+#[cfg(feature = "direct-boot")]
+pub fn direct_reserved_range(_kernel_phys_base: u64, _kernel_virt_base: u64) -> (u64, u64) {
+    unsafe extern "C" {
+        static DIRECT_RV_KERNEL_PHYS_END: u64;
+    }
+    let end = unsafe { DIRECT_RV_KERNEL_PHYS_END };
+    // Reserve from OpenSBI base (0x8000_0000) through the end of kernel .bss.
+    (0x8000_0000, end)
+}
+
+#[cfg(feature = "direct-boot")]
+global_asm!(
+    // Physical boot page tables placed in `.bss.boot` (VMA == LMA in 0x8020_xxxx).
+    ".section .bss.boot, \"aw\", @nobits",
+    ".balign 4096",
+    "BOOT_RV_ROOT:",
+    ".space 4096",
+    ".balign 4096",
+    "BOOT_RV_ID_L2:",
+    ".space 4096",
+    ".balign 4096",
+    "BOOT_RV_HHDM_L2:",
+    ".space 4096",
+    ".balign 4096",
+    "BOOT_RV_KERN_L2:",
+    ".space 4096",
+    ".balign 4096",
+    "BOOT_RV_KERN_L1:",
+    ".space 4096",
+    ".balign 8",
+    ".global BOOT_RV_SATP",
+    "BOOT_RV_SATP:",
+    ".space 8",
+
+    // OpenSBI S-mode entry at exact physical 0x8020_0000: a0 = hartid, a1 = dtb_phys, satp = 0.
+    ".section .text.boot.head, \"ax\"",
+    ".option push",
+    ".option norelax",
+    ".balign 4",
+    ".global _start",
+    "_start:",
+    "csrci sstatus, 2",
+    "csrw sie, zero",
+    "csrw sscratch, zero",
+    "mv tp, zero",
+
+    // Preserve boot hartid (s0) and dtb_phys (s1).
+    "mv s0, a0",
+    "mv s1, a1",
+
+    // Zero physical boot page tables [__boot_bss_start, __boot_bss_end).
+    "lla t0, __boot_bss_start",
+    "lla t1, __boot_bss_end",
+    "1:",
+    "bgeu t0, t1, 2f",
+    "sd zero, 0(t0)",
+    "addi t0, t0, 8",
+    "j 1b",
+    "2:",
+
+    // Populate BOOT_RV_KERN_L1[0..64]: 64 x 2 MiB megapages (128 MiB) mapping
+    // 0xffff_ffff_8000_0000 -> 0x8040_0000 (_kernel_phys_start) with V|R|W|X|A|D (0xCF).
+    "lla t0, BOOT_RV_KERN_L1",
+    "ld t1, .Lrv_kernel_phys_start",
+    "li t2, 0",
+    "li t3, 64",
+    "li t4, 0x200000",
+    "3:",
+    "srli t5, t1, 2",
+    "ori t5, t5, 0xCF",
+    "sd t5, 0(t0)",
+    "addi t0, t0, 8",
+    "add t1, t1, t4",
+    "addi t2, t2, 1",
+    "bltu t2, t3, 3b",
+
+    // Populate BOOT_RV_ID_L2[0..512] (RWX gigapages) and BOOT_RV_HHDM_L2[0..512] (RW gigapages)
+    // covering physical addresses 0..512 GiB.
+    "lla t0, BOOT_RV_ID_L2",
+    "lla t1, BOOT_RV_HHDM_L2",
+    "li t2, 0",
+    "li t3, 512",
+    "4:",
+    "slli t4, t2, 28",                // (i * 1 GiB) >> 2 = i << 28
+    "ori t5, t4, 0xCF",               // V|R|W|X|A|D
+    "sd t5, 0(t0)",
+    "ori t5, t4, 0xC7",               // V|R|W|A|D (non-exec HHDM)
+    "sd t5, 0(t1)",
+    "addi t0, t0, 8",
+    "addi t1, t1, 8",
+    "addi t2, t2, 1",
+    "bltu t2, t3, 4b",
+
+    // Link Sv48 root table:
+    //   BOOT_RV_ROOT[0]    -> BOOT_RV_ID_L2    (identity 0..512 GiB)
+    //   BOOT_RV_ROOT[256]  -> BOOT_RV_HHDM_L2  (HHDM at 0xffff_8000_0000_0000)
+    //   BOOT_RV_ROOT[511]  -> BOOT_RV_KERN_L2
+    //   BOOT_RV_KERN_L2[510] -> BOOT_RV_KERN_L1 (Kernel at 0xffff_ffff_8000_0000)
+    "lla t0, BOOT_RV_ROOT",
+    "lla t1, BOOT_RV_ID_L2",
+    "srli t1, t1, 2",
+    "ori t1, t1, 1",
+    "sd t1, 0(t0)",
+
+    "lla t1, BOOT_RV_HHDM_L2",
+    "srli t1, t1, 2",
+    "ori t1, t1, 1",
+    "li t2, 256 * 8",
+    "add t3, t0, t2",
+    "sd t1, 0(t3)",
+
+    "lla t1, BOOT_RV_KERN_L2",
+    "srli t2, t1, 2",
+    "ori t2, t2, 1",
+    "li t3, 511 * 8",
+    "add t3, t0, t3",
+    "sd t2, 0(t3)",
+
+    "lla t2, BOOT_RV_KERN_L1",
+    "srli t2, t2, 2",
+    "ori t2, t2, 1",
+    "li t3, 510 * 8",
+    "add t3, t1, t3",
+    "sd t2, 0(t3)",
+
+    // Attempt Sv48 activation (MODE = 9).
+    "srli t1, t0, 12",
+    "li t2, 9",
+    "slli t2, t2, 60",
+    "or t1, t1, t2",
+    "csrw satp, t1",
+    "sfence.vma",
+
+    // Verify hardware accepted Sv48; otherwise fall back cleanly to Sv39 (MODE = 8).
+    "csrr t3, satp",
+    "srli t3, t3, 60",
+    "li t4, 9",
+    "bne t3, t4, 5f",
+
+    // Sv48 active: hhdm_offset = 0xffff_8000_0000_0000.
+    "ld s2, .Lrv_hhdm_sv48",
+    "lla t3, BOOT_RV_SATP",
+    "sd t1, 0(t3)",
+    "j 7f",
+
+    // Sv39 fallback: rebuild BOOT_RV_ROOT as 3-level Sv39 root.
+    "5:",
+    "lla t0, BOOT_RV_ROOT",
+    "li t1, 0",
+    "li t2, 512",
+    "6:",
+    "sd zero, 0(t0)",
+    "addi t0, t0, 8",
+    "addi t1, t1, 1",
+    "bltu t1, t2, 6b",
+
+    "lla t0, BOOT_RV_ROOT",
+    // Identity 1 GiB gigapage at 0x8000_0000 (slot 2).
+    "li t1, 2",
+    "slli t1, t1, 28",
+    "ori t1, t1, 0xCF",
+    "sd t1, 16(t0)",
+    // HHDM 1 GiB gigapages at slots 256..506 (0xffff_ffc0_0000_0000 .. +250 GiB).
+    "li t2, 0",
+    "li t3, 250",
+    "li t4, 256 * 8",
+    "add t5, t0, t4",
+    "61:",
+    "slli t1, t2, 28",
+    "ori t1, t1, 0xC7",
+    "sd t1, 0(t5)",
+    "addi t5, t5, 8",
+    "addi t2, t2, 1",
+    "bltu t2, t3, 61b",
+    // Higher-half kernel at slot 510 -> BOOT_RV_KERN_L1 (0xffff_ffff_8000_0000).
+    "lla t1, BOOT_RV_KERN_L1",
+    "srli t1, t1, 2",
+    "ori t1, t1, 1",
+    "li t2, 510 * 8",
+    "add t2, t0, t2",
+    "sd t1, 0(t2)",
+
+    "srli t1, t0, 12",
+    "li t2, 8",
+    "slli t2, t2, 60",
+    "or t1, t1, t2",
+    "csrw satp, t1",
+    "sfence.vma",
+    "ld s2, .Lrv_hhdm_sv39",
+    "lla t3, BOOT_RV_SATP",
+    "sd t1, 0(t3)",
+
+    // Jump to higher-half virtual address via 64-bit literal.
+    "7:",
+    "ld t0, .Lrv_higher_half_va",
+    "jr t0",
+
+    ".balign 8",
+    ".Lrv_kernel_phys_start:",
+    ".quad _kernel_phys_start",
+    ".Lrv_hhdm_sv48:",
+    ".quad 0xffff800000000000",
+    ".Lrv_hhdm_sv39:",
+    ".quad 0xffffffc000000000",
+    ".Lrv_higher_half_va:",
+    ".quad _direct_rv_higher_half",
+    ".option pop",
+
+    // Higher-half rodata pointers to physical boot symbols (avoids R_RISCV_PCREL_HI20 overflow).
+    ".section .rodata, \"a\"",
+    ".balign 8",
+    ".global DIRECT_RV_KERNEL_PHYS_END",
+    "DIRECT_RV_KERNEL_PHYS_END:",
+    ".quad _kernel_phys_end",
+    ".global DIRECT_RV_KERNEL_PHYS_START",
+    "DIRECT_RV_KERNEL_PHYS_START:",
+    ".quad _kernel_phys_start",
+    ".global DIRECT_RV_KERNEL_VIRT_START",
+    "DIRECT_RV_KERNEL_VIRT_START:",
+    ".quad _kernel_virt_start",
+
+    ".section .text, \"ax\"",
+    ".option push",
+    ".option norelax",
+    ".balign 4",
+    ".global _direct_rv_higher_half",
+    "_direct_rv_higher_half:",
+    // Zero higher-half kernel .bss [__bss_start, __bss_end).
+    "lla t0, __bss_start",
+    "lla t1, __bss_end",
+    "8:",
+    "bgeu t0, t1, 9f",
+    "sd zero, 0(t0)",
+    "addi t0, t0, 8",
+    "j 8b",
+    "9:",
+    // Clear SUM=0 and enable F/D (FS=Initial).
+    "li t0, 1 << 18",
+    "csrc sstatus, t0",
+    "li t0, 1 << 13",
+    "csrs sstatus, t0",
+    // Switch onto our 64 KiB higher-half kernel boot stack.
+    "lla sp, BOOT_STACK",
+    "li t0, 65536",
+    "add sp, sp, t0",
+    // Call kmain_direct(dtb_phys, kernel_phys_base, kernel_virt_base, hhdm_offset, boot_hartid).
+    "mv a0, s1",
+    "lla t0, DIRECT_RV_KERNEL_PHYS_START",
+    "ld a1, 0(t0)",
+    "lla t0, DIRECT_RV_KERNEL_VIRT_START",
+    "ld a2, 0(t0)",
+    "mv a3, s2",
+    "mv a4, s0",
+    "mv s0, zero",
+    "call kmain_direct",
+    "10: wfi",
+    "j 10b",
+    ".option pop",
 );
 
 /// Initializes BSP per-CPU `tp`, enables `sstatus.FS`, captures boot `satp` paging mode

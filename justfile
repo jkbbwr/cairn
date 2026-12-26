@@ -14,6 +14,14 @@ test:
 test-qemu arch="all":
     ./scripts/test-qemu.sh {{arch}}
 
+# Run direct booti / OpenSBI -kernel boot test (no EDK2/Limine; arch: all | aarch64 | riscv64)
+test-qemu-direct arch="all":
+    ./scripts/test-qemu-direct.sh {{arch}}
+
+# Build freestanding C11/POSIX libc sysroot and hello-libc PIE (arch: all | aarch64 | x86_64 | riscv64)
+build-libc arch="all":
+    ./scripts/build-libc.sh {{arch}}
+
 # Launch interactive fish-like cairn-sh in QEMU (arch: aarch64 | x86_64 | riscv64)
 shell arch="aarch64":
     ./scripts/run-shell.sh {{arch}}

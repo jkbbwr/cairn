@@ -65,6 +65,7 @@ struct BootStack([u8; 64 * 1024]);
 #[unsafe(no_mangle)]
 static mut BOOT_STACK: BootStack = BootStack([0; 64 * 1024]);
 
+#[cfg(not(feature = "direct-boot"))]
 global_asm!(
     ".section .text._start, \"ax\"",
     ".global _start",
@@ -88,6 +89,278 @@ global_asm!(
     "bl kmain",
     "1: wfi",
     "b 1b",
+);
+
+#[cfg(feature = "direct-boot")]
+#[repr(C, align(4096))]
+struct DirectBootPageTable([u64; 512]);
+
+#[cfg(feature = "direct-boot")]
+#[unsafe(no_mangle)]
+static mut DIRECT_BOOT_ID_L0: DirectBootPageTable = DirectBootPageTable([0; 512]);
+#[cfg(feature = "direct-boot")]
+#[unsafe(no_mangle)]
+static mut DIRECT_BOOT_ID_L1: DirectBootPageTable = DirectBootPageTable([0; 512]);
+#[cfg(feature = "direct-boot")]
+#[unsafe(no_mangle)]
+static mut DIRECT_BOOT_TTBR1_L0: DirectBootPageTable = DirectBootPageTable([0; 512]);
+#[cfg(feature = "direct-boot")]
+#[unsafe(no_mangle)]
+static mut DIRECT_BOOT_HHDM_L1: DirectBootPageTable = DirectBootPageTable([0; 512]);
+#[cfg(feature = "direct-boot")]
+#[unsafe(no_mangle)]
+static mut DIRECT_BOOT_KERN_L1: DirectBootPageTable = DirectBootPageTable([0; 512]);
+#[cfg(feature = "direct-boot")]
+#[unsafe(no_mangle)]
+static mut DIRECT_BOOT_KERN_L2: DirectBootPageTable = DirectBootPageTable([0; 512]);
+
+#[cfg(feature = "direct-boot")]
+#[unsafe(no_mangle)]
+static mut DIRECT_BOOT_MAIR: u64 = 0;
+#[cfg(feature = "direct-boot")]
+#[unsafe(no_mangle)]
+static mut DIRECT_BOOT_TCR: u64 = 0;
+#[cfg(feature = "direct-boot")]
+#[unsafe(no_mangle)]
+static mut DIRECT_BOOT_TTBR0: u64 = 0;
+#[cfg(feature = "direct-boot")]
+#[unsafe(no_mangle)]
+static mut DIRECT_BOOT_TTBR1: u64 = 0;
+
+/// Returns the physical `[start, end)` range occupied by the direct-boot kernel image (incl. `.bss`).
+#[cfg(feature = "direct-boot")]
+pub fn direct_reserved_range(kernel_phys_base: u64, _kernel_virt_base: u64) -> (u64, u64) {
+    unsafe extern "C" {
+        static _kernel_start: u8;
+        static _kernel_end: u8;
+    }
+    let start_v = (&raw const _kernel_start) as u64;
+    let end_v = (&raw const _kernel_end) as u64;
+    let image_size = end_v.saturating_sub(start_v);
+    (kernel_phys_base, kernel_phys_base.saturating_add(image_size))
+}
+
+#[cfg(feature = "direct-boot")]
+global_asm!(
+    // 64-byte ARM64 Linux `Image` header at exact offset 0 of `.text.boot.head`.
+    ".section .text.boot.head, \"ax\"",
+    ".global _start",
+    "_start:",
+    "b _direct_start",                    // 0x00: code0
+    "nop",                                // 0x04: code1
+    ".quad 0x0000000000200000",           // 0x08: text_offset (2 MiB)
+    ".quad _kernel_image_size",           // 0x10: image_size (includes .bss)
+    ".quad 0x000000000000000a",           // 0x18: flags (LE, 4K pages, place anywhere)
+    ".quad 0",                            // 0x20: res2
+    ".quad 0",                            // 0x28: res3
+    ".quad 0",                            // 0x30: res4
+    ".long 0x644d5241",                   // 0x38: magic (\"ARM\\x64\")
+    ".long 0",                            // 0x3c: res5
+
+    ".balign 4",
+    ".global _direct_start",
+    "_direct_start:",
+    // Mask DAIF interrupts and preserve x0 = dtb_phys in x20.
+    "msr daifset, #0xf",
+    "mov x20, x0",
+
+    // If entered at EL2 (e.g., U-Boot booti or virtualization=on), drop cleanly to EL1h.
+    "mrs x9, CurrentEL",
+    "lsr x9, x9, #2",
+    "cmp x9, #2",
+    "b.ne 1f",
+    "mov x9, #(1 << 31)",                 // HCR_EL2.RW = 1 (AArch64 EL1)
+    "msr hcr_el2, x9",
+    "mrs x9, cnthctl_el2",
+    "orr x9, x9, #3",                     // EL1PCTEN | EL1PCEN
+    "msr cnthctl_el2, x9",
+    "msr cntvoff_el2, xzr",
+    "mov x9, #0x3c5",                     // EL1h, DAIF masked
+    "msr spsr_el2, x9",
+    "adr x9, 1f",
+    "msr elr_el2, x9",
+    "eret",
+
+    "1:",
+    // Switch to EL1h (SP_EL1) and enable FP/SIMD (CPACR_EL1.FPEN = 0b11).
+    "msr spsel, #1",
+    "mrs x9, cpacr_el1",
+    "orr x9, x9, #(3 << 20)",
+    "msr cpacr_el1, x9",
+    "isb",
+
+    // Compute actual runtime physical load address of _kernel_start via PC-relative adrp.
+    "adrp x19, _kernel_start",
+    "add x19, x19, :lo12:_kernel_start",
+
+    // Zero .bss [__bss_start, __bss_end) using physical addresses before building page tables.
+    "adrp x9, __bss_start",
+    "add x9, x9, :lo12:__bss_start",
+    "adrp x10, __bss_end",
+    "add x10, x10, :lo12:__bss_end",
+    "2:",
+    "cmp x9, x10",
+    "b.hs 3f",
+    "str xzr, [x9], #8",
+    "b 2b",
+    "3:",
+
+    // Populate 512 x 1 GiB L1 block entries (0..512 GiB) for Identity (TTBR0) and HHDM (TTBR1).
+    // ID flags:   UXN (1<<54) | AF (1<<10) | SH_ISH (3<<8) | AttrIdx=1 (1<<2) | BLOCK (0b01)
+    // HHDM flags: UXN | PXN (1<<53) | AF | SH_ISH | AttrIdx=1 | BLOCK
+    "adrp x9, DIRECT_BOOT_ID_L1",
+    "add x9, x9, :lo12:DIRECT_BOOT_ID_L1",
+    "adrp x10, DIRECT_BOOT_HHDM_L1",
+    "add x10, x10, :lo12:DIRECT_BOOT_HHDM_L1",
+    "movz x12, #0x0705",
+    "movk x12, #0x0040, lsl #48",
+    "movz x13, #0x0705",
+    "movk x13, #0x0060, lsl #48",
+    "mov x11, #0",
+    "4:",
+    "lsl x14, x11, #30",
+    "orr x15, x14, x12",
+    "str x15, [x9, x11, lsl #3]",
+    "orr x15, x14, x13",
+    "str x15, [x10, x11, lsl #3]",
+    "add x11, x11, #1",
+    "cmp x11, #512",
+    "b.lt 4b",
+
+    // Populate 64 x 2 MiB L2 block entries (128 MiB) mapping 0xffff_ffff_8000_0000 -> kernel_phys_base.
+    "adrp x9, DIRECT_BOOT_KERN_L2",
+    "add x9, x9, :lo12:DIRECT_BOOT_KERN_L2",
+    "mov x11, #0",
+    "5:",
+    "lsl x14, x11, #21",
+    "add x14, x14, x19",
+    "orr x15, x14, x12",
+    "str x15, [x9, x11, lsl #3]",
+    "add x11, x11, #1",
+    "cmp x11, #64",
+    "b.lt 5b",
+
+    // Link L0/L1 tables:
+    //   DIRECT_BOOT_ID_L0[0]     -> DIRECT_BOOT_ID_L1
+    //   DIRECT_BOOT_TTBR1_L0[0]  -> DIRECT_BOOT_HHDM_L1 (HHDM at 0xffff_0000_0000_0000)
+    //   DIRECT_BOOT_TTBR1_L0[511]-> DIRECT_BOOT_KERN_L1
+    //   DIRECT_BOOT_KERN_L1[510] -> DIRECT_BOOT_KERN_L2 (Kernel at 0xffff_ffff_8000_0000)
+    "adrp x9, DIRECT_BOOT_ID_L0",
+    "add x9, x9, :lo12:DIRECT_BOOT_ID_L0",
+    "adrp x10, DIRECT_BOOT_ID_L1",
+    "add x10, x10, :lo12:DIRECT_BOOT_ID_L1",
+    "orr x10, x10, #3",
+    "str x10, [x9]",
+
+    "adrp x9, DIRECT_BOOT_TTBR1_L0",
+    "add x9, x9, :lo12:DIRECT_BOOT_TTBR1_L0",
+    "adrp x10, DIRECT_BOOT_HHDM_L1",
+    "add x10, x10, :lo12:DIRECT_BOOT_HHDM_L1",
+    "orr x10, x10, #3",
+    "str x10, [x9]",
+
+    "adrp x10, DIRECT_BOOT_KERN_L1",
+    "add x10, x10, :lo12:DIRECT_BOOT_KERN_L1",
+    "orr x11, x10, #3",
+    "str x11, [x9, #4088]",
+
+    "adrp x11, DIRECT_BOOT_KERN_L2",
+    "add x11, x11, :lo12:DIRECT_BOOT_KERN_L2",
+    "orr x11, x11, #3",
+    "str x11, [x10, #4080]",
+
+    // Configure MAIR_EL1: slot 0 = Device-nGnRnE (0x00), slot 1 = Normal WB-RWA (0xFF).
+    "movz x9, #0xFF00",
+    "msr mair_el1, x9",
+    "adrp x10, DIRECT_BOOT_MAIR",
+    "add x10, x10, :lo12:DIRECT_BOOT_MAIR",
+    "str x9, [x10]",
+
+    // Configure TCR_EL1: 48-bit TTBR0 + 48-bit TTBR1, 4 KiB granules, WB-RWA + ISH, IPS from MMFR0.
+    "movz x9, #0x3510",
+    "movk x9, #0xB510, lsl #16",
+    "mrs x10, id_aa64mmfr0_el1",
+    "and x11, x10, #0x7",
+    "cmp x11, #5",
+    "b.ls 6f",
+    "mov x11, #5",
+    "6:",
+    "orr x9, x9, x11, lsl #32",
+    "ubfx x11, x10, #4, #4",
+    "cmp x11, #2",
+    "b.ne 7f",
+    "orr x9, x9, #(1 << 36)",
+    "7:",
+    "msr tcr_el1, x9",
+    "adrp x10, DIRECT_BOOT_TCR",
+    "add x10, x10, :lo12:DIRECT_BOOT_TCR",
+    "str x9, [x10]",
+
+    // Install TTBR0_EL1 (identity) and TTBR1_EL1 (HHDM + higher-half kernel).
+    "adrp x9, DIRECT_BOOT_ID_L0",
+    "add x9, x9, :lo12:DIRECT_BOOT_ID_L0",
+    "msr ttbr0_el1, x9",
+    "adrp x10, DIRECT_BOOT_TTBR0",
+    "add x10, x10, :lo12:DIRECT_BOOT_TTBR0",
+    "str x9, [x10]",
+
+    "adrp x9, DIRECT_BOOT_TTBR1_L0",
+    "add x9, x9, :lo12:DIRECT_BOOT_TTBR1_L0",
+    "msr ttbr1_el1, x9",
+    "adrp x10, DIRECT_BOOT_TTBR1",
+    "add x10, x10, :lo12:DIRECT_BOOT_TTBR1",
+    "str x9, [x10]",
+
+    "dsb ishst",
+    "tlbi vmalle1",
+    "dsb ish",
+    "isb",
+
+    // Enable MMU (M), D-cache (C), I-cache (I); clear A, WXN, E0E, EE.
+    "mrs x9, sctlr_el1",
+    "bic x9, x9, #(1 << 1)",
+    "bic x9, x9, #(1 << 19)",
+    "bic x9, x9, #(1 << 24)",
+    "bic x9, x9, #(1 << 25)",
+    "orr x9, x9, #(1 << 0)",
+    "orr x9, x9, #(1 << 2)",
+    "orr x9, x9, #(1 << 12)",
+    "dsb ish",
+    "isb",
+    "msr sctlr_el1, x9",
+    "isb",
+
+    // Jump into higher-half virtual address space.
+    "ldr x9, .Ldirect_higher_half_va",
+    "br x9",
+
+    ".balign 8",
+    ".Ldirect_higher_half_va:",
+    ".quad _direct_higher_half",
+
+    ".section .text, \"ax\"",
+    ".balign 4",
+    ".global _direct_higher_half",
+    "_direct_higher_half:",
+    // Detach lower-half identity TTBR0 now that we are executing purely in TTBR1.
+    "msr ttbr0_el1, xzr",
+    "isb",
+    // Switch onto our 64 KiB higher-half kernel boot stack.
+    "adrp x9, BOOT_STACK",
+    "add x9, x9, :lo12:BOOT_STACK",
+    "add x9, x9, #65536",
+    "mov sp, x9",
+    // Call kmain_direct(dtb_phys, kernel_phys_base, kernel_virt_base, hhdm_offset, mpidr).
+    "mov x0, x20",
+    "mov x1, x19",
+    "adrp x2, _kernel_start",
+    "add x2, x2, :lo12:_kernel_start",
+    "movz x3, #0xffff, lsl #48",
+    "mrs x4, mpidr_el1",
+    "mov x29, xzr",
+    "bl kmain_direct",
+    "8: wfi",
+    "b 8b",
 );
 
 /// Initializes Device-nGnRnE MMIO, early PL011 serial, per-CPU `TPIDR_EL1`, FP/SIMD, and EL1 vectors.

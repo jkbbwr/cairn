@@ -15,29 +15,47 @@ mod sqpoll;
 
 use core::panic::PanicInfo;
 
-#[unsafe(no_mangle)]
-pub extern "C" fn kmain() -> ! {
-    let info = boot::collect();
+fn boot_common(info: boot::BootInfo) -> ! {
     arch::early_init(info.hhdm_offset, info.kernel_phys_base, info.kernel_virt_base);
 
     kprintln!("\n==========================================");
     kprintln!("  Cairn microkernel v{} ({})", env!("CARGO_PKG_VERSION"), arch::ARCH_NAME);
     kprintln!("==========================================");
-    let kaslr_slide = info.kernel_virt_base.wrapping_sub(0xffff_ffff_8000_0000);
-    kprintln!(
-        "[boot] Limine rev3={} HHDM={:#018x} kbase={:#018x} kaslr_slide={:#x} RAM={}MiB modules={}",
-        boot::BASE_REVISION.is_supported(),
-        info.hhdm_offset,
-        info.kernel_virt_base,
-        kaslr_slide,
-        info.usable_bytes / (1024 * 1024),
-        info.module_count
-    );
 
-    let memmap = boot::MEMMAP_REQUEST
-        .response()
-        .expect("Limine memmap missing");
-    mm::frame::init(info.hhdm_offset, memmap);
+    #[cfg(not(feature = "direct-boot"))]
+    {
+        let kaslr_slide = info.kernel_virt_base.wrapping_sub(0xffff_ffff_8000_0000);
+        kprintln!(
+            "[boot] Limine rev3={} HHDM={:#018x} kbase={:#018x} kaslr_slide={:#x} RAM={}MiB modules={}",
+            boot::BASE_REVISION.is_supported(),
+            info.hhdm_offset,
+            info.kernel_virt_base,
+            kaslr_slide,
+            info.usable_bytes / (1024 * 1024),
+            info.module_count
+        );
+
+        let memmap = boot::MEMMAP_REQUEST
+            .response()
+            .expect("Limine memmap missing");
+        mm::frame::init(info.hhdm_offset, memmap);
+    }
+
+    #[cfg(feature = "direct-boot")]
+    {
+        kprintln!(
+            "[boot] {} HHDM={:#018x} kbase={:#018x} kphys={:#x} RAM={}MiB modules={} cmdline=\"{}\"",
+            info.bootloader,
+            info.hhdm_offset,
+            info.kernel_virt_base,
+            info.kernel_phys_base,
+            info.usable_bytes / (1024 * 1024),
+            info.module_count,
+            boot::init_cmdline()
+        );
+        mm::frame::init_regions(info.hhdm_offset, boot::direct::usable_regions());
+    }
+
     kmsg::init();
     let _heap_bytes = mm::heap::init(512);
 
@@ -55,8 +73,47 @@ pub extern "C" fn kmain() -> ! {
         sqpoll_cores
     );
 
-    let init_elf = boot::find_module("init.elf").expect("missing Limine module init.elf");
-    domain::boot_root_supervisor(init_elf);
+    #[cfg(not(feature = "direct-boot"))]
+    {
+        let init_elf = boot::find_module("init.elf").expect("missing Limine module init.elf");
+        domain::boot_root_supervisor(init_elf);
+    }
+
+    #[cfg(feature = "direct-boot")]
+    {
+        if let Some(init_elf) = boot::find_module("init.elf") {
+            domain::boot_root_supervisor(init_elf);
+        }
+        kprintln!("[boot] no init.elf in -initrd; direct kernel bring-up complete");
+        arch::shutdown_with_code(0);
+    }
+}
+
+#[cfg(not(feature = "direct-boot"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn kmain() -> ! {
+    let info = boot::collect();
+    boot_common(info)
+}
+
+#[cfg(feature = "direct-boot")]
+#[unsafe(no_mangle)]
+pub extern "C" fn kmain_direct(
+    dtb_phys: u64,
+    kernel_phys_base: u64,
+    kernel_virt_base: u64,
+    hhdm_offset: u64,
+    boot_hw_id: u64,
+) -> ! {
+    boot::direct::init_early(
+        dtb_phys,
+        kernel_phys_base,
+        kernel_virt_base,
+        hhdm_offset,
+        boot_hw_id,
+    );
+    let info = boot::collect();
+    boot_common(info)
 }
 
 #[panic_handler]

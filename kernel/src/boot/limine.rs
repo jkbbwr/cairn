@@ -4,6 +4,8 @@ use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char};
 use core::ptr::null_mut;
 
+use super::BootInfo;
+
 const COMMON_MAGIC: [u64; 2] = [0xc7b1dd30df4c8b88, 0x0a82e883a194f07b];
 
 #[repr(C)]
@@ -299,19 +301,6 @@ pub static MP_REQUEST: MpRequest = MpRequest::new(0);
 static REQUESTS_END: RequestsEndMarker =
     RequestsEndMarker([0xadc0e0531bb10d03, 0x9572709f31764c62]);
 
-/// Architecture-independent boot summary extracted from Limine responses.
-#[allow(dead_code)]
-pub struct BootInfo {
-    pub hhdm_offset: u64,
-    pub kernel_phys_base: u64,
-    pub kernel_virt_base: u64,
-    pub usable_bytes: u64,
-    pub usable_regions: usize,
-    pub dtb_addr: Option<u64>,
-    pub rsdp_addr: Option<u64>,
-    pub module_count: usize,
-}
-
 pub fn find_module(path_suffix: &str) -> Option<&'static [u8]> {
     let resp = MODULES_REQUEST.response()?;
     for file in resp.modules() {
@@ -370,6 +359,7 @@ pub fn collect() -> BootInfo {
         .unwrap_or(0);
 
     BootInfo {
+        bootloader: "Limine",
         hhdm_offset,
         kernel_phys_base,
         kernel_virt_base,

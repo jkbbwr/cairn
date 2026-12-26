@@ -4,10 +4,13 @@
 #![allow(dead_code)]
 
 use core::arch::{asm, global_asm};
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::{align_of, size_of};
+#[cfg(not(feature = "direct-boot"))]
+use core::mem::offset_of;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
 use crate::arch::{MAX_CPUS, PerCpu};
+#[cfg(not(feature = "direct-boot"))]
 use crate::boot::MpInfo;
 
 /// Per-AP boot stack size (32 KiB, 16-byte aligned).
@@ -44,16 +47,20 @@ static mut AP_STACKS: [ApStack; MAX_CPUS] = [const { ApStack([0u8; AP_STACK_SIZE
 
 const _: () = {
     assert!(MAX_CPUS <= 32);
-    assert!(offset_of!(MpInfo, processor_id) == 0);
-    assert!(offset_of!(MpInfo, hartid) == 8);
-    assert!(offset_of!(MpInfo, _resvd1) == 16);
-    assert!(offset_of!(MpInfo, goto_addr) == 24);
-    assert!(offset_of!(MpInfo, extra_argument) == 32);
+    #[cfg(not(feature = "direct-boot"))]
+    {
+        assert!(offset_of!(MpInfo, processor_id) == 0);
+        assert!(offset_of!(MpInfo, hartid) == 8);
+        assert!(offset_of!(MpInfo, _resvd1) == 16);
+        assert!(offset_of!(MpInfo, goto_addr) == 24);
+        assert!(offset_of!(MpInfo, extra_argument) == 32);
+    }
     assert!(size_of::<ApStack>() == AP_STACK_SIZE);
     assert!(AP_STACK_SIZE == (1usize << AP_STACK_SHIFT));
     assert!(align_of::<ApStack>() == 16);
 };
 
+#[cfg(not(feature = "direct-boot"))]
 global_asm!(
     ".section .text, \"ax\"",
     ".balign 4",
@@ -87,8 +94,72 @@ global_asm!(
     "j 1b",
 );
 
+#[cfg(not(feature = "direct-boot"))]
 unsafe extern "C" {
     fn cairn_riscv64_ap_entry(mp_info: *const MpInfo) -> !;
+}
+
+#[cfg(feature = "direct-boot")]
+global_asm!(
+    // Physical AP trampoline placed in `.text.boot` (VMA == LMA in 0x8020_xxxx).
+    // Entered via OpenSBI HSM `hart_start` with satp = 0, a0 = hartid, a1 = opaque (cpu_id).
+    ".section .text.boot, \"ax\"",
+    ".option push",
+    ".option norelax",
+    ".balign 4",
+    ".global cairn_direct_rv_ap_entry",
+    "cairn_direct_rv_ap_entry:",
+    "csrci sstatus, 2",
+    "csrw sie, zero",
+    "csrw sscratch, zero",
+    "mv tp, zero",
+    // Enable BSP's Sv48/Sv39 page table before jumping to higher half.
+    "lla t0, BOOT_RV_SATP",
+    "ld t0, 0(t0)",
+    "csrw satp, t0",
+    "sfence.vma",
+    "ld t1, .Lrv_ap_higher_half_va",
+    "jr t1",
+    ".balign 8",
+    ".Lrv_ap_higher_half_va:",
+    ".quad cairn_direct_rv_ap_higher_half",
+    ".option pop",
+
+    // Higher-half rodata pointer to physical AP trampoline (avoids R_RISCV_PCREL_HI20 overflow).
+    ".section .rodata, \"a\"",
+    ".balign 8",
+    ".global DIRECT_RV_AP_ENTRY_PA",
+    "DIRECT_RV_AP_ENTRY_PA:",
+    ".quad cairn_direct_rv_ap_entry",
+
+    ".section .text, \"ax\"",
+    ".option push",
+    ".option norelax",
+    ".balign 4",
+    ".global cairn_direct_rv_ap_higher_half",
+    "cairn_direct_rv_ap_higher_half:",
+    // Clear sstatus.SUM (bit 18) and set sstatus.FS = Initial (0b01 << 13).
+    "li t0, (1 << 18) | (3 << 13)",
+    "csrc sstatus, t0",
+    "li t0, 1 << 13",
+    "csrs sstatus, t0",
+    // Logical cpu_id arrived in a1 (opaque from SBI HSM hart_start).
+    "mv t0, a1",
+    "addi t1, t0, 1",
+    "slli t1, t1, 15",
+    "lla t2, AP_STACKS",
+    "add sp, t2, t1",
+    "mv s0, zero",
+    "mv a0, t0",
+    "call cairn_riscv64_ap_rust_entry",
+    "2: wfi",
+    "j 2b",
+    ".option pop",
+);
+
+#[cfg(feature = "direct-boot")]
+unsafe extern "C" {
+    static DIRECT_RV_AP_ENTRY_PA: u64;
 }
 
 /// Rust secondary-hart initialization invoked from `cairn_riscv64_ap_entry`.
@@ -147,10 +218,13 @@ pub fn init_bsp_cpu() {
         asm!("mv tp, {0}", in(reg) ptr, options(nomem, nostack));
     }
 
+    #[cfg(not(feature = "direct-boot"))]
     let bsp_hartid = crate::boot::MP_REQUEST
         .response()
         .map(|r| r.bsp_id)
         .unwrap_or(0);
+    #[cfg(feature = "direct-boot")]
+    let bsp_hartid = crate::boot::direct::bsp_hw_id();
     CPU_HARTID[0].store(bsp_hartid, Ordering::Release);
     CPUS[0].online.store(1, Ordering::Release);
 }
@@ -194,50 +268,106 @@ pub fn start_secondary_cpus(ap_entry_fn: fn(u32) -> !) -> u32 {
 
     AP_ENTRY_FN.store(ap_entry_fn as usize, Ordering::Release);
 
-    let Some(resp) = crate::boot::MP_REQUEST.response() else {
-        return 0;
-    };
+    #[cfg(not(feature = "direct-boot"))]
+    {
+        let Some(resp) = crate::boot::MP_REQUEST.response() else {
+            return 0;
+        };
 
-    let bsp_hartid = resp.bsp_id;
-    CPU_HARTID[0].store(bsp_hartid, Ordering::Release);
+        let bsp_hartid = resp.bsp_id;
+        CPU_HARTID[0].store(bsp_hartid, Ordering::Release);
 
-    let mut next_cpu_id = 1usize;
-    let mut started = 0u32;
+        let mut next_cpu_id = 1usize;
+        let mut started = 0u32;
 
-    for mp in resp.cpus() {
-        if mp.hartid == bsp_hartid {
-            continue;
-        }
-        if next_cpu_id >= MAX_CPUS {
-            break;
-        }
-
-        let cpu_id = next_cpu_id;
-        next_cpu_id += 1;
-
-        CPU_HARTID[cpu_id].store(mp.hartid, Ordering::Release);
-        mp.extra_argument.store(cpu_id as u64, Ordering::Release);
-        fence(Ordering::SeqCst);
-        mp.goto_addr.store(
-            cairn_riscv64_ap_entry as *const () as *mut (),
-            Ordering::Release,
-        );
-
-        // Wait with a bounded `rdtime` timeout for the AP to complete arch init and set online = 1.
-        let start_ticks = super::cpu::rdtime();
-        while CPUS[cpu_id].online.load(Ordering::Acquire) == 0 {
-            core::hint::spin_loop();
-            if super::cpu::rdtime().wrapping_sub(start_ticks) >= AP_START_TIMEOUT_TICKS {
+        for mp in resp.cpus() {
+            if mp.hartid == bsp_hartid {
+                continue;
+            }
+            if next_cpu_id >= MAX_CPUS {
                 break;
+            }
+
+            let cpu_id = next_cpu_id;
+            next_cpu_id += 1;
+
+            CPU_HARTID[cpu_id].store(mp.hartid, Ordering::Release);
+            mp.extra_argument.store(cpu_id as u64, Ordering::Release);
+            fence(Ordering::SeqCst);
+            mp.goto_addr.store(
+                cairn_riscv64_ap_entry as *const () as *mut (),
+                Ordering::Release,
+            );
+
+            // Wait with a bounded `rdtime` timeout for the AP to complete arch init and set online = 1.
+            let start_ticks = super::cpu::rdtime();
+            while CPUS[cpu_id].online.load(Ordering::Acquire) == 0 {
+                core::hint::spin_loop();
+                if super::cpu::rdtime().wrapping_sub(start_ticks) >= AP_START_TIMEOUT_TICKS {
+                    break;
+                }
+            }
+
+            if CPUS[cpu_id].online.load(Ordering::Acquire) != 0 {
+                started += 1;
             }
         }
 
-        if CPUS[cpu_id].online.load(Ordering::Acquire) != 0 {
-            started += 1;
-        }
+        started
     }
 
-    started
+    #[cfg(feature = "direct-boot")]
+    {
+        const EID_HSM: u64 = 0x0048_534D; // "HSM"
+        const FID_HSM_HART_START: u64 = 0;
+
+        let bsp_hartid = crate::boot::direct::bsp_hw_id();
+        CPU_HARTID[0].store(bsp_hartid, Ordering::Release);
+        let entry_pa = unsafe { DIRECT_RV_AP_ENTRY_PA };
+
+        let mut next_cpu_id = 1usize;
+        let mut started = 0u32;
+
+        for &hartid in crate::boot::direct::cpu_hw_ids() {
+            if hartid == bsp_hartid {
+                continue;
+            }
+            if next_cpu_id >= MAX_CPUS {
+                break;
+            }
+
+            let cpu_id = next_cpu_id;
+            next_cpu_id += 1;
+
+            CPU_HARTID[cpu_id].store(hartid, Ordering::Release);
+            fence(Ordering::SeqCst);
+
+            let ret = super::sbi::sbi_call(
+                EID_HSM,
+                FID_HSM_HART_START,
+                hartid,
+                entry_pa,
+                cpu_id as u64,
+            );
+            if ret.error != super::sbi::SBI_SUCCESS {
+                continue;
+            }
+
+            let start_ticks = super::cpu::rdtime();
+            while CPUS[cpu_id].online.load(Ordering::Acquire) == 0 {
+                core::hint::spin_loop();
+                if super::cpu::rdtime().wrapping_sub(start_ticks) >= AP_START_TIMEOUT_TICKS {
+                    break;
+                }
+            }
+
+            if CPUS[cpu_id].online.load(Ordering::Acquire) != 0 {
+                started += 1;
+            }
+        }
+
+        started
+    }
 }
 
 /// Sends an OpenSBI Supervisor Software Interrupt (IPI) to logical CPU `target_cpu_id`.

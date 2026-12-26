@@ -4,6 +4,23 @@ use std::path::PathBuf;
 fn main() {
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let direct_boot = env::var_os("CARGO_FEATURE_DIRECT_BOOT").is_some();
+
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_DIRECT_BOOT");
+
+    if direct_boot {
+        let script = manifest_dir
+            .join("linker")
+            .join(format!("direct-{arch}.ld"));
+        if script.exists() {
+            println!("cargo:rerun-if-changed={}", script.display());
+            println!("cargo:rustc-link-arg=-T{}", script.display());
+            println!("cargo:rustc-link-arg=-z");
+            println!("cargo:rustc-link-arg=max-page-size=0x1000");
+        }
+        return;
+    }
+
     let script = manifest_dir.join("linker").join(format!("{arch}.ld"));
 
     if script.exists() {

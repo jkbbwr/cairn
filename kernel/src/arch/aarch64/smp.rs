@@ -4,10 +4,13 @@
 #![allow(dead_code)]
 
 use core::arch::{asm, global_asm};
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::{align_of, size_of};
+#[cfg(not(feature = "direct-boot"))]
+use core::mem::offset_of;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
 use crate::arch::{MAX_CPUS, PerCpu};
+#[cfg(not(feature = "direct-boot"))]
 use crate::boot::MpInfo;
 
 /// GICv3 Software Generated Interrupt (SGI) INTID used for cross-core kernel IPIs.
@@ -63,12 +66,14 @@ struct ApStack([u8; AP_STACK_SIZE]);
 static mut AP_STACKS: [ApStack; MAX_CPUS] = [const { ApStack([0u8; AP_STACK_SIZE]) }; MAX_CPUS];
 
 const _: () = {
+    #[cfg(not(feature = "direct-boot"))]
     assert!(offset_of!(MpInfo, extra_argument) == 32);
     assert!(size_of::<ApStack>() == AP_STACK_SIZE);
     assert!(AP_STACK_SIZE == (1usize << AP_STACK_SHIFT));
     assert!(align_of::<ApStack>() == 16);
 };
 
+#[cfg(not(feature = "direct-boot"))]
 global_asm!(
     ".section .text, \"ax\"",
     ".balign 4",
@@ -100,8 +105,144 @@ global_asm!(
     "b 1b",
 );
 
+#[cfg(not(feature = "direct-boot"))]
 unsafe extern "C" {
     fn cairn_ap_entry(mp_info: *const MpInfo) -> !;
+}
+
+#[cfg(feature = "direct-boot")]
+global_asm!(
+    ".section .text.boot, \"ax\"",
+    ".balign 4",
+    ".global cairn_direct_ap_entry",
+    "cairn_direct_ap_entry:",
+    // Entered via PSCI CPU_ON with MMU off and x0 = logical cpu_id (context_id).
+    "msr daifset, #0xf",
+    "mov x19, x0",
+
+    // Drop EL2 -> EL1h if PSCI started this secondary core in EL2.
+    "mrs x9, CurrentEL",
+    "lsr x9, x9, #2",
+    "cmp x9, #2",
+    "b.ne 1f",
+    "mov x9, #(1 << 31)",
+    "msr hcr_el2, x9",
+    "mrs x9, cnthctl_el2",
+    "orr x9, x9, #3",
+    "msr cnthctl_el2, x9",
+    "msr cntvoff_el2, xzr",
+    "mov x9, #0x3c5",
+    "msr spsr_el2, x9",
+    "adr x9, 1f",
+    "msr elr_el2, x9",
+    "eret",
+
+    "1:",
+    "msr spsel, #1",
+    "mrs x9, cpacr_el1",
+    "orr x9, x9, #(3 << 20)",
+    "msr cpacr_el1, x9",
+    "isb",
+
+    // Load BSP's MAIR, TCR, TTBR0 (identity), and TTBR1 (HHDM + kernel) via physical PC-relative addressing.
+    "adrp x9, DIRECT_BOOT_MAIR",
+    "add x9, x9, :lo12:DIRECT_BOOT_MAIR",
+    "ldr x9, [x9]",
+    "msr mair_el1, x9",
+
+    "adrp x9, DIRECT_BOOT_TCR",
+    "add x9, x9, :lo12:DIRECT_BOOT_TCR",
+    "ldr x9, [x9]",
+    "msr tcr_el1, x9",
+
+    "adrp x9, DIRECT_BOOT_TTBR0",
+    "add x9, x9, :lo12:DIRECT_BOOT_TTBR0",
+    "ldr x9, [x9]",
+    "msr ttbr0_el1, x9",
+
+    "adrp x9, DIRECT_BOOT_TTBR1",
+    "add x9, x9, :lo12:DIRECT_BOOT_TTBR1",
+    "ldr x9, [x9]",
+    "msr ttbr1_el1, x9",
+
+    "dsb ishst",
+    "tlbi vmalle1",
+    "dsb ish",
+    "isb",
+
+    // Enable MMU + caches in SCTLR_EL1.
+    "mrs x9, sctlr_el1",
+    "bic x9, x9, #(1 << 1)",
+    "bic x9, x9, #(1 << 19)",
+    "bic x9, x9, #(1 << 24)",
+    "bic x9, x9, #(1 << 25)",
+    "orr x9, x9, #(1 << 0)",
+    "orr x9, x9, #(1 << 2)",
+    "orr x9, x9, #(1 << 12)",
+    "dsb ish",
+    "isb",
+    "msr sctlr_el1, x9",
+    "isb",
+
+    "ldr x9, .Ldirect_ap_higher_half_va",
+    "br x9",
+
+    ".balign 8",
+    ".Ldirect_ap_higher_half_va:",
+    ".quad cairn_direct_ap_higher_half",
+
+    ".section .text, \"ax\"",
+    ".balign 4",
+    ".global cairn_direct_ap_higher_half",
+    "cairn_direct_ap_higher_half:",
+    "msr ttbr0_el1, xzr",
+    "isb",
+    // Compute SP = &AP_STACKS[cpu_id] top = &AP_STACKS + (cpu_id + 1) * 32768.
+    "add x2, x19, #1",
+    "lsl x2, x2, #15",
+    "adrp x3, AP_STACKS",
+    "add x3, x3, :lo12:AP_STACKS",
+    "add x3, x3, x2",
+    "mov sp, x3",
+    "mov x29, xzr",
+    "mov x0, x19",
+    "bl cairn_ap_rust_entry",
+    "2: wfi",
+    "b 2b",
+);
+
+#[cfg(feature = "direct-boot")]
+unsafe extern "C" {
+    fn cairn_direct_ap_entry(cpu_id: u64) -> !;
+}
+
+#[cfg(feature = "direct-boot")]
+fn psci_cpu_on(target_mpidr: u64, entry_phys: u64, context_id: u64) -> i64 {
+    const PSCI_CPU_ON_SMC64: u64 = 0xC400_0003;
+    let ret: i64;
+    unsafe {
+        asm!("dsb sy", options(nomem, nostack));
+        if crate::boot::direct::psci_use_smc() {
+            asm!(
+                "smc #0",
+                inout("x0") PSCI_CPU_ON_SMC64 => ret,
+                in("x1") target_mpidr,
+                in("x2") entry_phys,
+                in("x3") context_id,
+                options(nomem, nostack)
+            );
+        } else {
+            asm!(
+                "hvc #0",
+                inout("x0") PSCI_CPU_ON_SMC64 => ret,
+                in("x1") target_mpidr,
+                in("x2") entry_phys,
+                in("x3") context_id,
+                options(nomem, nostack)
+            );
+        }
+    }
+    ret
 }
 
 #[inline]
@@ -335,53 +476,108 @@ pub fn start_secondary_cpus(ap_entry_fn: fn(u32) -> !) -> u32 {
     BSP_MAIR_EL1.store(mair, Ordering::Release);
     AP_ENTRY_FN.store(ap_entry_fn as usize, Ordering::Release);
 
-    let Some(resp) = crate::boot::MP_REQUEST.response() else {
-        return 0;
-    };
+    #[cfg(not(feature = "direct-boot"))]
+    {
+        let Some(resp) = crate::boot::MP_REQUEST.response() else {
+            return 0;
+        };
 
-    let bsp_mpidr = resp.bsp_id;
-    let mut next_cpu_id = 1usize;
-    let mut started = 0u32;
+        let bsp_mpidr = resp.bsp_id;
+        let mut next_cpu_id = 1usize;
+        let mut started = 0u32;
 
-    for mp in resp.cpus() {
-        if mp.mpidr == bsp_mpidr {
-            continue;
-        }
-        if next_cpu_id >= MAX_CPUS {
-            break;
-        }
+        for mp in resp.cpus() {
+            if mp.mpidr == bsp_mpidr {
+                continue;
+            }
+            if next_cpu_id >= MAX_CPUS {
+                break;
+            }
 
-        let cpu_id = next_cpu_id;
-        next_cpu_id += 1;
+            let cpu_id = next_cpu_id;
+            next_cpu_id += 1;
 
-        CPU_MPIDR[cpu_id].store(mp.mpidr, Ordering::Release);
-        mp.extra_argument.store(cpu_id as u64, Ordering::Release);
-        fence(Ordering::SeqCst);
-        mp.goto_addr
-            .store(cairn_ap_entry as *const () as *mut (), Ordering::Release);
+            CPU_MPIDR[cpu_id].store(mp.mpidr, Ordering::Release);
+            mp.extra_argument.store(cpu_id as u64, Ordering::Release);
+            fence(Ordering::SeqCst);
+            mp.goto_addr
+                .store(cairn_ap_entry as *const () as *mut (), Ordering::Release);
 
-        // Wait with a bounded timeout for the AP to complete arch init and set online = 1.
-        let start_ns = monotonic_ns();
-        let use_timer = start_ns != 0 || super::timer::timer_freq_hz() != 0;
-        let mut spins = 0u64;
-        while CPUS[cpu_id].online.load(Ordering::Acquire) == 0 {
-            core::hint::spin_loop();
-            spins += 1;
-            if use_timer {
-                if monotonic_ns().saturating_sub(start_ns) >= AP_START_TIMEOUT_NS {
+            // Wait with a bounded timeout for the AP to complete arch init and set online = 1.
+            let start_ns = monotonic_ns();
+            let use_timer = start_ns != 0 || super::timer::timer_freq_hz() != 0;
+            let mut spins = 0u64;
+            while CPUS[cpu_id].online.load(Ordering::Acquire) == 0 {
+                core::hint::spin_loop();
+                spins += 1;
+                if use_timer {
+                    if monotonic_ns().saturating_sub(start_ns) >= AP_START_TIMEOUT_NS {
+                        break;
+                    }
+                } else if spins >= AP_START_MAX_SPINS {
                     break;
                 }
-            } else if spins >= AP_START_MAX_SPINS {
-                break;
+            }
+
+            if CPUS[cpu_id].online.load(Ordering::Acquire) != 0 {
+                started += 1;
             }
         }
 
-        if CPUS[cpu_id].online.load(Ordering::Acquire) != 0 {
-            started += 1;
-        }
+        started
     }
 
-    started
+    #[cfg(feature = "direct-boot")]
+    {
+        const MPIDR_AFF_MASK: u64 = 0x0000_00FF_00FF_FFFF;
+        let bsp_aff = read_mpidr() & MPIDR_AFF_MASK;
+        let (kphys, kvirt) = crate::boot::direct::kernel_phys_virt_base();
+        let entry_phys = kphys + ((cairn_direct_ap_entry as *const () as u64) - kvirt);
+
+        let mut next_cpu_id = 1usize;
+        let mut started = 0u32;
+
+        for &target_mpidr in crate::boot::direct::cpu_hw_ids() {
+            if (target_mpidr & MPIDR_AFF_MASK) == bsp_aff {
+                continue;
+            }
+            if next_cpu_id >= MAX_CPUS {
+                break;
+            }
+
+            let cpu_id = next_cpu_id;
+            next_cpu_id += 1;
+
+            CPU_MPIDR[cpu_id].store(target_mpidr, Ordering::Release);
+            fence(Ordering::SeqCst);
+
+            let rc = psci_cpu_on(target_mpidr, entry_phys, cpu_id as u64);
+            if rc != 0 {
+                continue;
+            }
+
+            let start_ns = monotonic_ns();
+            let use_timer = start_ns != 0 || super::timer::timer_freq_hz() != 0;
+            let mut spins = 0u64;
+            while CPUS[cpu_id].online.load(Ordering::Acquire) == 0 {
+                core::hint::spin_loop();
+                spins += 1;
+                if use_timer {
+                    if monotonic_ns().saturating_sub(start_ns) >= AP_START_TIMEOUT_NS {
+                        break;
+                    }
+                } else if spins >= AP_START_MAX_SPINS {
+                    break;
+                }
+            }
+
+            if CPUS[cpu_id].online.load(Ordering::Acquire) != 0 {
+                started += 1;
+            }
+        }
+
+        started
+    }
 }
 
 /// Sends a GICv3 Group 1 SGI 0 (`IPI_SGI_INTID`) to logical CPU `target_cpu_id`

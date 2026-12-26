@@ -13,7 +13,9 @@ use core::ops::{Deref, DerefMut};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[cfg(not(feature = "direct-boot"))]
 use crate::boot::{MemmapResponse, memmap_kind};
+use crate::boot::{MemRegion, MemRegionKind};
 
 /// Hardware page / physical frame size (4 KiB).
 pub const PAGE_SIZE: usize = 4096;
@@ -186,8 +188,63 @@ impl FrameAllocator {
         unsafe { (self.frame_ptr(pa) as *mut u64).write_volatile(next) }
     }
 
+    fn add_usable_region(&mut self, base: u64, length: u64) {
+        if length == 0 {
+            return;
+        }
+        let raw_end = base.saturating_add(length);
+        let mut start = PhysAddr(base).align_up().0;
+        let end = PhysAddr(raw_end).align_down().0;
+
+        // Never hand out physical address 0 (reserved as free-list sentinel / null PA).
+        if start == 0 {
+            start = PAGE_SIZE as u64;
+        }
+        if start >= end {
+            return;
+        }
+
+        let pages = ((end - start) / (PAGE_SIZE as u64)) as usize;
+        if self.region_count < MAX_BUMP_REGIONS {
+            self.regions[self.region_count] = (start, end);
+            self.region_count += 1;
+            self.total_frames += pages;
+            self.free_frames += pages;
+        } else {
+            // Overflow fallback if a firmware map has > 64 usable regions.
+            let mut addr = end;
+            while addr > start {
+                addr -= PAGE_SIZE as u64;
+                unsafe {
+                    self.write_next(addr, self.head);
+                }
+                self.head = addr;
+                self.total_frames += 1;
+                self.free_frames += 1;
+            }
+        }
+    }
+
+    /// Seeds the allocator from bootloader-neutral [`MemRegion`] slices in O(regions)
+    /// time without touching physical memory pages until they are allocated.
+    pub fn init_from_regions(&mut self, hhdm_offset: u64, regions: &[MemRegion]) {
+        self.hhdm_offset = hhdm_offset;
+        self.head = 0;
+        self.regions = [(0, 0); MAX_BUMP_REGIONS];
+        self.region_count = 0;
+        self.total_frames = 0;
+        self.free_frames = 0;
+
+        for region in regions {
+            if region.kind == MemRegionKind::Usable {
+                self.add_usable_region(region.base, region.length);
+            }
+        }
+    }
+
     /// Seeds the allocator from all `USABLE` regions in Limine's memory map in O(regions)
     /// time without touching physical memory pages until they are allocated.
+    #[cfg(not(feature = "direct-boot"))]
     pub fn init_from_memmap(&mut self, hhdm_offset: u64, memmap: &MemmapResponse) {
         self.hhdm_offset = hhdm_offset;
         self.head = 0;
@@ -200,38 +257,7 @@ impl FrameAllocator {
             if entry.kind != memmap_kind::USABLE || entry.length == 0 {
                 continue;
             }
-
-            let raw_end = entry.base.saturating_add(entry.length);
-            let mut start = PhysAddr(entry.base).align_up().0;
-            let end = PhysAddr(raw_end).align_down().0;
-
-            // Never hand out physical address 0 (reserved as free-list sentinel / null PA).
-            if start == 0 {
-                start = PAGE_SIZE as u64;
-            }
-            if start >= end {
-                continue;
-            }
-
-            let pages = ((end - start) / (PAGE_SIZE as u64)) as usize;
-            if self.region_count < MAX_BUMP_REGIONS {
-                self.regions[self.region_count] = (start, end);
-                self.region_count += 1;
-                self.total_frames += pages;
-                self.free_frames += pages;
-            } else {
-                // Overflow fallback if a firmware map has > 64 usable regions.
-                let mut addr = end;
-                while addr > start {
-                    addr -= PAGE_SIZE as u64;
-                    unsafe {
-                        self.write_next(addr, self.head);
-                    }
-                    self.head = addr;
-                    self.total_frames += 1;
-                    self.free_frames += 1;
-                }
-            }
+            self.add_usable_region(entry.base, entry.length);
         }
     }
 
@@ -375,11 +401,20 @@ static HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_ALLOCATOR: SpinLock<FrameAllocator> = SpinLock::new(FrameAllocator::new());
 
 /// Initializes the global physical frame allocator from Limine boot information.
+#[cfg(not(feature = "direct-boot"))]
 pub fn init(hhdm_offset: u64, memmap: &MemmapResponse) {
     HHDM_OFFSET.store(hhdm_offset, Ordering::Release);
     GLOBAL_ALLOCATOR
         .lock()
         .init_from_memmap(hhdm_offset, memmap);
+}
+
+/// Initializes the global physical frame allocator from bootloader-neutral [`MemRegion`]s.
+pub fn init_regions(hhdm_offset: u64, regions: &[MemRegion]) {
+    HHDM_OFFSET.store(hhdm_offset, Ordering::Release);
+    GLOBAL_ALLOCATOR
+        .lock()
+        .init_from_regions(hhdm_offset, regions);
 }
 
 /// Allocates a single zeroed 4 KiB physical frame from the global allocator.
