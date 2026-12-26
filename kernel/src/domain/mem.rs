@@ -1,0 +1,864 @@
+//! Memory management, boot module mapping, userspace pager handlers, platform/PCI
+//! MMIO mapping, and IOMMU / graceful DMA drain operations.
+
+use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
+
+use cairn_abi::{
+    CapId, Cqe, PAGE_SIZE, Sqe, TrustTier, cap_rights, errno, fault_reply, flight_event, pci_query,
+};
+use cairn_core::cspace::CapKind;
+use cairn_core::dma_drain::DmaDrainEntry;
+use cairn_core::flight::emit_flight;
+use cairn_core::qsbr::RetiredItem;
+use cairn_core::quota::QuotaId;
+
+use crate::arch::MapFlags;
+use crate::arch::vspace::VSpace;
+use crate::hw;
+use crate::mm::frame::{self, PhysAddr};
+
+use super::scheduler::wake_idle_scheduler_core;
+use super::{KernelRuntime, MemoryObject, VCoreState, validate_user_va_range};
+
+impl KernelRuntime {
+    pub(super) fn finish_dma_drain_unmap(&mut self, entry: DmaDrainEntry, force_flr: bool) {
+        let page_count = entry.phys_pages.len();
+        hw::iommu::with_backend(|be| {
+            for i in 0..page_count {
+                let page_iova = entry.iova.wrapping_add((i * PAGE_SIZE) as u64);
+                let _ = be.unmap_page(entry.iommu_domain_id, page_iova);
+            }
+            be.sync_iotlb(entry.iommu_domain_id);
+        });
+        if force_flr {
+            if let Some(&(_, dev_idx)) = self
+                .iommu_devices
+                .iter()
+                .find(|&&(dom, _)| dom == entry.iommu_domain_id)
+            {
+                hw::iommu::with_hardware_state(|st| {
+                    if !st.ecam_virt.is_null() {
+                        if let Some(dev) = st.device(dev_idx) {
+                            let _ = hw::pci::trigger_flr(st.ecam_virt, dev);
+                        }
+                    }
+                });
+            }
+        }
+        let end_iova = entry.iova.saturating_add((page_count * PAGE_SIZE) as u64);
+        self.iommu_mappings.retain(|&(dom, iova, _, _)| {
+            !(dom == entry.iommu_domain_id && iova >= entry.iova && iova < end_iova)
+        });
+        for phys in entry.phys_pages {
+            self.qsbr
+                .retire(RetiredItem::QuarantinedFrame { phys, pages: 1 });
+        }
+        self.advance_qsbr_epoch();
+        self.sync_remote_quiescent_states();
+        self.drain_qsbr_reclaimable();
+    }
+
+    pub(super) fn poll_expired_dma_drains(&mut self) {
+        if self.dma_drain.is_empty() {
+            return;
+        }
+        let expired = self.dma_drain.poll_expired(crate::arch::monotonic_ns());
+        for entry in expired {
+            self.finish_dma_drain_unmap(entry, true);
+        }
+    }
+
+    pub(super) fn op_boot_module_info(&self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier > TrustTier::System {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let idx = sqe.args[0] as usize;
+        let Some(file) = self.modules.get(idx) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+        Cqe {
+            user_data: sqe.user_data,
+            result: file.size as i64,
+            flags: 0,
+            aux32: Self::module_tag(file.path()),
+            aux64: 0,
+        }
+    }
+
+    pub(super) fn op_boot_module_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier > TrustTier::System {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let mod_idx = sqe.args[0] as usize;
+        let dst_va = sqe.args[1];
+        let Some(&file) = self.modules.get(mod_idx) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+        let size = file.size as usize;
+        if size == 0 {
+            if let Err(e) = validate_user_va_range(dst_va, PAGE_SIZE as u64) {
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+            return Cqe::simple(sqe.user_data, 0, 0);
+        }
+        let pages = size.saturating_add(PAGE_SIZE - 1) / PAGE_SIZE;
+        let Some(total_map_bytes) = (pages as u64).checked_mul(PAGE_SIZE as u64) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+        if let Err(e) = validate_user_va_range(dst_va, total_map_bytes) {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+
+        let ro_flags = MapFlags::USER | MapFlags::READ;
+        if (file.address as usize & 0xFFF) == 0 {
+            let base_pa = (file.address as u64).wrapping_sub(frame::hhdm_offset());
+            for p in 0..pages {
+                let va = dst_va + (p * PAGE_SIZE) as u64;
+                let pa = PhysAddr(base_pa + (p * PAGE_SIZE) as u64);
+                if let Err(e) = self.domains[domain_idx].vspace.map_page(va, pa, ro_flags) {
+                    for r in 0..p {
+                        let _ = self.domains[domain_idx]
+                            .vspace
+                            .unmap_page(dst_va + (r * PAGE_SIZE) as u64);
+                    }
+                    return Cqe::simple(sqe.user_data, e, 0);
+                }
+            }
+        } else {
+            let data = file.data();
+            let mut allocated = Vec::with_capacity(pages);
+            for p in 0..pages {
+                let Some(pa) = frame::alloc_frame() else {
+                    for (r, prev_pa) in allocated.into_iter().enumerate() {
+                        let _ = self.domains[domain_idx]
+                            .vspace
+                            .unmap_page(dst_va + (r * PAGE_SIZE) as u64);
+                        frame::free_frame(prev_pa);
+                    }
+                    return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+                };
+                let src_off = p * PAGE_SIZE;
+                let copy_len = (size - src_off).min(PAGE_SIZE);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data.as_ptr().add(src_off),
+                        frame::phys_to_virt(pa),
+                        copy_len,
+                    );
+                }
+                let va = dst_va + (p * PAGE_SIZE) as u64;
+                if let Err(e) = self.domains[domain_idx].vspace.map_page(va, pa, ro_flags) {
+                    frame::free_frame(pa);
+                    for (r, prev_pa) in allocated.into_iter().enumerate() {
+                        let _ = self.domains[domain_idx]
+                            .vspace
+                            .unmap_page(dst_va + (r * PAGE_SIZE) as u64);
+                        frame::free_frame(prev_pa);
+                    }
+                    return Cqe::simple(sqe.user_data, e, 0);
+                }
+                allocated.push(pa);
+            }
+            self.domains[domain_idx].owned_frames.extend(allocated);
+        }
+
+        Cqe::simple(sqe.user_data, file.size as i64, 0)
+    }
+
+    pub(super) fn op_mem_alloc(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let quota_cap = CapId(sqe.cap_or_grant);
+        let num_pages = sqe.args[0] as usize;
+        if !(1..=512).contains(&num_pages) {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        let qid = match self.domains[domain_idx]
+            .cspace
+            .lookup(quota_cap, cap_rights::GRANT)
+        {
+            Ok(e) if e.kind == CapKind::MemoryQuota => QuotaId(e.object_id as u32),
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+
+        let total_bytes = (num_pages * PAGE_SIZE) as u64;
+        if let Err(e) = self.quotas.charge(qid, total_bytes) {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+
+        let mut pages = Vec::with_capacity(num_pages);
+        for _ in 0..num_pages {
+            match frame::alloc_frame() {
+                Some(pa) => pages.push(pa),
+                None => {
+                    for pa in pages {
+                        frame::free_frame(pa);
+                    }
+                    self.quotas.refund(qid, total_bytes);
+                    return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+                }
+            }
+        }
+
+        let mem_id = self.next_mem_id;
+        self.next_mem_id += 1;
+        self.memory_objects.push(MemoryObject {
+            id: mem_id,
+            pages,
+            owner_quota: qid,
+        });
+
+        let rights = cap_rights::READ
+            | cap_rights::WRITE
+            | cap_rights::EXEC
+            | cap_rights::MAP
+            | cap_rights::GRANT
+            | cap_rights::REVOKE;
+        match self.alloc_cap(domain_idx, CapKind::Memory, mem_id, rights, None) {
+            Ok((mem_cap, _)) => Cqe {
+                user_data: sqe.user_data,
+                result: mem_cap.raw() as i64,
+                flags: 0,
+                aux32: num_pages as u32,
+                aux64: total_bytes,
+            },
+            Err(e) => {
+                if let Some(pos) = self.memory_objects.iter().position(|m| m.id == mem_id) {
+                    let mem = self.memory_objects.swap_remove(pos);
+                    for pa in mem.pages {
+                        frame::free_frame(pa);
+                    }
+                }
+                self.quotas.refund(qid, total_bytes);
+                Cqe::simple(sqe.user_data, e, 0)
+            }
+        }
+    }
+
+    pub(super) fn op_mem_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let mem_cap = CapId(sqe.cap_or_grant);
+        let target_dom_cap = CapId(sqe.args[0] as u32);
+        let dst_va = sqe.args[1];
+        let map_rights = sqe.args[2] as u32;
+        let page_offset = (sqe.args[3] & 0xFFFF_FFFF) as usize;
+        let page_count_raw = (sqe.args[3] >> 32) as usize;
+
+        if dst_va == 0 || (dst_va & 0xFFF) != 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let (mem_id, mem_rights) = match self.domains[domain_idx]
+            .cspace
+            .lookup(mem_cap, cap_rights::MAP)
+        {
+            Ok(e) if e.kind == CapKind::Memory => (e.object_id, e.rights),
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+
+        if (map_rights & !mem_rights) != 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        // Strict W^X enforcement.
+        if (map_rights & cap_rights::WRITE) != 0 && (map_rights & cap_rights::EXEC) != 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        if (map_rights & (cap_rights::READ | cap_rights::WRITE | cap_rights::EXEC)) == 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let req_dom_rights = if target_dom_cap == CapId::SELF_DOMAIN {
+            cap_rights::READ
+        } else {
+            cap_rights::GRANT
+        };
+        let target_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(target_dom_cap, req_dom_rights)
+        {
+            Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(tidx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        let Some(mem_idx) = self.memory_objects.iter().position(|m| m.id == mem_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+
+        let total_pages = self.memory_objects[mem_idx].pages.len();
+        if page_offset >= total_pages {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        let count = if page_count_raw == 0 {
+            total_pages - page_offset
+        } else {
+            page_count_raw
+        };
+        if count == 0 || page_offset.checked_add(count).is_none_or(|end| end > total_pages) {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        let map_bytes = (count * PAGE_SIZE) as u64;
+        if let Err(e) = validate_user_va_range(dst_va, map_bytes) {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+
+        let mut flags = MapFlags::USER;
+        if (map_rights & cap_rights::READ) != 0 {
+            flags |= MapFlags::READ;
+        }
+        if (map_rights & cap_rights::WRITE) != 0 {
+            flags |= MapFlags::WRITE;
+        }
+        if (map_rights & cap_rights::EXEC) != 0 {
+            flags |= MapFlags::EXEC;
+        }
+
+        let pages = &self.memory_objects[mem_idx].pages;
+        let vspace = &mut self.domains[tidx].vspace;
+        for i in 0..count {
+            let va = dst_va + (i * PAGE_SIZE) as u64;
+            let pa = pages[page_offset + i];
+            if let Err(e) = vspace.map_page(va, pa, flags) {
+                for r in 0..i {
+                    let _ = vspace.unmap_page(dst_va + (r * PAGE_SIZE) as u64);
+                }
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+        }
+
+        if tidx != domain_idx {
+            crate::arch::tlb_shootdown_all();
+        }
+        Cqe::simple(sqe.user_data, map_bytes as i64, 0)
+    }
+
+    pub(super) fn op_mem_unmap(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let target_dom_cap = CapId(sqe.cap_or_grant);
+        let va = sqe.args[0];
+        let len = sqe.args[1];
+
+        if (len & 0xFFF) != 0 || len > 64 * 1024 * 1024 {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        if let Err(e) = validate_user_va_range(va, len) {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+
+        let req_dom_rights = if target_dom_cap == CapId::SELF_DOMAIN {
+            cap_rights::READ
+        } else {
+            cap_rights::GRANT
+        };
+        let target_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(target_dom_cap, req_dom_rights)
+        {
+            Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(tidx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+
+        let pages = (len as usize) / PAGE_SIZE;
+        let asid = self.domains[tidx].vspace.asid();
+        for p in 0..pages {
+            let _ = self.domains[tidx]
+                .vspace
+                .unmap_page(va + (p * PAGE_SIZE) as u64);
+        }
+        VSpace::flush_asid(asid);
+        crate::arch::tlb_shootdown_all();
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    pub(super) fn op_pager_register(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let target_cap = CapId(sqe.cap_or_grant);
+        let target_id = match self.domains[domain_idx].cspace.lookup(target_cap, 0) {
+            Ok(e)
+                if e.kind == CapKind::Domain
+                    && (e.rights & (cap_rights::GRANT | cap_rights::REVOKE)) != 0 =>
+            {
+                e.object_id as u32
+            }
+            Ok(e) if e.kind == CapKind::Domain => {
+                return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+            }
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(tidx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        let caller_id = self.domains[domain_idx].id;
+        self.domains[tidx].pager_domain_id = Some(caller_id);
+        self.domains[tidx].pager_cookie = sqe.args[0];
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    pub(super) fn op_anon_range_add(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let target_cap = CapId(sqe.cap_or_grant);
+        let start_va = sqe.args[0];
+        let len = sqe.args[1];
+        let target_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(target_cap, cap_rights::READ)
+        {
+            Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(tidx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        if (len & 0xFFF) != 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        if let Err(e) = validate_user_va_range(start_va, len) {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+        let end_va = start_va + len;
+        self.domains[tidx].anon_ranges.push((start_va, end_va));
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    pub(super) fn op_fault_reply(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let target_cap = CapId(sqe.cap_or_grant);
+        let target_id = match self.domains[domain_idx].cspace.lookup(target_cap, 0) {
+            Ok(e)
+                if e.kind == CapKind::Domain
+                    && (e.rights & (cap_rights::REVOKE | cap_rights::GRANT | cap_rights::READ))
+                        != 0 =>
+            {
+                e.object_id as u32
+            }
+            Ok(e) if e.kind == CapKind::Domain => {
+                return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+            }
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(tidx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        let caller_id = self.domains[domain_idx].id;
+        if self.domains[tidx].pager_domain_id != Some(caller_id) {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let Some((frozen_vidx, far, pc, is_write, is_exec)) =
+            self.domains[tidx]
+                .vcores
+                .iter()
+                .enumerate()
+                .find_map(|(vi, vc)| match vc.state {
+                    VCoreState::FrozenFault {
+                        far,
+                        pc,
+                        is_write,
+                        is_exec,
+                    } => Some((vi, far, pc, is_write, is_exec)),
+                    _ => None,
+                })
+        else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+
+        let action = sqe.args[0];
+        match action {
+            fault_reply::RESUME => {
+                self.domains[tidx].vcores[frozen_vidx].state = VCoreState::Runnable;
+                wake_idle_scheduler_core(crate::arch::current_cpu().cpu_id);
+            }
+            fault_reply::RESUME_MAP_ZERO => {
+                let page_va = far & !0xFFF;
+                if let Err(e) = validate_user_va_range(page_va, PAGE_SIZE as u64) {
+                    return Cqe::simple(sqe.user_data, e, 0);
+                }
+                let qid = self.domains[tidx].quota_id;
+                if let Err(e) = self.quotas.charge(qid, PAGE_SIZE as u64) {
+                    return Cqe::simple(sqe.user_data, e, 0);
+                }
+                let Some(pa) = frame::alloc_frame() else {
+                    self.quotas.refund(qid, PAGE_SIZE as u64);
+                    return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+                };
+                if let Err(e) = self.domains[tidx].vspace.map_page(
+                    page_va,
+                    pa,
+                    MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+                ) {
+                    frame::free_frame(pa);
+                    self.quotas.refund(qid, PAGE_SIZE as u64);
+                    return Cqe::simple(sqe.user_data, e, 0);
+                }
+                self.domains[tidx].owned_frames.push(pa);
+                self.sync_domain_quota_telemetry(tidx);
+                self.domains[tidx].vcores[frozen_vidx].state = VCoreState::Runnable;
+                wake_idle_scheduler_core(crate::arch::current_cpu().cpu_id);
+            }
+            fault_reply::TERMINATE => {
+                let ts = self.domain_timestamp_ns(tidx);
+                let aux = (action as u32) | ((is_write as u32) << 8) | ((is_exec as u32) << 9);
+                emit_flight(
+                    self.domains[tidx].flight_page(),
+                    ts,
+                    flight_event::FAULT_PAGER,
+                    target_id,
+                    aux,
+                    far,
+                    pc,
+                );
+                self.teardown_domain(tidx);
+                return Cqe::simple(sqe.user_data, errno::OK, 0);
+            }
+            _ => return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+        }
+
+        let ts = self.domain_timestamp_ns(tidx);
+        let aux = (action as u32) | ((is_write as u32) << 8) | ((is_exec as u32) << 9);
+        emit_flight(
+            self.domains[tidx].flight_page(),
+            ts,
+            flight_event::FAULT_PAGER,
+            target_id,
+            aux,
+            far,
+            pc,
+        );
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    pub(super) fn op_pci_enum_info(&self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier > TrustTier::System {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let dev_idx = sqe.args[0] as usize;
+        let query = sqe.args[1];
+        let sub = sqe.args[2] as usize;
+
+        hw::iommu::with_hardware_state(|st| {
+            let Some(dev) = st.device(dev_idx) else {
+                return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+            };
+            match query {
+                pci_query::IDENTITY => Cqe {
+                    user_data: sqe.user_data,
+                    result: dev.packed_vendor_device() as i64,
+                    flags: 0,
+                    aux32: dev.packed_bdf_irq(),
+                    aux64: dev.packed_class(),
+                },
+                pci_query::BAR_INFO => {
+                    if sub >= 6 {
+                        return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+                    }
+                    let bar = dev.bars[sub];
+                    Cqe {
+                        user_data: sqe.user_data,
+                        result: bar.size as i64,
+                        flags: 0,
+                        aux32: bar.flags(),
+                        aux64: bar.base,
+                    }
+                }
+                pci_query::VIRTIO_CAP => {
+                    if !(1..=4).contains(&sub) {
+                        return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+                    }
+                    let Some(cap) = dev.virtio_caps[sub] else {
+                        return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+                    };
+                    Cqe {
+                        user_data: sqe.user_data,
+                        result: cap.bar as i64,
+                        flags: 0,
+                        aux32: cap.offset,
+                        aux64: cap.notify_off_multiplier as u64,
+                    }
+                }
+                _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+            }
+        })
+    }
+
+    pub(super) fn op_platform_mmio_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier > TrustTier::System {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let device_id = sqe.args[0];
+        let dst_va = sqe.args[1];
+        if device_id != cairn_abi::platform_mmio::CONSOLE_UART
+            || dst_va == 0
+            || (dst_va & 0xFFF) != 0
+        {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        if let Err(e) = validate_user_va_range(dst_va, PAGE_SIZE as u64) {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+        let Some((uart_pa, uart_kind)) = crate::arch::PLATFORM_UART_MMIO else {
+            return Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0);
+        };
+        let flags = MapFlags::USER | MapFlags::READ | MapFlags::WRITE | MapFlags::DEVICE;
+        if let Err(e) = self.domains[domain_idx]
+            .vspace
+            .map_page(dst_va, PhysAddr(uart_pa), flags)
+        {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+        Cqe {
+            user_data: sqe.user_data,
+            result: PAGE_SIZE as i64,
+            flags: 0,
+            aux32: uart_kind,
+            aux64: uart_pa,
+        }
+    }
+
+    pub(super) fn op_pci_bar_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier > TrustTier::System {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let dev_idx = sqe.args[0] as usize;
+        let bar_idx = sqe.args[1] as usize;
+        let dst_va = sqe.args[2];
+        if bar_idx >= 6 || dst_va == 0 || (dst_va & 0xFFF) != 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let Some(bar) =
+            hw::iommu::with_hardware_state(|st| st.device(dev_idx).map(|d| d.bars[bar_idx]))
+        else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+        if bar.base == 0 || bar.size == 0 || bar.is_io {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let base_aligned = bar.base & !0xFFF;
+        let pages = ((bar.size as usize).saturating_add(PAGE_SIZE - 1) / PAGE_SIZE).clamp(1, 64);
+        if let Err(e) = validate_user_va_range(dst_va, (pages * PAGE_SIZE) as u64) {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+        let flags = MapFlags::USER | MapFlags::READ | MapFlags::WRITE | MapFlags::DEVICE;
+
+        for p in 0..pages {
+            let va = dst_va.wrapping_add((p * PAGE_SIZE) as u64);
+            let pa = PhysAddr(base_aligned.wrapping_add((p * PAGE_SIZE) as u64));
+            if let Err(e) = self.domains[domain_idx].vspace.map_page(va, pa, flags) {
+                for r in 0..p {
+                    let _ = self.domains[domain_idx]
+                        .vspace
+                        .unmap_page(dst_va.wrapping_add((r * PAGE_SIZE) as u64));
+                }
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+        }
+        Cqe::simple(sqe.user_data, bar.size as i64, 0)
+    }
+
+    pub(super) fn op_iommu_domain_create(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier > TrustTier::System {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let dev_idx = sqe.args[0] as usize;
+        let Some(req_id) =
+            hw::iommu::with_hardware_state(|st| st.device(dev_idx).map(|d| d.requester_id()))
+        else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+
+        let (iommu_dom, kind) = match hw::iommu::with_backend(|be| {
+            let dom = be.create_domain()?;
+            be.attach_device(dom, req_id)?;
+            Ok::<(u32, u32), i64>((dom, be.kind()))
+        }) {
+            Ok(v) => v,
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+
+        let rights = cap_rights::READ
+            | cap_rights::WRITE
+            | cap_rights::DMA
+            | cap_rights::REVOKE
+            | cap_rights::GRANT;
+        match self.alloc_cap(
+            domain_idx,
+            CapKind::IommuDomain,
+            iommu_dom as u64,
+            rights,
+            None,
+        ) {
+            Ok((cap_id, _)) => {
+                self.iommu_devices.push((iommu_dom, dev_idx));
+                let ts = self.domain_timestamp_ns(domain_idx);
+                emit_flight(
+                    self.domains[domain_idx].flight_page(),
+                    ts,
+                    flight_event::IOMMU_OP,
+                    self.domains[domain_idx].id,
+                    iommu_dom,
+                    req_id as u64,
+                    kind as u64,
+                );
+                Cqe {
+                    user_data: sqe.user_data,
+                    result: cap_id.raw() as i64,
+                    flags: 0,
+                    aux32: kind,
+                    aux64: iommu_dom as u64,
+                }
+            }
+            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+        }
+    }
+
+    pub(super) fn op_iommu_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let cap_id = CapId(sqe.cap_or_grant);
+        let iommu_dom_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(cap_id, cap_rights::DMA)
+        {
+            Ok(e) if e.kind == CapKind::IommuDomain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+
+        let iova = sqe.args[0];
+        let user_va = sqe.args[1];
+        let len = sqe.args[2];
+        let writable = sqe.args[3] != 0;
+
+        if (iova & 0xFFF) != 0
+            || (user_va & 0xFFF) != 0
+            || (len & 0xFFF) != 0
+            || !(4096..=65536).contains(&len)
+            || iova.checked_add(len).is_none()
+            || user_va.checked_add(len).is_none()
+        {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let page_count = (len as usize) / PAGE_SIZE;
+        let mut translated: Vec<(u64, u64)> = Vec::with_capacity(page_count);
+        for p in 0..page_count {
+            let off = (p * PAGE_SIZE) as u64;
+            let Some(pa) = self.domains[domain_idx].vspace.translate(user_va + off) else {
+                return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+            };
+            translated.push((iova + off, pa.0 & !0xFFF));
+        }
+
+        let map_res: Result<(), i64> = hw::iommu::with_backend(|be| {
+            for (idx, &(page_iova, page_pa)) in translated.iter().enumerate() {
+                if let Err(e) = be.map_page(iommu_dom_id, page_iova, page_pa, writable) {
+                    for &(prev_iova, _) in &translated[..idx] {
+                        let _ = be.unmap_page(iommu_dom_id, prev_iova);
+                    }
+                    be.sync_iotlb(iommu_dom_id);
+                    return Err(e);
+                }
+            }
+            be.sync_iotlb(iommu_dom_id);
+            Ok(())
+        });
+
+        if let Err(e) = map_res {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+
+        let owner_id = self.domains[domain_idx].id;
+        for (page_iova, page_pa) in translated {
+            self.iommu_mappings
+                .push((iommu_dom_id, page_iova, page_pa, owner_id));
+        }
+        self.domains[domain_idx]
+            .telemetry()
+            .iommu_maps
+            .fetch_add(1, Ordering::Relaxed);
+        let ts = self.domain_timestamp_ns(domain_idx);
+        emit_flight(
+            self.domains[domain_idx].flight_page(),
+            ts,
+            flight_event::IOMMU_OP,
+            owner_id,
+            iommu_dom_id,
+            iova,
+            len,
+        );
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    pub(super) fn op_iommu_unmap(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let cap_id = CapId(sqe.cap_or_grant);
+        let iommu_dom_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(cap_id, cap_rights::DMA)
+        {
+            Ok(e) if e.kind == CapKind::IommuDomain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+
+        let iova = sqe.args[0];
+        let len = sqe.args[1];
+        if (iova & 0xFFF) != 0
+            || (len & 0xFFF) != 0
+            || !(4096..=65536).contains(&len)
+            || iova.checked_add(len).is_none()
+        {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let page_count = (len as usize) / PAGE_SIZE;
+        let res: Result<(), i64> = hw::iommu::with_backend(|be| {
+            let mut first_err = Ok(());
+            for p in 0..page_count {
+                let page_iova = iova + (p * PAGE_SIZE) as u64;
+                if let Err(e) = be.unmap_page(iommu_dom_id, page_iova) {
+                    if first_err.is_ok() {
+                        first_err = Err(e);
+                    }
+                }
+            }
+            be.sync_iotlb(iommu_dom_id);
+            first_err
+        });
+
+        let end_iova = iova + len;
+        self.iommu_mappings.retain(|&(dom, page_iova, _, _)| {
+            !(dom == iommu_dom_id && page_iova >= iova && page_iova < end_iova)
+        });
+
+        let ts = self.domain_timestamp_ns(domain_idx);
+        emit_flight(
+            self.domains[domain_idx].flight_page(),
+            ts,
+            flight_event::IOMMU_OP,
+            self.domains[domain_idx].id,
+            iommu_dom_id,
+            iova,
+            len,
+        );
+
+        match res {
+            Ok(()) => Cqe::simple(sqe.user_data, errno::OK, 0),
+            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+        }
+    }
+
+    pub(super) fn op_dma_drain_confirm(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let drain_id = sqe.args[0];
+        let caller_id = self.domains[domain_idx].id;
+        match self.dma_drain.confirm_drain(caller_id, drain_id) {
+            Ok(entry) => {
+                self.finish_dma_drain_unmap(entry, false);
+                Cqe::simple(sqe.user_data, errno::OK, 0)
+            }
+            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+        }
+    }
+}

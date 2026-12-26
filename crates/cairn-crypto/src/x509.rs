@@ -4,10 +4,7 @@
 
 use alloc::vec::Vec;
 
-use cairn_abi::errno;
-
-use crate::proto::Ipv4Addr;
-use crate::sntp::DateTime;
+use crate::{ERR_INVAL, ERR_PERM, ed25519, p256};
 
 // ============================================================================
 // ASN.1 DER Tags & OIDs
@@ -51,6 +48,85 @@ pub const OID_EXT_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1D, 0x11];
 pub const OID_EXT_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x13];
 
 // ============================================================================
+// Self-contained IPv4 & UTC Calendar Helpers
+// ============================================================================
+
+fn parse_ipv4_literal(s: &str) -> Option<[u8; 4]> {
+    let mut octets = [0u8; 4];
+    let mut count = 0usize;
+    for part in s.split('.') {
+        if count >= 4 || part.is_empty() || part.len() > 3 {
+            return None;
+        }
+        let mut val: u16 = 0;
+        for b in part.bytes() {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            val = val * 10 + (b - b'0') as u16;
+        }
+        if val > 255 {
+            return None;
+        }
+        octets[count] = val as u8;
+        count += 1;
+    }
+    if count == 4 { Some(octets) } else { None }
+}
+
+/// Converts a proleptic Gregorian UTC calendar timestamp into Unix epoch seconds
+/// using Howard Hinnant's `days_from_civil` algorithm. Returns `0` for pre-1970 dates.
+const fn civil_to_unix_secs(
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+) -> u64 {
+    if month < 1 || month > 12 || day < 1 || day > 31 {
+        return 0;
+    }
+    let y = if month <= 2 {
+        (year as i64) - 1
+    } else {
+        year as i64
+    };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return 0;
+    }
+    (days as u64) * 86_400 + (hour as u64) * 3_600 + (minute as u64) * 60 + (second as u64)
+}
+
+#[cfg(test)]
+const fn unix_secs_to_civil(secs: u64) -> (i32, u8, u8, u8, u8, u8) {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = (rem / 3_600) as u8;
+    let minute = ((rem % 3_600) / 60) as u8;
+    let second = (rem % 60) as u8;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (if m <= 2 { y + 1 } else { y }) as i32;
+    (year, m as u8, d as u8, hour, minute, second)
+}
+
+// ============================================================================
 // ASN.1 DER Reader
 // ============================================================================
 
@@ -89,18 +165,18 @@ impl<'a> DerReader<'a> {
     /// Reads the next DER TLV element, enforcing definite minimal length encoding.
     pub fn read_elem(&mut self) -> Result<DerElem<'a>, i64> {
         if self.pos >= self.input.len() {
-            return Err(errno::ERR_INVAL);
+            return Err(ERR_INVAL);
         }
         let start = self.pos;
         let tag = self.input[self.pos];
         self.pos += 1;
         // Reject high-tag-number multi-byte tags (unused in X.509).
         if (tag & 0x1F) == 0x1F {
-            return Err(errno::ERR_INVAL);
+            return Err(ERR_INVAL);
         }
 
         if self.pos >= self.input.len() {
-            return Err(errno::ERR_INVAL);
+            return Err(ERR_INVAL);
         }
         let len_byte = self.input[self.pos];
         self.pos += 1;
@@ -112,11 +188,11 @@ impl<'a> DerReader<'a> {
             // Reject indefinite length (0) and >4-byte lengths.
             if num_len_bytes == 0 || num_len_bytes > 4 || self.pos + num_len_bytes > self.input.len()
             {
-                return Err(errno::ERR_INVAL);
+                return Err(ERR_INVAL);
             }
             // Enforce canonical DER minimal length encoding.
             if self.input[self.pos] == 0 {
-                return Err(errno::ERR_INVAL);
+                return Err(ERR_INVAL);
             }
             let mut acc = 0usize;
             for _ in 0..num_len_bytes {
@@ -124,14 +200,14 @@ impl<'a> DerReader<'a> {
                 self.pos += 1;
             }
             if acc < 0x80 {
-                return Err(errno::ERR_INVAL);
+                return Err(ERR_INVAL);
             }
             acc
         };
 
-        let end = self.pos.checked_add(len).ok_or(errno::ERR_INVAL)?;
+        let end = self.pos.checked_add(len).ok_or(ERR_INVAL)?;
         if end > self.input.len() {
-            return Err(errno::ERR_INVAL);
+            return Err(ERR_INVAL);
         }
         let value = &self.input[self.pos..end];
         let raw = &self.input[start..end];
@@ -143,7 +219,7 @@ impl<'a> DerReader<'a> {
     pub fn expect_tag(&mut self, expected_tag: u8) -> Result<DerElem<'a>, i64> {
         let elem = self.read_elem()?;
         if elem.tag != expected_tag {
-            return Err(errno::ERR_INVAL);
+            return Err(ERR_INVAL);
         }
         Ok(elem)
     }
@@ -152,7 +228,7 @@ impl<'a> DerReader<'a> {
     pub fn read_bit_string(&mut self) -> Result<&'a [u8], i64> {
         let elem = self.expect_tag(TAG_BIT_STRING)?;
         if elem.value.is_empty() || elem.value[0] != 0 {
-            return Err(errno::ERR_INVAL);
+            return Err(ERR_INVAL);
         }
         Ok(&elem.value[1..])
     }
@@ -162,7 +238,7 @@ impl<'a> DerReader<'a> {
         if self.is_empty() {
             Ok(())
         } else {
-            Err(errno::ERR_INVAL)
+            Err(ERR_INVAL)
         }
     }
 }
@@ -186,20 +262,20 @@ pub fn parse_ecdsa_sig_der(der: &[u8]) -> Result<([u8; 32], [u8; 32]), i64> {
 
 fn der_positive_int_to_32(bytes: &[u8]) -> Result<[u8; 32], i64> {
     if bytes.is_empty() {
-        return Err(errno::ERR_INVAL);
+        return Err(ERR_INVAL);
     }
     // Reject negative DER integers.
     if (bytes[0] & 0x80) != 0 {
-        return Err(errno::ERR_INVAL);
+        return Err(ERR_INVAL);
     }
     let trimmed = if bytes[0] == 0 {
         if bytes.len() == 1 {
             // Value is 0 (invalid for ECDSA r/s).
-            return Err(errno::ERR_INVAL);
+            return Err(ERR_INVAL);
         }
         // Canonical DER only prepends 0x00 when the next byte has MSB set.
         if (bytes[1] & 0x80) == 0 {
-            return Err(errno::ERR_INVAL);
+            return Err(ERR_INVAL);
         }
         &bytes[1..]
     } else {
@@ -207,7 +283,7 @@ fn der_positive_int_to_32(bytes: &[u8]) -> Result<[u8; 32], i64> {
     };
 
     if trimmed.is_empty() || trimmed.len() > 32 {
-        return Err(errno::ERR_INVAL);
+        return Err(ERR_INVAL);
     }
     let mut out = [0u8; 32];
     out[32 - trimmed.len()..].copy_from_slice(trimmed);
@@ -276,7 +352,7 @@ fn parse_sig_alg(seq_bytes: &[u8]) -> Result<SignatureAlgorithm, i64> {
     if oid.value == OID_ED25519 {
         // RFC 8410 §3: Ed25519 AlgorithmIdentifier parameters MUST be absent.
         if !r.is_empty() {
-            return Err(errno::ERR_INVAL);
+            return Err(ERR_INVAL);
         }
         Ok(SignatureAlgorithm::Ed25519)
     } else if oid.value == OID_ECDSA_WITH_SHA256 {
@@ -302,7 +378,7 @@ fn parse_spki(seq_bytes: &[u8]) -> Result<SubjectPublicKey, i64> {
 
     if alg_oid.value == OID_ED25519 {
         if !ar.is_empty() || key_bits.len() != 32 {
-            return Err(errno::ERR_INVAL);
+            return Err(ERR_INVAL);
         }
         let mut pk = [0u8; 32];
         pk.copy_from_slice(key_bits);
@@ -312,7 +388,7 @@ fn parse_spki(seq_bytes: &[u8]) -> Result<SubjectPublicKey, i64> {
         ar.finish()?;
         if curve_oid.value == OID_PRIME256V1 {
             if key_bits.len() != 65 || key_bits[0] != 0x04 {
-                return Err(errno::ERR_INVAL);
+                return Err(ERR_INVAL);
             }
             let mut pk = [0u8; 65];
             pk.copy_from_slice(key_bits);
@@ -327,7 +403,7 @@ fn parse_spki(seq_bytes: &[u8]) -> Result<SubjectPublicKey, i64> {
 
 fn parse_two_digits(b: &[u8]) -> Result<u32, i64> {
     if b.len() < 2 || !b[0].is_ascii_digit() || !b[1].is_ascii_digit() {
-        return Err(errno::ERR_INVAL);
+        return Err(ERR_INVAL);
     }
     Ok(((b[0] - b'0') as u32) * 10 + ((b[1] - b'0') as u32))
 }
@@ -358,7 +434,7 @@ pub fn parse_x509_time(elem: DerElem<'_>) -> Result<u64, i64> {
     let (year, rest) = match elem.tag {
         TAG_UTC_TIME => {
             if b.len() != 13 || b[12] != b'Z' {
-                return Err(errno::ERR_INVAL);
+                return Err(ERR_INVAL);
             }
             let yy = parse_two_digits(&b[0..2])? as i32;
             // RFC 5280 §4.1.2.5.1: 50..=99 -> 1950..=1999, 00..=49 -> 2000..=2049.
@@ -367,13 +443,13 @@ pub fn parse_x509_time(elem: DerElem<'_>) -> Result<u64, i64> {
         }
         TAG_GENERALIZED_TIME => {
             if b.len() != 15 || b[14] != b'Z' {
-                return Err(errno::ERR_INVAL);
+                return Err(ERR_INVAL);
             }
             let hi = parse_two_digits(&b[0..2])? as i32;
             let lo = parse_two_digits(&b[2..4])? as i32;
             (hi * 100 + lo, &b[4..14])
         }
-        _ => return Err(errno::ERR_INVAL),
+        _ => return Err(ERR_INVAL),
     };
 
     let month = parse_two_digits(&rest[0..2])? as u8;
@@ -382,26 +458,18 @@ pub fn parse_x509_time(elem: DerElem<'_>) -> Result<u64, i64> {
     let minute = parse_two_digits(&rest[6..8])? as u8;
     let mut second = parse_two_digits(&rest[8..10])? as u8;
 
-    if month < 1 || month > 12 {
-        return Err(errno::ERR_INVAL);
+    if !(1..=12).contains(&month) {
+        return Err(ERR_INVAL);
     }
     let dim = days_in_month(year, month);
     if day < 1 || day > dim || hour > 23 || minute > 59 || second > 60 {
-        return Err(errno::ERR_INVAL);
+        return Err(ERR_INVAL);
     }
     if second == 60 {
         second = 59;
     }
 
-    Ok(DateTime {
-        year,
-        month,
-        day,
-        hour,
-        minute,
-        second,
-    }
-    .to_unix_secs())
+    Ok(civil_to_unix_secs(year, month, day, hour, minute, second))
 }
 
 fn parse_common_name<'a>(name_seq_value: &'a [u8]) -> Result<Option<&'a str>, i64> {
@@ -477,7 +545,7 @@ fn parse_extensions<'a>(
             if bc_r.peek_tag() == Some(TAG_BOOLEAN) {
                 let ca_bool = bc_r.expect_tag(TAG_BOOLEAN)?;
                 if ca_bool.value.len() != 1 {
-                    return Err(errno::ERR_INVAL);
+                    return Err(ERR_INVAL);
                 }
                 *is_ca = ca_bool.value[0] != 0;
             }
@@ -510,7 +578,7 @@ impl<'a> X509Certificate<'a> {
             let v_int = vr.expect_tag(TAG_INTEGER)?;
             vr.finish()?;
             if v_int.value.len() != 1 || v_int.value[0] > 2 {
-                return Err(errno::ERR_INVAL);
+                return Err(ERR_INVAL);
             }
             v_int.value[0]
         } else {
@@ -521,7 +589,7 @@ impl<'a> X509Certificate<'a> {
         let tbs_sig_alg_elem = tr.expect_tag(TAG_SEQUENCE)?;
         let tbs_sig_alg = parse_sig_alg(tbs_sig_alg_elem.value)?;
         if tbs_sig_alg != outer_sig_alg {
-            return Err(errno::ERR_INVAL);
+            return Err(ERR_INVAL);
         }
 
         let issuer_elem = tr.expect_tag(TAG_SEQUENCE)?;
@@ -593,8 +661,8 @@ impl<'a> X509Certificate<'a> {
         if hostname.is_empty() {
             return false;
         }
-        if let Some(ip) = Ipv4Addr::parse(hostname) {
-            return self.san_ips.iter().any(|&san_ip| san_ip == ip.0);
+        if let Some(ip) = parse_ipv4_literal(hostname) {
+            return self.san_ips.iter().any(|&san_ip| san_ip == ip);
         }
 
         if !self.san_dns_names.is_empty() {
@@ -615,25 +683,25 @@ impl<'a> X509Certificate<'a> {
         match (self.sig_alg, issuer_spki) {
             (SignatureAlgorithm::Ed25519, SubjectPublicKey::Ed25519(pk)) => {
                 if self.signature.len() != 64 {
-                    return Err(errno::ERR_PERM);
+                    return Err(ERR_PERM);
                 }
                 let mut sig = [0u8; 64];
                 sig.copy_from_slice(self.signature);
-                if crate::tls::ed25519_verify(pk, self.tbs_der, &sig) {
+                if ed25519::ed25519_verify(pk, self.tbs_der, &sig) {
                     Ok(())
                 } else {
-                    Err(errno::ERR_PERM)
+                    Err(ERR_PERM)
                 }
             }
             (SignatureAlgorithm::EcdsaP256Sha256, SubjectPublicKey::EcdsaP256(pk)) => {
-                let (r, s) = parse_ecdsa_sig_der(self.signature).map_err(|_| errno::ERR_PERM)?;
-                if crate::tls::ecdsa_p256_verify(pk, self.tbs_der, &r, &s) {
+                let (r, s) = parse_ecdsa_sig_der(self.signature).map_err(|_| ERR_PERM)?;
+                if p256::ecdsa_p256_verify(pk, self.tbs_der, &r, &s) {
                     Ok(())
                 } else {
-                    Err(errno::ERR_PERM)
+                    Err(ERR_PERM)
                 }
             }
-            _ => Err(errno::ERR_PERM),
+            _ => Err(ERR_PERM),
         }
     }
 }
@@ -672,7 +740,7 @@ pub fn dns_hostname_matches(pattern: &str, host: &str) -> bool {
 /// Verifies a leaf-first DER certificate chain against trusted root CAs, current Unix
 /// timestamp `now_unix_secs`, and expected `hostname`.
 ///
-/// Returns the parsed leaf [`X509Certificate`] on success, or `Err(errno::ERR_PERM)` on
+/// Returns the parsed leaf [`X509Certificate`] on success, or `Err(ERR_PERM)` (`-2`) on
 /// any trust, signature, validity-window, or hostname mismatch failure.
 pub fn verify_cert_chain<'a>(
     chain_der: &[&'a [u8]],
@@ -681,14 +749,14 @@ pub fn verify_cert_chain<'a>(
     now_unix_secs: u64,
 ) -> Result<X509Certificate<'a>, i64> {
     if chain_der.is_empty() || root_cas_der.is_empty() {
-        return Err(errno::ERR_PERM);
+        return Err(ERR_PERM);
     }
 
     let mut chain = Vec::with_capacity(chain_der.len());
     for &der in chain_der {
-        let cert = X509Certificate::parse_der(der).map_err(|_| errno::ERR_PERM)?;
+        let cert = X509Certificate::parse_der(der).map_err(|_| ERR_PERM)?;
         if !cert.is_valid_at(now_unix_secs) {
-            return Err(errno::ERR_PERM);
+            return Err(ERR_PERM);
         }
         chain.push(cert);
     }
@@ -702,12 +770,12 @@ pub fn verify_cert_chain<'a>(
         }
     }
     if roots.is_empty() {
-        return Err(errno::ERR_PERM);
+        return Err(ERR_PERM);
     }
 
     // Leaf hostname verification.
     if !chain[0].matches_hostname(hostname) {
-        return Err(errno::ERR_PERM);
+        return Err(ERR_PERM);
     }
 
     // Walk chain from leaf toward a trusted root CA.
@@ -735,17 +803,17 @@ pub fn verify_cert_chain<'a>(
 
         // 2. Otherwise verify against the next intermediate CA in the chain.
         if i + 1 >= chain.len() {
-            return Err(errno::ERR_PERM);
+            return Err(ERR_PERM);
         }
         let issuer = &chain[i + 1];
         if !issuer.is_ca || cert.issuer_der != issuer.subject_der {
-            return Err(errno::ERR_PERM);
+            return Err(ERR_PERM);
         }
         cert.verify_signature(&issuer.spki)?;
     }
 
     if !trusted {
-        return Err(errno::ERR_PERM);
+        return Err(ERR_PERM);
     }
 
     Ok(chain.remove(0))
@@ -756,7 +824,7 @@ pub fn verify_cert_chain<'a>(
 // ============================================================================
 
 #[cfg(test)]
-pub(crate) mod test_certs {
+mod test_certs {
     use alloc::vec::Vec;
 
     use super::*;
@@ -808,43 +876,43 @@ pub(crate) mod test_certs {
     }
 
     pub fn der_utc_time_from_unix(unix_secs: u64) -> Vec<u8> {
-        let dt = DateTime::from_unix_secs(unix_secs);
-        if dt.year >= 1950 && dt.year <= 2049 {
-            let yy = (dt.year % 100) as u8;
+        let (year, month, day, hour, minute, second) = unix_secs_to_civil(unix_secs);
+        if (1950..=2049).contains(&year) {
+            let yy = (year % 100) as u8;
             let s = alloc::format!(
                 "{:02}{:02}{:02}{:02}{:02}{:02}Z",
                 yy,
-                dt.month,
-                dt.day,
-                dt.hour,
-                dt.minute,
-                dt.second
+                month,
+                day,
+                hour,
+                minute,
+                second
             );
             der_tlv(TAG_UTC_TIME, s.as_bytes())
         } else {
             let s = alloc::format!(
                 "{:04}{:02}{:02}{:02}{:02}{:02}Z",
-                dt.year,
-                dt.month,
-                dt.day,
-                dt.hour,
-                dt.minute,
-                dt.second
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second
             );
             der_tlv(TAG_GENERALIZED_TIME, s.as_bytes())
         }
     }
 
     pub fn der_generalized_time_from_unix(unix_secs: u64) -> Vec<u8> {
-        let dt = DateTime::from_unix_secs(unix_secs);
+        let (year, month, day, hour, minute, second) = unix_secs_to_civil(unix_secs);
         let s = alloc::format!(
             "{:04}{:02}{:02}{:02}{:02}{:02}Z",
-            dt.year,
-            dt.month,
-            dt.day,
-            dt.hour,
-            dt.minute,
-            dt.second
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second
         );
         der_tlv(TAG_GENERALIZED_TIME, s.as_bytes())
     }
@@ -956,7 +1024,7 @@ pub(crate) mod test_certs {
             &exts,
         ]);
 
-        let sig = crate::tls::ed25519_sign(issuer_ed25519_seed, &tbs);
+        let sig = ed25519::ed25519_sign(issuer_ed25519_seed, &tbs);
         let sig_bits = der_bit_string(&sig);
         der_seq(&[&tbs, &sig_alg, &sig_bits])
     }
@@ -1036,7 +1104,7 @@ pub(crate) mod test_certs {
             &exts,
         ]);
 
-        let (r, s) = crate::tls::ecdsa_p256_sign_with_k(issuer_p256_priv, k_nonce, &tbs);
+        let (r, s) = p256::ecdsa_p256_sign_with_k(issuer_p256_priv, k_nonce, &tbs);
         let sig_der = encode_ecdsa_sig_der(&r, &s);
         let sig_bits = der_bit_string(&sig_der);
         der_seq(&[&tbs, &sig_alg, &sig_bits])
@@ -1047,7 +1115,8 @@ pub(crate) mod test_certs {
 mod tests {
     use super::test_certs::*;
     use super::*;
-    use crate::tls::{ecdsa_p256_public_key, ed25519_public_key};
+    use crate::ed25519::ed25519_public_key;
+    use crate::p256::ecdsa_p256_public_key;
 
     const NOW_2026: u64 = 1_798_243_200; // 2026-12-26 00:00:00 UTC
 
@@ -1077,15 +1146,7 @@ mod tests {
         assert_eq!(parse_x509_time(elem), Ok(NOW_2026));
 
         // GeneralizedTime: 2055-06-15 12:30:45Z
-        let ts_2055 = DateTime {
-            year: 2055,
-            month: 6,
-            day: 15,
-            hour: 12,
-            minute: 30,
-            second: 45,
-        }
-        .to_unix_secs();
+        let ts_2055 = civil_to_unix_secs(2055, 6, 15, 12, 30, 45);
         let gen_der = der_generalized_time_from_unix(ts_2055);
         let gen_elem = DerReader::new(&gen_der).read_elem().expect("gen elem");
         assert_eq!(gen_elem.tag, TAG_GENERALIZED_TIME);
@@ -1139,13 +1200,9 @@ mod tests {
         );
 
         // 1. Valid chain + wildcard SAN + valid time -> PASS.
-        let parsed = verify_cert_chain(
-            &[&leaf_der],
-            &[&root_ca_der],
-            "secure.cairn.os",
-            NOW_2026,
-        )
-        .expect("valid cert chain");
+        let parsed =
+            verify_cert_chain(&[&leaf_der], &[&root_ca_der], "secure.cairn.os", NOW_2026)
+                .expect("valid cert chain");
         assert_eq!(parsed.spki, SubjectPublicKey::Ed25519(leaf_pk));
         assert!(parsed.matches_hostname("10.0.2.2"));
         // SAN present -> CN fallback must NOT match!
@@ -1155,7 +1212,7 @@ mod tests {
         assert_eq!(
             verify_cert_chain(&[&leaf_der], &[&root_ca_der], "evil.example.com", NOW_2026)
                 .unwrap_err(),
-            errno::ERR_PERM
+            ERR_PERM
         );
 
         // 3. Expired certificate -> ERR_PERM.
@@ -1167,7 +1224,7 @@ mod tests {
                 NOW_2026 + 7200
             )
             .unwrap_err(),
-            errno::ERR_PERM
+            ERR_PERM
         );
 
         // 4. Not yet valid -> ERR_PERM.
@@ -1179,14 +1236,14 @@ mod tests {
                 NOW_2026 - 7200
             )
             .unwrap_err(),
-            errno::ERR_PERM
+            ERR_PERM
         );
 
         // 5. Untrusted CA -> ERR_PERM.
         assert_eq!(
             verify_cert_chain(&[&leaf_der], &[&rogue_ca_der], "secure.cairn.os", NOW_2026)
                 .unwrap_err(),
-            errno::ERR_PERM
+            ERR_PERM
         );
 
         // 6. Tampered leaf signature -> ERR_PERM.
@@ -1196,7 +1253,7 @@ mod tests {
         assert_eq!(
             verify_cert_chain(&[&tampered], &[&root_ca_der], "secure.cairn.os", NOW_2026)
                 .unwrap_err(),
-            errno::ERR_PERM
+            ERR_PERM
         );
     }
 
@@ -1254,7 +1311,7 @@ mod tests {
         bad[last] ^= 0x02;
         assert_eq!(
             verify_cert_chain(&[&bad], &[&root_der], "p256.cairn.os", NOW_2026).unwrap_err(),
-            errno::ERR_PERM
+            ERR_PERM
         );
     }
 }

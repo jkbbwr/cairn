@@ -19,6 +19,7 @@ version = "0.1.0"
 dependencies = [
  "cairn-abi",
  "cairn-rt",
+ "cairn-virtio",
 ]
 
 [[package]]
@@ -53,4 +54,12 @@ dependencies = [
  "cairn-rt",
  "cairn-std",
  "cairn-svc",
+]
+
+[[package]]
+name = "cairn-virtio"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
 ]

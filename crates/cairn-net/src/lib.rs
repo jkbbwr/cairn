@@ -13,7 +13,7 @@ pub mod sntp;
 pub mod stack;
 pub mod tls;
 pub mod virtio_net;
-pub mod x509;
+pub use cairn_crypto::x509;
 
 pub use dns::{
     DEFAULT_DNS_SERVER, DNS_CLASS_IN, DNS_FLAG_QR, DNS_FLAG_RD, DNS_HEADER_LEN, DNS_PORT,

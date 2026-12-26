@@ -44,6 +44,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-crypto"
+version = "0.1.0"
+
+[[package]]
 name = "cairn-dmesg"
 version = "0.1.0"
 dependencies = [
@@ -79,6 +83,7 @@ version = "0.1.0"
 dependencies = [
  "cairn-abi",
  "cairn-rt",
+ "cairn-virtio",
 ]
 
 [[package]]
@@ -141,7 +146,9 @@ name = "cairn-net"
 version = "0.1.0"
 dependencies = [
  "cairn-abi",
+ "cairn-crypto",
  "cairn-rt",
+ "cairn-virtio",
 ]
 
 [[package]]
@@ -269,6 +276,14 @@ dependencies = [
  "cairn-abi",
  "cairn-rt",
  "cairn-svc",
+]
+
+[[package]]
+name = "cairn-virtio"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
 ]
 
 [[package]]

@@ -1,0 +1,1083 @@
+//! Inter-domain IPC primitives: SPSC rings, peer ring attach/detach, doorbells,
+//! shared buffer slabs, escrow capability transfers, ring tap interposition, and
+//! CSpace/CDT capability insertion helpers.
+
+use core::sync::atomic::Ordering;
+
+use cairn_abi::{
+    CapId, ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, Sqe, TrustTier, cap_rights,
+    cqe_flags, errno, flight_event, sqe_flags,
+};
+use cairn_core::cdt::CdtNodeId;
+use cairn_core::cspace::{CapEntry, CapKind, L2_SLAB_BYTES, NO_CDT_NODE};
+use cairn_core::escrow::GrantId;
+use cairn_core::flight::emit_flight;
+use cairn_core::qsbr::RetiredItem;
+use cairn_core::quota::QuotaId;
+use cairn_core::slab::BufferSlabMeta;
+use cairn_rt::ACTIVE_BITMAP_WORDS;
+
+use crate::arch::MapFlags;
+use crate::arch::vspace::VSpace;
+use crate::mm::frame::{self, PhysAddr};
+use crate::sqpoll;
+
+use super::scheduler::{wake_idle_scheduler_core, wake_sqpoll_core};
+use super::{
+    DEFAULT_ESCROW_TTL_NS, DoorbellTarget, IpcGroup, KernelRuntime, PEER_PROD_VA, PEER_RING_LEN,
+    RESERVED_CTRL_CQ_HEADROOM, RING_CREATE_FLAG_RESET, RingTapState, SLAB_SLOT_COUNT,
+    SLAB_SLOT_SIZE, SYS_CQ_LEN, SYS_SQ_LEN, StandaloneSlab, WATCH_IDX_PEER, validate_user_va_range,
+};
+
+impl KernelRuntime {
+    pub(super) fn push_system_cqe(&mut self, target_idx: usize, cqe: Cqe) {
+        if self.domains[target_idx].is_dead() {
+            return;
+        }
+        let was_sqpoll = self.domains[target_idx].sqpoll_enabled;
+        let dom_id = self.domains[target_idx].id;
+        if was_sqpoll {
+            sqpoll::unregister_domain(dom_id);
+            self.domains[target_idx].rebuild_sys_consumer();
+        }
+        let _ = self.domains[target_idx].sys_consumer.push_cqe(cqe);
+        self.domains[target_idx].sys_consumer.flush_cq();
+        if was_sqpoll && !self.domains[target_idx].is_dead() {
+            let prod_pa = self.domains[target_idx].sys_prod_pa;
+            let cons_pa = self.domains[target_idx].sys_cons_pa;
+            let prod_ptr = frame::phys_to_virt(prod_pa) as *const ProducerControl;
+            let cons_ptr = frame::phys_to_virt(cons_pa) as *mut ConsumerControl;
+            let sq_ptr = unsafe { frame::phys_to_virt(prod_pa).add(64) } as *const Sqe;
+            let cq_ptr = unsafe { frame::phys_to_virt(cons_pa).add(64) } as *mut Cqe;
+            let _ = unsafe {
+                sqpoll::register_ring(
+                    dom_id, prod_ptr, cons_ptr, sq_ptr, SYS_SQ_LEN, cq_ptr, SYS_CQ_LEN,
+                )
+            };
+            wake_sqpoll_core();
+        }
+        if self.domains[target_idx].wake_parked_vcores() {
+            wake_idle_scheduler_core(crate::arch::current_cpu().cpu_id);
+        }
+    }
+
+    pub(super) fn insert_cap_at(
+        &mut self,
+        domain_idx: usize,
+        slot: CapId,
+        kind: CapKind,
+        object_id: u64,
+        rights: u32,
+        parent_cdt: Option<CdtNodeId>,
+    ) -> Result<CdtNodeId, i64> {
+        let domain_id = self.domains[domain_idx].id;
+        let quota_id = self.domains[domain_idx].quota_id;
+        let cdt_node = match parent_cdt {
+            Some(parent) => self.cdt.derive(parent, domain_id, slot, rights)?,
+            None => self
+                .cdt
+                .insert_root(domain_id, slot, object_id, kind.tag(), rights),
+        };
+        let entry = CapEntry::new(kind, object_id, rights, cdt_node.0);
+        let new_slab = self.domains[domain_idx].cspace.insert_at(slot, entry)?;
+        if new_slab {
+            self.quotas.charge(quota_id, L2_SLAB_BYTES as u64)?;
+        }
+        Ok(cdt_node)
+    }
+
+    pub(super) fn alloc_cap(
+        &mut self,
+        domain_idx: usize,
+        kind: CapKind,
+        object_id: u64,
+        rights: u32,
+        parent_cdt: Option<CdtNodeId>,
+    ) -> Result<(CapId, CdtNodeId), i64> {
+        let domain_id = self.domains[domain_idx].id;
+        let quota_id = self.domains[domain_idx].quota_id;
+        // Reserve a free slot first, then stamp CDT node ID.
+        let placeholder = CapEntry::new(kind, object_id, rights, NO_CDT_NODE);
+        let (slot, new_slab) = self.domains[domain_idx].cspace.alloc(placeholder)?;
+        if new_slab {
+            if let Err(e) = self.quotas.charge(quota_id, L2_SLAB_BYTES as u64) {
+                let _ = self.domains[domain_idx].cspace.remove(slot);
+                return Err(e);
+            }
+        }
+        let cdt_node = match parent_cdt {
+            Some(parent) => match self.cdt.derive(parent, domain_id, slot, rights) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = self.domains[domain_idx].cspace.remove(slot);
+                    return Err(e);
+                }
+            },
+            None => self
+                .cdt
+                .insert_root(domain_id, slot, object_id, kind.tag(), rights),
+        };
+        let _ = self.domains[domain_idx].cspace.remove(slot);
+        let entry = CapEntry::new(kind, object_id, rights, cdt_node.0);
+        self.domains[domain_idx].cspace.insert_at(slot, entry)?;
+        Ok((slot, cdt_node))
+    }
+
+    pub(super) fn get_or_create_ipc_group(&mut self, group_id: u32) -> Result<usize, i64> {
+        if let Some(pos) = self.ipc_groups.iter().position(|g| g.group_id == group_id) {
+            return Ok(pos);
+        }
+        let peer_prod_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+        let peer_cons_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+        let slab_pages = ((SLAB_SLOT_SIZE as usize) * (SLAB_SLOT_COUNT as usize)) / PAGE_SIZE;
+        let slab_pa = frame::alloc_contiguous(slab_pages).ok_or(errno::ERR_NOMEM)?;
+        let slab_meta = BufferSlabMeta::new(1, 1, slab_pa.0, SLAB_SLOT_SIZE, SLAB_SLOT_COUNT)?;
+
+        let ep_id = self.next_endpoint_id;
+        self.next_endpoint_id += 1;
+
+        let db_to_consumer = self.doorbells.len();
+        let gen1 = self.next_watch_gen;
+        self.next_watch_gen += 1;
+        self.doorbells.push(DoorbellTarget {
+            target_domain_id: 0,
+            watch_idx: WATCH_IDX_PEER,
+            watch_gen: gen1,
+        });
+
+        let db_to_producer = self.doorbells.len();
+        let gen2 = self.next_watch_gen;
+        self.next_watch_gen += 1;
+        self.doorbells.push(DoorbellTarget {
+            target_domain_id: 0,
+            watch_idx: WATCH_IDX_PEER,
+            watch_gen: gen2,
+        });
+
+        let idx = self.ipc_groups.len();
+        self.ipc_groups.push(IpcGroup {
+            group_id,
+            peer_prod_pa,
+            peer_cons_pa,
+            slab_pa,
+            slab_meta,
+            endpoint_obj_id: ep_id,
+            producer_domain_id: None,
+            consumer_domain_id: None,
+            producer_ring_va: PEER_PROD_VA,
+            consumer_ring_va: PEER_PROD_VA,
+            db_to_consumer,
+            db_to_producer,
+            tap: None,
+        });
+        Ok(idx)
+    }
+
+    pub(super) fn detach_domain_from_ipc_groups(&mut self, domain_id: u32) {
+        for group in &mut self.ipc_groups {
+            if group.producer_domain_id == Some(domain_id) {
+                group.producer_domain_id = None;
+                group.producer_ring_va = PEER_PROD_VA;
+                if let Some(db) = self.doorbells.get_mut(group.db_to_producer) {
+                    db.target_domain_id = 0;
+                }
+            }
+            if group.consumer_domain_id == Some(domain_id) {
+                group.consumer_domain_id = None;
+                group.consumer_ring_va = PEER_PROD_VA;
+                if let Some(db) = self.doorbells.get_mut(group.db_to_consumer) {
+                    db.target_domain_id = 0;
+                }
+            }
+        }
+    }
+
+    pub(super) fn op_cap_send(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let endpoint_cap = CapId(sqe.cap_or_grant);
+        let src_cap = CapId(sqe.args[0] as u32);
+        let attenuated_rights = sqe.args[1] as u32;
+        let seq_token = sqe.args[2];
+
+        let ep_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(endpoint_cap, cap_rights::GRANT)
+        {
+            Ok(e) if e.kind == CapKind::CapEndpoint => e.object_id,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let (src_obj, src_kind_tag, src_rights, src_cdt) = match self.domains[domain_idx]
+            .cspace
+            .lookup(src_cap, cap_rights::GRANT)
+        {
+            Ok(e) => (e.object_id, e.kind.tag(), e.rights, e.cdt_node),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        if (attenuated_rights & !src_rights) != 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        if src_cdt != NO_CDT_NODE && !self.cdt.is_live(CdtNodeId(src_cdt)) {
+            return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
+        }
+        let sender_domain = self.domains[domain_idx].id;
+        let now_ns = crate::arch::monotonic_ns();
+        let ttl_ns = if sqe.args[3] > 0 {
+            sqe.args[3]
+        } else {
+            DEFAULT_ESCROW_TTL_NS
+        };
+        let expires_at_ns = now_ns.saturating_add(ttl_ns);
+        match self.escrow.send(
+            ep_id,
+            sender_domain,
+            seq_token,
+            src_obj,
+            src_kind_tag,
+            attenuated_rights,
+            src_cdt,
+            expires_at_ns,
+        ) {
+            Ok(gid) => Cqe::simple(sqe.user_data, gid.raw() as i64, 0),
+            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+        }
+    }
+
+    pub(super) fn op_cap_recv(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let endpoint_cap = CapId(sqe.cap_or_grant);
+        let grant_id = GrantId(sqe.args[0] as u32);
+        let dst_cap = CapId(sqe.args[1] as u32);
+        let expected_seq_token = sqe.args[2];
+
+        let ep_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(endpoint_cap, cap_rights::READ)
+        {
+            Ok(e) if e.kind == CapKind::CapEndpoint => e.object_id,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let now_ns = crate::arch::monotonic_ns();
+        let entry = match self
+            .escrow
+            .recv(ep_id, grant_id, expected_seq_token, now_ns)
+        {
+            Ok(e) => e,
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(kind) = CapKind::from_tag(entry.kind_tag) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+        let parent_cdt = if entry.sender_cdt_node != NO_CDT_NODE {
+            Some(CdtNodeId(entry.sender_cdt_node))
+        } else {
+            None
+        };
+        match self.insert_cap_at(
+            domain_idx,
+            dst_cap,
+            kind,
+            entry.object_id,
+            entry.rights,
+            parent_cdt,
+        ) {
+            Ok(_) => Cqe::simple(sqe.user_data, dst_cap.raw() as i64, 0),
+            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+        }
+    }
+
+    pub(super) fn op_cap_cancel_grant(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let grant_id = GrantId(sqe.cap_or_grant);
+        let sender_domain = self.domains[domain_idx].id;
+        match self.escrow.cancel(sender_domain, grant_id) {
+            Ok(_) => Cqe::simple(sqe.user_data, errno::OK, 0),
+            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+        }
+    }
+
+    pub(super) fn op_ring_create(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier > TrustTier::System {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let group_id = sqe.cap_or_grant;
+        let base_va = sqe.args[0];
+        let is_producer = match sqe.args[1] {
+            0 => false,
+            1 => true,
+            _ => return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+        };
+        let reset_ring = (sqe.flags & RING_CREATE_FLAG_RESET) != 0;
+
+        if group_id == 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        let default_total_bytes =
+            ((2 + SLAB_SLOT_COUNT as usize) as u64).saturating_mul(PAGE_SIZE as u64);
+        if let Err(e) = validate_user_va_range(base_va, default_total_bytes) {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+
+        let gidx = match self.get_or_create_ipc_group(group_id) {
+            Ok(i) => i,
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+
+        let peer_prod_pa = self.ipc_groups[gidx].peer_prod_pa;
+        let peer_cons_pa = self.ipc_groups[gidx].peer_cons_pa;
+        let slab_pa = self.ipc_groups[gidx].slab_pa;
+        let slab_meta = self.ipc_groups[gidx].slab_meta;
+        let slab_pages = (slab_meta.total_bytes() as usize + PAGE_SIZE - 1) / PAGE_SIZE;
+        let total_bytes = ((2 + slab_pages) as u64).saturating_mul(PAGE_SIZE as u64);
+        if let Err(e) = validate_user_va_range(base_va, total_bytes) {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+
+        let tap = self.ipc_groups[gidx].tap;
+        if reset_ring {
+            unsafe {
+                core::ptr::write_bytes(frame::phys_to_virt(peer_prod_pa), 0, PAGE_SIZE);
+                core::ptr::write_bytes(frame::phys_to_virt(peer_cons_pa), 0, PAGE_SIZE);
+                if let Some(t) = tap {
+                    core::ptr::write_bytes(frame::phys_to_virt(t.tap_dn_prod_pa), 0, PAGE_SIZE);
+                    core::ptr::write_bytes(frame::phys_to_virt(t.tap_up_cons_pa), 0, PAGE_SIZE);
+                }
+            }
+            core::sync::atomic::fence(Ordering::Release);
+        }
+
+        let (prod_flags, cons_flags) = if is_producer {
+            (
+                MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+                MapFlags::USER | MapFlags::READ,
+            )
+        } else {
+            (
+                MapFlags::USER | MapFlags::READ,
+                MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+            )
+        };
+        let prod_pa_to_map = if !is_producer {
+            tap.map(|t| t.tap_dn_prod_pa).unwrap_or(peer_prod_pa)
+        } else {
+            peer_prod_pa
+        };
+        let cons_pa_to_map = if is_producer {
+            tap.map(|t| t.tap_up_cons_pa).unwrap_or(peer_cons_pa)
+        } else {
+            peer_cons_pa
+        };
+
+        let map_res: Result<(), i64> = (|| {
+            let vs = &mut self.domains[domain_idx].vspace;
+            vs.map_page(base_va, prod_pa_to_map, prod_flags)?;
+            vs.map_page(base_va + PAGE_SIZE as u64, cons_pa_to_map, cons_flags)?;
+            for p in 0..slab_pages {
+                let va = base_va + ((2 + p) * PAGE_SIZE) as u64;
+                let pa = PhysAddr(slab_pa.0 + (p * PAGE_SIZE) as u64);
+                vs.map_page(va, pa, MapFlags::USER | MapFlags::READ | MapFlags::WRITE)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = map_res {
+            let vs = &mut self.domains[domain_idx].vspace;
+            for p in 0..(2 + slab_pages) {
+                let _ = vs.unmap_page(base_va + (p * PAGE_SIZE) as u64);
+            }
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+
+        let db_to_cons = self.ipc_groups[gidx].db_to_consumer;
+        let db_to_prod = self.ipc_groups[gidx].db_to_producer;
+        let peer_db_idx = if is_producer { db_to_cons } else { db_to_prod };
+        let db_cap = match self.alloc_cap(
+            domain_idx,
+            CapKind::Doorbell,
+            peer_db_idx as u64,
+            cap_rights::SIGNAL | cap_rights::GRANT | cap_rights::REVOKE,
+            None,
+        ) {
+            Ok((cap, _)) => cap,
+            Err(e) => {
+                let vs = &mut self.domains[domain_idx].vspace;
+                for p in 0..(2 + slab_pages) {
+                    let _ = vs.unmap_page(base_va + (p * PAGE_SIZE) as u64);
+                }
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+        };
+
+        // Optional: if args[2] != 0, also bind the IPC group's shared CapEndpoint into that slot
+        // so the supervisor can transfer capabilities via OP_CAP_SEND/OP_CAP_RECV.
+        let ep_slot_raw = sqe.args[2] as u32;
+        if ep_slot_raw != 0 {
+            let ep_id = self.ipc_groups[gidx].endpoint_obj_id;
+            let ep_slot = CapId(ep_slot_raw);
+            let _ = self.domains[domain_idx].cspace.remove(ep_slot);
+            if let Err(e) = self.insert_cap_at(
+                domain_idx,
+                ep_slot,
+                CapKind::CapEndpoint,
+                ep_id,
+                cap_rights::READ | cap_rights::GRANT | cap_rights::REVOKE,
+                None,
+            ) {
+                let _ = self.domains[domain_idx].cspace.remove(db_cap);
+                let vs = &mut self.domains[domain_idx].vspace;
+                for p in 0..(2 + slab_pages) {
+                    let _ = vs.unmap_page(base_va + (p * PAGE_SIZE) as u64);
+                }
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+        }
+
+        let caller_id = self.domains[domain_idx].id;
+        if is_producer {
+            self.ipc_groups[gidx].producer_domain_id = Some(caller_id);
+            self.ipc_groups[gidx].producer_ring_va = base_va;
+            self.doorbells[db_to_prod].target_domain_id = caller_id;
+        } else {
+            self.ipc_groups[gidx].consumer_domain_id = Some(caller_id);
+            self.ipc_groups[gidx].consumer_ring_va = base_va;
+            self.doorbells[db_to_cons].target_domain_id = caller_id;
+        }
+        if tap.is_some() {
+            self.domains[domain_idx]
+                .telemetry()
+                .tap_active
+                .store(1, Ordering::Release);
+        }
+
+        let asid = self.domains[domain_idx].vspace.asid();
+        VSpace::flush_asid(asid);
+
+        Cqe {
+            user_data: sqe.user_data,
+            result: db_cap.raw() as i64,
+            flags: 0,
+            aux32: ((slab_meta.slab_gen as u32) << 16) | (slab_meta.slab_slot as u32),
+            aux64: ((SLAB_SLOT_SIZE as u64) << 32) | (PEER_RING_LEN as u64),
+        }
+    }
+
+    pub(super) fn op_doorbell_ring(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let cap_id = CapId(sqe.cap_or_grant);
+        let db_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(cap_id, cap_rights::SIGNAL)
+        {
+            Ok(e) if e.kind == CapKind::Doorbell => e.object_id as usize,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(target) = self.doorbells.get(db_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        let Some(target_idx) = self.find_domain_idx(target.target_domain_id) else {
+            return Cqe::simple(sqe.user_data, errno::OK, 0);
+        };
+        if self.domains[target_idx].is_dead() {
+            return Cqe::simple(sqe.user_data, errno::OK, 0);
+        }
+        let watch_idx = target.watch_idx;
+        let watch_gen = target.watch_gen;
+
+        let transitioned = self.domains[target_idx]
+            .active_bitmap()
+            .mark_active(watch_idx as usize);
+
+        if transitioned
+            && self.domains[target_idx].sys_consumer.cq_free_slots() > RESERVED_CTRL_CQ_HEADROOM
+        {
+            let watch_cqe = Cqe::watch(
+                watch_idx as u64,
+                errno::OK,
+                cqe_flags::MORE,
+                watch_idx / 64,
+                watch_gen,
+            );
+            self.push_system_cqe(target_idx, watch_cqe);
+        } else if self.domains[target_idx].wake_parked_vcores() {
+            wake_idle_scheduler_core(crate::arch::current_cpu().cpu_id);
+        }
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    pub(super) fn op_doorbell_create(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let target_dom_cap = CapId(sqe.cap_or_grant);
+        let watch_idx = sqe.args[0] as u32;
+        if watch_idx >= (ACTIVE_BITMAP_WORDS as u32) * 64 {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        let req_rights = if target_dom_cap == CapId::SELF_DOMAIN {
+            cap_rights::READ
+        } else {
+            cap_rights::GRANT
+        };
+        let target_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(target_dom_cap, req_rights)
+        {
+            Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(tidx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        if self.domains[tidx].is_dead() {
+            return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
+        }
+
+        let watch_gen = self.next_watch_gen;
+        self.next_watch_gen += 1;
+        let db_idx = self.doorbells.len();
+        self.doorbells.push(DoorbellTarget {
+            target_domain_id: target_id,
+            watch_idx,
+            watch_gen,
+        });
+
+        match self.alloc_cap(
+            domain_idx,
+            CapKind::Doorbell,
+            db_idx as u64,
+            cap_rights::SIGNAL | cap_rights::GRANT | cap_rights::REVOKE,
+            None,
+        ) {
+            Ok((db_cap, _)) => Cqe {
+                user_data: sqe.user_data,
+                result: db_cap.raw() as i64,
+                flags: 0,
+                aux32: watch_idx,
+                aux64: watch_gen,
+            },
+            Err(e) => {
+                self.doorbells.pop();
+                Cqe::simple(sqe.user_data, e, 0)
+            }
+        }
+    }
+
+    pub(super) fn op_endpoint_create(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let ep_id = self.next_endpoint_id;
+        self.next_endpoint_id += 1;
+        match self.alloc_cap(
+            domain_idx,
+            CapKind::CapEndpoint,
+            ep_id,
+            cap_rights::READ | cap_rights::GRANT | cap_rights::REVOKE,
+            None,
+        ) {
+            Ok((ep_cap, _)) => Cqe {
+                user_data: sqe.user_data,
+                result: ep_cap.raw() as i64,
+                flags: 0,
+                aux32: 0,
+                aux64: ep_id,
+            },
+            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+        }
+    }
+
+    pub(super) fn op_slab_create(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let quota_cap = CapId(sqe.cap_or_grant);
+        let slot_size = sqe.args[0];
+        let slot_count = sqe.args[1];
+
+        if !slot_size.is_power_of_two()
+            || !(PAGE_SIZE as u64..=64 * 1024).contains(&slot_size)
+            || !(1..=64).contains(&slot_count)
+        {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        let pages_per_slot = (slot_size as usize) / PAGE_SIZE;
+        let pages = match pages_per_slot.checked_mul(slot_count as usize) {
+            Some(p) if p > 0 && p <= 256 => p,
+            _ => return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+        };
+        let qid = match self.domains[domain_idx]
+            .cspace
+            .lookup(quota_cap, cap_rights::GRANT)
+        {
+            Ok(e) if e.kind == CapKind::MemoryQuota => QuotaId(e.object_id as u32),
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+
+        let total_bytes = (pages * PAGE_SIZE) as u64;
+        if let Err(e) = self.quotas.charge(qid, total_bytes) {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+        let Some(slab_pa) = frame::alloc_contiguous(pages) else {
+            self.quotas.refund(qid, total_bytes);
+            return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+        };
+
+        let slab_slot = self.next_slab_slot;
+        self.next_slab_slot = self.next_slab_slot.wrapping_add(1).max(2);
+        let slab_gen = 1u16;
+        let meta = match BufferSlabMeta::new(
+            slab_slot,
+            slab_gen,
+            slab_pa.0,
+            slot_size as u32,
+            slot_count as u32,
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                frame::free_contiguous(slab_pa, pages);
+                self.quotas.refund(qid, total_bytes);
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+        };
+
+        let slab_id = self.next_slab_id;
+        self.next_slab_id += 1;
+        self.standalone_slabs.push(StandaloneSlab {
+            id: slab_id,
+            slab_pa,
+            pages,
+            meta,
+            owner_quota: qid,
+        });
+
+        let rights = cap_rights::READ
+            | cap_rights::WRITE
+            | cap_rights::MAP
+            | cap_rights::GRANT
+            | cap_rights::REVOKE;
+        match self.alloc_cap(domain_idx, CapKind::BufferSlab, slab_id, rights, None) {
+            Ok((slab_cap, _)) => Cqe {
+                user_data: sqe.user_data,
+                result: slab_cap.raw() as i64,
+                flags: 0,
+                aux32: ((meta.slab_gen as u32) << 16) | (meta.slab_slot as u32),
+                aux64: total_bytes,
+            },
+            Err(e) => {
+                if let Some(pos) = self.standalone_slabs.iter().position(|s| s.id == slab_id) {
+                    let s = self.standalone_slabs.swap_remove(pos);
+                    frame::free_contiguous(s.slab_pa, s.pages);
+                }
+                self.quotas.refund(qid, total_bytes);
+                Cqe::simple(sqe.user_data, e, 0)
+            }
+        }
+    }
+
+    pub(super) fn op_slab_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let slab_cap = CapId(sqe.cap_or_grant);
+        let target_dom_cap = CapId(sqe.args[0] as u32);
+        let dst_va = sqe.args[1];
+        let map_rights = sqe.args[2] as u32;
+
+        let (slab_id, slab_rights) = match self.domains[domain_idx]
+            .cspace
+            .lookup(slab_cap, cap_rights::MAP)
+        {
+            Ok(e) if e.kind == CapKind::BufferSlab => (e.object_id, e.rights),
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        if (map_rights & cap_rights::EXEC) != 0 || (map_rights & !slab_rights) != 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        if (map_rights & (cap_rights::READ | cap_rights::WRITE)) == 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let req_dom_rights = if target_dom_cap == CapId::SELF_DOMAIN {
+            cap_rights::READ
+        } else {
+            cap_rights::GRANT
+        };
+        let target_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(target_dom_cap, req_dom_rights)
+        {
+            Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(tidx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        if self.domains[tidx].is_dead() {
+            return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
+        }
+        let Some(sidx) = self.standalone_slabs.iter().position(|s| s.id == slab_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        let slab_pa = self.standalone_slabs[sidx].slab_pa;
+        let pages = self.standalone_slabs[sidx].pages;
+        let meta = self.standalone_slabs[sidx].meta;
+        let total_bytes = (pages * PAGE_SIZE) as u64;
+        if let Err(e) = validate_user_va_range(dst_va, total_bytes) {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+
+        let mut flags = MapFlags::USER | MapFlags::READ;
+        if (map_rights & cap_rights::WRITE) != 0 {
+            flags |= MapFlags::WRITE;
+        }
+
+        let vs = &mut self.domains[tidx].vspace;
+        for p in 0..pages {
+            let va = dst_va + (p * PAGE_SIZE) as u64;
+            let pa = PhysAddr(slab_pa.0 + (p * PAGE_SIZE) as u64);
+            if let Err(e) = vs.map_page(va, pa, flags) {
+                for r in 0..p {
+                    let _ = vs.unmap_page(dst_va + (r * PAGE_SIZE) as u64);
+                }
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+        }
+        let asid = vs.asid();
+        VSpace::flush_asid(asid);
+        if tidx != domain_idx {
+            crate::arch::tlb_shootdown_all();
+        }
+        Cqe {
+            user_data: sqe.user_data,
+            result: total_bytes as i64,
+            flags: 0,
+            aux32: ((meta.slab_gen as u32) << 16) | (meta.slab_slot as u32),
+            aux64: meta.total_bytes(),
+        }
+    }
+
+    pub(super) fn op_slab_unmap(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let slab_cap = CapId(sqe.cap_or_grant);
+        let target_dom_cap = CapId(sqe.args[0] as u32);
+        let va = sqe.args[1];
+
+        let slab_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(slab_cap, cap_rights::MAP)
+        {
+            Ok(e) if e.kind == CapKind::BufferSlab => e.object_id,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let req_dom_rights = if target_dom_cap == CapId::SELF_DOMAIN {
+            cap_rights::READ
+        } else {
+            cap_rights::GRANT
+        };
+        let target_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(target_dom_cap, req_dom_rights)
+        {
+            Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(tidx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        let Some(sidx) = self.standalone_slabs.iter().position(|s| s.id == slab_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        let pages = self.standalone_slabs[sidx].pages;
+        let total_bytes = (pages * PAGE_SIZE) as u64;
+        if let Err(e) = validate_user_va_range(va, total_bytes) {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+
+        let asid = self.domains[tidx].vspace.asid();
+        for p in 0..pages {
+            let _ = self.domains[tidx]
+                .vspace
+                .unmap_page(va + (p * PAGE_SIZE) as u64);
+        }
+        VSpace::flush_asid(asid);
+        crate::arch::tlb_shootdown_all();
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    pub(super) fn op_ring_tap_attach(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier > TrustTier::System {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let group_id = sqe.cap_or_grant;
+        let tap_base_va = sqe.args[0];
+        if tap_base_va == 0 || (tap_base_va & 0xFFF) != 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        let Some(gidx) = self.ipc_groups.iter().position(|g| g.group_id == group_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+        if self.ipc_groups[gidx].tap.is_some() {
+            return Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0);
+        }
+
+        let peer_prod_pa = self.ipc_groups[gidx].peer_prod_pa;
+        let peer_cons_pa = self.ipc_groups[gidx].peer_cons_pa;
+        let slab_pa = self.ipc_groups[gidx].slab_pa;
+        let slab_meta = self.ipc_groups[gidx].slab_meta;
+        let slab_pages = (slab_meta.total_bytes() as usize + PAGE_SIZE - 1) / PAGE_SIZE;
+
+        let total_tap_bytes = ((4 + slab_pages) as u64).saturating_mul(PAGE_SIZE as u64);
+        if let Err(e) = validate_user_va_range(tap_base_va, total_tap_bytes) {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+
+        let Some(tap_up_cons_pa) = frame::alloc_frame() else {
+            return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+        };
+        let Some(tap_dn_prod_pa) = frame::alloc_frame() else {
+            frame::free_frame(tap_up_cons_pa);
+            return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+        };
+
+        // Preserve monotonic u32 counters across attach.
+        unsafe {
+            let src_cons = &*(frame::phys_to_virt(peer_cons_pa) as *const ConsumerControl);
+            let dst_cons = &*(frame::phys_to_virt(tap_up_cons_pa) as *const ConsumerControl);
+            dst_cons
+                .sq_head
+                .store(src_cons.sq_head.load(Ordering::Acquire), Ordering::Release);
+            dst_cons
+                .cq_tail
+                .store(src_cons.cq_tail.load(Ordering::Acquire), Ordering::Release);
+            dst_cons
+                .flags
+                .store(src_cons.flags.load(Ordering::Acquire), Ordering::Release);
+
+            let src_prod = &*(frame::phys_to_virt(peer_prod_pa) as *const ProducerControl);
+            let dst_prod = &*(frame::phys_to_virt(tap_dn_prod_pa) as *const ProducerControl);
+            dst_prod
+                .sq_tail
+                .store(src_prod.sq_tail.load(Ordering::Acquire), Ordering::Release);
+            dst_prod
+                .cq_head
+                .store(src_prod.cq_head.load(Ordering::Acquire), Ordering::Release);
+            dst_prod
+                .flags
+                .store(src_prod.flags.load(Ordering::Acquire), Ordering::Release);
+        }
+
+        // Map ring pages + strictly RO BufferSlab view into tap domain.
+        let map_res: Result<(), i64> = (|| {
+            let vs = &mut self.domains[domain_idx].vspace;
+            vs.map_page(tap_base_va, peer_prod_pa, MapFlags::USER | MapFlags::READ)?;
+            vs.map_page(
+                tap_base_va + 0x1000,
+                tap_up_cons_pa,
+                MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+            )?;
+            vs.map_page(
+                tap_base_va + 0x2000,
+                tap_dn_prod_pa,
+                MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+            )?;
+            vs.map_page(
+                tap_base_va + 0x3000,
+                peer_cons_pa,
+                MapFlags::USER | MapFlags::READ,
+            )?;
+            for p in 0..slab_pages {
+                let va = tap_base_va + 0x4000 + (p * PAGE_SIZE) as u64;
+                let pa = PhysAddr(slab_pa.0 + (p * PAGE_SIZE) as u64);
+                vs.map_page(va, pa, MapFlags::USER | MapFlags::READ)?;
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = map_res {
+            let vs = &mut self.domains[domain_idx].vspace;
+            for p in 0..(4 + slab_pages) {
+                let _ = vs.unmap_page(tap_base_va + (p * PAGE_SIZE) as u64);
+            }
+            frame::free_frame(tap_up_cons_pa);
+            frame::free_frame(tap_dn_prod_pa);
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+
+        let prod_dom_id = self.ipc_groups[gidx].producer_domain_id;
+        let cons_dom_id = self.ipc_groups[gidx].consumer_domain_id;
+        let prod_ring_va = self.ipc_groups[gidx].producer_ring_va;
+        let cons_ring_va = self.ipc_groups[gidx].consumer_ring_va;
+
+        if let Some(pid) = prod_dom_id {
+            if let Some(pidx) = self.find_domain_idx(pid) {
+                let _ = self.domains[pidx].vspace.map_page(
+                    prod_ring_va + PAGE_SIZE as u64,
+                    tap_up_cons_pa,
+                    MapFlags::USER | MapFlags::READ,
+                );
+                let asid = self.domains[pidx].vspace.asid();
+                VSpace::flush_asid(asid);
+                self.domains[pidx]
+                    .telemetry()
+                    .tap_active
+                    .store(1, Ordering::Release);
+            }
+        }
+        if let Some(cid) = cons_dom_id {
+            if let Some(cidx) = self.find_domain_idx(cid) {
+                let _ = self.domains[cidx].vspace.map_page(
+                    cons_ring_va,
+                    tap_dn_prod_pa,
+                    MapFlags::USER | MapFlags::READ,
+                );
+                let asid = self.domains[cidx].vspace.asid();
+                VSpace::flush_asid(asid);
+                self.domains[cidx]
+                    .telemetry()
+                    .tap_active
+                    .store(1, Ordering::Release);
+            }
+        }
+
+        crate::arch::tlb_shootdown_all();
+
+        let caller_id = self.domains[domain_idx].id;
+        let resync_mode = (sqe.flags & sqe_flags::TAP_RESYNC_MODE) != 0;
+        self.ipc_groups[gidx].tap = Some(RingTapState {
+            tap_domain_id: caller_id,
+            tap_base_va,
+            tap_up_cons_pa,
+            tap_dn_prod_pa,
+            resync_mode,
+        });
+
+        let ts = self.domain_timestamp_ns(domain_idx);
+        emit_flight(
+            self.domains[domain_idx].flight_page(),
+            ts,
+            flight_event::RING_TAP,
+            caller_id,
+            group_id,
+            1,
+            tap_base_va,
+        );
+
+        Cqe {
+            user_data: sqe.user_data,
+            result: errno::OK,
+            flags: 0,
+            aux32: slab_meta.slot_count,
+            aux64: slab_meta.slot_size as u64,
+        }
+    }
+
+    pub(super) fn op_ring_tap_detach(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let group_id = sqe.cap_or_grant;
+        let caller_id = self.domains[domain_idx].id;
+        let Some(gidx) = self.ipc_groups.iter().position(|g| g.group_id == group_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+        let Some(tap) = self.ipc_groups[gidx].tap else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+        if tap.tap_domain_id != caller_id {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        self.ipc_groups[gidx].tap = None;
+
+        let peer_prod_pa = self.ipc_groups[gidx].peer_prod_pa;
+        let peer_cons_pa = self.ipc_groups[gidx].peer_cons_pa;
+        let slab_meta = self.ipc_groups[gidx].slab_meta;
+        let slab_pages = (slab_meta.total_bytes() as usize + PAGE_SIZE - 1) / PAGE_SIZE;
+
+        // Copy monotonic u32 counters back onto the direct peer headers.
+        unsafe {
+            let dn_prod = &*(frame::phys_to_virt(tap.tap_dn_prod_pa) as *const ProducerControl);
+            let peer_prod = &*(frame::phys_to_virt(peer_prod_pa) as *const ProducerControl);
+            peer_prod
+                .sq_tail
+                .store(dn_prod.sq_tail.load(Ordering::Acquire), Ordering::Release);
+            peer_prod
+                .cq_head
+                .store(dn_prod.cq_head.load(Ordering::Acquire), Ordering::Release);
+
+            let up_cons = &*(frame::phys_to_virt(tap.tap_up_cons_pa) as *const ConsumerControl);
+            let peer_cons = &*(frame::phys_to_virt(peer_cons_pa) as *const ConsumerControl);
+            peer_cons
+                .sq_head
+                .store(up_cons.sq_head.load(Ordering::Acquire), Ordering::Release);
+            peer_cons
+                .cq_tail
+                .store(up_cons.cq_tail.load(Ordering::Acquire), Ordering::Release);
+
+            if tap.resync_mode {
+                peer_prod
+                    .flags
+                    .fetch_or(cairn_abi::ring::CTRL_FLAG_RESYNC_COUNTERS, Ordering::Release);
+                peer_cons
+                    .flags
+                    .fetch_or(cairn_abi::ring::CTRL_FLAG_RESYNC_COUNTERS, Ordering::Release);
+            }
+        }
+
+        let prod_dom_id = self.ipc_groups[gidx].producer_domain_id;
+        let cons_dom_id = self.ipc_groups[gidx].consumer_domain_id;
+        let prod_ring_va = self.ipc_groups[gidx].producer_ring_va;
+        let cons_ring_va = self.ipc_groups[gidx].consumer_ring_va;
+
+        if let Some(pid) = prod_dom_id {
+            if let Some(pidx) = self.find_domain_idx(pid) {
+                let _ = self.domains[pidx].vspace.map_page(
+                    prod_ring_va + PAGE_SIZE as u64,
+                    peer_cons_pa,
+                    MapFlags::USER | MapFlags::READ,
+                );
+                let asid = self.domains[pidx].vspace.asid();
+                VSpace::flush_asid(asid);
+                self.domains[pidx]
+                    .telemetry()
+                    .tap_active
+                    .store(0, Ordering::Release);
+            }
+        }
+        if let Some(cid) = cons_dom_id {
+            if let Some(cidx) = self.find_domain_idx(cid) {
+                let _ = self.domains[cidx].vspace.map_page(
+                    cons_ring_va,
+                    peer_prod_pa,
+                    MapFlags::USER | MapFlags::READ,
+                );
+                let asid = self.domains[cidx].vspace.asid();
+                VSpace::flush_asid(asid);
+                self.domains[cidx]
+                    .telemetry()
+                    .tap_active
+                    .store(0, Ordering::Release);
+            }
+        }
+
+        {
+            let vs = &mut self.domains[domain_idx].vspace;
+            for p in 0..(4 + slab_pages) {
+                let _ = vs.unmap_page(tap.tap_base_va + (p * PAGE_SIZE) as u64);
+            }
+        }
+
+        crate::arch::tlb_shootdown_all();
+
+        self.qsbr.retire(RetiredItem::QuarantinedFrame {
+            phys: tap.tap_up_cons_pa.0,
+            pages: 1,
+        });
+        self.qsbr.retire(RetiredItem::QuarantinedFrame {
+            phys: tap.tap_dn_prod_pa.0,
+            pages: 1,
+        });
+        self.advance_qsbr_epoch();
+        self.sync_remote_quiescent_states();
+        self.drain_qsbr_reclaimable();
+
+        let ts = self.domain_timestamp_ns(domain_idx);
+        emit_flight(
+            self.domains[domain_idx].flight_page(),
+            ts,
+            flight_event::RING_TAP,
+            caller_id,
+            group_id,
+            0,
+            tap.tap_base_va,
+        );
+
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+}

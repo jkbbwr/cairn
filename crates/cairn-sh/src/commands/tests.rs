@@ -1,0 +1,1588 @@
+//! Unit tests for `cairn-sh` command execution, pipelines, storage, networking, env, and privileges.
+
+use alloc::collections::VecDeque;
+use alloc::string::ToString;
+use alloc::vec;
+
+use cairn_abi::{CapId, FlightRecord, TrustTier, cap_rights, errno, flight_event, iommu_kind};
+
+use crate::editor::LineEditor;
+use crate::{
+    ShellCapEntry, ShellDomainEntry, ShellFsEntry, ShellKmsgEntry, ShellNetInfo, ShellPciDev,
+    ShellStoreObj, ShellStoreSnap, ShellSysInfo, ShellSystemTelemetry, ShellTapSnapshot,
+};
+
+use super::store_cmds::{TagEdit, parse_tag_edit_token};
+use super::*;
+
+#[derive(Clone)]
+struct MockStoreEntry {
+    id: u64,
+    name: String,
+    generation: u64,
+    sealed: bool,
+    tags: Vec<(String, String)>,
+    data: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct MockSnap {
+    name: String,
+    txg: u64,
+    entries: Vec<MockStoreEntry>,
+}
+
+struct MockHost {
+    rx: VecDeque<u8>,
+    tx: String,
+    now_ns: u64,
+    domains: Vec<ShellDomainEntry>,
+    caps: Vec<ShellCapEntry>,
+    records: Vec<FlightRecord>,
+    spawned: Vec<(String, Option<String>, TrustTier, u64)>,
+    spawned_env: Vec<Vec<(String, String)>>,
+    revoked: Vec<CapId>,
+    deny_revoke: bool,
+    boot_tree: Option<String>,
+    store: Vec<MockStoreEntry>,
+    snaps: Vec<MockSnap>,
+    next_obj_id: u64,
+    txg: u64,
+    ext4_dirs: Vec<String>,
+    ext4_files: Vec<(String, Vec<u8>)>,
+    ping_calls: Vec<([u8; 4], u16)>,
+    http_calls: Vec<([u8; 4], u16, String, String)>,
+    fail_ping_seq: Option<u16>,
+    telemetry_frames: VecDeque<ShellSystemTelemetry>,
+    auto_quit_top_after_waits: usize,
+    wait_calls: usize,
+    kmsg_entries: Vec<ShellKmsgEntry>,
+    kmsg_dropped: u64,
+    service_logs: Vec<(String, Vec<String>)>,
+    log_calls: Vec<(String, usize)>,
+    exec_calls: Vec<(String, Vec<String>)>,
+    exec_props: Vec<Vec<(String, String)>>,
+}
+
+impl MockHost {
+    fn new() -> Self {
+        Self {
+            rx: VecDeque::new(),
+            tx: String::new(),
+            now_ns: 12_345_000_000, // 12.345s
+            domains: vec![
+                ShellDomainEntry {
+                    alias: "init".into(),
+                    cap_id: 0,
+                    domain_id: 1,
+                    trust_tier: TrustTier::System,
+                    state: 0,
+                    ring_enters: 420,
+                    sqes_processed: 1337,
+                    faults_inline: 4,
+                    faults_pager: 1,
+                    quota_used: 512 * 1024,
+                    quota_limit: 16 * 1024 * 1024,
+                    tap_active: false,
+                },
+                ShellDomainEntry {
+                    alias: "blk0".into(),
+                    cap_id: 7,
+                    domain_id: 2,
+                    trust_tier: TrustTier::User,
+                    state: 1,
+                    ring_enters: 88,
+                    sqes_processed: 256,
+                    faults_inline: 2,
+                    faults_pager: 0,
+                    quota_used: 256 * 1024,
+                    quota_limit: 4 * 1024 * 1024,
+                    tap_active: true,
+                },
+            ],
+            caps: vec![
+                ShellCapEntry {
+                    slot: 0,
+                    kind_tag: 1, // Domain
+                    rights: cap_rights::ALL,
+                    cdt_node: 1,
+                    object_id: 1,
+                    revoking: false,
+                },
+                ShellCapEntry {
+                    slot: 7,
+                    kind_tag: 1, // Domain
+                    rights: cap_rights::READ | cap_rights::INSPECT | cap_rights::REVOKE,
+                    cdt_node: 9,
+                    object_id: 2,
+                    revoking: false,
+                },
+            ],
+            records: vec![
+                FlightRecord {
+                    timestamp_ns: 1_500_000,
+                    event_kind: flight_event::RING_ENTER,
+                    domain_id: 1,
+                    aux32: 0x03,
+                    arg0: 1,
+                    arg1: 0,
+                },
+                FlightRecord {
+                    timestamp_ns: 2_250_000,
+                    event_kind: flight_event::IOMMU_OP,
+                    domain_id: 2,
+                    aux32: 1,
+                    arg0: 0x4000_0000,
+                    arg1: 4096,
+                },
+            ],
+            spawned: Vec::new(),
+            spawned_env: Vec::new(),
+            revoked: Vec::new(),
+            deny_revoke: false,
+            boot_tree: None,
+            store: Vec::new(),
+            snaps: Vec::new(),
+            next_obj_id: 1,
+            txg: 1,
+            ext4_dirs: vec!["/ext4".into()],
+            ext4_files: Vec::new(),
+            ping_calls: Vec::new(),
+            http_calls: Vec::new(),
+            fail_ping_seq: None,
+            telemetry_frames: VecDeque::new(),
+            auto_quit_top_after_waits: 0,
+            wait_calls: 0,
+            kmsg_entries: Vec::new(),
+            kmsg_dropped: 0,
+            service_logs: Vec::new(),
+            log_calls: Vec::new(),
+            exec_calls: Vec::new(),
+            exec_props: Vec::new(),
+        }
+    }
+
+    fn take_out(&mut self) -> String {
+        core::mem::take(&mut self.tx)
+    }
+}
+
+impl ShellHost for MockHost {
+    fn read_byte(&mut self) -> Option<u8> {
+        self.rx.pop_front()
+    }
+
+    fn write_str(&mut self, s: &str) {
+        const MAX_TX_BYTES: usize = 4 * 1024 * 1024;
+        assert!(
+            self.tx.len().saturating_add(s.len()) <= MAX_TX_BYTES,
+            "MockHost tx exceeded {MAX_TX_BYTES} bytes — runaway output loop in test"
+        );
+        self.tx.push_str(s);
+    }
+
+    fn wait_for_input_or_timeout(&mut self, timeout_ms: u64) {
+        const MAX_WAITS: usize = 10_000;
+        self.wait_calls += 1;
+        assert!(
+            self.wait_calls <= MAX_WAITS,
+            "MockHost wait_for_input_or_timeout exceeded {MAX_WAITS} calls — infinite loop in test"
+        );
+        self.now_ns += timeout_ms * 1_000_000;
+        // Only count top's frame-refresh waits (>= 100 ms), not short VT100 probe polls.
+        if timeout_ms >= 100 && self.auto_quit_top_after_waits > 0 {
+            self.auto_quit_top_after_waits -= 1;
+            if self.auto_quit_top_after_waits == 0 {
+                self.rx.push_back(b'q');
+            }
+        }
+    }
+
+    fn monotonic_ns(&mut self) -> u64 {
+        self.now_ns
+    }
+
+    fn sys_info(&mut self) -> ShellSysInfo {
+        ShellSysInfo {
+            online_cpus: 4,
+            total_frames: 65_536, // 256 MiB
+            free_frames: 60_000,
+            sqpoll_serviced: 9001,
+            iommu_kind: iommu_kind::ARM_SMMUV3,
+            arch_name: "aarch64",
+        }
+    }
+
+    fn pci_devices(&mut self) -> Vec<ShellPciDev> {
+        vec![ShellPciDev {
+            idx: 0,
+            bus: 0,
+            dev: 2,
+            func: 0,
+            vendor_id: 0x1af4,
+            device_id: 0x1042,
+            class: 0x01,
+            subclass: 0x00,
+            irq_line: 36,
+            bar0: 0x1000_0000,
+            bar0_size: 16 * 1024,
+            has_virtio_caps: true,
+        }]
+    }
+
+    fn list_domains(&mut self) -> Vec<ShellDomainEntry> {
+        self.domains.clone()
+    }
+
+    fn inspect_caps(&mut self, _target_cap: CapId) -> Result<Vec<ShellCapEntry>, i64> {
+        Ok(self.caps.clone())
+    }
+
+    fn read_flight_records(
+        &mut self,
+        _target_cap: CapId,
+    ) -> Result<(Vec<FlightRecord>, u64), i64> {
+        Ok((self.records.clone(), 42))
+    }
+
+    fn tap_snapshot(&mut self, ipc_group: u32) -> Result<ShellTapSnapshot, i64> {
+        Ok(ShellTapSnapshot {
+            ipc_group,
+            upstream_sq_tail: 10,
+            upstream_sq_head: 9,
+            upstream_cq_tail: 8,
+            upstream_cq_head: 8,
+            downstream_sq_tail: 10,
+            downstream_sq_head: 10,
+            downstream_cq_tail: 9,
+            downstream_cq_head: 8,
+            slab_preview: b"CAIRN-IPC-PING\x00\x01".to_vec(),
+        })
+    }
+
+    fn list_initrd(&mut self) -> Vec<(String, usize)> {
+        vec![
+            ("ping.elf".into(), 32_768),
+            ("virtio-blk.elf".into(), 65_536),
+        ]
+    }
+
+    fn spawn_from_initrd(
+        &mut self,
+        elf_name: &str,
+        alias: Option<&str>,
+        tier: TrustTier,
+        quota_bytes: u64,
+    ) -> Result<(String, CapId, u32), i64> {
+        self.spawn_from_initrd_with_env(elf_name, alias, tier, quota_bytes, &[])
+    }
+
+    fn spawn_from_initrd_with_env(
+        &mut self,
+        elf_name: &str,
+        alias: Option<&str>,
+        tier: TrustTier,
+        quota_bytes: u64,
+        launch_env: &[(&str, &str)],
+    ) -> Result<(String, CapId, u32), i64> {
+        let assigned = alias.unwrap_or("ping0").to_string();
+        self.spawned.push((
+            elf_name.to_string(),
+            alias.map(str::to_string),
+            tier,
+            quota_bytes,
+        ));
+        self.spawned_env.push(
+            launch_env
+                .iter()
+                .map(|&(k, v)| (String::from(k), String::from(v)))
+                .collect(),
+        );
+        Ok((assigned, CapId(12), 5))
+    }
+
+    fn revoke_cap(&mut self, cap_id: CapId) -> Result<u64, i64> {
+        if self.deny_revoke {
+            return Err(errno::ERR_PERM);
+        }
+        self.revoked.push(cap_id);
+        Ok(3)
+    }
+
+    fn blk_info(&mut self) -> Result<(u64, u32, String), i64> {
+        Ok((131_072, iommu_kind::ARM_SMMUV3, "FAT32 (CAIRN_BOOT)".into()))
+    }
+
+    fn blk_read_sector(&mut self, _lba: u64) -> Result<[u8; 512], i64> {
+        let mut buf = [0u8; 512];
+        buf[0..4].copy_from_slice(b"CAIR");
+        buf[510] = 0x55;
+        buf[511] = 0xaa;
+        Ok(buf)
+    }
+
+    fn fs_ls(&mut self, path: &str) -> Result<Vec<ShellFsEntry>, i64> {
+        if path.starts_with("/ext4") {
+            let norm = path.trim_end_matches('/');
+            if !self.ext4_dirs.iter().any(|d| d == norm) {
+                return Err(errno::ERR_INVAL);
+            }
+            let prefix = format!("{norm}/");
+            let mut entries = Vec::new();
+            for d in &self.ext4_dirs {
+                if let Some(rest) = d.strip_prefix(&prefix) {
+                    if !rest.is_empty() && !rest.contains('/') {
+                        entries.push(ShellFsEntry {
+                            name: rest.into(),
+                            size: 0,
+                            is_dir: true,
+                        });
+                    }
+                }
+            }
+            for (f, data) in &self.ext4_files {
+                if let Some(rest) = f.strip_prefix(&prefix) {
+                    if !rest.is_empty() && !rest.contains('/') {
+                        entries.push(ShellFsEntry {
+                            name: rest.into(),
+                            size: data.len() as u32,
+                            is_dir: false,
+                        });
+                    }
+                }
+            }
+            return Ok(entries);
+        }
+        Ok(vec![
+            ShellFsEntry {
+                name: "boot".into(),
+                size: 0,
+                is_dir: true,
+            },
+            ShellFsEntry {
+                name: "README.TXT".into(),
+                size: 18,
+                is_dir: false,
+            },
+        ])
+    }
+
+    fn fs_cat(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>, i64> {
+        if path.starts_with("/ext4") {
+            if let Some((_, data)) = self.ext4_files.iter().find(|(p, _)| p == path) {
+                return Ok(data[..data.len().min(max_bytes)].to_vec());
+            }
+            return Err(errno::ERR_INVAL);
+        }
+        if path == "/README.TXT" {
+            let data = b"Hello from Cairn!\n";
+            Ok(data[..data.len().min(max_bytes)].to_vec())
+        } else {
+            Err(errno::ERR_INVAL)
+        }
+    }
+
+    fn boot_tree_source(&mut self) -> Option<String> {
+        self.boot_tree.clone()
+    }
+
+    fn store_query(&mut self, filters: &[(&str, &str)]) -> Result<Vec<ShellStoreObj>, i64> {
+        let mut out = Vec::new();
+        for e in &self.store {
+            let matches = filters
+                .iter()
+                .all(|(fk, fv)| e.tags.iter().any(|(k, v)| k == fk && v == fv));
+            if matches {
+                out.push(ShellStoreObj {
+                    id: e.id,
+                    name: e.name.clone(),
+                    size: e.data.len() as u64,
+                    generation: e.generation,
+                    sealed: e.sealed,
+                    tags: e.tags.clone(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn store_put(
+        &mut self,
+        name: &str,
+        tags: &[(&str, &str)],
+        data: &[u8],
+    ) -> Result<u64, i64> {
+        self.txg += 1;
+        let owned_tags: Vec<(String, String)> = tags
+            .iter()
+            .map(|(k, v)| ((*k).into(), (*v).into()))
+            .collect();
+        if let Some(existing) = self.store.iter_mut().find(|e| e.name == name) {
+            if existing.sealed {
+                return Err(errno::ERR_PERM);
+            }
+            existing.generation += 1;
+            existing.tags = owned_tags;
+            existing.data = data.to_vec();
+            return Ok(existing.id);
+        }
+        let id = self.next_obj_id;
+        self.next_obj_id += 1;
+        self.store.push(MockStoreEntry {
+            id,
+            name: name.into(),
+            generation: 1,
+            sealed: false,
+            tags: owned_tags,
+            data: data.to_vec(),
+        });
+        Ok(id)
+    }
+
+    fn store_append(&mut self, name: &str, data: &[u8]) -> Result<(), i64> {
+        let Some(entry) = self.store.iter_mut().find(|e| e.name == name) else {
+            return Err(errno::ERR_INVAL);
+        };
+        if entry.sealed {
+            return Err(errno::ERR_PERM);
+        }
+        self.txg += 1;
+        entry.generation += 1;
+        entry.data.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn store_get(&mut self, name: &str) -> Result<Vec<u8>, i64> {
+        self.store
+            .iter()
+            .find(|e| e.name == name)
+            .map(|e| e.data.clone())
+            .ok_or(errno::ERR_INVAL)
+    }
+
+    fn store_tag_edit(
+        &mut self,
+        name: &str,
+        add: &[(&str, &str)],
+        remove: &[(&str, &str)],
+    ) -> Result<Vec<(String, String)>, i64> {
+        let Some(entry) = self.store.iter_mut().find(|e| e.name == name) else {
+            return Err(errno::ERR_INVAL);
+        };
+        if entry.sealed {
+            return Err(errno::ERR_PERM);
+        }
+        for (rk, rv) in remove {
+            if rv.is_empty() {
+                entry
+                    .tags
+                    .retain(|(k, v)| !(k == rk || (k == "tag" && v == rk)));
+            } else {
+                entry.tags.retain(|(k, v)| !(k == rk && v == rv));
+            }
+        }
+        for (ak, av) in add {
+            if *ak == "tag" {
+                if !entry.tags.iter().any(|(k, v)| k == "tag" && v == av) {
+                    entry.tags.push(((*ak).into(), (*av).into()));
+                }
+            } else if let Some(slot) = entry.tags.iter_mut().find(|(k, _)| k == ak) {
+                slot.1 = (*av).into();
+            } else {
+                entry.tags.push(((*ak).into(), (*av).into()));
+            }
+        }
+        entry.generation += 1;
+        Ok(entry.tags.clone())
+    }
+
+    fn store_seal(&mut self, name: &str) -> Result<(), i64> {
+        let Some(entry) = self.store.iter_mut().find(|e| e.name == name) else {
+            return Err(errno::ERR_INVAL);
+        };
+        entry.sealed = true;
+        Ok(())
+    }
+
+    fn store_delete(&mut self, name: &str) -> Result<(), i64> {
+        let Some(idx) = self.store.iter().position(|e| e.name == name) else {
+            return Err(errno::ERR_INVAL);
+        };
+        if self.store[idx].sealed {
+            return Err(errno::ERR_PERM);
+        }
+        self.store.remove(idx);
+        self.txg += 1;
+        Ok(())
+    }
+
+    fn store_snap_create(&mut self, name: &str) -> Result<u64, i64> {
+        self.txg += 1;
+        self.snaps.retain(|s| s.name != name);
+        self.snaps.push(MockSnap {
+            name: name.into(),
+            txg: self.txg,
+            entries: self.store.clone(),
+        });
+        Ok(self.txg)
+    }
+
+    fn store_snap_list(&mut self) -> Result<Vec<ShellStoreSnap>, i64> {
+        Ok(self
+            .snaps
+            .iter()
+            .map(|s| ShellStoreSnap {
+                name: s.name.clone(),
+                txg: s.txg,
+                object_count: s.entries.len(),
+            })
+            .collect())
+    }
+
+    fn store_rollback(&mut self, name: &str) -> Result<(), i64> {
+        let Some(snap) = self.snaps.iter().find(|s| s.name == name).cloned() else {
+            return Err(errno::ERR_INVAL);
+        };
+        self.store = snap.entries;
+        self.txg += 1;
+        Ok(())
+    }
+
+    fn ext4_mkdir(&mut self, path: &str) -> Result<(), i64> {
+        let norm = path.trim_end_matches('/');
+        if !norm.starts_with("/ext4/") {
+            return Err(errno::ERR_INVAL);
+        }
+        if !self.ext4_dirs.iter().any(|d| d == norm) {
+            self.ext4_dirs.push(norm.into());
+        }
+        Ok(())
+    }
+
+    fn ext4_write(&mut self, path: &str, data: &[u8]) -> Result<(), i64> {
+        if !path.starts_with("/ext4/") {
+            return Err(errno::ERR_INVAL);
+        }
+        if let Some(slot) = self.ext4_files.iter_mut().find(|(p, _)| p == path) {
+            slot.1 = data.to_vec();
+        } else {
+            self.ext4_files.push((path.into(), data.to_vec()));
+        }
+        Ok(())
+    }
+
+    fn ext4_rm(&mut self, path: &str) -> Result<(), i64> {
+        let norm = path.trim_end_matches('/');
+        if let Some(idx) = self.ext4_files.iter().position(|(p, _)| p == norm) {
+            self.ext4_files.remove(idx);
+            return Ok(());
+        }
+        if let Some(idx) = self.ext4_dirs.iter().position(|d| d == norm && d != "/ext4") {
+            self.ext4_dirs.remove(idx);
+            return Ok(());
+        }
+        Err(errno::ERR_INVAL)
+    }
+
+    fn net_info(&mut self) -> Result<ShellNetInfo, i64> {
+        Ok(ShellNetInfo {
+            mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            ip: [10, 0, 2, 15],
+            mask: [255, 255, 255, 0],
+            gateway: [10, 0, 2, 2],
+            iommu_kind: iommu_kind::ARM_SMMUV3,
+        })
+    }
+
+    fn net_ping(&mut self, dst_ip: [u8; 4], seq: u16) -> Result<u64, i64> {
+        self.ping_calls.push((dst_ip, seq));
+        if self.fail_ping_seq == Some(seq) {
+            return Err(errno::ERR_TIMEOUT);
+        }
+        Ok(250 + u64::from(seq) * 10)
+    }
+
+    fn net_http_get(
+        &mut self,
+        dst_ip: [u8; 4],
+        port: u16,
+        host_hdr: &str,
+        path: &str,
+    ) -> Result<Vec<u8>, i64> {
+        self.http_calls
+            .push((dst_ip, port, host_hdr.into(), path.into()));
+        if path == "/missing" {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(format!("HTTP/1.0 200 OK\r\n\r\nHello from {host_hdr}{path}").into_bytes())
+    }
+
+    fn net_dns_resolve(&mut self, hostname: &str) -> Result<[u8; 4], i64> {
+        match hostname {
+            "example.com" => Ok([93, 184, 216, 34]),
+            "cairn.local" => Ok([10, 0, 2, 2]),
+            _ => Err(errno::ERR_INVAL),
+        }
+    }
+
+    fn net_https_get(
+        &mut self,
+        dst_ip: [u8; 4],
+        port: u16,
+        host_hdr: &str,
+        path: &str,
+    ) -> Result<Vec<u8>, i64> {
+        self.http_calls
+            .push((dst_ip, port, host_hdr.into(), path.into()));
+        Ok(format!("HTTP/1.1 200 OK\r\n\r\nTLS13 from {host_hdr}{path}").into_bytes())
+    }
+
+    fn describe_service(&mut self, target: &str) -> Result<String, i64> {
+        match target {
+            "blk0" | "@7" => Ok(
+                "service=virtio-blk v1\nops: BLK_INFO, BLK_READ, SVC_OP_DESCRIBE\n".into(),
+            ),
+            "init" | "@0" => Ok("service=init v1\nops: SVC_OP_DESCRIBE\n".into()),
+            _ => Err(errno::ERR_BADCAP),
+        }
+    }
+
+    fn system_telemetry(&mut self) -> Option<ShellSystemTelemetry> {
+        self.telemetry_frames.pop_front()
+    }
+
+    fn read_kmsg(&mut self) -> Result<(Vec<ShellKmsgEntry>, u64), i64> {
+        Ok((self.kmsg_entries.clone(), self.kmsg_dropped))
+    }
+
+    fn read_service_logs(&mut self, service: &str, max_lines: usize) -> Result<Vec<String>, i64> {
+        self.log_calls.push((service.into(), max_lines));
+        if let Some((_, lines)) = self.service_logs.iter().find(|(s, _)| s == service) {
+            let start = lines.len().saturating_sub(max_lines);
+            Ok(lines[start..].to_vec())
+        } else {
+            Err(errno::ERR_INVAL)
+        }
+    }
+
+    fn exec_program(&mut self, name: &str, args: &[&str]) -> Result<Option<i64>, i64> {
+        self.exec_program_with_props(name, args, &[])
+    }
+
+    fn exec_program_with_props(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        props: &[(&str, &str)],
+    ) -> Result<Option<i64>, i64> {
+        let mut buf = String::new();
+        let res = self.exec_program_capture(name, args, props, &mut buf);
+        if !buf.is_empty() {
+            self.write_str(&buf);
+        }
+        res
+    }
+
+    fn exec_program_capture(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        props: &[(&str, &str)],
+        captured_out: &mut String,
+    ) -> Result<Option<i64>, i64> {
+        self.exec_calls
+            .push((name.into(), args.iter().map(|s| (*s).into()).collect()));
+        self.exec_props.push(
+            props
+                .iter()
+                .map(|&(k, v)| (String::from(k), String::from(v)))
+                .collect(),
+        );
+        match name {
+            "smp-probe" | "smp-probe.elf" => {
+                captured_out.push_str("smp-probe: 4 CPUs online OK\n");
+                Ok(Some(0))
+            }
+            "dmesg" | "dmesg.elf" => {
+                captured_out.push_str(
+                    "[  12.4ms] [HW   ] ecam=0x4010000000\n[  25.0ms] [IOMMU] smmuv3 active\n",
+                );
+                Ok(Some(0))
+            }
+            "lspci" | "lspci.elf" => {
+                captured_out.push_str("00:02.0 1af4:1042 [VirtIO]\n");
+                Ok(Some(0))
+            }
+            "top" | "top.elf" => {
+                captured_out.push_str("cairn top: blk0 init\n");
+                Ok(Some(0))
+            }
+            "fault-probe" => Ok(Some(139)),
+            "broken-elf" => Err(errno::ERR_NOMEM),
+            "edit" => Ok(Some(0)),
+            _ => Ok(None),
+        }
+    }
+
+    fn inspect_domain_env(&mut self, target: &str) -> Result<Vec<(String, String)>, i64> {
+        match target {
+            "blk0" | "@7" => Ok(vec![("LOG".into(), "info".into())]),
+            _ => Err(errno::ERR_PERM),
+        }
+    }
+
+    fn wall_clock_unix_secs(&mut self) -> Option<u64> {
+        Some(1_798_270_000) // 2026-12-26 07:26:40 UTC
+    }
+
+    fn random_bytes(&mut self, dst: &mut [u8]) -> Result<usize, i64> {
+        for (i, b) in dst.iter_mut().enumerate() {
+            *b = (0xA0u8).wrapping_add(i as u8);
+        }
+        Ok(dst.len())
+    }
+
+    fn run_self_tests(&mut self) -> (u32, u32, u32) {
+        (19, 0, 1)
+    }
+
+    fn shutdown(&mut self, exit_code: u32) -> ! {
+        panic!("mock shutdown({exit_code})")
+    }
+}
+
+#[test]
+fn commands_sysinfo_ps_caps_trace_tap_lspci_iommu() {
+    let mut host = MockHost::new();
+
+    exec_command(&mut host, "sysinfo");
+    let out = host.take_out();
+    assert!(out.contains("aarch64"));
+    assert!(out.contains("ARM SMMUv3"));
+    assert!(out.contains("9001"));
+
+    exec_command(&mut host, "ps");
+    let out = host.take_out();
+    assert!(out.contains("init"));
+    assert!(out.contains("blk0"));
+    assert!(out.contains("RUNNING"));
+    assert!(out.contains("PARKED"));
+    assert!(out.contains("[TAP]"));
+
+    exec_command(&mut host, "caps");
+    let out = host.take_out();
+    assert!(out.contains("@0"));
+    assert!(out.contains("Domain"));
+    assert!(out.contains("RWXMGVSTDIPQ"));
+    assert!(out.contains("ACTIVE"));
+
+    exec_command(&mut host, "trace blk0");
+    let out = host.take_out();
+    assert!(out.contains("write_seq: 42"));
+    assert!(out.contains("RING_ENTER"));
+    assert!(out.contains("IOMMU_OP"));
+    assert!(out.contains("1.500"));
+
+    exec_command(&mut host, "tap 3");
+    let out = host.take_out();
+    assert!(out.contains("IPC Group"));
+    assert!(out.contains("CAIRN-IPC-PING"));
+
+    exec_command(&mut host, "lspci");
+    let out = host.take_out();
+    assert!(out.contains("00:02.0"));
+    assert!(out.contains("1af4:1042"));
+    assert!(out.contains("[VirtIO]"));
+
+    exec_command(&mut host, "iommu");
+    let out = host.take_out();
+    assert!(out.contains("ARM SMMUv3"));
+    assert!(out.contains("FAT32 (CAIRN_BOOT)"));
+}
+
+#[test]
+fn commands_blk_fs_initrd_spawn_revoke_help_test_top() {
+    let mut host = MockHost::new();
+
+    exec_command(&mut host, "blk info");
+    let out = host.take_out();
+    assert!(out.contains("131072 sectors"));
+    assert!(out.contains("FAT32"));
+
+    exec_command(&mut host, "blk read 0");
+    let out = host.take_out();
+    assert!(out.contains("43 41 49 52"));
+    assert!(out.contains("55 aa"));
+
+    exec_command(&mut host, "ls /");
+    let out = host.take_out();
+    assert!(out.contains("boot/"));
+    assert!(out.contains("README.TXT"));
+
+    exec_command(&mut host, "cat /README.TXT");
+    assert_eq!(host.take_out(), "Hello from Cairn!\n");
+
+    exec_command(&mut host, "hexdump /README.TXT 16");
+    let out = host.take_out();
+    assert!(out.contains("48 65 6c 6c"));
+
+    exec_command(&mut host, "initrd");
+    let out = host.take_out();
+    assert!(out.contains("ping.elf"));
+    assert!(out.contains("virtio-blk.elf"));
+
+    exec_command(
+        &mut host,
+        "spawn ping.elf --tier untrusted --quota 2M --as myping",
+    );
+    let out = host.take_out();
+    assert!(out.contains("spawned"));
+    assert!(out.contains("myping"));
+    assert!(out.contains("@12"));
+    assert_eq!(
+        host.spawned[0],
+        (
+            "ping.elf".into(),
+            Some("myping".into()),
+            TrustTier::Untrusted,
+            2 * 1024 * 1024
+        )
+    );
+
+    exec_command(&mut host, "revoke blk0");
+    let out = host.take_out();
+    assert!(out.contains("revoked"));
+    assert!(out.contains("3 CDT node(s)"));
+    assert_eq!(host.revoked, vec![CapId(7)]);
+
+    host.deny_revoke = true;
+    exec_command(&mut host, "revoke @0");
+    let out = host.take_out();
+    assert!(out.contains("ERR_PERM"));
+
+    exec_command(&mut host, "help");
+    let out = host.take_out();
+    assert!(out.contains("System & Telemetry"));
+    assert!(out.contains("blk read"));
+
+    exec_command(&mut host, "test");
+    let out = host.take_out();
+    assert!(out.contains("19 passed"));
+
+    // Interactive top viewer exits cleanly when 'q' arrives.
+    host.rx.push_back(b'q');
+    exec_command(&mut host, "top");
+    let out = host.take_out();
+    assert!(out.contains("cairn top"));
+    assert!(out.contains("blk0"));
+}
+
+#[test]
+#[should_panic(expected = "mock shutdown(0)")]
+fn command_shutdown_invokes_host() {
+    let mut host = MockHost::new();
+    exec_command(&mut host, "shutdown");
+}
+
+#[test]
+fn human_size_parsing_and_misc_commands() {
+    assert_eq!(parse_human_size("512"), Ok(512));
+    assert_eq!(parse_human_size("0x2000"), Ok(0x2000));
+    assert_eq!(parse_human_size("64K"), Ok(64 * 1024));
+    assert_eq!(parse_human_size("4M"), Ok(4 * 1024 * 1024));
+    assert_eq!(parse_human_size("1GiB"), Ok(1024 * 1024 * 1024));
+    assert!(parse_human_size("bad").is_err());
+
+    assert_eq!(
+        parse_args("echo \"hello world\" 'single'"),
+        vec!["echo", "hello world", "single"]
+    );
+
+    let mut host = MockHost::new();
+    exec_command(&mut host, "echo \"hello cairn\"");
+    assert_eq!(host.take_out(), "hello cairn\n");
+
+    exec_command(&mut host, "uptime");
+    assert!(host.take_out().contains("12.345s"));
+
+    exec_command(&mut host, "clear");
+    assert_eq!(host.take_out(), "\x1b[2J\x1b[H");
+
+    exec_command(&mut host, "nonexistent");
+    assert!(host.take_out().contains("unknown command 'nonexistent'"));
+}
+
+#[test]
+fn command_sv_status_manifest_and_fallback() {
+    let mut host = MockHost::new();
+
+    // Fallback when boot_tree_source() returns None.
+    exec_command(&mut host, "sv");
+    let out = host.take_out();
+    assert!(out.contains("init"));
+    assert!(out.contains("RUNNING @0"));
+    assert!(out.contains("blk0"));
+
+    exec_command(&mut host, "sv manifest");
+    assert!(host.take_out().contains("no boot.tree manifest"));
+
+    // With a declared boot.tree manifest + ad-hoc domain.
+    host.boot_tree = Some(
+        "# boot manifest\nsupervisor init tier=system {\n    service blk0 elf=virtio-blk.elf tier=system quota=4M restart=on-fault\n    service net0 elf=virtio-net.elf tier=system quota=4M optional=true\n}\n"
+            .into(),
+    );
+    host.domains.push(ShellDomainEntry {
+        alias: "ping0".into(),
+        cap_id: 12,
+        domain_id: 3,
+        trust_tier: TrustTier::User,
+        state: 0,
+        ring_enters: 1,
+        sqes_processed: 1,
+        faults_inline: 0,
+        faults_pager: 0,
+        quota_used: 4096,
+        quota_limit: 4 * 1024 * 1024,
+        tap_active: false,
+    });
+
+    exec_command(&mut host, "sv status");
+    let out = host.take_out();
+    assert!(out.contains("init"));
+    assert!(out.contains("blk0"));
+    assert!(out.contains("OPTIONAL"));
+    assert!(out.contains("ping0"));
+    assert!(out.contains("RUNNING @12"));
+
+    exec_command(&mut host, "sv manifest");
+    let out = host.take_out();
+    assert!(out.contains("1 │"));
+    assert!(out.contains("supervisor init tier=system {"));
+    assert!(out.contains("virtio-blk.elf"));
+
+    exec_command(&mut host, "sv bogus");
+    assert!(host.take_out().contains("usage: sv [status|manifest]"));
+
+    exec_command(&mut host, "help");
+    assert!(host.take_out().contains("sv"));
+}
+
+#[test]
+fn tag_grammar_parsing_and_formatting() {
+    assert_eq!(
+        parse_tag_token("#config"),
+        Some(("tag".into(), "config".into()))
+    );
+    assert_eq!(
+        parse_tag_token("app=httpd"),
+        Some(("app".into(), "httpd".into()))
+    );
+    assert_eq!(
+        parse_tag_token("env:prod"),
+        Some(("env".into(), "prod".into()))
+    );
+    assert_eq!(parse_tag_token("#"), None);
+    assert_eq!(parse_tag_token("/ext4/a:b"), None);
+    assert_eq!(parse_tag_token("-foo=bar"), None);
+    assert_eq!(parse_tag_token("+foo=bar"), None);
+    assert_eq!(parse_tag_token("=val"), None);
+    assert_eq!(parse_tag_token("key="), None);
+    assert_eq!(parse_tag_token("plainword"), None);
+
+    assert_eq!(
+        parse_tag_edit_token("+#prod"),
+        Ok(TagEdit::Add("tag".into(), "prod".into()))
+    );
+    assert_eq!(
+        parse_tag_edit_token("+prod"),
+        Ok(TagEdit::Add("tag".into(), "prod".into()))
+    );
+    assert_eq!(
+        parse_tag_edit_token("+app=httpd"),
+        Ok(TagEdit::Add("app".into(), "httpd".into()))
+    );
+    assert_eq!(
+        parse_tag_edit_token("+env:staging"),
+        Ok(TagEdit::Add("env".into(), "staging".into()))
+    );
+    assert_eq!(
+        parse_tag_edit_token("-#draft"),
+        Ok(TagEdit::RemoveExact("tag".into(), "draft".into()))
+    );
+    assert_eq!(
+        parse_tag_edit_token("-env=dev"),
+        Ok(TagEdit::RemoveExact("env".into(), "dev".into()))
+    );
+    assert_eq!(
+        parse_tag_edit_token("-app"),
+        Ok(TagEdit::RemoveKeyOrLabel("app".into()))
+    );
+    assert!(parse_tag_edit_token("bare").is_err());
+
+    assert_eq!(format_tag_pair("tag", "config"), "#config");
+    assert_eq!(format_tag_pair("app", "httpd"), "app=httpd");
+}
+
+#[test]
+fn store_scope_put_ls_cat_append_tag_seal_snap_rollback_rm() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    // Set working scope and verify prompt label.
+    exec_command_with_state(&mut host, &mut state, "use #config app=httpd");
+    let out = host.take_out();
+    assert!(out.contains("#config"));
+    assert!(out.contains("app"));
+    assert_eq!(state.scope_label(), "#config app=httpd");
+
+    // `put` auto-applies active scope + inline tags.
+    exec_command_with_state(
+        &mut host,
+        &mut state,
+        "put httpd.conf \"port = 8080\" env:prod",
+    );
+    let out = host.take_out();
+    assert!(out.contains("saved"));
+    assert!(out.contains("httpd.conf"));
+    assert!(out.contains("11 bytes"));
+    assert!(out.contains("#config"));
+
+    // Create a second object outside the current scope by clearing scope first.
+    exec_command_with_state(&mut host, &mut state, "use clear");
+    assert_eq!(state.scope_label(), "");
+    let _ = host.take_out();
+
+    exec_command_with_state(&mut host, &mut state, "put notes.md \"hello cairn\" #notes");
+    let _ = host.take_out();
+
+    // Unscoped `ls` lists both objects.
+    exec_command_with_state(&mut host, &mut state, "ls");
+    let out = host.take_out();
+    assert!(out.contains("httpd.conf"));
+    assert!(out.contains("notes.md"));
+    assert!(out.contains("NAME"));
+    assert!(out.contains("FLAGS"));
+
+    // Scoped `ls` auto-filters to active scope.
+    exec_command_with_state(&mut host, &mut state, "use #config app=httpd");
+    let _ = host.take_out();
+    exec_command_with_state(&mut host, &mut state, "ls");
+    let out = host.take_out();
+    assert!(out.contains("httpd.conf"));
+    assert!(!out.contains("notes.md"));
+
+    // Clear scope with `use /` and verify inline filter works.
+    exec_command_with_state(&mut host, &mut state, "use /");
+    assert_eq!(state.scope_label(), "");
+    let _ = host.take_out();
+    exec_command_with_state(&mut host, &mut state, "ls #notes");
+    let out = host.take_out();
+    assert!(out.contains("notes.md"));
+    assert!(!out.contains("httpd.conf"));
+
+    // `cat` reads store objects (UTF-8) and falls back to hex dump for binary payloads.
+    exec_command_with_state(&mut host, &mut state, "cat httpd.conf");
+    assert_eq!(host.take_out(), "port = 8080\n");
+
+    host.store_put("blob.bin", &[("tag", "bin")], &[0xde, 0xad, 0xbe, 0xef, 0x00])
+        .unwrap();
+    exec_command_with_state(&mut host, &mut state, "cat blob.bin");
+    let out = host.take_out();
+    assert!(out.contains("binary bytes"));
+    assert!(out.contains("de ad be ef 00"));
+
+    // `append` extends an object.
+    exec_command_with_state(&mut host, &mut state, "append notes.md \" + more\"");
+    assert!(host.take_out().contains("appended"));
+    exec_command_with_state(&mut host, &mut state, "cat notes.md");
+    assert_eq!(host.take_out(), "hello cairn + more\n");
+
+    // `tag` displays and edits tags (+label, +k=v, -#label, -key).
+    exec_command_with_state(&mut host, &mut state, "tag httpd.conf");
+    let out = host.take_out();
+    assert!(out.contains("#config"));
+    assert!(out.contains("httpd"));
+    assert!(out.contains("prod"));
+
+    exec_command_with_state(
+        &mut host,
+        &mut state,
+        "tag httpd.conf +#pinned +tier=edge -env",
+    );
+    let out = host.take_out();
+    assert!(out.contains("#pinned"));
+    assert!(out.contains("edge"));
+    assert!(!out.contains("prod"));
+
+    // `snap` creates & lists O(1) snapshots; `rollback` restores previous state.
+    exec_command_with_state(&mut host, &mut state, "snap baseline");
+    assert!(host.take_out().contains("snapshot"));
+    exec_command_with_state(&mut host, &mut state, "snap ls");
+    let out = host.take_out();
+    assert!(out.contains("NAME"));
+    assert!(out.contains("baseline"));
+
+    // Mutate + delete after snapshot, then roll back.
+    exec_command_with_state(&mut host, &mut state, "rm notes.md");
+    assert!(host.take_out().contains("deleted"));
+    exec_command_with_state(&mut host, &mut state, "cat notes.md");
+    assert!(host.take_out().contains("ERR_INVAL"));
+
+    exec_command_with_state(&mut host, &mut state, "rollback baseline");
+    assert!(host.take_out().contains("rolled back"));
+    exec_command_with_state(&mut host, &mut state, "cat notes.md");
+    assert_eq!(host.take_out(), "hello cairn + more\n");
+
+    // `seal` marks object immutable; `rm` reports ERR_PERM cleanly and `ls` shows SEALED.
+    exec_command_with_state(&mut host, &mut state, "seal httpd.conf");
+    assert!(host.take_out().contains("IMMUTABLE"));
+
+    exec_command_with_state(&mut host, &mut state, "ls");
+    assert!(host.take_out().contains("SEALED"));
+
+    exec_command_with_state(&mut host, &mut state, "rm httpd.conf");
+    assert!(host.take_out().contains("ERR_PERM"));
+}
+
+#[test]
+fn ext4_rw_interop_and_live_tab_completion() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    // /ext4 mkdir, write, ls, cat, rm workflow.
+    exec_command_with_state(&mut host, &mut state, "mkdir /ext4/logs");
+    assert!(host.take_out().contains("created"));
+
+    exec_command_with_state(&mut host, &mut state, "write /ext4/logs/boot.txt \"cairn ok\"");
+    let out = host.take_out();
+    assert!(out.contains("wrote"));
+    assert!(out.contains("8 bytes"));
+
+    exec_command_with_state(&mut host, &mut state, "ls /ext4");
+    assert!(host.take_out().contains("logs/"));
+
+    exec_command_with_state(&mut host, &mut state, "ls /ext4/logs");
+    assert!(host.take_out().contains("boot.txt"));
+
+    exec_command_with_state(&mut host, &mut state, "cat /ext4/logs/boot.txt");
+    assert_eq!(host.take_out(), "cairn ok\n");
+
+    exec_command_with_state(&mut host, &mut state, "rm /ext4/logs/boot.txt");
+    assert!(host.take_out().contains("removed"));
+
+    exec_command_with_state(&mut host, &mut state, "cat /ext4/logs/boot.txt");
+    assert!(host.take_out().contains("ERR_INVAL"));
+
+    // Non-/ext4 paths are rejected cleanly by mkdir/write/rm.
+    exec_command_with_state(&mut host, &mut state, "mkdir /boot/nope");
+    assert!(host.take_out().contains("must be under /ext4"));
+    exec_command_with_state(&mut host, &mut state, "rm /README.TXT");
+    assert!(host.take_out().contains("not under /ext4"));
+
+    // Populate store + snapshots and verify live build_completion_context + Tab completion.
+    exec_command_with_state(&mut host, &mut state, "put service.cfg \"ok\" #svc app=api");
+    exec_command_with_state(&mut host, &mut state, "snap release-1");
+    let _ = host.take_out();
+
+    let ctx = build_completion_context(&mut host);
+    assert!(ctx.store_objects.contains(&"service.cfg".to_string()));
+    assert!(ctx.store_tags.contains(&"#svc".to_string()));
+    assert!(ctx.store_tags.contains(&"app=api".to_string()));
+    assert!(ctx.store_snaps.contains(&"release-1".to_string()));
+
+    let mut ed = LineEditor::new();
+    let mut out = String::new();
+    for &b in b"cat ser\t" {
+        ed.handle_byte(b, &ctx, &mut out);
+    }
+    assert_eq!(ed.buffer(), "cat service.cfg ");
+
+    let mut ed2 = LineEditor::new();
+    out.clear();
+    for &b in b"rollback rel\t" {
+        ed2.handle_byte(b, &ctx, &mut out);
+    }
+    assert_eq!(ed2.buffer(), "rollback release-1 ");
+
+    // Help groups all new storage verbs cleanly.
+    exec_command_with_state(&mut host, &mut state, "help");
+    let help = host.take_out();
+    for verb in [
+        "use", "put", "append", "tag", "seal", "rm", "snap", "rollback", "mkdir", "write",
+    ] {
+        assert!(help.contains(verb), "help missing verb '{verb}'");
+    }
+}
+
+#[test]
+fn commands_net_ping_http_describe() {
+    let mut host = MockHost::new();
+
+    // `net` displays MAC, IPv4, netmask, gateway, and IOMMU backend.
+    exec_command(&mut host, "net");
+    let out = host.take_out();
+    assert!(out.contains("52:54:00:12:34:56"));
+    assert!(out.contains("10.0.2.15"));
+    assert!(out.contains("255.255.255.0"));
+    assert!(out.contains("10.0.2.2"));
+    assert!(out.contains("ARM SMMUv3"));
+
+    // `ping` with defaults targets 10.0.2.2 with 3 ICMP Echo Requests.
+    exec_command(&mut host, "ping");
+    let out = host.take_out();
+    assert!(out.contains("64 bytes from 10.0.2.2: icmp_seq=1 time=260 us"));
+    assert!(out.contains("64 bytes from 10.0.2.2: icmp_seq=2 time=270 us"));
+    assert!(out.contains("64 bytes from 10.0.2.2: icmp_seq=3 time=280 us"));
+    assert_eq!(
+        host.ping_calls,
+        vec![([10, 0, 2, 2], 1), ([10, 0, 2, 2], 2), ([10, 0, 2, 2], 3)]
+    );
+
+    // `ping` with custom IP, max-clamped count (15 -> 10), and cleanly formatted timeout error.
+    host.ping_calls.clear();
+    host.fail_ping_seq = Some(2);
+    exec_command(&mut host, "ping 192.168.1.1 15");
+    let out = host.take_out();
+    assert_eq!(host.ping_calls.len(), 10);
+    assert!(out.contains("64 bytes from 192.168.1.1: icmp_seq=1 time=260 us"));
+    assert!(out.contains("ERR_TIMEOUT"));
+    assert!(out.contains("64 bytes from 192.168.1.1: icmp_seq=10 time=350 us"));
+
+    // Unresolvable host / invalid ping count are rejected cleanly.
+    exec_command(&mut host, "ping not-an-ip");
+    assert!(host.take_out().contains("DNS lookup failed"));
+    exec_command(&mut host, "ping 10.0.2.2 0");
+    assert!(host.take_out().contains("invalid count"));
+
+    // `http` with default port 80 and default path `/`.
+    exec_command(&mut host, "http 10.0.2.2");
+    let out = host.take_out();
+    assert!(out.contains("HTTP/1.0 200 OK"));
+    assert!(out.contains("Hello from 10.0.2.2/"));
+    assert_eq!(
+        host.http_calls.last().unwrap(),
+        &([10, 0, 2, 2], 80, "10.0.2.2".into(), "/".into())
+    );
+
+    // `http` with explicit `:port` and custom path.
+    exec_command(&mut host, "http 10.0.2.2:8080 /status");
+    let out = host.take_out();
+    assert!(out.contains("Hello from 10.0.2.2:8080/status"));
+    assert_eq!(
+        host.http_calls.last().unwrap(),
+        &([10, 0, 2, 2], 8080, "10.0.2.2:8080".into(), "/status".into())
+    );
+
+    // `http` error handling and usage.
+    exec_command(&mut host, "http 10.0.2.2 /missing");
+    assert!(host.take_out().contains("ERR_INVAL"));
+    exec_command(&mut host, "http");
+    assert!(host.take_out().contains("usage: http"));
+    exec_command(&mut host, "http 10.0.2.2:0 /");
+    assert!(host.take_out().contains("invalid port"));
+
+    // `describe` prints SVC_OP_DESCRIBE payload and handles errors cleanly.
+    exec_command(&mut host, "describe blk0");
+    let out = host.take_out();
+    assert!(out.contains("service=virtio-blk v1"));
+    assert!(out.contains("SVC_OP_DESCRIBE"));
+
+    exec_command(&mut host, "describe @0");
+    assert!(host.take_out().contains("service=init v1"));
+
+    exec_command(&mut host, "describe unknown");
+    assert!(host.take_out().contains("ERR_BADCAP"));
+
+    exec_command(&mut host, "describe");
+    assert!(host.take_out().contains("usage: describe"));
+
+    // `help` documents the new Networking & Services section.
+    exec_command(&mut host, "help");
+    let help = host.take_out();
+    assert!(help.contains("Networking & Services"));
+    for verb in ["net", "ping", "http", "describe"] {
+        assert!(help.contains(verb), "help missing verb '{verb}'");
+    }
+}
+
+#[test]
+fn commands_dmesg_logs_top_htop_and_standalone_elf_exec() {
+    let mut host = MockHost::new();
+
+    // `dmesg`, `lspci`, and `top` all dispatch directly to standalone ELFs (zero built-in duplication).
+    exec_command(&mut host, "dmesg");
+    let out = host.take_out();
+    assert!(out.contains("[HW   ]"));
+    assert!(out.contains("ecam=0x4010000000"));
+    assert!(out.contains("[IOMMU]"));
+    assert_eq!(host.exec_calls.last().unwrap().0, "dmesg");
+
+    // `logs` defaults to service="kmsg", max_lines=20, and supports custom service + lines.
+    host.service_logs = vec![
+        (
+            "kmsg".into(),
+            vec!["line1".into(), "line2".into(), "line3".into()],
+        ),
+        (
+            "blk-svc".into(),
+            vec!["blk init".into(), "blk ready".into(), "blk io ok".into()],
+        ),
+    ];
+
+    exec_command(&mut host, "logs");
+    let out = host.take_out();
+    assert_eq!(out, "line1\nline2\nline3\n");
+    assert_eq!(host.log_calls.last().unwrap(), &("kmsg".into(), 20));
+
+    exec_command(&mut host, "logs blk-svc 2");
+    let out = host.take_out();
+    assert_eq!(out, "blk ready\nblk io ok\n");
+    assert_eq!(host.log_calls.last().unwrap(), &("blk-svc".into(), 2));
+
+    exec_command(&mut host, "logs missing-svc");
+    assert!(host.take_out().contains("ERR_INVAL"));
+
+    exec_command(&mut host, "logs kmsg 0");
+    assert!(host.take_out().contains("invalid line count"));
+
+    // `top` dispatches directly to standalone `top.elf` with optional inline env (`REFRESH_MS=250 top`).
+    exec_command(&mut host, "REFRESH_MS=250 top");
+    let out = host.take_out();
+    assert!(out.contains("cairn top"));
+    assert_eq!(host.exec_calls.last().unwrap().0, "top");
+    assert!(
+        host.exec_props
+            .last()
+            .unwrap()
+            .iter()
+            .any(|(k, v)| k == "REFRESH_MS" && v == "250")
+    );
+
+    // Standalone `.elf` auto-execution fallback:
+    // 1. Exit code 0 -> prints program output only (no extra exit banner).
+    exec_command(&mut host, "smp-probe --verbose 4");
+    assert_eq!(host.take_out(), "smp-probe: 4 CPUs online OK\n");
+    assert_eq!(
+        host.exec_calls.last().unwrap(),
+        &("smp-probe".into(), vec!["--verbose".into(), "4".into()])
+    );
+
+    // 2. Non-zero exit code -> concise exit code message.
+    exec_command(&mut host, "fault-probe");
+    assert!(host.take_out().contains("exited with code 139"));
+
+    // 3. Exec error -> formatted errno.
+    exec_command(&mut host, "broken-elf");
+    assert!(host.take_out().contains("ERR_NOMEM"));
+
+    // 4. Ok(None) -> unknown command hint mentioning help and initrd.
+    exec_command(&mut host, "definitely-not-a-bin");
+    let out = host.take_out();
+    assert!(out.contains("unknown command 'definitely-not-a-bin'"));
+    assert!(out.contains("try 'help' or 'initrd'"));
+
+    // `help` lists dmesg and logs.
+    exec_command(&mut host, "help");
+    let help = host.take_out();
+    assert!(help.contains("dmesg"));
+    assert!(help.contains("logs"));
+
+    // `programs` (alias `apps`) lists extensionless initrd binaries and shell built-ins.
+    exec_command(&mut host, "programs");
+    let progs = host.take_out();
+    assert!(progs.contains("virtio-blk"));
+    assert!(!progs.contains("virtio-blk.elf"));
+    assert!(progs.contains("initrd"));
+    assert!(progs.contains("Shell Built-ins:"));
+    exec_command(&mut host, "apps");
+    assert!(host.take_out().contains("Shell Built-ins:"));
+
+    // Simple K=V env: no default inheritance, inline K=V works, `env -E` explicitly inherits,
+    // `unset` removes vars, and reading another domain's env is capability-gated!
+    let mut st = ShellState::default();
+    exec_command_with_state(&mut host, &mut st, "set TABSTOP=2");
+    exec_command_with_state(&mut host, &mut st, "SECRET=hunter2");
+    let _ = host.take_out();
+
+    exec_command_with_state(&mut host, &mut st, "env");
+    let env_out = host.take_out();
+    assert!(env_out.contains("TABSTOP"));
+    assert!(env_out.contains("SECRET"));
+
+    // 1. Default launch does NOT inherit session env!
+    exec_command_with_state(&mut host, &mut st, "edit notes");
+    assert!(host.exec_props.last().unwrap().is_empty());
+
+    // 2. Inline K=V passes ONLY the inline keys (and `$VAR` expands cleanly).
+    exec_command_with_state(&mut host, &mut st, "TABSTOP=$TABSTOP COLOR=true edit notes");
+    let inline_passed = host.exec_props.last().unwrap();
+    assert!(inline_passed.iter().any(|(k, v)| k == "TABSTOP" && v == "2"));
+    assert!(inline_passed.iter().any(|(k, v)| k == "COLOR" && v == "true"));
+    assert!(!inline_passed.iter().any(|(k, _)| k == "SECRET"));
+
+    // 3. Explicit `env -E` inherits session env.
+    exec_command_with_state(&mut host, &mut st, "env -E edit notes");
+    let inherited = host.exec_props.last().unwrap();
+    assert!(inherited.iter().any(|(k, v)| k == "TABSTOP" && v == "2"));
+    assert!(inherited.iter().any(|(k, v)| k == "SECRET" && v == "hunter2"));
+
+    // 4. `unset` removes vars cleanly.
+    exec_command_with_state(&mut host, &mut st, "unset SECRET");
+    assert_eq!(st.env.len(), 1);
+
+    // 5. Reading another domain's env is capability-gated (`blk0` allowed, `@99` -> ERR_PERM).
+    exec_command_with_state(&mut host, &mut st, "env blk0");
+    assert!(host.take_out().contains("LOG"));
+    exec_command_with_state(&mut host, &mut st, "env @99");
+    assert!(host.take_out().contains("ERR_PERM"));
+
+    // Hardware RTC `date` and VirtIO-RNG `rand`.
+    exec_command(&mut host, "date");
+    assert!(host.take_out().contains("2026-12-26 07:26:40 UTC"));
+    exec_command(&mut host, "rand 4");
+    assert!(host.take_out().contains("a0a1a2a3"));
+
+    // Pipes, filters (`grep`, `head`, `tail`, `wc`), and redirection (`>`, `>>`)!
+    exec_command(&mut host, "dmesg | grep IOMMU");
+    let piped = host.take_out();
+    assert!(piped.contains("smmuv3 active"));
+    assert!(!piped.contains("ecam="));
+
+    exec_command(&mut host, "dmesg | grep -i -n iommu | wc -l");
+    assert_eq!(host.take_out().trim(), "1");
+
+    exec_command(&mut host, "dmesg | head -n 1 > iommu.log");
+    assert_eq!(host.take_out(), "");
+    let stored = String::from_utf8(host.store_get("iommu.log").unwrap()).unwrap();
+    assert!(stored.contains("ecam="));
+    assert!(!stored.contains("smmuv3"));
+
+    exec_command(&mut host, "echo second >> iommu.log");
+    let appended = String::from_utf8(host.store_get("iommu.log").unwrap()).unwrap();
+    assert!(appended.contains("ecam="));
+    assert!(appended.contains("second"));
+
+    exec_command(&mut host, "dmesg | tail -n 1 > /ext4/tail.txt");
+    let ext4_tail = String::from_utf8(host.fs_cat("/ext4/tail.txt", 1024).unwrap()).unwrap();
+    assert!(ext4_tail.contains("smmuv3 active"));
+
+    // Persistent `alias` / `unalias` + expansion + inline `K=V` passed into `spawn`.
+    let mut st2 = ShellState::default();
+    exec_command_with_state(&mut host, &mut st2, "alias fasttop=\"REFRESH_MS=100 top\"");
+    let _ = host.take_out();
+    exec_command_with_state(&mut host, &mut st2, "fasttop");
+    assert_eq!(host.exec_calls.last().unwrap().0, "top");
+    assert!(
+        host.exec_props
+            .last()
+            .unwrap()
+            .iter()
+            .any(|(k, v)| k == "REFRESH_MS" && v == "100")
+    );
+
+    // Reload persisted aliases from `cairn-store` into a fresh ShellState.
+    let mut st_reloaded = ShellState::default();
+    load_persisted_aliases(&mut host, &mut st_reloaded);
+    assert_eq!(st_reloaded.aliases, st2.aliases);
+
+    exec_command_with_state(&mut host, &mut st2, "unalias fasttop");
+    assert!(st2.aliases.is_empty());
+
+    exec_command_with_state(&mut host, &mut st2, "LOG=debug spawn ping.elf --as dbgping");
+    assert_eq!(
+        host.spawned_env.last().unwrap(),
+        &vec![("LOG".into(), "debug".into())]
+    );
+
+    // DNS + hostname `ping` + `https://` GET.
+    exec_command(&mut host, "dns example.com");
+    assert!(host.take_out().contains("93.184.216.34"));
+    exec_command(&mut host, "ping cairn.local 1");
+    assert!(host.take_out().contains("10.0.2.2"));
+    exec_command(&mut host, "http https://example.com/status");
+    assert!(host.take_out().contains("TLS13 from example.com/status"));
+}
+
+#[test]
+fn run_admin_session_returns_on_back_exit_eof_and_sak() {
+    // 1. Returns cleanly on `back`, rendering `[admin]` prompt and banner.
+    let mut host = MockHost::new();
+    for &b in b"echo hello-admin\rback\r" {
+        host.rx.push_back(b);
+    }
+    run_admin_session(&mut host);
+    let out = host.take_out();
+    assert!(out.contains("Trusted Admin Console"));
+    assert!(out.contains("[admin]"));
+    assert!(out.contains("hello-admin"));
+    assert!(out.contains("returning to User sh"));
+
+    // 2. Returns cleanly on Ctrl+] (`0x1D` / EditEvent::Sak).
+    let mut host2 = MockHost::new();
+    host2.rx.push_back(0x1D);
+    run_admin_session(&mut host2);
+    let out2 = host2.take_out();
+    assert!(out2.contains("[admin]"));
+    assert!(out2.contains("returning to User sh"));
+
+    // 3. Returns cleanly on `exit`.
+    let mut host3 = MockHost::new();
+    for &b in b"exit\r" {
+        host3.rx.push_back(b);
+    }
+    run_admin_session(&mut host3);
+    assert!(host3.take_out().contains("returning to User sh"));
+
+    // 4. Returns cleanly on Ctrl+D (`0x04` / EditEvent::Eof).
+    let mut host4 = MockHost::new();
+    host4.rx.push_back(0x04);
+    run_admin_session(&mut host4);
+    assert!(host4.take_out().contains("returning to User sh"));
+}
+
+#[test]
+fn user_privilege_denies_admin_commands_and_ignores_back() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    // `back` is ignored in User mode (no error, no output).
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, "back");
+    assert_eq!(host.take_out(), "");
+
+    // Privileged commands print a clear ERR_PERM + Trusted Admin Console hint.
+    for cmd in [
+        "revoke @1",
+        "spawn ping.elf --tier system",
+        "caps init",
+        "trace init",
+        "tap 0",
+        "blk info",
+        "blk read 0",
+        "test",
+        "shutdown",
+    ] {
+        exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, cmd);
+        let out = host.take_out();
+        assert!(
+            out.contains("ERR_PERM"),
+            "expected ERR_PERM for '{cmd}', got: {out}"
+        );
+        assert!(
+            out.contains("requires Trusted Admin Console (press Ctrl+])"),
+            "expected Trusted Admin Console hint for '{cmd}', got: {out}"
+        );
+    }
+    assert!(host.revoked.is_empty());
+    assert!(host.spawned.is_empty());
+
+    // `help` notes Ctrl+] toggle in both User and Admin modes, and `back` in Admin mode.
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, "help");
+    let user_help = host.take_out();
+    assert!(user_help.contains("Ctrl+]"));
+    assert!(user_help.contains("Trusted Admin Console"));
+
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::Admin, "help");
+    let admin_help = host.take_out();
+    assert!(admin_help.contains("Ctrl+]"));
+    assert!(admin_help.contains("back"));
+}
