@@ -683,7 +683,206 @@ impl GuestMem {
                     pending,
                 );
             } else {
-                i += 1;
+                // Partial unmap (prefix, suffix, or middle hole-punch): compact surviving
+                // sub-range(s) into right-sized `MemoryObject`(s) so all unmapped physical
+                // frames and quota bytes are immediately returned to the microkernel.
+                let old = self.regions[i].clone();
+                let mut pieces: [(u64, u64, u64); 2] = [(0, 0, 0); 2];
+                let mut piece_count = 0usize;
+                if overlap_start > r_start {
+                    pieces[piece_count] = (r_start, old.host_va, overlap_start - r_start);
+                    piece_count += 1;
+                }
+                if overlap_end < r_end {
+                    let tail_off = overlap_end - r_start;
+                    pieces[piece_count] = (overlap_end, old.host_va + tail_off, r_end - overlap_end);
+                    piece_count += 1;
+                }
+
+                // Allocate new right-sized host mirrors and copy surviving bytes before
+                // modifying the child's existing mappings.
+                let mut new_regs: Vec<GuestRegion> = Vec::with_capacity(piece_count);
+                let mut clone_ok = true;
+                for &(p_guest_va, p_old_host_va, p_len) in &pieces[..piece_count] {
+                    let mut rem_pages = (p_len as usize) / PAGE_SIZE;
+                    let mut done = 0u64;
+                    while rem_pages > 0 {
+                        let cp = rem_pages.min(MAX_ALLOC_PAGES);
+                        let cb = (cp * PAGE_SIZE) as u64;
+                        let alloc_cqe = submit_sys_sqe(
+                            Sqe {
+                                opcode: opcode::OP_MEM_ALLOC,
+                                cap_or_grant: self.quota_cap.raw(),
+                                args: [cp as u64, 0, 0, 0],
+                                ..Sqe::default()
+                            },
+                            pending,
+                        );
+                        let new_cap = match alloc_cqe {
+                            Ok(c) if c.result >= 0 => CapId(c.result as u32),
+                            _ => {
+                                clone_ok = false;
+                                break;
+                            }
+                        };
+                        let map_cqe = submit_sys_sqe(
+                            Sqe {
+                                opcode: opcode::OP_MEM_MAP,
+                                cap_or_grant: new_cap.raw(),
+                                args: [
+                                    CapId::SELF_DOMAIN.raw() as u64,
+                                    0,
+                                    (cap_rights::READ | cap_rights::WRITE) as u64,
+                                    0,
+                                ],
+                                ..Sqe::default()
+                            },
+                            pending,
+                        );
+                        let new_host_va = match map_cqe {
+                            Ok(c) if c.result >= 0 && c.aux64 != 0 => c.aux64,
+                            _ => {
+                                let _ = submit_sys_sqe(
+                                    Sqe {
+                                        opcode: opcode::OP_CAP_REVOKE,
+                                        cap_or_grant: new_cap.raw(),
+                                        ..Sqe::default()
+                                    },
+                                    pending,
+                                );
+                                clone_ok = false;
+                                break;
+                            }
+                        };
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                (p_old_host_va + done) as *const u8,
+                                new_host_va as *mut u8,
+                                cb as usize,
+                            );
+                        }
+                        new_regs.push(GuestRegion {
+                            guest_va: p_guest_va + done,
+                            host_va: new_host_va,
+                            len: cb,
+                            mem_cap: new_cap,
+                            child_rights: old.child_rights,
+                            mapped_in_child: old.mapped_in_child,
+                        });
+                        rem_pages -= cp;
+                        done += cb;
+                    }
+                    if !clone_ok {
+                        break;
+                    }
+                }
+
+                if clone_ok {
+                    // Swap child mappings for surviving pieces onto the right-sized caps.
+                    if old.mapped_in_child {
+                        for &(p_guest_va, _, p_len) in &pieces[..piece_count] {
+                            let _ = submit_sys_sqe(
+                                Sqe {
+                                    opcode: opcode::OP_MEM_UNMAP,
+                                    cap_or_grant: self.child_cap.raw(),
+                                    args: [p_guest_va, p_len, 0, 0],
+                                    ..Sqe::default()
+                                },
+                                pending,
+                            );
+                        }
+                        for nr in &new_regs {
+                            let _ = submit_sys_sqe(
+                                Sqe {
+                                    opcode: opcode::OP_MEM_MAP,
+                                    cap_or_grant: nr.mem_cap.raw(),
+                                    args: [
+                                        self.child_cap.raw() as u64,
+                                        nr.guest_va,
+                                        nr.child_rights as u64,
+                                        0,
+                                    ],
+                                    ..Sqe::default()
+                                },
+                                pending,
+                            );
+                        }
+                    }
+                    // Release the entire old oversized host mirror and `MemoryObject`.
+                    let _ = submit_sys_sqe(
+                        Sqe {
+                            opcode: opcode::OP_MEM_UNMAP,
+                            cap_or_grant: CapId::SELF_DOMAIN.raw(),
+                            args: [old.host_va, old.len, 0, 0],
+                            ..Sqe::default()
+                        },
+                        pending,
+                    );
+                    let _ = submit_sys_sqe(
+                        Sqe {
+                            opcode: opcode::OP_CAP_REVOKE,
+                            cap_or_grant: old.mem_cap.raw(),
+                            ..Sqe::default()
+                        },
+                        pending,
+                    );
+                    self.regions.remove(i);
+                    let added = new_regs.len();
+                    for (offset, nr) in new_regs.into_iter().enumerate() {
+                        self.regions.insert(i + offset, nr);
+                    }
+                    i += added;
+                } else {
+                    // Roll back any partially allocated clone regions and fall back to
+                    // metadata trimming on prefix/suffix unmaps.
+                    for nr in new_regs {
+                        let _ = submit_sys_sqe(
+                            Sqe {
+                                opcode: opcode::OP_MEM_UNMAP,
+                                cap_or_grant: CapId::SELF_DOMAIN.raw(),
+                                args: [nr.host_va, nr.len, 0, 0],
+                                ..Sqe::default()
+                            },
+                            pending,
+                        );
+                        let _ = submit_sys_sqe(
+                            Sqe {
+                                opcode: opcode::OP_CAP_REVOKE,
+                                cap_or_grant: nr.mem_cap.raw(),
+                                ..Sqe::default()
+                            },
+                            pending,
+                        );
+                    }
+                    if overlap_start == r_start {
+                        let host_unmap_va = self.regions[i].host_va;
+                        let _ = submit_sys_sqe(
+                            Sqe {
+                                opcode: opcode::OP_MEM_UNMAP,
+                                cap_or_grant: CapId::SELF_DOMAIN.raw(),
+                                args: [host_unmap_va, overlap_len, 0, 0],
+                                ..Sqe::default()
+                            },
+                            pending,
+                        );
+                        self.regions[i].guest_va += overlap_len;
+                        self.regions[i].host_va += overlap_len;
+                        self.regions[i].len -= overlap_len;
+                    } else if overlap_end == r_end {
+                        let host_unmap_va = self.regions[i].host_va + (overlap_start - r_start);
+                        let _ = submit_sys_sqe(
+                            Sqe {
+                                opcode: opcode::OP_MEM_UNMAP,
+                                cap_or_grant: CapId::SELF_DOMAIN.raw(),
+                                args: [host_unmap_va, overlap_len, 0, 0],
+                                ..Sqe::default()
+                            },
+                            pending,
+                        );
+                        self.regions[i].len -= overlap_len;
+                    }
+                    i += 1;
+                }
             }
         }
         0

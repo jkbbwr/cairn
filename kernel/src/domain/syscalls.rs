@@ -310,8 +310,11 @@ impl KernelRuntime {
                 aux64: hw::iommu::active_kind() as u64,
             },
             3 => {
-                let boot_mode = if boot::init_cmdline().contains("shell") {
+                let cmdline = boot::init_cmdline();
+                let boot_mode = if cmdline.contains("shell") {
                     1
+                } else if cmdline.contains("bench") {
+                    2
                 } else {
                     0
                 };

@@ -20,6 +20,16 @@ name = "cairn-abi"
 version = "0.1.0"
 
 [[package]]
+name = "cairn-bench"
+version = "0.1.0"
+dependencies = [
+ "cairn",
+ "cairn-abi",
+ "cairn-crypto",
+ "cairn-rt",
+]
+
+[[package]]
 name = "cairn-blk-svc"
 version = "0.1.0"
 dependencies = [

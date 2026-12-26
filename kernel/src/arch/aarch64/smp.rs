@@ -645,7 +645,7 @@ pub fn monotonic_ns() -> u64 {
     unsafe {
         asm!(
             "isb",
-            "mrs {cnt}, cntpct_el0",
+            "mrs {cnt}, cntvct_el0",
             "mrs {freq}, cntfrq_el0",
             cnt = out(reg) cnt,
             freq = out(reg) freq,

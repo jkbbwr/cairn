@@ -1,0 +1,15 @@
+[package]
+name = "cairn-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bench"
+path = "src/main.rs"
+
+[dependencies]
+cairn.workspace = true
+cairn-abi.workspace = true
+cairn-crypto.workspace = true
+cairn-rt.workspace = true

@@ -44,6 +44,7 @@ members = [
     "userspace/fb-svc",
     "userspace/term",
     "userspace/linux-emu",
+    "userspace/bench",
 ]
 default-members = [
     "crates/cairn",

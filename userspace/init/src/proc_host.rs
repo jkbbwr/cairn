@@ -6,7 +6,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use cairn_ext4::Ext4Volume;
 use cairn_fs::{FatVolume, VirtioBlkDriver};
@@ -32,7 +32,7 @@ use cairn_test::{
     CapId, Console, Cqe, DomainTelemetry, PAGE_SIZE, SlabView, Sqe, SystemRing, TrustTier,
     boot_module_id, cqe_flags, domain_state, enter_flags, errno, opcode, ring_enter, spawn_role,
     sqe_boot_module_info, sqe_cap_revoke, sqe_console_read_inline, sqe_flags, sqe_inspect_domain,
-    sqe_quota_split, sqe_telemetry_map,
+    sqe_quota_split, sqe_sys_info, sqe_telemetry_map, sys_info_query,
 };
 
 use crate::supervisor::{
@@ -43,7 +43,7 @@ use crate::{
     CAP_EXEC_ENDPOINT, CHILD_DOMAIN_QUOTA_BYTES, EXEC_IPC_GROUP, EXEC_RING_VA, FAIL_MARKER_MASK,
     FAIL_MARKER_PREFIX, INITRD_VA, MAX_BOOT_MODULES, MAX_IPC_POLL_ITERS,
     SHELL_TELEMETRY_SCRATCH_VA, SUCCESS_MARKER_MASK, SUCCESS_MARKER_PREFIX, bump_ud,
-    submit_checked,
+    proportional_child_quota, submit_checked,
 };
 
 /// Dedicated secondary IPC group, ring VA, endpoint, and quota slot for single-level
@@ -56,6 +56,20 @@ const MAX_SPAWN_ENV: usize = 32;
 
 static SUB_EXEC_IN_USE: AtomicBool = AtomicBool::new(false);
 static INITRD_LEN_CACHE: AtomicUsize = AtomicUsize::new(0);
+static CHILD_QUOTA_CACHE: AtomicU64 = AtomicU64::new(0);
+
+fn effective_child_quota(sys: &mut SystemRing, next_ud: &mut u64) -> u64 {
+    let cached = CHILD_QUOTA_CACHE.load(Ordering::Acquire);
+    if cached != 0 {
+        return cached;
+    }
+    let bytes = match sys.submit_sync(sqe_sys_info(sys_info_query::CPUS_AND_FRAMES, bump_ud(next_ud))) {
+        Ok(cqe) if cqe.result > 0 && cqe.aux64 > 0 => proportional_child_quota(cqe.aux64),
+        _ => CHILD_DOMAIN_QUOTA_BYTES,
+    };
+    CHILD_QUOTA_CACHE.store(bytes, Ordering::Release);
+    bytes
+}
 
 struct SubExecGuard;
 
@@ -1292,12 +1306,13 @@ fn run_proc_program_on_channel<IO: ProcIo>(
         return Err(e);
     }
 
-    // Split dedicated child quota and spawn the child as IPC_PRODUCER on ipc_group.
+    // Split dedicated child quota (scaled proportionally to system RAM) and spawn the child as IPC_PRODUCER.
+    let child_quota_bytes = effective_child_quota(sys, next_ud);
     if let Err(e) = submit_checked(
         sys,
         sqe_quota_split(
             CapId::SELF_QUOTA,
-            CHILD_DOMAIN_QUOTA_BYTES,
+            child_quota_bytes,
             quota_cap,
             bump_ud(next_ud),
         ),

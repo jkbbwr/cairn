@@ -232,10 +232,162 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         let mut host = InitShellHost::new(boot, sys, slab, next_ud, archive);
         host.autostart_boot_tree_services();
         host.run_user_shell_with_sak()
+    } else if boot_mode == 2 {
+        run_bench_mode(sys, slab, next_ud, archive)
     } else {
         let mut suite = TestSuite::with_next_ud(boot, sys, slab, next_ud);
         run_all_tests(&mut suite, archive);
         suite.finish()
+    }
+}
+
+struct BenchProcIo<'a> {
+    console_slab: cairn_test::SlabView,
+    archive: TarArchive<'a>,
+}
+
+impl proc_host::ProcIo for BenchProcIo<'_> {
+    fn write_stdout(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        bytes: &[u8],
+    ) -> Result<usize, i64> {
+        use core::fmt::Write as _;
+        if let Ok(s) = core::str::from_utf8(bytes) {
+            let mut console = cairn_test::Console::new(sys, self.console_slab, next_ud);
+            let _ = console.write_str(s);
+            console.flush();
+        }
+        Ok(bytes.len())
+    }
+
+    fn read_stdin(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _out: &mut [u8],
+    ) -> Result<usize, i64> {
+        Ok(0)
+    }
+
+    fn store_get(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        name: &str,
+    ) -> Result<alloc::vec::Vec<u8>, i64> {
+        let bytes = self
+            .archive
+            .find(name)
+            .ok_or(cairn_test::errno::ERR_INVAL)?;
+        Ok(bytes.to_vec())
+    }
+
+    fn store_put(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _name: &str,
+        _data: &[u8],
+    ) -> Result<(), i64> {
+        Err(cairn_test::errno::ERR_NOSYS)
+    }
+
+    fn fs_read(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        path: &str,
+        max_len: usize,
+    ) -> Result<alloc::vec::Vec<u8>, i64> {
+        let trimmed = path.trim_start_matches('/');
+        let bytes = self
+            .archive
+            .find(trimmed)
+            .ok_or(cairn_test::errno::ERR_INVAL)?;
+        let n = bytes.len().min(max_len);
+        Ok(bytes[..n].to_vec())
+    }
+
+    fn fs_write(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _path: &str,
+        _data: &[u8],
+    ) -> Result<(), i64> {
+        Err(cairn_test::errno::ERR_NOSYS)
+    }
+}
+
+fn run_bench_mode(
+    mut sys: SystemRing,
+    slab: cairn_test::SlabView,
+    mut next_ud: u64,
+    archive: TarArchive<'static>,
+) -> ! {
+    use core::fmt::Write as _;
+    let bench_quota = cairn_test::CapId(135);
+    let mut io = BenchProcIo {
+        console_slab: slab,
+        archive,
+    };
+
+    for (name, argv) in [
+        ("bench", &["bench"][..]),
+        ("bench-l1", &["bench-l1", "L1"][..]),
+        ("linux-emu", &["linux-emu", "bench-linux", "L2"][..]),
+    ] {
+        match archive.find(name) {
+            Some(elf) => {
+                match proc_host::run_proc_program(
+                    &mut sys,
+                    &mut next_ud,
+                    elf,
+                    argv,
+                    &[],
+                    bench_quota,
+                    cairn_test::TrustTier::User,
+                    false,
+                    &mut io,
+                ) {
+                    Ok(res) if res.exit_code != 0 || res.faulted || res.timed_out => {
+                        let mut console = cairn_test::Console::new(&mut sys, slab, &mut next_ud);
+                        let _ = writeln!(
+                            console,
+                            "[bench] {name} finished exit={} faulted={} timed_out={}",
+                            res.exit_code, res.faulted, res.timed_out
+                        );
+                        console.flush();
+                    }
+                    Err(e) => {
+                        let mut console = cairn_test::Console::new(&mut sys, slab, &mut next_ud);
+                        let _ = writeln!(console, "[bench] {name} spawn error: {e}");
+                        console.flush();
+                    }
+                    Ok(_) => {}
+                }
+            }
+            None => {
+                let mut console = cairn_test::Console::new(&mut sys, slab, &mut next_ud);
+                let _ = writeln!(console, "[bench] missing initrd entry: {name}");
+                console.flush();
+            }
+        }
+    }
+
+    {
+        let mut console = cairn_test::Console::new(&mut sys, slab, &mut next_ud);
+        let _ = writeln!(console, "[BENCH-DONE]");
+        console.flush();
+    }
+    let _ = submit_checked(
+        &mut sys,
+        cairn_test::sqe_system_shutdown(0, bump_ud(&mut next_ud)),
+    );
+    loop {
+        let _ = ring_enter(enter_flags::WAIT, 1, 0);
     }
 }
 
