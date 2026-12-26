@@ -206,9 +206,21 @@ impl VSpaceToken {
     }
 }
 
-const USER_STACK_BASE_VA: u64 = 0x0000_0000_0080_0000;
-const USER_STACK_PAGES: usize = 16; // 64 KiB
-const USER_STACK_TOP_VA: u64 = USER_STACK_BASE_VA + (USER_STACK_PAGES * PAGE_SIZE) as u64;
+const USER_STACK_BASE_VA: u64 = 0x0000_0000_00A0_0000;
+const USER_STACK_PAGES: usize = 16; // 64 KiB eager initial stack
+const USER_STACK_GROW_BYTES: u64 = 1024 * 1024; // 1 MiB demand-zero stack growth zone below initial stack
+const USER_STACK_ASLR_SLOTS: u64 = 256; // 1 MiB page-aligned ASLR slide window
+
+#[inline]
+fn domain_stack_base_va(domain_id: u32) -> u64 {
+    // SplitMix64 mixing monotonic clock + domain ID for per-domain page-aligned stack ASLR.
+    let mut z = crate::arch::monotonic_ns()
+        ^ (domain_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    USER_STACK_BASE_VA + (z % USER_STACK_ASLR_SLOTS) * (PAGE_SIZE as u64)
+}
 
 const SYS_PROD_VA: u64 = 0x0000_0000_0100_0000;
 const SYS_CONS_VA: u64 = 0x0000_0000_0100_1000;
@@ -350,6 +362,7 @@ struct Domain {
     pager_domain_id: Option<u32>,
     pager_cookie: u64,
     timer_deadline_ns: Option<(u64, u64)>,
+    stack_top_va: u64,
 }
 
 impl Domain {
@@ -1204,13 +1217,15 @@ impl KernelRuntime {
         let mut vspace = VSpace::new(asid).ok_or(errno::ERR_NOMEM)?;
         let mut owned_frames: Vec<PhysAddr> = Vec::with_capacity(USER_STACK_PAGES + 8);
 
-        // Map 64 KiB user stack.
+        // Map 64 KiB user stack with per-domain page-aligned ASLR slide (leaving guard page below).
+        let stack_base_va = domain_stack_base_va(id);
+        let stack_top_va = stack_base_va + (USER_STACK_PAGES * PAGE_SIZE) as u64;
         for p in 0..USER_STACK_PAGES {
             let pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
             owned_frames.push(pa);
             self.quotas.charge(quota_id, PAGE_SIZE as u64)?;
             vspace.map_page(
-                USER_STACK_BASE_VA + (p * PAGE_SIZE) as u64,
+                stack_base_va + (p * PAGE_SIZE) as u64,
                 pa,
                 MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
             )?;
@@ -1375,7 +1390,7 @@ impl KernelRuntime {
             )
         };
 
-        let ctx = UserContext::new(0, USER_STACK_TOP_VA, USER_BOOTSTRAP_VA as u64);
+        let ctx = UserContext::new(0, stack_top_va, USER_BOOTSTRAP_VA as u64);
         let idx = self.domains.len();
         self.domains.push(Domain {
             id,
@@ -1401,10 +1416,11 @@ impl KernelRuntime {
             sys_consumer,
             sqpoll_enabled: false,
             last_nop_user_data: 0,
-            anon_ranges: Vec::new(),
+            anon_ranges: vec![(stack_base_va - USER_STACK_GROW_BYTES, stack_base_va)],
             pager_domain_id: None,
             pager_cookie: 0,
             timer_deadline_ns: None,
+            stack_top_va,
         });
         self.sync_domain_quota_telemetry(idx);
 
@@ -2925,7 +2941,7 @@ impl KernelRuntime {
         let va = sqe.args[0];
         let len = sqe.args[1];
 
-        if (len & 0xFFF) != 0 || len > 2 * 1024 * 1024 {
+        if (len & 0xFFF) != 0 || len > 64 * 1024 * 1024 {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
         }
         if let Err(e) = validate_user_va_range(va, len) {
@@ -2966,9 +2982,17 @@ impl KernelRuntime {
         let slot_size = sqe.args[0];
         let slot_count = sqe.args[1];
 
-        if slot_size != PAGE_SIZE as u64 || !(1..=64).contains(&slot_count) {
+        if !slot_size.is_power_of_two()
+            || !(PAGE_SIZE as u64..=64 * 1024).contains(&slot_size)
+            || !(1..=64).contains(&slot_count)
+        {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
         }
+        let pages_per_slot = (slot_size as usize) / PAGE_SIZE;
+        let pages = match pages_per_slot.checked_mul(slot_count as usize) {
+            Some(p) if p > 0 && p <= 256 => p,
+            _ => return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+        };
         let qid = match self.domains[domain_idx]
             .cspace
             .lookup(quota_cap, cap_rights::GRANT)
@@ -2978,7 +3002,6 @@ impl KernelRuntime {
             Err(e) => return Cqe::simple(sqe.user_data, e, 0),
         };
 
-        let pages = slot_count as usize;
         let total_bytes = (pages * PAGE_SIZE) as u64;
         if let Err(e) = self.quotas.charge(qid, total_bytes) {
             return Cqe::simple(sqe.user_data, e, 0);
@@ -2995,7 +3018,7 @@ impl KernelRuntime {
             slab_slot,
             slab_gen,
             slab_pa.0,
-            PAGE_SIZE as u32,
+            slot_size as u32,
             slot_count as u32,
         ) {
             Ok(m) => m,
@@ -3274,7 +3297,7 @@ impl KernelRuntime {
             }
             stack_top
         } else {
-            USER_STACK_TOP_VA
+            self.domains[tidx].stack_top_va
         };
         self.domains[tidx].vcores[0].ctx =
             UserContext::new(entry_va, sp, USER_BOOTSTRAP_VA as u64);
@@ -4502,8 +4525,9 @@ pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
         .expect("failed to create root supervisor domain");
     let entry_va = elf::load_elf64(&mut rt.domains[init_idx].vspace, init_elf)
         .expect("failed to load init.elf");
+    let init_sp = rt.domains[init_idx].stack_top_va;
     rt.domains[init_idx].vcores[0].ctx =
-        UserContext::new(entry_va, USER_STACK_TOP_VA, USER_BOOTSTRAP_VA as u64);
+        UserContext::new(entry_va, init_sp, USER_BOOTSTRAP_VA as u64);
     rt.domains[init_idx].vcores[0].state = VCoreState::Runnable;
     rt.refresh_system_telemetry();
 

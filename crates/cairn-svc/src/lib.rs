@@ -18,6 +18,9 @@
 //! - [`net`]: Out-of-process VirtIO-Net + TCP/IP/DNS/TLS network service protocol
 //!   (`net-svc`, `cairn.net.v1`) with [`NetInfo`], [`TcpAccepted`], [`UdpRecvHeader`],
 //!   and [`NetServiceClient`].
+//! - [`sh_rpc`]: Least-privilege `TrustTier::User` shell RPC protocol (`cairn.sh.v1`)
+//!   with [`ShellRpcClient`], [`ShSysInfo`], [`ShNetInfo`], [`WireWriter`], and
+//!   [`WireReader`].
 
 #[cfg(test)]
 extern crate std;
@@ -33,6 +36,7 @@ pub mod blk;
 pub mod broker;
 pub mod net;
 pub mod proc;
+pub mod sh_rpc;
 pub mod tty;
 
 pub use blk::{
@@ -52,5 +56,12 @@ pub use proc::{
     LaunchProp, LaunchPropValue, LaunchView, PROC_DATA_SLOT_IDX, PROC_REQ_SLOT_IDX, ProcClient,
     ProcStdout, PropSectionHeader, encode_launch_block, encode_launch_block_with_props, proc_op,
     prop_kind,
+};
+pub use sh_rpc::{
+    SH_EXEC_FLAG_CAPTURE_STDOUT, SH_HTTP_FLAG_TLS, SH_NET_INFO_SIZE, SH_REQ_SLOT_IDX,
+    SH_RESP_SLOT_IDX, SH_RPC_PROTOCOL, SH_SYS_INFO_SIZE, ShNetInfo, ShSysInfo, ShellRpcClient,
+    WireReader, WireWriter, decode_exec_response, decode_fs_entry, decode_initrd_entry,
+    decode_snap_entry, encode_exec_response, encode_fs_entry, encode_initrd_entry,
+    encode_snap_entry, encode_store_obj_record, sh_op,
 };
 pub use tty::{TTY_SVC_SHUTDOWN_MARKER, TtyServiceClient, tty_op};

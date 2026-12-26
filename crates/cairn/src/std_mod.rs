@@ -650,21 +650,34 @@ pub mod fs {
         .unwrap_or(0)
     }
 
-    /// Read a file at `path` (e.g. `"/ext4/notes.txt"` or `"/boot/README.TXT"`).
+    /// Maximum streaming read size (`4 MiB`) to protect bounded child domain memory quotas.
+    const MAX_STREAM_READ_BYTES: usize = 4 * 1024 * 1024;
+
+    /// Read a file at `path` (e.g. `"/ext4/notes.txt"` or `"/boot/README.TXT"`), streaming
+    /// seamlessly across multiple slab chunks for files larger than 4 KiB.
     pub fn read(path: &str) -> Result<Vec<u8>> {
         try_with_runtime(|rt| {
             let proc = rt
                 .proc
                 .as_mut()
                 .ok_or(Error::NotAvailable("proc channel"))?;
-            let max_len = proc.slab().slot_size() as usize;
-            if max_len == 0 {
+            let chunk_size = proc.slab().slot_size() as usize;
+            if chunk_size == 0 {
                 return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
             }
-            let mut buf = vec![0u8; max_len];
-            let n = proc.fs_read(&mut rt.sys, path, &mut buf)?;
-            buf.truncate(n.min(max_len));
-            Ok(buf)
+            let mut out = Vec::new();
+            let mut chunk = vec![0u8; chunk_size];
+            let mut offset = 0u64;
+            loop {
+                let n = proc.fs_read_at(&mut rt.sys, path, offset, &mut chunk)?;
+                let n = n.min(chunk_size);
+                out.extend_from_slice(&chunk[..n]);
+                offset += n as u64;
+                if n < chunk_size || out.len() >= MAX_STREAM_READ_BYTES {
+                    break;
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -675,30 +688,36 @@ pub mod fs {
             .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
     }
 
-    /// Write `data` to `path` (e.g. `"/ext4/notes.txt"`).
+    /// Write `data` to `path` (e.g. `"/ext4/notes.txt"`), streaming across multiple slab chunks
+    /// cleanly for files larger than 4 KiB.
     pub fn write(path: &str, data: &[u8]) -> Result<()> {
         try_with_runtime(|rt| {
             let proc = rt
                 .proc
                 .as_mut()
                 .ok_or(Error::NotAvailable("proc channel"))?;
-            proc.fs_write(&mut rt.sys, path, data)?;
+            let chunk_size = proc.slab().slot_size() as usize;
+            if chunk_size == 0 {
+                return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
+            }
+            if data.is_empty() {
+                proc.fs_write_chunk(&mut rt.sys, path, &[], false)?;
+                return Ok(());
+            }
+            for (idx, chunk) in data.chunks(chunk_size).enumerate() {
+                proc.fs_write_chunk(&mut rt.sys, path, chunk, idx > 0)?;
+            }
             Ok(())
         })
     }
 
-    /// Write `data` to `path`, clamping cleanly on a UTF-8 boundary if `data` exceeds
-    /// the shared slab slot size. Returns `(bytes_written, was_capped)`.
+    /// Write `data` to `path` across as many chunks as needed. Returns `(bytes_written, false)`.
     pub fn write_capped(path: &str, data: &[u8]) -> Result<(usize, bool)> {
-        let max_len = max_transfer_size();
-        if max_len == 0 {
-            return Err(Error::NotAvailable("proc channel"));
-        }
-        let (slice, capped) = cap_utf8_slice(data, max_len);
-        write(path, slice)?;
-        Ok((slice.len(), capped))
+        write(path, data)?;
+        Ok((data.len(), false))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn cap_utf8_slice(data: &[u8], max_len: usize) -> (&[u8], bool) {
         let capped = data.len() > max_len;
         let mut len = data.len().min(max_len);
@@ -717,23 +736,33 @@ pub mod store {
 
     use crate::error::{Error, Result};
     use crate::rt::try_with_runtime;
-    use crate::std::fs::{cap_utf8_slice, max_transfer_size};
 
-    /// Read the bytes of a named `cairn-store` object.
+    const MAX_STREAM_READ_BYTES: usize = 4 * 1024 * 1024;
+
+    /// Read the bytes of a named `cairn-store` object, streaming across multiple slab chunks.
     pub fn get(name: &str) -> Result<Vec<u8>> {
         try_with_runtime(|rt| {
             let proc = rt
                 .proc
                 .as_mut()
                 .ok_or(Error::NotAvailable("proc channel"))?;
-            let max_len = proc.slab().slot_size() as usize;
-            if max_len == 0 {
+            let chunk_size = proc.slab().slot_size() as usize;
+            if chunk_size == 0 {
                 return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
             }
-            let mut buf = vec![0u8; max_len];
-            let n = proc.store_get(&mut rt.sys, name, &mut buf)?;
-            buf.truncate(n.min(max_len));
-            Ok(buf)
+            let mut out = Vec::new();
+            let mut chunk = vec![0u8; chunk_size];
+            let mut offset = 0u64;
+            loop {
+                let n = proc.store_get_at(&mut rt.sys, name, offset, &mut chunk)?;
+                let n = n.min(chunk_size);
+                out.extend_from_slice(&chunk[..n]);
+                offset += n as u64;
+                if n < chunk_size || out.len() >= MAX_STREAM_READ_BYTES {
+                    break;
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -744,28 +773,32 @@ pub mod store {
             .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
     }
 
-    /// Create or update a named `cairn-store` object.
+    /// Create or update a named `cairn-store` object, streaming across multiple slab chunks.
     pub fn put(name: &str, data: &[u8]) -> Result<()> {
         try_with_runtime(|rt| {
             let proc = rt
                 .proc
                 .as_mut()
                 .ok_or(Error::NotAvailable("proc channel"))?;
-            proc.store_put(&mut rt.sys, name, data)?;
+            let chunk_size = proc.slab().slot_size() as usize;
+            if chunk_size == 0 {
+                return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
+            }
+            if data.is_empty() {
+                proc.store_put_chunk(&mut rt.sys, name, &[], false)?;
+                return Ok(());
+            }
+            for (idx, chunk) in data.chunks(chunk_size).enumerate() {
+                proc.store_put_chunk(&mut rt.sys, name, chunk, idx > 0)?;
+            }
             Ok(())
         })
     }
 
-    /// Create or update a named `cairn-store` object, clamping cleanly on a UTF-8 boundary
-    /// if `data` exceeds the shared slab slot size. Returns `(bytes_written, was_capped)`.
+    /// Create or update a named `cairn-store` object across as many chunks as needed.
     pub fn put_capped(name: &str, data: &[u8]) -> Result<(usize, bool)> {
-        let max_len = max_transfer_size();
-        if max_len == 0 {
-            return Err(Error::NotAvailable("proc channel"));
-        }
-        let (slice, capped) = cap_utf8_slice(data, max_len);
-        put(name, slice)?;
-        Ok((slice.len(), capped))
+        put(name, data)?;
+        Ok((data.len(), false))
     }
 }
 
@@ -841,7 +874,7 @@ pub mod sys {
     };
 
     use crate::error::{Error, Result};
-    use crate::rt::{KMSG_MAP_VA, TELEMETRY_MAP_VA, try_with_runtime};
+    use crate::rt::try_with_runtime;
 
     const MAX_PCI_DEVICES: u32 = 32;
 
@@ -916,6 +949,7 @@ pub mod sys {
     /// Lazily map Ring-0's read-only `KernelLogPage` and read a snapshot of all buffered entries.
     pub fn kmsg() -> Result<KmsgSnapshot> {
         try_with_runtime(|rt| {
+            let kmsg_va = rt.kmsg_map_va;
             if !rt.kmsg_mapped {
                 let ud = rt.alloc_ud();
                 let cqe = rt
@@ -923,7 +957,7 @@ pub mod sys {
                     .submit_sync(Sqe {
                         opcode: opcode::OP_KMSG_MAP,
                         user_data: ud,
-                        args: [KMSG_MAP_VA, 0, 0, 0],
+                        args: [kmsg_va, 0, 0, 0],
                         ..Sqe::default()
                     })
                     .map_err(Error::Errno)?;
@@ -932,8 +966,8 @@ pub mod sys {
                 }
                 rt.kmsg_mapped = true;
             }
-            // SAFETY: `OP_KMSG_MAP` mapped a valid read-only `KernelLogPage` at `KMSG_MAP_VA`.
-            let page = unsafe { &*(KMSG_MAP_VA as *const KernelLogPage) };
+            // SAFETY: `OP_KMSG_MAP` mapped a valid read-only `KernelLogPage` at `kmsg_va`.
+            let page = unsafe { &*(kmsg_va as *const KernelLogPage) };
             let mut entries = Vec::with_capacity(KMSG_SLOTS);
             let mut dropped_total = 0u64;
             let mut cursor = 0u64;
@@ -990,6 +1024,7 @@ pub mod sys {
     /// Lazily map Ring-0's read-only `SystemTelemetryPage` and capture a live snapshot.
     pub fn telemetry() -> Result<SystemTelemetry> {
         try_with_runtime(|rt| {
+            let telem_va = rt.telem_map_va;
             if !rt.telem_mapped {
                 let ud = rt.alloc_ud();
                 let cqe = rt
@@ -997,7 +1032,7 @@ pub mod sys {
                     .submit_sync(Sqe {
                         opcode: opcode::OP_SYS_TELEMETRY_MAP,
                         user_data: ud,
-                        args: [TELEMETRY_MAP_VA, 0, 0, 0],
+                        args: [telem_va, 0, 0, 0],
                         ..Sqe::default()
                     })
                     .map_err(Error::Errno)?;
@@ -1006,8 +1041,8 @@ pub mod sys {
                 }
                 rt.telem_mapped = true;
             }
-            // SAFETY: `OP_SYS_TELEMETRY_MAP` mapped a valid read-only `SystemTelemetryPage`.
-            let page = unsafe { &*(TELEMETRY_MAP_VA as *const SystemTelemetryPage) };
+            // SAFETY: `OP_SYS_TELEMETRY_MAP` mapped a valid read-only `SystemTelemetryPage` at `telem_va`.
+            let page = unsafe { &*(telem_va as *const SystemTelemetryPage) };
             let online_cpus = page.online_cpus.load(Ordering::Acquire);
             let cpu_count = (online_cpus as usize).clamp(1, MAX_TELEMETRY_CPUS);
             let mut cpus = Vec::with_capacity(cpu_count);

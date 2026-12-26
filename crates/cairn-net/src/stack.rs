@@ -20,6 +20,11 @@ const MAX_ICMP_REPLIES: usize = 32;
 const DEFAULT_ARP_POLLS: usize = 1024;
 const TCP_WINDOW_SIZE: u16 = 16384;
 const TCP_MSS: usize = 1460;
+const TCP_MAX_OOO_SEGMENTS: usize = 16;
+const TCP_MAX_OOO_BYTES: usize = 32 * 1024;
+const TCP_INITIAL_RTO_POLLS: usize = 8;
+const TCP_MAX_RTO_POLLS: usize = 256;
+const TCP_MAX_RETRIES: u8 = 8;
 
 /// TCP connection lifecycle state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +49,34 @@ struct TcpControlReply {
     flags: u8,
 }
 
+struct OooSegment {
+    seq: u32,
+    data: Vec<u8>,
+}
+
+struct TxUnackedSegment {
+    seq: u32,
+    flags: u8,
+    payload: Vec<u8>,
+    polls_since_tx: usize,
+    rto_polls: usize,
+    retries: u8,
+}
+
+impl TxUnackedSegment {
+    fn seq_len(&self) -> u32 {
+        let mut len = self.payload.len() as u32;
+        if (self.flags & (TCP_SYN | TCP_FIN)) != 0 {
+            len = len.wrapping_add(1);
+        }
+        len
+    }
+
+    fn end_seq(&self) -> u32 {
+        self.seq.wrapping_add(self.seq_len())
+    }
+}
+
 struct TcpConn {
     local_port: u16,
     remote_ip: Ipv4Addr,
@@ -54,7 +87,92 @@ struct TcpConn {
     snd_nxt: u32,
     rcv_nxt: u32,
     rx_buf: VecDeque<u8>,
+    ooo_buf: Vec<OooSegment>,
+    ooo_bytes: usize,
+    peer_fin_seq: Option<u32>,
+    tx_unacked: VecDeque<TxUnackedSegment>,
     accepted: bool,
+}
+
+impl TcpConn {
+    fn drain_ooo_contiguous(&mut self) {
+        loop {
+            let mut progressed = false;
+            let mut idx = 0;
+            while idx < self.ooo_buf.len() {
+                let rel = self.ooo_buf[idx].seq.wrapping_sub(self.rcv_nxt) as i32;
+                if rel <= 0 {
+                    let seg = self.ooo_buf.swap_remove(idx);
+                    self.ooo_bytes = self.ooo_bytes.saturating_sub(seg.data.len());
+                    let overlap = (-rel) as usize;
+                    if overlap < seg.data.len() {
+                        let fresh = &seg.data[overlap..];
+                        self.rx_buf.extend(fresh.iter().copied());
+                        self.rcv_nxt = self.rcv_nxt.wrapping_add(fresh.len() as u32);
+                        progressed = true;
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    fn buffer_ooo_segment(&mut self, seq: u32, payload: &[u8]) {
+        if payload.is_empty() {
+            return;
+        }
+        let rel = seq.wrapping_sub(self.rcv_nxt) as i32;
+        if rel <= 0 || (rel as usize) > TCP_MAX_OOO_BYTES {
+            return;
+        }
+        // Avoid buffering an exact duplicate future segment.
+        if self
+            .ooo_buf
+            .iter()
+            .any(|s| s.seq == seq && s.data.len() >= payload.len())
+        {
+            return;
+        }
+        if self.ooo_buf.len() >= TCP_MAX_OOO_SEGMENTS
+            || self.ooo_bytes.saturating_add(payload.len()) > TCP_MAX_OOO_BYTES
+        {
+            return;
+        }
+        self.ooo_bytes += payload.len();
+        self.ooo_buf.push(OooSegment {
+            seq,
+            data: payload.to_vec(),
+        });
+    }
+
+    fn ack_tx_unacked(&mut self, ack: u32) {
+        let mut advanced = false;
+        while let Some(front) = self.tx_unacked.front_mut() {
+            let end = front.end_seq();
+            if ack.wrapping_sub(end) as i32 >= 0 {
+                self.tx_unacked.pop_front();
+                advanced = true;
+            } else {
+                // Handle partial acknowledgement of a data segment.
+                let acked = ack.wrapping_sub(front.seq) as i32;
+                if acked > 0 && (acked as usize) < front.payload.len() {
+                    front.payload.drain(..acked as usize);
+                    front.seq = ack;
+                    advanced = true;
+                }
+                break;
+            }
+        }
+        if advanced {
+            if let Some(front) = self.tx_unacked.front_mut() {
+                front.polls_since_tx = 0;
+            }
+        }
+    }
 }
 
 struct UdpDatagram {
@@ -228,21 +346,24 @@ impl<D: NetDevice> NetStack<D> {
     }
 
     /// Polls the underlying [`NetDevice`] for a single incoming Ethernet frame and
-    /// processes ARP, IPv4, ICMP, UDP, and TCP state transitions.
+    /// processes ARP, IPv4, ICMP, UDP, TCP state transitions, and TCP retransmission timers.
     ///
     /// Returns `Ok(true)` if a frame was received and processed, or `Ok(false)` if idle.
     pub fn poll_once(&mut self) -> Result<bool, i64> {
         let mut buf = [0u8; RX_SCRATCH_LEN];
         let Some(len) = self.device.recv_frame(&mut buf)? else {
+            self.tcp_retransmit_tick();
             return Ok(false);
         };
         let frame = &buf[..len];
         let Some((eth, eth_payload)) = EthHeader::parse(frame) else {
+            self.tcp_retransmit_tick();
             return Ok(true);
         };
 
         let our_mac = self.mac();
         if eth.dst != our_mac && eth.dst != MAC_BROADCAST {
+            self.tcp_retransmit_tick();
             return Ok(true);
         }
 
@@ -264,65 +385,110 @@ impl<D: NetDevice> NetStack<D> {
                 }
             }
             ETH_IPV4 => {
-                let Some((ip, ip_payload)) = parse_ipv4(eth_payload) else {
-                    return Ok(true);
-                };
-                if self.config.ip.same_subnet(ip.src, self.config.mask) {
-                    self.arp_insert(ip.src, eth.src);
-                }
-                if ip.dst != self.config.ip && ip.dst != Ipv4Addr::BROADCAST {
-                    return Ok(true);
-                }
-
-                match ip.protocol {
-                    IP_PROTO_ICMP => {
-                        if let Some((icmp, icmp_payload)) = parse_icmp_echo(ip_payload) {
-                            if icmp.icmp_type == ICMP_ECHO_REQUEST {
-                                let reply = encode_icmp_echo(
-                                    ICMP_ECHO_REPLY,
-                                    icmp.id,
-                                    icmp.seq,
-                                    icmp_payload,
-                                );
-                                let _ = self.send_ipv4_frame(
-                                    eth.src,
-                                    ip.src,
-                                    IP_PROTO_ICMP,
-                                    &reply,
-                                );
-                            } else if icmp.icmp_type == ICMP_ECHO_REPLY {
-                                if self.icmp_replies.len() >= MAX_ICMP_REPLIES {
-                                    self.icmp_replies.pop_front();
+                if let Some((ip, ip_payload)) = parse_ipv4(eth_payload) {
+                    if self.config.ip.same_subnet(ip.src, self.config.mask) {
+                        self.arp_insert(ip.src, eth.src);
+                    }
+                    if ip.dst == self.config.ip || ip.dst == Ipv4Addr::BROADCAST {
+                        match ip.protocol {
+                            IP_PROTO_ICMP => {
+                                if let Some((icmp, icmp_payload)) = parse_icmp_echo(ip_payload) {
+                                    if icmp.icmp_type == ICMP_ECHO_REQUEST {
+                                        let reply = encode_icmp_echo(
+                                            ICMP_ECHO_REPLY,
+                                            icmp.id,
+                                            icmp.seq,
+                                            icmp_payload,
+                                        );
+                                        let _ = self.send_ipv4_frame(
+                                            eth.src,
+                                            ip.src,
+                                            IP_PROTO_ICMP,
+                                            &reply,
+                                        );
+                                    } else if icmp.icmp_type == ICMP_ECHO_REPLY {
+                                        if self.icmp_replies.len() >= MAX_ICMP_REPLIES {
+                                            self.icmp_replies.pop_front();
+                                        }
+                                        self.icmp_replies.push_back((ip.src, icmp.id, icmp.seq));
+                                    }
                                 }
-                                self.icmp_replies.push_back((ip.src, icmp.id, icmp.seq));
                             }
-                        }
-                    }
-                    IP_PROTO_UDP => {
-                        if let Some((udp, udp_payload)) = parse_udp(ip.src, ip.dst, ip_payload) {
-                            if self.udp_inbox.len() >= MAX_UDP_INBOX {
-                                self.udp_inbox.pop_front();
+                            IP_PROTO_UDP => {
+                                if let Some((udp, udp_payload)) =
+                                    parse_udp(ip.src, ip.dst, ip_payload)
+                                {
+                                    if self.udp_inbox.len() >= MAX_UDP_INBOX {
+                                        self.udp_inbox.pop_front();
+                                    }
+                                    self.udp_inbox.push_back(UdpDatagram {
+                                        dst_port: udp.dst_port,
+                                        src_ip: ip.src,
+                                        src_port: udp.src_port,
+                                        payload: udp_payload.to_vec(),
+                                    });
+                                }
                             }
-                            self.udp_inbox.push_back(UdpDatagram {
-                                dst_port: udp.dst_port,
-                                src_ip: ip.src,
-                                src_port: udp.src_port,
-                                payload: udp_payload.to_vec(),
-                            });
+                            IP_PROTO_TCP => {
+                                if let Some((tcp, tcp_payload)) =
+                                    parse_tcp(ip.src, ip.dst, ip_payload)
+                                {
+                                    self.handle_tcp_segment(eth.src, ip.src, tcp, tcp_payload);
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    IP_PROTO_TCP => {
-                        if let Some((tcp, tcp_payload)) = parse_tcp(ip.src, ip.dst, ip_payload) {
-                            self.handle_tcp_segment(eth.src, ip.src, tcp, tcp_payload);
-                        }
-                    }
-                    _ => {}
                 }
             }
             _ => {}
         }
 
+        self.tcp_retransmit_tick();
         Ok(true)
+    }
+
+    fn tcp_retransmit_tick(&mut self) {
+        let mut to_resend: Vec<([u8; 6], Ipv4Addr, u16, u16, u32, u32, u8, Vec<u8>)> = Vec::new();
+
+        for slot in &mut self.tcp_conns {
+            let Some(conn) = slot.as_mut() else {
+                continue;
+            };
+            if conn.state == TcpState::Closed {
+                continue;
+            }
+            let Some(seg) = conn.tx_unacked.front_mut() else {
+                continue;
+            };
+            seg.polls_since_tx += 1;
+            if seg.polls_since_tx >= seg.rto_polls {
+                if seg.retries >= TCP_MAX_RETRIES {
+                    conn.state = TcpState::Closed;
+                    conn.tx_unacked.clear();
+                    conn.ooo_buf.clear();
+                    conn.ooo_bytes = 0;
+                    continue;
+                }
+                seg.polls_since_tx = 0;
+                seg.retries += 1;
+                seg.rto_polls = seg.rto_polls.saturating_mul(2).min(TCP_MAX_RTO_POLLS);
+                to_resend.push((
+                    conn.remote_mac,
+                    conn.remote_ip,
+                    conn.local_port,
+                    conn.remote_port,
+                    seg.seq,
+                    conn.rcv_nxt,
+                    seg.flags,
+                    seg.payload.clone(),
+                ));
+            }
+        }
+
+        for (mac, ip, sport, dport, seq, ack, flags, payload) in to_resend {
+            let _ = self.send_tcp_segment(mac, ip, sport, dport, seq, ack, flags, &payload);
+        }
     }
 
     fn alloc_tcp_slot(&mut self, conn: TcpConn) -> usize {
@@ -380,6 +546,10 @@ impl<D: NetDevice> NetStack<D> {
                     snd_nxt: isn.wrapping_add(1),
                     rcv_nxt,
                     rx_buf: VecDeque::new(),
+                    ooo_buf: Vec::new(),
+                    ooo_bytes: 0,
+                    peer_fin_seq: None,
+                    tx_unacked: VecDeque::new(),
                     accepted: false,
                 };
                 self.alloc_tcp_slot(conn);
@@ -404,15 +574,19 @@ impl<D: NetDevice> NetStack<D> {
 
             if (tcp.flags & TCP_RST) != 0 {
                 conn.state = TcpState::Closed;
+                conn.tx_unacked.clear();
+                conn.ooo_buf.clear();
+                conn.ooo_bytes = 0;
                 return;
             }
 
-            // Advance snd_una if peer acknowledged new sequence numbers.
+            // Advance snd_una and drop acknowledged segments from tx_unacked.
             if (tcp.flags & TCP_ACK) != 0 {
                 let ack_diff = tcp.ack.wrapping_sub(conn.snd_una) as i32;
                 let max_diff = conn.snd_nxt.wrapping_sub(conn.snd_una) as i32;
                 if ack_diff > 0 && ack_diff <= max_diff {
                     conn.snd_una = tcp.ack;
+                    conn.ack_tx_unacked(tcp.ack);
                 }
             }
 
@@ -422,6 +596,7 @@ impl<D: NetDevice> NetStack<D> {
                         && tcp.ack == conn.snd_nxt
                     {
                         conn.snd_una = tcp.ack;
+                        conn.ack_tx_unacked(tcp.ack);
                         conn.rcv_nxt = tcp.seq.wrapping_add(1);
                         conn.state = TcpState::Established;
                         reply = Some(TcpControlReply {
@@ -442,6 +617,7 @@ impl<D: NetDevice> NetStack<D> {
                         if !payload.is_empty() && tcp.seq == conn.rcv_nxt {
                             conn.rx_buf.extend(payload.iter().copied());
                             conn.rcv_nxt = conn.rcv_nxt.wrapping_add(payload.len() as u32);
+                            conn.drain_ooo_contiguous();
                             reply = Some(TcpControlReply {
                                 dst_mac: conn.remote_mac,
                                 dst_ip: conn.remote_ip,
@@ -458,14 +634,22 @@ impl<D: NetDevice> NetStack<D> {
                     let mut need_ack = false;
 
                     if !payload.is_empty() {
-                        let overlap = conn.rcv_nxt.wrapping_sub(tcp.seq) as i32;
-                        if overlap >= 0 && (overlap as usize) < payload.len() {
-                            let fresh = &payload[overlap as usize..];
-                            conn.rx_buf.extend(fresh.iter().copied());
-                            conn.rcv_nxt = conn.rcv_nxt.wrapping_add(fresh.len() as u32);
-                            need_ack = true;
-                        } else if overlap >= payload.len() as i32 {
-                            // Duplicate segment; re-ACK our current rcv_nxt.
+                        let rel = tcp.seq.wrapping_sub(conn.rcv_nxt) as i32;
+                        if rel <= 0 {
+                            let overlap = (-rel) as usize;
+                            if overlap < payload.len() {
+                                let fresh = &payload[overlap..];
+                                conn.rx_buf.extend(fresh.iter().copied());
+                                conn.rcv_nxt = conn.rcv_nxt.wrapping_add(fresh.len() as u32);
+                                conn.drain_ooo_contiguous();
+                                need_ack = true;
+                            } else {
+                                // Duplicate segment; re-ACK our current rcv_nxt.
+                                need_ack = true;
+                            }
+                        } else {
+                            // Future out-of-order segment: buffer and send duplicate ACK.
+                            conn.buffer_ooo_segment(tcp.seq, payload);
                             need_ack = true;
                         }
                     }
@@ -479,22 +663,25 @@ impl<D: NetDevice> NetStack<D> {
 
                     if (tcp.flags & TCP_FIN) != 0 {
                         let fin_seq = tcp.seq.wrapping_add(payload.len() as u32);
-                        if fin_seq == conn.rcv_nxt {
-                            conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
-                            need_ack = true;
-                            conn.state = match conn.state {
-                                TcpState::Established => TcpState::CloseWait,
-                                TcpState::FinWait1 => {
-                                    if conn.snd_una == conn.snd_nxt {
-                                        TcpState::Closed
-                                    } else {
-                                        TcpState::LastAck
-                                    }
+                        conn.peer_fin_seq = Some(fin_seq);
+                    }
+
+                    if conn.peer_fin_seq == Some(conn.rcv_nxt) {
+                        conn.peer_fin_seq = None;
+                        conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
+                        need_ack = true;
+                        conn.state = match conn.state {
+                            TcpState::Established => TcpState::CloseWait,
+                            TcpState::FinWait1 => {
+                                if conn.snd_una == conn.snd_nxt {
+                                    TcpState::Closed
+                                } else {
+                                    TcpState::LastAck
                                 }
-                                TcpState::FinWait2 => TcpState::Closed,
-                                other => other,
-                            };
-                        }
+                            }
+                            TcpState::FinWait2 => TcpState::Closed,
+                            other => other,
+                        };
                     }
 
                     if need_ack {
@@ -512,6 +699,7 @@ impl<D: NetDevice> NetStack<D> {
                 TcpState::LastAck => {
                     if (tcp.flags & TCP_ACK) != 0 && conn.snd_una == conn.snd_nxt {
                         conn.state = TcpState::Closed;
+                        conn.tx_unacked.clear();
                     }
                 }
                 TcpState::CloseWait | TcpState::Closed => {}
@@ -676,6 +864,10 @@ impl<D: NetDevice> NetStack<D> {
             snd_nxt: isn.wrapping_add(1),
             rcv_nxt: 0,
             rx_buf: VecDeque::new(),
+            ooo_buf: Vec::new(),
+            ooo_bytes: 0,
+            peer_fin_seq: None,
+            tx_unacked: VecDeque::new(),
             accepted: true,
         });
 
@@ -729,6 +921,7 @@ impl<D: NetDevice> NetStack<D> {
             return Ok(0);
         }
 
+        let mut queued = Vec::new();
         for chunk in data.chunks(TCP_MSS) {
             self.send_tcp_segment(
                 mac,
@@ -740,11 +933,20 @@ impl<D: NetDevice> NetStack<D> {
                 TCP_PSH | TCP_ACK,
                 chunk,
             )?;
+            queued.push(TxUnackedSegment {
+                seq,
+                flags: TCP_PSH | TCP_ACK,
+                payload: chunk.to_vec(),
+                polls_since_tx: 0,
+                rto_polls: TCP_INITIAL_RTO_POLLS,
+                retries: 0,
+            });
             seq = seq.wrapping_add(chunk.len() as u32);
         }
 
         if let Some(conn) = self.tcp_conns[conn_id].as_mut() {
             conn.snd_nxt = seq;
+            conn.tx_unacked.extend(queued);
         }
         Ok(data.len())
     }
@@ -827,6 +1029,16 @@ impl<D: NetDevice> NetStack<D> {
 
         if let Some((mac, dst_ip, sport, dport, seq, ack)) = send_fin {
             self.send_tcp_segment(mac, dst_ip, sport, dport, seq, ack, TCP_FIN | TCP_ACK, &[])?;
+            if let Some(conn) = self.tcp_conns[conn_id].as_mut() {
+                conn.tx_unacked.push_back(TxUnackedSegment {
+                    seq,
+                    flags: TCP_FIN | TCP_ACK,
+                    payload: Vec::new(),
+                    polls_since_tx: 0,
+                    rto_polls: TCP_INITIAL_RTO_POLLS,
+                    retries: 0,
+                });
+            }
         }
         Ok(())
     }
@@ -959,19 +1171,20 @@ impl<D: NetDevice> NetStack<D> {
         Ok(response)
     }
 
-    /// Convenience HTTPS (TLS 1.3 `TLS_CHACHA20_POLY1305_SHA256` + `x25519`) GET client
-    /// helper over TCP.
+    /// Authenticated HTTPS (TLS 1.3 `TLS_CHACHA20_POLY1305_SHA256` / `TLS_AES_128_GCM_SHA256`
+    /// + `x25519`) GET client helper over TCP using explicit [`crate::tls::TlsVerifyMode`].
     ///
     /// `entropy[0..32]` seeds TLS `ClientHello.random`, and `entropy[32..64]` seeds the
     /// client's ephemeral X25519 secret scalar.
     #[allow(clippy::too_many_arguments)]
-    pub fn https_get(
+    pub fn https_get_verified(
         &mut self,
         dst_ip: Ipv4Addr,
         port: u16,
         host: &str,
         path: &str,
         entropy: [u8; 64],
+        verify: crate::tls::TlsVerifyMode<'_>,
         max_polls: usize,
         mut yield_fn: impl FnMut(),
     ) -> Result<Vec<u8>, i64> {
@@ -981,7 +1194,8 @@ impl<D: NetDevice> NetStack<D> {
         ephemeral_secret.copy_from_slice(&entropy[32..64]);
 
         let conn_id = self.tcp_connect(dst_ip, port, max_polls, &mut yield_fn)?;
-        let mut tls = crate::tls::Tls13Client::new(host, client_random, ephemeral_secret);
+        let mut tls =
+            crate::tls::Tls13Client::new_with_mode(host, client_random, ephemeral_secret, verify);
 
         let ch = tls.build_client_hello();
         if let Err(e) = self.tcp_send(conn_id, &ch) {
@@ -1074,5 +1288,215 @@ impl<D: NetDevice> NetStack<D> {
         }
         let _ = self.tcp_close(conn_id);
         Ok(response)
+    }
+
+    /// Backwards-compatible HTTPS GET helper using `TlsVerifyMode::InsecureNoVerify`.
+    /// Prefer [`Self::https_get_verified`] with `TlsVerifyMode::Strict` whenever trusted
+    /// root CAs and wall-clock time are available.
+    #[allow(clippy::too_many_arguments)]
+    pub fn https_get(
+        &mut self,
+        dst_ip: Ipv4Addr,
+        port: u16,
+        host: &str,
+        path: &str,
+        entropy: [u8; 64],
+        max_polls: usize,
+        yield_fn: impl FnMut(),
+    ) -> Result<Vec<u8>, i64> {
+        self.https_get_verified(
+            dst_ip,
+            port,
+            host,
+            path,
+            entropy,
+            crate::tls::TlsVerifyMode::InsecureNoVerify,
+            max_polls,
+            yield_fn,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::collections::VecDeque;
+    use alloc::rc::Rc;
+    use alloc::vec::Vec;
+    use core::cell::RefCell;
+
+    use super::*;
+
+    type FrameQueue = Rc<RefCell<VecDeque<Vec<u8>>>>;
+
+    struct FaultyLoopbackDevice {
+        mac: [u8; 6],
+        tx: FrameQueue,
+        rx: FrameQueue,
+    }
+
+    impl FaultyLoopbackDevice {
+        fn pair(mac_a: [u8; 6], mac_b: [u8; 6]) -> (Self, Self, FrameQueue, FrameQueue) {
+            let a_to_b = Rc::new(RefCell::new(VecDeque::new()));
+            let b_to_a = Rc::new(RefCell::new(VecDeque::new()));
+            (
+                Self {
+                    mac: mac_a,
+                    tx: Rc::clone(&a_to_b),
+                    rx: Rc::clone(&b_to_a),
+                },
+                Self {
+                    mac: mac_b,
+                    tx: Rc::clone(&b_to_a),
+                    rx: Rc::clone(&a_to_b),
+                },
+                a_to_b,
+                b_to_a,
+            )
+        }
+    }
+
+    impl NetDevice for FaultyLoopbackDevice {
+        fn mac(&self) -> [u8; 6] {
+            self.mac
+        }
+
+        fn send_frame(&mut self, frame: &[u8]) -> Result<(), i64> {
+            self.tx.borrow_mut().push_back(frame.to_vec());
+            Ok(())
+        }
+
+        fn recv_frame(&mut self, out: &mut [u8]) -> Result<Option<usize>, i64> {
+            let Some(frame) = self.rx.borrow_mut().pop_front() else {
+                return Ok(None);
+            };
+            if frame.len() > out.len() {
+                return Err(errno::ERR_OVERFLOW);
+            }
+            out[..frame.len()].copy_from_slice(&frame);
+            Ok(Some(frame.len()))
+        }
+    }
+
+    fn setup_connected_pair() -> (
+        NetStack<FaultyLoopbackDevice>,
+        NetStack<FaultyLoopbackDevice>,
+        usize,
+        usize,
+        FrameQueue,
+        FrameQueue,
+    ) {
+        let (dev_c, dev_s, c_to_s, s_to_c) = FaultyLoopbackDevice::pair(
+            [0x52, 0x54, 0x00, 0xAA, 0xBB, 0x01],
+            [0x52, 0x54, 0x00, 0xAA, 0xBB, 0x02],
+        );
+        let mut client = NetStack::new(dev_c, NetConfig::qemu_slirp());
+        let mut server = NetStack::new(
+            dev_s,
+            NetConfig {
+                ip: Ipv4Addr::QEMU_GATEWAY,
+                mask: Ipv4Addr::new(255, 255, 255, 0),
+                gateway: Ipv4Addr::QEMU_GATEWAY,
+            },
+        );
+        server.tcp_listen(9000);
+        let cli_conn = client
+            .tcp_connect(Ipv4Addr::QEMU_GATEWAY, 9000, 32, || {
+                let _ = server.poll_once();
+            })
+            .expect("tcp connect");
+        for _ in 0..4 {
+            let _ = server.poll_once();
+        }
+        let srv_conn = server.tcp_accept(9000).expect("tcp accept");
+        (client, server, cli_conn, srv_conn, c_to_s, s_to_c)
+    }
+
+    #[test]
+    fn tcp_out_of_order_segments_reassemble_cleanly() {
+        let (mut client, mut server, cli_conn, srv_conn, c_to_s, _s_to_c) = setup_connected_pair();
+
+        // Send 3 separate TCP data segments from client -> server.
+        assert_eq!(client.tcp_send(cli_conn, b"FIRST-SEG|"), Ok(10));
+        assert_eq!(client.tcp_send(cli_conn, b"SECOND-SEG|"), Ok(11));
+        assert_eq!(client.tcp_send(cli_conn, b"THIRD-SEG!"), Ok(10));
+
+        // Reorder wire frames from [seg1, seg2, seg3] into [seg2, seg3, seg1].
+        {
+            let mut q = c_to_s.borrow_mut();
+            assert_eq!(q.len(), 3);
+            let seg1 = q.pop_front().unwrap();
+            let seg2 = q.pop_front().unwrap();
+            let seg3 = q.pop_front().unwrap();
+            q.push_back(seg2);
+            q.push_back(seg3);
+            q.push_back(seg1);
+        }
+
+        // Process seg2 and seg3 first: receiver buffers them out-of-order, nothing readable yet.
+        assert_eq!(server.poll_once(), Ok(true));
+        assert_eq!(server.poll_once(), Ok(true));
+        {
+            let conn = server.tcp_conns[srv_conn].as_ref().expect("srv conn");
+            assert!(conn.rx_buf.is_empty());
+            assert_eq!(conn.ooo_buf.len(), 2);
+            assert_eq!(conn.ooo_bytes, 21);
+        }
+
+        // Process seg1: triggers immediate contiguous drain of seg1 + seg2 + seg3 in exact order!
+        assert_eq!(server.poll_once(), Ok(true));
+        {
+            let conn = server.tcp_conns[srv_conn].as_ref().expect("srv conn");
+            assert!(conn.ooo_buf.is_empty());
+            assert_eq!(conn.ooo_bytes, 0);
+        }
+        let received = server.tcp_recv(srv_conn, 0, || {}).expect("reassembled data");
+        assert_eq!(received, b"FIRST-SEG|SECOND-SEG|THIRD-SEG!");
+    }
+
+    #[test]
+    fn tcp_dropped_data_segment_is_automatically_retransmitted() {
+        let (mut client, mut server, cli_conn, srv_conn, c_to_s, _s_to_c) = setup_connected_pair();
+
+        assert_eq!(client.tcp_send(cli_conn, b"seg-one/"), Ok(8));
+        assert_eq!(client.tcp_send(cli_conn, b"seg-two-dropped/"), Ok(16));
+        assert_eq!(client.tcp_send(cli_conn, b"seg-three!"), Ok(10));
+
+        // Simulate packet loss: drop the 2nd data segment in flight!
+        {
+            let mut q = c_to_s.borrow_mut();
+            assert_eq!(q.len(), 3);
+            let seg1 = q.pop_front().unwrap();
+            let _dropped_seg2 = q.pop_front().unwrap();
+            let seg3 = q.pop_front().unwrap();
+            q.push_back(seg1);
+            q.push_back(seg3);
+        }
+
+        // Pump both stacks: seg1 arrives, seg3 is buffered OOO, client RTO fires and
+        // retransmits seg2, server reassembles all 34 bytes intact, and client drains tx_unacked!
+        let mut received = Vec::new();
+        for _ in 0..48 {
+            let _ = server.poll_once();
+            let _ = client.poll_once();
+            if let Ok(chunk) = server.tcp_recv(srv_conn, 0, || {}) {
+                received.extend_from_slice(&chunk);
+            }
+            if received.len() == 34 {
+                break;
+            }
+        }
+        assert_eq!(received, b"seg-one/seg-two-dropped/seg-three!");
+
+        // Pump ACKs back to client and confirm tx_unacked queue is completely drained.
+        for _ in 0..8 {
+            let _ = server.poll_once();
+            let _ = client.poll_once();
+        }
+        let unacked_len = client.tcp_conns[cli_conn]
+            .as_ref()
+            .expect("conn alive")
+            .tx_unacked
+            .len();
+        assert_eq!(unacked_len, 0);
     }
 }

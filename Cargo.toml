@@ -33,6 +33,7 @@ members = [
     "userspace/lspci",
     "userspace/edit",
     "userspace/httpd",
+    "userspace/sh",
 ]
 default-members = [
     "crates/cairn",

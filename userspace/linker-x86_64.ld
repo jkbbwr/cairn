@@ -20,6 +20,7 @@ SECTIONS
     . = ALIGN(0x1000);
 
     .rodata : ALIGN(0x1000) {
+        KEEP(*(.rodata.cairn.abi))
         *(.rodata .rodata.*)
     } :rodata
 

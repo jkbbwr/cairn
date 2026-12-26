@@ -193,6 +193,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-sh-bin"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-sh",
+ "cairn-std",
+ "cairn-svc",
+]
+
+[[package]]
 name = "cairn-smp-probe"
 version = "0.1.0"
 dependencies = [

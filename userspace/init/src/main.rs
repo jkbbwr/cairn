@@ -70,7 +70,7 @@ static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 // Demand-zero heap & userspace VA map (all disjoint from kernel-placed rings/slab/stack).
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
 const HEAP_SIZE_BYTES: usize = 8 * 1024 * 1024;
-const INITRD_VA: u64 = 0x0000_0000_0C00_0000;
+const INITRD_VA: u64 = 0x0000_0000_4000_0000;
 
 // Disjoint DMA buffer, BAR mapping, and non-identity IOVA windows for 3 concurrent
 // VirtIO-PCI block devices (blk0 = ESP FAT, blk1 = RW ext4, blk2 = RW cairn-store).
@@ -119,6 +119,8 @@ const BROKER_IPC_GROUP: u32 = 13;
 const BROKER_RING_VA: u64 = 0x0000_0000_0E40_0000;
 const NET_SVC_IPC_GROUP: u32 = 14;
 const NET_SVC_RING_VA: u64 = 0x0000_0000_0E50_0000;
+const SH_IPC_GROUP: u32 = 15;
+const SH_RING_VA: u64 = 0x0000_0000_0E60_0000;
 
 // Kernel read-only log ring (`kmsg`) and `htop`-style system telemetry page VAs.
 const KMSG_VA: u64 = 0x0000_0000_0420_0000;
@@ -149,18 +151,27 @@ const CAP_RESTART_PROBE_QUOTA: CapId = CapId(59);
 const CAP_ESCROW_RECV_SLOT: CapId = CapId(60);
 const CAP_BROKER_QUOTA: CapId = CapId(61);
 const CAP_EXEC_TEST_QUOTA: CapId = CapId(62);
-const CAP_NET_SVC_QUOTA: CapId = CapId(63);
 const CAP_EXEC_ENDPOINT: CapId = CapId(63);
 
 // Shell child quota slots (separate L2 range from test suite slots).
 const SHELL_QUOTA_SLOT_START: u32 = 64;
 const SHELL_QUOTA_SLOT_END: u32 = 120;
+const CAP_NET_SVC_QUOTA: CapId = CapId(121);
+const CAP_SH_TEST_QUOTA: CapId = CapId(122);
+const CAP_SH_ENDPOINT: CapId = CapId(123);
 const CAP_SHELL_BROKER_QUOTA: CapId = CapId(124);
 const CAP_SHELL_TTY_QUOTA: CapId = CapId(125);
+const CAP_SHELL_USER_QUOTA: CapId = CapId(126);
 
 const MAX_BOOT_MODULES: u32 = 16;
 const MAX_PCI_DEVICES: u32 = 32;
-const CHILD_DOMAIN_QUOTA_BYTES: u64 = 4 * 1024 * 1024;
+const CHILD_DOMAIN_QUOTA_BYTES: u64 = 16 * 1024 * 1024;
+
+#[inline]
+fn proportional_child_quota(total_frames: u64) -> u64 {
+    let ram_bytes = total_frames.saturating_mul(PAGE_SIZE as u64);
+    (ram_bytes / 16).clamp(16 * 1024 * 1024, 512 * 1024 * 1024)
+}
 const IPC_PAIR_GROUP: u32 = 1;
 
 const PING_SUCCESS_MARKER: u64 = 0xCAFE_BABE_0000_0001;
@@ -396,9 +407,11 @@ fn test_sys_info_and_boot_modules(
         "lspci",
         "edit",
         "httpd",
+        "sh",
         "hello-c",
         "hello-cpp",
         "hello-zig",
+        "python",
     ] {
         let data = archive.find(required);
         cairn_check!(
@@ -2345,6 +2358,7 @@ fn run_proc_program_with_props<IO: ProcIo>(
                 proc_op::STORE_GET | proc_op::FS_READ => {
                     let dst_slot = sqe.args[0] as u32;
                     let dst_max = sqe.args[1] as u32;
+                    let byte_offset = sqe.args[2] as usize;
                     if sqe.slab_slot != expected_slab_slot
                         || sqe.slab_gen != expected_slab_gen
                         || sqe.len == 0
@@ -2369,15 +2383,21 @@ fn run_proc_program_with_props<IO: ProcIo>(
                                 let read_res = if sqe.opcode == proc_op::STORE_GET {
                                     io.store_get(sys, next_ud, &key)
                                 } else {
-                                    io.fs_read(sys, next_ud, &key, dst_max as usize)
+                                    let need = byte_offset.saturating_add(dst_max as usize);
+                                    io.fs_read(sys, next_ud, &key, need)
                                 };
                                 match read_res {
                                     Ok(data) => {
-                                        let copy_len = data.len().min(dst_max as usize);
+                                        let slice = if byte_offset >= data.len() {
+                                            &[][..]
+                                        } else {
+                                            &data[byte_offset..]
+                                        };
+                                        let copy_len = slice.len().min(dst_max as usize);
                                         let ok = if copy_len == 0 {
                                             true
                                         } else {
-                                            slab.write_from(dst_slot, 0, &data[..copy_len])
+                                            slab.write_from(dst_slot, 0, &slice[..copy_len])
                                         };
                                         if ok {
                                             Cqe::slab(
@@ -2409,6 +2429,7 @@ fn run_proc_program_with_props<IO: ProcIo>(
                 proc_op::STORE_PUT | proc_op::FS_WRITE => {
                     let src_slot = sqe.args[0] as u32;
                     let payload_len = sqe.args[1] as u32;
+                    let append = (sqe.args[2] & 1) != 0;
                     if sqe.slab_slot != expected_slab_slot
                         || sqe.slab_gen != expected_slab_gen
                         || sqe.len == 0
@@ -2436,7 +2457,21 @@ fn run_proc_program_with_props<IO: ProcIo>(
                         let res = match (key_opt, payload_opt) {
                             (Some(key), Some(payload)) => {
                                 let write_res = if sqe.opcode == proc_op::STORE_PUT {
-                                    io.store_put(sys, next_ud, &key, &payload)
+                                    if append {
+                                        let mut cur = io
+                                            .store_get(sys, next_ud, &key)
+                                            .unwrap_or_default();
+                                        cur.extend_from_slice(&payload);
+                                        io.store_put(sys, next_ud, &key, &cur)
+                                    } else {
+                                        io.store_put(sys, next_ud, &key, &payload)
+                                    }
+                                } else if append {
+                                    let mut cur = io
+                                        .fs_read(sys, next_ud, &key, 4 * 1024 * 1024)
+                                        .unwrap_or_default();
+                                    cur.extend_from_slice(&payload);
+                                    io.fs_write(sys, next_ud, &key, &cur)
                                 } else {
                                     io.fs_write(sys, next_ud, &key, &payload)
                                 };
@@ -4521,6 +4556,196 @@ fn test_multilang_c11_cpp20_zig_and_net_svc_elf_execution(
     svc_res
 }
 
+fn test_micropython_layer1_and_user_sh_sak_isolation(
+    ctx: &mut TestCtx<'_>,
+    archive: TarArchive<'_>,
+) -> Result<(), &'static str> {
+    let console_slab = ctx.slab();
+
+    // 1. Run real compiled MicroPython (`python`) proving Layer-1 C11/POSIX compatibility,
+    // bytecode compiler, bigints (MPZ), hardware FPU double (`math`), `json`, `sys`, and native NLR exceptions.
+    let py_elf = archive
+        .find("python")
+        .ok_or("missing python (MicroPython) ELF in initrd.tar")?;
+    cairn_check_eq!(
+        cairn_std::elf::cairn_abi_layer(py_elf),
+        cairn_std::elf::CairnAbiLayer::CompatL1,
+        "python binary missing .rodata.cairn.abi compat-l1 marker"
+    );
+
+    let py_cases: [(&[&str], i64, &str); 3] = [
+        (&["-c", "print(sum(x*x for x in range(10)))"], 0, "285"),
+        (
+            &[
+                "-c",
+                "import sys, math, json; print(json.dumps({'p': sys.platform, 'pi': round(math.pi, 4), 'big': 2**64}))",
+            ],
+            0,
+            "18446744073709551616",
+        ),
+        (&["-c", "1/0"], 1, "ZeroDivisionError"),
+    ];
+
+    for (args, expected_rc, expected_sub) in py_cases {
+        let mut captured = Vec::new();
+        let res = {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            let mut io = CaptureProcIo {
+                capture_stdout: Some(&mut captured),
+                console_slab,
+                store: None,
+                ext4: None,
+                fat: None,
+            };
+            run_proc_program(
+                sys,
+                next_ud,
+                py_elf,
+                args,
+                &[],
+                CAP_EXEC_TEST_QUOTA,
+                TrustTier::User,
+                false,
+                &mut io,
+            )
+            .map_err(|_| "failed executing python (MicroPython) ELF")?
+        };
+        cairn_check!(
+            !res.faulted && !res.timed_out,
+            "python (MicroPython) faulted or timed out"
+        );
+        cairn_check_eq!(res.exit_code, expected_rc, "python unexpected exit code");
+        let text = core::str::from_utf8(&captured).map_err(|_| "python stdout not UTF-8")?;
+        cairn_check!(
+            text.contains(expected_sub),
+            "python stdout missing expected output"
+        );
+    }
+
+    // 2. Spawn standalone `TrustTier::User` `sh` over `SH_IPC_GROUP` (`cairn.sh.v1`),
+    // handle its initial `SYS_INFO` + `CONSOLE_WRITE` (Cairn OS welcome banner), and verify clean teardown.
+    let (mut peer_cons, mut slab, db_cap) = {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        attach_consumer_ring(sys, next_ud, SH_IPC_GROUP, SH_RING_VA, CAP_SH_ENDPOINT)
+            .map_err(|_| "OP_RING_CREATE(sh consumer) failed")?
+    };
+
+    let sq = match ctx.quota_split(CapId::SELF_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, CAP_SH_TEST_QUOTA) {
+        Ok(cap) => cap,
+        Err(_) => {
+            let _ = ctx.cap_revoke(CAP_SH_ENDPOINT, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, SH_RING_VA);
+            return Err("splitting sh child quota failed");
+        }
+    };
+    cairn_check_eq!(sq, CAP_SH_TEST_QUOTA, "unexpected sh quota slot");
+
+    let sh_cap = match spawn_elf_from_initrd(
+        ctx,
+        archive,
+        "sh",
+        CAP_SH_TEST_QUOTA,
+        TrustTier::User,
+        SH_IPC_GROUP,
+        spawn_role::IPC_PRODUCER,
+    ) {
+        Ok(cap) => cap,
+        Err(e) => {
+            let _ = ctx.cap_revoke(CAP_SH_TEST_QUOTA, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(CAP_SH_ENDPOINT, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, SH_RING_VA);
+            return Err(e);
+        }
+    };
+
+    let sh_res: Result<(), &'static str> = (|| {
+        let mut saw_sys_info = false;
+        let mut saw_banner = false;
+        for _ in 0..40_000 {
+            let mut handled = false;
+            while let Some(sqe) = peer_cons.pop_sqe() {
+                handled = true;
+                let reply = match sqe.opcode {
+                    cairn_svc::sh_rpc::sh_op::SYS_INFO => {
+                        saw_sys_info = true;
+                        let info = cairn_svc::sh_rpc::ShSysInfo {
+                            online_cpus: 4,
+                            iommu_kind: iommu_kind::ARM_SMMUV3,
+                            total_frames: 65_536,
+                            free_frames: 32_768,
+                            sqpoll_serviced: 100,
+                        };
+                        let bytes = info.to_bytes();
+                        let _ = slab.write_from(cairn_svc::sh_rpc::SH_RESP_SLOT_IDX, 0, &bytes);
+                        Cqe::slab(
+                            sqe.user_data,
+                            bytes.len() as i64,
+                            0,
+                            slab.slab_slot(),
+                            slab.slab_gen(),
+                            cairn_svc::sh_rpc::SH_RESP_SLOT_IDX,
+                            0,
+                        )
+                    }
+                    cairn_svc::sh_rpc::sh_op::CONSOLE_WRITE => {
+                        if let Some(s) = slab
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .and_then(|b| core::str::from_utf8(b).ok())
+                            && s.contains("CAIRN OS")
+                        {
+                            saw_banner = true;
+                        }
+                        Cqe::slab(
+                            sqe.user_data,
+                            sqe.len as i64,
+                            0,
+                            sqe.slab_slot,
+                            sqe.slab_gen,
+                            sqe.slot_idx,
+                            0,
+                        )
+                    }
+                    _ => Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0),
+                };
+                push_proc_cqe(&mut peer_cons, ctx.sys(), reply);
+            }
+            if handled {
+                peer_cons.commit_sq();
+                peer_cons.flush_cq();
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                let ud = bump_ud(next_ud);
+                let _ = sys.submit_sync(Sqe {
+                    opcode: opcode::OP_DOORBELL_RING,
+                    cap_or_grant: db_cap.raw(),
+                    user_data: ud,
+                    ..Sqe::default()
+                });
+            }
+            if saw_sys_info && saw_banner {
+                break;
+            }
+            let _ = ctx.sys().yield_now();
+        }
+        cairn_check!(saw_sys_info, "User sh never issued sh_op::SYS_INFO");
+        cairn_check!(saw_banner, "User sh never printed CAIRN OS welcome banner");
+        Ok(())
+    })();
+
+    let _ = ctx.cap_revoke(sh_cap, sqe_flags::FORCE_CASCADE);
+    let _ = ctx.cap_revoke(CAP_SH_TEST_QUOTA, sqe_flags::FORCE_CASCADE);
+    let _ = ctx.cap_revoke(CAP_SH_ENDPOINT, sqe_flags::FORCE_CASCADE);
+    let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+    {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        unmap_peer_ring(sys, next_ud, SH_RING_VA);
+    }
+    sh_res
+}
+
 fn run_all_tests(suite: &mut TestSuite, archive: TarArchive<'_>) {
     let mut env = DiscoveredEnv::default();
 
@@ -4604,6 +4829,9 @@ fn run_all_tests(suite: &mut TestSuite, archive: TarArchive<'_>) {
     });
     suite.run("multilang_c11_cpp20_zig_and_net_svc_elf_execution", |ctx| {
         test_multilang_c11_cpp20_zig_and_net_svc_elf_execution(ctx, archive)
+    });
+    suite.run("micropython_layer1_and_user_sh_sak_isolation", |ctx| {
+        test_micropython_layer1_and_user_sh_sak_isolation(ctx, archive)
     });
 }
 
@@ -5864,6 +6092,737 @@ impl InitShellHost {
 
         Ok(Some(res.exit_code))
     }
+
+    /// Execute a program strictly at `TrustTier::User` on behalf of the least-privilege `sh` domain.
+    /// Rejects `System`-only inspection tools (`dmesg`, `lspci`, `top`) with `ERR_PERM`.
+    fn exec_user_only_program(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        raw_props: &[(&str, &str)],
+        capture_stdout: Option<&mut String>,
+    ) -> Result<Option<i64>, i64> {
+        let stem = name.strip_suffix(".elf").unwrap_or(name);
+        if matches!(stem, "dmesg" | "lspci" | "top") {
+            return Err(errno::ERR_PERM);
+        }
+        self.exec_program_inner(name, args, raw_props, capture_stdout)
+    }
+
+    /// Read available console bytes upstream of `User sh`, intercepting `SAK_BYTE` (`Ctrl+]` / `0x1D`)
+    /// so `sh` can never observe, forge, or suppress the Secure Attention Key.
+    fn read_console_filtered(&mut self, max_bytes: usize, out: &mut [u8]) -> (usize, bool) {
+        let limit = max_bytes.min(out.len());
+        let mut copied = 0usize;
+        let mut saw_sak = false;
+        while copied < limit {
+            let Some(b) = self.read_byte() else {
+                break;
+            };
+            if b == cairn_sh::SAK_BYTE {
+                saw_sak = true;
+                break;
+            }
+            out[copied] = b;
+            copied += 1;
+        }
+        (copied, saw_sak)
+    }
+
+    /// Handle one `cairn.sh.v1` User-tier RPC SQE from the isolated `sh` domain.
+    /// Returns `(reply_cqe, sak_triggered)`.
+    fn handle_sh_rpc_sqe(&mut self, sqe: Sqe, mut slab: SlabView) -> (Cqe, bool) {
+        use cairn_svc::sh_rpc::{
+            SH_EXEC_FLAG_CAPTURE_STDOUT, SH_HTTP_FLAG_TLS, SH_REQ_SLOT_IDX, SH_RESP_SLOT_IDX,
+            ShNetInfo, ShSysInfo, WireReader, WireWriter, encode_exec_response, encode_fs_entry,
+            encode_initrd_entry, encode_snap_entry, encode_store_obj_record, sh_op,
+        };
+
+        let slot_size = slab.slot_size() as usize;
+        let req_bytes: Vec<u8> = if sqe.len > 0
+            && sqe.slab_slot == slab.slab_slot()
+            && sqe.slab_gen == slab.slab_gen()
+            && let Some(slice) = slab.slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+        {
+            slice.to_vec()
+        } else {
+            Vec::new()
+        };
+
+        let mut reply_slab = |bytes: &[u8]| -> Cqe {
+            let n = bytes.len().min(slot_size);
+            if n == 0 || slab.write_from(SH_RESP_SLOT_IDX, 0, &bytes[..n]) {
+                Cqe::slab(
+                    sqe.user_data,
+                    n as i64,
+                    0,
+                    slab.slab_slot(),
+                    slab.slab_gen(),
+                    SH_RESP_SLOT_IDX,
+                    0,
+                )
+            } else {
+                Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+            }
+        };
+
+        match sqe.opcode {
+            sh_op::CONSOLE_WRITE => {
+                if let Ok(s) = core::str::from_utf8(&req_bytes) {
+                    self.write_str(s);
+                }
+                (
+                    Cqe::slab(
+                        sqe.user_data,
+                        req_bytes.len() as i64,
+                        0,
+                        slab.slab_slot(),
+                        slab.slab_gen(),
+                        SH_REQ_SLOT_IDX,
+                        0,
+                    ),
+                    false,
+                )
+            }
+            sh_op::CONSOLE_READ => {
+                let want = (sqe.len as usize).min(slot_size);
+                let mut buf = vec![0u8; want];
+                let (n, sak) = self.read_console_filtered(want, &mut buf);
+                (reply_slab(&buf[..n]), sak)
+            }
+            sh_op::CONSOLE_WAIT => {
+                let timeout_ms = sqe.args[0].min(100);
+                let want = (sqe.len as usize).min(slot_size);
+                let mut buf = vec![0u8; want];
+                let (mut n, mut sak) = self.read_console_filtered(want, &mut buf);
+                if n == 0 && !sak && timeout_ms > 0 {
+                    self.wait_for_input_or_timeout(timeout_ms);
+                    let (n2, sak2) = self.read_console_filtered(want, &mut buf);
+                    n = n2;
+                    sak = sak2;
+                }
+                (reply_slab(&buf[..n]), sak)
+            }
+            sh_op::MONOTONIC_NS => (
+                Cqe {
+                    user_data: sqe.user_data,
+                    result: errno::OK,
+                    flags: 0,
+                    aux32: 0,
+                    aux64: self.monotonic_ns(),
+                },
+                false,
+            ),
+            sh_op::SYS_INFO => {
+                let info = self.sys_info();
+                let wire = ShSysInfo {
+                    online_cpus: info.online_cpus,
+                    iommu_kind: info.iommu_kind,
+                    total_frames: info.total_frames,
+                    free_frames: info.free_frames,
+                    sqpoll_serviced: info.sqpoll_serviced,
+                };
+                (reply_slab(&wire.to_bytes()), false)
+            }
+            sh_op::WALL_CLOCK => match self.wall_clock_unix_secs() {
+                Some(secs) => (
+                    Cqe {
+                        user_data: sqe.user_data,
+                        result: 1,
+                        flags: 0,
+                        aux32: 0,
+                        aux64: secs,
+                    },
+                    false,
+                ),
+                None => (Cqe::simple(sqe.user_data, 0, 0), false),
+            },
+            sh_op::RANDOM_BYTES => {
+                let want = (sqe.len as usize).min(slot_size);
+                let mut buf = vec![0u8; want];
+                match self.random_bytes(&mut buf) {
+                    Ok(n) => (reply_slab(&buf[..n]), false),
+                    Err(e) => (Cqe::simple(sqe.user_data, e, 0), false),
+                }
+            }
+            sh_op::LIST_INITRD => {
+                let list = self.list_initrd();
+                let mut out = vec![0u8; slot_size];
+                let mut w = WireWriter::new(&mut out);
+                let _ = w.write_u16(0);
+                let mut count = 0u16;
+                for (name, size) in list {
+                    if !encode_initrd_entry(&mut w, &name, size as u32) {
+                        break;
+                    }
+                    count = count.saturating_add(1);
+                }
+                let _ = w.patch_u16(0, count);
+                let len = w.finish();
+                (reply_slab(&out[..len]), false)
+            }
+            sh_op::FS_LS => {
+                let mut r = WireReader::new(&req_bytes);
+                let cqe = match r.read_str16() {
+                    Some(path) => match self.fs_ls(path) {
+                        Ok(entries) => {
+                            let max_resp = (sqe.args[0] as usize).clamp(4, slot_size);
+                            let mut out = vec![0u8; max_resp];
+                            let mut w = WireWriter::new(&mut out);
+                            let _ = w.write_u16(0);
+                            let mut count = 0u16;
+                            for e in entries {
+                                if !encode_fs_entry(&mut w, &e.name, e.size, e.is_dir) {
+                                    break;
+                                }
+                                count = count.saturating_add(1);
+                            }
+                            let _ = w.patch_u16(0, count);
+                            let len = w.finish();
+                            reply_slab(&out[..len])
+                        }
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    },
+                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::FS_CAT => {
+                let mut r = WireReader::new(&req_bytes);
+                let max_resp = (sqe.args[0] as usize).min(slot_size);
+                let cqe = match r.read_str16() {
+                    Some(path) => match self.fs_cat(path, max_resp) {
+                        Ok(data) => reply_slab(&data[..data.len().min(max_resp)]),
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    },
+                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::EXT4_MKDIR => {
+                let mut r = WireReader::new(&req_bytes);
+                let res = match r.read_str16() {
+                    Some(p) => self.ext4_mkdir(p).err().unwrap_or(errno::OK),
+                    None => errno::ERR_INVAL,
+                };
+                (Cqe::simple(sqe.user_data, res, 0), false)
+            }
+            sh_op::EXT4_WRITE => {
+                let mut r = WireReader::new(&req_bytes);
+                let res = match (r.read_str16(), r.read_bytes16()) {
+                    (Some(p), Some(d)) => self.ext4_write(p, d).err().unwrap_or(errno::OK),
+                    _ => errno::ERR_INVAL,
+                };
+                (Cqe::simple(sqe.user_data, res, 0), false)
+            }
+            sh_op::EXT4_RM => {
+                let mut r = WireReader::new(&req_bytes);
+                let res = match r.read_str16() {
+                    Some(p) => self.ext4_rm(p).err().unwrap_or(errno::OK),
+                    None => errno::ERR_INVAL,
+                };
+                (Cqe::simple(sqe.user_data, res, 0), false)
+            }
+            sh_op::STORE_QUERY => {
+                let mut r = WireReader::new(&req_bytes);
+                let cqe = match r.read_u16() {
+                    Some(fc) => {
+                        let mut filters: Vec<(&str, &str)> = Vec::new();
+                        let mut ok = true;
+                        for _ in 0..fc {
+                            if let (Some(k), Some(v)) = (r.read_str16(), r.read_str16()) {
+                                filters.push((k, v));
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                        } else {
+                            match self.store_query(&filters) {
+                                Ok(objs) => {
+                                    let max_resp = (sqe.args[0] as usize).clamp(4, slot_size);
+                                    let mut out = vec![0u8; max_resp];
+                                    let mut w = WireWriter::new(&mut out);
+                                    let _ = w.write_u16(0);
+                                    let mut count = 0u16;
+                                    for o in &objs {
+                                        let tag_refs: Vec<(&str, &str)> = o
+                                            .tags
+                                            .iter()
+                                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                                            .collect();
+                                        if !encode_store_obj_record(
+                                            &mut w,
+                                            o.id,
+                                            &o.name,
+                                            o.size as u64,
+                                            o.generation,
+                                            o.sealed,
+                                            &tag_refs,
+                                        ) {
+                                            break;
+                                        }
+                                        count = count.saturating_add(1);
+                                    }
+                                    let _ = w.patch_u16(0, count);
+                                    let len = w.finish();
+                                    reply_slab(&out[..len])
+                                }
+                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                            }
+                        }
+                    }
+                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::STORE_PUT => {
+                let mut r = WireReader::new(&req_bytes);
+                let cqe = match (r.read_str16(), r.read_u16()) {
+                    (Some(name), Some(tc)) => {
+                        let mut tags: Vec<(&str, &str)> = Vec::new();
+                        let mut ok = true;
+                        for _ in 0..tc {
+                            if let (Some(k), Some(v)) = (r.read_str16(), r.read_str16()) {
+                                tags.push((k, v));
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        match (ok, r.read_bytes16()) {
+                            (true, Some(data)) => match self.store_put(name, &tags, data) {
+                                Ok(id) => Cqe::simple(sqe.user_data, id as i64, 0),
+                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                            },
+                            _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        }
+                    }
+                    _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::STORE_APPEND => {
+                let mut r = WireReader::new(&req_bytes);
+                let res = match (r.read_str16(), r.read_bytes16()) {
+                    (Some(n), Some(d)) => self.store_append(n, d).err().unwrap_or(errno::OK),
+                    _ => errno::ERR_INVAL,
+                };
+                (Cqe::simple(sqe.user_data, res, 0), false)
+            }
+            sh_op::STORE_GET => {
+                let mut r = WireReader::new(&req_bytes);
+                let max_resp = (sqe.args[0] as usize).min(slot_size);
+                let cqe = match r.read_str16() {
+                    Some(name) => match self.store_get(name) {
+                        Ok(data) => reply_slab(&data[..data.len().min(max_resp)]),
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    },
+                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::STORE_TAG_EDIT => {
+                let mut r = WireReader::new(&req_bytes);
+                let cqe = match (r.read_str16(), r.read_u16()) {
+                    (Some(name), Some(ac)) => {
+                        let mut add = Vec::new();
+                        let mut ok = true;
+                        for _ in 0..ac {
+                            if let (Some(k), Some(v)) = (r.read_str16(), r.read_str16()) {
+                                add.push((k, v));
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        let mut rem = Vec::new();
+                        if ok {
+                            if let Some(rc) = r.read_u16() {
+                                for _ in 0..rc {
+                                    if let (Some(k), Some(v)) = (r.read_str16(), r.read_str16()) {
+                                        rem.push((k, v));
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        if !ok {
+                            Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                        } else {
+                            match self.store_tag_edit(name, &add, &rem) {
+                                Ok(updated) => {
+                                    let max_resp = (sqe.args[0] as usize).clamp(4, slot_size);
+                                    let mut out = vec![0u8; max_resp];
+                                    let mut w = WireWriter::new(&mut out);
+                                    let refs: Vec<(&str, &str)> = updated
+                                        .iter()
+                                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                                        .collect();
+                                    let _ = w.write_kv_list(&refs);
+                                    let len = w.finish();
+                                    reply_slab(&out[..len])
+                                }
+                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                            }
+                        }
+                    }
+                    _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::STORE_SEAL => {
+                let mut r = WireReader::new(&req_bytes);
+                let res = match r.read_str16() {
+                    Some(n) => self.store_seal(n).err().unwrap_or(errno::OK),
+                    None => errno::ERR_INVAL,
+                };
+                (Cqe::simple(sqe.user_data, res, 0), false)
+            }
+            sh_op::STORE_DELETE => {
+                let mut r = WireReader::new(&req_bytes);
+                let res = match r.read_str16() {
+                    Some(n) => self.store_delete(n).err().unwrap_or(errno::OK),
+                    None => errno::ERR_INVAL,
+                };
+                (Cqe::simple(sqe.user_data, res, 0), false)
+            }
+            sh_op::STORE_SNAP_CREATE => {
+                let mut r = WireReader::new(&req_bytes);
+                let cqe = match r.read_str16() {
+                    Some(n) => match self.store_snap_create(n) {
+                        Ok(txg) => Cqe::simple(sqe.user_data, txg as i64, 0),
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    },
+                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::STORE_SNAP_LIST => {
+                let cqe = match self.store_snap_list() {
+                    Ok(snaps) => {
+                        let max_resp = (sqe.len as usize).clamp(4, slot_size);
+                        let mut out = vec![0u8; max_resp];
+                        let mut w = WireWriter::new(&mut out);
+                        let _ = w.write_u16(0);
+                        let mut count = 0u16;
+                        for s in snaps {
+                            if !encode_snap_entry(&mut w, &s.name, s.txg, s.object_count as u32) {
+                                break;
+                            }
+                            count = count.saturating_add(1);
+                        }
+                        let _ = w.patch_u16(0, count);
+                        let len = w.finish();
+                        reply_slab(&out[..len])
+                    }
+                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::STORE_ROLLBACK => {
+                let mut r = WireReader::new(&req_bytes);
+                let res = match r.read_str16() {
+                    Some(n) => self.store_rollback(n).err().unwrap_or(errno::OK),
+                    None => errno::ERR_INVAL,
+                };
+                (Cqe::simple(sqe.user_data, res, 0), false)
+            }
+            sh_op::NET_INFO => {
+                let cqe = match self.net_info() {
+                    Ok(ni) => {
+                        let wire = ShNetInfo {
+                            mac: ni.mac,
+                            _pad: [0; 2],
+                            ip: ni.ip,
+                            mask: ni.mask,
+                            gateway: ni.gateway,
+                            iommu_kind: ni.iommu_kind,
+                        };
+                        reply_slab(&wire.to_bytes())
+                    }
+                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::NET_DNS_RESOLVE => {
+                let mut r = WireReader::new(&req_bytes);
+                let cqe = match r.read_str16() {
+                    Some(host) => match self.net_dns_resolve(host) {
+                        Ok(ip) => Cqe {
+                            user_data: sqe.user_data,
+                            result: errno::OK,
+                            flags: 0,
+                            aux32: u32::from_be_bytes(ip),
+                            aux64: 0,
+                        },
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    },
+                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::NET_PING => {
+                let ip = (sqe.args[0] as u32).to_be_bytes();
+                let seq = sqe.args[1] as u16;
+                let cqe = match self.net_ping(ip, seq) {
+                    Ok(rtt_us) => Cqe::simple(sqe.user_data, rtt_us as i64, 0),
+                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::NET_HTTP_GET => {
+                let mut r = WireReader::new(&req_bytes);
+                let ip = (sqe.args[0] as u32).to_be_bytes();
+                let port = sqe.args[1] as u16;
+                let use_tls = (sqe.args[2] & SH_HTTP_FLAG_TLS) != 0;
+                let max_resp = (sqe.args[3] as usize).min(slot_size);
+                let cqe = match (r.read_str16(), r.read_str16()) {
+                    (Some(host_hdr), Some(path)) => {
+                        let res = if use_tls {
+                            self.net_https_get(ip, port, host_hdr, path)
+                        } else {
+                            self.net_http_get(ip, port, host_hdr, path)
+                        };
+                        match res {
+                            Ok(bytes) => reply_slab(&bytes[..bytes.len().min(max_resp)]),
+                            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                        }
+                    }
+                    _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::EXEC_USER_PROGRAM => {
+                let mut r = WireReader::new(&req_bytes);
+                let capture = (sqe.args[0] & SH_EXEC_FLAG_CAPTURE_STDOUT) != 0;
+                let max_resp = (sqe.args[1] as usize).clamp(16, slot_size);
+                let cqe = match (r.read_str16(), r.read_u16()) {
+                    (Some(name), Some(argc)) => {
+                        let mut arg_strs: Vec<&str> = Vec::new();
+                        let mut ok = true;
+                        for _ in 0..argc {
+                            if let Some(a) = r.read_str16() {
+                                arg_strs.push(a);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        let mut env_pairs: Vec<(&str, &str)> = Vec::new();
+                        if ok {
+                            if let Some(ec) = r.read_u16() {
+                                for _ in 0..ec {
+                                    if let (Some(k), Some(v)) = (r.read_str16(), r.read_str16()) {
+                                        env_pairs.push((k, v));
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        if !ok {
+                            Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                        } else {
+                            let mut cap_buf = String::new();
+                            let exec_res = if capture {
+                                self.exec_user_only_program(
+                                    name,
+                                    &arg_strs,
+                                    &env_pairs,
+                                    Some(&mut cap_buf),
+                                )
+                            } else {
+                                self.exec_user_only_program(name, &arg_strs, &env_pairs, None)
+                            };
+                            match exec_res {
+                                Ok(opt_code) => {
+                                    let (found, code) = match opt_code {
+                                        Some(c) => (true, c),
+                                        None => (false, 0),
+                                    };
+                                    let mut out = vec![0u8; max_resp];
+                                    let max_cap = max_resp.saturating_sub(16);
+                                    let cap_slice = &cap_buf.as_bytes()[..cap_buf.len().min(max_cap)];
+                                    match encode_exec_response(&mut out, found, code, cap_slice) {
+                                        Some(len) => reply_slab(&out[..len]),
+                                        None => Cqe::simple(sqe.user_data, errno::ERR_OVERFLOW, 0),
+                                    }
+                                }
+                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                            }
+                        }
+                    }
+                    _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            _ => (Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0), false),
+        }
+    }
+
+    /// Run Cairn's least-privilege standalone `TrustTier::User` shell (`sh`) supervised by `init`,
+    /// intercepting `Ctrl+]` (`0x1D`, Secure Attention Key) upstream to toggle cleanly into
+    /// `cairn_sh::run_admin_session` (Trusted Admin Console) and back.
+    fn run_user_shell_with_sak(&mut self) -> ! {
+        let Some(sh_elf) = self.archive.find("sh") else {
+            cairn_sh::run_shell(self);
+        };
+        let sh_quota_bytes = proportional_child_quota(self.sys_info().total_frames);
+
+        loop {
+            let attach_res = {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                attach_consumer_ring(sys, &mut self.next_ud, SH_IPC_GROUP, SH_RING_VA, CAP_SH_ENDPOINT)
+            };
+            let Ok((mut peer_cons, slab, db_cap)) = attach_res else {
+                cairn_sh::run_shell(self);
+            };
+
+            let ud_qs = self.alloc_ud();
+            if self
+                .submit(sqe_quota_split(
+                    CapId::SELF_QUOTA,
+                    sh_quota_bytes,
+                    CAP_SHELL_USER_QUOTA,
+                    ud_qs,
+                ))
+                .is_err()
+            {
+                let ud_e = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(CAP_SH_ENDPOINT, sqe_flags::FORCE_CASCADE, ud_e));
+                let ud_d = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_d));
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                unmap_peer_ring(sys, &mut self.next_ud, SH_RING_VA);
+                cairn_sh::run_shell(self);
+            }
+
+            let cfg = SpawnConfig {
+                quota_cap: CAP_SHELL_USER_QUOTA,
+                trust_tier: TrustTier::User,
+                ipc_group: SH_IPC_GROUP,
+                role: spawn_role::IPC_PRODUCER,
+                loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
+            };
+            let spawn_res = {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                spawn_elf_from_bytes(sys, sh_elf, cfg, &mut self.next_ud)
+            };
+            let Ok((sh_cap, sh_dom_id)) = spawn_res else {
+                let ud_q = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(CAP_SHELL_USER_QUOTA, sqe_flags::FORCE_CASCADE, ud_q));
+                let ud_e = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(CAP_SH_ENDPOINT, sqe_flags::FORCE_CASCADE, ud_e));
+                let ud_d = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_d));
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                unmap_peer_ring(sys, &mut self.next_ud, SH_RING_VA);
+                cairn_sh::run_shell(self);
+            };
+
+            self.tracked.push(TrackedDomain {
+                alias: String::from("sh"),
+                cap_id: sh_cap,
+                domain_id: sh_dom_id,
+                trust_tier: TrustTier::User,
+                quota_cap: Some(CAP_SHELL_USER_QUOTA),
+                launch_env: Vec::new(),
+            });
+
+            let mut idle_polls = 0u32;
+            loop {
+                peer_cons.clear_notify_on_empty();
+                let mut handled = false;
+                let mut sak_requested = false;
+
+                while let Some(sqe) = peer_cons.pop_sqe() {
+                    handled = true;
+                    idle_polls = 0;
+                    let (reply, sak) = self.handle_sh_rpc_sqe(sqe, slab);
+                    if sak {
+                        sak_requested = true;
+                    }
+                    let sys = self.sys.as_mut().expect("SystemRing missing");
+                    push_proc_cqe(&mut peer_cons, sys, reply);
+                }
+
+                if handled {
+                    peer_cons.commit_sq();
+                    peer_cons.flush_cq();
+                    let ud = self.alloc_ud();
+                    let _ = self.submit(Sqe {
+                        opcode: opcode::OP_DOORBELL_RING,
+                        cap_or_grant: db_cap.raw(),
+                        user_data: ud,
+                        ..Sqe::default()
+                    });
+                }
+
+                if sak_requested {
+                    cairn_sh::run_admin_session(self);
+                    self.write_str("\x1b[32m[SAK] Returned to least-privilege User sh (press Ctrl+] anytime for Admin).\x1b[0m\r\n");
+                    continue;
+                }
+
+                // Periodically verify `sh` is still alive; respawn cleanly on fault/exit.
+                idle_polls = idle_polls.wrapping_add(1);
+                if idle_polls % 64 == 0 {
+                    let ud_ins = self.alloc_ud();
+                    match self.submit(sqe_inspect_domain(sh_cap, ud_ins)) {
+                        Ok(cqe)
+                            if cqe.result == domain_state::FAULTED
+                                || cqe.result == domain_state::EXITED =>
+                        {
+                            self.write_str(&format!(
+                                "\r\n\x1b[33m[init] User sh (dom={sh_dom_id}) terminated (state={}); restarting...\x1b[0m\r\n",
+                                domain_state_name(cqe.result)
+                            ));
+                            break;
+                        }
+                        Err(_) => break,
+                        _ => {}
+                    }
+                }
+
+                if !handled {
+                    if idle_polls < 32 {
+                        let _ = ring_enter(enter_flags::YIELD, 0, 0);
+                    } else {
+                        let active_bitmap = unsafe { self.boot.active_bitmap() };
+                        let _ = active_bitmap.drain_range(1, |_| {});
+                        if let Some(sys) = self.sys.as_mut() {
+                            let _ = sys.drain_cq(|_| {});
+                        }
+                        let now = self.monotonic_ns();
+                        let deadline = now.saturating_add(10_000_000); // 10 ms tickless park
+                        let _ = ring_enter(enter_flags::WAIT, 1, deadline);
+                    }
+                }
+            }
+
+            self.tracked.retain(|d| d.cap_id != sh_cap);
+            let ud_c = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(sh_cap, sqe_flags::FORCE_CASCADE, ud_c));
+            let ud_q = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(CAP_SHELL_USER_QUOTA, sqe_flags::FORCE_CASCADE, ud_q));
+            let ud_e = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(CAP_SH_ENDPOINT, sqe_flags::FORCE_CASCADE, ud_e));
+            let ud_d = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_d));
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut self.next_ud, SH_RING_VA);
+        }
+    }
 }
 
 fn arch_name() -> &'static str {
@@ -6210,6 +7169,13 @@ impl ShellHost for InitShellHost {
             }
         }
         out
+    }
+
+    fn program_abi_layer(&mut self, name: &str) -> &'static str {
+        self.archive
+            .find(name)
+            .map(|b| cairn_std::elf::cairn_abi_layer(b).as_str())
+            .unwrap_or("native")
     }
 
     fn spawn_from_initrd(
@@ -7036,7 +8002,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     if boot_mode == 1 {
         let mut host = InitShellHost::new(boot, sys, slab, next_ud, archive);
         host.autostart_boot_tree_services();
-        cairn_sh::run_shell(&mut host)
+        host.run_user_shell_with_sak()
     } else {
         let mut suite = TestSuite::with_next_ud(boot, sys, slab, next_ud);
         run_all_tests(&mut suite, archive);

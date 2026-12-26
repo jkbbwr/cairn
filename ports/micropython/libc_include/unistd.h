@@ -1,0 +1,16 @@
+#ifndef CAIRN_LIBC_UNISTD_H
+#define CAIRN_LIBC_UNISTD_H
+
+#include <sys/types.h>
+
+#define STDIN_FILENO  0
+#define STDOUT_FILENO 1
+#define STDERR_FILENO 2
+
+#ifndef SEEK_SET
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+#endif
+
+#endif /* CAIRN_LIBC_UNISTD_H */

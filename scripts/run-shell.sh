@@ -52,11 +52,12 @@ esac
 echo "[cairn-sh] Building kernel + userspace for arch=$ARCH ($TARGET)..."
 if [[ -n "$K_RUSTFLAGS" ]]; then
     RUSTFLAGS="$K_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel --target "$TARGET"
-    RUSTFLAGS="$U_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd --target "$TARGET"
+    RUSTFLAGS="$U_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin --target "$TARGET"
 else
-    cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd --target "$TARGET"
+    cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin --target "$TARGET"
 fi
 "$ROOT_DIR/scripts/build-sdk-examples.sh" "$ARCH"
+"$ROOT_DIR/scripts/build-micropython.sh" "$ARCH"
 
 BIN_DIR="$ROOT_DIR/target/$TARGET/debug"
 INITRD_STAGE="$ROOT_DIR/build/initrd-stage-$ARCH"
@@ -68,12 +69,12 @@ STORE_IMG="$ROOT_DIR/build/store-$ARCH.img"
 rm -rf "$INITRD_STAGE" "$INITRD_TAR" "$ESP_DIR"
 mkdir -p "$INITRD_STAGE" "$ESP_DIR/EFI/BOOT" "$ESP_DIR/boot/limine"
 
-# Create persistent 4 MiB raw disks only if absent so /ext4 & cairn-store survive reboots.
+# Create persistent 64 MiB sparse disks only if absent so /ext4 & cairn-store survive reboots.
 if [[ ! -f "$EXT4_IMG" ]]; then
-    dd if=/dev/zero of="$EXT4_IMG" bs=1048576 count=4 status=none
+    dd if=/dev/zero of="$EXT4_IMG" bs=1048576 count=0 seek=64 status=none
 fi
 if [[ ! -f "$STORE_IMG" ]]; then
-    dd if=/dev/zero of="$STORE_IMG" bs=1048576 count=4 status=none
+    dd if=/dev/zero of="$STORE_IMG" bs=1048576 count=0 seek=64 status=none
 fi
 
 cp "$ROOT_DIR/userspace/boot.tree" "$INITRD_STAGE/boot.tree"
@@ -91,9 +92,11 @@ cp "$BIN_DIR/top" "$INITRD_STAGE/top"
 cp "$BIN_DIR/lspci" "$INITRD_STAGE/lspci"
 cp "$BIN_DIR/edit" "$INITRD_STAGE/edit"
 cp "$BIN_DIR/httpd" "$INITRD_STAGE/httpd"
+cp "$BIN_DIR/sh" "$INITRD_STAGE/sh"
 cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-c.elf" "$INITRD_STAGE/hello-c"
 cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-cpp.elf" "$INITRD_STAGE/hello-cpp"
 cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-zig.elf" "$INITRD_STAGE/hello-zig"
+cp "$ROOT_DIR/build/sdk-bins-$ARCH/python.elf" "$INITRD_STAGE/python"
 COPYFILE_DISABLE=1 tar --format=ustar -cf "$INITRD_TAR" -C "$INITRD_STAGE" .
 
 cp "$EFI_SRC" "$ESP_DIR/EFI/BOOT/$EFI_DST"

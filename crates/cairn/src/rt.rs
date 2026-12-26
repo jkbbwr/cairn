@@ -14,14 +14,22 @@ use cairn_svc::ProcClient;
 
 use crate::error::{Error, Result, Termination};
 
-/// Default virtual base address for `DemandZeroHeap` installed by `#[cairn::main]`.
+/// Base virtual address for `DemandZeroHeap` installed by `#[cairn::main]` (ASLR slide applied per domain).
 pub const DEFAULT_HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
 
-/// Fixed read-only virtual address where `cairn::std::sys::kmsg()` maps `KernelLogPage`.
+/// Base read-only virtual address where `cairn::std::sys::kmsg()` maps `KernelLogPage` (ASLR slide applied).
 pub const KMSG_MAP_VA: u64 = 0x0000_0000_0420_0000;
 
-/// Fixed read-only virtual address where `cairn::std::sys::telemetry()` maps `SystemTelemetryPage`.
-pub const TELEMETRY_MAP_VA: u64 = 0x0000_0000_0421_0000;
+/// Base read-only virtual address where `cairn::std::sys::telemetry()` maps `SystemTelemetryPage` (ASLR slide applied).
+pub const TELEMETRY_MAP_VA: u64 = 0x0000_0000_0428_0000;
+
+#[inline]
+fn aslr_mix(domain_id: u32, clock_ns: u64) -> u64 {
+    let mut z = clock_ns ^ (domain_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
 
 /// Size of the built-in stdout chunk buffer used to batch formatted output into fewer IPCs.
 const STDOUT_BUF_CAP: usize = 512;
@@ -35,7 +43,9 @@ pub struct RuntimeState {
     stdout_buf: [u8; STDOUT_BUF_CAP],
     stdout_pos: usize,
     pub kmsg_mapped: bool,
+    pub kmsg_map_va: u64,
     pub telem_mapped: bool,
+    pub telem_map_va: u64,
     pub env_loaded: bool,
     pub env_entries: alloc::vec::Vec<(alloc::string::String, crate::std::env::EnvValue)>,
 }
@@ -45,6 +55,8 @@ impl RuntimeState {
         sys: SystemRing,
         proc: Option<ProcClient>,
         active_bitmap: &'static ActiveBitmap,
+        kmsg_map_va: u64,
+        telem_map_va: u64,
     ) -> Self {
         Self {
             sys,
@@ -54,7 +66,9 @@ impl RuntimeState {
             stdout_buf: [0u8; STDOUT_BUF_CAP],
             stdout_pos: 0,
             kmsg_mapped: false,
+            kmsg_map_va,
             telem_mapped: false,
+            telem_map_va,
             env_loaded: false,
             env_entries: alloc::vec::Vec::new(),
         }
@@ -281,8 +295,23 @@ where
     let active_bitmap = unsafe { boot.active_bitmap() };
     let proc = unsafe { ProcClient::from_bootstrap(&boot) };
 
+    // Compute per-domain ASLR slides for heap, kmsg, and telemetry VAs from boot clock + domain ID.
+    let clock_ns = match sys.submit_sync(Sqe {
+        opcode: opcode::OP_SYS_INFO,
+        user_data: 1,
+        args: [SYS_INFO_BOOT_MODE_AND_CLOCK, 0, 0, 0],
+        ..Sqe::default()
+    }) {
+        Ok(cqe) if cqe.result >= 0 => cqe.aux64,
+        _ => 0,
+    };
+    let entropy = aslr_mix(boot.domain_id, clock_ns);
+    let heap_base_va = DEFAULT_HEAP_BASE_VA + (((entropy & 0x3FF) as usize) * 0x1_0000);
+    let kmsg_map_va = KMSG_MAP_VA + (((entropy >> 10) & 0x3F) * (cairn_abi::PAGE_SIZE as u64));
+    let telem_map_va = TELEMETRY_MAP_VA + (((entropy >> 16) & 0x3F) * (cairn_abi::PAGE_SIZE as u64));
+
     if let Some((allocator, heap_bytes)) = heap {
-        if let Err(e) = allocator.init_via_system_ring(&mut sys, DEFAULT_HEAP_BASE_VA, heap_bytes, 1)
+        if let Err(e) = allocator.init_via_system_ring(&mut sys, heap_base_va, heap_bytes, 2)
         {
             if let Some(mut p) = proc {
                 let _ = p.write_str(&mut sys, "cairn: demand-zero heap init failed\r\n");
@@ -301,7 +330,13 @@ where
         {}
         // SAFETY: Exclusive access held via `GLOBAL_RT.locked`.
         unsafe {
-            *GLOBAL_RT.cell.get() = Some(RuntimeState::new(sys, proc, active_bitmap));
+            *GLOBAL_RT.cell.get() = Some(RuntimeState::new(
+                sys,
+                proc,
+                active_bitmap,
+                kmsg_map_va,
+                telem_map_va,
+            ));
         }
         GLOBAL_RT.locked.store(false, Ordering::Release);
     }

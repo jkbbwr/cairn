@@ -10,9 +10,12 @@ use core::fmt::Write;
 use crate::ShellHost;
 use crate::commands::KNOWN_COMMANDS;
 use crate::highlight::{
-    BOLD_CYAN, BOLD_GREEN, CYAN, DIM_GRAY, RESET, initrd_program_basename,
+    BOLD_CYAN, BOLD_GREEN, BOLD_RED, CYAN, DIM_GRAY, RESET, YELLOW, initrd_program_basename,
     render_highlighted_with_programs,
 };
+
+/// Secure Attention Key (`Ctrl+]` / ASCII GS `0x1D`) for Trusted Path toggling.
+pub const SAK_BYTE: u8 = 0x1D;
 
 /// Maximum number of history entries retained by [`LineEditor`].
 pub const MAX_HISTORY: usize = 64;
@@ -109,6 +112,8 @@ pub enum EditEvent {
     Cancel,
     /// User pressed `Ctrl+D` on an empty line; request shell exit/shutdown.
     Eof,
+    /// User pressed `Ctrl+]` (`0x1D`), the Secure Attention Key (Trusted Path toggle).
+    Sak,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +140,8 @@ pub struct LineEditor {
     cursor: usize,
     /// Optional active working scope label rendered in the prompt (`cairn [scope] ▸ `).
     scope_label: String,
+    /// When `true`, renders the Trusted Admin Console indicator (`cairn [admin] ▸ `).
+    admin_mode: bool,
     history: Vec<String>,
     /// Current navigation index into `history` (`None` = editing live draft).
     history_pos: Option<usize>,
@@ -157,6 +164,7 @@ impl LineEditor {
             buf: String::new(),
             cursor: 0,
             scope_label: String::new(),
+            admin_mode: false,
             history: Vec::new(),
             history_pos: None,
             saved_draft: String::new(),
@@ -177,14 +185,28 @@ impl LineEditor {
         &self.scope_label
     }
 
+    /// Enable or disable the Trusted Admin Console prompt indicator (`cairn [admin] ▸ `).
+    pub fn set_admin_mode(&mut self, admin: bool) {
+        self.admin_mode = admin;
+    }
+
+    /// Returns `true` when the Trusted Admin Console prompt indicator is enabled.
+    pub fn is_admin_mode(&self) -> bool {
+        self.admin_mode
+    }
+
     /// Exact visible character width of the current prompt (excluding ANSI escape codes).
     pub fn prompt_visible_width(&self) -> usize {
-        if self.scope_label.is_empty() {
-            BASE_PROMPT_VISIBLE_WIDTH
-        } else {
-            // "cairn [" (7) + scope + "] ▸ " (4) = 11 + scope chars
-            BASE_PROMPT_VISIBLE_WIDTH + 3 + self.scope_label.chars().count()
+        let mut width = BASE_PROMPT_VISIBLE_WIDTH;
+        if self.admin_mode {
+            // "[admin] " = 8 visible chars
+            width += 8;
         }
+        if !self.scope_label.is_empty() {
+            // "[<scope>] " = 3 + scope chars
+            width += 3 + self.scope_label.chars().count();
+        }
+        width
     }
 
     /// Current visible 0-based terminal column of the edit cursor (prompt + prefix).
@@ -192,9 +214,23 @@ impl LineEditor {
         self.prompt_visible_width() + self.buf[..self.cursor].chars().count()
     }
 
-    /// Append the ANSI-styled prompt (including optional `[scope]`) into `out`.
+    /// Append the ANSI-styled prompt (including optional `[admin]` and `[scope]`) into `out`.
     pub fn render_prompt(&self, out: &mut String) {
-        if self.scope_label.is_empty() {
+        if self.admin_mode {
+            out.push_str(BOLD_RED);
+            out.push_str("cairn ");
+            out.push_str(YELLOW);
+            out.push_str("[admin] ");
+            if !self.scope_label.is_empty() {
+                out.push_str(CYAN);
+                out.push('[');
+                out.push_str(&self.scope_label);
+                out.push_str("] ");
+            }
+            out.push_str(BOLD_RED);
+            out.push_str("▸ ");
+            out.push_str(RESET);
+        } else if self.scope_label.is_empty() {
             out.push_str(PROMPT);
         } else {
             out.push_str(BOLD_CYAN);
@@ -452,6 +488,16 @@ impl LineEditor {
                 self.redraw(ctx, out, true);
                 EditEvent::Continue
             }
+            SAK_BYTE => {
+                // Ctrl+] (0x1D): Secure Attention Key (Trusted Path toggle).
+                self.redraw(ctx, out, false);
+                out.push('\n');
+                self.buf.clear();
+                self.cursor = 0;
+                self.history_pos = None;
+                self.saved_draft.clear();
+                EditEvent::Sak
+            }
             b'\t' => {
                 self.tab_complete(ctx, out);
                 EditEvent::Continue
@@ -627,6 +673,16 @@ impl LineEditor {
                 self.history_pos = None;
                 out.push_str("^C\n");
                 EditEvent::Cancel
+            }
+            SAK_BYTE => {
+                // Ctrl+] (0x1D): Secure Attention Key immediately exits reverse search.
+                self.search = None;
+                self.buf.clear();
+                self.cursor = 0;
+                self.history_pos = None;
+                self.saved_draft.clear();
+                out.push('\n');
+                EditEvent::Sak
             }
             b'\r' | b'\n' => {
                 // Enter: accept matched command and submit.
@@ -1429,5 +1485,51 @@ mod tests {
         feed(&mut ed, &[0x15], &ctx);
         feed(&mut ed, b"blk-\t", &ctx);
         assert_eq!(ed.buffer(), "blk-svc ");
+    }
+
+    #[test]
+    fn sak_ctrl_right_bracket_emits_edit_event_sak_and_admin_prompt_renders() {
+        let ctx = test_ctx();
+        let mut ed = LineEditor::new();
+
+        // Normal editing mode: 0x1D emits EditEvent::Sak and clears active line cleanly.
+        feed(&mut ed, b"partial", &ctx);
+        let (evs, _) = feed(&mut ed, &[SAK_BYTE], &ctx);
+        assert_eq!(evs, vec![EditEvent::Sak]);
+        assert_eq!(ed.buffer(), "");
+        assert_eq!(ed.cursor(), 0);
+
+        // Reverse search mode: 0x1D exits search immediately and emits EditEvent::Sak.
+        ed.push_history("sysinfo");
+        feed(&mut ed, b"\x12sys", &ctx);
+        assert!(ed.is_searching());
+        let (evs, _) = feed(&mut ed, &[0x1D], &ctx);
+        assert_eq!(evs, vec![EditEvent::Sak]);
+        assert!(!ed.is_searching());
+        assert_eq!(ed.buffer(), "");
+
+        // Admin mode prompt rendering and exact visible width / cursor column math.
+        assert!(!ed.is_admin_mode());
+        ed.set_admin_mode(true);
+        assert!(ed.is_admin_mode());
+        assert_eq!(ed.prompt_visible_width(), 16); // "cairn [admin] ▸ "
+
+        let mut p = String::new();
+        ed.render_prompt(&mut p);
+        assert!(p.contains("\x1b[1;31mcairn "));
+        assert!(p.contains("\x1b[33m[admin] "));
+        assert!(p.contains("▸ "));
+
+        feed(&mut ed, b"back", &ctx);
+        assert_eq!(ed.cursor_column(), 20);
+
+        // Admin mode combined with active working scope.
+        ed.set_scope_label("#ops");
+        assert_eq!(ed.prompt_visible_width(), 16 + 3 + 4); // "cairn [admin] [#ops] ▸ "
+        p.clear();
+        ed.render_prompt(&mut p);
+        assert!(p.contains("[admin] "));
+        assert!(p.contains("[#ops] "));
+        assert_eq!(ed.cursor_column(), 23 + 4);
     }
 }

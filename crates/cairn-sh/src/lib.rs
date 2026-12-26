@@ -26,8 +26,11 @@ pub mod highlight;
 pub mod top_ui;
 
 pub use boottree::{BootNode, NodeKind, parse_boot_tree, render_supervision_tree};
-pub use commands::{KNOWN_COMMANDS, exec_command, format_hex_dump, parse_human_size, run_shell};
-pub use editor::{CompletionContext, EditEvent, LineEditor, MAX_HISTORY};
+pub use commands::{
+    KNOWN_COMMANDS, ShellPrivilege, exec_command, exec_command_with_privilege, format_hex_dump,
+    parse_human_size, run_admin_session, run_admin_shell, run_shell,
+};
+pub use editor::{CompletionContext, EditEvent, LineEditor, MAX_HISTORY, SAK_BYTE};
 pub use highlight::{render_highlighted, render_highlighted_with_programs};
 pub use top_ui::{
     DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS, TerminalProbe, TopAction, TopSort, TopState,
@@ -233,6 +236,13 @@ pub trait ShellHost {
 
     /// List `(filename, size_bytes)` entries bundled in the boot `initrd.tar`.
     fn list_initrd(&mut self) -> Vec<(String, usize)>;
+
+    /// Return the self-describing Cairn ABI compatibility layer (`"native"`, `"compat-l1"`,
+    /// or `"compat-l2"`) for a bundled program by name.
+    fn program_abi_layer(&mut self, name: &str) -> &'static str {
+        let _ = name;
+        "native"
+    }
 
     /// Spawn an ELF binary from `initrd.tar` with an optional local alias, trust tier, and quota.
     /// Returns `(assigned_alias, cap_id, domain_id)`.
@@ -491,6 +501,14 @@ pub trait ShellHost {
     }
 
     // --- Actions ---
+
+    /// Effective privilege tier of this shell host (`ShellPrivilege::Admin` by default).
+    ///
+    /// Standalone least-privilege `TrustTier::User` shell hosts (such as `userspace/sh`)
+    /// override this to return [`ShellPrivilege::User`].
+    fn shell_privilege(&self) -> ShellPrivilege {
+        ShellPrivilege::Admin
+    }
 
     /// Execute the on-demand integration self-test suite, returning `(passed, failed, skipped)`.
     fn run_self_tests(&mut self) -> (u32, u32, u32);

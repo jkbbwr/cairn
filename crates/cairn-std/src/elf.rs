@@ -18,6 +18,147 @@ const PF_R: u32 = 1 << 2;
 
 const ELF64_EHDR_SIZE: usize = 64;
 const ELF64_PHDR_SIZE: usize = 56;
+const ELF64_SHDR_SIZE: usize = 64;
+const ELF64_SYM_SIZE: usize = 24;
+const SHT_SYMTAB: u32 = 2;
+const SHT_STRTAB: u32 = 3;
+
+/// Self-describing Cairn ABI compatibility layer embedded in `.rodata.cairn.abi`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CairnAbiLayer {
+    /// Pure Cairn capability/ring native binary (zero POSIX shim).
+    Native,
+    /// Layer-1 source-level C/POSIX compatibility port compiled against Cairn's userspace shim.
+    CompatL1,
+    /// Layer-2 unmodified foreign ABI container/translator.
+    CompatL2,
+}
+
+impl CairnAbiLayer {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::CompatL1 => "compat-l1",
+            Self::CompatL2 => "compat-l2",
+        }
+    }
+}
+
+const CAIRN_ABI_TAG_PREFIX: &[u8; 10] = b"CAIRN_ABI\0";
+
+/// Inspect an ELF64 image's read-only `PT_LOAD` segments for an embedded `.rodata.cairn.abi`
+/// tag (`CAIRN_ABI\0N0` / `CAIRN_ABI\0L1` / `CAIRN_ABI\0L2`). Defaults to [`CairnAbiLayer::Native`].
+pub fn cairn_abi_layer(elf_bytes: &[u8]) -> CairnAbiLayer {
+    let Ok(parsed) = parse_elf64(elf_bytes) else {
+        return CairnAbiLayer::Native;
+    };
+    for seg in parsed.segments() {
+        let Ok(seg) = seg else {
+            continue;
+        };
+        if (seg.rights & cap_rights::WRITE) != 0 || (seg.rights & cap_rights::EXEC) != 0 {
+            continue;
+        }
+        let data = seg.data;
+        if data.len() < 12 {
+            continue;
+        }
+        for i in 0..=(data.len() - 12) {
+            if &data[i..i + 10] == CAIRN_ABI_TAG_PREFIX {
+                return match &data[i + 10..i + 12] {
+                    b"L1" => CairnAbiLayer::CompatL1,
+                    b"L2" => CairnAbiLayer::CompatL2,
+                    _ => CairnAbiLayer::Native,
+                };
+            }
+        }
+    }
+    CairnAbiLayer::Native
+}
+
+/// Resolve a virtual instruction pointer `pc` against an ELF64 image's `.symtab`/`.strtab`
+/// sections, returning `(symbol_name, offset_within_symbol)` for crash diagnostics.
+///
+/// Pure safe bounds-checked parsing — returns `None` cleanly for stripped or invalid images.
+pub fn resolve_elf_symbol<'a>(elf_bytes: &'a [u8], pc: u64) -> Option<(&'a str, u64)> {
+    if elf_bytes.len() < ELF64_EHDR_SIZE
+        || elf_bytes[0..4] != ELF_MAGIC
+        || elf_bytes[4] != ELFCLASS64
+    {
+        return None;
+    }
+    let shoff = usize::try_from(read_u64_le(elf_bytes, 40).ok()?).ok()?;
+    let shentsize = usize::from(read_u16_le(elf_bytes, 58).ok()?);
+    let shnum = usize::from(read_u16_le(elf_bytes, 60).ok()?);
+    if shoff == 0 || shentsize < ELF64_SHDR_SIZE || shnum == 0 {
+        return None;
+    }
+
+    let mut best: Option<(&'a str, u64)> = None;
+    for i in 0..shnum {
+        let sh_base = shoff.checked_add(i.checked_mul(shentsize)?)?;
+        if sh_base.checked_add(ELF64_SHDR_SIZE)? > elf_bytes.len() {
+            return None;
+        }
+        let sh_type = read_u32_le(elf_bytes, sh_base + 4).ok()?;
+        if sh_type != SHT_SYMTAB {
+            continue;
+        }
+        let sym_off = usize::try_from(read_u64_le(elf_bytes, sh_base + 24).ok()?).ok()?;
+        let sym_size = usize::try_from(read_u64_le(elf_bytes, sh_base + 32).ok()?).ok()?;
+        let str_idx = usize::try_from(read_u32_le(elf_bytes, sh_base + 40).ok()?).ok()?;
+        let sym_entsize = usize::try_from(read_u64_le(elf_bytes, sh_base + 56).ok()?).ok()?;
+        if sym_entsize < ELF64_SYM_SIZE || str_idx >= shnum {
+            continue;
+        }
+        let str_sh = shoff.checked_add(str_idx.checked_mul(shentsize)?)?;
+        if str_sh.checked_add(ELF64_SHDR_SIZE)? > elf_bytes.len() {
+            continue;
+        }
+        if read_u32_le(elf_bytes, str_sh + 4).ok()? != SHT_STRTAB {
+            continue;
+        }
+        let str_off = usize::try_from(read_u64_le(elf_bytes, str_sh + 24).ok()?).ok()?;
+        let str_size = usize::try_from(read_u64_le(elf_bytes, str_sh + 32).ok()?).ok()?;
+        let strtab = elf_bytes.get(str_off..str_off.checked_add(str_size)?)?;
+        let sym_end = sym_off.checked_add(sym_size)?;
+        if sym_end > elf_bytes.len() {
+            continue;
+        }
+
+        let mut cur = sym_off;
+        while cur + ELF64_SYM_SIZE <= sym_end {
+            let st_name = usize::try_from(read_u32_le(elf_bytes, cur).ok()?).ok()?;
+            let st_info = elf_bytes[cur + 4];
+            let st_value = read_u64_le(elf_bytes, cur + 8).ok()?;
+            let st_size = read_u64_le(elf_bytes, cur + 16).ok()?;
+            cur += sym_entsize;
+
+            let sym_type = st_info & 0x0F;
+            // Match FUNC (2) or NOTYPE (0) code labels with non-zero address.
+            if st_name == 0 || st_value == 0 || pc < st_value || (sym_type != 2 && sym_type != 0) {
+                continue;
+            }
+            let delta = pc - st_value;
+            if st_size > 0 && delta >= st_size {
+                continue;
+            }
+            if st_size == 0 && delta >= 0x1_0000 {
+                continue;
+            }
+            if let Some(tail) = strtab.get(st_name..)
+                && let Some(nul) = tail.iter().position(|&b| b == 0)
+                && let Ok(name) = core::str::from_utf8(&tail[..nul])
+                && !name.is_empty()
+                && best.is_none_or(|(_, best_delta)| delta < best_delta)
+            {
+                best = Some((name, delta));
+            }
+        }
+    }
+    best
+}
 
 /// Default page-aligned virtual address window in the loader domain used as temporary
 /// RW scratch space when copying segment payloads into freshly allocated frames.
@@ -746,5 +887,87 @@ mod tests {
         assert_eq!(start.opcode, opcode::OP_VCORE_START);
         assert_eq!(start.cap_or_grant, 9);
         assert_eq!(start.args, [0x0040_0000, 0, 0, 0]);
+    }
+
+    #[test]
+    fn resolve_elf_symbol_decodes_symtab_and_offsets() {
+        let strtab = b"\0_start\0crash_fn\0";
+        let mut img = std::vec![0u8; 512];
+        img[0..4].copy_from_slice(&ELF_MAGIC);
+        img[4] = ELFCLASS64;
+        // 3 section headers (NULL, .symtab, .strtab) starting at offset 256.
+        let shoff: u64 = 256;
+        img[40..48].copy_from_slice(&shoff.to_le_bytes());
+        img[58..60].copy_from_slice(&(ELF64_SHDR_SIZE as u16).to_le_bytes());
+        img[60..62].copy_from_slice(&3u16.to_le_bytes());
+
+        // .strtab at offset 64.
+        let str_off = 64usize;
+        img[str_off..str_off + strtab.len()].copy_from_slice(strtab);
+
+        // .symtab at offset 128 (2 entries: `_start` @ 0x400000 size 0x40, `crash_fn` @ 0x400100 size 0x80).
+        let sym_off = 128usize;
+        // Entry 0: `_start` (st_name = 1, FUNC = 2)
+        img[sym_off..sym_off + 4].copy_from_slice(&1u32.to_le_bytes());
+        img[sym_off + 4] = 0x12; // STB_GLOBAL | STT_FUNC
+        img[sym_off + 8..sym_off + 16].copy_from_slice(&0x40_0000u64.to_le_bytes());
+        img[sym_off + 16..sym_off + 24].copy_from_slice(&0x40u64.to_le_bytes());
+        // Entry 1: `crash_fn` (st_name = 8, FUNC = 2)
+        let sym1 = sym_off + ELF64_SYM_SIZE;
+        img[sym1..sym1 + 4].copy_from_slice(&8u32.to_le_bytes());
+        img[sym1 + 4] = 0x12;
+        img[sym1 + 8..sym1 + 16].copy_from_slice(&0x40_0100u64.to_le_bytes());
+        img[sym1 + 16..sym1 + 24].copy_from_slice(&0x80u64.to_le_bytes());
+
+        // Section 1: SHT_SYMTAB (linked to section 2)
+        let sh1 = 256 + ELF64_SHDR_SIZE;
+        img[sh1 + 4..sh1 + 8].copy_from_slice(&SHT_SYMTAB.to_le_bytes());
+        img[sh1 + 24..sh1 + 32].copy_from_slice(&(sym_off as u64).to_le_bytes());
+        img[sh1 + 32..sh1 + 40].copy_from_slice(&((2 * ELF64_SYM_SIZE) as u64).to_le_bytes());
+        img[sh1 + 40..sh1 + 44].copy_from_slice(&2u32.to_le_bytes());
+        img[sh1 + 56..sh1 + 64].copy_from_slice(&(ELF64_SYM_SIZE as u64).to_le_bytes());
+
+        // Section 2: SHT_STRTAB
+        let sh2 = 256 + 2 * ELF64_SHDR_SIZE;
+        img[sh2 + 4..sh2 + 8].copy_from_slice(&SHT_STRTAB.to_le_bytes());
+        img[sh2 + 24..sh2 + 32].copy_from_slice(&(str_off as u64).to_le_bytes());
+        img[sh2 + 32..sh2 + 40].copy_from_slice(&(strtab.len() as u64).to_le_bytes());
+
+        assert_eq!(resolve_elf_symbol(&img, 0x40_0010), Some(("_start", 0x10)));
+        assert_eq!(resolve_elf_symbol(&img, 0x40_0134), Some(("crash_fn", 0x34)));
+        assert_eq!(resolve_elf_symbol(&img, 0x40_0999), None);
+    }
+
+    #[test]
+    fn cairn_abi_layer_detects_l1_l2_and_defaults_to_native() {
+        let data_base = (ELF64_EHDR_SIZE + ELF64_PHDR_SIZE) as u64;
+        let l1_elf = build_elf64(
+            0x40_0000,
+            &[TestPhdr {
+                p_type: PT_LOAD,
+                p_flags: PF_R,
+                p_offset: data_base,
+                p_vaddr: 0x40_1000,
+                p_filesz: 16,
+                p_memsz: 16,
+            }],
+            b"CAIRN_ABI\0L1\0\0\0\0",
+        );
+        assert_eq!(cairn_abi_layer(&l1_elf), CairnAbiLayer::CompatL1);
+        assert_eq!(cairn_abi_layer(&l1_elf).as_str(), "compat-l1");
+
+        let native_elf = build_elf64(
+            0x40_0000,
+            &[TestPhdr {
+                p_type: PT_LOAD,
+                p_flags: PF_R,
+                p_offset: data_base,
+                p_vaddr: 0x40_1000,
+                p_filesz: 16,
+                p_memsz: 16,
+            }],
+            b"plain rodata....",
+        );
+        assert_eq!(cairn_abi_layer(&native_elf), CairnAbiLayer::Native);
     }
 }

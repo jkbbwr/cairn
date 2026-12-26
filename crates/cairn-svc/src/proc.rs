@@ -1081,12 +1081,13 @@ impl ProcClient {
         Ok(count)
     }
 
-    /// Shared two-slot read helper (`key` in slot 0, response bytes in slot 1).
-    fn two_slot_read(
+    /// Shared two-slot read helper (`key` in slot 0, response bytes in slot 1, optional byte offset).
+    fn two_slot_read_at(
         &mut self,
         sys: &mut SystemRing,
         op: u16,
         key: &str,
+        offset: u64,
         out: &mut [u8],
     ) -> Result<usize, i64> {
         let key_bytes = key.as_bytes();
@@ -1117,7 +1118,7 @@ impl ProcClient {
                 slot_idx: PROC_REQ_SLOT_IDX,
                 slab_offset: 0,
                 len: key_bytes.len() as u32,
-                args: [PROC_DATA_SLOT_IDX as u64, dst_max as u64, 0, 0],
+                args: [PROC_DATA_SLOT_IDX as u64, dst_max as u64, offset, 0],
                 ..Sqe::default()
             },
         )?;
@@ -1144,13 +1145,14 @@ impl ProcClient {
         Ok(count)
     }
 
-    /// Shared two-slot write helper (`key` in slot 0, payload in slot 1).
-    fn two_slot_write(
+    /// Shared two-slot write helper (`key` in slot 0, payload in slot 1, `append` flag in `args[2]`).
+    fn two_slot_write_flags(
         &mut self,
         sys: &mut SystemRing,
         op: u16,
         key: &str,
         data: &[u8],
+        append: bool,
     ) -> Result<(), i64> {
         let key_bytes = key.as_bytes();
         let slot_size = self.slab.slot_size() as usize;
@@ -1179,7 +1181,12 @@ impl ProcClient {
                 slot_idx: PROC_REQ_SLOT_IDX,
                 slab_offset: 0,
                 len: key_bytes.len() as u32,
-                args: [PROC_DATA_SLOT_IDX as u64, data.len() as u64, 0, 0],
+                args: [
+                    PROC_DATA_SLOT_IDX as u64,
+                    data.len() as u64,
+                    u64::from(append),
+                    0,
+                ],
                 ..Sqe::default()
             },
         )?;
@@ -1198,12 +1205,34 @@ impl ProcClient {
         name: &str,
         out: &mut [u8],
     ) -> Result<usize, i64> {
-        self.two_slot_read(sys, proc_op::STORE_GET, name, out)
+        self.two_slot_read_at(sys, proc_op::STORE_GET, name, 0, out)
+    }
+
+    /// Reads a chunk of a named `cairn-store` object starting at byte `offset`.
+    pub fn store_get_at(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.two_slot_read_at(sys, proc_op::STORE_GET, name, offset, out)
     }
 
     /// Writes or creates a named `cairn-store` object via slab slot 0 (name) and slot 1 (data).
     pub fn store_put(&mut self, sys: &mut SystemRing, name: &str, data: &[u8]) -> Result<(), i64> {
-        self.two_slot_write(sys, proc_op::STORE_PUT, name, data)
+        self.two_slot_write_flags(sys, proc_op::STORE_PUT, name, data, false)
+    }
+
+    /// Writes (`append = false`) or appends (`append = true`) a chunk to a named `cairn-store` object.
+    pub fn store_put_chunk(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        data: &[u8],
+        append: bool,
+    ) -> Result<(), i64> {
+        self.two_slot_write_flags(sys, proc_op::STORE_PUT, name, data, append)
     }
 
     /// Reads a `/ext4/...` or `/boot/...` file into `out` via slab slot 0 (path) and slot 1 (data).
@@ -1213,12 +1242,34 @@ impl ProcClient {
         path: &str,
         out: &mut [u8],
     ) -> Result<usize, i64> {
-        self.two_slot_read(sys, proc_op::FS_READ, path, out)
+        self.two_slot_read_at(sys, proc_op::FS_READ, path, 0, out)
+    }
+
+    /// Reads a chunk of a `/ext4/...` or `/boot/...` file starting at byte `offset`.
+    pub fn fs_read_at(
+        &mut self,
+        sys: &mut SystemRing,
+        path: &str,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.two_slot_read_at(sys, proc_op::FS_READ, path, offset, out)
     }
 
     /// Writes a `/ext4/...` file via slab slot 0 (path) and slot 1 (data).
     pub fn fs_write(&mut self, sys: &mut SystemRing, path: &str, data: &[u8]) -> Result<(), i64> {
-        self.two_slot_write(sys, proc_op::FS_WRITE, path, data)
+        self.two_slot_write_flags(sys, proc_op::FS_WRITE, path, data, false)
+    }
+
+    /// Writes (`append = false`) or appends (`append = true`) a chunk to a `/ext4/...` file.
+    pub fn fs_write_chunk(
+        &mut self,
+        sys: &mut SystemRing,
+        path: &str,
+        data: &[u8],
+        append: bool,
+    ) -> Result<(), i64> {
+        self.two_slot_write_flags(sys, proc_op::FS_WRITE, path, data, append)
     }
 
     /// Queries the supervisor's tracked domain list into `out`, returning record count.

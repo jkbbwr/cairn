@@ -72,9 +72,22 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "set",
     "unset",
     "test",
+    "back",
     "shutdown",
     "exit",
 ];
+
+/// Effective privilege level of an interactive Cairn shell session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ShellPrivilege {
+    /// Least-privilege `TrustTier::User` shell (default for standalone `userspace/sh`).
+    #[default]
+    User,
+    /// Trusted Path Admin Console running in the root supervisor (`init`).
+    Admin,
+}
+
+const TRUSTED_ADMIN_HINT: &str = "requires Trusted Admin Console (press Ctrl+])";
 
 /// Persistent interactive shell session state (active `cairn-store` scope, session env vars, and aliases).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -135,11 +148,15 @@ pub fn build_completion_context<H: ShellHost>(host: &mut H) -> CompletionContext
     }
 }
 
-/// Default memory quota for `spawn` when `--quota` is omitted (4 MiB).
-const DEFAULT_SPAWN_QUOTA_BYTES: u64 = 4 * 1024 * 1024;
+/// Compute default child memory quota proportional to host physical RAM
+/// (`clamp(total_ram / 16, 16 MiB, 512 MiB)`).
+fn default_spawn_quota_bytes<H: ShellHost>(host: &mut H) -> u64 {
+    let ram = host.sys_info().total_frames.saturating_mul(PAGE_SIZE as u64);
+    (ram / 16).clamp(16 * 1024 * 1024, 512 * 1024 * 1024)
+}
 
-/// Maximum bytes read by `cat`.
-const MAX_CAT_BYTES: usize = 65_536;
+/// Maximum bytes read by `cat` (1 MiB).
+const MAX_CAT_BYTES: usize = 1024 * 1024;
 
 /// Default bytes dumped by `hexdump`.
 const DEFAULT_HEXDUMP_BYTES: usize = 512;
@@ -220,6 +237,7 @@ fn set_alias_entry(state: &mut ShellState, name: &str, value: &str) {
 
 /// Print the Cairn OS welcome banner and run the interactive capability-native REPL forever.
 pub fn run_shell<H: ShellHost>(host: &mut H) -> ! {
+    let privilege = host.shell_privilege();
     let info = host.sys_info();
     let total_mib = (info.total_frames * PAGE_SIZE as u64) / (1024 * 1024);
     let free_mib = (info.free_frames * PAGE_SIZE as u64) / (1024 * 1024);
@@ -247,14 +265,22 @@ pub fn run_shell<H: ShellHost>(host: &mut H) -> ! {
         total_mib,
         iommu_kind_name(info.iommu_kind)
     );
-    let _ = writeln!(
-        banner,
-        "  {DIM_GRAY}Quick start: type '{RESET}help{DIM_GRAY}', '{RESET}ps{DIM_GRAY}', '{RESET}top{DIM_GRAY}', '{RESET}caps{DIM_GRAY}', or '{RESET}ls /{DIM_GRAY}'. Tab completes; → accepts hints.{RESET}\n"
-    );
+    if privilege == ShellPrivilege::User {
+        let _ = writeln!(
+            banner,
+            "  {DIM_GRAY}Quick start: '{RESET}help{DIM_GRAY}', '{RESET}ls /{DIM_GRAY}', '{RESET}programs{DIM_GRAY}'. Tab completes; {RESET}Ctrl+]{DIM_GRAY} = Trusted Admin Console.{RESET}\n"
+        );
+    } else {
+        let _ = writeln!(
+            banner,
+            "  {DIM_GRAY}Quick start: type '{RESET}help{DIM_GRAY}', '{RESET}ps{DIM_GRAY}', '{RESET}top{DIM_GRAY}', '{RESET}caps{DIM_GRAY}', or '{RESET}ls /{DIM_GRAY}'. Tab completes; → accepts hints.{RESET}\n"
+        );
+    }
     host.write_str(&banner);
 
     let mut state = ShellState::default();
     let mut editor = LineEditor::new();
+    editor.set_admin_mode(privilege == ShellPrivilege::Admin);
     load_persisted_aliases(host, &mut state);
     load_persisted_history(host, &mut editor);
     loop {
@@ -267,24 +293,26 @@ pub fn run_shell<H: ShellHost>(host: &mut H) -> ! {
                     save_persisted_history(host, &editor);
                 }
                 if let ExecOutcome::ExitSession(code) =
-                    exec_command_internal(host, &mut state, &line)
+                    exec_command_internal(host, &mut state, privilege, &line)
                 {
                     host.write_str(&format!(
                         "{DIM_GRAY}cairn-sh: session exited (code {code}); supervisor restarting shell...{RESET}\n\n"
                     ));
                     state = ShellState::default();
                     editor = LineEditor::new();
+                    editor.set_admin_mode(privilege == ShellPrivilege::Admin);
                     load_persisted_aliases(host, &mut state);
                     load_persisted_history(host, &mut editor);
                 }
             }
-            EditEvent::Cancel | EditEvent::Continue => {}
+            EditEvent::Cancel | EditEvent::Continue | EditEvent::Sak => {}
             EditEvent::Eof => {
                 host.write_str(&format!(
                     "\n{DIM_GRAY}cairn-sh: session exited (EOF); supervisor restarting shell...{RESET}\n\n"
                 ));
                 state = ShellState::default();
                 editor = LineEditor::new();
+                editor.set_admin_mode(privilege == ShellPrivilege::Admin);
                 load_persisted_aliases(host, &mut state);
                 load_persisted_history(host, &mut editor);
             }
@@ -292,16 +320,89 @@ pub fn run_shell<H: ShellHost>(host: &mut H) -> ! {
     }
 }
 
+/// Run an interactive Trusted Path Admin Console session in the root supervisor (`init`).
+///
+/// Displays the bold red/yellow `cairn [admin] ▸ ` prompt and returns cleanly to the
+/// caller (so `init` can snap back to the least-privilege `User` `sh` domain) on:
+/// - `back`
+/// - `exit`
+/// - `Ctrl+D` ([`EditEvent::Eof`])
+/// - `Ctrl+]` ([`EditEvent::Sak`])
+pub fn run_admin_session<H: ShellHost>(host: &mut H) {
+    let mut banner = String::new();
+    let _ = writeln!(banner);
+    let _ = writeln!(
+        banner,
+        "{BOLD_RED}  ╔══════════════════════════════════════════════════════════════╗{RESET}"
+    );
+    let _ = writeln!(
+        banner,
+        "{BOLD_RED}  ║{RESET}  {YELLOW}CAIRN OS — Trusted Admin Console{RESET}  {DIM_GRAY}(init / System Tier){RESET}      {BOLD_RED}║{RESET}"
+    );
+    let _ = writeln!(
+        banner,
+        "{BOLD_RED}  ╚══════════════════════════════════════════════════════════════╝{RESET}"
+    );
+    let _ = writeln!(
+        banner,
+        "  {DIM_GRAY}Trusted Path active: type '{RESET}back{DIM_GRAY}' or press {RESET}Ctrl+]{DIM_GRAY} to return to User sh.{RESET}\n"
+    );
+    host.write_str(&banner);
+
+    let mut state = ShellState::default();
+    let mut editor = LineEditor::new();
+    editor.set_admin_mode(true);
+    load_persisted_aliases(host, &mut state);
+    load_persisted_history(host, &mut editor);
+
+    loop {
+        editor.set_scope_label(state.scope_label());
+        let ctx = build_completion_context(host);
+
+        match editor.read_line(host, &ctx) {
+            EditEvent::Submit(line) => {
+                if !line.trim().is_empty() {
+                    save_persisted_history(host, &editor);
+                }
+                match exec_command_internal(host, &mut state, ShellPrivilege::Admin, &line) {
+                    ExecOutcome::Continue => {}
+                    ExecOutcome::ReturnToUser | ExecOutcome::ExitSession(_) => {
+                        host.write_str(&format!(
+                            "{DIM_GRAY}cairn: returning to User sh...{RESET}\n"
+                        ));
+                        return;
+                    }
+                }
+            }
+            EditEvent::Cancel | EditEvent::Continue => {}
+            EditEvent::Eof | EditEvent::Sak => {
+                host.write_str(&format!(
+                    "{DIM_GRAY}cairn: returning to User sh...{RESET}\n"
+                ));
+                return;
+            }
+        }
+    }
+}
+
+/// Alias for [`run_admin_session`].
+#[inline]
+pub fn run_admin_shell<H: ShellHost>(host: &mut H) {
+    run_admin_session(host);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExecOutcome {
     Continue,
     ExitSession(u32),
+    ReturnToUser,
 }
 
 /// Parse and execute a single command line against `host` using a fresh default [`ShellState`].
 pub fn exec_command<H: ShellHost>(host: &mut H, line: &str) {
     let mut state = ShellState::default();
-    let _ = exec_command_internal(host, &mut state, line);
+    let privilege = host.shell_privilege();
+    let _ = exec_command_internal(host, &mut state, privilege, line);
 }
 
 /// Parse and execute a single command line against `host` with persistent [`ShellState`].
@@ -310,7 +411,18 @@ pub fn exec_command_with_state<H: ShellHost>(
     state: &mut ShellState,
     line: &str,
 ) {
-    let _ = exec_command_internal(host, state, line);
+    let privilege = host.shell_privilege();
+    let _ = exec_command_internal(host, state, privilege, line);
+}
+
+/// Parse and execute a single command line against `host` under an explicit [`ShellPrivilege`].
+pub fn exec_command_with_privilege<H: ShellHost>(
+    host: &mut H,
+    state: &mut ShellState,
+    privilege: ShellPrivilege,
+    line: &str,
+) {
+    let _ = exec_command_internal(host, state, privilege, line);
 }
 
 fn split_env_assign(token: &str) -> Option<(&str, &str)> {
@@ -433,6 +545,9 @@ impl<H: ShellHost> ShellHost for CaptureHost<'_, H> {
     }
     fn list_initrd(&mut self) -> Vec<(String, usize)> {
         self.inner.list_initrd()
+    }
+    fn program_abi_layer(&mut self, name: &str) -> &'static str {
+        self.inner.program_abi_layer(name)
     }
     fn spawn_from_initrd(
         &mut self,
@@ -586,6 +701,9 @@ impl<H: ShellHost> ShellHost for CaptureHost<'_, H> {
     }
     fn random_bytes(&mut self, dst: &mut [u8]) -> Result<usize, i64> {
         self.inner.random_bytes(dst)
+    }
+    fn shell_privilege(&self) -> ShellPrivilege {
+        self.inner.shell_privilege()
     }
     fn run_self_tests(&mut self) -> (u32, u32, u32) {
         self.inner.run_self_tests()
@@ -773,11 +891,12 @@ fn expand_aliases(mut args: Vec<String>, state: &ShellState) -> Vec<String> {
 fn exec_command_internal<H: ShellHost>(
     host: &mut H,
     state: &mut ShellState,
+    privilege: ShellPrivilege,
     line: &str,
 ) -> ExecOutcome {
     let (stages, redirect) = split_pipeline_and_redirect(line);
     if stages.len() == 1 && redirect.is_none() {
-        return exec_stage(host, state, &stages[0], None);
+        return exec_stage(host, state, privilege, &stages[0], None);
     }
 
     let mut piped_in: Option<String> = None;
@@ -786,14 +905,15 @@ fn exec_command_internal<H: ShellHost>(
         let must_capture = idx < last_idx || redirect.is_some();
         if must_capture {
             let mut cap_host = CaptureHost::new(host);
-            let outcome = exec_stage(&mut cap_host, state, stage, piped_in.as_deref());
+            let outcome = exec_stage(&mut cap_host, state, privilege, stage, piped_in.as_deref());
             let captured = cap_host.captured;
-            if let ExecOutcome::ExitSession(code) = outcome {
-                return ExecOutcome::ExitSession(code);
+            match outcome {
+                ExecOutcome::Continue => {}
+                other => return other,
             }
             piped_in = Some(captured);
         } else {
-            return exec_stage(host, state, stage, piped_in.as_deref());
+            return exec_stage(host, state, privilege, stage, piped_in.as_deref());
         }
     }
 
@@ -806,6 +926,7 @@ fn exec_command_internal<H: ShellHost>(
 fn exec_stage<H: ShellHost>(
     host: &mut H,
     state: &mut ShellState,
+    privilege: ShellPrivilege,
     stage: &str,
     stdin: Option<&str>,
 ) -> ExecOutcome {
@@ -844,12 +965,26 @@ fn exec_stage<H: ShellHost>(
         return ExecOutcome::Continue;
     }
 
-    exec_command_with_env(host, state, &expanded[cmd_start..], &inline_env, stdin)
+    exec_command_with_env(
+        host,
+        state,
+        privilege,
+        &expanded[cmd_start..],
+        &inline_env,
+        stdin,
+    )
+}
+
+fn write_admin_required<H: ShellHost>(host: &mut H, cmd: &str) {
+    host.write_str(&format!(
+        "{BOLD_RED}{cmd}:{RESET} ERR_PERM — {TRUSTED_ADMIN_HINT}\n"
+    ));
 }
 
 fn exec_command_with_env<H: ShellHost>(
     host: &mut H,
     state: &mut ShellState,
+    privilege: ShellPrivilege,
     args: &[String],
     launch_env: &[(String, String)],
     stdin: Option<&str>,
@@ -864,7 +999,7 @@ fn exec_command_with_env<H: ShellHost>(
         .collect();
 
     match cmd {
-        "help" => cmd_help(host),
+        "help" => cmd_help(host, privilege),
         "clear" => host.write_str("\x1b[2J\x1b[H"),
         "echo" => {
             let mut out = rest.join(" ");
@@ -878,11 +1013,35 @@ fn exec_command_with_env<H: ShellHost>(
         "ps" => cmd_ps(host),
         "logs" => cmd_logs(host, rest),
         "sv" => cmd_sv(host, rest),
-        "caps" => cmd_caps(host, rest),
-        "trace" => cmd_trace(host, rest),
-        "tap" => cmd_tap(host, rest),
+        "caps" => {
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "caps");
+            } else {
+                cmd_caps(host, rest);
+            }
+        }
+        "trace" => {
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "trace");
+            } else {
+                cmd_trace(host, rest);
+            }
+        }
+        "tap" => {
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "tap");
+            } else {
+                cmd_tap(host, rest);
+            }
+        }
         "iommu" => cmd_iommu(host),
-        "blk" => cmd_blk(host, rest),
+        "blk" => {
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "blk");
+            } else {
+                cmd_blk(host, rest);
+            }
+        }
         "ls" => cmd_ls(host, state, rest),
         "cat" => cmd_cat(host, rest),
         "hexdump" => cmd_hexdump(host, rest),
@@ -902,8 +1061,20 @@ fn exec_command_with_env<H: ShellHost>(
         "write" => cmd_write(host, rest),
         "initrd" => cmd_initrd(host),
         "programs" | "apps" => cmd_programs(host),
-        "spawn" => cmd_spawn(host, rest, &env_refs),
-        "revoke" => cmd_revoke(host, rest),
+        "spawn" => {
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "spawn");
+            } else {
+                cmd_spawn(host, rest, &env_refs);
+            }
+        }
+        "revoke" => {
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "revoke");
+            } else {
+                cmd_revoke(host, rest);
+            }
+        }
         "net" => cmd_net(host),
         "dns" => cmd_dns(host, rest),
         "ping" => cmd_ping(host, rest),
@@ -911,10 +1082,22 @@ fn exec_command_with_env<H: ShellHost>(
         "describe" => cmd_describe(host, rest),
         "alias" => cmd_alias(host, state, rest),
         "unalias" => cmd_unalias(host, state, rest),
-        "env" => return cmd_env(host, state, rest, launch_env, stdin),
+        "env" => return cmd_env(host, state, privilege, rest, launch_env, stdin),
         "set" => cmd_set(host, state, rest),
         "unset" => cmd_unset(host, state, rest),
-        "test" => cmd_test(host),
+        "test" => {
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "test");
+            } else {
+                cmd_test(host);
+            }
+        }
+        "back" => {
+            if privilege == ShellPrivilege::Admin {
+                return ExecOutcome::ReturnToUser;
+            }
+            // Ignored in User shell mode.
+        }
         "exit" => {
             let code = rest
                 .first()
@@ -924,13 +1107,17 @@ fn exec_command_with_env<H: ShellHost>(
             return ExecOutcome::ExitSession(code);
         }
         "shutdown" => {
-            let code = rest
-                .first()
-                .and_then(|s| parse_u64_auto(s).ok())
-                .map(|v| v as u32)
-                .unwrap_or(0);
-            host.write_str("cairn: shutting down...\n");
-            host.shutdown(code);
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "shutdown");
+            } else {
+                let code = rest
+                    .first()
+                    .and_then(|s| parse_u64_auto(s).ok())
+                    .map(|v| v as u32)
+                    .unwrap_or(0);
+                host.write_str("cairn: shutting down...\n");
+                host.shutdown(code);
+            }
         }
         unknown => {
             if !try_run_standalone(host, unknown, rest, &env_refs) {
@@ -946,7 +1133,7 @@ fn exec_command_with_env<H: ShellHost>(
 
 // --- Command Implementations ---
 
-fn cmd_help<H: ShellHost>(host: &mut H) {
+fn cmd_help<H: ShellHost>(host: &mut H, privilege: ShellPrivilege) {
     let mut out = String::new();
     let _ = writeln!(out, "{BOLD_WHITE}Cairn OS Capability-Native Shell Commands{RESET}\n");
 
@@ -1008,9 +1195,15 @@ fn cmd_help<H: ShellHost>(host: &mut H) {
     let _ = writeln!(out, "    {BOLD_GREEN}K=V <cmd>{RESET}                    Pass env var(s) inline to a single launch (no default inheritance)");
     let _ = writeln!(out, "    {BOLD_GREEN}set{RESET} K=V / {BOLD_GREEN}unset{RESET} K / {BOLD_GREEN}env{RESET}      Manage session vars; 'env -E <cmd>' inherits; 'env @cap' inspects (cap-gated)");
     let _ = writeln!(out, "    {BOLD_GREEN}help{RESET}, {BOLD_GREEN}clear{RESET}, {BOLD_GREEN}echo{RESET}, {BOLD_GREEN}exit{RESET} (restart shell session), {BOLD_GREEN}shutdown{RESET} (power off OS)");
+    if privilege == ShellPrivilege::Admin {
+        let _ = writeln!(
+            out,
+            "    {BOLD_GREEN}back{RESET}                         Return from Trusted Admin Console to User sh"
+        );
+    }
     let _ = writeln!(
         out,
-        "    {DIM_GRAY}Keys: Tab=complete  →/Ctrl+F=accept hint  ↑/↓=history  Ctrl+R=search  Ctrl+L=clear{RESET}"
+        "    {DIM_GRAY}Keys: Tab=complete  →/Ctrl+F=accept hint  ↑/↓=history  Ctrl+R=search  Ctrl+L=clear  Ctrl+]=toggle User sh / Trusted Admin Console{RESET}"
     );
     host.write_str(&out);
 }
@@ -2217,6 +2410,7 @@ fn set_session_var(state: &mut ShellState, key: &str, value: &str) {
 fn cmd_env<H: ShellHost>(
     host: &mut H,
     state: &mut ShellState,
+    privilege: ShellPrivilege,
     args: &[String],
     inline_env: &[(String, String)],
     stdin: Option<&str>,
@@ -2237,7 +2431,7 @@ fn cmd_env<H: ShellHost>(
                 merged.push((k.clone(), v.clone()));
             }
         }
-        return exec_command_with_env(host, state, &args[1..], &merged, stdin);
+        return exec_command_with_env(host, state, privilege, &args[1..], &merged, stdin);
     }
 
     // 2. `env <@cap|alias>`: capability-gated inspection of another domain's launch env.
@@ -2286,7 +2480,8 @@ fn cmd_env<H: ShellHost>(
 
 fn cmd_set<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) {
     if args.is_empty() {
-        let _ = cmd_env(host, state, &[], &[], None);
+        let privilege = host.shell_privilege();
+        let _ = cmd_env(host, state, privilege, &[], &[], None);
         return;
     }
     let (key, value) = if args.len() == 1 {
@@ -2331,22 +2526,25 @@ fn cmd_programs<H: ShellHost>(host: &mut H) {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{BOLD_WHITE}{:<20} {:<14} {:>8}{RESET}",
-        "PROGRAM", "SOURCE", "SIZE"
+        "{BOLD_WHITE}{:<20} {:<11} {:<12} {:>8}{RESET}",
+        "PROGRAM", "LAYER", "SOURCE", "SIZE"
     );
 
     let mut count = 0usize;
 
-    // 1. Standalone programs bundled in initrd (display clean extensionless names).
+    // 1. Standalone programs bundled in initrd (display clean extensionless names + ABI layer).
     for (name, size) in host.list_initrd() {
         if name == "boot.tree" {
             continue;
         }
         let clean = name.strip_suffix(".elf").unwrap_or(&name);
+        let layer = host.program_abi_layer(&name);
+        let layer_color = if layer == "native" { BOLD_GREEN } else { YELLOW };
         let _ = writeln!(
             out,
-            "{BOLD_GREEN}{:<20}{RESET} {:<14} {:>8}",
+            "{BOLD_GREEN}{:<20}{RESET} {layer_color}{:<11}{RESET} {:<12} {:>8}",
             clean,
+            layer,
             "initrd",
             format_human_size(size as u64)
         );
@@ -2357,10 +2555,18 @@ fn cmd_programs<H: ShellHost>(host: &mut H) {
     if let Ok(objs) = host.store_query(&[("tag", "bin")]) {
         for obj in objs {
             let clean = obj.name.strip_suffix(".elf").unwrap_or(&obj.name);
+            let layer = obj
+                .tags
+                .iter()
+                .find(|(k, _)| k == "layer")
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("native");
+            let layer_color = if layer == "native" { BOLD_GREEN } else { YELLOW };
             let _ = writeln!(
                 out,
-                "{BOLD_CYAN}{:<20}{RESET} {:<14} {:>8}",
+                "{BOLD_CYAN}{:<20}{RESET} {layer_color}{:<11}{RESET} {:<12} {:>8}",
                 clean,
+                layer,
                 "store #bin",
                 format_human_size(obj.size)
             );
@@ -2680,7 +2886,7 @@ fn cmd_spawn<H: ShellHost>(host: &mut H, args: &[String], launch_env: &[(&str, &
 
     let mut elf_name: Option<&str> = None;
     let mut tier = TrustTier::User;
-    let mut quota_bytes = DEFAULT_SPAWN_QUOTA_BYTES;
+    let mut quota_bytes = default_spawn_quota_bytes(host);
     let mut alias: Option<&str> = None;
 
     let mut i = 0;
@@ -4893,5 +5099,89 @@ mod tests {
         assert!(host.take_out().contains("10.0.2.2"));
         exec_command(&mut host, "http https://example.com/status");
         assert!(host.take_out().contains("TLS13 from example.com/status"));
+    }
+
+    #[test]
+    fn run_admin_session_returns_on_back_exit_eof_and_sak() {
+        // 1. Returns cleanly on `back`, rendering `[admin]` prompt and banner.
+        let mut host = MockHost::new();
+        for &b in b"echo hello-admin\rback\r" {
+            host.rx.push_back(b);
+        }
+        run_admin_session(&mut host);
+        let out = host.take_out();
+        assert!(out.contains("Trusted Admin Console"));
+        assert!(out.contains("[admin]"));
+        assert!(out.contains("hello-admin"));
+        assert!(out.contains("returning to User sh"));
+
+        // 2. Returns cleanly on Ctrl+] (`0x1D` / EditEvent::Sak).
+        let mut host2 = MockHost::new();
+        host2.rx.push_back(0x1D);
+        run_admin_session(&mut host2);
+        let out2 = host2.take_out();
+        assert!(out2.contains("[admin]"));
+        assert!(out2.contains("returning to User sh"));
+
+        // 3. Returns cleanly on `exit`.
+        let mut host3 = MockHost::new();
+        for &b in b"exit\r" {
+            host3.rx.push_back(b);
+        }
+        run_admin_session(&mut host3);
+        assert!(host3.take_out().contains("returning to User sh"));
+
+        // 4. Returns cleanly on Ctrl+D (`0x04` / EditEvent::Eof).
+        let mut host4 = MockHost::new();
+        host4.rx.push_back(0x04);
+        run_admin_session(&mut host4);
+        assert!(host4.take_out().contains("returning to User sh"));
+    }
+
+    #[test]
+    fn user_privilege_denies_admin_commands_and_ignores_back() {
+        let mut host = MockHost::new();
+        let mut state = ShellState::default();
+
+        // `back` is ignored in User mode (no error, no output).
+        exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, "back");
+        assert_eq!(host.take_out(), "");
+
+        // Privileged commands print a clear ERR_PERM + Trusted Admin Console hint.
+        for cmd in [
+            "revoke @1",
+            "spawn ping.elf --tier system",
+            "caps init",
+            "trace init",
+            "tap 0",
+            "blk info",
+            "blk read 0",
+            "test",
+            "shutdown",
+        ] {
+            exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, cmd);
+            let out = host.take_out();
+            assert!(
+                out.contains("ERR_PERM"),
+                "expected ERR_PERM for '{cmd}', got: {out}"
+            );
+            assert!(
+                out.contains("requires Trusted Admin Console (press Ctrl+])"),
+                "expected Trusted Admin Console hint for '{cmd}', got: {out}"
+            );
+        }
+        assert!(host.revoked.is_empty());
+        assert!(host.spawned.is_empty());
+
+        // `help` notes Ctrl+] toggle in both User and Admin modes, and `back` in Admin mode.
+        exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, "help");
+        let user_help = host.take_out();
+        assert!(user_help.contains("Ctrl+]"));
+        assert!(user_help.contains("Trusted Admin Console"));
+
+        exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::Admin, "help");
+        let admin_help = host.take_out();
+        assert!(admin_help.contains("Ctrl+]"));
+        assert!(admin_help.contains("back"));
     }
 }
