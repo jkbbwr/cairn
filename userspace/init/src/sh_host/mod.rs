@@ -18,6 +18,7 @@ use cairn_net::{NetStack, VirtioNetDriver};
 use cairn_sh::ShellHost;
 use cairn_std::TarArchive;
 use cairn_store::CairnStore;
+use cairn_svc::fb::FbServiceClient;
 use cairn_svc::store_svc::StoreServiceClient;
 use cairn_svc::{
     BrokerClient, LaunchProp, LaunchPropValue, NetServiceClient, TtyServiceClient,
@@ -30,6 +31,16 @@ use cairn_test::{
 use crate::proc_host::{ShellProcIo, run_proc_program_with_props};
 use crate::supervisor::{RestartPolicy, TrackedDomain};
 use crate::{SHELL_QUOTA_SLOT_END, SHELL_QUOTA_SLOT_START, bump_ud};
+
+/// Peer SPSC ring/slab geometry for the active `fb-svc` (`cairn.fb.v1`) channel.
+#[derive(Clone, Copy)]
+pub(crate) struct FbChannelMeta {
+    pub(crate) ring_len: u32,
+    pub(crate) slab_slot: u16,
+    pub(crate) slab_gen: u16,
+    pub(crate) slab_slot_size: u32,
+    pub(crate) slab_slot_count: u32,
+}
 
 pub(crate) struct InitShellHost {
     pub(crate) boot: UserBootstrap,
@@ -45,6 +56,7 @@ pub(crate) struct InitShellHost {
     pub(crate) tty: Option<(TtyServiceClient, CapId, CapId)>,
     pub(crate) store_svc: Option<(StoreServiceClient, CapId, CapId)>,
     pub(crate) net_svc: Option<(NetServiceClient, CapId, CapId)>,
+    pub(crate) fb_svc: Option<(FbServiceClient, CapId, CapId, FbChannelMeta)>,
     pub(crate) blk: Option<(VirtioBlkDriver, FatVolume)>,
     pub(crate) ext4: Option<Ext4Volume<VirtioBlkDriver>>,
     pub(crate) store: Option<CairnStore<VirtioBlkDriver>>,
@@ -91,6 +103,7 @@ impl InitShellHost {
             tty: None,
             store_svc: None,
             net_svc: None,
+            fb_svc: None,
             blk: None,
             ext4: None,
             store: None,

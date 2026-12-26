@@ -44,6 +44,9 @@ pub const FB_SURFACE_CREATE_HDR_SIZE: usize = 11;
 /// Maximum UTF-8 byte length of a window title in [`FbSurfaceCreateReq`].
 pub const MAX_SURFACE_TITLE_LEN: usize = 64;
 
+/// Maximum byte capacity of the compositor-owned capability clipboard (`4 KiB`).
+pub const MAX_CLIPBOARD_BYTES: usize = 4096;
+
 /// Wire size in bytes of a packed [`FbInputEvent`] record returned by [`fb_op::POLL_INPUT`].
 pub const FB_INPUT_EVENT_SIZE: usize = 16;
 
@@ -143,6 +146,35 @@ pub mod fb_op {
     ///
     /// Completion: `Cqe::simple(ud, OK, 0)`.
     pub const SET_FOCUS: u16 = 12;
+
+    /// Write up to [`MAX_CLIPBOARD_BYTES`](super::MAX_CLIPBOARD_BYTES) (`4096`) bytes from
+    /// shared `BufferSlab` slot 0 into the compositor-owned capability clipboard:
+    /// - `args[0]`: `surface_id as u64` (must be the currently focused surface)
+    /// - `len`: payload byte length (`0..=4096`)
+    ///
+    /// Completion: `Cqe::slab(ud, OK, 0, slab_slot, slab_gen, slot_idx, 0)` or `ERR_PERM`.
+    pub const CLIPBOARD_SET: u16 = 13;
+
+    /// Read the compositor-owned capability clipboard into shared `BufferSlab` slot 0,
+    /// strictly gated to the currently focused surface:
+    /// - `args[0]`: `surface_id as u64` (returns `ERR_PERM` if not focused)
+    /// - `len`: maximum destination capacity in bytes
+    ///
+    /// Completion: `Cqe::slab(ud, bytes_written as i64, 0, slab_slot, slab_gen, slot_idx, 0)`.
+    pub const CLIPBOARD_GET: u16 = 14;
+
+    /// Query the current compositor tile content dimensions `(content_w, content_h)` for
+    /// `args[0] as u32` (`surface_id`):
+    /// - `args[0]`: `surface_id as u64`
+    ///
+    /// Completion: `Cqe { result: OK, aux64: pack_u32_pair(content_w, content_h), .. }`.
+    pub const SURFACE_RESIZE_INFO: u16 = 15;
+
+    /// Toggle (or explicitly set) the compositor's right-hand live widget dashboard drawer:
+    /// - `args[0]`: `0` = toggle, `1` = show, `2` = hide
+    ///
+    /// Completion: `Cqe::simple(ud, is_open as i64, 0)` (`1` = open, `0` = closed).
+    pub const TOGGLE_DASHBOARD: u16 = 16;
 }
 
 /// Event kind discriminants carried in [`FbInputEvent::kind`].
@@ -155,7 +187,14 @@ pub mod fb_input_kind {
     pub const POINTER_BUTTON: u8 = 3;
     /// Trusted-path SAK toggle notification (`Ctrl+]`).
     pub const SAK_TOGGLE: u8 = 4;
+    /// Compositor tile resize notification (`x` = `new_w`, `y` = `new_h` in pixels).
+    pub const RESIZE: u8 = 5;
+    /// Pointer scroll wheel event (`y` = vertical scroll delta; `y > 0` up, `y < 0` down).
+    pub const POINTER_SCROLL: u8 = 6;
 }
+
+/// Alias for [`fb_input_kind::RESIZE`] (`kind = 5`, `x = new_w`, `y = new_h`).
+pub const INPUT_EVENT_RESIZE: u8 = fb_input_kind::RESIZE;
 
 /// Modifier and state bitflags carried in [`FbInputEvent::flags`].
 pub mod fb_input_mod {
@@ -187,6 +226,21 @@ pub const fn trust_tier_from_u8(raw: u8) -> TrustTier {
         1 => TrustTier::System,
         2 => TrustTier::User,
         _ => TrustTier::Untrusted,
+    }
+}
+
+/// Clamps a client-requested [`TrustTier`] so unprivileged clients can never spoof
+/// [`TrustTier::Kernel`] or [`TrustTier::System`] chrome unless `allow_privileged` is
+/// explicitly authorized by the compositor's trusted channel policy.
+#[inline]
+pub const fn clamp_client_trust_tier(requested: TrustTier, allow_privileged: bool) -> TrustTier {
+    if allow_privileged {
+        return requested;
+    }
+    match requested {
+        TrustTier::Kernel | TrustTier::System => TrustTier::User,
+        TrustTier::User => TrustTier::User,
+        TrustTier::Untrusted => TrustTier::Untrusted,
     }
 }
 
@@ -328,6 +382,34 @@ impl FbInputEvent {
             code: 0,
             x: 0,
             y: 0,
+        }
+    }
+
+    /// Constructs a [`fb_input_kind::RESIZE`] wire event (`x = new_w`, `y = new_h`).
+    #[inline]
+    pub const fn resize(new_w: u32, new_h: u32) -> Self {
+        Self {
+            kind: fb_input_kind::RESIZE,
+            flags: 0,
+            ascii_or_btn: 0,
+            reserved: 0,
+            code: 0,
+            x: new_w as i32,
+            y: new_h as i32,
+        }
+    }
+
+    /// Constructs a [`fb_input_kind::POINTER_SCROLL`] wire event (`y = dy`).
+    #[inline]
+    pub const fn pointer_scroll(dy: i32) -> Self {
+        Self {
+            kind: fb_input_kind::POINTER_SCROLL,
+            flags: 0,
+            ascii_or_btn: 0,
+            reserved: 0,
+            code: 0,
+            x: 0,
+            y: dy,
         }
     }
 
@@ -1001,6 +1083,134 @@ impl FbServiceClient {
         }
     }
 
+    /// Writes `data` (up to [`MAX_CLIPBOARD_BYTES`]) to the compositor-owned capability
+    /// clipboard via [`fb_op::CLIPBOARD_SET`]. Only permitted when `surface_id` is focused.
+    pub fn clipboard_set(
+        &mut self,
+        sys: &mut SystemRing,
+        surface_id: u32,
+        data: &[u8],
+    ) -> Result<(), i64> {
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        if data.len() > MAX_CLIPBOARD_BYTES || data.len() > slot_size {
+            return Err(errno::ERR_INVAL);
+        }
+        if !data.is_empty() {
+            let dst = self
+                .rpc
+                .slab_mut()
+                .slot_slice_mut(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, data.len() as u32)
+                .ok_or(errno::ERR_INVAL)?;
+            dst.copy_from_slice(data);
+        }
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            fb_op::CLIPBOARD_SET,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            data.len() as u32,
+            [surface_id as u64, 0, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+        Ok(())
+    }
+
+    /// Reads the compositor-owned capability clipboard into `out` via [`fb_op::CLIPBOARD_GET`],
+    /// returning the number of bytes read. Strictly gated to the focused `surface_id`.
+    pub fn clipboard_get(
+        &mut self,
+        sys: &mut SystemRing,
+        surface_id: u32,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        let req_len = out.len().min(MAX_CLIPBOARD_BYTES).min(slot_size);
+        if req_len == 0
+            || self
+                .rpc
+                .slab()
+                .validate_range(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, req_len as u32)
+                .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            fb_op::CLIPBOARD_GET,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            req_len as u32,
+            [surface_id as u64, 0, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+        let n = (cqe.result as usize).min(req_len);
+        if n > 0
+            && !self
+                .rpc
+                .slab()
+                .read_into(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..n])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(n)
+    }
+
+    /// Queries the current compositor tile content dimensions `(content_w, content_h)` for
+    /// `surface_id` via [`fb_op::SURFACE_RESIZE_INFO`].
+    pub fn surface_resize_info(
+        &mut self,
+        sys: &mut SystemRing,
+        surface_id: u32,
+    ) -> Result<(u32, u32), i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: fb_op::SURFACE_RESIZE_INFO,
+                user_data: ud,
+                args: [surface_id as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(unpack_u32_pair(cqe.aux64))
+        }
+    }
+
+    /// Toggles the compositor's right-hand live widget dashboard drawer via
+    /// [`fb_op::TOGGLE_DASHBOARD`], returning `true` if the drawer is now open.
+    pub fn toggle_dashboard(&mut self, sys: &mut SystemRing) -> Result<bool, i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: fb_op::TOGGLE_DASHBOARD,
+                user_data: ud,
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe.result != 0)
+        }
+    }
+
     /// Queries the service's universal self-description (`SVC_OP_DESCRIBE`) into `out`,
     /// returning the number of UTF-8 bytes written.
     pub fn describe(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
@@ -1147,24 +1357,36 @@ mod tests {
         assert_eq!(trust_tier_from_u8(2), TrustTier::User);
         assert_eq!(trust_tier_from_u8(3), TrustTier::Untrusted);
         assert_eq!(trust_tier_from_u8(99), TrustTier::Untrusted);
+        assert_eq!(clamp_client_trust_tier(TrustTier::Kernel, false), TrustTier::User);
+        assert_eq!(clamp_client_trust_tier(TrustTier::System, false), TrustTier::User);
+        assert_eq!(clamp_client_trust_tier(TrustTier::User, false), TrustTier::User);
+        assert_eq!(
+            clamp_client_trust_tier(TrustTier::Untrusted, false),
+            TrustTier::Untrusted
+        );
+        assert_eq!(clamp_client_trust_tier(TrustTier::Kernel, true), TrustTier::Kernel);
+        assert_eq!(clamp_client_trust_tier(TrustTier::System, true), TrustTier::System);
 
-        // FbInputEvent single & packed batch codecs.
+        // FbInputEvent single & packed batch codecs (including RESIZE).
         let events = [
             FbInputEvent::key(30, Some(b'A'), true, false, true, false),
             FbInputEvent::pointer_move(-12, 34, false),
             FbInputEvent::pointer_button(0, true),
             FbInputEvent::sak_toggle(),
+            FbInputEvent::resize(800, 480),
         ];
         assert!(events[0].pressed());
         assert!(events[0].shift());
         assert!(!events[0].ctrl());
         assert_eq!(events[0].ascii(), Some(b'A'));
         assert!(!events[1].is_abs());
+        assert_eq!(events[4].kind, INPUT_EVENT_RESIZE);
+        assert_eq!((events[4].x, events[4].y), (800, 480));
 
         let written = encode_fb_input_events(&events, &mut buf);
         assert_eq!(written, events.len() * FB_INPUT_EVENT_SIZE);
-        let mut decoded = [FbInputEvent::default(); 4];
-        assert_eq!(decode_fb_input_events(&buf[..written], &mut decoded), 4);
+        let mut decoded = [FbInputEvent::default(); 5];
+        assert_eq!(decode_fb_input_events(&buf[..written], &mut decoded), 5);
         assert_eq!(decoded, events);
         assert_eq!(encode_fb_input_event(&events[0], &mut buf[..15]), None);
         assert_eq!(decode_fb_input_event(&buf[..15]), None);
@@ -1214,6 +1436,8 @@ mod tests {
             next_surface_id: u32,
             focused_surface: u32,
             queued_input: Vec<FbInputEvent>,
+            clipboard: Vec<u8>,
+            dashboard_open: bool,
         }
 
         let log = Arc::new(Mutex::new(MockFbLog::default()));
@@ -1244,6 +1468,8 @@ mod tests {
                     FbInputEvent::key(16, Some(b'q'), true, false, false, false),
                     FbInputEvent::pointer_move(40, 20, true),
                 ],
+                clipboard: Vec::new(),
+                dashboard_open: false,
             };
 
             server.run_loop::<DEFAULT_MAX_BATCH, MockServerState>(
@@ -1260,8 +1486,12 @@ mod tests {
                             RpcServer::acquire_slab_range(slab, inflight, sqe, true)
                         }
                     }
-                    fb_op::DRAW_TEXT | fb_op::SURFACE_CREATE | fb_op::POLL_INPUT => {
+                    fb_op::DRAW_TEXT | fb_op::SURFACE_CREATE | fb_op::POLL_INPUT
+                    | fb_op::CLIPBOARD_GET => {
                         RpcServer::acquire_slab_range(slab, inflight, sqe, true)
+                    }
+                    fb_op::CLIPBOARD_SET => {
+                        RpcServer::acquire_slab_range(slab, inflight, sqe, false)
                     }
                     _ => errno::OK,
                 },
@@ -1455,6 +1685,100 @@ mod tests {
                         log_srv.lock().unwrap().focus_changes.push(sid);
                         ServerAction::Reply(Cqe::simple(sqe.user_data, errno::OK, 0))
                     }
+                    fb_op::CLIPBOARD_SET => {
+                        let res = if err != errno::OK {
+                            err
+                        } else {
+                            let sid = sqe.args[0] as u32;
+                            let r = if sid != st.focused_surface {
+                                errno::ERR_PERM
+                            } else if sqe.len == 0 {
+                                st.clipboard.clear();
+                                errno::OK
+                            } else {
+                                match srv.slab().slot_slice(
+                                    sqe.slot_idx,
+                                    sqe.slab_offset,
+                                    sqe.len,
+                                ) {
+                                    Some(src) => {
+                                        st.clipboard.clear();
+                                        st.clipboard.extend_from_slice(src);
+                                        errno::OK
+                                    }
+                                    None => errno::ERR_INVAL,
+                                }
+                            };
+                            let _ = srv.release_slot(sqe.slot_idx);
+                            r
+                        };
+                        ServerAction::Reply(Cqe::slab(
+                            sqe.user_data,
+                            res,
+                            0,
+                            sqe.slab_slot,
+                            sqe.slab_gen,
+                            sqe.slot_idx,
+                            0,
+                        ))
+                    }
+                    fb_op::CLIPBOARD_GET => {
+                        let res = if err != errno::OK {
+                            err
+                        } else {
+                            let sid = sqe.args[0] as u32;
+                            let r = if sid != st.focused_surface {
+                                errno::ERR_PERM
+                            } else {
+                                match srv.slab_mut().slot_slice_mut(
+                                    sqe.slot_idx,
+                                    sqe.slab_offset,
+                                    sqe.len,
+                                ) {
+                                    Some(dst) => {
+                                        let n = st.clipboard.len().min(dst.len());
+                                        dst[..n].copy_from_slice(&st.clipboard[..n]);
+                                        n as i64
+                                    }
+                                    None => errno::ERR_INVAL,
+                                }
+                            };
+                            let _ = srv.release_slot(sqe.slot_idx);
+                            r
+                        };
+                        ServerAction::Reply(Cqe::slab(
+                            sqe.user_data,
+                            res,
+                            0,
+                            sqe.slab_slot,
+                            sqe.slab_gen,
+                            sqe.slot_idx,
+                            0,
+                        ))
+                    }
+                    fb_op::SURFACE_RESIZE_INFO => {
+                        let sid = sqe.args[0] as u32;
+                        let reply = if sid == 1 {
+                            Cqe {
+                                user_data: sqe.user_data,
+                                result: errno::OK,
+                                flags: 0,
+                                aux32: 0,
+                                aux64: pack_u32_pair(640, 400),
+                            }
+                        } else {
+                            Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                        };
+                        ServerAction::Reply(reply)
+                    }
+                    fb_op::TOGGLE_DASHBOARD => {
+                        st.dashboard_open = !st.dashboard_open;
+                        ServerAction::Reply(Cqe::simple(
+                            sqe.user_data,
+                            if st.dashboard_open { 1 } else { 0 },
+                            0,
+                        ))
+                    }
                     crate::SVC_OP_DESCRIBE => ServerAction::Reply(
                         srv.handle_describe_static(
                             &sqe,
@@ -1527,6 +1851,30 @@ mod tests {
         assert_eq!(ev_buf[1].kind, fb_input_kind::POINTER_MOVE);
         assert_eq!((ev_buf[1].x, ev_buf[1].y), (40, 20));
         assert!(ev_buf[1].is_abs());
+
+        // Capability clipboard: focused surface 1 can write & read; unfocused surface 2 denied.
+        client
+            .clipboard_set(&mut client_sys, s1, b"cairn-clip")
+            .expect("clipboard_set focused");
+        let mut clip_buf = [0u8; 64];
+        assert_eq!(
+            client.clipboard_get(&mut client_sys, s2, &mut clip_buf),
+            Err(errno::ERR_PERM)
+        );
+        let clip_n = client
+            .clipboard_get(&mut client_sys, s1, &mut clip_buf)
+            .expect("clipboard_get focused");
+        assert_eq!(&clip_buf[..clip_n], b"cairn-clip");
+
+        // Resize info & dashboard toggle.
+        assert_eq!(
+            client
+                .surface_resize_info(&mut client_sys, s1)
+                .expect("surface_resize_info"),
+            (640, 400)
+        );
+        assert!(client.toggle_dashboard(&mut client_sys).expect("toggle on"));
+        assert!(!client.toggle_dashboard(&mut client_sys).expect("toggle off"));
 
         client
             .surface_destroy(&mut client_sys, s2)

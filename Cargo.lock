@@ -61,6 +61,9 @@ dependencies = [
 [[package]]
 name = "cairn-crypto"
 version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+]
 
 [[package]]
 name = "cairn-dmesg"

@@ -1,26 +1,41 @@
 //! Tiled Capability Compositor engine for `fb-svc`.
 //!
-//! Manages up to [`MAX_SURFACES`] (`8`) tiled client windows with:
-//! - Unspoofable [`TrustTier`]-colored window borders and badges drawn strictly outside
-//!   client-writable pixel bounds.
-//! - Top system status bar with trusted-path `[SAK ADMIN]` indicator toggled by `Ctrl+]`.
-//! - Zero-copy read-only `MemoryObject` dirty-rectangle blitting directly into the display
-//!   [`Canvas`].
-//! - Focus-gated keyboard & pointer routing (`Alt+Tab`, click-to-focus, `SET_FOCUS`).
+//! Manages up to [`MAX_SURFACES`] (`8`) tiled client windows across 3 workspaces with:
+//! - Unspoofable [`TrustTier`]-colored window borders and badges (client-requested tiers
+//!   clamped to `>= TrustTier::User` unless authorized by a dedicated trusted channel).
+//! - Unspoofable `32px` dark-slate top status bar with `[CAIRN]` badge, workspace pills
+//!   `[1] [2] [3]`, window tabs, focused `TrustTier` pill, live CPU load mini-bars, RAM
+//!   usage bar, live `HH:MM:SS` wall clock, and `[SAK]` trusted-path shield.
+//! - Toggleable `260px` right-hand live Dashboard Drawer (`F12`, `Alt+D`, right status bar
+//!   click, or `TOGGLE_DASHBOARD`) displaying per-CPU utilization bars, RAM/frame/trap/IRQ
+//!   telemetry, clickable active surface list, and shortcut quick reference.
+//! - Crisp 12×16 save-under mouse pointer sprite, click-to-focus, titlebar `[x]` close
+//!   hit-testing, focus-gated 4 KiB capability clipboard, and `INPUT_EVENT_RESIZE` delivery
+//!   whenever `retile()` changes a surface's tile dimensions.
+//! - Trusted-path `Ctrl+]` Secure Attention Key (`SAK ADMIN`) suspending all input and
+//!   clipboard delivery to non-admin (`User`/`Untrusted`) surfaces.
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::slice;
 
-use cairn_abi::{CapId, Sqe, TrustTier, cap_rights, errno, opcode};
-use cairn_gpu::Canvas;
-use cairn_input::{InputEvent, KEY_TAB, VIRTIO_INPUT_ABS_MAX};
+use cairn_abi::{CapId, MAX_TELEMETRY_CPUS, Sqe, TrustTier, cap_rights, errno, opcode};
+use cairn_gpu::{CURSOR_SPRITE_H, CURSOR_SPRITE_W, Canvas};
+use cairn_input::{
+    InputEvent, KEY_1, KEY_2, KEY_3, KEY_D, KEY_TAB, VIRTIO_INPUT_ABS_MAX,
+};
 use cairn_rt::SystemRing;
-use cairn_svc::fb::{FB_INPUT_EVENT_SIZE, FbInputEvent, encode_fb_input_events};
+use cairn_svc::fb::{
+    FB_INPUT_EVENT_SIZE, FbInputEvent, MAX_CLIPBOARD_BYTES, clamp_client_trust_tier,
+    encode_fb_input_events,
+};
 
 /// Maximum number of concurrent tiled surfaces managed by the compositor.
 pub const MAX_SURFACES: usize = 8;
+
+/// Number of virtual workspaces (`[1] [2] [3]`).
+pub const WORKSPACE_COUNT: u8 = 3;
 
 /// Maximum queued input events per surface before oldest events are dropped.
 pub const MAX_INPUT_QUEUE: usize = 128;
@@ -28,11 +43,14 @@ pub const MAX_INPUT_QUEUE: usize = 128;
 /// Base CSpace slot index reserved by `fb-svc` for claimed client `MemoryObject` caps.
 pub const SURFACE_CAP_SLOT_BASE: u32 = 64;
 
-/// Height in pixels of the unspoofable top system bar.
-pub const TOP_BAR_HEIGHT: u32 = 22;
+/// Height in pixels of the unspoofable top system status bar (`32px`).
+pub const TOP_BAR_HEIGHT: u32 = 32;
+
+/// Width in pixels of the toggleable right-hand live Dashboard Drawer (`260px`).
+pub const DASHBOARD_WIDTH: u32 = 260;
 
 /// Height in pixels of each tiled window's title bar.
-pub const TITLE_BAR_HEIGHT: u32 = 18;
+pub const TITLE_BAR_HEIGHT: u32 = 20;
 
 /// Width in pixels of each tiled window's TrustTier frame border.
 pub const BORDER_THICKNESS: u32 = 3;
@@ -40,30 +58,71 @@ pub const BORDER_THICKNESS: u32 = 3;
 /// Gap in pixels between tiled windows and workspace edges.
 pub const WINDOW_GAP: u32 = 4;
 
-// Unspoofable TrustTier border palette (`0x00RRGGBB`).
-pub const COLOR_BORDER_SYSTEM: u32 = 0x00D9_534F; // Amber/Red = System / Kernel
-pub const COLOR_BORDER_USER: u32 = 0x003B_82F6; // Crisp Blue = User
-pub const COLOR_BORDER_UNTRUSTED: u32 = 0x00F5_9E0B; // Orange/Slate = Untrusted / L2
+/// Linux evdev keycode for `KEY_F12` (`88`) used to toggle the live Dashboard Drawer.
+const KEY_F12: u16 = 88;
 
-// Desktop & chrome palette.
-const COLOR_DESKTOP_BG: u32 = 0x000F_172A;
-const COLOR_SURFACE_EMPTY: u32 = 0x000B_1120;
-const COLOR_TOPBAR_BG: u32 = 0x0011_1827;
+// Unspoofable TrustTier chrome palette (`0x00RRGGBB`).
+pub const COLOR_BORDER_KERNEL: u32 = 0x00EF_4444; // Crimson Red = Kernel
+pub const COLOR_BORDER_SYSTEM: u32 = 0x00F5_9E0B; // Amber = System
+pub const COLOR_BORDER_USER: u32 = 0x003B_82F6; // Crisp Blue = User
+pub const COLOR_BORDER_UNTRUSTED: u32 = 0x00A8_55F7; // Purple = Untrusted / L2
+
+// Desktop, status bar, and dashboard palette.
+const COLOR_DESKTOP_BG: u32 = 0x000B_1120;
+const COLOR_SURFACE_EMPTY: u32 = 0x000F_172A;
+const COLOR_TOPBAR_BG: u32 = 0x000F_172A;
+const COLOR_TOPBAR_BORDER: u32 = 0x001E_293B;
+const COLOR_TOPBAR_PILL_BG: u32 = 0x001E_293B;
+const COLOR_TOPBAR_PILL_ACTIVE: u32 = 0x0002_84C7;
 const COLOR_TOPBAR_SAK_BG: u32 = 0x007F_1D1D;
 const COLOR_TOPBAR_SAK_PILL: u32 = 0x00DC_2626;
 const COLOR_TOPBAR_ACCENT: u32 = 0x0038_BDF8;
+const COLOR_DRAWER_BG: u32 = 0x000D_1526;
+const COLOR_DRAWER_CARD: u32 = 0x0015_2036;
 const COLOR_TITLE_FOCUSED_BG: u32 = 0x001E_293B;
 const COLOR_TITLE_UNFOCUSED_BG: u32 = 0x000F_172A;
+const COLOR_CLOSE_BTN_BG: u32 = 0x0033_4155;
+const COLOR_CLOSE_BTN_FOCUSED: u32 = 0x0099_1B1B;
 const COLOR_TEXT_PRIMARY: u32 = 0x00F8_FAFC;
 const COLOR_TEXT_MUTED: u32 = 0x0094_A3B8;
+const COLOR_METER_BG: u32 = 0x001E_293B;
+const COLOR_METER_LOW: u32 = 0x0022_C55E;
+const COLOR_METER_MED: u32 = 0x00F5_9E0B;
+const COLOR_METER_HIGH: u32 = 0x00EF_4444;
+const COLOR_SAK_READY_BG: u32 = 0x0016_4E63;
 
-/// Returns the unspoofable border color and badge text for `tier`.
+const CURSOR_W: usize = CURSOR_SPRITE_W as usize;
+const CURSOR_H: usize = CURSOR_SPRITE_H as usize;
+
+/// Returns the unspoofable border color, badge text, and short tag for `tier`.
 #[inline]
 pub const fn trust_chrome(tier: TrustTier) -> (u32, &'static str) {
     match tier {
-        TrustTier::Kernel | TrustTier::System => (COLOR_BORDER_SYSTEM, "[SYSTEM]"),
+        TrustTier::Kernel => (COLOR_BORDER_KERNEL, "[KERNEL]"),
+        TrustTier::System => (COLOR_BORDER_SYSTEM, "[SYSTEM]"),
         TrustTier::User => (COLOR_BORDER_USER, "[USER]"),
-        TrustTier::Untrusted => (COLOR_BORDER_UNTRUSTED, "[UNTRUSTED / L2]"),
+        TrustTier::Untrusted => (COLOR_BORDER_UNTRUSTED, "[UNTRUSTED]"),
+    }
+}
+
+#[inline]
+const fn trust_short_tag(tier: TrustTier) -> &'static str {
+    match tier {
+        TrustTier::Kernel => "KRN",
+        TrustTier::System => "SYS",
+        TrustTier::User => "USR",
+        TrustTier::Untrusted => "L2 ",
+    }
+}
+
+#[inline]
+const fn meter_color(pct: u8) -> u32 {
+    if pct >= 80 {
+        COLOR_METER_HIGH
+    } else if pct >= 50 {
+        COLOR_METER_MED
+    } else {
+        COLOR_METER_LOW
     }
 }
 
@@ -73,11 +132,186 @@ fn bump_ud(seq: &mut u64) -> u64 {
     *seq
 }
 
+/// Live system metrics sampled from Ring-0's `SystemTelemetryPage` and `ClockVdsoPage`.
+#[derive(Clone, Debug)]
+pub struct LiveTelemetry {
+    pub online_cpus: u32,
+    pub cpu_util_pct: [u8; MAX_TELEMETRY_CPUS],
+    pub total_frames: u64,
+    pub free_frames: u64,
+    pub slab_frames: u64,
+    pub active_domains: u32,
+    pub active_vcores: u32,
+    pub running_vcores: u32,
+    pub sqpoll_total_ops: u64,
+    pub trap_total_count: u64,
+    pub irq_ipi_count: u64,
+    pub uptime_ns: u64,
+    pub wall_unix_secs: u64,
+}
+
+impl Default for LiveTelemetry {
+    fn default() -> Self {
+        Self {
+            online_cpus: 1,
+            cpu_util_pct: [0; MAX_TELEMETRY_CPUS],
+            total_frames: 0,
+            free_frames: 0,
+            slab_frames: 0,
+            active_domains: 0,
+            active_vcores: 0,
+            running_vcores: 0,
+            sqpoll_total_ops: 0,
+            trap_total_count: 0,
+            irq_ipi_count: 0,
+            uptime_ns: 0,
+            wall_unix_secs: 0,
+        }
+    }
+}
+
+impl LiveTelemetry {
+    /// Returns `(used_mib, total_mib, used_pct)`.
+    pub fn ram_mib(&self) -> (u64, u64, u8) {
+        let total_frames = self.total_frames;
+        let used_frames = total_frames.saturating_sub(self.free_frames);
+        // 4 KiB per frame -> 256 frames per MiB.
+        let total_mib = total_frames / 256;
+        let used_mib = used_frames / 256;
+        let pct = if total_frames > 0 {
+            ((used_frames.saturating_mul(100)) / total_frames).min(100) as u8
+        } else {
+            0
+        };
+        (used_mib, total_mib, pct)
+    }
+
+    /// Returns `(hours, minutes, seconds)` for the live wall clock (falling back to uptime).
+    pub fn clock_hms(&self) -> (u32, u32, u32) {
+        let secs = if self.wall_unix_secs > 0 {
+            self.wall_unix_secs
+        } else {
+            self.uptime_ns / 1_000_000_000
+        };
+        let day = (secs % 86_400) as u32;
+        (day / 3600, (day % 3600) / 60, day % 60)
+    }
+}
+
+/// Save-under overlay storing the pixels beneath the software mouse cursor sprite so moving
+/// the cursor never leaves trails and only dirties two tiny 12×16 rects.
+#[derive(Clone, Debug)]
+struct CursorOverlay {
+    drawn: bool,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    saved: [u32; CURSOR_W * CURSOR_H],
+}
+
+impl CursorOverlay {
+    const fn new() -> Self {
+        Self {
+            drawn: false,
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+            saved: [0; CURSOR_W * CURSOR_H],
+        }
+    }
+
+    fn restore(&mut self, canvas: &mut Canvas<'_>) {
+        if !self.drawn {
+            return;
+        }
+        let cw = canvas.width();
+        let ch = canvas.height();
+        let stride = canvas.stride() as usize;
+        let pixels = canvas.pixels_mut();
+        let max_w = self.w.min(cw.saturating_sub(self.x)) as usize;
+        let max_h = self.h.min(ch.saturating_sub(self.y)) as usize;
+        for row in 0..max_h {
+            let dst_off = ((self.y as usize) + row) * stride + (self.x as usize);
+            let src_off = row * CURSOR_W;
+            pixels[dst_off..dst_off + max_w]
+                .copy_from_slice(&self.saved[src_off..src_off + max_w]);
+        }
+        if max_w > 0 && max_h > 0 {
+            canvas.mark_dirty(self.x, self.y, max_w as u32, max_h as u32);
+        }
+        self.drawn = false;
+    }
+
+    fn draw(&mut self, canvas: &mut Canvas<'_>, x: u32, y: u32) {
+        let cw = canvas.width();
+        let ch = canvas.height();
+        if x >= cw || y >= ch {
+            self.drawn = false;
+            return;
+        }
+        let draw_w = CURSOR_SPRITE_W.min(cw - x) as usize;
+        let draw_h = CURSOR_SPRITE_H.min(ch - y) as usize;
+        let stride = canvas.stride() as usize;
+        {
+            let pixels = canvas.pixels();
+            for row in 0..draw_h {
+                let dst_off = ((y as usize) + row) * stride + (x as usize);
+                let save_off = row * CURSOR_W;
+                self.saved[save_off..save_off + draw_w]
+                    .copy_from_slice(&pixels[dst_off..dst_off + draw_w]);
+            }
+        }
+        canvas.draw_cursor_sprite(x, y);
+        self.x = x;
+        self.y = y;
+        self.w = draw_w as u32;
+        self.h = draw_h as u32;
+        self.drawn = true;
+    }
+}
+
+/// Action requested by [`Compositor::handle_input_event`] so `fb-svc` can perform redraws or
+/// teardown a closed surface cleanly with `SystemRing` access.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputOutcome {
+    pub redraw_all: bool,
+    pub redraw_chrome: bool,
+    pub cursor_moved: bool,
+    pub close_surface_id: Option<u32>,
+}
+
+/// Clickable rectangle helper `(x, y, w, h)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HitRect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+impl HitRect {
+    #[inline]
+    const fn new(x: u32, y: u32, w: u32, h: u32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    #[inline]
+    const fn contains(&self, px: u32, py: u32) -> bool {
+        px >= self.x
+            && py >= self.y
+            && px < self.x.saturating_add(self.w)
+            && py < self.y.saturating_add(self.h)
+    }
+}
+
 /// Single tiled compositor window backed by an optional zero-copy read-only `MemoryObject`.
 pub struct SurfaceEntry {
     pub id: u32,
     pub title: String,
     pub trust_tier: TrustTier,
+    pub workspace: u8,
     pub x: u32,
     pub y: u32,
     pub w: u32,
@@ -93,15 +327,17 @@ pub struct SurfaceEntry {
     pub mapped_va: u64,
     pub mapped_len: u64,
     pub focused: bool,
+    pub pending_resize: Option<(u32, u32)>,
     pub input_queue: VecDeque<FbInputEvent>,
 }
 
 impl SurfaceEntry {
-    fn new(id: u32, title: &str, trust_tier: TrustTier, req_w: u32, req_h: u32) -> Self {
+    fn new(id: u32, title: &str, trust_tier: TrustTier, workspace: u8, req_w: u32, req_h: u32) -> Self {
         Self {
             id,
             title: String::from(title),
             trust_tier,
+            workspace,
             x: 0,
             y: 0,
             w: 0,
@@ -117,16 +353,31 @@ impl SurfaceEntry {
             mapped_va: 0,
             mapped_len: 0,
             focused: false,
+            pending_resize: None,
             input_queue: VecDeque::new(),
         }
     }
 
     #[inline]
     fn contains_point(&self, px: u32, py: u32) -> bool {
-        px >= self.x
+        self.w > 0
+            && self.h > 0
+            && px >= self.x
             && py >= self.y
             && px < self.x.saturating_add(self.w)
             && py < self.y.saturating_add(self.h)
+    }
+
+    /// Hit-box for the `[x]` close button in the top-right corner of the title bar.
+    #[inline]
+    fn close_button_rect(&self) -> HitRect {
+        if self.w < BORDER_THICKNESS * 2 + 24 || self.h < BORDER_THICKNESS * 2 + TITLE_BAR_HEIGHT {
+            return HitRect::default();
+        }
+        let tx = self.x + BORDER_THICKNESS;
+        let ty = self.y + BORDER_THICKNESS;
+        let tw = self.w - BORDER_THICKNESS * 2;
+        HitRect::new(tx + tw - 22, ty + 2, 18, TITLE_BAR_HEIGHT.saturating_sub(4))
     }
 
     fn push_input(&mut self, ev: FbInputEvent) {
@@ -135,6 +386,12 @@ impl SurfaceEntry {
         }
         self.input_queue.push_back(ev);
     }
+
+    /// Returns `true` if this surface is a privileged admin surface (`Kernel` or `System`).
+    #[inline]
+    const fn is_admin_surface(&self) -> bool {
+        matches!(self.trust_tier, TrustTier::Kernel | TrustTier::System)
+    }
 }
 
 /// Tiled Capability Compositor state owned by `fb-svc`.
@@ -142,9 +399,15 @@ pub struct Compositor {
     surfaces: Vec<SurfaceEntry>,
     cap_slots_in_use: [bool; MAX_SURFACES],
     next_surface_id: u32,
+    active_workspace: u8,
     sak_active: bool,
+    dashboard_open: bool,
+    privileged_channel: bool,
     cursor_x: i32,
     cursor_y: i32,
+    cursor_overlay: CursorOverlay,
+    clipboard: Vec<u8>,
+    telemetry: LiveTelemetry,
     endpoint_cap: CapId,
 }
 
@@ -154,11 +417,23 @@ impl Compositor {
             surfaces: Vec::with_capacity(MAX_SURFACES),
             cap_slots_in_use: [false; MAX_SURFACES],
             next_surface_id: 1,
+            active_workspace: 0,
             sak_active: false,
+            dashboard_open: false,
+            privileged_channel: false,
             cursor_x: (screen_w / 2) as i32,
             cursor_y: (screen_h / 2) as i32,
+            cursor_overlay: CursorOverlay::new(),
+            clipboard: Vec::new(),
+            telemetry: LiveTelemetry::default(),
             endpoint_cap,
         }
+    }
+
+    /// Enables or disables privileged `TrustTier` (`Kernel`/`System`) creation on this channel.
+    #[allow(dead_code)]
+    pub fn set_privileged_channel(&mut self, allow: bool) {
+        self.privileged_channel = allow;
     }
 
     #[inline]
@@ -167,12 +442,78 @@ impl Compositor {
     }
 
     #[inline]
+    pub fn has_active_surfaces(&self) -> bool {
+        !self.surfaces.is_empty()
+    }
+
+    #[inline]
     pub const fn sak_active(&self) -> bool {
         self.sak_active
     }
 
+    #[inline]
+    pub const fn dashboard_open(&self) -> bool {
+        self.dashboard_open
+    }
+
+    #[inline]
+    pub const fn active_workspace(&self) -> u8 {
+        self.active_workspace
+    }
+
     pub fn focused_surface_id(&self) -> Option<u32> {
-        self.surfaces.iter().find(|s| s.focused).map(|s| s.id)
+        self.surfaces
+            .iter()
+            .find(|s| s.focused && s.workspace == self.active_workspace)
+            .map(|s| s.id)
+    }
+
+    /// Updates the compositor's live telemetry snapshot used by the top bar and dashboard drawer.
+    pub fn set_telemetry(&mut self, telemetry: LiveTelemetry) {
+        self.telemetry = telemetry;
+    }
+
+    /// Returns the effective width of the dashboard drawer when open (0 when closed).
+    #[inline]
+    pub fn effective_drawer_width(&self, screen_w: u32) -> u32 {
+        if !self.dashboard_open {
+            0
+        } else if screen_w <= DASHBOARD_WIDTH + 64 {
+            screen_w / 2
+        } else {
+            DASHBOARD_WIDTH
+        }
+    }
+
+    /// Returns the safe unmanaged background region `(x, y, w, h)` for legacy raw-FB RPCs
+    /// when no managed surfaces are active, or `None` if managed surfaces exist.
+    pub fn legacy_drawable_bounds(&self, screen_w: u32, screen_h: u32) -> Option<(u32, u32, u32, u32)> {
+        if self.has_active_surfaces() {
+            return None;
+        }
+        let usable_w = screen_w.saturating_sub(self.effective_drawer_width(screen_w));
+        let usable_h = screen_h.saturating_sub(TOP_BAR_HEIGHT);
+        Some((0, TOP_BAR_HEIGHT, usable_w, usable_h))
+    }
+
+    /// Restores pixels underneath the cursor before drawing directly onto `canvas`.
+    pub fn begin_canvas_update(&mut self, canvas: &mut Canvas<'_>) {
+        self.cursor_overlay.restore(canvas);
+    }
+
+    /// Draws the crisp mouse pointer sprite on top of `canvas` at `(cursor_x, cursor_y)`.
+    pub fn finish_canvas_update(&mut self, canvas: &mut Canvas<'_>) {
+        let cx = self.cursor_x.max(0) as u32;
+        let cy = self.cursor_y.max(0) as u32;
+        self.cursor_overlay.draw(canvas, cx, cy);
+    }
+
+    /// Updates only the mouse pointer overlay position on `canvas` (zero full-frame redraw).
+    pub fn refresh_cursor(&mut self, canvas: &mut Canvas<'_>) {
+        self.cursor_overlay.restore(canvas);
+        let cx = self.cursor_x.max(0) as u32;
+        let cy = self.cursor_y.max(0) as u32;
+        self.cursor_overlay.draw(canvas, cx, cy);
     }
 
     fn alloc_cap_slot(&mut self) -> Option<(usize, CapId)> {
@@ -191,12 +532,14 @@ impl Compositor {
         }
     }
 
-    /// Creates a new tiled surface, focuses it, and re-tiles all surfaces.
+    /// Creates a new tiled surface on the active workspace, enforcing unspoofable `TrustTier`
+    /// clamping (`>= TrustTier::User` unless `privileged_channel` is authorized), focuses it,
+    /// and re-tiles all visible surfaces.
     pub fn create_surface(
         &mut self,
         width: u32,
         height: u32,
-        trust_tier: TrustTier,
+        requested_tier: TrustTier,
         title: &str,
         screen_w: u32,
         screen_h: u32,
@@ -204,17 +547,67 @@ impl Compositor {
         if width == 0 || height == 0 || self.surfaces.len() >= MAX_SURFACES {
             return Err(errno::ERR_NOMEM);
         }
+        let tier = clamp_client_trust_tier(requested_tier, self.privileged_channel);
         let id = self.next_surface_id;
         self.next_surface_id = self.next_surface_id.wrapping_add(1).max(1);
 
+        let ws = self.active_workspace;
         for s in &mut self.surfaces {
-            s.focused = false;
+            if s.workspace == ws {
+                s.focused = false;
+            }
         }
-        let mut entry = SurfaceEntry::new(id, title, trust_tier, width, height);
+        let mut entry = SurfaceEntry::new(id, title, tier, ws, width, height);
         entry.focused = true;
         self.surfaces.push(entry);
         self.retile(screen_w, screen_h);
         Ok(id)
+    }
+
+    /// Queries the current compositor tile content dimensions `(content_w, content_h)` for
+    /// `surface_id`.
+    pub fn surface_content_size(&self, surface_id: u32) -> Result<(u32, u32), i64> {
+        let s = self
+            .surfaces
+            .iter()
+            .find(|s| s.id == surface_id)
+            .ok_or(errno::ERR_INVAL)?;
+        Ok((s.content_w, s.content_h))
+    }
+
+    /// Toggles or sets the right-hand live Dashboard Drawer (`mode`: `0`=toggle, `1`=open, `2`=close),
+    /// re-tiling active workspace surfaces and queueing `INPUT_EVENT_RESIZE` notifications.
+    pub fn set_dashboard_mode(&mut self, mode: u64, screen_w: u32, screen_h: u32) -> bool {
+        let next = match mode {
+            1 => true,
+            2 => false,
+            _ => !self.dashboard_open,
+        };
+        if next != self.dashboard_open {
+            self.dashboard_open = next;
+            self.retile(screen_w, screen_h);
+        }
+        self.dashboard_open
+    }
+
+    /// Switches the active workspace (`0..WORKSPACE_COUNT`), re-tiling windows on the target
+    /// workspace and restoring focus if needed.
+    pub fn switch_workspace(&mut self, ws: u8, screen_w: u32, screen_h: u32) -> bool {
+        if ws >= WORKSPACE_COUNT || ws == self.active_workspace {
+            return false;
+        }
+        self.active_workspace = ws;
+        let has_focused = self
+            .surfaces
+            .iter()
+            .any(|s| s.workspace == ws && s.focused);
+        if !has_focused {
+            if let Some(last) = self.surfaces.iter_mut().rev().find(|s| s.workspace == ws) {
+                last.focused = true;
+            }
+        }
+        self.retile(screen_w, screen_h);
+        true
     }
 
     /// Claims an escrowed read-only `MemoryObject` capability via `OP_CAP_RECV`, maps it
@@ -244,21 +637,13 @@ impl Compositor {
             .position(|s| s.id == surface_id)
             .ok_or(errno::ERR_INVAL)?;
 
-        // Allocate a fresh CSpace slot before releasing any existing mapping so errors leave
-        // the prior surface intact.
         let (pool_idx, dst_cap) = self.alloc_cap_slot().ok_or(errno::ERR_NOMEM)?;
 
-        // Step 1: Claim the client's read-only MemoryObject grant from kernel escrow.
         let recv_cqe = sys.submit_sync(Sqe {
             opcode: opcode::OP_CAP_RECV,
             cap_or_grant: self.endpoint_cap.raw(),
             user_data: bump_ud(next_ud),
-            args: [
-                grant_id as u64,
-                dst_cap.raw() as u64,
-                escrow_seq_token,
-                0,
-            ],
+            args: [grant_id as u64, dst_cap.raw() as u64, escrow_seq_token, 0],
             ..Sqe::default()
         });
         match recv_cqe {
@@ -273,7 +658,6 @@ impl Compositor {
             }
         }
 
-        // Step 2: Map the MemoryObject read-only at a kernel-chosen ASLR VA (`va = 0`).
         let map_cqe = sys.submit_sync(Sqe {
             opcode: opcode::OP_MEM_MAP,
             cap_or_grant: dst_cap.raw(),
@@ -306,7 +690,6 @@ impl Compositor {
             return Err(errno::ERR_INVAL);
         }
 
-        // Release any previously attached MemoryObject cleanly.
         let prev = {
             let s = &mut self.surfaces[pos];
             let old = (s.cap_pool_idx, s.mem_cap, s.mapped_va, s.mapped_len);
@@ -359,7 +742,12 @@ impl Compositor {
         }
 
         if removed.focused {
-            if let Some(last) = self.surfaces.last_mut() {
+            if let Some(last) = self
+                .surfaces
+                .iter_mut()
+                .rev()
+                .find(|s| s.workspace == removed.workspace)
+            {
                 last.focused = true;
             }
         }
@@ -377,41 +765,110 @@ impl Compositor {
         self.cap_slots_in_use.fill(false);
     }
 
-    /// Switches input focus to `surface_id`.
-    pub fn set_focus(&mut self, surface_id: u32) -> Result<(), i64> {
-        if !self.surfaces.iter().any(|s| s.id == surface_id) {
-            return Err(errno::ERR_INVAL);
-        }
-        for s in &mut self.surfaces {
-            s.focused = s.id == surface_id;
-        }
-        Ok(())
-    }
-
-    /// Cycles input focus to the next tiled window (`Alt+Tab`). Returns `true` if focus changed.
-    pub fn focus_next(&mut self) -> bool {
-        if self.surfaces.len() < 2 {
-            return false;
-        }
-        let cur = self
+    /// Switches input focus to `surface_id` (and switches workspace if `surface_id` lives on
+    /// another workspace). Returns `Ok(true)` if the workspace changed and a full redraw is needed.
+    pub fn set_focus(
+        &mut self,
+        surface_id: u32,
+        screen_w: u32,
+        screen_h: u32,
+    ) -> Result<bool, i64> {
+        let target_ws = self
             .surfaces
             .iter()
-            .position(|s| s.focused)
+            .find(|s| s.id == surface_id)
+            .map(|s| s.workspace)
+            .ok_or(errno::ERR_INVAL)?;
+        let ws_changed = target_ws != self.active_workspace;
+        self.active_workspace = target_ws;
+        for s in &mut self.surfaces {
+            if s.workspace == target_ws {
+                s.focused = s.id == surface_id;
+            }
+        }
+        if ws_changed {
+            self.retile(screen_w, screen_h);
+        }
+        Ok(ws_changed)
+    }
+
+    /// Cycles input focus to the next tiled window on the active workspace (`Alt+Tab`).
+    pub fn focus_next(&mut self) -> bool {
+        let ws = self.active_workspace;
+        let visible: Vec<usize> = self
+            .surfaces
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.workspace == ws)
+            .map(|(i, _)| i)
+            .collect();
+        if visible.len() < 2 {
+            return false;
+        }
+        let cur_pos = visible
+            .iter()
+            .position(|&idx| self.surfaces[idx].focused)
             .unwrap_or(0);
-        let next = (cur + 1) % self.surfaces.len();
-        for (i, s) in self.surfaces.iter_mut().enumerate() {
-            s.focused = i == next;
+        let next_idx = visible[(cur_pos + 1) % visible.len()];
+        for &idx in &visible {
+            self.surfaces[idx].focused = idx == next_idx;
         }
         true
     }
 
-    /// Recomputes tiling geometry for all windows:
-    /// - 1 window: full workspace
-    /// - 2 windows: crisp side-by-side split
-    /// - 3–4 windows: 2×2 grid
-    /// - 5–8 windows: 4×2 grid
+    /// Writes `data` (up to `MAX_CLIPBOARD_BYTES`) into the compositor-owned capability
+    /// clipboard, strictly gated to the currently focused surface on the active workspace
+    /// (and blocked for non-admin surfaces when SAK is active).
+    pub fn clipboard_set(&mut self, surface_id: u32, data: &[u8]) -> Result<(), i64> {
+        if data.len() > MAX_CLIPBOARD_BYTES {
+            return Err(errno::ERR_INVAL);
+        }
+        let Some(surface) = self
+            .surfaces
+            .iter()
+            .find(|s| s.id == surface_id && s.focused && s.workspace == self.active_workspace)
+        else {
+            return Err(errno::ERR_PERM);
+        };
+        if self.sak_active && !surface.is_admin_surface() {
+            return Err(errno::ERR_PERM);
+        }
+        self.clipboard.clear();
+        self.clipboard.extend_from_slice(data);
+        Ok(())
+    }
+
+    /// Reads the compositor-owned capability clipboard into `dst`, strictly gated to the
+    /// currently focused surface on the active workspace (and blocked during SAK for non-admin).
+    pub fn clipboard_get(&self, surface_id: u32, dst: &mut [u8]) -> Result<usize, i64> {
+        let Some(surface) = self
+            .surfaces
+            .iter()
+            .find(|s| s.id == surface_id && s.focused && s.workspace == self.active_workspace)
+        else {
+            return Err(errno::ERR_PERM);
+        };
+        if self.sak_active && !surface.is_admin_surface() {
+            return Err(errno::ERR_PERM);
+        }
+        let n = self.clipboard.len().min(dst.len());
+        dst[..n].copy_from_slice(&self.clipboard[..n]);
+        Ok(n)
+    }
+
+    /// Recomputes tiling geometry for all surfaces on the active workspace (reserving room
+    /// for the `32px` top bar and the `260px` dashboard drawer when open), and enqueues
+    /// `INPUT_EVENT_RESIZE` (`kind = 5`) whenever a surface's content dimensions change.
     pub fn retile(&mut self, screen_w: u32, screen_h: u32) {
-        let count = self.surfaces.len();
+        let ws = self.active_workspace;
+        let visible_indices: Vec<usize> = self
+            .surfaces
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.workspace == ws)
+            .map(|(i, _)| i)
+            .collect();
+        let count = visible_indices.len();
         if count == 0 {
             return;
         }
@@ -423,9 +880,11 @@ impl Compositor {
             _ => (4, 2),
         };
 
+        let drawer_w = self.effective_drawer_width(screen_w);
+        let avail_w = screen_w.saturating_sub(drawer_w);
         let ws_x = WINDOW_GAP;
         let ws_y = TOP_BAR_HEIGHT.saturating_add(WINDOW_GAP);
-        let ws_w = screen_w.saturating_sub(WINDOW_GAP * 2);
+        let ws_w = avail_w.saturating_sub(WINDOW_GAP * 2);
         let ws_h = screen_h.saturating_sub(ws_y.saturating_add(WINDOW_GAP));
 
         let total_gap_x = WINDOW_GAP.saturating_mul(cols.saturating_sub(1));
@@ -433,13 +892,12 @@ impl Compositor {
         let tile_w = ws_w.saturating_sub(total_gap_x) / cols;
         let tile_h = ws_h.saturating_sub(total_gap_y) / rows;
 
-        for (i, s) in self.surfaces.iter_mut().enumerate() {
-            let col = (i as u32) % cols;
-            let row = (i as u32) / cols;
+        for (tile_i, &surf_idx) in visible_indices.iter().enumerate() {
+            let col = (tile_i as u32) % cols;
+            let row = (tile_i as u32) / cols;
             let x = ws_x.saturating_add(col.saturating_mul(tile_w.saturating_add(WINDOW_GAP)));
             let y = ws_y.saturating_add(row.saturating_mul(tile_h.saturating_add(WINDOW_GAP)));
 
-            // Give any rounding remainder to the rightmost column / bottom row.
             let w = if col + 1 == cols {
                 ws_x.saturating_add(ws_w).saturating_sub(x)
             } else {
@@ -451,6 +909,10 @@ impl Compositor {
                 tile_h
             };
 
+            let s = &mut self.surfaces[surf_idx];
+            let old_cw = s.content_w;
+            let old_ch = s.content_h;
+
             s.x = x;
             s.y = y;
             s.w = w;
@@ -461,13 +923,21 @@ impl Compositor {
                 .saturating_add(TITLE_BAR_HEIGHT);
             s.content_w = w.saturating_sub(BORDER_THICKNESS * 2);
             s.content_h = h.saturating_sub(BORDER_THICKNESS * 2 + TITLE_BAR_HEIGHT);
+
+            if s.content_w > 0
+                && s.content_h > 0
+                && (old_cw != s.content_w || old_ch != s.content_h)
+            {
+                s.pending_resize = Some((s.content_w, s.content_h));
+            }
         }
     }
 
     /// Blits only `(dirty_x, dirty_y, dirty_w, dirty_h)` from `surface_id`'s zero-copy
-    /// read-only `MemoryObject` inside its unspoofable TrustTier frame.
+    /// read-only `MemoryObject` inside its unspoofable TrustTier frame (preserving the
+    /// mouse cursor overlay).
     pub fn present_surface_dirty(
-        &self,
+        &mut self,
         canvas: &mut Canvas<'_>,
         surface_id: u32,
         dirty_x: u32,
@@ -475,16 +945,30 @@ impl Compositor {
         dirty_w: u32,
         dirty_h: u32,
     ) -> Result<(), i64> {
-        let surface = self
+        let idx = self
             .surfaces
             .iter()
-            .find(|s| s.id == surface_id)
+            .position(|s| s.id == surface_id)
             .ok_or(errno::ERR_INVAL)?;
-        blit_surface_region(canvas, surface, dirty_x, dirty_y, dirty_w, dirty_h);
+        if self.surfaces[idx].workspace != self.active_workspace {
+            return Ok(());
+        }
+        self.begin_canvas_update(canvas);
+        blit_surface_region(canvas, &self.surfaces[idx], dirty_x, dirty_y, dirty_w, dirty_h);
+        self.finish_canvas_update(canvas);
         Ok(())
     }
 
-    /// Draws the unspoofable top system bar (`Cairn OS` + focused window + `[SAK ADMIN]`).
+    /// Computes the horizontal start of the right-hand telemetry/clock/SAK zone in the top bar.
+    fn top_bar_right_x(&self, w: u32) -> u32 {
+        // Right elements: [CPU bars 40] + gap 8 + [RAM 88] + gap 8 + [HH:MM:SS 68] + gap 6 + [SAK 46] + pad 6
+        let right_w = if w >= 600 { 270u32 } else { 150u32 };
+        w.saturating_sub(right_w)
+    }
+
+    /// Draws the unspoofable `32px` dark-slate top status bar with workspace pills, open
+    /// window tabs, focused `TrustTier` pill, live CPU/RAM meters, `HH:MM:SS` clock, and
+    /// `[SAK]` shield (or crimson SAK banner when active).
     pub fn draw_top_bar(&self, canvas: &mut Canvas<'_>) {
         let w = canvas.width();
         if w == 0 || canvas.height() < TOP_BAR_HEIGHT {
@@ -503,86 +987,552 @@ impl Compositor {
 
         canvas.fill_rect(0, 0, w, TOP_BAR_HEIGHT, bg);
         canvas.fill_rect(0, TOP_BAR_HEIGHT - 2, w, 2, accent);
-        canvas.draw_str(8, 6, "Cairn OS", COLOR_TEXT_PRIMARY, bg);
 
-        // Show focused surface badge and title.
-        let mut cursor_x = 88u32;
-        if let Some(focused) = self.surfaces.iter().find(|s| s.focused) {
-            let (badge_color, badge_text) = trust_chrome(focused.trust_tier);
-            canvas.draw_str(cursor_x, 6, badge_text, badge_color, bg);
-            cursor_x = cursor_x.saturating_add((badge_text.len() as u32) * 8 + 8);
-            if cursor_x + 16 < w {
-                canvas.draw_str(cursor_x, 6, &focused.title, COLOR_TEXT_PRIMARY, bg);
-            }
-        } else {
-            canvas.draw_str(cursor_x, 6, "Compositor Ready", COLOR_TEXT_MUTED, bg);
-        }
-
-        // Trusted-path SAK indicator on the right whenever Ctrl+] SAK is active.
         if self.sak_active {
-            let label = "[SAK ADMIN]";
-            let pill_w = (label.len() as u32) * 8 + 12;
-            let pill_x = w.saturating_sub(pill_w + 6);
-            canvas.fill_rect(pill_x, 2, pill_w, TOP_BAR_HEIGHT - 5, COLOR_TOPBAR_SAK_PILL);
-            canvas.draw_str(
-                pill_x + 6,
-                6,
-                label,
+            // Unspoofable crimson SAK ADMIN trusted-path banner.
+            let msg = "[SAK ADMIN - UNTRUSTED INPUT SUSPENDED]";
+            let pill_w = ((msg.len() as u32) * 8 + 16).min(w.saturating_sub(12));
+            let pill_x = (w.saturating_sub(pill_w)) / 2;
+            canvas.fill_rect(pill_x, 4, pill_w, TOP_BAR_HEIGHT - 10, COLOR_TOPBAR_SAK_PILL);
+            draw_str_clipped(
+                canvas,
+                pill_x + 8,
+                11,
+                pill_w.saturating_sub(16),
+                msg,
                 COLOR_TEXT_PRIMARY,
                 COLOR_TOPBAR_SAK_PILL,
             );
-        }
-    }
-
-    /// Redraws the full compositor scene (top bar, workspace backdrop, every tiled window's
-    /// unspoofable TrustTier chrome, and each attached surface's contents).
-    pub fn redraw_all(&self, canvas: &mut Canvas<'_>, backend_label: &str) {
-        if self.surfaces.is_empty() {
-            canvas.draw_cairn_banner(backend_label);
-            self.draw_top_bar(canvas);
             return;
         }
 
+        // --- LEFT: [CAIRN] badge + workspace pills [1] [2] [3] + open window tabs ---
+        let mut x = 6u32;
+        let pill_y = 5u32;
+        let pill_h = 20u32;
+        let text_y = 11u32;
+
+        // [CAIRN] badge
+        let cairn_w = 56u32;
+        canvas.fill_rounded_rect(x, pill_y, cairn_w, pill_h, 4, COLOR_TOPBAR_PILL_ACTIVE);
+        canvas.draw_str(x + 8, text_y, "CAIRN", COLOR_TEXT_PRIMARY, COLOR_TOPBAR_PILL_ACTIVE);
+        x += cairn_w + 8;
+
+        // Workspace pills [1] [2] [3]
+        for ws in 0..WORKSPACE_COUNT {
+            let ws_w = 24u32;
+            let active = ws == self.active_workspace;
+            let has_win = self.surfaces.iter().any(|s| s.workspace == ws);
+            let pbg = if active {
+                COLOR_TOPBAR_ACCENT
+            } else {
+                COLOR_TOPBAR_PILL_BG
+            };
+            let pfg = if active {
+                COLOR_DESKTOP_BG
+            } else if has_win {
+                COLOR_TEXT_PRIMARY
+            } else {
+                COLOR_TEXT_MUTED
+            };
+            canvas.fill_rounded_rect(x, pill_y, ws_w, pill_h, 4, pbg);
+            let digit = (b'1' + ws) as char;
+            canvas.draw_char(x + 8, text_y, digit, pfg, pbg);
+            if has_win && !active {
+                canvas.fill_rect(x + 10, pill_y + pill_h - 3, 4, 2, COLOR_TOPBAR_ACCENT);
+            }
+            x += ws_w + 4;
+        }
+        x += 4;
+
+        // --- RIGHT: CPU mini-bars + RAM bar + HH:MM:SS clock + [SAK] shield ---
+        let right_start = self.top_bar_right_x(w);
+        let mut rx = w.saturating_sub(6);
+
+        // [SAK] shield badge (46px)
+        let sak_w = 46u32;
+        rx = rx.saturating_sub(sak_w);
+        canvas.fill_rect(rx, pill_y, sak_w, pill_h, COLOR_SAK_READY_BG);
+        canvas.draw_rect_outline(rx, pill_y, sak_w, pill_h, COLOR_TOPBAR_ACCENT);
+        canvas.draw_str(rx + 3, text_y, "[SAK]", COLOR_TEXT_PRIMARY, COLOR_SAK_READY_BG);
+
+        // Live HH:MM:SS wall clock (68px)
+        rx = rx.saturating_sub(6);
+        let clock_w = 68u32;
+        rx = rx.saturating_sub(clock_w);
+        let (hh, mm, ss) = self.telemetry.clock_hms();
+        let mut clock_buf = [0u8; 8];
+        format_hms(&mut clock_buf, hh, mm, ss);
+        if let Ok(cs) = core::str::from_utf8(&clock_buf) {
+            canvas.fill_rect(rx, pill_y, clock_w, pill_h, COLOR_TOPBAR_PILL_BG);
+            canvas.draw_str(rx + 2, text_y, cs, COLOR_TEXT_PRIMARY, COLOR_TOPBAR_PILL_BG);
+        }
+
+        if w >= 600 {
+            // RAM usage mini-bar (90px)
+            rx = rx.saturating_sub(6);
+            let ram_w = 90u32;
+            rx = rx.saturating_sub(ram_w);
+            let (used_mib, total_mib, ram_pct) = self.telemetry.ram_mib();
+            canvas.fill_rect(rx, pill_y, ram_w, pill_h, COLOR_TOPBAR_PILL_BG);
+            let mut ram_buf = [0u8; 16];
+            let ram_len = format_ram_short(&mut ram_buf, used_mib, total_mib);
+            if let Ok(rs) = core::str::from_utf8(&ram_buf[..ram_len]) {
+                draw_str_clipped(
+                    canvas,
+                    rx + 4,
+                    pill_y + 3,
+                    ram_w.saturating_sub(8),
+                    rs,
+                    COLOR_TEXT_MUTED,
+                    COLOR_TOPBAR_PILL_BG,
+                );
+            }
+            // Bottom mini progress bar inside RAM pill
+            let bar_x = rx + 4;
+            let bar_y = pill_y + pill_h - 5;
+            let bar_w = ram_w.saturating_sub(8);
+            canvas.fill_rect(bar_x, bar_y, bar_w, 3, COLOR_DESKTOP_BG);
+            let fill_w = (bar_w.saturating_mul(ram_pct as u32)) / 100;
+            if fill_w > 0 {
+                canvas.fill_rect(bar_x, bar_y, fill_w, 3, meter_color(ram_pct));
+            }
+
+            // Live CPU load mini-bars (42px)
+            rx = rx.saturating_sub(6);
+            let cpu_w = 42u32;
+            rx = rx.saturating_sub(cpu_w);
+            canvas.fill_rect(rx, pill_y, cpu_w, pill_h, COLOR_TOPBAR_PILL_BG);
+            let cpu_n = (self.telemetry.online_cpus as usize).clamp(1, 8);
+            let slot_w = (cpu_w.saturating_sub(6)) / (cpu_n as u32);
+            let bar_w = slot_w.saturating_sub(1).max(2);
+            let max_bar_h = pill_h.saturating_sub(6);
+            for i in 0..cpu_n {
+                let pct = self.telemetry.cpu_util_pct[i];
+                let bx = rx + 3 + (i as u32) * slot_w;
+                let bh = ((max_bar_h.saturating_mul(pct as u32)) / 100).max(2);
+                let by = pill_y + pill_h - 3 - bh;
+                canvas.fill_rect(bx, pill_y + 3, bar_w, max_bar_h, COLOR_DESKTOP_BG);
+                canvas.fill_rect(bx, by, bar_w, bh, meter_color(pct));
+            }
+        }
+
+        // --- CENTER / LEFT-CENTER: Window tab pills + Focused TrustTier pill & title ---
+        let avail_mid_end = right_start.saturating_sub(6);
+        let ws_surfaces: Vec<&SurfaceEntry> = self
+            .surfaces
+            .iter()
+            .filter(|s| s.workspace == self.active_workspace)
+            .collect();
+
+        if ws_surfaces.is_empty() {
+            if x + 128 < avail_mid_end {
+                canvas.draw_str(x + 4, text_y, "Compositor Ready", COLOR_TEXT_MUTED, bg);
+            }
+            return;
+        }
+
+        // Draw open window tab pills on the left
+        for s in &ws_surfaces {
+            let tab_w = 68u32;
+            if x + tab_w + 8 > avail_mid_end {
+                break;
+            }
+            let (tier_color, _) = trust_chrome(s.trust_tier);
+            let tbg = if s.focused {
+                COLOR_TITLE_FOCUSED_BG
+            } else {
+                COLOR_TOPBAR_BORDER
+            };
+            canvas.fill_rect(x, pill_y, tab_w, pill_h, tbg);
+            canvas.fill_rect(x, pill_y, 3, pill_h, tier_color);
+            draw_str_clipped(
+                canvas,
+                x + 6,
+                text_y,
+                tab_w.saturating_sub(9),
+                &s.title,
+                if s.focused {
+                    COLOR_TEXT_PRIMARY
+                } else {
+                    COLOR_TEXT_MUTED
+                },
+                tbg,
+            );
+            x += tab_w + 4;
+        }
+
+        // Focused surface TrustTier pill + title in remaining center space
+        if let Some(focused) = ws_surfaces.iter().find(|s| s.focused) {
+            let (tier_color, badge) = trust_chrome(focused.trust_tier);
+            let badge_w = (badge.len() as u32) * 8 + 8;
+            if x + badge_w + 8 <= avail_mid_end {
+                let cx = x + 6;
+                canvas.fill_rect(cx, pill_y, badge_w, pill_h, tier_color);
+                canvas.draw_str(cx + 4, text_y, badge, COLOR_DESKTOP_BG, tier_color);
+                let title_x = cx + badge_w + 6;
+                let rem = avail_mid_end.saturating_sub(title_x);
+                if rem >= 16 {
+                    draw_str_clipped(
+                        canvas,
+                        title_x,
+                        text_y,
+                        rem,
+                        &focused.title,
+                        COLOR_TEXT_PRIMARY,
+                        bg,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Renders the toggleable right-hand live Dashboard Drawer (`260px` wide) when open.
+    pub fn draw_dashboard_drawer(&self, canvas: &mut Canvas<'_>) {
+        if !self.dashboard_open {
+            return;
+        }
+        let sw = canvas.width();
+        let sh = canvas.height();
+        let dw = self.effective_drawer_width(sw);
+        if dw < 64 || sh <= TOP_BAR_HEIGHT + 32 {
+            return;
+        }
+        let dx = sw - dw;
+        let dy = TOP_BAR_HEIGHT;
+        let dh = sh - TOP_BAR_HEIGHT;
+        let accent = if self.sak_active {
+            COLOR_TOPBAR_SAK_PILL
+        } else {
+            COLOR_TOPBAR_ACCENT
+        };
+
+        canvas.fill_rect(dx, dy, dw, dh, COLOR_DRAWER_BG);
+        canvas.fill_rect(dx, dy, 2, dh, accent);
+
+        let pad_x = dx + 10;
+        let inner_w = dw.saturating_sub(18);
+        let mut y = dy + 8;
+
+        // Header + [x] close button
+        draw_str_clipped(
+            canvas,
+            pad_x,
+            y + 2,
+            inner_w.saturating_sub(24),
+            "SYSTEM DASHBOARD",
+            accent,
+            COLOR_DRAWER_BG,
+        );
+        let close_x = dx + dw - 24;
+        canvas.fill_rect(close_x, y, 16, 14, COLOR_CLOSE_BTN_BG);
+        canvas.draw_char(close_x + 4, y + 3, 'x', COLOR_TEXT_PRIMARY, COLOR_CLOSE_BTN_BG);
+        y += 20;
+        canvas.fill_rect(pad_x, y, inner_w, 1, COLOR_TOPBAR_BORDER);
+        y += 8;
+
+        // --- Section 1: Per-CPU Utilization Bars ---
+        canvas.draw_str(pad_x, y, "CPU CORES", COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
+        y += 12;
+        let cpu_n = (self.telemetry.online_cpus as usize).clamp(1, 8);
+        for i in 0..cpu_n {
+            if y + 14 > sh.saturating_sub(80) {
+                break;
+            }
+            let pct = self.telemetry.cpu_util_pct[i];
+            let mut lbl = [0u8; 12];
+            let lbl_len = format_cpu_label(&mut lbl, i as u32);
+            if let Ok(ls) = core::str::from_utf8(&lbl[..lbl_len]) {
+                canvas.draw_str(pad_x, y + 1, ls, COLOR_TEXT_PRIMARY, COLOR_DRAWER_BG);
+            }
+            let bar_x = pad_x + 36;
+            let bar_w = inner_w.saturating_sub(72);
+            canvas.fill_rect(bar_x, y + 1, bar_w, 8, COLOR_METER_BG);
+            let fw = (bar_w.saturating_mul(pct as u32)) / 100;
+            if fw > 0 {
+                canvas.fill_rect(bar_x, y + 1, fw, 8, meter_color(pct));
+            }
+            let mut pbuf = [0u8; 6];
+            let plen = format_pct(&mut pbuf, pct);
+            if let Ok(ps) = core::str::from_utf8(&pbuf[..plen]) {
+                canvas.draw_str(
+                    bar_x + bar_w + 4,
+                    y + 1,
+                    ps,
+                    COLOR_TEXT_MUTED,
+                    COLOR_DRAWER_BG,
+                );
+            }
+            y += 13;
+        }
+        y += 6;
+
+        // --- Section 2: RAM / Frames & Kernel Counters ---
+        if y + 66 < sh {
+            canvas.fill_rect(pad_x, y, inner_w, 1, COLOR_TOPBAR_BORDER);
+            y += 6;
+            canvas.draw_str(pad_x, y, "MEMORY & KERNEL", COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
+            y += 12;
+
+            let (used_mib, total_mib, ram_pct) = self.telemetry.ram_mib();
+            canvas.fill_rect(pad_x, y, inner_w, 8, COLOR_METER_BG);
+            let fw = (inner_w.saturating_mul(ram_pct as u32)) / 100;
+            if fw > 0 {
+                canvas.fill_rect(pad_x, y, fw, 8, meter_color(ram_pct));
+            }
+            y += 11;
+
+            let mut line = [0u8; 40];
+            let len = format_kv_ratio(&mut line, b"RAM   : ", used_mib, total_mib, b" MiB");
+            if let Ok(s) = core::str::from_utf8(&line[..len]) {
+                draw_str_clipped(canvas, pad_x, y, inner_w, s, COLOR_TEXT_PRIMARY, COLOR_DRAWER_BG);
+            }
+            y += 11;
+
+            let len = format_kv_u64(&mut line, b"FreeFr: ", self.telemetry.free_frames);
+            if let Ok(s) = core::str::from_utf8(&line[..len]) {
+                draw_str_clipped(canvas, pad_x, y, inner_w, s, COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
+            }
+            y += 11;
+
+            let len = format_kv_u64(&mut line, b"Traps : ", self.telemetry.trap_total_count);
+            if let Ok(s) = core::str::from_utf8(&line[..len]) {
+                draw_str_clipped(canvas, pad_x, y, inner_w, s, COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
+            }
+            y += 11;
+
+            let len = format_kv_u64(&mut line, b"IRQs  : ", self.telemetry.irq_ipi_count);
+            if let Ok(s) = core::str::from_utf8(&line[..len]) {
+                draw_str_clipped(canvas, pad_x, y, inner_w, s, COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
+            }
+            y += 11;
+
+            let len = format_kv_ratio(
+                &mut line,
+                b"Doms/V: ",
+                self.telemetry.active_domains as u64,
+                self.telemetry.active_vcores as u64,
+                b"",
+            );
+            if let Ok(s) = core::str::from_utf8(&line[..len]) {
+                draw_str_clipped(canvas, pad_x, y, inner_w, s, COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
+            }
+            y += 14;
+        }
+
+        // --- Section 3: Active Surfaces (Click-to-Focus) ---
+        let surf_list_start = self.drawer_surface_list_y(sh);
+        let y = y.max(surf_list_start.saturating_sub(14));
+        if y + 28 < sh {
+            canvas.fill_rect(pad_x, y, inner_w, 1, COLOR_TOPBAR_BORDER);
+            let mut sy = y + 6;
+            canvas.draw_str(pad_x, sy, "SURFACES (CLICK)", COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
+            sy += 12;
+            if self.surfaces.is_empty() {
+                canvas.draw_str(pad_x, sy, "(no windows)", COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
+            } else {
+                for s in &self.surfaces {
+                    if sy + 16 > sh.saturating_sub(82) {
+                        break;
+                    }
+                    let (tier_color, _) = trust_chrome(s.trust_tier);
+                    let row_bg = if s.focused && s.workspace == self.active_workspace {
+                        COLOR_TITLE_FOCUSED_BG
+                    } else {
+                        COLOR_DRAWER_CARD
+                    };
+                    canvas.fill_rect(pad_x, sy, inner_w, 14, row_bg);
+                    canvas.fill_rect(pad_x, sy, 3, 14, tier_color);
+                    let ws_ch = (b'1' + s.workspace) as char;
+                    canvas.draw_char(pad_x + 6, sy + 3, ws_ch, COLOR_TEXT_MUTED, row_bg);
+                    canvas.draw_str(
+                        pad_x + 18,
+                        sy + 3,
+                        trust_short_tag(s.trust_tier),
+                        tier_color,
+                        row_bg,
+                    );
+                    draw_str_clipped(
+                        canvas,
+                        pad_x + 48,
+                        sy + 3,
+                        inner_w.saturating_sub(52),
+                        &s.title,
+                        COLOR_TEXT_PRIMARY,
+                        row_bg,
+                    );
+                    sy += 16;
+                }
+            }
+        }
+
+        // --- Section 4: Shortcut Quick Reference (pinned at bottom) ---
+        let ref_h = 78u32;
+        if sh > TOP_BAR_HEIGHT + ref_h + 120 {
+            let mut ky = sh - ref_h;
+            canvas.fill_rect(pad_x, ky, inner_w, 1, COLOR_TOPBAR_BORDER);
+            ky += 6;
+            canvas.draw_str(pad_x, ky, "SHORTCUTS", COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
+            ky += 12;
+            const HINTS: [&str; 5] = [
+                "Ctrl+]   SAK Admin",
+                "Alt+D/F12 Dashboard",
+                "Alt+1..3 Workspaces",
+                "Alt+Tab  Next Win",
+                "Click[x] Close Win",
+            ];
+            for hint in HINTS {
+                draw_str_clipped(
+                    canvas,
+                    pad_x,
+                    ky,
+                    inner_w,
+                    hint,
+                    COLOR_TEXT_PRIMARY,
+                    COLOR_DRAWER_BG,
+                );
+                ky += 11;
+            }
+        }
+    }
+
+    fn drawer_surface_list_y(&self, _screen_h: u32) -> u32 {
+        let cpu_n = (self.telemetry.online_cpus as u32).clamp(1, 8);
+        TOP_BAR_HEIGHT + 8 + 20 + 8 + 12 + cpu_n * 13 + 6 + 6 + 12 + 11 + 55 + 14 + 18
+    }
+
+    /// Redraws the full compositor scene (top bar, workspace backdrop, tiled windows,
+    /// dashboard drawer, and mouse cursor overlay).
+    pub fn redraw_all(&mut self, canvas: &mut Canvas<'_>, backend_label: &str) {
+        self.begin_canvas_update(canvas);
+
         let w = canvas.width();
         let h = canvas.height();
-        canvas.fill_rect(0, TOP_BAR_HEIGHT, w, h.saturating_sub(TOP_BAR_HEIGHT), COLOR_DESKTOP_BG);
+        let ws = self.active_workspace;
+        let has_visible = self.surfaces.iter().any(|s| s.workspace == ws);
+
+        if !has_visible {
+            canvas.draw_cairn_banner(backend_label);
+            self.draw_top_bar(canvas);
+            self.draw_dashboard_drawer(canvas);
+            self.finish_canvas_update(canvas);
+            return;
+        }
+
+        let usable_w = w.saturating_sub(self.effective_drawer_width(w));
+        canvas.fill_rect(
+            0,
+            TOP_BAR_HEIGHT,
+            usable_w,
+            h.saturating_sub(TOP_BAR_HEIGHT),
+            COLOR_DESKTOP_BG,
+        );
         self.draw_top_bar(canvas);
 
         for s in &self.surfaces {
+            if s.workspace != ws {
+                continue;
+            }
             draw_window_chrome(canvas, s);
             if s.mapped_va != 0 {
                 blit_surface_region(canvas, s, 0, 0, s.buf_w, s.buf_h);
             }
         }
+        self.draw_dashboard_drawer(canvas);
+        self.finish_canvas_update(canvas);
     }
 
-    /// Redraws only window borders/titlebars and the top bar (e.g., on focus switch).
-    pub fn redraw_chrome(&self, canvas: &mut Canvas<'_>) {
+    /// Redraws only window borders/titlebars, top status bar, dashboard drawer, and cursor.
+    pub fn redraw_chrome(&mut self, canvas: &mut Canvas<'_>) {
+        self.begin_canvas_update(canvas);
         self.draw_top_bar(canvas);
+        let ws = self.active_workspace;
         for s in &self.surfaces {
-            draw_window_chrome(canvas, s);
+            if s.workspace == ws {
+                draw_window_chrome(canvas, s);
+            }
         }
+        self.draw_dashboard_drawer(canvas);
+        self.finish_canvas_update(canvas);
     }
 
-    /// Handles a hardware [`InputEvent`] from `VirtioInputDriver`, routing events strictly to
-    /// the focused surface. Returns `true` if compositor chrome/top-bar must be redrawn.
+    /// Redraws only the top status bar and dashboard drawer (for periodic 500ms live metrics).
+    pub fn redraw_live_widgets(&mut self, canvas: &mut Canvas<'_>) {
+        self.begin_canvas_update(canvas);
+        self.draw_top_bar(canvas);
+        self.draw_dashboard_drawer(canvas);
+        self.finish_canvas_update(canvas);
+    }
+
+    /// Handles a hardware [`InputEvent`] from `VirtioInputDriver`, enforcing SAK input
+    /// suspension, hotkeys (`Ctrl+]`, `F12`, `Alt+D`, `Alt+1..3`, `Alt+Tab`), click-to-focus,
+    /// titlebar `[x]` close hit-testing, top-bar & dashboard clicks, and focus-gated delivery.
     pub fn handle_input_event(
         &mut self,
         ev: InputEvent,
         screen_w: u32,
         screen_h: u32,
-    ) -> bool {
+    ) -> InputOutcome {
+        let mut out = InputOutcome::default();
         match ev {
             InputEvent::SakToggle => {
                 self.sak_active = !self.sak_active;
-                true
+                out.redraw_chrome = true;
+            }
+            InputEvent::Key {
+                code: KEY_F12,
+                pressed: true,
+                ..
+            }
+            | InputEvent::Key {
+                code: KEY_D,
+                pressed: true,
+                alt: true,
+                ..
+            } => {
+                let _ = self.set_dashboard_mode(0, screen_w, screen_h);
+                out.redraw_all = true;
+            }
+            InputEvent::Key {
+                code: KEY_1,
+                pressed: true,
+                alt: true,
+                ..
+            } => {
+                if self.switch_workspace(0, screen_w, screen_h) {
+                    out.redraw_all = true;
+                }
+            }
+            InputEvent::Key {
+                code: KEY_2,
+                pressed: true,
+                alt: true,
+                ..
+            } => {
+                if self.switch_workspace(1, screen_w, screen_h) {
+                    out.redraw_all = true;
+                }
+            }
+            InputEvent::Key {
+                code: KEY_3,
+                pressed: true,
+                alt: true,
+                ..
+            } => {
+                if self.switch_workspace(2, screen_w, screen_h) {
+                    out.redraw_all = true;
+                }
             }
             InputEvent::Key {
                 code: KEY_TAB,
                 pressed: true,
                 alt: true,
                 ..
-            } => self.focus_next(),
+            } => {
+                if self.focus_next() {
+                    out.redraw_chrome = true;
+                }
+            }
             InputEvent::Key {
                 code,
                 ascii,
@@ -591,14 +1541,23 @@ impl Compositor {
                 shift,
                 alt,
             } => {
-                if let Some(focused) = self.surfaces.iter_mut().find(|s| s.focused) {
-                    focused.push_input(FbInputEvent::key(code, ascii, pressed, ctrl, shift, alt));
+                let ws = self.active_workspace;
+                let sak = self.sak_active;
+                if let Some(focused) = self
+                    .surfaces
+                    .iter_mut()
+                    .find(|s| s.focused && s.workspace == ws)
+                {
+                    if !sak || focused.is_admin_surface() {
+                        focused.push_input(FbInputEvent::key(code, ascii, pressed, ctrl, shift, alt));
+                    }
                 }
-                false
             }
             InputEvent::PointerMove { x, y, abs } => {
                 let max_x = screen_w.saturating_sub(1) as i32;
                 let max_y = screen_h.saturating_sub(1) as i32;
+                let old_x = self.cursor_x;
+                let old_y = self.cursor_y;
                 if abs {
                     let denom = (VIRTIO_INPUT_ABS_MAX as u64) + 1;
                     let sx = ((x.clamp(0, VIRTIO_INPUT_ABS_MAX) as u64) * (screen_w as u64)) / denom;
@@ -609,62 +1568,234 @@ impl Compositor {
                     self.cursor_x = self.cursor_x.saturating_add(x).clamp(0, max_x);
                     self.cursor_y = self.cursor_y.saturating_add(y).clamp(0, max_y);
                 }
-
-                if let Some(focused) = self.surfaces.iter_mut().find(|s| s.focused) {
-                    let local_x = self.cursor_x - (focused.content_x as i32);
-                    let local_y = self.cursor_y - (focused.content_y as i32);
-                    focused.push_input(FbInputEvent::pointer_move(local_x, local_y, true));
+                if self.cursor_x != old_x || self.cursor_y != old_y {
+                    out.cursor_moved = true;
                 }
-                false
-            }
-            InputEvent::PointerButton { button, pressed } => {
-                let mut chrome_changed = false;
-                if button == 0 && pressed {
-                    let cx = self.cursor_x.max(0) as u32;
-                    let cy = self.cursor_y.max(0) as u32;
-                    if let Some(hit_idx) = self.surfaces.iter().position(|s| s.contains_point(cx, cy))
-                    {
-                        if !self.surfaces[hit_idx].focused {
-                            for (i, s) in self.surfaces.iter_mut().enumerate() {
-                                s.focused = i == hit_idx;
-                            }
-                            chrome_changed = true;
-                        }
+
+                let ws = self.active_workspace;
+                let sak = self.sak_active;
+                if let Some(focused) = self
+                    .surfaces
+                    .iter_mut()
+                    .find(|s| s.focused && s.workspace == ws)
+                {
+                    if !sak || focused.is_admin_surface() {
+                        let local_x = self.cursor_x - (focused.content_x as i32);
+                        let local_y = self.cursor_y - (focused.content_y as i32);
+                        focused.push_input(FbInputEvent::pointer_move(local_x, local_y, true));
                     }
                 }
-                if let Some(focused) = self.surfaces.iter_mut().find(|s| s.focused) {
-                    focused.push_input(FbInputEvent::pointer_button(button, pressed));
+            }
+            InputEvent::PointerButton { button, pressed } => {
+                let cx = self.cursor_x.max(0) as u32;
+                let cy = self.cursor_y.max(0) as u32;
+                if button == 0 && pressed {
+                    if self.handle_left_click(cx, cy, screen_w, screen_h, &mut out) {
+                        return out;
+                    }
                 }
-                chrome_changed
+                let ws = self.active_workspace;
+                let sak = self.sak_active;
+                if let Some(focused) = self
+                    .surfaces
+                    .iter_mut()
+                    .find(|s| s.focused && s.workspace == ws)
+                {
+                    if !sak || focused.is_admin_surface() {
+                        focused.push_input(FbInputEvent::pointer_button(button, pressed));
+                    }
+                }
+            }
+            InputEvent::PointerScroll { dy } => {
+                let ws = self.active_workspace;
+                let sak = self.sak_active;
+                if let Some(focused) = self
+                    .surfaces
+                    .iter_mut()
+                    .find(|s| s.focused && s.workspace == ws)
+                {
+                    if !sak || focused.is_admin_surface() {
+                        focused.push_input(FbInputEvent::pointer_scroll(dy));
+                    }
+                }
             }
         }
+        out
     }
 
-    /// Drains queued [`FbInputEvent`] records into `dst` ONLY if `surface_id` is currently
-    /// focused, returning bytes written. Unfocused surfaces always receive `0` bytes.
-    pub fn drain_focused_input(&mut self, surface_id: u32, dst: &mut [u8]) -> usize {
-        let Some(surface) = self
+    /// Processes compositor-level left clicks (top bar pills, dashboard drawer, window `[x]`
+    /// close button, click-to-focus). Returns `true` if the click was consumed by compositor
+    /// chrome and must NOT be forwarded to the client surface.
+    fn handle_left_click(
+        &mut self,
+        cx: u32,
+        cy: u32,
+        screen_w: u32,
+        screen_h: u32,
+        out: &mut InputOutcome,
+    ) -> bool {
+        // 1. Top bar clicks
+        if cy < TOP_BAR_HEIGHT {
+            if self.sak_active {
+                // Clicking crimson SAK bar exits SAK admin mode? Keep Ctrl+] as the
+                // hardware SAK toggle so accidental clicks don't leave SAK, just consume click.
+                return true;
+            }
+            // Right telemetry/clock/SAK zone toggles Dashboard Drawer.
+            let right_start = self.top_bar_right_x(screen_w);
+            if cx >= right_start {
+                let _ = self.set_dashboard_mode(0, screen_w, screen_h);
+                out.redraw_all = true;
+                return true;
+            }
+            // Workspace pills [1] [2] [3] at x = 70, 98, 126 (width 24)
+            let mut wx = 6u32 + 56 + 8;
+            for ws in 0..WORKSPACE_COUNT {
+                if HitRect::new(wx, 5, 24, 20).contains(cx, cy) {
+                    if self.switch_workspace(ws, screen_w, screen_h) {
+                        out.redraw_all = true;
+                    }
+                    return true;
+                }
+                wx += 28;
+            }
+            // Open window tab pills starting at x = wx + 4
+            let mut tx = wx + 4;
+            let active_ws = self.active_workspace;
+            let avail_end = right_start.saturating_sub(6);
+            let mut clicked_sid = None;
+            for s in &self.surfaces {
+                if s.workspace != active_ws {
+                    continue;
+                }
+                let tab_w = 68u32;
+                if tx + tab_w + 8 > avail_end {
+                    break;
+                }
+                if HitRect::new(tx, 5, tab_w, 20).contains(cx, cy) {
+                    clicked_sid = Some(s.id);
+                    break;
+                }
+                tx += tab_w + 4;
+            }
+            if let Some(sid) = clicked_sid {
+                if self.set_focus(sid, screen_w, screen_h).is_ok() {
+                    out.redraw_chrome = true;
+                }
+            }
+            return true;
+        }
+
+        // 2. Dashboard drawer clicks
+        let dw = self.effective_drawer_width(screen_w);
+        if dw > 0 && cx >= screen_w - dw {
+            let dx = screen_w - dw;
+            // Drawer close [x] button
+            if HitRect::new(dx + dw - 24, TOP_BAR_HEIGHT + 8, 16, 14).contains(cx, cy) {
+                let _ = self.set_dashboard_mode(2, screen_w, screen_h);
+                out.redraw_all = true;
+                return true;
+            }
+            // Active surfaces list click-to-focus
+            let list_y = self.drawer_surface_list_y(screen_h);
+            let pad_x = dx + 10;
+            let inner_w = dw.saturating_sub(18);
+            let mut sy = list_y;
+            let mut clicked_sid = None;
+            for s in &self.surfaces {
+                if sy + 16 > screen_h.saturating_sub(82) {
+                    break;
+                }
+                if HitRect::new(pad_x, sy, inner_w, 14).contains(cx, cy) {
+                    clicked_sid = Some(s.id);
+                    break;
+                }
+                sy += 16;
+            }
+            if let Some(sid) = clicked_sid {
+                if let Ok(ws_changed) = self.set_focus(sid, screen_w, screen_h) {
+                    if ws_changed {
+                        out.redraw_all = true;
+                    } else {
+                        out.redraw_chrome = true;
+                    }
+                }
+            }
+            return true;
+        }
+
+        // 3. Tiled surface hits on active workspace (titlebar [x] close button + click-to-focus)
+        let ws = self.active_workspace;
+        if let Some(hit_idx) = self
             .surfaces
-            .iter_mut()
-            .find(|s| s.id == surface_id && s.focused)
-        else {
-            return 0;
-        };
-        if surface.input_queue.is_empty() || dst.len() < FB_INPUT_EVENT_SIZE {
+            .iter()
+            .position(|s| s.workspace == ws && s.contains_point(cx, cy))
+        {
+            if self.surfaces[hit_idx].close_button_rect().contains(cx, cy) {
+                out.close_surface_id = Some(self.surfaces[hit_idx].id);
+                return true;
+            }
+            if !self.surfaces[hit_idx].focused {
+                for (i, s) in self.surfaces.iter_mut().enumerate() {
+                    if s.workspace == ws {
+                        s.focused = i == hit_idx;
+                    }
+                }
+                out.redraw_chrome = true;
+            }
+            // Click inside titlebar is consumed by chrome; click inside content passes through.
+            let content_y = self.surfaces[hit_idx].content_y;
+            if cy < content_y {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Drains queued [`FbInputEvent`] records into `dst`:
+    /// - Any pending `INPUT_EVENT_RESIZE` for `surface_id` is delivered cleanly so split-screen
+    ///   windows re-layout promptly.
+    /// - User keyboard & pointer events are strictly gated to the currently focused surface on
+    ///   the active workspace, and suspended for non-admin surfaces whenever SAK is active.
+    pub fn drain_focused_input(&mut self, surface_id: u32, dst: &mut [u8]) -> usize {
+        if dst.len() < FB_INPUT_EVENT_SIZE {
             return 0;
         }
-        let max_count = (dst.len() / FB_INPUT_EVENT_SIZE).min(surface.input_queue.len());
-        let mut batch = Vec::with_capacity(max_count);
-        for _ in 0..max_count {
-            if let Some(ev) = surface.input_queue.pop_front() {
+        let ws = self.active_workspace;
+        let sak = self.sak_active;
+        let Some(surface) = self.surfaces.iter_mut().find(|s| s.id == surface_id) else {
+            return 0;
+        };
+
+        let max_count = dst.len() / FB_INPUT_EVENT_SIZE;
+        let mut batch = Vec::with_capacity(max_count.min(32));
+
+        // Always deliver compositor-initiated geometry resize notifications.
+        if let Some((nw, nh)) = surface.pending_resize.take() {
+            batch.push(FbInputEvent::resize(nw, nh));
+        }
+
+        // Focus-gated & SAK-gated interactive input delivery.
+        let can_receive_input =
+            surface.focused && surface.workspace == ws && (!sak || surface.is_admin_surface());
+        if can_receive_input {
+            while batch.len() < max_count {
+                let Some(ev) = surface.input_queue.pop_front() else {
+                    break;
+                };
                 batch.push(ev);
             }
         }
-        encode_fb_input_events(&batch, dst)
+
+        if batch.is_empty() {
+            0
+        } else {
+            encode_fb_input_events(&batch, dst)
+        }
     }
 }
 
-/// Draws a window's unspoofable TrustTier border and title bar (never overwrites client pixels).
+/// Draws a window's unspoofable TrustTier border, title bar, badge, and `[x]` close button.
 fn draw_window_chrome(canvas: &mut Canvas<'_>, s: &SurfaceEntry) {
     if s.w < BORDER_THICKNESS * 2 || s.h < BORDER_THICKNESS * 2 + TITLE_BAR_HEIGHT {
         return;
@@ -708,21 +1839,37 @@ fn draw_window_chrome(canvas: &mut Canvas<'_>, s: &SurfaceEntry) {
         canvas.fill_rect(tx, ty + TITLE_BAR_HEIGHT - 2, tw, 2, border_color);
     }
 
-    // Trust badge + title text clipped inside title bar.
+    // Close [x] button on the right of the title bar.
+    let close_rect = s.close_button_rect();
+    if close_rect.w > 0 && close_rect.h > 0 {
+        let cbg = if s.focused {
+            COLOR_CLOSE_BTN_FOCUSED
+        } else {
+            COLOR_CLOSE_BTN_BG
+        };
+        canvas.fill_rect(close_rect.x, close_rect.y, close_rect.w, close_rect.h, cbg);
+        canvas.draw_char(
+            close_rect.x + 5,
+            close_rect.y + 4,
+            'x',
+            COLOR_TEXT_PRIMARY,
+            cbg,
+        );
+    }
+
+    // Trust badge pill + title text clipped before the close button.
     let badge_x = tx + 6;
-    let text_y = ty + 4;
+    let text_y = ty + 5;
     canvas.draw_str(badge_x, text_y, badge, border_color, title_bg);
     let title_x = badge_x.saturating_add((badge.len() as u32) * 8 + 8);
-    let title_max_chars = (tx + tw).saturating_sub(title_x + 4) / 8;
-    if title_max_chars > 0 && !s.title.is_empty() {
-        let mut shown = 0u32;
-        for ch in s.title.chars() {
-            if shown >= title_max_chars {
-                break;
-            }
-            canvas.draw_char(title_x + shown * 8, text_y, ch, title_fg, title_bg);
-            shown += 1;
-        }
+    let right_limit = if close_rect.w > 0 {
+        close_rect.x.saturating_sub(4)
+    } else {
+        tx + tw - 4
+    };
+    let avail_w = right_limit.saturating_sub(title_x);
+    if avail_w >= 8 && !s.title.is_empty() {
+        draw_str_clipped(canvas, title_x, text_y, avail_w, &s.title, title_fg, title_bg);
     }
 
     // Fill empty content area when no MemoryObject is attached yet.
@@ -734,6 +1881,24 @@ fn draw_window_chrome(canvas: &mut Canvas<'_>, s: &SurfaceEntry) {
             s.content_h,
             COLOR_SURFACE_EMPTY,
         );
+    }
+}
+
+fn draw_str_clipped(
+    canvas: &mut Canvas<'_>,
+    x: u32,
+    y: u32,
+    max_px: u32,
+    text: &str,
+    fg: u32,
+    bg: u32,
+) {
+    let max_chars = (max_px / 8) as usize;
+    if max_chars == 0 {
+        return;
+    }
+    for (i, ch) in text.chars().take(max_chars).enumerate() {
+        canvas.draw_char(x + (i as u32) * 8, y, ch, fg, bg);
     }
 }
 
@@ -842,4 +2007,249 @@ fn unmap_and_close(
         });
     }
     close_cap(sys, next_ud, cap);
+}
+
+// --- Zero-allocation formatting helpers for live status bar & dashboard ---
+
+fn push_bytes(dst: &mut [u8], pos: &mut usize, src: &[u8]) {
+    let n = src.len().min(dst.len().saturating_sub(*pos));
+    dst[*pos..*pos + n].copy_from_slice(&src[..n]);
+    *pos += n;
+}
+
+fn push_u64(dst: &mut [u8], pos: &mut usize, mut val: u64) {
+    let mut tmp = [0u8; 20];
+    let mut idx = tmp.len();
+    loop {
+        idx -= 1;
+        tmp[idx] = b'0' + (val % 10) as u8;
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    push_bytes(dst, pos, &tmp[idx..]);
+}
+
+fn format_hms(dst: &mut [u8; 8], hh: u32, mm: u32, ss: u32) {
+    dst[0] = b'0' + ((hh / 10) % 10) as u8;
+    dst[1] = b'0' + (hh % 10) as u8;
+    dst[2] = b':';
+    dst[3] = b'0' + ((mm / 10) % 10) as u8;
+    dst[4] = b'0' + (mm % 10) as u8;
+    dst[5] = b':';
+    dst[6] = b'0' + ((ss / 10) % 10) as u8;
+    dst[7] = b'0' + (ss % 10) as u8;
+}
+
+fn format_ram_short(dst: &mut [u8], used_mib: u64, total_mib: u64) -> usize {
+    let mut pos = 0usize;
+    push_u64(dst, &mut pos, used_mib);
+    push_bytes(dst, &mut pos, b"/");
+    push_u64(dst, &mut pos, total_mib);
+    push_bytes(dst, &mut pos, b"M");
+    pos
+}
+
+fn format_cpu_label(dst: &mut [u8], cpu_id: u32) -> usize {
+    let mut pos = 0usize;
+    push_bytes(dst, &mut pos, b"CPU");
+    push_u64(dst, &mut pos, cpu_id as u64);
+    pos
+}
+
+fn format_pct(dst: &mut [u8], pct: u8) -> usize {
+    let mut pos = 0usize;
+    push_u64(dst, &mut pos, pct as u64);
+    push_bytes(dst, &mut pos, b"%");
+    pos
+}
+
+fn format_kv_u64(dst: &mut [u8], prefix: &[u8], val: u64) -> usize {
+    let mut pos = 0usize;
+    push_bytes(dst, &mut pos, prefix);
+    push_u64(dst, &mut pos, val);
+    pos
+}
+
+fn format_kv_ratio(dst: &mut [u8], prefix: &[u8], a: u64, b: u64, suffix: &[u8]) -> usize {
+    let mut pos = 0usize;
+    push_bytes(dst, &mut pos, prefix);
+    push_u64(dst, &mut pos, a);
+    push_bytes(dst, &mut pos, b"/");
+    push_u64(dst, &mut pos, b);
+    push_bytes(dst, &mut pos, suffix);
+    pos
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use cairn_svc::fb::{INPUT_EVENT_RESIZE, decode_fb_input_events};
+
+    #[test]
+    fn trust_tier_clamped_and_legacy_draw_gated() {
+        let mut comp = Compositor::new(CapId::INVALID, 800, 600);
+        // No surfaces yet -> legacy drawing allowed strictly below TOP_BAR_HEIGHT.
+        assert_eq!(comp.legacy_drawable_bounds(800, 600), Some((0, TOP_BAR_HEIGHT, 800, 600 - TOP_BAR_HEIGHT)));
+
+        // Unprivileged client requesting Kernel or System is clamped to User.
+        let s1 = comp
+            .create_surface(400, 300, TrustTier::Kernel, "spoof", 800, 600)
+            .unwrap();
+        let s2 = comp
+            .create_surface(400, 300, TrustTier::System, "spoof2", 800, 600)
+            .unwrap();
+        let s3 = comp
+            .create_surface(400, 300, TrustTier::Untrusted, "sandbox", 800, 600)
+            .unwrap();
+        assert_eq!(comp.surfaces[0].trust_tier, TrustTier::User);
+        assert_eq!(comp.surfaces[1].trust_tier, TrustTier::User);
+        assert_eq!(comp.surfaces[2].trust_tier, TrustTier::Untrusted);
+
+        // Once surfaces are active, legacy raw FB drawing is denied.
+        assert_eq!(comp.legacy_drawable_bounds(800, 600), None);
+        assert_eq!(s1, 1);
+        assert_eq!(s2, 2);
+        assert_eq!(s3, 3);
+    }
+
+    #[test]
+    fn clipboard_focus_gated_and_sak_suspends_untrusted_input() {
+        let mut comp = Compositor::new(CapId::INVALID, 800, 600);
+        let s1 = comp
+            .create_surface(400, 300, TrustTier::User, "term-1", 800, 600)
+            .unwrap();
+        let s2 = comp
+            .create_surface(400, 300, TrustTier::Untrusted, "sandbox", 800, 600)
+            .unwrap();
+
+        // s2 is focused; s1 cannot read/write clipboard.
+        assert_eq!(comp.clipboard_set(s1, b"nope"), Err(errno::ERR_PERM));
+        comp.clipboard_set(s2, b"hello").unwrap();
+        let mut out = [0u8; 32];
+        assert_eq!(comp.clipboard_get(s1, &mut out), Err(errno::ERR_PERM));
+        assert_eq!(comp.clipboard_get(s2, &mut out), Ok(5));
+        assert_eq!(&out[..5], b"hello");
+
+        // Drain initial resize events from create_surface retile.
+        let mut ev_raw = [0u8; 64];
+        let _ = comp.drain_focused_input(s2, &mut ev_raw);
+
+        // Normal key delivery reaches focused s2.
+        let _ = comp.handle_input_event(
+            InputEvent::Key {
+                code: 30,
+                ascii: Some(b'a'),
+                pressed: true,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
+            800,
+            600,
+        );
+        let n = comp.drain_focused_input(s2, &mut ev_raw);
+        assert_eq!(n, FB_INPUT_EVENT_SIZE);
+
+        // Activate SAK (Ctrl+]): input & clipboard to non-admin s2 must be suspended!
+        let outcome = comp.handle_input_event(InputEvent::SakToggle, 800, 600);
+        assert!(outcome.redraw_chrome);
+        assert!(comp.sak_active());
+        assert_eq!(comp.clipboard_get(s2, &mut out), Err(errno::ERR_PERM));
+        let _ = comp.handle_input_event(
+            InputEvent::Key {
+                code: 30,
+                ascii: Some(b'b'),
+                pressed: true,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
+            800,
+            600,
+        );
+        assert_eq!(comp.drain_focused_input(s2, &mut ev_raw), 0);
+    }
+
+    #[test]
+    fn dashboard_toggle_retiles_and_emits_resize_event() {
+        let mut comp = Compositor::new(CapId::INVALID, 1024, 768);
+        let s1 = comp
+            .create_surface(640, 400, TrustTier::User, "term", 1024, 768)
+            .unwrap();
+        let (w_before, h_before) = comp.surface_content_size(s1).unwrap();
+        let mut raw = [0u8; 64];
+        let _ = comp.drain_focused_input(s1, &mut raw);
+
+        // Toggle dashboard open via Alt+D -> shrinks workspace width by DASHBOARD_WIDTH.
+        let out = comp.handle_input_event(
+            InputEvent::Key {
+                code: KEY_D,
+                ascii: Some(b'd'),
+                pressed: true,
+                ctrl: false,
+                shift: false,
+                alt: true,
+            },
+            1024,
+            768,
+        );
+        assert!(out.redraw_all);
+        assert!(comp.dashboard_open());
+        let (w_after, h_after) = comp.surface_content_size(s1).unwrap();
+        assert_eq!(w_after, w_before - DASHBOARD_WIDTH);
+        assert_eq!(h_after, h_before);
+
+        // Surface receives INPUT_EVENT_RESIZE with new dimensions!
+        let n = comp.drain_focused_input(s1, &mut raw);
+        let mut decoded = [FbInputEvent::default(); 4];
+        let count = decode_fb_input_events(&raw[..n], &mut decoded);
+        assert_eq!(count, 1);
+        assert_eq!(decoded[0].kind, INPUT_EVENT_RESIZE);
+        assert_eq!((decoded[0].x as u32, decoded[0].y as u32), (w_after, h_after));
+
+        // Render full scene + cursor overlay without panicking.
+        let mut pixels = vec![0u32; 1024 * 768];
+        let mut canvas = Canvas::new(1024, 768, 1024, &mut pixels);
+        comp.redraw_all(&mut canvas, "test-backend");
+        assert!(canvas.dirty_rect().is_some());
+    }
+
+    #[test]
+    fn titlebar_close_button_and_workspace_switch() {
+        let mut comp = Compositor::new(CapId::INVALID, 800, 600);
+        let s1 = comp
+            .create_surface(400, 300, TrustTier::User, "win1", 800, 600)
+            .unwrap();
+        let close_rect = comp.surfaces[0].close_button_rect();
+        comp.cursor_x = (close_rect.x + 4) as i32;
+        comp.cursor_y = (close_rect.y + 4) as i32;
+        let out = comp.handle_input_event(
+            InputEvent::PointerButton {
+                button: 0,
+                pressed: true,
+            },
+            800,
+            600,
+        );
+        assert_eq!(out.close_surface_id, Some(s1));
+
+        // Alt+2 switches to workspace 1 (displayed as [2]).
+        let ws_out = comp.handle_input_event(
+            InputEvent::Key {
+                code: KEY_2,
+                ascii: Some(b'2'),
+                pressed: true,
+                ctrl: false,
+                shift: false,
+                alt: true,
+            },
+            800,
+            600,
+        );
+        assert!(ws_out.redraw_all);
+        assert_eq!(comp.active_workspace(), 1);
+    }
 }

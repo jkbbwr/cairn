@@ -174,7 +174,8 @@ impl InitShellHost {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = drv.shutdown_and_unmap(sys, &mut self.next_ud);
         }
-        if let Some(vol) = self.ext4.take() {
+        if let Some(mut vol) = self.ext4.take() {
+            let _ = vol.sync_and_unmount();
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = vol.into_inner().shutdown_and_unmap(sys, &mut self.next_ud);
         }

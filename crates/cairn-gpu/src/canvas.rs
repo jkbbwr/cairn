@@ -1,8 +1,41 @@
-//! Software 2D framebuffer canvas with BGRX pixel packing, clipping, 8×8 bitmap text
-//! rendering, and dirty-rectangle tracking.
+//! Software 2D framebuffer canvas with BGRX pixel packing, alpha compositing,
+//! rounded rectangles, clipping, 8×8 and 8×16 Unicode bitmap text rendering,
+//! mouse cursor sprite rendering, and multi-rectangle dirty tracking.
 
-use crate::font::{FONT_HEIGHT, FONT_WIDTH, glyph};
+use crate::font::{
+    FONT_HEIGHT, FONT_WIDTH, GLYPH_8X16_H, GLYPH_8X16_W, glyph, glyph_8x16,
+};
 use crate::proto::VirtioGpuRect;
+
+/// Maximum number of disjoint damage rectangles tracked individually before coalescing.
+pub const MAX_DIRTY_RECTS: usize = 8;
+
+/// Width in pixels of the built-in diagonal arrow mouse cursor sprite.
+pub const CURSOR_SPRITE_W: u32 = 12;
+/// Height in pixels of the built-in diagonal arrow mouse cursor sprite.
+pub const CURSOR_SPRITE_H: u32 = 18;
+
+// 12×18 diagonal arrow cursor sprite: 0 = transparent, 1 = dark outline, 2 = white fill.
+const CURSOR_SPRITE: [[u8; CURSOR_SPRITE_W as usize]; CURSOR_SPRITE_H as usize] = [
+    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0],
+    [1, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0],
+    [1, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0],
+    [1, 2, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0],
+    [1, 2, 2, 2, 2, 2, 2, 2, 1, 0, 0, 0],
+    [1, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0, 0],
+    [1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0],
+    [1, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1],
+    [1, 2, 2, 2, 1, 2, 2, 1, 0, 0, 0, 0],
+    [1, 2, 2, 1, 0, 1, 2, 2, 1, 0, 0, 0],
+    [1, 2, 1, 0, 0, 1, 2, 2, 1, 0, 0, 0],
+    [1, 1, 0, 0, 0, 0, 1, 2, 2, 1, 0, 0],
+    [1, 0, 0, 0, 0, 0, 1, 2, 2, 1, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0],
+];
 
 /// Converts `0x00RRGGBB` RGB color into little-endian `B8G8R8X8` (`0xFFRRGGBB`).
 #[inline]
@@ -16,8 +49,34 @@ pub const fn pack_bgrx(r: u8, g: u8, b: u8) -> u32 {
     0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
 }
 
+/// Fast integer Porter-Duff "over" blend of `rgb` (`0x00RRGGBB`) with opacity `alpha`
+/// over destination `dst` (`B8G8R8X8`), preserving BGRX alpha byte `0xFF`.
+///
+/// Formula per channel: `(src * alpha + dst * (255 - alpha) + 127) / 255`.
+#[inline]
+pub const fn blend_bgrx(dst: u32, rgb: u32, alpha: u8) -> u32 {
+    if alpha == 0 {
+        return dst;
+    }
+    if alpha == 255 {
+        return rgb_to_bgrx(rgb);
+    }
+    let a = alpha as u32;
+    let inv_a = 255 - a;
+    let sr = (rgb >> 16) & 0xFF;
+    let sg = (rgb >> 8) & 0xFF;
+    let sb = rgb & 0xFF;
+    let dr = (dst >> 16) & 0xFF;
+    let dg = (dst >> 8) & 0xFF;
+    let db = dst & 0xFF;
+    let r = (sr * a + dr * inv_a + 127) / 255;
+    let g = (sg * a + dg * inv_a + 127) / 255;
+    let b = (sb * a + db * inv_a + 127) / 255;
+    0xFF00_0000 | (r << 16) | (g << 8) | b
+}
+
 /// Bounding rectangle of modified pixels tracked for incremental display flushes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DirtyRect {
     pub x: u32,
     pub y: u32,
@@ -41,6 +100,12 @@ impl DirtyRect {
         }
     }
 
+    /// Area in pixels of this rectangle.
+    #[inline]
+    pub const fn area(self) -> u64 {
+        (self.width as u64) * (self.height as u64)
+    }
+
     /// Returns the smallest bounding rectangle covering both `self` and `other`.
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -58,6 +123,29 @@ impl DirtyRect {
             width: x1.saturating_sub(x0),
             height: y1.saturating_sub(y0),
         }
+    }
+
+    /// Returns `true` if `self` and `other` overlap or share a flush edge (same span).
+    #[inline]
+    const fn can_coalesce_with(self, other: Self) -> bool {
+        let r0 = self.x.saturating_add(self.width);
+        let b0 = self.y.saturating_add(self.height);
+        let r1 = other.x.saturating_add(other.width);
+        let b1 = other.y.saturating_add(other.height);
+
+        // Strict intersection.
+        if self.x < r1 && other.x < r0 && self.y < b1 && other.y < b0 {
+            return true;
+        }
+        // Flush horizontal adjacency (e.g. consecutive characters on a line).
+        if (r0 == other.x || r1 == self.x) && self.y == other.y && self.height == other.height {
+            return true;
+        }
+        // Flush vertical adjacency (e.g. consecutive lines of equal width).
+        if (b0 == other.y || b1 == self.y) && self.x == other.x && self.width == other.width {
+            return true;
+        }
+        false
     }
 
     /// Converts this dirty rectangle into a VirtIO-GPU [`VirtioGpuRect`].
@@ -96,13 +184,15 @@ impl DirtyStorage<'_> {
 }
 
 /// 2D BGRX/BGRA pixel canvas over a caller-owned `&mut [u32]` framebuffer with automatic
-/// dirty bounding-box tracking.
+/// union and multi-rectangle (`MAX_DIRTY_RECTS`) dirty tracking.
 pub struct Canvas<'a> {
     width: u32,
     height: u32,
     stride: u32,
     pixels: &'a mut [u32],
     dirty: DirtyStorage<'a>,
+    dirty_rects: [Option<DirtyRect>; MAX_DIRTY_RECTS],
+    dirty_count: usize,
 }
 
 impl<'a> Canvas<'a> {
@@ -118,6 +208,8 @@ impl<'a> Canvas<'a> {
             stride: eff_stride,
             pixels,
             dirty: DirtyStorage::Owned(None),
+            dirty_rects: [None; MAX_DIRTY_RECTS],
+            dirty_count: 0,
         }
     }
 
@@ -136,6 +228,8 @@ impl<'a> Canvas<'a> {
             stride: eff_stride,
             pixels,
             dirty: DirtyStorage::Shared(dirty),
+            dirty_rects: [None; MAX_DIRTY_RECTS],
+            dirty_count: 0,
         }
     }
 
@@ -179,21 +273,67 @@ impl<'a> Canvas<'a> {
         self.pixels
     }
 
-    /// Returns the accumulated dirty bounding rectangle, if any pixels were modified.
+    /// Returns the accumulated union dirty bounding rectangle, if any pixels were modified.
     #[inline]
     pub fn dirty_rect(&self) -> Option<DirtyRect> {
         self.dirty.get()
     }
 
-    /// Takes and clears the accumulated dirty bounding rectangle.
+    /// Returns the number of tracked disjoint damage rectangles currently queued.
+    #[inline]
+    pub fn dirty_rect_count(&self) -> usize {
+        if self.dirty_count > 0 {
+            self.dirty_count
+        } else if self.dirty.get().is_some() {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Takes and clears the accumulated union dirty bounding rectangle (and clears the
+    /// multi-rectangle damage list).
     #[inline]
     pub fn take_dirty_rect(&mut self) -> Option<DirtyRect> {
+        self.dirty_count = 0;
+        self.dirty_rects = [None; MAX_DIRTY_RECTS];
         self.dirty.slot_mut().take()
     }
 
-    /// Clears the accumulated dirty bounding rectangle without modifying pixels.
+    /// Backward-compatible alias for [`Self::take_dirty_rect`], returning the union bounding
+    /// rectangle and clearing all damage state.
+    #[inline]
+    pub fn take_dirty(&mut self) -> Option<DirtyRect> {
+        self.take_dirty_rect()
+    }
+
+    /// Drains up to [`MAX_DIRTY_RECTS`] individual damage rectangles into `out`, returning the
+    /// count written and clearing all accumulated dirty state.
+    pub fn take_dirty_rects(&mut self, out: &mut [DirtyRect; MAX_DIRTY_RECTS]) -> usize {
+        let count = if self.dirty_count > 0 {
+            let n = self.dirty_count;
+            for i in 0..n {
+                if let Some(r) = self.dirty_rects[i].take() {
+                    out[i] = r;
+                }
+            }
+            self.dirty_count = 0;
+            *self.dirty.slot_mut() = None;
+            n
+        } else if let Some(union_rect) = self.dirty.slot_mut().take() {
+            out[0] = union_rect;
+            1
+        } else {
+            0
+        };
+        count
+    }
+
+    /// Clears all accumulated dirty tracking without modifying pixels.
     #[inline]
     pub fn clear_dirty(&mut self) {
+        self.dirty_count = 0;
+        self.dirty_rects = [None; MAX_DIRTY_RECTS];
         *self.dirty.slot_mut() = None;
     }
 
@@ -218,16 +358,60 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    #[inline]
     fn record_clipped_dirty(&mut self, x: u32, y: u32, w: u32, h: u32) {
-        let Some(rect) = DirtyRect::new(x, y, w, h) else {
+        let Some(mut rect) = DirtyRect::new(x, y, w, h) else {
             return;
         };
+
+        // Always update the union dirty bounding box.
         let slot = self.dirty.slot_mut();
         *slot = Some(match *slot {
             Some(prev) => prev.union(rect),
             None => rect,
         });
+
+        // Coalesce `rect` with any overlapping or flush-adjacent tracked rectangles.
+        loop {
+            let mut merged_any = false;
+            let mut i = 0;
+            while i < self.dirty_count {
+                if let Some(existing) = self.dirty_rects[i] {
+                    if existing.can_coalesce_with(rect) {
+                        rect = existing.union(rect);
+                        self.dirty_count -= 1;
+                        self.dirty_rects[i] = self.dirty_rects[self.dirty_count];
+                        self.dirty_rects[self.dirty_count] = None;
+                        merged_any = true;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            if !merged_any {
+                break;
+            }
+        }
+
+        if self.dirty_count < MAX_DIRTY_RECTS {
+            self.dirty_rects[self.dirty_count] = Some(rect);
+            self.dirty_count += 1;
+        } else {
+            // Overflow: merge into the slot producing the smallest bounding-box area growth.
+            let mut best_idx = 0usize;
+            let mut best_growth = u64::MAX;
+            for i in 0..MAX_DIRTY_RECTS {
+                if let Some(existing) = self.dirty_rects[i] {
+                    let growth = existing.union(rect).area().saturating_sub(existing.area());
+                    if growth < best_growth {
+                        best_growth = growth;
+                        best_idx = i;
+                    }
+                }
+            }
+            if let Some(existing) = self.dirty_rects[best_idx] {
+                self.dirty_rects[best_idx] = Some(existing.union(rect));
+            }
+        }
     }
 
     /// Reads the raw `B8G8R8X8` pixel at `(x, y)`, or `None` if out of bounds.
@@ -251,6 +435,18 @@ impl<'a> Canvas<'a> {
         self.record_clipped_dirty(x, y, 1, 1);
     }
 
+    /// Alpha-blends a single pixel at `(x, y)` in `0x00RRGGBB` color with opacity `alpha`
+    /// (`0` = transparent no-op, `255` = opaque overwrite), keeping BGRX alpha byte `0xFF`.
+    #[inline]
+    pub fn blend_pixel(&mut self, x: u32, y: u32, rgb: u32, alpha: u8) {
+        if alpha == 0 || x >= self.width || y >= self.height {
+            return;
+        }
+        let idx = (y as usize) * (self.stride as usize) + (x as usize);
+        self.pixels[idx] = blend_bgrx(self.pixels[idx], rgb, alpha);
+        self.record_clipped_dirty(x, y, 1, 1);
+    }
+
     /// Fills the entire visible canvas with `rgb` (`0x00RRGGBB`).
     pub fn clear(&mut self, rgb: u32) {
         self.fill_rect(0, 0, self.width, self.height, rgb);
@@ -268,6 +464,85 @@ impl<'a> Canvas<'a> {
         for row in cy..(cy + ch) {
             let row_start = (row as usize) * stride;
             self.pixels[row_start + x0..row_start + x1].fill(px);
+        }
+        self.record_clipped_dirty(cx, cy, cw, ch);
+    }
+
+    /// Alpha-blends rectangle `(x, y, w, h)` with `rgb` (`0x00RRGGBB`) and opacity `alpha`,
+    /// clipping cleanly to canvas bounds.
+    pub fn fill_rect_alpha(&mut self, x: u32, y: u32, w: u32, h: u32, rgb: u32, alpha: u8) {
+        if alpha == 0 {
+            return;
+        }
+        if alpha == 255 {
+            self.fill_rect(x, y, w, h, rgb);
+            return;
+        }
+        let Some((cx, cy, cw, ch)) = self.clip_rect(x, y, w, h) else {
+            return;
+        };
+        let stride = self.stride as usize;
+        let x0 = cx as usize;
+        let x1 = x0 + (cw as usize);
+        for row in cy..(cy + ch) {
+            let row_start = (row as usize) * stride;
+            for dst in &mut self.pixels[row_start + x0..row_start + x1] {
+                *dst = blend_bgrx(*dst, rgb, alpha);
+            }
+        }
+        self.record_clipped_dirty(cx, cy, cw, ch);
+    }
+
+    /// Fills a rounded rectangle `(x, y, w, h)` with corner radius `radius` and opaque color
+    /// `rgb` (`0x00RRGGBB`), clipped cleanly to canvas bounds.
+    pub fn fill_rounded_rect(&mut self, x: u32, y: u32, w: u32, h: u32, radius: u32, rgb: u32) {
+        self.fill_rounded_rect_alpha(x, y, w, h, radius, rgb, 255);
+    }
+
+    /// Fills a rounded rectangle `(x, y, w, h)` with corner radius `radius`, color `rgb`
+    /// (`0x00RRGGBB`), and opacity `alpha`, clipped cleanly to canvas bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rounded_rect_alpha(
+        &mut self,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        radius: u32,
+        rgb: u32,
+        alpha: u8,
+    ) {
+        if alpha == 0 || w == 0 || h == 0 {
+            return;
+        }
+        let r = radius.min(w / 2).min(h / 2);
+        if r == 0 {
+            self.fill_rect_alpha(x, y, w, h, rgb, alpha);
+            return;
+        }
+        let Some((cx, cy, cw, ch)) = self.clip_rect(x, y, w, h) else {
+            return;
+        };
+
+        let stride = self.stride as usize;
+        let opaque_px = rgb_to_bgrx(rgb);
+        for dy in 0..ch {
+            let inset = rounded_row_inset(dy, h, r);
+            let span_x0 = x.saturating_add(inset);
+            let span_x1 = x.saturating_add(w - inset);
+            if span_x0 >= self.width || span_x0 >= span_x1 {
+                continue;
+            }
+            let rx0 = span_x0 as usize;
+            let rx1 = span_x1.min(self.width) as usize;
+            let row_start = ((cy + dy) as usize) * stride;
+            if alpha == 255 {
+                self.pixels[row_start + rx0..row_start + rx1].fill(opaque_px);
+            } else {
+                for dst in &mut self.pixels[row_start + rx0..row_start + rx1] {
+                    *dst = blend_bgrx(*dst, rgb, alpha);
+                }
+            }
         }
         self.record_clipped_dirty(cx, cy, cw, ch);
     }
@@ -320,7 +595,7 @@ impl<'a> Canvas<'a> {
         self.record_clipped_dirty(cx, cy, cw, ch_h);
     }
 
-    /// Draws a UTF-8 string starting at `(x, y)` using the 8×8 bitmap font.
+    /// Draws a UTF-8 string starting at `(x, y)` using the legacy 8×8 bitmap font.
     ///
     /// Supports `\n` line breaks (advancing `y` by 10 pixels and resetting `x`) and clips
     /// cleanly at canvas boundaries.
@@ -347,6 +622,120 @@ impl<'a> Canvas<'a> {
             }
             cursor_x = cursor_x.saturating_add(FONT_WIDTH as u32);
         }
+    }
+
+    /// Draws a crisp 8×16 Unicode character at `(x, y)` with foreground `fg` and optional
+    /// opaque background `bg` (`None` renders transparently over existing pixels).
+    pub fn draw_char_8x16(&mut self, x: u32, y: u32, ch: char, fg: u32, bg: Option<u32>) {
+        let Some((cx, cy, cw, ch_h)) =
+            self.clip_rect(x, y, GLYPH_8X16_W as u32, GLYPH_8X16_H as u32)
+        else {
+            return;
+        };
+        let bitmap = glyph_8x16(ch);
+        let fg_px = rgb_to_bgrx(fg);
+        let stride = self.stride as usize;
+
+        match bg {
+            Some(bg_rgb) => {
+                let bg_px = rgb_to_bgrx(bg_rgb);
+                for row in 0..(ch_h as usize) {
+                    let bits = bitmap[row];
+                    let dst_row = ((cy as usize) + row) * stride + (cx as usize);
+                    for col in 0..(cw as usize) {
+                        let is_fg = ((bits >> (7 - col)) & 1) != 0;
+                        self.pixels[dst_row + col] = if is_fg { fg_px } else { bg_px };
+                    }
+                }
+                self.record_clipped_dirty(cx, cy, cw, ch_h);
+            }
+            None => {
+                let mut wrote_any = false;
+                for row in 0..(ch_h as usize) {
+                    let bits = bitmap[row];
+                    if bits == 0 {
+                        continue;
+                    }
+                    let dst_row = ((cy as usize) + row) * stride + (cx as usize);
+                    for col in 0..(cw as usize) {
+                        if ((bits >> (7 - col)) & 1) != 0 {
+                            self.pixels[dst_row + col] = fg_px;
+                            wrote_any = true;
+                        }
+                    }
+                }
+                if wrote_any {
+                    self.record_clipped_dirty(cx, cy, cw, ch_h);
+                }
+            }
+        }
+    }
+
+    /// Draws a UTF-8 string starting at `(x, y)` using the crisp 8×16 Unicode font.
+    ///
+    /// Supports `\n` line breaks (advancing `y` by 16 pixels so box-drawing rows connect
+    /// seamlessly) and `\r` carriage returns. Returns the maximum horizontal pixel width
+    /// spanned by the rendered text.
+    pub fn draw_str_8x16(
+        &mut self,
+        x: u32,
+        y: u32,
+        text: &str,
+        fg: u32,
+        bg: Option<u32>,
+    ) -> u32 {
+        let mut cursor_x = x;
+        let mut cursor_y = y;
+        let mut max_w = 0u32;
+        let line_step = GLYPH_8X16_H as u32;
+
+        for ch in text.chars() {
+            if ch == '\n' {
+                cursor_x = x;
+                cursor_y = cursor_y.saturating_add(line_step);
+                if cursor_y >= self.height {
+                    break;
+                }
+                continue;
+            }
+            if ch == '\r' {
+                cursor_x = x;
+                continue;
+            }
+            if cursor_x < self.width && cursor_y < self.height {
+                self.draw_char_8x16(cursor_x, cursor_y, ch, fg, bg);
+            }
+            cursor_x = cursor_x.saturating_add(GLYPH_8X16_W as u32);
+            let line_w = cursor_x.saturating_sub(x);
+            if line_w > max_w {
+                max_w = line_w;
+            }
+        }
+        max_w
+    }
+
+    /// Draws the crisp 12×18 diagonal arrow mouse cursor sprite with its tip hotspot at
+    /// `(x, y)` (white fill with 1-pixel dark outline), clipped cleanly to canvas bounds.
+    pub fn draw_cursor_sprite(&mut self, x: u32, y: u32) {
+        let Some((cx, cy, cw, ch)) = self.clip_rect(x, y, CURSOR_SPRITE_W, CURSOR_SPRITE_H) else {
+            return;
+        };
+        let outline_px = rgb_to_bgrx(0x000000);
+        let fill_px = rgb_to_bgrx(0xFFFFFF);
+        let stride = self.stride as usize;
+
+        for row in 0..(ch as usize) {
+            let sprite_row = &CURSOR_SPRITE[row];
+            let dst_row = ((cy as usize) + row) * stride + (cx as usize);
+            for col in 0..(cw as usize) {
+                match sprite_row[col] {
+                    1 => self.pixels[dst_row + col] = outline_px,
+                    2 => self.pixels[dst_row + col] = fill_px,
+                    _ => {}
+                }
+            }
+        }
+        self.record_clipped_dirty(cx, cy, cw, ch);
     }
 
     /// Draws a Cairn OS display status banner onto the framebuffer.
@@ -444,6 +833,37 @@ impl<'a> Canvas<'a> {
             }
         }
     }
+}
+
+/// Computes the horizontal corner inset (in pixels) for row `dy` of a rounded rectangle
+/// of height `h` and corner radius `r`, using exact integer pixel-center circle testing.
+#[inline]
+fn rounded_row_inset(dy: u32, h: u32, r: u32) -> u32 {
+    if r == 0 {
+        return 0;
+    }
+    let dist_edge = if dy < r {
+        dy
+    } else if dy >= h - r {
+        h - 1 - dy
+    } else {
+        return 0;
+    };
+    if r == 1 {
+        return if dist_edge == 0 { 1 } else { 0 };
+    }
+    let y_off = 2 * (r - dist_edge) - 1;
+    let r2 = 4 * (r as u64) * (r as u64);
+    let y2 = (y_off as u64) * (y_off as u64);
+    let mut inset = 0u32;
+    while inset < r {
+        let x_off = 2 * (r - inset) - 1;
+        if (x_off as u64) * (x_off as u64) + y2 <= r2 {
+            break;
+        }
+        inset += 1;
+    }
+    inset
 }
 
 fn push_bytes(dst: &mut [u8], pos: &mut usize, src: &[u8]) {

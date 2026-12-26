@@ -20,10 +20,11 @@ use crate::mm::frame;
 use crate::sqpoll;
 
 use super::scheduler::wake_sqpoll_core;
-use super::state::domain_meta;
+use super::state::{CORE_STATES, SHUTDOWN_PARKED_CPUS, SYSTEM_SHUTTING_DOWN, domain_meta};
 use super::{
     CONSOLE_WRITE_FLAG_INLINE, KernelRuntime, MAX_CONSOLE_RX_BUF, SYS_CQ_LEN, SYS_SQ_LEN,
 };
+use crate::arch::MAX_CPUS;
 
 impl KernelRuntime {
     pub(super) fn drain_system_sq(&mut self, domain_idx: usize, vcore_idx: usize) {
@@ -108,7 +109,8 @@ impl KernelRuntime {
                     return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
                 }
                 let exit_code = sqe.args[0] as u32;
-                crate::arch::shutdown_with_code(exit_code);
+                let do_reboot = (sqe.flags & sqe_flags::SHUTDOWN_REBOOT) != 0;
+                self.graceful_shutdown(exit_code, do_reboot);
             }
             opcode::OP_SYS_INFO => self.op_sys_info(domain_idx, sqe),
             opcode::OP_BOOT_MODULE_INFO => self.op_boot_module_info(domain_idx, sqe),
@@ -166,6 +168,55 @@ impl KernelRuntime {
             opcode::OP_PLATFORM_MMIO_MAP => self.op_platform_mmio_map(domain_idx, sqe),
             opcode::OP_IRQ_ACK => self.op_irq_ack(domain_idx, sqe),
             _ => Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0),
+        }
+    }
+
+    fn graceful_shutdown(&mut self, exit_code: u32, do_reboot: bool) -> ! {
+        let me = crate::arch::current_cpu().cpu_id;
+        let expected_aps = crate::arch::online_cpu_count().saturating_sub(1);
+
+        // 1. Signal all other online CPUs to park cleanly in an interrupt-masked halt loop.
+        SYSTEM_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+        for cpu in 0..(MAX_CPUS as u32) {
+            if cpu != me {
+                CORE_STATES[cpu as usize]
+                    .wake_pending
+                    .store(true, Ordering::Release);
+                CORE_STATES[cpu as usize]
+                    .need_resched
+                    .store(true, Ordering::Release);
+                crate::arch::send_ipi(cpu);
+            }
+        }
+
+        // 2. Bounded ~1 ms wait for secondary CPUs to observe shutdown and park.
+        if expected_aps > 0 {
+            let start_ns = crate::arch::monotonic_ns();
+            let mut spins = 0u32;
+            while SHUTDOWN_PARKED_CPUS.load(Ordering::Acquire) < expected_aps {
+                core::hint::spin_loop();
+                spins += 1;
+                if crate::arch::monotonic_ns().saturating_sub(start_ns) >= 1_000_000
+                    || spins >= 500_000
+                {
+                    break;
+                }
+            }
+        }
+
+        // 3. Drain any pending IOMMU DMA revocations before power-off or reboot.
+        if !self.dma_drain.is_empty() {
+            let pending = self.dma_drain.poll_expired(u64::MAX);
+            for entry in pending {
+                self.finish_dma_drain_unmap(entry, true);
+            }
+            self.earliest_dma_drain_deadline_ns = u64::MAX;
+        }
+
+        if do_reboot {
+            crate::arch::reboot();
+        } else {
+            crate::arch::shutdown_with_code(exit_code);
         }
     }
 
@@ -330,7 +381,9 @@ impl KernelRuntime {
             },
             3 => {
                 let cmdline = boot::init_cmdline();
-                let boot_mode = if cmdline.contains("shell") {
+                let boot_mode = if cmdline.contains("gui") {
+                    3
+                } else if cmdline.contains("shell") {
                     1
                 } else if cmdline.contains("bench") {
                     2

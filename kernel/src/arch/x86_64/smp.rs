@@ -56,10 +56,13 @@ static CPU_LAPIC_ID: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_C
 /// Rust entry point invoked by each secondary core once arch bring-up completes.
 static AP_ENTRY_FN: AtomicUsize = AtomicUsize::new(0);
 
-/// Serializes cross-core TLB shootdowns so concurrent initiators do not clobber `SHOOTDOWN_ACK`.
+/// Serializes cross-core TLB shootdowns so concurrent initiators do not overlap generations.
 static SHOOTDOWN_LOCK: AtomicBool = AtomicBool::new(false);
-/// Number of remote CPUs that have acknowledged the active TLB shootdown IPI.
-static SHOOTDOWN_ACK: AtomicU32 = AtomicU32::new(0);
+/// Monotonic TLB shootdown generation incremented on each cross-core broadcast.
+static SHOOTDOWN_GEN: AtomicU64 = AtomicU64::new(0);
+/// Per-CPU latest acknowledged TLB shootdown generation so stale ACKs from a timed-out
+/// shootdown can never prematurely satisfy a subsequent shootdown.
+static CPU_SHOOTDOWN_ACK_GEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// Cached TSC frequency in Hz (`0` until detected).
 static TSC_FREQ_HZ: AtomicU64 = AtomicU64::new(0);
@@ -236,8 +239,8 @@ extern "C" fn cairn_x86_64_ap_rust_entry(cpu_id: u64) -> ! {
         }
     }
 
-    // Enable x87/SSE/FXSR state (clear EM & TS, set MP/OSFXSR/OSXMMEXCPT).
-    super::user::ensure_fpu_enabled();
+    // Enable x87/SSE/FXSR, XSAVE/AVX (`CR4.OSXSAVE` + `xsetbv`), and `CR4.SMEP`.
+    super::user::init_cpu_features();
 
     // Enable EFER.NXE before loading the kernel PML4 (which marks MMIO pages NX).
     super::vspace::ensure_nxe();
@@ -395,19 +398,26 @@ pub fn handle_ipi() {
         .fetch_add(1, Ordering::Release);
 }
 
-/// Handles a `TLB_SHOOTDOWN_VECTOR` (`0x41`) interrupt on the current CPU by reloading
-/// `CR3` and acknowledging completion to the shootdown initiator.
+/// Handles a `TLB_SHOOTDOWN_VECTOR` (`0xF1`) interrupt on the current CPU by capturing the
+/// active shootdown generation, reloading `CR3`, and publishing this CPU's ack generation.
 #[inline]
 pub fn handle_tlb_shootdown() {
+    // Capture generation BEFORE flushing CR3 so this flush is only credited to shootdowns
+    // whose page-table updates were already visible when the CR3 reload executed.
+    let shootdown_gen = SHOOTDOWN_GEN.load(Ordering::Acquire);
     let cr3 = read_cr3();
     unsafe {
         write_cr3(cr3);
     }
-    SHOOTDOWN_ACK.fetch_add(1, Ordering::Release);
+    let me = super::cpu::current_cpu().cpu_id as usize;
+    if me < MAX_CPUS {
+        CPU_SHOOTDOWN_ACK_GEN[me].fetch_max(shootdown_gen, Ordering::Release);
+    }
 }
 
 /// Flushes local TLB via `CR3` reload and, when multiple CPUs are online, broadcasts
-/// `TLB_SHOOTDOWN_VECTOR` (`0x41`) to all other online CPUs and waits (bounded) for acks.
+/// `TLB_SHOOTDOWN_VECTOR` (`0xF1`) to all other online CPUs and waits (bounded) until each
+/// target acknowledges the current monotonic shootdown generation.
 pub fn tlb_shootdown_all() {
     let cr3 = read_cr3();
     unsafe {
@@ -436,9 +446,9 @@ pub fn tlb_shootdown_all() {
         return;
     }
 
-    SHOOTDOWN_ACK.store(0, Ordering::Release);
+    let shootdown_gen = SHOOTDOWN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     let me = super::cpu::current_cpu().cpu_id as usize;
-    let mut expected = 0u32;
+    let mut target_mask = 0u32;
 
     for cpu_id in 0..MAX_CPUS {
         if cpu_id == me {
@@ -446,15 +456,27 @@ pub fn tlb_shootdown_all() {
         }
         if cpu_per_cpu(cpu_id).online.load(Ordering::Acquire) != 0 {
             let lapic_id = CPU_LAPIC_ID[cpu_id].load(Ordering::Acquire);
-            expected += 1;
+            target_mask |= 1u32 << cpu_id;
             super::apic::send_ipi_vector(lapic_id, TLB_SHOOTDOWN_VECTOR);
         }
     }
 
-    if expected > 0 {
+    if target_mask != 0 {
         let start_ns = monotonic_ns();
         let mut spins = 0u64;
-        while SHOOTDOWN_ACK.load(Ordering::Acquire) < expected {
+        loop {
+            let mut all_acked = true;
+            for cpu_id in 0..MAX_CPUS {
+                if (target_mask & (1u32 << cpu_id)) != 0
+                    && CPU_SHOOTDOWN_ACK_GEN[cpu_id].load(Ordering::Acquire) < shootdown_gen
+                {
+                    all_acked = false;
+                    break;
+                }
+            }
+            if all_acked {
+                break;
+            }
             core::hint::spin_loop();
             spins += 1;
             if monotonic_ns().saturating_sub(start_ns) >= SHOOTDOWN_TIMEOUT_NS

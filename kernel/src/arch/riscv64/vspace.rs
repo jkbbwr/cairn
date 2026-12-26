@@ -358,8 +358,16 @@ impl VSpace {
                 // RISC-V reserves W=1, R=0; writable pages must also be readable.
                 pte_flags |= PTE_R | PTE_W;
             }
-            if flags.contains(MapFlags::EXEC) {
+            if flags.contains(MapFlags::EXEC) && !flags.contains(MapFlags::DEVICE) {
                 pte_flags |= PTE_X;
+            }
+            // Device MMIO pages must never be executable and keep reserved PBMT bits [62:61] = 0
+            // so hardware without Svpbmt enabled in `menvcfg` never faults on reserved PTE bits.
+            if flags.contains(MapFlags::DEVICE) {
+                pte_flags &= !PTE_X;
+                if (pte_flags & PTE_RWX) == 0 {
+                    pte_flags |= PTE_R;
+                }
             }
             if (pte_flags & PTE_RWX) == 0 {
                 return Err(errno::ERR_INVAL);

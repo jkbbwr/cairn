@@ -150,6 +150,8 @@ pub mod sqe_flags {
     pub const TAP_RESYNC_MODE: u16 = 1 << 2;
     /// Request 8 inline CSPRNG bytes returned directly in `Cqe.aux64` for `OP_RANDOM`.
     pub const RANDOM_INLINE: u16 = 1 << 0;
+    /// Request a clean system reboot instead of power-off in `OP_SYSTEM_SHUTDOWN`.
+    pub const SHUTDOWN_REBOOT: u16 = 1 << 3;
 }
 
 /// `OP_FUTEX` operations (`sqe.args[1]`).

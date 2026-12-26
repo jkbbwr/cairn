@@ -567,6 +567,11 @@ pub trait ShellHost {
 
     /// Shut down the system with `exit_code`.
     fn shutdown(&mut self, exit_code: u32) -> !;
+
+    /// Cleanly reboot the system (defaults to `shutdown(0)` on hosts without hardware reset).
+    fn reboot(&mut self) -> ! {
+        self.shutdown(0)
+    }
 }
 
 /// Human-readable hardware IOMMU backend name.

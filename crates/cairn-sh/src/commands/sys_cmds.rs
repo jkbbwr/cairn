@@ -1015,6 +1015,11 @@ pub(super) fn cmd_revoke<H: ShellHost>(host: &mut H, args: &[String]) {
     }
 }
 
+pub(super) fn cmd_reboot<H: ShellHost>(host: &mut H) -> ! {
+    host.write_str("cairn: rebooting...\n");
+    host.reboot();
+}
+
 pub(super) fn cmd_test<H: ShellHost>(host: &mut H) {
     host.write_str("Running Cairn integration self-test suite...\n");
     let (passed, failed, skipped) = host.run_self_tests();

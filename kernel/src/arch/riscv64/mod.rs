@@ -22,7 +22,7 @@ pub const PLATFORM_UART_MMIO: Option<(u64, u32)> =
 const SSTATUS_FS_DIRTY: u64 = 0b11 << 13;
 
 pub use cpu::{
-    current_cpu, disable_interrupts, enable_interrupts, shutdown, timer_freq_hz,
+    current_cpu, disable_interrupts, enable_interrupts, reboot, shutdown, timer_freq_hz,
     wait_for_interrupt,
 };
 pub use sbi::{console_read_byte, console_write_byte};
@@ -340,6 +340,12 @@ global_asm!(
     "j 10b",
     ".option pop",
 );
+
+/// Detects RISC-V 64-bit ISA extension flags (`RISCV_RVV`, `RISCV_ZKN`) parsed from the FDT
+/// (`riscv,isa` / `riscv,isa-extensions`), returning `0` when unavailable.
+pub fn detect_hwcap() -> u64 {
+    crate::hw::dtb::riscv_isa_hwcap()
+}
 
 /// Initializes BSP per-CPU `tp`, enables `sstatus.FS`, permits U-mode `rdtime`
 /// (`scounteren.TM = 1`), captures boot `satp` paging mode (Sv39/Sv48), and installs `stvec`.

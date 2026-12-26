@@ -77,7 +77,10 @@ impl PhysAddr {
     }
 }
 
-/// Minimal dependency-free spinlock for kernel-internal mutual exclusion.
+/// Minimal dependency-free IRQ-safe spinlock for kernel-internal mutual exclusion.
+///
+/// Masks local interrupts while held (re-enabling them while spinning under contention)
+/// so interrupt handlers or cross-core IPIs cannot deadlock against the physical frame allocator.
 struct SpinLock<T> {
     locked: AtomicBool,
     data: UnsafeCell<T>,
@@ -96,21 +99,29 @@ impl<T> SpinLock<T> {
 
     #[inline]
     fn lock(&self) -> SpinLockGuard<'_, T> {
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        loop {
+            let saved_irq = crate::arch::irq_save_disable();
+            if self
+                .locked
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return SpinLockGuard {
+                    lock: self,
+                    saved_irq,
+                };
+            }
+            crate::arch::irq_restore(saved_irq);
             while self.locked.load(Ordering::Relaxed) {
                 spin_loop();
             }
         }
-        SpinLockGuard { lock: self }
     }
 }
 
 struct SpinLockGuard<'a, T> {
     lock: &'a SpinLock<T>,
+    saved_irq: u64,
 }
 
 impl<T> Deref for SpinLockGuard<'_, T> {
@@ -133,6 +144,7 @@ impl<T> Drop for SpinLockGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
+        crate::arch::irq_restore(self.saved_irq);
     }
 }
 

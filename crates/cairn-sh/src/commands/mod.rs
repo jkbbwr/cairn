@@ -85,6 +85,7 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "unset",
     "test",
     "back",
+    "reboot",
     "shutdown",
     "exit",
 ];
@@ -971,6 +972,13 @@ fn exec_command_with_env_status<H: ShellHost>(
                 .unwrap_or(0);
             return (ExecOutcome::ExitSession(code), code as i64);
         }
+        "reboot" => {
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "reboot");
+            } else {
+                sys_cmds::cmd_reboot(host);
+            }
+        }
         "shutdown" => {
             if privilege == ShellPrivilege::User {
                 write_admin_required(host, "shutdown");
@@ -1063,7 +1071,7 @@ fn cmd_help<H: ShellHost>(host: &mut H, privilege: ShellPrivilege) {
     let _ = writeln!(out, "    {BOLD_GREEN}alias{RESET} [k=v] / {BOLD_GREEN}unalias{RESET} <k>    Manage persistent shell command aliases");
     let _ = writeln!(out, "    {BOLD_GREEN}K=V <cmd>{RESET}                    Pass env var(s) inline to a single launch (no default inheritance)");
     let _ = writeln!(out, "    {BOLD_GREEN}set{RESET} K=V / {BOLD_GREEN}unset{RESET} K / {BOLD_GREEN}env{RESET}      Manage session vars; 'env -E <cmd>' inherits; 'env @cap' inspects (cap-gated)");
-    let _ = writeln!(out, "    {BOLD_GREEN}help{RESET}, {BOLD_GREEN}clear{RESET}, {BOLD_GREEN}echo{RESET}, {BOLD_GREEN}exit{RESET} (restart shell session), {BOLD_GREEN}shutdown{RESET} (power off OS)");
+    let _ = writeln!(out, "    {BOLD_GREEN}help{RESET}, {BOLD_GREEN}clear{RESET}, {BOLD_GREEN}echo{RESET}, {BOLD_GREEN}exit{RESET} (restart shell session), {BOLD_GREEN}reboot{RESET} (restart OS), {BOLD_GREEN}shutdown{RESET} (power off OS)");
     if privilege == ShellPrivilege::Admin {
         let _ = writeln!(
             out,

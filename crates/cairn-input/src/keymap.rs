@@ -6,11 +6,25 @@ use crate::proto::{
     KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_A, KEY_APOSTROPHE, KEY_B,
     KEY_BACKSLASH, KEY_BACKSPACE, KEY_C, KEY_CAPSLOCK, KEY_COMMA, KEY_D, KEY_DELETE, KEY_DOT,
     KEY_E, KEY_ENTER, KEY_EQUAL, KEY_ESC, KEY_F, KEY_G, KEY_GRAVE, KEY_H, KEY_I, KEY_J, KEY_K,
-    KEY_L, KEY_LEFTALT, KEY_LEFTBRACE, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_M, KEY_MINUS, KEY_N, KEY_O,
-    KEY_P, KEY_Q, KEY_R, KEY_RIGHTALT, KEY_RIGHTBRACE, KEY_RIGHTCTRL, KEY_RIGHTSHIFT, KEY_S,
-    KEY_SEMICOLON, KEY_SLASH, KEY_SPACE, KEY_T, KEY_TAB, KEY_U, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z,
-    REL_X, REL_Y, SYN_REPORT, VirtioInputEvent,
+    KEY_L, KEY_LEFTALT, KEY_LEFTBRACE, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_M,
+    KEY_MINUS, KEY_N, KEY_O, KEY_P, KEY_Q, KEY_R, KEY_RIGHTALT, KEY_RIGHTBRACE, KEY_RIGHTCTRL,
+    KEY_RIGHTMETA, KEY_RIGHTSHIFT, KEY_S, KEY_SEMICOLON, KEY_SLASH, KEY_SPACE, KEY_T, KEY_TAB,
+    KEY_U, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z, REL_WHEEL, REL_X, REL_Y, SYN_REPORT,
+    VirtioInputEvent,
 };
+
+/// Modifier bitmask: Shift is held.
+pub const MOD_SHIFT: u8 = 1 << 0;
+/// Modifier bitmask: Ctrl is held.
+pub const MOD_CTRL: u8 = 1 << 1;
+/// Modifier bitmask: Alt is held.
+pub const MOD_ALT: u8 = 1 << 2;
+/// Modifier bitmask: Super / Meta (Win / Cmd) is held.
+pub const MOD_SUPER: u8 = 1 << 3;
+/// Alias for [`MOD_SUPER`].
+pub const MOD_META: u8 = MOD_SUPER;
+/// Modifier bitmask: CapsLock is active.
+pub const MOD_CAPS_LOCK: u8 = 1 << 4;
 
 /// High-level translated input event emitted by [`KeymapState`] and [`crate::VirtioInputDriver`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,11 +55,15 @@ pub enum InputEvent {
         button: u8,
         pressed: bool,
     },
+    /// Pointer scroll wheel event (`dy > 0` scroll up, `dy < 0` scroll down).
+    PointerScroll {
+        dy: i32,
+    },
     /// Secure Attention Key (`Ctrl+]`, evdev `KEY_RIGHTBRACE = 27` while Ctrl is held).
     SakToggle,
 }
 
-/// Tracks modifier state (Left/Right Shift, Ctrl, Alt, CapsLock) and coalesces
+/// Tracks modifier state (Left/Right Shift, Ctrl, Alt, Super/Meta, CapsLock) and coalesces
 /// multi-axis `EV_REL`/`EV_ABS` packets across `EV_SYN` boundaries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeymapState {
@@ -55,6 +73,8 @@ pub struct KeymapState {
     right_ctrl: bool,
     left_alt: bool,
     right_alt: bool,
+    left_meta: bool,
+    right_meta: bool,
     caps_lock: bool,
     rel_dx: i32,
     rel_dy: i32,
@@ -75,6 +95,8 @@ impl KeymapState {
             right_ctrl: false,
             left_alt: false,
             right_alt: false,
+            left_meta: false,
+            right_meta: false,
             caps_lock: false,
             rel_dx: 0,
             rel_dy: 0,
@@ -103,14 +125,49 @@ impl KeymapState {
         self.left_alt || self.right_alt
     }
 
+    /// `true` if either Super/Meta key (`KEY_LEFTMETA` / `KEY_RIGHTMETA`) is currently held.
+    #[inline]
+    pub const fn super_key(&self) -> bool {
+        self.left_meta || self.right_meta
+    }
+
+    /// Alias for [`Self::super_key`].
+    #[inline]
+    pub const fn meta(&self) -> bool {
+        self.super_key()
+    }
+
     /// `true` if CapsLock is currently latched on.
     #[inline]
     pub const fn caps_lock(&self) -> bool {
         self.caps_lock
     }
 
+    /// Returns the active modifier bitmask (`MOD_SHIFT`, `MOD_CTRL`, `MOD_ALT`,
+    /// `MOD_SUPER`/`MOD_META`, `MOD_CAPS_LOCK`).
+    #[inline]
+    pub const fn modifiers(&self) -> u8 {
+        let mut mask = 0u8;
+        if self.shift() {
+            mask |= MOD_SHIFT;
+        }
+        if self.ctrl() {
+            mask |= MOD_CTRL;
+        }
+        if self.alt() {
+            mask |= MOD_ALT;
+        }
+        if self.super_key() {
+            mask |= MOD_SUPER;
+        }
+        if self.caps_lock {
+            mask |= MOD_CAPS_LOCK;
+        }
+        mask
+    }
+
     /// Processes a raw 8-byte [`VirtioInputEvent`] and emits a translated [`InputEvent`]
-    /// when a complete key, button, SAK, or synchronized pointer packet is ready.
+    /// when a complete key, button, scroll, SAK, or synchronized pointer packet is ready.
     pub fn process(&mut self, ev: VirtioInputEvent) -> Option<InputEvent> {
         match ev.event_type {
             EV_KEY => self.process_key(ev.code, ev.value),
@@ -123,6 +180,12 @@ impl KeymapState {
                     REL_Y => {
                         self.rel_dy = self.rel_dy.saturating_add(ev.value as i32);
                         self.rel_dirty = true;
+                    }
+                    REL_WHEEL => {
+                        let dy = ev.value as i32;
+                        if dy != 0 {
+                            return Some(InputEvent::PointerScroll { dy });
+                        }
                     }
                     _ => {}
                 }
@@ -194,6 +257,8 @@ impl KeymapState {
             KEY_RIGHTCTRL => self.right_ctrl = pressed,
             KEY_LEFTALT => self.left_alt = pressed,
             KEY_RIGHTALT => self.right_alt = pressed,
+            KEY_LEFTMETA => self.left_meta = pressed,
+            KEY_RIGHTMETA => self.right_meta = pressed,
             KEY_CAPSLOCK => {
                 if is_initial_press {
                     self.caps_lock = !self.caps_lock;

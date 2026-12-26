@@ -376,6 +376,14 @@ impl<B: BlockDevice> Ext4Volume<B> {
         }
     }
 
+    /// Marks the superblock cleanly unmounted (`s_state = EXT4_VALID_FS`), writes
+    /// the superblock to disk, and flushes the underlying block device.
+    pub fn sync_and_unmount(&mut self) -> Result<(), i64> {
+        self.sb.state = EXT4_VALID_FS;
+        self.write_superblock()?;
+        self.blk.flush()
+    }
+
     /// Consumes the mounted volume and returns the underlying block device.
     pub fn into_inner(self) -> B {
         self.blk

@@ -38,6 +38,9 @@ const STDOUT_BUF_CAP: usize = 512;
 pub struct RuntimeState {
     pub sys: SystemRing,
     pub proc: Option<ProcClient>,
+    /// True when the bootstrap peer ring belongs to an external service (e.g. `fb-svc`)
+    /// rather than a `cairn.proc.v1` supervisor channel.
+    pub proc_ring_is_external: bool,
     active_bitmap: &'static ActiveBitmap,
     next_ud: u64,
     stdout_buf: [u8; STDOUT_BUF_CAP],
@@ -54,6 +57,7 @@ impl RuntimeState {
     fn new(
         sys: SystemRing,
         proc: Option<ProcClient>,
+        proc_ring_is_external: bool,
         active_bitmap: &'static ActiveBitmap,
         kmsg_map_va: u64,
         telem_map_va: u64,
@@ -61,6 +65,7 @@ impl RuntimeState {
         Self {
             sys,
             proc,
+            proc_ring_is_external,
             active_bitmap,
             next_ud: 5,
             stdout_buf: [0u8; STDOUT_BUF_CAP],
@@ -121,7 +126,9 @@ impl RuntimeState {
         if bytes.is_empty() {
             return Ok(());
         }
-        if let Some(proc) = self.proc.as_mut() {
+        if !self.proc_ring_is_external
+            && let Some(proc) = self.proc.as_mut()
+        {
             proc.write_stdout(&mut self.sys, bytes)?;
             Ok(())
         } else {
@@ -152,7 +159,9 @@ impl RuntimeState {
         if dst.is_empty() {
             return Ok(0);
         }
-        if let Some(proc) = self.proc.as_mut() {
+        if !self.proc_ring_is_external
+            && let Some(proc) = self.proc.as_mut()
+        {
             Ok(proc.read_stdin(&mut self.sys, dst)?)
         } else {
             let ud = self.alloc_ud();
@@ -229,8 +238,17 @@ impl RuntimeState {
     /// Flush stdout, send `PROC_OP_EXIT` (if attached to a supervisor), and park forever.
     pub fn exit(&mut self, code: i64) -> ! {
         self.flush_stdout();
-        if let Some(proc) = self.proc.as_mut() {
+        if !self.proc_ring_is_external
+            && let Some(proc) = self.proc.as_mut()
+        {
             let _ = proc.exit(&mut self.sys, code);
+        } else {
+            let marker = if code == 0 {
+                0xCAFE_BABE_0000_0000u64
+            } else {
+                0xDEAD_BEEF_0000_0000u64 | ((code as u64) & 0xFFFF)
+            };
+            let _ = self.sys.submit_sync(Sqe::nop(marker));
         }
         park_forever();
     }
@@ -251,6 +269,24 @@ pub(crate) fn read_vdso_mono_ns() -> Option<u64> {
     // `ClockVdsoPage` whose magic was validated at startup.
     let page = unsafe { &*(va as *const ClockVdsoPage) };
     page.read_mono_ns()
+}
+
+/// Read the kernel-populated CPU hardware capability bitmask (`ClockVdsoPage::hwcap`),
+/// or `0` when the Clock vDSO page is unmapped.
+#[inline]
+pub(crate) fn clock_vdso_hwcap() -> u64 {
+    let va = CLOCK_VDSO_VA.load(Ordering::Acquire);
+    if va == 0 {
+        return 0;
+    }
+    // SAFETY: `CLOCK_VDSO_VA` is only populated with a kernel-mapped read-only
+    // `ClockVdsoPage` whose magic was validated at startup.
+    let page = unsafe { &*(va as *const ClockVdsoPage) };
+    if page.magic == CLOCK_VDSO_MAGIC {
+        page.hwcap
+    } else {
+        0
+    }
 }
 
 struct GlobalRuntime {
@@ -375,6 +411,14 @@ where
     let mut sys = unsafe { boot.system_ring() };
     let active_bitmap = unsafe { boot.active_bitmap() };
     let proc = unsafe { ProcClient::from_bootstrap(&boot) };
+    let proc_ring_is_external = proc.as_ref().is_some_and(|p| {
+        boot.peer_prod_va != 0
+            && matches!(
+                p.prop_by_key("FB_PROD_VA"),
+                Some(cairn_svc::proc::LaunchPropValue::Int(va))
+                    if va as usize == boot.peer_prod_va
+            )
+    });
 
     // Map Ring-0's read-only Clock vDSO page once for ~15 ns zero-syscall `now_ns()`.
     // Untrusted domains receive `ERR_PERM` and cleanly keep `CLOCK_VDSO_VA == 0`.
@@ -391,6 +435,7 @@ where
             let page = unsafe { &*(va as *const ClockVdsoPage) };
             if page.magic == CLOCK_VDSO_MAGIC {
                 CLOCK_VDSO_VA.store(va, Ordering::Release);
+                cairn_crypto::set_hwcap(page.hwcap);
             }
         }
     }
@@ -436,6 +481,7 @@ where
             *GLOBAL_RT.cell.get() = Some(RuntimeState::new(
                 sys,
                 proc,
+                proc_ring_is_external,
                 active_bitmap,
                 kmsg_map_va,
                 telem_map_va,

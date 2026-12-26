@@ -36,6 +36,7 @@ const FID_DBCN_WRITE_BYTE: u64 = 2;
 const EID_SRST: u64 = 0x5352_5354;
 const FID_SRST_SYSTEM_RESET: u64 = 0;
 const SRST_TYPE_SHUTDOWN: u64 = 0;
+const SRST_TYPE_COLD_REBOOT: u64 = 1;
 const SRST_REASON_NONE: u64 = 0;
 
 // SBI IPI Extension ("sPI").
@@ -250,6 +251,24 @@ pub fn shutdown() -> ! {
         EID_SRST,
         FID_SRST_SYSTEM_RESET,
         SRST_TYPE_SHUTDOWN,
+        SRST_REASON_NONE,
+        0,
+    );
+    let _ = sbi_legacy_call(EID_LEGACY_SHUTDOWN, 0);
+    loop {
+        unsafe {
+            asm!("wfi", options(nomem, nostack));
+        }
+    }
+}
+
+/// Cold-reboots the system cleanly via SBI `SRST` (`EID=0x53525354, FID=0, COLD_REBOOT=1`),
+/// falling back to legacy `sbi_shutdown` (`EID=8`) and finally halting in `wfi`.
+pub fn reboot() -> ! {
+    let _ = sbi_call(
+        EID_SRST,
+        FID_SRST_SYSTEM_RESET,
+        SRST_TYPE_COLD_REBOOT,
         SRST_REASON_NONE,
         0,
     );

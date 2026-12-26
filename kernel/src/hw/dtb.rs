@@ -4,8 +4,20 @@
 //! ARM SMMUv3, and RISC-V IOMMU hardware discovery.
 
 use core::slice;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use cairn_abi::hwcap;
 
 use super::map_firmware_region;
+
+/// Cached RISC-V ISA `hwcap` flags extracted from FDT `riscv,isa` / `riscv,isa-extensions`.
+static RISCV_ISA_HWCAP: AtomicU64 = AtomicU64::new(0);
+
+/// Returns RISC-V ISA `hwcap` flags parsed from the FDT (`RISCV_RVV` / `RISCV_ZKN`), or `0`.
+#[inline]
+pub fn riscv_isa_hwcap() -> u64 {
+    RISCV_ISA_HWCAP.load(Ordering::Acquire)
+}
 
 const FDT_MAGIC: u32 = 0xd00d_feed;
 const FDT_HEADER_LEN: usize = 40;
@@ -108,6 +120,48 @@ fn match_compatible(prop_val: &[u8]) -> Option<MatchedDevice> {
         }
     }
     None
+}
+
+fn parse_riscv_isa_string(prop_val: &[u8]) -> u64 {
+    let raw = match prop_val.iter().position(|&b| b == 0) {
+        Some(nul) => &prop_val[..nul],
+        None => prop_val,
+    };
+    let tail = if raw.len() >= 4
+        && raw[0].eq_ignore_ascii_case(&b'r')
+        && raw[1].eq_ignore_ascii_case(&b'v')
+        && (raw[2..4] == *b"64" || raw[2..4] == *b"32")
+    {
+        &raw[4..]
+    } else {
+        raw
+    };
+
+    let mut caps = 0u64;
+    for (idx, part) in tail.split(|&b| b == b'_').enumerate() {
+        if idx == 0 {
+            if part.iter().any(|&b| b == b'v' || b == b'V') {
+                caps |= hwcap::RISCV_RVV;
+            }
+        } else if part.eq_ignore_ascii_case(b"v") {
+            caps |= hwcap::RISCV_RVV;
+        } else if part.eq_ignore_ascii_case(b"zkn") {
+            caps |= hwcap::RISCV_ZKN;
+        }
+    }
+    caps
+}
+
+fn parse_riscv_isa_extensions(prop_val: &[u8]) -> u64 {
+    let mut caps = 0u64;
+    for entry in prop_val.split(|&b| b == 0) {
+        if entry.eq_ignore_ascii_case(b"v") {
+            caps |= hwcap::RISCV_RVV;
+        } else if entry.eq_ignore_ascii_case(b"zkn") {
+            caps |= hwcap::RISCV_ZKN;
+        }
+    }
+    caps
 }
 
 /// Parses a Flattened Device Tree (DTB) blob and extracts PCIe ECAM, ARM SMMUv3,
@@ -286,6 +340,18 @@ pub fn parse_dtb(dtb_addr: u64) -> DtbHardwareInfo {
                             }
                             b"reg" => {
                                 cur.reg = Some(prop_val);
+                            }
+                            b"riscv,isa" => {
+                                let caps = parse_riscv_isa_string(prop_val);
+                                if caps != 0 {
+                                    RISCV_ISA_HWCAP.fetch_or(caps, Ordering::Release);
+                                }
+                            }
+                            b"riscv,isa-extensions" => {
+                                let caps = parse_riscv_isa_extensions(prop_val);
+                                if caps != 0 {
+                                    RISCV_ISA_HWCAP.fetch_or(caps, Ordering::Release);
+                                }
                             }
                             _ => {}
                         }

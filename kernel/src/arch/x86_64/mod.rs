@@ -23,7 +23,9 @@ pub use apic::{
     enable_external_irq, mask_external_irq, pop_pending_external_irq, timer_freq_hz,
     unmask_external_irq,
 };
-pub use cpu::{current_cpu, disable_interrupts, enable_interrupts, shutdown, wait_for_interrupt};
+pub use cpu::{
+    current_cpu, disable_interrupts, enable_interrupts, reboot, shutdown, wait_for_interrupt,
+};
 #[allow(unused_imports)]
 pub use cpu::shutdown_with_code;
 pub use serial::{console_read_byte, console_write_byte};
@@ -74,10 +76,60 @@ global_asm!(
     "jmp 1b",
 );
 
+/// Detects x86_64 CPU ISA feature flags via `CPUID.01h` and `CPUID.07h`, gating
+/// AVX/AVX2/FMA/AVX-512F on active `OSXSAVE` + `XCR0` enablement.
+pub fn detect_hwcap() -> u64 {
+    use cairn_abi::hwcap;
+
+    let (max_leaf, _, _, _) = smp::cpuid(0, 0);
+    let (_, _, ecx1, _edx1) = smp::cpuid(1, 0);
+    let mut cap = 0u64;
+
+    if (ecx1 & (1 << 20)) != 0 {
+        cap |= hwcap::X86_SSE42;
+    }
+    if (ecx1 & (1 << 25)) != 0 {
+        cap |= hwcap::X86_AES;
+    }
+    if (ecx1 & (1 << 1)) != 0 {
+        cap |= hwcap::X86_PCLMUL;
+    }
+    if (ecx1 & (1 << 30)) != 0 {
+        cap |= hwcap::X86_RDRAND;
+    }
+
+    let xsave_mask = user::xsave_mask();
+    let osxsave = (ecx1 & (1 << 27)) != 0 && user::is_xsave_enabled();
+    let os_avx = osxsave && (xsave_mask & 0x7) == 0x7;
+
+    if os_avx && (ecx1 & (1 << 28)) != 0 {
+        cap |= hwcap::X86_AVX;
+    }
+    if os_avx && (ecx1 & (1 << 12)) != 0 {
+        cap |= hwcap::X86_FMA;
+    }
+
+    if max_leaf >= 7 {
+        let (_, ebx7, _, _) = smp::cpuid(7, 0);
+        if os_avx && (ebx7 & (1 << 5)) != 0 {
+            cap |= hwcap::X86_AVX2;
+        }
+        if (ebx7 & (1 << 29)) != 0 {
+            cap |= hwcap::X86_SHA;
+        }
+        // Only advertise AVX-512F when OS XCR0 enables opmask + ZMM state (bits 5..7).
+        if osxsave && (xsave_mask & 0xE7) == 0xE7 && (ebx7 & (1 << 16)) != 0 {
+            cap |= hwcap::X86_AVX512F;
+        }
+    }
+
+    cap
+}
+
 /// Initializes COM1 serial, GDT/TSS/IDT, per-CPU `IA32_GS_BASE`, `EFER.NXE` + kernel PML4
-/// tracking, `SYSCALL` MSRs, and records HHDM for the Local APIC.
+/// tracking, `SYSCALL` MSRs, `XSAVE`/AVX + `CR4.SMEP`, and records HHDM for the Local APIC.
 pub fn early_init(hhdm_offset: u64, kernel_phys_base: u64, kernel_virt_base: u64) {
-    user::ensure_fpu_enabled();
+    user::init_cpu_features();
     serial::init();
 
     let boot_stack_top = (&raw const BOOT_STACK as u64) + (size_of::<BootStack>() as u64);

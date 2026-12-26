@@ -12,7 +12,13 @@ use core::sync::atomic::{AtomicU32, AtomicU64};
 pub const MAX_CPUS: usize = 16;
 
 /// Cache-line-aligned per-CPU local state (SMP-ready across all 3 architectures).
-#[repr(C, align(64))]
+///
+/// On `aarch64` and `riscv64`, `PerCpu` is padded directly to 128 bytes to isolate
+/// adjacent-line prefetchers and Apple Silicon / Neoverse 128-byte cache lines.
+/// On `x86_64`, `PerCpu` remains 64 bytes so `CpuLocal`'s assembly `gs:[64..88]`
+/// offsets remain exact while `CpuLocal` itself is padded to 128 bytes.
+#[cfg_attr(target_arch = "x86_64", repr(C, align(64)))]
+#[cfg_attr(not(target_arch = "x86_64"), repr(C, align(128)))]
 pub struct PerCpu {
     pub cpu_id: u32,
     pub current_vcore: u32,
@@ -39,9 +45,16 @@ impl PerCpu {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 const _: () = {
     assert!(core::mem::size_of::<PerCpu>() == 64);
     assert!(core::mem::align_of::<PerCpu>() == 64);
+};
+
+#[cfg(not(target_arch = "x86_64"))]
+const _: () = {
+    assert!(core::mem::size_of::<PerCpu>() == 128);
+    assert!(core::mem::align_of::<PerCpu>() == 128);
 };
 
 /// Arch-independent page mapping permissions and memory-type bitflags.
@@ -149,36 +162,36 @@ pub enum UserExit {
 pub mod aarch64;
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::{
-    ARCH_NAME, PLATFORM_CONSOLE_IRQ, PLATFORM_UART_MMIO, console_read_byte, console_write_byte, cross_tier_barrier,
-    current_cpu, disable_interrupts, early_init, enable_external_irq, enable_interrupts,
-    init_irq_and_timer, iommu, map_kernel_mmio_region, mask_external_irq, monotonic_ns,
-    online_cpu_count, pop_pending_external_irq, send_ipi, shutdown, shutdown_with_code,
-    start_secondary_cpus, timer_freq_hz, tlb_shootdown_all, unmask_external_irq, user, vspace,
-    wait_for_interrupt,
+    ARCH_NAME, PLATFORM_CONSOLE_IRQ, PLATFORM_UART_MMIO, console_read_byte, console_write_byte,
+    cross_tier_barrier, current_cpu, detect_hwcap, disable_interrupts, early_init,
+    enable_external_irq, enable_interrupts, init_irq_and_timer, iommu, map_kernel_mmio_region,
+    mask_external_irq, monotonic_ns, online_cpu_count, pop_pending_external_irq, reboot, send_ipi,
+    shutdown, shutdown_with_code, start_secondary_cpus, timer_freq_hz, tlb_shootdown_all,
+    unmask_external_irq, user, vspace, wait_for_interrupt,
 };
 
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::{
-    ARCH_NAME, PLATFORM_CONSOLE_IRQ, PLATFORM_UART_MMIO, console_read_byte, console_write_byte, cross_tier_barrier,
-    current_cpu, disable_interrupts, early_init, enable_external_irq, enable_interrupts,
-    init_irq_and_timer, iommu, map_kernel_mmio_region, mask_external_irq, monotonic_ns,
-    online_cpu_count, pop_pending_external_irq, send_ipi, shutdown, shutdown_with_code,
-    start_secondary_cpus, timer_freq_hz, tlb_shootdown_all, unmask_external_irq, user, vspace,
-    wait_for_interrupt,
+    ARCH_NAME, PLATFORM_CONSOLE_IRQ, PLATFORM_UART_MMIO, console_read_byte, console_write_byte,
+    cross_tier_barrier, current_cpu, detect_hwcap, disable_interrupts, early_init,
+    enable_external_irq, enable_interrupts, init_irq_and_timer, iommu, map_kernel_mmio_region,
+    mask_external_irq, monotonic_ns, online_cpu_count, pop_pending_external_irq, reboot, send_ipi,
+    shutdown, shutdown_with_code, start_secondary_cpus, timer_freq_hz, tlb_shootdown_all,
+    unmask_external_irq, user, vspace, wait_for_interrupt,
 };
 
 #[cfg(target_arch = "riscv64")]
 pub mod riscv64;
 #[cfg(target_arch = "riscv64")]
 pub use riscv64::{
-    ARCH_NAME, PLATFORM_CONSOLE_IRQ, PLATFORM_UART_MMIO, console_read_byte, console_write_byte, cross_tier_barrier,
-    current_cpu, disable_interrupts, early_init, enable_external_irq, enable_interrupts,
-    init_irq_and_timer, iommu, map_kernel_mmio_region, mask_external_irq, monotonic_ns,
-    online_cpu_count, pop_pending_external_irq, send_ipi, shutdown, shutdown_with_code,
-    start_secondary_cpus, timer_freq_hz, tlb_shootdown_all, unmask_external_irq, user, vspace,
-    wait_for_interrupt,
+    ARCH_NAME, PLATFORM_CONSOLE_IRQ, PLATFORM_UART_MMIO, console_read_byte, console_write_byte,
+    cross_tier_barrier, current_cpu, detect_hwcap, disable_interrupts, early_init,
+    enable_external_irq, enable_interrupts, init_irq_and_timer, iommu, map_kernel_mmio_region,
+    mask_external_irq, monotonic_ns, online_cpu_count, pop_pending_external_irq, reboot, send_ipi,
+    shutdown, shutdown_with_code, start_secondary_cpus, timer_freq_hz, tlb_shootdown_all,
+    unmask_external_irq, user, vspace, wait_for_interrupt,
 };
 
 /// Atomically saves the current CPU's interrupt-enable state and disables maskable IRQs.

@@ -35,17 +35,14 @@ fn compute_mult_shift(freq_hz: u64) -> (u64, u32) {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn arch_calibration() -> (u32, u64, u64, u64, u32, u64) {
+fn arch_calibration() -> (u32, u64, u64, u64, u32) {
     let freq_hz = crate::arch::timer_freq_hz();
     let ticks: u64;
-    let isar0: u64;
     unsafe {
         core::arch::asm!(
             "isb",
             "mrs {ticks}, cntvct_el0",
-            "mrs {isar}, id_aa64isar0_el1",
             ticks = out(reg) ticks,
-            isar = out(reg) isar0,
             options(nomem, nostack)
         );
     }
@@ -56,29 +53,11 @@ fn arch_calibration() -> (u32, u64, u64, u64, u32, u64) {
         0
     };
 
-    // Pack common AArch64 crypto/atomic feature bits into hwcap.
-    let mut hwcap = 0u64;
-    if ((isar0 >> 4) & 0xF) != 0 {
-        hwcap |= 1 << 0; // AES
-    }
-    if ((isar0 >> 12) & 0xF) != 0 {
-        hwcap |= 1 << 1; // SHA2
-    }
-    if ((isar0 >> 16) & 0xF) != 0 {
-        hwcap |= 1 << 2; // CRC32
-    }
-    if ((isar0 >> 20) & 0xF) != 0 {
-        hwcap |= 1 << 3; // LSE Atomics
-    }
-    if ((isar0 >> 60) & 0xF) != 0 {
-        hwcap |= 1 << 4; // FEAT_RNG
-    }
-
-    (trap_arch::AARCH64, freq_hz, ticks, base_ns, flags, hwcap)
+    (trap_arch::AARCH64, freq_hz, ticks, base_ns, flags)
 }
 
 #[cfg(target_arch = "x86_64")]
-fn arch_calibration() -> (u32, u64, u64, u64, u32, u64) {
+fn arch_calibration() -> (u32, u64, u64, u64, u32) {
     let base_ns = crate::arch::monotonic_ns();
     let ticks = crate::arch::x86_64::smp::read_tsc();
     let (freq_hz, flags) = match crate::arch::x86_64::smp::tsc_calibrated_freq_hz() {
@@ -86,36 +65,11 @@ fn arch_calibration() -> (u32, u64, u64, u64, u32, u64) {
         None => (0, 0),
     };
 
-    let (max_leaf, _, _, _) = crate::arch::x86_64::smp::cpuid(0, 0);
-    let (_, _, ecx1, edx1) = crate::arch::x86_64::smp::cpuid(1, 0);
-    let mut hwcap = 0u64;
-    if (edx1 & (1 << 26)) != 0 {
-        hwcap |= 1 << 0; // SSE2
-    }
-    if (ecx1 & (1 << 25)) != 0 {
-        hwcap |= 1 << 1; // AES-NI
-    }
-    if (ecx1 & (1 << 28)) != 0 {
-        hwcap |= 1 << 2; // AVX
-    }
-    if (ecx1 & (1 << 30)) != 0 {
-        hwcap |= 1 << 3; // RDRAND
-    }
-    if max_leaf >= 7 {
-        let (_, ebx7, _, _) = crate::arch::x86_64::smp::cpuid(7, 0);
-        if (ebx7 & (1 << 5)) != 0 {
-            hwcap |= 1 << 4; // AVX2
-        }
-        if (ebx7 & (1 << 18)) != 0 {
-            hwcap |= 1 << 5; // RDSEED
-        }
-    }
-
-    (trap_arch::X86_64, freq_hz, ticks, base_ns, flags, hwcap)
+    (trap_arch::X86_64, freq_hz, ticks, base_ns, flags)
 }
 
 #[cfg(target_arch = "riscv64")]
-fn arch_calibration() -> (u32, u64, u64, u64, u32, u64) {
+fn arch_calibration() -> (u32, u64, u64, u64, u32) {
     let freq_hz = crate::arch::timer_freq_hz();
     let ticks = crate::arch::riscv64::cpu::rdtime();
     let base_ns = crate::arch::monotonic_ns();
@@ -124,7 +78,7 @@ fn arch_calibration() -> (u32, u64, u64, u64, u32, u64) {
     } else {
         0
     };
-    (trap_arch::RISCV64, freq_hz, ticks, base_ns, flags, 0)
+    (trap_arch::RISCV64, freq_hz, ticks, base_ns, flags)
 }
 
 /// Allocates and initializes the global read-only 4 KiB [`ClockVdsoPage`] frame.
@@ -139,7 +93,8 @@ pub fn init() {
         return;
     };
 
-    let (arch_id, freq_hz, base_ticks, base_ns, flags, hwcap) = arch_calibration();
+    let (arch_id, freq_hz, base_ticks, base_ns, flags) = arch_calibration();
+    let hwcap = crate::arch::detect_hwcap();
     let (mult, shift) = compute_mult_shift(freq_hz);
     let wall_unix = crate::hw::rtc::read_wall_clock_unix_secs();
     let now_ns = crate::arch::monotonic_ns().max(base_ns);

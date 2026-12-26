@@ -50,6 +50,30 @@ pub struct ClockVdsoPage {
 /// [`ClockVdsoPage::flags`] bit 0: hardware counter instruction is enabled for EL0/Ring3/U-mode.
 pub const CLOCK_VDSO_FLAG_DIRECT_COUNTER: u32 = 1 << 0;
 
+/// Detected CPU ISA capability bitmask stored in [`ClockVdsoPage::hwcap`].
+pub mod hwcap {
+    pub const X86_SSE42: u64 = 1 << 0;
+    pub const X86_AES: u64 = 1 << 1;
+    pub const X86_PCLMUL: u64 = 1 << 2;
+    pub const X86_SHA: u64 = 1 << 3;
+    pub const X86_AVX: u64 = 1 << 4;
+    pub const X86_AVX2: u64 = 1 << 5;
+    pub const X86_FMA: u64 = 1 << 6;
+    pub const X86_AVX512F: u64 = 1 << 7;
+    pub const X86_RDRAND: u64 = 1 << 8;
+
+    pub const AARCH64_NEON: u64 = 1 << 16;
+    pub const AARCH64_AES: u64 = 1 << 17;
+    pub const AARCH64_PMULL: u64 = 1 << 18;
+    pub const AARCH64_SHA2: u64 = 1 << 19;
+    pub const AARCH64_SHA3: u64 = 1 << 20;
+    pub const AARCH64_SVE: u64 = 1 << 21;
+    pub const AARCH64_RNDR: u64 = 1 << 22;
+
+    pub const RISCV_RVV: u64 = 1 << 32;
+    pub const RISCV_ZKN: u64 = 1 << 33;
+}
+
 const _: () = {
     assert!(size_of::<ClockVdsoPage>() == PAGE_SIZE);
 };

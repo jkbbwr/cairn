@@ -51,7 +51,7 @@ impl Sha256 {
         }
     }
 
-    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    fn compress_sw(state: &mut [u32; 8], block: &[u8; 64]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -104,6 +104,250 @@ impl Sha256 {
         state[7] = state[7].wrapping_add(h);
     }
 
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "sha2")]
+    unsafe fn compress_blocks_hw(state: &mut [u32; 8], data: &[u8]) {
+        use core::arch::aarch64::{
+            vaddq_u32, vld1q_u8, vld1q_u32, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
+            vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+        };
+
+        macro_rules! load_msg {
+            ($ptr:expr) => {{
+                let raw = unsafe { vld1q_u8($ptr) };
+                #[cfg(target_endian = "little")]
+                {
+                    vreinterpretq_u32_u8(vrev32q_u8(raw))
+                }
+                #[cfg(target_endian = "big")]
+                {
+                    vreinterpretq_u32_u8(raw)
+                }
+            }};
+        }
+
+        let k_ptr = SHA256_K.as_ptr();
+        let mut abcd = unsafe { vld1q_u32(state.as_ptr()) };
+        let mut efgh = unsafe { vld1q_u32(state.as_ptr().add(4)) };
+
+        for chunk in data.chunks_exact(64) {
+            let abcd_save = abcd;
+            let efgh_save = efgh;
+
+            let p = chunk.as_ptr();
+            let mut s0 = load_msg!(p);
+            let mut s1 = load_msg!(p.add(16));
+            let mut s2 = load_msg!(p.add(32));
+            let mut s3 = load_msg!(p.add(48));
+
+            macro_rules! rounds4 {
+                ($msg:expr, $k_idx:expr) => {{
+                    let wk = vaddq_u32($msg, unsafe { vld1q_u32(k_ptr.add($k_idx)) });
+                    let tmp = abcd;
+                    abcd = vsha256hq_u32(abcd, efgh, wk);
+                    efgh = vsha256h2q_u32(efgh, tmp, wk);
+                }};
+            }
+
+            // Rounds 0..15
+            rounds4!(s0, 0);
+            s0 = vsha256su0q_u32(s0, s1);
+            rounds4!(s1, 4);
+            s0 = vsha256su1q_u32(s0, s2, s3);
+            s1 = vsha256su0q_u32(s1, s2);
+            rounds4!(s2, 8);
+            s1 = vsha256su1q_u32(s1, s3, s0);
+            s2 = vsha256su0q_u32(s2, s3);
+            rounds4!(s3, 12);
+            s2 = vsha256su1q_u32(s2, s0, s1);
+            s3 = vsha256su0q_u32(s3, s0);
+
+            // Rounds 16..31
+            rounds4!(s0, 16);
+            s3 = vsha256su1q_u32(s3, s1, s2);
+            s0 = vsha256su0q_u32(s0, s1);
+            rounds4!(s1, 20);
+            s0 = vsha256su1q_u32(s0, s2, s3);
+            s1 = vsha256su0q_u32(s1, s2);
+            rounds4!(s2, 24);
+            s1 = vsha256su1q_u32(s1, s3, s0);
+            s2 = vsha256su0q_u32(s2, s3);
+            rounds4!(s3, 28);
+            s2 = vsha256su1q_u32(s2, s0, s1);
+            s3 = vsha256su0q_u32(s3, s0);
+
+            // Rounds 32..47
+            rounds4!(s0, 32);
+            s3 = vsha256su1q_u32(s3, s1, s2);
+            s0 = vsha256su0q_u32(s0, s1);
+            rounds4!(s1, 36);
+            s0 = vsha256su1q_u32(s0, s2, s3);
+            s1 = vsha256su0q_u32(s1, s2);
+            rounds4!(s2, 40);
+            s1 = vsha256su1q_u32(s1, s3, s0);
+            s2 = vsha256su0q_u32(s2, s3);
+            rounds4!(s3, 44);
+            s2 = vsha256su1q_u32(s2, s0, s1);
+            s3 = vsha256su0q_u32(s3, s0);
+
+            // Rounds 48..63
+            rounds4!(s0, 48);
+            s3 = vsha256su1q_u32(s3, s1, s2);
+            rounds4!(s1, 52);
+            rounds4!(s2, 56);
+            rounds4!(s3, 60);
+
+            abcd = vaddq_u32(abcd, abcd_save);
+            efgh = vaddq_u32(efgh, efgh_save);
+        }
+
+        unsafe {
+            vst1q_u32(state.as_mut_ptr(), abcd);
+            vst1q_u32(state.as_mut_ptr().add(4), efgh);
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[target_feature(enable = "sha,sse4.1")]
+    unsafe fn compress_blocks_hw(state: &mut [u32; 8], data: &[u8]) {
+        use core::arch::x86_64::{
+            __m128i, _mm_add_epi32, _mm_alignr_epi8, _mm_extract_epi32, _mm_loadu_si128,
+            _mm_set_epi32, _mm_set_epi64x, _mm_sha256msg1_epu32, _mm_sha256msg2_epu32,
+            _mm_sha256rnds2_epu32, _mm_shuffle_epi8, _mm_shuffle_epi32,
+        };
+
+        let shuf_mask = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b, 0x0405_0607_0001_0203);
+        let k_ptr = SHA256_K.as_ptr();
+
+        // state0 = [A, B, E, F] (MSB -> LSB), state1 = [C, D, G, H] (MSB -> LSB)
+        let mut state0 = _mm_set_epi32(
+            state[0] as i32,
+            state[1] as i32,
+            state[4] as i32,
+            state[5] as i32,
+        );
+        let mut state1 = _mm_set_epi32(
+            state[2] as i32,
+            state[3] as i32,
+            state[6] as i32,
+            state[7] as i32,
+        );
+
+        for chunk in data.chunks_exact(64) {
+            let abef_save = state0;
+            let cdgh_save = state1;
+
+            let p = chunk.as_ptr();
+            let mut m0 = _mm_shuffle_epi8(unsafe { _mm_loadu_si128(p as *const __m128i) }, shuf_mask);
+            let mut m1 = _mm_shuffle_epi8(
+                unsafe { _mm_loadu_si128(p.add(16) as *const __m128i) },
+                shuf_mask,
+            );
+            let mut m2 = _mm_shuffle_epi8(
+                unsafe { _mm_loadu_si128(p.add(32) as *const __m128i) },
+                shuf_mask,
+            );
+            let mut m3 = _mm_shuffle_epi8(
+                unsafe { _mm_loadu_si128(p.add(48) as *const __m128i) },
+                shuf_mask,
+            );
+
+            macro_rules! rounds4 {
+                ($msg:expr, $k_idx:expr) => {{
+                    let wk = _mm_add_epi32($msg, unsafe {
+                        _mm_loadu_si128(k_ptr.add($k_idx) as *const __m128i)
+                    });
+                    state1 = _mm_sha256rnds2_epu32(state1, state0, wk);
+                    let wk_hi = _mm_shuffle_epi32::<0x0E>(wk);
+                    state0 = _mm_sha256rnds2_epu32(state0, state1, wk_hi);
+                }};
+            }
+
+            macro_rules! msg_update {
+                ($a:ident, $b:ident, $c:ident, $d:ident) => {{
+                    $a = _mm_sha256msg1_epu32($a, $b);
+                    $a = _mm_add_epi32($a, _mm_alignr_epi8::<4>($d, $c));
+                    $a = _mm_sha256msg2_epu32($a, $d);
+                }};
+            }
+
+            // Rounds 0..15
+            rounds4!(m0, 0);
+            rounds4!(m1, 4);
+            msg_update!(m0, m1, m2, m3);
+            rounds4!(m2, 8);
+            msg_update!(m1, m2, m3, m0);
+            rounds4!(m3, 12);
+            msg_update!(m2, m3, m0, m1);
+
+            // Rounds 16..31
+            rounds4!(m0, 16);
+            msg_update!(m3, m0, m1, m2);
+            rounds4!(m1, 20);
+            msg_update!(m0, m1, m2, m3);
+            rounds4!(m2, 24);
+            msg_update!(m1, m2, m3, m0);
+            rounds4!(m3, 28);
+            msg_update!(m2, m3, m0, m1);
+
+            // Rounds 32..47
+            rounds4!(m0, 32);
+            msg_update!(m3, m0, m1, m2);
+            rounds4!(m1, 36);
+            msg_update!(m0, m1, m2, m3);
+            rounds4!(m2, 40);
+            msg_update!(m1, m2, m3, m0);
+            rounds4!(m3, 44);
+            msg_update!(m2, m3, m0, m1);
+
+            // Rounds 48..63
+            rounds4!(m0, 48);
+            msg_update!(m3, m0, m1, m2);
+            rounds4!(m1, 52);
+            rounds4!(m2, 56);
+            rounds4!(m3, 60);
+
+            state0 = _mm_add_epi32(state0, abef_save);
+            state1 = _mm_add_epi32(state1, cdgh_save);
+        }
+
+        state[0] = _mm_extract_epi32::<3>(state0) as u32;
+        state[1] = _mm_extract_epi32::<2>(state0) as u32;
+        state[2] = _mm_extract_epi32::<3>(state1) as u32;
+        state[3] = _mm_extract_epi32::<2>(state1) as u32;
+        state[4] = _mm_extract_epi32::<1>(state0) as u32;
+        state[5] = _mm_extract_epi32::<0>(state0) as u32;
+        state[6] = _mm_extract_epi32::<1>(state1) as u32;
+        state[7] = _mm_extract_epi32::<0>(state1) as u32;
+    }
+
+    #[inline]
+    fn compress_blocks(state: &mut [u32; 8], data: &[u8]) {
+        #[cfg(target_arch = "aarch64")]
+        if (crate::hwcap() & cairn_abi::hwcap::AARCH64_SHA2) != 0 {
+            unsafe {
+                Self::compress_blocks_hw(state, data);
+            }
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if (crate::hwcap() & cairn_abi::hwcap::X86_SHA) != 0 {
+            unsafe {
+                Self::compress_blocks_hw(state, data);
+            }
+            return;
+        }
+        for chunk in data.chunks_exact(64) {
+            let block: &[u8; 64] = chunk.try_into().unwrap();
+            Self::compress_sw(state, block);
+        }
+    }
+
+    #[inline]
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        Self::compress_blocks(state, block);
+    }
+
     /// Feeds `data` into the SHA-256 hash state.
     pub fn update(&mut self, mut data: &[u8]) {
         self.total_len = self.total_len.wrapping_add(data.len() as u64);
@@ -120,11 +364,10 @@ impl Sha256 {
             }
         }
 
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            Self::compress(&mut self.state, &block);
-            data = &data[64..];
+        let full_len = data.len() & !63;
+        if full_len > 0 {
+            Self::compress_blocks(&mut self.state, &data[..full_len]);
+            data = &data[full_len..];
         }
 
         if !data.is_empty() {
@@ -545,18 +788,73 @@ mod tests {
 
     #[test]
     fn sha256_nist_vectors() {
-        assert_eq!(
-            sha256(b""),
-            hex32("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        let _guard = crate::HWCAP_TEST_LOCK.lock().unwrap();
+        let prev = crate::hwcap();
+        let host = crate::detect_host_hwcap();
+
+        for mask in [0u64, host] {
+            crate::set_hwcap(mask);
+            assert_eq!(
+                sha256(b""),
+                hex32("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+            );
+            assert_eq!(
+                sha256(b"abc"),
+                hex32("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            );
+            assert_eq!(
+                sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+                hex32("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+            );
+        }
+        crate::set_hwcap(prev);
+    }
+
+    #[test]
+    fn sha256_hw_matches_sw_across_payload_sizes() {
+        let _guard = crate::HWCAP_TEST_LOCK.lock().unwrap();
+        let prev = crate::hwcap();
+        let host = crate::detect_host_hwcap();
+
+        #[cfg(target_arch = "aarch64")]
+        assert_ne!(
+            host & cairn_abi::hwcap::AARCH64_SHA2,
+            0,
+            "expected AArch64 SHA2 crypto extension on host"
         );
-        assert_eq!(
-            sha256(b"abc"),
-            hex32("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-        );
-        assert_eq!(
-            sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-            hex32("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
-        );
+
+        let lengths = [0usize, 1, 3, 55, 56, 63, 64, 65, 127, 128, 129, 1000, 65536];
+        for len in lengths {
+            let mut data = Vec::with_capacity(len);
+            for i in 0..len {
+                data.push(((i.wrapping_mul(131).wrapping_add(17)) & 0xFF) as u8);
+            }
+
+            crate::set_hwcap(0);
+            let sw_oneshot = sha256(&data);
+
+            crate::set_hwcap(host);
+            let hw_oneshot = sha256(&data);
+            assert_eq!(hw_oneshot, sw_oneshot, "SHA-256 mismatch for len={len}");
+
+            // Also test incremental streaming with odd chunk sizes.
+            let mut h = Sha256::new();
+            let mut pos = 0;
+            let mut step = 13usize;
+            while pos < data.len() {
+                let end = (pos + step).min(data.len());
+                h.update(&data[pos..end]);
+                pos = end;
+                step = (step * 7) % 199 + 1;
+            }
+            assert_eq!(
+                h.finalize(),
+                sw_oneshot,
+                "SHA-256 streaming mismatch for len={len}"
+            );
+        }
+
+        crate::set_hwcap(prev);
     }
 
     #[test]

@@ -320,12 +320,14 @@ impl VirtioBlkDriver {
         self.transport.pci_dev_idx()
     }
 
-    /// Resets the VirtIO device (`device_status = 0`) and unmaps its DMA region from the IOMMU.
+    /// Flushes volatile write caches, resets the VirtIO device (`device_status = 0`),
+    /// and unmaps its DMA region from the IOMMU.
     pub fn shutdown_and_unmap(
-        self,
+        mut self,
         sys: &mut SystemRing,
         next_ud: &mut u64,
     ) -> Result<(), i64> {
+        let _ = self.flush();
         self.transport.shutdown_and_unmap(sys, next_ud)
     }
 }

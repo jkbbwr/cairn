@@ -20,7 +20,7 @@ pub use ring::{ConsumerControl, Cqe, ProducerControl, RingConsumer, RingFull, Ri
 pub use telemetry::{
     DomainTelemetry, FLIGHT_RECORDER_SLOTS, FlightRecord, FlightRecorderPage, flight_event,
 };
-pub use vdso::{CLOCK_VDSO_FLAG_DIRECT_COUNTER, CLOCK_VDSO_MAGIC, ClockVdsoPage};
+pub use vdso::{CLOCK_VDSO_FLAG_DIRECT_COUNTER, CLOCK_VDSO_MAGIC, ClockVdsoPage, hwcap};
 
 /// Fixed hardware page size used for asymmetric control pages, ActiveBitmap, and BufferSlabs.
 pub const PAGE_SIZE: usize = 4096;

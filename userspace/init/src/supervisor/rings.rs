@@ -139,11 +139,30 @@ pub(crate) fn attach_producer_ring_with_endpoint(
     base_va: u64,
     ep_slot: CapId,
 ) -> Result<(RingProducer, SlabView, CapId), i64> {
+    let (prod, slab, db_cap, _) = attach_producer_ring_full(
+        sys,
+        next_ud,
+        ipc_group,
+        base_va,
+        ep_slot,
+        RING_CREATE_FLAG_RESET,
+    )?;
+    Ok((prod, slab, db_cap))
+}
+
+pub(crate) fn attach_producer_ring_full(
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+    ipc_group: u32,
+    base_va: u64,
+    ep_slot: CapId,
+    flags: u16,
+) -> Result<(RingProducer, SlabView, CapId, u32), i64> {
     let ring_cqe = submit_checked(
         sys,
         Sqe {
             opcode: opcode::OP_RING_CREATE,
-            flags: RING_CREATE_FLAG_RESET,
+            flags,
             cap_or_grant: ipc_group,
             user_data: bump_ud(next_ud),
             args: [base_va, 1, ep_slot.raw() as u64, 0],
@@ -179,7 +198,7 @@ pub(crate) fn attach_producer_ring_with_endpoint(
             BLK_SVC_SLAB_SLOTS,
         )
     };
-    Ok((prod, slab, db_cap))
+    Ok((prod, slab, db_cap, ring_len))
 }
 
 pub(crate) fn attach_consumer_ring(

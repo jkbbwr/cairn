@@ -20,7 +20,9 @@ pub const PLATFORM_CONSOLE_IRQ: u32 = gic::PLATFORM_CONSOLE_IRQ;
 pub const PLATFORM_UART_MMIO: Option<(u64, u32)> =
     Some((0x0900_0000, cairn_abi::platform_mmio::UART_KIND_PL011));
 
-pub use cpu::{current_cpu, disable_interrupts, enable_interrupts, shutdown, wait_for_interrupt};
+pub use cpu::{
+    current_cpu, disable_interrupts, enable_interrupts, reboot, shutdown, wait_for_interrupt,
+};
 pub use gic::{
     enable_external_irq, mask_external_irq, pop_pending_external_irq, unmask_external_irq,
 };
@@ -362,6 +364,48 @@ global_asm!(
     "8: wfi",
     "b 8b",
 );
+
+/// Detects AArch64 CPU ISA feature flags from `ID_AA64ISAR0_EL1` and `ID_AA64PFR0_EL1`.
+pub fn detect_hwcap() -> u64 {
+    use cairn_abi::hwcap;
+
+    let isar0: u64;
+    let pfr0: u64;
+    unsafe {
+        asm!(
+            "mrs {isar0}, id_aa64isar0_el1",
+            "mrs {pfr0}, id_aa64pfr0_el1",
+            isar0 = out(reg) isar0,
+            pfr0 = out(reg) pfr0,
+            options(nomem, nostack)
+        );
+    }
+
+    // Advanced SIMD (NEON) is mandatory in ARMv8-A.
+    let mut cap = hwcap::AARCH64_NEON;
+
+    let aes = (isar0 >> 4) & 0xF;
+    if aes >= 1 {
+        cap |= hwcap::AARCH64_AES;
+    }
+    if aes >= 2 {
+        cap |= hwcap::AARCH64_PMULL;
+    }
+    if ((isar0 >> 12) & 0xF) >= 1 {
+        cap |= hwcap::AARCH64_SHA2;
+    }
+    if ((isar0 >> 32) & 0xF) >= 1 {
+        cap |= hwcap::AARCH64_SHA3;
+    }
+    if ((isar0 >> 60) & 0xF) >= 1 {
+        cap |= hwcap::AARCH64_RNDR;
+    }
+    if ((pfr0 >> 32) & 0xF) >= 1 {
+        cap |= hwcap::AARCH64_SVE;
+    }
+
+    cap
+}
 
 /// Initializes Device-nGnRnE MMIO, early PL011 serial, per-CPU `TPIDR_EL1`, FP/SIMD, and EL1 vectors.
 pub fn early_init(hhdm_offset: u64, kernel_phys_base: u64, kernel_virt_base: u64) {

@@ -90,6 +90,8 @@ pub(crate) const SH_IPC_GROUP: u32 = 15;
 pub(crate) const SH_RING_VA: u64 = 0x0000_0000_0E60_0000;
 pub(crate) const STORE_SVC_IPC_GROUP: u32 = 16;
 pub(crate) const STORE_SVC_RING_VA: u64 = 0x0000_0000_0E70_0000;
+pub(crate) const FB_SVC_IPC_GROUP: u32 = 18;
+pub(crate) const FB_SVC_RING_VA: u64 = 0x0000_0000_0E90_0000;
 
 /// High-bit flag passed in `BlkServiceClient::attach` ordinal to attach a PCIe NVMe 1.4
 /// controller instead of VirtIO-PCI block.
@@ -141,6 +143,8 @@ pub(crate) const CAP_STORE_SEALED_MAP: CapId = CapId(129);
 pub(crate) const CAP_SHELL_STORE_QUOTA: CapId = CapId(130);
 pub(crate) const CAP_SHELL_STORE_ENDPOINT: CapId = CapId(131);
 pub(crate) const CAP_SHELL_NET_QUOTA: CapId = CapId(132);
+pub(crate) const CAP_FB_SVC_QUOTA: CapId = CapId(136);
+pub(crate) const CAP_FB_SVC_ENDPOINT: CapId = CapId(137);
 
 pub(crate) const MAX_BOOT_MODULES: u32 = 16;
 pub(crate) const MAX_PCI_DEVICES: u32 = 32;
@@ -219,7 +223,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         .unwrap_or(&[]);
     let archive = TarArchive::new(initrd_slice);
 
-    // Query boot_mode (0 = CI test suite, 1 = interactive shell via `module_cmdline: shell`).
+    // Query boot_mode (0 = CI test suite, 1 = interactive shell, 2 = bench, 3 = live GUI).
     let boot_mode = match submit_checked(
         &mut sys,
         sqe_sys_info(sys_info_query::BOOT_MODE_AND_CLOCK, bump_ud(&mut next_ud)),
@@ -234,6 +238,10 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         host.run_user_shell_with_sak()
     } else if boot_mode == 2 {
         run_bench_mode(sys, slab, next_ud, archive)
+    } else if boot_mode == 3 {
+        let mut host = InitShellHost::new(boot, sys, slab, next_ud, archive);
+        host.autostart_boot_tree_services();
+        host.run_gui_mode()
     } else {
         let mut suite = TestSuite::with_next_ud(boot, sys, slab, next_ud);
         run_all_tests(&mut suite, archive);

@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use core::arch::asm;
-use core::mem::offset_of;
+use core::mem::{align_of, offset_of, size_of};
 
 use crate::arch::PerCpu;
 
@@ -23,12 +23,12 @@ pub const EFER_SCE: u64 = 1 << 0;
 /// `IA32_EFER` No-Execute (`NX`) page-table bit enable.
 pub const EFER_NXE: u64 = 1 << 11;
 
-/// Per-CPU x86_64 GS-base state.
+/// Per-CPU x86_64 GS-base state padded to 128 bytes to avoid adjacent-line false sharing.
 ///
 /// `per_cpu` sits at offset 0 so `&CpuLocal` and `&PerCpu` share the same base address.
 /// The trailing scratch fields are accessed directly by assembly via `gs:[offset]`
 /// during `syscall` and Ring-3 interrupt/exception transitions.
-#[repr(C, align(64))]
+#[repr(C, align(128))]
 pub struct CpuLocal {
     pub per_cpu: PerCpu,
     pub self_ptr: u64,
@@ -55,6 +55,8 @@ const _: () = {
     assert!(offset_of!(CpuLocal, kernel_rsp) == 72);
     assert!(offset_of!(CpuLocal, user_rsp_scratch) == 80);
     assert!(offset_of!(CpuLocal, active_user_ctx) == 88);
+    assert!(size_of::<CpuLocal>() == 128);
+    assert!(align_of::<CpuLocal>() == 128);
 };
 
 /// Initializes BSP `CpuLocal` (`&CPUS[0]`) and binds `IA32_GS_BASE` (with `IA32_KERNEL_GS_BASE = 0`).
@@ -254,6 +256,39 @@ pub fn shutdown_with_code(code: u32) -> ! {
         outb(0x00F4, code as u8);
         outw(0x0604, 0x2000);
         outw(0xB004, 0x2000);
+    }
+    loop {
+        disable_interrupts();
+        wait_for_interrupt();
+    }
+}
+
+/// Reboots the machine via the 8042 keyboard controller reset pulse (`0x64 <- 0xFE`),
+/// falling back to ICH9/Q35 reset (`0xCF9`) and a guaranteed zero-limit IDT triple fault.
+pub fn reboot() -> ! {
+    disable_interrupts();
+    unsafe {
+        for _ in 0..1024 {
+            if (inb(0x0064) & 0x02) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        outb(0x0064, 0xFE);
+        outb(0x0CF9, 0x06);
+
+        #[repr(C, packed)]
+        struct NullIdtr {
+            limit: u16,
+            base: u64,
+        }
+        let null_idtr = NullIdtr { limit: 0, base: 0 };
+        asm!(
+            "lidt [{0}]",
+            "int3",
+            in(reg) &null_idtr,
+            options(nostack)
+        );
     }
     loop {
         disable_interrupts();

@@ -48,8 +48,23 @@ pub fn wait_for_interrupt() {
 /// Powers off QEMU `virt` cleanly via PSCI 0.2 `SYSTEM_OFF` (`0x8400_0008`).
 pub fn shutdown() -> ! {
     const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
+    disable_interrupts();
     unsafe {
-        // QEMU `virt` uses HVC as the default PSCI conduit at EL1.
+        #[cfg(feature = "direct-boot")]
+        if crate::boot::direct::psci_use_smc() {
+            asm!(
+                "smc #0",
+                in("x0") PSCI_SYSTEM_OFF,
+                options(nomem, nostack)
+            );
+        } else {
+            asm!(
+                "hvc #0",
+                in("x0") PSCI_SYSTEM_OFF,
+                options(nomem, nostack)
+            );
+        }
+        #[cfg(not(feature = "direct-boot"))]
         asm!(
             "hvc #0",
             in("x0") PSCI_SYSTEM_OFF,
@@ -57,6 +72,39 @@ pub fn shutdown() -> ! {
         );
     }
     loop {
+        disable_interrupts();
+        wait_for_interrupt();
+    }
+}
+
+/// Reboots QEMU `virt` / ARM64 hardware cleanly via PSCI 0.2 `SYSTEM_RESET` (`0x8400_0009`).
+pub fn reboot() -> ! {
+    const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
+    disable_interrupts();
+    unsafe {
+        #[cfg(feature = "direct-boot")]
+        if crate::boot::direct::psci_use_smc() {
+            asm!(
+                "smc #0",
+                in("x0") PSCI_SYSTEM_RESET,
+                options(nomem, nostack)
+            );
+        } else {
+            asm!(
+                "hvc #0",
+                in("x0") PSCI_SYSTEM_RESET,
+                options(nomem, nostack)
+            );
+        }
+        #[cfg(not(feature = "direct-boot"))]
+        asm!(
+            "hvc #0",
+            in("x0") PSCI_SYSTEM_RESET,
+            options(nomem, nostack)
+        );
+    }
+    loop {
+        disable_interrupts();
         wait_for_interrupt();
     }
 }

@@ -6,8 +6,8 @@ use cairn_fs::{BlockDevice, BlockReader, SECTOR_SIZE};
 
 use crate::layout::{
     EXT4_FAST_SYMLINK_MAX, EXT4_FEATURE_INCOMPAT_EXTENTS, EXT4_FEATURE_INCOMPAT_FILETYPE,
-    EXT4_FT_REG_FILE, EXT4_ROOT_INO, EXT4_SUPER_MAGIC, ExtentHeader, ExtentLeaf, read_le16,
-    read_le32, write_le32,
+    EXT4_FT_REG_FILE, EXT4_ROOT_INO, EXT4_SUPER_MAGIC, EXT4_VALID_FS, ExtentHeader, ExtentLeaf,
+    read_le16, read_le32, write_le32,
 };
 
 use super::Ext4Volume;
@@ -15,12 +15,14 @@ use super::Ext4Volume;
 /// In-memory 512-byte sector block device for host testing.
 struct MemDisk {
     data: Vec<u8>,
+    flush_count: usize,
 }
 
 impl MemDisk {
     fn new_mib(mib: usize) -> Self {
         Self {
             data: vec![0u8; mib * 1024 * 1024],
+            flush_count: 0,
         }
     }
 }
@@ -47,6 +49,11 @@ impl BlockDevice for MemDisk {
             return Err(errno::ERR_INVAL);
         }
         self.data[off..off + SECTOR_SIZE].copy_from_slice(buf);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), i64> {
+        self.flush_count += 1;
         Ok(())
     }
 
@@ -391,4 +398,26 @@ fn open_or_format_1mib_and_multiblock_dir_growth() {
     // Removing `/many` reclaims BOTH directory data blocks + its inode!
     assert_eq!(vol4.free_blocks(), fb0 + 1); // +1 for `/many`'s original block before fb0
     assert_eq!(vol4.free_inodes(), fi0 + 1);
+}
+
+#[test]
+fn sync_and_unmount_marks_valid_fs_and_flushes() {
+    let disk = MemDisk::new_mib(4);
+    let mut vol = Ext4Volume::format(disk, "UNMOUNT").unwrap();
+    vol.write_file("/hello.txt", b"clean unmount").unwrap();
+
+    // Simulate a dirty superblock state prior to clean unmount.
+    vol.sb.state = 0;
+    let flushes_before = vol.blk.flush_count;
+
+    vol.sync_and_unmount().expect("sync_and_unmount succeeded");
+    assert_eq!(vol.sb.state, EXT4_VALID_FS);
+    assert_eq!(vol.blk.flush_count, flushes_before + 1);
+
+    let disk = vol.into_inner();
+    // Superblock s_state sits at byte offset 1024 + 58.
+    assert_eq!(read_le16(&disk.data, 1024 + 58), EXT4_VALID_FS);
+
+    let mut remounted = Ext4Volume::mount(disk).expect("remount after clean unmount");
+    assert_eq!(remounted.read_file("/hello.txt").unwrap(), b"clean unmount");
 }

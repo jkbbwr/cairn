@@ -69,5 +69,12 @@ pub fn wait_for_interrupt() {
 
 /// Powers off QEMU `virt` cleanly via OpenSBI SRST / legacy shutdown.
 pub fn shutdown() -> ! {
+    disable_interrupts();
     super::sbi::shutdown()
+}
+
+/// Cold-reboots QEMU `virt` cleanly via OpenSBI SRST (`reset_type = 1`).
+pub fn reboot() -> ! {
+    disable_interrupts();
+    super::sbi::reboot()
 }

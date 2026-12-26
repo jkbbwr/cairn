@@ -20,6 +20,10 @@ struct BlockHeader {
 
 const HEADER_SIZE: usize = core::mem::size_of::<BlockHeader>();
 
+const _: () = {
+    assert!(HEADER_SIZE == HEADER_ALIGN);
+};
+
 struct HeapInner {
     head: *mut BlockHeader,
     total_bytes: usize,
@@ -85,8 +89,11 @@ impl HeapInner {
                     replacement = suf_hdr;
                 }
 
-                // Keep prefix as a free block if alignment pushed the header forward.
-                let used_hdr = if prefix >= HEADER_SIZE + HEADER_ALIGN {
+                // Keep ANY non-zero alignment prefix as a free block so zero bytes are leaked.
+                // Because `block_start`, `HEADER_SIZE`, and `align` are all multiples of
+                // `HEADER_ALIGN == HEADER_SIZE`, any non-zero `prefix` is `>= HEADER_SIZE` and
+                // holds a valid `BlockHeader` that coalesces back on `dealloc()`.
+                let used_hdr = if prefix >= HEADER_SIZE {
                     unsafe {
                         (*cur).size = prefix;
                         (*cur).next = replacement;
@@ -94,9 +101,7 @@ impl HeapInner {
                     replacement = cur;
                     (user_addr - HEADER_SIZE) as *mut BlockHeader
                 } else {
-                    // Absorb small prefix into allocated block; store header right before user_addr.
-                    // Note: when align <= HEADER_ALIGN, prefix == 0 always.
-                    (user_addr - HEADER_SIZE) as *mut BlockHeader
+                    cur
                 };
 
                 if prev.is_null() {
@@ -188,15 +193,23 @@ impl KernelHeap {
 
     #[inline]
     fn with_lock<R>(&self, f: impl FnOnce(&mut HeapInner) -> R) -> R {
-        while self
-            .lock
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
+        let saved_irq = loop {
+            let irq = crate::arch::irq_save_disable();
+            if self
+                .lock
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                break irq;
+            }
+            crate::arch::irq_restore(irq);
+            while self.lock.load(Ordering::Relaxed) {
+                core::hint::spin_loop();
+            }
+        };
         let res = f(unsafe { &mut *self.inner.get() });
         self.lock.store(false, Ordering::Release);
+        crate::arch::irq_restore(saved_irq);
         res
     }
 }

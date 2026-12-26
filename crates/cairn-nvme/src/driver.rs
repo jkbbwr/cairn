@@ -1169,14 +1169,15 @@ impl NvmeDriver {
         }
     }
 
-    /// Cleanly shuts down the NVMe controller, deletes I/O queues, unmaps the DMA region
-    /// from the hardware IOMMU (`OP_IOMMU_UNMAP`), unmaps DMA memory (`OP_MEM_UNMAP`),
-    /// and closes owned capabilities.
+    /// Flushes volatile write caches, cleanly shuts down the NVMe controller, deletes I/O queues,
+    /// unmaps the DMA region from the hardware IOMMU (`OP_IOMMU_UNMAP`), unmaps DMA memory
+    /// (`OP_MEM_UNMAP`), and closes owned capabilities.
     pub fn shutdown_and_unmap(
         mut self,
         sys: &mut SystemRing,
         next_ud: &mut u64,
     ) -> Result<(), i64> {
+        let _ = self.flush();
         self.shutdown_controller();
 
         let unmap_cqe = sys.submit_sync(Sqe {

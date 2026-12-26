@@ -7,7 +7,7 @@
 
 use core::arch::{asm, global_asm};
 use core::mem::{align_of, offset_of, size_of};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::cpu::{
     EFER_NXE, EFER_SCE, IA32_CSTAR, IA32_EFER, IA32_FS_BASE, IA32_LSTAR, IA32_SFMASK, IA32_STAR,
@@ -39,10 +39,37 @@ const DEFAULT_MXCSR: u32 = 0x1F80;
 #[unsafe(no_mangle)]
 static CAIRN_DEFAULT_MXCSR: u32 = DEFAULT_MXCSR;
 
+/// `true` once `CR4.OSXSAVE` and `XCR0` have been enabled on the CPU so `xsave64`/`xrstor64`
+/// save and restore extended AVX/AVX2/FMA YMM register state across Ring-3 transitions.
+#[used]
+#[unsafe(no_mangle)]
+static XSAVE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Active `XCR0` feature mask (`0x7` for x87|SSE|AVX, or `0x3` for x87|SSE when AVX is absent).
+#[used]
+#[unsafe(no_mangle)]
+static XSAVE_MASK: AtomicU64 = AtomicU64::new(0);
+
+/// Size of the 64-byte-aligned XSAVE buffer: 512B legacy FXSAVE + 64B XSAVE header + 256B YMM_Hi128.
+const XSAVE_AREA_SIZE: usize = 832;
+
+/// Returns `true` if `XSAVE`/`XRSTOR` is enabled on this machine.
+#[inline]
+pub fn is_xsave_enabled() -> bool {
+    XSAVE_ENABLED.load(Ordering::Acquire)
+}
+
+/// Returns the active `XCR0` feature mask configured for `XSAVE`/`XRSTOR` (0 if disabled).
+#[inline]
+pub fn xsave_mask() -> u64 {
+    XSAVE_MASK.load(Ordering::Acquire)
+}
+
 /// Full Ring-3 x86_64 architectural register context saved/restored across `iretq`,
 /// `syscall`, and Ring-3 interrupts/exceptions, including `IA32_FS_BASE` TLS and
-/// 512-byte 16-byte-aligned `fxsave64`/`fxrstor64` x87/MMX/SSE/XMM state.
-#[repr(C, align(16))]
+/// an 832-byte 64-byte-aligned `xsave64`/`xrstor64` (or `fxsave64`/`fxrstor64`)
+/// x87/MMX/SSE/AVX/AVX2/FMA state save area.
+#[repr(C, align(64))]
 #[derive(Clone, Debug)]
 pub struct UserContext {
     pub rax: u64,
@@ -67,7 +94,8 @@ pub struct UserContext {
     pub trap_error: u64,
     pub trap_cr2: u64,
     pub fs_base: u64,
-    pub fxsave: [u8; 512],
+    pub _pad_xsave: [u64; 2],
+    pub xsave: [u8; XSAVE_AREA_SIZE],
 }
 
 const _: () = {
@@ -93,28 +121,32 @@ const _: () = {
     assert!(offset_of!(UserContext, trap_error) == 152);
     assert!(offset_of!(UserContext, trap_cr2) == 160);
     assert!(offset_of!(UserContext, fs_base) == 168);
-    assert!(offset_of!(UserContext, fxsave) == 176);
-    assert!(offset_of!(UserContext, fxsave) % 16 == 0);
-    assert!(align_of::<UserContext>() == 16);
-    assert!(size_of::<UserContext>() == 688);
+    assert!(offset_of!(UserContext, _pad_xsave) == 176);
+    assert!(offset_of!(UserContext, xsave) == 192);
+    assert!(offset_of!(UserContext, xsave) % 64 == 0);
+    assert!(align_of::<UserContext>() == 64);
+    assert!(size_of::<UserContext>() == 1024);
 };
 
 impl UserContext {
     /// Creates an initial Ring-3 context with `IF=1` (`rflags = 0x202`), `arg0` in `rdi`,
-    /// clean IEEE-754 x87/SSE state (`FCW = 0x037F`, `MXCSR = 0x1F80`), zero `fs_base`,
-    /// and `rsp` positioned at `(stack_top_va & !0xF) - 8` so `extern "C" fn _start`
-    /// observes the SysV x86_64 function-entry stack alignment (`rsp % 16 == 8`).
+    /// clean IEEE-754 x87/SSE/AVX state (`FCW = 0x037F`, `MXCSR = 0x1F80`, `XSTATE_BV = 0x3`),
+    /// zero `fs_base`, and `rsp` positioned at `(stack_top_va & !0xF) - 8` so
+    /// `extern "C" fn _start` observes SysV x86_64 function-entry stack alignment (`rsp % 16 == 8`).
     pub const fn new(entry_va: u64, stack_top_va: u64, arg0: u64) -> Self {
         let aligned_rsp = (stack_top_va & !0xFu64).saturating_sub(8);
-        let mut fxsave = [0u8; 512];
+        let mut xsave = [0u8; XSAVE_AREA_SIZE];
         let fcw = DEFAULT_FCW.to_le_bytes();
-        fxsave[0] = fcw[0];
-        fxsave[1] = fcw[1];
+        xsave[0] = fcw[0];
+        xsave[1] = fcw[1];
         let mxcsr = DEFAULT_MXCSR.to_le_bytes();
-        fxsave[24] = mxcsr[0];
-        fxsave[25] = mxcsr[1];
-        fxsave[26] = mxcsr[2];
-        fxsave[27] = mxcsr[3];
+        xsave[24] = mxcsr[0];
+        xsave[25] = mxcsr[1];
+        xsave[26] = mxcsr[2];
+        xsave[27] = mxcsr[3];
+        // XSAVE header XSTATE_BV (offset 512): mark x87 | SSE initialized so `xrstor64`
+        // loads FCW/MXCSR from the legacy region and zeroes YMM_Hi128 cleanly.
+        xsave[512] = 0x03;
         Self {
             rax: 0,
             rbx: 0,
@@ -138,7 +170,8 @@ impl UserContext {
             trap_error: 0,
             trap_cr2: 0,
             fs_base: 0,
-            fxsave,
+            _pad_xsave: [0; 2],
+            xsave,
         }
     }
 
@@ -174,6 +207,86 @@ pub fn ensure_fpu_enabled() {
         let next_cr4 = (cr4 | CR4_OSFXSR | CR4_OSXMMEXCPT) & !CR4_TSD;
         if next_cr4 != cr4 {
             asm!("mov cr4, {}", in(reg) next_cr4, options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+/// Enables FPU/SSE, `CR4.OSXSAVE` + `XCR0` (`xsetbv`, up to `0x7` for x87|SSE|AVX),
+/// and `CR4.SMEP` when supported by CPUID on the calling CPU (BSP and APs).
+pub fn init_cpu_features() {
+    const CR4_OSXSAVE: u64 = 1 << 18;
+    const CR4_SMEP: u64 = 1 << 20;
+
+    ensure_fpu_enabled();
+
+    let (max_leaf, _, _, _) = super::smp::cpuid(0, 0);
+    let (_, _, ecx1, _) = super::smp::cpuid(1, 0);
+
+    // Enable XSAVE / AVX when CPUID.01h ECX bit 26 (XSAVE) is present.
+    if (ecx1 & (1 << 26)) != 0 {
+        unsafe {
+            let cr4: u64;
+            asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+            if (cr4 & CR4_OSXSAVE) == 0 {
+                asm!("mov cr4, {}", in(reg) cr4 | CR4_OSXSAVE, options(nomem, nostack, preserves_flags));
+            }
+        }
+
+        let supported_xcr0 = if max_leaf >= 0x0D {
+            let (eax_d, _, _, edx_d) = super::smp::cpuid(0x0D, 0);
+            (eax_d as u64) | ((edx_d as u64) << 32)
+        } else {
+            0x3
+        };
+
+        let want_avx = (ecx1 & (1 << 28)) != 0;
+        let desired_xcr0 = if want_avx { 0x7u64 } else { 0x3u64 };
+        let mut xcr0 = desired_xcr0 & supported_xcr0;
+
+        if (xcr0 & 0x3) == 0x3 {
+            unsafe {
+                asm!(
+                    "xsetbv",
+                    in("ecx") 0u32,
+                    in("eax") xcr0 as u32,
+                    in("edx") (xcr0 >> 32) as u32,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+            // Verify enabled XSAVE area fits inside our 832-byte buffer; fall back to 0x3 if not.
+            if max_leaf >= 0x0D {
+                let (_, ebx_d, _, _) = super::smp::cpuid(0x0D, 0);
+                if (ebx_d as usize) > XSAVE_AREA_SIZE && xcr0 != 0x3 {
+                    xcr0 = 0x3;
+                    unsafe {
+                        asm!(
+                            "xsetbv",
+                            in("ecx") 0u32,
+                            in("eax") xcr0 as u32,
+                            in("edx") 0u32,
+                            options(nomem, nostack, preserves_flags)
+                        );
+                    }
+                }
+            }
+            XSAVE_MASK.store(xcr0, Ordering::Release);
+            XSAVE_ENABLED.store(true, Ordering::Release);
+        }
+    }
+
+    // Enable Supervisor Mode Execution Prevention (`CR4.SMEP`) when supported by CPUID.07h.
+    // Limine maps the higher-half kernel with supervisor-only PTEs and Cairn never executes
+    // lower-half user pages in Ring 0 after `early_init`.
+    if max_leaf >= 7 {
+        let (_, ebx7, _, _) = super::smp::cpuid(7, 0);
+        if (ebx7 & (1 << 7)) != 0 {
+            unsafe {
+                let cr4: u64;
+                asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+                if (cr4 & CR4_SMEP) == 0 {
+                    asm!("mov cr4, {}", in(reg) cr4 | CR4_SMEP, options(nomem, nostack, preserves_flags));
+                }
+            }
         }
     }
 }
@@ -226,8 +339,16 @@ global_asm!(
     "    mov rdi, rsp",
     "    call cairn_set_tss_rsp0",
 
-    // Restore user x87/MMX/SSE/XMM + MXCSR state (ctx.fxsave at offset 176, 16-byte aligned).
-    "    fxrstor64 [rbx + 176]",
+    // Restore user x87/MMX/SSE/AVX state (ctx.xsave at offset 192, 64-byte aligned).
+    "    cmp byte ptr [rip + XSAVE_ENABLED], 0",
+    "    je 10f",
+    "    mov eax, dword ptr [rip + XSAVE_MASK]",
+    "    xor edx, edx",
+    "    xrstor64 [rbx + 192]",
+    "    jmp 11f",
+    "10:",
+    "    fxrstor64 [rbx + 192]",
+    "11:",
 
     // Build iretq frame on the kernel stack: [SS, RSP, RFLAGS, CS, RIP].
     // Sanitize RFLAGS: keep user flags (CF,PF,AF,ZF,SF,DF,OF,AC,ID), force IF=1 and bit 1=1.
@@ -297,7 +418,16 @@ global_asm!(
     "    mov qword ptr [rax + 144], 0",
     "    mov qword ptr [rax + 152], 0",
     "    mov qword ptr [rax + 160], 0",
-    "    fxsave64 [rax + 176]",
+    "    mov rcx, rax",
+    "    cmp byte ptr [rip + XSAVE_ENABLED], 0",
+    "    je 20f",
+    "    mov eax, dword ptr [rip + XSAVE_MASK]",
+    "    xor edx, edx",
+    "    xsave64 [rcx + 192]",
+    "    jmp 21f",
+    "20:",
+    "    fxsave64 [rcx + 192]",
+    "21:",
     "    ldmxcsr dword ptr [rip + CAIRN_DEFAULT_MXCSR]",
     "    mov qword ptr gs:[88], 0", // clear active_user_ctx
 
@@ -359,7 +489,16 @@ global_asm!(
     "    mov [rax + 152], rcx",     // ctx.trap_error
     "    mov rcx, cr2",
     "    mov [rax + 160], rcx",     // ctx.trap_cr2
-    "    fxsave64 [rax + 176]",
+    "    mov rcx, rax",
+    "    cmp byte ptr [rip + XSAVE_ENABLED], 0",
+    "    je 30f",
+    "    mov eax, dword ptr [rip + XSAVE_MASK]",
+    "    xor edx, edx",
+    "    xsave64 [rcx + 192]",
+    "    jmp 31f",
+    "30:",
+    "    fxsave64 [rcx + 192]",
+    "31:",
     "    ldmxcsr dword ptr [rip + CAIRN_DEFAULT_MXCSR]",
     "    mov qword ptr gs:[88], 0", // clear active_user_ctx
 

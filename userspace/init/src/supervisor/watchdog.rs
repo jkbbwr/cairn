@@ -14,9 +14,9 @@ use super::RestartPolicy;
 use super::rings::unmap_peer_ring;
 use crate::sh_host::InitShellHost;
 use crate::{
-    BROKER_RING_VA, CAP_SHELL_BROKER_QUOTA, CAP_SHELL_NET_QUOTA, CAP_SHELL_STORE_ENDPOINT,
-    CAP_SHELL_STORE_QUOTA, CAP_SHELL_TTY_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, NET_SVC_RING_VA,
-    STORE_SVC_RING_VA, TTY_SVC_RING_VA,
+    BROKER_RING_VA, CAP_FB_SVC_ENDPOINT, CAP_FB_SVC_QUOTA, CAP_SHELL_BROKER_QUOTA,
+    CAP_SHELL_NET_QUOTA, CAP_SHELL_STORE_ENDPOINT, CAP_SHELL_STORE_QUOTA, CAP_SHELL_TTY_QUOTA,
+    CHILD_DOMAIN_QUOTA_BYTES, FB_SVC_RING_VA, NET_SVC_RING_VA, STORE_SVC_RING_VA, TTY_SVC_RING_VA,
 };
 
 impl InitShellHost {
@@ -198,6 +198,34 @@ impl InitShellHost {
                     }
                     self.spawn_net_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SHELL_NET_QUOTA)))
+                } else if alias == "fb0" || alias == "fb-svc" {
+                    if let Some((_, old_dom, old_db, _)) = self.fb_svc.take() {
+                        let ud_d = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
+                        let ud_ep = self.alloc_ud();
+                        let _ = self.submit(Sqe {
+                            opcode: opcode::OP_CAP_CLOSE,
+                            cap_or_grant: CAP_FB_SVC_ENDPOINT.raw(),
+                            user_data: ud_ep,
+                            ..Sqe::default()
+                        });
+                        let ud_db = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
+                        let ud_q = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(
+                            CAP_FB_SVC_QUOTA,
+                            sqe_flags::FORCE_CASCADE,
+                            ud_q,
+                        ));
+                        let sys = self.sys.as_mut().expect("SystemRing missing");
+                        unmap_peer_ring(sys, &mut self.next_ud, FB_SVC_RING_VA);
+                    } else {
+                        let ud_d = self.alloc_ud();
+                        let _ =
+                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
+                    }
+                    self.spawn_fb_svc_instance(quota_bytes)
+                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_FB_SVC_QUOTA)))
                 } else {
                     // Standalone supervised service: revoke dead cap + old quota, then respawn from initrd.
                     let ud_d = self.alloc_ud();

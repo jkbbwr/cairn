@@ -12,14 +12,18 @@ pub mod driver;
 pub mod font;
 pub mod proto;
 
-pub use canvas::{Canvas, DirtyRect, pack_bgrx, rgb_to_bgrx};
+pub use canvas::{
+    CURSOR_SPRITE_H, CURSOR_SPRITE_W, Canvas, DirtyRect, MAX_DIRTY_RECTS, blend_bgrx, pack_bgrx,
+    rgb_to_bgrx,
+};
 pub use driver::{
     CTRL_DMA_LEN, DEFAULT_FALLBACK_HEIGHT, DEFAULT_FALLBACK_WIDTH, IOMMU_MAP_CHUNK,
     PRIMARY_RESOURCE_ID, VirtioGpuDriver, select_display_mode,
 };
 pub use font::{
-    FALLBACK_GLYPH, FONT_8X8, FONT_FIRST_CHAR, FONT_GLYPH_COUNT, FONT_HEIGHT, FONT_LAST_CHAR,
-    FONT_WIDTH, glyph, glyph_pixel,
+    FALLBACK_GLYPH, FALLBACK_GLYPH_8X16, FONT_8X8, FONT_8X16, FONT_FIRST_CHAR, FONT_GLYPH_COUNT,
+    FONT_HEIGHT, FONT_LAST_CHAR, FONT_WIDTH, GLYPH_8X16_H, GLYPH_8X16_W, GLYPH_H, GLYPH_W, glyph,
+    glyph_8x16, glyph_8x16_pixel, glyph_bitmap, glyph_pixel,
 };
 pub use proto::{
     VIRTIO_DEV_GPU_MODERN, VIRTIO_GPU_CMD_GET_DISPLAY_INFO,
@@ -245,6 +249,291 @@ mod tests {
         canvas.clear_dirty();
         canvas.draw_cairn_banner("virtio-gpu (test)");
         assert_eq!(canvas.dirty_rect(), DirtyRect::new(0, 0, 320, 200));
+    }
+
+    #[test]
+    fn font_8x16_ascii_descenders_symbols_box_drawing_and_sparklines() {
+        assert_eq!(GLYPH_W, 8);
+        assert_eq!(GLYPH_H, 8);
+        assert_eq!(GLYPH_8X16_W, 8);
+        assert_eq!(GLYPH_8X16_H, 16);
+        assert_eq!(glyph_bitmap('A'), glyph('A'));
+
+        // Space is blank; every other printable ASCII char has lit pixels.
+        assert_eq!(glyph_8x16(' '), [0u8; 16]);
+        for code in (FONT_FIRST_CHAR + 1)..=FONT_LAST_CHAR {
+            let ch = code as char;
+            let bits = glyph_8x16(ch);
+            assert!(
+                bits.iter().any(|&r| r != 0),
+                "8x16 ASCII glyph {:?} (0x{:02X}) must not be blank",
+                ch,
+                code
+            );
+        }
+
+        // Verify authentic 8x16 proportions: descenders extend into rows 12..=14 while
+        // baseline letters ('A', 'H', 'a', 'x') end on row 11.
+        for ch in ['g', 'j', 'p', 'q', 'y'] {
+            let bits = glyph_8x16(ch);
+            assert!(
+                bits[12..=14].iter().any(|&r| r != 0),
+                "descender {:?} must have lit pixels in rows 12..=14",
+                ch
+            );
+        }
+        for ch in ['A', 'H', 'a', 'x'] {
+            let bits = glyph_8x16(ch);
+            assert!(bits[11] != 0, "baseline letter {:?} should sit on row 11", ch);
+            assert_eq!(
+                bits[12..16],
+                [0, 0, 0, 0],
+                "non-descender {:?} should stay above row 12",
+                ch
+            );
+        }
+
+        // UI prompt arrows & status symbols must render distinct non-fallback bitmaps.
+        let ui_symbols = [
+            '▸', '▾', '◂', '▴', '→', '←', '↑', '↓', '•', '●', '○', '✓', '✗', '…', '—', '·',
+        ];
+        for ch in ui_symbols {
+            let bits = glyph_8x16(ch);
+            assert_ne!(
+                bits, FALLBACK_GLYPH_8X16,
+                "UI symbol {:?} must not fall back",
+                ch
+            );
+            assert!(bits.iter().any(|&r| r != 0));
+        }
+        // Prompt arrow ▸ points right: rightmost tip at row 7 is narrower vertically than left stem.
+        let prompt = glyph_8x16('▸');
+        assert_eq!(prompt[7], 0x3E);
+        assert!(glyph_8x16_pixel('▸', 6, 7));
+        assert!(!glyph_8x16_pixel('▸', 6, 4));
+        assert!(!glyph_8x16_pixel('▸', 8, 7));
+        assert!(!glyph_8x16_pixel('▸', 0, 16));
+
+        // Box-drawing edge-to-edge pixel connectivity (single, double, rounded).
+        let h_single = glyph_8x16('─');
+        let v_single = glyph_8x16('│');
+        assert_eq!(h_single[7], 0xFF);
+        assert!(v_single.iter().all(|&r| r == 0x10));
+
+        // Single corners & junctions match horizontal row 7 edges and vertical col 3 edges.
+        let tl = glyph_8x16('┌');
+        let tr = glyph_8x16('┐');
+        let bl = glyph_8x16('└');
+        let br = glyph_8x16('┘');
+        assert_eq!(tl[7] & 0x01, h_single[7] & 0x80 >> 7); // right edge connects to ─ left edge
+        assert_eq!(tl[15], v_single[0]); // bottom connects to │ top
+        assert_eq!(tr[7] & 0x80, 0x80); // left edge connects to ─ right edge
+        assert_eq!(tr[15], v_single[0]);
+        assert_eq!(bl[0], v_single[15]);
+        assert_eq!(bl[7] & 0x01, 0x01);
+        assert_eq!(br[0], v_single[15]);
+        assert_eq!(br[7] & 0x80, 0x80);
+
+        for ch in ['├', '┤', '┬', '┴', '┼'] {
+            let g = glyph_8x16(ch);
+            assert_ne!(g, FALLBACK_GLYPH_8X16);
+        }
+
+        // Double box-drawing edge-to-edge connectivity.
+        let h_dbl = glyph_8x16('═');
+        let v_dbl = glyph_8x16('║');
+        assert_eq!(h_dbl[6], 0xFF);
+        assert_eq!(h_dbl[7], 0x00);
+        assert_eq!(h_dbl[8], 0xFF);
+        assert!(v_dbl.iter().all(|&r| r == 0x28));
+
+        let dtl = glyph_8x16('╔');
+        assert_eq!(dtl[6] & 0x01, 0x01);
+        assert_eq!(dtl[8] & 0x01, 0x01);
+        assert_eq!(dtl[15], 0x28);
+        let dcross = glyph_8x16('╬');
+        assert_eq!(dcross[0], 0x28);
+        assert_eq!(dcross[15], 0x28);
+        assert_eq!(dcross[6], 0xEF);
+        assert_eq!(dcross[7], 0x00);
+        assert_eq!(dcross[8], 0xEF);
+
+        // Rounded corners connect seamlessly to ─ (row 7) and │ (col 3).
+        assert_eq!(glyph_8x16('╭')[7] & 0x01, 0x01);
+        assert_eq!(glyph_8x16('╭')[15], 0x10);
+        assert_eq!(glyph_8x16('╮')[7] & 0x80, 0x80);
+        assert_eq!(glyph_8x16('╮')[15], 0x10);
+        assert_eq!(glyph_8x16('╰')[0], 0x10);
+        assert_eq!(glyph_8x16('╰')[7] & 0x01, 0x01);
+        assert_eq!(glyph_8x16('╯')[0], 0x10);
+        assert_eq!(glyph_8x16('╯')[7] & 0x80, 0x80);
+
+        // Full U+2500..=U+257F coverage: no codepoint falls back.
+        for code in 0x2500u32..=0x257F {
+            let ch = char::from_u32(code).unwrap();
+            assert_ne!(
+                glyph_8x16(ch),
+                FALLBACK_GLYPH_8X16,
+                "box drawing U+{:04X} must be defined",
+                code
+            );
+        }
+
+        // Sparkline blocks U+2581..=U+2588 have strictly increasing bottom row counts 2..=16.
+        for (idx, ch) in ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'].iter().enumerate() {
+            let g = glyph_8x16(*ch);
+            let filled = g.iter().filter(|&&r| r == 0xFF).count();
+            assert_eq!(filled, (idx + 1) * 2);
+            assert!(g[16 - filled..16].iter().all(|&r| r == 0xFF));
+            assert!(g[0..16 - filled].iter().all(|&r| r == 0x00));
+        }
+        assert_eq!(glyph_8x16('▀')[0..8], [0xFF; 8]);
+        assert_eq!(glyph_8x16('▀')[8..16], [0x00; 8]);
+        assert_eq!(glyph_8x16('▌'), [0xF0; 16]);
+        assert_eq!(glyph_8x16('▐'), [0x0F; 16]);
+
+        // Shade densities strictly increase: ░ (32) < ▒ (64) < ▓ (96) < █ (128).
+        let pop = |ch: char| -> u32 { glyph_8x16(ch).iter().map(|b| b.count_ones()).sum() };
+        assert_eq!(pop('░'), 32);
+        assert_eq!(pop('▒'), 64);
+        assert_eq!(pop('▓'), 96);
+        assert_eq!(pop('█'), 128);
+    }
+
+    #[test]
+    fn canvas_alpha_blending_rounded_rects_8x16_text_and_cursor_sprite() {
+        let mut fb = vec![0u32; 128 * 96];
+        let mut canvas = Canvas::new(128, 96, 128, &mut fb);
+
+        // Alpha blending: white (0xFFFFFF) at alpha 128 over black (0x000000) -> ~0x808080.
+        canvas.clear(0x000000);
+        canvas.clear_dirty();
+        canvas.blend_pixel(4, 4, 0xFFFFFF, 0); // alpha=0 is a no-op
+        assert_eq!(canvas.get_pixel(4, 4), Some(rgb_to_bgrx(0x000000)));
+        assert_eq!(canvas.dirty_rect(), None);
+
+        canvas.blend_pixel(4, 4, 0xFFFFFF, 128);
+        // (255 * 128 + 0 * 127 + 127) / 255 = 128 = 0x80; BGRX top byte stays 0xFF.
+        assert_eq!(canvas.get_pixel(4, 4), Some(0xFF80_8080));
+        assert_eq!(canvas.dirty_rect(), DirtyRect::new(4, 4, 1, 1));
+
+        // fill_rect_alpha: blend 0xFF0000 at 50% (alpha=128) over 0x0000FF.
+        canvas.clear(0x0000FF);
+        canvas.clear_dirty();
+        canvas.fill_rect_alpha(10, 10, 16, 12, 0xFF0000, 128);
+        let blended = canvas.get_pixel(15, 15).unwrap();
+        assert_eq!(blended >> 24, 0xFF);
+        assert_eq!((blended >> 16) & 0xFF, 128);
+        assert_eq!((blended >> 8) & 0xFF, 0);
+        assert_eq!(blended & 0xFF, 127);
+        assert_eq!(canvas.dirty_rect(), DirtyRect::new(10, 10, 16, 12));
+
+        // Rounded rect: corner pixel (20, 20) untouched, interior (26, 26) filled.
+        canvas.clear(0x112233);
+        canvas.clear_dirty();
+        canvas.fill_rounded_rect(20, 20, 40, 20, 6, 0x38BDF8);
+        assert_eq!(canvas.get_pixel(20, 20), Some(rgb_to_bgrx(0x112233)));
+        assert_eq!(canvas.get_pixel(59, 20), Some(rgb_to_bgrx(0x112233)));
+        assert_eq!(canvas.get_pixel(20, 39), Some(rgb_to_bgrx(0x112233)));
+        assert_eq!(canvas.get_pixel(59, 39), Some(rgb_to_bgrx(0x112233)));
+        assert_eq!(canvas.get_pixel(40, 30), Some(rgb_to_bgrx(0x38BDF8)));
+        assert_eq!(canvas.dirty_rect(), DirtyRect::new(20, 20, 40, 20));
+
+        // Alpha-blended rounded rect over solid background.
+        canvas.clear(0x000000);
+        canvas.clear_dirty();
+        canvas.fill_rounded_rect_alpha(10, 10, 30, 16, 4, 0xFFFFFF, 128);
+        assert_eq!(canvas.get_pixel(10, 10), Some(rgb_to_bgrx(0x000000)));
+        assert_eq!(canvas.get_pixel(25, 18), Some(0xFF80_8080));
+
+        // 8x16 text rendering: transparent bg preserves existing background pixels.
+        canvas.clear(0x102030);
+        canvas.clear_dirty();
+        let w = canvas.draw_str_8x16(8, 8, "▸ Cairn ▁▄█", 0xFFFFFF, None);
+        assert_eq!(w, 11 * (GLYPH_8X16_W as u32));
+        // Top-left corner of '▸' cell is background (transparent), center tip is white.
+        assert_eq!(canvas.get_pixel(8, 8), Some(rgb_to_bgrx(0x102030)));
+        assert_eq!(canvas.get_pixel(8 + 6, 8 + 7), Some(rgb_to_bgrx(0xFFFFFF)));
+        // Full block '█' at char index 10 fills every pixel in its 8x16 cell.
+        let block_x = 8 + 10 * 8;
+        assert_eq!(canvas.get_pixel(block_x, 8), Some(rgb_to_bgrx(0xFFFFFF)));
+        assert_eq!(
+            canvas.get_pixel(block_x + 7, 8 + 15),
+            Some(rgb_to_bgrx(0xFFFFFF))
+        );
+
+        // Opaque bg fills cell background.
+        canvas.clear(0x102030);
+        canvas.draw_char_8x16(0, 0, 'A', 0xFFFFFF, Some(0x000000));
+        assert_eq!(canvas.get_pixel(0, 0), Some(rgb_to_bgrx(0x000000)));
+
+        // Cursor sprite: tip at (10, 10) is black outline, interior (11, 12) is white,
+        // exterior (21, 10) stays unchanged; clips safely at bottom-right edge.
+        canvas.clear(0x334455);
+        canvas.clear_dirty();
+        canvas.draw_cursor_sprite(10, 10);
+        assert_eq!(canvas.get_pixel(10, 10), Some(rgb_to_bgrx(0x000000)));
+        assert_eq!(canvas.get_pixel(11, 12), Some(rgb_to_bgrx(0xFFFFFF)));
+        assert_eq!(canvas.get_pixel(21, 10), Some(rgb_to_bgrx(0x334455)));
+        assert_eq!(
+            canvas.dirty_rect(),
+            DirtyRect::new(10, 10, CURSOR_SPRITE_W, CURSOR_SPRITE_H)
+        );
+
+        canvas.clear_dirty();
+        canvas.draw_cursor_sprite(124, 90);
+        assert_eq!(canvas.dirty_rect(), DirtyRect::new(124, 90, 4, 6));
+    }
+
+    #[test]
+    fn canvas_multi_rect_damage_tracking_coalescing_and_overflow() {
+        let mut fb = vec![0u32; 256 * 128];
+        let mut canvas = Canvas::new(256, 128, 256, &mut fb);
+        let mut out = [DirtyRect::default(); MAX_DIRTY_RECTS];
+
+        // Three disjoint rects stay separate in take_dirty_rects while union covers all.
+        canvas.fill_rect(0, 0, 20, 10, 0xFF0000);
+        canvas.fill_rect(100, 50, 16, 16, 0x00FF00);
+        canvas.fill_rect(220, 100, 12, 18, 0x0000FF);
+
+        assert_eq!(canvas.dirty_rect_count(), 3);
+        assert_eq!(canvas.dirty_rect(), DirtyRect::new(0, 0, 232, 118));
+
+        let n = canvas.take_dirty_rects(&mut out);
+        assert_eq!(n, 3);
+        assert_eq!(out[0], DirtyRect::new(0, 0, 20, 10).unwrap());
+        assert_eq!(out[1], DirtyRect::new(100, 50, 16, 16).unwrap());
+        assert_eq!(out[2], DirtyRect::new(220, 100, 12, 18).unwrap());
+        assert_eq!(canvas.dirty_rect(), None);
+        assert_eq!(canvas.dirty_rect_count(), 0);
+
+        // Flush-adjacent characters coalesce into a single dirty rect!
+        canvas.draw_str_8x16(16, 16, "Hello!", 0xFFFFFF, Some(0x000000));
+        assert_eq!(canvas.dirty_rect_count(), 1);
+        let n = canvas.take_dirty_rects(&mut out);
+        assert_eq!(n, 1);
+        assert_eq!(out[0], DirtyRect::new(16, 16, 48, 16).unwrap());
+
+        // Overflow beyond MAX_DIRTY_RECTS (8) coalesces cleanly without losing any pixel.
+        for i in 0..10u32 {
+            canvas.fill_rect(i * 20, (i % 4) * 24, 8, 8, 0xABCDEF);
+        }
+        assert_eq!(canvas.dirty_rect_count(), MAX_DIRTY_RECTS);
+        let expected_union = canvas.dirty_rect().unwrap();
+        let n = canvas.take_dirty_rects(&mut out);
+        assert_eq!(n, MAX_DIRTY_RECTS);
+        let merged = out[..n]
+            .iter()
+            .copied()
+            .reduce(|a, b| a.union(b))
+            .unwrap();
+        assert_eq!(merged, expected_union);
+
+        // Backward-compatible take_dirty() returns union and clears multi-rect list.
+        canvas.fill_rect(4, 4, 10, 10, 0x111111);
+        canvas.fill_rect(60, 60, 10, 10, 0x222222);
+        assert_eq!(canvas.take_dirty(), DirtyRect::new(4, 4, 66, 66));
+        assert_eq!(canvas.take_dirty_rects(&mut out), 0);
     }
 
     #[test]

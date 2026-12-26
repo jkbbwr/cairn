@@ -288,6 +288,10 @@ mod tests {
         assert_eq!(out, "\x1b[1;32msv\x1b[0m status");
 
         out.clear();
+        render_highlighted("reboot", &["init"], &mut out);
+        assert_eq!(out, "\x1b[1;32mreboot\x1b[0m");
+
+        out.clear();
         render_highlighted("boguscmd", &["init"], &mut out);
         assert_eq!(out, "\x1b[1;31mboguscmd\x1b[0m");
     }

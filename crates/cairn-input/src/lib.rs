@@ -13,19 +13,21 @@ pub mod keymap;
 pub mod proto;
 
 pub use driver::{INPUT_DMA_LEN, VirtioInputDriver};
-pub use keymap::{InputEvent, KeymapState};
+pub use keymap::{
+    InputEvent, KeymapState, MOD_ALT, MOD_CAPS_LOCK, MOD_CTRL, MOD_META, MOD_SHIFT, MOD_SUPER,
+};
 pub use proto::{
     ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, EV_ABS, EV_KEY, EV_REL, EV_SYN, KEY_0, KEY_1,
     KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_A, KEY_APOSTROPHE, KEY_B,
     KEY_BACKSLASH, KEY_BACKSPACE, KEY_C, KEY_CAPSLOCK, KEY_COMMA, KEY_D, KEY_DELETE, KEY_DOT,
     KEY_DOWN, KEY_E, KEY_END, KEY_ENTER, KEY_EQUAL, KEY_ESC, KEY_F, KEY_G, KEY_GRAVE, KEY_H,
     KEY_HOME, KEY_I, KEY_INSERT, KEY_J, KEY_K, KEY_L, KEY_LEFT, KEY_LEFTALT, KEY_LEFTBRACE,
-    KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_M, KEY_MINUS, KEY_N, KEY_O, KEY_P, KEY_PAGEDOWN, KEY_PAGEUP,
-    KEY_Q, KEY_R, KEY_RESERVED, KEY_RIGHT, KEY_RIGHTALT, KEY_RIGHTBRACE, KEY_RIGHTCTRL,
-    KEY_RIGHTSHIFT, KEY_S, KEY_SEMICOLON, KEY_SLASH, KEY_SPACE, KEY_T, KEY_TAB, KEY_U, KEY_UP,
-    KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z, REL_WHEEL, REL_X, REL_Y, SYN_REPORT,
-    VIRTIO_DEV_INPUT_MODERN, VIRTIO_INPUT_ABS_MAX, VIRTIO_INPUT_EVENTQ, VIRTIO_INPUT_STATUSQ,
-    VIRTIO_VENDOR_ID, VirtioInputEvent,
+    KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_M, KEY_MINUS, KEY_N, KEY_O, KEY_P,
+    KEY_PAGEDOWN, KEY_PAGEUP, KEY_Q, KEY_R, KEY_RESERVED, KEY_RIGHT, KEY_RIGHTALT, KEY_RIGHTBRACE,
+    KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT, KEY_S, KEY_SEMICOLON, KEY_SLASH, KEY_SPACE,
+    KEY_T, KEY_TAB, KEY_U, KEY_UP, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z, REL_WHEEL, REL_X, REL_Y,
+    SYN_REPORT, VIRTIO_DEV_INPUT_MODERN, VIRTIO_INPUT_ABS_MAX, VIRTIO_INPUT_EVENTQ,
+    VIRTIO_INPUT_STATUSQ, VIRTIO_VENDOR_ID, VirtioInputEvent,
 };
 
 #[cfg(test)]
@@ -329,6 +331,65 @@ mod tests {
             Some(InputEvent::PointerButton {
                 button: 2,
                 pressed: false,
+            })
+        );
+    }
+
+    #[test]
+    fn keymap_super_meta_modifier_and_scroll_wheel() {
+        let mut km = KeymapState::new();
+        assert_eq!(km.modifiers(), 0);
+        assert!(!km.super_key());
+        assert!(!km.meta());
+        assert_eq!(MOD_SUPER, MOD_META);
+
+        // Left Meta (KEY_LEFTMETA = 125) sets MOD_SUPER / MOD_META.
+        let _ = km.process(VirtioInputEvent::new(EV_KEY, KEY_LEFTMETA, 1));
+        assert!(km.super_key());
+        assert!(km.meta());
+        assert_eq!(km.modifiers(), MOD_SUPER);
+
+        // Combine with Shift & Ctrl.
+        let _ = km.process(VirtioInputEvent::new(EV_KEY, KEY_LEFTSHIFT, 1));
+        let _ = km.process(VirtioInputEvent::new(EV_KEY, KEY_LEFTCTRL, 1));
+        assert_eq!(km.modifiers(), MOD_SUPER | MOD_SHIFT | MOD_CTRL);
+
+        // Holding Right Meta while releasing Left Meta keeps MOD_SUPER active.
+        let _ = km.process(VirtioInputEvent::new(EV_KEY, KEY_RIGHTMETA, 1));
+        let _ = km.process(VirtioInputEvent::new(EV_KEY, KEY_LEFTMETA, 0));
+        assert!(km.super_key());
+        assert_ne!(km.modifiers() & MOD_SUPER, 0);
+
+        // Release Right Meta, Shift, Ctrl -> modifiers return to 0.
+        let _ = km.process(VirtioInputEvent::new(EV_KEY, KEY_RIGHTMETA, 0));
+        let _ = km.process(VirtioInputEvent::new(EV_KEY, KEY_LEFTSHIFT, 0));
+        let _ = km.process(VirtioInputEvent::new(EV_KEY, KEY_LEFTCTRL, 0));
+        assert!(!km.super_key());
+        assert_eq!(km.modifiers(), 0);
+
+        // Scroll wheel up (+1), down (-3), and zero (ignored).
+        assert_eq!(
+            km.process(VirtioInputEvent::new(EV_REL, REL_WHEEL, 1)),
+            Some(InputEvent::PointerScroll { dy: 1 })
+        );
+        assert_eq!(
+            km.process(VirtioInputEvent::new(EV_REL, REL_WHEEL, (-3i32) as u32)),
+            Some(InputEvent::PointerScroll { dy: -3 })
+        );
+        assert_eq!(km.process(VirtioInputEvent::new(EV_REL, REL_WHEEL, 0)), None);
+
+        // Combined pointer move + scroll wheel in one SYN frame drops neither event.
+        assert_eq!(km.process(VirtioInputEvent::new(EV_REL, REL_X, 7)), None);
+        assert_eq!(
+            km.process(VirtioInputEvent::new(EV_REL, REL_WHEEL, 2)),
+            Some(InputEvent::PointerScroll { dy: 2 })
+        );
+        assert_eq!(
+            km.process(VirtioInputEvent::new(EV_SYN, SYN_REPORT, 0)),
+            Some(InputEvent::PointerMove {
+                x: 7,
+                y: 0,
+                abs: false,
             })
         );
     }

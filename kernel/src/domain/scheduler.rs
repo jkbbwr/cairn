@@ -19,8 +19,21 @@ use crate::sqpoll;
 use super::state::{
     CORE_STATES, GLOBAL_QSBR_EPOCH, GLOBAL_RUNNABLE_COUNT, HAS_CONSOLE_WAITERS, IDLE_SCHED_CORES,
     PENDING_QSBR_RECLAIM, PENDING_WAIT_DEADLINES, SCHED, SCHED_READY, SCHED_WAKE_SEQ,
-    SQPOLL_SLEEPING, domain_meta,
+    SHUTDOWN_PARKED_CPUS, SQPOLL_SLEEPING, SYSTEM_SHUTTING_DOWN, domain_meta,
 };
+
+/// Parks this CPU permanently in an interrupt-masked halt loop when graceful system shutdown
+/// or reboot has been initiated via `OP_SYSTEM_SHUTDOWN`.
+#[inline]
+fn park_if_shutting_down() {
+    if SYSTEM_SHUTTING_DOWN.load(Ordering::Acquire) {
+        crate::arch::disable_interrupts();
+        SHUTDOWN_PARKED_CPUS.fetch_add(1, Ordering::AcqRel);
+        loop {
+            crate::arch::wait_for_interrupt();
+        }
+    }
+}
 use super::{
     DEFAULT_ESCROW_TTL_NS, IrqWatch, KernelRuntime, MAX_CONSOLE_RX_BUF, SQPOLL_IDLE_TIMEOUT_NS,
     VCoreState, VSpaceToken,
@@ -277,26 +290,31 @@ impl KernelRuntime {
     /// Selects the next runnable, unowned `(dom_idx, vcore_idx)` for `cpu_id`, respecting
     /// trust-tier SMT isolation (reading the SMT sibling's trust tier lock-free from
     /// `CORE_STATES[sibling].running_tier`), and marks it `running_on = Some(cpu_id)`.
+    ///
+    /// Zero heap allocations: scans runnable VCores directly without constructing a `Vec`.
     pub(super) fn pick_next_vcore(
         &mut self,
         cpu_id: u32,
     ) -> Option<(usize, usize, u32, TrustTier, VSpaceToken, UserContext)> {
-        let mut candidates: Vec<(usize, usize)> = Vec::new();
+        let mut n: usize = 0;
+        let mut first = (0usize, 0usize);
         for (didx, dom) in self.domains.iter().enumerate() {
             if dom.is_dead() {
                 continue;
             }
             for (vidx, vc) in dom.vcores.iter().enumerate() {
                 if vc.state == VCoreState::Runnable && vc.running_on.is_none() {
-                    candidates.push((didx, vidx));
+                    if n == 0 {
+                        first = (didx, vidx);
+                    }
+                    n += 1;
                 }
             }
         }
-        if candidates.is_empty() {
+        if n == 0 {
             return None;
         }
 
-        let n = candidates.len();
         let start = self.sched_cursor % n;
         // Lock-free atomic SMT sibling trust-tier lookup.
         let sibling = (cpu_id as usize) ^ 1;
@@ -310,33 +328,18 @@ impl KernelRuntime {
             }
         };
 
-        let mut chosen_pos = None;
-        // Pass 1: cache-warm affinity — when a single VCore is runnable (e.g. `init` in
-        // interactive shell), keep it glued to its last physical CPU instead of bouncing cores.
-        // Under contention (n > 1), fall through to round-robin Pass 2 so a yielding VCore can
-        // never re-pick itself and starve newly spawned VCores (`last_cpu == None`).
-        if n == 1 {
-            let (didx, vidx) = candidates[0];
-            if self.domains[didx].vcores[vidx].last_cpu == Some(cpu_id)
-                && is_smt_isolated(self.domains[didx].trust_tier)
-            {
-                chosen_pos = Some(0);
-            }
-        }
-        // Pass 2: work-stealing — pick an SMT-isolated runnable VCore whose preferred core is
-        // not currently idle (or if we're Core 0 / multiple candidates exist). If the only
-        // runnable VCore belongs to another idle core, nudge that preferred core instead of
-        // bouncing the VCore cold onto our core.
-        if chosen_pos.is_none() {
-            let idle_mask = IDLE_SCHED_CORES.load(Ordering::Acquire);
-            for off in 0..n {
-                let pos = (start + off) % n;
-                let (didx, vidx) = candidates[pos];
-                if !is_smt_isolated(self.domains[didx].trust_tier) {
-                    continue;
-                }
-                if n == 1
-                    && let Some(pref) = self.domains[didx].vcores[vidx].last_cpu
+        let (chosen_pos, chosen_didx, chosen_vidx) = if n == 1 {
+            let (didx, vidx) = first;
+            let tier = self.domains[didx].trust_tier;
+            let last_cpu = self.domains[didx].vcores[vidx].last_cpu;
+            // Pass 1: cache-warm affinity when this core was the VCore's last CPU.
+            if last_cpu == Some(cpu_id) && is_smt_isolated(tier) {
+                (0, didx, vidx)
+            } else if is_smt_isolated(tier) {
+                // Pass 2: if the sole runnable VCore belongs to another idle core, nudge
+                // that preferred core instead of bouncing the VCore cold onto our core.
+                let idle_mask = IDLE_SCHED_CORES.load(Ordering::Acquire);
+                if let Some(pref) = last_cpu
                     && pref != cpu_id
                     && (pref as usize) < MAX_CPUS
                     && (idle_mask & (1u64 << pref)) != 0
@@ -348,28 +351,62 @@ impl KernelRuntime {
                     crate::arch::send_ipi(pref);
                     return None;
                 }
-                chosen_pos = Some(pos);
-                break;
+                (0, didx, vidx)
+            } else {
+                // Starvation-free fallback (cross_tier_barrier() always runs on tier transitions).
+                (0, didx, vidx)
             }
-        }
-        // Starvation-free fallback: if no SMT-isolated candidate exists, still pick the next
-        // runnable VCore (cross_tier_barrier() always runs on tier transitions).
-        let pos = chosen_pos.unwrap_or(start);
-        self.sched_cursor = (pos + 1) % n;
+        } else {
+            // Round-robin scan from `start`: find first SMT-isolated candidate at `pos >= start`,
+            // else wrap to first SMT-isolated candidate at `pos < start`, else fallback `start`.
+            let mut after_start: Option<(usize, usize, usize)> = None;
+            let mut before_start: Option<(usize, usize, usize)> = None;
+            let mut at_start: Option<(usize, usize, usize)> = None;
+            let mut pos: usize = 0;
 
-        let (didx, vidx) = candidates[pos];
-        let dom = &mut self.domains[didx];
+            'scan: for (didx, dom) in self.domains.iter().enumerate() {
+                if dom.is_dead() {
+                    continue;
+                }
+                let isolated = is_smt_isolated(dom.trust_tier);
+                for (vidx, vc) in dom.vcores.iter().enumerate() {
+                    if vc.state == VCoreState::Runnable && vc.running_on.is_none() {
+                        if pos == start {
+                            at_start = Some((pos, didx, vidx));
+                        }
+                        if isolated {
+                            if pos >= start {
+                                after_start = Some((pos, didx, vidx));
+                                break 'scan;
+                            } else if before_start.is_none() {
+                                before_start = Some((pos, didx, vidx));
+                            }
+                        }
+                        pos += 1;
+                    }
+                }
+            }
+
+            after_start
+                .or(before_start)
+                .or(at_start)
+                .unwrap_or((0, first.0, first.1))
+        };
+
+        self.sched_cursor = (chosen_pos + 1) % n;
+
+        let dom = &mut self.domains[chosen_didx];
         let dom_id = dom.id;
         let tier = dom.trust_tier;
         let vspace_token = VSpaceToken::from_vspace(&dom.vspace);
-        let vc = &mut dom.vcores[vidx];
+        let vc = &mut dom.vcores[chosen_vidx];
         vc.running_on = Some(cpu_id);
         vc.last_cpu = Some(cpu_id);
         let local_ctx = vc.ctx.clone();
         if (cpu_id as usize) < MAX_CPUS {
             CORE_STATES[cpu_id as usize].set_running(dom_id, tier);
         }
-        Some((didx, vidx, dom_id, tier, vspace_token, local_ctx))
+        Some((chosen_didx, chosen_vidx, dom_id, tier, vspace_token, local_ctx))
     }
 }
 
@@ -391,6 +428,7 @@ pub fn ap_main(cpu_id: u32) -> ! {
     }
 
     while !SCHED_READY.load(Ordering::Acquire) {
+        park_if_shutting_down();
         fence(Ordering::SeqCst);
         CORE_STATES[idx].quiescent_epoch.store(
             GLOBAL_QSBR_EPOCH.load(Ordering::Acquire),
@@ -421,6 +459,7 @@ fn sqpoll_core_loop(cpu_id: u32) -> ! {
     let mut last_active_ns: u64 = 0;
 
     loop {
+        park_if_shutting_down();
         let poll_start_ns = crate::arch::monotonic_ns();
         let serviced = sqpoll::poll_once();
         let now_ns = crate::arch::monotonic_ns();
@@ -501,6 +540,7 @@ fn sqpoll_core_loop(cpu_id: u32) -> ! {
 
         SQPOLL_SLEEPING.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
+        park_if_shutting_down();
         if CORE_STATES[idx].wake_pending.swap(false, Ordering::AcqRel)
             || (active_rings > 0 && sqpoll::poll_once() > 0)
         {
@@ -559,6 +599,7 @@ pub(super) fn smp_vcore_scheduler_loop(cpu_id: u32) -> ! {
     let mut pending_wake: Option<IdleWakeReason> = None;
 
     loop {
+        park_if_shutting_down();
         if picked.is_none() {
             let wake_reason = pending_wake.take().or_else(|| check_lockfree_work(cpu_idx));
             let Some(reason) = wake_reason else {
@@ -589,6 +630,7 @@ pub(super) fn smp_vcore_scheduler_loop(cpu_id: u32) -> ! {
                 let seen_seq = SCHED_WAKE_SEQ.load(Ordering::Acquire);
                 IDLE_SCHED_CORES.fetch_or(1u64 << cpu_idx, Ordering::AcqRel);
                 fence(Ordering::SeqCst);
+                park_if_shutting_down();
                 if let Some(r) = check_dekker_before_sleep(cpu_idx, seen_seq, true) {
                     IDLE_SCHED_CORES.fetch_and(!(1u64 << cpu_idx), Ordering::AcqRel);
                     pending_wake = Some(r);
@@ -662,6 +704,7 @@ pub(super) fn smp_vcore_scheduler_loop(cpu_id: u32) -> ! {
                 );
                 IDLE_SCHED_CORES.fetch_or(1u64 << cpu_idx, Ordering::AcqRel);
                 fence(Ordering::SeqCst);
+                park_if_shutting_down();
                 if let Some(r) = check_dekker_before_sleep(cpu_idx, seen_seq, false) {
                     IDLE_SCHED_CORES.fetch_and(!(1u64 << cpu_idx), Ordering::AcqRel);
                     pending_wake = Some(r);
@@ -717,6 +760,7 @@ pub(super) fn smp_vcore_scheduler_loop(cpu_id: u32) -> ! {
         VSpace::activate_kernel();
         let _resched_requested = CORE_STATES[cpu_idx].need_resched.swap(false, Ordering::AcqRel);
         CORE_STATES[cpu_idx].set_idle();
+        park_if_shutting_down();
 
         if let Some(telem) = crate::kmsg::sys_telemetry() {
             let user_ns = exit_ns.saturating_sub(enter_ns).max(1);
@@ -964,6 +1008,7 @@ pub(super) fn smp_vcore_scheduler_loop(cpu_id: u32) -> ! {
             );
             IDLE_SCHED_CORES.fetch_or(1u64 << cpu_idx, Ordering::AcqRel);
             fence(Ordering::SeqCst);
+            park_if_shutting_down();
             if let Some(r) = check_dekker_before_sleep(cpu_idx, seen_seq, false) {
                 IDLE_SCHED_CORES.fetch_and(!(1u64 << cpu_idx), Ordering::AcqRel);
                 pending_wake = Some(r);

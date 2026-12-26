@@ -16,7 +16,7 @@ use super::rings::{attach_producer_ring, unmap_blk_svc_ring, unmap_peer_ring};
 use crate::sh_host::InitShellHost;
 use crate::{
     BLK_SVC_IPC_GROUP, BLK_SVC_RING_VA, BROKER_IPC_GROUP, CHILD_DOMAIN_QUOTA_BYTES,
-    NET_SVC_IPC_GROUP, STORE_SVC_IPC_GROUP, TTY_SVC_IPC_GROUP, TTY_SVC_RING_VA,
+    FB_SVC_IPC_GROUP, NET_SVC_IPC_GROUP, STORE_SVC_IPC_GROUP, TTY_SVC_IPC_GROUP, TTY_SVC_RING_VA,
 };
 
 impl InitShellHost {
@@ -324,6 +324,26 @@ impl InitShellHost {
                     "service: store (cairn-store pathless CoW object store on blk2)\n\
                      objects: {obj_count} | snapshots: {snap_count} | integrity: CRC32C\n\
                      operations: put, get, append, tag, query, seal, delete, snapshot, rollback",
+                ))
+            }
+            "fb0" | "fb-svc" => {
+                let Some((svc, dom_cap, _, _)) = self.fb_svc.as_mut() else {
+                    return Err(errno::ERR_INVAL);
+                };
+                let dom_cap = *dom_cap;
+                let dom_id = self
+                    .tracked
+                    .iter()
+                    .find(|d| d.cap_id == dom_cap)
+                    .map(|d| d.domain_id)
+                    .unwrap_or(0);
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let mut desc_buf = [0u8; 512];
+                let desc_len = svc.describe(sys, &mut desc_buf)?;
+                let live =
+                    core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
+                Ok(format!(
+                    "{live}domain   : {dom_id} (ipc_group={FB_SVC_IPC_GROUP}, tier=system)"
                 ))
             }
             "net0" | "net-svc" => {

@@ -59,7 +59,14 @@ fn boot_common(info: boot::BootInfo) -> ! {
     }
 
     kmsg::init();
-    let _heap_bytes = mm::heap::init(512);
+    // Allocate 2048 pages (8 MiB) for the initial kernel heap, clamped safely on < 64 MiB RAM.
+    let heap_pages = if info.usable_bytes < 64 * 1024 * 1024 {
+        let (_, free_frames) = mm::frame::stats();
+        (free_frames / 8).clamp(256, 512)
+    } else {
+        2048
+    };
+    let _heap_bytes = mm::heap::init(heap_pages);
 
     arch::init_irq_and_timer();
     hw::init(info.dtb_addr, info.rsdp_addr);

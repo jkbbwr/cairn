@@ -16,6 +16,8 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 pub mod aead;
 pub mod ed25519;
 pub mod p256;
@@ -25,10 +27,72 @@ pub mod sha;
 pub mod x25519;
 pub mod x509;
 
+/// Runtime CPU hardware capability bitmask (`cairn_abi::hwcap::*`) used to dispatch
+/// constant-time hardware-accelerated AES, GHASH, and SHA-256 implementations.
+///
+/// Defaults to `0` (pure software fallback) until initialized by the runtime from
+/// `ClockVdsoPage::hwcap` via [`set_hwcap`].
+static HWCAP: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the active CPU hardware capability bitmask (`cairn_abi::hwcap::*`).
+#[inline]
+pub fn set_hwcap(mask: u64) {
+    HWCAP.store(mask, Ordering::Release);
+}
+
+/// Returns the active CPU hardware capability bitmask (`cairn_abi::hwcap::*`).
+#[inline]
+pub fn hwcap() -> u64 {
+    HWCAP.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) static HWCAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Detects host CPU crypto extensions for unit testing both HW and SW code paths.
+#[cfg(test)]
+pub(crate) fn detect_host_hwcap() -> u64 {
+    #[allow(unused_mut)]
+    let mut mask = 0u64;
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            mask |= cairn_abi::hwcap::AARCH64_NEON;
+        }
+        if std::arch::is_aarch64_feature_detected!("aes") {
+            mask |= cairn_abi::hwcap::AARCH64_AES;
+        }
+        if std::arch::is_aarch64_feature_detected!("pmull") {
+            mask |= cairn_abi::hwcap::AARCH64_PMULL;
+        }
+        if std::arch::is_aarch64_feature_detected!("sha2") {
+            mask |= cairn_abi::hwcap::AARCH64_SHA2;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            mask |= cairn_abi::hwcap::X86_SSE42;
+        }
+        if std::arch::is_x86_feature_detected!("aes") {
+            mask |= cairn_abi::hwcap::X86_AES;
+        }
+        if std::arch::is_x86_feature_detected!("pclmulqdq") {
+            mask |= cairn_abi::hwcap::X86_PCLMUL;
+        }
+        if std::arch::is_x86_feature_detected!("sha")
+            && std::arch::is_x86_feature_detected!("sse4.1")
+        {
+            mask |= cairn_abi::hwcap::X86_SHA;
+        }
+    }
+    mask
+}
+
 /// Error code returned for malformed inputs or failed AEAD authentication (`cairn_abi::errno::ERR_INVAL`).
-pub(crate) const ERR_INVAL: i64 = -1;
+pub(crate) const ERR_INVAL: i64 = cairn_abi::errno::ERR_INVAL;
 /// Error code returned for failed cryptographic/trust verification (`cairn_abi::errno::ERR_PERM`).
-pub(crate) const ERR_PERM: i64 = -2;
+pub(crate) const ERR_PERM: i64 = cairn_abi::errno::ERR_PERM;
 
 /// Constant-time byte slice equality comparison.
 #[inline]

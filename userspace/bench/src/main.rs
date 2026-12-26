@@ -14,7 +14,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::hint::black_box;
 
-use cairn::std::{env, time};
+use cairn::std::{env, sys, time};
 use cairn_abi::{CapId, PAGE_SIZE, Sqe, cap_rights, opcode};
 use cairn_crypto::{Sha256, aes256_gcm_open, aes256_gcm_seal, ed25519_public_key, ed25519_sign, ed25519_verify};
 
@@ -40,11 +40,30 @@ fn xorshift64(state: &mut u64) -> u64 {
     x
 }
 
-fn emit_bench(layer: &str, name: &str, elapsed_ns: u64, metric: u64, unit: &str, checksum: u64) {
+fn emit_bench(
+    pretty: bool,
+    layer: &str,
+    name: &str,
+    elapsed_ns: u64,
+    metric: u64,
+    unit: &str,
+    checksum: u64,
+) {
     let elapsed_us = (elapsed_ns / 1_000).max(1);
-    cairn::println!(
-        "BENCH|{layer}|{name}|{elapsed_us}|{metric}|{unit}|{checksum:016x}"
-    );
+    if pretty {
+        let elapsed_ms = elapsed_us / 1_000;
+        let elapsed_frac = elapsed_us % 1_000;
+        cairn::println!(
+            "  \x1b[1;36m{name:<20}\x1b[0m  {:>5}.{elapsed_frac:03} ms  \x1b[1;32m{:>10}\x1b[0m {:<7}  \x1b[90m{checksum:016x}\x1b[0m",
+            elapsed_ms,
+            metric,
+            unit
+        );
+    } else {
+        cairn::println!(
+            "BENCH|{layer}|{name}|{elapsed_us}|{metric}|{unit}|{checksum:016x}"
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -58,7 +77,7 @@ struct KvRecord {
 /// Identical workload to `bench/realworld_bench.c::bench_cpu_kv_parse_sort`:
 /// generate 20,000 structured CSV/KV records, parse fields, heap-allocate, sort by
 /// `(score desc, key asc)`, and compute an FNV-1a digest.
-fn bench_cpu_kv_parse_sort(layer: &str) {
+fn bench_cpu_kv_parse_sort(pretty: bool, layer: &str) {
     const N: usize = 20_000;
     let t0 = time::now_ns();
 
@@ -95,7 +114,15 @@ fn bench_cpu_kv_parse_sort(layer: &str) {
     } else {
         0
     };
-    emit_bench(layer, "cpu_kv_parse_sort", dt, recs_per_sec, "rec/s", black_box(hash));
+    emit_bench(
+        pretty,
+        layer,
+        "cpu_kv_parse_sort",
+        dt,
+        recs_per_sec,
+        "rec/s",
+        black_box(hash),
+    );
 }
 
 #[inline]
@@ -181,7 +208,7 @@ fn parse_kv_line(line: &[u8]) -> KvRecord {
 }
 
 /// Mixed-size heap allocation churn (10,000 alloc/grow/drop cycles).
-fn bench_mem_alloc_churn(layer: &str) {
+fn bench_mem_alloc_churn(pretty: bool, layer: &str) {
     const ITERS: usize = 10_000;
     const SLOTS: usize = 64;
     let t0 = time::now_ns();
@@ -209,11 +236,19 @@ fn bench_mem_alloc_churn(layer: &str) {
     } else {
         0
     };
-    emit_bench(layer, "mem_alloc_churn", dt, ops_per_sec, "ops/s", black_box(acc));
+    emit_bench(
+        pretty,
+        layer,
+        "mem_alloc_churn",
+        dt,
+        ops_per_sec,
+        "ops/s",
+        black_box(acc),
+    );
 }
 
 /// SHA-256 over 4 MiB in 4 KiB blocks.
-fn bench_sha256_4mib(layer: &str) {
+fn bench_sha256_4mib(pretty: bool, layer: &str) {
     const BLOCKS: usize = 1024;
     const BLOCK_LEN: usize = 4096;
     let mut block = vec![0u8; BLOCK_LEN];
@@ -239,11 +274,19 @@ fn bench_sha256_4mib(layer: &str) {
     let check = u64::from_be_bytes([
         digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
     ]);
-    emit_bench(layer, "sha256_4mib", dt, mb_per_sec, "MiB/s", black_box(check));
+    emit_bench(
+        pretty,
+        layer,
+        "sha256_4mib",
+        dt,
+        mb_per_sec,
+        "MiB/s",
+        black_box(check),
+    );
 }
 
 /// 4 MiB demand-zero allocation + touching all 1,024 4 KiB pages.
-fn bench_demand_zero_4mib(layer: &str) {
+fn bench_demand_zero_4mib(pretty: bool, layer: &str) {
     const BYTES: usize = 4 * 1024 * 1024;
     const PAGES: usize = BYTES / PAGE_SIZE;
 
@@ -258,11 +301,19 @@ fn bench_demand_zero_4mib(layer: &str) {
     }
     let dt = time::now_ns().saturating_sub(t0);
     let ns_per_page = dt / (PAGES as u64);
-    emit_bench(layer, "demand_zero_4mib", dt, ns_per_page, "ns/pg", black_box(sum));
+    emit_bench(
+        pretty,
+        layer,
+        "demand_zero_4mib",
+        dt,
+        ns_per_page,
+        "ns/pg",
+        black_box(sum),
+    );
 }
 
 /// 10,000x monotonic clock syscall (`OP_SYS_INFO(3)` via `ring_enter`).
-fn bench_clock_syscall_10k(layer: &str) {
+fn bench_clock_syscall_10k(pretty: bool, layer: &str) {
     const ITERS: u64 = 10_000;
     let t0 = time::now_ns();
     let mut last = t0;
@@ -271,7 +322,15 @@ fn bench_clock_syscall_10k(layer: &str) {
     }
     let dt = time::now_ns().saturating_sub(t0);
     let ns_per_call = dt / ITERS;
-    emit_bench(layer, "clock_syscall_10k", dt, ns_per_call, "ns/op", last & 0xFFFF);
+    emit_bench(
+        pretty,
+        layer,
+        "clock_syscall_10k",
+        dt,
+        ns_per_call,
+        "ns/op",
+        last & 0xFFFF,
+    );
 }
 
 #[inline]
@@ -291,7 +350,7 @@ const fn make_sqe(op: u16, cap_or_grant: u32, user_data: u64, args: [u64; 4]) ->
 }
 
 /// 10,000x `OP_NOP` submitted in 32-SQE batches on `SystemRing` (ring batch amortization!).
-fn bench_ring_batch_nop(layer: &str) {
+fn bench_ring_batch_nop(pretty: bool, layer: &str) {
     const BATCHES: u64 = 320;
     const BATCH_SZ: u64 = 32;
 
@@ -324,11 +383,11 @@ fn bench_ring_batch_nop(layer: &str) {
     let dt = time::now_ns().saturating_sub(t0);
     let count = ok.unwrap_or(0);
     let ns_per_op = if count > 0 { dt / count } else { 0 };
-    emit_bench(layer, "ring_batch_nop", dt, ns_per_op, "ns/op", count);
+    emit_bench(pretty, layer, "ring_batch_nop", dt, ns_per_op, "ns/op", count);
 }
 
 /// 256x kernel VMA auto-alloc `OP_MEM_ALLOC` + `OP_MEM_MAP(va=0)` + touch + `OP_MEM_UNMAP` + `OP_CAP_CLOSE`.
-fn bench_auto_vma_map_256(layer: &str) {
+fn bench_auto_vma_map_256(pretty: bool, layer: &str) {
     const ITERS: u64 = 256;
     let t0 = time::now_ns();
     let acc = cairn::__rt::try_with_runtime(|rt| {
@@ -391,11 +450,11 @@ fn bench_auto_vma_map_256(layer: &str) {
     .unwrap_or(0);
     let dt = time::now_ns().saturating_sub(t0);
     let ns_per_op = dt / ITERS;
-    emit_bench(layer, "auto_vma_map_256", dt, ns_per_op, "ns/op", acc);
+    emit_bench(pretty, layer, "auto_vma_map_256", dt, ns_per_op, "ns/op", acc);
 }
 
 /// AES-256-GCM seal+open over 2 MiB + 50x Ed25519 sign/verify.
-fn bench_crypto_suite(layer: &str) {
+fn bench_crypto_suite(pretty: bool, layer: &str) {
     const BLOCKS: usize = 512;
     const BLOCK_LEN: usize = 4096;
     let key = [0x42u8; 32];
@@ -418,7 +477,15 @@ fn bench_crypto_suite(layer: &str) {
     } else {
         0
     };
-    emit_bench(layer, "aes256_gcm_4mib", dt, mb_per_sec, "MiB/s", black_box(acc));
+    emit_bench(
+        pretty,
+        layer,
+        "aes256_gcm_4mib",
+        dt,
+        mb_per_sec,
+        "MiB/s",
+        black_box(acc),
+    );
 
     // Ed25519 verify benchmark (50x).
     let seed = [0x11u8; 32];
@@ -434,22 +501,50 @@ fn bench_crypto_suite(layer: &str) {
     }
     let dt_ed = time::now_ns().saturating_sub(t1);
     let us_per_op = (dt_ed / 50 / 1_000).max(1);
-    emit_bench(layer, "ed25519_verify_50", dt_ed, us_per_op, "us/op", valid);
+    emit_bench(pretty, layer, "ed25519_verify_50", dt_ed, us_per_op, "us/op", valid);
 }
 
 #[cairn::main]
 fn main() -> cairn::Result<()> {
-    let quick = env::args().iter().any(|a| a == "--quick");
+    let args = env::args();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        cairn::println!("Usage: bench [--pretty] [--quick]");
+        cairn::println!("  Default output emits machine-readable BENCH|L0|... lines.");
+        cairn::println!("  --pretty  Render a human-readable ANSI table with CPU hwcap.");
+        cairn::println!("  --quick   Skip AES-256-GCM and Ed25519 crypto benchmarks.");
+        return Ok(());
+    }
+
+    let quick = args.iter().any(|a| a == "--quick");
+    let pretty = args.iter().any(|a| a == "--pretty");
+    let hwcap = sys::hwcap();
     let layer = "L0";
-    bench_cpu_kv_parse_sort(layer);
-    bench_mem_alloc_churn(layer);
-    bench_sha256_4mib(layer);
-    bench_demand_zero_4mib(layer);
-    bench_clock_syscall_10k(layer);
-    bench_ring_batch_nop(layer);
-    bench_auto_vma_map_256(layer);
+
+    if pretty {
+        cairn::println!(
+            "\x1b[1;37mCairn OS Layer-0 Benchmark Suite\x1b[0m  \x1b[90m(hwcap=0x{hwcap:016x})\x1b[0m"
+        );
+        cairn::println!(
+            "  \x1b[1;37m{:<20}  {:>12}  {:>18}  {:<16}\x1b[0m",
+            "BENCHMARK",
+            "ELAPSED",
+            "METRIC",
+            "CHECKSUM"
+        );
+        cairn::println!(
+            "  \x1b[90m------------------------------------------------------------------------\x1b[0m"
+        );
+    }
+
+    bench_cpu_kv_parse_sort(pretty, layer);
+    bench_mem_alloc_churn(pretty, layer);
+    bench_sha256_4mib(pretty, layer);
+    bench_demand_zero_4mib(pretty, layer);
+    bench_clock_syscall_10k(pretty, layer);
+    bench_ring_batch_nop(pretty, layer);
+    bench_auto_vma_map_256(pretty, layer);
     if !quick {
-        bench_crypto_suite(layer);
+        bench_crypto_suite(pretty, layer);
     }
     Ok(())
 }

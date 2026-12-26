@@ -23,9 +23,44 @@ use crate::supervisor::{
 };
 use crate::tests::run_all_tests;
 use crate::{
-    BROKER_RING_VA, CAP_SHELL_STORE_ENDPOINT, INPUT_POLL_SLICE_NS, NET_SVC_RING_VA,
-    STORE_SVC_RING_VA, TTY_SVC_RING_VA,
+    BROKER_RING_VA, CAP_FB_SVC_ENDPOINT, CAP_SHELL_STORE_ENDPOINT, FB_SVC_RING_VA,
+    INPUT_POLL_SLICE_NS, NET_SVC_RING_VA, STORE_SVC_RING_VA, TTY_SVC_RING_VA,
 };
+
+impl InitShellHost {
+    /// Gracefully revoke all tracked non-`init`, non-core-service domains (user domains,
+    /// `sh`, `term`, background spawned workloads) and their quota caps before tearing down
+    /// core `boot.tree` services and hardware devices.
+    fn stop_tracked_user_domains(&mut self) {
+        let core_caps: [Option<CapId>; 5] = [
+            self.broker.as_ref().map(|(_, c, _)| *c),
+            self.tty.as_ref().map(|(_, c, _)| *c),
+            self.store_svc.as_ref().map(|(_, c, _)| *c),
+            self.net_svc.as_ref().map(|(_, c, _)| *c),
+            self.fb_svc.as_ref().map(|(_, c, _, _)| *c),
+        ];
+
+        let mut remaining = Vec::new();
+        let mut to_stop = Vec::new();
+        for dom in self.tracked.drain(..) {
+            if dom.cap_id == CapId::SELF_DOMAIN || core_caps.contains(&Some(dom.cap_id)) {
+                remaining.push(dom);
+            } else {
+                to_stop.push(dom);
+            }
+        }
+        self.tracked = remaining;
+
+        for dom in to_stop {
+            let ud_d = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(dom.cap_id, sqe_flags::FORCE_CASCADE, ud_d));
+            if let Some(qcap) = dom.quota_cap {
+                let ud_q = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(qcap, sqe_flags::FORCE_CASCADE, ud_q));
+            }
+        }
+    }
+}
 
 impl ShellHost for InitShellHost {
     fn read_byte(&mut self) -> Option<u8> {
@@ -259,6 +294,14 @@ impl ShellHost for InitShellHost {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = net_svc.shutdown_service(sys);
             extra_db_unmap = Some((db, NET_SVC_RING_VA, None));
+        } else if let Some((_, fb_dom, fb_db, _)) = &self.fb_svc
+            && *fb_dom == cap_id
+        {
+            let db = *fb_db;
+            let (mut fb_svc, _, _, _) = self.fb_svc.take().expect("fb_svc missing");
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = fb_svc.shutdown_service(sys);
+            extra_db_unmap = Some((db, FB_SVC_RING_VA, Some(CAP_FB_SVC_ENDPOINT)));
         }
 
         let ud = self.alloc_ud();
@@ -515,10 +558,26 @@ impl ShellHost for InitShellHost {
     }
 
     fn shutdown(&mut self, exit_code: u32) -> ! {
+        self.stop_tracked_user_domains();
         self.shutdown_boot_tree_services();
         self.shutdown_all_devices();
         let ud = self.alloc_ud();
         let sqe = sqe_system_shutdown(exit_code, ud);
+        let sys = self.sys_mut();
+        let _ = sys.push_sqe(sqe);
+        let _ = sys.submit();
+        loop {
+            let _ = ring_enter(enter_flags::WAIT, 1, 0);
+        }
+    }
+
+    fn reboot(&mut self) -> ! {
+        self.stop_tracked_user_domains();
+        self.shutdown_boot_tree_services();
+        self.shutdown_all_devices();
+        let ud = self.alloc_ud();
+        let mut sqe = sqe_system_shutdown(0, ud);
+        sqe.flags = sqe_flags::SHUTDOWN_REBOOT;
         let sys = self.sys_mut();
         let _ = sys.push_sqe(sqe);
         let _ = sys.submit();

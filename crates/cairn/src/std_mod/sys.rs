@@ -214,6 +214,13 @@ pub fn telemetry() -> Result<SystemTelemetry> {
     })
 }
 
+/// Return the kernel-detected CPU hardware capability bitmask (`cairn_abi::hwcap::*`)
+/// from the read-only Clock vDSO page, or `0` if unavailable.
+#[inline]
+pub fn hwcap() -> u64 {
+    crate::rt::clock_vdso_hwcap()
+}
+
 /// Return the active hardware IOMMU backend identifier (`cairn_abi::iommu_kind::*`).
 pub fn iommu_backend() -> Result<u32> {
     try_with_runtime(|rt| {

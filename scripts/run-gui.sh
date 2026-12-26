@@ -81,6 +81,42 @@ select_qemu_display() {
     esac
 }
 
+find_edk2_fw() {
+    local arch="$1"
+    local names=()
+    case "$arch" in
+        aarch64)
+            names=(edk2-aarch64-code.fd QEMU_EFI.fd AAVMF_CODE.fd)
+            ;;
+        x86_64)
+            names=(edk2-x86_64-code.fd OVMF_CODE.fd OVMF_CODE_4M.fd OVMF.fd)
+            ;;
+        riscv64)
+            names=(edk2-riscv-code.fd RISCV_VIRT_CODE.fd)
+            ;;
+        riscv64-vars)
+            names=(edk2-riscv-vars.fd RISCV_VIRT_VARS.fd)
+            ;;
+    esac
+    local dir name
+    for dir in \
+        "/opt/homebrew/share/qemu" \
+        "/usr/local/share/qemu" \
+        "/usr/share/qemu" \
+        "/usr/share/OVMF" \
+        "/usr/share/AAVMF" \
+        "/usr/share/qemu-efi-aarch64"; do
+        for name in "${names[@]}"; do
+            if [[ -f "$dir/$name" ]]; then
+                echo "$dir/$name"
+                return 0
+            fi
+        done
+    done
+    echo "[cairn-gui] Error: EDK2 firmware for '$arch' not found in standard QEMU/OVMF/AAVMF paths" >&2
+    return 1
+}
+
 TARGET=""
 EFI_SRC=""
 EFI_DST=""
@@ -92,21 +128,21 @@ case "$ARCH" in
         TARGET="aarch64-unknown-none"
         EFI_SRC="$LIMINE_DIR/BOOTAA64.EFI"
         EFI_DST="BOOTAA64.EFI"
-        EDK2_FW="/opt/homebrew/share/qemu/edk2-aarch64-code.fd"
+        EDK2_FW="$(find_edk2_fw aarch64)"
         QEMU_BIN="qemu-system-aarch64"
         ;;
     x86_64)
         TARGET="x86_64-unknown-none"
         EFI_SRC="$LIMINE_DIR/BOOTX64.EFI"
         EFI_DST="BOOTX64.EFI"
-        EDK2_FW="/opt/homebrew/share/qemu/edk2-x86_64-code.fd"
+        EDK2_FW="$(find_edk2_fw x86_64)"
         QEMU_BIN="qemu-system-x86_64"
         ;;
     riscv64)
         TARGET="riscv64gc-unknown-none-elf"
         EFI_SRC="$LIMINE_DIR/BOOTRISCV64.EFI"
         EFI_DST="BOOTRISCV64.EFI"
-        EDK2_FW="/opt/homebrew/share/qemu/edk2-riscv-code.fd"
+        EDK2_FW="$(find_edk2_fw riscv64)"
         QEMU_BIN="qemu-system-riscv64"
         ;;
     *)
@@ -189,37 +225,74 @@ serial: yes
     kaslr: yes
     path: boot():/boot/cairn-kernel.elf
     module_path: boot():/boot/init.elf
-    module_cmdline: shell
+    module_cmdline: gui
     module_path: boot():/boot/initrd.tar
 EOF
 
+HOST_OS="$(uname -s)"
+HOST_ARCH="$(uname -m)"
+USE_HVF=0
+if [[ "$ARCH" == "aarch64" && "$HOST_OS" == "Darwin" && "$HOST_ARCH" == "arm64" && "${CAIRN_TCG:-0}" != "1" ]]; then
+    USE_HVF=1
+fi
+
+ACCEL_LABEL="native IOMMU"
 QEMU_CMD=()
 case "$ARCH" in
     aarch64)
-        QEMU_CMD=(
-            qemu-system-aarch64
-            -M virt,gic-version=3,iommu=smmuv3
-            -cpu cortex-a72
-            -smp "$CAIRN_SMP"
-            -m "$CAIRN_MEM"
-            -display "$DISPLAY_BACKEND"
-            -serial mon:stdio
-            -bios "$EDK2_FW"
-            -drive "format=raw,file=fat:rw:$ESP_DIR,if=none,id=esp"
-            -device virtio-blk-pci,drive=esp,disable-legacy=on,iommu_platform=on
-            -drive "format=raw,file=$EXT4_IMG,if=none,id=ext4disk"
-            -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
-            -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
-            -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
-            -drive "format=raw,file=$NVME_IMG,if=none,id=nvmedisk"
-            -device nvme,drive=nvmedisk,serial=cairn-nvme0
-            -netdev user,id=net0
-            -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
-            -device virtio-rng-pci,disable-legacy=on,iommu_platform=on
-            -device virtio-gpu-pci,iommu_platform=on
-            -device virtio-keyboard-pci,iommu_platform=on
-            -device virtio-tablet-pci,iommu_platform=on
-        )
+        if [[ "$USE_HVF" == "1" ]]; then
+            ACCEL_LABEL="Apple Silicon HVF (-accel hvf -cpu host)"
+            QEMU_CMD=(
+                qemu-system-aarch64
+                -M virt,gic-version=3
+                -accel hvf
+                -cpu host
+                -smp "$CAIRN_SMP"
+                -m "$CAIRN_MEM"
+                -display "$DISPLAY_BACKEND"
+                -serial mon:stdio
+                -bios "$EDK2_FW"
+                -drive "format=raw,file=fat:rw:$ESP_DIR,if=none,id=esp"
+                -device virtio-blk-pci,drive=esp,disable-legacy=on
+                -drive "format=raw,file=$EXT4_IMG,if=none,id=ext4disk"
+                -device virtio-blk-pci,drive=ext4disk,disable-legacy=on
+                -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
+                -device virtio-blk-pci,drive=storedisk,disable-legacy=on
+                -drive "format=raw,file=$NVME_IMG,if=none,id=nvmedisk"
+                -device nvme,drive=nvmedisk,serial=cairn-nvme0
+                -netdev user,id=net0
+                -device virtio-net-pci,netdev=net0,disable-legacy=on
+                -device virtio-rng-pci,disable-legacy=on
+                -device virtio-gpu-pci
+                -device virtio-keyboard-pci
+                -device virtio-tablet-pci
+            )
+        else
+            QEMU_CMD=(
+                qemu-system-aarch64
+                -M virt,gic-version=3,iommu=smmuv3
+                -cpu cortex-a72
+                -smp "$CAIRN_SMP"
+                -m "$CAIRN_MEM"
+                -display "$DISPLAY_BACKEND"
+                -serial mon:stdio
+                -bios "$EDK2_FW"
+                -drive "format=raw,file=fat:rw:$ESP_DIR,if=none,id=esp"
+                -device virtio-blk-pci,drive=esp,disable-legacy=on,iommu_platform=on
+                -drive "format=raw,file=$EXT4_IMG,if=none,id=ext4disk"
+                -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
+                -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
+                -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
+                -drive "format=raw,file=$NVME_IMG,if=none,id=nvmedisk"
+                -device nvme,drive=nvmedisk,serial=cairn-nvme0
+                -netdev user,id=net0
+                -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
+                -device virtio-rng-pci,disable-legacy=on,iommu_platform=on
+                -device virtio-gpu-pci,iommu_platform=on
+                -device virtio-keyboard-pci,iommu_platform=on
+                -device virtio-tablet-pci,iommu_platform=on
+            )
+        fi
         ;;
     x86_64)
         QEMU_CMD=(
@@ -251,7 +324,7 @@ case "$ARCH" in
         ;;
     riscv64)
         RISCV_VARS="$ROOT_DIR/build/edk2-riscv-vars-gui.fd"
-        cp /opt/homebrew/share/qemu/edk2-riscv-vars.fd "$RISCV_VARS"
+        cp "$(find_edk2_fw riscv64-vars)" "$RISCV_VARS"
         QEMU_CMD=(
             qemu-system-riscv64
             -M virt
@@ -283,8 +356,8 @@ esac
 echo ""
 echo "============================================================"
 echo "  Cairn OS Graphical Mode ($ARCH, -smp $CAIRN_SMP, -m $CAIRN_MEM, display=$DISPLAY_BACKEND)"
-echo "  VirtIO-GPU + VirtIO-Keyboard + VirtIO-Tablet (native IOMMU)"
-echo "  Tip: Ctrl+A X exits QEMU, or type 'shutdown' in cairn-sh"
+echo "  VirtIO-GPU + VirtIO-Keyboard + VirtIO-Tablet ($ACCEL_LABEL)"
+echo "  Tip: Ctrl+A X exits QEMU, Esc/Ctrl+D in GUI drops to serial cairn-sh"
 echo "============================================================"
 echo ""
 

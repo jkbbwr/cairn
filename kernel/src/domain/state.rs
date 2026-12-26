@@ -119,12 +119,39 @@ impl<T> Drop for IrqSpinLockGuard<'_, T> {
     }
 }
 
+/// Cache-line-isolated wrapper aligned to 128 bytes to eliminate false sharing across
+/// 64B (x86_64 adjacent-line prefetcher) and 128B (Apple Silicon / Neoverse) cache lines.
+#[repr(C, align(128))]
+pub(super) struct CachePadded<T>(pub(super) T);
+
+impl<T> CachePadded<T> {
+    pub(super) const fn new(val: T) -> Self {
+        Self(val)
+    }
+}
+
+impl<T> Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for CachePadded<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
 /// Cache-line-aligned per-CPU lock-free scheduling, SMT trust-tier, and QSBR state.
 ///
-/// Isolating each core onto its own 64-byte cache line eliminates false sharing across
+/// Isolating each core onto its own 128-byte cache line eliminates false sharing across
 /// idle/SQPOLL/scheduler cores and allows lock-free idle fast-path checks before touching
 /// [`SCHED`].
-#[repr(C, align(64))]
+#[repr(C, align(128))]
 pub(super) struct CoreState {
     /// Currently executing domain ID on this CPU, or [`CORE_IDLE_DOMAIN`] (`u32::MAX`) when idle.
     pub(super) running_domain: AtomicU32,
@@ -180,8 +207,8 @@ impl CoreState {
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<CoreState>() == 64);
-    assert!(core::mem::align_of::<CoreState>() == 64);
+    assert!(core::mem::size_of::<CoreState>() == 128);
+    assert!(core::mem::align_of::<CoreState>() == 128);
 };
 
 /// Cache-line-aligned per-domain lock-free state and hot telemetry shadow.
@@ -189,7 +216,7 @@ const _: () = {
 /// Updated atomically on every state transition, ring enter, SQE execution, and doorbell
 /// signal so hot status checks (`OP_INSPECT`, `WaitSource::OtherDomain`) avoid scanning
 /// `KernelRuntime.domains`.
-#[repr(C, align(64))]
+#[repr(C, align(128))]
 pub(super) struct DomainAtomicMeta {
     /// Non-zero exit or fatal fault marker once the domain terminates/faults (`0` while live).
     pub(super) exit_marker: AtomicU64,
@@ -225,8 +252,8 @@ impl DomainAtomicMeta {
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<DomainAtomicMeta>() == 64);
-    assert!(core::mem::align_of::<DomainAtomicMeta>() == 64);
+    assert!(core::mem::size_of::<DomainAtomicMeta>() == 128);
+    assert!(core::mem::align_of::<DomainAtomicMeta>() == 128);
 };
 
 /// Per-CPU cache-line-aligned lock-free state array indexed by logical `cpu_id`.
@@ -243,38 +270,52 @@ pub(super) fn domain_meta(domain_id: u32) -> Option<&'static DomainAtomicMeta> {
 }
 
 /// Level 1 global SMP microkernel runtime protected by [`IrqSpinLock`].
-pub(super) static SCHED: IrqSpinLock<Option<KernelRuntime>> = IrqSpinLock::new(None);
+pub(super) static SCHED: CachePadded<IrqSpinLock<Option<KernelRuntime>>> =
+    CachePadded::new(IrqSpinLock::new(None));
 
 /// Level 2 IPC group, doorbell routing, and standalone slab registry protected by its own
 /// [`IrqSpinLock`]. Strictly ordered after [`SCHED`] (never acquires [`SCHED`] while held).
-pub(super) static IPC_STATE: IrqSpinLock<IpcRegistry> = IrqSpinLock::new(IpcRegistry::new());
+pub(super) static IPC_STATE: CachePadded<IrqSpinLock<IpcRegistry>> =
+    CachePadded::new(IrqSpinLock::new(IpcRegistry::new()));
 
 /// Published once Core 0 has loaded `init.elf` into `SCHED` so AP scheduler cores can start.
 pub(super) static SCHED_READY: AtomicBool = AtomicBool::new(false);
 
+/// Set to `true` during graceful `OP_SYSTEM_SHUTDOWN` so all secondary CPUs park cleanly.
+pub(super) static SYSTEM_SHUTTING_DOWN: CachePadded<AtomicBool> =
+    CachePadded::new(AtomicBool::new(false));
+
+/// Count of secondary CPUs that have observed [`SYSTEM_SHUTTING_DOWN`] and parked.
+pub(super) static SHUTDOWN_PARKED_CPUS: CachePadded<AtomicU32> =
+    CachePadded::new(AtomicU32::new(0));
+
 /// Lock-free count of unowned (`running_on.is_none()`) runnable VCores across all domains.
 /// Checked by idle scheduler cores before acquiring [`SCHED`].
-pub(super) static GLOBAL_RUNNABLE_COUNT: AtomicU32 = AtomicU32::new(0);
+pub(super) static GLOBAL_RUNNABLE_COUNT: CachePadded<AtomicU32> =
+    CachePadded::new(AtomicU32::new(0));
 
 /// Earliest pending timer, parked-VCore timeout, `OP_WAIT_ANY`, DMA drain, or escrow expiry
 /// deadline in monotonic nanoseconds (`u64::MAX` when no timed waiters exist).
-pub(super) static PENDING_WAIT_DEADLINES: AtomicU64 = AtomicU64::new(u64::MAX);
+pub(super) static PENDING_WAIT_DEADLINES: CachePadded<AtomicU64> =
+    CachePadded::new(AtomicU64::new(u64::MAX));
 
 /// Monotonic wake sequence bumped whenever a VCore becomes runnable or an idle wake is issued.
 /// Used by the Dekker idle sleep protocol to prevent missed wakeups without spinning.
-pub(super) static SCHED_WAKE_SEQ: AtomicU64 = AtomicU64::new(0);
+pub(super) static SCHED_WAKE_SEQ: CachePadded<AtomicU64> = CachePadded::new(AtomicU64::new(0));
 
 /// Lock-free mirror of `KernelRuntime.qsbr.global_epoch()` for AP SQPOLL & idle cores.
-pub(super) static GLOBAL_QSBR_EPOCH: AtomicU64 = AtomicU64::new(1);
+pub(super) static GLOBAL_QSBR_EPOCH: CachePadded<AtomicU64> = CachePadded::new(AtomicU64::new(1));
 
 /// Bitmask of scheduler cores currently sleeping in `wait_for_interrupt` (for instant IPI wakeup).
-pub(super) static IDLE_SCHED_CORES: AtomicU64 = AtomicU64::new(0);
+pub(super) static IDLE_SCHED_CORES: CachePadded<AtomicU64> = CachePadded::new(AtomicU64::new(0));
 
 /// True while the dedicated `SQPOLL` core (Core 1) is parked in adaptive idle `wait_for_interrupt`.
-pub(super) static SQPOLL_SLEEPING: AtomicBool = AtomicBool::new(false);
+pub(super) static SQPOLL_SLEEPING: CachePadded<AtomicBool> =
+    CachePadded::new(AtomicBool::new(false));
 
 /// True while at least one System/Kernel domain has a pending `OP_WAIT_ANY` on console/self-ring.
-pub(super) static HAS_CONSOLE_WAITERS: AtomicBool = AtomicBool::new(false);
+pub(super) static HAS_CONSOLE_WAITERS: CachePadded<AtomicBool> =
+    CachePadded::new(AtomicBool::new(false));
 
 /// True while `KernelRuntime.qsbr.pending_count() > 0` so Core 0 drains quarantined frames.
 pub(super) static PENDING_QSBR_RECLAIM: AtomicBool = AtomicBool::new(false);
