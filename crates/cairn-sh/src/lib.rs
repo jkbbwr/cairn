@@ -369,6 +369,15 @@ pub trait ShellHost {
         Err(cairn_abi::errno::ERR_NOSYS)
     }
 
+    /// Unseal a sealed `cairn-store` object (SAK Admin / `TrustTier::System` only).
+    ///
+    /// Revokes any cached zero-copy `MAP_SEALED` read-only mappings before allowing
+    /// mutation, tag edits, or deletion. Non-admin hosts MUST return `ERR_PERM`.
+    fn store_unseal(&mut self, name: &str) -> Result<(), i64> {
+        let _ = name;
+        Err(cairn_abi::errno::ERR_PERM)
+    }
+
     /// Delete a named `cairn-store` object (rejected with `ERR_PERM` if sealed).
     fn store_delete(&mut self, name: &str) -> Result<(), i64> {
         let _ = name;

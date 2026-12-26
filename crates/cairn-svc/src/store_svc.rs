@@ -139,6 +139,12 @@ pub mod store_svc_op {
     /// - Request (no slab payload): `args[0] = stage_id`.
     /// - Response: `Cqe::simple(ud, obj_id as i64, 0)`.
     pub const PUT_COMMIT: u16 = 17;
+
+    /// Unseal a previously sealed object (Admin / `TrustTier::System` operation), revoking
+    /// any cached zero-copy `MAP_SEALED` read-only `MemoryObject` mappings first:
+    /// - Request (`slot_idx = 0`): `encode_name_req(name)`.
+    /// - Response: `Cqe::simple(ud, OK, 0)`.
+    pub const UNSEAL: u16 = 18;
 }
 
 /// Convenience alias for [`store_svc_op`].
@@ -977,6 +983,12 @@ impl StoreServiceClient {
     /// Seals named object `name` immutable (`store_svc_op::SEAL`).
     pub fn seal(&mut self, sys: &mut SystemRing, name: &str) -> Result<(), i64> {
         self.simple_name_op(sys, store_svc_op::SEAL, name).map(|_| ())
+    }
+
+    /// Unseals named object `name` (`store_svc_op::UNSEAL`), revoking any cached zero-copy
+    /// `MAP_SEALED` read-only `MemoryObject` capabilities before unlocking mutation/deletion.
+    pub fn unseal(&mut self, sys: &mut SystemRing, name: &str) -> Result<(), i64> {
+        self.simple_name_op(sys, store_svc_op::UNSEAL, name).map(|_| ())
     }
 
     /// Deletes unsealed named object `name` (`store_svc_op::DELETE`).

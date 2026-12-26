@@ -291,6 +291,17 @@ impl InitShellHost {
         store.seal(id)
     }
 
+    pub(super) fn store_unseal_impl(&mut self, name: &str) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return svc.unseal(sys, name);
+        }
+        self.ensure_store()?;
+        let id = self.resolve_store_obj_id(name)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        store.unseal(id)
+    }
+
     pub(super) fn store_delete_impl(&mut self, name: &str) -> Result<(), i64> {
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
             let sys = self.sys.as_mut().expect("SystemRing missing");

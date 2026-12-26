@@ -426,6 +426,10 @@ impl ShellHost for InitShellHost {
         self.store_seal_impl(name)
     }
 
+    fn store_unseal(&mut self, name: &str) -> Result<(), i64> {
+        self.store_unseal_impl(name)
+    }
+
     fn store_delete(&mut self, name: &str) -> Result<(), i64> {
         self.store_delete_impl(name)
     }

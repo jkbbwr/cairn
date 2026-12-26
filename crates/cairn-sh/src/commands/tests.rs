@@ -534,6 +534,15 @@ impl ShellHost for MockHost {
         Ok(())
     }
 
+    fn store_unseal(&mut self, name: &str) -> Result<(), i64> {
+        let Some(entry) = self.store.iter_mut().find(|e| e.name == name) else {
+            return Err(errno::ERR_INVAL);
+        };
+        entry.sealed = false;
+        entry.generation += 1;
+        Ok(())
+    }
+
     fn store_delete(&mut self, name: &str) -> Result<(), i64> {
         let Some(idx) = self.store.iter().position(|e| e.name == name) else {
             return Err(errno::ERR_INVAL);
@@ -2276,4 +2285,31 @@ fn history_builtin_help_topics_typo_suggestion_rc_and_lightweight_prompt() {
     let prompt_ctx = build_prompt_completion_context(&mut host, &rc_state);
     assert!(host.fs_ls_calls.is_empty());
     assert!(prompt_ctx.no_color);
+}
+
+#[test]
+fn unseal_requires_admin_privilege_and_unlocks_sealed_object() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    exec_command(&mut host, "put doc hello");
+    exec_command(&mut host, "seal doc");
+    host.take_out();
+
+    // User tier MUST be denied with a Ctrl+] Admin Console hint.
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, "unseal doc");
+    let user_out = host.take_out();
+    assert!(user_out.contains("Ctrl+]"), "expected SAK hint, got: {user_out}");
+    assert!(host.store[0].sealed);
+
+    // Admin tier succeeds and unlocks mutation + deletion.
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::Admin, "unseal doc");
+    let admin_out = host.take_out();
+    assert!(admin_out.contains("unsealed"), "got: {admin_out}");
+    assert!(!host.store[0].sealed);
+
+    exec_command(&mut host, "append doc -edited");
+    assert_eq!(host.store[0].data, b"hello-edited");
+    exec_command(&mut host, "rm doc");
+    assert!(host.store.is_empty());
 }

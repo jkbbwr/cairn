@@ -218,6 +218,13 @@ impl StoreBackend {
         }
     }
 
+    fn unseal(&mut self, id: ObjId) -> Result<(), i64> {
+        match self {
+            Self::Disk(s) => s.unseal(id),
+            Self::Ram(s) => s.unseal(id),
+        }
+    }
+
     fn delete(&mut self, id: ObjId) -> Result<(), i64> {
         match self {
             Self::Disk(s) => s.delete(id),
@@ -297,6 +304,23 @@ impl StoreState {
         let entries = core::mem::take(&mut self.sealed_cache);
         for entry in entries {
             self.revoke_cap(sys, entry.mem_cap);
+        }
+    }
+
+    /// Evicts and revokes any cached zero-copy `MAP_SEALED` capability for `obj_id` so
+    /// all active read-only readers are atomically unmapped before `obj_id` is unsealed.
+    fn evict_sealed_cache_for_obj(&mut self, sys: &mut SystemRing, obj_id: ObjId) {
+        let mut stale_caps = Vec::new();
+        self.sealed_cache.retain(|entry| {
+            if entry.obj_id == obj_id {
+                stale_caps.push(entry.mem_cap);
+                false
+            } else {
+                true
+            }
+        });
+        for cap in stale_caps {
+            self.revoke_cap(sys, cap);
         }
     }
 
@@ -452,7 +476,7 @@ fn write_describe(dst: &mut [u8], state: &StoreState) -> usize {
     w.write_str(STORE_SVC_PROTOCOL);
     w.write_str("\n");
     w.write_str(
-        "ops      : INFO(1) GET(2) PUT(3) QUERY(4) SEAL(5) DELETE(6) SNAP_CREATE(7) SNAP_LIST(8) ROLLBACK(9) MAP_SEALED(10) SHUTDOWN(11) APPEND(12) TAG_EDIT(13) GET_CHUNK(14) PUT_BEGIN(15) PUT_CHUNK(16) PUT_COMMIT(17) DESCRIBE(65535)\n",
+        "ops      : INFO(1) GET(2) PUT(3) QUERY(4) SEAL(5) DELETE(6) SNAP_CREATE(7) SNAP_LIST(8) ROLLBACK(9) MAP_SEALED(10) SHUTDOWN(11) APPEND(12) TAG_EDIT(13) GET_CHUNK(14) PUT_BEGIN(15) PUT_CHUNK(16) PUT_COMMIT(17) UNSEAL(18) DESCRIBE(65535)\n",
     );
     if let Some(backend) = state.backend.as_ref() {
         let stats = backend.stats();
@@ -561,6 +585,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             | store_svc_op::PUT
             | store_svc_op::QUERY
             | store_svc_op::SEAL
+            | store_svc_op::UNSEAL
             | store_svc_op::DELETE
             | store_svc_op::SNAP_CREATE
             | store_svc_op::SNAP_LIST
@@ -826,6 +851,43 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                     .unwrap_or(errno::OK),
                                 None => errno::ERR_INVAL,
                             },
+                            None => errno::ERR_INVAL,
+                        };
+                        Cqe::simple(sqe.user_data, res, 0)
+                    };
+                    if err == errno::OK {
+                        let _ = srv.release_slot(sqe.slot_idx);
+                    }
+                    cqe
+                }
+
+                store_svc_op::UNSEAL => {
+                    let cqe = if err != errno::OK {
+                        Cqe::simple(sqe.user_data, err, 0)
+                    } else {
+                        let req = srv
+                            .slab()
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .map(<[u8]>::to_vec);
+                        let res = match req.as_deref().and_then(decode_name_req) {
+                            Some(name) => {
+                                let resolved = st
+                                    .backend
+                                    .as_ref()
+                                    .ok_or(errno::ERR_INVAL)
+                                    .and_then(|b| b.resolve_id(name));
+                                match resolved {
+                                    Ok(id) => {
+                                        // Revoke all zero-copy MAP_SEALED caps BEFORE unlocking mutation.
+                                        st.evict_sealed_cache_for_obj(sys, id);
+                                        match st.backend.as_mut() {
+                                            Some(b) => b.unseal(id).err().unwrap_or(errno::OK),
+                                            None => errno::ERR_INVAL,
+                                        }
+                                    }
+                                    Err(e) => e,
+                                }
+                            }
                             None => errno::ERR_INVAL,
                         };
                         Cqe::simple(sqe.user_data, res, 0)

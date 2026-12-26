@@ -616,6 +616,33 @@ impl<B: BlockDevice> CairnStore<B> {
         self.commit_catalog(new_objects, self.sb.next_obj_id, &mut tx_used, &mut cursor)
     }
 
+    /// Unseals a previously sealed object `id` (privileged Admin / System operation).
+    ///
+    /// Bumps `meta.generation` and commits via the CoW catalog ring so any existing
+    /// snapshots preserve the older sealed state while the live object becomes mutable
+    /// and deletable again. Callers serving zero-copy `MAP_SEALED` mappings MUST revoke
+    /// cached read-only `MemoryObject` capabilities for `id` before calling `unseal`.
+    pub fn unseal(&mut self, id: ObjId) -> Result<(), i64> {
+        let idx = self.find_record_index(id)?;
+        if !self.objects[idx].meta.sealed {
+            return Ok(());
+        }
+
+        let mut tx_used = self.build_pinned_bitmap();
+        let mut cursor = self.sb.alloc_cursor;
+
+        let mut new_objects = self.objects.clone();
+        let obj = &mut new_objects[idx];
+        obj.meta.sealed = false;
+        obj.meta.generation = obj
+            .meta
+            .generation
+            .checked_add(1)
+            .ok_or(errno::ERR_OVERFLOW)?;
+
+        self.commit_catalog(new_objects, self.sb.next_obj_id, &mut tx_used, &mut cursor)
+    }
+
     /// Deletes object `id` from the live catalog. Rejects sealed objects with `errno::ERR_PERM`.
     ///
     /// Freed blocks become reclaimable on subsequent transactions unless pinned by a snapshot.
@@ -1792,5 +1819,43 @@ mod tests {
         assert!(store.list_snapshots().is_empty());
         assert_eq!(store.read_all(shared_id).unwrap(), shared_data);
         assert_eq!(store.read_all(mutated_id).unwrap(), mutated_v2);
+    }
+
+    #[test]
+    fn unseal_allows_mutation_and_delete_while_preserving_sealed_snapshot() {
+        let mut store = CairnStore::format(MemBlockDevice::with_blocks(128)).expect("format");
+        let id = store
+            .put_named("config.toml", &[("kind", "cfg")], b"v1")
+            .expect("put");
+        store.seal(id).expect("seal");
+        let gen_sealed = store.meta(id).unwrap().generation;
+        assert!(store.meta(id).unwrap().sealed);
+        assert_eq!(store.write_all(id, b"v2"), Err(errno::ERR_PERM));
+        assert_eq!(store.delete(id), Err(errno::ERR_PERM));
+
+        // Snapshot while sealed.
+        store.snapshot("while-sealed").expect("snapshot");
+
+        // Unseal bumps generation, flips sealed=false, and unlocks mutation + tags + delete.
+        store.unseal(id).expect("unseal");
+        let meta = store.meta(id).unwrap();
+        assert!(!meta.sealed);
+        assert_eq!(meta.generation, gen_sealed + 1);
+        // Idempotent when already unsealed.
+        store.unseal(id).expect("idempotent unseal");
+        assert_eq!(store.meta(id).unwrap().generation, gen_sealed + 1);
+
+        store.write_all(id, b"v2-edited").expect("write after unseal");
+        store.add_tag(id, "edited", "yes").expect("tag after unseal");
+        assert_eq!(store.read_all(id).unwrap(), b"v2-edited");
+
+        store.delete(id).expect("delete after unseal");
+        assert!(store.meta(id).is_err());
+
+        // Rolling back to the pre-unseal snapshot restores the original sealed state!
+        store.rollback("while-sealed").expect("rollback");
+        let restored = store.meta(id).unwrap();
+        assert!(restored.sealed);
+        assert_eq!(store.read_all(id).unwrap(), b"v1");
     }
 }

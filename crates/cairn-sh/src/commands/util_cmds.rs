@@ -1315,6 +1315,7 @@ const CMD_DOCS: &[CmdDoc] = &[
     CmdDoc { name: "append", usage: "append <name> <text>", summary: "Append text to an existing cairn-store object.", details: "Fails with ERR_PERM if object is sealed." },
     CmdDoc { name: "tag", usage: "tag <name> [+#label|+k=v|-#label|-k ...]", summary: "Inspect or modify tags on a cairn-store object.", details: "Prefix with '+' to add or '-' to remove." },
     CmdDoc { name: "seal", usage: "seal <name>", summary: "Seal a cairn-store object immutable.", details: "Sealed objects cannot be overwritten or deleted." },
+    CmdDoc { name: "unseal", usage: "unseal <name>", summary: "Unseal a sealed cairn-store object (Admin Console only).", details: "Requires Trusted Admin Console (Ctrl+]); revokes cached MAP_SEALED caps and preserves sealed snapshots." },
     CmdDoc { name: "snap", usage: "snap [ls|<name>|create <name>]", summary: "List or create O(1) CoW cairn-store snapshots.", details: "Example: snap baseline" },
     CmdDoc { name: "rollback", usage: "rollback <snapshot>", summary: "Atomically roll back cairn-store to a named snapshot.", details: "Use 'snap ls' to see available snapshots." },
     CmdDoc { name: "env", usage: "env [-E <cmd> | <@cap|alias>]", summary: "List session env, inherit into a command (-E), or inspect a domain.", details: "Children do not inherit env by default." },

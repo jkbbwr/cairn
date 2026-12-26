@@ -450,6 +450,34 @@ pub(super) fn cmd_seal<H: ShellHost>(host: &mut H, args: &[String]) -> i64 {
     }
 }
 
+pub(super) fn cmd_unseal<H: ShellHost>(host: &mut H, args: &[String]) -> i64 {
+    let Some(name) = args.first().map(String::as_str) else {
+        host.write_err("usage: unseal <name>\n");
+        return 1;
+    };
+    if host.shell_privilege() != crate::ShellPrivilege::Admin {
+        host.write_err(&format!(
+            "{BOLD_RED}unseal:{RESET} denied in User shell (requires Trusted Admin Console — press Ctrl+] to escalate)\n"
+        ));
+        return 1;
+    }
+    match host.store_unseal(name) {
+        Ok(()) => {
+            host.write_str(&format!(
+                "{YELLOW}unsealed{RESET} {BOLD_CYAN}{name}{RESET} [MUTABLE; MAP_SEALED caps revoked]\n"
+            ));
+            0
+        }
+        Err(e) => {
+            host.write_err(&format!(
+                "{BOLD_RED}unseal:{RESET} '{name}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+            1
+        }
+    }
+}
+
 pub(super) fn cmd_rm<H: ShellHost>(host: &mut H, state: &ShellState, args: &[String]) -> i64 {
     if args.is_empty() {
         host.write_err("usage: rm <name|/ext4/...> [...]\n");

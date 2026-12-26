@@ -274,7 +274,7 @@ impl LineEditor {
                         }
                     }
                 }
-                "seal" | "append" => {
+                "seal" | "unseal" | "append" => {
                     if tok_idx == 1 {
                         for obj in &ctx.store_objects {
                             pool.push(obj.clone());

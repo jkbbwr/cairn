@@ -71,6 +71,7 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "append",
     "tag",
     "seal",
+    "unseal",
     "rm",
     "snap",
     "rollback",
@@ -1416,6 +1417,14 @@ pub(super) fn exec_command_with_env_status<H: ShellHost>(
         "append" => store_cmds::cmd_append(host, rest),
         "tag" => store_cmds::cmd_tag(host, rest),
         "seal" => store_cmds::cmd_seal(host, rest),
+        "unseal" => {
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "unseal");
+                1
+            } else {
+                store_cmds::cmd_unseal(host, rest)
+            }
+        }
         "rm" => store_cmds::cmd_rm(host, state, rest),
         "ext4_rm" => fs_cmds::cmd_ext4_rm_alias(host, state, rest),
         "snap" => store_cmds::cmd_snap(host, rest),
@@ -1595,6 +1604,7 @@ fn cmd_help<H: ShellHost>(host: &mut H, privilege: ShellPrivilege) {
     let _ = writeln!(out, "    {BOLD_GREEN}append{RESET} <name> <text>         Append text to an existing store object");
     let _ = writeln!(out, "    {BOLD_GREEN}tag{RESET} <name> [+...|-...]       Show or edit #label / k=v tags on an object");
     let _ = writeln!(out, "    {BOLD_GREEN}seal{RESET} <name>                  Seal store object immutable");
+    let _ = writeln!(out, "    {BOLD_GREEN}unseal{RESET} <name>                Unseal store object (Admin Console / Ctrl+] only)");
     let _ = writeln!(out, "    {BOLD_GREEN}rm{RESET} <name|/ext4/...>          Delete store object or /ext4 entry (alias: ext4_rm)");
     let _ = writeln!(out, "    {BOLD_GREEN}snap{RESET} [ls|<name>]             List or create O(1) CoW store snapshots");
     let _ = writeln!(out, "    {BOLD_GREEN}rollback{RESET} <name>              Roll back store atomically to a snapshot");
