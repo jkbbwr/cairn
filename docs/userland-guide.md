@@ -1,0 +1,821 @@
+# Cairn OS Userland Developer Guide
+
+Welcome to Cairn OS userspace. If you have ever built software for Linux or BSD, most of your systems instincts still apply—memory safety, cache locality, non-blocking I/O—except you get to drop fifty years of global mutable state.
+
+In Cairn, there are **no global PIDs**, **no global `/` filesystem**, **no ambient `root` user**, and **no 400-syscall kitchen sink**. Every userspace program runs inside an isolated **Domain**, talks to the kernel and peers through lock-free **SPSC ring buffers** and shared **Buffer Slabs**, and can touch only the exact **capabilities** explicitly delegated to it.
+
+This guide gets you from zero to shipping native Rust and C/Zig domains, zero-copy IPC services, transactional storage apps, and supervised boot trees.
+
+---
+
+## Table of Contents
+
+1. [The Cairn Userland Mental Model (5 Minutes)](#1-the-cairn-userland-mental-model-5-minutes)
+2. [Tutorial 1: Your First Pure-Cairn Rust Program (`cairn-std`)](#2-tutorial-1-your-first-pure-cairn-rust-program-cairn-std)
+3. [Tutorial 2: Pure-Cairn C / Zig Programs (`cairn-sys` & `include/cairn.h`)](#3-tutorial-2-pure-cairn-c--zig-programs-cairn-sys--includecairnh)
+4. [Tutorial 3: Zero-Copy SPSC IPC & Capabilities (`Cap`, `SlabLease`, `ZeroCopySender`)](#4-tutorial-3-zero-copy-spsc-ipc--capabilities-cap-slablease-zerocopysender)
+5. [Tutorial 4: Pathless Storage (`cairn-store`) & `ext4` Interop](#5-tutorial-4-pathless-storage-cairn-store--ext4-interop)
+6. [Tutorial 5: Supervision Trees (`boot.tree`) & Live Observability](#6-tutorial-5-supervision-trees-boottree--live-observability)
+7. [Essential Userland Software Roadmap](#7-essential-userland-software-roadmap)
+
+---
+
+## 1. The Cairn Userland Mental Model (5 Minutes)
+
+### Domains vs. POSIX Processes
+
+A Cairn **Domain** is an isolated address space (page tables + ASID/PCID), a 2-level capability table (**CSpace**, indexed by local `CapId: u32`), a `MemoryQuota` lineage, an immutable minimum `TrustTier` (`Kernel`, `System`, `User`, `Untrusted`), and one or more preemptively scheduled **VCores**. A brand-new domain starts with **zero ambient authority**: it cannot open a file, discover a sibling domain, or allocate a byte of RAM without a capability.
+
+| Concept | POSIX / Linux | Cairn OS |
+|---|---|---|
+| Isolation unit | Process (`pid_t`, UID/GID) | **Domain** (local `CapId`, immutable `TrustTier`) |
+| Discovery | Global `/proc`, global PID table | Local CSpace handles only (`@cap` or supervisor alias) |
+| Storage | Global `/` VFS mount hierarchy | Delegated `cairn-store` volumes (pathless tags) or confined mounts |
+| Kernel interface | 400+ synchronous syscalls | Single `ring_enter` trap + async System SQ/CQ rings |
+| Concurrency | 1:1 kernel threads + futexes | Preemptive `VCore`s + userspace N:M `Executor` |
+| Heap growth | `brk` / `mmap` (ambient RAM) | `DemandZeroHeap` via `OP_ANON_RANGE_ADD` within `MemoryQuota` |
+| Bulk IPC | Kernel-copied pipes/sockets | Shared `BufferSlab` indexed by `(slab_slot, slab_gen, slot_idx, offset, len)` |
+| Lifecycle | `fork`/`exec` + `kill(pid)` | Pure userspace ELF64 spawn + cascading `OP_CAP_REVOKE` (CDT) |
+| DMA safety | Often trust-the-driver | Hardware IOMMU (`SMMUv3` / `VT-d` / `RISC-V IOMMU`) per device |
+
+### How Rings, Slabs, and `ActiveBitmap` Replace Syscalls
+
+Every VCore owns a kernel-mapped **System SQ/CQ ring pair** and an **RW `ActiveBitmap`** page. User-to-user IPC uses the exact same lock-free SPSC ring geometry, split across **asymmetric control pages** so neither peer can corrupt the other's head/tail pointers:
+
+```
+  PRODUCER DOMAIN                                       CONSUMER DOMAIN (or Kernel)
+  +-----------------------------------+                 +-----------------------------------+
+  | ProducerControl Page (Prod RW)    | --- RO map ---> | reads sq_tail, cq_head            |
+  |   sq_tail, cq_head, flags         |                 |                                   |
+  |   SQ: [Sqe; N] (64B / cacheline)  |                 | pops Sqe by value (anti-TOCTOU)   |
+  +-----------------------------------+                 +-----------------------------------+
+                                                                          |
+  +-----------------------------------+                 +-----------------------------------+
+  | reads sq_head, cq_tail, flags     | <-- RO map ---- | ConsumerControl Page (Cons RW)    |
+  |   CQ: [Cqe; N] (32B, flags @ +16) |                 |   sq_head, cq_tail, flags         |
+  |                                   |                 |   (SQ_NOTIFY_ON_EMPTY, RESYNC)    |
+  +-----------------------------------+                 +-----------------------------------+
+             |                                                            |
+             +----------->  Shared BufferSlab (page-aligned)  <-----------+
+                            [ Slot 0 ][ Slot 1 ][ Slot 2 ] ... [ Slot K-1 ]
+                            Referenced by (slab_slot, slab_gen, slot_idx, offset, len)
+```
+
+Three mechanisms eliminate almost all kernel traps on the hot path:
+
+1. **Single Trap (`ring_enter`)**: `ring_enter(flags, min_complete, deadline_ns)` is the *only* trap (`svc #0` on `aarch64`, `syscall` on `x86_64`, `ecall` on `riscv64`). It kicks your System SQ (`SUBMIT`), parks until completions arrive or a deadline expires (`WAIT`), declares a DAG-checked wait (`PARK_WAIT`), or yields (`YIELD`). With capability-gated `SQPOLL`, even System SQ submission needs zero traps.
+2. **Dekker Wakeup Protocol**: Weak-memory CPUs (`aarch64`, `riscv64`) can reorder stores past loads. Producers write an `Sqe`, store `sq_tail` (`Release`), execute a `SeqCst` StoreLoad fence (`dmb ish` / `fence rw,rw` / `mfence`), and load `consumer.flags` (`Acquire`). They only ring a doorbell if `SQ_NOTIFY_ON_EMPTY` is set. Consumers symmetrically set `SQ_NOTIFY_ON_EMPTY`, fence `SeqCst`, and re-check `sq_tail` before parking. Under load, neither side traps at all.
+3. **Coalesced `ActiveBitmap` Wakeups**: When an idle peer ring is kicked, the kernel atomically `fetch_or`s that ring's bit into the consumer VCore's `ActiveBitmap` page and wakes the VCore. Userspace claims all pending rings in one lock-free `swap(0)` and dispatches them in O(1) via `trailing_zeros()`.
+
+### The 3-Tier Userland SDK Stack
+
+Cairn splits userspace libraries into three clean layers so you only pay for what you use:
+
+```
+  +-----------------------------------------------------------------------------------+
+  | TIER 2: Native Services, Storage, Networking & Opt-In Compat                      |
+  |                                                                                   |
+  |  cairn-store        cairn-svc / blk-svc   cairn-net           cairn-posix         |
+  |  (CoW objects,      (Out-of-process       (VirtioNetDriver,   (Opt-in Level-1     |
+  |   tags, O(1) snap)   BlkServiceClient)     NetStack)           POSIX fd sandbox)  |
+  |                                                                                   |
+  |  cairn-ext4 & cairn-fs (RW ext4 & FAT interop)     cairn-sh (fish-like shell)     |
+  +-----------------------------------------------------------------------------------+
+  | TIER 1: Native Language SDKs (Pure-Cairn, Zero POSIX Tax)                         |
+  |                                                                                   |
+  |  Rust: cairn-std                                   C / Zig / C++: cairn-sys       |
+  |  - Runtime, cairn_println!                         - include/cairn.h              |
+  |  - DemandZeroHeap (#[global_allocator])            - cairn_runtime_init           |
+  |  - Cap<K, RIGHTS> (compile-time attenuation)       - cairn_console_write          |
+  |  - SlabPool / SlabLease (linear slot ownership)    - cairn_alloc / cairn_free     |
+  |  - ZeroCopySender / ZeroCopyReceiver               - cairn_ring_enter             |
+  |  - Executor / join2 / SystemOpFuture (async)       - cairn_time_ns                |
+  |  - TarArchive & userspace ELF64 W^X spawner                                       |
+  +-----------------------------------------------------------------------------------+
+  | TIER 0: Raw Wire ABI & Single Trap                                                |
+  |                                                                                   |
+  |  cairn-abi (Sqe, Cqe, ActiveBitmap, opcodes, errno, TrustTier, RingProducer/Cons) |
+  |  cairn-rt  (ring_enter, UserBootstrap, SystemRing, SlabView, InflightSlotSet)     |
+  +-----------------------------------------------------------------------------------+
+```
+
+- **Start with `cairn-std`** if you are writing Rust. It is `#![no_std]` and zero-dependency, replacing Rust's `std` with capability-native primitives.
+- **Use `cairn-sys` + `include/cairn.h`** if you are writing C, Zig, or C++. It is a pure-Cairn `libc` replacement with zero POSIX translation overhead.
+- **Reach for `cairn-posix`** only when porting legacy POSIX code. It runs 100% in userspace (`#![forbid(unsafe_code)]`) with zero Ring-0 POSIX state, mapping `fd`s to delegated `PosixMount` and `PosixClock` capabilities and confining every path against `..` escapes.
+
+---
+
+## 2. Tutorial 1: Your First Pure-Cairn Rust Program (`cairn-std`)
+
+Let's build a standalone userspace domain (`userspace/hello`) that initializes `cairn_std::Runtime`, enables the lazy `DemandZeroHeap` allocator (`alloc::vec::Vec`, `alloc::string::String`), runs an async task on `Executor`, prints via `cairn_println!`, and boots cleanly inside `initrd.tar`.
+
+### Step 1: Project Layout & `Cargo.toml`
+
+Create `userspace/hello/` and add `"userspace/hello"` to `[workspace].members` in the root `Cargo.toml`.
+
+```toml
+# userspace/hello/Cargo.toml
+[package]
+name = "cairn-hello"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "hello"
+path = "src/main.rs"
+
+[dependencies]
+cairn-std = { workspace = true }
+```
+
+### Step 2: `build.rs` (Strict-W^X Multi-Arch Linker Scripts)
+
+Cairn's kernel and userspace ELF64 loader (`cairn_std::parse_elf64`) enforce **strict W^X**: any `PT_LOAD` segment carrying both `PF_W` and `PF_X` is rejected with `ERR_PERM`. The workspace ships page-aligned linker scripts in `userspace/linker-{aarch64,x86_64,riscv64}.ld` that place `.text._start` + `.text` (`PF_R|PF_X`), `.rodata` (`PF_R`), and `.data` + `.bss` (`PF_R|PF_W`) on separate 4 KiB pages starting at `0x0040_0000`.
+
+Copy this exact 16-line `build.rs` into `userspace/hello/build.rs`:
+
+```rust
+// userspace/hello/build.rs
+use std::env;
+use std::path::PathBuf;
+
+fn main() {
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let script = manifest_dir
+        .join("..")
+        .join(format!("linker-{arch}.ld"));
+    if script.exists() {
+        println!("cargo:rerun-if-changed={}", script.display());
+        println!("cargo:rustc-link-arg=-T{}", script.display());
+        println!("cargo:rustc-link-arg=-z");
+        println!("cargo:rustc-link-arg=max-page-size=0x1000");
+    }
+}
+```
+
+### Step 3: `src/main.rs` (`_start`, `Runtime`, `DemandZeroHeap`, `cairn_println!`)
+
+```rust
+// userspace/hello/src/main.rs
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::vec::Vec;
+use core::panic::PanicInfo;
+
+use cairn_std::{
+    DemandZeroHeap, Executor, Runtime, cairn_println, enter_flags, join2, ring_enter, yield_once,
+};
+
+// Const-constructible segregated free-list heap (16B..=64KiB classes + LIFO oversized).
+// Touches ZERO bytes of RAM until allocations actually fault pages in on demand.
+#[global_allocator]
+static ALLOC: DemandZeroHeap = DemandZeroHeap::new();
+
+// Reserve a 4 MiB virtual address range for lazy demand-zero backing.
+const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
+const HEAP_SIZE_BYTES: usize = 4 * 1024 * 1024;
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text._start")]
+pub extern "C" fn _start(boot_ptr: usize) -> ! {
+    // 1. Bootstrap the domain's SystemRing, ActiveBitmap, and console handle.
+    let mut rt = unsafe { Runtime::init(boot_ptr) };
+
+    // 2. Register [HEAP_BASE_VA, HEAP_BASE_VA + 4 MiB) via OP_ANON_RANGE_ADD.
+    //    Physical frames are faulted lazily by the kernel within our MemoryQuota.
+    if let Err(err) = ALLOC.init_via_system_ring(rt.system_ring_mut(), HEAP_BASE_VA, HEAP_SIZE_BYTES, 1) {
+        cairn_println!(&mut rt, "hello: heap init failed (errno={err})");
+        park_forever();
+    }
+
+    // 3. Standard Rust `alloc` collections work out of the box.
+    let mut readings = Vec::new();
+    for i in 1..=4u32 {
+        readings.push(format!("sample-{i}"));
+    }
+
+    cairn_println!(
+        &mut rt,
+        "hello from Cairn domain #{}! heap used={}B committed={}B items={:?}",
+        rt.domain_id(),
+        ALLOC.bytes_used(),
+        ALLOC.bytes_committed(),
+        readings,
+    );
+
+    // 4. Drive stack-pinned async futures on a single-VCore zero-alloc Executor.
+    let mut exec = Executor::<4>::new();
+    let (a, b) = exec.poll_until_ready(
+        join2(
+            async {
+                yield_once().await;
+                21u32
+            },
+            async {
+                yield_once().await;
+                21u32
+            },
+        ),
+        || {
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+        },
+    );
+    cairn_println!(&mut rt, "hello: async join2 result = {}", a + b);
+
+    park_forever();
+}
+
+fn park_forever() -> ! {
+    loop {
+        let _ = ring_enter(enter_flags::WAIT, 1, 0);
+    }
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    park_forever();
+}
+```
+
+### Step 4: Build, Bundle into `initrd.tar`, and Boot
+
+Build for your target architecture:
+
+```bash
+# aarch64
+cargo build -p cairn-hello --target aarch64-unknown-none
+
+# x86_64 (requires static relocation model for userspace binaries)
+RUSTFLAGS="-C relocation-model=static" \
+  cargo build -p cairn-hello --target x86_64-unknown-none
+
+# riscv64
+cargo build -p cairn-hello --target riscv64gc-unknown-none-elf
+```
+
+Add `hello` to `userspace/boot.tree` (inside `demo-sv`, with `autostart=false` so you can launch it on demand, or `autostart=true` to start at boot):
+
+```
+supervisor demo-sv tier=user quota=12M {
+    service hello elf=hello.elf tier=user quota=4M autostart=false
+    ...
+}
+```
+
+Include `cairn-hello` in `scripts/run-shell.sh`'s `cargo build` invocation and copy `target/$TARGET/debug/hello` into `$INITRD_STAGE/hello.elf` before the `COPYFILE_DISABLE=1 tar --format=ustar` step. Then boot the interactive shell:
+
+```bash
+./scripts/run-shell.sh aarch64
+```
+
+Inside `cairn-sh`, verify your binary is in `initrd.tar` and spawn it:
+
+```
+cairn> initrd
+cairn> spawn hello.elf --tier user --quota 4M --as hello
+cairn> ps
+```
+
+---
+
+## 3. Tutorial 2: Pure-Cairn C / Zig Programs (`cairn-sys` & `include/cairn.h`)
+
+Most microkernels force C/Zig programmers onto a bloated POSIX `libc` (musl or glibc) that emulates `fork`, `sbrk`, global `errno`, file descriptor tables, and path lookups over IPC. Every `write()` pays for layers of legacy state that Cairn intentionally left behind.
+
+Cairn offers **`cairn-sys`** + **`include/cairn.h`**: a thin, zero-POSIX native C ABI compiled as a static archive (`libcairn_sys.a`). It gives C, Zig, and C++ direct access to Cairn's runtime bootstrap, demand-zero allocator, monotonic clock, console output, and `ring_enter` trap—with binaries measuring a few kilobytes.
+
+### Core `include/cairn.h` Surface
+
+| Symbol | Purpose |
+|---|---|
+| `int64_t cairn_runtime_init(uintptr_t boot_ptr)` | Initializes the VCore's `SystemRing`, `ActiveBitmap`, and demand-zero heap from `_start`'s entry argument |
+| `int64_t cairn_console_write(const void *buf, size_t len)` | Writes bytes to the domain's delegated console capability (`OP_CONSOLE_WRITE` / console ring) |
+| `void *cairn_alloc(size_t size)` | Allocates aligned memory from Cairn's `DemandZeroHeap` (backed by `OP_ANON_RANGE_ADD`) |
+| `void cairn_free(void *ptr)` | Returns an allocation to the segregated free-lists (or LIFO rewinds oversized blocks) |
+| `int64_t cairn_ring_enter(uint64_t flags, uint64_t min_complete, uint64_t deadline_ns)` | Direct single-trap doorbell / park (`CAIRN_ENTER_SUBMIT`, `WAIT`, `PARK_WAIT`, `YIELD`) |
+| `uint64_t cairn_time_ns(void)` | Monotonic nanosecond clock (subject to trust-tier coarsening for `Untrusted` domains) |
+
+### Complete C11 Example (`hello.c`)
+
+```c
+#include <stddef.h>
+#include <stdint.h>
+#include "cairn.h"
+
+static void write_str(const char *s) {
+    size_t len = 0;
+    while (s[len] != '\0') {
+        len++;
+    }
+    cairn_console_write(s, len);
+}
+
+static size_t format_u64(uint64_t val, char *out) {
+    char tmp[24];
+    size_t n = 0;
+    if (val == 0) {
+        out[0] = '0';
+        return 1;
+    }
+    while (val > 0) {
+        tmp[n++] = (char)('0' + (val % 10));
+        val /= 10;
+    }
+    for (size_t i = 0; i < n; i++) {
+        out[i] = tmp[n - 1 - i];
+    }
+    return n;
+}
+
+__attribute__((section(".text._start"), noreturn))
+void _start(uintptr_t boot_ptr) {
+    if (cairn_runtime_init(boot_ptr) < 0) {
+        for (;;) {
+            cairn_ring_enter(CAIRN_ENTER_WAIT, 1, 0);
+        }
+    }
+
+    uint64_t t0 = cairn_time_ns();
+
+    // Allocate a dynamic buffer directly from Cairn's demand-zero heap.
+    char *msg = (char *)cairn_alloc(128);
+    if (msg != NULL) {
+        const char prefix[] = "hello from pure-Cairn C11! uptime_ns=";
+        size_t pos = sizeof(prefix) - 1;
+        for (size_t i = 0; i < pos; i++) {
+            msg[i] = prefix[i];
+        }
+        pos += format_u64(t0, msg + pos);
+        msg[pos++] = '\n';
+
+        cairn_console_write(msg, pos);
+        cairn_free(msg);
+    } else {
+        write_str("cairn_alloc returned NULL (quota exhausted)\n");
+    }
+
+    // Park VCore cleanly with zero CPU spin.
+    for (;;) {
+        cairn_ring_enter(CAIRN_ENTER_WAIT, 1, 0);
+    }
+}
+```
+
+### Building & Linking (Clang or Zig)
+
+First compile `cairn-sys` as a static library for your target:
+
+```bash
+cargo build -p cairn-sys --target aarch64-unknown-none --release
+```
+
+Then compile and link `hello.c` using the workspace's strict-W^X linker script:
+
+```bash
+# With clang + lld
+clang --target=aarch64-none-elf -std=c11 -O2 -ffreestanding -nostdlib \
+  -Iinclude \
+  -Wl,-T,userspace/linker-aarch64.ld -Wl,-z,max-page-size=0x1000 \
+  hello.c target/aarch64-unknown-none/release/libcairn_sys.a \
+  -o hello-c.elf
+
+# Or with Zig's bundled cross-compiler (no separate toolchain install needed)
+zig cc -target aarch64-freestanding -std=c11 -O2 -ffreestanding -nostdlib \
+  -Iinclude \
+  -Wl,-T,userspace/linker-aarch64.ld -Wl,-z,max-page-size=0x1000 \
+  hello.c target/aarch64-unknown-none/release/libcairn_sys.a \
+  -o hello-c.elf
+```
+
+In Zig itself, import `include/cairn.h` directly with `@cImport(@cInclude("cairn.h"))`, export `_start` into `.text._start`, and link `libcairn_sys.a` with the same `-T userspace/linker-<arch>.ld` script.
+
+---
+
+## 4. Tutorial 3: Zero-Copy SPSC IPC & Capabilities (`Cap`, `SlabLease`, `ZeroCopySender`)
+
+Cairn moves bulk data between domains without copying a single byte through the kernel. Ownership of a `BufferSlab` slot flows in a closed loop:
+
+```
+  PRODUCER                                              CONSUMER
+  --------                                              --------
+  1. SlabPool::try_acquire() -> SlabLease
+  2. lease.write_bytes(0, payload)
+  3. sender.send_lease(op, ud, lease, len, args)
+     - consumes lease (into_inflight_slot)
+     - pushes 64B Sqe + Dekker SeqCst fence
+     - notify_if_needed() -> OP_DOORBELL_RING   =====>  4. ActiveBitmap::drain_range() (swap(0))
+                                                        5. receiver.recv_next()
+                                                           - copies Sqe by value (anti-TOCTOU)
+                                                           - validates (slab_slot, slab_gen, bounds)
+                                                           - marks InflightSlotSet (rejects ERR_DUP_SLOT)
+                                                        6. processes or mutates payload in-place
+                                                        7. receiver.complete(&sqe, result)
+  8. sender.poll_completion()                   <=====     - pushes Cqe::slab(...) + releases bit
+     - auto-reclaims slot_idx into SlabPool                - rings producer doorbell if armed
+```
+
+### Compile-Time Capability Attenuation (`Cap<K, const RIGHTS: u32>`)
+
+`cairn_std::Cap<K, RIGHTS>` is a 4-byte (`#[repr(transparent)]`) zero-cost wrapper around `CapId` that tracks both the capability's object kind (`Domain`, `MemoryQuota`, `BufferSlab`, `RingEndpoint`, `Doorbell`, `IommuDomain`, `PciDevice`, `CapEndpoint`) and its rights bitmask in the Rust type system:
+
+```rust
+use cairn_std::{BufferSlab, Cap, CapId, SystemRing, cap_rights};
+
+const RW_GRANT: u32 = cap_rights::READ | cap_rights::WRITE | cap_rights::GRANT;
+const RO_ONLY: u32 = cap_rights::READ;
+
+fn delegate_readonly_slab(
+    sys: &mut SystemRing,
+    slab: Cap<BufferSlab, RW_GRANT>,
+    dst_slot: CapId,
+) -> Result<Cap<BufferSlab, RO_ONLY>, i64> {
+    // 1. Static local view attenuation (zero syscall; fails to compile if widening):
+    let _ro_view: Cap<BufferSlab, RO_ONLY> = slab.attenuate::<RO_ONLY>();
+
+    // 2. Kernel CDT derivation via OP_CAP_MINT:
+    //    Compile-time checked that `slab` has `cap_rights::GRANT` AND `RO_ONLY ⊆ RW_GRANT`.
+    let child_ro: Cap<BufferSlab, RO_ONLY> = slab.mint_via::<RO_ONLY>(sys, dst_slot, 100)?;
+
+    // 3. Linear close: consumes `slab` by value so use-after-close is a compile error.
+    slab.close(sys, 101)?;
+    Ok(child_ro)
+}
+```
+
+Attempting `ro_view.attenuate::<RW_GRANT>()` or calling `mint_via` without `cap_rights::GRANT` fails at **compile time** via `const { assert!(...) }`.
+
+### Producer Side: `SlabPool`, `SlabLease`, and `ZeroCopySender`
+
+```rust
+use cairn_std::cairn_rt::RingProducer;
+use cairn_std::{CapId, SlabPool, SlabView, SystemRing, ZeroCopySender};
+
+const OP_ECHO: u16 = 0x0001;
+
+fn send_request(
+    sys: &mut SystemRing,
+    peer_ring: &mut RingProducer,
+    slab_view: SlabView,
+    peer_doorbell: CapId,
+) -> Result<i64, i64> {
+    let pool = SlabPool::new(slab_view);
+    let mut sender = ZeroCopySender::new(peer_ring, &pool, Some(peer_doorbell));
+
+    // Acquire exclusive affine ownership of one free slot.
+    // If we return early or drop `lease`, it automatically returns to `pool`.
+    let mut lease = sender.try_acquire().ok_or(cairn_std::errno::ERR_AGAIN)?;
+    let msg = b"zero-copy hello";
+    lease.write_bytes(0, msg);
+
+    // Transfer ownership of the slot across the SPSC ring.
+    // On RingFull, `Err((RingFull, lease))` hands our lease back intact!
+    let needs_wakeup = match sender.send_lease(OP_ECHO, 42, lease, msg.len() as u32, [0; 4]) {
+        Ok(wake) => wake,
+        Err((_full, returned_lease)) => {
+            drop(returned_lease); // returns slot cleanly to `pool`
+            return Err(cairn_std::errno::ERR_AGAIN);
+        }
+    };
+
+    // Dekker wakeup: only traps into OP_DOORBELL_RING if consumer armed SQ_NOTIFY_ON_EMPTY.
+    sender.notify_if_needed(sys, needs_wakeup, 99)?;
+
+    // Wait for completion; poll_completion() automatically reclaims `slot_idx` into `pool`.
+    loop {
+        if let Some(cqe) = sender.poll_completion() {
+            return Ok(cqe.result);
+        }
+        let _ = sys.wait(1, 0);
+    }
+}
+```
+
+### Consumer Side: `ZeroCopyReceiver`, `InflightSlotSet`, and Dekker Parking
+
+```rust
+use cairn_std::cairn_rt::{ACTIVE_BITMAP_WORDS, ActiveBitmap, RingConsumer};
+use cairn_std::{CapId, SlabView, SystemRing, ZeroCopyReceiver};
+
+fn serve_loop(
+    sys: &mut SystemRing,
+    active_bitmap: &ActiveBitmap,
+    watch_words: usize,
+    peer_ring: &mut RingConsumer,
+    slab_view: SlabView,
+    producer_doorbell: CapId,
+) -> ! {
+    let mut receiver = ZeroCopyReceiver::new(peer_ring, slab_view);
+    let words = watch_words.min(ACTIVE_BITMAP_WORDS);
+
+    loop {
+        // Claim coalesced ring wakeups in userspace with zero traps (swap(0) + trailing_zeros).
+        let _ = sys.drain_cq(|_| {});
+        let _ = active_bitmap.drain_range(words, |_ring_idx| {});
+        receiver.ring_mut().clear_notify_on_empty();
+
+        let mut handled_any = false;
+        while let Some(item) = receiver.recv_next() {
+            handled_any = true;
+            match item {
+                Ok((sqe, _payload)) => {
+                    // Mutate payload in-place inside the shared BufferSlab (zero copies!).
+                    if let Some(buf) = receiver.inflight_slice_mut(&sqe) {
+                        for b in buf.iter_mut() {
+                            b.make_ascii_uppercase();
+                        }
+                    }
+                    // Publishes Cqe::slab(...) and clears `sqe.slot_idx` from InflightSlotSet.
+                    let _ = receiver.complete(&sqe, sqe.len as i64);
+                }
+                Err((bad_sqe, err)) => {
+                    // Rejects duplicate in-flight slots (ERR_DUP_SLOT) or OOB/bad-gen (ERR_INVAL)
+                    // without disturbing any legitimate in-flight slot!
+                    let _ = receiver.reject(&bad_sqe, err);
+                }
+            }
+        }
+
+        if handled_any {
+            let _ = sys.doorbell_ring(producer_doorbell, 1);
+            continue;
+        }
+
+        // Dekker idle park: set SQ_NOTIFY_ON_EMPTY -> SeqCst fence -> re-check sq_tail.
+        if receiver.ring_mut().arm_notify_and_check_empty() && !active_bitmap.any_pending(words) {
+            let _ = sys.wait(1, 0);
+        }
+    }
+}
+```
+
+### Two-Phase Capability Transfer (`CAP_SEND` / `CAP_RECV` Escrow)
+
+Capabilities are never placed raw in shared memory. Instead, Cairn uses two-phase kernel escrow bound to a `CapEndpoint` (see `userspace/ping/src/main.rs` and `userspace/pong/src/main.rs` for the full live example):
+
+1. **Sender escrows the capability** via the System SQ, optionally attenuating its rights:
+   ```rust
+   let grant_id: u32 = sys.cap_send(
+       CapId(boot.cap_endpoint_cap),
+       CapId(boot.peer_doorbell_cap),
+       cap_rights::SIGNAL, // attenuated subset of rights
+       0x2001,
+   )?;
+   ```
+   The pending escrow is billed to the sender's `MemoryQuota` (preventing escrow-flood DoS).
+2. **Sender attaches `grant_id`** inside `sqe.cap_or_grant` (e.g., via `ZeroCopySender::send_lease_at`).
+3. **Receiver claims the capability into its own chosen CSpace slot**:
+   ```rust
+   if sqe.cap_or_grant != 0 {
+       let dst_slot = CapId(64);
+       sys.cap_recv(CapId(boot.cap_endpoint_cap), sqe.cap_or_grant, dst_slot, 0x3001)?;
+   }
+   ```
+   If the sender cancels (`OP_CAP_CANCEL_GRANT`) or exits before pickup, the kernel cleanly reclaims the escrow slot and refunds the sender's quota.
+
+### Built on This Pattern: `cairn-svc` & `cairn-net`
+
+Cairn's own system services follow this exact zero-copy ring + slab template:
+
+- **Out-of-process storage (`userspace/blk-svc` + `cairn-svc`)**: `userspace/blk-svc` owns the PCIe VirtIO-Blk BAR, IRQ, and hardware `IommuDomain` capability. Client domains (like `init` or storage engines) never touch hardware; they use `cairn_svc::BlkServiceClient` over a peer SPSC ring and shared `BufferSlab` to issue zero-copy sector reads/writes and flushes.
+- **Userspace networking (`cairn-net`)**: `VirtioNetDriver` drives VirtIO-Net RX/TX virtqueues inside an IOMMU-isolated `System` domain, feeding Ethernet frames directly into `NetStack` (ARP, IPv4, ICMP, UDP/TCP) with zero kernel networking code.
+
+---
+
+## 5. Tutorial 4: Pathless Storage (`cairn-store`) & `ext4` Interop
+
+Cairn replaces ambient hierarchical filesystems with **`cairn-store`**, a `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, Copy-on-Write object store over any `cairn_fs::BlockDevice` (such as `cairn_svc::BlkServiceClient` or a raw VirtIO-Blk driver):
+
+- **Pathless, tag-indexed objects**: Objects carry `key:val` tags (`name:httpd.conf`, `tag:config`, `app:httpd`) instead of fragile directory paths.
+- **Dual atomic superblock ring (`txg % 2`)**: Every commit writes fresh 4 KiB CoW extents + catalog, flushes, and flips the alternate superblock—crashing mid-write always recovers cleanly to the prior transaction.
+- **End-to-end Castagnoli CRC32C**: Superblocks, catalogs, snapshot tables, and every data extent are checksummed on every read.
+- **O(1) CoW snapshots & rollback**: Snapshots pin existing catalog and extent blocks without copying a single byte of data.
+
+### Everyday Rust Workflow (`cairn-store`)
+
+```rust
+use cairn_fs::BlockDevice;
+use cairn_store::CairnStore;
+
+fn manage_config<B: BlockDevice>(blk: B) -> Result<(), i64> {
+    // Mount existing volume (with automatic dual-superblock crash recovery) or format fresh.
+    let mut store = CairnStore::open_or_format(blk)?;
+
+    // 1. Create or atomically update a named object with searchable tags.
+    let cfg_id = store.put_named(
+        "httpd.conf",
+        &[("tag", "config"), ("app", "httpd"), ("env", "staging")],
+        b"listen=0.0.0.0:8080\nworkers=2\n",
+    )?;
+
+    // 2. Query objects by arbitrary tag intersections (no directory traversal).
+    let configs = store.query(&[("tag", "config"), ("app", "httpd")]);
+    assert_eq!(configs.len(), 1);
+
+    // 3. Take an O(1) CoW snapshot before making risky edits.
+    let _txg = store.snapshot("pre-upgrade")?;
+
+    // 4. High-level read -> transactional update -> append -> tag edit via ObjectHandle.
+    {
+        let mut h = store.handle(cfg_id);
+        let before = h.read_to_string()?;
+        assert!(before.contains("workers=2"));
+
+        // Transactional RMW: if the closure returns Err, disk state is completely untouched.
+        h.update(|bytes| {
+            let text = core::str::from_utf8(bytes).map_err(|_| cairn_abi::errno::ERR_INVAL)?;
+            let updated = text.replace("workers=2", "workers=4");
+            bytes.clear();
+            bytes.extend_from_slice(updated.as_bytes());
+            Ok(())
+        })?;
+
+        h.append(b"tls=strict\n")?;
+        h.remove_tag("env", "staging")?;
+        h.add_tag("env", "prod")?;
+    }
+
+    // 5. Seal sensitive artifacts immutable (further writes/tags/deletes return ERR_PERM).
+    let key_id = store.put_named("tls.key", &[("tag", "secret")], b"ed25519-key-material")?;
+    store.seal(key_id)?;
+
+    // 6. Something broke in prod? Roll back the entire volume in O(1).
+    store.rollback("pre-upgrade")?;
+    Ok(())
+}
+```
+
+### Everyday Interactive `cairn-sh` Workflow
+
+`cairn-sh` brings fish-like syntax highlighting, inline autosuggestions (`→` / `Ctrl+F`), and `Tab` completion over objects, tags, and snapshots. Use `use` to focus on a tag scope (shown directly in your prompt and auto-applied to `ls` and `put`):
+
+```
+cairn> use #config app=httpd
+scope: #config app=httpd
+
+cairn [#config app=httpd]> put httpd.conf "listen=0.0.0.0:8080" #draft
+saved httpd.conf (id=#1, 19 bytes, #config app=httpd #draft)
+
+cairn [#config app=httpd]> append httpd.conf "\nworkers=4"
+appended 10 bytes to httpd.conf
+
+cairn [#config app=httpd]> tag httpd.conf +env=prod -#draft
+tagged httpd.conf: name=httpd.conf #config app=httpd env=prod
+
+cairn [#config app=httpd]> ls
+NAME                     SIZE   GEN  FLAGS   TAGS
+httpd.conf               29 B     3  -       #config app=httpd env=prod
+
+cairn [#config app=httpd]> cat httpd.conf
+listen=0.0.0.0:8080
+workers=4
+
+cairn [#config app=httpd]> snap pre-upgrade
+snapshot pre-upgrade created (txg=6)
+
+cairn [#config app=httpd]> put httpd.conf "broken-config"
+saved httpd.conf (id=#1, 13 bytes, #config app=httpd)
+
+cairn [#config app=httpd]> rollback pre-upgrade
+rolled back store to snapshot pre-upgrade
+
+cairn [#config app=httpd]> use clear
+scope cleared
+
+cairn> ls #config
+```
+
+### `/ext4` Interop & Opt-In `cairn-posix`
+
+Need to exchange files with Linux host tooling or inspect disk images? `cairn-sh` mounts a persistent RW `ext4` disk (powered by `cairn-ext4`) at `/ext4` alongside the read-only Limine boot FAT volume at `/boot`:
+
+```
+cairn> ls /ext4
+cairn> mkdir /ext4/export
+cairn> write /ext4/export/notes.txt "exported from Cairn"
+cairn> cat /ext4/export/notes.txt
+cairn> hexdump /ext4/export/notes.txt 64
+cairn> rm /ext4/export/notes.txt
+cairn> blk info
+cairn> blk read 0
+```
+
+When porting legacy C/Rust libraries that expect POSIX `open`/`read`/`write`/`openat`/`pipe`/`poll`/`mmap_anon`/`clock_gettime`, wrap your delegated mount and clock in **`cairn_posix::PosixEnv`**. Every path is normalized through `confine_path()` so `openat(dirfd, "../../etc/passwd", ...)` is strictly rejected with `EACCES`—zero Ring-0 POSIX state required.
+
+---
+
+## 6. Tutorial 5: Supervision Trees (`boot.tree`) & Live Observability
+
+In Cairn, there is no `systemd` monolith or global process table. The root supervisor (`init`) parses **`userspace/boot.tree`** from `initrd.tar` and constructs a nested **Capability Derivation Tree (CDT)** of supervisors and services. Every nested block narrows `TrustTier` monotonically and carves out a bounded `MemoryQuota`.
+
+### Writing `userspace/boot.tree`
+
+Here is the real `boot.tree` schema supported by `cairn_sh::boottree::parse_boot_tree`:
+
+```
+# Nested blocks define strict MemoryQuota, TrustTier, and CDT revocation boundaries.
+
+supervisor init tier=system {
+    # PCI hardware matching: vendor:device (1af4:1042 = VirtIO-Blk, 1af4:1041 = VirtIO-Net)
+    service blk0 elf=blk-svc.elf tier=system quota=4M match=pci:1af4:1042 restart=on-fault
+    service net0 elf=virtio-net.elf tier=system quota=4M match=pci:1af4:1041 optional=true
+
+    supervisor demo-sv tier=user quota=12M {
+        service fault-probe elf=fault-probe.elf tier=user quota=4M autostart=false
+        service ping        elf=ping.elf        tier=user quota=4M autostart=false
+        service pong        elf=pong.elf        tier=user quota=4M autostart=false
+    }
+
+    supervisor sandbox-sv tier=untrusted quota=8M {
+        service parser elf=untrusted-parser.elf tier=untrusted quota=4M restart=never autostart=false
+    }
+}
+```
+
+#### Supported `boot.tree` Attributes
+
+| Attribute | Values | Meaning |
+|---|---|---|
+| `elf` | `<filename.elf>` | ELF64 binary inside `initrd.tar` (required for `service`) |
+| `tier` | `kernel`, `system`, `user`, `untrusted` | Immutable minimum `TrustTier` (children can only narrow, never elevate) |
+| `quota` | e.g. `512K`, `4M`, `12M` | `MemoryQuota` cap carved from parent via `OP_QUOTA_SPLIT` |
+| `match` | `pci:<vendor>:<device>` | Binds matching PCIe ECAM device `(PciDevice, MmioBar, Irq, IommuDomain)` caps |
+| `restart` | `never` (default), `on-fault`, `always` | Supervisor restart policy when a domain faults or exits |
+| `optional` | `true`, `false` (default) | Do not fail boot if hardware `match=` is absent on this machine |
+| `autostart` | `true` (default), `false` | Launch automatically at boot vs. on-demand via `spawn` |
+| `needs` / `caps` | comma-separated lists | Declarative service dependencies and capability grants |
+
+Revoking a supervisor's capability (`revoke demo-sv`) cascades through the kernel's CDT (preemptible 64-node quanta + QSBR reclamation) and cleanly tears down every child domain, memory frame, and DMA mapping under that subtree.
+
+### Live Observability & Debugging in `cairn-sh`
+
+All inspection commands operate strictly on domains reachable from your shell's CSpace—address targets by local alias (`blk0`, `ping`) or explicit slot (`@0`, `@12`):
+
+- **`sv` / `sv manifest`** — Renders the declarative `boot.tree` overlaid with live domain states, quotas, and any ad-hoc `spawn`ed domains (`sv manifest` prints the raw numbered `boot.tree`):
+  ```
+  cairn> sv
+  Cairn Supervision Tree (boot.tree + live CSpace)
+  ├── init [supervisor] tier=system (RUNNING @0)
+  │   ├── blk0 [service] elf=virtio-blk.elf tier=system quota=4M match=pci:1af4:1042
+  │   ├── net0 [service] elf=virtio-net.elf tier=system quota=4M optional
+  │   └── demo-sv [supervisor] tier=user quota=12M
+  │       ├── fault-probe [service] autostart=false
+  │       ├── ping [service] autostart=false
+  │       └── pong [service] autostart=false
+  ```
+
+- **`ps` and `top`** — Reads kernel-updated read-only per-domain `DomainTelemetry` pages (`OP_TELEMETRY_MAP`). `ps` prints a one-shot table (`ALIAS`, `CAP`, `DOM`, `TIER`, `STATE`, `RING_ENTERS`, `SQES`, `FAULTS(I/P)`, `QUOTA`, `[TAP]`); `top` refreshes every 500ms alongside CPU count, RAM frames, SQPOLL serviced count, and active IOMMU backend (`q` to exit).
+
+- **`caps [alias|@cap]`** — Runs `OP_CAP_INSPECT` to display every active or revoking capability slot in a target domain's CSpace, decoding its 12-bit rights mask (`R W X M G V S T D I P Q` = Read, Write, Exec, Map, Grant, Revoke, Signal, Wait, DMA, Inspect, Tap, SQPoll):
+  ```
+  cairn> caps @0
+  SLOT   KIND          RIGHTS           CDT  OBJ_ID STATUS
+  @0     Domain        RWXMGVSTDIPQ       1       1 ACTIVE
+  @2     MemoryQuota   RW--GV------       3       1 ACTIVE
+  ```
+
+- **`trace [alias|@cap]`** — Reads the domain's lock-free overwriting `FlightRecorderPage` (`OP_FLIGHT_RECORDER_MAP`), showing microsecond-timestamped kernel events (`RING_ENTER`, `SQE_EXEC`, `FAULT_INLINE`, `FAULT_PAGER`, `DEADLOCK`, `RING_TAP`, `IOMMU_OP`, `CAP_REVOKE`) without ever stalling the traced domain.
+
+- **`tap [group]`** — Exercises live **`OP_RING_TAP`** interposition (`OP_RING_TAP_ATTACH` / `OP_RING_TAP_DETACH`) on an IPC group. The kernel routes producer/consumer ring PTEs through an intermediate tap ring with read-only `BufferSlab` access, captures live upstream/downstream SQ/CQ head/tail counters and a slab payload hex preview, and detaches transparently.
+  - **Strict 1:1 mode (default)**: Tap observes, delays, or fails-closed while preserving monotonic `u32` counters; detach restores direct PTEs with peers' private shadow indices provably coherent.
+  - **Resync mode (`sqe_flags::TAP_RESYNC_MODE`)**: For transforming/splitting proxies, detach flags `RESYNC_COUNTERS` in control pages so `cairn-rt` peers re-seed their cached indices automatically.
+
+- **Hardware & lifecycle checks**: Use `lspci` (PCIe ECAM devices + VirtIO caps), `iommu` (ARM SMMUv3 / Intel VT-d / RISC-V IOMMU status), `spawn <elf> --tier user --quota 4M --as <name>`, `revoke <alias|@cap>`, and `test` (on-demand integration suite).
+
+---
+
+## 7. Essential Userland Software Roadmap
+
+With the microkernel, `cairn-std`, `cairn-sys`, `cairn-store`, `cairn-net`, `cairn-svc`, `cairn-posix`, and `cairn-sh` in place, here are the highest-leverage userland components Cairn needs next—designed natively for capabilities and zero-copy rings rather than blind POSIX ports:
+
+1. **Modal Text Editor & Pager (`cairn-ed` / `cairn-less`)**
+   - Pure-Rust ANSI/VT100 terminal editor built on `cairn-std` + `DemandZeroHeap`.
+   - Edits `cairn-store` objects directly (auto-creating a safety CoW snapshot before write and committing via transactional `ObjectHandle::update()`) as well as `/ext4` files.
+
+2. **Service Directory & Capability Broker (`svc-broker`)**
+   - A small `System`-tier supervisor child that wires `needs=` and `caps=` edges declared in `boot.tree` using `OP_CAP_SEND` / `OP_CAP_RECV` escrow.
+   - Replaces ambient Unix domain socket paths (`/var/run/*.sock`) with audited, attenuated per-client `RingEndpoint` + `BufferSlab` wiring.
+
+3. **Package & Object Bundle Manager (`cairn-pkg`)**
+   - Content-addressed ELF64 + manifest bundles stored as `seal()`ed `cairn-store` objects tagged `#pkg name=<pkg> ver=<semver>`.
+   - Upgrades atomically via a single `cairn-store` transaction + pre-upgrade `snapshot()`, giving every package install O(1) instant rollback on failed health checks.
+
+4. **TLS / Crypto Stack & Capability-Sandboxed `sshd`**
+   - Pure-Rust TLS 1.3 + Ed25519/X25519 over `cairn-net::NetStack`.
+   - Each authenticated SSH session spawns a fresh `TrustTier::User` domain carrying *only* the session's console ring and explicitly delegated `cairn-store` tag scopes—eliminating `setuid` root privilege escalation entirely.
+
+5. **Async HTTP / DNS Client & Stub Resolver (`cairn-http`, `dns-svc`)**
+   - `dns-svc` runs in `TrustTier::Untrusted` (parsing untrusted UDP packets with zero storage authority), serving resolved records over a tiny SPSC ring.
+   - `cairn-http` drives concurrent non-blocking requests on `cairn_std::Executor` + `cairn-net::NetStack`.
+
+6. **Structured System Log Daemon (`log-svc`)**
+   - Ingests structured log records from domains over zero-copy SPSC slabs and tails kernel `FlightRecorderPage` rings asynchronously.
+   - Persists queryable, append-only log streams in `cairn-store` (`#log svc=blk0 level=warn`) with automatic ring rotation and zero disk-full panics.
+
+7. **Level-2 Linux ELF Compatibility Runner (`linux-compat`)**
+   - A 100% userspace personality domain built atop `cairn-posix` and `cairn-std::elf`, intercepting Linux syscalls via `OP_FAULT` / trap redirection to run unmodified static Linux/musl ELF binaries inside an `Untrusted` capability sandbox—keeping Ring-0 permanently free of POSIX complexity.

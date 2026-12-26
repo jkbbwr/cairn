@@ -11,10 +11,16 @@ extern crate alloc;
 pub mod env;
 pub mod errno;
 pub mod mount;
+pub mod socket;
 
 pub use env::{MAX_FDS, PIPE_BUF_SIZE, PosixEnv};
 pub use errno::*;
 pub use mount::{MemMount, PosixClock, PosixMount, VirtualClock, confine_path};
+pub use socket::{
+    AF_INET, EADDRINUSE, EAFNOSUPPORT, ECONNREFUSED, EDESTADDRREQ, EISCONN, ENOTCONN, ENOTSOCK,
+    EOPNOTSUPP, EPROTONOSUPPORT, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, LoopbackNetBackend,
+    MAX_SOCKETS, PosixNetBackend, SOCK_DGRAM, SOCK_STREAM, SockAddrIn, SocketTable,
+};
 
 #[cfg(test)]
 mod tests {
@@ -377,5 +383,96 @@ mod tests {
         assert_eq!(from_cairn_errno(cairn_abi::errno::ERR_QUOTA), ENOSPC);
         assert_eq!(from_cairn_errno(cairn_abi::errno::ERR_AGAIN), EAGAIN);
         assert_eq!(from_cairn_errno(cairn_abi::errno::ERR_NOSYS), ENOSYS);
+    }
+
+    #[test]
+    fn posix_socket_table_udp_loopback() {
+        let mut socks = SocketTable::new(LoopbackNetBackend::new());
+
+        // Validation errors.
+        assert_eq!(socks.socket(99, SOCK_DGRAM, 0), Err(EAFNOSUPPORT));
+        assert_eq!(socks.socket(AF_INET, SOCK_DGRAM, IPPROTO_TCP), Err(EPROTONOSUPPORT));
+        assert_eq!(socks.socket(AF_INET, 99, 0), Err(EINVAL));
+
+        let srv = socks.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP).unwrap();
+        let cli = socks.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+        let srv_addr = SockAddrIn::new([127, 0, 0, 1], 9000);
+        socks.bind(srv, srv_addr).unwrap();
+        // Duplicate bind on same port -> EADDRINUSE.
+        assert_eq!(socks.bind(cli, srv_addr), Err(EADDRINUSE));
+
+        // Empty inbox returns EAGAIN.
+        let mut buf = [0u8; 64];
+        assert_eq!(socks.recvfrom(srv, &mut buf), Err(EAGAIN));
+
+        // Unconnected UDP sendto auto-binds ephemeral port; server sees peer port and replies.
+        assert_eq!(socks.sendto(cli, b"ping-udp", srv_addr), Ok(8));
+        let (n, peer) = socks.recvfrom(srv, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"ping-udp");
+        assert_eq!(peer.ip, [127, 0, 0, 1]);
+        assert!(peer.port >= 49152);
+
+        assert_eq!(socks.sendto(srv, b"pong-udp", peer), Ok(8));
+        // Connected UDP recv works on cli too.
+        socks.connect(cli, srv_addr).unwrap();
+        let rn = socks.recv(cli, &mut buf).unwrap();
+        assert_eq!(&buf[..rn], b"pong-udp");
+        assert_eq!(socks.send(cli, b"connected-dgram"), Ok(15));
+        let (n2, _) = socks.recvfrom(srv, &mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"connected-dgram");
+
+        socks.close(cli).unwrap();
+        socks.close(srv).unwrap();
+        assert_eq!(socks.close(cli), Err(EBADF));
+    }
+
+    #[test]
+    fn posix_socket_table_tcp_loopback() {
+        let mut socks = SocketTable::new(LoopbackNetBackend::new());
+        socks.backend_mut().listen_tcp(8080, false);
+        socks.backend_mut().listen_tcp(7000, true);
+
+        // Refused connection on non-listening port.
+        let s_refused = socks.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP).unwrap();
+        assert_eq!(
+            socks.connect(s_refused, SockAddrIn::new([127, 0, 0, 1], 9999)),
+            Err(ECONNREFUSED)
+        );
+        // Unconnected send/recv returns ENOTCONN.
+        let mut buf = [0u8; 64];
+        assert_eq!(socks.send(s_refused, b"x"), Err(ENOTCONN));
+        assert_eq!(socks.recv(s_refused, &mut buf), Err(ENOTCONN));
+        socks.close(s_refused).unwrap();
+
+        // Echo TCP connection.
+        let s_echo = socks.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+        let echo_addr = SockAddrIn::new([127, 0, 0, 1], 7000);
+        socks.connect(s_echo, echo_addr).unwrap();
+        assert_eq!(socks.connect(s_echo, echo_addr), Err(EISCONN));
+        assert_eq!(socks.send(s_echo, b"hello tcp"), Ok(9));
+        let (n, peer) = socks.recvfrom(s_echo, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"hello tcp");
+        assert_eq!(peer, echo_addr);
+        socks.close(s_echo).unwrap();
+
+        // Full bidirectional TCP connection with clean server EOF.
+        let s_bi = socks.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP).unwrap();
+        socks
+            .connect(s_bi, SockAddrIn::new([127, 0, 0, 1], 8080))
+            .unwrap();
+        let handle = socks.backend().last_tcp_handle(8080).unwrap();
+        assert_eq!(socks.send(s_bi, b"GET / HTTP/1.0\r\n\r\n"), Ok(18));
+
+        let mut sbuf = [0u8; 32];
+        let sn = socks.backend_mut().server_recv(handle, &mut sbuf).unwrap();
+        assert_eq!(&sbuf[..sn], b"GET / HTTP/1.0\r\n\r\n");
+
+        socks.backend_mut().server_send(handle, b"200 OK").unwrap();
+        socks.backend_mut().server_close(handle).unwrap();
+
+        let cn = socks.recv(s_bi, &mut buf).unwrap();
+        assert_eq!(&buf[..cn], b"200 OK");
+        assert_eq!(socks.recv(s_bi, &mut buf), Ok(0)); // Clean EOF.
+        socks.close(s_bi).unwrap();
     }
 }

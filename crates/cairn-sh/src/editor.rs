@@ -51,6 +51,10 @@ const BUILTIN_SUGGESTIONS: &[&str] = &[
     "write /ext4/",
     "initrd",
     "revoke ",
+    "net",
+    "ping 10.0.2.2",
+    "http 10.0.2.2:80 /",
+    "describe blk0",
     "test",
     "uptime",
     "echo ",
@@ -766,7 +770,7 @@ impl LineEditor {
                         }
                     }
                 }
-                "caps" | "trace" | "revoke" => {
+                "caps" | "trace" | "revoke" | "describe" => {
                     for a in &ctx.aliases {
                         if !pool.contains(a) {
                             pool.push(a.clone());
@@ -1334,5 +1338,20 @@ mod tests {
         // Built-in autosuggestion templates for storage verbs.
         assert_eq!(ed.suggest("roll").as_deref(), Some("back "));
         assert_eq!(ed.suggest("ls /e").as_deref(), Some("xt4"));
+
+        // Tab completion for `describe <tab>` completes domain aliases.
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"describe bl\t", &ctx);
+        assert_eq!(ed.buffer(), "describe blk0 ");
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"describe in\t", &ctx);
+        assert_eq!(ed.buffer(), "describe init ");
+
+        // Built-in autosuggestion templates for networking & describe commands.
+        assert_eq!(ed.suggest("ne").as_deref(), Some("t"));
+        assert_eq!(ed.suggest("pi").as_deref(), Some("ng 10.0.2.2"));
+        assert_eq!(ed.suggest("ht").as_deref(), Some("tp 10.0.2.2:80 /"));
+        assert_eq!(ed.suggest("des").as_deref(), Some("cribe blk0"));
     }
 }

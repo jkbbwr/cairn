@@ -6,6 +6,8 @@
 //! zero external dependencies so bare-metal userspace domains (`init`, `ping`, `pong`,
 //! `virtio-blk`, etc.) can link and use it directly:
 //!
+//! - [`app`]: High-level pure-Cairn [`Runtime`], [`ConsoleOut`], [`Clock`], [`App`],
+//!   and [`cairn_println!`] / [`cairn_print!`] macros replacing `std` boilerplate.
 //! - [`cap`]: Zero-cost phantom-typed capabilities (`Cap<K, const RIGHTS: u32>`) with
 //!   compile-time rights attenuation and linear `close(self)`.
 //! - [`slab`]: Single-VCore affine [`SlabPool`] and [`SlabLease`] for linear zero-copy
@@ -24,6 +26,7 @@
 extern crate std;
 
 pub mod alloc_heap;
+pub mod app;
 pub mod cap;
 pub mod channel;
 pub mod elf;
@@ -41,6 +44,7 @@ pub use cairn_abi::{
 pub use cairn_rt::{InflightSlotSet, SlabView, SystemRing, UserBootstrap, ring_enter};
 
 pub use alloc_heap::DemandZeroHeap;
+pub use app::{App, Clock, ConsoleOut, Runtime, write_fmt_console};
 pub use cap::{
     BufferSlab, Cap, CapEndpoint, Domain, Doorbell, IommuDomain, MemoryQuota, PciDevice,
     RingEndpoint,

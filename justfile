@@ -1,0 +1,96 @@
+# Cairn OS developer workflow recipes (`just --list` for all commands).
+
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+# Show all available Cairn recipes
+default:
+    @just --list
+
+# Run all host unit tests and doc-tests across workspace crates
+test:
+    cargo test
+
+# Run full QEMU CI suite (arch: all | aarch64 | x86_64 | riscv64)
+test-qemu arch="all":
+    ./scripts/test-qemu.sh {{arch}}
+
+# Launch interactive fish-like cairn-sh in QEMU (arch: aarch64 | x86_64 | riscv64)
+shell arch="aarch64":
+    ./scripts/run-shell.sh {{arch}}
+
+# Build kernel + all userspace ELFs for a single architecture
+build arch="aarch64":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{arch}}" in
+      aarch64)
+        cargo build -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc --target aarch64-unknown-none
+        ;;
+      x86_64)
+        RUSTFLAGS="-C relocation-model=static -C code-model=kernel" cargo build -p cairn-kernel --target x86_64-unknown-none
+        RUSTFLAGS="-C relocation-model=static" cargo build -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc --target x86_64-unknown-none
+        ;;
+      riscv64)
+        cargo build -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc --target riscv64gc-unknown-none-elf
+        ;;
+      *)
+        echo "Unsupported arch: {{arch}} (expected aarch64 | x86_64 | riscv64)" >&2
+        exit 1
+        ;;
+    esac
+
+# Build kernel + all userspace ELFs for all 3 architectures
+build-all: (build "aarch64") (build "x86_64") (build "riscv64")
+
+# Strict -D warnings check across host tests and all 3 bare-metal targets
+check-all:
+    RUSTFLAGS="-D warnings" cargo test --no-run
+    RUSTFLAGS="-D warnings" cargo check -p cairn-kernel -p cairn-init -p cairn-blk-svc --target aarch64-unknown-none
+    RUSTFLAGS="-D warnings -C relocation-model=static -C code-model=kernel" cargo check -p cairn-kernel --target x86_64-unknown-none
+    RUSTFLAGS="-D warnings -C relocation-model=static" cargo check -p cairn-init -p cairn-blk-svc --target x86_64-unknown-none
+    RUSTFLAGS="-D warnings" cargo check -p cairn-kernel -p cairn-init -p cairn-blk-svc --target riscv64gc-unknown-none-elf
+
+# Run clippy across all host-testable workspace crates
+clippy:
+    cargo clippy --all-targets -- -D warnings
+
+# Verify include/cairn.h parses cleanly under strict C11 and C++11
+check-c-header:
+    cc -std=c11 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -x c - <<< '#include "include/cairn.h"'
+    c++ -std=c++11 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -x c++ - <<< '#include "include/cairn.h"'
+
+# Print the single workspace version (from Cargo.toml)
+version:
+    @awk -F'"' '/^\[workspace\.package\]/{in_pkg=1} in_pkg && /^version =/{print $2; exit}' Cargo.toml
+
+# Bump the single workspace version in Cargo.toml (usage: just bump-version 0.2.0)
+bump-version new_version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ ! "{{new_version}}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+      echo "Invalid SemVer: {{new_version}}" >&2
+      exit 1
+    fi
+    python3 -c '
+    import re, pathlib
+    p = pathlib.Path("Cargo.toml")
+    s = p.read_text()
+    out, n = re.subn(r"(\[workspace\.package\][^\[]*?version\s*=\s*\")[^\"]+(\")", r"\g<1>{{new_version}}\g<2>", s, count=1, flags=re.S)
+    assert n == 1, "failed to locate [workspace.package] version"
+    p.write_text(out)
+    '
+    echo "Bumped Cairn workspace version to {{new_version}}"
+
+# Reset persistent shell disk images for an architecture (ext4 + cairn-store)
+reset-disks arch="aarch64":
+    rm -f build/ext4-{{arch}}.img build/store-{{arch}}.img
+    @echo "Removed persistent disks for {{arch}} (will re-format cleanly on next 'just shell {{arch}}')"
+
+# Show recent Jujutsu history
+log:
+    jj --no-pager log --limit 10
+
+# Clean build artifacts (keeps cached Limine binaries in build/limine)
+clean:
+    cargo clean
+    rm -rf build/esp-* build/initrd-* build/test-*.log build/ext4-*.img build/store-*.img

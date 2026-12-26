@@ -124,6 +124,16 @@ pub struct ShellStoreSnap {
     pub object_count: usize,
 }
 
+/// Network interface status returned by [`ShellHost::net_info`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellNetInfo {
+    pub mac: [u8; 6],
+    pub ip: [u8; 4],
+    pub mask: [u8; 4],
+    pub gateway: [u8; 4],
+    pub iommu_kind: u32,
+}
+
 /// Runtime host abstraction decoupling `cairn-sh` from userspace syscalls and QEMU I/O.
 ///
 /// `userspace/init` implements this trait over Cairn's asynchronous `ring_enter` ABI,
@@ -291,6 +301,37 @@ pub trait ShellHost {
     /// Remove a file or empty directory on the RW `ext4` interop volume (path under `/ext4/...`).
     fn ext4_rm(&mut self, path: &str) -> Result<(), i64> {
         let _ = path;
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
+    // --- Networking (`cairn-net`) & Universal Service Self-Description (`SVC_OP_DESCRIBE`) ---
+
+    /// Query VirtIO-PCI network interface status (MAC, IPv4, gateway, IOMMU backend).
+    fn net_info(&mut self) -> Result<ShellNetInfo, i64> {
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
+    /// Send an ICMP Echo Request to `dst_ip` with `seq`, returning RTT in microseconds.
+    fn net_ping(&mut self, dst_ip: [u8; 4], seq: u16) -> Result<u64, i64> {
+        let _ = (dst_ip, seq);
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
+    /// Execute an HTTP/1.0 GET request to `dst_ip:port` for `path`.
+    fn net_http_get(
+        &mut self,
+        dst_ip: [u8; 4],
+        port: u16,
+        host_hdr: &str,
+        path: &str,
+    ) -> Result<Vec<u8>, i64> {
+        let _ = (dst_ip, port, host_hdr, path);
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
+    /// Invoke universal `SVC_OP_DESCRIBE` against a named service or `@cap` handle.
+    fn describe_service(&mut self, target: &str) -> Result<String, i64> {
+        let _ = target;
         Err(cairn_abi::errno::ERR_NOSYS)
     }
 

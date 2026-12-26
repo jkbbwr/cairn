@@ -4,8 +4,8 @@
 //! - Boot the single userspace Root Supervisor (`init.elf`) at `TrustTier::System`
 //! - Execute capability-gated System SQ opcodes (`OP_NOP`, `OP_MEM_ALLOC`, `OP_MEM_MAP`,
 //!   `OP_MEM_UNMAP`, `OP_QUOTA_SPLIT`, `OP_CAP_MINT`, `OP_CAP_REVOKE`, `OP_CAP_CLOSE`,
-//!   `OP_CAP_SEND`, `OP_CAP_RECV`, `OP_DOORBELL_RING`, `OP_TIMER_ARM`, `OP_DOMAIN_CREATE`,
-//!   `OP_VCORE_START`, `OP_INSPECT`, `OP_CAP_INSPECT`, `OP_SQPOLL_ENABLE`, `OP_CONSOLE_WRITE`,
+//!   `OP_CAP_SEND`, `OP_CAP_RECV`, `OP_RING_CREATE`, `OP_DOORBELL_RING`, `OP_TIMER_ARM`,
+//!   `OP_DOMAIN_CREATE`, `OP_VCORE_START`, `OP_INSPECT`, `OP_CAP_INSPECT`, `OP_SQPOLL_ENABLE`,
 //!   `OP_CONSOLE_READ`, `OP_BOOT_MODULE_INFO`, `OP_BOOT_MODULE_MAP`, `OP_SYS_INFO`,
 //!   `OP_SYSTEM_SHUTDOWN`, pager/tap/PCI/IOMMU ops)
 //! - Preemptive + event-driven VCore scheduling over isolated `VSpace`s
@@ -67,6 +67,8 @@ const WATCH_IDX_PEER: u32 = 0;
 
 /// Console inline-write SQE flag.
 const CONSOLE_WRITE_FLAG_INLINE: u16 = 1;
+/// `OP_RING_CREATE` flag: zero `ProducerControl` and `ConsumerControl` pages on attach.
+const RING_CREATE_FLAG_RESET: u16 = 1;
 
 /// `OP_DOMAIN_CREATE` role flags.
 const SPAWN_ROLE_STANDALONE: u64 = 0;
@@ -128,6 +130,8 @@ struct IpcGroup {
     endpoint_obj_id: u64,
     producer_domain_id: Option<u32>,
     consumer_domain_id: Option<u32>,
+    producer_ring_va: u64,
+    consumer_ring_va: u64,
     db_to_consumer: usize,
     db_to_producer: usize,
     tap: Option<RingTapState>,
@@ -504,11 +508,32 @@ impl KernelRuntime {
             endpoint_obj_id: ep_id,
             producer_domain_id: None,
             consumer_domain_id: None,
+            producer_ring_va: PEER_PROD_VA,
+            consumer_ring_va: PEER_PROD_VA,
             db_to_consumer,
             db_to_producer,
             tap: None,
         });
         Ok(idx)
+    }
+
+    fn detach_domain_from_ipc_groups(&mut self, domain_id: u32) {
+        for group in &mut self.ipc_groups {
+            if group.producer_domain_id == Some(domain_id) {
+                group.producer_domain_id = None;
+                group.producer_ring_va = PEER_PROD_VA;
+                if let Some(db) = self.doorbells.get_mut(group.db_to_producer) {
+                    db.target_domain_id = 0;
+                }
+            }
+            if group.consumer_domain_id == Some(domain_id) {
+                group.consumer_domain_id = None;
+                group.consumer_ring_va = PEER_PROD_VA;
+                if let Some(db) = self.doorbells.get_mut(group.db_to_consumer) {
+                    db.target_domain_id = 0;
+                }
+            }
+        }
     }
 
     fn create_empty_domain(
@@ -755,6 +780,7 @@ impl KernelRuntime {
             let ep_id = self.ipc_groups[gidx].endpoint_obj_id;
             if is_producer {
                 self.ipc_groups[gidx].producer_domain_id = Some(id);
+                self.ipc_groups[gidx].producer_ring_va = PEER_PROD_VA;
                 let db_to_prod = self.ipc_groups[gidx].db_to_producer;
                 let db_to_cons = self.ipc_groups[gidx].db_to_consumer;
                 self.doorbells[db_to_prod].target_domain_id = id;
@@ -776,6 +802,7 @@ impl KernelRuntime {
                 )?;
             } else {
                 self.ipc_groups[gidx].consumer_domain_id = Some(id);
+                self.ipc_groups[gidx].consumer_ring_va = PEER_PROD_VA;
                 let db_to_cons = self.ipc_groups[gidx].db_to_consumer;
                 let db_to_prod = self.ipc_groups[gidx].db_to_producer;
                 self.doorbells[db_to_cons].target_domain_id = id;
@@ -795,6 +822,12 @@ impl KernelRuntime {
                     cap_rights::READ,
                     None,
                 )?;
+            }
+            if self.ipc_groups[gidx].tap.is_some() {
+                self.domains[idx]
+                    .telemetry()
+                    .tap_active
+                    .store(1, Ordering::Release);
             }
         }
 
@@ -887,6 +920,7 @@ impl KernelRuntime {
             opcode::OP_CAP_CLOSE => self.op_cap_close(domain_idx, sqe),
             opcode::OP_CAP_SEND => self.op_cap_send(domain_idx, sqe),
             opcode::OP_CAP_RECV => self.op_cap_recv(domain_idx, sqe),
+            opcode::OP_RING_CREATE => self.op_ring_create(domain_idx, sqe),
             opcode::OP_DOORBELL_RING => self.op_doorbell_ring(domain_idx, sqe),
             opcode::OP_TIMER_ARM => self.op_timer_arm(domain_idx, sqe),
             opcode::OP_DOMAIN_CREATE => self.op_domain_create(domain_idx, sqe),
@@ -1306,6 +1340,7 @@ impl KernelRuntime {
                     sqpoll::unregister_domain(did);
                     self.domains[didx].state = VCoreState::Dead;
                     self.dag.remove_domain(did);
+                    self.detach_domain_from_ipc_groups(did);
                     tore_down_domain = true;
                 }
             }
@@ -1489,6 +1524,146 @@ impl KernelRuntime {
         ) {
             Ok(_) => Cqe::simple(sqe.user_data, dst_cap.raw() as i64, 0),
             Err(e) => Cqe::simple(sqe.user_data, e, 0),
+        }
+    }
+
+    fn op_ring_create(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier > TrustTier::System {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let group_id = sqe.cap_or_grant;
+        let base_va = sqe.args[0];
+        let is_producer = match sqe.args[1] {
+            0 => false,
+            1 => true,
+            _ => return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+        };
+        let reset_ring = (sqe.flags & RING_CREATE_FLAG_RESET) != 0;
+
+        if group_id == 0 || base_va == 0 || (base_va & 0xFFF) != 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        let default_total_bytes =
+            ((2 + SLAB_SLOT_COUNT as usize) as u64).saturating_mul(PAGE_SIZE as u64);
+        if base_va.checked_add(default_total_bytes).is_none() {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let gidx = match self.get_or_create_ipc_group(group_id) {
+            Ok(i) => i,
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+
+        let peer_prod_pa = self.ipc_groups[gidx].peer_prod_pa;
+        let peer_cons_pa = self.ipc_groups[gidx].peer_cons_pa;
+        let slab_pa = self.ipc_groups[gidx].slab_pa;
+        let slab_meta = self.ipc_groups[gidx].slab_meta;
+        let slab_pages = (slab_meta.total_bytes() as usize + PAGE_SIZE - 1) / PAGE_SIZE;
+        let total_bytes = ((2 + slab_pages) as u64).saturating_mul(PAGE_SIZE as u64);
+        if base_va.checked_add(total_bytes).is_none() {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let tap = self.ipc_groups[gidx].tap;
+        if reset_ring {
+            unsafe {
+                core::ptr::write_bytes(frame::phys_to_virt(peer_prod_pa), 0, PAGE_SIZE);
+                core::ptr::write_bytes(frame::phys_to_virt(peer_cons_pa), 0, PAGE_SIZE);
+                if let Some(t) = tap {
+                    core::ptr::write_bytes(frame::phys_to_virt(t.tap_dn_prod_pa), 0, PAGE_SIZE);
+                    core::ptr::write_bytes(frame::phys_to_virt(t.tap_up_cons_pa), 0, PAGE_SIZE);
+                }
+            }
+            core::sync::atomic::fence(Ordering::Release);
+        }
+
+        let (prod_flags, cons_flags) = if is_producer {
+            (
+                MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+                MapFlags::USER | MapFlags::READ,
+            )
+        } else {
+            (
+                MapFlags::USER | MapFlags::READ,
+                MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+            )
+        };
+        let prod_pa_to_map = if !is_producer {
+            tap.map(|t| t.tap_dn_prod_pa).unwrap_or(peer_prod_pa)
+        } else {
+            peer_prod_pa
+        };
+        let cons_pa_to_map = if is_producer {
+            tap.map(|t| t.tap_up_cons_pa).unwrap_or(peer_cons_pa)
+        } else {
+            peer_cons_pa
+        };
+
+        let map_res: Result<(), i64> = (|| {
+            let vs = &mut self.domains[domain_idx].vspace;
+            vs.map_page(base_va, prod_pa_to_map, prod_flags)?;
+            vs.map_page(base_va + PAGE_SIZE as u64, cons_pa_to_map, cons_flags)?;
+            for p in 0..slab_pages {
+                let va = base_va + ((2 + p) * PAGE_SIZE) as u64;
+                let pa = PhysAddr(slab_pa.0 + (p * PAGE_SIZE) as u64);
+                vs.map_page(va, pa, MapFlags::USER | MapFlags::READ | MapFlags::WRITE)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = map_res {
+            let vs = &mut self.domains[domain_idx].vspace;
+            for p in 0..(2 + slab_pages) {
+                let _ = vs.unmap_page(base_va + (p * PAGE_SIZE) as u64);
+            }
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+
+        let db_to_cons = self.ipc_groups[gidx].db_to_consumer;
+        let db_to_prod = self.ipc_groups[gidx].db_to_producer;
+        let peer_db_idx = if is_producer { db_to_cons } else { db_to_prod };
+        let db_cap = match self.alloc_cap(
+            domain_idx,
+            CapKind::Doorbell,
+            peer_db_idx as u64,
+            cap_rights::SIGNAL | cap_rights::GRANT | cap_rights::REVOKE,
+            None,
+        ) {
+            Ok((cap, _)) => cap,
+            Err(e) => {
+                let vs = &mut self.domains[domain_idx].vspace;
+                for p in 0..(2 + slab_pages) {
+                    let _ = vs.unmap_page(base_va + (p * PAGE_SIZE) as u64);
+                }
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+        };
+
+        let caller_id = self.domains[domain_idx].id;
+        if is_producer {
+            self.ipc_groups[gidx].producer_domain_id = Some(caller_id);
+            self.ipc_groups[gidx].producer_ring_va = base_va;
+            self.doorbells[db_to_prod].target_domain_id = caller_id;
+        } else {
+            self.ipc_groups[gidx].consumer_domain_id = Some(caller_id);
+            self.ipc_groups[gidx].consumer_ring_va = base_va;
+            self.doorbells[db_to_cons].target_domain_id = caller_id;
+        }
+        if tap.is_some() {
+            self.domains[domain_idx]
+                .telemetry()
+                .tap_active
+                .store(1, Ordering::Release);
+        }
+
+        let asid = self.domains[domain_idx].vspace.asid();
+        VSpace::flush_asid(asid);
+
+        Cqe {
+            user_data: sqe.user_data,
+            result: db_cap.raw() as i64,
+            flags: 0,
+            aux32: ((slab_meta.slab_gen as u32) << 16) | (slab_meta.slab_slot as u32),
+            aux64: ((SLAB_SLOT_SIZE as u64) << 32) | (PEER_RING_LEN as u64),
         }
     }
 
@@ -2078,6 +2253,7 @@ impl KernelRuntime {
                 sqpoll::unregister_domain(target_id);
                 self.domains[tidx].state = VCoreState::Dead;
                 self.dag.remove_domain(target_id);
+                self.detach_domain_from_ipc_groups(target_id);
             }
             _ => return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
         }
@@ -2296,14 +2472,18 @@ impl KernelRuntime {
 
         let prod_dom_id = self.ipc_groups[gidx].producer_domain_id;
         let cons_dom_id = self.ipc_groups[gidx].consumer_domain_id;
+        let prod_ring_va = self.ipc_groups[gidx].producer_ring_va;
+        let cons_ring_va = self.ipc_groups[gidx].consumer_ring_va;
 
         if let Some(pid) = prod_dom_id {
             if let Some(pidx) = self.find_domain_idx(pid) {
                 let _ = self.domains[pidx].vspace.map_page(
-                    PEER_CONS_VA,
+                    prod_ring_va + PAGE_SIZE as u64,
                     tap_up_cons_pa,
                     MapFlags::USER | MapFlags::READ,
                 );
+                let asid = self.domains[pidx].vspace.asid();
+                VSpace::flush_asid(asid);
                 self.domains[pidx]
                     .telemetry()
                     .tap_active
@@ -2313,10 +2493,12 @@ impl KernelRuntime {
         if let Some(cid) = cons_dom_id {
             if let Some(cidx) = self.find_domain_idx(cid) {
                 let _ = self.domains[cidx].vspace.map_page(
-                    PEER_PROD_VA,
+                    cons_ring_va,
                     tap_dn_prod_pa,
                     MapFlags::USER | MapFlags::READ,
                 );
+                let asid = self.domains[cidx].vspace.asid();
+                VSpace::flush_asid(asid);
                 self.domains[cidx]
                     .telemetry()
                     .tap_active
@@ -2407,14 +2589,18 @@ impl KernelRuntime {
 
         let prod_dom_id = self.ipc_groups[gidx].producer_domain_id;
         let cons_dom_id = self.ipc_groups[gidx].consumer_domain_id;
+        let prod_ring_va = self.ipc_groups[gidx].producer_ring_va;
+        let cons_ring_va = self.ipc_groups[gidx].consumer_ring_va;
 
         if let Some(pid) = prod_dom_id {
             if let Some(pidx) = self.find_domain_idx(pid) {
                 let _ = self.domains[pidx].vspace.map_page(
-                    PEER_CONS_VA,
+                    prod_ring_va + PAGE_SIZE as u64,
                     peer_cons_pa,
                     MapFlags::USER | MapFlags::READ,
                 );
+                let asid = self.domains[pidx].vspace.asid();
+                VSpace::flush_asid(asid);
                 self.domains[pidx]
                     .telemetry()
                     .tap_active
@@ -2424,10 +2610,12 @@ impl KernelRuntime {
         if let Some(cid) = cons_dom_id {
             if let Some(cidx) = self.find_domain_idx(cid) {
                 let _ = self.domains[cidx].vspace.map_page(
-                    PEER_PROD_VA,
+                    cons_ring_va,
                     peer_prod_pa,
                     MapFlags::USER | MapFlags::READ,
                 );
+                let asid = self.domains[cidx].vspace.asid();
+                VSpace::flush_asid(asid);
                 self.domains[cidx]
                     .telemetry()
                     .tap_active

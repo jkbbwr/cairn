@@ -50,6 +50,10 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "initrd",
     "spawn",
     "revoke",
+    "net",
+    "ping",
+    "http",
+    "describe",
     "test",
     "shutdown",
     "exit",
@@ -225,6 +229,10 @@ pub fn exec_command_with_state<H: ShellHost>(
         "initrd" => cmd_initrd(host),
         "spawn" => cmd_spawn(host, rest),
         "revoke" => cmd_revoke(host, rest),
+        "net" => cmd_net(host),
+        "ping" => cmd_ping(host, rest),
+        "http" => cmd_http(host, rest),
+        "describe" => cmd_describe(host, rest),
         "test" => cmd_test(host),
         "shutdown" | "exit" => {
             let code = rest
@@ -288,6 +296,12 @@ fn cmd_help<H: ShellHost>(host: &mut H) {
     let _ = writeln!(out, "    {BOLD_GREEN}initrd{RESET}                       List bundled ELF binaries in initrd.tar");
     let _ = writeln!(out, "    {BOLD_GREEN}spawn{RESET} <elf> [--tier system|user|untrusted] [--quota 4M] [--as <alias>]");
     let _ = writeln!(out, "    {BOLD_GREEN}revoke{RESET} <alias|@cap>          Revoke a local capability (CDT teardown)\n");
+
+    let _ = writeln!(out, "  {BOLD_CYAN}Networking & Services{RESET}");
+    let _ = writeln!(out, "    {BOLD_GREEN}net{RESET}                          VirtIO-net MAC, IPv4, gateway & IOMMU status");
+    let _ = writeln!(out, "    {BOLD_GREEN}ping{RESET} [ip] [count]            Send ICMP Echo Requests (default: 10.0.2.2, 3)");
+    let _ = writeln!(out, "    {BOLD_GREEN}http{RESET} <ip[:port]> [path]      Perform HTTP/1.0 GET request (default: :80 /)");
+    let _ = writeln!(out, "    {BOLD_GREEN}describe{RESET} <target>            Query service self-description (SVC_OP_DESCRIBE)\n");
 
     let _ = writeln!(out, "  {BOLD_CYAN}Shell & Keys{RESET}");
     let _ = writeln!(out, "    {BOLD_GREEN}help{RESET}, {BOLD_GREEN}clear{RESET}, {BOLD_GREEN}echo{RESET}, {BOLD_GREEN}shutdown{RESET}, {BOLD_GREEN}exit{RESET}");
@@ -1546,6 +1560,172 @@ fn cmd_revoke<H: ShellHost>(host: &mut H, args: &[String]) {
     }
 }
 
+fn cmd_net<H: ShellHost>(host: &mut H) {
+    match host.net_info() {
+        Ok(info) => {
+            let mut out = String::new();
+            let _ = writeln!(out, "{BOLD_WHITE}Network Interface Status{RESET}");
+            let _ = writeln!(
+                out,
+                "  {BOLD_CYAN}MAC Address:{RESET}  {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                info.mac[0], info.mac[1], info.mac[2], info.mac[3], info.mac[4], info.mac[5]
+            );
+            let _ = writeln!(
+                out,
+                "  {BOLD_CYAN}IPv4 Address:{RESET} {}",
+                format_ipv4(info.ip)
+            );
+            let _ = writeln!(
+                out,
+                "  {BOLD_CYAN}Netmask:{RESET}      {}",
+                format_ipv4(info.mask)
+            );
+            let _ = writeln!(
+                out,
+                "  {BOLD_CYAN}Gateway:{RESET}      {}",
+                format_ipv4(info.gateway)
+            );
+            let _ = writeln!(
+                out,
+                "  {BOLD_CYAN}IOMMU:{RESET}        {BOLD_GREEN}{}{RESET} (kind={})",
+                iommu_kind_name(info.iommu_kind),
+                info.iommu_kind
+            );
+            host.write_str(&out);
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}net:{RESET} error {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_ping<H: ShellHost>(host: &mut H, args: &[String]) {
+    const DEFAULT_PING_IP: [u8; 4] = [10, 0, 2, 2];
+    const DEFAULT_PING_COUNT: u16 = 3;
+    const MAX_PING_COUNT: u16 = 10;
+
+    let ip = match args.first() {
+        None => DEFAULT_PING_IP,
+        Some(s) => match parse_ipv4(s) {
+            Ok(addr) => addr,
+            Err(_) => {
+                host.write_str(&format!(
+                    "{BOLD_RED}ping:{RESET} invalid IPv4 address '{s}' (usage: ping [ip] [count])\n"
+                ));
+                return;
+            }
+        },
+    };
+
+    let count = match args.get(1) {
+        None => DEFAULT_PING_COUNT,
+        Some(s) => match parse_u64_auto(s) {
+            Ok(v) if v >= 1 => (v as u16).min(MAX_PING_COUNT),
+            _ => {
+                host.write_str(&format!(
+                    "{BOLD_RED}ping:{RESET} invalid count '{s}' (expected 1..={MAX_PING_COUNT})\n"
+                ));
+                return;
+            }
+        },
+    };
+
+    let ip_str = format_ipv4(ip);
+    let mut received: u16 = 0;
+    for seq in 1..=count {
+        match host.net_ping(ip, seq) {
+            Ok(rtt_us) => {
+                received += 1;
+                host.write_str(&format!(
+                    "64 bytes from {ip_str}: icmp_seq={seq} time={rtt_us} us\n"
+                ));
+            }
+            Err(e) => {
+                host.write_str(&format!(
+                    "{BOLD_RED}ping:{RESET} {ip_str} icmp_seq={seq} failed: {} ({e})\n",
+                    errno_name(e)
+                ));
+            }
+        }
+    }
+    host.write_str(&format!(
+        "{DIM_GRAY}--- {ip_str} ping statistics: {count} transmitted, {received} received ---{RESET}\n"
+    ));
+}
+
+fn cmd_http<H: ShellHost>(host: &mut H, args: &[String]) {
+    let Some(target) = args.first().map(String::as_str) else {
+        host.write_str("usage: http <ip[:port]> [path]\n");
+        return;
+    };
+    let (ip, port) = match parse_ipv4_port(target) {
+        Ok(v) => v,
+        Err(msg) => {
+            host.write_str(&format!(
+                "{BOLD_RED}http:{RESET} {msg} '{target}' (usage: http <ip[:port]> [path])\n"
+            ));
+            return;
+        }
+    };
+    let path = match args.get(1).map(String::as_str) {
+        Some(p) if !p.is_empty() => p,
+        _ => "/",
+    };
+
+    match host.net_http_get(ip, port, target, path) {
+        Ok(bytes) => {
+            if let Some(text) = as_printable_utf8(&bytes) {
+                let mut out = String::with_capacity(text.len() + 1);
+                out.push_str(text);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                host.write_str(&out);
+            } else {
+                let mut out = String::new();
+                let _ = writeln!(
+                    out,
+                    "{DIM_GRAY}http://{target}{path} ({} binary bytes):{RESET}",
+                    bytes.len()
+                );
+                format_hex_dump(&bytes, 0, &mut out);
+                host.write_str(&out);
+            }
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}http:{RESET} GET http://{target}{path} failed: {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_describe<H: ShellHost>(host: &mut H, args: &[String]) {
+    let Some(target) = args.first().map(String::as_str) else {
+        host.write_str("usage: describe <target>\n");
+        return;
+    };
+    match host.describe_service(target) {
+        Ok(desc) => {
+            let mut out = desc;
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            host.write_str(&out);
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}describe:{RESET} '{target}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
+}
+
 fn cmd_test<H: ShellHost>(host: &mut H) {
     host.write_str("Running Cairn integration self-test suite...\n");
     let (passed, failed, skipped) = host.run_self_tests();
@@ -1774,6 +1954,47 @@ fn resolve_cap_target(
     ))
 }
 
+/// Format an IPv4 address as dotted-quad decimal text.
+fn format_ipv4(ip: [u8; 4]) -> String {
+    format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+}
+
+/// Parse a dotted-quad IPv4 address (`a.b.c.d`).
+fn parse_ipv4(s: &str) -> Result<[u8; 4], &'static str> {
+    let mut parts = s.split('.');
+    let mut octets = [0u8; 4];
+    for slot in &mut octets {
+        let Some(part) = parts.next() else {
+            return Err("invalid IPv4 address");
+        };
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid IPv4 address");
+        }
+        *slot = part.parse::<u8>().map_err(|_| "invalid IPv4 octet")?;
+    }
+    if parts.next().is_some() {
+        return Err("invalid IPv4 address");
+    }
+    Ok(octets)
+}
+
+/// Parse an IPv4 address with an optional `:port` suffix (defaulting to port 80).
+fn parse_ipv4_port(s: &str) -> Result<([u8; 4], u16), &'static str> {
+    if let Some((ip_str, port_str)) = s.split_once(':') {
+        let ip = parse_ipv4(ip_str)?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid port");
+        }
+        let port = port_str.parse::<u16>().map_err(|_| "invalid port")?;
+        if port == 0 {
+            return Err("port must be non-zero");
+        }
+        Ok((ip, port))
+    } else {
+        Ok((parse_ipv4(s)?, 80))
+    }
+}
+
 /// Parse decimal or `0x`-prefixed hexadecimal unsigned 64-bit integer.
 fn parse_u64_auto(s: &str) -> Result<u64, &'static str> {
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -1917,8 +2138,8 @@ mod tests {
     use cairn_abi::{FlightRecord, cap_rights, errno, flight_event, iommu_kind};
 
     use crate::{
-        ShellCapEntry, ShellFsEntry, ShellPciDev, ShellStoreObj, ShellStoreSnap, ShellSysInfo,
-        ShellTapSnapshot,
+        ShellCapEntry, ShellFsEntry, ShellNetInfo, ShellPciDev, ShellStoreObj, ShellStoreSnap,
+        ShellSysInfo, ShellTapSnapshot,
     };
 
     #[derive(Clone)]
@@ -1955,6 +2176,9 @@ mod tests {
         txg: u64,
         ext4_dirs: Vec<String>,
         ext4_files: Vec<(String, Vec<u8>)>,
+        ping_calls: Vec<([u8; 4], u16)>,
+        http_calls: Vec<([u8; 4], u16, String, String)>,
+        fail_ping_seq: Option<u16>,
     }
 
     impl MockHost {
@@ -2039,6 +2263,9 @@ mod tests {
                 txg: 1,
                 ext4_dirs: vec!["/ext4".into()],
                 ext4_files: Vec::new(),
+                ping_calls: Vec::new(),
+                http_calls: Vec::new(),
+                fail_ping_seq: None,
             }
         }
 
@@ -2427,6 +2654,49 @@ mod tests {
                 return Ok(());
             }
             Err(errno::ERR_INVAL)
+        }
+
+        fn net_info(&mut self) -> Result<ShellNetInfo, i64> {
+            Ok(ShellNetInfo {
+                mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+                ip: [10, 0, 2, 15],
+                mask: [255, 255, 255, 0],
+                gateway: [10, 0, 2, 2],
+                iommu_kind: iommu_kind::ARM_SMMUV3,
+            })
+        }
+
+        fn net_ping(&mut self, dst_ip: [u8; 4], seq: u16) -> Result<u64, i64> {
+            self.ping_calls.push((dst_ip, seq));
+            if self.fail_ping_seq == Some(seq) {
+                return Err(errno::ERR_TIMEOUT);
+            }
+            Ok(250 + u64::from(seq) * 10)
+        }
+
+        fn net_http_get(
+            &mut self,
+            dst_ip: [u8; 4],
+            port: u16,
+            host_hdr: &str,
+            path: &str,
+        ) -> Result<Vec<u8>, i64> {
+            self.http_calls
+                .push((dst_ip, port, host_hdr.into(), path.into()));
+            if path == "/missing" {
+                return Err(errno::ERR_INVAL);
+            }
+            Ok(format!("HTTP/1.0 200 OK\r\n\r\nHello from {host_hdr}{path}").into_bytes())
+        }
+
+        fn describe_service(&mut self, target: &str) -> Result<String, i64> {
+            match target {
+                "blk0" | "@7" => Ok(
+                    "service=virtio-blk v1\nops: BLK_INFO, BLK_READ, SVC_OP_DESCRIBE\n".into(),
+                ),
+                "init" | "@0" => Ok("service=init v1\nops: SVC_OP_DESCRIBE\n".into()),
+                _ => Err(errno::ERR_BADCAP),
+            }
         }
 
         fn run_self_tests(&mut self) -> (u32, u32, u32) {
@@ -2897,6 +3167,97 @@ mod tests {
         for verb in [
             "use", "put", "append", "tag", "seal", "rm", "snap", "rollback", "mkdir", "write",
         ] {
+            assert!(help.contains(verb), "help missing verb '{verb}'");
+        }
+    }
+
+    #[test]
+    fn commands_net_ping_http_describe() {
+        let mut host = MockHost::new();
+
+        // `net` displays MAC, IPv4, netmask, gateway, and IOMMU backend.
+        exec_command(&mut host, "net");
+        let out = host.take_out();
+        assert!(out.contains("52:54:00:12:34:56"));
+        assert!(out.contains("10.0.2.15"));
+        assert!(out.contains("255.255.255.0"));
+        assert!(out.contains("10.0.2.2"));
+        assert!(out.contains("ARM SMMUv3"));
+
+        // `ping` with defaults targets 10.0.2.2 with 3 ICMP Echo Requests.
+        exec_command(&mut host, "ping");
+        let out = host.take_out();
+        assert!(out.contains("64 bytes from 10.0.2.2: icmp_seq=1 time=260 us"));
+        assert!(out.contains("64 bytes from 10.0.2.2: icmp_seq=2 time=270 us"));
+        assert!(out.contains("64 bytes from 10.0.2.2: icmp_seq=3 time=280 us"));
+        assert_eq!(
+            host.ping_calls,
+            vec![([10, 0, 2, 2], 1), ([10, 0, 2, 2], 2), ([10, 0, 2, 2], 3)]
+        );
+
+        // `ping` with custom IP, max-clamped count (15 -> 10), and cleanly formatted timeout error.
+        host.ping_calls.clear();
+        host.fail_ping_seq = Some(2);
+        exec_command(&mut host, "ping 192.168.1.1 15");
+        let out = host.take_out();
+        assert_eq!(host.ping_calls.len(), 10);
+        assert!(out.contains("64 bytes from 192.168.1.1: icmp_seq=1 time=260 us"));
+        assert!(out.contains("ERR_TIMEOUT"));
+        assert!(out.contains("64 bytes from 192.168.1.1: icmp_seq=10 time=350 us"));
+
+        // Invalid ping arguments are rejected cleanly.
+        exec_command(&mut host, "ping not-an-ip");
+        assert!(host.take_out().contains("invalid IPv4 address"));
+        exec_command(&mut host, "ping 10.0.2.2 0");
+        assert!(host.take_out().contains("invalid count"));
+
+        // `http` with default port 80 and default path `/`.
+        exec_command(&mut host, "http 10.0.2.2");
+        let out = host.take_out();
+        assert!(out.contains("HTTP/1.0 200 OK"));
+        assert!(out.contains("Hello from 10.0.2.2/"));
+        assert_eq!(
+            host.http_calls.last().unwrap(),
+            &([10, 0, 2, 2], 80, "10.0.2.2".into(), "/".into())
+        );
+
+        // `http` with explicit `:port` and custom path.
+        exec_command(&mut host, "http 10.0.2.2:8080 /status");
+        let out = host.take_out();
+        assert!(out.contains("Hello from 10.0.2.2:8080/status"));
+        assert_eq!(
+            host.http_calls.last().unwrap(),
+            &([10, 0, 2, 2], 8080, "10.0.2.2:8080".into(), "/status".into())
+        );
+
+        // `http` error handling and usage.
+        exec_command(&mut host, "http 10.0.2.2 /missing");
+        assert!(host.take_out().contains("ERR_INVAL"));
+        exec_command(&mut host, "http");
+        assert!(host.take_out().contains("usage: http"));
+        exec_command(&mut host, "http 10.0.2.2:0 /");
+        assert!(host.take_out().contains("port must be non-zero"));
+
+        // `describe` prints SVC_OP_DESCRIBE payload and handles errors cleanly.
+        exec_command(&mut host, "describe blk0");
+        let out = host.take_out();
+        assert!(out.contains("service=virtio-blk v1"));
+        assert!(out.contains("SVC_OP_DESCRIBE"));
+
+        exec_command(&mut host, "describe @0");
+        assert!(host.take_out().contains("service=init v1"));
+
+        exec_command(&mut host, "describe unknown");
+        assert!(host.take_out().contains("ERR_BADCAP"));
+
+        exec_command(&mut host, "describe");
+        assert!(host.take_out().contains("usage: describe"));
+
+        // `help` documents the new Networking & Services section.
+        exec_command(&mut host, "help");
+        let help = host.take_out();
+        assert!(help.contains("Networking & Services"));
+        for verb in ["net", "ping", "http", "describe"] {
             assert!(help.contains(verb), "help missing verb '{verb}'");
         }
     }

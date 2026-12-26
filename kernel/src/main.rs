@@ -35,7 +35,7 @@ pub extern "C" fn kmain() -> ! {
     arch::early_init(info.hhdm_offset, info.kernel_phys_base, info.kernel_virt_base);
 
     kprintln!("\n==========================================");
-    kprintln!("  Cairn microkernel v0.1.0 ({})", arch::ARCH_NAME);
+    kprintln!("  Cairn microkernel v{} ({})", env!("CARGO_PKG_VERSION"), arch::ARCH_NAME);
     kprintln!("==========================================");
     kprintln!(
         "[boot] Limine rev3={} HHDM={:#018x} RAM={}MiB modules={}",

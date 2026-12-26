@@ -7,6 +7,16 @@ name = "cairn-abi"
 version = "0.1.0"
 
 [[package]]
+name = "cairn-blk-svc"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-fs",
+ "cairn-rt",
+ "cairn-svc",
+]
+
+[[package]]
 name = "cairn-core"
 version = "0.1.0"
 dependencies = [
@@ -44,11 +54,14 @@ dependencies = [
  "cairn-abi",
  "cairn-ext4",
  "cairn-fs",
+ "cairn-net",
  "cairn-posix",
  "cairn-rt",
  "cairn-sh",
  "cairn-std",
  "cairn-store",
+ "cairn-svc",
+ "cairn-sys",
  "cairn-test",
 ]
 
@@ -58,6 +71,14 @@ version = "0.1.0"
 dependencies = [
  "cairn-abi",
  "cairn-core",
+ "cairn-rt",
+]
+
+[[package]]
+name = "cairn-net"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
  "cairn-rt",
 ]
 
@@ -112,6 +133,24 @@ version = "0.1.0"
 dependencies = [
  "cairn-abi",
  "cairn-fs",
+]
+
+[[package]]
+name = "cairn-svc"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-fs",
+ "cairn-rt",
+]
+
+[[package]]
+name = "cairn-sys"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-std",
 ]
 
 [[package]]

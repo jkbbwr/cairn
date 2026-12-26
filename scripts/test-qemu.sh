@@ -53,9 +53,9 @@ run_arch() {
 
     if [[ -n "$K_RUSTFLAGS" ]]; then
         RUSTFLAGS="$K_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel --target "$TARGET"
-        RUSTFLAGS="$U_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk --target "$TARGET"
+        RUSTFLAGS="$U_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc --target "$TARGET"
     else
-        cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk --target "$TARGET"
+        cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc --target "$TARGET"
     fi
 
     local BIN_DIR="$ROOT_DIR/target/$TARGET/debug"
@@ -78,6 +78,7 @@ run_arch() {
     cp "$BIN_DIR/pong" "$INITRD_STAGE/pong.elf"
     cp "$BIN_DIR/fault-probe" "$INITRD_STAGE/fault-probe.elf"
     cp "$BIN_DIR/virtio-blk" "$INITRD_STAGE/virtio-blk.elf"
+    cp "$BIN_DIR/blk-svc" "$INITRD_STAGE/blk-svc.elf"
     COPYFILE_DISABLE=1 tar --format=ustar -cf "$INITRD_TAR" -C "$INITRD_STAGE" .
 
     cp "$EFI_SRC" "$ESP_DIR/EFI/BOOT/$EFI_DST"
@@ -115,6 +116,8 @@ EOF
                 -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
                 -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
                 -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
+                -netdev user,id=net0
+                -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
             )
             ;;
         x86_64)
@@ -135,6 +138,8 @@ EOF
                 -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
                 -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
                 -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
+                -netdev user,id=net0
+                -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
             )
             ;;
         riscv64)
@@ -156,6 +161,8 @@ EOF
                 -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
                 -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
                 -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
+                -netdev user,id=net0
+                -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
             )
             ;;
     esac
@@ -173,8 +180,8 @@ EOF
         echo "[cairn-test] FAIL ($ARCH): one or more userspace tests failed" >&2
         return 1
     fi
-    if ! grep -q "\[TEST-SUMMARY\] passed=14 failed=0 skipped=0" "$LOG_FILE"; then
-        echo "[cairn-test] FAIL ($ARCH): expected passed=14 failed=0 skipped=0 (full M5 SMP+IOMMU+ext4+store+POSIX parity)" >&2
+    if ! grep -q "\[TEST-SUMMARY\] passed=16 failed=0 skipped=0" "$LOG_FILE"; then
+        echo "[cairn-test] FAIL ($ARCH): expected passed=16 failed=0 skipped=0 (full M6 SMP+IOMMU+ext4+store+POSIX+blk-svc+net parity)" >&2
         return 1
     fi
     echo "[cairn-test] PASS ($ARCH): $(grep '\[TEST-SUMMARY\]' "$LOG_FILE" | tail -n 1)"
@@ -187,7 +194,7 @@ if [[ "$MODE" == "all" ]]; then
     run_arch x86_64
     run_arch riscv64
     echo ""
-    echo "[cairn-test] ALL HOST TESTS + AARCH64 + X86_64 + RISCV64 (ALL -smp 2 + NATIVE IOMMU, 14/14 PASS, 0 SKIP) PASSED!"
+    echo "[cairn-test] ALL HOST TESTS + AARCH64 + X86_64 + RISCV64 (ALL -smp 2 + NATIVE IOMMU, 16/16 PASS, 0 SKIP) PASSED!"
 else
     run_arch "$MODE"
 fi

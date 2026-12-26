@@ -67,6 +67,29 @@ pub fn is_cap_handle(tok: &str) -> bool {
     !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Returns `true` if `tok` looks like an IPv4 address or `ip:port` endpoint (`10.0.2.2`, `10.0.2.2:80`).
+pub fn is_ipv4_endpoint(tok: &str) -> bool {
+    let (ip_str, port_opt) = match tok.split_once(':') {
+        Some((ip, port)) => (ip, Some(port)),
+        None => (tok, None),
+    };
+    let mut count = 0usize;
+    for part in ip_str.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) || part.parse::<u8>().is_err()
+        {
+            return false;
+        }
+        count += 1;
+    }
+    if count != 4 {
+        return false;
+    }
+    match port_opt {
+        None => true,
+        Some(p) => !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok(),
+    }
+}
+
 /// Returns `true` if `tok` is a decimal/hex number or human-readable size (`0x2000`, `4M`, `512`).
 pub fn is_number_or_size(tok: &str) -> bool {
     if tok.is_empty() {
@@ -179,6 +202,8 @@ pub fn render_highlighted(buf: &str, known_aliases: &[&str], out: &mut String) {
             write_colored(out, BOLD_MAGENTA, tok);
         } else if is_cap_handle(tok) || known_aliases.contains(&tok) {
             write_colored(out, BOLD_CYAN, tok);
+        } else if is_ipv4_endpoint(tok) || is_number_or_size(tok) {
+            write_colored(out, BLUE, tok);
         } else if let Some((key, sep, val)) = split_kv_token(tok) {
             out.push_str(CYAN);
             out.push_str(key);
@@ -187,8 +212,6 @@ pub fn render_highlighted(buf: &str, known_aliases: &[&str], out: &mut String) {
             out.push_str(BOLD_WHITE);
             out.push_str(val);
             out.push_str(RESET);
-        } else if is_number_or_size(tok) {
-            write_colored(out, BLUE, tok);
         } else {
             out.push_str(tok);
         }
@@ -280,5 +303,27 @@ mod tests {
         let mut out = String::new();
         render_highlighted(input, &["init"], &mut out);
         assert_eq!(out, "  \x1b[1;32mcaps\x1b[0m   \x1b[1;36m@0\x1b[0m  ");
+    }
+
+    #[test]
+    fn highlights_networking_and_describe_commands() {
+        let mut out = String::new();
+        render_highlighted("net", &[], &mut out);
+        assert_eq!(out, "\x1b[1;32mnet\x1b[0m");
+
+        out.clear();
+        render_highlighted("ping 10.0.2.2 3", &[], &mut out);
+        assert_eq!(
+            out,
+            "\x1b[1;32mping\x1b[0m \x1b[34m10.0.2.2\x1b[0m \x1b[34m3\x1b[0m"
+        );
+
+        out.clear();
+        render_highlighted("http 10.0.2.2:80 /", &[], &mut out);
+        assert_eq!(out, "\x1b[1;32mhttp\x1b[0m \x1b[34m10.0.2.2:80\x1b[0m /");
+
+        out.clear();
+        render_highlighted("describe blk0", &["init", "blk0"], &mut out);
+        assert_eq!(out, "\x1b[1;32mdescribe\x1b[0m \x1b[1;36mblk0\x1b[0m");
     }
 }

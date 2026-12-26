@@ -9,7 +9,7 @@
 //!   domain purely in userspace via [`cairn_std::elf::spawn_elf_from_bytes`]
 //!   (`OP_DOMAIN_CREATE` + `OP_MEM_ALLOC` + strict-W^X `OP_MEM_MAP` + `OP_VCORE_START`).
 //! - Queries `OP_SYS_INFO(3)` (`BOOT_MODE_AND_CLOCK`) to select between:
-//!   - `boot_mode == 0`: CI integration test suite (14 tests) followed by `OP_SYSTEM_SHUTDOWN`.
+//!   - `boot_mode == 0`: CI integration test suite (16 tests) followed by `OP_SYSTEM_SHUTDOWN`.
 //!   - `boot_mode == 1`: Interactive fish-like `cairn-sh` capability shell.
 
 extern crate alloc;
@@ -21,35 +21,39 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::hint::{black_box, spin_loop};
 use core::panic::PanicInfo;
-use core::ptr;
+use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use cairn_ext4::{Ext4Stat, Ext4Volume};
 use cairn_fs::fat::SECTOR_SIZE;
 use cairn_fs::virtio::DMA_LEN;
 use cairn_fs::{FatKind, FatVolume, VirtioBlkDriver};
+use cairn_net::{DMA_LEN as NET_DMA_LEN, Ipv4Addr, NetConfig, NetStack, VirtioNetDriver};
 use cairn_posix::{
     CLOCK_MONOTONIC, Dirent, EACCES, EINVAL, ENOENT, ENOTEMPTY, O_CREAT, O_DIRECTORY, O_RDONLY,
     O_RDWR, O_TRUNC, POLLIN, PROT_READ, PROT_WRITE, PollFd, PosixClock, PosixEnv, PosixMount,
     PosixResult, SEEK_CUR, SEEK_SET, Stat, from_cairn_errno,
 };
+use cairn_rt::RingProducer;
 use cairn_sh::{
-    ShellCapEntry, ShellDomainEntry, ShellFsEntry, ShellHost, ShellPciDev, ShellStoreObj,
-    ShellStoreSnap, ShellSysInfo, ShellTapSnapshot,
+    ShellCapEntry, ShellDomainEntry, ShellFsEntry, ShellHost, ShellNetInfo, ShellPciDev,
+    ShellStoreObj, ShellStoreSnap, ShellSysInfo, ShellTapSnapshot, domain_state_name,
+    iommu_kind_name, trust_tier_name,
 };
-use cairn_store::CairnStore;
 use cairn_std::{
     DEFAULT_LOADER_SCRATCH_VA, DemandZeroHeap, SpawnConfig, TarArchive, spawn_elf_from_bytes,
 };
+use cairn_store::CairnStore;
+use cairn_svc::BlkServiceClient;
 use cairn_test::{
     CapId, Console, ConsumerControl, Cqe, DomainTelemetry, FLIGHT_RECORDER_SLOTS, FlightRecord,
     FlightRecorderPage, PAGE_SIZE, ProducerControl, SlabView, Sqe, SystemRing, TestCtx, TestSuite,
     TrustTier, UserBootstrap, boot_module_id, cairn_check, cairn_check_eq, cap_rights, cqe_flags,
-    domain_state, enter_flags, errno, fault_reply, iommu_kind, pci_query, ring_enter, spawn_role,
-    sqe_anon_range_add, sqe_boot_module_info, sqe_boot_module_map, sqe_cap_inspect, sqe_cap_revoke,
-    sqe_console_read_inline, sqe_flight_recorder_map, sqe_flags, sqe_inspect_domain,
-    sqe_pci_enum_info, sqe_quota_split, sqe_ring_tap_attach, sqe_ring_tap_detach, sqe_sys_info,
-    sqe_system_shutdown, sqe_telemetry_map, sys_info_query,
+    domain_state, enter_flags, errno, fault_reply, iommu_kind, opcode, pci_query, ring_enter,
+    spawn_role, sqe_anon_range_add, sqe_boot_module_info, sqe_boot_module_map, sqe_cap_inspect,
+    sqe_cap_revoke, sqe_console_read_inline, sqe_flight_recorder_map, sqe_flags,
+    sqe_inspect_domain, sqe_pci_enum_info, sqe_quota_split, sqe_ring_tap_attach,
+    sqe_ring_tap_detach, sqe_sys_info, sqe_system_shutdown, sqe_telemetry_map, sys_info_query,
 };
 
 #[global_allocator]
@@ -74,6 +78,18 @@ const BLK2_DMA_VA: u64 = 0x0000_0000_0A02_0000;
 const BLK2_BAR_VA: u64 = 0x0000_0000_0D00_0000;
 const BLK2_IOVA: u64 = 0x0000_0000_2600_0000;
 
+// Disjoint 16-page (64 KiB) DMA buffer, BAR window, and non-identity IOVA for VirtIO-PCI net.
+const NET_DMA_VA: u64 = 0x0000_0000_0A10_0000;
+const NET_BAR_VA: u64 = 0x0000_0000_0D80_0000;
+const NET_IOVA: u64 = 0x0000_0000_2800_0000;
+
+// Out-of-process `blk-svc` SPSC ring + 64 KiB shared BufferSlab (18 pages = 0x0E00_0000..0x0E01_2000).
+const BLK_SVC_IPC_GROUP: u32 = 10;
+const BLK_SVC_RING_VA: u64 = 0x0000_0000_0E00_0000;
+const BLK_SVC_SLAB_SLOTS: u32 = 16;
+const BLK_SVC_RING_LEN_BYTES: u64 = ((2 + BLK_SVC_SLAB_SLOTS as usize) * PAGE_SIZE) as u64;
+const RING_CREATE_FLAG_RESET: u16 = 1;
+
 // Non-overlapping CSpace slots within the initial L2 slab (slots 32..63), well
 // above bootstrap capabilities (0..31) and dynamically allocated domain caps.
 const CAP_QUOTA_SMALL: CapId = CapId(32);
@@ -90,6 +106,7 @@ const CAP_FAULT_PROBE_QUOTA: CapId = CapId(50);
 const CAP_DAG_QUOTA_A: CapId = CapId(51);
 const CAP_DAG_QUOTA_B: CapId = CapId(52);
 const CAP_VIRTIO_BLK_QUOTA: CapId = CapId(53);
+const CAP_BLK_SVC_QUOTA: CapId = CapId(54);
 
 // Shell child quota slots (separate L2 range from test suite slots).
 const SHELL_QUOTA_SLOT_START: u32 = 64;
@@ -153,10 +170,11 @@ fn ensure_dma_buffer_at(
     next_ud: &mut u64,
     dma_va: u64,
 ) -> Result<(), i64> {
-    let bit: u8 = match dma_va {
-        BLK0_DMA_VA => 1 << 0,
-        BLK1_DMA_VA => 1 << 1,
-        BLK2_DMA_VA => 1 << 2,
+    let (bit, len): (u8, u64) = match dma_va {
+        BLK0_DMA_VA => (1 << 0, DMA_LEN),
+        BLK1_DMA_VA => (1 << 1, DMA_LEN),
+        BLK2_DMA_VA => (1 << 2, DMA_LEN),
+        NET_DMA_VA => (1 << 3, NET_DMA_LEN),
         _ => return Err(errno::ERR_INVAL),
     };
     if (DMA_BUF_READY_MASK.load(Ordering::Acquire) & bit) != 0 {
@@ -164,12 +182,14 @@ fn ensure_dma_buffer_at(
     }
     let _ = submit_checked(
         sys,
-        sqe_anon_range_add(CapId::SELF_DOMAIN, dma_va, DMA_LEN, bump_ud(next_ud)),
+        sqe_anon_range_add(CapId::SELF_DOMAIN, dma_va, len, bump_ud(next_ud)),
     )?;
-    // Touch both 4 KiB pages once so demand-zero backs them with physical frames before OP_IOMMU_MAP.
-    unsafe {
-        ptr::write_volatile(dma_va as *mut u64, 0);
-        ptr::write_volatile((dma_va + PAGE_SIZE as u64) as *mut u64, 0);
+    // Touch every 4 KiB page once so demand-zero backs them with physical frames before OP_IOMMU_MAP.
+    let pages = (len as usize) / PAGE_SIZE;
+    for p in 0..pages {
+        unsafe {
+            ptr::write_volatile((dma_va + (p * PAGE_SIZE) as u64) as *mut u64, 0);
+        }
     }
     DMA_BUF_READY_MASK.fetch_or(bit, Ordering::Release);
     Ok(())
@@ -231,7 +251,7 @@ fn spawn_elf_from_initrd(
 }
 
 // ---------------------------------------------------------------------------
-// CI Integration Test Suite (14 Tests)
+// CI Integration Test Suite (16 Tests)
 // ---------------------------------------------------------------------------
 
 fn test_sys_info_and_boot_modules(
@@ -278,6 +298,7 @@ fn test_sys_info_and_boot_modules(
         "pong.elf",
         "fault-probe.elf",
         "virtio-blk.elf",
+        "blk-svc.elf",
     ] {
         let data = archive.find(required);
         cairn_check!(
@@ -1566,6 +1587,226 @@ fn test_posix_level1_shim_on_ext4_and_pipes(ctx: &mut TestCtx<'_>) -> Result<(),
     Ok(())
 }
 
+fn attach_producer_ring(
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+    ipc_group: u32,
+    base_va: u64,
+) -> Result<(RingProducer, SlabView, CapId), i64> {
+    let ring_cqe = submit_checked(
+        sys,
+        Sqe {
+            opcode: opcode::OP_RING_CREATE,
+            flags: RING_CREATE_FLAG_RESET,
+            cap_or_grant: ipc_group,
+            user_data: bump_ud(next_ud),
+            args: [base_va, 1, 0, 0],
+            ..Sqe::default()
+        },
+    )?;
+
+    let db_cap = CapId(ring_cqe.result as u32);
+    let slab_slot = (ring_cqe.aux32 & 0xFFFF) as u16;
+    let slab_gen = (ring_cqe.aux32 >> 16) as u16;
+    let ring_len = (ring_cqe.aux64 & 0xFFFF_FFFF) as u32;
+    let slot_size = (ring_cqe.aux64 >> 32) as u32;
+    if ring_len < 16 || slot_size < PAGE_SIZE as u32 {
+        return Err(errno::ERR_INVAL);
+    }
+
+    let prod = unsafe {
+        RingProducer::new(
+            NonNull::new_unchecked(base_va as *mut ProducerControl),
+            NonNull::new_unchecked((base_va + PAGE_SIZE as u64) as *mut ConsumerControl),
+            NonNull::new_unchecked((base_va + 64) as *mut Sqe),
+            ring_len,
+            NonNull::new_unchecked((base_va + PAGE_SIZE as u64 + 64) as *mut Cqe),
+            ring_len,
+        )
+    };
+    let slab = unsafe {
+        SlabView::new(
+            (base_va + (2 * PAGE_SIZE) as u64) as *mut u8,
+            slab_slot,
+            slab_gen,
+            slot_size,
+            BLK_SVC_SLAB_SLOTS,
+        )
+    };
+    Ok((prod, slab, db_cap))
+}
+
+fn unmap_blk_svc_ring(sys: &mut SystemRing, next_ud: &mut u64) {
+    let _ = sys.submit_sync(cairn_std::elf::sqe_mem_unmap(
+        CapId::SELF_DOMAIN,
+        BLK_SVC_RING_VA,
+        BLK_SVC_RING_LEN_BYTES,
+        bump_ud(next_ud),
+    ));
+}
+
+fn test_out_of_process_blk_svc_and_cairn_store_over_spsc_ring(
+    ctx: &mut TestCtx<'_>,
+    archive: TarArchive<'_>,
+) -> Result<(), &'static str> {
+    let (prod, slab, db_cap) = {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        attach_producer_ring(sys, next_ud, BLK_SVC_IPC_GROUP, BLK_SVC_RING_VA)
+            .map_err(|_| "OP_RING_CREATE(blk-svc producer) failed")?
+    };
+
+    let bsq = match ctx.quota_split(CapId::SELF_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, CAP_BLK_SVC_QUOTA) {
+        Ok(cap) => cap,
+        Err(_) => {
+            let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_blk_svc_ring(sys, next_ud);
+            return Err("splitting blk-svc child quota failed");
+        }
+    };
+    cairn_check_eq!(bsq, CAP_BLK_SVC_QUOTA, "unexpected blk-svc quota slot");
+
+    let blk_svc_cap = match spawn_elf_from_initrd(
+        ctx,
+        archive,
+        "blk-svc.elf",
+        CAP_BLK_SVC_QUOTA,
+        TrustTier::System,
+        BLK_SVC_IPC_GROUP,
+        spawn_role::IPC_CONSUMER,
+    ) {
+        Ok(cap) => cap,
+        Err(e) => {
+            let _ = ctx.cap_revoke(CAP_BLK_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_blk_svc_ring(sys, next_ud);
+            return Err(e);
+        }
+    };
+
+    let mut client = BlkServiceClient::new(prod, slab, db_cap);
+    let run_res: Result<(), &'static str> = (|| {
+        let (cap_sectors, kind) = client
+            .attach(ctx.sys(), 2)
+            .map_err(|_| "blk-svc ATTACH(blk2) failed")?;
+        cairn_check!(cap_sectors > 0, "blk-svc reported capacity_sectors == 0");
+        cairn_check!(
+            kind >= iommu_kind::ARM_SMMUV3 && kind <= iommu_kind::RISCV_IOMMU,
+            "blk-svc did not attach behind native hardware IOMMU"
+        );
+
+        let (info_sectors, info_kind) = client
+            .info(ctx.sys())
+            .map_err(|_| "blk-svc INFO failed")?;
+        cairn_check_eq!(info_sectors, cap_sectors, "blk-svc INFO capacity mismatch");
+        cairn_check_eq!(info_kind, kind, "blk-svc INFO iommu_kind mismatch");
+
+        let mut desc_buf = [0u8; 512];
+        let desc_len = client
+            .describe(ctx.sys(), &mut desc_buf)
+            .map_err(|_| "blk-svc SVC_OP_DESCRIBE failed")?;
+        let desc = core::str::from_utf8(&desc_buf[..desc_len])
+            .map_err(|_| "blk-svc SVC_OP_DESCRIBE returned non-UTF-8")?;
+        cairn_check!(
+            desc.contains("blk-svc") && desc.contains("cairn.blk.v1"),
+            "blk-svc SVC_OP_DESCRIBE missing expected service/protocol fields"
+        );
+
+        // Mount CairnStore 100% out-of-process over zero-copy SPSC ring + shared BufferSlab.
+        {
+            let remote_dev = client.as_block_device(ctx.sys());
+            let mut store = CairnStore::mount(remote_dev)
+                .map_err(|_| "CairnStore::mount over out-of-process blk-svc failed")?;
+
+            let httpd = store
+                .find_by_name("httpd.conf")
+                .ok_or("httpd.conf missing on out-of-process blk-svc store")?
+                .id;
+            let httpd_data = store
+                .read_all(httpd)
+                .map_err(|_| "out-of-process CRC32C read_all(httpd.conf) failed")?;
+            cairn_check_eq!(
+                httpd_data.as_slice(),
+                b"port = 8080\n",
+                "out-of-process httpd.conf content mismatch"
+            );
+
+            const IPC_OBJ_DATA: &[u8] = b"zero-copy spsc blk-svc!";
+            let ipc_id = store
+                .put_named("ipc_verified.txt", &[("tag", "ipc")], IPC_OBJ_DATA)
+                .map_err(|_| "out-of-process store.put_named(ipc_verified.txt) failed")?;
+            let ipc_readback = store
+                .read_all(ipc_id)
+                .map_err(|_| "out-of-process CRC32C read_all(ipc_verified.txt) failed")?;
+            cairn_check_eq!(
+                ipc_readback.as_slice(),
+                IPC_OBJ_DATA,
+                "out-of-process ipc_verified.txt content mismatch"
+            );
+        }
+
+        client
+            .shutdown_service(ctx.sys())
+            .map_err(|_| "blk-svc SHUTDOWN failed")?;
+        Ok(())
+    })();
+
+    let r_blk_svc = ctx.cap_revoke(blk_svc_cap, sqe_flags::FORCE_CASCADE);
+    let r_db = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+    let r_quota = ctx.cap_revoke(CAP_BLK_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+    {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        unmap_blk_svc_ring(sys, next_ud);
+    }
+
+    run_res?;
+    cairn_check!(
+        matches!(r_blk_svc, Ok(n) if n >= 1),
+        "revoking blk-svc domain failed"
+    );
+    cairn_check!(
+        matches!(r_db, Ok(n) if n >= 1),
+        "revoking blk-svc doorbell cap failed"
+    );
+    cairn_check!(
+        matches!(r_quota, Ok(n) if n >= 1),
+        "revoking blk-svc quota failed"
+    );
+    Ok(())
+}
+
+fn test_virtio_net_iommu_arp_and_icmp_ping_gateway(
+    ctx: &mut TestCtx<'_>,
+) -> Result<(), &'static str> {
+    let (sys, next_ud) = ctx.sys_and_next_ud();
+    ensure_dma_buffer_at(sys, next_ud, NET_DMA_VA)
+        .map_err(|_| "OP_ANON_RANGE_ADD for NET DMA buffer failed")?;
+
+    let drv = VirtioNetDriver::probe_and_init(sys, next_ud, NET_BAR_VA, NET_DMA_VA, NET_IOVA)
+        .map_err(|_| "VirtioNetDriver::probe_and_init failed")?;
+    if drv.iommu_kind() < iommu_kind::ARM_SMMUV3 || drv.iommu_kind() > iommu_kind::RISCV_IOMMU {
+        let _ = drv.shutdown_and_unmap(sys, next_ud);
+        return Err("VirtioNetDriver missing native hardware IOMMU");
+    }
+
+    let mut stack = NetStack::new(drv, NetConfig::qemu_slirp());
+    let ping_res: Result<(), &'static str> = (|| {
+        let echoed = stack
+            .ping(Ipv4Addr::QEMU_GATEWAY, 1, 200_000, || {
+                let _ = ring_enter(enter_flags::YIELD, 0, 0);
+            })
+            .map_err(|_| "ICMP ping to QEMU gateway 10.0.2.2 failed")?;
+        cairn_check_eq!(echoed, 1, "ICMP echo reply sequence mismatch");
+        Ok(())
+    })();
+
+    let shutdown_res = stack.into_device().shutdown_and_unmap(sys, next_ud);
+    ping_res?;
+    shutdown_res.map_err(|_| "VirtioNetDriver::shutdown_and_unmap failed")?;
+    Ok(())
+}
+
 fn run_all_tests(suite: &mut TestSuite, archive: TarArchive<'_>) {
     let mut env = DiscoveredEnv::default();
 
@@ -1620,6 +1861,12 @@ fn run_all_tests(suite: &mut TestSuite, archive: TarArchive<'_>) {
     suite.run("posix_level1_shim_on_ext4_and_pipes", |ctx| {
         test_posix_level1_shim_on_ext4_and_pipes(ctx)
     });
+    suite.run("out_of_process_blk_svc_and_cairn_store_over_spsc_ring", |ctx| {
+        test_out_of_process_blk_svc_and_cairn_store_over_spsc_ring(ctx, archive)
+    });
+    suite.run("virtio_net_iommu_arp_and_icmp_ping_gateway", |ctx| {
+        test_virtio_net_iommu_arp_and_icmp_ping_gateway(ctx)
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1647,6 +1894,7 @@ struct InitShellHost {
     blk: Option<(VirtioBlkDriver, FatVolume)>,
     ext4: Option<Ext4Volume<VirtioBlkDriver>>,
     store: Option<CairnStore<VirtioBlkDriver>>,
+    net: Option<NetStack<VirtioNetDriver>>,
 }
 
 impl InitShellHost {
@@ -1678,6 +1926,7 @@ impl InitShellHost {
             blk: None,
             ext4: None,
             store: None,
+            net: None,
         }
     }
 
@@ -1790,7 +2039,24 @@ impl InitShellHost {
         Ok(())
     }
 
-    fn shutdown_all_blk_if_mounted(&mut self) {
+    fn ensure_net(&mut self) -> Result<(), i64> {
+        if self.net.is_some() {
+            return Ok(());
+        }
+        let sys = self.sys.as_mut().expect("SystemRing missing");
+        ensure_dma_buffer_at(sys, &mut self.next_ud, NET_DMA_VA)?;
+        let drv = VirtioNetDriver::probe_and_init(
+            sys,
+            &mut self.next_ud,
+            NET_BAR_VA,
+            NET_DMA_VA,
+            NET_IOVA,
+        )?;
+        self.net = Some(NetStack::new(drv, NetConfig::qemu_slirp()));
+        Ok(())
+    }
+
+    fn shutdown_all_devices(&mut self) {
         if let Some((drv, _vol)) = self.blk.take() {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = drv.shutdown_and_unmap(sys, &mut self.next_ud);
@@ -1803,6 +2069,93 @@ impl InitShellHost {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = store.into_inner().shutdown_and_unmap(sys, &mut self.next_ud);
         }
+        if let Some(net) = self.net.take() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = net.into_device().shutdown_and_unmap(sys, &mut self.next_ud);
+        }
+    }
+
+    fn describe_blk_svc_live(&mut self) -> Result<String, i64> {
+        // Release any in-process blk0 mount so out-of-process blk-svc owns PCI blk0 cleanly.
+        if let Some((drv, _vol)) = self.blk.take() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = drv.shutdown_and_unmap(sys, &mut self.next_ud);
+        }
+
+        let elf_bytes = self.archive.find("blk-svc.elf").ok_or(errno::ERR_INVAL)?;
+        let quota_slot = self.alloc_shell_quota_slot()?;
+
+        let (prod, slab, db_cap) = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            attach_producer_ring(sys, &mut self.next_ud, BLK_SVC_IPC_GROUP, BLK_SVC_RING_VA)?
+        };
+
+        let ud_qs = self.alloc_ud();
+        if let Err(e) = self.submit(sqe_quota_split(
+            CapId::SELF_QUOTA,
+            CHILD_DOMAIN_QUOTA_BYTES,
+            quota_slot,
+            ud_qs,
+        )) {
+            let ud_db = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_blk_svc_ring(sys, &mut self.next_ud);
+            return Err(e);
+        }
+
+        let cfg = SpawnConfig {
+            quota_cap: quota_slot,
+            trust_tier: TrustTier::System,
+            ipc_group: BLK_SVC_IPC_GROUP,
+            role: spawn_role::IPC_CONSUMER,
+            loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
+        };
+        let spawn_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+        };
+        let (dom_cap, dom_id) = match spawn_res {
+            Ok(v) => v,
+            Err(e) => {
+                let ud_q = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(quota_slot, sqe_flags::FORCE_CASCADE, ud_q));
+                let ud_db = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                unmap_blk_svc_ring(sys, &mut self.next_ud);
+                return Err(e);
+            }
+        };
+
+        let mut client = BlkServiceClient::new(prod, slab, db_cap);
+        let desc_res: Result<String, i64> = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            (|| {
+                let _ = client.attach(sys, 0)?;
+                let mut desc_buf = [0u8; 512];
+                let desc_len = client.describe(sys, &mut desc_buf)?;
+                let _ = client.shutdown_service(sys);
+                let live = core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
+                Ok(format!(
+                    "{}domain   : {dom_id} (ipc_group={BLK_SVC_IPC_GROUP}, tier=system)",
+                    live
+                ))
+            })()
+        };
+
+        let ud_dom = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_dom));
+        let ud_db = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+        let ud_q = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(quota_slot, sqe_flags::FORCE_CASCADE, ud_q));
+        {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_blk_svc_ring(sys, &mut self.next_ud);
+        }
+
+        desc_res
     }
 
     fn has_ext4_disk(&mut self) -> bool {
@@ -2504,9 +2857,159 @@ impl ShellHost for InitShellHost {
         ext4.unlink(sub)
     }
 
+    fn net_info(&mut self) -> Result<ShellNetInfo, i64> {
+        self.ensure_net()?;
+        let stack = self.net.as_ref().ok_or(errno::ERR_INVAL)?;
+        let cfg = stack.config();
+        Ok(ShellNetInfo {
+            mac: stack.mac(),
+            ip: cfg.ip.octets(),
+            mask: cfg.mask.octets(),
+            gateway: cfg.gateway.octets(),
+            iommu_kind: stack.device().iommu_kind(),
+        })
+    }
+
+    fn net_ping(&mut self, dst_ip: [u8; 4], seq: u16) -> Result<u64, i64> {
+        self.ensure_net()?;
+        let t0 = self.monotonic_ns();
+        {
+            let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+            let _ = stack.ping(Ipv4Addr(dst_ip), seq, 200_000, || {
+                let _ = ring_enter(enter_flags::YIELD, 0, 0);
+            })?;
+        }
+        let t1 = self.monotonic_ns();
+        Ok(t1.saturating_sub(t0) / 1_000)
+    }
+
+    fn net_http_get(
+        &mut self,
+        dst_ip: [u8; 4],
+        port: u16,
+        host_hdr: &str,
+        path: &str,
+    ) -> Result<Vec<u8>, i64> {
+        self.ensure_net()?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        stack.http_get(Ipv4Addr(dst_ip), port, host_hdr, path, 500_000, || {
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+        })
+    }
+
+    fn describe_service(&mut self, target: &str) -> Result<String, i64> {
+        match target {
+            "init" | "@0" => {
+                let info = self.sys_info();
+                Ok(format!(
+                    "service: init (Root Supervisor)\n\
+                     domain_id: {} (cap=@0, tier=system, arch={}, abi=0x{:08x})\n\
+                     cpus: {} | iommu: {}\n\
+                     services: blk0, ext4, store, net0\n\
+                     capabilities: ELF64 loader, CDT supervisor, SPSC ring manager, cairn-sh",
+                    self.boot.domain_id,
+                    info.arch_name,
+                    cairn_sys::CAIRN_ABI_VERSION,
+                    info.online_cpus,
+                    iommu_kind_name(info.iommu_kind),
+                ))
+            }
+            "blk0" | "blk-svc" => match self.describe_blk_svc_live() {
+                Ok(desc) => Ok(desc),
+                Err(_) => {
+                    let (sectors, kind, summary) = self.blk_info()?;
+                    Ok(format!(
+                        "service: blk0 (in-process VirtIO-PCI fallback)\n\
+                         iommu: {} (kind={kind})\n\
+                         geometry: {sectors} sectors | fs: {summary}",
+                        iommu_kind_name(kind),
+                    ))
+                }
+            },
+            "ext4" => {
+                self.ensure_ext4()?;
+                let ext4 = self.ext4.as_ref().ok_or(errno::ERR_INVAL)?;
+                Ok(format!(
+                    "service: ext4 (RW interop volume on blk1)\n\
+                     label: \"{}\" | mount: /ext4\n\
+                     operations: mkdir, read_file, write_file, unlink, stat, list_dir, symlink",
+                    ext4.label(),
+                ))
+            }
+            "store" | "cairn-store" => {
+                self.ensure_store()?;
+                let store = self.store.as_ref().ok_or(errno::ERR_INVAL)?;
+                let obj_count = store.query(&[]).len();
+                let snap_count = store.list_snapshots().len();
+                Ok(format!(
+                    "service: store (cairn-store pathless CoW object store on blk2)\n\
+                     objects: {obj_count} | snapshots: {snap_count} | integrity: CRC32C\n\
+                     operations: put, get, append, tag, query, seal, delete, snapshot, rollback",
+                ))
+            }
+            "net0" => {
+                let info = self.net_info()?;
+                Ok(format!(
+                    "service: net0 (VirtIO-PCI 1.0 modern NIC + userspace TCP/IP)\n\
+                     mac: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\n\
+                     ipv4: {}.{}.{}.{} / {}.{}.{}.{} gw {}.{}.{}.{}\n\
+                     iommu: {} (kind={})\n\
+                     protocols: Ethernet II, ARP, IPv4, ICMP, UDP, TCP, HTTP/1.0",
+                    info.mac[0],
+                    info.mac[1],
+                    info.mac[2],
+                    info.mac[3],
+                    info.mac[4],
+                    info.mac[5],
+                    info.ip[0],
+                    info.ip[1],
+                    info.ip[2],
+                    info.ip[3],
+                    info.mask[0],
+                    info.mask[1],
+                    info.mask[2],
+                    info.mask[3],
+                    info.gateway[0],
+                    info.gateway[1],
+                    info.gateway[2],
+                    info.gateway[3],
+                    iommu_kind_name(info.iommu_kind),
+                    info.iommu_kind,
+                ))
+            }
+            other => {
+                let found = if let Some(cap_str) = other.strip_prefix('@') {
+                    let cap_num = cap_str.parse::<u32>().map_err(|_| errno::ERR_INVAL)?;
+                    self.tracked
+                        .iter()
+                        .find(|d| d.cap_id.raw() == cap_num)
+                        .map(|d| (d.alias.clone(), d.cap_id, d.domain_id, d.trust_tier))
+                } else {
+                    self.tracked
+                        .iter()
+                        .find(|d| d.alias == other)
+                        .map(|d| (d.alias.clone(), d.cap_id, d.domain_id, d.trust_tier))
+                };
+                let (alias, cap_id, dom_id, tier) = found.ok_or(errno::ERR_INVAL)?;
+                let ud = self.alloc_ud();
+                let state = match self.submit(sqe_inspect_domain(cap_id, ud)) {
+                    Ok(cqe) => cqe.result,
+                    Err(_) => domain_state::EXITED,
+                };
+                Ok(format!(
+                    "service: {alias}\n\
+                     cap: @{} | domain_id: {dom_id} | tier: {} | state: {}",
+                    cap_id.raw(),
+                    trust_tier_name(tier),
+                    domain_state_name(state),
+                ))
+            }
+        }
+    }
+
     fn run_self_tests(&mut self) -> (u32, u32, u32) {
-        // Release all mounted virtio-blk drivers so tests 9 & 11..14 own PCI devices cleanly.
-        self.shutdown_all_blk_if_mounted();
+        // Release all mounted PCI/IOMMU drivers so tests 9 & 11..16 own devices cleanly.
+        self.shutdown_all_devices();
 
         let sys = self.sys.take().expect("SystemRing missing");
         let mut suite = TestSuite::with_next_ud(self.boot, sys, self.slab, self.next_ud);
@@ -2518,7 +3021,7 @@ impl ShellHost for InitShellHost {
     }
 
     fn shutdown(&mut self, exit_code: u32) -> ! {
-        self.shutdown_all_blk_if_mounted();
+        self.shutdown_all_devices();
         let ud = self.alloc_ud();
         let sqe = sqe_system_shutdown(exit_code, ud);
         let sys = self.sys_mut();

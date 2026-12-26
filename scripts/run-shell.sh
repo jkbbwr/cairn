@@ -50,9 +50,9 @@ esac
 echo "[cairn-sh] Building kernel + userspace for arch=$ARCH ($TARGET)..."
 if [[ -n "$K_RUSTFLAGS" ]]; then
     RUSTFLAGS="$K_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel --target "$TARGET"
-    RUSTFLAGS="$U_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk --target "$TARGET"
+    RUSTFLAGS="$U_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc --target "$TARGET"
 else
-    cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk --target "$TARGET"
+    cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc --target "$TARGET"
 fi
 
 BIN_DIR="$ROOT_DIR/target/$TARGET/debug"
@@ -78,6 +78,7 @@ cp "$BIN_DIR/ping" "$INITRD_STAGE/ping.elf"
 cp "$BIN_DIR/pong" "$INITRD_STAGE/pong.elf"
 cp "$BIN_DIR/fault-probe" "$INITRD_STAGE/fault-probe.elf"
 cp "$BIN_DIR/virtio-blk" "$INITRD_STAGE/virtio-blk.elf"
+cp "$BIN_DIR/blk-svc" "$INITRD_STAGE/blk-svc.elf"
 COPYFILE_DISABLE=1 tar --format=ustar -cf "$INITRD_TAR" -C "$INITRD_STAGE" .
 
 cp "$EFI_SRC" "$ESP_DIR/EFI/BOOT/$EFI_DST"
@@ -115,6 +116,8 @@ case "$ARCH" in
             -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
             -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
             -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
+            -netdev user,id=net0
+            -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
         )
         ;;
     x86_64)
@@ -135,6 +138,8 @@ case "$ARCH" in
             -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
             -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
             -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
+            -netdev user,id=net0
+            -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
         )
         ;;
     riscv64)
@@ -156,6 +161,8 @@ case "$ARCH" in
             -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
             -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
             -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
+            -netdev user,id=net0
+            -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
         )
         ;;
 esac

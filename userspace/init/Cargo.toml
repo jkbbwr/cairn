@@ -1,6 +1,6 @@
 [package]
 name = "cairn-init"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -12,9 +12,12 @@ path = "src/main.rs"
 cairn-abi = { path = "../../crates/cairn-abi" }
 cairn-rt = { path = "../../crates/cairn-rt" }
 cairn-std.workspace = true
+cairn-sys.workspace = true
 cairn-fs.workspace = true
 cairn-ext4.workspace = true
 cairn-store.workspace = true
+cairn-net.workspace = true
+cairn-svc.workspace = true
 cairn-posix.workspace = true
 cairn-sh.workspace = true
 cairn-test = { path = "../../crates/cairn-test" }
