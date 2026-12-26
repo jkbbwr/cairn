@@ -1,11 +1,11 @@
-//! Pure `#![no_std]` AEAD ciphers: ChaCha20-Poly1305 (RFC 8439) and
-//! AES-128-GCM (FIPS 197 + NIST SP 800-38D).
+//! Pure `#![no_std]` AEAD ciphers: ChaCha20-Poly1305 (RFC 8439),
+//! AES-128-GCM, and AES-256-GCM (FIPS 197 + NIST SP 800-38D).
 
 use alloc::vec::Vec;
 
 use crate::{ERR_INVAL, ct_eq};
 
-/// Authentication tag length in bytes for ChaCha20-Poly1305 and AES-128-GCM.
+/// Authentication tag length in bytes for ChaCha20-Poly1305 and AES-GCM.
 pub const AEAD_TAG_LEN: usize = 16;
 
 // ============================================================================
@@ -261,7 +261,7 @@ pub fn chacha20_poly1305_open(
 }
 
 // ============================================================================
-// AES-128 & AES-128-GCM AEAD (FIPS 197, NIST SP 800-38D)
+// AES-128 / AES-256 & AES-GCM AEAD (FIPS 197, NIST SP 800-38D)
 // ============================================================================
 
 const AES_SBOX: [u8; 256] = [
@@ -313,13 +313,53 @@ fn aes128_expand_key(key: &[u8; 16]) -> [[u8; 16]; 11] {
     rk
 }
 
-fn aes128_encrypt_block_rk(rk: &[[u8; 16]; 11], input: &[u8; 16]) -> [u8; 16] {
+fn aes256_expand_key(key: &[u8; 32]) -> [[u8; 16]; 15] {
+    let mut w = [[0u8; 4]; 60];
+    for i in 0..8 {
+        w[i] = [key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]];
+    }
+    for i in 8..60 {
+        let mut temp = w[i - 1];
+        if i % 8 == 0 {
+            temp = [
+                AES_SBOX[temp[1] as usize] ^ AES_RCON[i / 8 - 1],
+                AES_SBOX[temp[2] as usize],
+                AES_SBOX[temp[3] as usize],
+                AES_SBOX[temp[0] as usize],
+            ];
+        } else if i % 8 == 4 {
+            temp = [
+                AES_SBOX[temp[0] as usize],
+                AES_SBOX[temp[1] as usize],
+                AES_SBOX[temp[2] as usize],
+                AES_SBOX[temp[3] as usize],
+            ];
+        }
+        let prev = w[i - 8];
+        w[i] = [
+            prev[0] ^ temp[0],
+            prev[1] ^ temp[1],
+            prev[2] ^ temp[2],
+            prev[3] ^ temp[3],
+        ];
+    }
+    let mut rk = [[0u8; 16]; 15];
+    for r in 0..15 {
+        for c in 0..4 {
+            rk[r][c * 4..c * 4 + 4].copy_from_slice(&w[r * 4 + c]);
+        }
+    }
+    rk
+}
+
+fn aes_encrypt_block_rk(rk: &[[u8; 16]], input: &[u8; 16]) -> [u8; 16] {
+    let nr = rk.len() - 1;
     let mut s = *input;
     for i in 0..16 {
         s[i] ^= rk[0][i];
     }
 
-    for round in 1..=10 {
+    for round in 1..=nr {
         for b in &mut s {
             *b = AES_SBOX[*b as usize];
         }
@@ -342,7 +382,7 @@ fn aes128_encrypt_block_rk(rk: &[[u8; 16]; 11], input: &[u8; 16]) -> [u8; 16] {
         s[7] = s[3];
         s[3] = t15;
 
-        if round < 10 {
+        if round < nr {
             for c in 0..4 {
                 let i = c * 4;
                 let a0 = s[i];
@@ -368,7 +408,13 @@ fn aes128_encrypt_block_rk(rk: &[[u8; 16]; 11], input: &[u8; 16]) -> [u8; 16] {
 /// Encrypts a single 16-byte block with AES-128 (FIPS 197).
 pub fn aes128_encrypt_block(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
     let rk = aes128_expand_key(key);
-    aes128_encrypt_block_rk(&rk, block)
+    aes_encrypt_block_rk(&rk, block)
+}
+
+/// Encrypts a single 16-byte block with AES-256 (FIPS 197).
+pub fn aes256_encrypt_block(key: &[u8; 32], block: &[u8; 16]) -> [u8; 16] {
+    let rk = aes256_expand_key(key);
+    aes_encrypt_block_rk(&rk, block)
 }
 
 /// Multiplies two 128-bit elements in `GF(2^128)` per NIST SP 800-38D §6.3.
@@ -395,30 +441,67 @@ fn ghash_update(h: u128, y: &mut u128, data: &[u8]) {
     }
 }
 
-fn aes128_gcm_tag(rk: &[[u8; 16]; 11], j0: &[u8; 16], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-    let h = u128::from_be_bytes(aes128_encrypt_block_rk(rk, &[0u8; 16]));
+fn aes_gcm_tag(rk: &[[u8; 16]], j0: &[u8; 16], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+    let h = u128::from_be_bytes(aes_encrypt_block_rk(rk, &[0u8; 16]));
     let mut y = 0u128;
     ghash_update(h, &mut y, aad);
     ghash_update(h, &mut y, ciphertext);
     let len_blk = (((aad.len() as u64).wrapping_mul(8) as u128) << 64)
         | ((ciphertext.len() as u64).wrapping_mul(8) as u128);
     y = gf128_mul(y ^ len_blk, h);
-    let e_j0 = u128::from_be_bytes(aes128_encrypt_block_rk(rk, j0));
+    let e_j0 = u128::from_be_bytes(aes_encrypt_block_rk(rk, j0));
     (y ^ e_j0).to_be_bytes()
 }
 
-fn aes128_gctr(rk: &[[u8; 16]; 11], nonce: &[u8; 12], data: &mut [u8]) {
+fn aes_gctr(rk: &[[u8; 16]], nonce: &[u8; 12], data: &mut [u8]) {
     let mut ctr = 2u32;
     let mut cb = [0u8; 16];
     cb[..12].copy_from_slice(nonce);
     for chunk in data.chunks_mut(16) {
         cb[12..16].copy_from_slice(&ctr.to_be_bytes());
-        let ks = aes128_encrypt_block_rk(rk, &cb);
+        let ks = aes_encrypt_block_rk(rk, &cb);
         for (dst, &k) in chunk.iter_mut().zip(ks.iter()) {
             *dst ^= k;
         }
         ctr = ctr.wrapping_add(1);
     }
+}
+
+fn aes_gcm_seal_rk(
+    rk: &[[u8; 16]],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> (Vec<u8>, [u8; 16]) {
+    let mut j0 = [0u8; 16];
+    j0[..12].copy_from_slice(nonce);
+    j0[15] = 1;
+
+    let mut ciphertext = plaintext.to_vec();
+    aes_gctr(rk, nonce, &mut ciphertext);
+    let tag = aes_gcm_tag(rk, &j0, aad, &ciphertext);
+    (ciphertext, tag)
+}
+
+fn aes_gcm_open_rk(
+    rk: &[[u8; 16]],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ciphertext: &[u8],
+    tag: &[u8; 16],
+) -> Result<Vec<u8>, i64> {
+    let mut j0 = [0u8; 16];
+    j0[..12].copy_from_slice(nonce);
+    j0[15] = 1;
+
+    let expected = aes_gcm_tag(rk, &j0, aad, ciphertext);
+    if !ct_eq(&expected, tag) {
+        return Err(ERR_INVAL);
+    }
+
+    let mut plaintext = ciphertext.to_vec();
+    aes_gctr(rk, nonce, &mut plaintext);
+    Ok(plaintext)
 }
 
 /// Encrypts `plaintext` with `AEAD_AES_128_GCM` (NIST SP 800-38D), returning
@@ -430,14 +513,7 @@ pub fn aes128_gcm_seal(
     plaintext: &[u8],
 ) -> (Vec<u8>, [u8; 16]) {
     let rk = aes128_expand_key(key);
-    let mut j0 = [0u8; 16];
-    j0[..12].copy_from_slice(nonce);
-    j0[15] = 1;
-
-    let mut ciphertext = plaintext.to_vec();
-    aes128_gctr(&rk, nonce, &mut ciphertext);
-    let tag = aes128_gcm_tag(&rk, &j0, aad, &ciphertext);
-    (ciphertext, tag)
+    aes_gcm_seal_rk(&rk, nonce, aad, plaintext)
 }
 
 /// Authenticates and decrypts `ciphertext` + `tag` with `AEAD_AES_128_GCM` (NIST SP 800-38D).
@@ -449,18 +525,31 @@ pub fn aes128_gcm_open(
     tag: &[u8; 16],
 ) -> Result<Vec<u8>, i64> {
     let rk = aes128_expand_key(key);
-    let mut j0 = [0u8; 16];
-    j0[..12].copy_from_slice(nonce);
-    j0[15] = 1;
+    aes_gcm_open_rk(&rk, nonce, aad, ciphertext, tag)
+}
 
-    let expected = aes128_gcm_tag(&rk, &j0, aad, ciphertext);
-    if !ct_eq(&expected, tag) {
-        return Err(ERR_INVAL);
-    }
+/// Encrypts `plaintext` with `AEAD_AES_256_GCM` (NIST SP 800-38D), returning
+/// `(ciphertext, 16-byte tag)`.
+pub fn aes256_gcm_seal(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> (Vec<u8>, [u8; 16]) {
+    let rk = aes256_expand_key(key);
+    aes_gcm_seal_rk(&rk, nonce, aad, plaintext)
+}
 
-    let mut plaintext = ciphertext.to_vec();
-    aes128_gctr(&rk, nonce, &mut plaintext);
-    Ok(plaintext)
+/// Authenticates and decrypts `ciphertext` + `tag` with `AEAD_AES_256_GCM` (NIST SP 800-38D).
+pub fn aes256_gcm_open(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ciphertext: &[u8],
+    tag: &[u8; 16],
+) -> Result<Vec<u8>, i64> {
+    let rk = aes256_expand_key(key);
+    aes_gcm_open_rk(&rk, nonce, aad, ciphertext, tag)
 }
 
 #[cfg(test)]
@@ -583,6 +672,86 @@ mod tests {
         bad_ct[10] ^= 0x80;
         assert_eq!(
             aes128_gcm_open(&key3, &iv3, &aad4, &bad_ct, &tag4),
+            Err(ERR_INVAL)
+        );
+    }
+
+    #[test]
+    fn aes256_and_gcm_nist_sp800_38d_vectors() {
+        // FIPS 197 Appendix C.3 AES-256 block test vector.
+        let fips_key = hex32("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        let mut fips_pt = [0u8; 16];
+        fips_pt.copy_from_slice(&hex("00112233445566778899aabbccddeeff"));
+        let fips_ct = aes256_encrypt_block(&fips_key, &fips_pt);
+        assert_eq!(
+            fips_ct.as_slice(),
+            hex("8ea2b7ca516745bfeafc49904b496089").as_slice()
+        );
+
+        // NIST SP 800-38D / GCM Test Case 13: zero key, zero IV, empty PT & AAD.
+        let (ct13, tag13) = aes256_gcm_seal(&[0u8; 32], &[0u8; 12], &[], &[]);
+        assert!(ct13.is_empty());
+        assert_eq!(
+            tag13.as_slice(),
+            hex("530f8afbc74536b9a963b4f1c4cb738b").as_slice()
+        );
+
+        // NIST SP 800-38D / GCM Test Case 14: zero key, zero IV, 16-byte zero PT, empty AAD.
+        let (ct14, tag14) = aes256_gcm_seal(&[0u8; 32], &[0u8; 12], &[], &[0u8; 16]);
+        assert_eq!(
+            ct14.as_slice(),
+            hex("cea7403d4d606b6e074ec5d3baf39d18").as_slice()
+        );
+        assert_eq!(
+            tag14.as_slice(),
+            hex("d0d1c8a799996bf0265b98b5d48ab919").as_slice()
+        );
+
+        // NIST SP 800-38D / GCM Test Case 15: 64-byte plaintext, empty AAD.
+        let key15 = hex32("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308");
+        let mut iv15 = [0u8; 12];
+        iv15.copy_from_slice(&hex("cafebabefacedbaddecaf888"));
+        let pt15 = hex(
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72\
+             1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255",
+        );
+        let expected_ct15 = hex(
+            "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa\
+             8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad",
+        );
+        let expected_tag15 = hex("b094dac5d93471bdec1a502270e3cc6c");
+        let (ct15, tag15) = aes256_gcm_seal(&key15, &iv15, &[], &pt15);
+        assert_eq!(ct15, expected_ct15);
+        assert_eq!(tag15.as_slice(), expected_tag15.as_slice());
+
+        // NIST SP 800-38D / GCM Test Case 16: 60-byte plaintext + 20-byte AAD.
+        let pt16 = hex(
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72\
+             1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+        );
+        let aad16 = hex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+        let expected_ct16 = hex(
+            "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa\
+             8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662",
+        );
+        let expected_tag16 = hex("76fc6ece0f4e1768cddf8853bb2d551b");
+        let (ct16, tag16) = aes256_gcm_seal(&key15, &iv15, &aad16, &pt16);
+        assert_eq!(ct16, expected_ct16);
+        assert_eq!(tag16.as_slice(), expected_tag16.as_slice());
+
+        let opened16 = aes256_gcm_open(&key15, &iv15, &aad16, &ct16, &tag16).expect("gcm256 open");
+        assert_eq!(opened16, pt16);
+
+        let mut bad_tag = tag16;
+        bad_tag[15] ^= 0x01;
+        assert_eq!(
+            aes256_gcm_open(&key15, &iv15, &aad16, &ct16, &bad_tag),
+            Err(ERR_INVAL)
+        );
+        let mut bad_ct = ct16.clone();
+        bad_ct[0] ^= 0x40;
+        assert_eq!(
+            aes256_gcm_open(&key15, &iv15, &aad16, &bad_ct, &tag16),
             Err(ERR_INVAL)
         );
     }

@@ -98,6 +98,18 @@ pub mod store_svc_op {
     /// Shut down `store-svc`, release cached memory caps and block device cleanly,
     /// emit [`STORE_SVC_SHUTDOWN_MARKER`](super::STORE_SVC_SHUTDOWN_MARKER), and park.
     pub const SHUTDOWN: u16 = 11;
+
+    /// Append bytes transactionally to an unsealed named object:
+    /// - Request (`slot_idx = 0`): `encode_append_req(name, data)`.
+    /// - Response: `Cqe::simple(ud, errno::OK, 0)` (returns `ERR_PERM` if sealed).
+    pub const APPEND: u16 = 12;
+
+    /// Add and/or remove `(key, val)` tags on an unsealed named object:
+    /// - Request (`slot_idx = 0`): `encode_tag_edit_req(name, add, remove)`,
+    ///   `args[0] = max_resp_bytes`.
+    /// - Response (`slot_idx = 1`): `kv_list` of the object's updated tags
+    ///   (`result = byte_len`, returns `ERR_PERM` if sealed).
+    pub const TAG_EDIT: u16 = 13;
 }
 
 /// Fixed 48-byte volume metadata and telemetry summary returned by [`store_svc_op::INFO`].
@@ -310,6 +322,59 @@ pub fn decode_put_req_header(src: &[u8]) -> Option<(&str, u16, WireReader<'_>)> 
     }
     let tag_count = r.read_u16()?;
     Some((name, tag_count, r))
+}
+
+/// Encodes a [`store_svc_op::APPEND`] request: `(name: str16, data: bytes16)`.
+pub fn encode_append_req(dst: &mut [u8], name: &str, data: &[u8]) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut w = WireWriter::new(dst);
+    if !w.write_str16(name) || !w.write_bytes16(data) {
+        return None;
+    }
+    Some(w.finish())
+}
+
+/// Decodes a [`store_svc_op::APPEND`] request into `(name, data)`.
+pub fn decode_append_req(src: &[u8]) -> Option<(&str, &[u8])> {
+    let mut r = WireReader::new(src);
+    let name = r.read_str16()?;
+    if name.is_empty() {
+        return None;
+    }
+    let data = r.read_bytes16()?;
+    Some((name, data))
+}
+
+/// Encodes a [`store_svc_op::TAG_EDIT`] request: `(name: str16, add: kv_list, remove: kv_list)`.
+pub fn encode_tag_edit_req(
+    dst: &mut [u8],
+    name: &str,
+    add: &[(&str, &str)],
+    remove: &[(&str, &str)],
+) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut w = WireWriter::new(dst);
+    if !w.write_str16(name) || !w.write_kv_list(add) || !w.write_kv_list(remove) {
+        return None;
+    }
+    Some(w.finish())
+}
+
+/// Decodes the header of a [`store_svc_op::TAG_EDIT`] request, returning
+/// `(name, add_count, reader)` positioned at the first `add` `(key, val)` pair,
+/// followed by `remove: kv_list`.
+pub fn decode_tag_edit_req_header(src: &[u8]) -> Option<(&str, u16, WireReader<'_>)> {
+    let mut r = WireReader::new(src);
+    let name = r.read_str16()?;
+    if name.is_empty() {
+        return None;
+    }
+    let add_count = r.read_u16()?;
+    Some((name, add_count, r))
 }
 
 /// Encodes a [`store_svc_op::QUERY`] filter list (`kv_list`).
@@ -533,6 +598,89 @@ impl StoreServiceClient {
         } else {
             Ok(cqe.result as u64)
         }
+    }
+
+    /// Appends `data` to an unsealed named object `name` (`store_svc_op::APPEND`).
+    pub fn append(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        data: &[u8],
+    ) -> Result<(), i64> {
+        let slot_size = self.rpc.slab().slot_size();
+        let req_len = {
+            let dst = self
+                .rpc
+                .slab_mut()
+                .slot_slice_mut(STORE_REQ_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, slot_size)
+                .ok_or(errno::ERR_INVAL)?;
+            encode_append_req(dst, name, data).ok_or(errno::ERR_OVERFLOW)?
+        };
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            store_svc_op::APPEND,
+            ud,
+            STORE_REQ_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            req_len as u32,
+            [0; 4],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Adds `add` tags and removes `remove` tags on unsealed object `name`
+    /// (`store_svc_op::TAG_EDIT`), writing the updated `kv_list` into `out`
+    /// and returning its byte length.
+    pub fn tag_edit_raw(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        add: &[(&str, &str)],
+        remove: &[(&str, &str)],
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        let slot_size = self.rpc.slab().slot_size();
+        let req_len = {
+            let dst = self
+                .rpc
+                .slab_mut()
+                .slot_slice_mut(STORE_REQ_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, slot_size)
+                .ok_or(errno::ERR_INVAL)?;
+            encode_tag_edit_req(dst, name, add, remove).ok_or(errno::ERR_OVERFLOW)?
+        };
+        let max_resp = out.len().min(slot_size as usize);
+        if max_resp < 2 {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            store_svc_op::TAG_EDIT,
+            ud,
+            STORE_REQ_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            req_len as u32,
+            [max_resp as u64, 0, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, STORE_RESP_SLOT_IDX)?;
+        let len = (cqe.result as usize).min(max_resp);
+        if len > 0
+            && !self
+                .rpc
+                .slab()
+                .read_into(STORE_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..len])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(len)
     }
 
     /// Queries objects matching `filters` (`store_svc_op::QUERY`), writing the wire-encoded
@@ -880,6 +1028,29 @@ mod tests {
         assert_eq!(r.read_bytes16(), Some(&b"mode = 'strict'\n"[..]));
         assert_eq!(r.remaining(), 0);
 
+        // APPEND request roundtrip.
+        assert!(encode_append_req(&mut buf, "", b"x").is_none());
+        let an = encode_append_req(&mut buf, "notes.txt", b"++more").unwrap();
+        assert_eq!(decode_append_req(&buf[..an]), Some(("notes.txt", &b"++more"[..])));
+
+        // TAG_EDIT request roundtrip.
+        assert!(encode_tag_edit_req(&mut buf, "", &[], &[]).is_none());
+        let tn = encode_tag_edit_req(
+            &mut buf,
+            "notes.txt",
+            &[("env", "prod"), ("tag", "pinned")],
+            &[("tag", "draft")],
+        )
+        .unwrap();
+        let (tname, add_c, mut tr) = decode_tag_edit_req_header(&buf[..tn]).unwrap();
+        assert_eq!(tname, "notes.txt");
+        assert_eq!(add_c, 2);
+        assert_eq!(decode_kv_pair(&mut tr), Some(("env", "prod")));
+        assert_eq!(decode_kv_pair(&mut tr), Some(("tag", "pinned")));
+        assert_eq!(tr.read_u16(), Some(1));
+        assert_eq!(decode_kv_pair(&mut tr), Some(("tag", "draft")));
+        assert_eq!(tr.remaining(), 0);
+
         // Object & snapshot records roundtrip.
         let mut out = [0u8; 256];
         let mut w = WireWriter::new(&mut out);
@@ -1164,6 +1335,79 @@ mod tests {
                             }
                             _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
                         },
+                        store_svc_op::APPEND => match decode_append_req(&req_copy) {
+                            Some((name, extra)) => {
+                                match objects.iter_mut().find(|o| o.name == name) {
+                                    Some(obj) if obj.sealed => {
+                                        Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+                                    }
+                                    Some(obj) => {
+                                        obj.data.extend_from_slice(extra);
+                                        txg += 1;
+                                        Cqe::simple(sqe.user_data, errno::OK, 0)
+                                    }
+                                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                                }
+                            }
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        },
+                        store_svc_op::TAG_EDIT => match decode_tag_edit_req_header(&req_copy) {
+                            Some((name, add_c, mut r)) => {
+                                let mut adds = Vec::new();
+                                for _ in 0..add_c {
+                                    let (k, v) = decode_kv_pair(&mut r).unwrap();
+                                    adds.push((k.to_string(), v.to_string()));
+                                }
+                                let rem_c = r.read_u16().unwrap();
+                                let mut rems = Vec::new();
+                                for _ in 0..rem_c {
+                                    let (k, v) = decode_kv_pair(&mut r).unwrap();
+                                    rems.push((k.to_string(), v.to_string()));
+                                }
+                                match objects.iter_mut().find(|o| o.name == name) {
+                                    Some(obj) if obj.sealed => {
+                                        Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+                                    }
+                                    Some(obj) => {
+                                        for kv in adds {
+                                            if !obj.tags.contains(&kv) {
+                                                obj.tags.push(kv);
+                                            }
+                                        }
+                                        for kv in &rems {
+                                            obj.tags.retain(|t| t != kv);
+                                        }
+                                        let max_resp =
+                                            (sqe.args[0] as usize).clamp(2, SLAB_SLOT_SIZE as usize);
+                                        let mut out = vec![0u8; max_resp];
+                                        let mut w = WireWriter::new(&mut out);
+                                        let refs: Vec<(&str, &str)> = obj
+                                            .tags
+                                            .iter()
+                                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                                            .collect();
+                                        assert!(w.write_kv_list(&refs));
+                                        let len = w.finish();
+                                        assert!(server_slab.write_from(
+                                            STORE_RESP_SLOT_IDX,
+                                            0,
+                                            &out[..len]
+                                        ));
+                                        Cqe::slab(
+                                            sqe.user_data,
+                                            len as i64,
+                                            0,
+                                            SLAB_SLOT,
+                                            SLAB_GEN,
+                                            STORE_RESP_SLOT_IDX,
+                                            0,
+                                        )
+                                    }
+                                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                                }
+                            }
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        },
                         crate::SVC_OP_DESCRIBE => {
                             let desc = b"service  : store-svc\nprotocol : cairn.store.v1\n";
                             assert!(server_slab.write_from(sqe.slot_idx, 0, desc));
@@ -1221,21 +1465,50 @@ mod tests {
         let n = client.get(&mut sys, "alpha.bin", &mut get_buf).expect("GET failed");
         assert_eq!(&get_buf[..n], b"immutable-zero-copy-payload");
 
+        // APPEND + TAG_EDIT before sealing.
+        client
+            .append(&mut sys, "alpha.bin", b"-v2")
+            .expect("APPEND failed");
+        let n2 = client.get(&mut sys, "alpha.bin", &mut get_buf).expect("GET after APPEND failed");
+        assert_eq!(&get_buf[..n2], b"immutable-zero-copy-payload-v2");
+
+        let mut tbuf = [0u8; 256];
+        let tlen = client
+            .tag_edit_raw(
+                &mut sys,
+                "alpha.bin",
+                &[("env", "ci")],
+                &[("tag", "pkg")],
+                &mut tbuf,
+            )
+            .expect("TAG_EDIT failed");
+        let mut tr = WireReader::new(&tbuf[..tlen]);
+        assert_eq!(tr.read_u16(), Some(1));
+        assert_eq!(decode_kv_pair(&mut tr), Some(("env", "ci")));
+
         // Unsealed object must be rejected by MAP_SEALED with ERR_PERM.
         assert_eq!(
             client.map_sealed(&mut sys, "alpha.bin", 0x55),
             Err(errno::ERR_PERM)
         );
 
-        // Seal it, then MAP_SEALED succeeds and DELETE is rejected with ERR_PERM.
+        // Seal it, then MAP_SEALED succeeds and DELETE / APPEND / TAG_EDIT are rejected with ERR_PERM.
         client.seal(&mut sys, "alpha.bin").expect("SEAL failed");
         let grant = client
             .map_sealed(&mut sys, "alpha.bin", 0x55)
             .expect("MAP_SEALED failed");
-        assert_eq!(grant.byte_len, b"immutable-zero-copy-payload".len());
+        assert_eq!(grant.byte_len, b"immutable-zero-copy-payload-v2".len());
         assert_eq!(grant.page_count, 1);
         assert_eq!(grant.grant_id, 0x55 ^ 0x100);
         assert_eq!(client.delete(&mut sys, "alpha.bin"), Err(errno::ERR_PERM));
+        assert_eq!(
+            client.append(&mut sys, "alpha.bin", b"nope"),
+            Err(errno::ERR_PERM)
+        );
+        assert_eq!(
+            client.tag_edit_raw(&mut sys, "alpha.bin", &[("k", "v")], &[], &mut tbuf),
+            Err(errno::ERR_PERM)
+        );
 
         // Query + Snapshots + Info + Describe + Shutdown.
         let mut qbuf = [0u8; 512];

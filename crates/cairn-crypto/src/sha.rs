@@ -1,5 +1,5 @@
-//! Pure `#![no_std]` SHA-256, SHA-512 (FIPS 180-4), HMAC-SHA256 (RFC 2104),
-//! and HKDF-SHA256 (RFC 5869).
+//! Pure `#![no_std]` SHA-256, SHA-384, SHA-512 (FIPS 180-4), HMAC-SHA256/384 (RFC 2104),
+//! and HKDF-SHA256/384 (RFC 5869).
 
 use alloc::vec::Vec;
 
@@ -288,13 +288,17 @@ impl Default for Sha512 {
 }
 
 impl Sha512 {
-    pub const fn new() -> Self {
+    const fn new_with_iv(state: [u64; 8]) -> Self {
         Self {
-            state: SHA512_IV,
+            state,
             buf: [0u8; 128],
             buf_len: 0,
             total_len: 0,
         }
+    }
+
+    pub const fn new() -> Self {
+        Self::new_with_iv(SHA512_IV)
     }
 
     fn compress(state: &mut [u64; 8], block: &[u8; 128]) {
@@ -414,6 +418,126 @@ pub fn sha512(data: &[u8]) -> [u8; 64] {
     h.finalize()
 }
 
+// ============================================================================
+// SHA-384, HMAC-SHA384 & HKDF-SHA384 (FIPS 180-4, RFC 2104, RFC 5869)
+// ============================================================================
+
+const SHA384_IV: [u64; 8] = [
+    0xcbbb9d5dc1059ed8,
+    0x629a292a367cd507,
+    0x9159015a3070dd17,
+    0x152fecd8f70e5939,
+    0x67332667ffc00b31,
+    0x8eb44a8768581511,
+    0xdb0c2e0d64f98fa7,
+    0x47b5481dbefa4fa4,
+];
+
+/// Incremental FIPS 180-4 SHA-384 hasher (cloneable for TLS 1.3 transcript snapshots).
+///
+/// Reuses SHA-512's 128-byte block compression function with FIPS 180-4 §5.3.4 IVs
+/// and truncates the finalized state to 48 bytes.
+#[derive(Clone)]
+pub struct Sha384 {
+    inner: Sha512,
+}
+
+impl Default for Sha384 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha384 {
+    /// Creates a fresh SHA-384 hasher initialized to the FIPS 180-4 IV.
+    pub const fn new() -> Self {
+        Self {
+            inner: Sha512::new_with_iv(SHA384_IV),
+        }
+    }
+
+    /// Feeds `data` into the SHA-384 hash state.
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    /// Finalizes the hash and returns the 48-byte digest.
+    pub fn finalize(self) -> [u8; 48] {
+        let full = self.inner.finalize();
+        let mut out = [0u8; 48];
+        out.copy_from_slice(&full[..48]);
+        out
+    }
+}
+
+/// Computes the one-shot SHA-384 digest of `data`.
+pub fn sha384(data: &[u8]) -> [u8; 48] {
+    let mut h = Sha384::new();
+    h.update(data);
+    h.finalize()
+}
+
+/// Computes `HMAC-SHA384(key, data)` (RFC 2104, 128-byte block size).
+pub fn hmac_sha384(key: &[u8], data: &[u8]) -> [u8; 48] {
+    let mut k_block = [0u8; 128];
+    if key.len() > 128 {
+        let hashed = sha384(key);
+        k_block[..48].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; 128];
+    let mut opad = [0x5Cu8; 128];
+    for i in 0..128 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+
+    let mut inner = Sha384::new();
+    inner.update(&ipad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha384::new();
+    outer.update(&opad);
+    outer.update(&inner_digest);
+    outer.finalize()
+}
+
+/// Computes `HKDF-Extract(salt, ikm)` with SHA-384 (RFC 5869 §2.2).
+pub fn hkdf_extract_sha384(salt: &[u8], ikm: &[u8]) -> [u8; 48] {
+    if salt.is_empty() {
+        hmac_sha384(&[0u8; 48], ikm)
+    } else {
+        hmac_sha384(salt, ikm)
+    }
+}
+
+/// Computes `HKDF-Expand(prk, info, out.len())` with SHA-384 (RFC 5869 §2.3).
+pub fn hkdf_expand_sha384(prk: &[u8; 48], info: &[u8], out: &mut [u8]) {
+    let mut t_prev: [u8; 48] = [0u8; 48];
+    let mut t_len = 0usize;
+    let mut written = 0usize;
+    let mut counter = 1u8;
+
+    while written < out.len() {
+        let mut msg = Vec::with_capacity(t_len + info.len() + 1);
+        msg.extend_from_slice(&t_prev[..t_len]);
+        msg.extend_from_slice(info);
+        msg.push(counter);
+
+        t_prev = hmac_sha384(prk, &msg);
+        t_len = 48;
+
+        let take = (out.len() - written).min(48);
+        out[written..written + take].copy_from_slice(&t_prev[..take]);
+        written += take;
+        counter = counter.wrapping_add(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,6 +609,99 @@ mod tests {
             hex(
                 "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018\
                  501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"
+            )
+            .as_slice()
+        );
+    }
+
+    #[test]
+    fn sha384_fips180_4_vectors() {
+        assert_eq!(
+            sha384(b"").as_slice(),
+            hex(
+                "38b060a751ac96384cd9327eb1b1e36a21fdb71114be0743\
+                 4c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+            )
+            .as_slice()
+        );
+        assert_eq!(
+            sha384(b"abc").as_slice(),
+            hex(
+                "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded163\
+                 1a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+            )
+            .as_slice()
+        );
+        assert_eq!(
+            sha384(b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu").as_slice(),
+            hex(
+                "09330c33f71147e83d192fc782cd1b4753111b173b3b05d2\
+                 2fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039"
+            )
+            .as_slice()
+        );
+
+        // Streaming update matches one-shot.
+        let mut h = Sha384::new();
+        h.update(b"ab");
+        h.update(b"c");
+        assert_eq!(h.finalize(), sha384(b"abc"));
+    }
+
+    #[test]
+    fn hmac_and_hkdf_sha384_rfc_vectors() {
+        // RFC 4231 Test Case 1
+        assert_eq!(
+            hmac_sha384(&[0x0bu8; 20], b"Hi There").as_slice(),
+            hex(
+                "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec6\
+                 82aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6"
+            )
+            .as_slice()
+        );
+        // RFC 4231 Test Case 2
+        assert_eq!(
+            hmac_sha384(b"Jefe", b"what do ya want for nothing?").as_slice(),
+            hex(
+                "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47\
+                 e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649"
+            )
+            .as_slice()
+        );
+        // RFC 4231 Test Case 6: 131-byte key (> 128-byte SHA-384 block size)
+        assert_eq!(
+            hmac_sha384(
+                &[0xaau8; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            )
+            .as_slice(),
+            hex(
+                "4ece084485813e9088d2c63a041bc5b44f9ef1012a2b588f\
+                 3cd11f05033ac4c60c2ef6ab4030fe8296248df163f44952"
+            )
+            .as_slice()
+        );
+
+        // HKDF-SHA-384 extract + multi-block expand.
+        let ikm = hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
+        let salt = hex("000102030405060708090a0b0c");
+        let info = hex("f0f1f2f3f4f5f6f7f8f9");
+        let prk = hkdf_extract_sha384(&salt, &ikm);
+        assert_eq!(
+            prk.as_slice(),
+            hex(
+                "704b39990779ce1dc548052c7dc39f303570dd13fb39f7ac\
+                 c564680bef80e8dec70ee9a7e1f3e293ef68eceb072a5ade"
+            )
+            .as_slice()
+        );
+        let mut okm = [0u8; 64];
+        hkdf_expand_sha384(&prk, &info, &mut okm);
+        assert_eq!(
+            okm.as_slice(),
+            hex(
+                "9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f7\
+                 48b6457763e4f0204fc5d95d1da3e62587b22eb8943d0fab6bb631a2fe9df1a6"
             )
             .as_slice()
         );

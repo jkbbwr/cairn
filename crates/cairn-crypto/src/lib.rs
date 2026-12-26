@@ -2,13 +2,14 @@
 //! Pure `#![no_std]` cryptographic primitives and X.509/ASN.1 DER parser for Cairn OS.
 //!
 //! Zero external dependencies; requires only `core` + `alloc`:
-//! - [`sha`]: SHA-256, SHA-512 (FIPS 180-4), HMAC-SHA256 (RFC 2104), HKDF-SHA256 (RFC 5869).
-//! - [`aead`]: ChaCha20-Poly1305 (RFC 8439) and AES-128-GCM (FIPS 197 + NIST SP 800-38D).
+//! - [`sha`]: SHA-256, SHA-384, SHA-512 (FIPS 180-4), HMAC-SHA256/384 (RFC 2104), HKDF-SHA256/384 (RFC 5869).
+//! - [`aead`]: ChaCha20-Poly1305 (RFC 8439), AES-128-GCM, and AES-256-GCM (FIPS 197 + NIST SP 800-38D).
 //! - [`x25519`]: X25519 key agreement over `Curve25519` (RFC 7748).
 //! - [`ed25519`]: Ed25519 signatures (RFC 8032).
 //! - [`p256`]: ECDSA P-256 (`secp256r1` + SHA-256) verification.
+//! - [`p384`]: ECDSA P-384 (`secp384r1` + SHA-384) verification.
 //! - [`x509`]: Strict ASN.1 DER / X.509v3 certificate parser and chain verifier.
-//! - [`roots`]: Curated bundle of widely-trusted ECDSA P-256 WebPKI root CA certificates.
+//! - [`roots`]: Curated bundle of widely-trusted ECDSA P-256 & P-384 WebPKI root CA certificates.
 
 extern crate alloc;
 
@@ -18,6 +19,7 @@ extern crate std;
 pub mod aead;
 pub mod ed25519;
 pub mod p256;
+pub mod p384;
 pub mod roots;
 pub mod sha;
 pub mod x25519;
@@ -158,22 +160,35 @@ pub(crate) mod test_hex {
         out.copy_from_slice(&v);
         out
     }
+
+    pub(crate) fn hex48(s: &str) -> [u8; 48] {
+        let v = hex(s);
+        let mut out = [0u8; 48];
+        out.copy_from_slice(&v);
+        out
+    }
 }
 
 pub use aead::{
-    AEAD_TAG_LEN, aes128_encrypt_block, aes128_gcm_open, aes128_gcm_seal, chacha20_block,
-    chacha20_poly1305_open, chacha20_poly1305_seal, chacha20_xor, poly1305_mac,
+    AEAD_TAG_LEN, aes128_encrypt_block, aes128_gcm_open, aes128_gcm_seal, aes256_encrypt_block,
+    aes256_gcm_open, aes256_gcm_seal, chacha20_block, chacha20_poly1305_open,
+    chacha20_poly1305_seal, chacha20_xor, poly1305_mac,
 };
 pub use ed25519::{ed25519_public_key, ed25519_sign, ed25519_verify};
-pub use p256::ecdsa_p256_verify;
+pub use p256::{ecdsa_p256_verify, ecdsa_p256_verify_digest};
+pub use p384::{ecdsa_p384_verify, ecdsa_p384_verify_message, ecdsa_p384_verify_slices};
 pub use roots::{DEFAULT_ROOT_CAS, EmbeddedRootCa, default_root_ca_ders};
-pub use sha::{Sha256, Sha512, hkdf_expand, hkdf_extract, hmac_sha256, sha256, sha512};
+pub use sha::{
+    Sha256, Sha384, Sha512, hkdf_expand, hkdf_expand_sha384, hkdf_extract, hkdf_extract_sha384,
+    hmac_sha256, hmac_sha384, sha256, sha384, sha512,
+};
 pub use x25519::{X25519_BASEPOINT, x25519, x25519_public_key};
 pub use x509::{
-    DerElem, DerReader, OID_COMMON_NAME, OID_EC_PUBLIC_KEY, OID_ECDSA_WITH_SHA256, OID_ED25519,
-    OID_EXT_BASIC_CONSTRAINTS, OID_EXT_SUBJECT_ALT_NAME, OID_PRIME256V1, SignatureAlgorithm,
-    SubjectPublicKey, TAG_BIT_STRING, TAG_BOOLEAN, TAG_GENERALIZED_TIME, TAG_IA5_STRING,
-    TAG_INTEGER, TAG_NULL, TAG_OCTET_STRING, TAG_OID, TAG_PRINTABLE_STRING, TAG_SEQUENCE, TAG_SET,
-    TAG_TELETEX_STRING, TAG_UTC_TIME, TAG_UTF8_STRING, X509Certificate, dns_hostname_matches,
-    parse_ecdsa_sig_der, parse_x509_time, verify_cert_chain,
+    DerElem, DerReader, OID_COMMON_NAME, OID_EC_PUBLIC_KEY, OID_ECDSA_WITH_SHA256,
+    OID_ECDSA_WITH_SHA384, OID_ED25519, OID_EXT_BASIC_CONSTRAINTS, OID_EXT_SUBJECT_ALT_NAME,
+    OID_PRIME256V1, OID_SECP384R1, SignatureAlgorithm, SubjectPublicKey, TAG_BIT_STRING,
+    TAG_BOOLEAN, TAG_GENERALIZED_TIME, TAG_IA5_STRING, TAG_INTEGER, TAG_NULL, TAG_OCTET_STRING,
+    TAG_OID, TAG_PRINTABLE_STRING, TAG_SEQUENCE, TAG_SET, TAG_TELETEX_STRING, TAG_UTC_TIME,
+    TAG_UTF8_STRING, X509Certificate, dns_hostname_matches, parse_ecdsa_sig_der,
+    parse_ecdsa_sig_der_48, parse_x509_time, verify_cert_chain,
 };

@@ -14,10 +14,14 @@ use cairn_net::{Ipv4Addr, NetStack, VirtioNetDriver};
 use cairn_rt::{InflightSlotSet, RingConsumer};
 use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes};
 use cairn_store::CairnStore;
+use cairn_svc::store_svc::{
+    StoreServiceClient, decode_kv_pair, decode_obj_record_header, decode_snap_record,
+};
 use cairn_svc::{
-    LAUNCH_FLAG_INTERACTIVE, LAUNCH_SLAB_SLOT_IDX, LaunchGrant, LaunchProp, TtyServiceClient,
-    WireWriter, decode_store_name_req, decode_store_query_req, decode_store_tag_req,
-    encode_launch_block_with_props, encode_store_obj_summary, encode_store_snap_summary, proc_op,
+    LAUNCH_FLAG_INTERACTIVE, LAUNCH_SLAB_SLOT_IDX, LaunchGrant, LaunchProp, NetServiceClient,
+    TtyServiceClient, WireReader, WireWriter, decode_store_name_req, decode_store_query_req,
+    decode_store_tag_req, encode_launch_block_with_props, encode_store_obj_summary,
+    encode_store_snap_summary, proc_op,
 };
 use cairn_test::{
     CapId, Console, Cqe, DomainTelemetry, PAGE_SIZE, SlabView, Sqe, SystemRing, TrustTier,
@@ -1545,7 +1549,9 @@ pub(crate) struct ShellProcIo<'a> {
     pub(crate) blk: &'a mut Option<(VirtioBlkDriver, FatVolume)>,
     pub(crate) ext4: &'a mut Option<Ext4Volume<VirtioBlkDriver>>,
     pub(crate) store: &'a mut Option<CairnStore<VirtioBlkDriver>>,
+    pub(crate) store_svc: &'a mut Option<(StoreServiceClient, CapId, CapId)>,
     pub(crate) net: &'a mut Option<NetStack<VirtioNetDriver>>,
+    pub(crate) net_svc: &'a mut Option<(NetServiceClient, CapId, CapId)>,
     pub(crate) tracked: &'a mut Vec<TrackedDomain>,
     pub(crate) allow_sys_ops: bool,
     pub(crate) capture_stdout: Option<&'a mut String>,
@@ -1628,6 +1634,12 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         name: &str,
     ) -> Result<Vec<u8>, i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let mut buf = vec![0u8; 4096];
+            let n = svc.get(sys, name, &mut buf)?;
+            buf.truncate(n);
+            return Ok(buf);
+        }
         ensure_store_opt(self.store, sys, next_ud)?;
         let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
         let meta = store.find_by_name(name).ok_or(errno::ERR_INVAL)?;
@@ -1642,6 +1654,9 @@ impl ProcIo for ShellProcIo<'_> {
         name: &str,
         data: &[u8],
     ) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            return svc.put(sys, name, &[], data).map(|_| ());
+        }
         ensure_store_opt(self.store, sys, next_ud)?;
         let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
         store.put_named(name, &[], data).map(|_| ())
@@ -1653,6 +1668,47 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         filter: Option<&str>,
     ) -> Result<Vec<ProcStoreObj>, i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let mut kv_filters: Vec<(&str, &str)> = Vec::new();
+            let mut bare_keys: Vec<&str> = Vec::new();
+            if let Some(raw) = filter {
+                for tok in raw.split_whitespace() {
+                    if let Some((k, v)) = tok.split_once('=') {
+                        if !k.is_empty() {
+                            kv_filters.push((k, v));
+                        }
+                    } else if !tok.is_empty() {
+                        bare_keys.push(tok);
+                    }
+                }
+            }
+            let mut buf = vec![0u8; 4096];
+            let len = svc.query_raw(sys, &kv_filters, &mut buf)?;
+            let mut r = WireReader::new(&buf[..len]);
+            let count = r.read_u16().ok_or(errno::ERR_INVAL)?;
+            let mut out = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let hdr = decode_obj_record_header(&mut r).ok_or(errno::ERR_INVAL)?;
+                let mut tags = Vec::with_capacity(hdr.tag_count as usize);
+                for _ in 0..hdr.tag_count {
+                    let (k, v) = decode_kv_pair(&mut r).ok_or(errno::ERR_INVAL)?;
+                    tags.push((String::from(k), String::from(v)));
+                }
+                let matches_bare = bare_keys.iter().all(|bk| {
+                    hdr.name == *bk || tags.iter().any(|(k, _)| k.as_str() == *bk)
+                });
+                if matches_bare {
+                    out.push(ProcStoreObj {
+                        id: hdr.id,
+                        name: String::from(hdr.name),
+                        size: hdr.size,
+                        sealed: hdr.sealed,
+                        tags,
+                    });
+                }
+            }
+            return Ok(out);
+        }
         ensure_store_opt(self.store, sys, next_ud)?;
         let store = self.store.as_ref().ok_or(errno::ERR_INVAL)?;
         Ok(store_query_objects(store, filter))
@@ -1666,6 +1722,43 @@ impl ProcIo for ShellProcIo<'_> {
         key: &str,
         value: Option<&str>,
     ) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let mut resp = [0u8; 512];
+            return match value {
+                Some(v) => svc.tag_edit_raw(sys, name, &[(key, v)], &[], &mut resp).map(|_| ()),
+                None => {
+                    let mut qbuf = vec![0u8; 4096];
+                    let qlen = svc.query_raw(sys, &[("name", name)], &mut qbuf)?;
+                    let mut r = WireReader::new(&qbuf[..qlen]);
+                    let count = r.read_u16().ok_or(errno::ERR_INVAL)?;
+                    let mut to_remove: Vec<String> = Vec::new();
+                    let mut found = false;
+                    for _ in 0..count {
+                        let hdr = decode_obj_record_header(&mut r).ok_or(errno::ERR_INVAL)?;
+                        let is_match = hdr.name == name;
+                        for _ in 0..hdr.tag_count {
+                            let (k, v) = decode_kv_pair(&mut r).ok_or(errno::ERR_INVAL)?;
+                            if is_match && k == key {
+                                to_remove.push(String::from(v));
+                            }
+                        }
+                        if is_match {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        return Err(errno::ERR_INVAL);
+                    }
+                    let rem_refs: Vec<(&str, &str)> = to_remove
+                        .iter()
+                        .map(|v| (key, v.as_str()))
+                        .collect();
+                    svc.tag_edit_raw(sys, name, &[], &rem_refs, &mut resp)
+                        .map(|_| ())
+                }
+            };
+        }
         ensure_store_opt(self.store, sys, next_ud)?;
         let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
         store_tag_object(store, name, key, value)
@@ -1677,6 +1770,9 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         name: &str,
     ) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            return svc.seal(sys, name);
+        }
         ensure_store_opt(self.store, sys, next_ud)?;
         let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
         let id = store.find_by_name(name).ok_or(errno::ERR_INVAL)?.id;
@@ -1689,6 +1785,9 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         name: &str,
     ) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            return svc.delete(sys, name);
+        }
         ensure_store_opt(self.store, sys, next_ud)?;
         let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
         let id = store.find_by_name(name).ok_or(errno::ERR_INVAL)?.id;
@@ -1701,6 +1800,9 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         label: &str,
     ) -> Result<u64, i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            return svc.snap_create(sys, label);
+        }
         ensure_store_opt(self.store, sys, next_ud)?;
         let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
         store.snapshot(label)
@@ -1711,6 +1813,22 @@ impl ProcIo for ShellProcIo<'_> {
         sys: &mut SystemRing,
         next_ud: &mut u64,
     ) -> Result<Vec<ProcStoreSnap>, i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let mut buf = vec![0u8; 4096];
+            let len = svc.snap_list_raw(sys, &mut buf)?;
+            let mut r = WireReader::new(&buf[..len]);
+            let count = r.read_u16().ok_or(errno::ERR_INVAL)?;
+            let mut out = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let s = decode_snap_record(&mut r).ok_or(errno::ERR_INVAL)?;
+                out.push(ProcStoreSnap {
+                    id: s.txg,
+                    name: String::from(s.name),
+                    object_count: s.object_count as u64,
+                });
+            }
+            return Ok(out);
+        }
         ensure_store_opt(self.store, sys, next_ud)?;
         let store = self.store.as_ref().ok_or(errno::ERR_INVAL)?;
         Ok(store
@@ -1730,6 +1848,9 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         label: &str,
     ) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            return svc.rollback(sys, label);
+        }
         ensure_store_opt(self.store, sys, next_ud)?;
         let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
         store.rollback(label)
@@ -1868,6 +1989,9 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         hostname: &str,
     ) -> Result<[u8; 4], i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            return svc.dns_resolve(sys, hostname, None);
+        }
         ensure_net_opt(self.net, sys, next_ud)?;
         let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
         let ip = stack.dns_resolve(Ipv4Addr::QEMU_DNS, hostname, 200_000, || {
@@ -1883,6 +2007,9 @@ impl ProcIo for ShellProcIo<'_> {
         ip: [u8; 4],
         port: u16,
     ) -> Result<u32, i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            return svc.tcp_connect(sys, ip, port, 200_000);
+        }
         ensure_net_opt(self.net, sys, next_ud)?;
         let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
         let cid = stack.tcp_connect(Ipv4Addr(ip), port, 200_000, || {
@@ -1897,6 +2024,9 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         port: u16,
     ) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            return svc.tcp_listen(sys, port);
+        }
         ensure_net_opt(self.net, sys, next_ud)?;
         let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
         stack.tcp_listen(port);
@@ -1910,6 +2040,13 @@ impl ProcIo for ShellProcIo<'_> {
         port: u16,
         max_polls: u32,
     ) -> Result<(u32, [u8; 4], u16), i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            let polls = max_polls.clamp(1, 200_000);
+            return match svc.tcp_accept(sys, port, polls)? {
+                Some(acc) => Ok((acc.conn_id, acc.peer_ip, acc.peer_port)),
+                None => Err(errno::ERR_AGAIN),
+            };
+        }
         ensure_net_opt(self.net, sys, next_ud)?;
         let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
         let polls = (max_polls as usize).clamp(1, 200_000);
@@ -1933,6 +2070,9 @@ impl ProcIo for ShellProcIo<'_> {
         conn_id: u32,
         data: &[u8],
     ) -> Result<usize, i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            return svc.tcp_send(sys, conn_id, data);
+        }
         ensure_net_opt(self.net, sys, next_ud)?;
         let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
         stack.tcp_send(conn_id as usize, data)
@@ -1945,6 +2085,9 @@ impl ProcIo for ShellProcIo<'_> {
         conn_id: u32,
         out: &mut [u8],
     ) -> Result<usize, i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            return svc.tcp_recv(sys, conn_id, 200_000, out);
+        }
         ensure_net_opt(self.net, sys, next_ud)?;
         let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
         stack.tcp_recv_into(conn_id as usize, out, 200_000, || {
@@ -1958,6 +2101,9 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         conn_id: u32,
     ) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            return svc.tcp_close(sys, conn_id);
+        }
         ensure_net_opt(self.net, sys, next_ud)?;
         let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
         stack.tcp_close(conn_id as usize)
@@ -1972,6 +2118,9 @@ impl ProcIo for ShellProcIo<'_> {
         src_port: u16,
         data: &[u8],
     ) -> Result<usize, i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            return svc.udp_send(sys, dst_ip, dst_port, src_port, data);
+        }
         ensure_net_opt(self.net, sys, next_ud)?;
         let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
         stack.udp_send(Ipv4Addr(dst_ip), src_port, dst_port, data, || {
@@ -1987,6 +2136,12 @@ impl ProcIo for ShellProcIo<'_> {
         local_port: u16,
         out: &mut [u8],
     ) -> Result<(usize, [u8; 4], u16), i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            return match svc.udp_recv(sys, local_port, 50_000, out)? {
+                Some((src_ip, src_port, n)) => Ok((n, src_ip, src_port)),
+                None => Err(errno::ERR_AGAIN),
+            };
+        }
         ensure_net_opt(self.net, sys, next_ud)?;
         let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
         for _ in 0..50_000 {

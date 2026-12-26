@@ -1,10 +1,11 @@
 #![no_std]
 #![no_main]
 
-//! Cairn OS isolated out-of-process VirtIO-PCI block driver service (`blk-svc`).
+//! Cairn OS isolated out-of-process PCIe block driver service (`blk-svc`).
 //!
-//! Runs in its own isolated `VSpace` and native hardware `IommuDomain`, serving
-//! zero-copy SPSC block I/O requests (`ATTACH`, `INFO`, `READ_SECTOR`,
+//! Runs in its own isolated `VSpace` and native hardware `IommuDomain`, supporting
+//! both VirtIO-PCI (`virtio-blk`) and PCIe NVMe 1.4 (`nvme`) storage controllers and
+//! serving zero-copy SPSC block I/O requests (`ATTACH`, `INFO`, `READ_SECTOR`,
 //! `WRITE_SECTOR`, `FLUSH`, `SHUTDOWN`, `SVC_OP_DESCRIBE`) over a shared
 //! `BufferSlab` and Dekker doorbell/ActiveBitmap wakeup channel.
 
@@ -13,15 +14,24 @@ use core::ptr;
 
 use cairn_abi::iommu_kind;
 use cairn_fs::{SECTOR_SIZE, VirtioBlkDriver, virtio::DMA_LEN};
-use cairn_rt::{CapId, Cqe, PAGE_SIZE, Sqe, UserBootstrap, errno, opcode};
+use cairn_nvme::{DEFAULT_DMA_IOVA as NVME_DMA_IOVA, NvmeDriver};
+use cairn_rt::{CapId, Cqe, PAGE_SIZE, Sqe, SystemRing, UserBootstrap, errno, opcode};
+use cairn_std::DemandZeroHeap;
 use cairn_svc::{
     BLK_SVC_SHUTDOWN_MARKER, DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, RpcServer,
     SVC_OP_DESCRIBE, ServerAction, TextWriter, blk_op,
 };
 
+#[global_allocator]
+static HEAP: DemandZeroHeap = DemandZeroHeap::new();
+
 const BAR_MAP_BASE_VA: u64 = 0x0000_0000_0700_0000;
 const DMA_VA: u64 = 0x0000_0000_0A00_0000;
 const DMA_IOVA: u64 = 0x0000_0000_2200_0000;
+
+/// High-bit flag in `blk_op::ATTACH` `args[0]` selecting PCIe NVMe 1.4 controller attachment
+/// (`ordinal = args[0] & !BLK_ATTACH_NVME_FLAG`) instead of VirtIO-PCI block.
+const BLK_ATTACH_NVME_FLAG: u64 = 1 << 31;
 
 const SYS_UD_DOORBELL_BASE: u64 = 0x6000_0000_0000_0000;
 const FAIL_MARKER_BASE: u64 = 0xDEAD_BEEF_0000_0600;
@@ -35,12 +45,82 @@ fn iommu_name(kind: u32) -> &'static str {
     }
 }
 
-fn write_describe(dst: &mut [u8], sectors: u64, kind: u32, requests_served: u64) -> usize {
+enum BlkBackend {
+    Virtio(VirtioBlkDriver),
+    Nvme(NvmeDriver),
+}
+
+impl BlkBackend {
+    #[inline]
+    fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Virtio(_) => "virtio-blk",
+            Self::Nvme(_) => "nvme",
+        }
+    }
+
+    #[inline]
+    fn capacity_sectors(&self) -> u64 {
+        match self {
+            Self::Virtio(d) => d.capacity_sectors(),
+            Self::Nvme(d) => d.capacity_sectors(),
+        }
+    }
+
+    #[inline]
+    fn iommu_kind(&self) -> u32 {
+        match self {
+            Self::Virtio(d) => d.iommu_kind(),
+            Self::Nvme(d) => d.iommu_kind(),
+        }
+    }
+
+    #[inline]
+    fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
+        match self {
+            Self::Virtio(d) => d.read_sector(lba, buf),
+            Self::Nvme(d) => d.read_sector(lba, buf),
+        }
+    }
+
+    #[inline]
+    fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+        match self {
+            Self::Virtio(d) => d.write_sector(lba, buf),
+            Self::Nvme(d) => d.write_sector(lba, buf),
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) -> Result<(), i64> {
+        match self {
+            Self::Virtio(d) => d.flush(),
+            Self::Nvme(d) => d.flush(),
+        }
+    }
+
+    fn shutdown_and_unmap(self, sys: &mut SystemRing, next_ud: &mut u64) -> Result<(), i64> {
+        match self {
+            Self::Virtio(d) => d.shutdown_and_unmap(sys, next_ud),
+            Self::Nvme(d) => d.shutdown_and_unmap(sys, next_ud),
+        }
+    }
+}
+
+fn write_describe(
+    dst: &mut [u8],
+    backend: &str,
+    sectors: u64,
+    kind: u32,
+    requests_served: u64,
+) -> usize {
     let mut w = TextWriter::new(dst);
     w.write_str("service  : blk-svc\n");
     w.write_str("protocol : cairn.blk.v1\n");
+    w.write_str("backend  : ");
+    w.write_str(backend);
     w.write_str(
-        "ops      : ATTACH(1) INFO(2) READ_SECTOR(3) WRITE_SECTOR(4) FLUSH(5) SHUTDOWN(6) DESCRIBE(65535)\n",
+        "\nops      : ATTACH(1) INFO(2) READ_SECTOR(3) WRITE_SECTOR(4) FLUSH(5) SHUTDOWN(6) DESCRIBE(65535)\n",
     );
     w.write_str("sectors  : ");
     w.write_u64(sectors);
@@ -59,7 +139,7 @@ fn bump_ud(seq: &mut u64) -> u64 {
 }
 
 struct BlkState {
-    driver: Option<VirtioBlkDriver>,
+    driver: Option<BlkBackend>,
     next_ud: u64,
     requests_served: u64,
 }
@@ -122,14 +202,31 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     if st.driver.is_some() {
                         Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0)
                     } else {
-                        match VirtioBlkDriver::probe_nth(
-                            sys,
-                            &mut st.next_ud,
-                            sqe.args[0] as usize,
-                            BAR_MAP_BASE_VA,
-                            DMA_VA,
-                            DMA_IOVA,
-                        ) {
+                        let raw_arg = sqe.args[0];
+                        let attach_res: Result<BlkBackend, i64> =
+                            if (raw_arg & BLK_ATTACH_NVME_FLAG) != 0 {
+                                let ordinal = (raw_arg & !BLK_ATTACH_NVME_FLAG) as usize;
+                                NvmeDriver::probe_nth(
+                                    sys,
+                                    &mut st.next_ud,
+                                    ordinal,
+                                    BAR_MAP_BASE_VA,
+                                    0,
+                                    NVME_DMA_IOVA,
+                                )
+                                .map(BlkBackend::Nvme)
+                            } else {
+                                VirtioBlkDriver::probe_nth(
+                                    sys,
+                                    &mut st.next_ud,
+                                    raw_arg as usize,
+                                    BAR_MAP_BASE_VA,
+                                    DMA_VA,
+                                    DMA_IOVA,
+                                )
+                                .map(BlkBackend::Virtio)
+                            };
+                        match attach_res {
                             Ok(drv) => {
                                 let cap = drv.capacity_sectors() as i64;
                                 let kind = drv.iommu_kind();
@@ -254,13 +351,17 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 },
 
                 SVC_OP_DESCRIBE => {
-                    let (sectors, kind) = match st.driver.as_ref() {
-                        Some(drv) => (drv.capacity_sectors(), drv.iommu_kind()),
-                        None => (0, iommu_kind::IDENTITY_FALLBACK),
+                    let (backend, sectors, kind) = match st.driver.as_ref() {
+                        Some(drv) => (
+                            drv.backend_name(),
+                            drv.capacity_sectors(),
+                            drv.iommu_kind(),
+                        ),
+                        None => ("unattached", 0, iommu_kind::IDENTITY_FALLBACK),
                     };
                     let reqs = st.requests_served;
                     srv.handle_describe(&sqe, err, DEFAULT_DESCRIBE_MAX_LEN, |dst| {
-                        write_describe(dst, sectors, kind, reqs)
+                        write_describe(dst, backend, sectors, kind, reqs)
                     })
                 }
 

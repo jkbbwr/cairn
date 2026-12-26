@@ -25,7 +25,12 @@ use cairn_sh::{
 };
 use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, TarArchive, spawn_elf_from_bytes};
 use cairn_store::CairnStore;
-use cairn_svc::{BrokerClient, LaunchProp, LaunchPropValue, TtyServiceClient};
+use cairn_svc::store_svc::{
+    StoreServiceClient, decode_kv_pair, decode_obj_record_header, decode_snap_record,
+};
+use cairn_svc::{
+    BrokerClient, LaunchProp, LaunchPropValue, NetServiceClient, TtyServiceClient, WireReader,
+};
 use cairn_test::{
     CapId, Console, ConsumerControl, Cqe, DomainTelemetry, FLIGHT_RECORDER_SLOTS, FlightRecord,
     FlightRecorderPage, PAGE_SIZE, ProducerControl, SlabView, Sqe, SystemRing, TestSuite,
@@ -44,9 +49,10 @@ use crate::supervisor::{
 };
 use crate::tests::run_all_tests;
 use crate::{
-    BROKER_RING_VA, CAP_SH_ENDPOINT, CAP_SHELL_USER_QUOTA, INPUT_POLL_SLICE_NS, MAX_PCI_DEVICES,
-    RING_TAP_BASE_VA, SH_IPC_GROUP, SH_RING_VA, SHELL_FLIGHT_SCRATCH_VA, SHELL_QUOTA_SLOT_END,
-    SHELL_QUOTA_SLOT_START, SHELL_TELEMETRY_SCRATCH_VA, TTY_SVC_RING_VA, bump_ud,
+    BROKER_RING_VA, CAP_SH_ENDPOINT, CAP_SHELL_STORE_ENDPOINT, CAP_SHELL_USER_QUOTA,
+    INPUT_POLL_SLICE_NS, MAX_PCI_DEVICES, NET_SVC_RING_VA, RING_TAP_BASE_VA, SH_IPC_GROUP,
+    SH_RING_VA, SHELL_FLIGHT_SCRATCH_VA, SHELL_QUOTA_SLOT_END, SHELL_QUOTA_SLOT_START,
+    SHELL_TELEMETRY_SCRATCH_VA, STORE_SVC_RING_VA, TTY_SVC_RING_VA, bump_ud,
     proportional_child_quota,
 };
 
@@ -62,6 +68,8 @@ pub(crate) struct InitShellHost {
     pub(crate) tracked: Vec<TrackedDomain>,
     pub(crate) broker: Option<(BrokerClient, CapId, CapId)>,
     pub(crate) tty: Option<(TtyServiceClient, CapId, CapId)>,
+    pub(crate) store_svc: Option<(StoreServiceClient, CapId, CapId)>,
+    pub(crate) net_svc: Option<(NetServiceClient, CapId, CapId)>,
     pub(crate) blk: Option<(VirtioBlkDriver, FatVolume)>,
     pub(crate) ext4: Option<Ext4Volume<VirtioBlkDriver>>,
     pub(crate) store: Option<CairnStore<VirtioBlkDriver>>,
@@ -106,6 +114,8 @@ impl InitShellHost {
             tracked,
             broker: None,
             tty: None,
+            store_svc: None,
+            net_svc: None,
             blk: None,
             ext4: None,
             store: None,
@@ -239,30 +249,18 @@ impl InitShellHost {
         {
             bytes
         } else {
-            if self.ensure_store().is_err() {
-                return Ok(None);
-            }
             let stem = name.strip_suffix(".elf").unwrap_or(name);
-            let found_id = self.store.as_ref().and_then(|store| {
-                store
-                    .query(&[("tag", "bin")])
-                    .into_iter()
-                    .find(|m| {
-                        matches!(
-                            m.name(),
-                            Some(n) if n == name || n == stem || n == elf_candidate.as_str()
-                        )
-                    })
-                    .map(|m| m.id)
-            });
-            let Some(obj_id) = found_id else {
+            let bins = self.store_query(&[("tag", "bin")]).unwrap_or_default();
+            let matched_name = bins
+                .into_iter()
+                .find(|m| {
+                    m.name == name || m.name == stem || m.name == elf_candidate.as_str()
+                })
+                .map(|m| m.name);
+            let Some(obj_name) = matched_name else {
                 return Ok(None);
             };
-            owned_elf = self
-                .store
-                .as_mut()
-                .ok_or(errno::ERR_INVAL)?
-                .read_all(obj_id)?;
+            owned_elf = self.store_get(&obj_name)?;
             &owned_elf
         };
 
@@ -301,7 +299,9 @@ impl InitShellHost {
                 blk: &mut self.blk,
                 ext4: &mut self.ext4,
                 store: &mut self.store,
+                store_svc: &mut self.store_svc,
                 net: &mut self.net,
+                net_svc: &mut self.net_svc,
                 tracked: &mut self.tracked,
                 allow_sys_ops: tier == TrustTier::System,
                 capture_stdout,
@@ -1456,8 +1456,8 @@ impl ShellHost for InitShellHost {
             return Err(errno::ERR_PERM);
         }
 
-        // If revoking a live autostarted service (tty0 or brokerd), detach its ring cleanly.
-        let mut extra_db_unmap: Option<(CapId, u64)> = None;
+        // If revoking a live autostarted service (tty0, brokerd, store, or net0), detach its ring cleanly.
+        let mut extra_db_unmap: Option<(CapId, u64, Option<CapId>)> = None;
         if let Some((_, tty_dom, tty_db)) = &self.tty
             && *tty_dom == cap_id
         {
@@ -1465,7 +1465,7 @@ impl ShellHost for InitShellHost {
             let (mut tty, _, _) = self.tty.take().expect("tty missing");
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = tty.shutdown_service(sys);
-            extra_db_unmap = Some((db, TTY_SVC_RING_VA));
+            extra_db_unmap = Some((db, TTY_SVC_RING_VA, None));
         } else if let Some((_, brk_dom, brk_db)) = &self.broker
             && *brk_dom == cap_id
         {
@@ -1473,14 +1473,39 @@ impl ShellHost for InitShellHost {
             let (mut broker, _, _) = self.broker.take().expect("broker missing");
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = broker.shutdown_service(sys);
-            extra_db_unmap = Some((db, BROKER_RING_VA));
+            extra_db_unmap = Some((db, BROKER_RING_VA, None));
+        } else if let Some((_, st_dom, st_db)) = &self.store_svc
+            && *st_dom == cap_id
+        {
+            let db = *st_db;
+            let (mut store_svc, _, _) = self.store_svc.take().expect("store_svc missing");
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = store_svc.shutdown_service(sys);
+            extra_db_unmap = Some((db, STORE_SVC_RING_VA, Some(CAP_SHELL_STORE_ENDPOINT)));
+        } else if let Some((_, net_dom, net_db)) = &self.net_svc
+            && *net_dom == cap_id
+        {
+            let db = *net_db;
+            let (mut net_svc, _, _) = self.net_svc.take().expect("net_svc missing");
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = net_svc.shutdown_service(sys);
+            extra_db_unmap = Some((db, NET_SVC_RING_VA, None));
         }
 
         let ud = self.alloc_ud();
         let cqe = self.submit(sqe_cap_revoke(cap_id, sqe_flags::FORCE_CASCADE, ud))?;
         let mut total = cqe.result as u64;
 
-        if let Some((db_cap, ring_va)) = extra_db_unmap {
+        if let Some((db_cap, ring_va, ep_opt)) = extra_db_unmap {
+            if let Some(ep_cap) = ep_opt {
+                let ud_ep = self.alloc_ud();
+                let _ = self.submit(Sqe {
+                    opcode: opcode::OP_CAP_CLOSE,
+                    cap_or_grant: ep_cap.raw(),
+                    user_data: ud_ep,
+                    ..Sqe::default()
+                });
+            }
             let ud_db = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
             let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -1620,6 +1645,31 @@ impl ShellHost for InitShellHost {
     }
 
     fn store_query(&mut self, filters: &[(&str, &str)]) -> Result<Vec<ShellStoreObj>, i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let mut buf = vec![0u8; 4096];
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let len = svc.query_raw(sys, filters, &mut buf)?;
+            let mut r = WireReader::new(&buf[..len]);
+            let count = r.read_u16().ok_or(errno::ERR_INVAL)?;
+            let mut out = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let hdr = decode_obj_record_header(&mut r).ok_or(errno::ERR_INVAL)?;
+                let mut tags = Vec::with_capacity(hdr.tag_count as usize);
+                for _ in 0..hdr.tag_count {
+                    let (k, v) = decode_kv_pair(&mut r).ok_or(errno::ERR_INVAL)?;
+                    tags.push((String::from(k), String::from(v)));
+                }
+                out.push(ShellStoreObj {
+                    id: hdr.id,
+                    name: String::from(hdr.name),
+                    size: hdr.size,
+                    generation: hdr.generation,
+                    sealed: hdr.sealed,
+                    tags,
+                });
+            }
+            return Ok(out);
+        }
         self.ensure_store()?;
         let store = self.store.as_ref().ok_or(errno::ERR_INVAL)?;
         let out = store
@@ -1656,6 +1706,17 @@ impl ShellHost for InitShellHost {
         } else {
             format!("{}", self.monotonic_ns() / 1_000_000)
         };
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return if has_created_at {
+                svc.put(sys, name, tags, data)
+            } else {
+                let mut merged: Vec<(&str, &str)> = Vec::with_capacity(tags.len() + 1);
+                merged.extend_from_slice(tags);
+                merged.push(("created_at", ts_str.as_str()));
+                svc.put(sys, name, &merged, data)
+            };
+        }
         self.ensure_store()?;
         let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
         if has_created_at {
@@ -1669,6 +1730,10 @@ impl ShellHost for InitShellHost {
     }
 
     fn store_append(&mut self, name: &str, data: &[u8]) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return svc.append(sys, name, data);
+        }
         self.ensure_store()?;
         let id = self.resolve_store_obj_id(name)?;
         let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
@@ -1676,6 +1741,13 @@ impl ShellHost for InitShellHost {
     }
 
     fn store_get(&mut self, name: &str) -> Result<Vec<u8>, i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let mut buf = vec![0u8; 4096];
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let n = svc.get(sys, name, &mut buf)?;
+            buf.truncate(n);
+            return Ok(buf);
+        }
         self.ensure_store()?;
         let id = self.resolve_store_obj_id(name)?;
         let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
@@ -1688,6 +1760,19 @@ impl ShellHost for InitShellHost {
         add: &[(&str, &str)],
         remove: &[(&str, &str)],
     ) -> Result<Vec<(String, String)>, i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let mut buf = vec![0u8; 4096];
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let len = svc.tag_edit_raw(sys, name, add, remove, &mut buf)?;
+            let mut r = WireReader::new(&buf[..len]);
+            let count = r.read_u16().ok_or(errno::ERR_INVAL)?;
+            let mut out = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let (k, v) = decode_kv_pair(&mut r).ok_or(errno::ERR_INVAL)?;
+                out.push((String::from(k), String::from(v)));
+            }
+            return Ok(out);
+        }
         self.ensure_store()?;
         let id = self.resolve_store_obj_id(name)?;
         let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
@@ -1706,6 +1791,10 @@ impl ShellHost for InitShellHost {
     }
 
     fn store_seal(&mut self, name: &str) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return svc.seal(sys, name);
+        }
         self.ensure_store()?;
         let id = self.resolve_store_obj_id(name)?;
         let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
@@ -1713,6 +1802,10 @@ impl ShellHost for InitShellHost {
     }
 
     fn store_delete(&mut self, name: &str) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return svc.delete(sys, name);
+        }
         self.ensure_store()?;
         let id = self.resolve_store_obj_id(name)?;
         let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
@@ -1720,12 +1813,33 @@ impl ShellHost for InitShellHost {
     }
 
     fn store_snap_create(&mut self, name: &str) -> Result<u64, i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return svc.snap_create(sys, name);
+        }
         self.ensure_store()?;
         let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
         store.snapshot(name)
     }
 
     fn store_snap_list(&mut self) -> Result<Vec<ShellStoreSnap>, i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let mut buf = vec![0u8; 4096];
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let len = svc.snap_list_raw(sys, &mut buf)?;
+            let mut r = WireReader::new(&buf[..len]);
+            let count = r.read_u16().ok_or(errno::ERR_INVAL)?;
+            let mut out = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let s = decode_snap_record(&mut r).ok_or(errno::ERR_INVAL)?;
+                out.push(ShellStoreSnap {
+                    name: String::from(s.name),
+                    txg: s.txg,
+                    object_count: s.object_count as usize,
+                });
+            }
+            return Ok(out);
+        }
         self.ensure_store()?;
         let store = self.store.as_ref().ok_or(errno::ERR_INVAL)?;
         Ok(store
@@ -1740,6 +1854,10 @@ impl ShellHost for InitShellHost {
     }
 
     fn store_rollback(&mut self, name: &str) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return svc.rollback(sys, name);
+        }
         self.ensure_store()?;
         let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
         store.rollback(name)
@@ -1767,6 +1885,17 @@ impl ShellHost for InitShellHost {
     }
 
     fn net_info(&mut self) -> Result<ShellNetInfo, i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let info = svc.info(sys)?;
+            return Ok(ShellNetInfo {
+                mac: info.mac,
+                ip: info.ip,
+                mask: info.mask,
+                gateway: info.gateway,
+                iommu_kind: info.iommu_kind,
+            });
+        }
         self.ensure_net()?;
         let stack = self.net.as_ref().ok_or(errno::ERR_INVAL)?;
         let cfg = stack.config();
@@ -1780,6 +1909,16 @@ impl ShellHost for InitShellHost {
     }
 
     fn net_ping(&mut self, dst_ip: [u8; 4], seq: u16) -> Result<u64, i64> {
+        if self.net_svc.is_some() {
+            let t0 = self.monotonic_ns();
+            {
+                let (svc, _, _) = self.net_svc.as_mut().expect("net_svc missing");
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = svc.ping(sys, dst_ip, seq, 200_000)?;
+            }
+            let t1 = self.monotonic_ns();
+            return Ok(t1.saturating_sub(t0) / 1_000);
+        }
         self.ensure_net()?;
         let t0 = self.monotonic_ns();
         {
@@ -1799,6 +1938,14 @@ impl ShellHost for InitShellHost {
         host_hdr: &str,
         path: &str,
     ) -> Result<Vec<u8>, i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            let url = format!("http://{host_hdr}:{port}{path}");
+            let mut buf = vec![0u8; 4096];
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let n = svc.http_get(sys, &url, Some(dst_ip), false, &mut buf)?;
+            buf.truncate(n);
+            return Ok(buf);
+        }
         self.ensure_net()?;
         let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
         stack.http_get(Ipv4Addr(dst_ip), port, host_hdr, path, 500_000, || {
@@ -1807,6 +1954,10 @@ impl ShellHost for InitShellHost {
     }
 
     fn net_dns_resolve(&mut self, hostname: &str) -> Result<[u8; 4], i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return svc.dns_resolve(sys, hostname, None);
+        }
         self.ensure_net()?;
         let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
         let ip = stack.dns_resolve(Ipv4Addr::QEMU_DNS, hostname, 250_000, || {
@@ -1833,6 +1984,14 @@ impl ShellHost for InitShellHost {
         path: &str,
         insecure: bool,
     ) -> Result<Vec<u8>, i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            let url = format!("https://{host_hdr}:{port}{path}");
+            let mut buf = vec![0u8; 4096];
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let n = svc.http_get(sys, &url, Some(dst_ip), true, &mut buf)?;
+            buf.truncate(n);
+            return Ok(buf);
+        }
         let mut entropy = [0u8; 64];
         if self.ensure_rng().is_ok()
             && let Some(rng) = self.rng.as_mut()
@@ -1889,6 +2048,31 @@ impl ShellHost for InitShellHost {
             .unwrap_or(0);
         let req = encode_sntp_request(tx_ntp_secs);
         let dst = Ipv4Addr(server_ip);
+
+        if self.net_svc.is_some() {
+            let synced_unix = {
+                let (svc, _, _) = self.net_svc.as_mut().expect("net_svc missing");
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let mut found: Option<u64> = None;
+                let mut resp_buf = [0u8; 64];
+                for _retry in 0..4 {
+                    svc.udp_send(sys, server_ip, SNTP_PORT, local_port, &req)?;
+                    if let Ok(Some((src_ip, src_port, n))) =
+                        svc.udp_recv(sys, local_port, 60_000, &mut resp_buf)
+                        && src_ip == server_ip
+                        && src_port == SNTP_PORT
+                        && let Some(ts) = parse_sntp_response(&resp_buf[..n])
+                    {
+                        found = Some(ts.unix_secs);
+                        break;
+                    }
+                }
+                found.ok_or(errno::ERR_TIMEOUT)?
+            };
+            let anchor_mono = self.monotonic_ns();
+            self.sntp_sync_anchor = Some((synced_unix, anchor_mono));
+            return Ok(synced_unix);
+        }
 
         self.ensure_net()?;
         let mut yield_fn = || {
@@ -1991,6 +2175,36 @@ impl ShellHost for InitShellHost {
     }
 
     fn read_service_logs(&mut self, service: &str, max_lines: usize) -> Result<Vec<String>, i64> {
+        if self.store_svc.is_some() {
+            if service == "kmsg" {
+                let (entries, _) = self.read_kmsg()?;
+                let skip = entries.len().saturating_sub(max_lines);
+                return Ok(entries
+                    .into_iter()
+                    .skip(skip)
+                    .map(|e| format!("[{:>10}ms] {}", e.timestamp_ns / 1_000_000, e.text))
+                    .collect());
+            }
+            let mut objs = self.store_query(&[("tag", "log"), ("service", service)])?;
+            objs.sort_by_key(|o| o.id);
+            let mut lines = Vec::new();
+            for obj in objs {
+                if let Ok(bytes) = self.store_get(&obj.name)
+                    && let Ok(text) = core::str::from_utf8(&bytes)
+                {
+                    for line in text.lines() {
+                        if !line.is_empty() {
+                            lines.push(String::from(line));
+                        }
+                    }
+                }
+            }
+            if lines.len() > max_lines {
+                let drain = lines.len() - max_lines;
+                lines.drain(..drain);
+            }
+            return Ok(lines);
+        }
         self.ensure_store()?;
         let mut logger = RotatingLogger::default();
         if service == "kmsg" {

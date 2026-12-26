@@ -4,11 +4,14 @@
 use alloc::vec::Vec;
 
 use cairn_ext4::Ext4Volume;
-use cairn_fs::VirtioBlkDriver;
+use cairn_fs::{SECTOR_SIZE, VirtioBlkDriver};
 use cairn_sh::parse_boot_tree;
 use cairn_std::TarArchive;
 use cairn_store::CairnStore;
-use cairn_svc::{BrokerClient, BrokerRecord, NetServiceClient, TtyServiceClient};
+use cairn_svc::store_svc::{StoreServiceClient, decode_kv_pair};
+use cairn_svc::{
+    BlkServiceClient, BrokerClient, BrokerRecord, NetServiceClient, TtyServiceClient, WireReader,
+};
 use cairn_test::{
     CapId, Cqe, PAGE_SIZE, Sqe, TestCtx, TrustTier, cairn_check, cairn_check_eq, cap_rights,
     domain_state, errno, fault_reply, iommu_kind, opcode, spawn_role, sqe_flags,
@@ -17,15 +20,18 @@ use cairn_test::{
 use super::{spawn_elf_from_initrd, strip_ansi};
 use crate::proc_host::{CaptureProcIo, EscrowGrantReq, push_proc_cqe, run_proc_program};
 use crate::supervisor::{
-    attach_consumer_ring, attach_producer_ring, ensure_dma_buffer_at, unmap_peer_ring,
+    attach_consumer_ring, attach_producer_ring, attach_producer_ring_with_endpoint,
+    ensure_dma_buffer_at, unmap_peer_ring,
 };
 use crate::{
-    BLK_SVC_IPC_GROUP, BLK1_BAR_VA, BLK1_DMA_VA, BLK1_IOVA, BLK2_BAR_VA, BLK2_DMA_VA, BLK2_IOVA,
-    BROKER_IPC_GROUP, BROKER_RING_VA, CAP_BROKER_QUOTA, CAP_EXEC_TEST_QUOTA, CAP_NET_SVC_QUOTA,
-    CAP_RESTART_PROBE_QUOTA, CAP_SH_ENDPOINT, CAP_SH_TEST_QUOTA, CAP_TTY_SVC_QUOTA,
-    CHILD_DOMAIN_QUOTA_BYTES, FAULT_PROBE_PAGER_VA, FAULT_PROBE_SUCCESS_MARKER,
-    MAX_FAULT_POLL_ITERS, NET_SVC_IPC_GROUP, NET_SVC_RING_VA, PAGER_COOKIE, SH_IPC_GROUP,
-    SH_RING_VA, TTY_SVC_IPC_GROUP, TTY_SVC_RING_VA, bump_ud,
+    BLK_ATTACH_NVME_FLAG, BLK_SVC_IPC_GROUP, BLK_SVC_RING_VA, BLK1_BAR_VA, BLK1_DMA_VA, BLK1_IOVA,
+    BLK2_BAR_VA, BLK2_DMA_VA, BLK2_IOVA, BROKER_IPC_GROUP, BROKER_RING_VA, CAP_BLK_SVC_QUOTA,
+    CAP_BROKER_QUOTA, CAP_EXEC_TEST_QUOTA, CAP_NET_SVC_QUOTA, CAP_RESTART_PROBE_QUOTA,
+    CAP_SH_ENDPOINT, CAP_SH_TEST_QUOTA, CAP_STORE_SEALED_MAP, CAP_STORE_SVC_ENDPOINT,
+    CAP_STORE_SVC_QUOTA, CAP_TTY_SVC_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, FAULT_PROBE_PAGER_VA,
+    FAULT_PROBE_SUCCESS_MARKER, MAX_FAULT_POLL_ITERS, NET_SVC_IPC_GROUP, NET_SVC_RING_VA,
+    PAGER_COOKIE, SH_IPC_GROUP, SH_RING_VA, STORE_SVC_IPC_GROUP, STORE_SVC_RING_VA,
+    TTY_SVC_IPC_GROUP, TTY_SVC_RING_VA, bump_ud,
 };
 
 pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
@@ -1268,6 +1274,288 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
         let shut_res = store.into_inner().shutdown_and_unmap(sys, next_ud);
         stone_res?;
         shut_res.map_err(|_| "blk2 shutdown_and_unmap (stone CI) failed")?;
+    }
+
+    // 6. Live PCIe NVMe 1.4 hardware I/O test over native hardware IOMMU via out-of-process `blk-svc`.
+    {
+        let (prod, slab, db_cap) = {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            attach_producer_ring(sys, next_ud, BLK_SVC_IPC_GROUP, BLK_SVC_RING_VA)
+                .map_err(|_| "OP_RING_CREATE(blk-svc NVMe producer) failed")?
+        };
+
+        let bq = match ctx.quota_split(CapId::SELF_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, CAP_BLK_SVC_QUOTA)
+        {
+            Ok(cap) => cap,
+            Err(_) => {
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, BLK_SVC_RING_VA);
+                return Err("splitting blk-svc NVMe quota failed");
+            }
+        };
+        cairn_check_eq!(bq, CAP_BLK_SVC_QUOTA, "unexpected blk-svc NVMe quota slot");
+
+        let blk_cap = match spawn_elf_from_initrd(
+            ctx,
+            archive,
+            "blk-svc",
+            CAP_BLK_SVC_QUOTA,
+            TrustTier::System,
+            BLK_SVC_IPC_GROUP,
+            spawn_role::IPC_CONSUMER,
+        ) {
+            Ok(cap) => cap,
+            Err(e) => {
+                let _ = ctx.cap_revoke(CAP_BLK_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, BLK_SVC_RING_VA);
+                return Err(e);
+            }
+        };
+
+        let mut blk_client = BlkServiceClient::new(prod, slab, db_cap);
+        let nvme_res: Result<(), &'static str> = (|| {
+            let (cap_sectors, kind) = blk_client
+                .attach(ctx.sys(), BLK_ATTACH_NVME_FLAG)
+                .map_err(|_| "blk-svc ATTACH(nvme0) failed")?;
+            cairn_check!(cap_sectors >= 4096, "NVMe reported unexpected capacity_sectors < 4096");
+            cairn_check!(
+                kind >= iommu_kind::ARM_SMMUV3 && kind <= iommu_kind::RISCV_IOMMU,
+                "NVMe blk-svc did not attach behind native hardware IOMMU"
+            );
+
+            let mut desc_buf = [0u8; 512];
+            let desc_len = blk_client
+                .describe(ctx.sys(), &mut desc_buf)
+                .map_err(|_| "blk-svc (NVMe) SVC_OP_DESCRIBE failed")?;
+            let desc = core::str::from_utf8(&desc_buf[..desc_len])
+                .map_err(|_| "blk-svc (NVMe) describe not UTF-8")?;
+            cairn_check!(
+                desc.contains("blk-svc") && desc.contains("nvme"),
+                "blk-svc (NVMe) describe missing nvme backend field"
+            );
+
+            let mut pattern = [0u8; SECTOR_SIZE];
+            for (i, b) in pattern.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(37) ^ 0xA5) & 0xFF) as u8;
+            }
+            blk_client
+                .write_sector(ctx.sys(), 1, &pattern)
+                .map_err(|_| "NVMe blk-svc write_sector(LBA 1) failed")?;
+            blk_client
+                .flush(ctx.sys())
+                .map_err(|_| "NVMe blk-svc flush failed")?;
+
+            let mut read_back = [0u8; SECTOR_SIZE];
+            blk_client
+                .read_sector(ctx.sys(), 1, &mut read_back)
+                .map_err(|_| "NVMe blk-svc read_sector(LBA 1) failed")?;
+            cairn_check_eq!(
+                read_back.as_slice(),
+                pattern.as_slice(),
+                "NVMe LBA 1 write/flush/readback mismatch"
+            );
+
+            blk_client
+                .shutdown_service(ctx.sys())
+                .map_err(|_| "NVMe blk-svc shutdown_service failed")?;
+            Ok(())
+        })();
+
+        let _ = ctx.cap_revoke(blk_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(CAP_BLK_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+        {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, BLK_SVC_RING_VA);
+        }
+        nvme_res?;
+    }
+
+    // 7. Live out-of-process `store-svc` (`cairn.store.v1`) end-to-end proof:
+    //    PUT -> APPEND -> TAG_EDIT -> SEAL -> `claim_and_map_sealed` zero-copy read-only
+    //    `MemoryObject` mapping via `OP_MEM_MAP(va=0)` -> byte-for-byte verify -> clean shutdown.
+    {
+        let (prod, slab, db_cap) = {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            attach_producer_ring_with_endpoint(
+                sys,
+                next_ud,
+                STORE_SVC_IPC_GROUP,
+                STORE_SVC_RING_VA,
+                CAP_STORE_SVC_ENDPOINT,
+            )
+            .map_err(|_| "OP_RING_CREATE(store-svc producer+endpoint) failed")?
+        };
+
+        let sq = match ctx.quota_split(
+            CapId::SELF_QUOTA,
+            CHILD_DOMAIN_QUOTA_BYTES,
+            CAP_STORE_SVC_QUOTA,
+        ) {
+            Ok(cap) => cap,
+            Err(_) => {
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                let _ = sys.submit_sync(Sqe {
+                    opcode: opcode::OP_CAP_CLOSE,
+                    cap_or_grant: CAP_STORE_SVC_ENDPOINT.raw(),
+                    user_data: bump_ud(next_ud),
+                    ..Sqe::default()
+                });
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, STORE_SVC_RING_VA);
+                return Err("splitting store-svc child quota failed");
+            }
+        };
+        cairn_check_eq!(sq, CAP_STORE_SVC_QUOTA, "unexpected store-svc quota slot");
+
+        let store_cap = match spawn_elf_from_initrd(
+            ctx,
+            archive,
+            "store-svc",
+            CAP_STORE_SVC_QUOTA,
+            TrustTier::System,
+            STORE_SVC_IPC_GROUP,
+            spawn_role::IPC_CONSUMER,
+        ) {
+            Ok(cap) => cap,
+            Err(e) => {
+                let _ = ctx.cap_revoke(CAP_STORE_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                let _ = sys.submit_sync(Sqe {
+                    opcode: opcode::OP_CAP_CLOSE,
+                    cap_or_grant: CAP_STORE_SVC_ENDPOINT.raw(),
+                    user_data: bump_ud(next_ud),
+                    ..Sqe::default()
+                });
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, STORE_SVC_RING_VA);
+                return Err(e);
+            }
+        };
+
+        let mut store_client = StoreServiceClient::new(prod, slab, db_cap);
+        let store_res: Result<(), &'static str> = (|| {
+            let mut desc_buf = [0u8; 512];
+            let desc_len = store_client
+                .describe(ctx.sys(), &mut desc_buf)
+                .map_err(|_| "store-svc SVC_OP_DESCRIBE failed")?;
+            let desc = core::str::from_utf8(&desc_buf[..desc_len])
+                .map_err(|_| "store-svc describe not UTF-8")?;
+            cairn_check!(
+                desc.contains("store-svc") && desc.contains("cairn.store.v1"),
+                "store-svc describe missing service/protocol fields"
+            );
+
+            let obj_name = "zc-sealed-ci";
+            let part1 = b"zero-copy-sealed-ro-payload";
+            let part2 = b"::appended";
+            let expected = b"zero-copy-sealed-ro-payload::appended";
+
+            let _id = store_client
+                .put(ctx.sys(), obj_name, &[("tag", "ci")], part1)
+                .map_err(|_| "store-svc PUT failed")?;
+            store_client
+                .append(ctx.sys(), obj_name, part2)
+                .map_err(|_| "store-svc APPEND failed")?;
+
+            let mut tbuf = [0u8; 256];
+            let tlen = store_client
+                .tag_edit_raw(
+                    ctx.sys(),
+                    obj_name,
+                    &[("stage", "verified")],
+                    &[("tag", "ci")],
+                    &mut tbuf,
+                )
+                .map_err(|_| "store-svc TAG_EDIT failed")?;
+            let mut tr = WireReader::new(&tbuf[..tlen]);
+            let tcount = tr.read_u16().ok_or("store-svc TAG_EDIT bad count")?;
+            let mut saw_verified = false;
+            for _ in 0..tcount {
+                if let Some((k, v)) = decode_kv_pair(&mut tr)
+                    && k == "stage"
+                    && v == "verified"
+                {
+                    saw_verified = true;
+                }
+            }
+            cairn_check!(saw_verified, "store-svc TAG_EDIT missing updated stage=verified tag");
+
+            store_client
+                .seal(ctx.sys(), obj_name)
+                .map_err(|_| "store-svc SEAL failed")?;
+
+            let mapped = {
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                store_client
+                    .claim_and_map_sealed(
+                        sys,
+                        next_ud,
+                        CAP_STORE_SVC_ENDPOINT,
+                        CAP_STORE_SEALED_MAP,
+                        obj_name,
+                        0x570E_0001,
+                    )
+                    .map_err(|_| "store-svc claim_and_map_sealed failed")?
+            };
+
+            let verify_res: Result<(), &'static str> = (|| {
+                cairn_check!(
+                    (0x1_0000_0000..0x8_0000_0000).contains(&mapped.va)
+                        && (mapped.va & 0xFFF) == 0,
+                    "store-svc zero-copy mapped VA out of auto-VMA range"
+                );
+                let slice = unsafe { mapped.as_bytes() };
+                cairn_check_eq!(
+                    slice,
+                    expected.as_slice(),
+                    "store-svc zero-copy mapped bytes mismatch"
+                );
+                let info = store_client
+                    .info(ctx.sys())
+                    .map_err(|_| "store-svc INFO failed")?;
+                cairn_check!(
+                    info.cached_sealed_maps >= 1,
+                    "store-svc INFO expected cached_sealed_maps >= 1"
+                );
+                Ok(())
+            })();
+
+            let unmap_res = {
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                mapped.unmap_and_close(sys, next_ud)
+            };
+            verify_res?;
+            unmap_res.map_err(|_| "store-svc mapped sealed object unmap_and_close failed")?;
+
+            store_client
+                .shutdown_service(ctx.sys())
+                .map_err(|_| "store-svc shutdown_service failed")?;
+            Ok(())
+        })();
+
+        let _ = ctx.cap_revoke(store_cap, sqe_flags::FORCE_CASCADE);
+        {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            let _ = sys.submit_sync(Sqe {
+                opcode: opcode::OP_CAP_CLOSE,
+                cap_or_grant: CAP_STORE_SVC_ENDPOINT.raw(),
+                user_data: bump_ud(next_ud),
+                ..Sqe::default()
+            });
+        }
+        let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(CAP_STORE_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+        {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, STORE_SVC_RING_VA);
+        }
+        store_res?;
     }
 
     Ok(())

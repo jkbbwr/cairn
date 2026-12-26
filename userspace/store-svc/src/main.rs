@@ -29,8 +29,9 @@ use cairn_std::DemandZeroHeap;
 use cairn_store::{CairnStore, ObjId, ObjMeta, SnapshotInfo, StoreStats};
 use cairn_svc::store_svc::{
     SEALED_MAP_RIGHTS, STORE_INFO_SIZE, STORE_RESP_SLOT_IDX, STORE_SVC_PROTOCOL,
-    STORE_SVC_SHUTDOWN_MARKER, StoreSvcInfo, decode_kv_pair, decode_name_req,
-    decode_put_req_header, encode_obj_record, encode_snap_record, store_svc_op,
+    STORE_SVC_SHUTDOWN_MARKER, StoreSvcInfo, decode_append_req, decode_kv_pair, decode_name_req,
+    decode_put_req_header, decode_tag_edit_req_header, encode_obj_record, encode_snap_record,
+    store_svc_op,
 };
 use cairn_svc::{
     DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, RpcServer, SVC_OP_DESCRIBE, ServerAction,
@@ -172,6 +173,27 @@ impl StoreBackend {
         match self {
             Self::Disk(s) => s.put_named(name, tags, data),
             Self::Ram(s) => s.put_named(name, tags, data),
+        }
+    }
+
+    fn append(&mut self, id: ObjId, data: &[u8]) -> Result<(), i64> {
+        match self {
+            Self::Disk(s) => s.append(id, data),
+            Self::Ram(s) => s.append(id, data),
+        }
+    }
+
+    fn add_tag(&mut self, id: ObjId, key: &str, val: &str) -> Result<(), i64> {
+        match self {
+            Self::Disk(s) => s.add_tag(id, key, val),
+            Self::Ram(s) => s.add_tag(id, key, val),
+        }
+    }
+
+    fn remove_tag(&mut self, id: ObjId, key: &str, val: &str) -> Result<(), i64> {
+        match self {
+            Self::Disk(s) => s.remove_tag(id, key, val),
+            Self::Ram(s) => s.remove_tag(id, key, val),
         }
     }
 
@@ -412,7 +434,7 @@ fn write_describe(dst: &mut [u8], state: &StoreState) -> usize {
     w.write_str(STORE_SVC_PROTOCOL);
     w.write_str("\n");
     w.write_str(
-        "ops      : INFO(1) GET(2) PUT(3) QUERY(4) SEAL(5) DELETE(6) SNAP_CREATE(7) SNAP_LIST(8) ROLLBACK(9) MAP_SEALED(10) SHUTDOWN(11) DESCRIBE(65535)\n",
+        "ops      : INFO(1) GET(2) PUT(3) QUERY(4) SEAL(5) DELETE(6) SNAP_CREATE(7) SNAP_LIST(8) ROLLBACK(9) MAP_SEALED(10) SHUTDOWN(11) APPEND(12) TAG_EDIT(13) DESCRIBE(65535)\n",
     );
     if let Some(backend) = state.backend.as_ref() {
         let stats = backend.stats();
@@ -523,7 +545,9 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             | store_svc_op::SNAP_CREATE
             | store_svc_op::SNAP_LIST
             | store_svc_op::ROLLBACK
-            | store_svc_op::MAP_SEALED => {
+            | store_svc_op::MAP_SEALED
+            | store_svc_op::APPEND
+            | store_svc_op::TAG_EDIT => {
                 RpcServer::acquire_slab_range(slab, inflight, sqe, true)
             }
             _ => errno::OK,
@@ -928,6 +952,142 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                         aux64: num_pages as u64,
                                     },
                                     Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                }
+                            }
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        }
+                    };
+                    if err == errno::OK {
+                        let _ = srv.release_slot(sqe.slot_idx);
+                    }
+                    cqe
+                }
+
+                store_svc_op::APPEND => {
+                    let cqe = if err != errno::OK {
+                        Cqe::simple(sqe.user_data, err, 0)
+                    } else {
+                        let req = srv
+                            .slab()
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .map(<[u8]>::to_vec);
+                        let res = match req.as_deref().and_then(decode_append_req) {
+                            Some((name, data)) => match st.backend.as_mut() {
+                                Some(b) => b
+                                    .resolve_id(name)
+                                    .and_then(|id| b.append(id, data))
+                                    .err()
+                                    .unwrap_or(errno::OK),
+                                None => errno::ERR_INVAL,
+                            },
+                            None => errno::ERR_INVAL,
+                        };
+                        Cqe::simple(sqe.user_data, res, 0)
+                    };
+                    if err == errno::OK {
+                        let _ = srv.release_slot(sqe.slot_idx);
+                    }
+                    cqe
+                }
+
+                store_svc_op::TAG_EDIT => {
+                    let cqe = if err != errno::OK {
+                        Cqe::simple(sqe.user_data, err, 0)
+                    } else {
+                        let req = srv
+                            .slab()
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .map(<[u8]>::to_vec);
+                        match req.as_deref().and_then(decode_tag_edit_req_header) {
+                            Some((name, add_count, mut r)) => {
+                                let mut adds: Vec<(String, String)> = Vec::new();
+                                let mut ok = true;
+                                for _ in 0..add_count {
+                                    if let Some((k, v)) = decode_kv_pair(&mut r) {
+                                        adds.push((String::from(k), String::from(v)));
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                let mut rems: Vec<(String, String)> = Vec::new();
+                                if ok {
+                                    if let Some(rem_count) = r.read_u16() {
+                                        for _ in 0..rem_count {
+                                            if let Some((k, v)) = decode_kv_pair(&mut r) {
+                                                rems.push((String::from(k), String::from(v)));
+                                            } else {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        ok = false;
+                                    }
+                                }
+                                if !ok {
+                                    Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                                } else if let Some(b) = st.backend.as_mut() {
+                                    let edit_res: Result<Vec<(String, String)>, i64> = (|| {
+                                        let id = b.resolve_id(name)?;
+                                        for (k, v) in &adds {
+                                            b.add_tag(id, k, v)?;
+                                        }
+                                        for (k, v) in &rems {
+                                            b.remove_tag(id, k, v)?;
+                                        }
+                                        let meta = b.meta(id)?;
+                                        Ok(meta
+                                            .tags
+                                            .iter()
+                                            .map(|t| (t.key.clone(), t.val.clone()))
+                                            .collect())
+                                    })();
+                                    match edit_res {
+                                        Ok(updated) => {
+                                            let max_resp =
+                                                (sqe.args[0] as usize).clamp(2, slot_size);
+                                            let mut out = vec![0u8; max_resp];
+                                            let mut w = WireWriter::new(&mut out);
+                                            let refs: Vec<(&str, &str)> = updated
+                                                .iter()
+                                                .map(|(k, v)| (k.as_str(), v.as_str()))
+                                                .collect();
+                                            if w.write_kv_list(&refs) {
+                                                let len = w.finish();
+                                                if srv.slab_mut().write_from(
+                                                    STORE_RESP_SLOT_IDX,
+                                                    0,
+                                                    &out[..len],
+                                                ) {
+                                                    Cqe::slab(
+                                                        sqe.user_data,
+                                                        len as i64,
+                                                        0,
+                                                        sqe.slab_slot,
+                                                        sqe.slab_gen,
+                                                        STORE_RESP_SLOT_IDX,
+                                                        0,
+                                                    )
+                                                } else {
+                                                    Cqe::simple(
+                                                        sqe.user_data,
+                                                        errno::ERR_INVAL,
+                                                        0,
+                                                    )
+                                                }
+                                            } else {
+                                                Cqe::simple(
+                                                    sqe.user_data,
+                                                    errno::ERR_OVERFLOW,
+                                                    0,
+                                                )
+                                            }
+                                        }
+                                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                    }
+                                } else {
+                                    Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
                                 }
                             }
                             None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),

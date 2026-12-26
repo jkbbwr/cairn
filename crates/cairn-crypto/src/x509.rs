@@ -1,10 +1,10 @@
 //! Zero-dependency `#![no_std]` + `alloc` ASN.1 DER and X.509v3 (RFC 5280)
 //! certificate parser, hostname matcher (RFC 6125), validity window checker,
-//! SubjectPublicKeyInfo extractor (Ed25519 & ECDSA P-256), and chain verifier.
+//! SubjectPublicKeyInfo extractor (Ed25519, ECDSA P-256 & ECDSA P-384), and chain verifier.
 
 use alloc::vec::Vec;
 
-use crate::{ERR_INVAL, ERR_PERM, ed25519, p256};
+use crate::{ERR_INVAL, ERR_PERM, ed25519, p256, p384, sha};
 
 // ============================================================================
 // ASN.1 DER Tags & OIDs
@@ -38,8 +38,12 @@ pub const OID_ED25519: &[u8] = &[0x2B, 0x65, 0x70];
 pub const OID_EC_PUBLIC_KEY: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
 /// OID `1.2.840.10045.3.1.7` (`prime256v1` / `secp256r1` / P-256).
 pub const OID_PRIME256V1: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+/// OID `1.3.132.0.34` (`secp384r1` / P-384).
+pub const OID_SECP384R1: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x22];
 /// OID `1.2.840.10045.4.3.2` (`ecdsa-with-SHA256`).
 pub const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
+/// OID `1.2.840.10045.4.3.3` (`ecdsa-with-SHA384`).
+pub const OID_ECDSA_WITH_SHA384: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03];
 /// OID `2.5.4.3` (`commonName`).
 pub const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
 /// OID `2.5.29.17` (`subjectAltName`).
@@ -246,6 +250,16 @@ impl<'a> DerReader<'a> {
 /// Parses an ASN.1 DER `ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }`
 /// into fixed-width 32-byte big-endian `(r, s)` integers for P-256.
 pub fn parse_ecdsa_sig_der(der: &[u8]) -> Result<([u8; 32], [u8; 32]), i64> {
+    parse_ecdsa_sig_der_fixed::<32>(der)
+}
+
+/// Parses an ASN.1 DER `ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }`
+/// into fixed-width 48-byte big-endian `(r, s)` integers for P-384.
+pub fn parse_ecdsa_sig_der_48(der: &[u8]) -> Result<([u8; 48], [u8; 48]), i64> {
+    parse_ecdsa_sig_der_fixed::<48>(der)
+}
+
+fn parse_ecdsa_sig_der_fixed<const N: usize>(der: &[u8]) -> Result<([u8; N], [u8; N]), i64> {
     let mut outer = DerReader::new(der);
     let seq = outer.expect_tag(TAG_SEQUENCE)?;
     outer.finish()?;
@@ -255,12 +269,12 @@ pub fn parse_ecdsa_sig_der(der: &[u8]) -> Result<([u8; 32], [u8; 32]), i64> {
     let s_elem = inner.expect_tag(TAG_INTEGER)?;
     inner.finish()?;
 
-    let r = der_positive_int_to_32(r_elem.value)?;
-    let s = der_positive_int_to_32(s_elem.value)?;
+    let r = der_positive_int_to_fixed::<N>(r_elem.value)?;
+    let s = der_positive_int_to_fixed::<N>(s_elem.value)?;
     Ok((r, s))
 }
 
-fn der_positive_int_to_32(bytes: &[u8]) -> Result<[u8; 32], i64> {
+fn der_positive_int_to_fixed<const N: usize>(bytes: &[u8]) -> Result<[u8; N], i64> {
     if bytes.is_empty() {
         return Err(ERR_INVAL);
     }
@@ -282,11 +296,11 @@ fn der_positive_int_to_32(bytes: &[u8]) -> Result<[u8; 32], i64> {
         bytes
     };
 
-    if trimmed.is_empty() || trimmed.len() > 32 {
+    if trimmed.is_empty() || trimmed.len() > N {
         return Err(ERR_INVAL);
     }
-    let mut out = [0u8; 32];
-    out[32 - trimmed.len()..].copy_from_slice(trimmed);
+    let mut out = [0u8; N];
+    out[N - trimmed.len()..].copy_from_slice(trimmed);
     Ok(out)
 }
 
@@ -301,6 +315,8 @@ pub enum SubjectPublicKey {
     Ed25519([u8; 32]),
     /// 65-byte SEC1 uncompressed P-256 (`secp256r1`) public key (`0x04 || X || Y`).
     EcdsaP256([u8; 65]),
+    /// 97-byte SEC1 uncompressed P-384 (`secp384r1`) public key (`0x04 || X || Y`).
+    EcP384([u8; 97]),
     /// Public key algorithm not supported by the verifier.
     Unsupported,
 }
@@ -310,6 +326,7 @@ pub enum SubjectPublicKey {
 pub enum SignatureAlgorithm {
     Ed25519,
     EcdsaP256Sha256,
+    EcdsaP384Sha384,
     Unsupported,
 }
 
@@ -362,6 +379,13 @@ fn parse_sig_alg(seq_bytes: &[u8]) -> Result<SignatureAlgorithm, i64> {
             r.finish()?;
         }
         Ok(SignatureAlgorithm::EcdsaP256Sha256)
+    } else if oid.value == OID_ECDSA_WITH_SHA384 {
+        // RFC 5758 §3.2: parameters MUST be omitted (tolerate optional NULL if present).
+        if !r.is_empty() {
+            let _ = r.expect_tag(TAG_NULL)?;
+            r.finish()?;
+        }
+        Ok(SignatureAlgorithm::EcdsaP384Sha384)
     } else {
         Ok(SignatureAlgorithm::Unsupported)
     }
@@ -393,6 +417,13 @@ fn parse_spki(seq_bytes: &[u8]) -> Result<SubjectPublicKey, i64> {
             let mut pk = [0u8; 65];
             pk.copy_from_slice(key_bits);
             Ok(SubjectPublicKey::EcdsaP256(pk))
+        } else if curve_oid.value == OID_SECP384R1 {
+            if key_bits.len() != 97 || key_bits[0] != 0x04 {
+                return Err(ERR_INVAL);
+            }
+            let mut pk = [0u8; 97];
+            pk.copy_from_slice(key_bits);
+            Ok(SubjectPublicKey::EcP384(pk))
         } else {
             Ok(SubjectPublicKey::Unsupported)
         }
@@ -701,6 +732,41 @@ impl<'a> X509Certificate<'a> {
                     Err(ERR_PERM)
                 }
             }
+            (SignatureAlgorithm::EcdsaP384Sha384, SubjectPublicKey::EcP384(pk)) => {
+                let (r, s) = parse_ecdsa_sig_der_48(self.signature).map_err(|_| ERR_PERM)?;
+                let digest = sha::sha384(self.tbs_der);
+                if p384::ecdsa_p384_verify(pk, &digest, &r, &s) {
+                    Ok(())
+                } else {
+                    Err(ERR_PERM)
+                }
+            }
+            // P-384 key signing with ecdsa-with-SHA256 (e.g., SSL.com EV Root ECC):
+            // FIPS 186-4 §6.4 left-pads shorter digests to curve byte length.
+            (SignatureAlgorithm::EcdsaP256Sha256, SubjectPublicKey::EcP384(pk)) => {
+                let (r, s) = parse_ecdsa_sig_der_48(self.signature).map_err(|_| ERR_PERM)?;
+                let h256 = sha::sha256(self.tbs_der);
+                let mut digest48 = [0u8; 48];
+                digest48[16..48].copy_from_slice(&h256);
+                if p384::ecdsa_p384_verify(pk, &digest48, &r, &s) {
+                    Ok(())
+                } else {
+                    Err(ERR_PERM)
+                }
+            }
+            // P-256 key signing with ecdsa-with-SHA384:
+            // FIPS 186-4 §6.4 truncates longer digests to leftmost 256 bits.
+            (SignatureAlgorithm::EcdsaP384Sha384, SubjectPublicKey::EcdsaP256(pk)) => {
+                let (r, s) = parse_ecdsa_sig_der(self.signature).map_err(|_| ERR_PERM)?;
+                let h384 = sha::sha384(self.tbs_der);
+                let mut digest32 = [0u8; 32];
+                digest32.copy_from_slice(&h384[..32]);
+                if p256::ecdsa_p256_verify_digest(pk, &digest32, &r, &s) {
+                    Ok(())
+                } else {
+                    Err(ERR_PERM)
+                }
+            }
             _ => Err(ERR_PERM),
         }
     }
@@ -973,6 +1039,14 @@ mod test_certs {
                 let bits = der_bit_string(pk);
                 der_seq(&[&alg, &bits])
             }
+            SubjectPublicKey::EcP384(pk) => {
+                let alg = der_seq(&[
+                    &der_tlv(TAG_OID, OID_EC_PUBLIC_KEY),
+                    &der_tlv(TAG_OID, OID_SECP384R1),
+                ]);
+                let bits = der_bit_string(pk);
+                der_seq(&[&alg, &bits])
+            }
             SubjectPublicKey::Unsupported => panic!("unsupported test SPKI"),
         };
 
@@ -1066,6 +1140,14 @@ mod test_certs {
                 let bits = der_bit_string(pk);
                 der_seq(&[&alg, &bits])
             }
+            SubjectPublicKey::EcP384(pk) => {
+                let alg = der_seq(&[
+                    &der_tlv(TAG_OID, OID_EC_PUBLIC_KEY),
+                    &der_tlv(TAG_OID, OID_SECP384R1),
+                ]);
+                let bits = der_bit_string(pk);
+                der_seq(&[&alg, &bits])
+            }
             SubjectPublicKey::Unsupported => panic!("unsupported test SPKI"),
         };
 
@@ -1106,6 +1188,115 @@ mod test_certs {
 
         let (r, s) = p256::ecdsa_p256_sign_with_k(issuer_p256_priv, k_nonce, &tbs);
         let sig_der = encode_ecdsa_sig_der(&r, &s);
+        let sig_bits = der_bit_string(&sig_der);
+        der_seq(&[&tbs, &sig_alg, &sig_bits])
+    }
+
+    pub fn encode_ecdsa_sig_der_48(r: &[u8; 48], s: &[u8; 48]) -> Vec<u8> {
+        fn enc_int(x: &[u8; 48]) -> Vec<u8> {
+            let mut start = 0;
+            while start < 47 && x[start] == 0 {
+                start += 1;
+            }
+            let slice = &x[start..];
+            let mut val = Vec::with_capacity(slice.len() + 1);
+            if (slice[0] & 0x80) != 0 {
+                val.push(0);
+            }
+            val.extend_from_slice(slice);
+            der_tlv(TAG_INTEGER, &val)
+        }
+        let re = enc_int(r);
+        let se = enc_int(s);
+        der_seq(&[&re, &se])
+    }
+
+    /// Builds a real DER-encoded X.509v3 certificate signed with ECDSA P-384 + SHA-384.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_ecdsa_p384_cert(
+        serial: u8,
+        issuer_cn: &str,
+        subject_cn: &str,
+        san_dns: &[&str],
+        not_before_unix: u64,
+        not_after_unix: u64,
+        is_ca: bool,
+        subject_spki: &SubjectPublicKey,
+        issuer_p384_priv: &[u8; 48],
+        k_nonce: &[u8; 48],
+    ) -> Vec<u8> {
+        let version = der_tlv(TAG_CTX_0_CONSTRUCTED, &der_tlv(TAG_INTEGER, &[2]));
+        let serial_der = der_tlv(TAG_INTEGER, &[serial]);
+        let sig_alg = der_seq(&[&der_tlv(TAG_OID, OID_ECDSA_WITH_SHA384)]);
+        let issuer = der_name_cn(issuer_cn);
+        let nb = der_utc_time_from_unix(not_before_unix);
+        let na = der_utc_time_from_unix(not_after_unix);
+        let validity = der_seq(&[&nb, &na]);
+        let subject = der_name_cn(subject_cn);
+
+        let spki = match subject_spki {
+            SubjectPublicKey::Ed25519(pk) => {
+                let alg = der_seq(&[&der_tlv(TAG_OID, OID_ED25519)]);
+                let bits = der_bit_string(pk);
+                der_seq(&[&alg, &bits])
+            }
+            SubjectPublicKey::EcdsaP256(pk) => {
+                let alg = der_seq(&[
+                    &der_tlv(TAG_OID, OID_EC_PUBLIC_KEY),
+                    &der_tlv(TAG_OID, OID_PRIME256V1),
+                ]);
+                let bits = der_bit_string(pk);
+                der_seq(&[&alg, &bits])
+            }
+            SubjectPublicKey::EcP384(pk) => {
+                let alg = der_seq(&[
+                    &der_tlv(TAG_OID, OID_EC_PUBLIC_KEY),
+                    &der_tlv(TAG_OID, OID_SECP384R1),
+                ]);
+                let bits = der_bit_string(pk);
+                der_seq(&[&alg, &bits])
+            }
+            SubjectPublicKey::Unsupported => panic!("unsupported test SPKI"),
+        };
+
+        let mut ext_body = Vec::new();
+        let bc_val = if is_ca {
+            der_seq(&[&der_tlv(TAG_BOOLEAN, &[0xFF])])
+        } else {
+            der_seq(&[])
+        };
+        ext_body.extend_from_slice(&der_seq(&[
+            &der_tlv(TAG_OID, OID_EXT_BASIC_CONSTRAINTS),
+            &der_tlv(TAG_BOOLEAN, &[0xFF]),
+            &der_tlv(TAG_OCTET_STRING, &bc_val),
+        ]));
+        if !san_dns.is_empty() {
+            let mut gns = Vec::new();
+            for &dns in san_dns {
+                gns.extend_from_slice(&der_tlv(TAG_SAN_DNS_NAME, dns.as_bytes()));
+            }
+            let san_seq = der_tlv(TAG_SEQUENCE, &gns);
+            ext_body.extend_from_slice(&der_seq(&[
+                &der_tlv(TAG_OID, OID_EXT_SUBJECT_ALT_NAME),
+                &der_tlv(TAG_OCTET_STRING, &san_seq),
+            ]));
+        }
+        let exts = der_tlv(TAG_CTX_3_CONSTRUCTED, &der_tlv(TAG_SEQUENCE, &ext_body));
+
+        let tbs = der_seq(&[
+            &version,
+            &serial_der,
+            &sig_alg,
+            &issuer,
+            &validity,
+            &subject,
+            &spki,
+            &exts,
+        ]);
+
+        let digest = sha::sha384(&tbs);
+        let (r, s) = p384::ecdsa_p384_sign_with_k(issuer_p384_priv, k_nonce, &digest);
+        let sig_der = encode_ecdsa_sig_der_48(&r, &s);
         let sig_bits = der_bit_string(&sig_der);
         der_seq(&[&tbs, &sig_alg, &sig_bits])
     }
@@ -1311,6 +1502,58 @@ mod tests {
         bad[last] ^= 0x02;
         assert_eq!(
             verify_cert_chain(&[&bad], &[&root_der], "p256.cairn.os", NOW_2026).unwrap_err(),
+            ERR_PERM
+        );
+    }
+
+    #[test]
+    fn x509_ecdsa_p384_chain_verification() {
+        use crate::p384::ecdsa_p384_public_key;
+
+        let ca_priv = [0x2Au8; 48];
+        let leaf_priv = [0x4Du8; 48];
+        let k1 = [0x3Bu8; 48];
+        let k2 = [0x5Eu8; 48];
+
+        let ca_pk = ecdsa_p384_public_key(&ca_priv);
+        let leaf_pk = ecdsa_p384_public_key(&leaf_priv);
+
+        let root_der = build_ecdsa_p384_cert(
+            1,
+            "Cairn P-384 Root CA",
+            "Cairn P-384 Root CA",
+            &[],
+            NOW_2026 - 86_400,
+            NOW_2026 + 86_400 * 365,
+            true,
+            &SubjectPublicKey::EcP384(ca_pk),
+            &ca_priv,
+            &k1,
+        );
+        let leaf_der = build_ecdsa_p384_cert(
+            2,
+            "Cairn P-384 Root CA",
+            "p384.cairn.os",
+            &["p384.cairn.os"],
+            NOW_2026 - 3600,
+            NOW_2026 + 3600,
+            false,
+            &SubjectPublicKey::EcP384(leaf_pk),
+            &ca_priv,
+            &k2,
+        );
+
+        let verified = verify_cert_chain(&[&leaf_der], &[&root_der], "p384.cairn.os", NOW_2026)
+            .expect("valid ECDSA P-384 chain");
+        assert_eq!(verified.spki, SubjectPublicKey::EcP384(leaf_pk));
+        assert_eq!(verified.sig_alg, SignatureAlgorithm::EcdsaP384Sha384);
+
+        // Tampered DER signature -> ERR_PERM.
+        let mut bad = leaf_der.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0x04;
+        assert_eq!(
+            verify_cert_chain(&[&bad], &[&root_der], "p384.cairn.os", NOW_2026).unwrap_err(),
             ERR_PERM
         );
     }

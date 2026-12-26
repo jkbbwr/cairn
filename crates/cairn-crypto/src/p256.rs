@@ -361,11 +361,11 @@ fn p256_parse_uncompressed(pk: &[u8; 65]) -> Option<P256Point> {
     Some(P256Point::from_affine_raw(x, y))
 }
 
-/// Verifies an ECDSA P-256 (`secp256r1` + SHA-256) signature `(r, s)` over `message`
-/// using the SEC1 uncompressed public key `public_key` (`0x04 || X || Y`).
-pub fn ecdsa_p256_verify(
+/// Verifies an ECDSA P-256 (`secp256r1`) signature `(r, s)` over a pre-computed
+/// 32-byte digest using the SEC1 uncompressed public key `public_key` (`0x04 || X || Y`).
+pub fn ecdsa_p256_verify_digest(
     public_key: &[u8; 65],
-    message: &[u8],
+    digest: &[u8; 32],
     r_bytes: &[u8; 32],
     s_bytes: &[u8; 32],
 ) -> bool {
@@ -383,8 +383,7 @@ pub fn ecdsa_p256_verify(
         return false;
     }
 
-    let digest = sha256(message);
-    let mut z = u256_from_be_bytes(&digest);
+    let mut z = u256_from_be_bytes(digest);
     if u256_cmp(&z, &P256_N) != Ordering::Less {
         z = u256_sub_raw(&z, &P256_N).0;
     }
@@ -402,6 +401,18 @@ pub fn ecdsa_p256_verify(
         rx = u256_sub_raw(&rx, &P256_N).0;
     }
     rx == r
+}
+
+/// Verifies an ECDSA P-256 (`secp256r1` + SHA-256) signature `(r, s)` over `message`
+/// using the SEC1 uncompressed public key `public_key` (`0x04 || X || Y`).
+pub fn ecdsa_p256_verify(
+    public_key: &[u8; 65],
+    message: &[u8],
+    r_bytes: &[u8; 32],
+    s_bytes: &[u8; 32],
+) -> bool {
+    let digest = sha256(message);
+    ecdsa_p256_verify_digest(public_key, &digest, r_bytes, s_bytes)
 }
 
 #[cfg(test)]

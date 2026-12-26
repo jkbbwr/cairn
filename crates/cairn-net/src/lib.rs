@@ -36,13 +36,17 @@ pub use sntp::{
 };
 pub use stack::{NetStack, TcpState};
 pub use tls::{
-    AEAD_TAG_LEN, SIG_SCHEME_ECDSA_SECP256R1_SHA256, SIG_SCHEME_ED25519, Sha256, Sha512,
-    TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256, Tls13Client, TlsState, TlsVerifyMode,
-    X25519_BASEPOINT, aes128_encrypt_block, aes128_gcm_open, aes128_gcm_seal, chacha20_block,
-    chacha20_poly1305_open, chacha20_poly1305_seal, chacha20_xor, derive_secret,
-    ecdsa_p256_verify, ed25519_public_key, ed25519_sign, ed25519_verify, hkdf_expand,
-    hkdf_expand_label, hkdf_extract, hmac_sha256, poly1305_mac, sha256, sha512,
-    tls13_server_cert_verify_input, x25519, x25519_public_key,
+    AEAD_TAG_LEN, SIG_SCHEME_ECDSA_SECP256R1_SHA256, SIG_SCHEME_ECDSA_SECP384R1_SHA384,
+    SIG_SCHEME_ED25519, Sha256, Sha384, Sha512, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384,
+    TLS_CHACHA20_POLY1305_SHA256, Tls13Client, TlsState, TlsVerifyMode, X25519_BASEPOINT,
+    aes128_encrypt_block, aes128_gcm_open, aes128_gcm_seal, aes256_encrypt_block, aes256_gcm_open,
+    aes256_gcm_seal, chacha20_block, chacha20_poly1305_open, chacha20_poly1305_seal, chacha20_xor,
+    derive_secret, derive_secret_sha384, ecdsa_p256_verify, ecdsa_p256_verify_digest,
+    ecdsa_p384_verify, ecdsa_p384_verify_message, ecdsa_p384_verify_slices, ed25519_public_key,
+    ed25519_sign, ed25519_verify, hkdf_expand, hkdf_expand_label, hkdf_expand_label_sha384,
+    hkdf_expand_sha384, hkdf_extract, hkdf_extract_sha384, hmac_sha256, hmac_sha384, poly1305_mac,
+    sha256, sha384, sha512, tls13_server_cert_verify_input, tls13_server_cert_verify_input_sha384,
+    x25519, x25519_public_key,
 };
 pub use virtio_net::{
     BAR_MAP_STRIDE, DEFAULT_DMA_IOVA, DEFAULT_MAC, DMA_LEN, MAX_FRAME_LEN, NET_BUF_SIZE,
@@ -50,7 +54,8 @@ pub use virtio_net::{
 };
 pub use x509::{
     DerElem, DerReader, SignatureAlgorithm, SubjectPublicKey, X509Certificate,
-    dns_hostname_matches, parse_ecdsa_sig_der, parse_x509_time, verify_cert_chain,
+    dns_hostname_matches, parse_ecdsa_sig_der, parse_ecdsa_sig_der_48, parse_x509_time,
+    verify_cert_chain,
 };
 
 #[cfg(test)]
@@ -515,6 +520,88 @@ mod tests {
         assert!(responded);
         assert_eq!(tls_srv.received_sni.as_deref(), Some("verified.cairn.os"));
         assert_eq!(resp, b"HTTP/1.1 200 OK\r\n\r\nverified-aes-gcm");
+    }
+
+    #[test]
+    fn https_get_verified_strict_over_loopback_tcp_aes256_gcm_sha384() {
+        use crate::tls::test_server::{LoopbackTls13Server, TEST_NOW_UNIX};
+
+        let (mut client, mut server) = make_paired_stacks();
+        server.tcp_listen(443);
+
+        let mut tls_srv = LoopbackTls13Server::new_configured(
+            [0x66; 32],
+            [0x99; 32],
+            TLS_AES_256_GCM_SHA384,
+            &["*.cairn.os"],
+            TEST_NOW_UNIX - 3600,
+            TEST_NOW_UNIX + 3600,
+        );
+        let root_ca = tls_srv.root_ca_der().to_vec();
+        let roots: [&[u8]; 1] = [root_ca.as_slice()];
+
+        let mut srv_conn: Option<usize> = None;
+        let mut ch_done = false;
+        let mut responded = false;
+
+        let mut entropy = [0u8; 64];
+        for (i, b) in entropy.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(43).wrapping_add(11);
+        }
+
+        let resp = client
+            .https_get_verified(
+                Ipv4Addr::QEMU_GATEWAY,
+                443,
+                "sha384.cairn.os",
+                "/v1/sha384",
+                entropy,
+                TlsVerifyMode::Strict {
+                    root_cas_der: &roots,
+                    now_unix_secs: TEST_NOW_UNIX,
+                },
+                128,
+                || {
+                    let _ = server.poll_once();
+                    if srv_conn.is_none() {
+                        srv_conn = server.tcp_accept(443);
+                    }
+                    if let Some(cid) = srv_conn
+                        && let Ok(chunk) = server.tcp_recv(cid, 0, || {})
+                        && !chunk.is_empty()
+                    {
+                        if !ch_done {
+                            let flight = tls_srv
+                                .handle_client_hello(&chunk)
+                                .expect("server handle ClientHello");
+                            if !flight.is_empty() {
+                                let _ = server.tcp_send(cid, &flight);
+                                ch_done = true;
+                            }
+                        } else if !responded {
+                            let app = tls_srv
+                                .handle_client_bytes(&chunk)
+                                .expect("server handle client bytes");
+                            if !app.is_empty() {
+                                let enc = tls_srv
+                                    .encrypt_response_and_close(
+                                        b"HTTP/1.1 200 OK\r\n\r\nverified-aes256-sha384",
+                                    )
+                                    .expect("server encrypt response");
+                                let _ = server.tcp_send(cid, &enc);
+                                let _ = server.tcp_close(cid);
+                                responded = true;
+                            }
+                        }
+                    }
+                },
+            )
+            .expect("https_get_verified AES-256-GCM-SHA384 over loopback TCP");
+
+        assert!(tls_srv.handshake_done);
+        assert!(responded);
+        assert_eq!(tls_srv.received_sni.as_deref(), Some("sha384.cairn.os"));
+        assert_eq!(resp, b"HTTP/1.1 200 OK\r\n\r\nverified-aes256-sha384");
     }
 
     #[test]

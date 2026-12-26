@@ -99,14 +99,16 @@ run_arch() {
     local ESP_DIR="$ROOT_DIR/build/esp-$ARCH"
     local EXT4_IMG="$ROOT_DIR/build/test-ext4-$ARCH.img"
     local STORE_IMG="$ROOT_DIR/build/test-store-$ARCH.img"
+    local NVME_IMG="$ROOT_DIR/build/test-nvme-$ARCH.img"
     local LOG_FILE="$ROOT_DIR/build/test-$ARCH.log"
 
     rm -rf "$INITRD_STAGE" "$INITRD_TAR" "$ESP_DIR"
     mkdir -p "$INITRD_STAGE" "$ESP_DIR/EFI/BOOT" "$ESP_DIR/boot/limine"
 
-    # Fresh zeroed 4 MiB raw disks for deterministic ext4 & cairn-store CI tests.
+    # Fresh zeroed raw disks for deterministic ext4, cairn-store, and NVMe 1.4 CI tests.
     dd if=/dev/zero of="$EXT4_IMG" bs=1048576 count=4 status=none
     dd if=/dev/zero of="$STORE_IMG" bs=1048576 count=4 status=none
+    dd if=/dev/zero of="$NVME_IMG" bs=1048576 count=2 status=none
 
     cp "$ROOT_DIR/userspace/boot.tree" "$INITRD_STAGE/boot.tree"
     cp "$BIN_DIR/ping" "$INITRD_STAGE/ping"
@@ -170,6 +172,8 @@ EOF
                 -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
                 -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
                 -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
+                -drive "format=raw,file=$NVME_IMG,if=none,id=nvmedisk"
+                -device nvme,drive=nvmedisk,serial=cairn-nvme0
                 -netdev user,id=net0
                 -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
             )
@@ -192,6 +196,8 @@ EOF
                 -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
                 -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
                 -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
+                -drive "format=raw,file=$NVME_IMG,if=none,id=nvmedisk"
+                -device nvme,drive=nvmedisk,serial=cairn-nvme0
                 -netdev user,id=net0
                 -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
             )
@@ -215,6 +221,8 @@ EOF
                 -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
                 -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
                 -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
+                -drive "format=raw,file=$NVME_IMG,if=none,id=nvmedisk"
+                -device nvme,drive=nvmedisk,serial=cairn-nvme0
                 -netdev user,id=net0
                 -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
             )

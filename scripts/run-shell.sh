@@ -98,16 +98,20 @@ INITRD_TAR="$ROOT_DIR/build/initrd-$ARCH.tar"
 ESP_DIR="$ROOT_DIR/build/esp-shell-$ARCH"
 EXT4_IMG="$ROOT_DIR/build/ext4-$ARCH.img"
 STORE_IMG="$ROOT_DIR/build/store-$ARCH.img"
+NVME_IMG="$ROOT_DIR/build/nvme-$ARCH.img"
 
 rm -rf "$INITRD_STAGE" "$INITRD_TAR" "$ESP_DIR"
 mkdir -p "$INITRD_STAGE" "$ESP_DIR/EFI/BOOT" "$ESP_DIR/boot/limine"
 
-# Create persistent 64 MiB sparse disks only if absent so /ext4 & cairn-store survive reboots.
+# Create persistent sparse disks only if absent so /ext4, cairn-store, and NVMe survive reboots.
 if [[ ! -f "$EXT4_IMG" ]]; then
     dd if=/dev/zero of="$EXT4_IMG" bs=1048576 count=0 seek=64 status=none
 fi
 if [[ ! -f "$STORE_IMG" ]]; then
     dd if=/dev/zero of="$STORE_IMG" bs=1048576 count=0 seek=64 status=none
+fi
+if [[ ! -f "$NVME_IMG" ]]; then
+    dd if=/dev/zero of="$NVME_IMG" bs=1048576 count=0 seek=16 status=none
 fi
 
 cp "$ROOT_DIR/userspace/boot.tree" "$INITRD_STAGE/boot.tree"
@@ -172,6 +176,8 @@ case "$ARCH" in
             -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
             -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
             -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
+            -drive "format=raw,file=$NVME_IMG,if=none,id=nvmedisk"
+            -device nvme,drive=nvmedisk,serial=cairn-nvme0
             -netdev user,id=net0
             -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
             -device virtio-rng-pci,disable-legacy=on,iommu_platform=on
@@ -195,6 +201,8 @@ case "$ARCH" in
             -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
             -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
             -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
+            -drive "format=raw,file=$NVME_IMG,if=none,id=nvmedisk"
+            -device nvme,drive=nvmedisk,serial=cairn-nvme0
             -netdev user,id=net0
             -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
             -device virtio-rng-pci,disable-legacy=on,iommu_platform=on
@@ -219,6 +227,8 @@ case "$ARCH" in
             -device virtio-blk-pci,drive=ext4disk,disable-legacy=on,iommu_platform=on
             -drive "format=raw,file=$STORE_IMG,if=none,id=storedisk"
             -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
+            -drive "format=raw,file=$NVME_IMG,if=none,id=nvmedisk"
+            -device nvme,drive=nvmedisk,serial=cairn-nvme0
             -netdev user,id=net0
             -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
             -device virtio-rng-pci,disable-legacy=on,iommu_platform=on

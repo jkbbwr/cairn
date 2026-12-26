@@ -88,6 +88,12 @@ pub(crate) const NET_SVC_IPC_GROUP: u32 = 14;
 pub(crate) const NET_SVC_RING_VA: u64 = 0x0000_0000_0E50_0000;
 pub(crate) const SH_IPC_GROUP: u32 = 15;
 pub(crate) const SH_RING_VA: u64 = 0x0000_0000_0E60_0000;
+pub(crate) const STORE_SVC_IPC_GROUP: u32 = 16;
+pub(crate) const STORE_SVC_RING_VA: u64 = 0x0000_0000_0E70_0000;
+
+/// High-bit flag passed in `BlkServiceClient::attach` ordinal to attach a PCIe NVMe 1.4
+/// controller instead of VirtIO-PCI block.
+pub(crate) const BLK_ATTACH_NVME_FLAG: usize = 1 << 31;
 
 // Kernel read-only log ring (`kmsg`) and `htop`-style system telemetry page VAs.
 pub(crate) const KMSG_VA: u64 = 0x0000_0000_0420_0000;
@@ -129,6 +135,12 @@ pub(crate) const CAP_SH_ENDPOINT: CapId = CapId(123);
 pub(crate) const CAP_SHELL_BROKER_QUOTA: CapId = CapId(124);
 pub(crate) const CAP_SHELL_TTY_QUOTA: CapId = CapId(125);
 pub(crate) const CAP_SHELL_USER_QUOTA: CapId = CapId(126);
+pub(crate) const CAP_STORE_SVC_QUOTA: CapId = CapId(127);
+pub(crate) const CAP_STORE_SVC_ENDPOINT: CapId = CapId(128);
+pub(crate) const CAP_STORE_SEALED_MAP: CapId = CapId(129);
+pub(crate) const CAP_SHELL_STORE_QUOTA: CapId = CapId(130);
+pub(crate) const CAP_SHELL_STORE_ENDPOINT: CapId = CapId(131);
+pub(crate) const CAP_SHELL_NET_QUOTA: CapId = CapId(132);
 
 pub(crate) const MAX_BOOT_MODULES: u32 = 16;
 pub(crate) const MAX_PCI_DEVICES: u32 = 32;
