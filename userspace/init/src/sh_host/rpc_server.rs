@@ -9,6 +9,11 @@ use cairn_test::{Cqe, SlabView, Sqe, errno};
 
 use super::InitShellHost;
 
+/// Maximum byte length serviced for chunked `sh_op::FS_CAT` / `sh_op::STORE_GET` reads.
+const MAX_SH_RPC_READ_BYTES: usize = 2 * 1024 * 1024;
+/// Bit flag in `sh_op::NET_HTTP_GET` `args[2]` opting into insecure TLS verification.
+const SH_HTTP_FLAG_INSECURE_BIT: u64 = 1 << 1;
+
 impl InitShellHost {
     /// Read available console bytes upstream of `User sh`, intercepting `SAK_BYTE` (`Ctrl+]` / `0x1D`)
     /// so `sh` can never observe, forge, or suppress the Secure Attention Key.
@@ -50,7 +55,7 @@ impl InitShellHost {
             Vec::new()
         };
 
-        let mut reply_slab = |bytes: &[u8]| -> Cqe {
+        let mut reply_slab_extra = |bytes: &[u8], extra: u32| -> Cqe {
             let n = bytes.len().min(slot_size);
             if n == 0 || slab.write_from(SH_RESP_SLOT_IDX, 0, &bytes[..n]) {
                 Cqe::slab(
@@ -60,12 +65,13 @@ impl InitShellHost {
                     slab.slab_slot(),
                     slab.slab_gen(),
                     SH_RESP_SLOT_IDX,
-                    0,
+                    extra,
                 )
             } else {
                 Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
             }
         };
+        let mut reply_slab = |bytes: &[u8]| -> Cqe { reply_slab_extra(bytes, 0) };
 
         match sqe.opcode {
             sh_op::CONSOLE_WRITE => {
@@ -191,9 +197,17 @@ impl InitShellHost {
             sh_op::FS_CAT => {
                 let mut r = WireReader::new(&req_bytes);
                 let max_resp = (sqe.args[0] as usize).min(slot_size);
+                let byte_offset = sqe.args[1] as usize;
+                let need = byte_offset
+                    .saturating_add(max_resp)
+                    .min(MAX_SH_RPC_READ_BYTES);
                 let cqe = match r.read_str16() {
-                    Some(path) => match self.fs_cat(path, max_resp) {
-                        Ok(data) => reply_slab(&data[..data.len().min(max_resp)]),
+                    Some(path) => match self.fs_cat(path, need) {
+                        Ok(data) => {
+                            let slice = data.get(byte_offset..).unwrap_or(&[]);
+                            let total = data.len().min(u32::MAX as usize) as u32;
+                            reply_slab_extra(&slice[..slice.len().min(max_resp)], total)
+                        }
                         Err(e) => Cqe::simple(sqe.user_data, e, 0),
                     },
                     None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
@@ -316,9 +330,14 @@ impl InitShellHost {
             sh_op::STORE_GET => {
                 let mut r = WireReader::new(&req_bytes);
                 let max_resp = (sqe.args[0] as usize).min(slot_size);
+                let byte_offset = sqe.args[1] as usize;
                 let cqe = match r.read_str16() {
                     Some(name) => match self.store_get(name) {
-                        Ok(data) => reply_slab(&data[..data.len().min(max_resp)]),
+                        Ok(data) => {
+                            let slice = data.get(byte_offset..).unwrap_or(&[]);
+                            let total = data.len().min(u32::MAX as usize) as u32;
+                            reply_slab_extra(&slice[..slice.len().min(max_resp)], total)
+                        }
                         Err(e) => Cqe::simple(sqe.user_data, e, 0),
                     },
                     None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
@@ -483,11 +502,12 @@ impl InitShellHost {
                 let ip = (sqe.args[0] as u32).to_be_bytes();
                 let port = sqe.args[1] as u16;
                 let use_tls = (sqe.args[2] & SH_HTTP_FLAG_TLS) != 0;
+                let insecure = (sqe.args[2] & SH_HTTP_FLAG_INSECURE_BIT) != 0;
                 let max_resp = (sqe.args[3] as usize).min(slot_size);
                 let cqe = match (r.read_str16(), r.read_str16()) {
                     (Some(host_hdr), Some(path)) => {
                         let res = if use_tls {
-                            self.net_https_get(ip, port, host_hdr, path)
+                            self.net_https_get_with_opts(ip, port, host_hdr, path, insecure)
                         } else {
                             self.net_http_get(ip, port, host_hdr, path)
                         };

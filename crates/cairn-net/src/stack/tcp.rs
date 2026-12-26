@@ -72,14 +72,14 @@ impl TxUnackedSegment {
 }
 
 pub(super) struct TcpConn {
-    local_port: u16,
-    remote_ip: Ipv4Addr,
-    remote_port: u16,
-    remote_mac: [u8; 6],
+    pub(super) local_port: u16,
+    pub(super) remote_ip: Ipv4Addr,
+    pub(super) remote_port: u16,
+    pub(super) remote_mac: [u8; 6],
     state: TcpState,
     snd_una: u32,
     snd_nxt: u32,
-    rcv_nxt: u32,
+    pub(super) rcv_nxt: u32,
     pub(super) rx_buf: VecDeque<u8>,
     pub(super) ooo_buf: Vec<OooSegment>,
     pub(super) ooo_bytes: usize,
@@ -282,7 +282,7 @@ impl<D: NetDevice> NetStack<D> {
                 && (tcp.flags & TCP_ACK) == 0
                 && self.tcp_listeners.contains(&tcp.dst_port)
             {
-                let isn = self.next_isn();
+                let isn = self.next_isn(tcp.dst_port, src_ip, tcp.src_port);
                 let rcv_nxt = tcp.seq.wrapping_add(1);
                 let conn = TcpConn {
                     local_port: tcp.dst_port,
@@ -318,13 +318,54 @@ impl<D: NetDevice> NetStack<D> {
         let mut reply: Option<TcpControlReply> = None;
 
         if let Some(conn) = self.tcp_conns[conn_id].as_mut() {
-            conn.remote_mac = src_mac;
-
             if (tcp.flags & TCP_RST) != 0 {
-                conn.state = TcpState::Closed;
-                conn.tx_unacked.clear();
-                conn.ooo_buf.clear();
-                conn.ooo_bytes = 0;
+                match conn.state {
+                    TcpState::SynSent => {
+                        // RFC 9293 §3.10.7.3: in SYN-SENT, RST is acceptable only if ACK == SND.NXT.
+                        if (tcp.flags & TCP_ACK) != 0 && tcp.ack == conn.snd_nxt {
+                            conn.state = TcpState::Closed;
+                            conn.tx_unacked.clear();
+                            conn.ooo_buf.clear();
+                            conn.ooo_bytes = 0;
+                        }
+                    }
+                    TcpState::Closed => {}
+                    _ => {
+                        // RFC 5961 §3.2: validate RST sequence number before teardown.
+                        // Exact match (`seg.seq == rcv_nxt`) resets immediately; in-window
+                        // non-exact RST elicits a challenge ACK without tearing down;
+                        // out-of-window RST is silently dropped.
+                        let rel = tcp.seq.wrapping_sub(conn.rcv_nxt);
+                        if rel == 0 {
+                            conn.state = TcpState::Closed;
+                            conn.tx_unacked.clear();
+                            conn.ooo_buf.clear();
+                            conn.ooo_bytes = 0;
+                        } else if rel < TCP_WINDOW_SIZE as u32 {
+                            reply = Some(TcpControlReply {
+                                dst_mac: conn.remote_mac,
+                                dst_ip: conn.remote_ip,
+                                src_port: conn.local_port,
+                                dst_port: conn.remote_port,
+                                seq: conn.snd_nxt,
+                                ack: conn.rcv_nxt,
+                                flags: TCP_ACK,
+                            });
+                        }
+                    }
+                }
+                if let Some(r) = reply {
+                    let _ = self.send_tcp_segment(
+                        r.dst_mac,
+                        r.dst_ip,
+                        r.src_port,
+                        r.dst_port,
+                        r.seq,
+                        r.ack,
+                        r.flags,
+                        &[],
+                    );
+                }
                 return;
             }
 
@@ -514,7 +555,7 @@ impl<D: NetDevice> NetStack<D> {
     ) -> Result<usize, i64> {
         let dst_mac = self.resolve_arp(dst_ip, max_polls, &mut yield_fn)?;
         let local_port = self.alloc_ephemeral_port();
-        let isn = self.next_isn();
+        let isn = self.next_isn(local_port, dst_ip, dst_port);
 
         let conn_id = self.alloc_tcp_slot(TcpConn {
             local_port,

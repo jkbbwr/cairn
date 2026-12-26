@@ -11,8 +11,8 @@ use super::cpu::{
 pub const TIMER_VECTOR: u8 = 32;
 /// Base IDT vector assigned to IOAPIC external IRQs (`0x30 + irq`).
 pub const EXT_IRQ_VECTOR_BASE: u8 = 0x30;
-/// Exclusive upper bound of IDT vectors registered for ISA external IRQs (`0x30..0x40`).
-pub const EXT_IRQ_VECTOR_END: u8 = 0x40;
+/// Exclusive upper bound of IDT vectors registered for IOAPIC external IRQs (`0x30..0x48`, GSIs `0..24`).
+pub const EXT_IRQ_VECTOR_END: u8 = 0x48;
 /// IDT vector assigned to APIC spurious interrupts (must NOT be EOI'd).
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
 
@@ -242,6 +242,7 @@ pub fn handle_timer_irq() {
     let cpu = super::cpu::current_cpu();
     cpu.tick_count.fetch_add(1, Ordering::Relaxed);
     cpu.qsbr_epoch.fetch_add(1, Ordering::Release);
+    crate::vdso::update_fallback_mono(super::smp::monotonic_ns());
     eoi();
 }
 

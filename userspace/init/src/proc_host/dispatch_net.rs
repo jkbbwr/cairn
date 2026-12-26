@@ -118,6 +118,7 @@ pub(super) fn dispatch_net_sqe<IO: ProcIo>(
             let dst_slot = sqe.args[0] as u32;
             let dst_max = (sqe.args[1] as usize).min(slab.slot_size() as usize);
             let conn_id = sqe.args[2] as u32;
+            let max_polls = sqe.args[3] as u32;
             if sqe.slab_slot != expected_slab_slot
                 || sqe.slab_gen != expected_slab_gen
                 || slab.validate_range(dst_slot, 0, dst_max as u32).is_none()
@@ -127,7 +128,7 @@ pub(super) fn dispatch_net_sqe<IO: ProcIo>(
                 Cqe::simple(sqe.user_data, errno::ERR_DUP_SLOT, 0)
             } else {
                 let mut tmp = vec![0u8; dst_max];
-                let reply = match io.net_tcp_recv(sys, next_ud, conn_id, &mut tmp) {
+                let reply = match io.net_tcp_recv(sys, next_ud, conn_id, max_polls, &mut tmp) {
                     Ok(n) => {
                         let n = n.min(dst_max);
                         if n == 0 || slab.write_from(dst_slot, 0, &tmp[..n]) {

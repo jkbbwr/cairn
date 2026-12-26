@@ -526,3 +526,50 @@ fn select_macro_fair_rotation_prevents_starvation() {
 
     assert_eq!(counts, [10, 10, 10]);
 }
+
+#[test]
+fn collect_wait_caps_rotates_across_more_than_three_caps() {
+    use core::pin::pin;
+    use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+    fn noop_waker() -> Waker {
+        const VT: RawWakerVTable = RawWakerVTable::new(
+            |p| RawWaker::new(p, &VT),
+            |_| {},
+            |_| {},
+            |_| {},
+        );
+        unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VT)) }
+    }
+
+    // Run inside `block_on` so the global executor is serialized with other host tests.
+    block_on(async {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let mut f1 = pin!(wait_cap(CapId(10)));
+        let mut f2 = pin!(wait_cap(CapId(11)));
+        let mut f3 = pin!(wait_cap(CapId(12)));
+        let mut f4 = pin!(wait_cap(CapId(13)));
+        let mut f5 = pin!(wait_cap(CapId(14)));
+
+        assert!(matches!(f1.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(f2.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(f3.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(f4.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(f5.as_mut().poll(&mut cx), Poll::Pending));
+
+        let (batch1, n1, more1) = with_executor(|e| e.collect_wait_caps());
+        let (batch2, n2, more2) = with_executor(|e| e.collect_wait_caps());
+        assert_eq!(n1, 3);
+        assert_eq!(n2, 3);
+        assert!(more1 && more2);
+        assert_eq!(batch1, [CapId(10), CapId(11), CapId(12)]);
+        assert_eq!(batch2, [CapId(13), CapId(14), CapId(10)]);
+
+        // Drop all 5 WaitCap futures before exiting so executor cap_waits stays clean.
+        drop((f1, f2, f3, f4, f5));
+    });
+
+    assert!(with_executor(|e| e.cap_waits.is_empty()));
+}

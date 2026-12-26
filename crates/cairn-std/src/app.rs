@@ -7,9 +7,9 @@
 use core::fmt::{self, Write};
 
 use cairn_abi::{
-    ActiveBitmap, PAGE_SIZE, Sqe, enter_flags, errno, opcode,
+    ActiveBitmap, CLOCK_VDSO_MAGIC, ClockVdsoPage, PAGE_SIZE, Sqe, enter_flags, errno, opcode,
 };
-use cairn_rt::{SlabView, SystemRing, UserBootstrap, ring_enter};
+use cairn_rt::{SlabView, SystemRing, UserBootstrap, ring_enter, sqe_clock_vdso_map};
 
 use crate::alloc_heap::DemandZeroHeap;
 use crate::slab::SlabPool;
@@ -168,6 +168,7 @@ pub struct Runtime {
     console_slab: SlabView,
     active_bitmap: Option<&'static ActiveBitmap>,
     next_user_data: u64,
+    vdso_va: usize,
     rx_buf: [u8; 8],
     rx_pos: u8,
     rx_len: u8,
@@ -210,6 +211,7 @@ impl Runtime {
             console_slab,
             active_bitmap,
             next_user_data: 1,
+            vdso_va: 0,
             rx_buf: [0; 8],
             rx_pos: 0,
             rx_len: 0,
@@ -414,8 +416,31 @@ impl Runtime {
         take
     }
 
-    /// Queries the kernel's monotonic clock in nanoseconds via `OP_SYS_INFO(3)`.
+    /// Queries the monotonic clock in nanoseconds using the zero-syscall read-only
+    /// [`ClockVdsoPage`] when available, falling back to `OP_SYS_INFO(3)` otherwise.
     pub fn monotonic_ns(&mut self) -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            if self.vdso_va == 0 {
+                let ud = self.next_user_data();
+                match self.sys.submit_sync(sqe_clock_vdso_map(0, ud)) {
+                    Ok(cqe) if cqe.result >= 0 && cqe.aux64 > 1 => {
+                        let va = cqe.aux64 as usize;
+                        let page = unsafe { &*(va as *const ClockVdsoPage) };
+                        self.vdso_va = if page.magic == CLOCK_VDSO_MAGIC { va } else { 1 };
+                    }
+                    _ => self.vdso_va = 1,
+                }
+            }
+            if self.vdso_va > 1 {
+                let page = unsafe { &*(self.vdso_va as *const ClockVdsoPage) };
+                if let Some(ns) = page.read_mono_ns() {
+                    return ns;
+                }
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        let _ = (self.vdso_va, CLOCK_VDSO_MAGIC, core::mem::size_of::<ClockVdsoPage>(), sqe_clock_vdso_map);
         let ud = self.next_user_data();
         match self
             .sys

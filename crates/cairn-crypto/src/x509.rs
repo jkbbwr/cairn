@@ -46,10 +46,109 @@ pub const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0
 pub const OID_ECDSA_WITH_SHA384: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03];
 /// OID `2.5.4.3` (`commonName`).
 pub const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+/// OID `2.5.29.14` (`subjectKeyIdentifier`).
+pub const OID_EXT_SUBJECT_KEY_IDENTIFIER: &[u8] = &[0x55, 0x1D, 0x0E];
+/// OID `2.5.29.15` (`keyUsage`).
+pub const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x0F];
 /// OID `2.5.29.17` (`subjectAltName`).
 pub const OID_EXT_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1D, 0x11];
 /// OID `2.5.29.19` (`basicConstraints`).
 pub const OID_EXT_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x13];
+/// OID `2.5.29.31` (`cRLDistributionPoints`).
+pub const OID_EXT_CRL_DISTRIBUTION_POINTS: &[u8] = &[0x55, 0x1D, 0x1F];
+/// OID `2.5.29.32` (`certificatePolicies`).
+pub const OID_EXT_CERTIFICATE_POLICIES: &[u8] = &[0x55, 0x1D, 0x20];
+/// OID `2.5.29.35` (`authorityKeyIdentifier`).
+pub const OID_EXT_AUTHORITY_KEY_IDENTIFIER: &[u8] = &[0x55, 0x1D, 0x23];
+/// OID `2.5.29.37` (`extKeyUsage`).
+pub const OID_EXT_EXTENDED_KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x25];
+/// OID `1.3.6.1.5.5.7.1.1` (`authorityInfoAccess`).
+pub const OID_EXT_AUTHORITY_INFO_ACCESS: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01];
+
+/// EKU OID `1.3.6.1.5.5.7.3.1` (`id-kp-serverAuth`).
+pub const OID_EKU_SERVER_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+/// EKU OID `2.5.29.37.0` (`anyExtendedKeyUsage`).
+pub const OID_EKU_ANY: &[u8] = &[0x55, 0x1D, 0x25, 0x00];
+
+/// `KeyUsage` bit 0: `digitalSignature` (RFC 5280 §4.2.1.3).
+pub const KEY_USAGE_DIGITAL_SIGNATURE: u16 = 1 << 0;
+/// `KeyUsage` bit 1: `nonRepudiation` / `contentCommitment`.
+pub const KEY_USAGE_CONTENT_COMMITMENT: u16 = 1 << 1;
+/// `KeyUsage` bit 2: `keyEncipherment`.
+pub const KEY_USAGE_KEY_ENCIPHERMENT: u16 = 1 << 2;
+/// `KeyUsage` bit 3: `dataEncipherment`.
+pub const KEY_USAGE_DATA_ENCIPHERMENT: u16 = 1 << 3;
+/// `KeyUsage` bit 4: `keyAgreement`.
+pub const KEY_USAGE_KEY_AGREEMENT: u16 = 1 << 4;
+/// `KeyUsage` bit 5: `keyCertSign`.
+pub const KEY_USAGE_KEY_CERT_SIGN: u16 = 1 << 5;
+/// `KeyUsage` bit 6: `cRLSign`.
+pub const KEY_USAGE_CRL_SIGN: u16 = 1 << 6;
+/// `KeyUsage` bit 7: `encipherOnly`.
+pub const KEY_USAGE_ENCIPHER_ONLY: u16 = 1 << 7;
+/// `KeyUsage` bit 8: `decipherOnly`.
+pub const KEY_USAGE_DECIPHER_ONLY: u16 = 1 << 8;
+
+/// Structured RFC 5280 X.509 certificate parsing and chain verification error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum X509Error {
+    /// Malformed ASN.1 DER or X.509 structure.
+    InvalidDer,
+    /// Unrecognized X.509v3 extension marked `critical = TRUE` (RFC 5280 §4.2).
+    UnsupportedCriticalExtension,
+    /// `KeyUsage` extension does not permit the required role (`digitalSignature` or `keyCertSign`).
+    InvalidKeyUsage,
+    /// `ExtendedKeyUsage` extension on leaf does not permit `id-kp-serverAuth`.
+    InvalidExtendedKeyUsage,
+    /// `BasicConstraints.pathLenConstraint` was exceeded along the chain.
+    PathLenExceeded,
+    /// Certificate is not valid at the supplied wall-clock timestamp.
+    ExpiredOrNotYetValid,
+    /// Leaf certificate SAN / CN does not match the requested hostname.
+    HostnameMismatch,
+    /// Cryptographic certificate signature verification failed.
+    InvalidSignature,
+    /// Chain does not terminate at a valid trusted root CA.
+    UntrustedChain,
+}
+
+impl X509Error {
+    /// Converts this X.509 error into Cairn's `i64` errno convention.
+    #[inline]
+    pub const fn to_errno(self) -> i64 {
+        match self {
+            Self::InvalidDer => ERR_INVAL,
+            _ => ERR_PERM,
+        }
+    }
+}
+
+impl From<X509Error> for i64 {
+    #[inline]
+    fn from(err: X509Error) -> Self {
+        err.to_errno()
+    }
+}
+
+impl core::fmt::Display for X509Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidDer => f.write_str("invalid X.509 DER encoding"),
+            Self::UnsupportedCriticalExtension => {
+                f.write_str("unsupported critical X.509 extension")
+            }
+            Self::InvalidKeyUsage => f.write_str("certificate KeyUsage prohibits required operation"),
+            Self::InvalidExtendedKeyUsage => {
+                f.write_str("certificate ExtendedKeyUsage does not allow serverAuth")
+            }
+            Self::PathLenExceeded => f.write_str("BasicConstraints pathLenConstraint exceeded"),
+            Self::ExpiredOrNotYetValid => f.write_str("certificate expired or not yet valid"),
+            Self::HostnameMismatch => f.write_str("certificate hostname mismatch"),
+            Self::InvalidSignature => f.write_str("certificate signature verification failed"),
+            Self::UntrustedChain => f.write_str("certificate chain is not trusted"),
+        }
+    }
+}
 
 // ============================================================================
 // Self-contained IPv4 & UTC Calendar Helpers
@@ -359,6 +458,12 @@ pub struct X509Certificate<'a> {
     pub san_ips: Vec<[u8; 4]>,
     /// `BasicConstraints.cA` boolean (`false` if extension omitted).
     pub is_ca: bool,
+    /// Optional `BasicConstraints.pathLenConstraint` non-negative integer.
+    pub path_len_constraint: Option<u32>,
+    /// Optional `KeyUsage` bitmask (`KEY_USAGE_*` constants), if extension present.
+    pub key_usage: Option<u16>,
+    /// Optional `ExtendedKeyUsage` list of raw DER OID values, if extension present.
+    pub extended_key_usage: Option<Vec<&'a [u8]>>,
     /// Raw signature bytes extracted from `signatureValue` BIT STRING.
     pub signature: &'a [u8],
 }
@@ -530,39 +635,165 @@ fn parse_common_name<'a>(name_seq_value: &'a [u8]) -> Result<Option<&'a str>, i6
     Ok(cn)
 }
 
-fn parse_extensions<'a>(
-    exts_seq_value: &'a [u8],
-    san_dns_names: &mut Vec<&'a str>,
-    san_ips: &mut Vec<[u8; 4]>,
-    is_ca: &mut bool,
-) -> Result<(), i64> {
+fn parse_non_negative_der_u32(bytes: &[u8]) -> Result<u32, X509Error> {
+    if bytes.is_empty() || (bytes[0] & 0x80) != 0 {
+        return Err(X509Error::InvalidDer);
+    }
+    let trimmed = if bytes[0] == 0 {
+        if bytes.len() == 1 {
+            return Ok(0);
+        }
+        if (bytes[1] & 0x80) == 0 {
+            return Err(X509Error::InvalidDer);
+        }
+        &bytes[1..]
+    } else {
+        bytes
+    };
+    if trimmed.len() > 4 {
+        return Ok(u32::MAX);
+    }
+    let mut val = 0u32;
+    for &b in trimmed {
+        val = (val << 8) | (b as u32);
+    }
+    Ok(val)
+}
+
+fn parse_key_usage_bit_string(ext_val: &[u8]) -> Result<u16, X509Error> {
+    let mut ku_outer = DerReader::new(ext_val);
+    let bs = ku_outer
+        .expect_tag(TAG_BIT_STRING)
+        .map_err(|_| X509Error::InvalidDer)?;
+    ku_outer.finish().map_err(|_| X509Error::InvalidDer)?;
+
+    if bs.value.is_empty() {
+        return Err(X509Error::InvalidDer);
+    }
+    let unused = bs.value[0] as usize;
+    if unused > 7 {
+        return Err(X509Error::InvalidDer);
+    }
+    let payload = &bs.value[1..];
+    if payload.is_empty() {
+        if unused != 0 {
+            return Err(X509Error::InvalidDer);
+        }
+        return Ok(0);
+    }
+    // Canonical DER requires unused trailing bits to be zero.
+    let last_mask = (1u8 << unused).wrapping_sub(1);
+    if (payload[payload.len() - 1] & last_mask) != 0 {
+        return Err(X509Error::InvalidDer);
+    }
+    let total_bits = payload.len() * 8 - unused;
+    let mut mask = 0u16;
+    for bit in 0..total_bits.min(16) {
+        if (payload[bit / 8] & (0x80 >> (bit % 8))) != 0 {
+            mask |= 1u16 << bit;
+        }
+    }
+    Ok(mask)
+}
+
+fn parse_extended_key_usage<'a>(ext_val: &'a [u8]) -> Result<Vec<&'a [u8]>, X509Error> {
+    let mut eku_outer = DerReader::new(ext_val);
+    let eku_seq = eku_outer
+        .expect_tag(TAG_SEQUENCE)
+        .map_err(|_| X509Error::InvalidDer)?;
+    eku_outer.finish().map_err(|_| X509Error::InvalidDer)?;
+
+    let mut r = DerReader::new(eku_seq.value);
+    let mut oids = Vec::new();
+    while !r.is_empty() {
+        let oid = r.expect_tag(TAG_OID).map_err(|_| X509Error::InvalidDer)?;
+        oids.push(oid.value);
+    }
+    if oids.is_empty() {
+        return Err(X509Error::InvalidDer);
+    }
+    Ok(oids)
+}
+
+fn is_recognized_extension_oid(oid: &[u8]) -> bool {
+    matches!(
+        oid,
+        OID_EXT_BASIC_CONSTRAINTS
+            | OID_EXT_SUBJECT_ALT_NAME
+            | OID_EXT_KEY_USAGE
+            | OID_EXT_EXTENDED_KEY_USAGE
+            | OID_EXT_SUBJECT_KEY_IDENTIFIER
+            | OID_EXT_AUTHORITY_KEY_IDENTIFIER
+            | OID_EXT_AUTHORITY_INFO_ACCESS
+            | OID_EXT_CRL_DISTRIBUTION_POINTS
+            | OID_EXT_CERTIFICATE_POLICIES
+    )
+}
+
+struct ParsedExtensions<'a> {
+    san_dns_names: Vec<&'a str>,
+    san_ips: Vec<[u8; 4]>,
+    is_ca: bool,
+    path_len_constraint: Option<u32>,
+    key_usage: Option<u16>,
+    extended_key_usage: Option<Vec<&'a [u8]>>,
+}
+
+fn parse_extensions<'a>(exts_seq_value: &'a [u8]) -> Result<ParsedExtensions<'a>, X509Error> {
+    let mut out = ParsedExtensions {
+        san_dns_names: Vec::new(),
+        san_ips: Vec::new(),
+        is_ca: false,
+        path_len_constraint: None,
+        key_usage: None,
+        extended_key_usage: None,
+    };
     let mut r = DerReader::new(exts_seq_value);
     while !r.is_empty() {
-        let ext = r.expect_tag(TAG_SEQUENCE)?;
+        let ext = r.expect_tag(TAG_SEQUENCE).map_err(|_| X509Error::InvalidDer)?;
         let mut er = DerReader::new(ext.value);
-        let oid = er.expect_tag(TAG_OID)?;
+        let oid = er.expect_tag(TAG_OID).map_err(|_| X509Error::InvalidDer)?;
+        let mut critical = false;
         if er.peek_tag() == Some(TAG_BOOLEAN) {
-            let _critical = er.expect_tag(TAG_BOOLEAN)?;
+            let crit_elem = er
+                .expect_tag(TAG_BOOLEAN)
+                .map_err(|_| X509Error::InvalidDer)?;
+            if crit_elem.value.len() != 1 {
+                return Err(X509Error::InvalidDer);
+            }
+            critical = crit_elem.value[0] != 0;
         }
-        let ext_val = er.expect_tag(TAG_OCTET_STRING)?;
-        er.finish()?;
+        let ext_val = er
+            .expect_tag(TAG_OCTET_STRING)
+            .map_err(|_| X509Error::InvalidDer)?;
+        er.finish().map_err(|_| X509Error::InvalidDer)?;
+
+        if !is_recognized_extension_oid(oid.value) {
+            if critical {
+                return Err(X509Error::UnsupportedCriticalExtension);
+            }
+            continue;
+        }
 
         if oid.value == OID_EXT_SUBJECT_ALT_NAME {
             let mut san_outer = DerReader::new(ext_val.value);
-            let san_seq = san_outer.expect_tag(TAG_SEQUENCE)?;
-            san_outer.finish()?;
+            let san_seq = san_outer
+                .expect_tag(TAG_SEQUENCE)
+                .map_err(|_| X509Error::InvalidDer)?;
+            san_outer.finish().map_err(|_| X509Error::InvalidDer)?;
             let mut gn_r = DerReader::new(san_seq.value);
             while !gn_r.is_empty() {
-                let gn = gn_r.read_elem()?;
+                let gn = gn_r.read_elem().map_err(|_| X509Error::InvalidDer)?;
                 match gn.tag {
                     TAG_SAN_DNS_NAME => {
                         if let Ok(s) = core::str::from_utf8(gn.value) {
-                            san_dns_names.push(s);
+                            out.san_dns_names.push(s);
                         }
                     }
                     TAG_SAN_IP_ADDRESS => {
                         if gn.value.len() == 4 {
-                            san_ips.push([gn.value[0], gn.value[1], gn.value[2], gn.value[3]]);
+                            out.san_ips
+                                .push([gn.value[0], gn.value[1], gn.value[2], gn.value[3]]);
                         }
                     }
                     _ => {}
@@ -570,93 +801,147 @@ fn parse_extensions<'a>(
             }
         } else if oid.value == OID_EXT_BASIC_CONSTRAINTS {
             let mut bc_outer = DerReader::new(ext_val.value);
-            let bc_seq = bc_outer.expect_tag(TAG_SEQUENCE)?;
-            bc_outer.finish()?;
+            let bc_seq = bc_outer
+                .expect_tag(TAG_SEQUENCE)
+                .map_err(|_| X509Error::InvalidDer)?;
+            bc_outer.finish().map_err(|_| X509Error::InvalidDer)?;
             let mut bc_r = DerReader::new(bc_seq.value);
             if bc_r.peek_tag() == Some(TAG_BOOLEAN) {
-                let ca_bool = bc_r.expect_tag(TAG_BOOLEAN)?;
+                let ca_bool = bc_r
+                    .expect_tag(TAG_BOOLEAN)
+                    .map_err(|_| X509Error::InvalidDer)?;
                 if ca_bool.value.len() != 1 {
-                    return Err(ERR_INVAL);
+                    return Err(X509Error::InvalidDer);
                 }
-                *is_ca = ca_bool.value[0] != 0;
+                out.is_ca = ca_bool.value[0] != 0;
             }
+            if bc_r.peek_tag() == Some(TAG_INTEGER) {
+                let plen_elem = bc_r
+                    .expect_tag(TAG_INTEGER)
+                    .map_err(|_| X509Error::InvalidDer)?;
+                out.path_len_constraint = Some(parse_non_negative_der_u32(plen_elem.value)?);
+            }
+            bc_r.finish().map_err(|_| X509Error::InvalidDer)?;
+        } else if oid.value == OID_EXT_KEY_USAGE {
+            out.key_usage = Some(parse_key_usage_bit_string(ext_val.value)?);
+        } else if oid.value == OID_EXT_EXTENDED_KEY_USAGE {
+            out.extended_key_usage = Some(parse_extended_key_usage(ext_val.value)?);
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 impl<'a> X509Certificate<'a> {
-    /// Parses a DER-encoded X.509 certificate.
-    pub fn parse_der(der: &'a [u8]) -> Result<Self, i64> {
+    /// Parses a DER-encoded X.509 certificate, enforcing RFC 5280 critical extension handling.
+    pub fn parse_der(der: &'a [u8]) -> Result<Self, X509Error> {
         let mut outer = DerReader::new(der);
-        let cert_seq = outer.expect_tag(TAG_SEQUENCE)?;
-        outer.finish()?;
+        let cert_seq = outer
+            .expect_tag(TAG_SEQUENCE)
+            .map_err(|_| X509Error::InvalidDer)?;
+        outer.finish().map_err(|_| X509Error::InvalidDer)?;
 
         let mut cr = DerReader::new(cert_seq.value);
-        let tbs_elem = cr.expect_tag(TAG_SEQUENCE)?;
-        let outer_sig_alg_elem = cr.expect_tag(TAG_SEQUENCE)?;
-        let signature = cr.read_bit_string()?;
-        cr.finish()?;
+        let tbs_elem = cr
+            .expect_tag(TAG_SEQUENCE)
+            .map_err(|_| X509Error::InvalidDer)?;
+        let outer_sig_alg_elem = cr
+            .expect_tag(TAG_SEQUENCE)
+            .map_err(|_| X509Error::InvalidDer)?;
+        let signature = cr.read_bit_string().map_err(|_| X509Error::InvalidDer)?;
+        cr.finish().map_err(|_| X509Error::InvalidDer)?;
 
-        let outer_sig_alg = parse_sig_alg(outer_sig_alg_elem.value)?;
+        let outer_sig_alg =
+            parse_sig_alg(outer_sig_alg_elem.value).map_err(|_| X509Error::InvalidDer)?;
 
         let mut tr = DerReader::new(tbs_elem.value);
 
         // Optional [0] EXPLICIT Version DEFAULT v1(0).
         let version = if tr.peek_tag() == Some(TAG_CTX_0_CONSTRUCTED) {
-            let v_ctx = tr.expect_tag(TAG_CTX_0_CONSTRUCTED)?;
+            let v_ctx = tr
+                .expect_tag(TAG_CTX_0_CONSTRUCTED)
+                .map_err(|_| X509Error::InvalidDer)?;
             let mut vr = DerReader::new(v_ctx.value);
-            let v_int = vr.expect_tag(TAG_INTEGER)?;
-            vr.finish()?;
+            let v_int = vr
+                .expect_tag(TAG_INTEGER)
+                .map_err(|_| X509Error::InvalidDer)?;
+            vr.finish().map_err(|_| X509Error::InvalidDer)?;
             if v_int.value.len() != 1 || v_int.value[0] > 2 {
-                return Err(ERR_INVAL);
+                return Err(X509Error::InvalidDer);
             }
             v_int.value[0]
         } else {
             0
         };
 
-        let serial = tr.expect_tag(TAG_INTEGER)?.value;
-        let tbs_sig_alg_elem = tr.expect_tag(TAG_SEQUENCE)?;
-        let tbs_sig_alg = parse_sig_alg(tbs_sig_alg_elem.value)?;
+        let serial = tr
+            .expect_tag(TAG_INTEGER)
+            .map_err(|_| X509Error::InvalidDer)?
+            .value;
+        let tbs_sig_alg_elem = tr
+            .expect_tag(TAG_SEQUENCE)
+            .map_err(|_| X509Error::InvalidDer)?;
+        let tbs_sig_alg =
+            parse_sig_alg(tbs_sig_alg_elem.value).map_err(|_| X509Error::InvalidDer)?;
         if tbs_sig_alg != outer_sig_alg {
-            return Err(ERR_INVAL);
+            return Err(X509Error::InvalidDer);
         }
 
-        let issuer_elem = tr.expect_tag(TAG_SEQUENCE)?;
-        let validity_elem = tr.expect_tag(TAG_SEQUENCE)?;
+        let issuer_elem = tr
+            .expect_tag(TAG_SEQUENCE)
+            .map_err(|_| X509Error::InvalidDer)?;
+        let validity_elem = tr
+            .expect_tag(TAG_SEQUENCE)
+            .map_err(|_| X509Error::InvalidDer)?;
         let mut val_r = DerReader::new(validity_elem.value);
-        let not_before_unix = parse_x509_time(val_r.read_elem()?)?;
-        let not_after_unix = parse_x509_time(val_r.read_elem()?)?;
-        val_r.finish()?;
+        let not_before_unix =
+            parse_x509_time(val_r.read_elem().map_err(|_| X509Error::InvalidDer)?)
+                .map_err(|_| X509Error::InvalidDer)?;
+        let not_after_unix =
+            parse_x509_time(val_r.read_elem().map_err(|_| X509Error::InvalidDer)?)
+                .map_err(|_| X509Error::InvalidDer)?;
+        val_r.finish().map_err(|_| X509Error::InvalidDer)?;
 
-        let subject_elem = tr.expect_tag(TAG_SEQUENCE)?;
-        let subject_cn = parse_common_name(subject_elem.value)?;
+        let subject_elem = tr
+            .expect_tag(TAG_SEQUENCE)
+            .map_err(|_| X509Error::InvalidDer)?;
+        let subject_cn =
+            parse_common_name(subject_elem.value).map_err(|_| X509Error::InvalidDer)?;
 
-        let spki_elem = tr.expect_tag(TAG_SEQUENCE)?;
-        let spki = parse_spki(spki_elem.value)?;
+        let spki_elem = tr
+            .expect_tag(TAG_SEQUENCE)
+            .map_err(|_| X509Error::InvalidDer)?;
+        let spki = parse_spki(spki_elem.value).map_err(|_| X509Error::InvalidDer)?;
 
         // Optional issuerUniqueID [1], subjectUniqueID [2].
         if tr.peek_tag() == Some(TAG_CTX_1_PRIMITIVE) {
-            let _ = tr.read_elem()?;
+            let _ = tr.read_elem().map_err(|_| X509Error::InvalidDer)?;
         }
         if tr.peek_tag() == Some(TAG_CTX_2_PRIMITIVE) {
-            let _ = tr.read_elem()?;
+            let _ = tr.read_elem().map_err(|_| X509Error::InvalidDer)?;
         }
 
-        let mut san_dns_names = Vec::new();
-        let mut san_ips = Vec::new();
-        let mut is_ca = false;
+        let mut parsed_exts = ParsedExtensions {
+            san_dns_names: Vec::new(),
+            san_ips: Vec::new(),
+            is_ca: false,
+            path_len_constraint: None,
+            key_usage: None,
+            extended_key_usage: None,
+        };
 
         // Optional [3] EXPLICIT Extensions (v3 only).
         if tr.peek_tag() == Some(TAG_CTX_3_CONSTRUCTED) {
-            let ext_ctx = tr.expect_tag(TAG_CTX_3_CONSTRUCTED)?;
+            let ext_ctx = tr
+                .expect_tag(TAG_CTX_3_CONSTRUCTED)
+                .map_err(|_| X509Error::InvalidDer)?;
             let mut ex_outer = DerReader::new(ext_ctx.value);
-            let ex_seq = ex_outer.expect_tag(TAG_SEQUENCE)?;
-            ex_outer.finish()?;
-            parse_extensions(ex_seq.value, &mut san_dns_names, &mut san_ips, &mut is_ca)?;
+            let ex_seq = ex_outer
+                .expect_tag(TAG_SEQUENCE)
+                .map_err(|_| X509Error::InvalidDer)?;
+            ex_outer.finish().map_err(|_| X509Error::InvalidDer)?;
+            parsed_exts = parse_extensions(ex_seq.value)?;
         }
-        tr.finish()?;
+        tr.finish().map_err(|_| X509Error::InvalidDer)?;
 
         Ok(Self {
             tbs_der: tbs_elem.raw,
@@ -669,11 +954,34 @@ impl<'a> X509Certificate<'a> {
             not_after_unix,
             subject_cn,
             spki,
-            san_dns_names,
-            san_ips,
-            is_ca,
+            san_dns_names: parsed_exts.san_dns_names,
+            san_ips: parsed_exts.san_ips,
+            is_ca: parsed_exts.is_ca,
+            path_len_constraint: parsed_exts.path_len_constraint,
+            key_usage: parsed_exts.key_usage,
+            extended_key_usage: parsed_exts.extended_key_usage,
             signature,
         })
+    }
+
+    /// Returns `true` if `KeyUsage` is present and has `bit` set.
+    #[inline]
+    pub const fn has_key_usage(&self, bit: u16) -> bool {
+        match self.key_usage {
+            Some(ku) => (ku & bit) != 0,
+            None => false,
+        }
+    }
+
+    /// Returns `true` if `ExtendedKeyUsage` is absent or explicitly includes
+    /// `id-kp-serverAuth` (`1.3.6.1.5.5.7.3.1`) or `anyExtendedKeyUsage` (`2.5.29.37.0`).
+    pub fn allows_server_auth(&self) -> bool {
+        match &self.extended_key_usage {
+            None => true,
+            Some(oids) => oids
+                .iter()
+                .any(|&oid| oid == OID_EKU_SERVER_AUTH || oid == OID_EKU_ANY),
+        }
     }
 
     /// Returns `true` if `now_unix_secs` falls within `[not_before_unix, not_after_unix]`.
@@ -804,25 +1112,27 @@ pub fn dns_hostname_matches(pattern: &str, host: &str) -> bool {
 }
 
 /// Verifies a leaf-first DER certificate chain against trusted root CAs, current Unix
-/// timestamp `now_unix_secs`, and expected `hostname`.
+/// timestamp `now_unix_secs`, and expected `hostname`, returning a structured [`X509Error`]
+/// on failure.
 ///
-/// Returns the parsed leaf [`X509Certificate`] on success, or `Err(ERR_PERM)` (`-2`) on
-/// any trust, signature, validity-window, or hostname mismatch failure.
-pub fn verify_cert_chain<'a>(
+/// Enforces RFC 5280 critical extensions, validity windows, hostname matching,
+/// `KeyUsage` (`digitalSignature` on leaf, `keyCertSign` on CAs), `ExtendedKeyUsage`
+/// (`id-kp-serverAuth` or `anyExtendedKeyUsage` on leaf), and `BasicConstraints.pathLenConstraint`.
+pub fn verify_cert_chain_detailed<'a>(
     chain_der: &[&'a [u8]],
     root_cas_der: &[&[u8]],
     hostname: &str,
     now_unix_secs: u64,
-) -> Result<X509Certificate<'a>, i64> {
+) -> Result<X509Certificate<'a>, X509Error> {
     if chain_der.is_empty() || root_cas_der.is_empty() {
-        return Err(ERR_PERM);
+        return Err(X509Error::UntrustedChain);
     }
 
     let mut chain = Vec::with_capacity(chain_der.len());
     for &der in chain_der {
-        let cert = X509Certificate::parse_der(der).map_err(|_| ERR_PERM)?;
+        let cert = X509Certificate::parse_der(der)?;
         if !cert.is_valid_at(now_unix_secs) {
-            return Err(ERR_PERM);
+            return Err(X509Error::ExpiredOrNotYetValid);
         }
         chain.push(cert);
     }
@@ -836,53 +1146,115 @@ pub fn verify_cert_chain<'a>(
         }
     }
     if roots.is_empty() {
-        return Err(ERR_PERM);
+        return Err(X509Error::UntrustedChain);
     }
 
-    // Leaf hostname verification.
-    if !chain[0].matches_hostname(hostname) {
-        return Err(ERR_PERM);
+    // Leaf hostname, KeyUsage, and ExtendedKeyUsage verification.
+    let leaf = &chain[0];
+    if !leaf.matches_hostname(hostname) {
+        return Err(X509Error::HostnameMismatch);
+    }
+    if let Some(ku) = leaf.key_usage {
+        if (ku & KEY_USAGE_DIGITAL_SIGNATURE) == 0 {
+            return Err(X509Error::InvalidKeyUsage);
+        }
+    }
+    if !leaf.allows_server_auth() {
+        return Err(X509Error::InvalidExtendedKeyUsage);
     }
 
-    // Walk chain from leaf toward a trusted root CA.
+    // Walk chain from leaf toward a trusted root CA, enforcing KeyUsage.keyCertSign
+    // and BasicConstraints.pathLenConstraint (RFC 5280 §6.1.4).
+    let mut non_self_issued_intermediates: u32 = 0;
     let mut trusted = false;
     for i in 0..chain.len() {
         let cert = &chain[i];
         let cert_der = chain_der[i];
 
+        // If this is an intermediate CA (or root included in chain), verify its
+        // pathLenConstraint against the count of non-self-issued intermediates below it.
+        if i >= 1 {
+            if let Some(max_len) = cert.path_len_constraint {
+                if non_self_issued_intermediates > max_len {
+                    return Err(X509Error::PathLenExceeded);
+                }
+            }
+        }
+
         // 1. Check if this cert is signed by (or identical to) any trusted root CA.
-        let mut matched_root = false;
+        let mut matched_root: Option<(&X509Certificate<'_>, bool)> = None;
         for (root_der, root) in &roots {
             if cert_der == *root_der && cert.verify_signature(&root.spki).is_ok() {
-                matched_root = true;
+                matched_root = Some((root, true));
                 break;
             }
             if cert.issuer_der == root.subject_der && cert.verify_signature(&root.spki).is_ok() {
-                matched_root = true;
+                matched_root = Some((root, false));
                 break;
             }
         }
-        if matched_root {
+        if let Some((root, is_exact_root)) = matched_root {
+            if let Some(ku) = root.key_usage {
+                if (ku & KEY_USAGE_KEY_CERT_SIGN) == 0 {
+                    return Err(X509Error::InvalidKeyUsage);
+                }
+            }
+            let intermediates_below_root =
+                if !is_exact_root && i >= 1 && cert.subject_der != cert.issuer_der {
+                    non_self_issued_intermediates.saturating_add(1)
+                } else {
+                    non_self_issued_intermediates
+                };
+            if let Some(max_len) = root.path_len_constraint {
+                if intermediates_below_root > max_len {
+                    return Err(X509Error::PathLenExceeded);
+                }
+            }
             trusted = true;
             break;
         }
 
         // 2. Otherwise verify against the next intermediate CA in the chain.
         if i + 1 >= chain.len() {
-            return Err(ERR_PERM);
+            return Err(X509Error::UntrustedChain);
         }
         let issuer = &chain[i + 1];
         if !issuer.is_ca || cert.issuer_der != issuer.subject_der {
-            return Err(ERR_PERM);
+            return Err(X509Error::UntrustedChain);
         }
-        cert.verify_signature(&issuer.spki)?;
+        if let Some(ku) = issuer.key_usage {
+            if (ku & KEY_USAGE_KEY_CERT_SIGN) == 0 {
+                return Err(X509Error::InvalidKeyUsage);
+            }
+        }
+        cert.verify_signature(&issuer.spki)
+            .map_err(|_| X509Error::InvalidSignature)?;
+
+        if i >= 1 && cert.subject_der != cert.issuer_der {
+            non_self_issued_intermediates = non_self_issued_intermediates.saturating_add(1);
+        }
     }
 
     if !trusted {
-        return Err(ERR_PERM);
+        return Err(X509Error::UntrustedChain);
     }
 
     Ok(chain.remove(0))
+}
+
+/// Verifies a leaf-first DER certificate chain against trusted root CAs, current Unix
+/// timestamp `now_unix_secs`, and expected `hostname`.
+///
+/// Returns the parsed leaf [`X509Certificate`] on success, or `Err(ERR_PERM)` (`-2`) on
+/// any trust, signature, extension constraint, validity-window, or hostname mismatch failure.
+pub fn verify_cert_chain<'a>(
+    chain_der: &[&'a [u8]],
+    root_cas_der: &[&[u8]],
+    hostname: &str,
+    now_unix_secs: u64,
+) -> Result<X509Certificate<'a>, i64> {
+    verify_cert_chain_detailed(chain_der, root_cas_der, hostname, now_unix_secs)
+        .map_err(|_| ERR_PERM)
 }
 
 // ============================================================================
@@ -1555,6 +1927,574 @@ mod tests {
         assert_eq!(
             verify_cert_chain(&[&bad], &[&root_der], "p384.cairn.os", NOW_2026).unwrap_err(),
             ERR_PERM
+        );
+    }
+
+    /// Helper to build a custom Ed25519 X.509v3 certificate with arbitrary raw extensions.
+    #[allow(clippy::too_many_arguments)]
+    fn build_ed25519_cert_with_exts(
+        serial: u8,
+        issuer_cn: &str,
+        subject_cn: &str,
+        not_before_unix: u64,
+        not_after_unix: u64,
+        subject_pk: &[u8; 32],
+        issuer_seed: &[u8; 32],
+        extensions: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let version = der_tlv(TAG_CTX_0_CONSTRUCTED, &der_tlv(TAG_INTEGER, &[2]));
+        let serial_der = der_tlv(TAG_INTEGER, &[serial]);
+        let sig_alg = der_seq(&[&der_tlv(TAG_OID, OID_ED25519)]);
+        let issuer = der_name_cn(issuer_cn);
+        let nb = der_utc_time_from_unix(not_before_unix);
+        let na = der_utc_time_from_unix(not_after_unix);
+        let validity = der_seq(&[&nb, &na]);
+        let subject = der_name_cn(subject_cn);
+
+        let alg = der_seq(&[&der_tlv(TAG_OID, OID_ED25519)]);
+        let bits = der_bit_string(subject_pk);
+        let spki = der_seq(&[&alg, &bits]);
+
+        let mut ext_body = Vec::new();
+        for e in extensions {
+            ext_body.extend_from_slice(e);
+        }
+        let exts = der_tlv(TAG_CTX_3_CONSTRUCTED, &der_tlv(TAG_SEQUENCE, &ext_body));
+
+        let tbs = der_seq(&[
+            &version,
+            &serial_der,
+            &sig_alg,
+            &issuer,
+            &validity,
+            &subject,
+            &spki,
+            &exts,
+        ]);
+
+        let sig = ed25519::ed25519_sign(issuer_seed, &tbs);
+        let sig_bits = der_bit_string(&sig);
+        der_seq(&[&tbs, &sig_alg, &sig_bits])
+    }
+
+    fn ext_basic_constraints(is_ca: bool, path_len: Option<u8>) -> Vec<u8> {
+        let mut bc_body = Vec::new();
+        if is_ca {
+            bc_body.extend_from_slice(&der_tlv(TAG_BOOLEAN, &[0xFF]));
+        }
+        if let Some(plen) = path_len {
+            bc_body.extend_from_slice(&der_tlv(TAG_INTEGER, &[plen]));
+        }
+        let bc_val = der_tlv(TAG_SEQUENCE, &bc_body);
+        der_seq(&[
+            &der_tlv(TAG_OID, OID_EXT_BASIC_CONSTRAINTS),
+            &der_tlv(TAG_BOOLEAN, &[0xFF]),
+            &der_tlv(TAG_OCTET_STRING, &bc_val),
+        ])
+    }
+
+    fn ext_san_dns(names: &[&str]) -> Vec<u8> {
+        let mut gns = Vec::new();
+        for &dns in names {
+            gns.extend_from_slice(&der_tlv(TAG_SAN_DNS_NAME, dns.as_bytes()));
+        }
+        let san_seq = der_tlv(TAG_SEQUENCE, &gns);
+        der_seq(&[
+            &der_tlv(TAG_OID, OID_EXT_SUBJECT_ALT_NAME),
+            &der_tlv(TAG_OCTET_STRING, &san_seq),
+        ])
+    }
+
+    fn ext_key_usage(unused_bits: u8, byte0: u8, critical: bool) -> Vec<u8> {
+        let bs = der_tlv(TAG_BIT_STRING, &[unused_bits, byte0]);
+        if critical {
+            der_seq(&[
+                &der_tlv(TAG_OID, OID_EXT_KEY_USAGE),
+                &der_tlv(TAG_BOOLEAN, &[0xFF]),
+                &der_tlv(TAG_OCTET_STRING, &bs),
+            ])
+        } else {
+            der_seq(&[
+                &der_tlv(TAG_OID, OID_EXT_KEY_USAGE),
+                &der_tlv(TAG_OCTET_STRING, &bs),
+            ])
+        }
+    }
+
+    fn ext_eku(oids: &[&[u8]], critical: bool) -> Vec<u8> {
+        let mut body = Vec::new();
+        for &oid in oids {
+            body.extend_from_slice(&der_tlv(TAG_OID, oid));
+        }
+        let seq = der_tlv(TAG_SEQUENCE, &body);
+        if critical {
+            der_seq(&[
+                &der_tlv(TAG_OID, OID_EXT_EXTENDED_KEY_USAGE),
+                &der_tlv(TAG_BOOLEAN, &[0xFF]),
+                &der_tlv(TAG_OCTET_STRING, &seq),
+            ])
+        } else {
+            der_seq(&[
+                &der_tlv(TAG_OID, OID_EXT_EXTENDED_KEY_USAGE),
+                &der_tlv(TAG_OCTET_STRING, &seq),
+            ])
+        }
+    }
+
+    #[test]
+    fn x509_unrecognized_critical_extension_rejected_and_non_critical_accepted() {
+        let ca_seed = [0xA1u8; 32];
+        let ca_pk = ed25519_public_key(&ca_seed);
+        let leaf_seed = [0xA2u8; 32];
+        let leaf_pk = ed25519_public_key(&leaf_seed);
+
+        let root_der = build_ed25519_cert(
+            1,
+            "Crit Root CA",
+            "Crit Root CA",
+            &[],
+            &[],
+            NOW_2026 - 86_400,
+            NOW_2026 + 86_400,
+            true,
+            &SubjectPublicKey::Ed25519(ca_pk),
+            &ca_seed,
+        );
+
+        // Private/unrecognized OID 1.3.6.1.4.1.99999.1
+        let unknown_oid: &[u8] = &[0x2B, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8D, 0x1F, 0x01];
+        let unknown_crit_ext = der_seq(&[
+            &der_tlv(TAG_OID, unknown_oid),
+            &der_tlv(TAG_BOOLEAN, &[0xFF]),
+            &der_tlv(TAG_OCTET_STRING, &[0x05, 0x00]),
+        ]);
+        let unknown_noncrit_ext = der_seq(&[
+            &der_tlv(TAG_OID, unknown_oid),
+            &der_tlv(TAG_OCTET_STRING, &[0x05, 0x00]),
+        ]);
+
+        let bad_leaf = build_ed25519_cert_with_exts(
+            2,
+            "Crit Root CA",
+            "crit.cairn.os",
+            NOW_2026 - 3600,
+            NOW_2026 + 3600,
+            &leaf_pk,
+            &ca_seed,
+            &[
+                ext_basic_constraints(false, None),
+                ext_san_dns(&["crit.cairn.os"]),
+                unknown_crit_ext,
+            ],
+        );
+
+        assert_eq!(
+            X509Certificate::parse_der(&bad_leaf).unwrap_err(),
+            X509Error::UnsupportedCriticalExtension
+        );
+        assert_eq!(
+            verify_cert_chain_detailed(&[&bad_leaf], &[&root_der], "crit.cairn.os", NOW_2026)
+                .unwrap_err(),
+            X509Error::UnsupportedCriticalExtension
+        );
+        assert_eq!(
+            verify_cert_chain(&[&bad_leaf], &[&root_der], "crit.cairn.os", NOW_2026).unwrap_err(),
+            ERR_PERM
+        );
+
+        // Same unknown OID with critical = FALSE MUST be ignored cleanly per RFC 5280 §4.2.
+        let ok_leaf = build_ed25519_cert_with_exts(
+            3,
+            "Crit Root CA",
+            "crit.cairn.os",
+            NOW_2026 - 3600,
+            NOW_2026 + 3600,
+            &leaf_pk,
+            &ca_seed,
+            &[
+                ext_basic_constraints(false, None),
+                ext_san_dns(&["crit.cairn.os"]),
+                unknown_noncrit_ext,
+            ],
+        );
+        verify_cert_chain_detailed(&[&ok_leaf], &[&root_der], "crit.cairn.os", NOW_2026)
+            .expect("non-critical unknown extension must be accepted");
+    }
+
+    #[test]
+    fn x509_key_usage_enforcement_for_ca_and_leaf() {
+        let root_seed = [0xB1u8; 32];
+        let root_pk = ed25519_public_key(&root_seed);
+        let inter_seed = [0xB2u8; 32];
+        let inter_pk = ed25519_public_key(&inter_seed);
+        let leaf_seed = [0xB3u8; 32];
+        let leaf_pk = ed25519_public_key(&leaf_seed);
+
+        // Root CA with keyCertSign (0x04) + cRLSign (0x02) = 0x06, unused_bits = 1.
+        let root_der = build_ed25519_cert_with_exts(
+            1,
+            "KU Root CA",
+            "KU Root CA",
+            NOW_2026 - 86_400,
+            NOW_2026 + 86_400,
+            &root_pk,
+            &root_seed,
+            &[
+                ext_basic_constraints(true, None),
+                ext_key_usage(1, 0x06, true),
+            ],
+        );
+
+        // Intermediate CA WITH KeyUsage present, but MISSING keyCertSign (only digitalSignature = 0x80).
+        let inter_no_certsign = build_ed25519_cert_with_exts(
+            2,
+            "KU Root CA",
+            "KU Inter CA",
+            NOW_2026 - 86_400,
+            NOW_2026 + 86_400,
+            &inter_pk,
+            &root_seed,
+            &[
+                ext_basic_constraints(true, None),
+                ext_key_usage(7, 0x80, true),
+            ],
+        );
+
+        // Valid Intermediate CA WITH keyCertSign (0x04).
+        let inter_ok = build_ed25519_cert_with_exts(
+            3,
+            "KU Root CA",
+            "KU Inter CA",
+            NOW_2026 - 86_400,
+            NOW_2026 + 86_400,
+            &inter_pk,
+            &root_seed,
+            &[
+                ext_basic_constraints(true, None),
+                ext_key_usage(2, 0x04, true),
+            ],
+        );
+
+        // Valid leaf WITH digitalSignature (0x80).
+        let leaf_ok = build_ed25519_cert_with_exts(
+            4,
+            "KU Inter CA",
+            "ku.cairn.os",
+            NOW_2026 - 3600,
+            NOW_2026 + 3600,
+            &leaf_pk,
+            &inter_seed,
+            &[
+                ext_basic_constraints(false, None),
+                ext_san_dns(&["ku.cairn.os"]),
+                ext_key_usage(7, 0x80, true),
+            ],
+        );
+
+        // Leaf WITH KeyUsage present, but MISSING digitalSignature (only keyEncipherment = 0x20).
+        let leaf_no_digsig = build_ed25519_cert_with_exts(
+            5,
+            "KU Inter CA",
+            "ku.cairn.os",
+            NOW_2026 - 3600,
+            NOW_2026 + 3600,
+            &leaf_pk,
+            &inter_seed,
+            &[
+                ext_basic_constraints(false, None),
+                ext_san_dns(&["ku.cairn.os"]),
+                ext_key_usage(5, 0x20, true),
+            ],
+        );
+
+        // 1. Valid chain passes.
+        let parsed = verify_cert_chain_detailed(
+            &[&leaf_ok, &inter_ok],
+            &[&root_der],
+            "ku.cairn.os",
+            NOW_2026,
+        )
+        .expect("valid KeyUsage chain");
+        assert!(parsed.has_key_usage(KEY_USAGE_DIGITAL_SIGNATURE));
+
+        // 2. Intermediate missing keyCertSign -> InvalidKeyUsage.
+        assert_eq!(
+            verify_cert_chain_detailed(
+                &[&leaf_ok, &inter_no_certsign],
+                &[&root_der],
+                "ku.cairn.os",
+                NOW_2026,
+            )
+            .unwrap_err(),
+            X509Error::InvalidKeyUsage
+        );
+
+        // 3. Leaf missing digitalSignature -> InvalidKeyUsage.
+        assert_eq!(
+            verify_cert_chain_detailed(
+                &[&leaf_no_digsig, &inter_ok],
+                &[&root_der],
+                "ku.cairn.os",
+                NOW_2026,
+            )
+            .unwrap_err(),
+            X509Error::InvalidKeyUsage
+        );
+    }
+
+    #[test]
+    fn x509_extended_key_usage_server_auth_enforcement() {
+        let root_seed = [0xC1u8; 32];
+        let root_pk = ed25519_public_key(&root_seed);
+        let leaf_seed = [0xC2u8; 32];
+        let leaf_pk = ed25519_public_key(&leaf_seed);
+
+        let root_der = build_ed25519_cert(
+            1,
+            "EKU Root CA",
+            "EKU Root CA",
+            &[],
+            &[],
+            NOW_2026 - 86_400,
+            NOW_2026 + 86_400,
+            true,
+            &SubjectPublicKey::Ed25519(root_pk),
+            &root_seed,
+        );
+
+        // id-kp-clientAuth = 1.3.6.1.5.5.7.3.2
+        const OID_EKU_CLIENT_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
+
+        let leaf_client_only = build_ed25519_cert_with_exts(
+            2,
+            "EKU Root CA",
+            "eku.cairn.os",
+            NOW_2026 - 3600,
+            NOW_2026 + 3600,
+            &leaf_pk,
+            &root_seed,
+            &[
+                ext_basic_constraints(false, None),
+                ext_san_dns(&["eku.cairn.os"]),
+                ext_eku(&[OID_EKU_CLIENT_AUTH], false),
+            ],
+        );
+        assert_eq!(
+            verify_cert_chain_detailed(
+                &[&leaf_client_only],
+                &[&root_der],
+                "eku.cairn.os",
+                NOW_2026,
+            )
+            .unwrap_err(),
+            X509Error::InvalidExtendedKeyUsage
+        );
+
+        let leaf_server_auth = build_ed25519_cert_with_exts(
+            3,
+            "EKU Root CA",
+            "eku.cairn.os",
+            NOW_2026 - 3600,
+            NOW_2026 + 3600,
+            &leaf_pk,
+            &root_seed,
+            &[
+                ext_basic_constraints(false, None),
+                ext_san_dns(&["eku.cairn.os"]),
+                ext_eku(&[OID_EKU_CLIENT_AUTH, OID_EKU_SERVER_AUTH], true),
+            ],
+        );
+        verify_cert_chain_detailed(
+            &[&leaf_server_auth],
+            &[&root_der],
+            "eku.cairn.os",
+            NOW_2026,
+        )
+        .expect("serverAuth EKU passes");
+
+        let leaf_any_eku = build_ed25519_cert_with_exts(
+            4,
+            "EKU Root CA",
+            "eku.cairn.os",
+            NOW_2026 - 3600,
+            NOW_2026 + 3600,
+            &leaf_pk,
+            &root_seed,
+            &[
+                ext_basic_constraints(false, None),
+                ext_san_dns(&["eku.cairn.os"]),
+                ext_eku(&[OID_EKU_ANY], false),
+            ],
+        );
+        verify_cert_chain_detailed(&[&leaf_any_eku], &[&root_der], "eku.cairn.os", NOW_2026)
+            .expect("anyExtendedKeyUsage EKU passes");
+    }
+
+    #[test]
+    fn x509_basic_constraints_path_len_constraint_enforcement() {
+        let root_seed = [0xD1u8; 32];
+        let root_pk = ed25519_public_key(&root_seed);
+        let inter2_seed = [0xD2u8; 32];
+        let inter2_pk = ed25519_public_key(&inter2_seed);
+        let inter1_seed = [0xD3u8; 32];
+        let inter1_pk = ed25519_public_key(&inter1_seed);
+        let leaf_seed = [0xD4u8; 32];
+        let leaf_pk = ed25519_public_key(&leaf_seed);
+
+        // Root with pathLenConstraint = 0 (only direct end-entity certs allowed, no intermediates).
+        let root_plen0 = build_ed25519_cert_with_exts(
+            1,
+            "PLen0 Root CA",
+            "PLen0 Root CA",
+            NOW_2026 - 86_400,
+            NOW_2026 + 86_400,
+            &root_pk,
+            &root_seed,
+            &[ext_basic_constraints(true, Some(0))],
+        );
+        // Root with pathLenConstraint = 1 (at most 1 non-self-issued intermediate CA).
+        let root_plen1 = build_ed25519_cert_with_exts(
+            2,
+            "PLen1 Root CA",
+            "PLen1 Root CA",
+            NOW_2026 - 86_400,
+            NOW_2026 + 86_400,
+            &root_pk,
+            &root_seed,
+            &[ext_basic_constraints(true, Some(1))],
+        );
+
+        let direct_leaf = build_ed25519_cert_with_exts(
+            3,
+            "PLen0 Root CA",
+            "direct.cairn.os",
+            NOW_2026 - 3600,
+            NOW_2026 + 3600,
+            &leaf_pk,
+            &root_seed,
+            &[
+                ext_basic_constraints(false, None),
+                ext_san_dns(&["direct.cairn.os"]),
+            ],
+        );
+        // Root(pathLen=0) -> Leaf: 0 intermediates <= 0 -> PASS.
+        verify_cert_chain_detailed(
+            &[&direct_leaf],
+            &[&root_plen0],
+            "direct.cairn.os",
+            NOW_2026,
+        )
+        .expect("Root(pathLen=0) -> Leaf must succeed");
+
+        // Root(pathLen=0) -> Inter1 -> Leaf: 1 intermediate > 0 -> PathLenExceeded!
+        let inter_under_plen0 = build_ed25519_cert_with_exts(
+            4,
+            "PLen0 Root CA",
+            "Sub CA",
+            NOW_2026 - 86_400,
+            NOW_2026 + 86_400,
+            &inter1_pk,
+            &root_seed,
+            &[ext_basic_constraints(true, Some(0))],
+        );
+        let leaf_under_sub = build_ed25519_cert_with_exts(
+            5,
+            "Sub CA",
+            "sub.cairn.os",
+            NOW_2026 - 3600,
+            NOW_2026 + 3600,
+            &leaf_pk,
+            &inter1_seed,
+            &[
+                ext_basic_constraints(false, None),
+                ext_san_dns(&["sub.cairn.os"]),
+            ],
+        );
+        assert_eq!(
+            verify_cert_chain_detailed(
+                &[&leaf_under_sub, &inter_under_plen0],
+                &[&root_plen0],
+                "sub.cairn.os",
+                NOW_2026,
+            )
+            .unwrap_err(),
+            X509Error::PathLenExceeded
+        );
+
+        // Root(pathLen=1) -> Inter2(pathLen=0) -> Leaf: 1 intermediate <= 1, 0 below Inter2 -> PASS.
+        let inter2_plen0 = build_ed25519_cert_with_exts(
+            6,
+            "PLen1 Root CA",
+            "Inter2 CA",
+            NOW_2026 - 86_400,
+            NOW_2026 + 86_400,
+            &inter2_pk,
+            &root_seed,
+            &[ext_basic_constraints(true, Some(0))],
+        );
+        let leaf_under_inter2 = build_ed25519_cert_with_exts(
+            7,
+            "Inter2 CA",
+            "one-hop.cairn.os",
+            NOW_2026 - 3600,
+            NOW_2026 + 3600,
+            &leaf_pk,
+            &inter2_seed,
+            &[
+                ext_basic_constraints(false, None),
+                ext_san_dns(&["one-hop.cairn.os"]),
+            ],
+        );
+        verify_cert_chain_detailed(
+            &[&leaf_under_inter2, &inter2_plen0],
+            &[&root_plen1],
+            "one-hop.cairn.os",
+            NOW_2026,
+        )
+        .expect("Root(pathLen=1) -> Inter2(pathLen=0) -> Leaf must succeed");
+
+        // Root(pathLen=1) -> Inter2(pathLen=0) -> Inter1 -> Leaf: violates BOTH Inter2(0) and Root(1)!
+        let inter1_under_inter2 = build_ed25519_cert_with_exts(
+            8,
+            "Inter2 CA",
+            "Sub CA",
+            NOW_2026 - 86_400,
+            NOW_2026 + 86_400,
+            &inter1_pk,
+            &inter2_seed,
+            &[ext_basic_constraints(true, None)],
+        );
+        assert_eq!(
+            verify_cert_chain_detailed(
+                &[&leaf_under_sub, &inter1_under_inter2, &inter2_plen0],
+                &[&root_plen1],
+                "sub.cairn.os",
+                NOW_2026,
+            )
+            .unwrap_err(),
+            X509Error::PathLenExceeded
+        );
+
+        // Root(pathLen=1) -> Inter2(no constraint) -> Inter1(no constraint) -> Leaf: 2 > Root(1) -> PathLenExceeded!
+        let inter2_unbounded = build_ed25519_cert_with_exts(
+            9,
+            "PLen1 Root CA",
+            "Inter2 CA",
+            NOW_2026 - 86_400,
+            NOW_2026 + 86_400,
+            &inter2_pk,
+            &root_seed,
+            &[ext_basic_constraints(true, None)],
+        );
+        assert_eq!(
+            verify_cert_chain_detailed(
+                &[&leaf_under_sub, &inter1_under_inter2, &inter2_unbounded],
+                &[&root_plen1],
+                "sub.cairn.os",
+                NOW_2026,
+            )
+            .unwrap_err(),
+            X509Error::PathLenExceeded
         );
     }
 }

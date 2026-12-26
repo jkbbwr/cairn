@@ -1,11 +1,18 @@
 use cairn_abi::{Sqe, opcode};
 
-use crate::rt::with_runtime;
+use crate::rt::{read_vdso_mono_ns, with_runtime};
 
 /// Monotonic nanoseconds elapsed since kernel boot.
+///
+/// Fast path reads the kernel-mapped read-only [`cairn_abi::ClockVdsoPage`] directly from
+/// hardware counters (~15 ns, zero syscalls, zero locks). Falls back to `OP_SYS_INFO(2)`
+/// when the vDSO page is unmapped (e.g. `TrustTier::Untrusted` or host unit tests).
 #[inline]
 pub fn now_ns() -> u64 {
-    with_runtime(|rt| rt.monotonic_ns()).unwrap_or(0)
+    if let Some(ns) = read_vdso_mono_ns() {
+        return ns;
+    }
+    with_runtime(|rt| rt.monotonic_ns_syscall()).unwrap_or(0)
 }
 
 /// Wall-clock UTC Unix timestamp in seconds read from the platform hardware RTC

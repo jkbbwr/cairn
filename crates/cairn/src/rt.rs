@@ -4,10 +4,10 @@
 use core::cell::UnsafeCell;
 use core::fmt::{self, Write as _};
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use cairn_abi::{ActiveBitmap, Sqe, enter_flags, opcode};
-use cairn_rt::{SystemRing, UserBootstrap, ring_enter};
+use cairn_abi::{ActiveBitmap, CLOCK_VDSO_MAGIC, ClockVdsoPage, Sqe, enter_flags, opcode};
+use cairn_rt::{SystemRing, UserBootstrap, ring_enter, sqe_clock_vdso_map, sqe_random_inline};
 use cairn_std::DemandZeroHeap;
 use cairn_std::app::{SYS_INFO_BOOT_MODE_AND_CLOCK, sqe_console_read_inline, sqe_console_write_inline};
 use cairn_svc::ProcClient;
@@ -62,7 +62,7 @@ impl RuntimeState {
             sys,
             proc,
             active_bitmap,
-            next_ud: 2,
+            next_ud: 5,
             stdout_buf: [0u8; STDOUT_BUF_CAP],
             stdout_pos: 0,
             kmsg_mapped: false,
@@ -170,16 +170,25 @@ impl RuntimeState {
         }
     }
 
-    /// Query monotonic nanoseconds since boot via `OP_SYS_INFO(3)`.
+    /// Query monotonic nanoseconds since boot (vDSO fast path, `OP_SYS_INFO(2)` fallback).
+    #[inline]
     pub fn monotonic_ns(&mut self) -> u64 {
+        if let Some(ns) = read_vdso_mono_ns() {
+            return ns;
+        }
+        self.monotonic_ns_syscall()
+    }
+
+    /// Query monotonic nanoseconds since boot via Ring-0 `OP_SYS_INFO(2)` syscall fallback.
+    pub fn monotonic_ns_syscall(&mut self) -> u64 {
         let ud = self.alloc_ud();
         match self.sys.submit_sync(Sqe {
             opcode: opcode::OP_SYS_INFO,
             user_data: ud,
-            args: [SYS_INFO_BOOT_MODE_AND_CLOCK, 0, 0, 0],
+            args: [2, 0, 0, 0],
             ..Sqe::default()
         }) {
-            Ok(cqe) if cqe.result >= 0 => cqe.aux64,
+            Ok(cqe) if cqe.result >= 0 => cqe.result as u64,
             _ => 0,
         }
     }
@@ -227,18 +236,39 @@ impl RuntimeState {
     }
 }
 
+/// Cached read-only virtual address of the kernel-mapped [`ClockVdsoPage`]
+/// (`0` when unmapped, e.g. `TrustTier::Untrusted` or host unit tests).
+pub(crate) static CLOCK_VDSO_VA: AtomicUsize = AtomicUsize::new(0);
+
+/// Fast lock-free, zero-syscall monotonic timestamp read via [`ClockVdsoPage`].
+#[inline]
+pub(crate) fn read_vdso_mono_ns() -> Option<u64> {
+    let va = CLOCK_VDSO_VA.load(Ordering::Acquire);
+    if va == 0 {
+        return None;
+    }
+    // SAFETY: `CLOCK_VDSO_VA` is only populated with a kernel-mapped read-only
+    // `ClockVdsoPage` whose magic was validated at startup.
+    let page = unsafe { &*(va as *const ClockVdsoPage) };
+    page.read_mono_ns()
+}
+
 struct GlobalRuntime {
+    initialized: AtomicBool,
     locked: AtomicBool,
     cell: UnsafeCell<Option<RuntimeState>>,
 }
 
-// SAFETY: Access to `cell` is strictly serialized by the `locked` atomic spinlock.
+// SAFETY: Access to `cell` is strictly serialized by the `locked` spin-with-yield lock.
 unsafe impl Sync for GlobalRuntime {}
 
 static GLOBAL_RT: GlobalRuntime = GlobalRuntime {
+    initialized: AtomicBool::new(false),
     locked: AtomicBool::new(false),
     cell: UnsafeCell::new(None),
 };
+
+const RT_LOCK_SPIN_ITERS: u32 = 64;
 
 #[inline]
 fn park_forever() -> ! {
@@ -256,19 +286,70 @@ impl Drop for LockGuard {
     }
 }
 
+#[inline]
+fn acquire_runtime_lock() -> LockGuard {
+    let mut spins = 0u32;
+    loop {
+        if GLOBAL_RT
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return LockGuard;
+        }
+        while GLOBAL_RT.locked.load(Ordering::Relaxed) {
+            if spins < RT_LOCK_SPIN_ITERS {
+                core::hint::spin_loop();
+                spins += 1;
+            } else {
+                spins = 0;
+                #[cfg(target_os = "none")]
+                {
+                    let _ = ring_enter(enter_flags::YIELD, 0, 0);
+                }
+                #[cfg(not(target_os = "none"))]
+                {
+                    core::hint::spin_loop();
+                }
+            }
+        }
+    }
+}
+
 /// Execute a closure with exclusive access to the initialized [`RuntimeState`].
+///
+/// Spins briefly and yields on multi-VCore contention instead of spuriously failing.
+/// Returns `None` only when no Cairn runtime has been initialized (e.g. host unit tests).
 pub fn with_runtime<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> Option<R> {
-    if GLOBAL_RT
-        .locked
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
+    if !GLOBAL_RT.initialized.load(Ordering::Acquire) {
         return None;
     }
-    let _guard = LockGuard;
+    let _guard = acquire_runtime_lock();
     // SAFETY: `GLOBAL_RT.locked` guarantees exclusive mutable access for the duration of `_guard`.
     let slot = unsafe { &mut *GLOBAL_RT.cell.get() };
     slot.as_mut().map(f)
+}
+
+/// Best-effort bounded lock acquisition used by the panic handler so panicking while
+/// holding `GLOBAL_RT` cannot self-deadlock.
+fn try_with_runtime_bounded<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> Option<R> {
+    if !GLOBAL_RT.initialized.load(Ordering::Acquire) {
+        return None;
+    }
+    for _ in 0..256 {
+        if GLOBAL_RT
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            let _guard = LockGuard;
+            // SAFETY: `GLOBAL_RT.locked` guarantees exclusive mutable access.
+            let slot = unsafe { &mut *GLOBAL_RT.cell.get() };
+            return slot.as_mut().map(f);
+        }
+        core::hint::spin_loop();
+    }
+    None
 }
 
 /// Execute a fallible closure with exclusive access to [`RuntimeState`].
@@ -295,23 +376,49 @@ where
     let active_bitmap = unsafe { boot.active_bitmap() };
     let proc = unsafe { ProcClient::from_bootstrap(&boot) };
 
-    // Compute per-domain ASLR slides for heap, kmsg, and telemetry VAs from boot clock + domain ID.
-    let clock_ns = match sys.submit_sync(Sqe {
-        opcode: opcode::OP_SYS_INFO,
-        user_data: 1,
-        args: [SYS_INFO_BOOT_MODE_AND_CLOCK, 0, 0, 0],
-        ..Sqe::default()
-    }) {
+    // Map Ring-0's read-only Clock vDSO page once for ~15 ns zero-syscall `now_ns()`.
+    // Untrusted domains receive `ERR_PERM` and cleanly keep `CLOCK_VDSO_VA == 0`.
+    if let Ok(cqe) = sys.submit_sync(sqe_clock_vdso_map(0, 1))
+        && cqe.result >= 0
+    {
+        let va = if cqe.aux64 != 0 {
+            cqe.aux64 as usize
+        } else {
+            cqe.result as usize
+        };
+        if va != 0 {
+            // SAFETY: Kernel mapped a readable `ClockVdsoPage` at `va`.
+            let page = unsafe { &*(va as *const ClockVdsoPage) };
+            if page.magic == CLOCK_VDSO_MAGIC {
+                CLOCK_VDSO_VA.store(va, Ordering::Release);
+            }
+        }
+    }
+
+    // Compute per-domain ASLR slides for heap, kmsg, and telemetry VAs from hardware CSPRNG
+    // (`OP_RANDOM`) mixed with boot clock + domain ID.
+    let hw_rand = match sys.submit_sync(sqe_random_inline(2)) {
         Ok(cqe) if cqe.result >= 0 => cqe.aux64,
         _ => 0,
     };
-    let entropy = aslr_mix(boot.domain_id, clock_ns);
+    let clock_ns = read_vdso_mono_ns().unwrap_or_else(|| {
+        match sys.submit_sync(Sqe {
+            opcode: opcode::OP_SYS_INFO,
+            user_data: 3,
+            args: [2, 0, 0, 0],
+            ..Sqe::default()
+        }) {
+            Ok(cqe) if cqe.result >= 0 => cqe.result as u64,
+            _ => 0,
+        }
+    });
+    let entropy = aslr_mix(boot.domain_id, clock_ns ^ hw_rand);
     let heap_base_va = DEFAULT_HEAP_BASE_VA + (((entropy & 0x3FF) as usize) * 0x1_0000);
     let kmsg_map_va = KMSG_MAP_VA + (((entropy >> 10) & 0x3F) * (cairn_abi::PAGE_SIZE as u64));
     let telem_map_va = TELEMETRY_MAP_VA + (((entropy >> 16) & 0x3F) * (cairn_abi::PAGE_SIZE as u64));
 
     if let Some((allocator, heap_bytes)) = heap {
-        if let Err(e) = allocator.init_via_system_ring(&mut sys, heap_base_va, heap_bytes, 2)
+        if let Err(e) = allocator.init_via_system_ring(&mut sys, heap_base_va, heap_bytes, 4)
         {
             if let Some(mut p) = proc {
                 let _ = p.write_str(&mut sys, "cairn: demand-zero heap init failed\r\n");
@@ -323,11 +430,7 @@ where
 
     // Install global runtime before entering user `main()`.
     {
-        while GLOBAL_RT
-            .locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {}
+        let _guard = acquire_runtime_lock();
         // SAFETY: Exclusive access held via `GLOBAL_RT.locked`.
         unsafe {
             *GLOBAL_RT.cell.get() = Some(RuntimeState::new(
@@ -338,7 +441,7 @@ where
                 telem_map_va,
             ));
         }
-        GLOBAL_RT.locked.store(false, Ordering::Release);
+        GLOBAL_RT.initialized.store(true, Ordering::Release);
     }
 
     let exit_code = main_fn().report();
@@ -351,7 +454,7 @@ where
 
 /// Panic handler glue invoked by `#[cairn::main]`.
 pub fn handle_panic(info: &PanicInfo<'_>) -> ! {
-    let _ = with_runtime(|rt| {
+    let _ = try_with_runtime_bounded(|rt| {
         let mut msg_buf = StackFmt::<256>::new();
         let _ = write!(msg_buf, "\x1b[1;31mpanic:\x1b[0m {info}\r\n");
         rt.write_buffered(msg_buf.as_bytes());

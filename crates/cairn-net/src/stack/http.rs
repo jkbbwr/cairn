@@ -65,6 +65,7 @@ impl<D: NetDevice> NetStack<D> {
         let mut ephemeral_secret = [0u8; 32];
         client_random.copy_from_slice(&entropy[0..32]);
         ephemeral_secret.copy_from_slice(&entropy[32..64]);
+        self.mix_isn_entropy(&entropy);
 
         let conn_id = self.tcp_connect(dst_ip, port, max_polls, &mut yield_fn)?;
         let mut tls =
@@ -121,6 +122,13 @@ impl<D: NetDevice> NetStack<D> {
         let mut response = Vec::new();
         // Flush any app-data bytes that arrived coalesced with the final handshake flight.
         if let Ok((app, closed)) = tls.process_app_bytes(&[]) {
+            let pending = tls.take_pending_tx();
+            if !pending.is_empty() {
+                if let Err(e) = self.tcp_send(conn_id, &pending) {
+                    let _ = self.tcp_close(conn_id);
+                    return Err(e);
+                }
+            }
             response.extend_from_slice(&app);
             if closed {
                 if let Ok(cn) = tls.build_close_notify() {
@@ -136,6 +144,13 @@ impl<D: NetDevice> NetStack<D> {
                 Ok(chunk) if chunk.is_empty() => break,
                 Ok(chunk) => match tls.process_app_bytes(&chunk) {
                     Ok((app, closed)) => {
+                        let pending = tls.take_pending_tx();
+                        if !pending.is_empty() {
+                            if let Err(e) = self.tcp_send(conn_id, &pending) {
+                                let _ = self.tcp_close(conn_id);
+                                return Err(e);
+                            }
+                        }
                         response.extend_from_slice(&app);
                         if closed {
                             break;
@@ -225,9 +240,12 @@ impl<D: NetDevice> NetStack<D> {
         )
     }
 
-    /// Backwards-compatible HTTPS GET helper using `TlsVerifyMode::InsecureNoVerify`.
-    /// Prefer [`Self::https_get_default_strict`] or [`Self::https_get_verified`] with
-    /// `TlsVerifyMode::Strict` whenever trusted root CAs and wall-clock time are available.
+    /// Strict-by-default HTTPS GET helper delegating to [`Self::https_get_default_strict`]
+    /// using the stack's bundled WebPKI root CA store and configured wall-clock timestamp
+    /// ([`Self::set_wall_clock_unix_secs`]).
+    ///
+    /// For explicit opt-out against self-signed or local development servers (`--insecure`/`-k`),
+    /// call [`Self::https_get_insecure`] explicitly.
     #[allow(clippy::too_many_arguments)]
     pub fn https_get(
         &mut self,
@@ -239,6 +257,16 @@ impl<D: NetDevice> NetStack<D> {
         max_polls: usize,
         yield_fn: impl FnMut(),
     ) -> Result<Vec<u8>, i64> {
-        self.https_get_insecure(dst_ip, port, host, path, entropy, max_polls, yield_fn)
+        let now_unix_secs = self.wall_clock_unix_secs;
+        self.https_get_default_strict(
+            dst_ip,
+            port,
+            host,
+            path,
+            entropy,
+            now_unix_secs,
+            max_polls,
+            yield_fn,
+        )
     }
 }

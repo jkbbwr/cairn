@@ -8,7 +8,7 @@ use crate::proto::{
 };
 use crate::virtio_net::NetDevice;
 
-use super::NetStack;
+use super::{MAX_ARP_ENTRIES, MAX_ARP_PENDING, NetStack};
 
 impl<D: NetDevice> NetStack<D> {
     /// Looks up a cached MAC address for `ip` in the ARP table.
@@ -19,19 +19,44 @@ impl<D: NetDevice> NetStack<D> {
             .map(|(_, mac)| *mac)
     }
 
-    /// Inserts or updates an `(ip, mac)` entry in the ARP table.
+    /// Returns the number of entries currently stored in the bounded ARP table.
+    #[inline]
+    pub fn arp_len(&self) -> usize {
+        self.arp_table.len()
+    }
+
+    /// Inserts or updates an `(ip, mac)` entry in the bounded ARP table (max 64 entries
+    /// with oldest-entry FIFO eviction).
     pub fn arp_insert(&mut self, ip: Ipv4Addr, mac: [u8; 6]) {
-        if ip == Ipv4Addr::UNSPECIFIED {
+        if ip == Ipv4Addr::UNSPECIFIED
+            || ip == Ipv4Addr::BROADCAST
+            || mac == [0; 6]
+            || (mac[0] & 1) != 0
+        {
             return;
         }
         if let Some((_, existing)) = self.arp_table.iter_mut().find(|(k, _)| *k == ip) {
             *existing = mac;
         } else {
-            self.arp_table.push((ip, mac));
+            if self.arp_table.len() >= MAX_ARP_ENTRIES {
+                self.arp_table.pop_front();
+            }
+            self.arp_table.push_back((ip, mac));
         }
     }
 
+    fn record_pending_arp(&mut self, target_ip: Ipv4Addr) {
+        if self.arp_pending.iter().any(|&ip| ip == target_ip) {
+            return;
+        }
+        if self.arp_pending.len() >= MAX_ARP_PENDING {
+            self.arp_pending.pop_front();
+        }
+        self.arp_pending.push_back(target_ip);
+    }
+
     fn send_arp_request(&mut self, target_ip: Ipv4Addr) -> Result<(), i64> {
+        self.record_pending_arp(target_ip);
         let arp = ArpPacket {
             oper: ARP_OP_REQUEST,
             sha: self.mac(),
@@ -73,6 +98,9 @@ impl<D: NetDevice> NetStack<D> {
             yield_fn();
         }
 
+        if let Some(pos) = self.arp_pending.iter().position(|&ip| ip == next_hop) {
+            self.arp_pending.remove(pos);
+        }
         Err(errno::ERR_TIMEOUT)
     }
 

@@ -1,35 +1,27 @@
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use cairn_net::tls::{Tls13Client, TlsState, TlsVerifyMode};
 
 use crate::error::{Error, Result};
 use crate::rt::try_with_runtime;
 
-static TLS_ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
-
 pub(crate) fn tls_entropy(hostname: &str, port: u16) -> ([u8; 32], [u8; 32]) {
-    let seq = TLS_ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mono = crate::std::time::now_ns();
-    let wall = crate::std::time::wall_clock_unix_secs();
-    let stack_addr = (&seq as *const u64) as usize as u64;
+    let mut raw = [0u8; 64];
+    crate::std::random::fill_bytes(&mut raw);
 
     let mut h1 = cairn_crypto::Sha256::new();
     h1.update(b"cairn-tls13-client-random");
-    h1.update(&seq.to_le_bytes());
-    h1.update(&mono.to_le_bytes());
-    h1.update(&wall.to_le_bytes());
-    h1.update(&stack_addr.to_le_bytes());
+    h1.update(&raw[..32]);
     h1.update(&port.to_le_bytes());
     h1.update(hostname.as_bytes());
     let client_random = h1.finalize();
 
     let mut h2 = cairn_crypto::Sha256::new();
     h2.update(b"cairn-tls13-x25519-ephemeral");
-    h2.update(&client_random);
-    h2.update(&seq.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
-    h2.update(&crate::std::time::now_ns().to_le_bytes());
+    h2.update(&raw[32..64]);
+    h2.update(&port.to_le_bytes());
+    h2.update(hostname.as_bytes());
     let ephemeral_secret = h2.finalize();
 
     (client_random, ephemeral_secret)
@@ -122,6 +114,12 @@ impl TcpStream {
                 .ok_or(Error::NotAvailable("proc channel"))?;
             Ok(proc.net_tcp_recv(&mut rt.sys, self.conn_id, buf)?)
         })
+    }
+
+    /// Attempt a non-blocking / short-poll read from the stream (`ERR_AGAIN` when idle).
+    #[inline]
+    pub fn try_read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        self.read(buf)
     }
 
     /// Write bytes to the stream, returning the number of bytes sent.

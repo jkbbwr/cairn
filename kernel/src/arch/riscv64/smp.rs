@@ -172,10 +172,11 @@ extern "C" fn cairn_riscv64_ap_rust_entry(cpu_id: u64) -> ! {
         }
     }
 
-    // Bind &CPUS[cpu_id] into tp (x4).
+    // Bind &CPUS[cpu_id] into tp (x4) and permit U-mode `rdtime` (`scounteren.TM = 1`).
     let percpu_ptr = (&CPUS[cpu_idx] as *const PerCpu) as u64;
     unsafe {
         asm!("mv tp, {0}", in(reg) percpu_ptr, options(nomem, nostack));
+        asm!("csrs scounteren, {0}", in(reg) 1u64 << 1, options(nomem, nostack));
     }
 
     // Install S-mode trap vector (stvec) and enforce sscratch == 0.

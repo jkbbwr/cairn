@@ -88,6 +88,83 @@ const TLS_VERSION_1_2: u16 = 0x0303;
 /// TLS 1.0 legacy record version used for initial `ClientHello` (`0x0301`).
 const TLS_VERSION_1_0: u16 = 0x0301;
 
+/// RFC 8446 §4.1.3 special `ServerHello.random` sentinel (`SHA-256("HelloRetryRequest")`).
+pub const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+];
+
+/// Structured TLS 1.3 handshake and record-layer error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsError {
+    /// Malformed TLS record or handshake message framing.
+    InvalidRecord,
+    /// Unexpected handshake message or illegal protocol parameter.
+    UnexpectedMessage,
+    /// Server responded with a TLS 1.3 `HelloRetryRequest`, which is not supported.
+    HelloRetryUnsupported,
+    /// X.509 certificate chain or `CertificateVerify` signature verification failed.
+    CertificateVerifyFailed,
+    /// AEAD decryption/authentication or Finished MAC verification failed.
+    DecryptFailed,
+    /// Peer sent a fatal or unexpected TLS alert.
+    AlertReceived,
+    /// TLS record sequence number overflowed `u64::MAX`.
+    SequenceOverflow,
+}
+
+impl TlsError {
+    /// Converts this TLS error into Cairn's `i64` errno convention.
+    #[inline]
+    pub const fn to_errno(self) -> i64 {
+        match self {
+            Self::HelloRetryUnsupported => cairn_abi::errno::ERR_NOSYS,
+            Self::CertificateVerifyFailed => cairn_abi::errno::ERR_PERM,
+            Self::SequenceOverflow => cairn_abi::errno::ERR_OVERFLOW,
+            Self::InvalidRecord
+            | Self::UnexpectedMessage
+            | Self::DecryptFailed
+            | Self::AlertReceived => cairn_abi::errno::ERR_INVAL,
+        }
+    }
+}
+
+impl From<TlsError> for i64 {
+    #[inline]
+    fn from(err: TlsError) -> Self {
+        err.to_errno()
+    }
+}
+
+impl core::fmt::Display for TlsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidRecord => f.write_str("invalid TLS 1.3 record"),
+            Self::UnexpectedMessage => f.write_str("unexpected TLS 1.3 handshake message"),
+            Self::HelloRetryUnsupported => f.write_str("TLS 1.3 HelloRetryRequest unsupported"),
+            Self::CertificateVerifyFailed => {
+                f.write_str("TLS 1.3 certificate or CertificateVerify failed")
+            }
+            Self::DecryptFailed => f.write_str("TLS 1.3 record decryption or MAC failed"),
+            Self::AlertReceived => f.write_str("TLS 1.3 alert received"),
+            Self::SequenceOverflow => f.write_str("TLS 1.3 sequence number overflow"),
+        }
+    }
+}
+
+/// Zeroizes a byte slice using volatile writes and a `SeqCst` compiler fence so
+/// the optimizer cannot elide scrubbing of secret key material.
+#[inline(never)]
+pub(super) fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, exclusively borrowed `&mut u8`.
+        unsafe {
+            core::ptr::write_volatile(b, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 /// Maximum TLS 1.3 plaintext record fragment length (RFC 8446 §5.1).
 const MAX_PLAINTEXT_FRAG: usize = 16384;
 /// Maximum TLS 1.3 ciphertext record payload length (`16384 + 256`).
@@ -136,9 +213,13 @@ pub struct Tls13Client {
     transcript: Transcript,
     rx_wire_buf: Vec<u8>,
     rx_hs_buf: Vec<u8>,
+    pending_tx: Vec<u8>,
     handshake_secret: TlsSecret,
+    master_secret: TlsSecret,
     client_hs_traffic: TlsSecret,
     server_hs_traffic: TlsSecret,
+    client_app_traffic: TlsSecret,
+    server_app_traffic: TlsSecret,
     tx_keys: Option<TrafficKeys>,
     rx_keys: Option<TrafficKeys>,
     verify_cfg: Option<OwnedVerifyConfig>,
@@ -146,6 +227,22 @@ pub struct Tls13Client {
     saw_encrypted_extensions: bool,
     saw_certificate_verify: bool,
     server_cert_count: usize,
+    last_error: Option<TlsError>,
+}
+
+impl Drop for Tls13Client {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.ephemeral_secret);
+        zeroize_bytes(&mut self.client_random);
+        self.handshake_secret.zeroize();
+        self.master_secret.zeroize();
+        self.client_hs_traffic.zeroize();
+        self.server_hs_traffic.zeroize();
+        self.client_app_traffic.zeroize();
+        self.server_app_traffic.zeroize();
+        self.tx_keys = None;
+        self.rx_keys = None;
+    }
 }
 
 impl Tls13Client {
@@ -196,9 +293,13 @@ impl Tls13Client {
             transcript: Transcript::new_dual(),
             rx_wire_buf: Vec::new(),
             rx_hs_buf: Vec::new(),
+            pending_tx: Vec::new(),
             handshake_secret: TlsSecret::zeros(false),
+            master_secret: TlsSecret::zeros(false),
             client_hs_traffic: TlsSecret::zeros(false),
             server_hs_traffic: TlsSecret::zeros(false),
+            client_app_traffic: TlsSecret::zeros(false),
+            server_app_traffic: TlsSecret::zeros(false),
             tx_keys: None,
             rx_keys: None,
             verify_cfg,
@@ -206,6 +307,7 @@ impl Tls13Client {
             saw_encrypted_extensions: false,
             saw_certificate_verify: false,
             server_cert_count: 0,
+            last_error: None,
         }
     }
 
@@ -243,5 +345,17 @@ impl Tls13Client {
     #[inline]
     pub fn server_cert_count(&self) -> usize {
         self.server_cert_count
+    }
+
+    /// Returns the most recent structured [`TlsError`] encountered by this client, if any.
+    #[inline]
+    pub fn last_error(&self) -> Option<TlsError> {
+        self.last_error
+    }
+
+    /// Drains any pending encrypted TLS control records queued by post-handshake
+    /// processing (for example, a `KeyUpdate(update_not_requested)` reply).
+    pub fn take_pending_tx(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.pending_tx)
     }
 }

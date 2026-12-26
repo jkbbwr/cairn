@@ -313,6 +313,14 @@ global_asm!(
     "ISR_NOERR 63",
     "ISR_NOERR 64",
     "ISR_NOERR 65",
+    "ISR_NOERR 66",
+    "ISR_NOERR 67",
+    "ISR_NOERR 68",
+    "ISR_NOERR 69",
+    "ISR_NOERR 70",
+    "ISR_NOERR 71",
+    "ISR_NOERR 240",
+    "ISR_NOERR 241",
     "ISR_NOERR 254",
     "ISR_NOERR 255",
 
@@ -423,15 +431,24 @@ unsafe extern "C" {
     fn cairn_isr_63();
     fn cairn_isr_64();
     fn cairn_isr_65();
+    fn cairn_isr_66();
+    fn cairn_isr_67();
+    fn cairn_isr_68();
+    fn cairn_isr_69();
+    fn cairn_isr_70();
+    fn cairn_isr_71();
+    fn cairn_isr_240();
+    fn cairn_isr_241();
     fn cairn_isr_254();
     fn cairn_isr_255();
 }
 
 const _: () = {
-    assert!(super::apic::EXT_IRQ_VECTOR_BASE == 48);
-    assert!(super::apic::EXT_IRQ_VECTOR_END == 64);
-    assert!(super::smp::IPI_VECTOR == 64);
-    assert!(super::smp::TLB_SHOOTDOWN_VECTOR == 65);
+    assert!(super::apic::EXT_IRQ_VECTOR_BASE == 0x30);
+    assert!(super::apic::EXT_IRQ_VECTOR_END == 0x48);
+    assert!(super::smp::IPI_VECTOR == 0xF0);
+    assert!(super::smp::TLB_SHOOTDOWN_VECTOR == 0xF1);
+    assert!(super::apic::EXT_IRQ_VECTOR_END <= super::smp::IPI_VECTOR);
 };
 
 fn init_gdt_and_tss_for_cpu(cpu_idx: usize, initial_rsp0: u64) {
@@ -528,7 +545,7 @@ fn init_idt() {
         cairn_isr_32 as *const () as u64,
     ];
 
-    let ext_irq_handlers: [u64; 16] = [
+    let ext_irq_handlers: [u64; 24] = [
         cairn_isr_48 as *const () as u64,
         cairn_isr_49 as *const () as u64,
         cairn_isr_50 as *const () as u64,
@@ -545,6 +562,14 @@ fn init_idt() {
         cairn_isr_61 as *const () as u64,
         cairn_isr_62 as *const () as u64,
         cairn_isr_63 as *const () as u64,
+        cairn_isr_64 as *const () as u64,
+        cairn_isr_65 as *const () as u64,
+        cairn_isr_66 as *const () as u64,
+        cairn_isr_67 as *const () as u64,
+        cairn_isr_68 as *const () as u64,
+        cairn_isr_69 as *const () as u64,
+        cairn_isr_70 as *const () as u64,
+        cairn_isr_71 as *const () as u64,
     ];
 
     let unexpected = cairn_isr_254 as *const () as u64;
@@ -565,9 +590,9 @@ fn init_idt() {
                 IdtEntry::interrupt_gate(handler, 0);
         }
         idt[super::smp::IPI_VECTOR as usize] =
-            IdtEntry::interrupt_gate(cairn_isr_64 as *const () as u64, 0);
+            IdtEntry::interrupt_gate(cairn_isr_240 as *const () as u64, 0);
         idt[super::smp::TLB_SHOOTDOWN_VECTOR as usize] =
-            IdtEntry::interrupt_gate(cairn_isr_65 as *const () as u64, 0);
+            IdtEntry::interrupt_gate(cairn_isr_241 as *const () as u64, 0);
         idt[255] = IdtEntry::interrupt_gate(spurious, 0);
 
         let idtr = DescriptorTablePtr {

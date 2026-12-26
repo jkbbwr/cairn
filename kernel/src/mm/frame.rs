@@ -11,7 +11,7 @@ use core::cell::UnsafeCell;
 use core::hint::spin_loop;
 use core::ops::{Deref, DerefMut};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(not(feature = "direct-boot"))]
 use crate::boot::{MemmapResponse, memmap_kind};
@@ -207,7 +207,11 @@ impl FrameAllocator {
         let pages = ((end - start) / (PAGE_SIZE as u64)) as usize;
         if self.region_count < MAX_BUMP_REGIONS {
             self.regions[self.region_count] = (start, end);
+            let idx = self.region_count;
             self.region_count += 1;
+            USABLE_REGIONS[idx].0.store(start, Ordering::Relaxed);
+            USABLE_REGIONS[idx].1.store(end, Ordering::Relaxed);
+            USABLE_REGION_COUNT.store(self.region_count, Ordering::Release);
             self.total_frames += pages;
             self.free_frames += pages;
         } else {
@@ -232,6 +236,7 @@ impl FrameAllocator {
         self.head = 0;
         self.regions = [(0, 0); MAX_BUMP_REGIONS];
         self.region_count = 0;
+        USABLE_REGION_COUNT.store(0, Ordering::Release);
         self.total_frames = 0;
         self.free_frames = 0;
 
@@ -250,6 +255,7 @@ impl FrameAllocator {
         self.head = 0;
         self.regions = [(0, 0); MAX_BUMP_REGIONS];
         self.region_count = 0;
+        USABLE_REGION_COUNT.store(0, Ordering::Release);
         self.total_frames = 0;
         self.free_frames = 0;
 
@@ -399,6 +405,29 @@ impl FrameAllocator {
 
 static HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_ALLOCATOR: SpinLock<FrameAllocator> = SpinLock::new(FrameAllocator::new());
+/// Lock-free snapshot of initial `USABLE` RAM `[start, end)` intervals for O(regions)
+/// validation that a physical address belongs to allocator-managed RAM (never MMIO).
+static USABLE_REGIONS: [(AtomicU64, AtomicU64); MAX_BUMP_REGIONS] =
+    [const { (AtomicU64::new(0), AtomicU64::new(0)) }; MAX_BUMP_REGIONS];
+static USABLE_REGION_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns `true` iff `pa` lies within an allocator-managed `USABLE` physical RAM region.
+#[inline]
+pub fn is_usable_ram(pa: PhysAddr) -> bool {
+    let addr = pa.0;
+    if addr == 0 {
+        return false;
+    }
+    let count = USABLE_REGION_COUNT.load(Ordering::Acquire).min(MAX_BUMP_REGIONS);
+    for slot in &USABLE_REGIONS[..count] {
+        let start = slot.0.load(Ordering::Relaxed);
+        let end = slot.1.load(Ordering::Relaxed);
+        if addr >= start && addr < end {
+            return true;
+        }
+    }
+    false
+}
 
 /// Initializes the global physical frame allocator from Limine boot information.
 #[cfg(not(feature = "direct-boot"))]

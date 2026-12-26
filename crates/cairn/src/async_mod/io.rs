@@ -23,18 +23,22 @@ pub async fn accept_nonblocking(listener: &TcpListener) -> Result<(TcpStream, Ip
     }
 }
 
-/// Read bytes asynchronously from a [`TcpStream`], yielding cooperatively when the peer has
-/// not yet delivered data (`ERR_AGAIN`/`ERR_TIMEOUT`). Returns `Ok(0)` on EOF.
+/// Read bytes asynchronously from a [`TcpStream`], yielding cooperatively before and between
+/// non-blocking / short-poll reads (`ERR_AGAIN`/`ERR_TIMEOUT`) so sibling async tasks never stall.
+/// Returns `Ok(0)` on EOF.
 pub async fn read_async(stream: &mut TcpStream, buf: &mut [u8]) -> Result<usize> {
     if buf.is_empty() {
         return Ok(0);
     }
+    let mut backoff_ms = 1u64;
     loop {
-        match stream.read(buf) {
+        // Yield once before polling the stream so ready sibling tasks and timers run first.
+        super::yield_now().await;
+        match stream.try_read(buf) {
             Ok(n) => return Ok(n),
             Err(Error::Errno(e)) if e == errno::ERR_AGAIN || e == errno::ERR_TIMEOUT => {
-                super::yield_now().await;
-                super::sleep_ms(1).await;
+                super::sleep_ms(backoff_ms).await;
+                backoff_ms = (backoff_ms + 1).min(4);
             }
             Err(err) => return Err(err),
         }

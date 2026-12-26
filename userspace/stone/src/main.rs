@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use cairn::abi::errno;
 use cairn::prelude::*;
 use cairn::std::store::StoreObjectInfo;
-use cairn::std::{env, fs, store, sys, time};
+use cairn::std::{env, fs, random, store, sys, time};
 use cairn_crypto::{Sha256, ct_eq, ed25519_public_key, sha256};
 use cairn_std::elf::cairn_abi_layer;
 
@@ -39,6 +39,7 @@ const KEY_PRIV_PREFIX: &str = "stone.key.";
 const KEY_PUB_PREFIX: &str = "stone.pub.";
 const BIN_PREFIX: &str = "bin.";
 const META_PREFIX: &str = "stone.meta.";
+const BLOB_PREFIX: &str = "stone.blob.";
 
 static KEYGEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -88,11 +89,11 @@ fn print_help() {
     println!("  stone keys                              List trusted publisher public keys");
     println!("  stone pack <name> <ver> <src> [out]     Pack & sign ELF/data into .stone bundle");
     println!("        [--key <k>] [--caps <c>] [--desc <d>] [--entry <e>]");
-    println!("  stone add|install <bundle> [--no-seal]  Verify, snapshot, install & seal package");
+    println!("  stone add|install <bundle> [--seal]     Verify, snapshot, install (seals versioned blob)");
     println!("  stone ls|list [--all | --bundles]       List installed stones (or bundles)");
     println!("  stone info <name>                       Show metadata, tags, layer & signature");
-    println!("  stone verify <bundle_or_name>           Verify SHA-256 + Ed25519 + key trust");
-    println!("  stone rm <name>                         Snapshot & delete an unsealed stone");
+    println!("  stone verify <bundle_or_name>           Verify SHA-256 + Ed25519 + sealed blob + trust");
+    println!("  stone rm <name>                         Snapshot & uninstall an active stone");
     println!("  stone snapshots                         List cairn-store CoW snapshots");
     println!("  stone rollback [snapshot_label]         List snapshots or roll back atomically");
 }
@@ -215,10 +216,19 @@ fn create_unique_snapshot(base_label: &str) -> Result<String> {
 }
 
 #[forbid(unsafe_code)]
+fn blob_obj_name(pkg_name: &str, version: &str) -> String {
+    format!("{BLOB_PREFIX}{pkg_name}@{version}")
+}
+
+#[forbid(unsafe_code)]
 fn derive_seed(key_name: &str) -> [u8; 32] {
+    let mut hw_entropy = [0u8; 32];
+    random::fill_bytes(&mut hw_entropy);
+
     let seq = KEYGEN_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut h = Sha256::new();
-    h.update(b"cairn-stone-keygen-v1\0");
+    h.update(b"cairn-stone-keygen-v2\0");
+    h.update(&hw_entropy);
     h.update(key_name.as_bytes());
     h.update(&seq.to_le_bytes());
     h.update(&time::now_ns().to_le_bytes());
@@ -554,12 +564,44 @@ fn cmd_pack(args: &[String]) -> Result<()> {
 fn install_verified_bundle(
     raw_bundle: &[u8],
     bundle: &StoneBundle<'_>,
+    blob_obj: &str,
     bin_obj: &str,
     meta_obj: &str,
     digest_hex: &str,
     pubkey_hex: &str,
-    seal: bool,
+    seal_active: bool,
 ) -> Result<()> {
+    // 1. Store and permanently seal the immutable versioned content blob (`stone.blob.<pkg>@<version>`).
+    if let Some(existing_blob) = find_store_obj(blob_obj)? {
+        let existing_bytes = store::get(blob_obj)?;
+        let existing_hash = sha256(&existing_bytes);
+        let payload_hash = sha256(bundle.payload);
+        if !ct_eq(&existing_hash, &payload_hash) {
+            return Err(Error::msg(
+                "sealed content blob already exists for this version with different payload",
+            ));
+        }
+        if !existing_blob.sealed {
+            store::seal(blob_obj)?;
+        }
+    } else {
+        store::put(blob_obj, bundle.payload)?;
+        set_tags(
+            blob_obj,
+            &[
+                ("kind", "stone-blob"),
+                ("pkg", &bundle.manifest.name),
+                ("version", &bundle.manifest.version),
+                ("layer", bundle.layer_str()),
+                ("sha256", digest_hex),
+                ("signed_by", pubkey_hex),
+            ],
+            false,
+        )?;
+        store::seal(blob_obj)?;
+    }
+
+    // 2. Write the active binary `bin.<pkg>` (unsealed by default so upgrades and `stone rm` work cleanly).
     let bin_existed = find_store_obj(bin_obj)?.is_some();
     store::put(bin_obj, bundle.payload)?;
     set_tags(
@@ -569,12 +611,14 @@ fn install_verified_bundle(
             ("pkg", &bundle.manifest.name),
             ("version", &bundle.manifest.version),
             ("layer", bundle.layer_str()),
+            ("blob", blob_obj),
             ("sha256", digest_hex),
             ("signed_by", pubkey_hex),
         ],
         bin_existed,
     )?;
 
+    // 3. Write the active signed metadata receipt `stone.meta.<pkg>`.
     let prefix_len = STONE_HEADER_LEN + (bundle.manifest_len as usize);
     let meta_existed = find_store_obj(meta_obj)?.is_some();
     store::put(meta_obj, &raw_bundle[..prefix_len])?;
@@ -584,11 +628,13 @@ fn install_verified_bundle(
             ("kind", "stone-meta"),
             ("stone", &bundle.manifest.name),
             ("version", &bundle.manifest.version),
+            ("blob", blob_obj),
         ],
         meta_existed,
     )?;
 
-    if seal {
+    // 4. Only seal the active pointer/binary + metadata if `--seal` was explicitly requested.
+    if seal_active {
         store::seal(meta_obj)?;
         store::seal(bin_obj)?;
     }
@@ -599,11 +645,12 @@ fn install_verified_bundle(
 #[forbid(unsafe_code)]
 fn cmd_add(args: &[String]) -> Result<()> {
     let mut bundle_arg: Option<&str> = None;
-    let mut seal = true;
+    let mut seal_active = false;
 
     for arg in args {
         match arg.as_str() {
-            "--no-seal" => seal = false,
+            "--seal" => seal_active = true,
+            "--no-seal" => seal_active = false,
             other if other.starts_with("--") => {
                 return Err(Error::exit_with(
                     1,
@@ -614,7 +661,7 @@ fn cmd_add(args: &[String]) -> Result<()> {
                 if bundle_arg.is_some() {
                     return Err(Error::exit_with(
                         1,
-                        "usage: stone add <bundle_name> [--no-seal]",
+                        "usage: stone add <bundle_name> [--seal]",
                     ));
                 }
                 bundle_arg = Some(other);
@@ -625,7 +672,7 @@ fn cmd_add(args: &[String]) -> Result<()> {
     let Some(bundle_name) = bundle_arg else {
         return Err(Error::exit_with(
             1,
-            "usage: stone add <bundle_name> [--no-seal]",
+            "usage: stone add <bundle_name> [--seal]",
         ));
     };
 
@@ -644,6 +691,7 @@ fn cmd_add(args: &[String]) -> Result<()> {
     })?;
 
     validate_ident("package name", &bundle.manifest.name)?;
+    validate_ident("version", &bundle.manifest.version)?;
 
     let trusted = load_trusted_keys()?;
     if trusted.is_empty() {
@@ -667,6 +715,7 @@ fn cmd_add(args: &[String]) -> Result<()> {
 
     let signer_label = find_trusted_key_name(&trusted, &bundle.publisher_pubkey).unwrap_or("trusted");
     let pkg_name = &bundle.manifest.name;
+    let blob_obj = blob_obj_name(pkg_name, &bundle.manifest.version);
     let bin_obj = format!("{BIN_PREFIX}{pkg_name}");
     let meta_obj = format!("{META_PREFIX}{pkg_name}");
     let digest_hex = hex_encode(&bundle.sha256_digest);
@@ -682,11 +731,12 @@ fn cmd_add(args: &[String]) -> Result<()> {
     if let Err(err) = install_verified_bundle(
         &raw,
         &bundle,
+        &blob_obj,
         &bin_obj,
         &meta_obj,
         &digest_hex,
         &pubkey_hex,
-        seal,
+        seal_active,
     ) {
         let rb_note = match store::rollback(&snap_label) {
             Ok(()) => format!("rolled back cairn-store to '{snap_label}'"),
@@ -703,14 +753,17 @@ fn cmd_add(args: &[String]) -> Result<()> {
         ));
     }
 
-    let seal_badge = if seal {
+    let active_badge = if seal_active {
         format!("{BOLD_GREEN}[sealed]{RESET}")
     } else {
-        format!("{YELLOW}[unsealed]{RESET}")
+        format!("{YELLOW}[active]{RESET}")
     };
     println!(
-        "{BOLD_GREEN}stone add:{RESET} installed {BOLD_WHITE}{pkg_name}{RESET} v{} -> {bin_obj} {seal_badge}",
+        "{BOLD_GREEN}stone add:{RESET} installed {BOLD_WHITE}{pkg_name}{RESET} v{} -> {bin_obj} {active_badge}",
         bundle.manifest.version
+    );
+    println!(
+        "  blob:      {blob_obj} {BOLD_GREEN}[sealed]{RESET}"
     );
     println!(
         "  layer:     {} | size: {} | snapshot: {snap_label}",
@@ -803,17 +856,37 @@ fn cmd_ls(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Reconstruct an installed stone's signed bundle bytes from `stone.meta.<pkg>` + `bin.<pkg>`.
+/// Reconstruct an installed stone's signed bundle bytes from `stone.meta.<pkg>` + payload
+/// (preferring the immutable sealed `stone.blob.<pkg>@<version>` when present, and returning
+/// the sealed blob object name alongside the reconstructed bytes).
 #[forbid(unsafe_code)]
-fn reconstruct_installed_bundle(pkg_name: &str) -> Option<Vec<u8>> {
+fn reconstruct_installed_bundle(pkg_name: &str) -> Option<(Vec<u8>, Option<String>)> {
     let meta_obj = format!("{META_PREFIX}{pkg_name}");
     let bin_obj = format!("{BIN_PREFIX}{pkg_name}");
     let prefix = store::get(&meta_obj).ok()?;
-    let payload = store::get(&bin_obj).ok()?;
+
+    // Locate the versioned sealed content blob recorded in metadata tags (or manifest version).
+    let blob_name = find_store_obj(&meta_obj)
+        .ok()
+        .flatten()
+        .and_then(|m| {
+            tag_val(&m, "blob")
+                .map(String::from)
+                .or_else(|| tag_val(&m, "version").map(|v| blob_obj_name(pkg_name, v)))
+        });
+
+    let (payload, verified_blob) = if let Some(ref bname) = blob_name
+        && let Ok(blob_bytes) = store::get(bname)
+    {
+        (blob_bytes, Some(bname.clone()))
+    } else {
+        (store::get(&bin_obj).ok()?, None)
+    };
+
     let mut combined = Vec::with_capacity(prefix.len() + payload.len());
     combined.extend_from_slice(&prefix);
     combined.extend_from_slice(&payload);
-    Some(combined)
+    Some((combined, verified_blob))
 }
 
 #[forbid(unsafe_code)]
@@ -854,7 +927,7 @@ fn cmd_info(args: &[String]) -> Result<()> {
     let pkg_candidate = query.strip_prefix(BIN_PREFIX).unwrap_or(query);
     let bin_name = format!("{BIN_PREFIX}{pkg_candidate}");
     if let Some(obj) = find_store_obj(&bin_name)? {
-        if let Some(reconstructed) = reconstruct_installed_bundle(pkg_candidate)
+        if let Some((reconstructed, _)) = reconstruct_installed_bundle(pkg_candidate)
             && let Ok(bundle) = StoneBundle::parse(&reconstructed)
         {
             print_bundle_info(&obj.name, Some(&obj), &bundle, &trusted);
@@ -982,22 +1055,26 @@ fn cmd_verify(args: &[String]) -> Result<()> {
     let trusted = load_trusted_keys()?;
     let trusted_pubkeys: Vec<[u8; 32]> = trusted.iter().map(|k| k.pubkey).collect();
 
-    let (source_desc, bundle_bytes) = if target.starts_with('/') {
+    let (source_desc, bundle_bytes, installed_pkg_and_blob) = if target.starts_with('/') {
         let bytes = fs::read(target).map_err(|e| {
             Error::exit_with(
                 1,
                 format!("{BOLD_RED}stone verify:{RESET} failed to read '{target}' ({e})"),
             )
         })?;
-        (String::from(target), bytes)
+        (String::from(target), bytes, None)
     } else if let Ok(raw) = store::get(target)
         && raw.starts_with(&STONE_MAGIC)
     {
-        (format!("bundle '{target}'"), raw)
+        (format!("bundle '{target}'"), raw, None)
     } else {
         let pkg_name = target.strip_prefix(BIN_PREFIX).unwrap_or(target);
-        if let Some(reconstructed) = reconstruct_installed_bundle(pkg_name) {
-            (format!("installed stone '{pkg_name}'"), reconstructed)
+        if let Some((reconstructed, blob_opt)) = reconstruct_installed_bundle(pkg_name) {
+            (
+                format!("installed stone '{pkg_name}'"),
+                reconstructed,
+                Some((String::from(pkg_name), blob_opt)),
+            )
         } else if let Some(obj) = find_store_obj(&format!("{BIN_PREFIX}{pkg_name}"))? {
             // Legacy/unreceipted installed binary: verify raw payload SHA-256 tag if present.
             let payload = store::get(&obj.name)?;
@@ -1050,6 +1127,53 @@ fn cmd_verify(args: &[String]) -> Result<()> {
         ));
     }
 
+    // For installed packages, verify the active `bin.<pkg>` matches the sealed content blob
+    // (`stone.blob.<pkg>@<version>`) and that the blob is sealed immutable.
+    let mut verified_blob_label: Option<String> = None;
+    if let Some((ref pkg_name, ref blob_opt)) = installed_pkg_and_blob {
+        let expected_blob = blob_opt
+            .clone()
+            .unwrap_or_else(|| blob_obj_name(pkg_name, &bundle.manifest.version));
+        if let Some(blob_info) = find_store_obj(&expected_blob)? {
+            if !blob_info.sealed {
+                return Err(Error::exit_with(
+                    1,
+                    format!(
+                        "{BOLD_RED}stone verify:{RESET} content blob '{expected_blob}' is NOT sealed immutable"
+                    ),
+                ));
+            }
+            let blob_bytes = store::get(&expected_blob)?;
+            let blob_hash = sha256(&blob_bytes);
+            let bundle_payload_hash = sha256(bundle.payload);
+            if !ct_eq(&blob_hash, &bundle_payload_hash) {
+                return Err(Error::exit_with(
+                    1,
+                    format!(
+                        "{BOLD_RED}stone verify:{RESET} sealed blob '{expected_blob}' payload SHA-256 mismatch"
+                    ),
+                ));
+            }
+            let bin_name = format!("{BIN_PREFIX}{pkg_name}");
+            let active_bin = store::get(&bin_name).map_err(|e| {
+                Error::exit_with(
+                    1,
+                    format!("{BOLD_RED}stone verify:{RESET} active binary '{bin_name}' missing ({e})"),
+                )
+            })?;
+            let active_hash = sha256(&active_bin);
+            if !ct_eq(&active_hash, &blob_hash) {
+                return Err(Error::exit_with(
+                    1,
+                    format!(
+                        "{BOLD_RED}stone verify:{RESET} active binary '{bin_name}' diverges from sealed blob '{expected_blob}'"
+                    ),
+                ));
+            }
+            verified_blob_label = Some(expected_blob);
+        }
+    }
+
     let pub_hex = hex_encode(&bundle.publisher_pubkey);
     let dig_hex = hex_encode(&bundle.sha256_digest);
 
@@ -1068,6 +1192,9 @@ fn cmd_verify(args: &[String]) -> Result<()> {
         bundle.manifest.version,
         bundle.layer_str()
     );
+    if let Some(blob_name) = verified_blob_label {
+        println!("  blob:      {BOLD_GREEN}OK{RESET} ({blob_name}, sealed)");
+    }
     println!("  sha256:    {BOLD_GREEN}OK{RESET} ({dig_hex})");
     println!("  ed25519:   {BOLD_GREEN}OK{RESET} (valid RFC 8032 signature)");
     println!("  trust:     {BOLD_GREEN}OK{RESET} (trusted key '{key_name}', {pub_hex})");

@@ -28,10 +28,10 @@ use cairn_rt::{CapId, Cqe, PAGE_SIZE, Sqe, SystemRing, UserBootstrap, errno, opc
 use cairn_std::DemandZeroHeap;
 use cairn_store::{CairnStore, ObjId, ObjMeta, SnapshotInfo, StoreStats};
 use cairn_svc::store_svc::{
-    SEALED_MAP_RIGHTS, STORE_INFO_SIZE, STORE_RESP_SLOT_IDX, STORE_SVC_PROTOCOL,
-    STORE_SVC_SHUTDOWN_MARKER, StoreSvcInfo, decode_append_req, decode_kv_pair, decode_name_req,
-    decode_put_req_header, decode_tag_edit_req_header, encode_obj_record, encode_snap_record,
-    store_svc_op,
+    SEALED_MAP_RIGHTS, STORE_INFO_SIZE, STORE_MAX_STAGED_PUT_BYTES, STORE_RESP_SLOT_IDX,
+    STORE_SVC_PROTOCOL, STORE_SVC_SHUTDOWN_MARKER, StoreSvcInfo, decode_append_req,
+    decode_kv_pair, decode_name_req, decode_put_begin_req_header, decode_put_req_header,
+    decode_tag_edit_req_header, encode_obj_record, encode_snap_record, store_svc_op,
 };
 use cairn_svc::{
     DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, RpcServer, SVC_OP_DESCRIBE, ServerAction,
@@ -45,7 +45,7 @@ const BAR_MAP_BASE_VA: u64 = 0x0000_0000_0700_0000;
 const DMA_VA: u64 = 0x0000_0000_0A00_0000;
 const DMA_IOVA: u64 = 0x0000_0000_2600_0000;
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 4 * 1024 * 1024;
+const HEAP_SIZE_BYTES: usize = 16 * 1024 * 1024;
 
 const STORE_DISK_INDEX: usize = 2;
 const RAM_FALLBACK_SECTORS: usize = 1024; // 512 KiB (128 x 4 KiB blocks >= MIN_VOLUME_BLOCKS=64)
@@ -169,6 +169,13 @@ impl StoreBackend {
         }
     }
 
+    fn read_at(&mut self, id: ObjId, offset: u64, dst: &mut [u8]) -> Result<usize, i64> {
+        match self {
+            Self::Disk(s) => s.read_at(id, offset, dst),
+            Self::Ram(s) => s.read_at(id, offset, dst),
+        }
+    }
+
     fn put_named(&mut self, name: &str, tags: &[(&str, &str)], data: &[u8]) -> Result<ObjId, i64> {
         match self {
             Self::Disk(s) => s.put_named(name, tags, data),
@@ -256,10 +263,21 @@ struct SealedMapEntry {
     num_pages: usize,
 }
 
+/// Active multi-chunk staged write created by `store_svc_op::PUT_BEGIN`.
+struct StagedPut {
+    id: u64,
+    name: String,
+    tags: Vec<(String, String)>,
+    expected_len: usize,
+    data: Vec<u8>,
+}
+
 struct StoreState {
     backend: Option<StoreBackend>,
     endpoint_cap: CapId,
     sealed_cache: Vec<SealedMapEntry>,
+    staged_put: Option<StagedPut>,
+    next_stage_id: u64,
     next_ud: u64,
     requests_served: u64,
 }
@@ -434,7 +452,7 @@ fn write_describe(dst: &mut [u8], state: &StoreState) -> usize {
     w.write_str(STORE_SVC_PROTOCOL);
     w.write_str("\n");
     w.write_str(
-        "ops      : INFO(1) GET(2) PUT(3) QUERY(4) SEAL(5) DELETE(6) SNAP_CREATE(7) SNAP_LIST(8) ROLLBACK(9) MAP_SEALED(10) SHUTDOWN(11) APPEND(12) TAG_EDIT(13) DESCRIBE(65535)\n",
+        "ops      : INFO(1) GET(2) PUT(3) QUERY(4) SEAL(5) DELETE(6) SNAP_CREATE(7) SNAP_LIST(8) ROLLBACK(9) MAP_SEALED(10) SHUTDOWN(11) APPEND(12) TAG_EDIT(13) GET_CHUNK(14) PUT_BEGIN(15) PUT_CHUNK(16) PUT_COMMIT(17) DESCRIBE(65535)\n",
     );
     if let Some(backend) = state.backend.as_ref() {
         let stats = backend.stats();
@@ -525,6 +543,8 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         backend,
         endpoint_cap: CapId(boot.cap_endpoint_cap),
         sealed_cache: Vec::new(),
+        staged_put: None,
+        next_stage_id: 1,
         next_ud,
         requests_served: 0,
     };
@@ -547,8 +567,13 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             | store_svc_op::ROLLBACK
             | store_svc_op::MAP_SEALED
             | store_svc_op::APPEND
-            | store_svc_op::TAG_EDIT => {
+            | store_svc_op::TAG_EDIT
+            | store_svc_op::GET_CHUNK
+            | store_svc_op::PUT_BEGIN => {
                 RpcServer::acquire_slab_range(slab, inflight, sqe, true)
+            }
+            store_svc_op::PUT_CHUNK => {
+                RpcServer::acquire_slab_range(slab, inflight, sqe, false)
             }
             _ => errno::OK,
         },
@@ -1099,6 +1124,197 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     cqe
                 }
 
+                store_svc_op::GET_CHUNK => {
+                    let cqe = if err != errno::OK {
+                        Cqe::simple(sqe.user_data, err, 0)
+                    } else {
+                        let req = srv
+                            .slab()
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .map(<[u8]>::to_vec);
+                        match req.as_deref().and_then(decode_name_req) {
+                            Some(name) => {
+                                let offset = sqe.args[0];
+                                let max_resp = if sqe.args[1] == 0 {
+                                    slot_size
+                                } else {
+                                    (sqe.args[1] as usize).min(slot_size)
+                                };
+                                let meta_res = match st.backend.as_ref() {
+                                    Some(b) => b
+                                        .resolve_id(name)
+                                        .and_then(|id| b.meta(id).map(|m| (id, m.size))),
+                                    None => Err(errno::ERR_INVAL),
+                                };
+                                match meta_res {
+                                    Ok((id, total_size)) => {
+                                        let total_u32 =
+                                            total_size.min(u32::MAX as u64) as u32;
+                                        let avail = total_size.saturating_sub(offset) as usize;
+                                        let want = avail.min(max_resp);
+                                        if want == 0 {
+                                            Cqe::slab(
+                                                sqe.user_data,
+                                                0,
+                                                0,
+                                                sqe.slab_slot,
+                                                sqe.slab_gen,
+                                                STORE_RESP_SLOT_IDX,
+                                                total_u32,
+                                            )
+                                        } else {
+                                            match (
+                                                st.backend.as_mut(),
+                                                srv.slab_mut().slot_slice_mut(
+                                                    STORE_RESP_SLOT_IDX,
+                                                    0,
+                                                    want as u32,
+                                                ),
+                                            ) {
+                                                (Some(b), Some(dst)) => {
+                                                    match b.read_at(id, offset, dst) {
+                                                        Ok(n) => Cqe::slab(
+                                                            sqe.user_data,
+                                                            n as i64,
+                                                            0,
+                                                            sqe.slab_slot,
+                                                            sqe.slab_gen,
+                                                            STORE_RESP_SLOT_IDX,
+                                                            total_u32,
+                                                        ),
+                                                        Err(e) => {
+                                                            Cqe::simple(sqe.user_data, e, 0)
+                                                        }
+                                                    }
+                                                }
+                                                _ => Cqe::simple(
+                                                    sqe.user_data,
+                                                    errno::ERR_INVAL,
+                                                    0,
+                                                ),
+                                            }
+                                        }
+                                    }
+                                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                }
+                            }
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        }
+                    };
+                    if err == errno::OK {
+                        let _ = srv.release_slot(sqe.slot_idx);
+                    }
+                    cqe
+                }
+
+                store_svc_op::PUT_BEGIN => {
+                    let cqe = if err != errno::OK {
+                        Cqe::simple(sqe.user_data, err, 0)
+                    } else {
+                        let req = srv
+                            .slab()
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .map(<[u8]>::to_vec);
+                        match req.as_deref().and_then(decode_put_begin_req_header) {
+                            Some((name, tag_count, mut r)) => {
+                                let expected_len = sqe.args[0] as usize;
+                                if expected_len > STORE_MAX_STAGED_PUT_BYTES {
+                                    Cqe::simple(sqe.user_data, errno::ERR_OVERFLOW, 0)
+                                } else {
+                                    let mut tags: Vec<(String, String)> = Vec::new();
+                                    let mut ok = true;
+                                    for _ in 0..tag_count {
+                                        if let Some((k, v)) = decode_kv_pair(&mut r) {
+                                            tags.push((String::from(k), String::from(v)));
+                                        } else {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if !ok {
+                                        Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                                    } else {
+                                        let stage_id = st.next_stage_id;
+                                        st.next_stage_id =
+                                            st.next_stage_id.wrapping_add(1).max(1);
+                                        let prealloc = expected_len.min(64 * 1024);
+                                        st.staged_put = Some(StagedPut {
+                                            id: stage_id,
+                                            name: String::from(name),
+                                            tags,
+                                            expected_len,
+                                            data: Vec::with_capacity(prealloc),
+                                        });
+                                        Cqe::simple(sqe.user_data, stage_id as i64, 0)
+                                    }
+                                }
+                            }
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        }
+                    };
+                    if err == errno::OK {
+                        let _ = srv.release_slot(sqe.slot_idx);
+                    }
+                    cqe
+                }
+
+                store_svc_op::PUT_CHUNK => {
+                    let cqe = if err != errno::OK {
+                        Cqe::simple(sqe.user_data, err, 0)
+                    } else {
+                        let stage_id = sqe.args[0];
+                        let offset = sqe.args[1] as usize;
+                        let chunk_opt = srv
+                            .slab()
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len);
+                        match (st.staged_put.as_mut(), chunk_opt) {
+                            (Some(staged), Some(chunk))
+                                if staged.id == stage_id && staged.data.len() == offset =>
+                            {
+                                let next_len = staged.data.len().saturating_add(chunk.len());
+                                if next_len > STORE_MAX_STAGED_PUT_BYTES {
+                                    st.staged_put = None;
+                                    Cqe::simple(sqe.user_data, errno::ERR_OVERFLOW, 0)
+                                } else {
+                                    staged.data.extend_from_slice(chunk);
+                                    Cqe::simple(sqe.user_data, staged.data.len() as i64, 0)
+                                }
+                            }
+                            _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        }
+                    };
+                    if err == errno::OK {
+                        let _ = srv.release_slot(sqe.slot_idx);
+                    }
+                    cqe
+                }
+
+                store_svc_op::PUT_COMMIT => {
+                    let stage_id = sqe.args[0];
+                    match st.staged_put.take() {
+                        Some(staged)
+                            if staged.id == stage_id
+                                && (staged.expected_len == 0
+                                    || staged.data.len() == staged.expected_len) =>
+                        {
+                            let tag_refs: Vec<(&str, &str)> = staged
+                                .tags
+                                .iter()
+                                .map(|(k, v)| (k.as_str(), v.as_str()))
+                                .collect();
+                            let res = match st.backend.as_mut() {
+                                Some(b) => b.put_named(&staged.name, &tag_refs, &staged.data),
+                                None => Err(errno::ERR_INVAL),
+                            };
+                            match res {
+                                Ok(id) => Cqe::simple(sqe.user_data, id as i64, 0),
+                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                            }
+                        }
+                        _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                    }
+                }
+
                 SVC_OP_DESCRIBE => {
                     srv.handle_describe(&sqe, err, DEFAULT_DESCRIBE_MAX_LEN, |dst| {
                         write_describe(dst, st)
@@ -1107,6 +1323,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
 
                 store_svc_op::SHUTDOWN => {
                     is_shutdown = true;
+                    st.staged_put = None;
                     st.clear_sealed_cache(sys);
                     let res = match st.backend.take() {
                         Some(b) => match b.shutdown(sys, &mut st.next_ud) {

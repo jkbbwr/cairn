@@ -11,7 +11,7 @@ use super::{
     CONTENT_HANDSHAKE, MAX_CIPHERTEXT_RECORD, MAX_PLAINTEXT_FRAG, TLS_AES_128_GCM_SHA256,
     TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, TLS_VERSION_1_2, Tls13Client, TlsState,
     TlsVerifyMode, aes128_gcm_open, aes128_gcm_seal, aes256_gcm_open, aes256_gcm_seal,
-    chacha20_poly1305_open, chacha20_poly1305_seal,
+    chacha20_poly1305_open, chacha20_poly1305_seal, zeroize_bytes,
 };
 
 #[derive(Clone)]
@@ -20,6 +20,18 @@ pub(super) struct TrafficKeys {
     key: [u8; 32],
     iv: [u8; 12],
     seq: u64,
+}
+
+impl Drop for TrafficKeys {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.key);
+        zeroize_bytes(&mut self.iv);
+        // SAFETY: `&mut self.seq` is a valid, aligned, exclusively borrowed `&mut u64`.
+        unsafe {
+            core::ptr::write_volatile(&mut self.seq, 0);
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl TrafficKeys {
@@ -82,7 +94,9 @@ impl TrafficKeys {
             TLS_AES_128_GCM_SHA256 => {
                 let mut k16 = [0u8; 16];
                 k16.copy_from_slice(&self.key[..16]);
-                aes128_gcm_seal(&k16, &nonce, &header, &inner)
+                let res = aes128_gcm_seal(&k16, &nonce, &header, &inner);
+                zeroize_bytes(&mut k16);
+                res
             }
             TLS_AES_256_GCM_SHA384 => aes256_gcm_seal(&self.key, &nonce, &header, &inner),
             _ => return Err(errno::ERR_INVAL),
@@ -120,7 +134,9 @@ impl TrafficKeys {
             TLS_AES_128_GCM_SHA256 => {
                 let mut k16 = [0u8; 16];
                 k16.copy_from_slice(&self.key[..16]);
-                aes128_gcm_open(&k16, &nonce, aad, ct, &tag)?
+                let res = aes128_gcm_open(&k16, &nonce, aad, ct, &tag);
+                zeroize_bytes(&mut k16);
+                res?
             }
             TLS_AES_256_GCM_SHA384 => aes256_gcm_open(&self.key, &nonce, aad, ct, &tag)?,
             _ => return Err(errno::ERR_INVAL),
@@ -162,15 +178,21 @@ pub(super) fn wrap_plaintext_record(
 impl Tls13Client {
     /// Encrypts application `plaintext` into one or more TLS 1.3 `TLSCiphertext` records
     /// using the active client application traffic keys.
+    ///
+    /// Any queued post-handshake control records (such as a `KeyUpdate` response encrypted
+    /// under the previous generation keys) are emitted first in wire order.
     pub fn encrypt_app_data(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, i64> {
         if self.state != TlsState::Established {
             return Err(errno::ERR_INVAL);
         }
+        let mut out = self.take_pending_tx();
         let tx = self.tx_keys.as_mut().ok_or(errno::ERR_INVAL)?;
         if plaintext.is_empty() {
-            return tx.encrypt_record(CONTENT_APPLICATION_DATA, &[]);
+            let rec = tx.encrypt_record(CONTENT_APPLICATION_DATA, &[])?;
+            out.extend_from_slice(&rec);
+            return Ok(out);
         }
-        let mut out = Vec::with_capacity(plaintext.len() + 32);
+        out.reserve(plaintext.len() + 32);
         for chunk in plaintext.chunks(MAX_PLAINTEXT_FRAG) {
             let rec = tx.encrypt_record(CONTENT_APPLICATION_DATA, chunk)?;
             out.extend_from_slice(&rec);
@@ -215,7 +237,12 @@ impl Tls13Client {
                     match inner_type {
                         CONTENT_APPLICATION_DATA => app_out.extend_from_slice(&plaintext),
                         CONTENT_HANDSHAKE => {
-                            // Post-handshake NewSessionTicket / KeyUpdate — ignore cleanly.
+                            // Post-handshake messages: NewSessionTicket / KeyUpdate (RFC 8446 §4.6).
+                            self.rx_hs_buf.extend_from_slice(&plaintext);
+                            if let Err(err) = self.drain_post_handshake_messages() {
+                                self.last_error = Some(err);
+                                return Err(err.to_errno());
+                            }
                         }
                         CONTENT_ALERT => {
                             if plaintext.len() >= 2 && plaintext[1] == 0 {
@@ -244,11 +271,15 @@ impl Tls13Client {
         Ok((app_out, closed))
     }
 
-    /// Builds an encrypted TLS 1.3 `close_notify` alert record.
+    /// Builds an encrypted TLS 1.3 `close_notify` alert record, prepending any
+    /// queued post-handshake control records (such as `KeyUpdate`).
     pub fn build_close_notify(&mut self) -> Result<Vec<u8>, i64> {
+        let mut out = self.take_pending_tx();
         let tx = self.tx_keys.as_mut().ok_or(errno::ERR_INVAL)?;
         self.state = TlsState::Closed;
-        tx.encrypt_record(CONTENT_ALERT, &[1, 0])
+        let rec = tx.encrypt_record(CONTENT_ALERT, &[1, 0])?;
+        out.extend_from_slice(&rec);
+        Ok(out)
     }
 
     /// Executes a complete TLS 1.3 handshake + encrypted HTTP/1.1 `GET` request over
@@ -280,6 +311,10 @@ impl Tls13Client {
         // Process any application data bytes that arrived coalesced with the handshake flight.
         if !client.rx_wire_buf.is_empty() {
             let (app, closed) = client.process_app_bytes(&[])?;
+            let pending = client.take_pending_tx();
+            if !pending.is_empty() {
+                send(&pending)?;
+            }
             response.extend_from_slice(&app);
             if closed {
                 if let Ok(cn) = client.build_close_notify() {
@@ -294,6 +329,10 @@ impl Tls13Client {
                 Ok(chunk) if chunk.is_empty() => break,
                 Ok(chunk) => {
                     let (app, closed) = client.process_app_bytes(&chunk)?;
+                    let pending = client.take_pending_tx();
+                    if !pending.is_empty() {
+                        send(&pending)?;
+                    }
                     response.extend_from_slice(&app);
                     if closed {
                         break;

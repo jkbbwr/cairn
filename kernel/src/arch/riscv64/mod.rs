@@ -341,11 +341,13 @@ global_asm!(
     ".option pop",
 );
 
-/// Initializes BSP per-CPU `tp`, enables `sstatus.FS`, captures boot `satp` paging mode
-/// (Sv39/Sv48), and installs `stvec`.
+/// Initializes BSP per-CPU `tp`, enables `sstatus.FS`, permits U-mode `rdtime`
+/// (`scounteren.TM = 1`), captures boot `satp` paging mode (Sv39/Sv48), and installs `stvec`.
 pub fn early_init(hhdm_offset: u64, kernel_phys_base: u64, kernel_virt_base: u64) {
+    const SCOUNTEREN_TM: u64 = 1 << 1;
     unsafe {
         asm!("csrs sstatus, {0}", in(reg) SSTATUS_FS_DIRTY, options(nomem, nostack));
+        asm!("csrs scounteren, {0}", in(reg) SCOUNTEREN_TM, options(nomem, nostack));
     }
     smp::init_bsp_cpu();
     vspace::init(hhdm_offset, kernel_phys_base, kernel_virt_base);

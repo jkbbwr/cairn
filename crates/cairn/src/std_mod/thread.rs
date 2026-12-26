@@ -1,25 +1,112 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use cairn_abi::{CapId, PAGE_SIZE, Sqe, cap_rights, enter_flags, errno, opcode};
 use cairn_rt::ring_enter;
 
 use crate::error::{Error, Result};
 use crate::rt::{try_with_runtime, with_runtime};
+use crate::std_mod::sync::{Mutex, futex_wait, futex_wake};
 
 /// Dedicated stack size per spawned VCore thread (64 KiB = 16 pages).
 const THREAD_STACK_PAGES: u64 = 16;
 const THREAD_STACK_BYTES: u64 = THREAD_STACK_PAGES * (PAGE_SIZE as u64);
 
+/// Completion state machine stored in [`ThreadShared::state`] (backed by `OP_FUTEX`).
+const STATE_RUNNING: u32 = 0;
+const STATE_FINISHED: u32 = 1;
+const STATE_DETACHED: u32 = 2;
+
+/// Ticket held by a detached worker until it exits so another VCore can safely stop it,
+/// unmap its stack, and revoke its VCore + stack capabilities without unmapping an active stack.
+struct ReapTicket {
+    vcore_cap: CapId,
+    stack_mem_cap: CapId,
+    stack_va: u64,
+}
+
+static DETACHED_REAP_QUEUE: Mutex<Vec<Arc<ReapTicket>>> = Mutex::new(Vec::new());
+
+fn reclaim_vcore_resources(vcore_cap: CapId, stack_mem_cap: CapId, stack_va: u64) {
+    let _ = try_with_runtime(|rt| {
+        if vcore_cap != CapId::INVALID {
+            let ud = rt.alloc_ud();
+            let _ = rt.sys.submit_sync(Sqe {
+                opcode: opcode::OP_VCORE_STOP,
+                cap_or_grant: vcore_cap.raw(),
+                user_data: ud,
+                ..Sqe::default()
+            });
+            let ud = rt.alloc_ud();
+            let _ = rt.sys.submit_sync(Sqe {
+                opcode: opcode::OP_CAP_REVOKE,
+                cap_or_grant: vcore_cap.raw(),
+                user_data: ud,
+                ..Sqe::default()
+            });
+        }
+        if stack_va != 0 {
+            let ud = rt.alloc_ud();
+            let _ = rt.sys.submit_sync(Sqe {
+                opcode: opcode::OP_MEM_UNMAP,
+                cap_or_grant: CapId::SELF_DOMAIN.raw(),
+                user_data: ud,
+                args: [stack_va, THREAD_STACK_BYTES, 0, 0],
+                ..Sqe::default()
+            });
+        }
+        if stack_mem_cap != CapId::INVALID {
+            let ud = rt.alloc_ud();
+            let _ = rt.sys.submit_sync(Sqe {
+                opcode: opcode::OP_CAP_REVOKE,
+                cap_or_grant: stack_mem_cap.raw(),
+                user_data: ud,
+                ..Sqe::default()
+            });
+        }
+        Ok(())
+    });
+}
+
+/// Reclaim any detached VCore threads that have finished executing and dropped their ticket ref.
+fn reap_detached_threads() {
+    let ready: Vec<Arc<ReapTicket>> = {
+        let mut queue = DETACHED_REAP_QUEUE.lock();
+        if queue.is_empty() {
+            return;
+        }
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < queue.len() {
+            if Arc::strong_count(&queue[i]) == 1 {
+                ready.push(queue.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        ready
+    };
+
+    for ticket in ready {
+        reclaim_vcore_resources(ticket.vcore_cap, ticket.stack_mem_cap, ticket.stack_va);
+    }
+}
+
 struct ThreadShared<T> {
-    done: AtomicBool,
+    /// `STATE_RUNNING` (0) -> `STATE_FINISHED` (1) or `STATE_DETACHED` (2).
+    state: AtomicU32,
+    /// Published by `spawn` immediately after `OP_VCORE_CREATE` returns (`CapId::INVALID` until then).
+    vcore_cap: AtomicU32,
+    stack_mem_cap: CapId,
+    stack_va: u64,
     result: UnsafeCell<Option<T>>,
 }
 
-// SAFETY: The spawned VCore writes `result` once before publishing `done = true` with
-// `Ordering::Release`. `JoinHandle::join` reads `result` only after observing `done == true`
+// SAFETY: The spawned VCore writes `result` once before transitioning `state` with
+// `Ordering::AcqRel`. `JoinHandle::join` reads `result` only after observing `STATE_FINISHED`
 // with `Ordering::Acquire` and `Arc::strong_count == 1`.
 unsafe impl<T: Send> Sync for ThreadShared<T> {}
 
@@ -37,12 +124,48 @@ where
     let start = unsafe { Box::from_raw(arg0 as *mut ThreadStart<F, T>) };
     let ThreadStart { func, shared } = *start;
     let val = func();
-    // SAFETY: Exclusive single write prior to releasing `done = true`.
+    // SAFETY: Exclusive single write prior to publishing completion via `state`.
     unsafe {
         *shared.result.get() = Some(val);
     }
-    shared.done.store(true, Ordering::Release);
-    drop(shared);
+
+    match shared.state.compare_exchange(
+        STATE_RUNNING,
+        STATE_FINISHED,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => {
+            // Wake any joiner parked in `JoinHandle::join` via `OP_FUTEX(WAKE)`.
+            futex_wake(&shared.state, u32::MAX);
+            drop(shared);
+        }
+        Err(_) => {
+            // Handle was detached while we were running: drop unused return value and
+            // enqueue our resources so another VCore can safely stop & unmap our stack.
+            // SAFETY: Handle already detached and dropped its `Arc`, so we hold exclusive access.
+            unsafe {
+                *shared.result.get() = None;
+            }
+            let mut vcore_raw = shared.vcore_cap.load(Ordering::Acquire);
+            while vcore_raw == CapId::INVALID.raw() {
+                yield_now();
+                vcore_raw = shared.vcore_cap.load(Ordering::Acquire);
+            }
+            let ticket = Arc::new(ReapTicket {
+                vcore_cap: CapId(vcore_raw),
+                stack_mem_cap: shared.stack_mem_cap,
+                stack_va: shared.stack_va,
+            });
+            {
+                let mut queue = DETACHED_REAP_QUEUE.lock();
+                queue.push(Arc::clone(&ticket));
+            }
+            drop(shared);
+            drop(ticket);
+        }
+    }
+
     loop {
         let _ = ring_enter(enter_flags::WAIT, 1, 0);
     }
@@ -50,65 +173,65 @@ where
 
 /// Handle to a spawned SMP VCore thread, allowing the caller to wait for completion and
 /// reclaim its dedicated stack and VCore capability.
+///
+/// Dropping a `JoinHandle` without calling [`JoinHandle::join`] safely detaches the thread
+/// (if still running, scheduling its resources for reclamation upon exit) or immediately
+/// reclaims its VCore and stack capabilities (if already finished).
 pub struct JoinHandle<T> {
     vcore_cap: CapId,
     stack_mem_cap: CapId,
     stack_va: u64,
+    joined: bool,
     shared: Arc<ThreadShared<T>>,
 }
 
 impl<T: Send + 'static> JoinHandle<T> {
-    /// Wait for the spawned VCore to finish, reclaim its stack and VCore capability, and
-    /// return its computed value `T`.
-    pub fn join(self) -> Result<T> {
-        // Wait outside `GLOBAL_RT` so the worker thread can call `cairn::std::*` safely.
-        while !self.shared.done.load(Ordering::Acquire)
-            || Arc::strong_count(&self.shared) > 1
-        {
+    /// Wait for the spawned VCore to finish using `OP_FUTEX`, reclaim its stack and VCore
+    /// capability, and return its computed value `T`.
+    pub fn join(mut self) -> Result<T> {
+        self.joined = true;
+
+        // Park via `OP_FUTEX` outside `GLOBAL_RT` so the worker can call `cairn::std::*` safely.
+        while self.shared.state.load(Ordering::Acquire) == STATE_RUNNING {
+            futex_wait(&self.shared.state, STATE_RUNNING, 0);
+        }
+        while Arc::strong_count(&self.shared) > 1 {
             yield_now();
         }
 
-        let vcore_cap = self.vcore_cap;
-        let stack_mem_cap = self.stack_mem_cap;
-        let stack_va = self.stack_va;
+        reclaim_vcore_resources(self.vcore_cap, self.stack_mem_cap, self.stack_va);
+        reap_detached_threads();
 
-        let _ = try_with_runtime(|rt| {
-            let ud = rt.alloc_ud();
-            let _ = rt.sys.submit_sync(Sqe {
-                opcode: opcode::OP_VCORE_STOP,
-                cap_or_grant: vcore_cap.raw(),
-                user_data: ud,
-                ..Sqe::default()
-            });
-            let ud = rt.alloc_ud();
-            let _ = rt.sys.submit_sync(Sqe {
-                opcode: opcode::OP_CAP_REVOKE,
-                cap_or_grant: vcore_cap.raw(),
-                user_data: ud,
-                ..Sqe::default()
-            });
-            let ud = rt.alloc_ud();
-            let _ = rt.sys.submit_sync(Sqe {
-                opcode: opcode::OP_MEM_UNMAP,
-                cap_or_grant: CapId::SELF_DOMAIN.raw(),
-                user_data: ud,
-                args: [stack_va, THREAD_STACK_BYTES, 0, 0],
-                ..Sqe::default()
-            });
-            let ud = rt.alloc_ud();
-            let _ = rt.sys.submit_sync(Sqe {
-                opcode: opcode::OP_CAP_REVOKE,
-                cap_or_grant: stack_mem_cap.raw(),
-                user_data: ud,
-                ..Sqe::default()
-            });
-            Ok(())
-        });
-
-        // SAFETY: `done == true` (Acquire) and `Arc::strong_count == 1`, so we have
+        // SAFETY: `state == STATE_FINISHED` (Acquire) and `Arc::strong_count == 1`, so we have
         // exclusive access to `self.shared.result`.
         let val = unsafe { (*self.shared.result.get()).take() };
         val.ok_or(Error::Errno(errno::ERR_INVAL))
+    }
+}
+
+impl<T> Drop for JoinHandle<T> {
+    fn drop(&mut self) {
+        if self.joined {
+            return;
+        }
+        match self.shared.state.compare_exchange(
+            STATE_RUNNING,
+            STATE_DETACHED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // Worker is still running and will enqueue itself on `DETACHED_REAP_QUEUE` on exit.
+            }
+            Err(_) => {
+                // Worker already finished: wait for it to release its `Arc` and reclaim now.
+                while Arc::strong_count(&self.shared) > 1 {
+                    yield_now();
+                }
+                reclaim_vcore_resources(self.vcore_cap, self.stack_mem_cap, self.stack_va);
+            }
+        }
+        reap_detached_threads();
     }
 }
 
@@ -121,6 +244,8 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
+    reap_detached_threads();
+
     try_with_runtime(|rt| {
         // 1. Allocate 64 KiB (16 pages) backing memory billed to SELF_QUOTA.
         let ud = rt.alloc_ud();
@@ -185,7 +310,10 @@ where
         };
 
         let shared = Arc::new(ThreadShared {
-            done: AtomicBool::new(false),
+            state: AtomicU32::new(STATE_RUNNING),
+            vcore_cap: AtomicU32::new(CapId::INVALID.raw()),
+            stack_mem_cap,
+            stack_va,
             result: UnsafeCell::new(None),
         });
         let start_ptr = Box::into_raw(Box::new(ThreadStart {
@@ -259,10 +387,13 @@ where
             }
         };
 
+        shared.vcore_cap.store(vcore_cap.raw(), Ordering::Release);
+
         Ok(JoinHandle {
             vcore_cap,
             stack_mem_cap,
             stack_va,
+            joined: false,
             shared,
         })
     })

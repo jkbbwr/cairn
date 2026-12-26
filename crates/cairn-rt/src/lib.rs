@@ -10,9 +10,10 @@
 use core::ptr::NonNull;
 
 pub use cairn_abi::{
-    ActiveBitmap, CapId, ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, RingConsumer, RingFull,
-    RingProducer, Sqe, SyscallTrapFrame, TrustTier, bitmap::ACTIVE_BITMAP_WORDS, cap_rights,
-    cqe_flags, enter_flags, errno, opcode, sqe_flags, syscall_reply, trap_arch,
+    ActiveBitmap, CapId, ClockVdsoPage, ConsumerControl, Cqe, PAGE_SIZE, ProducerControl,
+    RingConsumer, RingFull, RingProducer, Sqe, SyscallTrapFrame, TrustTier,
+    bitmap::ACTIVE_BITMAP_WORDS, cap_rights, cqe_flags, enter_flags, errno, futex_op, opcode,
+    sqe_flags, syscall_reply, trap_arch,
 };
 
 /// Default well-known virtual address where the kernel may map `UserBootstrap`
@@ -586,6 +587,82 @@ pub const fn sqe_syscall_reply(
     }
 }
 
+/// Builds an inline `OP_RANDOM` SQE requesting 8 hardware CSPRNG bytes returned directly
+/// in `Cqe.aux64`.
+#[inline]
+pub const fn sqe_random_inline(user_data: u64) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_RANDOM,
+        flags: sqe_flags::RANDOM_INLINE,
+        cap_or_grant: 0,
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [0; 4],
+    }
+}
+
+/// Builds an `OP_CLOCK_VDSO_MAP` SQE mapping Ring-0's read-only [`ClockVdsoPage`] into the
+/// calling domain at `requested_va` (`0` requests kernel auto-VMA allocation).
+#[inline]
+pub const fn sqe_clock_vdso_map(requested_va: u64, user_data: u64) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_CLOCK_VDSO_MAP,
+        flags: 0,
+        cap_or_grant: 0,
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [requested_va, 0, 0, 0],
+    }
+}
+
+/// Builds an `OP_FUTEX` wait SQE parking the calling VCore while `*(u32*)uaddr == expected`
+/// for up to `timeout_ns` nanoseconds (`0` waits indefinitely).
+#[inline]
+pub const fn sqe_futex_wait(
+    uaddr: u64,
+    expected: u32,
+    timeout_ns: u64,
+    user_data: u64,
+) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_FUTEX,
+        flags: 0,
+        cap_or_grant: 0,
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [uaddr, futex_op::WAIT, expected as u64, timeout_ns],
+    }
+}
+
+/// Builds an `OP_FUTEX` wake SQE waking up to `count` VCores parked on `uaddr`.
+#[inline]
+pub const fn sqe_futex_wake(uaddr: u64, count: u32, user_data: u64) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_FUTEX,
+        flags: 0,
+        cap_or_grant: 0,
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [uaddr, futex_op::WAKE, count as u64, 0],
+    }
+}
+
 /// Extracts the non-zero escrow `grant_id` from a successful `OP_CAP_SEND` completion `Cqe`.
 #[inline]
 pub fn extract_grant_id(cqe: &Cqe) -> Result<u32, i64> {
@@ -884,5 +961,35 @@ mod tests {
         assert_eq!(poll_sqe.args[0], CapId::SELF_DOMAIN.raw() as u64);
         assert_eq!(poll_sqe.args[3], 0);
         assert_eq!(poll_sqe.user_data, 7);
+    }
+
+    #[test]
+    fn wave1_random_vdso_futex_sqe_builders() {
+        let rng = sqe_random_inline(101);
+        assert_eq!(rng.opcode, opcode::OP_RANDOM);
+        assert_eq!(rng.flags, sqe_flags::RANDOM_INLINE);
+        assert_eq!(rng.user_data, 101);
+        assert_eq!(rng.args, [0, 0, 0, 0]);
+
+        let vdso = sqe_clock_vdso_map(0, 102);
+        assert_eq!(vdso.opcode, opcode::OP_CLOCK_VDSO_MAP);
+        assert_eq!(vdso.flags, 0);
+        assert_eq!(vdso.user_data, 102);
+        assert_eq!(vdso.args, [0, 0, 0, 0]);
+
+        let vdso_fixed = sqe_clock_vdso_map(0x0040_0000, 103);
+        assert_eq!(vdso_fixed.args[0], 0x0040_0000);
+
+        let fw = sqe_futex_wait(0x1000_2000, 2, 5_000_000, 104);
+        assert_eq!(fw.opcode, opcode::OP_FUTEX);
+        assert_eq!(fw.flags, 0);
+        assert_eq!(fw.user_data, 104);
+        assert_eq!(fw.args, [0x1000_2000, futex_op::WAIT, 2, 5_000_000]);
+
+        let fk = sqe_futex_wake(0x1000_2000, 1, 105);
+        assert_eq!(fk.opcode, opcode::OP_FUTEX);
+        assert_eq!(fk.flags, 0);
+        assert_eq!(fk.user_data, 105);
+        assert_eq!(fk.args, [0x1000_2000, futex_op::WAKE, 1, 0]);
     }
 }

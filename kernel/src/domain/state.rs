@@ -382,6 +382,9 @@ impl IpcRegistry {
                 }
             }
         }
+        for slab in &mut self.standalone_slabs {
+            slab.mappings.retain(|m| m.domain_id != domain_id);
+        }
     }
 
     pub(super) fn owns_slab_frame(&self, pa: PhysAddr) -> bool {

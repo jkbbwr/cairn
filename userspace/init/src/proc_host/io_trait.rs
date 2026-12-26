@@ -419,6 +419,7 @@ pub(crate) trait ProcIo {
         _sys: &mut SystemRing,
         _next_ud: &mut u64,
         _conn_id: u32,
+        _max_polls: u32,
         _out: &mut [u8],
     ) -> Result<usize, i64> {
         Err(errno::ERR_NOSYS)

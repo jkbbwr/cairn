@@ -13,10 +13,10 @@ use super::cpu::{CpuLocal, IA32_GS_BASE, IA32_KERNEL_GS_BASE, read_cr3, write_cr
 use crate::arch::{MAX_CPUS, PerCpu};
 use crate::boot::MpInfo;
 
-/// IDT vector used for general cross-core kernel IPIs.
-pub const IPI_VECTOR: u8 = 0x40;
+/// IDT vector used for general cross-core kernel IPIs (above IOAPIC GSIs `0x30..0x48`).
+pub const IPI_VECTOR: u8 = 0xF0;
 /// IDT vector used for cross-core TLB shootdown IPIs.
-pub const TLB_SHOOTDOWN_VECTOR: u8 = 0x41;
+pub const TLB_SHOOTDOWN_VECTOR: u8 = 0xF1;
 
 /// Per-AP boot stack size (32 KiB, 16-byte aligned).
 const AP_STACK_SIZE: usize = 32 * 1024;
@@ -63,6 +63,8 @@ static SHOOTDOWN_ACK: AtomicU32 = AtomicU32::new(0);
 
 /// Cached TSC frequency in Hz (`0` until detected).
 static TSC_FREQ_HZ: AtomicU64 = AtomicU64::new(0);
+/// `true` iff `TSC_FREQ_HZ` was reported by CPUID leaf `0x15` or `0x16` (calibrated).
+static TSC_CALIBRATED: AtomicBool = AtomicBool::new(false);
 /// High-water mark enforcing cross-core monotonic `monotonic_ns()`.
 static LAST_MONOTONIC_NS: AtomicU64 = AtomicU64::new(0);
 
@@ -137,7 +139,7 @@ fn bind_cpu_local(cpu_idx: usize) {
 
 /// Executes `cpuid` for `(leaf, subleaf)` while preserving LLVM-reserved `rbx`.
 #[inline]
-fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+pub fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
     let eax: u32;
     let ebx_64: u64;
     let ecx: u32;
@@ -158,8 +160,8 @@ fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
 }
 
 /// Detects TSC frequency in Hz from CPUID leaf `0x15` (TSC/crystal clock) or leaf `0x16`
-/// (processor base MHz), falling back to `DEFAULT_TSC_FREQ_HZ` (2000 MHz).
-fn detect_tsc_freq_hz() -> u64 {
+/// (processor base MHz), returning `(hz, calibrated)`.
+fn detect_tsc_freq_hz() -> (u64, bool) {
     let (max_leaf, _, _, _) = cpuid(0, 0);
 
     if max_leaf >= 0x15 {
@@ -167,7 +169,7 @@ fn detect_tsc_freq_hz() -> u64 {
         if denom != 0 && numer != 0 && crystal_hz != 0 {
             let hz = (((crystal_hz as u128) * (numer as u128)) / (denom as u128)) as u64;
             if hz != 0 {
-                return hz;
+                return (hz, true);
             }
         }
     }
@@ -176,11 +178,11 @@ fn detect_tsc_freq_hz() -> u64 {
         let (base_mhz, _, _, _) = cpuid(0x16, 0);
         let mhz = (base_mhz & 0xFFFF) as u64;
         if mhz != 0 {
-            return mhz * 1_000_000;
+            return (mhz * 1_000_000, true);
         }
     }
 
-    DEFAULT_TSC_FREQ_HZ
+    (DEFAULT_TSC_FREQ_HZ, false)
 }
 
 #[inline]
@@ -189,13 +191,26 @@ fn tsc_freq_hz() -> u64 {
     if cached != 0 {
         return cached;
     }
-    let detected = detect_tsc_freq_hz();
-    TSC_FREQ_HZ.store(detected, Ordering::Relaxed);
+    let (detected, calibrated) = detect_tsc_freq_hz();
+    TSC_CALIBRATED.store(calibrated, Ordering::Release);
+    TSC_FREQ_HZ.store(detected, Ordering::Release);
     detected
 }
 
+/// Returns the hardware-calibrated TSC frequency in Hz if CPUID leaf `0x15` or `0x16`
+/// reported it, or `None` when using the uncalibrated fallback frequency.
 #[inline]
-fn read_tsc() -> u64 {
+pub fn tsc_calibrated_freq_hz() -> Option<u64> {
+    let hz = tsc_freq_hz();
+    if TSC_CALIBRATED.load(Ordering::Acquire) {
+        Some(hz)
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub fn read_tsc() -> u64 {
     let lo: u32;
     let hi: u32;
     unsafe {

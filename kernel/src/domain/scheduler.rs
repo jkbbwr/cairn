@@ -250,6 +250,9 @@ impl KernelRuntime {
             if !self.domains[idx].pending_wait_any.is_empty() {
                 let _ = self.poll_domain_wait_any(idx, now);
             }
+            if !self.domains[idx].futex_waiters.is_empty() {
+                let _ = self.poll_domain_futex_timeouts(idx, now);
+            }
             let mut woke_timeout = false;
             let mut pref_cpu = None;
             for vc in &mut self.domains[idx].vcores {
@@ -869,7 +872,7 @@ pub(super) fn smp_vcore_scheduler_loop(cpu_id: u32) -> ! {
                             );
 
                             if (flags & enter_flags::SUBMIT) != 0 {
-                                rt.drain_system_sq(dom_idx);
+                                rt.drain_system_sq(dom_idx, vcore_idx);
                             }
                             if rt.domains[dom_idx].vcores[vcore_idx].state != VCoreState::Dead {
                                 rt.domains[dom_idx].vcores[vcore_idx]
@@ -879,7 +882,8 @@ pub(super) fn smp_vcore_scheduler_loop(cpu_id: u32) -> ! {
                                 if (flags & enter_flags::WAIT) != 0 {
                                     let ready = rt.domains[dom_idx].unread_cqes() as u64;
                                     let has_pending_wait =
-                                        !rt.domains[dom_idx].pending_wait_any.is_empty();
+                                        !rt.domains[dom_idx].pending_wait_any.is_empty()
+                                            || !rt.domains[dom_idx].futex_waiters.is_empty();
                                     let bm_pending = !has_pending_wait
                                         && rt.domains[dom_idx].active_bitmap().any_pending(1);
                                     if ready < min_complete && !bm_pending {

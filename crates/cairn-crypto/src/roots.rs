@@ -952,6 +952,13 @@ mod tests {
                 "root CA {} must have BasicConstraints CA:TRUE",
                 ca.name
             );
+            if let Some(ku) = cert.key_usage {
+                assert!(
+                    (ku & crate::x509::KEY_USAGE_KEY_CERT_SIGN) != 0,
+                    "root CA {} with KeyUsage must set keyCertSign",
+                    ca.name
+                );
+            }
             assert_eq!(
                 cert.issuer_der, cert.subject_der,
                 "root CA {} must be self-issued",

@@ -14,6 +14,20 @@ use cairn_test::errno;
 use super::InitShellHost;
 use crate::supervisor::{ext4_subpath, fat_kind_name, strip_ext4_prefix};
 
+/// Scratch buffer capacity for `store-svc` metadata RPC responses (`query`, `tag_edit`, `snap_list`).
+const STORE_SVC_META_BUF_CAP: usize = 64 * 1024;
+/// Maximum payload budget for `store-svc` object reads (ready for chunked `get_vec`).
+const STORE_SVC_GET_BUF_CAP: usize = 2 * 1024 * 1024;
+
+fn store_svc_get_all(
+    svc: &mut cairn_svc::store_svc::StoreServiceClient,
+    sys: &mut cairn_test::SystemRing,
+    name: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, i64> {
+    svc.get_vec(sys, name, max_bytes)
+}
+
 impl InitShellHost {
     pub(super) fn blk_info_impl(&mut self) -> Result<(u64, u32, String), i64> {
         self.ensure_blk_mounted()?;
@@ -125,7 +139,7 @@ impl InitShellHost {
         filters: &[(&str, &str)],
     ) -> Result<Vec<ShellStoreObj>, i64> {
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
-            let mut buf = vec![0u8; 4096];
+            let mut buf = vec![0u8; STORE_SVC_META_BUF_CAP];
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let len = svc.query_raw(sys, filters, &mut buf)?;
             let mut r = WireReader::new(&buf[..len]);
@@ -221,11 +235,8 @@ impl InitShellHost {
 
     pub(super) fn store_get_impl(&mut self, name: &str) -> Result<Vec<u8>, i64> {
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
-            let mut buf = vec![0u8; 4096];
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            let n = svc.get(sys, name, &mut buf)?;
-            buf.truncate(n);
-            return Ok(buf);
+            return store_svc_get_all(svc, sys, name, STORE_SVC_GET_BUF_CAP);
         }
         self.ensure_store()?;
         let id = self.resolve_store_obj_id(name)?;
@@ -240,7 +251,7 @@ impl InitShellHost {
         remove: &[(&str, &str)],
     ) -> Result<Vec<(String, String)>, i64> {
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
-            let mut buf = vec![0u8; 4096];
+            let mut buf = vec![0u8; STORE_SVC_META_BUF_CAP];
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let len = svc.tag_edit_raw(sys, name, add, remove, &mut buf)?;
             let mut r = WireReader::new(&buf[..len]);
@@ -303,7 +314,7 @@ impl InitShellHost {
 
     pub(super) fn store_snap_list_impl(&mut self) -> Result<Vec<ShellStoreSnap>, i64> {
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
-            let mut buf = vec![0u8; 4096];
+            let mut buf = vec![0u8; STORE_SVC_META_BUF_CAP];
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let len = svc.snap_list_raw(sys, &mut buf)?;
             let mut r = WireReader::new(&buf[..len]);

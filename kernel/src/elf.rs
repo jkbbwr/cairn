@@ -1,11 +1,12 @@
 //! Minimal ELF64 `PT_LOAD` + `ET_DYN` PIE loader for isolated userspace Domains
 //! (strict W^X mapping with direct HHDM `R_*_RELATIVE` relocation patching).
 
+use alloc::vec::Vec;
 use cairn_abi::errno;
 
 use crate::arch::MapFlags;
 use crate::arch::vspace::VSpace;
-use crate::mm::frame::{self, PAGE_SIZE};
+use crate::mm::frame::{self, PAGE_SIZE, PhysAddr};
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
@@ -173,7 +174,12 @@ fn write_mapped_bytes(vspace: &VSpace, mut va: u64, mut src: &[u8]) -> Result<()
 /// Loads all `PT_LOAD` segments from `elf_bytes` into `vspace` with strict W^X permissions,
 /// applies `DT_RELA` `R_*_RELATIVE` relocations for `ET_DYN` PIE images at `pie_load_bias`,
 /// and returns the relocated user entry point virtual address.
-pub fn load_elf64(vspace: &mut VSpace, elf_bytes: &[u8], pie_load_bias: u64) -> Result<u64, i64> {
+pub fn load_elf64(
+    vspace: &mut VSpace,
+    elf_bytes: &[u8],
+    pie_load_bias: u64,
+    owned_frames: &mut Vec<PhysAddr>,
+) -> Result<u64, i64> {
     if elf_bytes.len() < core::mem::size_of::<Elf64Ehdr>() {
         return Err(errno::ERR_INVAL);
     }
@@ -285,6 +291,7 @@ pub fn load_elf64(vspace: &mut VSpace, elf_bytes: &[u8], pie_load_bias: u64) -> 
             }
 
             vspace.map_page(va, page_pa, flags)?;
+            owned_frames.push(page_pa);
             va += PAGE_SIZE as u64;
         }
     }

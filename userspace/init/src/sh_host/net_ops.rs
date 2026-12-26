@@ -1,7 +1,6 @@
 //! Networking, DNS, HTTP/HTTPS, and SNTP operations for `InitShellHost`.
 
 use alloc::format;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use cairn_net::{
@@ -11,6 +10,9 @@ use cairn_sh::{ShellHost, ShellNetInfo};
 use cairn_test::{enter_flags, errno, ring_enter};
 
 use super::InitShellHost;
+
+/// Maximum response payload length fetched via `net-svc` chunked `http_get_with_opts` (2 MiB).
+const NET_SVC_HTTP_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 impl InitShellHost {
     pub(super) fn net_info_impl(&mut self) -> Result<ShellNetInfo, i64> {
@@ -69,11 +71,15 @@ impl InitShellHost {
     ) -> Result<Vec<u8>, i64> {
         if let Some((svc, _, _)) = self.net_svc.as_mut() {
             let url = format!("http://{host_hdr}:{port}{path}");
-            let mut buf = vec![0u8; 4096];
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            let n = svc.http_get(sys, &url, Some(dst_ip), false, &mut buf)?;
-            buf.truncate(n);
-            return Ok(buf);
+            return svc.http_get_with_opts(
+                sys,
+                &url,
+                Some(dst_ip),
+                false,
+                false,
+                NET_SVC_HTTP_MAX_BYTES,
+            );
         }
         self.ensure_net()?;
         let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
@@ -95,22 +101,7 @@ impl InitShellHost {
         Ok(ip.octets())
     }
 
-    pub(super) fn net_https_get_with_opts_impl(
-        &mut self,
-        dst_ip: [u8; 4],
-        port: u16,
-        host_hdr: &str,
-        path: &str,
-        insecure: bool,
-    ) -> Result<Vec<u8>, i64> {
-        if let Some((svc, _, _)) = self.net_svc.as_mut() {
-            let url = format!("https://{host_hdr}:{port}{path}");
-            let mut buf = vec![0u8; 4096];
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            let n = svc.http_get(sys, &url, Some(dst_ip), true, &mut buf)?;
-            buf.truncate(n);
-            return Ok(buf);
-        }
+    fn fill_tls_entropy(&mut self) -> [u8; 64] {
         let mut entropy = [0u8; 64];
         if self.ensure_rng().is_ok()
             && let Some(rng) = self.rng.as_mut()
@@ -127,6 +118,30 @@ impl InitShellHost {
                 chunk.copy_from_slice(&seed.to_le_bytes());
             }
         }
+        entropy
+    }
+
+    pub(super) fn net_https_get_with_opts_impl(
+        &mut self,
+        dst_ip: [u8; 4],
+        port: u16,
+        host_hdr: &str,
+        path: &str,
+        insecure: bool,
+    ) -> Result<Vec<u8>, i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            let url = format!("https://{host_hdr}:{port}{path}");
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return svc.http_get_with_opts(
+                sys,
+                &url,
+                Some(dst_ip),
+                true,
+                insecure,
+                NET_SVC_HTTP_MAX_BYTES,
+            );
+        }
+        let entropy = self.fill_tls_entropy();
         let now_unix_secs = self.wall_clock_unix_secs().unwrap_or(0);
         self.ensure_net()?;
         let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;

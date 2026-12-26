@@ -150,12 +150,14 @@ impl UserContext {
 }
 
 /// Ensures x87/SSE/FXSR is enabled on the calling CPU (`CR0`: clear `EM[2]` & `TS[3]`,
-/// set `MP[1]`; `CR4`: set `OSFXSR[9]` & `OSXMMEXCPT[10]`).
+/// set `MP[1]`; `CR4`: set `OSFXSR[9]` & `OSXMMEXCPT[10]`, clear `TSD[2]` so Ring 3
+/// can execute `rdtsc` when vDSO direct counter mode is active).
 #[inline]
 pub fn ensure_fpu_enabled() {
     const CR0_MP: u64 = 1 << 1;
     const CR0_EM: u64 = 1 << 2;
     const CR0_TS: u64 = 1 << 3;
+    const CR4_TSD: u64 = 1 << 2;
     const CR4_OSFXSR: u64 = 1 << 9;
     const CR4_OSXMMEXCPT: u64 = 1 << 10;
 
@@ -169,7 +171,7 @@ pub fn ensure_fpu_enabled() {
 
         let cr4: u64;
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        let next_cr4 = cr4 | CR4_OSFXSR | CR4_OSXMMEXCPT;
+        let next_cr4 = (cr4 | CR4_OSFXSR | CR4_OSXMMEXCPT) & !CR4_TSD;
         if next_cr4 != cr4 {
             asm!("mov cr4, {}", in(reg) next_cr4, options(nomem, nostack, preserves_flags));
         }

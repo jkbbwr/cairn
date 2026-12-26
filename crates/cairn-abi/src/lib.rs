@@ -8,6 +8,7 @@ pub mod kmsg;
 pub mod opcodes;
 pub mod ring;
 pub mod telemetry;
+pub mod vdso;
 
 pub use bitmap::ActiveBitmap;
 pub use kmsg::{
@@ -19,6 +20,7 @@ pub use ring::{ConsumerControl, Cqe, ProducerControl, RingConsumer, RingFull, Ri
 pub use telemetry::{
     DomainTelemetry, FLIGHT_RECORDER_SLOTS, FlightRecord, FlightRecorderPage, flight_event,
 };
+pub use vdso::{CLOCK_VDSO_FLAG_DIRECT_COUNTER, CLOCK_VDSO_MAGIC, ClockVdsoPage};
 
 /// Fixed hardware page size used for asymmetric control pages, ActiveBitmap, and BufferSlabs.
 pub const PAGE_SIZE: usize = 4096;

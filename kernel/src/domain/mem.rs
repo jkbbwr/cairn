@@ -19,7 +19,10 @@ use crate::hw;
 use crate::mm::frame::{self, PhysAddr};
 
 use super::scheduler::wake_idle_scheduler_core_prefer;
-use super::{KernelRuntime, MemoryObject, VCoreState, validate_user_va_range};
+use super::{
+    IommuMapping, KernelRuntime, MAX_ANON_RANGES, MemMapping, MemoryObject, VCoreState,
+    validate_user_va_range,
+};
 
 impl KernelRuntime {
     pub(super) fn finish_dma_drain_unmap(&mut self, entry: DmaDrainEntry, force_flr: bool) {
@@ -47,12 +50,29 @@ impl KernelRuntime {
             }
         }
         let end_iova = entry.iova.saturating_add((page_count * PAGE_SIZE) as u64);
-        self.iommu_mappings.retain(|&(dom, iova, _, _)| {
-            !(dom == entry.iommu_domain_id && iova >= entry.iova && iova < end_iova)
+        let mut removed: Vec<IommuMapping> = Vec::new();
+        self.iommu_mappings.retain(|m| {
+            if m.iommu_dom_id == entry.iommu_domain_id && m.iova >= entry.iova && m.iova < end_iova
+            {
+                removed.push(*m);
+                false
+            } else {
+                true
+            }
         });
-        for phys in entry.phys_pages {
-            self.qsbr
-                .retire(RetiredItem::QuarantinedFrame { phys, pages: 1 });
+        for m in removed {
+            if m.mem_obj_id != 0 {
+                // Release DMA pin; retires frames only if the MemoryObject was revoked and
+                // this was its final active DMA pin.
+                let _ = self.unpin_memory_object_dma(m.mem_obj_id);
+            } else if frame::is_usable_ram(PhysAddr(m.phys)) {
+                // Only retire verified allocator-managed RAM frames (never MMIO); live
+                // domain-owned frames are preserved by `is_frame_still_owned`.
+                self.qsbr.retire(RetiredItem::QuarantinedFrame {
+                    phys: m.phys,
+                    pages: 1,
+                });
+            }
         }
         self.advance_qsbr_epoch();
         self.sync_remote_quiescent_states();
@@ -196,7 +216,9 @@ impl KernelRuntime {
                 }
                 allocated.push(pa);
             }
-            self.domains[domain_idx].owned_frames.extend(allocated);
+            self.domains[domain_idx]
+                .boot_module_frames
+                .extend(allocated);
         }
 
         Cqe {
@@ -248,6 +270,9 @@ impl KernelRuntime {
             id: mem_id,
             pages,
             owner_quota: qid,
+            mappings: Vec::new(),
+            dma_pin_count: 0,
+            revoked: false,
         });
 
         let rights = cap_rights::READ
@@ -328,6 +353,31 @@ impl KernelRuntime {
         let Some(mem_idx) = self.memory_objects.iter().position(|m| m.id == mem_id) else {
             return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
         };
+        if self.memory_objects[mem_idx].revoked {
+            return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
+        }
+
+        // Enforce per-domain W^X dual-aliasing invariant: a domain may not concurrently map
+        // the same MemoryObject with both WRITE and EXEC in its own address space (while
+        // permitting cross-domain supervisor RW mirrors such as `linux-emu`).
+        let want_write = (map_rights & cap_rights::WRITE) != 0;
+        let want_exec = (map_rights & cap_rights::EXEC) != 0;
+        if want_exec
+            && self.memory_objects[mem_idx]
+                .mappings
+                .iter()
+                .any(|m| m.domain_id == target_id && (m.rights & cap_rights::WRITE) != 0)
+        {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        if want_write
+            && self.memory_objects[mem_idx]
+                .mappings
+                .iter()
+                .any(|m| m.domain_id == target_id && (m.rights & cap_rights::EXEC) != 0)
+        {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
 
         let total_pages = self.memory_objects[mem_idx].pages.len();
         if page_offset >= total_pages {
@@ -393,6 +443,13 @@ impl KernelRuntime {
             return Cqe::simple(sqe.user_data, e, 0);
         }
 
+        self.memory_objects[mem_idx].mappings.push(MemMapping {
+            domain_id: target_id,
+            va: dst_va,
+            pages: count,
+            rights: map_rights,
+        });
+
         if tidx != domain_idx {
             crate::arch::tlb_shootdown_all();
         }
@@ -442,6 +499,49 @@ impl KernelRuntime {
                 .unmap_page(va + (p * PAGE_SIZE) as u64);
         }
         self.domains[tidx].free_auto_va(va, len);
+
+        // Remove/trim/split tracked active MemoryObject mappings overlapping `[va, va + len)`.
+        let unmap_end = va.saturating_add(len);
+        for mem in &mut self.memory_objects {
+            let mut i = 0usize;
+            while i < mem.mappings.len() {
+                let m = mem.mappings[i];
+                if m.domain_id != target_id {
+                    i += 1;
+                    continue;
+                }
+                let m_end = m.va.saturating_add((m.pages * PAGE_SIZE) as u64);
+                if m_end <= va || m.va >= unmap_end {
+                    i += 1;
+                    continue;
+                }
+                if va <= m.va && unmap_end >= m_end {
+                    mem.mappings.swap_remove(i);
+                } else if va <= m.va && unmap_end < m_end {
+                    mem.mappings[i].va = unmap_end;
+                    mem.mappings[i].pages = ((m_end - unmap_end) as usize) / PAGE_SIZE;
+                    i += 1;
+                } else if va > m.va && unmap_end >= m_end {
+                    mem.mappings[i].pages = ((va - m.va) as usize) / PAGE_SIZE;
+                    i += 1;
+                } else {
+                    mem.mappings[i].pages = ((va - m.va) as usize) / PAGE_SIZE;
+                    mem.mappings.push(MemMapping {
+                        domain_id: m.domain_id,
+                        va: unmap_end,
+                        pages: ((m_end - unmap_end) as usize) / PAGE_SIZE,
+                        rights: m.rights,
+                    });
+                    i += 1;
+                }
+            }
+        }
+        // Prune any observer telemetry/flight mapping records unmapped by this domain.
+        for dom in &mut self.domains {
+            dom.observer_maps
+                .retain(|&(obs_id, obs_va)| !(obs_id == target_id && obs_va >= va && obs_va < unmap_end));
+        }
+
         VSpace::flush_asid(asid);
         crate::arch::tlb_shootdown_all();
         Cqe::simple(sqe.user_data, errno::OK, 0)
@@ -475,9 +575,14 @@ impl KernelRuntime {
         let target_cap = CapId(sqe.cap_or_grant);
         let start_va = sqe.args[0];
         let len = sqe.args[1];
+        let req_rights = if target_cap == CapId::SELF_DOMAIN {
+            cap_rights::READ
+        } else {
+            cap_rights::GRANT
+        };
         let target_id = match self.domains[domain_idx]
             .cspace
-            .lookup(target_cap, cap_rights::READ)
+            .lookup(target_cap, req_rights)
         {
             Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
             Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
@@ -491,6 +596,9 @@ impl KernelRuntime {
         }
         if let Err(e) = validate_user_va_range(start_va, len) {
             return Cqe::simple(sqe.user_data, e, 0);
+        }
+        if self.domains[tidx].anon_ranges.len() >= MAX_ANON_RANGES {
+            return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
         }
         let end_va = start_va + len;
         self.domains[tidx].anon_ranges.push((start_va, end_va));
@@ -819,19 +927,54 @@ impl KernelRuntime {
         }
 
         let page_count = (len as usize) / PAGE_SIZE;
-        let mut translated: Vec<(u64, u64)> = Vec::with_capacity(page_count);
+        let mut translated: Vec<(u64, u64, u64)> = Vec::with_capacity(page_count);
+        let dom = &self.domains[domain_idx];
+        let slab_start = dom.slab_pa.0;
+        let slab_end = slab_start.saturating_add(dom.slab_meta.total_bytes() as u64);
         for p in 0..page_count {
             let off = (p * PAGE_SIZE) as u64;
-            let Some(pa) = self.domains[domain_idx].vspace.translate(user_va + off) else {
+            let Some(pa) = dom.vspace.translate(user_va + off) else {
                 return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
             };
-            translated.push((iova + off, pa.0 & !0xFFF));
+            let page_pa = PhysAddr(pa.0 & !0xFFF);
+
+            // Reject non-RAM physical addresses (PCI BAR MMIO, UART MMIO, kmsg, vDSO,
+            // telemetry, flight recorder, system rings, boot modules).
+            if !frame::is_usable_ram(page_pa) {
+                return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+            }
+            if page_pa == dom.sys_prod_pa
+                || page_pa == dom.sys_cons_pa
+                || page_pa == dom.bitmap_pa
+                || page_pa == dom.telemetry_pa
+                || page_pa == dom.flight_pa
+                || page_pa == dom.boot_pa
+                || (dom.syscall_trap_frame_pa != 0 && page_pa.0 == dom.syscall_trap_frame_pa)
+            {
+                return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+            }
+
+            let mem_obj_id = if let Some(mem) = self
+                .memory_objects
+                .iter()
+                .find(|m| !m.revoked && m.pages.contains(&page_pa))
+            {
+                mem.id
+            } else if dom.owned_frames.contains(&page_pa)
+                || (page_pa.0 >= slab_start && page_pa.0 < slab_end)
+            {
+                0
+            } else {
+                return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+            };
+
+            translated.push((iova + off, page_pa.0, mem_obj_id));
         }
 
         let map_res: Result<(), i64> = hw::iommu::with_backend(|be| {
-            for (idx, &(page_iova, page_pa)) in translated.iter().enumerate() {
+            for (idx, &(page_iova, page_pa, _)) in translated.iter().enumerate() {
                 if let Err(e) = be.map_page(iommu_dom_id, page_iova, page_pa, writable) {
-                    for &(prev_iova, _) in &translated[..idx] {
+                    for &(prev_iova, _, _) in &translated[..idx] {
                         let _ = be.unmap_page(iommu_dom_id, prev_iova);
                     }
                     be.sync_iotlb(iommu_dom_id);
@@ -847,9 +990,19 @@ impl KernelRuntime {
         }
 
         let owner_id = self.domains[domain_idx].id;
-        for (page_iova, page_pa) in translated {
-            self.iommu_mappings
-                .push((iommu_dom_id, page_iova, page_pa, owner_id));
+        for (page_iova, page_pa, mem_obj_id) in translated {
+            if mem_obj_id != 0 {
+                if let Some(mem) = self.memory_objects.iter_mut().find(|m| m.id == mem_obj_id) {
+                    mem.dma_pin_count = mem.dma_pin_count.saturating_add(1);
+                }
+            }
+            self.iommu_mappings.push(IommuMapping {
+                iommu_dom_id,
+                iova: page_iova,
+                phys: page_pa,
+                owner_domain_id: owner_id,
+                mem_obj_id,
+            });
         }
         self.domains[domain_idx]
             .telemetry()
@@ -905,9 +1058,28 @@ impl KernelRuntime {
         });
 
         let end_iova = iova + len;
-        self.iommu_mappings.retain(|&(dom, page_iova, _, _)| {
-            !(dom == iommu_dom_id && page_iova >= iova && page_iova < end_iova)
+        let mut unpinned_ids: Vec<u64> = Vec::new();
+        self.iommu_mappings.retain(|m| {
+            if m.iommu_dom_id == iommu_dom_id && m.iova >= iova && m.iova < end_iova {
+                if m.mem_obj_id != 0 {
+                    unpinned_ids.push(m.mem_obj_id);
+                }
+                false
+            } else {
+                true
+            }
         });
+        let mut retired_any = false;
+        for mem_id in unpinned_ids {
+            if self.unpin_memory_object_dma(mem_id) {
+                retired_any = true;
+            }
+        }
+        if retired_any {
+            self.advance_qsbr_epoch();
+            self.sync_remote_quiescent_states();
+            self.drain_qsbr_reclaimable();
+        }
 
         let ts = self.domain_timestamp_ns(domain_idx);
         emit_flight(

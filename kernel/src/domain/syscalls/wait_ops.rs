@@ -1,16 +1,18 @@
 //! IRQ claim/watch/ack, `OP_WAIT_ANY` readiness polling, and timer arming handlers.
 
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering};
 
-use cairn_abi::{CapId, Cqe, Sqe, TrustTier, cap_rights, errno};
+use cairn_abi::{CapId, Cqe, PAGE_SIZE, Sqe, TrustTier, cap_rights, errno, futex_op};
 use cairn_core::cspace::CapKind;
 use cairn_rt::ACTIVE_BITMAP_WORDS;
 
+use crate::domain::scheduler::wake_idle_scheduler_core_prefer;
 use crate::domain::state::{IPC_STATE, NEXT_WATCH_GEN, domain_meta};
 use crate::domain::{
-    DOMAIN_STATE_EXITED, DOMAIN_STATE_FAULTED, DOMAIN_STATE_PARKED, DOMAIN_STATE_RUNNING, IrqWatch,
-    KernelRuntime, MAX_PENDING_WAIT_ANY, PendingWaitAny, WaitSource,
+    DOMAIN_STATE_EXITED, DOMAIN_STATE_FAULTED, DOMAIN_STATE_PARKED, DOMAIN_STATE_RUNNING,
+    FutexWaiter, IrqWatch, KernelRuntime, MAX_FUTEX_WAITERS, MAX_PENDING_WAIT_ANY,
+    MAX_USER_VA_END, PendingWaitAny, VCoreState, WaitSource,
 };
 
 impl KernelRuntime {
@@ -357,5 +359,130 @@ impl KernelRuntime {
         };
         self.domains[domain_idx].timer_deadline_ns = Some((deadline, sqe.user_data));
         Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    pub(super) fn op_futex(
+        &mut self,
+        domain_idx: usize,
+        vcore_idx: usize,
+        sqe: Sqe,
+    ) -> Option<Cqe> {
+        let uaddr = sqe.args[0];
+        let op = sqe.args[1];
+        let val = sqe.args[2];
+        let timeout_ns = sqe.args[3];
+
+        // Validate 4-byte-aligned lower-half canonical user virtual address.
+        if uaddr < PAGE_SIZE as u64
+            || (uaddr & 3) != 0
+            || uaddr.checked_add(4).is_none_or(|e| e > MAX_USER_VA_END)
+        {
+            return Some(Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0));
+        }
+
+        match op {
+            futex_op::WAIT => {
+                let expected = val as u32;
+                let Some(pa) = self.domains[domain_idx].vspace.translate(uaddr) else {
+                    return Some(Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0));
+                };
+                if !crate::mm::frame::is_usable_ram(pa.align_down()) {
+                    return Some(Cqe::simple(sqe.user_data, errno::ERR_PERM, 0));
+                }
+                let atomic_ptr = crate::mm::frame::phys_to_virt(pa) as *const AtomicU32;
+                let current = unsafe { (*atomic_ptr).load(Ordering::Acquire) };
+                if current != expected {
+                    return Some(Cqe::simple(sqe.user_data, errno::ERR_AGAIN, 0));
+                }
+                if self.domains[domain_idx].futex_waiters.len() >= MAX_FUTEX_WAITERS {
+                    return Some(Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0));
+                }
+                let deadline_ns = if timeout_ns > 0 {
+                    crate::arch::monotonic_ns().saturating_add(timeout_ns)
+                } else {
+                    0
+                };
+                self.domains[domain_idx].futex_waiters.push(FutexWaiter {
+                    vcore_idx,
+                    uaddr,
+                    user_data: sqe.user_data,
+                    deadline_ns,
+                });
+                // Defer CQE completion until `futex_op::WAKE` or timeout; the calling VCore
+                // parks cleanly when `enter_flags::WAIT` is requested (either in the same
+                // `SUBMIT | WAIT` trap or after releasing userspace ring locks).
+                None
+            }
+            futex_op::WAKE => {
+                let max_wake = val.min(MAX_FUTEX_WAITERS as u64) as usize;
+                let mut woken = 0usize;
+                let mut woken_waiters: Vec<FutexWaiter> = Vec::new();
+                if max_wake > 0 {
+                    let mut i = 0usize;
+                    while i < self.domains[domain_idx].futex_waiters.len() && woken < max_wake {
+                        if self.domains[domain_idx].futex_waiters[i].uaddr == uaddr {
+                            let w = self.domains[domain_idx].futex_waiters.remove(i);
+                            woken_waiters.push(w);
+                            woken += 1;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                let me = crate::arch::current_cpu().cpu_id;
+                let mut woke_any_vcore = false;
+                for w in woken_waiters {
+                    // Push CQE directly onto `sys_consumer` (active inside `drain_system_sq`,
+                    // which flushes CQ right after draining).
+                    let _ = self.domains[domain_idx]
+                        .sys_consumer
+                        .push_cqe(Cqe::simple(w.user_data, errno::OK, 0));
+                    if w.vcore_idx < self.domains[domain_idx].vcores.len() {
+                        let vc = &mut self.domains[domain_idx].vcores[w.vcore_idx];
+                        if matches!(vc.state, VCoreState::Parked { .. }) {
+                            vc.state = VCoreState::Runnable;
+                            let pref = vc.last_cpu;
+                            woke_any_vcore = true;
+                            wake_idle_scheduler_core_prefer(me, pref);
+                        }
+                    }
+                }
+                if woke_any_vcore {
+                    self.sync_domain_meta(domain_idx);
+                } else if woken > 0 {
+                    let _ = self.wake_domain_parked_vcores(domain_idx);
+                }
+                Some(Cqe::simple(sqe.user_data, woken as i64, 0))
+            }
+            _ => Some(Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)),
+        }
+    }
+
+    pub(in crate::domain) fn poll_domain_futex_timeouts(
+        &mut self,
+        domain_idx: usize,
+        now_ns: u64,
+    ) -> bool {
+        if self.domains[domain_idx].is_dead() || self.domains[domain_idx].futex_waiters.is_empty() {
+            return false;
+        }
+        let mut expired: Vec<FutexWaiter> = Vec::new();
+        let mut i = 0usize;
+        while i < self.domains[domain_idx].futex_waiters.len() {
+            let w = self.domains[domain_idx].futex_waiters[i];
+            if w.deadline_ns > 0 && now_ns >= w.deadline_ns {
+                self.domains[domain_idx].futex_waiters.remove(i);
+                expired.push(w);
+            } else {
+                i += 1;
+            }
+        }
+        if expired.is_empty() {
+            return false;
+        }
+        for w in expired {
+            self.push_system_cqe_inner(domain_idx, Cqe::simple(w.user_data, errno::ERR_TIMEOUT, 0));
+        }
+        true
     }
 }

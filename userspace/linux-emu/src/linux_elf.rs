@@ -169,13 +169,6 @@ struct RelaEntry {
     r_addend: i64,
 }
 
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
-}
-
 /// Load a static Linux ELF64 binary into `mem` and build its System V initial stack.
 pub fn load_linux_elf(
     mem: &mut GuestMem,
@@ -467,14 +460,10 @@ fn build_linux_initial_stack(
 ) -> Result<u64, &'static str> {
     let mut sp = stack_top;
 
-    // 1. Place 16 bytes of entropy at top of stack for `AT_RANDOM`.
+    // 1. Place 16 bytes of hardware CSPRNG entropy (`OP_RANDOM`) at top of stack for `AT_RANDOM`.
     sp -= 16;
-    let seed = cairn::std::time::now_ns() ^ entry_va ^ stack_top;
-    let r0 = splitmix64(seed);
-    let r1 = splitmix64(r0);
     let mut random_bytes = [0u8; 16];
-    random_bytes[0..8].copy_from_slice(&r0.to_le_bytes());
-    random_bytes[8..16].copy_from_slice(&r1.to_le_bytes());
+    cairn::std::random::fill_bytes(&mut random_bytes);
     mem.write_guest(sp, &random_bytes)
         .map_err(|_| "failed to write AT_RANDOM bytes")?;
     let random_va = sp;

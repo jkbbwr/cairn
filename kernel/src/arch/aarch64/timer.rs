@@ -17,7 +17,27 @@ pub fn timer_freq_hz() -> u64 {
     freq
 }
 
+/// Enables EL0 read access to `CNTVCT_EL0` (`CNTKCTL_EL1.EL0VCTEN = 1`, bit 1)
+/// so vDSO-mapped userspace domains can read the monotonic counter directly.
+#[inline]
+pub fn enable_el0_vct() {
+    unsafe {
+        let mut kctl: u64;
+        asm!("mrs {0}, cntkctl_el1", out(reg) kctl, options(nomem, nostack));
+        if (kctl & (1 << 1)) == 0 {
+            kctl |= 1 << 1;
+            asm!(
+                "msr cntkctl_el1, {0}",
+                "isb",
+                in(reg) kctl,
+                options(nomem, nostack)
+            );
+        }
+    }
+}
+
 pub fn init(period_ms: u64) {
+    enable_el0_vct();
     let freq = timer_freq_hz();
     let ticks = (freq * period_ms / 1000).max(1);
     TICK_INTERVAL.store(ticks, Ordering::Release);
@@ -42,4 +62,5 @@ pub fn handle_irq() {
     let cpu = super::cpu::current_cpu();
     cpu.tick_count.fetch_add(1, Ordering::Relaxed);
     cpu.qsbr_epoch.fetch_add(1, Ordering::Release);
+    crate::vdso::update_fallback_mono(super::smp::monotonic_ns());
 }

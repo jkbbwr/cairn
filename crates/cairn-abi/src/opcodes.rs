@@ -93,6 +93,9 @@ pub mod opcode {
     pub const OP_ENDPOINT_CREATE: u16 = 0x0036;
     pub const OP_SQPOLL_ENABLE: u16 = 0x0037;
     pub const OP_WAIT_ANY: u16 = 0x0038;
+    pub const OP_RANDOM: u16 = 0x0039;
+    pub const OP_CLOCK_VDSO_MAP: u16 = 0x003A;
+    pub const OP_FUTEX: u16 = 0x003B;
 
     // Domain & VCore lifecycle
     pub const OP_DOMAIN_CREATE: u16 = 0x0040;
@@ -145,6 +148,16 @@ pub mod sqe_flags {
     pub const MULTISHOT: u16 = 1 << 1;
     /// Attach an `OP_RING_TAP` in explicit `RESYNC_COUNTERS` mode rather than strict 1:1 mode.
     pub const TAP_RESYNC_MODE: u16 = 1 << 2;
+    /// Request 8 inline CSPRNG bytes returned directly in `Cqe.aux64` for `OP_RANDOM`.
+    pub const RANDOM_INLINE: u16 = 1 << 0;
+}
+
+/// `OP_FUTEX` operations (`sqe.args[1]`).
+pub mod futex_op {
+    /// Sleep while `*(u32*)uaddr == expected_val` (up to `timeout_ns`, 0 = indefinite).
+    pub const WAIT: u64 = 0;
+    /// Wake up to `val` VCores parked on `uaddr` within the calling domain.
+    pub const WAKE: u64 = 1;
 }
 
 /// CQE flags (invariant at byte offset 16 of `Cqe`).

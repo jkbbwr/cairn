@@ -47,6 +47,7 @@ version = "0.1.0"
 dependencies = [
  "cairn-abi",
  "cairn-rt",
+ "cairn-std",
  "cairn-svc",
 ]
 
@@ -372,6 +373,7 @@ version = "0.1.0"
 dependencies = [
  "cairn-abi",
  "cairn-rt",
+ "cairn-std",
  "cairn-svc",
 ]
 

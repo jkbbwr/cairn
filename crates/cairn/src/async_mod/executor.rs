@@ -16,6 +16,10 @@ use crate::error::{Error, Result};
 /// Default `OP_WAIT_ANY` park horizon when waiting on capability events with no active timers.
 const DEFAULT_PARK_TIMEOUT_NS: u64 = 5_000_000; // 5 ms
 
+/// Shorter rotation slice when >3 distinct capabilities are waiting simultaneously so every
+/// waiting capability is polled promptly across consecutive `OP_WAIT_ANY` ticks.
+const CAP_ROTATE_TIMEOUT_NS: u64 = 1_000_000; // 1 ms
+
 /// Unique identifier for a task scheduled on the Cairn Layer-0 async executor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TaskId(usize);
@@ -56,6 +60,8 @@ pub(super) struct Executor {
     pub(super) timers: BTreeMap<u64, TimerEntry>,
     pub(super) cap_waits: BTreeMap<u64, CapWaitEntry>,
     completed_cap_waits: BTreeMap<u64, Result<()>>,
+    /// Rotating cursor across unique waiting capabilities so >3 concurrent `wait_cap` tasks never starve.
+    cap_wait_cursor: usize,
     /// Virtual monotonic clock used only when running outside a live Cairn domain (e.g. host tests).
     sim_now_ns: u64,
 }
@@ -72,6 +78,7 @@ impl Executor {
             timers: BTreeMap::new(),
             cap_waits: BTreeMap::new(),
             completed_cap_waits: BTreeMap::new(),
+            cap_wait_cursor: 0,
             sim_now_ns: 0,
         }
     }
@@ -83,6 +90,7 @@ impl Executor {
         self.timers.clear();
         self.cap_waits.clear();
         self.completed_cap_waits.clear();
+        self.cap_wait_cursor = 0;
         self.sim_now_ns = 0;
     }
 
@@ -145,22 +153,35 @@ impl Executor {
         wakers
     }
 
-    fn collect_wait_caps(&self) -> ([CapId; 3], usize) {
-        let mut caps = [CapId::INVALID; 3];
-        let mut count = 0usize;
+    pub(super) fn collect_wait_caps(&mut self) -> ([CapId; 3], usize, bool) {
+        let mut unique: Vec<CapId> = Vec::new();
         for entry in self.cap_waits.values() {
             if entry.cap == CapId::INVALID {
                 continue;
             }
-            if !caps[..count].contains(&entry.cap) {
-                caps[count] = entry.cap;
-                count += 1;
-                if count == 3 {
-                    break;
-                }
+            if !unique.contains(&entry.cap) {
+                unique.push(entry.cap);
             }
         }
-        (caps, count)
+        if unique.is_empty() {
+            self.cap_wait_cursor = 0;
+            return ([CapId::INVALID; 3], 0, false);
+        }
+
+        let mut caps = [CapId::INVALID; 3];
+        let total = unique.len();
+        let start = self.cap_wait_cursor % total;
+        let count = total.min(3);
+        for (i, slot) in caps.iter_mut().take(count).enumerate() {
+            *slot = unique[(start + i) % total];
+        }
+        let has_more = total > 3;
+        if has_more {
+            self.cap_wait_cursor = (start + count) % total;
+        } else {
+            self.cap_wait_cursor = 0;
+        }
+        (caps, count, has_more)
     }
 
     fn complete_cap_waits_for(&mut self, cap: CapId, res: Result<()>) -> Vec<Waker> {
@@ -236,10 +257,13 @@ fn has_live_runtime() -> bool {
     crate::rt::with_runtime(|_| ()).is_some()
 }
 
-/// Returns current monotonic time in nanoseconds (live Ring-0 clock inside a Cairn domain,
-/// or deterministic virtual time during host unit tests).
+/// Returns current monotonic time in nanoseconds (live Ring-0 vDSO/syscall clock inside a Cairn
+/// domain, or deterministic virtual time during host unit tests).
 #[inline]
 fn current_time_ns() -> u64 {
+    if let Some(now) = crate::rt::read_vdso_mono_ns() {
+        return now;
+    }
     if let Some(now) = crate::rt::with_runtime(|rt| rt.monotonic_ns()) {
         now
     } else {
@@ -309,9 +333,9 @@ fn park_until_event() {
         return;
     }
 
-    let (next_deadline, wait_caps, user_cap_count) = with_executor(|exec| {
-        let (caps, count) = exec.collect_wait_caps();
-        (exec.earliest_deadline(), caps, count)
+    let (next_deadline, wait_caps, user_cap_count, has_more_caps) = with_executor(|exec| {
+        let (caps, count, has_more) = exec.collect_wait_caps();
+        (exec.earliest_deadline(), caps, count, has_more)
     });
 
     if has_live_runtime() {
@@ -322,10 +346,13 @@ fn park_until_event() {
             cap_count += 1;
         }
 
-        let timeout_ns = match next_deadline {
+        let mut timeout_ns = match next_deadline {
             Some(deadline) => deadline.saturating_sub(now).max(1),
             None => DEFAULT_PARK_TIMEOUT_NS,
         };
+        if has_more_caps {
+            timeout_ns = timeout_ns.min(CAP_ROTATE_TIMEOUT_NS);
+        }
 
         let wait_res = crate::rt::with_runtime(|rt| {
             // Drain any stale completions so `OP_WAIT_ANY` parks cleanly at 0% CPU.

@@ -12,10 +12,14 @@ use core::panic::PanicInfo;
 
 use cairn_abi::platform_mmio;
 use cairn_rt::{CapId, Cqe, Sqe, SystemRing, UserBootstrap, errno, opcode, sqe_flags};
+use cairn_std::DemandZeroHeap;
 use cairn_svc::{
     DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, RpcServer, SVC_OP_DESCRIBE, ServerAction,
     TTY_SVC_SHUTDOWN_MARKER, TextWriter, tty_op,
 };
+
+#[global_allocator]
+static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 
 const CONSOLE_FLAG_INLINE: u16 = 1;
 const CONSOLE_INLINE_WRITE_MAX: usize = 24;

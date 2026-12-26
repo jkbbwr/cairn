@@ -225,29 +225,43 @@ impl KernelRuntime {
                 }
             }
         }
-        if !revoked_memories.is_empty() {
-            crate::arch::tlb_shootdown_all();
-        }
+        let mut unmapped_any = false;
+        let mut retire_frames: Vec<(u64, u32)> = Vec::new();
         for mem_id in revoked_memories {
             if let Some(pos) = self.memory_objects.iter().position(|m| m.id == mem_id) {
-                let mem = self.memory_objects.swap_remove(pos);
-                let refund_bytes = (mem.pages.len() * PAGE_SIZE) as u64;
-                for pa in mem.pages {
-                    self.qsbr
-                        .retire(RetiredItem::QuarantinedFrame { phys: pa.0, pages: 1 });
+                let mappings = core::mem::take(&mut self.memory_objects[pos].mappings);
+                if self.unmap_memory_object_mappings(&mappings) {
+                    unmapped_any = true;
                 }
-                self.quotas.refund(mem.owner_quota, refund_bytes);
+                if self.memory_objects[pos].dma_pin_count > 0 {
+                    // Defer physical frame retirement until all active DMA pins drop to 0.
+                    self.memory_objects[pos].revoked = true;
+                } else {
+                    let mem = self.memory_objects.swap_remove(pos);
+                    let refund_bytes = (mem.pages.len() * PAGE_SIZE) as u64;
+                    for pa in mem.pages {
+                        retire_frames.push((pa.0, 1));
+                    }
+                    self.quotas.refund(mem.owner_quota, refund_bytes);
+                }
             }
         }
         for slab_id in revoked_slabs {
             if let Some(slab) = IPC_STATE.lock().remove_slab_by_id(slab_id) {
+                if self.unmap_slab_mappings(&slab.mappings) {
+                    unmapped_any = true;
+                }
                 let refund_bytes = (slab.pages * PAGE_SIZE) as u64;
-                self.qsbr.retire(RetiredItem::QuarantinedFrame {
-                    phys: slab.slab_pa.0,
-                    pages: slab.pages as u32,
-                });
+                retire_frames.push((slab.slab_pa.0, slab.pages as u32));
                 self.quotas.refund(slab.owner_quota, refund_bytes);
             }
+        }
+        if unmapped_any || !retire_frames.is_empty() {
+            crate::arch::tlb_shootdown_all();
+        }
+        for (phys, pages) in retire_frames {
+            self.qsbr
+                .retire(RetiredItem::QuarantinedFrame { phys, pages });
         }
         for ep_id in revoked_endpoints {
             let _ = self.escrow.purge_endpoint(ep_id);
@@ -292,8 +306,8 @@ impl KernelRuntime {
                 let mut matching: Vec<(u64, u64, u32)> = self
                     .iommu_mappings
                     .iter()
-                    .filter(|&&(d, _, _, _)| d == iommu_dom)
-                    .map(|&(_, iova, phys, owner)| (iova, phys, owner))
+                    .filter(|m| m.iommu_dom_id == iommu_dom)
+                    .map(|m| (m.iova, m.phys, m.owner_domain_id))
                     .collect();
                 matching.sort_by_key(|&(iova, _, owner)| (owner, iova));
 

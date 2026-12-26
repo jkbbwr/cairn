@@ -12,13 +12,13 @@ use super::record::{TrafficKeys, wrap_handshake_msg, wrap_plaintext_record};
 use super::{
     CONTENT_ALERT, CONTENT_APPLICATION_DATA, CONTENT_CHANGE_CIPHER_SPEC, CONTENT_HANDSHAKE,
     EXT_KEY_SHARE, EXT_SERVER_NAME, EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_GROUPS,
-    EXT_SUPPORTED_VERSIONS, HS_CERTIFICATE, HS_CERTIFICATE_VERIFY, HS_CLIENT_HELLO,
-    HS_ENCRYPTED_EXTENSIONS, HS_FINISHED, HS_KEY_UPDATE, HS_NEW_SESSION_TICKET, HS_SERVER_HELLO,
-    MAX_CIPHERTEXT_RECORD, NAMED_GROUP_X25519, SIG_SCHEME_ECDSA_SECP256R1_SHA256,
+    EXT_SUPPORTED_VERSIONS, HELLO_RETRY_REQUEST_RANDOM, HS_CERTIFICATE, HS_CERTIFICATE_VERIFY,
+    HS_CLIENT_HELLO, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED, HS_KEY_UPDATE, HS_NEW_SESSION_TICKET,
+    HS_SERVER_HELLO, MAX_CIPHERTEXT_RECORD, NAMED_GROUP_X25519, SIG_SCHEME_ECDSA_SECP256R1_SHA256,
     SIG_SCHEME_ECDSA_SECP384R1_SHA384, SIG_SCHEME_ED25519, TLS_AES_128_GCM_SHA256,
     TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, TLS_VERSION_1_0, TLS_VERSION_1_2,
-    TLS_VERSION_1_3, Tls13Client, TlsState, ct_eq, ecdsa_p256_verify, ecdsa_p384_verify,
-    ed25519_verify, sha384, x25519, x25519_public_key,
+    TLS_VERSION_1_3, Tls13Client, TlsError, TlsState, ct_eq, ecdsa_p256_verify, ecdsa_p384_verify,
+    ed25519_verify, sha384, x25519, x25519_public_key, zeroize_bytes,
 };
 
 /// Builds the 130-byte RFC 8446 §4.4.3 server `CertificateVerify` signing payload
@@ -151,24 +151,30 @@ impl Tls13Client {
         wrap_plaintext_record(CONTENT_HANDSHAKE, TLS_VERSION_1_0, &hs_msg)
     }
 
-    fn process_server_hello(&mut self, hs_msg: &[u8]) -> Result<(), i64> {
+    fn process_server_hello(&mut self, hs_msg: &[u8]) -> Result<(), TlsError> {
         if hs_msg.len() < 4 || hs_msg[0] != HS_SERVER_HELLO {
-            return Err(errno::ERR_INVAL);
+            return Err(TlsError::UnexpectedMessage);
         }
         let body = &hs_msg[4..];
         if body.len() < 2 + 32 + 1 {
-            return Err(errno::ERR_INVAL);
+            return Err(TlsError::InvalidRecord);
         }
         let legacy_ver = u16::from_be_bytes([body[0], body[1]]);
         if legacy_ver != TLS_VERSION_1_2 {
-            return Err(errno::ERR_INVAL);
+            return Err(TlsError::InvalidRecord);
+        }
+
+        // Detect RFC 8446 §4.1.3 HelloRetryRequest sentinel random immediately
+        // instead of failing cryptographically later.
+        if body[2..34] == HELLO_RETRY_REQUEST_RANDOM {
+            return Err(TlsError::HelloRetryUnsupported);
         }
 
         let mut pos = 2 + 32;
         let sid_len = body[pos] as usize;
         pos += 1;
         if pos + sid_len + 2 + 1 + 2 > body.len() {
-            return Err(errno::ERR_INVAL);
+            return Err(TlsError::InvalidRecord);
         }
         pos += sid_len;
 
@@ -177,20 +183,20 @@ impl Tls13Client {
             && cipher != TLS_AES_128_GCM_SHA256
             && cipher != TLS_AES_256_GCM_SHA384
         {
-            return Err(errno::ERR_INVAL);
+            return Err(TlsError::UnexpectedMessage);
         }
         pos += 2;
 
         let comp = body[pos];
         if comp != 0 {
-            return Err(errno::ERR_INVAL);
+            return Err(TlsError::InvalidRecord);
         }
         pos += 1;
 
         let exts_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
         pos += 2;
         if pos + exts_len > body.len() {
-            return Err(errno::ERR_INVAL);
+            return Err(TlsError::InvalidRecord);
         }
 
         let exts_end = pos + exts_len;
@@ -202,7 +208,7 @@ impl Tls13Client {
             let ext_len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
             pos += 4;
             if pos + ext_len > exts_end {
-                return Err(errno::ERR_INVAL);
+                return Err(TlsError::InvalidRecord);
             }
             let ext_data = &body[pos..pos + ext_len];
             pos += ext_len;
@@ -224,14 +230,15 @@ impl Tls13Client {
         }
 
         if !got_tls13 {
-            return Err(errno::ERR_INVAL);
+            return Err(TlsError::UnexpectedMessage);
         }
-        let server_pk = server_pub.ok_or(errno::ERR_INVAL)?;
+        let server_pk = server_pub.ok_or(TlsError::UnexpectedMessage)?;
 
         // Compute X25519 shared secret and reject the all-zero low-order point (RFC 8446 §7.4.2).
-        let shared_secret = x25519(self.ephemeral_secret, server_pk);
+        let mut shared_secret = x25519(self.ephemeral_secret, server_pk);
         if shared_secret.iter().all(|&b| b == 0) {
-            return Err(errno::ERR_INVAL);
+            zeroize_bytes(&mut shared_secret);
+            return Err(TlsError::DecryptFailed);
         }
 
         // Update transcript with ServerHello, lock to negotiated hash (SHA-256 or SHA-384),
@@ -247,16 +254,18 @@ impl Tls13Client {
         let derived_early = early_secret.derive_secret(b"derived", &empty_hash);
         let handshake_secret =
             TlsSecret::extract(use_sha384, derived_early.as_slice(), &shared_secret);
+        zeroize_bytes(&mut shared_secret);
+        zeroize_bytes(&mut self.ephemeral_secret);
 
         let c_hs = handshake_secret.derive_secret(b"c hs traffic", &ch_sh_hash);
         let s_hs = handshake_secret.derive_secret(b"s hs traffic", &ch_sh_hash);
 
         self.cipher_suite = Some(cipher);
+        self.tx_keys = Some(TrafficKeys::from_traffic_secret(cipher, &c_hs));
+        self.rx_keys = Some(TrafficKeys::from_traffic_secret(cipher, &s_hs));
         self.handshake_secret = handshake_secret;
         self.client_hs_traffic = c_hs;
         self.server_hs_traffic = s_hs;
-        self.tx_keys = Some(TrafficKeys::from_traffic_secret(cipher, &c_hs));
-        self.rx_keys = Some(TrafficKeys::from_traffic_secret(cipher, &s_hs));
         self.state = TlsState::AwaitingServerFinished;
         Ok(())
     }
@@ -358,16 +367,16 @@ impl Tls13Client {
         }
     }
 
-    fn finish_handshake(&mut self, server_finished_msg: &[u8]) -> Result<Vec<u8>, i64> {
+    fn finish_handshake(&mut self, server_finished_msg: &[u8]) -> Result<Vec<u8>, TlsError> {
         let use_sha384 = self.handshake_secret.is_sha384();
         let hash_len = self.handshake_secret.len();
         if server_finished_msg.len() != 4 + hash_len {
-            return Err(errno::ERR_INVAL);
+            return Err(TlsError::InvalidRecord);
         }
         if self.verify_cfg.is_some()
             && (self.verified_leaf_spki.is_none() || !self.saw_certificate_verify)
         {
-            return Err(errno::ERR_PERM);
+            return Err(TlsError::CertificateVerifyFailed);
         }
         let received_verify = &server_finished_msg[4..4 + hash_len];
 
@@ -384,7 +393,7 @@ impl Tls13Client {
         };
         let expected_verify = server_fin_key.hmac(before_sf_hash.as_slice());
         if !ct_eq(expected_verify.as_slice(), received_verify) {
-            return Err(errno::ERR_INVAL);
+            return Err(TlsError::DecryptFailed);
         }
 
         // Append Server Finished to transcript.
@@ -414,19 +423,99 @@ impl Tls13Client {
         let client_verify = client_fin_key.hmac(sf_hash.as_slice());
         let client_fin_msg = wrap_handshake_msg(HS_FINISHED, client_verify.as_slice());
 
-        let tx_hs = self.tx_keys.as_mut().ok_or(errno::ERR_INVAL)?;
-        let client_fin_record = tx_hs.encrypt_record(CONTENT_HANDSHAKE, &client_fin_msg)?;
+        let tx_hs = self.tx_keys.as_mut().ok_or(TlsError::InvalidRecord)?;
+        let client_fin_record = tx_hs
+            .encrypt_record(CONTENT_HANDSHAKE, &client_fin_msg)
+            .map_err(|_| TlsError::DecryptFailed)?;
 
-        let cipher = self.cipher_suite.ok_or(errno::ERR_INVAL)?;
-        // Switch both directions to application traffic keys.
+        let cipher = self.cipher_suite.ok_or(TlsError::InvalidRecord)?;
+        // Switch both directions to application traffic keys and retain application traffic
+        // secrets for RFC 8446 §4.6.3 KeyUpdate rotation.
         self.tx_keys = Some(TrafficKeys::from_traffic_secret(cipher, &c_ap));
         self.rx_keys = Some(TrafficKeys::from_traffic_secret(cipher, &s_ap));
+        self.master_secret = master_secret;
+        self.client_app_traffic = c_ap;
+        self.server_app_traffic = s_ap;
+        // Scrub handshake-phase secrets immediately once application traffic keys are active.
+        self.handshake_secret.zeroize();
+        self.client_hs_traffic.zeroize();
+        self.server_hs_traffic.zeroize();
         self.state = TlsState::Established;
 
         Ok(client_fin_record)
     }
 
-    fn drain_handshake_messages(&mut self) -> Result<Option<Vec<u8>>, i64> {
+    /// Processes a post-handshake TLS 1.3 `KeyUpdate` (`0x18`) message (RFC 8446 §4.6.3).
+    ///
+    /// Advances `server_app_traffic` via `HKDF-Expand-Label(secret, "traffic upd", "", hash_len)`
+    /// and re-derives server `rx_keys` (with `seq = 0`). When `request_update == 1`, queues an
+    /// encrypted `KeyUpdate(update_not_requested)` record under the current client keys and
+    /// rotates `client_app_traffic` and `tx_keys` (with `seq = 0`).
+    pub(super) fn handle_key_update(&mut self, body: &[u8]) -> Result<(), TlsError> {
+        if body.len() != 1 {
+            return Err(TlsError::UnexpectedMessage);
+        }
+        let request_update = body[0];
+        if request_update > 1 {
+            return Err(TlsError::UnexpectedMessage);
+        }
+        let cipher = self.cipher_suite.ok_or(TlsError::InvalidRecord)?;
+
+        // Rotate server -> client receive traffic secret & keys (resets seq = 0).
+        let next_server = self.server_app_traffic.next_traffic_secret();
+        self.rx_keys = Some(TrafficKeys::from_traffic_secret(cipher, &next_server));
+        self.server_app_traffic = next_server;
+
+        // If update_requested (1), emit KeyUpdate(update_not_requested = 0) encrypted under
+        // the current client keys, then rotate client -> server transmit traffic secret & keys.
+        if request_update == 1 {
+            let ku_msg = wrap_handshake_msg(HS_KEY_UPDATE, &[0u8]);
+            let tx = self.tx_keys.as_mut().ok_or(TlsError::InvalidRecord)?;
+            let ku_rec = tx
+                .encrypt_record(CONTENT_HANDSHAKE, &ku_msg)
+                .map_err(|e| {
+                    if e == errno::ERR_OVERFLOW {
+                        TlsError::SequenceOverflow
+                    } else {
+                        TlsError::InvalidRecord
+                    }
+                })?;
+            self.pending_tx.extend_from_slice(&ku_rec);
+
+            let next_client = self.client_app_traffic.next_traffic_secret();
+            self.tx_keys = Some(TrafficKeys::from_traffic_secret(cipher, &next_client));
+            self.client_app_traffic = next_client;
+        }
+        Ok(())
+    }
+
+    /// Drains complete post-handshake messages (`NewSessionTicket`, `KeyUpdate`) buffered in
+    /// `self.rx_hs_buf` after the handshake has reached [`TlsState::Established`].
+    pub(super) fn drain_post_handshake_messages(&mut self) -> Result<(), TlsError> {
+        while self.rx_hs_buf.len() >= 4 {
+            let msg_type = self.rx_hs_buf[0];
+            let msg_len = ((self.rx_hs_buf[1] as usize) << 16)
+                | ((self.rx_hs_buf[2] as usize) << 8)
+                | (self.rx_hs_buf[3] as usize);
+            let total = 4 + msg_len;
+            if self.rx_hs_buf.len() < total {
+                break;
+            }
+            let msg: Vec<u8> = self.rx_hs_buf.drain(..total).collect();
+            match msg_type {
+                HS_NEW_SESSION_TICKET => {
+                    // Ignore post-handshake session tickets cleanly.
+                }
+                HS_KEY_UPDATE => {
+                    self.handle_key_update(&msg[4..])?;
+                }
+                _ => return Err(TlsError::UnexpectedMessage),
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_handshake_messages(&mut self) -> Result<Option<Vec<u8>>, TlsError> {
         while self.rx_hs_buf.len() >= 4 {
             let msg_type = self.rx_hs_buf[0];
             let msg_len = ((self.rx_hs_buf[1] as usize) << 16)
@@ -441,7 +530,7 @@ impl Tls13Client {
             match self.state {
                 TlsState::AwaitingServerHello => {
                     if msg_type != HS_SERVER_HELLO {
-                        return Err(errno::ERR_INVAL);
+                        return Err(TlsError::UnexpectedMessage);
                     }
                     self.process_server_hello(&msg)?;
                 }
@@ -451,7 +540,8 @@ impl Tls13Client {
                         self.transcript.update(&msg);
                     }
                     HS_CERTIFICATE => {
-                        let certs = Self::parse_certificates(&msg[4..])?;
+                        let certs = Self::parse_certificates(&msg[4..])
+                            .map_err(|_| TlsError::InvalidRecord)?;
                         self.server_cert_count = certs.len();
                         if let Some(cfg) = &self.verify_cfg {
                             let root_slices: Vec<&[u8]> =
@@ -461,54 +551,52 @@ impl Tls13Client {
                                 &root_slices,
                                 &self.hostname,
                                 cfg.now_unix_secs,
-                            )?;
+                            )
+                            .map_err(|_| TlsError::CertificateVerifyFailed)?;
                             self.verified_leaf_spki = Some(leaf.spki);
                         }
                         self.transcript.update(&msg);
                     }
                     HS_CERTIFICATE_VERIFY => {
-                        self.verify_certificate_verify(&msg[4..])?;
+                        self.verify_certificate_verify(&msg[4..])
+                            .map_err(|_| TlsError::CertificateVerifyFailed)?;
                         self.saw_certificate_verify = true;
                         self.transcript.update(&msg);
                     }
                     HS_FINISHED => {
                         if !self.saw_encrypted_extensions {
-                            return Err(errno::ERR_INVAL);
+                            return Err(TlsError::UnexpectedMessage);
                         }
                         let client_fin = self.finish_handshake(&msg)?;
                         return Ok(Some(client_fin));
                     }
                     _ => {
-                        return Err(errno::ERR_INVAL);
+                        return Err(TlsError::UnexpectedMessage);
                     }
                 },
-                TlsState::Established => {
-                    // Ignore post-handshake NewSessionTicket / KeyUpdate messages.
-                    if msg_type != HS_NEW_SESSION_TICKET && msg_type != HS_KEY_UPDATE {
-                        return Err(errno::ERR_INVAL);
+                TlsState::Established => match msg_type {
+                    HS_NEW_SESSION_TICKET => {}
+                    HS_KEY_UPDATE => {
+                        self.handle_key_update(&msg[4..])?;
                     }
-                }
-                _ => return Err(errno::ERR_INVAL),
+                    _ => return Err(TlsError::UnexpectedMessage),
+                },
+                _ => return Err(TlsError::UnexpectedMessage),
             }
         }
         Ok(None)
     }
 
-    /// Feeds raw TCP bytes received during the TLS 1.3 handshake.
-    ///
-    /// Returns:
-    /// - `Ok(Some(client_finished_record))` once server `Finished` is verified and the
-    ///   client enters [`TlsState::Established`],
-    /// - `Ok(None)` when more server bytes are needed,
-    /// - `Err(_)` on protocol, MAC, or alert error.
-    pub fn process_server_bytes(&mut self, data: &[u8]) -> Result<Option<Vec<u8>>, i64> {
+    /// Feeds raw TCP bytes received during the TLS 1.3 handshake, returning a structured
+    /// [`TlsError`] (including [`TlsError::HelloRetryUnsupported`]) on failure.
+    pub fn process_server_bytes_typed(&mut self, data: &[u8]) -> Result<Option<Vec<u8>>, TlsError> {
         self.rx_wire_buf.extend_from_slice(data);
 
         while self.rx_wire_buf.len() >= 5 {
             let rec_type = self.rx_wire_buf[0];
             let rec_len = u16::from_be_bytes([self.rx_wire_buf[3], self.rx_wire_buf[4]]) as usize;
             if rec_len > MAX_CIPHERTEXT_RECORD {
-                return Err(errno::ERR_INVAL);
+                return Err(TlsError::InvalidRecord);
             }
             if self.rx_wire_buf.len() < 5 + rec_len {
                 break;
@@ -520,11 +608,11 @@ impl Tls13Client {
                     // Middlebox compatibility dummy CCS (RFC 8446 §5); ignore cleanly.
                 }
                 CONTENT_ALERT => {
-                    return Err(errno::ERR_INVAL);
+                    return Err(TlsError::AlertReceived);
                 }
                 CONTENT_HANDSHAKE => {
                     if self.state != TlsState::AwaitingServerHello {
-                        return Err(errno::ERR_INVAL);
+                        return Err(TlsError::UnexpectedMessage);
                     }
                     self.rx_hs_buf.extend_from_slice(&record[5..]);
                     if let Some(fin) = self.drain_handshake_messages()? {
@@ -532,8 +620,9 @@ impl Tls13Client {
                     }
                 }
                 CONTENT_APPLICATION_DATA => {
-                    let rx = self.rx_keys.as_mut().ok_or(errno::ERR_INVAL)?;
-                    let (inner_type, plaintext) = rx.decrypt_record(&record)?;
+                    let rx = self.rx_keys.as_mut().ok_or(TlsError::InvalidRecord)?;
+                    let (inner_type, plaintext) =
+                        rx.decrypt_record(&record).map_err(|_| TlsError::DecryptFailed)?;
                     match inner_type {
                         CONTENT_HANDSHAKE => {
                             self.rx_hs_buf.extend_from_slice(&plaintext);
@@ -542,16 +631,34 @@ impl Tls13Client {
                             }
                         }
                         CONTENT_ALERT => {
-                            return Err(errno::ERR_INVAL);
+                            return Err(TlsError::AlertReceived);
                         }
-                        _ => return Err(errno::ERR_INVAL),
+                        _ => return Err(TlsError::UnexpectedMessage),
                     }
                 }
-                _ => return Err(errno::ERR_INVAL),
+                _ => return Err(TlsError::InvalidRecord),
             }
         }
 
         Ok(None)
+    }
+
+    /// Feeds raw TCP bytes received during the TLS 1.3 handshake.
+    ///
+    /// Returns:
+    /// - `Ok(Some(client_finished_record))` once server `Finished` is verified and the
+    ///   client enters [`TlsState::Established`],
+    /// - `Ok(None)` when more server bytes are needed,
+    /// - `Err(_)` on protocol, MAC, or alert error (detailed reason available via
+    ///   [`Self::last_error`]).
+    pub fn process_server_bytes(&mut self, data: &[u8]) -> Result<Option<Vec<u8>>, i64> {
+        match self.process_server_bytes_typed(data) {
+            Ok(out) => Ok(out),
+            Err(err) => {
+                self.last_error = Some(err);
+                Err(err.to_errno())
+            }
+        }
     }
 
     /// Drives the complete TLS 1.3 handshake over caller-provided transport closures.

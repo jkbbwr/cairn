@@ -6,6 +6,8 @@
 //! direct SPSC `RingProducer`/`RingConsumer` pair, shared `BufferSlab`, and Dekker
 //! `Doorbell`/`ActiveBitmap` wakeup channel.
 
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
 use core::mem::size_of;
 
 use cairn_abi::{CapId, RingProducer, Sqe, errno};
@@ -31,6 +33,11 @@ pub const UDP_RECV_HEADER_SIZE: usize = 8;
 
 /// Optional [`net_op::HTTP_GET`] flag (`args[1]`) forcing TLS 1.3 even without an `https://` prefix.
 pub const HTTP_FLAG_TLS: u64 = 1 << 0;
+
+/// Optional [`net_op::HTTP_GET`] flag (`args[1]`) opting out of strict TLS 1.3 X.509 certificate
+/// verification (`https_get_insecure`). When clear (the default), `net-svc` enforces strict
+/// WebPKI certificate verification (`https_get_default_strict`).
+pub const HTTP_FLAG_INSECURE: u64 = 1 << 1;
 
 /// High-bit tag applied to `OP_DOORBELL_RING` `user_data` values submitted on the
 /// client's `SystemRing` so they remain distinct from caller-issued opcodes.
@@ -60,11 +67,13 @@ pub mod net_op {
     /// Perform an HTTP/1.0 or HTTPS (TLS 1.3) GET request for the UTF-8 URL stored in shared
     /// `BufferSlab` (`len = url.len()`).
     /// - `args[0]`: optional pre-resolved IPv4 (BE `u32`, `0` = resolve via DNS)
-    /// - `args[1]`: flags (`HTTP_FLAG_TLS` bit 0)
+    /// - `args[1]`: flags (`HTTP_FLAG_TLS` bit 0, `HTTP_FLAG_INSECURE` bit 1)
     /// - `args[2]`: caller receive buffer capacity (`<= slab.slot_size()`)
     ///
-    /// Server writes response bytes into the same slab slot at offset 0 and replies
+    /// Server caches the full response body under transfer ID `sqe.user_data`, writes the first
+    /// `min(total_bytes, args[2])` bytes into the same slab slot at offset 0, and replies
     /// `Cqe::slab(ud, written_bytes as i64, 0, slab_slot, slab_gen, slot_idx, total_bytes as u32)`.
+    /// Callers can stream remaining bytes beyond the first slab chunk via [`Self::HTTP_READ_CHUNK`].
     pub const HTTP_GET: u16 = 4;
 
     /// Begin passively listening for incoming TCP connections on local port `args[0] as u16`.
@@ -121,6 +130,15 @@ pub mod net_op {
     /// Quiesce the VirtIO-Net device, unmap its hardware IOMMU DMA region, reply `OK`,
     /// emit [`NET_SVC_SHUTDOWN_MARKER`](super::NET_SVC_SHUTDOWN_MARKER), and park cleanly.
     pub const SHUTDOWN: u16 = 13;
+
+    /// Read a subsequent chunk of the most recent cached [`Self::HTTP_GET`] response body into
+    /// shared `BufferSlab` (`len <= slab.slot_size()`):
+    /// - `args[0]`: transfer ID (the original `HTTP_GET` `sqe.user_data`, or `0` for latest)
+    /// - `args[1]`: byte offset into the cached response body
+    ///
+    /// Server writes up to `sqe.len` bytes at `(slot_idx, slab_offset)` and replies
+    /// `Cqe::slab(ud, written_bytes as i64, 0, slab_slot, slab_gen, slot_idx, total_bytes as u32)`.
+    pub const HTTP_READ_CHUNK: u16 = 14;
 }
 
 /// Fixed 32-byte NIC configuration and status record returned by [`net_op::INFO`].
@@ -356,22 +374,26 @@ impl NetServiceClient {
         Ok((cqe.result as u32).to_be_bytes())
     }
 
-    /// Executes an HTTP/1.0 or HTTPS (TLS 1.3) GET request through `net-svc`, writing up to
-    /// `out.len()` response bytes into `out` and returning the number of bytes written.
-    pub fn http_get(
+    /// Executes an HTTP/1.0 or HTTPS (TLS 1.3) GET request through `net-svc`, streaming
+    /// multi-chunk responses (>4 KiB) via [`net_op::HTTP_READ_CHUNK`] up to `max_len` bytes.
+    ///
+    /// - `ip_override`: optional pre-resolved IPv4 address (`None` resolves via DNS).
+    /// - `force_tls`: forces TLS 1.3 (`HTTP_FLAG_TLS`) even if `url` lacks an `https://` prefix.
+    /// - `insecure`: sets `HTTP_FLAG_INSECURE` to opt out of strict TLS certificate verification
+    ///   (defaults to strict WebPKI verification when `false`).
+    #[cfg(feature = "alloc")]
+    pub fn http_get_with_opts(
         &mut self,
         sys: &mut SystemRing,
         url: &str,
-        resolved_ip: Option<[u8; 4]>,
-        use_tls: bool,
-        out: &mut [u8],
-    ) -> Result<usize, i64> {
+        ip_override: Option<[u8; 4]>,
+        force_tls: bool,
+        insecure: bool,
+        max_len: usize,
+    ) -> Result<Vec<u8>, i64> {
         let url_bytes = url.as_bytes();
-        let max_resp = out.len().min(self.rpc.slab().slot_size() as usize);
-        if url_bytes.is_empty()
-            || url_bytes.len() > self.rpc.slab().slot_size() as usize
-            || max_resp == 0
-        {
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        if url_bytes.is_empty() || url_bytes.len() > slot_size || max_len == 0 || slot_size == 0 {
             return Err(errno::ERR_INVAL);
         }
         if !self
@@ -382,16 +404,24 @@ impl NetServiceClient {
             return Err(errno::ERR_INVAL);
         }
 
-        let ip_arg = resolved_ip.map(u32::from_be_bytes).unwrap_or(0) as u64;
-        let flags_arg = if use_tls { HTTP_FLAG_TLS } else { 0 };
-        let ud = self.rpc.next_user_data();
+        let first_cap = max_len.min(slot_size);
+        let ip_arg = ip_override.map(u32::from_be_bytes).unwrap_or(0) as u64;
+        let mut flags_arg = 0u64;
+        if force_tls {
+            flags_arg |= HTTP_FLAG_TLS;
+        }
+        if insecure {
+            flags_arg |= HTTP_FLAG_INSECURE;
+        }
+
+        let xfer_id = self.rpc.next_user_data();
         let sqe = self.rpc.slab_sqe(
             net_op::HTTP_GET,
-            ud,
+            xfer_id,
             DEFAULT_IO_SLOT_IDX,
             DEFAULT_IO_SLAB_OFFSET,
             url_bytes.len() as u32,
-            [ip_arg, flags_arg, max_resp as u64, 0],
+            [ip_arg, flags_arg, first_cap as u64, 0],
         );
         let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result < 0 {
@@ -399,16 +429,150 @@ impl NetServiceClient {
         }
         self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
 
-        let n = (cqe.result as usize).min(max_resp);
-        if n > 0
-            && !self
-                .rpc
-                .slab()
-                .read_into(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..n])
+        let first_n = (cqe.result as usize).min(first_cap);
+        let total_len = (cqe.slab_extra() as usize).max(first_n);
+        let target_len = total_len.min(max_len);
+
+        let mut out = Vec::with_capacity(target_len);
+        if first_n > 0 {
+            out.resize(first_n, 0);
+            if !self.rpc.slab().read_into(
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                &mut out[..first_n],
+            ) {
+                return Err(errno::ERR_INVAL);
+            }
+        }
+
+        while out.len() < target_len {
+            let offset = out.len();
+            let want = (target_len - offset).min(slot_size);
+            if want == 0 {
+                break;
+            }
+            let chunk_ud = self.rpc.next_user_data();
+            let chunk_sqe = self.rpc.slab_sqe(
+                net_op::HTTP_READ_CHUNK,
+                chunk_ud,
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                want as u32,
+                [xfer_id, offset as u64, 0, 0],
+            );
+            let chunk_cqe = self.rpc.submit_sqe(sys, chunk_sqe)?;
+            if chunk_cqe.result < 0 {
+                return Err(chunk_cqe.result);
+            }
+            self.rpc.verify_slab_cqe(&chunk_cqe, DEFAULT_IO_SLOT_IDX)?;
+
+            let got = (chunk_cqe.result as usize).min(want);
+            if got == 0 {
+                break;
+            }
+            let start = out.len();
+            out.resize(start + got, 0);
+            if !self.rpc.slab().read_into(
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                &mut out[start..start + got],
+            ) {
+                return Err(errno::ERR_INVAL);
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Executes an HTTP/1.0 or HTTPS (TLS 1.3) GET request through `net-svc` (strict TLS
+    /// verification by default), writing up to `out.len()` response bytes into `out` and
+    /// returning the number of bytes written.
+    pub fn http_get(
+        &mut self,
+        sys: &mut SystemRing,
+        url: &str,
+        resolved_ip: Option<[u8; 4]>,
+        use_tls: bool,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        let url_bytes = url.as_bytes();
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        if url_bytes.is_empty() || url_bytes.len() > slot_size || out.is_empty() || slot_size == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        if !self
+            .rpc
+            .slab_mut()
+            .write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, url_bytes)
         {
             return Err(errno::ERR_INVAL);
         }
-        Ok(n)
+
+        let first_cap = out.len().min(slot_size);
+        let ip_arg = resolved_ip.map(u32::from_be_bytes).unwrap_or(0) as u64;
+        let flags_arg = if use_tls { HTTP_FLAG_TLS } else { 0 };
+        let xfer_id = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            net_op::HTTP_GET,
+            xfer_id,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            url_bytes.len() as u32,
+            [ip_arg, flags_arg, first_cap as u64, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+
+        let first_n = (cqe.result as usize).min(first_cap);
+        if first_n > 0
+            && !self.rpc.slab().read_into(
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                &mut out[..first_n],
+            )
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let total_len = (cqe.slab_extra() as usize).max(first_n);
+        let target_len = total_len.min(out.len());
+        let mut written = first_n;
+        while written < target_len {
+            let want = (target_len - written).min(slot_size);
+            if want == 0 {
+                break;
+            }
+            let chunk_ud = self.rpc.next_user_data();
+            let chunk_sqe = self.rpc.slab_sqe(
+                net_op::HTTP_READ_CHUNK,
+                chunk_ud,
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                want as u32,
+                [xfer_id, written as u64, 0, 0],
+            );
+            let chunk_cqe = self.rpc.submit_sqe(sys, chunk_sqe)?;
+            if chunk_cqe.result < 0 {
+                return Err(chunk_cqe.result);
+            }
+            self.rpc.verify_slab_cqe(&chunk_cqe, DEFAULT_IO_SLOT_IDX)?;
+            let got = (chunk_cqe.result as usize).min(want);
+            if got == 0 {
+                break;
+            }
+            if !self.rpc.slab().read_into(
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                &mut out[written..written + got],
+            ) {
+                return Err(errno::ERR_INVAL);
+            }
+            written += got;
+        }
+        Ok(written)
     }
 
     /// Registers `port` on `net-svc` to passively accept incoming TCP connections.
@@ -869,6 +1033,8 @@ mod tests {
             let mut tcp_rx: VecDeque<u8> = VecDeque::new();
             let mut tcp_closed = false;
             let mut udp_inbox: VecDeque<([u8; 4], u16, u16, Vec<u8>)> = VecDeque::new();
+            let mut last_http_id: u64 = 0;
+            let mut last_http_body: Vec<u8> = Vec::new();
 
             let nic_info = NetInfo {
                 mac: [0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC],
@@ -951,18 +1117,35 @@ mod tests {
                                 .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
                                 .and_then(|b| core::str::from_utf8(b).ok())
                                 .unwrap_or("");
-                            let body: &[u8] = if url.starts_with("https://")
-                                || (sqe.args[1] & HTTP_FLAG_TLS) != 0
-                            {
-                                b"HTTP/1.1 200 OK\r\n\r\nsecure-cairn"
+                            let insecure = (sqe.args[1] & HTTP_FLAG_INSECURE) != 0;
+                            let is_tls = url.starts_with("https://")
+                                || (sqe.args[1] & HTTP_FLAG_TLS) != 0;
+                            let body: Vec<u8> = if url.ends_with("/big") {
+                                // > 4 KiB (10 KiB) deterministic payload for chunked streaming test
+                                let mut v = Vec::with_capacity(10_240);
+                                let tag: &[u8] = if insecure { b"INSEC:" } else { b"STRCT:" };
+                                v.extend_from_slice(tag);
+                                while v.len() < 10_240 {
+                                    v.push((v.len() % 251) as u8);
+                                }
+                                v
+                            } else if is_tls {
+                                if insecure {
+                                    b"HTTP/1.1 200 OK\r\n\r\ninsecure-cairn".to_vec()
+                                } else {
+                                    b"HTTP/1.1 200 OK\r\n\r\nsecure-cairn".to_vec()
+                                }
                             } else {
-                                b"HTTP/1.0 200 OK\r\n\r\nplain-cairn"
+                                b"HTTP/1.0 200 OK\r\n\r\nplain-cairn".to_vec()
                             };
+                            let total = body.len();
                             let max_resp = (sqe.args[2] as usize).min(SLAB_SLOT_SIZE as usize);
-                            let n = body.len().min(max_resp);
+                            let n = total.min(max_resp);
                             let res = match server_slab.slot_slice_mut(sqe.slot_idx, 0, n as u32) {
                                 Some(dst) => {
                                     dst.copy_from_slice(&body[..n]);
+                                    last_http_id = sqe.user_data;
+                                    last_http_body = body;
                                     n as i64
                                 }
                                 None => errno::ERR_INVAL,
@@ -974,8 +1157,53 @@ mod tests {
                                 sqe.slab_slot,
                                 sqe.slab_gen,
                                 sqe.slot_idx,
-                                body.len() as u32,
+                                total as u32,
                             )
+                        }
+                        net_op::HTTP_READ_CHUNK => {
+                            let xfer_id = sqe.args[0];
+                            let offset = sqe.args[1] as usize;
+                            if last_http_id == 0 || (xfer_id != 0 && xfer_id != last_http_id) {
+                                Cqe::slab(
+                                    sqe.user_data,
+                                    errno::ERR_INVAL,
+                                    0,
+                                    sqe.slab_slot,
+                                    sqe.slab_gen,
+                                    sqe.slot_idx,
+                                    0,
+                                )
+                            } else {
+                                let total = last_http_body.len();
+                                let avail = total.saturating_sub(offset);
+                                let copy_len = avail.min(sqe.len as usize);
+                                let res = if copy_len == 0 {
+                                    0
+                                } else {
+                                    match server_slab.slot_slice_mut(
+                                        sqe.slot_idx,
+                                        sqe.slab_offset,
+                                        copy_len as u32,
+                                    ) {
+                                        Some(dst) => {
+                                            dst.copy_from_slice(
+                                                &last_http_body[offset..offset + copy_len],
+                                            );
+                                            copy_len as i64
+                                        }
+                                        None => errno::ERR_INVAL,
+                                    }
+                                };
+                                Cqe::slab(
+                                    sqe.user_data,
+                                    res,
+                                    0,
+                                    sqe.slab_slot,
+                                    sqe.slab_gen,
+                                    sqe.slot_idx,
+                                    total as u32,
+                                )
+                            }
                         }
                         net_op::TCP_LISTEN => {
                             listening_port = Some(sqe.args[0] as u16);
@@ -1185,12 +1413,38 @@ mod tests {
             Ok([93, 184, 216, 34])
         );
 
-        // 3. HTTP_GET (plain + HTTPS)
+        // 3. HTTP_GET (plain + strict HTTPS + insecure opt-out + >4 KiB chunked streaming)
+        assert_eq!(HTTP_FLAG_TLS, 1);
+        assert_eq!(HTTP_FLAG_INSECURE, 2);
+        assert_eq!(net_op::HTTP_READ_CHUNK, 14);
+
         let mut http_buf = [0u8; 256];
         let n = client
             .http_get(&mut sys, "https://cairn.os/", None, false, &mut http_buf)
             .expect("https_get");
         assert_eq!(&http_buf[..n], b"HTTP/1.1 200 OK\r\n\r\nsecure-cairn");
+
+        let insecure_body = client
+            .http_get_with_opts(&mut sys, "https://cairn.os/", None, false, true, 256)
+            .expect("https_get insecure");
+        assert_eq!(insecure_body, b"HTTP/1.1 200 OK\r\n\r\ninsecure-cairn");
+
+        // >4 KiB response (10 KiB across 3 slab chunks)
+        let big_body = client
+            .http_get_with_opts(&mut sys, "https://cairn.os/big", None, false, false, 64 * 1024)
+            .expect("https_get >4KiB");
+        assert_eq!(big_body.len(), 10_240);
+        assert_eq!(&big_body[..6], b"STRCT:");
+        for (idx, &byte) in big_body.iter().enumerate().skip(6) {
+            assert_eq!(byte, (idx % 251) as u8, "mismatch at byte {idx}");
+        }
+
+        // Respect max_len cap cleanly on >4 KiB body
+        let capped = client
+            .http_get_with_opts(&mut sys, "https://cairn.os/big", None, false, true, 5000)
+            .expect("https_get capped");
+        assert_eq!(capped.len(), 5000);
+        assert_eq!(&capped[..6], b"INSEC:");
 
         // 4. TCP listen / accept / recv / send / close + connect
         client.tcp_listen(&mut sys, 80).expect("tcp_listen");

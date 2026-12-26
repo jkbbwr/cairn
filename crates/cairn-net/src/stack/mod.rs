@@ -9,6 +9,9 @@ mod tests;
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use cairn_crypto::Sha256;
 
 use crate::proto::{
     ARP_OP_REPLY, ARP_OP_REQUEST, ArpPacket, ETH_ARP, ETH_IPV4, EthHeader, ICMP_ECHO_REPLY,
@@ -26,18 +29,29 @@ use udp_dns::UdpDatagram;
 const RX_SCRATCH_LEN: usize = 2048;
 const MAX_UDP_INBOX: usize = 64;
 const MAX_ICMP_REPLIES: usize = 32;
+const MAX_ARP_ENTRIES: usize = 64;
+const MAX_ARP_PENDING: usize = 16;
 const DEFAULT_ARP_POLLS: usize = 1024;
+/// Default wall-clock baseline (`2026-01-01T00:00:00Z`) used by [`NetStack::https_get`]
+/// when callers have not explicitly configured wall-clock time via [`NetStack::set_wall_clock_unix_secs`].
+const DEFAULT_WALL_CLOCK_UNIX_SECS: u64 = 1_767_225_600;
+
+static GLOBAL_ISN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Complete zero-dependency userspace TCP/IP stack driven over any [`NetDevice`].
 pub struct NetStack<D: NetDevice> {
     device: D,
     config: NetConfig,
-    arp_table: Vec<(Ipv4Addr, [u8; 6])>,
+    arp_table: VecDeque<(Ipv4Addr, [u8; 6])>,
+    arp_pending: VecDeque<Ipv4Addr>,
     ephemeral_port: u16,
     ip_id: u16,
     icmp_id: u16,
     dns_id: u16,
-    isn_counter: u32,
+    isn_secret: [u8; 32],
+    isn_counter: u64,
+    poll_ticks: u64,
+    wall_clock_unix_secs: u64,
     icmp_replies: VecDeque<(Ipv4Addr, u16, u16)>,
     udp_inbox: VecDeque<UdpDatagram>,
     tcp_listeners: Vec<u16>,
@@ -48,21 +62,62 @@ impl<D: NetDevice> NetStack<D> {
     /// Creates a new [`NetStack`] bound to `device` and `config`.
     pub fn new(device: D, config: NetConfig) -> Self {
         let mac = device.mac();
-        let isn_seed = u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ 0x1020_3040;
+        let global_seq = GLOBAL_ISN_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let stack_addr = (&config as *const NetConfig) as usize as u64;
+
+        let mut h = Sha256::new();
+        h.update(b"cairn-tcp-isn-secret-v1");
+        h.update(&mac);
+        h.update(&config.ip.0);
+        h.update(&config.mask.0);
+        h.update(&config.gateway.0);
+        h.update(&global_seq.to_le_bytes());
+        h.update(&stack_addr.to_le_bytes());
+        let isn_secret = h.finalize();
+
         Self {
             device,
             config,
-            arp_table: Vec::new(),
+            arp_table: VecDeque::new(),
+            arp_pending: VecDeque::new(),
             ephemeral_port: 49152,
             ip_id: 1,
             icmp_id: 0xCA1A,
             dns_id: 0x5301,
-            isn_counter: isn_seed,
+            isn_secret,
+            isn_counter: 0,
+            poll_ticks: 0,
+            wall_clock_unix_secs: DEFAULT_WALL_CLOCK_UNIX_SECS,
             icmp_replies: VecDeque::new(),
             udp_inbox: VecDeque::new(),
             tcp_listeners: Vec::new(),
             tcp_conns: Vec::new(),
         }
+    }
+
+    /// Configures the stack's wall-clock Unix timestamp (seconds since 1970-01-01 UTC)
+    /// used by strict-by-default [`Self::https_get`] certificate validity checks and mixed
+    /// into TCP ISN entropy.
+    pub fn set_wall_clock_unix_secs(&mut self, now_unix_secs: u64) {
+        self.wall_clock_unix_secs = now_unix_secs;
+        self.mix_isn_entropy(&now_unix_secs.to_le_bytes());
+    }
+
+    /// Returns the stack's configured wall-clock Unix timestamp.
+    #[inline]
+    pub fn wall_clock_unix_secs(&self) -> u64 {
+        self.wall_clock_unix_secs
+    }
+
+    /// Mixes additional caller-provided runtime entropy (e.g. hardware RNG bytes or
+    /// monotonic timer samples) into the stack's RFC 6528 TCP ISN secret.
+    pub fn mix_isn_entropy(&mut self, seed: &[u8]) {
+        let mut h = Sha256::new();
+        h.update(b"cairn-tcp-isn-reseed");
+        h.update(&self.isn_secret);
+        h.update(&self.poll_ticks.to_le_bytes());
+        h.update(seed);
+        self.isn_secret = h.finalize();
     }
 
     #[inline]
@@ -106,9 +161,23 @@ impl<D: NetDevice> NetStack<D> {
         port
     }
 
-    fn next_isn(&mut self) -> u32 {
-        self.isn_counter = self.isn_counter.wrapping_add(0x0001_0001);
-        self.isn_counter
+    fn next_isn(&mut self, local_port: u16, remote_ip: Ipv4Addr, remote_port: u16) -> u32 {
+        self.isn_counter = self.isn_counter.wrapping_add(1);
+        let global_seq = GLOBAL_ISN_COUNTER.fetch_add(1, Ordering::Relaxed);
+
+        let mut h = Sha256::new();
+        h.update(b"cairn-tcp-isn-rfc6528");
+        h.update(&self.isn_secret);
+        h.update(&self.config.ip.0);
+        h.update(&local_port.to_be_bytes());
+        h.update(&remote_ip.0);
+        h.update(&remote_port.to_be_bytes());
+        h.update(&self.isn_counter.to_le_bytes());
+        h.update(&self.poll_ticks.to_le_bytes());
+        h.update(&self.wall_clock_unix_secs.to_le_bytes());
+        h.update(&global_seq.to_le_bytes());
+        let digest = h.finalize();
+        u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
     }
 
     fn next_dns_id(&mut self) -> u16 {
@@ -138,6 +207,7 @@ impl<D: NetDevice> NetStack<D> {
     ///
     /// Returns `Ok(true)` if a frame was received and processed, or `Ok(false)` if idle.
     pub fn poll_once(&mut self) -> Result<bool, i64> {
+        self.poll_ticks = self.poll_ticks.wrapping_add(1);
         let mut buf = [0u8; RX_SCRATCH_LEN];
         let Some(len) = self.device.recv_frame(&mut buf)? else {
             self.tcp_retransmit_tick();
@@ -158,25 +228,36 @@ impl<D: NetDevice> NetStack<D> {
         match eth.ethertype {
             ETH_ARP => {
                 if let Some(arp) = ArpPacket::parse(eth_payload) {
-                    self.arp_insert(arp.spa, arp.sha);
-                    if arp.oper == ARP_OP_REQUEST && arp.tpa == self.config.ip {
-                        let reply = ArpPacket {
-                            oper: ARP_OP_REPLY,
-                            sha: our_mac,
-                            spa: self.config.ip,
-                            tha: arp.sha,
-                            tpa: arp.spa,
-                        };
-                        let reply_frame = encode_eth(arp.sha, our_mac, ETH_ARP, &reply.encode());
-                        let _ = self.device.send_frame(&reply_frame);
+                    let valid_sender = arp.spa != Ipv4Addr::UNSPECIFIED
+                        && arp.spa != self.config.ip
+                        && arp.sha != [0; 6]
+                        && (arp.sha[0] & 1) == 0;
+                    if valid_sender && arp.tpa == self.config.ip {
+                        if arp.oper == ARP_OP_REQUEST {
+                            self.arp_insert(arp.spa, arp.sha);
+                            let reply = ArpPacket {
+                                oper: ARP_OP_REPLY,
+                                sha: our_mac,
+                                spa: self.config.ip,
+                                tha: arp.sha,
+                                tpa: arp.spa,
+                            };
+                            let reply_frame =
+                                encode_eth(arp.sha, our_mac, ETH_ARP, &reply.encode());
+                            let _ = self.device.send_frame(&reply_frame);
+                        } else if arp.oper == ARP_OP_REPLY {
+                            if let Some(pos) =
+                                self.arp_pending.iter().position(|&ip| ip == arp.spa)
+                            {
+                                self.arp_pending.remove(pos);
+                                self.arp_insert(arp.spa, arp.sha);
+                            }
+                        }
                     }
                 }
             }
             ETH_IPV4 => {
                 if let Some((ip, ip_payload)) = parse_ipv4(eth_payload) {
-                    if self.config.ip.same_subnet(ip.src, self.config.mask) {
-                        self.arp_insert(ip.src, eth.src);
-                    }
                     if ip.dst == self.config.ip || ip.dst == Ipv4Addr::BROADCAST {
                         match ip.protocol {
                             IP_PROTO_ICMP => {

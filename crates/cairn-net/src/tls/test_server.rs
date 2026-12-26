@@ -192,6 +192,8 @@ pub struct LoopbackTls13Server {
     leaf_ed25519_seed: [u8; 32],
     transcript: Transcript,
     client_hs_traffic: TlsSecret,
+    client_app_traffic: TlsSecret,
+    server_app_traffic: TlsSecret,
     tx_keys: Option<TrafficKeys>,
     rx_keys: Option<TrafficKeys>,
     app_tx_keys: Option<TrafficKeys>,
@@ -200,6 +202,7 @@ pub struct LoopbackTls13Server {
     pub tamper_cert_verify_sig: bool,
     pub handshake_done: bool,
     pub received_sni: Option<String>,
+    pub client_key_updates_received: usize,
 }
 
 impl LoopbackTls13Server {
@@ -265,6 +268,8 @@ impl LoopbackTls13Server {
             leaf_ed25519_seed: leaf_seed,
             transcript: Transcript::new_for_cipher(cipher_suite),
             client_hs_traffic: TlsSecret::zeros(cipher_suite == TLS_AES_256_GCM_SHA384),
+            client_app_traffic: TlsSecret::zeros(cipher_suite == TLS_AES_256_GCM_SHA384),
+            server_app_traffic: TlsSecret::zeros(cipher_suite == TLS_AES_256_GCM_SHA384),
             tx_keys: None,
             rx_keys: None,
             app_tx_keys: None,
@@ -273,6 +278,7 @@ impl LoopbackTls13Server {
             tamper_cert_verify_sig: false,
             handshake_done: false,
             received_sni: None,
+            client_key_updates_received: 0,
         }
     }
 
@@ -384,10 +390,10 @@ impl LoopbackTls13Server {
 
         let c_hs = hs_secret.derive_secret(b"c hs traffic", &ch_sh_hash);
         let s_hs = hs_secret.derive_secret(b"s hs traffic", &ch_sh_hash);
-        self.client_hs_traffic = c_hs;
 
         let mut tx_hs = TrafficKeys::from_traffic_secret(self.cipher_suite, &s_hs);
         let rx_hs = TrafficKeys::from_traffic_secret(self.cipher_suite, &c_hs);
+        self.client_hs_traffic = c_hs;
 
         // EncryptedExtensions (empty extensions list).
         let ee_msg = wrap_handshake_msg(HS_ENCRYPTED_EXTENSIONS, &[0, 0]);
@@ -451,6 +457,8 @@ impl LoopbackTls13Server {
 
         self.app_tx_keys = Some(TrafficKeys::from_traffic_secret(self.cipher_suite, &s_ap));
         self.app_rx_keys = Some(TrafficKeys::from_traffic_secret(self.cipher_suite, &c_ap));
+        self.server_app_traffic = s_ap;
+        self.client_app_traffic = c_ap;
         self.rx_keys = Some(rx_hs);
 
         // Build flight: ServerHello + dummy CCS + encrypted {EE, Cert, CV, Finished}.
@@ -522,10 +530,41 @@ impl LoopbackTls13Server {
                 let (ct, pt) = rx.decrypt_record(&rec)?;
                 if ct == CONTENT_APPLICATION_DATA {
                     app_data.extend_from_slice(&pt);
+                } else if ct == CONTENT_HANDSHAKE
+                    && pt.len() == 5
+                    && pt[0] == HS_KEY_UPDATE
+                    && pt[1] == 0
+                    && pt[2] == 0
+                    && pt[3] == 1
+                {
+                    // Rotate server's receive keys upon client's KeyUpdate!
+                    let next_c = self.client_app_traffic.next_traffic_secret();
+                    self.rx_keys = Some(TrafficKeys::from_traffic_secret(self.cipher_suite, &next_c));
+                    self.client_app_traffic = next_c;
+                    self.client_key_updates_received += 1;
                 }
             }
         }
         Ok(app_data)
+    }
+
+    /// Sends an encrypted post-handshake `KeyUpdate` record under current server keys
+    /// and immediately rotates the server's transmit traffic keys.
+    pub fn send_key_update(&mut self, request_update: u8) -> Result<Vec<u8>, i64> {
+        let ku_msg = wrap_handshake_msg(HS_KEY_UPDATE, &[request_update]);
+        let tx = self.tx_keys.as_mut().ok_or(errno::ERR_INVAL)?;
+        let rec = tx.encrypt_record(CONTENT_HANDSHAKE, &ku_msg)?;
+
+        let next_s = self.server_app_traffic.next_traffic_secret();
+        self.tx_keys = Some(TrafficKeys::from_traffic_secret(self.cipher_suite, &next_s));
+        self.server_app_traffic = next_s;
+        Ok(rec)
+    }
+
+    /// Encrypts an application data record without closing the connection.
+    pub fn encrypt_app_data(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, i64> {
+        let tx = self.tx_keys.as_mut().ok_or(errno::ERR_INVAL)?;
+        tx.encrypt_record(CONTENT_APPLICATION_DATA, plaintext)
     }
 
     pub fn encrypt_response_and_close(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, i64> {

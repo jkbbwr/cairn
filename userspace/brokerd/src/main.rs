@@ -11,11 +11,15 @@
 use core::panic::PanicInfo;
 
 use cairn_rt::{Cqe, UserBootstrap, errno};
+use cairn_std::DemandZeroHeap;
 use cairn_svc::{
     BROKER_NAME_MAX, BROKER_RECORD_SIZE, BROKER_SHUTDOWN_MARKER, BrokerRecord,
     DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, RpcServer, SVC_OP_DESCRIBE, ServerAction,
     TextWriter, broker_op,
 };
+
+#[global_allocator]
+static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 
 const MAX_SERVICES: usize = 32;
 const SYS_UD_DOORBELL_BASE: u64 = 0x7200_0000_0000_0000;

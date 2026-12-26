@@ -10,7 +10,7 @@ mod wait_ops;
 use core::sync::atomic::Ordering;
 
 use cairn_abi::{
-    ConsumerControl, Cqe, ProducerControl, Sqe, TrustTier, errno, flight_event, opcode,
+    ConsumerControl, Cqe, ProducerControl, Sqe, TrustTier, errno, flight_event, opcode, sqe_flags,
 };
 use cairn_core::flight::emit_flight;
 
@@ -26,7 +26,7 @@ use super::{
 };
 
 impl KernelRuntime {
-    pub(super) fn drain_system_sq(&mut self, domain_idx: usize) {
+    pub(super) fn drain_system_sq(&mut self, domain_idx: usize, vcore_idx: usize) {
         let was_sqpoll = self.domains[domain_idx].sqpoll_enabled;
         let dom_id = self.domains[domain_idx].id;
         if was_sqpoll {
@@ -46,6 +46,8 @@ impl KernelRuntime {
             let ud = sqe.user_data;
             let maybe_cqe = if op == opcode::OP_WAIT_ANY {
                 self.op_wait_any(domain_idx, sqe)
+            } else if op == opcode::OP_FUTEX {
+                self.op_futex(domain_idx, vcore_idx, sqe)
             } else {
                 Some(self.execute_sqe(domain_idx, sqe))
             };
@@ -131,6 +133,8 @@ impl KernelRuntime {
             opcode::OP_WATCH_ADD => self.op_watch_add(domain_idx, sqe),
             opcode::OP_WATCH_DEL => self.op_watch_del(domain_idx, sqe),
             opcode::OP_TIMER_ARM => self.op_timer_arm(domain_idx, sqe),
+            opcode::OP_RANDOM => self.op_random(domain_idx, sqe),
+            opcode::OP_CLOCK_VDSO_MAP => self.op_clock_vdso_map(domain_idx, sqe),
             opcode::OP_DOMAIN_CREATE => self.op_domain_create(domain_idx, sqe),
             opcode::OP_VCORE_CREATE => self.op_vcore_create(domain_idx, sqe),
             opcode::OP_VCORE_START => self.op_vcore_start(domain_idx, sqe),
@@ -271,7 +275,36 @@ impl KernelRuntime {
         Cqe::simple(sqe.user_data, count as i64, 0)
     }
 
+    fn op_random(&self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if (sqe.flags & sqe_flags::RANDOM_INLINE) != 0 {
+            let val = crate::rng::next_u64();
+            return Cqe {
+                user_data: sqe.user_data,
+                result: 8,
+                flags: 0,
+                aux32: 0,
+                aux64: val,
+            };
+        }
+        if sqe.len == 0 {
+            return Cqe::simple(sqe.user_data, 0, 0);
+        }
+        let dom = &self.domains[domain_idx];
+        let offset = match dom
+            .slab_meta
+            .validate_range(sqe.slab_gen, sqe.slot_idx, sqe.slab_offset, sqe.len)
+        {
+            Ok(off) => off,
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let ptr = unsafe { frame::phys_to_virt(dom.slab_pa).add(offset) };
+        let dst = unsafe { core::slice::from_raw_parts_mut(ptr, sqe.len as usize) };
+        crate::rng::fill_bytes(dst);
+        Cqe::simple(sqe.user_data, sqe.len as i64, 0)
+    }
+
     fn op_sys_info(&self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        crate::vdso::update_fallback_mono(crate::arch::monotonic_ns());
         let (total_frames, free_frames) = frame::stats();
         match sqe.args[0] {
             0 => Cqe {
@@ -315,6 +348,7 @@ impl KernelRuntime {
             }
             4 => {
                 let unix_secs = hw::rtc::read_wall_clock_unix_secs();
+                crate::vdso::update_wall_clock(unix_secs, crate::arch::monotonic_ns());
                 Cqe {
                     user_data: sqe.user_data,
                     result: errno::OK,

@@ -19,10 +19,11 @@ pub mod fmt {
     pub use core::fmt::*;
 }
 
-/// Re-exported atomics.
-pub mod sync {
-    pub use core::sync::atomic;
-}
+/// Multi-VCore synchronization primitives (`Mutex`, `RwLock`, `Condvar`, `OnceLock`) and atomics.
+pub mod sync;
+
+/// Hardware-backed CSPRNG (`OP_RANDOM`: `fill_bytes`, `next_u64`).
+pub mod random;
 
 /// Phantom-typed capabilities, rights, and escrow grant types.
 pub mod cap {

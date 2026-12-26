@@ -219,6 +219,7 @@ pub fn handle_timer_irq() {
 
     cpu.tick_count.fetch_add(1, Ordering::Relaxed);
     cpu.qsbr_epoch.fetch_add(1, Ordering::Release);
+    crate::vdso::update_fallback_mono(super::smp::monotonic_ns());
 
     cpu.irq_nesting.fetch_sub(1, Ordering::Relaxed);
 }

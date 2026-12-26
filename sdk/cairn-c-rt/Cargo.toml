@@ -15,7 +15,7 @@ crate-type = ["staticlib"]
 cairn-abi = { path = "../../crates/cairn-abi" }
 cairn-rt = { path = "../../crates/cairn-rt" }
 cairn-std = { path = "../../crates/cairn-std" }
-cairn-svc = { path = "../../crates/cairn-svc" }
+cairn-svc = { path = "../../crates/cairn-svc", default-features = false }
 
 [profile.release]
 opt-level = "s"

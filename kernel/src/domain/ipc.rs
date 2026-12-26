@@ -2,6 +2,7 @@
 //! shared buffer slabs, escrow capability transfers, ring tap interposition, and
 //! CSpace/CDT capability insertion helpers.
 
+use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use cairn_abi::{
@@ -29,7 +30,7 @@ use super::state::{
 use super::{
     DEFAULT_ESCROW_TTL_NS, DoorbellTarget, KernelRuntime, PEER_RING_LEN,
     RESERVED_CTRL_CQ_HEADROOM, RING_CREATE_FLAG_RESET, RingTapState, SLAB_SLOT_COUNT,
-    SLAB_SLOT_SIZE, SYS_CQ_LEN, SYS_SQ_LEN, StandaloneSlab, validate_user_va_range,
+    SLAB_SLOT_SIZE, SYS_CQ_LEN, SYS_SQ_LEN, SlabMapping, StandaloneSlab, validate_user_va_range,
 };
 
 impl KernelRuntime {
@@ -80,18 +81,63 @@ impl KernelRuntime {
     ) -> Result<CdtNodeId, i64> {
         let domain_id = self.domains[domain_idx].id;
         let quota_id = self.domains[domain_idx].quota_id;
+
+        // Validate slot bounds and occupancy BEFORE touching quota, CDT, or CSpace.
+        {
+            let cspace = &self.domains[domain_idx].cspace;
+            if cspace.slot_gen(slot).is_none() {
+                return Err(errno::ERR_INVAL);
+            }
+            if cspace.get_raw(slot).is_some() {
+                return Err(errno::ERR_BUSY);
+            }
+        }
+
+        // Determine if this slot's 64-entry L2 slab has never been allocated yet and charge
+        // `L2_SLAB_BYTES` BEFORE modifying CDT/CSpace so quota failure leaks nothing.
+        let l1_base = slot.raw() & !63u32;
+        let needs_new_slab = (0..64u32)
+            .all(|off| self.domains[domain_idx].cspace.slot_gen(CapId(l1_base | off)) == Some(0));
+        if needs_new_slab {
+            self.quotas.charge(quota_id, L2_SLAB_BYTES as u64)?;
+        }
+
         let cdt_node = match parent_cdt {
-            Some(parent) => self.cdt.derive(parent, domain_id, slot, rights)?,
+            Some(parent) => match self.cdt.derive(parent, domain_id, slot, rights) {
+                Ok(n) => n,
+                Err(e) => {
+                    if needs_new_slab {
+                        self.quotas.refund(quota_id, L2_SLAB_BYTES as u64);
+                    }
+                    return Err(e);
+                }
+            },
             None => self
                 .cdt
                 .insert_root(domain_id, slot, object_id, kind.tag(), rights),
         };
         let entry = CapEntry::new(kind, object_id, rights, cdt_node.0);
-        let new_slab = self.domains[domain_idx].cspace.insert_at(slot, entry)?;
-        if new_slab {
-            self.quotas.charge(quota_id, L2_SLAB_BYTES as u64)?;
+        match self.domains[domain_idx].cspace.insert_at(slot, entry) {
+            Ok(actual_new_slab) => {
+                if !actual_new_slab && needs_new_slab {
+                    self.quotas.refund(quota_id, L2_SLAB_BYTES as u64);
+                } else if actual_new_slab && !needs_new_slab {
+                    if let Err(e) = self.quotas.charge(quota_id, L2_SLAB_BYTES as u64) {
+                        let _ = self.domains[domain_idx].cspace.remove(slot);
+                        let _ = self.cdt.close_node(cdt_node);
+                        return Err(e);
+                    }
+                }
+                Ok(cdt_node)
+            }
+            Err(e) => {
+                let _ = self.cdt.close_node(cdt_node);
+                if needs_new_slab {
+                    self.quotas.refund(quota_id, L2_SLAB_BYTES as u64);
+                }
+                Err(e)
+            }
         }
-        Ok(cdt_node)
     }
 
     pub(super) fn alloc_cap(
@@ -118,6 +164,9 @@ impl KernelRuntime {
                 Ok(n) => n,
                 Err(e) => {
                     let _ = self.domains[domain_idx].cspace.remove(slot);
+                    if new_slab {
+                        self.quotas.refund(quota_id, L2_SLAB_BYTES as u64);
+                    }
                     return Err(e);
                 }
             },
@@ -623,6 +672,7 @@ impl KernelRuntime {
                 pages,
                 meta,
                 owner_quota: qid,
+                mappings: Vec::new(),
             });
             ipc.sync_slab_pages();
         }
@@ -746,6 +796,18 @@ impl KernelRuntime {
                 return Cqe::simple(sqe.user_data, e, 0);
             }
         };
+        if let Some(slab) = IPC_STATE
+            .lock()
+            .standalone_slabs
+            .iter_mut()
+            .find(|s| s.id == slab_id)
+        {
+            slab.mappings.push(SlabMapping {
+                domain_id: target_id,
+                va: dst_va,
+                pages,
+            });
+        }
         VSpace::flush_asid(asid);
         if tidx != domain_idx {
             crate::arch::tlb_shootdown_all();
@@ -809,6 +871,15 @@ impl KernelRuntime {
                 .unmap_page(va + (p * PAGE_SIZE) as u64);
         }
         self.domains[tidx].free_auto_va(va, total_bytes);
+        if let Some(slab) = IPC_STATE
+            .lock()
+            .standalone_slabs
+            .iter_mut()
+            .find(|s| s.id == slab_id)
+        {
+            slab.mappings
+                .retain(|m| !(m.domain_id == target_id && m.va == va));
+        }
         VSpace::flush_asid(asid);
         crate::arch::tlb_shootdown_all();
         Cqe::simple(sqe.user_data, errno::OK, 0)

@@ -31,6 +31,22 @@ use crate::supervisor::{
 };
 use crate::{SHELL_TELEMETRY_SCRATCH_VA, bump_ud, submit_checked};
 
+/// Scratch buffer capacity for `store-svc` metadata RPC responses (`query`, `snap_list`).
+const STORE_SVC_META_BUF_CAP: usize = 64 * 1024;
+/// Maximum payload budget for `store-svc` object reads (ready for chunked `get_vec`).
+const STORE_SVC_GET_BUF_CAP: usize = 2 * 1024 * 1024;
+/// Upper bound on TCP receive poll iterations to prevent runaway stalls.
+const MAX_TCP_RECV_POLLS: u32 = 200_000;
+
+fn store_svc_get_all(
+    svc: &mut StoreServiceClient,
+    sys: &mut SystemRing,
+    name: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, i64> {
+    svc.get_vec(sys, name, max_bytes)
+}
+
 pub(crate) struct ShellProcIo<'a> {
     pub(crate) slab: SlabView,
     pub(crate) tty: &'a mut Option<(TtyServiceClient, CapId, CapId)>,
@@ -126,10 +142,7 @@ impl ProcIo for ShellProcIo<'_> {
         name: &str,
     ) -> Result<Vec<u8>, i64> {
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
-            let mut buf = vec![0u8; 4096];
-            let n = svc.get(sys, name, &mut buf)?;
-            buf.truncate(n);
-            return Ok(buf);
+            return store_svc_get_all(svc, sys, name, STORE_SVC_GET_BUF_CAP);
         }
         ensure_store_opt(self.store, sys, next_ud)?;
         let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
@@ -173,7 +186,7 @@ impl ProcIo for ShellProcIo<'_> {
                     }
                 }
             }
-            let mut buf = vec![0u8; 4096];
+            let mut buf = vec![0u8; STORE_SVC_META_BUF_CAP];
             let len = svc.query_raw(sys, &kv_filters, &mut buf)?;
             let mut r = WireReader::new(&buf[..len]);
             let count = r.read_u16().ok_or(errno::ERR_INVAL)?;
@@ -220,7 +233,7 @@ impl ProcIo for ShellProcIo<'_> {
                     .tag_edit_raw(sys, name, &[(key, v)], &[], &mut resp)
                     .map(|_| ()),
                 None => {
-                    let mut qbuf = vec![0u8; 4096];
+                    let mut qbuf = vec![0u8; STORE_SVC_META_BUF_CAP];
                     let qlen = svc.query_raw(sys, &[("name", name)], &mut qbuf)?;
                     let mut r = WireReader::new(&qbuf[..qlen]);
                     let count = r.read_u16().ok_or(errno::ERR_INVAL)?;
@@ -307,7 +320,7 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
     ) -> Result<Vec<ProcStoreSnap>, i64> {
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
-            let mut buf = vec![0u8; 4096];
+            let mut buf = vec![0u8; STORE_SVC_META_BUF_CAP];
             let len = svc.snap_list_raw(sys, &mut buf)?;
             let mut r = WireReader::new(&buf[..len]);
             let count = r.read_u16().ok_or(errno::ERR_INVAL)?;
@@ -644,16 +657,24 @@ impl ProcIo for ShellProcIo<'_> {
         sys: &mut SystemRing,
         next_ud: &mut u64,
         conn_id: u32,
+        max_polls: u32,
         out: &mut [u8],
     ) -> Result<usize, i64> {
+        let polls = max_polls.min(MAX_TCP_RECV_POLLS);
         if let Some((svc, _, _)) = self.net_svc.as_mut() {
-            return svc.tcp_recv(sys, conn_id, 200_000, out);
+            return match svc.tcp_recv(sys, conn_id, polls, out) {
+                Err(errno::ERR_TIMEOUT) if polls == 0 => Err(errno::ERR_AGAIN),
+                other => other,
+            };
         }
         ensure_net_opt(self.net, sys, next_ud)?;
         let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
-        stack.tcp_recv_into(conn_id as usize, out, 200_000, || {
+        match stack.tcp_recv_into(conn_id as usize, out, polls as usize, || {
             let _ = ring_enter(enter_flags::YIELD, 0, 0);
-        })
+        }) {
+            Err(errno::ERR_TIMEOUT) if polls == 0 => Err(errno::ERR_AGAIN),
+            other => other,
+        }
     }
 
     fn net_tcp_close(
@@ -684,7 +705,7 @@ impl ProcIo for ShellProcIo<'_> {
         }
         ensure_net_opt(self.net, sys, next_ud)?;
         let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
-        stack.udp_send(Ipv4Addr(dst_ip), src_port, dst_port, data, || {
+        stack.udp_send(Ipv4Addr(dst_ip), dst_port, src_port, data, || {
             let _ = ring_enter(enter_flags::YIELD, 0, 0);
         })?;
         Ok(data.len())

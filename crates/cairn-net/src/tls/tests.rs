@@ -407,3 +407,191 @@ fn tls13_certificate_verify_ecdsa_secp384r1_sha384() {
     let cv256 = build_cv(SIG_SCHEME_ECDSA_SECP384R1_SHA384, &sig_sha256);
     assert_eq!(client_256.verify_certificate_verify(&cv256), Ok(()));
 }
+
+#[test]
+fn tls13_hello_retry_request_returns_hello_retry_unsupported() {
+    use super::record::{wrap_handshake_msg, wrap_plaintext_record};
+
+    let build_hrr_record = || -> Vec<u8> {
+        let mut sh_body = Vec::new();
+        sh_body.extend_from_slice(&TLS_VERSION_1_2.to_be_bytes());
+        sh_body.extend_from_slice(&HELLO_RETRY_REQUEST_RANDOM);
+        sh_body.push(0); // session_id len
+        sh_body.extend_from_slice(&TLS_AES_128_GCM_SHA256.to_be_bytes());
+        sh_body.push(0); // compression
+        // Extensions: supported_versions = 0x0304, key_share = selected_group (0x0017 P-256)
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&EXT_SUPPORTED_VERSIONS.to_be_bytes());
+        exts.extend_from_slice(&2u16.to_be_bytes());
+        exts.extend_from_slice(&TLS_VERSION_1_3.to_be_bytes());
+        exts.extend_from_slice(&EXT_KEY_SHARE.to_be_bytes());
+        exts.extend_from_slice(&2u16.to_be_bytes());
+        exts.extend_from_slice(&0x0017u16.to_be_bytes());
+        sh_body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        sh_body.extend_from_slice(&exts);
+
+        let sh_msg = wrap_handshake_msg(HS_SERVER_HELLO, &sh_body);
+        wrap_plaintext_record(CONTENT_HANDSHAKE, TLS_VERSION_1_2, &sh_msg)
+    };
+
+    let hrr = build_hrr_record();
+
+    // 1. Typed API returns Err(TlsError::HelloRetryUnsupported).
+    let mut client_typed = Tls13Client::new("hrr.cairn.os", [0x11; 32], [0x22; 32]);
+    let _ch = client_typed.build_client_hello();
+    assert_eq!(
+        client_typed.process_server_bytes_typed(&hrr),
+        Err(TlsError::HelloRetryUnsupported)
+    );
+
+    // 2. Errno API maps cleanly to ERR_NOSYS and records last_error() == HelloRetryUnsupported.
+    let mut client_errno = Tls13Client::new("hrr.cairn.os", [0x11; 32], [0x22; 32]);
+    let _ch = client_errno.build_client_hello();
+    assert_eq!(
+        client_errno.process_server_bytes(&hrr),
+        Err(errno::ERR_NOSYS)
+    );
+    assert_eq!(
+        client_errno.last_error(),
+        Some(TlsError::HelloRetryUnsupported)
+    );
+}
+
+#[test]
+fn tls13_post_handshake_key_update_rotation_both_directions() {
+    use test_server::{LoopbackTls13Server, TEST_NOW_UNIX};
+
+    for cipher in [TLS_CHACHA20_POLY1305_SHA256, TLS_AES_256_GCM_SHA384] {
+        let mut srv = LoopbackTls13Server::new_configured(
+            [0x51; 32],
+            [0x82; 32],
+            cipher,
+            &["ku.cairn.os"],
+            TEST_NOW_UNIX - 3600,
+            TEST_NOW_UNIX + 3600,
+        );
+        let root_ca = srv.root_ca_der().to_vec();
+        let roots: [&[u8]; 1] = [root_ca.as_slice()];
+
+        let mut client = Tls13Client::new_verified(
+            "ku.cairn.os",
+            [0x12; 32],
+            [0x34; 32],
+            &roots,
+            TEST_NOW_UNIX,
+        );
+
+        // Complete TLS 1.3 handshake.
+        let ch = client.build_client_hello();
+        let flight = srv.handle_client_hello(&ch).expect("server hello flight");
+        let client_fin = client
+            .process_server_bytes(&flight)
+            .expect("client process flight")
+            .expect("client finished");
+        let _ = srv
+            .handle_client_bytes(&client_fin)
+            .expect("server process client finished");
+        assert!(client.is_established());
+        assert!(srv.handshake_done);
+
+        // 1. Exchange app data BEFORE key update (gen 0).
+        let c_msg0 = client.encrypt_app_data(b"ping-gen0").expect("enc gen0");
+        assert_eq!(
+            srv.handle_client_bytes(&c_msg0).expect("srv dec gen0"),
+            b"ping-gen0"
+        );
+        let s_msg0 = srv.encrypt_app_data(b"pong-gen0").expect("srv enc gen0");
+        let (pt0, closed0) = client.process_app_bytes(&s_msg0).expect("cli dec gen0");
+        assert_eq!(pt0, b"pong-gen0");
+        assert!(!closed0);
+
+        // 2. Server initiates KeyUpdate(update_requested = 1) coalesced with gen-1 server app data!
+        let mut wire_ku1 = srv.send_key_update(1).expect("srv key update 1");
+        wire_ku1.extend_from_slice(&srv.encrypt_app_data(b"pong-gen1").expect("srv enc gen1"));
+
+        let (pt1, closed1) = client
+            .process_app_bytes(&wire_ku1)
+            .expect("cli handles KeyUpdate(1) + gen1 data");
+        assert_eq!(pt1, b"pong-gen1");
+        assert!(!closed1);
+
+        // Client queued KeyUpdate(update_not_requested = 0) under gen-0 client keys AND rotated
+        // client TX keys to gen-1. Send both the pending KeyUpdate and gen-1 client app data!
+        let pending_ku = client.take_pending_tx();
+        assert!(!pending_ku.is_empty());
+        let mut c_wire1 = pending_ku;
+        c_wire1.extend_from_slice(&client.encrypt_app_data(b"ping-gen1").expect("cli enc gen1"));
+        assert_eq!(
+            srv.handle_client_bytes(&c_wire1)
+                .expect("srv handles client KeyUpdate(0) + gen1 data"),
+            b"ping-gen1"
+        );
+        assert_eq!(srv.client_key_updates_received, 1);
+
+        // 3. Server initiates KeyUpdate(update_not_requested = 0): rotates server->client only!
+        let mut wire_ku0 = srv.send_key_update(0).expect("srv key update 0");
+        wire_ku0.extend_from_slice(&srv.encrypt_app_data(b"pong-gen2").expect("srv enc gen2"));
+        let (pt2, closed2) = client
+            .process_app_bytes(&wire_ku0)
+            .expect("cli handles KeyUpdate(0) + gen2 data");
+        assert_eq!(pt2, b"pong-gen2");
+        assert!(!closed2);
+        assert!(client.take_pending_tx().is_empty());
+
+        // Client still sends under gen-1 keys (no client KeyUpdate requested), server still decrypts!
+        let c_msg2 = client
+            .encrypt_app_data(b"still-gen1")
+            .expect("cli enc still-gen1");
+        assert_eq!(
+            srv.handle_client_bytes(&c_msg2)
+                .expect("srv dec still-gen1"),
+            b"still-gen1"
+        );
+        assert_eq!(srv.client_key_updates_received, 1);
+
+        // 4. Invalid KeyUpdate request_update value (2) MUST be rejected!
+        let bad_ku = srv.send_key_update(2).expect("srv encode bad ku");
+        assert_eq!(client.process_app_bytes(&bad_ku), Err(errno::ERR_INVAL));
+    }
+}
+
+#[test]
+fn tls13_drop_zeroizes_secret_key_material() {
+    use core::mem::MaybeUninit;
+
+    // 1. TlsSecret::drop scrubs secret bytes.
+    let mut secret_slot = MaybeUninit::new(TlsSecret::Sha256([0xA5; 32]));
+    unsafe {
+        core::ptr::drop_in_place(secret_slot.as_mut_ptr());
+        let raw_ptr = secret_slot.as_ptr() as *const u8;
+        let mut non_zero = 0usize;
+        for i in 0..core::mem::size_of::<TlsSecret>() {
+            if core::ptr::read_volatile(raw_ptr.add(i)) == 0xA5 {
+                non_zero += 1;
+            }
+        }
+        assert_eq!(non_zero, 0, "TlsSecret bytes must be zeroized on Drop");
+    }
+
+    // 2. TrafficKeys::drop scrubs key & IV bytes.
+    let s = TlsSecret::Sha256([0x5A; 32]);
+    let tk = TrafficKeys::from_traffic_secret(TLS_CHACHA20_POLY1305_SHA256, &s);
+    let mut tk_slot = MaybeUninit::new(tk);
+    unsafe {
+        let raw_before: Vec<u8> = (0..core::mem::size_of::<TrafficKeys>())
+            .map(|i| core::ptr::read_volatile((tk_slot.as_ptr() as *const u8).add(i)))
+            .collect();
+        assert!(raw_before.iter().any(|&b| b != 0));
+
+        core::ptr::drop_in_place(tk_slot.as_mut_ptr());
+        let raw_after: Vec<u8> = (0..core::mem::size_of::<TrafficKeys>())
+            .map(|i| core::ptr::read_volatile((tk_slot.as_ptr() as *const u8).add(i)))
+            .collect();
+        // Only the 2-byte cipher_suite field (0x1303) remains non-zero; key, iv, seq are zeroed.
+        let nonzero_count = raw_after.iter().filter(|&&b| b != 0).count();
+        assert!(
+            nonzero_count <= 2,
+            "TrafficKeys key/iv/seq must be zeroized on Drop (remaining nonzero bytes: {nonzero_count})"
+        );
+    }
+}

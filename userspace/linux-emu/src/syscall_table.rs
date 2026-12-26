@@ -254,12 +254,11 @@ struct GuestFd {
     open_flags: u32,
 }
 
-/// Per-guest emulated Linux process state (file descriptors, cwd, PRNG, TID).
+/// Per-guest emulated Linux process state (file descriptors, cwd, TID).
 pub struct LinuxEmuState {
     pub pid: u32,
     pub cwd: String,
     fds: Vec<Option<GuestFd>>,
-    rng_state: u64,
     clear_child_tid: u64,
 }
 
@@ -281,22 +280,12 @@ impl LinuxEmuState {
             fd_flags: 0,
             open_flags: O_WRONLY as u32,
         });
-        let seed = cairn::std::time::now_ns() ^ ((pid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         Self {
             pid,
             cwd: String::from("/"),
             fds,
-            rng_state: seed.max(1),
             clear_child_tid: 0,
         }
-    }
-
-    fn next_rand_u64(&mut self) -> u64 {
-        self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.rng_state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
     }
 
     fn alloc_fd(&mut self, min_fd: usize, entry: GuestFd) -> Result<i64, i64> {
@@ -540,13 +529,7 @@ impl LinuxEmuState {
             },
             1 => 0,
             2 => {
-                let mut i = 0;
-                while i < capped {
-                    let r = self.next_rand_u64().to_le_bytes();
-                    let take = (capped - i).min(8);
-                    tmp[i..i + take].copy_from_slice(&r[..take]);
-                    i += take;
-                }
+                cairn::std::random::fill_bytes(&mut tmp[..capped]);
                 capped
             }
             3 => {
@@ -1024,13 +1007,7 @@ impl LinuxEmuState {
     fn sys_getrandom(&mut self, mem: &GuestMem, buf_va: u64, len: usize) -> i64 {
         let capped = len.min(MAX_IO_CHUNK);
         let mut buf = vec![0u8; capped];
-        let mut i = 0usize;
-        while i < capped {
-            let r = self.next_rand_u64().to_le_bytes();
-            let take = (capped - i).min(8);
-            buf[i..i + take].copy_from_slice(&r[..take]);
-            i += take;
-        }
+        cairn::std::random::fill_bytes(&mut buf);
         if mem.write_guest(buf_va, &buf).is_err() {
             return EFAULT;
         }

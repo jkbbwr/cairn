@@ -36,26 +36,27 @@ pub use sntp::{
 };
 pub use stack::{NetStack, TcpState};
 pub use tls::{
-    AEAD_TAG_LEN, SIG_SCHEME_ECDSA_SECP256R1_SHA256, SIG_SCHEME_ECDSA_SECP384R1_SHA384,
-    SIG_SCHEME_ED25519, Sha256, Sha384, Sha512, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384,
-    TLS_CHACHA20_POLY1305_SHA256, Tls13Client, TlsState, TlsVerifyMode, X25519_BASEPOINT,
-    aes128_encrypt_block, aes128_gcm_open, aes128_gcm_seal, aes256_encrypt_block, aes256_gcm_open,
-    aes256_gcm_seal, chacha20_block, chacha20_poly1305_open, chacha20_poly1305_seal, chacha20_xor,
-    derive_secret, derive_secret_sha384, ecdsa_p256_verify, ecdsa_p256_verify_digest,
-    ecdsa_p384_verify, ecdsa_p384_verify_message, ecdsa_p384_verify_slices, ed25519_public_key,
-    ed25519_sign, ed25519_verify, hkdf_expand, hkdf_expand_label, hkdf_expand_label_sha384,
-    hkdf_expand_sha384, hkdf_extract, hkdf_extract_sha384, hmac_sha256, hmac_sha384, poly1305_mac,
-    sha256, sha384, sha512, tls13_server_cert_verify_input, tls13_server_cert_verify_input_sha384,
-    x25519, x25519_public_key,
+    AEAD_TAG_LEN, HELLO_RETRY_REQUEST_RANDOM, SIG_SCHEME_ECDSA_SECP256R1_SHA256,
+    SIG_SCHEME_ECDSA_SECP384R1_SHA384, SIG_SCHEME_ED25519, Sha256, Sha384, Sha512,
+    TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, Tls13Client,
+    TlsError, TlsState, TlsVerifyMode, X25519_BASEPOINT, aes128_encrypt_block, aes128_gcm_open,
+    aes128_gcm_seal, aes256_encrypt_block, aes256_gcm_open, aes256_gcm_seal, chacha20_block,
+    chacha20_poly1305_open, chacha20_poly1305_seal, chacha20_xor, derive_secret,
+    derive_secret_sha384, ecdsa_p256_verify, ecdsa_p256_verify_digest, ecdsa_p384_verify,
+    ecdsa_p384_verify_message, ecdsa_p384_verify_slices, ed25519_public_key, ed25519_sign,
+    ed25519_verify, hkdf_expand, hkdf_expand_label, hkdf_expand_label_sha384, hkdf_expand_sha384,
+    hkdf_extract, hkdf_extract_sha384, hmac_sha256, hmac_sha384, poly1305_mac, sha256, sha384,
+    sha512, tls13_server_cert_verify_input, tls13_server_cert_verify_input_sha384, x25519,
+    x25519_public_key,
 };
 pub use virtio_net::{
     BAR_MAP_STRIDE, DEFAULT_DMA_IOVA, DEFAULT_MAC, DMA_LEN, MAX_FRAME_LEN, NET_BUF_SIZE,
     NetDevice, VIRTIO_NET_HDR_LEN, VirtioNetDriver,
 };
 pub use x509::{
-    DerElem, DerReader, SignatureAlgorithm, SubjectPublicKey, X509Certificate,
+    DerElem, DerReader, SignatureAlgorithm, SubjectPublicKey, X509Certificate, X509Error,
     dns_hostname_matches, parse_ecdsa_sig_der, parse_ecdsa_sig_der_48, parse_x509_time,
-    verify_cert_chain,
+    verify_cert_chain, verify_cert_chain_detailed,
 };
 
 #[cfg(test)]
@@ -389,7 +390,7 @@ mod tests {
         }
 
         let resp = client
-            .https_get(
+            .https_get_insecure(
                 Ipv4Addr::QEMU_GATEWAY,
                 443,
                 "secure.cairn.os",
@@ -432,7 +433,7 @@ mod tests {
                     }
                 },
             )
-            .expect("https_get over loopback TCP");
+            .expect("https_get_insecure over loopback TCP");
 
         assert!(tls_srv.handshake_done);
         assert!(responded);
@@ -611,9 +612,11 @@ mod tests {
         assert!(!DEFAULT_ROOT_CAS.is_empty());
         assert_eq!(default_root_ca_ders().len(), DEFAULT_ROOT_CAS.len());
 
-        // 1. Default strict verification MUST reject a self-signed cert not chained to DEFAULT_ROOT_CAS.
+        // 1. Default strict verification via https_get() MUST reject a self-signed cert
+        // not chained to DEFAULT_ROOT_CAS.
         {
             let (mut client, mut server) = make_paired_stacks();
+            client.set_wall_clock_unix_secs(TEST_NOW_UNIX);
             server.tcp_listen(443);
 
             let mut tls_srv =
@@ -623,13 +626,12 @@ mod tests {
             let entropy = [0x99u8; 64];
 
             let err = client
-                .https_get_default_strict(
+                .https_get(
                     Ipv4Addr::QEMU_GATEWAY,
                     443,
                     "selfsigned.cairn.os",
                     "/",
                     entropy,
-                    TEST_NOW_UNIX,
                     128,
                     || {
                         let _ = server.poll_once();
@@ -651,7 +653,7 @@ mod tests {
                         }
                     },
                 )
-                .expect_err("default strict TLS must reject self-signed cert");
+                .expect_err("https_get must default to strict TLS and reject self-signed cert");
             assert_eq!(err, cairn_abi::errno::ERR_PERM);
         }
 

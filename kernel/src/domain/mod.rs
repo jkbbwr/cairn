@@ -68,6 +68,10 @@ pub(super) const AUTO_VA_LIMIT: u64 = 0x0000_0008_0000_0000;
 const MAX_AUTO_VMAS: usize = 1024;
 /// Upper bound on concurrent pending `OP_WAIT_ANY` operations per domain.
 const MAX_PENDING_WAIT_ANY: usize = 8;
+/// Upper bound on registered demand-zero anonymous VA ranges per domain.
+pub(super) const MAX_ANON_RANGES: usize = 64;
+/// Upper bound on concurrent domain-local `OP_FUTEX` waiters per domain.
+pub(super) const MAX_FUTEX_WAITERS: usize = 64;
 /// Upper bound on buffered console RX bytes for lossless `OP_WAIT_ANY` readiness polling.
 const MAX_CONSOLE_RX_BUF: usize = 256;
 
@@ -126,8 +130,8 @@ const INIT_PIE_ASLR_SLOTS: u64 = 65_536; // 256 MiB page-aligned PIE window: [0x
 
 #[inline]
 fn init_pie_base_va() -> u64 {
-    // SplitMix64 mixing monotonic clock for per-boot page-aligned PIE load-base ASLR.
-    let mut z = crate::arch::monotonic_ns() ^ 0xA076_1D64_78BD_642F;
+    // Mix kernel CSPRNG + monotonic clock for per-boot page-aligned PIE load-base ASLR.
+    let mut z = crate::rng::next_u64() ^ crate::arch::monotonic_ns() ^ 0xA076_1D64_78BD_642F;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
@@ -141,8 +145,9 @@ const USER_STACK_ASLR_SLOTS: u64 = 256; // 1 MiB page-aligned ASLR slide window
 
 #[inline]
 fn domain_stack_base_va(domain_id: u32) -> u64 {
-    // SplitMix64 mixing monotonic clock + domain ID for per-domain page-aligned stack ASLR.
-    let mut z = crate::arch::monotonic_ns()
+    // Mix kernel CSPRNG + monotonic clock + domain ID for per-domain page-aligned stack ASLR.
+    let mut z = crate::rng::next_u64()
+        ^ crate::arch::monotonic_ns()
         ^ (domain_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -207,10 +212,45 @@ enum VCoreState {
     Dead,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MemMapping {
+    pub(super) domain_id: u32,
+    pub(super) va: u64,
+    pub(super) pages: usize,
+    pub(super) rights: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SlabMapping {
+    pub(super) domain_id: u32,
+    pub(super) va: u64,
+    pub(super) pages: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct IommuMapping {
+    pub(super) iommu_dom_id: u32,
+    pub(super) iova: u64,
+    pub(super) phys: u64,
+    pub(super) owner_domain_id: u32,
+    pub(super) mem_obj_id: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FutexWaiter {
+    pub(super) vcore_idx: usize,
+    pub(super) uaddr: u64,
+    pub(super) user_data: u64,
+    pub(super) deadline_ns: u64,
+}
+
 struct MemoryObject {
     id: u64,
     pages: Vec<PhysAddr>,
     owner_quota: QuotaId,
+    mappings: Vec<MemMapping>,
+    dma_pin_count: u32,
+    revoked: bool,
 }
 
 struct StandaloneSlab {
@@ -219,6 +259,7 @@ struct StandaloneSlab {
     pages: usize,
     meta: BufferSlabMeta,
     owner_quota: QuotaId,
+    mappings: Vec<SlabMapping>,
 }
 
 #[derive(Clone, Copy)]
@@ -314,7 +355,9 @@ impl VmaAllocator {
         }
 
         self.nonce = self.nonce.wrapping_add(1);
-        let mix = splitmix64(entropy ^ self.nonce.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mix = splitmix64(
+            entropy ^ crate::rng::next_u64() ^ self.nonce.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        );
         let gap_pages = (mix % 64) + 1; // 1..=64 guard pages
         let gap_bytes = gap_pages * (PAGE_SIZE as u64);
 
@@ -445,12 +488,15 @@ struct Domain {
     cspace: CSpace,
     vcores: Vec<VCoreSlot>,
     owned_frames: Vec<PhysAddr>,
+    boot_module_frames: Vec<PhysAddr>,
+    boot_pa: PhysAddr,
     page_tables_freed: bool,
     sys_prod_pa: PhysAddr,
     sys_cons_pa: PhysAddr,
     bitmap_pa: PhysAddr,
     telemetry_pa: PhysAddr,
     flight_pa: PhysAddr,
+    observer_maps: Vec<(u32, u64)>,
     slab_pa: PhysAddr,
     slab_meta: BufferSlabMeta,
     sys_consumer: RingConsumer,
@@ -465,6 +511,7 @@ struct Domain {
     stack_top_va: u64,
     vma: VmaAllocator,
     pending_wait_any: Vec<PendingWaitAny>,
+    futex_waiters: Vec<FutexWaiter>,
 }
 
 impl Domain {
@@ -583,8 +630,8 @@ struct KernelRuntime {
     earliest_dma_drain_deadline_ns: u64,
     /// Earliest pending escrow grant TTL deadline (`u64::MAX` when `escrow` is empty).
     earliest_escrow_expiry_ns: u64,
-    /// Active IOMMU page mappings: `(iommu_dom_id, iova, phys, owner_domain_id)`.
-    iommu_mappings: Vec<(u32, u64, u64, u32)>,
+    /// Active IOMMU page mappings (tracked with backing `MemoryObject` ID for DMA pinning).
+    iommu_mappings: Vec<IommuMapping>,
     /// Mapping from `iommu_dom_id` -> enumerated PCIe `dev_idx` (for forced FLR on drain timeout).
     iommu_devices: Vec<(u32, usize)>,
     memory_objects: Vec<MemoryObject>,
@@ -707,6 +754,11 @@ impl KernelRuntime {
                     has_console_waiters = true;
                 }
             }
+            for fw in &dom.futex_waiters {
+                if fw.deadline_ns > 0 {
+                    earliest_deadline = earliest_deadline.min(fw.deadline_ns);
+                }
+            }
             for vc in &dom.vcores {
                 match vc.state {
                     VCoreState::Runnable if vc.running_on.is_none() => {
@@ -773,11 +825,78 @@ impl KernelRuntime {
         {
             return true;
         }
-        if self
-            .domains
-            .iter()
-            .any(|d| !d.is_dead() && d.owned_frames.contains(&pa))
-        {
+        if self.domains.iter().any(|d| {
+            !d.is_dead() && (d.owned_frames.contains(&pa) || d.boot_module_frames.contains(&pa))
+        }) {
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn unmap_memory_object_mappings(&mut self, mappings: &[MemMapping]) -> bool {
+        let mut unmapped_any = false;
+        for m in mappings {
+            if let Some(didx) = self.find_domain_idx(m.domain_id) {
+                if self.domains[didx].is_dead() {
+                    continue;
+                }
+                let asid = self.domains[didx].vspace.asid();
+                for p in 0..m.pages {
+                    let _ = self.domains[didx]
+                        .vspace
+                        .unmap_page(m.va + (p * PAGE_SIZE) as u64);
+                }
+                self.domains[didx].free_auto_va(m.va, (m.pages * PAGE_SIZE) as u64);
+                VSpace::flush_asid(asid);
+                unmapped_any = true;
+            }
+        }
+        unmapped_any
+    }
+
+    pub(super) fn unmap_slab_mappings(&mut self, mappings: &[SlabMapping]) -> bool {
+        let mut unmapped_any = false;
+        for m in mappings {
+            if let Some(didx) = self.find_domain_idx(m.domain_id) {
+                if self.domains[didx].is_dead() {
+                    continue;
+                }
+                let asid = self.domains[didx].vspace.asid();
+                for p in 0..m.pages {
+                    let _ = self.domains[didx]
+                        .vspace
+                        .unmap_page(m.va + (p * PAGE_SIZE) as u64);
+                }
+                self.domains[didx].free_auto_va(m.va, (m.pages * PAGE_SIZE) as u64);
+                VSpace::flush_asid(asid);
+                unmapped_any = true;
+            }
+        }
+        unmapped_any
+    }
+
+    /// Decrements a `MemoryObject`'s DMA pin count and retires its frames if it was already
+    /// revoked and this was the last active DMA pin.
+    pub(super) fn unpin_memory_object_dma(&mut self, mem_id: u64) -> bool {
+        if mem_id == 0 {
+            return false;
+        }
+        let Some(pos) = self.memory_objects.iter().position(|m| m.id == mem_id) else {
+            return false;
+        };
+        self.memory_objects[pos].dma_pin_count =
+            self.memory_objects[pos].dma_pin_count.saturating_sub(1);
+        if self.memory_objects[pos].dma_pin_count == 0 && self.memory_objects[pos].revoked {
+            let mem = self.memory_objects.swap_remove(pos);
+            if self.unmap_memory_object_mappings(&mem.mappings) {
+                crate::arch::tlb_shootdown_all();
+            }
+            let refund_bytes = (mem.pages.len() * PAGE_SIZE) as u64;
+            for pa in mem.pages {
+                self.qsbr
+                    .retire(RetiredItem::QuarantinedFrame { phys: pa.0, pages: 1 });
+            }
+            self.quotas.refund(mem.owner_quota, refund_bytes);
             return true;
         }
         false
@@ -809,17 +928,26 @@ impl KernelRuntime {
 
     fn reclaim_quota_backed_objects(&mut self, qid: QuotaId) {
         let mut i = 0usize;
-        let mut retired_any = false;
+        let mut unmapped_any = false;
+        let mut retire_frames: Vec<(u64, u32)> = Vec::new();
         while i < self.memory_objects.len() {
             if self.memory_objects[i].owner_quota == qid {
-                let mem = self.memory_objects.swap_remove(i);
-                let refund_bytes = (mem.pages.len() * PAGE_SIZE) as u64;
-                for pa in mem.pages {
-                    self.qsbr
-                        .retire(RetiredItem::QuarantinedFrame { phys: pa.0, pages: 1 });
+                let mappings = core::mem::take(&mut self.memory_objects[i].mappings);
+                if self.unmap_memory_object_mappings(&mappings) {
+                    unmapped_any = true;
                 }
-                self.quotas.refund(qid, refund_bytes);
-                retired_any = true;
+                if self.memory_objects[i].dma_pin_count > 0 {
+                    // Defer physical frame reclamation until all active DMA pins release.
+                    self.memory_objects[i].revoked = true;
+                    i += 1;
+                } else {
+                    let mem = self.memory_objects.swap_remove(i);
+                    let refund_bytes = (mem.pages.len() * PAGE_SIZE) as u64;
+                    for pa in mem.pages {
+                        retire_frames.push((pa.0, 1));
+                    }
+                    self.quotas.refund(qid, refund_bytes);
+                }
             } else {
                 i += 1;
             }
@@ -828,18 +956,21 @@ impl KernelRuntime {
         if STANDALONE_SLAB_PAGES.load(Ordering::Acquire) > 0 {
             let removed_slabs = IPC_STATE.lock().take_slabs_for_quota(qid);
             for slab in removed_slabs {
+                if self.unmap_slab_mappings(&slab.mappings) {
+                    unmapped_any = true;
+                }
                 let refund_bytes = (slab.pages * PAGE_SIZE) as u64;
-                self.qsbr.retire(RetiredItem::QuarantinedFrame {
-                    phys: slab.slab_pa.0,
-                    pages: slab.pages as u32,
-                });
+                retire_frames.push((slab.slab_pa.0, slab.pages as u32));
                 self.quotas.refund(qid, refund_bytes);
-                retired_any = true;
             }
         }
 
-        if retired_any {
+        if unmapped_any || !retire_frames.is_empty() {
             crate::arch::tlb_shootdown_all();
+        }
+        for (phys, pages) in retire_frames {
+            self.qsbr
+                .retire(RetiredItem::QuarantinedFrame { phys, pages });
         }
     }
 
@@ -849,10 +980,30 @@ impl KernelRuntime {
         }
         self.domains[didx].page_tables_freed = true;
         let qid = self.domains[didx].quota_id;
+
+        // Unmap any observer mappings of this dead domain's telemetry/flight pages BEFORE
+        // issuing the TLB shootdown and retiring `owned_frames`.
+        let obs_maps: Vec<(u32, u64)> = self.domains[didx].observer_maps.drain(..).collect();
+        for (obs_dom_id, obs_va) in obs_maps {
+            if let Some(obs_idx) = self.find_domain_idx(obs_dom_id) {
+                if !self.domains[obs_idx].is_dead() {
+                    let _ = self.domains[obs_idx].vspace.unmap_page(obs_va);
+                    self.domains[obs_idx].free_auto_va(obs_va, PAGE_SIZE as u64);
+                    let asid = self.domains[obs_idx].vspace.asid();
+                    VSpace::flush_asid(asid);
+                }
+            }
+        }
+
         crate::arch::tlb_shootdown_all();
         self.domains[didx].vspace.free_page_tables();
         let frames: Vec<PhysAddr> = self.domains[didx].owned_frames.drain(..).collect();
         for pa in frames {
+            self.qsbr
+                .retire(RetiredItem::QuarantinedFrame { phys: pa.0, pages: 1 });
+        }
+        let mod_frames: Vec<PhysAddr> = self.domains[didx].boot_module_frames.drain(..).collect();
+        for pa in mod_frames {
             self.qsbr
                 .retire(RetiredItem::QuarantinedFrame { phys: pa.0, pages: 1 });
         }
@@ -884,7 +1035,44 @@ impl KernelRuntime {
         let me = crate::arch::current_cpu().cpu_id;
         self.domains[didx].sqpoll_enabled = false;
         self.domains[didx].pending_wait_any.clear();
+        self.domains[didx].futex_waiters.clear();
         sqpoll::unregister_domain(did);
+        for mem in &mut self.memory_objects {
+            mem.mappings.retain(|m| m.domain_id != did);
+        }
+        for dom in &mut self.domains {
+            if dom.id != did {
+                dom.observer_maps.retain(|&(obs_id, _)| obs_id != did);
+            }
+        }
+        // Unmap and unpin any IOMMU mappings owned by this dying domain so pinned
+        // `MemoryObject`s can drain cleanly once the driver exits.
+        let mut owned_iommu: Vec<IommuMapping> = Vec::new();
+        self.iommu_mappings.retain(|m| {
+            if m.owner_domain_id == did {
+                owned_iommu.push(*m);
+                false
+            } else {
+                true
+            }
+        });
+        if !owned_iommu.is_empty() {
+            let mut synced_doms: Vec<u32> = Vec::new();
+            hw::iommu::with_backend(|be| {
+                for m in &owned_iommu {
+                    let _ = be.unmap_page(m.iommu_dom_id, m.iova);
+                    if !synced_doms.contains(&m.iommu_dom_id) {
+                        synced_doms.push(m.iommu_dom_id);
+                    }
+                }
+                for dom_id in synced_doms {
+                    be.sync_iotlb(dom_id);
+                }
+            });
+            for m in owned_iommu {
+                let _ = self.unpin_memory_object_dma(m.mem_obj_id);
+            }
+        }
         for vc in &mut self.domains[didx].vcores {
             vc.state = VCoreState::Dead;
             if let Some(cpu) = vc.running_on {
@@ -1023,9 +1211,9 @@ impl KernelRuntime {
         telem
             .sqpoll_total_ops
             .store(sqpoll::total_serviced(), Ordering::Relaxed);
-        telem
-            .uptime_ns
-            .store(crate::arch::monotonic_ns(), Ordering::Relaxed);
+        let now_ns = crate::arch::monotonic_ns();
+        telem.uptime_ns.store(now_ns, Ordering::Relaxed);
+        crate::vdso::update_fallback_mono(now_ns);
     }
 
     fn module_tag(path: &str) -> u32 {
@@ -1060,33 +1248,74 @@ impl KernelRuntime {
 
         let mut vspace = VSpace::new(asid).ok_or(errno::ERR_NOMEM)?;
         let mut owned_frames: Vec<PhysAddr> = Vec::with_capacity(USER_STACK_PAGES + 8);
+        let mut charged_bytes: u64 = 0;
+
+        // Rollback helper invoked on any pre-push allocation/quota/map failure so
+        // page tables, physical frames, and quota charges are never leaked.
+        let rollback = |quotas: &mut MemoryQuotaTable,
+                        mut vs: VSpace,
+                        frames: Vec<PhysAddr>,
+                        charged: u64| {
+            vs.free_page_tables();
+            for pa in frames {
+                frame::free_frame(pa);
+            }
+            if charged > 0 {
+                quotas.refund(quota_id, charged);
+            }
+        };
+
+        // Charge upfront quota for initial stack + System Ring/bitmap + optional standalone slab
+        // BEFORE allocating physical frames.
+        let upfront_pages = USER_STACK_PAGES + 3 + if ipc_group_id.is_none() { 2 } else { 0 };
+        let upfront_bytes = (upfront_pages * PAGE_SIZE) as u64;
+        if let Err(e) = self.quotas.charge(quota_id, upfront_bytes) {
+            rollback(&mut self.quotas, vspace, owned_frames, charged_bytes);
+            return Err(e);
+        }
+        charged_bytes += upfront_bytes;
 
         // Map 64 KiB user stack with per-domain page-aligned ASLR slide (leaving guard page below).
         let stack_base_va = domain_stack_base_va(id);
         let stack_top_va = stack_base_va + (USER_STACK_PAGES * PAGE_SIZE) as u64;
         for p in 0..USER_STACK_PAGES {
-            let pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+            let Some(pa) = frame::alloc_frame() else {
+                rollback(&mut self.quotas, vspace, owned_frames, charged_bytes);
+                return Err(errno::ERR_NOMEM);
+            };
             owned_frames.push(pa);
-            self.quotas.charge(quota_id, PAGE_SIZE as u64)?;
-            vspace.map_page(
+            if let Err(e) = vspace.map_page(
                 stack_base_va + (p * PAGE_SIZE) as u64,
                 pa,
                 MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
-            )?;
+            ) {
+                rollback(&mut self.quotas, vspace, owned_frames, charged_bytes);
+                return Err(e);
+            }
         }
 
         // Allocate asymmetric System Ring pages + RW ActiveBitmap page + telemetry/flight pages.
-        let sys_prod_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-        let sys_cons_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-        let bitmap_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-        let telemetry_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-        let flight_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-        owned_frames.push(sys_prod_pa);
-        owned_frames.push(sys_cons_pa);
-        owned_frames.push(bitmap_pa);
-        owned_frames.push(telemetry_pa);
-        owned_frames.push(flight_pa);
-        self.quotas.charge(quota_id, (3 * PAGE_SIZE) as u64)?;
+        let alloc_or_err = |owned: &mut Vec<PhysAddr>| -> Result<PhysAddr, i64> {
+            let pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+            owned.push(pa);
+            Ok(pa)
+        };
+        let (sys_prod_pa, sys_cons_pa, bitmap_pa, telemetry_pa, flight_pa) =
+            match (|| -> Result<_, i64> {
+                Ok((
+                    alloc_or_err(&mut owned_frames)?,
+                    alloc_or_err(&mut owned_frames)?,
+                    alloc_or_err(&mut owned_frames)?,
+                    alloc_or_err(&mut owned_frames)?,
+                    alloc_or_err(&mut owned_frames)?,
+                ))
+            })() {
+                Ok(v) => v,
+                Err(e) => {
+                    rollback(&mut self.quotas, vspace, owned_frames, charged_bytes);
+                    return Err(e);
+                }
+            };
 
         // Initialize DomainTelemetry and FlightRecorderPage in-place on the zeroed frames
         // (matching `DomainTelemetry::new(id, trust_tier as u32)` and `FlightRecorderPage::new()`
@@ -1099,20 +1328,27 @@ impl KernelRuntime {
             fl.capacity = FLIGHT_RECORDER_SLOTS as u32;
         }
 
-        vspace.map_page(
-            SYS_PROD_VA,
-            sys_prod_pa,
-            MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
-        )?;
-        vspace.map_page(SYS_CONS_VA, sys_cons_pa, MapFlags::USER | MapFlags::READ)?;
-        vspace.map_page(
-            ACTIVE_BITMAP_VA,
-            bitmap_pa,
-            MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
-        )?;
+        let sys_map_res = (|| -> Result<(), i64> {
+            vspace.map_page(
+                SYS_PROD_VA,
+                sys_prod_pa,
+                MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+            )?;
+            vspace.map_page(SYS_CONS_VA, sys_cons_pa, MapFlags::USER | MapFlags::READ)?;
+            vspace.map_page(
+                ACTIVE_BITMAP_VA,
+                bitmap_pa,
+                MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+            )?;
+            Ok(())
+        })();
+        if let Err(e) = sys_map_res {
+            rollback(&mut self.quotas, vspace, owned_frames, charged_bytes);
+            return Err(e);
+        }
 
         // Allocate or attach BufferSlab and optional asymmetric peer SPSC ring.
-        let (peer_prod_va, peer_cons_va, peer_sq_va, peer_cq_va, peer_ring_len, slab_pa, slab_meta, is_producer, peer_db_cap, ep_cap, ipc_group_idx) =
+        let ipc_setup_res = (|| -> Result<_, i64> {
             if let Some(gid) = ipc_group_id {
                 let is_prod = role == SPAWN_ROLE_IPC_PRODUCER;
                 let (gidx, peer_prod_pa, peer_cons_pa, slab_pa, slab_meta) = {
@@ -1147,7 +1383,7 @@ impl KernelRuntime {
                 vspace.map_page(PEER_PROD_VA, peer_prod_pa, prod_flags)?;
                 vspace.map_page(PEER_CONS_VA, peer_cons_pa, cons_flags)?;
 
-                (
+                Ok((
                     PEER_PROD_VA as usize,
                     PEER_CONS_VA as usize,
                     (PEER_PROD_VA + 64) as usize,
@@ -1159,29 +1395,54 @@ impl KernelRuntime {
                     CAP_PEER_DOORBELL.raw(),
                     CAP_ENDPOINT.raw(),
                     Some(gidx),
-                )
+                ))
             } else {
                 // Standalone domain (e.g. Root Supervisor `init`) gets a private 2-slot BufferSlab (8 KiB).
                 let slab_pa = frame::alloc_contiguous(2).ok_or(errno::ERR_NOMEM)?;
                 owned_frames.push(slab_pa);
                 owned_frames.push(PhysAddr(slab_pa.0 + PAGE_SIZE as u64));
-                self.quotas.charge(quota_id, (2 * PAGE_SIZE) as u64)?;
                 let slab_meta = BufferSlabMeta::new(1, 1, slab_pa.0, SLAB_SLOT_SIZE, 2)?;
-                (0, 0, 0, 0, 0, slab_pa, slab_meta, false, 0, 0, None)
-            };
+                Ok((0, 0, 0, 0, 0, slab_pa, slab_meta, false, 0, 0, None))
+            }
+        })();
+        let (
+            peer_prod_va,
+            peer_cons_va,
+            peer_sq_va,
+            peer_cq_va,
+            peer_ring_len,
+            slab_pa,
+            slab_meta,
+            is_producer,
+            peer_db_cap,
+            ep_cap,
+            ipc_group_idx,
+        ) = match ipc_setup_res {
+            Ok(v) => v,
+            Err(e) => {
+                rollback(&mut self.quotas, vspace, owned_frames, charged_bytes);
+                return Err(e);
+            }
+        };
 
         let slab_pages = (slab_meta.total_bytes() as usize + PAGE_SIZE - 1) / PAGE_SIZE;
         for p in 0..slab_pages {
             let pa = PhysAddr(slab_pa.0 + (p * PAGE_SIZE) as u64);
-            vspace.map_page(
+            if let Err(e) = vspace.map_page(
                 SLAB_VA + (p * PAGE_SIZE) as u64,
                 pa,
                 MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
-            )?;
+            ) {
+                rollback(&mut self.quotas, vspace, owned_frames, charged_bytes);
+                return Err(e);
+            }
         }
 
         // Map read-only UserBootstrap page at USER_BOOTSTRAP_VA.
-        let boot_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+        let Some(boot_pa) = frame::alloc_frame() else {
+            rollback(&mut self.quotas, vspace, owned_frames, charged_bytes);
+            return Err(errno::ERR_NOMEM);
+        };
         owned_frames.push(boot_pa);
         let boot_desc = UserBootstrap {
             sys_prod_va: SYS_PROD_VA as usize,
@@ -1210,11 +1471,14 @@ impl KernelRuntime {
         unsafe {
             (frame::phys_to_virt(boot_pa) as *mut UserBootstrap).write(boot_desc);
         }
-        vspace.map_page(
+        if let Err(e) = vspace.map_page(
             USER_BOOTSTRAP_VA as u64,
             boot_pa,
             MapFlags::USER | MapFlags::READ,
-        )?;
+        ) {
+            rollback(&mut self.quotas, vspace, owned_frames, charged_bytes);
+            return Err(e);
+        }
 
         let sys_prod_ptr =
             NonNull::new(frame::phys_to_virt(sys_prod_pa) as *mut ProducerControl).unwrap();
@@ -1250,12 +1514,15 @@ impl KernelRuntime {
                 last_cpu: None,
             }],
             owned_frames,
+            boot_module_frames: Vec::new(),
+            boot_pa,
             page_tables_freed: false,
             sys_prod_pa,
             sys_cons_pa,
             bitmap_pa,
             telemetry_pa,
             flight_pa,
+            observer_maps: Vec::new(),
             slab_pa,
             slab_meta,
             sys_consumer,
@@ -1270,6 +1537,7 @@ impl KernelRuntime {
             stack_top_va,
             vma: VmaAllocator::new(),
             pending_wait_any: Vec::new(),
+            futex_waiters: Vec::new(),
         });
         self.sync_domain_quota_telemetry(idx);
         if let Some(meta) = domain_meta(id) {
@@ -1287,78 +1555,93 @@ impl KernelRuntime {
         } else {
             cap_rights::READ | cap_rights::WRITE
         };
-        let _ = self.insert_cap_at(
-            idx,
-            CapId::SELF_DOMAIN,
-            CapKind::Domain,
-            id as u64,
-            cap_rights::READ | cap_rights::INSPECT,
-            None,
-        )?;
-        let _ = self.insert_cap_at(
-            idx,
-            CapId::SELF_QUOTA,
-            CapKind::MemoryQuota,
-            quota_id.raw() as u64,
-            quota_rights,
-            None,
-        )?;
-        let _ = self.insert_cap_at(
-            idx,
-            CapId::SELF_SYSTEM_RING,
-            CapKind::RingEndpoint,
-            id as u64,
-            ring_rights,
-            None,
-        )?;
+        let cap_init_res: Result<(), i64> = (|| {
+            let _ = self.insert_cap_at(
+                idx,
+                CapId::SELF_DOMAIN,
+                CapKind::Domain,
+                id as u64,
+                cap_rights::READ | cap_rights::INSPECT,
+                None,
+            )?;
+            let _ = self.insert_cap_at(
+                idx,
+                CapId::SELF_QUOTA,
+                CapKind::MemoryQuota,
+                quota_id.raw() as u64,
+                quota_rights,
+                None,
+            )?;
+            let _ = self.insert_cap_at(
+                idx,
+                CapId::SELF_SYSTEM_RING,
+                CapKind::RingEndpoint,
+                id as u64,
+                ring_rights,
+                None,
+            )?;
 
-        // Wire IPC group Doorbells and CapEndpoint if spawned into a paired group.
-        if let Some(gidx) = ipc_group_idx {
-            let (ep_id, peer_db_idx, tap_active) = {
-                let mut ipc = IPC_STATE.lock();
-                let ep_id = ipc.ipc_groups[gidx].endpoint_obj_id;
-                let tap_active = ipc.ipc_groups[gidx].tap.is_some();
-                let db_to_prod = ipc.ipc_groups[gidx].db_to_producer;
-                let db_to_cons = ipc.ipc_groups[gidx].db_to_consumer;
-                if is_producer {
-                    ipc.ipc_groups[gidx].producer_domain_id = Some(id);
-                    ipc.ipc_groups[gidx].producer_ring_va = PEER_PROD_VA;
-                    ipc.doorbells[db_to_prod].target_domain_id = id;
-                    (ep_id, db_to_cons, tap_active)
+            // Wire IPC group Doorbells and CapEndpoint if spawned into a paired group.
+            if let Some(gidx) = ipc_group_idx {
+                let (ep_id, peer_db_idx, tap_active) = {
+                    let mut ipc = IPC_STATE.lock();
+                    let ep_id = ipc.ipc_groups[gidx].endpoint_obj_id;
+                    let tap_active = ipc.ipc_groups[gidx].tap.is_some();
+                    let db_to_prod = ipc.ipc_groups[gidx].db_to_producer;
+                    let db_to_cons = ipc.ipc_groups[gidx].db_to_consumer;
+                    if is_producer {
+                        ipc.ipc_groups[gidx].producer_domain_id = Some(id);
+                        ipc.ipc_groups[gidx].producer_ring_va = PEER_PROD_VA;
+                        ipc.doorbells[db_to_prod].target_domain_id = id;
+                        (ep_id, db_to_cons, tap_active)
+                    } else {
+                        ipc.ipc_groups[gidx].consumer_domain_id = Some(id);
+                        ipc.ipc_groups[gidx].consumer_ring_va = PEER_PROD_VA;
+                        ipc.doorbells[db_to_cons].target_domain_id = id;
+                        (ep_id, db_to_prod, tap_active)
+                    }
+                };
+                let db_rights = if is_producer {
+                    cap_rights::SIGNAL | cap_rights::GRANT
                 } else {
-                    ipc.ipc_groups[gidx].consumer_domain_id = Some(id);
-                    ipc.ipc_groups[gidx].consumer_ring_va = PEER_PROD_VA;
-                    ipc.doorbells[db_to_cons].target_domain_id = id;
-                    (ep_id, db_to_prod, tap_active)
+                    cap_rights::SIGNAL
+                };
+                let _ = self.insert_cap_at(
+                    idx,
+                    CAP_PEER_DOORBELL,
+                    CapKind::Doorbell,
+                    peer_db_idx as u64,
+                    db_rights,
+                    None,
+                )?;
+                let _ = self.insert_cap_at(
+                    idx,
+                    CAP_ENDPOINT,
+                    CapKind::CapEndpoint,
+                    ep_id,
+                    cap_rights::READ | cap_rights::GRANT,
+                    None,
+                )?;
+                if tap_active {
+                    self.domains[idx]
+                        .telemetry()
+                        .tap_active
+                        .store(1, Ordering::Release);
                 }
-            };
-            let db_rights = if is_producer {
-                cap_rights::SIGNAL | cap_rights::GRANT
-            } else {
-                cap_rights::SIGNAL
-            };
-            let _ = self.insert_cap_at(
-                idx,
-                CAP_PEER_DOORBELL,
-                CapKind::Doorbell,
-                peer_db_idx as u64,
-                db_rights,
-                None,
-            )?;
-            let _ = self.insert_cap_at(
-                idx,
-                CAP_ENDPOINT,
-                CapKind::CapEndpoint,
-                ep_id,
-                cap_rights::READ | cap_rights::GRANT,
-                None,
-            )?;
-            if tap_active {
-                self.domains[idx]
-                    .telemetry()
-                    .tap_active
-                    .store(1, Ordering::Release);
             }
+            Ok(())
+        })();
+        if let Err(e) = cap_init_res {
+            let other_live_shares_quota = self
+                .domains
+                .iter()
+                .enumerate()
+                .any(|(i, d)| i != idx && !d.is_dead() && d.quota_id == quota_id);
+            self.teardown_domain(idx);
+            if quota_id == QuotaId(0) || other_live_shares_quota {
+                self.quotas.refund(quota_id, charged_bytes);
+            }
+            return Err(e);
         }
 
         Ok(idx)
@@ -1551,8 +1834,11 @@ pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
         )
         .expect("failed to create root supervisor domain");
     let init_pie_base = init_pie_base_va();
-    let entry_va = elf::load_elf64(&mut rt.domains[init_idx].vspace, init_elf, init_pie_base)
-        .expect("failed to load init.elf");
+    let entry_va = {
+        let dom = &mut rt.domains[init_idx];
+        elf::load_elf64(&mut dom.vspace, init_elf, init_pie_base, &mut dom.owned_frames)
+            .expect("failed to load init.elf")
+    };
     let init_sp = rt.domains[init_idx].stack_top_va;
     rt.domains[init_idx].vcores[0].ctx =
         UserContext::new(entry_va, init_sp, USER_BOOTSTRAP_VA as u64);

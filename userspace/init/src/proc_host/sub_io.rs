@@ -313,9 +313,11 @@ impl<IO: ProcIo> ProcIo for SubCaptureProcIo<'_, IO> {
         sys: &mut SystemRing,
         next_ud: &mut u64,
         conn_id: u32,
+        max_polls: u32,
         out: &mut [u8],
     ) -> Result<usize, i64> {
-        self.inner.net_tcp_recv(sys, next_ud, conn_id, out)
+        self.inner
+            .net_tcp_recv(sys, next_ud, conn_id, max_polls, out)
     }
 
     fn net_tcp_close(

@@ -35,8 +35,11 @@ static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
 const HEAP_SIZE_BYTES: usize = 16 * 1024 * 1024;
 const RX_BUF_CAP: usize = 256;
+/// Minimum scratch buffer capacity for `RpcShellHost` RPC responses (64 KiB, well above a 4 KiB slab slot).
+const SH_SCRATCH_MIN_CAP: usize = 64 * 1024;
 
 const ADMIN_DENIAL_MSG: &str = "ERR_PERM — requires Trusted Admin Console (press Ctrl+])\n";
+const ADMIN_HINT_MSG: &str = "(requires Admin Console — press Ctrl+] to escalate)\n";
 
 fn arch_name() -> &'static str {
     #[cfg(target_arch = "aarch64")]
@@ -72,7 +75,7 @@ struct RpcShellHost {
 
 impl RpcShellHost {
     fn new(sys: SystemRing, rpc: ShellRpcClient) -> Self {
-        let cap = rpc.slab_slot_size().max(256);
+        let cap = rpc.slab_slot_size().max(SH_SCRATCH_MIN_CAP);
         Self {
             sys,
             rpc,
@@ -165,10 +168,14 @@ impl ShellHost for RpcShellHost {
     // --- Privileged Hardware & Capability Inspection (Explicitly Denied) ---
 
     fn pci_devices(&mut self) -> Vec<ShellPciDev> {
+        self.write_str("lspci: ");
+        self.write_str(ADMIN_HINT_MSG);
         Vec::new()
     }
 
     fn list_domains(&mut self) -> Vec<ShellDomainEntry> {
+        self.write_str("ps: ");
+        self.write_str(ADMIN_HINT_MSG);
         Vec::new()
     }
 
@@ -482,10 +489,19 @@ impl ShellHost for RpcShellHost {
         args: &[&str],
         props: &[(&str, &str)],
     ) -> Result<Option<i64>, i64> {
-        Ok(self
+        match self
             .rpc
-            .exec_user_program(&mut self.sys, name, args, props, None)?
-            .map(|(code, _)| code))
+            .exec_user_program(&mut self.sys, name, args, props, None)
+        {
+            Ok(opt) => Ok(opt.map(|(code, _)| code)),
+            Err(e) if e == errno::ERR_PERM => {
+                self.write_str(name);
+                self.write_str(": ");
+                self.write_str(ADMIN_HINT_MSG);
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn exec_program_capture(
@@ -501,12 +517,19 @@ impl ShellHost for RpcShellHost {
             args,
             props,
             Some(&mut self.scratch),
-        )? {
-            Some((code, n)) => {
+        ) {
+            Ok(Some((code, n))) => {
                 captured_out.push_str(&String::from_utf8_lossy(&self.scratch[..n]));
                 Ok(Some(code))
             }
-            None => Ok(None),
+            Ok(None) => Ok(None),
+            Err(e) if e == errno::ERR_PERM => {
+                self.write_str(name);
+                self.write_str(": ");
+                self.write_str(ADMIN_HINT_MSG);
+                Err(e)
+            }
+            Err(e) => Err(e),
         }
     }
 

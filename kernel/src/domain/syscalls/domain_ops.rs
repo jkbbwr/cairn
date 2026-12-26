@@ -342,13 +342,19 @@ impl KernelRuntime {
             .vspace
             .map_page(dst_va, pa, MapFlags::USER | MapFlags::READ)
         {
-            Ok(()) => Cqe {
-                user_data: sqe.user_data,
-                result: dst_va as i64,
-                flags: 0,
-                aux32: 0,
-                aux64: dst_va,
-            },
+            Ok(()) => {
+                if tidx != domain_idx {
+                    let obs_id = self.domains[domain_idx].id;
+                    self.domains[tidx].observer_maps.push((obs_id, dst_va));
+                }
+                Cqe {
+                    user_data: sqe.user_data,
+                    result: dst_va as i64,
+                    flags: 0,
+                    aux32: 0,
+                    aux64: dst_va,
+                }
+            }
             Err(e) => {
                 if auto_allocated {
                     self.domains[domain_idx].free_auto_va(dst_va, PAGE_SIZE as u64);
@@ -404,6 +410,9 @@ impl KernelRuntime {
     }
 
     pub(super) fn op_sys_telemetry_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier >= TrustTier::Untrusted {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
         let requested_va = sqe.args[0];
         if requested_va != 0 {
             if let Err(e) = validate_user_va_range(requested_va, PAGE_SIZE as u64) {
@@ -426,6 +435,52 @@ impl KernelRuntime {
             requested_va
         };
         self.refresh_system_telemetry();
+        match self.domains[domain_idx]
+            .vspace
+            .map_page(dst_va, pa, MapFlags::USER | MapFlags::READ)
+        {
+            Ok(()) => Cqe {
+                user_data: sqe.user_data,
+                result: dst_va as i64,
+                flags: 0,
+                aux32: 0,
+                aux64: dst_va,
+            },
+            Err(e) => {
+                if auto_allocated {
+                    self.domains[domain_idx].free_auto_va(dst_va, PAGE_SIZE as u64);
+                }
+                Cqe::simple(sqe.user_data, e, 0)
+            }
+        }
+    }
+
+    pub(super) fn op_clock_vdso_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier >= TrustTier::Untrusted {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let requested_va = sqe.args[0];
+        if requested_va != 0 {
+            if let Err(e) = validate_user_va_range(requested_va, PAGE_SIZE as u64) {
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+        }
+        let Some(pa) = crate::vdso::page_pa() else {
+            return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+        };
+        let auto_allocated = requested_va == 0;
+        let dst_va = if auto_allocated {
+            let entropy = crate::arch::monotonic_ns()
+                ^ (self.domains[domain_idx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ sqe.user_data;
+            match self.domains[domain_idx].alloc_auto_va(PAGE_SIZE as u64, entropy) {
+                Ok(va) => va,
+                Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+            }
+        } else {
+            requested_va
+        };
+        crate::vdso::update_fallback_mono(crate::arch::monotonic_ns());
         match self.domains[domain_idx]
             .vspace
             .map_page(dst_va, pa, MapFlags::USER | MapFlags::READ)

@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use super::{
     Sha256, Sha384, TLS_AES_256_GCM_SHA384, hkdf_expand, hkdf_expand_sha384, hkdf_extract,
-    hkdf_extract_sha384, hmac_sha256, hmac_sha384, sha256, sha384,
+    hkdf_extract_sha384, hmac_sha256, hmac_sha384, sha256, sha384, zeroize_bytes,
 };
 
 fn build_hkdf_label(out_len: usize, label: &[u8], context: &[u8]) -> Vec<u8> {
@@ -49,13 +49,42 @@ pub fn derive_secret_sha384(
     out
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum TlsSecret {
     Sha256([u8; 32]),
     Sha384([u8; 48]),
 }
 
+impl Drop for TlsSecret {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 impl TlsSecret {
+    pub(super) fn zeroize(&mut self) {
+        match self {
+            Self::Sha256(b) => zeroize_bytes(b),
+            Self::Sha384(b) => zeroize_bytes(b),
+        }
+    }
+
+    /// Advances an application traffic secret per RFC 8446 §7.2:
+    /// `application_traffic_secret_N+1 = HKDF-Expand-Label(secret_N, "traffic upd", "", Hash.length)`.
+    pub(super) fn next_traffic_secret(&self) -> Self {
+        match self {
+            Self::Sha256(s) => {
+                let mut next = [0u8; 32];
+                hkdf_expand_label(s, b"traffic upd", &[], &mut next);
+                Self::Sha256(next)
+            }
+            Self::Sha384(s) => {
+                let mut next = [0u8; 48];
+                hkdf_expand_label_sha384(s, b"traffic upd", &[], &mut next);
+                Self::Sha384(next)
+            }
+        }
+    }
     pub(super) fn zeros(use_sha384: bool) -> Self {
         if use_sha384 {
             Self::Sha384([0u8; 48])

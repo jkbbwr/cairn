@@ -11,7 +11,9 @@ mod elf;
 mod hw;
 mod kmsg;
 mod mm;
+mod rng;
 mod sqpoll;
+mod vdso;
 
 use core::panic::PanicInfo;
 
@@ -61,6 +63,15 @@ fn boot_common(info: boot::BootInfo) -> ! {
 
     arch::init_irq_and_timer();
     hw::init(info.dtb_addr, info.rsdp_addr);
+    let boot_seed = info.hhdm_offset
+        ^ info.kernel_virt_base
+        ^ info.kernel_phys_base
+        ^ info.dtb_addr.unwrap_or(0)
+        ^ info.rsdp_addr.unwrap_or(0)
+        ^ info.usable_bytes
+        ^ hw::rtc::read_wall_clock_unix_secs();
+    rng::init(boot_seed);
+    vdso::init();
     let started_aps = arch::start_secondary_cpus(domain::ap_main);
     let online = arch::online_cpu_count();
     let sched_cores = if online >= 2 { online - 1 } else { 1 };

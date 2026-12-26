@@ -10,7 +10,9 @@
 //! size-class free-lists (`16` bytes through `65536` bytes) backed by an aligned bump
 //! cursor, so `Vec`/`String`/`BTreeMap` growth and deallocation reuse memory cleanly
 //! without leaking virtual or physical space. Oversized allocations (`> 64 KiB`) are
-//! served directly from the bump cursor (with LIFO rewind on `dealloc`).
+//! page-aligned (`>= 4 KiB`) and tracked in an inline address-sorted coalescing
+//! free-list (with splitting on reuse and bump-cursor rewind when the tail frees), so
+//! out-of-order large deallocations are immediately recycled instead of leaking.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
@@ -31,14 +33,25 @@ pub const MAX_CLASS_SIZE: usize = 1 << (4 + NUM_SIZE_CLASSES - 1);
 
 const MIN_CLASS_SHIFT: u32 = 4;
 
+/// Minimum alignment and size granularity for oversized (`> 64 KiB`) allocations.
+const LARGE_BLOCK_ALIGN: usize = 4096;
+
 #[repr(C)]
 struct FreeNode {
     next: *mut FreeNode,
 }
 
+#[repr(C)]
+struct LargeFreeBlock {
+    next: *mut LargeFreeBlock,
+    size: usize,
+}
+
 const _: () = {
     assert!(core::mem::size_of::<FreeNode>() <= MIN_CLASS_SIZE);
     assert!(core::mem::align_of::<FreeNode>() <= MIN_CLASS_SIZE);
+    assert!(core::mem::size_of::<LargeFreeBlock>() <= LARGE_BLOCK_ALIGN);
+    assert!(core::mem::align_of::<LargeFreeBlock>() <= LARGE_BLOCK_ALIGN);
     assert!(MAX_CLASS_SIZE == 65536);
 };
 
@@ -48,6 +61,7 @@ struct HeapInner {
     end: usize,
     live_bytes: usize,
     free_lists: [*mut FreeNode; NUM_SIZE_CLASSES],
+    large_free_list: *mut LargeFreeBlock,
 }
 
 impl HeapInner {
@@ -58,6 +72,7 @@ impl HeapInner {
             end: 0,
             live_bytes: 0,
             free_lists: [ptr::null_mut(); NUM_SIZE_CLASSES],
+            large_free_list: ptr::null_mut(),
         }
     }
 
@@ -77,6 +92,7 @@ impl HeapInner {
         }
         self.live_bytes = 0;
         self.free_lists = [ptr::null_mut(); NUM_SIZE_CLASSES];
+        self.large_free_list = ptr::null_mut();
     }
 
     #[inline]
@@ -92,6 +108,133 @@ impl HeapInner {
         }
         self.cursor = next_cursor;
         aligned as *mut u8
+    }
+
+    fn alloc_large(&mut self, layout: Layout) -> *mut u8 {
+        let Some((req_size, req_align)) = large_alloc_params(layout) else {
+            return ptr::null_mut();
+        };
+
+        // First-fit search through the address-sorted large free-list.
+        let mut prev: *mut LargeFreeBlock = ptr::null_mut();
+        let mut curr = self.large_free_list;
+        while !curr.is_null() {
+            let addr = curr as usize;
+            // SAFETY: Every node on `large_free_list` is page-aligned (`>= 4096`),
+            // at least `LARGE_BLOCK_ALIGN` bytes, and exclusively owned inside `[base, end)`.
+            let (block_size, next) = unsafe { ((*curr).size, (*curr).next) };
+            if (addr % req_align) == 0 && block_size >= req_size {
+                let replacement = if block_size > req_size {
+                    let rem_addr = addr + req_size;
+                    let rem_node = rem_addr as *mut LargeFreeBlock;
+                    // SAFETY: Both `block_size` and `req_size` are multiples of
+                    // `LARGE_BLOCK_ALIGN`, so `rem_addr` is page-aligned and
+                    // `block_size - req_size >= LARGE_BLOCK_ALIGN >= size_of::<LargeFreeBlock>()`.
+                    unsafe {
+                        (*rem_node).size = block_size - req_size;
+                        (*rem_node).next = next;
+                    }
+                    rem_node
+                } else {
+                    next
+                };
+                if prev.is_null() {
+                    self.large_free_list = replacement;
+                } else {
+                    unsafe {
+                        (*prev).next = replacement;
+                    }
+                }
+                self.live_bytes = self.live_bytes.saturating_add(req_size);
+                return addr as *mut u8;
+            }
+            prev = curr;
+            curr = next;
+        }
+
+        let ptr = self.bump_alloc(req_size, req_align);
+        if !ptr.is_null() {
+            self.live_bytes = self.live_bytes.saturating_add(req_size);
+        }
+        ptr
+    }
+
+    fn dealloc_large(&mut self, ptr: *mut u8, layout: Layout) {
+        let Some((block_size, _)) = large_alloc_params(layout) else {
+            return;
+        };
+        let addr = ptr as usize;
+        if addr < self.base || addr >= self.end || (addr % LARGE_BLOCK_ALIGN) != 0 {
+            return;
+        }
+        self.live_bytes = self.live_bytes.saturating_sub(block_size);
+
+        // Insert into `large_free_list` in ascending address order so adjacent
+        // blocks coalesce immediately.
+        let mut prev: *mut LargeFreeBlock = ptr::null_mut();
+        let mut curr = self.large_free_list;
+        while !curr.is_null() && (curr as usize) < addr {
+            prev = curr;
+            curr = unsafe { (*curr).next };
+        }
+
+        let node = addr as *mut LargeFreeBlock;
+        // SAFETY: `addr` is page-aligned (`>= align_of::<LargeFreeBlock>()`),
+        // `block_size >= LARGE_BLOCK_ALIGN >= size_of::<LargeFreeBlock>()`, and
+        // exclusively owned by the allocator upon `dealloc`.
+        unsafe {
+            (*node).size = block_size;
+            (*node).next = curr;
+        }
+        if prev.is_null() {
+            self.large_free_list = node;
+        } else {
+            unsafe {
+                (*prev).next = node;
+            }
+        }
+
+        // Coalesce with the following block if contiguous.
+        if !curr.is_null() && addr.checked_add(block_size) == Some(curr as usize) {
+            unsafe {
+                (*node).size = (*node).size.saturating_add((*curr).size);
+                (*node).next = (*curr).next;
+            }
+        }
+
+        // Coalesce with the preceding block if contiguous.
+        let merged = if !prev.is_null()
+            && (prev as usize).checked_add(unsafe { (*prev).size }) == Some(addr)
+        {
+            unsafe {
+                (*prev).size = (*prev).size.saturating_add((*node).size);
+                (*prev).next = (*node).next;
+            }
+            prev
+        } else {
+            node
+        };
+
+        // If the coalesced tail block sits directly at `self.cursor`, pop it and
+        // rewind the bump cursor (reclaiming virtual address space cleanly).
+        unsafe {
+            if (*merged).next.is_null()
+                && (merged as usize).checked_add((*merged).size) == Some(self.cursor)
+            {
+                if self.large_free_list == merged {
+                    self.large_free_list = ptr::null_mut();
+                } else {
+                    let mut p = self.large_free_list;
+                    while !p.is_null() && (*p).next != merged {
+                        p = (*p).next;
+                    }
+                    if !p.is_null() {
+                        (*p).next = ptr::null_mut();
+                    }
+                }
+                self.cursor = merged as usize;
+            }
+        }
     }
 
     fn alloc_layout(&mut self, layout: Layout) -> *mut u8 {
@@ -117,11 +260,7 @@ impl HeapInner {
             }
             ptr
         } else {
-            let ptr = self.bump_alloc(size, layout.align());
-            if !ptr.is_null() {
-                self.live_bytes = self.live_bytes.saturating_add(size);
-            }
-            ptr
+            self.alloc_large(layout)
         }
     }
 
@@ -141,13 +280,26 @@ impl HeapInner {
             self.free_lists[idx] = node;
             self.live_bytes = self.live_bytes.saturating_sub(class_size);
         } else {
-            self.live_bytes = self.live_bytes.saturating_sub(size);
-            // Reclaim LIFO oversized allocation if it sits at the bump tip.
-            let addr = ptr as usize;
-            if addr >= self.base && addr.checked_add(size) == Some(self.cursor) {
-                self.cursor = addr;
-            }
+            self.dealloc_large(ptr, layout);
         }
+    }
+}
+
+#[inline]
+const fn large_alloc_params(layout: Layout) -> Option<(usize, usize)> {
+    let align = if layout.align() > LARGE_BLOCK_ALIGN {
+        layout.align()
+    } else {
+        LARGE_BLOCK_ALIGN
+    };
+    let min_size = if layout.size() > LARGE_BLOCK_ALIGN {
+        layout.size()
+    } else {
+        LARGE_BLOCK_ALIGN
+    };
+    match align_up(min_size, LARGE_BLOCK_ALIGN) {
+        Some(rounded) => Some((rounded, align)),
+        None => None,
     }
 }
 
@@ -526,6 +678,77 @@ mod tests {
         let big = Layout::from_size_align(8192, 8).unwrap();
         assert!(unsafe { heap.alloc(big) }.is_null());
         assert_eq!(heap.bytes_used(), 0);
+    }
+
+    #[test]
+    fn oversized_non_lifo_128k_cycles_reuse_without_bumping_cursor() {
+        // Heap is only 512 KiB; 24 cycles of 128 KiB would be 3 MiB if leaking!
+        let (_backing, heap) = make_heap::<{ 512 * 1024 }>();
+        let l128 = Layout::from_size_align(128 * 1024, 1).unwrap();
+
+        let mut a = unsafe { heap.alloc(l128) };
+        let mut b = unsafe { heap.alloc(l128) };
+        assert!(!a.is_null() && !b.is_null());
+        assert_eq!((a as usize) % LARGE_BLOCK_ALIGN, 0);
+        assert_eq!((b as usize) % LARGE_BLOCK_ALIGN, 0);
+
+        let committed = heap.bytes_committed();
+        assert_eq!(committed, 256 * 1024);
+
+        // Repeatedly free the OLDER block first (non-LIFO!) and re-allocate 128 KiB.
+        for round in 0u8..24 {
+            unsafe {
+                ptr::write_bytes(a, round.wrapping_add(1), 128 * 1024);
+                ptr::write_bytes(b, round.wrapping_add(0x80), 128 * 1024);
+                // Free `a` while `b` sits at the bump tip -> must recycle via large_free_list.
+                heap.dealloc(a, l128);
+            }
+            assert_eq!(heap.bytes_used(), 128 * 1024);
+            // Verify `b` remained intact.
+            let b_slice = unsafe { core::slice::from_raw_parts(b, 128 * 1024) };
+            assert!(b_slice.iter().all(|&x| x == round.wrapping_add(0x80)));
+
+            let c = unsafe { heap.alloc(l128) };
+            assert!(!c.is_null());
+            assert_eq!(
+                heap.bytes_committed(),
+                committed,
+                "out-of-order 128 KiB cycle must reuse large free-list without bumping cursor"
+            );
+            // Swap so the other block becomes the older non-LIFO block next round.
+            a = b;
+            b = c;
+        }
+
+        // Free both out of order (older first, then tip) -> coalescing must rewind cursor to 0!
+        unsafe {
+            heap.dealloc(a, l128);
+            heap.dealloc(b, l128);
+        }
+        assert_eq!(heap.bytes_used(), 0);
+        assert_eq!(heap.bytes_committed(), 0);
+
+        // Also test splitting a 256 KiB freed block into two 128 KiB allocations.
+        let l256 = Layout::from_size_align(256 * 1024, 4096).unwrap();
+        let big = unsafe { heap.alloc(l256) };
+        let anchor = unsafe { heap.alloc(l128) };
+        assert!(!big.is_null() && !anchor.is_null());
+        let committed_split = heap.bytes_committed();
+        assert_eq!(committed_split, 384 * 1024);
+
+        unsafe { heap.dealloc(big, l256) };
+        let s1 = unsafe { heap.alloc(l128) };
+        let s2 = unsafe { heap.alloc(l128) };
+        assert!(!s1.is_null() && !s2.is_null());
+        assert_eq!(heap.bytes_committed(), committed_split);
+
+        unsafe {
+            heap.dealloc(s1, l128);
+            heap.dealloc(s2, l128);
+            heap.dealloc(anchor, l128);
+        }
+        assert_eq!(heap.bytes_used(), 0);
+        assert_eq!(heap.bytes_committed(), 0);
     }
 
     #[test]

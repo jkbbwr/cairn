@@ -9,6 +9,9 @@
 //!   polling (anti-TOCTOU), `SVC_OP_DESCRIBE` handling, CQE retry/flush, peer doorbell
 //!   notification, and Dekker `arm_notify_and_check_empty()` idle parking.
 
+#[cfg(feature = "alloc")]
+use alloc::collections::VecDeque;
+
 use cairn_abi::{ActiveBitmap, CapId, Cqe, RingConsumer, RingProducer, Sqe, cqe_flags, enter_flags, errno};
 use cairn_rt::{ACTIVE_BITMAP_WORDS, InflightSlotSet, SlabView, SystemRing, UserBootstrap, ring_enter};
 
@@ -25,6 +28,26 @@ pub const DEFAULT_MAX_BATCH: usize = 8;
 /// Default maximum byte length written by [`RpcServer::handle_describe`].
 pub const DEFAULT_DESCRIBE_MAX_LEN: u32 = 512;
 
+/// Default bounded poll/yield iteration cap for [`RpcClient`] waits before returning
+/// [`errno::ERR_TIMEOUT`] (prevents permanent deadlock if a peer service dies).
+pub const DEFAULT_RPC_MAX_WAIT_ITERS: u32 = 200_000;
+
+/// Maximum number of out-of-order CQEs buffered inside [`RpcClient::pending_cqes`].
+#[cfg(feature = "alloc")]
+const MAX_PENDING_CQES: usize = 64;
+
+/// Fixed fallback capacity when built with `--no-default-features` (no `alloc`).
+#[cfg(not(feature = "alloc"))]
+const MAX_PENDING_CQES_NO_ALLOC: usize = 16;
+
+/// Yield stride between periodic `OP_WAIT_ANY` kernel parks on bare-metal Cairn targets.
+#[cfg(target_os = "none")]
+const WAIT_ANY_YIELD_STRIDE: u32 = 128;
+
+/// Per-park timeout (`5 ms`) used by periodic `OP_WAIT_ANY` in [`RpcClient`].
+#[cfg(target_os = "none")]
+const WAIT_ANY_TIMEOUT_NS: u64 = 5_000_000;
+
 /// Generic `#![no_std]` SPSC RPC client over a Cairn peer ring, shared `BufferSlab`,
 /// and peer wakeup `Doorbell`.
 pub struct RpcClient {
@@ -33,6 +56,11 @@ pub struct RpcClient {
     doorbell: CapId,
     next_ud: u64,
     doorbell_ud_tag: u64,
+    max_wait_iters: u32,
+    #[cfg(feature = "alloc")]
+    pending_cqes: VecDeque<Cqe>,
+    #[cfg(not(feature = "alloc"))]
+    pending_cqes: [Option<Cqe>; MAX_PENDING_CQES_NO_ALLOC],
 }
 
 impl RpcClient {
@@ -46,6 +74,11 @@ impl RpcClient {
             doorbell,
             next_ud: 0,
             doorbell_ud_tag: DEFAULT_CLIENT_DOORBELL_TAG,
+            max_wait_iters: DEFAULT_RPC_MAX_WAIT_ITERS,
+            #[cfg(feature = "alloc")]
+            pending_cqes: VecDeque::new(),
+            #[cfg(not(feature = "alloc"))]
+            pending_cqes: [None; MAX_PENDING_CQES_NO_ALLOC],
         }
     }
 
@@ -54,6 +87,72 @@ impl RpcClient {
     pub const fn with_doorbell_tag(mut self, tag: u64) -> Self {
         self.doorbell_ud_tag = tag;
         self
+    }
+
+    /// Customizes the bounded wait iteration limit before returning `Err(errno::ERR_TIMEOUT)`.
+    #[inline]
+    pub const fn with_max_wait_iters(mut self, max_iters: u32) -> Self {
+        self.max_wait_iters = if max_iters == 0 { 1 } else { max_iters };
+        self
+    }
+
+    /// Returns the number of out-of-order CQEs currently buffered in this client.
+    #[inline]
+    pub fn pending_cqe_count(&self) -> usize {
+        #[cfg(feature = "alloc")]
+        {
+            self.pending_cqes.len()
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            self.pending_cqes.iter().filter(|e| e.is_some()).count()
+        }
+    }
+
+    /// Pops a previously buffered out-of-order CQE matching `user_data`, if any.
+    #[inline]
+    pub fn pop_pending_cqe(&mut self, user_data: u64) -> Option<Cqe> {
+        #[cfg(feature = "alloc")]
+        {
+            let pos = self
+                .pending_cqes
+                .iter()
+                .position(|c| c.user_data == user_data)?;
+            self.pending_cqes.remove(pos)
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            for slot in &mut self.pending_cqes {
+                if let Some(c) = *slot
+                    && c.user_data == user_data
+                {
+                    *slot = None;
+                    return Some(c);
+                }
+            }
+            None
+        }
+    }
+
+    #[inline]
+    fn push_pending_cqe(&mut self, cqe: Cqe) {
+        #[cfg(feature = "alloc")]
+        {
+            if self.pending_cqes.len() >= MAX_PENDING_CQES {
+                let _ = self.pending_cqes.pop_front();
+            }
+            self.pending_cqes.push_back(cqe);
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            for slot in &mut self.pending_cqes {
+                if slot.is_none() {
+                    *slot = Some(cqe);
+                    return;
+                }
+            }
+            self.pending_cqes[0] = Some(cqe);
+        }
     }
 
     /// Constructs an [`RpcClient`] from a producer domain's [`UserBootstrap`] descriptor.
@@ -159,24 +258,108 @@ impl RpcClient {
         Ok(())
     }
 
-    /// Core SPSC submission, Dekker doorbell ring, and CQE wait loop.
-    fn submit_sqe_inner(
+    /// Waits with a bounded yield + periodic `OP_WAIT_ANY` loop for the CQE matching
+    /// `target_ud`, checking [`Self::pending_cqes`] first and buffering any out-of-order
+    /// CQEs instead of dropping them. Returns `Err(errno::ERR_TIMEOUT)` if the peer fails
+    /// to respond within `self.max_wait_iters`.
+    fn wait_for_cqe_inner(
         &mut self,
         sys: &mut SystemRing,
-        sys_ud: Option<&mut u64>,
-        sqe: Sqe,
+        mut sys_ud: Option<&mut u64>,
+        target_ud: u64,
     ) -> Result<Cqe, i64> {
-        let target_ud = sqe.user_data;
+        if let Some(cqe) = self.pop_pending_cqe(target_ud) {
+            let _ = sys.drain_cq(|_| {});
+            return Ok(cqe);
+        }
 
-        while self.ring.push_sqe(sqe).is_err() {
+        let max_iters = self.max_wait_iters.max(1);
+        for iter in 0..max_iters {
+            let mut matched = None;
+            let mut popped = false;
+            while let Some(cqe) = self.ring.pop_cqe() {
+                popped = true;
+                if cqe.user_data == target_ud {
+                    matched = Some(cqe);
+                    break;
+                }
+                self.push_pending_cqe(cqe);
+            }
+            if popped {
+                self.ring.commit_cq();
+            }
+            if let Some(cqe) = matched {
+                // Keep the System CQ drained of coalesced peer watch notifications.
+                let _ = sys.drain_cq(|_| {});
+                return Ok(cqe);
+            }
+
+            #[cfg(target_os = "none")]
+            if iter > 0 && (iter % WAIT_ANY_YIELD_STRIDE) == 0 {
+                // Drain stale watch notifications before parking briefly on SELF_SYSTEM_RING.
+                let _ = sys.drain_cq(|_| {});
+                let wait_ud = match sys_ud.as_deref_mut() {
+                    Some(seq) => {
+                        *seq = seq.wrapping_add(1);
+                        if *seq == 0 {
+                            *seq = 1;
+                        }
+                        *seq
+                    }
+                    None => (self.doorbell_ud_tag ^ 0x0000_8000_0000_0000) | (iter as u64),
+                };
+                let _ = sys.wait_any(
+                    [CapId::SELF_SYSTEM_RING, CapId::INVALID, CapId::INVALID],
+                    WAIT_ANY_TIMEOUT_NS,
+                    wait_ud,
+                );
+                continue;
+            }
+
+            #[cfg(not(target_os = "none"))]
+            let _ = (&mut sys_ud, iter);
+
             let _ = sys.yield_now();
             #[cfg(test)]
             std::thread::yield_now();
         }
 
+        Err(errno::ERR_TIMEOUT)
+    }
+
+    /// Waits for a completion with `target_ud` (checking buffered out-of-order CQEs first).
+    #[inline]
+    pub fn wait_for_cqe(&mut self, sys: &mut SystemRing, target_ud: u64) -> Result<Cqe, i64> {
+        self.wait_for_cqe_inner(sys, None, target_ud)
+    }
+
+    /// Core SPSC submission, Dekker doorbell ring, and bounded CQE wait loop.
+    fn submit_sqe_inner(
+        &mut self,
+        sys: &mut SystemRing,
+        mut sys_ud: Option<&mut u64>,
+        sqe: Sqe,
+    ) -> Result<Cqe, i64> {
+        let target_ud = sqe.user_data;
+
+        let mut pushed = false;
+        let max_push_iters = self.max_wait_iters.max(1);
+        for _ in 0..max_push_iters {
+            if self.ring.push_sqe(sqe).is_ok() {
+                pushed = true;
+                break;
+            }
+            let _ = sys.yield_now();
+            #[cfg(test)]
+            std::thread::yield_now();
+        }
+        if !pushed {
+            return Err(errno::ERR_TIMEOUT);
+        }
+
         // Dekker SeqCst flush: only ring peer doorbell when consumer armed SQ_NOTIFY_ON_EMPTY.
         if self.ring.flush_sq() && self.doorbell != CapId::INVALID {
-            let db_ud = match sys_ud {
+            let db_ud = match sys_ud.as_deref_mut() {
                 Some(seq) => {
                     *seq = seq.wrapping_add(1);
                     if *seq == 0 {
@@ -192,28 +375,7 @@ impl RpcClient {
             }
         }
 
-        loop {
-            let mut matched = None;
-            let mut popped = false;
-            while let Some(cqe) = self.ring.pop_cqe() {
-                popped = true;
-                if cqe.user_data == target_ud {
-                    matched = Some(cqe);
-                    break;
-                }
-            }
-            if popped {
-                self.ring.commit_cq();
-            }
-            if let Some(cqe) = matched {
-                // Keep the System CQ drained of coalesced peer watch notifications.
-                let _ = sys.drain_cq(|_| {});
-                return Ok(cqe);
-            }
-            let _ = sys.yield_now();
-            #[cfg(test)]
-            std::thread::yield_now();
-        }
+        self.wait_for_cqe_inner(sys, sys_ud, target_ud)
     }
 
     /// Submits a pre-built [`Sqe`] (including optional slab descriptors) and waits for its [`Cqe`].
@@ -880,5 +1042,52 @@ mod tests {
             RpcServer::acquire_slab_range(&slab, &mut inflight, &oob, true),
             errno::ERR_INVAL
         );
+    }
+
+    #[test]
+    fn rpc_client_times_out_when_peer_is_dead() {
+        let mut sys_backing = RingBacking::new();
+        let (sys_prod, _sys_cons) = sys_backing.split();
+        let mut sys = SystemRing::new(sys_prod);
+
+        let mut peer_backing = RingBacking::new();
+        let (peer_prod, _dead_peer_cons) = peer_backing.split();
+
+        let mut slab_mem = [0u8; 512];
+        let slab = unsafe { SlabView::new(slab_mem.as_mut_ptr(), 1, 1, 128, 4) };
+        let mut client = RpcClient::new(peer_prod, slab, CapId::INVALID).with_max_wait_iters(32);
+
+        let mut sys_ud = 1u64;
+        let res = client.submit_and_wait(&mut sys, &mut sys_ud, OP_ECHO_ADD, 0, 0, [1, 2, 0, 0]);
+        assert_eq!(res, Err(errno::ERR_TIMEOUT));
+    }
+
+    #[test]
+    fn rpc_client_buffers_out_of_order_cqes_without_dropping() {
+        let mut sys_backing = RingBacking::new();
+        let (sys_prod, _sys_cons) = sys_backing.split();
+        let mut sys = SystemRing::new(sys_prod);
+
+        let mut peer_backing = RingBacking::new();
+        let (peer_prod, mut peer_cons) = peer_backing.split();
+
+        let mut slab_mem = [0u8; 512];
+        let slab = unsafe { SlabView::new(slab_mem.as_mut_ptr(), 1, 1, 128, 4) };
+        let mut client = RpcClient::new(peer_prod, slab, CapId::INVALID).with_max_wait_iters(64);
+
+        // Pre-populate CQ with out-of-order replies: ud=200 arrives BEFORE ud=100!
+        peer_cons.push_cqe(Cqe::simple(200, 2222, 0)).unwrap();
+        peer_cons.push_cqe(Cqe::simple(100, 1111, 0)).unwrap();
+        peer_cons.flush_cq();
+
+        // Waiting for ud=100 must return 1111 and buffer ud=200 in pending_cqes.
+        let c1 = client.wait_for_cqe(&mut sys, 100).expect("ud=100");
+        assert_eq!(c1.result, 1111);
+        assert_eq!(client.pending_cqe_count(), 1);
+
+        // Subsequent wait for ud=200 must immediately retrieve the buffered CQE!
+        let c2 = client.wait_for_cqe(&mut sys, 200).expect("ud=200");
+        assert_eq!(c2.result, 2222);
+        assert_eq!(client.pending_cqe_count(), 0);
     }
 }

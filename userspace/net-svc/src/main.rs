@@ -13,6 +13,7 @@
 extern crate alloc;
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use core::ptr;
 
@@ -20,10 +21,11 @@ use cairn_abi::iommu_kind;
 use cairn_net::{DMA_LEN, Ipv4Addr, NetConfig, NetStack, VirtioNetDriver, sha256};
 use cairn_rt::{
     CapId, Cqe, PAGE_SIZE, Sqe, SystemRing, UserBootstrap, enter_flags, errno, opcode, ring_enter,
+    sqe_flags,
 };
 use cairn_std::DemandZeroHeap;
 use cairn_svc::{
-    DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, HTTP_FLAG_TLS, NET_INFO_SIZE,
+    DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, HTTP_FLAG_INSECURE, HTTP_FLAG_TLS, NET_INFO_SIZE,
     NET_SVC_SHUTDOWN_MARKER, NetInfo, RpcServer, SVC_OP_DESCRIBE, ServerAction, TextWriter,
     UDP_RECV_HEADER_SIZE, UdpRecvHeader, net_op,
 };
@@ -35,7 +37,7 @@ const BAR_MAP_BASE_VA: u64 = 0x0000_0000_0700_0000;
 const DMA_VA: u64 = 0x0000_0000_0A00_0000;
 const DMA_IOVA: u64 = 0x0000_0000_2800_0000;
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 4 * 1024 * 1024;
+const HEAP_SIZE_BYTES: usize = 8 * 1024 * 1024;
 
 const DEFAULT_NET_POLLS: usize = 4096;
 const SYS_UD_DOORBELL_BASE: u64 = 0x9E00_0000_0000_0000;
@@ -55,7 +57,7 @@ fn write_describe(dst: &mut [u8], info: &NetInfo, requests_served: u64) -> usize
     w.write_str("service  : net-svc\n");
     w.write_str("protocol : cairn.net.v1\n");
     w.write_str(
-        "ops      : INFO(1) PING(2) DNS_RESOLVE(3) HTTP_GET(4) TCP_LISTEN(5) TCP_ACCEPT(6) TCP_SEND(7) TCP_RECV(8) TCP_CLOSE(9) UDP_SEND(10) UDP_RECV(11) TCP_CONNECT(12) SHUTDOWN(13) DESCRIBE(65535)\n",
+        "ops      : INFO(1) PING(2) DNS_RESOLVE(3) HTTP_GET(4) TCP_LISTEN(5) TCP_ACCEPT(6) TCP_SEND(7) TCP_RECV(8) TCP_CLOSE(9) UDP_SEND(10) UDP_RECV(11) TCP_CONNECT(12) SHUTDOWN(13) HTTP_READ_CHUNK(14) DESCRIBE(65535)\n",
     );
     w.write_str("mac      : ");
     w.write_mac(info.mac);
@@ -103,6 +105,26 @@ fn parse_http_url<'a>(url: &'a str, force_tls: bool) -> Option<(bool, &'a str, u
     Some((is_tls, host, port, path))
 }
 
+/// Queries wall-clock Unix epoch seconds from the kernel RTC (`OP_SYS_INFO`, `args[0] = 4`)
+/// for strict X.509 certificate validity enforcement in TLS 1.3.
+fn query_unix_secs(sys: &mut SystemRing, next_ud: &mut u64) -> u64 {
+    sys.submit_sync(Sqe {
+        opcode: opcode::OP_SYS_INFO,
+        user_data: bump_ud(next_ud),
+        args: [4, 0, 0, 0],
+        ..Sqe::default()
+    })
+    .ok()
+    .filter(|c| c.result >= 0)
+    .map(|c| c.aux64)
+    .unwrap_or(0)
+}
+
+/// Draws 64 bytes of fresh TLS 1.3 handshake entropy from the kernel CSPRNG via
+/// `OP_RANDOM` (`sqe_flags::RANDOM_INLINE`, 8 independent 8-byte `aux64` draws).
+///
+/// Falls back to a SHA-256 timestamp/MAC/domain/counter mix **only** if `OP_RANDOM`
+/// returns `ERR_NOSYS`.
 fn derive_tls_entropy(
     sys: &mut SystemRing,
     next_ud: &mut u64,
@@ -110,6 +132,38 @@ fn derive_tls_entropy(
     domain_id: u32,
     counter: u64,
 ) -> [u8; 64] {
+    let mut raw = [0u8; 64];
+    let mut csprng_ok = true;
+    for chunk in raw.chunks_exact_mut(8) {
+        match sys.submit_sync(Sqe {
+            opcode: opcode::OP_RANDOM,
+            flags: sqe_flags::RANDOM_INLINE,
+            user_data: bump_ud(next_ud),
+            ..Sqe::default()
+        }) {
+            Ok(cqe) if cqe.result >= 0 => {
+                chunk.copy_from_slice(&cqe.aux64.to_le_bytes());
+            }
+            Ok(cqe) if cqe.result == errno::ERR_NOSYS => {
+                csprng_ok = false;
+                break;
+            }
+            Err(errno::ERR_NOSYS) => {
+                csprng_ok = false;
+                break;
+            }
+            _ => {
+                csprng_ok = false;
+                break;
+            }
+        }
+    }
+
+    if csprng_ok {
+        return raw;
+    }
+
+    // Legacy fallback only when the running kernel does not yet expose `OP_RANDOM`.
     let clock_mix = sys
         .submit_sync(Sqe {
             opcode: opcode::OP_SYS_INFO,
@@ -185,6 +239,8 @@ struct NetState {
     next_ud: u64,
     domain_id: u32,
     requests_served: u64,
+    last_http_id: u64,
+    last_http_body: Vec<u8>,
 }
 
 #[unsafe(no_mangle)]
@@ -247,6 +303,8 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         next_ud,
         domain_id: boot.domain_id,
         requests_served: 0,
+        last_http_id: 0,
+        last_http_body: Vec::new(),
     };
 
     server.run_loop::<DEFAULT_MAX_BATCH, NetState>(
@@ -271,6 +329,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 net_op::INFO
                     | net_op::DNS_RESOLVE
                     | net_op::HTTP_GET
+                    | net_op::HTTP_READ_CHUNK
                     | net_op::TCP_SEND
                     | net_op::TCP_RECV
                     | net_op::UDP_SEND
@@ -281,7 +340,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             }
             let extra_valid = match sqe.opcode {
                 net_op::INFO => (sqe.len as usize) >= NET_INFO_SIZE,
-                net_op::DNS_RESOLVE | net_op::TCP_RECV => sqe.len > 0,
+                net_op::DNS_RESOLVE | net_op::TCP_RECV | net_op::HTTP_READ_CHUNK => sqe.len > 0,
                 net_op::HTTP_GET => {
                     let max_resp = sqe.args[2] as u32;
                     sqe.len > 0
@@ -407,6 +466,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                             .map(String::from);
                         let max_resp = sqe.args[2] as usize;
                         let force_tls = (sqe.args[1] & HTTP_FLAG_TLS) != 0;
+                        let insecure = (sqe.args[1] & HTTP_FLAG_INSECURE) != 0;
                         let ip_hint = sqe.args[0] as u32;
 
                         let mut total_len: u32 = 0;
@@ -435,15 +495,30 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                                     st.domain_id,
                                                     st.requests_served,
                                                 );
-                                                net.https_get(
-                                                    dst_ip,
-                                                    port,
-                                                    host,
-                                                    path,
-                                                    entropy,
-                                                    DEFAULT_NET_POLLS,
-                                                    yield_vcore,
-                                                )
+                                                if insecure {
+                                                    net.https_get_insecure(
+                                                        dst_ip,
+                                                        port,
+                                                        host,
+                                                        path,
+                                                        entropy,
+                                                        DEFAULT_NET_POLLS,
+                                                        yield_vcore,
+                                                    )
+                                                } else {
+                                                    let now_unix_secs =
+                                                        query_unix_secs(sys, &mut st.next_ud);
+                                                    net.https_get_default_strict(
+                                                        dst_ip,
+                                                        port,
+                                                        host,
+                                                        path,
+                                                        entropy,
+                                                        now_unix_secs,
+                                                        DEFAULT_NET_POLLS,
+                                                        yield_vcore,
+                                                    )
+                                                }
                                             } else {
                                                 net.http_get(
                                                     dst_ip,
@@ -456,18 +531,33 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                             };
                                             match fetch_res {
                                                 Ok(resp) => {
-                                                    total_len = resp.len() as u32;
+                                                    total_len =
+                                                        resp.len().min(u32::MAX as usize) as u32;
                                                     let copy_len = resp.len().min(max_resp);
-                                                    match srv.slab_mut().slot_slice_mut(
-                                                        sqe.slot_idx,
-                                                        0,
-                                                        copy_len as u32,
-                                                    ) {
-                                                        Some(dst) => {
-                                                            dst.copy_from_slice(&resp[..copy_len]);
-                                                            copy_len as i64
+                                                    let copy_res = if copy_len == 0 {
+                                                        Ok(0i64)
+                                                    } else {
+                                                        match srv.slab_mut().slot_slice_mut(
+                                                            sqe.slot_idx,
+                                                            0,
+                                                            copy_len as u32,
+                                                        ) {
+                                                            Some(dst) => {
+                                                                dst.copy_from_slice(
+                                                                    &resp[..copy_len],
+                                                                );
+                                                                Ok(copy_len as i64)
+                                                            }
+                                                            None => Err(errno::ERR_INVAL),
                                                         }
-                                                        None => errno::ERR_INVAL,
+                                                    };
+                                                    match copy_res {
+                                                        Ok(written) => {
+                                                            st.last_http_id = sqe.user_data;
+                                                            st.last_http_body = resp;
+                                                            written
+                                                        }
+                                                        Err(e) => e,
                                                     }
                                                 }
                                                 Err(e) => e,
@@ -491,6 +581,57 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                             sqe.slab_gen,
                             sqe.slot_idx,
                             total_len,
+                        )
+                    }
+                }
+
+                net_op::HTTP_READ_CHUNK => {
+                    if err != errno::OK {
+                        Cqe::slab(
+                            sqe.user_data,
+                            err,
+                            0,
+                            sqe.slab_slot,
+                            sqe.slab_gen,
+                            sqe.slot_idx,
+                            0,
+                        )
+                    } else {
+                        let transfer_id = sqe.args[0];
+                        let offset = sqe.args[1] as usize;
+                        let total = st.last_http_body.len();
+                        let total_u32 = total.min(u32::MAX as usize) as u32;
+                        let res = if st.last_http_id == 0
+                            || (transfer_id != 0 && transfer_id != st.last_http_id)
+                        {
+                            errno::ERR_INVAL
+                        } else if offset >= total {
+                            0
+                        } else {
+                            let copy_len = (total - offset).min(sqe.len as usize);
+                            match srv.slab_mut().slot_slice_mut(
+                                sqe.slot_idx,
+                                sqe.slab_offset,
+                                copy_len as u32,
+                            ) {
+                                Some(dst) => {
+                                    dst.copy_from_slice(
+                                        &st.last_http_body[offset..offset + copy_len],
+                                    );
+                                    copy_len as i64
+                                }
+                                None => errno::ERR_INVAL,
+                            }
+                        };
+                        let _ = srv.release_slot(sqe.slot_idx);
+                        Cqe::slab(
+                            sqe.user_data,
+                            res,
+                            0,
+                            sqe.slab_slot,
+                            sqe.slab_gen,
+                            sqe.slot_idx,
+                            total_u32,
                         )
                     }
                 }
@@ -616,10 +757,19 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                 .slot_slice_mut(sqe.slot_idx, sqe.slab_offset, sqe.len),
                         ) {
                             (Some(net), Some(dst)) => {
-                                match net.tcp_recv_into(conn_id, dst, max_polls, yield_vcore) {
-                                    Ok(n) => n as i64,
-                                    Err(errno::ERR_TIMEOUT) if max_polls == 0 => errno::ERR_AGAIN,
-                                    Err(e) => e,
+                                if max_polls == 0 {
+                                    // Truly non-blocking: at most one poll_once() with zero yields,
+                                    // returning ERR_AGAIN immediately if no bytes are buffered.
+                                    match net.tcp_recv_into(conn_id, dst, 0, || {}) {
+                                        Ok(n) => n as i64,
+                                        Err(errno::ERR_TIMEOUT) => errno::ERR_AGAIN,
+                                        Err(e) => e,
+                                    }
+                                } else {
+                                    match net.tcp_recv_into(conn_id, dst, max_polls, yield_vcore) {
+                                        Ok(n) => n as i64,
+                                        Err(e) => e,
+                                    }
                                 }
                             }
                             _ => errno::ERR_INVAL,
@@ -770,6 +920,8 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
 
                 net_op::SHUTDOWN => {
                     is_shutdown = true;
+                    st.last_http_id = 0;
+                    st.last_http_body.clear();
                     let res = match st.stack.take() {
                         Some(net) => match net.into_device().shutdown_and_unmap(sys, &mut st.next_ud)
                         {

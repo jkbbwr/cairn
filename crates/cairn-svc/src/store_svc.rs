@@ -5,6 +5,8 @@
 //! SPSC `RingProducer`/`RingConsumer` pair, shared `BufferSlab`, Dekker `Doorbell`/`ActiveBitmap`
 //! wakeup channel, and IPC-group `CapEndpoint` escrow channel (for `MAP_SEALED`).
 
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
 use core::mem::size_of;
 
 use cairn_abi::{
@@ -34,6 +36,9 @@ pub const DEFAULT_IO_SLAB_OFFSET: u32 = 0;
 /// Strictly attenuated rights granted by [`store_svc_op::MAP_SEALED`]:
 /// read-only and mappable (`READ | MAP`), with no `WRITE`, `EXEC`, `GRANT`, or `REVOKE`.
 pub const SEALED_MAP_RIGHTS: u32 = cap_rights::READ | cap_rights::MAP;
+
+/// Maximum object payload size supported by chunked `PUT_BEGIN`/`PUT_CHUNK`/`PUT_COMMIT` (4 MiB).
+pub const STORE_MAX_STAGED_PUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// High-bit tag applied to `OP_DOORBELL_RING` `user_data` values submitted on the
 /// client's `SystemRing` so they remain distinct from caller-issued opcodes.
@@ -110,7 +115,34 @@ pub mod store_svc_op {
     /// - Response (`slot_idx = 1`): `kv_list` of the object's updated tags
     ///   (`result = byte_len`, returns `ERR_PERM` if sealed).
     pub const TAG_EDIT: u16 = 13;
+
+    /// Read a CRC32C-verified slice of a named object at arbitrary byte offset:
+    /// - Request (`slot_idx = 0`): `encode_name_req(name)`,
+    ///   `args[0] = byte_offset`, `args[1] = max_resp_bytes` (`0` = full slab slot).
+    /// - Response (`slot_idx = 1`): raw slice bytes (`result = written_bytes`,
+    ///   `slab_extra() = total_object_size_u32`).
+    pub const GET_CHUNK: u16 = 14;
+
+    /// Begin a multi-chunk staged object write (for payloads > single slab slot, up to 4 MiB):
+    /// - Request (`slot_idx = 0`): `encode_put_begin_req(name, tags)`,
+    ///   `args[0] = expected_total_bytes`.
+    /// - Response: `Cqe::simple(ud, stage_id as i64, 0)`.
+    pub const PUT_BEGIN: u16 = 15;
+
+    /// Append a raw byte chunk to an active staged `PUT_BEGIN` upload:
+    /// - Request (`slot_idx = 0`): raw payload bytes (`len <= slab.slot_size()`),
+    ///   `args[0] = stage_id`, `args[1] = byte_offset` (must equal current staged length).
+    /// - Response: `Cqe::simple(ud, new_staged_len as i64, 0)`.
+    pub const PUT_CHUNK: u16 = 16;
+
+    /// Atomically commit a staged multi-chunk upload into `CairnStore`:
+    /// - Request (no slab payload): `args[0] = stage_id`.
+    /// - Response: `Cqe::simple(ud, obj_id as i64, 0)`.
+    pub const PUT_COMMIT: u16 = 17;
 }
+
+/// Convenience alias for [`store_svc_op`].
+pub use store_svc_op as store_op;
 
 /// Fixed 48-byte volume metadata and telemetry summary returned by [`store_svc_op::INFO`].
 #[repr(C)]
@@ -324,6 +356,28 @@ pub fn decode_put_req_header(src: &[u8]) -> Option<(&str, u16, WireReader<'_>)> 
     Some((name, tag_count, r))
 }
 
+/// Encodes a [`store_svc_op::PUT_BEGIN`] header request: `(name: str16, tags: kv_list)`.
+pub fn encode_put_begin_req(
+    dst: &mut [u8],
+    name: &str,
+    tags: &[(&str, &str)],
+) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut w = WireWriter::new(dst);
+    if !w.write_str16(name) || !w.write_kv_list(tags) {
+        return None;
+    }
+    Some(w.finish())
+}
+
+/// Decodes a [`store_svc_op::PUT_BEGIN`] header request, returning `(name, tag_count, reader)`
+/// positioned at the first `(key, val)` tag pair.
+pub fn decode_put_begin_req_header(src: &[u8]) -> Option<(&str, u16, WireReader<'_>)> {
+    decode_put_req_header(src)
+}
+
 /// Encodes a [`store_svc_op::APPEND`] request: `(name: str16, data: bytes16)`.
 pub fn encode_append_req(dst: &mut [u8], name: &str, data: &[u8]) -> Option<usize> {
     if name.is_empty() {
@@ -528,8 +582,10 @@ impl StoreServiceClient {
         StoreSvcInfo::from_bytes(&buf).ok_or(errno::ERR_INVAL)
     }
 
-    /// Reads up to `out.len()` CRC32C-verified bytes of named object `name` (`store_svc_op::GET`).
+    /// Reads up to `out.len()` CRC32C-verified bytes of named object `name`.
     ///
+    /// Uses single-RPC [`store_svc_op::GET`] when `out.len() <= slab.slot_size()`, and
+    /// automatically streams via [`store_svc_op::GET_CHUNK`] when `out.len()` exceeds one slab slot.
     /// Returns the number of bytes written into `out`.
     pub fn get(
         &mut self,
@@ -537,8 +593,23 @@ impl StoreServiceClient {
         name: &str,
         out: &mut [u8],
     ) -> Result<usize, i64> {
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        if out.len() > slot_size && slot_size > 0 {
+            let mut written = 0usize;
+            while written < out.len() {
+                let want = (out.len() - written).min(slot_size);
+                let (copied, total_size) =
+                    self.get_chunk(sys, name, written as u64, &mut out[written..written + want])?;
+                written += copied;
+                if copied == 0 || written >= total_size.min(out.len()) {
+                    break;
+                }
+            }
+            return Ok(written);
+        }
+
         let req_len = self.write_name_into_req_slot(name)?;
-        let max_resp = out.len().min(self.rpc.slab().slot_size() as usize);
+        let max_resp = out.len().min(slot_size);
         let ud = self.rpc.next_user_data();
         let sqe = self.rpc.slab_sqe(
             store_svc_op::GET,
@@ -565,8 +636,87 @@ impl StoreServiceClient {
         Ok(copied)
     }
 
-    /// Creates or atomically overwrites named object `name` with `tags` and `data`
-    /// (`store_svc_op::PUT`), returning its assigned `ObjId`.
+    /// Reads one chunk of named object `name` starting at byte `offset` (`store_svc_op::GET_CHUNK`),
+    /// returning `(bytes_written, total_object_size)`.
+    pub fn get_chunk(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<(usize, usize), i64> {
+        let req_len = self.write_name_into_req_slot(name)?;
+        let max_resp = out.len().min(self.rpc.slab().slot_size() as usize);
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            store_svc_op::GET_CHUNK,
+            ud,
+            STORE_REQ_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            req_len as u32,
+            [offset, max_resp as u64, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, STORE_RESP_SLOT_IDX)?;
+        let copied = (cqe.result as usize).min(max_resp);
+        if copied > 0
+            && !self
+                .rpc
+                .slab()
+                .read_into(STORE_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..copied])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok((copied, cqe.slab_extra() as usize))
+    }
+
+    /// Reads arbitrarily large named object `name` (up to `max_len` bytes) into a `Vec<u8>`,
+    /// streaming across 4 KiB slab chunks via [`store_svc_op::GET_CHUNK`].
+    #[cfg(feature = "alloc")]
+    pub fn get_vec(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        max_len: usize,
+    ) -> Result<Vec<u8>, i64> {
+        if name.is_empty() {
+            return Err(errno::ERR_INVAL);
+        }
+        if max_len == 0 {
+            return Ok(Vec::new());
+        }
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        if slot_size == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        while offset < max_len {
+            let want = (max_len - offset).min(slot_size);
+            let prev = out.len();
+            out.resize(prev + want, 0);
+            let (copied, total_size) =
+                self.get_chunk(sys, name, offset as u64, &mut out[prev..prev + want])?;
+            out.truncate(prev + copied);
+            offset += copied;
+            let target = total_size.min(max_len);
+            if copied == 0 || offset >= target {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Creates or atomically overwrites named object `name` with `tags` and `data`,
+    /// returning its assigned `ObjId`.
+    ///
+    /// Automatically uses single-RPC [`store_svc_op::PUT`] when the encoded request fits in one
+    /// slab slot, and seamlessly upgrades to chunked `PUT_BEGIN`/`PUT_CHUNK`/`PUT_COMMIT` when
+    /// `data` exceeds single-slot capacity (up to [`STORE_MAX_STAGED_PUT_BYTES`]).
     pub fn put(
         &mut self,
         sys: &mut SystemRing,
@@ -574,29 +724,123 @@ impl StoreServiceClient {
         tags: &[(&str, &str)],
         data: &[u8],
     ) -> Result<u64, i64> {
+        if name.is_empty() {
+            return Err(errno::ERR_INVAL);
+        }
         let slot_size = self.rpc.slab().slot_size();
-        let req_len = {
+        let single_len = {
             let dst = self
                 .rpc
                 .slab_mut()
                 .slot_slice_mut(STORE_REQ_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, slot_size)
                 .ok_or(errno::ERR_INVAL)?;
-            encode_put_req(dst, name, tags, data).ok_or(errno::ERR_OVERFLOW)?
+            encode_put_req(dst, name, tags, data)
+        };
+        if let Some(req_len) = single_len {
+            let ud = self.rpc.next_user_data();
+            let sqe = self.rpc.slab_sqe(
+                store_svc_op::PUT,
+                ud,
+                STORE_REQ_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                req_len as u32,
+                [0; 4],
+            );
+            let cqe = self.rpc.submit_sqe(sys, sqe)?;
+            if cqe.result < 0 {
+                Err(cqe.result)
+            } else {
+                Ok(cqe.result as u64)
+            }
+        } else {
+            self.put_chunked(sys, name, tags, data)
+        }
+    }
+
+    /// Streams a multi-chunk `PUT_BEGIN` / `PUT_CHUNK` / `PUT_COMMIT` write into `store-svc`,
+    /// supporting payloads up to [`STORE_MAX_STAGED_PUT_BYTES`] (4 MiB).
+    pub fn put_chunked(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        tags: &[(&str, &str)],
+        data: &[u8],
+    ) -> Result<u64, i64> {
+        if name.is_empty() {
+            return Err(errno::ERR_INVAL);
+        }
+        if data.len() > STORE_MAX_STAGED_PUT_BYTES {
+            return Err(errno::ERR_OVERFLOW);
+        }
+        let slot_size = self.rpc.slab().slot_size();
+        let slot_cap = slot_size as usize;
+        if slot_cap == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+
+        // 1. PUT_BEGIN(name, tags, expected_total_len)
+        let begin_len = {
+            let dst = self
+                .rpc
+                .slab_mut()
+                .slot_slice_mut(STORE_REQ_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, slot_size)
+                .ok_or(errno::ERR_INVAL)?;
+            encode_put_begin_req(dst, name, tags).ok_or(errno::ERR_OVERFLOW)?
         };
         let ud = self.rpc.next_user_data();
-        let sqe = self.rpc.slab_sqe(
-            store_svc_op::PUT,
+        let begin_sqe = self.rpc.slab_sqe(
+            store_svc_op::PUT_BEGIN,
             ud,
             STORE_REQ_SLOT_IDX,
             DEFAULT_IO_SLAB_OFFSET,
-            req_len as u32,
-            [0; 4],
+            begin_len as u32,
+            [data.len() as u64, 0, 0, 0],
         );
-        let cqe = self.rpc.submit_sqe(sys, sqe)?;
-        if cqe.result < 0 {
-            Err(cqe.result)
+        let begin_cqe = self.rpc.submit_sqe(sys, begin_sqe)?;
+        if begin_cqe.result < 0 {
+            return Err(begin_cqe.result);
+        }
+        let stage_id = begin_cqe.result as u64;
+
+        // 2. PUT_CHUNK(stage_id, byte_offset) for each slab-sized slice
+        let mut offset = 0usize;
+        for chunk in data.chunks(slot_cap) {
+            if !self.rpc.slab_mut().write_from(
+                STORE_REQ_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                chunk,
+            ) {
+                return Err(errno::ERR_INVAL);
+            }
+            let ud = self.rpc.next_user_data();
+            let chunk_sqe = self.rpc.slab_sqe(
+                store_svc_op::PUT_CHUNK,
+                ud,
+                STORE_REQ_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                chunk.len() as u32,
+                [stage_id, offset as u64, 0, 0],
+            );
+            let chunk_cqe = self.rpc.submit_sqe(sys, chunk_sqe)?;
+            if chunk_cqe.result < 0 {
+                return Err(chunk_cqe.result);
+            }
+            offset += chunk.len();
+        }
+
+        // 3. PUT_COMMIT(stage_id)
+        let ud = self.rpc.next_user_data();
+        let commit_sqe = Sqe {
+            opcode: store_svc_op::PUT_COMMIT,
+            user_data: ud,
+            args: [stage_id, 0, 0, 0],
+            ..Sqe::default()
+        };
+        let commit_cqe = self.rpc.submit_sqe(sys, commit_sqe)?;
+        if commit_cqe.result < 0 {
+            Err(commit_cqe.result)
         } else {
-            Ok(cqe.result as u64)
+            Ok(commit_cqe.result as u64)
         }
     }
 
@@ -1028,6 +1272,21 @@ mod tests {
         assert_eq!(r.read_bytes16(), Some(&b"mode = 'strict'\n"[..]));
         assert_eq!(r.remaining(), 0);
 
+        // PUT_BEGIN header codec roundtrip.
+        assert!(encode_put_begin_req(&mut buf, "", &[]).is_none());
+        let pbn = encode_put_begin_req(
+            &mut buf,
+            "large.blob",
+            &[("kind", "model"), ("ver", "1")],
+        )
+        .unwrap();
+        let (pb_name, pb_tc, mut pbr) = decode_put_begin_req_header(&buf[..pbn]).unwrap();
+        assert_eq!(pb_name, "large.blob");
+        assert_eq!(pb_tc, 2);
+        assert_eq!(decode_kv_pair(&mut pbr), Some(("kind", "model")));
+        assert_eq!(decode_kv_pair(&mut pbr), Some(("ver", "1")));
+        assert_eq!(pbr.remaining(), 0);
+
         // APPEND request roundtrip.
         assert!(encode_append_req(&mut buf, "", b"x").is_none());
         let an = encode_append_req(&mut buf, "notes.txt", b"++more").unwrap();
@@ -1133,6 +1392,8 @@ mod tests {
             let mut next_id = 1u64;
             let mut txg = 1u64;
             let mut cached_maps = 0u32;
+            let mut staged: Option<(u64, String, Vec<(String, String)>, usize, Vec<u8>)> = None;
+            let mut next_stage_id = 1u64;
 
             loop {
                 peer_cons.clear_notify_on_empty();
@@ -1408,6 +1669,98 @@ mod tests {
                             }
                             None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
                         },
+                        store_svc_op::GET_CHUNK => match decode_name_req(&req_copy)
+                            .and_then(|n| objects.iter().find(|o| o.name == n))
+                        {
+                            Some(obj) => {
+                                let offset = sqe.args[0] as usize;
+                                let max_len = if sqe.args[1] == 0 {
+                                    SLAB_SLOT_SIZE as usize
+                                } else {
+                                    (sqe.args[1] as usize).min(SLAB_SLOT_SIZE as usize)
+                                };
+                                let avail = obj.data.len().saturating_sub(offset);
+                                let copy_len = avail.min(max_len);
+                                if copy_len > 0 {
+                                    assert!(server_slab.write_from(
+                                        STORE_RESP_SLOT_IDX,
+                                        0,
+                                        &obj.data[offset..offset + copy_len]
+                                    ));
+                                }
+                                Cqe::slab(
+                                    sqe.user_data,
+                                    copy_len as i64,
+                                    0,
+                                    SLAB_SLOT,
+                                    SLAB_GEN,
+                                    STORE_RESP_SLOT_IDX,
+                                    obj.data.len() as u32,
+                                )
+                            }
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        },
+                        store_svc_op::PUT_BEGIN => match decode_put_begin_req_header(&req_copy) {
+                            Some((name, tc, mut r)) => {
+                                let expected = sqe.args[0] as usize;
+                                if expected > STORE_MAX_STAGED_PUT_BYTES {
+                                    Cqe::simple(sqe.user_data, errno::ERR_OVERFLOW, 0)
+                                } else {
+                                    let mut tags = Vec::new();
+                                    for _ in 0..tc {
+                                        let (k, v) = decode_kv_pair(&mut r).unwrap();
+                                        tags.push((k.to_string(), v.to_string()));
+                                    }
+                                    let sid = next_stage_id;
+                                    next_stage_id += 1;
+                                    staged = Some((
+                                        sid,
+                                        name.to_string(),
+                                        tags,
+                                        expected,
+                                        Vec::new(),
+                                    ));
+                                    Cqe::simple(sqe.user_data, sid as i64, 0)
+                                }
+                            }
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        },
+                        store_svc_op::PUT_CHUNK => {
+                            let sid = sqe.args[0];
+                            let offset = sqe.args[1] as usize;
+                            match staged.as_mut() {
+                                Some((cur_sid, _, _, _, buf))
+                                    if *cur_sid == sid && buf.len() == offset =>
+                                {
+                                    buf.extend_from_slice(&req_copy);
+                                    Cqe::simple(sqe.user_data, buf.len() as i64, 0)
+                                }
+                                _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                            }
+                        }
+                        store_svc_op::PUT_COMMIT => {
+                            let sid = sqe.args[0];
+                            match staged.take() {
+                                Some((cur_sid, name, tags, expected, data))
+                                    if cur_sid == sid
+                                        && (expected == 0 || data.len() == expected) =>
+                                {
+                                    let id = next_id;
+                                    next_id += 1;
+                                    txg += 1;
+                                    objects.retain(|o| o.name != name);
+                                    objects.push(MockObj {
+                                        id,
+                                        name,
+                                        tags,
+                                        data,
+                                        sealed: false,
+                                    });
+                                    Cqe::simple(sqe.user_data, id as i64, 0)
+                                }
+                                _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                            }
+                        }
                         crate::SVC_OP_DESCRIBE => {
                             let desc = b"service  : store-svc\nprotocol : cairn.store.v1\n";
                             assert!(server_slab.write_from(sqe.slot_idx, 0, desc));
@@ -1538,6 +1891,32 @@ mod tests {
         let dlen = client.describe(&mut sys, &mut dbuf).expect("DESCRIBE failed");
         let dtext = core::str::from_utf8(&dbuf[..dlen]).unwrap();
         assert!(dtext.contains(STORE_SVC_PROTOCOL));
+
+        // Chunked >4 KiB PUT (12 KiB across 3 slab chunks) + get_vec + large-slice get!
+        let large_payload: Vec<u8> = (0..12_288usize).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let big_id = client
+            .put(&mut sys, "large.bin", &[("kind", "stream")], &large_payload)
+            .expect("chunked PUT >4KiB failed");
+        assert!(big_id >= 2);
+
+        let fetched = client
+            .get_vec(&mut sys, "large.bin", 64 * 1024)
+            .expect("get_vec >4KiB failed");
+        assert_eq!(fetched, large_payload);
+
+        // Verify max_len cap on get_vec.
+        let partial = client
+            .get_vec(&mut sys, "large.bin", 5000)
+            .expect("get_vec capped failed");
+        assert_eq!(partial, &large_payload[..5000]);
+
+        // Verify large-slice `get()` seamlessly uses chunked reads without 4 KiB truncation.
+        let mut big_out = vec![0u8; 16_384];
+        let big_n = client
+            .get(&mut sys, "large.bin", &mut big_out)
+            .expect("large get failed");
+        assert_eq!(big_n, large_payload.len());
+        assert_eq!(&big_out[..big_n], large_payload.as_slice());
 
         client.shutdown_service(&mut sys).expect("SHUTDOWN failed");
         srv_thread.join().unwrap();
