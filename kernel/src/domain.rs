@@ -1007,7 +1007,6 @@ impl KernelRuntime {
                     continue;
                 }
                 if n == 1
-                    && cpu_id != 0
                     && let Some(pref) = self.domains[didx].vcores[vidx].last_cpu
                     && pref != cpu_id
                     && (pref as usize) < MAX_CPUS

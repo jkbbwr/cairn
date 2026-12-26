@@ -335,30 +335,17 @@ pub mod env {
             Ok(())
         })
     }
-}
 
-/// Capability-native typed scoped launch properties (`LaunchProp` in `cairn.proc.v1`).
-pub mod config {
-    use alloc::string::String;
-    use alloc::vec::Vec;
-    use core::fmt;
-
-    use cairn_abi::CapId;
-    use cairn_svc::proc::LaunchPropValue;
-
-    use crate::rt::with_runtime;
-
-    /// Owned typed configuration value passed by the supervisor in the launch block.
+    /// Typed value stored in a domain's explicit launch/runtime environment.
     #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum Value {
+    pub enum EnvValue {
         Str(String),
         Int(i64),
         Bool(bool),
         Cap(CapId),
     }
 
-    impl Value {
-        /// Returns the UTF-8 string slice if this value is [`Value::Str`].
+    impl EnvValue {
         #[inline]
         pub fn as_str(&self) -> Option<&str> {
             match self {
@@ -367,25 +354,25 @@ pub mod config {
             }
         }
 
-        /// Returns the signed 64-bit integer if this value is [`Value::Int`].
         #[inline]
-        pub const fn as_int(&self) -> Option<i64> {
+        pub fn as_int(&self) -> Option<i64> {
             match self {
                 Self::Int(v) => Some(*v),
+                Self::Str(s) => s.parse::<i64>().ok(),
                 _ => None,
             }
         }
 
-        /// Returns the boolean if this value is [`Value::Bool`].
         #[inline]
-        pub const fn as_bool(&self) -> Option<bool> {
+        pub fn as_bool(&self) -> Option<bool> {
             match self {
                 Self::Bool(v) => Some(*v),
+                Self::Str(s) if s == "true" || s == "1" => Some(true),
+                Self::Str(s) if s == "false" || s == "0" => Some(false),
                 _ => None,
             }
         }
 
-        /// Returns the capability ID if this value is [`Value::Cap`].
         #[inline]
         pub const fn as_cap(&self) -> Option<CapId> {
             match self {
@@ -393,89 +380,253 @@ pub mod config {
                 _ => None,
             }
         }
-    }
 
-    impl From<LaunchPropValue<'_>> for Value {
-        fn from(value: LaunchPropValue<'_>) -> Self {
-            match value {
-                LaunchPropValue::Str(s) => Self::Str(String::from(s)),
-                LaunchPropValue::Int(v) => Self::Int(v),
-                LaunchPropValue::Bool(b) => Self::Bool(b),
-                LaunchPropValue::Cap(c) => Self::Cap(c),
+        pub fn to_string_value(&self) -> String {
+            match self {
+                Self::Str(s) => s.clone(),
+                Self::Int(v) => alloc::format!("{v}"),
+                Self::Bool(b) => alloc::format!("{b}"),
+                Self::Cap(c) => alloc::format!("@{}", c.raw()),
             }
         }
     }
 
-    impl fmt::Display for Value {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    impl From<cairn_svc::proc::LaunchPropValue<'_>> for EnvValue {
+        fn from(value: cairn_svc::proc::LaunchPropValue<'_>) -> Self {
+            match value {
+                cairn_svc::proc::LaunchPropValue::Str(s) => Self::Str(String::from(s)),
+                cairn_svc::proc::LaunchPropValue::Int(v) => Self::Int(v),
+                cairn_svc::proc::LaunchPropValue::Bool(b) => Self::Bool(b),
+                cairn_svc::proc::LaunchPropValue::Cap(c) => Self::Cap(c),
+            }
+        }
+    }
+
+    impl From<&str> for EnvValue {
+        #[inline]
+        fn from(value: &str) -> Self {
+            Self::Str(String::from(value))
+        }
+    }
+
+    impl From<String> for EnvValue {
+        #[inline]
+        fn from(value: String) -> Self {
+            Self::Str(value)
+        }
+    }
+
+    impl From<i64> for EnvValue {
+        #[inline]
+        fn from(value: i64) -> Self {
+            Self::Int(value)
+        }
+    }
+
+    impl From<i32> for EnvValue {
+        #[inline]
+        fn from(value: i32) -> Self {
+            Self::Int(i64::from(value))
+        }
+    }
+
+    impl From<isize> for EnvValue {
+        #[inline]
+        fn from(value: isize) -> Self {
+            Self::Int(value as i64)
+        }
+    }
+
+    impl From<u32> for EnvValue {
+        #[inline]
+        fn from(value: u32) -> Self {
+            Self::Int(i64::from(value))
+        }
+    }
+
+    impl From<u64> for EnvValue {
+        #[inline]
+        fn from(value: u64) -> Self {
+            match i64::try_from(value) {
+                Ok(n) => Self::Int(n),
+                Err(_) => Self::Str(alloc::format!("{value}")),
+            }
+        }
+    }
+
+    impl From<usize> for EnvValue {
+        #[inline]
+        fn from(value: usize) -> Self {
+            Self::from(value as u64)
+        }
+    }
+
+    impl From<bool> for EnvValue {
+        #[inline]
+        fn from(value: bool) -> Self {
+            Self::Bool(value)
+        }
+    }
+
+    impl From<CapId> for EnvValue {
+        #[inline]
+        fn from(value: CapId) -> Self {
+            Self::Cap(value)
+        }
+    }
+
+    impl core::fmt::Display for EnvValue {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             match self {
                 Self::Str(s) => f.write_str(s),
                 Self::Int(v) => write!(f, "{v}"),
                 Self::Bool(b) => write!(f, "{b}"),
-                Self::Cap(c) => write!(f, "cap({})", c.raw()),
+                Self::Cap(c) => write!(f, "@{}", c.raw()),
             }
         }
     }
 
-    /// Look up a typed launch property by `key`.
-    pub fn get(key: &str) -> Option<Value> {
-        with_runtime(|rt| {
-            rt.proc
-                .as_ref()
-                .and_then(|p| p.prop_by_key(key))
-                .map(Value::from)
-        })
-        .flatten()
+    /// Conversion trait powering generic [`var`] and [`var_or`] lookups.
+    ///
+    /// Built-in implementations cover [`String`], [`EnvValue`], [`bool`], [`i64`], [`i32`],
+    /// [`isize`], [`u64`], [`u32`], [`usize`], and [`CapId`]. Applications can implement
+    /// `FromEnv` for their own config enums or newtypes as well.
+    pub trait FromEnv: Sized {
+        fn from_env(value: &EnvValue) -> Option<Self>;
     }
 
-    /// Look up a UTF-8 string launch property by `key`.
-    pub fn get_str(key: &str) -> Option<String> {
-        with_runtime(|rt| {
-            rt.proc
-                .as_ref()
-                .and_then(|p| p.prop_str(key))
-                .map(String::from)
-        })
-        .flatten()
+    impl FromEnv for EnvValue {
+        #[inline]
+        fn from_env(value: &EnvValue) -> Option<Self> {
+            Some(value.clone())
+        }
     }
 
-    /// Look up a signed 64-bit integer launch property by `key`.
-    pub fn get_int(key: &str) -> Option<i64> {
-        with_runtime(|rt| rt.proc.as_ref().and_then(|p| p.prop_int(key))).flatten()
+    impl FromEnv for String {
+        #[inline]
+        fn from_env(value: &EnvValue) -> Option<Self> {
+            Some(value.to_string_value())
+        }
     }
 
-    /// Look up a boolean launch property by `key`.
-    pub fn get_bool(key: &str) -> Option<bool> {
-        with_runtime(|rt| rt.proc.as_ref().and_then(|p| p.prop_bool(key))).flatten()
+    impl FromEnv for bool {
+        #[inline]
+        fn from_env(value: &EnvValue) -> Option<Self> {
+            value.as_bool()
+        }
     }
 
-    /// Look up a capability ID launch property by `key`.
-    pub fn get_cap(key: &str) -> Option<CapId> {
-        with_runtime(|rt| rt.proc.as_ref().and_then(|p| p.prop_cap(key))).flatten()
+    impl FromEnv for i64 {
+        #[inline]
+        fn from_env(value: &EnvValue) -> Option<Self> {
+            value.as_int()
+        }
     }
 
-    /// Collect all typed launch properties passed by the supervisor.
-    pub fn all() -> Vec<(String, Value)> {
-        with_runtime(|rt| {
-            let Some(p) = rt.proc.as_ref() else {
-                return Vec::new();
-            };
-            let n = p.prop_count();
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                if let Some(prop) = p.prop(i) {
-                    out.push((String::from(prop.key), Value::from(prop.value)));
-                }
+    impl FromEnv for i32 {
+        #[inline]
+        fn from_env(value: &EnvValue) -> Option<Self> {
+            value.as_int().and_then(|v| i32::try_from(v).ok())
+        }
+    }
+
+    impl FromEnv for isize {
+        #[inline]
+        fn from_env(value: &EnvValue) -> Option<Self> {
+            value.as_int().and_then(|v| isize::try_from(v).ok())
+        }
+    }
+
+    impl FromEnv for u64 {
+        #[inline]
+        fn from_env(value: &EnvValue) -> Option<Self> {
+            match value {
+                EnvValue::Int(v) => u64::try_from(*v).ok(),
+                EnvValue::Str(s) => s.parse::<u64>().ok(),
+                _ => None,
             }
-            out
+        }
+    }
+
+    impl FromEnv for u32 {
+        #[inline]
+        fn from_env(value: &EnvValue) -> Option<Self> {
+            u64::from_env(value).and_then(|v| u32::try_from(v).ok())
+        }
+    }
+
+    impl FromEnv for usize {
+        #[inline]
+        fn from_env(value: &EnvValue) -> Option<Self> {
+            u64::from_env(value).and_then(|v| usize::try_from(v).ok())
+        }
+    }
+
+    impl FromEnv for CapId {
+        #[inline]
+        fn from_env(value: &EnvValue) -> Option<Self> {
+            value.as_cap()
+        }
+    }
+
+    /// Look up an environment variable by key and decode it as `T` (`None` if unset or incompatible).
+    ///
+    /// Type inference handles most call sites without a turbofish:
+    /// ```ignore
+    /// let theme: Option<String> = env::var("THEME");
+    /// let tab = env::var::<usize>("TABSTOP").unwrap_or(4);
+    /// let broker = env::var::<CapId>("BROKER");
+    /// ```
+    pub fn var<T: FromEnv>(key: &str) -> Option<T> {
+        with_runtime(|rt| {
+            rt.ensure_env_loaded();
+            rt.env_entries
+                .iter()
+                .find(|(k, _)| k == key)
+                .and_then(|(_, v)| T::from_env(v))
+        })
+        .flatten()
+    }
+
+    /// Look up an environment variable by key, falling back to `default` when unset or unparseable.
+    ///
+    /// `T` is inferred directly from `default` (e.g. `env::var_or("TABSTOP", 4usize)`).
+    #[inline]
+    pub fn var_or<T: FromEnv>(key: &str, default: T) -> T {
+        var(key).unwrap_or(default)
+    }
+
+    /// Return all `(key, value)` pairs currently set in this domain's environment.
+    pub fn vars() -> Vec<(String, EnvValue)> {
+        with_runtime(|rt| {
+            rt.ensure_env_loaded();
+            rt.env_entries.clone()
         })
         .unwrap_or_default()
     }
 
-    /// Return the number of typed launch properties passed by the supervisor.
-    #[inline]
-    pub fn count() -> usize {
-        with_runtime(|rt| rt.proc.as_ref().map(|p| p.prop_count()).unwrap_or(0)).unwrap_or(0)
+    /// Set or update an environment variable inside this domain (never inherited by children by default).
+    pub fn set_var(key: &str, value: impl Into<EnvValue>) {
+        let val = value.into();
+        let _ = with_runtime(|rt| {
+            rt.ensure_env_loaded();
+            if let Some((_, existing)) = rt.env_entries.iter_mut().find(|(k, _)| k == key) {
+                *existing = val;
+            } else {
+                rt.env_entries.push((String::from(key), val));
+            }
+        });
+    }
+
+    /// Unset an environment variable inside this domain. Returns `true` if it existed.
+    pub fn remove_var(key: &str) -> bool {
+        with_runtime(|rt| {
+            rt.ensure_env_loaded();
+            let before = rt.env_entries.len();
+            rt.env_entries.retain(|(k, _)| k != key);
+            rt.env_entries.len() != before
+        })
+        .unwrap_or(false)
     }
 }
 

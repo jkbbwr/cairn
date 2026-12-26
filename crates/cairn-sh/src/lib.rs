@@ -426,6 +426,15 @@ pub trait ShellHost {
         self.exec_program(name, args)
     }
 
+    /// Capability-gated inspection of another domain's launch environment (`@cap` or alias).
+    ///
+    /// Must verify the caller holds `cap_rights::INSPECT` on the target domain capability;
+    /// returns `Err(ERR_PERM)` when lacking authority.
+    fn inspect_domain_env(&mut self, target: &str) -> Result<Vec<(String, String)>, i64> {
+        let _ = target;
+        Err(errno::ERR_PERM)
+    }
+
     /// Current wall-clock UTC Unix timestamp in seconds from hardware RTC, if available.
     fn wall_clock_unix_secs(&mut self) -> Option<u64> {
         None

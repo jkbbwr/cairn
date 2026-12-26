@@ -186,7 +186,7 @@ const SQPOLL_BATCH_LEN: usize = 16;
 const SQPOLL_UD_BASE: u64 = 0x5000_0000_0000_0000;
 const MAX_SQPOLL_SPIN_ITERS: usize = 50_000_000;
 
-const INPUT_POLL_SLICE_NS: u64 = 15_000_000; // 15 ms sleep slice for snappy interactive RX
+const INPUT_POLL_SLICE_NS: u64 = 35_000_000; // 35 ms sleep slice for low idle wakeups + snappy RX
 
 static DMA_BUF_READY_MASK: AtomicU8 = AtomicU8::new(0);
 static RO_PAGE_READY_MASK: AtomicU8 = AtomicU8::new(0);
@@ -6073,6 +6073,38 @@ impl ShellHost for InitShellHost {
         }
 
         Ok(Some(res.exit_code))
+    }
+
+    fn inspect_domain_env(&mut self, target: &str) -> Result<Vec<(String, String)>, i64> {
+        let cap = if let Some(raw) = target.strip_prefix('@') {
+            raw.parse::<u32>()
+                .map(CapId)
+                .map_err(|_| errno::ERR_INVAL)?
+        } else if let Ok(slot) = target.parse::<u32>() {
+            CapId(slot)
+        } else {
+            self.tracked
+                .iter()
+                .find(|d| d.alias == target)
+                .map(|d| d.cap_id)
+                .ok_or(errno::ERR_BADCAP)?
+        };
+        // Enforce capability-gated inspection: caller must hold `cap_rights::INSPECT` on this domain cap.
+        let ud = self.alloc_ud();
+        let cqe = self.submit(sqe_cap_inspect(CapId::SELF_DOMAIN, cap.raw(), ud))?;
+        if cqe.result <= 0 {
+            return Err(errno::ERR_BADCAP);
+        }
+        let rights = cqe.aux32;
+        if (rights & cap_rights::INSPECT) == 0 {
+            return Err(errno::ERR_PERM);
+        }
+        // Tracked services start with an empty env unless explicitly given launch vars.
+        if self.tracked.iter().any(|d| d.cap_id == cap) {
+            Ok(Vec::new())
+        } else {
+            Err(errno::ERR_BADCAP)
+        }
     }
 
     fn wall_clock_unix_secs(&mut self) -> Option<u64> {

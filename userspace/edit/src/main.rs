@@ -13,7 +13,7 @@
 use core::fmt::Write as _;
 
 use cairn::prelude::*;
-use cairn::std::{config, env, fs, io, store, time};
+use cairn::std::{env, fs, io, store, time};
 
 /// Idle input poll sleep slice (25 ms).
 const INPUT_POLL_SLICE_MS: u64 = 25;
@@ -531,12 +531,9 @@ fn main() -> Result<()> {
     }
 
     // Interactive full-screen ANSI TUI mode with live VT100 terminal size probing
-    // and scoped launch config (`editor.tabstop` or `edit.tabstop`).
+    // and explicit launch env (`TABSTOP=2 edit notes`).
     let probe = io::probe_terminal_size();
-    let tab_width = config::get_int("editor.tabstop")
-        .or_else(|| config::get_int("edit.tabstop"))
-        .map(|v| v.clamp(2, 8) as usize)
-        .unwrap_or(4);
+    let tab_width = env::var_or("TABSTOP", 4usize).clamp(2, 8);
     let (initial_bytes, existed) = load_target(target);
     let mut editor = Editor::from_bytes(
         target,

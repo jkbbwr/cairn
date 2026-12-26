@@ -36,6 +36,8 @@ pub struct RuntimeState {
     stdout_pos: usize,
     pub kmsg_mapped: bool,
     pub telem_mapped: bool,
+    pub env_loaded: bool,
+    pub env_entries: alloc::vec::Vec<(alloc::string::String, crate::std::env::EnvValue)>,
 }
 
 impl RuntimeState {
@@ -53,6 +55,28 @@ impl RuntimeState {
             stdout_pos: 0,
             kmsg_mapped: false,
             telem_mapped: false,
+            env_loaded: false,
+            env_entries: alloc::vec::Vec::new(),
+        }
+    }
+
+    /// Lazily hydrate the mutable process env table from `LaunchBlock` slot 15 on first access.
+    pub fn ensure_env_loaded(&mut self) {
+        if self.env_loaded {
+            return;
+        }
+        self.env_loaded = true;
+        if let Some(proc) = self.proc.as_ref() {
+            let n = proc.prop_count();
+            self.env_entries.reserve(n);
+            for i in 0..n {
+                if let Some(p) = proc.prop(i) {
+                    self.env_entries.push((
+                        alloc::string::String::from(p.key),
+                        crate::std::env::EnvValue::from(p.value),
+                    ));
+                }
+            }
         }
     }
 

@@ -62,7 +62,7 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "http",
     "describe",
     "edit",
-    "config",
+    "env",
     "set",
     "unset",
     "test",
@@ -70,14 +70,14 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "exit",
 ];
 
-/// Persistent interactive shell session state (active `cairn-store` scope and scoped launch config).
+/// Persistent interactive shell session state (active `cairn-store` scope and session env vars).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShellState {
     /// Active working scope tags set by `use` (auto-applied to `ls` queries and `put` objects).
     pub scope: Vec<(String, String)>,
-    /// Explicit typed launch properties (`key -> raw value`, e.g. `editor.tabstop=2`, `ui.color=true`).
-    /// Never inherited ambiently — only keys matching a launched program's namespace or `ui.*` are passed.
-    pub props: Vec<(String, String)>,
+    /// Session `K=V` environment variables (`set KEY=VAL`, `unset KEY`, `env`).
+    /// Never inherited by child domains by default — pass inline `K=V cmd` or `env -E cmd`.
+    pub env: Vec<(String, String)>,
 }
 
 impl ShellState {
@@ -222,32 +222,58 @@ pub fn exec_command_with_state<H: ShellHost>(
     let _ = exec_command_internal(host, state, line);
 }
 
-fn scoped_props_for_program<'a>(
-    state: &'a ShellState,
-    program_name: &str,
-) -> Vec<(&'a str, &'a str)> {
-    let stem = program_name.strip_suffix(".elf").unwrap_or(program_name);
-    state
-        .props
-        .iter()
-        .filter(|(k, _)| {
-            k.starts_with("ui.")
-                || k.strip_prefix(stem).is_some_and(|r| r.starts_with('.'))
-                || (stem == "edit" && k.starts_with("editor."))
-        })
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect()
+fn split_env_assign(token: &str) -> Option<(&str, &str)> {
+    let (k, v) = token.split_once('=')?;
+    if k.is_empty()
+        || !k
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
+        || k.as_bytes()[0].is_ascii_digit()
+    {
+        return None;
+    }
+    Some((k, v))
+}
+
+fn expand_session_vars(token: &str, state: &ShellState) -> String {
+    if !token.contains('$') {
+        return String::from(token);
+    }
+    let bytes = token.as_bytes();
+    let mut out = String::with_capacity(token.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+            {
+                end += 1;
+            }
+            if end > start {
+                let name = &token[start..end];
+                if let Some((_, val)) = state.env.iter().find(|(k, _)| k == name) {
+                    out.push_str(val);
+                }
+                i = end;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
 }
 
 fn try_run_standalone<H: ShellHost>(
     host: &mut H,
-    state: &ShellState,
     name: &str,
     rest: &[String],
+    launch_env: &[(&str, &str)],
 ) -> bool {
     let arg_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
-    let scoped = scoped_props_for_program(state, name);
-    match host.exec_program_with_props(name, &arg_refs, &scoped) {
+    match host.exec_program_with_props(name, &arg_refs, launch_env) {
         Ok(Some(0)) => true,
         Ok(Some(code)) => {
             host.write_str(&format!("{YELLOW}{name}:{RESET} exited with code {code}\n"));
@@ -269,11 +295,57 @@ fn exec_command_internal<H: ShellHost>(
     state: &mut ShellState,
     line: &str,
 ) -> ExecOutcome {
-    let args = parse_args(line);
+    let raw_args = parse_args(line);
+    if raw_args.is_empty() {
+        return ExecOutcome::Continue;
+    }
+    let expanded: Vec<String> = raw_args
+        .iter()
+        .map(|a| expand_session_vars(a, state))
+        .collect();
+
+    // Parse leading inline `KEY=VAL` assignments (e.g. `TABSTOP=2 edit notes`).
+    // Children do NOT inherit session env by default; inline `K=V` passes only those keys.
+    let mut inline_env: Vec<(String, String)> = Vec::new();
+    let mut cmd_start = 0usize;
+    while cmd_start < expanded.len() {
+        if let Some((k, v)) = split_env_assign(&expanded[cmd_start]) {
+            if let Some((_, existing)) = inline_env.iter_mut().find(|(ek, _)| ek == k) {
+                *existing = String::from(v);
+            } else {
+                inline_env.push((String::from(k), String::from(v)));
+            }
+            cmd_start += 1;
+        } else {
+            break;
+        }
+    }
+
+    // Bare `KEY=VAL` with no command sets session env vars directly.
+    if cmd_start >= expanded.len() {
+        for (k, v) in inline_env {
+            set_session_var(state, &k, &v);
+        }
+        return ExecOutcome::Continue;
+    }
+
+    exec_command_with_env(host, state, &expanded[cmd_start..], &inline_env)
+}
+
+fn exec_command_with_env<H: ShellHost>(
+    host: &mut H,
+    state: &mut ShellState,
+    args: &[String],
+    launch_env: &[(String, String)],
+) -> ExecOutcome {
     let Some(cmd) = args.first().map(String::as_str) else {
         return ExecOutcome::Continue;
     };
     let rest = &args[1..];
+    let env_refs: Vec<(&str, &str)> = launch_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
 
     match cmd {
         "help" => cmd_help(host),
@@ -289,13 +361,15 @@ fn exec_command_internal<H: ShellHost>(
         "sysinfo" => cmd_sysinfo(host),
         "ps" => cmd_ps(host),
         "top" => {
-            if !rest.is_empty() && try_run_standalone(host, state, "top", rest) {
+            if (!rest.is_empty() || !env_refs.is_empty())
+                && try_run_standalone(host, "top", rest, &env_refs)
+            {
                 return ExecOutcome::Continue;
             }
             cmd_top(host);
         }
         "dmesg" => {
-            if !try_run_standalone(host, state, "dmesg", rest) {
+            if !try_run_standalone(host, "dmesg", rest, &env_refs) {
                 cmd_dmesg(host);
             }
         }
@@ -305,7 +379,7 @@ fn exec_command_internal<H: ShellHost>(
         "trace" => cmd_trace(host, rest),
         "tap" => cmd_tap(host, rest),
         "lspci" => {
-            if !try_run_standalone(host, state, "lspci", rest) {
+            if !try_run_standalone(host, "lspci", rest, &env_refs) {
                 cmd_lspci(host);
             }
         }
@@ -332,7 +406,7 @@ fn exec_command_internal<H: ShellHost>(
         "ping" => cmd_ping(host, rest),
         "http" => cmd_http(host, rest),
         "describe" => cmd_describe(host, rest),
-        "config" => cmd_config(host, state),
+        "env" => return cmd_env(host, state, rest, launch_env),
         "set" => cmd_set(host, state, rest),
         "unset" => cmd_unset(host, state, rest),
         "test" => cmd_test(host),
@@ -355,8 +429,7 @@ fn exec_command_internal<H: ShellHost>(
         }
         unknown => {
             let arg_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
-            let scoped = scoped_props_for_program(state, unknown);
-            match host.exec_program_with_props(unknown, &arg_refs, &scoped) {
+            match host.exec_program_with_props(unknown, &arg_refs, &env_refs) {
                 Ok(Some(0)) => {}
                 Ok(Some(code)) => {
                     host.write_str(&format!(
@@ -437,8 +510,9 @@ fn cmd_help<H: ShellHost>(host: &mut H) {
     let _ = writeln!(out, "    {BOLD_GREEN}http{RESET} <ip[:port]> [path]      Perform HTTP/1.0 GET request (default: :80 /)");
     let _ = writeln!(out, "    {BOLD_GREEN}describe{RESET} <target>            Query service self-description (SVC_OP_DESCRIBE)\n");
 
-    let _ = writeln!(out, "  {BOLD_CYAN}Shell, Config & Keys{RESET}");
-    let _ = writeln!(out, "    {BOLD_GREEN}config{RESET} / {BOLD_GREEN}set{RESET} <k> <v> / {BOLD_GREEN}unset{RESET} <k>  Scoped typed launch properties (no ambient env)");
+    let _ = writeln!(out, "  {BOLD_CYAN}Shell, Env & Keys{RESET}");
+    let _ = writeln!(out, "    {BOLD_GREEN}K=V <cmd>{RESET}                    Pass env var(s) inline to a single launch (no default inheritance)");
+    let _ = writeln!(out, "    {BOLD_GREEN}set{RESET} K=V / {BOLD_GREEN}unset{RESET} K / {BOLD_GREEN}env{RESET}      Manage session vars; 'env -E <cmd>' inherits; 'env @cap' inspects (cap-gated)");
     let _ = writeln!(out, "    {BOLD_GREEN}help{RESET}, {BOLD_GREEN}clear{RESET}, {BOLD_GREEN}echo{RESET}, {BOLD_GREEN}exit{RESET} (restart shell session), {BOLD_GREEN}shutdown{RESET} (power off OS)");
     let _ = writeln!(
         out,
@@ -1826,90 +1900,123 @@ fn cmd_hexdump<H: ShellHost>(host: &mut H, args: &[String]) {
     }
 }
 
-fn infer_prop_type(val: &str) -> &'static str {
-    if val == "true" || val == "false" {
-        "bool"
-    } else if val.parse::<i64>().is_ok() {
-        "int"
+fn set_session_var(state: &mut ShellState, key: &str, value: &str) {
+    if let Some((_, existing)) = state.env.iter_mut().find(|(k, _)| k == key) {
+        *existing = String::from(value);
     } else {
-        "str"
+        state.env.push((String::from(key), String::from(value)));
     }
 }
 
-fn persist_shell_config<H: ShellHost>(host: &mut H, state: &ShellState) {
-    let mut payload = String::new();
-    for (k, v) in &state.props {
-        let _ = writeln!(payload, "{k}={v}");
+fn cmd_env<H: ShellHost>(
+    host: &mut H,
+    state: &mut ShellState,
+    args: &[String],
+    inline_env: &[(String, String)],
+) -> ExecOutcome {
+    // 1. `env -E <cmd...>` / `env --inherit <cmd...>`: explicitly inherit session vars (+ inline overrides).
+    if let Some(first) = args.first().map(String::as_str)
+        && (first == "-E" || first == "--inherit")
+    {
+        if args.len() < 2 {
+            host.write_str("usage: env -E <cmd> [args...]\n");
+            return ExecOutcome::Continue;
+        }
+        let mut merged = state.env.clone();
+        for (k, v) in inline_env {
+            if let Some((_, existing)) = merged.iter_mut().find(|(ek, _)| ek == k) {
+                *existing = v.clone();
+            } else {
+                merged.push((k.clone(), v.clone()));
+            }
+        }
+        return exec_command_with_env(host, state, &args[1..], &merged);
     }
-    let _ = host.store_put("shell.config", &[("tag", "config")], payload.as_bytes());
-}
 
-fn cmd_config<H: ShellHost>(host: &mut H, state: &ShellState) {
+    // 2. `env <@cap|alias>`: capability-gated inspection of another domain's launch env.
+    if let Some(target) = args.first().map(String::as_str) {
+        match host.inspect_domain_env(target) {
+            Ok(pairs) => {
+                let mut out = String::new();
+                if pairs.is_empty() {
+                    let _ = writeln!(out, "{DIM_GRAY}{target}: (empty env){RESET}");
+                } else {
+                    for (k, v) in pairs {
+                        let _ = writeln!(out, "{BOLD_CYAN}{k}{RESET}={BOLD_WHITE}{v}{RESET}");
+                    }
+                }
+                host.write_str(&out);
+            }
+            Err(e) => {
+                host.write_str(&format!(
+                    "{BOLD_RED}env:{RESET} cannot inspect '{target}': {} ({e})\n",
+                    errno_name(e)
+                ));
+            }
+        }
+        return ExecOutcome::Continue;
+    }
+
+    // 3. `env` with no args: print current shell session env.
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "{BOLD_WHITE}{:<24} {:<6} {}{RESET}",
-        "KEY", "TYPE", "VALUE"
-    );
-    if state.props.is_empty() {
+    if state.env.is_empty() {
         let _ = writeln!(
             out,
-            "  {DIM_GRAY}(no launch properties set — try 'set editor.tabstop 2' or 'set top.refresh_ms 250'){RESET}"
+            "{DIM_GRAY}(session env is empty — use 'KEY=VAL' or 'set KEY=VAL'; pass inline 'KEY=VAL cmd' or 'env -E cmd'){RESET}"
         );
     } else {
-        for (k, v) in &state.props {
-            let ty = infer_prop_type(v);
-            let _ = writeln!(
-                out,
-                "{BOLD_CYAN}{:<24}{RESET} {YELLOW}{:<6}{RESET} {BOLD_WHITE}{v}{RESET}",
-                k, ty
-            );
+        for (k, v) in &state.env {
+            let _ = writeln!(out, "{BOLD_CYAN}{k}{RESET}={BOLD_WHITE}{v}{RESET}");
         }
+        let _ = writeln!(
+            out,
+            "{DIM_GRAY}Children do not inherit by default — pass inline 'K=V cmd' or 'env -E cmd'{RESET}"
+        );
     }
-    let _ = writeln!(
-        out,
-        "{DIM_GRAY}Scoped delivery: only '<program>.*' and 'ui.*' keys are passed to launched domains (zero ambient env){RESET}"
-    );
     host.write_str(&out);
+    ExecOutcome::Continue
 }
 
 fn cmd_set<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) {
-    if args.len() < 2 {
-        host.write_str("usage: set <namespace.key> <value>  (e.g. set editor.tabstop 2)\n");
+    if args.is_empty() {
+        let _ = cmd_env(host, state, &[], &[]);
         return;
     }
-    let key = &args[0];
-    if !key.contains('.') || key.starts_with('.') || key.ends_with('.') {
-        host.write_str(&format!(
-            "{BOLD_RED}set:{RESET} key '{key}' must be namespaced like '<program>.<key>' or 'ui.<key>'\n"
-        ));
-        return;
-    }
-    let value = args[1..].join(" ");
-    let ty = infer_prop_type(&value);
-    if let Some((_, existing)) = state.props.iter_mut().find(|(k, _)| k == key) {
-        *existing = value.clone();
+    let (key, value) = if args.len() == 1 {
+        let Some((k, v)) = split_env_assign(&args[0]) else {
+            host.write_str("usage: set KEY=VAL  (or: set KEY VAL)\n");
+            return;
+        };
+        (String::from(k), String::from(v))
     } else {
-        state.props.push((key.clone(), value.clone()));
-    }
-    persist_shell_config(host, state);
+        let k = &args[0];
+        if k.is_empty()
+            || !k
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
+        {
+            host.write_str(&format!("{BOLD_RED}set:{RESET} invalid variable name '{k}'\n"));
+            return;
+        }
+        (k.clone(), args[1..].join(" "))
+    };
+    set_session_var(state, &key, &value);
     host.write_str(&format!(
-        "{BOLD_GREEN}set{RESET} {BOLD_CYAN}{key}{RESET} = {BOLD_WHITE}{value}{RESET} {DIM_GRAY}({ty}){RESET}\n"
+        "{BOLD_CYAN}{key}{RESET}={BOLD_WHITE}{value}{RESET}\n"
     ));
 }
 
 fn cmd_unset<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) {
-    let Some(key) = args.first() else {
-        host.write_str("usage: unset <namespace.key>\n");
+    if args.is_empty() {
+        host.write_str("usage: unset KEY [KEY2 ...]\n");
         return;
-    };
-    let before = state.props.len();
-    state.props.retain(|(k, _)| k != key);
-    if state.props.len() == before {
-        host.write_str(&format!("{YELLOW}unset:{RESET} '{key}' not set\n"));
-    } else {
-        persist_shell_config(host, state);
-        host.write_str(&format!("{DIM_GRAY}unset {key}{RESET}\n"));
+    }
+    for key in args {
+        let before = state.env.len();
+        state.env.retain(|(k, _)| k != key);
+        if state.env.len() == before {
+            host.write_str(&format!("{YELLOW}unset:{RESET} '{key}' not set\n"));
+        }
     }
 }
 
@@ -3361,6 +3468,13 @@ mod tests {
             }
         }
 
+        fn inspect_domain_env(&mut self, target: &str) -> Result<Vec<(String, String)>, i64> {
+            match target {
+                "blk0" | "@7" => Ok(vec![("LOG".into(), "info".into())]),
+                _ => Err(errno::ERR_PERM),
+            }
+        }
+
         fn wall_clock_unix_secs(&mut self) -> Option<u64> {
             Some(1_798_270_000) // 2026-12-26 07:26:40 UTC
         }
@@ -4106,28 +4220,44 @@ mod tests {
         exec_command(&mut host, "apps");
         assert!(host.take_out().contains("Shell Built-ins:"));
 
-        // Scoped launch properties (`set` / `config` / `unset`) — zero ambient leakage!
+        // Simple K=V env: no default inheritance, inline K=V works, `env -E` explicitly inherits,
+        // `unset` removes vars, and reading another domain's env is capability-gated!
         let mut st = ShellState::default();
-        exec_command_with_state(&mut host, &mut st, "set editor.tabstop 2");
-        exec_command_with_state(&mut host, &mut st, "set ui.color true");
-        exec_command_with_state(&mut host, &mut st, "set secret.api_key hunter2");
+        exec_command_with_state(&mut host, &mut st, "set TABSTOP=2");
+        exec_command_with_state(&mut host, &mut st, "SECRET=hunter2");
         let _ = host.take_out();
 
-        exec_command_with_state(&mut host, &mut st, "config");
-        let cfg_out = host.take_out();
-        assert!(cfg_out.contains("editor.tabstop"));
-        assert!(cfg_out.contains("int"));
-        assert!(cfg_out.contains("bool"));
+        exec_command_with_state(&mut host, &mut st, "env");
+        let env_out = host.take_out();
+        assert!(env_out.contains("TABSTOP"));
+        assert!(env_out.contains("SECRET"));
 
-        // Launching `edit` forwards ONLY `editor.*` and `ui.*`, NEVER `secret.api_key`.
+        // 1. Default launch does NOT inherit session env!
         exec_command_with_state(&mut host, &mut st, "edit notes");
-        let forwarded = host.exec_props.last().unwrap();
-        assert!(forwarded.iter().any(|(k, v)| k == "editor.tabstop" && v == "2"));
-        assert!(forwarded.iter().any(|(k, v)| k == "ui.color" && v == "true"));
-        assert!(!forwarded.iter().any(|(k, _)| k == "secret.api_key"));
+        assert!(host.exec_props.last().unwrap().is_empty());
 
-        exec_command_with_state(&mut host, &mut st, "unset secret.api_key");
-        assert_eq!(st.props.len(), 2);
+        // 2. Inline K=V passes ONLY the inline keys (and `$VAR` expands cleanly).
+        exec_command_with_state(&mut host, &mut st, "TABSTOP=$TABSTOP COLOR=true edit notes");
+        let inline_passed = host.exec_props.last().unwrap();
+        assert!(inline_passed.iter().any(|(k, v)| k == "TABSTOP" && v == "2"));
+        assert!(inline_passed.iter().any(|(k, v)| k == "COLOR" && v == "true"));
+        assert!(!inline_passed.iter().any(|(k, _)| k == "SECRET"));
+
+        // 3. Explicit `env -E` inherits session env.
+        exec_command_with_state(&mut host, &mut st, "env -E edit notes");
+        let inherited = host.exec_props.last().unwrap();
+        assert!(inherited.iter().any(|(k, v)| k == "TABSTOP" && v == "2"));
+        assert!(inherited.iter().any(|(k, v)| k == "SECRET" && v == "hunter2"));
+
+        // 4. `unset` removes vars cleanly.
+        exec_command_with_state(&mut host, &mut st, "unset SECRET");
+        assert_eq!(st.env.len(), 1);
+
+        // 5. Reading another domain's env is capability-gated (`blk0` allowed, `@99` -> ERR_PERM).
+        exec_command_with_state(&mut host, &mut st, "env blk0");
+        assert!(host.take_out().contains("LOG"));
+        exec_command_with_state(&mut host, &mut st, "env @99");
+        assert!(host.take_out().contains("ERR_PERM"));
 
         // Hardware RTC `date` and VirtIO-RNG `rand`.
         exec_command(&mut host, "date");

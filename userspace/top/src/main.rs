@@ -8,7 +8,7 @@
 //! refresh rate stepping, and keybindings help via [`cairn_sh::TopState`].
 
 use cairn::prelude::*;
-use cairn::std::{config, env, io, sys, time};
+use cairn::std::{env, io, sys, time};
 use cairn_sh::{ShellCpuStat, ShellSystemTelemetry, TopAction, TopState};
 
 const POLL_SLICE_MS: u64 = 25;
@@ -74,12 +74,12 @@ fn main() -> Result<()> {
 
     let probe = io::probe_terminal_size();
     let mut state = TopState::new(probe.cols, probe.rows);
-    if let Some(ms) = config::get_int("top.refresh_ms") {
+    if let Some(ms) = env::var::<u64>("REFRESH_MS") {
         // Step toward configured refresh cadence (`+` faster, `-` slower).
-        while ms < state.refresh_ms() as i64 && state.refresh_ms() > 100 {
+        while ms < state.refresh_ms() && state.refresh_ms() > 100 {
             state.handle_byte(b'+', &[]);
         }
-        while ms > state.refresh_ms() as i64 && state.refresh_ms() < 2000 {
+        while ms > state.refresh_ms() && state.refresh_ms() < 2000 {
             state.handle_byte(b'-', &[]);
         }
     }
