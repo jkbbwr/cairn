@@ -3,6 +3,17 @@
 version = 4
 
 [[package]]
+name = "cairn"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-macros",
+ "cairn-rt",
+ "cairn-std",
+ "cairn-svc",
+]
+
+[[package]]
 name = "cairn-abi"
 version = "0.1.0"
 
@@ -36,19 +47,14 @@ dependencies = [
 name = "cairn-dmesg"
 version = "0.1.0"
 dependencies = [
- "cairn-abi",
- "cairn-rt",
- "cairn-svc",
+ "cairn",
 ]
 
 [[package]]
 name = "cairn-edit"
 version = "0.1.0"
 dependencies = [
- "cairn-abi",
- "cairn-rt",
- "cairn-std",
- "cairn-svc",
+ "cairn",
 ]
 
 [[package]]
@@ -116,10 +122,12 @@ dependencies = [
 name = "cairn-lspci"
 version = "0.1.0"
 dependencies = [
- "cairn-abi",
- "cairn-rt",
- "cairn-svc",
+ "cairn",
 ]
+
+[[package]]
+name = "cairn-macros"
+version = "0.1.0"
 
 [[package]]
 name = "cairn-net"
@@ -220,11 +228,8 @@ dependencies = [
 name = "cairn-top"
 version = "0.1.0"
 dependencies = [
- "cairn-abi",
- "cairn-rt",
+ "cairn",
  "cairn-sh",
- "cairn-std",
- "cairn-svc",
 ]
 
 [[package]]

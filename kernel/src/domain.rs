@@ -966,16 +966,16 @@ impl KernelRuntime {
         };
 
         let mut chosen_pos = None;
-        // Pass 1: cache-warm affinity — prefer an SMT-isolated runnable VCore that last ran
-        // on this exact physical CPU so single-VCore domains (like `init`) don't bounce cores.
-        for off in 0..n {
-            let pos = (start + off) % n;
-            let (didx, vidx) = candidates[pos];
+        // Pass 1: cache-warm affinity — when a single VCore is runnable (e.g. `init` in
+        // interactive shell), keep it glued to its last physical CPU instead of bouncing cores.
+        // Under contention (n > 1), fall through to round-robin Pass 2 so a yielding VCore can
+        // never re-pick itself and starve newly spawned VCores (`last_cpu == None`).
+        if n == 1 {
+            let (didx, vidx) = candidates[0];
             if self.domains[didx].vcores[vidx].last_cpu == Some(cpu_id)
                 && is_smt_isolated(self.domains[didx].trust_tier)
             {
-                chosen_pos = Some(pos);
-                break;
+                chosen_pos = Some(0);
             }
         }
         // Pass 2: work-stealing — pick an SMT-isolated runnable VCore whose preferred core is

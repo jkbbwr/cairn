@@ -1,37 +1,22 @@
 #![no_std]
 #![no_main]
 
-//! Cairn OS standalone text editor (`edit.elf`, protocol `cairn.proc.v1`).
+//! Cairn OS standalone text editor (`edit.elf`).
 //!
 //! Runs with zero raw disk, PCI, or IOMMU authority — all object/file reads and writes
-//! flow through capability-scoped [`ProcClient`] RPCs (`store_get`/`store_put` for
-//! `cairn-store` objects, `fs_read`/`fs_write` for `/ext4/...` paths).
+//! flow through `cairn::std::store` (for `cairn-store` objects) and `cairn::std::fs`
+//! (for `/ext4/...` paths).
 //!
 //! Supports both scripted batch mode (`--set <text>`, `--append <text>`) and a full-screen
 //! 24-row ANSI/VT100 interactive TUI editor (`^S` Save, `^Q`/`^C` Quit).
 
-extern crate alloc;
-
-use alloc::format;
-use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::panic::PanicInfo;
 
-use cairn_rt::{Sqe, SystemRing, UserBootstrap, enter_flags, opcode, ring_enter};
-use cairn_std::DemandZeroHeap;
-use cairn_svc::ProcClient;
-
-/// Demand-zero virtual heap base (2 MiB, faulted lazily by Ring-0).
-const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 2 * 1024 * 1024;
-
-/// `OP_SYS_INFO` query selector returning `(boot_mode, iommu_kind, monotonic_ns)`.
-const SYS_INFO_CLOCK_QUERY: u64 = 3;
+use cairn::prelude::*;
+use cairn::std::{env, fs, io, store, time};
 
 /// Idle input poll sleep slice (25 ms).
-const INPUT_POLL_SLICE_NS: u64 = 25_000_000;
+const INPUT_POLL_SLICE_MS: u64 = 25;
 
 /// Standard 24x80 VT100 layout geometry.
 const TERM_COLS: usize = 80;
@@ -42,51 +27,7 @@ const GUTTER_WIDTH: usize = 5; // "1234 "
 const TEXT_COLS: usize = TERM_COLS - GUTTER_WIDTH;
 const STATUS_ROW: usize = 24;
 
-const USAGE: &str = "usage: edit <object|/ext4/path> [--set <text> | --append <text>]\r\n";
-
-#[global_allocator]
-static HEAP: DemandZeroHeap = DemandZeroHeap::new();
-
-#[inline]
-fn alloc_ud(next_ud: &mut u64) -> u64 {
-    let ud = *next_ud;
-    *next_ud = ud.wrapping_add(1);
-    if *next_ud == 0 {
-        *next_ud = 1;
-    }
-    ud
-}
-
-fn park_forever() -> ! {
-    loop {
-        let _ = ring_enter(enter_flags::WAIT, 1, 0);
-    }
-}
-
-fn exit_and_park(proc: &mut ProcClient, sys: &mut SystemRing, code: i64) -> ! {
-    let _ = proc.exit(sys, code);
-    park_forever();
-}
-
-fn monotonic_ns(sys: &mut SystemRing, next_ud: &mut u64) -> u64 {
-    let ud = alloc_ud(next_ud);
-    match sys.submit_sync(Sqe {
-        opcode: opcode::OP_SYS_INFO,
-        user_data: ud,
-        args: [SYS_INFO_CLOCK_QUERY, 0, 0, 0],
-        ..Sqe::default()
-    }) {
-        Ok(cqe) if cqe.result >= 0 => cqe.aux64,
-        _ => 0,
-    }
-}
-
-fn sleep_poll_slice(sys: &mut SystemRing, next_ud: &mut u64) {
-    let now = monotonic_ns(sys, next_ud);
-    let deadline = now.saturating_add(INPUT_POLL_SLICE_NS).max(1);
-    let _ = ring_enter(enter_flags::WAIT, 1, deadline);
-    let _ = sys.drain_cq(|_| {});
-}
+const USAGE: &str = "usage: edit <object|/ext4/path> [--set <text> | --append <text>]";
 
 #[inline]
 fn is_fs_target(target: &str) -> bool {
@@ -102,50 +43,28 @@ fn backend_name(target: &str) -> &'static str {
     }
 }
 
-/// Loads `target` via `ProcClient::fs_read` (paths starting with `/`) or `store_get`.
+/// Loads `target` via `cairn::std::fs::read` (paths starting with `/`) or `cairn::std::store::get`.
 /// Returns `(bytes, existed)` — missing targets yield an empty buffer so `edit newfile` works.
-fn load_target(proc: &mut ProcClient, sys: &mut SystemRing, target: &str) -> (Vec<u8>, bool) {
-    let max_len = proc.slab().slot_size() as usize;
-    if max_len == 0 {
-        return (Vec::new(), false);
-    }
-    let mut buf = vec![0u8; max_len];
+fn load_target(target: &str) -> (Vec<u8>, bool) {
     let res = if is_fs_target(target) {
-        proc.fs_read(sys, target, &mut buf)
+        fs::read(target)
     } else {
-        proc.store_get(sys, target, &mut buf)
+        store::get(target)
     };
     match res {
-        Ok(n) => {
-            buf.truncate(n.min(max_len));
-            (buf, true)
-        }
+        Ok(bytes) => (bytes, true),
         Err(_) => (Vec::new(), false),
     }
 }
 
-/// Saves `data` to `target`, capping cleanly to `slab.slot_size()` bytes so the RPC
-/// never exceeds a single shared `BufferSlab` slot. Returns `(saved_bytes, was_capped)`.
-fn save_target(
-    proc: &mut ProcClient,
-    sys: &mut SystemRing,
-    target: &str,
-    data: &[u8],
-) -> Result<(usize, bool), i64> {
-    let max_len = proc.slab().slot_size() as usize;
-    let capped = data.len() > max_len;
-    let mut len = data.len().min(max_len);
-    // Avoid splitting a multi-byte UTF-8 sequence when capping.
-    while len > 0 && core::str::from_utf8(&data[..len]).is_err() {
-        len -= 1;
-    }
-    let slice = &data[..len];
+/// Saves `data` to `target`, clamping cleanly on a UTF-8 boundary if `data` exceeds the
+/// shared `BufferSlab` slot capacity. Returns `(saved_bytes, was_capped)`.
+fn save_target(target: &str, data: &[u8]) -> Result<(usize, bool)> {
     if is_fs_target(target) {
-        proc.fs_write(sys, target, slice)?;
+        fs::write_capped(target, data)
     } else {
-        proc.store_put(sys, target, slice)?;
+        store::put_capped(target, data)
     }
-    Ok((slice.len(), capped))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -506,13 +425,8 @@ fn write_padded_bar(out: &mut String, text: &str, width: usize) {
     }
 }
 
-fn collect_args(proc: &ProcClient) -> Vec<String> {
-    let mut args = Vec::with_capacity(proc.argc());
-    for i in 0..proc.argc() {
-        if let Some(arg) = proc.arg(i) {
-            args.push(String::from(arg));
-        }
-    }
+fn collect_args() -> Vec<String> {
+    let mut args = env::args();
     // Tolerate supervisors that include argv[0] ("edit" or "edit.elf").
     if matches!(
         args.first().map(String::as_str),
@@ -523,35 +437,17 @@ fn collect_args(proc: &ProcClient) -> Vec<String> {
     args
 }
 
-#[unsafe(no_mangle)]
-#[unsafe(link_section = ".text._start")]
-pub extern "C" fn _start(boot_ptr: usize) -> ! {
-    let boot = unsafe { UserBootstrap::from_entry_arg(boot_ptr) };
-    let mut sys = unsafe { boot.system_ring() };
-
-    let Some(mut proc) = (unsafe { ProcClient::from_bootstrap(&boot) }) else {
-        park_forever();
-    };
-
-    if HEAP
-        .init_via_system_ring(&mut sys, HEAP_BASE_VA, HEAP_SIZE_BYTES, 1)
-        .is_err()
-    {
-        let _ = proc.write_str(&mut sys, "edit: demand-zero heap init failed\r\n");
-        exit_and_park(&mut proc, &mut sys, 1);
-    }
-
-    let mut next_ud: u64 = 2;
-    let args = collect_args(&proc);
+#[cairn::main]
+fn main() -> Result<()> {
+    let args = collect_args();
 
     if args.is_empty() {
-        let _ = proc.write_str(&mut sys, USAGE);
-        exit_and_park(&mut proc, &mut sys, 1);
+        return Err(Error::exit_with(1, USAGE));
     }
 
     if args[0] == "--help" || args[0] == "-h" {
-        let _ = proc.write_str(&mut sys, USAGE);
-        exit_and_park(&mut proc, &mut sys, 0);
+        println!("{USAGE}");
+        return Ok(());
     }
 
     let target = args[0].as_str();
@@ -560,75 +456,68 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     if args.len() >= 2 {
         match args[1].as_str() {
             "--help" | "-h" => {
-                let _ = proc.write_str(&mut sys, USAGE);
-                exit_and_park(&mut proc, &mut sys, 0);
+                println!("{USAGE}");
+                return Ok(());
             }
             "--set" => {
                 if args.len() < 3 {
-                    let _ = proc.write_str(&mut sys, USAGE);
-                    exit_and_park(&mut proc, &mut sys, 1);
+                    return Err(Error::exit_with(1, USAGE));
                 }
                 let mut payload = args[2..].join(" ");
                 payload.push('\n');
-                match save_target(&mut proc, &mut sys, target, payload.as_bytes()) {
+                match save_target(target, payload.as_bytes()) {
                     Ok((n, _)) => {
-                        let msg = format!("edit: saved {n} bytes to {target}\r\n");
-                        let _ = proc.write_str(&mut sys, &msg);
-                        exit_and_park(&mut proc, &mut sys, 0);
+                        println!("edit: saved {n} bytes to {target}");
+                        return Ok(());
                     }
                     Err(e) => {
-                        let msg = format!("edit: failed to save {target} (errno={e})\r\n");
-                        let _ = proc.write_str(&mut sys, &msg);
-                        exit_and_park(&mut proc, &mut sys, 1);
+                        return Err(Error::exit_with(
+                            1,
+                            format!("edit: failed to save {target} ({e})"),
+                        ));
                     }
                 }
             }
             "--append" => {
                 if args.len() < 3 {
-                    let _ = proc.write_str(&mut sys, USAGE);
-                    exit_and_park(&mut proc, &mut sys, 1);
+                    return Err(Error::exit_with(1, USAGE));
                 }
-                let (mut combined, _) = load_target(&mut proc, &mut sys, target);
+                let (mut combined, _) = load_target(target);
                 let prev_len = combined.len();
                 let mut suffix = args[2..].join(" ");
                 suffix.push('\n');
                 combined.extend_from_slice(suffix.as_bytes());
-                match save_target(&mut proc, &mut sys, target, &combined) {
+                match save_target(target, &combined) {
                     Ok((saved_len, _)) => {
                         let appended = saved_len.saturating_sub(prev_len);
-                        let msg = format!("edit: appended {appended} bytes to {target}\r\n");
-                        let _ = proc.write_str(&mut sys, &msg);
-                        exit_and_park(&mut proc, &mut sys, 0);
+                        println!("edit: appended {appended} bytes to {target}");
+                        return Ok(());
                     }
                     Err(e) => {
-                        let msg = format!("edit: failed to append to {target} (errno={e})\r\n");
-                        let _ = proc.write_str(&mut sys, &msg);
-                        exit_and_park(&mut proc, &mut sys, 1);
+                        return Err(Error::exit_with(
+                            1,
+                            format!("edit: failed to append to {target} ({e})"),
+                        ));
                     }
                 }
             }
-            _ => {
-                let _ = proc.write_str(&mut sys, USAGE);
-                exit_and_park(&mut proc, &mut sys, 1);
-            }
+            _ => return Err(Error::exit_with(1, USAGE)),
         }
     }
 
     // Interactive full-screen ANSI TUI mode.
-    let (initial_bytes, existed) = load_target(&mut proc, &mut sys, target);
+    let (initial_bytes, existed) = load_target(target);
     let mut editor = Editor::from_bytes(target, &initial_bytes, existed);
     let mut frame = String::with_capacity(2560);
     let mut in_buf = [0u8; 64];
 
     // Clear screen once before first paint.
-    let _ = proc.write_str(&mut sys, "\x1b[2J\x1b[H");
+    io::write_raw(b"\x1b[2J\x1b[H")?;
     editor.render(&mut frame);
-    if proc.write_stdout(&mut sys, frame.as_bytes()).is_err() {
-        exit_and_park(&mut proc, &mut sys, 1);
-    }
+    io::write_raw(frame.as_bytes())?;
 
     loop {
-        match proc.read_stdin(&mut sys, &mut in_buf) {
+        match io::read_stdin(&mut in_buf) {
             Ok(n) if n > 0 => {
                 let mut should_quit = false;
                 for &b in &in_buf[..n] {
@@ -636,7 +525,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                         EditorAction::None => {}
                         EditorAction::Save => {
                             let bytes = editor.serialize();
-                            match save_target(&mut proc, &mut sys, target, &bytes) {
+                            match save_target(target, &bytes) {
                                 Ok((saved, capped)) => {
                                     editor.dirty = false;
                                     editor.status = if capped {
@@ -660,32 +549,21 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     break;
                 }
                 editor.render(&mut frame);
-                if proc.write_stdout(&mut sys, frame.as_bytes()).is_err() {
+                if io::write_raw(frame.as_bytes()).is_err() {
                     break;
                 }
             }
-            Ok(_) => {
-                sleep_poll_slice(&mut sys, &mut next_ud);
-            }
-            Err(_) => {
-                break;
-            }
+            Ok(_) => time::sleep_ms(INPUT_POLL_SLICE_MS),
+            Err(_) => break,
         }
     }
 
     // Restore screen and print concise summary on clean exit.
     let state_label = if editor.dirty { "modified" } else { "clean" };
-    let summary = format!(
-        "\x1b[2J\x1b[H\x1b[?25hedit: closed {} ({} lines, {})\r\n",
+    println!(
+        "\x1b[2J\x1b[H\x1b[?25hedit: closed {} ({} lines, {state_label})",
         editor.target,
-        editor.lines.len(),
-        state_label
+        editor.lines.len()
     );
-    let _ = proc.write_str(&mut sys, &summary);
-    exit_and_park(&mut proc, &mut sys, 0);
-}
-
-#[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    park_forever();
+    Ok(())
 }

@@ -86,6 +86,7 @@ fn yield_checking_hw_fp_reg(pattern: u64) -> bool {
                 lateout("rax") _,
                 lateout("rcx") _,
                 lateout("r11") _,
+                lateout("xmm2") _,
                 options(nostack),
             );
         }

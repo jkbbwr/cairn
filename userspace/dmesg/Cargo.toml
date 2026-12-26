@@ -9,6 +9,4 @@ name = "dmesg"
 path = "src/main.rs"
 
 [dependencies]
-cairn-abi.workspace = true
-cairn-rt.workspace = true
-cairn-svc.workspace = true
+cairn.workspace = true

@@ -11,7 +11,7 @@ This guide gets you from zero to shipping native Rust and C/Zig domains, zero-co
 ## Table of Contents
 
 1. [The Cairn Userland Mental Model (5 Minutes)](#1-the-cairn-userland-mental-model-5-minutes)
-2. [Tutorial 1: Your First Pure-Cairn Rust Program (`cairn-std`)](#2-tutorial-1-your-first-pure-cairn-rust-program-cairn-std)
+2. [Tutorial 1: Your First Pure-Cairn Rust Program (`cairn` & `#[cairn::main]`)](#2-tutorial-1-your-first-pure-cairn-rust-program-cairn--cairnmain)
 3. [Tutorial 2: Pure-Cairn C / Zig Programs (`cairn-sys` & `include/cairn.h`)](#3-tutorial-2-pure-cairn-c--zig-programs-cairn-sys--includecairnh)
 4. [Tutorial 3: Zero-Copy SPSC IPC & Capabilities (`Cap`, `SlabLease`, `ZeroCopySender`)](#4-tutorial-3-zero-copy-spsc-ipc--capabilities-cap-slablease-zerocopysender)
 5. [Tutorial 4: Pathless Storage (`cairn-store`) & `ext4` Interop](#5-tutorial-4-pathless-storage-cairn-store--ext4-interop)
@@ -84,14 +84,13 @@ Cairn splits userspace libraries into three clean layers so you only pay for wha
   +-----------------------------------------------------------------------------------+
   | TIER 1: Native Language SDKs (Pure-Cairn, Zero POSIX Tax)                         |
   |                                                                                   |
-  |  Rust: cairn-std                                   C / Zig / C++: cairn-sys       |
-  |  - Runtime, cairn_println!                         - include/cairn.h              |
-  |  - DemandZeroHeap (#[global_allocator])            - cairn_runtime_init           |
-  |  - Cap<K, RIGHTS> (compile-time attenuation)       - cairn_console_write          |
-  |  - SlabPool / SlabLease (linear slot ownership)    - cairn_alloc / cairn_free     |
-  |  - ZeroCopySender / ZeroCopyReceiver               - cairn_ring_enter             |
-  |  - Executor / join2 / SystemOpFuture (async)       - cairn_time_ns                |
-  |  - TarArchive & userspace ELF64 W^X spawner                                       |
+  |  Rust (High-Level Umbrella): cairn                 C / Zig / C++: cairn-sys       |
+  |  - #[cairn::main] (auto _start, heap, panic)       - include/cairn.h              |
+  |  - cairn::std::{io, env, fs, store, sys, time}     - cairn_runtime_init           |
+  |  - cairn::prelude::* (println!, Result, Vec)       - cairn_console_write          |
+  |  Rust (Low-Level Building Blocks): cairn-std       - cairn_alloc / cairn_free     |
+  |  - Runtime, DemandZeroHeap, Cap<K, RIGHTS>         - cairn_ring_enter             |
+  |  - SlabPool / ZeroCopySender / Executor / ELF      - cairn_time_ns                |
   +-----------------------------------------------------------------------------------+
   | TIER 0: Raw Wire ABI & Single Trap                                                |
   |                                                                                   |
@@ -100,15 +99,17 @@ Cairn splits userspace libraries into three clean layers so you only pay for wha
   +-----------------------------------------------------------------------------------+
 ```
 
-- **Start with `cairn-std`** if you are writing Rust. It is `#![no_std]` and zero-dependency, replacing Rust's `std` with capability-native primitives.
+- **Start with `cairn`** if you are writing Rust. It is a single-dependency umbrella crate providing `#[cairn::main]`, `cairn::std::*`, `cairn::prelude::*`, and `println!` with zero `unsafe` boilerplate (and re-exports lower-level `cairn_std` primitives under `cairn::lowlevel`).
 - **Use `cairn-sys` + `include/cairn.h`** if you are writing C, Zig, or C++. It is a pure-Cairn `libc` replacement with zero POSIX translation overhead.
 - **Reach for `cairn-posix`** only when porting legacy POSIX code. It runs 100% in userspace (`#![forbid(unsafe_code)]`) with zero Ring-0 POSIX state, mapping `fd`s to delegated `PosixMount` and `PosixClock` capabilities and confining every path against `..` escapes.
 
 ---
 
-## 2. Tutorial 1: Your First Pure-Cairn Rust Program (`cairn-std`)
+## 2. Tutorial 1: Your First Pure-Cairn Rust Program (`cairn` & `#[cairn::main]`)
 
-Let's build a standalone userspace domain (`userspace/hello`) that initializes `cairn_std::Runtime`, enables the lazy `DemandZeroHeap` allocator (`alloc::vec::Vec`, `alloc::string::String`), runs an async task on `Executor`, prints via `cairn_println!`, and boots cleanly inside `initrd.tar`.
+For everyday CLI utilities, TUI apps, and system tools, depend on the single **`cairn`** umbrella crate and annotate `fn main()` with **`#[cairn::main]`**. The macro wires up `_start` in `.text._start`, installs a lazy 2 MiB `DemandZeroHeap` (`#[global_allocator]` — zero physical pages charged until touched), attaches a panic handler, flushes buffered stdout, and converts `Result<()>` into a clean supervisor exit code.
+
+Real built-in Cairn programs (`userspace/dmesg`, `userspace/lspci`, `userspace/top`, and `userspace/edit`) are all written this way with **zero `unsafe` code**.
 
 ### Step 1: Project Layout & `Cargo.toml`
 
@@ -118,16 +119,16 @@ Create `userspace/hello/` and add `"userspace/hello"` to `[workspace].members` i
 # userspace/hello/Cargo.toml
 [package]
 name = "cairn-hello"
-version = "0.1.0"
-edition = "2024"
-license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "hello"
 path = "src/main.rs"
 
 [dependencies]
-cairn-std = { workspace = true }
+cairn.workspace = true
 ```
 
 ### Step 2: `build.rs` (Strict-W^X Multi-Arch Linker Scripts)
@@ -156,10 +157,41 @@ fn main() {
 }
 ```
 
-### Step 3: `src/main.rs` (`_start`, `Runtime`, `DemandZeroHeap`, `cairn_println!`)
+### Step 3: `src/main.rs` (`#[cairn::main]` & `cairn::std::*`)
 
 ```rust
 // userspace/hello/src/main.rs
+#![no_std]
+#![no_main]
+
+use cairn::prelude::*;
+use cairn::std::{env, fs, store, sys, time};
+
+#[cairn::main] // or #[cairn::main(heap = "4M")] / #[cairn::main(no_heap)]
+fn main() -> Result<()> {
+    let args = env::args();
+    println!("Hello from Cairn OS! uptime={}ms args={args:?}", time::now_ns() / 1_000_000);
+
+    // Inspect Ring-0 hardware/telemetry safely with zero raw SQEs:
+    let iommu = sys::iommu_kind_name(sys::iommu_backend()?);
+    let pci_count = sys::pci_devices()?.len();
+    println!("Hardware: IOMMU={iommu}, PCIe devices={pci_count}");
+
+    // Read capability-scoped /boot or /ext4 files, or pathless cairn-store objects:
+    if let Ok(readme) = fs::read_to_string("/boot/README.TXT") {
+        println!("/boot/README.TXT: {}", readme.trim());
+    }
+    store::put("hello-note", b"written via cairn::std::store\n")?;
+    Ok(())
+}
+```
+
+### Low-Level Alternative: Direct `cairn-std` (`Runtime` & `Executor`)
+
+If you are building a raw daemon or driver with custom `SystemRing` / `Executor` loops and no `cairn.proc.v1` channel, you can drop down directly to `cairn_std::Runtime` and `cairn_std::Executor` (also re-exported at `cairn::lowlevel`):
+
+```rust
+// Direct low-level Runtime + async Executor example
 #![no_std]
 #![no_main]
 
