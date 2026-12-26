@@ -1778,7 +1778,7 @@ mod tests {
                 tap_active: false,
             },
             ShellDomainEntry {
-                alias: "brokerd".into(),
+                alias: "broker-svc".into(),
                 cap_id: 6,
                 domain_id: 3,
                 trust_tier: TrustTier::System,
@@ -1799,10 +1799,10 @@ mod tests {
         assert!(frame.contains("Load"));
         assert!(frame.contains("SQPOLL"));
         assert!(frame.contains("init"));
-        assert!(frame.contains("brokerd"));
+        assert!(frame.contains("broker-svc"));
         assert!(frame.contains("[TAP]"));
 
-        // Move selection down to brokerd, open inspector, toggle tree + sort + pause + rate.
+        // Move selection down to broker-svc, open inspector, toggle tree + sort + pause + rate.
         assert_eq!(
             st.handle_byte(b'j', &domains),
             TopAction::Continue { redraw: true }
@@ -1821,17 +1821,17 @@ mod tests {
 
         st.render(None, 0, &domains, &mut frame);
         assert!(frame.contains("[PAUSED]"));
-        assert!(frame.contains("Inspect: brokerd"));
-        assert!(frame.contains("└─brokerd"));
+        assert!(frame.contains("Inspect: broker-svc"));
+        assert!(frame.contains("└─broker-svc"));
 
-        // Live filter narrows domains to brokerd only.
+        // Live filter narrows domains to broker-svc only.
         st.handle_byte(b'/', &domains);
         for &ch in b"brok" {
             st.handle_byte(ch, &domains);
         }
         st.handle_byte(b'\r', &domains);
         assert_eq!(st.visible_domains(&domains).len(), 1);
-        assert_eq!(st.visible_domains(&domains)[0].1.alias, "brokerd");
+        assert_eq!(st.visible_domains(&domains)[0].1.alias, "broker-svc");
 
         // Revoke confirmation flow: `K` -> `y` emits TopAction::Revoke.
         st.handle_byte(b'K', &domains);
@@ -1840,7 +1840,7 @@ mod tests {
             st.handle_byte(b'y', &domains),
             TopAction::Revoke {
                 cap_id: CapId(6),
-                alias: "brokerd".into(),
+                alias: "broker-svc".into(),
             }
         );
 

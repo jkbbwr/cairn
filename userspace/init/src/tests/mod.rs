@@ -1,7 +1,7 @@
 //! CI integration test suite (25 tests) split into cohesive submodules:
 //! - [`core`]: kernel primitives, capabilities, IPC, faults, SMP/FPU/TLS, slab/QSBR/VA hardening, IRQ/kmsg/logd
 //! - [`storage`]: PCIe/IOMMU VirtIO-blk, FAT, ext4, `cairn-store`, POSIX shim, `blk-svc`, VirtIO-net
-//! - [`services`]: `boot.tree` supervisor, `brokerd`, standalone ELFs, `edit`/`store`, multi-language ELFs, MicroPython & `sh` SAK
+//! - [`services`]: `boot.tree` supervisor, `broker-svc`, standalone ELFs, `edit`/`store`, multi-language ELFs, MicroPython & `sh` SAK
 
 mod core;
 mod services;
@@ -134,8 +134,8 @@ pub(crate) fn run_all_tests(suite: &mut TestSuite, archive: TarArchive<'_>) {
     suite.run("boot_tree_supervisor_autostart_and_fault_restart", |ctx| {
         services::test_boot_tree_supervisor_autostart_and_fault_restart(ctx, archive)
     });
-    suite.run("brokerd_service_registry_and_escrow_cap_launch", |ctx| {
-        services::test_brokerd_service_registry_and_escrow_cap_launch(ctx, archive)
+    suite.run("broker_svc_service_registry_and_escrow_cap_launch", |ctx| {
+        services::test_broker_svc_service_registry_and_escrow_cap_launch(ctx, archive)
     });
     suite.run("standalone_elf_programs_dmesg_lspci_top_argv", |ctx| {
         services::test_standalone_elf_programs_dmesg_lspci_top_argv(ctx, archive)

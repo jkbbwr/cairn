@@ -125,6 +125,8 @@ pub mod opcode {
     pub const OP_CAP_INSPECT: u16 = 0x0069;
     pub const OP_KMSG_MAP: u16 = 0x006A;
     pub const OP_SYS_TELEMETRY_MAP: u16 = 0x006B;
+    pub const OP_SYSCALL_TRAP_REGISTER: u16 = 0x006C;
+    pub const OP_SYSCALL_REPLY: u16 = 0x006D;
 
     // Root Supervisor bootstrap & early console (System/Kernel tier capability-gated)
     pub const OP_CONSOLE_WRITE: u16 = 0x0070;
@@ -157,6 +159,9 @@ pub mod cqe_flags {
     pub const WATCH: u32 = 1 << 3;
     /// CQE notifies a driver that a DMA-mapped memory region is being revoked (graceful drain).
     pub const REVOKED: u32 = 1 << 4;
+    /// CQE is a foreign-ABI syscall trap notification from a supervised child domain
+    /// (`result = syscall_nr`, `aux32 = child_domain_id`, `aux64 = pc`).
+    pub const SYSCALL_TRAP: u32 = 1 << 5;
     /// Fault access modifiers (valid when `FAULT` is set).
     pub const FAULT_READ: u32 = 1 << 8;
     pub const FAULT_WRITE: u32 = 1 << 9;
@@ -191,6 +196,45 @@ pub mod fault_reply {
     /// Terminate the faulting domain.
     pub const TERMINATE: u64 = 2;
 }
+
+/// `OP_SYSCALL_REPLY` action codes (`Sqe.args[0]`).
+pub mod syscall_reply {
+    /// Write `ret_val` into the trapped child VCore's return register and resume execution.
+    pub const RESUME: u64 = 0;
+    /// Write `ret_val` and update architectural TLS base (`tpidr_el0`/`fs_base`/`tp`), then resume.
+    pub const RESUME_SET_TLS: u64 = 1;
+    /// Terminate the trapped child domain cleanly with exit code `ret_val`.
+    pub const TERMINATE: u64 = 2;
+}
+
+/// Architecture identifiers stored in [`SyscallTrapFrame::arch_id`].
+pub mod trap_arch {
+    pub const AARCH64: u32 = 1;
+    pub const X86_64: u32 = 2;
+    pub const RISCV64: u32 = 3;
+}
+
+/// Shared 1-page register snapshot mapped RW into the foreign-syscall supervisor by
+/// `OP_SYSCALL_TRAP_REGISTER` and populated by the microkernel on every trapped child syscall.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyscallTrapFrame {
+    pub nr: u64,
+    pub args: [u64; 6],
+    pub pc: u64,
+    pub sp: u64,
+    pub tls_base: u64,
+    pub ret: i64,
+    pub child_domain_id: u32,
+    pub child_vcore_id: u32,
+    pub arch_id: u32,
+    pub _pad: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<SyscallTrapFrame>() == 104);
+    assert!(core::mem::align_of::<SyscallTrapFrame>() == 8);
+};
 
 /// Hardware IOMMU backend identifiers returned by `OP_IOMMU_DOMAIN_CREATE` (`Cqe.aux32`).
 pub mod iommu_kind {
@@ -231,5 +275,30 @@ mod tests {
     fn wait_any_opcode_value() {
         assert_eq!(opcode::OP_WAIT_ANY, 0x0038);
         assert_ne!(opcode::OP_WAIT_ANY, opcode::OP_SQPOLL_ENABLE);
+    }
+
+    #[test]
+    fn syscall_trap_abi_layout_and_constants() {
+        assert_eq!(opcode::OP_SYSCALL_TRAP_REGISTER, 0x006C);
+        assert_eq!(opcode::OP_SYSCALL_REPLY, 0x006D);
+        assert_eq!(cqe_flags::SYSCALL_TRAP, 1 << 5);
+        assert_eq!(syscall_reply::RESUME, 0);
+        assert_eq!(syscall_reply::RESUME_SET_TLS, 1);
+        assert_eq!(syscall_reply::TERMINATE, 2);
+        assert_eq!(trap_arch::AARCH64, 1);
+        assert_eq!(trap_arch::X86_64, 2);
+        assert_eq!(trap_arch::RISCV64, 3);
+        assert_eq!(core::mem::size_of::<SyscallTrapFrame>(), 104);
+        assert_eq!(core::mem::align_of::<SyscallTrapFrame>(), 8);
+        assert_eq!(core::mem::offset_of!(SyscallTrapFrame, nr), 0);
+        assert_eq!(core::mem::offset_of!(SyscallTrapFrame, args), 8);
+        assert_eq!(core::mem::offset_of!(SyscallTrapFrame, pc), 56);
+        assert_eq!(core::mem::offset_of!(SyscallTrapFrame, sp), 64);
+        assert_eq!(core::mem::offset_of!(SyscallTrapFrame, tls_base), 72);
+        assert_eq!(core::mem::offset_of!(SyscallTrapFrame, ret), 80);
+        assert_eq!(core::mem::offset_of!(SyscallTrapFrame, child_domain_id), 88);
+        assert_eq!(core::mem::offset_of!(SyscallTrapFrame, child_vcore_id), 92);
+        assert_eq!(core::mem::offset_of!(SyscallTrapFrame, arch_id), 96);
+        assert_eq!(core::mem::offset_of!(SyscallTrapFrame, _pad), 100);
     }
 }

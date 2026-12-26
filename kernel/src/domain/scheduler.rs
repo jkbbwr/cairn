@@ -5,12 +5,15 @@ use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
 
 use cairn_abi::kmsg::cpu_role;
-use cairn_abi::{Cqe, TrustTier, cqe_flags, enter_flags, errno, flight_event};
+use cairn_abi::{
+    Cqe, SyscallTrapFrame, TrustTier, cqe_flags, enter_flags, errno, flight_event, trap_arch,
+};
 use cairn_core::flight::emit_flight;
 
 use crate::arch::MAX_CPUS;
 use crate::arch::user::{self, UserContext, UserExit};
 use crate::arch::vspace::VSpace;
+use crate::mm::frame::{self, PhysAddr};
 use crate::sqpoll;
 
 use super::state::{
@@ -764,51 +767,136 @@ pub(super) fn smp_vcore_scheduler_loop(cpu_id: u32) -> ! {
                         if let Some(telem) = crate::kmsg::sys_telemetry() {
                             telem.trap_total_count.fetch_add(1, Ordering::Relaxed);
                         }
-                        rt.domains[dom_idx]
-                            .telemetry()
-                            .ring_enters
-                            .fetch_add(1, Ordering::Relaxed);
-                        if let Some(meta) = domain_meta(dom_id) {
-                            meta.ring_enters.fetch_add(1, Ordering::Relaxed);
-                        }
-                        let ts = rt.domain_timestamp_ns(dom_idx);
-                        emit_flight(
-                            rt.domains[dom_idx].flight_page(),
-                            ts,
-                            flight_event::RING_ENTER,
-                            dom_id,
-                            flags as u32,
-                            min_complete,
-                            deadline_ns,
-                        );
-
-                        if (flags & enter_flags::SUBMIT) != 0 {
-                            rt.drain_system_sq(dom_idx);
-                        }
-                        if rt.domains[dom_idx].vcores[vcore_idx].state != VCoreState::Dead {
-                            rt.domains[dom_idx].vcores[vcore_idx]
-                                .ctx
-                                .set_return(errno::OK);
-
-                            if (flags & enter_flags::WAIT) != 0 {
-                                let ready = rt.domains[dom_idx].unread_cqes() as u64;
-                                let has_pending_wait =
-                                    !rt.domains[dom_idx].pending_wait_any.is_empty();
-                                let bm_pending = !has_pending_wait
-                                    && rt.domains[dom_idx].active_bitmap().any_pending(1);
-                                if ready < min_complete && !bm_pending {
-                                    if deadline_ns > 0 && crate::arch::monotonic_ns() >= deadline_ns
+                        if let Some(sup_idx) = rt.domains[dom_idx].syscall_trap_supervisor {
+                            let frame_pa = rt.domains[dom_idx].syscall_trap_frame_pa;
+                            if sup_idx < rt.domains.len()
+                                && !rt.domains[sup_idx].is_dead()
+                                && frame_pa != 0
+                            {
+                                let ctx = &rt.domains[dom_idx].vcores[vcore_idx].ctx;
+                                let trap_frame = {
+                                    #[cfg(target_arch = "aarch64")]
                                     {
-                                        rt.domains[dom_idx].vcores[vcore_idx]
-                                            .ctx
-                                            .set_return(errno::ERR_TIMEOUT);
-                                    } else {
-                                        rt.domains[dom_idx].vcores[vcore_idx].state =
-                                            VCoreState::Parked {
-                                                min_complete,
-                                                deadline_ns,
-                                            };
-                                        rt.sync_domain_meta(dom_idx);
+                                        SyscallTrapFrame {
+                                            nr: ctx.x[8],
+                                            args: [
+                                                ctx.x[0], ctx.x[1], ctx.x[2], ctx.x[3], ctx.x[4],
+                                                ctx.x[5],
+                                            ],
+                                            pc: ctx.elr_el1,
+                                            sp: ctx.sp_el0,
+                                            tls_base: ctx.tpidr_el0,
+                                            ret: 0,
+                                            child_domain_id: dom_id,
+                                            child_vcore_id: vcore_idx as u32,
+                                            arch_id: trap_arch::AARCH64,
+                                            _pad: 0,
+                                        }
+                                    }
+                                    #[cfg(target_arch = "x86_64")]
+                                    {
+                                        SyscallTrapFrame {
+                                            nr: ctx.rax,
+                                            args: [
+                                                ctx.rdi, ctx.rsi, ctx.rdx, ctx.r10, ctx.r8, ctx.r9,
+                                            ],
+                                            pc: ctx.rip,
+                                            sp: ctx.rsp,
+                                            tls_base: ctx.fs_base,
+                                            ret: 0,
+                                            child_domain_id: dom_id,
+                                            child_vcore_id: vcore_idx as u32,
+                                            arch_id: trap_arch::X86_64,
+                                            _pad: 0,
+                                        }
+                                    }
+                                    #[cfg(target_arch = "riscv64")]
+                                    {
+                                        SyscallTrapFrame {
+                                            nr: ctx.x[16],
+                                            args: [
+                                                ctx.x[9], ctx.x[10], ctx.x[11], ctx.x[12],
+                                                ctx.x[13], ctx.x[14],
+                                            ],
+                                            pc: ctx.sepc,
+                                            sp: ctx.x[1],
+                                            tls_base: ctx.x[3],
+                                            ret: 0,
+                                            child_domain_id: dom_id,
+                                            child_vcore_id: vcore_idx as u32,
+                                            arch_id: trap_arch::RISCV64,
+                                            _pad: 0,
+                                        }
+                                    }
+                                };
+                                let frame_ptr = frame::phys_to_virt(PhysAddr(frame_pa))
+                                    as *mut SyscallTrapFrame;
+                                unsafe {
+                                    core::ptr::write_volatile(frame_ptr, trap_frame);
+                                }
+                                fence(Ordering::Release);
+                                rt.domains[dom_idx].vcores[vcore_idx].state =
+                                    VCoreState::SyscallTrapped;
+                                rt.sync_domain_meta(dom_idx);
+                                let trap_cqe = Cqe {
+                                    user_data: 0,
+                                    result: trap_frame.nr as i64,
+                                    flags: cqe_flags::SYSCALL_TRAP,
+                                    aux32: dom_id,
+                                    aux64: trap_frame.pc,
+                                };
+                                rt.push_system_cqe(sup_idx, trap_cqe);
+                            } else {
+                                rt.teardown_domain(dom_idx);
+                            }
+                        } else {
+                            rt.domains[dom_idx]
+                                .telemetry()
+                                .ring_enters
+                                .fetch_add(1, Ordering::Relaxed);
+                            if let Some(meta) = domain_meta(dom_id) {
+                                meta.ring_enters.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let ts = rt.domain_timestamp_ns(dom_idx);
+                            emit_flight(
+                                rt.domains[dom_idx].flight_page(),
+                                ts,
+                                flight_event::RING_ENTER,
+                                dom_id,
+                                flags as u32,
+                                min_complete,
+                                deadline_ns,
+                            );
+
+                            if (flags & enter_flags::SUBMIT) != 0 {
+                                rt.drain_system_sq(dom_idx);
+                            }
+                            if rt.domains[dom_idx].vcores[vcore_idx].state != VCoreState::Dead {
+                                rt.domains[dom_idx].vcores[vcore_idx]
+                                    .ctx
+                                    .set_return(errno::OK);
+
+                                if (flags & enter_flags::WAIT) != 0 {
+                                    let ready = rt.domains[dom_idx].unread_cqes() as u64;
+                                    let has_pending_wait =
+                                        !rt.domains[dom_idx].pending_wait_any.is_empty();
+                                    let bm_pending = !has_pending_wait
+                                        && rt.domains[dom_idx].active_bitmap().any_pending(1);
+                                    if ready < min_complete && !bm_pending {
+                                        if deadline_ns > 0
+                                            && crate::arch::monotonic_ns() >= deadline_ns
+                                        {
+                                            rt.domains[dom_idx].vcores[vcore_idx]
+                                                .ctx
+                                                .set_return(errno::ERR_TIMEOUT);
+                                        } else {
+                                            rt.domains[dom_idx].vcores[vcore_idx].state =
+                                                VCoreState::Parked {
+                                                    min_complete,
+                                                    deadline_ns,
+                                                };
+                                            rt.sync_domain_meta(dom_idx);
+                                        }
                                     }
                                 }
                             }

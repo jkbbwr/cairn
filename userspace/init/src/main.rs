@@ -81,7 +81,7 @@ pub(crate) const TEST_SLAB_VA: u64 = 0x0000_0000_0E20_0000;
 pub(crate) const EXEC_IPC_GROUP: u32 = 12;
 pub(crate) const EXEC_RING_VA: u64 = 0x0000_0000_0E30_0000;
 
-// Out-of-process `brokerd.elf` SPSC ring + shared BufferSlab (18 pages = 0x0E40_0000..0x0E41_2000).
+// Out-of-process `broker-svc` SPSC ring + shared BufferSlab (18 pages = 0x0E40_0000..0x0E41_2000).
 pub(crate) const BROKER_IPC_GROUP: u32 = 13;
 pub(crate) const BROKER_RING_VA: u64 = 0x0000_0000_0E40_0000;
 pub(crate) const NET_SVC_IPC_GROUP: u32 = 14;

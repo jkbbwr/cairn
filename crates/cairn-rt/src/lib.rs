@@ -11,8 +11,8 @@ use core::ptr::NonNull;
 
 pub use cairn_abi::{
     ActiveBitmap, CapId, ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, RingConsumer, RingFull,
-    RingProducer, Sqe, TrustTier, bitmap::ACTIVE_BITMAP_WORDS, cap_rights, cqe_flags, enter_flags,
-    errno, opcode, sqe_flags,
+    RingProducer, Sqe, SyscallTrapFrame, TrustTier, bitmap::ACTIVE_BITMAP_WORDS, cap_rights,
+    cqe_flags, enter_flags, errno, opcode, sqe_flags, syscall_reply, trap_arch,
 };
 
 /// Default well-known virtual address where the kernel may map `UserBootstrap`
@@ -539,6 +539,53 @@ pub const fn sqe_wait_any(caps: [CapId; 3], timeout_ns: u64, user_data: u64) -> 
     }
 }
 
+/// Builds an `OP_SYSCALL_TRAP_REGISTER` SQE registering the calling domain as the
+/// foreign-ABI syscall supervisor for `child_domain_cap` and mapping the shared 1-page
+/// [`SyscallTrapFrame`] RW into the supervisor (`dst_va_in_supervisor == 0` requests auto-VMA).
+#[inline]
+pub const fn sqe_syscall_trap_register(
+    child_domain_cap: CapId,
+    dst_va_in_supervisor: u64,
+    user_data: u64,
+) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_SYSCALL_TRAP_REGISTER,
+        flags: 0,
+        cap_or_grant: child_domain_cap.raw(),
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [dst_va_in_supervisor, 0, 0, 0],
+    }
+}
+
+/// Builds an `OP_SYSCALL_REPLY` SQE applying `ret_val` (and optional `new_tls_base` when
+/// `action == syscall_reply::RESUME_SET_TLS`) to a trapped child VCore, or terminating it.
+#[inline]
+pub const fn sqe_syscall_reply(
+    child_domain_cap: CapId,
+    action: u64,
+    ret_val: i64,
+    new_tls_base: u64,
+    user_data: u64,
+) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_SYSCALL_REPLY,
+        flags: 0,
+        cap_or_grant: child_domain_cap.raw(),
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [action, ret_val as u64, new_tls_base, 0],
+    }
+}
+
 /// Extracts the non-zero escrow `grant_id` from a successful `OP_CAP_SEND` completion `Cqe`.
 #[inline]
 pub fn extract_grant_id(cqe: &Cqe) -> Result<u32, i64> {
@@ -797,6 +844,24 @@ mod tests {
         assert_eq!(
             extract_grant_id(&Cqe::simple(1, 0, 0)),
             Err(errno::ERR_INVAL)
+        );
+    }
+
+    #[test]
+    fn syscall_trap_sqe_builders() {
+        let reg = sqe_syscall_trap_register(CapId(12), 0, 77);
+        assert_eq!(reg.opcode, opcode::OP_SYSCALL_TRAP_REGISTER);
+        assert_eq!(reg.cap_or_grant, 12);
+        assert_eq!(reg.user_data, 77);
+        assert_eq!(reg.args, [0, 0, 0, 0]);
+
+        let rep = sqe_syscall_reply(CapId(12), syscall_reply::RESUME_SET_TLS, -38, 0x1234_5000, 88);
+        assert_eq!(rep.opcode, opcode::OP_SYSCALL_REPLY);
+        assert_eq!(rep.cap_or_grant, 12);
+        assert_eq!(rep.user_data, 88);
+        assert_eq!(
+            rep.args,
+            [syscall_reply::RESUME_SET_TLS, (-38i64) as u64, 0x1234_5000, 0]
         );
     }
 

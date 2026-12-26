@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-//! Cairn OS isolated out-of-process service registry & capability broker (`brokerd.elf`).
+//! Cairn OS isolated out-of-process service registry & capability broker (`broker-svc`).
 //!
 //! Runs as `IPC_CONSUMER` (`is_producer == 0`) in its own isolated `VSpace` serving
 //! zero-copy SPSC service registry RPCs (`REGISTER`, `LOOKUP`, `LIST`, `UNREGISTER`,
@@ -22,7 +22,7 @@ const SYS_UD_DOORBELL_BASE: u64 = 0x7200_0000_0000_0000;
 
 fn write_describe(dst: &mut [u8], service_count: usize) -> usize {
     let mut w = TextWriter::new(dst);
-    w.write_str("service: brokerd\n");
+    w.write_str("service: broker-svc\n");
     w.write_str("protocol: cairn.broker.v1\n");
     w.write_str("ops: REGISTER(1) LOOKUP(2) LIST(3) UNREGISTER(4) SHUTDOWN(5) DESCRIBE(65535)\n");
     w.write_str("services: ");

@@ -1,4 +1,4 @@
-//! Supervisor `boot.tree`, `brokerd`, capability escrow, standalone ELF programs,
+//! Supervisor `boot.tree`, `broker-svc`, capability escrow, standalone ELF programs,
 //! multi-language ELFs, `net-svc`, MicroPython, and `sh` SAK isolation tests.
 
 use alloc::vec::Vec;
@@ -38,13 +38,16 @@ pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
     ctx: &mut TestCtx<'_>,
     archive: TarArchive<'_>,
 ) -> Result<(), &'static str> {
-    // 1. Parse declarative boot.tree from initrd.tar and verify tty0 + blk0 services.
+    // 1. Parse declarative boot.tree from initrd.tar and verify all core *-svc services.
     let tree_bytes = archive
         .find("boot.tree")
         .ok_or("boot.tree missing from initrd.tar")?;
     let tree_src = core::str::from_utf8(tree_bytes).map_err(|_| "boot.tree not valid UTF-8")?;
     let roots = parse_boot_tree(tree_src).map_err(|_| "parse_boot_tree(boot.tree) failed")?;
     let root = roots.first().ok_or("boot.tree has no root supervisor")?;
+    let has_broker = root.children.iter().any(|c| {
+        c.name == "broker" && matches!(c.elf.as_deref(), Some("broker-svc" | "broker-svc.elf"))
+    });
     let has_tty0 = root
         .children
         .iter()
@@ -53,8 +56,18 @@ pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
         .children
         .iter()
         .any(|c| c.name == "blk0" && matches!(c.elf.as_deref(), Some("blk-svc" | "blk-svc.elf")));
+    let has_store0 = root.children.iter().any(|c| {
+        c.name == "store0" && matches!(c.elf.as_deref(), Some("store-svc" | "store-svc.elf"))
+    });
+    let has_net0 = root
+        .children
+        .iter()
+        .any(|c| c.name == "net0" && matches!(c.elf.as_deref(), Some("net-svc" | "net-svc.elf")));
+    cairn_check!(has_broker, "boot.tree missing broker (broker-svc) service");
     cairn_check!(has_tty0, "boot.tree missing tty0 (tty-svc) service");
     cairn_check!(has_blk0, "boot.tree missing blk0 (blk-svc) service");
+    cairn_check!(has_store0, "boot.tree missing store0 (store-svc) service");
+    cairn_check!(has_net0, "boot.tree missing net0 (net-svc) service");
 
     // 2. Spawn out-of-process tty-svc.elf over SPSC ring + shared slab & exercise ATTACH_IRQ + DESCRIBE + WRITE + SHUTDOWN.
     let (prod, slab, db_cap) = {
@@ -222,15 +235,15 @@ pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
     restart_res
 }
 
-pub(super) fn test_brokerd_service_registry_and_escrow_cap_launch(
+pub(super) fn test_broker_svc_service_registry_and_escrow_cap_launch(
     ctx: &mut TestCtx<'_>,
     archive: TarArchive<'_>,
 ) -> Result<(), &'static str> {
-    // 1. Out-of-process brokerd.elf service registry RPCs over BROKER_IPC_GROUP.
+    // 1. Out-of-process broker-svc service registry RPCs over BROKER_IPC_GROUP.
     let (prod, slab, db_cap) = {
         let (sys, next_ud) = ctx.sys_and_next_ud();
         attach_producer_ring(sys, next_ud, BROKER_IPC_GROUP, BROKER_RING_VA)
-            .map_err(|_| "OP_RING_CREATE(brokerd producer) failed")?
+            .map_err(|_| "OP_RING_CREATE(broker-svc producer) failed")?
     };
 
     let bq = match ctx.quota_split(CapId::SELF_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, CAP_BROKER_QUOTA) {
@@ -239,15 +252,15 @@ pub(super) fn test_brokerd_service_registry_and_escrow_cap_launch(
             let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
             let (sys, next_ud) = ctx.sys_and_next_ud();
             unmap_peer_ring(sys, next_ud, BROKER_RING_VA);
-            return Err("splitting brokerd child quota failed");
+            return Err("splitting broker-svc child quota failed");
         }
     };
-    cairn_check_eq!(bq, CAP_BROKER_QUOTA, "unexpected brokerd quota slot");
+    cairn_check_eq!(bq, CAP_BROKER_QUOTA, "unexpected broker-svc quota slot");
 
     let broker_cap = match spawn_elf_from_initrd(
         ctx,
         archive,
-        "brokerd.elf",
+        "broker-svc",
         CAP_BROKER_QUOTA,
         TrustTier::System,
         BROKER_IPC_GROUP,
@@ -284,53 +297,53 @@ pub(super) fn test_brokerd_service_registry_and_escrow_cap_launch(
 
         broker
             .register(ctx.sys(), &tty_rec)
-            .map_err(|_| "brokerd register(tty0) failed")?;
+            .map_err(|_| "broker-svc register(tty0) failed")?;
         broker
             .register(ctx.sys(), &blk_rec)
-            .map_err(|_| "brokerd register(blk0) failed")?;
+            .map_err(|_| "broker-svc register(blk0) failed")?;
 
         let found = broker
             .lookup(ctx.sys(), "tty0")
-            .map_err(|_| "brokerd lookup(tty0) failed")?;
+            .map_err(|_| "broker-svc lookup(tty0) failed")?;
         cairn_check_eq!(
             found.protocol_str(),
             "cairn.tty.v1",
-            "brokerd lookup(tty0) protocol mismatch"
+            "broker-svc lookup(tty0) protocol mismatch"
         );
         cairn_check_eq!(
             found.ipc_group,
             TTY_SVC_IPC_GROUP,
-            "brokerd lookup(tty0) ipc_group mismatch"
+            "broker-svc lookup(tty0) ipc_group mismatch"
         );
 
         let mut list_buf = [BrokerRecord::default(); 8];
         let count = broker
             .list(ctx.sys(), &mut list_buf)
-            .map_err(|_| "brokerd list() failed")?;
-        cairn_check_eq!(count, 2, "brokerd list() expected 2 registered services");
+            .map_err(|_| "broker-svc list() failed")?;
+        cairn_check_eq!(count, 2, "broker-svc list() expected 2 registered services");
 
         let mut desc_buf = [0u8; 512];
         let desc_len = broker
             .describe(ctx.sys(), &mut desc_buf)
-            .map_err(|_| "brokerd SVC_OP_DESCRIBE failed")?;
+            .map_err(|_| "broker-svc SVC_OP_DESCRIBE failed")?;
         let desc = core::str::from_utf8(&desc_buf[..desc_len])
-            .map_err(|_| "brokerd SVC_OP_DESCRIBE non-UTF-8")?;
+            .map_err(|_| "broker-svc SVC_OP_DESCRIBE non-UTF-8")?;
         cairn_check!(
-            desc.contains("brokerd") && desc.contains("cairn.broker.v1"),
-            "brokerd SVC_OP_DESCRIBE missing service/protocol fields"
+            desc.contains("broker-svc") && desc.contains("cairn.broker.v1"),
+            "broker-svc SVC_OP_DESCRIBE missing service/protocol fields"
         );
 
         broker
             .unregister(ctx.sys(), "blk0")
-            .map_err(|_| "brokerd unregister(blk0) failed")?;
+            .map_err(|_| "broker-svc unregister(blk0) failed")?;
         cairn_check!(
             broker.lookup(ctx.sys(), "blk0").is_err(),
-            "brokerd lookup(blk0) must fail after unregister"
+            "broker-svc lookup(blk0) must fail after unregister"
         );
 
         broker
             .shutdown_service(ctx.sys())
-            .map_err(|_| "brokerd SHUTDOWN failed")?;
+            .map_err(|_| "broker-svc SHUTDOWN failed")?;
         Ok(())
     })();
 
@@ -345,15 +358,15 @@ pub(super) fn test_brokerd_service_registry_and_escrow_cap_launch(
     broker_res?;
     cairn_check!(
         matches!(r_broker, Ok(n) if n >= 1),
-        "revoking brokerd domain failed"
+        "revoking broker-svc domain failed"
     );
     cairn_check!(
         matches!(r_db, Ok(n) if n >= 1),
-        "revoking brokerd doorbell failed"
+        "revoking broker-svc doorbell failed"
     );
     cairn_check!(
         matches!(r_bq, Ok(n) if n >= 1),
-        "revoking brokerd quota failed"
+        "revoking broker-svc quota failed"
     );
 
     // 2. Escrow capability launch: pre-stage SELF_QUOTA(READ) via OP_CAP_SEND on

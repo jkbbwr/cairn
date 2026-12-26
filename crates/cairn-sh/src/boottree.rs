@@ -354,7 +354,7 @@ fn render_declared_node(
     ad_hoc_attached: &mut bool,
     out: &mut String,
 ) {
-    let live_match = claim_live_domain(&node.name, live_domains, claimed);
+    let live_match = claim_live_domain(node, live_domains, claimed);
 
     let connector = if is_root {
         ""
@@ -487,6 +487,19 @@ fn format_live_badge(dom: &ShellDomainEntry) -> String {
     format!("{color}{state_text} @{}{RESET}", dom.cap_id)
 }
 
+fn boot_node_matches_domain(node: &BootNode, dom: &ShellDomainEntry) -> bool {
+    if dom.alias == node.name {
+        return true;
+    }
+    if let Some(ref elf) = node.elf {
+        let stem = elf.strip_suffix(".elf").unwrap_or(elf.as_str());
+        if dom.alias == stem {
+            return true;
+        }
+    }
+    false
+}
+
 fn mark_declared_matches(
     nodes: &[BootNode],
     live_domains: &[ShellDomainEntry],
@@ -496,7 +509,7 @@ fn mark_declared_matches(
         if let Some(idx) = live_domains
             .iter()
             .enumerate()
-            .position(|(i, d)| !matched[i] && d.alias == node.name)
+            .position(|(i, d)| !matched[i] && boot_node_matches_domain(node, d))
         {
             matched[idx] = true;
         }
@@ -505,14 +518,14 @@ fn mark_declared_matches(
 }
 
 fn claim_live_domain<'a>(
-    name: &str,
+    node: &BootNode,
     live_domains: &'a [ShellDomainEntry],
     claimed: &mut [bool],
 ) -> Option<&'a ShellDomainEntry> {
     let idx = live_domains
         .iter()
         .enumerate()
-        .position(|(i, d)| !claimed[i] && d.alias == name)?;
+        .position(|(i, d)| !claimed[i] && boot_node_matches_domain(node, d))?;
     claimed[idx] = true;
     Some(&live_domains[idx])
 }

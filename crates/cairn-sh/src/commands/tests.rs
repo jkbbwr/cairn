@@ -272,6 +272,10 @@ impl ShellHost for MockHost {
         vec![
             ("ping.elf".into(), 32_768),
             ("virtio-blk.elf".into(), 65_536),
+            ("broker-svc".into(), 49_152),
+            ("tty-svc".into(), 53_248),
+            ("term".into(), 81_920),
+            ("linux-emu".into(), 98_304),
         ]
     }
 
@@ -1426,13 +1430,28 @@ fn commands_dmesg_logs_top_htop_and_standalone_elf_exec() {
     assert!(help.contains("dmesg"));
     assert!(help.contains("logs"));
 
-    // `programs` (alias `apps`) lists extensionless initrd binaries and shell built-ins.
+    // `programs` (alias `apps`) cleanly separates User Programs from System Services (`*-svc`).
     exec_command(&mut host, "programs");
     let progs = host.take_out();
-    assert!(progs.contains("virtio-blk"));
-    assert!(!progs.contains("virtio-blk.elf"));
+    let user_pos = progs.find("User Programs:").expect("User Programs header");
+    let svc_pos = progs
+        .find("System Services:")
+        .expect("System Services header");
+    let builtin_pos = progs
+        .find("Shell Built-ins:")
+        .expect("Shell Built-ins header");
+    let user_section = &progs[user_pos..svc_pos];
+    let svc_section = &progs[svc_pos..builtin_pos];
+    assert!(user_section.contains("virtio-blk"));
+    assert!(!user_section.contains("virtio-blk.elf"));
+    assert!(user_section.contains("term"));
+    assert!(user_section.contains("linux-emu"));
+    assert!(!user_section.contains("broker-svc"));
+    assert!(!user_section.contains("tty-svc"));
+    assert!(svc_section.contains("broker-svc"));
+    assert!(svc_section.contains("tty-svc"));
+    assert!(!svc_section.contains("virtio-blk"));
     assert!(progs.contains("initrd"));
-    assert!(progs.contains("Shell Built-ins:"));
     exec_command(&mut host, "apps");
     assert!(host.take_out().contains("Shell Built-ins:"));
 

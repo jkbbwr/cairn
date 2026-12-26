@@ -202,6 +202,7 @@ enum VCoreState {
         is_write: bool,
         is_exec: bool,
     },
+    SyscallTrapped,
     Faulted,
     Dead,
 }
@@ -458,6 +459,8 @@ struct Domain {
     anon_ranges: Vec<(u64, u64)>,
     pager_domain_id: Option<u32>,
     pager_cookie: u64,
+    syscall_trap_supervisor: Option<usize>,
+    syscall_trap_frame_pa: u64,
     timer_deadline_ns: Option<(u64, u64)>,
     stack_top_va: u64,
     vma: VmaAllocator,
@@ -550,11 +553,12 @@ impl Domain {
     fn inspect_state(&self) -> i64 {
         if self.vcores.iter().any(|v| v.state == VCoreState::Runnable) {
             DOMAIN_STATE_RUNNING
-        } else if self
-            .vcores
-            .iter()
-            .any(|v| matches!(v.state, VCoreState::Created | VCoreState::Parked { .. }))
-        {
+        } else if self.vcores.iter().any(|v| {
+            matches!(
+                v.state,
+                VCoreState::Created | VCoreState::Parked { .. } | VCoreState::SyscallTrapped
+            )
+        }) {
             DOMAIN_STATE_PARKED
         } else if self
             .vcores
@@ -1260,6 +1264,8 @@ impl KernelRuntime {
             anon_ranges: vec![(stack_base_va - USER_STACK_GROW_BYTES, stack_base_va)],
             pager_domain_id: None,
             pager_cookie: 0,
+            syscall_trap_supervisor: None,
+            syscall_trap_frame_pa: 0,
             timer_deadline_ns: None,
             stack_top_va,
             vma: VmaAllocator::new(),

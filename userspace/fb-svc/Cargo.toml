@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 cairn-abi.workspace = true
 cairn-gpu.workspace = true
+cairn-input.workspace = true
 cairn-rt.workspace = true
 cairn-std.workspace = true
 cairn-svc.workspace = true

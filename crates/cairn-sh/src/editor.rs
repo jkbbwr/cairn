@@ -74,13 +74,19 @@ const BUILTIN_SUGGESTIONS: &[&str] = &[
 
 /// Fallback initrd binary suggestions when the host reports an empty initrd list.
 const DEFAULT_INITRD_BINS: &[&str] = &[
-    "smp-probe.elf",
-    "blk-svc.elf",
-    "tty-svc.elf",
-    "fault-probe.elf",
-    "ping.elf",
-    "pong.elf",
-    "virtio-blk.elf",
+    "broker-svc",
+    "blk-svc",
+    "tty-svc",
+    "net-svc",
+    "store-svc",
+    "fb-svc",
+    "smp-probe",
+    "fault-probe",
+    "ping",
+    "pong",
+    "virtio-blk",
+    "term",
+    "linux-emu",
 ];
 
 /// Default mounted filesystem paths offered for `ls`, `cat`, `use`, and `hexdump` tab completion.
@@ -1594,6 +1600,7 @@ mod tests {
     fn tab_completion_and_suggestions_for_dmesg_logs_and_initrd_programs() {
         let mut ctx = test_ctx();
         ctx.initrd_bins.push("smp-probe.elf".into());
+        ctx.initrd_bins.push("broker-svc".into());
         ctx.initrd_bins.push("blk-svc.elf".into());
         ctx.initrd_bins.push("tty-svc.elf".into());
 
@@ -1627,6 +1634,11 @@ mod tests {
         feed(&mut ed, &[0x15], &ctx);
         feed(&mut ed, b"blk-\t", &ctx);
         assert_eq!(ed.buffer(), "blk-svc ");
+
+        feed(&mut ed, &[0x15], &ctx);
+        let (_, out) = feed(&mut ed, b"brok\t", &ctx);
+        assert_eq!(ed.buffer(), "broker-svc ");
+        assert!(out.contains("\x1b[1;32mbroker-svc\x1b[0m"));
     }
 
     #[test]

@@ -1456,7 +1456,7 @@ impl ShellHost for InitShellHost {
             return Err(errno::ERR_PERM);
         }
 
-        // If revoking a live autostarted service (tty0, brokerd, store, or net0), detach its ring cleanly.
+        // If revoking a live autostarted service (tty0, broker-svc, store0, or net0), detach its ring cleanly.
         let mut extra_db_unmap: Option<(CapId, u64, Option<CapId>)> = None;
         if let Some((_, tty_dom, tty_db)) = &self.tty
             && *tty_dom == cap_id

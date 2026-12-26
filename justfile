@@ -32,13 +32,13 @@ build arch="aarch64":
     set -euo pipefail
     case "{{arch}}" in
       aarch64)
-        RUSTFLAGS="-C relocation-model=pic" cargo build -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-fb-svc --target aarch64-unknown-none
+        RUSTFLAGS="-C relocation-model=pic" cargo build -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-fb-svc -p cairn-term -p cairn-linux-emu --target aarch64-unknown-none
         ;;
       x86_64)
-        RUSTFLAGS="-C relocation-model=pic" cargo build -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-fb-svc --target x86_64-unknown-none
+        RUSTFLAGS="-C relocation-model=pic" cargo build -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-fb-svc -p cairn-term -p cairn-linux-emu --target x86_64-unknown-none
         ;;
       riscv64)
-        RUSTFLAGS="-C relocation-model=pic" cargo build -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-fb-svc --target riscv64gc-unknown-none-elf
+        RUSTFLAGS="-C relocation-model=pic" cargo build -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-fb-svc -p cairn-term -p cairn-linux-emu --target riscv64gc-unknown-none-elf
         ;;
       *)
         echo "Unsupported arch: {{arch}} (expected aarch64 | x86_64 | riscv64)" >&2
@@ -52,9 +52,9 @@ build-all: (build "aarch64") (build "x86_64") (build "riscv64")
 # Strict -D warnings check across host tests and all 3 bare-metal targets
 check-all:
     RUSTFLAGS="-D warnings" cargo test --no-run
-    RUSTFLAGS="-D warnings -C relocation-model=pic" cargo check -p cairn-kernel -p cairn-init -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-fb-svc --target aarch64-unknown-none
-    RUSTFLAGS="-D warnings -C relocation-model=pic" cargo check -p cairn-kernel -p cairn-init -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-fb-svc --target x86_64-unknown-none
-    RUSTFLAGS="-D warnings -C relocation-model=pic" cargo check -p cairn-kernel -p cairn-init -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-fb-svc --target riscv64gc-unknown-none-elf
+    RUSTFLAGS="-D warnings -C relocation-model=pic" cargo check -p cairn-kernel -p cairn-init -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-fb-svc -p cairn-term -p cairn-linux-emu --target aarch64-unknown-none
+    RUSTFLAGS="-D warnings -C relocation-model=pic" cargo check -p cairn-kernel -p cairn-init -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-fb-svc -p cairn-term -p cairn-linux-emu --target x86_64-unknown-none
+    RUSTFLAGS="-D warnings -C relocation-model=pic" cargo check -p cairn-kernel -p cairn-init -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-fb-svc -p cairn-term -p cairn-linux-emu --target riscv64gc-unknown-none-elf
 
 # Run clippy across all host-testable workspace crates
 clippy:

@@ -1,11 +1,13 @@
-//! Out-of-process VirtIO-GPU framebuffer SPSC service protocol (`cairn.fb.v1`).
+//! Out-of-process VirtIO-GPU framebuffer & Capability Compositor SPSC service protocol
+//! (`cairn.fb.v1`).
 //!
-//! Connects a client domain to an isolated out-of-process display daemon (`fb-svc`)
-//! over a direct SPSC `RingProducer`/`RingConsumer` pair, shared `BufferSlab`, and
+//! Connects a client domain to an isolated out-of-process display compositor (`fb-svc`)
+//! over a direct SPSC `RingProducer`/`RingConsumer` pair, shared `BufferSlab`,
+//! `CapEndpoint` escrow channel (for zero-copy read-only `MemoryObject` surfaces), and
 //! Dekker `Doorbell`/`ActiveBitmap` wakeup channel.
 
-use cairn_abi::{CapId, RingProducer, Sqe, errno};
-use cairn_rt::{SlabView, SystemRing, UserBootstrap};
+use cairn_abi::{CapId, RingProducer, Sqe, TrustTier, cap_rights, errno, opcode};
+use cairn_rt::{SlabView, SystemRing, UserBootstrap, extract_grant_id};
 
 use crate::rpc::RpcClient;
 use crate::wire::{WireReader, WireWriter};
@@ -20,6 +22,9 @@ pub const FB_SVC_SHUTDOWN_MARKER: u64 = 0xCAFE_BABE_0000_000C;
 /// Default shared `BufferSlab` slot index used by synchronous [`FbServiceClient`] RPCs.
 pub const DEFAULT_IO_SLOT_IDX: u32 = 0;
 
+/// Shared `BufferSlab` slot index reserved for [`fb_op::POLL_INPUT`] packed event delivery.
+pub const INPUT_IO_SLOT_IDX: u32 = 1;
+
 /// Default byte offset within the shared `BufferSlab` slot for framebuffer transfers.
 pub const DEFAULT_IO_SLAB_OFFSET: u32 = 0;
 
@@ -32,6 +37,16 @@ pub const FB_FILL_RECT_SIZE: usize = 20;
 /// Minimum wire header size in bytes of [`FbDrawTextReq`] (4 × `u32` + `u16` length prefix).
 pub const FB_DRAW_TEXT_HDR_SIZE: usize = 18;
 
+/// Minimum wire header size in bytes of [`FbSurfaceCreateReq`]
+/// (`width: u32`, `height: u32`, `trust_tier: u8`, `title_len: u16`).
+pub const FB_SURFACE_CREATE_HDR_SIZE: usize = 11;
+
+/// Maximum UTF-8 byte length of a window title in [`FbSurfaceCreateReq`].
+pub const MAX_SURFACE_TITLE_LEN: usize = 64;
+
+/// Wire size in bytes of a packed [`FbInputEvent`] record returned by [`fb_op::POLL_INPUT`].
+pub const FB_INPUT_EVENT_SIZE: usize = 16;
+
 /// Pixel format identifier matching `VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM` (`2`).
 pub const FB_FORMAT_BGRX8888: u32 = 2;
 
@@ -39,7 +54,11 @@ pub const FB_FORMAT_BGRX8888: u32 = 2;
 /// client's `SystemRing` so they remain distinct from caller-issued opcodes.
 const SYS_DOORBELL_UD_TAG: u64 = 0xFB00_0000_0000_0000;
 
-/// Wire opcodes for the Cairn out-of-process framebuffer service (`fb-svc`, `cairn.fb.v1`).
+/// High-bit tag applied to internal `OP_CAP_SEND` `user_data` values submitted on the
+/// client's `SystemRing` when attaching zero-copy `MemoryObject` surfaces.
+const SYS_CAP_SEND_UD_TAG: u64 = 0xFB01_0000_0000_0000;
+
+/// Wire opcodes for the Cairn out-of-process framebuffer & compositor service (`fb-svc`, `cairn.fb.v1`).
 pub mod fb_op {
     /// Query display dimensions, stride, and pixel format.
     ///
@@ -76,6 +95,75 @@ pub mod fb_op {
     /// Cleanly detach/unmap the display backend, reply `OK`, emit
     /// [`FB_SVC_SHUTDOWN_MARKER`](super::FB_SVC_SHUTDOWN_MARKER), and park cleanly.
     pub const SHUTDOWN: u16 = 6;
+
+    /// Create a tiled compositor surface from [`FbSurfaceCreateReq`](super::FbSurfaceCreateReq)
+    /// encoded in shared `BufferSlab` slot 0 (`(width, height, trust_tier, title: str16)`).
+    ///
+    /// Completion: `Cqe::slab(ud, surface_id as i64, 0, slab_slot, slab_gen, slot_idx, 0)`.
+    pub const SURFACE_CREATE: u16 = 7;
+
+    /// Attach a zero-copy read-only (`READ | MAP`) `MemoryObject` capability transferred
+    /// via `OP_CAP_SEND` escrow:
+    /// - `cap_or_grant`: escrow `grant_id` (`u32`) returned by `OP_CAP_SEND`
+    /// - `args[0]`: `surface_id as u64`
+    /// - `args[1]`: `pack_u32_pair(width, height)`
+    /// - `args[2]`: `escrow_seq_token: u64`
+    ///
+    /// Compositor claims via `OP_CAP_RECV` and maps read-only via `OP_MEM_MAP(va=0)`.
+    /// Completion: `Cqe::simple(ud, OK, 0)`.
+    pub const SURFACE_ATTACH_MEM: u16 = 8;
+
+    /// Present a dirty rectangle `(dirty_x, dirty_y, dirty_w, dirty_h)` from the surface's
+    /// shared read-only `MemoryObject` inside its unspoofable `TrustTier` window frame and
+    /// flush to the display backend:
+    /// - `args[0]`: `surface_id as u64`
+    /// - `args[1]`: `pack_u32_pair(dirty_x, dirty_y)`
+    /// - `args[2]`: `pack_u32_pair(dirty_w, dirty_h)`
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)`.
+    pub const SURFACE_PRESENT: u16 = 9;
+
+    /// Unmap the surface's `MemoryObject`, close its capability slot, and re-tile remaining
+    /// surfaces:
+    /// - `args[0]`: `surface_id as u64`
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)`.
+    pub const SURFACE_DESTROY: u16 = 10;
+
+    /// Poll packed 16-byte [`FbInputEvent`](super::FbInputEvent) records into shared
+    /// `BufferSlab` slot [`INPUT_IO_SLOT_IDX`](super::INPUT_IO_SLOT_IDX) (`1`), strictly
+    /// gated to the currently focused surface:
+    /// - `args[0]`: `surface_id as u64` (returns `0` bytes if `surface_id` is not focused)
+    ///
+    /// Completion: `Cqe::slab(ud, bytes_written as i64, 0, slab_slot, slab_gen, slot_idx, 0)`.
+    pub const POLL_INPUT: u16 = 11;
+
+    /// Switch compositor input focus to `args[0] as u32` (`surface_id`) and redraw chrome:
+    /// - `args[0]`: `surface_id as u64`
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)`.
+    pub const SET_FOCUS: u16 = 12;
+}
+
+/// Event kind discriminants carried in [`FbInputEvent::kind`].
+pub mod fb_input_kind {
+    /// Keyboard event (`code` = evdev keycode, `ascii_or_btn` = ASCII byte or 0).
+    pub const KEY: u8 = 1;
+    /// Pointer motion event (`x`/`y` = window-local or relative coordinates, `fb_input_mod::ABS`).
+    pub const POINTER_MOVE: u8 = 2;
+    /// Pointer button event (`ascii_or_btn` = button index 0/1/2, `fb_input_mod::PRESSED`).
+    pub const POINTER_BUTTON: u8 = 3;
+    /// Trusted-path SAK toggle notification (`Ctrl+]`).
+    pub const SAK_TOGGLE: u8 = 4;
+}
+
+/// Modifier and state bitflags carried in [`FbInputEvent::flags`].
+pub mod fb_input_mod {
+    pub const PRESSED: u8 = 1 << 0;
+    pub const CTRL: u8 = 1 << 1;
+    pub const SHIFT: u8 = 1 << 2;
+    pub const ALT: u8 = 1 << 3;
+    pub const ABS: u8 = 1 << 4;
 }
 
 /// Packs two `u32` values into a single `u64` SQE argument (`(hi << 32) | lo`).
@@ -88,6 +176,18 @@ pub const fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
 #[inline]
 pub const fn unpack_u32_pair(packed: u64) -> (u32, u32) {
     ((packed >> 32) as u32, packed as u32)
+}
+
+/// Converts a raw wire byte (`0..=3`) into a [`TrustTier`], clamping unknown values to
+/// [`TrustTier::Untrusted`] (fail-safe least privilege).
+#[inline]
+pub const fn trust_tier_from_u8(raw: u8) -> TrustTier {
+    match raw {
+        0 => TrustTier::Kernel,
+        1 => TrustTier::System,
+        2 => TrustTier::User,
+        _ => TrustTier::Untrusted,
+    }
 }
 
 /// Display geometry and pixel format metadata returned by [`fb_op::INFO`].
@@ -121,6 +221,155 @@ pub struct FbDrawTextReq<'a> {
     pub fg: u32,
     pub bg: u32,
     pub text: &'a str,
+}
+
+/// Wire payload for [`fb_op::SURFACE_CREATE`] requests stored in shared `BufferSlab` slot 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FbSurfaceCreateReq<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub trust_tier: u8,
+    pub title: &'a str,
+}
+
+/// Fixed 16-byte packed input event returned in shared `BufferSlab` slot 1 by [`fb_op::POLL_INPUT`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FbInputEvent {
+    /// Event kind (`fb_input_kind::*`).
+    pub kind: u8,
+    /// Modifier / button / coordinate flags (`fb_input_mod::*`).
+    pub flags: u8,
+    /// Translated ASCII byte (`0` if none) for `KEY`, or button index (`0`/`1`/`2`) for `POINTER_BUTTON`.
+    pub ascii_or_btn: u8,
+    /// Reserved for alignment/future flags.
+    pub reserved: u8,
+    /// Raw Linux evdev keycode for `KEY` events, or `0`.
+    pub code: u32,
+    /// Pointer X coordinate or relative delta for `POINTER_MOVE`, or `0`.
+    pub x: i32,
+    /// Pointer Y coordinate or relative delta for `POINTER_MOVE`, or `0`.
+    pub y: i32,
+}
+
+impl FbInputEvent {
+    /// Constructs a [`fb_input_kind::KEY`] wire event.
+    #[inline]
+    pub const fn key(
+        code: u16,
+        ascii: Option<u8>,
+        pressed: bool,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    ) -> Self {
+        let mut flags = 0u8;
+        if pressed {
+            flags |= fb_input_mod::PRESSED;
+        }
+        if ctrl {
+            flags |= fb_input_mod::CTRL;
+        }
+        if shift {
+            flags |= fb_input_mod::SHIFT;
+        }
+        if alt {
+            flags |= fb_input_mod::ALT;
+        }
+        Self {
+            kind: fb_input_kind::KEY,
+            flags,
+            ascii_or_btn: match ascii {
+                Some(b) => b,
+                None => 0,
+            },
+            reserved: 0,
+            code: code as u32,
+            x: 0,
+            y: 0,
+        }
+    }
+
+    /// Constructs a [`fb_input_kind::POINTER_MOVE`] wire event.
+    #[inline]
+    pub const fn pointer_move(x: i32, y: i32, abs: bool) -> Self {
+        Self {
+            kind: fb_input_kind::POINTER_MOVE,
+            flags: if abs { fb_input_mod::ABS } else { 0 },
+            ascii_or_btn: 0,
+            reserved: 0,
+            code: 0,
+            x,
+            y,
+        }
+    }
+
+    /// Constructs a [`fb_input_kind::POINTER_BUTTON`] wire event.
+    #[inline]
+    pub const fn pointer_button(button: u8, pressed: bool) -> Self {
+        Self {
+            kind: fb_input_kind::POINTER_BUTTON,
+            flags: if pressed { fb_input_mod::PRESSED } else { 0 },
+            ascii_or_btn: button,
+            reserved: 0,
+            code: 0,
+            x: 0,
+            y: 0,
+        }
+    }
+
+    /// Constructs a [`fb_input_kind::SAK_TOGGLE`] wire event.
+    #[inline]
+    pub const fn sak_toggle() -> Self {
+        Self {
+            kind: fb_input_kind::SAK_TOGGLE,
+            flags: 0,
+            ascii_or_btn: 0,
+            reserved: 0,
+            code: 0,
+            x: 0,
+            y: 0,
+        }
+    }
+
+    /// `true` if `fb_input_mod::PRESSED` is set.
+    #[inline]
+    pub const fn pressed(&self) -> bool {
+        (self.flags & fb_input_mod::PRESSED) != 0
+    }
+
+    /// `true` if `fb_input_mod::CTRL` is set.
+    #[inline]
+    pub const fn ctrl(&self) -> bool {
+        (self.flags & fb_input_mod::CTRL) != 0
+    }
+
+    /// `true` if `fb_input_mod::SHIFT` is set.
+    #[inline]
+    pub const fn shift(&self) -> bool {
+        (self.flags & fb_input_mod::SHIFT) != 0
+    }
+
+    /// `true` if `fb_input_mod::ALT` is set.
+    #[inline]
+    pub const fn alt(&self) -> bool {
+        (self.flags & fb_input_mod::ALT) != 0
+    }
+
+    /// `true` if `fb_input_mod::ABS` is set.
+    #[inline]
+    pub const fn is_abs(&self) -> bool {
+        (self.flags & fb_input_mod::ABS) != 0
+    }
+
+    /// Returns the translated ASCII byte if non-zero.
+    #[inline]
+    pub const fn ascii(&self) -> Option<u8> {
+        if self.ascii_or_btn != 0 {
+            Some(self.ascii_or_btn)
+        } else {
+            None
+        }
+    }
 }
 
 /// Encodes [`FbInfo`] into `dst` using [`WireWriter`], returning bytes written (`16`).
@@ -199,9 +448,108 @@ pub fn decode_draw_text_req(src: &[u8]) -> Option<FbDrawTextReq<'_>> {
     })
 }
 
-/// Client handle for an out-of-process Cairn framebuffer daemon (`fb-svc`, `cairn.fb.v1`).
+/// Encodes [`FbSurfaceCreateReq`] into `dst` using [`WireWriter`], returning total bytes written.
+pub fn encode_surface_create_req(req: &FbSurfaceCreateReq<'_>, dst: &mut [u8]) -> Option<usize> {
+    if req.title.len() > MAX_SURFACE_TITLE_LEN {
+        return None;
+    }
+    let mut w = WireWriter::new(dst);
+    if !w.write_u32(req.width)
+        || !w.write_u32(req.height)
+        || !w.write_u8(req.trust_tier)
+        || !w.write_str16(req.title)
+    {
+        return None;
+    }
+    Some(w.finish())
+}
+
+/// Decodes [`FbSurfaceCreateReq`] from `src` using [`WireReader`].
+pub fn decode_surface_create_req(src: &[u8]) -> Option<FbSurfaceCreateReq<'_>> {
+    let mut r = WireReader::new(src);
+    let width = r.read_u32()?;
+    let height = r.read_u32()?;
+    let trust_tier = r.read_u8()?;
+    let title = r.read_str16()?;
+    if title.len() > MAX_SURFACE_TITLE_LEN {
+        return None;
+    }
+    Some(FbSurfaceCreateReq {
+        width,
+        height,
+        trust_tier,
+        title,
+    })
+}
+
+/// Encodes a single [`FbInputEvent`] into `dst` (16 bytes).
+pub fn encode_fb_input_event(ev: &FbInputEvent, dst: &mut [u8]) -> Option<usize> {
+    let mut w = WireWriter::new(dst);
+    if !w.write_u8(ev.kind)
+        || !w.write_u8(ev.flags)
+        || !w.write_u8(ev.ascii_or_btn)
+        || !w.write_u8(ev.reserved)
+        || !w.write_u32(ev.code)
+        || !w.write_u32(ev.x as u32)
+        || !w.write_u32(ev.y as u32)
+    {
+        return None;
+    }
+    Some(w.finish())
+}
+
+/// Decodes a single 16-byte [`FbInputEvent`] from `src`.
+pub fn decode_fb_input_event(src: &[u8]) -> Option<FbInputEvent> {
+    let mut r = WireReader::new(src);
+    Some(FbInputEvent {
+        kind: r.read_u8()?,
+        flags: r.read_u8()?,
+        ascii_or_btn: r.read_u8()?,
+        reserved: r.read_u8()?,
+        code: r.read_u32()?,
+        x: r.read_u32()? as i32,
+        y: r.read_u32()? as i32,
+    })
+}
+
+/// Encodes as many complete [`FbInputEvent`] records from `events` as fit into `dst`,
+/// returning total bytes written (always a multiple of [`FB_INPUT_EVENT_SIZE`]).
+pub fn encode_fb_input_events(events: &[FbInputEvent], dst: &mut [u8]) -> usize {
+    let mut pos = 0usize;
+    for ev in events {
+        if pos + FB_INPUT_EVENT_SIZE > dst.len() {
+            break;
+        }
+        if let Some(n) = encode_fb_input_event(ev, &mut dst[pos..pos + FB_INPUT_EVENT_SIZE]) {
+            pos += n;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+/// Decodes packed 16-byte [`FbInputEvent`] records from `src` into `out`, returning the
+/// number of events decoded.
+pub fn decode_fb_input_events(src: &[u8], out: &mut [FbInputEvent]) -> usize {
+    let max_events = (src.len() / FB_INPUT_EVENT_SIZE).min(out.len());
+    let mut count = 0usize;
+    while count < max_events {
+        let off = count * FB_INPUT_EVENT_SIZE;
+        let Some(ev) = decode_fb_input_event(&src[off..off + FB_INPUT_EVENT_SIZE]) else {
+            break;
+        };
+        out[count] = ev;
+        count += 1;
+    }
+    count
+}
+
+/// Client handle for an out-of-process Cairn framebuffer & compositor daemon
+/// (`fb-svc`, `cairn.fb.v1`).
 pub struct FbServiceClient {
     rpc: RpcClient,
+    endpoint: CapId,
 }
 
 impl FbServiceClient {
@@ -210,7 +558,22 @@ impl FbServiceClient {
     pub fn new(ring: RingProducer, slab: SlabView, doorbell: CapId) -> Self {
         Self {
             rpc: RpcClient::new(ring, slab, doorbell).with_doorbell_tag(SYS_DOORBELL_UD_TAG),
+            endpoint: CapId::INVALID,
         }
+    }
+
+    /// Attaches a `CapEndpoint` capability used by [`Self::surface_attach_mem`] to transfer
+    /// read-only `MemoryObject` surface capabilities to `fb-svc`.
+    #[inline]
+    pub const fn with_endpoint(mut self, endpoint: CapId) -> Self {
+        self.endpoint = endpoint;
+        self
+    }
+
+    /// Returns the configured `CapEndpoint` capability, or [`CapId::INVALID`] if unset.
+    #[inline]
+    pub const fn endpoint(&self) -> CapId {
+        self.endpoint
     }
 
     /// Constructs an [`FbServiceClient`] from a producer domain's [`UserBootstrap`] descriptor.
@@ -221,7 +584,10 @@ impl FbServiceClient {
     pub unsafe fn from_bootstrap(boot: &UserBootstrap) -> Option<Self> {
         let rpc = unsafe { RpcClient::from_bootstrap(boot, 1)? }
             .with_doorbell_tag(SYS_DOORBELL_UD_TAG);
-        Some(Self { rpc })
+        Some(Self {
+            rpc,
+            endpoint: CapId(boot.cap_endpoint_cap),
+        })
     }
 
     /// Queries the display geometry, stride, and pixel format ([`fb_op::INFO`]).
@@ -384,6 +750,257 @@ impl FbServiceClient {
         }
     }
 
+    /// Creates a new tiled compositor surface via [`fb_op::SURFACE_CREATE`], returning its
+    /// compositor-assigned `surface_id`.
+    pub fn surface_create(
+        &mut self,
+        sys: &mut SystemRing,
+        width: u32,
+        height: u32,
+        trust_tier: TrustTier,
+        title: &str,
+    ) -> Result<u32, i64> {
+        if title.len() > MAX_SURFACE_TITLE_LEN {
+            return Err(errno::ERR_INVAL);
+        }
+        let needed = FB_SURFACE_CREATE_HDR_SIZE
+            .checked_add(title.len())
+            .ok_or(errno::ERR_INVAL)?;
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        if needed > slot_size {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let req = FbSurfaceCreateReq {
+            width,
+            height,
+            trust_tier: trust_tier as u8,
+            title,
+        };
+        let encoded_len = {
+            let dst = self
+                .rpc
+                .slab_mut()
+                .slot_slice_mut(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, needed as u32)
+                .ok_or(errno::ERR_INVAL)?;
+            encode_surface_create_req(&req, dst).ok_or(errno::ERR_INVAL)?
+        };
+
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            fb_op::SURFACE_CREATE,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            encoded_len as u32,
+            [0; 4],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+        Ok(cqe.result as u32)
+    }
+
+    /// Sends [`fb_op::SURFACE_ATTACH_MEM`] referencing an already-escrowed `grant_id` and
+    /// `escrow_seq_token`.
+    pub fn surface_attach_mem_grant(
+        &mut self,
+        sys: &mut SystemRing,
+        surface_id: u32,
+        width: u32,
+        height: u32,
+        grant_id: u32,
+        escrow_seq_token: u64,
+    ) -> Result<(), i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: fb_op::SURFACE_ATTACH_MEM,
+                cap_or_grant: grant_id,
+                user_data: ud,
+                args: [
+                    surface_id as u64,
+                    pack_u32_pair(width, height),
+                    escrow_seq_token,
+                    0,
+                ],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Transfers `mem_cap` attenuated strictly to `READ | MAP` via `OP_CAP_SEND` on
+    /// `self.endpoint` and attaches it zero-copy to `surface_id` via [`fb_op::SURFACE_ATTACH_MEM`].
+    pub fn surface_attach_mem(
+        &mut self,
+        sys: &mut SystemRing,
+        surface_id: u32,
+        width: u32,
+        height: u32,
+        mem_cap: CapId,
+        escrow_seq_token: u64,
+    ) -> Result<(), i64> {
+        if self.endpoint == CapId::INVALID {
+            return Err(errno::ERR_BADCAP);
+        }
+        let send_ud = SYS_CAP_SEND_UD_TAG | self.rpc.next_user_data();
+        let send_cqe = sys.submit_sync(Sqe {
+            opcode: opcode::OP_CAP_SEND,
+            cap_or_grant: self.endpoint.raw(),
+            user_data: send_ud,
+            args: [
+                mem_cap.raw() as u64,
+                (cap_rights::READ | cap_rights::MAP) as u64,
+                escrow_seq_token,
+                0,
+            ],
+            ..Sqe::default()
+        })?;
+        let grant_id = extract_grant_id(&send_cqe)?;
+        self.surface_attach_mem_grant(
+            sys,
+            surface_id,
+            width,
+            height,
+            grant_id,
+            escrow_seq_token,
+        )
+    }
+
+    /// Presents a dirty rectangle `(dirty_x, dirty_y, dirty_w, dirty_h)` from the surface's
+    /// attached read-only `MemoryObject` via [`fb_op::SURFACE_PRESENT`].
+    pub fn surface_present(
+        &mut self,
+        sys: &mut SystemRing,
+        surface_id: u32,
+        dirty_x: u32,
+        dirty_y: u32,
+        dirty_w: u32,
+        dirty_h: u32,
+    ) -> Result<(), i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: fb_op::SURFACE_PRESENT,
+                user_data: ud,
+                args: [
+                    surface_id as u64,
+                    pack_u32_pair(dirty_x, dirty_y),
+                    pack_u32_pair(dirty_w, dirty_h),
+                    0,
+                ],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Destroys `surface_id`, instructing `fb-svc` to unmap and close its `MemoryObject` cap
+    /// via [`fb_op::SURFACE_DESTROY`].
+    pub fn surface_destroy(&mut self, sys: &mut SystemRing, surface_id: u32) -> Result<(), i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: fb_op::SURFACE_DESTROY,
+                user_data: ud,
+                args: [surface_id as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Polls pending input events for `surface_id` into `out` via [`fb_op::POLL_INPUT`] over
+    /// shared `BufferSlab` slot [`INPUT_IO_SLOT_IDX`] (`1`).
+    ///
+    /// Returns the number of decoded [`FbInputEvent`] records (`0` when `surface_id` is not
+    /// focused or no events are queued).
+    pub fn poll_input(
+        &mut self,
+        sys: &mut SystemRing,
+        surface_id: u32,
+        out: &mut [FbInputEvent],
+    ) -> Result<usize, i64> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        let max_bytes = (out.len().saturating_mul(FB_INPUT_EVENT_SIZE)).min(slot_size);
+        let req_bytes = (max_bytes / FB_INPUT_EVENT_SIZE) * FB_INPUT_EVENT_SIZE;
+        if req_bytes == 0
+            || self
+                .rpc
+                .slab()
+                .validate_range(INPUT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, req_bytes as u32)
+                .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            fb_op::POLL_INPUT,
+            ud,
+            INPUT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            req_bytes as u32,
+            [surface_id as u64, 0, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, INPUT_IO_SLOT_IDX)?;
+
+        let written = (cqe.result as usize).min(req_bytes);
+        if written == 0 {
+            return Ok(0);
+        }
+        let src = self
+            .rpc
+            .slab()
+            .slot_slice(INPUT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, written as u32)
+            .ok_or(errno::ERR_INVAL)?;
+        Ok(decode_fb_input_events(src, out))
+    }
+
+    /// Switches compositor focus to `surface_id` via [`fb_op::SET_FOCUS`].
+    pub fn set_focus(&mut self, sys: &mut SystemRing, surface_id: u32) -> Result<(), i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: fb_op::SET_FOCUS,
+                user_data: ud,
+                args: [surface_id as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Queries the service's universal self-description (`SVC_OP_DESCRIBE`) into `out`,
     /// returning the number of UTF-8 bytes written.
     pub fn describe(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
@@ -476,7 +1093,7 @@ mod tests {
             stride: 1280,
             format: FB_FORMAT_BGRX8888,
         };
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 128];
         assert_eq!(encode_fb_info(&info, &mut buf[..15]), None);
         assert_eq!(encode_fb_info(&info, &mut buf), Some(FB_INFO_SIZE));
         assert_eq!(decode_fb_info(&buf[..FB_INFO_SIZE]), Some(info));
@@ -513,6 +1130,44 @@ mod tests {
         // Corrupt UTF-8 bytes in encoded text must be rejected.
         buf[FB_DRAW_TEXT_HDR_SIZE] = 0xFF;
         assert_eq!(decode_draw_text_req(&buf[..n]), None);
+
+        // SurfaceCreateReq codec.
+        let create = FbSurfaceCreateReq {
+            width: 640,
+            height: 400,
+            trust_tier: TrustTier::User as u8,
+            title: "term-0",
+        };
+        let cn = encode_surface_create_req(&create, &mut buf).expect("encode surface_create");
+        assert_eq!(cn, FB_SURFACE_CREATE_HDR_SIZE + create.title.len());
+        assert_eq!(decode_surface_create_req(&buf[..cn]), Some(create));
+        assert_eq!(decode_surface_create_req(&buf[..cn - 1]), None);
+        assert_eq!(trust_tier_from_u8(0), TrustTier::Kernel);
+        assert_eq!(trust_tier_from_u8(1), TrustTier::System);
+        assert_eq!(trust_tier_from_u8(2), TrustTier::User);
+        assert_eq!(trust_tier_from_u8(3), TrustTier::Untrusted);
+        assert_eq!(trust_tier_from_u8(99), TrustTier::Untrusted);
+
+        // FbInputEvent single & packed batch codecs.
+        let events = [
+            FbInputEvent::key(30, Some(b'A'), true, false, true, false),
+            FbInputEvent::pointer_move(-12, 34, false),
+            FbInputEvent::pointer_button(0, true),
+            FbInputEvent::sak_toggle(),
+        ];
+        assert!(events[0].pressed());
+        assert!(events[0].shift());
+        assert!(!events[0].ctrl());
+        assert_eq!(events[0].ascii(), Some(b'A'));
+        assert!(!events[1].is_abs());
+
+        let written = encode_fb_input_events(&events, &mut buf);
+        assert_eq!(written, events.len() * FB_INPUT_EVENT_SIZE);
+        let mut decoded = [FbInputEvent::default(); 4];
+        assert_eq!(decode_fb_input_events(&buf[..written], &mut decoded), 4);
+        assert_eq!(decoded, events);
+        assert_eq!(encode_fb_input_event(&events[0], &mut buf[..15]), None);
+        assert_eq!(decode_fb_input_event(&buf[..15]), None);
     }
 
     #[test]
@@ -547,6 +1202,18 @@ mod tests {
             rects: Vec<(u32, u32, u32, u32, u32)>,
             texts: Vec<(u32, u32, u32, u32, String)>,
             flushes: u32,
+            surfaces: Vec<(u32, u32, u32, u8, String)>,
+            attaches: Vec<(u32, u32, u32, u32, u64)>,
+            presents: Vec<(u32, u32, u32, u32, u32)>,
+            destroys: Vec<u32>,
+            focus_changes: Vec<u32>,
+        }
+
+        struct MockServerState {
+            info: FbInfo,
+            next_surface_id: u32,
+            focused_surface: u32,
+            queued_input: Vec<FbInputEvent>,
         }
 
         let log = Arc::new(Mutex::new(MockFbLog::default()));
@@ -564,17 +1231,25 @@ mod tests {
             };
             let bitmap = ActiveBitmap::new();
             let mut server = RpcServer::new(peer_cons, srv_slab, CapId::INVALID, 1);
-            let mut info = FbInfo {
-                width: 800,
-                height: 600,
-                stride: 800,
-                format: FB_FORMAT_BGRX8888,
+            let mut st = MockServerState {
+                info: FbInfo {
+                    width: 800,
+                    height: 600,
+                    stride: 800,
+                    format: FB_FORMAT_BGRX8888,
+                },
+                next_surface_id: 1,
+                focused_surface: 0,
+                queued_input: vec![
+                    FbInputEvent::key(16, Some(b'q'), true, false, false, false),
+                    FbInputEvent::pointer_move(40, 20, true),
+                ],
             };
 
-            server.run_loop::<DEFAULT_MAX_BATCH, FbInfo>(
+            server.run_loop::<DEFAULT_MAX_BATCH, MockServerState>(
                 &mut srv_sys,
                 &bitmap,
-                &mut info,
+                &mut st,
                 |_st, _idx| {},
                 |_st, _sys| {},
                 |sqe, slab, inflight| match sqe.opcode {
@@ -585,7 +1260,9 @@ mod tests {
                             RpcServer::acquire_slab_range(slab, inflight, sqe, true)
                         }
                     }
-                    fb_op::DRAW_TEXT => RpcServer::acquire_slab_range(slab, inflight, sqe, true),
+                    fb_op::DRAW_TEXT | fb_op::SURFACE_CREATE | fb_op::POLL_INPUT => {
+                        RpcServer::acquire_slab_range(slab, inflight, sqe, true)
+                    }
                     _ => errno::OK,
                 },
                 |op| op == fb_op::SHUTDOWN,
@@ -599,7 +1276,7 @@ mod tests {
                                 sqe.slab_offset,
                                 FB_INFO_SIZE as u32,
                             ) {
-                                Some(dst) => match encode_fb_info(st, dst) {
+                                Some(dst) => match encode_fb_info(&st.info, dst) {
                                     Some(n) => n as i64,
                                     None => errno::ERR_INVAL,
                                 },
@@ -670,6 +1347,114 @@ mod tests {
                         log_srv.lock().unwrap().flushes += 1;
                         ServerAction::Reply(Cqe::simple(sqe.user_data, errno::OK, 0))
                     }
+                    fb_op::SURFACE_CREATE => {
+                        let res = if err != errno::OK {
+                            err
+                        } else {
+                            let r = match srv.slab().slot_slice(
+                                sqe.slot_idx,
+                                sqe.slab_offset,
+                                sqe.len,
+                            ) {
+                                Some(src) => match decode_surface_create_req(src) {
+                                    Some(req) => {
+                                        let sid = st.next_surface_id;
+                                        st.next_surface_id += 1;
+                                        st.focused_surface = sid;
+                                        log_srv.lock().unwrap().surfaces.push((
+                                            sid,
+                                            req.width,
+                                            req.height,
+                                            req.trust_tier,
+                                            String::from(req.title),
+                                        ));
+                                        sid as i64
+                                    }
+                                    None => errno::ERR_INVAL,
+                                },
+                                None => errno::ERR_INVAL,
+                            };
+                            let _ = srv.release_slot(sqe.slot_idx);
+                            r
+                        };
+                        ServerAction::Reply(Cqe::slab(
+                            sqe.user_data,
+                            res,
+                            0,
+                            sqe.slab_slot,
+                            sqe.slab_gen,
+                            sqe.slot_idx,
+                            0,
+                        ))
+                    }
+                    fb_op::SURFACE_ATTACH_MEM => {
+                        let sid = sqe.args[0] as u32;
+                        let (w, h) = unpack_u32_pair(sqe.args[1]);
+                        let token = sqe.args[2];
+                        log_srv
+                            .lock()
+                            .unwrap()
+                            .attaches
+                            .push((sid, w, h, sqe.cap_or_grant, token));
+                        ServerAction::Reply(Cqe::simple(sqe.user_data, errno::OK, 0))
+                    }
+                    fb_op::SURFACE_PRESENT => {
+                        let sid = sqe.args[0] as u32;
+                        let (dx, dy) = unpack_u32_pair(sqe.args[1]);
+                        let (dw, dh) = unpack_u32_pair(sqe.args[2]);
+                        log_srv
+                            .lock()
+                            .unwrap()
+                            .presents
+                            .push((sid, dx, dy, dw, dh));
+                        ServerAction::Reply(Cqe::simple(sqe.user_data, errno::OK, 0))
+                    }
+                    fb_op::SURFACE_DESTROY => {
+                        let sid = sqe.args[0] as u32;
+                        log_srv.lock().unwrap().destroys.push(sid);
+                        ServerAction::Reply(Cqe::simple(sqe.user_data, errno::OK, 0))
+                    }
+                    fb_op::POLL_INPUT => {
+                        let res = if err != errno::OK {
+                            err
+                        } else {
+                            let sid = sqe.args[0] as u32;
+                            let r = if sid != st.focused_surface || st.queued_input.is_empty() {
+                                0
+                            } else {
+                                match srv.slab_mut().slot_slice_mut(
+                                    sqe.slot_idx,
+                                    sqe.slab_offset,
+                                    sqe.len,
+                                ) {
+                                    Some(dst) => {
+                                        let bytes = encode_fb_input_events(&st.queued_input, dst);
+                                        let drained = bytes / FB_INPUT_EVENT_SIZE;
+                                        st.queued_input.drain(..drained);
+                                        bytes as i64
+                                    }
+                                    None => errno::ERR_INVAL,
+                                }
+                            };
+                            let _ = srv.release_slot(sqe.slot_idx);
+                            r
+                        };
+                        ServerAction::Reply(Cqe::slab(
+                            sqe.user_data,
+                            res,
+                            0,
+                            sqe.slab_slot,
+                            sqe.slab_gen,
+                            sqe.slot_idx,
+                            0,
+                        ))
+                    }
+                    fb_op::SET_FOCUS => {
+                        let sid = sqe.args[0] as u32;
+                        st.focused_surface = sid;
+                        log_srv.lock().unwrap().focus_changes.push(sid);
+                        ServerAction::Reply(Cqe::simple(sqe.user_data, errno::OK, 0))
+                    }
                     crate::SVC_OP_DESCRIBE => ServerAction::Reply(
                         srv.handle_describe_static(
                             &sqe,
@@ -707,6 +1492,49 @@ mod tests {
             .expect("draw_text");
         client.flush(&mut client_sys).expect("flush");
 
+        // Exercise capability compositor surface lifecycle + focus-gated POLL_INPUT.
+        let s1 = client
+            .surface_create(&mut client_sys, 640, 400, TrustTier::User, "term")
+            .expect("surface_create 1");
+        let s2 = client
+            .surface_create(&mut client_sys, 320, 240, TrustTier::Untrusted, "sandbox")
+            .expect("surface_create 2");
+        assert_eq!(s1, 1);
+        assert_eq!(s2, 2);
+
+        client
+            .surface_attach_mem_grant(&mut client_sys, s1, 640, 400, 77, 0xA1B2_C3D4)
+            .expect("surface_attach_mem_grant");
+        client
+            .surface_present(&mut client_sys, s1, 8, 16, 120, 32)
+            .expect("surface_present");
+
+        // Surface 2 is currently focused; polling input as unfocused surface 1 must return 0!
+        let mut ev_buf = [FbInputEvent::default(); 4];
+        assert_eq!(
+            client.poll_input(&mut client_sys, s1, &mut ev_buf).expect("poll unfocused"),
+            0
+        );
+
+        // Switch focus to surface 1 and poll input -> receives both queued events in slot 1.
+        client.set_focus(&mut client_sys, s1).expect("set_focus");
+        let n_ev = client
+            .poll_input(&mut client_sys, s1, &mut ev_buf)
+            .expect("poll focused");
+        assert_eq!(n_ev, 2);
+        assert_eq!(ev_buf[0].kind, fb_input_kind::KEY);
+        assert_eq!(ev_buf[0].ascii(), Some(b'q'));
+        assert_eq!(ev_buf[1].kind, fb_input_kind::POINTER_MOVE);
+        assert_eq!((ev_buf[1].x, ev_buf[1].y), (40, 20));
+        assert!(ev_buf[1].is_abs());
+
+        client
+            .surface_destroy(&mut client_sys, s2)
+            .expect("surface_destroy 2");
+        client
+            .surface_destroy(&mut client_sys, s1)
+            .expect("surface_destroy 1");
+
         let mut desc_buf = [0u8; 128];
         let desc_len = client
             .describe(&mut client_sys, &mut desc_buf)
@@ -729,5 +1557,16 @@ mod tests {
             vec![(20, 36, 0xFFFFFF, 0x0F172A, String::from("Hello Cairn"))]
         );
         assert_eq!(recorded.flushes, 1);
+        assert_eq!(
+            recorded.surfaces,
+            vec![
+                (1, 640, 400, TrustTier::User as u8, String::from("term")),
+                (2, 320, 240, TrustTier::Untrusted as u8, String::from("sandbox")),
+            ]
+        );
+        assert_eq!(recorded.attaches, vec![(1, 640, 400, 77, 0xA1B2_C3D4)]);
+        assert_eq!(recorded.presents, vec![(1, 8, 16, 120, 32)]);
+        assert_eq!(recorded.focus_changes, vec![1]);
+        assert_eq!(recorded.destroys, vec![2, 1]);
     }
 }

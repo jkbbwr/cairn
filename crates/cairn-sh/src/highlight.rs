@@ -24,13 +24,19 @@ pub const BOLD_WHITE: &str = "\x1b[1;37m";
 
 /// Well-known bundled initrd standalone program basenames recognized in command position.
 pub const KNOWN_INITRD_PROGRAMS: &[&str] = &[
-    "smp-probe",
+    "broker-svc",
     "blk-svc",
     "tty-svc",
+    "net-svc",
+    "store-svc",
+    "fb-svc",
+    "smp-probe",
     "fault-probe",
     "ping",
     "pong",
     "virtio-blk",
+    "term",
+    "linux-emu",
 ];
 
 /// Strip an optional `.elf` suffix from an initrd binary name to obtain its command basename.
@@ -379,7 +385,15 @@ mod tests {
         render_highlighted("logs kmsg 20", &[], &mut out);
         assert_eq!(out, "\x1b[1;32mlogs\x1b[0m kmsg \x1b[34m20\x1b[0m");
 
-        for prog in ["smp-probe", "blk-svc", "tty-svc", "fault-probe"] {
+        for prog in [
+            "smp-probe",
+            "broker-svc",
+            "blk-svc",
+            "tty-svc",
+            "fault-probe",
+            "term",
+            "linux-emu",
+        ] {
             out.clear();
             render_highlighted(prog, &[], &mut out);
             assert_eq!(out, alloc::format!("\x1b[1;32m{prog}\x1b[0m"));

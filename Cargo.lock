@@ -85,6 +85,7 @@ version = "0.1.0"
 dependencies = [
  "cairn-abi",
  "cairn-gpu",
+ "cairn-input",
  "cairn-rt",
  "cairn-std",
  "cairn-svc",
@@ -135,12 +136,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-input"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-virtio",
+]
+
+[[package]]
 name = "cairn-kernel"
 version = "0.1.0"
 dependencies = [
  "cairn-abi",
  "cairn-core",
  "cairn-rt",
+]
+
+[[package]]
+name = "cairn-linux-emu"
+version = "0.1.0"
+dependencies = [
+ "cairn",
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-std",
+ "cairn-svc",
 ]
 
 [[package]]
@@ -303,6 +324,17 @@ dependencies = [
  "cairn-abi",
  "cairn-rt",
  "cairn-std",
+ "cairn-svc",
+]
+
+[[package]]
+name = "cairn-term"
+version = "0.1.0"
+dependencies = [
+ "cairn",
+ "cairn-abi",
+ "cairn-gpu",
+ "cairn-rt",
  "cairn-svc",
 ]
 

@@ -83,7 +83,7 @@ pub(super) fn test_sys_info_and_boot_modules(
         "tty-svc",
         "net-svc",
         "smp-probe",
-        "brokerd",
+        "broker-svc",
         "dmesg",
         "top",
         "lspci",

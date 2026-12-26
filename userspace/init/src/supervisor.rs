@@ -434,15 +434,26 @@ impl InitShellHost {
         if let Some(bytes) = self.archive.find(name) {
             return Some(bytes);
         }
-        if let Some(stem) = name.strip_suffix(".elf") {
-            self.archive.find(stem)
-        } else {
-            let with_ext = format!("{name}.elf");
-            self.archive.find(&with_ext)
+        let stem = name.strip_suffix(".elf").unwrap_or(name);
+        if let Some(bytes) = self.archive.find(stem) {
+            return Some(bytes);
+        }
+        let with_ext = format!("{stem}.elf");
+        if let Some(bytes) = self.archive.find(&with_ext) {
+            return Some(bytes);
+        }
+        match stem {
+            "broker-svc" => self.archive.find("brokerd"),
+            "brokerd" => self.archive.find("broker-svc"),
+            _ => None,
         }
     }
 
-    fn boot_tree_service_policy(&self, name: &str, default_policy: RestartPolicy) -> (RestartPolicy, u64) {
+    fn boot_tree_service_policy(
+        &self,
+        names: &[&str],
+        default_policy: RestartPolicy,
+    ) -> (RestartPolicy, u64) {
         let Some(bytes) = self.archive.find("boot.tree") else {
             return (default_policy, CHILD_DOMAIN_QUOTA_BYTES);
         };
@@ -452,17 +463,19 @@ impl InitShellHost {
         let Ok(roots) = parse_boot_tree(src) else {
             return (default_policy, CHILD_DOMAIN_QUOTA_BYTES);
         };
-        match find_boot_node(&roots, name) {
-            Some(node) => (
-                RestartPolicy::from_str(&node.restart),
-                if node.quota_bytes > 0 {
-                    node.quota_bytes.max(CHILD_DOMAIN_QUOTA_BYTES)
-                } else {
-                    CHILD_DOMAIN_QUOTA_BYTES
-                },
-            ),
-            None => (default_policy, CHILD_DOMAIN_QUOTA_BYTES),
+        for &name in names {
+            if let Some(node) = find_boot_node(&roots, name) {
+                return (
+                    RestartPolicy::from_str(&node.restart),
+                    if node.quota_bytes > 0 {
+                        node.quota_bytes.max(CHILD_DOMAIN_QUOTA_BYTES)
+                    } else {
+                        CHILD_DOMAIN_QUOTA_BYTES
+                    },
+                );
+            }
         }
+        (default_policy, CHILD_DOMAIN_QUOTA_BYTES)
     }
 
     fn register_core_broker_records(
@@ -476,7 +489,7 @@ impl InitShellHost {
             let init_dom_id = self.boot.domain_id;
             let records = [
                 BrokerRecord::new(
-                    "brokerd",
+                    "broker-svc",
                     "cairn.broker.v1",
                     BROKER_IPC_GROUP,
                     broker_dom_id,
@@ -508,7 +521,7 @@ impl InitShellHost {
                     1,
                 ),
                 BrokerRecord::new(
-                    "store",
+                    "store0",
                     "cairn.store.v1",
                     if store_dom_id != 0 {
                         STORE_SVC_IPC_GROUP
@@ -547,8 +560,8 @@ impl InitShellHost {
         }
     }
 
-    fn spawn_brokerd_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
-        let elf_bytes = self.find_archive_elf("brokerd")?;
+    fn spawn_broker_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
+        let elf_bytes = self.find_archive_elf("broker-svc")?;
         let attach_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             attach_producer_ring(sys, &mut self.next_ud, BROKER_IPC_GROUP, BROKER_RING_VA)
@@ -823,20 +836,22 @@ impl InitShellHost {
         let mut store_dom_id: u32 = 0;
         let mut net_dom_id: u32 = 0;
 
-        // 1. Autostart out-of-process brokerd on BROKER_IPC_GROUP.
+        // 1. Autostart out-of-process broker-svc on BROKER_IPC_GROUP.
         if self.broker.is_none() {
-            let (policy, quota_bytes) =
-                self.boot_tree_service_policy("brokerd", RestartPolicy::OnFault);
-            if let Some((dom_cap, dom_id)) = self.spawn_brokerd_instance(quota_bytes) {
+            let (policy, quota_bytes) = self.boot_tree_service_policy(
+                &["broker", "broker-svc", "brokerd"],
+                RestartPolicy::OnFault,
+            );
+            if let Some((dom_cap, dom_id)) = self.spawn_broker_svc_instance(quota_bytes) {
                 broker_dom_id = dom_id;
                 self.tracked.push(TrackedDomain {
-                    alias: String::from("brokerd"),
+                    alias: String::from("broker-svc"),
                     cap_id: dom_cap,
                     domain_id: dom_id,
                     trust_tier: TrustTier::System,
                     quota_cap: Some(CAP_SHELL_BROKER_QUOTA),
                     launch_env: Vec::new(),
-                    elf_name: Some(String::from("brokerd")),
+                    elf_name: Some(String::from("broker-svc")),
                     quota_bytes,
                     restart_policy: policy,
                     restarts: 0,
@@ -848,7 +863,7 @@ impl InitShellHost {
         // 2. Autostart out-of-process tty-svc on TTY_SVC_IPC_GROUP and attach console IRQ.
         if self.tty.is_none() {
             let (policy, quota_bytes) =
-                self.boot_tree_service_policy("tty0", RestartPolicy::OnFault);
+                self.boot_tree_service_policy(&["tty0", "tty-svc"], RestartPolicy::OnFault);
             if let Some((dom_cap, dom_id)) = self.spawn_tty_svc_instance(quota_bytes) {
                 tty_dom_id = dom_id;
                 self.tracked.push(TrackedDomain {
@@ -869,12 +884,14 @@ impl InitShellHost {
 
         // 3. Autostart out-of-process store-svc (`cairn.store.v1`) on STORE_SVC_IPC_GROUP.
         if self.store_svc.is_none() && self.store.is_none() {
-            let (policy, quota_bytes) =
-                self.boot_tree_service_policy("store", RestartPolicy::OnFault);
+            let (policy, quota_bytes) = self.boot_tree_service_policy(
+                &["store0", "store", "store-svc"],
+                RestartPolicy::OnFault,
+            );
             if let Some((dom_cap, dom_id)) = self.spawn_store_svc_instance(quota_bytes) {
                 store_dom_id = dom_id;
                 self.tracked.push(TrackedDomain {
-                    alias: String::from("store"),
+                    alias: String::from("store0"),
                     cap_id: dom_cap,
                     domain_id: dom_id,
                     trust_tier: TrustTier::System,
@@ -892,7 +909,7 @@ impl InitShellHost {
         // 4. Autostart out-of-process net-svc (`cairn.net.v1`) on NET_SVC_IPC_GROUP.
         if self.net_svc.is_none() && self.net.is_none() {
             let (policy, quota_bytes) =
-                self.boot_tree_service_policy("net0", RestartPolicy::OnFault);
+                self.boot_tree_service_policy(&["net0", "net-svc"], RestartPolicy::OnFault);
             if let Some((dom_cap, dom_id)) = self.spawn_net_svc_instance(quota_bytes) {
                 net_dom_id = dom_id;
                 self.tracked.push(TrackedDomain {
@@ -911,7 +928,7 @@ impl InitShellHost {
             }
         }
 
-        // 5. Register core boot-tree services in brokerd.
+        // 5. Register core boot-tree services in broker-svc.
         self.register_core_broker_records(broker_dom_id, tty_dom_id, store_dom_id, net_dom_id);
     }
 
@@ -965,47 +982,54 @@ impl InitShellHost {
             }
 
             let attempt = restarts.saturating_add(1);
-            let respawned: Option<(CapId, u32, Option<CapId>)> = if alias == "brokerd" {
-                if let Some((_, old_dom, old_db)) = self.broker.take() {
-                    let ud_d = self.alloc_ud();
-                    let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
-                    let ud_db = self.alloc_ud();
-                    let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
-                    let ud_q = self.alloc_ud();
-                    let _ = self.submit(sqe_cap_revoke(
-                        CAP_SHELL_BROKER_QUOTA,
-                        sqe_flags::FORCE_CASCADE,
-                        ud_q,
-                    ));
-                    let sys = self.sys.as_mut().expect("SystemRing missing");
-                    unmap_peer_ring(sys, &mut self.next_ud, BROKER_RING_VA);
-                } else {
-                    let ud_d = self.alloc_ud();
-                    let _ = self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
-                }
-                self.spawn_brokerd_instance(quota_bytes).map(|(cap, dom_id)| {
-                    let tty_dom_id = self
-                        .tracked
-                        .iter()
-                        .find(|d| d.alias == "tty0")
-                        .map(|d| d.domain_id)
-                        .unwrap_or(0);
-                    let store_dom_id = self
-                        .tracked
-                        .iter()
-                        .find(|d| d.alias == "store")
-                        .map(|d| d.domain_id)
-                        .unwrap_or(0);
-                    let net_dom_id = self
-                        .tracked
-                        .iter()
-                        .find(|d| d.alias == "net0")
-                        .map(|d| d.domain_id)
-                        .unwrap_or(0);
-                    self.register_core_broker_records(dom_id, tty_dom_id, store_dom_id, net_dom_id);
-                    (cap, dom_id, Some(CAP_SHELL_BROKER_QUOTA))
-                })
-            } else if alias == "tty0" {
+            let respawned: Option<(CapId, u32, Option<CapId>)> =
+                if alias == "broker-svc" || alias == "broker" || alias == "brokerd" {
+                    if let Some((_, old_dom, old_db)) = self.broker.take() {
+                        let ud_d = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
+                        let ud_db = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
+                        let ud_q = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(
+                            CAP_SHELL_BROKER_QUOTA,
+                            sqe_flags::FORCE_CASCADE,
+                            ud_q,
+                        ));
+                        let sys = self.sys.as_mut().expect("SystemRing missing");
+                        unmap_peer_ring(sys, &mut self.next_ud, BROKER_RING_VA);
+                    } else {
+                        let ud_d = self.alloc_ud();
+                        let _ =
+                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
+                    }
+                    self.spawn_broker_svc_instance(quota_bytes).map(|(cap, dom_id)| {
+                        let tty_dom_id = self
+                            .tracked
+                            .iter()
+                            .find(|d| d.alias == "tty0")
+                            .map(|d| d.domain_id)
+                            .unwrap_or(0);
+                        let store_dom_id = self
+                            .tracked
+                            .iter()
+                            .find(|d| d.alias == "store0" || d.alias == "store")
+                            .map(|d| d.domain_id)
+                            .unwrap_or(0);
+                        let net_dom_id = self
+                            .tracked
+                            .iter()
+                            .find(|d| d.alias == "net0")
+                            .map(|d| d.domain_id)
+                            .unwrap_or(0);
+                        self.register_core_broker_records(
+                            dom_id,
+                            tty_dom_id,
+                            store_dom_id,
+                            net_dom_id,
+                        );
+                        (cap, dom_id, Some(CAP_SHELL_BROKER_QUOTA))
+                    })
+                } else if alias == "tty0" {
                 if let Some((_, old_dom, old_db)) = self.tty.take() {
                     let ud_d = self.alloc_ud();
                     let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
@@ -1025,7 +1049,7 @@ impl InitShellHost {
                 }
                 self.spawn_tty_svc_instance(quota_bytes)
                     .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SHELL_TTY_QUOTA)))
-            } else if alias == "store" {
+                } else if alias == "store0" || alias == "store" {
                 if let Some((_, old_dom, old_db)) = self.store_svc.take() {
                     let ud_d = self.alloc_ud();
                     let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
@@ -1506,7 +1530,7 @@ impl InitShellHost {
                     "service: init (Root Supervisor)\n\
                      domain_id: {} (cap=@0, tier=system, arch={}, abi=0x{:08x})\n\
                      cpus: {} | iommu: {}\n\
-                     services: brokerd, tty0, blk0, ext4, store, net0\n\
+                     services: broker-svc, tty0, blk0, ext4, store0, net0\n\
                      capabilities: ELF64 loader, CDT supervisor, SPSC ring manager, cairn-sh",
                     self.boot.domain_id,
                     info.arch_name,
@@ -1515,7 +1539,7 @@ impl InitShellHost {
                     iommu_kind_name(info.iommu_kind),
                 ))
             }
-            "brokerd" => {
+            "broker-svc" | "broker" | "brokerd" => {
                 let Some((broker, dom_cap, _)) = self.broker.as_mut() else {
                     return Err(errno::ERR_INVAL);
                 };
@@ -1592,7 +1616,7 @@ impl InitShellHost {
                     ext4.label(),
                 ))
             }
-            "store" | "store-svc" | "cairn-store" => {
+            "store" | "store0" | "store-svc" | "cairn-store" => {
                 if let Some((svc, dom_cap, _)) = self.store_svc.as_mut() {
                     let dom_cap = *dom_cap;
                     let dom_id = self

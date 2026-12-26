@@ -2,6 +2,7 @@
 
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use core::fmt::Write;
 
 use cairn_abi::{CapId, PAGE_SIZE, TrustTier};
@@ -452,32 +453,36 @@ pub(super) fn cmd_iommu<H: ShellHost>(host: &mut H) {
 }
 
 pub(super) fn cmd_programs<H: ShellHost>(host: &mut H) {
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "{BOLD_WHITE}{:<20} {:<11} {:<12} {:>8}{RESET}",
-        "PROGRAM", "LAYER", "SOURCE", "SIZE"
-    );
+    struct ProgramRow {
+        name: String,
+        layer: String,
+        source: &'static str,
+        size: u64,
+        from_store: bool,
+    }
 
-    let mut count = 0usize;
+    let mut user_programs: Vec<ProgramRow> = Vec::new();
+    let mut system_services: Vec<ProgramRow> = Vec::new();
 
-    // 1. Standalone programs bundled in initrd (display clean extensionless names + ABI layer).
+    // 1. Standalone programs and services bundled in initrd (display clean extensionless names).
     for (name, size) in host.list_initrd() {
         if name == "boot.tree" {
             continue;
         }
         let clean = name.strip_suffix(".elf").unwrap_or(&name);
         let layer = host.program_abi_layer(&name);
-        let layer_color = if layer == "native" { BOLD_GREEN } else { YELLOW };
-        let _ = writeln!(
-            out,
-            "{BOLD_GREEN}{:<20}{RESET} {layer_color}{:<11}{RESET} {:<12} {:>8}",
-            clean,
-            layer,
-            "initrd",
-            format_human_size(size as u64)
-        );
-        count += 1;
+        let row = ProgramRow {
+            name: String::from(clean),
+            layer: String::from(layer),
+            source: "initrd",
+            size: size as u64,
+            from_store: false,
+        };
+        if clean.ends_with("-svc") {
+            system_services.push(row);
+        } else {
+            user_programs.push(row);
+        }
     }
 
     // 2. User-installed `#bin` programs stored in cairn-store.
@@ -490,25 +495,90 @@ pub(super) fn cmd_programs<H: ShellHost>(host: &mut H) {
                 .find(|(k, _)| k == "layer")
                 .map(|(_, v)| v.as_str())
                 .unwrap_or("native");
-            let layer_color = if layer == "native" { BOLD_GREEN } else { YELLOW };
-            let _ = writeln!(
-                out,
-                "{BOLD_CYAN}{:<20}{RESET} {layer_color}{:<11}{RESET} {:<12} {:>8}",
-                clean,
-                layer,
-                "store #bin",
-                format_human_size(obj.size)
-            );
-            count += 1;
+            let row = ProgramRow {
+                name: String::from(clean),
+                layer: String::from(layer),
+                source: "store #bin",
+                size: obj.size,
+                from_store: true,
+            };
+            if clean.ends_with("-svc") {
+                system_services.push(row);
+            } else {
+                user_programs.push(row);
+            }
         }
     }
 
-    if count == 0 {
-        let _ = writeln!(out, "  {DIM_GRAY}(no standalone programs installed){RESET}");
-    } else {
+    user_programs.sort_by(|a, b| a.name.cmp(&b.name));
+    system_services.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut out = String::new();
+    let total = user_programs.len() + system_services.len();
+
+    if total == 0 {
         let _ = writeln!(
             out,
-            "{DIM_GRAY}{count} runnable program(s) — invoke directly by name (no '.elf' needed){RESET}"
+            "{BOLD_WHITE}User Programs:{RESET}\n  {DIM_GRAY}(no standalone programs installed){RESET}"
+        );
+    } else {
+        let _ = writeln!(out, "{BOLD_WHITE}User Programs:{RESET}");
+        if user_programs.is_empty() {
+            let _ = writeln!(out, "  {DIM_GRAY}(none){RESET}");
+        } else {
+            let _ = writeln!(
+                out,
+                "{DIM_GRAY}{:<20} {:<11} {:<12} {:>8}{RESET}",
+                "PROGRAM", "LAYER", "SOURCE", "SIZE"
+            );
+            for row in &user_programs {
+                let name_color = if row.from_store { BOLD_CYAN } else { BOLD_GREEN };
+                let layer_color = if row.layer == "native" {
+                    BOLD_GREEN
+                } else {
+                    YELLOW
+                };
+                let _ = writeln!(
+                    out,
+                    "{name_color}{:<20}{RESET} {layer_color}{:<11}{RESET} {:<12} {:>8}",
+                    row.name,
+                    row.layer,
+                    row.source,
+                    format_human_size(row.size)
+                );
+            }
+        }
+
+        if !system_services.is_empty() {
+            let _ = writeln!(out, "\n{BOLD_WHITE}System Services:{RESET}");
+            let _ = writeln!(
+                out,
+                "{DIM_GRAY}{:<20} {:<11} {:<12} {:>8}{RESET}",
+                "SERVICE", "LAYER", "SOURCE", "SIZE"
+            );
+            for row in &system_services {
+                let name_color = if row.from_store { BOLD_CYAN } else { CYAN };
+                let layer_color = if row.layer == "native" {
+                    BOLD_GREEN
+                } else {
+                    YELLOW
+                };
+                let _ = writeln!(
+                    out,
+                    "{name_color}{:<20}{RESET} {layer_color}{:<11}{RESET} {:<12} {:>8}",
+                    row.name,
+                    row.layer,
+                    row.source,
+                    format_human_size(row.size)
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "{DIM_GRAY}{} user program(s), {} system service(s) — invoke programs directly by name (no '.elf' needed){RESET}",
+            user_programs.len(),
+            system_services.len()
         );
     }
 
