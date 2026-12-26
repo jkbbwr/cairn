@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ARCH="${1:-aarch64}"
+LIMINE_DIR="$ROOT_DIR/build/limine"
+LIMINE_BRANCH="v9.x-binary"
+
+mkdir -p "$ROOT_DIR/build"
+
+if [[ ! -d "$LIMINE_DIR" ]]; then
+    echo "[cairn-sh] Fetching Limine ($LIMINE_BRANCH)..."
+    git clone --depth=1 --branch="$LIMINE_BRANCH" https://github.com/limine-bootloader/limine.git "$LIMINE_DIR"
+fi
+
+TARGET=""
+EFI_SRC=""
+EFI_DST=""
+EDK2_FW=""
+K_RUSTFLAGS=""
+U_RUSTFLAGS=""
+
+case "$ARCH" in
+    aarch64)
+        TARGET="aarch64-unknown-none"
+        EFI_SRC="$LIMINE_DIR/BOOTAA64.EFI"
+        EFI_DST="BOOTAA64.EFI"
+        EDK2_FW="/opt/homebrew/share/qemu/edk2-aarch64-code.fd"
+        ;;
+    x86_64)
+        TARGET="x86_64-unknown-none"
+        EFI_SRC="$LIMINE_DIR/BOOTX64.EFI"
+        EFI_DST="BOOTX64.EFI"
+        EDK2_FW="/opt/homebrew/share/qemu/edk2-x86_64-code.fd"
+        K_RUSTFLAGS="-C relocation-model=static -C code-model=kernel"
+        U_RUSTFLAGS="-C relocation-model=static"
+        ;;
+    riscv64)
+        TARGET="riscv64gc-unknown-none-elf"
+        EFI_SRC="$LIMINE_DIR/BOOTRISCV64.EFI"
+        EFI_DST="BOOTRISCV64.EFI"
+        EDK2_FW="/opt/homebrew/share/qemu/edk2-riscv-code.fd"
+        ;;
+    *)
+        echo "Usage: $0 [aarch64|x86_64|riscv64]" >&2
+        exit 1
+        ;;
+esac
+
+echo "[cairn-sh] Building kernel + userspace for arch=$ARCH ($TARGET)..."
+if [[ -n "$K_RUSTFLAGS" ]]; then
+    RUSTFLAGS="$K_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel --target "$TARGET"
+    RUSTFLAGS="$U_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk --target "$TARGET"
+else
+    cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk --target "$TARGET"
+fi
+
+BIN_DIR="$ROOT_DIR/target/$TARGET/debug"
+INITRD_STAGE="$ROOT_DIR/build/initrd-stage-$ARCH"
+INITRD_TAR="$ROOT_DIR/build/initrd-$ARCH.tar"
+ESP_DIR="$ROOT_DIR/build/esp-shell-$ARCH"
+
+rm -rf "$INITRD_STAGE" "$INITRD_TAR" "$ESP_DIR"
+mkdir -p "$INITRD_STAGE" "$ESP_DIR/EFI/BOOT" "$ESP_DIR/boot/limine"
+
+cp "$ROOT_DIR/userspace/boot.tree" "$INITRD_STAGE/boot.tree"
+cp "$BIN_DIR/ping" "$INITRD_STAGE/ping.elf"
+cp "$BIN_DIR/pong" "$INITRD_STAGE/pong.elf"
+cp "$BIN_DIR/fault-probe" "$INITRD_STAGE/fault-probe.elf"
+cp "$BIN_DIR/virtio-blk" "$INITRD_STAGE/virtio-blk.elf"
+COPYFILE_DISABLE=1 tar --format=ustar -cf "$INITRD_TAR" -C "$INITRD_STAGE" .
+
+cp "$EFI_SRC" "$ESP_DIR/EFI/BOOT/$EFI_DST"
+cp "$BIN_DIR/cairn-kernel" "$ESP_DIR/boot/cairn-kernel.elf"
+cp "$BIN_DIR/init" "$ESP_DIR/boot/init.elf"
+cp "$INITRD_TAR" "$ESP_DIR/boot/initrd.tar"
+
+cat > "$ESP_DIR/boot/limine/limine.conf" <<'EOF'
+timeout: 0
+serial: yes
+
+/Cairn
+    protocol: limine
+    path: boot():/boot/cairn-kernel.elf
+    module_path: boot():/boot/init.elf
+    module_cmdline: shell
+    module_path: boot():/boot/initrd.tar
+EOF
+
+QEMU_CMD=()
+case "$ARCH" in
+    aarch64)
+        QEMU_CMD=(
+            qemu-system-aarch64
+            -M virt,gic-version=3,iommu=smmuv3
+            -cpu cortex-a72
+            -smp 2
+            -m 256M
+            -display none
+            -serial mon:stdio
+            -bios "$EDK2_FW"
+            -drive "format=raw,file=fat:rw:$ESP_DIR,if=none,id=esp"
+            -device virtio-blk-pci,drive=esp,disable-legacy=on,iommu_platform=on
+        )
+        ;;
+    x86_64)
+        QEMU_CMD=(
+            qemu-system-x86_64
+            -M q35
+            -device intel-iommu,intremap=off
+            -cpu qemu64,+fsgsbase
+            -smp 2
+            -m 256M
+            -display none
+            -serial mon:stdio
+            -no-reboot
+            -drive "if=pflash,format=raw,readonly=on,file=$EDK2_FW"
+            -drive "format=raw,file=fat:rw:$ESP_DIR,if=none,id=esp"
+            -device virtio-blk-pci,drive=esp,disable-legacy=on,iommu_platform=on
+        )
+        ;;
+    riscv64)
+        RISCV_VARS="$ROOT_DIR/build/edk2-riscv-vars-shell.fd"
+        cp /opt/homebrew/share/qemu/edk2-riscv-vars.fd "$RISCV_VARS"
+        QEMU_CMD=(
+            qemu-system-riscv64
+            -M virt
+            -device riscv-iommu-pci,off=false
+            -smp 2
+            -m 256M
+            -display none
+            -serial mon:stdio
+            -drive "if=pflash,format=raw,readonly=on,file=$EDK2_FW"
+            -drive "if=pflash,format=raw,file=$RISCV_VARS"
+            -drive "format=raw,file=fat:rw:$ESP_DIR,if=none,id=esp"
+            -device virtio-blk-pci,drive=esp,disable-legacy=on,iommu_platform=on
+        )
+        ;;
+esac
+
+echo ""
+echo "============================================================"
+echo "  Cairn OS Interactive Shell ($ARCH, -smp 2, native IOMMU)"
+echo "  Tip: Ctrl+A X exits QEMU, or type 'shutdown' in cairn-sh"
+echo "============================================================"
+echo ""
+
+if [[ -t 0 ]]; then
+    OLD_STTY="$(stty -g)"
+    trap 'stty "$OLD_STTY" 2>/dev/null || stty sane' EXIT
+    stty raw -echo
+fi
+
+"${QEMU_CMD[@]}"

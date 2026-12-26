@@ -1,0 +1,16 @@
+#![no_std]
+
+//! Cairn OS userspace filesystem & VirtIO-PCI block driver library (`cairn-fs`).
+//!
+//! Zero external dependencies, `#![no_std]`, stable Rust 2024:
+//! - [`fat`]: Read-only FAT12/FAT16/FAT32 + MBR filesystem with VFAT Long File Name (LFN) support.
+//! - [`virtio`]: Userspace VirtIO-PCI 1.0 modern block driver backed by native hardware IOMMU DMA.
+
+#[cfg(test)]
+extern crate std;
+
+pub mod fat;
+pub mod virtio;
+
+pub use fat::{BlockReader, DirEntry, FatKind, FatVolume};
+pub use virtio::VirtioBlkDriver;

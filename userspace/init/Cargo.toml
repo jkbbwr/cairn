@@ -12,4 +12,6 @@ path = "src/main.rs"
 cairn-abi = { path = "../../crates/cairn-abi" }
 cairn-rt = { path = "../../crates/cairn-rt" }
 cairn-std.workspace = true
+cairn-fs.workspace = true
+cairn-sh.workspace = true
 cairn-test = { path = "../../crates/cairn-test" }

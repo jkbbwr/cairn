@@ -7,7 +7,7 @@
 #![allow(dead_code)]
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Standard SBI return value pair (`a0 = error`, `a1 = value`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +49,14 @@ const FID_RFNC_REMOTE_SFENCE_VMA: u64 = 1;
 /// Cached flags to avoid repeated fallback ecalls if an older OpenSBI lacks DBCN/TIME.
 static DBCN_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 static TIME_EXT_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+/// QEMU `virt` 16550A UART physical base address (for non-blocking RX).
+const UART16550_PHYS_BASE: u64 = 0x1000_0000;
+const UART_RBR_OFFSET: usize = 0;
+const UART_LSR_OFFSET: usize = 5;
+const UART_LSR_DR: u8 = 1 << 0;
+
+static UART_RX_BASE: AtomicUsize = AtomicUsize::new(0);
 
 /// Executes an SBI v0.2+ `ecall` with up to 3 arguments (`a0..a2`), `fid` in `a6`, `eid` in `a7`.
 #[inline]
@@ -118,6 +126,45 @@ pub fn console_write_byte(b: u8) {
         }
     }
     let _ = sbi_legacy_call(EID_LEGACY_CONSOLE_PUTCHAR, b as u64);
+}
+
+/// Maps the QEMU `virt` 16550A UART (`0x1000_0000`) into kernel MMIO space for non-blocking RX.
+pub fn init_uart_rx() {
+    if UART_RX_BASE.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    if crate::mm::frame::stats().0 == 0 {
+        return;
+    }
+    if let Ok(ptr) = super::vspace::map_kernel_mmio_region(UART16550_PHYS_BASE, 4096) {
+        let _ = UART_RX_BASE.compare_exchange(
+            0,
+            ptr as usize,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
+/// Non-blocking single-byte read from the QEMU `virt` 16550A UART (`0x1000_0000`).
+#[inline]
+pub fn console_read_byte() -> Option<u8> {
+    let mut base = UART_RX_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        init_uart_rx();
+        base = UART_RX_BASE.load(Ordering::Acquire);
+        if base == 0 {
+            return None;
+        }
+    }
+    unsafe {
+        let lsr = ((base + UART_LSR_OFFSET) as *const u8).read_volatile();
+        if (lsr & UART_LSR_DR) != 0 {
+            Some(((base + UART_RBR_OFFSET) as *const u8).read_volatile())
+        } else {
+            None
+        }
+    }
 }
 
 /// Programs the next supervisor timer interrupt deadline via SBI `TIME` (`EID=0x54494D45, FID=0`),

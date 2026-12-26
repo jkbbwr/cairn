@@ -1,0 +1,312 @@
+#![no_std]
+#![forbid(unsafe_code)]
+//! Cairn OS fish-like interactive capability-native shell and live inspector suite.
+//!
+//! `cairn-sh` is `#![no_std]` + `alloc` with zero external dependencies and communicates
+//! with the surrounding runtime strictly through [`ShellHost`], making the entire shell,
+//! line editor, syntax highlighter, and every command 100% host-testable.
+
+extern crate alloc;
+
+#[cfg(test)]
+extern crate std;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+pub use cairn_abi::{CapId, FlightRecord, TrustTier, cap_rights, errno, flight_event, iommu_kind};
+
+pub mod boottree;
+pub mod commands;
+pub mod editor;
+pub mod highlight;
+
+pub use boottree::{BootNode, NodeKind, parse_boot_tree, render_supervision_tree};
+pub use commands::{KNOWN_COMMANDS, exec_command, format_hex_dump, parse_human_size, run_shell};
+pub use editor::{CompletionContext, EditEvent, LineEditor, MAX_HISTORY};
+pub use highlight::render_highlighted;
+
+/// Snapshot of global hardware and kernel runtime statistics returned by [`ShellHost::sys_info`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellSysInfo {
+    pub online_cpus: u32,
+    pub total_frames: u64,
+    pub free_frames: u64,
+    pub sqpoll_serviced: u64,
+    pub iommu_kind: u32,
+    pub arch_name: &'static str,
+}
+
+/// Discovered PCIe ECAM device entry returned by [`ShellHost::pci_devices`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellPciDev {
+    pub idx: u32,
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub class: u8,
+    pub subclass: u8,
+    pub irq_line: u8,
+    pub bar0: u64,
+    pub bar0_size: u64,
+    pub has_virtio_caps: bool,
+}
+
+/// Capability-scoped domain entry reachable through a local handle in this shell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellDomainEntry {
+    pub alias: String,
+    pub cap_id: u32,
+    pub domain_id: u32,
+    pub trust_tier: TrustTier,
+    pub state: i64,
+    pub ring_enters: u64,
+    pub sqes_processed: u64,
+    pub faults_inline: u64,
+    pub faults_pager: u64,
+    pub quota_used: u64,
+    pub quota_limit: u64,
+    pub tap_active: bool,
+}
+
+/// Single capability slot metadata returned by [`ShellHost::inspect_caps`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellCapEntry {
+    pub slot: u32,
+    pub kind_tag: u16,
+    pub rights: u32,
+    pub cdt_node: u32,
+    pub object_id: u32,
+    pub revoking: bool,
+}
+
+/// Snapshot of a live `OP_RING_TAP` attachment returned by [`ShellHost::tap_snapshot`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellTapSnapshot {
+    pub ipc_group: u32,
+    pub upstream_sq_tail: u32,
+    pub upstream_sq_head: u32,
+    pub upstream_cq_tail: u32,
+    pub upstream_cq_head: u32,
+    pub downstream_sq_tail: u32,
+    pub downstream_sq_head: u32,
+    pub downstream_cq_tail: u32,
+    pub downstream_cq_head: u32,
+    pub slab_preview: Vec<u8>,
+}
+
+/// Directory entry returned by [`ShellHost::fs_ls`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellFsEntry {
+    pub name: String,
+    pub size: u32,
+    pub is_dir: bool,
+}
+
+/// Runtime host abstraction decoupling `cairn-sh` from userspace syscalls and QEMU I/O.
+///
+/// `userspace/init` implements this trait over Cairn's asynchronous `ring_enter` ABI,
+/// while host unit tests supply an in-memory mock implementation.
+pub trait ShellHost {
+    // --- Terminal I/O ---
+
+    /// Non-blocking single-byte console input read.
+    fn read_byte(&mut self) -> Option<u8>;
+
+    /// Write a UTF-8 string (including ANSI/VT100 escape sequences) to the terminal.
+    fn write_str(&mut self, s: &str);
+
+    /// Park the calling VCore cleanly until console input arrives or `timeout_ms` elapses.
+    fn wait_for_input_or_timeout(&mut self, timeout_ms: u64);
+
+    /// Monotonic uptime clock in nanoseconds.
+    fn monotonic_ns(&mut self) -> u64;
+
+    // --- System & Hardware Queries ---
+
+    /// Query online CPUs, physical frame counts, SQPOLL counters, IOMMU backend, and arch.
+    fn sys_info(&mut self) -> ShellSysInfo;
+
+    /// Enumerate PCIe devices visible through this shell's hardware capabilities.
+    fn pci_devices(&mut self) -> Vec<ShellPciDev>;
+
+    // --- Capability-Scoped Domain Directory (no global PIDs) ---
+
+    /// List domains reachable via this shell's local aliases and `@cap` slots.
+    fn list_domains(&mut self) -> Vec<ShellDomainEntry>;
+
+    /// Inspect live capability slots of the domain referenced by `target_cap`.
+    fn inspect_caps(&mut self, target_cap: CapId) -> Result<Vec<ShellCapEntry>, i64>;
+
+    /// Read recent lock-free flight-recorder events and total `write_seq` for `target_cap`.
+    fn read_flight_records(&mut self, target_cap: CapId) -> Result<(Vec<FlightRecord>, u64), i64>;
+
+    /// Temporarily attach `OP_RING_TAP` to `ipc_group`, capture ring counters + RO slab preview,
+    /// and detach cleanly.
+    fn tap_snapshot(&mut self, ipc_group: u32) -> Result<ShellTapSnapshot, i64>;
+
+    // --- Initrd & Userspace ELF Spawning / Revocation ---
+
+    /// List `(filename, size_bytes)` entries bundled in the boot `initrd.tar`.
+    fn list_initrd(&mut self) -> Vec<(String, usize)>;
+
+    /// Spawn an ELF binary from `initrd.tar` with an optional local alias, trust tier, and quota.
+    /// Returns `(assigned_alias, cap_id, domain_id)`.
+    fn spawn_from_initrd(
+        &mut self,
+        elf_name: &str,
+        alias: Option<&str>,
+        tier: TrustTier,
+        quota_bytes: u64,
+    ) -> Result<(String, CapId, u32), i64>;
+
+    /// Revoke a local capability (returning the number of CDT nodes torn down).
+    fn revoke_cap(&mut self, cap_id: CapId) -> Result<u64, i64>;
+
+    // --- Block & FAT Filesystem ---
+
+    /// Query block device `(capacity_sectors, iommu_kind, fs_summary)`.
+    fn blk_info(&mut self) -> Result<(u64, u32, String), i64>;
+
+    /// Read a single 512-byte sector at `lba` from the IOMMU-isolated block device.
+    fn blk_read_sector(&mut self, lba: u64) -> Result<[u8; 512], i64>;
+
+    /// List directory entries at `path` on the mounted FAT filesystem.
+    fn fs_ls(&mut self, path: &str) -> Result<Vec<ShellFsEntry>, i64>;
+
+    /// Read up to `max_bytes` from file `path` on the mounted FAT filesystem.
+    fn fs_cat(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>, i64>;
+
+    // --- Supervision Manifest ---
+
+    /// Optional declarative `boot.tree` supervision manifest source text.
+    fn boot_tree_source(&mut self) -> Option<String> {
+        None
+    }
+
+    // --- Actions ---
+
+    /// Execute the on-demand integration self-test suite, returning `(passed, failed, skipped)`.
+    fn run_self_tests(&mut self) -> (u32, u32, u32);
+
+    /// Shut down the system with `exit_code`.
+    fn shutdown(&mut self, exit_code: u32) -> !;
+}
+
+/// Human-readable hardware IOMMU backend name.
+pub fn iommu_kind_name(kind: u32) -> &'static str {
+    match kind {
+        iommu_kind::ARM_SMMUV3 => "ARM SMMUv3",
+        iommu_kind::INTEL_VTD => "Intel VT-d",
+        iommu_kind::RISCV_IOMMU => "RISC-V IOMMU",
+        iommu_kind::IDENTITY_FALLBACK => "Identity Fallback",
+        _ => "Unknown IOMMU",
+    }
+}
+
+/// Human-readable capability kind label from its compact `u16` tag.
+pub fn cap_kind_name(tag: u16) -> &'static str {
+    match tag {
+        0 => "Empty",
+        1 => "Domain",
+        2 => "VCore",
+        3 => "Memory",
+        4 => "BufferSlab",
+        5 => "RingEndpoint",
+        6 => "Doorbell",
+        7 => "MemoryQuota",
+        8 => "IommuDomain",
+        9 => "PciDevice",
+        10 => "Irq",
+        11 => "CapEndpoint",
+        _ => "Unknown",
+    }
+}
+
+/// Human-readable domain state label matching `OP_INSPECT` state codes.
+pub fn domain_state_name(state: i64) -> &'static str {
+    match state {
+        0 => "RUNNING",
+        1 => "PARKED",
+        2 => "FAULTED",
+        3 => "EXITED",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Human-readable trust tier label.
+pub fn trust_tier_name(tier: TrustTier) -> &'static str {
+    match tier {
+        TrustTier::Kernel => "kernel",
+        TrustTier::System => "system",
+        TrustTier::User => "user",
+        TrustTier::Untrusted => "untrusted",
+    }
+}
+
+/// Human-readable flight-recorder event name.
+pub fn flight_event_name(kind: u16) -> &'static str {
+    match kind {
+        flight_event::RING_ENTER => "RING_ENTER",
+        flight_event::SQE_EXEC => "SQE_EXEC",
+        flight_event::FAULT_INLINE => "FAULT_INLINE",
+        flight_event::FAULT_PAGER => "FAULT_PAGER",
+        flight_event::DEADLOCK => "DEADLOCK",
+        flight_event::RING_TAP => "RING_TAP",
+        flight_event::IOMMU_OP => "IOMMU_OP",
+        flight_event::CAP_REVOKE => "CAP_REVOKE",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Human-readable Cairn ABI errno label.
+pub fn errno_name(code: i64) -> &'static str {
+    match code {
+        errno::OK => "OK",
+        errno::ERR_INVAL => "ERR_INVAL",
+        errno::ERR_PERM => "ERR_PERM",
+        errno::ERR_BADCAP => "ERR_BADCAP",
+        errno::ERR_REVOKED => "ERR_REVOKED",
+        errno::ERR_NOMEM => "ERR_NOMEM",
+        errno::ERR_QUOTA => "ERR_QUOTA",
+        errno::ERR_AGAIN => "ERR_AGAIN",
+        errno::ERR_BUSY => "ERR_BUSY",
+        errno::ERR_DEADLOCK => "ERR_DEADLOCK",
+        errno::ERR_GRANT_EXPIRED => "ERR_GRANT_EXPIRED",
+        errno::ERR_DUP_SLOT => "ERR_DUP_SLOT",
+        errno::ERR_TIMEOUT => "ERR_TIMEOUT",
+        errno::ERR_OVERFLOW => "ERR_OVERFLOW",
+        errno::ERR_NOSYS => "ERR_NOSYS",
+        _ => "ERR_UNKNOWN",
+    }
+}
+
+/// Format a 12-bit capability rights mask using `R W X M G V S T D I P Q` letters.
+pub fn format_cap_rights(rights: u32) -> String {
+    const BITS: [(u32, char); 12] = [
+        (cap_rights::READ, 'R'),
+        (cap_rights::WRITE, 'W'),
+        (cap_rights::EXEC, 'X'),
+        (cap_rights::MAP, 'M'),
+        (cap_rights::GRANT, 'G'),
+        (cap_rights::REVOKE, 'V'),
+        (cap_rights::SIGNAL, 'S'),
+        (cap_rights::WAIT, 'T'),
+        (cap_rights::DMA, 'D'),
+        (cap_rights::INSPECT, 'I'),
+        (cap_rights::TAP, 'P'),
+        (cap_rights::SQPOLL, 'Q'),
+    ];
+
+    let mut out = String::with_capacity(12);
+    for (mask, ch) in BITS {
+        if (rights & mask) != 0 {
+            out.push(ch);
+        } else {
+            out.push('-');
+        }
+    }
+    out
+}

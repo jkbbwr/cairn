@@ -2,10 +2,12 @@
 //!
 //! Responsibilities:
 //! - Boot the single userspace Root Supervisor (`init.elf`) at `TrustTier::System`
-//! - Execute capability-gated System SQ opcodes (`OP_NOP`, `OP_QUOTA_SPLIT`, `OP_CAP_MINT`,
-//!   `OP_CAP_REVOKE`, `OP_CAP_CLOSE`, `OP_CAP_SEND`, `OP_CAP_RECV`, `OP_DOORBELL_RING`,
-//!   `OP_DOMAIN_SPAWN_ELF`, `OP_INSPECT`, `OP_SQPOLL_ENABLE`, `OP_CONSOLE_WRITE`,
-//!   `OP_BOOT_MODULE_INFO`, `OP_SYS_INFO`, `OP_SYSTEM_SHUTDOWN`)
+//! - Execute capability-gated System SQ opcodes (`OP_NOP`, `OP_MEM_ALLOC`, `OP_MEM_MAP`,
+//!   `OP_MEM_UNMAP`, `OP_QUOTA_SPLIT`, `OP_CAP_MINT`, `OP_CAP_REVOKE`, `OP_CAP_CLOSE`,
+//!   `OP_CAP_SEND`, `OP_CAP_RECV`, `OP_DOORBELL_RING`, `OP_TIMER_ARM`, `OP_DOMAIN_CREATE`,
+//!   `OP_VCORE_START`, `OP_INSPECT`, `OP_CAP_INSPECT`, `OP_SQPOLL_ENABLE`, `OP_CONSOLE_WRITE`,
+//!   `OP_CONSOLE_READ`, `OP_BOOT_MODULE_INFO`, `OP_BOOT_MODULE_MAP`, `OP_SYS_INFO`,
+//!   `OP_SYSTEM_SHUTDOWN`, pager/tap/PCI/IOMMU ops)
 //! - Preemptive + event-driven VCore scheduling over isolated `VSpace`s
 //! - Zero hardcoded tests or benchmark fixtures inside the kernel
 
@@ -66,7 +68,7 @@ const WATCH_IDX_PEER: u32 = 0;
 /// Console inline-write SQE flag.
 const CONSOLE_WRITE_FLAG_INLINE: u16 = 1;
 
-/// `OP_DOMAIN_SPAWN_ELF` role flags.
+/// `OP_DOMAIN_CREATE` role flags.
 const SPAWN_ROLE_STANDALONE: u64 = 0;
 const SPAWN_ROLE_IPC_PRODUCER: u64 = 1;
 #[allow(dead_code)]
@@ -80,8 +82,12 @@ const DOMAIN_STATE_EXITED: i64 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VCoreState {
+    Created,
     Runnable,
-    Parked { min_complete: u64 },
+    Parked {
+        min_complete: u64,
+        deadline_ns: u64,
+    },
     FrozenFault {
         far: u64,
         pc: u64,
@@ -90,6 +96,12 @@ enum VCoreState {
     },
     Faulted,
     Dead,
+}
+
+struct MemoryObject {
+    id: u64,
+    pages: Vec<PhysAddr>,
+    owner_quota: QuotaId,
 }
 
 struct DoorbellTarget {
@@ -142,6 +154,7 @@ struct Domain {
     anon_ranges: Vec<(u64, u64)>,
     pager_domain_id: Option<u32>,
     pager_cookie: u64,
+    timer_deadline_ns: Option<(u64, u64)>,
 }
 
 impl Domain {
@@ -195,7 +208,7 @@ impl Domain {
     fn inspect_state(&self) -> i64 {
         match self.state {
             VCoreState::Runnable => DOMAIN_STATE_RUNNING,
-            VCoreState::Parked { .. } => DOMAIN_STATE_PARKED,
+            VCoreState::Created | VCoreState::Parked { .. } => DOMAIN_STATE_PARKED,
             VCoreState::Faulted | VCoreState::FrozenFault { .. } => DOMAIN_STATE_FAULTED,
             VCoreState::Dead => DOMAIN_STATE_EXITED,
         }
@@ -211,6 +224,8 @@ struct KernelRuntime {
     dma_drain: DmaDrainManager,
     /// Active IOMMU page mappings: `(iommu_dom_id, iova, phys, owner_domain_id)`.
     iommu_mappings: Vec<(u32, u64, u64, u32)>,
+    memory_objects: Vec<MemoryObject>,
+    next_mem_id: u64,
     doorbells: Vec<DoorbellTarget>,
     ipc_groups: Vec<IpcGroup>,
     domains: Vec<Domain>,
@@ -247,6 +262,8 @@ impl KernelRuntime {
                 dag: DagWatchdog::new(),
                 dma_drain: DmaDrainManager::new(),
                 iommu_mappings: Vec::new(),
+                memory_objects: Vec::new(),
+                next_mem_id: 1,
                 doorbells: Vec::new(),
                 ipc_groups: Vec::new(),
                 domains: Vec::new(),
@@ -343,6 +360,29 @@ impl KernelRuntime {
         }
     }
 
+    fn poll_timers_and_deadlines(&mut self) {
+        let now = crate::arch::monotonic_ns();
+        for idx in 0..self.domains.len() {
+            if self.domains[idx].state == VCoreState::Dead {
+                continue;
+            }
+            if let Some((dl, ud)) = self.domains[idx].timer_deadline_ns {
+                if now >= dl {
+                    self.domains[idx].timer_deadline_ns = None;
+                    let ts = self.domain_timestamp_ns(idx);
+                    let cqe = Cqe::watch(ud, errno::OK, 0, 0, ts);
+                    self.push_system_cqe(idx, cqe);
+                }
+            }
+            if let VCoreState::Parked { deadline_ns, .. } = self.domains[idx].state {
+                if deadline_ns > 0 && now >= deadline_ns {
+                    self.domains[idx].state = VCoreState::Runnable;
+                    self.domains[idx].ctx.set_return(errno::ERR_TIMEOUT);
+                }
+            }
+        }
+    }
+
     fn module_tag(path: &str) -> u32 {
         if path.ends_with("init.elf") {
             1
@@ -354,6 +394,8 @@ impl KernelRuntime {
             4
         } else if path.ends_with("virtio-blk.elf") {
             5
+        } else if path.ends_with("initrd.tar") {
+            6
         } else {
             0
         }
@@ -469,11 +511,10 @@ impl KernelRuntime {
         Ok(idx)
     }
 
-    fn spawn_domain_internal(
+    fn create_empty_domain(
         &mut self,
         trust_tier: TrustTier,
         quota_id: QuotaId,
-        elf_bytes: &[u8],
         ipc_group_id: Option<u32>,
         role: u64,
     ) -> Result<usize, i64> {
@@ -483,7 +524,6 @@ impl KernelRuntime {
         self.next_asid = self.next_asid.wrapping_add(1).max(1);
 
         let mut vspace = VSpace::new(asid).ok_or(errno::ERR_NOMEM)?;
-        let entry_va = elf::load_elf64(&mut vspace, elf_bytes)?;
 
         // Map 64 KiB user stack.
         for p in 0..USER_STACK_PAGES {
@@ -647,7 +687,7 @@ impl KernelRuntime {
             )
         };
 
-        let ctx = UserContext::new(entry_va, USER_STACK_TOP_VA, USER_BOOTSTRAP_VA as u64);
+        let ctx = UserContext::new(0, USER_STACK_TOP_VA, USER_BOOTSTRAP_VA as u64);
         let idx = self.domains.len();
         self.domains.push(Domain {
             id,
@@ -664,12 +704,13 @@ impl KernelRuntime {
             slab_pa,
             slab_meta,
             sys_consumer,
-            state: VCoreState::Runnable,
+            state: VCoreState::Created,
             sqpoll_enabled: false,
             last_nop_user_data: 0,
             anon_ranges: Vec::new(),
             pager_domain_id: None,
             pager_cookie: 0,
+            timer_deadline_ns: None,
         });
         self.sync_domain_quota_telemetry(idx);
 
@@ -826,6 +867,7 @@ impl KernelRuntime {
                 Cqe::simple(sqe.user_data, errno::OK, 0)
             }
             opcode::OP_CONSOLE_WRITE => self.op_console_write(domain_idx, sqe),
+            opcode::OP_CONSOLE_READ => self.op_console_read(domain_idx, sqe),
             opcode::OP_SYSTEM_SHUTDOWN => {
                 if self.domains[domain_idx].trust_tier > TrustTier::System {
                     return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
@@ -835,6 +877,10 @@ impl KernelRuntime {
             }
             opcode::OP_SYS_INFO => self.op_sys_info(domain_idx, sqe),
             opcode::OP_BOOT_MODULE_INFO => self.op_boot_module_info(domain_idx, sqe),
+            opcode::OP_BOOT_MODULE_MAP => self.op_boot_module_map(domain_idx, sqe),
+            opcode::OP_MEM_ALLOC => self.op_mem_alloc(domain_idx, sqe),
+            opcode::OP_MEM_MAP => self.op_mem_map(domain_idx, sqe),
+            opcode::OP_MEM_UNMAP => self.op_mem_unmap(domain_idx, sqe),
             opcode::OP_QUOTA_SPLIT => self.op_quota_split(domain_idx, sqe),
             opcode::OP_CAP_MINT => self.op_cap_mint(domain_idx, sqe),
             opcode::OP_CAP_REVOKE => self.op_cap_revoke(domain_idx, sqe),
@@ -842,8 +888,11 @@ impl KernelRuntime {
             opcode::OP_CAP_SEND => self.op_cap_send(domain_idx, sqe),
             opcode::OP_CAP_RECV => self.op_cap_recv(domain_idx, sqe),
             opcode::OP_DOORBELL_RING => self.op_doorbell_ring(domain_idx, sqe),
-            opcode::OP_DOMAIN_SPAWN_ELF => self.op_domain_spawn_elf(domain_idx, sqe),
+            opcode::OP_TIMER_ARM => self.op_timer_arm(domain_idx, sqe),
+            opcode::OP_DOMAIN_CREATE => self.op_domain_create(domain_idx, sqe),
+            opcode::OP_VCORE_START => self.op_vcore_start(domain_idx, sqe),
             opcode::OP_INSPECT => self.op_inspect(domain_idx, sqe),
+            opcode::OP_CAP_INSPECT => self.op_cap_inspect(domain_idx, sqe),
             opcode::OP_SQPOLL_ENABLE => self.op_sqpoll_enable(domain_idx, sqe),
             opcode::OP_TELEMETRY_MAP => self.op_telemetry_or_flight_map(domain_idx, sqe, false),
             opcode::OP_FLIGHT_RECORDER_MAP => {
@@ -903,6 +952,54 @@ impl KernelRuntime {
         Cqe::simple(sqe.user_data, sqe.len as i64, 0)
     }
 
+    fn op_console_read(&self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier > TrustTier::System {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        if sqe.flags == CONSOLE_WRITE_FLAG_INLINE {
+            let mut buf = [0u8; 8];
+            let mut count = 0usize;
+            while count < 8 {
+                match crate::arch::console_read_byte() {
+                    Some(b) => {
+                        buf[count] = b;
+                        count += 1;
+                    }
+                    None => break,
+                }
+            }
+            return Cqe {
+                user_data: sqe.user_data,
+                result: count as i64,
+                flags: 0,
+                aux32: 0,
+                aux64: u64::from_le_bytes(buf),
+            };
+        }
+
+        let dom = &self.domains[domain_idx];
+        let offset = match dom
+            .slab_meta
+            .validate_range(sqe.slab_gen, sqe.slot_idx, sqe.slab_offset, sqe.len)
+        {
+            Ok(off) => off,
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let ptr = unsafe { frame::phys_to_virt(dom.slab_pa).add(offset) };
+        let dst = unsafe { core::slice::from_raw_parts_mut(ptr, sqe.len as usize) };
+        let mut count = 0usize;
+        while count < dst.len() {
+            match crate::arch::console_read_byte() {
+                Some(b) => {
+                    dst[count] = b;
+                    count += 1;
+                }
+                None => break,
+            }
+        }
+        Cqe::simple(sqe.user_data, count as i64, 0)
+    }
+
     fn op_sys_info(&self, domain_idx: usize, sqe: Sqe) -> Cqe {
         let (total_frames, free_frames) = frame::stats();
         match sqe.args[0] {
@@ -927,6 +1024,21 @@ impl KernelRuntime {
                 aux32: self.domains[domain_idx].trust_tier as u32,
                 aux64: hw::iommu::active_kind() as u64,
             },
+            3 => {
+                let boot_mode = if boot::init_cmdline().contains("shell") {
+                    1
+                } else {
+                    0
+                };
+                let now = self.domain_timestamp_ns(domain_idx);
+                Cqe {
+                    user_data: sqe.user_data,
+                    result: boot_mode,
+                    flags: 0,
+                    aux32: hw::iommu::active_kind(),
+                    aux64: now,
+                }
+            }
             _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
         }
     }
@@ -946,6 +1058,85 @@ impl KernelRuntime {
             aux32: Self::module_tag(file.path()),
             aux64: 0,
         }
+    }
+
+    fn op_boot_module_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier > TrustTier::System {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let mod_idx = sqe.args[0] as usize;
+        let dst_va = sqe.args[1];
+        if dst_va == 0 || (dst_va & 0xFFF) != 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        let Some(&file) = self.modules.get(mod_idx) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+        let size = file.size as usize;
+        if size == 0 {
+            return Cqe::simple(sqe.user_data, 0, 0);
+        }
+        let pages = size.saturating_add(PAGE_SIZE - 1) / PAGE_SIZE;
+        let Some(total_map_bytes) = (pages as u64).checked_mul(PAGE_SIZE as u64) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+        if dst_va.checked_add(total_map_bytes).is_none() {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let ro_flags = MapFlags::USER | MapFlags::READ;
+        if (file.address as usize & 0xFFF) == 0 {
+            let base_pa = (file.address as u64).wrapping_sub(frame::hhdm_offset());
+            for p in 0..pages {
+                let va = dst_va + (p * PAGE_SIZE) as u64;
+                let pa = PhysAddr(base_pa + (p * PAGE_SIZE) as u64);
+                if let Err(e) = self.domains[domain_idx].vspace.map_page(va, pa, ro_flags) {
+                    for r in 0..p {
+                        let _ = self.domains[domain_idx]
+                            .vspace
+                            .unmap_page(dst_va + (r * PAGE_SIZE) as u64);
+                    }
+                    return Cqe::simple(sqe.user_data, e, 0);
+                }
+            }
+        } else {
+            let data = file.data();
+            let mut allocated = Vec::with_capacity(pages);
+            for p in 0..pages {
+                let Some(pa) = frame::alloc_frame() else {
+                    for (r, prev_pa) in allocated.into_iter().enumerate() {
+                        let _ = self.domains[domain_idx]
+                            .vspace
+                            .unmap_page(dst_va + (r * PAGE_SIZE) as u64);
+                        frame::free_frame(prev_pa);
+                    }
+                    return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+                };
+                let src_off = p * PAGE_SIZE;
+                let copy_len = (size - src_off).min(PAGE_SIZE);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data.as_ptr().add(src_off),
+                        frame::phys_to_virt(pa),
+                        copy_len,
+                    );
+                }
+                let va = dst_va + (p * PAGE_SIZE) as u64;
+                if let Err(e) = self.domains[domain_idx].vspace.map_page(va, pa, ro_flags) {
+                    frame::free_frame(pa);
+                    for (r, prev_pa) in allocated.into_iter().enumerate() {
+                        let _ = self.domains[domain_idx]
+                            .vspace
+                            .unmap_page(dst_va + (r * PAGE_SIZE) as u64);
+                        frame::free_frame(prev_pa);
+                    }
+                    return Cqe::simple(sqe.user_data, e, 0);
+                }
+                allocated.push(pa);
+            }
+        }
+
+        Cqe::simple(sqe.user_data, file.size as i64, 0)
     }
 
     fn op_quota_split(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
@@ -1057,6 +1248,7 @@ impl KernelRuntime {
         let mut revoked_domains: Vec<u32> = Vec::new();
         let mut revoked_quotas: Vec<QuotaId> = Vec::new();
         let mut revoked_iommu_domains: Vec<u32> = Vec::new();
+        let mut revoked_memories: Vec<u64> = Vec::new();
 
         // Bounded 64-node work-quantum teardown loop (preemptible across slices).
         let domains = &mut self.domains;
@@ -1081,6 +1273,9 @@ impl KernelRuntime {
                                 CapKind::IommuDomain => {
                                     revoked_iommu_domains.push(target.object_id as u32);
                                 }
+                                CapKind::Memory => {
+                                    revoked_memories.push(target.object_id);
+                                }
                                 _ => {}
                             }
                         }
@@ -1092,12 +1287,13 @@ impl KernelRuntime {
             }
         };
 
-        // Tear down any revoked owned child domains and freeze revoked owned quotas.
+        // Tear down any revoked owned child domains, memory objects, and freeze revoked owned quotas.
         if root_owns_object {
             match kind {
                 CapKind::Domain => revoked_domains.push(obj_id as u32),
                 CapKind::MemoryQuota => revoked_quotas.push(QuotaId(obj_id as u32)),
                 CapKind::IommuDomain => revoked_iommu_domains.push(obj_id as u32),
+                CapKind::Memory => revoked_memories.push(obj_id),
                 _ => {}
             }
         }
@@ -1116,6 +1312,16 @@ impl KernelRuntime {
         }
         if tore_down_domain {
             crate::arch::tlb_shootdown_all();
+        }
+        for mem_id in revoked_memories {
+            if let Some(pos) = self.memory_objects.iter().position(|m| m.id == mem_id) {
+                let mem = self.memory_objects.swap_remove(pos);
+                let refund_bytes = (mem.pages.len() * PAGE_SIZE) as u64;
+                for pa in mem.pages {
+                    frame::free_frame(pa);
+                }
+                self.quotas.refund(mem.owner_quota, refund_bytes);
+            }
         }
         for qid in revoked_quotas {
             let _ = self.quotas.revoke(qid, force_cascade);
@@ -1329,29 +1535,35 @@ impl KernelRuntime {
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 
-    fn op_domain_spawn_elf(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+    fn op_timer_arm(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let deadline = if sqe.flags == 1 {
+            crate::arch::monotonic_ns().saturating_add(sqe.args[0])
+        } else {
+            sqe.args[0]
+        };
+        self.domains[domain_idx].timer_deadline_ns = Some((deadline, sqe.user_data));
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    fn op_domain_create(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
         if self.domains[domain_idx].trust_tier > TrustTier::System {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
         let ipc_group = sqe.cap_or_grant;
-        let mod_idx = sqe.args[0] as usize;
-        let quota_cap = CapId(sqe.args[1] as u32);
-        let child_tier = match sqe.args[2] as u8 {
+        let quota_cap = CapId(sqe.args[0] as u32);
+        let child_tier = match sqe.args[1] as u8 {
             0 => TrustTier::Kernel,
             1 => TrustTier::System,
             2 => TrustTier::User,
             3 => TrustTier::Untrusted,
             _ => return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
         };
-        let role = sqe.args[3];
+        let role = sqe.args[2];
 
         // Enforce one-way trust-tier narrowing (§8).
         if !self.domains[domain_idx].trust_tier.can_spawn(child_tier) {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
-        let Some(file) = self.modules.get(mod_idx).copied() else {
-            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
-        };
         let child_qid = match self.domains[domain_idx]
             .cspace
             .lookup(quota_cap, cap_rights::GRANT)
@@ -1367,13 +1579,7 @@ impl KernelRuntime {
             Some(ipc_group)
         };
 
-        let child_idx = match self.spawn_domain_internal(
-            child_tier,
-            child_qid,
-            file.data(),
-            group_opt,
-            role,
-        ) {
+        let child_idx = match self.create_empty_domain(child_tier, child_qid, group_opt, role) {
             Ok(i) => i,
             Err(e) => return Cqe::simple(sqe.user_data, e, 0),
         };
@@ -1386,11 +1592,291 @@ impl KernelRuntime {
             cap_rights::READ | cap_rights::INSPECT | cap_rights::REVOKE | cap_rights::GRANT,
             None,
         ) {
-            Ok((cap_id, _)) => Cqe::simple(sqe.user_data, cap_id.raw() as i64, 0),
+            Ok((cap_id, _)) => Cqe {
+                user_data: sqe.user_data,
+                result: cap_id.raw() as i64,
+                flags: 0,
+                aux32: child_id,
+                aux64: 0,
+            },
             Err(e) => {
                 self.domains[child_idx].state = VCoreState::Dead;
                 Cqe::simple(sqe.user_data, e, 0)
             }
+        }
+    }
+
+    fn op_mem_alloc(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let quota_cap = CapId(sqe.cap_or_grant);
+        let num_pages = sqe.args[0] as usize;
+        if !(1..=512).contains(&num_pages) {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        let qid = match self.domains[domain_idx]
+            .cspace
+            .lookup(quota_cap, cap_rights::GRANT)
+        {
+            Ok(e) if e.kind == CapKind::MemoryQuota => QuotaId(e.object_id as u32),
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+
+        let total_bytes = (num_pages * PAGE_SIZE) as u64;
+        if let Err(e) = self.quotas.charge(qid, total_bytes) {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+
+        let mut pages = Vec::with_capacity(num_pages);
+        for _ in 0..num_pages {
+            match frame::alloc_frame() {
+                Some(pa) => pages.push(pa),
+                None => {
+                    for pa in pages {
+                        frame::free_frame(pa);
+                    }
+                    self.quotas.refund(qid, total_bytes);
+                    return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+                }
+            }
+        }
+
+        let mem_id = self.next_mem_id;
+        self.next_mem_id += 1;
+        self.memory_objects.push(MemoryObject {
+            id: mem_id,
+            pages,
+            owner_quota: qid,
+        });
+
+        let rights = cap_rights::READ
+            | cap_rights::WRITE
+            | cap_rights::EXEC
+            | cap_rights::MAP
+            | cap_rights::GRANT
+            | cap_rights::REVOKE;
+        match self.alloc_cap(domain_idx, CapKind::Memory, mem_id, rights, None) {
+            Ok((mem_cap, _)) => Cqe {
+                user_data: sqe.user_data,
+                result: mem_cap.raw() as i64,
+                flags: 0,
+                aux32: num_pages as u32,
+                aux64: total_bytes,
+            },
+            Err(e) => {
+                if let Some(pos) = self.memory_objects.iter().position(|m| m.id == mem_id) {
+                    let mem = self.memory_objects.swap_remove(pos);
+                    for pa in mem.pages {
+                        frame::free_frame(pa);
+                    }
+                }
+                self.quotas.refund(qid, total_bytes);
+                Cqe::simple(sqe.user_data, e, 0)
+            }
+        }
+    }
+
+    fn op_mem_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let mem_cap = CapId(sqe.cap_or_grant);
+        let target_dom_cap = CapId(sqe.args[0] as u32);
+        let dst_va = sqe.args[1];
+        let map_rights = sqe.args[2] as u32;
+        let page_offset = (sqe.args[3] & 0xFFFF_FFFF) as usize;
+        let page_count_raw = (sqe.args[3] >> 32) as usize;
+
+        if dst_va == 0 || (dst_va & 0xFFF) != 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let (mem_id, mem_rights) = match self.domains[domain_idx]
+            .cspace
+            .lookup(mem_cap, cap_rights::MAP)
+        {
+            Ok(e) if e.kind == CapKind::Memory => (e.object_id, e.rights),
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+
+        if (map_rights & !mem_rights) != 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        // Strict W^X enforcement.
+        if (map_rights & cap_rights::WRITE) != 0 && (map_rights & cap_rights::EXEC) != 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        if (map_rights & (cap_rights::READ | cap_rights::WRITE | cap_rights::EXEC)) == 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let req_dom_rights = if target_dom_cap == CapId::SELF_DOMAIN {
+            cap_rights::READ
+        } else {
+            cap_rights::GRANT
+        };
+        let target_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(target_dom_cap, req_dom_rights)
+        {
+            Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(tidx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        let Some(mem_idx) = self.memory_objects.iter().position(|m| m.id == mem_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+
+        let total_pages = self.memory_objects[mem_idx].pages.len();
+        if page_offset >= total_pages {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        let count = if page_count_raw == 0 {
+            total_pages - page_offset
+        } else {
+            page_count_raw
+        };
+        if count == 0 || page_offset.checked_add(count).is_none_or(|end| end > total_pages) {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        let map_bytes = (count * PAGE_SIZE) as u64;
+        if dst_va.checked_add(map_bytes).is_none() {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let mut flags = MapFlags::USER;
+        if (map_rights & cap_rights::READ) != 0 {
+            flags |= MapFlags::READ;
+        }
+        if (map_rights & cap_rights::WRITE) != 0 {
+            flags |= MapFlags::WRITE;
+        }
+        if (map_rights & cap_rights::EXEC) != 0 {
+            flags |= MapFlags::EXEC;
+        }
+
+        let pages = &self.memory_objects[mem_idx].pages;
+        let vspace = &mut self.domains[tidx].vspace;
+        for i in 0..count {
+            let va = dst_va + (i * PAGE_SIZE) as u64;
+            let pa = pages[page_offset + i];
+            if let Err(e) = vspace.map_page(va, pa, flags) {
+                for r in 0..i {
+                    let _ = vspace.unmap_page(dst_va + (r * PAGE_SIZE) as u64);
+                }
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+        }
+
+        if tidx != domain_idx {
+            crate::arch::tlb_shootdown_all();
+        }
+        Cqe::simple(sqe.user_data, map_bytes as i64, 0)
+    }
+
+    fn op_mem_unmap(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let target_dom_cap = CapId(sqe.cap_or_grant);
+        let va = sqe.args[0];
+        let len = sqe.args[1];
+
+        if va == 0
+            || (va & 0xFFF) != 0
+            || (len & 0xFFF) != 0
+            || len == 0
+            || len > 2 * 1024 * 1024
+            || va.checked_add(len).is_none()
+        {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let req_dom_rights = if target_dom_cap == CapId::SELF_DOMAIN {
+            cap_rights::READ
+        } else {
+            cap_rights::GRANT
+        };
+        let target_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(target_dom_cap, req_dom_rights)
+        {
+            Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(tidx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+
+        let pages = (len as usize) / PAGE_SIZE;
+        let asid = self.domains[tidx].vspace.asid();
+        for p in 0..pages {
+            let _ = self.domains[tidx]
+                .vspace
+                .unmap_page(va + (p * PAGE_SIZE) as u64);
+        }
+        VSpace::flush_asid(asid);
+        crate::arch::tlb_shootdown_all();
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    fn op_vcore_start(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let target_dom_cap = CapId(sqe.cap_or_grant);
+        let entry_va = sqe.args[0];
+        let stack_top = sqe.args[1];
+
+        if entry_va == 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        let target_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(target_dom_cap, cap_rights::GRANT)
+        {
+            Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(tidx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        if self.domains[tidx].state != VCoreState::Created {
+            return Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0);
+        }
+
+        let sp = if stack_top != 0 {
+            stack_top
+        } else {
+            USER_STACK_TOP_VA
+        };
+        self.domains[tidx].ctx = UserContext::new(entry_va, sp, USER_BOOTSTRAP_VA as u64);
+        self.domains[tidx].state = VCoreState::Runnable;
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    fn op_cap_inspect(&self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let target_cap = CapId(sqe.cap_or_grant);
+        let slot_idx = sqe.args[0] as u32;
+        if slot_idx >= 4096 {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        let target_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(target_cap, cap_rights::INSPECT)
+        {
+            Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(tidx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        match self.domains[tidx].cspace.get_raw(CapId(slot_idx)) {
+            None => Cqe::simple(sqe.user_data, 0, 0),
+            Some(e) => Cqe {
+                user_data: sqe.user_data,
+                result: e.kind.tag() as i64,
+                flags: if e.revoking { cqe_flags::REVOKED } else { 0 },
+                aux32: e.rights,
+                aux64: ((e.cdt_node as u64) << 32) | (e.object_id & 0xFFFF_FFFF),
+            },
         }
     }
 
@@ -2290,20 +2776,25 @@ impl KernelRuntime {
 /// (until the supervisor requests `OP_SYSTEM_SHUTDOWN`).
 pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
     let (mut rt, root_quota) = KernelRuntime::new(64 * 1024 * 1024);
-    let _init_idx = rt
-        .spawn_domain_internal(
+    let init_idx = rt
+        .create_empty_domain(
             TrustTier::System,
             root_quota,
-            init_elf,
             None,
             SPAWN_ROLE_STANDALONE,
         )
-        .expect("failed to spawn root supervisor init.elf");
+        .expect("failed to create root supervisor domain");
+    let entry_va = elf::load_elf64(&mut rt.domains[init_idx].vspace, init_elf)
+        .expect("failed to load init.elf");
+    rt.domains[init_idx].ctx =
+        UserContext::new(entry_va, USER_STACK_TOP_VA, USER_BOOTSTRAP_VA as u64);
+    rt.domains[init_idx].state = VCoreState::Runnable;
 
-    let mut current = 0usize;
-    let mut last_tier = rt.domains[0].trust_tier;
+    let mut current = init_idx;
+    let mut last_tier = rt.domains[init_idx].trust_tier;
     loop {
         rt.poll_expired_dma_drains();
+        rt.poll_timers_and_deadlines();
 
         if rt.domains[current].state != VCoreState::Runnable {
             match rt.next_runnable(current) {
@@ -2365,9 +2856,16 @@ pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
                     let ready = rt.domains[current].unread_cqes() as u64;
                     let bm_pending = rt.domains[current].active_bitmap().any_pending(1);
                     if ready < min_complete && !bm_pending {
-                        rt.domains[current].state = VCoreState::Parked { min_complete };
-                        if let Some(next) = rt.next_runnable(current) {
-                            current = next;
+                        if deadline_ns > 0 && crate::arch::monotonic_ns() >= deadline_ns {
+                            rt.domains[current].ctx.set_return(errno::ERR_TIMEOUT);
+                        } else {
+                            rt.domains[current].state = VCoreState::Parked {
+                                min_complete,
+                                deadline_ns,
+                            };
+                            if let Some(next) = rt.next_runnable(current) {
+                                current = next;
+                            }
                         }
                     }
                 } else if (flags & enter_flags::YIELD) != 0 {
@@ -2377,6 +2875,7 @@ pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
                 }
             }
             UserExit::Irq => {
+                rt.poll_timers_and_deadlines();
                 if let Some(next) = rt.next_runnable(current) {
                     current = next;
                 }

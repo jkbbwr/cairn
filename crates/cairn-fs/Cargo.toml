@@ -1,0 +1,9 @@
+[package]
+name = "cairn-fs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cairn-abi.workspace = true
+cairn-rt.workspace = true

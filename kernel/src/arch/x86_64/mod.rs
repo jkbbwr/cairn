@@ -19,7 +19,7 @@ pub use apic::timer_freq_hz;
 pub use cpu::{current_cpu, disable_interrupts, enable_interrupts, shutdown, wait_for_interrupt};
 #[allow(unused_imports)]
 pub use cpu::shutdown_with_code;
-pub use serial::console_write_byte;
+pub use serial::{console_read_byte, console_write_byte};
 #[allow(unused_imports)]
 pub use smp::{monotonic_ns, online_cpu_count, send_ipi, start_secondary_cpus, tlb_shootdown_all};
 pub use vspace::map_kernel_mmio_region;

@@ -19,7 +19,7 @@ pub use cpu::{current_cpu, disable_interrupts, enable_interrupts, shutdown, wait
 pub use mm::map_kernel_mmio_region;
 pub use smp::{monotonic_ns, online_cpu_count, send_ipi, start_secondary_cpus, tlb_shootdown_all};
 pub use timer::timer_freq_hz;
-pub use uart::console_write_byte;
+pub use uart::{console_read_byte, console_write_byte};
 
 /// Microarchitectural speculation/serialization barrier executed on trust-tier transitions.
 #[inline]

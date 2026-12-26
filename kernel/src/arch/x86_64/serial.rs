@@ -10,6 +10,8 @@ const REG_LCR: u16 = COM1_PORT + 3;
 const REG_MCR: u16 = COM1_PORT + 4;
 const REG_LSR: u16 = COM1_PORT + 5;
 
+/// Line Status Register bit 0: Data Ready (DR).
+const LSR_DR: u8 = 1 << 0;
 /// Line Status Register bit 5: Transmitter Holding Register Empty (THRE).
 const LSR_THRE: u8 = 1 << 5;
 
@@ -34,5 +36,17 @@ pub fn console_write_byte(b: u8) {
             core::hint::spin_loop();
         }
         outb(REG_DATA, b);
+    }
+}
+
+/// Non-blocking single-byte read from COM1 (`0x3F8`).
+#[inline]
+pub fn console_read_byte() -> Option<u8> {
+    unsafe {
+        if (inb(REG_LSR) & LSR_DR) != 0 {
+            Some(inb(REG_DATA))
+        } else {
+            None
+        }
     }
 }

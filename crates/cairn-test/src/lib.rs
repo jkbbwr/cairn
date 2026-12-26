@@ -94,6 +94,9 @@ pub mod sys_info_query {
     pub const CPUS_AND_FRAMES: u64 = 0;
     /// Returns `free_frames` in `Cqe.result` and `sqpoll_serviced` in `Cqe.aux64`.
     pub const FREE_AND_SQPOLL: u64 = 1;
+    /// Returns `boot_mode` (`0` = CI test, `1` = interactive shell) in `Cqe.result`,
+    /// active `iommu_kind` in `Cqe.aux32`, and monotonic uptime ns in `Cqe.aux64`.
+    pub const BOOT_MODE_AND_CLOCK: u64 = 3;
 }
 
 /// Well-known boot module IDs returned in `Cqe.aux32` by `OP_BOOT_MODULE_INFO`.
@@ -104,6 +107,7 @@ pub mod boot_module_id {
     pub const PONG: u32 = 3;
     pub const FAULT_PROBE: u32 = 4;
     pub const VIRTIO_BLK: u32 = 5;
+    pub const INITRD: u32 = 6;
 }
 
 /// `OP_DOMAIN_SPAWN_ELF` role flags (`Sqe.args[3]`).
@@ -272,6 +276,75 @@ pub const fn sqe_boot_module_info(module_index: u32, user_data: u64) -> Sqe {
         slab_offset: 0,
         len: 0,
         args: [module_index as u64, 0, 0, 0],
+    }
+}
+
+/// Builds an `OP_BOOT_MODULE_MAP` SQE mapping boot module `mod_idx` read-only at `dst_va`.
+#[inline]
+pub const fn sqe_boot_module_map(mod_idx: u32, dst_va: u64, user_data: u64) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_BOOT_MODULE_MAP,
+        flags: 0,
+        cap_or_grant: 0,
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [mod_idx as u64, dst_va, 0, 0],
+    }
+}
+
+/// Builds an inline non-blocking `OP_CONSOLE_READ` SQE (`flags = 1`, up to 8 bytes in `Cqe.aux64`).
+#[inline]
+pub const fn sqe_console_read_inline(user_data: u64) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_CONSOLE_READ,
+        flags: CONSOLE_WRITE_FLAG_INLINE,
+        cap_or_grant: 0,
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [0; 4],
+    }
+}
+
+/// Builds an `OP_CAP_INSPECT` SQE inspecting CSpace slot `slot_idx` inside `domain_cap`.
+#[inline]
+pub const fn sqe_cap_inspect(domain_cap: CapId, slot_idx: u32, user_data: u64) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_CAP_INSPECT,
+        flags: 0,
+        cap_or_grant: domain_cap.raw(),
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [slot_idx as u64, 0, 0, 0],
+    }
+}
+
+/// Builds an `OP_TIMER_ARM` SQE arming a relative (`relative = true`, `flags = 1`) or
+/// absolute (`relative = false`, `flags = 0`) kernel timer deadline in nanoseconds.
+#[inline]
+pub const fn sqe_timer_arm(delay_ns: u64, relative: bool, user_data: u64) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_TIMER_ARM,
+        flags: if relative { 1 } else { 0 },
+        cap_or_grant: 0,
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [delay_ns, 0, 0, 0],
     }
 }
 
@@ -860,6 +933,12 @@ impl<'a> TestCtx<'a> {
         self.sys
     }
 
+    /// Simultaneous mutable access to the domain's `SystemRing` and monotonic `user_data` counter.
+    #[inline]
+    pub fn sys_and_next_ud(&mut self) -> (&mut SystemRing, &mut u64) {
+        (self.sys, self.next_ud)
+    }
+
     /// Copy of the domain's `SlabView`.
     #[inline]
     pub const fn slab(&self) -> SlabView {
@@ -987,6 +1066,16 @@ impl<'a> TestCtx<'a> {
         })
     }
 
+    /// Queries `OP_SYS_INFO(3)` (`boot_mode`, `iommu_kind`, `monotonic_ns`).
+    pub fn sys_info_boot_mode(&mut self) -> Result<(i64, u32, u64), i64> {
+        let ud = self.next_ud();
+        let cqe = self.submit_sync(sqe_sys_info(sys_info_query::BOOT_MODE_AND_CLOCK, ud))?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        Ok((cqe.result, cqe.aux32, cqe.aux64))
+    }
+
     /// Queries `OP_BOOT_MODULE_INFO(module_index)`.
     pub fn boot_module_info(&mut self, module_index: u32) -> Result<BootModuleInfo, i64> {
         let ud = self.next_ud();
@@ -998,6 +1087,37 @@ impl<'a> TestCtx<'a> {
             size_bytes: cqe.result as u64,
             module_id: cqe.aux32,
         })
+    }
+
+    /// Invokes `OP_BOOT_MODULE_MAP(mod_idx, dst_va)`, returning the mapped byte length.
+    pub fn boot_module_map(&mut self, mod_idx: u32, dst_va: u64) -> Result<usize, i64> {
+        let ud = self.next_ud();
+        let cqe = self.submit_sync(sqe_boot_module_map(mod_idx, dst_va, ud))?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        Ok(cqe.result as usize)
+    }
+
+    /// Invokes non-blocking inline `OP_CONSOLE_READ`, returning `(byte_count, bytes)`.
+    pub fn console_read_inline(&mut self) -> Result<(usize, [u8; 8]), i64> {
+        let ud = self.next_ud();
+        let cqe = self.submit_sync(sqe_console_read_inline(ud))?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        let count = (cqe.result as usize).min(8);
+        Ok((count, cqe.aux64.to_le_bytes()))
+    }
+
+    /// Invokes `OP_CAP_INSPECT(domain_cap, slot_idx)` and returns the raw `Cqe`.
+    pub fn cap_inspect(&mut self, domain_cap: CapId, slot_idx: u32) -> Result<Cqe, i64> {
+        let ud = self.next_ud();
+        let cqe = self.submit_sync(sqe_cap_inspect(domain_cap, slot_idx, ud))?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        Ok(cqe)
     }
 
     /// Invokes `OP_QUOTA_SPLIT`, returning the destination `CapId` on success.
@@ -1218,6 +1338,17 @@ impl TestSuite {
     /// Creates a new `TestSuite` using `CONSOLE_SLAB_SLOT_IDX` (slot 0) for console writes.
     #[inline]
     pub const fn new(boot: UserBootstrap, sys: SystemRing, slab: SlabView) -> Self {
+        Self::with_next_ud(boot, sys, slab, 0x1000)
+    }
+
+    /// Creates a new `TestSuite` with an explicit initial `user_data` sequence counter.
+    #[inline]
+    pub const fn with_next_ud(
+        boot: UserBootstrap,
+        sys: SystemRing,
+        slab: SlabView,
+        next_ud: u64,
+    ) -> Self {
         Self {
             sys,
             slab,
@@ -1228,7 +1359,7 @@ impl TestSuite {
                 failed: 0,
                 skipped: 0,
             },
-            next_ud: 0x1000,
+            next_ud,
             pending_fault: None,
         }
     }
@@ -1295,6 +1426,18 @@ impl TestSuite {
         self.counts.skipped += 1;
         let mut console = self.console();
         let _ = format_test_skip(&mut console, name, reason);
+    }
+
+    /// Prints `[TEST-SUMMARY] passed=<P> failed=<F> skipped=<S>` without shutting down QEMU,
+    /// returning `(counts, sys, next_ud)` so interactive callers (like `cairn-sh`) can resume.
+    pub fn finish_without_shutdown(mut self) -> (TestCounts, SystemRing, u64) {
+        let counts = self.counts;
+        {
+            let mut console = self.console();
+            let _ = format_test_summary(&mut console, counts);
+            console.flush();
+        }
+        (counts, self.sys, self.next_ud)
     }
 
     /// Prints `[TEST-SUMMARY] passed=<P> failed=<F> skipped=<S>` and invokes
@@ -1551,6 +1694,37 @@ mod tests {
         assert_eq!(pci.args[0], 2);
         assert_eq!(pci.args[1], pci_query::BAR_INFO);
         assert_eq!(pci.args[2], 4);
+
+        assert_eq!(boot_module_id::INITRD, 6);
+        assert_eq!(sys_info_query::BOOT_MODE_AND_CLOCK, 3);
+
+        let bmm = sqe_boot_module_map(1, 0x0C00_0000, 0x2A);
+        assert_eq!(bmm.opcode, opcode::OP_BOOT_MODULE_MAP);
+        assert_eq!(bmm.args[0], 1);
+        assert_eq!(bmm.args[1], 0x0C00_0000);
+        assert_eq!(bmm.user_data, 0x2A);
+
+        let cri = sqe_console_read_inline(0x2B);
+        assert_eq!(cri.opcode, opcode::OP_CONSOLE_READ);
+        assert_eq!(cri.flags, CONSOLE_WRITE_FLAG_INLINE);
+        assert_eq!(cri.user_data, 0x2B);
+
+        let ci = sqe_cap_inspect(CapId::SELF_DOMAIN, 3, 0x2C);
+        assert_eq!(ci.opcode, opcode::OP_CAP_INSPECT);
+        assert_eq!(ci.cap_or_grant, CapId::SELF_DOMAIN.raw());
+        assert_eq!(ci.args[0], 3);
+        assert_eq!(ci.user_data, 0x2C);
+
+        let tr = sqe_timer_arm(5_000_000, true, 0x2D);
+        assert_eq!(tr.opcode, opcode::OP_TIMER_ARM);
+        assert_eq!(tr.flags, 1);
+        assert_eq!(tr.args[0], 5_000_000);
+        assert_eq!(tr.user_data, 0x2D);
+
+        let ta_abs = sqe_timer_arm(1_000_000_000, false, 0x2E);
+        assert_eq!(ta_abs.opcode, opcode::OP_TIMER_ARM);
+        assert_eq!(ta_abs.flags, 0);
+        assert_eq!(ta_abs.args[0], 1_000_000_000);
     }
 
     #[test]

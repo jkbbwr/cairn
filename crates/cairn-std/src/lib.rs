@@ -14,27 +14,42 @@
 //!   automatic slot reclamation and anti-duplicate-slot validation.
 //! - [`executor`]: Single-VCore, stack-pinned, ring-driven `async/await` [`Executor`],
 //!   [`yield_once`], [`join2`], and [`SystemOpFuture`].
+//! - [`alloc_heap`]: Opt-in demand-zero [`DemandZeroHeap`] (`GlobalAlloc`) backed by
+//!   `OP_ANON_RANGE_ADD` with segregated power-of-two free-lists.
+//! - [`tar`]: Zero-dependency POSIX USTAR [`TarArchive`] parser for `initrd.tar` bundles.
+//! - [`elf`]: Pure userspace ELF64 `PT_LOAD` validator and strict-W^X domain spawner
+//!   ([`parse_elf64`], [`spawn_elf_from_bytes`]).
 
 #[cfg(test)]
 extern crate std;
 
+pub mod alloc_heap;
 pub mod cap;
 pub mod channel;
+pub mod elf;
 pub mod executor;
 pub mod slab;
+pub mod tar;
 
 pub use cairn_abi;
 pub use cairn_rt;
 
 pub use cairn_abi::{
-    CapId, Cqe, RingFull, Sqe, cap_rights, cqe_flags, enter_flags, errno, opcode, sqe_flags,
+    CapId, Cqe, PAGE_SIZE, RingFull, Sqe, TrustTier, cap_rights, cqe_flags, enter_flags, errno,
+    opcode, sqe_flags,
 };
 pub use cairn_rt::{InflightSlotSet, SlabView, SystemRing, UserBootstrap, ring_enter};
 
+pub use alloc_heap::DemandZeroHeap;
 pub use cap::{
     BufferSlab, Cap, CapEndpoint, Domain, Doorbell, IommuDomain, MemoryQuota, PciDevice,
     RingEndpoint,
 };
 pub use channel::{ZeroCopyReceiver, ZeroCopySender};
+pub use elf::{
+    DEFAULT_LOADER_SCRATCH_VA, ElfSegment, ParsedElf, SpawnConfig, parse_elf64,
+    spawn_elf_from_bytes,
+};
 pub use executor::{Executor, Join2, SystemOpFuture, YieldOnce, join2, yield_once};
 pub use slab::{SlabLease, SlabPool};
+pub use tar::{TarArchive, TarEntry, TarIter};

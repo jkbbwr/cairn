@@ -59,18 +59,25 @@ run_arch() {
     fi
 
     local BIN_DIR="$ROOT_DIR/target/$TARGET/debug"
+    local INITRD_STAGE="$ROOT_DIR/build/initrd-stage-$ARCH"
+    local INITRD_TAR="$ROOT_DIR/build/initrd-$ARCH.tar"
     local ESP_DIR="$ROOT_DIR/build/esp-$ARCH"
     local LOG_FILE="$ROOT_DIR/build/test-$ARCH.log"
-    rm -rf "$ESP_DIR"
-    mkdir -p "$ESP_DIR/EFI/BOOT" "$ESP_DIR/boot/limine"
+
+    rm -rf "$INITRD_STAGE" "$INITRD_TAR" "$ESP_DIR"
+    mkdir -p "$INITRD_STAGE" "$ESP_DIR/EFI/BOOT" "$ESP_DIR/boot/limine"
+
+    cp "$ROOT_DIR/userspace/boot.tree" "$INITRD_STAGE/boot.tree"
+    cp "$BIN_DIR/ping" "$INITRD_STAGE/ping.elf"
+    cp "$BIN_DIR/pong" "$INITRD_STAGE/pong.elf"
+    cp "$BIN_DIR/fault-probe" "$INITRD_STAGE/fault-probe.elf"
+    cp "$BIN_DIR/virtio-blk" "$INITRD_STAGE/virtio-blk.elf"
+    COPYFILE_DISABLE=1 tar --format=ustar -cf "$INITRD_TAR" -C "$INITRD_STAGE" .
 
     cp "$EFI_SRC" "$ESP_DIR/EFI/BOOT/$EFI_DST"
     cp "$BIN_DIR/cairn-kernel" "$ESP_DIR/boot/cairn-kernel.elf"
     cp "$BIN_DIR/init" "$ESP_DIR/boot/init.elf"
-    cp "$BIN_DIR/ping" "$ESP_DIR/boot/ping.elf"
-    cp "$BIN_DIR/pong" "$ESP_DIR/boot/pong.elf"
-    cp "$BIN_DIR/fault-probe" "$ESP_DIR/boot/fault-probe.elf"
-    cp "$BIN_DIR/virtio-blk" "$ESP_DIR/boot/virtio-blk.elf"
+    cp "$INITRD_TAR" "$ESP_DIR/boot/initrd.tar"
 
     cat > "$ESP_DIR/boot/limine/limine.conf" <<'EOF'
 timeout: 0
@@ -80,10 +87,8 @@ serial: yes
     protocol: limine
     path: boot():/boot/cairn-kernel.elf
     module_path: boot():/boot/init.elf
-    module_path: boot():/boot/ping.elf
-    module_path: boot():/boot/pong.elf
-    module_path: boot():/boot/fault-probe.elf
-    module_path: boot():/boot/virtio-blk.elf
+    module_cmdline: test
+    module_path: boot():/boot/initrd.tar
 EOF
 
     local QEMU_CMD=()
@@ -150,8 +155,8 @@ EOF
         echo "[cairn-test] FAIL ($ARCH): one or more userspace tests failed" >&2
         return 1
     fi
-    if ! grep -q "\[TEST-SUMMARY\] passed=10 failed=0 skipped=0" "$LOG_FILE"; then
-        echo "[cairn-test] FAIL ($ARCH): expected passed=10 failed=0 skipped=0 (full M3 SMP+IOMMU parity)" >&2
+    if ! grep -q "\[TEST-SUMMARY\] passed=11 failed=0 skipped=0" "$LOG_FILE"; then
+        echo "[cairn-test] FAIL ($ARCH): expected passed=11 failed=0 skipped=0 (full M4 SMP+IOMMU+initrd+FAT parity)" >&2
         return 1
     fi
     echo "[cairn-test] PASS ($ARCH): $(grep '\[TEST-SUMMARY\]' "$LOG_FILE" | tail -n 1)"
@@ -164,7 +169,7 @@ if [[ "$MODE" == "all" ]]; then
     run_arch x86_64
     run_arch riscv64
     echo ""
-    echo "[cairn-test] ALL HOST TESTS + AARCH64 + X86_64 + RISCV64 (ALL -smp 2 + NATIVE IOMMU, 10/10 PASS, 0 SKIP) PASSED!"
+    echo "[cairn-test] ALL HOST TESTS + AARCH64 + X86_64 + RISCV64 (ALL -smp 2 + NATIVE IOMMU, 11/11 PASS, 0 SKIP) PASSED!"
 else
     run_arch "$MODE"
 fi

@@ -145,6 +145,13 @@ impl LimineFile {
         }
         unsafe { CStr::from_ptr(self.path).to_str().unwrap_or("") }
     }
+
+    pub fn cmdline(&self) -> &'static str {
+        if self.cmdline.is_null() {
+            return "";
+        }
+        unsafe { CStr::from_ptr(self.cmdline).to_str().unwrap_or("") }
+    }
 }
 
 #[repr(C)]
@@ -313,6 +320,18 @@ pub fn find_module(path_suffix: &str) -> Option<&'static [u8]> {
         }
     }
     None
+}
+
+pub fn init_cmdline() -> &'static str {
+    let Some(resp) = MODULES_REQUEST.response() else {
+        return "";
+    };
+    for file in resp.modules() {
+        if file.path().ends_with("init.elf") {
+            return file.cmdline();
+        }
+    }
+    ""
 }
 
 pub fn collect() -> BootInfo {

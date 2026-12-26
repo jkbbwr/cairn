@@ -119,12 +119,15 @@ pub mod opcode {
     pub const OP_TELEMETRY_MAP: u16 = 0x0066;
     pub const OP_FLIGHT_RECORDER_MAP: u16 = 0x0067;
     pub const OP_PARK_WAIT_TARGET: u16 = 0x0068;
+    pub const OP_CAP_INSPECT: u16 = 0x0069;
 
     // Root Supervisor bootstrap & early console (System/Kernel tier capability-gated)
     pub const OP_CONSOLE_WRITE: u16 = 0x0070;
     pub const OP_SYSTEM_SHUTDOWN: u16 = 0x0071;
     pub const OP_BOOT_MODULE_INFO: u16 = 0x0072;
     pub const OP_SYS_INFO: u16 = 0x0073;
+    pub const OP_CONSOLE_READ: u16 = 0x0074;
+    pub const OP_BOOT_MODULE_MAP: u16 = 0x0075;
 }
 
 /// SQE flags.

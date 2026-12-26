@@ -16,7 +16,7 @@ pub use cpu::{
     current_cpu, disable_interrupts, enable_interrupts, shutdown, timer_freq_hz,
     wait_for_interrupt,
 };
-pub use sbi::console_write_byte;
+pub use sbi::{console_read_byte, console_write_byte};
 #[allow(unused_imports)]
 pub use smp::{
     monotonic_ns, online_cpu_count, send_ipi, start_secondary_cpus, tlb_shootdown_all,
@@ -73,8 +73,9 @@ pub fn early_init(hhdm_offset: u64, kernel_phys_base: u64, kernel_virt_base: u64
     trap::install();
 }
 
-/// Arms the 10 ms OpenSBI supervisor timer tick and enables `sie.STIE`.
+/// Arms the 10 ms OpenSBI supervisor timer tick, enables `sie.STIE`, and maps UART RX MMIO.
 pub fn init_irq_and_timer() {
+    sbi::init_uart_rx();
     trap::init_timer(10);
 }
 

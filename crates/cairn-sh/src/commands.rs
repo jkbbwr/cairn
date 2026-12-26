@@ -1,0 +1,1676 @@
+//! Capability-native shell commands, live `top` viewer, and main REPL loop.
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt::Write;
+
+use cairn_abi::{CapId, PAGE_SIZE, TrustTier};
+
+use crate::boottree::{parse_boot_tree, render_supervision_tree};
+use crate::editor::{CompletionContext, EditEvent, LineEditor};
+use crate::highlight::{BOLD_CYAN, BOLD_GREEN, BOLD_RED, BOLD_WHITE, DIM_GRAY, RESET, YELLOW};
+use crate::{
+    ShellDomainEntry, ShellHost, cap_kind_name, domain_state_name, errno_name, flight_event_name,
+    format_cap_rights, iommu_kind_name, trust_tier_name,
+};
+
+/// Complete list of built-in Cairn shell commands (used for syntax highlighting and completion).
+pub const KNOWN_COMMANDS: &[&str] = &[
+    "help",
+    "clear",
+    "echo",
+    "uptime",
+    "sysinfo",
+    "ps",
+    "top",
+    "sv",
+    "caps",
+    "trace",
+    "tap",
+    "lspci",
+    "iommu",
+    "blk",
+    "ls",
+    "cat",
+    "hexdump",
+    "initrd",
+    "spawn",
+    "revoke",
+    "test",
+    "shutdown",
+    "exit",
+];
+
+/// Default memory quota for `spawn` when `--quota` is omitted (4 MiB).
+const DEFAULT_SPAWN_QUOTA_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum bytes read by `cat`.
+const MAX_CAT_BYTES: usize = 65_536;
+
+/// Default bytes dumped by `hexdump`.
+const DEFAULT_HEXDUMP_BYTES: usize = 512;
+
+/// Print the Cairn OS welcome banner and run the interactive capability-native REPL forever.
+pub fn run_shell<H: ShellHost>(host: &mut H) -> ! {
+    let info = host.sys_info();
+    let total_mib = (info.total_frames * PAGE_SIZE as u64) / (1024 * 1024);
+    let free_mib = (info.free_frames * PAGE_SIZE as u64) / (1024 * 1024);
+
+    let mut banner = String::new();
+    let _ = writeln!(banner);
+    let _ = writeln!(
+        banner,
+        "{BOLD_CYAN}  ╔══════════════════════════════════════════════════════════════╗{RESET}"
+    );
+    let _ = writeln!(
+        banner,
+        "{BOLD_CYAN}  ║{RESET}  {BOLD_WHITE}CAIRN OS{RESET}  {DIM_GRAY}— Capability-Native Interactive Shell (cairn-sh){RESET}  {BOLD_CYAN}║{RESET}"
+    );
+    let _ = writeln!(
+        banner,
+        "{BOLD_CYAN}  ╚══════════════════════════════════════════════════════════════╝{RESET}"
+    );
+    let _ = writeln!(
+        banner,
+        "  {DIM_GRAY}arch:{RESET} {BOLD_WHITE}{}{RESET}  {DIM_GRAY}cpus:{RESET} {}  {DIM_GRAY}ram:{RESET} {}/{} MiB free  {DIM_GRAY}iommu:{RESET} {BOLD_GREEN}{}{RESET}",
+        info.arch_name,
+        info.online_cpus,
+        free_mib,
+        total_mib,
+        iommu_kind_name(info.iommu_kind)
+    );
+    let _ = writeln!(
+        banner,
+        "  {DIM_GRAY}Quick start: type '{RESET}help{DIM_GRAY}', '{RESET}ps{DIM_GRAY}', '{RESET}top{DIM_GRAY}', '{RESET}caps{DIM_GRAY}', or '{RESET}ls /{DIM_GRAY}'. Tab completes; → accepts hints.{RESET}\n"
+    );
+    host.write_str(&banner);
+
+    let mut editor = LineEditor::new();
+    loop {
+        let domains = host.list_domains();
+        let mut aliases: Vec<String> = Vec::with_capacity(domains.len() * 2);
+        for d in &domains {
+            aliases.push(d.alias.clone());
+            aliases.push(format!("@{}", d.cap_id));
+        }
+        let initrd_bins: Vec<String> = host.list_initrd().into_iter().map(|(n, _)| n).collect();
+        let ctx = CompletionContext {
+            aliases,
+            initrd_bins,
+        };
+
+        match editor.read_line(host, &ctx) {
+            EditEvent::Submit(line) => {
+                exec_command(host, &line);
+            }
+            EditEvent::Cancel | EditEvent::Continue => {}
+            EditEvent::Eof => {
+                host.write_str("cairn: EOF received, shutting down...\n");
+                host.shutdown(0);
+            }
+        }
+    }
+}
+
+/// Parse and execute a single command line against `host`.
+pub fn exec_command<H: ShellHost>(host: &mut H, line: &str) {
+    let args = parse_args(line);
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return;
+    };
+    let rest = &args[1..];
+
+    match cmd {
+        "help" => cmd_help(host),
+        "clear" => host.write_str("\x1b[2J\x1b[H"),
+        "echo" => {
+            let mut out = rest.join(" ");
+            out.push('\n');
+            host.write_str(&out);
+        }
+        "uptime" => cmd_uptime(host),
+        "sysinfo" => cmd_sysinfo(host),
+        "ps" => cmd_ps(host),
+        "top" => cmd_top(host),
+        "sv" => cmd_sv(host, rest),
+        "caps" => cmd_caps(host, rest),
+        "trace" => cmd_trace(host, rest),
+        "tap" => cmd_tap(host, rest),
+        "lspci" => cmd_lspci(host),
+        "iommu" => cmd_iommu(host),
+        "blk" => cmd_blk(host, rest),
+        "ls" => cmd_ls(host, rest),
+        "cat" => cmd_cat(host, rest),
+        "hexdump" => cmd_hexdump(host, rest),
+        "initrd" => cmd_initrd(host),
+        "spawn" => cmd_spawn(host, rest),
+        "revoke" => cmd_revoke(host, rest),
+        "test" => cmd_test(host),
+        "shutdown" | "exit" => {
+            let code = rest
+                .first()
+                .and_then(|s| parse_u64_auto(s).ok())
+                .map(|v| v as u32)
+                .unwrap_or(0);
+            host.write_str("cairn: shutting down...\n");
+            host.shutdown(code);
+        }
+        unknown => {
+            let msg = format!(
+                "{BOLD_RED}cairn-sh:{RESET} unknown command '{unknown}' (type 'help' for available commands)\n"
+            );
+            host.write_str(&msg);
+        }
+    }
+}
+
+// --- Command Implementations ---
+
+fn cmd_help<H: ShellHost>(host: &mut H) {
+    let mut out = String::new();
+    let _ = writeln!(out, "{BOLD_WHITE}Cairn OS Capability-Native Shell Commands{RESET}\n");
+
+    let _ = writeln!(out, "  {BOLD_CYAN}System & Telemetry{RESET}");
+    let _ = writeln!(out, "    {BOLD_GREEN}sysinfo{RESET}                      Architecture, CPUs, RAM, SQPOLL & IOMMU");
+    let _ = writeln!(out, "    {BOLD_GREEN}uptime{RESET}                       Monotonic kernel uptime");
+    let _ = writeln!(out, "    {BOLD_GREEN}ps{RESET}                           Capability-scoped domain telemetry table");
+    let _ = writeln!(out, "    {BOLD_GREEN}top{RESET}                          Live-refreshing telemetry viewer (q to exit)");
+    let _ = writeln!(out, "    {BOLD_GREEN}test{RESET}                         Run on-demand integration self-tests\n");
+
+    let _ = writeln!(out, "  {BOLD_CYAN}Capabilities & Live Inspection{RESET}");
+    let _ = writeln!(out, "    {BOLD_GREEN}caps{RESET} [alias|@cap]            Inspect CSpace slots (default: init / @0)");
+    let _ = writeln!(out, "    {BOLD_GREEN}trace{RESET} [alias|@cap]           Dump lock-free flight-recorder ring");
+    let _ = writeln!(out, "    {BOLD_GREEN}tap{RESET} [group]                  Snapshot live OP_RING_TAP counters & RO slab\n");
+
+    let _ = writeln!(out, "  {BOLD_CYAN}Hardware & DMA Isolation{RESET}");
+    let _ = writeln!(out, "    {BOLD_GREEN}lspci{RESET}                        List PCIe ECAM devices & VirtIO caps");
+    let _ = writeln!(out, "    {BOLD_GREEN}iommu{RESET}                        Show active hardware IOMMU isolation status\n");
+
+    let _ = writeln!(out, "  {BOLD_CYAN}Block & FAT Filesystem{RESET}");
+    let _ = writeln!(out, "    {BOLD_GREEN}blk info{RESET}                     Block device capacity, IOMMU & FS summary");
+    let _ = writeln!(out, "    {BOLD_GREEN}blk read{RESET} <lba>               Hex+ASCII dump of a 512-byte disk sector");
+    let _ = writeln!(out, "    {BOLD_GREEN}ls{RESET} [path]                    List FAT directory entries (default: /)");
+    let _ = writeln!(out, "    {BOLD_GREEN}cat{RESET} <path>                   Print file contents from FAT disk");
+    let _ = writeln!(out, "    {BOLD_GREEN}hexdump{RESET} <path> [bytes]       Hex+ASCII dump of a file (default: 512B)\n");
+
+    let _ = writeln!(out, "  {BOLD_CYAN}Domains & Lifecycle{RESET}");
+    let _ = writeln!(out, "    {BOLD_GREEN}sv{RESET} [status|manifest]         Show supervision tree or raw boot.tree manifest");
+    let _ = writeln!(out, "    {BOLD_GREEN}initrd{RESET}                       List bundled ELF binaries in initrd.tar");
+    let _ = writeln!(out, "    {BOLD_GREEN}spawn{RESET} <elf> [--tier system|user|untrusted] [--quota 4M] [--as <alias>]");
+    let _ = writeln!(out, "    {BOLD_GREEN}revoke{RESET} <alias|@cap>          Revoke a local capability (CDT teardown)\n");
+
+    let _ = writeln!(out, "  {BOLD_CYAN}Shell & Keys{RESET}");
+    let _ = writeln!(out, "    {BOLD_GREEN}help{RESET}, {BOLD_GREEN}clear{RESET}, {BOLD_GREEN}echo{RESET}, {BOLD_GREEN}shutdown{RESET}, {BOLD_GREEN}exit{RESET}");
+    let _ = writeln!(
+        out,
+        "    {DIM_GRAY}Keys: Tab=complete  →/Ctrl+F=accept hint  ↑/↓=history  Ctrl+R=search  Ctrl+L=clear{RESET}"
+    );
+    host.write_str(&out);
+}
+
+fn cmd_uptime<H: ShellHost>(host: &mut H) {
+    let ns = host.monotonic_ns();
+    let msg = format!("uptime: {}\n", format_uptime(ns));
+    host.write_str(&msg);
+}
+
+fn cmd_sysinfo<H: ShellHost>(host: &mut H) {
+    let info = host.sys_info();
+    let ns = host.monotonic_ns();
+    let total_bytes = info.total_frames * PAGE_SIZE as u64;
+    let free_bytes = info.free_frames * PAGE_SIZE as u64;
+    let used_bytes = total_bytes.saturating_sub(free_bytes);
+
+    let mut out = String::new();
+    let _ = writeln!(out, "{BOLD_WHITE}Cairn OS System Information{RESET}");
+    let _ = writeln!(out, "  {BOLD_CYAN}Architecture:{RESET}  {}", info.arch_name);
+    let _ = writeln!(out, "  {BOLD_CYAN}Online CPUs:{RESET}   {}", info.online_cpus);
+    let _ = writeln!(
+        out,
+        "  {BOLD_CYAN}Physical RAM:{RESET}  {} used / {} total ({} free, {}/{} frames)",
+        format_human_size(used_bytes),
+        format_human_size(total_bytes),
+        format_human_size(free_bytes),
+        info.free_frames,
+        info.total_frames
+    );
+    let _ = writeln!(
+        out,
+        "  {BOLD_CYAN}SQPOLL CQs:{RESET}    {} serviced",
+        info.sqpoll_serviced
+    );
+    let _ = writeln!(
+        out,
+        "  {BOLD_CYAN}IOMMU Backend:{RESET} {BOLD_GREEN}{}{RESET} (kind={})",
+        iommu_kind_name(info.iommu_kind),
+        info.iommu_kind
+    );
+    let _ = writeln!(out, "  {BOLD_CYAN}Uptime:{RESET}        {}", format_uptime(ns));
+    host.write_str(&out);
+}
+
+fn cmd_ps<H: ShellHost>(host: &mut H) {
+    let domains = host.list_domains();
+    let mut out = String::new();
+    format_domain_table(&domains, &mut out);
+    host.write_str(&out);
+}
+
+fn cmd_sv<H: ShellHost>(host: &mut H, args: &[String]) {
+    match args.first().map(String::as_str) {
+        None | Some("status") => {
+            let live = host.list_domains();
+            let mut out = String::new();
+            match host.boot_tree_source() {
+                Some(src) => match parse_boot_tree(&src) {
+                    Ok(roots) => {
+                        render_supervision_tree(&roots, &live, &mut out);
+                        host.write_str(&out);
+                    }
+                    Err(e) => {
+                        host.write_str(&format!(
+                            "{BOLD_RED}sv:{RESET} failed to parse boot.tree: {e}\n"
+                        ));
+                    }
+                },
+                None => {
+                    render_supervision_tree(&[], &live, &mut out);
+                    host.write_str(&out);
+                }
+            }
+        }
+        Some("manifest") => match host.boot_tree_source() {
+            Some(src) => {
+                let mut out = String::new();
+                for (i, line) in src.lines().enumerate() {
+                    let _ = writeln!(out, "{DIM_GRAY}{:>3} │{RESET} {line}", i + 1);
+                }
+                host.write_str(&out);
+            }
+            None => {
+                host.write_str(&format!(
+                    "{DIM_GRAY}(no boot.tree manifest provided by host){RESET}\n"
+                ));
+            }
+        },
+        _ => {
+            host.write_str("usage: sv [status|manifest]\n");
+        }
+    }
+}
+
+fn cmd_top<H: ShellHost>(host: &mut H) {
+    loop {
+        let info = host.sys_info();
+        let ns = host.monotonic_ns();
+        let domains = host.list_domains();
+        let total_bytes = info.total_frames * PAGE_SIZE as u64;
+        let free_bytes = info.free_frames * PAGE_SIZE as u64;
+        let used_bytes = total_bytes.saturating_sub(free_bytes);
+
+        let mut frame = String::new();
+        frame.push_str("\x1b[2J\x1b[H");
+        let _ = writeln!(
+            frame,
+            "{BOLD_CYAN}cairn top{RESET} — {BOLD_WHITE}{}{RESET} | CPUs: {} | RAM: {}/{} | SQPOLL: {} | IOMMU: {BOLD_GREEN}{}{RESET} | up {}",
+            info.arch_name,
+            info.online_cpus,
+            format_human_size(used_bytes),
+            format_human_size(total_bytes),
+            info.sqpoll_serviced,
+            iommu_kind_name(info.iommu_kind),
+            format_uptime(ns)
+        );
+        let _ = writeln!(
+            frame,
+            "{DIM_GRAY}────────────────────────────────────────────────────────────────────────────────{RESET}"
+        );
+        format_domain_table(&domains, &mut frame);
+        let _ = writeln!(
+            frame,
+            "\n{DIM_GRAY}Refreshing every 500ms — press 'q' or Ctrl+C to exit{RESET}"
+        );
+        host.write_str(&frame);
+
+        if poll_top_exit(host) {
+            break;
+        }
+        host.wait_for_input_or_timeout(500);
+        if poll_top_exit(host) {
+            break;
+        }
+    }
+    host.write_str("\n");
+}
+
+fn poll_top_exit<H: ShellHost>(host: &mut H) -> bool {
+    let mut exit = false;
+    while let Some(b) = host.read_byte() {
+        if matches!(b, b'q' | b'Q' | 0x03 | 0x1b) {
+            exit = true;
+        }
+    }
+    exit
+}
+
+fn format_domain_table(domains: &[ShellDomainEntry], out: &mut String) {
+    let _ = writeln!(
+        out,
+        "{BOLD_WHITE}{:<12} {:<6} {:>4} {:<10} {:<8} {:>11} {:>8} {:>11} {:<15}{RESET}",
+        "ALIAS", "CAP", "DOM", "TIER", "STATE", "RING_ENTERS", "SQES", "FAULTS(I/P)", "QUOTA"
+    );
+    if domains.is_empty() {
+        let _ = writeln!(out, "  {DIM_GRAY}(no reachable domains in local CSpace){RESET}");
+        return;
+    }
+    for d in domains {
+        let cap_str = format!("@{}", d.cap_id);
+        let state_str = domain_state_name(d.state);
+        let state_color = match d.state {
+            0 => BOLD_GREEN,
+            1 => BOLD_CYAN,
+            2 => BOLD_RED,
+            _ => DIM_GRAY,
+        };
+        let faults_str = format!("{}/{}", d.faults_inline, d.faults_pager);
+        let quota_str = format!(
+            "{}/{}",
+            format_human_size(d.quota_used),
+            format_human_size(d.quota_limit)
+        );
+        let tap_badge = if d.tap_active {
+            format!(" {YELLOW}[TAP]{RESET}")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "{BOLD_CYAN}{:<12}{RESET} {:<6} {:>4} {:<10} {}{:<8}{RESET} {:>11} {:>8} {:>11} {:<15}{}",
+            d.alias,
+            cap_str,
+            d.domain_id,
+            trust_tier_name(d.trust_tier),
+            state_color,
+            state_str,
+            d.ring_enters,
+            d.sqes_processed,
+            faults_str,
+            quota_str,
+            tap_badge
+        );
+    }
+}
+
+fn cmd_caps<H: ShellHost>(host: &mut H, args: &[String]) {
+    let domains = host.list_domains();
+    let (label, cap_id) = match resolve_cap_target(args.first().map(String::as_str), &domains) {
+        Ok(v) => v,
+        Err(msg) => {
+            host.write_str(&format!("{BOLD_RED}caps:{RESET} {msg}\n"));
+            return;
+        }
+    };
+
+    match host.inspect_caps(cap_id) {
+        Ok(entries) => {
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "{BOLD_WHITE}CSpace for {BOLD_CYAN}{label}{RESET} (@{}) — {} slot(s):{RESET}",
+                cap_id.raw(),
+                entries.len()
+            );
+            let _ = writeln!(
+                out,
+                "{BOLD_WHITE}{:<6} {:<13} {:<13} {:>6} {:>7} {:<10}{RESET}",
+                "SLOT", "KIND", "RIGHTS", "CDT", "OBJ_ID", "STATUS"
+            );
+            for e in &entries {
+                let slot_str = format!("@{}", e.slot);
+                let rights_str = format_cap_rights(e.rights);
+                let (status_color, status_text) = if e.revoking {
+                    (YELLOW, "REVOKING")
+                } else {
+                    (BOLD_GREEN, "ACTIVE")
+                };
+                let _ = writeln!(
+                    out,
+                    "{BOLD_CYAN}{:<6}{RESET} {:<13} {:<13} {:>6} {:>7} {}{:<10}{RESET}",
+                    slot_str,
+                    cap_kind_name(e.kind_tag),
+                    rights_str,
+                    e.cdt_node,
+                    e.object_id,
+                    status_color,
+                    status_text
+                );
+            }
+            host.write_str(&out);
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}caps:{RESET} inspect {label} (@{}) failed: {} ({e})\n",
+                cap_id.raw(),
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_trace<H: ShellHost>(host: &mut H, args: &[String]) {
+    let domains = host.list_domains();
+    let (label, cap_id) = match resolve_cap_target(args.first().map(String::as_str), &domains) {
+        Ok(v) => v,
+        Err(msg) => {
+            host.write_str(&format!("{BOLD_RED}trace:{RESET} {msg}\n"));
+            return;
+        }
+    };
+
+    match host.read_flight_records(cap_id) {
+        Ok((records, write_seq)) => {
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "{BOLD_WHITE}Flight recorder for {BOLD_CYAN}{label}{RESET} (@{}) — total write_seq: {write_seq} (showing {}):{RESET}",
+                cap_id.raw(),
+                records.len()
+            );
+            let _ = writeln!(
+                out,
+                "{BOLD_WHITE}{:>12}  {:<13} {:>4} {:>10} {:>18} {:>18}{RESET}",
+                "TIME(ms)", "EVENT", "DOM", "AUX32", "ARG0", "ARG1"
+            );
+            if records.is_empty() {
+                let _ = writeln!(out, "  {DIM_GRAY}(no flight records yet){RESET}");
+            } else {
+                for rec in &records {
+                    let ms = rec.timestamp_ns / 1_000_000;
+                    let us = (rec.timestamp_ns % 1_000_000) / 1_000;
+                    let ts = format!("{ms}.{us:03}");
+                    let _ = writeln!(
+                        out,
+                        "{:>12}  {BOLD_CYAN}{:<13}{RESET} {:>4} {:#010x} {:#018x} {:#018x}",
+                        ts,
+                        flight_event_name(rec.event_kind),
+                        rec.domain_id,
+                        rec.aux32,
+                        rec.arg0,
+                        rec.arg1
+                    );
+                }
+            }
+            host.write_str(&out);
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}trace:{RESET} read flight recorder for {label} (@{}) failed: {} ({e})\n",
+                cap_id.raw(),
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_tap<H: ShellHost>(host: &mut H, args: &[String]) {
+    let group = match args.first() {
+        None => 0u32,
+        Some(s) => match parse_u64_auto(s) {
+            Ok(v) => v as u32,
+            Err(_) => {
+                host.write_str(&format!("{BOLD_RED}tap:{RESET} invalid IPC group '{s}'\n"));
+                return;
+            }
+        },
+    };
+
+    match host.tap_snapshot(group) {
+        Ok(snap) => {
+            let up_sq_pending = snap.upstream_sq_tail.wrapping_sub(snap.upstream_sq_head);
+            let up_cq_pending = snap.upstream_cq_tail.wrapping_sub(snap.upstream_cq_head);
+            let dn_sq_pending = snap.downstream_sq_tail.wrapping_sub(snap.downstream_sq_head);
+            let dn_cq_pending = snap.downstream_cq_tail.wrapping_sub(snap.downstream_cq_head);
+
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "{BOLD_WHITE}OP_RING_TAP Snapshot — IPC Group {BOLD_CYAN}{}{RESET}",
+                snap.ipc_group
+            );
+            let _ = writeln!(
+                out,
+                "  {BOLD_CYAN}Upstream:  {RESET} SQ head={} tail={} (pending={})  CQ head={} tail={} (pending={})",
+                snap.upstream_sq_head,
+                snap.upstream_sq_tail,
+                up_sq_pending,
+                snap.upstream_cq_head,
+                snap.upstream_cq_tail,
+                up_cq_pending
+            );
+            let _ = writeln!(
+                out,
+                "  {BOLD_CYAN}Downstream:{RESET} SQ head={} tail={} (pending={})  CQ head={} tail={} (pending={})",
+                snap.downstream_sq_head,
+                snap.downstream_sq_tail,
+                dn_sq_pending,
+                snap.downstream_cq_head,
+                snap.downstream_cq_tail,
+                dn_cq_pending
+            );
+            let _ = writeln!(
+                out,
+                "  {BOLD_CYAN}RO BufferSlab Preview ({} bytes):{RESET}",
+                snap.slab_preview.len()
+            );
+            if snap.slab_preview.is_empty() {
+                let _ = writeln!(out, "    {DIM_GRAY}(empty slab preview){RESET}");
+            } else {
+                format_hex_dump(&snap.slab_preview, 0, &mut out);
+            }
+            host.write_str(&out);
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}tap:{RESET} snapshot for group {group} failed: {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_lspci<H: ShellHost>(host: &mut H) {
+    let devs = host.pci_devices();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{BOLD_WHITE}{:<4} {:<8} {:<10} {:<13} {:>3} {:<18} {:<9} {:<10}{RESET}",
+        "IDX", "BDF", "VEN:DEV", "CLASS", "IRQ", "BAR0", "SIZE", "CAPS"
+    );
+    if devs.is_empty() {
+        let _ = writeln!(out, "  {DIM_GRAY}(no PCIe devices enumerated){RESET}");
+    } else {
+        for d in &devs {
+            let bdf = format!("{:02x}:{:02x}.{:x}", d.bus, d.dev, d.func);
+            let ven_dev = format!("{:04x}:{:04x}", d.vendor_id, d.device_id);
+            let cls = format!(
+                "{:02x}:{:02x} {}",
+                d.class,
+                d.subclass,
+                pci_class_short(d.class, d.subclass)
+            );
+            let bar0 = format!("{:#018x}", d.bar0);
+            let bar_size = format_human_size(d.bar0_size);
+            let badge = if d.has_virtio_caps {
+                format!("{BOLD_GREEN}[VirtIO]{RESET}")
+            } else {
+                format!("{DIM_GRAY}-{RESET}")
+            };
+            let _ = writeln!(
+                out,
+                "{:<4} {BOLD_CYAN}{:<8}{RESET} {:<10} {:<13} {:>3} {:<18} {:<9} {}",
+                d.idx, bdf, ven_dev, cls, d.irq_line, bar0, bar_size, badge
+            );
+        }
+    }
+    host.write_str(&out);
+}
+
+fn cmd_iommu<H: ShellHost>(host: &mut H) {
+    let info = host.sys_info();
+    let devs = host.pci_devices();
+    let virtio_cnt = devs.iter().filter(|d| d.has_virtio_caps).count();
+    let hw_isolated = info.iommu_kind != cairn_abi::iommu_kind::IDENTITY_FALLBACK;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "{BOLD_WHITE}Hardware IOMMU & DMA Isolation Status{RESET}");
+    let _ = writeln!(
+        out,
+        "  {BOLD_CYAN}Active Backend:{RESET}  {BOLD_GREEN}{}{RESET} (kind={})",
+        iommu_kind_name(info.iommu_kind),
+        info.iommu_kind
+    );
+    let _ = writeln!(
+        out,
+        "  {BOLD_CYAN}DMA Translation:{RESET} {}",
+        if hw_isolated {
+            format!("{BOLD_GREEN}Hardware-enforced IOVA isolation{RESET}")
+        } else {
+            format!("{YELLOW}Identity-mapped fallback (no hardware IOMMU){RESET}")
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  {BOLD_CYAN}PCIe Devices:{RESET}    {} total ({} VirtIO-modern)",
+        devs.len(),
+        virtio_cnt
+    );
+    if let Ok((sectors, blk_iommu, fs_summary)) = host.blk_info() {
+        let _ = writeln!(
+            out,
+            "  {BOLD_CYAN}Block Driver:{RESET}    {} ({} sectors, IOMMU: {})",
+            fs_summary,
+            sectors,
+            iommu_kind_name(blk_iommu)
+        );
+    }
+    host.write_str(&out);
+}
+
+fn cmd_blk<H: ShellHost>(host: &mut H, args: &[String]) {
+    match args.first().map(String::as_str) {
+        Some("info") => match host.blk_info() {
+            Ok((sectors, iommu, summary)) => {
+                let total_bytes = sectors.saturating_mul(512);
+                let mut out = String::new();
+                let _ = writeln!(out, "{BOLD_WHITE}Block Device Information{RESET}");
+                let _ = writeln!(
+                    out,
+                    "  {BOLD_CYAN}Capacity:{RESET}   {} sectors ({})",
+                    sectors,
+                    format_human_size(total_bytes)
+                );
+                let _ = writeln!(
+                    out,
+                    "  {BOLD_CYAN}IOMMU:{RESET}      {BOLD_GREEN}{}{RESET} (kind={})",
+                    iommu_kind_name(iommu),
+                    iommu
+                );
+                let _ = writeln!(out, "  {BOLD_CYAN}Filesystem:{RESET} {}", summary);
+                host.write_str(&out);
+            }
+            Err(e) => {
+                host.write_str(&format!(
+                    "{BOLD_RED}blk info:{RESET} error {} ({e})\n",
+                    errno_name(e)
+                ));
+            }
+        },
+        Some("read") => {
+            let Some(lba_str) = args.get(1) else {
+                host.write_str("usage: blk read <lba>\n");
+                return;
+            };
+            let Ok(lba) = parse_u64_auto(lba_str) else {
+                host.write_str(&format!("{BOLD_RED}blk read:{RESET} invalid LBA '{lba_str}'\n"));
+                return;
+            };
+            match host.blk_read_sector(lba) {
+                Ok(sector) => {
+                    let mut out = String::new();
+                    let _ = writeln!(
+                        out,
+                        "{BOLD_WHITE}Sector LBA {lba} (byte offset {:#x}, 512 bytes):{RESET}",
+                        lba.saturating_mul(512)
+                    );
+                    format_hex_dump(&sector, lba.saturating_mul(512), &mut out);
+                    host.write_str(&out);
+                }
+                Err(e) => {
+                    host.write_str(&format!(
+                        "{BOLD_RED}blk read:{RESET} LBA {lba} failed: {} ({e})\n",
+                        errno_name(e)
+                    ));
+                }
+            }
+        }
+        _ => {
+            host.write_str("usage: blk info | blk read <lba>\n");
+        }
+    }
+}
+
+fn cmd_ls<H: ShellHost>(host: &mut H, args: &[String]) {
+    let path = args.first().map(String::as_str).unwrap_or("/");
+    match host.fs_ls(path) {
+        Ok(entries) => {
+            let mut out = String::new();
+            let _ = writeln!(out, "{BOLD_WHITE}Directory {BOLD_CYAN}{path}{RESET}:");
+            if entries.is_empty() {
+                let _ = writeln!(out, "  {DIM_GRAY}(empty){RESET}");
+            } else {
+                for e in &entries {
+                    if e.is_dir {
+                        let _ = writeln!(out, "  {DIM_GRAY}<DIR>{RESET}  {:>9}  {BOLD_CYAN}{}/{RESET}", "-", e.name);
+                    } else {
+                        let _ = writeln!(out, "  {DIM_GRAY}FILE {RESET}  {:>9}  {}", e.size, e.name);
+                    }
+                }
+            }
+            host.write_str(&out);
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}ls:{RESET} '{path}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_cat<H: ShellHost>(host: &mut H, args: &[String]) {
+    let Some(path) = args.first().map(String::as_str) else {
+        host.write_str("usage: cat <path>\n");
+        return;
+    };
+    match host.fs_cat(path, MAX_CAT_BYTES) {
+        Ok(bytes) => {
+            let mut out = String::with_capacity(bytes.len() + 1);
+            for &b in &bytes {
+                if b == b'\n' || b == b'\r' || b == b'\t' || (0x20..=0x7e).contains(&b) {
+                    out.push(b as char);
+                } else {
+                    out.push('.');
+                }
+            }
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            host.write_str(&out);
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}cat:{RESET} '{path}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_hexdump<H: ShellHost>(host: &mut H, args: &[String]) {
+    let Some(path) = args.first().map(String::as_str) else {
+        host.write_str("usage: hexdump <path> [max_bytes]\n");
+        return;
+    };
+    let max_bytes = match args.get(1) {
+        None => DEFAULT_HEXDUMP_BYTES,
+        Some(s) => match parse_human_size(s) {
+            Ok(v) if v > 0 => (v as usize).min(MAX_CAT_BYTES),
+            _ => {
+                host.write_str(&format!(
+                    "{BOLD_RED}hexdump:{RESET} invalid byte limit '{s}'\n"
+                ));
+                return;
+            }
+        },
+    };
+
+    match host.fs_cat(path, max_bytes) {
+        Ok(bytes) => {
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "{BOLD_WHITE}{path} ({} bytes):{RESET}",
+                bytes.len()
+            );
+            format_hex_dump(&bytes, 0, &mut out);
+            host.write_str(&out);
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}hexdump:{RESET} '{path}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_initrd<H: ShellHost>(host: &mut H) {
+    let bins = host.list_initrd();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{BOLD_WHITE}{:<28} {:>10}  {:<10}{RESET}",
+        "BINARY", "BYTES", "SIZE"
+    );
+    let mut total_bytes: u64 = 0;
+    for (name, size) in &bins {
+        total_bytes += *size as u64;
+        let _ = writeln!(
+            out,
+            "{BOLD_CYAN}{:<28}{RESET} {:>10}  {:<10}",
+            name,
+            size,
+            format_human_size(*size as u64)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "{DIM_GRAY}{} file(s), {} total{RESET}",
+        bins.len(),
+        format_human_size(total_bytes)
+    );
+    host.write_str(&out);
+}
+
+fn cmd_spawn<H: ShellHost>(host: &mut H, args: &[String]) {
+    if args.is_empty() {
+        host.write_str(
+            "usage: spawn <elf> [--tier system|user|untrusted] [--quota 4M] [--as <alias>]\n",
+        );
+        return;
+    }
+
+    let mut elf_name: Option<&str> = None;
+    let mut tier = TrustTier::User;
+    let mut quota_bytes = DEFAULT_SPAWN_QUOTA_BYTES;
+    let mut alias: Option<&str> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tier" => {
+                let Some(val) = args.get(i + 1) else {
+                    host.write_str(&format!("{BOLD_RED}spawn:{RESET} --tier requires a value\n"));
+                    return;
+                };
+                tier = match val.as_str() {
+                    "system" => TrustTier::System,
+                    "user" => TrustTier::User,
+                    "untrusted" => TrustTier::Untrusted,
+                    other => {
+                        host.write_str(&format!(
+                            "{BOLD_RED}spawn:{RESET} invalid tier '{other}' (expected system|user|untrusted)\n"
+                        ));
+                        return;
+                    }
+                };
+                i += 2;
+            }
+            "--quota" => {
+                let Some(val) = args.get(i + 1) else {
+                    host.write_str(&format!("{BOLD_RED}spawn:{RESET} --quota requires a value\n"));
+                    return;
+                };
+                match parse_human_size(val) {
+                    Ok(bytes) if bytes > 0 => quota_bytes = bytes,
+                    _ => {
+                        host.write_str(&format!(
+                            "{BOLD_RED}spawn:{RESET} invalid quota '{val}' (e.g. 512K, 4M, 0x400000)\n"
+                        ));
+                        return;
+                    }
+                }
+                i += 2;
+            }
+            "--as" => {
+                let Some(val) = args.get(i + 1) else {
+                    host.write_str(&format!("{BOLD_RED}spawn:{RESET} --as requires an alias\n"));
+                    return;
+                };
+                alias = Some(val.as_str());
+                i += 2;
+            }
+            flag if flag.starts_with('-') => {
+                host.write_str(&format!("{BOLD_RED}spawn:{RESET} unknown flag '{flag}'\n"));
+                return;
+            }
+            pos => {
+                if elf_name.is_some() {
+                    host.write_str(&format!(
+                        "{BOLD_RED}spawn:{RESET} unexpected extra argument '{pos}'\n"
+                    ));
+                    return;
+                }
+                elf_name = Some(pos);
+                i += 1;
+            }
+        }
+    }
+
+    let Some(elf) = elf_name else {
+        host.write_str(&format!("{BOLD_RED}spawn:{RESET} missing ELF filename\n"));
+        return;
+    };
+
+    match host.spawn_from_initrd(elf, alias, tier, quota_bytes) {
+        Ok((assigned_alias, cap_id, domain_id)) => {
+            let msg = format!(
+                "{BOLD_GREEN}spawned{RESET} {BOLD_CYAN}{assigned_alias}{RESET} (@{}, dom={domain_id}) from '{elf}' [tier={}, quota={}]\n",
+                cap_id.raw(),
+                trust_tier_name(tier),
+                format_human_size(quota_bytes)
+            );
+            host.write_str(&msg);
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}spawn:{RESET} failed to spawn '{elf}': {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_revoke<H: ShellHost>(host: &mut H, args: &[String]) {
+    let Some(target) = args.first().map(String::as_str) else {
+        host.write_str("usage: revoke <alias|@cap>\n");
+        return;
+    };
+    let domains = host.list_domains();
+    let (label, cap_id) = match resolve_cap_target(Some(target), &domains) {
+        Ok(v) => v,
+        Err(msg) => {
+            host.write_str(&format!("{BOLD_RED}revoke:{RESET} {msg}\n"));
+            return;
+        }
+    };
+
+    match host.revoke_cap(cap_id) {
+        Ok(count) => {
+            host.write_str(&format!(
+                "{BOLD_GREEN}revoked{RESET} {BOLD_CYAN}{label}{RESET} (@{}): {count} CDT node(s) torn down\n",
+                cap_id.raw()
+            ));
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}revoke:{RESET} {label} (@{}) denied: {} ({e})\n",
+                cap_id.raw(),
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_test<H: ShellHost>(host: &mut H) {
+    host.write_str("Running Cairn integration self-test suite...\n");
+    let (passed, failed, skipped) = host.run_self_tests();
+    let status_color = if failed == 0 { BOLD_GREEN } else { BOLD_RED };
+    let msg = format!(
+        "{status_color}Self-test results:{RESET} {BOLD_GREEN}{passed} passed{RESET}, {status_color}{failed} failed{RESET}, {YELLOW}{skipped} skipped{RESET}\n"
+    );
+    host.write_str(&msg);
+}
+
+// --- Parsing & Formatting Helpers ---
+
+/// Split a shell command line into arguments, respecting single and double quotes.
+pub fn parse_args(line: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if q == '"' && c == '\\' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else if c == q {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                if c.is_ascii_whitespace() {
+                    if in_token {
+                        args.push(core::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                } else if c == '"' || c == '\'' {
+                    quote = Some(c);
+                    in_token = true;
+                } else {
+                    cur.push(c);
+                    in_token = true;
+                }
+            }
+        }
+    }
+    if in_token {
+        args.push(cur);
+    }
+    args
+}
+
+/// Resolve an optional domain alias or `@<slot>` capability handle against local domains.
+fn resolve_cap_target(
+    arg: Option<&str>,
+    domains: &[ShellDomainEntry],
+) -> Result<(String, CapId), String> {
+    let Some(raw) = arg else {
+        if let Some(d) = domains.iter().find(|d| d.alias == "init") {
+            return Ok((d.alias.clone(), CapId(d.cap_id)));
+        }
+        return Ok(("init".to_string(), CapId::SELF_DOMAIN));
+    };
+
+    if let Some(num_str) = raw.strip_prefix('@') {
+        let slot: u32 = num_str
+            .parse()
+            .map_err(|_| format!("invalid capability handle '{raw}'"))?;
+        let label = domains
+            .iter()
+            .find(|d| d.cap_id == slot)
+            .map(|d| d.alias.clone())
+            .unwrap_or_else(|| raw.to_string());
+        return Ok((label, CapId(slot)));
+    }
+
+    if let Some(d) = domains.iter().find(|d| d.alias == raw) {
+        return Ok((d.alias.clone(), CapId(d.cap_id)));
+    }
+
+    Err(format!(
+        "unknown domain alias '{raw}' (use '@<slot>' or run 'ps' to list local aliases)"
+    ))
+}
+
+/// Parse decimal or `0x`-prefixed hexadecimal unsigned 64-bit integer.
+fn parse_u64_auto(s: &str) -> Result<u64, &'static str> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|_| "invalid hex number")
+    } else {
+        s.parse::<u64>().map_err(|_| "invalid decimal number")
+    }
+}
+
+/// Parse a human-readable byte size (`512`, `0x2000`, `64K`, `4M`, `1G`, `4MiB`).
+pub fn parse_human_size(s: &str) -> Result<u64, &'static str> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("empty size");
+    }
+    if s.starts_with("0x") || s.starts_with("0X") {
+        return parse_u64_auto(s);
+    }
+
+    let bytes = s.as_bytes();
+    let mut split = 0;
+    while split < bytes.len() && bytes[split].is_ascii_digit() {
+        split += 1;
+    }
+    if split == 0 {
+        return Err("missing numeric prefix");
+    }
+
+    let num: u64 = s[..split].parse().map_err(|_| "number overflow")?;
+    let mult: u64 = match s[split..].to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        _ => return Err("unknown size suffix"),
+    };
+    num.checked_mul(mult).ok_or("size overflow")
+}
+
+/// Format a byte count concisely using binary units (`B`, `K`, `M`, `G`).
+pub fn format_human_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    if bytes >= GIB {
+        let whole = bytes / GIB;
+        let tenths = ((bytes % GIB) * 10) / GIB;
+        if tenths == 0 {
+            format!("{whole}G")
+        } else {
+            format!("{whole}.{tenths}G")
+        }
+    } else if bytes >= MIB {
+        let whole = bytes / MIB;
+        let tenths = ((bytes % MIB) * 10) / MIB;
+        if tenths == 0 {
+            format!("{whole}M")
+        } else {
+            format!("{whole}.{tenths}M")
+        }
+    } else if bytes >= KIB {
+        let whole = bytes / KIB;
+        let tenths = ((bytes % KIB) * 10) / KIB;
+        if tenths == 0 {
+            format!("{whole}K")
+        } else {
+            format!("{whole}.{tenths}K")
+        }
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+fn format_uptime(ns: u64) -> String {
+    let total_ms = ns / 1_000_000;
+    let ms = total_ms % 1000;
+    let total_s = total_ms / 1000;
+    let secs = total_s % 60;
+    let mins = (total_s / 60) % 60;
+    let hours = total_s / 3600;
+    if hours > 0 {
+        format!("{hours}h {mins}m {secs}.{ms:03}s")
+    } else if mins > 0 {
+        format!("{mins}m {secs}.{ms:03}s")
+    } else {
+        format!("{secs}.{ms:03}s")
+    }
+}
+
+/// Format a classic 16-byte-per-row hex + ASCII dump into `out`.
+pub fn format_hex_dump(data: &[u8], base_offset: u64, out: &mut String) {
+    for (row_idx, chunk) in data.chunks(16).enumerate() {
+        let off = base_offset.saturating_add((row_idx * 16) as u64);
+        let _ = write!(out, "{DIM_GRAY}{off:08x}{RESET}  ");
+        for i in 0..16 {
+            if i == 8 {
+                out.push(' ');
+            }
+            if let Some(&b) = chunk.get(i) {
+                let _ = write!(out, "{b:02x} ");
+            } else {
+                out.push_str("   ");
+            }
+        }
+        out.push_str(" |");
+        for &b in chunk {
+            if (0x20..=0x7e).contains(&b) {
+                out.push(b as char);
+            } else {
+                out.push('.');
+            }
+        }
+        out.push_str("|\n");
+    }
+}
+
+fn pci_class_short(class: u8, subclass: u8) -> &'static str {
+    match (class, subclass) {
+        (0x01, 0x00) => "SCSI",
+        (0x01, 0x01) => "IDE",
+        (0x01, 0x06) => "SATA",
+        (0x01, 0x08) => "NVMe",
+        (0x01, _) => "Stor",
+        (0x02, 0x00) => "Eth",
+        (0x02, _) => "Net",
+        (0x03, _) => "Disp",
+        (0x06, 0x00) => "Host",
+        (0x06, 0x04) => "Brdg",
+        (0x06, _) => "Brdg",
+        (0x0c, 0x03) => "USB",
+        _ => "Dev",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::collections::VecDeque;
+    use alloc::vec;
+    use cairn_abi::{FlightRecord, cap_rights, errno, flight_event, iommu_kind};
+
+    use crate::{ShellCapEntry, ShellFsEntry, ShellPciDev, ShellSysInfo, ShellTapSnapshot};
+
+    struct MockHost {
+        rx: VecDeque<u8>,
+        tx: String,
+        now_ns: u64,
+        domains: Vec<ShellDomainEntry>,
+        caps: Vec<ShellCapEntry>,
+        records: Vec<FlightRecord>,
+        spawned: Vec<(String, Option<String>, TrustTier, u64)>,
+        revoked: Vec<CapId>,
+        deny_revoke: bool,
+        boot_tree: Option<String>,
+    }
+
+    impl MockHost {
+        fn new() -> Self {
+            Self {
+                rx: VecDeque::new(),
+                tx: String::new(),
+                now_ns: 12_345_000_000, // 12.345s
+                domains: vec![
+                    ShellDomainEntry {
+                        alias: "init".into(),
+                        cap_id: 0,
+                        domain_id: 1,
+                        trust_tier: TrustTier::System,
+                        state: 0,
+                        ring_enters: 420,
+                        sqes_processed: 1337,
+                        faults_inline: 4,
+                        faults_pager: 1,
+                        quota_used: 512 * 1024,
+                        quota_limit: 16 * 1024 * 1024,
+                        tap_active: false,
+                    },
+                    ShellDomainEntry {
+                        alias: "blk0".into(),
+                        cap_id: 7,
+                        domain_id: 2,
+                        trust_tier: TrustTier::User,
+                        state: 1,
+                        ring_enters: 88,
+                        sqes_processed: 256,
+                        faults_inline: 2,
+                        faults_pager: 0,
+                        quota_used: 256 * 1024,
+                        quota_limit: 4 * 1024 * 1024,
+                        tap_active: true,
+                    },
+                ],
+                caps: vec![
+                    ShellCapEntry {
+                        slot: 0,
+                        kind_tag: 1, // Domain
+                        rights: cap_rights::ALL,
+                        cdt_node: 1,
+                        object_id: 1,
+                        revoking: false,
+                    },
+                    ShellCapEntry {
+                        slot: 7,
+                        kind_tag: 1, // Domain
+                        rights: cap_rights::READ | cap_rights::INSPECT | cap_rights::REVOKE,
+                        cdt_node: 9,
+                        object_id: 2,
+                        revoking: false,
+                    },
+                ],
+                records: vec![
+                    FlightRecord {
+                        timestamp_ns: 1_500_000,
+                        event_kind: flight_event::RING_ENTER,
+                        domain_id: 1,
+                        aux32: 0x03,
+                        arg0: 1,
+                        arg1: 0,
+                    },
+                    FlightRecord {
+                        timestamp_ns: 2_250_000,
+                        event_kind: flight_event::IOMMU_OP,
+                        domain_id: 2,
+                        aux32: 1,
+                        arg0: 0x4000_0000,
+                        arg1: 4096,
+                    },
+                ],
+                spawned: Vec::new(),
+                revoked: Vec::new(),
+                deny_revoke: false,
+                boot_tree: None,
+            }
+        }
+
+        fn take_out(&mut self) -> String {
+            core::mem::take(&mut self.tx)
+        }
+    }
+
+    impl ShellHost for MockHost {
+        fn read_byte(&mut self) -> Option<u8> {
+            self.rx.pop_front()
+        }
+
+        fn write_str(&mut self, s: &str) {
+            self.tx.push_str(s);
+        }
+
+        fn wait_for_input_or_timeout(&mut self, timeout_ms: u64) {
+            self.now_ns += timeout_ms * 1_000_000;
+        }
+
+        fn monotonic_ns(&mut self) -> u64 {
+            self.now_ns
+        }
+
+        fn sys_info(&mut self) -> ShellSysInfo {
+            ShellSysInfo {
+                online_cpus: 4,
+                total_frames: 65_536, // 256 MiB
+                free_frames: 60_000,
+                sqpoll_serviced: 9001,
+                iommu_kind: iommu_kind::ARM_SMMUV3,
+                arch_name: "aarch64",
+            }
+        }
+
+        fn pci_devices(&mut self) -> Vec<ShellPciDev> {
+            vec![ShellPciDev {
+                idx: 0,
+                bus: 0,
+                dev: 2,
+                func: 0,
+                vendor_id: 0x1af4,
+                device_id: 0x1042,
+                class: 0x01,
+                subclass: 0x00,
+                irq_line: 36,
+                bar0: 0x1000_0000,
+                bar0_size: 16 * 1024,
+                has_virtio_caps: true,
+            }]
+        }
+
+        fn list_domains(&mut self) -> Vec<ShellDomainEntry> {
+            self.domains.clone()
+        }
+
+        fn inspect_caps(&mut self, _target_cap: CapId) -> Result<Vec<ShellCapEntry>, i64> {
+            Ok(self.caps.clone())
+        }
+
+        fn read_flight_records(
+            &mut self,
+            _target_cap: CapId,
+        ) -> Result<(Vec<FlightRecord>, u64), i64> {
+            Ok((self.records.clone(), 42))
+        }
+
+        fn tap_snapshot(&mut self, ipc_group: u32) -> Result<ShellTapSnapshot, i64> {
+            Ok(ShellTapSnapshot {
+                ipc_group,
+                upstream_sq_tail: 10,
+                upstream_sq_head: 9,
+                upstream_cq_tail: 8,
+                upstream_cq_head: 8,
+                downstream_sq_tail: 10,
+                downstream_sq_head: 10,
+                downstream_cq_tail: 9,
+                downstream_cq_head: 8,
+                slab_preview: b"CAIRN-IPC-PING\x00\x01".to_vec(),
+            })
+        }
+
+        fn list_initrd(&mut self) -> Vec<(String, usize)> {
+            vec![
+                ("ping.elf".into(), 32_768),
+                ("virtio-blk.elf".into(), 65_536),
+            ]
+        }
+
+        fn spawn_from_initrd(
+            &mut self,
+            elf_name: &str,
+            alias: Option<&str>,
+            tier: TrustTier,
+            quota_bytes: u64,
+        ) -> Result<(String, CapId, u32), i64> {
+            let assigned = alias.unwrap_or("ping0").to_string();
+            self.spawned.push((
+                elf_name.to_string(),
+                alias.map(str::to_string),
+                tier,
+                quota_bytes,
+            ));
+            Ok((assigned, CapId(12), 5))
+        }
+
+        fn revoke_cap(&mut self, cap_id: CapId) -> Result<u64, i64> {
+            if self.deny_revoke {
+                return Err(errno::ERR_PERM);
+            }
+            self.revoked.push(cap_id);
+            Ok(3)
+        }
+
+        fn blk_info(&mut self) -> Result<(u64, u32, String), i64> {
+            Ok((131_072, iommu_kind::ARM_SMMUV3, "FAT32 (CAIRN_BOOT)".into()))
+        }
+
+        fn blk_read_sector(&mut self, _lba: u64) -> Result<[u8; 512], i64> {
+            let mut buf = [0u8; 512];
+            buf[0..4].copy_from_slice(b"CAIR");
+            buf[510] = 0x55;
+            buf[511] = 0xaa;
+            Ok(buf)
+        }
+
+        fn fs_ls(&mut self, _path: &str) -> Result<Vec<ShellFsEntry>, i64> {
+            Ok(vec![
+                ShellFsEntry {
+                    name: "boot".into(),
+                    size: 0,
+                    is_dir: true,
+                },
+                ShellFsEntry {
+                    name: "README.TXT".into(),
+                    size: 18,
+                    is_dir: false,
+                },
+            ])
+        }
+
+        fn fs_cat(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>, i64> {
+            if path == "/README.TXT" {
+                let data = b"Hello from Cairn!\n";
+                Ok(data[..data.len().min(max_bytes)].to_vec())
+            } else {
+                Err(errno::ERR_INVAL)
+            }
+        }
+
+        fn boot_tree_source(&mut self) -> Option<String> {
+            self.boot_tree.clone()
+        }
+
+        fn run_self_tests(&mut self) -> (u32, u32, u32) {
+            (19, 0, 1)
+        }
+
+        fn shutdown(&mut self, exit_code: u32) -> ! {
+            panic!("mock shutdown({exit_code})")
+        }
+    }
+
+    #[test]
+    fn commands_sysinfo_ps_caps_trace_tap_lspci_iommu() {
+        let mut host = MockHost::new();
+
+        exec_command(&mut host, "sysinfo");
+        let out = host.take_out();
+        assert!(out.contains("aarch64"));
+        assert!(out.contains("ARM SMMUv3"));
+        assert!(out.contains("9001"));
+
+        exec_command(&mut host, "ps");
+        let out = host.take_out();
+        assert!(out.contains("init"));
+        assert!(out.contains("blk0"));
+        assert!(out.contains("RUNNING"));
+        assert!(out.contains("PARKED"));
+        assert!(out.contains("[TAP]"));
+
+        exec_command(&mut host, "caps");
+        let out = host.take_out();
+        assert!(out.contains("@0"));
+        assert!(out.contains("Domain"));
+        assert!(out.contains("RWXMGVSTDIPQ"));
+        assert!(out.contains("ACTIVE"));
+
+        exec_command(&mut host, "trace blk0");
+        let out = host.take_out();
+        assert!(out.contains("write_seq: 42"));
+        assert!(out.contains("RING_ENTER"));
+        assert!(out.contains("IOMMU_OP"));
+        assert!(out.contains("1.500"));
+
+        exec_command(&mut host, "tap 3");
+        let out = host.take_out();
+        assert!(out.contains("IPC Group"));
+        assert!(out.contains("CAIRN-IPC-PING"));
+
+        exec_command(&mut host, "lspci");
+        let out = host.take_out();
+        assert!(out.contains("00:02.0"));
+        assert!(out.contains("1af4:1042"));
+        assert!(out.contains("[VirtIO]"));
+
+        exec_command(&mut host, "iommu");
+        let out = host.take_out();
+        assert!(out.contains("ARM SMMUv3"));
+        assert!(out.contains("FAT32 (CAIRN_BOOT)"));
+    }
+
+    #[test]
+    fn commands_blk_fs_initrd_spawn_revoke_help_test_top() {
+        let mut host = MockHost::new();
+
+        exec_command(&mut host, "blk info");
+        let out = host.take_out();
+        assert!(out.contains("131072 sectors"));
+        assert!(out.contains("FAT32"));
+
+        exec_command(&mut host, "blk read 0");
+        let out = host.take_out();
+        assert!(out.contains("43 41 49 52"));
+        assert!(out.contains("55 aa"));
+
+        exec_command(&mut host, "ls /");
+        let out = host.take_out();
+        assert!(out.contains("boot/"));
+        assert!(out.contains("README.TXT"));
+
+        exec_command(&mut host, "cat /README.TXT");
+        assert_eq!(host.take_out(), "Hello from Cairn!\n");
+
+        exec_command(&mut host, "hexdump /README.TXT 16");
+        let out = host.take_out();
+        assert!(out.contains("48 65 6c 6c"));
+
+        exec_command(&mut host, "initrd");
+        let out = host.take_out();
+        assert!(out.contains("ping.elf"));
+        assert!(out.contains("virtio-blk.elf"));
+
+        exec_command(
+            &mut host,
+            "spawn ping.elf --tier untrusted --quota 2M --as myping",
+        );
+        let out = host.take_out();
+        assert!(out.contains("spawned"));
+        assert!(out.contains("myping"));
+        assert!(out.contains("@12"));
+        assert_eq!(
+            host.spawned[0],
+            (
+                "ping.elf".into(),
+                Some("myping".into()),
+                TrustTier::Untrusted,
+                2 * 1024 * 1024
+            )
+        );
+
+        exec_command(&mut host, "revoke blk0");
+        let out = host.take_out();
+        assert!(out.contains("revoked"));
+        assert!(out.contains("3 CDT node(s)"));
+        assert_eq!(host.revoked, vec![CapId(7)]);
+
+        host.deny_revoke = true;
+        exec_command(&mut host, "revoke @0");
+        let out = host.take_out();
+        assert!(out.contains("ERR_PERM"));
+
+        exec_command(&mut host, "help");
+        let out = host.take_out();
+        assert!(out.contains("System & Telemetry"));
+        assert!(out.contains("blk read"));
+
+        exec_command(&mut host, "test");
+        let out = host.take_out();
+        assert!(out.contains("19 passed"));
+
+        // Interactive top viewer exits cleanly when 'q' arrives.
+        host.rx.push_back(b'q');
+        exec_command(&mut host, "top");
+        let out = host.take_out();
+        assert!(out.contains("cairn top"));
+        assert!(out.contains("blk0"));
+    }
+
+    #[test]
+    #[should_panic(expected = "mock shutdown(0)")]
+    fn command_shutdown_invokes_host() {
+        let mut host = MockHost::new();
+        exec_command(&mut host, "shutdown");
+    }
+
+    #[test]
+    fn human_size_parsing_and_misc_commands() {
+        assert_eq!(parse_human_size("512"), Ok(512));
+        assert_eq!(parse_human_size("0x2000"), Ok(0x2000));
+        assert_eq!(parse_human_size("64K"), Ok(64 * 1024));
+        assert_eq!(parse_human_size("4M"), Ok(4 * 1024 * 1024));
+        assert_eq!(parse_human_size("1GiB"), Ok(1024 * 1024 * 1024));
+        assert!(parse_human_size("bad").is_err());
+
+        assert_eq!(
+            parse_args("echo \"hello world\" 'single'"),
+            vec!["echo", "hello world", "single"]
+        );
+
+        let mut host = MockHost::new();
+        exec_command(&mut host, "echo \"hello cairn\"");
+        assert_eq!(host.take_out(), "hello cairn\n");
+
+        exec_command(&mut host, "uptime");
+        assert!(host.take_out().contains("12.345s"));
+
+        exec_command(&mut host, "clear");
+        assert_eq!(host.take_out(), "\x1b[2J\x1b[H");
+
+        exec_command(&mut host, "nonexistent");
+        assert!(host.take_out().contains("unknown command 'nonexistent'"));
+    }
+
+    #[test]
+    fn command_sv_status_manifest_and_fallback() {
+        let mut host = MockHost::new();
+
+        // Fallback when boot_tree_source() returns None.
+        exec_command(&mut host, "sv");
+        let out = host.take_out();
+        assert!(out.contains("init"));
+        assert!(out.contains("RUNNING @0"));
+        assert!(out.contains("blk0"));
+
+        exec_command(&mut host, "sv manifest");
+        assert!(host.take_out().contains("no boot.tree manifest"));
+
+        // With a declared boot.tree manifest + ad-hoc domain.
+        host.boot_tree = Some(
+            "# boot manifest\nsupervisor init tier=system {\n    service blk0 elf=virtio-blk.elf tier=system quota=4M restart=on-fault\n    service net0 elf=virtio-net.elf tier=system quota=4M optional=true\n}\n"
+                .into(),
+        );
+        host.domains.push(ShellDomainEntry {
+            alias: "ping0".into(),
+            cap_id: 12,
+            domain_id: 3,
+            trust_tier: TrustTier::User,
+            state: 0,
+            ring_enters: 1,
+            sqes_processed: 1,
+            faults_inline: 0,
+            faults_pager: 0,
+            quota_used: 4096,
+            quota_limit: 4 * 1024 * 1024,
+            tap_active: false,
+        });
+
+        exec_command(&mut host, "sv status");
+        let out = host.take_out();
+        assert!(out.contains("init"));
+        assert!(out.contains("blk0"));
+        assert!(out.contains("OPTIONAL"));
+        assert!(out.contains("ping0"));
+        assert!(out.contains("RUNNING @12"));
+
+        exec_command(&mut host, "sv manifest");
+        let out = host.take_out();
+        assert!(out.contains("1 │"));
+        assert!(out.contains("supervisor init tier=system {"));
+        assert!(out.contains("virtio-blk.elf"));
+
+        exec_command(&mut host, "sv bogus");
+        assert!(host.take_out().contains("usage: sv [status|manifest]"));
+
+        exec_command(&mut host, "help");
+        assert!(host.take_out().contains("sv"));
+    }
+}

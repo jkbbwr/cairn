@@ -5,6 +5,8 @@ members = [
     "crates/cairn-core",
     "crates/cairn-rt",
     "crates/cairn-std",
+    "crates/cairn-fs",
+    "crates/cairn-sh",
     "crates/cairn-test",
     "kernel",
     "userspace/init",
@@ -18,6 +20,8 @@ default-members = [
     "crates/cairn-core",
     "crates/cairn-rt",
     "crates/cairn-std",
+    "crates/cairn-fs",
+    "crates/cairn-sh",
     "crates/cairn-test",
 ]
 
@@ -31,6 +35,8 @@ cairn-abi = { path = "crates/cairn-abi" }
 cairn-core = { path = "crates/cairn-core" }
 cairn-rt = { path = "crates/cairn-rt" }
 cairn-std = { path = "crates/cairn-std" }
+cairn-fs = { path = "crates/cairn-fs" }
+cairn-sh = { path = "crates/cairn-sh" }
 
 [profile.dev]
 panic = "abort"
