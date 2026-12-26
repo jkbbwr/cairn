@@ -1,0 +1,511 @@
+//! Lock-free per-CPU & per-domain fast-path state and strict multi-lock hierarchy.
+//!
+//! # Strict Lock Ordering Hierarchy
+//! To guarantee AB-BA deadlock freedom across all SMP cores (`aarch64`, `x86_64`, `riscv64`),
+//! locks MUST ONLY be acquired in strictly increasing level order:
+//!
+//! - **Level 0 (Lock-free atomics)**:
+//!   - [`CORE_STATES`] (cache-line-aligned per-CPU scheduling/SMT/QSBR state)
+//!   - [`DOMAIN_META`] (cache-line-aligned per-domain state & telemetry shadow)
+//!   - [`GLOBAL_RUNNABLE_COUNT`], [`PENDING_WAIT_DEADLINES`], [`SCHED_WAKE_SEQ`]
+//!   - [`GLOBAL_QSBR_EPOCH`], [`IDLE_SCHED_CORES`], [`SQPOLL_SLEEPING`], [`SCHED_READY`]
+//!   - [`HAS_CONSOLE_WAITERS`], [`PENDING_QSBR_RECLAIM`]
+//!   - [`IPC_GROUP_COUNT`], [`STANDALONE_SLAB_PAGES`], [`NEXT_ENDPOINT_ID`],
+//!     [`NEXT_WATCH_GEN`], [`NEXT_SLAB_ID`], [`NEXT_SLAB_SLOT`]
+//! - **Level 1**: [`SCHED`] (`IrqSpinLock<Option<KernelRuntime>>`) — domain table, VCore
+//!   contexts/states, CSpace/CDT, quotas, QSBR, memory objects, timers, IRQs.
+//! - **Level 2**: [`IPC_STATE`] (`IrqSpinLock<IpcRegistry>`) — inter-domain IPC groups,
+//!   doorbell routing table, and standalone shared buffer slabs.
+//!
+//! **Invariant**: Never acquire [`SCHED`] while holding [`IPC_STATE`]. Standalone Level 2
+//! acquisitions (without holding [`SCHED`]) are valid because Level 2 never nests into Level 1.
+
+use alloc::vec::Vec;
+use core::cell::UnsafeCell;
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+
+use cairn_abi::{ConsumerControl, PAGE_SIZE, ProducerControl, TrustTier, errno};
+use cairn_core::quota::QuotaId;
+use cairn_core::slab::BufferSlabMeta;
+
+use crate::arch::MAX_CPUS;
+use crate::mm::frame::{self, PhysAddr};
+
+use super::{
+    DoorbellTarget, IpcGroup, KernelRuntime, PEER_PROD_VA, SLAB_SLOT_COUNT, SLAB_SLOT_SIZE,
+    StandaloneSlab, WATCH_IDX_PEER,
+};
+
+/// Maximum number of domains mirrored in the lock-free [`DOMAIN_META`] shadow table.
+pub(super) const MAX_DOMAINS: usize = 128;
+
+/// Sentinel stored in [`CoreState::running_domain`] while a CPU is idle.
+pub(super) const CORE_IDLE_DOMAIN: u32 = u32::MAX;
+
+/// Sentinel stored in [`CoreState::running_tier`] while a CPU is idle.
+pub(super) const CORE_IDLE_TIER: u8 = u8::MAX;
+
+/// Sentinel stored in [`DomainAtomicMeta::state`] for unallocated domain slots.
+pub(super) const DOMAIN_META_STATE_NONE: u8 = u8::MAX;
+
+/// IRQ-safe spinlock protecting global SMP kernel state ([`SCHED`] and [`IPC_STATE`]).
+///
+/// Re-enables interrupts while spinning under contention so cross-core TLB shootdown
+/// and timer IPIs are serviced promptly without stalling the lock holder.
+pub(super) struct IrqSpinLock<T> {
+    locked: AtomicBool,
+    data: UnsafeCell<T>,
+}
+
+unsafe impl<T: Send> Sync for IrqSpinLock<T> {}
+unsafe impl<T: Send> Send for IrqSpinLock<T> {}
+
+impl<T> IrqSpinLock<T> {
+    pub(super) const fn new(val: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            data: UnsafeCell::new(val),
+        }
+    }
+
+    #[inline]
+    pub(super) fn lock(&self) -> IrqSpinLockGuard<'_, T> {
+        loop {
+            let saved_irq = crate::arch::irq_save_disable();
+            if self
+                .locked
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return IrqSpinLockGuard {
+                    lock: self,
+                    saved_irq,
+                };
+            }
+            crate::arch::irq_restore(saved_irq);
+            while self.locked.load(Ordering::Relaxed) {
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+pub(super) struct IrqSpinLockGuard<'a, T> {
+    lock: &'a IrqSpinLock<T>,
+    saved_irq: u64,
+}
+
+impl<T> Deref for IrqSpinLockGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> DerefMut for IrqSpinLockGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for IrqSpinLockGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+        crate::arch::irq_restore(self.saved_irq);
+    }
+}
+
+/// Cache-line-aligned per-CPU lock-free scheduling, SMT trust-tier, and QSBR state.
+///
+/// Isolating each core onto its own 64-byte cache line eliminates false sharing across
+/// idle/SQPOLL/scheduler cores and allows lock-free idle fast-path checks before touching
+/// [`SCHED`].
+#[repr(C, align(64))]
+pub(super) struct CoreState {
+    /// Currently executing domain ID on this CPU, or [`CORE_IDLE_DOMAIN`] (`u32::MAX`) when idle.
+    pub(super) running_domain: AtomicU32,
+    /// O(1) hint of unowned runnable VCores whose preferred CPU (`last_cpu`) is this core.
+    pub(super) local_runnable_hint: AtomicU32,
+    /// Lock-free observed QSBR quiescent epoch published by this CPU.
+    pub(super) quiescent_epoch: AtomicU64,
+    /// Currently executing `TrustTier as u8`, or [`CORE_IDLE_TIER`] (`u8::MAX`) when idle.
+    /// Read atomically by SMT sibling (`cpu_id ^ 1`) for lock-free trust-tier isolation.
+    pub(super) running_tier: AtomicU8,
+    /// Set by a waker before issuing an IPI to wake this core out of idle `WFI`/`HLT`.
+    pub(super) wake_pending: AtomicBool,
+    /// Set when the currently executing VCore on this core has been stopped/killed or preempted.
+    pub(super) need_resched: AtomicBool,
+}
+
+impl CoreState {
+    pub(super) const fn new() -> Self {
+        Self {
+            running_domain: AtomicU32::new(CORE_IDLE_DOMAIN),
+            local_runnable_hint: AtomicU32::new(0),
+            quiescent_epoch: AtomicU64::new(0),
+            running_tier: AtomicU8::new(CORE_IDLE_TIER),
+            wake_pending: AtomicBool::new(false),
+            need_resched: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_running(&self, dom_id: u32, tier: TrustTier) {
+        self.running_domain.store(dom_id, Ordering::Release);
+        self.running_tier.store(tier as u8, Ordering::Release);
+        self.need_resched.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn set_idle(&self) {
+        self.running_domain.store(CORE_IDLE_DOMAIN, Ordering::Release);
+        self.running_tier.store(CORE_IDLE_TIER, Ordering::Release);
+        self.need_resched.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn running_tier_opt(&self) -> Option<TrustTier> {
+        match self.running_tier.load(Ordering::Acquire) {
+            0 => Some(TrustTier::Kernel),
+            1 => Some(TrustTier::System),
+            2 => Some(TrustTier::User),
+            3 => Some(TrustTier::Untrusted),
+            _ => None,
+        }
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<CoreState>() == 64);
+    assert!(core::mem::align_of::<CoreState>() == 64);
+};
+
+/// Cache-line-aligned per-domain lock-free state and hot telemetry shadow.
+///
+/// Updated atomically on every state transition, ring enter, SQE execution, and doorbell
+/// signal so hot status checks (`OP_INSPECT`, `WaitSource::OtherDomain`) avoid scanning
+/// `KernelRuntime.domains`.
+#[repr(C, align(64))]
+pub(super) struct DomainAtomicMeta {
+    /// Non-zero exit or fatal fault marker once the domain terminates/faults (`0` while live).
+    pub(super) exit_marker: AtomicU64,
+    /// Cumulative `ring_enter` traps executed by this domain.
+    pub(super) ring_enters: AtomicU64,
+    /// Cumulative System SQEs processed for this domain.
+    pub(super) sqes_processed: AtomicU64,
+    /// Monotonic doorbell signal sequence delivered to this domain.
+    pub(super) doorbell_seq: AtomicU64,
+    /// Shadow of `Domain::inspect_state() as u8`, or [`DOMAIN_META_STATE_NONE`] if unused.
+    pub(super) state: AtomicU8,
+}
+
+impl DomainAtomicMeta {
+    pub(super) const fn new() -> Self {
+        Self {
+            exit_marker: AtomicU64::new(0),
+            ring_enters: AtomicU64::new(0),
+            sqes_processed: AtomicU64::new(0),
+            doorbell_seq: AtomicU64::new(0),
+            state: AtomicU8::new(DOMAIN_META_STATE_NONE),
+        }
+    }
+
+    #[inline]
+    pub(super) fn reset(&self, initial_state: u8) {
+        self.exit_marker.store(0, Ordering::Release);
+        self.ring_enters.store(0, Ordering::Relaxed);
+        self.sqes_processed.store(0, Ordering::Relaxed);
+        self.doorbell_seq.store(0, Ordering::Relaxed);
+        self.state.store(initial_state, Ordering::Release);
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<DomainAtomicMeta>() == 64);
+    assert!(core::mem::align_of::<DomainAtomicMeta>() == 64);
+};
+
+/// Per-CPU cache-line-aligned lock-free state array indexed by logical `cpu_id`.
+pub(super) static CORE_STATES: [CoreState; MAX_CPUS] = [const { CoreState::new() }; MAX_CPUS];
+
+/// Per-domain cache-line-aligned lock-free status & telemetry shadow indexed by `domain_id`.
+pub(super) static DOMAIN_META: [DomainAtomicMeta; MAX_DOMAINS] =
+    [const { DomainAtomicMeta::new() }; MAX_DOMAINS];
+
+/// Returns the lock-free [`DomainAtomicMeta`] shadow entry for `domain_id` if in range.
+#[inline]
+pub(super) fn domain_meta(domain_id: u32) -> Option<&'static DomainAtomicMeta> {
+    DOMAIN_META.get(domain_id as usize)
+}
+
+/// Level 1 global SMP microkernel runtime protected by [`IrqSpinLock`].
+pub(super) static SCHED: IrqSpinLock<Option<KernelRuntime>> = IrqSpinLock::new(None);
+
+/// Level 2 IPC group, doorbell routing, and standalone slab registry protected by its own
+/// [`IrqSpinLock`]. Strictly ordered after [`SCHED`] (never acquires [`SCHED`] while held).
+pub(super) static IPC_STATE: IrqSpinLock<IpcRegistry> = IrqSpinLock::new(IpcRegistry::new());
+
+/// Published once Core 0 has loaded `init.elf` into `SCHED` so AP scheduler cores can start.
+pub(super) static SCHED_READY: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free count of unowned (`running_on.is_none()`) runnable VCores across all domains.
+/// Checked by idle scheduler cores before acquiring [`SCHED`].
+pub(super) static GLOBAL_RUNNABLE_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Earliest pending timer, parked-VCore timeout, `OP_WAIT_ANY`, DMA drain, or escrow expiry
+/// deadline in monotonic nanoseconds (`u64::MAX` when no timed waiters exist).
+pub(super) static PENDING_WAIT_DEADLINES: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Monotonic wake sequence bumped whenever a VCore becomes runnable or an idle wake is issued.
+/// Used by the Dekker idle sleep protocol to prevent missed wakeups without spinning.
+pub(super) static SCHED_WAKE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Lock-free mirror of `KernelRuntime.qsbr.global_epoch()` for AP SQPOLL & idle cores.
+pub(super) static GLOBAL_QSBR_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Bitmask of scheduler cores currently sleeping in `wait_for_interrupt` (for instant IPI wakeup).
+pub(super) static IDLE_SCHED_CORES: AtomicU64 = AtomicU64::new(0);
+
+/// True while the dedicated `SQPOLL` core (Core 1) is parked in adaptive idle `wait_for_interrupt`.
+pub(super) static SQPOLL_SLEEPING: AtomicBool = AtomicBool::new(false);
+
+/// True while at least one System/Kernel domain has a pending `OP_WAIT_ANY` on console/self-ring.
+pub(super) static HAS_CONSOLE_WAITERS: AtomicBool = AtomicBool::new(false);
+
+/// True while `KernelRuntime.qsbr.pending_count() > 0` so Core 0 drains quarantined frames.
+pub(super) static PENDING_QSBR_RECLAIM: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free mirror of `IPC_STATE.ipc_groups.len()` for telemetry reads without locking `IPC_STATE`.
+pub(super) static IPC_GROUP_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Lock-free mirror of total physical pages held by `IPC_STATE.standalone_slabs`.
+pub(super) static STANDALONE_SLAB_PAGES: AtomicU64 = AtomicU64::new(0);
+
+/// Lock-free monotonic ID generators for IPC endpoints, watch generations, and standalone slabs.
+pub(super) static NEXT_ENDPOINT_ID: AtomicU64 = AtomicU64::new(1);
+pub(super) static NEXT_WATCH_GEN: AtomicU64 = AtomicU64::new(1);
+pub(super) static NEXT_SLAB_ID: AtomicU64 = AtomicU64::new(2);
+pub(super) static NEXT_SLAB_SLOT: AtomicU32 = AtomicU32::new(2);
+
+/// Inter-domain IPC groups, doorbell targets, and standalone shared buffer slabs.
+///
+/// Protected by [`IPC_STATE`] (Level 2 lock). Never acquires [`SCHED`] (Level 1).
+pub(super) struct IpcRegistry {
+    pub(super) ipc_groups: Vec<IpcGroup>,
+    pub(super) doorbells: Vec<DoorbellTarget>,
+    pub(super) standalone_slabs: Vec<StandaloneSlab>,
+}
+
+impl IpcRegistry {
+    pub(super) const fn new() -> Self {
+        Self {
+            ipc_groups: Vec::new(),
+            doorbells: Vec::new(),
+            standalone_slabs: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn sync_slab_pages(&self) {
+        let total: u64 = self.standalone_slabs.iter().map(|s| s.pages as u64).sum();
+        STANDALONE_SLAB_PAGES.store(total, Ordering::Release);
+    }
+
+    pub(super) fn get_or_create_group(&mut self, group_id: u32) -> Result<usize, i64> {
+        if let Some(pos) = self.ipc_groups.iter().position(|g| g.group_id == group_id) {
+            return Ok(pos);
+        }
+        let peer_prod_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+        let peer_cons_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+        let slab_pages = ((SLAB_SLOT_SIZE as usize) * (SLAB_SLOT_COUNT as usize)) / PAGE_SIZE;
+        let slab_pa = frame::alloc_contiguous(slab_pages).ok_or(errno::ERR_NOMEM)?;
+        let slab_meta = BufferSlabMeta::new(1, 1, slab_pa.0, SLAB_SLOT_SIZE, SLAB_SLOT_COUNT)?;
+
+        let ep_id = NEXT_ENDPOINT_ID.fetch_add(1, Ordering::Relaxed);
+
+        let db_to_consumer = self.doorbells.len();
+        let gen1 = NEXT_WATCH_GEN.fetch_add(1, Ordering::Relaxed);
+        self.doorbells.push(DoorbellTarget {
+            target_domain_id: 0,
+            watch_idx: WATCH_IDX_PEER,
+            watch_gen: gen1,
+            pending_signals: 0,
+        });
+
+        let db_to_producer = self.doorbells.len();
+        let gen2 = NEXT_WATCH_GEN.fetch_add(1, Ordering::Relaxed);
+        self.doorbells.push(DoorbellTarget {
+            target_domain_id: 0,
+            watch_idx: WATCH_IDX_PEER,
+            watch_gen: gen2,
+            pending_signals: 0,
+        });
+
+        let idx = self.ipc_groups.len();
+        self.ipc_groups.push(IpcGroup {
+            group_id,
+            peer_prod_pa,
+            peer_cons_pa,
+            slab_pa,
+            slab_meta,
+            endpoint_obj_id: ep_id,
+            producer_domain_id: None,
+            consumer_domain_id: None,
+            producer_ring_va: PEER_PROD_VA,
+            consumer_ring_va: PEER_PROD_VA,
+            db_to_consumer,
+            db_to_producer,
+            tap: None,
+        });
+        IPC_GROUP_COUNT.store(self.ipc_groups.len() as u32, Ordering::Release);
+        Ok(idx)
+    }
+
+    pub(super) fn detach_domain(&mut self, domain_id: u32) {
+        for group in &mut self.ipc_groups {
+            if group.producer_domain_id == Some(domain_id) {
+                group.producer_domain_id = None;
+                group.producer_ring_va = PEER_PROD_VA;
+                if let Some(db) = self.doorbells.get_mut(group.db_to_producer) {
+                    db.target_domain_id = 0;
+                }
+            }
+            if group.consumer_domain_id == Some(domain_id) {
+                group.consumer_domain_id = None;
+                group.consumer_ring_va = PEER_PROD_VA;
+                if let Some(db) = self.doorbells.get_mut(group.db_to_consumer) {
+                    db.target_domain_id = 0;
+                }
+            }
+        }
+    }
+
+    pub(super) fn owns_slab_frame(&self, pa: PhysAddr) -> bool {
+        self.standalone_slabs.iter().any(|s| {
+            let start = s.slab_pa.0;
+            let end = start + (s.pages * PAGE_SIZE) as u64;
+            pa.0 >= start && pa.0 < end
+        })
+    }
+
+    pub(super) fn take_slabs_for_quota(&mut self, qid: QuotaId) -> Vec<StandaloneSlab> {
+        let mut removed = Vec::new();
+        let mut j = 0usize;
+        while j < self.standalone_slabs.len() {
+            if self.standalone_slabs[j].owner_quota == qid {
+                removed.push(self.standalone_slabs.swap_remove(j));
+            } else {
+                j += 1;
+            }
+        }
+        if !removed.is_empty() {
+            self.sync_slab_pages();
+        }
+        removed
+    }
+
+    pub(super) fn remove_slab_by_id(&mut self, slab_id: u64) -> Option<StandaloneSlab> {
+        let pos = self.standalone_slabs.iter().position(|s| s.id == slab_id)?;
+        let slab = self.standalone_slabs.swap_remove(pos);
+        self.sync_slab_pages();
+        Some(slab)
+    }
+
+    pub(super) fn ipc_group_has_pending_for_domain(&self, gidx: usize, dom_id: u32) -> bool {
+        let g = &self.ipc_groups[gidx];
+        if g.producer_domain_id == Some(dom_id) {
+            let prod =
+                unsafe { &*(frame::phys_to_virt(g.peer_prod_pa) as *const ProducerControl) };
+            let cons_pa = g.tap.map(|t| t.tap_up_cons_pa).unwrap_or(g.peer_cons_pa);
+            let cons = unsafe { &*(frame::phys_to_virt(cons_pa) as *const ConsumerControl) };
+            let cq_tail = cons.cq_tail.load(Ordering::Acquire);
+            let cq_head = prod.cq_head.load(Ordering::Acquire);
+            return cq_tail != cq_head;
+        }
+        if g.consumer_domain_id == Some(dom_id) {
+            let prod_pa = g.tap.map(|t| t.tap_dn_prod_pa).unwrap_or(g.peer_prod_pa);
+            let prod = unsafe { &*(frame::phys_to_virt(prod_pa) as *const ProducerControl) };
+            let cons =
+                unsafe { &*(frame::phys_to_virt(g.peer_cons_pa) as *const ConsumerControl) };
+            let sq_tail = prod.sq_tail.load(Ordering::Acquire);
+            let sq_head = cons.sq_head.load(Ordering::Acquire);
+            return sq_tail != sq_head;
+        }
+        false
+    }
+
+    pub(super) fn is_doorbell_wait_ready(&self, db_idx: usize, dom_id: u32) -> bool {
+        if self
+            .doorbells
+            .get(db_idx)
+            .is_some_and(|d| d.pending_signals > 0)
+        {
+            return true;
+        }
+        for gidx in 0..self.ipc_groups.len() {
+            let g = &self.ipc_groups[gidx];
+            if g.db_to_consumer == db_idx || g.db_to_producer == db_idx {
+                let incoming_db = if g.producer_domain_id == Some(dom_id) {
+                    Some(g.db_to_producer)
+                } else if g.consumer_domain_id == Some(dom_id) {
+                    Some(g.db_to_consumer)
+                } else {
+                    None
+                };
+                if let Some(in_db) = incoming_db {
+                    if self
+                        .doorbells
+                        .get(in_db)
+                        .is_some_and(|d| d.pending_signals > 0)
+                    {
+                        return true;
+                    }
+                }
+                if self.ipc_group_has_pending_for_domain(gidx, dom_id) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(super) fn is_endpoint_ring_ready(&self, ep_id: u64, dom_id: u32) -> bool {
+        for gidx in 0..self.ipc_groups.len() {
+            if self.ipc_groups[gidx].endpoint_obj_id == ep_id
+                && self.ipc_group_has_pending_for_domain(gidx, dom_id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn consume_doorbell_ready(&mut self, db_idx: usize, dom_id: u32) {
+        if let Some(d) = self.doorbells.get_mut(db_idx) {
+            if d.pending_signals > 0 {
+                d.pending_signals = 0;
+            }
+        }
+        for gidx in 0..self.ipc_groups.len() {
+            let g = &self.ipc_groups[gidx];
+            if g.db_to_consumer == db_idx || g.db_to_producer == db_idx {
+                let incoming_db = if g.producer_domain_id == Some(dom_id) {
+                    Some(g.db_to_producer)
+                } else if g.consumer_domain_id == Some(dom_id) {
+                    Some(g.db_to_consumer)
+                } else {
+                    None
+                };
+                if let Some(in_db) = incoming_db {
+                    if let Some(d) = self.doorbells.get_mut(in_db) {
+                        d.pending_signals = 0;
+                    }
+                }
+            }
+        }
+    }
+}

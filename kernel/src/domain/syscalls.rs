@@ -17,19 +17,24 @@ use cairn_core::qsbr::RetiredItem;
 use cairn_core::quota::QuotaId;
 use cairn_rt::{ACTIVE_BITMAP_WORDS, USER_BOOTSTRAP_VA};
 
-use crate::arch::MapFlags;
+use crate::arch::{MAX_CPUS, MapFlags};
 use crate::arch::user::UserContext;
 use crate::boot;
 use crate::hw;
 use crate::mm::frame;
 use crate::sqpoll;
 
-use super::scheduler::{wake_idle_scheduler_core, wake_sqpoll_core};
+use super::scheduler::{
+    wake_idle_scheduler_core, wake_idle_scheduler_core_prefer, wake_sqpoll_core,
+};
+use super::state::{
+    CORE_STATES, DOMAIN_META_STATE_NONE, IPC_STATE, NEXT_WATCH_GEN, domain_meta,
+};
 use super::{
-    CONSOLE_WRITE_FLAG_INLINE, DOMAIN_STATE_FAULTED, IrqWatch, KernelRuntime, MAX_CONSOLE_RX_BUF,
-    MAX_PENDING_WAIT_ANY, MAX_USER_VA_END, MAX_VCORES_PER_DOMAIN, PendingWaitAny,
-    SPAWN_ROLE_STANDALONE, SYS_CQ_LEN, SYS_SQ_LEN, VCoreSlot, VCoreState, WaitSource,
-    validate_user_va_range,
+    CONSOLE_WRITE_FLAG_INLINE, DOMAIN_STATE_EXITED, DOMAIN_STATE_FAULTED, DOMAIN_STATE_PARKED,
+    DOMAIN_STATE_RUNNING, IrqWatch, KernelRuntime, MAX_CONSOLE_RX_BUF, MAX_PENDING_WAIT_ANY,
+    MAX_USER_VA_END, MAX_VCORES_PER_DOMAIN, PendingWaitAny, SPAWN_ROLE_STANDALONE, SYS_CQ_LEN,
+    SYS_SQ_LEN, VCoreSlot, VCoreState, WaitSource, validate_user_va_range,
 };
 
 impl KernelRuntime {
@@ -60,6 +65,9 @@ impl KernelRuntime {
                 .telemetry()
                 .sqes_processed
                 .fetch_add(1, Ordering::Relaxed);
+            if let Some(meta) = domain_meta(dom_id) {
+                meta.sqes_processed.fetch_add(1, Ordering::Relaxed);
+            }
             let ts = self.domain_timestamp_ns(domain_idx);
             emit_flight(
                 self.domains[domain_idx].flight_page(),
@@ -520,10 +528,16 @@ impl KernelRuntime {
                 if vidx < self.domains[didx].vcores.len() {
                     self.domains[didx].vcores[vidx].state = VCoreState::Dead;
                     if let Some(cpu) = self.domains[didx].vcores[vidx].running_on {
+                        if (cpu as usize) < MAX_CPUS {
+                            CORE_STATES[cpu as usize]
+                                .need_resched
+                                .store(true, Ordering::Release);
+                        }
                         if cpu != me_cpu {
                             crate::arch::send_ipi(cpu);
                         }
                     }
+                    self.sync_domain_meta(didx);
                 }
             }
         }
@@ -542,8 +556,7 @@ impl KernelRuntime {
             }
         }
         for slab_id in revoked_slabs {
-            if let Some(pos) = self.standalone_slabs.iter().position(|s| s.id == slab_id) {
-                let slab = self.standalone_slabs.swap_remove(pos);
+            if let Some(slab) = IPC_STATE.lock().remove_slab_by_id(slab_id) {
                 let refund_bytes = (slab.pages * PAGE_SIZE) as u64;
                 self.qsbr.retire(RetiredItem::QuarantinedFrame {
                     phys: slab.slab_pa.0,
@@ -554,6 +567,9 @@ impl KernelRuntime {
         }
         for ep_id in revoked_endpoints {
             let _ = self.escrow.purge_endpoint(ep_id);
+        }
+        if self.escrow.is_empty() {
+            self.earliest_escrow_expiry_ns = u64::MAX;
         }
         for (dom_id, hw_irq) in revoked_irqs {
             self.irq_watches
@@ -621,6 +637,9 @@ impl KernelRuntime {
                         now_ns,
                         DEFAULT_DMA_DRAIN_WINDOW_NS,
                     );
+                    let drain_dl = now_ns.saturating_add(DEFAULT_DMA_DRAIN_WINDOW_NS);
+                    self.earliest_dma_drain_deadline_ns =
+                        self.earliest_dma_drain_deadline_ns.min(drain_dl);
                     if let Some(owner_idx) = self.find_domain_idx(owner_id) {
                         if !self.domains[owner_idx].is_dead() {
                             let revoke_cqe = Cqe {
@@ -712,8 +731,7 @@ impl KernelRuntime {
         let dom_id = self.domains[domain_idx].id;
         self.irq_watches
             .retain(|w| !(w.domain_id == dom_id && w.hw_irq == hw_irq));
-        let watch_gen = self.next_watch_gen;
-        self.next_watch_gen += 1;
+        let watch_gen = NEXT_WATCH_GEN.fetch_add(1, Ordering::Relaxed);
         self.irq_watches.push(IrqWatch {
             hw_irq,
             domain_id: dom_id,
@@ -759,80 +777,17 @@ impl KernelRuntime {
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 
-    fn ipc_group_has_pending_for_domain(&self, gidx: usize, dom_id: u32) -> bool {
-        let g = &self.ipc_groups[gidx];
-        if g.producer_domain_id == Some(dom_id) {
-            let prod =
-                unsafe { &*(frame::phys_to_virt(g.peer_prod_pa) as *const ProducerControl) };
-            let cons_pa = g.tap.map(|t| t.tap_up_cons_pa).unwrap_or(g.peer_cons_pa);
-            let cons = unsafe { &*(frame::phys_to_virt(cons_pa) as *const ConsumerControl) };
-            let cq_tail = cons.cq_tail.load(Ordering::Acquire);
-            let cq_head = prod.cq_head.load(Ordering::Acquire);
-            return cq_tail != cq_head;
-        }
-        if g.consumer_domain_id == Some(dom_id) {
-            let prod_pa = g.tap.map(|t| t.tap_dn_prod_pa).unwrap_or(g.peer_prod_pa);
-            let prod = unsafe { &*(frame::phys_to_virt(prod_pa) as *const ProducerControl) };
-            let cons =
-                unsafe { &*(frame::phys_to_virt(g.peer_cons_pa) as *const ConsumerControl) };
-            let sq_tail = prod.sq_tail.load(Ordering::Acquire);
-            let sq_head = cons.sq_head.load(Ordering::Acquire);
-            return sq_tail != sq_head;
-        }
-        false
-    }
-
     fn is_wait_source_ready(&mut self, domain_idx: usize, source: WaitSource) -> bool {
         let dom_id = self.domains[domain_idx].id;
         match source {
             WaitSource::None => false,
-            WaitSource::Doorbell(db_idx) => {
-                if self
-                    .doorbells
-                    .get(db_idx)
-                    .is_some_and(|d| d.pending_signals > 0)
-                {
-                    return true;
-                }
-                for gidx in 0..self.ipc_groups.len() {
-                    let g = &self.ipc_groups[gidx];
-                    if g.db_to_consumer == db_idx || g.db_to_producer == db_idx {
-                        let incoming_db = if g.producer_domain_id == Some(dom_id) {
-                            Some(g.db_to_producer)
-                        } else if g.consumer_domain_id == Some(dom_id) {
-                            Some(g.db_to_consumer)
-                        } else {
-                            None
-                        };
-                        if let Some(in_db) = incoming_db {
-                            if self
-                                .doorbells
-                                .get(in_db)
-                                .is_some_and(|d| d.pending_signals > 0)
-                            {
-                                return true;
-                            }
-                        }
-                        if self.ipc_group_has_pending_for_domain(gidx, dom_id) {
-                            return true;
-                        }
-                    }
-                }
-                false
-            }
+            WaitSource::Doorbell(db_idx) => IPC_STATE.lock().is_doorbell_wait_ready(db_idx, dom_id),
             WaitSource::Irq(hw_irq) => self.pending_irqs.contains(&hw_irq),
             WaitSource::CapEndpoint(ep_id) => {
                 if self.escrow.pending_for_endpoint(ep_id) > 0 {
                     return true;
                 }
-                for gidx in 0..self.ipc_groups.len() {
-                    if self.ipc_groups[gidx].endpoint_obj_id == ep_id
-                        && self.ipc_group_has_pending_for_domain(gidx, dom_id)
-                    {
-                        return true;
-                    }
-                }
-                false
+                IPC_STATE.lock().is_endpoint_ring_ready(ep_id, dom_id)
             }
             WaitSource::SystemRing => {
                 if self.domains[domain_idx].unread_cqes() > 0 {
@@ -843,13 +798,27 @@ impl KernelRuntime {
             WaitSource::SelfConsole => {
                 self.domains[domain_idx].trust_tier <= TrustTier::System && self.poll_console_rx()
             }
-            WaitSource::OtherDomain(target_id) => match self.find_domain_idx(target_id) {
-                None => true,
-                Some(tidx) => {
-                    self.domains[tidx].is_dead()
-                        || self.domains[tidx].inspect_state() == DOMAIN_STATE_FAULTED
+            WaitSource::OtherDomain(target_id) => {
+                if let Some(meta) = domain_meta(target_id) {
+                    if meta.exit_marker.load(Ordering::Acquire) != 0 {
+                        return true;
+                    }
+                    let st = meta.state.load(Ordering::Acquire);
+                    if st == DOMAIN_STATE_EXITED as u8 || st == DOMAIN_STATE_FAULTED as u8 {
+                        return true;
+                    }
+                    if st == DOMAIN_STATE_RUNNING as u8 || st == DOMAIN_STATE_PARKED as u8 {
+                        return false;
+                    }
                 }
-            },
+                match self.find_domain_idx(target_id) {
+                    None => true,
+                    Some(tidx) => {
+                        self.domains[tidx].is_dead()
+                            || self.domains[tidx].inspect_state() == DOMAIN_STATE_FAULTED
+                    }
+                }
+            }
         }
     }
 
@@ -860,33 +829,23 @@ impl KernelRuntime {
         mask: u32,
     ) {
         let dom_id = self.domains[domain_idx].id;
+        let mut any_doorbell = false;
+        for (i, &source) in sources.iter().enumerate() {
+            if (mask & (1u32 << i)) != 0 && matches!(source, WaitSource::Doorbell(_)) {
+                any_doorbell = true;
+                break;
+            }
+        }
+        if !any_doorbell {
+            return;
+        }
+        let mut ipc = IPC_STATE.lock();
         for (i, &source) in sources.iter().enumerate() {
             if (mask & (1u32 << i)) == 0 {
                 continue;
             }
             if let WaitSource::Doorbell(db_idx) = source {
-                if let Some(d) = self.doorbells.get_mut(db_idx) {
-                    if d.pending_signals > 0 {
-                        d.pending_signals = 0;
-                    }
-                }
-                for gidx in 0..self.ipc_groups.len() {
-                    let g = &self.ipc_groups[gidx];
-                    if g.db_to_consumer == db_idx || g.db_to_producer == db_idx {
-                        let incoming_db = if g.producer_domain_id == Some(dom_id) {
-                            Some(g.db_to_producer)
-                        } else if g.consumer_domain_id == Some(dom_id) {
-                            Some(g.db_to_consumer)
-                        } else {
-                            None
-                        };
-                        if let Some(in_db) = incoming_db {
-                            if let Some(d) = self.doorbells.get_mut(in_db) {
-                                d.pending_signals = 0;
-                            }
-                        }
-                    }
-                }
+                ipc.consume_doorbell_ready(db_idx, dom_id);
             }
         }
     }
@@ -993,7 +952,7 @@ impl KernelRuntime {
             sources[i] = match entry.kind {
                 CapKind::Doorbell => {
                     let db_idx = entry.object_id as usize;
-                    if db_idx >= self.doorbells.len() {
+                    if db_idx >= IPC_STATE.lock().doorbells.len() {
                         return Some(Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0));
                     }
                     WaitSource::Doorbell(db_idx)
@@ -1195,6 +1154,7 @@ impl KernelRuntime {
             None,
         ) {
             Ok((vcore_cap, _)) => {
+                self.sync_domain_meta(tidx);
                 wake_idle_scheduler_core(crate::arch::current_cpu().cpu_id);
                 Cqe {
                     user_data: sqe.user_data,
@@ -1248,6 +1208,7 @@ impl KernelRuntime {
         self.domains[tidx].vcores[0].ctx =
             UserContext::new(entry_va, sp, USER_BOOTSTRAP_VA as u64);
         self.domains[tidx].vcores[0].state = VCoreState::Runnable;
+        self.sync_domain_meta(tidx);
         wake_idle_scheduler_core(crate::arch::current_cpu().cpu_id);
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
@@ -1274,10 +1235,16 @@ impl KernelRuntime {
         let vc = &mut self.domains[tidx].vcores[vcore_idx];
         vc.state = VCoreState::Dead;
         if let Some(cpu) = vc.running_on {
+            if (cpu as usize) < MAX_CPUS {
+                CORE_STATES[cpu as usize]
+                    .need_resched
+                    .store(true, Ordering::Release);
+            }
             if cpu != me_cpu {
                 crate::arch::send_ipi(cpu);
             }
         }
+        self.sync_domain_meta(tidx);
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 
@@ -1324,9 +1291,14 @@ impl KernelRuntime {
             return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
         };
         let dom = &self.domains[tidx];
+        let state = domain_meta(dom.id)
+            .map(|m| m.state.load(Ordering::Acquire))
+            .filter(|&s| s != DOMAIN_META_STATE_NONE)
+            .map(|s| s as i64)
+            .unwrap_or_else(|| dom.inspect_state());
         Cqe {
             user_data: sqe.user_data,
-            result: dom.inspect_state(),
+            result: state,
             flags: 0,
             aux32: dom.id,
             aux64: dom.last_nop_user_data,
@@ -1589,15 +1561,20 @@ impl KernelRuntime {
                         victims.len() as u64,
                     );
                     let mut woke = false;
+                    let mut pref_cpu = None;
                     for vc in &mut self.domains[vidx].vcores {
                         if matches!(vc.state, VCoreState::Parked { .. }) {
                             vc.state = VCoreState::Runnable;
                             vc.ctx.set_return(errno::ERR_DEADLOCK);
+                            if pref_cpu.is_none() {
+                                pref_cpu = vc.last_cpu;
+                            }
                             woke = true;
                         }
                     }
                     if woke {
-                        wake_idle_scheduler_core(me);
+                        self.sync_domain_meta(vidx);
+                        wake_idle_scheduler_core_prefer(me, pref_cpu);
                     }
                 }
             }

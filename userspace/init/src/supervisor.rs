@@ -14,7 +14,9 @@ use cairn_fs::virtio::DMA_LEN;
 use cairn_fs::{FatKind, FatVolume, VirtioBlkDriver, VirtioRngDriver};
 use cairn_net::{DMA_LEN as NET_DMA_LEN, NetConfig, NetStack, VirtioNetDriver};
 use cairn_rt::{RingConsumer, RingProducer};
-use cairn_sh::{ShellHost, domain_state_name, iommu_kind_name, trust_tier_name};
+use cairn_sh::{
+    BootNode, ShellHost, domain_state_name, iommu_kind_name, parse_boot_tree, trust_tier_name,
+};
 use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes};
 use cairn_store::CairnStore;
 use cairn_svc::{BlkServiceClient, BrokerClient, BrokerRecord, TtyServiceClient};
@@ -248,6 +250,34 @@ pub(crate) fn unmap_blk_svc_ring(sys: &mut SystemRing, next_ud: &mut u64) {
     unmap_peer_ring(sys, next_ud, BLK_SVC_RING_VA);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RestartPolicy {
+    Never,
+    OnFault,
+    Always,
+}
+
+impl RestartPolicy {
+    pub(crate) fn from_str(raw: &str) -> Self {
+        match raw {
+            "always" => Self::Always,
+            "on-fault" => Self::OnFault,
+            _ => Self::Never,
+        }
+    }
+
+    pub(crate) fn should_restart_for_state(self, state: i64) -> bool {
+        match self {
+            Self::Never => false,
+            Self::OnFault | Self::Always => {
+                state == domain_state::FAULTED || state == domain_state::EXITED
+            }
+        }
+    }
+}
+
+pub(crate) const DEFAULT_MAX_SUPERVISED_RESTARTS: u32 = 5;
+
 pub(crate) struct TrackedDomain {
     pub(crate) alias: String,
     pub(crate) cap_id: CapId,
@@ -255,6 +285,23 @@ pub(crate) struct TrackedDomain {
     pub(crate) trust_tier: TrustTier,
     pub(crate) quota_cap: Option<CapId>,
     pub(crate) launch_env: Vec<(String, String)>,
+    pub(crate) elf_name: Option<String>,
+    pub(crate) quota_bytes: u64,
+    pub(crate) restart_policy: RestartPolicy,
+    pub(crate) restarts: u32,
+    pub(crate) max_restarts: u32,
+}
+
+fn find_boot_node<'a>(nodes: &'a [BootNode], name: &str) -> Option<&'a BootNode> {
+    for node in nodes {
+        if node.name == name {
+            return Some(node);
+        }
+        if let Some(found) = find_boot_node(&node.children, name) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 pub(crate) fn ensure_blk_opt(
@@ -370,173 +417,42 @@ pub(crate) fn fat_kind_name(kind: FatKind) -> &'static str {
 }
 
 impl InitShellHost {
-    pub(crate) fn autostart_boot_tree_services(&mut self) {
-        let mut broker_dom_id: u32 = 0;
-        let mut tty_dom_id: u32 = 0;
-
-        // 1. Autostart out-of-process brokerd.elf on BROKER_IPC_GROUP.
-        if self.broker.is_none()
-            && let Some(elf_bytes) = self.archive.find("brokerd.elf")
-        {
-            let attach_res = {
-                let sys = self.sys.as_mut().expect("SystemRing missing");
-                attach_producer_ring(sys, &mut self.next_ud, BROKER_IPC_GROUP, BROKER_RING_VA)
-            };
-            if let Ok((prod, slab, db_cap)) = attach_res {
-                let ud_qs = self.alloc_ud();
-                if self
-                    .submit(sqe_quota_split(
-                        CapId::SELF_QUOTA,
-                        CHILD_DOMAIN_QUOTA_BYTES,
-                        CAP_SHELL_BROKER_QUOTA,
-                        ud_qs,
-                    ))
-                    .is_ok()
-                {
-                    let cfg = SpawnConfig {
-                        quota_cap: CAP_SHELL_BROKER_QUOTA,
-                        trust_tier: TrustTier::System,
-                        ipc_group: BROKER_IPC_GROUP,
-                        role: spawn_role::IPC_CONSUMER,
-                        loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
-                    };
-                    let spawn_res = {
-                        let sys = self.sys.as_mut().expect("SystemRing missing");
-                        spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
-                    };
-                    if let Ok((dom_cap, dom_id)) = spawn_res {
-                        broker_dom_id = dom_id;
-                        self.broker = Some((BrokerClient::new(prod, slab, db_cap), dom_cap, db_cap));
-                        self.tracked.push(TrackedDomain {
-                            alias: String::from("brokerd"),
-                            cap_id: dom_cap,
-                            domain_id: dom_id,
-                            trust_tier: TrustTier::System,
-                            quota_cap: Some(CAP_SHELL_BROKER_QUOTA),
-                            launch_env: Vec::new(),
-                        });
-                    } else {
-                        let ud_q = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            CAP_SHELL_BROKER_QUOTA,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_q,
-                        ));
-                        let ud_db = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            db_cap,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_db,
-                        ));
-                        let sys = self.sys.as_mut().expect("SystemRing missing");
-                        unmap_peer_ring(sys, &mut self.next_ud, BROKER_RING_VA);
-                    }
-                } else {
-                    let ud_db = self.alloc_ud();
-                    let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
-                    let sys = self.sys.as_mut().expect("SystemRing missing");
-                    unmap_peer_ring(sys, &mut self.next_ud, BROKER_RING_VA);
-                }
-            }
+    fn find_archive_elf(&self, name: &str) -> Option<&'static [u8]> {
+        if let Some(bytes) = self.archive.find(name) {
+            return Some(bytes);
         }
-
-        // 2. Autostart out-of-process tty-svc.elf on TTY_SVC_IPC_GROUP and attach console IRQ.
-        if self.tty.is_none()
-            && let Some(elf_bytes) = self.archive.find("tty-svc.elf")
-        {
-            let attach_res = {
-                let sys = self.sys.as_mut().expect("SystemRing missing");
-                attach_producer_ring(sys, &mut self.next_ud, TTY_SVC_IPC_GROUP, TTY_SVC_RING_VA)
-            };
-            if let Ok((prod, slab, db_cap)) = attach_res {
-                let ud_qs = self.alloc_ud();
-                if self
-                    .submit(sqe_quota_split(
-                        CapId::SELF_QUOTA,
-                        CHILD_DOMAIN_QUOTA_BYTES,
-                        CAP_SHELL_TTY_QUOTA,
-                        ud_qs,
-                    ))
-                    .is_ok()
-                {
-                    let cfg = SpawnConfig {
-                        quota_cap: CAP_SHELL_TTY_QUOTA,
-                        trust_tier: TrustTier::System,
-                        ipc_group: TTY_SVC_IPC_GROUP,
-                        role: spawn_role::IPC_CONSUMER,
-                        loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
-                    };
-                    let spawn_res = {
-                        let sys = self.sys.as_mut().expect("SystemRing missing");
-                        spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
-                    };
-                    if let Ok((dom_cap, dom_id)) = spawn_res {
-                        let mut tty_client = TtyServiceClient::new(prod, slab, db_cap);
-                        let irq_ok = {
-                            let sys = self.sys.as_mut().expect("SystemRing missing");
-                            tty_client.attach_irq(sys).is_ok()
-                        };
-                        if irq_ok {
-                            tty_dom_id = dom_id;
-                            self.tty = Some((tty_client, dom_cap, db_cap));
-                            self.tracked.push(TrackedDomain {
-                                alias: String::from("tty0"),
-                                cap_id: dom_cap,
-                                domain_id: dom_id,
-                                trust_tier: TrustTier::System,
-                                quota_cap: Some(CAP_SHELL_TTY_QUOTA),
-                                launch_env: Vec::new(),
-                            });
-                        } else {
-                            let sys = self.sys.as_mut().expect("SystemRing missing");
-                            let _ = tty_client.shutdown_service(sys);
-                            let ud_d = self.alloc_ud();
-                            let _ = self.submit(sqe_cap_revoke(
-                                dom_cap,
-                                sqe_flags::FORCE_CASCADE,
-                                ud_d,
-                            ));
-                            let ud_q = self.alloc_ud();
-                            let _ = self.submit(sqe_cap_revoke(
-                                CAP_SHELL_TTY_QUOTA,
-                                sqe_flags::FORCE_CASCADE,
-                                ud_q,
-                            ));
-                            let ud_db = self.alloc_ud();
-                            let _ = self.submit(sqe_cap_revoke(
-                                db_cap,
-                                sqe_flags::FORCE_CASCADE,
-                                ud_db,
-                            ));
-                            let sys = self.sys.as_mut().expect("SystemRing missing");
-                            unmap_peer_ring(sys, &mut self.next_ud, TTY_SVC_RING_VA);
-                        }
-                    } else {
-                        let ud_q = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            CAP_SHELL_TTY_QUOTA,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_q,
-                        ));
-                        let ud_db = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            db_cap,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_db,
-                        ));
-                        let sys = self.sys.as_mut().expect("SystemRing missing");
-                        unmap_peer_ring(sys, &mut self.next_ud, TTY_SVC_RING_VA);
-                    }
-                } else {
-                    let ud_db = self.alloc_ud();
-                    let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
-                    let sys = self.sys.as_mut().expect("SystemRing missing");
-                    unmap_peer_ring(sys, &mut self.next_ud, TTY_SVC_RING_VA);
-                }
-            }
+        if let Some(stem) = name.strip_suffix(".elf") {
+            self.archive.find(stem)
+        } else {
+            let with_ext = format!("{name}.elf");
+            self.archive.find(&with_ext)
         }
+    }
 
-        // 3. Register core boot-tree services in brokerd.
+    fn boot_tree_service_policy(&self, name: &str, default_policy: RestartPolicy) -> (RestartPolicy, u64) {
+        let Some(bytes) = self.archive.find("boot.tree") else {
+            return (default_policy, CHILD_DOMAIN_QUOTA_BYTES);
+        };
+        let Ok(src) = core::str::from_utf8(bytes) else {
+            return (default_policy, CHILD_DOMAIN_QUOTA_BYTES);
+        };
+        let Ok(roots) = parse_boot_tree(src) else {
+            return (default_policy, CHILD_DOMAIN_QUOTA_BYTES);
+        };
+        match find_boot_node(&roots, name) {
+            Some(node) => (
+                RestartPolicy::from_str(&node.restart),
+                if node.quota_bytes > 0 {
+                    node.quota_bytes.max(CHILD_DOMAIN_QUOTA_BYTES)
+                } else {
+                    CHILD_DOMAIN_QUOTA_BYTES
+                },
+            ),
+            None => (default_policy, CHILD_DOMAIN_QUOTA_BYTES),
+        }
+    }
+
+    fn register_core_broker_records(&mut self, broker_dom_id: u32, tty_dom_id: u32) {
         if let Some((broker, _, _)) = self.broker.as_mut() {
             let init_dom_id = self.boot.domain_id;
             let records = [
@@ -594,6 +510,331 @@ impl InitShellHost {
                 let _ = broker.register(sys, rec);
             }
         }
+    }
+
+    fn spawn_brokerd_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
+        let elf_bytes = self.find_archive_elf("brokerd")?;
+        let attach_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            attach_producer_ring(sys, &mut self.next_ud, BROKER_IPC_GROUP, BROKER_RING_VA)
+        };
+        let (prod, slab, db_cap) = attach_res.ok()?;
+        let ud_qs = self.alloc_ud();
+        if self
+            .submit(sqe_quota_split(
+                CapId::SELF_QUOTA,
+                quota_bytes,
+                CAP_SHELL_BROKER_QUOTA,
+                ud_qs,
+            ))
+            .is_err()
+        {
+            let ud_db = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut self.next_ud, BROKER_RING_VA);
+            return None;
+        }
+        let cfg = SpawnConfig {
+            quota_cap: CAP_SHELL_BROKER_QUOTA,
+            trust_tier: TrustTier::System,
+            ipc_group: BROKER_IPC_GROUP,
+            role: spawn_role::IPC_CONSUMER,
+            loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
+        };
+        let spawn_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+        };
+        if let Ok((dom_cap, dom_id)) = spawn_res {
+            self.broker = Some((BrokerClient::new(prod, slab, db_cap), dom_cap, db_cap));
+            Some((dom_cap, dom_id))
+        } else {
+            let ud_q = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(
+                CAP_SHELL_BROKER_QUOTA,
+                sqe_flags::FORCE_CASCADE,
+                ud_q,
+            ));
+            let ud_db = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut self.next_ud, BROKER_RING_VA);
+            None
+        }
+    }
+
+    fn spawn_tty_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
+        let elf_bytes = self.find_archive_elf("tty-svc")?;
+        let attach_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            attach_producer_ring(sys, &mut self.next_ud, TTY_SVC_IPC_GROUP, TTY_SVC_RING_VA)
+        };
+        let (prod, slab, db_cap) = attach_res.ok()?;
+        let ud_qs = self.alloc_ud();
+        if self
+            .submit(sqe_quota_split(
+                CapId::SELF_QUOTA,
+                quota_bytes,
+                CAP_SHELL_TTY_QUOTA,
+                ud_qs,
+            ))
+            .is_err()
+        {
+            let ud_db = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut self.next_ud, TTY_SVC_RING_VA);
+            return None;
+        }
+        let cfg = SpawnConfig {
+            quota_cap: CAP_SHELL_TTY_QUOTA,
+            trust_tier: TrustTier::System,
+            ipc_group: TTY_SVC_IPC_GROUP,
+            role: spawn_role::IPC_CONSUMER,
+            loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
+        };
+        let spawn_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+        };
+        if let Ok((dom_cap, dom_id)) = spawn_res {
+            let mut tty_client = TtyServiceClient::new(prod, slab, db_cap);
+            let irq_ok = {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                tty_client.attach_irq(sys).is_ok()
+            };
+            if irq_ok {
+                self.tty = Some((tty_client, dom_cap, db_cap));
+                return Some((dom_cap, dom_id));
+            }
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = tty_client.shutdown_service(sys);
+            let ud_d = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
+        }
+        let ud_q = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(
+            CAP_SHELL_TTY_QUOTA,
+            sqe_flags::FORCE_CASCADE,
+            ud_q,
+        ));
+        let ud_db = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+        let sys = self.sys.as_mut().expect("SystemRing missing");
+        unmap_peer_ring(sys, &mut self.next_ud, TTY_SVC_RING_VA);
+        None
+    }
+
+    pub(crate) fn autostart_boot_tree_services(&mut self) {
+        let mut broker_dom_id: u32 = 0;
+        let mut tty_dom_id: u32 = 0;
+
+        // 1. Autostart out-of-process brokerd on BROKER_IPC_GROUP.
+        if self.broker.is_none() {
+            let (policy, quota_bytes) =
+                self.boot_tree_service_policy("brokerd", RestartPolicy::OnFault);
+            if let Some((dom_cap, dom_id)) = self.spawn_brokerd_instance(quota_bytes) {
+                broker_dom_id = dom_id;
+                self.tracked.push(TrackedDomain {
+                    alias: String::from("brokerd"),
+                    cap_id: dom_cap,
+                    domain_id: dom_id,
+                    trust_tier: TrustTier::System,
+                    quota_cap: Some(CAP_SHELL_BROKER_QUOTA),
+                    launch_env: Vec::new(),
+                    elf_name: Some(String::from("brokerd")),
+                    quota_bytes,
+                    restart_policy: policy,
+                    restarts: 0,
+                    max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
+                });
+            }
+        }
+
+        // 2. Autostart out-of-process tty-svc on TTY_SVC_IPC_GROUP and attach console IRQ.
+        if self.tty.is_none() {
+            let (policy, quota_bytes) =
+                self.boot_tree_service_policy("tty0", RestartPolicy::OnFault);
+            if let Some((dom_cap, dom_id)) = self.spawn_tty_svc_instance(quota_bytes) {
+                tty_dom_id = dom_id;
+                self.tracked.push(TrackedDomain {
+                    alias: String::from("tty0"),
+                    cap_id: dom_cap,
+                    domain_id: dom_id,
+                    trust_tier: TrustTier::System,
+                    quota_cap: Some(CAP_SHELL_TTY_QUOTA),
+                    launch_env: Vec::new(),
+                    elf_name: Some(String::from("tty-svc")),
+                    quota_bytes,
+                    restart_policy: policy,
+                    restarts: 0,
+                    max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
+                });
+            }
+        }
+
+        // 3. Register core boot-tree services in brokerd.
+        self.register_core_broker_records(broker_dom_id, tty_dom_id);
+    }
+
+    /// Inspects all supervised [`TrackedDomain`] entries whose restart policy is
+    /// `always` or `on-fault`. Whenever a tracked service transitions to `FAULTED` or
+    /// unexpected `EXITED` (with `restarts < max_restarts`), automatically revokes the
+    /// dead capability, respawns the service from `initrd.tar`, updates `TrackedDomain`,
+    /// and logs `[supervisor] restarted '<name>' (attempt N/M)`.
+    pub(crate) fn poll_supervised_restarts(&mut self) -> usize {
+        let mut candidates: Vec<usize> = Vec::new();
+        for (idx, dom) in self.tracked.iter().enumerate() {
+            if dom.cap_id == CapId::SELF_DOMAIN
+                || dom.restart_policy == RestartPolicy::Never
+                || dom.restarts >= dom.max_restarts
+                || dom.elf_name.is_none()
+            {
+                continue;
+            }
+            candidates.push(idx);
+        }
+
+        let mut restarted_count = 0usize;
+        for idx in candidates {
+            let (alias, dead_cap, tier, old_quota_cap, elf_name, quota_bytes, policy, restarts, max_restarts) = {
+                let Some(d) = self.tracked.get(idx) else {
+                    continue;
+                };
+                let Some(ref elf) = d.elf_name else {
+                    continue;
+                };
+                (
+                    d.alias.clone(),
+                    d.cap_id,
+                    d.trust_tier,
+                    d.quota_cap,
+                    elf.clone(),
+                    d.quota_bytes.max(CHILD_DOMAIN_QUOTA_BYTES),
+                    d.restart_policy,
+                    d.restarts,
+                    d.max_restarts,
+                )
+            };
+
+            let ud_ins = self.alloc_ud();
+            let state = match self.submit(sqe_inspect_domain(dead_cap, ud_ins)) {
+                Ok(cqe) => cqe.result,
+                Err(_) => domain_state::EXITED,
+            };
+            if !policy.should_restart_for_state(state) {
+                continue;
+            }
+
+            let attempt = restarts.saturating_add(1);
+            let respawned: Option<(CapId, u32, Option<CapId>)> = if alias == "brokerd" {
+                if let Some((_, old_dom, old_db)) = self.broker.take() {
+                    let ud_d = self.alloc_ud();
+                    let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
+                    let ud_db = self.alloc_ud();
+                    let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
+                    let ud_q = self.alloc_ud();
+                    let _ = self.submit(sqe_cap_revoke(
+                        CAP_SHELL_BROKER_QUOTA,
+                        sqe_flags::FORCE_CASCADE,
+                        ud_q,
+                    ));
+                    let sys = self.sys.as_mut().expect("SystemRing missing");
+                    unmap_peer_ring(sys, &mut self.next_ud, BROKER_RING_VA);
+                } else {
+                    let ud_d = self.alloc_ud();
+                    let _ = self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
+                }
+                self.spawn_brokerd_instance(quota_bytes).map(|(cap, dom_id)| {
+                    let tty_dom_id = self
+                        .tracked
+                        .iter()
+                        .find(|d| d.alias == "tty0")
+                        .map(|d| d.domain_id)
+                        .unwrap_or(0);
+                    self.register_core_broker_records(dom_id, tty_dom_id);
+                    (cap, dom_id, Some(CAP_SHELL_BROKER_QUOTA))
+                })
+            } else if alias == "tty0" {
+                if let Some((_, old_dom, old_db)) = self.tty.take() {
+                    let ud_d = self.alloc_ud();
+                    let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
+                    let ud_db = self.alloc_ud();
+                    let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
+                    let ud_q = self.alloc_ud();
+                    let _ = self.submit(sqe_cap_revoke(
+                        CAP_SHELL_TTY_QUOTA,
+                        sqe_flags::FORCE_CASCADE,
+                        ud_q,
+                    ));
+                    let sys = self.sys.as_mut().expect("SystemRing missing");
+                    unmap_peer_ring(sys, &mut self.next_ud, TTY_SVC_RING_VA);
+                } else {
+                    let ud_d = self.alloc_ud();
+                    let _ = self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
+                }
+                self.spawn_tty_svc_instance(quota_bytes)
+                    .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SHELL_TTY_QUOTA)))
+            } else {
+                // Standalone supervised service: revoke dead cap + old quota, then respawn from initrd.
+                let ud_d = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
+                if let Some(qcap) = old_quota_cap {
+                    let ud_q = self.alloc_ud();
+                    let _ = self.submit(sqe_cap_revoke(qcap, sqe_flags::FORCE_CASCADE, ud_q));
+                }
+                let elf_bytes = self.find_archive_elf(&elf_name);
+                let quota_slot = old_quota_cap.or_else(|| self.alloc_shell_quota_slot().ok());
+                match (elf_bytes, quota_slot) {
+                    (Some(bytes), Some(qslot)) => {
+                        let ud_qs = self.alloc_ud();
+                        if self
+                            .submit(sqe_quota_split(CapId::SELF_QUOTA, quota_bytes, qslot, ud_qs))
+                            .is_ok()
+                        {
+                            let cfg = SpawnConfig::standalone(qslot, tier);
+                            let spawn_res = {
+                                let sys = self.sys.as_mut().expect("SystemRing missing");
+                                spawn_elf_from_bytes(sys, bytes, cfg, &mut self.next_ud)
+                            };
+                            match spawn_res {
+                                Ok((cap, dom_id)) => Some((cap, dom_id, Some(qslot))),
+                                Err(_) => {
+                                    let ud_rq = self.alloc_ud();
+                                    let _ = self.submit(sqe_cap_revoke(
+                                        qslot,
+                                        sqe_flags::FORCE_CASCADE,
+                                        ud_rq,
+                                    ));
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            };
+
+            if let Some((new_cap, new_dom_id, new_quota_cap)) = respawned {
+                if let Some(entry) = self.tracked.get_mut(idx) {
+                    entry.cap_id = new_cap;
+                    entry.domain_id = new_dom_id;
+                    entry.quota_cap = new_quota_cap;
+                    entry.restarts = attempt;
+                }
+                self.write_str(&format!(
+                    "[supervisor] restarted '{alias}' (attempt {attempt}/{max_restarts})\r\n"
+                ));
+                restarted_count += 1;
+            } else if let Some(entry) = self.tracked.get_mut(idx) {
+                entry.restarts = attempt;
+            }
+        }
+
+        restarted_count
     }
 
     pub(crate) fn shutdown_boot_tree_services(&mut self) {

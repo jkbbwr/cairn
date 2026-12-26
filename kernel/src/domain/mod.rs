@@ -10,6 +10,7 @@
 mod ipc;
 mod mem;
 mod scheduler;
+mod state;
 mod syscalls;
 
 pub use scheduler::ap_main;
@@ -17,10 +18,8 @@ pub use scheduler::ap_main;
 use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
-use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{Ordering, fence};
 
 use cairn_abi::{
     ActiveBitmap, CapId, ConsumerControl, Cqe, DomainTelemetry, FLIGHT_RECORDER_SLOTS,
@@ -47,7 +46,15 @@ use crate::hw;
 use crate::mm::frame::{self, PhysAddr};
 use crate::sqpoll;
 
-use scheduler::smp_vcore_scheduler_loop;
+use scheduler::{
+    nudge_idle_scheduler_core_if_sleeping, smp_vcore_scheduler_loop,
+    wake_idle_scheduler_core_prefer,
+};
+use state::{
+    CORE_STATES, GLOBAL_QSBR_EPOCH, GLOBAL_RUNNABLE_COUNT, HAS_CONSOLE_WAITERS, IDLE_SCHED_CORES,
+    IPC_GROUP_COUNT, IPC_STATE, PENDING_QSBR_RECLAIM, PENDING_WAIT_DEADLINES, SCHED, SCHED_READY,
+    SQPOLL_SLEEPING, STANDALONE_SLAB_PAGES, domain_meta,
+};
 
 /// Strictly lower canonical user VA ceiling valid across Sv39, Sv48, x86_64, and AArch64.
 /// Guarantees no user domain can ever map into higher-half kernel or HHDM address space.
@@ -86,89 +93,6 @@ fn validate_user_va_range(va: u64, len: u64) -> Result<(), i64> {
     }
     Ok(())
 }
-
-/// IRQ-safe spinlock protecting the global SMP scheduler runtime (`SCHED`).
-///
-/// Re-enables interrupts while spinning under contention so cross-core TLB shootdown
-/// and timer IPIs are serviced promptly without stalling the lock holder.
-struct IrqSpinLock<T> {
-    locked: AtomicBool,
-    data: UnsafeCell<T>,
-}
-
-unsafe impl<T: Send> Sync for IrqSpinLock<T> {}
-unsafe impl<T: Send> Send for IrqSpinLock<T> {}
-
-impl<T> IrqSpinLock<T> {
-    const fn new(val: T) -> Self {
-        Self {
-            locked: AtomicBool::new(false),
-            data: UnsafeCell::new(val),
-        }
-    }
-
-    #[inline]
-    fn lock(&self) -> IrqSpinLockGuard<'_, T> {
-        loop {
-            let saved_irq = crate::arch::irq_save_disable();
-            if self
-                .locked
-                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                return IrqSpinLockGuard {
-                    lock: self,
-                    saved_irq,
-                };
-            }
-            crate::arch::irq_restore(saved_irq);
-            while self.locked.load(Ordering::Relaxed) {
-                core::hint::spin_loop();
-            }
-        }
-    }
-}
-
-struct IrqSpinLockGuard<'a, T> {
-    lock: &'a IrqSpinLock<T>,
-    saved_irq: u64,
-}
-
-impl<T> Deref for IrqSpinLockGuard<'_, T> {
-    type Target = T;
-
-    #[inline]
-    fn deref(&self) -> &T {
-        unsafe { &*self.lock.data.get() }
-    }
-}
-
-impl<T> DerefMut for IrqSpinLockGuard<'_, T> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut T {
-        unsafe { &mut *self.lock.data.get() }
-    }
-}
-
-impl<T> Drop for IrqSpinLockGuard<'_, T> {
-    fn drop(&mut self) {
-        self.lock.locked.store(false, Ordering::Release);
-        crate::arch::irq_restore(self.saved_irq);
-    }
-}
-
-/// Global SMP microkernel runtime protected by [`IrqSpinLock`].
-static SCHED: IrqSpinLock<Option<KernelRuntime>> = IrqSpinLock::new(None);
-/// Published once Core 0 has loaded `init.elf` into `SCHED` so AP scheduler cores can start.
-static SCHED_READY: AtomicBool = AtomicBool::new(false);
-/// Lock-free mirror of `KernelRuntime.qsbr.global_epoch()` for AP SQPOLL & idle cores.
-static GLOBAL_QSBR_EPOCH: AtomicU64 = AtomicU64::new(1);
-/// Per-CPU lock-free observed quiescent epoch published by SQPOLL / idle cores.
-static CPU_QUIESCENT_EPOCH: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-/// Bitmask of scheduler cores currently sleeping in `wait_for_interrupt` (for instant IPI wakeup).
-static IDLE_SCHED_CORES: AtomicU64 = AtomicU64::new(0);
-/// True while the dedicated `SQPOLL` core (Core 1) is parked in adaptive idle `wait_for_interrupt`.
-static SQPOLL_SLEEPING: AtomicBool = AtomicBool::new(false);
 
 /// Lightweight `Copy` activation token for a `VSpace` (safe to activate outside `SCHED`
 /// because page tables are never freed while any VCore in the domain has `running_on.is_some()`).
@@ -561,15 +485,19 @@ impl Domain {
     }
 
     #[inline]
-    fn wake_parked_vcores(&mut self) -> bool {
+    fn wake_parked_vcores(&mut self) -> (bool, Option<u32>) {
         let mut woke = false;
+        let mut pref_cpu = None;
         for vc in &mut self.vcores {
             if matches!(vc.state, VCoreState::Parked { .. }) {
                 vc.state = VCoreState::Runnable;
+                if pref_cpu.is_none() {
+                    pref_cpu = vc.last_cpu;
+                }
                 woke = true;
             }
         }
-        woke
+        (woke, pref_cpu)
     }
 
     #[inline]
@@ -647,27 +575,23 @@ struct KernelRuntime {
     escrow: EscrowTable,
     dag: DagWatchdog,
     dma_drain: DmaDrainManager,
+    /// Earliest pending DMA drain expiration deadline (`u64::MAX` when `dma_drain` is empty).
+    earliest_dma_drain_deadline_ns: u64,
+    /// Earliest pending escrow grant TTL deadline (`u64::MAX` when `escrow` is empty).
+    earliest_escrow_expiry_ns: u64,
     /// Active IOMMU page mappings: `(iommu_dom_id, iova, phys, owner_domain_id)`.
     iommu_mappings: Vec<(u32, u64, u64, u32)>,
     /// Mapping from `iommu_dom_id` -> enumerated PCIe `dev_idx` (for forced FLR on drain timeout).
     iommu_devices: Vec<(u32, usize)>,
     memory_objects: Vec<MemoryObject>,
     next_mem_id: u64,
-    standalone_slabs: Vec<StandaloneSlab>,
-    next_slab_id: u64,
-    next_slab_slot: u16,
     irq_watches: Vec<IrqWatch>,
     pending_irqs: Vec<u32>,
     console_rx_buf: VecDeque<u8>,
-    doorbells: Vec<DoorbellTarget>,
-    ipc_groups: Vec<IpcGroup>,
     domains: Vec<Domain>,
     next_domain_id: u32,
     next_asid: u16,
-    next_endpoint_id: u64,
-    next_watch_gen: u64,
     modules: Vec<&'static LimineFile>,
-    core_running_tier: [Option<TrustTier>; MAX_CPUS],
     sched_cursor: usize,
 }
 
@@ -701,29 +625,117 @@ impl KernelRuntime {
                 escrow: EscrowTable::default(),
                 dag: DagWatchdog::new(),
                 dma_drain: DmaDrainManager::new(),
+                earliest_dma_drain_deadline_ns: u64::MAX,
+                earliest_escrow_expiry_ns: u64::MAX,
                 iommu_mappings: Vec::new(),
                 iommu_devices: Vec::new(),
                 memory_objects: Vec::new(),
                 next_mem_id: 1,
-                standalone_slabs: Vec::new(),
-                next_slab_id: 2,
-                next_slab_slot: 2,
                 irq_watches: Vec::new(),
                 pending_irqs: Vec::new(),
                 console_rx_buf: VecDeque::new(),
-                doorbells: Vec::new(),
-                ipc_groups: Vec::new(),
                 domains: Vec::new(),
                 next_domain_id: 1,
                 next_asid: 1,
-                next_endpoint_id: 1,
-                next_watch_gen: 1,
                 modules,
-                core_running_tier: [None; MAX_CPUS],
                 sched_cursor: 0,
             },
             root_quota,
         )
+    }
+
+    #[inline]
+    pub(super) fn sync_domain_meta(&self, dom_idx: usize) {
+        let dom = &self.domains[dom_idx];
+        if let Some(meta) = domain_meta(dom.id) {
+            meta.state
+                .store(dom.inspect_state() as u8, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(super) fn wake_domain_parked_vcores(&mut self, target_idx: usize) -> bool {
+        let (woke, pref_cpu) = self.domains[target_idx].wake_parked_vcores();
+        if woke {
+            self.sync_domain_meta(target_idx);
+            wake_idle_scheduler_core_prefer(crate::arch::current_cpu().cpu_id, pref_cpu);
+        }
+        woke
+    }
+
+    /// Publishes lock-free scheduling hints (`GLOBAL_RUNNABLE_COUNT`,
+    /// `CORE_STATES[*].local_runnable_hint`, `PENDING_WAIT_DEADLINES`,
+    /// `HAS_CONSOLE_WAITERS`, `PENDING_QSBR_RECLAIM`) from authoritative
+    /// `SCHED`-protected state. Must be called before releasing `SCHED.lock()`.
+    pub(super) fn sync_sched_fastpath_state(&self, allow_wake_idle: bool) {
+        let mut global_runnable: u32 = 0;
+        let mut local_hints = [0u32; MAX_CPUS];
+        let mut earliest_deadline: u64 = u64::MAX;
+        let mut has_console_waiters = false;
+
+        if !self.dma_drain.is_empty() {
+            earliest_deadline = earliest_deadline.min(self.earliest_dma_drain_deadline_ns);
+        }
+        if !self.escrow.is_empty() {
+            earliest_deadline = earliest_deadline.min(self.earliest_escrow_expiry_ns);
+        }
+
+        for dom in &self.domains {
+            let state_code = dom.inspect_state() as u8;
+            if let Some(meta) = domain_meta(dom.id) {
+                meta.state.store(state_code, Ordering::Release);
+            }
+            if dom.is_dead() {
+                continue;
+            }
+            if let Some((dl, _)) = dom.timer_deadline_ns {
+                earliest_deadline = earliest_deadline.min(dl);
+            }
+            for w in &dom.pending_wait_any {
+                if w.deadline_ns > 0 {
+                    earliest_deadline = earliest_deadline.min(w.deadline_ns);
+                }
+                if dom.trust_tier <= TrustTier::System
+                    && w.sources
+                        .iter()
+                        .any(|s| matches!(s, WaitSource::SelfConsole | WaitSource::SystemRing))
+                {
+                    has_console_waiters = true;
+                }
+            }
+            for vc in &dom.vcores {
+                match vc.state {
+                    VCoreState::Runnable if vc.running_on.is_none() => {
+                        global_runnable = global_runnable.saturating_add(1);
+                        if let Some(pref) = vc.last_cpu {
+                            if (pref as usize) < MAX_CPUS {
+                                local_hints[pref as usize] =
+                                    local_hints[pref as usize].saturating_add(1);
+                            }
+                        }
+                    }
+                    VCoreState::Parked { deadline_ns, .. } if deadline_ns > 0 => {
+                        earliest_deadline = earliest_deadline.min(deadline_ns);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for (c, &hint) in local_hints.iter().enumerate() {
+            CORE_STATES[c]
+                .local_runnable_hint
+                .store(hint, Ordering::Release);
+        }
+        GLOBAL_RUNNABLE_COUNT.store(global_runnable, Ordering::Release);
+        PENDING_WAIT_DEADLINES.store(earliest_deadline, Ordering::Release);
+        HAS_CONSOLE_WAITERS.store(has_console_waiters, Ordering::Release);
+        PENDING_QSBR_RECLAIM.store(self.qsbr.pending_count() > 0, Ordering::Release);
+
+        if allow_wake_idle && global_runnable > 0 {
+            fence(Ordering::SeqCst);
+            nudge_idle_scheduler_core_if_sleeping(crate::arch::current_cpu().cpu_id);
+        }
     }
 
     #[inline]
@@ -742,7 +754,7 @@ impl KernelRuntime {
                 && (c == me
                     || (idle_mask & (1u64 << c)) != 0
                     || (c == 1 && SQPOLL_SLEEPING.load(Ordering::Acquire))
-                    || CPU_QUIESCENT_EPOCH[c].load(Ordering::Acquire) >= cur_epoch)
+                    || CORE_STATES[c].quiescent_epoch.load(Ordering::Acquire) >= cur_epoch)
             {
                 self.qsbr.quiescent_state(c);
             }
@@ -753,11 +765,8 @@ impl KernelRuntime {
         if self.memory_objects.iter().any(|m| m.pages.contains(&pa)) {
             return true;
         }
-        if self.standalone_slabs.iter().any(|s| {
-            let start = s.slab_pa.0;
-            let end = start + (s.pages * PAGE_SIZE) as u64;
-            pa.0 >= start && pa.0 < end
-        }) {
+        if STANDALONE_SLAB_PAGES.load(Ordering::Acquire) > 0 && IPC_STATE.lock().owns_slab_frame(pa)
+        {
             return true;
         }
         if self
@@ -812,10 +821,9 @@ impl KernelRuntime {
             }
         }
 
-        let mut j = 0usize;
-        while j < self.standalone_slabs.len() {
-            if self.standalone_slabs[j].owner_quota == qid {
-                let slab = self.standalone_slabs.swap_remove(j);
+        if STANDALONE_SLAB_PAGES.load(Ordering::Acquire) > 0 {
+            let removed_slabs = IPC_STATE.lock().take_slabs_for_quota(qid);
+            for slab in removed_slabs {
                 let refund_bytes = (slab.pages * PAGE_SIZE) as u64;
                 self.qsbr.retire(RetiredItem::QuarantinedFrame {
                     phys: slab.slab_pa.0,
@@ -823,8 +831,6 @@ impl KernelRuntime {
                 });
                 self.quotas.refund(qid, refund_bytes);
                 retired_any = true;
-            } else {
-                j += 1;
             }
         }
 
@@ -878,14 +884,28 @@ impl KernelRuntime {
         for vc in &mut self.domains[didx].vcores {
             vc.state = VCoreState::Dead;
             if let Some(cpu) = vc.running_on {
+                if (cpu as usize) < MAX_CPUS {
+                    CORE_STATES[cpu as usize]
+                        .need_resched
+                        .store(true, Ordering::Release);
+                }
                 if cpu != me {
                     crate::arch::send_ipi(cpu);
                 }
             }
         }
+        if let Some(meta) = domain_meta(did) {
+            meta.exit_marker
+                .store(crate::arch::monotonic_ns().max(1), Ordering::Release);
+            meta.state
+                .store(DOMAIN_STATE_EXITED as u8, Ordering::Release);
+        }
         self.dag.remove_domain(did);
-        self.detach_domain_from_ipc_groups(did);
+        IPC_STATE.lock().detach_domain(did);
         let _ = self.escrow.purge_sender(did);
+        if self.escrow.is_empty() {
+            self.earliest_escrow_expiry_ns = u64::MAX;
+        }
 
         let mut removed_irqs: Vec<u32> = Vec::new();
         self.irq_watches.retain(|w| {
@@ -961,9 +981,7 @@ impl KernelRuntime {
                 }
             }
         }
-        for s in &self.standalone_slabs {
-            slab_frames += s.pages as u64;
-        }
+        slab_frames += STANDALONE_SLAB_PAGES.load(Ordering::Relaxed);
 
         telem
             .online_cpus
@@ -975,7 +993,7 @@ impl KernelRuntime {
             .iommu_domains
             .store(self.iommu_devices.len() as u32, Ordering::Relaxed);
         telem.active_rings.store(
-            active_domains + (self.ipc_groups.len() as u32),
+            active_domains + IPC_GROUP_COUNT.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
         telem
@@ -1092,8 +1110,24 @@ impl KernelRuntime {
         // Allocate or attach BufferSlab and optional asymmetric peer SPSC ring.
         let (peer_prod_va, peer_cons_va, peer_sq_va, peer_cq_va, peer_ring_len, slab_pa, slab_meta, is_producer, peer_db_cap, ep_cap, ipc_group_idx) =
             if let Some(gid) = ipc_group_id {
-                let gidx = self.get_or_create_ipc_group(gid)?;
                 let is_prod = role == SPAWN_ROLE_IPC_PRODUCER;
+                let (gidx, peer_prod_pa, peer_cons_pa, slab_pa, slab_meta) = {
+                    let mut ipc = IPC_STATE.lock();
+                    let gidx = ipc.get_or_create_group(gid)?;
+                    let g = &ipc.ipc_groups[gidx];
+                    let tap = g.tap;
+                    let prod_pa = if !is_prod {
+                        tap.map(|t| t.tap_dn_prod_pa).unwrap_or(g.peer_prod_pa)
+                    } else {
+                        g.peer_prod_pa
+                    };
+                    let cons_pa = if is_prod {
+                        tap.map(|t| t.tap_up_cons_pa).unwrap_or(g.peer_cons_pa)
+                    } else {
+                        g.peer_cons_pa
+                    };
+                    (gidx, prod_pa, cons_pa, g.slab_pa, g.slab_meta)
+                };
                 let (prod_flags, cons_flags) = if is_prod {
                     (
                         MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
@@ -1105,21 +1139,6 @@ impl KernelRuntime {
                         MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
                     )
                 };
-                let tap = self.ipc_groups[gidx].tap;
-                let peer_prod_pa = if !is_prod {
-                    tap.map(|t| t.tap_dn_prod_pa)
-                        .unwrap_or(self.ipc_groups[gidx].peer_prod_pa)
-                } else {
-                    self.ipc_groups[gidx].peer_prod_pa
-                };
-                let peer_cons_pa = if is_prod {
-                    tap.map(|t| t.tap_up_cons_pa)
-                        .unwrap_or(self.ipc_groups[gidx].peer_cons_pa)
-                } else {
-                    self.ipc_groups[gidx].peer_cons_pa
-                };
-                let slab_pa = self.ipc_groups[gidx].slab_pa;
-                let slab_meta = self.ipc_groups[gidx].slab_meta;
 
                 vspace.map_page(PEER_PROD_VA, peer_prod_pa, prod_flags)?;
                 vspace.map_page(PEER_CONS_VA, peer_cons_pa, cons_flags)?;
@@ -1247,6 +1266,9 @@ impl KernelRuntime {
             pending_wait_any: Vec::new(),
         });
         self.sync_domain_quota_telemetry(idx);
+        if let Some(meta) = domain_meta(id) {
+            meta.reset(DOMAIN_STATE_PARKED as u8);
+        }
 
         // Standard self capabilities (CapId 0..3).
         let quota_rights = if trust_tier <= TrustTier::System {
@@ -1286,53 +1308,46 @@ impl KernelRuntime {
 
         // Wire IPC group Doorbells and CapEndpoint if spawned into a paired group.
         if let Some(gidx) = ipc_group_idx {
-            let ep_id = self.ipc_groups[gidx].endpoint_obj_id;
-            if is_producer {
-                self.ipc_groups[gidx].producer_domain_id = Some(id);
-                self.ipc_groups[gidx].producer_ring_va = PEER_PROD_VA;
-                let db_to_prod = self.ipc_groups[gidx].db_to_producer;
-                let db_to_cons = self.ipc_groups[gidx].db_to_consumer;
-                self.doorbells[db_to_prod].target_domain_id = id;
-                let _ = self.insert_cap_at(
-                    idx,
-                    CAP_PEER_DOORBELL,
-                    CapKind::Doorbell,
-                    db_to_cons as u64,
-                    cap_rights::SIGNAL | cap_rights::GRANT,
-                    None,
-                )?;
-                let _ = self.insert_cap_at(
-                    idx,
-                    CAP_ENDPOINT,
-                    CapKind::CapEndpoint,
-                    ep_id,
-                    cap_rights::READ | cap_rights::GRANT,
-                    None,
-                )?;
+            let (ep_id, peer_db_idx, tap_active) = {
+                let mut ipc = IPC_STATE.lock();
+                let ep_id = ipc.ipc_groups[gidx].endpoint_obj_id;
+                let tap_active = ipc.ipc_groups[gidx].tap.is_some();
+                let db_to_prod = ipc.ipc_groups[gidx].db_to_producer;
+                let db_to_cons = ipc.ipc_groups[gidx].db_to_consumer;
+                if is_producer {
+                    ipc.ipc_groups[gidx].producer_domain_id = Some(id);
+                    ipc.ipc_groups[gidx].producer_ring_va = PEER_PROD_VA;
+                    ipc.doorbells[db_to_prod].target_domain_id = id;
+                    (ep_id, db_to_cons, tap_active)
+                } else {
+                    ipc.ipc_groups[gidx].consumer_domain_id = Some(id);
+                    ipc.ipc_groups[gidx].consumer_ring_va = PEER_PROD_VA;
+                    ipc.doorbells[db_to_cons].target_domain_id = id;
+                    (ep_id, db_to_prod, tap_active)
+                }
+            };
+            let db_rights = if is_producer {
+                cap_rights::SIGNAL | cap_rights::GRANT
             } else {
-                self.ipc_groups[gidx].consumer_domain_id = Some(id);
-                self.ipc_groups[gidx].consumer_ring_va = PEER_PROD_VA;
-                let db_to_cons = self.ipc_groups[gidx].db_to_consumer;
-                let db_to_prod = self.ipc_groups[gidx].db_to_producer;
-                self.doorbells[db_to_cons].target_domain_id = id;
-                let _ = self.insert_cap_at(
-                    idx,
-                    CAP_PEER_DOORBELL,
-                    CapKind::Doorbell,
-                    db_to_prod as u64,
-                    cap_rights::SIGNAL,
-                    None,
-                )?;
-                let _ = self.insert_cap_at(
-                    idx,
-                    CAP_ENDPOINT,
-                    CapKind::CapEndpoint,
-                    ep_id,
-                    cap_rights::READ | cap_rights::GRANT,
-                    None,
-                )?;
-            }
-            if self.ipc_groups[gidx].tap.is_some() {
+                cap_rights::SIGNAL
+            };
+            let _ = self.insert_cap_at(
+                idx,
+                CAP_PEER_DOORBELL,
+                CapKind::Doorbell,
+                peer_db_idx as u64,
+                db_rights,
+                None,
+            )?;
+            let _ = self.insert_cap_at(
+                idx,
+                CAP_ENDPOINT,
+                CapKind::CapEndpoint,
+                ep_id,
+                cap_rights::READ | cap_rights::GRANT,
+                None,
+            )?;
+            if tap_active {
                 self.domains[idx]
                     .telemetry()
                     .tap_active
@@ -1414,6 +1429,7 @@ impl KernelRuntime {
                         is_write,
                         is_exec,
                     };
+                    self.sync_domain_meta(dom_idx);
                     self.domains[dom_idx]
                         .telemetry()
                         .page_faults_pager
@@ -1461,6 +1477,13 @@ impl KernelRuntime {
             is_exec
         );
         self.domains[dom_idx].vcores[vcore_idx].state = VCoreState::Faulted;
+        self.sync_domain_meta(dom_idx);
+        if let Some(meta) = domain_meta(dom_id) {
+            meta.exit_marker.store(
+                (1u64 << 63) | (esr & 0x7FFF_FFFF_FFFF_FFFF),
+                Ordering::Release,
+            );
+        }
         self.poll_all_wait_any();
         if dom_id == 1 && vcore_idx == 0 {
             // Root supervisor primary VCore faulted -> abort cleanly with non-zero code.
@@ -1490,6 +1513,13 @@ impl KernelRuntime {
             far
         );
         self.domains[dom_idx].vcores[vcore_idx].state = VCoreState::Faulted;
+        self.sync_domain_meta(dom_idx);
+        if let Some(meta) = domain_meta(dom_id) {
+            meta.exit_marker.store(
+                (1u64 << 63) | (esr & 0x7FFF_FFFF_FFFF_FFFF),
+                Ordering::Release,
+            );
+        }
         self.poll_all_wait_any();
         if dom_id == 1 && vcore_idx == 0 {
             crate::arch::shutdown_with_code(1);
@@ -1521,7 +1551,9 @@ pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
     rt.domains[init_idx].vcores[0].ctx =
         UserContext::new(entry_va, init_sp, USER_BOOTSTRAP_VA as u64);
     rt.domains[init_idx].vcores[0].state = VCoreState::Runnable;
+    rt.sync_domain_meta(init_idx);
     rt.refresh_system_telemetry();
+    rt.sync_sched_fastpath_state(false);
 
     {
         let mut guard = SCHED.lock();

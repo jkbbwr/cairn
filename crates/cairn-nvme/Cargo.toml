@@ -1,0 +1,10 @@
+[package]
+name = "cairn-nvme"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cairn-abi.workspace = true
+cairn-fs.workspace = true
+cairn-rt.workspace = true

@@ -10,8 +10,8 @@ use cairn_std::TarArchive;
 use cairn_store::CairnStore;
 use cairn_svc::{BrokerClient, BrokerRecord, NetServiceClient, TtyServiceClient};
 use cairn_test::{
-    CapId, Cqe, Sqe, TestCtx, TrustTier, cairn_check, cairn_check_eq, cap_rights, domain_state,
-    errno, fault_reply, iommu_kind, opcode, spawn_role, sqe_flags,
+    CapId, Cqe, PAGE_SIZE, Sqe, TestCtx, TrustTier, cairn_check, cairn_check_eq, cap_rights,
+    domain_state, errno, fault_reply, iommu_kind, opcode, spawn_role, sqe_flags,
 };
 
 use super::{spawn_elf_from_initrd, strip_ansi};
@@ -1040,6 +1040,236 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
         let (sys, next_ud) = ctx.sys_and_next_ud();
         unmap_peer_ring(sys, next_ud, SH_RING_VA);
     }
-    sh_res
+    sh_res?;
+
+    // 3. Verify OP_MEM_MAP with dst_va == 0 auto-allocates a valid page-aligned VA in
+    //    [0x1_0000_0000 .. 0x8_0000_0000) and OP_MEM_UNMAP cleanly unmaps & recycles it.
+    {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        let alloc_cqe = sys
+            .submit_sync(cairn_std::elf::sqe_mem_alloc(
+                CapId::SELF_QUOTA,
+                2,
+                bump_ud(next_ud),
+            ))
+            .map_err(|_| "OP_MEM_ALLOC(2 pages) for auto-VMA test failed")?;
+        cairn_check!(
+            alloc_cqe.result >= 0,
+            "OP_MEM_ALLOC(2 pages) returned error"
+        );
+        let mem_cap = CapId(alloc_cqe.result as u32);
+
+        let map_res: Result<(), &'static str> = (|| {
+            let map_cqe = sys
+                .submit_sync(cairn_std::elf::sqe_mem_map(
+                    mem_cap,
+                    CapId::SELF_DOMAIN,
+                    0, // auto-allocate VMA
+                    cap_rights::READ | cap_rights::WRITE,
+                    bump_ud(next_ud),
+                ))
+                .map_err(|_| "OP_MEM_MAP(va=0) auto-VMA submit failed")?;
+            cairn_check_eq!(
+                map_cqe.result,
+                (2 * PAGE_SIZE) as i64,
+                "OP_MEM_MAP(va=0) returned unexpected byte length"
+            );
+            let auto_va = map_cqe.aux64;
+            cairn_check!(
+                (0x1_0000_0000..0x8_0000_0000).contains(&auto_va) && (auto_va & 0xFFF) == 0,
+                "OP_MEM_MAP(va=0) returned out-of-range or unaligned VA"
+            );
+
+            // Prove both auto-mapped pages are live and writable.
+            const AUTO_VMA_MAGIC: u64 = 0xA110_CA7E_5AFE_C0DE;
+            unsafe {
+                core::ptr::write_volatile(auto_va as *mut u64, AUTO_VMA_MAGIC);
+                let read_back = core::ptr::read_volatile(auto_va as *const u64);
+                cairn_check_eq!(
+                    read_back,
+                    AUTO_VMA_MAGIC,
+                    "auto-VMA write/readback mismatch"
+                );
+            }
+
+            let unmap_cqe = sys
+                .submit_sync(cairn_std::elf::sqe_mem_unmap(
+                    CapId::SELF_DOMAIN,
+                    auto_va,
+                    (2 * PAGE_SIZE) as u64,
+                    bump_ud(next_ud),
+                ))
+                .map_err(|_| "OP_MEM_UNMAP(auto_va) submit failed")?;
+            cairn_check_eq!(
+                unmap_cqe.result,
+                errno::OK,
+                "OP_MEM_UNMAP(auto_va) returned error"
+            );
+            Ok(())
+        })();
+
+        let _ = ctx.cap_revoke(mem_cap, sqe_flags::FORCE_CASCADE);
+        map_res?;
+    }
+
+    // 4. Verify OP_WAIT_ANY returns ERR_TIMEOUT on a quiet doorbell with a short timeout
+    //    AND returns bitmask 1 immediately when the doorbell is rung.
+    {
+        let wait_db = {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            let db_cqe = sys
+                .submit_sync(Sqe {
+                    opcode: opcode::OP_DOORBELL_CREATE,
+                    cap_or_grant: CapId::SELF_DOMAIN.raw(),
+                    user_data: bump_ud(next_ud),
+                    args: [30, 0, 0, 0],
+                    ..Sqe::default()
+                })
+                .map_err(|_| "OP_DOORBELL_CREATE for OP_WAIT_ANY test failed")?;
+            cairn_check!(
+                db_cqe.result >= 0,
+                "OP_DOORBELL_CREATE returned negative error"
+            );
+            CapId(db_cqe.result as u32)
+        };
+
+        let wait_res: Result<(), &'static str> = (|| {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+
+            // 4a. Quiet doorbell + 5 ms timeout -> ERR_TIMEOUT.
+            let timeout_cqe = sys
+                .submit_sync(Sqe {
+                    opcode: opcode::OP_WAIT_ANY,
+                    user_data: bump_ud(next_ud),
+                    args: [
+                        wait_db.raw() as u64,
+                        CapId::INVALID.raw() as u64,
+                        CapId::INVALID.raw() as u64,
+                        5_000_000, // 5 ms
+                    ],
+                    ..Sqe::default()
+                })
+                .map_err(|_| "OP_WAIT_ANY(timeout) submit failed")?;
+            cairn_check_eq!(
+                timeout_cqe.result,
+                errno::ERR_TIMEOUT,
+                "OP_WAIT_ANY on quiet doorbell must return ERR_TIMEOUT"
+            );
+
+            // 4b. Ring doorbell, then OP_WAIT_ANY -> immediate bitmask 1.
+            let ring_cqe = sys
+                .submit_sync(Sqe {
+                    opcode: opcode::OP_DOORBELL_RING,
+                    cap_or_grant: wait_db.raw(),
+                    user_data: bump_ud(next_ud),
+                    ..Sqe::default()
+                })
+                .map_err(|_| "OP_DOORBELL_RING(wait_db) submit failed")?;
+            cairn_check!(
+                ring_cqe.result >= 0,
+                "OP_DOORBELL_RING(wait_db) returned error"
+            );
+
+            let ready_cqe = sys
+                .submit_sync(Sqe {
+                    opcode: opcode::OP_WAIT_ANY,
+                    user_data: bump_ud(next_ud),
+                    args: [
+                        wait_db.raw() as u64,
+                        CapId::INVALID.raw() as u64,
+                        CapId::INVALID.raw() as u64,
+                        10_000_000, // 10 ms
+                    ],
+                    ..Sqe::default()
+                })
+                .map_err(|_| "OP_WAIT_ANY(ready) submit failed")?;
+            cairn_check_eq!(
+                ready_cqe.result,
+                1,
+                "OP_WAIT_ANY on rung doorbell must return bitmask 1"
+            );
+            Ok(())
+        })();
+
+        let _ = ctx.cap_revoke(wait_db, sqe_flags::FORCE_CASCADE);
+        wait_res?;
+    }
+
+    // 5. Verify standalone PIE `stone` package manager ELF runs end-to-end inside `init`:
+    //    `stone keygen`, `stone pack`, `stone add`, `stone verify`, `stone ls`.
+    {
+        let stone_elf = archive
+            .find("stone")
+            .or_else(|| archive.find("stone.elf"))
+            .ok_or("missing stone ELF in initrd.tar")?;
+
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        ensure_dma_buffer_at(sys, next_ud, BLK2_DMA_VA)
+            .map_err(|_| "OP_ANON_RANGE_ADD for BLK2 DMA buffer (stone CI) failed")?;
+        let drv2 =
+            VirtioBlkDriver::probe_nth(sys, next_ud, 2, BLK2_BAR_VA, BLK2_DMA_VA, BLK2_IOVA)
+                .map_err(|_| "VirtioBlkDriver::probe_nth(blk2, stone CI) failed")?;
+        let mut store = CairnStore::open_or_format(drv2)
+            .map_err(|_| "CairnStore::open_or_format(blk2, stone CI) failed")?;
+
+        let stone_res: Result<(), &'static str> = (|| {
+            let _ = store
+                .put_named("stone-ci-src", &[], b"hello-from-cairn-stone-ci-payload\n")
+                .map_err(|_| "store.put_named(stone-ci-src) failed")?;
+
+            let stone_steps: [(&[&str], &str); 5] = [
+                (&["keygen", "ci"], "generated Ed25519 keypair"),
+                (
+                    &["pack", "ci-demo", "1.0.0", "stone-ci-src", "--key", "ci"],
+                    "pkg.ci-demo.1.0.0.stone",
+                ),
+                (&["add", "pkg.ci-demo.1.0.0.stone"], "Ed25519 OK"),
+                (&["verify", "ci-demo"], "stone verify: OK"),
+                (&["ls"], "ci-demo"),
+            ];
+
+            for (args, expected_sub) in stone_steps {
+                let mut captured = Vec::new();
+                let mut io = CaptureProcIo {
+                    capture_stdout: Some(&mut captured),
+                    console_slab,
+                    store: Some(&mut store),
+                    ext4: None,
+                    fat: None,
+                };
+                let res = run_proc_program(
+                    sys,
+                    next_ud,
+                    stone_elf,
+                    args,
+                    &[],
+                    CAP_EXEC_TEST_QUOTA,
+                    TrustTier::User,
+                    false,
+                    &mut io,
+                )
+                .map_err(|_| "launching stone ELF failed")?;
+                cairn_check!(
+                    !res.faulted && !res.timed_out,
+                    "stone ELF faulted or timed out"
+                );
+                cairn_check_eq!(res.exit_code, 0, "stone ELF exited non-zero");
+                let text =
+                    core::str::from_utf8(&captured).map_err(|_| "stone stdout not UTF-8")?;
+                let plain = strip_ansi(text);
+                cairn_check!(
+                    plain.contains(expected_sub),
+                    "stone stdout missing expected output"
+                );
+            }
+            Ok(())
+        })();
+
+        let shut_res = store.into_inner().shutdown_and_unmap(sys, next_ud);
+        stone_res?;
+        shut_res.map_err(|_| "blk2 shutdown_and_unmap (stone CI) failed")?;
+    }
+
+    Ok(())
 }
 

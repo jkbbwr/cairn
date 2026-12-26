@@ -38,10 +38,12 @@ pub const SVC_OP_DESCRIBE: u16 = 0xFFFF;
 
 pub mod blk;
 pub mod broker;
+pub mod fb;
 pub mod net;
 pub mod proc;
 pub mod rpc;
 pub mod sh_rpc;
+pub mod store_svc;
 pub mod tty;
 pub mod wire;
 

@@ -14,7 +14,10 @@ use cairn_ext4::Ext4Volume;
 use cairn_fs::fat::SECTOR_SIZE;
 use cairn_fs::{FatVolume, VirtioBlkDriver, VirtioRngDriver};
 use cairn_log::RotatingLogger;
-use cairn_net::{Ipv4Addr, NetStack, VirtioNetDriver};
+use cairn_net::{
+    Ipv4Addr, NTP_UNIX_EPOCH_DELTA, NetStack, SNTP_PORT, VirtioNetDriver, encode_sntp_request,
+    parse_sntp_response,
+};
 use cairn_sh::{
     ShellCapEntry, ShellCpuStat, ShellDomainEntry, ShellFsEntry, ShellHost, ShellKmsgEntry,
     ShellNetInfo, ShellPciDev, ShellStoreObj, ShellStoreSnap, ShellSysInfo, ShellSystemTelemetry,
@@ -35,8 +38,9 @@ use cairn_test::{
 
 use crate::proc_host::{ShellProcIo, push_proc_cqe, run_proc_program_with_props};
 use crate::supervisor::{
-    TrackedDomain, arch_name, attach_consumer_ring, ensure_kmsg_mapped,
-    ensure_sys_telemetry_mapped, ext4_subpath, fat_kind_name, strip_ext4_prefix, unmap_peer_ring,
+    DEFAULT_MAX_SUPERVISED_RESTARTS, RestartPolicy, TrackedDomain, arch_name,
+    attach_consumer_ring, ensure_kmsg_mapped, ensure_sys_telemetry_mapped, ext4_subpath,
+    fat_kind_name, strip_ext4_prefix, unmap_peer_ring,
 };
 use crate::tests::run_all_tests;
 use crate::{
@@ -64,6 +68,8 @@ pub(crate) struct InitShellHost {
     pub(crate) net: Option<NetStack<VirtioNetDriver>>,
     pub(crate) rng: Option<VirtioRngDriver>,
     pub(crate) kmsg_log_cursor: u64,
+    pub(crate) sntp_sync_anchor: Option<(u64, u64)>,
+    pub(crate) supervise_poll_ticks: u32,
 }
 
 impl InitShellHost {
@@ -82,6 +88,11 @@ impl InitShellHost {
             trust_tier: TrustTier::System,
             quota_cap: None,
             launch_env: Vec::new(),
+            elf_name: None,
+            quota_bytes: 0,
+            restart_policy: RestartPolicy::Never,
+            restarts: 0,
+            max_restarts: 0,
         });
         Self {
             boot,
@@ -101,6 +112,8 @@ impl InitShellHost {
             net: None,
             rng: None,
             kmsg_log_cursor: 0,
+            sntp_sync_anchor: None,
+            supervise_poll_ticks: 0,
         }
     }
 
@@ -968,6 +981,11 @@ impl InitShellHost {
                 trust_tier: TrustTier::User,
                 quota_cap: Some(CAP_SHELL_USER_QUOTA),
                 launch_env: Vec::new(),
+                elf_name: Some(String::from("sh")),
+                quota_bytes: sh_quota_bytes,
+                restart_policy: RestartPolicy::Never,
+                restarts: 0,
+                max_restarts: 0,
             });
 
             let mut idle_polls = 0u32;
@@ -1005,9 +1023,11 @@ impl InitShellHost {
                     continue;
                 }
 
-                // Periodically verify `sh` is still alive; respawn cleanly on fault/exit.
+                // Periodically verify `sh` and supervised `boot.tree` services are alive;
+                // auto-restart faulted supervised services live without dropping the session.
                 idle_polls = idle_polls.wrapping_add(1);
                 if idle_polls % 64 == 0 {
+                    let _ = self.poll_supervised_restarts();
                     let ud_ins = self.alloc_ud();
                     match self.submit(sqe_inspect_domain(sh_cap, ud_ins)) {
                         Ok(cqe)
@@ -1106,6 +1126,10 @@ impl ShellHost for InitShellHost {
             }
             let slice_deadline = now.saturating_add(INPUT_POLL_SLICE_NS).min(end).max(1);
             let _ = ring_enter(enter_flags::WAIT, 1, slice_deadline);
+            self.supervise_poll_ticks = self.supervise_poll_ticks.wrapping_add(1);
+            if self.supervise_poll_ticks % 16 == 0 {
+                let _ = self.poll_supervised_restarts();
+            }
         }
     }
 
@@ -1418,6 +1442,11 @@ impl ShellHost for InitShellHost {
                 .iter()
                 .map(|&(k, v)| (String::from(k), String::from(v)))
                 .collect(),
+            elf_name: Some(String::from(elf_name)),
+            quota_bytes,
+            restart_policy: RestartPolicy::Never,
+            restarts: 0,
+            max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
         });
         Ok((assigned_alias, cap_id, domain_id))
     }
@@ -1468,6 +1497,17 @@ impl ShellHost for InitShellHost {
             }
         }
         Ok(total)
+    }
+
+    fn revoke_domain(&mut self, domain_id: u32) -> Result<u64, i64> {
+        let cap_id = self
+            .tracked
+            .iter()
+            .find(|d| d.domain_id == domain_id)
+            .or_else(|| self.tracked.iter().find(|d| d.cap_id.raw() == domain_id))
+            .map(|d| d.cap_id)
+            .ok_or(errno::ERR_BADCAP)?;
+        self.revoke_cap(cap_id)
     }
 
     fn blk_info(&mut self) -> Result<(u64, u32, String), i64> {
@@ -1545,6 +1585,10 @@ impl ShellHost for InitShellHost {
             });
         }
         Ok(entries)
+    }
+
+    fn fs_list(&mut self, path: &str) -> Result<Vec<ShellFsEntry>, i64> {
+        self.fs_ls(path)
     }
 
     fn fs_cat(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>, i64> {
@@ -1778,6 +1822,17 @@ impl ShellHost for InitShellHost {
         host_hdr: &str,
         path: &str,
     ) -> Result<Vec<u8>, i64> {
+        self.net_https_get_with_opts(dst_ip, port, host_hdr, path, false)
+    }
+
+    fn net_https_get_with_opts(
+        &mut self,
+        dst_ip: [u8; 4],
+        port: u16,
+        host_hdr: &str,
+        path: &str,
+        insecure: bool,
+    ) -> Result<Vec<u8>, i64> {
         let mut entropy = [0u8; 64];
         if self.ensure_rng().is_ok()
             && let Some(rng) = self.rng.as_mut()
@@ -1794,19 +1849,83 @@ impl ShellHost for InitShellHost {
                 chunk.copy_from_slice(&seed.to_le_bytes());
             }
         }
+        let now_unix_secs = self.wall_clock_unix_secs().unwrap_or(0);
         self.ensure_net()?;
         let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
-        stack.https_get(
-            Ipv4Addr(dst_ip),
-            port,
-            host_hdr,
-            path,
-            entropy,
-            1_000_000,
-            || {
-                let _ = ring_enter(enter_flags::YIELD, 0, 0);
-            },
-        )
+        if insecure {
+            stack.https_get_insecure(
+                Ipv4Addr(dst_ip),
+                port,
+                host_hdr,
+                path,
+                entropy,
+                1_000_000,
+                || {
+                    let _ = ring_enter(enter_flags::YIELD, 0, 0);
+                },
+            )
+        } else {
+            stack.https_get_default_strict(
+                Ipv4Addr(dst_ip),
+                port,
+                host_hdr,
+                path,
+                entropy,
+                now_unix_secs,
+                1_000_000,
+                || {
+                    let _ = ring_enter(enter_flags::YIELD, 0, 0);
+                },
+            )
+        }
+    }
+
+    fn net_sntp_sync(&mut self, server_ip: [u8; 4]) -> Result<u64, i64> {
+        let mono_ns = self.monotonic_ns();
+        let local_port = 49_152u16.wrapping_add(((mono_ns >> 16) as u16) & 0x3FFF);
+        let tx_ntp_secs = self
+            .wall_clock_unix_secs()
+            .map(|u| u.saturating_add(NTP_UNIX_EPOCH_DELTA))
+            .unwrap_or(0);
+        let req = encode_sntp_request(tx_ntp_secs);
+        let dst = Ipv4Addr(server_ip);
+
+        self.ensure_net()?;
+        let mut yield_fn = || {
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+        };
+        let synced_unix = {
+            let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+            stack.udp_send(dst, SNTP_PORT, local_port, &req, &mut yield_fn)?;
+
+            const MAX_POLLS: usize = 250_000;
+            const RETRY_INTERVAL: usize = MAX_POLLS / 4;
+            let mut found: Option<u64> = None;
+            for attempt in 0..MAX_POLLS {
+                let _ = stack.poll_once()?;
+                while let Some((src_ip, src_port, payload)) = stack.udp_recv(local_port) {
+                    if src_ip == dst
+                        && src_port == SNTP_PORT
+                        && let Some(ts) = parse_sntp_response(&payload)
+                    {
+                        found = Some(ts.unix_secs);
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+                if attempt > 0 && attempt % RETRY_INTERVAL == 0 {
+                    let _ = stack.udp_send(dst, SNTP_PORT, local_port, &req, &mut yield_fn);
+                }
+                yield_fn();
+            }
+            found.ok_or(errno::ERR_TIMEOUT)?
+        };
+
+        let anchor_mono = self.monotonic_ns();
+        self.sntp_sync_anchor = Some((synced_unix, anchor_mono));
+        Ok(synced_unix)
     }
 
     fn describe_service(&mut self, target: &str) -> Result<String, i64> {
@@ -1941,6 +2060,10 @@ impl ShellHost for InitShellHost {
     }
 
     fn wall_clock_unix_secs(&mut self) -> Option<u64> {
+        if let Some((base_unix, base_mono_ns)) = self.sntp_sync_anchor {
+            let elapsed_secs = self.monotonic_ns().saturating_sub(base_mono_ns) / 1_000_000_000;
+            return Some(base_unix.saturating_add(elapsed_secs));
+        }
         let ud = self.alloc_ud();
         match self.submit(sqe_sys_info(4, ud)) {
             Ok(cqe) if cqe.result >= 0 && cqe.aux64 > 0 => Some(cqe.aux64),

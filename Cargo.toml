@@ -14,6 +14,8 @@ members = [
     "crates/cairn-log",
     "crates/cairn-crypto",
     "crates/cairn-virtio",
+    "crates/cairn-nvme",
+    "crates/cairn-gpu",
     "crates/cairn-net",
     "crates/cairn-svc",
     "crates/cairn-posix",
@@ -37,6 +39,8 @@ members = [
     "userspace/httpd",
     "userspace/sh",
     "userspace/stone",
+    "userspace/store-svc",
+    "userspace/fb-svc",
 ]
 default-members = [
     "crates/cairn",
@@ -52,6 +56,8 @@ default-members = [
     "crates/cairn-log",
     "crates/cairn-crypto",
     "crates/cairn-virtio",
+    "crates/cairn-nvme",
+    "crates/cairn-gpu",
     "crates/cairn-net",
     "crates/cairn-svc",
     "crates/cairn-posix",
@@ -78,6 +84,7 @@ cairn-store = { path = "crates/cairn-store" }
 cairn-log = { path = "crates/cairn-log" }
 cairn-crypto = { path = "crates/cairn-crypto" }
 cairn-virtio = { path = "crates/cairn-virtio" }
+cairn-gpu = { path = "crates/cairn-gpu" }
 cairn-net = { path = "crates/cairn-net" }
 cairn-svc = { path = "crates/cairn-svc" }
 cairn-posix = { path = "crates/cairn-posix" }

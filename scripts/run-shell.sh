@@ -88,7 +88,7 @@ case "$ARCH" in
 esac
 
 echo "[cairn-sh] Building kernel + userspace for arch=$ARCH ($TARGET)..."
-RUSTFLAGS="-C relocation-model=pic" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin -p cairn-stone --target "$TARGET"
+RUSTFLAGS="-C relocation-model=pic" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-fb-svc --target "$TARGET"
 "$ROOT_DIR/scripts/build-sdk-examples.sh" "$ARCH"
 "$ROOT_DIR/scripts/build-micropython.sh" "$ARCH"
 
@@ -127,6 +127,8 @@ cp "$BIN_DIR/edit" "$INITRD_STAGE/edit"
 cp "$BIN_DIR/httpd" "$INITRD_STAGE/httpd"
 cp "$BIN_DIR/sh" "$INITRD_STAGE/sh"
 cp "$BIN_DIR/stone" "$INITRD_STAGE/stone"
+cp "$BIN_DIR/store-svc" "$INITRD_STAGE/store-svc"
+cp "$BIN_DIR/fb-svc" "$INITRD_STAGE/fb-svc"
 cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-c.elf" "$INITRD_STAGE/hello-c"
 cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-cpp.elf" "$INITRD_STAGE/hello-cpp"
 cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-zig.elf" "$INITRD_STAGE/hello-zig"

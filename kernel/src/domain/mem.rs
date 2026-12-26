@@ -18,7 +18,7 @@ use crate::arch::vspace::VSpace;
 use crate::hw;
 use crate::mm::frame::{self, PhysAddr};
 
-use super::scheduler::wake_idle_scheduler_core;
+use super::scheduler::wake_idle_scheduler_core_prefer;
 use super::{KernelRuntime, MemoryObject, VCoreState, validate_user_va_range};
 
 impl KernelRuntime {
@@ -61,11 +61,18 @@ impl KernelRuntime {
 
     pub(super) fn poll_expired_dma_drains(&mut self) {
         if self.dma_drain.is_empty() {
+            self.earliest_dma_drain_deadline_ns = u64::MAX;
             return;
         }
-        let expired = self.dma_drain.poll_expired(crate::arch::monotonic_ns());
+        let now = crate::arch::monotonic_ns();
+        let expired = self.dma_drain.poll_expired(now);
         for entry in expired {
             self.finish_dma_drain_unmap(entry, true);
+        }
+        if self.dma_drain.is_empty() {
+            self.earliest_dma_drain_deadline_ns = u64::MAX;
+        } else if now >= self.earliest_dma_drain_deadline_ns {
+            self.earliest_dma_drain_deadline_ns = now.saturating_add(1_000_000);
         }
     }
 
@@ -534,8 +541,10 @@ impl KernelRuntime {
         let action = sqe.args[0];
         match action {
             fault_reply::RESUME => {
+                let pref = self.domains[tidx].vcores[frozen_vidx].last_cpu;
                 self.domains[tidx].vcores[frozen_vidx].state = VCoreState::Runnable;
-                wake_idle_scheduler_core(crate::arch::current_cpu().cpu_id);
+                self.sync_domain_meta(tidx);
+                wake_idle_scheduler_core_prefer(crate::arch::current_cpu().cpu_id, pref);
             }
             fault_reply::RESUME_MAP_ZERO => {
                 let page_va = far & !0xFFF;
@@ -561,8 +570,10 @@ impl KernelRuntime {
                 }
                 self.domains[tidx].owned_frames.push(pa);
                 self.sync_domain_quota_telemetry(tidx);
+                let pref = self.domains[tidx].vcores[frozen_vidx].last_cpu;
                 self.domains[tidx].vcores[frozen_vidx].state = VCoreState::Runnable;
-                wake_idle_scheduler_core(crate::arch::current_cpu().cpu_id);
+                self.sync_domain_meta(tidx);
+                wake_idle_scheduler_core_prefer(crate::arch::current_cpu().cpu_id, pref);
             }
             fault_reply::TERMINATE => {
                 let ts = self.domain_timestamp_ns(tidx);
@@ -921,6 +932,9 @@ impl KernelRuntime {
         match self.dma_drain.confirm_drain(caller_id, drain_id) {
             Ok(entry) => {
                 self.finish_dma_drain_unmap(entry, false);
+                if self.dma_drain.is_empty() {
+                    self.earliest_dma_drain_deadline_ns = u64::MAX;
+                }
                 Cqe::simple(sqe.user_data, errno::OK, 0)
             }
             Err(e) => Cqe::simple(sqe.user_data, e, 0),

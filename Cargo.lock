@@ -78,7 +78,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-fb-svc"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-gpu",
+ "cairn-rt",
+ "cairn-std",
+ "cairn-svc",
+]
+
+[[package]]
 name = "cairn-fs"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-virtio",
+]
+
+[[package]]
+name = "cairn-gpu"
 version = "0.1.0"
 dependencies = [
  "cairn-abi",
@@ -163,6 +183,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-nvme"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-fs",
+ "cairn-rt",
+]
+
+[[package]]
 name = "cairn-ping"
 version = "0.1.0"
 dependencies = [
@@ -242,6 +271,18 @@ version = "0.1.0"
 dependencies = [
  "cairn-abi",
  "cairn-fs",
+]
+
+[[package]]
+name = "cairn-store-svc"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-fs",
+ "cairn-rt",
+ "cairn-std",
+ "cairn-store",
+ "cairn-svc",
 ]
 
 [[package]]
