@@ -800,6 +800,244 @@ pub mod store {
         put(name, data)?;
         Ok((data.len(), false))
     }
+
+    /// Metadata summary of a `cairn-store` object returned by [`query`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct StoreObjectInfo {
+        pub id: u64,
+        pub name: String,
+        pub size: u64,
+        pub sealed: bool,
+        pub tags: Vec<(String, String)>,
+    }
+
+    /// Metadata summary of a `cairn-store` O(1) CoW snapshot returned by [`snap_list`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct StoreSnapshotInfo {
+        pub id: u64,
+        pub name: String,
+        pub object_count: u64,
+    }
+
+    pub(crate) fn decode_query_response(raw: &[u8]) -> Result<Vec<StoreObjectInfo>> {
+        let mut r = cairn_svc::WireReader::new(raw);
+        let count = r
+            .read_u16()
+            .ok_or(Error::Errno(cairn_abi::errno::ERR_INVAL))? as usize;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let hdr = cairn_svc::decode_store_obj_summary(&mut r)
+                .ok_or(Error::Errno(cairn_abi::errno::ERR_INVAL))?;
+            let mut tags = Vec::with_capacity(hdr.tag_count as usize);
+            for _ in 0..hdr.tag_count {
+                let (k, v) = cairn_svc::decode_store_tag_pair(&mut r)
+                    .ok_or(Error::Errno(cairn_abi::errno::ERR_INVAL))?;
+                tags.push((String::from(k), String::from(v)));
+            }
+            out.push(StoreObjectInfo {
+                id: hdr.id,
+                name: String::from(hdr.name),
+                size: hdr.size,
+                sealed: hdr.sealed,
+                tags,
+            });
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn decode_snap_list_response(raw: &[u8]) -> Result<Vec<StoreSnapshotInfo>> {
+        let mut r = cairn_svc::WireReader::new(raw);
+        let count = r
+            .read_u16()
+            .ok_or(Error::Errno(cairn_abi::errno::ERR_INVAL))? as usize;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let hdr = cairn_svc::decode_store_snap_summary(&mut r)
+                .ok_or(Error::Errno(cairn_abi::errno::ERR_INVAL))?;
+            out.push(StoreSnapshotInfo {
+                id: hdr.id,
+                name: String::from(hdr.name),
+                object_count: hdr.object_count,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Query `cairn-store` objects matching an optional `"key=value"` filter (or all objects
+    /// when `filter` is `None`).
+    pub fn query(filter: Option<&str>) -> Result<Vec<StoreObjectInfo>> {
+        try_with_runtime(|rt| {
+            let proc = rt
+                .proc
+                .as_mut()
+                .ok_or(Error::NotAvailable("proc channel"))?;
+            let slot_size = proc.slab().slot_size() as usize;
+            if slot_size == 0 {
+                return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
+            }
+            let mut buf = vec![0u8; slot_size];
+            let n = proc.store_query(&mut rt.sys, filter, &mut buf)?;
+            decode_query_response(&buf[..n])
+        })
+    }
+
+    /// Set (`Some(value)`) or remove (`None`) metadata tag `key` on named object `name`.
+    pub fn tag(name: &str, key: &str, value: Option<&str>) -> Result<()> {
+        try_with_runtime(|rt| {
+            let proc = rt
+                .proc
+                .as_mut()
+                .ok_or(Error::NotAvailable("proc channel"))?;
+            proc.store_tag(&mut rt.sys, name, key, value)?;
+            Ok(())
+        })
+    }
+
+    /// Permanently seal named `cairn-store` object `name` immutable.
+    pub fn seal(name: &str) -> Result<()> {
+        try_with_runtime(|rt| {
+            let proc = rt
+                .proc
+                .as_mut()
+                .ok_or(Error::NotAvailable("proc channel"))?;
+            proc.store_seal(&mut rt.sys, name)?;
+            Ok(())
+        })
+    }
+
+    /// Delete an unsealed named `cairn-store` object `name`.
+    pub fn delete(name: &str) -> Result<()> {
+        try_with_runtime(|rt| {
+            let proc = rt
+                .proc
+                .as_mut()
+                .ok_or(Error::NotAvailable("proc channel"))?;
+            proc.store_delete(&mut rt.sys, name)?;
+            Ok(())
+        })
+    }
+
+    /// Create an O(1) CoW `cairn-store` snapshot named `label`, returning its snapshot ID.
+    pub fn snap_create(label: &str) -> Result<u64> {
+        try_with_runtime(|rt| {
+            let proc = rt
+                .proc
+                .as_mut()
+                .ok_or(Error::NotAvailable("proc channel"))?;
+            Ok(proc.store_snap_create(&mut rt.sys, label)?)
+        })
+    }
+
+    /// List all `cairn-store` snapshots.
+    pub fn snap_list() -> Result<Vec<StoreSnapshotInfo>> {
+        try_with_runtime(|rt| {
+            let proc = rt
+                .proc
+                .as_mut()
+                .ok_or(Error::NotAvailable("proc channel"))?;
+            let slot_size = proc.slab().slot_size() as usize;
+            if slot_size == 0 {
+                return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
+            }
+            let mut buf = vec![0u8; slot_size];
+            let n = proc.store_snap_list(&mut rt.sys, &mut buf)?;
+            decode_snap_list_response(&buf[..n])
+        })
+    }
+
+    /// Atomically roll back `cairn-store` to the named snapshot `label`.
+    pub fn rollback(label: &str) -> Result<()> {
+        try_with_runtime(|rt| {
+            let proc = rt
+                .proc
+                .as_mut()
+                .ok_or(Error::NotAvailable("proc channel"))?;
+            proc.store_rollback(&mut rt.sys, label)?;
+            Ok(())
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn decode_store_query_and_snap_responses() {
+            let mut buf = [0u8; 256];
+            let mut w = cairn_svc::WireWriter::new(&mut buf);
+            assert!(w.write_u16(2));
+            assert!(cairn_svc::encode_store_obj_summary(
+                &mut w,
+                1,
+                "doc/readme",
+                42,
+                true,
+                &[("lang", "en"), ("kind", "doc")],
+            ));
+            assert!(cairn_svc::encode_store_obj_summary(
+                &mut w,
+                2,
+                "tmp/log",
+                128,
+                false,
+                &[],
+            ));
+            let len = w.finish();
+
+            let objs = decode_query_response(&buf[..len]).expect("decode_query_response");
+            assert_eq!(
+                objs,
+                vec![
+                    StoreObjectInfo {
+                        id: 1,
+                        name: String::from("doc/readme"),
+                        size: 42,
+                        sealed: true,
+                        tags: vec![
+                            (String::from("lang"), String::from("en")),
+                            (String::from("kind"), String::from("doc")),
+                        ],
+                    },
+                    StoreObjectInfo {
+                        id: 2,
+                        name: String::from("tmp/log"),
+                        size: 128,
+                        sealed: false,
+                        tags: Vec::new(),
+                    },
+                ]
+            );
+            assert!(decode_query_response(&buf[..1]).is_err());
+
+            let mut sbuf = [0u8; 128];
+            let mut sw = cairn_svc::WireWriter::new(&mut sbuf);
+            assert!(sw.write_u16(1));
+            assert!(cairn_svc::encode_store_snap_summary(&mut sw, 7, "v1", 2));
+            let slen = sw.finish();
+            let snaps = decode_snap_list_response(&sbuf[..slen]).expect("decode_snap_list");
+            assert_eq!(
+                snaps,
+                vec![StoreSnapshotInfo {
+                    id: 7,
+                    name: String::from("v1"),
+                    object_count: 2,
+                }]
+            );
+            assert!(decode_snap_list_response(&sbuf[..1]).is_err());
+
+            // Without initialized runtime, all store APIs fail cleanly with NotAvailable.
+            assert!(matches!(query(None), Err(Error::NotAvailable(_))));
+            assert!(matches!(
+                tag("a", "k", Some("v")),
+                Err(Error::NotAvailable(_))
+            ));
+            assert!(matches!(seal("a"), Err(Error::NotAvailable(_))));
+            assert!(matches!(delete("a"), Err(Error::NotAvailable(_))));
+            assert!(matches!(snap_create("s"), Err(Error::NotAvailable(_))));
+            assert!(matches!(snap_list(), Err(Error::NotAvailable(_))));
+            assert!(matches!(rollback("s"), Err(Error::NotAvailable(_))));
+        }
+    }
 }
 
 /// Monotonic clock, hardware RTC wall-clock, and tickless Ring-0 sleep helpers.

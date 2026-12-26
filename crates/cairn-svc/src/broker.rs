@@ -7,8 +7,10 @@
 
 use core::mem::size_of;
 
-use cairn_abi::{CapId, Cqe, RingProducer, Sqe, cqe_flags, errno};
+use cairn_abi::{CapId, RingProducer, Sqe, cqe_flags, errno};
 use cairn_rt::{SlabView, SystemRing};
+
+use crate::rpc::RpcClient;
 
 /// Completion marker emitted via `OP_NOP` by `brokerd.elf` after cleanly parking
 /// on [`broker_op::SHUTDOWN`].
@@ -192,10 +194,7 @@ impl BrokerRecord {
 
 /// Client handle for the out-of-process Cairn service broker (`brokerd.elf`, `cairn.broker.v1`).
 pub struct BrokerClient {
-    ring: RingProducer,
-    slab: SlabView,
-    doorbell: CapId,
-    next_ud: u64,
+    rpc: RpcClient,
 }
 
 impl BrokerClient {
@@ -203,63 +202,7 @@ impl BrokerClient {
     /// shared `BufferSlab`, and peer wakeup `Doorbell` capability.
     pub fn new(ring: RingProducer, slab: SlabView, doorbell: CapId) -> Self {
         Self {
-            ring,
-            slab,
-            doorbell,
-            next_ud: 0,
-        }
-    }
-
-    #[inline]
-    fn alloc_ud(&mut self) -> u64 {
-        self.next_ud = self.next_ud.wrapping_add(1);
-        if self.next_ud == 0 {
-            self.next_ud = 1;
-        }
-        self.next_ud
-    }
-
-    /// Submits one SQE over the peer SPSC ring, rings the peer doorbell if the
-    /// Dekker `flush_sq()` check reports `SQ_NOTIFY_ON_EMPTY`, and polls the CQ
-    /// until the matching CQE arrives.
-    fn submit_and_wait(&mut self, sys: &mut SystemRing, sqe: Sqe) -> Result<Cqe, i64> {
-        let target_ud = sqe.user_data;
-
-        while self.ring.push_sqe(sqe).is_err() {
-            let _ = sys.yield_now();
-            #[cfg(test)]
-            std::thread::yield_now();
-        }
-
-        // Dekker SeqCst flush: only ring peer doorbell when consumer armed SQ_NOTIFY_ON_EMPTY.
-        if self.ring.flush_sq() && self.doorbell != CapId::INVALID {
-            let db_ud = SYS_DOORBELL_UD_TAG | target_ud;
-            if sys.push_doorbell_ring(self.doorbell, db_ud).is_ok() {
-                let _ = sys.submit();
-                let _ = sys.drain_cq(|_| {});
-            }
-        }
-
-        loop {
-            let mut matched = None;
-            let mut popped = false;
-            while let Some(cqe) = self.ring.pop_cqe() {
-                popped = true;
-                if cqe.user_data == target_ud {
-                    matched = Some(cqe);
-                    break;
-                }
-            }
-            if popped {
-                self.ring.commit_cq();
-            }
-            if let Some(cqe) = matched {
-                let _ = sys.drain_cq(|_| {});
-                return Ok(cqe);
-            }
-            let _ = sys.yield_now();
-            #[cfg(test)]
-            std::thread::yield_now();
+            rpc: RpcClient::new(ring, slab, doorbell).with_doorbell_tag(SYS_DOORBELL_UD_TAG),
         }
     }
 
@@ -267,26 +210,23 @@ impl BrokerClient {
     pub fn register(&mut self, sys: &mut SystemRing, record: &BrokerRecord) -> Result<(), i64> {
         let wire = record.to_bytes();
         if !self
-            .slab
+            .rpc
+            .slab_mut()
             .write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &wire)
         {
             return Err(errno::ERR_INVAL);
         }
 
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: broker_op::REGISTER,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: DEFAULT_IO_SLOT_IDX,
-                slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                len: BROKER_RECORD_SIZE as u32,
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            broker_op::REGISTER,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            BROKER_RECORD_SIZE as u32,
+            [0; 4],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
 
         if cqe.result < 0 {
             Err(cqe.result)
@@ -300,47 +240,41 @@ impl BrokerClient {
         let name_bytes = name.as_bytes();
         if name_bytes.is_empty()
             || name_bytes.len() > BROKER_NAME_MAX
-            || (self.slab.slot_size() as usize) < BROKER_RECORD_SIZE
+            || (self.rpc.slab().slot_size() as usize) < BROKER_RECORD_SIZE
         {
             return Err(errno::ERR_INVAL);
         }
         if !self
-            .slab
+            .rpc
+            .slab_mut()
             .write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, name_bytes)
         {
             return Err(errno::ERR_INVAL);
         }
 
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: broker_op::LOOKUP,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: DEFAULT_IO_SLOT_IDX,
-                slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                len: name_bytes.len() as u32,
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            broker_op::LOOKUP,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            name_bytes.len() as u32,
+            [0; 4],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
 
         if cqe.result < 0 {
             return Err(cqe.result);
         }
-        if (cqe.flags & cqe_flags::SLAB) == 0
-            || cqe.slab_slot() != self.slab.slab_slot()
-            || cqe.slab_gen() != self.slab.slab_gen()
-            || cqe.slot_idx() != DEFAULT_IO_SLOT_IDX
-            || (cqe.result as usize) < BROKER_RECORD_SIZE
-        {
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+        if (cqe.result as usize) < BROKER_RECORD_SIZE {
             return Err(errno::ERR_INVAL);
         }
 
         let mut buf = [0u8; BROKER_RECORD_SIZE];
         if !self
-            .slab
+            .rpc
+            .slab()
             .read_into(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut buf)
         {
             return Err(errno::ERR_INVAL);
@@ -355,33 +289,30 @@ impl BrokerClient {
         }
         let max_records = out
             .len()
-            .min((self.slab.slot_size() as usize) / BROKER_RECORD_SIZE);
+            .min((self.rpc.slab().slot_size() as usize) / BROKER_RECORD_SIZE);
         if max_records == 0 {
             return Err(errno::ERR_INVAL);
         }
         let req_len = (max_records * BROKER_RECORD_SIZE) as u32;
         if self
-            .slab
+            .rpc
+            .slab()
             .validate_range(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, req_len)
             .is_none()
         {
             return Err(errno::ERR_INVAL);
         }
 
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: broker_op::LIST,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: DEFAULT_IO_SLOT_IDX,
-                slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                len: req_len,
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            broker_op::LIST,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            req_len,
+            [0; 4],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
 
         if cqe.result < 0 {
             return Err(cqe.result);
@@ -395,12 +326,7 @@ impl BrokerClient {
             .ok_or(errno::ERR_INVAL)?;
 
         if (cqe.flags & cqe_flags::SLAB) != 0 {
-            if cqe.slab_slot() != self.slab.slab_slot()
-                || cqe.slab_gen() != self.slab.slab_gen()
-                || cqe.slot_idx() != DEFAULT_IO_SLOT_IDX
-            {
-                return Err(errno::ERR_INVAL);
-            }
+            self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
             let extra = cqe.slab_extra() as usize;
             if extra != 0 && extra != expected_bytes {
                 return Err(errno::ERR_INVAL);
@@ -414,7 +340,8 @@ impl BrokerClient {
         }
 
         let raw = self
-            .slab
+            .rpc
+            .slab()
             .slot_slice(
                 DEFAULT_IO_SLOT_IDX,
                 DEFAULT_IO_SLAB_OFFSET,
@@ -437,26 +364,23 @@ impl BrokerClient {
             return Err(errno::ERR_INVAL);
         }
         if !self
-            .slab
+            .rpc
+            .slab_mut()
             .write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, name_bytes)
         {
             return Err(errno::ERR_INVAL);
         }
 
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: broker_op::UNREGISTER,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: DEFAULT_IO_SLOT_IDX,
-                slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                len: name_bytes.len() as u32,
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            broker_op::UNREGISTER,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            name_bytes.len() as u32,
+            [0; 4],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
 
         if cqe.result < 0 {
             Err(cqe.result)
@@ -468,59 +392,13 @@ impl BrokerClient {
     /// Queries the broker's universal self-description (`SVC_OP_DESCRIBE`) into
     /// `out` via shared `BufferSlab` slot 0, returning the number of UTF-8 bytes written.
     pub fn describe(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
-        let req_len = out.len().min(self.slab.slot_size() as usize) as u32;
-        if req_len == 0
-            || self
-                .slab
-                .validate_range(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, req_len)
-                .is_none()
-        {
-            return Err(errno::ERR_INVAL);
-        }
-
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: crate::SVC_OP_DESCRIBE,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: DEFAULT_IO_SLOT_IDX,
-                slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                len: req_len,
-                ..Sqe::default()
-            },
-        )?;
-
-        if cqe.result < 0 {
-            return Err(cqe.result);
-        }
-        if (cqe.flags & cqe_flags::SLAB) == 0
-            || cqe.slab_slot() != self.slab.slab_slot()
-            || cqe.slab_gen() != self.slab.slab_gen()
-            || cqe.slot_idx() != DEFAULT_IO_SLOT_IDX
-        {
-            return Err(errno::ERR_INVAL);
-        }
-
-        let len = (cqe.result as usize).min(req_len as usize);
-        if len > 0
-            && !self.slab.read_into(
-                DEFAULT_IO_SLOT_IDX,
-                DEFAULT_IO_SLAB_OFFSET,
-                &mut out[..len],
-            )
-        {
-            return Err(errno::ERR_INVAL);
-        }
-        Ok(len)
+        self.rpc.describe_slot(sys, DEFAULT_IO_SLOT_IDX, out)
     }
 
     /// Instructs `brokerd.elf` to emit [`BROKER_SHUTDOWN_MARKER`] and park cleanly.
     pub fn shutdown_service(&mut self, sys: &mut SystemRing) -> Result<(), i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: broker_op::SHUTDOWN,
@@ -539,7 +417,7 @@ impl BrokerClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_abi::{ConsumerControl, ProducerControl, RingConsumer, TrustTier};
+    use cairn_abi::{ConsumerControl, Cqe, ProducerControl, RingConsumer, TrustTier};
     use cairn_rt::InflightSlotSet;
     use core::ptr::NonNull;
     use std::boxed::Box;

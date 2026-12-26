@@ -5,8 +5,10 @@
 //! `RingProducer`/`RingConsumer` pair, shared `BufferSlab`, and Dekker
 //! `Doorbell`/`ActiveBitmap` wakeup channel.
 
-use cairn_abi::{CapId, Cqe, RingProducer, Sqe, cqe_flags, errno};
+use cairn_abi::{CapId, RingProducer, Sqe, errno};
 use cairn_rt::{SlabView, SystemRing};
+
+use crate::rpc::RpcClient;
 
 /// Completion marker emitted via `OP_NOP` by `tty-svc` after cleanly unwatching
 /// and closing its claimed console IRQ capability on `TTY_OP_SHUTDOWN`.
@@ -49,11 +51,8 @@ pub mod tty_op {
 
 /// Client handle for an out-of-process Cairn TTY service (`tty-svc`).
 pub struct TtyServiceClient {
-    ring: RingProducer,
-    slab: SlabView,
-    doorbell: CapId,
+    rpc: RpcClient,
     hw_irq: Option<u32>,
-    next_ud: u64,
 }
 
 impl TtyServiceClient {
@@ -61,11 +60,8 @@ impl TtyServiceClient {
     /// shared `BufferSlab`, and peer wakeup `Doorbell` capability.
     pub fn new(ring: RingProducer, slab: SlabView, doorbell: CapId) -> Self {
         Self {
-            ring,
-            slab,
-            doorbell,
+            rpc: RpcClient::new(ring, slab, doorbell).with_doorbell_tag(SYS_DOORBELL_UD_TAG),
             hw_irq: None,
-            next_ud: 0,
         }
     }
 
@@ -75,66 +71,12 @@ impl TtyServiceClient {
         self.hw_irq
     }
 
-    #[inline]
-    fn alloc_ud(&mut self) -> u64 {
-        self.next_ud = self.next_ud.wrapping_add(1);
-        if self.next_ud == 0 {
-            self.next_ud = 1;
-        }
-        self.next_ud
-    }
-
-    /// Submits one SQE over the peer SPSC ring, rings the peer doorbell if the
-    /// Dekker `flush_sq()` check reports `SQ_NOTIFY_ON_EMPTY`, and polls the CQ
-    /// (yielding via `sys.yield_now()`) until the matching CQE arrives.
-    fn submit_and_wait(&mut self, sys: &mut SystemRing, sqe: Sqe) -> Result<Cqe, i64> {
-        let target_ud = sqe.user_data;
-
-        while self.ring.push_sqe(sqe).is_err() {
-            let _ = sys.yield_now();
-            #[cfg(test)]
-            std::thread::yield_now();
-        }
-
-        // Dekker SeqCst flush: only ring peer doorbell when consumer armed SQ_NOTIFY_ON_EMPTY.
-        if self.ring.flush_sq() && self.doorbell != CapId::INVALID {
-            let db_ud = SYS_DOORBELL_UD_TAG | target_ud;
-            if sys.push_doorbell_ring(self.doorbell, db_ud).is_ok() {
-                let _ = sys.submit();
-                let _ = sys.drain_cq(|_| {});
-            }
-        }
-
-        loop {
-            let mut matched = None;
-            let mut popped = false;
-            while let Some(cqe) = self.ring.pop_cqe() {
-                popped = true;
-                if cqe.user_data == target_ud {
-                    matched = Some(cqe);
-                    break;
-                }
-            }
-            if popped {
-                self.ring.commit_cq();
-            }
-            if let Some(cqe) = matched {
-                // Keep the System CQ drained of coalesced peer watch notifications.
-                let _ = sys.drain_cq(|_| {});
-                return Ok(cqe);
-            }
-            let _ = sys.yield_now();
-            #[cfg(test)]
-            std::thread::yield_now();
-        }
-    }
-
     /// Instructs `tty-svc` to claim the platform console IRQ and arm its multishot watch.
     ///
     /// Returns the claimed hardware IRQ number on success.
     pub fn attach_irq(&mut self, sys: &mut SystemRing) -> Result<u32, i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: tty_op::ATTACH_IRQ,
@@ -156,7 +98,7 @@ impl TtyServiceClient {
         if bytes.is_empty() {
             return Ok(0);
         }
-        let max_chunk = self.slab.slot_size() as usize;
+        let max_chunk = self.rpc.slab().slot_size() as usize;
         if max_chunk == 0 {
             return Err(errno::ERR_INVAL);
         }
@@ -164,37 +106,28 @@ impl TtyServiceClient {
         let mut total_written = 0usize;
         for chunk in bytes.chunks(max_chunk) {
             if !self
-                .slab
+                .rpc
+                .slab_mut()
                 .write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, chunk)
             {
                 return Err(errno::ERR_INVAL);
             }
 
-            let ud = self.alloc_ud();
-            let cqe = self.submit_and_wait(
-                sys,
-                Sqe {
-                    opcode: tty_op::WRITE,
-                    user_data: ud,
-                    slab_slot: self.slab.slab_slot(),
-                    slab_gen: self.slab.slab_gen(),
-                    slot_idx: DEFAULT_IO_SLOT_IDX,
-                    slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                    len: chunk.len() as u32,
-                    ..Sqe::default()
-                },
-            )?;
+            let ud = self.rpc.next_user_data();
+            let sqe = self.rpc.slab_sqe(
+                tty_op::WRITE,
+                ud,
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                chunk.len() as u32,
+                [0; 4],
+            );
+            let cqe = self.rpc.submit_sqe(sys, sqe)?;
 
             if cqe.result < 0 {
                 return Err(cqe.result);
             }
-            if (cqe.flags & cqe_flags::SLAB) == 0
-                || cqe.slab_slot() != self.slab.slab_slot()
-                || cqe.slab_gen() != self.slab.slab_gen()
-                || cqe.slot_idx() != DEFAULT_IO_SLOT_IDX
-            {
-                return Err(errno::ERR_INVAL);
-            }
+            self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
 
             let written = (cqe.result as usize).min(chunk.len());
             total_written += written;
@@ -211,45 +144,36 @@ impl TtyServiceClient {
         if out.is_empty() {
             return Ok(0);
         }
-        let req_len = out.len().min(self.slab.slot_size() as usize) as u32;
+        let req_len = out.len().min(self.rpc.slab().slot_size() as usize) as u32;
         if req_len == 0
             || self
-                .slab
+                .rpc
+                .slab()
                 .validate_range(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, req_len)
                 .is_none()
         {
             return Err(errno::ERR_INVAL);
         }
 
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: tty_op::READ,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: DEFAULT_IO_SLOT_IDX,
-                slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                len: req_len,
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            tty_op::READ,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            req_len,
+            [0; 4],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
 
         if cqe.result < 0 {
             return Err(cqe.result);
         }
-        if (cqe.flags & cqe_flags::SLAB) == 0
-            || cqe.slab_slot() != self.slab.slab_slot()
-            || cqe.slab_gen() != self.slab.slab_gen()
-            || cqe.slot_idx() != DEFAULT_IO_SLOT_IDX
-        {
-            return Err(errno::ERR_INVAL);
-        }
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
 
         let count = (cqe.result as usize).min(req_len as usize);
         if count > 0
-            && !self.slab.read_into(
+            && !self.rpc.slab().read_into(
                 DEFAULT_IO_SLOT_IDX,
                 DEFAULT_IO_SLAB_OFFSET,
                 &mut out[..count],
@@ -263,59 +187,13 @@ impl TtyServiceClient {
     /// Queries the service's universal self-description (`SVC_OP_DESCRIBE`) into
     /// `out` via shared `BufferSlab` slot 0, returning the number of UTF-8 bytes written.
     pub fn describe(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
-        let req_len = out.len().min(self.slab.slot_size() as usize) as u32;
-        if req_len == 0
-            || self
-                .slab
-                .validate_range(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, req_len)
-                .is_none()
-        {
-            return Err(errno::ERR_INVAL);
-        }
-
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: crate::SVC_OP_DESCRIBE,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: DEFAULT_IO_SLOT_IDX,
-                slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                len: req_len,
-                ..Sqe::default()
-            },
-        )?;
-
-        if cqe.result < 0 {
-            return Err(cqe.result);
-        }
-        if (cqe.flags & cqe_flags::SLAB) == 0
-            || cqe.slab_slot() != self.slab.slab_slot()
-            || cqe.slab_gen() != self.slab.slab_gen()
-            || cqe.slot_idx() != DEFAULT_IO_SLOT_IDX
-        {
-            return Err(errno::ERR_INVAL);
-        }
-
-        let len = (cqe.result as usize).min(req_len as usize);
-        if len > 0
-            && !self.slab.read_into(
-                DEFAULT_IO_SLOT_IDX,
-                DEFAULT_IO_SLAB_OFFSET,
-                &mut out[..len],
-            )
-        {
-            return Err(errno::ERR_INVAL);
-        }
-        Ok(len)
+        self.rpc.describe_slot(sys, DEFAULT_IO_SLOT_IDX, out)
     }
 
     /// Unwatches and closes `tty-svc`'s claimed IRQ and parks the service cleanly.
     pub fn shutdown_service(&mut self, sys: &mut SystemRing) -> Result<(), i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: tty_op::SHUTDOWN,
@@ -334,7 +212,7 @@ impl TtyServiceClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_abi::{ConsumerControl, ProducerControl, RingConsumer};
+    use cairn_abi::{ConsumerControl, Cqe, ProducerControl, RingConsumer};
     use cairn_rt::InflightSlotSet;
     use core::ptr::NonNull;
     use std::boxed::Box;

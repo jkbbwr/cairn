@@ -11,8 +11,11 @@
 use core::fmt;
 use core::mem::size_of;
 
-use cairn_abi::{CapId, Cqe, RingProducer, Sqe, cqe_flags, errno, opcode};
+use cairn_abi::{CapId, RingProducer, Sqe, errno, opcode};
 use cairn_rt::{SlabView, SystemRing, UserBootstrap};
+
+use crate::rpc::RpcClient;
+use crate::wire::{WireReader, WireWriter};
 
 /// Shared `BufferSlab` slot index carrying the read-only [`LaunchHeader`] and UTF-8 arguments.
 pub const LAUNCH_SLAB_SLOT_IDX: u32 = 15;
@@ -639,6 +642,236 @@ pub mod proc_op {
     /// Completion: `Cqe::slab(ud, payload_len, 0, slab_slot, slab_gen, dst_slot_idx, src_ip_be)`
     /// with `aux64 = src_port` (or `ERR_AGAIN` if no packet pending).
     pub const NET_UDP_RECV: u16 = 18;
+
+    /// Query `cairn-store` objects matching an optional `"key=value"` filter (or empty for all).
+    ///
+    /// - Request in `PROC_REQ_SLOT_IDX` (slot 0): `filter: str16` (see [`super::encode_store_query_req`]).
+    /// - `args[0] = PROC_DATA_SLOT_IDX (1)`, `args[1] = dst_max_len`.
+    /// - Response in `PROC_DATA_SLOT_IDX` (slot 1): `count: u16`, followed by `count` records
+    ///   encoded via [`super::encode_store_obj_summary`].
+    ///
+    /// Completion: `Cqe::slab(ud, byte_len, 0, slab_slot, slab_gen, PROC_DATA_SLOT_IDX, 0)`.
+    pub const STORE_QUERY: u16 = 19;
+
+    /// Set (`Some(value)`) or remove (`None`) a metadata tag on a named `cairn-store` object.
+    ///
+    /// - Request in `PROC_REQ_SLOT_IDX` (slot 0): `(name: str16, key: str16, value: opt_str16)`
+    ///   (see [`super::encode_store_tag_req`]).
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)` (or negative errno).
+    pub const STORE_TAG: u16 = 20;
+
+    /// Permanently seal a named `cairn-store` object immutable.
+    ///
+    /// - Request in `PROC_REQ_SLOT_IDX` (slot 0): `name: str16` (see [`super::encode_store_name_req`]).
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)` (or negative errno).
+    pub const STORE_SEAL: u16 = 21;
+
+    /// Delete an unsealed named `cairn-store` object.
+    ///
+    /// - Request in `PROC_REQ_SLOT_IDX` (slot 0): `name: str16` (see [`super::encode_store_name_req`]).
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)` (or negative errno).
+    pub const STORE_DELETE: u16 = 22;
+
+    /// Create an O(1) CoW `cairn-store` snapshot with `label`.
+    ///
+    /// - Request in `PROC_REQ_SLOT_IDX` (slot 0): `label: str16` (see [`super::encode_store_name_req`]).
+    ///
+    /// Completion: `Cqe::simple(ud, snap_id as i64, 0)` (or negative errno).
+    pub const STORE_SNAP_CREATE: u16 = 23;
+
+    /// List all `cairn-store` snapshots into `PROC_DATA_SLOT_IDX` (slot 1).
+    ///
+    /// - `args[0] = PROC_DATA_SLOT_IDX (1)`, `args[1] = dst_max_len`.
+    /// - Response in `PROC_DATA_SLOT_IDX` (slot 1): `count: u16`, followed by `count` records
+    ///   encoded via [`super::encode_store_snap_summary`].
+    ///
+    /// Completion: `Cqe::slab(ud, byte_len, 0, slab_slot, slab_gen, PROC_DATA_SLOT_IDX, 0)`.
+    pub const STORE_SNAP_LIST: u16 = 24;
+
+    /// Atomically roll back `cairn-store` to the named snapshot `label`.
+    ///
+    /// - Request in `PROC_REQ_SLOT_IDX` (slot 0): `label: str16` (see [`super::encode_store_name_req`]).
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)` (or negative errno).
+    pub const STORE_ROLLBACK: u16 = 25;
+}
+
+/// Borrowed summary header for one [`proc_op::STORE_QUERY`] object record.
+///
+/// Immediately followed on the wire by `tag_count` `(key: str16, value: str16)` pairs
+/// decoded with [`decode_store_tag_pair`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreObjSummary<'a> {
+    pub id: u64,
+    pub name: &'a str,
+    pub size: u64,
+    pub sealed: bool,
+    pub tag_count: u16,
+}
+
+/// Borrowed summary record for one [`proc_op::STORE_SNAP_LIST`] snapshot entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreSnapSummary<'a> {
+    pub id: u64,
+    pub name: &'a str,
+    pub object_count: u64,
+}
+
+/// Encodes a [`proc_op::STORE_QUERY`] request (`filter: str16`, empty string for all) into `dst`.
+pub fn encode_store_query_req(dst: &mut [u8], filter: Option<&str>) -> Option<usize> {
+    let mut w = WireWriter::new(dst);
+    let s = filter.unwrap_or("");
+    if !w.write_str16(s) {
+        return None;
+    }
+    Some(w.finish())
+}
+
+/// Decodes a [`proc_op::STORE_QUERY`] request from `src`, returning `Ok(None)` when empty.
+pub fn decode_store_query_req(src: &[u8]) -> Option<Option<&str>> {
+    let mut r = WireReader::new(src);
+    let s = r.read_str16()?;
+    if s.is_empty() {
+        Some(None)
+    } else {
+        Some(Some(s))
+    }
+}
+
+/// Encodes one [`proc_op::STORE_QUERY`] object summary record into `w`, rewinding cleanly on overflow.
+///
+/// Wire layout: `(id: u64, name: str16, size: u64, sealed: u8, tags: kv_list)`.
+pub fn encode_store_obj_summary(
+    w: &mut WireWriter<'_>,
+    id: u64,
+    name: &str,
+    size: u64,
+    sealed: bool,
+    tags: &[(&str, &str)],
+) -> bool {
+    let mark = w.checkpoint();
+    if !w.write_u64(id)
+        || !w.write_str16(name)
+        || !w.write_u64(size)
+        || !w.write_bool(sealed)
+        || !w.write_kv_list(tags)
+    {
+        w.rewind(mark);
+        return false;
+    }
+    true
+}
+
+/// Decodes the header of one [`proc_op::STORE_QUERY`] object summary record from `r`.
+///
+/// Call [`decode_store_tag_pair`] `summary.tag_count` times immediately afterwards to consume
+/// the object's tags before decoding the next summary record.
+pub fn decode_store_obj_summary<'a>(r: &mut WireReader<'a>) -> Option<StoreObjSummary<'a>> {
+    let id = r.read_u64()?;
+    let name = r.read_str16()?;
+    let size = r.read_u64()?;
+    let sealed = r.read_bool()?;
+    let tag_count = r.read_u16()?;
+    Some(StoreObjSummary {
+        id,
+        name,
+        size,
+        sealed,
+        tag_count,
+    })
+}
+
+/// Decodes one `(key, value)` tag pair following a [`StoreObjSummary`] in `r`.
+#[inline]
+pub fn decode_store_tag_pair<'a>(r: &mut WireReader<'a>) -> Option<(&'a str, &'a str)> {
+    let k = r.read_str16()?;
+    let v = r.read_str16()?;
+    Some((k, v))
+}
+
+/// Encodes a [`proc_op::STORE_TAG`] request `(name: str16, key: str16, value: opt_str16)` into `dst`.
+///
+/// Rejects empty `name` or empty `key`.
+pub fn encode_store_tag_req(
+    dst: &mut [u8],
+    name: &str,
+    key: &str,
+    value: Option<&str>,
+) -> Option<usize> {
+    if name.is_empty() || key.is_empty() {
+        return None;
+    }
+    let mut w = WireWriter::new(dst);
+    if !w.write_str16(name) || !w.write_str16(key) || !w.write_opt_str16(value) {
+        return None;
+    }
+    Some(w.finish())
+}
+
+/// Decodes a [`proc_op::STORE_TAG`] request `(name, key, value)` from `src`.
+pub fn decode_store_tag_req(src: &[u8]) -> Option<(&str, &str, Option<&str>)> {
+    let mut r = WireReader::new(src);
+    let name = r.read_str16()?;
+    let key = r.read_str16()?;
+    if name.is_empty() || key.is_empty() {
+        return None;
+    }
+    let value = r.read_opt_str16()?;
+    Some((name, key, value))
+}
+
+/// Encodes a single-name `cairn-store` request (`STORE_SEAL`, `STORE_DELETE`,
+/// `STORE_SNAP_CREATE`, `STORE_ROLLBACK`) into `dst` as `name: str16`.
+///
+/// Rejects an empty `name`.
+pub fn encode_store_name_req(dst: &mut [u8], name: &str) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut w = WireWriter::new(dst);
+    if !w.write_str16(name) {
+        return None;
+    }
+    Some(w.finish())
+}
+
+/// Decodes a single-name `cairn-store` request from `src`, rejecting empty names.
+pub fn decode_store_name_req(src: &[u8]) -> Option<&str> {
+    let mut r = WireReader::new(src);
+    let name = r.read_str16()?;
+    if name.is_empty() { None } else { Some(name) }
+}
+
+/// Encodes one [`proc_op::STORE_SNAP_LIST`] snapshot summary record into `w`, rewinding on overflow.
+///
+/// Wire layout: `(id: u64, name: str16, object_count: u64)`.
+pub fn encode_store_snap_summary(
+    w: &mut WireWriter<'_>,
+    id: u64,
+    name: &str,
+    object_count: u64,
+) -> bool {
+    let mark = w.checkpoint();
+    if !w.write_u64(id) || !w.write_str16(name) || !w.write_u64(object_count) {
+        w.rewind(mark);
+        return false;
+    }
+    true
+}
+
+/// Decodes one [`proc_op::STORE_SNAP_LIST`] snapshot summary record from `r`.
+pub fn decode_store_snap_summary<'a>(r: &mut WireReader<'a>) -> Option<StoreSnapSummary<'a>> {
+    let id = r.read_u64()?;
+    let name = r.read_str16()?;
+    let object_count = r.read_u64()?;
+    Some(StoreSnapSummary {
+        id,
+        name,
+        object_count,
+    })
 }
 
 /// Fixed-size wire record returned by [`proc_op::LIST_DOMAINS`] (96 bytes, zero padding).
@@ -740,11 +973,8 @@ const _: () = assert!(size_of::<ProcDomainRecord>() == 96);
 
 /// Child-side client handle for the `cairn.proc.v1` standalone program protocol.
 pub struct ProcClient {
-    ring: RingProducer,
-    slab: SlabView,
-    doorbell: CapId,
+    rpc: RpcClient,
     endpoint: CapId,
-    next_ud: u64,
 }
 
 impl ProcClient {
@@ -752,11 +982,8 @@ impl ProcClient {
     /// `BufferSlab`, peer wakeup `Doorbell`, and capability transfer `CapEndpoint`.
     pub fn new(ring: RingProducer, slab: SlabView, doorbell: CapId, endpoint: CapId) -> Self {
         Self {
-            ring,
-            slab,
-            doorbell,
+            rpc: RpcClient::new(ring, slab, doorbell).with_doorbell_tag(SYS_DOORBELL_UD_TAG),
             endpoint,
-            next_ud: 0,
         }
     }
 
@@ -769,26 +996,12 @@ impl ProcClient {
     /// Must be called at most once per domain; the peer ring and shared slab virtual
     /// addresses in `boot` must be valid, properly aligned mappings.
     pub unsafe fn from_bootstrap(boot: &UserBootstrap) -> Option<Self> {
-        if boot.is_producer == 0
-            || boot.peer_prod_va == 0
-            || boot.peer_cons_va == 0
-            || boot.peer_sq_va == 0
-            || boot.peer_cq_va == 0
-            || boot.peer_ring_len == 0
-            || boot.slab_va == 0
-            || boot.slab_slot_size == 0
-            || boot.slab_slot_count == 0
-        {
-            return None;
-        }
-        let ring = unsafe { boot.peer_producer() };
-        let slab = unsafe { boot.slab_view() };
-        Some(Self::new(
-            ring,
-            slab,
-            CapId(boot.peer_doorbell_cap),
-            CapId(boot.cap_endpoint_cap),
-        ))
+        let rpc = unsafe { RpcClient::from_bootstrap(boot, 1)? }
+            .with_doorbell_tag(SYS_DOORBELL_UD_TAG);
+        Some(Self {
+            rpc,
+            endpoint: CapId(boot.cap_endpoint_cap),
+        })
     }
 
     /// Returns the capability transfer endpoint associated with this process.
@@ -800,15 +1013,16 @@ impl ProcClient {
     /// Returns a read-only reference to the underlying shared `SlabView`.
     #[inline]
     pub fn slab(&self) -> &SlabView {
-        &self.slab
+        self.rpc.slab()
     }
 
     /// Parses and returns the launch block view from shared `BufferSlab` slot 15.
     #[inline]
     pub fn launch_view(&self) -> Option<LaunchView<'_>> {
         let slice = self
-            .slab
-            .slot_slice(LAUNCH_SLAB_SLOT_IDX, 0, self.slab.slot_size())?;
+            .rpc
+            .slab()
+            .slot_slice(LAUNCH_SLAB_SLOT_IDX, 0, self.rpc.slab().slot_size())?;
         LaunchView::parse(slice)
     }
 
@@ -890,59 +1104,6 @@ impl ProcClient {
         ProcStdout { client: self, sys }
     }
 
-    #[inline]
-    fn alloc_ud(&mut self) -> u64 {
-        self.next_ud = self.next_ud.wrapping_add(1);
-        if self.next_ud == 0 {
-            self.next_ud = 1;
-        }
-        self.next_ud
-    }
-
-    /// Submits one SQE over the peer SPSC ring, rings the peer doorbell if the
-    /// Dekker `flush_sq()` check reports `SQ_NOTIFY_ON_EMPTY`, and polls the CQ
-    /// until the matching CQE arrives.
-    fn submit_and_wait(&mut self, sys: &mut SystemRing, sqe: Sqe) -> Result<Cqe, i64> {
-        let target_ud = sqe.user_data;
-
-        while self.ring.push_sqe(sqe).is_err() {
-            let _ = sys.yield_now();
-            #[cfg(test)]
-            std::thread::yield_now();
-        }
-
-        // Dekker SeqCst flush: only ring peer doorbell when consumer armed SQ_NOTIFY_ON_EMPTY.
-        if self.ring.flush_sq() && self.doorbell != CapId::INVALID {
-            let db_ud = SYS_DOORBELL_UD_TAG | target_ud;
-            if sys.push_doorbell_ring(self.doorbell, db_ud).is_ok() {
-                let _ = sys.submit();
-                let _ = sys.drain_cq(|_| {});
-            }
-        }
-
-        loop {
-            let mut matched = None;
-            let mut popped = false;
-            while let Some(cqe) = self.ring.pop_cqe() {
-                popped = true;
-                if cqe.user_data == target_ud {
-                    matched = Some(cqe);
-                    break;
-                }
-            }
-            if popped {
-                self.ring.commit_cq();
-            }
-            if let Some(cqe) = matched {
-                let _ = sys.drain_cq(|_| {});
-                return Ok(cqe);
-            }
-            let _ = sys.yield_now();
-            #[cfg(test)]
-            std::thread::yield_now();
-        }
-    }
-
     /// Claims a pre-staged capability grant via `OP_CAP_RECV` on `self.endpoint`
     /// into receiver-chosen `dst_slot`, passing `grant.seq_token`.
     pub fn claim_grant(
@@ -980,42 +1141,32 @@ impl ProcClient {
         if bytes.is_empty() {
             return Ok(0);
         }
-        let max_chunk = self.slab.slot_size() as usize;
+        let max_chunk = self.rpc.slab().slot_size() as usize;
         if max_chunk == 0 {
             return Err(errno::ERR_INVAL);
         }
 
         let mut total_written = 0usize;
         for chunk in bytes.chunks(max_chunk) {
-            if !self.slab.write_from(PROC_REQ_SLOT_IDX, 0, chunk) {
+            if !self.rpc.slab_mut().write_from(PROC_REQ_SLOT_IDX, 0, chunk) {
                 return Err(errno::ERR_INVAL);
             }
 
-            let ud = self.alloc_ud();
-            let cqe = self.submit_and_wait(
-                sys,
-                Sqe {
-                    opcode: proc_op::WRITE_STDOUT,
-                    user_data: ud,
-                    slab_slot: self.slab.slab_slot(),
-                    slab_gen: self.slab.slab_gen(),
-                    slot_idx: PROC_REQ_SLOT_IDX,
-                    slab_offset: 0,
-                    len: chunk.len() as u32,
-                    ..Sqe::default()
-                },
-            )?;
+            let ud = self.rpc.next_user_data();
+            let sqe = self.rpc.slab_sqe(
+                proc_op::WRITE_STDOUT,
+                ud,
+                PROC_REQ_SLOT_IDX,
+                0,
+                chunk.len() as u32,
+                [0; 4],
+            );
+            let cqe = self.rpc.submit_sqe(sys, sqe)?;
 
             if cqe.result < 0 {
                 return Err(cqe.result);
             }
-            if (cqe.flags & cqe_flags::SLAB) == 0
-                || cqe.slab_slot() != self.slab.slab_slot()
-                || cqe.slab_gen() != self.slab.slab_gen()
-                || cqe.slot_idx() != PROC_REQ_SLOT_IDX
-            {
-                return Err(errno::ERR_INVAL);
-            }
+            self.rpc.verify_slab_cqe(&cqe, PROC_REQ_SLOT_IDX)?;
 
             let written = (cqe.result as usize).min(chunk.len());
             total_written += written;
@@ -1038,44 +1189,40 @@ impl ProcClient {
         if out.is_empty() {
             return Ok(0);
         }
-        let req_len = out.len().min(self.slab.slot_size() as usize) as u32;
+        let req_len = out.len().min(self.rpc.slab().slot_size() as usize) as u32;
         if req_len == 0
             || self
-                .slab
+                .rpc
+                .slab()
                 .validate_range(PROC_REQ_SLOT_IDX, 0, req_len)
                 .is_none()
         {
             return Err(errno::ERR_INVAL);
         }
 
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: proc_op::READ_STDIN,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: PROC_REQ_SLOT_IDX,
-                slab_offset: 0,
-                len: req_len,
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            proc_op::READ_STDIN,
+            ud,
+            PROC_REQ_SLOT_IDX,
+            0,
+            req_len,
+            [0; 4],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
 
         if cqe.result < 0 {
             return Err(cqe.result);
         }
-        if (cqe.flags & cqe_flags::SLAB) == 0
-            || cqe.slab_slot() != self.slab.slab_slot()
-            || cqe.slab_gen() != self.slab.slab_gen()
-            || cqe.slot_idx() != PROC_REQ_SLOT_IDX
-        {
-            return Err(errno::ERR_INVAL);
-        }
+        self.rpc.verify_slab_cqe(&cqe, PROC_REQ_SLOT_IDX)?;
 
         let count = (cqe.result as usize).min(req_len as usize);
-        if count > 0 && !self.slab.read_into(PROC_REQ_SLOT_IDX, 0, &mut out[..count]) {
+        if count > 0
+            && !self
+                .rpc
+                .slab()
+                .read_into(PROC_REQ_SLOT_IDX, 0, &mut out[..count])
+        {
             return Err(errno::ERR_INVAL);
         }
         Ok(count)
@@ -1091,53 +1238,48 @@ impl ProcClient {
         out: &mut [u8],
     ) -> Result<usize, i64> {
         let key_bytes = key.as_bytes();
-        let slot_size = self.slab.slot_size() as usize;
+        let slot_size = self.rpc.slab().slot_size() as usize;
         if key_bytes.is_empty() || key_bytes.len() > slot_size {
             return Err(errno::ERR_INVAL);
         }
         let dst_max = out.len().min(slot_size) as u32;
         if self
-            .slab
+            .rpc
+            .slab()
             .validate_range(PROC_DATA_SLOT_IDX, 0, dst_max)
             .is_none()
         {
             return Err(errno::ERR_INVAL);
         }
-        if !self.slab.write_from(PROC_REQ_SLOT_IDX, 0, key_bytes) {
-            return Err(errno::ERR_INVAL);
-        }
-
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: op,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: PROC_REQ_SLOT_IDX,
-                slab_offset: 0,
-                len: key_bytes.len() as u32,
-                args: [PROC_DATA_SLOT_IDX as u64, dst_max as u64, offset, 0],
-                ..Sqe::default()
-            },
-        )?;
-
-        if cqe.result < 0 {
-            return Err(cqe.result);
-        }
-        if (cqe.flags & cqe_flags::SLAB) == 0
-            || cqe.slab_slot() != self.slab.slab_slot()
-            || cqe.slab_gen() != self.slab.slab_gen()
-            || cqe.slot_idx() != PROC_DATA_SLOT_IDX
+        if !self
+            .rpc
+            .slab_mut()
+            .write_from(PROC_REQ_SLOT_IDX, 0, key_bytes)
         {
             return Err(errno::ERR_INVAL);
         }
 
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            op,
+            ud,
+            PROC_REQ_SLOT_IDX,
+            0,
+            key_bytes.len() as u32,
+            [PROC_DATA_SLOT_IDX as u64, dst_max as u64, offset, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, PROC_DATA_SLOT_IDX)?;
+
         let count = (cqe.result as usize).min(dst_max as usize);
         if count > 0
             && !self
-                .slab
+                .rpc
+                .slab()
                 .read_into(PROC_DATA_SLOT_IDX, 0, &mut out[..count])
         {
             return Err(errno::ERR_INVAL);
@@ -1155,46 +1297,82 @@ impl ProcClient {
         append: bool,
     ) -> Result<(), i64> {
         let key_bytes = key.as_bytes();
-        let slot_size = self.slab.slot_size() as usize;
+        let slot_size = self.rpc.slab().slot_size() as usize;
         if key_bytes.is_empty() || key_bytes.len() > slot_size || data.len() > slot_size {
             return Err(errno::ERR_INVAL);
         }
-        if !self.slab.write_from(PROC_REQ_SLOT_IDX, 0, key_bytes) {
+        if !self
+            .rpc
+            .slab_mut()
+            .write_from(PROC_REQ_SLOT_IDX, 0, key_bytes)
+        {
             return Err(errno::ERR_INVAL);
         }
         if data.is_empty() {
-            if self.slab.validate_range(PROC_DATA_SLOT_IDX, 0, 0).is_none() {
+            if self
+                .rpc
+                .slab()
+                .validate_range(PROC_DATA_SLOT_IDX, 0, 0)
+                .is_none()
+            {
                 return Err(errno::ERR_INVAL);
             }
-        } else if !self.slab.write_from(PROC_DATA_SLOT_IDX, 0, data) {
+        } else if !self.rpc.slab_mut().write_from(PROC_DATA_SLOT_IDX, 0, data) {
             return Err(errno::ERR_INVAL);
         }
 
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: op,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: PROC_REQ_SLOT_IDX,
-                slab_offset: 0,
-                len: key_bytes.len() as u32,
-                args: [
-                    PROC_DATA_SLOT_IDX as u64,
-                    data.len() as u64,
-                    u64::from(append),
-                    0,
-                ],
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            op,
+            ud,
+            PROC_REQ_SLOT_IDX,
+            0,
+            key_bytes.len() as u32,
+            [
+                PROC_DATA_SLOT_IDX as u64,
+                data.len() as u64,
+                u64::from(append),
+                0,
+            ],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
 
         if cqe.result < 0 {
             Err(cqe.result)
         } else {
             Ok(())
+        }
+    }
+
+    /// Helper: encodes a request payload into `PROC_REQ_SLOT_IDX` (slot 0) via `encode`
+    /// and submits `op`, returning `cqe.result` when `>= 0`.
+    fn store_req_simple(
+        &mut self,
+        sys: &mut SystemRing,
+        op: u16,
+        encode: impl FnOnce(&mut [u8]) -> Option<usize>,
+    ) -> Result<i64, i64> {
+        let slot_cap = self.rpc.slab().slot_size();
+        let req_len = {
+            let Some(dst) = self.rpc.slab_mut().slot_slice_mut(PROC_REQ_SLOT_IDX, 0, slot_cap)
+            else {
+                return Err(errno::ERR_INVAL);
+            };
+            let Some(n) = encode(dst) else {
+                return Err(errno::ERR_INVAL);
+            };
+            n as u32
+        };
+
+        let ud = self.rpc.next_user_data();
+        let sqe = self
+            .rpc
+            .slab_sqe(op, ud, PROC_REQ_SLOT_IDX, 0, req_len, [0; 4]);
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe.result)
         }
     }
 
@@ -1233,6 +1411,154 @@ impl ProcClient {
         append: bool,
     ) -> Result<(), i64> {
         self.two_slot_write_flags(sys, proc_op::STORE_PUT, name, data, append)
+    }
+
+    /// Queries `cairn-store` objects matching an optional `"key=value"` `filter` (or all when
+    /// `None`), writing wire-encoded [`StoreObjSummary`] records into `out` and returning byte length.
+    pub fn store_query(
+        &mut self,
+        sys: &mut SystemRing,
+        filter: Option<&str>,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        let dst_max = out.len().min(slot_size) as u32;
+        if dst_max == 0
+            || self
+                .rpc
+                .slab()
+                .validate_range(PROC_DATA_SLOT_IDX, 0, dst_max)
+                .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let req_len = {
+            let Some(dst) =
+                self.rpc
+                    .slab_mut()
+                    .slot_slice_mut(PROC_REQ_SLOT_IDX, 0, slot_size as u32)
+            else {
+                return Err(errno::ERR_INVAL);
+            };
+            let Some(n) = encode_store_query_req(dst, filter) else {
+                return Err(errno::ERR_INVAL);
+            };
+            n as u32
+        };
+
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            proc_op::STORE_QUERY,
+            ud,
+            PROC_REQ_SLOT_IDX,
+            0,
+            req_len,
+            [PROC_DATA_SLOT_IDX as u64, dst_max as u64, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, PROC_DATA_SLOT_IDX)?;
+
+        let count = (cqe.result as usize).min(dst_max as usize);
+        if count > 0
+            && !self
+                .rpc
+                .slab()
+                .read_into(PROC_DATA_SLOT_IDX, 0, &mut out[..count])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(count)
+    }
+
+    /// Sets (`Some(v)`) or removes (`None`) metadata tag `key` on named `cairn-store` object `name`.
+    pub fn store_tag(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<(), i64> {
+        self.store_req_simple(sys, proc_op::STORE_TAG, |dst| {
+            encode_store_tag_req(dst, name, key, value)
+        })?;
+        Ok(())
+    }
+
+    /// Permanently seals a named `cairn-store` object immutable.
+    pub fn store_seal(&mut self, sys: &mut SystemRing, name: &str) -> Result<(), i64> {
+        self.store_req_simple(sys, proc_op::STORE_SEAL, |dst| {
+            encode_store_name_req(dst, name)
+        })?;
+        Ok(())
+    }
+
+    /// Deletes an unsealed named `cairn-store` object.
+    pub fn store_delete(&mut self, sys: &mut SystemRing, name: &str) -> Result<(), i64> {
+        self.store_req_simple(sys, proc_op::STORE_DELETE, |dst| {
+            encode_store_name_req(dst, name)
+        })?;
+        Ok(())
+    }
+
+    /// Creates an O(1) CoW `cairn-store` snapshot with `label`, returning its snapshot ID.
+    pub fn store_snap_create(&mut self, sys: &mut SystemRing, label: &str) -> Result<u64, i64> {
+        let id = self.store_req_simple(sys, proc_op::STORE_SNAP_CREATE, |dst| {
+            encode_store_name_req(dst, label)
+        })?;
+        Ok(id as u64)
+    }
+
+    /// Lists all `cairn-store` snapshots, writing wire-encoded [`StoreSnapSummary`] records
+    /// into `out` and returning byte length.
+    pub fn store_snap_list(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        let dst_max = out.len().min(slot_size) as u32;
+        if dst_max == 0
+            || self
+                .rpc
+                .slab()
+                .validate_range(PROC_DATA_SLOT_IDX, 0, dst_max)
+                .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            proc_op::STORE_SNAP_LIST,
+            ud,
+            PROC_DATA_SLOT_IDX,
+            0,
+            0,
+            [PROC_DATA_SLOT_IDX as u64, dst_max as u64, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, PROC_DATA_SLOT_IDX)?;
+
+        let count = (cqe.result as usize).min(dst_max as usize);
+        if count > 0
+            && !self
+                .rpc
+                .slab()
+                .read_into(PROC_DATA_SLOT_IDX, 0, &mut out[..count])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(count)
+    }
+
+    /// Atomically rolls back `cairn-store` to the named snapshot `label`.
+    pub fn store_rollback(&mut self, sys: &mut SystemRing, label: &str) -> Result<(), i64> {
+        self.store_req_simple(sys, proc_op::STORE_ROLLBACK, |dst| {
+            encode_store_name_req(dst, label)
+        })?;
+        Ok(())
     }
 
     /// Reads a `/ext4/...` or `/boot/...` file into `out` via slab slot 0 (path) and slot 1 (data).
@@ -1281,52 +1607,42 @@ impl ProcClient {
         if out.is_empty() {
             return Ok(0);
         }
-        let slot_size = self.slab.slot_size() as usize;
+        let slot_size = self.rpc.slab().slot_size() as usize;
         let max_bytes = (out.len().saturating_mul(ProcDomainRecord::SIZE)).min(slot_size);
         let max_bytes = max_bytes - (max_bytes % ProcDomainRecord::SIZE);
         if max_bytes == 0 {
             return Ok(0);
         }
         if self
-            .slab
+            .rpc
+            .slab()
             .validate_range(PROC_DATA_SLOT_IDX, 0, max_bytes as u32)
             .is_none()
         {
             return Err(errno::ERR_INVAL);
         }
 
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: proc_op::LIST_DOMAINS,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: PROC_DATA_SLOT_IDX,
-                slab_offset: 0,
-                len: 0,
-                args: [PROC_DATA_SLOT_IDX as u64, max_bytes as u64, 0, 0],
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            proc_op::LIST_DOMAINS,
+            ud,
+            PROC_DATA_SLOT_IDX,
+            0,
+            0,
+            [PROC_DATA_SLOT_IDX as u64, max_bytes as u64, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result < 0 {
             return Err(cqe.result);
         }
-        if (cqe.flags & cqe_flags::SLAB) == 0
-            || cqe.slab_slot() != self.slab.slab_slot()
-            || cqe.slab_gen() != self.slab.slab_gen()
-            || cqe.slot_idx() != PROC_DATA_SLOT_IDX
-        {
-            return Err(errno::ERR_INVAL);
-        }
+        self.rpc.verify_slab_cqe(&cqe, PROC_DATA_SLOT_IDX)?;
 
         let byte_len = (cqe.result as usize).min(max_bytes);
         let count = byte_len / ProcDomainRecord::SIZE;
         let mut raw = [0u8; ProcDomainRecord::SIZE];
         for (i, slot) in out.iter_mut().take(count).enumerate() {
             let off = (i * ProcDomainRecord::SIZE) as u32;
-            if !self.slab.read_into(PROC_DATA_SLOT_IDX, off, &mut raw) {
+            if !self.rpc.slab().read_into(PROC_DATA_SLOT_IDX, off, &mut raw) {
                 return Err(errno::ERR_INVAL);
             }
             *slot = ProcDomainRecord::from_bytes(&raw).ok_or(errno::ERR_INVAL)?;
@@ -1337,8 +1653,8 @@ impl ProcClient {
     /// Requests the supervisor to revoke a tracked domain capability by slot ID.
     /// Returns the number of CDT nodes torn down on success.
     pub fn revoke_domain(&mut self, sys: &mut SystemRing, cap_id: CapId) -> Result<u64, i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: proc_op::REVOKE_DOMAIN,
@@ -1361,27 +1677,23 @@ impl ProcClient {
         hostname: &str,
     ) -> Result<[u8; 4], i64> {
         let bytes = hostname.as_bytes();
-        let slot_size = self.slab.slot_size() as usize;
+        let slot_size = self.rpc.slab().slot_size() as usize;
         if bytes.is_empty() || bytes.len() > slot_size {
             return Err(errno::ERR_INVAL);
         }
-        if !self.slab.write_from(PROC_REQ_SLOT_IDX, 0, bytes) {
+        if !self.rpc.slab_mut().write_from(PROC_REQ_SLOT_IDX, 0, bytes) {
             return Err(errno::ERR_INVAL);
         }
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: proc_op::NET_DNS_RESOLVE,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: PROC_REQ_SLOT_IDX,
-                slab_offset: 0,
-                len: bytes.len() as u32,
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            proc_op::NET_DNS_RESOLVE,
+            ud,
+            PROC_REQ_SLOT_IDX,
+            0,
+            bytes.len() as u32,
+            [0; 4],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result < 0 {
             Err(cqe.result)
         } else {
@@ -1396,8 +1708,8 @@ impl ProcClient {
         dst_ip: [u8; 4],
         dst_port: u16,
     ) -> Result<u32, i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: proc_op::NET_TCP_CONNECT,
@@ -1415,8 +1727,8 @@ impl ProcClient {
 
     /// Binds a TCP listener on `port`.
     pub fn net_tcp_listen(&mut self, sys: &mut SystemRing, port: u16) -> Result<(), i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: proc_op::NET_TCP_LISTEN,
@@ -1439,8 +1751,8 @@ impl ProcClient {
         port: u16,
         max_polls: u32,
     ) -> Result<(u32, [u8; 4], u16), i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: proc_op::NET_TCP_ACCEPT,
@@ -1466,25 +1778,24 @@ impl ProcClient {
         if data.is_empty() {
             return Ok(0);
         }
-        let chunk_len = data.len().min(self.slab.slot_size() as usize);
-        if !self.slab.write_from(PROC_REQ_SLOT_IDX, 0, &data[..chunk_len]) {
+        let chunk_len = data.len().min(self.rpc.slab().slot_size() as usize);
+        if !self
+            .rpc
+            .slab_mut()
+            .write_from(PROC_REQ_SLOT_IDX, 0, &data[..chunk_len])
+        {
             return Err(errno::ERR_INVAL);
         }
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: proc_op::NET_TCP_SEND,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: PROC_REQ_SLOT_IDX,
-                slab_offset: 0,
-                len: chunk_len as u32,
-                args: [conn_id as u64, 0, 0, 0],
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            proc_op::NET_TCP_SEND,
+            ud,
+            PROC_REQ_SLOT_IDX,
+            0,
+            chunk_len as u32,
+            [conn_id as u64, 0, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result < 0 {
             Err(cqe.result)
         } else {
@@ -1502,36 +1813,33 @@ impl ProcClient {
         if out.is_empty() {
             return Ok(0);
         }
-        let dst_max = (out.len() as u32).min(self.slab.slot_size());
+        let dst_max = (out.len() as u32).min(self.rpc.slab().slot_size());
         if self
-            .slab
+            .rpc
+            .slab()
             .validate_range(PROC_DATA_SLOT_IDX, 0, dst_max)
             .is_none()
         {
             return Err(errno::ERR_INVAL);
         }
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: proc_op::NET_TCP_RECV,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: PROC_DATA_SLOT_IDX,
-                slab_offset: 0,
-                len: 0,
-                args: [PROC_DATA_SLOT_IDX as u64, dst_max as u64, conn_id as u64, 0],
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            proc_op::NET_TCP_RECV,
+            ud,
+            PROC_DATA_SLOT_IDX,
+            0,
+            0,
+            [PROC_DATA_SLOT_IDX as u64, dst_max as u64, conn_id as u64, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result < 0 {
             return Err(cqe.result);
         }
         let count = (cqe.result as usize).min(dst_max as usize);
         if count > 0
             && !self
-                .slab
+                .rpc
+                .slab()
                 .read_into(PROC_DATA_SLOT_IDX, 0, &mut out[..count])
         {
             return Err(errno::ERR_INVAL);
@@ -1541,8 +1849,8 @@ impl ProcClient {
 
     /// Closes TCP connection `conn_id`.
     pub fn net_tcp_close(&mut self, sys: &mut SystemRing, conn_id: u32) -> Result<(), i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: proc_op::NET_TCP_CLOSE,
@@ -1567,30 +1875,30 @@ impl ProcClient {
         src_port: u16,
         data: &[u8],
     ) -> Result<usize, i64> {
-        let chunk_len = data.len().min(self.slab.slot_size() as usize);
-        if chunk_len > 0 && !self.slab.write_from(PROC_REQ_SLOT_IDX, 0, &data[..chunk_len]) {
+        let chunk_len = data.len().min(self.rpc.slab().slot_size() as usize);
+        if chunk_len > 0
+            && !self
+                .rpc
+                .slab_mut()
+                .write_from(PROC_REQ_SLOT_IDX, 0, &data[..chunk_len])
+        {
             return Err(errno::ERR_INVAL);
         }
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: proc_op::NET_UDP_SEND,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: PROC_REQ_SLOT_IDX,
-                slab_offset: 0,
-                len: chunk_len as u32,
-                args: [
-                    u32::from_be_bytes(dst_ip) as u64,
-                    dst_port as u64,
-                    src_port as u64,
-                    0,
-                ],
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            proc_op::NET_UDP_SEND,
+            ud,
+            PROC_REQ_SLOT_IDX,
+            0,
+            chunk_len as u32,
+            [
+                u32::from_be_bytes(dst_ip) as u64,
+                dst_port as u64,
+                src_port as u64,
+                0,
+            ],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result < 0 {
             Err(cqe.result)
         } else {
@@ -1608,36 +1916,33 @@ impl ProcClient {
         if out.is_empty() {
             return Err(errno::ERR_INVAL);
         }
-        let dst_max = (out.len() as u32).min(self.slab.slot_size());
+        let dst_max = (out.len() as u32).min(self.rpc.slab().slot_size());
         if self
-            .slab
+            .rpc
+            .slab()
             .validate_range(PROC_DATA_SLOT_IDX, 0, dst_max)
             .is_none()
         {
             return Err(errno::ERR_INVAL);
         }
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: proc_op::NET_UDP_RECV,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: PROC_DATA_SLOT_IDX,
-                slab_offset: 0,
-                len: 0,
-                args: [PROC_DATA_SLOT_IDX as u64, dst_max as u64, local_port as u64, 0],
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            proc_op::NET_UDP_RECV,
+            ud,
+            PROC_DATA_SLOT_IDX,
+            0,
+            0,
+            [PROC_DATA_SLOT_IDX as u64, dst_max as u64, local_port as u64, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result < 0 {
             return Err(cqe.result);
         }
         let count = (cqe.result as usize).min(dst_max as usize);
         if count > 0
             && !self
-                .slab
+                .rpc
+                .slab()
                 .read_into(PROC_DATA_SLOT_IDX, 0, &mut out[..count])
         {
             return Err(errno::ERR_INVAL);
@@ -1647,8 +1952,8 @@ impl ProcClient {
 
     /// Notifies the supervisor of clean program termination with `code`.
     pub fn exit(&mut self, sys: &mut SystemRing, code: i64) -> Result<(), i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: proc_op::EXIT,
@@ -1690,7 +1995,7 @@ impl fmt::Write for ProcStdout<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_abi::{ConsumerControl, ProducerControl, RingConsumer};
+    use cairn_abi::{ConsumerControl, Cqe, ProducerControl, RingConsumer};
     use cairn_rt::InflightSlotSet;
     use core::fmt::Write as _;
     use core::ptr::NonNull;
@@ -2474,5 +2779,448 @@ mod tests {
         assert_eq!(recv_sqe.args[0], launch_grant.grant_id as u64);
         assert_eq!(recv_sqe.args[1], 64);
         assert_eq!(recv_sqe.args[2], launch_grant.seq_token);
+    }
+
+    #[test]
+    fn store_wire_codecs_roundtrip_and_bounds() {
+        let mut buf = [0u8; 256];
+
+        // 1. STORE_QUERY request (None vs Some filter)
+        let n_all = encode_store_query_req(&mut buf, None).expect("encode None filter");
+        assert_eq!(decode_store_query_req(&buf[..n_all]), Some(None));
+        let n_empty = encode_store_query_req(&mut buf, Some("")).expect("encode empty filter");
+        assert_eq!(decode_store_query_req(&buf[..n_empty]), Some(None));
+        let n_flt =
+            encode_store_query_req(&mut buf, Some("env=prod")).expect("encode Some filter");
+        assert_eq!(decode_store_query_req(&buf[..n_flt]), Some(Some("env=prod")));
+        assert_eq!(decode_store_query_req(&buf[..1]), None);
+
+        // 2. STORE_QUERY response records (StoreObjSummary + tags + overflow rewind)
+        let mut w = WireWriter::new(&mut buf);
+        assert!(w.write_u16(0));
+        assert!(encode_store_obj_summary(
+            &mut w,
+            7,
+            "cfg/app",
+            1024,
+            false,
+            &[("env", "prod"), ("tier", "web")],
+        ));
+        assert!(encode_store_obj_summary(&mut w, 8, "cert/root", 512, true, &[]));
+        assert!(w.patch_u16(0, 2));
+        let len = w.finish();
+
+        let mut r = WireReader::new(&buf[..len]);
+        assert_eq!(r.read_u16(), Some(2));
+        let s1 = decode_store_obj_summary(&mut r).expect("decode s1");
+        assert_eq!(
+            s1,
+            StoreObjSummary {
+                id: 7,
+                name: "cfg/app",
+                size: 1024,
+                sealed: false,
+                tag_count: 2,
+            }
+        );
+        assert_eq!(decode_store_tag_pair(&mut r), Some(("env", "prod")));
+        assert_eq!(decode_store_tag_pair(&mut r), Some(("tier", "web")));
+        let s2 = decode_store_obj_summary(&mut r).expect("decode s2");
+        assert_eq!(
+            s2,
+            StoreObjSummary {
+                id: 8,
+                name: "cert/root",
+                size: 512,
+                sealed: true,
+                tag_count: 0,
+            }
+        );
+        assert_eq!(r.remaining(), 0);
+
+        let mut tiny = [0u8; 16];
+        let mut tw = WireWriter::new(&mut tiny);
+        assert!(!encode_store_obj_summary(
+            &mut tw,
+            1,
+            "too-long-for-tiny-buf",
+            10,
+            false,
+            &[("k", "v")],
+        ));
+        assert_eq!(tw.pos(), 0);
+
+        // 3. STORE_TAG request (set + remove + empty validation)
+        let n_set =
+            encode_store_tag_req(&mut buf, "cfg/app", "env", Some("staging")).expect("tag set");
+        assert_eq!(
+            decode_store_tag_req(&buf[..n_set]),
+            Some(("cfg/app", "env", Some("staging")))
+        );
+        let n_del = encode_store_tag_req(&mut buf, "cfg/app", "env", None).expect("tag del");
+        assert_eq!(
+            decode_store_tag_req(&buf[..n_del]),
+            Some(("cfg/app", "env", None))
+        );
+        assert_eq!(encode_store_tag_req(&mut buf, "", "k", Some("v")), None);
+        assert_eq!(encode_store_tag_req(&mut buf, "n", "", Some("v")), None);
+        assert_eq!(encode_store_tag_req(&mut [0u8; 4], "name", "key", None), None);
+
+        // 4. Single-name request (STORE_SEAL / STORE_DELETE / STORE_SNAP_CREATE / STORE_ROLLBACK)
+        let n_name = encode_store_name_req(&mut buf, "snap-v1").expect("encode name");
+        assert_eq!(decode_store_name_req(&buf[..n_name]), Some("snap-v1"));
+        assert_eq!(encode_store_name_req(&mut buf, ""), None);
+        assert_eq!(decode_store_name_req(&[0, 0]), None);
+
+        // 5. STORE_SNAP_LIST summary records + overflow rewind
+        let mut sw = WireWriter::new(&mut buf);
+        assert!(sw.write_u16(2));
+        assert!(encode_store_snap_summary(&mut sw, 10, "baseline", 3));
+        assert!(encode_store_snap_summary(&mut sw, 11, "release-1", 5));
+        let slen = sw.finish();
+
+        let mut sr = WireReader::new(&buf[..slen]);
+        assert_eq!(sr.read_u16(), Some(2));
+        assert_eq!(
+            decode_store_snap_summary(&mut sr),
+            Some(StoreSnapSummary {
+                id: 10,
+                name: "baseline",
+                object_count: 3,
+            })
+        );
+        assert_eq!(
+            decode_store_snap_summary(&mut sr),
+            Some(StoreSnapSummary {
+                id: 11,
+                name: "release-1",
+                object_count: 5,
+            })
+        );
+        assert_eq!(sr.remaining(), 0);
+
+        let mut tiny_snap = [0u8; 10];
+        let mut tsw = WireWriter::new(&mut tiny_snap);
+        assert!(!encode_store_snap_summary(&mut tsw, 1, "baseline", 2));
+        assert_eq!(tsw.pos(), 0);
+    }
+
+    #[test]
+    fn proc_client_store_extended_ops_loopback() {
+        let mut sys_backing = RingBacking::new();
+        let (sys_prod, mut sys_cons) = sys_backing.split();
+        let mut sys = SystemRing::new(sys_prod);
+
+        let mut peer_backing = RingBacking::new();
+        let (peer_prod, mut peer_cons) = peer_backing.split();
+
+        let mut slab_mem =
+            vec![0u8; (SLAB_SLOT_SIZE * SLAB_SLOT_COUNT) as usize].into_boxed_slice();
+        let slab_base = slab_mem.as_mut_ptr() as usize;
+        let client_slab = unsafe {
+            SlabView::new(
+                slab_base as *mut u8,
+                SLAB_SLOT,
+                SLAB_GEN,
+                SLAB_SLOT_SIZE,
+                SLAB_SLOT_COUNT,
+            )
+        };
+
+        let srv = thread::spawn(move || {
+            let mut srv_slab = unsafe {
+                SlabView::new(
+                    slab_base as *mut u8,
+                    SLAB_SLOT,
+                    SLAB_GEN,
+                    SLAB_SLOT_SIZE,
+                    SLAB_SLOT_COUNT,
+                )
+            };
+
+            #[derive(Clone)]
+            struct Obj {
+                id: u64,
+                data: Vec<u8>,
+                sealed: bool,
+                tags: BTreeMap<String, String>,
+            }
+            let mut objs: BTreeMap<String, Obj> = BTreeMap::new();
+            let mut snaps: Vec<(u64, String, BTreeMap<String, Obj>)> = Vec::new();
+            let mut next_id = 1u64;
+            let mut next_snap_id = 100u64;
+
+            loop {
+                peer_cons.clear_notify_on_empty();
+                let mut handled = false;
+                let mut done = false;
+
+                while let Some(sqe) = peer_cons.pop_sqe() {
+                    handled = true;
+                    let reply = match sqe.opcode {
+                        proc_op::STORE_PUT => {
+                            let name = srv_slab
+                                .slot_slice(sqe.slot_idx, 0, sqe.len)
+                                .and_then(|b| core::str::from_utf8(b).ok())
+                                .map(ToString::to_string)
+                                .unwrap();
+                            let data = srv_slab
+                                .slot_slice(sqe.args[0] as u32, 0, sqe.args[1] as u32)
+                                .unwrap()
+                                .to_vec();
+                            let id = next_id;
+                            next_id += 1;
+                            objs.insert(
+                                name,
+                                Obj {
+                                    id,
+                                    data,
+                                    sealed: false,
+                                    tags: BTreeMap::new(),
+                                },
+                            );
+                            Cqe::simple(sqe.user_data, errno::OK, 0)
+                        }
+                        proc_op::STORE_QUERY => {
+                            let req = srv_slab
+                                .slot_slice(PROC_REQ_SLOT_IDX, 0, sqe.len)
+                                .unwrap();
+                            let filter = decode_store_query_req(req).unwrap().map(ToString::to_string);
+                            let dst_slot = sqe.args[0] as u32;
+                            let dst_max = sqe.args[1] as u32;
+                            let dst = srv_slab.slot_slice_mut(dst_slot, 0, dst_max).unwrap();
+                            let mut w = WireWriter::new(dst);
+                            w.write_u16(0);
+                            let mut count = 0u16;
+                            for (name, obj) in &objs {
+                                let matches = match filter.as_deref() {
+                                    None => true,
+                                    Some(flt) => match flt.split_once('=') {
+                                        Some((k, v)) => {
+                                            obj.tags.get(k).map(|s| s.as_str()) == Some(v)
+                                        }
+                                        None => obj.tags.contains_key(flt),
+                                    },
+                                };
+                                if matches {
+                                    let tag_refs: Vec<(&str, &str)> = obj
+                                        .tags
+                                        .iter()
+                                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                                        .collect();
+                                    if encode_store_obj_summary(
+                                        &mut w,
+                                        obj.id,
+                                        name,
+                                        obj.data.len() as u64,
+                                        obj.sealed,
+                                        &tag_refs,
+                                    ) {
+                                        count += 1;
+                                    }
+                                }
+                            }
+                            w.patch_u16(0, count);
+                            let n = w.finish();
+                            Cqe::slab(
+                                sqe.user_data,
+                                n as i64,
+                                0,
+                                SLAB_SLOT,
+                                SLAB_GEN,
+                                dst_slot,
+                                0,
+                            )
+                        }
+                        proc_op::STORE_TAG => {
+                            let req = srv_slab
+                                .slot_slice(PROC_REQ_SLOT_IDX, 0, sqe.len)
+                                .unwrap();
+                            let (name, key, val) = decode_store_tag_req(req).unwrap();
+                            let res = match objs.get_mut(name) {
+                                Some(o) if o.sealed => errno::ERR_PERM,
+                                Some(o) => {
+                                    match val {
+                                        Some(v) => {
+                                            o.tags.insert(key.to_string(), v.to_string());
+                                        }
+                                        None => {
+                                            o.tags.remove(key);
+                                        }
+                                    }
+                                    errno::OK
+                                }
+                                None => errno::ERR_INVAL,
+                            };
+                            Cqe::simple(sqe.user_data, res, 0)
+                        }
+                        proc_op::STORE_SEAL => {
+                            let req = srv_slab
+                                .slot_slice(PROC_REQ_SLOT_IDX, 0, sqe.len)
+                                .unwrap();
+                            let name = decode_store_name_req(req).unwrap();
+                            let res = match objs.get_mut(name) {
+                                Some(o) => {
+                                    o.sealed = true;
+                                    errno::OK
+                                }
+                                None => errno::ERR_INVAL,
+                            };
+                            Cqe::simple(sqe.user_data, res, 0)
+                        }
+                        proc_op::STORE_DELETE => {
+                            let req = srv_slab
+                                .slot_slice(PROC_REQ_SLOT_IDX, 0, sqe.len)
+                                .unwrap();
+                            let name = decode_store_name_req(req).unwrap();
+                            let res = match objs.get(name) {
+                                Some(o) if o.sealed => errno::ERR_PERM,
+                                Some(_) => {
+                                    objs.remove(name);
+                                    errno::OK
+                                }
+                                None => errno::ERR_INVAL,
+                            };
+                            Cqe::simple(sqe.user_data, res, 0)
+                        }
+                        proc_op::STORE_SNAP_CREATE => {
+                            let req = srv_slab
+                                .slot_slice(PROC_REQ_SLOT_IDX, 0, sqe.len)
+                                .unwrap();
+                            let label = decode_store_name_req(req).unwrap().to_string();
+                            let sid = next_snap_id;
+                            next_snap_id += 1;
+                            snaps.push((sid, label, objs.clone()));
+                            Cqe::simple(sqe.user_data, sid as i64, 0)
+                        }
+                        proc_op::STORE_SNAP_LIST => {
+                            let dst_slot = sqe.args[0] as u32;
+                            let dst_max = sqe.args[1] as u32;
+                            let dst = srv_slab.slot_slice_mut(dst_slot, 0, dst_max).unwrap();
+                            let mut w = WireWriter::new(dst);
+                            w.write_u16(0);
+                            let mut count = 0u16;
+                            for (sid, label, snap_objs) in &snaps {
+                                if encode_store_snap_summary(
+                                    &mut w,
+                                    *sid,
+                                    label,
+                                    snap_objs.len() as u64,
+                                ) {
+                                    count += 1;
+                                }
+                            }
+                            w.patch_u16(0, count);
+                            let n = w.finish();
+                            Cqe::slab(
+                                sqe.user_data,
+                                n as i64,
+                                0,
+                                SLAB_SLOT,
+                                SLAB_GEN,
+                                dst_slot,
+                                0,
+                            )
+                        }
+                        proc_op::STORE_ROLLBACK => {
+                            let req = srv_slab
+                                .slot_slice(PROC_REQ_SLOT_IDX, 0, sqe.len)
+                                .unwrap();
+                            let label = decode_store_name_req(req).unwrap();
+                            let res = match snaps.iter().find(|(_, l, _)| l == label) {
+                                Some((_, _, saved)) => {
+                                    objs = saved.clone();
+                                    errno::OK
+                                }
+                                None => errno::ERR_INVAL,
+                            };
+                            Cqe::simple(sqe.user_data, res, 0)
+                        }
+                        proc_op::EXIT => {
+                            done = true;
+                            Cqe::simple(sqe.user_data, errno::OK, 0)
+                        }
+                        _ => Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0),
+                    };
+
+                    while peer_cons.push_cqe(reply).is_err() {
+                        peer_cons.flush_cq();
+                        thread::yield_now();
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                if handled {
+                    peer_cons.commit_sq();
+                    peer_cons.flush_cq();
+                    if done {
+                        break;
+                    }
+                    continue;
+                }
+                if peer_cons.arm_notify_and_check_empty() {
+                    thread::yield_now();
+                }
+            }
+        });
+
+        let mut client = ProcClient::new(peer_prod, client_slab, CapId(91), CapId::INVALID);
+
+        client.store_put(&mut sys, "a.txt", b"hello").unwrap();
+        client.store_put(&mut sys, "b.txt", b"world!").unwrap();
+        client
+            .store_tag(&mut sys, "a.txt", "env", Some("prod"))
+            .unwrap();
+        client
+            .store_tag(&mut sys, "a.txt", "tmp", Some("1"))
+            .unwrap();
+        client.store_tag(&mut sys, "a.txt", "tmp", None).unwrap();
+
+        // Snapshot before seal & delete.
+        let sid = client.store_snap_create(&mut sys, "before-del").unwrap();
+        assert_eq!(sid, 100);
+
+        // Seal a.txt -> deleting it fails with ERR_PERM; deleting unsealed b.txt succeeds.
+        client.store_seal(&mut sys, "a.txt").unwrap();
+        assert_eq!(client.store_delete(&mut sys, "a.txt"), Err(errno::ERR_PERM));
+        client.store_delete(&mut sys, "b.txt").unwrap();
+
+        // Filtered query finds only a.txt (sealed, 1 tag).
+        let mut qbuf = [0u8; 512];
+        let qn = client
+            .store_query(&mut sys, Some("env=prod"), &mut qbuf)
+            .unwrap();
+        let mut qr = WireReader::new(&qbuf[..qn]);
+        assert_eq!(qr.read_u16(), Some(1));
+        let summary = decode_store_obj_summary(&mut qr).unwrap();
+        assert_eq!(summary.name, "a.txt");
+        assert_eq!(summary.size, 5);
+        assert!(summary.sealed);
+        assert_eq!(summary.tag_count, 1);
+        assert_eq!(decode_store_tag_pair(&mut qr), Some(("env", "prod")));
+
+        // List snapshots.
+        let sn = client.store_snap_list(&mut sys, &mut qbuf).unwrap();
+        let mut sr = WireReader::new(&qbuf[..sn]);
+        assert_eq!(sr.read_u16(), Some(1));
+        assert_eq!(
+            decode_store_snap_summary(&mut sr),
+            Some(StoreSnapSummary {
+                id: 100,
+                name: "before-del",
+                object_count: 2,
+            })
+        );
+
+        // Rollback restores b.txt and unsealed a.txt.
+        client.store_rollback(&mut sys, "before-del").unwrap();
+        let qn2 = client.store_query(&mut sys, None, &mut qbuf).unwrap();
+        let mut qr2 = WireReader::new(&qbuf[..qn2]);
+        assert_eq!(qr2.read_u16(), Some(2));
+
+        client.exit(&mut sys, 0).unwrap();
+        srv.join().unwrap();
+        while sys_cons.pop_sqe().is_some() {}
     }
 }

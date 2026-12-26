@@ -5,6 +5,10 @@
 //! Defines `#![no_std]` wire protocols, client handles, and trait adapters over
 //! Cairn's asymmetric SPSC `RingProducer`/`RingConsumer`, shared `BufferSlab`,
 //! `Doorbell`, and `ActiveBitmap` primitives:
+//! - [`wire`]: Bounds-checked zero-alloc binary and text wire codecs
+//!   ([`WireWriter`], [`WireReader`], [`TextWriter`]).
+//! - [`rpc`]: Generic `#![no_std]` SPSC RPC client ([`RpcClient`]) and daemon server
+//!   ([`RpcServer`], [`ServerAction`]) transport primitives.
 //! - [`blk`]: Out-of-process block driver service protocol (`blk-svc`) with
 //!   [`BlkServiceClient`] and [`RemoteBlockDevice`] implementing
 //!   `cairn_fs::BlockReader` and `cairn_fs::BlockDevice`.
@@ -12,7 +16,7 @@
 //!   `cairn.tty.v1`) with [`TtyServiceClient`].
 //! - [`proc`]: Standalone program launch and supervisor I/O protocol
 //!   (`cairn.proc.v1`) with [`LaunchHeader`], [`LaunchGrant`], [`LaunchView`],
-//!   [`ProcClient`], and [`ProcStdout`].
+//!   [`ProcClient`], [`ProcStdout`], [`StoreObjSummary`], and [`StoreSnapSummary`].
 //! - [`broker`]: Out-of-process service registry and capability broker protocol
 //!   (`brokerd.elf`, `cairn.broker.v1`) with [`BrokerRecord`] and [`BrokerClient`].
 //! - [`net`]: Out-of-process VirtIO-Net + TCP/IP/DNS/TLS network service protocol
@@ -36,8 +40,10 @@ pub mod blk;
 pub mod broker;
 pub mod net;
 pub mod proc;
+pub mod rpc;
 pub mod sh_rpc;
 pub mod tty;
+pub mod wire;
 
 pub use blk::{
     BLK_SVC_SHUTDOWN_MARKER, BlkServiceClient, RemoteBlockDevice, blk_op,
@@ -54,14 +60,22 @@ pub use proc::{
     LAUNCH_FLAG_HAS_PROPS, LAUNCH_FLAG_INTERACTIVE, LAUNCH_MAGIC, LAUNCH_MAX_ARGS,
     LAUNCH_MAX_GRANTS, LAUNCH_PROP_MAGIC, LAUNCH_SLAB_SLOT_IDX, LaunchGrant, LaunchHeader,
     LaunchProp, LaunchPropValue, LaunchView, PROC_DATA_SLOT_IDX, PROC_REQ_SLOT_IDX, ProcClient,
-    ProcStdout, PropSectionHeader, encode_launch_block, encode_launch_block_with_props, proc_op,
-    prop_kind,
+    ProcStdout, PropSectionHeader, StoreObjSummary, StoreSnapSummary, decode_store_name_req,
+    decode_store_obj_summary, decode_store_query_req, decode_store_snap_summary,
+    decode_store_tag_pair, decode_store_tag_req, encode_launch_block,
+    encode_launch_block_with_props, encode_store_name_req, encode_store_obj_summary,
+    encode_store_query_req, encode_store_snap_summary, encode_store_tag_req, proc_op, prop_kind,
+};
+pub use rpc::{
+    DEFAULT_CLIENT_DOORBELL_TAG, DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH,
+    DEFAULT_SERVER_DOORBELL_TAG, RpcClient, RpcServer, ServerAction,
 };
 pub use sh_rpc::{
     SH_EXEC_FLAG_CAPTURE_STDOUT, SH_HTTP_FLAG_TLS, SH_NET_INFO_SIZE, SH_REQ_SLOT_IDX,
     SH_RESP_SLOT_IDX, SH_RPC_PROTOCOL, SH_SYS_INFO_SIZE, ShNetInfo, ShSysInfo, ShellRpcClient,
-    WireReader, WireWriter, decode_exec_response, decode_fs_entry, decode_initrd_entry,
-    decode_snap_entry, encode_exec_response, encode_fs_entry, encode_initrd_entry,
-    encode_snap_entry, encode_store_obj_record, sh_op,
+    decode_exec_response, decode_fs_entry, decode_initrd_entry, decode_snap_entry,
+    encode_exec_response, encode_fs_entry, encode_initrd_entry, encode_snap_entry,
+    encode_store_obj_record, sh_op,
 };
 pub use tty::{TTY_SVC_SHUTDOWN_MARKER, TtyServiceClient, tty_op};
+pub use wire::{TextWriter, WireReader, WireWriter};

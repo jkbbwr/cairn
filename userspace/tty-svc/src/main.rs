@@ -11,14 +11,12 @@
 use core::panic::PanicInfo;
 
 use cairn_abi::platform_mmio;
-use cairn_rt::{
-    ACTIVE_BITMAP_WORDS, CapId, Cqe, InflightSlotSet, RingConsumer, Sqe, SystemRing,
-    UserBootstrap, enter_flags, errno, opcode, ring_enter, sqe_flags,
+use cairn_rt::{CapId, Cqe, Sqe, SystemRing, UserBootstrap, errno, opcode, sqe_flags};
+use cairn_svc::{
+    DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, RpcServer, SVC_OP_DESCRIBE, ServerAction,
+    TTY_SVC_SHUTDOWN_MARKER, TextWriter, tty_op,
 };
-use cairn_svc::{SVC_OP_DESCRIBE, TTY_SVC_SHUTDOWN_MARKER, tty_op};
 
-const MAX_BATCH: usize = 8;
-const DESCRIBE_MAX_LEN: u32 = 512;
 const CONSOLE_FLAG_INLINE: u16 = 1;
 const CONSOLE_INLINE_WRITE_MAX: usize = 24;
 const IRQ_WATCH_IDX: u32 = 1;
@@ -147,46 +145,6 @@ impl UartBackend {
     }
 }
 
-struct SliceWriter<'a> {
-    buf: &'a mut [u8],
-    pos: usize,
-}
-
-impl<'a> SliceWriter<'a> {
-    fn new(buf: &'a mut [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    fn write_bytes(&mut self, bytes: &[u8]) {
-        let avail = self.buf.len().saturating_sub(self.pos);
-        let n = bytes.len().min(avail);
-        self.buf[self.pos..self.pos + n].copy_from_slice(&bytes[..n]);
-        self.pos += n;
-    }
-
-    fn write_str(&mut self, s: &str) {
-        self.write_bytes(s.as_bytes());
-    }
-
-    fn write_u64(&mut self, mut n: u64) {
-        let mut tmp = [0u8; 20];
-        let mut idx = tmp.len();
-        loop {
-            idx -= 1;
-            tmp[idx] = b'0' + (n % 10) as u8;
-            n /= 10;
-            if n == 0 {
-                break;
-            }
-        }
-        self.write_bytes(&tmp[idx..]);
-    }
-
-    fn written(&self) -> usize {
-        self.pos
-    }
-}
-
 /// Fixed-capacity byte FIFO buffering excess bytes returned by 8-byte inline
 /// `OP_CONSOLE_READ` calls so small client reads never drop characters.
 struct RxFifo {
@@ -239,7 +197,7 @@ fn write_describe(
     bytes_tx: u64,
     bytes_rx: u64,
 ) -> usize {
-    let mut w = SliceWriter::new(dst);
+    let mut w = TextWriter::new(dst);
     w.write_str("service: tty-svc\n");
     w.write_str("protocol: cairn.tty.v1\n");
     w.write_str("backend: ");
@@ -259,13 +217,6 @@ fn write_describe(
 fn bump_ud(seq: &mut u64) -> u64 {
     *seq = seq.wrapping_add(1);
     *seq
-}
-
-fn push_cqe_retry(peer: &mut RingConsumer, cqe: Cqe) {
-    while peer.push_cqe(cqe).is_err() {
-        peer.flush_cq();
-        let _ = ring_enter(enter_flags::YIELD, 0, 0);
-    }
 }
 
 /// Forwards `bytes` to the kernel console using 24-byte inline `OP_CONSOLE_WRITE` SQEs.
@@ -337,394 +288,296 @@ fn ack_console_irq(sys: &mut SystemRing, next_ud: &mut u64, irq_cap: Option<CapI
     }
 }
 
+struct TtyState {
+    uart: UartBackend,
+    next_ud: u64,
+    irq_cap: Option<CapId>,
+    hw_irq: u32,
+    bytes_tx: u64,
+    bytes_rx: u64,
+    rx_fifo: RxFifo,
+    irq_fired: bool,
+}
+
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let boot = unsafe { UserBootstrap::from_entry_arg(boot_ptr) };
     let mut sys = unsafe { boot.system_ring() };
     let active_bitmap = unsafe { boot.active_bitmap() };
-    let mut peer = unsafe { boot.peer_consumer() };
-    let mut slab = unsafe { boot.slab_view() };
-    let mut inflight = InflightSlotSet::new();
+    let mut server = unsafe { RpcServer::from_bootstrap(&boot, IRQ_WATCH_IDX) }
+        .with_doorbell_tag(SYS_UD_DOORBELL_BASE);
 
-    let max_watch_idx = if boot.peer_watch_idx > IRQ_WATCH_IDX {
-        boot.peer_watch_idx
-    } else {
-        IRQ_WATCH_IDX
-    };
-    let watch_words = ((max_watch_idx as usize) / 64 + 1).min(ACTIVE_BITMAP_WORDS);
     let mut next_ud: u64 = 1;
-    let mut doorbell_seq: u64 = 0;
     let uart = UartBackend::probe(&mut sys, &mut next_ud);
 
-    let mut irq_cap: Option<CapId> = None;
-    let mut hw_irq: u32 = 0;
-    let mut bytes_tx: u64 = 0;
-    let mut bytes_rx: u64 = 0;
-    let mut rx_fifo = RxFifo::new();
+    let mut state = TtyState {
+        uart,
+        next_ud,
+        irq_cap: None,
+        hw_irq: 0,
+        bytes_tx: 0,
+        bytes_rx: 0,
+        rx_fifo: RxFifo::new(),
+        irq_fired: false,
+    };
 
-    loop {
-        // Drain coalesced System CQ / ActiveBitmap wakeups and clear SQ_NOTIFY_ON_EMPTY.
-        let _ = sys.drain_cq(|_| {});
-        let mut irq_fired = false;
-        let _ = active_bitmap.drain_range(watch_words, |idx| {
+    server.run_loop::<DEFAULT_MAX_BATCH, TtyState>(
+        &mut sys,
+        active_bitmap,
+        &mut state,
+        |st, idx| {
             if idx as u32 == IRQ_WATCH_IDX {
-                irq_fired = true;
+                st.irq_fired = true;
             }
-        });
-        if irq_fired && irq_cap.is_some() {
-            uart.drain_into_fifo(&mut sys, &mut next_ud, &mut rx_fifo);
-            ack_console_irq(&mut sys, &mut next_ud, irq_cap);
-        }
-        peer.clear_notify_on_empty();
-
-        // Pop a burst of SQEs by value (anti-TOCTOU) and acquire in-flight BufferSlab
-        // slots up-front so duplicate concurrent submissions receive ERR_DUP_SLOT.
-        let mut batch = [Sqe::default(); MAX_BATCH];
-        let mut batch_err = [errno::OK; MAX_BATCH];
-        let mut batch_len = 0usize;
-
-        while batch_len < MAX_BATCH {
-            let Some(sqe) = peer.pop_sqe() else {
-                break;
-            };
-            let mut err = errno::OK;
+        },
+        |st, sys| {
+            if st.irq_fired {
+                st.irq_fired = false;
+                if st.irq_cap.is_some() {
+                    st.uart.drain_into_fifo(sys, &mut st.next_ud, &mut st.rx_fifo);
+                    ack_console_irq(sys, &mut st.next_ud, st.irq_cap);
+                }
+            }
+        },
+        |sqe, slab, inflight| {
             if sqe.opcode == tty_op::WRITE || sqe.opcode == tty_op::READ {
-                if sqe.slab_slot != boot.slab_slot
-                    || sqe.slab_gen != boot.slab_gen
-                    || slab
-                        .validate_range(sqe.slot_idx, sqe.slab_offset, sqe.len)
-                        .is_none()
-                {
-                    err = errno::ERR_INVAL;
-                } else if !inflight.acquire(sqe.slot_idx) {
-                    err = errno::ERR_DUP_SLOT;
-                }
-            } else if sqe.opcode == SVC_OP_DESCRIBE {
-                if sqe.slab_slot != boot.slab_slot
-                    || sqe.slab_gen != boot.slab_gen
-                    || sqe.len == 0
-                    || slab
-                        .validate_range(sqe.slot_idx, sqe.slab_offset, sqe.len)
-                        .is_none()
-                {
-                    err = errno::ERR_INVAL;
-                } else if !inflight.acquire(sqe.slot_idx) {
-                    err = errno::ERR_DUP_SLOT;
-                }
+                RpcServer::acquire_slab_range(slab, inflight, sqe, false)
+            } else {
+                errno::OK
             }
-            batch[batch_len] = sqe;
-            batch_err[batch_len] = err;
-            batch_len += 1;
-            if sqe.opcode == tty_op::SHUTDOWN {
-                break;
-            }
-        }
-
-        if batch_len > 0 {
-            let mut should_shutdown = false;
-
-            for i in 0..batch_len {
-                let sqe = batch[i];
-                let err = batch_err[i];
-
-                let reply = match sqe.opcode {
-                    tty_op::ATTACH_IRQ => {
-                        if irq_cap.is_some() {
-                            Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0)
-                        } else {
+        },
+        |op| op == tty_op::SHUTDOWN,
+        |st, srv, sys, sqe, err| match sqe.opcode {
+            tty_op::ATTACH_IRQ => {
+                let cqe = if st.irq_cap.is_some() {
+                    Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0)
+                } else {
+                    match sys.submit_sync(Sqe {
+                        opcode: opcode::OP_IRQ_CLAIM,
+                        user_data: bump_ud(&mut st.next_ud),
+                        args: [0, 0, 0, 0],
+                        ..Sqe::default()
+                    }) {
+                        Ok(claim_cqe) if claim_cqe.result >= 0 => {
+                            let claimed_cap = CapId(claim_cqe.result as u32);
+                            let claimed_hw_irq = if claim_cqe.aux32 != 0 {
+                                claim_cqe.aux32
+                            } else {
+                                claim_cqe.aux64 as u32
+                            };
                             match sys.submit_sync(Sqe {
-                                opcode: opcode::OP_IRQ_CLAIM,
-                                user_data: bump_ud(&mut next_ud),
-                                args: [0, 0, 0, 0],
-                                ..Sqe::default()
-                            }) {
-                                Ok(claim_cqe) if claim_cqe.result >= 0 => {
-                                    let claimed_cap = CapId(claim_cqe.result as u32);
-                                    let claimed_hw_irq = if claim_cqe.aux32 != 0 {
-                                        claim_cqe.aux32
-                                    } else {
-                                        claim_cqe.aux64 as u32
-                                    };
-                                    match sys.submit_sync(Sqe {
-                                        opcode: opcode::OP_WATCH_ADD,
-                                        flags: sqe_flags::MULTISHOT,
-                                        cap_or_grant: claimed_cap.raw(),
-                                        user_data: bump_ud(&mut next_ud),
-                                        args: [IRQ_WATCH_IDX as u64, 0, 0, 0],
-                                        ..Sqe::default()
-                                    }) {
-                                        Ok(watch_cqe) if watch_cqe.result >= 0 => {
-                                            irq_cap = Some(claimed_cap);
-                                            hw_irq = claimed_hw_irq;
-                                            Cqe::simple(sqe.user_data, hw_irq as i64, 0)
-                                        }
-                                        Ok(watch_cqe) => {
-                                            let _ = sys.submit_sync(Sqe {
-                                                opcode: opcode::OP_CAP_CLOSE,
-                                                cap_or_grant: claimed_cap.raw(),
-                                                user_data: bump_ud(&mut next_ud),
-                                                ..Sqe::default()
-                                            });
-                                            Cqe::simple(sqe.user_data, watch_cqe.result, 0)
-                                        }
-                                        Err(e) => {
-                                            let _ = sys.submit_sync(Sqe {
-                                                opcode: opcode::OP_CAP_CLOSE,
-                                                cap_or_grant: claimed_cap.raw(),
-                                                user_data: bump_ud(&mut next_ud),
-                                                ..Sqe::default()
-                                            });
-                                            Cqe::simple(sqe.user_data, e, 0)
-                                        }
-                                    }
-                                }
-                                Ok(claim_cqe) => Cqe::simple(sqe.user_data, claim_cqe.result, 0),
-                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
-                            }
-                        }
-                    }
-
-                    tty_op::WRITE => {
-                        if err != errno::OK {
-                            Cqe::slab(
-                                sqe.user_data,
-                                err,
-                                0,
-                                sqe.slab_slot,
-                                sqe.slab_gen,
-                                sqe.slot_idx,
-                                0,
-                            )
-                        } else {
-                            let result = match slab.slot_slice(
-                                sqe.slot_idx,
-                                sqe.slab_offset,
-                                sqe.len,
-                            ) {
-                                Some(src) => match uart.write_all(&mut sys, &mut next_ud, src) {
-                                    Ok(written) => {
-                                        bytes_tx = bytes_tx.saturating_add(written as u64);
-                                        written as i64
-                                    }
-                                    Err(e) => e,
-                                },
-                                None => errno::ERR_INVAL,
-                            };
-                            let _ = inflight.release(sqe.slot_idx);
-                            Cqe::slab(
-                                sqe.user_data,
-                                result,
-                                0,
-                                sqe.slab_slot,
-                                sqe.slab_gen,
-                                sqe.slot_idx,
-                                0,
-                            )
-                        }
-                    }
-
-                    tty_op::READ => {
-                        if err != errno::OK {
-                            Cqe::slab(
-                                sqe.user_data,
-                                err,
-                                0,
-                                sqe.slab_slot,
-                                sqe.slab_gen,
-                                sqe.slot_idx,
-                                0,
-                            )
-                        } else {
-                            let result = match slab.slot_slice_mut(
-                                sqe.slot_idx,
-                                sqe.slab_offset,
-                                sqe.len,
-                            ) {
-                                Some(dst) => {
-                                    let mut copied = 0usize;
-                                    while copied < dst.len() {
-                                        let Some(b) = rx_fifo.pop() else {
-                                            break;
-                                        };
-                                        dst[copied] = b;
-                                        copied += 1;
-                                    }
-                                    let mut read_err: Option<i64> = None;
-                                    match uart {
-                                        UartBackend::Pl011(_) | UartBackend::Ns16550a(_) => {
-                                            while copied < dst.len() {
-                                                let Some(b) = uart.read_byte_mmio() else {
-                                                    break;
-                                                };
-                                                dst[copied] = b;
-                                                copied += 1;
-                                            }
-                                        }
-                                        UartBackend::KernelConsole => {
-                                            while copied < dst.len() {
-                                                match sys.submit_sync(Sqe {
-                                                    opcode: opcode::OP_CONSOLE_READ,
-                                                    flags: CONSOLE_FLAG_INLINE,
-                                                    user_data: bump_ud(&mut next_ud),
-                                                    ..Sqe::default()
-                                                }) {
-                                                    Ok(cqe) if cqe.result > 0 => {
-                                                        let n = (cqe.result as usize).min(8);
-                                                        let raw = cqe.aux64.to_le_bytes();
-                                                        for &b in &raw[..n] {
-                                                            if copied < dst.len() {
-                                                                dst[copied] = b;
-                                                                copied += 1;
-                                                            } else {
-                                                                let _ = rx_fifo.push(b);
-                                                            }
-                                                        }
-                                                        if n < 8 {
-                                                            break;
-                                                        }
-                                                    }
-                                                    Ok(cqe) if cqe.result == 0 => break,
-                                                    Ok(cqe) => {
-                                                        read_err = Some(cqe.result);
-                                                        break;
-                                                    }
-                                                    Err(e) => {
-                                                        read_err = Some(e);
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    ack_console_irq(&mut sys, &mut next_ud, irq_cap);
-                                    if let Some(e) = read_err {
-                                        if copied == 0 {
-                                            e
-                                        } else {
-                                            bytes_rx = bytes_rx.saturating_add(copied as u64);
-                                            copied as i64
-                                        }
-                                    } else {
-                                        bytes_rx = bytes_rx.saturating_add(copied as u64);
-                                        copied as i64
-                                    }
-                                }
-                                None => errno::ERR_INVAL,
-                            };
-                            let _ = inflight.release(sqe.slot_idx);
-                            Cqe::slab(
-                                sqe.user_data,
-                                result,
-                                0,
-                                sqe.slab_slot,
-                                sqe.slab_gen,
-                                sqe.slot_idx,
-                                0,
-                            )
-                        }
-                    }
-
-                    SVC_OP_DESCRIBE => {
-                        if err != errno::OK {
-                            Cqe::slab(
-                                sqe.user_data,
-                                err,
-                                0,
-                                sqe.slab_slot,
-                                sqe.slab_gen,
-                                sqe.slot_idx,
-                                0,
-                            )
-                        } else {
-                            let max_len = sqe.len.min(DESCRIBE_MAX_LEN);
-                            let result = match slab.slot_slice_mut(
-                                sqe.slot_idx,
-                                sqe.slab_offset,
-                                max_len,
-                            ) {
-                                Some(dst) => {
-                                    write_describe(dst, uart, hw_irq, bytes_tx, bytes_rx) as i64
-                                }
-                                None => errno::ERR_INVAL,
-                            };
-                            let _ = inflight.release(sqe.slot_idx);
-                            Cqe::slab(
-                                sqe.user_data,
-                                result,
-                                0,
-                                sqe.slab_slot,
-                                sqe.slab_gen,
-                                sqe.slot_idx,
-                                0,
-                            )
-                        }
-                    }
-
-                    tty_op::SHUTDOWN => {
-                        should_shutdown = true;
-                        if let Some(cap) = irq_cap.take() {
-                            let _ = sys.submit_sync(Sqe {
-                                opcode: opcode::OP_WATCH_DEL,
-                                cap_or_grant: cap.raw(),
-                                user_data: bump_ud(&mut next_ud),
+                                opcode: opcode::OP_WATCH_ADD,
+                                flags: sqe_flags::MULTISHOT,
+                                cap_or_grant: claimed_cap.raw(),
+                                user_data: bump_ud(&mut st.next_ud),
                                 args: [IRQ_WATCH_IDX as u64, 0, 0, 0],
                                 ..Sqe::default()
-                            });
-                            let _ = sys.submit_sync(Sqe {
-                                opcode: opcode::OP_CAP_CLOSE,
-                                cap_or_grant: cap.raw(),
-                                user_data: bump_ud(&mut next_ud),
-                                ..Sqe::default()
-                            });
+                            }) {
+                                Ok(watch_cqe) if watch_cqe.result >= 0 => {
+                                    st.irq_cap = Some(claimed_cap);
+                                    st.hw_irq = claimed_hw_irq;
+                                    Cqe::simple(sqe.user_data, st.hw_irq as i64, 0)
+                                }
+                                Ok(watch_cqe) => {
+                                    let _ = sys.submit_sync(Sqe {
+                                        opcode: opcode::OP_CAP_CLOSE,
+                                        cap_or_grant: claimed_cap.raw(),
+                                        user_data: bump_ud(&mut st.next_ud),
+                                        ..Sqe::default()
+                                    });
+                                    Cqe::simple(sqe.user_data, watch_cqe.result, 0)
+                                }
+                                Err(e) => {
+                                    let _ = sys.submit_sync(Sqe {
+                                        opcode: opcode::OP_CAP_CLOSE,
+                                        cap_or_grant: claimed_cap.raw(),
+                                        user_data: bump_ud(&mut st.next_ud),
+                                        ..Sqe::default()
+                                    });
+                                    Cqe::simple(sqe.user_data, e, 0)
+                                }
+                            }
                         }
-                        hw_irq = 0;
-                        Cqe::simple(sqe.user_data, errno::OK, 0)
+                        Ok(claim_cqe) => Cqe::simple(sqe.user_data, claim_cqe.result, 0),
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
                     }
-
-                    _ => Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0),
                 };
-
-                push_cqe_retry(&mut peer, reply);
+                ServerAction::Reply(cqe)
             }
 
-            peer.commit_sq();
-            peer.flush_cq();
+            tty_op::WRITE => {
+                if err != errno::OK {
+                    return ServerAction::Reply(Cqe::slab(
+                        sqe.user_data,
+                        err,
+                        0,
+                        sqe.slab_slot,
+                        sqe.slab_gen,
+                        sqe.slot_idx,
+                        0,
+                    ));
+                }
+                let result = match srv.slab().slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len) {
+                    Some(src) => match st.uart.write_all(sys, &mut st.next_ud, src) {
+                        Ok(written) => {
+                            st.bytes_tx = st.bytes_tx.saturating_add(written as u64);
+                            written as i64
+                        }
+                        Err(e) => e,
+                    },
+                    None => errno::ERR_INVAL,
+                };
+                let _ = srv.release_slot(sqe.slot_idx);
+                ServerAction::Reply(Cqe::slab(
+                    sqe.user_data,
+                    result,
+                    0,
+                    sqe.slab_slot,
+                    sqe.slab_gen,
+                    sqe.slot_idx,
+                    0,
+                ))
+            }
 
-            // Wake peer producer via its doorbell.
-            if boot.peer_doorbell_cap != CapId::INVALID.raw() {
-                doorbell_seq = doorbell_seq.wrapping_add(1);
-                if sys
-                    .push_doorbell_ring(
-                        CapId(boot.peer_doorbell_cap),
-                        SYS_UD_DOORBELL_BASE | doorbell_seq,
-                    )
-                    .is_ok()
+            tty_op::READ => {
+                if err != errno::OK {
+                    return ServerAction::Reply(Cqe::slab(
+                        sqe.user_data,
+                        err,
+                        0,
+                        sqe.slab_slot,
+                        sqe.slab_gen,
+                        sqe.slot_idx,
+                        0,
+                    ));
+                }
+                let result = match srv
+                    .slab_mut()
+                    .slot_slice_mut(sqe.slot_idx, sqe.slab_offset, sqe.len)
                 {
-                    let _ = sys.submit();
-                    let _ = sys.drain_cq(|_| {});
-                }
+                    Some(dst) => {
+                        let mut copied = 0usize;
+                        while copied < dst.len() {
+                            let Some(b) = st.rx_fifo.pop() else {
+                                break;
+                            };
+                            dst[copied] = b;
+                            copied += 1;
+                        }
+                        let mut read_err: Option<i64> = None;
+                        match st.uart {
+                            UartBackend::Pl011(_) | UartBackend::Ns16550a(_) => {
+                                while copied < dst.len() {
+                                    let Some(b) = st.uart.read_byte_mmio() else {
+                                        break;
+                                    };
+                                    dst[copied] = b;
+                                    copied += 1;
+                                }
+                            }
+                            UartBackend::KernelConsole => {
+                                while copied < dst.len() {
+                                    match sys.submit_sync(Sqe {
+                                        opcode: opcode::OP_CONSOLE_READ,
+                                        flags: CONSOLE_FLAG_INLINE,
+                                        user_data: bump_ud(&mut st.next_ud),
+                                        ..Sqe::default()
+                                    }) {
+                                        Ok(cqe) if cqe.result > 0 => {
+                                            let n = (cqe.result as usize).min(8);
+                                            let raw = cqe.aux64.to_le_bytes();
+                                            for &b in &raw[..n] {
+                                                if copied < dst.len() {
+                                                    dst[copied] = b;
+                                                    copied += 1;
+                                                } else {
+                                                    let _ = st.rx_fifo.push(b);
+                                                }
+                                            }
+                                            if n < 8 {
+                                                break;
+                                            }
+                                        }
+                                        Ok(cqe) if cqe.result == 0 => break,
+                                        Ok(cqe) => {
+                                            read_err = Some(cqe.result);
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            read_err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ack_console_irq(sys, &mut st.next_ud, st.irq_cap);
+                        if let Some(e) = read_err {
+                            if copied == 0 {
+                                e
+                            } else {
+                                st.bytes_rx = st.bytes_rx.saturating_add(copied as u64);
+                                copied as i64
+                            }
+                        } else {
+                            st.bytes_rx = st.bytes_rx.saturating_add(copied as u64);
+                            copied as i64
+                        }
+                    }
+                    None => errno::ERR_INVAL,
+                };
+                let _ = srv.release_slot(sqe.slot_idx);
+                ServerAction::Reply(Cqe::slab(
+                    sqe.user_data,
+                    result,
+                    0,
+                    sqe.slab_slot,
+                    sqe.slab_gen,
+                    sqe.slot_idx,
+                    0,
+                ))
             }
 
-            if should_shutdown {
-                let _ = sys.nop(TTY_SVC_SHUTDOWN_MARKER);
-                loop {
-                    let _ = ring_enter(enter_flags::WAIT, 1, 0);
-                }
+            SVC_OP_DESCRIBE => {
+                let (uart, hw_irq, bytes_tx, bytes_rx) =
+                    (st.uart, st.hw_irq, st.bytes_tx, st.bytes_rx);
+                ServerAction::Reply(srv.handle_describe(
+                    &sqe,
+                    err,
+                    DEFAULT_DESCRIBE_MAX_LEN,
+                    |dst| write_describe(dst, uart, hw_irq, bytes_tx, bytes_rx),
+                ))
             }
-            continue;
-        }
 
-        // Dekker idle park protocol: arm SQ_NOTIFY_ON_EMPTY + SeqCst fence + re-check sq_tail.
-        if peer.arm_notify_and_check_empty() && !active_bitmap.any_pending(watch_words) {
-            let _ = sys.wait(1, 0);
-        }
-    }
+            tty_op::SHUTDOWN => {
+                if let Some(cap) = st.irq_cap.take() {
+                    let _ = sys.submit_sync(Sqe {
+                        opcode: opcode::OP_WATCH_DEL,
+                        cap_or_grant: cap.raw(),
+                        user_data: bump_ud(&mut st.next_ud),
+                        args: [IRQ_WATCH_IDX as u64, 0, 0, 0],
+                        ..Sqe::default()
+                    });
+                    let _ = sys.submit_sync(Sqe {
+                        opcode: opcode::OP_CAP_CLOSE,
+                        cap_or_grant: cap.raw(),
+                        user_data: bump_ud(&mut st.next_ud),
+                        ..Sqe::default()
+                    });
+                }
+                st.hw_irq = 0;
+                ServerAction::Shutdown(Cqe::simple(sqe.user_data, errno::OK, 0))
+            }
+
+            _ => ServerAction::Reply(Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0)),
+        },
+    );
+
+    RpcServer::shutdown_and_park(&mut sys, TTY_SVC_SHUTDOWN_MARKER)
 }
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    loop {
-        let _ = ring_enter(enter_flags::WAIT, 1, 0);
-    }
+    RpcServer::park_forever()
 }

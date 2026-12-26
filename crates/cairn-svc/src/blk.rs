@@ -4,9 +4,11 @@
 //! domain (`blk-svc`) running in its own `VSpace` and hardware `IommuDomain` over
 //! a direct SPSC `RingProducer`/`RingConsumer` pair and shared `BufferSlab`.
 
-use cairn_abi::{CapId, Cqe, RingProducer, Sqe, cqe_flags, errno};
+use cairn_abi::{CapId, RingProducer, Sqe, errno};
 use cairn_fs::{BlockDevice, BlockReader, SECTOR_SIZE};
 use cairn_rt::{SlabView, SystemRing};
+
+use crate::rpc::RpcClient;
 
 /// Completion marker emitted via `OP_NOP` by `blk-svc` after cleanly shutting down
 /// its VirtIO-PCI device and unmapping its hardware IOMMU DMA region.
@@ -59,12 +61,9 @@ pub mod blk_op {
 
 /// Client handle for an out-of-process Cairn block service (`blk-svc`).
 pub struct BlkServiceClient {
-    ring: RingProducer,
-    slab: SlabView,
-    doorbell: CapId,
+    rpc: RpcClient,
     capacity_sectors: u64,
     iommu_kind: u32,
-    next_ud: u64,
 }
 
 impl BlkServiceClient {
@@ -72,12 +71,9 @@ impl BlkServiceClient {
     /// shared `BufferSlab`, and peer wakeup `Doorbell` capability.
     pub fn new(ring: RingProducer, slab: SlabView, doorbell: CapId) -> Self {
         Self {
-            ring,
-            slab,
-            doorbell,
+            rpc: RpcClient::new(ring, slab, doorbell).with_doorbell_tag(SYS_DOORBELL_UD_TAG),
             capacity_sectors: 0,
             iommu_kind: 0,
-            next_ud: 0,
         }
     }
 
@@ -100,60 +96,6 @@ impl BlkServiceClient {
         RemoteBlockDevice::new(self, sys)
     }
 
-    #[inline]
-    fn alloc_ud(&mut self) -> u64 {
-        self.next_ud = self.next_ud.wrapping_add(1);
-        if self.next_ud == 0 {
-            self.next_ud = 1;
-        }
-        self.next_ud
-    }
-
-    /// Submits one SQE over the peer SPSC ring, rings the peer doorbell if the
-    /// Dekker `flush_sq()` check reports `SQ_NOTIFY_ON_EMPTY`, and polls the CQ
-    /// (yielding via `sys.yield_now()`) until the matching CQE arrives.
-    fn submit_and_wait(&mut self, sys: &mut SystemRing, sqe: Sqe) -> Result<Cqe, i64> {
-        let target_ud = sqe.user_data;
-
-        while self.ring.push_sqe(sqe).is_err() {
-            let _ = sys.yield_now();
-            #[cfg(test)]
-            std::thread::yield_now();
-        }
-
-        // Dekker SeqCst flush: only ring peer doorbell when consumer armed SQ_NOTIFY_ON_EMPTY.
-        if self.ring.flush_sq() && self.doorbell != CapId::INVALID {
-            let db_ud = SYS_DOORBELL_UD_TAG | target_ud;
-            if sys.push_doorbell_ring(self.doorbell, db_ud).is_ok() {
-                let _ = sys.submit();
-                let _ = sys.drain_cq(|_| {});
-            }
-        }
-
-        loop {
-            let mut matched = None;
-            let mut popped = false;
-            while let Some(cqe) = self.ring.pop_cqe() {
-                popped = true;
-                if cqe.user_data == target_ud {
-                    matched = Some(cqe);
-                    break;
-                }
-            }
-            if popped {
-                self.ring.commit_cq();
-            }
-            if let Some(cqe) = matched {
-                // Keep the System CQ drained of coalesced peer watch notifications.
-                let _ = sys.drain_cq(|_| {});
-                return Ok(cqe);
-            }
-            let _ = sys.yield_now();
-            #[cfg(test)]
-            std::thread::yield_now();
-        }
-    }
-
     /// Instructs `blk-svc` to probe and bind the `blk_ordinal`-th VirtIO-PCI block
     /// device behind its own isolated hardware `IommuDomain`.
     ///
@@ -163,8 +105,8 @@ impl BlkServiceClient {
         sys: &mut SystemRing,
         blk_ordinal: usize,
     ) -> Result<(u64, u32), i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: blk_op::ATTACH,
@@ -186,8 +128,8 @@ impl BlkServiceClient {
 
     /// Queries the attached device's `(capacity_sectors, iommu_kind)` from `blk-svc`.
     pub fn info(&mut self, sys: &mut SystemRing) -> Result<(u64, u32), i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: blk_op::INFO,
@@ -214,43 +156,36 @@ impl BlkServiceClient {
         buf: &mut [u8; SECTOR_SIZE],
     ) -> Result<(), i64> {
         if self
-            .slab
+            .rpc
+            .slab()
             .validate_range(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, SECTOR_SIZE as u32)
             .is_none()
         {
             return Err(errno::ERR_INVAL);
         }
 
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: blk_op::READ_SECTOR,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: DEFAULT_IO_SLOT_IDX,
-                slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                len: SECTOR_SIZE as u32,
-                args: [lba, 0, 0, 0],
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            blk_op::READ_SECTOR,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            SECTOR_SIZE as u32,
+            [lba, 0, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
 
         if cqe.result < 0 {
             return Err(cqe.result);
         }
-        if cqe.result != SECTOR_SIZE as i64
-            || (cqe.flags & cqe_flags::SLAB) == 0
-            || cqe.slab_slot() != self.slab.slab_slot()
-            || cqe.slab_gen() != self.slab.slab_gen()
-            || cqe.slot_idx() != DEFAULT_IO_SLOT_IDX
-        {
+        if cqe.result != SECTOR_SIZE as i64 {
             return Err(errno::ERR_INVAL);
         }
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
 
         if !self
-            .slab
+            .rpc
+            .slab()
             .read_into(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, buf)
         {
             return Err(errno::ERR_INVAL);
@@ -266,39 +201,31 @@ impl BlkServiceClient {
         buf: &[u8; SECTOR_SIZE],
     ) -> Result<(), i64> {
         if !self
-            .slab
+            .rpc
+            .slab_mut()
             .write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, buf)
         {
             return Err(errno::ERR_INVAL);
         }
 
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: blk_op::WRITE_SECTOR,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: DEFAULT_IO_SLOT_IDX,
-                slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                len: SECTOR_SIZE as u32,
-                args: [lba, 0, 0, 0],
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            blk_op::WRITE_SECTOR,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            SECTOR_SIZE as u32,
+            [lba, 0, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
 
         if cqe.result < 0 {
             return Err(cqe.result);
         }
-        if cqe.result != SECTOR_SIZE as i64
-            || (cqe.flags & cqe_flags::SLAB) == 0
-            || cqe.slab_slot() != self.slab.slab_slot()
-            || cqe.slab_gen() != self.slab.slab_gen()
-            || cqe.slot_idx() != DEFAULT_IO_SLOT_IDX
-        {
+        if cqe.result != SECTOR_SIZE as i64 {
             return Err(errno::ERR_INVAL);
         }
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
         Ok(())
     }
 
@@ -306,7 +233,8 @@ impl BlkServiceClient {
     /// `out` via shared `BufferSlab` slot 0, returning the number of UTF-8 bytes written.
     pub fn describe(&mut self, sys: &mut SystemRing, out: &mut [u8; 512]) -> Result<usize, i64> {
         if self
-            .slab
+            .rpc
+            .slab()
             .validate_range(
                 DEFAULT_IO_SLOT_IDX,
                 DEFAULT_IO_SLAB_OFFSET,
@@ -316,47 +244,13 @@ impl BlkServiceClient {
         {
             return Err(errno::ERR_INVAL);
         }
-
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: crate::SVC_OP_DESCRIBE,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: DEFAULT_IO_SLOT_IDX,
-                slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                len: out.len() as u32,
-                ..Sqe::default()
-            },
-        )?;
-
-        if cqe.result < 0 {
-            return Err(cqe.result);
-        }
-        if (cqe.flags & cqe_flags::SLAB) == 0
-            || cqe.slab_slot() != self.slab.slab_slot()
-            || cqe.slab_gen() != self.slab.slab_gen()
-            || cqe.slot_idx() != DEFAULT_IO_SLOT_IDX
-        {
-            return Err(errno::ERR_INVAL);
-        }
-
-        let len = (cqe.result as usize).min(out.len());
-        if !self
-            .slab
-            .read_into(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..len])
-        {
-            return Err(errno::ERR_INVAL);
-        }
-        Ok(len)
+        self.rpc.describe_slot(sys, DEFAULT_IO_SLOT_IDX, out)
     }
 
     /// Flushes volatile write caches on the remote block device.
     pub fn flush(&mut self, sys: &mut SystemRing) -> Result<(), i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: blk_op::FLUSH,
@@ -373,8 +267,8 @@ impl BlkServiceClient {
 
     /// Quiesces the remote VirtIO-PCI device, unmaps its IOMMU DMA region, and parks `blk-svc`.
     pub fn shutdown_service(&mut self, sys: &mut SystemRing) -> Result<(), i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: blk_op::SHUTDOWN,
@@ -447,7 +341,7 @@ impl BlockDevice for RemoteBlockDevice<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_abi::{ConsumerControl, ProducerControl, RingConsumer, iommu_kind};
+    use cairn_abi::{ConsumerControl, Cqe, ProducerControl, RingConsumer, iommu_kind};
     use cairn_rt::InflightSlotSet;
     use core::ptr::NonNull;
     use std::boxed::Box;

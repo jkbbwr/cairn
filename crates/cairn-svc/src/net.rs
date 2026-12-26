@@ -8,8 +8,10 @@
 
 use core::mem::size_of;
 
-use cairn_abi::{CapId, Cqe, RingProducer, Sqe, cqe_flags, errno};
+use cairn_abi::{CapId, RingProducer, Sqe, errno};
 use cairn_rt::{SlabView, SystemRing};
+
+use crate::rpc::RpcClient;
 
 /// Completion marker emitted via `OP_NOP` by `net-svc` after cleanly shutting down
 /// its VirtIO-PCI NIC and unmapping its hardware IOMMU DMA region on [`net_op::SHUTDOWN`].
@@ -235,10 +237,7 @@ impl UdpRecvHeader {
 
 /// Client handle for an out-of-process Cairn network service (`net-svc`, `cairn.net.v1`).
 pub struct NetServiceClient {
-    ring: RingProducer,
-    slab: SlabView,
-    doorbell: CapId,
-    next_ud: u64,
+    rpc: RpcClient,
 }
 
 impl NetServiceClient {
@@ -246,80 +245,15 @@ impl NetServiceClient {
     /// shared `BufferSlab`, and peer wakeup `Doorbell` capability.
     pub fn new(ring: RingProducer, slab: SlabView, doorbell: CapId) -> Self {
         Self {
-            ring,
-            slab,
-            doorbell,
-            next_ud: 0,
-        }
-    }
-
-    #[inline]
-    fn alloc_ud(&mut self) -> u64 {
-        self.next_ud = self.next_ud.wrapping_add(1);
-        if self.next_ud == 0 {
-            self.next_ud = 1;
-        }
-        self.next_ud
-    }
-
-    fn verify_slab_cqe(&self, cqe: &Cqe) -> Result<(), i64> {
-        if (cqe.flags & cqe_flags::SLAB) == 0
-            || cqe.slab_slot() != self.slab.slab_slot()
-            || cqe.slab_gen() != self.slab.slab_gen()
-            || cqe.slot_idx() != DEFAULT_IO_SLOT_IDX
-        {
-            return Err(errno::ERR_INVAL);
-        }
-        Ok(())
-    }
-
-    /// Submits one SQE over the peer SPSC ring, rings the peer doorbell if the
-    /// Dekker `flush_sq()` check reports `SQ_NOTIFY_ON_EMPTY`, and polls the CQ
-    /// until the matching CQE arrives.
-    fn submit_and_wait(&mut self, sys: &mut SystemRing, sqe: Sqe) -> Result<Cqe, i64> {
-        let target_ud = sqe.user_data;
-
-        while self.ring.push_sqe(sqe).is_err() {
-            let _ = sys.yield_now();
-            #[cfg(test)]
-            std::thread::yield_now();
-        }
-
-        if self.ring.flush_sq() && self.doorbell != CapId::INVALID {
-            let db_ud = SYS_DOORBELL_UD_TAG | target_ud;
-            if sys.push_doorbell_ring(self.doorbell, db_ud).is_ok() {
-                let _ = sys.submit();
-                let _ = sys.drain_cq(|_| {});
-            }
-        }
-
-        loop {
-            let mut matched = None;
-            let mut popped = false;
-            while let Some(cqe) = self.ring.pop_cqe() {
-                popped = true;
-                if cqe.user_data == target_ud {
-                    matched = Some(cqe);
-                    break;
-                }
-            }
-            if popped {
-                self.ring.commit_cq();
-            }
-            if let Some(cqe) = matched {
-                let _ = sys.drain_cq(|_| {});
-                return Ok(cqe);
-            }
-            let _ = sys.yield_now();
-            #[cfg(test)]
-            std::thread::yield_now();
+            rpc: RpcClient::new(ring, slab, doorbell).with_doorbell_tag(SYS_DOORBELL_UD_TAG),
         }
     }
 
     /// Queries NIC configuration, IPv4 parameters, link state, and hardware IOMMU kind.
     pub fn info(&mut self, sys: &mut SystemRing) -> Result<NetInfo, i64> {
         if self
-            .slab
+            .rpc
+            .slab()
             .validate_range(
                 DEFAULT_IO_SLOT_IDX,
                 DEFAULT_IO_SLAB_OFFSET,
@@ -330,31 +264,28 @@ impl NetServiceClient {
             return Err(errno::ERR_INVAL);
         }
 
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: net_op::INFO,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: DEFAULT_IO_SLOT_IDX,
-                slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                len: NET_INFO_SIZE as u32,
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            net_op::INFO,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            NET_INFO_SIZE as u32,
+            [0; 4],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result < 0 {
             return Err(cqe.result);
         }
-        self.verify_slab_cqe(&cqe)?;
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
         if (cqe.result as usize) < NET_INFO_SIZE {
             return Err(errno::ERR_INVAL);
         }
 
         let mut buf = [0u8; NET_INFO_SIZE];
         if !self
-            .slab
+            .rpc
+            .slab()
             .read_into(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut buf)
         {
             return Err(errno::ERR_INVAL);
@@ -370,8 +301,8 @@ impl NetServiceClient {
         seq: u16,
         max_polls: u32,
     ) -> Result<u16, i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: net_op::PING,
@@ -397,32 +328,28 @@ impl NetServiceClient {
         dns_server: Option<[u8; 4]>,
     ) -> Result<[u8; 4], i64> {
         let bytes = hostname.as_bytes();
-        if bytes.is_empty() || bytes.len() > self.slab.slot_size() as usize {
+        if bytes.is_empty() || bytes.len() > self.rpc.slab().slot_size() as usize {
             return Err(errno::ERR_INVAL);
         }
         if !self
-            .slab
+            .rpc
+            .slab_mut()
             .write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, bytes)
         {
             return Err(errno::ERR_INVAL);
         }
 
         let server_be = dns_server.map(u32::from_be_bytes).unwrap_or(0) as u64;
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: net_op::DNS_RESOLVE,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: DEFAULT_IO_SLOT_IDX,
-                slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                len: bytes.len() as u32,
-                args: [server_be, 0, 0, 0],
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            net_op::DNS_RESOLVE,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            bytes.len() as u32,
+            [server_be, 0, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result < 0 {
             return Err(cqe.result);
         }
@@ -440,13 +367,16 @@ impl NetServiceClient {
         out: &mut [u8],
     ) -> Result<usize, i64> {
         let url_bytes = url.as_bytes();
-        let max_resp = out.len().min(self.slab.slot_size() as usize);
-        if url_bytes.is_empty() || url_bytes.len() > self.slab.slot_size() as usize || max_resp == 0
+        let max_resp = out.len().min(self.rpc.slab().slot_size() as usize);
+        if url_bytes.is_empty()
+            || url_bytes.len() > self.rpc.slab().slot_size() as usize
+            || max_resp == 0
         {
             return Err(errno::ERR_INVAL);
         }
         if !self
-            .slab
+            .rpc
+            .slab_mut()
             .write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, url_bytes)
         {
             return Err(errno::ERR_INVAL);
@@ -454,30 +384,26 @@ impl NetServiceClient {
 
         let ip_arg = resolved_ip.map(u32::from_be_bytes).unwrap_or(0) as u64;
         let flags_arg = if use_tls { HTTP_FLAG_TLS } else { 0 };
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: net_op::HTTP_GET,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: DEFAULT_IO_SLOT_IDX,
-                slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                len: url_bytes.len() as u32,
-                args: [ip_arg, flags_arg, max_resp as u64, 0],
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            net_op::HTTP_GET,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            url_bytes.len() as u32,
+            [ip_arg, flags_arg, max_resp as u64, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result < 0 {
             return Err(cqe.result);
         }
-        self.verify_slab_cqe(&cqe)?;
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
 
         let n = (cqe.result as usize).min(max_resp);
         if n > 0
             && !self
-                .slab
+                .rpc
+                .slab()
                 .read_into(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..n])
         {
             return Err(errno::ERR_INVAL);
@@ -487,8 +413,8 @@ impl NetServiceClient {
 
     /// Registers `port` on `net-svc` to passively accept incoming TCP connections.
     pub fn tcp_listen(&mut self, sys: &mut SystemRing, port: u16) -> Result<(), i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: net_op::TCP_LISTEN,
@@ -512,8 +438,8 @@ impl NetServiceClient {
         port: u16,
         max_polls: u32,
     ) -> Result<Option<TcpAccepted>, i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: net_op::TCP_ACCEPT,
@@ -543,8 +469,8 @@ impl NetServiceClient {
         dst_port: u16,
         max_polls: u32,
     ) -> Result<u32, i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: net_op::TCP_CONNECT,
@@ -575,7 +501,7 @@ impl NetServiceClient {
         if data.is_empty() {
             return Ok(0);
         }
-        let max_chunk = self.slab.slot_size() as usize;
+        let max_chunk = self.rpc.slab().slot_size() as usize;
         if max_chunk == 0 {
             return Err(errno::ERR_INVAL);
         }
@@ -583,30 +509,26 @@ impl NetServiceClient {
         let mut total = 0usize;
         for chunk in data.chunks(max_chunk) {
             if !self
-                .slab
+                .rpc
+                .slab_mut()
                 .write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, chunk)
             {
                 return Err(errno::ERR_INVAL);
             }
-            let ud = self.alloc_ud();
-            let cqe = self.submit_and_wait(
-                sys,
-                Sqe {
-                    opcode: net_op::TCP_SEND,
-                    user_data: ud,
-                    slab_slot: self.slab.slab_slot(),
-                    slab_gen: self.slab.slab_gen(),
-                    slot_idx: DEFAULT_IO_SLOT_IDX,
-                    slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                    len: chunk.len() as u32,
-                    args: [conn_id as u64, 0, 0, 0],
-                    ..Sqe::default()
-                },
-            )?;
+            let ud = self.rpc.next_user_data();
+            let sqe = self.rpc.slab_sqe(
+                net_op::TCP_SEND,
+                ud,
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                chunk.len() as u32,
+                [conn_id as u64, 0, 0, 0],
+            );
+            let cqe = self.rpc.submit_sqe(sys, sqe)?;
             if cqe.result < 0 {
                 return Err(cqe.result);
             }
-            self.verify_slab_cqe(&cqe)?;
+            self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
             let sent = (cqe.result as usize).min(chunk.len());
             total += sent;
             if sent < chunk.len() {
@@ -630,39 +552,36 @@ impl NetServiceClient {
         if out.is_empty() {
             return Ok(0);
         }
-        let req_len = out.len().min(self.slab.slot_size() as usize) as u32;
+        let req_len = out.len().min(self.rpc.slab().slot_size() as usize) as u32;
         if req_len == 0
             || self
-                .slab
+                .rpc
+                .slab()
                 .validate_range(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, req_len)
                 .is_none()
         {
             return Err(errno::ERR_INVAL);
         }
 
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: net_op::TCP_RECV,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: DEFAULT_IO_SLOT_IDX,
-                slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                len: req_len,
-                args: [conn_id as u64, max_polls as u64, 0, 0],
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            net_op::TCP_RECV,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            req_len,
+            [conn_id as u64, max_polls as u64, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result < 0 {
             return Err(cqe.result);
         }
-        self.verify_slab_cqe(&cqe)?;
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
         let n = (cqe.result as usize).min(req_len as usize);
         if n > 0
             && !self
-                .slab
+                .rpc
+                .slab()
                 .read_into(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..n])
         {
             return Err(errno::ERR_INVAL);
@@ -672,8 +591,8 @@ impl NetServiceClient {
 
     /// Initiates a clean TCP close on `conn_id`.
     pub fn tcp_close(&mut self, sys: &mut SystemRing, conn_id: u32) -> Result<(), i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: net_op::TCP_CLOSE,
@@ -698,37 +617,33 @@ impl NetServiceClient {
         src_port: u16,
         data: &[u8],
     ) -> Result<usize, i64> {
-        if data.len() > self.slab.slot_size() as usize {
+        if data.len() > self.rpc.slab().slot_size() as usize {
             return Err(errno::ERR_INVAL);
         }
         if !data.is_empty()
             && !self
-                .slab
+                .rpc
+                .slab_mut()
                 .write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, data)
         {
             return Err(errno::ERR_INVAL);
         }
 
         let ports = ((src_port as u64) << 16) | (dst_port as u64);
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: net_op::UDP_SEND,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: DEFAULT_IO_SLOT_IDX,
-                slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                len: data.len() as u32,
-                args: [u32::from_be_bytes(dst_ip) as u64, ports, 0, 0],
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            net_op::UDP_SEND,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            data.len() as u32,
+            [u32::from_be_bytes(dst_ip) as u64, ports, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result < 0 {
             return Err(cqe.result);
         }
-        self.verify_slab_cqe(&cqe)?;
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
         Ok(cqe.result as usize)
     }
 
@@ -743,41 +658,37 @@ impl NetServiceClient {
         max_polls: u32,
         out: &mut [u8],
     ) -> Result<Option<([u8; 4], u16, usize)>, i64> {
-        let slot_cap = self.slab.slot_size() as usize;
+        let slot_cap = self.rpc.slab().slot_size() as usize;
         if slot_cap <= UDP_RECV_HEADER_SIZE {
             return Err(errno::ERR_INVAL);
         }
         let req_len = (UDP_RECV_HEADER_SIZE + out.len()).min(slot_cap) as u32;
         if self
-            .slab
+            .rpc
+            .slab()
             .validate_range(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, req_len)
             .is_none()
         {
             return Err(errno::ERR_INVAL);
         }
 
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: net_op::UDP_RECV,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: DEFAULT_IO_SLOT_IDX,
-                slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                len: req_len,
-                args: [local_port as u64, max_polls as u64, 0, 0],
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            net_op::UDP_RECV,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            req_len,
+            [local_port as u64, max_polls as u64, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result == errno::ERR_AGAIN {
             return Ok(None);
         }
         if cqe.result < 0 {
             return Err(cqe.result);
         }
-        self.verify_slab_cqe(&cqe)?;
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
 
         let total = (cqe.result as usize).min(req_len as usize);
         if total < UDP_RECV_HEADER_SIZE {
@@ -785,7 +696,8 @@ impl NetServiceClient {
         }
         let mut hdr_bytes = [0u8; UDP_RECV_HEADER_SIZE];
         if !self
-            .slab
+            .rpc
+            .slab()
             .read_into(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut hdr_bytes)
         {
             return Err(errno::ERR_INVAL);
@@ -794,7 +706,7 @@ impl NetServiceClient {
         let avail = total - UDP_RECV_HEADER_SIZE;
         let copy_len = (hdr.payload_len as usize).min(avail).min(out.len());
         if copy_len > 0
-            && !self.slab.read_into(
+            && !self.rpc.slab().read_into(
                 DEFAULT_IO_SLOT_IDX,
                 DEFAULT_IO_SLAB_OFFSET + UDP_RECV_HEADER_SIZE as u32,
                 &mut out[..copy_len],
@@ -808,50 +720,13 @@ impl NetServiceClient {
     /// Queries the service's universal self-description (`SVC_OP_DESCRIBE`) into `out`,
     /// returning the number of UTF-8 bytes written.
     pub fn describe(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
-        let req_len = out.len().min(self.slab.slot_size() as usize) as u32;
-        if req_len == 0
-            || self
-                .slab
-                .validate_range(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, req_len)
-                .is_none()
-        {
-            return Err(errno::ERR_INVAL);
-        }
-
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode: crate::SVC_OP_DESCRIBE,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: DEFAULT_IO_SLOT_IDX,
-                slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                len: req_len,
-                ..Sqe::default()
-            },
-        )?;
-        if cqe.result < 0 {
-            return Err(cqe.result);
-        }
-        self.verify_slab_cqe(&cqe)?;
-
-        let len = (cqe.result as usize).min(req_len as usize);
-        if len > 0
-            && !self
-                .slab
-                .read_into(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..len])
-        {
-            return Err(errno::ERR_INVAL);
-        }
-        Ok(len)
+        self.rpc.describe_slot(sys, DEFAULT_IO_SLOT_IDX, out)
     }
 
     /// Quiesces the remote VirtIO-Net device, unmaps its IOMMU DMA region, and parks `net-svc`.
     pub fn shutdown_service(&mut self, sys: &mut SystemRing) -> Result<(), i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: net_op::SHUTDOWN,
@@ -870,7 +745,7 @@ impl NetServiceClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_abi::{ConsumerControl, ProducerControl, RingConsumer, iommu_kind};
+    use cairn_abi::{ConsumerControl, Cqe, ProducerControl, RingConsumer, iommu_kind};
     use cairn_rt::InflightSlotSet;
     use core::ptr::NonNull;
     use std::boxed::Box;

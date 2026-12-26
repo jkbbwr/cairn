@@ -16,8 +16,11 @@
 
 use core::mem::size_of;
 
-use cairn_abi::{CapId, Cqe, RingProducer, Sqe, cqe_flags, errno};
+use cairn_abi::{CapId, Cqe, RingProducer, Sqe, errno};
 use cairn_rt::{SlabView, SystemRing, UserBootstrap};
+
+use crate::rpc::RpcClient;
+pub use crate::wire::{WireReader, WireWriter};
 
 /// Protocol identifier for the least-privilege user shell RPC ring.
 pub const SH_RPC_PROTOCOL: &str = "cairn.sh.v1";
@@ -307,262 +310,6 @@ impl ShNetInfo {
     }
 }
 
-/// Bounds-checked zero-alloc binary encoder for `cairn.sh.v1` `BufferSlab` messages.
-pub struct WireWriter<'a> {
-    buf: &'a mut [u8],
-    pos: usize,
-}
-
-impl<'a> WireWriter<'a> {
-    /// Creates a new [`WireWriter`] targeting `buf`.
-    #[inline]
-    pub fn new(buf: &'a mut [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    /// Current write cursor in bytes.
-    #[inline]
-    pub fn pos(&self) -> usize {
-        self.pos
-    }
-
-    /// Remaining writable bytes in the backing slice.
-    #[inline]
-    pub fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
-    }
-
-    /// Saves the current write cursor so a partially written record can be rolled back.
-    #[inline]
-    pub fn checkpoint(&self) -> usize {
-        self.pos
-    }
-
-    /// Rewinds the write cursor to an earlier [`Self::checkpoint`] position.
-    #[inline]
-    pub fn rewind(&mut self, pos: usize) {
-        if pos <= self.pos {
-            self.pos = pos;
-        }
-    }
-
-    /// Writes a single byte.
-    #[inline]
-    pub fn write_u8(&mut self, v: u8) -> bool {
-        if self.remaining() < 1 {
-            return false;
-        }
-        self.buf[self.pos] = v;
-        self.pos += 1;
-        true
-    }
-
-    /// Writes a little-endian `u16`.
-    #[inline]
-    pub fn write_u16(&mut self, v: u16) -> bool {
-        if self.remaining() < 2 {
-            return false;
-        }
-        self.buf[self.pos..self.pos + 2].copy_from_slice(&v.to_le_bytes());
-        self.pos += 2;
-        true
-    }
-
-    /// Overwrites a previously reserved little-endian `u16` at `offset`.
-    #[inline]
-    pub fn patch_u16(&mut self, offset: usize, v: u16) -> bool {
-        let Some(end) = offset.checked_add(2) else {
-            return false;
-        };
-        if end > self.pos {
-            return false;
-        }
-        self.buf[offset..end].copy_from_slice(&v.to_le_bytes());
-        true
-    }
-
-    /// Writes a little-endian `u32`.
-    #[inline]
-    pub fn write_u32(&mut self, v: u32) -> bool {
-        if self.remaining() < 4 {
-            return false;
-        }
-        self.buf[self.pos..self.pos + 4].copy_from_slice(&v.to_le_bytes());
-        self.pos += 4;
-        true
-    }
-
-    /// Writes a little-endian `u64`.
-    #[inline]
-    pub fn write_u64(&mut self, v: u64) -> bool {
-        if self.remaining() < 8 {
-            return false;
-        }
-        self.buf[self.pos..self.pos + 8].copy_from_slice(&v.to_le_bytes());
-        self.pos += 8;
-        true
-    }
-
-    /// Writes a little-endian `i64`.
-    #[inline]
-    pub fn write_i64(&mut self, v: i64) -> bool {
-        self.write_u64(v as u64)
-    }
-
-    /// Writes a `u16` length prefix followed by `data` bytes.
-    pub fn write_bytes16(&mut self, data: &[u8]) -> bool {
-        let Ok(len) = u16::try_from(data.len()) else {
-            return false;
-        };
-        if self.remaining() < 2 + data.len() {
-            return false;
-        }
-        self.buf[self.pos..self.pos + 2].copy_from_slice(&len.to_le_bytes());
-        self.pos += 2;
-        self.buf[self.pos..self.pos + data.len()].copy_from_slice(data);
-        self.pos += data.len();
-        true
-    }
-
-    /// Writes a `u16` length prefix followed by UTF-8 bytes of `s`.
-    #[inline]
-    pub fn write_str16(&mut self, s: &str) -> bool {
-        self.write_bytes16(s.as_bytes())
-    }
-
-    /// Writes a `u16` pair count followed by `(key: str16, val: str16)` pairs.
-    pub fn write_kv_list(&mut self, pairs: &[(&str, &str)]) -> bool {
-        let Ok(count) = u16::try_from(pairs.len()) else {
-            return false;
-        };
-        let mark = self.checkpoint();
-        if !self.write_u16(count) {
-            return false;
-        }
-        for &(k, v) in pairs {
-            if !self.write_str16(k) || !self.write_str16(v) {
-                self.rewind(mark);
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Consumes the writer and returns total encoded byte length.
-    #[inline]
-    pub fn finish(self) -> usize {
-        self.pos
-    }
-}
-
-/// Bounds-checked zero-alloc binary decoder for `cairn.sh.v1` `BufferSlab` messages.
-pub struct WireReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> WireReader<'a> {
-    /// Creates a new [`WireReader`] over `buf`.
-    #[inline]
-    pub fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    /// Current read cursor in bytes.
-    #[inline]
-    pub fn pos(&self) -> usize {
-        self.pos
-    }
-
-    /// Remaining unread bytes.
-    #[inline]
-    pub fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
-    }
-
-    /// Reads a single byte.
-    #[inline]
-    pub fn read_u8(&mut self) -> Option<u8> {
-        if self.remaining() < 1 {
-            return None;
-        }
-        let v = self.buf[self.pos];
-        self.pos += 1;
-        Some(v)
-    }
-
-    /// Reads a little-endian `u16`.
-    #[inline]
-    pub fn read_u16(&mut self) -> Option<u16> {
-        if self.remaining() < 2 {
-            return None;
-        }
-        let v = u16::from_le_bytes([self.buf[self.pos], self.buf[self.pos + 1]]);
-        self.pos += 2;
-        Some(v)
-    }
-
-    /// Reads a little-endian `u32`.
-    #[inline]
-    pub fn read_u32(&mut self) -> Option<u32> {
-        if self.remaining() < 4 {
-            return None;
-        }
-        let v = u32::from_le_bytes([
-            self.buf[self.pos],
-            self.buf[self.pos + 1],
-            self.buf[self.pos + 2],
-            self.buf[self.pos + 3],
-        ]);
-        self.pos += 4;
-        Some(v)
-    }
-
-    /// Reads a little-endian `u64`.
-    #[inline]
-    pub fn read_u64(&mut self) -> Option<u64> {
-        if self.remaining() < 8 {
-            return None;
-        }
-        let v = u64::from_le_bytes([
-            self.buf[self.pos],
-            self.buf[self.pos + 1],
-            self.buf[self.pos + 2],
-            self.buf[self.pos + 3],
-            self.buf[self.pos + 4],
-            self.buf[self.pos + 5],
-            self.buf[self.pos + 6],
-            self.buf[self.pos + 7],
-        ]);
-        self.pos += 8;
-        Some(v)
-    }
-
-    /// Reads a little-endian `i64`.
-    #[inline]
-    pub fn read_i64(&mut self) -> Option<i64> {
-        self.read_u64().map(|v| v as i64)
-    }
-
-    /// Reads a `u16`-length-prefixed byte slice.
-    pub fn read_bytes16(&mut self) -> Option<&'a [u8]> {
-        let len = self.read_u16()? as usize;
-        if self.remaining() < len {
-            return None;
-        }
-        let slice = &self.buf[self.pos..self.pos + len];
-        self.pos += len;
-        Some(slice)
-    }
-
-    /// Reads a `u16`-length-prefixed UTF-8 string slice.
-    #[inline]
-    pub fn read_str16(&mut self) -> Option<&'a str> {
-        let bytes = self.read_bytes16()?;
-        core::str::from_utf8(bytes).ok()
-    }
-}
-
 /// Encodes one [`sh_op::LIST_INITRD`] entry `(name, size)` into `w`, rewinding on overflow.
 pub fn encode_initrd_entry(w: &mut WireWriter<'_>, name: &str, size: u32) -> bool {
     let mark = w.checkpoint();
@@ -680,10 +427,7 @@ pub fn decode_exec_response(src: &[u8]) -> Option<(bool, i64, &[u8])> {
 
 /// Client handle for the least-privilege Cairn user shell RPC protocol (`cairn.sh.v1`).
 pub struct ShellRpcClient {
-    ring: RingProducer,
-    slab: SlabView,
-    doorbell: CapId,
-    next_ud: u64,
+    rpc: RpcClient,
 }
 
 impl ShellRpcClient {
@@ -691,10 +435,7 @@ impl ShellRpcClient {
     /// shared `BufferSlab`, and peer wakeup `Doorbell` capability.
     pub fn new(ring: RingProducer, slab: SlabView, doorbell: CapId) -> Self {
         Self {
-            ring,
-            slab,
-            doorbell,
-            next_ud: 0,
+            rpc: RpcClient::new(ring, slab, doorbell).with_doorbell_tag(SYS_DOORBELL_UD_TAG),
         }
     }
 
@@ -705,89 +446,15 @@ impl ShellRpcClient {
     /// Must be called at most once per domain; the peer ring and shared slab virtual
     /// addresses in `boot` must be valid, properly aligned mappings.
     pub unsafe fn from_bootstrap(boot: &UserBootstrap) -> Option<Self> {
-        if boot.is_producer == 0
-            || boot.peer_prod_va == 0
-            || boot.peer_cons_va == 0
-            || boot.peer_sq_va == 0
-            || boot.peer_cq_va == 0
-            || boot.peer_ring_len == 0
-            || boot.slab_va == 0
-            || boot.slab_slot_size == 0
-            || boot.slab_slot_count < 2
-        {
-            return None;
-        }
-        let ring = unsafe { boot.peer_producer() };
-        let slab = unsafe { boot.slab_view() };
-        Some(Self::new(ring, slab, CapId(boot.peer_doorbell_cap)))
+        let rpc = unsafe { RpcClient::from_bootstrap(boot, 2)? }
+            .with_doorbell_tag(SYS_DOORBELL_UD_TAG);
+        Some(Self { rpc })
     }
 
     /// Byte capacity of one shared `BufferSlab` slot (typically 4096 bytes).
     #[inline]
     pub fn slab_slot_size(&self) -> usize {
-        self.slab.slot_size() as usize
-    }
-
-    #[inline]
-    fn alloc_ud(&mut self) -> u64 {
-        self.next_ud = self.next_ud.wrapping_add(1);
-        if self.next_ud == 0 {
-            self.next_ud = 1;
-        }
-        self.next_ud
-    }
-
-    fn verify_slab_cqe(&self, cqe: &Cqe, expected_slot: u32) -> Result<(), i64> {
-        if (cqe.flags & cqe_flags::SLAB) == 0
-            || cqe.slab_slot() != self.slab.slab_slot()
-            || cqe.slab_gen() != self.slab.slab_gen()
-            || cqe.slot_idx() != expected_slot
-        {
-            return Err(errno::ERR_INVAL);
-        }
-        Ok(())
-    }
-
-    /// Submits one SQE over the peer SPSC ring, rings the supervisor doorbell when
-    /// Dekker `flush_sq()` sees `SQ_NOTIFY_ON_EMPTY`, and waits for the matching CQE.
-    fn submit_and_wait(&mut self, sys: &mut SystemRing, sqe: Sqe) -> Result<Cqe, i64> {
-        let target_ud = sqe.user_data;
-
-        while self.ring.push_sqe(sqe).is_err() {
-            let _ = sys.yield_now();
-            #[cfg(test)]
-            std::thread::yield_now();
-        }
-
-        if self.ring.flush_sq() && self.doorbell != CapId::INVALID {
-            let db_ud = SYS_DOORBELL_UD_TAG | target_ud;
-            if sys.push_doorbell_ring(self.doorbell, db_ud).is_ok() {
-                let _ = sys.submit();
-                let _ = sys.drain_cq(|_| {});
-            }
-        }
-
-        loop {
-            let mut matched = None;
-            let mut popped = false;
-            while let Some(cqe) = self.ring.pop_cqe() {
-                popped = true;
-                if cqe.user_data == target_ud {
-                    matched = Some(cqe);
-                    break;
-                }
-            }
-            if popped {
-                self.ring.commit_cq();
-            }
-            if let Some(cqe) = matched {
-                let _ = sys.drain_cq(|_| {});
-                return Ok(cqe);
-            }
-            let _ = sys.yield_now();
-            #[cfg(test)]
-            std::thread::yield_now();
-        }
+        self.rpc.slab().slot_size() as usize
     }
 
     /// Helper: encodes request into slot 0 via `encode`, submits `opcode` with `args`,
@@ -799,11 +466,12 @@ impl ShellRpcClient {
         args: [u64; 4],
         encode: impl FnOnce(&mut WireWriter<'_>) -> bool,
     ) -> Result<Cqe, i64> {
-        let slot_cap = self.slab.slot_size();
+        let slot_cap = self.rpc.slab().slot_size();
         let req_len = {
-            let Some(dst) = self
-                .slab
-                .slot_slice_mut(SH_REQ_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, slot_cap)
+            let Some(dst) =
+                self.rpc
+                    .slab_mut()
+                    .slot_slice_mut(SH_REQ_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, slot_cap)
             else {
                 return Err(errno::ERR_INVAL);
             };
@@ -814,21 +482,16 @@ impl ShellRpcClient {
             w.finish() as u32
         };
 
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: SH_REQ_SLOT_IDX,
-                slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                len: req_len,
-                args,
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            opcode,
+            ud,
+            SH_REQ_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            req_len,
+            args,
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result < 0 {
             return Err(cqe.result);
         }
@@ -846,10 +509,11 @@ impl ShellRpcClient {
         out: &mut [u8],
         encode: impl FnOnce(&mut WireWriter<'_>) -> bool,
     ) -> Result<usize, i64> {
-        let max_resp = out.len().min(self.slab.slot_size() as usize);
+        let max_resp = out.len().min(self.rpc.slab().slot_size() as usize);
         if max_resp == 0
             || self
-                .slab
+                .rpc
+                .slab()
                 .validate_range(SH_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, max_resp as u32)
                 .is_none()
         {
@@ -859,11 +523,12 @@ impl ShellRpcClient {
             args[idx] = max_resp as u64;
         }
         let cqe = self.call_req_simple(sys, opcode, args, encode)?;
-        self.verify_slab_cqe(&cqe, SH_RESP_SLOT_IDX)?;
+        self.rpc.verify_slab_cqe(&cqe, SH_RESP_SLOT_IDX)?;
         let n = (cqe.result as usize).min(max_resp);
         if n > 0
             && !self
-                .slab
+                .rpc
+                .slab()
                 .read_into(SH_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..n])
         {
             return Err(errno::ERR_INVAL);
@@ -879,39 +544,36 @@ impl ShellRpcClient {
         args: [u64; 4],
         out: &mut [u8],
     ) -> Result<usize, i64> {
-        let req_len = out.len().min(self.slab.slot_size() as usize) as u32;
+        let req_len = out.len().min(self.rpc.slab().slot_size() as usize) as u32;
         if req_len == 0
             || self
-                .slab
+                .rpc
+                .slab()
                 .validate_range(SH_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, req_len)
                 .is_none()
         {
             return Err(errno::ERR_INVAL);
         }
 
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
-            sys,
-            Sqe {
-                opcode,
-                user_data: ud,
-                slab_slot: self.slab.slab_slot(),
-                slab_gen: self.slab.slab_gen(),
-                slot_idx: SH_RESP_SLOT_IDX,
-                slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                len: req_len,
-                args,
-                ..Sqe::default()
-            },
-        )?;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            opcode,
+            ud,
+            SH_RESP_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            req_len,
+            args,
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result < 0 {
             return Err(cqe.result);
         }
-        self.verify_slab_cqe(&cqe, SH_RESP_SLOT_IDX)?;
+        self.rpc.verify_slab_cqe(&cqe, SH_RESP_SLOT_IDX)?;
         let n = (cqe.result as usize).min(req_len as usize);
         if n > 0
             && !self
-                .slab
+                .rpc
+                .slab()
                 .read_into(SH_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..n])
         {
             return Err(errno::ERR_INVAL);
@@ -926,36 +588,33 @@ impl ShellRpcClient {
         if bytes.is_empty() {
             return Ok(0);
         }
-        let max_chunk = self.slab.slot_size() as usize;
+        let max_chunk = self.rpc.slab().slot_size() as usize;
         if max_chunk == 0 {
             return Err(errno::ERR_INVAL);
         }
         let mut total = 0usize;
         for chunk in bytes.chunks(max_chunk) {
             if !self
-                .slab
+                .rpc
+                .slab_mut()
                 .write_from(SH_REQ_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, chunk)
             {
                 return Err(errno::ERR_INVAL);
             }
-            let ud = self.alloc_ud();
-            let cqe = self.submit_and_wait(
-                sys,
-                Sqe {
-                    opcode: sh_op::CONSOLE_WRITE,
-                    user_data: ud,
-                    slab_slot: self.slab.slab_slot(),
-                    slab_gen: self.slab.slab_gen(),
-                    slot_idx: SH_REQ_SLOT_IDX,
-                    slab_offset: DEFAULT_IO_SLAB_OFFSET,
-                    len: chunk.len() as u32,
-                    ..Sqe::default()
-                },
-            )?;
+            let ud = self.rpc.next_user_data();
+            let sqe = self.rpc.slab_sqe(
+                sh_op::CONSOLE_WRITE,
+                ud,
+                SH_REQ_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                chunk.len() as u32,
+                [0; 4],
+            );
+            let cqe = self.rpc.submit_sqe(sys, sqe)?;
             if cqe.result < 0 {
                 return Err(cqe.result);
             }
-            self.verify_slab_cqe(&cqe, SH_REQ_SLOT_IDX)?;
+            self.rpc.verify_slab_cqe(&cqe, SH_REQ_SLOT_IDX)?;
             let written = (cqe.result as usize).min(chunk.len());
             total += written;
             if written < chunk.len() {
@@ -991,8 +650,8 @@ impl ShellRpcClient {
 
     /// Queries monotonic uptime in nanoseconds.
     pub fn monotonic_ns(&mut self, sys: &mut SystemRing) -> Result<u64, i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: sh_op::MONOTONIC_NS,
@@ -1019,8 +678,8 @@ impl ShellRpcClient {
 
     /// Queries hardware RTC UTC Unix timestamp in seconds (`Ok(None)` if unavailable).
     pub fn wall_clock_unix_secs(&mut self, sys: &mut SystemRing) -> Result<Option<u64>, i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: sh_op::WALL_CLOCK,
@@ -1233,8 +892,8 @@ impl ShellRpcClient {
         dst_ip: [u8; 4],
         seq: u16,
     ) -> Result<u64, i64> {
-        let ud = self.alloc_ud();
-        let cqe = self.submit_and_wait(
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: sh_op::NET_PING,
@@ -1293,7 +952,7 @@ impl ShellRpcClient {
         launch_env: &[(&str, &str)],
         capture_out: Option<&mut [u8]>,
     ) -> Result<Option<(i64, usize)>, i64> {
-        let slot_cap = self.slab.slot_size() as usize;
+        let slot_cap = self.rpc.slab().slot_size() as usize;
         if slot_cap < 16 {
             return Err(errno::ERR_INVAL);
         }
@@ -1321,11 +980,12 @@ impl ShellRpcClient {
                 w.write_kv_list(launch_env)
             },
         )?;
-        self.verify_slab_cqe(&cqe, SH_RESP_SLOT_IDX)?;
+        self.rpc.verify_slab_cqe(&cqe, SH_RESP_SLOT_IDX)?;
 
         let resp_len = (cqe.result as usize).min(slot_cap);
         let Some(resp_slice) =
-            self.slab
+            self.rpc
+                .slab()
                 .slot_slice(SH_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, resp_len as u32)
         else {
             return Err(errno::ERR_INVAL);
