@@ -31,6 +31,10 @@ pub fn write_str(s: &str) {
 /// Append raw bytes to the buffered stdout stream.
 #[inline]
 pub fn write_bytes(bytes: &[u8]) {
+    #[cfg(not(target_os = "none"))]
+    if crate::mock::with_active_mock(|m| m.write_stdout(bytes)).is_some() {
+        return;
+    }
     let _ = with_runtime(|rt| rt.write_buffered(bytes));
 }
 
@@ -44,6 +48,10 @@ pub fn write_fmt(args: fmt::Arguments<'_>) {
 /// Flush all buffered stdout bytes immediately to the supervisor or serial console.
 #[inline]
 pub fn flush() {
+    #[cfg(not(target_os = "none"))]
+    if crate::mock::with_active_mock(|_| ()).is_some() {
+        return;
+    }
     let _ = with_runtime(|rt| rt.flush_stdout());
 }
 
@@ -51,6 +59,10 @@ pub fn flush() {
 /// (ideal for full-screen ANSI/VT100 TUI frames).
 #[inline]
 pub fn write_raw(bytes: &[u8]) -> Result<()> {
+    #[cfg(not(target_os = "none"))]
+    if crate::mock::with_active_mock(|m| m.write_stdout(bytes)).is_some() {
+        return Ok(());
+    }
     try_with_runtime(|rt| {
         rt.flush_stdout();
         rt.write_direct(bytes)
@@ -61,6 +73,10 @@ pub fn write_raw(bytes: &[u8]) -> Result<()> {
 /// Returns `Ok(0)` when no input is currently available.
 #[inline]
 pub fn read_stdin(buf: &mut [u8]) -> Result<usize> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(n) = crate::mock::with_active_mock(|m| m.read_stdin(buf)) {
+        return Ok(n);
+    }
     try_with_runtime(|rt| rt.read_stdin(buf))
 }
 

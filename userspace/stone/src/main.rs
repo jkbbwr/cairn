@@ -17,13 +17,13 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use cairn::abi::errno;
 use cairn::prelude::*;
 use cairn::std::store::StoreObjectInfo;
-use cairn::std::{env, fs, random, store, sys, time};
+use cairn::std::{env, fs, net, random, store, sys, time};
 use cairn_crypto::{Sha256, ct_eq, ed25519_public_key, sha256};
 use cairn_std::elf::cairn_abi_layer;
 
 use bundle::{
-    STONE_HEADER_LEN, STONE_MAGIC, StoneBundle, StoneManifest, abi_layer_to_u8, hex_encode,
-    short_hex,
+    STONE_HEADER_LEN, STONE_MAGIC, StoneBundle, StoneManifest, abi_layer_to_u8, hex_decode_32,
+    hex_encode, short_hex,
 };
 
 const RESET: &str = "\x1b[0m";
@@ -37,9 +37,11 @@ const DIM_GRAY: &str = "\x1b[90m";
 const DEFAULT_KEY_NAME: &str = "local";
 const KEY_PRIV_PREFIX: &str = "stone.key.";
 const KEY_PUB_PREFIX: &str = "stone.pub.";
+const KEY_REVOKED_PREFIX: &str = "stone.revoked.";
 const BIN_PREFIX: &str = "bin.";
 const META_PREFIX: &str = "stone.meta.";
 const BLOB_PREFIX: &str = "stone.blob.";
+const MAX_FETCH_BYTES: usize = 4 * 1024 * 1024;
 
 static KEYGEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -63,7 +65,9 @@ fn run() -> Result<()> {
             Ok(())
         }
         "keygen" => cmd_keygen(rest),
+        "key" => cmd_key(rest),
         "keys" => cmd_keys(rest),
+        "fetch" => cmd_fetch(rest),
         "pack" => cmd_pack(rest),
         "add" | "install" => cmd_add(rest),
         "ls" | "list" => cmd_ls(rest),
@@ -86,9 +90,12 @@ fn print_help() {
     println!("{BOLD_WHITE}USAGE:{RESET}");
     println!("  stone help");
     println!("  stone keygen [name]                     Generate Ed25519 keypair (default: local)");
+    println!("  stone key import <name> <64-hex-pub>    Import a trusted external publisher key");
+    println!("  stone key revoke <name>                 Revoke a trusted publisher key");
     println!("  stone keys                              List trusted publisher public keys");
+    println!("  stone fetch <http|https://...> [name]   Download a .stone bundle into cairn-store");
     println!("  stone pack <name> <ver> <src> [out]     Pack & sign ELF/data into .stone bundle");
-    println!("        [--key <k>] [--caps <c>] [--desc <d>] [--entry <e>]");
+    println!("        [--key <k>] [--caps <c>] [--desc <d>] [--entry <e>] [--depends <a,b>]");
     println!("  stone add|install <bundle> [--seal]     Verify, snapshot, install (seals versioned blob)");
     println!("  stone ls|list [--all | --bundles]       List installed stones (or bundles)");
     println!("  stone info <name>                       Show metadata, tags, layer & signature");
@@ -261,7 +268,33 @@ struct TrustedKey {
 }
 
 #[forbid(unsafe_code)]
+fn load_revoked_keys() -> (Vec<String>, Vec<[u8; 32]>) {
+    let mut names = Vec::new();
+    let mut pubkeys = Vec::new();
+    let Ok(objs) = store::query(Some("kind=stone-revoked")) else {
+        return (names, pubkeys);
+    };
+    for obj in objs {
+        if let Some(label) = tag_val(&obj, "key")
+            .map(String::from)
+            .or_else(|| obj.name.strip_prefix(KEY_REVOKED_PREFIX).map(String::from))
+        {
+            names.push(label);
+        }
+        if let Ok(raw) = store::get(&obj.name)
+            && raw.len() == 32
+        {
+            let mut pk = [0u8; 32];
+            pk.copy_from_slice(&raw);
+            pubkeys.push(pk);
+        }
+    }
+    (names, pubkeys)
+}
+
+#[forbid(unsafe_code)]
 fn load_trusted_keys() -> Result<Vec<TrustedKey>> {
+    let (revoked_names, revoked_pubkeys) = load_revoked_keys();
     let objs = store::query(Some("kind=stone-key"))?;
     let mut keys = Vec::new();
     for obj in objs {
@@ -280,6 +313,11 @@ fn load_trusted_keys() -> Result<Vec<TrustedKey>> {
             .map(String::from)
             .or_else(|| obj.name.strip_prefix(KEY_PUB_PREFIX).map(String::from))
             .unwrap_or_else(|| obj.name.clone());
+        if revoked_names.iter().any(|n| n == &label)
+            || revoked_pubkeys.iter().any(|pk| ct_eq(pk, &pubkey))
+        {
+            continue;
+        }
         keys.push(TrustedKey {
             label,
             object: obj.name,
@@ -363,6 +401,494 @@ fn cmd_keygen(args: &[String]) -> Result<()> {
 }
 
 #[forbid(unsafe_code)]
+fn cmd_key(args: &[String]) -> Result<()> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(Error::exit_with(
+            1,
+            "usage: stone key <import <name> <64-hex-pubkey> | revoke <name>>",
+        ));
+    };
+    let rest = &args[1..];
+    match sub {
+        "import" => cmd_key_import(rest),
+        "revoke" => cmd_key_revoke(rest),
+        "list" | "ls" => cmd_keys(rest),
+        "gen" | "generate" => cmd_keygen(rest),
+        other => Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}stone key:{RESET} unknown subcommand '{other}' (expected import or revoke)"
+            ),
+        )),
+    }
+}
+
+#[forbid(unsafe_code)]
+fn cmd_key_import(args: &[String]) -> Result<()> {
+    if args.len() != 2 {
+        return Err(Error::exit_with(
+            1,
+            "usage: stone key import <name> <64-hex-pubkey>",
+        ));
+    }
+    let name = args[0].as_str();
+    let hex_key = args[1].as_str();
+    validate_ident("key name", name)?;
+
+    let pubkey = hex_decode_32(hex_key).map_err(|msg| {
+        Error::exit_with(
+            1,
+            format!("{BOLD_RED}stone key import:{RESET} invalid public key: {msg}"),
+        )
+    })?;
+
+    let pub_obj = format!("{KEY_PUB_PREFIX}{name}");
+    let rev_obj = format!("{KEY_REVOKED_PREFIX}{name}");
+
+    if let Some(existing) = find_store_obj(&pub_obj)? {
+        let is_revoked = find_store_obj(&rev_obj)?.is_some();
+        if !is_revoked {
+            return Err(Error::exit_with(
+                1,
+                format!(
+                    "{BOLD_RED}stone key import:{RESET} key '{name}' already exists (run 'stone key revoke {name}' first)"
+                ),
+            ));
+        }
+        if existing.sealed {
+            let existing_bytes = store::get(&pub_obj)?;
+            if existing_bytes.len() != 32 || !ct_eq(&existing_bytes, &pubkey) {
+                return Err(Error::exit_with(
+                    1,
+                    format!(
+                        "{BOLD_RED}stone key import:{RESET} sealed key '{pub_obj}' already exists with a different pubkey; choose a new name"
+                    ),
+                ));
+            }
+            let _ = store::delete(&rev_obj);
+            let pub_hex = hex_encode(&pubkey);
+            println!(
+                "{BOLD_GREEN}stone key import:{RESET} restored trusted key '{BOLD_WHITE}{name}{RESET}'"
+            );
+            println!("  public:  {pub_obj} {BOLD_GREEN}[sealed]{RESET}");
+            println!("  pubkey:  {BOLD_CYAN}{pub_hex}{RESET}");
+            return Ok(());
+        }
+    }
+
+    if find_store_obj(&rev_obj)?.is_some() {
+        let _ = store::delete(&rev_obj);
+    }
+
+    store::put(&pub_obj, &pubkey)?;
+    set_tags(
+        &pub_obj,
+        &[
+            ("kind", "stone-key"),
+            ("role", "public"),
+            ("key", name),
+            ("source", "imported"),
+        ],
+        false,
+    )?;
+
+    let pub_hex = hex_encode(&pubkey);
+    println!(
+        "{BOLD_GREEN}stone key import:{RESET} imported trusted publisher key '{BOLD_WHITE}{name}{RESET}'"
+    );
+    println!("  public:  {pub_obj}");
+    println!("  pubkey:  {BOLD_CYAN}{pub_hex}{RESET}");
+    Ok(())
+}
+
+#[forbid(unsafe_code)]
+fn cmd_key_revoke(args: &[String]) -> Result<()> {
+    if args.len() != 1 {
+        return Err(Error::exit_with(1, "usage: stone key revoke <name>"));
+    }
+    let name = args[0].as_str();
+    validate_ident("key name", name)?;
+
+    let pub_obj = format!("{KEY_PUB_PREFIX}{name}");
+    let rev_obj = format!("{KEY_REVOKED_PREFIX}{name}");
+
+    let Some(existing) = find_store_obj(&pub_obj)? else {
+        return Err(Error::exit_with(
+            1,
+            format!("{BOLD_RED}stone key revoke:{RESET} trusted key '{name}' not found"),
+        ));
+    };
+
+    if find_store_obj(&rev_obj)?.is_some() {
+        return Err(Error::exit_with(
+            1,
+            format!("{YELLOW}stone key revoke:{RESET} key '{name}' is already revoked"),
+        ));
+    }
+
+    let snap_note = match create_unique_snapshot(&format!("pre-stone-key-revoke-{name}")) {
+        Ok(s) => format!(" (snapshot: '{s}')"),
+        Err(_) => String::new(),
+    };
+
+    if !existing.sealed {
+        store::delete(&pub_obj).map_err(|e| {
+            Error::exit_with(
+                1,
+                format!("{BOLD_RED}stone key revoke:{RESET} failed to delete '{pub_obj}' ({e})"),
+            )
+        })?;
+        println!(
+            "{BOLD_GREEN}stone key revoke:{RESET} removed trusted key '{BOLD_WHITE}{name}{RESET}'{snap_note}"
+        );
+        return Ok(());
+    }
+
+    // Sealed public keys cannot be deleted directly in cairn-store; record a revocation
+    // tombstone so `load_trusted_keys()` excludes both the label and its 32-byte pubkey.
+    let raw_pub = store::get(&pub_obj).unwrap_or_default();
+    store::put(&rev_obj, &raw_pub)?;
+    set_tags(
+        &rev_obj,
+        &[("kind", "stone-revoked"), ("key", name)],
+        false,
+    )?;
+    println!(
+        "{BOLD_GREEN}stone key revoke:{RESET} revoked sealed key '{BOLD_WHITE}{name}{RESET}' via '{rev_obj}'{snap_note}"
+    );
+    Ok(())
+}
+
+struct ParsedUrl<'a> {
+    https: bool,
+    host: &'a str,
+    port: u16,
+    path: &'a str,
+}
+
+#[forbid(unsafe_code)]
+fn parse_fetch_url(raw: &str) -> core::result::Result<ParsedUrl<'_>, &'static str> {
+    let (https, rest, default_port) = if let Some(r) = raw.strip_prefix("https://") {
+        (true, r, 443u16)
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        (false, r, 80u16)
+    } else {
+        return Err("URL must start with http:// or https://");
+    };
+
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return Err("URL missing host");
+    }
+
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p_str)) if !p_str.is_empty() => {
+            let p = p_str.parse::<u16>().map_err(|_| "invalid port in URL")?;
+            if p == 0 {
+                return Err("port must be non-zero");
+            }
+            (h, p)
+        }
+        _ => (authority, default_port),
+    };
+    if host.is_empty() {
+        return Err("URL missing host");
+    }
+
+    Ok(ParsedUrl {
+        https,
+        host,
+        port,
+        path,
+    })
+}
+
+#[forbid(unsafe_code)]
+fn default_fetch_name(url_path: &str) -> String {
+    let clean = url_path.split('?').next().unwrap_or(url_path);
+    let last = clean
+        .rsplit('/')
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("fetched.stone");
+    let mut sanitized = String::with_capacity(last.len());
+    for b in last.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            sanitized.push(b as char);
+        } else {
+            sanitized.push('_');
+        }
+    }
+    if sanitized.is_empty() {
+        String::from("fetched.stone")
+    } else {
+        sanitized
+    }
+}
+
+#[forbid(unsafe_code)]
+fn read_all_http(mut read_fn: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(4096);
+    let mut buf = [0u8; 4096];
+    let mut idle_retries = 0u32;
+    loop {
+        match read_fn(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                idle_retries = 0;
+                if out.len().saturating_add(n) > MAX_FETCH_BYTES {
+                    return Err(Error::msg("remote response exceeds 4 MiB limit"));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(Error::Errno(e)) if e == errno::ERR_AGAIN || e == errno::ERR_TIMEOUT => {
+                idle_retries += 1;
+                if idle_retries > 5_000 {
+                    return Err(Error::Errno(errno::ERR_TIMEOUT));
+                }
+                time::sleep_ms(2);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+#[forbid(unsafe_code)]
+fn split_http_response(raw: &[u8]) -> core::result::Result<(u16, String, Option<usize>, &[u8]), &'static str> {
+    let (hdr_end, sep_len) = if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        (pos, 4)
+    } else if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+        (pos, 2)
+    } else {
+        return Err("malformed HTTP response (missing header terminator)");
+    };
+
+    let hdr_text =
+        core::str::from_utf8(&raw[..hdr_end]).map_err(|_| "non-UTF-8 HTTP response headers")?;
+    let mut lines = hdr_text.lines();
+    let status_line = lines.next().ok_or("empty HTTP response")?;
+    let mut parts = status_line.split_whitespace();
+    let _proto = parts.next().ok_or("malformed HTTP status line")?;
+    let code_str = parts.next().ok_or("missing HTTP status code")?;
+    let status_code = code_str
+        .parse::<u16>()
+        .map_err(|_| "invalid HTTP status code")?;
+
+    let mut content_length = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+            && let Ok(len) = v.trim().parse::<usize>()
+        {
+            content_length = Some(len);
+        }
+    }
+
+    Ok((
+        status_code,
+        String::from(status_line.trim()),
+        content_length,
+        &raw[hdr_end + sep_len..],
+    ))
+}
+
+#[forbid(unsafe_code)]
+fn cmd_fetch(args: &[String]) -> Result<()> {
+    let mut insecure = false;
+    let mut positional: Vec<&str> = Vec::new();
+
+    for arg in args {
+        match arg.as_str() {
+            "--insecure" | "-k" => insecure = true,
+            other if other.starts_with("--") => {
+                return Err(Error::exit_with(
+                    1,
+                    format!("{BOLD_RED}stone fetch:{RESET} unknown option '{other}'"),
+                ));
+            }
+            other => positional.push(other),
+        }
+    }
+
+    if positional.is_empty() || positional.len() > 2 {
+        return Err(Error::exit_with(
+            1,
+            "usage: stone fetch [--insecure] <http://...|https://...> [name]",
+        ));
+    }
+
+    let raw_url = positional[0];
+    let url = parse_fetch_url(raw_url).map_err(|msg| {
+        Error::exit_with(
+            1,
+            format!("{BOLD_RED}stone fetch:{RESET} invalid URL '{raw_url}': {msg}"),
+        )
+    })?;
+
+    let out_name = match positional.get(1) {
+        Some(name) => {
+            validate_ident("bundle name", name)?;
+            String::from(*name)
+        }
+        None => {
+            let derived = default_fetch_name(url.path);
+            validate_ident("bundle name", &derived)?;
+            derived
+        }
+    };
+
+    let default_port = if url.https { 443 } else { 80 };
+    let host_header = if url.port == default_port {
+        String::from(url.host)
+    } else {
+        format!("{}:{}", url.host, url.port)
+    };
+    let req = format!(
+        "GET {} HTTP/1.0\r\nHost: {host_header}\r\nUser-Agent: cairn-stone/0.1\r\nConnection: close\r\n\r\n",
+        url.path
+    );
+
+    let raw_resp = if url.https {
+        let mut tls = if insecure {
+            net::TlsStream::connect_insecure(url.host, url.port)
+        } else {
+            net::TlsStream::connect(url.host, url.port)
+        }
+        .map_err(|e| {
+            Error::exit_with(
+                1,
+                format!(
+                    "{BOLD_RED}stone fetch:{RESET} TLS connect to {}:{} failed ({e})",
+                    url.host, url.port
+                ),
+            )
+        })?;
+        tls.write_all(req.as_bytes()).map_err(|e| {
+            Error::exit_with(
+                1,
+                format!("{BOLD_RED}stone fetch:{RESET} HTTPS request send failed ({e})"),
+            )
+        })?;
+        let resp = read_all_http(|buf| tls.read(buf)).map_err(|e| {
+            Error::exit_with(
+                1,
+                format!("{BOLD_RED}stone fetch:{RESET} HTTPS read failed ({e})"),
+            )
+        })?;
+        let _ = tls.close();
+        resp
+    } else {
+        let ip = net::resolve(url.host).map_err(|e| {
+            Error::exit_with(
+                1,
+                format!(
+                    "{BOLD_RED}stone fetch:{RESET} DNS resolve '{}' failed ({e})",
+                    url.host
+                ),
+            )
+        })?;
+        let mut stream = net::TcpStream::connect(ip, url.port).map_err(|e| {
+            Error::exit_with(
+                1,
+                format!(
+                    "{BOLD_RED}stone fetch:{RESET} TCP connect to {ip}:{} failed ({e})",
+                    url.port
+                ),
+            )
+        })?;
+        stream.write_all(req.as_bytes()).map_err(|e| {
+            Error::exit_with(
+                1,
+                format!("{BOLD_RED}stone fetch:{RESET} HTTP request send failed ({e})"),
+            )
+        })?;
+        let resp = read_all_http(|buf| stream.read(buf)).map_err(|e| {
+            Error::exit_with(
+                1,
+                format!("{BOLD_RED}stone fetch:{RESET} HTTP read failed ({e})"),
+            )
+        })?;
+        let _ = stream.close();
+        resp
+    };
+
+    let (status_code, status_line, content_len, body) =
+        split_http_response(&raw_resp).map_err(|msg| {
+            Error::exit_with(1, format!("{BOLD_RED}stone fetch:{RESET} {msg}"))
+        })?;
+
+    if status_code != 200 {
+        return Err(Error::exit_with(
+            1,
+            format!("{BOLD_RED}stone fetch:{RESET} remote returned '{status_line}'"),
+        ));
+    }
+
+    if let Some(expected) = content_len
+        && body.len() < expected
+    {
+        return Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}stone fetch:{RESET} truncated response (got {} of {expected} bytes)",
+                body.len()
+            ),
+        ));
+    }
+
+    let existed = find_store_obj(&out_name)?.is_some();
+    store::put(&out_name, body).map_err(|e| {
+        Error::exit_with(
+            1,
+            format!("{BOLD_RED}stone fetch:{RESET} failed to save '{out_name}' ({e})"),
+        )
+    })?;
+
+    if let Ok(parsed) = StoneBundle::parse(body) {
+        let digest_hex = hex_encode(&parsed.sha256_digest);
+        let pubkey_hex = hex_encode(&parsed.publisher_pubkey);
+        set_tags(
+            &out_name,
+            &[
+                ("kind", "stone-bundle"),
+                ("pkg", &parsed.manifest.name),
+                ("version", &parsed.manifest.version),
+                ("layer", parsed.layer_str()),
+                ("sha256", &digest_hex),
+                ("signed_by", &pubkey_hex),
+            ],
+            existed,
+        )?;
+        println!(
+            "{BOLD_GREEN}stone fetch:{RESET} saved '{BOLD_WHITE}{out_name}{RESET}' ({}, {} bytes)",
+            format_human_size(body.len() as u64),
+            body.len()
+        );
+        println!(
+            "  bundle:    {} v{} ({})",
+            parsed.manifest.name,
+            parsed.manifest.version,
+            parsed.layer_str()
+        );
+        println!("  next:      run 'stone add {out_name}' to verify and install");
+    } else {
+        set_tags(&out_name, &[("kind", "stone-bundle")], existed)?;
+        println!(
+            "{BOLD_GREEN}stone fetch:{RESET} saved '{BOLD_WHITE}{out_name}{RESET}' ({}, {} bytes)",
+            format_human_size(body.len() as u64),
+            body.len()
+        );
+        println!("  {YELLOW}note:{RESET} payload did not parse as an STN1 bundle");
+        println!("  next:      run 'stone add {out_name}' to verify and install");
+    }
+
+    Ok(())
+}
+
+#[forbid(unsafe_code)]
 fn cmd_keys(args: &[String]) -> Result<()> {
     if !args.is_empty() {
         return Err(Error::exit_with(1, "usage: stone keys"));
@@ -395,6 +921,7 @@ fn cmd_pack(args: &[String]) -> Result<()> {
     let mut caps = "stdio,store";
     let mut description = "Cairn OS stone package";
     let mut entry_override: Option<&str> = None;
+    let mut depends: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -428,6 +955,20 @@ fn cmd_pack(args: &[String]) -> Result<()> {
                         .ok_or_else(|| Error::exit_with(1, "stone pack: --entry requires a value"))?,
                 );
             }
+            "--depends" | "--deps" => {
+                i += 1;
+                let dep_spec = args
+                    .get(i)
+                    .map(String::as_str)
+                    .ok_or_else(|| Error::exit_with(1, "stone pack: --depends requires a comma-separated list"))?;
+                for part in dep_spec.split(',') {
+                    let dep = part.trim();
+                    if !dep.is_empty() {
+                        validate_ident("dependency name", dep)?;
+                        depends.push(String::from(dep));
+                    }
+                }
+            }
             other if other.starts_with("--") => {
                 return Err(Error::exit_with(
                     1,
@@ -442,7 +983,7 @@ fn cmd_pack(args: &[String]) -> Result<()> {
     if positional.len() < 3 || positional.len() > 4 {
         return Err(Error::exit_with(
             1,
-            "usage: stone pack <name> <version> <src_store_or_ext4_path> [out_name] [--key <k>] [--caps <c>] [--desc <d>] [--entry <e>]",
+            "usage: stone pack <name> <version> <src_store_or_ext4_path> [out_name] [--key <k>] [--caps <c>] [--desc <d>] [--entry <e>] [--depends <a,b>]",
         ));
     }
 
@@ -519,6 +1060,7 @@ fn cmd_pack(args: &[String]) -> Result<()> {
         caps: String::from(caps),
         description: String::from(description),
         entry,
+        depends,
     };
 
     let bundle_bytes = StoneBundle::pack(&manifest, layer_u8, 0, &payload, &seed)
@@ -715,6 +1257,28 @@ fn cmd_add(args: &[String]) -> Result<()> {
 
     let signer_label = find_trusted_key_name(&trusted, &bundle.publisher_pubkey).unwrap_or("trusted");
     let pkg_name = &bundle.manifest.name;
+
+    // Check optional `depends=foo,bar` prerequisites before taking snapshots or mutating store.
+    if !bundle.manifest.depends.is_empty() {
+        let mut missing: Vec<&str> = Vec::new();
+        for dep in &bundle.manifest.depends {
+            let dep_pkg = dep.strip_prefix(BIN_PREFIX).unwrap_or(dep.as_str());
+            let dep_bin = format!("{BIN_PREFIX}{dep_pkg}");
+            if find_store_obj(&dep_bin)?.is_none() {
+                missing.push(dep.as_str());
+            }
+        }
+        if !missing.is_empty() {
+            return Err(Error::exit_with(
+                1,
+                format!(
+                    "{BOLD_RED}stone add:{RESET} missing required dependencies for '{pkg_name}': {} (install them first)",
+                    missing.join(", ")
+                ),
+            ));
+        }
+    }
+
     let blob_obj = blob_obj_name(pkg_name, &bundle.manifest.version);
     let bin_obj = format!("{BIN_PREFIX}{pkg_name}");
     let meta_obj = format!("{META_PREFIX}{pkg_name}");
@@ -771,6 +1335,12 @@ fn cmd_add(args: &[String]) -> Result<()> {
         format_human_size(bundle.payload.len() as u64)
     );
     println!("  sha256:    {digest_hex}");
+    if !bundle.manifest.depends.is_empty() {
+        println!(
+            "  depends:   {} {BOLD_GREEN}(satisfied){RESET}",
+            bundle.manifest.depends.join(", ")
+        );
+    }
     println!("  verified:  Ed25519 OK (trusted key '{signer_label}')");
     Ok(())
 }
@@ -976,6 +1546,9 @@ fn print_bundle_info(
     println!("{BOLD_WHITE}ABI Layer:{RESET}   {} {DIM_GRAY}(ELF probe: {detected}){RESET}", bundle.layer_str());
     println!("{BOLD_WHITE}Entry:{RESET}       {}", if bundle.manifest.entry.is_empty() { "-" } else { &bundle.manifest.entry });
     println!("{BOLD_WHITE}Caps:{RESET}        {}", if bundle.manifest.caps.is_empty() { "-" } else { &bundle.manifest.caps });
+    if !bundle.manifest.depends.is_empty() {
+        println!("{BOLD_WHITE}Depends:{RESET}     {}", bundle.manifest.depends.join(", "));
+    }
     println!("{BOLD_WHITE}Description:{RESET} {}", if bundle.manifest.description.is_empty() { "-" } else { &bundle.manifest.description });
     println!("{BOLD_WHITE}Sealed:{RESET}      {sealed_str}");
     println!(

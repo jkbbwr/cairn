@@ -587,6 +587,62 @@ impl InitShellHost {
                 };
                 (cqe, false)
             }
+            sh_op::NET_SNTP_SYNC => {
+                let ip = (sqe.args[0] as u32).to_be_bytes();
+                let cqe = match self.net_sntp_sync(ip) {
+                    Ok(unix_secs) => Cqe {
+                        user_data: sqe.user_data,
+                        result: errno::OK,
+                        flags: 0,
+                        aux32: 0,
+                        aux64: unix_secs,
+                    },
+                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::READ_SERVICE_LOGS => {
+                let mut r = WireReader::new(&req_bytes);
+                let max_lines = (sqe.args[0] as usize).clamp(1, 256);
+                let max_resp = (sqe.args[1] as usize).clamp(4, slot_size);
+                let cqe = match r.read_str16() {
+                    Some(service) => match self.read_service_logs(service, max_lines) {
+                        Ok(lines) => {
+                            let mut out = vec![0u8; max_resp];
+                            let mut w = WireWriter::new(&mut out);
+                            let _ = w.write_u16(0);
+                            let mut count = 0u16;
+                            for line in lines {
+                                if !w.write_str16(&line) {
+                                    break;
+                                }
+                                count = count.saturating_add(1);
+                            }
+                            let _ = w.patch_u16(0, count);
+                            let len = w.finish();
+                            reply_slab(&out[..len])
+                        }
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    },
+                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::BOOT_TREE_SOURCE => {
+                let max_resp = (sqe.len as usize).min(slot_size);
+                let cqe = match self.boot_tree_source() {
+                    Some(src) => {
+                        let bytes = src.as_bytes();
+                        let mut len = bytes.len().min(max_resp);
+                        while len > 0 && !src.is_char_boundary(len) {
+                            len -= 1;
+                        }
+                        reply_slab_extra(&bytes[..len], 1)
+                    }
+                    None => reply_slab_extra(&[], 0),
+                };
+                (cqe, false)
+            }
             _ => (Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0), false),
         }
     }

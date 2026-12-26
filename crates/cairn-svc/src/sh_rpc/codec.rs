@@ -190,6 +190,24 @@ pub mod sh_op {
     /// (see [`encode_exec_response`](super::encode_exec_response)) and replies
     /// `Cqe::slab(ud, byte_len, 0, slab_slot, slab_gen, SH_RESP_SLOT_IDX, 0)`.
     pub const EXEC_USER_PROGRAM: u16 = 28;
+
+    /// Synchronize wall-clock time via SNTP (UDP/123) against `args[0]` (BE `u32` IPv4).
+    ///
+    /// Completion: `Cqe { user_data: ud, result: OK, flags: 0, aux32: 0, aux64: unix_secs }`.
+    pub const NET_SNTP_SYNC: u16 = 29;
+
+    /// Read up to `args[0]` recent log lines for `service: str16` (slot 0) into slab slot 1
+    /// (`args[1] = max_resp`): `count: u16`, followed by `count` entries of `line: str16`.
+    ///
+    /// Completion: `Cqe::slab(ud, byte_len, 0, slab_slot, slab_gen, SH_RESP_SLOT_IDX, 0)`.
+    pub const READ_SERVICE_LOGS: u16 = 30;
+
+    /// Fetch the active `boot.tree` supervisor manifest UTF-8 source into slab slot 1
+    /// (`sqe.len = max_resp`).
+    ///
+    /// Completion: `Cqe::slab(ud, byte_len, 0, slab_slot, slab_gen, SH_RESP_SLOT_IDX, present)`
+    /// where `present == 1` (`cqe.slab_extra() != 0`) when present and `0` when absent.
+    pub const BOOT_TREE_SOURCE: u16 = 31;
 }
 
 /// Fixed 32-byte non-privileged system summary returned by [`sh_op::SYS_INFO`].

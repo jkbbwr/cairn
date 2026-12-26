@@ -10,11 +10,19 @@ use crate::rt::{try_with_runtime, with_runtime};
 /// Number of command-line arguments passed by the supervisor.
 #[inline]
 pub fn argc() -> usize {
+    #[cfg(not(target_os = "none"))]
+    if let Some(n) = crate::mock::with_active_mock(|m| m.args.len()) {
+        return n;
+    }
     with_runtime(|rt| rt.proc.as_ref().map(|p| p.argc()).unwrap_or(0)).unwrap_or(0)
 }
 
 /// Returns the `idx`-th command-line argument as an owned [`String`].
 pub fn arg(idx: usize) -> Option<String> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(v) = crate::mock::with_active_mock(|m| m.args.get(idx).cloned()) {
+        return v;
+    }
     with_runtime(|rt| {
         rt.proc
             .as_ref()
@@ -26,11 +34,27 @@ pub fn arg(idx: usize) -> Option<String> {
 
 /// Zero-allocation access to the `idx`-th command-line argument string slice.
 pub fn with_arg<R>(idx: usize, f: impl FnOnce(&str) -> R) -> Option<R> {
+    #[cfg(not(target_os = "none"))]
+    {
+        let mut f = Some(f);
+        if let Some(res) = crate::mock::with_active_mock(|m| {
+            m.args.get(idx).map(|s| (f.take().unwrap())(s.as_str()))
+        }) {
+            return res;
+        }
+        let f = f.unwrap();
+        return with_runtime(|rt| rt.proc.as_ref().and_then(|p| p.arg(idx)).map(f)).flatten();
+    }
+    #[cfg(target_os = "none")]
     with_runtime(|rt| rt.proc.as_ref().and_then(|p| p.arg(idx)).map(f)).flatten()
 }
 
 /// Collect all command-line arguments into a `Vec<String>`.
 pub fn args() -> Vec<String> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(v) = crate::mock::with_active_mock(|m| m.args.clone()) {
+        return v;
+    }
     with_runtime(|rt| {
         let Some(p) = rt.proc.as_ref() else {
             return Vec::new();
@@ -50,6 +74,10 @@ pub fn args() -> Vec<String> {
 /// Raw launch flags bitmask from the supervisor's `LaunchHeader`.
 #[inline]
 pub fn launch_flags() -> u32 {
+    #[cfg(not(target_os = "none"))]
+    if let Some(flags) = crate::mock::with_active_mock(|m| m.launch_flags) {
+        return flags;
+    }
     with_runtime(|rt| rt.proc.as_ref().map(|p| p.launch_flags()).unwrap_or(0)).unwrap_or(0)
 }
 
@@ -327,6 +355,10 @@ impl FromEnv for CapId {
 /// let broker = env::var::<CapId>("BROKER");
 /// ```
 pub fn var<T: FromEnv>(key: &str) -> Option<T> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(val) = crate::mock::with_active_mock(|m| m.get_env(key)) {
+        return val.and_then(|v| T::from_env(&v));
+    }
     with_runtime(|rt| {
         rt.ensure_env_loaded();
         rt.env_entries
@@ -347,6 +379,10 @@ pub fn var_or<T: FromEnv>(key: &str, default: T) -> T {
 
 /// Return all `(key, value)` pairs currently set in this domain's environment.
 pub fn vars() -> Vec<(String, EnvValue)> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(v) = crate::mock::with_active_mock(|m| m.all_env()) {
+        return v;
+    }
     with_runtime(|rt| {
         rt.ensure_env_loaded();
         rt.env_entries.clone()
@@ -357,6 +393,24 @@ pub fn vars() -> Vec<(String, EnvValue)> {
 /// Set or update an environment variable inside this domain (never inherited by children by default).
 pub fn set_var(key: &str, value: impl Into<EnvValue>) {
     let val = value.into();
+    #[cfg(not(target_os = "none"))]
+    {
+        let mut val_opt = Some(val);
+        if crate::mock::with_active_mock(|m| m.set_env(key, val_opt.take().unwrap())).is_some() {
+            return;
+        }
+        let val = val_opt.unwrap();
+        let _ = with_runtime(|rt| {
+            rt.ensure_env_loaded();
+            if let Some((_, existing)) = rt.env_entries.iter_mut().find(|(k, _)| k == key) {
+                *existing = val;
+            } else {
+                rt.env_entries.push((String::from(key), val));
+            }
+        });
+        return;
+    }
+    #[cfg(target_os = "none")]
     let _ = with_runtime(|rt| {
         rt.ensure_env_loaded();
         if let Some((_, existing)) = rt.env_entries.iter_mut().find(|(k, _)| k == key) {
@@ -369,6 +423,10 @@ pub fn set_var(key: &str, value: impl Into<EnvValue>) {
 
 /// Unset an environment variable inside this domain. Returns `true` if it existed.
 pub fn remove_var(key: &str) -> bool {
+    #[cfg(not(target_os = "none"))]
+    if let Some(removed) = crate::mock::with_active_mock(|m| m.remove_env(key)) {
+        return removed;
+    }
     with_runtime(|rt| {
         rt.ensure_env_loaded();
         let before = rt.env_entries.len();

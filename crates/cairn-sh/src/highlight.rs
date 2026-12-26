@@ -12,6 +12,7 @@ pub const RESET: &str = "\x1b[0m";
 pub const BOLD_GREEN: &str = "\x1b[1;32m";
 pub const BOLD_RED: &str = "\x1b[1;31m";
 pub const YELLOW: &str = "\x1b[33m";
+pub const BOLD_YELLOW: &str = "\x1b[1;33m";
 pub const BOLD_CYAN: &str = "\x1b[1;36m";
 pub const CYAN: &str = "\x1b[36m";
 pub const GREEN: &str = "\x1b[32m";
@@ -169,9 +170,25 @@ pub fn is_number_or_size(tok: &str) -> bool {
     )
 }
 
+/// Returns `true` if `tok` is a `/ext4` or `/boot` filesystem path.
+pub fn is_fs_path(tok: &str) -> bool {
+    tok == "/ext4"
+        || tok.starts_with("/ext4/")
+        || tok == "/boot"
+        || tok.starts_with("/boot/")
+}
+
+/// Returns `true` if `tok` is a shell variable reference (`$VAR`, `${VAR}`, `$?`).
+pub fn is_var_ref(tok: &str) -> bool {
+    let Some(rest) = tok.strip_prefix('$') else {
+        return false;
+    };
+    !rest.is_empty()
+}
+
 /// Append a syntax-highlighted version of `buf` into `out`, preserving exact whitespace.
 pub fn render_highlighted(buf: &str, known_aliases: &[&str], out: &mut String) {
-    render_highlighted_with_programs(buf, known_aliases, &[], out);
+    render_highlighted_with_options(buf, known_aliases, &[], false, out);
 }
 
 /// Append a syntax-highlighted version of `buf` into `out`, recognizing built-in commands,
@@ -183,6 +200,23 @@ pub fn render_highlighted_with_programs(
     known_programs: &[&str],
     out: &mut String,
 ) {
+    render_highlighted_with_options(buf, known_aliases, known_programs, false, out);
+}
+
+/// Append a syntax-highlighted version of `buf` into `out`, disabling all ANSI escape sequences
+/// when `no_color` is `true` (e.g. `NO_COLOR` environment variable set).
+pub fn render_highlighted_with_options(
+    buf: &str,
+    known_aliases: &[&str],
+    known_programs: &[&str],
+    no_color: bool,
+    out: &mut String,
+) {
+    if no_color {
+        out.push_str(buf);
+        return;
+    }
+
     let bytes = buf.as_bytes();
     let len = bytes.len();
     let mut pos = 0;
@@ -196,6 +230,15 @@ pub fn render_highlighted_with_programs(
                 pos += 1;
             }
             out.push_str(&buf[start..pos]);
+            continue;
+        }
+
+        // Control operators & redirections (multi-char checked first).
+        if let Some((op_len, resets_cmd)) = match_operator(bytes, pos, true) {
+            let tok = &buf[pos..pos + op_len];
+            write_colored(out, BOLD_YELLOW, tok);
+            pos += op_len;
+            is_first_token = resets_cmd;
             continue;
         }
 
@@ -226,9 +269,12 @@ pub fn render_highlighted_with_programs(
             continue;
         }
 
-        // Regular whitespace-delimited token.
+        // Regular token up to whitespace or an unquoted shell operator.
         let start = pos;
         while pos < len && !bytes[pos].is_ascii_whitespace() {
+            if pos > start && match_operator(bytes, pos, false).is_some() {
+                break;
+            }
             pos += 1;
         }
         let tok = &buf[start..pos];
@@ -237,9 +283,23 @@ pub fn render_highlighted_with_programs(
             is_first_token = false;
             if is_known_command(tok) || is_known_program(tok, known_programs) {
                 write_colored(out, BOLD_GREEN, tok);
+            } else if let Some((key, sep, val)) = split_kv_token(tok) {
+                // Leading inline `K=V` assignment keeps command position open for the next token.
+                out.push_str(CYAN);
+                out.push_str(key);
+                out.push_str(DIM_GRAY);
+                out.push(sep);
+                out.push_str(BOLD_WHITE);
+                out.push_str(val);
+                out.push_str(RESET);
+                is_first_token = true;
             } else {
                 write_colored(out, BOLD_RED, tok);
             }
+        } else if is_var_ref(tok) {
+            write_colored(out, CYAN, tok);
+        } else if is_fs_path(tok) {
+            write_colored(out, CYAN, tok);
         } else if tok.starts_with("--") && tok.len() >= 3 {
             write_colored(out, YELLOW, tok);
         } else if tok.starts_with('+') && tok.len() >= 2 {
@@ -263,6 +323,34 @@ pub fn render_highlighted_with_programs(
         } else {
             out.push_str(tok);
         }
+    }
+}
+
+/// Match a shell pipe, control operator, or redirection operator at `bytes[pos..]`.
+/// Returns `Some((byte_len, resets_command_position))`.
+fn match_operator(bytes: &[u8], pos: usize, at_tok_start: bool) -> Option<(usize, bool)> {
+    let rem = &bytes[pos..];
+    if at_tok_start {
+        if rem.starts_with(b"2>&1") {
+            return Some((4, false));
+        }
+        if rem.starts_with(b"2>>") {
+            return Some((3, false));
+        }
+        if rem.starts_with(b"2>") {
+            return Some((2, false));
+        }
+    }
+    if rem.starts_with(b"&&") || rem.starts_with(b"||") {
+        return Some((2, true));
+    }
+    if rem.starts_with(b">>") {
+        return Some((2, false));
+    }
+    match rem.first().copied()? {
+        b'|' | b';' | b'&' => Some((1, true)),
+        b'>' | b'<' => Some((1, false)),
+        _ => None,
     }
 }
 
@@ -410,5 +498,47 @@ mod tests {
             out,
             "\x1b[1;32mcustom-tool\x1b[0m \x1b[33m--flag\x1b[0m"
         );
+    }
+
+    #[test]
+    fn no_color_disables_all_ansi_escapes() {
+        let input = "ls /ext4/app | grep -i $FOO && echo ok > /ext4/out 2>&1";
+        let mut out = String::new();
+        render_highlighted_with_options(input, &["init"], &[], true, &mut out);
+        assert_eq!(out, input);
+        assert!(!out.contains('\x1b'));
+    }
+
+    #[test]
+    fn highlights_pipes_redirects_chain_ops_vars_and_paths() {
+        let mut out = String::new();
+        render_highlighted(
+            "cat /ext4/log.txt | grep $PAT > /ext4/out.txt 2> /boot/err.log && sort /ext4/out.txt || echo $? ; ls /boot &",
+            &[],
+            &mut out,
+        );
+        assert!(out.contains("\x1b[1;32mcat\x1b[0m"));
+        assert!(out.contains("\x1b[36m/ext4/log.txt\x1b[0m"));
+        assert!(out.contains("\x1b[1;33m|\x1b[0m"));
+        assert!(out.contains("\x1b[1;32mgrep\x1b[0m"));
+        assert!(out.contains("\x1b[36m$PAT\x1b[0m"));
+        assert!(out.contains("\x1b[1;33m>\x1b[0m"));
+        assert!(out.contains("\x1b[1;33m2>\x1b[0m"));
+        assert!(out.contains("\x1b[36m/boot/err.log\x1b[0m"));
+        assert!(out.contains("\x1b[1;33m&&\x1b[0m"));
+        assert!(out.contains("\x1b[1;32msort\x1b[0m"));
+        assert!(out.contains("\x1b[1;33m||\x1b[0m"));
+        assert!(out.contains("\x1b[1;32mecho\x1b[0m"));
+        assert!(out.contains("\x1b[36m$?\x1b[0m"));
+        assert!(out.contains("\x1b[1;33m;\x1b[0m"));
+        assert!(out.contains("\x1b[1;32mls\x1b[0m"));
+        assert!(out.contains("\x1b[36m/boot\x1b[0m"));
+        assert!(out.contains("\x1b[1;33m&\x1b[0m"));
+
+        out.clear();
+        render_highlighted("cat < /ext4/in.txt >> /ext4/out.txt 2>&1", &[], &mut out);
+        assert!(out.contains("\x1b[1;33m<\x1b[0m"));
+        assert!(out.contains("\x1b[1;33m>>\x1b[0m"));
+        assert!(out.contains("\x1b[1;33m2>&1\x1b[0m"));
     }
 }

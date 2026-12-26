@@ -126,6 +126,9 @@ pub(crate) struct ProcRunResult {
     pub(crate) timed_out: bool,
     pub(crate) used_proc_ipc: bool,
     pub(crate) domain_id: u32,
+    pub(crate) fault_pc: u64,
+    pub(crate) fault_far: u64,
+    pub(crate) load_bias: u64,
 }
 
 pub(crate) struct ProcStoreObj {
@@ -222,6 +225,13 @@ pub(crate) trait ProcIo {
         next_ud: &mut u64,
         out: &mut [u8],
     ) -> Result<usize, i64>;
+    /// Poll console input for an asynchronous `Ctrl+C` (`0x03`) interrupt without discarding
+    /// other buffered keystrokes. Returns `true` when `0x03` was observed and consumed.
+    fn poll_ctrl_c(&mut self, _sys: &mut SystemRing, _next_ud: &mut u64) -> bool {
+        false
+    }
+    /// Emit a visible `^C` interrupt notice directly to the active console (bypassing stdout capture).
+    fn write_interrupt_notice(&mut self, _sys: &mut SystemRing, _next_ud: &mut u64) {}
     fn store_get(
         &mut self,
         sys: &mut SystemRing,

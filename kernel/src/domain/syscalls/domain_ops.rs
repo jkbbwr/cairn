@@ -206,6 +206,7 @@ impl KernelRuntime {
             // on the 16-byte-aligned initial stack without a C-call `-8` return slot.
             ctx.rsp = sp;
         }
+        self.domains[tidx].entry_va = entry_va;
         self.domains[tidx].vcores[0].ctx = ctx;
         self.domains[tidx].vcores[0].state = VCoreState::Runnable;
         self.sync_domain_meta(tidx);
@@ -267,12 +268,19 @@ impl KernelRuntime {
             .filter(|&s| s != DOMAIN_META_STATE_NONE)
             .map(|s| s as i64)
             .unwrap_or_else(|| dom.inspect_state());
+        let aux64 = match sqe.args[0] {
+            1 => dom.last_fault_pc,
+            2 => dom.last_fault_far,
+            3 => dom.last_fault_esr,
+            4 => dom.entry_va,
+            _ => dom.last_nop_user_data,
+        };
         Cqe {
             user_data: sqe.user_data,
             result: state,
             flags: 0,
             aux32: dom.id,
-            aux64: dom.last_nop_user_data,
+            aux64,
         }
     }
 

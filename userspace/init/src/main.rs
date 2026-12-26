@@ -93,6 +93,13 @@ pub(crate) const STORE_SVC_RING_VA: u64 = 0x0000_0000_0E70_0000;
 pub(crate) const FB_SVC_IPC_GROUP: u32 = 18;
 pub(crate) const FB_SVC_RING_VA: u64 = 0x0000_0000_0E90_0000;
 
+// Asynchronous background `&` program pool (`cairn.proc.v1` SPSC rings, 4 concurrent slots).
+pub(crate) const MAX_BG_JOBS: usize = 4;
+pub(crate) const BG_IPC_GROUP_BASE: u32 = 20;
+pub(crate) const BG_RING_VA_BASE: u64 = 0x0000_0000_0EA0_0000;
+pub(crate) const BG_RING_VA_STRIDE: u64 = 0x0000_0000_0010_0000;
+pub(crate) const BG_ENDPOINT_CAP_BASE: u32 = 140;
+
 /// High-bit flag passed in `BlkServiceClient::attach` ordinal to attach a PCIe NVMe 1.4
 /// controller instead of VirtIO-PCI block.
 pub(crate) const BLK_ATTACH_NVME_FLAG: usize = 1 << 31;
@@ -342,6 +349,95 @@ fn run_bench_mode(
         archive,
     };
 
+    // Single-program fast-launch hook (`just run-app <pkg>`): if `initrd.tar` contains
+    // `run.cmd`, execute that exact program + argv and immediately shut down with its exit code.
+    if let Some(cmd_bytes) = archive.find("run.cmd") {
+        let mut shutdown_code: u32 = 1;
+        if let Ok(cmd_text) = core::str::from_utf8(cmd_bytes) {
+            let line = cmd_text
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with('#'))
+                .unwrap_or("");
+            let tokens: alloc::vec::Vec<&str> = line.split_whitespace().collect();
+            if let Some(&prog) = tokens.first() {
+                let stem = prog.strip_suffix(".elf").unwrap_or(prog);
+                let with_ext = alloc::format!("{stem}.elf");
+                let elf_opt = archive
+                    .find(prog)
+                    .or_else(|| archive.find(stem))
+                    .or_else(|| archive.find(&with_ext));
+                match elf_opt {
+                    Some(elf) => {
+                        let tier = match stem {
+                            "dmesg" | "lspci" | "top" => cairn_test::TrustTier::System,
+                            _ => cairn_test::TrustTier::User,
+                        };
+                        let argv: &[&str] = if cairn_std::elf::cairn_abi_layer(elf)
+                            == cairn_std::elf::CairnAbiLayer::CompatL1
+                        {
+                            &tokens[..]
+                        } else {
+                            &tokens[1..]
+                        };
+                        match proc_host::run_proc_program(
+                            &mut sys,
+                            &mut next_ud,
+                            elf,
+                            argv,
+                            &[],
+                            bench_quota,
+                            tier,
+                            false,
+                            &mut io,
+                        ) {
+                            Ok(res) => {
+                                if res.faulted {
+                                    let summary = proc_host::format_crash_summary(prog, elf, &res);
+                                    let mut console =
+                                        cairn_test::Console::new(&mut sys, slab, &mut next_ud);
+                                    let _ = writeln!(console, "{summary}");
+                                    console.flush();
+                                    shutdown_code = 1;
+                                } else if res.timed_out {
+                                    let mut console =
+                                        cairn_test::Console::new(&mut sys, slab, &mut next_ud);
+                                    let _ = writeln!(console, "[run] {prog} timed out");
+                                    console.flush();
+                                    shutdown_code = 1;
+                                } else if res.exit_code == 0 {
+                                    shutdown_code = 0;
+                                } else if res.exit_code > 0 {
+                                    shutdown_code = (res.exit_code as u64).min(255) as u32;
+                                } else {
+                                    shutdown_code = 1;
+                                }
+                            }
+                            Err(e) => {
+                                let mut console =
+                                    cairn_test::Console::new(&mut sys, slab, &mut next_ud);
+                                let _ = writeln!(console, "[run] {prog} spawn error: {e}");
+                                console.flush();
+                            }
+                        }
+                    }
+                    None => {
+                        let mut console = cairn_test::Console::new(&mut sys, slab, &mut next_ud);
+                        let _ = writeln!(console, "[run] missing initrd entry: {prog}");
+                        console.flush();
+                    }
+                }
+            }
+        }
+        let _ = submit_checked(
+            &mut sys,
+            cairn_test::sqe_system_shutdown(shutdown_code, bump_ud(&mut next_ud)),
+        );
+        loop {
+            let _ = ring_enter(enter_flags::WAIT, 1, 0);
+        }
+    }
+
     for (name, argv) in [
         ("bench", &["bench"][..]),
         ("bench-l1", &["bench-l1", "L1"][..]),
@@ -360,7 +456,13 @@ fn run_bench_mode(
                     false,
                     &mut io,
                 ) {
-                    Ok(res) if res.exit_code != 0 || res.faulted || res.timed_out => {
+                    Ok(res) if res.faulted => {
+                        let summary = proc_host::format_crash_summary(name, elf, &res);
+                        let mut console = cairn_test::Console::new(&mut sys, slab, &mut next_ud);
+                        let _ = writeln!(console, "{summary}");
+                        console.flush();
+                    }
+                    Ok(res) if res.exit_code != 0 || res.timed_out => {
                         let mut console = cairn_test::Console::new(&mut sys, slab, &mut next_ud);
                         let _ = writeln!(
                             console,

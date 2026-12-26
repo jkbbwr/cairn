@@ -533,6 +533,38 @@ impl ShellHost for RpcShellHost {
         }
     }
 
+    // --- User-Shell Parity RPCs (`date --sync`, `logs`, `sv`) ---
+
+    fn net_sntp_sync(&mut self, server_ip: [u8; 4]) -> Result<u64, i64> {
+        self.rpc.net_sntp_sync(&mut self.sys, server_ip)
+    }
+
+    fn read_service_logs(&mut self, service: &str, max_lines: usize) -> Result<Vec<String>, i64> {
+        let n = self.rpc.read_service_logs_raw(
+            &mut self.sys,
+            service,
+            max_lines,
+            &mut self.scratch,
+        )?;
+        let mut r = WireReader::new(&self.scratch[..n]);
+        let count = r.read_u16().unwrap_or(0) as usize;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let Some(line) = r.read_str16() else {
+                break;
+            };
+            out.push(String::from(line));
+        }
+        Ok(out)
+    }
+
+    fn boot_tree_source(&mut self) -> Option<String> {
+        match self.rpc.boot_tree_source(&mut self.sys, &mut self.scratch) {
+            Ok(Some(n)) => Some(String::from_utf8_lossy(&self.scratch[..n]).into_owned()),
+            _ => None,
+        }
+    }
+
     // --- Privileged Actions (Denied) ---
 
     fn run_self_tests(&mut self) -> (u32, u32, u32) {
@@ -565,7 +597,9 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     };
 
     let mut host = RpcShellHost::new(sys, rpc);
-    cairn_sh::run_shell(&mut host)
+    let mut state = cairn_sh::ShellState::default();
+    state.load_rc(&mut host);
+    cairn_sh::run_shell_with_state(&mut host, state)
 }
 
 #[panic_handler]

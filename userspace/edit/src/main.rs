@@ -8,16 +8,22 @@
 //! (for `/ext4/...` paths).
 //!
 //! Supports both scripted batch mode (`--set <text>`, `--append <text>`) and a full-screen
-//! 24-row ANSI/VT100 interactive TUI editor (`^S` Save, `^Q`/`^C` Quit) with full UTF-8
-//! editing and unbounded chunked streaming saves (>4 KiB).
+//! ANSI/VT100 interactive TUI editor (`^S` Save, `^Q`/`^C` Quit, `^Z`/`^Y` Undo/Redo,
+//! `^F` incremental search, `^G` goto line, `^K`/`^U` cut/paste line, word navigation)
+//! with full UTF-8 editing, unbounded chunked streaming saves (>4 KiB), and automatic
+//! pre-save `cairn-store` CoW snapshots.
 
 use core::fmt::Write as _;
 
+use cairn::abi::errno;
 use cairn::prelude::*;
 use cairn::std::{env, fs, io, store, time};
 
 /// Idle input poll sleep slice (25 ms).
 const INPUT_POLL_SLICE_MS: u64 = 25;
+
+/// Bounded undo / redo history depth.
+const MAX_UNDO: usize = 64;
 
 /// Line-number gutter width (`"1234 "`).
 const GUTTER_WIDTH: usize = 5;
@@ -53,6 +59,11 @@ fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
         .unwrap_or(s.len())
 }
 
+#[inline]
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
 /// Loads `target` via `cairn::std::fs::read` (paths starting with `/`) or `cairn::std::store::get`.
 /// Returns `(bytes, existed)` — missing targets yield an empty buffer so `edit newfile` works.
 fn load_target(target: &str) -> (Vec<u8>, bool) {
@@ -67,15 +78,55 @@ fn load_target(target: &str) -> (Vec<u8>, bool) {
     }
 }
 
+/// Takes a lightweight pre-save CoW snapshot in `cairn-store` (`auto-edit-<name>`),
+/// ignoring any error if the store backend does not support snapshots or slots are full.
+fn take_pre_save_snapshot(target: &str) -> Option<String> {
+    let mut sanitized = String::with_capacity(18);
+    for b in target.bytes() {
+        if sanitized.len() >= 16 {
+            break;
+        }
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            sanitized.push(b as char);
+        } else {
+            sanitized.push('-');
+        }
+    }
+    let base = if sanitized.is_empty() {
+        String::from("pre-edit")
+    } else {
+        format!("auto-edit-{sanitized}")
+    };
+
+    match store::snap_create(&base) {
+        Ok(_) => Some(base),
+        Err(Error::Errno(errno::ERR_DUP_SLOT)) => {
+            for suffix in 2u32..=32 {
+                let candidate = format!("{base}-{suffix}");
+                match store::snap_create(&candidate) {
+                    Ok(_) => return Some(candidate),
+                    Err(Error::Errno(errno::ERR_DUP_SLOT)) => continue,
+                    Err(_) => return None,
+                }
+            }
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 /// Saves `data` to `target` using full chunked streaming (`fs::write` / `store::put`) so
 /// files larger than 4 KiB save completely without silent truncation.
-fn save_target(target: &str, data: &[u8]) -> Result<usize> {
+/// For `cairn-store` objects, takes an automatic pre-save CoW snapshot first (best-effort).
+fn save_target(target: &str, data: &[u8]) -> Result<(usize, Option<String>)> {
     if is_fs_target(target) {
         fs::write(target, data)?;
+        Ok((data.len(), None))
     } else {
+        let snap = take_pre_save_snapshot(target);
         store::put(target, data)?;
+        Ok((data.len(), snap))
     }
-    Ok(data.len())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +142,28 @@ enum EditorAction {
     None,
     Save,
     Quit,
+}
+
+#[derive(Clone)]
+struct EditorSnapshot {
+    lines: Vec<String>,
+    row: usize,
+    col: usize,
+    dirty: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PromptMode {
+    None,
+    Find {
+        query: String,
+        origin_row: usize,
+        origin_col: usize,
+        not_found: bool,
+    },
+    Goto {
+        input: String,
+    },
 }
 
 struct Editor {
@@ -111,6 +184,11 @@ struct Editor {
     utf8_buf: [u8; 4],
     utf8_len: u8,
     utf8_expected: u8,
+    undo_stack: Vec<EditorSnapshot>,
+    redo_stack: Vec<EditorSnapshot>,
+    clipboard: Option<String>,
+    prompt: PromptMode,
+    last_search: String,
 }
 
 impl Editor {
@@ -171,6 +249,11 @@ impl Editor {
             utf8_buf: [0; 4],
             utf8_len: 0,
             utf8_expected: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            clipboard: None,
+            prompt: PromptMode::None,
+            last_search: String::new(),
         }
     }
 
@@ -188,6 +271,60 @@ impl Editor {
     #[inline]
     fn current_line_chars(&self) -> usize {
         char_count(&self.lines[self.row])
+    }
+
+    fn snapshot(&self) -> EditorSnapshot {
+        EditorSnapshot {
+            lines: self.lines.clone(),
+            row: self.row,
+            col: self.col,
+            dirty: self.dirty,
+        }
+    }
+
+    fn push_undo(&mut self) {
+        if self.undo_stack.len() >= MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.snapshot());
+        self.redo_stack.clear();
+    }
+
+    fn restore_snapshot(&mut self, snap: EditorSnapshot) {
+        self.lines = if snap.lines.is_empty() {
+            vec![String::new()]
+        } else {
+            snap.lines
+        };
+        self.row = snap.row.min(self.lines.len() - 1);
+        self.col = snap.col.min(self.current_line_chars());
+        self.dirty = snap.dirty;
+    }
+
+    fn undo(&mut self) {
+        if let Some(prev) = self.undo_stack.pop() {
+            if self.redo_stack.len() >= MAX_UNDO {
+                self.redo_stack.remove(0);
+            }
+            self.redo_stack.push(self.snapshot());
+            self.restore_snapshot(prev);
+            self.status = format!("Undo ({} left)", self.undo_stack.len());
+        } else {
+            self.status = String::from("Nothing to undo");
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(next) = self.redo_stack.pop() {
+            if self.undo_stack.len() >= MAX_UNDO {
+                self.undo_stack.remove(0);
+            }
+            self.undo_stack.push(self.snapshot());
+            self.restore_snapshot(next);
+            self.status = format!("Redo ({} left)", self.redo_stack.len());
+        } else {
+            self.status = String::from("Nothing to redo");
+        }
     }
 
     fn serialize(&self) -> Vec<u8> {
@@ -244,6 +381,49 @@ impl Editor {
         }
     }
 
+    fn move_word_left(&mut self) {
+        if self.col == 0 {
+            if self.row == 0 {
+                return;
+            }
+            self.row -= 1;
+            self.col = self.current_line_chars();
+        }
+        let chars: Vec<char> = self.lines[self.row].chars().collect();
+        let mut c = self.col.min(chars.len());
+        while c > 0 && !is_word_char(chars[c - 1]) {
+            c -= 1;
+        }
+        while c > 0 && is_word_char(chars[c - 1]) {
+            c -= 1;
+        }
+        self.col = c;
+    }
+
+    fn move_word_right(&mut self) {
+        let chars: Vec<char> = self.lines[self.row].chars().collect();
+        if self.col >= chars.len() {
+            if self.row + 1 < self.lines.len() {
+                self.row += 1;
+                let next_chars: Vec<char> = self.lines[self.row].chars().collect();
+                let mut c = 0usize;
+                while c < next_chars.len() && !is_word_char(next_chars[c]) {
+                    c += 1;
+                }
+                self.col = c;
+            }
+            return;
+        }
+        let mut c = self.col;
+        while c < chars.len() && is_word_char(chars[c]) {
+            c += 1;
+        }
+        while c < chars.len() && !is_word_char(chars[c]) {
+            c += 1;
+        }
+        self.col = c;
+    }
+
     fn page_up(&mut self) {
         self.row = self.row.saturating_sub(self.text_rows());
         self.col = self.col.min(self.current_line_chars());
@@ -254,14 +434,27 @@ impl Editor {
         self.col = self.col.min(self.current_line_chars());
     }
 
-    fn insert_char(&mut self, ch: char) {
+    fn insert_char_no_undo(&mut self, ch: char) {
         let byte_idx = char_to_byte_idx(&self.lines[self.row], self.col);
         self.lines[self.row].insert(byte_idx, ch);
         self.col += 1;
         self.dirty = true;
     }
 
+    fn insert_char(&mut self, ch: char) {
+        self.push_undo();
+        self.insert_char_no_undo(ch);
+    }
+
+    fn insert_tab(&mut self) {
+        self.push_undo();
+        for _ in 0..self.tab_width {
+            self.insert_char_no_undo(' ');
+        }
+    }
+
     fn insert_newline(&mut self) {
+        self.push_undo();
         let byte_idx = char_to_byte_idx(&self.lines[self.row], self.col);
         let tail = self.lines[self.row].split_off(byte_idx);
         self.row += 1;
@@ -272,11 +465,13 @@ impl Editor {
 
     fn backspace(&mut self) {
         if self.col > 0 {
+            self.push_undo();
             self.col -= 1;
             let byte_idx = char_to_byte_idx(&self.lines[self.row], self.col);
             self.lines[self.row].remove(byte_idx);
             self.dirty = true;
         } else if self.row > 0 {
+            self.push_undo();
             let tail = self.lines.remove(self.row);
             self.row -= 1;
             self.col = self.current_line_chars();
@@ -287,20 +482,257 @@ impl Editor {
 
     fn delete_char(&mut self) {
         if self.col < self.current_line_chars() {
+            self.push_undo();
             let byte_idx = char_to_byte_idx(&self.lines[self.row], self.col);
             self.lines[self.row].remove(byte_idx);
             self.dirty = true;
         } else if self.row + 1 < self.lines.len() {
+            self.push_undo();
             let next = self.lines.remove(self.row + 1);
             self.lines[self.row].push_str(&next);
             self.dirty = true;
         }
     }
 
+    fn cut_line(&mut self) {
+        self.push_undo();
+        if self.lines.len() > 1 {
+            let cut = self.lines.remove(self.row);
+            if self.row >= self.lines.len() {
+                self.row = self.lines.len() - 1;
+            }
+            self.col = self.col.min(self.current_line_chars());
+            self.clipboard = Some(cut);
+        } else {
+            let cut = core::mem::take(&mut self.lines[0]);
+            self.col = 0;
+            self.clipboard = Some(cut);
+        }
+        self.dirty = true;
+        self.status = String::from("Cut line");
+    }
+
+    fn paste_line(&mut self) {
+        let Some(clip) = self.clipboard.clone() else {
+            self.status = String::from("Clipboard empty");
+            return;
+        };
+        self.push_undo();
+        if self.lines.len() == 1 && self.lines[0].is_empty() {
+            self.lines[0] = clip;
+        } else {
+            self.lines.insert(self.row, clip);
+        }
+        self.col = 0;
+        self.dirty = true;
+        self.status = String::from("Pasted line");
+    }
+
+    /// Search forward from `(start_row, start_col)` wrapping around the entire buffer.
+    fn find_next(&self, needle: &str, start_row: usize, start_col: usize) -> Option<(usize, usize)> {
+        if needle.is_empty() || self.lines.is_empty() {
+            return None;
+        }
+        let line_count = self.lines.len();
+        let row0 = start_row.min(line_count - 1);
+
+        // 1. Remainder of starting line from `start_col`.
+        let first_line = &self.lines[row0];
+        let start_byte = char_to_byte_idx(first_line, start_col);
+        if start_byte <= first_line.len()
+            && let Some(rel) = first_line[start_byte..].find(needle)
+        {
+            let match_col = start_col + first_line[start_byte..start_byte + rel].chars().count();
+            return Some((row0, match_col));
+        }
+
+        // 2. Subsequent lines wrapping around back to `row0`.
+        for step in 1..line_count {
+            let r = (row0 + step) % line_count;
+            let line = &self.lines[r];
+            if let Some(byte_pos) = line.find(needle) {
+                let match_col = line[..byte_pos].chars().count();
+                return Some((r, match_col));
+            }
+        }
+
+        // 3. Prefix of `row0` before `start_col` (wrap-around on the same line).
+        if let Some(byte_pos) = first_line[..start_byte].find(needle) {
+            let match_col = first_line[..byte_pos].chars().count();
+            return Some((row0, match_col));
+        }
+
+        None
+    }
+
     #[inline]
     fn reset_utf8(&mut self) {
         self.utf8_len = 0;
         self.utf8_expected = 0;
+    }
+
+    fn feed_utf8_char(&mut self, byte: u8) -> Option<char> {
+        if self.utf8_expected > 0 {
+            if (byte & 0xC0) == 0x80 && (self.utf8_len as usize) < self.utf8_buf.len() {
+                self.utf8_buf[self.utf8_len as usize] = byte;
+                self.utf8_len += 1;
+                if self.utf8_len == self.utf8_expected {
+                    let len = self.utf8_len as usize;
+                    let mut seq = [0u8; 4];
+                    seq[..len].copy_from_slice(&self.utf8_buf[..len]);
+                    self.reset_utf8();
+                    if let Ok(s) = core::str::from_utf8(&seq[..len]) {
+                        return s.chars().next().filter(|c| !c.is_control());
+                    }
+                }
+                return None;
+            }
+            self.reset_utf8();
+        }
+        match byte {
+            0x20..=0x7E => Some(byte as char),
+            0xC2..=0xDF => {
+                self.utf8_buf[0] = byte;
+                self.utf8_len = 1;
+                self.utf8_expected = 2;
+                None
+            }
+            0xE0..=0xEF => {
+                self.utf8_buf[0] = byte;
+                self.utf8_len = 1;
+                self.utf8_expected = 3;
+                None
+            }
+            0xF0..=0xF4 => {
+                self.utf8_buf[0] = byte;
+                self.utf8_len = 1;
+                self.utf8_expected = 4;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn handle_prompt_byte(&mut self, byte: u8) {
+        let prompt = core::mem::replace(&mut self.prompt, PromptMode::None);
+        match prompt {
+            PromptMode::None => {}
+            PromptMode::Find {
+                mut query,
+                origin_row,
+                origin_col,
+                mut not_found,
+            } => match byte {
+                0x1B | 0x03 => {
+                    self.reset_utf8();
+                    if !query.is_empty() {
+                        self.last_search = query;
+                    }
+                    self.status = String::from("Search exited");
+                }
+                b'\r' | b'\n' | 0x06 => {
+                    self.reset_utf8();
+                    if query.is_empty() && !self.last_search.is_empty() {
+                        query = self.last_search.clone();
+                    }
+                    if !query.is_empty() {
+                        let next_col = self.col.saturating_add(1);
+                        if let Some((r, c)) = self.find_next(&query, self.row, next_col) {
+                            self.row = r;
+                            self.col = c;
+                            not_found = false;
+                            self.last_search = query.clone();
+                            self.adjust_scroll();
+                        } else {
+                            not_found = true;
+                        }
+                    }
+                    self.prompt = PromptMode::Find {
+                        query,
+                        origin_row,
+                        origin_col,
+                        not_found,
+                    };
+                }
+                0x7F | 0x08 => {
+                    self.reset_utf8();
+                    query.pop();
+                    if query.is_empty() {
+                        self.row = origin_row.min(self.lines.len() - 1);
+                        self.col = origin_col.min(self.current_line_chars());
+                        not_found = false;
+                        self.adjust_scroll();
+                    } else if let Some((r, c)) = self.find_next(&query, origin_row, origin_col) {
+                        self.row = r;
+                        self.col = c;
+                        not_found = false;
+                        self.adjust_scroll();
+                    } else {
+                        not_found = true;
+                    }
+                    self.prompt = PromptMode::Find {
+                        query,
+                        origin_row,
+                        origin_col,
+                        not_found,
+                    };
+                }
+                _ => {
+                    if let Some(ch) = self.feed_utf8_char(byte) {
+                        query.push(ch);
+                        if let Some((r, c)) = self.find_next(&query, origin_row, origin_col) {
+                            self.row = r;
+                            self.col = c;
+                            not_found = false;
+                            self.last_search = query.clone();
+                            self.adjust_scroll();
+                        } else {
+                            not_found = true;
+                        }
+                    }
+                    self.prompt = PromptMode::Find {
+                        query,
+                        origin_row,
+                        origin_col,
+                        not_found,
+                    };
+                }
+            },
+            PromptMode::Goto { mut input } => match byte {
+                0x1B | 0x03 => {
+                    self.reset_utf8();
+                    self.status = String::from("Goto cancelled");
+                }
+                b'\r' | b'\n' => {
+                    self.reset_utf8();
+                    if input.is_empty() {
+                        self.status = String::from("Goto cancelled");
+                    } else if let Ok(line_num) = input.parse::<usize>()
+                        && line_num >= 1
+                    {
+                        self.row = (line_num - 1).min(self.lines.len() - 1);
+                        self.col = 0;
+                        self.adjust_scroll();
+                        self.status = format!("Line {}", self.row + 1);
+                    } else {
+                        self.status = String::from("Invalid line number");
+                    }
+                }
+                0x7F | 0x08 => {
+                    input.pop();
+                    self.prompt = PromptMode::Goto { input };
+                }
+                b'0'..=b'9' => {
+                    if input.len() < 10 {
+                        input.push(byte as char);
+                    }
+                    self.prompt = PromptMode::Goto { input };
+                }
+                _ => {
+                    self.prompt = PromptMode::Goto { input };
+                }
+            },
+        }
     }
 
     fn handle_byte(&mut self, byte: u8) -> EditorAction {
@@ -310,6 +742,12 @@ impl Editor {
             return EditorAction::None;
         }
         self.last_was_cr = byte == b'\r';
+
+        // Route input to active status-bar prompt (`Find` / `Goto`).
+        if self.prompt != PromptMode::None {
+            self.handle_prompt_byte(byte);
+            return EditorAction::None;
+        }
 
         // Any input other than a second Ctrl+Q cancels a pending unsaved-quit prompt.
         if byte != 0x11 {
@@ -329,6 +767,16 @@ impl Editor {
                         self.esc = EscState::GotSs3;
                         return EditorAction::None;
                     }
+                    b'b' | b'B' => {
+                        self.move_word_left();
+                        self.adjust_scroll();
+                        return EditorAction::None;
+                    }
+                    b'f' | b'F' => {
+                        self.move_word_right();
+                        self.adjust_scroll();
+                        return EditorAction::None;
+                    }
                     _ => return EditorAction::None,
                 }
             }
@@ -339,6 +787,8 @@ impl Editor {
                     b'B' => self.move_down(),
                     b'C' => self.move_right(),
                     b'D' => self.move_left(),
+                    b'c' => self.move_word_right(),
+                    b'd' => self.move_word_left(),
                     b'H' => self.col = 0,
                     b'F' => self.col = self.current_line_chars(),
                     _ => {}
@@ -361,27 +811,15 @@ impl Editor {
 
         // Complete an in-progress multi-byte UTF-8 input sequence.
         if self.utf8_expected > 0 {
-            if (byte & 0xC0) == 0x80 && (self.utf8_len as usize) < self.utf8_buf.len() {
-                self.utf8_buf[self.utf8_len as usize] = byte;
-                self.utf8_len += 1;
-                if self.utf8_len == self.utf8_expected {
-                    let len = self.utf8_len as usize;
-                    let mut seq = [0u8; 4];
-                    seq[..len].copy_from_slice(&self.utf8_buf[..len]);
-                    self.reset_utf8();
-                    if let Ok(s) = core::str::from_utf8(&seq[..len]) {
-                        for ch in s.chars() {
-                            if !ch.is_control() {
-                                self.insert_char(ch);
-                            }
-                        }
-                    }
-                    self.adjust_scroll();
-                }
+            if let Some(ch) = self.feed_utf8_char(byte) {
+                self.insert_char(ch);
+                self.adjust_scroll();
                 return EditorAction::None;
             }
-            // Interrupted/malformed UTF-8 sequence: drop incomplete prefix and process `byte`.
-            self.reset_utf8();
+            if self.utf8_expected > 0 {
+                return EditorAction::None;
+            }
+            // Interrupted/malformed UTF-8 sequence fell through: process `byte` normally.
         }
 
         let action = match byte {
@@ -411,6 +849,43 @@ impl Editor {
                 self.col = self.current_line_chars();
                 EditorAction::None
             }
+            0x1A => {
+                // Ctrl+Z: Undo
+                self.undo();
+                EditorAction::None
+            }
+            0x19 => {
+                // Ctrl+Y: Redo
+                self.redo();
+                EditorAction::None
+            }
+            0x06 => {
+                // Ctrl+F: Incremental search
+                self.prompt = PromptMode::Find {
+                    query: String::new(),
+                    origin_row: self.row,
+                    origin_col: self.col,
+                    not_found: false,
+                };
+                EditorAction::None
+            }
+            0x07 => {
+                // Ctrl+G: Goto line
+                self.prompt = PromptMode::Goto {
+                    input: String::new(),
+                };
+                EditorAction::None
+            }
+            0x0B => {
+                // Ctrl+K: Cut current line
+                self.cut_line();
+                EditorAction::None
+            }
+            0x15 => {
+                // Ctrl+U: Paste cut line
+                self.paste_line();
+                EditorAction::None
+            }
             b'\r' | b'\n' => {
                 self.insert_newline();
                 EditorAction::None
@@ -420,31 +895,15 @@ impl Editor {
                 EditorAction::None
             }
             b'\t' => {
-                for _ in 0..self.tab_width {
-                    self.insert_char(' ');
-                }
+                self.insert_tab();
                 EditorAction::None
             }
             0x20..=0x7E => {
                 self.insert_char(byte as char);
                 EditorAction::None
             }
-            0xC2..=0xDF => {
-                self.utf8_buf[0] = byte;
-                self.utf8_len = 1;
-                self.utf8_expected = 2;
-                EditorAction::None
-            }
-            0xE0..=0xEF => {
-                self.utf8_buf[0] = byte;
-                self.utf8_len = 1;
-                self.utf8_expected = 3;
-                EditorAction::None
-            }
-            0xF0..=0xF4 => {
-                self.utf8_buf[0] = byte;
-                self.utf8_len = 1;
-                self.utf8_expected = 4;
+            0xC2..=0xF4 => {
+                let _ = self.feed_utf8_char(byte);
                 EditorAction::None
             }
             _ => EditorAction::None,
@@ -456,6 +915,8 @@ impl Editor {
 
     fn dispatch_csi(&mut self, params: &[u8], final_byte: u8) {
         match (params, final_byte) {
+            (b"1;5" | b"5" | b"1;3" | b"3", b'C') => self.move_word_right(),
+            (b"1;5" | b"5" | b"1;3" | b"3", b'D') => self.move_word_left(),
             (_, b'A') => self.move_up(),
             (_, b'B') => self.move_down(),
             (_, b'C') => self.move_right(),
@@ -518,14 +979,32 @@ impl Editor {
         // Clear spacer line cleanly above status bar.
         let _ = write!(out, "\x1b[{spacer_row};1H\x1b[K");
 
-        // Bottom row: inverse status bar.
-        let status_bar = format!(
-            " ^S Save  |  ^Q Quit  |  Ln {}/{}, Col {}  |  {} ",
-            self.row + 1,
-            self.lines.len(),
-            self.col + 1,
-            self.status
-        );
+        // Bottom row: inverse status bar or active prompt (`Find:` / `Goto line:`).
+        let status_bar = match &self.prompt {
+            PromptMode::Find {
+                query, not_found, ..
+            } => {
+                let suffix = if *not_found { " [not found]" } else { "" };
+                format!(
+                    " Find: {query}{suffix}  |  Enter: next  Esc: exit  |  Ln {}, Col {} ",
+                    self.row + 1,
+                    self.col + 1
+                )
+            }
+            PromptMode::Goto { input } => {
+                format!(
+                    " Goto line (1-{}): {input}  |  Enter: jump  Esc: cancel ",
+                    self.lines.len()
+                )
+            }
+            PromptMode::None => format!(
+                " ^S Save ^Q Quit ^F Find ^G Goto ^Z/^Y ^K/^U | Ln {}/{}, Col {} | {} ",
+                self.row + 1,
+                self.lines.len(),
+                self.col + 1,
+                self.status
+            ),
+        };
         let _ = write!(out, "\x1b[{status_row};1H\x1b[7m");
         write_padded_bar(out, &status_bar, self.term_cols);
         out.push_str("\x1b[0m\x1b[K");
@@ -596,7 +1075,7 @@ fn main() -> Result<()> {
                 let mut payload = args[2..].join(" ");
                 payload.push('\n');
                 match save_target(target, payload.as_bytes()) {
-                    Ok(n) => {
+                    Ok((n, _)) => {
                         println!("edit: saved {n} bytes to {target}");
                         return Ok(());
                     }
@@ -618,7 +1097,7 @@ fn main() -> Result<()> {
                 suffix.push('\n');
                 combined.extend_from_slice(suffix.as_bytes());
                 match save_target(target, &combined) {
-                    Ok(saved_len) => {
+                    Ok((saved_len, _)) => {
                         let appended = saved_len.saturating_sub(prev_len);
                         println!("edit: appended {appended} bytes to {target}");
                         return Ok(());
@@ -666,10 +1145,13 @@ fn main() -> Result<()> {
                         EditorAction::Save => {
                             let bytes = editor.serialize();
                             match save_target(target, &bytes) {
-                                Ok(saved) => {
+                                Ok((saved, snap)) => {
                                     editor.dirty = false;
                                     editor.quit_confirm = false;
-                                    editor.status = format!("Saved {saved} bytes");
+                                    editor.status = match snap {
+                                        Some(s) => format!("Saved {saved}B (snap {s})"),
+                                        None => format!("Saved {saved} bytes"),
+                                    };
                                 }
                                 Err(e) => {
                                     editor.status = format!("Save failed ({e})");

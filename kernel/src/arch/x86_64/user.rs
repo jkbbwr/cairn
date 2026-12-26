@@ -180,6 +180,24 @@ impl UserContext {
     pub fn set_return(&mut self, value: i64) {
         self.rax = value as u64;
     }
+
+    /// Returns the saved Ring-3 stack pointer (`rsp`).
+    #[inline]
+    pub const fn sp(&self) -> u64 {
+        self.rsp
+    }
+
+    /// Returns the saved Ring-3 frame pointer (`rbp`).
+    #[inline]
+    pub const fn fp(&self) -> u64 {
+        self.rbp
+    }
+
+    /// Returns `0` on x86_64 (no architectural link register; return addresses live on stack).
+    #[inline]
+    pub const fn lr(&self) -> u64 {
+        0
+    }
 }
 
 /// Ensures x87/SSE/FXSR is enabled on the calling CPU (`CR0`: clear `EM[2]` & `TS[3]`,

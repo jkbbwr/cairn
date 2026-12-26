@@ -1,5 +1,6 @@
 //! Contextual Tab completion engine for built-ins, initrd programs, store objects,
-//! filesystem paths, environment variables, and subcommands.
+//! filesystem paths (including `/ext4` and relative paths under `cwd`), environment variables,
+//! and subcommands.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -28,7 +29,7 @@ const DEFAULT_INITRD_BINS: &[&str] = &[
     "linux-emu",
 ];
 
-/// Default mounted filesystem paths offered for `ls`, `cat`, `use`, and `hexdump` tab completion.
+/// Default mounted filesystem paths offered for `ls`, `cat`, `cd`, `use`, and `hexdump` completion.
 const DEFAULT_FS_PATHS: &[&str] = &["/", "/boot", "/boot/limine", "/EFI", "/ext4"];
 
 /// Subcommands offered for `stone <Tab>` completion.
@@ -102,6 +103,23 @@ impl LineEditor {
             }
         } else {
             match cmd {
+                "help" => {
+                    if tok_idx == 1 {
+                        for &c in KNOWN_COMMANDS {
+                            pool.push(c.to_string());
+                        }
+                    }
+                }
+                "cd" => {
+                    for &p in DEFAULT_FS_PATHS {
+                        pool.push(p.to_string());
+                    }
+                    for p in &ctx.ext4_paths {
+                        if p.ends_with('/') {
+                            pool.push(p.clone());
+                        }
+                    }
+                }
                 "spawn" => {
                     if prev_tok == "--tier" {
                         for &t in &["system", "user", "untrusted"] {
@@ -221,7 +239,8 @@ impl LineEditor {
                         pool.push(p.to_string());
                     }
                 }
-                "cat" => {
+                "cat" | "less" | "stat" | "diff" | "cp" | "mv" | "sort" | "uniq" | "cut"
+                | "tee" => {
                     for obj in &ctx.store_objects {
                         pool.push(obj.clone());
                     }
@@ -230,6 +249,17 @@ impl LineEditor {
                     }
                     for p in &ctx.ext4_paths {
                         pool.push(p.clone());
+                    }
+                }
+                "find" => {
+                    pool.push("-name".to_string());
+                    for &p in DEFAULT_FS_PATHS {
+                        pool.push(p.to_string());
+                    }
+                    for p in &ctx.ext4_paths {
+                        if p.ends_with('/') {
+                            pool.push(p.clone());
+                        }
                     }
                 }
                 "tag" => {
@@ -313,7 +343,8 @@ impl LineEditor {
         (tok_start, matches)
     }
 
-    /// Compute completion candidates using `ctx` plus live `host.fs_list` lookup for `/ext4/...` paths.
+    /// Compute completion candidates using `ctx` plus live on-demand `host.fs_list` lookup
+    /// for `/ext4/...`, `/boot/...`, or relative paths when `ctx.cwd` is active.
     pub fn complete_candidates_with_host<H: ShellHost>(
         &self,
         ctx: &CompletionContext,
@@ -321,10 +352,12 @@ impl LineEditor {
     ) -> (usize, Vec<String>) {
         let (tok_start, mut matches) = self.complete_candidates(ctx);
         let prefix = &self.buf[tok_start..self.cursor];
-        if prefix.starts_with("/ext4/") {
-            let slash_pos = prefix.rfind('/').unwrap_or(5);
+        let is_arg_pos = tok_start > 0;
+
+        if prefix.starts_with("/ext4/") || prefix.starts_with("/boot/") {
+            let slash_pos = prefix.rfind('/').unwrap_or(0);
             let dir = &prefix[..slash_pos];
-            let dir_query = if dir.is_empty() { "/ext4" } else { dir };
+            let dir_query = if dir.is_empty() { "/" } else { dir };
             if let Ok(entries) = host.fs_list(dir_query) {
                 let base = dir_query.trim_end_matches('/');
                 for e in entries {
@@ -332,6 +365,31 @@ impl LineEditor {
                         alloc::format!("{base}/{}/", e.name)
                     } else {
                         alloc::format!("{base}/{}", e.name)
+                    };
+                    if cand.starts_with(prefix) {
+                        matches.push(cand);
+                    }
+                }
+                matches.sort();
+                matches.dedup();
+            }
+        } else if is_arg_pos && !ctx.cwd.is_empty() && !prefix.starts_with('/') && !prefix.starts_with('-') && !prefix.starts_with('$') {
+            let (rel_dir, query_dir) = match prefix.rfind('/') {
+                Some(idx) => {
+                    let sub = &prefix[..idx];
+                    (
+                        alloc::format!("{sub}/"),
+                        alloc::format!("{}/{sub}", ctx.cwd.trim_end_matches('/')),
+                    )
+                }
+                None => (String::new(), ctx.cwd.clone()),
+            };
+            if let Ok(entries) = host.fs_list(&query_dir) {
+                for e in entries {
+                    let cand = if e.is_dir {
+                        alloc::format!("{rel_dir}{}/", e.name)
+                    } else {
+                        alloc::format!("{rel_dir}{}", e.name)
                     };
                     if cand.starts_with(prefix) {
                         matches.push(cand);
@@ -355,6 +413,7 @@ impl LineEditor {
             return;
         }
         if matches.len() == 1 {
+            self.push_undo();
             let mut replacement = matches[0].clone();
             let trailing_space_needed = !replacement.ends_with('/')
                 && self.buf[self.cursor..]
@@ -375,19 +434,26 @@ impl LineEditor {
         let lcp = longest_common_prefix(matches);
         let current_len = self.cursor - tok_start;
         if lcp.len() > current_len {
+            self.push_undo();
             self.buf.replace_range(tok_start..self.cursor, &lcp);
             self.cursor = tok_start + lcp.len();
             self.history_pos = None;
         }
 
         out.push('\n');
+        self.last_cursor_row.set(0);
         let max_w = matches.iter().map(String::len).max().unwrap_or(1) + 2;
-        let cols = (78 / max_w).max(1);
+        let cols = ((self.term_cols.saturating_sub(2)) / max_w).max(1);
+        let no_color = self.no_color || ctx.no_color;
         for (i, cand) in matches.iter().enumerate() {
             if i > 0 && i % cols == 0 {
                 out.push('\n');
             }
-            let _ = write!(out, "{BOLD_GREEN}{cand:<width$}{RESET}", width = max_w);
+            if no_color {
+                let _ = write!(out, "{cand:<width$}", width = max_w);
+            } else {
+                let _ = write!(out, "{BOLD_GREEN}{cand:<width$}{RESET}", width = max_w);
+            }
         }
         out.push('\n');
         self.redraw(ctx, out, true);

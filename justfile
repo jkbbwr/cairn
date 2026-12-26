@@ -34,6 +34,34 @@ gui arch="aarch64":
 bench:
     ./scripts/bench-compare.sh
 
+# Fast ~1s inner dev loop: build & run a single crate or prebuilt .elf via direct -kernel boot
+run-app pkg_or_elf *ARGS:
+    ./scripts/run-app.sh {{pkg_or_elf}} {{ARGS}}
+
+# Smoke-test a single app via run-app.sh and optionally assert an expected output substring
+test-app pkg_or_elf expected="":
+    ./scripts/test-app.sh {{pkg_or_elf}} "{{expected}}"
+
+# Side-load a local file into a running Cairn VM via httpd --allow-upload (dest: ext4/... or store/...)
+push local_file dest port="8080":
+    ./scripts/push-file.sh {{local_file}} {{dest}} {{port}}
+
+# Scaffold a new Cairn L0 app (usage: just new-app <name> [--lang rust|c|cpp|zig])
+new-app name *ARGS:
+    ./scripts/new-app.sh {{name}} {{ARGS}}
+
+# Launch QEMU paused with GDB stub (-s -S, kaslr: no) and generate build/debug.gdb
+debug arch="aarch64":
+    ./scripts/debug-qemu.sh {{arch}}
+
+# Symbolize PIE crash PCs using (pc - load_base) against an ELF's symbols & DWARF info
+sym elf load_base_hex +PC_HEX:
+    python3 ./scripts/cairn-sym.py {{elf}} {{load_base_hex}} {{PC_HEX}}
+
+# Run the host-side stone package CLI (pack, sign, verify, inspect .stone bundles)
+stone-host *ARGS:
+    cargo run --quiet --manifest-path tools/stone-cli/Cargo.toml -- {{ARGS}}
+
 # Build kernel + all userspace ELFs for a single architecture
 build arch="aarch64":
     #!/usr/bin/env bash
@@ -109,4 +137,4 @@ log:
 # Clean build artifacts (keeps cached Limine binaries in build/limine)
 clean:
     cargo clean
-    rm -rf build/esp-* build/initrd-* build/test-*.log build/ext4-*.img build/store-*.img
+    rm -rf build/esp-* build/initrd-* build/test-*.log build/ext4-*.img build/store-*.img build/run-app build/debug.gdb

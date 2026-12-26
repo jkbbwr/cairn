@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "stone-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Host-side Cairn OS .stone package signing, packing, inspection, and verification CLI"
+
+[[bin]]
+name = "stone"
+path = "src/main.rs"
+
+[dependencies]
+cairn-crypto = { path = "../../crates/cairn-crypto" }

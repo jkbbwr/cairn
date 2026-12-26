@@ -94,6 +94,24 @@ impl UserContext {
     pub fn set_return(&mut self, value: i64) {
         self.x[0] = value as u64;
     }
+
+    /// Returns the saved EL0 stack pointer (`SP_EL0`).
+    #[inline]
+    pub const fn sp(&self) -> u64 {
+        self.sp_el0
+    }
+
+    /// Returns the saved EL0 frame pointer (`x29`).
+    #[inline]
+    pub const fn fp(&self) -> u64 {
+        self.x[29]
+    }
+
+    /// Returns the saved EL0 link register (`x30`).
+    #[inline]
+    pub const fn lr(&self) -> u64 {
+        self.x[30]
+    }
 }
 
 global_asm!(

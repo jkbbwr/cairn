@@ -505,6 +505,10 @@ struct Domain {
     sys_consumer: RingConsumer,
     sqpoll_enabled: bool,
     last_nop_user_data: u64,
+    entry_va: u64,
+    last_fault_pc: u64,
+    last_fault_far: u64,
+    last_fault_esr: u64,
     anon_ranges: Vec<(u64, u64)>,
     pager_domain_id: Option<u32>,
     pager_cookie: u64,
@@ -1531,6 +1535,10 @@ impl KernelRuntime {
             sys_consumer,
             sqpoll_enabled: false,
             last_nop_user_data: 0,
+            entry_va: 0,
+            last_fault_pc: 0,
+            last_fault_far: 0,
+            last_fault_esr: 0,
             anon_ranges: vec![(stack_base_va - USER_STACK_GROW_BYTES, stack_base_va)],
             pager_domain_id: None,
             pager_cookie: 0,
@@ -1758,6 +1766,9 @@ impl KernelRuntime {
         }
 
         // 3. Unhandled page fault.
+        self.domains[dom_idx].last_fault_pc = pc;
+        self.domains[dom_idx].last_fault_far = far;
+        self.domains[dom_idx].last_fault_esr = esr;
         crate::kprintln!(
             "[FAULT] domain={} vcore={} page fault: FAR={:#018x} PC={:#018x} ESR={:#018x} W={} X={}",
             dom_id,
@@ -1768,6 +1779,7 @@ impl KernelRuntime {
             is_write,
             is_exec
         );
+        self.dump_user_fault_state(dom_idx, vcore_idx, pc);
         self.domains[dom_idx].vcores[vcore_idx].state = VCoreState::Faulted;
         self.sync_domain_meta(dom_idx);
         if let Some(meta) = domain_meta(dom_id) {
@@ -1783,6 +1795,113 @@ impl KernelRuntime {
         }
     }
 
+    /// Safely reads an 8-byte aligned canonical lower-half user virtual word via
+    /// `vspace.translate(va)` + `frame::is_usable_ram(pa)` so corrupted user pointers
+    /// can never fault the kernel or touch MMIO.
+    fn read_user_u64_safe(vspace: &VSpace, va: u64) -> Option<u64> {
+        if va == 0 || (va & 7) != 0 {
+            return None;
+        }
+        let end = va.checked_add(8)?;
+        if end > MAX_USER_VA_END {
+            return None;
+        }
+        let pa = vspace.translate(va)?;
+        if !frame::is_usable_ram(pa.align_down()) {
+            return None;
+        }
+        let ptr = frame::phys_to_virt(pa) as *const u64;
+        Some(unsafe { core::ptr::read_volatile(ptr) })
+    }
+
+    /// Dumps `SP`, `FP`, and `LR` plus a safely-bounded frame-pointer stack backtrace
+    /// (up to 8 walked frames) to both serial console and `kmsg`.
+    fn dump_user_fault_state(&self, dom_idx: usize, vcore_idx: usize, pc: u64) {
+        const MAX_WALK_FRAMES: usize = 8;
+
+        let dom = &self.domains[dom_idx];
+        let ctx = &dom.vcores[vcore_idx].ctx;
+        let sp = ctx.sp();
+        let fp = ctx.fp();
+        let lr = ctx.lr();
+
+        crate::kprintln!("[FAULT] SP={:#x} FP={:#x} LR={:#x}", sp, fp, lr);
+
+        let mut frames = [0u64; MAX_WALK_FRAMES + 1];
+        frames[0] = pc;
+        let mut count = 1usize;
+
+        let mut cur_fp = fp;
+        let mut walked = 0usize;
+        while walked < MAX_WALK_FRAMES {
+            if cur_fp == 0 || (cur_fp & 7) != 0 || cur_fp > MAX_USER_VA_END {
+                break;
+            }
+            #[cfg(target_arch = "riscv64")]
+            let (Some(prev_fp_va), Some(ret_va)) = (cur_fp.checked_sub(16), cur_fp.checked_sub(8))
+            else {
+                break;
+            };
+            #[cfg(not(target_arch = "riscv64"))]
+            let (prev_fp_va, Some(ret_va)) = (cur_fp, cur_fp.checked_add(8)) else {
+                break;
+            };
+
+            let (Some(prev_fp), Some(ret_addr)) = (
+                Self::read_user_u64_safe(&dom.vspace, prev_fp_va),
+                Self::read_user_u64_safe(&dom.vspace, ret_va),
+            ) else {
+                break;
+            };
+
+            if ret_addr == 0 || ret_addr > MAX_USER_VA_END {
+                break;
+            }
+            frames[count] = ret_addr;
+            count += 1;
+            walked += 1;
+
+            // Enforce strict upward stack progression so cycles/corrupted frames cannot loop.
+            if prev_fp <= cur_fp {
+                break;
+            }
+            cur_fp = prev_fp;
+        }
+
+        // Leaf-function fallback: if FP chain produced no frames, record non-zero LR.
+        if walked == 0 && lr != 0 && lr != pc && lr <= MAX_USER_VA_END && count < frames.len() {
+            frames[count] = lr;
+            count += 1;
+        }
+
+        // Emit up to 3 frames per `[FAULT] bt:` line so every frame fits cleanly inside
+        // both serial output and `kmsg`'s 64-byte `KernelLogEntry.text` buffer.
+        let mut i = 0usize;
+        while i < count {
+            let rem = count - i;
+            match rem {
+                1 => crate::kprintln!("[FAULT] bt: #{} {:#x}", i, frames[i]),
+                2 => crate::kprintln!(
+                    "[FAULT] bt: #{} {:#x} #{} {:#x}",
+                    i,
+                    frames[i],
+                    i + 1,
+                    frames[i + 1]
+                ),
+                _ => crate::kprintln!(
+                    "[FAULT] bt: #{} {:#x} #{} {:#x} #{} {:#x}",
+                    i,
+                    frames[i],
+                    i + 1,
+                    frames[i + 1],
+                    i + 2,
+                    frames[i + 2]
+                ),
+            }
+            i += 3;
+        }
+    }
+
     /// Handles a fatal non-page-fault synchronous exception from userspace.
     #[allow(clippy::too_many_arguments)]
     fn handle_exception(
@@ -1795,6 +1914,9 @@ impl KernelRuntime {
         elr: u64,
         far: u64,
     ) {
+        self.domains[dom_idx].last_fault_pc = elr;
+        self.domains[dom_idx].last_fault_far = far;
+        self.domains[dom_idx].last_fault_esr = esr;
         crate::kprintln!(
             "[EXC ] domain={} vcore={} exception: EC={:#x} ESR={:#018x} ELR={:#018x} FAR={:#018x}",
             dom_id,
@@ -1804,6 +1926,7 @@ impl KernelRuntime {
             elr,
             far
         );
+        self.dump_user_fault_state(dom_idx, vcore_idx, elr);
         self.domains[dom_idx].vcores[vcore_idx].state = VCoreState::Faulted;
         self.sync_domain_meta(dom_idx);
         if let Some(meta) = domain_meta(dom_id) {
@@ -1843,6 +1966,7 @@ pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
             .expect("failed to load init.elf")
     };
     let init_sp = rt.domains[init_idx].stack_top_va;
+    rt.domains[init_idx].entry_va = entry_va;
     rt.domains[init_idx].vcores[0].ctx =
         UserContext::new(entry_va, init_sp, USER_BOOTSTRAP_VA as u64);
     rt.domains[init_idx].vcores[0].state = VCoreState::Runnable;

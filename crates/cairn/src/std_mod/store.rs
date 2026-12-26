@@ -9,6 +9,10 @@ const MAX_STREAM_READ_BYTES: usize = 4 * 1024 * 1024;
 
 /// Read the bytes of a named `cairn-store` object, streaming across multiple slab chunks.
 pub fn get(name: &str) -> Result<Vec<u8>> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(res) = crate::mock::with_active_mock(|m| m.store_get(name)) {
+        return res;
+    }
     try_with_runtime(|rt| {
         let proc = rt
             .proc
@@ -43,6 +47,10 @@ pub fn get_string(name: &str) -> Result<String> {
 
 /// Create or update a named `cairn-store` object, streaming across multiple slab chunks.
 pub fn put(name: &str, data: &[u8]) -> Result<()> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(res) = crate::mock::with_active_mock(|m| m.store_put(name, data)) {
+        return res;
+    }
     try_with_runtime(|rt| {
         let proc = rt
             .proc
@@ -134,6 +142,10 @@ pub(crate) fn decode_snap_list_response(raw: &[u8]) -> Result<Vec<StoreSnapshotI
 /// Query `cairn-store` objects matching an optional `"key=value"` filter (or all objects
 /// when `filter` is `None`).
 pub fn query(filter: Option<&str>) -> Result<Vec<StoreObjectInfo>> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(res) = crate::mock::with_active_mock(|m| m.store_query(filter)) {
+        return res;
+    }
     try_with_runtime(|rt| {
         let proc = rt
             .proc
@@ -301,6 +313,10 @@ pub fn exists(name: &str) -> Result<bool> {
 
 /// Set (`Some(value)`) or remove (`None`) metadata tag `key` on named object `name`.
 pub fn tag(name: &str, key: &str, value: Option<&str>) -> Result<()> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(res) = crate::mock::with_active_mock(|m| m.store_tag(name, key, value)) {
+        return res;
+    }
     try_with_runtime(|rt| {
         let proc = rt
             .proc
@@ -313,6 +329,10 @@ pub fn tag(name: &str, key: &str, value: Option<&str>) -> Result<()> {
 
 /// Permanently seal named `cairn-store` object `name` immutable.
 pub fn seal(name: &str) -> Result<()> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(res) = crate::mock::with_active_mock(|m| m.store_seal(name)) {
+        return res;
+    }
     try_with_runtime(|rt| {
         let proc = rt
             .proc
@@ -325,6 +345,10 @@ pub fn seal(name: &str) -> Result<()> {
 
 /// Delete an unsealed named `cairn-store` object `name`.
 pub fn delete(name: &str) -> Result<()> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(res) = crate::mock::with_active_mock(|m| m.store_delete(name)) {
+        return res;
+    }
     try_with_runtime(|rt| {
         let proc = rt
             .proc
@@ -337,6 +361,10 @@ pub fn delete(name: &str) -> Result<()> {
 
 /// Create an O(1) CoW `cairn-store` snapshot named `label`, returning its snapshot ID.
 pub fn snap_create(label: &str) -> Result<u64> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(res) = crate::mock::with_active_mock(|m| m.store_snap_create(label)) {
+        return res;
+    }
     try_with_runtime(|rt| {
         let proc = rt
             .proc
@@ -348,6 +376,10 @@ pub fn snap_create(label: &str) -> Result<u64> {
 
 /// List all `cairn-store` snapshots.
 pub fn snap_list() -> Result<Vec<StoreSnapshotInfo>> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(res) = crate::mock::with_active_mock(|m| m.store_snap_list()) {
+        return res;
+    }
     try_with_runtime(|rt| {
         let proc = rt
             .proc
@@ -365,6 +397,10 @@ pub fn snap_list() -> Result<Vec<StoreSnapshotInfo>> {
 
 /// Atomically roll back `cairn-store` to the named snapshot `label`.
 pub fn rollback(label: &str) -> Result<()> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(res) = crate::mock::with_active_mock(|m| m.store_rollback(label)) {
+        return res;
+    }
     try_with_runtime(|rt| {
         let proc = rt
             .proc

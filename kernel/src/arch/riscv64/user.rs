@@ -79,6 +79,24 @@ impl UserContext {
     pub fn set_return(&mut self, value: i64) {
         self.x[REG_A0] = value as u64;
     }
+
+    /// Returns the saved U-mode stack pointer (`x2`/`sp`).
+    #[inline]
+    pub const fn sp(&self) -> u64 {
+        self.x[REG_SP]
+    }
+
+    /// Returns the saved U-mode frame pointer (`x8`/`s0`/`fp`).
+    #[inline]
+    pub const fn fp(&self) -> u64 {
+        self.x[7]
+    }
+
+    /// Returns the saved U-mode return address (`x1`/`ra`).
+    #[inline]
+    pub const fn lr(&self) -> u64 {
+        self.x[0]
+    }
 }
 
 global_asm!(

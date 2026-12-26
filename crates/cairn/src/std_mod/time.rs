@@ -9,6 +9,10 @@ use crate::rt::{read_vdso_mono_ns, with_runtime};
 /// when the vDSO page is unmapped (e.g. `TrustTier::Untrusted` or host unit tests).
 #[inline]
 pub fn now_ns() -> u64 {
+    #[cfg(not(target_os = "none"))]
+    if let Some(ns) = crate::mock::with_active_mock(|m| m.tick_mono_ns()) {
+        return ns;
+    }
     if let Some(ns) = read_vdso_mono_ns() {
         return ns;
     }
@@ -18,6 +22,10 @@ pub fn now_ns() -> u64 {
 /// Wall-clock UTC Unix timestamp in seconds read from the platform hardware RTC
 /// (PL031 on `aarch64`, CMOS MC146818 on `x86_64`, Goldfish RTC on `riscv64`).
 pub fn wall_clock_unix_secs() -> u64 {
+    #[cfg(not(target_os = "none"))]
+    if let Some(secs) = crate::mock::with_active_mock(|m| m.wall_unix_secs) {
+        return secs;
+    }
     with_runtime(|rt| {
         let ud = rt.alloc_ud();
         match rt.sys.submit_sync(Sqe {
@@ -36,6 +44,10 @@ pub fn wall_clock_unix_secs() -> u64 {
 /// Sleep for `duration_ns` nanoseconds using Ring-0's tickless timer deadline.
 #[inline]
 pub fn sleep_ns(duration_ns: u64) {
+    #[cfg(not(target_os = "none"))]
+    if crate::mock::with_active_mock(|m| m.sleep_ns(duration_ns)).is_some() {
+        return;
+    }
     let _ = with_runtime(|rt| rt.sleep_ns(duration_ns));
 }
 

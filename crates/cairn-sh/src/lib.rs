@@ -27,11 +27,14 @@ pub mod top_ui;
 
 pub use boottree::{BootNode, NodeKind, parse_boot_tree, render_supervision_tree};
 pub use commands::{
-    JobStatus, KNOWN_COMMANDS, ShellJob, ShellPrivilege, exec_command, exec_command_with_privilege,
-    format_hex_dump, parse_human_size, run_admin_session, run_admin_shell, run_shell,
+    JobStatus, KNOWN_COMMANDS, ShellJob, ShellPrivilege, ShellState, exec_command,
+    exec_command_with_privilege, format_hex_dump, parse_human_size, run_admin_session,
+    run_admin_shell, run_shell, run_shell_with_state,
 };
 pub use editor::{CompletionContext, EditEvent, LineEditor, MAX_HISTORY, SAK_BYTE};
-pub use highlight::{render_highlighted, render_highlighted_with_programs};
+pub use highlight::{
+    render_highlighted, render_highlighted_with_options, render_highlighted_with_programs,
+};
 pub use top_ui::{
     DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS, TerminalProbe, TopAction, TopSort, TopState,
     parse_cpr_response, probe_terminal_size, probe_terminal_size_checked, render_htop_header,
@@ -202,6 +205,16 @@ pub trait ShellHost {
 
     /// Write a UTF-8 string (including ANSI/VT100 escape sequences) to the terminal.
     fn write_str(&mut self, s: &str);
+
+    /// Write an error/diagnostic UTF-8 string (stderr). Defaults to [`ShellHost::write_str`].
+    fn write_err(&mut self, s: &str) {
+        self.write_str(s);
+    }
+
+    /// Returns `true` when stdout is attached to an interactive terminal (not piped/captured).
+    fn is_interactive(&self) -> bool {
+        true
+    }
 
     /// Park the calling VCore cleanly until console input arrives or `timeout_ms` elapses.
     fn wait_for_input_or_timeout(&mut self, timeout_ms: u64);
@@ -530,6 +543,14 @@ pub trait ShellHost {
     ) -> Result<Option<(CapId, u32)>, i64> {
         let _ = (name, args, props);
         Ok(None)
+    }
+
+    /// Wait for the background domain referenced by `cap_id` to exit and return its exit code.
+    ///
+    /// Defaults to `Ok(0)` for hosts that do not implement synchronous domain waiting.
+    fn wait_domain(&mut self, cap_id: CapId) -> Result<i32, i64> {
+        let _ = cap_id;
+        Ok(0)
     }
 
     /// Capability-gated inspection of another domain's launch environment (`@cap` or alias).

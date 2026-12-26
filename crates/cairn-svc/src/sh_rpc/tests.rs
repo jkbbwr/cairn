@@ -587,6 +587,55 @@ fn sh_rpc_client_full_user_tier_loopback() {
                             0,
                         )
                     }
+                    sh_op::NET_SNTP_SYNC => {
+                        let ip = (sqe.args[0] as u32).to_be_bytes();
+                        if ip == [216, 239, 35, 0] {
+                            Cqe {
+                                user_data: sqe.user_data,
+                                result: errno::OK,
+                                flags: 0,
+                                aux32: 0,
+                                aux64: 1_798_271_234,
+                            }
+                        } else {
+                            Cqe::simple(sqe.user_data, errno::ERR_TIMEOUT, 0)
+                        }
+                    }
+                    sh_op::READ_SERVICE_LOGS => {
+                        let req = srv_slab.slot_slice(SH_REQ_SLOT_IDX, 0, sqe.len).unwrap();
+                        let mut r = WireReader::new(req);
+                        let svc = String::from(r.read_str16().unwrap());
+                        let dst = srv_slab
+                            .slot_slice_mut(SH_RESP_SLOT_IDX, 0, sqe.args[1] as u32)
+                            .unwrap();
+                        let mut w = WireWriter::new(dst);
+                        w.write_u16(2);
+                        w.write_str16(&format!("[{svc}] booted ok"));
+                        w.write_str16(&format!("[{svc}] ready"));
+                        let n = w.finish();
+                        Cqe::slab(
+                            sqe.user_data,
+                            n as i64,
+                            0,
+                            SLAB_SLOT,
+                            SLAB_GEN,
+                            SH_RESP_SLOT_IDX,
+                            0,
+                        )
+                    }
+                    sh_op::BOOT_TREE_SOURCE => {
+                        let src = b"service tty0 { restart = always; }\n";
+                        assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, src));
+                        Cqe::slab(
+                            sqe.user_data,
+                            src.len() as i64,
+                            0,
+                            SLAB_SLOT,
+                            SLAB_GEN,
+                            SH_RESP_SLOT_IDX,
+                            1,
+                        )
+                    }
                     _ => Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0),
                 };
 
@@ -739,6 +788,33 @@ fn sh_rpc_client_full_user_tier_loopback() {
     assert_eq!(
         client.exec_user_program(&mut sys, "nonexistent", &[], &[], None),
         Ok(None)
+    );
+
+    // SNTP sync, service logs, and boot.tree manifest parity
+    assert_eq!(
+        client.net_sntp_sync(&mut sys, [216, 239, 35, 0]),
+        Ok(1_798_271_234)
+    );
+    assert_eq!(
+        client.net_sntp_sync(&mut sys, [10, 0, 2, 2]),
+        Err(errno::ERR_TIMEOUT)
+    );
+
+    let n = client
+        .read_service_logs_raw(&mut sys, "tty0", 16, &mut scratch)
+        .unwrap();
+    let mut r = WireReader::new(&scratch[..n]);
+    assert_eq!(r.read_u16(), Some(2));
+    assert_eq!(r.read_str16(), Some("[tty0] booted ok"));
+    assert_eq!(r.read_str16(), Some("[tty0] ready"));
+
+    let bt_len = client
+        .boot_tree_source(&mut sys, &mut scratch)
+        .unwrap()
+        .expect("expected boot.tree source");
+    assert_eq!(
+        core::str::from_utf8(&scratch[..bt_len]).unwrap(),
+        "service tty0 { restart = always; }\n"
     );
 
     stop_flag.store(true, Ordering::Release);

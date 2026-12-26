@@ -140,6 +140,11 @@ impl InitShellHost {
                     });
                 }
 
+                if self.poll_background_jobs() {
+                    handled = true;
+                    idle_polls = 0;
+                }
+
                 if sak_requested {
                     cairn_sh::run_admin_session(self);
                     self.write_str("\x1b[32m[SAK] Returned to least-privilege User sh (press Ctrl+] anytime for Admin).\x1b[0m\r\n");
@@ -178,7 +183,12 @@ impl InitShellHost {
                             let _ = sys.drain_cq(|_| {});
                         }
                         let now = self.monotonic_ns();
-                        let deadline = now.saturating_add(10_000_000); // 10 ms tickless park
+                        let park_ns = if self.bg_jobs.is_empty() {
+                            10_000_000 // 10 ms tickless park
+                        } else {
+                            2_000_000 // 2 ms slice while background jobs are active
+                        };
+                        let deadline = now.saturating_add(park_ns);
                         let _ = ring_enter(enter_flags::WAIT, 1, deadline);
                     }
                 }

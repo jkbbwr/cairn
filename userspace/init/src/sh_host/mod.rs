@@ -15,22 +15,54 @@ use alloc::vec::Vec;
 use cairn_ext4::Ext4Volume;
 use cairn_fs::{FatVolume, VirtioBlkDriver, VirtioRngDriver};
 use cairn_net::{NetStack, VirtioNetDriver};
+use cairn_rt::{InflightSlotSet, RingConsumer};
 use cairn_sh::ShellHost;
-use cairn_std::TarArchive;
+use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, TarArchive, spawn_elf_from_bytes};
 use cairn_store::CairnStore;
 use cairn_svc::fb::FbServiceClient;
 use cairn_svc::store_svc::StoreServiceClient;
 use cairn_svc::{
-    BrokerClient, LaunchProp, LaunchPropValue, NetServiceClient, TtyServiceClient,
+    BrokerClient, LAUNCH_SLAB_SLOT_IDX, LaunchProp, LaunchPropValue, NetServiceClient,
+    TtyServiceClient, encode_launch_block_with_props,
 };
 use cairn_test::{
-    CapId, Cqe, PAGE_SIZE, SlabView, Sqe, SystemRing, TrustTier, UserBootstrap, errno,
-    sqe_cap_inspect, sqe_console_read_inline,
+    CapId, Cqe, PAGE_SIZE, SlabView, Sqe, SystemRing, TrustTier, UserBootstrap, domain_state,
+    enter_flags, errno, opcode, ring_enter, spawn_role, sqe_cap_inspect, sqe_cap_revoke,
+    sqe_console_read_inline, sqe_flags, sqe_inspect_domain, sqe_quota_split,
 };
 
-use crate::proc_host::{ShellProcIo, run_proc_program_with_props};
-use crate::supervisor::{RestartPolicy, TrackedDomain};
-use crate::{SHELL_QUOTA_SLOT_END, SHELL_QUOTA_SLOT_START, bump_ud};
+use crate::proc_host::{
+    INSPECT_QUERY_ENTRY_VA, INSPECT_QUERY_FAULT_FAR, INSPECT_QUERY_FAULT_PC, ProcRunResult,
+    ShellProcIo, compute_load_bias, dispatch_proc_sqe, effective_child_quota, format_crash_summary,
+    inspect_domain_field, push_proc_cqe, run_proc_program_with_props,
+};
+use crate::supervisor::{
+    DEFAULT_MAX_SUPERVISED_RESTARTS, RestartPolicy, TrackedDomain, attach_consumer_ring,
+    unmap_peer_ring,
+};
+use crate::{
+    BG_ENDPOINT_CAP_BASE, BG_IPC_GROUP_BASE, BG_RING_VA_BASE, BG_RING_VA_STRIDE, FAIL_MARKER_MASK,
+    FAIL_MARKER_PREFIX, MAX_BG_JOBS, SHELL_QUOTA_SLOT_END, SHELL_QUOTA_SLOT_START,
+    SUCCESS_MARKER_MASK, SUCCESS_MARKER_PREFIX, bump_ud, submit_checked,
+};
+
+/// Active asynchronous background `&` program managed over a dedicated `cairn.proc.v1` SPSC ring.
+pub(crate) struct BackgroundJob {
+    pub(crate) slot_idx: usize,
+    pub(crate) name: String,
+    pub(crate) dom_cap: CapId,
+    pub(crate) dom_id: u32,
+    pub(crate) quota_cap: CapId,
+    pub(crate) db_cap: CapId,
+    pub(crate) endpoint_cap: CapId,
+    pub(crate) ring_va: u64,
+    pub(crate) peer_cons: RingConsumer,
+    pub(crate) slab: SlabView,
+    pub(crate) inflight: InflightSlotSet,
+    pub(crate) allow_sys_ops: bool,
+    pub(crate) exit_code: i64,
+    pub(crate) archive_elf: Option<&'static [u8]>,
+}
 
 /// Peer SPSC ring/slab geometry for the active `fb-svc` (`cairn.fb.v1`) channel.
 #[derive(Clone, Copy)]
@@ -65,6 +97,8 @@ pub(crate) struct InitShellHost {
     pub(crate) kmsg_log_cursor: u64,
     pub(crate) sntp_sync_anchor: Option<(u64, u64)>,
     pub(crate) supervise_poll_ticks: u32,
+    pub(crate) bg_jobs: Vec<BackgroundJob>,
+    pub(crate) bg_exit_codes: Vec<(CapId, i32)>,
 }
 
 impl InitShellHost {
@@ -112,6 +146,8 @@ impl InitShellHost {
             kmsg_log_cursor: 0,
             sntp_sync_anchor: None,
             supervise_poll_ticks: 0,
+            bg_jobs: Vec::new(),
+            bg_exit_codes: Vec::new(),
         }
     }
 
@@ -312,10 +348,8 @@ impl InitShellHost {
         };
 
         if res.faulted {
-            let msg = format!(
-                "\x1b[31m{name}\x1b[0m (domain {}) faulted\r\n",
-                res.domain_id
-            );
+            let summary = format_crash_summary(name, elf_slice, &res);
+            let msg = format!("\x1b[31m{summary}\x1b[0m\r\n");
             self.write_str(&msg);
         } else if !res.used_proc_ipc && res.exit_code == 0 {
             let msg = format!(
@@ -326,6 +360,400 @@ impl InitShellHost {
         }
 
         Ok(Some(res.exit_code))
+    }
+
+    /// Spawn a standalone `cairn.proc.v1` program asynchronously in the background (`cmd &`),
+    /// assigning it a dedicated SPSC ring/slab slot polled by [`Self::poll_background_jobs`],
+    /// registering it in `self.tracked`, and returning `Ok(Some((dom_cap, dom_id)))`.
+    pub(super) fn spawn_background_impl(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        raw_props: &[(&str, &str)],
+    ) -> Result<Option<(CapId, u32)>, i64> {
+        // Reap any finished background jobs before allocating a slot.
+        let _ = self.poll_background_jobs();
+
+        let elf_candidate = if name.ends_with(".elf") {
+            String::from(name)
+        } else {
+            format!("{name}.elf")
+        };
+
+        let archive_elf: Option<&'static [u8]> = self
+            .archive
+            .find(name)
+            .or_else(|| self.archive.find(&elf_candidate));
+        let owned_elf: Vec<u8>;
+        let elf_slice: &[u8] = if let Some(bytes) = archive_elf {
+            bytes
+        } else {
+            let stem = name.strip_suffix(".elf").unwrap_or(name);
+            let bins = self.store_query(&[("tag", "bin")]).unwrap_or_default();
+            let matched_name = bins
+                .into_iter()
+                .find(|m| m.name == name || m.name == stem || m.name == elf_candidate.as_str())
+                .map(|m| m.name);
+            let Some(obj_name) = matched_name else {
+                return Ok(None);
+            };
+            owned_elf = self.store_get(&obj_name)?;
+            &owned_elf
+        };
+
+        let Some(slot_idx) = (0..MAX_BG_JOBS)
+            .find(|&i| !self.bg_jobs.iter().any(|j| j.slot_idx == i))
+        else {
+            return Err(errno::ERR_BUSY);
+        };
+
+        let ipc_group = BG_IPC_GROUP_BASE + slot_idx as u32;
+        let ring_va = BG_RING_VA_BASE + (slot_idx as u64) * BG_RING_VA_STRIDE;
+        let endpoint_cap = CapId(BG_ENDPOINT_CAP_BASE + slot_idx as u32);
+        let quota_cap = self.alloc_shell_quota_slot()?;
+
+        let (peer_cons, mut slab, db_cap) = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            attach_consumer_ring(sys, &mut self.next_ud, ipc_group, ring_va, endpoint_cap)?
+        };
+
+        let cleanup_channel = |host: &mut Self, db_cap: CapId| {
+            let ud_ep = host.alloc_ud();
+            let _ = host.submit(Sqe {
+                opcode: opcode::OP_CAP_CLOSE,
+                cap_or_grant: endpoint_cap.raw(),
+                user_data: ud_ep,
+                ..Sqe::default()
+            });
+            let ud_db = host.alloc_ud();
+            let _ = host.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+            let sys = host.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut host.next_ud, ring_va);
+        };
+
+        let typed_props: Vec<LaunchProp<'_>> = raw_props
+            .iter()
+            .map(|&(k, v)| {
+                let value = if v == "true" {
+                    LaunchPropValue::Bool(true)
+                } else if v == "false" {
+                    LaunchPropValue::Bool(false)
+                } else if let Ok(n) = v.parse::<i64>() {
+                    LaunchPropValue::Int(n)
+                } else {
+                    LaunchPropValue::Str(v)
+                };
+                LaunchProp { key: k, value }
+            })
+            .collect();
+
+        // Background jobs are launched non-interactively (flags = 0).
+        let encode_res = match slab.slot_slice_mut(LAUNCH_SLAB_SLOT_IDX, 0, slab.slot_size()) {
+            Some(dst) => encode_launch_block_with_props(dst, 0, args, &[], &typed_props),
+            None => Err(errno::ERR_INVAL),
+        };
+        if let Err(e) = encode_res {
+            cleanup_channel(self, db_cap);
+            return Err(e);
+        }
+
+        let quota_bytes = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            effective_child_quota(sys, &mut self.next_ud)
+        };
+        let ud_qs = self.alloc_ud();
+        if let Err(e) = self.submit(sqe_quota_split(
+            CapId::SELF_QUOTA,
+            quota_bytes,
+            quota_cap,
+            ud_qs,
+        )) {
+            cleanup_channel(self, db_cap);
+            return Err(e);
+        }
+
+        let stem = name.strip_suffix(".elf").unwrap_or(name);
+        let tier = match stem {
+            "dmesg" | "lspci" | "top" => TrustTier::System,
+            _ => TrustTier::User,
+        };
+        let cfg = SpawnConfig {
+            quota_cap,
+            trust_tier: tier,
+            ipc_group,
+            role: spawn_role::IPC_PRODUCER,
+            loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
+        };
+        let spawn_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            spawn_elf_from_bytes(sys, elf_slice, cfg, &mut self.next_ud)
+        };
+        let (dom_cap, dom_id) = match spawn_res {
+            Ok(v) => v,
+            Err(e) => {
+                let ud_q = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(quota_cap, sqe_flags::FORCE_CASCADE, ud_q));
+                cleanup_channel(self, db_cap);
+                return Err(e);
+            }
+        };
+
+        let alias = self.unique_alias(None, name, dom_id);
+        self.tracked.push(TrackedDomain {
+            alias,
+            cap_id: dom_cap,
+            domain_id: dom_id,
+            trust_tier: tier,
+            quota_cap: Some(quota_cap),
+            launch_env: raw_props
+                .iter()
+                .map(|&(k, v)| (String::from(k), String::from(v)))
+                .collect(),
+            elf_name: Some(String::from(name)),
+            quota_bytes,
+            restart_policy: RestartPolicy::Never,
+            restarts: 0,
+            max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
+        });
+        self.bg_jobs.push(BackgroundJob {
+            slot_idx,
+            name: String::from(name),
+            dom_cap,
+            dom_id,
+            quota_cap,
+            db_cap,
+            endpoint_cap,
+            ring_va,
+            peer_cons,
+            slab,
+            inflight: InflightSlotSet::new(),
+            allow_sys_ops: tier == TrustTier::System,
+            exit_code: 0,
+            archive_elf,
+        });
+
+        Ok(Some((dom_cap, dom_id)))
+    }
+
+    /// Cleanly tears down a background job's ring/endpoint/doorbell (and optionally domain + quota).
+    pub(super) fn teardown_bg_job(&mut self, job: BackgroundJob, revoke_dom_and_quota: bool) {
+        if revoke_dom_and_quota {
+            let ud_d = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(job.dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
+        }
+        let ud_db = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(job.db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+        let ud_ep = self.alloc_ud();
+        let _ = self.submit(Sqe {
+            opcode: opcode::OP_CAP_CLOSE,
+            cap_or_grant: job.endpoint_cap.raw(),
+            user_data: ud_ep,
+            ..Sqe::default()
+        });
+        if revoke_dom_and_quota {
+            let ud_q = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(
+                job.quota_cap,
+                sqe_flags::FORCE_CASCADE,
+                ud_q,
+            ));
+            self.tracked.retain(|d| d.cap_id != job.dom_cap);
+        }
+        let sys = self.sys.as_mut().expect("SystemRing missing");
+        unmap_peer_ring(sys, &mut self.next_ud, job.ring_va);
+    }
+
+    /// Services pending `cairn.proc.v1` IPC requests from all running background jobs and
+    /// reaps any jobs that have exited or faulted. Returns `true` if any work was processed.
+    pub(crate) fn poll_background_jobs(&mut self) -> bool {
+        if self.bg_jobs.is_empty() {
+            return false;
+        }
+        let jobs = core::mem::take(&mut self.bg_jobs);
+        let mut active = Vec::with_capacity(jobs.len());
+        let mut any_work = false;
+        let mut crash_notices: Vec<String> = Vec::new();
+
+        for mut job in jobs {
+            let expected_slot = job.slab.slab_slot();
+            let expected_gen = job.slab.slab_gen();
+            let mut handled = false;
+            let mut finished = false;
+            let mut faulted = false;
+            let mut fault_pc = 0u64;
+            let mut fault_far = 0u64;
+            let mut load_bias = 0u64;
+
+            {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let mut io = ShellProcIo {
+                    slab: self.slab,
+                    tty: &mut self.tty,
+                    rx_buf: &mut self.rx_buf,
+                    rx_head: &mut self.rx_head,
+                    rx_len: &mut self.rx_len,
+                    blk: &mut self.blk,
+                    ext4: &mut self.ext4,
+                    store: &mut self.store,
+                    store_svc: &mut self.store_svc,
+                    net: &mut self.net,
+                    net_svc: &mut self.net_svc,
+                    tracked: &mut self.tracked,
+                    allow_sys_ops: job.allow_sys_ops,
+                    capture_stdout: None,
+                };
+
+                job.peer_cons.clear_notify_on_empty();
+                while let Some(sqe) = job.peer_cons.pop_sqe() {
+                    handled = true;
+                    let (reply, sqe_exited) = dispatch_proc_sqe(
+                        sqe,
+                        &mut job.slab,
+                        &mut job.inflight,
+                        expected_slot,
+                        expected_gen,
+                        false,
+                        sys,
+                        &mut self.next_ud,
+                        &mut io,
+                        &mut job.exit_code,
+                    );
+                    push_proc_cqe(&mut job.peer_cons, sys, reply);
+                    if sqe_exited {
+                        finished = true;
+                        break;
+                    }
+                }
+                if handled {
+                    any_work = true;
+                    job.peer_cons.commit_sq();
+                    job.peer_cons.flush_cq();
+                    if job.db_cap != CapId::INVALID {
+                        let db_ud = bump_ud(&mut self.next_ud);
+                        if sys.push_doorbell_ring(job.db_cap, db_ud).is_ok() {
+                            let _ = sys.submit();
+                            let _ = sys.drain_cq(|_| {});
+                        }
+                    }
+                }
+
+                if !finished {
+                    if let Ok(info) =
+                        submit_checked(sys, sqe_inspect_domain(job.dom_cap, bump_ud(&mut self.next_ud)))
+                    {
+                        if info.result == domain_state::FAULTED {
+                            job.exit_code = -1;
+                            faulted = true;
+                            finished = true;
+                            fault_pc = inspect_domain_field(
+                                sys,
+                                &mut self.next_ud,
+                                job.dom_cap,
+                                INSPECT_QUERY_FAULT_PC,
+                            );
+                            fault_far = inspect_domain_field(
+                                sys,
+                                &mut self.next_ud,
+                                job.dom_cap,
+                                INSPECT_QUERY_FAULT_FAR,
+                            );
+                            let runtime_entry = inspect_domain_field(
+                                sys,
+                                &mut self.next_ud,
+                                job.dom_cap,
+                                INSPECT_QUERY_ENTRY_VA,
+                            );
+                            if let Some(elf) = job.archive_elf {
+                                load_bias = compute_load_bias(elf, runtime_entry);
+                            }
+                        } else if info.result == domain_state::EXITED {
+                            finished = true;
+                        } else {
+                            let marker = info.aux64;
+                            if (marker & FAIL_MARKER_MASK) == FAIL_MARKER_PREFIX {
+                                let code = (marker & 0xFFFF) as i64;
+                                job.exit_code = if code == 0 { 1 } else { code };
+                                finished = true;
+                            } else if (marker & SUCCESS_MARKER_MASK) == SUCCESS_MARKER_PREFIX {
+                                job.exit_code = 0;
+                                finished = true;
+                            }
+                        }
+                    } else {
+                        finished = true;
+                    }
+                }
+            }
+
+            if finished {
+                any_work = true;
+                if self.bg_exit_codes.len() >= 16 {
+                    self.bg_exit_codes.remove(0);
+                }
+                self.bg_exit_codes.push((job.dom_cap, job.exit_code as i32));
+                if faulted {
+                    let res = ProcRunResult {
+                        exit_code: -1,
+                        faulted: true,
+                        timed_out: false,
+                        used_proc_ipc: true,
+                        domain_id: job.dom_id,
+                        fault_pc,
+                        fault_far,
+                        load_bias,
+                    };
+                    let elf = job.archive_elf.unwrap_or(&[]);
+                    crash_notices.push(format!(
+                        "\x1b[31m{}\x1b[0m\r\n",
+                        format_crash_summary(&job.name, elf, &res)
+                    ));
+                }
+                self.teardown_bg_job(job, true);
+            } else {
+                active.push(job);
+            }
+        }
+
+        self.bg_jobs = active;
+        for msg in crash_notices {
+            self.write_str(&msg);
+        }
+        any_work
+    }
+
+    /// Block until the domain referenced by `cap_id` completes (exits or faults), continuing
+    /// to service all active background `cairn.proc.v1` jobs and honoring `Ctrl+C` (`0x03`, returning `130`).
+    pub(crate) fn wait_domain_impl(&mut self, cap_id: CapId) -> Result<i32, i64> {
+        loop {
+            let worked = self.poll_background_jobs();
+            if let Some(pos) = self.bg_exit_codes.iter().position(|&(c, _)| c == cap_id) {
+                let (_, code) = self.bg_exit_codes.remove(pos);
+                return Ok(code);
+            }
+            if self.poll_console_rx() > 0 {
+                if let Some(pos) = self.rx_buf[self.rx_head..self.rx_len]
+                    .iter()
+                    .position(|&b| b == 0x03)
+                {
+                    self.rx_head += pos + 1;
+                    self.write_str("^C\r\n");
+                    return Ok(130);
+                }
+            }
+            if !self.tracked.iter().any(|d| d.cap_id == cap_id) {
+                return Ok(0);
+            }
+            let ud = self.alloc_ud();
+            match self.submit(sqe_inspect_domain(cap_id, ud)) {
+                Ok(cqe) if cqe.result == domain_state::FAULTED => return Ok(-1),
+                Ok(cqe) if cqe.result == domain_state::EXITED => return Ok(0),
+                Err(_) => return Ok(0),
+                _ => {}
+            }
+            if !worked {
+                let _ = ring_enter(enter_flags::YIELD, 0, 0);
+            }
+        }
     }
 
     /// Execute a program strictly at `TrustTier::User` on behalf of the least-privilege `sh` domain.

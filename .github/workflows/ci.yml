@@ -1,0 +1,125 @@
+name: Cairn OS CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  host-checks:
+    name: Host checks & unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-none,x86_64-unknown-none,riscv64gc-unknown-none-elf
+          components: llvm-tools
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: extractions/setup-just@v2
+
+      - name: Strict cross-arch compiler checks (-D warnings)
+        run: just check-all
+
+      - name: Verify C11 / C++20 SDK headers
+        run: just check-c-header
+
+      - name: Run workspace host unit tests
+        run: cargo test
+
+      - name: Run host stone-cli unit tests
+        run: cargo test --manifest-path tools/stone-cli/Cargo.toml
+
+  qemu-x86_64:
+    name: QEMU x86_64 (VT-d, SMP 4)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+          components: llvm-tools
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Install QEMU x86_64 & OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf
+
+      - name: Run x86_64 QEMU integration suite
+        run: ./scripts/test-qemu.sh x86_64
+
+  qemu-aarch64:
+    name: QEMU aarch64 (SMMUv3, Limine + Direct boot)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-none
+          components: llvm-tools
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Install QEMU aarch64 & AAVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-efi-aarch64
+
+      - name: Run aarch64 QEMU Limine integration suite
+        run: ./scripts/test-qemu.sh aarch64
+
+      - name: Run aarch64 direct -kernel boot test
+        run: ./scripts/test-qemu-direct.sh aarch64
+
+  qemu-riscv64:
+    name: QEMU riscv64 (RISC-V IOMMU, Limine + OpenSBI Direct boot)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: riscv64gc-unknown-none-elf
+          components: llvm-tools
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Install QEMU riscv64, OpenSBI & UEFI firmware
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-misc opensbi qemu-efi-riscv64
+
+      - name: Run riscv64 QEMU Limine integration suite
+        run: ./scripts/test-qemu.sh riscv64
+
+      - name: Run riscv64 direct OpenSBI -kernel boot test
+        run: ./scripts/test-qemu-direct.sh riscv64

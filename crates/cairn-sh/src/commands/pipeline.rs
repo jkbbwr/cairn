@@ -1,4 +1,5 @@
-//! Shell pipelines (`|`), output redirection (`>` / `>>`), and stream filters (`grep`, `head`, `tail`, `wc`).
+//! Shell pipelines (`|`), redirections (`<`, `>`, `>>`, `2>`, `2>>`, `2>&1`),
+//! and stream filters (`grep`, `head`, `tail`, `wc`).
 
 use alloc::format;
 use alloc::string::String;
@@ -10,32 +11,69 @@ use cairn_abi::{CapId, TrustTier};
 use crate::highlight::{BOLD_RED, DIM_GRAY, RESET};
 use crate::{ShellDomainEntry, ShellHost, errno_name};
 
-use super::{MAX_CAT_BYTES, ShellPrivilege, ShellState, parse_args};
+use super::util_cmds::{is_fs_target, resolve_path};
+use super::{MAX_CAT_BYTES, ShellPrivilege, ShellState, env_cmds};
 
-/// Wrapper around any [`ShellHost`] that captures stdout (including standalone ELF output
-/// via `exec_program_capture`) into an in-memory buffer for `|` pipelines and `>`/`>>` redirection.
+/// Wrapper around any [`ShellHost`] that selectively captures stdout and/or stderr
+/// for `|` pipelines and `>`/`>>`/`2>`/`2>>`/`2>&1` redirection.
 pub(super) struct CaptureHost<'a, H: ShellHost> {
     inner: &'a mut H,
-    captured: String,
+    capture_stdout: bool,
+    capture_stderr: bool,
+    merge_stderr_to_stdout: bool,
+    captured_out: String,
+    captured_err: String,
 }
 
 impl<'a, H: ShellHost> CaptureHost<'a, H> {
-    pub(super) fn new(inner: &'a mut H) -> Self {
+    pub(super) fn new(
+        inner: &'a mut H,
+        capture_stdout: bool,
+        capture_stderr: bool,
+        merge_stderr_to_stdout: bool,
+    ) -> Self {
         Self {
             inner,
-            captured: String::new(),
+            capture_stdout,
+            capture_stderr,
+            merge_stderr_to_stdout,
+            captured_out: String::new(),
+            captured_err: String::new(),
         }
     }
 
-    pub(super) fn into_captured(self) -> String {
-        self.captured
+    pub(super) fn into_captured(self) -> (String, String) {
+        (self.captured_out, self.captured_err)
     }
 }
 
 impl<H: ShellHost> ShellHost for CaptureHost<'_, H> {
     fn write_str(&mut self, s: &str) {
-        self.captured.push_str(s);
+        if self.capture_stdout {
+            self.captured_out.push_str(s);
+        } else {
+            self.inner.write_str(s);
+        }
     }
+
+    fn write_err(&mut self, s: &str) {
+        if self.merge_stderr_to_stdout {
+            if self.capture_stdout {
+                self.captured_out.push_str(s);
+            } else {
+                self.inner.write_str(s);
+            }
+        } else if self.capture_stderr {
+            self.captured_err.push_str(s);
+        } else {
+            self.inner.write_err(s);
+        }
+    }
+
+    fn is_interactive(&self) -> bool {
+        !self.capture_stdout && self.inner.is_interactive()
+    }
+
     fn read_byte(&mut self) -> Option<u8> {
         self.inner.read_byte()
     }
@@ -223,8 +261,12 @@ impl<H: ShellHost> ShellHost for CaptureHost<'_, H> {
         args: &[&str],
         props: &[(&str, &str)],
     ) -> Result<Option<i64>, i64> {
-        self.inner
-            .exec_program_capture(name, args, props, &mut self.captured)
+        if self.capture_stdout {
+            self.inner
+                .exec_program_capture(name, args, props, &mut self.captured_out)
+        } else {
+            self.inner.exec_program_with_props(name, args, props)
+        }
     }
     fn exec_program_capture(
         &mut self,
@@ -243,6 +285,9 @@ impl<H: ShellHost> ShellHost for CaptureHost<'_, H> {
         props: &[(&str, &str)],
     ) -> Result<Option<(CapId, u32)>, i64> {
         self.inner.spawn_background(name, args, props)
+    }
+    fn wait_domain(&mut self, cap_id: CapId) -> Result<i32, i64> {
+        self.inner.wait_domain(cap_id)
     }
     fn inspect_domain_env(&mut self, target: &str) -> Result<Vec<(String, String)>, i64> {
         self.inner.inspect_domain_env(target)
@@ -270,8 +315,27 @@ pub(super) enum Redirect {
     Append(String),
 }
 
-/// Split a shell line on unquoted `|` into pipeline stages, plus optional trailing `>`/`>>` redirect.
-pub(super) fn split_pipeline_and_redirect(line: &str) -> (Vec<String>, Option<Redirect>) {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum StderrRedirect {
+    ToStdout,
+    File(Redirect),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct StageRedirects {
+    pub(super) stdin: Option<String>,
+    pub(super) stdout: Option<Redirect>,
+    pub(super) stderr: Option<StderrRedirect>,
+}
+
+impl StageRedirects {
+    pub(super) fn is_empty(&self) -> bool {
+        self.stdin.is_none() && self.stdout.is_none() && self.stderr.is_none()
+    }
+}
+
+/// Split a single pipeline command line on unquoted `|` characters into stages.
+pub(super) fn split_pipeline_stages(line: &str) -> Vec<String> {
     let mut stages = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
@@ -307,60 +371,195 @@ pub(super) fn split_pipeline_and_redirect(line: &str) -> (Vec<String>, Option<Re
         cur.push(ch);
     }
     stages.push(cur);
+    stages
+}
 
-    // Check trailing `>` or `>>` outside quotes on the last stage.
-    let mut redirect = None;
-    if let Some(last) = stages.last_mut() {
-        let mut s_single = false;
-        let mut s_double = false;
-        let mut s_esc = false;
-        let mut redir_pos: Option<(usize, bool)> = None;
-        let bytes = last.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if s_esc {
-                s_esc = false;
-                i += 1;
-                continue;
-            }
-            if b == b'\\' && !s_single {
-                s_esc = true;
-                i += 1;
-                continue;
-            }
-            if b == b'\'' && !s_double {
-                s_single = !s_single;
-                i += 1;
-                continue;
-            }
-            if b == b'"' && !s_single {
-                s_double = !s_double;
-                i += 1;
-                continue;
-            }
-            if b == b'>' && !s_single && !s_double {
-                let append = bytes.get(i + 1) == Some(&b'>');
-                redir_pos = Some((i, append));
-                break;
-            }
-            i += 1;
+/// Extract `< path`, `> path`, `>> path`, `2> path`, `2>> path`, and `2>&1` redirections
+/// from a single pipeline stage (respecting quotes) and return `(cleaned_stage, redirects)`.
+pub(super) fn extract_stage_redirects(stage: &str, state: &ShellState) -> (String, StageRedirects) {
+    let bytes = stage.as_bytes();
+    let len = bytes.len();
+    let mut cleaned = String::with_capacity(len);
+    let mut redir = StageRedirects::default();
+
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if escape {
+            let ch = stage[i..].chars().next().unwrap();
+            cleaned.push(ch);
+            i += ch.len_utf8();
+            escape = false;
+            continue;
         }
-        if let Some((pos, append)) = redir_pos {
-            let target_raw = &last[pos + if append { 2 } else { 1 }..];
-            let target_tokens = parse_args(target_raw);
-            if let Some(target) = target_tokens.into_iter().next() {
-                last.truncate(pos);
-                redirect = Some(if append {
-                    Redirect::Append(target)
+        if b == b'\\' && !in_single {
+            cleaned.push('\\');
+            escape = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            cleaned.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            cleaned.push('"');
+            i += 1;
+            continue;
+        }
+
+        if !in_single && !in_double {
+            let at_boundary = i == 0 || bytes[i - 1].is_ascii_whitespace();
+            let rem = &bytes[i..];
+
+            if at_boundary && rem.starts_with(b"2>&1") {
+                let after = i + 4;
+                if after == len || bytes[after].is_ascii_whitespace() {
+                    redir.stderr = Some(StderrRedirect::ToStdout);
+                    i = after;
+                    continue;
+                }
+            }
+            if at_boundary && rem.starts_with(b"2>>") {
+                if let Some((target, next_i)) = consume_redirect_target(stage, i + 3, state) {
+                    redir.stderr = Some(StderrRedirect::File(Redirect::Append(target)));
+                    i = next_i;
+                    continue;
+                }
+            }
+            if at_boundary && rem.starts_with(b"2>") {
+                if let Some((target, next_i)) = consume_redirect_target(stage, i + 2, state) {
+                    redir.stderr = Some(StderrRedirect::File(Redirect::Overwrite(target)));
+                    i = next_i;
+                    continue;
+                }
+            }
+            if rem.starts_with(b">>") {
+                if let Some((target, next_i)) = consume_redirect_target(stage, i + 2, state) {
+                    redir.stdout = Some(Redirect::Append(target));
+                    i = next_i;
+                    continue;
+                }
+            }
+            if b == b'>' {
+                if let Some((target, next_i)) = consume_redirect_target(stage, i + 1, state) {
+                    redir.stdout = Some(Redirect::Overwrite(target));
+                    i = next_i;
+                    continue;
+                }
+            }
+            if b == b'<' {
+                if let Some((target, next_i)) = consume_redirect_target(stage, i + 1, state) {
+                    redir.stdin = Some(target);
+                    i = next_i;
+                    continue;
+                }
+            }
+        }
+
+        let ch = stage[i..].chars().next().unwrap();
+        cleaned.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (cleaned, redir)
+}
+
+fn consume_redirect_target(
+    stage: &str,
+    mut pos: usize,
+    state: &ShellState,
+) -> Option<(String, usize)> {
+    let bytes = stage.as_bytes();
+    let len = bytes.len();
+    while pos < len && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if pos >= len {
+        return None;
+    }
+
+    let mut out = String::new();
+    let mut quote: Option<u8> = None;
+    let mut had_any = false;
+    while pos < len {
+        let b = bytes[pos];
+        match quote {
+            Some(q) => {
+                if q == b'"' && b == b'\\' && pos + 1 < len {
+                    pos += 1;
+                    let ch = stage[pos..].chars().next().unwrap();
+                    out.push(ch);
+                    pos += ch.len_utf8();
+                } else if b == q {
+                    quote = None;
+                    pos += 1;
                 } else {
-                    Redirect::Overwrite(target)
-                });
+                    let ch = stage[pos..].chars().next().unwrap();
+                    if q == b'\'' {
+                        out.push(ch);
+                        pos += ch.len_utf8();
+                    } else {
+                        // Collect double-quoted chunk up to next quote/escape for var expansion.
+                        let chunk_start = pos;
+                        while pos < len && bytes[pos] != b'"' && bytes[pos] != b'\\' {
+                            pos += 1;
+                        }
+                        out.push_str(&env_cmds::expand_session_vars(
+                            &stage[chunk_start..pos],
+                            state,
+                        ));
+                    }
+                }
+            }
+            None => {
+                if b.is_ascii_whitespace() || b == b'<' || b == b'>' {
+                    break;
+                }
+                if b == b'\'' || b == b'"' {
+                    quote = Some(b);
+                    had_any = true;
+                    pos += 1;
+                } else if b == b'\\' && pos + 1 < len {
+                    pos += 1;
+                    let ch = stage[pos..].chars().next().unwrap();
+                    out.push(ch);
+                    had_any = true;
+                    pos += ch.len_utf8();
+                } else {
+                    let chunk_start = pos;
+                    while pos < len
+                        && !bytes[pos].is_ascii_whitespace()
+                        && bytes[pos] != b'\''
+                        && bytes[pos] != b'"'
+                        && bytes[pos] != b'\\'
+                        && bytes[pos] != b'<'
+                        && bytes[pos] != b'>'
+                    {
+                        pos += 1;
+                    }
+                    out.push_str(&env_cmds::expand_session_vars(
+                        &stage[chunk_start..pos],
+                        state,
+                    ));
+                    had_any = true;
+                }
             }
         }
     }
 
-    (stages, redirect)
+    if had_any && !out.is_empty() {
+        Some((out, pos))
+    } else {
+        None
+    }
 }
 
 pub(super) fn write_redirect_output<H: ShellHost>(
@@ -368,16 +567,18 @@ pub(super) fn write_redirect_output<H: ShellHost>(
     state: &ShellState,
     redirect: &Redirect,
     data: &str,
-) {
+) -> bool {
     let bytes = data.as_bytes();
     match redirect {
-        Redirect::Overwrite(target) => {
+        Redirect::Overwrite(raw_target) => {
+            let target = resolve_path(state, raw_target);
             if target.starts_with("/ext4/") {
-                if let Err(e) = host.ext4_write(target, bytes) {
-                    host.write_str(&format!(
+                if let Err(e) = host.ext4_write(&target, bytes) {
+                    host.write_err(&format!(
                         "{BOLD_RED}redirect:{RESET} write '{target}' failed: {} ({e})\n",
                         errno_name(e)
                     ));
+                    return false;
                 }
             } else {
                 let scope_refs: Vec<(&str, &str)> = state
@@ -385,53 +586,66 @@ pub(super) fn write_redirect_output<H: ShellHost>(
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str()))
                     .collect();
-                if let Err(e) = host.store_put(target, &scope_refs, bytes) {
-                    host.write_str(&format!(
+                if let Err(e) = host.store_put(&target, &scope_refs, bytes) {
+                    host.write_err(&format!(
                         "{BOLD_RED}redirect:{RESET} store put '{target}' failed: {} ({e})\n",
                         errno_name(e)
                     ));
+                    return false;
                 }
             }
+            true
         }
-        Redirect::Append(target) => {
+        Redirect::Append(raw_target) => {
+            let target = resolve_path(state, raw_target);
             if target.starts_with("/ext4/") {
-                let mut combined = host.fs_cat(target, MAX_CAT_BYTES).unwrap_or_default();
+                let mut combined = host.fs_cat(&target, MAX_CAT_BYTES).unwrap_or_default();
                 combined.extend_from_slice(bytes);
-                if let Err(e) = host.ext4_write(target, &combined) {
-                    host.write_str(&format!(
+                if let Err(e) = host.ext4_write(&target, &combined) {
+                    host.write_err(&format!(
                         "{BOLD_RED}redirect:{RESET} append '{target}' failed: {} ({e})\n",
                         errno_name(e)
                     ));
+                    return false;
                 }
-            } else if host.store_append(target, bytes).is_err() {
+            } else if host.store_append(&target, bytes).is_err() {
                 let scope_refs: Vec<(&str, &str)> = state
                     .scope
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str()))
                     .collect();
-                if let Err(e) = host.store_put(target, &scope_refs, bytes) {
-                    host.write_str(&format!(
+                if let Err(e) = host.store_put(&target, &scope_refs, bytes) {
+                    host.write_err(&format!(
                         "{BOLD_RED}redirect:{RESET} store append '{target}' failed: {} ({e})\n",
                         errno_name(e)
                     ));
+                    return false;
                 }
             }
+            true
         }
     }
 }
 
-fn read_text_source<H: ShellHost>(
+pub(super) fn read_text_source<H: ShellHost>(
     host: &mut H,
+    state: &ShellState,
     target: Option<&str>,
     stdin: Option<&str>,
 ) -> Result<String, String> {
-    if let Some(t) = target {
-        let bytes = if t.starts_with('/') {
-            host.fs_cat(t, MAX_CAT_BYTES)
-                .map_err(|e| format!("cannot read '{t}': {} ({e})", errno_name(e)))?
+    if let Some(raw) = target {
+        if raw == "-"
+            && let Some(piped) = stdin
+        {
+            return Ok(String::from(piped));
+        }
+        let resolved = resolve_path(state, raw);
+        let bytes = if is_fs_target(&resolved) {
+            host.fs_cat(&resolved, MAX_CAT_BYTES)
+                .map_err(|e| format!("cannot read '{resolved}': {} ({e})", errno_name(e)))?
         } else {
-            host.store_get(t)
-                .map_err(|e| format!("cannot read '{t}': {} ({e})", errno_name(e)))?
+            host.store_get(&resolved)
+                .map_err(|e| format!("cannot read '{resolved}': {} ({e})", errno_name(e)))?
         };
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     } else if let Some(piped) = stdin {
@@ -441,7 +655,7 @@ fn read_text_source<H: ShellHost>(
     }
 }
 
-fn strip_ansi(s: &str) -> String {
+pub(super) fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -459,28 +673,58 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-pub(super) fn cmd_grep<H: ShellHost>(host: &mut H, args: &[String], stdin: Option<&str>) {
+pub(super) fn cmd_grep<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    args: &[String],
+    stdin: Option<&str>,
+) -> i64 {
     let mut ignore_case = false;
     let mut invert = false;
     let mut line_numbers = false;
+    let mut count_only = false;
     let mut positional: Vec<&str> = Vec::new();
+    let mut stop_flags = false;
+
     for a in args {
-        match a.as_str() {
-            "-i" => ignore_case = true,
-            "-v" => invert = true,
-            "-n" => line_numbers = true,
-            _ => positional.push(a.as_str()),
+        if !stop_flags && a == "--" {
+            stop_flags = true;
+            continue;
+        }
+        if !stop_flags && a.starts_with('-') && a.len() >= 2 && a != "-" {
+            let mut valid = true;
+            for ch in a[1..].chars() {
+                match ch {
+                    'i' => ignore_case = true,
+                    'v' => invert = true,
+                    'n' => line_numbers = true,
+                    'c' => count_only = true,
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if !valid {
+                host.write_err(&format!(
+                    "{BOLD_RED}grep:{RESET} unknown flag '{a}' (supported: -i -v -n -c)\n"
+                ));
+                return 2;
+            }
+        } else {
+            positional.push(a.as_str());
         }
     }
+
     let Some(&pattern) = positional.first() else {
-        host.write_str("usage: grep [-i] [-v] [-n] <pattern> [target]\n");
-        return;
+        host.write_err("usage: grep [-i] [-v] [-n] [-c] <pattern> [target]\n");
+        return 2;
     };
-    let text = match read_text_source(host, positional.get(1).copied(), stdin) {
+    let text = match read_text_source(host, state, positional.get(1).copied(), stdin) {
         Ok(t) => t,
         Err(msg) => {
-            host.write_str(&format!("{BOLD_RED}grep:{RESET} {msg}\n"));
-            return;
+            host.write_err(&format!("{BOLD_RED}grep:{RESET} {msg}\n"));
+            return 2;
         }
     };
     let pat_cmp = if ignore_case {
@@ -489,6 +733,7 @@ pub(super) fn cmd_grep<H: ShellHost>(host: &mut H, args: &[String], stdin: Optio
         String::from(pattern)
     };
     let mut out = String::new();
+    let mut matches = 0usize;
     for (idx, line) in text.lines().enumerate() {
         let plain = strip_ansi(line);
         let matched = if ignore_case {
@@ -497,14 +742,21 @@ pub(super) fn cmd_grep<H: ShellHost>(host: &mut H, args: &[String], stdin: Optio
             plain.contains(&pat_cmp)
         };
         if matched ^ invert {
-            if line_numbers {
-                let _ = writeln!(out, "{DIM_GRAY}{}:{RESET}{line}", idx + 1);
-            } else {
-                let _ = writeln!(out, "{line}");
+            matches += 1;
+            if !count_only {
+                if line_numbers {
+                    let _ = writeln!(out, "{DIM_GRAY}{}:{RESET}{line}", idx + 1);
+                } else {
+                    let _ = writeln!(out, "{line}");
+                }
             }
         }
     }
+    if count_only {
+        let _ = writeln!(out, "{matches}");
+    }
     host.write_str(&out);
+    if matches > 0 { 0 } else { 1 }
 }
 
 fn parse_n_flag_and_target<'a>(
@@ -532,19 +784,24 @@ fn parse_n_flag_and_target<'a>(
     Ok((n, target))
 }
 
-pub(super) fn cmd_head<H: ShellHost>(host: &mut H, args: &[String], stdin: Option<&str>) {
+pub(super) fn cmd_head<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    args: &[String],
+    stdin: Option<&str>,
+) -> i64 {
     let (n, target) = match parse_n_flag_and_target(args, 10) {
         Ok(v) => v,
         Err(msg) => {
-            host.write_str(&format!("{BOLD_RED}head:{RESET} {msg}\n"));
-            return;
+            host.write_err(&format!("{BOLD_RED}head:{RESET} {msg}\n"));
+            return 1;
         }
     };
-    let text = match read_text_source(host, target, stdin) {
+    let text = match read_text_source(host, state, target, stdin) {
         Ok(t) => t,
         Err(msg) => {
-            host.write_str(&format!("{BOLD_RED}head:{RESET} {msg}\n"));
-            return;
+            host.write_err(&format!("{BOLD_RED}head:{RESET} {msg}\n"));
+            return 1;
         }
     };
     let mut out = String::new();
@@ -552,21 +809,27 @@ pub(super) fn cmd_head<H: ShellHost>(host: &mut H, args: &[String], stdin: Optio
         let _ = writeln!(out, "{line}");
     }
     host.write_str(&out);
+    0
 }
 
-pub(super) fn cmd_tail<H: ShellHost>(host: &mut H, args: &[String], stdin: Option<&str>) {
+pub(super) fn cmd_tail<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    args: &[String],
+    stdin: Option<&str>,
+) -> i64 {
     let (n, target) = match parse_n_flag_and_target(args, 10) {
         Ok(v) => v,
         Err(msg) => {
-            host.write_str(&format!("{BOLD_RED}tail:{RESET} {msg}\n"));
-            return;
+            host.write_err(&format!("{BOLD_RED}tail:{RESET} {msg}\n"));
+            return 1;
         }
     };
-    let text = match read_text_source(host, target, stdin) {
+    let text = match read_text_source(host, state, target, stdin) {
         Ok(t) => t,
         Err(msg) => {
-            host.write_str(&format!("{BOLD_RED}tail:{RESET} {msg}\n"));
-            return;
+            host.write_err(&format!("{BOLD_RED}tail:{RESET} {msg}\n"));
+            return 1;
         }
     };
     let lines: Vec<&str> = text.lines().collect();
@@ -576,9 +839,15 @@ pub(super) fn cmd_tail<H: ShellHost>(host: &mut H, args: &[String], stdin: Optio
         let _ = writeln!(out, "{line}");
     }
     host.write_str(&out);
+    0
 }
 
-pub(super) fn cmd_wc<H: ShellHost>(host: &mut H, args: &[String], stdin: Option<&str>) {
+pub(super) fn cmd_wc<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    args: &[String],
+    stdin: Option<&str>,
+) -> i64 {
     let mut lines_only = false;
     let mut words_only = false;
     let mut bytes_only = false;
@@ -591,11 +860,11 @@ pub(super) fn cmd_wc<H: ShellHost>(host: &mut H, args: &[String], stdin: Option<
             _ => target = Some(a.as_str()),
         }
     }
-    let text = match read_text_source(host, target, stdin) {
+    let text = match read_text_source(host, state, target, stdin) {
         Ok(t) => t,
         Err(msg) => {
-            host.write_str(&format!("{BOLD_RED}wc:{RESET} {msg}\n"));
-            return;
+            host.write_err(&format!("{BOLD_RED}wc:{RESET} {msg}\n"));
+            return 1;
         }
     };
     let lc = text.lines().count();
@@ -610,4 +879,5 @@ pub(super) fn cmd_wc<H: ShellHost>(host: &mut H, args: &[String], stdin: Option<
     } else {
         host.write_str(&format!("{lc:>7} {wc:>7} {bc:>7}\n"));
     }
+    0
 }

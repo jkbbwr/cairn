@@ -135,6 +135,79 @@ impl ProcIo for ShellProcIo<'_> {
         Ok(copied)
     }
 
+    fn poll_ctrl_c(&mut self, sys: &mut SystemRing, next_ud: &mut u64) -> bool {
+        if *self.rx_head > 0 {
+            let rem = self.rx_len.saturating_sub(*self.rx_head);
+            if rem > 0 {
+                self.rx_buf.copy_within(*self.rx_head..*self.rx_len, 0);
+            }
+            *self.rx_head = 0;
+            *self.rx_len = rem;
+        }
+
+        let avail = self.rx_buf.len().saturating_sub(*self.rx_len);
+        if avail > 0 {
+            let mut read_via_tty = false;
+            if let Some((tty, _, _)) = self.tty.as_mut() {
+                if let Ok(n) = tty.read(sys, &mut self.rx_buf[*self.rx_len..]) {
+                    *self.rx_len += n;
+                    read_via_tty = true;
+                }
+            }
+            if !read_via_tty {
+                if let Ok(cqe) = submit_checked(sys, sqe_console_read_inline(bump_ud(next_ud))) {
+                    if cqe.result > 0 {
+                        let count = (cqe.result as usize).min(8).min(avail);
+                        let raw = cqe.aux64.to_le_bytes();
+                        self.rx_buf[*self.rx_len..*self.rx_len + count]
+                            .copy_from_slice(&raw[..count]);
+                        *self.rx_len += count;
+                    }
+                }
+            }
+        } else {
+            let mut tmp = [0u8; 8];
+            let n = if let Some((tty, _, _)) = self.tty.as_mut() {
+                tty.read(sys, &mut tmp).unwrap_or(0)
+            } else if let Ok(cqe) = submit_checked(sys, sqe_console_read_inline(bump_ud(next_ud))) {
+                if cqe.result > 0 {
+                    let count = (cqe.result as usize).min(8);
+                    tmp[..count].copy_from_slice(&cqe.aux64.to_le_bytes()[..count]);
+                    count
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            if tmp[..n].contains(&0x03) {
+                *self.rx_head = 0;
+                *self.rx_len = 0;
+                return true;
+            }
+        }
+
+        if let Some(pos) = self.rx_buf[*self.rx_head..*self.rx_len]
+            .iter()
+            .position(|&b| b == 0x03)
+        {
+            *self.rx_head += pos + 1;
+            return true;
+        }
+        false
+    }
+
+    fn write_interrupt_notice(&mut self, sys: &mut SystemRing, next_ud: &mut u64) {
+        if let Some((tty, _, _)) = self.tty.as_mut() {
+            if tty.write(sys, b"^C\r\n").is_ok() {
+                return;
+            }
+        }
+        let mut console = Console::new(sys, self.slab, next_ud);
+        let _ = console.write_str("^C\r\n");
+        console.flush();
+    }
+
     fn store_get(
         &mut self,
         sys: &mut SystemRing,

@@ -7,6 +7,10 @@ use crate::rt::{try_with_runtime, with_runtime};
 
 /// Maximum single-RPC payload size (shared `BufferSlab` slot capacity).
 pub fn max_transfer_size() -> usize {
+    #[cfg(not(target_os = "none"))]
+    if crate::mock::with_active_mock(|_| ()).is_some() {
+        return 4096;
+    }
     with_runtime(|rt| {
         rt.proc
             .as_ref()
@@ -78,6 +82,10 @@ pub(crate) fn compute_seek_offset(
 
 /// List directory entries at `path` (e.g. `"/ext4"`, `"/boot"`, or `"/"`).
 pub fn read_dir(path: &str) -> Result<Vec<DirEntry>> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(res) = crate::mock::with_active_mock(|m| m.fs_read_dir(path)) {
+        return res;
+    }
     try_with_runtime(|rt| {
         let proc = rt
             .proc
@@ -95,6 +103,10 @@ pub fn read_dir(path: &str) -> Result<Vec<DirEntry>> {
 
 /// Create a directory at `path` (requires writable `/ext4/...` path).
 pub fn create_dir(path: &str) -> Result<()> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(res) = crate::mock::with_active_mock(|m| m.fs_create_dir(path)) {
+        return res;
+    }
     try_with_runtime(|rt| {
         let proc = rt
             .proc
@@ -107,6 +119,10 @@ pub fn create_dir(path: &str) -> Result<()> {
 
 /// Remove a file or empty directory at `path` (requires writable `/ext4/...` path).
 pub fn remove(path: &str) -> Result<()> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(res) = crate::mock::with_active_mock(|m| m.fs_remove(path)) {
+        return res;
+    }
     try_with_runtime(|rt| {
         let proc = rt
             .proc
@@ -119,6 +135,10 @@ pub fn remove(path: &str) -> Result<()> {
 
 /// Query file or directory metadata for `path`.
 pub fn metadata(path: &str) -> Result<Metadata> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(res) = crate::mock::with_active_mock(|m| m.fs_metadata(path)) {
+        return res;
+    }
     try_with_runtime(|rt| {
         let proc = rt
             .proc
@@ -137,6 +157,10 @@ pub fn metadata(path: &str) -> Result<Metadata> {
 
 /// Returns `true` if a file or directory exists at `path`.
 pub fn exists(path: &str) -> bool {
+    #[cfg(not(target_os = "none"))]
+    if let Some(res) = crate::mock::with_active_mock(|m| m.fs_metadata(path).is_ok()) {
+        return res;
+    }
     try_with_runtime(|rt| {
         let proc = rt
             .proc
@@ -189,6 +213,12 @@ impl File {
         }
         let offset = self.pos;
         let path = self.path.as_str();
+        #[cfg(not(target_os = "none"))]
+        if let Some(res) = crate::mock::with_active_mock(|m| m.fs_read_at(path, offset, buf)) {
+            let n = res?;
+            self.pos = self.pos.saturating_add(n as u64);
+            return Ok(n);
+        }
         let n = try_with_runtime(|rt| {
             let proc = rt
                 .proc
@@ -235,6 +265,12 @@ impl File {
         }
         let offset = self.pos;
         let path = self.path.as_str();
+        #[cfg(not(target_os = "none"))]
+        if let Some(res) = crate::mock::with_active_mock(|m| m.fs_write_at(path, offset, buf)) {
+            let written = res?;
+            self.pos = self.pos.saturating_add(written as u64);
+            return Ok(written);
+        }
         let written = try_with_runtime(|rt| {
             let proc = rt
                 .proc
@@ -293,6 +329,10 @@ impl File {
 /// Read a file at `path` (e.g. `"/ext4/notes.txt"` or `"/boot/README.TXT"`), streaming
 /// seamlessly across multiple slab chunks for files larger than 4 KiB.
 pub fn read(path: &str) -> Result<Vec<u8>> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(res) = crate::mock::with_active_mock(|m| m.fs_read(path)) {
+        return res;
+    }
     try_with_runtime(|rt| {
         let proc = rt
             .proc
@@ -328,6 +368,10 @@ pub fn read_to_string(path: &str) -> Result<String> {
 /// Write `data` to `path` (e.g. `"/ext4/notes.txt"`), streaming across multiple slab chunks
 /// cleanly for files larger than 4 KiB.
 pub fn write(path: &str, data: &[u8]) -> Result<()> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(res) = crate::mock::with_active_mock(|m| m.fs_write(path, data)) {
+        return res;
+    }
     try_with_runtime(|rt| {
         let proc = rt
             .proc

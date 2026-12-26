@@ -62,6 +62,7 @@ pub struct StoneManifest {
     pub caps: String,
     pub description: String,
     pub entry: String,
+    pub depends: Vec<String>,
 }
 
 impl StoneManifest {
@@ -89,6 +90,25 @@ impl StoneManifest {
             out.push_str(v);
             out.push('\n');
         }
+        if !self.depends.is_empty() {
+            out.push_str("depends=");
+            for (idx, dep) in self.depends.iter().enumerate() {
+                if dep.is_empty()
+                    || dep.contains('\n')
+                    || dep.contains('\r')
+                    || dep.contains('\0')
+                    || dep.contains(',')
+                    || dep.contains(char::is_whitespace)
+                {
+                    return Err("manifest depends contains invalid package name");
+                }
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(dep);
+            }
+            out.push('\n');
+        }
         Ok(out)
     }
 
@@ -102,6 +122,7 @@ impl StoneManifest {
             caps: String::new(),
             description: String::new(),
             entry: String::new(),
+            depends: Vec::new(),
         };
 
         for line in raw.lines() {
@@ -119,6 +140,15 @@ impl StoneManifest {
                 "caps" => manifest.caps = String::from(val),
                 "description" => manifest.description = String::from(val),
                 "entry" => manifest.entry = String::from(val),
+                "depends" => {
+                    manifest.depends.clear();
+                    for part in val.split(',') {
+                        let trimmed = part.trim();
+                        if !trimmed.is_empty() {
+                            manifest.depends.push(String::from(trimmed));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -332,6 +362,31 @@ pub fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0F) as usize] as char);
     }
     out
+}
+
+/// Decode a 64-character hexadecimal string into a 32-byte array.
+pub fn hex_decode_32(hex: &str) -> Result<[u8; 32], &'static str> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return Err("expected 64 hexadecimal characters (32 bytes)");
+    }
+    let mut out = [0u8; 32];
+    for (i, chunk) in bytes.chunks_exact(2).enumerate() {
+        let hi = match chunk[0] {
+            b'0'..=b'9' => chunk[0] - b'0',
+            b'a'..=b'f' => chunk[0] - b'a' + 10,
+            b'A'..=b'F' => chunk[0] - b'A' + 10,
+            _ => return Err("invalid hexadecimal character"),
+        };
+        let lo = match chunk[1] {
+            b'0'..=b'9' => chunk[1] - b'0',
+            b'a'..=b'f' => chunk[1] - b'a' + 10,
+            b'A'..=b'F' => chunk[1] - b'A' + 10,
+            _ => return Err("invalid hexadecimal character"),
+        };
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
 }
 
 /// Shorten a string to at most `max_bytes` bytes on a valid UTF-8 boundary for table columns.

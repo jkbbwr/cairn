@@ -19,6 +19,11 @@ pub fn fill_bytes(dst: &mut [u8]) {
         return;
     }
 
+    #[cfg(not(target_os = "none"))]
+    if crate::mock::with_active_mock(|m| m.fill_random(dst)).is_some() {
+        return;
+    }
+
     let filled_from_kernel = with_runtime(|rt| {
         let mut offset = 0usize;
         while offset < dst.len() {

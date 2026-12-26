@@ -19,7 +19,7 @@ const MAX_SPAWN_ENV: usize = 32;
 
 /// Dispatches one `cairn.proc.v1` SQE from a child program and returns `(reply_cqe, exited)`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn dispatch_proc_sqe<IO: ProcIo>(
+pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
     sqe: Sqe,
     slab: &mut SlabView,
     inflight: &mut InflightSlotSet,

@@ -27,6 +27,8 @@ extern crate alloc;
 
 pub mod async_mod;
 pub mod error;
+#[cfg(not(target_os = "none"))]
+pub mod mock;
 #[doc(hidden)]
 pub mod rt;
 pub mod std_mod;

@@ -66,6 +66,9 @@ struct MockHost {
     log_calls: Vec<(String, usize)>,
     exec_calls: Vec<(String, Vec<String>)>,
     exec_props: Vec<Vec<(String, String)>>,
+    fs_ls_calls: Vec<String>,
+    wait_domain_calls: Vec<CapId>,
+    wait_domain_result: Option<Result<i32, i64>>,
 }
 
 impl MockHost {
@@ -167,6 +170,9 @@ impl MockHost {
             log_calls: Vec::new(),
             exec_calls: Vec::new(),
             exec_props: Vec::new(),
+            fs_ls_calls: Vec::new(),
+            wait_domain_calls: Vec::new(),
+            wait_domain_result: None,
         }
     }
 
@@ -345,6 +351,7 @@ impl ShellHost for MockHost {
     }
 
     fn fs_ls(&mut self, path: &str) -> Result<Vec<ShellFsEntry>, i64> {
+        self.fs_ls_calls.push(path.into());
         if path.starts_with("/ext4") {
             let norm = path.trim_end_matches('/');
             if !self.ext4_dirs.iter().any(|d| d == norm) {
@@ -765,6 +772,11 @@ impl ShellHost for MockHost {
             "edit" => Ok(Some(0)),
             _ => Ok(None),
         }
+    }
+
+    fn wait_domain(&mut self, cap_id: CapId) -> Result<i32, i64> {
+        self.wait_domain_calls.push(cap_id);
+        self.wait_domain_result.unwrap_or(Ok(0))
     }
 
     fn inspect_domain_env(&mut self, target: &str) -> Result<Vec<(String, String)>, i64> {
@@ -1762,23 +1774,28 @@ fn job_control_background_jobs_fg_kill_and_ampersand_parsing() {
     assert!(out.contains("[2]"));
     assert!(out.contains("Done(0)"));
 
-    // `fg` defaults to running job [1]; `fg %2` reports completed job [2].
+    // `fg` waits on running job [1] via `wait_domain`, transitioning it to Done(code).
+    host.wait_domain_result = Some(Ok(0));
     exec_command_with_state(&mut host, &mut state, "fg");
     let out = host.take_out();
     assert!(out.contains("[1]"));
     assert!(out.contains("bgping"));
+    assert_eq!(host.wait_domain_calls.last().copied(), Some(CapId(12)));
+    assert_eq!(state.jobs[0].status, JobStatus::Done(0));
 
     exec_command_with_state(&mut host, &mut state, "fg %2");
     assert!(host.take_out().contains("already finished"));
 
-    // `kill %1` calls revoke_domain(5) (falling back to revoke_cap(@12)) and marks Killed.
-    exec_command_with_state(&mut host, &mut state, "kill %1");
+    // Spawn another background job [3] and verify `kill %3` calls revoke_domain(5) (falling back to revoke_cap(@12)).
+    exec_command_with_state(&mut host, &mut state, "spawn ping.elf --as bgping2 &");
+    let _ = host.take_out();
+    exec_command_with_state(&mut host, &mut state, "kill %3");
     let out = host.take_out();
     assert!(out.contains("killed"));
-    assert!(out.contains("[1]"));
+    assert!(out.contains("[3]"));
     assert!(host.revoke_domain_calls.contains(&5));
     assert!(host.revoked.contains(&CapId(12)));
-    assert_eq!(state.jobs[0].status, JobStatus::Killed);
+    assert_eq!(state.jobs[2].status, JobStatus::Killed);
 
     // `kill 2` (numeric domain_id for `blk0`) calls host.revoke_domain(2) -> revokes @7.
     exec_command_with_state(&mut host, &mut state, "kill 2");
@@ -1895,4 +1912,368 @@ fn date_sync_and_https_strict_vs_insecure() {
     assert!(host.take_out().contains("unknown flag"));
     exec_command(&mut host, "https");
     assert!(host.take_out().contains("usage: https"));
+}
+
+#[test]
+fn quoting_var_expansion_defaults_and_exit_status() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    exec_command_with_state(&mut host, &mut state, "set NAME=cairn");
+    exec_command_with_state(&mut host, &mut state, "EMPTY=");
+    let _ = host.take_out();
+
+    // Single quotes preserve `$VAR` literally; double quotes and unquoted expand!
+    exec_command_with_state(&mut host, &mut state, "echo 'literal $NAME ${NAME}'");
+    assert_eq!(host.take_out(), "literal $NAME ${NAME}\n");
+
+    exec_command_with_state(&mut host, &mut state, "echo \"hello $NAME\" $NAME");
+    assert_eq!(host.take_out(), "hello cairn cairn\n");
+
+    // `${VAR}`, `${VAR:-default}` (unset, empty, and set), and UTF-8 preservation.
+    exec_command_with_state(
+        &mut host,
+        &mut state,
+        "echo ${NAME} ${MISSING:-fallback} ${EMPTY:-empty_default} ${NAME:-unused} café",
+    );
+    assert_eq!(
+        host.take_out(),
+        "cairn fallback empty_default cairn café\n"
+    );
+
+    // `$?` tracks last command exit status.
+    exec_command_with_state(&mut host, &mut state, "echo ok");
+    let _ = host.take_out();
+    exec_command_with_state(&mut host, &mut state, "echo $?");
+    assert_eq!(host.take_out(), "0\n");
+
+    exec_command_with_state(&mut host, &mut state, "nonexistent_cmd_xyz");
+    let _ = host.take_out();
+    assert_eq!(state.last_exit_code, 127);
+    exec_command_with_state(&mut host, &mut state, "echo prev=$?");
+    assert_eq!(host.take_out(), "prev=127\n");
+}
+
+#[test]
+fn command_chaining_semicolon_and_or_respecting_quotes() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    // Semicolon always executes both commands.
+    exec_command_with_state(&mut host, &mut state, "echo first; echo second");
+    assert_eq!(host.take_out(), "first\nsecond\n");
+
+    // `&&` runs next only when prev exit == 0.
+    exec_command_with_state(&mut host, &mut state, "echo ok && echo ran");
+    assert_eq!(host.take_out(), "ok\nran\n");
+
+    exec_command_with_state(&mut host, &mut state, "cat /missing_file && echo should_not_run");
+    let out = host.take_out();
+    assert!(!out.contains("should_not_run"));
+
+    // `||` runs next only when prev exit != 0.
+    exec_command_with_state(&mut host, &mut state, "cat /missing_file || echo recovered");
+    let out = host.take_out();
+    assert!(out.contains("recovered"));
+    assert_eq!(state.last_exit_code, 0);
+
+    exec_command_with_state(&mut host, &mut state, "echo good || echo skipped");
+    assert_eq!(host.take_out(), "good\n");
+
+    // Quoted `;`, `&&`, `||` stay literal inside strings.
+    exec_command_with_state(&mut host, &mut state, "echo 'a; b && c || d'");
+    assert_eq!(host.take_out(), "a; b && c || d\n");
+}
+
+#[test]
+fn cwd_cd_pwd_and_relative_path_resolution() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    exec_command_with_state(&mut host, &mut state, "pwd");
+    assert_eq!(host.take_out(), "/\n");
+
+    exec_command_with_state(&mut host, &mut state, "mkdir /ext4/work");
+    exec_command_with_state(&mut host, &mut state, "cd /ext4/work");
+    assert_eq!(state.cwd, "/ext4/work");
+    let _ = host.take_out();
+
+    exec_command_with_state(&mut host, &mut state, "pwd");
+    assert_eq!(host.take_out(), "/ext4/work\n");
+
+    // Relative write, cat, ls, mkdir, cd sub, cd ..
+    exec_command_with_state(&mut host, &mut state, "write note.txt hello relative");
+    assert_eq!(state.last_exit_code, 0);
+    let _ = host.take_out();
+
+    exec_command_with_state(&mut host, &mut state, "cat note.txt");
+    assert_eq!(host.take_out(), "hello relative\n");
+
+    exec_command_with_state(&mut host, &mut state, "ls");
+    assert!(host.take_out().contains("note.txt"));
+
+    exec_command_with_state(&mut host, &mut state, "mkdir sub");
+    exec_command_with_state(&mut host, &mut state, "cd sub");
+    assert_eq!(state.cwd, "/ext4/work/sub");
+
+    exec_command_with_state(&mut host, &mut state, "cd ..");
+    assert_eq!(state.cwd, "/ext4/work");
+
+    exec_command_with_state(&mut host, &mut state, "cd /");
+    assert_eq!(state.cwd, "");
+    let _ = host.take_out();
+
+    // Nonexistent directory fails cleanly with exit code 1.
+    exec_command_with_state(&mut host, &mut state, "cd /ext4/does_not_exist");
+    assert_eq!(state.last_exit_code, 1);
+    assert!(host.take_out().contains("cd:"));
+}
+
+#[test]
+fn glob_expansion_ext4_and_store_respecting_quotes() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    exec_command_with_state(&mut host, &mut state, "write /ext4/a.txt alpha");
+    exec_command_with_state(&mut host, &mut state, "write /ext4/b.txt beta");
+    exec_command_with_state(&mut host, &mut state, "write /ext4/c.log gamma");
+    exec_command_with_state(&mut host, &mut state, "put doc1.md one");
+    exec_command_with_state(&mut host, &mut state, "put doc2.md two");
+    exec_command_with_state(&mut host, &mut state, "put other.txt three");
+    let _ = host.take_out();
+
+    // Glob over `/ext4/*.txt`.
+    exec_command_with_state(&mut host, &mut state, "echo /ext4/*.txt");
+    assert_eq!(host.take_out(), "/ext4/a.txt /ext4/b.txt\n");
+
+    // Single-char `?` glob over `cairn-store`.
+    exec_command_with_state(&mut host, &mut state, "echo doc?.md");
+    assert_eq!(host.take_out(), "doc1.md doc2.md\n");
+
+    // Quoted globs are NOT expanded.
+    exec_command_with_state(&mut host, &mut state, "echo '/ext4/*.txt' \"doc?.md\"");
+    assert_eq!(host.take_out(), "/ext4/*.txt doc?.md\n");
+}
+
+#[test]
+fn redirections_stdin_stderr_and_merge() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    exec_command_with_state(
+        &mut host,
+        &mut state,
+        "write /ext4/lines.txt \"banana\napple\ncherry\napple\n\"",
+    );
+    let _ = host.take_out();
+
+    // `< path` stdin redirect into built-in pipeline!
+    exec_command_with_state(&mut host, &mut state, "sort -u < /ext4/lines.txt | wc -l");
+    assert_eq!(host.take_out().trim(), "3");
+
+    // `2> path` captures stderr to file/store while keeping stdout clean.
+    exec_command_with_state(&mut host, &mut state, "cat /ext4/no_such_file 2> /ext4/err.log");
+    assert_eq!(host.take_out(), "");
+    let err_saved = String::from_utf8(host.fs_cat("/ext4/err.log", 1024).unwrap()).unwrap();
+    assert!(err_saved.contains("failed"));
+
+    // `2>&1` merges stderr into stdout so pipelines like `grep` can filter errors!
+    exec_command_with_state(
+        &mut host,
+        &mut state,
+        "cat /ext4/no_such_file 2>&1 | grep -c failed",
+    );
+    assert_eq!(host.take_out().trim(), "1");
+}
+
+#[test]
+fn new_unix_utilities_standalone_and_piped() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    // Populate test files.
+    exec_command_with_state(&mut host, &mut state, "mkdir /ext4/dir");
+    exec_command_with_state(
+        &mut host,
+        &mut state,
+        "write /ext4/nums.txt \"10\n2\n30\n2\n\"",
+    );
+    exec_command_with_state(
+        &mut host,
+        &mut state,
+        "write /ext4/csv.txt \"alice,admin,100\nbob,user,200\n\"",
+    );
+    exec_command_with_state(&mut host, &mut state, "write /ext4/dir/sub.txt \"hello\nworld\n\"");
+    exec_command_with_state(&mut host, &mut state, "write /ext4/v1.txt \"a\nb\nc\n\"");
+    exec_command_with_state(&mut host, &mut state, "write /ext4/v2.txt \"a\nB\nc\nd\n\"");
+    let _ = host.take_out();
+
+    // `sort -n -r -u`
+    exec_command_with_state(&mut host, &mut state, "sort -nru /ext4/nums.txt");
+    assert_eq!(host.take_out(), "30\n10\n2\n");
+
+    // `sort | uniq -c`
+    exec_command_with_state(&mut host, &mut state, "sort /ext4/nums.txt | uniq -c");
+    let uniq_out = host.take_out();
+    assert!(uniq_out.contains("2 2"));
+    assert!(uniq_out.contains("1 10"));
+
+    // `cut -d , -f 1,3`
+    exec_command_with_state(&mut host, &mut state, "cut -d , -f 1,3 /ext4/csv.txt");
+    assert_eq!(host.take_out(), "alice,100\nbob,200\n");
+
+    // `tr` (case conversion & pipeline)
+    exec_command_with_state(&mut host, &mut state, "echo hello world | tr a-z A-Z");
+    assert_eq!(host.take_out(), "HELLO WORLD\n");
+
+    // `tee` and `tee -a`
+    exec_command_with_state(&mut host, &mut state, "echo line1 | tee /ext4/tee.txt");
+    assert_eq!(host.take_out(), "line1\n");
+    exec_command_with_state(&mut host, &mut state, "echo line2 | tee -a /ext4/tee.txt");
+    assert_eq!(host.take_out(), "line2\n");
+    assert_eq!(
+        String::from_utf8(host.fs_cat("/ext4/tee.txt", 1024).unwrap()).unwrap(),
+        "line1\nline2\n"
+    );
+
+    // `grep -c`, `-i`, `-v`, `-n`
+    exec_command_with_state(&mut host, &mut state, "grep -ic ALICE /ext4/csv.txt");
+    assert_eq!(host.take_out().trim(), "1");
+    assert_eq!(state.last_exit_code, 0);
+
+    exec_command_with_state(&mut host, &mut state, "grep -v alice /ext4/csv.txt");
+    assert_eq!(host.take_out(), "bob,user,200\n");
+
+    exec_command_with_state(&mut host, &mut state, "grep nonexistent /ext4/csv.txt");
+    assert_eq!(state.last_exit_code, 1);
+    let _ = host.take_out();
+
+    // `find [dir] [-name <pat>]`
+    exec_command_with_state(&mut host, &mut state, "find /ext4 -name 'sub*'");
+    assert_eq!(host.take_out(), "/ext4/dir/sub.txt\n");
+
+    // `cp` and `mv` (ext4 -> ext4, ext4 -> store, into dir)
+    exec_command_with_state(&mut host, &mut state, "cp /ext4/v1.txt /ext4/v1_copy.txt");
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(
+        host.fs_cat("/ext4/v1_copy.txt", 128).unwrap(),
+        host.fs_cat("/ext4/v1.txt", 128).unwrap()
+    );
+    exec_command_with_state(&mut host, &mut state, "mv /ext4/v1_copy.txt /ext4/v1_moved.txt");
+    assert_eq!(state.last_exit_code, 0);
+    assert!(host.fs_cat("/ext4/v1_copy.txt", 128).is_err());
+    assert!(host.fs_cat("/ext4/v1_moved.txt", 128).is_ok());
+    let _ = host.take_out();
+
+    // `stat` on ext4 file, ext4 dir, and store object
+    exec_command_with_state(&mut host, &mut state, "stat /ext4/v1.txt");
+    let stat_file = host.take_out();
+    assert!(stat_file.contains("Type:"));
+    assert!(stat_file.contains("file"));
+
+    exec_command_with_state(&mut host, &mut state, "stat /ext4/dir");
+    assert!(host.take_out().contains("directory"));
+
+    exec_command_with_state(&mut host, &mut state, "put meta.obj \"abc\" #test");
+    let _ = host.take_out();
+    exec_command_with_state(&mut host, &mut state, "stat meta.obj");
+    let stat_obj = host.take_out();
+    assert!(stat_obj.contains("cairn-store object"));
+    assert!(stat_obj.contains("#test"));
+
+    // `diff` identical (exit 0, empty) vs different (exit 1, unified markers)
+    exec_command_with_state(&mut host, &mut state, "diff /ext4/v1.txt /ext4/v1_moved.txt");
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(host.take_out(), "");
+
+    exec_command_with_state(&mut host, &mut state, "diff /ext4/v1.txt /ext4/v2.txt");
+    assert_eq!(state.last_exit_code, 1);
+    let diff_out = host.take_out();
+    assert!(diff_out.contains("--- /ext4/v1.txt"));
+    assert!(diff_out.contains("+++ /ext4/v2.txt"));
+    assert!(diff_out.contains("-b"));
+    assert!(diff_out.contains("+B"));
+    assert!(diff_out.contains("+d"));
+
+    // `less` piped (non-interactive) prints cleanly without blocking.
+    exec_command_with_state(&mut host, &mut state, "less /ext4/v1.txt | wc -l");
+    assert_eq!(host.take_out().trim(), "3");
+
+    // `less` interactive responds to j/k/Space/g/G/q cleanly.
+    let mut big = String::new();
+    for i in 1..=40 {
+        let _ = core::fmt::Write::write_fmt(&mut big, format_args!("row {i}\n"));
+    }
+    host.ext4_write("/ext4/big.txt", big.as_bytes()).unwrap();
+    for &b in b" jGgkq" {
+        host.rx.push_back(b);
+    }
+    exec_command_with_state(&mut host, &mut state, "less /ext4/big.txt");
+    let less_out = host.take_out();
+    assert!(less_out.contains("row 1"));
+    assert!(less_out.contains("row 40"));
+    assert!(less_out.contains("less: /ext4/big.txt"));
+}
+
+#[test]
+fn history_builtin_help_topics_typo_suggestion_rc_and_lightweight_prompt() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    // `history`, `history N`, `history -c`
+    exec_command_with_state(&mut host, &mut state, "echo one");
+    exec_command_with_state(&mut host, &mut state, "echo two");
+    exec_command_with_state(&mut host, &mut state, "echo one"); // non-adjacent dedup
+    let _ = host.take_out();
+
+    exec_command_with_state(&mut host, &mut state, "history 2");
+    let hist_out = host.take_out();
+    assert!(hist_out.contains("echo one"));
+    assert!(hist_out.contains("history 2"));
+
+    exec_command_with_state(&mut host, &mut state, "history -c");
+    assert!(state.history.is_empty());
+
+    // `help <cmd>` per-command usage & unknown topic suggestion
+    exec_command_with_state(&mut host, &mut state, "help grep");
+    let help_grep = host.take_out();
+    assert!(help_grep.contains("grep [-i] [-v] [-n] [-c]"));
+
+    exec_command_with_state(&mut host, &mut state, "help grpe");
+    let help_typo = host.take_out();
+    assert!(help_typo.contains("did you mean"));
+    assert!(help_typo.contains("grep"));
+    assert_eq!(state.last_exit_code, 1);
+
+    // Unknown command triggers Levenshtein "did you mean" suggestion
+    exec_command_with_state(&mut host, &mut state, "sysnfo");
+    let typo_out = host.take_out();
+    assert!(typo_out.contains("unknown command 'sysnfo'"));
+    assert!(typo_out.contains("did you mean"));
+    assert!(typo_out.contains("sysinfo"));
+    assert_eq!(state.last_exit_code, 127);
+
+    // `shell.rc` startup loading (`load_rc`)
+    host.store_put(
+        "shell.rc",
+        &[],
+        b"# Cairn startup script\n\nset GREETING=welcome\nalias ll=\"ls -a\"\nNO_COLOR=1\n",
+    )
+    .unwrap();
+    let mut rc_state = ShellState::default();
+    let ran = rc_state.load_rc(&mut host);
+    assert_eq!(ran, 3);
+    assert!(rc_state.no_color());
+    assert!(rc_state.env.iter().any(|(k, v)| k == "GREETING" && v == "welcome"));
+    assert!(rc_state.aliases.iter().any(|(k, v)| k == "ll" && v == "ls -a"));
+    // RC lines do not pollute interactive command history.
+    assert!(rc_state.history.is_empty());
+
+    // Lightweight prompt completion context does NOT scan `/ext4` recursively on every prompt tick!
+    host.ext4_mkdir("/ext4/deep").unwrap();
+    host.ext4_write("/ext4/deep/file.txt", b"data").unwrap();
+    host.fs_ls_calls.clear();
+    let prompt_ctx = build_prompt_completion_context(&mut host, &rc_state);
+    assert!(host.fs_ls_calls.is_empty());
+    assert!(prompt_ctx.no_color);
 }

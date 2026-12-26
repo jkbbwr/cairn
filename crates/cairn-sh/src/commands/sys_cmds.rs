@@ -796,7 +796,7 @@ fn parse_job_spec(raw: &str) -> Option<usize> {
     digits.parse::<usize>().ok().filter(|&id| id > 0)
 }
 
-pub(super) fn cmd_fg<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) {
+pub(super) fn cmd_fg<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) -> i64 {
     refresh_job_statuses(host, state);
     let job_idx = match args.first().map(String::as_str) {
         None => state
@@ -807,47 +807,76 @@ pub(super) fn cmd_fg<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &
         Some(spec) => match parse_job_spec(spec) {
             Some(id) => state.jobs.iter().position(|j| j.id == id),
             None => {
-                host.write_str(&format!(
+                host.write_err(&format!(
                     "{BOLD_RED}fg:{RESET} invalid job spec '{spec}' (usage: fg [%id])\n"
                 ));
-                return;
+                return 1;
             }
         },
     };
 
     let Some(idx) = job_idx else {
         if let Some(spec) = args.first() {
-            host.write_str(&format!("{BOLD_RED}fg:{RESET} no such job '{spec}'\n"));
+            host.write_err(&format!("{BOLD_RED}fg:{RESET} no such job '{spec}'\n"));
         } else {
             host.write_str(&format!("{DIM_GRAY}fg: no active jobs{RESET}\n"));
         }
-        return;
+        return 1;
     };
 
-    let job = &state.jobs[idx];
-    match job.status {
+    let status = state.jobs[idx].status;
+    let job_id = state.jobs[idx].id;
+    let job_cmd = state.jobs[idx].command.clone();
+    let dom_id = state.jobs[idx].domain_id;
+    let cap_id = state.jobs[idx].cap_id;
+
+    match status {
         JobStatus::Running => {
-            let dom_info = match (job.domain_id, job.cap_id) {
+            let dom_info = match (dom_id, cap_id) {
                 (Some(d), Some(c)) => format!(" (dom={d}, @{c})"),
                 (Some(d), None) => format!(" (dom={d})"),
                 _ => String::new(),
             };
+            if let Some(cap) = cap_id {
+                match host.wait_domain(CapId(cap)) {
+                    Ok(code) => {
+                        state.jobs[idx].status = JobStatus::Done(i64::from(code));
+                        host.write_str(&format!(
+                            "{BOLD_GREEN}fg:{RESET} [{job_id}] {job_cmd}{dom_info} (exit {code})\n"
+                        ));
+                        return i64::from(code);
+                    }
+                    Err(e) if e == cairn_abi::errno::ERR_NOSYS => {
+                        host.write_str(&format!(
+                            "{BOLD_GREEN}fg:{RESET} [{job_id}] {job_cmd}{dom_info}\n"
+                        ));
+                        return 0;
+                    }
+                    Err(e) => {
+                        host.write_err(&format!(
+                            "{BOLD_RED}fg:{RESET} wait [{job_id}] failed: {} ({e})\n",
+                            errno_name(e)
+                        ));
+                        return 1;
+                    }
+                }
+            }
             host.write_str(&format!(
-                "{BOLD_GREEN}fg:{RESET} [{}] {}{dom_info}\n",
-                job.id, job.command
+                "{BOLD_GREEN}fg:{RESET} [{job_id}] {job_cmd}{dom_info}\n"
             ));
+            0
         }
         JobStatus::Done(code) => {
             host.write_str(&format!(
-                "{DIM_GRAY}fg: [{}] {} already finished (exit {code}){RESET}\n",
-                job.id, job.command
+                "{DIM_GRAY}fg: [{job_id}] {job_cmd} already finished (exit {code}){RESET}\n"
             ));
+            code
         }
         JobStatus::Killed => {
             host.write_str(&format!(
-                "{DIM_GRAY}fg: [{}] {} already killed{RESET}\n",
-                job.id, job.command
+                "{DIM_GRAY}fg: [{job_id}] {job_cmd} already killed{RESET}\n"
             ));
+            1
         }
     }
 }
@@ -1020,7 +1049,7 @@ pub(super) fn cmd_reboot<H: ShellHost>(host: &mut H) -> ! {
     host.reboot();
 }
 
-pub(super) fn cmd_test<H: ShellHost>(host: &mut H) {
+pub(super) fn cmd_test<H: ShellHost>(host: &mut H) -> i64 {
     host.write_str("Running Cairn integration self-test suite...\n");
     let (passed, failed, skipped) = host.run_self_tests();
     let status_color = if failed == 0 { BOLD_GREEN } else { BOLD_RED };
@@ -1028,6 +1057,7 @@ pub(super) fn cmd_test<H: ShellHost>(host: &mut H) {
         "{status_color}Self-test results:{RESET} {BOLD_GREEN}{passed} passed{RESET}, {status_color}{failed} failed{RESET}, {YELLOW}{skipped} skipped{RESET}\n"
     );
     host.write_str(&msg);
+    if failed == 0 { 0 } else { 1 }
 }
 
 /// Resolve an optional domain alias or `@<slot>` capability handle against local domains.

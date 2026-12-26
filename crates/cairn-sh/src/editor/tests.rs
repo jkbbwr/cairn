@@ -224,13 +224,17 @@ fn ctrl_c_ctrl_l_ss3_home_end_and_history_cap() {
     assert!(out.contains("^C"));
     assert_eq!(ed.buffer(), "");
 
-    // History caps at MAX_HISTORY (64), dropping oldest entries
+    // History caps at MAX_HISTORY (512), dropping oldest entries
     for i in 0..(MAX_HISTORY + 10) {
         ed.push_history(&alloc::format!("cmd{i}"));
     }
+    assert_eq!(MAX_HISTORY, 512);
     assert_eq!(ed.history().len(), MAX_HISTORY);
     assert_eq!(ed.history()[0], "cmd10");
-    assert_eq!(ed.history()[MAX_HISTORY - 1], "cmd73");
+    assert_eq!(
+        ed.history()[MAX_HISTORY - 1],
+        alloc::format!("cmd{}", MAX_HISTORY + 9)
+    );
 }
 
 #[test]
@@ -444,7 +448,12 @@ fn tab_completion_for_aliases_env_vars_ext4_stone_and_job_control() {
     assert_eq!(ed.buffer(), "kill ");
 
     feed(&mut ed, &[0x15], &ctx);
-    feed(&mut ed, b"st\t", &ctx);
+    let (_, out) = feed(&mut ed, b"st\t", &ctx);
+    assert_eq!(ed.buffer(), "st");
+    assert!(out.contains("stat"));
+    assert!(out.contains("stone"));
+
+    feed(&mut ed, b"o\t", &ctx);
     assert_eq!(ed.buffer(), "stone ");
 
     // User-defined shell aliases complete in command position and highlight green.
@@ -516,4 +525,142 @@ fn tab_completion_for_aliases_env_vars_ext4_stone_and_job_control() {
     feed(&mut ed, &[0x15], &ctx);
     feed(&mut ed, b"https --in\t", &ctx);
     assert_eq!(ed.buffer(), "https --insecure ");
+}
+
+#[test]
+fn utf8_multibyte_editing_and_ctrl_r_search() {
+    let ctx = test_ctx();
+    let mut ed = LineEditor::new();
+
+    // Type UTF-8 multibyte text (2-byte accented, 3-byte CJK, 4-byte emoji).
+    let input = "echo café 日本 🚀";
+    feed(&mut ed, input.as_bytes(), &ctx);
+    assert_eq!(ed.buffer(), input);
+    assert_eq!(ed.cursor(), input.len());
+
+    // Move left across emoji (4 bytes) and backspace deletes the space before it.
+    feed(&mut ed, b"\x1b[D", &ctx);
+    assert_eq!(ed.cursor(), input.len() - "🚀".len());
+    feed(&mut ed, &[0x7f], &ctx);
+    assert_eq!(ed.buffer(), "echo café 日本🚀");
+
+    // Submit into history, then reverse-search with UTF-8 query "日本".
+    let (evs, _) = feed(&mut ed, b"\r", &ctx);
+    assert_eq!(evs, vec![EditEvent::Submit("echo café 日本🚀".into())]);
+    ed.push_history("echo ascii only");
+
+    let mut search_seq = vec![0x12]; // Ctrl+R
+    search_seq.extend_from_slice("日本".as_bytes());
+    let (_, out) = feed(&mut ed, &search_seq, &ctx);
+    assert!(ed.is_searching());
+    assert!(out.contains("日本"));
+    assert!(out.contains("echo café 日本🚀"));
+
+    let (evs, _) = feed(&mut ed, b"\r", &ctx);
+    assert_eq!(evs, vec![EditEvent::Submit("echo café 日本🚀".into())]);
+}
+
+#[test]
+fn modern_keybinds_word_jumps_kill_ring_yank_and_undo() {
+    let ctx = test_ctx();
+    let mut ed = LineEditor::new();
+
+    feed(&mut ed, b"one two three four", &ctx);
+    assert_eq!(ed.cursor(), 18);
+
+    // Alt+B jumps back one word ("four").
+    feed(&mut ed, b"\x1bb", &ctx);
+    assert_eq!(ed.cursor(), 14);
+
+    // Ctrl+Left (\x1b[1;5D) jumps back one word ("three").
+    feed(&mut ed, b"\x1b[1;5D", &ctx);
+    assert_eq!(ed.cursor(), 8);
+
+    // Legacy Ctrl+Left (\x1b[5D) jumps back one word ("two").
+    feed(&mut ed, b"\x1b[5D", &ctx);
+    assert_eq!(ed.cursor(), 4);
+
+    // Alt+F jumps forward one word (past "two").
+    feed(&mut ed, b"\x1bf", &ctx);
+    assert_eq!(ed.cursor(), 7);
+
+    // Ctrl+Right (\x1b[1;5C and \x1b[5C) jumps forward by words.
+    feed(&mut ed, b"\x1b[1;5C", &ctx);
+    assert_eq!(ed.cursor(), 13);
+    feed(&mut ed, b"\x1b[5C", &ctx);
+    assert_eq!(ed.cursor(), 18);
+
+    // Alt+Backspace (\x1b\x7f) kills backward into kill-ring.
+    feed(&mut ed, b"\x1b\x7f", &ctx);
+    assert_eq!(ed.buffer(), "one two three ");
+    assert_eq!(ed.kill_ring(), "four");
+
+    // Ctrl+A then Alt+D kills forward word into kill-ring.
+    feed(&mut ed, &[0x01], &ctx);
+    feed(&mut ed, b"\x1bd", &ctx);
+    assert_eq!(ed.buffer(), " two three ");
+    assert_eq!(ed.kill_ring(), "one");
+
+    // Ctrl+Y yanks kill-ring ("one") at cursor.
+    feed(&mut ed, &[0x19], &ctx);
+    assert_eq!(ed.buffer(), "one two three ");
+
+    // Ctrl+_ (0x1f) undoes yank, then undoes Alt+D, then undoes Alt+Backspace!
+    feed(&mut ed, &[0x1f], &ctx);
+    assert_eq!(ed.buffer(), " two three ");
+    feed(&mut ed, &[0x1f], &ctx);
+    assert_eq!(ed.buffer(), "one two three ");
+    feed(&mut ed, &[0x1f], &ctx);
+    assert_eq!(ed.buffer(), "one two three four");
+
+    // Undo stack is bounded at MAX_UNDO (32).
+    let mut ed2 = LineEditor::new();
+    for _ in 0..50 {
+        feed(&mut ed2, b"a", &ctx);
+    }
+    assert!(ed2.undo_depth() <= MAX_UNDO);
+}
+
+#[test]
+fn wrap_aware_redraw_positions_cursor_across_lines() {
+    let ctx = test_ctx();
+    let mut ed = LineEditor::new();
+    ed.set_term_cols(20);
+    assert_eq!(ed.term_cols(), 20);
+
+    // Prompt width is 8 ("cairn ▸ "); typing 30 chars makes total 38 (wraps onto row 1).
+    let (_, out) = feed(&mut ed, b"echo 1234567890123456789012345", &ctx);
+    assert!(out.contains("\x1b[J"));
+
+    // Move cursor to Home (row 0, col 8): redraw should move cursor UP 1 row (\x1b[1A) and right 8 (\x1b[8C).
+    let (_, home_out) = feed(&mut ed, &[0x01], &ctx);
+    assert!(home_out.contains("\x1b[1A"));
+    assert!(home_out.contains("\x1b[8C"));
+}
+
+#[test]
+fn history_non_adjacent_dedup_and_prompt_badges_and_no_color() {
+    let mut ed = LineEditor::new();
+    ed.push_history("alpha");
+    ed.push_history("beta");
+    ed.push_history("gamma");
+    ed.push_history("alpha"); // non-adjacent duplicate moves to newest
+    assert_eq!(ed.history(), &["beta", "gamma", "alpha"]);
+
+    // Prompt badges: cwd, scope, non-zero exit code.
+    ed.set_cwd_label("/ext4/sub");
+    ed.set_scope_label("#ops");
+    ed.set_last_exit_code(2);
+    let mut p = String::new();
+    ed.render_prompt(&mut p);
+    assert!(p.contains("/ext4/sub"));
+    assert!(p.contains("[#ops]"));
+    assert!(p.contains("\x1b[1;31m[2] "));
+    // Visible width matches plain rendered prompt char count.
+    ed.set_no_color(true);
+    let mut plain = String::new();
+    ed.render_prompt(&mut plain);
+    assert!(!plain.contains('\x1b'));
+    assert_eq!(plain, "cairn /ext4/sub [#ops] [2] ▸ ");
+    assert_eq!(ed.prompt_visible_width(), plain.chars().count());
 }

@@ -1,6 +1,6 @@
 //! Fish-like interactive ANSI/VT100 line editor with live syntax highlighting,
-//! inline ghost autosuggestions, contextual tab completion, command history, and
-//! `Ctrl+R` reverse incremental search.
+//! inline ghost autosuggestions, contextual tab completion, command history,
+//! UTF-8 multibyte editing, kill-ring/undo, wrap-aware redraw, and `Ctrl+R` reverse search.
 
 mod completion;
 mod input;
@@ -11,6 +11,7 @@ mod tests;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 use crate::ShellHost;
 
@@ -18,7 +19,13 @@ use crate::ShellHost;
 pub const SAK_BYTE: u8 = 0x1D;
 
 /// Maximum number of history entries retained by [`LineEditor`].
-pub const MAX_HISTORY: usize = 64;
+pub const MAX_HISTORY: usize = 512;
+
+/// Maximum number of undo snapshots retained by [`LineEditor`].
+pub const MAX_UNDO: usize = 32;
+
+/// Default terminal width in columns used for wrap-aware line redraw.
+pub const DEFAULT_EDITOR_COLS: usize = 80;
 
 /// Fish-inspired prompt: `cairn` (bold cyan) + `▸ ` (bold green).
 pub const PROMPT: &str = "\x1b[1;36mcairn \x1b[1;32m▸ \x1b[0m";
@@ -45,8 +52,22 @@ const BUILTIN_SUGGESTIONS: &[&str] = &[
     "blk read 0",
     "ls /",
     "ls /ext4",
+    "cd /ext4",
+    "pwd",
     "cat /",
     "hexdump /",
+    "find /ext4",
+    "stat ",
+    "diff ",
+    "less ",
+    "cp ",
+    "mv ",
+    "sort ",
+    "uniq ",
+    "cut -d ",
+    "tr ",
+    "tee ",
+    "history",
     "use ",
     "put ",
     "append ",
@@ -89,10 +110,14 @@ pub struct CompletionContext {
     pub shell_aliases: Vec<String>,
     /// Active session environment variable names (from `ShellState::env`).
     pub env_vars: Vec<String>,
-    /// Discovered `/ext4/...` paths (populated via `ShellHost::fs_list`).
+    /// Discovered `/ext4/...` paths (populated on demand or explicitly).
     pub ext4_paths: Vec<String>,
     /// Active job IDs formatted as `%1`, `%2`, ... (for `fg` and `kill` completion).
     pub job_ids: Vec<String>,
+    /// Active working directory (e.g. `/ext4/sub`), empty when at `/`.
+    pub cwd: String,
+    /// When `true` (`NO_COLOR` set and non-empty), disables ANSI color escapes in highlighting.
+    pub no_color: bool,
 }
 
 /// Outcome of processing an input byte in [`LineEditor::handle_byte`].
@@ -127,22 +152,38 @@ pub(super) struct ReverseSearch {
     pub(super) saved_cursor: usize,
 }
 
-/// Interactive VT100 line editor with history, autosuggestion, and completion.
+/// Interactive VT100 line editor with UTF-8 editing, history, kill-ring, undo,
+/// wrap-aware redraw, autosuggestion, and completion.
 pub struct LineEditor {
     pub(super) buf: String,
     /// Byte offset inside `buf` (always on a valid UTF-8 char boundary).
     pub(super) cursor: usize,
     /// Optional active working scope label rendered in the prompt (`cairn [scope] ▸ `).
     pub(super) scope_label: String,
+    /// Optional active filesystem working directory rendered in the prompt (`cairn /ext4 ▸ `).
+    pub(super) cwd_label: String,
+    /// Last command exit code (`0` = hidden; non-zero rendered as a red `[<code>]` badge).
+    pub(super) last_exit_code: i64,
     /// When `true`, renders the Trusted Admin Console indicator (`cairn [admin] ▸ `).
     pub(super) admin_mode: bool,
+    /// When `true`, suppresses ANSI color escapes (`NO_COLOR`).
+    pub(super) no_color: bool,
+    /// Terminal width in columns for wrap-aware redraw (defaults to 80).
+    pub(super) term_cols: usize,
+    /// Row offset (0-based from prompt start) of the cursor after the previous redraw.
+    pub(super) last_cursor_row: Cell<usize>,
     pub(super) history: Vec<String>,
     /// Current navigation index into `history` (`None` = editing live draft).
     pub(super) history_pos: Option<usize>,
     pub(super) saved_draft: String,
+    pub(super) kill_ring: String,
+    pub(super) undo_stack: Vec<(String, usize)>,
     pub(super) esc: EscState,
     pub(super) search: Option<ReverseSearch>,
     pub(super) last_was_cr: bool,
+    pub(super) utf8_buf: [u8; 4],
+    pub(super) utf8_len: u8,
+    pub(super) utf8_expected: u8,
 }
 
 impl Default for LineEditor {
@@ -152,19 +193,29 @@ impl Default for LineEditor {
 }
 
 impl LineEditor {
-    /// Create a fresh line editor with empty history.
+    /// Create a fresh line editor with empty history and 80-column wrap width.
     pub fn new() -> Self {
         Self {
             buf: String::new(),
             cursor: 0,
             scope_label: String::new(),
+            cwd_label: String::new(),
+            last_exit_code: 0,
             admin_mode: false,
+            no_color: false,
+            term_cols: DEFAULT_EDITOR_COLS,
+            last_cursor_row: Cell::new(0),
             history: Vec::new(),
             history_pos: None,
             saved_draft: String::new(),
+            kill_ring: String::new(),
+            undo_stack: Vec::new(),
             esc: EscState::Normal,
             search: None,
             last_was_cr: false,
+            utf8_buf: [0; 4],
+            utf8_len: 0,
+            utf8_expected: 0,
         }
     }
 
@@ -179,6 +230,26 @@ impl LineEditor {
         &self.scope_label
     }
 
+    /// Set the active `/ext4` working directory label shown in the prompt.
+    pub fn set_cwd_label(&mut self, cwd: impl Into<String>) {
+        self.cwd_label = cwd.into();
+    }
+
+    /// Current active working directory label rendered in the prompt.
+    pub fn cwd_label(&self) -> &str {
+        &self.cwd_label
+    }
+
+    /// Set the last command exit code (`0` hides the badge; non-zero renders `[<code>]`).
+    pub fn set_last_exit_code(&mut self, code: i64) {
+        self.last_exit_code = code;
+    }
+
+    /// Last command exit code displayed in the prompt.
+    pub fn last_exit_code(&self) -> i64 {
+        self.last_exit_code
+    }
+
     /// Enable or disable the Trusted Admin Console prompt indicator (`cairn [admin] ▸ `).
     pub fn set_admin_mode(&mut self, admin: bool) {
         self.admin_mode = admin;
@@ -189,6 +260,26 @@ impl LineEditor {
         self.admin_mode
     }
 
+    /// Enable or disable `NO_COLOR` mode (disables ANSI color escapes in prompt & highlight).
+    pub fn set_no_color(&mut self, no_color: bool) {
+        self.no_color = no_color;
+    }
+
+    /// Returns `true` when `NO_COLOR` mode is active on the editor.
+    pub fn is_no_color(&self) -> bool {
+        self.no_color
+    }
+
+    /// Configure terminal width in columns used for wrap-aware redraw (minimum 1).
+    pub fn set_term_cols(&mut self, cols: usize) {
+        self.term_cols = cols.max(1);
+    }
+
+    /// Current terminal width in columns used for wrap-aware redraw.
+    pub fn term_cols(&self) -> usize {
+        self.term_cols
+    }
+
     /// Exact visible character width of the current prompt (excluding ANSI escape codes).
     pub fn prompt_visible_width(&self) -> usize {
         let mut width = BASE_PROMPT_VISIBLE_WIDTH;
@@ -196,9 +287,17 @@ impl LineEditor {
             // "[admin] " = 8 visible chars
             width += 8;
         }
+        if !self.cwd_label.is_empty() {
+            // "<cwd> " = cwd chars + 1
+            width += self.cwd_label.chars().count() + 1;
+        }
         if !self.scope_label.is_empty() {
             // "[<scope>] " = 3 + scope chars
             width += 3 + self.scope_label.chars().count();
+        }
+        if self.last_exit_code != 0 {
+            // "[<code>] " = 3 + digits
+            width += 3 + alloc::format!("{}", self.last_exit_code).len();
         }
         width
     }
@@ -218,9 +317,25 @@ impl LineEditor {
         self.cursor
     }
 
+    /// Last killed text stored in the kill-ring (`Ctrl+W`, `Alt+Backspace`, `Alt+D`, `Ctrl+K`, `Ctrl+U`).
+    pub fn kill_ring(&self) -> &str {
+        &self.kill_ring
+    }
+
+    /// Number of snapshots currently stored on the undo stack.
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
     /// Recorded command history (oldest first, newest last).
     pub fn history(&self) -> &[String] {
         &self.history
+    }
+
+    /// Clear all recorded command history entries.
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        self.history_pos = None;
     }
 
     /// Returns `true` when currently inside `Ctrl+R` reverse incremental search.
@@ -228,17 +343,17 @@ impl LineEditor {
         self.search.is_some()
     }
 
-    /// Append a command to history (deduplicating consecutive identical entries, max [`MAX_HISTORY`]).
+    /// Append a command to history, deduplicating any earlier identical entry (including
+    /// non-adjacent duplicates) and keeping at most [`MAX_HISTORY`] entries.
     pub fn push_history(&mut self, line: &str) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return;
         }
-        if self.history.last().map(String::as_str) == Some(trimmed) {
-            return;
-        }
+        self.history.retain(|entry| entry != trimmed);
         if self.history.len() >= MAX_HISTORY {
-            self.history.remove(0);
+            let excess = self.history.len() + 1 - MAX_HISTORY;
+            self.history.drain(..excess);
         }
         self.history.push(trimmed.to_string());
     }
@@ -266,6 +381,7 @@ impl LineEditor {
     /// Read a complete command line interactively from `host`.
     pub fn read_line<H: ShellHost>(&mut self, host: &mut H, ctx: &CompletionContext) -> EditEvent {
         let mut out = String::new();
+        self.last_cursor_row.set(0);
         self.redraw(ctx, &mut out, true);
         host.write_str(&out);
 

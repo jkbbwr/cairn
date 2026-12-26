@@ -11,9 +11,14 @@ mod shell_io;
 mod sub_io;
 
 pub(crate) use capture_io::CaptureProcIo;
+pub(crate) use dispatch::dispatch_proc_sqe;
 #[allow(unused_imports)]
 pub(crate) use io_trait::{
     EscrowGrantReq, ProcFsEntry, ProcFsStat, ProcIo, ProcRunResult, ProcStoreObj, ProcStoreSnap,
 };
-pub(crate) use runner::{push_proc_cqe, run_proc_program, run_proc_program_with_props};
+pub(crate) use runner::{
+    INSPECT_QUERY_ENTRY_VA, INSPECT_QUERY_FAULT_FAR, INSPECT_QUERY_FAULT_PC, compute_load_bias,
+    effective_child_quota, format_crash_summary, inspect_domain_field, push_proc_cqe,
+    run_proc_program, run_proc_program_with_props,
+};
 pub(crate) use shell_io::ShellProcIo;

@@ -1,14 +1,17 @@
 //! Child program lifecycle: channel attachment, capability escrow staging,
 //! LaunchBlock encoding, polling loop, and teardown.
 
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use cairn_rt::{InflightSlotSet, RingConsumer};
+use cairn_std::elf::{parse_elf64, resolve_elf_symbol, resolve_elf_symbol_with_bias};
 use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes};
 use cairn_svc::{
     LAUNCH_FLAG_INTERACTIVE, LAUNCH_SLAB_SLOT_IDX, LaunchGrant, LaunchProp,
-    encode_launch_block_with_props,
+    encode_launch_block_with_props, proc_op,
 };
 use cairn_test::{
     CapId, Cqe, SlabView, Sqe, SystemRing, TrustTier, domain_state, errno, opcode, spawn_role,
@@ -24,9 +27,18 @@ use crate::{
     proportional_child_quota, submit_checked,
 };
 
+/// Grace period (500 ms) during which an interactive child that is actively polling
+/// `READ_STDIN` owns `Ctrl+C` (`0x03`) itself before the supervisor preemptively kills it.
+const CTRL_C_STDIN_GRACE_NS: u64 = 500_000_000;
+
+/// Kernel `OP_INSPECT` `args[0]` selectors for post-mortem fault diagnostics.
+pub(crate) const INSPECT_QUERY_FAULT_PC: u64 = 1;
+pub(crate) const INSPECT_QUERY_FAULT_FAR: u64 = 2;
+pub(crate) const INSPECT_QUERY_ENTRY_VA: u64 = 4;
+
 static CHILD_QUOTA_CACHE: AtomicU64 = AtomicU64::new(0);
 
-fn effective_child_quota(sys: &mut SystemRing, next_ud: &mut u64) -> u64 {
+pub(crate) fn effective_child_quota(sys: &mut SystemRing, next_ud: &mut u64) -> u64 {
     let cached = CHILD_QUOTA_CACHE.load(Ordering::Acquire);
     if cached != 0 {
         return cached;
@@ -38,6 +50,63 @@ fn effective_child_quota(sys: &mut SystemRing, next_ud: &mut u64) -> u64 {
         };
     CHILD_QUOTA_CACHE.store(bytes, Ordering::Release);
     bytes
+}
+
+#[inline]
+fn monotonic_ns(sys: &mut SystemRing, next_ud: &mut u64) -> u64 {
+    match submit_checked(
+        sys,
+        sqe_sys_info(sys_info_query::BOOT_MODE_AND_CLOCK, bump_ud(next_ud)),
+    ) {
+        Ok(cqe) => cqe.aux64,
+        Err(_) => 0,
+    }
+}
+
+pub(crate) fn inspect_domain_field(
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+    dom_cap: CapId,
+    query: u64,
+) -> u64 {
+    let mut sqe = sqe_inspect_domain(dom_cap, bump_ud(next_ud));
+    sqe.args[0] = query;
+    match submit_checked(sys, sqe) {
+        Ok(cqe) => cqe.aux64,
+        Err(_) => 0,
+    }
+}
+
+pub(crate) fn compute_load_bias(elf_bytes: &[u8], runtime_entry_va: u64) -> u64 {
+    match parse_elf64(elf_bytes) {
+        Ok(parsed) if parsed.is_pie() && runtime_entry_va >= parsed.entry => {
+            runtime_entry_va - parsed.entry
+        }
+        _ => 0,
+    }
+}
+
+/// Formats a crash summary for a faulted domain, resolving `fault_pc` against `elf_bytes`
+/// `.symtab`/`.strtab` (accounting for PIE ASLR `load_bias`) when symbols are present.
+pub(crate) fn format_crash_summary(prog: &str, elf_bytes: &[u8], res: &ProcRunResult) -> String {
+    let resolved = resolve_elf_symbol_with_bias(elf_bytes, res.fault_pc, res.load_bias)
+        .or_else(|| {
+            if res.load_bias != 0 {
+                resolve_elf_symbol(elf_bytes, res.fault_pc)
+            } else {
+                None
+            }
+        });
+    match resolved {
+        Some((sym, off)) => format!(
+            "crash: {prog} (dom {}) faulted at {sym}+{off:#x} (pc={:#x}, far={:#x})",
+            res.domain_id, res.fault_pc, res.fault_far
+        ),
+        None => format!(
+            "crash: {prog} (dom {}) faulted at pc={:#x}, far={:#x}",
+            res.domain_id, res.fault_pc, res.fault_far
+        ),
+    }
 }
 
 pub(crate) fn push_proc_cqe(peer: &mut RingConsumer, sys: &mut SystemRing, cqe: Cqe) {
@@ -224,9 +293,18 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
     let mut inflight = InflightSlotSet::new();
     let mut exit_code: i64 = 0;
     let mut faulted = false;
+    let mut fault_pc: u64 = 0;
+    let mut fault_far: u64 = 0;
+    let mut load_bias: u64 = 0;
     let mut timed_out = false;
     let mut used_proc_ipc = false;
     let mut idle_iters: usize = 0;
+    let mut loop_iters: usize = 0;
+    let mut last_stdin_ns = if interactive {
+        monotonic_ns(sys, next_ud)
+    } else {
+        0
+    };
     let expected_slab_slot = slab.slab_slot();
     let expected_slab_gen = slab.slab_gen();
 
@@ -236,7 +314,8 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
                              next_ud: &mut u64,
                              io: &mut IO,
                              exit_code: &mut i64,
-                             used_proc_ipc: &mut bool|
+                             used_proc_ipc: &mut bool,
+                             saw_stdin_read: &mut bool|
      -> (bool, bool) {
         peer_cons.clear_notify_on_empty();
         let mut handled = false;
@@ -245,6 +324,9 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
         while let Some(sqe) = peer_cons.pop_sqe() {
             handled = true;
             *used_proc_ipc = true;
+            if sqe.opcode == proc_op::READ_STDIN {
+                *saw_stdin_read = true;
+            }
             let (reply, sqe_exited) = dispatch_proc_sqe(
                 sqe,
                 slab,
@@ -282,6 +364,8 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
     };
 
     loop {
+        loop_iters = loop_iters.wrapping_add(1);
+        let mut saw_stdin_read = false;
         let (handled, exited) = drain_peer_sq(
             &mut peer_cons,
             &mut slab,
@@ -290,10 +374,32 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
             io,
             &mut exit_code,
             &mut used_proc_ipc,
+            &mut saw_stdin_read,
         );
         if exited {
             break;
         }
+        if saw_stdin_read {
+            last_stdin_ns = monotonic_ns(sys, next_ud);
+        }
+
+        // Preemptively check for `Ctrl+C` (0x03) periodically even when the child is
+        // actively issuing stdout/IPC SQEs:
+        // - Always active when `interactive == false`.
+        // - When `interactive == true`, active if the child has not polled `READ_STDIN`
+        //   within `CTRL_C_STDIN_GRACE_NS` (500 ms), so TUIs like `edit`/`top` continue
+        //   receiving `0x03` directly while stuck/non-interactive loops are killed cleanly.
+        if (loop_iters & 15) == 0 {
+            let allow_preempt = !interactive
+                || monotonic_ns(sys, next_ud).saturating_sub(last_stdin_ns)
+                    >= CTRL_C_STDIN_GRACE_NS;
+            if allow_preempt && io.poll_ctrl_c(sys, next_ud) {
+                exit_code = 130;
+                io.write_interrupt_notice(sys, next_ud);
+                break;
+            }
+        }
+
         if handled {
             idle_iters = 0;
             continue;
@@ -310,6 +416,12 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
                 if info.result == domain_state::FAULTED {
                     exit_code = -1;
                     faulted = true;
+                    fault_pc = inspect_domain_field(sys, next_ud, dom_cap, INSPECT_QUERY_FAULT_PC);
+                    fault_far =
+                        inspect_domain_field(sys, next_ud, dom_cap, INSPECT_QUERY_FAULT_FAR);
+                    let runtime_entry =
+                        inspect_domain_field(sys, next_ud, dom_cap, INSPECT_QUERY_ENTRY_VA);
+                    load_bias = compute_load_bias(elf_bytes, runtime_entry);
                     done = true;
                 } else if info.result == domain_state::EXITED {
                     exit_code = 0;
@@ -330,6 +442,7 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
                 }
                 if done {
                     // Drain any final buffered stdout/exit SQE before tearing down.
+                    let mut final_stdin = false;
                     let _ = drain_peer_sq(
                         &mut peer_cons,
                         &mut slab,
@@ -338,6 +451,7 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
                         io,
                         &mut exit_code,
                         &mut used_proc_ipc,
+                        &mut final_stdin,
                     );
                     break;
                 }
@@ -383,5 +497,8 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
         timed_out,
         used_proc_ipc,
         domain_id: dom_id,
+        fault_pc,
+        fault_far,
+        load_bias,
     })
 }

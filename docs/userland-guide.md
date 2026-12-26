@@ -111,9 +111,19 @@ For everyday CLI utilities, TUI apps, and system tools, depend on the single **`
 
 Real built-in Cairn programs (`userspace/dmesg`, `userspace/lspci`, `userspace/top`, and `userspace/edit`) are all written this way with **zero `unsafe` code**.
 
-### Step 1: Project Layout & `Cargo.toml`
+### Step 1: Scaffold or Create Project Layout (`just new-app`)
 
-Create `userspace/hello/` and add `"userspace/hello"` to `[workspace].members` in the root `Cargo.toml`.
+The fastest way to scaffold a new pure-Cairn Rust app is:
+
+```bash
+just new-app hello            # creates userspace/hello/{Cargo.toml,build.rs,src/main.rs}
+# Or for C / C++ / Zig SDK apps in apps/<name>/:
+just new-app hello-c --lang c
+just new-app hello-cpp --lang cpp
+just new-app hello-zig --lang zig
+```
+
+Then add `"userspace/hello"` to `[workspace].members` in the root `Cargo.toml`.
 
 ```toml
 # userspace/hello/Cargo.toml
@@ -131,11 +141,11 @@ path = "src/main.rs"
 cairn.workspace = true
 ```
 
-### Step 2: `build.rs` (Strict-W^X Multi-Arch Linker Scripts)
+### Step 2: `build.rs` (Strict-W^X Mandatory PIE Multi-Arch Linker Scripts)
 
-Cairn's kernel and userspace ELF64 loader (`cairn_std::parse_elf64`) enforce **strict W^X**: any `PT_LOAD` segment carrying both `PF_W` and `PF_X` is rejected with `ERR_PERM`. The workspace ships page-aligned linker scripts in `userspace/linker-{aarch64,x86_64,riscv64}.ld` that place `.text._start` + `.text` (`PF_R|PF_X`), `.rodata` (`PF_R`), and `.data` + `.bss` (`PF_R|PF_W`) on separate 4 KiB pages starting at `0x0040_0000`.
+Cairn's kernel and userspace ELF64 loader (`cairn_std::parse_elf64`) enforce **strict W^X** and **mandatory Position-Independent Executables (PIE / ASLR)**: any `PT_LOAD` segment carrying both `PF_W` and `PF_X` is rejected with `ERR_PERM`, and every userspace ELF must be linked `-pie --no-dynamic-linker` (compiled with `RUSTFLAGS="-C relocation-model=pic"` across all 3 architectures). The workspace ships page-aligned PIE linker scripts in `userspace/linker-{aarch64,x86_64,riscv64}.ld` that place `.text._start` + `.text` (`PF_R|PF_X`), `.rodata` (`PF_R`), and `.data` + `.bss` (`PF_R|PF_W`) on separate 4 KiB pages.
 
-Copy this exact 16-line `build.rs` into `userspace/hello/build.rs`:
+Copy this `build.rs` into `userspace/hello/build.rs` (or generate it via `just new-app`):
 
 ```rust
 // userspace/hello/build.rs
@@ -143,7 +153,16 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_OS");
+
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "none" {
+        return;
+    }
+
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let script = manifest_dir
         .join("..")
@@ -153,6 +172,12 @@ fn main() {
         println!("cargo:rustc-link-arg=-T{}", script.display());
         println!("cargo:rustc-link-arg=-z");
         println!("cargo:rustc-link-arg=max-page-size=0x1000");
+        println!("cargo:rustc-link-arg=-pie");
+        println!("cargo:rustc-link-arg=--no-dynamic-linker");
+        if arch == "aarch64" || arch == "riscv64" {
+            println!("cargo:rustc-link-arg=-z");
+            println!("cargo:rustc-link-arg=notext");
+        }
     }
 }
 ```
@@ -276,43 +301,82 @@ fn panic(_info: &PanicInfo) -> ! {
 }
 ```
 
-### Step 4: Build, Bundle into `initrd.tar`, and Boot
+### Step 4: Build, Run in ~1 Second, Unit-Test on Host & Debug
 
-Build for your target architecture:
+#### Fast ~1-Second Inner Dev Loop (`just run-app` / `just test-app`)
+
+You do **not** need to rebuild all 23 workspace crates or reboot through UEFI/Limine during development. `just run-app` compiles **only** your single crate with mandatory PIE (`-C relocation-model=pic`), reuses a cached direct-boot kernel + `init`, packs a tiny initrd containing only `init.elf` + your binary + `run.cmd`, and executes it in ~1 second under Apple Silicon HVF (or TCG fallback):
 
 ```bash
-# aarch64
-cargo build -p cairn-hello --target aarch64-unknown-none
+# Build & run a single workspace crate (or pass a prebuilt .elf path directly!)
+just run-app hello arg1 arg2
 
-# x86_64 (requires static relocation model for userspace binaries)
-RUSTFLAGS="-C relocation-model=static" \
-  cargo build -p cairn-hello --target x86_64-unknown-none
-
-# riscv64
-cargo build -p cairn-hello --target riscv64gc-unknown-none-elf
+# Smoke-test and assert expected output
+just test-app hello "Hello from Cairn OS!"
 ```
 
-Add `hello` to `userspace/boot.tree` (inside `demo-sv`, with `autostart=false` so you can launch it on demand, or `autostart=true` to start at boot):
+#### Host-Side Unit Testing (`cairn::mock::with_mock_runtime`)
 
-```
-supervisor demo-sv tier=user quota=12M {
-    service hello elf=hello.elf tier=user quota=4M autostart=false
-    ...
+For fast `cargo test` iteration on macOS/Linux without launching QEMU, use `cairn::mock::{MockHost, with_mock_runtime}` to exercise `cairn::std::{io, env, fs, store, time, random}` logic in-process on the host (thread-local so parallel `cargo test` runs never collide):
+
+```rust
+#[cfg(test)]
+mod tests {
+    use cairn::mock::{MockHost, with_mock_runtime};
+
+    #[test]
+    fn formats_greeting_in_mock_runtime() {
+        let host = MockHost::new()
+            .with_args(["hello", "--short"])
+            .with_env("MODE", "fast");
+        let (host, ()) = with_mock_runtime(host, || {
+            cairn::std::store::put("note", b"ok").unwrap();
+            cairn::println!("stored={}", cairn::std::store::get("note").unwrap().len());
+        });
+        assert!(String::from_utf8_lossy(&host.stdout).contains("stored=2"));
+    }
 }
 ```
 
-Include `cairn-hello` in `scripts/run-shell.sh`'s `cargo build` invocation and copy `target/$TARGET/debug/hello` into `$INITRD_STAGE/hello.elf` before the `COPYFILE_DISABLE=1 tar --format=ustar` step. Then boot the interactive shell:
+#### Cross-Compiling Manually (Mandatory PIE on All 3 Architectures)
+
+Every Cairn userspace binary is a **PIE ELF** and requires `RUSTFLAGS="-C relocation-model=pic"` on all three architectures:
 
 ```bash
-./scripts/run-shell.sh aarch64
+# aarch64
+RUSTFLAGS="-C relocation-model=pic" cargo build -p cairn-hello --target aarch64-unknown-none
+
+# x86_64
+RUSTFLAGS="-C relocation-model=pic" cargo build -p cairn-hello --target x86_64-unknown-none
+
+# riscv64
+RUSTFLAGS="-C relocation-model=pic" cargo build -p cairn-hello --target riscv64gc-unknown-none-elf
 ```
 
-Inside `cairn-sh`, verify your binary is in `initrd.tar` and spawn it:
+#### Side-Loading, Packaging, GDB Debugging & PIE Crash Symbolization
 
-```
-cairn> initrd
-cairn> spawn hello.elf --tier user --quota 4M --as hello
-cairn> ps
+- **Side-load into a running VM** (with `httpd --allow-upload` running in Cairn):
+  ```bash
+  just push target/aarch64-unknown-none/debug/hello store/hello
+  ```
+- **Pack & sign `.stone` bundles on the host**:
+  ```bash
+  just stone-host --help
+  ```
+- **Debug with GDB/LLDB** (`kaslr: no` + `-s -S` on `localhost:1234` + auto-generated `build/debug.gdb`):
+  ```bash
+  just debug aarch64
+  ```
+- **Symbolize PIE crash PCs** (using `(pc - load_base)` against `.symtab` / DWARF):
+  ```bash
+  just sym target/aarch64-unknown-none/debug/hello 0x10000000 0x100012a4
+  ```
+
+To boot the full interactive shell (`TrustTier::User` `sh` + `Ctrl+]` SAK Admin Console on `-smp 6`, `-m 4G`) or live graphical desktop (`fb-svc` + `term`), run:
+
+```bash
+just shell aarch64    # or: just gui aarch64
+just bench            # Host vs Cairn L0/L1/L2 apples-to-apples benchmark
 ```
 
 ---
@@ -400,33 +464,37 @@ void _start(uintptr_t boot_ptr) {
 }
 ```
 
-### Building & Linking (Clang or Zig)
+### Building & Linking C11, C++20, and Zig Apps (Standalone PIE)
 
-First compile `cairn-sys` as a static library for your target:
-
-```bash
-cargo build -p cairn-sys --target aarch64-unknown-none --release
-```
-
-Then compile and link `hello.c` using the workspace's strict-W^X linker script:
+For full `cairn.proc.v1` standalone apps (with `CAIRN_MAIN()`, `argv`, scoped env, heap, and `cairn::io` / `cairn_write`), use the pure-Cairn SDK headers (`include/cairn_app.h` for C11, `include/cairn.hpp` for C++20, `sdk/zig/cairn.zig` for Zig) linked against `libcairn_c_rt.a` and `userspace/linker-<arch>.ld`:
 
 ```bash
-# With clang + lld
-clang --target=aarch64-none-elf -std=c11 -O2 -ffreestanding -nostdlib \
-  -Iinclude \
-  -Wl,-T,userspace/linker-aarch64.ld -Wl,-z,max-page-size=0x1000 \
-  hello.c target/aarch64-unknown-none/release/libcairn_sys.a \
-  -o hello-c.elf
+# Build all reference C11, C++20, and Zig PIE examples (hello-c.elf, hello-cpp.elf, hello-zig.elf)
+./scripts/build-sdk-examples.sh aarch64
 
-# Or with Zig's bundled cross-compiler (no separate toolchain install needed)
-zig cc -target aarch64-freestanding -std=c11 -O2 -ffreestanding -nostdlib \
+# Link a standalone Zig PIE .elf directly via sdk/zig/build.zig:
+cd sdk/zig
+zig build link -Darch=aarch64 -Doptimize=ReleaseSmall
+# Output: sdk/zig/zig-out/bin/hello-zig.elf
+# (Pass -Dcairn-rt=/path/to/libcairn_c_rt.a, -Dsource=..., -Dname=... for custom Zig apps)
+
+# Or scaffold a ready-to-build C/C++/Zig app in apps/<name>/ and run it in ~1s:
+just new-app my-zig-app --lang zig
+./apps/my-zig-app/build.sh aarch64
+just run-app apps/my-zig-app/build/my-zig-app-aarch64.elf
+```
+
+For raw low-level C11 domains without `cairn.proc.v1` (direct `cairn-sys` + `include/cairn.h`):
+
+```bash
+RUSTFLAGS="-C relocation-model=pic" cargo build -p cairn-sys --target aarch64-unknown-none --release
+
+zig cc -target aarch64-freestanding-none -std=c11 -O2 -ffreestanding -fPIE -nostdlib \
   -Iinclude \
-  -Wl,-T,userspace/linker-aarch64.ld -Wl,-z,max-page-size=0x1000 \
+  -Wl,-T,userspace/linker-aarch64.ld -Wl,-z,max-page-size=0x1000 -Wl,-pie -Wl,--no-dynamic-linker \
   hello.c target/aarch64-unknown-none/release/libcairn_sys.a \
   -o hello-c.elf
 ```
-
-In Zig itself, import `include/cairn.h` directly with `@cImport(@cInclude("cairn.h"))`, export `_start` into `.text._start`, and link `libcairn_sys.a` with the same `-T userspace/linker-<arch>.ld` script.
 
 ---
 
@@ -748,26 +816,18 @@ In Cairn, there is no `systemd` monolith or global process table. The root super
 
 ### Writing `userspace/boot.tree`
 
-Here is the real `boot.tree` schema supported by `cairn_sh::boottree::parse_boot_tree`:
+Here is the live `boot.tree` schema supported by `cairn_sh::boottree::parse_boot_tree` (using Cairn's `*-svc` naming convention):
 
 ```
 # Nested blocks define strict MemoryQuota, TrustTier, and CDT revocation boundaries.
 
 supervisor init tier=system {
-    # Auto-booted core system services (brokerd + out-of-process UART console)
-    service brokerd elf=brokerd.elf tier=system quota=4M restart=on-fault
-    service tty0 elf=tty-svc.elf tier=system quota=4M restart=on-fault
-
-    # PCI hardware matching: vendor:device (1af4:1042 = VirtIO-Blk, 1af4:1041 = VirtIO-Net)
-    service blk0 elf=blk-svc.elf tier=system quota=4M match=pci:1af4:1042 restart=on-fault
-    service net0 elf=virtio-net.elf tier=system quota=4M match=pci:1af4:1041 optional=true
-
-    supervisor demo-sv tier=user quota=12M {
-        service fault-probe elf=fault-probe.elf tier=user quota=4M autostart=false
-        service smp-probe   elf=smp-probe.elf   tier=user quota=4M autostart=false
-        service ping        elf=ping.elf        tier=user quota=4M autostart=false
-        service pong        elf=pong.elf        tier=user quota=4M autostart=false
-    }
+    service broker elf=broker-svc tier=system quota=4M restart=on-fault
+    service tty0   elf=tty-svc    tier=system quota=4M restart=on-fault
+    service blk0   elf=blk-svc    tier=system quota=4M match=pci:1af4:1042 restart=on-fault
+    service store0 elf=store-svc  tier=system quota=8M restart=on-fault
+    service net0   elf=net-svc    tier=system quota=8M restart=on-fault
+    service fb0    elf=fb-svc     tier=system quota=32M match=pci:1af4:1050 restart=on-fault
 }
 ```
 
@@ -969,17 +1029,18 @@ fn panic(_info: &PanicInfo) -> ! {
 
 ---
 
-### 7.2 Service Discovery & Capability Brokering (`brokerd` / `cairn.broker.v1`)
+### 7.2 Service Discovery & Capability Brokering (`broker-svc` / `cairn.broker.v1`)
 
-Instead of ambient filesystem socket paths (`/var/run/*.sock`), Cairn boots an isolated out-of-process service registry and capability broker — **`brokerd.elf`** — declared right at the top of `userspace/boot.tree` alongside **`tty0`** (`tty-svc.elf`):
+Instead of ambient filesystem socket paths (`/var/run/*.sock`), Cairn boots an isolated out-of-process service registry and capability broker — **`broker-svc`** — declared right at the top of `userspace/boot.tree` alongside **`tty-svc`**, **`blk-svc`**, **`store-svc`**, **`net-svc`**, and **`fb-svc`**:
 
 ```text
 supervisor init tier=system {
-    service brokerd elf=brokerd.elf tier=system quota=4M restart=on-fault
-    service tty0    elf=tty-svc.elf tier=system quota=4M restart=on-fault
-    service blk0    elf=blk-svc.elf tier=system quota=4M match=pci:1af4:1042 restart=on-fault
-    service net0    elf=virtio-net.elf tier=system quota=4M match=pci:1af4:1041 optional=true
-    ...
+    service broker elf=broker-svc tier=system quota=4M restart=on-fault
+    service tty0   elf=tty-svc    tier=system quota=4M restart=on-fault
+    service blk0   elf=blk-svc    tier=system quota=4M match=pci:1af4:1042 restart=on-fault
+    service store0 elf=store-svc  tier=system quota=8M restart=on-fault
+    service net0   elf=net-svc    tier=system quota=8M restart=on-fault
+    service fb0    elf=fb-svc     tier=system quota=32M match=pci:1af4:1050 restart=on-fault
 }
 ```
 

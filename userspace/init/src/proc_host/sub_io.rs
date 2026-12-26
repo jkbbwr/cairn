@@ -93,6 +93,14 @@ impl<IO: ProcIo> ProcIo for SubCaptureProcIo<'_, IO> {
         Ok(0)
     }
 
+    fn poll_ctrl_c(&mut self, sys: &mut SystemRing, next_ud: &mut u64) -> bool {
+        self.inner.poll_ctrl_c(sys, next_ud)
+    }
+
+    fn write_interrupt_notice(&mut self, sys: &mut SystemRing, next_ud: &mut u64) {
+        self.inner.write_interrupt_notice(sys, next_ud);
+    }
+
     fn store_get(
         &mut self,
         sys: &mut SystemRing,

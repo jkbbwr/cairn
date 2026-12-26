@@ -596,4 +596,92 @@ impl ShellRpcClient {
         };
         Ok(Some((exit_code, copied)))
     }
+
+    // --- SNTP Sync, Service Logs, and `boot.tree` Manifest ---
+
+    /// Synchronizes wall-clock time via SNTP (UDP/123) against `server_ip`, returning
+    /// the synchronized Unix timestamp in seconds.
+    pub fn net_sntp_sync(&mut self, sys: &mut SystemRing, server_ip: [u8; 4]) -> Result<u64, i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: sh_op::NET_SNTP_SYNC,
+                user_data: ud,
+                args: [u32::from_be_bytes(server_ip) as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe.aux64)
+        }
+    }
+
+    /// Reads up to `max_lines` recent log lines for `service` into `out` encoded as
+    /// `(count: u16, line: str16*)`, returning total encoded byte length.
+    pub fn read_service_logs_raw(
+        &mut self,
+        sys: &mut SystemRing,
+        service: &str,
+        max_lines: usize,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.call_req_resp(
+            sys,
+            sh_op::READ_SERVICE_LOGS,
+            [max_lines as u64, 0, 0, 0],
+            Some(1),
+            out,
+            |w| w.write_str16(service),
+        )
+    }
+
+    /// Fetches the active `boot.tree` supervisor manifest UTF-8 source into `out`.
+    ///
+    /// Returns `Ok(Some(len))` when present or `Ok(None)` when no `boot.tree` is available.
+    pub fn boot_tree_source(
+        &mut self,
+        sys: &mut SystemRing,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, i64> {
+        let req_len = out.len().min(self.rpc.slab().slot_size() as usize) as u32;
+        if req_len == 0
+            || self
+                .rpc
+                .slab()
+                .validate_range(SH_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, req_len)
+                .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            sh_op::BOOT_TREE_SOURCE,
+            ud,
+            SH_RESP_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            req_len,
+            [0; 4],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, SH_RESP_SLOT_IDX)?;
+        if cqe.slab_extra() == 0 && cqe.result == 0 {
+            return Ok(None);
+        }
+        let n = (cqe.result as usize).min(req_len as usize);
+        if n > 0
+            && !self
+                .rpc
+                .slab()
+                .read_into(SH_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..n])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(Some(n))
+    }
 }

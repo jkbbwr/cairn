@@ -11,14 +11,33 @@ use crate::highlight::{
 };
 use crate::{ShellHost, errno_name};
 
+use super::util_cmds::resolve_path;
 use super::{ShellState, as_printable_utf8, format_hex_dump, format_human_size, fs_cmds};
 
-pub(super) fn cmd_ls<H: ShellHost>(host: &mut H, state: &ShellState, args: &[String]) {
-    // Path-dispatched listing: any `/...` argument (including `ls /ext4`, `ls /ext4/<dir>`,
-    // or `ls -a /ext4`) routes directly to filesystem directory listing.
+pub(super) fn cmd_ls<H: ShellHost>(host: &mut H, state: &ShellState, args: &[String]) -> i64 {
+    // Path-dispatched listing: any `/...` argument routes directly to filesystem listing.
     if let Some(path) = args.iter().map(String::as_str).find(|a| a.starts_with('/')) {
-        fs_cmds::cmd_fs_ls(host, path);
-        return;
+        let norm = resolve_path(state, path);
+        return fs_cmds::cmd_fs_ls(host, &norm);
+    }
+
+    // When cd'd into a filesystem directory (`/ext4/...` or `/boot/...`), bare `ls` / `ls -a`
+    // or `ls <subdir>` lists that directory unless explicit store tags (`#tag` / `k=v` / `--tags`) are passed.
+    if !state.cwd.is_empty() {
+        let has_store_selector = args.iter().any(|a| {
+            matches!(a.as_str(), "-t" | "--tags") || parse_tag_token(a).is_some()
+        });
+        if !has_store_selector {
+            let rel_target = args
+                .iter()
+                .map(String::as_str)
+                .find(|a| !a.starts_with('-'));
+            let dir = match rel_target {
+                Some(sub) => resolve_path(state, sub),
+                None => state.cwd.clone(),
+            };
+            return fs_cmds::cmd_fs_ls(host, &dir);
+        }
     }
 
     let mut show_all = false;
@@ -31,10 +50,10 @@ pub(super) fn cmd_ls<H: ShellHost>(host: &mut H, state: &ShellState, args: &[Str
             _ => match parse_tag_token(arg) {
                 Some(pair) => arg_filters.push(pair),
                 None => {
-                    host.write_str(&format!(
+                    host.write_err(&format!(
                         "{BOLD_RED}ls:{RESET} invalid filter '{arg}' (use -a, --tags, /path, #label, or key=val)\n"
                     ));
-                    return;
+                    return 1;
                 }
             },
         }
@@ -89,7 +108,7 @@ pub(super) fn cmd_ls<H: ShellHost>(host: &mut H, state: &ShellState, args: &[Str
                     }
                 }
                 host.write_str(&out);
-                return;
+                return 0;
             }
 
             // Hide internal `#log` segments by default unless `-a` or explicit `#log` filter.
@@ -165,17 +184,19 @@ pub(super) fn cmd_ls<H: ShellHost>(host: &mut H, state: &ShellState, args: &[Str
                 out.push('\n');
             }
             host.write_str(&out);
+            0
         }
         Err(e) => {
-            host.write_str(&format!(
+            host.write_err(&format!(
                 "{BOLD_RED}ls:{RESET} store query failed: {} ({e})\n",
                 errno_name(e)
             ));
+            1
         }
     }
 }
 
-pub(super) fn cmd_store_cat<H: ShellHost>(host: &mut H, target: &str) {
+pub(super) fn cmd_store_cat<H: ShellHost>(host: &mut H, target: &str) -> i64 {
     match host.store_get(target) {
         Ok(bytes) => {
             if let Some(text) = as_printable_utf8(&bytes) {
@@ -195,23 +216,25 @@ pub(super) fn cmd_store_cat<H: ShellHost>(host: &mut H, target: &str) {
                 format_hex_dump(&bytes, 0, &mut out);
                 host.write_str(&out);
             }
+            0
         }
         Err(e) => {
-            host.write_str(&format!(
+            host.write_err(&format!(
                 "{BOLD_RED}cat:{RESET} '{target}' failed: {} ({e})\n",
                 errno_name(e)
             ));
+            1
         }
     }
 }
 
-pub(super) fn cmd_use<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) {
+pub(super) fn cmd_use<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) -> i64 {
     if args.is_empty()
         || (args.len() == 1 && matches!(args[0].as_str(), "/" | "clear" | "none"))
     {
         state.scope.clear();
         host.write_str(&format!("{DIM_GRAY}scope cleared{RESET}\n"));
-        return;
+        return 0;
     }
 
     let mut next_scope = Vec::with_capacity(args.len());
@@ -219,10 +242,10 @@ pub(super) fn cmd_use<H: ShellHost>(host: &mut H, state: &mut ShellState, args: 
         match parse_tag_token(arg) {
             Some(pair) => next_scope.push(pair),
             None => {
-                host.write_str(&format!(
+                host.write_err(&format!(
                     "{BOLD_RED}use:{RESET} invalid tag '{arg}' (expected #label or key=val)\n"
                 ));
-                return;
+                return 1;
             }
         }
     }
@@ -231,19 +254,20 @@ pub(super) fn cmd_use<H: ShellHost>(host: &mut H, state: &mut ShellState, args: 
         "{BOLD_GREEN}scope:{RESET} {}\n",
         format_tags_colored(&state.scope)
     ));
+    0
 }
 
-pub(super) fn cmd_put<H: ShellHost>(host: &mut H, state: &ShellState, args: &[String]) {
+pub(super) fn cmd_put<H: ShellHost>(host: &mut H, state: &ShellState, args: &[String]) -> i64 {
     if args.len() < 2 {
-        host.write_str("usage: put <name> <text> [#label|key=val ...]\n");
-        return;
+        host.write_err("usage: put <name> <text> [#label|key=val ...]\n");
+        return 1;
     }
     let name = args[0].as_str();
     if name.starts_with('/') {
-        host.write_str(&format!(
+        host.write_err(&format!(
             "{BOLD_RED}put:{RESET} '{name}' looks like a filesystem path (use 'write /ext4/...' for ext4 files)\n"
         ));
-        return;
+        return 1;
     }
     let text = args[1].as_str();
 
@@ -252,10 +276,10 @@ pub(super) fn cmd_put<H: ShellHost>(host: &mut H, state: &ShellState, args: &[St
         match parse_tag_token(arg) {
             Some(pair) => inline_tags.push(pair),
             None => {
-                host.write_str(&format!(
+                host.write_err(&format!(
                     "{BOLD_RED}put:{RESET} invalid tag '{arg}' (expected #label or key=val)\n"
                 ));
-                return;
+                return 1;
             }
         }
     }
@@ -280,20 +304,22 @@ pub(super) fn cmd_put<H: ShellHost>(host: &mut H, state: &ShellState, args: &[St
                     format_tags_colored(&merged)
                 ));
             }
+            0
         }
         Err(e) => {
-            host.write_str(&format!(
+            host.write_err(&format!(
                 "{BOLD_RED}put:{RESET} '{name}' failed: {} ({e})\n",
                 errno_name(e)
             ));
+            1
         }
     }
 }
 
-pub(super) fn cmd_append<H: ShellHost>(host: &mut H, args: &[String]) {
+pub(super) fn cmd_append<H: ShellHost>(host: &mut H, args: &[String]) -> i64 {
     if args.len() < 2 {
-        host.write_str("usage: append <name> <text>\n");
-        return;
+        host.write_err("usage: append <name> <text>\n");
+        return 1;
     }
     let name = args[0].as_str();
     let payload = args[1..].join(" ");
@@ -303,24 +329,26 @@ pub(super) fn cmd_append<H: ShellHost>(host: &mut H, args: &[String]) {
                 "{BOLD_GREEN}appended{RESET} {} bytes to {BOLD_CYAN}{name}{RESET}\n",
                 payload.len()
             ));
+            0
         }
         Err(e) => {
-            host.write_str(&format!(
+            host.write_err(&format!(
                 "{BOLD_RED}append:{RESET} '{name}' failed: {} ({e})\n",
                 errno_name(e)
             ));
+            1
         }
     }
 }
 
-pub(super) fn cmd_tag<H: ShellHost>(host: &mut H, args: &[String]) {
+pub(super) fn cmd_tag<H: ShellHost>(host: &mut H, args: &[String]) -> i64 {
     let Some(name) = args.first().map(String::as_str) else {
-        host.write_str("usage: tag <name> [+#label|+key=val|-#label|-key=val|-key ...]\n");
-        return;
+        host.write_err("usage: tag <name> [+#label|+key=val|-#label|-key=val|-key ...]\n");
+        return 1;
     };
 
     if args.len() == 1 {
-        match host.store_query(&[]) {
+        return match host.store_query(&[]) {
             Ok(objs) => match objs.into_iter().find(|o| o.name == name) {
                 Some(obj) => {
                     if obj.tags.is_empty() {
@@ -333,19 +361,21 @@ pub(super) fn cmd_tag<H: ShellHost>(host: &mut H, args: &[String]) {
                             format_tags_colored(&obj.tags)
                         ));
                     }
+                    0
                 }
                 None => {
-                    host.write_str(&format!("{BOLD_RED}tag:{RESET} object '{name}' not found\n"));
+                    host.write_err(&format!("{BOLD_RED}tag:{RESET} object '{name}' not found\n"));
+                    1
                 }
             },
             Err(e) => {
-                host.write_str(&format!(
+                host.write_err(&format!(
                     "{BOLD_RED}tag:{RESET} '{name}' failed: {} ({e})\n",
                     errno_name(e)
                 ));
+                1
             }
-        }
-        return;
+        };
     }
 
     let mut add_owned: Vec<(String, String)> = Vec::new();
@@ -359,8 +389,8 @@ pub(super) fn cmd_tag<H: ShellHost>(host: &mut H, args: &[String]) {
                 rem_owned.push((key, String::new()));
             }
             Err(msg) => {
-                host.write_str(&format!("{BOLD_RED}tag:{RESET} {msg}\n"));
-                return;
+                host.write_err(&format!("{BOLD_RED}tag:{RESET} {msg}\n"));
+                return 1;
             }
         }
     }
@@ -386,70 +416,81 @@ pub(super) fn cmd_tag<H: ShellHost>(host: &mut H, args: &[String]) {
                     format_tags_colored(&updated)
                 ));
             }
+            0
         }
         Err(e) => {
-            host.write_str(&format!(
+            host.write_err(&format!(
                 "{BOLD_RED}tag:{RESET} '{name}' failed: {} ({e})\n",
                 errno_name(e)
             ));
+            1
         }
     }
 }
 
-pub(super) fn cmd_seal<H: ShellHost>(host: &mut H, args: &[String]) {
+pub(super) fn cmd_seal<H: ShellHost>(host: &mut H, args: &[String]) -> i64 {
     let Some(name) = args.first().map(String::as_str) else {
-        host.write_str("usage: seal <name>\n");
-        return;
+        host.write_err("usage: seal <name>\n");
+        return 1;
     };
     match host.store_seal(name) {
         Ok(()) => {
             host.write_str(&format!(
                 "{BOLD_GREEN}sealed{RESET} {BOLD_CYAN}{name}{RESET} {YELLOW}[IMMUTABLE]{RESET}\n"
             ));
+            0
         }
         Err(e) => {
-            host.write_str(&format!(
+            host.write_err(&format!(
                 "{BOLD_RED}seal:{RESET} '{name}' failed: {} ({e})\n",
                 errno_name(e)
             ));
+            1
         }
     }
 }
 
-pub(super) fn cmd_rm<H: ShellHost>(host: &mut H, args: &[String]) {
+pub(super) fn cmd_rm<H: ShellHost>(host: &mut H, state: &ShellState, args: &[String]) -> i64 {
     if args.is_empty() {
-        host.write_str("usage: rm <name|/ext4/...> [...]\n");
-        return;
+        host.write_err("usage: rm <name|/ext4/...> [...]\n");
+        return 1;
     }
-    for target in args.iter().map(String::as_str) {
+    let mut code = 0i64;
+    for raw in args.iter().map(String::as_str) {
+        let target = resolve_path(state, raw);
         if target.starts_with("/ext4") {
-            fs_cmds::cmd_ext4_rm(host, target);
+            if fs_cmds::cmd_ext4_rm(host, &target) != 0 {
+                code = 1;
+            }
             continue;
         }
         if target.starts_with('/') {
-            host.write_str(&format!(
+            host.write_err(&format!(
                 "{BOLD_RED}rm:{RESET} '{target}' is not under /ext4 (only /ext4 paths and cairn-store objects can be removed)\n"
             ));
+            code = 1;
             continue;
         }
 
-        match host.store_delete(target) {
+        match host.store_delete(&target) {
             Ok(()) => {
                 host.write_str(&format!(
                     "{BOLD_GREEN}deleted{RESET} {BOLD_CYAN}{target}{RESET}\n"
                 ));
             }
             Err(e) => {
-                host.write_str(&format!(
+                host.write_err(&format!(
                     "{BOLD_RED}rm:{RESET} '{target}' failed: {} ({e})\n",
                     errno_name(e)
                 ));
+                code = 1;
             }
         }
     }
+    code
 }
 
-pub(super) fn cmd_snap<H: ShellHost>(host: &mut H, args: &[String]) {
+pub(super) fn cmd_snap<H: ShellHost>(host: &mut H, args: &[String]) -> i64 {
     match args.first().map(String::as_str) {
         None | Some("ls") => match host.store_snap_list() {
             Ok(snaps) => {
@@ -471,57 +512,63 @@ pub(super) fn cmd_snap<H: ShellHost>(host: &mut H, args: &[String]) {
                     }
                 }
                 host.write_str(&out);
+                0
             }
             Err(e) => {
-                host.write_str(&format!(
+                host.write_err(&format!(
                     "{BOLD_RED}snap:{RESET} list failed: {} ({e})\n",
                     errno_name(e)
                 ));
+                1
             }
         },
         Some("create") => {
             let Some(name) = args.get(1).map(String::as_str) else {
-                host.write_str("usage: snap [ls|<name>|create <name>]\n");
-                return;
+                host.write_err("usage: snap [ls|<name>|create <name>]\n");
+                return 1;
             };
-            create_snapshot(host, name);
+            create_snapshot(host, name)
         }
         Some(name) => create_snapshot(host, name),
     }
 }
 
-fn create_snapshot<H: ShellHost>(host: &mut H, name: &str) {
+fn create_snapshot<H: ShellHost>(host: &mut H, name: &str) -> i64 {
     match host.store_snap_create(name) {
         Ok(txg) => {
             host.write_str(&format!(
                 "{BOLD_GREEN}snapshot{RESET} {BOLD_CYAN}{name}{RESET} created (txg={txg})\n"
             ));
+            0
         }
         Err(e) => {
-            host.write_str(&format!(
+            host.write_err(&format!(
                 "{BOLD_RED}snap:{RESET} create '{name}' failed: {} ({e})\n",
                 errno_name(e)
             ));
+            1
         }
     }
 }
 
-pub(super) fn cmd_rollback<H: ShellHost>(host: &mut H, args: &[String]) {
+pub(super) fn cmd_rollback<H: ShellHost>(host: &mut H, args: &[String]) -> i64 {
     let Some(name) = args.first().map(String::as_str) else {
-        host.write_str("usage: rollback <snapshot>\n");
-        return;
+        host.write_err("usage: rollback <snapshot>\n");
+        return 1;
     };
     match host.store_rollback(name) {
         Ok(()) => {
             host.write_str(&format!(
                 "{BOLD_GREEN}rolled back{RESET} store to snapshot {BOLD_CYAN}{name}{RESET}\n"
             ));
+            0
         }
         Err(e) => {
-            host.write_str(&format!(
+            host.write_err(&format!(
                 "{BOLD_RED}rollback:{RESET} '{name}' failed: {} ({e})\n",
                 errno_name(e)
             ));
+            1
         }
     }
 }

@@ -32,6 +32,11 @@ impl InitShellHost {
     /// `sh`, `term`, background spawned workloads) and their quota caps before tearing down
     /// core `boot.tree` services and hardware devices.
     fn stop_tracked_user_domains(&mut self) {
+        let bg_jobs = core::mem::take(&mut self.bg_jobs);
+        for job in bg_jobs {
+            self.teardown_bg_job(job, true);
+        }
+
         let core_caps: [Option<CapId>; 5] = [
             self.broker.as_ref().map(|(_, c, _)| *c),
             self.tty.as_ref().map(|(_, c, _)| *c),
@@ -90,6 +95,7 @@ impl ShellHost for InitShellHost {
     }
 
     fn wait_for_input_or_timeout(&mut self, timeout_ms: u64) {
+        let _ = self.poll_background_jobs();
         if self.poll_console_rx() > 0 {
             return;
         }
@@ -97,6 +103,7 @@ impl ShellHost for InitShellHost {
         let end = start.saturating_add(timeout_ms.saturating_mul(1_000_000));
         let active_bitmap = unsafe { self.boot.active_bitmap() };
         loop {
+            let bg_worked = self.poll_background_jobs();
             if self.poll_console_rx() > 0 {
                 return;
             }
@@ -104,13 +111,22 @@ impl ShellHost for InitShellHost {
             if now >= end {
                 return;
             }
+            if bg_worked {
+                let _ = ring_enter(enter_flags::YIELD, 0, 0);
+                continue;
+            }
             // Drain any already-consumed doorbell bits and System CQEs before parking so
             // Ring-0 puts Core 0 into WFI/HLT instead of returning immediately.
             let _ = active_bitmap.drain_range(1, |_| {});
             if let Some(sys) = self.sys.as_mut() {
                 let _ = sys.drain_cq(|_| {});
             }
-            let slice_deadline = now.saturating_add(INPUT_POLL_SLICE_NS).min(end).max(1);
+            let slice_ns = if self.bg_jobs.is_empty() {
+                INPUT_POLL_SLICE_NS
+            } else {
+                2_000_000 // 2 ms slice while background jobs are active
+            };
+            let slice_deadline = now.saturating_add(slice_ns).min(end).max(1);
             let _ = ring_enter(enter_flags::WAIT, 1, slice_deadline);
             self.supervise_poll_ticks = self.supervise_poll_ticks.wrapping_add(1);
             if self.supervise_poll_ticks % 16 == 0 {
@@ -302,6 +318,11 @@ impl ShellHost for InitShellHost {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = fb_svc.shutdown_service(sys);
             extra_db_unmap = Some((db, FB_SVC_RING_VA, Some(CAP_FB_SVC_ENDPOINT)));
+        }
+
+        if let Some(pos) = self.bg_jobs.iter().position(|j| j.dom_cap == cap_id) {
+            let job = self.bg_jobs.swap_remove(pos);
+            self.teardown_bg_job(job, false);
         }
 
         let ud = self.alloc_ud();
@@ -517,6 +538,19 @@ impl ShellHost for InitShellHost {
         captured_out: &mut String,
     ) -> Result<Option<i64>, i64> {
         self.exec_program_inner(name, args, raw_props, Some(captured_out))
+    }
+
+    fn spawn_background(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        props: &[(&str, &str)],
+    ) -> Result<Option<(CapId, u32)>, i64> {
+        self.spawn_background_impl(name, args, props)
+    }
+
+    fn wait_domain(&mut self, cap_id: CapId) -> Result<i32, i64> {
+        self.wait_domain_impl(cap_id)
     }
 
     fn inspect_domain_env(&mut self, target: &str) -> Result<Vec<(String, String)>, i64> {

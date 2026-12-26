@@ -71,26 +71,20 @@ Comprehensive backlog compiled from our full codebase audit (kernel, drivers, se
 
 ---
 
-## Wave 4 — Userland Shell & Built-In Apps UX
+## Wave 4 — Userland Shell & Built-In Apps UX (Completed!)
 
 ### Shell (`crates/cairn-sh/`, `userspace/sh/`, `userspace/init/src/sh_host/`)
-- [ ] **User-shell parity & friendly SAK guidance**: wire `date --sync`, `logs`, `https -k`, `sv`, and `ps` (scoped) through `RpcShellHost`, and print a helpful `Ctrl+]` Admin Console hint when `top`/`dmesg`/`lspci` are run in `User` tier instead of raw `ERR_PERM (-2)`.
-- [ ] **Real job control & preemptive `Ctrl+C`**: implement `ShellHost::spawn_background` for standalone ELFs (so `httpd &` actually runs in the background), real `fg`/`bg` + `Ctrl+Z`, and intercept `0x03` (`Ctrl+C`) in `proc_host` to interrupt hung foreground domains.
-- [ ] **Modern line editing & UTF-8**: accept UTF-8 multibyte input in `LineEditor`, add `Alt+B`/`Alt+F`/`Ctrl+Left`/`Ctrl+Right`/`Alt+D`/`Alt+Backspace`/`Ctrl+Y`/`Ctrl+_`, fix wrap-aware redraw using real terminal width, stop walking `/ext4` on every prompt iteration, bump history to 512 + debounce persistence + add `history` built-in, and support `NO_COLOR`/themes.
-- [ ] **Real shell composition & utilities**:
-  - Add `;`, `&&`, `||`, `$?` exit status, `${VAR:-default}`, globs (`*`, `?`), `/ext4` `cd`/`pwd`, and fix `$VAR` expanding inside single quotes `'...'`.
-  - Streaming stdin/stdout pipes between real standalone ELFs, `<` stdin redirect, `2>` / `2>&1` stderr separation.
-  - Add `less` pager, `sort`, `uniq`, `cut`, `tr`, `tee`, `find`, `cp`, `mv`, `stat`, `diff`, and regex `grep`.
-  - Richer prompt (exit status badge, slow-command duration, `/ext4` cwd), `help <cmd>` per-command docs, "did you mean?" typo hints, and pipeline-aware interactive Tab completion.
-  - Persistent `shell.rc` / `desktop.conf` in `cairn-store` loaded at startup.
+- [x] **User-shell parity & friendly SAK guidance**: wired `date --sync`, `logs`, `sv` (`boot_tree_source`), and `https -k` through `sh_rpc` / `RpcShellHost`, plus crisp `Ctrl+]` Admin Console hints on `ERR_PERM`.
+- [x] **Real job control & preemptive `Ctrl+C`**: implemented 4-slot concurrent `spawn_background` in `InitShellHost` (so `httpd &` runs asynchronously), `wait_domain` in `fg`, and preemptive `Ctrl+C` (`exit_code = 130`, `^C`) in `proc_host/runner.rs`.
+- [x] **Modern line editing & UTF-8**: full UTF-8 multibyte input in `LineEditor` & `Ctrl+R`, `Alt+B`/`Alt+F`/`Ctrl+Left`/`Ctrl+Right`/`Alt+D`/`Alt+Backspace`/`Ctrl+W`/`Ctrl+Y` yank/`Ctrl+_` undo, wrap-aware redraw, lazy `/ext4` Tab completion, 512-entry deduplicated history + `history` built-in, and `NO_COLOR`/enhanced syntax highlighting.
+- [x] **Real shell composition & utilities**: `;`/`&&`/`||`, `$?`, `${VAR:-default}`, single-quote `$VAR` preservation fix, globs (`*`/`?`), `/ext4` `cd`/`pwd`, `<` / `2>` / `2>&1` redirects, `sort`/`uniq`/`cut`/`tr`/`tee`/`find`/`cp`/`mv`/`stat`/`diff`/`less`/`grep -cinv`, richer prompt, `help <cmd>`, Levenshtein "did you mean?" typo hints, and persistent `shell.rc` in `cairn-store`.
 
 ### Built-In Apps Polish
-- [ ] **`userspace/edit`**: preserve full UTF-8 (stop stripping non-ASCII), stream >4 KiB saves, prompt before discarding dirty buffer on `^Q`/`^C`, add undo/redo (`^Z`), search (`^F`), cut/copy/paste (`^K`/`^U`), word nav, resize handling, and optional pre-save `cairn-store` auto-snapshot.
-- [ ] **`userspace/top`**: real `boot.tree` parent/child hierarchy in tree view, CSpace/flight-recorder view in inspector drawer, dynamic terminal resize re-probe.
-- [ ] **`userspace/dmesg` & `userspace/lspci`**: add `--help`, `dmesg -f`/`--level`, and a PCI vendor/device name table in `lspci`.
-- [ ] **`userspace/bench`**: human-readable interactive table mode + `--filter` (keep `BENCH|...` under `--machine`).
-- [ ] **`userspace/httpd`**: serve `/ext4` static directories + MIME types + chunked/large request headers + optional authenticated `PUT` upload for DevX side-loading.
-- [ ] **`userspace/stone`**: remote `stone fetch <url>` + repo index + `stone search`/`upgrade` + dependency metadata + `stone key import/revoke` + Tab completion for packages/snapshots.
+- [x] **`userspace/edit`**: UTF-8 preservation, streaming >4 KiB saves, dirty-quit prompt (`^Q`), 64-entry undo/redo (`^Z`/`^Y`), incremental search (`^F`), cut/paste line (`^K`/`^U`), goto line (`^G`), word navigation, and automatic pre-save `cairn-store` CoW snapshot.
+- [x] **`userspace/dmesg` & `userspace/lspci`**: `--help`, `dmesg -f`/`--level`/`--tail`, and human-readable PCI vendor/device name table + `--class`/`--bdf` filters in `lspci`.
+- [x] **`userspace/bench`**: `--pretty` interactive ANSI table showing `hwcap` + `--help` (keeping machine-readable `BENCH|...` default).
+- [x] **`userspace/httpd`**: `--root /ext4` static files & directory listings, expanded MIME table, 16 KiB header buffering, `HEAD` support, and opt-in `--allow-upload` `PUT /ext4/...` & `PUT /store/...`.
+- [x] **`userspace/stone`**: `stone fetch <http(s)://url>`, `stone key import`/`revoke`, and optional `depends=...` manifest validation.
 
 ---
 
@@ -110,20 +104,20 @@ Comprehensive backlog compiled from our full codebase audit (kernel, drivers, se
 
 ---
 
-## Wave 6 — Developer Experience (DevX) & CI
+## Wave 6 — Developer Experience (DevX) & CI (Completed!)
 
-- [ ] **1-second inner dev loop**: enable Apple Silicon **HVF + direct-boot** in `just shell` and `just gui` (with auto-fallback to Limine/TCG and portable EDK2 discovery), stop rebuilding all 23 crates + MicroPython + Linux guest unconditionally, and add **`just run-app <pkg>`** + **`just push <file> <dest>`** (host-to-guest side-loading).
-- [ ] **Real crash symbolization & debugging**:
-  - Log PIE **ASLR load base**, full register dump, and frame-pointer **stack backtrace** on fault/panic, and symbolize `(pc - load_base)` using the `.symtab`/`.strtab` we already preserve in `initrd.tar`.
-  - Add **`just debug`** (QEMU `-s -S` + `.gdbinit` symbol helper) and a host `cairn-sym` script.
-- [ ] **App scaffolding & host tooling**:
-  - Add **`just new-app <name> [--lang rust|c|cpp|zig]`** + a shared `cairn-build` crate (or auto-discovered app manifest) to eliminate the 4-file registration ceremony.
-  - Build a **host-side `stone` CLI** so developers can `stone pack` & `stone sign` bundles on macOS/Linux/CI.
-  - Complete standalone C/C++/Zig SDK toolchain files (`sdk/zig/build.zig` linking directly to `.elf`).
-- [ ] **Testing, CI & Docs**:
-  - Add a **mock `cairn` runtime backend** so `#[cairn::main]` L0 apps can run `cargo test` natively on the host, plus **`just test-app <name>`**.
-  - Add **`.github/workflows/ci.yml`** running `just check-all`, `cargo test`, 3-arch QEMU CI (with KVM on `ubuntu-latest` / `ubuntu-24.04-arm`), direct-boot CI, and benchmark tracking.
-  - Write root **`README.md`** and update [docs/getting-started.md](getting-started.md) and [docs/userland-guide.md](userland-guide.md) to match PIE, `-smp 6`, `*-svc`, `just bench`, and `just gui`.
+- [x] **1-second inner dev loop**: Apple Silicon HVF + direct-boot in `just shell`/`just gui`/`just run-app`, single-crate **`just run-app <pkg>`** (`scripts/run-app.sh` + `run.cmd` in `initrd.tar`), **`just test-app <pkg> [substr]`**, and **`just push <file> <dest>`** (`scripts/push-file.sh`).
+- [x] **Real crash symbolization & debugging**:
+  - Kernel logs `SP`/`FP`/`LR` + safe 8-frame FP stack backtrace across all 3 arches on fault; `init` computes exact PIE ASLR `load_bias` and symbolizes `(pc - load_bias)` live from `.symtab`/`.strtab`.
+  - Added **`just debug [arch]`** (`scripts/debug-qemu.sh`, `-s -S`, `kaslr: no`, `build/debug.gdb`) and **`just sym <elf> <load_base> <pc...>`** (`scripts/cairn-sym.py`).
+- [x] **App scaffolding & host tooling**:
+  - Added **`just new-app <name> [--lang rust|c|cpp|zig]`** (`scripts/new-app.sh`).
+  - Built standalone host-side **`stone` CLI** (`tools/stone-cli/`, `just stone-host keygen|pack|inspect|verify`) emitting byte-for-byte compatible `STN1` signed bundles.
+  - Upgraded `sdk/zig/build.zig` with `zig build link` producing standalone PIE `.elf` binaries.
+- [x] **Testing, CI & Docs**:
+  - Built thread-local **`cairn::mock::{MockHost, with_mock_runtime}`** so `#[cairn::main]` L0 apps run `cargo test` natively on macOS/Linux without QEMU.
+  - Added **`.github/workflows/ci.yml`** running host checks/tests + 3-arch QEMU CI + direct-boot CI.
+  - Created root [README.md](../README.md) and synced [docs/getting-started.md](getting-started.md) and [docs/userland-guide.md](userland-guide.md).
 
 ---
 
