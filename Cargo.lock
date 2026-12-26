@@ -227,6 +227,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-stone"
+version = "0.1.0"
+dependencies = [
+ "cairn",
+ "cairn-abi",
+ "cairn-crypto",
+ "cairn-std",
+]
+
+[[package]]
 name = "cairn-store"
 version = "0.1.0"
 dependencies = [

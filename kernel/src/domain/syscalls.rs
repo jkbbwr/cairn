@@ -26,8 +26,10 @@ use crate::sqpoll;
 
 use super::scheduler::{wake_idle_scheduler_core, wake_sqpoll_core};
 use super::{
-    CONSOLE_WRITE_FLAG_INLINE, IrqWatch, KernelRuntime, MAX_USER_VA_END, MAX_VCORES_PER_DOMAIN,
-    SPAWN_ROLE_STANDALONE, SYS_CQ_LEN, SYS_SQ_LEN, VCoreSlot, VCoreState, validate_user_va_range,
+    CONSOLE_WRITE_FLAG_INLINE, DOMAIN_STATE_FAULTED, IrqWatch, KernelRuntime, MAX_CONSOLE_RX_BUF,
+    MAX_PENDING_WAIT_ANY, MAX_USER_VA_END, MAX_VCORES_PER_DOMAIN, PendingWaitAny,
+    SPAWN_ROLE_STANDALONE, SYS_CQ_LEN, SYS_SQ_LEN, VCoreSlot, VCoreState, WaitSource,
+    validate_user_va_range,
 };
 
 impl KernelRuntime {
@@ -49,7 +51,11 @@ impl KernelRuntime {
             drained = true;
             let op = sqe.opcode;
             let ud = sqe.user_data;
-            let cqe = self.execute_sqe(domain_idx, sqe);
+            let maybe_cqe = if op == opcode::OP_WAIT_ANY {
+                self.op_wait_any(domain_idx, sqe)
+            } else {
+                Some(self.execute_sqe(domain_idx, sqe))
+            };
             self.domains[domain_idx]
                 .telemetry()
                 .sqes_processed
@@ -62,9 +68,11 @@ impl KernelRuntime {
                 dom_id,
                 op as u32,
                 ud,
-                cqe.result as u64,
+                maybe_cqe.map_or(0, |c| c.result as u64),
             );
-            let _ = self.domains[domain_idx].sys_consumer.push_cqe(cqe);
+            if let Some(cqe) = maybe_cqe {
+                let _ = self.domains[domain_idx].sys_consumer.push_cqe(cqe);
+            }
         }
         if drained {
             self.sync_domain_quota_telemetry(domain_idx);
@@ -197,7 +205,25 @@ impl KernelRuntime {
         Cqe::simple(sqe.user_data, sqe.len as i64, 0)
     }
 
-    fn op_console_read(&self, domain_idx: usize, sqe: Sqe) -> Cqe {
+    fn poll_console_rx(&mut self) -> bool {
+        while self.console_rx_buf.len() < MAX_CONSOLE_RX_BUF {
+            match crate::arch::console_read_byte() {
+                Some(b) => self.console_rx_buf.push_back(b),
+                None => break,
+            }
+        }
+        !self.console_rx_buf.is_empty()
+    }
+
+    fn pop_console_rx(&mut self) -> Option<u8> {
+        if let Some(b) = self.console_rx_buf.pop_front() {
+            Some(b)
+        } else {
+            crate::arch::console_read_byte()
+        }
+    }
+
+    fn op_console_read(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
         if self.domains[domain_idx].trust_tier > TrustTier::System {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
@@ -205,7 +231,7 @@ impl KernelRuntime {
             let mut buf = [0u8; 8];
             let mut count = 0usize;
             while count < 8 {
-                match crate::arch::console_read_byte() {
+                match self.pop_console_rx() {
                     Some(b) => {
                         buf[count] = b;
                         count += 1;
@@ -222,19 +248,21 @@ impl KernelRuntime {
             };
         }
 
-        let dom = &self.domains[domain_idx];
-        let offset = match dom
-            .slab_meta
-            .validate_range(sqe.slab_gen, sqe.slot_idx, sqe.slab_offset, sqe.len)
-        {
-            Ok(off) => off,
-            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        let (slab_pa, offset) = {
+            let dom = &self.domains[domain_idx];
+            match dom
+                .slab_meta
+                .validate_range(sqe.slab_gen, sqe.slot_idx, sqe.slab_offset, sqe.len)
+            {
+                Ok(off) => (dom.slab_pa, off),
+                Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+            }
         };
-        let ptr = unsafe { frame::phys_to_virt(dom.slab_pa).add(offset) };
+        let ptr = unsafe { frame::phys_to_virt(slab_pa).add(offset) };
         let dst = unsafe { core::slice::from_raw_parts_mut(ptr, sqe.len as usize) };
         let mut count = 0usize;
         while count < dst.len() {
-            match crate::arch::console_read_byte() {
+            match self.pop_console_rx() {
                 Some(b) => {
                     dst[count] = b;
                     count += 1;
@@ -623,6 +651,7 @@ impl KernelRuntime {
         self.advance_qsbr_epoch();
         self.sync_remote_quiescent_states();
         self.drain_qsbr_reclaimable();
+        self.poll_all_wait_any();
 
         Cqe::simple(sqe.user_data, total as i64, 0)
     }
@@ -634,6 +663,9 @@ impl KernelRuntime {
                 if removed.cdt_node != NO_CDT_NODE {
                     let _ = self.cdt.close_node(CdtNodeId(removed.cdt_node));
                     self.qsbr.retire(RetiredItem::CdtNode(removed.cdt_node));
+                }
+                if !self.domains[domain_idx].pending_wait_any.is_empty() {
+                    let _ = self.poll_domain_wait_any(domain_idx, crate::arch::monotonic_ns());
                 }
                 Cqe::simple(sqe.user_data, errno::OK, 0)
             }
@@ -712,7 +744,7 @@ impl KernelRuntime {
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 
-    fn op_irq_ack(&self, domain_idx: usize, sqe: Sqe) -> Cqe {
+    fn op_irq_ack(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
         let irq_cap = CapId(sqe.cap_or_grant);
         let hw_irq = match self.domains[domain_idx]
             .cspace
@@ -722,8 +754,318 @@ impl KernelRuntime {
             Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
             Err(e) => return Cqe::simple(sqe.user_data, e, 0),
         };
+        self.pending_irqs.retain(|&irq| irq != hw_irq);
         crate::arch::unmask_external_irq(hw_irq);
         Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    fn ipc_group_has_pending_for_domain(&self, gidx: usize, dom_id: u32) -> bool {
+        let g = &self.ipc_groups[gidx];
+        if g.producer_domain_id == Some(dom_id) {
+            let prod =
+                unsafe { &*(frame::phys_to_virt(g.peer_prod_pa) as *const ProducerControl) };
+            let cons_pa = g.tap.map(|t| t.tap_up_cons_pa).unwrap_or(g.peer_cons_pa);
+            let cons = unsafe { &*(frame::phys_to_virt(cons_pa) as *const ConsumerControl) };
+            let cq_tail = cons.cq_tail.load(Ordering::Acquire);
+            let cq_head = prod.cq_head.load(Ordering::Acquire);
+            return cq_tail != cq_head;
+        }
+        if g.consumer_domain_id == Some(dom_id) {
+            let prod_pa = g.tap.map(|t| t.tap_dn_prod_pa).unwrap_or(g.peer_prod_pa);
+            let prod = unsafe { &*(frame::phys_to_virt(prod_pa) as *const ProducerControl) };
+            let cons =
+                unsafe { &*(frame::phys_to_virt(g.peer_cons_pa) as *const ConsumerControl) };
+            let sq_tail = prod.sq_tail.load(Ordering::Acquire);
+            let sq_head = cons.sq_head.load(Ordering::Acquire);
+            return sq_tail != sq_head;
+        }
+        false
+    }
+
+    fn is_wait_source_ready(&mut self, domain_idx: usize, source: WaitSource) -> bool {
+        let dom_id = self.domains[domain_idx].id;
+        match source {
+            WaitSource::None => false,
+            WaitSource::Doorbell(db_idx) => {
+                if self
+                    .doorbells
+                    .get(db_idx)
+                    .is_some_and(|d| d.pending_signals > 0)
+                {
+                    return true;
+                }
+                for gidx in 0..self.ipc_groups.len() {
+                    let g = &self.ipc_groups[gidx];
+                    if g.db_to_consumer == db_idx || g.db_to_producer == db_idx {
+                        let incoming_db = if g.producer_domain_id == Some(dom_id) {
+                            Some(g.db_to_producer)
+                        } else if g.consumer_domain_id == Some(dom_id) {
+                            Some(g.db_to_consumer)
+                        } else {
+                            None
+                        };
+                        if let Some(in_db) = incoming_db {
+                            if self
+                                .doorbells
+                                .get(in_db)
+                                .is_some_and(|d| d.pending_signals > 0)
+                            {
+                                return true;
+                            }
+                        }
+                        if self.ipc_group_has_pending_for_domain(gidx, dom_id) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            WaitSource::Irq(hw_irq) => self.pending_irqs.contains(&hw_irq),
+            WaitSource::CapEndpoint(ep_id) => {
+                if self.escrow.pending_for_endpoint(ep_id) > 0 {
+                    return true;
+                }
+                for gidx in 0..self.ipc_groups.len() {
+                    if self.ipc_groups[gidx].endpoint_obj_id == ep_id
+                        && self.ipc_group_has_pending_for_domain(gidx, dom_id)
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+            WaitSource::SystemRing => {
+                if self.domains[domain_idx].unread_cqes() > 0 {
+                    return true;
+                }
+                self.domains[domain_idx].trust_tier <= TrustTier::System && self.poll_console_rx()
+            }
+            WaitSource::SelfConsole => {
+                self.domains[domain_idx].trust_tier <= TrustTier::System && self.poll_console_rx()
+            }
+            WaitSource::OtherDomain(target_id) => match self.find_domain_idx(target_id) {
+                None => true,
+                Some(tidx) => {
+                    self.domains[tidx].is_dead()
+                        || self.domains[tidx].inspect_state() == DOMAIN_STATE_FAULTED
+                }
+            },
+        }
+    }
+
+    fn consume_wait_any_ready(
+        &mut self,
+        domain_idx: usize,
+        sources: &[WaitSource; 3],
+        mask: u32,
+    ) {
+        let dom_id = self.domains[domain_idx].id;
+        for (i, &source) in sources.iter().enumerate() {
+            if (mask & (1u32 << i)) == 0 {
+                continue;
+            }
+            if let WaitSource::Doorbell(db_idx) = source {
+                if let Some(d) = self.doorbells.get_mut(db_idx) {
+                    if d.pending_signals > 0 {
+                        d.pending_signals = 0;
+                    }
+                }
+                for gidx in 0..self.ipc_groups.len() {
+                    let g = &self.ipc_groups[gidx];
+                    if g.db_to_consumer == db_idx || g.db_to_producer == db_idx {
+                        let incoming_db = if g.producer_domain_id == Some(dom_id) {
+                            Some(g.db_to_producer)
+                        } else if g.consumer_domain_id == Some(dom_id) {
+                            Some(g.db_to_consumer)
+                        } else {
+                            None
+                        };
+                        if let Some(in_db) = incoming_db {
+                            if let Some(d) = self.doorbells.get_mut(in_db) {
+                                d.pending_signals = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn eval_wait_any_mask(&mut self, domain_idx: usize, sources: &[WaitSource; 3]) -> u32 {
+        let mut mask = 0u32;
+        for (i, &source) in sources.iter().enumerate() {
+            if source != WaitSource::None && self.is_wait_source_ready(domain_idx, source) {
+                mask |= 1u32 << i;
+            }
+        }
+        if mask != 0 {
+            self.consume_wait_any_ready(domain_idx, sources, mask);
+        }
+        mask
+    }
+
+    pub(super) fn poll_domain_wait_any(&mut self, domain_idx: usize, now_ns: u64) -> bool {
+        if self.domains[domain_idx].is_dead() || self.domains[domain_idx].pending_wait_any.is_empty()
+        {
+            return false;
+        }
+        let mut completed: Vec<Cqe> = Vec::new();
+        let mut i = 0usize;
+        while i < self.domains[domain_idx].pending_wait_any.len() {
+            let wait = self.domains[domain_idx].pending_wait_any[i];
+
+            // Verify all watched capabilities remain live; wake immediately if revoked/closed.
+            let mut cap_err = None;
+            for &cap in &wait.caps {
+                if cap != CapId::INVALID {
+                    if let Err(e) = self.domains[domain_idx].cspace.lookup(cap, 0) {
+                        cap_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = cap_err {
+                self.domains[domain_idx].pending_wait_any.remove(i);
+                completed.push(Cqe::simple(wait.user_data, e, 0));
+                continue;
+            }
+
+            let mask = self.eval_wait_any_mask(domain_idx, &wait.sources);
+            if mask != 0 {
+                self.domains[domain_idx].pending_wait_any.remove(i);
+                completed.push(Cqe::simple(wait.user_data, mask as i64, 0));
+                continue;
+            }
+            if wait.deadline_ns > 0 && now_ns >= wait.deadline_ns {
+                self.domains[domain_idx].pending_wait_any.remove(i);
+                completed.push(Cqe::simple(wait.user_data, errno::ERR_TIMEOUT, 0));
+                continue;
+            }
+            i += 1;
+        }
+        let woke = !completed.is_empty();
+        for cqe in completed {
+            self.push_system_cqe_inner(domain_idx, cqe);
+        }
+        woke
+    }
+
+    pub(super) fn poll_all_wait_any(&mut self) -> bool {
+        if !self
+            .domains
+            .iter()
+            .any(|d| !d.is_dead() && !d.pending_wait_any.is_empty())
+        {
+            return false;
+        }
+        let now = crate::arch::monotonic_ns();
+        let mut woke = false;
+        for idx in 0..self.domains.len() {
+            if self.poll_domain_wait_any(idx, now) {
+                woke = true;
+            }
+        }
+        woke
+    }
+
+    fn op_wait_any(&mut self, domain_idx: usize, sqe: Sqe) -> Option<Cqe> {
+        let timeout_ns = sqe.args[3];
+        let dom_id = self.domains[domain_idx].id;
+        let mut caps = [CapId::INVALID; 3];
+        let mut sources = [WaitSource::None; 3];
+        let mut active_count = 0usize;
+
+        for i in 0..3 {
+            let raw_u64 = sqe.args[i];
+            if raw_u64 > u32::MAX as u64 {
+                return Some(Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0));
+            }
+            let cap = CapId(raw_u64 as u32);
+            caps[i] = cap;
+            if cap == CapId::INVALID {
+                continue;
+            }
+            active_count += 1;
+            let entry = match self.domains[domain_idx].cspace.lookup(cap, 0) {
+                Ok(e) => *e,
+                Err(e) => return Some(Cqe::simple(sqe.user_data, e, 0)),
+            };
+            sources[i] = match entry.kind {
+                CapKind::Doorbell => {
+                    let db_idx = entry.object_id as usize;
+                    if db_idx >= self.doorbells.len() {
+                        return Some(Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0));
+                    }
+                    WaitSource::Doorbell(db_idx)
+                }
+                CapKind::Irq => {
+                    if (entry.rights & cap_rights::WAIT) == 0 {
+                        return Some(Cqe::simple(sqe.user_data, errno::ERR_PERM, 0));
+                    }
+                    let hw_irq = entry.object_id as u32;
+                    WaitSource::Irq(hw_irq)
+                }
+                CapKind::CapEndpoint => {
+                    if (entry.rights & cap_rights::READ) == 0 {
+                        return Some(Cqe::simple(sqe.user_data, errno::ERR_PERM, 0));
+                    }
+                    WaitSource::CapEndpoint(entry.object_id)
+                }
+                CapKind::RingEndpoint => {
+                    if (entry.rights & cap_rights::READ) == 0 {
+                        return Some(Cqe::simple(sqe.user_data, errno::ERR_PERM, 0));
+                    }
+                    if entry.object_id != dom_id as u64 {
+                        return Some(Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0));
+                    }
+                    WaitSource::SystemRing
+                }
+                CapKind::Domain => {
+                    if (entry.rights & cap_rights::READ) == 0 {
+                        return Some(Cqe::simple(sqe.user_data, errno::ERR_PERM, 0));
+                    }
+                    let target_id = entry.object_id as u32;
+                    if target_id == dom_id {
+                        WaitSource::SelfConsole
+                    } else {
+                        WaitSource::OtherDomain(target_id)
+                    }
+                }
+                _ => return Some(Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0)),
+            };
+        }
+
+        if active_count == 0 {
+            return Some(Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0));
+        }
+
+        // Immediate non-blocking readiness check.
+        let mask = self.eval_wait_any_mask(domain_idx, &sources);
+        if mask != 0 {
+            return Some(Cqe::simple(sqe.user_data, mask as i64, 0));
+        }
+        if timeout_ns == 0 {
+            return Some(Cqe::simple(sqe.user_data, errno::ERR_AGAIN, 0));
+        }
+        if self.domains[domain_idx].pending_wait_any.len() >= MAX_PENDING_WAIT_ANY {
+            return Some(Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0));
+        }
+
+        // Ensure hardware IRQ lines watched via `OP_WAIT_ANY` are enabled so IRQs wake us.
+        for &src in &sources {
+            if let WaitSource::Irq(hw_irq) = src {
+                crate::arch::enable_external_irq(hw_irq);
+            }
+        }
+
+        let deadline_ns = crate::arch::monotonic_ns().saturating_add(timeout_ns);
+        self.domains[domain_idx].pending_wait_any.push(PendingWaitAny {
+            user_data: sqe.user_data,
+            caps,
+            sources,
+            deadline_ns,
+        });
+        None
     }
 
     fn op_timer_arm(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
@@ -1013,9 +1355,11 @@ impl KernelRuntime {
         is_flight: bool,
     ) -> Cqe {
         let target_cap = CapId(sqe.cap_or_grant);
-        let dst_va = sqe.args[0];
-        if let Err(e) = validate_user_va_range(dst_va, PAGE_SIZE as u64) {
-            return Cqe::simple(sqe.user_data, e, 0);
+        let requested_va = sqe.args[0];
+        if requested_va != 0 {
+            if let Err(e) = validate_user_va_range(requested_va, PAGE_SIZE as u64) {
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
         }
         let target_id = match self.domains[domain_idx]
             .cspace
@@ -1039,12 +1383,35 @@ impl KernelRuntime {
         } else {
             self.domains[tidx].telemetry_pa
         };
+        let auto_allocated = requested_va == 0;
+        let dst_va = if auto_allocated {
+            let entropy = crate::arch::monotonic_ns()
+                ^ (self.domains[domain_idx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ sqe.user_data;
+            match self.domains[domain_idx].alloc_auto_va(PAGE_SIZE as u64, entropy) {
+                Ok(va) => va,
+                Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+            }
+        } else {
+            requested_va
+        };
         match self.domains[domain_idx]
             .vspace
             .map_page(dst_va, pa, MapFlags::USER | MapFlags::READ)
         {
-            Ok(()) => Cqe::simple(sqe.user_data, dst_va as i64, 0),
-            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+            Ok(()) => Cqe {
+                user_data: sqe.user_data,
+                result: dst_va as i64,
+                flags: 0,
+                aux32: 0,
+                aux64: dst_va,
+            },
+            Err(e) => {
+                if auto_allocated {
+                    self.domains[domain_idx].free_auto_va(dst_va, PAGE_SIZE as u64);
+                }
+                Cqe::simple(sqe.user_data, e, 0)
+            }
         }
     }
 
@@ -1052,37 +1419,87 @@ impl KernelRuntime {
         if self.domains[domain_idx].trust_tier > TrustTier::System {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
-        let dst_va = sqe.args[0];
-        if let Err(e) = validate_user_va_range(dst_va, PAGE_SIZE as u64) {
-            return Cqe::simple(sqe.user_data, e, 0);
+        let requested_va = sqe.args[0];
+        if requested_va != 0 {
+            if let Err(e) = validate_user_va_range(requested_va, PAGE_SIZE as u64) {
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
         }
         let Some(pa) = crate::kmsg::log_page_pa() else {
             return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+        };
+        let auto_allocated = requested_va == 0;
+        let dst_va = if auto_allocated {
+            let entropy = crate::arch::monotonic_ns()
+                ^ (self.domains[domain_idx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ sqe.user_data;
+            match self.domains[domain_idx].alloc_auto_va(PAGE_SIZE as u64, entropy) {
+                Ok(va) => va,
+                Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+            }
+        } else {
+            requested_va
         };
         match self.domains[domain_idx]
             .vspace
             .map_page(dst_va, pa, MapFlags::USER | MapFlags::READ)
         {
-            Ok(()) => Cqe::simple(sqe.user_data, dst_va as i64, 0),
-            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+            Ok(()) => Cqe {
+                user_data: sqe.user_data,
+                result: dst_va as i64,
+                flags: 0,
+                aux32: 0,
+                aux64: dst_va,
+            },
+            Err(e) => {
+                if auto_allocated {
+                    self.domains[domain_idx].free_auto_va(dst_va, PAGE_SIZE as u64);
+                }
+                Cqe::simple(sqe.user_data, e, 0)
+            }
         }
     }
 
     fn op_sys_telemetry_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
-        let dst_va = sqe.args[0];
-        if let Err(e) = validate_user_va_range(dst_va, PAGE_SIZE as u64) {
-            return Cqe::simple(sqe.user_data, e, 0);
+        let requested_va = sqe.args[0];
+        if requested_va != 0 {
+            if let Err(e) = validate_user_va_range(requested_va, PAGE_SIZE as u64) {
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
         }
         let Some(pa) = crate::kmsg::sys_telemetry_pa() else {
             return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+        };
+        let auto_allocated = requested_va == 0;
+        let dst_va = if auto_allocated {
+            let entropy = crate::arch::monotonic_ns()
+                ^ (self.domains[domain_idx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ sqe.user_data;
+            match self.domains[domain_idx].alloc_auto_va(PAGE_SIZE as u64, entropy) {
+                Ok(va) => va,
+                Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+            }
+        } else {
+            requested_va
         };
         self.refresh_system_telemetry();
         match self.domains[domain_idx]
             .vspace
             .map_page(dst_va, pa, MapFlags::USER | MapFlags::READ)
         {
-            Ok(()) => Cqe::simple(sqe.user_data, dst_va as i64, 0),
-            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+            Ok(()) => Cqe {
+                user_data: sqe.user_data,
+                result: dst_va as i64,
+                flags: 0,
+                aux32: 0,
+                aux64: dst_va,
+            },
+            Err(e) => {
+                if auto_allocated {
+                    self.domains[domain_idx].free_auto_va(dst_va, PAGE_SIZE as u64);
+                }
+                Cqe::simple(sqe.user_data, e, 0)
+            }
         }
     }
 

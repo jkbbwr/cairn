@@ -8,6 +8,7 @@
 //! - [`ed25519`]: Ed25519 signatures (RFC 8032).
 //! - [`p256`]: ECDSA P-256 (`secp256r1` + SHA-256) verification.
 //! - [`x509`]: Strict ASN.1 DER / X.509v3 certificate parser and chain verifier.
+//! - [`roots`]: Curated bundle of widely-trusted ECDSA P-256 WebPKI root CA certificates.
 
 extern crate alloc;
 
@@ -17,6 +18,7 @@ extern crate std;
 pub mod aead;
 pub mod ed25519;
 pub mod p256;
+pub mod roots;
 pub mod sha;
 pub mod x25519;
 pub mod x509;
@@ -164,6 +166,7 @@ pub use aead::{
 };
 pub use ed25519::{ed25519_public_key, ed25519_sign, ed25519_verify};
 pub use p256::ecdsa_p256_verify;
+pub use roots::{DEFAULT_ROOT_CAS, EmbeddedRootCa, default_root_ca_ders};
 pub use sha::{Sha256, Sha512, hkdf_expand, hkdf_extract, hmac_sha256, sha256, sha512};
 pub use x25519::{X25519_BASEPOINT, x25519, x25519_public_key};
 pub use x509::{

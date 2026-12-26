@@ -1,0 +1,15 @@
+[package]
+name = "cairn-stone"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "stone"
+path = "src/main.rs"
+
+[dependencies]
+cairn.workspace = true
+cairn-abi.workspace = true
+cairn-crypto.workspace = true
+cairn-std.workspace = true

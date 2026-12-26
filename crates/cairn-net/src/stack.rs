@@ -1290,11 +1290,47 @@ impl<D: NetDevice> NetStack<D> {
         Ok(response)
     }
 
-    /// Backwards-compatible HTTPS GET helper using `TlsVerifyMode::InsecureNoVerify`.
-    /// Prefer [`Self::https_get_verified`] with `TlsVerifyMode::Strict` whenever trusted
-    /// root CAs and wall-clock time are available.
+    /// Authenticated HTTPS GET using Cairn's bundled ECDSA P-256 WebPKI root CA store
+    /// ([`cairn_crypto::DEFAULT_ROOT_CAS`]) in [`crate::tls::TlsVerifyMode::Strict`] mode.
+    ///
+    /// Requires a wall-clock Unix timestamp (`now_unix_secs`, e.g. from SNTP or RTC) to
+    /// enforce certificate validity windows. For explicit opt-out against self-signed or
+    /// development servers, use [`Self::https_get_insecure`].
     #[allow(clippy::too_many_arguments)]
-    pub fn https_get(
+    pub fn https_get_default_strict(
+        &mut self,
+        dst_ip: Ipv4Addr,
+        port: u16,
+        host: &str,
+        path: &str,
+        entropy: [u8; 64],
+        now_unix_secs: u64,
+        max_polls: usize,
+        yield_fn: impl FnMut(),
+    ) -> Result<Vec<u8>, i64> {
+        let root_cas = cairn_crypto::default_root_ca_ders();
+        self.https_get_verified(
+            dst_ip,
+            port,
+            host,
+            path,
+            entropy,
+            crate::tls::TlsVerifyMode::Strict {
+                root_cas_der: &root_cas,
+                now_unix_secs,
+            },
+            max_polls,
+            yield_fn,
+        )
+    }
+
+    /// Explicit opt-out HTTPS GET helper using [`crate::tls::TlsVerifyMode::InsecureNoVerify`].
+    ///
+    /// Skips X.509 certificate chain and hostname verification; intended only for local
+    /// loopback tests or explicit `--insecure` user requests. Prefer
+    /// [`Self::https_get_default_strict`] or [`Self::https_get_verified`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn https_get_insecure(
         &mut self,
         dst_ip: Ipv4Addr,
         port: u16,
@@ -1314,6 +1350,23 @@ impl<D: NetDevice> NetStack<D> {
             max_polls,
             yield_fn,
         )
+    }
+
+    /// Backwards-compatible HTTPS GET helper using `TlsVerifyMode::InsecureNoVerify`.
+    /// Prefer [`Self::https_get_default_strict`] or [`Self::https_get_verified`] with
+    /// `TlsVerifyMode::Strict` whenever trusted root CAs and wall-clock time are available.
+    #[allow(clippy::too_many_arguments)]
+    pub fn https_get(
+        &mut self,
+        dst_ip: Ipv4Addr,
+        port: u16,
+        host: &str,
+        path: &str,
+        entropy: [u8; 64],
+        max_polls: usize,
+        yield_fn: impl FnMut(),
+    ) -> Result<Vec<u8>, i64> {
+        self.https_get_insecure(dst_ip, port, host, path, entropy, max_polls, yield_fn)
     }
 }
 

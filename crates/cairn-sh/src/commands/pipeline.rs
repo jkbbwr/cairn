@@ -96,6 +96,9 @@ impl<H: ShellHost> ShellHost for CaptureHost<'_, H> {
     fn revoke_cap(&mut self, cap_id: CapId) -> Result<u64, i64> {
         self.inner.revoke_cap(cap_id)
     }
+    fn revoke_domain(&mut self, domain_id: u32) -> Result<u64, i64> {
+        self.inner.revoke_domain(domain_id)
+    }
     fn blk_info(&mut self) -> Result<(u64, u32, String), i64> {
         self.inner.blk_info()
     }
@@ -104,6 +107,9 @@ impl<H: ShellHost> ShellHost for CaptureHost<'_, H> {
     }
     fn fs_ls(&mut self, path: &str) -> Result<Vec<crate::ShellFsEntry>, i64> {
         self.inner.fs_ls(path)
+    }
+    fn fs_list(&mut self, path: &str) -> Result<Vec<crate::ShellFsEntry>, i64> {
+        self.inner.fs_list(path)
     }
     fn fs_cat(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>, i64> {
         self.inner.fs_cat(path, max_bytes)
@@ -182,6 +188,20 @@ impl<H: ShellHost> ShellHost for CaptureHost<'_, H> {
     ) -> Result<Vec<u8>, i64> {
         self.inner.net_https_get(dst_ip, port, host_hdr, path)
     }
+    fn net_https_get_with_opts(
+        &mut self,
+        dst_ip: [u8; 4],
+        port: u16,
+        host_hdr: &str,
+        path: &str,
+        insecure: bool,
+    ) -> Result<Vec<u8>, i64> {
+        self.inner
+            .net_https_get_with_opts(dst_ip, port, host_hdr, path, insecure)
+    }
+    fn net_sntp_sync(&mut self, server_ip: [u8; 4]) -> Result<u64, i64> {
+        self.inner.net_sntp_sync(server_ip)
+    }
     fn describe_service(&mut self, target: &str) -> Result<String, i64> {
         self.inner.describe_service(target)
     }
@@ -215,6 +235,14 @@ impl<H: ShellHost> ShellHost for CaptureHost<'_, H> {
     ) -> Result<Option<i64>, i64> {
         self.inner
             .exec_program_capture(name, args, props, captured_out)
+    }
+    fn spawn_background(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        props: &[(&str, &str)],
+    ) -> Result<Option<(CapId, u32)>, i64> {
+        self.inner.spawn_background(name, args, props)
     }
     fn inspect_domain_env(&mut self, target: &str) -> Result<Vec<(String, String)>, i64> {
         self.inner.inspect_domain_env(target)

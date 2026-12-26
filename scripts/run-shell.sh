@@ -15,6 +15,48 @@ if [[ ! -d "$LIMINE_DIR" ]]; then
     git clone --depth=1 --branch="$LIMINE_BRANCH" https://github.com/limine-bootloader/limine.git "$LIMINE_DIR"
 fi
 
+find_llvm_strip() {
+    local sysroot host candidate
+    sysroot="$(rustc --print sysroot 2>/dev/null || true)"
+    host="$(rustc -vV 2>/dev/null | awk '/^host:/ {print $2}')"
+    if [[ -n "$sysroot" && -n "$host" ]]; then
+        candidate="$sysroot/lib/rustlib/$host/bin/llvm-strip"
+        if [[ -x "$candidate" ]]; then
+            echo "$candidate"
+            return 0
+        fi
+    fi
+    for candidate in \
+        "$(command -v llvm-strip 2>/dev/null || true)" \
+        "/opt/homebrew/opt/llvm/bin/llvm-strip" \
+        "/usr/local/opt/llvm/bin/llvm-strip" \
+        "$(xcrun -f llvm-strip 2>/dev/null || true)" \
+        "$(command -v rust-objcopy 2>/dev/null || true)"; do
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+strip_initrd_debug() {
+    local stage_dir="$1"
+    local strip_tool f magic
+    if ! strip_tool="$(find_llvm_strip)"; then
+        echo "[cairn-sh] Warning: llvm-strip not found; leaving .debug_* sections in initrd ELFs" >&2
+        return 0
+    fi
+    for f in "$stage_dir"/*; do
+        [[ -f "$f" ]] || continue
+        magic="$(od -An -tx1 -N4 "$f" | tr -d ' \n')"
+        if [[ "$magic" == "7f454c46" ]]; then
+            # Strip DWARF .debug_* sections only, preserving .symtab/.strtab and .rodata.cairn.abi.
+            "$strip_tool" --strip-debug "$f"
+        fi
+    done
+}
+
 TARGET=""
 EFI_SRC=""
 EFI_DST=""
@@ -46,7 +88,7 @@ case "$ARCH" in
 esac
 
 echo "[cairn-sh] Building kernel + userspace for arch=$ARCH ($TARGET)..."
-RUSTFLAGS="-C relocation-model=pic" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin --target "$TARGET"
+RUSTFLAGS="-C relocation-model=pic" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin -p cairn-stone --target "$TARGET"
 "$ROOT_DIR/scripts/build-sdk-examples.sh" "$ARCH"
 "$ROOT_DIR/scripts/build-micropython.sh" "$ARCH"
 
@@ -84,10 +126,12 @@ cp "$BIN_DIR/lspci" "$INITRD_STAGE/lspci"
 cp "$BIN_DIR/edit" "$INITRD_STAGE/edit"
 cp "$BIN_DIR/httpd" "$INITRD_STAGE/httpd"
 cp "$BIN_DIR/sh" "$INITRD_STAGE/sh"
+cp "$BIN_DIR/stone" "$INITRD_STAGE/stone"
 cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-c.elf" "$INITRD_STAGE/hello-c"
 cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-cpp.elf" "$INITRD_STAGE/hello-cpp"
 cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-zig.elf" "$INITRD_STAGE/hello-zig"
 cp "$ROOT_DIR/build/sdk-bins-$ARCH/python.elf" "$INITRD_STAGE/python"
+strip_initrd_debug "$INITRD_STAGE"
 COPYFILE_DISABLE=1 tar --format=ustar -cf "$INITRD_TAR" -C "$INITRD_STAGE" .
 
 cp "$EFI_SRC" "$ESP_DIR/EFI/BOOT/$EFI_DST"

@@ -14,6 +14,7 @@ mod syscalls;
 
 pub use scheduler::ap_main;
 
+use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -51,6 +52,17 @@ use scheduler::smp_vcore_scheduler_loop;
 /// Strictly lower canonical user VA ceiling valid across Sv39, Sv48, x86_64, and AArch64.
 /// Guarantees no user domain can ever map into higher-half kernel or HHDM address space.
 const MAX_USER_VA_END: u64 = 0x0000_003F_FFFF_F000;
+
+/// Dedicated per-domain kernel-chosen auto-allocation VA window (`[4 GiB .. 32 GiB)`, 28 GiB).
+/// Completely disjoint from legacy low-VA fixed slots (`< 2 GiB`), PIE window, stacks, and heaps.
+pub(super) const AUTO_VA_BASE: u64 = 0x0000_0001_0000_0000;
+pub(super) const AUTO_VA_LIMIT: u64 = 0x0000_0008_0000_0000;
+/// Upper bound on tracked auto-allocated VMA intervals per domain.
+const MAX_AUTO_VMAS: usize = 1024;
+/// Upper bound on concurrent pending `OP_WAIT_ANY` operations per domain.
+const MAX_PENDING_WAIT_ANY: usize = 8;
+/// Upper bound on buffered console RX bytes for lossless `OP_WAIT_ANY` readiness polling.
+const MAX_CONSOLE_RX_BUF: usize = 256;
 
 /// Maximum VCores permitted per Domain (`vcores[0]` primary + up to 7 secondary VCores).
 const MAX_VCORES_PER_DOMAIN: usize = 8;
@@ -304,6 +316,175 @@ struct DoorbellTarget {
     target_domain_id: u32,
     watch_idx: u32,
     watch_gen: u64,
+    pending_signals: u64,
+}
+
+#[inline]
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Lightweight, bounded `#![no_std]` per-domain VMA allocator managing
+/// `[AUTO_VA_BASE .. AUTO_VA_LIMIT)` with SplitMix64 ASLR guard-page spacing.
+struct VmaAllocator {
+    /// Sorted, non-overlapping `(base, len)` page-aligned intervals.
+    ranges: Vec<(u64, u64)>,
+    cursor: u64,
+    nonce: u64,
+}
+
+impl VmaAllocator {
+    fn new() -> Self {
+        Self {
+            ranges: Vec::new(),
+            cursor: AUTO_VA_BASE,
+            nonce: 0,
+        }
+    }
+
+    fn find_gap(&self, start: u64, limit: u64, aligned_len: u64) -> Option<u64> {
+        let mut cand = start.max(AUTO_VA_BASE);
+        for &(base, len) in &self.ranges {
+            let end = base.saturating_add(len);
+            if end <= cand {
+                continue;
+            }
+            if let Some(cand_end) = cand.checked_add(aligned_len) {
+                if cand_end <= base && cand_end <= limit {
+                    return Some(cand);
+                }
+            } else {
+                return None;
+            }
+            cand = end.max(cand);
+            if cand >= limit {
+                return None;
+            }
+        }
+        let cand_end = cand.checked_add(aligned_len)?;
+        if cand_end <= limit {
+            Some(cand)
+        } else {
+            None
+        }
+    }
+
+    fn alloc_auto_va(&mut self, len: u64, entropy: u64) -> Result<u64, i64> {
+        if len == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        let page_mask = (PAGE_SIZE - 1) as u64;
+        let aligned_len = len
+            .checked_add(page_mask)
+            .ok_or(errno::ERR_INVAL)?
+            & !page_mask;
+        if aligned_len == 0 || aligned_len > (AUTO_VA_LIMIT - AUTO_VA_BASE) {
+            return Err(errno::ERR_NOMEM);
+        }
+        if self.ranges.len() >= MAX_AUTO_VMAS {
+            return Err(errno::ERR_NOMEM);
+        }
+
+        self.nonce = self.nonce.wrapping_add(1);
+        let mix = splitmix64(entropy ^ self.nonce.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let gap_pages = (mix % 64) + 1; // 1..=64 guard pages
+        let gap_bytes = gap_pages * (PAGE_SIZE as u64);
+
+        let start_hint = self.cursor.saturating_add(gap_bytes);
+        let chosen = if start_hint < AUTO_VA_LIMIT {
+            self.find_gap(start_hint, AUTO_VA_LIMIT, aligned_len)
+        } else {
+            None
+        }
+        .or_else(|| {
+            let wrap_hint = AUTO_VA_BASE.saturating_add(gap_bytes);
+            if wrap_hint < AUTO_VA_LIMIT {
+                self.find_gap(wrap_hint, AUTO_VA_LIMIT, aligned_len)
+            } else {
+                None
+            }
+        })
+        .or_else(|| self.find_gap(AUTO_VA_BASE, AUTO_VA_LIMIT, aligned_len))
+        .ok_or(errno::ERR_NOMEM)?;
+
+        validate_user_va_range(chosen, aligned_len)?;
+        let idx = self.ranges.partition_point(|&(b, _)| b < chosen);
+        self.ranges.insert(idx, (chosen, aligned_len));
+        let next = chosen.saturating_add(aligned_len);
+        self.cursor = if next >= AUTO_VA_LIMIT {
+            AUTO_VA_BASE
+        } else {
+            next
+        };
+        Ok(chosen)
+    }
+
+    fn free_auto_va(&mut self, va: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let page_mask = (PAGE_SIZE - 1) as u64;
+        let va_start = va & !page_mask;
+        let aligned_len = len.saturating_add(page_mask) & !page_mask;
+        let va_end = va_start.saturating_add(aligned_len);
+        if va_end <= AUTO_VA_BASE || va_start >= AUTO_VA_LIMIT {
+            return;
+        }
+
+        let mut i = 0usize;
+        while i < self.ranges.len() {
+            let (b, l) = self.ranges[i];
+            let e = b.saturating_add(l);
+            if e <= va_start {
+                i += 1;
+                continue;
+            }
+            if b >= va_end {
+                break;
+            }
+            if va_start <= b && va_end >= e {
+                // Full removal.
+                self.ranges.remove(i);
+            } else if va_start <= b && va_end < e {
+                // Trim left.
+                self.ranges[i] = (va_end, e - va_end);
+                i += 1;
+            } else if va_start > b && va_end >= e {
+                // Trim right.
+                self.ranges[i] = (b, va_start - b);
+                i += 1;
+            } else {
+                // Split middle into left and right intervals.
+                self.ranges[i] = (b, va_start - b);
+                if self.ranges.len() < MAX_AUTO_VMAS {
+                    self.ranges.insert(i + 1, (va_end, e - va_end));
+                }
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WaitSource {
+    None,
+    Doorbell(usize),
+    Irq(u32),
+    CapEndpoint(u64),
+    SystemRing,
+    SelfConsole,
+    OtherDomain(u32),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PendingWaitAny {
+    pub(super) user_data: u64,
+    pub(super) caps: [CapId; 3],
+    pub(super) sources: [WaitSource; 3],
+    pub(super) deadline_ns: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -355,9 +536,20 @@ struct Domain {
     pager_cookie: u64,
     timer_deadline_ns: Option<(u64, u64)>,
     stack_top_va: u64,
+    vma: VmaAllocator,
+    pending_wait_any: Vec<PendingWaitAny>,
 }
 
 impl Domain {
+    #[inline]
+    pub(super) fn alloc_auto_va(&mut self, len: u64, entropy: u64) -> Result<u64, i64> {
+        self.vma.alloc_auto_va(len, entropy)
+    }
+
+    #[inline]
+    pub(super) fn free_auto_va(&mut self, va: u64, len: u64) {
+        self.vma.free_auto_va(va, len);
+    }
     #[inline]
     fn is_dead(&self) -> bool {
         self.vcores.iter().all(|v| v.state == VCoreState::Dead)
@@ -465,6 +657,8 @@ struct KernelRuntime {
     next_slab_id: u64,
     next_slab_slot: u16,
     irq_watches: Vec<IrqWatch>,
+    pending_irqs: Vec<u32>,
+    console_rx_buf: VecDeque<u8>,
     doorbells: Vec<DoorbellTarget>,
     ipc_groups: Vec<IpcGroup>,
     domains: Vec<Domain>,
@@ -515,6 +709,8 @@ impl KernelRuntime {
                 next_slab_id: 2,
                 next_slab_slot: 2,
                 irq_watches: Vec::new(),
+                pending_irqs: Vec::new(),
+                console_rx_buf: VecDeque::new(),
                 doorbells: Vec::new(),
                 ipc_groups: Vec::new(),
                 domains: Vec::new(),
@@ -677,6 +873,7 @@ impl KernelRuntime {
         let did = self.domains[didx].id;
         let me = crate::arch::current_cpu().cpu_id;
         self.domains[didx].sqpoll_enabled = false;
+        self.domains[didx].pending_wait_any.clear();
         sqpoll::unregister_domain(did);
         for vc in &mut self.domains[didx].vcores {
             vc.state = VCoreState::Dead;
@@ -708,6 +905,7 @@ impl KernelRuntime {
         if !self.domains[didx].any_vcore_running() {
             self.finalize_dead_domain_resources(didx);
         }
+        self.poll_all_wait_any();
     }
 
     fn find_domain_idx(&self, domain_id: u32) -> Option<usize> {
@@ -1045,6 +1243,8 @@ impl KernelRuntime {
             pager_cookie: 0,
             timer_deadline_ns: None,
             stack_top_va,
+            vma: VmaAllocator::new(),
+            pending_wait_any: Vec::new(),
         });
         self.sync_domain_quota_telemetry(idx);
 
@@ -1261,6 +1461,7 @@ impl KernelRuntime {
             is_exec
         );
         self.domains[dom_idx].vcores[vcore_idx].state = VCoreState::Faulted;
+        self.poll_all_wait_any();
         if dom_id == 1 && vcore_idx == 0 {
             // Root supervisor primary VCore faulted -> abort cleanly with non-zero code.
             crate::arch::shutdown_with_code(1);
@@ -1289,6 +1490,7 @@ impl KernelRuntime {
             far
         );
         self.domains[dom_idx].vcores[vcore_idx].state = VCoreState::Faulted;
+        self.poll_all_wait_any();
         if dom_id == 1 && vcore_idx == 0 {
             crate::arch::shutdown_with_code(1);
         }

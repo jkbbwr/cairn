@@ -14,11 +14,11 @@ use crate::{ShellHost, errno_name};
 use super::{ShellState, as_printable_utf8, format_hex_dump, format_human_size, fs_cmds};
 
 pub(super) fn cmd_ls<H: ShellHost>(host: &mut H, state: &ShellState, args: &[String]) {
-    if let Some(first) = args.first().map(String::as_str) {
-        if first.starts_with('/') {
-            fs_cmds::cmd_fs_ls(host, first);
-            return;
-        }
+    // Path-dispatched listing: any `/...` argument (including `ls /ext4`, `ls /ext4/<dir>`,
+    // or `ls -a /ext4`) routes directly to filesystem directory listing.
+    if let Some(path) = args.iter().map(String::as_str).find(|a| a.starts_with('/')) {
+        fs_cmds::cmd_fs_ls(host, path);
+        return;
     }
 
     let mut show_all = false;
@@ -417,32 +417,34 @@ pub(super) fn cmd_seal<H: ShellHost>(host: &mut H, args: &[String]) {
 }
 
 pub(super) fn cmd_rm<H: ShellHost>(host: &mut H, args: &[String]) {
-    let Some(target) = args.first().map(String::as_str) else {
-        host.write_str("usage: rm <name|/ext4/...>\n");
-        return;
-    };
-    if target.starts_with("/ext4") {
-        fs_cmds::cmd_ext4_rm(host, target);
+    if args.is_empty() {
+        host.write_str("usage: rm <name|/ext4/...> [...]\n");
         return;
     }
-    if target.starts_with('/') {
-        host.write_str(&format!(
-            "{BOLD_RED}rm:{RESET} '{target}' is not under /ext4 (only /ext4 paths and cairn-store objects can be removed)\n"
-        ));
-        return;
-    }
-
-    match host.store_delete(target) {
-        Ok(()) => {
-            host.write_str(&format!(
-                "{BOLD_GREEN}deleted{RESET} {BOLD_CYAN}{target}{RESET}\n"
-            ));
+    for target in args.iter().map(String::as_str) {
+        if target.starts_with("/ext4") {
+            fs_cmds::cmd_ext4_rm(host, target);
+            continue;
         }
-        Err(e) => {
+        if target.starts_with('/') {
             host.write_str(&format!(
-                "{BOLD_RED}rm:{RESET} '{target}' failed: {} ({e})\n",
-                errno_name(e)
+                "{BOLD_RED}rm:{RESET} '{target}' is not under /ext4 (only /ext4 paths and cairn-store objects can be removed)\n"
             ));
+            continue;
+        }
+
+        match host.store_delete(target) {
+            Ok(()) => {
+                host.write_str(&format!(
+                    "{BOLD_GREEN}deleted{RESET} {BOLD_CYAN}{target}{RESET}\n"
+                ));
+            }
+            Err(e) => {
+                host.write_str(&format!(
+                    "{BOLD_RED}rm:{RESET} '{target}' failed: {} ({e})\n",
+                    errno_name(e)
+                ));
+            }
         }
     }
 }

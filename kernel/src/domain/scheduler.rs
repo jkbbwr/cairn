@@ -45,7 +45,12 @@ pub(super) fn wake_idle_scheduler_core(exclude_cpu: u32) {
 impl KernelRuntime {
     pub(super) fn poll_external_irqs(&mut self) -> bool {
         let mut woke_any = false;
+        let mut got_any_irq = false;
         while let Some(hw_irq) = crate::arch::pop_pending_external_irq() {
+            got_any_irq = true;
+            if !self.pending_irqs.contains(&hw_irq) {
+                self.pending_irqs.push(hw_irq);
+            }
             let watchers: Vec<IrqWatch> = self
                 .irq_watches
                 .iter()
@@ -72,6 +77,9 @@ impl KernelRuntime {
                 }
             }
         }
+        if got_any_irq && self.poll_all_wait_any() {
+            woke_any = true;
+        }
         woke_any
     }
 
@@ -90,6 +98,9 @@ impl KernelRuntime {
                     let cqe = Cqe::watch(ud, errno::OK, 0, 0, ts);
                     self.push_system_cqe(idx, cqe);
                 }
+            }
+            if !self.domains[idx].pending_wait_any.is_empty() {
+                let _ = self.poll_domain_wait_any(idx, now);
             }
             let mut woke_timeout = false;
             for vc in &mut self.domains[idx].vcores {
@@ -526,7 +537,9 @@ pub(super) fn smp_vcore_scheduler_loop(cpu_id: u32) -> ! {
 
                 if (flags & enter_flags::WAIT) != 0 {
                     let ready = rt.domains[dom_idx].unread_cqes() as u64;
-                    let bm_pending = rt.domains[dom_idx].active_bitmap().any_pending(1);
+                    let has_pending_wait = !rt.domains[dom_idx].pending_wait_any.is_empty();
+                    let bm_pending =
+                        !has_pending_wait && rt.domains[dom_idx].active_bitmap().any_pending(1);
                     if ready < min_complete && !bm_pending {
                         if deadline_ns > 0 && crate::arch::monotonic_ns() >= deadline_ns {
                             rt.domains[dom_idx].vcores[vcore_idx]

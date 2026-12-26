@@ -92,6 +92,7 @@ pub mod opcode {
     pub const OP_DOORBELL_CREATE: u16 = 0x0035;
     pub const OP_ENDPOINT_CREATE: u16 = 0x0036;
     pub const OP_SQPOLL_ENABLE: u16 = 0x0037;
+    pub const OP_WAIT_ANY: u16 = 0x0038;
 
     // Domain & VCore lifecycle
     pub const OP_DOMAIN_CREATE: u16 = 0x0040;
@@ -220,4 +221,15 @@ pub mod pci_query {
     /// Returns VirtIO-PCI modern cap BAR index in `result`, cap offset in `aux32`, notify multiplier in `aux64`
     /// (`args[2] = virtio_cfg_type`: 1=common, 2=notify, 3=isr, 4=device).
     pub const VIRTIO_CAP: u64 = 2;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_any_opcode_value() {
+        assert_eq!(opcode::OP_WAIT_ANY, 0x0038);
+        assert_ne!(opcode::OP_WAIT_ANY, opcode::OP_SQPOLL_ENABLE);
+    }
 }

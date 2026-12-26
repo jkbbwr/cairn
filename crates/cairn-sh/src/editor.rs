@@ -86,6 +86,22 @@ const DEFAULT_INITRD_BINS: &[&str] = &[
 /// Default mounted filesystem paths offered for `ls`, `cat`, `use`, and `hexdump` tab completion.
 const DEFAULT_FS_PATHS: &[&str] = &["/", "/boot", "/boot/limine", "/EFI", "/ext4"];
 
+/// Subcommands offered for `stone <Tab>` completion.
+const STONE_SUBCOMMANDS: &[&str] = &[
+    "pack",
+    "add",
+    "install",
+    "ls",
+    "info",
+    "verify",
+    "rm",
+    "keygen",
+    "keys",
+    "rollback",
+    "snapshots",
+    "help",
+];
+
 /// Dynamic context passed to [`LineEditor`] for syntax highlighting and tab completion.
 #[derive(Clone, Debug, Default)]
 pub struct CompletionContext {
@@ -99,6 +115,14 @@ pub struct CompletionContext {
     pub store_tags: Vec<String>,
     /// Live `cairn-store` snapshot names (e.g. `baseline`, `v1`).
     pub store_snaps: Vec<String>,
+    /// User-defined shell command aliases (from `ShellState::aliases`).
+    pub shell_aliases: Vec<String>,
+    /// Active session environment variable names (from `ShellState::env`).
+    pub env_vars: Vec<String>,
+    /// Discovered `/ext4/...` paths (populated via `ShellHost::fs_list`).
+    pub ext4_paths: Vec<String>,
+    /// Active job IDs formatted as `%1`, `%2`, ... (for `fg` and `kill` completion).
+    pub job_ids: Vec<String>,
 }
 
 /// Outcome of processing an input byte in [`LineEditor::handle_byte`].
@@ -309,7 +333,12 @@ impl LineEditor {
         loop {
             if let Some(byte) = host.read_byte() {
                 out.clear();
-                let ev = self.handle_byte(byte, ctx, &mut out);
+                let ev = if byte == b'\t' && self.search.is_none() && self.esc == EscState::Normal {
+                    self.tab_complete_with_host(ctx, host, &mut out);
+                    EditEvent::Continue
+                } else {
+                    self.handle_byte(byte, ctx, &mut out)
+                };
                 if !out.is_empty() {
                     host.write_str(&out);
                 }
@@ -804,9 +833,18 @@ impl LineEditor {
         };
 
         let mut pool: Vec<String> = Vec::new();
-        if tok_idx == 0 {
+        if let Some(dollar_pos) = prefix.rfind('$') {
+            // `$VAR` (or `KEY=$VAR`) environment variable completion in any token position.
+            let head = &prefix[..dollar_pos];
+            for var in &ctx.env_vars {
+                pool.push(alloc::format!("{head}${var}"));
+            }
+        } else if tok_idx == 0 {
             for &c in KNOWN_COMMANDS {
                 pool.push(c.to_string());
+            }
+            for a in &ctx.shell_aliases {
+                pool.push(a.clone());
             }
             if ctx.initrd_bins.is_empty() {
                 for &b in DEFAULT_INITRD_BINS {
@@ -816,6 +854,10 @@ impl LineEditor {
                 for b in &ctx.initrd_bins {
                     pool.push(initrd_program_basename(b).to_string());
                 }
+            }
+        } else if prefix.starts_with("/ext4/") {
+            for p in &ctx.ext4_paths {
+                pool.push(p.clone());
             }
         } else {
             match cmd {
@@ -842,6 +884,37 @@ impl LineEditor {
                             pool.push(f.to_string());
                         }
                     }
+                }
+                "stone" => {
+                    if tok_idx == 1 {
+                        for &sub in STONE_SUBCOMMANDS {
+                            pool.push(sub.to_string());
+                        }
+                    }
+                }
+                "fg" => {
+                    for j in &ctx.job_ids {
+                        pool.push(j.clone());
+                    }
+                }
+                "kill" => {
+                    for j in &ctx.job_ids {
+                        pool.push(j.clone());
+                    }
+                    for a in &ctx.aliases {
+                        if !pool.contains(a) {
+                            pool.push(a.clone());
+                        }
+                    }
+                }
+                "date" => {
+                    if tok_idx == 1 {
+                        pool.push("--sync".to_string());
+                    }
+                }
+                "http" | "https" => {
+                    pool.push("--insecure".to_string());
+                    pool.push("-k".to_string());
                 }
                 "caps" | "trace" | "revoke" | "describe" => {
                     for a in &ctx.aliases {
@@ -887,12 +960,15 @@ impl LineEditor {
                         }
                     }
                 }
-                "ls" => {
+                "ls" | "fs_ls" => {
                     for t in &ctx.store_tags {
                         pool.push(t.clone());
                     }
                     for &p in DEFAULT_FS_PATHS {
                         pool.push(p.to_string());
+                    }
+                    for p in &ctx.ext4_paths {
+                        pool.push(p.clone());
                     }
                 }
                 "use" => {
@@ -910,6 +986,9 @@ impl LineEditor {
                     }
                     for &p in DEFAULT_FS_PATHS {
                         pool.push(p.to_string());
+                    }
+                    for p in &ctx.ext4_paths {
+                        pool.push(p.clone());
                     }
                 }
                 "tag" => {
@@ -931,11 +1010,14 @@ impl LineEditor {
                         }
                     }
                 }
-                "rm" => {
+                "rm" | "ext4_rm" => {
                     for obj in &ctx.store_objects {
                         pool.push(obj.clone());
                     }
                     pool.push("/ext4".to_string());
+                    for p in &ctx.ext4_paths {
+                        pool.push(p.clone());
+                    }
                 }
                 "put" => {
                     if tok_idx == 1 {
@@ -964,11 +1046,17 @@ impl LineEditor {
                 "mkdir" | "write" => {
                     if tok_idx == 1 {
                         pool.push("/ext4".to_string());
+                        for p in &ctx.ext4_paths {
+                            pool.push(p.clone());
+                        }
                     }
                 }
                 "hexdump" => {
                     for &p in DEFAULT_FS_PATHS {
                         pool.push(p.to_string());
+                    }
+                    for p in &ctx.ext4_paths {
+                        pool.push(p.clone());
                     }
                 }
                 _ => {}
@@ -984,17 +1072,54 @@ impl LineEditor {
         (tok_start, matches)
     }
 
-    fn tab_complete(&mut self, ctx: &CompletionContext, out: &mut String) {
-        let (tok_start, matches) = self.complete_candidates(ctx);
+    /// Compute completion candidates using `ctx` plus live `host.fs_list` lookup for `/ext4/...` paths.
+    pub fn complete_candidates_with_host<H: ShellHost>(
+        &self,
+        ctx: &CompletionContext,
+        host: &mut H,
+    ) -> (usize, Vec<String>) {
+        let (tok_start, mut matches) = self.complete_candidates(ctx);
+        let prefix = &self.buf[tok_start..self.cursor];
+        if prefix.starts_with("/ext4/") {
+            let slash_pos = prefix.rfind('/').unwrap_or(5);
+            let dir = &prefix[..slash_pos];
+            let dir_query = if dir.is_empty() { "/ext4" } else { dir };
+            if let Ok(entries) = host.fs_list(dir_query) {
+                let base = dir_query.trim_end_matches('/');
+                for e in entries {
+                    let cand = if e.is_dir {
+                        alloc::format!("{base}/{}/", e.name)
+                    } else {
+                        alloc::format!("{base}/{}", e.name)
+                    };
+                    if cand.starts_with(prefix) {
+                        matches.push(cand);
+                    }
+                }
+                matches.sort();
+                matches.dedup();
+            }
+        }
+        (tok_start, matches)
+    }
+
+    fn apply_tab_matches(
+        &mut self,
+        ctx: &CompletionContext,
+        tok_start: usize,
+        matches: &[String],
+        out: &mut String,
+    ) {
         if matches.is_empty() {
             return;
         }
         if matches.len() == 1 {
             let mut replacement = matches[0].clone();
-            let trailing_space_needed = self.buf[self.cursor..]
-                .chars()
-                .next()
-                .is_none_or(|c| !c.is_whitespace());
+            let trailing_space_needed = !replacement.ends_with('/')
+                && self.buf[self.cursor..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_whitespace());
             if trailing_space_needed {
                 replacement.push(' ');
             }
@@ -1006,7 +1131,7 @@ impl LineEditor {
         }
 
         // Multiple matches: extend to longest common prefix and display tidy columns.
-        let lcp = longest_common_prefix(&matches);
+        let lcp = longest_common_prefix(matches);
         let current_len = self.cursor - tok_start;
         if lcp.len() > current_len {
             self.buf.replace_range(tok_start..self.cursor, &lcp);
@@ -1027,12 +1152,30 @@ impl LineEditor {
         self.redraw(ctx, out, true);
     }
 
+    fn tab_complete(&mut self, ctx: &CompletionContext, out: &mut String) {
+        let (tok_start, matches) = self.complete_candidates(ctx);
+        self.apply_tab_matches(ctx, tok_start, &matches, out);
+    }
+
+    fn tab_complete_with_host<H: ShellHost>(
+        &mut self,
+        ctx: &CompletionContext,
+        host: &mut H,
+        out: &mut String,
+    ) {
+        let (tok_start, matches) = self.complete_candidates_with_host(ctx, host);
+        self.apply_tab_matches(ctx, tok_start, &matches, out);
+    }
+
     // --- Redraw ---
 
     /// Render `\r` + prompt + highlighted buffer + optional ghost text + `\x1b[K` + cursor backtrack.
     pub fn redraw(&self, ctx: &CompletionContext, out: &mut String, show_ghost: bool) {
         let alias_refs: Vec<&str> = ctx.aliases.iter().map(String::as_str).collect();
-        let prog_refs: Vec<&str> = ctx.initrd_bins.iter().map(String::as_str).collect();
+        let mut prog_refs: Vec<&str> = ctx.initrd_bins.iter().map(String::as_str).collect();
+        for a in &ctx.shell_aliases {
+            prog_refs.push(a.as_str());
+        }
 
         out.push('\r');
         self.render_prompt(out);
@@ -1114,9 +1257,7 @@ pub fn default_context(aliases: Vec<String>, initrd_bins: Vec<String>) -> Comple
             aliases
         },
         initrd_bins,
-        store_objects: Vec::new(),
-        store_tags: Vec::new(),
-        store_snaps: Vec::new(),
+        ..CompletionContext::default()
     }
 }
 
@@ -1136,6 +1277,7 @@ mod tests {
             store_objects: vec!["httpd.conf".into(), "notes.md".into(), "httpd.log".into()],
             store_tags: vec!["#config".into(), "app=httpd".into(), "#notes".into()],
             store_snaps: vec!["baseline".into(), "pre-upgrade".into()],
+            ..CompletionContext::default()
         }
     }
 
@@ -1531,5 +1673,102 @@ mod tests {
         assert!(p.contains("[admin] "));
         assert!(p.contains("[#ops] "));
         assert_eq!(ed.cursor_column(), 23 + 4);
+    }
+
+    #[test]
+    fn tab_completion_for_aliases_env_vars_ext4_stone_and_job_control() {
+        let mut ctx = test_ctx();
+        ctx.shell_aliases = vec!["ll".into(), "fasttop".into()];
+        ctx.env_vars = vec!["TABSTOP".into(), "TERM".into(), "HOME".into()];
+        ctx.ext4_paths = vec![
+            "/ext4/logs/".into(),
+            "/ext4/logs/boot.txt".into(),
+            "/ext4/readme.md".into(),
+        ];
+        ctx.job_ids = vec!["%1".into(), "%2".into()];
+
+        let mut ed = LineEditor::new();
+
+        // New built-in commands (`jobs`, `fg`, `kill`, `stone`, `https`).
+        feed(&mut ed, b"jo\t", &ctx);
+        assert_eq!(ed.buffer(), "jobs ");
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"ki\t", &ctx);
+        assert_eq!(ed.buffer(), "kill ");
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"st\t", &ctx);
+        assert_eq!(ed.buffer(), "stone ");
+
+        // User-defined shell aliases complete in command position and highlight green.
+        feed(&mut ed, &[0x15], &ctx);
+        let (_, out) = feed(&mut ed, b"fastt\t", &ctx);
+        assert_eq!(ed.buffer(), "fasttop ");
+        assert!(out.contains("\x1b[1;32mfasttop\x1b[0m"));
+
+        // `$VAR` completion (unique & ambiguous + inline `KEY=$VAR`).
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"echo $HO\t", &ctx);
+        assert_eq!(ed.buffer(), "echo $HOME ");
+
+        feed(&mut ed, &[0x15], &ctx);
+        let (_, out) = feed(&mut ed, b"echo $T\t", &ctx);
+        assert_eq!(ed.buffer(), "echo $T");
+        assert!(out.contains("$TABSTOP"));
+        assert!(out.contains("$TERM"));
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"TAB=$TA\t", &ctx);
+        assert_eq!(ed.buffer(), "TAB=$TABSTOP ");
+
+        // `/ext4/...` completion (directories keep trailing `/` without space; files append space).
+        feed(&mut ed, &[0x15], &ctx);
+        let (_, out) = feed(&mut ed, b"ls /ext4/\t", &ctx);
+        assert!(out.contains("/ext4/logs/"));
+        assert!(out.contains("/ext4/readme.md"));
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"cat /ext4/logs/bo\t", &ctx);
+        assert_eq!(ed.buffer(), "cat /ext4/logs/boot.txt ");
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"rm /ext4/rea\t", &ctx);
+        assert_eq!(ed.buffer(), "rm /ext4/readme.md ");
+
+        // `stone` subcommand completion.
+        feed(&mut ed, &[0x15], &ctx);
+        let (_, out) = feed(&mut ed, b"stone \t", &ctx);
+        for sub in STONE_SUBCOMMANDS {
+            assert!(out.contains(sub), "stone completion missing '{sub}'");
+        }
+
+        feed(&mut ed, &[0x15], &ctx);
+        let (_, out) = feed(&mut ed, b"stone key\t", &ctx);
+        assert_eq!(ed.buffer(), "stone key");
+        assert!(out.contains("keygen"));
+        assert!(out.contains("keys"));
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"stone ro\t", &ctx);
+        assert_eq!(ed.buffer(), "stone rollback ");
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"stone sn\t", &ctx);
+        assert_eq!(ed.buffer(), "stone snapshots ");
+
+        // `fg` / `kill` job ID completion + `date --sync` + `https --insecure`.
+        feed(&mut ed, &[0x15], &ctx);
+        let (_, out) = feed(&mut ed, b"fg %\t", &ctx);
+        assert!(out.contains("%1"));
+        assert!(out.contains("%2"));
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"date --s\t", &ctx);
+        assert_eq!(ed.buffer(), "date --sync ");
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"https --in\t", &ctx);
+        assert_eq!(ed.buffer(), "https --insecure ");
     }
 }

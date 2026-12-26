@@ -36,6 +36,7 @@ members = [
     "userspace/edit",
     "userspace/httpd",
     "userspace/sh",
+    "userspace/stone",
 ]
 default-members = [
     "crates/cairn",

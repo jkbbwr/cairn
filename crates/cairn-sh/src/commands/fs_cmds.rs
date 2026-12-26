@@ -79,7 +79,7 @@ pub(super) fn cmd_blk<H: ShellHost>(host: &mut H, args: &[String]) {
 }
 
 pub(super) fn cmd_fs_ls<H: ShellHost>(host: &mut H, path: &str) {
-    match host.fs_ls(path) {
+    match host.fs_list(path) {
         Ok(entries) => {
             let mut out = String::new();
             let _ = writeln!(out, "{BOLD_WHITE}Directory {BOLD_CYAN}{path}{RESET}:");
@@ -111,6 +111,12 @@ pub(super) fn cmd_fs_ls<H: ShellHost>(host: &mut H, path: &str) {
             ));
         }
     }
+}
+
+/// Backwards-compatible `fs_ls [path]` command alias (defaults to `/`).
+pub(super) fn cmd_fs_ls_alias<H: ShellHost>(host: &mut H, args: &[String]) {
+    let path = args.first().map(String::as_str).unwrap_or("/");
+    cmd_fs_ls(host, path);
 }
 
 pub(super) fn cmd_cat<H: ShellHost>(host: &mut H, args: &[String]) {
@@ -161,6 +167,21 @@ pub(super) fn cmd_ext4_rm<H: ShellHost>(host: &mut H, target: &str) {
             ));
         }
     }
+}
+
+/// Backwards-compatible `ext4_rm </ext4/...>` command alias.
+pub(super) fn cmd_ext4_rm_alias<H: ShellHost>(host: &mut H, args: &[String]) {
+    let Some(target) = args.first().map(String::as_str) else {
+        host.write_str("usage: ext4_rm </ext4/...>\n");
+        return;
+    };
+    if !target.starts_with("/ext4") {
+        host.write_str(&format!(
+            "{BOLD_RED}ext4_rm:{RESET} path must be under /ext4 (got '{target}')\n"
+        ));
+        return;
+    }
+    cmd_ext4_rm(host, target);
 }
 
 pub(super) fn cmd_mkdir<H: ShellHost>(host: &mut H, args: &[String]) {

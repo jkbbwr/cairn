@@ -52,6 +52,10 @@ struct MockHost {
     ext4_files: Vec<(String, Vec<u8>)>,
     ping_calls: Vec<([u8; 4], u16)>,
     http_calls: Vec<([u8; 4], u16, String, String)>,
+    https_opts_calls: Vec<([u8; 4], u16, String, String, bool)>,
+    sntp_calls: Vec<[u8; 4]>,
+    sntp_result: Option<Result<u64, i64>>,
+    revoke_domain_calls: Vec<u32>,
     fail_ping_seq: Option<u16>,
     telemetry_frames: VecDeque<ShellSystemTelemetry>,
     auto_quit_top_after_waits: usize,
@@ -149,6 +153,10 @@ impl MockHost {
             ext4_files: Vec::new(),
             ping_calls: Vec::new(),
             http_calls: Vec::new(),
+            https_opts_calls: Vec::new(),
+            sntp_calls: Vec::new(),
+            sntp_result: Some(Ok(1_798_270_123)),
+            revoke_domain_calls: Vec::new(),
             fail_ping_seq: None,
             telemetry_frames: VecDeque::new(),
             auto_quit_top_after_waits: 0,
@@ -307,6 +315,17 @@ impl ShellHost for MockHost {
         }
         self.revoked.push(cap_id);
         Ok(3)
+    }
+
+    fn revoke_domain(&mut self, domain_id: u32) -> Result<u64, i64> {
+        self.revoke_domain_calls.push(domain_id);
+        let cap_id = self
+            .domains
+            .iter()
+            .find(|d| d.domain_id == domain_id)
+            .map(|d| CapId(d.cap_id))
+            .ok_or(errno::ERR_BADCAP)?;
+        self.revoke_cap(cap_id)
     }
 
     fn blk_info(&mut self) -> Result<(u64, u32, String), i64> {
@@ -621,6 +640,8 @@ impl ShellHost for MockHost {
         match hostname {
             "example.com" => Ok([93, 184, 216, 34]),
             "cairn.local" => Ok([10, 0, 2, 2]),
+            "pool.ntp.org" => Ok([162, 159, 200, 123]),
+            "time.cloudflare.com" => Ok([162, 159, 200, 1]),
             _ => Err(errno::ERR_INVAL),
         }
     }
@@ -635,6 +656,24 @@ impl ShellHost for MockHost {
         self.http_calls
             .push((dst_ip, port, host_hdr.into(), path.into()));
         Ok(format!("HTTP/1.1 200 OK\r\n\r\nTLS13 from {host_hdr}{path}").into_bytes())
+    }
+
+    fn net_https_get_with_opts(
+        &mut self,
+        dst_ip: [u8; 4],
+        port: u16,
+        host_hdr: &str,
+        path: &str,
+        insecure: bool,
+    ) -> Result<Vec<u8>, i64> {
+        self.https_opts_calls
+            .push((dst_ip, port, host_hdr.into(), path.into(), insecure));
+        self.net_https_get(dst_ip, port, host_hdr, path)
+    }
+
+    fn net_sntp_sync(&mut self, server_ip: [u8; 4]) -> Result<u64, i64> {
+        self.sntp_calls.push(server_ip);
+        self.sntp_result.unwrap_or(Err(errno::ERR_NOSYS))
     }
 
     fn describe_service(&mut self, target: &str) -> Result<String, i64> {
@@ -1585,4 +1624,256 @@ fn user_privilege_denies_admin_commands_and_ignores_back() {
     let admin_help = host.take_out();
     assert!(admin_help.contains("Ctrl+]"));
     assert!(admin_help.contains("back"));
+}
+
+#[test]
+fn unified_storage_dispatch_and_compat_aliases() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    // Populate both cairn-store and /ext4.
+    exec_command_with_state(&mut host, &mut state, "put app.cfg \"port=80\" app=web");
+    exec_command_with_state(&mut host, &mut state, "mkdir /ext4/data");
+    exec_command_with_state(
+        &mut host,
+        &mut state,
+        "write /ext4/data/info.txt \"ext4 payload\"",
+    );
+    let _ = host.take_out();
+
+    // Unified `ls /ext4`, `ls /ext4/data`, and `ls -a /ext4/data` dispatch to /ext4 listing.
+    exec_command_with_state(&mut host, &mut state, "ls /ext4");
+    let out = host.take_out();
+    assert!(out.contains("Directory"));
+    assert!(out.contains("data/"));
+
+    exec_command_with_state(&mut host, &mut state, "ls -a /ext4/data");
+    let out = host.take_out();
+    assert!(out.contains("info.txt"));
+
+    // Plain `ls` and `ls app=web` still query cairn-store.
+    exec_command_with_state(&mut host, &mut state, "ls app=web");
+    let out = host.take_out();
+    assert!(out.contains("app.cfg"));
+    assert!(!out.contains("info.txt"));
+
+    // Backwards-compatible aliases `fs_ls` and `ext4_rm` continue to work.
+    exec_command_with_state(&mut host, &mut state, "fs_ls /ext4/data");
+    assert!(host.take_out().contains("info.txt"));
+
+    exec_command_with_state(&mut host, &mut state, "ext4_rm /ext4/data/info.txt");
+    assert!(host.take_out().contains("removed"));
+
+    // Unified `rm` dispatches `/ext4/...` to ext4_rm and bare names to store_delete.
+    exec_command_with_state(&mut host, &mut state, "write /ext4/data/b.txt \"two\"");
+    let _ = host.take_out();
+    exec_command_with_state(&mut host, &mut state, "rm /ext4/data/b.txt");
+    assert!(host.take_out().contains("removed"));
+    assert!(host.fs_cat("/ext4/data/b.txt", 64).is_err());
+
+    exec_command_with_state(&mut host, &mut state, "rm app.cfg");
+    assert!(host.take_out().contains("deleted"));
+    assert!(host.store_get("app.cfg").is_err());
+
+    // `help` highlights unified storage verbs.
+    exec_command_with_state(&mut host, &mut state, "help");
+    let help = host.take_out();
+    assert!(help.contains("Unified Storage"));
+    assert!(help.contains("fs_ls"));
+    assert!(help.contains("ext4_rm"));
+}
+
+#[test]
+fn job_control_background_jobs_fg_kill_and_ampersand_parsing() {
+    // Ampersand parsing respects quotes, escapes, and `&&`.
+    assert_eq!(
+        strip_background_ampersand("httpd 8080 &"),
+        ("httpd 8080", true)
+    );
+    assert_eq!(
+        strip_background_ampersand("spawn ping.elf &  "),
+        ("spawn ping.elf", true)
+    );
+    assert_eq!(
+        strip_background_ampersand("echo \"a & b\""),
+        ("echo \"a & b\"", false)
+    );
+    assert_eq!(
+        strip_background_ampersand("echo a \\&"),
+        ("echo a \\&", false)
+    );
+    assert_eq!(
+        strip_background_ampersand("echo a &&"),
+        ("echo a &&", false)
+    );
+
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    // Empty jobs list.
+    exec_command_with_state(&mut host, &mut state, "jobs");
+    assert!(host.take_out().contains("no jobs"));
+
+    // Trailing `&` on `spawn` creates a Running job with domain_id and cap_id.
+    exec_command_with_state(&mut host, &mut state, "spawn ping.elf --as bgping &");
+    let out = host.take_out();
+    assert!(out.contains("[1]"));
+    assert!(out.contains("spawn ping.elf --as bgping"));
+    assert_eq!(state.jobs.len(), 1);
+    assert_eq!(state.jobs[0].id, 1);
+    assert_eq!(state.jobs[0].domain_id, Some(5));
+    assert_eq!(state.jobs[0].cap_id, Some(12));
+    assert_eq!(state.jobs[0].status, JobStatus::Running);
+
+    // Trailing `&` on synchronous standalone command prints `[2] smp-probe` and records Done(0).
+    exec_command_with_state(&mut host, &mut state, "smp-probe &");
+    let out = host.take_out();
+    assert!(out.contains("[2]"));
+    assert!(out.contains("smp-probe"));
+    assert!(out.contains("4 CPUs online OK"));
+    assert_eq!(state.jobs.len(), 2);
+    assert_eq!(state.jobs[1].status, JobStatus::Done(0));
+
+    // `jobs` lists both tracked jobs.
+    exec_command_with_state(&mut host, &mut state, "jobs");
+    let out = host.take_out();
+    assert!(out.contains("[1]"));
+    assert!(out.contains("Running"));
+    assert!(out.contains("dom=5"));
+    assert!(out.contains("[2]"));
+    assert!(out.contains("Done(0)"));
+
+    // `fg` defaults to running job [1]; `fg %2` reports completed job [2].
+    exec_command_with_state(&mut host, &mut state, "fg");
+    let out = host.take_out();
+    assert!(out.contains("[1]"));
+    assert!(out.contains("bgping"));
+
+    exec_command_with_state(&mut host, &mut state, "fg %2");
+    assert!(host.take_out().contains("already finished"));
+
+    // `kill %1` calls revoke_domain(5) (falling back to revoke_cap(@12)) and marks Killed.
+    exec_command_with_state(&mut host, &mut state, "kill %1");
+    let out = host.take_out();
+    assert!(out.contains("killed"));
+    assert!(out.contains("[1]"));
+    assert!(host.revoke_domain_calls.contains(&5));
+    assert!(host.revoked.contains(&CapId(12)));
+    assert_eq!(state.jobs[0].status, JobStatus::Killed);
+
+    // `kill 2` (numeric domain_id for `blk0`) calls host.revoke_domain(2) -> revokes @7.
+    exec_command_with_state(&mut host, &mut state, "kill 2");
+    let out = host.take_out();
+    assert!(out.contains("killed"));
+    assert!(out.contains("domain"));
+    assert!(host.revoke_domain_calls.contains(&2));
+    assert!(host.revoked.contains(&CapId(7)));
+
+    // Quoted `&` does not create a job.
+    let before_jobs = state.jobs.len();
+    exec_command_with_state(&mut host, &mut state, "echo \"hello & world\"");
+    assert_eq!(host.take_out(), "hello & world\n");
+    assert_eq!(state.jobs.len(), before_jobs);
+}
+
+#[test]
+fn live_completion_context_with_state_and_host_ext4_lookup() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    exec_command_with_state(&mut host, &mut state, "alias ll=\"ls -a\"");
+    exec_command_with_state(&mut host, &mut state, "set EDITOR=vi");
+    exec_command_with_state(&mut host, &mut state, "mkdir /ext4/sub");
+    exec_command_with_state(&mut host, &mut state, "write /ext4/sub/hello.txt \"hi\"");
+    exec_command_with_state(&mut host, &mut state, "spawn ping.elf &");
+    let _ = host.take_out();
+
+    let ctx = build_completion_context_with_state(&mut host, &state);
+    assert!(ctx.shell_aliases.contains(&"ll".to_string()));
+    assert!(ctx.env_vars.contains(&"EDITOR".to_string()));
+    assert!(ctx.ext4_paths.contains(&"/ext4/sub/".to_string()));
+    assert!(ctx.ext4_paths.contains(&"/ext4/sub/hello.txt".to_string()));
+    assert!(ctx.job_ids.contains(&"%1".to_string()));
+
+    // Verify dynamic host `fs_list` completion works even with an empty `ext4_paths`.
+    let empty_ctx = CompletionContext::default();
+    let mut ed = LineEditor::new();
+    let mut out = String::new();
+    for &b in b"cat /ext4/sub/he" {
+        ed.handle_byte(b, &empty_ctx, &mut out);
+    }
+    let (_, matches) = ed.complete_candidates_with_host(&empty_ctx, &mut host);
+    assert_eq!(matches, vec!["/ext4/sub/hello.txt".to_string()]);
+}
+
+#[test]
+fn date_sync_and_https_strict_vs_insecure() {
+    let mut host = MockHost::new();
+
+    // `date --sync` defaults to pool.ntp.org -> DNS -> SNTP sync.
+    exec_command(&mut host, "date --sync");
+    let out = host.take_out();
+    assert!(out.contains("synced"));
+    assert!(out.contains("pool.ntp.org"));
+    assert!(out.contains("162.159.200.123"));
+    assert!(out.contains("unix=1798270123"));
+    assert_eq!(host.sntp_calls.last().copied(), Some([162, 159, 200, 123]));
+
+    // `date --sync time.cloudflare.com` resolves custom NTP host.
+    exec_command(&mut host, "date --sync time.cloudflare.com");
+    let out = host.take_out();
+    assert!(out.contains("time.cloudflare.com"));
+    assert_eq!(host.sntp_calls.last().copied(), Some([162, 159, 200, 1]));
+
+    // `date --sync 10.0.2.2` accepts an IPv4 literal directly.
+    exec_command(&mut host, "date --sync 10.0.2.2");
+    assert!(host.take_out().contains("10.0.2.2"));
+    assert_eq!(host.sntp_calls.last().copied(), Some([10, 0, 2, 2]));
+
+    // DNS failure & SNTP ERR_NOSYS failure are reported cleanly.
+    exec_command(&mut host, "date --sync bad.invalid");
+    assert!(host.take_out().contains("DNS lookup failed"));
+
+    host.sntp_result = Some(Err(errno::ERR_NOSYS));
+    exec_command(&mut host, "date --sync 10.0.2.2");
+    assert!(host.take_out().contains("ERR_NOSYS"));
+
+    exec_command(&mut host, "date --unknown");
+    assert!(host.take_out().contains("usage: date [--sync [ntp_host]]"));
+
+    // `https` defaults to strict verified TLS mode (insecure=false).
+    exec_command(&mut host, "https https://example.com/api");
+    let out = host.take_out();
+    assert!(out.contains("strict/verified"));
+    assert!(out.contains("TLS13 from example.com/api"));
+    assert_eq!(
+        host.https_opts_calls.last().unwrap(),
+        &([93, 184, 216, 34], 443, "example.com".into(), "/api".into(), false)
+    );
+
+    // `https --insecure` prints a clear warning and sets insecure=true.
+    exec_command(&mut host, "https --insecure example.com:8443/debug");
+    let out = host.take_out();
+    assert!(out.contains("warning:"));
+    assert!(out.contains("TLS certificate verification disabled (--insecure)"));
+    assert!(!out.contains("strict/verified"));
+    assert!(out.contains("TLS13 from example.com/debug"));
+    assert_eq!(
+        host.https_opts_calls.last().unwrap(),
+        &([93, 184, 216, 34], 8443, "example.com".into(), "/debug".into(), true)
+    );
+
+    // `-k` shorthand also enables `--insecure`.
+    exec_command(&mut host, "https -k https://example.com/health");
+    let out = host.take_out();
+    assert!(out.contains("TLS certificate verification disabled (--insecure)"));
+    assert_eq!(host.https_opts_calls.last().unwrap().4, true);
+
+    // Plaintext http:// URL rejected by `https`, unknown flags rejected cleanly.
+    exec_command(&mut host, "https http://example.com/");
+    assert!(host.take_out().contains("refusing plaintext"));
+    exec_command(&mut host, "https --bogus example.com");
+    assert!(host.take_out().contains("unknown flag"));
+    exec_command(&mut host, "https");
+    assert!(host.take_out().contains("usage: https"));
 }

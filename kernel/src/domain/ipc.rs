@@ -30,7 +30,7 @@ use super::{
 };
 
 impl KernelRuntime {
-    pub(super) fn push_system_cqe(&mut self, target_idx: usize, cqe: Cqe) {
+    pub(super) fn push_system_cqe_inner(&mut self, target_idx: usize, cqe: Cqe) {
         if self.domains[target_idx].is_dead() {
             return;
         }
@@ -58,6 +58,13 @@ impl KernelRuntime {
         }
         if self.domains[target_idx].wake_parked_vcores() {
             wake_idle_scheduler_core(crate::arch::current_cpu().cpu_id);
+        }
+    }
+
+    pub(super) fn push_system_cqe(&mut self, target_idx: usize, cqe: Cqe) {
+        self.push_system_cqe_inner(target_idx, cqe);
+        if !self.domains[target_idx].pending_wait_any.is_empty() {
+            self.poll_domain_wait_any(target_idx, crate::arch::monotonic_ns());
         }
     }
 
@@ -143,6 +150,7 @@ impl KernelRuntime {
             target_domain_id: 0,
             watch_idx: WATCH_IDX_PEER,
             watch_gen: gen1,
+            pending_signals: 0,
         });
 
         let db_to_producer = self.doorbells.len();
@@ -152,6 +160,7 @@ impl KernelRuntime {
             target_domain_id: 0,
             watch_idx: WATCH_IDX_PEER,
             watch_gen: gen2,
+            pending_signals: 0,
         });
 
         let idx = self.ipc_groups.len();
@@ -237,7 +246,10 @@ impl KernelRuntime {
             src_cdt,
             expires_at_ns,
         ) {
-            Ok(gid) => Cqe::simple(sqe.user_data, gid.raw() as i64, 0),
+            Ok(gid) => {
+                self.poll_all_wait_any();
+                Cqe::simple(sqe.user_data, gid.raw() as i64, 0)
+            }
             Err(e) => Cqe::simple(sqe.user_data, e, 0),
         }
     }
@@ -468,36 +480,38 @@ impl KernelRuntime {
             Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
             Err(e) => return Cqe::simple(sqe.user_data, e, 0),
         };
-        let Some(target) = self.doorbells.get(db_id) else {
+        let Some(target) = self.doorbells.get_mut(db_id) else {
             return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
         };
-        let Some(target_idx) = self.find_domain_idx(target.target_domain_id) else {
-            return Cqe::simple(sqe.user_data, errno::OK, 0);
-        };
-        if self.domains[target_idx].is_dead() {
-            return Cqe::simple(sqe.user_data, errno::OK, 0);
-        }
+        target.pending_signals = target.pending_signals.saturating_add(1);
+        let target_domain_id = target.target_domain_id;
         let watch_idx = target.watch_idx;
         let watch_gen = target.watch_gen;
 
-        let transitioned = self.domains[target_idx]
-            .active_bitmap()
-            .mark_active(watch_idx as usize);
+        if let Some(target_idx) = self.find_domain_idx(target_domain_id) {
+            if !self.domains[target_idx].is_dead() {
+                let transitioned = self.domains[target_idx]
+                    .active_bitmap()
+                    .mark_active(watch_idx as usize);
 
-        if transitioned
-            && self.domains[target_idx].sys_consumer.cq_free_slots() > RESERVED_CTRL_CQ_HEADROOM
-        {
-            let watch_cqe = Cqe::watch(
-                watch_idx as u64,
-                errno::OK,
-                cqe_flags::MORE,
-                watch_idx / 64,
-                watch_gen,
-            );
-            self.push_system_cqe(target_idx, watch_cqe);
-        } else if self.domains[target_idx].wake_parked_vcores() {
-            wake_idle_scheduler_core(crate::arch::current_cpu().cpu_id);
+                if transitioned
+                    && self.domains[target_idx].sys_consumer.cq_free_slots()
+                        > RESERVED_CTRL_CQ_HEADROOM
+                {
+                    let watch_cqe = Cqe::watch(
+                        watch_idx as u64,
+                        errno::OK,
+                        cqe_flags::MORE,
+                        watch_idx / 64,
+                        watch_gen,
+                    );
+                    self.push_system_cqe(target_idx, watch_cqe);
+                } else if self.domains[target_idx].wake_parked_vcores() {
+                    wake_idle_scheduler_core(crate::arch::current_cpu().cpu_id);
+                }
+            }
         }
+        self.poll_all_wait_any();
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 
@@ -534,6 +548,7 @@ impl KernelRuntime {
             target_domain_id: target_id,
             watch_idx,
             watch_gen,
+            pending_signals: 0,
         });
 
         match self.alloc_cap(
@@ -667,7 +682,7 @@ impl KernelRuntime {
     pub(super) fn op_slab_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
         let slab_cap = CapId(sqe.cap_or_grant);
         let target_dom_cap = CapId(sqe.args[0] as u32);
-        let dst_va = sqe.args[1];
+        let requested_va = sqe.args[1];
         let map_rights = sqe.args[2] as u32;
 
         let (slab_id, slab_rights) = match self.domains[domain_idx]
@@ -711,27 +726,52 @@ impl KernelRuntime {
         let pages = self.standalone_slabs[sidx].pages;
         let meta = self.standalone_slabs[sidx].meta;
         let total_bytes = (pages * PAGE_SIZE) as u64;
-        if let Err(e) = validate_user_va_range(dst_va, total_bytes) {
-            return Cqe::simple(sqe.user_data, e, 0);
-        }
+        let auto_allocated = requested_va == 0;
+        let dst_va = if auto_allocated {
+            let entropy = crate::arch::monotonic_ns()
+                ^ (self.domains[tidx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ sqe.user_data;
+            match self.domains[tidx].alloc_auto_va(total_bytes, entropy) {
+                Ok(va) => va,
+                Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+            }
+        } else {
+            if let Err(e) = validate_user_va_range(requested_va, total_bytes) {
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+            requested_va
+        };
 
         let mut flags = MapFlags::USER | MapFlags::READ;
         if (map_rights & cap_rights::WRITE) != 0 {
             flags |= MapFlags::WRITE;
         }
 
-        let vs = &mut self.domains[tidx].vspace;
-        for p in 0..pages {
-            let va = dst_va + (p * PAGE_SIZE) as u64;
-            let pa = PhysAddr(slab_pa.0 + (p * PAGE_SIZE) as u64);
-            if let Err(e) = vs.map_page(va, pa, flags) {
-                for r in 0..p {
-                    let _ = vs.unmap_page(dst_va + (r * PAGE_SIZE) as u64);
+        let map_res: Result<u16, i64> = {
+            let vs = &mut self.domains[tidx].vspace;
+            let mut res = Ok(vs.asid());
+            for p in 0..pages {
+                let va = dst_va + (p * PAGE_SIZE) as u64;
+                let pa = PhysAddr(slab_pa.0 + (p * PAGE_SIZE) as u64);
+                if let Err(e) = vs.map_page(va, pa, flags) {
+                    for r in 0..p {
+                        let _ = vs.unmap_page(dst_va + (r * PAGE_SIZE) as u64);
+                    }
+                    res = Err(e);
+                    break;
+                }
+            }
+            res
+        };
+        let asid = match map_res {
+            Ok(a) => a,
+            Err(e) => {
+                if auto_allocated {
+                    self.domains[tidx].free_auto_va(dst_va, total_bytes);
                 }
                 return Cqe::simple(sqe.user_data, e, 0);
             }
-        }
-        let asid = vs.asid();
+        };
         VSpace::flush_asid(asid);
         if tidx != domain_idx {
             crate::arch::tlb_shootdown_all();
@@ -741,7 +781,7 @@ impl KernelRuntime {
             result: total_bytes as i64,
             flags: 0,
             aux32: ((meta.slab_gen as u32) << 16) | (meta.slab_slot as u32),
-            aux64: meta.total_bytes(),
+            aux64: dst_va,
         }
     }
 
@@ -789,6 +829,7 @@ impl KernelRuntime {
                 .vspace
                 .unmap_page(va + (p * PAGE_SIZE) as u64);
         }
+        self.domains[tidx].free_auto_va(va, total_bytes);
         VSpace::flush_asid(asid);
         crate::arch::tlb_shootdown_all();
         Cqe::simple(sqe.user_data, errno::OK, 0)

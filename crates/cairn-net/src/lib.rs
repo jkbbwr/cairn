@@ -13,7 +13,9 @@ pub mod sntp;
 pub mod stack;
 pub mod tls;
 pub mod virtio_net;
+pub use cairn_crypto::roots;
 pub use cairn_crypto::x509;
+pub use cairn_crypto::{DEFAULT_ROOT_CAS, EmbeddedRootCa, default_root_ca_ders};
 
 pub use dns::{
     DEFAULT_DNS_SERVER, DNS_CLASS_IN, DNS_FLAG_QR, DNS_FLAG_RD, DNS_HEADER_LEN, DNS_PORT,
@@ -513,5 +515,117 @@ mod tests {
         assert!(responded);
         assert_eq!(tls_srv.received_sni.as_deref(), Some("verified.cairn.os"));
         assert_eq!(resp, b"HTTP/1.1 200 OK\r\n\r\nverified-aes-gcm");
+    }
+
+    #[test]
+    fn https_get_default_strict_rejects_untrusted_cert_and_insecure_allows_opt_out() {
+        use crate::tls::test_server::{LoopbackTls13Server, TEST_NOW_UNIX};
+
+        assert!(!DEFAULT_ROOT_CAS.is_empty());
+        assert_eq!(default_root_ca_ders().len(), DEFAULT_ROOT_CAS.len());
+
+        // 1. Default strict verification MUST reject a self-signed cert not chained to DEFAULT_ROOT_CAS.
+        {
+            let (mut client, mut server) = make_paired_stacks();
+            server.tcp_listen(443);
+
+            let mut tls_srv =
+                LoopbackTls13Server::new([0x41; 32], [0x62; 32]);
+            let mut srv_conn: Option<usize> = None;
+            let mut ch_done = false;
+            let entropy = [0x99u8; 64];
+
+            let err = client
+                .https_get_default_strict(
+                    Ipv4Addr::QEMU_GATEWAY,
+                    443,
+                    "selfsigned.cairn.os",
+                    "/",
+                    entropy,
+                    TEST_NOW_UNIX,
+                    128,
+                    || {
+                        let _ = server.poll_once();
+                        if srv_conn.is_none() {
+                            srv_conn = server.tcp_accept(443);
+                        }
+                        if let Some(cid) = srv_conn
+                            && !ch_done
+                            && let Ok(chunk) = server.tcp_recv(cid, 0, || {})
+                            && !chunk.is_empty()
+                        {
+                            let flight = tls_srv
+                                .handle_client_hello(&chunk)
+                                .expect("server handle ClientHello");
+                            if !flight.is_empty() {
+                                let _ = server.tcp_send(cid, &flight);
+                                ch_done = true;
+                            }
+                        }
+                    },
+                )
+                .expect_err("default strict TLS must reject self-signed cert");
+            assert_eq!(err, cairn_abi::errno::ERR_PERM);
+        }
+
+        // 2. Explicit opt-out via https_get_insecure succeeds against the same self-signed server.
+        {
+            let (mut client, mut server) = make_paired_stacks();
+            server.tcp_listen(443);
+
+            let mut tls_srv =
+                LoopbackTls13Server::new([0x41; 32], [0x62; 32]);
+            let mut srv_conn: Option<usize> = None;
+            let mut ch_done = false;
+            let mut responded = false;
+            let entropy = [0x99u8; 64];
+
+            let resp = client
+                .https_get_insecure(
+                    Ipv4Addr::QEMU_GATEWAY,
+                    443,
+                    "selfsigned.cairn.os",
+                    "/opt-out",
+                    entropy,
+                    128,
+                    || {
+                        let _ = server.poll_once();
+                        if srv_conn.is_none() {
+                            srv_conn = server.tcp_accept(443);
+                        }
+                        if let Some(cid) = srv_conn
+                            && let Ok(chunk) = server.tcp_recv(cid, 0, || {})
+                            && !chunk.is_empty()
+                        {
+                            if !ch_done {
+                                let flight = tls_srv
+                                    .handle_client_hello(&chunk)
+                                    .expect("server handle ClientHello");
+                                if !flight.is_empty() {
+                                    let _ = server.tcp_send(cid, &flight);
+                                    ch_done = true;
+                                }
+                            } else if !responded {
+                                let app = tls_srv
+                                    .handle_client_bytes(&chunk)
+                                    .expect("server handle client bytes");
+                                if !app.is_empty() {
+                                    let enc = tls_srv
+                                        .encrypt_response_and_close(
+                                            b"HTTP/1.1 200 OK\r\n\r\ninsecure-ok",
+                                        )
+                                        .expect("server encrypt response");
+                                    let _ = server.tcp_send(cid, &enc);
+                                    let _ = server.tcp_close(cid);
+                                    responded = true;
+                                }
+                            }
+                        }
+                    },
+                )
+                .expect("https_get_insecure should succeed");
+            assert!(responded);
+            assert_eq!(resp, b"HTTP/1.1 200 OK\r\n\r\ninsecure-ok");
+        }
     }
 }

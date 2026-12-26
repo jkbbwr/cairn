@@ -27,8 +27,8 @@ pub mod top_ui;
 
 pub use boottree::{BootNode, NodeKind, parse_boot_tree, render_supervision_tree};
 pub use commands::{
-    KNOWN_COMMANDS, ShellPrivilege, exec_command, exec_command_with_privilege, format_hex_dump,
-    parse_human_size, run_admin_session, run_admin_shell, run_shell,
+    JobStatus, KNOWN_COMMANDS, ShellJob, ShellPrivilege, exec_command, exec_command_with_privilege,
+    format_hex_dump, parse_human_size, run_admin_session, run_admin_shell, run_shell,
 };
 pub use editor::{CompletionContext, EditEvent, LineEditor, MAX_HISTORY, SAK_BYTE};
 pub use highlight::{render_highlighted, render_highlighted_with_programs};
@@ -270,6 +270,18 @@ pub trait ShellHost {
     /// Revoke a local capability (returning the number of CDT nodes torn down).
     fn revoke_cap(&mut self, cap_id: CapId) -> Result<u64, i64>;
 
+    /// Revoke a domain by its `domain_id` (defaults to locating its capability via
+    /// [`ShellHost::list_domains`] and calling [`ShellHost::revoke_cap`]).
+    fn revoke_domain(&mut self, domain_id: u32) -> Result<u64, i64> {
+        let cap_id = self
+            .list_domains()
+            .into_iter()
+            .find(|d| d.domain_id == domain_id)
+            .map(|d| CapId(d.cap_id))
+            .ok_or(errno::ERR_BADCAP)?;
+        self.revoke_cap(cap_id)
+    }
+
     // --- Block & FAT Filesystem ---
 
     /// Query block device `(capacity_sectors, iommu_kind, fs_summary)`.
@@ -278,8 +290,13 @@ pub trait ShellHost {
     /// Read a single 512-byte sector at `lba` from the IOMMU-isolated block device.
     fn blk_read_sector(&mut self, lba: u64) -> Result<[u8; 512], i64>;
 
-    /// List directory entries at `path` on the mounted FAT filesystem.
+    /// List directory entries at `path` on the mounted FAT or `/ext4` filesystem.
     fn fs_ls(&mut self, path: &str) -> Result<Vec<ShellFsEntry>, i64>;
+
+    /// Alias for [`ShellHost::fs_ls`] used by path completion and unified storage helpers.
+    fn fs_list(&mut self, path: &str) -> Result<Vec<ShellFsEntry>, i64> {
+        self.fs_ls(path)
+    }
 
     /// Read up to `max_bytes` from file `path` on the mounted FAT filesystem.
     fn fs_cat(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>, i64>;
@@ -423,6 +440,29 @@ pub trait ShellHost {
         Err(cairn_abi::errno::ERR_NOSYS)
     }
 
+    /// Execute a TLS 1.3 HTTPS GET request with explicit certificate-verification mode.
+    ///
+    /// Defaults to strict verification (`insecure == false`) and delegates to
+    /// [`ShellHost::net_https_get`].
+    fn net_https_get_with_opts(
+        &mut self,
+        dst_ip: [u8; 4],
+        port: u16,
+        host_hdr: &str,
+        path: &str,
+        insecure: bool,
+    ) -> Result<Vec<u8>, i64> {
+        let _ = insecure;
+        self.net_https_get(dst_ip, port, host_hdr, path)
+    }
+
+    /// Query an SNTP (UDP/123) time server at `server_ip` and synchronize wall-clock time,
+    /// returning the synchronized UTC Unix timestamp in seconds.
+    fn net_sntp_sync(&mut self, server_ip: [u8; 4]) -> Result<u64, i64> {
+        let _ = server_ip;
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
     /// Invoke universal `SVC_OP_DESCRIBE` against a named service or `@cap` handle.
     fn describe_service(&mut self, target: &str) -> Result<String, i64> {
         let _ = target;
@@ -478,6 +518,18 @@ pub trait ShellHost {
     ) -> Result<Option<i64>, i64> {
         let _ = captured_out;
         self.exec_program_with_props(name, args, props)
+    }
+
+    /// Attempt to launch a standalone program asynchronously in the background, returning
+    /// `Ok(Some((cap_id, domain_id)))` when supported or `Ok(None)` to fall back to synchronous execution.
+    fn spawn_background(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        props: &[(&str, &str)],
+    ) -> Result<Option<(CapId, u32)>, i64> {
+        let _ = (name, args, props);
+        Ok(None)
     }
 
     /// Capability-gated inspection of another domain's launch environment (`@cap` or alias).

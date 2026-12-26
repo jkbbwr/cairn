@@ -60,15 +60,22 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "rollback",
     "mkdir",
     "write",
+    "fs_ls",
+    "ext4_rm",
     "initrd",
     "programs",
     "apps",
     "spawn",
     "revoke",
+    "jobs",
+    "fg",
+    "kill",
+    "stone",
     "net",
     "dns",
     "ping",
     "http",
+    "https",
     "describe",
     "edit",
     "alias",
@@ -101,7 +108,28 @@ const SHELL_ALIASES_OBJ: &str = "shell.aliases";
 const SHELL_HISTORY_OBJ: &str = "shell.history";
 const MAX_PERSISTED_HISTORY: usize = 128;
 
-/// Persistent interactive shell session state (active `cairn-store` scope, session env vars, and aliases).
+/// Execution state of a tracked shell job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobStatus {
+    /// Background domain or command is currently running.
+    Running,
+    /// Command completed with the given exit status code.
+    Done(i64),
+    /// Job was terminated via `kill` (capability revocation).
+    Killed,
+}
+
+/// Background or spawned job tracked in [`ShellState::jobs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellJob {
+    pub id: usize,
+    pub command: String,
+    pub domain_id: Option<u32>,
+    pub cap_id: Option<u32>,
+    pub status: JobStatus,
+}
+
+/// Persistent interactive shell session state (active `cairn-store` scope, session env vars, aliases, and jobs).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShellState {
     /// Active working scope tags set by `use` (auto-applied to `ls` queries and `put` objects).
@@ -111,6 +139,10 @@ pub struct ShellState {
     pub env: Vec<(String, String)>,
     /// Persistent command aliases (`alias name=cmd`, stored in `cairn-store` object `shell.aliases`).
     pub aliases: Vec<(String, String)>,
+    /// Tracked background jobs created with trailing `&`.
+    pub jobs: Vec<ShellJob>,
+    /// Next 1-based job ID to assign (`0` is treated as `1` so `Default` works cleanly).
+    pub next_job_id: usize,
 }
 
 impl ShellState {
@@ -119,11 +151,68 @@ impl ShellState {
     pub fn scope_label(&self) -> String {
         format_tags_inline(&self.scope)
     }
+
+    /// Allocate the next monotonic 1-based job ID.
+    pub fn alloc_job_id(&mut self) -> usize {
+        let id = self.next_job_id.max(1);
+        self.next_job_id = id + 1;
+        id
+    }
+}
+
+/// Collect a bounded list of `/ext4/...` paths via `host.fs_list` for Tab completion.
+fn collect_ext4_paths<H: ShellHost>(host: &mut H) -> Vec<String> {
+    const MAX_PATHS: usize = 64;
+    const MAX_DEPTH: usize = 3;
+
+    let mut out = Vec::new();
+    let mut stack: Vec<(String, usize)> = alloc::vec![(String::from("/ext4"), 0)];
+
+    while let Some((dir, depth)) = stack.pop() {
+        if out.len() >= MAX_PATHS {
+            break;
+        }
+        let Ok(entries) = host.fs_list(&dir) else {
+            continue;
+        };
+        let base = dir.trim_end_matches('/');
+        for e in entries {
+            if out.len() >= MAX_PATHS {
+                break;
+            }
+            if e.is_dir {
+                let full = format!("{base}/{}/", e.name);
+                if !out.contains(&full) {
+                    out.push(full);
+                }
+                if depth + 1 < MAX_DEPTH {
+                    stack.push((format!("{base}/{}", e.name), depth + 1));
+                }
+            } else {
+                let full = format!("{base}/{}", e.name);
+                if !out.contains(&full) {
+                    out.push(full);
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Build a live [`CompletionContext`] by querying domains, initrd binaries, `cairn-store`
-/// objects/tags, and snapshots from `host`.
+/// objects/tags, snapshots, and `/ext4` entries from `host`.
 pub fn build_completion_context<H: ShellHost>(host: &mut H) -> CompletionContext {
+    build_completion_context_with_state(host, &ShellState::default())
+}
+
+/// Build a live [`CompletionContext`] incorporating [`ShellState`] aliases, `$VAR` env names,
+/// active job IDs, and `/ext4` paths alongside live host queries.
+pub fn build_completion_context_with_state<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+) -> CompletionContext {
     let domains = host.list_domains();
     let mut aliases: Vec<String> = Vec::with_capacity(domains.len() * 2);
     for d in &domains {
@@ -151,12 +240,21 @@ pub fn build_completion_context<H: ShellHost>(host: &mut H) -> CompletionContext
         .map(|snaps| snaps.into_iter().map(|s| s.name).collect())
         .unwrap_or_default();
 
+    let shell_aliases: Vec<String> = state.aliases.iter().map(|(k, _)| k.clone()).collect();
+    let env_vars: Vec<String> = state.env.iter().map(|(k, _)| k.clone()).collect();
+    let ext4_paths = collect_ext4_paths(host);
+    let job_ids: Vec<String> = state.jobs.iter().map(|j| format!("%{}", j.id)).collect();
+
     CompletionContext {
         aliases,
         initrd_bins,
         store_objects,
         store_tags,
         store_snaps,
+        shell_aliases,
+        env_vars,
+        ext4_paths,
+        job_ids,
     }
 }
 
@@ -280,7 +378,7 @@ pub fn run_shell<H: ShellHost>(host: &mut H) -> ! {
     load_persisted_history(host, &mut editor);
     loop {
         editor.set_scope_label(state.scope_label());
-        let ctx = build_completion_context(host);
+        let ctx = build_completion_context_with_state(host, &state);
 
         match editor.read_line(host, &ctx) {
             EditEvent::Submit(line) => {
@@ -352,7 +450,7 @@ pub fn run_admin_session<H: ShellHost>(host: &mut H) {
 
     loop {
         editor.set_scope_label(state.scope_label());
-        let ctx = build_completion_context(host);
+        let ctx = build_completion_context_with_state(host, &state);
 
         match editor.read_line(host, &ctx) {
             EditEvent::Submit(line) => {
@@ -420,26 +518,74 @@ pub fn exec_command_with_privilege<H: ShellHost>(
     let _ = exec_command_internal(host, state, privilege, line);
 }
 
+/// Detect and strip an unquoted trailing `&` background marker on a command line.
+///
+/// Returns `(stripped_command, is_background)`. Does not strip `&` inside quotes,
+/// escaped `\&`, or `&&`.
+pub(super) fn strip_background_ampersand(line: &str) -> (&str, bool) {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut esc = false;
+    let mut last_unquoted_non_ws: Option<usize> = None;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if esc {
+            esc = false;
+            if !b.is_ascii_whitespace() {
+                last_unquoted_non_ws = None;
+            }
+            continue;
+        }
+        if b == b'\\' && !in_single {
+            esc = true;
+            last_unquoted_non_ws = None;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            last_unquoted_non_ws = None;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            last_unquoted_non_ws = None;
+            continue;
+        }
+        if !in_single && !in_double && !b.is_ascii_whitespace() {
+            last_unquoted_non_ws = Some(i);
+        }
+    }
+
+    if let Some(idx) = last_unquoted_non_ws
+        && bytes[idx] == b'&'
+        && (idx == 0 || bytes[idx - 1] != b'&')
+    {
+        return (line[..idx].trim_end(), true);
+    }
+    (line, false)
+}
+
 fn try_run_standalone<H: ShellHost>(
     host: &mut H,
     name: &str,
     rest: &[String],
     launch_env: &[(&str, &str)],
-) -> bool {
+) -> Option<i64> {
     let arg_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
     match host.exec_program_with_props(name, &arg_refs, launch_env) {
-        Ok(Some(0)) => true,
+        Ok(Some(0)) => Some(0),
         Ok(Some(code)) => {
             host.write_str(&format!("{YELLOW}{name}:{RESET} exited with code {code}\n"));
-            true
+            Some(code)
         }
-        Ok(None) => false,
+        Ok(None) => None,
         Err(e) => {
             host.write_str(&format!(
                 "{BOLD_RED}{name}:{RESET} exec failed: {} ({e})\n",
                 errno_name(e)
             ));
-            true
+            Some(e)
         }
     }
 }
@@ -469,54 +615,117 @@ fn exec_command_internal<H: ShellHost>(
     privilege: ShellPrivilege,
     line: &str,
 ) -> ExecOutcome {
-    let (stages, redirect) = pipeline::split_pipeline_and_redirect(line);
-    if stages.len() == 1 && redirect.is_none() {
-        return exec_stage(host, state, privilege, &stages[0], None);
+    let (cmd_line, is_bg) = strip_background_ampersand(line);
+    let trimmed = cmd_line.trim();
+    if trimmed.is_empty() {
+        return ExecOutcome::Continue;
     }
 
-    let mut piped_in: Option<String> = None;
-    let last_idx = stages.len().saturating_sub(1);
-    for (idx, stage) in stages.iter().enumerate() {
-        let must_capture = idx < last_idx || redirect.is_some();
-        if must_capture {
-            let mut cap_host = pipeline::CaptureHost::new(host);
-            let outcome = exec_stage(&mut cap_host, state, privilege, stage, piped_in.as_deref());
-            let captured = cap_host.into_captured();
-            match outcome {
-                ExecOutcome::Continue => {}
-                other => return other,
-            }
-            piped_in = Some(captured);
-        } else {
-            return exec_stage(host, state, privilege, stage, piped_in.as_deref());
-        }
+    if is_bg {
+        return exec_background(host, state, privilege, trimmed);
     }
 
-    if let (Some(redir), Some(data)) = (redirect, piped_in) {
-        pipeline::write_redirect_output(host, state, &redir, &data);
-    }
-    ExecOutcome::Continue
+    exec_foreground(host, state, privilege, trimmed).0
 }
 
-fn exec_stage<H: ShellHost>(
+fn exec_background<H: ShellHost>(
     host: &mut H,
     state: &mut ShellState,
     privilege: ShellPrivilege,
-    stage: &str,
-    stdin: Option<&str>,
+    cmd_line: &str,
 ) -> ExecOutcome {
-    let raw_args = parse_args(stage);
-    if raw_args.is_empty() {
-        return ExecOutcome::Continue;
-    }
-    let aliased = expand_aliases(raw_args, state);
-    let expanded: Vec<String> = aliased
-        .iter()
-        .map(|a| env_cmds::expand_session_vars(a, state))
-        .collect();
+    let (stages, redirect) = pipeline::split_pipeline_and_redirect(cmd_line);
+    if stages.len() == 1 && redirect.is_none() {
+        let raw_args = parse_args(&stages[0]);
+        if raw_args.is_empty() {
+            return ExecOutcome::Continue;
+        }
+        let aliased = expand_aliases(raw_args, state);
+        let expanded: Vec<String> = aliased
+            .iter()
+            .map(|a| env_cmds::expand_session_vars(a, state))
+            .collect();
+        let (inline_env, cmd_start) = parse_inline_env(&expanded);
+        if cmd_start < expanded.len() {
+            let cmd = expanded[cmd_start].as_str();
+            let rest = &expanded[cmd_start + 1..];
+            let env_refs: Vec<(&str, &str)> = inline_env
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
 
-    // Parse leading inline `KEY=VAL` assignments (e.g. `TABSTOP=2 edit notes`).
-    // Children do NOT inherit session env by default; inline `K=V` passes only those keys.
+            // `spawn ... &` launches an asynchronous domain and tracks its live cap/domain_id.
+            if cmd == "spawn" {
+                if privilege == ShellPrivilege::User {
+                    write_admin_required(host, "spawn");
+                    return ExecOutcome::Continue;
+                }
+                if let Some((_alias, cap_id, domain_id)) =
+                    sys_cmds::spawn_domain_cmd(host, rest, &env_refs)
+                {
+                    let id = state.alloc_job_id();
+                    state.jobs.push(ShellJob {
+                        id,
+                        command: String::from(cmd_line),
+                        domain_id: Some(domain_id),
+                        cap_id: Some(cap_id.raw()),
+                        status: JobStatus::Running,
+                    });
+                    host.write_str(&format!(
+                        "{BOLD_CYAN}[{id}]{RESET} {cmd_line} {DIM_GRAY}(dom={domain_id}, @{}){RESET}\n",
+                        cap_id.raw()
+                    ));
+                }
+                return ExecOutcome::Continue;
+            }
+
+            // If host supports asynchronous standalone launch, use it directly.
+            if !KNOWN_COMMANDS.contains(&cmd) {
+                let arg_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+                match host.spawn_background(cmd, &arg_refs, &env_refs) {
+                    Ok(Some((cap_id, domain_id))) => {
+                        let id = state.alloc_job_id();
+                        state.jobs.push(ShellJob {
+                            id,
+                            command: String::from(cmd_line),
+                            domain_id: Some(domain_id),
+                            cap_id: Some(cap_id.raw()),
+                            status: JobStatus::Running,
+                        });
+                        host.write_str(&format!(
+                            "{BOLD_CYAN}[{id}]{RESET} {cmd_line} {DIM_GRAY}(dom={domain_id}, @{}){RESET}\n",
+                            cap_id.raw()
+                        ));
+                        return ExecOutcome::Continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        host.write_str(&format!(
+                            "{BOLD_RED}{cmd}:{RESET} background spawn failed: {} ({e})\n",
+                            errno_name(e)
+                        ));
+                        return ExecOutcome::Continue;
+                    }
+                }
+            }
+        }
+    }
+
+    // Synchronous fallback: assign job ID, announce `[<id>] <cmd>`, execute, and record final status.
+    let id = state.alloc_job_id();
+    host.write_str(&format!("{BOLD_CYAN}[{id}]{RESET} {cmd_line}\n"));
+    let (outcome, exit_code) = exec_foreground(host, state, privilege, cmd_line);
+    state.jobs.push(ShellJob {
+        id,
+        command: String::from(cmd_line),
+        domain_id: None,
+        cap_id: None,
+        status: JobStatus::Done(exit_code),
+    });
+    outcome
+}
+
+fn parse_inline_env(expanded: &[String]) -> (Vec<(String, String)>, usize) {
     let mut inline_env: Vec<(String, String)> = Vec::new();
     let mut cmd_start = 0usize;
     while cmd_start < expanded.len() {
@@ -531,16 +740,77 @@ fn exec_stage<H: ShellHost>(
             break;
         }
     }
+    (inline_env, cmd_start)
+}
+
+fn exec_foreground<H: ShellHost>(
+    host: &mut H,
+    state: &mut ShellState,
+    privilege: ShellPrivilege,
+    line: &str,
+) -> (ExecOutcome, i64) {
+    let (stages, redirect) = pipeline::split_pipeline_and_redirect(line);
+    if stages.len() == 1 && redirect.is_none() {
+        return exec_stage(host, state, privilege, &stages[0], None);
+    }
+
+    let mut piped_in: Option<String> = None;
+    let mut last_code = 0i64;
+    let last_idx = stages.len().saturating_sub(1);
+    for (idx, stage) in stages.iter().enumerate() {
+        let must_capture = idx < last_idx || redirect.is_some();
+        if must_capture {
+            let mut cap_host = pipeline::CaptureHost::new(host);
+            let (outcome, code) =
+                exec_stage(&mut cap_host, state, privilege, stage, piped_in.as_deref());
+            last_code = code;
+            let captured = cap_host.into_captured();
+            match outcome {
+                ExecOutcome::Continue => {}
+                other => return (other, last_code),
+            }
+            piped_in = Some(captured);
+        } else {
+            return exec_stage(host, state, privilege, stage, piped_in.as_deref());
+        }
+    }
+
+    if let (Some(redir), Some(data)) = (redirect, piped_in) {
+        pipeline::write_redirect_output(host, state, &redir, &data);
+    }
+    (ExecOutcome::Continue, last_code)
+}
+
+fn exec_stage<H: ShellHost>(
+    host: &mut H,
+    state: &mut ShellState,
+    privilege: ShellPrivilege,
+    stage: &str,
+    stdin: Option<&str>,
+) -> (ExecOutcome, i64) {
+    let raw_args = parse_args(stage);
+    if raw_args.is_empty() {
+        return (ExecOutcome::Continue, 0);
+    }
+    let aliased = expand_aliases(raw_args, state);
+    let expanded: Vec<String> = aliased
+        .iter()
+        .map(|a| env_cmds::expand_session_vars(a, state))
+        .collect();
+
+    // Parse leading inline `KEY=VAL` assignments (e.g. `TABSTOP=2 edit notes`).
+    // Children do NOT inherit session env by default; inline `K=V` passes only those keys.
+    let (inline_env, cmd_start) = parse_inline_env(&expanded);
 
     // Bare `KEY=VAL` with no command sets session env vars directly.
     if cmd_start >= expanded.len() {
         for (k, v) in inline_env {
             env_cmds::set_session_var(state, &k, &v);
         }
-        return ExecOutcome::Continue;
+        return (ExecOutcome::Continue, 0);
     }
 
-    exec_command_with_env(
+    exec_command_with_env_status(
         host,
         state,
         privilege,
@@ -564,8 +834,19 @@ pub(super) fn exec_command_with_env<H: ShellHost>(
     launch_env: &[(String, String)],
     stdin: Option<&str>,
 ) -> ExecOutcome {
+    exec_command_with_env_status(host, state, privilege, args, launch_env, stdin).0
+}
+
+fn exec_command_with_env_status<H: ShellHost>(
+    host: &mut H,
+    state: &mut ShellState,
+    privilege: ShellPrivilege,
+    args: &[String],
+    launch_env: &[(String, String)],
+    stdin: Option<&str>,
+) -> (ExecOutcome, i64) {
     let Some(cmd) = args.first().map(String::as_str) else {
-        return ExecOutcome::Continue;
+        return (ExecOutcome::Continue, 0);
     };
     let rest = &args[1..];
     let env_refs: Vec<(&str, &str)> = launch_env
@@ -582,7 +863,7 @@ pub(super) fn exec_command_with_env<H: ShellHost>(
             host.write_str(&out);
         }
         "uptime" => sys_cmds::cmd_uptime(host),
-        "date" => net_cmds::cmd_date(host),
+        "date" => net_cmds::cmd_date(host, rest),
         "rand" => sys_cmds::cmd_rand(host, rest),
         "sysinfo" => sys_cmds::cmd_sysinfo(host),
         "ps" => sys_cmds::cmd_ps(host),
@@ -618,6 +899,7 @@ pub(super) fn exec_command_with_env<H: ShellHost>(
             }
         }
         "ls" => store_cmds::cmd_ls(host, state, rest),
+        "fs_ls" => fs_cmds::cmd_fs_ls_alias(host, rest),
         "cat" => fs_cmds::cmd_cat(host, rest),
         "hexdump" => fs_cmds::cmd_hexdump(host, rest),
         "grep" => pipeline::cmd_grep(host, rest, stdin),
@@ -630,6 +912,7 @@ pub(super) fn exec_command_with_env<H: ShellHost>(
         "tag" => store_cmds::cmd_tag(host, rest),
         "seal" => store_cmds::cmd_seal(host, rest),
         "rm" => store_cmds::cmd_rm(host, rest),
+        "ext4_rm" => fs_cmds::cmd_ext4_rm_alias(host, rest),
         "snap" => store_cmds::cmd_snap(host, rest),
         "rollback" => store_cmds::cmd_rollback(host, rest),
         "mkdir" => fs_cmds::cmd_mkdir(host, rest),
@@ -650,14 +933,21 @@ pub(super) fn exec_command_with_env<H: ShellHost>(
                 sys_cmds::cmd_revoke(host, rest);
             }
         }
+        "jobs" => sys_cmds::cmd_jobs(host, state),
+        "fg" => sys_cmds::cmd_fg(host, state, rest),
+        "kill" => sys_cmds::cmd_kill(host, state, rest),
         "net" => net_cmds::cmd_net(host),
         "dns" => net_cmds::cmd_dns(host, rest),
         "ping" => net_cmds::cmd_ping(host, rest),
         "http" => net_cmds::cmd_http(host, rest),
+        "https" => net_cmds::cmd_https(host, rest),
         "describe" => net_cmds::cmd_describe(host, rest),
         "alias" => cmd_alias(host, state, rest),
         "unalias" => cmd_unalias(host, state, rest),
-        "env" => return env_cmds::cmd_env(host, state, privilege, rest, launch_env, stdin),
+        "env" => {
+            let outcome = env_cmds::cmd_env(host, state, privilege, rest, launch_env, stdin);
+            return (outcome, 0);
+        }
         "set" => env_cmds::cmd_set(host, state, rest),
         "unset" => env_cmds::cmd_unset(host, state, rest),
         "test" => {
@@ -669,7 +959,7 @@ pub(super) fn exec_command_with_env<H: ShellHost>(
         }
         "back" => {
             if privilege == ShellPrivilege::Admin {
-                return ExecOutcome::ReturnToUser;
+                return (ExecOutcome::ReturnToUser, 0);
             }
             // Ignored in User shell mode.
         }
@@ -679,7 +969,7 @@ pub(super) fn exec_command_with_env<H: ShellHost>(
                 .and_then(|s| parse_u64_auto(s).ok())
                 .map(|v| v as u32)
                 .unwrap_or(0);
-            return ExecOutcome::ExitSession(code);
+            return (ExecOutcome::ExitSession(code), code as i64);
         }
         "shutdown" => {
             if privilege == ShellPrivilege::User {
@@ -695,15 +985,17 @@ pub(super) fn exec_command_with_env<H: ShellHost>(
             }
         }
         unknown => {
-            if !try_run_standalone(host, unknown, rest, &env_refs) {
-                let msg = format!(
-                    "{BOLD_RED}cairn:{RESET} unknown command '{unknown}' (try 'help' or 'initrd')\n"
-                );
-                host.write_str(msg.as_str());
+            if let Some(code) = try_run_standalone(host, unknown, rest, &env_refs) {
+                return (ExecOutcome::Continue, code);
             }
+            let msg = format!(
+                "{BOLD_RED}cairn:{RESET} unknown command '{unknown}' (try 'help' or 'initrd')\n"
+            );
+            host.write_str(msg.as_str());
+            return (ExecOutcome::Continue, 127);
         }
     }
-    ExecOutcome::Continue
+    (ExecOutcome::Continue, 0)
 }
 
 // --- Built-in Shell Help & Alias Commands ---
@@ -714,7 +1006,7 @@ fn cmd_help<H: ShellHost>(host: &mut H, privilege: ShellPrivilege) {
 
     let _ = writeln!(out, "  {BOLD_CYAN}System & Telemetry{RESET}");
     let _ = writeln!(out, "    {BOLD_GREEN}sysinfo{RESET}                      Architecture, CPUs, RAM, SQPOLL & IOMMU");
-    let _ = writeln!(out, "    {BOLD_GREEN}uptime{RESET} / {BOLD_GREEN}date{RESET}                Monotonic uptime or hardware RTC UTC wall-clock");
+    let _ = writeln!(out, "    {BOLD_GREEN}uptime{RESET} / {BOLD_GREEN}date{RESET} [--sync [host]] Monotonic uptime, RTC UTC clock, or SNTP sync");
     let _ = writeln!(out, "    {BOLD_GREEN}rand{RESET} [bytes]                 Read cryptographic entropy from virtio-rng-pci");
     let _ = writeln!(out, "    {BOLD_GREEN}ps{RESET}                           Capability-scoped domain telemetry table");
     let _ = writeln!(out, "    {BOLD_GREEN}top{RESET}                          Live htop-style CPU/Mem/domain viewer (q to exit)");
@@ -731,15 +1023,15 @@ fn cmd_help<H: ShellHost>(host: &mut H, privilege: ShellPrivilege) {
     let _ = writeln!(out, "    {BOLD_GREEN}lspci{RESET}                        List PCIe ECAM devices & VirtIO caps");
     let _ = writeln!(out, "    {BOLD_GREEN}iommu{RESET}                        Show active hardware IOMMU isolation status\n");
 
-    let _ = writeln!(out, "  {BOLD_CYAN}Storage (cairn-store & /ext4 Interop){RESET}");
+    let _ = writeln!(out, "  {BOLD_CYAN}Unified Storage (cairn-store & /ext4 Interop){RESET}");
     let _ = writeln!(out, "    {BOLD_GREEN}use{RESET} [#label|k=v ...|clear]   Set or clear active tag scope in prompt");
-    let _ = writeln!(out, "    {BOLD_GREEN}ls{RESET} [-a|--tags|#tag|k=v|/path] Query store (hides #log unless -a), tags, or /dir");
-    let _ = writeln!(out, "    {BOLD_GREEN}cat{RESET} <name|/path>             Print store object or /path file contents");
+    let _ = writeln!(out, "    {BOLD_GREEN}ls{RESET} [-a|--tags|#tag|k=v|/ext4] Query store (or list /ext4/... dir; alias: fs_ls)");
+    let _ = writeln!(out, "    {BOLD_GREEN}cat{RESET} <name|/ext4/...>         Print store object or /path file contents");
     let _ = writeln!(out, "    {BOLD_GREEN}put{RESET} <name> <text> [tags...]  Save store object (auto-tags active scope)");
     let _ = writeln!(out, "    {BOLD_GREEN}append{RESET} <name> <text>         Append text to an existing store object");
     let _ = writeln!(out, "    {BOLD_GREEN}tag{RESET} <name> [+...|-...]       Show or edit #label / k=v tags on an object");
     let _ = writeln!(out, "    {BOLD_GREEN}seal{RESET} <name>                  Seal store object immutable");
-    let _ = writeln!(out, "    {BOLD_GREEN}rm{RESET} <name|/ext4/...>          Delete store object or /ext4 entry");
+    let _ = writeln!(out, "    {BOLD_GREEN}rm{RESET} <name|/ext4/...>          Delete store object or /ext4 entry (alias: ext4_rm)");
     let _ = writeln!(out, "    {BOLD_GREEN}snap{RESET} [ls|<name>]             List or create O(1) CoW store snapshots");
     let _ = writeln!(out, "    {BOLD_GREEN}rollback{RESET} <name>              Roll back store atomically to a snapshot");
     let _ = writeln!(out, "    {BOLD_GREEN}mkdir{RESET} </ext4/...>            Create a directory on RW /ext4 volume");
@@ -753,14 +1045,16 @@ fn cmd_help<H: ShellHost>(host: &mut H, privilege: ShellPrivilege) {
     let _ = writeln!(out, "    {BOLD_GREEN}sv{RESET} [status|manifest]         Show supervision tree or raw boot.tree manifest");
     let _ = writeln!(out, "    {BOLD_GREEN}programs{RESET} (or {BOLD_GREEN}apps{RESET})           List all installed programs (initrd + store #bin) & built-ins");
     let _ = writeln!(out, "    {BOLD_GREEN}initrd{RESET}                       List raw files bundled in initrd.tar");
-    let _ = writeln!(out, "    {BOLD_GREEN}spawn{RESET} <elf> [--tier system|user|untrusted] [--quota 4M] [--as <alias>]");
-    let _ = writeln!(out, "    {BOLD_GREEN}revoke{RESET} <alias|@cap>          Revoke a local capability (CDT teardown)\n");
+    let _ = writeln!(out, "    {BOLD_GREEN}spawn{RESET} <elf> [--tier system|user|untrusted] [--quota 4M] [--as <alias>] [&]");
+    let _ = writeln!(out, "    {BOLD_GREEN}revoke{RESET} <alias|@cap>          Revoke a local capability (CDT teardown)");
+    let _ = writeln!(out, "    {BOLD_GREEN}jobs{RESET} / {BOLD_GREEN}fg{RESET} [%id] / {BOLD_GREEN}kill{RESET} <%id|dom> Manage background (&) jobs and revoke domains\n");
 
     let _ = writeln!(out, "  {BOLD_CYAN}Networking & Services{RESET}");
     let _ = writeln!(out, "    {BOLD_GREEN}net{RESET}                          VirtIO-net MAC, IPv4, gateway & IOMMU status");
     let _ = writeln!(out, "    {BOLD_GREEN}dns{RESET} <hostname>               Resolve hostname to IPv4 via UDP/53 DNS");
     let _ = writeln!(out, "    {BOLD_GREEN}ping{RESET} [host|ip] [count]       Send ICMP Echo Requests (default: 10.0.2.2, 3)");
     let _ = writeln!(out, "    {BOLD_GREEN}http{RESET} <url|host[:port]> [path] HTTP/1.0 or TLS 1.3 HTTPS GET request");
+    let _ = writeln!(out, "    {BOLD_GREEN}https{RESET} [--insecure|-k] <url>  Strict-by-default TLS 1.3 HTTPS GET request");
     let _ = writeln!(out, "    {BOLD_GREEN}describe{RESET} <target>            Query service self-description (SVC_OP_DESCRIBE)\n");
 
     let _ = writeln!(out, "  {BOLD_CYAN}Shell, Pipes, Env & Keys{RESET}");

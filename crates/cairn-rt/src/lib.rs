@@ -259,6 +259,17 @@ impl SystemRing {
         })
     }
 
+    /// Stages an `OP_WAIT_ANY` SQE waiting on up to 3 capabilities.
+    #[inline]
+    pub fn push_wait_any(
+        &mut self,
+        caps: [CapId; 3],
+        timeout_ns: u64,
+        user_data: u64,
+    ) -> Result<(), RingFull> {
+        self.ring.push_sqe(sqe_wait_any(caps, timeout_ns, user_data))
+    }
+
     /// Stages an `OP_CAP_SEND` SQE transferring `src_cap` with `attenuated_rights`
     /// through `endpoint_cap`.
     ///
@@ -440,6 +451,23 @@ impl SystemRing {
         })
     }
 
+    /// Convenience synchronous `OP_WAIT_ANY`, returning the ready capability bitmask
+    /// (`1 << i` for each ready `caps[i]`) or an error (`ERR_AGAIN`, `ERR_TIMEOUT`, `ERR_BADCAP`).
+    #[inline]
+    pub fn wait_any(
+        &mut self,
+        caps: [CapId; 3],
+        timeout_ns: u64,
+        user_data: u64,
+    ) -> Result<u32, i64> {
+        let cqe = self.submit_sync(sqe_wait_any(caps, timeout_ns, user_data))?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe.result as u32)
+        }
+    }
+
     /// Convenience synchronous `OP_CAP_SEND`, returning the assigned `grant_id`.
     pub fn cap_send(
         &mut self,
@@ -478,6 +506,36 @@ impl SystemRing {
         } else {
             Ok(cqe)
         }
+    }
+}
+
+/// Builds an `OP_WAIT_ANY` SQE monitoring up to 3 capabilities simultaneously.
+///
+/// Encoding:
+/// - `opcode = opcode::OP_WAIT_ANY` (`0x0038`)
+/// - `args[0..3] = caps[0..3].raw() as u64` (`CapId::INVALID` marks an unused slot)
+/// - `args[3] = timeout_ns`:
+///   - `0`: non-blocking instant readiness check returning ready bitmask `(1 << i)` or `ERR_AGAIN`
+///   - `> 0`: wait up to `timeout_ns` nanoseconds until any listed capability is ready,
+///     returning ready bitmask `(1 << i)` in `Cqe.result` or `ERR_TIMEOUT` on expiry.
+#[inline]
+pub const fn sqe_wait_any(caps: [CapId; 3], timeout_ns: u64, user_data: u64) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_WAIT_ANY,
+        flags: 0,
+        cap_or_grant: 0,
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [
+            caps[0].raw() as u64,
+            caps[1].raw() as u64,
+            caps[2].raw() as u64,
+            timeout_ns,
+        ],
     }
 }
 
@@ -740,5 +798,26 @@ mod tests {
             extract_grant_id(&Cqe::simple(1, 0, 0)),
             Err(errno::ERR_INVAL)
         );
+    }
+
+    #[test]
+    fn sqe_wait_any_encoding() {
+        let caps = [CapId(10), CapId::SELF_SYSTEM_RING, CapId::INVALID];
+        let sqe = sqe_wait_any(caps, 5_000_000, 0xCAFE_BABE);
+        assert_eq!(sqe.opcode, opcode::OP_WAIT_ANY);
+        assert_eq!(sqe.opcode, 0x0038);
+        assert_eq!(sqe.flags, 0);
+        assert_eq!(sqe.cap_or_grant, 0);
+        assert_eq!(sqe.user_data, 0xCAFE_BABE);
+        assert_eq!(sqe.args[0], 10);
+        assert_eq!(sqe.args[1], CapId::SELF_SYSTEM_RING.raw() as u64);
+        assert_eq!(sqe.args[2], CapId::INVALID.raw() as u64);
+        assert_eq!(sqe.args[3], 5_000_000);
+
+        let poll_sqe = sqe_wait_any([CapId::SELF_DOMAIN, CapId::INVALID, CapId::INVALID], 0, 7);
+        assert_eq!(poll_sqe.opcode, opcode::OP_WAIT_ANY);
+        assert_eq!(poll_sqe.args[0], CapId::SELF_DOMAIN.raw() as u64);
+        assert_eq!(poll_sqe.args[3], 0);
+        assert_eq!(poll_sqe.user_data, 7);
     }
 }

@@ -30,21 +30,58 @@ fn format_unix_utc(unix_secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} UTC")
 }
 
-pub(super) fn cmd_date<H: ShellHost>(host: &mut H) {
-    match host.wall_clock_unix_secs() {
-        Some(secs) if secs > 0 => {
-            host.write_str(&format!(
-                "{BOLD_WHITE}{}{RESET} {DIM_GRAY}(unix={secs}){RESET}\n",
-                format_unix_utc(secs)
-            ));
+const DEFAULT_SNTP_HOST: &str = "pool.ntp.org";
+
+pub(super) fn cmd_date<H: ShellHost>(host: &mut H, args: &[String]) {
+    if args.is_empty() {
+        match host.wall_clock_unix_secs() {
+            Some(secs) if secs > 0 => {
+                host.write_str(&format!(
+                    "{BOLD_WHITE}{}{RESET} {DIM_GRAY}(unix={secs}){RESET}\n",
+                    format_unix_utc(secs)
+                ));
+            }
+            _ => {
+                let up = format_uptime(host.monotonic_ns());
+                host.write_str(&format!(
+                    "{YELLOW}date:{RESET} hardware RTC unavailable (uptime {up})\n"
+                ));
+            }
         }
-        _ => {
-            let up = format_uptime(host.monotonic_ns());
-            host.write_str(&format!(
-                "{YELLOW}date:{RESET} hardware RTC unavailable (uptime {up})\n"
-            ));
-        }
+        return;
     }
+
+    if args[0] == "--sync" && args.len() <= 2 {
+        let ntp_host = args
+            .get(1)
+            .map(String::as_str)
+            .unwrap_or(DEFAULT_SNTP_HOST);
+        let ip = match resolve_host_or_ipv4(host, ntp_host) {
+            Ok(addr) => addr,
+            Err(msg) => {
+                host.write_str(&format!("{BOLD_RED}date --sync:{RESET} {msg}\n"));
+                return;
+            }
+        };
+        let ip_str = format_ipv4(ip);
+        match host.net_sntp_sync(ip) {
+            Ok(secs) => {
+                host.write_str(&format!(
+                    "{BOLD_GREEN}synced{RESET} via SNTP {BOLD_CYAN}{ntp_host}{RESET} ({ip_str}): {BOLD_WHITE}{}{RESET} {DIM_GRAY}(unix={secs}){RESET}\n",
+                    format_unix_utc(secs)
+                ));
+            }
+            Err(e) => {
+                host.write_str(&format!(
+                    "{BOLD_RED}date --sync:{RESET} SNTP query to {ntp_host} ({ip_str}) failed: {} ({e})\n",
+                    errno_name(e)
+                ));
+            }
+        }
+        return;
+    }
+
+    host.write_str("usage: date [--sync [ntp_host]]\n");
 }
 
 pub(super) fn cmd_net<H: ShellHost>(host: &mut H) {
@@ -171,12 +208,49 @@ pub(super) fn cmd_ping<H: ShellHost>(host: &mut H, args: &[String]) {
 }
 
 pub(super) fn cmd_http<H: ShellHost>(host: &mut H, args: &[String]) {
-    let Some(raw_target) = args.first().map(String::as_str) else {
-        host.write_str("usage: http <http[s]://host[:port][/path] | host[:port] [path]>\n");
+    exec_http_request(host, args, false);
+}
+
+pub(super) fn cmd_https<H: ShellHost>(host: &mut H, args: &[String]) {
+    exec_http_request(host, args, true);
+}
+
+fn exec_http_request<H: ShellHost>(host: &mut H, args: &[String], force_https: bool) {
+    let verb = if force_https { "https" } else { "http" };
+    let mut insecure = false;
+    let mut positional: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+
+    for arg in args {
+        match arg.as_str() {
+            "--insecure" | "-k" => insecure = true,
+            flag if flag.starts_with('-') => {
+                host.write_str(&format!(
+                    "{BOLD_RED}{verb}:{RESET} unknown flag '{flag}' (usage: {verb} [--insecure|-k] <url|host[:port]> [path])\n"
+                ));
+                return;
+            }
+            pos => positional.push(pos),
+        }
+    }
+
+    let Some(&raw_target) = positional.first() else {
+        if force_https {
+            host.write_str("usage: https [--insecure|-k] <https://host[:port][/path] | host[:port] [path]>\n");
+        } else {
+            host.write_str("usage: http [--insecure|-k] <http[s]://host[:port][/path] | host[:port] [path]>\n");
+        }
         return;
     };
 
-    let (is_https, rest) = if let Some(r) = raw_target.strip_prefix("https://") {
+    let (is_https, rest) = if force_https {
+        if raw_target.starts_with("http://") {
+            host.write_str(&format!(
+                "{BOLD_RED}https:{RESET} refusing plaintext 'http://' URL (use 'http' for plaintext)\n"
+            ));
+            return;
+        }
+        (true, raw_target.strip_prefix("https://").unwrap_or(raw_target))
+    } else if let Some(r) = raw_target.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = raw_target.strip_prefix("http://") {
         (false, r)
@@ -194,7 +268,7 @@ pub(super) fn cmd_http<H: ShellHost>(host: &mut H, args: &[String]) {
         Some((h, p)) => match p.parse::<u16>() {
             Ok(port) if port > 0 => (h, port),
             _ => {
-                host.write_str(&format!("{BOLD_RED}http:{RESET} invalid port '{p}'\n"));
+                host.write_str(&format!("{BOLD_RED}{verb}:{RESET} invalid port '{p}'\n"));
                 return;
             }
         },
@@ -204,26 +278,37 @@ pub(super) fn cmd_http<H: ShellHost>(host: &mut H, args: &[String]) {
     let ip = match resolve_host_or_ipv4(host, host_only) {
         Ok(ip) => ip,
         Err(msg) => {
-            host.write_str(&format!("{BOLD_RED}http:{RESET} {msg}\n"));
+            host.write_str(&format!("{BOLD_RED}{verb}:{RESET} {msg}\n"));
             return;
         }
     };
 
-    let path = match (url_path, args.get(1).map(String::as_str)) {
+    let path = match (url_path, positional.get(1).copied()) {
         (Some(p), _) if !p.is_empty() => p,
         (_, Some(p)) if !p.is_empty() => p,
         _ => "/",
     };
 
     let scheme = if is_https { "https" } else { "http" };
+    if is_https && insecure {
+        host.write_str(&format!(
+            "{YELLOW}warning:{RESET} TLS certificate verification disabled (--insecure)\n"
+        ));
+    }
+
     let resp = if is_https {
-        host.net_https_get(ip, port, host_only, path)
+        host.net_https_get_with_opts(ip, port, host_only, path, insecure)
     } else {
         host.net_http_get(ip, port, host_port, path)
     };
 
     match resp {
         Ok(bytes) => {
+            if is_https && !insecure {
+                host.write_str(&format!(
+                    "{DIM_GRAY}[TLS 1.3 strict/verified: https://{host_port}{path}]{RESET}\n"
+                ));
+            }
             if let Some(text) = as_printable_utf8(&bytes) {
                 let mut out = String::with_capacity(text.len() + 1);
                 out.push_str(text);
@@ -244,7 +329,7 @@ pub(super) fn cmd_http<H: ShellHost>(host: &mut H, args: &[String]) {
         }
         Err(e) => {
             host.write_str(&format!(
-                "{BOLD_RED}http:{RESET} GET {scheme}://{host_port}{path} failed: {} ({e})\n",
+                "{BOLD_RED}{verb}:{RESET} GET {scheme}://{host_port}{path} failed: {} ({e})\n",
                 errno_name(e)
             ));
         }

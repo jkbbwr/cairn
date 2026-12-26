@@ -16,8 +16,8 @@ use crate::{
 };
 
 use super::{
-    KNOWN_COMMANDS, format_hex_dump, format_human_size, format_uptime, parse_human_size,
-    parse_u64_auto,
+    JobStatus, KNOWN_COMMANDS, ShellState, format_hex_dump, format_human_size, format_uptime,
+    parse_human_size, parse_u64_auto,
 };
 
 /// Compute default child memory quota proportional to host physical RAM
@@ -560,11 +560,19 @@ pub(super) fn cmd_spawn<H: ShellHost>(
     args: &[String],
     launch_env: &[(&str, &str)],
 ) {
+    let _ = spawn_domain_cmd(host, args, launch_env);
+}
+
+pub(super) fn spawn_domain_cmd<H: ShellHost>(
+    host: &mut H,
+    args: &[String],
+    launch_env: &[(&str, &str)],
+) -> Option<(String, CapId, u32)> {
     if args.is_empty() {
         host.write_str(
             "usage: spawn <elf> [--tier system|user|untrusted] [--quota 4M] [--as <alias>]\n",
         );
-        return;
+        return None;
     }
 
     let mut elf_name: Option<&str> = None;
@@ -578,7 +586,7 @@ pub(super) fn cmd_spawn<H: ShellHost>(
             "--tier" => {
                 let Some(val) = args.get(i + 1) else {
                     host.write_str(&format!("{BOLD_RED}spawn:{RESET} --tier requires a value\n"));
-                    return;
+                    return None;
                 };
                 tier = match val.as_str() {
                     "system" => TrustTier::System,
@@ -588,7 +596,7 @@ pub(super) fn cmd_spawn<H: ShellHost>(
                         host.write_str(&format!(
                             "{BOLD_RED}spawn:{RESET} invalid tier '{other}' (expected system|user|untrusted)\n"
                         ));
-                        return;
+                        return None;
                     }
                 };
                 i += 2;
@@ -596,7 +604,7 @@ pub(super) fn cmd_spawn<H: ShellHost>(
             "--quota" => {
                 let Some(val) = args.get(i + 1) else {
                     host.write_str(&format!("{BOLD_RED}spawn:{RESET} --quota requires a value\n"));
-                    return;
+                    return None;
                 };
                 match parse_human_size(val) {
                     Ok(bytes) if bytes > 0 => quota_bytes = bytes,
@@ -604,7 +612,7 @@ pub(super) fn cmd_spawn<H: ShellHost>(
                         host.write_str(&format!(
                             "{BOLD_RED}spawn:{RESET} invalid quota '{val}' (e.g. 512K, 4M, 0x400000)\n"
                         ));
-                        return;
+                        return None;
                     }
                 }
                 i += 2;
@@ -612,21 +620,21 @@ pub(super) fn cmd_spawn<H: ShellHost>(
             "--as" => {
                 let Some(val) = args.get(i + 1) else {
                     host.write_str(&format!("{BOLD_RED}spawn:{RESET} --as requires an alias\n"));
-                    return;
+                    return None;
                 };
                 alias = Some(val.as_str());
                 i += 2;
             }
             flag if flag.starts_with('-') => {
                 host.write_str(&format!("{BOLD_RED}spawn:{RESET} unknown flag '{flag}'\n"));
-                return;
+                return None;
             }
             pos => {
                 if elf_name.is_some() {
                     host.write_str(&format!(
                         "{BOLD_RED}spawn:{RESET} unexpected extra argument '{pos}'\n"
                     ));
-                    return;
+                    return None;
                 }
                 elf_name = Some(pos);
                 i += 1;
@@ -636,7 +644,7 @@ pub(super) fn cmd_spawn<H: ShellHost>(
 
     let Some(elf) = elf_name else {
         host.write_str(&format!("{BOLD_RED}spawn:{RESET} missing ELF filename\n"));
-        return;
+        return None;
     };
 
     match host.spawn_from_initrd_with_env(elf, alias, tier, quota_bytes, launch_env) {
@@ -648,10 +656,258 @@ pub(super) fn cmd_spawn<H: ShellHost>(
                 format_human_size(quota_bytes)
             );
             host.write_str(&msg);
+            Some((assigned_alias, cap_id, domain_id))
         }
         Err(e) => {
             host.write_str(&format!(
                 "{BOLD_RED}spawn:{RESET} failed to spawn '{elf}': {} ({e})\n",
+                errno_name(e)
+            ));
+            None
+        }
+    }
+}
+
+fn refresh_job_statuses<H: ShellHost>(host: &mut H, state: &mut ShellState) {
+    let domains = host.list_domains();
+    for job in &mut state.jobs {
+        if job.status != JobStatus::Running {
+            continue;
+        }
+        if let Some(dom_id) = job.domain_id {
+            if let Some(d) = domains.iter().find(|d| d.domain_id == dom_id) {
+                match d.state {
+                    2 => job.status = JobStatus::Done(-1),
+                    3 => job.status = JobStatus::Done(0),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn cmd_jobs<H: ShellHost>(host: &mut H, state: &mut ShellState) {
+    refresh_job_statuses(host, state);
+    if state.jobs.is_empty() {
+        host.write_str(&format!("{DIM_GRAY}(no jobs){RESET}\n"));
+        return;
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{BOLD_WHITE}{:<6} {:<11} {:<14} {}{RESET}",
+        "JOB", "STATUS", "DOMAIN", "COMMAND"
+    );
+    for job in &state.jobs {
+        let id_col = format!("[{}]", job.id);
+        let (status_color, status_text) = match job.status {
+            JobStatus::Running => (BOLD_GREEN, String::from("Running")),
+            JobStatus::Done(0) => (DIM_GRAY, String::from("Done(0)")),
+            JobStatus::Done(code) => (YELLOW, format!("Done({code})")),
+            JobStatus::Killed => (BOLD_RED, String::from("Killed")),
+        };
+        let dom_col = match (job.domain_id, job.cap_id) {
+            (Some(d), Some(c)) => format!("dom={d} (@{c})"),
+            (Some(d), None) => format!("dom={d}"),
+            (None, Some(c)) => format!("@{c}"),
+            (None, None) => String::from("-"),
+        };
+        let _ = writeln!(
+            out,
+            "{BOLD_CYAN}{:<6}{RESET} {status_color}{:<11}{RESET} {:<14} {}",
+            id_col, status_text, dom_col, job.command
+        );
+    }
+    host.write_str(&out);
+}
+
+fn parse_job_spec(raw: &str) -> Option<usize> {
+    let digits = raw.strip_prefix('%').unwrap_or(raw);
+    digits.parse::<usize>().ok().filter(|&id| id > 0)
+}
+
+pub(super) fn cmd_fg<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) {
+    refresh_job_statuses(host, state);
+    let job_idx = match args.first().map(String::as_str) {
+        None => state
+            .jobs
+            .iter()
+            .rposition(|j| j.status == JobStatus::Running)
+            .or_else(|| state.jobs.len().checked_sub(1)),
+        Some(spec) => match parse_job_spec(spec) {
+            Some(id) => state.jobs.iter().position(|j| j.id == id),
+            None => {
+                host.write_str(&format!(
+                    "{BOLD_RED}fg:{RESET} invalid job spec '{spec}' (usage: fg [%id])\n"
+                ));
+                return;
+            }
+        },
+    };
+
+    let Some(idx) = job_idx else {
+        if let Some(spec) = args.first() {
+            host.write_str(&format!("{BOLD_RED}fg:{RESET} no such job '{spec}'\n"));
+        } else {
+            host.write_str(&format!("{DIM_GRAY}fg: no active jobs{RESET}\n"));
+        }
+        return;
+    };
+
+    let job = &state.jobs[idx];
+    match job.status {
+        JobStatus::Running => {
+            let dom_info = match (job.domain_id, job.cap_id) {
+                (Some(d), Some(c)) => format!(" (dom={d}, @{c})"),
+                (Some(d), None) => format!(" (dom={d})"),
+                _ => String::new(),
+            };
+            host.write_str(&format!(
+                "{BOLD_GREEN}fg:{RESET} [{}] {}{dom_info}\n",
+                job.id, job.command
+            ));
+        }
+        JobStatus::Done(code) => {
+            host.write_str(&format!(
+                "{DIM_GRAY}fg: [{}] {} already finished (exit {code}){RESET}\n",
+                job.id, job.command
+            ));
+        }
+        JobStatus::Killed => {
+            host.write_str(&format!(
+                "{DIM_GRAY}fg: [{}] {} already killed{RESET}\n",
+                job.id, job.command
+            ));
+        }
+    }
+}
+
+pub(super) fn cmd_kill<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) {
+    let Some(target) = args.first().map(String::as_str) else {
+        host.write_str("usage: kill <%job_id | domain_id | alias | @cap>\n");
+        return;
+    };
+
+    // 1. `%<job_id>` — kill a tracked shell job.
+    if let Some(id_str) = target.strip_prefix('%') {
+        let Ok(job_id) = id_str.parse::<usize>() else {
+            host.write_str(&format!(
+                "{BOLD_RED}kill:{RESET} invalid job id '{target}'\n"
+            ));
+            return;
+        };
+        let Some(idx) = state.jobs.iter().position(|j| j.id == job_id) else {
+            host.write_str(&format!("{BOLD_RED}kill:{RESET} job %{job_id} not found\n"));
+            return;
+        };
+        if state.jobs[idx].status != JobStatus::Running {
+            host.write_str(&format!(
+                "{YELLOW}kill:{RESET} job [{}] is not running\n",
+                job_id
+            ));
+            return;
+        }
+        let dom_opt = state.jobs[idx].domain_id;
+        let cap_opt = state.jobs[idx].cap_id;
+        let cmd_str = state.jobs[idx].command.clone();
+
+        let res = match (dom_opt, cap_opt) {
+            (Some(dom), Some(cap)) => match host.revoke_domain(dom) {
+                Err(cairn_abi::errno::ERR_BADCAP) => host.revoke_cap(CapId(cap)),
+                other => other,
+            },
+            (Some(dom), None) => host.revoke_domain(dom),
+            (None, Some(cap)) => host.revoke_cap(CapId(cap)),
+            (None, None) => Ok(0),
+        };
+
+        match res {
+            Ok(nodes) => {
+                state.jobs[idx].status = JobStatus::Killed;
+                host.write_str(&format!(
+                    "{BOLD_GREEN}killed{RESET} {BOLD_CYAN}[{job_id}]{RESET} {cmd_str} ({nodes} CDT node(s) torn down)\n"
+                ));
+            }
+            Err(e) => {
+                host.write_str(&format!(
+                    "{BOLD_RED}kill:{RESET} [{job_id}] failed: {} ({e})\n",
+                    errno_name(e)
+                ));
+            }
+        }
+        return;
+    }
+
+    // 2. Numeric `<domain_id>` — invoke `host.revoke_domain(domain_id)` directly.
+    if let Ok(dom_id) = target.parse::<u32>() {
+        let fallback_cap = state
+            .jobs
+            .iter()
+            .find(|j| j.domain_id == Some(dom_id) && j.status == JobStatus::Running)
+            .and_then(|j| j.cap_id);
+        let res = match host.revoke_domain(dom_id) {
+            Err(cairn_abi::errno::ERR_BADCAP) => match fallback_cap {
+                Some(cap) => host.revoke_cap(CapId(cap)),
+                None => Err(cairn_abi::errno::ERR_BADCAP),
+            },
+            other => other,
+        };
+        match res {
+            Ok(nodes) => {
+                for job in &mut state.jobs {
+                    if job.domain_id == Some(dom_id) && job.status == JobStatus::Running {
+                        job.status = JobStatus::Killed;
+                    }
+                }
+                host.write_str(&format!(
+                    "{BOLD_GREEN}killed{RESET} domain {BOLD_CYAN}{dom_id}{RESET} ({nodes} CDT node(s) torn down)\n"
+                ));
+            }
+            Err(e) => {
+                host.write_str(&format!(
+                    "{BOLD_RED}kill:{RESET} domain {dom_id} failed: {} ({e})\n",
+                    errno_name(e)
+                ));
+            }
+        }
+        return;
+    }
+
+    // 3. Domain alias or `@cap` handle.
+    let domains = host.list_domains();
+    let (label, cap_id) = match resolve_cap_target(Some(target), &domains) {
+        Ok(v) => v,
+        Err(msg) => {
+            host.write_str(&format!("{BOLD_RED}kill:{RESET} {msg}\n"));
+            return;
+        }
+    };
+    let dom_match = domains
+        .iter()
+        .find(|d| d.cap_id == cap_id.raw())
+        .map(|d| d.domain_id);
+    let res = match dom_match {
+        Some(dom_id) => host.revoke_domain(dom_id),
+        None => host.revoke_cap(cap_id),
+    };
+    match res {
+        Ok(nodes) => {
+            for job in &mut state.jobs {
+                let matches = job.cap_id == Some(cap_id.raw())
+                    || (dom_match.is_some() && job.domain_id == dom_match);
+                if matches && job.status == JobStatus::Running {
+                    job.status = JobStatus::Killed;
+                }
+            }
+            host.write_str(&format!(
+                "{BOLD_GREEN}killed{RESET} {BOLD_CYAN}{label}{RESET} (@{}): {nodes} CDT node(s) torn down\n",
+                cap_id.raw()
+            ));
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}kill:{RESET} {label} (@{}) denied: {} ({e})\n",
+                cap_id.raw(),
                 errno_name(e)
             ));
         }

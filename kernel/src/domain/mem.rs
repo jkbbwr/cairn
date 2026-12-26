@@ -91,24 +91,44 @@ impl KernelRuntime {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
         let mod_idx = sqe.args[0] as usize;
-        let dst_va = sqe.args[1];
+        let requested_va = sqe.args[1];
         let Some(&file) = self.modules.get(mod_idx) else {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
         };
         let size = file.size as usize;
         if size == 0 {
-            if let Err(e) = validate_user_va_range(dst_va, PAGE_SIZE as u64) {
-                return Cqe::simple(sqe.user_data, e, 0);
+            if requested_va != 0 {
+                if let Err(e) = validate_user_va_range(requested_va, PAGE_SIZE as u64) {
+                    return Cqe::simple(sqe.user_data, e, 0);
+                }
             }
-            return Cqe::simple(sqe.user_data, 0, 0);
+            return Cqe {
+                user_data: sqe.user_data,
+                result: 0,
+                flags: 0,
+                aux32: 0,
+                aux64: requested_va,
+            };
         }
         let pages = size.saturating_add(PAGE_SIZE - 1) / PAGE_SIZE;
         let Some(total_map_bytes) = (pages as u64).checked_mul(PAGE_SIZE as u64) else {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
         };
-        if let Err(e) = validate_user_va_range(dst_va, total_map_bytes) {
-            return Cqe::simple(sqe.user_data, e, 0);
-        }
+        let auto_allocated = requested_va == 0;
+        let dst_va = if auto_allocated {
+            let entropy = crate::arch::monotonic_ns()
+                ^ (self.domains[domain_idx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ sqe.user_data;
+            match self.domains[domain_idx].alloc_auto_va(total_map_bytes, entropy) {
+                Ok(va) => va,
+                Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+            }
+        } else {
+            if let Err(e) = validate_user_va_range(requested_va, total_map_bytes) {
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+            requested_va
+        };
 
         let ro_flags = MapFlags::USER | MapFlags::READ;
         if (file.address as usize & 0xFFF) == 0 {
@@ -121,6 +141,9 @@ impl KernelRuntime {
                         let _ = self.domains[domain_idx]
                             .vspace
                             .unmap_page(dst_va + (r * PAGE_SIZE) as u64);
+                    }
+                    if auto_allocated {
+                        self.domains[domain_idx].free_auto_va(dst_va, total_map_bytes);
                     }
                     return Cqe::simple(sqe.user_data, e, 0);
                 }
@@ -135,6 +158,9 @@ impl KernelRuntime {
                             .vspace
                             .unmap_page(dst_va + (r * PAGE_SIZE) as u64);
                         frame::free_frame(prev_pa);
+                    }
+                    if auto_allocated {
+                        self.domains[domain_idx].free_auto_va(dst_va, total_map_bytes);
                     }
                     return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
                 };
@@ -156,6 +182,9 @@ impl KernelRuntime {
                             .unmap_page(dst_va + (r * PAGE_SIZE) as u64);
                         frame::free_frame(prev_pa);
                     }
+                    if auto_allocated {
+                        self.domains[domain_idx].free_auto_va(dst_va, total_map_bytes);
+                    }
                     return Cqe::simple(sqe.user_data, e, 0);
                 }
                 allocated.push(pa);
@@ -163,7 +192,13 @@ impl KernelRuntime {
             self.domains[domain_idx].owned_frames.extend(allocated);
         }
 
-        Cqe::simple(sqe.user_data, file.size as i64, 0)
+        Cqe {
+            user_data: sqe.user_data,
+            result: file.size as i64,
+            flags: 0,
+            aux32: 0,
+            aux64: dst_va,
+        }
     }
 
     pub(super) fn op_mem_alloc(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
@@ -238,12 +273,12 @@ impl KernelRuntime {
     pub(super) fn op_mem_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
         let mem_cap = CapId(sqe.cap_or_grant);
         let target_dom_cap = CapId(sqe.args[0] as u32);
-        let dst_va = sqe.args[1];
+        let requested_va = sqe.args[1];
         let map_rights = sqe.args[2] as u32;
         let page_offset = (sqe.args[3] & 0xFFFF_FFFF) as usize;
         let page_count_raw = (sqe.args[3] >> 32) as usize;
 
-        if dst_va == 0 || (dst_va & 0xFFF) != 0 {
+        if requested_va != 0 && (requested_va & 0xFFF) != 0 {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
         }
 
@@ -300,9 +335,21 @@ impl KernelRuntime {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
         }
         let map_bytes = (count * PAGE_SIZE) as u64;
-        if let Err(e) = validate_user_va_range(dst_va, map_bytes) {
-            return Cqe::simple(sqe.user_data, e, 0);
-        }
+        let auto_allocated = requested_va == 0;
+        let dst_va = if auto_allocated {
+            let entropy = crate::arch::monotonic_ns()
+                ^ (self.domains[tidx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ sqe.user_data;
+            match self.domains[tidx].alloc_auto_va(map_bytes, entropy) {
+                Ok(va) => va,
+                Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+            }
+        } else {
+            if let Err(e) = validate_user_va_range(requested_va, map_bytes) {
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+            requested_va
+        };
 
         let mut flags = MapFlags::USER;
         if (map_rights & cap_rights::READ) != 0 {
@@ -316,22 +363,39 @@ impl KernelRuntime {
         }
 
         let pages = &self.memory_objects[mem_idx].pages;
-        let vspace = &mut self.domains[tidx].vspace;
-        for i in 0..count {
-            let va = dst_va + (i * PAGE_SIZE) as u64;
-            let pa = pages[page_offset + i];
-            if let Err(e) = vspace.map_page(va, pa, flags) {
-                for r in 0..i {
-                    let _ = vspace.unmap_page(dst_va + (r * PAGE_SIZE) as u64);
+        let map_res: Result<(), i64> = {
+            let vspace = &mut self.domains[tidx].vspace;
+            let mut res = Ok(());
+            for i in 0..count {
+                let va = dst_va + (i * PAGE_SIZE) as u64;
+                let pa = pages[page_offset + i];
+                if let Err(e) = vspace.map_page(va, pa, flags) {
+                    for r in 0..i {
+                        let _ = vspace.unmap_page(dst_va + (r * PAGE_SIZE) as u64);
+                    }
+                    res = Err(e);
+                    break;
                 }
-                return Cqe::simple(sqe.user_data, e, 0);
             }
+            res
+        };
+        if let Err(e) = map_res {
+            if auto_allocated {
+                self.domains[tidx].free_auto_va(dst_va, map_bytes);
+            }
+            return Cqe::simple(sqe.user_data, e, 0);
         }
 
         if tidx != domain_idx {
             crate::arch::tlb_shootdown_all();
         }
-        Cqe::simple(sqe.user_data, map_bytes as i64, 0)
+        Cqe {
+            user_data: sqe.user_data,
+            result: map_bytes as i64,
+            flags: 0,
+            aux32: 0,
+            aux64: dst_va,
+        }
     }
 
     pub(super) fn op_mem_unmap(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
@@ -370,6 +434,7 @@ impl KernelRuntime {
                 .vspace
                 .unmap_page(va + (p * PAGE_SIZE) as u64);
         }
+        self.domains[tidx].free_auto_va(va, len);
         VSpace::flush_asid(asid);
         crate::arch::tlb_shootdown_all();
         Cqe::simple(sqe.user_data, errno::OK, 0)
