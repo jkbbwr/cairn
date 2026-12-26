@@ -9,6 +9,7 @@ use core::slice;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cairn_abi::{Sqe, errno, opcode};
+use cairn_svc::proc::decode_fs_dir_entry;
 use cairn_svc::{
     LaunchPropValue, WireReader, decode_store_obj_summary, decode_store_tag_pair,
 };
@@ -28,6 +29,18 @@ unsafe fn ptr_len_to_str<'a>(ptr: *const c_char, len: usize) -> Result<&'a str, 
         return Err(errno::ERR_INVAL);
     }
     let bytes = unsafe { slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    core::str::from_utf8(bytes).map_err(|_| errno::ERR_INVAL)
+}
+
+#[inline]
+unsafe fn bytes_ptr_len_to_str<'a>(ptr: *const u8, len: usize) -> Result<&'a str, i64> {
+    if len == 0 {
+        return Ok("");
+    }
+    if ptr.is_null() {
+        return Err(errno::ERR_INVAL);
+    }
+    let bytes = unsafe { slice::from_raw_parts(ptr, len) };
     core::str::from_utf8(bytes).map_err(|_| errno::ERR_INVAL)
 }
 
@@ -128,6 +141,28 @@ fn format_store_query_records(raw: &[u8], out: Option<&mut [u8]>) -> Result<usiz
             w.push_byte(b'=');
             w.push_str(v);
         }
+        w.push_byte(b'\n');
+    }
+    if w.overflowed {
+        Err(errno::ERR_OVERFLOW)
+    } else {
+        Ok(w.total)
+    }
+}
+
+/// Decodes wire-encoded `FS_LIST_DIR` records into newline-delimited UTF-8 lines:
+/// `"<name>\t<dir|file>\t<size>\n"`.
+fn format_fs_list_dir_records(raw: &[u8], out: Option<&mut [u8]>) -> Result<usize, i64> {
+    let mut r = WireReader::new(raw);
+    let count = r.read_u16().ok_or(errno::ERR_INVAL)? as usize;
+    let mut w = OutWriter::new(out);
+    for _ in 0..count {
+        let entry = decode_fs_dir_entry(&mut r).ok_or(errno::ERR_INVAL)?;
+        w.push_str(entry.name);
+        w.push_byte(b'\t');
+        w.push_str(if entry.is_dir { "dir" } else { "file" });
+        w.push_byte(b'\t');
+        w.push_u64(entry.size);
         w.push_byte(b'\n');
     }
     if w.overflowed {
@@ -350,6 +385,180 @@ pub unsafe extern "C" fn cairn_store_rollback(label_ptr: *const c_char, label_le
             Err(e) => e,
         }
     })
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem directory & metadata L0 C ABI (`cairn.proc.v1`)
+// ---------------------------------------------------------------------------
+
+/// Creates a directory at `path` via `cairn.proc.v1` (`FS_MKDIR`).
+///
+/// Returns `0` (`CAIRN_OK`) on success or a negative Cairn error code.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cairn_fs_mkdir(path_ptr: *const u8, path_len: usize) -> i64 {
+    if path_len == 0 {
+        return errno::ERR_INVAL;
+    }
+    let Ok(path) = (unsafe { bytes_ptr_len_to_str(path_ptr, path_len) }) else {
+        return errno::ERR_INVAL;
+    };
+    RUNTIME.with_lock(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return errno::ERR_INVAL;
+        };
+        let Some(pc) = state.proc.as_mut() else {
+            return errno::ERR_NOSYS;
+        };
+        match pc.fs_mkdir(state.rt.sys(), path) {
+            Ok(()) => errno::OK,
+            Err(e) => e,
+        }
+    })
+}
+
+/// Removes a file or empty directory at `path` via `cairn.proc.v1` (`FS_REMOVE`).
+///
+/// Returns `0` (`CAIRN_OK`) on success or a negative Cairn error code.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cairn_fs_remove(path_ptr: *const u8, path_len: usize) -> i64 {
+    if path_len == 0 {
+        return errno::ERR_INVAL;
+    }
+    let Ok(path) = (unsafe { bytes_ptr_len_to_str(path_ptr, path_len) }) else {
+        return errno::ERR_INVAL;
+    };
+    RUNTIME.with_lock(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return errno::ERR_INVAL;
+        };
+        let Some(pc) = state.proc.as_mut() else {
+            return errno::ERR_NOSYS;
+        };
+        match pc.fs_remove(state.rt.sys(), path) {
+            Ok(()) => errno::OK,
+            Err(e) => e,
+        }
+    })
+}
+
+/// Queries file/directory metadata for `path` via `cairn.proc.v1` (`FS_STAT`).
+///
+/// Writes directory flag (`1` = directory, `0` = regular file) into `*out_is_dir`
+/// and byte size into `*out_size` when those pointers are non-null.
+/// Returns `0` (`CAIRN_OK`) if `path` exists, or a negative Cairn error code if absent
+/// or on error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cairn_fs_stat(
+    path_ptr: *const u8,
+    path_len: usize,
+    out_is_dir: *mut u8,
+    out_size: *mut u64,
+) -> i64 {
+    if path_len == 0 {
+        return errno::ERR_INVAL;
+    }
+    let Ok(path) = (unsafe { bytes_ptr_len_to_str(path_ptr, path_len) }) else {
+        return errno::ERR_INVAL;
+    };
+    let stat_res = RUNTIME.with_lock(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return Err(errno::ERR_INVAL);
+        };
+        let Some(pc) = state.proc.as_mut() else {
+            return Err(errno::ERR_NOSYS);
+        };
+        pc.fs_stat(state.rt.sys(), path)
+    });
+
+    match stat_res {
+        Ok(st) if st.exists => {
+            if !out_is_dir.is_null() {
+                unsafe {
+                    out_is_dir.write(u8::from(st.is_dir));
+                }
+            }
+            if !out_size.is_null() {
+                unsafe {
+                    out_size.write(st.size);
+                }
+            }
+            errno::OK
+        }
+        Ok(_) => {
+            if !out_is_dir.is_null() {
+                unsafe {
+                    out_is_dir.write(0);
+                }
+            }
+            if !out_size.is_null() {
+                unsafe {
+                    out_size.write(0);
+                }
+            }
+            errno::ERR_INVAL
+        }
+        Err(e) => e,
+    }
+}
+
+/// Lists directory entries at `path` via `cairn.proc.v1` (`FS_LIST_DIR`).
+///
+/// Formats newline-delimited UTF-8 records `"name\tdir|file\tsize\n"` into
+/// `out_buf[0..out_cap]`.
+///
+/// - Passing `out_buf == NULL` and `out_cap == 0` returns the total formatted byte
+///   length without copying.
+/// - Returns bytes written (`>= 0`), `CAIRN_ERR_OVERFLOW` if truncated, `CAIRN_ERR_NOSYS`
+///   if no supervisor channel is attached, or another negative Cairn error code.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cairn_fs_list_dir(
+    path_ptr: *const u8,
+    path_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    if path_len == 0 {
+        return errno::ERR_INVAL;
+    }
+    let Ok(path) = (unsafe { bytes_ptr_len_to_str(path_ptr, path_len) }) else {
+        return errno::ERR_INVAL;
+    };
+    if out_cap > 0 && out_buf.is_null() {
+        return errno::ERR_INVAL;
+    }
+
+    let mut wire_buf = [0u8; 4096];
+    let wire_len = RUNTIME.with_lock(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return Err(errno::ERR_INVAL);
+        };
+        let Some(pc) = state.proc.as_mut() else {
+            return Err(errno::ERR_NOSYS);
+        };
+        let max_len = (pc.slab().slot_size() as usize).min(wire_buf.len());
+        if max_len == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        pc.fs_list_dir(state.rt.sys(), path, &mut wire_buf[..max_len])
+    });
+
+    let n = match wire_len {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+
+    let out_opt = if out_buf.is_null() {
+        None
+    } else if out_cap == 0 {
+        Some(&mut [][..])
+    } else {
+        Some(unsafe { slice::from_raw_parts_mut(out_buf, out_cap) })
+    };
+
+    match format_fs_list_dir_records(&wire_buf[..n], out_opt) {
+        Ok(written) => written as i64,
+        Err(e) => e,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1017,6 +1226,7 @@ mod tests {
     use crate::{cairn_app_init, cairn_domain_id};
     use cairn_abi::{ActiveBitmap, CapId, ConsumerControl, Cqe, ProducerControl, RingConsumer};
     use cairn_rt::UserBootstrap;
+    use cairn_svc::proc::encode_fs_dir_entry;
     use cairn_svc::{
         LAUNCH_SLAB_SLOT_IDX, LaunchProp, WireWriter, encode_launch_block_with_props,
         encode_store_obj_summary,
@@ -1055,6 +1265,101 @@ mod tests {
             Err(errno::ERR_OVERFLOW)
         );
         assert_eq!(&tiny, &expected[..8]);
+    }
+
+    #[test]
+    fn fs_list_dir_formatting_and_null_overflow_guards() {
+        let mut wire = [0u8; 256];
+        let mut w = WireWriter::new(&mut wire);
+        assert!(w.write_u16(3));
+        assert!(encode_fs_dir_entry(&mut w, "bin", true, 4096));
+        assert!(encode_fs_dir_entry(&mut w, "notes.txt", false, 512));
+        assert!(encode_fs_dir_entry(&mut w, "empty", false, 0));
+        let wire_len = w.finish();
+
+        let expected = b"bin\tdir\t4096\nnotes.txt\tfile\t512\nempty\tfile\t0\n";
+        let size_only = format_fs_list_dir_records(&wire[..wire_len], None).unwrap();
+        assert_eq!(size_only, expected.len());
+
+        let mut out = [0u8; 128];
+        let written = format_fs_list_dir_records(&wire[..wire_len], Some(&mut out)).unwrap();
+        assert_eq!(&out[..written], expected);
+
+        let mut tiny = [0u8; 10];
+        assert_eq!(
+            format_fs_list_dir_records(&wire[..wire_len], Some(&mut tiny)),
+            Err(errno::ERR_OVERFLOW)
+        );
+        assert_eq!(&tiny, &expected[..10]);
+
+        // Empty directory wire payload formats to 0 bytes cleanly even into an empty slice.
+        let empty_dir_wire = 0u16.to_le_bytes();
+        assert_eq!(format_fs_list_dir_records(&empty_dir_wire, None), Ok(0));
+        assert_eq!(
+            format_fs_list_dir_records(&empty_dir_wire, Some(&mut [])),
+            Ok(0)
+        );
+        // Truncated wire payload is rejected.
+        assert_eq!(
+            format_fs_list_dir_records(&wire[..wire_len - 1], None),
+            Err(errno::ERR_INVAL)
+        );
+
+        // Null, zero-length, non-UTF-8, and null-with-nonzero-cap guards.
+        let path = b"/ext4/demo";
+        let bad_utf8 = [0xFFu8, 0xFEu8];
+        let mut is_dir = 0u8;
+        let mut size = 0u64;
+
+        assert_eq!(unsafe { cairn_fs_mkdir(ptr::null(), 5) }, errno::ERR_INVAL);
+        assert_eq!(
+            unsafe { cairn_fs_mkdir(path.as_ptr(), 0) },
+            errno::ERR_INVAL
+        );
+        assert_eq!(
+            unsafe { cairn_fs_mkdir(bad_utf8.as_ptr(), bad_utf8.len()) },
+            errno::ERR_INVAL
+        );
+
+        assert_eq!(unsafe { cairn_fs_remove(ptr::null(), 5) }, errno::ERR_INVAL);
+        assert_eq!(
+            unsafe { cairn_fs_remove(path.as_ptr(), 0) },
+            errno::ERR_INVAL
+        );
+        assert_eq!(
+            unsafe { cairn_fs_remove(bad_utf8.as_ptr(), bad_utf8.len()) },
+            errno::ERR_INVAL
+        );
+
+        assert_eq!(
+            unsafe { cairn_fs_stat(ptr::null(), 5, &mut is_dir, &mut size) },
+            errno::ERR_INVAL
+        );
+        assert_eq!(
+            unsafe { cairn_fs_stat(path.as_ptr(), 0, &mut is_dir, &mut size) },
+            errno::ERR_INVAL
+        );
+        assert_eq!(
+            unsafe { cairn_fs_stat(bad_utf8.as_ptr(), bad_utf8.len(), ptr::null_mut(), ptr::null_mut()) },
+            errno::ERR_INVAL
+        );
+
+        assert_eq!(
+            unsafe { cairn_fs_list_dir(ptr::null(), 5, out.as_mut_ptr(), out.len()) },
+            errno::ERR_INVAL
+        );
+        assert_eq!(
+            unsafe { cairn_fs_list_dir(path.as_ptr(), 0, out.as_mut_ptr(), out.len()) },
+            errno::ERR_INVAL
+        );
+        assert_eq!(
+            unsafe { cairn_fs_list_dir(bad_utf8.as_ptr(), bad_utf8.len(), out.as_mut_ptr(), out.len()) },
+            errno::ERR_INVAL
+        );
+        assert_eq!(
+            unsafe { cairn_fs_list_dir(path.as_ptr(), path.len(), ptr::null_mut(), 16) },
+            errno::ERR_INVAL
+        );
     }
 
     #[test]

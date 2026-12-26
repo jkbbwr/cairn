@@ -626,6 +626,11 @@ namespace store {
 
 namespace fs {
 
+struct Stat {
+    bool is_dir;
+    uint64_t size;
+};
+
 [[nodiscard]] inline Result<size_t> read(const char *path, Span<uint8_t> buf) noexcept {
     int64_t rc = cairn_fs_read(path, buf.data(), buf.size());
     if (rc < 0) {
@@ -644,6 +649,49 @@ namespace fs {
 
 [[nodiscard]] inline Result<void> write(const char *path, StrView data) noexcept {
     return write(path, data.as_bytes());
+}
+
+[[nodiscard]] inline Result<void> mkdir(StrView path) noexcept {
+    int64_t rc = cairn_fs_mkdir(path.data(), path.size());
+    if (rc < 0) {
+        return Result<void>::err(rc);
+    }
+    return Result<void>::ok();
+}
+
+[[nodiscard]] inline Result<void> remove(StrView path) noexcept {
+    int64_t rc = cairn_fs_remove(path.data(), path.size());
+    if (rc < 0) {
+        return Result<void>::err(rc);
+    }
+    return Result<void>::ok();
+}
+
+[[nodiscard]] inline Result<Stat> stat(StrView path) noexcept {
+    uint8_t is_dir = 0U;
+    uint64_t size = 0U;
+    int64_t rc = cairn_fs_stat(path.data(), path.size(), &is_dir, &size);
+    if (rc < 0) {
+        return Result<Stat>::err(rc);
+    }
+    return Result<Stat>::ok(Stat{is_dir != 0U, size});
+}
+
+[[nodiscard]] inline bool exists(StrView path) noexcept {
+    return cairn_fs_stat(path.data(), path.size(), nullptr, nullptr) == CAIRN_OK;
+}
+
+/*
+ * Lists directory entries at `path` into `out` as newline-delimited UTF-8 records
+ * `"name\tdir|file\tsize\n"`. Pass an empty default `Span<uint8_t>{}` to query
+ * total formatted byte length without copying.
+ */
+[[nodiscard]] inline Result<size_t> list_dir(StrView path, Span<uint8_t> out) noexcept {
+    int64_t rc = cairn_fs_list_dir(path.data(), path.size(), out.data(), out.size());
+    if (rc < 0) {
+        return Result<size_t>::err(rc);
+    }
+    return Result<size_t>::ok(static_cast<size_t>(rc));
 }
 
 } // namespace fs

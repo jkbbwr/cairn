@@ -104,6 +104,10 @@ pub const abi = struct {
 
     pub extern fn cairn_fs_read(path: [*:0]const u8, buf: ?[*]u8, cap: usize) callconv(.c) i64;
     pub extern fn cairn_fs_write(path: [*:0]const u8, data: ?[*]const u8, len: usize) callconv(.c) i64;
+    pub extern fn cairn_fs_mkdir(path_ptr: ?[*]const u8, path_len: usize) callconv(.c) i64;
+    pub extern fn cairn_fs_remove(path_ptr: ?[*]const u8, path_len: usize) callconv(.c) i64;
+    pub extern fn cairn_fs_stat(path_ptr: ?[*]const u8, path_len: usize, out_is_dir: ?*u8, out_size: ?*u64) callconv(.c) i64;
+    pub extern fn cairn_fs_list_dir(path_ptr: ?[*]const u8, path_len: usize, out_buf: ?[*]u8, out_cap: usize) callconv(.c) i64;
 
     pub extern fn cairn_net_resolve(host_ptr: ?[*]const u8, host_len: usize, out_ip4: ?[*]u8) callconv(.c) i64;
     pub extern fn cairn_tcp_connect(ip4: ?[*]const u8, port: u16) callconv(.c) i64;
@@ -325,8 +329,14 @@ pub const store = struct {
     }
 };
 
-/// Filesystem file access (`cairn.proc.v1`).
+/// Filesystem file, directory, and metadata access (`cairn.proc.v1`).
 pub const fs = struct {
+    /// File or directory metadata returned by `fs.stat`.
+    pub const Stat = struct {
+        is_dir: bool,
+        size: u64,
+    };
+
     /// Reads file at `path` into `buf`, returning the populated subslice.
     pub fn read(path: [:0]const u8, buf: []u8) Error![]u8 {
         const ptr: ?[*]u8 = if (buf.len == 0) null else buf.ptr;
@@ -338,6 +348,44 @@ pub const fs = struct {
     pub fn write(path: [:0]const u8, data: []const u8) Error!void {
         const ptr: ?[*]const u8 = if (data.len == 0) null else data.ptr;
         return checkVoid(abi.cairn_fs_write(path.ptr, ptr, data.len));
+    }
+
+    /// Creates a directory at `path`.
+    pub fn mkdir(path: []const u8) Error!void {
+        if (path.len == 0) return Error.InvalidArgument;
+        return checkVoid(abi.cairn_fs_mkdir(path.ptr, path.len));
+    }
+
+    /// Removes a file or empty directory at `path`.
+    pub fn remove(path: []const u8) Error!void {
+        if (path.len == 0) return Error.InvalidArgument;
+        return checkVoid(abi.cairn_fs_remove(path.ptr, path.len));
+    }
+
+    /// Queries metadata (`is_dir`, `size`) for `path`.
+    pub fn stat(path: []const u8) Error!Stat {
+        if (path.len == 0) return Error.InvalidArgument;
+        var is_dir: u8 = 0;
+        var size: u64 = 0;
+        try checkVoid(abi.cairn_fs_stat(path.ptr, path.len, &is_dir, &size));
+        return .{
+            .is_dir = is_dir != 0,
+            .size = size,
+        };
+    }
+
+    /// Returns `true` if a file or directory exists at `path`.
+    pub fn exists(path: []const u8) bool {
+        if (path.len == 0) return false;
+        return abi.cairn_fs_stat(path.ptr, path.len, null, null) == 0;
+    }
+
+    /// Lists directory entries at `path` into `buf` as newline-delimited UTF-8
+    /// records `"name\tdir|file\tsize\n"`, returning the populated subslice.
+    pub fn listDir(path: []const u8, buf: []u8) Error![]u8 {
+        if (path.len == 0) return Error.InvalidArgument;
+        const n = try checkSize(abi.cairn_fs_list_dir(path.ptr, path.len, buf.ptr, buf.len));
+        return buf[0..n];
     }
 };
 

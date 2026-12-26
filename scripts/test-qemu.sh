@@ -92,6 +92,7 @@ run_arch() {
     RUSTFLAGS="-C relocation-model=pic" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-fb-svc -p cairn-term -p cairn-linux-emu --target "$TARGET"
     "$ROOT_DIR/scripts/build-sdk-examples.sh" "$ARCH"
     "$ROOT_DIR/scripts/build-micropython.sh" "$ARCH"
+    "$ROOT_DIR/scripts/build-linux-guest.sh" "$ARCH"
 
     local BIN_DIR="$ROOT_DIR/target/$TARGET/debug"
     local INITRD_STAGE="$ROOT_DIR/build/initrd-stage-$ARCH"
@@ -135,6 +136,7 @@ run_arch() {
     cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-cpp.elf" "$INITRD_STAGE/hello-cpp"
     cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-zig.elf" "$INITRD_STAGE/hello-zig"
     cp "$ROOT_DIR/build/sdk-bins-$ARCH/python.elf" "$INITRD_STAGE/python"
+    cp "$ROOT_DIR/build/linux-guest-$ARCH/hello-linux.elf" "$INITRD_STAGE/hello-linux"
     strip_initrd_debug "$INITRD_STAGE"
     COPYFILE_DISABLE=1 tar --format=ustar -cf "$INITRD_TAR" -C "$INITRD_STAGE" .
 

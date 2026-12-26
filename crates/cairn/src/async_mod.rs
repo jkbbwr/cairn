@@ -14,7 +14,7 @@ use core::fmt;
 use core::future::Future;
 use core::pin::{Pin, pin};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use cairn_abi::{CapId, errno};
@@ -876,6 +876,181 @@ pub fn select2<A: Future, B: Future>(a: A, b: B) -> Select2<A, B> {
 }
 
 // ---------------------------------------------------------------------------
+// Variadic zero-alloc macros: `cairn::join!` and `cairn::select!`
+// ---------------------------------------------------------------------------
+
+/// Rotating branch-start counter used by [`select!`] so no branch starves across repeated polls.
+#[doc(hidden)]
+#[inline]
+pub fn __select_next_start(branch_count: usize) -> usize {
+    static SELECT_ROTATION: AtomicUsize = AtomicUsize::new(0);
+    if branch_count <= 1 {
+        return 0;
+    }
+    SELECT_ROTATION.fetch_add(1, Ordering::Relaxed) % branch_count
+}
+
+/// Poll any number of futures concurrently on the stack and return a tuple of their outputs once
+/// every branch has completed.
+///
+/// Evaluates all future expressions once, pins each future on the stack via `core::pin::pin!`,
+/// stores each result in an `Option<_>`, and polls all still-pending branches inside
+/// `core::future::poll_fn` with zero heap allocation and zero `unsafe`.
+///
+/// # Example
+/// ```ignore
+/// let (a, b, c) = cairn::join!(fut1, fut2, fut3);
+/// ```
+#[macro_export]
+macro_rules! join {
+    () => {
+        ()
+    };
+    (@bind [] [$(($fut:ident, $out:ident),)*]) => {{
+        ::core::future::poll_fn(|cx| {
+            let mut __all_done = true;
+            $(
+                if $out.is_none() {
+                    match ::core::future::Future::poll($fut.as_mut(), cx) {
+                        ::core::task::Poll::Ready(__val) => {
+                            $out = ::core::option::Option::Some(__val);
+                        }
+                        ::core::task::Poll::Pending => {
+                            __all_done = false;
+                        }
+                    }
+                }
+            )*
+            if __all_done {
+                ::core::task::Poll::Ready((
+                    $(
+                        $out.take().expect("cairn::join! completed branch missing output"),
+                    )*
+                ))
+            } else {
+                ::core::task::Poll::Pending
+            }
+        })
+        .await
+    }};
+    (@bind [$head:expr $(, $tail:expr)*] [$($acc:tt)*]) => {{
+        let mut fut = ::core::pin::pin!(::core::future::IntoFuture::into_future($head));
+        let mut out = ::core::option::Option::None;
+        $crate::join!(@bind [$($tail),*] [$($acc)* (fut, out),])
+    }};
+    ($($fut:expr),+ $(,)?) => {
+        $crate::join!(@bind [$($fut),+] [])
+    };
+}
+
+/// Race any number of futures concurrently on the stack and execute the handler for whichever
+/// branch completes first, dropping all losing futures cleanly before running the handler.
+///
+/// Uses a rotating starting index across polls and invocations so no branch starves, with zero
+/// heap allocation and zero `unsafe`.
+///
+/// # Example
+/// ```ignore
+/// cairn::select! {
+///     res = fut1 => { handle_a(res); },
+///     val = fut2 => handle_b(val),
+///     _   = fut3 => { handle_timeout(); }
+/// }
+/// ```
+#[macro_export]
+macro_rules! select {
+    () => {
+        ::core::compile_error!("cairn::select! requires at least one branch")
+    };
+
+    // Internal parser: normalize `pat = expr => body` branches (braced or unbraced, optional commas).
+    (@parse [$($acc:tt)*] $pat:pat = $fut:expr => $body:block, $($rest:tt)*) => {
+        $crate::select!(@parse [$($acc)* ($pat, $fut, $body),] $($rest)*)
+    };
+    (@parse [$($acc:tt)*] $pat:pat = $fut:expr => $body:block $($rest:tt)*) => {
+        $crate::select!(@parse [$($acc)* ($pat, $fut, $body),] $($rest)*)
+    };
+    (@parse [$($acc:tt)*] $pat:pat = $fut:expr => $body:expr, $($rest:tt)*) => {
+        $crate::select!(@parse [$($acc)* ($pat, $fut, $body),] $($rest)*)
+    };
+    (@parse [$($acc:tt)*] $pat:pat = $fut:expr => $body:expr) => {
+        $crate::select!(@parse [$($acc)* ($pat, $fut, $body),])
+    };
+    (@parse [$($acc:tt)+]) => {
+        $crate::select!(@outer [0usize] [$($acc)+] [])
+    };
+
+    // Phase 1: allocate outer-scope branch indices and `Option<_>` output slots so that all
+    // pinned branch futures drop cleanly before the winning branch handler runs.
+    (@outer [$idx:expr] [($pat:pat, $fut:expr, $body:tt), $($rest:tt)*] [$($acc:tt)*]) => {{
+        let idx: usize = $idx;
+        let mut out = ::core::option::Option::None;
+        $crate::select!(@outer [idx + 1usize] [$($rest)*] [$($acc)* (idx, out, $pat, $fut, $body),])
+    }};
+    (@outer [$count:expr] [] [$(($bidx:ident, $out:ident, $pat:pat, $fut:expr, $body:tt),)*]) => {{
+        let __count: usize = $count;
+        let __winner: usize = {
+            $crate::select!(@poll [__count] [$(($bidx, $out, $fut),)*] [])
+        };
+        match __winner {
+            $(
+                __k if __k == $bidx => {
+                    #[allow(irrefutable_let_patterns)]
+                    let $pat = $out
+                        .take()
+                        .expect("cairn::select! winning branch missing output")
+                    else {
+                        ::core::panic!("cairn::select! pattern did not match winning branch output")
+                    };
+                    $body
+                }
+            )*
+            _ => ::core::unreachable!("cairn::select! invalid winning branch index"),
+        }
+    }};
+
+    // Phase 2: pin every branch future on the stack inside the inner scope and poll fairly.
+    (@poll [$count:ident] [($bidx:ident, $out:ident, $fut:expr), $($rest:tt)*] [$($pinned:tt)*]) => {{
+        let mut fut_pin = ::core::pin::pin!(::core::future::IntoFuture::into_future($fut));
+        $crate::select!(@poll [$count] [$($rest)*] [$($pinned)* ($bidx, $out, fut_pin),])
+    }};
+    (@poll [$count:ident] [] [$(($bidx:ident, $out:ident, $fut_pin:ident),)*]) => {{
+        let mut __poll_start: usize = $crate::task::__select_next_start($count);
+        ::core::future::poll_fn(|cx| {
+            let __start = __poll_start;
+            __poll_start = __poll_start.wrapping_add(1);
+            let mut __offset: usize = 0;
+            while __offset < $count {
+                let __idx = __start.wrapping_add(__offset) % $count;
+                match __idx {
+                    $(
+                        __k if __k == $bidx => {
+                            if let ::core::task::Poll::Ready(__val) =
+                                ::core::future::Future::poll($fut_pin.as_mut(), cx)
+                            {
+                                $out = ::core::option::Option::Some(__val);
+                                return ::core::task::Poll::Ready($bidx);
+                            }
+                        }
+                    )*
+                    _ => ::core::unreachable!("cairn::select! invalid branch index"),
+                }
+                __offset += 1;
+            }
+            ::core::task::Poll::Pending
+        })
+        .await
+    }};
+
+    // Public entry point.
+    ($($tokens:tt)+) => {
+        $crate::select!(@parse [] $($tokens)+)
+    };
+}
+
+pub use crate::{join, select};
+
+// ---------------------------------------------------------------------------
 // Single-domain async MPSC channel (`AsyncChannel`, `channel`, `bounded_channel`)
 // ---------------------------------------------------------------------------
 
@@ -1493,5 +1668,286 @@ mod tests {
         assert_eq!(ok_res, Ok(()));
         assert_eq!(sel_res, Either::Right(()));
         assert!(with_executor(|e| e.timers.is_empty() && e.cap_waits.is_empty()));
+    }
+
+    #[test]
+    fn join_macro_two_three_four_futures_interleaving() {
+        // 0 and 1 branch edge cases.
+        let (empty, single) = block_on(async {
+            let e = crate::join!();
+            let s = crate::join!(async {
+                yield_now().await;
+                7u8
+            },);
+            (e, s)
+        });
+        assert_eq!(empty, ());
+        assert_eq!(single, (7u8,));
+
+        // 2 branches interleaving across yield_now().
+        let log2 = Rc::new(RefCell::new(Vec::new()));
+        let l2a = Rc::clone(&log2);
+        let l2b = Rc::clone(&log2);
+        let res2 = block_on(async move {
+            crate::join!(
+                async move {
+                    l2a.borrow_mut().push("a1");
+                    yield_now().await;
+                    l2a.borrow_mut().push("a2");
+                    10u32
+                },
+                async move {
+                    l2b.borrow_mut().push("b1");
+                    yield_now().await;
+                    l2b.borrow_mut().push("b2");
+                    "two"
+                },
+            )
+        });
+        assert_eq!(res2, (10u32, "two"));
+        assert_eq!(*log2.borrow(), vec!["a1", "b1", "a2", "b2"]);
+
+        // 3 branches with heterogeneous output types and staggered yields.
+        let log3 = Rc::new(RefCell::new(Vec::new()));
+        let l3a = Rc::clone(&log3);
+        let l3b = Rc::clone(&log3);
+        let l3c = Rc::clone(&log3);
+        let res3 = block_on(async move {
+            crate::join!(
+                async move {
+                    l3a.borrow_mut().push(1);
+                    yield_now().await;
+                    l3a.borrow_mut().push(4);
+                    100i32
+                },
+                async move {
+                    l3b.borrow_mut().push(2);
+                    yield_now().await;
+                    l3b.borrow_mut().push(5);
+                    yield_now().await;
+                    l3b.borrow_mut().push(7);
+                    true
+                },
+                async move {
+                    l3c.borrow_mut().push(3);
+                    yield_now().await;
+                    l3c.borrow_mut().push(6);
+                    "three"
+                }
+            )
+        });
+        assert_eq!(res3, (100i32, true, "three"));
+        assert_eq!(*log3.borrow(), vec![1, 2, 3, 4, 5, 6, 7]);
+
+        // 4 branches interleaving across multiple yields.
+        let log4 = Rc::new(RefCell::new(Vec::new()));
+        let a = Rc::clone(&log4);
+        let b = Rc::clone(&log4);
+        let c = Rc::clone(&log4);
+        let d = Rc::clone(&log4);
+        let res4 = block_on(async move {
+            crate::join!(
+                async move {
+                    a.borrow_mut().push(1);
+                    yield_now().await;
+                    a.borrow_mut().push(5);
+                    1u8
+                },
+                async move {
+                    b.borrow_mut().push(2);
+                    yield_now().await;
+                    b.borrow_mut().push(6);
+                    2u16
+                },
+                async move {
+                    c.borrow_mut().push(3);
+                    yield_now().await;
+                    c.borrow_mut().push(7);
+                    3u32
+                },
+                async move {
+                    d.borrow_mut().push(4);
+                    yield_now().await;
+                    d.borrow_mut().push(8);
+                    4u64
+                },
+            )
+        });
+        assert_eq!(res4, (1u8, 2u16, 3u32, 4u64));
+        assert_eq!(*log4.borrow(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn select_macro_two_three_four_branches_and_drops_losers() {
+        struct DropFlag(Rc<core::cell::Cell<bool>>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        // 2 branches: earliest wins, losing future is dropped BEFORE handler executes.
+        let loser_dropped = Rc::new(core::cell::Cell::new(false));
+        let ld = Rc::clone(&loser_dropped);
+        let win2 = block_on(async move {
+            let ld_check = Rc::clone(&ld);
+            crate::select! {
+                v = async {
+                    yield_now().await;
+                    42u32
+                } => {
+                    assert!(ld_check.get(), "losing future must be dropped before handler runs");
+                    v + 1
+                }
+                _ = async move {
+                    let _guard = DropFlag(ld);
+                    sleep_ms(5_000).await;
+                    0u32
+                } => 0u32,
+            }
+        });
+        assert_eq!(win2, 43u32);
+        assert!(loser_dropped.get());
+        assert!(with_executor(|e| e.timers.is_empty()));
+
+        // 3 branches: middle branch finishes earliest (mixed braced/unbraced syntax, optional commas).
+        let win3 = block_on(async {
+            crate::select! {
+                _ = sleep_ms(100) => "slow_a",
+                v = async {
+                    sleep_ms(10).await;
+                    "fast_b"
+                } => {
+                    v
+                }
+                _ = sleep_ms(50) => "slow_c"
+            }
+        });
+        assert_eq!(win3, "fast_b");
+        assert!(with_executor(|e| e.timers.is_empty()));
+
+        // 4 branches: 4th branch completes first and all 3 losing futures drop cleanly.
+        let d1 = Rc::new(core::cell::Cell::new(false));
+        let d2 = Rc::new(core::cell::Cell::new(false));
+        let d3 = Rc::new(core::cell::Cell::new(false));
+        let d1c = Rc::clone(&d1);
+        let d2c = Rc::clone(&d2);
+        let d3c = Rc::clone(&d3);
+        let win4 = block_on(async move {
+            crate::select! {
+                _ = async move { let _g = DropFlag(d1c); sleep_ms(40).await; } => 1,
+                _ = async move { let _g = DropFlag(d2c); sleep_ms(30).await; } => 2,
+                _ = async move { let _g = DropFlag(d3c); sleep_ms(20).await; } => 3,
+                val = async { sleep_ms(5).await; 400usize } => val + 4,
+            }
+        });
+        assert_eq!(win4, 404);
+        assert!(d1.get() && d2.get() && d3.get());
+        assert!(with_executor(|e| e.timers.is_empty()));
+    }
+
+    #[test]
+    fn select_macro_pattern_destructuring_and_borrow_release() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Pair {
+            left: u32,
+            right: &'static str,
+        }
+
+        let mut counter = 10u32;
+        let out = block_on(async {
+            let res = crate::select! {
+                (a, mut b) = async {
+                    yield_now().await;
+                    (3u32, 4u32)
+                } => {
+                    b += a;
+                    counter += b;
+                    b
+                }
+                Pair { left, right } = async {
+                    sleep_ms(100).await;
+                    Pair { left: 1, right: "late" }
+                } => {
+                    let _ = right;
+                    left
+                }
+            };
+
+            let res2 = crate::select! {
+                Pair { left, right } = async {
+                    Pair { left: counter, right: "ok" }
+                } => (left, right),
+                _ = sleep_ms(100) => (0, "timeout"),
+            };
+            (res, res2)
+        });
+
+        assert_eq!(out, (7, (17, "ok")));
+    }
+
+    #[test]
+    fn select_macro_races_sleep_ms_vs_channel_recv() {
+        // Case 1: channel message arrives before timeout -> recv wins.
+        let recv_won = block_on(async {
+            let (tx, mut rx) = channel::<&'static str>();
+            let _producer = spawn(async move {
+                sleep_ms(10).await;
+                let _ = tx.send("hello").await;
+            });
+
+            crate::select! {
+                Some(msg) = rx.recv() => msg,
+                _ = sleep_ms(100) => "timeout",
+            }
+        });
+        assert_eq!(recv_won, "hello");
+        assert!(with_executor(|e| e.timers.is_empty()));
+
+        // Case 2: sender is slower than timeout -> sleep_ms wins, rx borrow released afterward.
+        let (timeout_won, late_msg) = block_on(async {
+            let (tx, mut rx) = channel::<&'static str>();
+            let _producer = spawn(async move {
+                sleep_ms(80).await;
+                let _ = tx.send("late").await;
+            });
+
+            let first = crate::select! {
+                msg = rx.recv() => msg.unwrap_or("closed"),
+                _ = sleep_ms(15) => "timeout",
+            };
+            // Losing `rx.recv()` future was dropped, so `rx` can be used again immediately.
+            let second = rx.recv().await;
+            (first, second)
+        });
+        assert_eq!(timeout_won, "timeout");
+        assert_eq!(late_msg, Some("late"));
+        assert!(with_executor(|e| e.timers.is_empty()));
+    }
+
+    #[test]
+    fn select_macro_fair_rotation_prevents_starvation() {
+        let counts = block_on(async {
+            // Also verify 1-branch select! and prelude/task re-export paths.
+            let single = crate::prelude::select! {
+                v = async { 41u32 } => v + 1
+            };
+            assert_eq!(single, 42u32);
+            let joined = crate::prelude::join!(core::future::ready(1u8), core::future::ready(2u8));
+            assert_eq!(joined, (1u8, 2u8));
+
+            let mut wins = [0usize; 3];
+            for _ in 0..30 {
+                let idx = crate::task::select! {
+                    _ = core::future::ready(()) => 0usize,
+                    _ = core::future::ready(()) => 1usize,
+                    _ = core::future::ready(()) => 2usize,
+                };
+                wins[idx] += 1;
+            }
+            wins
+        });
+
+        assert_eq!(counts, [10, 10, 10]);
     }
 }

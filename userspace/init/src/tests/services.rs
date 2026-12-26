@@ -1571,6 +1571,147 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
         store_res?;
     }
 
+    // 8. Live Layer-2 foreign binary compatibility (`linux-emu`) executing an unmodified
+    //    static Linux `musl` ELF64 (`hello-linux`) inside a strictly sandboxed
+    //    `TrustTier::Untrusted` child domain via `OP_SYSCALL_TRAP_REGISTER` / `OP_SYSCALL_REPLY`.
+    {
+        let linux_emu_elf = archive
+            .find("linux-emu")
+            .or_else(|| archive.find("linux-emu.elf"))
+            .ok_or("missing linux-emu ELF in initrd.tar")?;
+        cairn_check_eq!(
+            cairn_std::elf::cairn_abi_layer(linux_emu_elf),
+            cairn_std::elf::CairnAbiLayer::CompatL2,
+            "linux-emu binary missing .rodata.cairn.abi compat-l2 marker"
+        );
+
+        let hello_linux_elf = archive
+            .find("hello-linux")
+            .or_else(|| archive.find("hello-linux.elf"))
+            .ok_or("missing hello-linux static Linux ELF in initrd.tar")?;
+
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        ensure_dma_buffer_at(sys, next_ud, BLK2_DMA_VA)
+            .map_err(|_| "OP_ANON_RANGE_ADD for BLK2 DMA buffer (L2 CI) failed")?;
+        let drv2 =
+            VirtioBlkDriver::probe_nth(sys, next_ud, 2, BLK2_BAR_VA, BLK2_DMA_VA, BLK2_IOVA)
+                .map_err(|_| "VirtioBlkDriver::probe_nth(blk2, L2 CI) failed")?;
+        let mut store = CairnStore::open_or_format(drv2)
+            .map_err(|_| "CairnStore::open_or_format(blk2, L2 CI) failed")?;
+
+        let l2_res: Result<(), &'static str> = (|| {
+            let _ = store
+                .put_named("hello-linux", &[("tag", "linux")], hello_linux_elf)
+                .map_err(|_| "store.put_named(hello-linux) failed")?;
+
+            let mut captured = Vec::new();
+            let res = {
+                let mut io = CaptureProcIo {
+                    capture_stdout: Some(&mut captured),
+                    console_slab,
+                    store: Some(&mut store),
+                    ext4: None,
+                    fat: None,
+                };
+                run_proc_program(
+                    sys,
+                    next_ud,
+                    linux_emu_elf,
+                    &["hello-linux", "cairn-l2"],
+                    &[],
+                    CAP_EXEC_TEST_QUOTA,
+                    TrustTier::User,
+                    false,
+                    &mut io,
+                )
+                .map_err(|_| "launching linux-emu ELF failed")?
+            };
+
+            if !captured.is_empty() {
+                if let Ok(s) = core::str::from_utf8(&captured) {
+                    use core::fmt::Write as _;
+                    let mut con = cairn_test::Console::new(sys, console_slab, next_ud);
+                    let _ = con.write_str("[linux-emu] live guest stdout:\n");
+                    let _ = con.write_str(s);
+                    con.flush();
+                }
+            }
+
+            cairn_check!(
+                !res.faulted && !res.timed_out,
+                "linux-emu faulted or timed out executing hello-linux"
+            );
+            cairn_check_eq!(res.exit_code, 0, "linux-emu hello-linux exited non-zero");
+
+            let text =
+                core::str::from_utf8(&captured).map_err(|_| "linux-emu stdout not UTF-8")?;
+            cairn_check!(
+                text.contains("hello from unmodified static Linux musl ELF!"),
+                "linux-emu stdout missing musl guest banner"
+            );
+            cairn_check!(
+                text.contains("Linux 6.6.0-cairn"),
+                "linux-emu stdout missing Cairn Layer-2 uname output"
+            );
+            cairn_check!(
+                text.contains("argv[0] : hello-linux") && text.contains("argv[1] : cairn-l2"),
+                "linux-emu stdout missing guest argv delivery"
+            );
+            Ok(())
+        })();
+
+        let shut_res = store.into_inner().shutdown_and_unmap(sys, next_ud);
+        l2_res?;
+        shut_res.map_err(|_| "blk2 shutdown_and_unmap (L2 CI) failed")?;
+    }
+
+    // 9. Live standalone graphical terminal (`term --demo`) verification:
+    //    `MemoryObject` zero-copy pixel surface + ANSI SGR rasterization + dirty-rect checksum.
+    {
+        let term_elf = archive
+            .find("term")
+            .or_else(|| archive.find("term.elf"))
+            .ok_or("missing term ELF in initrd.tar")?;
+
+        let mut captured = Vec::new();
+        let res = {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            let mut io = CaptureProcIo {
+                capture_stdout: Some(&mut captured),
+                console_slab,
+                store: None,
+                ext4: None,
+                fat: None,
+            };
+            run_proc_program(
+                sys,
+                next_ud,
+                term_elf,
+                &["--demo"],
+                &[],
+                CAP_EXEC_TEST_QUOTA,
+                TrustTier::User,
+                false,
+                &mut io,
+            )
+            .map_err(|_| "launching term --demo ELF failed")?
+        };
+        cairn_check!(
+            !res.faulted && !res.timed_out,
+            "term --demo faulted or timed out"
+        );
+        cairn_check_eq!(res.exit_code, 0, "term --demo exited non-zero");
+
+        let text = core::str::from_utf8(&captured).map_err(|_| "term --demo stdout not UTF-8")?;
+        cairn_check!(
+            text.contains("80x25 cells (640x400 px BGRX8888)")
+                && text.contains("frame0 dirty=")
+                && text.contains("frame1 dirty=")
+                && text.contains("checksum=0x"),
+            "term --demo stdout missing expected geometry/dirty-rect/checksum output"
+        );
+    }
+
     Ok(())
 }
 

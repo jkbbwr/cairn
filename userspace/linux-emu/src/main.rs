@@ -178,7 +178,11 @@ fn run_guest(
         }
     };
 
-    // 5. Launch child primary VCore at ELF `e_entry` with Linux `initial_sp`.
+    // 5. Initialize emulator state BEFORE starting the child VCore so its `now_ns()`
+    //    seed query (`submit_sync`) can never race with and discard an early `SYSCALL_TRAP` CQE.
+    let mut emu = LinuxEmuState::new(child_dom_id.max(2));
+
+    // 6. Launch child primary VCore at ELF `e_entry` with Linux `initial_sp`.
     let start_cqe = submit_sys_sqe(
         Sqe {
             opcode: opcode::OP_VCORE_START,
@@ -193,8 +197,7 @@ fn run_guest(
         return Err("OP_VCORE_START failed");
     }
 
-    // 6. Trap-and-emulate supervisor event loop.
-    let mut emu = LinuxEmuState::new(child_dom_id.max(2));
+    // 7. Trap-and-emulate supervisor event loop.
     let exit_code = loop {
         let cqe = match next_child_event(&mut pending) {
             Some(ev) => ev,

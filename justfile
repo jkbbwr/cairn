@@ -26,6 +26,10 @@ build-libc arch="all":
 shell arch="aarch64":
     ./scripts/run-shell.sh {{arch}}
 
+# Launch interactive graphical Cairn OS (VirtIO-GPU + VirtIO-Input + serial) in QEMU
+gui arch="aarch64":
+    ./scripts/run-gui.sh {{arch}}
+
 # Build kernel + all userspace ELFs for a single architecture
 build arch="aarch64":
     #!/usr/bin/env bash

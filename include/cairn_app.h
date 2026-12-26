@@ -154,6 +154,29 @@ int64_t  cairn_fs_read(const char *path, uint8_t *buf, size_t cap);
 /* Writes `/ext4/...` file. Returns 0 or negative errno. */
 int64_t  cairn_fs_write(const char *path, const uint8_t *data, size_t len);
 
+/* Creates a directory at `path`. Returns 0 or negative errno. */
+int64_t  cairn_fs_mkdir(const char *path_ptr, size_t path_len);
+
+/* Removes a file or empty directory at `path`. Returns 0 or negative errno. */
+int64_t  cairn_fs_remove(const char *path_ptr, size_t path_len);
+
+/*
+ * Queries file/directory metadata for `path`. Writes directory flag (`1` = dir, `0` = file)
+ * into `*out_is_dir` and byte size into `*out_size` when non-NULL.
+ * Returns 0 if `path` exists, or a negative Cairn errno if absent or on error.
+ */
+int64_t  cairn_fs_stat(const char *path_ptr, size_t path_len,
+                       uint8_t *out_is_dir, uint64_t *out_size);
+
+/*
+ * Lists directory entries at `path` as newline-delimited UTF-8 records
+ * `"name\tdir|file\tsize\n"` into `out_buf[0..out_cap]`. Passing `out_buf == NULL`
+ * and `out_cap == 0` queries total formatted byte length without copying.
+ * Returns bytes written or negative errno (`CAIRN_ERR_OVERFLOW` if truncated).
+ */
+int64_t  cairn_fs_list_dir(const char *path_ptr, size_t path_len,
+                           uint8_t *out_buf, size_t out_cap);
+
 /* Convenience NUL-terminated C-string `cairn-store` inline helpers. */
 CAIRN_MAYBE_UNUSED static inline int64_t cairn_store_query_str(
     const char *filter, uint8_t *out_buf, size_t out_cap) {
@@ -182,6 +205,25 @@ CAIRN_MAYBE_UNUSED static inline int64_t cairn_store_snap_create_str(const char 
 
 CAIRN_MAYBE_UNUSED static inline int64_t cairn_store_rollback_str(const char *label) {
     return cairn_store_rollback(label, cairn_cstr_len_(label));
+}
+
+/* Convenience NUL-terminated C-string filesystem inline helpers. */
+CAIRN_MAYBE_UNUSED static inline int64_t cairn_fs_mkdir_str(const char *path) {
+    return cairn_fs_mkdir(path, cairn_cstr_len_(path));
+}
+
+CAIRN_MAYBE_UNUSED static inline int64_t cairn_fs_remove_str(const char *path) {
+    return cairn_fs_remove(path, cairn_cstr_len_(path));
+}
+
+CAIRN_MAYBE_UNUSED static inline int64_t cairn_fs_stat_str(
+    const char *path, uint8_t *out_is_dir, uint64_t *out_size) {
+    return cairn_fs_stat(path, cairn_cstr_len_(path), out_is_dir, out_size);
+}
+
+CAIRN_MAYBE_UNUSED static inline int64_t cairn_fs_list_dir_str(
+    const char *path, uint8_t *out_buf, size_t out_cap) {
+    return cairn_fs_list_dir(path, cairn_cstr_len_(path), out_buf, out_cap);
 }
 
 /* -------------------------------------------------------------------------

@@ -98,7 +98,7 @@ pub mod prelude {
     pub use crate::std::alloc::{Box, String, ToString, Vec, VecDeque, format, vec};
     pub use crate::std::cap::{CapId, LaunchGrant, TrustTier, cap_rights};
     pub use crate::std::env::{EnvValue, FromEnv};
-    pub use crate::{eprint, eprintln, print, println};
+    pub use crate::{eprint, eprintln, join, print, println, select};
 }
 
 #[cfg(test)]
