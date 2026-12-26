@@ -1,23 +1,18 @@
 #![no_std]
 #![no_main]
 
-//! Cairn OS standalone system monitor (`top.elf`).
+//! Cairn OS standalone `btop`/`htop`-style system monitor (`top.elf`).
 //!
 //! Snapshots Ring-0's live `SystemTelemetryPage` via `cairn::std::sys::telemetry()` and
-//! renders Cairn's `htop`-style per-CPU and `Mem`/`Slb`/`Qsb` resource header.
+//! renders rounded Unicode panels, per-CPU load bars, live CPU/SQPOLL sparklines, pause,
+//! refresh rate stepping, and keybindings help via [`cairn_sh::TopState`].
 
 use cairn::prelude::*;
-use cairn::std::{env, io, sys, time};
-use cairn_sh::top_ui::render_htop_header_sized;
-use cairn_sh::{ShellCpuStat, ShellSystemTelemetry};
+use cairn::std::{config, env, io, sys, time};
+use cairn_sh::{ShellCpuStat, ShellSystemTelemetry, TopAction, TopState};
 
-const REFRESH_INTERVAL_NS: u64 = 500_000_000;
-const POLL_SLICE_NS: u64 = 25_000_000;
-const MAX_POLL_SLICES: usize = 20;
-
+const POLL_SLICE_MS: u64 = 25;
 const USAGE: &str = "usage: top [--once | -1 | -n]";
-const FOOTER: &str =
-    "Standalone top.elf — refreshing every 500ms (press 'q' or Ctrl+C to exit)\n";
 
 fn to_shell_telemetry(t: &sys::SystemTelemetry) -> ShellSystemTelemetry {
     ShellSystemTelemetry {
@@ -53,16 +48,6 @@ fn to_shell_telemetry(t: &sys::SystemTelemetry) -> ShellSystemTelemetry {
     }
 }
 
-fn poll_exit_key() -> bool {
-    let mut buf = [0u8; 32];
-    match io::read_stdin(&mut buf) {
-        Ok(n) if n > 0 => buf[..n]
-            .iter()
-            .any(|&b| matches!(b, b'q' | b'Q' | 0x03)),
-        _ => false,
-    }
-}
-
 #[cairn::main(heap = "1M")]
 fn main() -> Result<()> {
     let mut single_shot = false;
@@ -78,35 +63,34 @@ fn main() -> Result<()> {
     }
 
     if single_shot {
-        let cur = to_shell_telemetry(&sys::telemetry()?);
-        let mut raw = String::with_capacity(1024);
-        render_htop_header_sized(
-            &cur,
-            None,
-            cur.active_domains as usize,
-            io::DEFAULT_TERM_COLS,
-            &mut raw,
-        );
+        let mut state = TopState::new(io::DEFAULT_TERM_COLS, io::DEFAULT_TERM_ROWS);
+        state.push_telemetry(Some(to_shell_telemetry(&sys::telemetry()?)));
+        let mut raw = String::with_capacity(2048);
+        state.render(None, 0, &[], &mut raw);
+        raw.push_str("\x1b[?25h\n");
         io::write_raw(io::to_crlf(&raw).as_bytes())?;
         return Ok(());
     }
 
     let probe = io::probe_terminal_size();
-    let term_cols = probe.cols;
+    let mut state = TopState::new(probe.cols, probe.rows);
+    if let Some(ms) = config::get_int("top.refresh_ms") {
+        // Step toward configured refresh cadence (`+` faster, `-` slower).
+        while ms < state.refresh_ms() as i64 && state.refresh_ms() > 100 {
+            state.handle_byte(b'+', &[]);
+        }
+        while ms > state.refresh_ms() as i64 && state.refresh_ms() < 2000 {
+            state.handle_byte(b'-', &[]);
+        }
+    }
+    let mut raw = String::with_capacity(probe.cols * probe.rows + 1024);
+    let mut in_buf = [0u8; 32];
 
-    let mut prev: Option<ShellSystemTelemetry> = None;
     loop {
-        let cur = to_shell_telemetry(&sys::telemetry()?);
-        let mut raw = String::with_capacity(1024);
-        raw.push_str("\x1b[2J\x1b[H");
-        render_htop_header_sized(
-            &cur,
-            prev.as_ref(),
-            cur.active_domains as usize,
-            term_cols,
-            &mut raw,
-        );
-        raw.push_str(FOOTER);
+        if !state.paused {
+            state.push_telemetry(Some(to_shell_telemetry(&sys::telemetry()?)));
+        }
+        state.render(None, 0, &[], &mut raw);
 
         if io::write_raw(io::to_crlf(&raw).as_bytes()).is_err() {
             break;
@@ -114,27 +98,44 @@ fn main() -> Result<()> {
         if probe.exit_requested {
             break;
         }
-        prev = Some(cur);
 
         let start = time::now_ns();
-        let end = start.saturating_add(REFRESH_INTERVAL_NS);
+        let interval_ns = state.refresh_ms().saturating_mul(1_000_000);
+        let end = start.saturating_add(interval_ns);
+        let max_slices = (state.refresh_ms() / POLL_SLICE_MS).max(1) as usize;
         let mut should_exit = false;
+        let mut immediate_redraw = false;
 
-        for _ in 0..MAX_POLL_SLICES {
-            if poll_exit_key() {
-                should_exit = true;
-                break;
+        for _ in 0..max_slices {
+            if let Ok(n) = io::read_stdin(&mut in_buf)
+                && n > 0
+            {
+                for &b in &in_buf[..n] {
+                    match state.handle_byte(b, &[]) {
+                        TopAction::Exit => {
+                            should_exit = true;
+                            break;
+                        }
+                        TopAction::Continue { redraw } => {
+                            immediate_redraw |= redraw;
+                        }
+                        TopAction::Revoke { .. } => {}
+                    }
+                }
+                if should_exit || immediate_redraw {
+                    break;
+                }
             }
             let now = time::now_ns();
             if start > 0 && now >= end {
                 break;
             }
-            let remaining = if start > 0 {
-                end.saturating_sub(now).min(POLL_SLICE_NS)
+            let remaining_ms = if start > 0 {
+                (end.saturating_sub(now) / 1_000_000).clamp(1, POLL_SLICE_MS)
             } else {
-                POLL_SLICE_NS
+                POLL_SLICE_MS
             };
-            time::sleep_ns(remaining.max(1));
+            time::sleep_ms(remaining_ms);
         }
 
         if should_exit {
@@ -142,5 +143,6 @@ fn main() -> Result<()> {
         }
     }
 
+    let _ = io::write_raw(b"\x1b[?25h\r\n");
     Ok(())
 }

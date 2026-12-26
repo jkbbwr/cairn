@@ -30,8 +30,11 @@ pub mod error;
 pub mod rt;
 pub mod std_mod;
 
-/// Idiomatic high-level Cairn standard library (`cairn::std::{io, env, fs, store, sys, time, process, cap, alloc}`).
+/// Idiomatic high-level Cairn standard library (`cairn::std::{io, env, config, fs, store, sys, time, process, cap, alloc}`).
 pub use std_mod as std;
+
+/// Re-exported typed launch property value from [`crate::std::config`].
+pub use std_mod::config::Value as ConfigValue;
 
 /// Attribute macro marking a Cairn OS userspace application entry point (`#[cairn::main]`).
 pub use cairn_macros::main;
@@ -92,16 +95,22 @@ pub mod prelude {
     pub use crate::error::{Error, ExitCode, Result, Termination, errno_name};
     pub use crate::std::alloc::{Box, String, ToString, Vec, VecDeque, format, vec};
     pub use crate::std::cap::{CapId, LaunchGrant, TrustTier, cap_rights};
+    pub use crate::std::config::Value as ConfigValue;
     pub use crate::{eprint, eprintln, print, println};
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::ConfigValue;
     use crate::error::{Error, ExitCode, Termination, errno_name};
+    use crate::std::config::{self, Value};
     use crate::std::fs::cap_utf8_slice;
     use crate::std::io::{parse_cpr_response, to_crlf};
     use crate::std::sys::{iommu_kind_name, kmsg_subsys_name, parse_kmsg_subsys, pci_class_short};
-    use cairn_abi::{errno, iommu_kind, kmsg_subsys};
+    use cairn_abi::{CapId, errno, iommu_kind, kmsg_subsys};
+    use cairn_svc::proc::{
+        LaunchProp, LaunchPropValue, LaunchView, encode_launch_block_with_props,
+    };
 
     #[test]
     fn error_and_termination_exit_codes() {
@@ -153,5 +162,75 @@ mod tests {
         assert_eq!(pci_class_short(0x01, 0x08), "NVMe");
         assert_eq!(pci_class_short(0x02, 0x00), "Eth");
         assert_eq!(pci_class_short(0x08, 0x06), "IOMMU");
+    }
+
+    #[test]
+    fn config_value_accessors_display_and_launch_conversion() {
+        let s: ConfigValue = Value::Str(alloc::string::String::from("dark"));
+        assert_eq!(s.as_str(), Some("dark"));
+        assert_eq!(s.as_int(), None);
+        assert_eq!(s.as_bool(), None);
+        assert_eq!(s.as_cap(), None);
+        assert_eq!(alloc::format!("{s}"), "dark");
+
+        let i = Value::Int(-42);
+        assert_eq!(i.as_str(), None);
+        assert_eq!(i.as_int(), Some(-42));
+        assert_eq!(i.as_bool(), None);
+        assert_eq!(i.as_cap(), None);
+        assert_eq!(alloc::format!("{i}"), "-42");
+
+        let b = Value::Bool(true);
+        assert_eq!(b.as_bool(), Some(true));
+        assert_eq!(b.as_int(), None);
+        assert_eq!(alloc::format!("{b}"), "true");
+
+        let c = Value::Cap(CapId(17));
+        assert_eq!(c.as_cap(), Some(CapId(17)));
+        assert_eq!(c.as_str(), None);
+        assert_eq!(alloc::format!("{c}"), "cap(17)");
+
+        // Round-trip from encoded LaunchBlock properties into config::Value.
+        let mut buf = [0u8; 4096];
+        encode_launch_block_with_props(
+            &mut buf,
+            0,
+            &["demo"],
+            &[],
+            &[
+                LaunchProp {
+                    key: "theme",
+                    value: LaunchPropValue::Str("dark"),
+                },
+                LaunchProp {
+                    key: "offset",
+                    value: LaunchPropValue::Int(-42),
+                },
+                LaunchProp {
+                    key: "ansi",
+                    value: LaunchPropValue::Bool(true),
+                },
+                LaunchProp {
+                    key: "broker",
+                    value: LaunchPropValue::Cap(CapId(17)),
+                },
+            ],
+        )
+        .expect("encode launch block with props");
+
+        let view = LaunchView::parse(&buf).expect("parse launch block");
+        assert_eq!(Value::from(view.prop_by_key("theme").unwrap()), s);
+        assert_eq!(Value::from(view.prop_by_key("offset").unwrap()), i);
+        assert_eq!(Value::from(view.prop_by_key("ansi").unwrap()), b);
+        assert_eq!(Value::from(view.prop_by_key("broker").unwrap()), c);
+
+        // Without an initialized Cairn runtime, config accessors return empty/None safely.
+        assert_eq!(config::count(), 0);
+        assert!(config::all().is_empty());
+        assert_eq!(config::get("theme"), None);
+        assert_eq!(config::get_str("theme"), None);
+        assert_eq!(config::get_int("offset"), None);
+        assert_eq!(config::get_bool("ansi"), None);
+        assert_eq!(config::get_cap("broker"), None);
     }
 }

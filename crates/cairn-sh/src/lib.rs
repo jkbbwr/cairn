@@ -30,8 +30,9 @@ pub use commands::{KNOWN_COMMANDS, exec_command, format_hex_dump, parse_human_si
 pub use editor::{CompletionContext, EditEvent, LineEditor, MAX_HISTORY};
 pub use highlight::{render_highlighted, render_highlighted_with_programs};
 pub use top_ui::{
-    DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS, TerminalProbe, parse_cpr_response, probe_terminal_size,
-    probe_terminal_size_checked, render_htop_header, render_htop_header_sized,
+    DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS, TerminalProbe, TopAction, TopSort, TopState,
+    parse_cpr_response, probe_terminal_size, probe_terminal_size_checked, render_htop_header,
+    render_htop_header_sized,
 };
 
 /// Snapshot of global hardware and kernel runtime statistics returned by [`ShellHost::sys_info`].
@@ -405,12 +406,35 @@ pub trait ShellHost {
         Err(errno::ERR_NOSYS)
     }
 
-    /// Attempt to run a standalone `.elf` program matching `name` with `args` in an isolated domain.
+    /// Attempt to run a standalone program matching `name` with `args` in an isolated domain.
     ///
-    /// Returns `Ok(None)` when no matching `.elf` exists, or `Ok(Some(exit_code))` once it finishes.
+    /// Returns `Ok(None)` when no matching program exists, or `Ok(Some(exit_code))` once it finishes.
     fn exec_program(&mut self, name: &str, args: &[&str]) -> Result<Option<i64>, i64> {
         let _ = (name, args);
         Ok(None)
+    }
+
+    /// Attempt to run a standalone program with explicit scoped launch properties
+    /// (`key -> value` pairs encoded into `LaunchBlock` — zero ambient inheritance).
+    fn exec_program_with_props(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        props: &[(&str, &str)],
+    ) -> Result<Option<i64>, i64> {
+        let _ = props;
+        self.exec_program(name, args)
+    }
+
+    /// Current wall-clock UTC Unix timestamp in seconds from hardware RTC, if available.
+    fn wall_clock_unix_secs(&mut self) -> Option<u64> {
+        None
+    }
+
+    /// Fill `dst` with cryptographic hardware entropy bytes (e.g. from `virtio-rng-pci`).
+    fn random_bytes(&mut self, dst: &mut [u8]) -> Result<usize, i64> {
+        let _ = dst;
+        Err(errno::ERR_NOSYS)
     }
 
     // --- Actions ---

@@ -8,6 +8,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod proto;
+pub mod sntp;
 pub mod stack;
 pub mod virtio_net;
 
@@ -18,6 +19,10 @@ pub use proto::{
     TCP_ACK, TCP_FIN, TCP_HEADER_LEN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader, UDP_HEADER_LEN,
     UdpHeader, checksum16, encode_eth, encode_icmp_echo, encode_ipv4, encode_tcp, encode_udp,
     parse_icmp_echo, parse_ipv4, parse_tcp, parse_udp, transport_checksum,
+};
+pub use sntp::{
+    DateTime, NTP_UNIX_EPOCH_DELTA, SNTP_PACKET_LEN, SNTP_PORT, SntpTimestamp, encode_sntp_request,
+    parse_sntp_response,
 };
 pub use stack::{NetStack, TcpState};
 pub use virtio_net::{

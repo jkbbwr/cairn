@@ -1757,6 +1757,16 @@ impl KernelRuntime {
                     aux64: now,
                 }
             }
+            4 => {
+                let unix_secs = hw::rtc::read_wall_clock_unix_secs();
+                Cqe {
+                    user_data: sqe.user_data,
+                    result: errno::OK,
+                    flags: 0,
+                    aux32: 0,
+                    aux64: unix_secs,
+                }
+            }
             _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
         }
     }

@@ -337,6 +337,148 @@ pub mod env {
     }
 }
 
+/// Capability-native typed scoped launch properties (`LaunchProp` in `cairn.proc.v1`).
+pub mod config {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use core::fmt;
+
+    use cairn_abi::CapId;
+    use cairn_svc::proc::LaunchPropValue;
+
+    use crate::rt::with_runtime;
+
+    /// Owned typed configuration value passed by the supervisor in the launch block.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Value {
+        Str(String),
+        Int(i64),
+        Bool(bool),
+        Cap(CapId),
+    }
+
+    impl Value {
+        /// Returns the UTF-8 string slice if this value is [`Value::Str`].
+        #[inline]
+        pub fn as_str(&self) -> Option<&str> {
+            match self {
+                Self::Str(s) => Some(s.as_str()),
+                _ => None,
+            }
+        }
+
+        /// Returns the signed 64-bit integer if this value is [`Value::Int`].
+        #[inline]
+        pub const fn as_int(&self) -> Option<i64> {
+            match self {
+                Self::Int(v) => Some(*v),
+                _ => None,
+            }
+        }
+
+        /// Returns the boolean if this value is [`Value::Bool`].
+        #[inline]
+        pub const fn as_bool(&self) -> Option<bool> {
+            match self {
+                Self::Bool(v) => Some(*v),
+                _ => None,
+            }
+        }
+
+        /// Returns the capability ID if this value is [`Value::Cap`].
+        #[inline]
+        pub const fn as_cap(&self) -> Option<CapId> {
+            match self {
+                Self::Cap(c) => Some(*c),
+                _ => None,
+            }
+        }
+    }
+
+    impl From<LaunchPropValue<'_>> for Value {
+        fn from(value: LaunchPropValue<'_>) -> Self {
+            match value {
+                LaunchPropValue::Str(s) => Self::Str(String::from(s)),
+                LaunchPropValue::Int(v) => Self::Int(v),
+                LaunchPropValue::Bool(b) => Self::Bool(b),
+                LaunchPropValue::Cap(c) => Self::Cap(c),
+            }
+        }
+    }
+
+    impl fmt::Display for Value {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Str(s) => f.write_str(s),
+                Self::Int(v) => write!(f, "{v}"),
+                Self::Bool(b) => write!(f, "{b}"),
+                Self::Cap(c) => write!(f, "cap({})", c.raw()),
+            }
+        }
+    }
+
+    /// Look up a typed launch property by `key`.
+    pub fn get(key: &str) -> Option<Value> {
+        with_runtime(|rt| {
+            rt.proc
+                .as_ref()
+                .and_then(|p| p.prop_by_key(key))
+                .map(Value::from)
+        })
+        .flatten()
+    }
+
+    /// Look up a UTF-8 string launch property by `key`.
+    pub fn get_str(key: &str) -> Option<String> {
+        with_runtime(|rt| {
+            rt.proc
+                .as_ref()
+                .and_then(|p| p.prop_str(key))
+                .map(String::from)
+        })
+        .flatten()
+    }
+
+    /// Look up a signed 64-bit integer launch property by `key`.
+    pub fn get_int(key: &str) -> Option<i64> {
+        with_runtime(|rt| rt.proc.as_ref().and_then(|p| p.prop_int(key))).flatten()
+    }
+
+    /// Look up a boolean launch property by `key`.
+    pub fn get_bool(key: &str) -> Option<bool> {
+        with_runtime(|rt| rt.proc.as_ref().and_then(|p| p.prop_bool(key))).flatten()
+    }
+
+    /// Look up a capability ID launch property by `key`.
+    pub fn get_cap(key: &str) -> Option<CapId> {
+        with_runtime(|rt| rt.proc.as_ref().and_then(|p| p.prop_cap(key))).flatten()
+    }
+
+    /// Collect all typed launch properties passed by the supervisor.
+    pub fn all() -> Vec<(String, Value)> {
+        with_runtime(|rt| {
+            let Some(p) = rt.proc.as_ref() else {
+                return Vec::new();
+            };
+            let n = p.prop_count();
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                if let Some(prop) = p.prop(i) {
+                    out.push((String::from(prop.key), Value::from(prop.value)));
+                }
+            }
+            out
+        })
+        .unwrap_or_default()
+    }
+
+    /// Return the number of typed launch properties passed by the supervisor.
+    #[inline]
+    pub fn count() -> usize {
+        with_runtime(|rt| rt.proc.as_ref().map(|p| p.prop_count()).unwrap_or(0)).unwrap_or(0)
+    }
+}
+
 /// Capability-scoped filesystem access (`/ext4/...` and `/boot/...`) over `cairn.proc.v1`.
 pub mod fs {
     use alloc::string::String;
@@ -476,14 +618,34 @@ pub mod store {
     }
 }
 
-/// Monotonic clock and tickless Ring-0 sleep helpers.
+/// Monotonic clock, hardware RTC wall-clock, and tickless Ring-0 sleep helpers.
 pub mod time {
+    use cairn_abi::{Sqe, opcode};
+
     use crate::rt::with_runtime;
 
     /// Monotonic nanoseconds elapsed since kernel boot.
     #[inline]
     pub fn now_ns() -> u64 {
         with_runtime(|rt| rt.monotonic_ns()).unwrap_or(0)
+    }
+
+    /// Wall-clock UTC Unix timestamp in seconds read from the platform hardware RTC
+    /// (PL031 on `aarch64`, CMOS MC146818 on `x86_64`, Goldfish RTC on `riscv64`).
+    pub fn wall_clock_unix_secs() -> u64 {
+        with_runtime(|rt| {
+            let ud = rt.alloc_ud();
+            match rt.sys.submit_sync(Sqe {
+                opcode: opcode::OP_SYS_INFO,
+                user_data: ud,
+                args: [4, 0, 0, 0],
+                ..Sqe::default()
+            }) {
+                Ok(cqe) if cqe.result >= 0 => cqe.aux64,
+                _ => 0,
+            }
+        })
+        .unwrap_or(0)
     }
 
     /// Sleep for `duration_ns` nanoseconds using Ring-0's tickless timer deadline.

@@ -13,7 +13,7 @@
 use core::fmt::Write as _;
 
 use cairn::prelude::*;
-use cairn::std::{env, fs, io, store, time};
+use cairn::std::{config, env, fs, io, store, time};
 
 /// Idle input poll sleep slice (25 ms).
 const INPUT_POLL_SLICE_MS: u64 = 25;
@@ -85,6 +85,7 @@ struct Editor {
     scroll_row: usize,
     term_cols: usize,
     term_rows: usize,
+    tab_width: usize,
     dirty: bool,
     status: String,
     esc: EscState,
@@ -98,6 +99,7 @@ impl Editor {
         existed: bool,
         term_cols: usize,
         term_rows: usize,
+        tab_width: usize,
     ) -> Self {
         let mut lines = Vec::new();
         let text = String::from_utf8_lossy(bytes);
@@ -136,6 +138,7 @@ impl Editor {
             scroll_row: 0,
             term_cols: term_cols.clamp(80, 240),
             term_rows: term_rows.clamp(24, 120),
+            tab_width: tab_width.clamp(2, 8),
             dirty: false,
             status,
             esc: EscState::Normal,
@@ -329,7 +332,7 @@ impl Editor {
                 EditorAction::None
             }
             b'\t' => {
-                for _ in 0..4 {
+                for _ in 0..self.tab_width {
                     self.insert_char(' ');
                 }
                 EditorAction::None
@@ -527,10 +530,22 @@ fn main() -> Result<()> {
         }
     }
 
-    // Interactive full-screen ANSI TUI mode with live VT100 terminal size probing.
+    // Interactive full-screen ANSI TUI mode with live VT100 terminal size probing
+    // and scoped launch config (`editor.tabstop` or `edit.tabstop`).
     let probe = io::probe_terminal_size();
+    let tab_width = config::get_int("editor.tabstop")
+        .or_else(|| config::get_int("edit.tabstop"))
+        .map(|v| v.clamp(2, 8) as usize)
+        .unwrap_or(4);
     let (initial_bytes, existed) = load_target(target);
-    let mut editor = Editor::from_bytes(target, &initial_bytes, existed, probe.cols, probe.rows);
+    let mut editor = Editor::from_bytes(
+        target,
+        &initial_bytes,
+        existed,
+        probe.cols,
+        probe.rows,
+        tab_width,
+    );
     let mut frame = String::with_capacity(probe.cols * probe.rows + 512);
     let mut in_buf = [0u8; 64];
 

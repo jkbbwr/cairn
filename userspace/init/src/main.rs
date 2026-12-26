@@ -30,7 +30,7 @@ use cairn_abi::kmsg::{
 use cairn_ext4::{Ext4Stat, Ext4Volume};
 use cairn_fs::fat::SECTOR_SIZE;
 use cairn_fs::virtio::DMA_LEN;
-use cairn_fs::{FatKind, FatVolume, VirtioBlkDriver};
+use cairn_fs::{FatKind, FatVolume, VirtioBlkDriver, VirtioRngDriver};
 use cairn_log::{RotatingLogger, RotationPolicy};
 use cairn_net::{DMA_LEN as NET_DMA_LEN, Ipv4Addr, NetConfig, NetStack, VirtioNetDriver};
 use cairn_posix::{
@@ -50,7 +50,8 @@ use cairn_std::{
 use cairn_store::CairnStore;
 use cairn_svc::{
     BlkServiceClient, BrokerClient, BrokerRecord, LAUNCH_FLAG_INTERACTIVE, LAUNCH_SLAB_SLOT_IDX,
-    LaunchGrant, TtyServiceClient, encode_launch_block, proc_op,
+    LaunchGrant, LaunchProp, LaunchPropValue, TtyServiceClient, encode_launch_block_with_props,
+    proc_op,
 };
 use cairn_test::{
     CapId, Console, ConsumerControl, Cqe, DomainTelemetry, FLIGHT_RECORDER_SLOTS, FlightRecord,
@@ -89,6 +90,11 @@ const BLK2_IOVA: u64 = 0x0000_0000_2600_0000;
 const NET_DMA_VA: u64 = 0x0000_0000_0A10_0000;
 const NET_BAR_VA: u64 = 0x0000_0000_0D80_0000;
 const NET_IOVA: u64 = 0x0000_0000_2800_0000;
+
+// Disjoint 2-page (8 KiB) DMA buffer, BAR window, and non-identity IOVA for VirtIO-PCI RNG.
+const RNG_DMA_VA: u64 = 0x0000_0000_0A12_0000;
+const RNG_BAR_VA: u64 = 0x0000_0000_0DE0_0000;
+const RNG_IOVA: u64 = 0x0000_0000_2900_0000;
 
 // Out-of-process `blk-svc` SPSC ring + 64 KiB shared BufferSlab (18 pages = 0x0E00_0000..0x0E01_2000).
 const BLK_SVC_IPC_GROUP: u32 = 10;
@@ -253,6 +259,7 @@ fn ensure_dma_buffer_at(
         BLK1_DMA_VA => (1 << 1, DMA_LEN),
         BLK2_DMA_VA => (1 << 2, DMA_LEN),
         NET_DMA_VA => (1 << 3, NET_DMA_LEN),
+        RNG_DMA_VA => (1 << 4, 2 * (PAGE_SIZE as u64)),
         _ => return Err(errno::ERR_INVAL),
     };
     if (DMA_BUF_READY_MASK.load(Ordering::Acquire) & bit) != 0 {
@@ -1961,6 +1968,33 @@ fn run_proc_program<IO: ProcIo>(
     interactive: bool,
     io: &mut IO,
 ) -> Result<ProcRunResult, i64> {
+    run_proc_program_with_props(
+        sys,
+        next_ud,
+        elf_bytes,
+        args,
+        &[],
+        escrow_reqs,
+        quota_cap,
+        tier,
+        interactive,
+        io,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_proc_program_with_props<IO: ProcIo>(
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+    elf_bytes: &[u8],
+    args: &[&str],
+    props: &[LaunchProp<'_>],
+    escrow_reqs: &[EscrowGrantReq],
+    quota_cap: CapId,
+    tier: TrustTier,
+    interactive: bool,
+    io: &mut IO,
+) -> Result<ProcRunResult, i64> {
     let (mut peer_cons, mut slab, db_cap) = attach_consumer_ring(
         sys,
         next_ud,
@@ -2025,7 +2059,7 @@ fn run_proc_program<IO: ProcIo>(
         0
     };
     let encode_res = match slab.slot_slice_mut(LAUNCH_SLAB_SLOT_IDX, 0, slab.slot_size()) {
-        Some(dst) => encode_launch_block(dst, launch_flags, args, &staged_grants),
+        Some(dst) => encode_launch_block_with_props(dst, launch_flags, args, &staged_grants, props),
         None => Err(errno::ERR_INVAL),
     };
     if let Err(e) = encode_res {
@@ -4286,6 +4320,7 @@ struct InitShellHost {
     ext4: Option<Ext4Volume<VirtioBlkDriver>>,
     store: Option<CairnStore<VirtioBlkDriver>>,
     net: Option<NetStack<VirtioNetDriver>>,
+    rng: Option<VirtioRngDriver>,
     kmsg_log_cursor: u64,
 }
 
@@ -4321,6 +4356,7 @@ impl InitShellHost {
             ext4: None,
             store: None,
             net: None,
+            rng: None,
             kmsg_log_cursor: 0,
         }
     }
@@ -4659,8 +4695,21 @@ impl InitShellHost {
     }
 
     fn ensure_store(&mut self) -> Result<(), i64> {
+        let was_none = self.store.is_none();
         let sys = self.sys.as_mut().expect("SystemRing missing");
-        ensure_store_opt(&mut self.store, sys, &mut self.next_ud)
+        ensure_store_opt(&mut self.store, sys, &mut self.next_ud)?;
+        if was_none
+            && let Some(default_tree) = self.archive.find("boot.tree")
+            && let Some(store) = self.store.as_mut()
+            && store.find_by_name("boot.tree").is_none()
+        {
+            let _ = store.put_named(
+                "boot.tree",
+                &[("tag", "config"), ("tag", "system")],
+                default_tree,
+            );
+        }
+        Ok(())
     }
 
     fn ensure_net(&mut self) -> Result<(), i64> {
@@ -4680,7 +4729,28 @@ impl InitShellHost {
         Ok(())
     }
 
+    fn ensure_rng(&mut self) -> Result<(), i64> {
+        if self.rng.is_some() {
+            return Ok(());
+        }
+        let sys = self.sys.as_mut().expect("SystemRing missing");
+        ensure_dma_buffer_at(sys, &mut self.next_ud, RNG_DMA_VA)?;
+        let drv = VirtioRngDriver::probe_and_init(
+            sys,
+            &mut self.next_ud,
+            RNG_BAR_VA,
+            RNG_DMA_VA,
+            RNG_IOVA,
+        )?;
+        self.rng = Some(drv);
+        Ok(())
+    }
+
     fn shutdown_all_devices(&mut self) {
+        if let Some(rng) = self.rng.take() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = rng.shutdown_and_unmap(sys, &mut self.next_ud);
+        }
         if let Some((drv, _vol)) = self.blk.take() {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = drv.shutdown_and_unmap(sys, &mut self.next_ud);
@@ -5452,6 +5522,14 @@ impl ShellHost for InitShellHost {
     }
 
     fn boot_tree_source(&mut self) -> Option<String> {
+        if self.ensure_store().is_ok()
+            && let Some(store) = self.store.as_mut()
+            && let Some(meta) = store.find_by_name("boot.tree")
+            && let Ok(bytes) = store.read_all(meta.id)
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            return Some(text);
+        }
         let bytes = self.archive.find("boot.tree")?;
         core::str::from_utf8(bytes).ok().map(String::from)
     }
@@ -5882,6 +5960,15 @@ impl ShellHost for InitShellHost {
     }
 
     fn exec_program(&mut self, name: &str, args: &[&str]) -> Result<Option<i64>, i64> {
+        self.exec_program_with_props(name, args, &[])
+    }
+
+    fn exec_program_with_props(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        raw_props: &[(&str, &str)],
+    ) -> Result<Option<i64>, i64> {
         let elf_candidate = if name.ends_with(".elf") {
             String::from(name)
         } else {
@@ -5928,6 +6015,22 @@ impl ShellHost for InitShellHost {
             _ => TrustTier::User,
         };
 
+        let typed_props: Vec<LaunchProp<'_>> = raw_props
+            .iter()
+            .map(|&(k, v)| {
+                let value = if v == "true" {
+                    LaunchPropValue::Bool(true)
+                } else if v == "false" {
+                    LaunchPropValue::Bool(false)
+                } else if let Ok(n) = v.parse::<i64>() {
+                    LaunchPropValue::Int(n)
+                } else {
+                    LaunchPropValue::Str(v)
+                };
+                LaunchProp { key: k, value }
+            })
+            .collect();
+
         let quota_slot = self.alloc_shell_quota_slot()?;
         let res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -5941,11 +6044,12 @@ impl ShellHost for InitShellHost {
                 ext4: &mut self.ext4,
                 store: &mut self.store,
             };
-            run_proc_program(
+            run_proc_program_with_props(
                 sys,
                 &mut self.next_ud,
                 elf_slice,
                 args,
+                &typed_props,
                 &[],
                 quota_slot,
                 tier,
@@ -5969,6 +6073,20 @@ impl ShellHost for InitShellHost {
         }
 
         Ok(Some(res.exit_code))
+    }
+
+    fn wall_clock_unix_secs(&mut self) -> Option<u64> {
+        let ud = self.alloc_ud();
+        match self.submit(sqe_sys_info(4, ud)) {
+            Ok(cqe) if cqe.result >= 0 && cqe.aux64 > 0 => Some(cqe.aux64),
+            _ => None,
+        }
+    }
+
+    fn random_bytes(&mut self, dst: &mut [u8]) -> Result<usize, i64> {
+        self.ensure_rng()?;
+        let rng = self.rng.as_mut().ok_or(errno::ERR_NOSYS)?;
+        rng.fill_bytes(dst)
     }
 
     fn run_self_tests(&mut self) -> (u32, u32, u32) {

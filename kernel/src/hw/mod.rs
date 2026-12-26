@@ -7,6 +7,7 @@ pub mod acpi;
 pub mod dtb;
 pub mod iommu;
 pub mod pci;
+pub mod rtc;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;

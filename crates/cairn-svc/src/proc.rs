@@ -36,6 +36,48 @@ pub const LAUNCH_MAX_GRANTS: usize = 8;
 /// Launch flag indicating the program was started in an interactive session.
 pub const LAUNCH_FLAG_INTERACTIVE: u32 = 1 << 0;
 
+/// Launch flag indicating a typed property section follows the argument strings in slot 15.
+pub const LAUNCH_FLAG_HAS_PROPS: u32 = 1 << 1;
+
+/// Magic number identifying the typed property section (`"PROP"` in big-endian ASCII).
+pub const LAUNCH_PROP_MAGIC: u32 = 0x5052_4F50;
+
+/// Type tags for typed scoped launch properties in a launch block.
+pub mod prop_kind {
+    pub const STR: u8 = 1;
+    pub const INT: u8 = 2;
+    pub const BOOL: u8 = 3;
+    pub const CAP: u8 = 4;
+}
+
+/// Borrowed typed value stored in a launch property record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchPropValue<'a> {
+    Str(&'a str),
+    Int(i64),
+    Bool(bool),
+    Cap(CapId),
+}
+
+/// Borrowed key-value launch property passed by the supervisor in slot 15.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaunchProp<'a> {
+    pub key: &'a str,
+    pub value: LaunchPropValue<'a>,
+}
+
+/// Header placed at the 4-byte-aligned offset immediately after the last argument byte
+/// in slot 15 when [`LAUNCH_FLAG_HAS_PROPS`] is set.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PropSectionHeader {
+    pub magic: u32,
+    pub prop_count: u16,
+    pub _pad: u16,
+}
+
+const _: () = assert!(size_of::<PropSectionHeader>() == 8);
+
 /// High-bit tag applied to `OP_DOORBELL_RING` `user_data` values submitted on the
 /// child's `SystemRing` so they remain distinct from caller-issued opcodes.
 const SYS_DOORBELL_UD_TAG: u64 = 0x90C0_0000_0000_0000;
@@ -94,6 +136,27 @@ pub fn encode_launch_block(
     args: &[&str],
     grants: &[LaunchGrant],
 ) -> Result<usize, i64> {
+    encode_launch_block_with_props(dst, flags, args, grants, &[])
+}
+
+/// Encodes a [`LaunchHeader`], UTF-8 argument payload, and optional typed launch properties
+/// into `dst` (typically slab slot 15).
+///
+/// When `props` is empty, produces an identical layout to [`encode_launch_block`] without
+/// setting [`LAUNCH_FLAG_HAS_PROPS`]. When `props` is non-empty, sets
+/// [`LAUNCH_FLAG_HAS_PROPS`], aligns to 4 bytes after the last argument byte, writes a
+/// [`PropSectionHeader`], and appends each property record `(kind: u8, key_len: u8,
+/// val_len: u16 LE, key_bytes, val_bytes)`.
+///
+/// Returns [`errno::ERR_INVAL`] without modifying `dst` if any limit or buffer bound is
+/// exceeded or a property key is empty.
+pub fn encode_launch_block_with_props(
+    dst: &mut [u8],
+    flags: u32,
+    args: &[&str],
+    grants: &[LaunchGrant],
+    props: &[LaunchProp<'_>],
+) -> Result<usize, i64> {
     let header_len = size_of::<LaunchHeader>();
     if dst.len() < header_len || args.len() > LAUNCH_MAX_ARGS || grants.len() > LAUNCH_MAX_GRANTS {
         return Err(errno::ERR_INVAL);
@@ -112,11 +175,55 @@ pub fn encode_launch_block(
         }
     }
 
+    if !props.is_empty() {
+        if u16::try_from(props.len()).is_err() {
+            return Err(errno::ERR_INVAL);
+        }
+        check_cursor = check_cursor.checked_add(3).ok_or(errno::ERR_INVAL)? & !3;
+        check_cursor = check_cursor
+            .checked_add(size_of::<PropSectionHeader>())
+            .ok_or(errno::ERR_INVAL)?;
+        if check_cursor > dst.len() {
+            return Err(errno::ERR_INVAL);
+        }
+        for prop in props {
+            let key_len = prop.key.len();
+            if key_len == 0 || key_len > u8::MAX as usize {
+                return Err(errno::ERR_INVAL);
+            }
+            let val_len = match prop.value {
+                LaunchPropValue::Str(s) => {
+                    if u16::try_from(s.len()).is_err() {
+                        return Err(errno::ERR_INVAL);
+                    }
+                    s.len()
+                }
+                LaunchPropValue::Int(_) => 8,
+                LaunchPropValue::Bool(_) => 1,
+                LaunchPropValue::Cap(_) => 4,
+            };
+            let rec_len = 4usize
+                .checked_add(key_len)
+                .and_then(|v| v.checked_add(val_len))
+                .ok_or(errno::ERR_INVAL)?;
+            check_cursor = check_cursor.checked_add(rec_len).ok_or(errno::ERR_INVAL)?;
+            if check_cursor > dst.len() {
+                return Err(errno::ERR_INVAL);
+            }
+        }
+    }
+
     dst.fill(0);
+
+    let effective_flags = if props.is_empty() {
+        flags & !LAUNCH_FLAG_HAS_PROPS
+    } else {
+        flags | LAUNCH_FLAG_HAS_PROPS
+    };
 
     let mut header = LaunchHeader {
         magic: LAUNCH_MAGIC,
-        flags,
+        flags: effective_flags,
         argc: args.len() as u32,
         grant_count: grants.len() as u32,
         arg_offsets: [0; LAUNCH_MAX_ARGS],
@@ -147,7 +254,134 @@ pub fn encode_launch_block(
         );
     }
 
+    if !props.is_empty() {
+        cursor = (cursor + 3) & !3;
+        dst[cursor..cursor + 4].copy_from_slice(&LAUNCH_PROP_MAGIC.to_le_bytes());
+        dst[cursor + 4..cursor + 6].copy_from_slice(&(props.len() as u16).to_le_bytes());
+        dst[cursor + 6..cursor + 8].copy_from_slice(&0u16.to_le_bytes());
+        cursor += size_of::<PropSectionHeader>();
+
+        for prop in props {
+            let key_bytes = prop.key.as_bytes();
+            let (kind, val_len): (u8, u16) = match prop.value {
+                LaunchPropValue::Str(s) => (prop_kind::STR, s.len() as u16),
+                LaunchPropValue::Int(_) => (prop_kind::INT, 8),
+                LaunchPropValue::Bool(_) => (prop_kind::BOOL, 1),
+                LaunchPropValue::Cap(_) => (prop_kind::CAP, 4),
+            };
+            dst[cursor] = kind;
+            dst[cursor + 1] = key_bytes.len() as u8;
+            dst[cursor + 2..cursor + 4].copy_from_slice(&val_len.to_le_bytes());
+            cursor += 4;
+
+            dst[cursor..cursor + key_bytes.len()].copy_from_slice(key_bytes);
+            cursor += key_bytes.len();
+
+            match prop.value {
+                LaunchPropValue::Str(s) => {
+                    let sb = s.as_bytes();
+                    dst[cursor..cursor + sb.len()].copy_from_slice(sb);
+                    cursor += sb.len();
+                }
+                LaunchPropValue::Int(v) => {
+                    dst[cursor..cursor + 8].copy_from_slice(&v.to_le_bytes());
+                    cursor += 8;
+                }
+                LaunchPropValue::Bool(b) => {
+                    dst[cursor] = u8::from(b);
+                    cursor += 1;
+                }
+                LaunchPropValue::Cap(c) => {
+                    dst[cursor..cursor + 4].copy_from_slice(&c.raw().to_le_bytes());
+                    cursor += 4;
+                }
+            }
+        }
+    }
+
     Ok(cursor)
+}
+
+fn find_prop_section(buf: &[u8], hdr: &LaunchHeader) -> Result<Option<(usize, usize)>, ()> {
+    if (hdr.flags & LAUNCH_FLAG_HAS_PROPS) == 0 {
+        return Ok(None);
+    }
+    let mut arg_end = size_of::<LaunchHeader>();
+    for i in 0..(hdr.argc as usize) {
+        let off = hdr.arg_offsets[i] as usize;
+        let len = hdr.arg_lens[i] as usize;
+        let end = off.checked_add(len).ok_or(())?;
+        if off < size_of::<LaunchHeader>() || end > buf.len() {
+            return Err(());
+        }
+        if end > arg_end {
+            arg_end = end;
+        }
+    }
+    let sec_off = arg_end.checked_add(3).ok_or(())? & !3;
+    let rec_start = sec_off
+        .checked_add(size_of::<PropSectionHeader>())
+        .ok_or(())?;
+    if rec_start > buf.len() {
+        return Err(());
+    }
+    let magic = u32::from_le_bytes([
+        buf[sec_off],
+        buf[sec_off + 1],
+        buf[sec_off + 2],
+        buf[sec_off + 3],
+    ]);
+    if magic != LAUNCH_PROP_MAGIC {
+        return Err(());
+    }
+    let prop_count = u16::from_le_bytes([buf[sec_off + 4], buf[sec_off + 5]]) as usize;
+    Ok(Some((rec_start, prop_count)))
+}
+
+fn decode_prop_record<'a>(buf: &'a [u8], pos: usize) -> Option<(LaunchProp<'a>, usize)> {
+    let header_end = pos.checked_add(4)?;
+    if header_end > buf.len() {
+        return None;
+    }
+    let kind = buf[pos];
+    let key_len = buf[pos + 1] as usize;
+    let val_len = u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
+    if key_len == 0 {
+        return None;
+    }
+    let key_end = header_end.checked_add(key_len)?;
+    let val_end = key_end.checked_add(val_len)?;
+    if val_end > buf.len() {
+        return None;
+    }
+    let key = core::str::from_utf8(&buf[header_end..key_end]).ok()?;
+    let val_bytes = &buf[key_end..val_end];
+    let value = match kind {
+        prop_kind::STR => {
+            let s = core::str::from_utf8(val_bytes).ok()?;
+            LaunchPropValue::Str(s)
+        }
+        prop_kind::INT => {
+            let arr: [u8; 8] = val_bytes.try_into().ok()?;
+            LaunchPropValue::Int(i64::from_le_bytes(arr))
+        }
+        prop_kind::BOOL => {
+            if val_bytes.len() != 1 {
+                return None;
+            }
+            match val_bytes[0] {
+                0 => LaunchPropValue::Bool(false),
+                1 => LaunchPropValue::Bool(true),
+                _ => return None,
+            }
+        }
+        prop_kind::CAP => {
+            let arr: [u8; 4] = val_bytes.try_into().ok()?;
+            LaunchPropValue::Cap(CapId(u32::from_le_bytes(arr)))
+        }
+        _ => return None,
+    };
+    Some((LaunchProp { key, value }, val_end))
 }
 
 /// Bounds-checked read-only view over a launch block in shared `BufferSlab` slot 15.
@@ -168,6 +402,12 @@ impl<'a> LaunchView<'a> {
             || (hdr.grant_count as usize) > LAUNCH_MAX_GRANTS
         {
             return None;
+        }
+        if let Some((mut pos, prop_count)) = find_prop_section(buf, &hdr).ok()? {
+            for _ in 0..prop_count {
+                let (_, next_pos) = decode_prop_record(buf, pos)?;
+                pos = next_pos;
+            }
         }
         Some(Self(buf))
     }
@@ -218,6 +458,82 @@ impl<'a> LaunchView<'a> {
             return None;
         }
         Some(hdr.grants[idx])
+    }
+
+    /// Returns the number of typed launch properties in this launch block.
+    pub fn prop_count(&self) -> usize {
+        let hdr = self.header();
+        match find_prop_section(self.0, &hdr) {
+            Ok(Some((_, count))) => count,
+            _ => 0,
+        }
+    }
+
+    /// Returns the `idx`-th typed launch property, or `None` if out of bounds.
+    pub fn prop(&self, idx: usize) -> Option<LaunchProp<'a>> {
+        let hdr = self.header();
+        let (mut pos, count) = find_prop_section(self.0, &hdr).ok()??;
+        if idx >= count {
+            return None;
+        }
+        for i in 0..=idx {
+            let (prop, next_pos) = decode_prop_record(self.0, pos)?;
+            if i == idx {
+                return Some(prop);
+            }
+            pos = next_pos;
+        }
+        None
+    }
+
+    /// Returns the first typed launch property value matching `key`, or `None` if absent.
+    pub fn prop_by_key(&self, key: &str) -> Option<LaunchPropValue<'a>> {
+        let hdr = self.header();
+        let (mut pos, count) = find_prop_section(self.0, &hdr).ok()??;
+        for _ in 0..count {
+            let (prop, next_pos) = decode_prop_record(self.0, pos)?;
+            if prop.key == key {
+                return Some(prop.value);
+            }
+            pos = next_pos;
+        }
+        None
+    }
+
+    /// Returns the string value of launch property `key`, or `None` if absent or another type.
+    #[inline]
+    pub fn prop_str(&self, key: &str) -> Option<&'a str> {
+        match self.prop_by_key(key)? {
+            LaunchPropValue::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Returns the `i64` value of launch property `key`, or `None` if absent or another type.
+    #[inline]
+    pub fn prop_int(&self, key: &str) -> Option<i64> {
+        match self.prop_by_key(key)? {
+            LaunchPropValue::Int(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Returns the `bool` value of launch property `key`, or `None` if absent or another type.
+    #[inline]
+    pub fn prop_bool(&self, key: &str) -> Option<bool> {
+        match self.prop_by_key(key)? {
+            LaunchPropValue::Bool(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Returns the [`CapId`] value of launch property `key`, or `None` if absent or another type.
+    #[inline]
+    pub fn prop_cap(&self, key: &str) -> Option<CapId> {
+        match self.prop_by_key(key)? {
+            LaunchPropValue::Cap(c) => Some(c),
+            _ => None,
+        }
     }
 }
 
@@ -367,6 +683,48 @@ impl ProcClient {
     #[inline]
     pub fn grant(&self, idx: usize) -> Option<LaunchGrant> {
         self.launch_view()?.grant(idx)
+    }
+
+    /// Returns the number of typed launch properties in slab slot 15.
+    #[inline]
+    pub fn prop_count(&self) -> usize {
+        self.launch_view().map_or(0, |v| v.prop_count())
+    }
+
+    /// Returns the `idx`-th typed launch property from slab slot 15, if present.
+    #[inline]
+    pub fn prop(&self, idx: usize) -> Option<LaunchProp<'_>> {
+        self.launch_view()?.prop(idx)
+    }
+
+    /// Returns the first typed launch property value matching `key` from slab slot 15.
+    #[inline]
+    pub fn prop_by_key(&self, key: &str) -> Option<LaunchPropValue<'_>> {
+        self.launch_view()?.prop_by_key(key)
+    }
+
+    /// Returns the string value of launch property `key` from slab slot 15.
+    #[inline]
+    pub fn prop_str(&self, key: &str) -> Option<&str> {
+        self.launch_view()?.prop_str(key)
+    }
+
+    /// Returns the `i64` value of launch property `key` from slab slot 15.
+    #[inline]
+    pub fn prop_int(&self, key: &str) -> Option<i64> {
+        self.launch_view()?.prop_int(key)
+    }
+
+    /// Returns the `bool` value of launch property `key` from slab slot 15.
+    #[inline]
+    pub fn prop_bool(&self, key: &str) -> Option<bool> {
+        self.launch_view()?.prop_bool(key)
+    }
+
+    /// Returns the [`CapId`] value of launch property `key` from slab slot 15.
+    #[inline]
+    pub fn prop_cap(&self, key: &str) -> Option<CapId> {
+        self.launch_view()?.prop_cap(key)
     }
 
     /// Borrows this client and `sys` as a [`ProcStdout`] implementing [`core::fmt::Write`].
@@ -880,6 +1238,248 @@ mod tests {
         let mut bad_magic = buf;
         bad_magic[0] ^= 0xFF;
         assert!(LaunchView::parse(&bad_magic).is_none());
+    }
+
+    #[test]
+    fn launch_block_typed_props_encode_parse_and_bounds() {
+        let mut buf = [0xCCu8; 4096];
+
+        // 1. Empty props behaves identically to legacy encode_launch_block.
+        let empty_written = encode_launch_block_with_props(
+            &mut buf,
+            LAUNCH_FLAG_INTERACTIVE,
+            &["tool", "arg1"],
+            &[],
+            &[],
+        )
+        .expect("empty props encode failed");
+        let view_empty = LaunchView::parse(&buf).expect("parse empty props failed");
+        assert_eq!(view_empty.flags(), LAUNCH_FLAG_INTERACTIVE);
+        assert_eq!(view_empty.flags() & LAUNCH_FLAG_HAS_PROPS, 0);
+        assert_eq!(view_empty.prop_count(), 0);
+        assert_eq!(view_empty.prop(0), None);
+        assert_eq!(view_empty.prop_by_key("theme"), None);
+        assert_eq!(
+            empty_written,
+            size_of::<LaunchHeader>() + "tool".len() + "arg1".len()
+        );
+
+        // Legacy encode_launch_block also exposes 0 props.
+        let mut legacy = [0u8; 4096];
+        encode_launch_block(&mut legacy, 0, &["legacy"], &[]).expect("legacy encode");
+        let legacy_view = LaunchView::parse(&legacy).expect("legacy parse");
+        assert_eq!(legacy_view.prop_count(), 0);
+        assert_eq!(legacy_view.prop(0), None);
+        assert_eq!(legacy_view.prop_str("any"), None);
+
+        // 2. All 4 value kinds with non-4-byte-aligned argv length to test alignment padding.
+        let props = [
+            LaunchProp {
+                key: "term.theme",
+                value: LaunchPropValue::Str("nord-dark"),
+            },
+            LaunchProp {
+                key: "empty.str",
+                value: LaunchPropValue::Str(""),
+            },
+            LaunchProp {
+                key: "net.timeout_ms",
+                value: LaunchPropValue::Int(-123_456_789_012),
+            },
+            LaunchProp {
+                key: "ui.color",
+                value: LaunchPropValue::Bool(true),
+            },
+            LaunchProp {
+                key: "ui.debug",
+                value: LaunchPropValue::Bool(false),
+            },
+            LaunchProp {
+                key: "svc.broker",
+                value: LaunchPropValue::Cap(CapId(77)),
+            },
+        ];
+        // "abc" is 3 bytes -> forces 1-byte alignment pad before PropSectionHeader.
+        let written = encode_launch_block_with_props(
+            &mut buf,
+            LAUNCH_FLAG_INTERACTIVE,
+            &["abc"],
+            &[],
+            &props,
+        )
+        .expect("encode with props failed");
+        assert!(written > size_of::<LaunchHeader>() + 3 + size_of::<PropSectionHeader>());
+        assert!(buf[written..].iter().all(|&b| b == 0));
+
+        let view = LaunchView::parse(&buf).expect("parse with props failed");
+        assert_eq!(
+            view.flags(),
+            LAUNCH_FLAG_INTERACTIVE | LAUNCH_FLAG_HAS_PROPS
+        );
+        assert_eq!(view.argc(), 1);
+        assert_eq!(view.arg(0), Some("abc"));
+        assert_eq!(view.prop_count(), props.len());
+        for (i, expected) in props.iter().enumerate() {
+            assert_eq!(view.prop(i), Some(*expected));
+        }
+        assert_eq!(view.prop(props.len()), None);
+
+        // Typed lookups and cross-type mismatch rejection.
+        assert_eq!(view.prop_str("term.theme"), Some("nord-dark"));
+        assert_eq!(view.prop_int("term.theme"), None);
+        assert_eq!(view.prop_str("empty.str"), Some(""));
+        assert_eq!(view.prop_int("net.timeout_ms"), Some(-123_456_789_012));
+        assert_eq!(view.prop_bool("net.timeout_ms"), None);
+        assert_eq!(view.prop_bool("ui.color"), Some(true));
+        assert_eq!(view.prop_bool("ui.debug"), Some(false));
+        assert_eq!(view.prop_cap("ui.color"), None);
+        assert_eq!(view.prop_cap("svc.broker"), Some(CapId(77)));
+        assert_eq!(view.prop_str("svc.broker"), None);
+        assert_eq!(view.prop_by_key("missing"), None);
+
+        // Exact slice length parses cleanly.
+        assert!(LaunchView::parse(&buf[..written]).is_some());
+
+        // 3. Truncation and corruption rejection.
+        assert!(LaunchView::parse(&buf[..written - 1]).is_none());
+        let sec_off = (size_of::<LaunchHeader>() + 3 + 3) & !3;
+        assert!(LaunchView::parse(&buf[..sec_off + 4]).is_none());
+
+        let mut bad_prop_magic = buf;
+        bad_prop_magic[sec_off] ^= 0xFF;
+        assert!(LaunchView::parse(&bad_prop_magic).is_none());
+
+        // Corrupted prop_count exceeding available records.
+        let mut bad_count = buf;
+        let inflated = (props.len() as u16) + 1;
+        bad_count[sec_off + 4..sec_off + 6].copy_from_slice(&inflated.to_le_bytes());
+        assert!(LaunchView::parse(&bad_count).is_none());
+
+        // Corrupted unknown prop_kind.
+        let mut bad_kind = buf;
+        bad_kind[sec_off + size_of::<PropSectionHeader>()] = 99;
+        assert!(LaunchView::parse(&bad_kind).is_none());
+
+        // Corrupted bool byte (neither 0 nor 1).
+        let mut bad_bool = buf;
+        let mut pos = sec_off + size_of::<PropSectionHeader>();
+        for _ in 0..3 {
+            let (_, next) = decode_prop_record(&bad_bool, pos).unwrap();
+            pos = next;
+        }
+        // Record 3 is `ui.color` (Bool): 4-byte rec hdr + "ui.color" (8 bytes) + 1-byte val.
+        bad_bool[pos + 4 + "ui.color".len()] = 2;
+        assert!(LaunchView::parse(&bad_bool).is_none());
+
+        // 4. Encoder validation: empty key, oversized buffer, exact-fit failure.
+        let empty_key = [LaunchProp {
+            key: "",
+            value: LaunchPropValue::Bool(true),
+        }];
+        assert_eq!(
+            encode_launch_block_with_props(&mut buf, 0, &[], &[], &empty_key),
+            Err(errno::ERR_INVAL)
+        );
+        let mut too_small = vec![0xEEu8; written - 1];
+        assert_eq!(
+            encode_launch_block_with_props(&mut too_small, 0, &["abc"], &[], &props),
+            Err(errno::ERR_INVAL)
+        );
+        // Failed encode leaves destination untouched.
+        assert!(too_small.iter().all(|&b| b == 0xEE));
+    }
+
+    #[test]
+    fn proc_client_reads_launch_props_from_slot15() {
+        let mut peer_backing = RingBacking::new();
+        let (_peer_prod, _peer_cons) = peer_backing.split();
+        let mut slab_mem =
+            vec![0u8; (SLAB_SLOT_SIZE * SLAB_SLOT_COUNT) as usize].into_boxed_slice();
+        let slab_base = slab_mem.as_mut_ptr() as usize;
+
+        {
+            let mut init_slab = unsafe {
+                SlabView::new(
+                    slab_base as *mut u8,
+                    SLAB_SLOT,
+                    SLAB_GEN,
+                    SLAB_SLOT_SIZE,
+                    SLAB_SLOT_COUNT,
+                )
+            };
+            let slot15 = init_slab
+                .slot_slice_mut(LAUNCH_SLAB_SLOT_IDX, 0, SLAB_SLOT_SIZE)
+                .unwrap();
+            encode_launch_block_with_props(
+                slot15,
+                0,
+                &["app"],
+                &[],
+                &[
+                    LaunchProp {
+                        key: "log.level",
+                        value: LaunchPropValue::Str("info"),
+                    },
+                    LaunchProp {
+                        key: "workers",
+                        value: LaunchPropValue::Int(4),
+                    },
+                    LaunchProp {
+                        key: "strict",
+                        value: LaunchPropValue::Bool(true),
+                    },
+                    LaunchProp {
+                        key: "net.ep",
+                        value: LaunchPropValue::Cap(CapId(19)),
+                    },
+                ],
+            )
+            .expect("stage launch block with props");
+        }
+
+        let boot = UserBootstrap {
+            sys_prod_va: 0,
+            sys_cons_va: 0,
+            sys_sq_va: 0,
+            sys_cq_va: 0,
+            sys_sq_len: 0,
+            sys_cq_len: 0,
+            active_bitmap_va: 0,
+            peer_prod_va: peer_backing.prod as usize,
+            peer_cons_va: peer_backing.cons as usize,
+            peer_sq_va: peer_backing.sq.as_mut_ptr() as usize,
+            peer_cq_va: peer_backing.cq.as_mut_ptr() as usize,
+            peer_ring_len: RING_LEN,
+            slab_va: slab_base,
+            slab_slot: SLAB_SLOT,
+            slab_gen: SLAB_GEN,
+            slab_slot_size: SLAB_SLOT_SIZE,
+            slab_slot_count: SLAB_SLOT_COUNT,
+            peer_doorbell_cap: 88,
+            cap_endpoint_cap: 44,
+            peer_watch_idx: 0,
+            domain_id: 10,
+            is_producer: 1,
+        };
+
+        let client = unsafe { ProcClient::from_bootstrap(&boot) }.expect("from_bootstrap");
+        assert_eq!(client.prop_count(), 4);
+        assert_eq!(client.prop_str("log.level"), Some("info"));
+        assert_eq!(client.prop_int("workers"), Some(4));
+        assert_eq!(client.prop_bool("strict"), Some(true));
+        assert_eq!(client.prop_cap("net.ep"), Some(CapId(19)));
+        assert_eq!(
+            client.prop_by_key("workers"),
+            Some(LaunchPropValue::Int(4))
+        );
+        assert_eq!(
+            client.prop(0),
+            Some(LaunchProp {
+                key: "log.level",
+                value: LaunchPropValue::Str("info"),
+            })
+        );
+        assert_eq!(client.prop(4), None);
     }
 
     #[test]

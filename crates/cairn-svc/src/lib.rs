@@ -39,8 +39,10 @@ pub use broker::{
     BrokerClient, BrokerRecord, broker_op,
 };
 pub use proc::{
-    LAUNCH_FLAG_INTERACTIVE, LAUNCH_MAGIC, LAUNCH_MAX_ARGS, LAUNCH_MAX_GRANTS,
-    LAUNCH_SLAB_SLOT_IDX, LaunchGrant, LaunchHeader, LaunchView, PROC_DATA_SLOT_IDX,
-    PROC_REQ_SLOT_IDX, ProcClient, ProcStdout, encode_launch_block, proc_op,
+    LAUNCH_FLAG_HAS_PROPS, LAUNCH_FLAG_INTERACTIVE, LAUNCH_MAGIC, LAUNCH_MAX_ARGS,
+    LAUNCH_MAX_GRANTS, LAUNCH_PROP_MAGIC, LAUNCH_SLAB_SLOT_IDX, LaunchGrant, LaunchHeader,
+    LaunchProp, LaunchPropValue, LaunchView, PROC_DATA_SLOT_IDX, PROC_REQ_SLOT_IDX, ProcClient,
+    ProcStdout, PropSectionHeader, encode_launch_block, encode_launch_block_with_props, proc_op,
+    prop_kind,
 };
 pub use tty::{TTY_SVC_SHUTDOWN_MARKER, TtyServiceClient, tty_op};

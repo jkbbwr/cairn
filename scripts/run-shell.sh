@@ -127,6 +127,7 @@ case "$ARCH" in
             -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
             -netdev user,id=net0
             -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
+            -device virtio-rng-pci,disable-legacy=on,iommu_platform=on
         )
         ;;
     x86_64)
@@ -149,6 +150,7 @@ case "$ARCH" in
             -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
             -netdev user,id=net0
             -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
+            -device virtio-rng-pci,disable-legacy=on,iommu_platform=on
         )
         ;;
     riscv64)
@@ -172,6 +174,7 @@ case "$ARCH" in
             -device virtio-blk-pci,drive=storedisk,disable-legacy=on,iommu_platform=on
             -netdev user,id=net0
             -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
+            -device virtio-rng-pci,disable-legacy=on,iommu_platform=on
         )
         ;;
 esac

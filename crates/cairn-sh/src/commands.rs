@@ -13,11 +13,10 @@ use crate::highlight::{
     BOLD_CYAN, BOLD_GREEN, BOLD_MAGENTA, BOLD_RED, BOLD_WHITE, CYAN, DIM_GRAY, MAGENTA, RESET,
     YELLOW, split_kv_token,
 };
-use crate::top_ui::{probe_terminal_size_checked, render_htop_header_sized};
+use crate::top_ui::{TopAction, TopState, probe_terminal_size_checked};
 use crate::{
-    ShellDomainEntry, ShellHost, ShellSystemTelemetry, cap_kind_name, domain_state_name,
-    errno_name, flight_event_name, format_cap_rights, iommu_kind_name, kmsg_subsys_name,
-    trust_tier_name,
+    ShellDomainEntry, ShellHost, cap_kind_name, domain_state_name, errno_name, flight_event_name,
+    format_cap_rights, iommu_kind_name, kmsg_subsys_name, trust_tier_name,
 };
 
 /// Complete list of built-in Cairn shell commands (used for syntax highlighting and completion).
@@ -26,6 +25,8 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "clear",
     "echo",
     "uptime",
+    "date",
+    "rand",
     "sysinfo",
     "ps",
     "top",
@@ -61,16 +62,22 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "http",
     "describe",
     "edit",
+    "config",
+    "set",
+    "unset",
     "test",
     "shutdown",
     "exit",
 ];
 
-/// Persistent interactive shell session state (such as active `cairn-store` working scope).
+/// Persistent interactive shell session state (active `cairn-store` scope and scoped launch config).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShellState {
     /// Active working scope tags set by `use` (auto-applied to `ls` queries and `put` objects).
     pub scope: Vec<(String, String)>,
+    /// Explicit typed launch properties (`key -> raw value`, e.g. `editor.tabstop=2`, `ui.color=true`).
+    /// Never inherited ambiently — only keys matching a launched program's namespace or `ui.*` are passed.
+    pub props: Vec<(String, String)>,
 }
 
 impl ShellState {
@@ -215,9 +222,32 @@ pub fn exec_command_with_state<H: ShellHost>(
     let _ = exec_command_internal(host, state, line);
 }
 
-fn try_run_standalone<H: ShellHost>(host: &mut H, name: &str, rest: &[String]) -> bool {
+fn scoped_props_for_program<'a>(
+    state: &'a ShellState,
+    program_name: &str,
+) -> Vec<(&'a str, &'a str)> {
+    let stem = program_name.strip_suffix(".elf").unwrap_or(program_name);
+    state
+        .props
+        .iter()
+        .filter(|(k, _)| {
+            k.starts_with("ui.")
+                || k.strip_prefix(stem).is_some_and(|r| r.starts_with('.'))
+                || (stem == "edit" && k.starts_with("editor."))
+        })
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect()
+}
+
+fn try_run_standalone<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    name: &str,
+    rest: &[String],
+) -> bool {
     let arg_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
-    match host.exec_program(name, &arg_refs) {
+    let scoped = scoped_props_for_program(state, name);
+    match host.exec_program_with_props(name, &arg_refs, &scoped) {
         Ok(Some(0)) => true,
         Ok(Some(code)) => {
             host.write_str(&format!("{YELLOW}{name}:{RESET} exited with code {code}\n"));
@@ -254,16 +284,18 @@ fn exec_command_internal<H: ShellHost>(
             host.write_str(&out);
         }
         "uptime" => cmd_uptime(host),
+        "date" => cmd_date(host),
+        "rand" => cmd_rand(host, rest),
         "sysinfo" => cmd_sysinfo(host),
         "ps" => cmd_ps(host),
         "top" => {
-            if !rest.is_empty() && try_run_standalone(host, "top", rest) {
+            if !rest.is_empty() && try_run_standalone(host, state, "top", rest) {
                 return ExecOutcome::Continue;
             }
             cmd_top(host);
         }
         "dmesg" => {
-            if !try_run_standalone(host, "dmesg", rest) {
+            if !try_run_standalone(host, state, "dmesg", rest) {
                 cmd_dmesg(host);
             }
         }
@@ -273,7 +305,7 @@ fn exec_command_internal<H: ShellHost>(
         "trace" => cmd_trace(host, rest),
         "tap" => cmd_tap(host, rest),
         "lspci" => {
-            if !try_run_standalone(host, "lspci", rest) {
+            if !try_run_standalone(host, state, "lspci", rest) {
                 cmd_lspci(host);
             }
         }
@@ -300,6 +332,9 @@ fn exec_command_internal<H: ShellHost>(
         "ping" => cmd_ping(host, rest),
         "http" => cmd_http(host, rest),
         "describe" => cmd_describe(host, rest),
+        "config" => cmd_config(host, state),
+        "set" => cmd_set(host, state, rest),
+        "unset" => cmd_unset(host, state, rest),
         "test" => cmd_test(host),
         "exit" => {
             let code = rest
@@ -320,7 +355,8 @@ fn exec_command_internal<H: ShellHost>(
         }
         unknown => {
             let arg_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
-            match host.exec_program(unknown, &arg_refs) {
+            let scoped = scoped_props_for_program(state, unknown);
+            match host.exec_program_with_props(unknown, &arg_refs, &scoped) {
                 Ok(Some(0)) => {}
                 Ok(Some(code)) => {
                     host.write_str(&format!(
@@ -353,7 +389,8 @@ fn cmd_help<H: ShellHost>(host: &mut H) {
 
     let _ = writeln!(out, "  {BOLD_CYAN}System & Telemetry{RESET}");
     let _ = writeln!(out, "    {BOLD_GREEN}sysinfo{RESET}                      Architecture, CPUs, RAM, SQPOLL & IOMMU");
-    let _ = writeln!(out, "    {BOLD_GREEN}uptime{RESET}                       Monotonic kernel uptime");
+    let _ = writeln!(out, "    {BOLD_GREEN}uptime{RESET} / {BOLD_GREEN}date{RESET}                Monotonic uptime or hardware RTC UTC wall-clock");
+    let _ = writeln!(out, "    {BOLD_GREEN}rand{RESET} [bytes]                 Read cryptographic entropy from virtio-rng-pci");
     let _ = writeln!(out, "    {BOLD_GREEN}ps{RESET}                           Capability-scoped domain telemetry table");
     let _ = writeln!(out, "    {BOLD_GREEN}top{RESET}                          Live htop-style CPU/Mem/domain viewer (q to exit)");
     let _ = writeln!(out, "    {BOLD_GREEN}dmesg{RESET}                        Dump lock-free kernel log ring (kmsg)");
@@ -400,13 +437,78 @@ fn cmd_help<H: ShellHost>(host: &mut H) {
     let _ = writeln!(out, "    {BOLD_GREEN}http{RESET} <ip[:port]> [path]      Perform HTTP/1.0 GET request (default: :80 /)");
     let _ = writeln!(out, "    {BOLD_GREEN}describe{RESET} <target>            Query service self-description (SVC_OP_DESCRIBE)\n");
 
-    let _ = writeln!(out, "  {BOLD_CYAN}Shell & Keys{RESET}");
+    let _ = writeln!(out, "  {BOLD_CYAN}Shell, Config & Keys{RESET}");
+    let _ = writeln!(out, "    {BOLD_GREEN}config{RESET} / {BOLD_GREEN}set{RESET} <k> <v> / {BOLD_GREEN}unset{RESET} <k>  Scoped typed launch properties (no ambient env)");
     let _ = writeln!(out, "    {BOLD_GREEN}help{RESET}, {BOLD_GREEN}clear{RESET}, {BOLD_GREEN}echo{RESET}, {BOLD_GREEN}exit{RESET} (restart shell session), {BOLD_GREEN}shutdown{RESET} (power off OS)");
     let _ = writeln!(
         out,
         "    {DIM_GRAY}Keys: Tab=complete  →/Ctrl+F=accept hint  ↑/↓=history  Ctrl+R=search  Ctrl+L=clear{RESET}"
     );
     host.write_str(&out);
+}
+
+fn format_unix_utc(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant civil-from-days algorithm (UTC).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} UTC")
+}
+
+fn cmd_date<H: ShellHost>(host: &mut H) {
+    match host.wall_clock_unix_secs() {
+        Some(secs) if secs > 0 => {
+            host.write_str(&format!(
+                "{BOLD_WHITE}{}{RESET} {DIM_GRAY}(unix={secs}){RESET}\n",
+                format_unix_utc(secs)
+            ));
+        }
+        _ => {
+            let up = format_uptime(host.monotonic_ns());
+            host.write_str(&format!(
+                "{YELLOW}date:{RESET} hardware RTC unavailable (uptime {up})\n"
+            ));
+        }
+    }
+}
+
+fn cmd_rand<H: ShellHost>(host: &mut H, args: &[String]) {
+    let count = args
+        .first()
+        .and_then(|s| parse_u64_auto(s).ok())
+        .map(|v| (v as usize).clamp(1, 256))
+        .unwrap_or(16);
+    let mut buf = alloc::vec![0u8; count];
+    match host.random_bytes(&mut buf) {
+        Ok(n) => {
+            let mut out = String::with_capacity(n * 2 + 32);
+            out.push_str(BOLD_CYAN);
+            for &b in &buf[..n] {
+                let _ = write!(out, "{b:02x}");
+            }
+            let _ = writeln!(out, "{RESET} {DIM_GRAY}({n} bytes){RESET}");
+            host.write_str(&out);
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}rand:{RESET} hardware entropy unavailable ({} / {e})\n",
+                errno_name(e)
+            ));
+        }
+    }
 }
 
 fn cmd_uptime<H: ShellHost>(host: &mut H) {
@@ -502,63 +604,103 @@ fn cmd_sv<H: ShellHost>(host: &mut H, args: &[String]) {
 
 fn cmd_top<H: ShellHost>(host: &mut H) {
     let probe = probe_terminal_size_checked(host);
-    let term_cols = probe.cols;
-    let mut prev_telem: Option<ShellSystemTelemetry> = None;
-    loop {
-        let telem = host.system_telemetry();
-        let domains = host.list_domains();
+    let mut state = TopState::new(probe.cols, probe.rows);
+    let mut frame = String::with_capacity(probe.cols * probe.rows + 1024);
 
-        let mut frame = String::new();
-        frame.push_str("\x1b[2J\x1b[H");
-        if let Some(ref cur) = telem {
-            render_htop_header_sized(
-                cur,
-                prev_telem.as_ref(),
-                domains.len(),
-                term_cols,
-                &mut frame,
-            );
-            prev_telem = telem;
+    loop {
+        if !state.paused {
+            state.push_telemetry(host.system_telemetry());
+        }
+        let domains = host.list_domains();
+        let fallback_info = if !state.has_telemetry() {
+            Some(host.sys_info())
         } else {
-            let info = host.sys_info();
-            let ns = host.monotonic_ns();
-            let total_bytes = info.total_frames * PAGE_SIZE as u64;
-            let free_bytes = info.free_frames * PAGE_SIZE as u64;
-            let used_bytes = total_bytes.saturating_sub(free_bytes);
-            let _ = writeln!(
-                frame,
-                "{BOLD_CYAN}cairn top{RESET} — {BOLD_WHITE}{}{RESET} | CPUs: {} | RAM: {}/{} | SQPOLL: {} | IOMMU: {BOLD_GREEN}{}{RESET} | up {}",
-                info.arch_name,
-                info.online_cpus,
-                format_human_size(used_bytes),
-                format_human_size(total_bytes),
-                info.sqpoll_serviced,
-                iommu_kind_name(info.iommu_kind),
-                format_uptime(ns)
-            );
-        }
-        frame.push_str(DIM_GRAY);
-        for _ in 0..term_cols {
-            frame.push('─');
-        }
-        frame.push_str(RESET);
-        frame.push('\n');
-        format_domain_table(&domains, &mut frame);
-        let _ = writeln!(
-            frame,
-            "\n{DIM_GRAY}Refreshing every 500ms ({term_cols} cols) — press 'q' or Ctrl+C to exit{RESET}"
-        );
+            None
+        };
+        let fallback_uptime = if fallback_info.is_some() {
+            host.monotonic_ns()
+        } else {
+            0
+        };
+
+        state.render(fallback_info.as_ref(), fallback_uptime, &domains, &mut frame);
         host.write_str(&frame);
 
-        if probe.exit_requested || poll_top_exit(host) {
+        if probe.exit_requested {
             break;
         }
-        host.wait_for_input_or_timeout(500);
-        if poll_top_exit(host) {
+
+        // Drain any pending keys immediately before waiting.
+        let mut exit_now = false;
+        let mut immediate_redraw = false;
+        while let Some(b) = host.read_byte() {
+            match state.handle_byte(b, &domains) {
+                TopAction::Exit => {
+                    exit_now = true;
+                    break;
+                }
+                TopAction::Revoke { cap_id, alias } => {
+                    match host.revoke_cap(cap_id) {
+                        Ok(n) => {
+                            state.status_notice = Some(format!(
+                                "Revoked '{alias}' (@{}) — {n} CDT node(s) torn down",
+                                cap_id.raw()
+                            ));
+                        }
+                        Err(e) => {
+                            state.status_notice = Some(format!(
+                                "Revoke '{alias}' failed: {} ({e})",
+                                errno_name(e)
+                            ));
+                        }
+                    }
+                    immediate_redraw = true;
+                }
+                TopAction::Continue { redraw } => {
+                    immediate_redraw |= redraw;
+                }
+            }
+        }
+        if exit_now {
+            break;
+        }
+        if immediate_redraw {
+            continue;
+        }
+
+        // Wait up to `state.refresh_ms()` while remaining responsive to keypresses.
+        host.wait_for_input_or_timeout(state.refresh_ms());
+
+        while let Some(b) = host.read_byte() {
+            match state.handle_byte(b, &domains) {
+                TopAction::Exit => {
+                    exit_now = true;
+                    break;
+                }
+                TopAction::Revoke { cap_id, alias } => {
+                    match host.revoke_cap(cap_id) {
+                        Ok(n) => {
+                            state.status_notice = Some(format!(
+                                "Revoked '{alias}' (@{}) — {n} CDT node(s) torn down",
+                                cap_id.raw()
+                            ));
+                        }
+                        Err(e) => {
+                            state.status_notice = Some(format!(
+                                "Revoke '{alias}' failed: {} ({e})",
+                                errno_name(e)
+                            ));
+                        }
+                    }
+                }
+                TopAction::Continue { .. } => {}
+            }
+        }
+        if exit_now {
             break;
         }
     }
-    host.write_str("\n");
+    host.write_str("\x1b[?25h\n");
 }
 
 fn cmd_dmesg<H: ShellHost>(host: &mut H) {
@@ -650,16 +792,6 @@ fn cmd_logs<H: ShellHost>(host: &mut H, args: &[String]) {
             ));
         }
     }
-}
-
-fn poll_top_exit<H: ShellHost>(host: &mut H) -> bool {
-    let mut exit = false;
-    while let Some(b) = host.read_byte() {
-        if matches!(b, b'q' | b'Q' | 0x03 | 0x1b) {
-            exit = true;
-        }
-    }
-    exit
 }
 
 fn format_domain_table(domains: &[ShellDomainEntry], out: &mut String) {
@@ -1694,6 +1826,93 @@ fn cmd_hexdump<H: ShellHost>(host: &mut H, args: &[String]) {
     }
 }
 
+fn infer_prop_type(val: &str) -> &'static str {
+    if val == "true" || val == "false" {
+        "bool"
+    } else if val.parse::<i64>().is_ok() {
+        "int"
+    } else {
+        "str"
+    }
+}
+
+fn persist_shell_config<H: ShellHost>(host: &mut H, state: &ShellState) {
+    let mut payload = String::new();
+    for (k, v) in &state.props {
+        let _ = writeln!(payload, "{k}={v}");
+    }
+    let _ = host.store_put("shell.config", &[("tag", "config")], payload.as_bytes());
+}
+
+fn cmd_config<H: ShellHost>(host: &mut H, state: &ShellState) {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{BOLD_WHITE}{:<24} {:<6} {}{RESET}",
+        "KEY", "TYPE", "VALUE"
+    );
+    if state.props.is_empty() {
+        let _ = writeln!(
+            out,
+            "  {DIM_GRAY}(no launch properties set — try 'set editor.tabstop 2' or 'set top.refresh_ms 250'){RESET}"
+        );
+    } else {
+        for (k, v) in &state.props {
+            let ty = infer_prop_type(v);
+            let _ = writeln!(
+                out,
+                "{BOLD_CYAN}{:<24}{RESET} {YELLOW}{:<6}{RESET} {BOLD_WHITE}{v}{RESET}",
+                k, ty
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "{DIM_GRAY}Scoped delivery: only '<program>.*' and 'ui.*' keys are passed to launched domains (zero ambient env){RESET}"
+    );
+    host.write_str(&out);
+}
+
+fn cmd_set<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) {
+    if args.len() < 2 {
+        host.write_str("usage: set <namespace.key> <value>  (e.g. set editor.tabstop 2)\n");
+        return;
+    }
+    let key = &args[0];
+    if !key.contains('.') || key.starts_with('.') || key.ends_with('.') {
+        host.write_str(&format!(
+            "{BOLD_RED}set:{RESET} key '{key}' must be namespaced like '<program>.<key>' or 'ui.<key>'\n"
+        ));
+        return;
+    }
+    let value = args[1..].join(" ");
+    let ty = infer_prop_type(&value);
+    if let Some((_, existing)) = state.props.iter_mut().find(|(k, _)| k == key) {
+        *existing = value.clone();
+    } else {
+        state.props.push((key.clone(), value.clone()));
+    }
+    persist_shell_config(host, state);
+    host.write_str(&format!(
+        "{BOLD_GREEN}set{RESET} {BOLD_CYAN}{key}{RESET} = {BOLD_WHITE}{value}{RESET} {DIM_GRAY}({ty}){RESET}\n"
+    ));
+}
+
+fn cmd_unset<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) {
+    let Some(key) = args.first() else {
+        host.write_str("usage: unset <namespace.key>\n");
+        return;
+    };
+    let before = state.props.len();
+    state.props.retain(|(k, _)| k != key);
+    if state.props.len() == before {
+        host.write_str(&format!("{YELLOW}unset:{RESET} '{key}' not set\n"));
+    } else {
+        persist_shell_config(host, state);
+        host.write_str(&format!("{DIM_GRAY}unset {key}{RESET}\n"));
+    }
+}
+
 fn cmd_programs<H: ShellHost>(host: &mut H) {
     let mut out = String::new();
     let _ = writeln!(
@@ -2544,6 +2763,7 @@ mod tests {
         service_logs: Vec<(String, Vec<String>)>,
         log_calls: Vec<(String, usize)>,
         exec_calls: Vec<(String, Vec<String>)>,
+        exec_props: Vec<Vec<(String, String)>>,
     }
 
     impl MockHost {
@@ -2639,6 +2859,7 @@ mod tests {
                 service_logs: Vec::new(),
                 log_calls: Vec::new(),
                 exec_calls: Vec::new(),
+                exec_props: Vec::new(),
             }
         }
 
@@ -3109,10 +3330,25 @@ mod tests {
         }
 
         fn exec_program(&mut self, name: &str, args: &[&str]) -> Result<Option<i64>, i64> {
+            self.exec_program_with_props(name, args, &[])
+        }
+
+        fn exec_program_with_props(
+            &mut self,
+            name: &str,
+            args: &[&str],
+            props: &[(&str, &str)],
+        ) -> Result<Option<i64>, i64> {
             self.exec_calls.push((
                 name.into(),
                 args.iter().map(|s| (*s).into()).collect(),
             ));
+            self.exec_props.push(
+                props
+                    .iter()
+                    .map(|&(k, v)| (String::from(k), String::from(v)))
+                    .collect(),
+            );
             match name {
                 "smp-probe" | "smp-probe.elf" => {
                     self.write_str("smp-probe: 4 CPUs online OK\n");
@@ -3120,8 +3356,20 @@ mod tests {
                 }
                 "fault-probe" => Ok(Some(139)),
                 "broken-elf" => Err(errno::ERR_NOMEM),
+                "edit" => Ok(Some(0)),
                 _ => Ok(None),
             }
+        }
+
+        fn wall_clock_unix_secs(&mut self) -> Option<u64> {
+            Some(1_798_270_000) // 2026-12-26 07:26:40 UTC
+        }
+
+        fn random_bytes(&mut self, dst: &mut [u8]) -> Result<usize, i64> {
+            for (i, b) in dst.iter_mut().enumerate() {
+                *b = (0xA0u8).wrapping_add(i as u8);
+            }
+            Ok(dst.len())
         }
 
         fn run_self_tests(&mut self) -> (u32, u32, u32) {
@@ -3857,5 +4105,34 @@ mod tests {
         assert!(progs.contains("Shell Built-ins:"));
         exec_command(&mut host, "apps");
         assert!(host.take_out().contains("Shell Built-ins:"));
+
+        // Scoped launch properties (`set` / `config` / `unset`) — zero ambient leakage!
+        let mut st = ShellState::default();
+        exec_command_with_state(&mut host, &mut st, "set editor.tabstop 2");
+        exec_command_with_state(&mut host, &mut st, "set ui.color true");
+        exec_command_with_state(&mut host, &mut st, "set secret.api_key hunter2");
+        let _ = host.take_out();
+
+        exec_command_with_state(&mut host, &mut st, "config");
+        let cfg_out = host.take_out();
+        assert!(cfg_out.contains("editor.tabstop"));
+        assert!(cfg_out.contains("int"));
+        assert!(cfg_out.contains("bool"));
+
+        // Launching `edit` forwards ONLY `editor.*` and `ui.*`, NEVER `secret.api_key`.
+        exec_command_with_state(&mut host, &mut st, "edit notes");
+        let forwarded = host.exec_props.last().unwrap();
+        assert!(forwarded.iter().any(|(k, v)| k == "editor.tabstop" && v == "2"));
+        assert!(forwarded.iter().any(|(k, v)| k == "ui.color" && v == "true"));
+        assert!(!forwarded.iter().any(|(k, _)| k == "secret.api_key"));
+
+        exec_command_with_state(&mut host, &mut st, "unset secret.api_key");
+        assert_eq!(st.props.len(), 2);
+
+        // Hardware RTC `date` and VirtIO-RNG `rand`.
+        exec_command(&mut host, "date");
+        assert!(host.take_out().contains("2026-12-26 07:26:40 UTC"));
+        exec_command(&mut host, "rand 4");
+        assert!(host.take_out().contains("a0a1a2a3"));
     }
 }
