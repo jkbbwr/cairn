@@ -24,6 +24,8 @@
 #define FILE_FLAG_NBF    (1U << 5)
 #define FILE_FLAG_INUSE  (1U << 6)
 #define FILE_FLAG_STATIC (1U << 7)
+#define FILE_FLAG_RBUF   (1U << 8)
+#define FILE_FLAG_WBUF   (1U << 9)
 
 #define CAIRN_LIBC_MAX_FILES 32
 
@@ -59,16 +61,34 @@ static int write_all_fd(int fd, const uint8_t *data, size_t len) {
     return 0;
 }
 
+static void discard_read_buf(FILE *stream) {
+    if ((stream->flags & FILE_FLAG_RBUF) == 0U) {
+        return;
+    }
+    if (stream->buf_pos < stream->buf_len) {
+        off_t unread = (off_t)(stream->buf_len - stream->buf_pos);
+        (void)lseek(stream->fd, -unread, SEEK_CUR);
+    }
+    stream->buf_pos = 0U;
+    stream->buf_len = 0U;
+    stream->flags &= ~FILE_FLAG_RBUF;
+}
+
 static int flush_one(FILE *stream) {
     if (stream == NULL) {
         return 0;
     }
-    if ((stream->flags & FILE_FLAG_WRITE) != 0U && stream->buf_len > 0U) {
-        if (write_all_fd(stream->fd, stream->buf, stream->buf_len) < 0) {
-            stream->flags |= FILE_FLAG_ERR;
-            return EOF;
+    if ((stream->flags & FILE_FLAG_WBUF) != 0U) {
+        if (stream->buf_len > 0U) {
+            if (write_all_fd(stream->fd, stream->buf, stream->buf_len) < 0) {
+                stream->flags |= FILE_FLAG_ERR;
+                return EOF;
+            }
+            stream->buf_len = 0U;
         }
-        stream->buf_len = 0U;
+        stream->flags &= ~FILE_FLAG_WBUF;
+    } else if ((stream->flags & FILE_FLAG_RBUF) != 0U) {
+        discard_read_buf(stream);
     }
     if (stream->fd == STDOUT_FILENO || stream->fd == STDERR_FILENO) {
         (void)cairn_flush();
@@ -112,6 +132,11 @@ int fputc(int c, FILE *stream) {
         errno = EBADF;
         return EOF;
     }
+    if ((stream->flags & FILE_FLAG_RBUF) != 0U) {
+        discard_read_buf(stream);
+        stream->has_ungetc = 0U;
+    }
+
     unsigned char ch = (unsigned char)c;
 
     if ((stream->flags & FILE_FLAG_NBF) != 0U) {
@@ -127,6 +152,7 @@ int fputc(int c, FILE *stream) {
             return EOF;
         }
     }
+    stream->flags |= FILE_FLAG_WBUF;
     stream->buf[stream->buf_len++] = ch;
     if (((stream->flags & FILE_FLAG_LBF) != 0U && ch == '\n') ||
         stream->buf_len >= sizeof(stream->buf)) {
@@ -163,6 +189,25 @@ int puts(const char *s) {
     return 0;
 }
 
+static int refill_read_buf(FILE *stream) {
+    ssize_t n = read(stream->fd, stream->buf, sizeof(stream->buf));
+    if (n > 0) {
+        stream->flags |= FILE_FLAG_RBUF;
+        stream->buf_pos = 0U;
+        stream->buf_len = (size_t)n;
+        return 1;
+    }
+    stream->flags &= ~FILE_FLAG_RBUF;
+    stream->buf_pos = 0U;
+    stream->buf_len = 0U;
+    if (n == 0) {
+        stream->flags |= FILE_FLAG_EOF;
+    } else {
+        stream->flags |= FILE_FLAG_ERR;
+    }
+    return 0;
+}
+
 int fgetc(FILE *stream) {
     if (stream == NULL || (stream->flags & FILE_FLAG_READ) == 0U) {
         errno = EBADF;
@@ -173,17 +218,34 @@ int fgetc(FILE *stream) {
         stream->flags &= ~FILE_FLAG_EOF;
         return stream->ungetc_ch;
     }
-    unsigned char ch = 0U;
-    ssize_t n = read(stream->fd, &ch, 1U);
-    if (n == 1) {
-        return (int)ch;
+    if ((stream->flags & FILE_FLAG_WBUF) != 0U) {
+        if (flush_one(stream) != 0) {
+            return EOF;
+        }
     }
-    if (n == 0) {
-        stream->flags |= FILE_FLAG_EOF;
+
+    if ((stream->flags & FILE_FLAG_NBF) != 0U) {
+        unsigned char ch = 0U;
+        ssize_t n = read(stream->fd, &ch, 1U);
+        if (n == 1) {
+            return (int)ch;
+        }
+        if (n == 0) {
+            stream->flags |= FILE_FLAG_EOF;
+            return EOF;
+        }
+        stream->flags |= FILE_FLAG_ERR;
         return EOF;
     }
-    stream->flags |= FILE_FLAG_ERR;
-    return EOF;
+
+    if ((stream->flags & FILE_FLAG_RBUF) != 0U && stream->buf_pos < stream->buf_len) {
+        return (int)stream->buf[stream->buf_pos++];
+    }
+
+    if (!refill_read_buf(stream)) {
+        return EOF;
+    }
+    return (int)stream->buf[stream->buf_pos++];
 }
 
 int getchar(void) {
@@ -196,6 +258,27 @@ char *fgets(char *s, int size, FILE *stream) {
     }
     int i = 0;
     while (i + 1 < size) {
+        if (!stream->has_ungetc &&
+            (stream->flags & FILE_FLAG_RBUF) != 0U &&
+            stream->buf_pos < stream->buf_len) {
+            size_t avail = stream->buf_len - stream->buf_pos;
+            size_t need = (size_t)(size - 1 - i);
+            size_t take = avail < need ? avail : need;
+            const uint8_t *src = stream->buf + stream->buf_pos;
+            const uint8_t *nl = (const uint8_t *)memchr(src, '\n', take);
+            if (nl != NULL) {
+                size_t line_len = (size_t)(nl - src) + 1U;
+                memcpy(s + i, src, line_len);
+                stream->buf_pos += line_len;
+                i += (int)line_len;
+                break;
+            }
+            memcpy(s + i, src, take);
+            stream->buf_pos += take;
+            i += (int)take;
+            continue;
+        }
+
         int c = fgetc(stream);
         if (c == EOF) {
             if (i == 0) {
@@ -287,6 +370,11 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
         errno = EOVERFLOW;
         return 0U;
     }
+    if ((stream->flags & FILE_FLAG_WBUF) != 0U) {
+        if (flush_one(stream) != 0) {
+            return 0U;
+        }
+    }
 
     size_t total = size * nmemb;
     uint8_t *dst = (uint8_t *)ptr;
@@ -297,8 +385,33 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
         stream->has_ungetc = 0U;
     }
 
+    if ((stream->flags & FILE_FLAG_RBUF) != 0U && stream->buf_pos < stream->buf_len && got < total) {
+        size_t avail = stream->buf_len - stream->buf_pos;
+        size_t need = total - got;
+        size_t take = avail < need ? avail : need;
+        memcpy(dst + got, stream->buf + stream->buf_pos, take);
+        stream->buf_pos += take;
+        got += take;
+        if (stream->buf_pos >= stream->buf_len) {
+            stream->buf_pos = 0U;
+            stream->buf_len = 0U;
+            stream->flags &= ~FILE_FLAG_RBUF;
+        }
+    }
+
     while (got < total) {
-        ssize_t n = read(stream->fd, dst + got, total - got);
+        size_t rem = total - got;
+        if ((stream->flags & FILE_FLAG_NBF) == 0U && rem < sizeof(stream->buf)) {
+            if (!refill_read_buf(stream)) {
+                break;
+            }
+            size_t take = stream->buf_len < rem ? stream->buf_len : rem;
+            memcpy(dst + got, stream->buf, take);
+            stream->buf_pos = take;
+            got += take;
+            continue;
+        }
+        ssize_t n = read(stream->fd, dst + got, rem);
         if (n < 0) {
             stream->flags |= FILE_FLAG_ERR;
             break;
@@ -325,6 +438,10 @@ size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
         stream->flags |= FILE_FLAG_ERR;
         errno = EOVERFLOW;
         return 0U;
+    }
+    if ((stream->flags & FILE_FLAG_RBUF) != 0U) {
+        discard_read_buf(stream);
+        stream->has_ungetc = 0U;
     }
 
     size_t total = size * nmemb;
@@ -353,6 +470,7 @@ size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
         }
 
         size_t take = chunk < space ? chunk : space;
+        stream->flags |= FILE_FLAG_WBUF;
         memcpy(stream->buf + stream->buf_len, src + written, take);
         stream->buf_len += take;
         written += take;
@@ -402,12 +520,17 @@ long ftell(FILE *stream) {
         errno = EINVAL;
         return -1L;
     }
-    if (flush_one(stream) != 0) {
-        return -1L;
+    if ((stream->flags & FILE_FLAG_WBUF) != 0U) {
+        if (flush_one(stream) != 0) {
+            return -1L;
+        }
     }
     off_t pos = lseek(stream->fd, 0, SEEK_CUR);
     if (pos == (off_t)-1) {
         return -1L;
+    }
+    if ((stream->flags & FILE_FLAG_RBUF) != 0U && stream->buf_pos < stream->buf_len) {
+        pos -= (off_t)(stream->buf_len - stream->buf_pos);
     }
     if (stream->has_ungetc && pos > 0) {
         --pos;
@@ -460,7 +583,7 @@ _Noreturn void __cairn_assert_fail(const char *expr, const char *file, int line,
 }
 
 /* -------------------------------------------------------------------------
- * Freestanding C11 printf/vsnprintf formatter (zero floating-point ops)
+ * Freestanding C11 printf/vsnprintf formatter (integers + IEEE-754 double)
  * ------------------------------------------------------------------------- */
 
 typedef struct {
@@ -557,6 +680,366 @@ static void format_uint(fmt_sink_t *sink, unsigned long long val, unsigned base,
     }
 }
 
+/*
+ * Format an IEEE-754 `double` for `%f`, `%F`, `%e`, `%E`, `%g`, `%G` without libm.
+ * Handles NaN, +/-Inf, -0.0, subnormals, full 10^-324..10^+308 range, precision,
+ * width, left/zero/sign/space/alt flags, and round-half-to-even rounding.
+ */
+CAIRN_FP_TARGET
+static void format_float(fmt_sink_t *sink, double val, char spec,
+                         unsigned flags, int width, int prec) {
+    static const double k_pow10_pos[9] = {
+        1e256, 1e128, 1e64, 1e32, 1e16, 1e8, 1e4, 1e2, 1e1
+    };
+    static const int k_pow10_exp[9] = {
+        256, 128, 64, 32, 16, 8, 4, 2, 1
+    };
+
+    uint64_t bits = 0ULL;
+    memcpy(&bits, &val, sizeof(bits));
+    int neg = (int)((bits >> 63) & 1ULL);
+    uint32_t exp_bits = (uint32_t)((bits >> 52) & 0x7FFU);
+    uint64_t mant_bits = bits & 0x000FFFFFFFFFFFFFULL;
+    int upper = (spec == 'F' || spec == 'E' || spec == 'G');
+
+    char sign_char = '\0';
+    if (neg) {
+        sign_char = '-';
+    } else if ((flags & FMT_FLAG_PLUS) != 0U) {
+        sign_char = '+';
+    } else if ((flags & FMT_FLAG_SPACE) != 0U) {
+        sign_char = ' ';
+    }
+
+    /* NaN and Infinity: space-padded (never zero-padded). */
+    if (exp_bits == 0x7FFU) {
+        const char *word = (mant_bits != 0ULL)
+            ? (upper ? "NAN" : "nan")
+            : (upper ? "INF" : "inf");
+        int sign_len = (sign_char != '\0') ? 1 : 0;
+        int total_len = sign_len + 3;
+        int pad = (width > total_len) ? (width - total_len) : 0;
+        if ((flags & FMT_FLAG_LEFT) == 0U) {
+            sink_pad(sink, ' ', pad);
+        }
+        if (sign_char != '\0') {
+            sink_putc(sink, sign_char);
+        }
+        sink_puts_n(sink, word, 3U);
+        if ((flags & FMT_FLAG_LEFT) != 0U) {
+            sink_pad(sink, ' ', pad);
+        }
+        return;
+    }
+
+    if (prec < 0) {
+        prec = 6;
+    }
+    if (prec > 128) {
+        prec = 128;
+    }
+
+    /* Magnitude with sign bit cleared (preserves -0.0 sign_char above). */
+    uint64_t abs_bits = bits & ~(1ULL << 63);
+    double mag = 0.0;
+    memcpy(&mag, &abs_bits, sizeof(mag));
+
+    int is_zero = (abs_bits == 0ULL);
+    int dec_exp = 0;
+    uint8_t digits[20];
+    memset(digits, 0, sizeof(digits));
+    int has_extra_nonzero = 0;
+
+    if (!is_zero) {
+        double m = mag;
+        if (m >= 10.0) {
+            for (int i = 0; i < 9; ++i) {
+                if (m >= k_pow10_pos[i]) {
+                    m /= k_pow10_pos[i];
+                    dec_exp += k_pow10_exp[i];
+                }
+            }
+        } else if (m < 1.0) {
+            for (int i = 0; i < 9; ++i) {
+                if (m * k_pow10_pos[i] < 10.0) {
+                    m *= k_pow10_pos[i];
+                    dec_exp -= k_pow10_exp[i];
+                }
+            }
+        }
+        while (m >= 10.0) {
+            m /= 10.0;
+            dec_exp += 1;
+        }
+        while (m < 1.0 && m > 0.0) {
+            m *= 10.0;
+            dec_exp -= 1;
+        }
+
+        /* Extract 18 significant decimal digits in two exact integer chunks. */
+        double scaled = m * 1e8;
+        uint32_t hi = (uint32_t)scaled;
+        double rem = (scaled - (double)hi) * 1e9;
+        uint32_t lo = (uint32_t)rem;
+        double frac = rem - (double)lo;
+        if (lo >= 1000000000U) {
+            lo -= 1000000000U;
+            hi += 1U;
+        }
+        if (hi >= 1000000000U) {
+            hi /= 10U;
+            dec_exp += 1;
+        }
+        for (int i = 8; i >= 0; --i) {
+            digits[i] = (uint8_t)(hi % 10U);
+            hi /= 10U;
+        }
+        for (int i = 17; i >= 9; --i) {
+            digits[i] = (uint8_t)(lo % 10U);
+            lo /= 10U;
+        }
+        if (frac > 0.0) {
+            has_extra_nonzero = 1;
+        }
+    }
+
+    int is_g = (spec == 'g' || spec == 'G');
+    int is_e = (spec == 'e' || spec == 'E');
+    int g_prec = is_g ? (prec == 0 ? 1 : prec) : prec;
+
+    /* Determine how many significant digits to round to. */
+    int sig_digits;
+    if (is_e) {
+        sig_digits = prec + 1;
+    } else if (is_g) {
+        sig_digits = g_prec;
+    } else {
+        /* %f / %F */
+        if (is_zero) {
+            sig_digits = 0;
+        } else {
+            sig_digits = dec_exp + 1 + prec;
+        }
+    }
+
+    /* Perform round-half-to-even on `digits[0..18]` when rounding within 18 digits. */
+    if (!is_zero) {
+        if (sig_digits == 0) {
+            /* Value is around 0.5 * 10^(-prec): check if it rounds up to 1 * 10^(-prec). */
+            int round_up = 0;
+            if (digits[0] > 5U) {
+                round_up = 1;
+            } else if (digits[0] == 5U) {
+                int tail_nz = has_extra_nonzero;
+                for (int i = 1; i < 18; ++i) {
+                    if (digits[i] != 0U) {
+                        tail_nz = 1;
+                        break;
+                    }
+                }
+                if (tail_nz) {
+                    round_up = 1;
+                }
+            }
+            memset(digits, 0, sizeof(digits));
+            if (round_up) {
+                digits[0] = 1U;
+                dec_exp += 1;
+                sig_digits = 1;
+            } else {
+                is_zero = 1;
+                dec_exp = 0;
+            }
+        } else if (sig_digits < 0) {
+            memset(digits, 0, sizeof(digits));
+            is_zero = 1;
+            dec_exp = 0;
+        } else if (sig_digits < 18) {
+            uint8_t next_d = digits[sig_digits];
+            int round_up = 0;
+            if (next_d > 5U) {
+                round_up = 1;
+            } else if (next_d == 5U) {
+                int tail_nz = has_extra_nonzero;
+                for (int i = sig_digits + 1; i < 18; ++i) {
+                    if (digits[i] != 0U) {
+                        tail_nz = 1;
+                        break;
+                    }
+                }
+                if (tail_nz || ((digits[sig_digits - 1] & 1U) != 0U)) {
+                    round_up = 1;
+                }
+            }
+            for (int i = sig_digits; i < 18; ++i) {
+                digits[i] = 0U;
+            }
+            if (round_up) {
+                int carry = 1;
+                for (int i = sig_digits - 1; i >= 0 && carry; --i) {
+                    unsigned sum = (unsigned)digits[i] + 1U;
+                    if (sum >= 10U) {
+                        digits[i] = 0U;
+                    } else {
+                        digits[i] = (uint8_t)sum;
+                        carry = 0;
+                    }
+                }
+                if (carry) {
+                    digits[0] = 1U;
+                    for (int i = 1; i < 18; ++i) {
+                        digits[i] = 0U;
+                    }
+                    dec_exp += 1;
+                }
+            }
+        }
+    }
+
+    /* Choose effective mode (`e` vs `f`) and precision after rounding. */
+    int use_exp = is_e;
+    int eff_prec = prec;
+    int trim_zeros = 0;
+    if (is_g) {
+        if (!is_zero && (dec_exp < -4 || dec_exp >= g_prec)) {
+            use_exp = 1;
+            eff_prec = g_prec - 1;
+        } else {
+            use_exp = 0;
+            eff_prec = is_zero ? (g_prec - 1) : (g_prec - 1 - dec_exp);
+            if (eff_prec < 0) {
+                eff_prec = 0;
+            }
+        }
+        trim_zeros = ((flags & FMT_FLAG_ALT) == 0U);
+    }
+
+    /* Build formatted body (without sign or padding) into stack buffer. */
+    char body[512];
+    size_t blen = 0U;
+
+    if (use_exp) {
+        body[blen++] = (char)('0' + digits[0]);
+        int frac_len = eff_prec;
+        if (trim_zeros) {
+            while (frac_len > 0) {
+                uint8_t d = (frac_len < 18) ? digits[frac_len] : 0U;
+                if (d != 0U) {
+                    break;
+                }
+                --frac_len;
+            }
+        }
+        if (frac_len > 0 || (flags & FMT_FLAG_ALT) != 0U) {
+            body[blen++] = '.';
+            for (int i = 0; i < frac_len && blen + 16U < sizeof(body); ++i) {
+                uint8_t d = (i + 1 < 18) ? digits[i + 1] : 0U;
+                body[blen++] = (char)('0' + d);
+            }
+        }
+        body[blen++] = upper ? 'E' : 'e';
+        int e = is_zero ? 0 : dec_exp;
+        if (e < 0) {
+            body[blen++] = '-';
+            e = -e;
+        } else {
+            body[blen++] = '+';
+        }
+        if (e >= 100) {
+            body[blen++] = (char)('0' + (e / 100));
+            body[blen++] = (char)('0' + ((e / 10) % 10));
+            body[blen++] = (char)('0' + (e % 10));
+        } else {
+            body[blen++] = (char)('0' + (e / 10));
+            body[blen++] = (char)('0' + (e % 10));
+        }
+    } else {
+        /* Fixed-point `%f` / `%F` (or `%g` in fixed range). */
+        if (is_zero) {
+            body[blen++] = '0';
+            int frac_len = trim_zeros ? 0 : eff_prec;
+            if (frac_len > 0 || (flags & FMT_FLAG_ALT) != 0U) {
+                body[blen++] = '.';
+                for (int i = 0; i < frac_len && blen + 2U < sizeof(body); ++i) {
+                    body[blen++] = '0';
+                }
+            }
+        } else if (dec_exp >= 0) {
+            int int_digits = dec_exp + 1;
+            for (int i = 0; i < int_digits && blen + 2U < sizeof(body); ++i) {
+                uint8_t d = (i < 18) ? digits[i] : 0U;
+                body[blen++] = (char)('0' + d);
+            }
+            int frac_len = eff_prec;
+            if (trim_zeros) {
+                while (frac_len > 0) {
+                    int idx = int_digits + frac_len - 1;
+                    uint8_t d = (idx < 18) ? digits[idx] : 0U;
+                    if (d != 0U) {
+                        break;
+                    }
+                    --frac_len;
+                }
+            }
+            if (frac_len > 0 || (flags & FMT_FLAG_ALT) != 0U) {
+                if (blen + 2U < sizeof(body)) {
+                    body[blen++] = '.';
+                }
+                for (int i = 0; i < frac_len && blen + 2U < sizeof(body); ++i) {
+                    int idx = int_digits + i;
+                    uint8_t d = (idx < 18) ? digits[idx] : 0U;
+                    body[blen++] = (char)('0' + d);
+                }
+            }
+        } else {
+            /* 0 < mag < 1: `dec_exp < 0` */
+            body[blen++] = '0';
+            int lead_zeros = -dec_exp - 1;
+            int frac_len = eff_prec;
+            if (trim_zeros) {
+                while (frac_len > 0) {
+                    int d_idx = frac_len - 1 - lead_zeros;
+                    uint8_t d = (d_idx >= 0 && d_idx < 18) ? digits[d_idx] : 0U;
+                    if (d != 0U) {
+                        break;
+                    }
+                    --frac_len;
+                }
+            }
+            if (frac_len > 0 || (flags & FMT_FLAG_ALT) != 0U) {
+                if (blen + 2U < sizeof(body)) {
+                    body[blen++] = '.';
+                }
+                for (int i = 0; i < frac_len && blen + 2U < sizeof(body); ++i) {
+                    int d_idx = i - lead_zeros;
+                    uint8_t d = (d_idx >= 0 && d_idx < 18) ? digits[d_idx] : 0U;
+                    body[blen++] = (char)('0' + d);
+                }
+            }
+        }
+    }
+
+    int sign_len = (sign_char != '\0') ? 1 : 0;
+    int total_len = sign_len + (int)blen;
+    int pad = (width > total_len) ? (width - total_len) : 0;
+    int use_zero_pad = ((flags & FMT_FLAG_ZERO) != 0U) && ((flags & FMT_FLAG_LEFT) == 0U);
+
+    if ((flags & FMT_FLAG_LEFT) == 0U && !use_zero_pad) {
+        sink_pad(sink, ' ', pad);
+    }
+    if (sign_char != '\0') {
+        sink_putc(sink, sign_char);
+    }
+    if (use_zero_pad) {
+        sink_pad(sink, '0', pad);
+    }
+    sink_puts_n(sink, body, blen);
+    if ((flags & FMT_FLAG_LEFT) != 0U) {
+        sink_pad(sink, ' ', pad);
+    }
+}
+
+CAIRN_FP_TARGET
 static int format_core(fmt_sink_t *sink, const char *fmt, va_list ap_in) {
     va_list ap;
     va_copy(ap, ap_in);
@@ -651,6 +1134,8 @@ static int format_core(fmt_sink_t *sink, const char *fmt, va_list ap_in) {
         } else if (*p == 'j') {
             len_mod = LEN_J;
             ++p;
+        } else if (*p == 'L') {
+            ++p;
         }
 
         char spec = *p;
@@ -712,6 +1197,16 @@ static int format_core(fmt_sink_t *sink, const char *fmt, va_list ap_in) {
                 format_uint(sink, uval, base, upper, flags, width, prec, '\0', prefix);
                 break;
             }
+            case 'f':
+            case 'F':
+            case 'e':
+            case 'E':
+            case 'g':
+            case 'G': {
+                double dval = va_arg(ap, double);
+                format_float(sink, dval, spec, flags, width, prec);
+                break;
+            }
             case 'p': {
                 uintptr_t ptr_val = (uintptr_t)va_arg(ap, void *);
                 format_uint(sink, (unsigned long long)ptr_val, 16U, 0, flags, width, prec, '\0', "0x");
@@ -771,6 +1266,7 @@ static void str_emit(void *ctx, char ch) {
     sc->pos++;
 }
 
+CAIRN_FP_TARGET
 int vsnprintf(char *str, size_t size, const char *fmt, va_list ap) {
     str_ctx_t ctx = { .dst = str, .cap = size, .pos = 0U };
     fmt_sink_t sink = { .emit = str_emit, .ctx = &ctx, .count = 0U };
@@ -782,6 +1278,7 @@ int vsnprintf(char *str, size_t size, const char *fmt, va_list ap) {
     return rc;
 }
 
+CAIRN_FP_TARGET
 int snprintf(char *str, size_t size, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -790,10 +1287,12 @@ int snprintf(char *str, size_t size, const char *fmt, ...) {
     return rc;
 }
 
+CAIRN_FP_TARGET
 int vsprintf(char *str, const char *fmt, va_list ap) {
     return vsnprintf(str, SIZE_MAX, fmt, ap);
 }
 
+CAIRN_FP_TARGET
 int sprintf(char *str, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -808,6 +1307,7 @@ static void file_emit(void *ctx, char ch) {
     (void)fputc((unsigned char)ch, f);
 }
 
+CAIRN_FP_TARGET
 int vfprintf(FILE *stream, const char *fmt, va_list ap) {
     if (stream == NULL) {
         errno = EBADF;
@@ -818,6 +1318,7 @@ int vfprintf(FILE *stream, const char *fmt, va_list ap) {
     return ferror(stream) ? -1 : rc;
 }
 
+CAIRN_FP_TARGET
 int fprintf(FILE *stream, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -826,10 +1327,12 @@ int fprintf(FILE *stream, const char *fmt, ...) {
     return rc;
 }
 
+CAIRN_FP_TARGET
 int vprintf(const char *fmt, va_list ap) {
     return vfprintf(stdout, fmt, ap);
 }
 
+CAIRN_FP_TARGET
 int printf(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);

@@ -74,6 +74,7 @@ struct SmmuDomain {
     id: u32,
     cd_phys: PhysAddr,
     l0_phys: PhysAddr,
+    attached_sid: Option<u16>,
 }
 
 /// ARM SMMUv3 hardware IOMMU controller.
@@ -85,6 +86,7 @@ pub struct ArmSmmuV3 {
     cmdq_log2size: u32,
     cmdq_prod: u32,
     evtq_phys: PhysAddr,
+    evtq_log2size: u32,
     oas_code: u64,
     next_domain_id: u32,
     domains: [Option<SmmuDomain>; MAX_DOMAINS],
@@ -149,6 +151,35 @@ fn alloc_aligned_contiguous(pages: usize, align_bytes: usize) -> Option<PhysAddr
         frame::free_contiguous(PhysAddr(used_end), trail_pages);
     }
     Some(aligned)
+}
+
+/// Frees all 4-level Stage-1 SMMUv3 page-table frames (L3..L0) without freeing leaf DMA data frames.
+fn free_stage1_tables(l0_pa: PhysAddr) {
+    let l0 = table_slice(l0_pa);
+    for &l0e in l0.iter() {
+        if (l0e & DESC_TABLE) != DESC_TABLE {
+            continue;
+        }
+        let l1_pa = PhysAddr(l0e & PHYS_ADDR_MASK);
+        let l1 = table_slice(l1_pa);
+        for &l1e in l1.iter() {
+            if (l1e & DESC_TABLE) != DESC_TABLE {
+                continue;
+            }
+            let l2_pa = PhysAddr(l1e & PHYS_ADDR_MASK);
+            let l2 = table_slice(l2_pa);
+            for &l2e in l2.iter() {
+                if (l2e & DESC_TABLE) != DESC_TABLE {
+                    continue;
+                }
+                let l3_pa = PhysAddr(l2e & PHYS_ADDR_MASK);
+                frame::free_frame(l3_pa);
+            }
+            frame::free_frame(l2_pa);
+        }
+        frame::free_frame(l1_pa);
+    }
+    frame::free_frame(l0_pa);
 }
 
 impl ArmSmmuV3 {
@@ -257,6 +288,7 @@ impl ArmSmmuV3 {
             cmdq_log2size: CMDQ_LOG2SIZE,
             cmdq_prod: 0,
             evtq_phys: PhysAddr::ZERO,
+            evtq_log2size: EVTQ_LOG2SIZE,
             oas_code: 0b101,
             next_domain_id: 1,
             domains: [None; MAX_DOMAINS],
@@ -304,6 +336,7 @@ impl ArmSmmuV3 {
         smmu.cmdq_phys = cmdq_phys;
         smmu.cmdq_log2size = cmdq_log2;
         smmu.evtq_phys = evtq_phys;
+        smmu.evtq_log2size = evtq_log2;
 
         // 3. Initialize every STE to Bypass (Config = 0b100, V = 1) so unattached streams never fault.
         let ste_base = frame::phys_to_virt(strtab_phys) as *mut u64;
@@ -359,6 +392,42 @@ impl ArmSmmuV3 {
         iommu_kind::ARM_SMMUV3
     }
 
+    /// Drains any pending hardware fault/event records from the SMMUv3 Event Queue (`EVTQ`)
+    /// and acknowledges overflow (`EVTQ_PROD.OVFLG` -> `EVTQ_CONS.OVACKFLG`) so `EVTQ` never stalls.
+    pub fn drain_fault_queue(&mut self) -> u32 {
+        if self.evtq_phys.is_null() {
+            return 0;
+        }
+        let q_size = 1u32 << self.evtq_log2size;
+        let idx_mask = q_size - 1;
+        let wrap_mask = (1u32 << (self.evtq_log2size + 1)) - 1;
+
+        let prod = self.read32(REG_EVTQ_PROD);
+        let cons = self.read32(REG_EVTQ_CONS);
+        let prod_ptr = prod & wrap_mask;
+        let mut cons_ptr = cons & wrap_mask;
+        let ovflg = prod & (1u32 << 31);
+        let mut drained = 0u32;
+
+        let evt_base = frame::phys_to_virt(self.evtq_phys) as *const u64;
+        while cons_ptr != prod_ptr && drained < q_size {
+            let slot = (cons_ptr & idx_mask) as usize;
+            unsafe {
+                // Consume the 32-byte event record header before advancing EVTQ_CONS.
+                let _ = evt_base.add(slot * 4).read_volatile();
+            }
+            cons_ptr = (cons_ptr + 1) & wrap_mask;
+            drained += 1;
+        }
+
+        let new_cons = ovflg | cons_ptr;
+        if new_cons != cons {
+            dsb_sy();
+            self.write32(REG_EVTQ_CONS, new_cons);
+        }
+        drained
+    }
+
     /// Creates a new isolated Stage-1 DMA domain with its own Context Descriptor and L0 page table.
     pub fn create_domain(&mut self) -> Result<u32, i64> {
         let slot = self
@@ -366,6 +435,21 @@ impl ArmSmmuV3 {
             .iter()
             .position(|d| d.is_none())
             .ok_or(errno::ERR_NOMEM)?;
+
+        let mut candidate = if self.next_domain_id == 0 || self.next_domain_id > 0xFFFF {
+            1
+        } else {
+            self.next_domain_id
+        };
+        let mut domain_id = None;
+        for _ in 0..=(MAX_DOMAINS + 1) {
+            if self.find_domain(candidate).is_none() {
+                domain_id = Some(candidate);
+                break;
+            }
+            candidate = if candidate >= 0xFFFF { 1 } else { candidate + 1 };
+        }
+        let domain_id = domain_id.ok_or(errno::ERR_NOMEM)?;
 
         let cd_phys = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
         let l0_phys = match frame::alloc_frame() {
@@ -376,11 +460,11 @@ impl ArmSmmuV3 {
             }
         };
 
-        let domain_id = self.next_domain_id;
-        self.next_domain_id = self.next_domain_id.wrapping_add(1);
-        if self.next_domain_id == 0 {
-            self.next_domain_id = 1;
-        }
+        self.next_domain_id = if domain_id >= 0xFFFF {
+            1
+        } else {
+            domain_id + 1
+        };
 
         // Populate 64-byte Stage-1 Context Descriptor (ARM IHI 0070 §5.4).
         let cd_dw0: u64 = 16u64 // T0SZ = 16 (48-bit VA)
@@ -420,8 +504,64 @@ impl ArmSmmuV3 {
             id: domain_id,
             cd_phys,
             l0_phys,
+            attached_sid: None,
         });
         Ok(domain_id)
+    }
+
+    /// Reclaims `domain_id`, restoring its attached STE to Bypass, flushing STE/IOTLB caches,
+    /// draining `EVTQ`, and freeing all Stage-1 page-table frames and its Context Descriptor.
+    pub fn free_domain(&mut self, domain_id: u32) {
+        let Some(slot) = self
+            .domains
+            .iter()
+            .position(|d| d.is_some_and(|dom| dom.id == domain_id))
+        else {
+            return;
+        };
+        let Some(dom) = self.domains[slot].take() else {
+            return;
+        };
+
+        if let Some(sid) = dom.attached_sid {
+            if (sid as usize) < self.strtab_entries {
+                let ste = unsafe {
+                    (frame::phys_to_virt(self.strtab_phys) as *mut u64).add((sid as usize) * 8)
+                };
+                // Break-before-make STE revert back to Bypass (Config = 0b100, V = 1).
+                unsafe {
+                    ste.add(0).write_volatile(0);
+                }
+                dsb_ishst();
+                self.push_cmd(CMD_CFGI_STE | ((sid as u64) << 32), 1);
+                self.cmd_sync();
+
+                let bypass_dw0: u64 = (0b100u64 << 1) | 1u64;
+                unsafe {
+                    for i in 1..8 {
+                        ste.add(i).write_volatile(0);
+                    }
+                    dsb_ishst();
+                    ste.add(0).write_volatile(bypass_dw0);
+                }
+                dsb_ishst();
+                self.push_cmd(CMD_CFGI_STE | ((sid as u64) << 32), 1);
+            }
+        }
+
+        self.push_cmd(
+            CMD_TLBI_NH_ASID | (((domain_id as u64) & 0xFFFF) << 48),
+            0,
+        );
+        self.cmd_sync();
+        let _ = self.drain_fault_queue();
+
+        if !dom.l0_phys.is_null() {
+            free_stage1_tables(dom.l0_phys);
+        }
+        if !dom.cd_phys.is_null() {
+            frame::free_frame(dom.cd_phys);
+        }
     }
 
     /// Attaches PCIe stream `requester_id` (BDF) to `domain_id` by programming its STE for Stage-1 translation.
@@ -430,7 +570,12 @@ impl ArmSmmuV3 {
         if sid >= self.strtab_entries {
             return Err(errno::ERR_INVAL);
         }
-        let dom = self.find_domain(domain_id).ok_or(errno::ERR_INVAL)?;
+        let slot = self
+            .domains
+            .iter()
+            .position(|d| d.is_some_and(|dom| dom.id == domain_id))
+            .ok_or(errno::ERR_INVAL)?;
+        let dom = self.domains[slot].unwrap();
 
         // STE dw0: V=1, Config=0b101 (Stage 1 translate), S1Fmt=0b00 (linear), S1ContextPtr=cd_phys, S1CDMax=0.
         let ste_dw0: u64 = 1u64 | (0b101u64 << 1) | (dom.cd_phys.0 & 0x000F_FFFF_FFFF_FFC0);
@@ -456,6 +601,10 @@ impl ArmSmmuV3 {
             ste.add(0).write_volatile(ste_dw0);
         }
         dsb_ishst();
+
+        if let Some(d) = self.domains[slot].as_mut() {
+            d.attached_sid = Some(requester_id);
+        }
 
         // Invalidate STE cache for this stream and sync.
         self.push_cmd(CMD_CFGI_STE | ((requester_id as u64) << 32), 1);
@@ -542,13 +691,15 @@ impl ArmSmmuV3 {
         Ok(old_phys)
     }
 
-    /// Invalidates SMMUv3 Stage-1 IOTLB entries for `domain_id` and waits for `CMD_SYNC`.
+    /// Invalidates SMMUv3 Stage-1 IOTLB entries for `domain_id`, waits for `CMD_SYNC`,
+    /// and drains any pending `EVTQ` records so the Event Queue never stalls.
     pub fn sync_iotlb(&mut self, domain_id: u32) {
         self.push_cmd(
             CMD_TLBI_NH_ASID | (((domain_id as u64) & 0xFFFF) << 48),
             0,
         );
         self.cmd_sync();
+        let _ = self.drain_fault_queue();
     }
 
     /// Walks `domain_id`'s Stage-1 page table in software to translate `iova` for diagnostics.

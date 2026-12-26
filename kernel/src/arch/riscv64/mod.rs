@@ -29,6 +29,7 @@ pub use sbi::{console_read_byte, console_write_byte};
 #[allow(unused_imports)]
 pub use smp::{
     monotonic_ns, online_cpu_count, send_ipi, start_secondary_cpus, tlb_shootdown_all,
+    tlb_shootdown_asid,
 };
 #[allow(unused_imports)]
 pub use trap::{

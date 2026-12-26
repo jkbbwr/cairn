@@ -3,8 +3,11 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use cairn_abi::{CapId, Cqe, PAGE_SIZE, Sqe, TrustTier, cap_rights, errno, futex_op};
+use cairn_abi::{
+    CapId, Cqe, PAGE_SIZE, Sqe, TrustTier, cap_rights, errno, flight_event, futex_op,
+};
 use cairn_core::cspace::CapKind;
+use cairn_core::flight::emit_flight;
 use cairn_rt::ACTIVE_BITMAP_WORDS;
 
 use crate::domain::scheduler::wake_idle_scheduler_core_prefer;
@@ -187,15 +190,46 @@ impl KernelRuntime {
         mask
     }
 
+    fn refresh_domain_wait_any_dag(&mut self, domain_idx: usize) {
+        let dom_id = self.domains[domain_idx].id;
+        let caller_tier = self.domains[domain_idx].trust_tier;
+        let next_target = self.domains[domain_idx]
+            .pending_wait_any
+            .iter()
+            .flat_map(|w| w.sources.iter().copied())
+            .find_map(|src| match src {
+                WaitSource::OtherDomain(tid) => self
+                    .find_domain_idx(tid)
+                    .filter(|&tidx| !self.domains[tidx].is_dead())
+                    .map(|tidx| (tid, self.domains[tidx].trust_tier)),
+                _ => None,
+            });
+        match next_target {
+            Some((target_id, target_tier)) => {
+                let _ = self
+                    .dag
+                    .set_wait_intent(dom_id, caller_tier, target_id, target_tier);
+            }
+            None => {
+                self.dag.clear_wait_intent(dom_id);
+            }
+        }
+    }
+
     pub(in crate::domain) fn poll_domain_wait_any(&mut self, domain_idx: usize, now_ns: u64) -> bool {
         if self.domains[domain_idx].is_dead() || self.domains[domain_idx].pending_wait_any.is_empty()
         {
             return false;
         }
         let mut completed: Vec<Cqe> = Vec::new();
+        let mut removed_domain_wait = false;
         let mut i = 0usize;
         while i < self.domains[domain_idx].pending_wait_any.len() {
             let wait = self.domains[domain_idx].pending_wait_any[i];
+            let has_other_domain = wait
+                .sources
+                .iter()
+                .any(|s| matches!(s, WaitSource::OtherDomain(_)));
 
             // Verify all watched capabilities remain live; wake immediately if revoked/closed.
             let mut cap_err = None;
@@ -209,6 +243,9 @@ impl KernelRuntime {
             }
             if let Some(e) = cap_err {
                 self.domains[domain_idx].pending_wait_any.remove(i);
+                if has_other_domain {
+                    removed_domain_wait = true;
+                }
                 completed.push(Cqe::simple(wait.user_data, e, 0));
                 continue;
             }
@@ -216,15 +253,24 @@ impl KernelRuntime {
             let mask = self.eval_wait_any_mask(domain_idx, &wait.sources);
             if mask != 0 {
                 self.domains[domain_idx].pending_wait_any.remove(i);
+                if has_other_domain {
+                    removed_domain_wait = true;
+                }
                 completed.push(Cqe::simple(wait.user_data, mask as i64, 0));
                 continue;
             }
             if wait.deadline_ns > 0 && now_ns >= wait.deadline_ns {
                 self.domains[domain_idx].pending_wait_any.remove(i);
+                if has_other_domain {
+                    removed_domain_wait = true;
+                }
                 completed.push(Cqe::simple(wait.user_data, errno::ERR_TIMEOUT, 0));
                 continue;
             }
             i += 1;
+        }
+        if removed_domain_wait {
+            self.refresh_domain_wait_any_dag(domain_idx);
         }
         let woke = !completed.is_empty();
         for cqe in completed {
@@ -322,6 +368,37 @@ impl KernelRuntime {
             return Some(Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0));
         }
 
+        // Enforce DagWatchdog trust-tier inversion rule on any `WaitSource::OtherDomain`.
+        let caller_tier = self.domains[domain_idx].trust_tier;
+        let mut live_domain_target: Option<(u32, TrustTier)> = None;
+        for &src in &sources {
+            if let WaitSource::OtherDomain(target_id) = src {
+                if let Some(tidx) = self.find_domain_idx(target_id) {
+                    let target_tier = self.domains[tidx].trust_tier;
+                    if !caller_tier.can_park_wait_on(target_tier) {
+                        self.domains[domain_idx]
+                            .telemetry()
+                            .deadlock_injections
+                            .fetch_add(1, Ordering::Relaxed);
+                        let ts = self.domain_timestamp_ns(domain_idx);
+                        emit_flight(
+                            self.domains[domain_idx].flight_page(),
+                            ts,
+                            flight_event::DEADLOCK,
+                            dom_id,
+                            target_id,
+                            errno::ERR_DEADLOCK as u64,
+                            0,
+                        );
+                        return Some(Cqe::simple(sqe.user_data, errno::ERR_DEADLOCK, 0));
+                    }
+                    if live_domain_target.is_none() && !self.domains[tidx].is_dead() {
+                        live_domain_target = Some((target_id, target_tier));
+                    }
+                }
+            }
+        }
+
         // Immediate non-blocking readiness check.
         let mask = self.eval_wait_any_mask(domain_idx, &sources);
         if mask != 0 {
@@ -332,6 +409,113 @@ impl KernelRuntime {
         }
         if self.domains[domain_idx].pending_wait_any.len() >= MAX_PENDING_WAIT_ANY {
             return Some(Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0));
+        }
+
+        // Register blocking OtherDomain wait edge with DagWatchdog and break any cycle.
+        if let Some((target_id, target_tier)) = live_domain_target {
+            if self
+                .dag
+                .set_wait_intent(dom_id, caller_tier, target_id, target_tier)
+                .is_err()
+            {
+                self.domains[domain_idx]
+                    .telemetry()
+                    .deadlock_injections
+                    .fetch_add(1, Ordering::Relaxed);
+                let ts = self.domain_timestamp_ns(domain_idx);
+                emit_flight(
+                    self.domains[domain_idx].flight_page(),
+                    ts,
+                    flight_event::DEADLOCK,
+                    dom_id,
+                    target_id,
+                    errno::ERR_DEADLOCK as u64,
+                    0,
+                );
+                return Some(Cqe::simple(sqe.user_data, errno::ERR_DEADLOCK, 0));
+            }
+
+            let victims = self.dag.detect_and_break_cycles();
+            if !victims.is_empty() {
+                let me = crate::arch::current_cpu().cpu_id;
+                let mut caller_victim = false;
+                for &vid in &victims {
+                    if vid == dom_id {
+                        caller_victim = true;
+                    }
+                    if let Some(vidx) = self.find_domain_idx(vid) {
+                        if self.domains[vidx].is_dead() {
+                            continue;
+                        }
+                        self.domains[vidx]
+                            .telemetry()
+                            .deadlock_injections
+                            .fetch_add(1, Ordering::Relaxed);
+                        let ts = self.domain_timestamp_ns(vidx);
+                        emit_flight(
+                            self.domains[vidx].flight_page(),
+                            ts,
+                            flight_event::DEADLOCK,
+                            vid,
+                            dom_id,
+                            errno::ERR_DEADLOCK as u64,
+                            victims.len() as u64,
+                        );
+                        if vid != dom_id {
+                            // Abort any pending OP_WAIT_ANY waiting on another domain in victim.
+                            let mut aborted_cqes: Vec<Cqe> = Vec::new();
+                            let mut wi = 0usize;
+                            while wi < self.domains[vidx].pending_wait_any.len() {
+                                let w = self.domains[vidx].pending_wait_any[wi];
+                                if w.sources
+                                    .iter()
+                                    .any(|s| matches!(s, WaitSource::OtherDomain(_)))
+                                {
+                                    self.domains[vidx].pending_wait_any.remove(wi);
+                                    aborted_cqes.push(Cqe::simple(
+                                        w.user_data,
+                                        errno::ERR_DEADLOCK,
+                                        0,
+                                    ));
+                                } else {
+                                    wi += 1;
+                                }
+                            }
+                            if !aborted_cqes.is_empty() {
+                                for cqe in aborted_cqes {
+                                    self.push_system_cqe(vidx, cqe);
+                                }
+                            } else {
+                                let mut woke = false;
+                                let mut pref_cpu = None;
+                                for vc in &mut self.domains[vidx].vcores {
+                                    if matches!(vc.state, VCoreState::Parked { .. }) {
+                                        vc.state = VCoreState::Runnable;
+                                        vc.ctx.set_return(errno::ERR_DEADLOCK);
+                                        if pref_cpu.is_none() {
+                                            pref_cpu = vc.last_cpu;
+                                        }
+                                        woke = true;
+                                    }
+                                }
+                                if woke {
+                                    self.sync_domain_meta(vidx);
+                                    wake_idle_scheduler_core_prefer(me, pref_cpu);
+                                }
+                            }
+                        }
+                    }
+                }
+                if caller_victim {
+                    return Some(Cqe {
+                        user_data: sqe.user_data,
+                        result: errno::ERR_DEADLOCK,
+                        flags: 0,
+                        aux32: dom_id,
+                        aux64: victims.len() as u64,
+                    });
+                }
+            }
         }
 
         // Ensure hardware IRQ lines watched via `OP_WAIT_ANY` are enabled so IRQs wake us.

@@ -641,6 +641,8 @@ struct KernelRuntime {
     iommu_mappings: Vec<IommuMapping>,
     /// Mapping from `iommu_dom_id` -> enumerated PCIe `dev_idx` (for forced FLR on drain timeout).
     iommu_devices: Vec<(u32, usize)>,
+    /// Revoked IOMMU domains awaiting final hardware reclamation once all active DMA drains unmap.
+    revoked_iommu_domains: Vec<u32>,
     memory_objects: Vec<MemoryObject>,
     next_mem_id: u64,
     irq_watches: Vec<IrqWatch>,
@@ -687,6 +689,7 @@ impl KernelRuntime {
                 earliest_escrow_expiry_ns: u64::MAX,
                 iommu_mappings: Vec::new(),
                 iommu_devices: Vec::new(),
+                revoked_iommu_domains: Vec::new(),
                 memory_objects: Vec::new(),
                 next_mem_id: 1,
                 irq_watches: Vec::new(),
@@ -1040,10 +1043,14 @@ impl KernelRuntime {
     fn teardown_domain(&mut self, didx: usize) {
         let did = self.domains[didx].id;
         let me = crate::arch::current_cpu().cpu_id;
+        let was_sqpoll = self.domains[didx].sqpoll_enabled;
         self.domains[didx].sqpoll_enabled = false;
         self.domains[didx].pending_wait_any.clear();
         self.domains[didx].futex_waiters.clear();
         sqpoll::unregister_domain(did);
+        if was_sqpoll {
+            scheduler::on_sqpoll_domain_disabled();
+        }
         for mem in &mut self.memory_objects {
             mem.mappings.retain(|m| m.domain_id != did);
         }
@@ -1072,10 +1079,19 @@ impl KernelRuntime {
                         synced_doms.push(m.iommu_dom_id);
                     }
                 }
-                for dom_id in synced_doms {
+                for &dom_id in &synced_doms {
                     be.sync_iotlb(dom_id);
                 }
             });
+            for dom_id in synced_doms {
+                if self.revoked_iommu_domains.contains(&dom_id)
+                    && !self.iommu_mappings.iter().any(|m| m.iommu_dom_id == dom_id)
+                {
+                    hw::iommu::with_backend(|be| be.free_domain(dom_id));
+                    self.iommu_devices.retain(|&(dom, _)| dom != dom_id);
+                    self.revoked_iommu_domains.retain(|&dom| dom != dom_id);
+                }
+            }
             for m in owned_iommu {
                 let _ = self.unpin_memory_object_dma(m.mem_obj_id);
             }
@@ -1250,8 +1266,7 @@ impl KernelRuntime {
     ) -> Result<usize, i64> {
         let id = self.next_domain_id;
         self.next_domain_id += 1;
-        let asid = self.next_asid;
-        self.next_asid = self.next_asid.wrapping_add(1).max(1);
+        let asid = crate::arch::vspace::alloc_asid(&mut self.next_asid);
 
         let mut vspace = VSpace::new(asid).ok_or(errno::ERR_NOMEM)?;
         let mut owned_frames: Vec<PhysAddr> = Vec::with_capacity(USER_STACK_PAGES + 8);

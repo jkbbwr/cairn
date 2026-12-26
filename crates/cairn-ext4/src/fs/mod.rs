@@ -48,12 +48,123 @@ pub struct Ext4DirEntry {
     pub is_symlink: bool,
 }
 
+/// Number of 4 KiB blocks held in [`Ext4Volume`]'s write-through LRU block cache.
+pub const BLOCK_CACHE_ENTRIES: usize = 32;
+
+struct BlockCacheEntry {
+    pblk: u64,
+    last_used: u64,
+    valid: bool,
+    data: Vec<u8>,
+}
+
+/// 32-entry write-through LRU block cache accelerating repeated metadata & directory reads.
+pub(super) struct BlockCache {
+    block_size: usize,
+    clock: u64,
+    hits: u64,
+    misses: u64,
+    entries: Vec<BlockCacheEntry>,
+}
+
+impl BlockCache {
+    pub(super) fn new(block_size: usize) -> Self {
+        let mut entries = Vec::with_capacity(BLOCK_CACHE_ENTRIES);
+        for _ in 0..BLOCK_CACHE_ENTRIES {
+            entries.push(BlockCacheEntry {
+                pblk: 0,
+                last_used: 0,
+                valid: false,
+                data: vec![0u8; block_size],
+            });
+        }
+        Self {
+            block_size,
+            clock: 0,
+            hits: 0,
+            misses: 0,
+            entries,
+        }
+    }
+
+    #[inline]
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    pub(super) fn get(&mut self, pblk: u64, dst: &mut [u8]) -> bool {
+        if dst.len() != self.block_size {
+            return false;
+        }
+        if let Some(idx) = self.entries.iter().position(|e| e.valid && e.pblk == pblk) {
+            let ts = self.tick();
+            let entry = &mut self.entries[idx];
+            entry.last_used = ts;
+            dst.copy_from_slice(&entry.data);
+            self.hits = self.hits.saturating_add(1);
+            true
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            false
+        }
+    }
+
+    pub(super) fn put(&mut self, pblk: u64, src: &[u8]) {
+        if src.len() != self.block_size {
+            return;
+        }
+        let ts = self.tick();
+        if let Some(idx) = self.entries.iter().position(|e| e.valid && e.pblk == pblk) {
+            let entry = &mut self.entries[idx];
+            entry.last_used = ts;
+            entry.data.copy_from_slice(src);
+            return;
+        }
+
+        let slot = if let Some(empty) = self.entries.iter().position(|e| !e.valid) {
+            empty
+        } else {
+            // Evict least-recently-used slot.
+            self.entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+
+        let entry = &mut self.entries[slot];
+        entry.pblk = pblk;
+        entry.last_used = ts;
+        entry.valid = true;
+        entry.data.copy_from_slice(src);
+    }
+
+    pub(super) fn invalidate_block(&mut self, pblk: u64) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.valid && e.pblk == pblk) {
+            entry.valid = false;
+        }
+    }
+
+    pub(super) fn invalidate_all(&mut self) {
+        for entry in &mut self.entries {
+            entry.valid = false;
+        }
+    }
+
+    pub(super) fn stats(&self) -> (u64, u64) {
+        (self.hits, self.misses)
+    }
+}
+
 /// Mounted read/write Linux `ext4` filesystem over a [`BlockDevice`].
 pub struct Ext4Volume<B: BlockDevice> {
     blk: B,
     sb: Superblock,
     groups: Vec<BlockGroupDesc>,
     label: String,
+    cache: BlockCache,
 }
 
 impl<B: BlockDevice> Ext4Volume<B> {
@@ -296,9 +407,13 @@ impl<B: BlockDevice> Ext4Volume<B> {
     }
 
     /// Mounts an existing filesystem, or formats a fresh `ext4` volume if none is present.
+    ///
+    /// Preserves `errno::ERR_NOSYS` without reformatting so foreign Linux volumes with
+    /// unsupported incompatible features are never clobbered.
     pub fn open_or_format(blk: B, label: &str) -> Result<Self, i64> {
         match Self::mount_inner(blk) {
             Ok(vol) => Ok(vol),
+            Err((_, errno::ERR_NOSYS)) => Err(errno::ERR_NOSYS),
             Err((blk, _)) => Self::format(blk, label),
         }
     }
@@ -312,6 +427,9 @@ impl<B: BlockDevice> Ext4Volume<B> {
             Ok(sb) => sb,
             Err(e) => return Err((blk, e)),
         };
+        if let Err(e) = sb.validate_supported_features() {
+            return Err((blk, e));
+        }
 
         let block_size = sb.block_size();
         let sectors_per_block = sb.sectors_per_block();
@@ -361,11 +479,13 @@ impl<B: BlockDevice> Ext4Volume<B> {
         }
 
         let label = String::from(sb.label_str());
+        let cache = BlockCache::new(block_size);
         let mut vol = Self {
             blk,
             sb,
             groups,
             label,
+            cache,
         };
 
         // Validate root inode (inode 2) is a directory.
@@ -377,11 +497,19 @@ impl<B: BlockDevice> Ext4Volume<B> {
     }
 
     /// Marks the superblock cleanly unmounted (`s_state = EXT4_VALID_FS`), writes
-    /// the superblock to disk, and flushes the underlying block device.
+    /// the superblock to disk, flushes the underlying block device, and invalidates
+    /// the in-memory block cache.
     pub fn sync_and_unmount(&mut self) -> Result<(), i64> {
         self.sb.state = EXT4_VALID_FS;
         self.write_superblock()?;
-        self.blk.flush()
+        self.blk.flush()?;
+        self.cache.invalidate_all();
+        Ok(())
+    }
+
+    /// Returns `(hits, misses)` telemetry for the 32-entry write-through LRU block cache.
+    pub fn cache_stats(&self) -> (u64, u64) {
+        self.cache.stats()
     }
 
     /// Consumes the mounted volume and returns the underlying block device.

@@ -7,7 +7,7 @@
 
 use core::mem::size_of;
 
-use cairn_abi::{CapId, RingProducer, Sqe, cqe_flags, errno};
+use cairn_abi::{CapId, RingProducer, Sqe, TrustTier, cqe_flags, errno};
 use cairn_rt::{SlabView, SystemRing};
 
 use crate::rpc::RpcClient;
@@ -59,6 +59,33 @@ pub mod broker_op {
 
     /// Reply `OK`, emit [`BROKER_SHUTDOWN_MARKER`](super::BROKER_SHUTDOWN_MARKER), and park cleanly.
     pub const SHUTDOWN: u16 = 5;
+
+    /// Request connection metadata and a capability escrow sequence token for a service:
+    /// - UTF-8 service name in slab slot 0 (`len = name_len`)
+    /// - `args[0]`: caller [`TrustTier`](cairn_abi::TrustTier) (`0=Kernel..3=Untrusted`)
+    ///
+    /// Broker enforces `caller_tier <= service.max_client_tier` (returning `ERR_PERM` on
+    /// ACL denial or `ERR_INVAL` if not found) and replies with:
+    /// - `Cqe.result`: `service_domain_id as i64`
+    /// - `Cqe.aux32`: `ipc_group`
+    /// - `Cqe.aux64`: unique `endpoint_token`
+    pub const GRANT_CONNECT: u16 = 6;
+
+    /// Return the current count of registered services without touching the shared slab.
+    ///
+    /// Completion: `Cqe::simple(ud, count as i64, max_capacity as u32)`.
+    pub const LIST_COUNT: u16 = 7;
+}
+
+/// Connection metadata and capability escrow token returned by [`broker_op::GRANT_CONNECT`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BrokerConnectGrant {
+    /// Owning service domain identifier.
+    pub service_domain_id: u32,
+    /// Shared IPC group identifier for establishing an SPSC channel to the service.
+    pub ipc_group: u32,
+    /// Unique broker-minted capability escrow / connection sequence token.
+    pub endpoint_token: u64,
 }
 
 /// Fixed 96-byte wire record describing a registered Cairn userspace service.
@@ -206,8 +233,34 @@ impl BrokerClient {
         }
     }
 
-    /// Registers or updates `record` in the broker registry via shared `BufferSlab` slot 0.
+    /// Registers or updates `record` in the broker registry via shared `BufferSlab` slot 0
+    /// using legacy supervisor semantics (`args = [0; 4]`).
     pub fn register(&mut self, sys: &mut SystemRing, record: &BrokerRecord) -> Result<(), i64> {
+        self.register_raw(sys, record, [0; 4])
+    }
+
+    /// Registers or updates `record` with an explicit `caller_domain_id` owner check and
+    /// `max_client_tier` connection ACL policy (`caller_tier <= max_client_tier`).
+    ///
+    /// If a service with the same name already exists and `caller_domain_id != 0` does not
+    /// match the existing owner, `broker-svc` rejects the hijack with `ERR_PERM`.
+    pub fn register_with_acl(
+        &mut self,
+        sys: &mut SystemRing,
+        record: &BrokerRecord,
+        caller_domain_id: u32,
+        max_client_tier: TrustTier,
+    ) -> Result<(), i64> {
+        let encoded_tier = (max_client_tier as u64) + 1;
+        self.register_raw(sys, record, [encoded_tier, caller_domain_id as u64, 0, 0])
+    }
+
+    fn register_raw(
+        &mut self,
+        sys: &mut SystemRing,
+        record: &BrokerRecord,
+        args: [u64; 4],
+    ) -> Result<(), i64> {
         let wire = record.to_bytes();
         if !self
             .rpc
@@ -224,7 +277,7 @@ impl BrokerClient {
             DEFAULT_IO_SLOT_IDX,
             DEFAULT_IO_SLAB_OFFSET,
             BROKER_RECORD_SIZE as u32,
-            [0; 4],
+            args,
         );
         let cqe = self.rpc.submit_sqe(sys, sqe)?;
 
@@ -357,8 +410,22 @@ impl BrokerClient {
         Ok(count)
     }
 
-    /// Removes the service named `name` from the broker registry.
+    /// Removes the service named `name` from the broker registry using legacy supervisor
+    /// override semantics (`args[0] = 0`).
     pub fn unregister(&mut self, sys: &mut SystemRing, name: &str) -> Result<(), i64> {
+        self.unregister_as(sys, name, 0)
+    }
+
+    /// Removes the service named `name` on behalf of `caller_domain_id`.
+    ///
+    /// When `caller_domain_id != 0`, `broker-svc` requires it to match the service's
+    /// registered owner domain (returning `ERR_PERM` on mismatch).
+    pub fn unregister_as(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        caller_domain_id: u32,
+    ) -> Result<(), i64> {
         let name_bytes = name.as_bytes();
         if name_bytes.is_empty() || name_bytes.len() > BROKER_NAME_MAX {
             return Err(errno::ERR_INVAL);
@@ -378,7 +445,7 @@ impl BrokerClient {
             DEFAULT_IO_SLOT_IDX,
             DEFAULT_IO_SLAB_OFFSET,
             name_bytes.len() as u32,
-            [0; 4],
+            [caller_domain_id as u64, 0, 0, 0],
         );
         let cqe = self.rpc.submit_sqe(sys, sqe)?;
 
@@ -386,6 +453,69 @@ impl BrokerClient {
             Err(cqe.result)
         } else {
             Ok(())
+        }
+    }
+
+    /// Requests connection metadata and an escrow sequence token for `name` on behalf of a
+    /// client at `caller_tier` ([`broker_op::GRANT_CONNECT`]).
+    ///
+    /// Returns `Err(errno::ERR_PERM)` if `caller_tier` is less privileged than the service's
+    /// configured `max_client_tier` ACL, or `Err(errno::ERR_INVAL)` if `name` is unknown.
+    pub fn grant_connect(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        caller_tier: TrustTier,
+    ) -> Result<BrokerConnectGrant, i64> {
+        let name_bytes = name.as_bytes();
+        if name_bytes.is_empty() || name_bytes.len() > BROKER_NAME_MAX {
+            return Err(errno::ERR_INVAL);
+        }
+        if !self
+            .rpc
+            .slab_mut()
+            .write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, name_bytes)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            broker_op::GRANT_CONNECT,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            name_bytes.len() as u32,
+            [caller_tier as u64, 0, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(BrokerConnectGrant {
+                service_domain_id: cqe.result as u32,
+                ipc_group: cqe.aux32,
+                endpoint_token: cqe.aux64,
+            })
+        }
+    }
+
+    /// Queries the number of currently registered services ([`broker_op::LIST_COUNT`]).
+    pub fn list_count(&mut self, sys: &mut SystemRing) -> Result<usize, i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: broker_op::LIST_COUNT,
+                user_data: ud,
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe.result as usize)
         }
     }
 
@@ -417,7 +547,7 @@ impl BrokerClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_abi::{ConsumerControl, Cqe, ProducerControl, RingConsumer, TrustTier};
+    use cairn_abi::{ConsumerControl, Cqe, ProducerControl, RingConsumer};
     use cairn_rt::InflightSlotSet;
     use core::ptr::NonNull;
     use std::boxed::Box;
@@ -813,6 +943,270 @@ mod tests {
             assert_eq!(sqe.opcode, cairn_abi::opcode::OP_DOORBELL_RING);
             assert_eq!(sqe.cap_or_grant, 99);
         }
+        sys_cons.commit_sq();
+    }
+
+    #[test]
+    fn broker_acl_hijack_rejection_and_grant_connect_roundtrip() {
+        let mut sys_backing = RingBacking::new();
+        let (sys_prod, mut sys_cons) = sys_backing.split();
+        let mut sys = SystemRing::new(sys_prod);
+
+        let mut peer_backing = RingBacking::new();
+        let (peer_prod, mut peer_cons) = peer_backing.split();
+
+        let mut slab_mem =
+            vec![0u8; (SLAB_SLOT_SIZE * SLAB_SLOT_COUNT) as usize].into_boxed_slice();
+        let slab_base = slab_mem.as_mut_ptr() as usize;
+        let client_slab = unsafe {
+            SlabView::new(
+                slab_base as *mut u8,
+                SLAB_SLOT,
+                SLAB_GEN,
+                SLAB_SLOT_SIZE,
+                SLAB_SLOT_COUNT,
+            )
+        };
+
+        struct MockEntry {
+            record: BrokerRecord,
+            owner_domain_id: u32,
+            max_client_tier: u8,
+        }
+
+        let broker_thread = thread::spawn(move || {
+            let server_slab = unsafe {
+                SlabView::new(
+                    slab_base as *mut u8,
+                    SLAB_SLOT,
+                    SLAB_GEN,
+                    SLAB_SLOT_SIZE,
+                    SLAB_SLOT_COUNT,
+                )
+            };
+            let mut entries: Vec<MockEntry> = Vec::new();
+            let mut token_seq: u64 = 0;
+
+            loop {
+                peer_cons.clear_notify_on_empty();
+                let mut handled = false;
+                let mut done = false;
+
+                while let Some(sqe) = peer_cons.pop_sqe() {
+                    handled = true;
+                    let reply = match sqe.opcode {
+                        broker_op::REGISTER => {
+                            let res = match server_slab
+                                .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                                .and_then(BrokerRecord::from_bytes)
+                            {
+                                Some(rec) if rec.name_len > 0 => {
+                                    let caller_dom = sqe.args[1] as u32;
+                                    let max_tier = if sqe.args[0] != 0 {
+                                        ((sqe.args[0] - 1).min(TrustTier::Untrusted as u64)) as u8
+                                    } else {
+                                        rec.tier.min(TrustTier::Untrusted as u8)
+                                    };
+                                    if let Some(existing) = entries
+                                        .iter_mut()
+                                        .find(|e| e.record.name_str() == rec.name_str())
+                                    {
+                                        if caller_dom != 0
+                                            && caller_dom != existing.owner_domain_id
+                                            && caller_dom != existing.record.domain_id
+                                        {
+                                            errno::ERR_PERM
+                                        } else {
+                                            existing.record = rec;
+                                            existing.max_client_tier = max_tier;
+                                            errno::OK
+                                        }
+                                    } else {
+                                        entries.push(MockEntry {
+                                            owner_domain_id: if caller_dom != 0 {
+                                                caller_dom
+                                            } else {
+                                                rec.domain_id
+                                            },
+                                            record: rec,
+                                            max_client_tier: max_tier,
+                                        });
+                                        errno::OK
+                                    }
+                                }
+                                _ => errno::ERR_INVAL,
+                            };
+                            Cqe::simple(sqe.user_data, res, 0)
+                        }
+                        broker_op::UNREGISTER => {
+                            let name_copy = server_slab
+                                .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                                .and_then(|b| core::str::from_utf8(b).ok())
+                                .map(std::string::ToString::to_string);
+                            let caller_dom = sqe.args[0] as u32;
+                            let res = match name_copy {
+                                Some(n) => {
+                                    if let Some(pos) =
+                                        entries.iter().position(|e| e.record.name_str() == n)
+                                    {
+                                        if caller_dom != 0
+                                            && caller_dom != entries[pos].owner_domain_id
+                                            && caller_dom != entries[pos].record.domain_id
+                                        {
+                                            errno::ERR_PERM
+                                        } else {
+                                            entries.remove(pos);
+                                            errno::OK
+                                        }
+                                    } else {
+                                        errno::ERR_INVAL
+                                    }
+                                }
+                                None => errno::ERR_INVAL,
+                            };
+                            Cqe::simple(sqe.user_data, res, 0)
+                        }
+                        broker_op::GRANT_CONNECT => {
+                            let name_copy = server_slab
+                                .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                                .and_then(|b| core::str::from_utf8(b).ok())
+                                .map(std::string::ToString::to_string);
+                            let caller_tier = sqe.args[0];
+                            match name_copy.and_then(|n| {
+                                entries.iter().find(|e| e.record.name_str() == n)
+                            }) {
+                                Some(entry) => {
+                                    if caller_tier > (TrustTier::Untrusted as u64) {
+                                        Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                                    } else if (caller_tier as u8) > entry.max_client_tier {
+                                        Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+                                    } else {
+                                        token_seq = token_seq.wrapping_add(1).max(1);
+                                        let token =
+                                            ((entry.record.ipc_group as u64 & 0xFFFF) << 48)
+                                                | ((entry.record.domain_id as u64 & 0xFFFF) << 32)
+                                                | (token_seq & 0xFFFF_FFFF);
+                                        Cqe {
+                                            user_data: sqe.user_data,
+                                            result: entry.record.domain_id as i64,
+                                            flags: 0,
+                                            aux32: entry.record.ipc_group,
+                                            aux64: token,
+                                        }
+                                    }
+                                }
+                                None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                            }
+                        }
+                        broker_op::LIST_COUNT => {
+                            Cqe::simple(sqe.user_data, entries.len() as i64, 128)
+                        }
+                        broker_op::SHUTDOWN => {
+                            done = true;
+                            Cqe::simple(sqe.user_data, errno::OK, 0)
+                        }
+                        _ => Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0),
+                    };
+
+                    while peer_cons.push_cqe(reply).is_err() {
+                        peer_cons.flush_cq();
+                        thread::yield_now();
+                    }
+                    if done {
+                        break;
+                    }
+                }
+
+                if handled {
+                    peer_cons.commit_sq();
+                    peer_cons.flush_cq();
+                    if done {
+                        break;
+                    }
+                    continue;
+                }
+
+                if peer_cons.arm_notify_and_check_empty() {
+                    thread::yield_now();
+                }
+            }
+        });
+
+        let mut client = BrokerClient::new(peer_prod, client_slab, CapId(99));
+        assert_eq!(client.list_count(&mut sys), Ok(0));
+
+        // Register a System-only service owned by domain 10, and a User-accessible service owned by domain 11.
+        let blk_rec = BrokerRecord::new("blk0", "cairn.blk.v1", 2, 10, TrustTier::System as u8, 1);
+        let fb_rec = BrokerRecord::new("fb0", "cairn.fb.v1", 7, 11, TrustTier::System as u8, 1);
+        client
+            .register_with_acl(&mut sys, &blk_rec, 10, TrustTier::System)
+            .expect("register blk0");
+        client
+            .register_with_acl(&mut sys, &fb_rec, 11, TrustTier::User)
+            .expect("register fb0");
+        assert_eq!(client.list_count(&mut sys), Ok(2));
+
+        // Unauthorized hijack attempt on blk0 by domain 99 must be rejected with ERR_PERM.
+        let spoof = BrokerRecord::new("blk0", "cairn.evil.v1", 99, 99, TrustTier::User as u8, 1);
+        assert_eq!(
+            client.register_with_acl(&mut sys, &spoof, 99, TrustTier::Untrusted),
+            Err(errno::ERR_PERM)
+        );
+        // Legitimate owner (domain 10) can update blk0 cleanly.
+        let blk_v2 = BrokerRecord::new("blk0", "cairn.blk.v1", 2, 10, TrustTier::System as u8, 2);
+        client
+            .register_with_acl(&mut sys, &blk_v2, 10, TrustTier::System)
+            .expect("owner update blk0");
+
+        // Unauthorized unregister by domain 99 must be rejected with ERR_PERM.
+        assert_eq!(client.unregister_as(&mut sys, "blk0", 99), Err(errno::ERR_PERM));
+
+        // GRANT_CONNECT ACL checks:
+        // blk0 (System-only): System & Kernel allowed, User & Untrusted denied.
+        let g_sys = client
+            .grant_connect(&mut sys, "blk0", TrustTier::System)
+            .expect("System grant_connect blk0");
+        assert_eq!(g_sys.service_domain_id, 10);
+        assert_eq!(g_sys.ipc_group, 2);
+        assert_ne!(g_sys.endpoint_token, 0);
+        assert_eq!(
+            client.grant_connect(&mut sys, "blk0", TrustTier::User),
+            Err(errno::ERR_PERM)
+        );
+        assert_eq!(
+            client.grant_connect(&mut sys, "blk0", TrustTier::Untrusted),
+            Err(errno::ERR_PERM)
+        );
+
+        // fb0 (User-accessible): User allowed, Untrusted denied, tokens are unique.
+        let g_fb1 = client
+            .grant_connect(&mut sys, "fb0", TrustTier::User)
+            .expect("User grant_connect fb0 #1");
+        let g_fb2 = client
+            .grant_connect(&mut sys, "fb0", TrustTier::User)
+            .expect("User grant_connect fb0 #2");
+        assert_eq!(g_fb1.service_domain_id, 11);
+        assert_eq!(g_fb1.ipc_group, 7);
+        assert_ne!(g_fb1.endpoint_token, 0);
+        assert_ne!(g_fb1.endpoint_token, g_fb2.endpoint_token);
+        assert_eq!(
+            client.grant_connect(&mut sys, "fb0", TrustTier::Untrusted),
+            Err(errno::ERR_PERM)
+        );
+        assert_eq!(
+            client.grant_connect(&mut sys, "missing", TrustTier::Kernel),
+            Err(errno::ERR_INVAL)
+        );
+
+        // Legitimate owner can unregister blk0.
+        client
+            .unregister_as(&mut sys, "blk0", 10)
+            .expect("owner unregister blk0");
+        assert_eq!(client.list_count(&mut sys), Ok(1));
+
+        client.shutdown_service(&mut sys).expect("shutdown");
+        broker_thread.join().expect("mock brokerd panicked");
+        while sys_cons.pop_sqe().is_some() {}
         sys_cons.commit_sq();
     }
 }

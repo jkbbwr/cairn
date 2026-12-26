@@ -1,6 +1,6 @@
 //! Tiled Capability Compositor engine for `fb-svc`.
 //!
-//! Manages up to [`MAX_SURFACES`] (`8`) tiled client windows across 3 workspaces with:
+//! Manages up to [`MAX_SURFACES`] (`16`) tiled client windows across 3 workspaces with:
 //! - Unspoofable [`TrustTier`]-colored window borders and badges (client-requested tiers
 //!   clamped to `>= TrustTier::User` unless authorized by a dedicated trusted channel).
 //! - Unspoofable `32px` dark-slate top status bar with `[CAIRN]` badge, workspace pills
@@ -23,7 +23,8 @@ use core::slice;
 use cairn_abi::{CapId, MAX_TELEMETRY_CPUS, Sqe, TrustTier, cap_rights, errno, opcode};
 use cairn_gpu::{CURSOR_SPRITE_H, CURSOR_SPRITE_W, Canvas};
 use cairn_input::{
-    InputEvent, KEY_1, KEY_2, KEY_3, KEY_D, KEY_TAB, VIRTIO_INPUT_ABS_MAX,
+    InputEvent, KEY_1, KEY_2, KEY_3, KEY_D, KEY_ENTER, KEY_H, KEY_J, KEY_K, KEY_L, KEY_LEFTMETA,
+    KEY_N, KEY_RIGHTMETA, KEY_TAB, VIRTIO_INPUT_ABS_MAX,
 };
 use cairn_rt::SystemRing;
 use cairn_svc::fb::{
@@ -32,7 +33,7 @@ use cairn_svc::fb::{
 };
 
 /// Maximum number of concurrent tiled surfaces managed by the compositor.
-pub const MAX_SURFACES: usize = 8;
+pub const MAX_SURFACES: usize = 16;
 
 /// Number of virtual workspaces (`[1] [2] [3]`).
 pub const WORKSPACE_COUNT: u8 = 3;
@@ -272,6 +273,29 @@ impl CursorOverlay {
     }
 }
 
+/// Directional focus navigation for `Super+H/J/K/L` tiled window cycling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusDirection {
+    Left,
+    Down,
+    Up,
+    Right,
+}
+
+/// Computes smooth tiling grid `(cols, rows)` for `count` visible surfaces up to 16:
+/// `1×1`, `2×1`, `2×2`, `3×2`, `4×2`, `4×4`.
+#[inline]
+pub const fn tiling_grid(count: usize) -> (u32, u32) {
+    match count {
+        0 | 1 => (1, 1),
+        2 => (2, 1),
+        3 | 4 => (2, 2),
+        5 | 6 => (3, 2),
+        7 | 8 => (4, 2),
+        _ => (4, 4),
+    }
+}
+
 /// Action requested by [`Compositor::handle_input_event`] so `fb-svc` can perform redraws or
 /// teardown a closed surface cleanly with `SystemRing` access.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -280,6 +304,8 @@ pub struct InputOutcome {
     pub redraw_chrome: bool,
     pub cursor_moved: bool,
     pub close_surface_id: Option<u32>,
+    pub spawn_window_requested: bool,
+    pub spawned_surface_id: Option<u32>,
 }
 
 /// Clickable rectangle helper `(x, y, w, h)`.
@@ -403,6 +429,9 @@ pub struct Compositor {
     sak_active: bool,
     dashboard_open: bool,
     privileged_channel: bool,
+    super_left_held: bool,
+    super_right_held: bool,
+    spawn_requests: u64,
     cursor_x: i32,
     cursor_y: i32,
     cursor_overlay: CursorOverlay,
@@ -421,6 +450,9 @@ impl Compositor {
             sak_active: false,
             dashboard_open: false,
             privileged_channel: false,
+            super_left_held: false,
+            super_right_held: false,
+            spawn_requests: 0,
             cursor_x: (screen_w / 2) as i32,
             cursor_y: (screen_h / 2) as i32,
             cursor_overlay: CursorOverlay::new(),
@@ -428,6 +460,16 @@ impl Compositor {
             telemetry: LiveTelemetry::default(),
             endpoint_cap,
         }
+    }
+
+    #[inline]
+    pub const fn super_held(&self) -> bool {
+        self.super_left_held || self.super_right_held
+    }
+
+    #[inline]
+    pub const fn spawn_requests(&self) -> u64 {
+        self.spawn_requests
     }
 
     /// Enables or disables privileged `TrustTier` (`Kernel`/`System`) creation on this channel.
@@ -816,6 +858,113 @@ impl Compositor {
         true
     }
 
+    /// Cycles input focus to the previous tiled window on the active workspace (`Alt+Shift+Tab`).
+    pub fn focus_prev(&mut self) -> bool {
+        let ws = self.active_workspace;
+        let visible: Vec<usize> = self
+            .surfaces
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.workspace == ws)
+            .map(|(i, _)| i)
+            .collect();
+        if visible.len() < 2 {
+            return false;
+        }
+        let cur_pos = visible
+            .iter()
+            .position(|&idx| self.surfaces[idx].focused)
+            .unwrap_or(0);
+        let prev_idx = visible[(cur_pos + visible.len() - 1) % visible.len()];
+        for &idx in &visible {
+            self.surfaces[idx].focused = idx == prev_idx;
+        }
+        true
+    }
+
+    /// Moves input focus across tiled windows in the active workspace (`Super+H/J/K/L`).
+    pub fn focus_direction(&mut self, dir: FocusDirection) -> bool {
+        let ws = self.active_workspace;
+        let visible: Vec<usize> = self
+            .surfaces
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.workspace == ws)
+            .map(|(i, _)| i)
+            .collect();
+        let len = visible.len();
+        if len < 2 {
+            return false;
+        }
+        let cur_pos = visible
+            .iter()
+            .position(|&idx| self.surfaces[idx].focused)
+            .unwrap_or(0);
+        let (cols_u32, _rows_u32) = tiling_grid(len);
+        let cols = (cols_u32 as usize).max(1);
+        let cur_col = cur_pos % cols;
+
+        let target_pos = match dir {
+            FocusDirection::Left => (cur_pos + len - 1) % len,
+            FocusDirection::Right => (cur_pos + 1) % len,
+            FocusDirection::Down => {
+                if cur_pos + cols < len {
+                    cur_pos + cols
+                } else if cur_col != cur_pos {
+                    cur_col
+                } else {
+                    (cur_pos + 1) % len
+                }
+            }
+            FocusDirection::Up => {
+                if cur_pos >= cols {
+                    cur_pos - cols
+                } else {
+                    // Jump to the lowest occupied row in the same column, or wrap backward.
+                    let mut bottom = cur_col;
+                    while bottom + cols < len {
+                        bottom += cols;
+                    }
+                    if bottom != cur_pos {
+                        bottom
+                    } else {
+                        (cur_pos + len - 1) % len
+                    }
+                }
+            }
+        };
+
+        let next_idx = visible[target_pos];
+        for &idx in &visible {
+            self.surfaces[idx].focused = idx == next_idx;
+        }
+        true
+    }
+
+    /// Spawns a compositor-managed tiled window on the active workspace (triggered by
+    /// `Super+Enter` or `Alt+N`), returning its new `surface_id` if under [`MAX_SURFACES`].
+    pub fn spawn_quick_surface(&mut self, screen_w: u32, screen_h: u32) -> Option<u32> {
+        self.spawn_requests = self.spawn_requests.saturating_add(1);
+        let mut title = String::from("window-");
+        let mut buf = [0u8; 20];
+        let mut pos = 0usize;
+        push_u64(&mut buf, &mut pos, self.spawn_requests);
+        if let Ok(num_str) = core::str::from_utf8(&buf[..pos]) {
+            title.push_str(num_str);
+        }
+        let default_w = (screen_w / 2).max(320);
+        let default_h = (screen_h / 2).max(200);
+        self.create_surface(
+            default_w,
+            default_h,
+            TrustTier::User,
+            &title,
+            screen_w,
+            screen_h,
+        )
+        .ok()
+    }
+
     /// Writes `data` (up to `MAX_CLIPBOARD_BYTES`) into the compositor-owned capability
     /// clipboard, strictly gated to the currently focused surface on the active workspace
     /// (and blocked for non-admin surfaces when SAK is active).
@@ -873,12 +1022,7 @@ impl Compositor {
             return;
         }
 
-        let (cols, rows): (u32, u32) = match count {
-            1 => (1, 1),
-            2 => (2, 1),
-            3 | 4 => (2, 2),
-            _ => (4, 2),
-        };
+        let (cols, rows) = tiling_grid(count);
 
         let drawer_w = self.effective_drawer_width(screen_w);
         let avail_w = screen_w.saturating_sub(drawer_w);
@@ -1367,18 +1511,19 @@ impl Compositor {
         }
 
         // --- Section 4: Shortcut Quick Reference (pinned at bottom) ---
-        let ref_h = 78u32;
+        let ref_h = 90u32;
         if sh > TOP_BAR_HEIGHT + ref_h + 120 {
             let mut ky = sh - ref_h;
             canvas.fill_rect(pad_x, ky, inner_w, 1, COLOR_TOPBAR_BORDER);
             ky += 6;
             canvas.draw_str(pad_x, ky, "SHORTCUTS", COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
             ky += 12;
-            const HINTS: [&str; 5] = [
+            const HINTS: [&str; 6] = [
                 "Ctrl+]   SAK Admin",
                 "Alt+D/F12 Dashboard",
+                "Sup+Ent/Alt+N New",
+                "Sup+HJKL/Tab Focus",
                 "Alt+1..3 Workspaces",
-                "Alt+Tab  Next Win",
                 "Click[x] Close Win",
             ];
             for hint in HINTS {
@@ -1465,8 +1610,9 @@ impl Compositor {
     }
 
     /// Handles a hardware [`InputEvent`] from `VirtioInputDriver`, enforcing SAK input
-    /// suspension, hotkeys (`Ctrl+]`, `F12`, `Alt+D`, `Alt+1..3`, `Alt+Tab`), click-to-focus,
-    /// titlebar `[x]` close hit-testing, top-bar & dashboard clicks, and focus-gated delivery.
+    /// suspension, hotkeys (`Ctrl+]`, `F12`, `Alt+D`, `Super+Enter`, `Alt+N`,
+    /// `Super+H/J/K/L`, `Alt+1..3`, `Super+1..3`, `Alt+Tab`), click-to-focus, titlebar
+    /// `[x]` close hit-testing, top-bar & dashboard clicks, and focus-gated delivery.
     pub fn handle_input_event(
         &mut self,
         ev: InputEvent,
@@ -1478,6 +1624,20 @@ impl Compositor {
             InputEvent::SakToggle => {
                 self.sak_active = !self.sak_active;
                 out.redraw_chrome = true;
+            }
+            InputEvent::Key {
+                code: KEY_LEFTMETA,
+                pressed,
+                ..
+            } => {
+                self.super_left_held = pressed;
+            }
+            InputEvent::Key {
+                code: KEY_RIGHTMETA,
+                pressed,
+                ..
+            } => {
+                self.super_right_held = pressed;
             }
             InputEvent::Key {
                 code: KEY_F12,
@@ -1494,11 +1654,74 @@ impl Compositor {
                 out.redraw_all = true;
             }
             InputEvent::Key {
-                code: KEY_1,
+                code: KEY_ENTER,
+                pressed: true,
+                ..
+            } if self.super_held() => {
+                if !self.sak_active {
+                    out.spawn_window_requested = true;
+                    if let Some(sid) = self.spawn_quick_surface(screen_w, screen_h) {
+                        out.spawned_surface_id = Some(sid);
+                        out.redraw_all = true;
+                    }
+                }
+            }
+            InputEvent::Key {
+                code: KEY_N,
                 pressed: true,
                 alt: true,
                 ..
             } => {
+                if !self.sak_active {
+                    out.spawn_window_requested = true;
+                    if let Some(sid) = self.spawn_quick_surface(screen_w, screen_h) {
+                        out.spawned_surface_id = Some(sid);
+                        out.redraw_all = true;
+                    }
+                }
+            }
+            InputEvent::Key {
+                code: KEY_H,
+                pressed: true,
+                ..
+            } if self.super_held() => {
+                if self.focus_direction(FocusDirection::Left) {
+                    out.redraw_chrome = true;
+                }
+            }
+            InputEvent::Key {
+                code: KEY_J,
+                pressed: true,
+                ..
+            } if self.super_held() => {
+                if self.focus_direction(FocusDirection::Down) {
+                    out.redraw_chrome = true;
+                }
+            }
+            InputEvent::Key {
+                code: KEY_K,
+                pressed: true,
+                ..
+            } if self.super_held() => {
+                if self.focus_direction(FocusDirection::Up) {
+                    out.redraw_chrome = true;
+                }
+            }
+            InputEvent::Key {
+                code: KEY_L,
+                pressed: true,
+                ..
+            } if self.super_held() => {
+                if self.focus_direction(FocusDirection::Right) {
+                    out.redraw_chrome = true;
+                }
+            }
+            InputEvent::Key {
+                code: KEY_1,
+                pressed: true,
+                alt,
+                ..
+            } if alt || self.super_held() => {
                 if self.switch_workspace(0, screen_w, screen_h) {
                     out.redraw_all = true;
                 }
@@ -1506,9 +1729,9 @@ impl Compositor {
             InputEvent::Key {
                 code: KEY_2,
                 pressed: true,
-                alt: true,
+                alt,
                 ..
-            } => {
+            } if alt || self.super_held() => {
                 if self.switch_workspace(1, screen_w, screen_h) {
                     out.redraw_all = true;
                 }
@@ -1516,9 +1739,9 @@ impl Compositor {
             InputEvent::Key {
                 code: KEY_3,
                 pressed: true,
-                alt: true,
+                alt,
                 ..
-            } => {
+            } if alt || self.super_held() => {
                 if self.switch_workspace(2, screen_w, screen_h) {
                     out.redraw_all = true;
                 }
@@ -1527,9 +1750,15 @@ impl Compositor {
                 code: KEY_TAB,
                 pressed: true,
                 alt: true,
+                shift,
                 ..
             } => {
-                if self.focus_next() {
+                let changed = if shift {
+                    self.focus_prev()
+                } else {
+                    self.focus_next()
+                };
+                if changed {
                     out.redraw_chrome = true;
                 }
             }
@@ -2251,5 +2480,256 @@ mod tests {
         );
         assert!(ws_out.redraw_all);
         assert_eq!(comp.active_workspace(), 1);
+    }
+
+    #[test]
+    fn hidpi_16_surface_tiling_grids_and_capacity() {
+        assert_eq!(MAX_SURFACES, 16);
+        assert_eq!(tiling_grid(1), (1, 1));
+        assert_eq!(tiling_grid(2), (2, 1));
+        assert_eq!(tiling_grid(3), (2, 2));
+        assert_eq!(tiling_grid(4), (2, 2));
+        assert_eq!(tiling_grid(5), (3, 2));
+        assert_eq!(tiling_grid(6), (3, 2));
+        assert_eq!(tiling_grid(7), (4, 2));
+        assert_eq!(tiling_grid(8), (4, 2));
+        assert_eq!(tiling_grid(9), (4, 4));
+        assert_eq!(tiling_grid(16), (4, 4));
+
+        // 2560x1440 HiDPI framebuffer fits smoothly inside 16 MiB (14.06 MiB) and tiles 16 windows.
+        let screen_w = 2560u32;
+        let screen_h = 1440u32;
+        let mut comp = Compositor::new(CapId::INVALID, screen_w, screen_h);
+
+        for i in 1..=MAX_SURFACES {
+            let sid = comp
+                .create_surface(600, 300, TrustTier::User, "hidpi-win", screen_w, screen_h)
+                .expect("create up to 16 surfaces");
+            assert_eq!(sid, i as u32);
+        }
+        // 17th surface rejected cleanly with ERR_NOMEM.
+        assert_eq!(
+            comp.create_surface(600, 300, TrustTier::User, "overflow", screen_w, screen_h),
+            Err(errno::ERR_NOMEM)
+        );
+        assert_eq!(comp.surface_count(), 16);
+
+        // Verify all 16 tiles have valid non-zero content regions and stay within bounds.
+        for s in &comp.surfaces {
+            assert!(s.y >= TOP_BAR_HEIGHT);
+            assert!(s.x + s.w <= screen_w);
+            assert!(s.y + s.h <= screen_h);
+            assert!(s.content_w > 500, "unexpected narrow HiDPI tile: {}", s.content_w);
+            assert!(s.content_h > 250, "unexpected short HiDPI tile: {}", s.content_h);
+        }
+        // Verify pairwise non-overlap across the 4x4 grid.
+        for i in 0..comp.surfaces.len() {
+            for j in (i + 1)..comp.surfaces.len() {
+                let a = &comp.surfaces[i];
+                let b = &comp.surfaces[j];
+                let overlap_x = a.x < b.x + b.w && b.x < a.x + a.w;
+                let overlap_y = a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(!(overlap_x && overlap_y), "tiles {i} and {j} overlap");
+            }
+        }
+    }
+
+    #[test]
+    fn super_enter_alt_n_and_directional_focus_navigation() {
+        let mut comp = Compositor::new(CapId::INVALID, 1920, 1080);
+        let s1 = comp
+            .create_surface(640, 480, TrustTier::User, "term-1", 1920, 1080)
+            .unwrap();
+        assert_eq!(comp.focused_surface_id(), Some(s1));
+
+        // Press Super (KEY_LEFTMETA) + Enter -> spawns 2nd tiled window (2x1).
+        let _ = comp.handle_input_event(
+            InputEvent::Key {
+                code: KEY_LEFTMETA,
+                ascii: None,
+                pressed: true,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
+            1920,
+            1080,
+        );
+        assert!(comp.super_held());
+        let out_spawn1 = comp.handle_input_event(
+            InputEvent::Key {
+                code: KEY_ENTER,
+                ascii: Some(b'\n'),
+                pressed: true,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
+            1920,
+            1080,
+        );
+        assert!(out_spawn1.spawn_window_requested);
+        assert!(out_spawn1.redraw_all);
+        let s2 = out_spawn1.spawned_surface_id.expect("s2 spawned");
+        assert_eq!(comp.surface_count(), 2);
+        assert_eq!(comp.focused_surface_id(), Some(s2));
+
+        // Release Super, press Alt+N -> spawns 3rd & 4th windows (2x2 grid: [s1, s2; s3, s4]).
+        let _ = comp.handle_input_event(
+            InputEvent::Key {
+                code: KEY_LEFTMETA,
+                ascii: None,
+                pressed: false,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
+            1920,
+            1080,
+        );
+        assert!(!comp.super_held());
+        let out_spawn2 = comp.handle_input_event(
+            InputEvent::Key {
+                code: KEY_N,
+                ascii: Some(b'n'),
+                pressed: true,
+                ctrl: false,
+                shift: false,
+                alt: true,
+            },
+            1920,
+            1080,
+        );
+        let s3 = out_spawn2.spawned_surface_id.expect("s3 spawned");
+        let out_spawn3 = comp.handle_input_event(
+            InputEvent::Key {
+                code: KEY_N,
+                ascii: Some(b'n'),
+                pressed: true,
+                ctrl: false,
+                shift: false,
+                alt: true,
+            },
+            1920,
+            1080,
+        );
+        let s4 = out_spawn3.spawned_surface_id.expect("s4 spawned");
+        assert_eq!(comp.surface_count(), 4);
+        assert_eq!(comp.focused_surface_id(), Some(s4));
+
+        // Hold Right Meta (Super) and navigate: s4 -> H -> s3 -> K -> s1 -> L -> s2 -> J -> s4.
+        let _ = comp.handle_input_event(
+            InputEvent::Key {
+                code: KEY_RIGHTMETA,
+                ascii: None,
+                pressed: true,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
+            1920,
+            1080,
+        );
+        let r1 = comp.handle_input_event(
+            InputEvent::Key {
+                code: KEY_H,
+                ascii: Some(b'h'),
+                pressed: true,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
+            1920,
+            1080,
+        );
+        assert!(r1.redraw_chrome);
+        assert_eq!(comp.focused_surface_id(), Some(s3));
+
+        let _ = comp.handle_input_event(
+            InputEvent::Key {
+                code: KEY_K,
+                ascii: Some(b'k'),
+                pressed: true,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
+            1920,
+            1080,
+        );
+        assert_eq!(comp.focused_surface_id(), Some(s1));
+
+        let _ = comp.handle_input_event(
+            InputEvent::Key {
+                code: KEY_L,
+                ascii: Some(b'l'),
+                pressed: true,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
+            1920,
+            1080,
+        );
+        assert_eq!(comp.focused_surface_id(), Some(s2));
+
+        let _ = comp.handle_input_event(
+            InputEvent::Key {
+                code: KEY_J,
+                ascii: Some(b'j'),
+                pressed: true,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
+            1920,
+            1080,
+        );
+        assert_eq!(comp.focused_surface_id(), Some(s4));
+
+        // Alt+Tab and Alt+Shift+Tab cycle forward and backward cleanly.
+        let _ = comp.handle_input_event(
+            InputEvent::Key {
+                code: KEY_TAB,
+                ascii: Some(b'\t'),
+                pressed: true,
+                ctrl: false,
+                shift: false,
+                alt: true,
+            },
+            1920,
+            1080,
+        );
+        assert_eq!(comp.focused_surface_id(), Some(s1));
+        let _ = comp.handle_input_event(
+            InputEvent::Key {
+                code: KEY_TAB,
+                ascii: Some(b'\t'),
+                pressed: true,
+                ctrl: false,
+                shift: true,
+                alt: true,
+            },
+            1920,
+            1080,
+        );
+        assert_eq!(comp.focused_surface_id(), Some(s4));
+
+        // SAK suppresses Alt+N / Super+Enter window spawning.
+        let _ = comp.handle_input_event(InputEvent::SakToggle, 1920, 1080);
+        let sak_spawn = comp.handle_input_event(
+            InputEvent::Key {
+                code: KEY_N,
+                ascii: Some(b'n'),
+                pressed: true,
+                ctrl: false,
+                shift: false,
+                alt: true,
+            },
+            1920,
+            1080,
+        );
+        assert!(!sak_spawn.spawn_window_requested);
+        assert_eq!(comp.surface_count(), 4);
     }
 }

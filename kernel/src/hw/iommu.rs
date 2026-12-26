@@ -29,6 +29,10 @@ pub trait IommuBackend: Send {
     /// Allocates a new isolated DMA translation domain and returns its domain ID.
     fn create_domain(&mut self) -> Result<u32, i64>;
 
+    /// Reclaims a previously allocated DMA domain, freeing its page tables and marking
+    /// its slot reusable. Default no-op for software/identity fallback backends.
+    fn free_domain(&mut self, _domain_id: u32) {}
+
     /// Attaches a PCIe device (identified by 16-bit Requester ID / BDF) to `domain_id`.
     fn attach_device(&mut self, domain_id: u32, requester_id: u16) -> Result<(), i64>;
 
@@ -91,6 +95,12 @@ impl IommuBackend for IdentityIommu {
         self.next_domain_id = self.next_domain_id.checked_add(1).ok_or(errno::ERR_NOMEM)?;
         self.domains.insert(id);
         Ok(id)
+    }
+
+    fn free_domain(&mut self, domain_id: u32) {
+        self.domains.remove(&domain_id);
+        self.attached.retain(|_, dom| *dom != domain_id);
+        self.mappings.retain(|&(dom, _), _| dom != domain_id);
     }
 
     fn attach_device(&mut self, domain_id: u32, requester_id: u16) -> Result<(), i64> {

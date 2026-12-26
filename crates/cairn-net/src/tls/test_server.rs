@@ -137,7 +137,7 @@ pub fn build_ed25519_cert(
             let bits = der_bit_string(pk);
             der_seq(&[&alg, &bits])
         }
-        SubjectPublicKey::Unsupported => panic!("unsupported test SPKI"),
+        _ => panic!("unsupported test SPKI"),
     };
 
     let mut ext_body = Vec::new();

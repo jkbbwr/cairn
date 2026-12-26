@@ -2,7 +2,7 @@
 //! lock-free idle fast-path dispatch, and userspace-kernel register context transfer.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicU32, Ordering, fence};
 
 use cairn_abi::kmsg::cpu_role;
 use cairn_abi::{
@@ -17,10 +17,51 @@ use crate::mm::frame::{self, PhysAddr};
 use crate::sqpoll;
 
 use super::state::{
-    CORE_STATES, GLOBAL_QSBR_EPOCH, GLOBAL_RUNNABLE_COUNT, HAS_CONSOLE_WAITERS, IDLE_SCHED_CORES,
-    PENDING_QSBR_RECLAIM, PENDING_WAIT_DEADLINES, SCHED, SCHED_READY, SCHED_WAKE_SEQ,
-    SHUTDOWN_PARKED_CPUS, SQPOLL_SLEEPING, SYSTEM_SHUTTING_DOWN, domain_meta,
+    CORE_IDLE_DOMAIN, CORE_STATES, GLOBAL_QSBR_EPOCH, GLOBAL_RUNNABLE_COUNT, HAS_CONSOLE_WAITERS,
+    IDLE_SCHED_CORES, PENDING_QSBR_RECLAIM, PENDING_WAIT_DEADLINES, SCHED, SCHED_READY,
+    SCHED_WAKE_SEQ, SHUTDOWN_PARKED_CPUS, SQPOLL_SLEEPING, SYSTEM_SHUTTING_DOWN, domain_meta,
 };
+
+/// Count of live domains that have enabled zero-trap `SQPOLL`.
+///
+/// While `0`, Core 1 adaptively participates in `smp_vcore_scheduler_loop` so no physical
+/// core sits idle when no domain uses `SQPOLL`. As soon as any domain enables `SQPOLL`
+/// (`SQPOLL_DOMAIN_COUNT > 0`), Core 1 immediately transitions to dedicated `SQPOLL` mode.
+pub(super) static SQPOLL_DOMAIN_COUNT: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+fn sqpoll_mode_active() -> bool {
+    SQPOLL_DOMAIN_COUNT.load(Ordering::Acquire) > 0 || sqpoll::active_count() > 0
+}
+
+/// Called when a domain enables `SQPOLL` via `OP_SQPOLL_ENABLE`.
+#[inline]
+pub(super) fn on_sqpoll_domain_enabled() {
+    SQPOLL_DOMAIN_COUNT.fetch_add(1, Ordering::AcqRel);
+    wake_sqpoll_core();
+}
+
+/// Called during domain teardown if the tearing-down domain had `SQPOLL` enabled.
+#[inline]
+pub(super) fn on_sqpoll_domain_disabled() {
+    let mut cur = SQPOLL_DOMAIN_COUNT.load(Ordering::Acquire);
+    while cur > 0 {
+        match SQPOLL_DOMAIN_COUNT.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(prev) => {
+                if prev == 1 {
+                    wake_sqpoll_core();
+                }
+                return;
+            }
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 /// Parks this CPU permanently in an interrupt-masked halt loop when graceful system shutdown
 /// or reboot has been initiated via `OP_SYSTEM_SHUTDOWN`.
@@ -49,14 +90,21 @@ enum IdleWakeReason {
     QsbrReclaim,
 }
 
-/// Wakes the dedicated `SQPOLL` core (Core 1) via Dekker-safe flag + IPI if parked in sleep.
+/// Wakes Core 1 via Dekker-safe flags + IPI whether it is parked in `SQPOLL` sleep,
+/// parked in scheduler idle `WFI`/`HLT`, or executing a VCore in adaptive scheduler mode.
 #[inline]
 pub(super) fn wake_sqpoll_core() {
     if MAX_CPUS > 1 {
         CORE_STATES[1].wake_pending.store(true, Ordering::Release);
+        CORE_STATES[1].need_resched.store(true, Ordering::Release);
     }
     fence(Ordering::SeqCst);
-    if SQPOLL_SLEEPING.swap(false, Ordering::AcqRel) {
+    let was_sleeping = SQPOLL_SLEEPING.swap(false, Ordering::AcqRel);
+    let was_idle =
+        (IDLE_SCHED_CORES.fetch_and(!(1u64 << 1), Ordering::AcqRel) & (1u64 << 1)) != 0;
+    let running_vcore =
+        MAX_CPUS > 1 && CORE_STATES[1].running_domain.load(Ordering::Acquire) != CORE_IDLE_DOMAIN;
+    if was_sleeping || was_idle || running_vcore {
         crate::arch::send_ipi(1);
     }
 }
@@ -117,6 +165,9 @@ fn nudge_idle_scheduler_core_prefer_if_sleeping(exclude_cpu: u32, prefer_cpu: Op
 /// deadlines, external IRQs, interactive console input, and pending QSBR frame reclamation.
 #[inline]
 fn check_lockfree_work(cpu_idx: usize) -> Option<IdleWakeReason> {
+    if cpu_idx == 1 && sqpoll_mode_active() {
+        return Some(IdleWakeReason::WakePending);
+    }
     if CORE_STATES[cpu_idx].wake_pending.swap(false, Ordering::AcqRel) {
         return Some(IdleWakeReason::WakePending);
     }
@@ -159,6 +210,9 @@ fn check_dekker_before_sleep(
     seen_wake_seq: u64,
     check_global_runnable: bool,
 ) -> Option<IdleWakeReason> {
+    if cpu_idx == 1 && sqpoll_mode_active() {
+        return Some(IdleWakeReason::WakePending);
+    }
     if CORE_STATES[cpu_idx].wake_pending.swap(false, Ordering::AcqRel) {
         return Some(IdleWakeReason::WakePending);
     }
@@ -412,19 +466,21 @@ impl KernelRuntime {
 
 /// Entry point executed on secondary SMP cores (`cpu_id >= 1`).
 ///
-/// - **Core 1** (`cpu_id == 1`): dedicated zero-trap `SQPOLL` core polling registered rings
-///   and advancing QSBR quiescent states with zero `SCHED` lock contention.
+/// - **Core 1** (`cpu_id == 1`): adaptive `SQPOLL` / VCore core. Participates in
+///   `smp_vcore_scheduler_loop` whenever `SQPOLL_DOMAIN_COUNT == 0`, and immediately
+///   switches into dedicated zero-trap `SQPOLL` polling as soon as any domain enables `SQPOLL`.
 /// - **Cores 2..N** (`cpu_id >= 2`): full SMP VCore scheduler cores executing runnable VCores
 ///   concurrently alongside Core 0 once `boot_root_supervisor` publishes `SCHED_READY`.
 pub fn ap_main(cpu_id: u32) -> ! {
-    if cpu_id == 1 {
-        sqpoll_core_loop(cpu_id);
-    }
-
     let idx = (cpu_id as usize).min(MAX_CPUS - 1);
     if let Some(telem) = crate::kmsg::sys_telemetry() {
         telem.cpus[idx].online.store(1, Ordering::Release);
-        telem.cpus[idx].role.store(cpu_role::IDLE, Ordering::Release);
+        let init_role = if cpu_id == 1 {
+            cpu_role::SQPOLL
+        } else {
+            cpu_role::IDLE
+        };
+        telem.cpus[idx].role.store(init_role, Ordering::Release);
     }
 
     while !SCHED_READY.load(Ordering::Acquire) {
@@ -437,16 +493,24 @@ pub fn ap_main(cpu_id: u32) -> ! {
         core::hint::spin_loop();
     }
 
+    if cpu_id == 1 {
+        loop {
+            park_if_shutting_down();
+            if sqpoll_mode_active() {
+                sqpoll_core_loop_while_active(cpu_id);
+            } else {
+                smp_vcore_scheduler_loop_inner(cpu_id, true);
+            }
+        }
+    }
+
     smp_vcore_scheduler_loop(cpu_id);
 }
 
-/// Dedicated zero-trap `SQPOLL` loop executed on Core 1 with adaptive idle sleep.
-///
-/// Actively spins with zero traps while registered rings are submitting work (plus a 5 ms
-/// grace window after the last serviced SQE), then arms `SQ_NOTIFY_ON_EMPTY` with a full
-/// Dekker re-check against `CORE_STATES[1].wake_pending` and parks in `wait_for_interrupt()`
-/// so idle systems burn ~0% CPU and never acquire `SCHED.lock()`.
-fn sqpoll_core_loop(cpu_id: u32) -> ! {
+/// Dedicated zero-trap `SQPOLL` loop executed on Core 1 while `SQPOLL_DOMAIN_COUNT > 0`,
+/// with adaptive idle sleep. Returns cleanly back to `ap_main` when no domains remain
+/// registered for `SQPOLL` so Core 1 can resume VCore scheduling.
+fn sqpoll_core_loop_while_active(cpu_id: u32) {
     let cpu = crate::arch::current_cpu();
     let idx = (cpu_id as usize).min(MAX_CPUS - 1);
     if let Some(telem) = crate::kmsg::sys_telemetry() {
@@ -456,10 +520,15 @@ fn sqpoll_core_loop(cpu_id: u32) -> ! {
     }
 
     crate::arch::enable_interrupts();
-    let mut last_active_ns: u64 = 0;
+    let mut last_active_ns: u64 = crate::arch::monotonic_ns();
 
     loop {
         park_if_shutting_down();
+        if !sqpoll_mode_active() {
+            SQPOLL_SLEEPING.store(false, Ordering::Release);
+            return;
+        }
+
         let poll_start_ns = crate::arch::monotonic_ns();
         let serviced = sqpoll::poll_once();
         let now_ns = crate::arch::monotonic_ns();
@@ -486,6 +555,7 @@ fn sqpoll_core_loop(cpu_id: u32) -> ! {
         }
 
         if let Some(telem) = crate::kmsg::sys_telemetry() {
+            telem.cpus[idx].role.store(cpu_role::SQPOLL, Ordering::Relaxed);
             telem.cpus[idx].ipi_count.store(
                 cpu.ipi_count.load(Ordering::Relaxed) as u64,
                 Ordering::Relaxed,
@@ -541,6 +611,10 @@ fn sqpoll_core_loop(cpu_id: u32) -> ! {
         SQPOLL_SLEEPING.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
         park_if_shutting_down();
+        if !sqpoll_mode_active() {
+            SQPOLL_SLEEPING.store(false, Ordering::Release);
+            return;
+        }
         if CORE_STATES[idx].wake_pending.swap(false, Ordering::AcqRel)
             || (active_rings > 0 && sqpoll::poll_once() > 0)
         {
@@ -576,14 +650,16 @@ fn sqpoll_core_loop(cpu_id: u32) -> ! {
     }
 }
 
-/// True multi-core SMP VCore scheduler loop executed concurrently on Core 0 and Cores 2..N.
-///
-/// - Never holds `SCHED` while executing userspace (`user::run_user`).
-/// - Checks lock-free per-CPU & global hints (`CORE_STATES`, `GLOBAL_RUNNABLE_COUNT`,
-///   `PENDING_WAIT_DEADLINES`) before acquiring `SCHED.lock()` when idle.
-/// - Combines trap commit/handling and next-VCore selection into a single `SCHED.lock()`
-///   acquisition on the active hot path.
+/// True multi-core SMP VCore scheduler loop executed concurrently on Core 0 and Cores 2..N
+/// (and adaptively on Core 1 whenever `SQPOLL_DOMAIN_COUNT == 0`).
 pub(super) fn smp_vcore_scheduler_loop(cpu_id: u32) -> ! {
+    smp_vcore_scheduler_loop_inner(cpu_id, false);
+    unreachable!("non-stopping SMP VCore scheduler loop exited")
+}
+
+/// Shared SMP VCore scheduler loop. When `stop_on_sqpoll` is `true` (Core 1), yields back
+/// to the caller immediately once any domain enables `SQPOLL`.
+fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
     let cpu = crate::arch::current_cpu();
     let cpu_idx = (cpu_id as usize).min(MAX_CPUS - 1);
     let mut last_tier = TrustTier::System;
@@ -601,6 +677,9 @@ pub(super) fn smp_vcore_scheduler_loop(cpu_id: u32) -> ! {
     loop {
         park_if_shutting_down();
         if picked.is_none() {
+            if stop_on_sqpoll && sqpoll_mode_active() {
+                return;
+            }
             let wake_reason = pending_wake.take().or_else(|| check_lockfree_work(cpu_idx));
             let Some(reason) = wake_reason else {
                 // Fast lock-free idle park: no runnable work, no expired deadlines, no IRQs.
@@ -676,12 +755,21 @@ pub(super) fn smp_vcore_scheduler_loop(cpu_id: u32) -> ! {
                 rt.poll_timers_and_deadlines();
                 let _ = rt.poll_external_irqs();
                 rt.refresh_system_telemetry();
-                picked = rt.pick_next_vcore(cpu_id);
-                // Only nudge another idle core if we took work (if `picked.is_none()`, either
-                // nothing is runnable or `pick_next_vcore` already nudged the preferred core).
-                rt.sync_sched_fastpath_state(picked.is_some());
+                if stop_on_sqpoll && sqpoll_mode_active() {
+                    picked = None;
+                    rt.sync_sched_fastpath_state(true);
+                } else {
+                    picked = rt.pick_next_vcore(cpu_id);
+                    // Only nudge another idle core if we took work (if `picked.is_none()`, either
+                    // nothing is runnable or `pick_next_vcore` already nudged the preferred core).
+                    rt.sync_sched_fastpath_state(picked.is_some());
+                }
                 SCHED_WAKE_SEQ.load(Ordering::Acquire)
             };
+
+            if stop_on_sqpoll && sqpoll_mode_active() {
+                return;
+            }
 
             if picked.is_none() {
                 if let Some(telem) = crate::kmsg::sys_telemetry() {
@@ -972,8 +1060,13 @@ pub(super) fn smp_vcore_scheduler_loop(cpu_id: u32) -> ! {
             rt.poll_timers_and_deadlines();
             let _ = rt.poll_external_irqs();
             rt.refresh_system_telemetry();
-            picked = rt.pick_next_vcore(cpu_id);
-            rt.sync_sched_fastpath_state(picked.is_some());
+            if stop_on_sqpoll && sqpoll_mode_active() {
+                picked = None;
+                rt.sync_sched_fastpath_state(true);
+            } else {
+                picked = rt.pick_next_vcore(cpu_id);
+                rt.sync_sched_fastpath_state(picked.is_some());
+            }
             SCHED_WAKE_SEQ.load(Ordering::Acquire)
         };
 
@@ -984,6 +1077,10 @@ pub(super) fn smp_vcore_scheduler_loop(cpu_id: u32) -> ! {
             telem.cpus[cpu_idx]
                 .kernel_ticks
                 .fetch_add(kern_ns, Ordering::Relaxed);
+        }
+
+        if stop_on_sqpoll && sqpoll_mode_active() {
+            return;
         }
 
         if picked.is_none() {

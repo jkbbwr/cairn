@@ -1,6 +1,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +17,7 @@
 #define HDR_TAG_FALLBACK 0xCA1A0002UL
 
 typedef struct {
-    size_t req_size;
+    size_t req_size; /* allocated payload capacity passed to cairn_alloc/fb_alloc */
     size_t tag;
 } cairn_alloc_hdr_t;
 
@@ -115,7 +116,7 @@ void *malloc(size_t size) {
     uint8_t *raw = cairn_alloc(total, 16U);
     if (raw != NULL) {
         cairn_alloc_hdr_t *hdr = (cairn_alloc_hdr_t *)(void *)raw;
-        hdr->req_size = size;
+        hdr->req_size = payload;
         hdr->tag = HDR_TAG_CAIRN;
         return (void *)(hdr + 1);
     }
@@ -123,7 +124,7 @@ void *malloc(size_t size) {
     raw = (uint8_t *)fb_alloc(total);
     if (raw != NULL) {
         cairn_alloc_hdr_t *hdr = (cairn_alloc_hdr_t *)(void *)raw;
-        hdr->req_size = size;
+        hdr->req_size = payload;
         hdr->tag = HDR_TAG_FALLBACK;
         return (void *)(hdr + 1);
     }
@@ -170,21 +171,24 @@ void *realloc(void *ptr, size_t size) {
         return NULL;
     }
     cairn_alloc_hdr_t *hdr = ((cairn_alloc_hdr_t *)ptr) - 1;
-    size_t old_size = hdr->req_size;
+    size_t old_cap = hdr->req_size;
+    /* In-place fast path when shrinking (or growing back within original allocation). */
+    if (size <= old_cap) {
+        return ptr;
+    }
     void *next = malloc(size);
     if (next == NULL) {
         return NULL;
     }
-    size_t copy_n = old_size < size ? old_size : size;
-    if (copy_n > 0U) {
-        memcpy(next, ptr, copy_n);
+    if (old_cap > 0U) {
+        memcpy(next, ptr, old_cap);
     }
     free(ptr);
     return next;
 }
 
 /* -------------------------------------------------------------------------
- * Numeric conversions
+ * Numeric conversions (integer + IEEE-754 strtod/strtof)
  * ------------------------------------------------------------------------- */
 
 static int digit_value(int c) {
@@ -330,6 +334,232 @@ long strtol(const char *nptr, char **endptr, int base) {
     return (long)val;
 }
 
+static int ci_match_prefix(const char *s, const char *lit) {
+    while (*lit != '\0') {
+        if (tolower((unsigned char)*s) != *lit) {
+            return 0;
+        }
+        ++s;
+        ++lit;
+    }
+    return 1;
+}
+
+CAIRN_FP_TARGET
+double strtod(const char *nptr, char **endptr) {
+    static const double k_pow10[9] = {
+        1e1, 1e2, 1e4, 1e8, 1e16, 1e32, 1e64, 1e128, 1e256
+    };
+
+    if (nptr == NULL) {
+        if (endptr != NULL) {
+            *endptr = NULL;
+        }
+        return 0.0;
+    }
+
+    const char *p = nptr;
+    while (isspace((unsigned char)*p)) {
+        ++p;
+    }
+
+    int neg = 0;
+    if (*p == '+' || *p == '-') {
+        neg = (*p == '-');
+        ++p;
+    }
+
+    /* Special values: inf / infinity / nan */
+    if (ci_match_prefix(p, "infinity")) {
+        if (endptr != NULL) {
+            *endptr = (char *)(p + 8);
+        }
+        uint64_t bits = 0x7FF0000000000000ULL | (neg ? (1ULL << 63) : 0ULL);
+        double res = 0.0;
+        memcpy(&res, &bits, sizeof(res));
+        return res;
+    }
+    if (ci_match_prefix(p, "inf")) {
+        if (endptr != NULL) {
+            *endptr = (char *)(p + 3);
+        }
+        uint64_t bits = 0x7FF0000000000000ULL | (neg ? (1ULL << 63) : 0ULL);
+        double res = 0.0;
+        memcpy(&res, &bits, sizeof(res));
+        return res;
+    }
+    if (ci_match_prefix(p, "nan")) {
+        p += 3;
+        if (*p == '(') {
+            const char *q = p + 1;
+            while (isalnum((unsigned char)*q) || *q == '_') {
+                ++q;
+            }
+            if (*q == ')') {
+                p = q + 1;
+            }
+        }
+        if (endptr != NULL) {
+            *endptr = (char *)p;
+        }
+        uint64_t bits = 0x7FF8000000000000ULL | (neg ? (1ULL << 63) : 0ULL);
+        double res = 0.0;
+        memcpy(&res, &bits, sizeof(res));
+        return res;
+    }
+
+    uint64_t mant = 0ULL;
+    int exp10 = 0;
+    int saw_digit = 0;
+    int sig_digits = 0;
+
+    while (*p >= '0' && *p <= '9') {
+        saw_digit = 1;
+        unsigned d = (unsigned)(*p - '0');
+        if (mant == 0ULL && d == 0U) {
+            /* skip leading zeros */
+        } else if (sig_digits < 19) {
+            mant = mant * 10ULL + d;
+            ++sig_digits;
+        } else {
+            ++exp10;
+        }
+        ++p;
+    }
+
+    if (*p == '.') {
+        ++p;
+        while (*p >= '0' && *p <= '9') {
+            saw_digit = 1;
+            unsigned d = (unsigned)(*p - '0');
+            if (mant == 0ULL && d == 0U) {
+                --exp10;
+            } else if (sig_digits < 19) {
+                mant = mant * 10ULL + d;
+                ++sig_digits;
+                --exp10;
+            }
+            ++p;
+        }
+    }
+
+    if (!saw_digit) {
+        if (endptr != NULL) {
+            *endptr = (char *)nptr;
+        }
+        return 0.0;
+    }
+
+    /* Optional exponent [eE][+-]?[0-9]+ */
+    if (*p == 'e' || *p == 'E') {
+        const char *exp_start = p;
+        ++p;
+        int exp_neg = 0;
+        if (*p == '+' || *p == '-') {
+            exp_neg = (*p == '-');
+            ++p;
+        }
+        if (*p >= '0' && *p <= '9') {
+            int parsed_exp = 0;
+            while (*p >= '0' && *p <= '9') {
+                if (parsed_exp < 10000) {
+                    parsed_exp = parsed_exp * 10 + (*p - '0');
+                }
+                ++p;
+            }
+            exp10 += exp_neg ? -parsed_exp : parsed_exp;
+        } else {
+            p = exp_start;
+        }
+    }
+
+    if (endptr != NULL) {
+        *endptr = (char *)p;
+    }
+
+    if (mant == 0ULL) {
+        uint64_t zbits = neg ? (1ULL << 63) : 0ULL;
+        double z = 0.0;
+        memcpy(&z, &zbits, sizeof(z));
+        return z;
+    }
+
+    if (exp10 > 310) {
+        errno = ERANGE;
+        uint64_t inf_bits = 0x7FF0000000000000ULL | (neg ? (1ULL << 63) : 0ULL);
+        double inf_v = 0.0;
+        memcpy(&inf_v, &inf_bits, sizeof(inf_v));
+        return inf_v;
+    }
+    if (exp10 < -350) {
+        errno = ERANGE;
+        uint64_t zbits = neg ? (1ULL << 63) : 0ULL;
+        double z = 0.0;
+        memcpy(&z, &zbits, sizeof(z));
+        return z;
+    }
+
+    double val = (double)mant;
+    if (exp10 > 0) {
+        int e = exp10;
+        for (int i = 0; i < 9 && e > 0; ++i) {
+            if ((e & (1 << i)) != 0) {
+                val *= k_pow10[i];
+                e &= ~(1 << i);
+            }
+        }
+    } else if (exp10 < 0) {
+        int e = -exp10;
+        /* Split large negative exponents to avoid 1e256 overflow before division. */
+        while (e > 300) {
+            val /= 1e256;
+            e -= 256;
+        }
+        for (int i = 0; i < 9 && e > 0; ++i) {
+            if ((e & (1 << i)) != 0) {
+                val /= k_pow10[i];
+                e &= ~(1 << i);
+            }
+        }
+    }
+
+    /* Check overflow to Inf or underflow to 0. */
+    uint64_t out_bits = 0ULL;
+    memcpy(&out_bits, &val, sizeof(out_bits));
+    uint32_t out_exp = (uint32_t)((out_bits >> 52) & 0x7FFU);
+    if (out_exp == 0x7FFU || (out_bits == 0ULL && mant != 0ULL)) {
+        errno = ERANGE;
+    }
+    if (neg) {
+        out_bits |= (1ULL << 63);
+        memcpy(&val, &out_bits, sizeof(val));
+    }
+    return val;
+}
+
+CAIRN_FP_TARGET
+float strtof(const char *nptr, char **endptr) {
+    double d = strtod(nptr, endptr);
+    float f = (float)d;
+    uint32_t fbits = 0U;
+    memcpy(&fbits, &f, sizeof(fbits));
+    uint64_t dbits = 0ULL;
+    memcpy(&dbits, &d, sizeof(dbits));
+    uint32_t dexp = (uint32_t)((dbits >> 52) & 0x7FFU);
+    uint32_t fexp = (fbits >> 23) & 0xFFU;
+    if (dexp != 0x7FFU && fexp == 0xFFU) {
+        errno = ERANGE;
+    } else if ((dbits & ~(1ULL << 63)) != 0ULL && (fbits & ~(1U << 31)) == 0U) {
+        errno = ERANGE;
+    }
+    return f;
+}
+
+CAIRN_FP_TARGET
+double atof(const char *nptr) {
+    return strtod(nptr, NULL);
+}
+
 int atoi(const char *nptr) {
     return (int)strtol(nptr, NULL, 10);
 }
@@ -355,11 +585,51 @@ long long llabs(long long x) {
 }
 
 /* -------------------------------------------------------------------------
- * In-place O(n log n) heapsort qsort & binary search
+ * Pseudo-random number generator (C11 rand/srand)
  * ------------------------------------------------------------------------- */
 
-static void swap_bytes(unsigned char *a, unsigned char *b, size_t size) {
-    for (size_t i = 0; i < size; ++i) {
+static uint64_t s_rand_state = 1ULL;
+
+void srand(unsigned int seed) {
+    s_rand_state = (uint64_t)seed;
+}
+
+int rand(void) {
+    s_rand_state = s_rand_state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return (int)((s_rand_state >> 33) & (uint64_t)RAND_MAX);
+}
+
+/* -------------------------------------------------------------------------
+ * Fast O(n log n) Introsort qsort (word-wide swaps) & binary search
+ * ------------------------------------------------------------------------- */
+
+static inline void swap_elems(unsigned char *a, unsigned char *b, size_t size) {
+    if (a == b) {
+        return;
+    }
+    if ((size & 7U) == 0U && (((uintptr_t)a | (uintptr_t)b) & 7U) == 0U) {
+        uint64_t *wa = (uint64_t *)(void *)a;
+        uint64_t *wb = (uint64_t *)(void *)b;
+        size_t words = size >> 3;
+        for (size_t i = 0U; i < words; ++i) {
+            uint64_t tmp = wa[i];
+            wa[i] = wb[i];
+            wb[i] = tmp;
+        }
+        return;
+    }
+    if ((size & 3U) == 0U && (((uintptr_t)a | (uintptr_t)b) & 3U) == 0U) {
+        uint32_t *wa = (uint32_t *)(void *)a;
+        uint32_t *wb = (uint32_t *)(void *)b;
+        size_t words = size >> 2;
+        for (size_t i = 0U; i < words; ++i) {
+            uint32_t tmp = wa[i];
+            wa[i] = wb[i];
+            wb[i] = tmp;
+        }
+        return;
+    }
+    for (size_t i = 0U; i < size; ++i) {
         unsigned char tmp = a[i];
         a[i] = b[i];
         b[i] = tmp;
@@ -382,8 +652,103 @@ static void sift_down(unsigned char *arr, size_t start, size_t end, size_t size,
         if (swap_idx == root) {
             return;
         }
-        swap_bytes(arr + root * size, arr + swap_idx * size, size);
+        swap_elems(arr + root * size, arr + swap_idx * size, size);
         root = swap_idx;
+    }
+}
+
+static void heapsort_range(unsigned char *arr, size_t nmemb, size_t size,
+                           int (*compar)(const void *, const void *)) {
+    if (nmemb < 2U) {
+        return;
+    }
+    size_t start = nmemb / 2U;
+    while (start > 0U) {
+        --start;
+        sift_down(arr, start, nmemb - 1U, size, compar);
+    }
+    size_t end = nmemb - 1U;
+    while (end > 0U) {
+        swap_elems(arr, arr + end * size, size);
+        --end;
+        sift_down(arr, 0U, end, size, compar);
+    }
+}
+
+static void insertion_sort_range(unsigned char *arr, size_t nmemb, size_t size,
+                                 int (*compar)(const void *, const void *)) {
+    for (size_t i = 1U; i < nmemb; ++i) {
+        size_t j = i;
+        while (j > 0U && compar(arr + (j - 1U) * size, arr + j * size) > 0) {
+            swap_elems(arr + (j - 1U) * size, arr + j * size, size);
+            --j;
+        }
+    }
+}
+
+static void introsort_range(unsigned char *arr, size_t nmemb, size_t size, int depth_limit,
+                            int (*compar)(const void *, const void *)) {
+    while (nmemb > 16U) {
+        if (depth_limit <= 0) {
+            heapsort_range(arr, nmemb, size, compar);
+            return;
+        }
+        --depth_limit;
+
+        /* Median-of-three pivot selection placed at `arr + (nmemb - 1) * size`. */
+        size_t mid = nmemb >> 1;
+        unsigned char *lo = arr;
+        unsigned char *md = arr + mid * size;
+        unsigned char *hi = arr + (nmemb - 1U) * size;
+        if (compar(md, lo) < 0) {
+            swap_elems(md, lo, size);
+        }
+        if (compar(hi, lo) < 0) {
+            swap_elems(hi, lo, size);
+        }
+        if (compar(md, hi) < 0) {
+            swap_elems(md, hi, size);
+        }
+
+        /* Hoare-style 3-way-friendly partition around pivot at `hi`. */
+        unsigned char *pivot = hi;
+        size_t i = 0U;
+        size_t j = nmemb - 1U;
+        for (;;) {
+            while (i < j && compar(arr + i * size, pivot) < 0) {
+                ++i;
+            }
+            while (j > i && compar(arr + (j - 1U) * size, pivot) >= 0) {
+                --j;
+            }
+            if (i >= j) {
+                break;
+            }
+            swap_elems(arr + i * size, arr + (j - 1U) * size, size);
+            ++i;
+            --j;
+        }
+        swap_elems(arr + i * size, pivot, size);
+
+        /* Recurse on the smaller partition and loop on the larger for O(log n) stack. */
+        size_t left_n = i;
+        size_t right_n = nmemb - i - 1U;
+        if (left_n < right_n) {
+            if (left_n > 1U) {
+                introsort_range(arr, left_n, size, depth_limit, compar);
+            }
+            arr += (i + 1U) * size;
+            nmemb = right_n;
+        } else {
+            if (right_n > 1U) {
+                introsort_range(arr + (i + 1U) * size, right_n, size, depth_limit, compar);
+            }
+            nmemb = left_n;
+        }
+    }
+
+    if (nmemb > 1U) {
+        insertion_sort_range(arr, nmemb, size, compar);
     }
 }
 
@@ -392,22 +757,11 @@ void qsort(void *base, size_t nmemb, size_t size,
     if (base == NULL || compar == NULL || nmemb < 2U || size == 0U) {
         return;
     }
-    unsigned char *arr = (unsigned char *)base;
-
-    /* Build max-heap. */
-    size_t start = nmemb / 2U;
-    while (start > 0U) {
-        --start;
-        sift_down(arr, start, nmemb - 1U, size, compar);
+    int depth_limit = 0;
+    for (size_t n = nmemb; n > 1U; n >>= 1) {
+        depth_limit += 2;
     }
-
-    /* Extract max elements one by one. */
-    size_t end = nmemb - 1U;
-    while (end > 0U) {
-        swap_bytes(arr, arr + end * size, size);
-        --end;
-        sift_down(arr, 0U, end, size, compar);
-    }
+    introsort_range((unsigned char *)base, nmemb, size, depth_limit, compar);
 }
 
 void *bsearch(const void *key, const void *base, size_t nmemb, size_t size,
@@ -718,10 +1072,67 @@ int unsetenv(const char *name) {
 }
 
 /* -------------------------------------------------------------------------
- * Process termination
+ * Signal stub & atexit() / process termination
  * ------------------------------------------------------------------------- */
 
+#define CAIRN_MAX_SIGNALS 32
+
+static sighandler_t s_sig_handlers[CAIRN_MAX_SIGNALS];
+
+void (*signal(int signum, void (*handler)(int)))(int) {
+    if (signum <= 0 || signum >= CAIRN_MAX_SIGNALS || signum == SIGKILL || signum == SIGSTOP) {
+        errno = EINVAL;
+        return SIG_ERR;
+    }
+    sighandler_t prev = s_sig_handlers[signum];
+    s_sig_handlers[signum] = handler;
+    return prev;
+}
+
+int raise(int sig) {
+    if (sig <= 0 || sig >= CAIRN_MAX_SIGNALS) {
+        errno = EINVAL;
+        return -1;
+    }
+    sighandler_t h = s_sig_handlers[sig];
+    if (h == SIG_IGN) {
+        return 0;
+    }
+    if (h != SIG_DFL && h != SIG_ERR) {
+        h(sig);
+        return 0;
+    }
+    if (sig == SIGABRT || sig == SIGKILL || sig == SIGTERM || sig == SIGINT || sig == SIGSEGV) {
+        abort();
+    }
+    return 0;
+}
+
+#define CAIRN_ATEXIT_MAX 32U
+
+static void (*s_atexit_fns[CAIRN_ATEXIT_MAX])(void);
+static size_t s_atexit_count = 0U;
+
+int atexit(void (*func)(void)) {
+    if (func == NULL || s_atexit_count >= CAIRN_ATEXIT_MAX) {
+        return -1;
+    }
+    s_atexit_fns[s_atexit_count++] = func;
+    return 0;
+}
+
+void __cairn_libc_run_atexit(void) {
+    while (s_atexit_count > 0U) {
+        void (*fn)(void) = s_atexit_fns[--s_atexit_count];
+        s_atexit_fns[s_atexit_count] = NULL;
+        if (fn != NULL) {
+            fn();
+        }
+    }
+}
+
 _Noreturn void exit(int status) {
+    __cairn_libc_run_atexit();
     __cairn_libc_stdio_flush_all();
     __cairn_libc_fd_flush_all();
     (void)cairn_flush();

@@ -23,6 +23,7 @@ pub mod ed25519;
 pub mod p256;
 pub mod p384;
 pub mod roots;
+pub mod rsa;
 pub mod sha;
 pub mod x25519;
 pub mod x509;
@@ -242,6 +243,10 @@ pub use ed25519::{ed25519_public_key, ed25519_sign, ed25519_verify};
 pub use p256::{ecdsa_p256_verify, ecdsa_p256_verify_digest};
 pub use p384::{ecdsa_p384_verify, ecdsa_p384_verify_message, ecdsa_p384_verify_slices};
 pub use roots::{DEFAULT_ROOT_CAS, EmbeddedRootCa, default_root_ca_ders};
+pub use rsa::{
+    BigUint, RsaPublicKey, rsa_parse_spki_pubkey, rsa_verify_pkcs1v15_sha256,
+    rsa_verify_pkcs1v15_sha384, rsa_verify_pss_sha256, rsa_verify_pss_sha384,
+};
 pub use sha::{
     Sha256, Sha384, Sha512, hkdf_expand, hkdf_expand_sha384, hkdf_extract, hkdf_extract_sha384,
     hmac_sha256, hmac_sha384, sha256, sha384, sha512,
@@ -255,8 +260,10 @@ pub use x509::{
     OID_ECDSA_WITH_SHA384, OID_ED25519, OID_EKU_ANY, OID_EKU_SERVER_AUTH,
     OID_EXT_AUTHORITY_INFO_ACCESS, OID_EXT_AUTHORITY_KEY_IDENTIFIER, OID_EXT_BASIC_CONSTRAINTS,
     OID_EXT_CERTIFICATE_POLICIES, OID_EXT_CRL_DISTRIBUTION_POINTS, OID_EXT_EXTENDED_KEY_USAGE,
-    OID_EXT_KEY_USAGE, OID_EXT_SUBJECT_ALT_NAME, OID_EXT_SUBJECT_KEY_IDENTIFIER, OID_PRIME256V1,
-    OID_SECP384R1, SignatureAlgorithm, SubjectPublicKey, TAG_BIT_STRING, TAG_BOOLEAN,
+    OID_EXT_KEY_USAGE, OID_EXT_SUBJECT_ALT_NAME, OID_EXT_SUBJECT_KEY_IDENTIFIER, OID_MGF1,
+    OID_PRIME256V1, OID_RSA_ENCRYPTION, OID_RSASSA_PSS, OID_SECP384R1, OID_SHA256,
+    OID_SHA256_WITH_RSA, OID_SHA384, OID_SHA384_WITH_RSA, SignatureAlgorithm, SubjectPublicKey,
+    TAG_BIT_STRING, TAG_BOOLEAN,
     TAG_GENERALIZED_TIME, TAG_IA5_STRING, TAG_INTEGER, TAG_NULL, TAG_OCTET_STRING, TAG_OID,
     TAG_PRINTABLE_STRING, TAG_SEQUENCE, TAG_SET, TAG_TELETEX_STRING, TAG_UTC_TIME, TAG_UTF8_STRING,
     X509Certificate, X509Error, dns_hostname_matches, parse_ecdsa_sig_der, parse_ecdsa_sig_der_48,

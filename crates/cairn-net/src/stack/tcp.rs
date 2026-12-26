@@ -1,4 +1,5 @@
-//! TCP connection state machine, out-of-order reassembly, retransmission, and socket API.
+//! TCP connection state machine, receive-window flow control, Jacobson/Karels RTO,
+//! out-of-order reassembly, retransmission, `Closed`/`TimeWait` slot reuse, and socket API.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -12,12 +13,27 @@ use crate::virtio_net::NetDevice;
 
 use super::NetStack;
 
-const TCP_WINDOW_SIZE: u16 = 16384;
+/// Maximum per-connection receive buffer capacity and receive window ceiling (64 KiB).
+pub const TCP_MAX_RX_WINDOW: usize = 65_536;
+
 const TCP_MSS: usize = 1460;
 const TCP_MAX_OOO_SEGMENTS: usize = 16;
 const TCP_MAX_OOO_BYTES: usize = 32 * 1024;
-const TCP_INITIAL_RTO_POLLS: usize = 8;
-const TCP_MAX_RTO_POLLS: usize = 256;
+
+// Poll-tick mode RTO/TIME_WAIT parameters (default for deterministic loopback & poll loops).
+const TCP_INITIAL_RTO_TICKS: u64 = 8;
+const TCP_MIN_RTO_TICKS: u64 = 4;
+const TCP_MAX_RTO_TICKS: u64 = 256;
+const TCP_GRANULARITY_TICKS: u64 = 1;
+const TCP_TIME_WAIT_TICKS: u64 = 8;
+
+// Real-time millisecond mode RTO/TIME_WAIT parameters (RFC 6298 when `set_monotonic_ms` is used).
+const TCP_INITIAL_RTO_MS: u64 = 1_000;
+const TCP_MIN_RTO_MS: u64 = 200;
+const TCP_MAX_RTO_MS: u64 = 60_000;
+const TCP_GRANULARITY_MS: u64 = 10;
+const TCP_TIME_WAIT_MS: u64 = 2_000;
+
 const TCP_MAX_RETRIES: u8 = 8;
 
 /// TCP connection lifecycle state.
@@ -30,7 +46,106 @@ pub enum TcpState {
     FinWait2,
     CloseWait,
     LastAck,
+    TimeWait,
     Closed,
+}
+
+/// Fixed-point RFC 6298 (Jacobson/Karels) SRTT / RTTVAR / RTO estimator.
+///
+/// Uses integer shift scaling (`srtt_x8 = 8 * SRTT`, `rttvar_x4 = 4 * RTTVAR`) so it is
+/// completely `#![no_std]` and floating-point free across all bare-metal targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RttEstimator {
+    srtt_x8: u64,
+    rttvar_x4: u64,
+    rto: u64,
+    min_rto: u64,
+    max_rto: u64,
+    granularity: u64,
+    initialized: bool,
+}
+
+impl RttEstimator {
+    pub(super) const fn for_poll_ticks() -> Self {
+        Self {
+            srtt_x8: 0,
+            rttvar_x4: 0,
+            rto: TCP_INITIAL_RTO_TICKS,
+            min_rto: TCP_MIN_RTO_TICKS,
+            max_rto: TCP_MAX_RTO_TICKS,
+            granularity: TCP_GRANULARITY_TICKS,
+            initialized: false,
+        }
+    }
+
+    pub(super) const fn for_millis() -> Self {
+        Self {
+            srtt_x8: 0,
+            rttvar_x4: 0,
+            rto: TCP_INITIAL_RTO_MS,
+            min_rto: TCP_MIN_RTO_MS,
+            max_rto: TCP_MAX_RTO_MS,
+            granularity: TCP_GRANULARITY_MS,
+            initialized: false,
+        }
+    }
+
+    /// Incorporates a fresh (non-retransmitted) RTT sample `R` per RFC 6298 §2.2–2.3:
+    /// - First sample: `SRTT = R`, `RTTVAR = R / 2`
+    /// - Subsequent: `RTTVAR = 3/4 * RTTVAR + 1/4 * |SRTT - R|`,
+    ///   `SRTT = 7/8 * SRTT + 1/8 * R`
+    /// - `RTO = clamp(SRTT + max(G, 4 * RTTVAR), min_rto, max_rto)`
+    pub(super) fn update(&mut self, rtt_sample: u64) {
+        if !self.initialized {
+            self.srtt_x8 = rtt_sample.saturating_mul(8);
+            self.rttvar_x4 = rtt_sample.saturating_mul(2);
+            self.initialized = true;
+        } else {
+            let r_x8 = rtt_sample.saturating_mul(8);
+            let err_x8 = r_x8.abs_diff(self.srtt_x8);
+            // 4 * RTTVAR' = 3/4 * (4 * RTTVAR) + |SRTT - R|
+            self.rttvar_x4 = self
+                .rttvar_x4
+                .saturating_sub(self.rttvar_x4 >> 2)
+                .saturating_add(err_x8 >> 3);
+            // 8 * SRTT' = 7/8 * (8 * SRTT) + R
+            self.srtt_x8 = self
+                .srtt_x8
+                .saturating_sub(self.srtt_x8 >> 3)
+                .saturating_add(rtt_sample);
+        }
+
+        let srtt = self.srtt_x8 >> 3;
+        let raw_rto = srtt.saturating_add(self.granularity.max(self.rttvar_x4));
+        self.rto = raw_rto.clamp(self.min_rto, self.max_rto);
+    }
+
+    /// Applies RFC 6298 §5.5 exponential backoff (`RTO = min(2 * RTO, max_rto)`).
+    pub(super) fn backoff(&mut self) {
+        self.rto = self.rto.saturating_mul(2).min(self.max_rto);
+    }
+
+    #[inline]
+    pub(super) const fn rto(&self) -> u64 {
+        self.rto
+    }
+
+    #[inline]
+    pub(super) const fn max_rto(&self) -> u64 {
+        self.max_rto
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) const fn srtt(&self) -> u64 {
+        self.srtt_x8 >> 3
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) const fn rttvar(&self) -> u64 {
+        self.rttvar_x4 >> 2
+    }
 }
 
 struct TcpControlReply {
@@ -41,6 +156,7 @@ struct TcpControlReply {
     seq: u32,
     ack: u32,
     flags: u8,
+    window: u16,
 }
 
 pub(super) struct OooSegment {
@@ -52,8 +168,9 @@ pub(super) struct TxUnackedSegment {
     seq: u32,
     flags: u8,
     payload: Vec<u8>,
-    polls_since_tx: usize,
-    rto_polls: usize,
+    sent_at: u64,
+    last_tx_at: u64,
+    rto: u64,
     retries: u8,
 }
 
@@ -80,6 +197,10 @@ pub(super) struct TcpConn {
     snd_una: u32,
     snd_nxt: u32,
     pub(super) rcv_nxt: u32,
+    pub(super) peer_window: u16,
+    pub(super) rtt: RttEstimator,
+    syn_sent_at: Option<u64>,
+    time_wait_since: Option<u64>,
     pub(super) rx_buf: VecDeque<u8>,
     pub(super) ooo_buf: Vec<OooSegment>,
     pub(super) ooo_bytes: usize,
@@ -89,6 +210,36 @@ pub(super) struct TcpConn {
 }
 
 impl TcpConn {
+    /// Returns the exact remaining receive window (`TCP_MAX_RX_WINDOW - rx_buf.len()`)
+    /// clamped to the 16-bit TCP header window field (`u16::MAX`).
+    #[inline]
+    pub(super) fn rcv_wnd(&self) -> u16 {
+        TCP_MAX_RX_WINDOW
+            .saturating_sub(self.rx_buf.len())
+            .min(u16::MAX as usize) as u16
+    }
+
+    #[inline]
+    fn time_wait_expired(&self, now: u64, tw_duration: u64) -> bool {
+        self.state == TcpState::TimeWait
+            && self
+                .time_wait_since
+                .is_some_and(|t| now.saturating_sub(t) >= tw_duration)
+    }
+
+    /// Appends up to the remaining `TCP_MAX_RX_WINDOW` capacity of `fresh` in-order bytes
+    /// to `rx_buf`, advances `rcv_nxt`, and drains any newly contiguous OOO segments.
+    fn accept_in_order_bytes(&mut self, fresh: &[u8]) -> usize {
+        let avail = TCP_MAX_RX_WINDOW.saturating_sub(self.rx_buf.len());
+        let take = fresh.len().min(avail);
+        if take > 0 {
+            self.rx_buf.extend(fresh[..take].iter().copied());
+            self.rcv_nxt = self.rcv_nxt.wrapping_add(take as u32);
+            self.drain_ooo_contiguous();
+        }
+        take
+    }
+
     fn drain_ooo_contiguous(&mut self) {
         loop {
             let mut progressed = false;
@@ -96,14 +247,28 @@ impl TcpConn {
             while idx < self.ooo_buf.len() {
                 let rel = self.ooo_buf[idx].seq.wrapping_sub(self.rcv_nxt) as i32;
                 if rel <= 0 {
+                    let avail = TCP_MAX_RX_WINDOW.saturating_sub(self.rx_buf.len());
+                    if avail == 0 {
+                        return;
+                    }
                     let seg = self.ooo_buf.swap_remove(idx);
                     self.ooo_bytes = self.ooo_bytes.saturating_sub(seg.data.len());
                     let overlap = (-rel) as usize;
                     if overlap < seg.data.len() {
                         let fresh = &seg.data[overlap..];
-                        self.rx_buf.extend(fresh.iter().copied());
-                        self.rcv_nxt = self.rcv_nxt.wrapping_add(fresh.len() as u32);
+                        let take = fresh.len().min(avail);
+                        self.rx_buf.extend(fresh[..take].iter().copied());
+                        self.rcv_nxt = self.rcv_nxt.wrapping_add(take as u32);
                         progressed = true;
+                        if take < fresh.len() {
+                            let rem = fresh[take..].to_vec();
+                            self.ooo_bytes += rem.len();
+                            self.ooo_buf.push(OooSegment {
+                                seq: self.rcv_nxt,
+                                data: rem,
+                            });
+                            return;
+                        }
                     }
                 } else {
                     idx += 1;
@@ -143,12 +308,17 @@ impl TcpConn {
         });
     }
 
-    fn ack_tx_unacked(&mut self, ack: u32) {
+    fn ack_tx_unacked(&mut self, ack: u32, now: u64) {
         let mut advanced = false;
         while let Some(front) = self.tx_unacked.front_mut() {
             let end = front.end_seq();
             if ack.wrapping_sub(end) as i32 >= 0 {
-                self.tx_unacked.pop_front();
+                let seg = self.tx_unacked.pop_front().unwrap();
+                // Karn's algorithm: only sample RTT from segments that were not retransmitted.
+                if seg.retries == 0 {
+                    let sample = now.saturating_sub(seg.sent_at);
+                    self.rtt.update(sample);
+                }
                 advanced = true;
             } else {
                 // Handle partial acknowledgement of a data segment.
@@ -163,13 +333,32 @@ impl TcpConn {
         }
         if advanced {
             if let Some(front) = self.tx_unacked.front_mut() {
-                front.polls_since_tx = 0;
+                front.last_tx_at = now;
+                front.rto = self.rtt.rto();
             }
         }
     }
 }
 
 impl<D: NetDevice> NetStack<D> {
+    #[inline]
+    fn new_rtt_estimator(&self) -> RttEstimator {
+        if self.uses_realtime_ms() {
+            RttEstimator::for_millis()
+        } else {
+            RttEstimator::for_poll_ticks()
+        }
+    }
+
+    #[inline]
+    fn tcp_time_wait_duration(&self) -> u64 {
+        if self.uses_realtime_ms() {
+            TCP_TIME_WAIT_MS
+        } else {
+            TCP_TIME_WAIT_TICKS
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn send_tcp_segment(
         &mut self,
@@ -180,6 +369,7 @@ impl<D: NetDevice> NetStack<D> {
         seq: u32,
         ack: u32,
         flags: u8,
+        window: u16,
         payload: &[u8],
     ) -> Result<(), i64> {
         let seg = encode_tcp(
@@ -190,56 +380,121 @@ impl<D: NetDevice> NetStack<D> {
             seq,
             ack,
             flags,
-            TCP_WINDOW_SIZE,
+            window,
             payload,
         );
         self.send_ipv4_frame(dst_mac, dst_ip, IP_PROTO_TCP, &seg)
     }
 
+    fn maybe_send_window_update(&mut self, conn_id: usize, prev_wnd: u16) {
+        let update = self
+            .tcp_conns
+            .get(conn_id)
+            .and_then(|s| s.as_ref())
+            .and_then(|conn| {
+                let new_wnd = conn.rcv_wnd();
+                if conn.state == TcpState::Established
+                    && (prev_wnd as usize) < TCP_MSS
+                    && (new_wnd as usize) >= TCP_MSS
+                {
+                    Some(TcpControlReply {
+                        dst_mac: conn.remote_mac,
+                        dst_ip: conn.remote_ip,
+                        src_port: conn.local_port,
+                        dst_port: conn.remote_port,
+                        seq: conn.snd_nxt,
+                        ack: conn.rcv_nxt,
+                        flags: TCP_ACK,
+                        window: new_wnd,
+                    })
+                } else {
+                    None
+                }
+            });
+        if let Some(r) = update {
+            let _ = self.send_tcp_segment(
+                r.dst_mac,
+                r.dst_ip,
+                r.src_port,
+                r.dst_port,
+                r.seq,
+                r.ack,
+                r.flags,
+                r.window,
+                &[],
+            );
+        }
+    }
+
     pub(super) fn tcp_retransmit_tick(&mut self) {
-        let mut to_resend: Vec<([u8; 6], Ipv4Addr, u16, u16, u32, u32, u8, Vec<u8>)> = Vec::new();
+        let now = self.now_tcp_ticks();
+        let tw_dur = self.tcp_time_wait_duration();
+        let mut to_resend: Vec<([u8; 6], Ipv4Addr, u16, u16, u32, u32, u8, u16, Vec<u8>)> =
+            Vec::new();
 
         for slot in &mut self.tcp_conns {
             let Some(conn) = slot.as_mut() else {
                 continue;
             };
-            if conn.state == TcpState::Closed {
-                continue;
-            }
-            let Some(seg) = conn.tx_unacked.front_mut() else {
-                continue;
-            };
-            seg.polls_since_tx += 1;
-            if seg.polls_since_tx >= seg.rto_polls {
-                if seg.retries >= TCP_MAX_RETRIES {
+            if conn.state == TcpState::TimeWait {
+                if conn.time_wait_expired(now, tw_dur) {
                     conn.state = TcpState::Closed;
+                    conn.time_wait_since = None;
                     conn.tx_unacked.clear();
                     conn.ooo_buf.clear();
                     conn.ooo_bytes = 0;
-                    continue;
+                    conn.rx_buf.clear();
                 }
-                seg.polls_since_tx = 0;
-                seg.retries += 1;
-                seg.rto_polls = seg.rto_polls.saturating_mul(2).min(TCP_MAX_RTO_POLLS);
-                to_resend.push((
-                    conn.remote_mac,
-                    conn.remote_ip,
-                    conn.local_port,
-                    conn.remote_port,
-                    seg.seq,
-                    conn.rcv_nxt,
-                    seg.flags,
-                    seg.payload.clone(),
-                ));
+                continue;
+            }
+            if conn.state == TcpState::Closed {
+                continue;
+            }
+            let rcv_wnd = conn.rcv_wnd();
+            let max_rto = conn.rtt.max_rto();
+            let mut timed_out = false;
+            if let Some(seg) = conn.tx_unacked.front_mut() {
+                if now.saturating_sub(seg.last_tx_at) >= seg.rto {
+                    if seg.retries >= TCP_MAX_RETRIES {
+                        conn.state = TcpState::Closed;
+                        conn.tx_unacked.clear();
+                        conn.ooo_buf.clear();
+                        conn.ooo_bytes = 0;
+                        continue;
+                    }
+                    seg.last_tx_at = now;
+                    seg.retries += 1;
+                    seg.rto = seg.rto.saturating_mul(2).min(max_rto);
+                    timed_out = true;
+                    to_resend.push((
+                        conn.remote_mac,
+                        conn.remote_ip,
+                        conn.local_port,
+                        conn.remote_port,
+                        seg.seq,
+                        conn.rcv_nxt,
+                        seg.flags,
+                        rcv_wnd,
+                        seg.payload.clone(),
+                    ));
+                }
+            }
+            if timed_out {
+                conn.rtt.backoff();
             }
         }
 
-        for (mac, ip, sport, dport, seq, ack, flags, payload) in to_resend {
-            let _ = self.send_tcp_segment(mac, ip, sport, dport, seq, ack, flags, &payload);
+        for (mac, ip, sport, dport, seq, ack, flags, window, payload) in to_resend {
+            let _ = self.send_tcp_segment(mac, ip, sport, dport, seq, ack, flags, window, &payload);
         }
     }
 
+    /// Allocates a slot in `tcp_conns`, reclaiming empty (`None`), `TcpState::Closed`,
+    /// or expired `TcpState::TimeWait` slots before growing the table.
     fn alloc_tcp_slot(&mut self, conn: TcpConn) -> usize {
+        let now = self.now_tcp_ticks();
+        let tw_dur = self.tcp_time_wait_duration();
+
         if let Some((idx, slot)) = self
             .tcp_conns
             .iter_mut()
@@ -247,12 +502,22 @@ impl<D: NetDevice> NetStack<D> {
             .find(|(_, s)| s.is_none())
         {
             *slot = Some(conn);
-            idx
-        } else {
-            let idx = self.tcp_conns.len();
-            self.tcp_conns.push(Some(conn));
-            idx
+            return idx;
         }
+
+        if let Some((idx, slot)) = self.tcp_conns.iter_mut().enumerate().find(|(_, s)| {
+            let Some(existing) = s.as_ref() else {
+                return true;
+            };
+            existing.state == TcpState::Closed || existing.time_wait_expired(now, tw_dur)
+        }) {
+            *slot = Some(conn);
+            return idx;
+        }
+
+        let idx = self.tcp_conns.len();
+        self.tcp_conns.push(Some(conn));
+        idx
     }
 
     pub(super) fn handle_tcp_segment(
@@ -262,10 +527,14 @@ impl<D: NetDevice> NetStack<D> {
         tcp: TcpHeader,
         payload: &[u8],
     ) {
-        // Find an existing matching 4-tuple connection.
+        let now = self.now_tcp_ticks();
+        let tw_dur = self.tcp_time_wait_duration();
+
+        // Find an existing matching 4-tuple connection (ignoring Closed & expired TimeWait).
         let matching_id = self.tcp_conns.iter().enumerate().find_map(|(id, slot)| {
             let c = slot.as_ref()?;
             if c.state != TcpState::Closed
+                && !c.time_wait_expired(now, tw_dur)
                 && c.local_port == tcp.dst_port
                 && c.remote_ip == src_ip
                 && c.remote_port == tcp.src_port
@@ -293,6 +562,10 @@ impl<D: NetDevice> NetStack<D> {
                     snd_una: isn,
                     snd_nxt: isn.wrapping_add(1),
                     rcv_nxt,
+                    peer_window: tcp.window,
+                    rtt: self.new_rtt_estimator(),
+                    syn_sent_at: Some(now),
+                    time_wait_since: None,
                     rx_buf: VecDeque::new(),
                     ooo_buf: Vec::new(),
                     ooo_bytes: 0,
@@ -300,6 +573,7 @@ impl<D: NetDevice> NetStack<D> {
                     tx_unacked: VecDeque::new(),
                     accepted: false,
                 };
+                let rcv_wnd = conn.rcv_wnd();
                 self.alloc_tcp_slot(conn);
                 let _ = self.send_tcp_segment(
                     src_mac,
@@ -309,6 +583,7 @@ impl<D: NetDevice> NetStack<D> {
                     isn,
                     rcv_nxt,
                     TCP_SYN | TCP_ACK,
+                    rcv_wnd,
                     &[],
                 );
             }
@@ -336,12 +611,14 @@ impl<D: NetDevice> NetStack<D> {
                         // non-exact RST elicits a challenge ACK without tearing down;
                         // out-of-window RST is silently dropped.
                         let rel = tcp.seq.wrapping_sub(conn.rcv_nxt);
+                        let rcv_wnd = conn.rcv_wnd();
                         if rel == 0 {
                             conn.state = TcpState::Closed;
+                            conn.time_wait_since = None;
                             conn.tx_unacked.clear();
                             conn.ooo_buf.clear();
                             conn.ooo_bytes = 0;
-                        } else if rel < TCP_WINDOW_SIZE as u32 {
+                        } else if rel < rcv_wnd.max(1) as u32 {
                             reply = Some(TcpControlReply {
                                 dst_mac: conn.remote_mac,
                                 dst_ip: conn.remote_ip,
@@ -350,6 +627,7 @@ impl<D: NetDevice> NetStack<D> {
                                 seq: conn.snd_nxt,
                                 ack: conn.rcv_nxt,
                                 flags: TCP_ACK,
+                                window: rcv_wnd,
                             });
                         }
                     }
@@ -363,19 +641,24 @@ impl<D: NetDevice> NetStack<D> {
                         r.seq,
                         r.ack,
                         r.flags,
+                        r.window,
                         &[],
                     );
                 }
                 return;
             }
 
-            // Advance snd_una and drop acknowledged segments from tx_unacked.
+            // Advance snd_una, update peer_window (including pure window-update ACKs),
+            // and drop acknowledged segments from tx_unacked.
             if (tcp.flags & TCP_ACK) != 0 {
                 let ack_diff = tcp.ack.wrapping_sub(conn.snd_una) as i32;
                 let max_diff = conn.snd_nxt.wrapping_sub(conn.snd_una) as i32;
-                if ack_diff > 0 && ack_diff <= max_diff {
-                    conn.snd_una = tcp.ack;
-                    conn.ack_tx_unacked(tcp.ack);
+                if ack_diff >= 0 && ack_diff <= max_diff {
+                    conn.peer_window = tcp.window;
+                    if ack_diff > 0 {
+                        conn.snd_una = tcp.ack;
+                        conn.ack_tx_unacked(tcp.ack, now);
+                    }
                 }
             }
 
@@ -385,7 +668,11 @@ impl<D: NetDevice> NetStack<D> {
                         && tcp.ack == conn.snd_nxt
                     {
                         conn.snd_una = tcp.ack;
-                        conn.ack_tx_unacked(tcp.ack);
+                        conn.peer_window = tcp.window;
+                        if let Some(sent_at) = conn.syn_sent_at.take() {
+                            conn.rtt.update(now.saturating_sub(sent_at));
+                        }
+                        conn.ack_tx_unacked(tcp.ack, now);
                         conn.rcv_nxt = tcp.seq.wrapping_add(1);
                         conn.state = TcpState::Established;
                         reply = Some(TcpControlReply {
@@ -396,17 +683,19 @@ impl<D: NetDevice> NetStack<D> {
                             seq: conn.snd_nxt,
                             ack: conn.rcv_nxt,
                             flags: TCP_ACK,
+                            window: conn.rcv_wnd(),
                         });
                     }
                 }
                 TcpState::SynReceived => {
                     if (tcp.flags & TCP_ACK) != 0 && tcp.ack == conn.snd_nxt {
+                        if let Some(sent_at) = conn.syn_sent_at.take() {
+                            conn.rtt.update(now.saturating_sub(sent_at));
+                        }
                         conn.state = TcpState::Established;
-                        // Fall through to handle any piggybacked payload.
+                        // Fall through to handle any piggybacked payload within receive window.
                         if !payload.is_empty() && tcp.seq == conn.rcv_nxt {
-                            conn.rx_buf.extend(payload.iter().copied());
-                            conn.rcv_nxt = conn.rcv_nxt.wrapping_add(payload.len() as u32);
-                            conn.drain_ooo_contiguous();
+                            conn.accept_in_order_bytes(payload);
                             reply = Some(TcpControlReply {
                                 dst_mac: conn.remote_mac,
                                 dst_ip: conn.remote_ip,
@@ -415,6 +704,7 @@ impl<D: NetDevice> NetStack<D> {
                                 seq: conn.snd_nxt,
                                 ack: conn.rcv_nxt,
                                 flags: TCP_ACK,
+                                window: conn.rcv_wnd(),
                             });
                         }
                     }
@@ -428,9 +718,7 @@ impl<D: NetDevice> NetStack<D> {
                             let overlap = (-rel) as usize;
                             if overlap < payload.len() {
                                 let fresh = &payload[overlap..];
-                                conn.rx_buf.extend(fresh.iter().copied());
-                                conn.rcv_nxt = conn.rcv_nxt.wrapping_add(fresh.len() as u32);
-                                conn.drain_ooo_contiguous();
+                                conn.accept_in_order_bytes(fresh);
                                 need_ack = true;
                             } else {
                                 // Duplicate segment; re-ACK our current rcv_nxt.
@@ -463,12 +751,16 @@ impl<D: NetDevice> NetStack<D> {
                             TcpState::Established => TcpState::CloseWait,
                             TcpState::FinWait1 => {
                                 if conn.snd_una == conn.snd_nxt {
-                                    TcpState::Closed
+                                    conn.time_wait_since = Some(now);
+                                    TcpState::TimeWait
                                 } else {
                                     TcpState::LastAck
                                 }
                             }
-                            TcpState::FinWait2 => TcpState::Closed,
+                            TcpState::FinWait2 => {
+                                conn.time_wait_since = Some(now);
+                                TcpState::TimeWait
+                            }
                             other => other,
                         };
                     }
@@ -482,6 +774,7 @@ impl<D: NetDevice> NetStack<D> {
                             seq: conn.snd_nxt,
                             ack: conn.rcv_nxt,
                             flags: TCP_ACK,
+                            window: conn.rcv_wnd(),
                         });
                     }
                 }
@@ -489,6 +782,22 @@ impl<D: NetDevice> NetStack<D> {
                     if (tcp.flags & TCP_ACK) != 0 && conn.snd_una == conn.snd_nxt {
                         conn.state = TcpState::Closed;
                         conn.tx_unacked.clear();
+                    }
+                }
+                TcpState::TimeWait => {
+                    // RFC 9293 §3.10.7.4: re-ACK retransmitted FIN and refresh TIME_WAIT timer.
+                    if (tcp.flags & TCP_FIN) != 0 {
+                        conn.time_wait_since = Some(now);
+                        reply = Some(TcpControlReply {
+                            dst_mac: conn.remote_mac,
+                            dst_ip: conn.remote_ip,
+                            src_port: conn.local_port,
+                            dst_port: conn.remote_port,
+                            seq: conn.snd_nxt,
+                            ack: conn.rcv_nxt,
+                            flags: TCP_ACK,
+                            window: conn.rcv_wnd(),
+                        });
                     }
                 }
                 TcpState::CloseWait | TcpState::Closed => {}
@@ -504,6 +813,7 @@ impl<D: NetDevice> NetStack<D> {
                 r.seq,
                 r.ack,
                 r.flags,
+                r.window,
                 &[],
             );
         }
@@ -536,6 +846,27 @@ impl<D: NetDevice> NetStack<D> {
         self.tcp_conns.get(conn_id)?.as_ref().map(|c| c.state)
     }
 
+    /// Returns the total number of allocated slots in `tcp_conns`.
+    #[inline]
+    pub fn tcp_slot_count(&self) -> usize {
+        self.tcp_conns.len()
+    }
+
+    /// Returns the last receive window advertised by the peer on `conn_id`.
+    pub fn tcp_peer_window(&self, conn_id: usize) -> Option<u16> {
+        self.tcp_conns.get(conn_id)?.as_ref().map(|c| c.peer_window)
+    }
+
+    /// Returns the exact receive window currently advertised by this stack on `conn_id`.
+    pub fn tcp_rcv_window(&self, conn_id: usize) -> Option<u16> {
+        self.tcp_conns.get(conn_id)?.as_ref().map(TcpConn::rcv_wnd)
+    }
+
+    /// Returns the current adaptive RTO (in poll ticks or ms) for `conn_id`.
+    pub fn tcp_rto(&self, conn_id: usize) -> Option<u64> {
+        self.tcp_conns.get(conn_id)?.as_ref().map(|c| c.rtt.rto())
+    }
+
     /// Returns the remote `(ip, port)` of `conn_id`, if valid.
     pub fn tcp_peer_addr(&self, conn_id: usize) -> Option<(Ipv4Addr, u16)> {
         self.tcp_conns
@@ -556,8 +887,9 @@ impl<D: NetDevice> NetStack<D> {
         let dst_mac = self.resolve_arp(dst_ip, max_polls, &mut yield_fn)?;
         let local_port = self.alloc_ephemeral_port();
         let isn = self.next_isn(local_port, dst_ip, dst_port);
+        let now = self.now_tcp_ticks();
 
-        let conn_id = self.alloc_tcp_slot(TcpConn {
+        let conn = TcpConn {
             local_port,
             remote_ip: dst_ip,
             remote_port: dst_port,
@@ -566,15 +898,23 @@ impl<D: NetDevice> NetStack<D> {
             snd_una: isn,
             snd_nxt: isn.wrapping_add(1),
             rcv_nxt: 0,
+            peer_window: u16::MAX,
+            rtt: self.new_rtt_estimator(),
+            syn_sent_at: Some(now),
+            time_wait_since: None,
             rx_buf: VecDeque::new(),
             ooo_buf: Vec::new(),
             ooo_bytes: 0,
             peer_fin_seq: None,
             tx_unacked: VecDeque::new(),
             accepted: true,
-        });
+        };
+        let init_wnd = conn.rcv_wnd();
+        let conn_id = self.alloc_tcp_slot(conn);
 
-        self.send_tcp_segment(dst_mac, dst_ip, local_port, dst_port, isn, 0, TCP_SYN, &[])?;
+        self.send_tcp_segment(
+            dst_mac, dst_ip, local_port, dst_port, isn, 0, TCP_SYN, init_wnd, &[],
+        )?;
 
         let retry_interval = (max_polls / 4).max(32);
         for attempt in 0..max_polls {
@@ -588,8 +928,12 @@ impl<D: NetDevice> NetStack<D> {
                 _ => {}
             }
             if attempt > 0 && attempt % retry_interval == 0 {
+                // Karn's algorithm: discard SYN timestamp on retransmission.
+                if let Some(c) = self.tcp_conns[conn_id].as_mut() {
+                    c.syn_sent_at = None;
+                }
                 let _ = self.send_tcp_segment(
-                    dst_mac, dst_ip, local_port, dst_port, isn, 0, TCP_SYN, &[],
+                    dst_mac, dst_ip, local_port, dst_port, isn, 0, TCP_SYN, init_wnd, &[],
                 );
             }
             yield_fn();
@@ -599,9 +943,13 @@ impl<D: NetDevice> NetStack<D> {
         Err(errno::ERR_TIMEOUT)
     }
 
-    /// Sends payload bytes over an established TCP connection (`PSH|ACK`), chunking at MSS.
+    /// Sends payload bytes over an established TCP connection (`PSH|ACK`), chunking at MSS
+    /// and respecting the peer's advertised receive window (`max_flight = peer_window.max(1)`).
+    ///
+    /// Returns the number of bytes transmitted (`0` if the peer's window is currently full).
     pub fn tcp_send(&mut self, conn_id: usize, data: &[u8]) -> Result<usize, i64> {
-        let (mac, dst_ip, sport, dport, mut seq, ack) = {
+        let now = self.now_tcp_ticks();
+        let (mac, dst_ip, sport, dport, mut seq, ack, rcv_wnd, to_send, rto) = {
             let conn = self
                 .tcp_conns
                 .get(conn_id)
@@ -610,6 +958,10 @@ impl<D: NetDevice> NetStack<D> {
             if !matches!(conn.state, TcpState::Established | TcpState::CloseWait) {
                 return Err(errno::ERR_INVAL);
             }
+            let in_flight = conn.snd_nxt.wrapping_sub(conn.snd_una) as usize;
+            let max_flight = (conn.peer_window as usize).max(1);
+            let avail = max_flight.saturating_sub(in_flight);
+            let to_send = data.len().min(avail);
             (
                 conn.remote_mac,
                 conn.remote_ip,
@@ -617,15 +969,19 @@ impl<D: NetDevice> NetStack<D> {
                 conn.remote_port,
                 conn.snd_nxt,
                 conn.rcv_nxt,
+                conn.rcv_wnd(),
+                to_send,
+                conn.rtt.rto(),
             )
         };
 
-        if data.is_empty() {
+        if to_send == 0 {
             return Ok(0);
         }
 
+        let slice = &data[..to_send];
         let mut queued = Vec::new();
-        for chunk in data.chunks(TCP_MSS) {
+        for chunk in slice.chunks(TCP_MSS) {
             self.send_tcp_segment(
                 mac,
                 dst_ip,
@@ -634,14 +990,16 @@ impl<D: NetDevice> NetStack<D> {
                 seq,
                 ack,
                 TCP_PSH | TCP_ACK,
+                rcv_wnd,
                 chunk,
             )?;
             queued.push(TxUnackedSegment {
                 seq,
                 flags: TCP_PSH | TCP_ACK,
                 payload: chunk.to_vec(),
-                polls_since_tx: 0,
-                rto_polls: TCP_INITIAL_RTO_POLLS,
+                sent_at: now,
+                last_tx_at: now,
+                rto,
                 retries: 0,
             });
             seq = seq.wrapping_add(chunk.len() as u32);
@@ -651,12 +1009,12 @@ impl<D: NetDevice> NetStack<D> {
             conn.snd_nxt = seq;
             conn.tx_unacked.extend(queued);
         }
-        Ok(data.len())
+        Ok(to_send)
     }
 
     /// Receives available bytes on `conn_id`, polling up to `max_polls`.
-    /// Returns `Ok(empty)` on clean peer EOF (`CloseWait`/`Closed`), or `Err(ERR_TIMEOUT)`
-    /// if the connection remains open with no data arriving within `max_polls`.
+    /// Returns `Ok(empty)` on clean peer EOF (`CloseWait`/`TimeWait`/`Closed`), or
+    /// `Err(ERR_TIMEOUT)` if the connection remains open with no data arriving within `max_polls`.
     pub fn tcp_recv(
         &mut self,
         conn_id: usize,
@@ -664,25 +1022,56 @@ impl<D: NetDevice> NetStack<D> {
         mut yield_fn: impl FnMut(),
     ) -> Result<Vec<u8>, i64> {
         for _ in 0..=max_polls {
-            if let Some(conn) = self.tcp_conns.get_mut(conn_id).and_then(|s| s.as_mut()) {
+            let drained = if let Some(conn) =
+                self.tcp_conns.get_mut(conn_id).and_then(|s| s.as_mut())
+            {
                 if !conn.rx_buf.is_empty() {
-                    return Ok(conn.rx_buf.drain(..).collect());
-                }
-                if matches!(conn.state, TcpState::CloseWait | TcpState::Closed) {
+                    let prev_wnd = conn.rcv_wnd();
+                    let data: Vec<u8> = conn.rx_buf.drain(..).collect();
+                    conn.drain_ooo_contiguous();
+                    Some((data, prev_wnd))
+                } else if matches!(
+                    conn.state,
+                    TcpState::CloseWait | TcpState::TimeWait | TcpState::Closed
+                ) {
                     return Ok(Vec::new());
+                } else {
+                    None
                 }
             } else {
                 return Err(errno::ERR_INVAL);
+            };
+
+            if let Some((data, prev_wnd)) = drained {
+                self.maybe_send_window_update(conn_id, prev_wnd);
+                return Ok(data);
             }
 
             let _ = self.poll_once()?;
-            if let Some(conn) = self.tcp_conns.get_mut(conn_id).and_then(|s| s.as_mut()) {
+
+            let drained = if let Some(conn) =
+                self.tcp_conns.get_mut(conn_id).and_then(|s| s.as_mut())
+            {
                 if !conn.rx_buf.is_empty() {
-                    return Ok(conn.rx_buf.drain(..).collect());
-                }
-                if matches!(conn.state, TcpState::CloseWait | TcpState::Closed) {
+                    let prev_wnd = conn.rcv_wnd();
+                    let data: Vec<u8> = conn.rx_buf.drain(..).collect();
+                    conn.drain_ooo_contiguous();
+                    Some((data, prev_wnd))
+                } else if matches!(
+                    conn.state,
+                    TcpState::CloseWait | TcpState::TimeWait | TcpState::Closed
+                ) {
                     return Ok(Vec::new());
+                } else {
+                    None
                 }
+            } else {
+                return Err(errno::ERR_INVAL);
+            };
+
+            if let Some((data, prev_wnd)) = drained {
+                self.maybe_send_window_update(conn_id, prev_wnd);
+                return Ok(data);
             }
             yield_fn();
         }
@@ -692,6 +1081,7 @@ impl<D: NetDevice> NetStack<D> {
 
     /// Initiates a clean TCP `FIN|ACK` close on `conn_id`.
     pub fn tcp_close(&mut self, conn_id: usize) -> Result<(), i64> {
+        let now = self.now_tcp_ticks();
         let send_fin = {
             let conn = self
                 .tcp_conns
@@ -710,6 +1100,8 @@ impl<D: NetDevice> NetStack<D> {
                         conn.remote_port,
                         seq,
                         conn.rcv_nxt,
+                        conn.rcv_wnd(),
+                        conn.rtt.rto(),
                     ))
                 }
                 TcpState::CloseWait => {
@@ -723,22 +1115,35 @@ impl<D: NetDevice> NetStack<D> {
                         conn.remote_port,
                         seq,
                         conn.rcv_nxt,
+                        conn.rcv_wnd(),
+                        conn.rtt.rto(),
                     ))
                 }
-                TcpState::Closed => None,
+                TcpState::TimeWait | TcpState::Closed => None,
                 _ => None,
             }
         };
 
-        if let Some((mac, dst_ip, sport, dport, seq, ack)) = send_fin {
-            self.send_tcp_segment(mac, dst_ip, sport, dport, seq, ack, TCP_FIN | TCP_ACK, &[])?;
+        if let Some((mac, dst_ip, sport, dport, seq, ack, rcv_wnd, rto)) = send_fin {
+            self.send_tcp_segment(
+                mac,
+                dst_ip,
+                sport,
+                dport,
+                seq,
+                ack,
+                TCP_FIN | TCP_ACK,
+                rcv_wnd,
+                &[],
+            )?;
             if let Some(conn) = self.tcp_conns[conn_id].as_mut() {
                 conn.tx_unacked.push_back(TxUnackedSegment {
                     seq,
                     flags: TCP_FIN | TCP_ACK,
                     payload: Vec::new(),
-                    polls_since_tx: 0,
-                    rto_polls: TCP_INITIAL_RTO_POLLS,
+                    sent_at: now,
+                    last_tx_at: now,
+                    rto,
                     retries: 0,
                 });
             }
@@ -749,8 +1154,8 @@ impl<D: NetDevice> NetStack<D> {
     /// Receives up to `out.len()` available bytes on `conn_id` into `out`, polling up to
     /// `max_polls`. Leaves any unread buffered bytes queued for subsequent reads.
     ///
-    /// Returns `Ok(0)` on clean peer EOF (`CloseWait`/`Closed`), or `Err(ERR_TIMEOUT)`
-    /// if the connection remains open with no data arriving within `max_polls`.
+    /// Returns `Ok(0)` on clean peer EOF (`CloseWait`/`TimeWait`/`Closed`), or
+    /// `Err(ERR_TIMEOUT)` if the connection remains open with no data arriving within `max_polls`.
     pub fn tcp_recv_into(
         &mut self,
         conn_id: usize,
@@ -762,33 +1167,62 @@ impl<D: NetDevice> NetStack<D> {
             return Ok(0);
         }
         for _ in 0..=max_polls {
-            if let Some(conn) = self.tcp_conns.get_mut(conn_id).and_then(|s| s.as_mut()) {
+            let taken = if let Some(conn) =
+                self.tcp_conns.get_mut(conn_id).and_then(|s| s.as_mut())
+            {
                 if !conn.rx_buf.is_empty() {
+                    let prev_wnd = conn.rcv_wnd();
                     let take = conn.rx_buf.len().min(out.len());
                     for dst in &mut out[..take] {
                         *dst = conn.rx_buf.pop_front().unwrap_or(0);
                     }
-                    return Ok(take);
-                }
-                if matches!(conn.state, TcpState::CloseWait | TcpState::Closed) {
+                    conn.drain_ooo_contiguous();
+                    Some((take, prev_wnd))
+                } else if matches!(
+                    conn.state,
+                    TcpState::CloseWait | TcpState::TimeWait | TcpState::Closed
+                ) {
                     return Ok(0);
+                } else {
+                    None
                 }
             } else {
                 return Err(errno::ERR_INVAL);
+            };
+
+            if let Some((take, prev_wnd)) = taken {
+                self.maybe_send_window_update(conn_id, prev_wnd);
+                return Ok(take);
             }
 
             let _ = self.poll_once()?;
-            if let Some(conn) = self.tcp_conns.get_mut(conn_id).and_then(|s| s.as_mut()) {
+
+            let taken = if let Some(conn) =
+                self.tcp_conns.get_mut(conn_id).and_then(|s| s.as_mut())
+            {
                 if !conn.rx_buf.is_empty() {
+                    let prev_wnd = conn.rcv_wnd();
                     let take = conn.rx_buf.len().min(out.len());
                     for dst in &mut out[..take] {
                         *dst = conn.rx_buf.pop_front().unwrap_or(0);
                     }
-                    return Ok(take);
-                }
-                if matches!(conn.state, TcpState::CloseWait | TcpState::Closed) {
+                    conn.drain_ooo_contiguous();
+                    Some((take, prev_wnd))
+                } else if matches!(
+                    conn.state,
+                    TcpState::CloseWait | TcpState::TimeWait | TcpState::Closed
+                ) {
                     return Ok(0);
+                } else {
+                    None
                 }
+            } else {
+                return Err(errno::ERR_INVAL);
+            };
+
+            if let Some((take, prev_wnd)) = taken {
+                self.maybe_send_window_update(conn_id, prev_wnd);
+                return Ok(take);
             }
             yield_fn();
         }

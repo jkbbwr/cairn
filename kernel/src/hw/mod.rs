@@ -146,6 +146,10 @@ impl iommu::IommuBackend for ArchIommuAdapter {
         self.0.create_domain()
     }
 
+    fn free_domain(&mut self, domain_id: u32) {
+        self.0.free_domain(domain_id);
+    }
+
     fn attach_device(&mut self, domain_id: u32, requester_id: u16) -> Result<(), i64> {
         self.0.attach_device(domain_id, requester_id)
     }

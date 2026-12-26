@@ -4,7 +4,7 @@
 
 use alloc::vec::Vec;
 
-use crate::{ERR_INVAL, ERR_PERM, ed25519, p256, p384, sha};
+use crate::{ERR_INVAL, ERR_PERM, ed25519, p256, p384, rsa, sha};
 
 // ============================================================================
 // ASN.1 DER Tags & OIDs
@@ -44,6 +44,20 @@ pub const OID_SECP384R1: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x22];
 pub const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
 /// OID `1.2.840.10045.4.3.3` (`ecdsa-with-SHA384`).
 pub const OID_ECDSA_WITH_SHA384: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03];
+/// OID `1.2.840.113549.1.1.1` (`rsaEncryption`).
+pub const OID_RSA_ENCRYPTION: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+/// OID `1.2.840.113549.1.1.8` (`id-mgf1`).
+pub const OID_MGF1: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x08];
+/// OID `1.2.840.113549.1.1.10` (`id-RSASSA-PSS`).
+pub const OID_RSASSA_PSS: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A];
+/// OID `1.2.840.113549.1.1.11` (`sha256WithRSAEncryption`).
+pub const OID_SHA256_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B];
+/// OID `1.2.840.113549.1.1.12` (`sha384WithRSAEncryption`).
+pub const OID_SHA384_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C];
+/// OID `2.16.840.1.101.3.4.2.1` (`id-sha256`).
+pub const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+/// OID `2.16.840.1.101.3.4.2.2` (`id-sha384`).
+pub const OID_SHA384: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
 /// OID `2.5.4.3` (`commonName`).
 pub const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
 /// OID `2.5.29.14` (`subjectKeyIdentifier`).
@@ -416,6 +430,8 @@ pub enum SubjectPublicKey {
     EcdsaP256([u8; 65]),
     /// 97-byte SEC1 uncompressed P-384 (`secp384r1`) public key (`0x04 || X || Y`).
     EcP384([u8; 97]),
+    /// RSA public key (`1024..=4096`-bit modulus and odd exponent `e >= 3`).
+    Rsa(rsa::RsaPublicKey),
     /// Public key algorithm not supported by the verifier.
     Unsupported,
 }
@@ -426,6 +442,10 @@ pub enum SignatureAlgorithm {
     Ed25519,
     EcdsaP256Sha256,
     EcdsaP384Sha384,
+    RsaPkcs1Sha256,
+    RsaPkcs1Sha384,
+    RsaPssSha256 { salt_len: usize },
+    RsaPssSha384 { salt_len: usize },
     Unsupported,
 }
 
@@ -468,6 +488,85 @@ pub struct X509Certificate<'a> {
     pub signature: &'a [u8],
 }
 
+fn parse_hash_alg_id(seq_bytes: &[u8]) -> Result<&[u8], i64> {
+    let mut r = DerReader::new(seq_bytes);
+    let oid = r.expect_tag(TAG_OID)?;
+    if !r.is_empty() {
+        let _ = r.expect_tag(TAG_NULL)?;
+        r.finish()?;
+    }
+    Ok(oid.value)
+}
+
+fn parse_rsassa_pss_params(params_seq: &[u8]) -> Result<SignatureAlgorithm, i64> {
+    const TAG_CTX_1_CONSTRUCTED: u8 = 0xA1;
+    const TAG_CTX_2_CONSTRUCTED: u8 = 0xA2;
+
+    let mut r = DerReader::new(params_seq);
+    let mut hash_oid: Option<&[u8]> = None;
+    let mut mgf1_hash_oid: Option<&[u8]> = None;
+    // RFC 4055 §3.1 default saltLength = 20.
+    let mut salt_len: usize = 20;
+
+    if r.peek_tag() == Some(TAG_CTX_0_CONSTRUCTED) {
+        let ctx = r.expect_tag(TAG_CTX_0_CONSTRUCTED)?;
+        let mut cr = DerReader::new(ctx.value);
+        let alg = cr.expect_tag(TAG_SEQUENCE)?;
+        cr.finish()?;
+        hash_oid = Some(parse_hash_alg_id(alg.value)?);
+    }
+
+    if r.peek_tag() == Some(TAG_CTX_1_CONSTRUCTED) {
+        let ctx = r.expect_tag(TAG_CTX_1_CONSTRUCTED)?;
+        let mut cr = DerReader::new(ctx.value);
+        let mgf_seq = cr.expect_tag(TAG_SEQUENCE)?;
+        cr.finish()?;
+
+        let mut mr = DerReader::new(mgf_seq.value);
+        let mgf_oid = mr.expect_tag(TAG_OID)?;
+        if mgf_oid.value != OID_MGF1 {
+            return Ok(SignatureAlgorithm::Unsupported);
+        }
+        let mgf_param = mr.expect_tag(TAG_SEQUENCE)?;
+        mr.finish()?;
+        mgf1_hash_oid = Some(parse_hash_alg_id(mgf_param.value)?);
+    }
+
+    if r.peek_tag() == Some(TAG_CTX_2_CONSTRUCTED) {
+        let ctx = r.expect_tag(TAG_CTX_2_CONSTRUCTED)?;
+        let mut cr = DerReader::new(ctx.value);
+        let sl = cr.expect_tag(TAG_INTEGER)?;
+        cr.finish()?;
+        let val = parse_non_negative_der_u32(sl.value).map_err(|_| ERR_INVAL)?;
+        salt_len = val as usize;
+    }
+
+    if r.peek_tag() == Some(TAG_CTX_3_CONSTRUCTED) {
+        let ctx = r.expect_tag(TAG_CTX_3_CONSTRUCTED)?;
+        let mut cr = DerReader::new(ctx.value);
+        let tf = cr.expect_tag(TAG_INTEGER)?;
+        cr.finish()?;
+        let val = parse_non_negative_der_u32(tf.value).map_err(|_| ERR_INVAL)?;
+        // RFC 4055 §3.1: trailerField MUST be 1 (0xBC).
+        if val != 1 {
+            return Err(ERR_INVAL);
+        }
+    }
+
+    r.finish()?;
+
+    // Require matching SHA-256 or SHA-384 for both hashAlgorithm and MGF1.
+    match (hash_oid, mgf1_hash_oid) {
+        (Some(h), Some(mh)) if h == OID_SHA256 && mh == OID_SHA256 => {
+            Ok(SignatureAlgorithm::RsaPssSha256 { salt_len })
+        }
+        (Some(h), Some(mh)) if h == OID_SHA384 && mh == OID_SHA384 => {
+            Ok(SignatureAlgorithm::RsaPssSha384 { salt_len })
+        }
+        _ => Ok(SignatureAlgorithm::Unsupported),
+    }
+}
+
 fn parse_sig_alg(seq_bytes: &[u8]) -> Result<SignatureAlgorithm, i64> {
     let mut r = DerReader::new(seq_bytes);
     let oid = r.expect_tag(TAG_OID)?;
@@ -491,6 +590,22 @@ fn parse_sig_alg(seq_bytes: &[u8]) -> Result<SignatureAlgorithm, i64> {
             r.finish()?;
         }
         Ok(SignatureAlgorithm::EcdsaP384Sha384)
+    } else if oid.value == OID_SHA256_WITH_RSA {
+        if !r.is_empty() {
+            let _ = r.expect_tag(TAG_NULL)?;
+            r.finish()?;
+        }
+        Ok(SignatureAlgorithm::RsaPkcs1Sha256)
+    } else if oid.value == OID_SHA384_WITH_RSA {
+        if !r.is_empty() {
+            let _ = r.expect_tag(TAG_NULL)?;
+            r.finish()?;
+        }
+        Ok(SignatureAlgorithm::RsaPkcs1Sha384)
+    } else if oid.value == OID_RSASSA_PSS {
+        let params = r.expect_tag(TAG_SEQUENCE)?;
+        r.finish()?;
+        parse_rsassa_pss_params(params.value)
     } else {
         Ok(SignatureAlgorithm::Unsupported)
     }
@@ -532,6 +647,13 @@ fn parse_spki(seq_bytes: &[u8]) -> Result<SubjectPublicKey, i64> {
         } else {
             Ok(SubjectPublicKey::Unsupported)
         }
+    } else if alg_oid.value == OID_RSA_ENCRYPTION {
+        if !ar.is_empty() {
+            let _ = ar.expect_tag(TAG_NULL)?;
+            ar.finish()?;
+        }
+        let pk = rsa::rsa_parse_spki_pubkey(key_bits).ok_or(ERR_INVAL)?;
+        Ok(SubjectPublicKey::Rsa(pk))
     } else {
         Ok(SubjectPublicKey::Unsupported)
     }
@@ -1075,6 +1197,34 @@ impl<'a> X509Certificate<'a> {
                     Err(ERR_PERM)
                 }
             }
+            (SignatureAlgorithm::RsaPkcs1Sha256, SubjectPublicKey::Rsa(pk)) => {
+                if rsa::rsa_verify_pkcs1v15_sha256(pk, self.tbs_der, self.signature) {
+                    Ok(())
+                } else {
+                    Err(ERR_PERM)
+                }
+            }
+            (SignatureAlgorithm::RsaPkcs1Sha384, SubjectPublicKey::Rsa(pk)) => {
+                if rsa::rsa_verify_pkcs1v15_sha384(pk, self.tbs_der, self.signature) {
+                    Ok(())
+                } else {
+                    Err(ERR_PERM)
+                }
+            }
+            (SignatureAlgorithm::RsaPssSha256 { salt_len }, SubjectPublicKey::Rsa(pk)) => {
+                if rsa::rsa_verify_pss_sha256(pk, self.tbs_der, self.signature, salt_len) {
+                    Ok(())
+                } else {
+                    Err(ERR_PERM)
+                }
+            }
+            (SignatureAlgorithm::RsaPssSha384 { salt_len }, SubjectPublicKey::Rsa(pk)) => {
+                if rsa::rsa_verify_pss_sha384(pk, self.tbs_der, self.signature, salt_len) {
+                    Ok(())
+                } else {
+                    Err(ERR_PERM)
+                }
+            }
             _ => Err(ERR_PERM),
         }
     }
@@ -1419,7 +1569,9 @@ mod test_certs {
                 let bits = der_bit_string(pk);
                 der_seq(&[&alg, &bits])
             }
-            SubjectPublicKey::Unsupported => panic!("unsupported test SPKI"),
+            SubjectPublicKey::Rsa(_) | SubjectPublicKey::Unsupported => {
+                panic!("unsupported test SPKI")
+            }
         };
 
         let mut ext_list = Vec::new();
@@ -1520,7 +1672,9 @@ mod test_certs {
                 let bits = der_bit_string(pk);
                 der_seq(&[&alg, &bits])
             }
-            SubjectPublicKey::Unsupported => panic!("unsupported test SPKI"),
+            SubjectPublicKey::Rsa(_) | SubjectPublicKey::Unsupported => {
+                panic!("unsupported test SPKI")
+            }
         };
 
         let mut ext_body = Vec::new();
@@ -1628,7 +1782,9 @@ mod test_certs {
                 let bits = der_bit_string(pk);
                 der_seq(&[&alg, &bits])
             }
-            SubjectPublicKey::Unsupported => panic!("unsupported test SPKI"),
+            SubjectPublicKey::Rsa(_) | SubjectPublicKey::Unsupported => {
+                panic!("unsupported test SPKI")
+            }
         };
 
         let mut ext_body = Vec::new();
@@ -2496,5 +2652,150 @@ mod tests {
             .unwrap_err(),
             X509Error::PathLenExceeded
         );
+    }
+
+    #[test]
+    fn x509_rsa2048_pkcs1v15_and_pss_chain_verification() {
+        use crate::test_hex::hex;
+
+        // Real OpenSSL RSA-2048 self-signed Root CA (sha256WithRSAEncryption).
+        const CA_DER_HEX: &str = "\
+            30820312308201faa00302010202142c051b8c36943d599bf2beeac131c98fb5\
+            69e5fc300d06092a864886f70d01010b05003021311f301d06035504030c1643\
+            6169726e20525341205465737420526f6f74204341301e170d32363132323631\
+            39323035345a170d3336313232333139323035345a3021311f301d0603550403\
+            0c16436169726e20525341205465737420526f6f7420434130820122300d0609\
+            2a864886f70d01010105000382010f003082010a0282010100c8d4c0572204c4\
+            3f5f1bcb01b935527e2aeef8484a6e5d2b1798b870f97f97450c11ec56ce41b1\
+            6d310811ae32b4bde113532587bb85a7bbf6b9c46ccb8aec5910fe3c64f08fa3\
+            ebf4912257e77e773985c927d3bdd3f85268b401f996f87ebb7445a77d5014d1\
+            ebbe08965238921f0c365593d91b025c8baf8ac1e0733c990679848e3a2ca692\
+            f419280b7eb1d1428732292b64f263ce3bd6a4a792865285239caf6cf2f6bbc1\
+            dd86d66f9882c10c4a05e315fa7199c9afdcc281e9635ecfa2100d919b0bbf20\
+            11a1dc98783db5419d39a52e754269fea93cb928d8bf818995f95d0aa0749cfa\
+            d47e52cc05dbd284e3a01ad238f51a5f59ade9e7d457963c4f0203010001a342\
+            3040300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403\
+            020106301d0603551d0e04160414b9151be763a7044476a3ce96e962d6380959\
+            1437300d06092a864886f70d01010b0500038201010000cede32ccec675b774f\
+            989edabe42901f7e064476a042b02e01733fb209bab90d339be4998b2b05a6ee\
+            96cde2afcc9edc4d388dfe4c94666893599a0a8ca4166f2c737129458d0862c1\
+            dc98e5e2d51727d693f7fdf60ef4dd06847f075cfe3c623c435de517d06aff70\
+            279d9efa4607e535dcdae06760e7bfd5819e3a99c350eb878aff278143cfebce\
+            ce7ef06187676be296b2af15c4f6f063913f34d272fe41f5255ee560a70dca31\
+            8c7f843a0e4fc67e09475d261b3fecf04238e9294091cf4492bb3b4b078352f8\
+            8e5c4c5ff2153e4d2be3e54bfc2e003cd66072afede436b52ae341da7f4c0d17\
+            2b81b517a636724e1e3523b3c095053f241130818462";
+
+        // Real OpenSSL RSA-2048 leaf cert signed with RSASSA-PSS (SHA-256, MGF1-SHA256, salt=32).
+        const LEAF_PSS_HEX: &str = "\
+            308203c230820276a00302010202142416ade31a2c5966205f087bc777299111\
+            533185304106092a864886f70d01010a3034a00f300d06096086480165030402\
+            010500a11c301a06092a864886f70d010108300d060960864801650304020105\
+            00a2030201203021311f301d06035504030c16436169726e2052534120546573\
+            7420526f6f74204341301e170d3236313232363139323035345a170d32373132\
+            32363139323035345a30193117301506035504030c0e7273612e636169726e2e\
+            7465737430820122300d06092a864886f70d01010105000382010f003082010a\
+            0282010100d681bbb25d84e2dc923eb5ce89dda06519cf6bba86bea4c80601a4\
+            a284b7419a4af62a12bdd2567f652518fd4cd79a230c609255030206bc2ee5dc\
+            4d90c87df233ded82e5721a97dd8305ad23233372a86203a622cd4c4261158e1\
+            bc10c4a9a3de475909b394c29d5abec2f01d3def562bf57ef0aaa1a980d205ec\
+            647b3f9a07e309c962c19424dbe8eb4bdbd12da65d26596a512fe2dc972c6739\
+            6e6887d2ba2954a14629222d5afb322f65fcdc6735fda1c8dadb510810213c56\
+            f1db645afb631a92610c245cf4f9a976804163df68e2a7e4fefe53457fa2f127\
+            ba9ceed19443b9692f7f4c877cf12a6fcdbb89ec3f161160ea7916719c280498\
+            9164b8fea50203010001a3819130818e300c0603551d130101ff04023000300e\
+            0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505\
+            07030130190603551d1104123010820e7273612e636169726e2e74657374301d\
+            0603551d0e041604146b2aee6d3cf333c2d86c4f5427e2645de0c2004d301f06\
+            03551d23041830168014b9151be763a7044476a3ce96e962d638095914373041\
+            06092a864886f70d01010a3034a00f300d06096086480165030402010500a11c\
+            301a06092a864886f70d010108300d06096086480165030402010500a2030201\
+            200382010100c3387decea51fbbeb9f84dce716a4cd1edd95b80404b60ae1f12\
+            ea4c1c2fb47027451f7f8ca56c6dc4721973e9ed9ed6bf7f25a237d9cbcacc23\
+            2b0a16032cc09d88b1b24a1a433e3666ee619d974b6e16164b6256219d09d9fd\
+            ed81067e4e718eb05a4c409961575d512d67fc5730d99ff23fd105e0da15880e\
+            9684b27e56f307371b60def4dc2cd2e08a6bcdb9deaa242041d92fc302edc13d\
+            81cf757ad82a10a571c857fbe4e6724fc6be99612d2d38a5753bedf806c2234a\
+            ed25aeb066eac944fe77a9b9efc541c807cc71427b1f6b1b9b6a6961ea990c5a\
+            17cd6c435b3d395294c7e2859a9962e62c7c7fa4c8bfff4a172aaff62521a774\
+            a373c44e5a15";
+
+        // Real OpenSSL RSA-2048 leaf cert signed with sha384WithRSAEncryption.
+        const LEAF_SHA384_HEX: &str = "\
+            3082035a30820242a00302010202142416ade31a2c5966205f087bc777299111\
+            533186300d06092a864886f70d01010c05003021311f301d06035504030c1643\
+            6169726e20525341205465737420526f6f74204341301e170d32363132323631\
+            39323035345a170d3237313232363139323035345a3019311730150603550403\
+            0c0e7273612e636169726e2e7465737430820122300d06092a864886f70d0101\
+            0105000382010f003082010a0282010100d681bbb25d84e2dc923eb5ce89dda0\
+            6519cf6bba86bea4c80601a4a284b7419a4af62a12bdd2567f652518fd4cd79a\
+            230c609255030206bc2ee5dc4d90c87df233ded82e5721a97dd8305ad2323337\
+            2a86203a622cd4c4261158e1bc10c4a9a3de475909b394c29d5abec2f01d3def\
+            562bf57ef0aaa1a980d205ec647b3f9a07e309c962c19424dbe8eb4bdbd12da6\
+            5d26596a512fe2dc972c67396e6887d2ba2954a14629222d5afb322f65fcdc67\
+            35fda1c8dadb510810213c56f1db645afb631a92610c245cf4f9a976804163df\
+            68e2a7e4fefe53457fa2f127ba9ceed19443b9692f7f4c877cf12a6fcdbb89ec\
+            3f161160ea7916719c2804989164b8fea50203010001a3819130818e300c0603\
+            551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d\
+            25040c300a06082b0601050507030130190603551d1104123010820e7273612e\
+            636169726e2e74657374301d0603551d0e041604146b2aee6d3cf333c2d86c4f\
+            5427e2645de0c2004d301f0603551d23041830168014b9151be763a7044476a3\
+            ce96e962d63809591437300d06092a864886f70d01010c05000382010100bdff\
+            6cfeb6146ef4270a50ed2b37369c3c9415fb042a0d191e2624ad4ec15a2d8772\
+            158ff338c6b6a7ddda6ae67fc863ffa5e7ca79990c4d2f4d3ac2c4b79f37d821\
+            6e382f2f81570eea1c0d8ce4dc9fdf4059bcfcaa242284952aa7af4e4c524c6c\
+            f1fb6c117aac478a17b4760d6ab032ead0a9cb1b5d462b5a6570c103a3e61ef8\
+            95a5a000f203a59250d2eb1d3dd08b8a526394a8ad46ade0d8beb6fbce4f6d9b\
+            dce271166978a26ec90761879c4a88c29b04009ba5f0ecfd8ca7577d2165a696\
+            c6d537e7627711c6982b618a4ee43122e24458643c34008cc4089bef91d29fc6\
+            36228bc8cc240a645fc126ceb47b215e9160af847dc30244ed2bc4b02210";
+
+        let ca_der = hex(CA_DER_HEX);
+        let leaf_pss_der = hex(LEAF_PSS_HEX);
+        let leaf_sha384_der = hex(LEAF_SHA384_HEX);
+        let now_valid = 1_798_313_000u64;
+
+        // Parse & self-verify Root CA (sha256WithRSAEncryption + rsaEncryption SPKI).
+        let ca_cert = X509Certificate::parse_der(&ca_der).expect("parse RSA Root CA");
+        assert_eq!(ca_cert.sig_alg, SignatureAlgorithm::RsaPkcs1Sha256);
+        assert!(matches!(ca_cert.spki, SubjectPublicKey::Rsa(ref pk) if pk.mod_bits == 2048));
+        ca_cert
+            .verify_signature(&ca_cert.spki)
+            .expect("self-signed RSA-2048 CA must verify");
+
+        // Verify full X.509 chain for RSASSA-PSS SHA-256 leaf cert!
+        let verified_pss = verify_cert_chain_detailed(
+            &[&leaf_pss_der],
+            &[&ca_der],
+            "rsa.cairn.test",
+            now_valid,
+        )
+        .expect("RSA-PSS leaf chain must verify");
+        assert_eq!(
+            verified_pss.sig_alg,
+            SignatureAlgorithm::RsaPssSha256 { salt_len: 32 }
+        );
+
+        // Verify full X.509 chain for sha384WithRSAEncryption leaf cert!
+        let verified_384 = verify_cert_chain_detailed(
+            &[&leaf_sha384_der],
+            &[&ca_der],
+            "rsa.cairn.test",
+            now_valid,
+        )
+        .expect("RSA-PKCS1-SHA384 leaf chain must verify");
+        assert_eq!(verified_384.sig_alg, SignatureAlgorithm::RsaPkcs1Sha384);
+
+        // 1-bit tampered signature in leaf cert must fail verification!
+        let mut tampered_pss = leaf_pss_der.clone();
+        let last = tampered_pss.len() - 1;
+        tampered_pss[last] ^= 0x01;
+        assert!(verify_cert_chain_detailed(
+            &[&tampered_pss],
+            &[&ca_der],
+            "rsa.cairn.test",
+            now_valid,
+        )
+        .is_err());
     }
 }

@@ -182,6 +182,122 @@ impl<B: BlockDevice> Ext4Volume<B> {
         Ok(())
     }
 
+    /// Renames or moves a file, symlink, or directory from `old_path` to `new_path`
+    /// atomically by updating directory entries without copying file data.
+    ///
+    /// Handles same-directory renames, cross-directory moves, overwriting an existing file
+    /// or empty directory, cycle rejection when moving a directory into its own subtree,
+    /// and updating `..` plus parent link counts when moving directories.
+    pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), i64> {
+        let (old_parent_ino, old_name) = self.resolve_parent_and_name(old_path)?;
+        let (new_parent_ino, new_name) = self.resolve_parent_and_name(new_path)?;
+
+        if old_name == "." || old_name == ".." || new_name == "." || new_name == ".." {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let src_ino = self
+            .dir_lookup(old_parent_ino, old_name)?
+            .ok_or(errno::ERR_INVAL)?;
+        if src_ino == EXT4_ROOT_INO {
+            return Err(errno::ERR_BUSY);
+        }
+
+        if old_parent_ino == new_parent_ino && old_name == new_name {
+            return Ok(());
+        }
+
+        let src_inode = self.read_inode(src_ino)?;
+        let src_is_dir = src_inode.is_dir();
+
+        // Prevent moving a directory into itself or one of its descendants.
+        if src_is_dir && old_parent_ino != new_parent_ino {
+            if new_parent_ino == src_ino || self.is_ancestor_dir(src_ino, new_parent_ino)? {
+                return Err(errno::ERR_INVAL);
+            }
+        }
+
+        let existing_dst = self.dir_lookup(new_parent_ino, new_name)?;
+        if existing_dst == Some(src_ino) {
+            // Source and destination already refer to the exact same inode.
+            return Ok(());
+        }
+
+        if let Some(dst_ino) = existing_dst {
+            if dst_ino == EXT4_ROOT_INO {
+                return Err(errno::ERR_BUSY);
+            }
+            let dst_inode = self.read_inode(dst_ino)?;
+            if src_is_dir != dst_inode.is_dir() {
+                return Err(errno::ERR_INVAL);
+            }
+            if dst_inode.is_dir() && !self.is_dir_empty(&dst_inode)? {
+                return Err(errno::ERR_BUSY);
+            }
+        }
+
+        let file_type = src_inode.dir_file_type();
+
+        // Update destination directory first, then unlink old directory entry.
+        if existing_dst.is_some() {
+            self.dir_replace_entry(new_parent_ino, new_name, src_ino, file_type)?;
+        } else {
+            self.dir_add_entry(new_parent_ino, new_name, src_ino, file_type)?;
+        }
+        self.dir_remove_entry(old_parent_ino, old_name)?;
+
+        // If moving a directory across parents, update its `..` entry and parent link counts.
+        if src_is_dir && old_parent_ino != new_parent_ino {
+            self.dir_replace_entry(src_ino, "..", new_parent_ino, EXT4_FT_DIR)?;
+
+            let mut old_parent = self.read_inode(old_parent_ino)?;
+            old_parent.links_count = old_parent.links_count.saturating_sub(1);
+            self.write_inode(old_parent_ino, &old_parent)?;
+
+            if existing_dst.is_none() {
+                let mut new_parent = self.read_inode(new_parent_ino)?;
+                new_parent.links_count = new_parent.links_count.saturating_add(1);
+                self.write_inode(new_parent_ino, &new_parent)?;
+            }
+        } else if src_is_dir && old_parent_ino == new_parent_ino && existing_dst.is_some() {
+            // Overwrote an existing subdirectory in the same parent -> parent loses one `..` link.
+            let mut parent = self.read_inode(old_parent_ino)?;
+            parent.links_count = parent.links_count.saturating_sub(1);
+            self.write_inode(old_parent_ino, &parent)?;
+        }
+
+        // Reclaim overwritten destination inode if one existed.
+        if let Some(dst_ino) = existing_dst {
+            let mut dst_inode = self.read_inode(dst_ino)?;
+            if dst_inode.is_dir() {
+                if dst_inode.has_extents() {
+                    self.truncate_extents(&mut dst_inode, 0)?;
+                }
+                dst_inode.links_count = 0;
+                dst_inode.set_size(0);
+                dst_inode.dtime = 1;
+                self.write_inode(dst_ino, &dst_inode)?;
+                self.free_inode(dst_ino, true)?;
+            } else {
+                dst_inode.links_count = dst_inode.links_count.saturating_sub(1);
+                if dst_inode.links_count == 0 {
+                    if !dst_inode.is_fast_symlink() && dst_inode.has_extents() {
+                        self.truncate_extents(&mut dst_inode, 0)?;
+                    }
+                    dst_inode.set_size(0);
+                    dst_inode.dtime = 1;
+                    self.write_inode(dst_ino, &dst_inode)?;
+                    self.free_inode(dst_ino, false)?;
+                } else {
+                    self.write_inode(dst_ino, &dst_inode)?;
+                }
+            }
+        }
+
+        self.blk.flush()?;
+        Ok(())
+    }
+
     /// Creates a symbolic link at `link_path` pointing to `target`.
     /// Uses an inline fast symlink (`i_block[60]`) when `target.len() <= 60`,
     /// or allocates extent data block(s) for longer targets.
@@ -579,6 +695,80 @@ impl<B: BlockDevice> Ext4Volume<B> {
             }
         }
 
+        Err(errno::ERR_INVAL)
+    }
+
+    /// Updates an existing directory entry's target inode number and `file_type` in place.
+    fn dir_replace_entry(
+        &mut self,
+        dir_ino: u32,
+        name: &str,
+        new_target_ino: u32,
+        new_file_type: u8,
+    ) -> Result<(), i64> {
+        let target_bytes = name.as_bytes();
+        let dir_inode = self.read_inode(dir_ino)?;
+        if !dir_inode.is_dir() {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let block_size = self.block_size();
+        let total_blocks = dir_inode.size().div_ceil(block_size as u64) as u32;
+        let mut blk_buf = vec![0u8; block_size];
+
+        for lblk in 0..total_blocks {
+            let Some(pblk) = self.map_logical_block(&dir_inode, lblk)? else {
+                continue;
+            };
+            self.read_block(pblk, &mut blk_buf)?;
+
+            let mut off = 0usize;
+            while off + EXT4_DIR_ENTRY_HEADER_SIZE <= block_size {
+                let ino = read_le32(&blk_buf, off);
+                let rec_len = read_le16(&blk_buf, off + 4) as usize;
+                let name_len = blk_buf[off + 6] as usize;
+
+                if rec_len < EXT4_DIR_ENTRY_HEADER_SIZE || off + rec_len > block_size {
+                    return Err(errno::ERR_INVAL);
+                }
+
+                if ino != 0
+                    && name_len == target_bytes.len()
+                    && off + EXT4_DIR_ENTRY_HEADER_SIZE + name_len <= block_size
+                    && &blk_buf[off + EXT4_DIR_ENTRY_HEADER_SIZE
+                        ..off + EXT4_DIR_ENTRY_HEADER_SIZE + name_len]
+                        == target_bytes
+                {
+                    write_le32(&mut blk_buf, off, new_target_ino);
+                    blk_buf[off + 7] = new_file_type;
+                    self.write_block(pblk, &blk_buf)?;
+                    return Ok(());
+                }
+                off += rec_len;
+            }
+        }
+
+        Err(errno::ERR_INVAL)
+    }
+
+    /// Returns `true` if `candidate_ancestor` is an ancestor directory of `dir_ino`.
+    fn is_ancestor_dir(&mut self, candidate_ancestor: u32, dir_ino: u32) -> Result<bool, i64> {
+        let mut cur = dir_ino;
+        for _ in 0..256 {
+            if cur == candidate_ancestor {
+                return Ok(true);
+            }
+            if cur == EXT4_ROOT_INO {
+                return Ok(false);
+            }
+            let Some(parent) = self.dir_lookup(cur, "..")? else {
+                return Ok(false);
+            };
+            if parent == cur {
+                return Ok(false);
+            }
+            cur = parent;
+        }
         Err(errno::ERR_INVAL)
     }
 }

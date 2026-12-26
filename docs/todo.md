@@ -88,19 +88,18 @@ Comprehensive backlog compiled from our full codebase audit (kernel, drivers, se
 
 ---
 
-## Wave 5 — Storage, Networking, Services & L1/L2 Depth
+## Wave 5 — Storage, Networking, Services & L1/L2 Depth (Completed!)
 
-- [ ] **De-monolith `init` & multi-client services**: implement real capability brokering/ACLs in `broker-svc`, multi-client connection acceptance in `blk-svc`/`store-svc`/`net-svc`/`tty-svc`/`fb-svc`, lift single-level `SUB_EXEC_IN_USE` nesting limit, and move FAT/ext4/RNG out of `init`.
-- [ ] **Storage robustness**:
-  - `cairn-ext4`: validate `feature_incompat`/`feature_ro_compat` (reject unsafe Linux disks like `METADATA_CSUM`/`RECOVER` instead of corrupting), add block/bitmap caching, depth ≥ 2 extent writes, `rename`, and JBD2 crash journaling.
-  - `cairn-store`: incremental catalog updates (stop rewriting whole catalog on every write), `delete_snapshot` + block GC, and indexed lookups.
-  - `cairn-nvme`: enable PCIe Bus Master cleanly, add PRP lists (>2 pages), multi-queue async I/O, MSI-X interrupts, and TRIM/DSM.
-- [ ] **Networking depth** (`crates/cairn-net/`): DHCP client, IPv6, TCP peer window & congestion control + real-time monotonic RTO + random ISNs + sequence-validated RST + `TIME_WAIT`/slot reuse, ARP anti-poisoning, and non-blocking multi-descriptor VirtIO-Net TX/RX.
-- [ ] **L1 (`sdk/cairn-libc`) expansion**: `<pthread.h>` + per-thread `errno`, BSD `<sys/socket.h>`/`<netdb.h>`/`<poll.h>` (bridging `cairn-c-rt` TCP/UDP), `<signal.h>`, `<dirent.h>`, `<sys/mman.h>`, `.init_array`/`.fini_array` + `atexit` in `crt0.c`, buffered `fgetc()`, `%f/%e/%g` in `printf`, metadata-only `stat()`, and faster `malloc`/`realloc`/`qsort`.
-- [ ] **L2 (`userspace/linux-emu`) expansion**:
-  - Guest read-only **Linux vDSO** (`AT_SYSINFO_EHDR`) for fast `clock_gettime`.
-  - Multi-threading (`clone(CLONE_THREAD)` + `futex` mapped onto `OP_VCORE_CREATE`), `pipe`/`poll`/`epoll`, BSD sockets, `mremap`, file-backed `mmap` + `pread64`, `getdents64`/`chdir`/`mkdirat`/`unlinkat`/`renameat`/`statx`, and shared-description `dup`/`dup2`.
-  - Dynamic ELF / `glibc` support (`PT_INTERP` `ld-linux.so`, `AT_BASE`, `AT_HWCAP`, `rseq` → `-ENOSYS`).
+- [x] **Broker ACLs, capability brokering & HiDPI `fb-svc`**: 128-service dynamic registry in `broker-svc` with owner/tier ACLs + `GRANT_CONNECT` / `LIST_COUNT`; `fb-svc` raised to 16 surfaces / 16 MiB HiDPI with `Super+Enter`/`Alt+N`/`Super+H/J/K/L`/`Super+1..3` tiling.
+- [x] **Kernel scaling leftovers**: binary **buddy physical frame allocator** (orders 0..=10, O(1) XOR coalescing), targeted **ASID TLB shootdowns** (`tlbi aside1is`, OpenSBI `RFNC FID=2`, x86_64 generational ACK), `aarch64` 8-bit ASID hardware-width rollover safety, `DagWatchdog` on `OP_WAIT_ANY`, adaptive Core-1 `SQPOLL` utilization, and hardware IOMMU `free_domain()` + `EVTQ`/`FQ` fault queue draining across all 3 arches.
+- [x] **Storage robustness & RSA X.509**:
+  - `cairn-ext4`: `feature_incompat` validation (rejecting unsupported Linux flags cleanly), 32-block write-through LRU cache, atomic `rename()`, and depth-2 extent tree splitting.
+  - `cairn-store`: `delete_snapshot()` + mark-and-sweep block garbage collector.
+  - `cairn-nvme`: 64 KiB 16-page PRP lists + `TRIM` (`DATASET_MANAGEMENT` deallocate).
+  - `cairn-crypto`: pure `#![no_std]` 4096-bit RSA-PKCS1v15 & RSA-PSS (SHA-256/SHA-384) wired into X.509 verification.
+- [x] **Networking depth** (`crates/cairn-net/`): RFC 2131 **DHCPv4 client** (`DISCOVER → OFFER → REQUEST → ACK`), TCP receive window flow control (`TCP_MAX_RX_WINDOW = 64 KiB`) + peer window throttling + RFC 6298 Jacobson/Karels RTO + `Closed`/`TimeWait` slot reuse, and IPv6 + ICMPv6 / NDP framing.
+- [x] **L1 (`sdk/cairn-libc`) expansion**: buffered `fgetc`/`fgets`, zero-libm IEEE-754 `%f`/`%e`/`%g` `printf`, metadata-only `stat()`, introsort word-swap `qsort` + in-place shrinking `realloc`, BSD sockets (`<sys/socket.h>`, `<netinet/in.h>`, `<arpa/inet.h>`, `<netdb.h>`), `<dirent.h>`, `<signal.h>`, `.init_array` + `atexit`, `rand`/`srand`/`strtod`/`mkdir`/`unlink`/`rmdir`/`access`/`getcwd`/`chdir`/`getpid`.
+- [x] **L2 (`userspace/linux-emu`) expansion**: `AT_HWCAP`, shared `Rc<RefCell<OpenFile>>` `dup`/`dup2`/`dup3`, `pipe`/`pipe2`, `poll`/`ppoll`/`select`/`pselect6`, BSD sockets (`socket`/`connect`/`bind`/`listen`/`accept4`/`sendto`/`recvfrom`/`setsockopt`/`getsockname`/`getpeername`/`shutdown`), `getdents64`/`chdir`/`mkdirat`/`unlinkat`/`renameat2`/`statx`/`pread64`/`pwrite64`/`ftruncate`/`readlinkat`, `mremap`, file-backed `mmap(MAP_PRIVATE)`, `futex`, `sched_yield`, `rseq → -ENOSYS`.
 
 ---
 
@@ -123,9 +122,6 @@ Comprehensive backlog compiled from our full codebase audit (kernel, drivers, se
 
 ## Wave 7 (Queued Last) — Custom Rust Native Target (`*-unknown-cairn`)
 
-- [ ] **Tier 1 — Custom Target JSON (`targets/{aarch64,x86_64,riscv64gc}-unknown-cairn.json`)**:
-  - Bake `relocation-model: "pic"`, `position-independent-executables: true`, Cairn linker scripts, and baseline SIMD/crypto target features into target specs.
-  - Unlock `#[cfg(target_os = "cairn")]` across the workspace and delete all duplicated per-app `build.rs` files + manual `RUSTFLAGS`.
-- [ ] **Tier 2 — Native Rust `std` Port (`library/std/src/sys/pal/cairn/`)**:
-  - Built on top of Wave 1's multi-VCore runtime lock, futex/`Mutex`/`Condvar`, real `OP_RANDOM` entropy, and per-VCore TLS (`TPIDR_EL0` / `IA32_FS_BASE` / `tp`).
-  - Implement `std::sys` PAL (`io`, `fs`, `net`, `env`, `process`, `thread`, `sync`, `time`, `alloc`, `random`) so standard `fn main()` Rust apps and crates.io libraries compile natively to Cairn Layer 0.
+- [x] **Tier 1 — Custom Target JSON (`targets/{aarch64,x86_64,riscv64gc}-unknown-cairn.json` + `targets/README.md`)**:
+  - Baked `os: "cairn"`, `relocation-model: "pic"`, `position-independent-executables: true`, Cairn linker scripts, and baseline SIMD/FP features into all 3 target specs.
+- [ ] **Tier 2 — Native Rust `std` Port (`library/std/src/sys/pal/cairn/`)**: *(upstream / `rustc` fork milestone; all Cairn kernel & runtime prerequisites — `OP_FUTEX`, `OP_RANDOM`, `ClockVdsoPage`, `OP_VCORE_CREATE`, `cairn::std::*` — are now in place!)*

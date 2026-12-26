@@ -7,7 +7,9 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod dhcp;
 pub mod dns;
+pub mod ipv6;
 pub mod proto;
 pub mod sntp;
 pub mod stack;
@@ -17,10 +19,29 @@ pub use cairn_crypto::roots;
 pub use cairn_crypto::x509;
 pub use cairn_crypto::{DEFAULT_ROOT_CAS, EmbeddedRootCa, default_root_ca_ders};
 
+pub use dhcp::{
+    DHCP_ACK, DHCP_CLIENT_PORT, DHCP_DECLINE, DHCP_DISCOVER, DHCP_FLAG_BROADCAST, DHCP_HEADER_LEN,
+    DHCP_HLEN_ETH, DHCP_HTYPE_ETH, DHCP_MAGIC_COOKIE, DHCP_MAGIC_COOKIE_BYTES, DHCP_MIN_LEN,
+    DHCP_NAK, DHCP_OFFER, DHCP_OP_BOOTREPLY, DHCP_OP_BOOTREQUEST, DHCP_OPT_DNS, DHCP_OPT_END,
+    DHCP_OPT_LEASE_TIME, DHCP_OPT_MSG_TYPE, DHCP_OPT_PAD, DHCP_OPT_PARAM_REQ_LIST,
+    DHCP_OPT_REQUESTED_IP, DHCP_OPT_ROUTER, DHCP_OPT_SERVER_ID, DHCP_OPT_SUBNET_MASK, DHCP_RELEASE,
+    DHCP_REQUEST, DHCP_SERVER_PORT, DhcpLease, DhcpMessage, encode_dhcp_discover,
+    encode_dhcp_reply, encode_dhcp_request, parse_dhcp_message,
+};
 pub use dns::{
     DEFAULT_DNS_SERVER, DNS_CLASS_IN, DNS_FLAG_QR, DNS_FLAG_RD, DNS_HEADER_LEN, DNS_PORT,
     DNS_TYPE_A, DNS_TYPE_CNAME, MAX_DNS_LABEL_LEN, MAX_DNS_NAME_LEN, encode_dns_query,
     parse_dns_response,
+};
+pub use ipv6::{
+    ETHERTYPE_IPV6, ICMPV6_ECHO_HEADER_LEN, ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST,
+    ICMPV6_NEIGHBOR_ADVERTISEMENT, ICMPV6_NEIGHBOR_SOLICITATION, IPV6_HEADER_LEN,
+    IPV6_NEXT_ICMPV6, IPV6_NEXT_TCP, IPV6_NEXT_UDP, Icmpv6Echo, Ipv6Addr, Ipv6Header,
+    NDP_HEADER_LEN, NDP_NA_FLAG_OVERRIDE, NDP_NA_FLAG_ROUTER, NDP_NA_FLAG_SOLICITED,
+    NDP_OPT_SOURCE_LINK_LAYER, NDP_OPT_TARGET_LINK_LAYER, NeighborAdvertisement,
+    NeighborSolicitation, encode_icmpv6_echo, encode_ipv6, encode_neighbor_advertisement,
+    encode_neighbor_solicitation, ipv6_transport_checksum, parse_icmpv6_echo, parse_ipv6,
+    parse_neighbor_advertisement, parse_neighbor_solicitation,
 };
 pub use proto::{
     ARP_LEN, ARP_OP_REPLY, ARP_OP_REQUEST, ArpPacket, ETH_ARP, ETH_HEADER_LEN, ETH_IPV4,
@@ -34,7 +55,7 @@ pub use sntp::{
     DateTime, NTP_UNIX_EPOCH_DELTA, SNTP_PACKET_LEN, SNTP_PORT, SntpTimestamp, encode_sntp_request,
     parse_sntp_response,
 };
-pub use stack::{NetStack, TcpState};
+pub use stack::{NetStack, TCP_MAX_RX_WINDOW, TcpState};
 pub use tls::{
     AEAD_TAG_LEN, HELLO_RETRY_REQUEST_RANDOM, SIG_SCHEME_ECDSA_SECP256R1_SHA256,
     SIG_SCHEME_ECDSA_SECP384R1_SHA384, SIG_SCHEME_ED25519, Sha256, Sha384, Sha512,
@@ -287,7 +308,8 @@ mod tests {
         let _ = client.poll_once();
         assert_eq!(client.tcp_state(cli_conn), Some(TcpState::FinWait2));
 
-        // Server sends its FIN -> enters LastAck; client ACKs -> Closed; server receives ACK -> Closed.
+        // Server sends its FIN -> enters LastAck; client ACKs -> TimeWait -> Closed;
+        // server receives ACK -> Closed.
         server.tcp_close(srv_conn).expect("server FIN");
         assert_eq!(server.tcp_state(srv_conn), Some(TcpState::LastAck));
         let cli_eof = client
@@ -298,8 +320,14 @@ mod tests {
         assert!(cli_eof.is_empty());
         let _ = server.poll_once();
 
-        assert_eq!(client.tcp_state(cli_conn), Some(TcpState::Closed));
+        assert_eq!(client.tcp_state(cli_conn), Some(TcpState::TimeWait));
         assert_eq!(server.tcp_state(srv_conn), Some(TcpState::Closed));
+
+        // Pump client past TIME_WAIT expiry -> transitions cleanly to Closed.
+        for _ in 0..10 {
+            let _ = client.poll_once();
+        }
+        assert_eq!(client.tcp_state(cli_conn), Some(TcpState::Closed));
     }
 
     #[test]

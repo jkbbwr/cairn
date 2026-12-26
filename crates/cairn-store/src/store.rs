@@ -749,6 +749,119 @@ impl<B: BlockDevice> CairnStore<B> {
         Ok(())
     }
 
+    /// Removes snapshot `name`, executes mark-and-sweep garbage collection across all
+    /// remaining live objects and snapshots, frees every unreferenced block back to the
+    /// allocation bitmap, persists the updated catalog and snapshot table atomically, and
+    /// returns the count of reclaimed 4 KiB blocks.
+    pub fn delete_snapshot(&mut self, name: &str) -> Result<usize, i64> {
+        let Some(snap_idx) = self.snapshots.iter().position(|s| s.name == name) else {
+            return Err(errno::ERR_INVAL);
+        };
+
+        let before_used = self.build_pinned_bitmap().count_ones();
+
+        let mut new_snapshots = self.snapshots.clone();
+        new_snapshots.remove(snap_idx);
+
+        // Mark phase: rebuild the snapshot-pin bitmap exclusively from remaining snapshots
+        // (each remaining snapshot's catalog blocks plus all extents of its objects).
+        let mut new_snapshot_pins = BlockBitmap::new(self.sb.total_blocks);
+        let mut mark_reads = 0u64;
+        for snap in &new_snapshots {
+            new_snapshot_pins.set_range(snap.meta_root_block, snap.meta_block_count as u64);
+            let snap_meta_raw =
+                read_blocks(&mut self.blk, snap.meta_root_block, snap.meta_block_count)?;
+            let snap_objects =
+                decode_catalog(&snap_meta_raw, snap.meta_crc32c, self.sb.total_blocks)?;
+            mark_reads = mark_reads.saturating_add(1);
+            for obj in &snap_objects {
+                for ext in &obj.extents {
+                    new_snapshot_pins.set_range(ext.start_block, ext.block_count as u64);
+                }
+            }
+        }
+
+        // Persist updated live catalog and updated snapshot table to fresh CoW blocks so
+        // crash recovery remains atomic against the previous superblock until commit completes.
+        let (meta_bytes, meta_crc32c) = encode_catalog(&self.objects)?;
+        let meta_block_count = (meta_bytes.len() / BLOCK_SIZE) as u32;
+        let (snap_bytes, snap_crc32c) = encode_snapshot_table(&new_snapshots)?;
+        let snap_block_count = (snap_bytes.len() / BLOCK_SIZE) as u32;
+
+        let mut tx_used = self.build_pinned_bitmap();
+        let mut cursor = self.sb.alloc_cursor;
+
+        // Allocate fresh metadata blocks; if the disk is nearly full because the deleted
+        // snapshot pinned almost all blocks, fall back to allocating outside the post-GC
+        // live+remaining-snapshot pin set (still protecting active superblock metadata).
+        let meta_root_block = match alloc_contiguous(
+            &mut tx_used,
+            &mut cursor,
+            self.sb.total_blocks,
+            meta_block_count as u64,
+        ) {
+            Ok(blk) => blk,
+            Err(errno::ERR_NOMEM) => {
+                tx_used = self.build_bitmap_with_pins(&new_snapshot_pins);
+                alloc_contiguous(
+                    &mut tx_used,
+                    &mut cursor,
+                    self.sb.total_blocks,
+                    meta_block_count as u64,
+                )?
+            }
+            Err(e) => return Err(e),
+        };
+        let snap_root_block = match alloc_contiguous(
+            &mut tx_used,
+            &mut cursor,
+            self.sb.total_blocks,
+            snap_block_count as u64,
+        ) {
+            Ok(blk) => blk,
+            Err(errno::ERR_NOMEM) => {
+                tx_used = self.build_bitmap_with_pins(&new_snapshot_pins);
+                tx_used.set_range(meta_root_block, meta_block_count as u64);
+                alloc_contiguous(
+                    &mut tx_used,
+                    &mut cursor,
+                    self.sb.total_blocks,
+                    snap_block_count as u64,
+                )?
+            }
+            Err(e) => return Err(e),
+        };
+
+        write_blocks(&mut self.blk, meta_root_block, &meta_bytes)?;
+        write_blocks(&mut self.blk, snap_root_block, &snap_bytes)?;
+        self.blk.flush()?;
+
+        let new_txg = self.sb.txg.checked_add(1).ok_or(errno::ERR_OVERFLOW)?;
+        let mut new_sb = self.sb;
+        new_sb.txg = new_txg;
+        new_sb.alloc_cursor = cursor;
+        new_sb.meta_root_block = meta_root_block;
+        new_sb.meta_block_count = meta_block_count;
+        new_sb.meta_crc32c = meta_crc32c;
+        new_sb.snap_root_block = snap_root_block;
+        new_sb.snap_block_count = snap_block_count;
+        new_sb.snap_crc32c = snap_crc32c;
+
+        let sb_block = new_sb.encode();
+        write_block(&mut self.blk, new_sb.txg % 2, &sb_block)?;
+        self.blk.flush()?;
+
+        // Sweep phase: install the rebuilt pin bitmap so every unreferenced block is
+        // immediately free for subsequent CoW allocations.
+        self.sb = new_sb;
+        self.snapshots = new_snapshots;
+        self.snapshot_pins = new_snapshot_pins;
+        self.checksum_reads = self.checksum_reads.saturating_add(mark_reads);
+
+        let after_used = self.build_pinned_bitmap().count_ones();
+        Ok(before_used.saturating_sub(after_used) as usize)
+    }
+
     /// Returns live block utilization, transaction generation, and checksum telemetry.
     pub fn stats(&self) -> StoreStats {
         let used_blocks = self.build_pinned_bitmap().count_ones();
@@ -821,7 +934,11 @@ impl<B: BlockDevice> CairnStore<B> {
     /// superblocks 0..2, all snapshot-pinned blocks, the current committed catalog & snapshot
     /// table, and all data extents of currently live objects.
     fn build_pinned_bitmap(&self) -> BlockBitmap {
-        let mut map = self.snapshot_pins.clone();
+        self.build_bitmap_with_pins(&self.snapshot_pins)
+    }
+
+    fn build_bitmap_with_pins(&self, snapshot_pins: &BlockBitmap) -> BlockBitmap {
+        let mut map = snapshot_pins.clone();
         map.set(0);
         map.set(1);
         map.set_range(self.sb.meta_root_block, self.sb.meta_block_count as u64);
@@ -1591,5 +1708,89 @@ mod tests {
         }
         assert_eq!(store.read_all(log_id).unwrap().len(), 500);
         assert_eq!(store.find_record(log_id).unwrap().extents.len(), 1);
+    }
+
+    #[test]
+    fn delete_snapshot_mark_and_sweep_gc_reclaims_unreferenced_blocks() {
+        // 64-block (256 KiB) volume makes reclaimed capacity immediately observable!
+        let dev = MemBlockDevice::with_blocks(64);
+        let mut store = CairnStore::format(dev).expect("format");
+
+        // Create three distinct objects:
+        // - `shared.bin` (8 blocks): untouched across snap1 & snap2, still live
+        // - `mutated.bin` (10 blocks): overwritten after snap1, then overwritten again after snap2
+        // - `ephemeral.bin` (12 blocks): exists ONLY in snap1, deleted before snap2
+        let shared_data: Vec<u8> = (0..(8 * BLOCK_SIZE)).map(|i| ((i * 7 + 1) & 0xFF) as u8).collect();
+        let mutated_v1: Vec<u8> = (0..(10 * BLOCK_SIZE)).map(|i| ((i * 11 + 3) & 0xFF) as u8).collect();
+        let mutated_v2: Vec<u8> = (0..(10 * BLOCK_SIZE)).map(|i| ((i * 13 + 5) & 0xFF) as u8).collect();
+        let mutated_v3: Vec<u8> = (0..(10 * BLOCK_SIZE)).map(|i| ((i * 19 + 9) & 0xFF) as u8).collect();
+        let ephemeral_v1: Vec<u8> = (0..(12 * BLOCK_SIZE)).map(|i| ((i * 23 + 17) & 0xFF) as u8).collect();
+
+        let shared_id = store.put_named("shared.bin", &[], &shared_data).unwrap();
+        let mutated_id = store.put_named("mutated.bin", &[], &mutated_v1).unwrap();
+        let eph_id = store.put_named("ephemeral.bin", &[], &ephemeral_v1).unwrap();
+
+        // Snapshot 1 pins shared_data (8), mutated_v1 (10), ephemeral_v1 (12) + catalog (1).
+        store.snapshot("snap1").unwrap();
+
+        // Mutate & delete before Snapshot 2.
+        store.write_all(mutated_id, &mutated_v2).unwrap();
+        store.delete(eph_id).unwrap();
+
+        // Snapshot 2 pins shared_data (8), mutated_v2 (10) + catalog (1).
+        store.snapshot("snap2").unwrap();
+
+        // Mutate again in live state so mutated_v2 is pinned only by snap2, and live holds mutated_v3.
+        store.write_all(mutated_id, &mutated_v3).unwrap();
+
+        let used_before = store.stats().used_blocks;
+
+        // Deleting a missing snapshot returns ERR_INVAL.
+        assert_eq!(store.delete_snapshot("nonexistent"), Err(errno::ERR_INVAL));
+
+        // Delete snap1: MUST reclaim ephemeral_v1 (12) + mutated_v1 (10) + snap1 catalog (1) = 23 blocks,
+        // while keeping shared_data (live + snap2), mutated_v2 (snap2), and mutated_v3 (live)!
+        let reclaimed = store.delete_snapshot("snap1").expect("delete snap1");
+        assert_eq!(reclaimed, 23);
+        assert_eq!(store.stats().used_blocks, used_before - 23);
+        assert_eq!(store.list_snapshots().len(), 1);
+        assert_eq!(store.list_snapshots()[0].name, "snap2");
+
+        // Live objects must be intact bit-for-bit.
+        assert_eq!(store.read_all(shared_id).unwrap(), shared_data);
+        assert_eq!(store.read_all(mutated_id).unwrap(), mutated_v3);
+
+        // Allocate a large 20-block object that ONLY fits because snap1's 23 blocks were reclaimed!
+        let big_new: Vec<u8> = (0..(20 * BLOCK_SIZE)).map(|i| ((i * 29 + 4) & 0xFF) as u8).collect();
+        let big_id = store
+            .put_named("reused.bin", &[], &big_new)
+            .expect("allocation must succeed using GC-reclaimed blocks");
+        assert_eq!(store.read_all(big_id).unwrap(), big_new);
+        assert_eq!(store.read_all(shared_id).unwrap(), shared_data);
+        assert_eq!(store.read_all(mutated_id).unwrap(), mutated_v3);
+
+        // Remount and verify both live state and remaining snapshot "snap2" survive bit-for-bit!
+        let dev = store.into_inner();
+        let mut store = CairnStore::mount(dev).expect("remount after delete_snapshot");
+        assert_eq!(store.list_snapshots().len(), 1);
+        assert_eq!(store.list_snapshots()[0].name, "snap2");
+        assert_eq!(store.read_all(shared_id).unwrap(), shared_data);
+        assert_eq!(store.read_all(mutated_id).unwrap(), mutated_v3);
+        assert_eq!(store.read_all(big_id).unwrap(), big_new);
+
+        // Roll back to snap2: shared_data and mutated_v2 MUST be bit-for-bit untouched!
+        store.rollback("snap2").expect("rollback snap2");
+        assert_eq!(store.read_all(shared_id).unwrap(), shared_data);
+        assert_eq!(store.read_all(mutated_id).unwrap(), mutated_v2);
+        assert!(store.meta(big_id).is_err());
+
+        // Delete snap2 right after rolling back to it: live catalog is freshly persisted and
+        // live objects remain intact while snap2 is removed (0 data blocks reclaimed because
+        // all of snap2's data blocks are currently live!).
+        let reclaimed_after_rb = store.delete_snapshot("snap2").expect("delete snap2");
+        assert_eq!(reclaimed_after_rb, 0);
+        assert!(store.list_snapshots().is_empty());
+        assert_eq!(store.read_all(shared_id).unwrap(), shared_data);
+        assert_eq!(store.read_all(mutated_id).unwrap(), mutated_v2);
     }
 }

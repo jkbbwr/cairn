@@ -299,8 +299,11 @@ impl KernelRuntime {
             }
         }
 
-        // Initiate bounded graceful DMA drain for any revoked IOMMU domain with active mappings.
+        // Initiate bounded graceful DMA drain for any revoked IOMMU domain with active mappings,
+        // or immediately reclaim the hardware IOMMU domain slot & page tables if no mappings remain.
         if !revoked_iommu_domains.is_empty() {
+            revoked_iommu_domains.sort_unstable();
+            revoked_iommu_domains.dedup();
             let now_ns = crate::arch::monotonic_ns();
             for iommu_dom in revoked_iommu_domains {
                 let mut matching: Vec<(u64, u64, u32)> = self
@@ -309,6 +312,15 @@ impl KernelRuntime {
                     .filter(|m| m.iommu_dom_id == iommu_dom)
                     .map(|m| (m.iova, m.phys, m.owner_domain_id))
                     .collect();
+                if matching.is_empty() {
+                    crate::hw::iommu::with_backend(|be| be.free_domain(iommu_dom));
+                    self.iommu_devices.retain(|&(dom, _)| dom != iommu_dom);
+                    self.revoked_iommu_domains.retain(|&dom| dom != iommu_dom);
+                    continue;
+                }
+                if !self.revoked_iommu_domains.contains(&iommu_dom) {
+                    self.revoked_iommu_domains.push(iommu_dom);
+                }
                 matching.sort_by_key(|&(iova, _, owner)| (owner, iova));
 
                 let mut i = 0usize;

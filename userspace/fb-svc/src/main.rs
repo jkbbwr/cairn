@@ -53,7 +53,7 @@ use cairn_svc::{
     TextWriter,
 };
 
-use crate::compositor::{Compositor, LiveTelemetry, TOP_BAR_HEIGHT};
+use crate::compositor::{Compositor, LiveTelemetry, MAX_SURFACES, TOP_BAR_HEIGHT};
 
 #[cfg(not(test))]
 #[global_allocator]
@@ -72,11 +72,11 @@ const INPUT_DMA_STRIDE: u64 = 0x0000_0000_0010_0000;
 
 const FB_DMA_VA: u64 = 0x0000_0000_0C00_0000;
 const FB_DMA_IOVA: u64 = 0x0000_0000_2C00_0000;
-const FB_MAX_BYTES: usize = 4 * 1024 * 1024;
+const FB_MAX_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(not(test))]
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
 #[cfg(not(test))]
-const HEAP_SIZE_BYTES: usize = 4 * 1024 * 1024;
+const HEAP_SIZE_BYTES: usize = 24 * 1024 * 1024;
 
 const SYS_UD_DOORBELL_BASE: u64 = 0xFB10_0000_0000_0000;
 #[cfg(not(test))]
@@ -479,6 +479,7 @@ fn write_describe(
     workspace: u8,
     dashboard_open: bool,
     sak_active: bool,
+    spawn_requests: u64,
     flushes: u64,
     requests_served: u64,
 ) -> usize {
@@ -501,6 +502,8 @@ fn write_describe(
     w.write_u64(input_count as u64);
     w.write_str("\nsurfaces : ");
     w.write_u64(surface_count as u64);
+    w.write_str("/");
+    w.write_u64(MAX_SURFACES as u64);
     w.write_str("\nfocus    : ");
     match focused_surface {
         Some(id) => w.write_u64(id as u64),
@@ -511,6 +514,8 @@ fn write_describe(
     w.write_str(if dashboard_open { " / open" } else { " / closed" });
     w.write_str("\nsak      : ");
     w.write_str(if sak_active { "ACTIVE" } else { "off" });
+    w.write_str("\nspawns   : ");
+    w.write_u64(spawn_requests);
     w.write_str("\nflushes  : ");
     w.write_u64(flushes);
     w.write_str("\nrequests : ");
@@ -1080,6 +1085,7 @@ fn dispatch_sqe(
             let workspace = st.compositor.active_workspace();
             let dashboard_open = st.compositor.dashboard_open();
             let sak_active = st.compositor.sak_active();
+            let spawn_requests = st.compositor.spawn_requests();
             let flushes = st.flushes;
             let reqs = st.requests_served;
             srv.handle_describe(&sqe, err, DEFAULT_DESCRIBE_MAX_LEN, |dst| {
@@ -1094,6 +1100,7 @@ fn dispatch_sqe(
                     workspace,
                     dashboard_open,
                     sak_active,
+                    spawn_requests,
                     flushes,
                     reqs,
                 )

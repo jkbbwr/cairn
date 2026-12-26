@@ -167,7 +167,7 @@ pub use aarch64::{
     enable_external_irq, enable_interrupts, init_irq_and_timer, iommu, map_kernel_mmio_region,
     mask_external_irq, monotonic_ns, online_cpu_count, pop_pending_external_irq, reboot, send_ipi,
     shutdown, shutdown_with_code, start_secondary_cpus, timer_freq_hz, tlb_shootdown_all,
-    unmask_external_irq, user, vspace, wait_for_interrupt,
+    tlb_shootdown_asid, unmask_external_irq, user, vspace, wait_for_interrupt,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -179,7 +179,7 @@ pub use x86_64::{
     enable_external_irq, enable_interrupts, init_irq_and_timer, iommu, map_kernel_mmio_region,
     mask_external_irq, monotonic_ns, online_cpu_count, pop_pending_external_irq, reboot, send_ipi,
     shutdown, shutdown_with_code, start_secondary_cpus, timer_freq_hz, tlb_shootdown_all,
-    unmask_external_irq, user, vspace, wait_for_interrupt,
+    tlb_shootdown_asid, unmask_external_irq, user, vspace, wait_for_interrupt,
 };
 
 #[cfg(target_arch = "riscv64")]
@@ -191,7 +191,7 @@ pub use riscv64::{
     enable_external_irq, enable_interrupts, init_irq_and_timer, iommu, map_kernel_mmio_region,
     mask_external_irq, monotonic_ns, online_cpu_count, pop_pending_external_irq, reboot, send_ipi,
     shutdown, shutdown_with_code, start_secondary_cpus, timer_freq_hz, tlb_shootdown_all,
-    unmask_external_irq, user, vspace, wait_for_interrupt,
+    tlb_shootdown_asid, unmask_external_irq, user, vspace, wait_for_interrupt,
 };
 
 /// Atomically saves the current CPU's interrupt-enable state and disables maskable IRQs.

@@ -27,7 +27,10 @@ pub use gic::{
     enable_external_irq, mask_external_irq, pop_pending_external_irq, unmask_external_irq,
 };
 pub use mm::map_kernel_mmio_region;
-pub use smp::{monotonic_ns, online_cpu_count, send_ipi, start_secondary_cpus, tlb_shootdown_all};
+pub use smp::{
+    monotonic_ns, online_cpu_count, send_ipi, start_secondary_cpus, tlb_shootdown_all,
+    tlb_shootdown_asid,
+};
 pub use timer::timer_freq_hz;
 pub use uart::{console_read_byte, console_write_byte};
 

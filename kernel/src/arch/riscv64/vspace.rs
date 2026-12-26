@@ -303,6 +303,17 @@ fn is_branch(pte: u64) -> bool {
     (pte & PTE_V) != 0 && (pte & PTE_RWX) == 0
 }
 
+/// Allocates the next non-zero 16-bit ASID, flushing all TLBs on generation rollover.
+pub fn alloc_asid(next_asid: &mut u16) -> u16 {
+    if *next_asid == 0 {
+        super::smp::tlb_shootdown_all();
+        *next_asid = 1;
+    }
+    let asid = *next_asid;
+    *next_asid = asid.wrapping_add(1);
+    asid
+}
+
 /// RISC-V 64-bit user address space (`satp` root + ASID, dynamic Sv39 / Sv48).
 pub struct VSpace {
     pub root_phys: PhysAddr,

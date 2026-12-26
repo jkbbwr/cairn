@@ -242,6 +242,17 @@ fn invlpg(va: u64) {
     }
 }
 
+/// Allocates the next non-zero logical ASID, flushing TLBs on generation rollover.
+pub fn alloc_asid(next_asid: &mut u16) -> u16 {
+    if *next_asid == 0 {
+        super::smp::tlb_shootdown_all();
+        *next_asid = 1;
+    }
+    let asid = *next_asid;
+    *next_asid = asid.wrapping_add(1);
+    asid
+}
+
 /// 4-level x86_64 address space (`CR3` PML4 root + logical ASID tag).
 pub struct VSpace {
     pub root_phys: PhysAddr,

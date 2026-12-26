@@ -636,6 +636,27 @@ pub fn tlb_shootdown_all() {
     }
 }
 
+/// Broadcasts an Inner-Shareable ASID-targeted EL1/EL0 TLB invalidation across all AArch64 cores
+/// via hardware `tlbi aside1is` (zero IPI overhead).
+#[inline]
+pub fn tlb_shootdown_asid(asid: u16) {
+    if asid == 0 {
+        tlb_shootdown_all();
+        return;
+    }
+    let asid_shifted = (asid as u64) << 48;
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "tlbi aside1is, {0}",
+            "dsb ish",
+            "isb",
+            in(reg) asid_shifted,
+            options(nomem, nostack)
+        );
+    }
+}
+
 /// Returns monotonic elapsed nanoseconds from `CNTPCT_EL0` / `CNTFRQ_EL0`
 /// using `u128` intermediate arithmetic to avoid overflow.
 #[inline]

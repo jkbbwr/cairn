@@ -10,9 +10,9 @@ use cairn_fs::{BlockDevice, BlockReader, SECTOR_SIZE};
 use cairn_rt::{CapId, Sqe, SystemRing, enter_flags, ring_enter};
 
 use crate::cmd::{
-    IDENTIFY_DATA_LEN, IdentifyController, IdentifyNamespace, create_io_cq, create_io_sq,
-    delete_io_cq, delete_io_sq, encode_prp_pair, identify_controller, identify_namespace,
-    nvm_flush, nvm_read, nvm_write,
+    IDENTIFY_DATA_LEN, IdentifyController, IdentifyNamespace, NvmeDsmRange, create_io_cq,
+    create_io_sq, delete_io_cq, delete_io_sq, encode_prp_with_list, identify_controller,
+    identify_namespace, nvm_dataset_management_dealloc, nvm_flush, nvm_read, nvm_write,
 };
 use crate::regs::{
     CapReg, CcReg, CstsReg, NvmeCqe, NvmeSqe, REG_ACQ, REG_AQA, REG_ASQ, REG_CAP, REG_CC, REG_CSTS,
@@ -36,9 +36,16 @@ pub const NVME_PCI_PACKED_CLASS: u64 = ((NVME_PCI_CLASS as u64) << 16)
 /// Default non-identity IOVA used for NVMe DMA mappings.
 pub const DEFAULT_DMA_IOVA: u64 = 0x0000_0000_3000_0000;
 
-/// Number of 4 KiB DMA pages allocated for queues + 2-page bounce buffer (6 pages = 24 KiB).
-pub const DMA_PAGES: u64 = 6;
-/// Total DMA region length in bytes (24 KiB; fits in a single `OP_IOMMU_MAP` call).
+/// Maximum single `OP_IOMMU_MAP` / `OP_IOMMU_UNMAP` chunk size supported by the Cairn kernel.
+pub const IOMMU_MAP_CHUNK: u64 = 64 * 1024;
+
+/// Number of contiguous 4 KiB DMA pages allocated for the data bounce buffer (16 pages = 64 KiB).
+pub const DATA_BUF_PAGES: usize = 16;
+
+/// Number of 4 KiB DMA pages allocated for queues + PRP list page + 16-page data bounce buffer
+/// (4 queue pages + 1 PRP list page + 16 data pages = 21 pages = 84 KiB).
+pub const DMA_PAGES: u64 = 5 + DATA_BUF_PAGES as u64;
+/// Total DMA region length in bytes (84 KiB).
 pub const DMA_LEN: u64 = DMA_PAGES * (PAGE_SIZE as u64);
 
 /// Requested Admin Submission/Completion Queue depth (entries).
@@ -49,14 +56,15 @@ pub const IO_QUEUE_DEPTH: u16 = 64;
 /// Default NVMe namespace ID probed during bringup.
 pub const DEFAULT_NSID: u32 = 1;
 
-// Page-aligned byte offsets within the 6-page (24 KiB) DMA region.
+// Page-aligned byte offsets within the 21-page (84 KiB) DMA region.
 const ASQ_OFF: usize = 0x0000;
 const ACQ_OFF: usize = 0x1000;
 const IOSQ_OFF: usize = 0x2000;
 const IOCQ_OFF: usize = 0x3000;
-const DATA_BUF0_OFF: usize = 0x4000;
-/// Total size of the contiguous 2-page DMA data bounce buffer (8 KiB).
-pub const DATA_BUF_LEN: usize = 2 * PAGE_SIZE;
+const PRP_LIST_OFF: usize = 0x4000;
+const DATA_BUF0_OFF: usize = 0x5000;
+/// Total size of the contiguous 16-page DMA data bounce buffer (64 KiB).
+pub const DATA_BUF_LEN: usize = DATA_BUF_PAGES * PAGE_SIZE;
 
 /// Maximum poll iterations waiting for `CSTS.RDY` or `CSTS.SHST` transitions.
 pub const MAX_READY_SPINS: usize = 10_000_000;
@@ -612,29 +620,16 @@ impl NvmeDriver {
             return Err(errno::ERR_INVAL);
         }
 
-        // Step 6: Map DMA pages into the hardware IOMMU domain (`mapped_dma_va` -> `dma_iova`).
-        let iommu_map_cqe = match sys.submit_sync(Sqe {
-            opcode: opcode::OP_IOMMU_MAP,
-            cap_or_grant: iommu_cap.raw(),
-            user_data: bump_ud(next_ud),
-            args: [cfg.dma_iova, mapped_dma_va, DMA_LEN, 1],
-            ..Sqe::default()
-        }) {
-            Ok(cqe) if cqe.result >= 0 => cqe,
-            Ok(cqe) => {
-                Self::unmap_mem_best_effort(sys, next_ud, mapped_dma_va, DMA_LEN);
-                Self::close_cap_best_effort(sys, next_ud, mem_cap);
-                Self::close_cap_best_effort(sys, next_ud, iommu_cap);
-                return Err(cqe.result);
-            }
-            Err(e) => {
-                Self::unmap_mem_best_effort(sys, next_ud, mapped_dma_va, DMA_LEN);
-                Self::close_cap_best_effort(sys, next_ud, mem_cap);
-                Self::close_cap_best_effort(sys, next_ud, iommu_cap);
-                return Err(e);
-            }
-        };
-        let _ = iommu_map_cqe;
+        // Step 6: Map DMA pages into the hardware IOMMU domain (`mapped_dma_va` -> `dma_iova`)
+        // in kernel-sized `IOMMU_MAP_CHUNK` (64 KiB) batches.
+        if let Err(err) =
+            Self::iommu_map_range(sys, next_ud, iommu_cap, mapped_dma_va, cfg.dma_iova, DMA_LEN)
+        {
+            Self::unmap_mem_best_effort(sys, next_ud, mapped_dma_va, DMA_LEN);
+            Self::close_cap_best_effort(sys, next_ud, mem_cap);
+            Self::close_cap_best_effort(sys, next_ud, iommu_cap);
+            return Err(err);
+        }
 
         // Step 7: Bring up NVMe 1.4 controller over mapped BAR0 & DMA pages.
         let bar0 = cfg.bar0_map_va as *mut u8;
@@ -657,7 +652,7 @@ impl NvmeDriver {
                 unsafe {
                     let _ = Self::disable_bar0(bar0);
                 }
-                Self::unmap_iommu_best_effort(sys, next_ud, iommu_cap, cfg.dma_iova, DMA_LEN);
+                let _ = Self::unmap_iommu_best_effort(sys, next_ud, iommu_cap, cfg.dma_iova, DMA_LEN);
                 Self::unmap_mem_best_effort(sys, next_ud, mapped_dma_va, DMA_LEN);
                 Self::close_cap_best_effort(sys, next_ud, mem_cap);
                 Self::close_cap_best_effort(sys, next_ud, iommu_cap);
@@ -903,24 +898,106 @@ impl NvmeDriver {
         });
     }
 
+    fn iommu_map_range(
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        iommu_cap: CapId,
+        user_va: u64,
+        iova: u64,
+        total_len: u64,
+    ) -> Result<(), i64> {
+        // Touch every page so demand-zero mappings are backed before OP_IOMMU_MAP.
+        let mut page_off = 0u64;
+        while page_off < total_len {
+            unsafe {
+                ptr::write_volatile((user_va + page_off) as *mut u64, 0);
+            }
+            page_off += PAGE_SIZE as u64;
+        }
+
+        let mut mapped = 0u64;
+        while mapped < total_len {
+            let chunk = (total_len - mapped).min(IOMMU_MAP_CHUNK);
+            match sys.submit_sync(Sqe {
+                opcode: opcode::OP_IOMMU_MAP,
+                cap_or_grant: iommu_cap.raw(),
+                user_data: bump_ud(next_ud),
+                args: [iova + mapped, user_va + mapped, chunk, 1],
+                ..Sqe::default()
+            }) {
+                Ok(cqe) if cqe.result >= 0 => mapped += chunk,
+                Ok(cqe) => {
+                    let _ = Self::unmap_iommu_best_effort(sys, next_ud, iommu_cap, iova, mapped);
+                    return Err(cqe.result);
+                }
+                Err(e) => {
+                    let _ = Self::unmap_iommu_best_effort(sys, next_ud, iommu_cap, iova, mapped);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn unmap_iommu_best_effort(
         sys: &mut SystemRing,
         next_ud: &mut u64,
         iommu_cap: CapId,
         iova: u64,
         len: u64,
-    ) {
-        let _ = sys.submit_sync(Sqe {
-            opcode: opcode::OP_IOMMU_UNMAP,
-            cap_or_grant: iommu_cap.raw(),
-            user_data: bump_ud(next_ud),
-            args: [iova, len, 0, 0],
-            ..Sqe::default()
-        });
+    ) -> Result<(), i64> {
+        let mut first_err = Ok(());
+        let mut off = 0u64;
+        while off < len {
+            let chunk = (len - off).min(IOMMU_MAP_CHUNK);
+            match sys.submit_sync(Sqe {
+                opcode: opcode::OP_IOMMU_UNMAP,
+                cap_or_grant: iommu_cap.raw(),
+                user_data: bump_ud(next_ud),
+                args: [iova + off, chunk, 0, 0],
+                ..Sqe::default()
+            }) {
+                Ok(cqe) if cqe.result >= 0 => {}
+                Ok(cqe) => {
+                    if first_err.is_ok() {
+                        first_err = Err(cqe.result);
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_ok() {
+                        first_err = Err(e);
+                    }
+                }
+            }
+            off += chunk;
+        }
+        first_err
+    }
+
+    /// Encodes `(PRP1, PRP2)` for a DMA data transfer of `byte_len` bytes starting at `buf_off`
+    /// inside the data bounce buffer, writing the dedicated PRP List page when `> 2` pages.
+    unsafe fn prepare_prp(&mut self, buf_off: usize, byte_len: usize) -> Result<(u64, u64), i64> {
+        let buf_iova = self.dma_iova + (DATA_BUF0_OFF + buf_off) as u64;
+        let prp_list_iova = self.dma_iova + PRP_LIST_OFF as u64;
+        let mut list_entries = [0u64; DATA_BUF_PAGES];
+        let (prp1, prp2, list_len) =
+            encode_prp_with_list(buf_iova, byte_len, prp_list_iova, &mut list_entries)
+                .ok_or(errno::ERR_INVAL)?;
+
+        if list_len > 0 {
+            let list_va = unsafe { self.dma_va.add(PRP_LIST_OFF) as *mut u64 };
+            for (i, &entry) in list_entries[..list_len].iter().enumerate() {
+                unsafe {
+                    ptr::write_volatile(list_va.add(i), entry.to_le());
+                }
+            }
+        }
+        Ok((prp1, prp2))
     }
 
     /// Reads `block_count` native logical blocks starting at `native_lba` into the DMA bounce
-    /// buffer at byte offset `buf_off` (relative to `DATA_BUF0_OFF`), using PRP1 + PRP2.
+    /// buffer at byte offset `buf_off` (relative to `DATA_BUF0_OFF`), using PRP1 + PRP2 or a
+    /// multi-page PRP list (up to 64 KiB / 16 pages in a single NVMe command).
     unsafe fn raw_read_blocks_to_dma(
         &mut self,
         native_lba: u64,
@@ -945,8 +1022,7 @@ impl NvmeDriver {
             return Err(errno::ERR_INVAL);
         }
 
-        let buf_iova = self.dma_iova + (DATA_BUF0_OFF + buf_off) as u64;
-        let (prp1, prp2) = encode_prp_pair(buf_iova, byte_len).ok_or(errno::ERR_INVAL)?;
+        let (prp1, prp2) = unsafe { self.prepare_prp(buf_off, byte_len)? };
         let sqe = nvm_read(0, self.nsid, native_lba, block_count, prp1, prp2);
         unsafe {
             self.io_q.submit_and_wait(sqe)?;
@@ -956,7 +1032,8 @@ impl NvmeDriver {
     }
 
     /// Writes `block_count` native logical blocks starting at `native_lba` from the DMA bounce
-    /// buffer at byte offset `buf_off` (relative to `DATA_BUF0_OFF`), using PRP1 + PRP2.
+    /// buffer at byte offset `buf_off` (relative to `DATA_BUF0_OFF`), using PRP1 + PRP2 or a
+    /// multi-page PRP list (up to 64 KiB / 16 pages in a single NVMe command).
     unsafe fn raw_write_blocks_from_dma(
         &mut self,
         native_lba: u64,
@@ -981,8 +1058,7 @@ impl NvmeDriver {
             return Err(errno::ERR_INVAL);
         }
 
-        let buf_iova = self.dma_iova + (DATA_BUF0_OFF + buf_off) as u64;
-        let (prp1, prp2) = encode_prp_pair(buf_iova, byte_len).ok_or(errno::ERR_INVAL)?;
+        let (prp1, prp2) = unsafe { self.prepare_prp(buf_off, byte_len)? };
         let sqe = nvm_write(0, self.nsid, native_lba, block_count, prp1, prp2);
         unsafe {
             self.io_q.submit_and_wait(sqe)?;
@@ -1142,6 +1218,32 @@ impl NvmeDriver {
         Ok(())
     }
 
+    /// Deallocates (`TRIM`) `count` native logical blocks starting at `lba` via NVM
+    /// `Dataset Management` (`0x09`, `AD = 1`).
+    pub fn trim(&mut self, lba: u64, count: u32) -> Result<(), i64> {
+        if count == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        let end_lba = lba.checked_add(count as u64).ok_or(errno::ERR_OVERFLOW)?;
+        if end_lba > self.namespace.nsze {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let range = NvmeDsmRange {
+            context_attrs: 0,
+            block_count: count,
+            slba: lba,
+        };
+        let range_iova = self.dma_iova + DATA_BUF0_OFF as u64;
+        unsafe {
+            let dst = self.dma_va.add(DATA_BUF0_OFF) as *mut NvmeDsmRange;
+            ptr::write_volatile(dst, range);
+            let sqe = nvm_dataset_management_dealloc(0, self.nsid, 1, range_iova);
+            self.io_q.submit_and_wait(sqe)?;
+        }
+        Ok(())
+    }
+
     /// Deletes I/O queues (SQ1 then CQ1), signals Normal Shutdown (`CC.SHN = 0b01`),
     /// and disables the NVMe controller (`CC.EN = 0`).
     pub fn shutdown_controller(&mut self) {
@@ -1180,13 +1282,13 @@ impl NvmeDriver {
         let _ = self.flush();
         self.shutdown_controller();
 
-        let unmap_cqe = sys.submit_sync(Sqe {
-            opcode: opcode::OP_IOMMU_UNMAP,
-            cap_or_grant: self.iommu_cap.raw(),
-            user_data: bump_ud(next_ud),
-            args: [self.dma_iova, self.dma_len, 0, 0],
-            ..Sqe::default()
-        })?;
+        let unmap_res = Self::unmap_iommu_best_effort(
+            sys,
+            next_ud,
+            self.iommu_cap,
+            self.dma_iova,
+            self.dma_len,
+        );
 
         if let Some(mem_cap) = self.mem_cap {
             Self::unmap_mem_best_effort(sys, next_ud, self.dma_va as u64, self.dma_len);
@@ -1194,11 +1296,7 @@ impl NvmeDriver {
         }
         Self::close_cap_best_effort(sys, next_ud, self.iommu_cap);
 
-        if unmap_cqe.result < 0 {
-            Err(unmap_cqe.result)
-        } else {
-            Ok(())
-        }
+        unmap_res
     }
 
     /// Returns the discovered PCIe device index.

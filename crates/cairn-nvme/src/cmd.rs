@@ -30,7 +30,34 @@ pub mod nvm_opcode {
     pub const WRITE: u8 = 0x01;
     /// Read logical blocks (`0x02`).
     pub const READ: u8 = 0x02;
+    /// Dataset Management (`0x09`, e.g., Deallocate / TRIM).
+    pub const DATASET_MANAGEMENT: u8 = 0x09;
 }
+
+/// Maximum number of 64-bit page pointers fitting in a single 4 KiB NVMe PRP List page.
+pub const PRP_LIST_MAX_ENTRIES: usize = PAGE_SIZE / core::mem::size_of::<u64>();
+
+/// Dataset Management `CDW11` Attribute – Deallocate (`AD`, bit 2 = TRIM, NVMe 1.4 §6.7).
+pub const DSM_ATTR_DEALLOCATE: u32 = 1 << 2;
+
+/// Single 16-byte Dataset Management Range Definition (NVMe 1.4 §6.7, Figure 211).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NvmeDsmRange {
+    /// Context Attributes (`cattr`).
+    pub context_attrs: u32,
+    /// Length in native logical blocks (`nlb`, 1-based).
+    pub block_count: u32,
+    /// Starting Logical Block Address (`slba`).
+    pub slba: u64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<NvmeDsmRange>() == 16);
+    assert!(core::mem::offset_of!(NvmeDsmRange, context_attrs) == 0);
+    assert!(core::mem::offset_of!(NvmeDsmRange, block_count) == 4);
+    assert!(core::mem::offset_of!(NvmeDsmRange, slba) == 8);
+};
 
 /// Identify Controller or Namespace Structure (`CNS`) selectors (NVMe 1.4 §5.15).
 pub mod identify_cns {
@@ -73,6 +100,53 @@ pub const fn encode_prp_pair(buf_iova: u64, byte_len: usize) -> Option<(u64, u64
     } else {
         None
     }
+}
+
+/// Encodes `(PRP1, PRP2, list_entries_written)` for a contiguous IOVA transfer of `byte_len`
+/// bytes starting at `buf_iova`, using a single 4 KiB PRP List page at `prp_list_iova`
+/// whenever the transfer spans more than 2 host pages (NVMe 1.4 §4.3).
+///
+/// - 1 page: returns `Some((buf_iova, 0, 0))`.
+/// - 2 pages: returns `Some((buf_iova, second_page_iova, 0))` (`prp_list_out` untouched).
+/// - `3..=(1 + prp_list_out.len().min(PRP_LIST_MAX_ENTRIES))` pages: populates
+///   `prp_list_out[0..n]` with the 4 KiB-aligned IOVAs of pages `2..=N` and returns
+///   `Some((buf_iova, prp_list_iova, n))`.
+/// - Returns `None` if `buf_iova == 0`, `buf_iova` is not DWORD-aligned, `byte_len == 0`,
+///   `prp_list_iova` is not 4 KiB-aligned (when needed), arithmetic overflows, or the transfer
+///   exceeds the capacity of `prp_list_out` / a single 4 KiB PRP List page.
+pub fn encode_prp_with_list(
+    buf_iova: u64,
+    byte_len: usize,
+    prp_list_iova: u64,
+    prp_list_out: &mut [u64],
+) -> Option<(u64, u64, usize)> {
+    if let Some((prp1, prp2)) = encode_prp_pair(buf_iova, byte_len) {
+        return Some((prp1, prp2, 0));
+    }
+    if buf_iova == 0 || (buf_iova & 0x3) != 0 || byte_len == 0 {
+        return None;
+    }
+    let page = PAGE_SIZE as u64;
+    let page_mask = page - 1;
+    if prp_list_iova == 0 || (prp_list_iova & page_mask) != 0 {
+        return None;
+    }
+
+    let page_off = buf_iova & page_mask;
+    let first_page_bytes = page - page_off;
+    let remaining = (byte_len as u64).checked_sub(first_page_bytes)?;
+    let extra_pages = remaining.div_ceil(page) as usize;
+    if extra_pages < 2 || extra_pages > prp_list_out.len() || extra_pages > PRP_LIST_MAX_ENTRIES {
+        return None;
+    }
+
+    let base_page = buf_iova & !page_mask;
+    for (idx, slot) in prp_list_out[..extra_pages].iter_mut().enumerate() {
+        let page_offset = ((idx as u64) + 1).checked_mul(page)?;
+        *slot = base_page.checked_add(page_offset)?;
+    }
+
+    Some((buf_iova, prp_list_iova, extra_pages))
 }
 
 /// Builds a generic Admin `Identify` (`0x06`) command.
@@ -171,6 +245,30 @@ pub const fn delete_io_cq(cid: u16, qid: u16) -> NvmeSqe {
 pub const fn nvm_flush(cid: u16, nsid: u32) -> NvmeSqe {
     let mut sqe = NvmeSqe::new(nvm_opcode::FLUSH, cid);
     sqe.nsid = nsid;
+    sqe
+}
+
+/// Builds an NVM `Dataset Management` (`0x09`) Deallocate (`TRIM`) command (NVMe 1.4 §6.7).
+///
+/// - `range_count`: 1-based number of 16-byte [`NvmeDsmRange`] entries at `prp1` (`1..=256`,
+///   encoded 0's-based into `CDW10[7:0]`).
+/// - `prp1`: DWORD-aligned IOVA pointing to the contiguous [`NvmeDsmRange`] list buffer
+///   (up to 256 ranges = 4 KiB, fitting within a single host page).
+#[inline]
+pub const fn nvm_dataset_management_dealloc(
+    cid: u16,
+    nsid: u32,
+    range_count: u16,
+    prp1: u64,
+) -> NvmeSqe {
+    let nr = range_count.saturating_sub(1);
+    let nr_clamped = if nr > 255 { 255 } else { nr } as u32;
+    let mut sqe = NvmeSqe::new(nvm_opcode::DATASET_MANAGEMENT, cid);
+    sqe.nsid = nsid;
+    sqe.prp1 = prp1;
+    sqe.prp2 = 0;
+    sqe.cdw10 = nr_clamped;
+    sqe.cdw11 = DSM_ATTR_DEALLOCATE;
     sqe
 }
 

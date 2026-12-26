@@ -14,7 +14,6 @@ use cairn_core::qsbr::RetiredItem;
 use cairn_core::quota::QuotaId;
 
 use crate::arch::MapFlags;
-use crate::arch::vspace::VSpace;
 use crate::hw;
 use crate::mm::frame::{self, PhysAddr};
 
@@ -73,6 +72,18 @@ impl KernelRuntime {
                     pages: 1,
                 });
             }
+        }
+        if self.revoked_iommu_domains.contains(&entry.iommu_domain_id)
+            && !self
+                .iommu_mappings
+                .iter()
+                .any(|m| m.iommu_dom_id == entry.iommu_domain_id)
+        {
+            hw::iommu::with_backend(|be| be.free_domain(entry.iommu_domain_id));
+            self.iommu_devices
+                .retain(|&(dom, _)| dom != entry.iommu_domain_id);
+            self.revoked_iommu_domains
+                .retain(|&dom| dom != entry.iommu_domain_id);
         }
         self.advance_qsbr_epoch();
         self.sync_remote_quiescent_states();
@@ -451,7 +462,8 @@ impl KernelRuntime {
         });
 
         if tidx != domain_idx {
-            crate::arch::tlb_shootdown_all();
+            let asid = self.domains[tidx].vspace.asid();
+            crate::arch::tlb_shootdown_asid(asid);
         }
         Cqe {
             user_data: sqe.user_data,
@@ -542,8 +554,7 @@ impl KernelRuntime {
                 .retain(|&(obs_id, obs_va)| !(obs_id == target_id && obs_va >= va && obs_va < unmap_end));
         }
 
-        VSpace::flush_asid(asid);
-        crate::arch::tlb_shootdown_all();
+        crate::arch::tlb_shootdown_asid(asid);
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 
@@ -857,7 +868,10 @@ impl KernelRuntime {
 
         let (iommu_dom, kind) = match hw::iommu::with_backend(|be| {
             let dom = be.create_domain()?;
-            be.attach_device(dom, req_id)?;
+            if let Err(e) = be.attach_device(dom, req_id) {
+                be.free_domain(dom);
+                return Err(e);
+            }
             Ok::<(u32, u32), i64>((dom, be.kind()))
         }) {
             Ok(v) => v,
@@ -896,7 +910,10 @@ impl KernelRuntime {
                     aux64: iommu_dom as u64,
                 }
             }
-            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+            Err(e) => {
+                hw::iommu::with_backend(|be| be.free_domain(iommu_dom));
+                Cqe::simple(sqe.user_data, e, 0)
+            }
         }
     }
 

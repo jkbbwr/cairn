@@ -7,8 +7,12 @@
 //! TTBR0 walk initialization.
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicU16, Ordering};
 use crate::arch::MapFlags;
 use crate::mm::frame::{self, PAGE_SIZE, PhysAddr};
+
+/// Cached hardware maximum ASID (`65535` for 16-bit ASIDs, `255` for 8-bit ASIDs).
+static MAX_HW_ASID: AtomicU16 = AtomicU16::new(0);
 
 /// Exclusive upper bound of valid 48-bit `TTBR0_EL1` user virtual addresses.
 pub const USER_VA_LIMIT: u64 = 1u64 << 48;
@@ -49,6 +53,41 @@ const TCR_TTBR0_VALUE: u64 =
 
 use cairn_abi::errno;
 
+/// Reads `ID_AA64MMFR0_EL1.ASIDBits` (`bits [7:4]`): `0b0010` => 16-bit (`65535`),
+/// otherwise 8-bit (`255`), and caches the result.
+#[inline]
+pub fn max_hw_asid() -> u16 {
+    let cached = MAX_HW_ASID.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    let mmfr0: u64;
+    unsafe {
+        asm!("mrs {0}, id_aa64mmfr0_el1", out(reg) mmfr0, options(nomem, nostack));
+    }
+    let max_asid = if ((mmfr0 >> 4) & 0xF) == 0b0010 {
+        u16::MAX
+    } else {
+        u8::MAX as u16
+    };
+    MAX_HW_ASID.store(max_asid, Ordering::Release);
+    max_asid
+}
+
+/// Allocates the next non-zero ASID within hardware `ID_AA64MMFR0_EL1.ASIDBits`.
+/// On generation rollover, broadcasts `tlbi vmalle1is` across all cores so 8-bit
+/// ASID hardware can never silently alias stale TLB entries.
+pub fn alloc_asid(next_asid: &mut u16) -> u16 {
+    let max_asid = max_hw_asid();
+    if *next_asid == 0 || *next_asid > max_asid {
+        super::smp::tlb_shootdown_all();
+        *next_asid = 1;
+    }
+    let asid = *next_asid;
+    *next_asid = if asid >= max_asid { 0 } else { asid + 1 };
+    asid
+}
+
 /// Ensures `TCR_EL1` is configured for 48-bit 4 KiB `TTBR0_EL1` translation walks
 /// with `EPD0 = 0`, `A1 = 0`, and 16-bit ASIDs when hardware supports them.
 ///
@@ -56,16 +95,16 @@ use cairn_abi::errno;
 /// once during boot (and idempotently in `VSpace::activate`) guarantees valid EL0 walks.
 pub fn init_user_tcr() {
     let cur_tcr: u64;
-    let mmfr0: u64;
     unsafe {
         asm!("mrs {0}, tcr_el1", out(reg) cur_tcr, options(nomem, nostack));
-        asm!("mrs {0}, id_aa64mmfr0_el1", out(reg) mmfr0, options(nomem, nostack));
     }
 
-    let supports_16bit_asid = ((mmfr0 >> 4) & 0xF) == 0b0010;
+    let supports_16bit_asid = max_hw_asid() == u16::MAX;
     let mut target = (cur_tcr & !TCR_TTBR0_MASK) | TCR_TTBR0_VALUE;
     if supports_16bit_asid {
         target |= TCR_AS_16BIT;
+    } else {
+        target &= !TCR_AS_16BIT;
     }
 
     if target != cur_tcr {
@@ -175,7 +214,18 @@ impl VSpace {
     /// Allocates a fresh zeroed 4 KiB L0 page table for a new user address space.
     pub fn new(asid: u16) -> Option<Self> {
         let root_phys = frame::alloc_frame()?;
-        Some(Self { root_phys, asid })
+        let max = max_hw_asid();
+        let hw_asid = if asid == 0 {
+            1
+        } else if asid > max {
+            ((asid - 1) % max) + 1
+        } else {
+            asid
+        };
+        Some(Self {
+            root_phys,
+            asid: hw_asid,
+        })
     }
 
     #[inline]

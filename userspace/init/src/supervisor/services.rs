@@ -35,7 +35,7 @@ use crate::{
 
 const VIRTIO_PCI_VENDOR: u16 = 0x1AF4;
 const VIRTIO_GPU_PCI_DEVICE: u16 = 0x1050;
-const FB_SVC_MIN_QUOTA_BYTES: u64 = 32 * 1024 * 1024;
+const FB_SVC_MIN_QUOTA_BYTES: u64 = 48 * 1024 * 1024;
 
 // Kernel-assigned child peer ring VAs and bootstrap CSpace slots for IPC-paired domains.
 const CHILD_PEER_PROD_VA: u64 = 0x0000_0000_0200_0000;
@@ -115,74 +115,92 @@ impl InitShellHost {
         if let Some((broker, _, _)) = self.broker.as_mut() {
             let init_dom_id = self.boot.domain_id;
             let records = [
-                BrokerRecord::new(
-                    "broker-svc",
-                    "cairn.broker.v1",
-                    BROKER_IPC_GROUP,
-                    broker_dom_id,
-                    TrustTier::System as u8,
-                    1,
+                (
+                    BrokerRecord::new(
+                        "broker-svc",
+                        "cairn.broker.v1",
+                        BROKER_IPC_GROUP,
+                        broker_dom_id,
+                        TrustTier::System as u8,
+                        1,
+                    ),
+                    TrustTier::User,
                 ),
-                BrokerRecord::new(
-                    "tty0",
-                    "cairn.tty.v1",
-                    TTY_SVC_IPC_GROUP,
-                    tty_dom_id,
-                    TrustTier::System as u8,
-                    if tty_dom_id != 0 { 1 } else { 0 },
+                (
+                    BrokerRecord::new(
+                        "tty0",
+                        "cairn.tty.v1",
+                        TTY_SVC_IPC_GROUP,
+                        tty_dom_id,
+                        TrustTier::System as u8,
+                        if tty_dom_id != 0 { 1 } else { 0 },
+                    ),
+                    TrustTier::User,
                 ),
-                BrokerRecord::new(
-                    "blk0",
-                    "cairn.blk.v1",
-                    BLK_SVC_IPC_GROUP,
-                    init_dom_id,
-                    TrustTier::System as u8,
-                    1,
+                (
+                    BrokerRecord::new(
+                        "blk0",
+                        "cairn.blk.v1",
+                        BLK_SVC_IPC_GROUP,
+                        init_dom_id,
+                        TrustTier::System as u8,
+                        1,
+                    ),
+                    TrustTier::System,
                 ),
-                BrokerRecord::new(
-                    "ext4",
-                    "cairn.fs.ext4.v1",
-                    0,
-                    init_dom_id,
-                    TrustTier::System as u8,
-                    1,
+                (
+                    BrokerRecord::new(
+                        "ext4",
+                        "cairn.fs.ext4.v1",
+                        0,
+                        init_dom_id,
+                        TrustTier::System as u8,
+                        1,
+                    ),
+                    TrustTier::System,
                 ),
-                BrokerRecord::new(
-                    "store0",
-                    "cairn.store.v1",
-                    if store_dom_id != 0 {
-                        STORE_SVC_IPC_GROUP
-                    } else {
-                        0
-                    },
-                    if store_dom_id != 0 {
-                        store_dom_id
-                    } else {
-                        init_dom_id
-                    },
-                    TrustTier::System as u8,
-                    1,
+                (
+                    BrokerRecord::new(
+                        "store0",
+                        "cairn.store.v1",
+                        if store_dom_id != 0 {
+                            STORE_SVC_IPC_GROUP
+                        } else {
+                            0
+                        },
+                        if store_dom_id != 0 {
+                            store_dom_id
+                        } else {
+                            init_dom_id
+                        },
+                        TrustTier::System as u8,
+                        1,
+                    ),
+                    TrustTier::User,
                 ),
-                BrokerRecord::new(
-                    "net0",
-                    "cairn.net.v1",
-                    if net_dom_id != 0 {
-                        NET_SVC_IPC_GROUP
-                    } else {
-                        0
-                    },
-                    if net_dom_id != 0 {
-                        net_dom_id
-                    } else {
-                        init_dom_id
-                    },
-                    TrustTier::System as u8,
-                    1,
+                (
+                    BrokerRecord::new(
+                        "net0",
+                        "cairn.net.v1",
+                        if net_dom_id != 0 {
+                            NET_SVC_IPC_GROUP
+                        } else {
+                            0
+                        },
+                        if net_dom_id != 0 {
+                            net_dom_id
+                        } else {
+                            init_dom_id
+                        },
+                        TrustTier::System as u8,
+                        1,
+                    ),
+                    TrustTier::User,
                 ),
             ];
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            for rec in &records {
-                let _ = broker.register(sys, rec);
+            for (rec, max_client_tier) in &records {
+                let _ = broker.register_with_acl(sys, rec, init_dom_id, *max_client_tier);
             }
         }
     }
@@ -593,6 +611,7 @@ impl InitShellHost {
                 max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
             });
             if let Some((broker, _, _)) = self.broker.as_mut() {
+                let init_dom_id = self.boot.domain_id;
                 let rec = BrokerRecord::new(
                     "fb0",
                     FB_SVC_PROTOCOL,
@@ -602,7 +621,7 @@ impl InitShellHost {
                     1,
                 );
                 let sys = self.sys.as_mut().expect("SystemRing missing");
-                let _ = broker.register(sys, &rec);
+                let _ = broker.register_with_acl(sys, &rec, init_dom_id, TrustTier::User);
             }
             return true;
         }

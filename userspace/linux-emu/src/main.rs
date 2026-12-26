@@ -180,7 +180,8 @@ fn run_guest(
 
     // 5. Initialize emulator state BEFORE starting the child VCore so its `now_ns()`
     //    seed query (`submit_sync`) can never race with and discard an early `SYSCALL_TRAP` CQE.
-    let mut emu = LinuxEmuState::new(child_dom_id.max(2));
+    let exe_path = guest_argv.first().copied().unwrap_or("/guest");
+    let mut emu = LinuxEmuState::new(child_dom_id.max(2), exe_path);
 
     // 6. Launch child primary VCore at ELF `e_entry` with Linux `initial_sp`.
     let start_cqe = submit_sys_sqe(

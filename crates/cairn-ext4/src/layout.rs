@@ -44,9 +44,37 @@ pub const EXT4_ERRORS_CONTINUE: u16 = 0x0001;
 pub const EXT4_DYNAMIC_REV: u32 = 1;
 
 // Incompatible feature flags (`s_feature_incompat`).
+pub const EXT4_FEATURE_INCOMPAT_COMPRESSION: u32 = 0x0001;
 pub const EXT4_FEATURE_INCOMPAT_FILETYPE: u32 = 0x0002;
+pub const EXT4_FEATURE_INCOMPAT_RECOVER: u32 = 0x0004;
+pub const EXT4_FEATURE_INCOMPAT_JOURNAL_DEV: u32 = 0x0008;
+pub const EXT4_FEATURE_INCOMPAT_META_BG: u32 = 0x0010;
 pub const EXT4_FEATURE_INCOMPAT_EXTENTS: u32 = 0x0040;
 pub const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
+pub const EXT4_FEATURE_INCOMPAT_MMP: u32 = 0x0100;
+pub const EXT4_FEATURE_INCOMPAT_FLEX_BG: u32 = 0x0200;
+pub const EXT4_FEATURE_INCOMPAT_EA_INODE: u32 = 0x0400;
+pub const EXT4_FEATURE_INCOMPAT_DIRDATA: u32 = 0x1000;
+pub const EXT4_FEATURE_INCOMPAT_CSUM_SEED: u32 = 0x2000;
+pub const EXT4_FEATURE_INCOMPAT_LARGEDIR: u32 = 0x4000;
+pub const EXT4_FEATURE_INCOMPAT_INLINE_DATA: u32 = 0x8000;
+pub const EXT4_FEATURE_INCOMPAT_ENCRYPT: u32 = 0x0001_0000;
+pub const EXT4_FEATURE_INCOMPAT_CASEFOLD: u32 = 0x0002_0000;
+
+/// Bitmask of `s_feature_incompat` flags supported by Cairn's ext4 driver.
+pub const EXT4_FEATURE_INCOMPAT_SUPPORTED: u32 = EXT4_FEATURE_INCOMPAT_FILETYPE
+    | EXT4_FEATURE_INCOMPAT_EXTENTS
+    | EXT4_FEATURE_INCOMPAT_64BIT
+    | EXT4_FEATURE_INCOMPAT_FLEX_BG;
+
+/// Bitmask of explicitly unsupported incompatible feature flags that would corrupt
+/// or misinterpret foreign Linux volumes if mounted.
+pub const EXT4_FEATURE_INCOMPAT_UNSUPPORTED: u32 = EXT4_FEATURE_INCOMPAT_COMPRESSION
+    | EXT4_FEATURE_INCOMPAT_JOURNAL_DEV
+    | EXT4_FEATURE_INCOMPAT_META_BG
+    | EXT4_FEATURE_INCOMPAT_INLINE_DATA
+    | EXT4_FEATURE_INCOMPAT_ENCRYPT
+    | EXT4_FEATURE_INCOMPAT_CASEFOLD;
 
 // Read-only compatible feature flags (`s_feature_ro_compat`).
 pub const EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER: u32 = 0x0001;
@@ -315,6 +343,17 @@ impl Superblock {
             + (group as u64) * (self.blocks_per_group as u64);
         let rem = self.blocks_count.saturating_sub(start);
         rem.min(self.blocks_per_group as u64) as u32
+    }
+
+    /// Validates that `s_feature_incompat` contains no unsupported incompatible features.
+    ///
+    /// Rejects `COMPRESSION`, `JOURNAL_DEV`, `META_BG`, `INLINE_DATA`, `ENCRYPT`, `CASEFOLD`,
+    /// and any other unrecognized incompatible feature flag with `errno::ERR_NOSYS`.
+    pub fn validate_supported_features(&self) -> Result<(), i64> {
+        if (self.feature_incompat & !EXT4_FEATURE_INCOMPAT_SUPPORTED) != 0 {
+            return Err(errno::ERR_NOSYS);
+        }
+        Ok(())
     }
 
     /// Decodes the NUL-terminated volume label.

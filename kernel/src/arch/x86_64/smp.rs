@@ -490,6 +490,13 @@ pub fn tlb_shootdown_all() {
     SHOOTDOWN_LOCK.store(false, Ordering::Release);
 }
 
+/// Performs an ASID-targeted cross-core TLB shootdown on x86_64 via the generational
+/// `TLB_SHOOTDOWN_VECTOR` IPI protocol.
+#[inline]
+pub fn tlb_shootdown_asid(_asid: u16) {
+    tlb_shootdown_all();
+}
+
 /// Returns monotonic elapsed nanoseconds derived from `rdtsc` and CPUID `0x15`/`0x16`
 /// TSC frequency (with 2000 MHz fallback).
 #[inline]

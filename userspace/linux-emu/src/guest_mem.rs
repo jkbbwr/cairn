@@ -42,6 +42,11 @@ pub const PROT_READ: u64 = 0x1;
 pub const PROT_WRITE: u64 = 0x2;
 pub const PROT_EXEC: u64 = 0x4;
 
+/// Linux `mremap` flags.
+pub const MREMAP_MAYMOVE: u64 = 1;
+pub const MREMAP_FIXED: u64 = 2;
+pub const MREMAP_DONTUNMAP: u64 = 4;
+
 #[inline]
 pub const fn align_down(addr: u64, align: u64) -> u64 {
     addr & !(align - 1)
@@ -494,6 +499,18 @@ impl GuestMem {
     }
 
     #[inline]
+    pub fn read_guest_u32(&self, guest_va: u64) -> Result<u32, i64> {
+        let mut buf = [0u8; 4];
+        self.read_guest(guest_va, &mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    #[inline]
+    pub fn write_guest_u32(&self, guest_va: u64, val: u32) -> Result<(), i64> {
+        self.write_guest(guest_va, &val.to_le_bytes())
+    }
+
+    #[inline]
     pub fn read_guest_u64(&self, guest_va: u64) -> Result<u64, i64> {
         let mut buf = [0u8; 8];
         self.read_guest(guest_va, &mut buf)?;
@@ -544,6 +561,52 @@ impl GuestMem {
         self.brk_cur
     }
 
+    /// Pick a free page-aligned guest VA range of `aligned_len` bytes inside
+    /// `[GUEST_MMAP_BASE, GUEST_MMAP_LIMIT)`.
+    fn choose_mmap_va(
+        &mut self,
+        addr_hint: u64,
+        aligned_len: u64,
+        fixed: bool,
+        pending: &mut alloc::collections::VecDeque<Cqe>,
+    ) -> Result<u64, i64> {
+        if fixed {
+            if addr_hint == 0 || (addr_hint & 0xFFF) != 0 {
+                return Err(EINVAL);
+            }
+            // MAP_FIXED may overwrite existing mappings in `[addr_hint, addr_hint + aligned_len)`.
+            let _ = self.munmap(addr_hint, aligned_len, pending);
+            return Ok(addr_hint);
+        }
+        if addr_hint != 0
+            && (addr_hint & 0xFFF) == 0
+            && addr_hint >= GUEST_MMAP_BASE
+            && addr_hint.saturating_add(aligned_len) <= GUEST_MMAP_LIMIT
+            && !self.overlaps(addr_hint, aligned_len)
+        {
+            return Ok(addr_hint);
+        }
+
+        // First scan from `mmap_cursor` upwards, then wrap around from `GUEST_MMAP_BASE`.
+        let mut cand = self.mmap_cursor;
+        while cand.saturating_add(aligned_len) <= GUEST_MMAP_LIMIT {
+            if !self.overlaps(cand, aligned_len) {
+                self.mmap_cursor = cand.saturating_add(aligned_len);
+                return Ok(cand);
+            }
+            cand = cand.saturating_add(PAGE_SIZE as u64);
+        }
+        cand = GUEST_MMAP_BASE;
+        while cand < self.mmap_cursor && cand.saturating_add(aligned_len) <= GUEST_MMAP_LIMIT {
+            if !self.overlaps(cand, aligned_len) {
+                self.mmap_cursor = cand.saturating_add(aligned_len);
+                return Ok(cand);
+            }
+            cand = cand.saturating_add(PAGE_SIZE as u64);
+        }
+        Err(ENOMEM)
+    }
+
     /// Emulate anonymous `mmap(addr, len, prot, flags)`.
     pub fn mmap_anon(
         &mut self,
@@ -558,35 +621,7 @@ impl GuestMem {
         }
         let aligned_len = align_up(len, PAGE_SIZE as u64).ok_or(ENOMEM)?;
         let maybe_rights = prot_to_cairn_rights(prot)?;
-
-        let guest_va = if fixed {
-            if addr_hint == 0 || (addr_hint & 0xFFF) != 0 {
-                return Err(EINVAL);
-            }
-            // MAP_FIXED may overwrite existing mappings in `[addr_hint, addr_hint + aligned_len)`.
-            let _ = self.munmap(addr_hint, aligned_len, pending);
-            addr_hint
-        } else if addr_hint != 0
-            && (addr_hint & 0xFFF) == 0
-            && addr_hint >= GUEST_MMAP_BASE
-            && addr_hint.saturating_add(aligned_len) <= GUEST_MMAP_LIMIT
-            && !self.overlaps(addr_hint, aligned_len)
-        {
-            addr_hint
-        } else {
-            let mut cand = self.mmap_cursor;
-            while cand.saturating_add(aligned_len) <= GUEST_MMAP_LIMIT {
-                if !self.overlaps(cand, aligned_len) {
-                    break;
-                }
-                cand = cand.saturating_add(PAGE_SIZE as u64);
-            }
-            if cand.saturating_add(aligned_len) > GUEST_MMAP_LIMIT {
-                return Err(ENOMEM);
-            }
-            self.mmap_cursor = cand.saturating_add(aligned_len);
-            cand
-        };
+        let guest_va = self.choose_mmap_va(addr_hint, aligned_len, fixed, pending)?;
 
         if let Some(rights) = maybe_rights {
             self.alloc_and_map(guest_va, aligned_len, rights, pending)?;
@@ -598,6 +633,201 @@ impl GuestMem {
             });
         }
         Ok(guest_va)
+    }
+
+    /// Emulate file-backed `mmap(addr, len, prot, MAP_PRIVATE, fd, offset)` by populating
+    /// dual-mapped `MemoryObject` page(s) with `data` (zero-padded past `data.len()`).
+    pub fn mmap_with_data(
+        &mut self,
+        addr_hint: u64,
+        len: u64,
+        prot: u64,
+        fixed: bool,
+        data: &[u8],
+        pending: &mut alloc::collections::VecDeque<Cqe>,
+    ) -> Result<u64, i64> {
+        if len == 0 {
+            return Err(EINVAL);
+        }
+        let aligned_len = align_up(len, PAGE_SIZE as u64).ok_or(ENOMEM)?;
+        let maybe_rights = prot_to_cairn_rights(prot)?;
+        let guest_va = self.choose_mmap_va(addr_hint, aligned_len, fixed, pending)?;
+
+        if let Some(rights) = maybe_rights {
+            let copy_limit = data.len().min(len as usize);
+            self.alloc_and_map_with_init(
+                guest_va,
+                aligned_len,
+                rights,
+                pending,
+                |chunk_off, host_buf| {
+                    if chunk_off < copy_limit {
+                        let take = (copy_limit - chunk_off).min(host_buf.len());
+                        host_buf[..take].copy_from_slice(&data[chunk_off..chunk_off + take]);
+                    }
+                },
+            )?;
+        } else {
+            self.reserved.push(ReservedRange {
+                start: guest_va,
+                len: aligned_len,
+            });
+        }
+        Ok(guest_va)
+    }
+
+    /// Emulate Linux `mremap(old_address, old_size, new_size, flags, new_address)`:
+    /// cleanly supports shrinking, in-place growth, relocating growth (`MREMAP_MAYMOVE`),
+    /// and explicit destination remapping (`MREMAP_FIXED`).
+    pub fn mremap(
+        &mut self,
+        old_addr: u64,
+        old_size: u64,
+        new_size: u64,
+        flags: u64,
+        new_addr: u64,
+        pending: &mut alloc::collections::VecDeque<Cqe>,
+    ) -> Result<u64, i64> {
+        let valid_flags = MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP;
+        if (flags & !valid_flags) != 0 {
+            return Err(EINVAL);
+        }
+        if (old_addr & 0xFFF) != 0 || new_size == 0 {
+            return Err(EINVAL);
+        }
+        let may_move = (flags & MREMAP_MAYMOVE) != 0;
+        let is_fixed = (flags & MREMAP_FIXED) != 0;
+        let dont_unmap = (flags & MREMAP_DONTUNMAP) != 0;
+        if (is_fixed || dont_unmap) && !may_move {
+            return Err(EINVAL);
+        }
+
+        let old_len = if old_size == 0 {
+            0
+        } else {
+            align_up(old_size, PAGE_SIZE as u64).ok_or(ENOMEM)?
+        };
+        let new_len = align_up(new_size, PAGE_SIZE as u64).ok_or(ENOMEM)?;
+
+        // Determine rights of the existing mapping at `old_addr`.
+        let existing_rights = self
+            .regions
+            .iter()
+            .find(|r| old_addr >= r.guest_va && old_addr < r.guest_end())
+            .map(|r| r.child_rights);
+        let is_reserved = existing_rights.is_none()
+            && self
+                .reserved
+                .iter()
+                .any(|r| old_addr >= r.start && old_addr < r.start.saturating_add(r.len));
+        if old_len > 0 && existing_rights.is_none() && !is_reserved {
+            return Err(EFAULT);
+        }
+        let rights = existing_rights.unwrap_or(cap_rights::READ | cap_rights::WRITE);
+
+        // Explicit destination move (`MREMAP_FIXED`).
+        if is_fixed {
+            if new_addr == 0 || (new_addr & 0xFFF) != 0 {
+                return Err(EINVAL);
+            }
+            let old_end = old_addr.saturating_add(old_len);
+            let new_end = new_addr.saturating_add(new_len);
+            if old_addr < new_end && new_addr < old_end {
+                return Err(EINVAL);
+            }
+            let copy_len = old_len.min(new_len) as usize;
+            let mut saved = alloc::vec![0u8; copy_len];
+            if copy_len > 0 && existing_rights.is_some() {
+                let _ = self.read_guest(old_addr, &mut saved);
+            }
+            let _ = self.munmap(new_addr, new_len, pending);
+            if existing_rights.is_some() {
+                self.alloc_and_map_with_init(
+                    new_addr,
+                    new_len,
+                    rights,
+                    pending,
+                    |chunk_off, host_buf| {
+                        if chunk_off < saved.len() {
+                            let take = (saved.len() - chunk_off).min(host_buf.len());
+                            host_buf[..take].copy_from_slice(&saved[chunk_off..chunk_off + take]);
+                        }
+                    },
+                )?;
+            } else {
+                self.reserved.push(ReservedRange {
+                    start: new_addr,
+                    len: new_len,
+                });
+            }
+            if !dont_unmap && old_len > 0 {
+                let _ = self.munmap(old_addr, old_len, pending);
+            }
+            return Ok(new_addr);
+        }
+
+        // Same page-aligned size: no-op.
+        if new_len == old_len {
+            return Ok(old_addr);
+        }
+
+        // Shrinking in place: unmap tail pages cleanly.
+        if new_len < old_len {
+            let tail_addr = old_addr.saturating_add(new_len);
+            let tail_len = old_len - new_len;
+            let _ = self.munmap(tail_addr, tail_len, pending);
+            return Ok(old_addr);
+        }
+
+        // Growing (`new_len > old_len`): try in-place extension first.
+        let old_end = old_addr.checked_add(old_len).ok_or(ENOMEM)?;
+        let extra = new_len - old_len;
+        if old_end.saturating_add(extra) <= GUEST_MMAP_LIMIT && !self.overlaps(old_end, extra) {
+            if existing_rights.is_some() {
+                self.alloc_and_map(old_end, extra, rights, pending)?;
+            } else {
+                self.reserved.push(ReservedRange {
+                    start: old_end,
+                    len: extra,
+                });
+            }
+            return Ok(old_addr);
+        }
+
+        if !may_move {
+            return Err(ENOMEM);
+        }
+
+        // Relocate to a new contiguous range and copy existing bytes.
+        let copy_len = old_len as usize;
+        let mut saved = alloc::vec![0u8; copy_len];
+        if copy_len > 0 && existing_rights.is_some() {
+            self.read_guest(old_addr, &mut saved)?;
+        }
+        let dst_va = self.choose_mmap_va(0, new_len, false, pending)?;
+        if existing_rights.is_some() {
+            self.alloc_and_map_with_init(
+                dst_va,
+                new_len,
+                rights,
+                pending,
+                |chunk_off, host_buf| {
+                    if chunk_off < saved.len() {
+                        let take = (saved.len() - chunk_off).min(host_buf.len());
+                        host_buf[..take].copy_from_slice(&saved[chunk_off..chunk_off + take]);
+                    }
+                },
+            )?;
+        } else {
+            self.reserved.push(ReservedRange {
+                start: dst_va,
+                len: new_len,
+            });
+        }
+        if !dont_unmap && old_len > 0 {
+            let _ = self.munmap(old_addr, old_len, pending);
+        }
+        Ok(dst_va)
     }
 
     /// Emulate Linux `munmap(addr, len)`.

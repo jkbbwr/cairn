@@ -396,3 +396,500 @@ fn arp_table_bounded_eviction_and_unsolicited_reply_rejection() {
         Some([0x02, 0x00, 0x00, 0x00, 0x01, 80])
     );
 }
+
+#[test]
+fn dhcp_four_way_handshake_and_config_application() {
+    use crate::dhcp::{
+        DHCP_ACK, DHCP_CLIENT_PORT, DHCP_DISCOVER, DHCP_OFFER, DHCP_REQUEST, DHCP_SERVER_PORT,
+        DhcpLease, encode_dhcp_reply, parse_dhcp_message,
+    };
+    use crate::proto::{
+        ETH_IPV4, EthHeader, IP_PROTO_UDP, MAC_BROADCAST, encode_eth, encode_ipv4, encode_udp,
+        parse_ipv4, parse_udp,
+    };
+
+    let client_mac = [0x52, 0x54, 0x00, 0xDE, 0xAD, 0x01];
+    let server_mac = [0x52, 0x54, 0x00, 0xDE, 0xAD, 0x02];
+    let (dev_client, _dev_srv, c_to_s, s_to_c) =
+        FaultyLoopbackDevice::pair(client_mac, server_mac);
+
+    // Client starts completely unconfigured (`0.0.0.0`).
+    let unconfigured = NetConfig {
+        ip: Ipv4Addr::UNSPECIFIED,
+        mask: Ipv4Addr::UNSPECIFIED,
+        gateway: Ipv4Addr::UNSPECIFIED,
+    };
+    let mut client = NetStack::new(dev_client, unconfigured);
+
+    let offered_lease = DhcpLease {
+        ip: Ipv4Addr::new(10, 42, 0, 50),
+        netmask: Ipv4Addr::new(255, 255, 255, 0),
+        gateway: Ipv4Addr::new(10, 42, 0, 1),
+        dns: Some(Ipv4Addr::new(10, 42, 0, 53)),
+        server_ip: Ipv4Addr::new(10, 42, 0, 1),
+        lease_secs: 7_200,
+    };
+
+    let mut saw_discover = false;
+    let mut saw_request = false;
+
+    let lease = client
+        .dhcp_acquire(64, || {
+            while let Some(frame) = c_to_s.borrow_mut().pop_front() {
+                let (eth, eth_pl) = EthHeader::parse(&frame).expect("eth");
+                assert_eq!(eth.dst, MAC_BROADCAST);
+                assert_eq!(eth.src, client_mac);
+                assert_eq!(eth.ethertype, ETH_IPV4);
+
+                let (ip, ip_pl) = parse_ipv4(eth_pl).expect("ipv4");
+                assert_eq!(ip.src, Ipv4Addr::UNSPECIFIED);
+                assert_eq!(ip.dst, Ipv4Addr::BROADCAST);
+                assert_eq!(ip.protocol, IP_PROTO_UDP);
+
+                let (udp, udp_pl) = parse_udp(ip.src, ip.dst, ip_pl).expect("udp");
+                assert_eq!(udp.src_port, DHCP_CLIENT_PORT);
+                assert_eq!(udp.dst_port, DHCP_SERVER_PORT);
+
+                let msg = parse_dhcp_message(udp_pl).expect("dhcp msg");
+                assert_eq!(msg.chaddr, client_mac);
+
+                let reply_type = match msg.msg_type {
+                    DHCP_DISCOVER => {
+                        saw_discover = true;
+                        DHCP_OFFER
+                    }
+                    DHCP_REQUEST => {
+                        saw_request = true;
+                        assert_eq!(msg.requested_ip, Some(offered_lease.ip));
+                        assert_eq!(msg.server_id, Some(offered_lease.server_ip));
+                        DHCP_ACK
+                    }
+                    other => panic!("unexpected dhcp msg_type {other}"),
+                };
+
+                let reply_dhcp =
+                    encode_dhcp_reply(msg.xid, client_mac, reply_type, &offered_lease);
+                let reply_udp = encode_udp(
+                    offered_lease.server_ip,
+                    Ipv4Addr::BROADCAST,
+                    DHCP_SERVER_PORT,
+                    DHCP_CLIENT_PORT,
+                    &reply_dhcp,
+                );
+                let reply_ip = encode_ipv4(
+                    offered_lease.server_ip,
+                    Ipv4Addr::BROADCAST,
+                    IP_PROTO_UDP,
+                    10,
+                    &reply_udp,
+                );
+                let reply_frame = encode_eth(MAC_BROADCAST, server_mac, ETH_IPV4, &reply_ip);
+                s_to_c.borrow_mut().push_back(reply_frame);
+            }
+        })
+        .expect("dhcp_acquire succeeds");
+
+    assert!(saw_discover);
+    assert!(saw_request);
+    assert_eq!(lease, offered_lease);
+    assert_eq!(
+        client.config(),
+        NetConfig {
+            ip: Ipv4Addr::new(10, 42, 0, 50),
+            mask: Ipv4Addr::new(255, 255, 255, 0),
+            gateway: Ipv4Addr::new(10, 42, 0, 1),
+        }
+    );
+}
+
+#[test]
+fn tcp_receive_window_advertisement_and_rx_bound() {
+    use crate::proto::{
+        ETH_IPV4, EthHeader, IP_PROTO_TCP, TCP_ACK, TCP_PSH, encode_eth, encode_ipv4, encode_tcp,
+        parse_ipv4, parse_tcp,
+    };
+    use super::TCP_MAX_RX_WINDOW;
+
+    let (mut client, mut server, cli_conn, srv_conn, c_to_s, s_to_c) = setup_connected_pair();
+
+    // Initially empty rx_buf advertises max 16-bit window (65535).
+    assert_eq!(server.tcp_rcv_window(srv_conn), Some(u16::MAX));
+
+    // Send 1000 bytes without server draining rx_buf -> server ACK must advertise 65536 - 1000 = 64536.
+    assert_eq!(client.tcp_send(cli_conn, &[0x5Au8; 1000]), Ok(1000));
+    assert_eq!(server.poll_once(), Ok(true));
+    assert_eq!(server.tcp_rcv_window(srv_conn), Some((TCP_MAX_RX_WINDOW - 1000) as u16));
+
+    let ack_frame = s_to_c.borrow_mut().pop_front().expect("server ACK");
+    let (_, eth_pl) = EthHeader::parse(&ack_frame).expect("eth");
+    let (ip, ip_pl) = parse_ipv4(eth_pl).expect("ip");
+    let (tcp, _) = parse_tcp(ip.src, ip.dst, ip_pl).expect("tcp");
+    assert_eq!(tcp.flags, TCP_ACK);
+    assert_eq!(tcp.window, (TCP_MAX_RX_WINDOW - 1000) as u16);
+
+    // Deliver the ACK to client and confirm client tracks peer_window accurately.
+    s_to_c.borrow_mut().push_back(ack_frame);
+    assert_eq!(client.poll_once(), Ok(true));
+    assert_eq!(
+        client.tcp_peer_window(cli_conn),
+        Some((TCP_MAX_RX_WINDOW - 1000) as u16)
+    );
+
+    // Fill server rx_buf to exact TCP_MAX_RX_WINDOW ceiling using raw in-order segments.
+    let (cli_port, srv_port, cli_mac) = {
+        let conn = server.tcp_conns[srv_conn].as_ref().unwrap();
+        (conn.remote_port, conn.local_port, conn.remote_mac)
+    };
+    let mut next_seq = server.tcp_conns[srv_conn].as_ref().unwrap().rcv_nxt;
+    let remaining = TCP_MAX_RX_WINDOW - 1000;
+    let mut pushed = 0usize;
+    let mut ip_id = 100u16;
+    while pushed < remaining {
+        let chunk_len = (remaining - pushed).min(1460);
+        let payload = alloc::vec![0x77u8; chunk_len];
+        let seg = encode_tcp(
+            Ipv4Addr::QEMU_GUEST,
+            Ipv4Addr::QEMU_GATEWAY,
+            cli_port,
+            srv_port,
+            next_seq,
+            server.tcp_conns[srv_conn].as_ref().unwrap().rcv_nxt,
+            TCP_PSH | TCP_ACK,
+            u16::MAX,
+            &payload,
+        );
+        let ip_pkt = encode_ipv4(
+            Ipv4Addr::QEMU_GUEST,
+            Ipv4Addr::QEMU_GATEWAY,
+            IP_PROTO_TCP,
+            ip_id,
+            &seg,
+        );
+        ip_id = ip_id.wrapping_add(1);
+        c_to_s
+            .borrow_mut()
+            .push_back(encode_eth(server.mac(), cli_mac, ETH_IPV4, &ip_pkt));
+        assert_eq!(server.poll_once(), Ok(true));
+        next_seq = next_seq.wrapping_add(chunk_len as u32);
+        pushed += chunk_len;
+    }
+
+    // rx_buf is now completely full (65_536 bytes) and advertises zero window!
+    assert_eq!(
+        server.tcp_conns[srv_conn].as_ref().unwrap().rx_buf.len(),
+        TCP_MAX_RX_WINDOW
+    );
+    assert_eq!(server.tcp_rcv_window(srv_conn), Some(0));
+
+    // Check last ACK on wire advertised window == 0.
+    let last_ack = s_to_c.borrow_mut().pop_back().expect("zero-window ACK");
+    s_to_c.borrow_mut().clear();
+    let (_, eth_pl) = EthHeader::parse(&last_ack).expect("eth");
+    let (ip, ip_pl) = parse_ipv4(eth_pl).expect("ip");
+    let (tcp, _) = parse_tcp(ip.src, ip.dst, ip_pl).expect("tcp");
+    assert_eq!(tcp.window, 0);
+
+    // Extra bytes arriving when rx_buf is full MUST NOT exceed TCP_MAX_RX_WINDOW or advance rcv_nxt.
+    let seg_over = encode_tcp(
+        Ipv4Addr::QEMU_GUEST,
+        Ipv4Addr::QEMU_GATEWAY,
+        cli_port,
+        srv_port,
+        next_seq,
+        0,
+        TCP_PSH | TCP_ACK,
+        u16::MAX,
+        b"overflow-dropped",
+    );
+    let ip_over = encode_ipv4(
+        Ipv4Addr::QEMU_GUEST,
+        Ipv4Addr::QEMU_GATEWAY,
+        IP_PROTO_TCP,
+        999,
+        &seg_over,
+    );
+    c_to_s
+        .borrow_mut()
+        .push_back(encode_eth(server.mac(), cli_mac, ETH_IPV4, &ip_over));
+    assert_eq!(server.poll_once(), Ok(true));
+    assert_eq!(
+        server.tcp_conns[srv_conn].as_ref().unwrap().rx_buf.len(),
+        TCP_MAX_RX_WINDOW
+    );
+    assert_eq!(server.tcp_conns[srv_conn].as_ref().unwrap().rcv_nxt, next_seq);
+
+    // Draining rx_buf restores full window and emits a window-update ACK.
+    s_to_c.borrow_mut().clear();
+    let drained = server.tcp_recv(srv_conn, 0, || {}).expect("drain full rx_buf");
+    assert_eq!(drained.len(), TCP_MAX_RX_WINDOW);
+    assert_eq!(server.tcp_rcv_window(srv_conn), Some(u16::MAX));
+    let wnd_update = s_to_c.borrow_mut().pop_front().expect("window update ACK");
+    let (_, eth_pl) = EthHeader::parse(&wnd_update).expect("eth");
+    let (ip, ip_pl) = parse_ipv4(eth_pl).expect("ip");
+    let (tcp, _) = parse_tcp(ip.src, ip.dst, ip_pl).expect("tcp");
+    assert_eq!(tcp.flags, TCP_ACK);
+    assert_eq!(tcp.window, u16::MAX);
+}
+
+#[test]
+fn tcp_peer_window_throttles_inflight_and_allows_zero_window_probe() {
+    use crate::proto::{
+        ETH_IPV4, IP_PROTO_TCP, TCP_ACK, encode_eth, encode_ipv4, encode_tcp,
+    };
+
+    let (mut client, server, cli_conn, srv_conn, c_to_s, s_to_c) = setup_connected_pair();
+
+    let client_mac = client.mac();
+    let (cli_port, srv_port, srv_mac) = {
+        let c = client.tcp_conns[cli_conn].as_ref().unwrap();
+        (c.local_port, c.remote_port, c.remote_mac)
+    };
+    let inject_peer_ack = |ack_num: u32, window: u16, id: u16| {
+        let srv_seq = server.tcp_conns[srv_conn].as_ref().unwrap().rcv_nxt;
+        let seg = encode_tcp(
+            Ipv4Addr::QEMU_GATEWAY,
+            Ipv4Addr::QEMU_GUEST,
+            srv_port,
+            cli_port,
+            srv_seq,
+            ack_num,
+            TCP_ACK,
+            window,
+            &[],
+        );
+        let ip_pkt = encode_ipv4(
+            Ipv4Addr::QEMU_GATEWAY,
+            Ipv4Addr::QEMU_GUEST,
+            IP_PROTO_TCP,
+            id,
+            &seg,
+        );
+        s_to_c
+            .borrow_mut()
+            .push_back(encode_eth(client_mac, srv_mac, ETH_IPV4, &ip_pkt));
+    };
+
+    // 1. Peer advertises a tight 1000-byte window.
+    assert_eq!(client.tcp_conns[cli_conn].as_ref().unwrap().tx_unacked.len(), 0);
+    let snd_una = server.tcp_conns[srv_conn].as_ref().unwrap().rcv_nxt;
+    inject_peer_ack(snd_una, 1000, 1);
+    assert_eq!(client.poll_once(), Ok(true));
+    assert_eq!(client.tcp_peer_window(cli_conn), Some(1000));
+
+    // Attempt to send 3000 bytes -> throttled strictly to 1000 bytes!
+    let big = alloc::vec![0xABu8; 3000];
+    assert_eq!(client.tcp_send(cli_conn, &big), Ok(1000));
+    assert_eq!(c_to_s.borrow().len(), 1);
+    // Window is now full (1000 in flight) -> further sends return Ok(0) with no frames emitted.
+    assert_eq!(client.tcp_send(cli_conn, &big[1000..]), Ok(0));
+    assert_eq!(c_to_s.borrow().len(), 1);
+
+    // 2. Peer ACKs the 1000 bytes but advertises zero window (`window == 0`).
+    c_to_s.borrow_mut().clear();
+    inject_peer_ack(snd_una.wrapping_add(1000), 0, 2);
+    assert_eq!(client.poll_once(), Ok(true));
+    assert_eq!(client.tcp_peer_window(cli_conn), Some(0));
+
+    // `max_flight = peer_window.max(1) = 1`: allows exactly a 1-byte zero-window probe.
+    assert_eq!(client.tcp_send(cli_conn, &big[1000..]), Ok(1));
+    assert_eq!(c_to_s.borrow().len(), 1);
+    // While the 1-byte probe is in flight, no additional bytes may be transmitted.
+    assert_eq!(client.tcp_send(cli_conn, &big[1001..]), Ok(0));
+
+    // 3. Peer ACKs the 1-byte probe and reopens window to 4096 -> remaining 1999 bytes flow freely.
+    c_to_s.borrow_mut().clear();
+    inject_peer_ack(snd_una.wrapping_add(1001), 4096, 3);
+    assert_eq!(client.poll_once(), Ok(true));
+    assert_eq!(client.tcp_peer_window(cli_conn), Some(4096));
+    assert_eq!(client.tcp_send(cli_conn, &big[1001..]), Ok(1999));
+}
+
+#[test]
+fn tcp_jacobson_karels_rto_adaptation_and_backoff() {
+    use super::tcp::RttEstimator;
+
+    // 1. Verify exact RFC 6298 fixed-point SRTT/RTTVAR/RTO arithmetic in ms mode.
+    let mut est = RttEstimator::for_millis();
+    assert_eq!(est.rto(), 1_000);
+
+    // First sample R = 100 ms -> SRTT = 100, RTTVAR = 50, RTO = 100 + 4*50 = 300 ms.
+    est.update(100);
+    assert_eq!(est.srtt(), 100);
+    assert_eq!(est.rttvar(), 50);
+    assert_eq!(est.rto(), 300);
+
+    // Second sample R = 120 ms -> RTTVAR = 42 (4*RTTVAR=170), SRTT = 102, RTO = 102 + 170 = 272 ms.
+    est.update(120);
+    assert_eq!(est.srtt(), 102);
+    assert_eq!(est.rttvar(), 42);
+    assert_eq!(est.rto(), 272);
+
+    // Large latency spike R = 500 ms -> RTO increases sharply to absorb jitter.
+    est.update(500);
+    assert!(est.rto() > 500);
+
+    // Exponential backoff doubles RTO and caps cleanly at 60_000 ms.
+    let before = est.rto();
+    est.backoff();
+    assert_eq!(est.rto(), (before * 2).min(60_000));
+    for _ in 0..20 {
+        est.backoff();
+    }
+    assert_eq!(est.rto(), 60_000);
+
+    // 2. End-to-end real-time ms clock retransmission test on NetStack.
+    let (dev_c, dev_s, c_to_s, _s_to_c) = FaultyLoopbackDevice::pair(
+        [0x52, 0x54, 0x00, 0x33, 0x44, 0x01],
+        [0x52, 0x54, 0x00, 0x33, 0x44, 0x02],
+    );
+    let mut client = NetStack::new(dev_c, NetConfig::qemu_slirp());
+    let mut server = NetStack::new(
+        dev_s,
+        NetConfig {
+            ip: Ipv4Addr::QEMU_GATEWAY,
+            mask: Ipv4Addr::new(255, 255, 255, 0),
+            gateway: Ipv4Addr::QEMU_GATEWAY,
+        },
+    );
+    let mut now_ms = 1_000u64;
+    client.set_monotonic_ms(now_ms);
+    server.set_monotonic_ms(now_ms);
+    server.tcp_listen(7000);
+
+    let cli_conn = client
+        .tcp_connect(Ipv4Addr::QEMU_GATEWAY, 7000, 32, || {
+            let _ = server.poll_once();
+        })
+        .expect("ms-mode connect");
+    for _ in 0..4 {
+        let _ = server.poll_once();
+    }
+    let srv_conn = server.tcp_accept(7000).expect("accept");
+
+    // Measure a 100 ms RTT sample on a real data segment -> SRTT/RTTVAR adapt RTO cleanly!
+    assert_eq!(client.tcp_send(cli_conn, b"probe"), Ok(5));
+    assert_eq!(server.poll_once(), Ok(true));
+    assert_eq!(server.tcp_recv(srv_conn, 0, || {}).expect("probe"), b"probe");
+    now_ms += 100;
+    client.set_monotonic_ms(now_ms);
+    server.set_monotonic_ms(now_ms);
+    assert_eq!(client.poll_once(), Ok(true));
+
+    let adapted_rto = client.tcp_rto(cli_conn).expect("rto");
+    assert!(adapted_rto >= 200 && adapted_rto <= 1_000);
+
+    // Send a segment and drop it in flight.
+    assert_eq!(client.tcp_send(cli_conn, b"ms-retransmit-test"), Ok(18));
+    c_to_s.borrow_mut().clear();
+
+    // Advance less than adapted_rto -> MUST NOT retransmit prematurely.
+    now_ms += adapted_rto - 1;
+    client.set_monotonic_ms(now_ms);
+    let _ = client.poll_once();
+    assert!(c_to_s.borrow().is_empty());
+
+    // Advance 1 more ms -> RTO fires and retransmits!
+    now_ms += 1;
+    client.set_monotonic_ms(now_ms);
+    let _ = client.poll_once();
+    assert_eq!(c_to_s.borrow().len(), 1);
+    // RTO backed off cleanly.
+    assert_eq!(client.tcp_rto(cli_conn), Some(adapted_rto * 2));
+
+    // Deliver retransmitted segment to server.
+    assert_eq!(server.poll_once(), Ok(true));
+    assert_eq!(
+        server.tcp_recv(srv_conn, 0, || {}).expect("recv"),
+        b"ms-retransmit-test"
+    );
+}
+
+#[test]
+fn tcp_closed_and_time_wait_slots_are_reused_across_many_connections() {
+    let (dev_c, dev_s, _, _) = FaultyLoopbackDevice::pair(
+        [0x52, 0x54, 0x00, 0x77, 0x88, 0x01],
+        [0x52, 0x54, 0x00, 0x77, 0x88, 0x02],
+    );
+    let mut client = NetStack::new(dev_c, NetConfig::qemu_slirp());
+    let mut server = NetStack::new(
+        dev_s,
+        NetConfig {
+            ip: Ipv4Addr::QEMU_GATEWAY,
+            mask: Ipv4Addr::new(255, 255, 255, 0),
+            gateway: Ipv4Addr::QEMU_GATEWAY,
+        },
+    );
+    server.tcp_listen(80);
+
+    // Run 80 sequential connections (> 64!) alternating active-closer roles so BOTH
+    // `Closed` (passive closer) and expired `TimeWait` (active closer) slots are exercised.
+    for i in 0..80usize {
+        let cli_conn = client
+            .tcp_connect(Ipv4Addr::QEMU_GATEWAY, 80, 32, || {
+                let _ = server.poll_once();
+            })
+            .expect("connect");
+        for _ in 0..4 {
+            let _ = server.poll_once();
+        }
+        let srv_conn = server.tcp_accept(80).expect("accept");
+
+        assert_eq!(client.tcp_send(cli_conn, b"GET / HTTP/1.0\r\n\r\n"), Ok(18));
+        let req = server
+            .tcp_recv(srv_conn, 16, || {
+                let _ = client.poll_once();
+            })
+            .expect("server recv");
+        assert_eq!(req, b"GET / HTTP/1.0\r\n\r\n");
+
+        assert_eq!(server.tcp_send(srv_conn, b"OK"), Ok(2));
+        let resp = client
+            .tcp_recv(cli_conn, 16, || {
+                let _ = server.poll_once();
+            })
+            .expect("client recv");
+        assert_eq!(resp, b"OK");
+
+        if i % 2 == 0 {
+            // Server closes first (httpd pattern -> server enters TimeWait, client enters Closed).
+            server.tcp_close(srv_conn).expect("srv close");
+            let eof = client
+                .tcp_recv(cli_conn, 16, || {
+                    let _ = server.poll_once();
+                })
+                .expect("cli eof");
+            assert!(eof.is_empty());
+            client.tcp_close(cli_conn).expect("cli close");
+            for _ in 0..12 {
+                let _ = server.poll_once();
+                let _ = client.poll_once();
+            }
+        } else {
+            // Client closes first (client enters TimeWait, server enters Closed).
+            client.tcp_close(cli_conn).expect("cli close");
+            let eof = server
+                .tcp_recv(srv_conn, 16, || {
+                    let _ = client.poll_once();
+                })
+                .expect("srv eof");
+            assert!(eof.is_empty());
+            server.tcp_close(srv_conn).expect("srv close");
+            for _ in 0..12 {
+                let _ = client.poll_once();
+                let _ = server.poll_once();
+            }
+        }
+    }
+
+    // Across 80 sequential connections, slot tables MUST NOT grow linearly!
+    assert!(
+        server.tcp_slot_count() <= 4,
+        "server leaked tcp_conns slots: {}",
+        server.tcp_slot_count()
+    );
+    assert!(
+        client.tcp_slot_count() <= 4,
+        "client leaked tcp_conns slots: {}",
+        client.tcp_slot_count()
+    );
+}

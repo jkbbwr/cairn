@@ -314,7 +314,12 @@ impl<B: BlockDevice> Ext4Volume<B> {
 
     pub(super) fn write_superblock(&mut self) -> Result<(), i64> {
         let raw = self.sb.to_bytes();
-        write_superblock_raw(&mut self.blk, &raw)
+        write_superblock_raw(&mut self.blk, &raw)?;
+        // Keep block cache coherent with the superblock's containing block (block 0 for 2K/4K,
+        // block 1 for 1K blocks).
+        let sb_block = self.sb.first_data_block as u64;
+        self.cache.invalidate_block(sb_block);
+        Ok(())
     }
 
     pub(super) fn read_block(&mut self, pblk: u64, dst: &mut [u8]) -> Result<(), i64> {
@@ -322,7 +327,15 @@ impl<B: BlockDevice> Ext4Volume<B> {
             return Err(errno::ERR_INVAL);
         }
         let block_size = self.block_size();
-        read_block_raw(&mut self.blk, block_size, pblk, dst)
+        if dst.len() != block_size {
+            return Err(errno::ERR_INVAL);
+        }
+        if self.cache.get(pblk, dst) {
+            return Ok(());
+        }
+        read_block_raw(&mut self.blk, block_size, pblk, dst)?;
+        self.cache.put(pblk, dst);
+        Ok(())
     }
 
     pub(super) fn write_block(&mut self, pblk: u64, src: &[u8]) -> Result<(), i64> {
@@ -330,7 +343,12 @@ impl<B: BlockDevice> Ext4Volume<B> {
             return Err(errno::ERR_INVAL);
         }
         let block_size = self.block_size();
-        write_block_raw(&mut self.blk, block_size, pblk, src)
+        if src.len() != block_size {
+            return Err(errno::ERR_INVAL);
+        }
+        write_block_raw(&mut self.blk, block_size, pblk, src)?;
+        self.cache.put(pblk, src);
+        Ok(())
     }
 }
 

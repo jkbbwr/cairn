@@ -5,9 +5,13 @@ use cairn_abi::errno;
 use cairn_fs::{BlockDevice, BlockReader, SECTOR_SIZE};
 
 use crate::layout::{
-    EXT4_FAST_SYMLINK_MAX, EXT4_FEATURE_INCOMPAT_EXTENTS, EXT4_FEATURE_INCOMPAT_FILETYPE,
-    EXT4_FT_REG_FILE, EXT4_ROOT_INO, EXT4_SUPER_MAGIC, EXT4_VALID_FS, ExtentHeader, ExtentLeaf,
-    read_le16, read_le32, write_le32,
+    EXT4_FAST_SYMLINK_MAX, EXT4_FEATURE_INCOMPAT_64BIT, EXT4_FEATURE_INCOMPAT_CASEFOLD,
+    EXT4_FEATURE_INCOMPAT_COMPRESSION, EXT4_FEATURE_INCOMPAT_ENCRYPT,
+    EXT4_FEATURE_INCOMPAT_EXTENTS, EXT4_FEATURE_INCOMPAT_FILETYPE,
+    EXT4_FEATURE_INCOMPAT_FLEX_BG, EXT4_FEATURE_INCOMPAT_INLINE_DATA,
+    EXT4_FEATURE_INCOMPAT_JOURNAL_DEV, EXT4_FEATURE_INCOMPAT_META_BG, EXT4_FT_REG_FILE,
+    EXT4_ROOT_INO, EXT4_SUPER_MAGIC, EXT4_VALID_FS, ExtentHeader, ExtentLeaf, read_le16,
+    read_le32, write_le32,
 };
 
 use super::Ext4Volume;
@@ -15,6 +19,8 @@ use super::Ext4Volume;
 /// In-memory 512-byte sector block device for host testing.
 struct MemDisk {
     data: Vec<u8>,
+    read_count: usize,
+    write_count: usize,
     flush_count: usize,
 }
 
@@ -22,6 +28,8 @@ impl MemDisk {
     fn new_mib(mib: usize) -> Self {
         Self {
             data: vec![0u8; mib * 1024 * 1024],
+            read_count: 0,
+            write_count: 0,
             flush_count: 0,
         }
     }
@@ -35,6 +43,7 @@ impl BlockReader for MemDisk {
         if off + SECTOR_SIZE > self.data.len() {
             return Err(errno::ERR_INVAL);
         }
+        self.read_count += 1;
         buf.copy_from_slice(&self.data[off..off + SECTOR_SIZE]);
         Ok(())
     }
@@ -48,6 +57,7 @@ impl BlockDevice for MemDisk {
         if off + SECTOR_SIZE > self.data.len() {
             return Err(errno::ERR_INVAL);
         }
+        self.write_count += 1;
         self.data[off..off + SECTOR_SIZE].copy_from_slice(buf);
         Ok(())
     }
@@ -420,4 +430,216 @@ fn sync_and_unmount_marks_valid_fs_and_flushes() {
 
     let mut remounted = Ext4Volume::mount(disk).expect("remount after clean unmount");
     assert_eq!(remounted.read_file("/hello.txt").unwrap(), b"clean unmount");
+}
+
+#[test]
+fn mount_rejects_unsupported_incompat_features_and_accepts_linux_standard() {
+    let unsupported_flags = [
+        EXT4_FEATURE_INCOMPAT_COMPRESSION,
+        EXT4_FEATURE_INCOMPAT_JOURNAL_DEV,
+        EXT4_FEATURE_INCOMPAT_META_BG,
+        EXT4_FEATURE_INCOMPAT_INLINE_DATA,
+        EXT4_FEATURE_INCOMPAT_ENCRYPT,
+        EXT4_FEATURE_INCOMPAT_CASEFOLD,
+    ];
+
+    let base_disk = Ext4Volume::format(MemDisk::new_mib(4), "FEAT")
+        .unwrap()
+        .into_inner();
+
+    for flag in unsupported_flags {
+        let mut disk = MemDisk {
+            data: base_disk.data.clone(),
+            read_count: 0,
+            write_count: 0,
+            flush_count: 0,
+        };
+        let cur = read_le32(&disk.data, 1024 + 96);
+        write_le32(&mut disk.data, 1024 + 96, cur | flag);
+
+        assert_eq!(
+            Ext4Volume::mount(disk).err(),
+            Some(errno::ERR_NOSYS),
+            "expected ERR_NOSYS for unsupported incompat flag {flag:#x}"
+        );
+
+        // open_or_format must also refuse with ERR_NOSYS rather than reformatting!
+        let mut disk2 = MemDisk {
+            data: base_disk.data.clone(),
+            read_count: 0,
+            write_count: 0,
+            flush_count: 0,
+        };
+        write_le32(&mut disk2.data, 1024 + 96, cur | flag);
+        assert_eq!(
+            Ext4Volume::open_or_format(disk2, "CLOBBER").err(),
+            Some(errno::ERR_NOSYS)
+        );
+    }
+
+    // Standard Linux flags (EXTENTS | FILETYPE | 64BIT | FLEX_BG) must mount cleanly!
+    let mut linux_disk = MemDisk {
+        data: base_disk.data.clone(),
+        read_count: 0,
+        write_count: 0,
+        flush_count: 0,
+    };
+    let linux_flags = EXT4_FEATURE_INCOMPAT_EXTENTS
+        | EXT4_FEATURE_INCOMPAT_FILETYPE
+        | EXT4_FEATURE_INCOMPAT_64BIT
+        | EXT4_FEATURE_INCOMPAT_FLEX_BG;
+    write_le32(&mut linux_disk.data, 1024 + 96, linux_flags);
+    let vol = Ext4Volume::mount(linux_disk).expect("standard Linux ext4 flags must mount");
+    assert_eq!(vol.label(), "FEAT");
+}
+
+#[test]
+fn rename_same_dir_cross_dir_and_directory_dotdot_update() {
+    let disk = MemDisk::new_mib(4);
+    let mut vol = Ext4Volume::format(disk, "RENAME").unwrap();
+
+    vol.mkdir("/src").unwrap();
+    vol.mkdir("/dst").unwrap();
+    vol.mkdir("/src/sub").unwrap();
+    vol.write_file("/src/sub/data.txt", b"zero-copy-payload").unwrap();
+    vol.write_file("/src/old.txt", b"hello-rename").unwrap();
+
+    let file_ino = vol.resolve_path("/src/old.txt").unwrap();
+    let sub_ino = vol.resolve_path("/src/sub").unwrap();
+    let fb_before = vol.free_blocks();
+
+    // 1. Same-directory file rename preserves inode number & zero data blocks copied.
+    vol.rename("/src/old.txt", "/src/new.txt").unwrap();
+    assert!(vol.resolve_path("/src/old.txt").is_err());
+    assert_eq!(vol.resolve_path("/src/new.txt").unwrap(), file_ino);
+    assert_eq!(vol.read_file("/src/new.txt").unwrap(), b"hello-rename");
+    assert_eq!(vol.free_blocks(), fb_before);
+
+    // 2. Cross-directory file rename overwrites existing destination file and reclaims its blocks.
+    vol.write_file("/dst/target.txt", &vec![0xCCu8; 8192]).unwrap();
+    let fb_with_target = vol.free_blocks();
+    assert_eq!(fb_with_target, fb_before - 2);
+    vol.rename("/src/new.txt", "/dst/target.txt").unwrap();
+    assert!(vol.resolve_path("/src/new.txt").is_err());
+    assert_eq!(vol.resolve_path("/dst/target.txt").unwrap(), file_ino);
+    assert_eq!(vol.read_file("/dst/target.txt").unwrap(), b"hello-rename");
+    assert_eq!(vol.free_blocks(), fb_before);
+
+    // 3. Cross-directory directory move updates `..` and parent link counts!
+    let src_ino = vol.resolve_path("/src").unwrap();
+    let dst_ino = vol.resolve_path("/dst").unwrap();
+    assert_eq!(vol.stat_ino(src_ino).unwrap().links, 3); // root + . + sub/..
+    assert_eq!(vol.stat_ino(dst_ino).unwrap().links, 2); // root + .
+
+    vol.rename("/src/sub", "/dst/moved_sub").unwrap();
+    assert!(vol.resolve_path("/src/sub").is_err());
+    assert_eq!(vol.resolve_path("/dst/moved_sub").unwrap(), sub_ino);
+    assert_eq!(vol.read_file("/dst/moved_sub/data.txt").unwrap(), b"zero-copy-payload");
+    // `..` inside moved_sub MUST now point to `/dst`!
+    assert_eq!(vol.dir_lookup(sub_ino, "..").unwrap(), Some(dst_ino));
+    assert_eq!(vol.stat_ino(src_ino).unwrap().links, 2);
+    assert_eq!(vol.stat_ino(dst_ino).unwrap().links, 3);
+
+    // 4. Reject moving a directory into its own subtree.
+    vol.mkdir("/dst/moved_sub/child").unwrap();
+    assert_eq!(
+        vol.rename("/dst/moved_sub", "/dst/moved_sub/child/bad"),
+        Err(errno::ERR_INVAL)
+    );
+
+    // 5. Remount and confirm everything persisted cleanly.
+    vol.sync_and_unmount().unwrap();
+    let mut vol2 = Ext4Volume::mount(vol.into_inner()).unwrap();
+    assert_eq!(vol2.read_file("/dst/target.txt").unwrap(), b"hello-rename");
+    assert_eq!(vol2.read_file("/dst/moved_sub/data.txt").unwrap(), b"zero-copy-payload");
+    assert_eq!(vol2.dir_lookup(sub_ino, "..").unwrap(), Some(dst_ino));
+}
+
+#[test]
+fn lru_block_cache_hits_write_through_coherence_and_eviction() {
+    let disk = MemDisk::new_mib(4);
+    let mut vol = Ext4Volume::format(disk, "CACHE").unwrap();
+
+    vol.write_file("/hot.txt", b"version-1").unwrap();
+    let (hits0, _) = vol.cache_stats();
+    let reads0 = vol.blk.read_count;
+
+    // Repeated reads of `/hot.txt` must be served entirely from the 32-entry LRU cache!
+    for _ in 0..8 {
+        assert_eq!(vol.read_file("/hot.txt").unwrap(), b"version-1");
+    }
+    let (hits1, _) = vol.cache_stats();
+    assert!(hits1 > hits0 + 8, "expected repeated reads to hit LRU cache");
+    assert_eq!(vol.blk.read_count, reads0, "cached reads must not touch disk");
+
+    // Write-through coherence: overwrite file and immediately verify both cached read and raw disk.
+    vol.write_file("/hot.txt", b"version-2-updated").unwrap();
+    assert_eq!(vol.read_file("/hot.txt").unwrap(), b"version-2-updated");
+
+    // Eviction stress: write & read a 48-block (192 KiB > 32-entry cache) file cleanly.
+    let big: Vec<u8> = (0..(48 * 4096)).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+    vol.write_file("/evict.bin", &big).unwrap();
+    assert_eq!(vol.read_file("/evict.bin").unwrap(), big);
+
+    // sync_and_unmount invalidates the cache so subsequent reads re-fetch from disk.
+    vol.sync_and_unmount().unwrap();
+    let reads_after_unmount = vol.blk.read_count;
+    assert_eq!(vol.read_file("/hot.txt").unwrap(), b"version-2-updated");
+    assert!(
+        vol.blk.read_count > reads_after_unmount,
+        "cache must be invalidated on sync_and_unmount"
+    );
+}
+
+#[test]
+fn depth2_extent_tree_splits_past_depth1_four_leaf_limit() {
+    // 16 MiB disk = 4096 blocks. Alternating 1-block writes between two files produces
+    // > 1360 non-contiguous extents (exceeding depth-1's 4-leaf * 340 = 1360 limit) and
+    // forces automatic depth-1 -> depth-2 promotion!
+    let disk = MemDisk::new_mib(16);
+    let mut vol = Ext4Volume::format(disk, "DEPTH2").unwrap();
+
+    let fb0 = vol.free_blocks();
+    let fi0 = vol.free_inodes();
+
+    let a_ino = vol.create_file("/deep_a.bin").unwrap();
+    let b_ino = vol.create_file("/deep_b.bin").unwrap();
+
+    const EXTENTS: u32 = 1420;
+    let mut blk_a = [0u8; 4096];
+    let mut blk_b = [0u8; 4096];
+    for idx in 0..EXTENTS {
+        let tag_a = (idx as u8).wrapping_mul(3).wrapping_add(1);
+        let tag_b = (idx as u8).wrapping_mul(5).wrapping_add(2);
+        blk_a[0..4].copy_from_slice(&idx.to_le_bytes());
+        blk_a[4] = tag_a;
+        blk_b[0..4].copy_from_slice(&idx.to_le_bytes());
+        blk_b[4] = tag_b;
+
+        let off = (idx as u64) * 4096;
+        vol.write_at(a_ino, off, &blk_a).unwrap();
+        vol.write_at(b_ino, off, &blk_b).unwrap();
+    }
+
+    // Confirm `deep_a.bin` promoted all the way to a depth-2 extent tree!
+    let a_inode = vol.read_inode(a_ino).unwrap();
+    let hdr = ExtentHeader::from_bytes(&a_inode.block).unwrap();
+    assert_eq!(hdr.depth, 2, "expected automatic promotion to depth-2 extent tree");
+    assert!(hdr.entries >= 1);
+
+    // Remount and spot-check beginning, middle, and end blocks across the depth-2 tree.
+    vol.sync_and_unmount().unwrap();
+    let mut vol2 = Ext4Volume::mount(vol.into_inner()).unwrap();
+    for check_idx in [0u32, 339, 340, 680, 1020, 1359, 1360, EXTENTS - 1] {
+        let mut buf = [0u8; 8];
+        vol2.read_at(a_ino, (check_idx as u64) * 4096, &mut buf).unwrap();
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), check_idx);
+        assert_eq!(buf[4], (check_idx as u8).wrapping_mul(3).wrapping_add(1));
+    }
+
+    // Unlinking both files must reclaim all data blocks AND all depth-1/depth-2 extent blocks!
+    vol2.unlink("/deep_a.bin").unwrap();
+    vol2.unlink("/deep_b.bin").unwrap();
+    assert_eq!(vol2.free_blocks(), fb0);
+    assert_eq!(vol2.free_inodes(), fi0);
 }

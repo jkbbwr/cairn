@@ -30,7 +30,10 @@ pub use cpu::{
 pub use cpu::shutdown_with_code;
 pub use serial::{console_read_byte, console_write_byte};
 #[allow(unused_imports)]
-pub use smp::{monotonic_ns, online_cpu_count, send_ipi, start_secondary_cpus, tlb_shootdown_all};
+pub use smp::{
+    monotonic_ns, online_cpu_count, send_ipi, start_secondary_cpus, tlb_shootdown_all,
+    tlb_shootdown_asid,
+};
 pub use vspace::map_kernel_mmio_region;
 
 /// Microarchitectural speculation/serialization barrier executed on trust-tier transitions.

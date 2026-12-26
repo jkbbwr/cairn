@@ -58,6 +58,7 @@ const MAX_DOMAINS: usize = 64;
 struct VtdDomain {
     id: u32,
     slpt_root: PhysAddr,
+    attached_rid: Option<u16>,
 }
 
 /// Intel VT-d DMA Remapping Hardware Unit (DRHD) driver.
@@ -83,6 +84,19 @@ fn table_slice(pa: PhysAddr) -> &'static [u64; 512] {
 #[inline]
 fn table_slice_mut(pa: PhysAddr) -> &'static mut [u64; 512] {
     unsafe { &mut *(frame::phys_to_virt(pa) as *mut [u64; 512]) }
+}
+
+/// Recursively frees VT-d SLPT intermediate page-table frames without freeing leaf DMA data frames.
+fn free_slpt_subtree(table_pa: PhysAddr, level: usize) {
+    if level > 0 {
+        let table = table_slice(table_pa);
+        for &entry in table.iter() {
+            if (entry & (SLPT_READ | SLPT_WRITE)) != 0 && (entry & (1 << 7)) == 0 {
+                free_slpt_subtree(PhysAddr(entry & PHYS_ADDR_MASK), level - 1);
+            }
+        }
+    }
+    frame::free_frame(table_pa);
 }
 
 impl IntelVtd {
@@ -301,24 +315,92 @@ impl IntelVtd {
             .iter()
             .position(|d| d.is_none())
             .ok_or(errno::ERR_NOMEM)?;
-        if self.next_domain_id > self.max_domain_id {
-            return Err(errno::ERR_NOMEM);
+
+        let max_id = self.max_domain_id.max(1);
+        let mut candidate = if self.next_domain_id == 0 || self.next_domain_id > max_id {
+            1
+        } else {
+            self.next_domain_id
+        };
+        let mut domain_id = None;
+        let search_limit = max_id.min((MAX_DOMAINS as u32) + 2);
+        for _ in 0..search_limit {
+            if self.find_domain(candidate).is_none() {
+                domain_id = Some(candidate);
+                break;
+            }
+            candidate = if candidate >= max_id { 1 } else { candidate + 1 };
         }
+        let domain_id = domain_id.ok_or(errno::ERR_NOMEM)?;
 
         let slpt_root = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-        let domain_id = self.next_domain_id;
-        self.next_domain_id += 1;
+        self.next_domain_id = if domain_id >= max_id { 1 } else { domain_id + 1 };
 
         self.domains[slot] = Some(VtdDomain {
             id: domain_id,
             slpt_root,
+            attached_rid: None,
         });
         Ok(domain_id)
     }
 
+    /// Reclaims `domain_id`, detaching any attached device back to Pass-Through/non-present,
+    /// invalidating Context Cache & IOTLB, and freeing all SLPT page-table frames.
+    pub fn free_domain(&mut self, domain_id: u32) {
+        let Some(slot) = self
+            .domains
+            .iter()
+            .position(|d| d.is_some_and(|dom| dom.id == domain_id))
+        else {
+            return;
+        };
+        let Some(dom) = self.domains[slot].take() else {
+            return;
+        };
+
+        if let Some(rid) = dom.attached_rid {
+            let bus = (rid >> 8) as usize;
+            let devfn = (rid & 0xFF) as usize;
+            if bus < 256 {
+                let root_ptr = frame::phys_to_virt(self.root_table_phys) as *const u64;
+                let root_lo = unsafe { root_ptr.add(bus * 2).read_volatile() };
+                if (root_lo & 1) != 0 {
+                    let ctx_phys = PhysAddr(root_lo & PHYS_ADDR_MASK);
+                    let ctx_ptr = frame::phys_to_virt(ctx_phys) as *mut u64;
+                    unsafe {
+                        ctx_ptr.add(devfn * 2).write_volatile(0);
+                        fence(Ordering::SeqCst);
+                        if self.supports_pt {
+                            let pt_lo: u64 = 1u64 | (0b10u64 << 2);
+                            let pt_hi: u64 = self.aw_field;
+                            ctx_ptr.add(devfn * 2 + 1).write_volatile(pt_hi);
+                            fence(Ordering::SeqCst);
+                            ctx_ptr.add(devfn * 2).write_volatile(pt_lo);
+                        } else {
+                            ctx_ptr.add(devfn * 2 + 1).write_volatile(0);
+                        }
+                    }
+                    fence(Ordering::SeqCst);
+                }
+            }
+        }
+
+        self.invalidate_context_global();
+        self.invalidate_iotlb_domain(domain_id);
+
+        if !dom.slpt_root.is_null() {
+            free_slpt_subtree(dom.slpt_root, self.slpt_levels - 1);
+        }
+    }
+
     /// Attaches PCIe device `requester_id` (`(bus << 8) | (dev << 3) | func`) to `domain_id`.
     pub fn attach_device(&mut self, domain_id: u32, requester_id: u16) -> Result<(), i64> {
-        let dom = self.find_domain(domain_id).ok_or(errno::ERR_INVAL)?;
+        let slot = self
+            .domains
+            .iter()
+            .position(|d| d.is_some_and(|dom| dom.id == domain_id))
+            .ok_or(errno::ERR_INVAL)?;
+        let dom = self.domains[slot].unwrap();
         let bus = (requester_id >> 8) as usize;
         let devfn = (requester_id & 0xFF) as usize;
         let ctx_phys = self.ensure_bus_context_table(bus)?;
@@ -337,6 +419,10 @@ impl IntelVtd {
             ctx_ptr.add(devfn * 2).write_volatile(ce_lo);
         }
         fence(Ordering::SeqCst);
+
+        if let Some(d) = self.domains[slot].as_mut() {
+            d.attached_rid = Some(requester_id);
+        }
 
         self.invalidate_context_global();
         self.invalidate_iotlb_domain(domain_id);

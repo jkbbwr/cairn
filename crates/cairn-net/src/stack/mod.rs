@@ -1,6 +1,7 @@
 //! Userspace Ethernet / ARP / IPv4 / ICMP / UDP / TCP network stack (`NetStack`).
 
 mod arp_icmp;
+mod dhcp;
 mod http;
 mod tcp;
 mod udp_dns;
@@ -21,7 +22,7 @@ use crate::proto::{
 };
 use crate::virtio_net::NetDevice;
 
-pub use tcp::TcpState;
+pub use tcp::{TCP_MAX_RX_WINDOW, TcpState};
 
 use tcp::TcpConn;
 use udp_dns::UdpDatagram;
@@ -51,6 +52,7 @@ pub struct NetStack<D: NetDevice> {
     isn_secret: [u8; 32],
     isn_counter: u64,
     poll_ticks: u64,
+    monotonic_ms: Option<u64>,
     wall_clock_unix_secs: u64,
     icmp_replies: VecDeque<(Ipv4Addr, u16, u16)>,
     udp_inbox: VecDeque<UdpDatagram>,
@@ -87,6 +89,7 @@ impl<D: NetDevice> NetStack<D> {
             isn_secret,
             isn_counter: 0,
             poll_ticks: 0,
+            monotonic_ms: None,
             wall_clock_unix_secs: DEFAULT_WALL_CLOCK_UNIX_SECS,
             icmp_replies: VecDeque::new(),
             udp_inbox: VecDeque::new(),
@@ -133,6 +136,37 @@ impl<D: NetDevice> NetStack<D> {
     #[inline]
     pub fn config(&self) -> NetConfig {
         self.config
+    }
+
+    /// Updates the stack's active IPv4 [`NetConfig`] (e.g. after DHCPv4 lease acquisition),
+    /// clearing cached ARP entries if the interface configuration changed.
+    pub fn set_config(&mut self, config: NetConfig) {
+        if self.config != config {
+            self.config = config;
+            self.arp_table.clear();
+            self.arp_pending.clear();
+            self.mix_isn_entropy(&config.ip.0);
+        }
+    }
+
+    /// Configures a real-time monotonic millisecond clock source for TCP RTT/RTO estimation
+    /// and `TIME_WAIT` expiration. When unset (the default), timers advance in `poll_once()`
+    /// tick units.
+    #[inline]
+    pub fn set_monotonic_ms(&mut self, now_ms: u64) {
+        self.monotonic_ms = Some(now_ms);
+    }
+
+    /// Returns the current TCP timer clock value (milliseconds if [`Self::set_monotonic_ms`]
+    /// has been called, otherwise `poll_ticks`).
+    #[inline]
+    pub(super) fn now_tcp_ticks(&self) -> u64 {
+        self.monotonic_ms.unwrap_or(self.poll_ticks)
+    }
+
+    #[inline]
+    pub(super) fn uses_realtime_ms(&self) -> bool {
+        self.monotonic_ms.is_some()
     }
 
     #[inline]
@@ -189,6 +223,29 @@ impl<D: NetDevice> NetStack<D> {
         id
     }
 
+    pub(super) fn next_dhcp_xid(&mut self) -> u32 {
+        let xid = self.next_isn(
+            crate::dhcp::DHCP_CLIENT_PORT,
+            Ipv4Addr::BROADCAST,
+            crate::dhcp::DHCP_SERVER_PORT,
+        );
+        if xid == 0 { 0xCA1A_2131 } else { xid }
+    }
+
+    pub(super) fn send_ipv4_frame_from(
+        &mut self,
+        dst_mac: [u8; 6],
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        protocol: u8,
+        payload: &[u8],
+    ) -> Result<(), i64> {
+        let id = self.next_ip_id();
+        let ip_pkt = encode_ipv4(src_ip, dst_ip, protocol, id, payload);
+        let frame = encode_eth(dst_mac, self.mac(), ETH_IPV4, &ip_pkt);
+        self.device.send_frame(&frame)
+    }
+
     fn send_ipv4_frame(
         &mut self,
         dst_mac: [u8; 6],
@@ -196,10 +253,7 @@ impl<D: NetDevice> NetStack<D> {
         protocol: u8,
         payload: &[u8],
     ) -> Result<(), i64> {
-        let id = self.next_ip_id();
-        let ip_pkt = encode_ipv4(self.config.ip, dst_ip, protocol, id, payload);
-        let frame = encode_eth(dst_mac, self.mac(), ETH_IPV4, &ip_pkt);
-        self.device.send_frame(&frame)
+        self.send_ipv4_frame_from(dst_mac, self.config.ip, dst_ip, protocol, payload)
     }
 
     /// Polls the underlying [`NetDevice`] for a single incoming Ethernet frame and
@@ -258,7 +312,15 @@ impl<D: NetDevice> NetStack<D> {
             }
             ETH_IPV4 => {
                 if let Some((ip, ip_payload)) = parse_ipv4(eth_payload) {
-                    if ip.dst == self.config.ip || ip.dst == Ipv4Addr::BROADCAST {
+                    let is_unicast_dhcp_reply = eth.dst == our_mac
+                        && ip.protocol == IP_PROTO_UDP
+                        && ip_payload.len() >= 4
+                        && u16::from_be_bytes([ip_payload[2], ip_payload[3]])
+                            == crate::dhcp::DHCP_CLIENT_PORT;
+                    if ip.dst == self.config.ip
+                        || ip.dst == Ipv4Addr::BROADCAST
+                        || is_unicast_dhcp_reply
+                    {
                         match ip.protocol {
                             IP_PROTO_ICMP => {
                                 if let Some((icmp, icmp_payload)) = parse_icmp_echo(ip_payload) {

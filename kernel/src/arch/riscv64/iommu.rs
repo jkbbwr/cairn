@@ -43,11 +43,13 @@ const DDTP_BUSY: u64 = 1 << 4;
 const QCSR_EN: u32 = 1 << 0;
 const QCSR_ON: u32 = 1 << 16;
 const CQCSR_ERR_MASK: u32 = (1 << 8) | (1 << 9) | (1 << 10);
+const FQCSR_ERR_MASK: u32 = (1 << 8) | (1 << 9);
 
 // Queue sizing: 1 frame (4 KiB) each.
 const CQ_ENTRIES: u32 = 256; // 256 * 16B = 4 KiB -> LOG2SZ - 1 = 7
 const CQ_LOG2SZ_MINUS_1: u64 = 7;
-const FQ_LOG2SZ_MINUS_1: u64 = 6; // 128 * 32B = 4 KiB -> LOG2SZ - 1 = 6
+const FQ_ENTRIES: u32 = 128; // 128 * 32B = 4 KiB -> LOG2SZ - 1 = 6
+const FQ_LOG2SZ_MINUS_1: u64 = 6;
 
 // First-stage Sv39 / Sv48 page table constants.
 const IOSATP_MODE_SV39: u64 = 8;
@@ -77,6 +79,7 @@ const MAX_DOMAINS: usize = 64;
 struct RiscvIommuDomain {
     id: u32,
     root_pt: PhysAddr,
+    attached_rid: Option<u16>,
 }
 
 /// RISC-V IOMMU v1.0 hardware controller driver.
@@ -130,6 +133,20 @@ fn is_leaf(pte: u64) -> bool {
 #[inline]
 fn is_branch(pte: u64) -> bool {
     (pte & PTE_V) != 0 && (pte & PTE_RWX) == 0
+}
+
+/// Recursively frees RISC-V IOMMU First-Stage Sv39/Sv48 intermediate page-table frames
+/// without freeing leaf DMA data frames.
+fn free_pt_subtree(table_pa: PhysAddr, level: usize) {
+    if level > 0 {
+        let table = table_slice(table_pa);
+        for &entry in table.iter() {
+            if is_branch(entry) {
+                free_pt_subtree(pte_to_pa(entry), level - 1);
+            }
+        }
+    }
+    frame::free_frame(table_pa);
 }
 
 impl RiscvIommu {
@@ -382,6 +399,40 @@ impl RiscvIommu {
         iommu_kind::RISCV_IOMMU
     }
 
+    /// Drains pending fault records from the RISC-V IOMMU Fault Queue (`FQ`) and clears
+    /// latched `fqmf`/`fqof` RW1C flags in `FQCSR` so fault reporting never stalls.
+    pub fn drain_fault_queue(&mut self) -> u32 {
+        if self.fq_phys.is_null() {
+            return 0;
+        }
+        let mask = FQ_ENTRIES - 1;
+        let tail = self.read32(REG_FQT) & mask;
+        let mut head = self.read32(REG_FQH) & mask;
+        let mut drained = 0u32;
+
+        let fq_ptr = frame::phys_to_virt(self.fq_phys) as *const u64;
+        while head != tail && drained < FQ_ENTRIES {
+            let idx = (head & mask) as usize;
+            unsafe {
+                // Consume fault record header before advancing FQH.
+                let _ = fq_ptr.add(idx * 4).read_volatile();
+            }
+            head = (head + 1) & mask;
+            drained += 1;
+        }
+
+        if drained > 0 {
+            fence_rw();
+            self.write32(REG_FQH, head);
+        }
+
+        let fqcsr = self.read32(REG_FQCSR);
+        if (fqcsr & FQCSR_ERR_MASK) != 0 {
+            self.write32(REG_FQCSR, (fqcsr & 0x3) | (fqcsr & FQCSR_ERR_MASK));
+        }
+        drained
+    }
+
     /// Creates a new isolated RISC-V IOMMU DMA domain backed by a fresh Sv39/Sv48 root table.
     pub fn create_domain(&mut self) -> Result<u32, i64> {
         let slot = self
@@ -390,23 +441,106 @@ impl RiscvIommu {
             .position(|d| d.is_none())
             .ok_or(errno::ERR_NOMEM)?;
 
-        let root_pt = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-        let domain_id = self.next_domain_id;
-        self.next_domain_id = self.next_domain_id.wrapping_add(1);
-        if self.next_domain_id == 0 {
-            self.next_domain_id = 1;
+        const MAX_PSCID: u32 = 0xF_FFFF;
+        let mut candidate = if self.next_domain_id == 0 || self.next_domain_id > MAX_PSCID {
+            1
+        } else {
+            self.next_domain_id
+        };
+        let mut domain_id = None;
+        for _ in 0..=(MAX_DOMAINS + 1) {
+            if self.find_domain(candidate).is_none() {
+                domain_id = Some(candidate);
+                break;
+            }
+            candidate = if candidate >= MAX_PSCID {
+                1
+            } else {
+                candidate + 1
+            };
         }
+        let domain_id = domain_id.ok_or(errno::ERR_NOMEM)?;
+
+        let root_pt = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+        self.next_domain_id = if domain_id >= MAX_PSCID {
+            1
+        } else {
+            domain_id + 1
+        };
 
         self.domains[slot] = Some(RiscvIommuDomain {
             id: domain_id,
             root_pt,
+            attached_rid: None,
         });
         Ok(domain_id)
     }
 
+    /// Reclaims `domain_id`, restoring its attached Device Context to Bare pass-through,
+    /// invalidating DDT/IOATC caches, draining `FQ`, and freeing its Sv39/Sv48 page tables.
+    pub fn free_domain(&mut self, domain_id: u32) {
+        let Some(slot) = self
+            .domains
+            .iter()
+            .position(|d| d.is_some_and(|dom| dom.id == domain_id))
+        else {
+            return;
+        };
+        let Some(dom) = self.domains[slot].take() else {
+            return;
+        };
+
+        if let Some(rid) = dom.attached_rid {
+            if let Some((ddi1, ddi0)) = self.ddt_indices(rid) {
+                let root = table_slice(self.ddt_root);
+                let ddte = unsafe { (&raw const root[ddi1]).read_volatile() };
+                if (ddte & 1) != 0 {
+                    let leaf_pa = PhysAddr(((ddte >> 10) & PTE_PPN_MASK) << 12);
+                    let dc_words = if self.extended_dc { 8usize } else { 4usize };
+                    let dc =
+                        unsafe { (frame::phys_to_virt(leaf_pa) as *mut u64).add(ddi0 * dc_words) };
+                    let inval_ddt = CMD_IODIR_INVAL_DDT | (1u64 << 33) | ((rid as u64) << 40);
+
+                    // Break-before-make revert to Bare pass-through DC.
+                    unsafe {
+                        dc.add(0).write_volatile(0);
+                    }
+                    fence_rw();
+                    self.push_cmd(inval_ddt, 0);
+                    self.iofence_sync();
+
+                    unsafe {
+                        for w in 1..dc_words {
+                            dc.add(w).write_volatile(0);
+                        }
+                        fence_rw();
+                        dc.add(0).write_volatile(DC_TC_V);
+                    }
+                    fence_rw();
+                    self.push_cmd(inval_ddt, 0);
+                }
+            }
+        }
+
+        let inval_vma =
+            CMD_IOTINVAL_VMA | (1u64 << 32) | (((domain_id as u64) & 0xF_FFFF) << 12);
+        self.push_cmd(inval_vma, 0);
+        self.iofence_sync();
+        let _ = self.drain_fault_queue();
+
+        if !dom.root_pt.is_null() {
+            free_pt_subtree(dom.root_pt, self.pt_levels - 1);
+        }
+    }
+
     /// Attaches PCIe device `requester_id` to `domain_id` by programming its 2LVL DDT Device Context.
     pub fn attach_device(&mut self, domain_id: u32, requester_id: u16) -> Result<(), i64> {
-        let dom = self.find_domain(domain_id).ok_or(errno::ERR_INVAL)?;
+        let slot = self
+            .domains
+            .iter()
+            .position(|d| d.is_some_and(|dom| dom.id == domain_id))
+            .ok_or(errno::ERR_INVAL)?;
+        let dom = self.domains[slot].unwrap();
         let (ddi1, ddi0) = self.ddt_indices(requester_id).ok_or(errno::ERR_INVAL)?;
         let leaf_pa = self.ensure_ddt_leaf(ddi1)?;
 
@@ -440,6 +574,10 @@ impl RiscvIommu {
             dc.add(0).write_volatile(DC_TC_V);
         }
         fence_rw();
+
+        if let Some(d) = self.domains[slot].as_mut() {
+            d.attached_rid = Some(requester_id);
+        }
 
         // Invalidate DDT cache for this device_id + IOATC for domain PSCID, then fence.
         let inval_vma =
@@ -536,12 +674,14 @@ impl RiscvIommu {
         Ok(old_phys)
     }
 
-    /// Invalidates First-Stage IOATC entries for `domain_id` (`PSCID`) and waits for `IOFENCE.C`.
+    /// Invalidates First-Stage IOATC entries for `domain_id` (`PSCID`), waits for `IOFENCE.C`,
+    /// and drains any pending Fault Queue (`FQ`) records so fault reporting never stalls.
     pub fn sync_iotlb(&mut self, domain_id: u32) {
         let inval_vma =
             CMD_IOTINVAL_VMA | (1u64 << 32) | (((domain_id as u64) & 0xF_FFFF) << 12);
         self.push_cmd(inval_vma, 0);
         self.iofence_sync();
+        let _ = self.drain_fault_queue();
     }
 
     /// Walks `domain_id`'s First-Stage Sv39/Sv48 page table in software to translate `iova`.

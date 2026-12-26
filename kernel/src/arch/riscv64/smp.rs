@@ -437,6 +437,59 @@ pub fn tlb_shootdown_all() {
     }
 }
 
+/// Issues a remote ASID-targeted `SFENCE.VMA zero, asid` via OpenSBI `RFNC` (`FID=2`, falling
+/// back to full-range `remote_sfence_vma` if unsupported) across all other online harts and
+/// flushes the matching ASID locally.
+pub fn tlb_shootdown_asid(asid: u16) {
+    if asid == 0 {
+        tlb_shootdown_all();
+        return;
+    }
+
+    let my_cpu_id = super::cpu::current_cpu().cpu_id as usize;
+    let mut handled = 0u32;
+    for i in 0..MAX_CPUS {
+        if i == my_cpu_id || (handled & (1u32 << i)) != 0 {
+            continue;
+        }
+        if CPUS[i].online.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+
+        let base = CPU_HARTID[i].load(Ordering::Acquire);
+        let mut hart_mask = 1u64;
+        handled |= 1u32 << i;
+
+        for j in (i + 1)..MAX_CPUS {
+            if j == my_cpu_id || (handled & (1u32 << j)) != 0 {
+                continue;
+            }
+            if CPUS[j].online.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let h = CPU_HARTID[j].load(Ordering::Acquire);
+            if let Some(delta) = h.checked_sub(base) {
+                if delta < 64 {
+                    hart_mask |= 1u64 << delta;
+                    handled |= 1u32 << j;
+                }
+            }
+        }
+
+        if super::sbi::remote_sfence_vma_asid(hart_mask, base, 0, u64::MAX, asid as u64).is_err() {
+            let _ = super::sbi::remote_sfence_vma(hart_mask, base, 0, u64::MAX);
+        }
+    }
+
+    unsafe {
+        asm!(
+            "sfence.vma zero, {0}",
+            in(reg) asid as u64,
+            options(nomem, nostack),
+        );
+    }
+}
+
 /// Returns monotonic elapsed nanoseconds derived from `rdtime()` / `TIMER_FREQ_HZ`
 /// using `u128` intermediate arithmetic to avoid overflow.
 #[inline]

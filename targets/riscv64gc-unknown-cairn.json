@@ -1,0 +1,30 @@
+{
+  "llvm-target": "riscv64-unknown-none-elf",
+  "data-layout": "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128",
+  "arch": "riscv64",
+  "os": "cairn",
+  "env": "",
+  "vendor": "unknown",
+  "target-endian": "little",
+  "target-pointer-width": "64",
+  "target-c-int-width": "32",
+  "executables": true,
+  "linker-flavor": "gnu-lld",
+  "linker": "rust-lld",
+  "panic-strategy": "abort",
+  "relocation-model": "pic",
+  "position-independent-executables": true,
+  "static-position-independent-executables": true,
+  "cpu": "generic-rv64",
+  "features": "+m,+a,+f,+d,+c",
+  "llvm-abiname": "lp64d",
+  "pre-link-args": {
+    "gnu-lld": [
+      "-Tuserspace/linker-riscv64.ld",
+      "-z", "max-page-size=0x1000",
+      "-z", "notext",
+      "-pie",
+      "--no-dynamic-linker"
+    ]
+  }
+}

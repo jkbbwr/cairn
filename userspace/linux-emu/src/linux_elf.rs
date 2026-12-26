@@ -64,6 +64,7 @@ const AT_UID: u64 = 11;
 const AT_EUID: u64 = 12;
 const AT_GID: u64 = 13;
 const AT_EGID: u64 = 14;
+const AT_HWCAP: u64 = 16;
 const AT_CLKTCK: u64 = 17;
 const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
@@ -494,7 +495,7 @@ fn build_linux_initial_stack(
     arg_vas.reverse();
 
     // 3. Build auxiliary vector entries.
-    let auxv: [(u64, u64); 15] = [
+    let auxv: [(u64, u64); 16] = [
         (AT_PHDR, phdr_va),
         (AT_PHENT, phent),
         (AT_PHNUM, phnum),
@@ -506,6 +507,7 @@ fn build_linux_initial_stack(
         (AT_EUID, 0),
         (AT_GID, 0),
         (AT_EGID, 0),
+        (AT_HWCAP, cairn::std::sys::hwcap()),
         (AT_CLKTCK, 100),
         (AT_SECURE, 0),
         (AT_RANDOM, random_va),

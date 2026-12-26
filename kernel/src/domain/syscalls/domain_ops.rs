@@ -295,7 +295,10 @@ impl KernelRuntime {
         if crate::arch::online_cpu_count() < 2 {
             return Cqe::simple(sqe.user_data, errno::ERR_AGAIN, 0);
         }
-        self.domains[domain_idx].sqpoll_enabled = true;
+        if !self.domains[domain_idx].sqpoll_enabled {
+            self.domains[domain_idx].sqpoll_enabled = true;
+            crate::domain::scheduler::on_sqpoll_domain_enabled();
+        }
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 

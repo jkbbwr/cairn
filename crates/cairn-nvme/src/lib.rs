@@ -21,17 +21,18 @@ pub mod driver;
 pub mod regs;
 
 pub use cmd::{
-    IDENTIFY_DATA_LEN, IdentifyController, IdentifyNamespace, admin_opcode, create_io_cq,
-    create_io_sq, delete_io_cq, delete_io_sq, encode_prp_pair, identify, identify_controller,
-    identify_namespace, identify_cns, nvm_flush, nvm_opcode, nvm_read, nvm_read_iova, nvm_write,
-    nvm_write_iova,
+    DSM_ATTR_DEALLOCATE, IDENTIFY_DATA_LEN, IdentifyController, IdentifyNamespace, NvmeDsmRange,
+    PRP_LIST_MAX_ENTRIES, admin_opcode, create_io_cq, create_io_sq, delete_io_cq, delete_io_sq,
+    encode_prp_pair, encode_prp_with_list, identify, identify_cns, identify_controller,
+    identify_namespace, nvm_dataset_management_dealloc, nvm_flush, nvm_opcode, nvm_read,
+    nvm_read_iova, nvm_write, nvm_write_iova,
 };
 pub use driver::{
-    ADMIN_QUEUE_DEPTH, DATA_BUF_LEN, DEFAULT_DMA_IOVA, DEFAULT_NSID, DMA_LEN, DMA_PAGES,
-    IO_QUEUE_DEPTH, MAX_IO_SPINS, MAX_PCI_DEVICES, MAX_READY_SPINS, NVME_PCI_CLASS,
-    NVME_PCI_PACKED_CLASS, NVME_PCI_PROG_IF, NVME_PCI_SUBCLASS, NvmeDriver, NvmeProbeConfig,
-    NvmeQueuePair, YIELD_EVERY_SPINS, count_nvme_devices, dma_mb, dma_rmb, dma_wmb,
-    find_nvme_device, is_nvme_pci_class,
+    ADMIN_QUEUE_DEPTH, DATA_BUF_LEN, DATA_BUF_PAGES, DEFAULT_DMA_IOVA, DEFAULT_NSID, DMA_LEN,
+    DMA_PAGES, IO_QUEUE_DEPTH, IOMMU_MAP_CHUNK, MAX_IO_SPINS, MAX_PCI_DEVICES, MAX_READY_SPINS,
+    NVME_PCI_CLASS, NVME_PCI_PACKED_CLASS, NVME_PCI_PROG_IF, NVME_PCI_SUBCLASS, NvmeDriver,
+    NvmeProbeConfig, NvmeQueuePair, YIELD_EVERY_SPINS, count_nvme_devices, dma_mb, dma_rmb,
+    dma_wmb, find_nvme_device, is_nvme_pci_class,
 };
 pub use regs::{
     CapReg, CcReg, CstsReg, NvmeCqe, NvmeSqe, REG_ACQ, REG_AQA, REG_ASQ, REG_CAP, REG_CC, REG_CSTS,
@@ -235,6 +236,53 @@ mod tests {
         assert_eq!(fl.opcode(), nvm_opcode::FLUSH);
         assert_eq!(fl.cid(), 22);
         assert_eq!(fl.nsid, 1);
+
+        // Dataset Management Deallocate (TRIM / opcode 0x09).
+        let dsm = nvm_dataset_management_dealloc(23, 1, 1, 0x3000_5000);
+        assert_eq!(dsm.opcode(), nvm_opcode::DATASET_MANAGEMENT);
+        assert_eq!(dsm.cid(), 23);
+        assert_eq!(dsm.nsid, 1);
+        assert_eq!(dsm.prp1, 0x3000_5000);
+        assert_eq!(dsm.prp2, 0);
+        assert_eq!(dsm.cdw10, 0); // 1 range -> NR = 0 (0's based)
+        assert_eq!(dsm.cdw11, DSM_ATTR_DEALLOCATE);
+
+        let dsm4 = nvm_dataset_management_dealloc(24, 2, 4, 0x3000_6000);
+        assert_eq!(dsm4.cdw10, 3);
+        assert_eq!(dsm4.cdw11, DSM_ATTR_DEALLOCATE);
+
+        // Multi-page PRP list encoding (3..=16 pages).
+        let mut prp_list = [0u64; 16];
+        // 1 page: no PRP list used.
+        assert_eq!(
+            encode_prp_with_list(0x3000_5000, 4096, 0x3000_4000, &mut prp_list),
+            Some((0x3000_5000, 0, 0))
+        );
+        // 2 pages: PRP2 is page 2 directly, no PRP list used.
+        assert_eq!(
+            encode_prp_with_list(0x3000_5000, 8192, 0x3000_4000, &mut prp_list),
+            Some((0x3000_5000, 0x3000_6000, 0))
+        );
+        // 16 pages (64 KiB): PRP1 = page 0, PRP2 = PRP list IOVA, 15 entries in PRP list.
+        let (p1, p2, n) =
+            encode_prp_with_list(0x3000_5000, 65536, 0x3000_4000, &mut prp_list).unwrap();
+        assert_eq!(p1, 0x3000_5000);
+        assert_eq!(p2, 0x3000_4000);
+        assert_eq!(n, 15);
+        for i in 0..15 {
+            assert_eq!(prp_list[i], 0x3000_5000 + ((i as u64) + 1) * 4096);
+        }
+        // Unaligned PRP list IOVA rejected.
+        assert_eq!(
+            encode_prp_with_list(0x3000_5000, 12288, 0x3000_4004, &mut prp_list),
+            None
+        );
+        // Buffer smaller than needed PRP list entries rejected.
+        let mut tiny_list = [0u64; 2];
+        assert_eq!(
+            encode_prp_with_list(0x3000_5000, 16384, 0x3000_4000, &mut tiny_list),
+            None
+        );
     }
 
     #[test]
@@ -414,6 +462,8 @@ mod tests {
             let mut io_sq_created = false;
             let mut io_cq_created = false;
             let mut flush_count = 0u32;
+            let mut prp_list_cmd_count = 0u32;
+            let mut trim_cmd_count = 0u32;
 
             while !stop_dev.load(Ordering::Acquire) {
                 fence(Ordering::SeqCst);
@@ -590,13 +640,35 @@ mod tests {
                                         iova_to_ptr(sqe.prp1),
                                         first_len,
                                     );
-                                    if total_bytes > first_len {
+                                    let mut rem = total_bytes - first_len;
+                                    let mut d_off = disk_off + first_len;
+                                    if rem > 0 {
                                         assert_ne!(sqe.prp2, 0);
-                                        ptr::copy_nonoverlapping(
-                                            disk.as_ptr().add(disk_off + first_len),
-                                            iova_to_ptr(sqe.prp2),
-                                            total_bytes - first_len,
-                                        );
+                                        if rem <= PAGE_SIZE {
+                                            ptr::copy_nonoverlapping(
+                                                disk.as_ptr().add(d_off),
+                                                iova_to_ptr(sqe.prp2),
+                                                rem,
+                                            );
+                                        } else {
+                                            // PRP2 points to a PRP List page!
+                                            prp_list_cmd_count += 1;
+                                            let list_ptr = iova_to_ptr(sqe.prp2) as *const u64;
+                                            let mut idx = 0usize;
+                                            while rem > 0 {
+                                                let page_iova =
+                                                    u64::from_le(ptr::read_volatile(list_ptr.add(idx)));
+                                                let chunk = rem.min(PAGE_SIZE);
+                                                ptr::copy_nonoverlapping(
+                                                    disk.as_ptr().add(d_off),
+                                                    iova_to_ptr(page_iova),
+                                                    chunk,
+                                                );
+                                                d_off += chunk;
+                                                rem -= chunk;
+                                                idx += 1;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -609,18 +681,59 @@ mod tests {
                                         disk.as_mut_ptr().add(disk_off),
                                         first_len,
                                     );
-                                    if total_bytes > first_len {
+                                    let mut rem = total_bytes - first_len;
+                                    let mut d_off = disk_off + first_len;
+                                    if rem > 0 {
                                         assert_ne!(sqe.prp2, 0);
-                                        ptr::copy_nonoverlapping(
-                                            iova_to_ptr(sqe.prp2),
-                                            disk.as_mut_ptr().add(disk_off + first_len),
-                                            total_bytes - first_len,
-                                        );
+                                        if rem <= PAGE_SIZE {
+                                            ptr::copy_nonoverlapping(
+                                                iova_to_ptr(sqe.prp2),
+                                                disk.as_mut_ptr().add(d_off),
+                                                rem,
+                                            );
+                                        } else {
+                                            // PRP2 points to a PRP List page!
+                                            prp_list_cmd_count += 1;
+                                            let list_ptr = iova_to_ptr(sqe.prp2) as *const u64;
+                                            let mut idx = 0usize;
+                                            while rem > 0 {
+                                                let page_iova =
+                                                    u64::from_le(ptr::read_volatile(list_ptr.add(idx)));
+                                                let chunk = rem.min(PAGE_SIZE);
+                                                ptr::copy_nonoverlapping(
+                                                    iova_to_ptr(page_iova),
+                                                    disk.as_mut_ptr().add(d_off),
+                                                    chunk,
+                                                );
+                                                d_off += chunk;
+                                                rem -= chunk;
+                                                idx += 1;
+                                            }
+                                        }
                                     }
                                 }
                             }
                             nvm_opcode::FLUSH => {
                                 flush_count += 1;
+                            }
+                            nvm_opcode::DATASET_MANAGEMENT => {
+                                if (sqe.cdw11 & DSM_ATTR_DEALLOCATE) != 0 {
+                                    let nr = ((sqe.cdw10 & 0xFF) as usize) + 1;
+                                    let ranges = iova_to_ptr(sqe.prp1) as *const NvmeDsmRange;
+                                    for r_idx in 0..nr {
+                                        let range = unsafe { ptr::read_volatile(ranges.add(r_idx)) };
+                                        let start = (range.slba as usize) * native_lba_size;
+                                        let len = (range.block_count as usize) * native_lba_size;
+                                        if start + len <= disk.len() {
+                                            disk[start..start + len].fill(0);
+                                        } else {
+                                            status_ok = false;
+                                        }
+                                    }
+                                    trim_cmd_count += 1;
+                                } else {
+                                    status_ok = false;
+                                }
                             }
                             _ => status_ok = false,
                         }
@@ -652,7 +765,7 @@ mod tests {
                 spin_loop();
             }
 
-            (flush_count, io_sq_created, io_cq_created)
+            (flush_count, prp_list_cmd_count, trim_cmd_count, io_sq_created, io_cq_created)
         });
 
         // Bring up NvmeDriver against the mock MMIO controller!
@@ -720,28 +833,64 @@ mod tests {
             assert_eq!(verify9, pat_b);
         }
 
-        // Multi-block transfer spanning 2 pages (8 KiB -> uses PRP1 + PRP2!).
-        let blocks_8k = 8192 / native_lba_size;
-        let mut big_w = vec![0u8; 8192];
+        // Multi-block transfer spanning 16 pages (64 KiB -> single command via PRP1 + PRP List!)
+        // when namespace is large enough; otherwise 2 pages (8 KiB).
+        let transfer_bytes = if (nsze as usize) * native_lba_size >= 65536 + 2 * native_lba_size {
+            65536
+        } else {
+            8192
+        };
+        let blocks_n = transfer_bytes / native_lba_size;
+        let mut big_w = vec![0u8; transfer_bytes];
         for (i, b) in big_w.iter_mut().enumerate() {
             *b = ((i.wrapping_mul(31) + 17) & 0xFF) as u8;
         }
         let target_native_lba = 2u64;
-        if target_native_lba + (blocks_8k as u64) <= nsze {
+        let expect_prp_list = transfer_bytes > 2 * PAGE_SIZE;
+        if target_native_lba + (blocks_n as u64) <= nsze {
             drv.write_blocks(target_native_lba, &big_w)
-                .expect("8 KiB PRP1+PRP2 write");
-            let mut big_r = vec![0u8; 8192];
+                .expect("multi-page PRP write");
+            let mut big_r = vec![0u8; transfer_bytes];
             drv.read_blocks(target_native_lba, &mut big_r)
-                .expect("8 KiB PRP1+PRP2 read");
+                .expect("multi-page PRP read");
             assert_eq!(big_r, big_w);
+
+            // TRIM / Dataset Management Deallocate on the middle range of blocks!
+            let trim_start = target_native_lba + 1;
+            let trim_count = (blocks_n as u32).saturating_sub(2).max(1);
+            drv.trim(trim_start, trim_count).expect("NVMe TRIM / DSM");
+
+            // Invalid TRIM bounds rejected.
+            assert_eq!(drv.trim(0, 0), Err(errno::ERR_INVAL));
+            assert_eq!(drv.trim(nsze, 1), Err(errno::ERR_INVAL));
+
+            let mut after_trim = vec![0xFFu8; transfer_bytes];
+            drv.read_blocks(target_native_lba, &mut after_trim)
+                .expect("read after TRIM");
+            // First block untouched, trimmed middle blocks zeroed, trailing block untouched!
+            assert_eq!(&after_trim[..native_lba_size], &big_w[..native_lba_size]);
+            let trim_off = native_lba_size;
+            let trim_end = trim_off + (trim_count as usize) * native_lba_size;
+            assert!(
+                after_trim[trim_off..trim_end].iter().all(|&b| b == 0),
+                "trimmed blocks must read back zeroed"
+            );
+            if trim_end < transfer_bytes {
+                assert_eq!(&after_trim[trim_end..], &big_w[trim_end..]);
+            }
         }
 
         // Clean controller shutdown (DeleteIoSq -> DeleteIoCq -> CC.SHN -> CC.EN=0).
         drv.shutdown_controller();
 
         stop.store(true, Ordering::Release);
-        let (flushes, sq_alive, cq_alive) = dev_thread.join().expect("mock controller thread");
+        let (flushes, prp_list_cmds, trim_cmds, sq_alive, cq_alive) =
+            dev_thread.join().expect("mock controller thread");
         assert_eq!(flushes, 1);
+        if expect_prp_list {
+            assert_eq!(prp_list_cmds, 3); // 64K write + 64K read + 64K post-TRIM read
+        }
+        assert_eq!(trim_cmds, 1);
         assert!(!sq_alive);
         assert!(!cq_alive);
 
@@ -754,11 +903,11 @@ mod tests {
 
     #[test]
     fn mock_mmio_nvme_512b_bringup_and_io_roundtrip() {
-        run_mock_nvme_roundtrip(512, 32, 63);
+        run_mock_nvme_roundtrip(512, 256, 63);
     }
 
     #[test]
     fn mock_mmio_nvme_4096b_bringup_and_rmw_roundtrip() {
-        run_mock_nvme_roundtrip(4096, 8, 3);
+        run_mock_nvme_roundtrip(4096, 32, 3);
     }
 }
