@@ -153,7 +153,7 @@ extern "C" fn el1_sync_handler(tf: &TrapFrame) -> ! {
 extern "C" fn el0_sync_handler(tf: &mut TrapFrame) {
     let ec = (tf.esr_el1 >> 26) & 0x3f;
     crate::kprintln!(
-        "[TRAP] EL0 sync exception (M1 hook): EC={:#x} ELR={:#018x} FAR={:#018x}",
+        "[TRAP] EL0 sync exception: EC={:#x} ELR={:#018x} FAR={:#018x}",
         ec,
         tf.elr_el1,
         tf.far_el1

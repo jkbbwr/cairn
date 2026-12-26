@@ -279,6 +279,7 @@ struct VCoreSlot {
     ctx: UserContext,
     state: VCoreState,
     running_on: Option<u32>,
+    last_cpu: Option<u32>,
 }
 
 struct DoorbellTarget {
@@ -965,10 +966,41 @@ impl KernelRuntime {
         };
 
         let mut chosen_pos = None;
+        // Pass 1: cache-warm affinity — prefer an SMT-isolated runnable VCore that last ran
+        // on this exact physical CPU so single-VCore domains (like `init`) don't bounce cores.
         for off in 0..n {
             let pos = (start + off) % n;
-            let (didx, _) = candidates[pos];
-            if is_smt_isolated(self.domains[didx].trust_tier) {
+            let (didx, vidx) = candidates[pos];
+            if self.domains[didx].vcores[vidx].last_cpu == Some(cpu_id)
+                && is_smt_isolated(self.domains[didx].trust_tier)
+            {
+                chosen_pos = Some(pos);
+                break;
+            }
+        }
+        // Pass 2: work-stealing — pick an SMT-isolated runnable VCore whose preferred core is
+        // not currently idle (or if we're Core 0 / multiple candidates exist). If the only
+        // runnable VCore belongs to another idle core, nudge that preferred core instead of
+        // bouncing the VCore cold onto our core.
+        if chosen_pos.is_none() {
+            let idle_mask = IDLE_SCHED_CORES.load(Ordering::Acquire);
+            for off in 0..n {
+                let pos = (start + off) % n;
+                let (didx, vidx) = candidates[pos];
+                if !is_smt_isolated(self.domains[didx].trust_tier) {
+                    continue;
+                }
+                if n == 1
+                    && cpu_id != 0
+                    && let Some(pref) = self.domains[didx].vcores[vidx].last_cpu
+                    && pref != cpu_id
+                    && (pref as usize) < MAX_CPUS
+                    && (idle_mask & (1u64 << pref)) != 0
+                {
+                    IDLE_SCHED_CORES.fetch_and(!(1u64 << pref), Ordering::AcqRel);
+                    crate::arch::send_ipi(pref);
+                    return None;
+                }
                 chosen_pos = Some(pos);
                 break;
             }
@@ -985,6 +1017,7 @@ impl KernelRuntime {
         let vspace_token = VSpaceToken::from_vspace(&dom.vspace);
         let vc = &mut dom.vcores[vidx];
         vc.running_on = Some(cpu_id);
+        vc.last_cpu = Some(cpu_id);
         let local_ctx = vc.ctx.clone();
         if (cpu_id as usize) < MAX_CPUS {
             self.core_running_tier[cpu_id as usize] = Some(tier);
@@ -1339,6 +1372,7 @@ impl KernelRuntime {
                 ctx,
                 state: VCoreState::Created,
                 running_on: None,
+                last_cpu: None,
             }],
             owned_frames,
             page_tables_freed: false,
@@ -1417,7 +1451,7 @@ impl KernelRuntime {
                     CAP_ENDPOINT,
                     CapKind::CapEndpoint,
                     ep_id,
-                    cap_rights::GRANT,
+                    cap_rights::READ | cap_rights::GRANT,
                     None,
                 )?;
             } else {
@@ -1439,7 +1473,7 @@ impl KernelRuntime {
                     CAP_ENDPOINT,
                     CapKind::CapEndpoint,
                     ep_id,
-                    cap_rights::READ,
+                    cap_rights::READ | cap_rights::GRANT,
                     None,
                 )?;
             }
@@ -2362,6 +2396,30 @@ impl KernelRuntime {
             }
         };
 
+        // Optional: if args[2] != 0, also bind the IPC group's shared CapEndpoint into that slot
+        // so the supervisor can transfer capabilities via OP_CAP_SEND/OP_CAP_RECV.
+        let ep_slot_raw = sqe.args[2] as u32;
+        if ep_slot_raw != 0 {
+            let ep_id = self.ipc_groups[gidx].endpoint_obj_id;
+            let ep_slot = CapId(ep_slot_raw);
+            let _ = self.domains[domain_idx].cspace.remove(ep_slot);
+            if let Err(e) = self.insert_cap_at(
+                domain_idx,
+                ep_slot,
+                CapKind::CapEndpoint,
+                ep_id,
+                cap_rights::READ | cap_rights::GRANT | cap_rights::REVOKE,
+                None,
+            ) {
+                let _ = self.domains[domain_idx].cspace.remove(db_cap);
+                let vs = &mut self.domains[domain_idx].vspace;
+                for p in 0..(2 + slab_pages) {
+                    let _ = vs.unmap_page(base_va + (p * PAGE_SIZE) as u64);
+                }
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+        }
+
         let caller_id = self.domains[domain_idx].id;
         if is_producer {
             self.ipc_groups[gidx].producer_domain_id = Some(caller_id);
@@ -3129,6 +3187,7 @@ impl KernelRuntime {
             ctx: UserContext::new(entry_va, stack_top_va, arg0),
             state: VCoreState::Runnable,
             running_on: None,
+            last_cpu: None,
         });
 
         let obj_id = ((target_id as u64) << 32) | (vcore_idx as u64);
@@ -4355,9 +4414,6 @@ fn smp_vcore_scheduler_loop(cpu_id: u32) -> ! {
                 telem.cpus[cpu_idx]
                     .current_domain_id
                     .store(0, Ordering::Relaxed);
-                telem.cpus[cpu_idx]
-                    .idle_ticks
-                    .fetch_add(1, Ordering::Relaxed);
                 telem.cpus[cpu_idx].ipi_count.store(
                     cpu.ipi_count.load(Ordering::Relaxed) as u64,
                     Ordering::Relaxed,
@@ -4369,10 +4425,19 @@ fn smp_vcore_scheduler_loop(cpu_id: u32) -> ! {
                 GLOBAL_QSBR_EPOCH.load(Ordering::Acquire),
                 Ordering::Release,
             );
+            let idle_start_ns = crate::arch::monotonic_ns();
             IDLE_SCHED_CORES.fetch_or(1u64 << cpu_idx, Ordering::AcqRel);
             crate::arch::enable_interrupts();
             crate::arch::wait_for_interrupt();
             IDLE_SCHED_CORES.fetch_and(!(1u64 << cpu_idx), Ordering::AcqRel);
+            let idle_ns = crate::arch::monotonic_ns()
+                .saturating_sub(idle_start_ns)
+                .max(1);
+            if let Some(telem) = crate::kmsg::sys_telemetry() {
+                telem.cpus[cpu_idx]
+                    .idle_ticks
+                    .fetch_add(idle_ns, Ordering::Relaxed);
+            }
             continue;
         };
 
@@ -4407,9 +4472,10 @@ fn smp_vcore_scheduler_loop(cpu_id: u32) -> ! {
         VSpace::activate_kernel();
 
         if let Some(telem) = crate::kmsg::sys_telemetry() {
+            let user_ns = exit_ns.saturating_sub(enter_ns).max(1);
             telem.cpus[cpu_idx]
                 .user_ticks
-                .fetch_add(1, Ordering::Relaxed);
+                .fetch_add(user_ns, Ordering::Relaxed);
         }
 
         // Re-acquire SCHED to commit register state, advance QSBR, and handle the trap/IRQ.
@@ -4447,9 +4513,12 @@ fn smp_vcore_scheduler_loop(cpu_id: u32) -> ! {
         rt.drain_qsbr_reclaimable();
 
         if let Some(telem) = crate::kmsg::sys_telemetry() {
+            let kern_ns = crate::arch::monotonic_ns()
+                .saturating_sub(exit_ns)
+                .max(1);
             telem.cpus[cpu_idx]
                 .kernel_ticks
-                .fetch_add(1, Ordering::Relaxed);
+                .fetch_add(kern_ns, Ordering::Relaxed);
         }
 
         if rt.domains[dom_idx].vcores[vcore_idx].state == VCoreState::Dead {

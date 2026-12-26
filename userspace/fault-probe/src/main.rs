@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-//! Cairn OS Milestone 3 userspace page-fault probe (`fault-probe`).
+//! Cairn OS userspace page-fault probe (`fault-probe`).
 //!
 //! Exercises both kernel-inline and userspace-pager page-fault handling:
 //! 1. Registers `[ANON_VA, ANON_VA + 4096)` via `OP_ANON_RANGE_ADD`, reads a fresh

@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-//! Cairn OS Milestone 1 userspace producer domain (`ping`).
+//! Cairn OS userspace IPC producer domain (`ping`).
 //!
 //! Exercises:
 //! - Direct zero-copy SPSC IPC over a shared `BufferSlab` (8 messages, 64-byte payload)

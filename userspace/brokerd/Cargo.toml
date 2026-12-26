@@ -1,0 +1,14 @@
+[package]
+name = "cairn-brokerd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "brokerd"
+path = "src/main.rs"
+
+[dependencies]
+cairn-abi.workspace = true
+cairn-rt.workspace = true
+cairn-svc.workspace = true

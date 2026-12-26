@@ -10,10 +10,10 @@ use cairn_abi::{CapId, PAGE_SIZE, TrustTier, kmsg_level};
 use crate::boottree::{parse_boot_tree, render_supervision_tree};
 use crate::editor::{CompletionContext, EditEvent, LineEditor};
 use crate::highlight::{
-    BOLD_CYAN, BOLD_GREEN, BOLD_MAGENTA, BOLD_RED, BOLD_WHITE, CYAN, DIM_GRAY, RESET, YELLOW,
-    split_kv_token,
+    BOLD_CYAN, BOLD_GREEN, BOLD_MAGENTA, BOLD_RED, BOLD_WHITE, CYAN, DIM_GRAY, MAGENTA, RESET,
+    YELLOW, split_kv_token,
 };
-use crate::top_ui::render_htop_header;
+use crate::top_ui::{probe_terminal_size_checked, render_htop_header_sized};
 use crate::{
     ShellDomainEntry, ShellHost, ShellSystemTelemetry, cap_kind_name, domain_state_name,
     errno_name, flight_event_name, format_cap_rights, iommu_kind_name, kmsg_subsys_name,
@@ -58,6 +58,7 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "ping",
     "http",
     "describe",
+    "edit",
     "test",
     "shutdown",
     "exit",
@@ -169,21 +170,38 @@ pub fn run_shell<H: ShellHost>(host: &mut H) -> ! {
 
         match editor.read_line(host, &ctx) {
             EditEvent::Submit(line) => {
-                exec_command_with_state(host, &mut state, &line);
+                if let ExecOutcome::ExitSession(code) =
+                    exec_command_internal(host, &mut state, &line)
+                {
+                    host.write_str(&format!(
+                        "{DIM_GRAY}cairn-sh: session exited (code {code}); supervisor restarting shell...{RESET}\n\n"
+                    ));
+                    state = ShellState::default();
+                    editor = LineEditor::new();
+                }
             }
             EditEvent::Cancel | EditEvent::Continue => {}
             EditEvent::Eof => {
-                host.write_str("cairn: EOF received, shutting down...\n");
-                host.shutdown(0);
+                host.write_str(&format!(
+                    "\n{DIM_GRAY}cairn-sh: session exited (EOF); supervisor restarting shell...{RESET}\n\n"
+                ));
+                state = ShellState::default();
+                editor = LineEditor::new();
             }
         }
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExecOutcome {
+    Continue,
+    ExitSession(u32),
+}
+
 /// Parse and execute a single command line against `host` using a fresh default [`ShellState`].
 pub fn exec_command<H: ShellHost>(host: &mut H, line: &str) {
     let mut state = ShellState::default();
-    exec_command_with_state(host, &mut state, line);
+    let _ = exec_command_internal(host, &mut state, line);
 }
 
 /// Parse and execute a single command line against `host` with persistent [`ShellState`].
@@ -192,9 +210,36 @@ pub fn exec_command_with_state<H: ShellHost>(
     state: &mut ShellState,
     line: &str,
 ) {
+    let _ = exec_command_internal(host, state, line);
+}
+
+fn try_run_standalone<H: ShellHost>(host: &mut H, name: &str, rest: &[String]) -> bool {
+    let arg_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+    match host.exec_program(name, &arg_refs) {
+        Ok(Some(0)) => true,
+        Ok(Some(code)) => {
+            host.write_str(&format!("{YELLOW}{name}:{RESET} exited with code {code}\n"));
+            true
+        }
+        Ok(None) => false,
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}{name}:{RESET} exec failed: {} ({e})\n",
+                errno_name(e)
+            ));
+            true
+        }
+    }
+}
+
+fn exec_command_internal<H: ShellHost>(
+    host: &mut H,
+    state: &mut ShellState,
+    line: &str,
+) -> ExecOutcome {
     let args = parse_args(line);
     let Some(cmd) = args.first().map(String::as_str) else {
-        return;
+        return ExecOutcome::Continue;
     };
     let rest = &args[1..];
 
@@ -209,14 +254,27 @@ pub fn exec_command_with_state<H: ShellHost>(
         "uptime" => cmd_uptime(host),
         "sysinfo" => cmd_sysinfo(host),
         "ps" => cmd_ps(host),
-        "top" => cmd_top(host),
-        "dmesg" => cmd_dmesg(host),
+        "top" => {
+            if !rest.is_empty() && try_run_standalone(host, "top", rest) {
+                return ExecOutcome::Continue;
+            }
+            cmd_top(host);
+        }
+        "dmesg" => {
+            if !try_run_standalone(host, "dmesg", rest) {
+                cmd_dmesg(host);
+            }
+        }
         "logs" => cmd_logs(host, rest),
         "sv" => cmd_sv(host, rest),
         "caps" => cmd_caps(host, rest),
         "trace" => cmd_trace(host, rest),
         "tap" => cmd_tap(host, rest),
-        "lspci" => cmd_lspci(host),
+        "lspci" => {
+            if !try_run_standalone(host, "lspci", rest) {
+                cmd_lspci(host);
+            }
+        }
         "iommu" => cmd_iommu(host),
         "blk" => cmd_blk(host, rest),
         "ls" => cmd_ls(host, state, rest),
@@ -240,7 +298,15 @@ pub fn exec_command_with_state<H: ShellHost>(
         "http" => cmd_http(host, rest),
         "describe" => cmd_describe(host, rest),
         "test" => cmd_test(host),
-        "shutdown" | "exit" => {
+        "exit" => {
+            let code = rest
+                .first()
+                .and_then(|s| parse_u64_auto(s).ok())
+                .map(|v| v as u32)
+                .unwrap_or(0);
+            return ExecOutcome::ExitSession(code);
+        }
+        "shutdown" => {
             let code = rest
                 .first()
                 .and_then(|s| parse_u64_auto(s).ok())
@@ -262,7 +328,7 @@ pub fn exec_command_with_state<H: ShellHost>(
                     let msg = format!(
                         "{BOLD_RED}cairn:{RESET} unknown command '{unknown}' (try 'help' or 'initrd')\n"
                     );
-                    host.write_str(&msg);
+                    host.write_str(msg.as_str());
                 }
                 Err(e) => {
                     host.write_str(&format!(
@@ -273,6 +339,7 @@ pub fn exec_command_with_state<H: ShellHost>(
             }
         }
     }
+    ExecOutcome::Continue
 }
 
 // --- Command Implementations ---
@@ -301,7 +368,7 @@ fn cmd_help<H: ShellHost>(host: &mut H) {
 
     let _ = writeln!(out, "  {BOLD_CYAN}Storage (cairn-store & /ext4 Interop){RESET}");
     let _ = writeln!(out, "    {BOLD_GREEN}use{RESET} [#label|k=v ...|clear]   Set or clear active tag scope in prompt");
-    let _ = writeln!(out, "    {BOLD_GREEN}ls{RESET} [#label|k=v...|/path]     Query store objects or list /boot, /ext4 dir");
+    let _ = writeln!(out, "    {BOLD_GREEN}ls{RESET} [-a|--tags|#tag|k=v|/path] Query store (hides #log unless -a), tags, or /dir");
     let _ = writeln!(out, "    {BOLD_GREEN}cat{RESET} <name|/path>             Print store object or /path file contents");
     let _ = writeln!(out, "    {BOLD_GREEN}put{RESET} <name> <text> [tags...]  Save store object (auto-tags active scope)");
     let _ = writeln!(out, "    {BOLD_GREEN}append{RESET} <name> <text>         Append text to an existing store object");
@@ -312,6 +379,7 @@ fn cmd_help<H: ShellHost>(host: &mut H) {
     let _ = writeln!(out, "    {BOLD_GREEN}rollback{RESET} <name>              Roll back store atomically to a snapshot");
     let _ = writeln!(out, "    {BOLD_GREEN}mkdir{RESET} </ext4/...>            Create a directory on RW /ext4 volume");
     let _ = writeln!(out, "    {BOLD_GREEN}write{RESET} </ext4/...> <text>     Write a file on RW /ext4 volume");
+    let _ = writeln!(out, "    {BOLD_GREEN}edit{RESET} <name|/ext4/...>        Interactive TUI editor (standalone edit.elf)");
     let _ = writeln!(out, "    {BOLD_GREEN}blk info{RESET}                     Block device capacity, IOMMU & FS summary");
     let _ = writeln!(out, "    {BOLD_GREEN}blk read{RESET} <lba>               Hex+ASCII dump of a 512-byte disk sector");
     let _ = writeln!(out, "    {BOLD_GREEN}hexdump{RESET} <path> [bytes]       Hex+ASCII dump of a file (default: 512B)\n");
@@ -329,7 +397,7 @@ fn cmd_help<H: ShellHost>(host: &mut H) {
     let _ = writeln!(out, "    {BOLD_GREEN}describe{RESET} <target>            Query service self-description (SVC_OP_DESCRIBE)\n");
 
     let _ = writeln!(out, "  {BOLD_CYAN}Shell & Keys{RESET}");
-    let _ = writeln!(out, "    {BOLD_GREEN}help{RESET}, {BOLD_GREEN}clear{RESET}, {BOLD_GREEN}echo{RESET}, {BOLD_GREEN}shutdown{RESET}, {BOLD_GREEN}exit{RESET}");
+    let _ = writeln!(out, "    {BOLD_GREEN}help{RESET}, {BOLD_GREEN}clear{RESET}, {BOLD_GREEN}echo{RESET}, {BOLD_GREEN}exit{RESET} (restart shell session), {BOLD_GREEN}shutdown{RESET} (power off OS)");
     let _ = writeln!(
         out,
         "    {DIM_GRAY}Keys: Tab=complete  →/Ctrl+F=accept hint  ↑/↓=history  Ctrl+R=search  Ctrl+L=clear{RESET}"
@@ -429,6 +497,8 @@ fn cmd_sv<H: ShellHost>(host: &mut H, args: &[String]) {
 }
 
 fn cmd_top<H: ShellHost>(host: &mut H) {
+    let probe = probe_terminal_size_checked(host);
+    let term_cols = probe.cols;
     let mut prev_telem: Option<ShellSystemTelemetry> = None;
     loop {
         let telem = host.system_telemetry();
@@ -437,7 +507,13 @@ fn cmd_top<H: ShellHost>(host: &mut H) {
         let mut frame = String::new();
         frame.push_str("\x1b[2J\x1b[H");
         if let Some(ref cur) = telem {
-            render_htop_header(cur, prev_telem.as_ref(), domains.len(), &mut frame);
+            render_htop_header_sized(
+                cur,
+                prev_telem.as_ref(),
+                domains.len(),
+                term_cols,
+                &mut frame,
+            );
             prev_telem = telem;
         } else {
             let info = host.sys_info();
@@ -457,18 +533,20 @@ fn cmd_top<H: ShellHost>(host: &mut H) {
                 format_uptime(ns)
             );
         }
-        let _ = writeln!(
-            frame,
-            "{DIM_GRAY}────────────────────────────────────────────────────────────────────────────────{RESET}"
-        );
+        frame.push_str(DIM_GRAY);
+        for _ in 0..term_cols {
+            frame.push('─');
+        }
+        frame.push_str(RESET);
+        frame.push('\n');
         format_domain_table(&domains, &mut frame);
         let _ = writeln!(
             frame,
-            "\n{DIM_GRAY}Refreshing every 500ms — press 'q' or Ctrl+C to exit{RESET}"
+            "\n{DIM_GRAY}Refreshing every 500ms ({term_cols} cols) — press 'q' or Ctrl+C to exit{RESET}"
         );
         host.write_str(&frame);
 
-        if poll_top_exit(host) {
+        if probe.exit_requested || poll_top_exit(host) {
             break;
         }
         host.wait_for_input_or_timeout(500);
@@ -985,16 +1063,22 @@ fn cmd_ls<H: ShellHost>(host: &mut H, state: &ShellState, args: &[String]) {
         }
     }
 
+    let mut show_all = false;
+    let mut show_tags_only = false;
     let mut arg_filters = Vec::with_capacity(args.len());
     for arg in args {
-        match parse_tag_token(arg) {
-            Some(pair) => arg_filters.push(pair),
-            None => {
-                host.write_str(&format!(
-                    "{BOLD_RED}ls:{RESET} invalid filter '{arg}' (use /path, #label, or key=val)\n"
-                ));
-                return;
-            }
+        match arg.as_str() {
+            "-a" | "--all" => show_all = true,
+            "-t" | "--tags" => show_tags_only = true,
+            _ => match parse_tag_token(arg) {
+                Some(pair) => arg_filters.push(pair),
+                None => {
+                    host.write_str(&format!(
+                        "{BOLD_RED}ls:{RESET} invalid filter '{arg}' (use -a, --tags, /path, #label, or key=val)\n"
+                    ));
+                    return;
+                }
+            },
         }
     }
 
@@ -1004,18 +1088,80 @@ fn cmd_ls<H: ShellHost>(host: &mut H, state: &ShellState, args: &[String]) {
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
 
+    let explicit_log_filter = merged.iter().any(|(k, v)| k == "tag" && v == "log");
+
     match host.store_query(&filter_refs) {
-        Ok(objs) => {
+        Ok(all_objs) => {
+            // Build compact tag summary counts across matching objects.
+            let mut tag_counts: Vec<(String, usize)> = Vec::new();
+            for obj in &all_objs {
+                for (k, v) in &obj.tags {
+                    if k == "name" || k == "created_at" || k == "seq" {
+                        continue;
+                    }
+                    let label = format_tag_pair(k, v);
+                    if let Some((_, cnt)) = tag_counts.iter_mut().find(|(t, _)| *t == label) {
+                        *cnt += 1;
+                    } else {
+                        tag_counts.push((label, 1));
+                    }
+                }
+            }
+            tag_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+            if show_tags_only {
+                let mut out = String::new();
+                let _ = writeln!(out, "{BOLD_WHITE}cairn-store Tag Index ({} objects):{RESET}", all_objs.len());
+                if tag_counts.is_empty() {
+                    let _ = writeln!(out, "  {DIM_GRAY}(no tags yet — use 'put <name> <text> #label'){RESET}");
+                } else {
+                    for (tag, count) in &tag_counts {
+                        let _ = writeln!(out, "  {BOLD_MAGENTA}{:<24}{RESET} {:>4} object(s)", tag, count);
+                    }
+                }
+                host.write_str(&out);
+                return;
+            }
+
+            // Hide internal `#log` segments by default unless `-a` or explicit `#log` filter.
+            let mut hidden_logs = 0usize;
+            let mut visible: Vec<&crate::ShellStoreObj> = Vec::with_capacity(all_objs.len());
+            for obj in &all_objs {
+                let is_log = obj.tags.iter().any(|(k, v)| k == "tag" && v == "log");
+                if is_log && !show_all && !explicit_log_filter {
+                    hidden_logs += 1;
+                    continue;
+                }
+                visible.push(obj);
+            }
+
+            const DEFAULT_LS_LIMIT: usize = 25;
+            let truncated = if !show_all && visible.len() > DEFAULT_LS_LIMIT {
+                let extra = visible.len() - DEFAULT_LS_LIMIT;
+                let start = visible.len() - DEFAULT_LS_LIMIT;
+                visible.drain(..start);
+                extra
+            } else {
+                0
+            };
+
             let mut out = String::new();
             let _ = writeln!(
                 out,
                 "{BOLD_WHITE}{:<20} {:>8} {:>5}  {:<7} {}{RESET}",
                 "NAME", "SIZE", "GEN", "FLAGS", "TAGS"
             );
-            if objs.is_empty() {
-                let _ = writeln!(out, "  {DIM_GRAY}(no matching objects){RESET}");
+            if visible.is_empty() {
+                if hidden_logs > 0 {
+                    let _ = writeln!(
+                        out,
+                        "  {DIM_GRAY}(no user objects; {hidden_logs} #log segment(s) hidden — try 'ls #log' or 'ls -a'){RESET}"
+                    );
+                } else {
+                    let _ = writeln!(out, "  {DIM_GRAY}(no matching objects){RESET}");
+                }
             } else {
-                for obj in &objs {
+                for obj in &visible {
                     let size_str = format_human_size(obj.size);
                     let flags_col = if obj.sealed {
                         format!("{YELLOW}{:<7}{RESET}", "SEALED")
@@ -1029,6 +1175,25 @@ fn cmd_ls<H: ShellHost>(host: &mut H, state: &ShellState, args: &[String]) {
                         obj.name, size_str, obj.generation, flags_col, tags_col
                     );
                 }
+                if truncated > 0 {
+                    let _ = writeln!(
+                        out,
+                        "{DIM_GRAY}... {truncated} older object(s) omitted — narrow with 'ls #tag', 'use #tag', or 'ls -a'{RESET}"
+                    );
+                }
+            }
+            if merged.is_empty() && (!tag_counts.is_empty() || hidden_logs > 0) {
+                let _ = write!(out, "{DIM_GRAY}Tags:{RESET}");
+                for (tag, cnt) in tag_counts.iter().take(6) {
+                    let _ = write!(out, " {MAGENTA}{tag}{RESET}{DIM_GRAY}({cnt}){RESET}");
+                }
+                if hidden_logs > 0 {
+                    let _ = write!(
+                        out,
+                        "  {DIM_GRAY}[{hidden_logs} #log hidden — 'ls -a' or 'ls --tags']{RESET}"
+                    );
+                }
+                out.push('\n');
             }
             host.write_str(&out);
         }
@@ -2304,6 +2469,7 @@ mod tests {
         fail_ping_seq: Option<u16>,
         telemetry_frames: VecDeque<ShellSystemTelemetry>,
         auto_quit_top_after_waits: usize,
+        wait_calls: usize,
         kmsg_entries: Vec<ShellKmsgEntry>,
         kmsg_dropped: u64,
         service_logs: Vec<(String, Vec<String>)>,
@@ -2398,6 +2564,7 @@ mod tests {
                 fail_ping_seq: None,
                 telemetry_frames: VecDeque::new(),
                 auto_quit_top_after_waits: 0,
+                wait_calls: 0,
                 kmsg_entries: Vec::new(),
                 kmsg_dropped: 0,
                 service_logs: Vec::new(),
@@ -2417,12 +2584,24 @@ mod tests {
         }
 
         fn write_str(&mut self, s: &str) {
+            const MAX_TX_BYTES: usize = 4 * 1024 * 1024;
+            assert!(
+                self.tx.len().saturating_add(s.len()) <= MAX_TX_BYTES,
+                "MockHost tx exceeded {MAX_TX_BYTES} bytes — runaway output loop in test"
+            );
             self.tx.push_str(s);
         }
 
         fn wait_for_input_or_timeout(&mut self, timeout_ms: u64) {
+            const MAX_WAITS: usize = 10_000;
+            self.wait_calls += 1;
+            assert!(
+                self.wait_calls <= MAX_WAITS,
+                "MockHost wait_for_input_or_timeout exceeded {MAX_WAITS} calls — infinite loop in test"
+            );
             self.now_ns += timeout_ms * 1_000_000;
-            if self.auto_quit_top_after_waits > 0 {
+            // Only count top's frame-refresh waits (>= 100 ms), not short VT100 probe polls.
+            if timeout_ms >= 100 && self.auto_quit_top_after_waits > 0 {
                 self.auto_quit_top_after_waits -= 1;
                 if self.auto_quit_top_after_waits == 0 {
                     self.rx.push_back(b'q');

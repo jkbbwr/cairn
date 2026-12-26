@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-//! Cairn OS Milestone 3 userspace VirtIO-PCI 1.0 Modern Block Driver (`virtio-blk`).
+//! Cairn OS userspace VirtIO-PCI 1.0 Modern Block Driver (`virtio-blk`).
 //!
 //! Exercises end-to-end hardware DMA isolation from userspace:
 //! 1. Enumerates PCIe devices via `OP_PCI_ENUM_INFO` and locates `virtio-blk-pci`.

@@ -10,6 +10,11 @@
 //!   `cairn_fs::BlockReader` and `cairn_fs::BlockDevice`.
 //! - [`tty`]: Out-of-process serial console / TTY service protocol (`tty-svc`,
 //!   `cairn.tty.v1`) with [`TtyServiceClient`].
+//! - [`proc`]: Standalone program launch and supervisor I/O protocol
+//!   (`cairn.proc.v1`) with [`LaunchHeader`], [`LaunchGrant`], [`LaunchView`],
+//!   [`ProcClient`], and [`ProcStdout`].
+//! - [`broker`]: Out-of-process service registry and capability broker protocol
+//!   (`brokerd.elf`, `cairn.broker.v1`) with [`BrokerRecord`] and [`BrokerClient`].
 
 #[cfg(test)]
 extern crate std;
@@ -22,9 +27,20 @@ extern crate std;
 pub const SVC_OP_DESCRIBE: u16 = 0xFFFF;
 
 pub mod blk;
+pub mod broker;
+pub mod proc;
 pub mod tty;
 
 pub use blk::{
     BLK_SVC_SHUTDOWN_MARKER, BlkServiceClient, RemoteBlockDevice, blk_op,
+};
+pub use broker::{
+    BROKER_NAME_MAX, BROKER_PROTO_MAX, BROKER_RECORD_SIZE, BROKER_SHUTDOWN_MARKER,
+    BrokerClient, BrokerRecord, broker_op,
+};
+pub use proc::{
+    LAUNCH_FLAG_INTERACTIVE, LAUNCH_MAGIC, LAUNCH_MAX_ARGS, LAUNCH_MAX_GRANTS,
+    LAUNCH_SLAB_SLOT_IDX, LaunchGrant, LaunchHeader, LaunchView, PROC_DATA_SLOT_IDX,
+    PROC_REQ_SLOT_IDX, ProcClient, ProcStdout, encode_launch_block, proc_op,
 };
 pub use tty::{TTY_SVC_SHUTDOWN_MARKER, TtyServiceClient, tty_op};

@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-//! Cairn OS Milestone 7 SMP & FPU/SIMD isolation probe (`smp-probe`).
+//! Cairn OS SMP & FPU/SIMD isolation probe (`smp-probe`).
 //!
 //! Verifies:
 //! 1. **FPU / SIMD register isolation across preemptions**: VCore 0 and VCore 1 run

@@ -16,14 +16,131 @@ use crate::highlight::{
     BOLD_CYAN, BOLD_GREEN, BOLD_MAGENTA, BOLD_WHITE, CYAN, DIM_GRAY, GREEN, MAGENTA, RED, RESET,
     YELLOW,
 };
-use crate::{ShellCpuStat, ShellSystemTelemetry, cpu_role_tag, iommu_kind_name};
+use crate::{ShellCpuStat, ShellHost, ShellSystemTelemetry, cpu_role_tag, iommu_kind_name};
 
-/// Number of `|` bar cells inside each per-CPU meter (`XX[bar 100.0% SQPOLL]`).
-const CPU_BAR_WIDTH: usize = 21;
+/// Default terminal width when VT100 `DSR 6` probing is unavailable (headless / tests).
+pub const DEFAULT_TERM_COLS: usize = 80;
+/// Default terminal height when VT100 `DSR 6` probing is unavailable.
+pub const DEFAULT_TERM_ROWS: usize = 24;
 
-/// Inner character width of the left-hand `Mem[...]` / `Slb[...]` / `Qsb[...]` bars.
-/// Matches the 39-char visible width of one CPU column (`Mem[` + 34 + `]` = 39).
-const RESOURCE_INNER_WIDTH: usize = 34;
+/// Result of probing the terminal dimensions over serial (`ESC[6n`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalProbe {
+    pub cols: usize,
+    pub rows: usize,
+    /// True if the user pressed an exit key (`q`, `Q`, or `Ctrl+C`) while probing.
+    pub exit_requested: bool,
+}
+
+/// Probe the live terminal dimensions `(cols, rows)` over a raw serial console using the
+/// standard VT100 cursor-position query (`ESC[s ESC[999;999H ESC[6n ESC[u`).
+///
+/// Falls back cleanly to `(80, 24)` if the peer does not respond within 60 ms.
+/// If an exit key (`q`, `Q`, or `Ctrl+C`) arrives outside a CSI reply, probing stops
+/// immediately and sets `exit_requested = true` so callers never swallow a user quit.
+pub fn probe_terminal_size_checked<H: ShellHost>(host: &mut H) -> TerminalProbe {
+    // Save cursor, jump to bottom-right corner, request DSR 6 cursor position, restore cursor.
+    host.write_str("\x1b[s\x1b[999;999H\x1b[6n\x1b[u");
+
+    let start = host.monotonic_ns();
+    let deadline = start.saturating_add(60_000_000); // 60 ms
+    let mut seq = [0u8; 32];
+    let mut len = 0usize;
+    let mut in_csi = false;
+    let mut exit_requested = false;
+
+    const MAX_PROBE_POLLS: usize = 16;
+    let mut polls = 0usize;
+
+    loop {
+        while let Some(b) = host.read_byte() {
+            if !in_csi {
+                if b == 0x1B {
+                    in_csi = true;
+                    len = 0;
+                } else if matches!(b, b'q' | b'Q' | 0x03) {
+                    return TerminalProbe {
+                        cols: DEFAULT_TERM_COLS,
+                        rows: DEFAULT_TERM_ROWS,
+                        exit_requested: true,
+                    };
+                }
+                continue;
+            }
+            if len == 0 {
+                if b == b'[' {
+                    seq[0] = b;
+                    len = 1;
+                } else {
+                    in_csi = false;
+                    if matches!(b, b'q' | b'Q' | 0x03) {
+                        exit_requested = true;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if len < seq.len() {
+                seq[len] = b;
+                len += 1;
+            }
+            if b == b'R' {
+                if let Some((rows, cols)) = parse_cpr_response(&seq[1..len - 1]) {
+                    return TerminalProbe {
+                        cols: cols.clamp(80, 240),
+                        rows: rows.clamp(24, 120),
+                        exit_requested,
+                    };
+                }
+                in_csi = false;
+                len = 0;
+            } else if !b.is_ascii_digit() && b != b';' {
+                in_csi = false;
+                len = 0;
+                if matches!(b, b'q' | b'Q' | 0x03) {
+                    exit_requested = true;
+                    break;
+                }
+            }
+        }
+        if exit_requested {
+            break;
+        }
+        let now = host.monotonic_ns();
+        polls += 1;
+        if now >= deadline || polls >= MAX_PROBE_POLLS {
+            break;
+        }
+        host.wait_for_input_or_timeout(10);
+    }
+
+    TerminalProbe {
+        cols: DEFAULT_TERM_COLS,
+        rows: DEFAULT_TERM_ROWS,
+        exit_requested,
+    }
+}
+
+/// Probe the live terminal dimensions `(cols, rows)` over a raw serial console using the
+/// standard VT100 cursor-position query (`ESC[s ESC[999;999H ESC[6n ESC[u`).
+///
+/// Falls back cleanly to `(80, 24)` if the peer does not respond within 60 ms.
+pub fn probe_terminal_size<H: ShellHost>(host: &mut H) -> (usize, usize) {
+    let probe = probe_terminal_size_checked(host);
+    (probe.cols, probe.rows)
+}
+
+/// Parses `<rows>;<cols>` from a VT100 Cursor Position Report (`ESC[<rows>;<cols>R`).
+pub fn parse_cpr_response(body: &[u8]) -> Option<(usize, usize)> {
+    let s = core::str::from_utf8(body).ok()?;
+    let (r_str, c_str) = s.split_once(';')?;
+    let rows = r_str.parse::<usize>().ok()?;
+    let cols = c_str.parse::<usize>().ok()?;
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    Some((rows, cols))
+}
 
 /// Format monotonic nanoseconds as `HH:MM:SS` for the `htop` header uptime field.
 pub fn format_hms(uptime_ns: u64) -> String {
@@ -46,15 +163,35 @@ pub fn render_htop_header(
     visible_domains: usize,
     out: &mut String,
 ) {
+    render_htop_header_sized(cur, prev, visible_domains, DEFAULT_TERM_COLS, out);
+}
+
+/// Render Cairn's `htop`-style header dynamically scaled to `term_cols` columns
+/// (`>= 80`), matching your live terminal window width over serial.
+pub fn render_htop_header_sized(
+    cur: &ShellSystemTelemetry,
+    prev: Option<&ShellSystemTelemetry>,
+    visible_domains: usize,
+    term_cols: usize,
+    out: &mut String,
+) {
+    let cols = term_cols.clamp(DEFAULT_TERM_COLS, 240);
+    // Each of the 2 columns has width `(cols - 2) / 2` (39 at 80 cols).
+    let col_w = (cols - 2) / 2;
+    // `XX[` (3) + bar + ` 100.0% SQPOLL]` (15) = 18 overhead chars -> 21 bar cells at 80 cols.
+    let cpu_bar_w = col_w.saturating_sub(18).max(10);
+    // `Mem[` (4) + inner + `]` (1) = 5 overhead chars -> 34 inner cells at 80 cols.
+    let res_inner_w = col_w.saturating_sub(5).max(24);
+
     // 1. 2-column per-CPU utilization meters (classic htop left/right column split).
     let online_cpus: Vec<&ShellCpuStat> = cur.cpus.iter().filter(|c| c.online).collect();
     if !online_cpus.is_empty() {
         let half = online_cpus.len().div_ceil(2);
         for row in 0..half {
-            render_cpu_meter(online_cpus[row], prev, out);
+            render_cpu_meter(online_cpus[row], prev, cpu_bar_w, out);
             if let Some(right_cpu) = online_cpus.get(row + half) {
                 out.push_str("  ");
-                render_cpu_meter(right_cpu, prev, out);
+                render_cpu_meter(right_cpu, prev, cpu_bar_w, out);
             }
             out.push('\n');
         }
@@ -84,6 +221,7 @@ pub fn render_htop_header(
         YELLOW,
         cur.total_frames,
         &mem_label,
+        res_inner_w,
         out,
     );
     let _ = writeln!(
@@ -99,7 +237,7 @@ pub fn render_htop_header(
         format_human_size(total_bytes)
     );
     let ops_per_sec = compute_ops_per_sec(cur, prev);
-    render_slab_bar(cur, &slb_label, out);
+    render_slab_bar(cur, &slb_label, res_inner_w, out);
     let _ = writeln!(
         out,
         "  {BOLD_CYAN}Rings:{RESET} {BOLD_WHITE}{}{RESET} | {BOLD_CYAN}SQPOLL:{RESET} {BOLD_WHITE}{}{RESET} ({BOLD_GREEN}{ops_per_sec}/s{RESET}) | {BOLD_CYAN}Traps:{RESET} {BOLD_WHITE}{}{RESET}",
@@ -117,6 +255,7 @@ pub fn render_htop_header(
         MAGENTA,
         cur.total_frames,
         &qsb_label,
+        res_inner_w,
         out,
     );
     let _ = writeln!(
@@ -128,7 +267,12 @@ pub fn render_htop_header(
     );
 }
 
-fn render_cpu_meter(cpu: &ShellCpuStat, prev: Option<&ShellSystemTelemetry>, out: &mut String) {
+fn render_cpu_meter(
+    cpu: &ShellCpuStat,
+    prev: Option<&ShellSystemTelemetry>,
+    cpu_bar_w: usize,
+    out: &mut String,
+) {
     let (user, kern, sqpoll, idle) = match prev
         .and_then(|p| p.cpus.iter().find(|pc| pc.cpu_id == cpu.cpu_id))
     {
@@ -157,8 +301,8 @@ fn render_cpu_meter(cpu: &ShellCpuStat, prev: Option<&ShellSystemTelemetry>, out
     let pct_whole = tenths / 10;
     let pct_frac = tenths % 10;
 
-    let (u_cells, k_cells, s_cells) = allocate_3_bars(user, kern, sqpoll, total, CPU_BAR_WIDTH);
-    let empty_cells = CPU_BAR_WIDTH.saturating_sub(u_cells + k_cells + s_cells);
+    let (u_cells, k_cells, s_cells) = allocate_3_bars(user, kern, sqpoll, total, cpu_bar_w);
+    let empty_cells = cpu_bar_w.saturating_sub(u_cells + k_cells + s_cells);
 
     let role = cpu_role_tag(cpu.role);
     let role_color = cpu_role_color(cpu.role);
@@ -176,9 +320,14 @@ fn render_cpu_meter(cpu: &ShellCpuStat, prev: Option<&ShellSystemTelemetry>, out
     );
 }
 
-fn render_slab_bar(cur: &ShellSystemTelemetry, label: &str, out: &mut String) {
+fn render_slab_bar(
+    cur: &ShellSystemTelemetry,
+    label: &str,
+    res_inner_w: usize,
+    out: &mut String,
+) {
     let _ = write!(out, "{BOLD_CYAN}Slb{RESET}[");
-    let bar_w = RESOURCE_INNER_WIDTH.saturating_sub(label.len() + 1);
+    let bar_w = res_inner_w.saturating_sub(label.len() + 1);
     if bar_w > 0 {
         let mut cyan_cells = if cur.total_frames > 0 && cur.slab_frames > 0 {
             let scaled = (((cur.slab_frames as u128) * (bar_w as u128)
@@ -219,10 +368,11 @@ fn render_two_segment_bar(
     second_color: &str,
     total: u64,
     label: &str,
+    res_inner_w: usize,
     out: &mut String,
 ) {
     let _ = write!(out, "{name_color}{name}{RESET}[");
-    let bar_w = RESOURCE_INNER_WIDTH.saturating_sub(label.len() + 1);
+    let bar_w = res_inner_w.saturating_sub(label.len() + 1);
     if bar_w > 0 {
         let (c1, c2, _) = allocate_3_bars(first_val, second_val, 0, total, bar_w);
         let empty = bar_w.saturating_sub(c1 + c2);

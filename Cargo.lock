@@ -17,10 +17,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-brokerd"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-svc",
+]
+
+[[package]]
 name = "cairn-core"
 version = "0.1.0"
 dependencies = [
  "cairn-abi",
+]
+
+[[package]]
+name = "cairn-dmesg"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-svc",
+]
+
+[[package]]
+name = "cairn-edit"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-std",
+ "cairn-svc",
 ]
 
 [[package]]
@@ -82,6 +110,15 @@ dependencies = [
  "cairn-abi",
  "cairn-fs",
  "cairn-store",
+]
+
+[[package]]
+name = "cairn-lspci"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-svc",
 ]
 
 [[package]]
@@ -177,6 +214,17 @@ version = "0.1.0"
 dependencies = [
  "cairn-abi",
  "cairn-rt",
+]
+
+[[package]]
+name = "cairn-top"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-sh",
+ "cairn-std",
+ "cairn-svc",
 ]
 
 [[package]]

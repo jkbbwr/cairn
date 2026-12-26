@@ -16,7 +16,8 @@ This guide gets you from zero to shipping native Rust and C/Zig domains, zero-co
 4. [Tutorial 3: Zero-Copy SPSC IPC & Capabilities (`Cap`, `SlabLease`, `ZeroCopySender`)](#4-tutorial-3-zero-copy-spsc-ipc--capabilities-cap-slablease-zerocopysender)
 5. [Tutorial 4: Pathless Storage (`cairn-store`) & `ext4` Interop](#5-tutorial-4-pathless-storage-cairn-store--ext4-interop)
 6. [Tutorial 5: Supervision Trees (`boot.tree`) & Live Observability](#6-tutorial-5-supervision-trees-boottree--live-observability)
-7. [Essential Userland Software Roadmap](#7-essential-userland-software-roadmap)
+7. [Tutorial 6: Standalone CLI/TUI Programs, Service Brokering & `#bin` Apps](#7-tutorial-6-standalone-clitui-programs-service-brokering--bin-apps)
+8. [Essential Userland Software Roadmap](#8-essential-userland-software-roadmap)
 
 ---
 
@@ -75,9 +76,9 @@ Cairn splits userspace libraries into three clean layers so you only pay for wha
   +-----------------------------------------------------------------------------------+
   | TIER 2: Native Services, Storage, Networking & Opt-In Compat                      |
   |                                                                                   |
-  |  cairn-store        cairn-svc / blk-svc   cairn-net           cairn-posix         |
-  |  (CoW objects,      (Out-of-process       (VirtioNetDriver,   (Opt-in Level-1     |
-  |   tags, O(1) snap)   BlkServiceClient)     NetStack)           POSIX fd sandbox)  |
+  |  cairn-store        cairn-svc             cairn-net           cairn-posix         |
+  |  (CoW objects,      (blk, tty, brokerd,   (VirtioNetDriver,   (Opt-in Level-1     |
+  |   tags, O(1) snap)   cairn.proc.v1 RPC)    NetStack)           POSIX fd sandbox)  |
   |                                                                                   |
   |  cairn-ext4 & cairn-fs (RW ext4 & FAT interop)     cairn-sh (fish-like shell)     |
   +-----------------------------------------------------------------------------------+
@@ -721,18 +722,19 @@ Here is the real `boot.tree` schema supported by `cairn_sh::boottree::parse_boot
 # Nested blocks define strict MemoryQuota, TrustTier, and CDT revocation boundaries.
 
 supervisor init tier=system {
+    # Auto-booted core system services (brokerd + out-of-process UART console)
+    service brokerd elf=brokerd.elf tier=system quota=4M restart=on-fault
+    service tty0 elf=tty-svc.elf tier=system quota=4M restart=on-fault
+
     # PCI hardware matching: vendor:device (1af4:1042 = VirtIO-Blk, 1af4:1041 = VirtIO-Net)
     service blk0 elf=blk-svc.elf tier=system quota=4M match=pci:1af4:1042 restart=on-fault
     service net0 elf=virtio-net.elf tier=system quota=4M match=pci:1af4:1041 optional=true
 
     supervisor demo-sv tier=user quota=12M {
         service fault-probe elf=fault-probe.elf tier=user quota=4M autostart=false
+        service smp-probe   elf=smp-probe.elf   tier=user quota=4M autostart=false
         service ping        elf=ping.elf        tier=user quota=4M autostart=false
         service pong        elf=pong.elf        tier=user quota=4M autostart=false
-    }
-
-    supervisor sandbox-sv tier=untrusted quota=8M {
-        service parser elf=untrusted-parser.elf tier=untrusted quota=4M restart=never autostart=false
     }
 }
 ```
@@ -789,17 +791,260 @@ All inspection commands operate strictly on domains reachable from your shell's 
 
 ---
 
-## 7. Essential Userland Software Roadmap
+## 7. Tutorial 6: Standalone CLI/TUI Programs, Service Brokering & `#bin` Apps
 
-With the microkernel, `cairn-std`, `cairn-sys`, `cairn-store`, `cairn-net`, `cairn-svc`, `cairn-posix`, and `cairn-sh` in place, here are the highest-leverage userland components Cairn needs next—designed natively for capabilities and zero-copy rings rather than blind POSIX ports:
+Cairn's pure-userland execution model runs everyday CLI tools (`dmesg.elf`, `lspci.elf`, `top.elf`) and interactive TUI apps (`edit.elf`) as **standalone ELF64 domains** in their own isolated `VSpace`, talking to the supervisor over zero-copy SPSC rings (`cairn.proc.v1`), while core services (`brokerd`, `tty0`) auto-boot from `boot.tree` and expose typed SPSC protocols (`cairn.broker.v1`, `cairn.tty.v1`).
 
-1. **Modal Text Editor & Pager (`cairn-ed` / `cairn-less`)**
-   - Pure-Rust ANSI/VT100 terminal editor built on `cairn-std` + `DemandZeroHeap`.
-   - Edits `cairn-store` objects directly (auto-creating a safety CoW snapshot before write and committing via transactional `ObjectHandle::update()`) as well as `/ext4` files.
+### 7.1 Building Standalone Pure-Cairn CLI & TUI Programs (`cairn.proc.v1` / `ProcClient`)
 
-2. **Service Directory & Capability Broker (`svc-broker`)**
-   - A small `System`-tier supervisor child that wires `needs=` and `caps=` edges declared in `boot.tree` using `OP_CAP_SEND` / `OP_CAP_RECV` escrow.
-   - Replaces ambient Unix domain socket paths (`/var/run/*.sock`) with audited, attenuated per-client `RingEndpoint` + `BufferSlab` wiring.
+When `cairn-sh` runs a standalone binary such as `dmesg.elf`, `lspci.elf`, `top.elf`, or `edit.elf`, the supervisor spawns it in an isolated `VSpace` as `SPAWN_ROLE_IPC_PRODUCER` (`boot.is_producer == 1`) with:
+
+- **ZERO Ring-0 `OP_CONSOLE_*` calls** — all terminal output and interactive keystrokes flow through the supervisor's SPSC ring (`WRITE_STDOUT` / `READ_STDIN`).
+- **ZERO direct disk, PCI, or IOMMU authority** — storage and file access flow through capability-scoped `STORE_GET`/`STORE_PUT` and `FS_READ`/`FS_WRITE` RPCs mediated by the supervisor.
+- **Zero-copy shared `BufferSlab` (16 slots)** — slot `0` (`PROC_REQ_SLOT_IDX`) carries request payloads (stdout, stdin, object names, paths), slot `1` (`PROC_DATA_SLOT_IDX`) carries object/file data, and slot `15` (`LAUNCH_SLAB_SLOT_IDX`) carries the read-only launch block.
+
+#### Shared Slab Slot 15 (`LAUNCH_SLAB_SLOT_IDX`) Layout
+
+Before starting the child VCore, the supervisor calls `cairn_svc::encode_launch_block()` to populate shared `BufferSlab` slot `15` (`LAUNCH_SLAB_SLOT_IDX`):
+
+```text
+Shared BufferSlab Slot 15 (LAUNCH_SLAB_SLOT_IDX = 15)
+┌────────────────────────────────────────────────────────────────────────────┐
+│ Offset 0..208: LaunchHeader (#[repr(C)], 208 bytes, 0 padding)             │
+│   magic       : u32 = 0x4341_524E ("CARN" big-endian ASCII)                │
+│   flags       : u32 (bit 0 = LAUNCH_FLAG_INTERACTIVE)                      │
+│   argc        : u32 (0..=LAUNCH_MAX_ARGS = 16)                             │
+│   grant_count : u32 (0..=LAUNCH_MAX_GRANTS = 8)                            │
+│   arg_offsets : [u16; 16]  (byte offset of arg i from start of slot 15)    │
+│   arg_lens    : [u16; 16]  (UTF-8 byte length of arg i)                    │
+│   grants      : [LaunchGrant; 8]  (each 16B: { tag: u32, grant_id: u32,    │
+│                                                seq_token: u64 })           │
+├────────────────────────────────────────────────────────────────────────────┤
+│ Offset 208..N: Contiguous UTF-8 argument bytes                             │
+│   [ arg[0] bytes ][ arg[1] bytes ] ... [ arg[argc-1] bytes ]               │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+#### `cairn.proc.v1` Wire Opcodes (`cairn_svc::proc_op`)
+
+| Opcode | ID | `ProcClient` Method | Slab Slots Used | Purpose |
+|---|---:|---|---|---|
+| `WRITE_STDOUT` | `1` | `write_stdout`, `write_str`, `stdout(&mut sys)` | Slot 0 (`PROC_REQ_SLOT_IDX`) | Chunked write to supervisor stdout (`ProcStdout` implements `core::fmt::Write`) |
+| `READ_STDIN` | `2` | `read_stdin(&mut sys, &mut buf)` | Slot 0 (`PROC_REQ_SLOT_IDX`) | Non-blocking interactive stdin read (`0` bytes if empty) |
+| `STORE_GET` | `3` | `store_get(&mut sys, name, &mut out)` | Slot 0 (name) → Slot 1 (data) | Read a named `cairn-store` object |
+| `STORE_PUT` | `4` | `store_put(&mut sys, name, data)` | Slot 0 (name), Slot 1 (data) | Write or create a named `cairn-store` object |
+| `FS_READ` | `5` | `fs_read(&mut sys, path, &mut out)` | Slot 0 (path) → Slot 1 (data) | Read a `/ext4/...` or `/boot/...` file |
+| `FS_WRITE` | `6` | `fs_write(&mut sys, path, data)` | Slot 0 (path), Slot 1 (data) | Write a `/ext4/...` file |
+| `EXIT` | `7` | `exit(&mut sys, code)` | None (`args[0] = code`) | Signal clean termination with exit code before parking |
+
+#### Receiving Pre-Staged Capability Grants at Launch (`OP_CAP_SEND` → `OP_CAP_RECV`)
+
+When a supervisor wants to delegate a specific capability (such as a device cap, scoped service ring, or memory object) to a standalone program at launch, it escrows the capability via `OP_CAP_SEND` on the child's `CapEndpoint` and records the returned `(tag, grant_id, seq_token)` inside `LaunchHeader.grants[]`. On startup, the child claims each grant into a chosen local CSpace slot using `proc.claim_grant(...)`, which submits `OP_CAP_RECV` with `args = [grant.grant_id, dst_slot, grant.seq_token, 0]`:
+
+```rust
+const CLAIMED_SLOT: CapId = CapId(32);
+
+if let Some(grant) = proc.grant(0) {
+    let cap: CapId = proc.claim_grant(&mut sys, grant, CLAIMED_SLOT, 1)?;
+    // `cap` is now active at local slot `@32` with the supervisor's attenuated rights.
+}
+```
+
+#### Complete Minimal Standalone Program (`#![no_std]`, `#![no_main]`)
+
+Drop this into a new workspace binary crate (with `cairn-rt` and `cairn-svc` in `Cargo.toml` and the standard `build.rs` from Tutorial 1). See [`userspace/dmesg/src/main.rs`](../userspace/dmesg/src/main.rs) and [`userspace/edit/src/main.rs`](../userspace/edit/src/main.rs) for full production examples.
+
+```rust
+#![no_std]
+#![no_main]
+
+use core::fmt::Write as _;
+use core::panic::PanicInfo;
+
+use cairn_rt::{CapId, UserBootstrap, enter_flags, ring_enter};
+use cairn_svc::ProcClient;
+
+const CLAIMED_GRANT_SLOT: CapId = CapId(32);
+
+fn park_forever() -> ! {
+    loop {
+        let _ = ring_enter(enter_flags::WAIT, 1, 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text._start")]
+pub extern "C" fn _start(boot_ptr: usize) -> ! {
+    let boot = unsafe { UserBootstrap::from_entry_arg(boot_ptr) };
+    let mut sys = unsafe { boot.system_ring() };
+
+    // Attach to the supervisor's SPSC ring, shared BufferSlab, doorbell, and CapEndpoint.
+    let Some(mut proc) = (unsafe { ProcClient::from_bootstrap(&boot) }) else {
+        park_forever();
+    };
+
+    // 1. Optional: claim any pre-staged capability grant handed off via OP_CAP_SEND.
+    if let Some(grant) = proc.grant(0) {
+        if let Err(e) = proc.claim_grant(&mut sys, grant, CLAIMED_GRANT_SLOT, 1) {
+            let _ = writeln!(proc.stdout(&mut sys), "failed to claim grant 0 (errno={e})\r");
+            let _ = proc.exit(&mut sys, 2);
+            park_forever();
+        }
+    }
+
+    // 2. Read CLI arguments from shared BufferSlab slot 15 (LAUNCH_SLAB_SLOT_IDX).
+    let argc = proc.argc();
+    let _ = writeln!(proc.stdout(&mut sys), "standalone tool: argc={argc}\r");
+    for i in 0..argc {
+        if let Some(arg) = proc.arg(i) {
+            let _ = writeln!(proc.stdout(&mut sys), "  arg[{i}] = {arg}\r");
+        }
+    }
+
+    // 3. Capability-scoped storage / file I/O (zero direct disk or PCI authority).
+    let target = proc.arg(0).unwrap_or("greeting.txt");
+    let _ = proc.store_put(&mut sys, target, b"hello from cairn.proc.v1\n");
+
+    let mut buf = [0u8; 256];
+    if let Ok(n) = proc.store_get(&mut sys, target, &mut buf) {
+        if let Ok(text) = core::str::from_utf8(&buf[..n]) {
+            let _ = writeln!(proc.stdout(&mut sys), "stored '{target}': {text}\r");
+        }
+    }
+    // For `/ext4/...` paths, use `proc.fs_read(&mut sys, path, &mut buf)` and
+    // `proc.fs_write(&mut sys, path, bytes)` identically.
+
+    // 4. Interactive stdin poll (non-blocking; returns 0 when no keystrokes are queued).
+    let mut key = [0u8; 16];
+    if let Ok(n) = proc.read_stdin(&mut sys, &mut key) {
+        if n > 0 {
+            let _ = writeln!(proc.stdout(&mut sys), "read {n} stdin byte(s)\r");
+        }
+    }
+
+    // 5. Notify supervisor of clean exit code 0 and park VCore.
+    let _ = proc.exit(&mut sys, 0);
+    park_forever();
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    park_forever();
+}
+```
+
+> **Note:** On raw serial terminals, end printed lines with `\r\n` (e.g. `writeln!(..., "...\r")`) so carriage return and line feed both render cleanly. For heap-backed TUI tools like `edit.elf` or `top.elf`, add `#[global_allocator] static HEAP: DemandZeroHeap = DemandZeroHeap::new();` and call `HEAP.init_via_system_ring(&mut sys, ...)` before allocating.
+
+---
+
+### 7.2 Service Discovery & Capability Brokering (`brokerd` / `cairn.broker.v1`)
+
+Instead of ambient filesystem socket paths (`/var/run/*.sock`), Cairn boots an isolated out-of-process service registry and capability broker — **`brokerd.elf`** — declared right at the top of `userspace/boot.tree` alongside **`tty0`** (`tty-svc.elf`):
+
+```text
+supervisor init tier=system {
+    service brokerd elf=brokerd.elf tier=system quota=4M restart=on-fault
+    service tty0    elf=tty-svc.elf tier=system quota=4M restart=on-fault
+    service blk0    elf=blk-svc.elf tier=system quota=4M match=pci:1af4:1042 restart=on-fault
+    service net0    elf=virtio-net.elf tier=system quota=4M match=pci:1af4:1041 optional=true
+    ...
+}
+```
+
+#### `cairn.broker.v1` Protocol (`BrokerClient` & `BrokerRecord`)
+
+`brokerd.elf` runs as an isolated `IPC_CONSUMER` (`is_producer == 0`) domain serving zero-copy RPCs over a shared `BufferSlab` (slot 0) using fixed **96-byte `#[repr(C)]` `BrokerRecord`** entries (`name`: up to 24 UTF-8 bytes, `protocol`: up to 32 UTF-8 bytes, `tier`, `state`, `ipc_group`, `domain_id`, `cap_hint`):
+
+| Opcode (`broker_op`) | ID | `BrokerClient` Method | Purpose |
+|---|---:|---|---|
+| `REGISTER` | `1` | `register(&mut sys, &record)` | Insert or update a 96-byte `BrokerRecord` by service name |
+| `LOOKUP` | `2` | `lookup(&mut sys, name) -> Result<BrokerRecord, i64>` | Look up a single service record by UTF-8 name |
+| `LIST` | `3` | `list(&mut sys, &mut out) -> Result<usize, i64>` | Enumerate all registered `BrokerRecord`s into `out` |
+| `UNREGISTER` | `4` | `unregister(&mut sys, name)` | Remove a service entry from the registry |
+| `SHUTDOWN` | `5` | `shutdown_service(&mut sys)` | Cleanly park `brokerd` (emits `BROKER_SHUTDOWN_MARKER`) |
+| `SVC_OP_DESCRIBE` | `0xFFFF` | `describe(&mut sys, &mut out) -> Result<usize, i64>` | Universal live service self-description |
+
+```rust
+use cairn_abi::TrustTier;
+use cairn_rt::SystemRing;
+use cairn_svc::{BrokerClient, BrokerRecord};
+
+fn register_and_query(broker: &mut BrokerClient, sys: &mut SystemRing) -> Result<(), i64> {
+    // 1. Register a service record (updates in place if name already exists).
+    let rec = BrokerRecord::new(
+        "tty0",
+        "cairn.tty.v1",
+        /* ipc_group */ 3,
+        /* domain_id */ 2,
+        TrustTier::System as u8,
+        /* state */ 1,
+    )
+    .with_cap_hint(9);
+    broker.register(sys, &rec)?;
+
+    // 2. Look up a single service or list the entire registry.
+    let found = broker.lookup(sys, "tty0")?;
+    assert_eq!(found.protocol_str(), "cairn.tty.v1");
+
+    let mut records = [BrokerRecord::default(); 16];
+    let count = broker.list(sys, &mut records)?;
+    let _ = count;
+
+    // 3. Universal self-description (SVC_OP_DESCRIBE = 0xFFFF).
+    let mut desc = [0u8; 256];
+    let n = broker.describe(sys, &mut desc)?;
+    let _text = core::str::from_utf8(&desc[..n]);
+
+    // 4. Remove when tearing down a service.
+    broker.unregister(sys, "tty0")?;
+    Ok(())
+}
+```
+
+#### Out-of-Process Console I/O (`tty-svc.elf` / `cairn.tty.v1`)
+
+With `tty0` auto-booted from `boot.tree`, **`cairn-sh` routes interactive console TX/RX through out-of-process `tty-svc.elf`** (`cairn_svc::TtyServiceClient`, protocol `cairn.tty.v1`) rather than calling Ring-0 `OP_CONSOLE_*` syscalls directly:
+
+- `tty-svc.elf` claims the platform UART IRQ via `tty_op::ATTACH_IRQ` (`1`) (`OP_IRQ_CLAIM(0)` + multishot `OP_WATCH_ADD`).
+- `cairn-sh` transmits output via `tty_op::WRITE` (`2`) and drains keyboard input via `tty_op::READ` (`3`) across shared `BufferSlab` slot 0 with Dekker `Doorbell` / `ActiveBitmap` wakeups.
+- `describe tty0` queries `SVC_OP_DESCRIBE` (`0xFFFF`) live over the same ring to inspect UART IRQ and TX/RX byte counters.
+
+---
+
+### 7.3 Installing & Running Custom Programs from `cairn-store` (`#bin`)
+
+You do **not** have to rebuild `initrd.tar` or reboot Cairn to install and run new userland programs. When you type a command name in `cairn-sh`, the shell resolves standalone ELF64 binaries from both `initrd.tar` and **`cairn-store` objects tagged `#bin`**.
+
+1. **Compile your standalone `cairn.proc.v1` program** with the strict-W^X linker script (Tutorial 1 or Tutorial 2):
+   ```bash
+   cargo build -p my-tool --target aarch64-unknown-none --release
+   ```
+2. **Store the ELF64 binary in `cairn-store` tagged `#bin`** (for example, by saving it via `store.put_named("my-tool.elf", &[("tag", "bin")], &elf_bytes)` from a Rust tool/installer, or transferring it into `cairn-store` over `/ext4` or HTTP):
+   ```rust
+   // Inside a Cairn installer or storage client:
+   let id = store.put_named("my-tool.elf", &[("tag", "bin"), ("ver", "0.1.0")], &elf_bytes)?;
+   // Optional: seal the binary immutable so nothing can tamper with it on disk.
+   store.seal(id)?;
+   ```
+3. **Run it directly by name from `cairn-sh`**:
+   ```text
+   cairn ▸ ls #bin
+   cairn ▸ my-tool --flag value
+   ```
+
+`cairn-sh` loads the CRC32C-verified ELF bytes from `cairn-store`, verifies strict W^X segments, encodes `--flag value` into shared `BufferSlab` slot 15 (`LAUNCH_SLAB_SLOT_IDX`), spawns an isolated `TrustTier::User` domain with a bounded `MemoryQuota`, streams its `cairn.proc.v1` stdout/stdin over the SPSC ring, and tears down the domain cleanly on `proc.exit()`.
+
+---
+
+## 8. Essential Userland Software Roadmap
+
+With the microkernel, `cairn-std`, `cairn-sys`, `cairn-store`, `cairn-net`, `cairn-svc`, `cairn-posix`, `cairn-sh`, out-of-process `brokerd` + `tty-svc`, and standalone `cairn.proc.v1` utilities (`dmesg.elf`, `lspci.elf`, `top.elf`, `edit.elf`) in place, here are the highest-leverage userland components Cairn needs next—designed natively for capabilities and zero-copy rings rather than blind POSIX ports:
+
+1. **Pager & Richer Editor Extensions (`cairn-less`, `edit` CoW Safety Snapshots)**
+   - Standalone `edit.elf` already edits `cairn-store` objects and `/ext4` files interactively and in batch mode over `cairn.proc.v1`; next steps include a standalone pager (`less.elf`), multi-slot large-file streaming, and automatic pre-save `cairn-store` snapshots.
+
+2. **Full Capability-Wiring Policy in `brokerd`**
+   - `brokerd.elf` (`cairn.broker.v1`) already runs out-of-process with `REGISTER`/`LOOKUP`/`LIST`/`UNREGISTER`/`SVC_OP_DESCRIBE`; next step is wiring declarative `needs=` and `caps=` edges from `boot.tree` using automated per-client `OP_CAP_SEND` / `OP_CAP_RECV` escrow.
 
 3. **Package & Object Bundle Manager (`cairn-pkg`)**
    - Content-addressed ELF64 + manifest bundles stored as `seal()`ed `cairn-store` objects tagged `#pkg name=<pkg> ver=<semver>`.

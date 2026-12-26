@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-//! Cairn OS Milestone 1 userspace consumer domain (`pong`).
+//! Cairn OS userspace IPC consumer domain (`pong`).
 //!
 //! Exercises:
 //! - Event-driven `ActiveBitmap` drain (`swap(0)` + `trailing_zeros()`)

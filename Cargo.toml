@@ -24,6 +24,11 @@ members = [
     "userspace/blk-svc",
     "userspace/tty-svc",
     "userspace/smp-probe",
+    "userspace/brokerd",
+    "userspace/dmesg",
+    "userspace/top",
+    "userspace/lspci",
+    "userspace/edit",
 ]
 default-members = [
     "crates/cairn-abi",

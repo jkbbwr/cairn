@@ -29,7 +29,10 @@ pub use boottree::{BootNode, NodeKind, parse_boot_tree, render_supervision_tree}
 pub use commands::{KNOWN_COMMANDS, exec_command, format_hex_dump, parse_human_size, run_shell};
 pub use editor::{CompletionContext, EditEvent, LineEditor, MAX_HISTORY};
 pub use highlight::{render_highlighted, render_highlighted_with_programs};
-pub use top_ui::render_htop_header;
+pub use top_ui::{
+    DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS, TerminalProbe, parse_cpr_response, probe_terminal_size,
+    probe_terminal_size_checked, render_htop_header, render_htop_header_sized,
+};
 
 /// Snapshot of global hardware and kernel runtime statistics returned by [`ShellHost::sys_info`].
 #[derive(Clone, Debug, PartialEq, Eq)]

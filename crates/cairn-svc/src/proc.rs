@@ -1,0 +1,1297 @@
+//! Zero-copy SPSC standalone program launch and I/O protocol (`cairn.proc.v1`).
+//!
+//! Connects a standalone Cairn ELF program running as `SPAWN_ROLE_IPC_PRODUCER`
+//! (`is_producer = 1`) to its supervisor (`init` / `cairn-sh`) over a peer SPSC
+//! `RingProducer`/`RingConsumer` pair, 16-slot shared `BufferSlab`,
+//! `peer_doorbell_cap`, and `cap_endpoint_cap`.
+//!
+//! Launch arguments, flags, and pre-staged capability grants are passed by the
+//! supervisor in shared `BufferSlab` slot [`LAUNCH_SLAB_SLOT_IDX`] (`15`).
+
+use core::fmt;
+use core::mem::size_of;
+
+use cairn_abi::{CapId, Cqe, RingProducer, Sqe, cqe_flags, errno, opcode};
+use cairn_rt::{SlabView, SystemRing, UserBootstrap};
+
+/// Shared `BufferSlab` slot index carrying the read-only [`LaunchHeader`] and UTF-8 arguments.
+pub const LAUNCH_SLAB_SLOT_IDX: u32 = 15;
+
+/// Default shared `BufferSlab` slot index used for request payloads (stdout, stdin, keys/paths).
+pub const PROC_REQ_SLOT_IDX: u32 = 0;
+
+/// Default shared `BufferSlab` slot index used for secondary data payloads
+/// (`STORE_GET`/`STORE_PUT`/`FS_READ`/`FS_WRITE`).
+pub const PROC_DATA_SLOT_IDX: u32 = 1;
+
+/// Magic number identifying a valid launch block (`"CARN"` in big-endian ASCII).
+pub const LAUNCH_MAGIC: u32 = 0x4341_524E;
+
+/// Maximum number of command-line arguments encoded in a [`LaunchHeader`].
+pub const LAUNCH_MAX_ARGS: usize = 16;
+
+/// Maximum number of capability escrow grants encoded in a [`LaunchHeader`].
+pub const LAUNCH_MAX_GRANTS: usize = 8;
+
+/// Launch flag indicating the program was started in an interactive session.
+pub const LAUNCH_FLAG_INTERACTIVE: u32 = 1 << 0;
+
+/// High-bit tag applied to `OP_DOORBELL_RING` `user_data` values submitted on the
+/// child's `SystemRing` so they remain distinct from caller-issued opcodes.
+const SYS_DOORBELL_UD_TAG: u64 = 0x90C0_0000_0000_0000;
+
+/// Pre-staged capability escrow grant handed to a launched program in [`LaunchHeader`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LaunchGrant {
+    pub tag: u32,
+    pub grant_id: u32,
+    pub seq_token: u64,
+}
+
+/// Fixed-size binary header placed at offset 0 of shared `BufferSlab` slot 15.
+///
+/// Argument UTF-8 bytes are stored sequentially immediately after this header,
+/// addressed by `(arg_offsets[i], arg_lens[i])` relative to the start of slot 15.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaunchHeader {
+    pub magic: u32,
+    pub flags: u32,
+    pub argc: u32,
+    pub grant_count: u32,
+    pub arg_offsets: [u16; LAUNCH_MAX_ARGS],
+    pub arg_lens: [u16; LAUNCH_MAX_ARGS],
+    pub grants: [LaunchGrant; LAUNCH_MAX_GRANTS],
+}
+
+impl Default for LaunchHeader {
+    fn default() -> Self {
+        Self {
+            magic: 0,
+            flags: 0,
+            argc: 0,
+            grant_count: 0,
+            arg_offsets: [0; LAUNCH_MAX_ARGS],
+            arg_lens: [0; LAUNCH_MAX_ARGS],
+            grants: [LaunchGrant::default(); LAUNCH_MAX_GRANTS],
+        }
+    }
+}
+
+const _: () = assert!(size_of::<LaunchGrant>() == 16);
+const _: () = assert!(size_of::<LaunchHeader>() == 208);
+const _: () = assert!(size_of::<LaunchHeader>() <= 256);
+
+/// Encodes a [`LaunchHeader`] and UTF-8 argument payload into `dst` (typically slab slot 15).
+///
+/// Zeroes `dst`, writes [`LaunchHeader`] at offset 0 and each argument sequentially
+/// starting at `size_of::<LaunchHeader>()`, and returns total bytes written.
+/// Returns [`errno::ERR_INVAL`] if `dst` is too small or `args`/`grants` exceed limits.
+pub fn encode_launch_block(
+    dst: &mut [u8],
+    flags: u32,
+    args: &[&str],
+    grants: &[LaunchGrant],
+) -> Result<usize, i64> {
+    let header_len = size_of::<LaunchHeader>();
+    if dst.len() < header_len || args.len() > LAUNCH_MAX_ARGS || grants.len() > LAUNCH_MAX_GRANTS {
+        return Err(errno::ERR_INVAL);
+    }
+
+    // Pre-validate that all argument offsets, lengths, and total bytes fit.
+    let mut check_cursor = header_len;
+    for arg in args {
+        let len = arg.len();
+        if u16::try_from(check_cursor).is_err() || u16::try_from(len).is_err() {
+            return Err(errno::ERR_INVAL);
+        }
+        check_cursor = check_cursor.checked_add(len).ok_or(errno::ERR_INVAL)?;
+        if check_cursor > dst.len() {
+            return Err(errno::ERR_INVAL);
+        }
+    }
+
+    dst.fill(0);
+
+    let mut header = LaunchHeader {
+        magic: LAUNCH_MAGIC,
+        flags,
+        argc: args.len() as u32,
+        grant_count: grants.len() as u32,
+        arg_offsets: [0; LAUNCH_MAX_ARGS],
+        arg_lens: [0; LAUNCH_MAX_ARGS],
+        grants: [LaunchGrant::default(); LAUNCH_MAX_GRANTS],
+    };
+
+    for (slot, grant) in header.grants.iter_mut().zip(grants.iter()) {
+        *slot = *grant;
+    }
+
+    let mut cursor = header_len;
+    for (i, arg) in args.iter().enumerate() {
+        let bytes = arg.as_bytes();
+        header.arg_offsets[i] = cursor as u16;
+        header.arg_lens[i] = bytes.len() as u16;
+        dst[cursor..cursor + bytes.len()].copy_from_slice(bytes);
+        cursor += bytes.len();
+    }
+
+    // SAFETY: `LaunchHeader` is `#[repr(C)]` with 0 padding bytes (208 bytes verified at
+    // compile time) and `dst.len() >= size_of::<LaunchHeader>()`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (&header as *const LaunchHeader).cast::<u8>(),
+            dst.as_mut_ptr(),
+            header_len,
+        );
+    }
+
+    Ok(cursor)
+}
+
+/// Bounds-checked read-only view over a launch block in shared `BufferSlab` slot 15.
+#[derive(Clone, Copy, Debug)]
+pub struct LaunchView<'a>(&'a [u8]);
+
+impl<'a> LaunchView<'a> {
+    /// Parses a launch block buffer, validating minimum size, [`LAUNCH_MAGIC`], and counts.
+    pub fn parse(buf: &'a [u8]) -> Option<Self> {
+        if buf.len() < size_of::<LaunchHeader>() {
+            return None;
+        }
+        // SAFETY: `buf.len() >= size_of::<LaunchHeader>()` and `read_unaligned` handles
+        // arbitrary slice alignment.
+        let hdr = unsafe { core::ptr::read_unaligned(buf.as_ptr().cast::<LaunchHeader>()) };
+        if hdr.magic != LAUNCH_MAGIC
+            || (hdr.argc as usize) > LAUNCH_MAX_ARGS
+            || (hdr.grant_count as usize) > LAUNCH_MAX_GRANTS
+        {
+            return None;
+        }
+        Some(Self(buf))
+    }
+
+    #[inline]
+    fn header(&self) -> LaunchHeader {
+        // SAFETY: `Self::parse` guarantees `self.0.len() >= size_of::<LaunchHeader>()`.
+        unsafe { core::ptr::read_unaligned(self.0.as_ptr().cast::<LaunchHeader>()) }
+    }
+
+    /// Returns the launch flags bitmask (e.g. [`LAUNCH_FLAG_INTERACTIVE`]).
+    #[inline]
+    pub fn flags(&self) -> u32 {
+        self.header().flags
+    }
+
+    /// Returns the number of launch arguments.
+    #[inline]
+    pub fn argc(&self) -> usize {
+        self.header().argc as usize
+    }
+
+    /// Returns the `idx`-th UTF-8 argument string, or `None` if out of bounds or invalid UTF-8.
+    pub fn arg(&self, idx: usize) -> Option<&'a str> {
+        let hdr = self.header();
+        if idx >= (hdr.argc as usize) || idx >= LAUNCH_MAX_ARGS {
+            return None;
+        }
+        let off = hdr.arg_offsets[idx] as usize;
+        let len = hdr.arg_lens[idx] as usize;
+        let end = off.checked_add(len)?;
+        if off < size_of::<LaunchHeader>() || end > self.0.len() {
+            return None;
+        }
+        core::str::from_utf8(&self.0[off..end]).ok()
+    }
+
+    /// Returns the number of pre-staged capability grants.
+    #[inline]
+    pub fn grant_count(&self) -> usize {
+        self.header().grant_count as usize
+    }
+
+    /// Returns the `idx`-th pre-staged [`LaunchGrant`], or `None` if out of bounds.
+    pub fn grant(&self, idx: usize) -> Option<LaunchGrant> {
+        let hdr = self.header();
+        if idx >= (hdr.grant_count as usize) || idx >= LAUNCH_MAX_GRANTS {
+            return None;
+        }
+        Some(hdr.grants[idx])
+    }
+}
+
+/// Wire opcodes for the Cairn standalone program protocol (`cairn.proc.v1`).
+pub mod proc_op {
+    /// Write `sqe.len` bytes from slab slot 0 to supervisor stdout.
+    ///
+    /// Completion: `Cqe::slab(ud, written_bytes, 0, slab_slot, slab_gen, 0, 0)`.
+    pub const WRITE_STDOUT: u16 = 1;
+
+    /// Non-blocking read of up to `sqe.len` bytes from supervisor stdin into slab slot 0.
+    ///
+    /// Completion: `Cqe::slab(ud, read_bytes, 0, slab_slot, slab_gen, 0, 0)` (`0` if empty).
+    pub const READ_STDIN: u16 = 2;
+
+    /// Read a named `cairn-store` object: name in slab slot 0 (`len = name_len`),
+    /// `args[0] = dst_slot_idx` (`1`), `args[1] = dst_max_len`.
+    ///
+    /// Host writes object bytes into `dst_slot_idx` and replies
+    /// `Cqe::slab(ud, byte_len, 0, slab_slot, slab_gen, dst_slot_idx, 0)`.
+    pub const STORE_GET: u16 = 3;
+
+    /// Write or create a named `cairn-store` object: name in slab slot 0 (`len = name_len`),
+    /// payload in slab slot 1 (`args[0] = 1`, `args[1] = payload_len`).
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)` (or negative errno).
+    pub const STORE_PUT: u16 = 4;
+
+    /// Read a `/ext4/...` or `/boot/...` file: path in slab slot 0 (`len = path_len`),
+    /// `args[0] = dst_slot_idx` (`1`), `args[1] = dst_max_len`.
+    ///
+    /// Host writes file bytes into `dst_slot_idx` and replies
+    /// `Cqe::slab(ud, byte_len, 0, slab_slot, slab_gen, dst_slot_idx, 0)`.
+    pub const FS_READ: u16 = 5;
+
+    /// Write a `/ext4/...` file: path in slab slot 0 (`len = path_len`),
+    /// payload in slab slot 1 (`args[0] = 1`, `args[1] = payload_len`).
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)` (or negative errno).
+    pub const FS_WRITE: u16 = 6;
+
+    /// Clean program exit with `args[0] = exit_code as u64`.
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)`.
+    pub const EXIT: u16 = 7;
+}
+
+/// Child-side client handle for the `cairn.proc.v1` standalone program protocol.
+pub struct ProcClient {
+    ring: RingProducer,
+    slab: SlabView,
+    doorbell: CapId,
+    endpoint: CapId,
+    next_ud: u64,
+}
+
+impl ProcClient {
+    /// Creates a new [`ProcClient`] over an established peer SPSC ring, shared
+    /// `BufferSlab`, peer wakeup `Doorbell`, and capability transfer `CapEndpoint`.
+    pub fn new(ring: RingProducer, slab: SlabView, doorbell: CapId, endpoint: CapId) -> Self {
+        Self {
+            ring,
+            slab,
+            doorbell,
+            endpoint,
+            next_ud: 0,
+        }
+    }
+
+    /// Constructs a [`ProcClient`] from a child domain's [`UserBootstrap`] descriptor.
+    ///
+    /// Returns `None` if the domain was not spawned as `SPAWN_ROLE_IPC_PRODUCER`
+    /// (`is_producer != 1`) or if the peer ring / shared slab pointers are unpopulated.
+    ///
+    /// # Safety
+    /// Must be called at most once per domain; the peer ring and shared slab virtual
+    /// addresses in `boot` must be valid, properly aligned mappings.
+    pub unsafe fn from_bootstrap(boot: &UserBootstrap) -> Option<Self> {
+        if boot.is_producer == 0
+            || boot.peer_prod_va == 0
+            || boot.peer_cons_va == 0
+            || boot.peer_sq_va == 0
+            || boot.peer_cq_va == 0
+            || boot.peer_ring_len == 0
+            || boot.slab_va == 0
+            || boot.slab_slot_size == 0
+            || boot.slab_slot_count == 0
+        {
+            return None;
+        }
+        let ring = unsafe { boot.peer_producer() };
+        let slab = unsafe { boot.slab_view() };
+        Some(Self::new(
+            ring,
+            slab,
+            CapId(boot.peer_doorbell_cap),
+            CapId(boot.cap_endpoint_cap),
+        ))
+    }
+
+    /// Returns the capability transfer endpoint associated with this process.
+    #[inline]
+    pub fn endpoint(&self) -> CapId {
+        self.endpoint
+    }
+
+    /// Returns a read-only reference to the underlying shared `SlabView`.
+    #[inline]
+    pub fn slab(&self) -> &SlabView {
+        &self.slab
+    }
+
+    /// Parses and returns the launch block view from shared `BufferSlab` slot 15.
+    #[inline]
+    pub fn launch_view(&self) -> Option<LaunchView<'_>> {
+        let slice = self
+            .slab
+            .slot_slice(LAUNCH_SLAB_SLOT_IDX, 0, self.slab.slot_size())?;
+        LaunchView::parse(slice)
+    }
+
+    /// Returns the `idx`-th launch argument from slab slot 15, if present.
+    #[inline]
+    pub fn arg(&self, idx: usize) -> Option<&str> {
+        self.launch_view()?.arg(idx)
+    }
+
+    /// Returns the number of launch arguments in slab slot 15 (0 if no launch block).
+    #[inline]
+    pub fn argc(&self) -> usize {
+        self.launch_view().map_or(0, |v| v.argc())
+    }
+
+    /// Returns the launch flags bitmask from slab slot 15 (0 if no launch block).
+    #[inline]
+    pub fn launch_flags(&self) -> u32 {
+        self.launch_view().map_or(0, |v| v.flags())
+    }
+
+    /// Returns the number of pre-staged capability grants in slab slot 15.
+    #[inline]
+    pub fn grant_count(&self) -> usize {
+        self.launch_view().map_or(0, |v| v.grant_count())
+    }
+
+    /// Returns the `idx`-th pre-staged capability grant from slab slot 15, if present.
+    #[inline]
+    pub fn grant(&self, idx: usize) -> Option<LaunchGrant> {
+        self.launch_view()?.grant(idx)
+    }
+
+    /// Borrows this client and `sys` as a [`ProcStdout`] implementing [`core::fmt::Write`].
+    #[inline]
+    pub fn stdout<'a, 'b>(&'a mut self, sys: &'b mut SystemRing) -> ProcStdout<'a, 'b> {
+        ProcStdout { client: self, sys }
+    }
+
+    #[inline]
+    fn alloc_ud(&mut self) -> u64 {
+        self.next_ud = self.next_ud.wrapping_add(1);
+        if self.next_ud == 0 {
+            self.next_ud = 1;
+        }
+        self.next_ud
+    }
+
+    /// Submits one SQE over the peer SPSC ring, rings the peer doorbell if the
+    /// Dekker `flush_sq()` check reports `SQ_NOTIFY_ON_EMPTY`, and polls the CQ
+    /// until the matching CQE arrives.
+    fn submit_and_wait(&mut self, sys: &mut SystemRing, sqe: Sqe) -> Result<Cqe, i64> {
+        let target_ud = sqe.user_data;
+
+        while self.ring.push_sqe(sqe).is_err() {
+            let _ = sys.yield_now();
+            #[cfg(test)]
+            std::thread::yield_now();
+        }
+
+        // Dekker SeqCst flush: only ring peer doorbell when consumer armed SQ_NOTIFY_ON_EMPTY.
+        if self.ring.flush_sq() && self.doorbell != CapId::INVALID {
+            let db_ud = SYS_DOORBELL_UD_TAG | target_ud;
+            if sys.push_doorbell_ring(self.doorbell, db_ud).is_ok() {
+                let _ = sys.submit();
+                let _ = sys.drain_cq(|_| {});
+            }
+        }
+
+        loop {
+            let mut matched = None;
+            let mut popped = false;
+            while let Some(cqe) = self.ring.pop_cqe() {
+                popped = true;
+                if cqe.user_data == target_ud {
+                    matched = Some(cqe);
+                    break;
+                }
+            }
+            if popped {
+                self.ring.commit_cq();
+            }
+            if let Some(cqe) = matched {
+                let _ = sys.drain_cq(|_| {});
+                return Ok(cqe);
+            }
+            let _ = sys.yield_now();
+            #[cfg(test)]
+            std::thread::yield_now();
+        }
+    }
+
+    /// Claims a pre-staged capability grant via `OP_CAP_RECV` on `self.endpoint`
+    /// into receiver-chosen `dst_slot`, passing `grant.seq_token`.
+    pub fn claim_grant(
+        &self,
+        sys: &mut SystemRing,
+        grant: LaunchGrant,
+        dst_slot: CapId,
+        ud: u64,
+    ) -> Result<CapId, i64> {
+        if self.endpoint == CapId::INVALID {
+            return Err(errno::ERR_BADCAP);
+        }
+        let cqe = sys.submit_sync(Sqe {
+            opcode: opcode::OP_CAP_RECV,
+            cap_or_grant: self.endpoint.raw(),
+            user_data: ud,
+            args: [
+                grant.grant_id as u64,
+                dst_slot.raw() as u64,
+                grant.seq_token,
+                0,
+            ],
+            ..Sqe::default()
+        })?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(CapId(cqe.result as u32))
+        }
+    }
+
+    /// Writes `bytes` to supervisor stdout via shared `BufferSlab` slot 0 (chunked to
+    /// `slab.slot_size()`), returning total bytes written.
+    pub fn write_stdout(&mut self, sys: &mut SystemRing, bytes: &[u8]) -> Result<usize, i64> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let max_chunk = self.slab.slot_size() as usize;
+        if max_chunk == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let mut total_written = 0usize;
+        for chunk in bytes.chunks(max_chunk) {
+            if !self.slab.write_from(PROC_REQ_SLOT_IDX, 0, chunk) {
+                return Err(errno::ERR_INVAL);
+            }
+
+            let ud = self.alloc_ud();
+            let cqe = self.submit_and_wait(
+                sys,
+                Sqe {
+                    opcode: proc_op::WRITE_STDOUT,
+                    user_data: ud,
+                    slab_slot: self.slab.slab_slot(),
+                    slab_gen: self.slab.slab_gen(),
+                    slot_idx: PROC_REQ_SLOT_IDX,
+                    slab_offset: 0,
+                    len: chunk.len() as u32,
+                    ..Sqe::default()
+                },
+            )?;
+
+            if cqe.result < 0 {
+                return Err(cqe.result);
+            }
+            if (cqe.flags & cqe_flags::SLAB) == 0
+                || cqe.slab_slot() != self.slab.slab_slot()
+                || cqe.slab_gen() != self.slab.slab_gen()
+                || cqe.slot_idx() != PROC_REQ_SLOT_IDX
+            {
+                return Err(errno::ERR_INVAL);
+            }
+
+            let written = (cqe.result as usize).min(chunk.len());
+            total_written += written;
+            if written < chunk.len() {
+                break;
+            }
+        }
+        Ok(total_written)
+    }
+
+    /// Writes a UTF-8 string slice to supervisor stdout, returning total bytes written.
+    #[inline]
+    pub fn write_str(&mut self, sys: &mut SystemRing, s: &str) -> Result<usize, i64> {
+        self.write_stdout(sys, s.as_bytes())
+    }
+
+    /// Non-blocking read of up to `out.len()` bytes from supervisor stdin via slab slot 0,
+    /// returning the number of bytes read (`0` if none queued).
+    pub fn read_stdin(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let req_len = out.len().min(self.slab.slot_size() as usize) as u32;
+        if req_len == 0
+            || self
+                .slab
+                .validate_range(PROC_REQ_SLOT_IDX, 0, req_len)
+                .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: proc_op::READ_STDIN,
+                user_data: ud,
+                slab_slot: self.slab.slab_slot(),
+                slab_gen: self.slab.slab_gen(),
+                slot_idx: PROC_REQ_SLOT_IDX,
+                slab_offset: 0,
+                len: req_len,
+                ..Sqe::default()
+            },
+        )?;
+
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        if (cqe.flags & cqe_flags::SLAB) == 0
+            || cqe.slab_slot() != self.slab.slab_slot()
+            || cqe.slab_gen() != self.slab.slab_gen()
+            || cqe.slot_idx() != PROC_REQ_SLOT_IDX
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let count = (cqe.result as usize).min(req_len as usize);
+        if count > 0 && !self.slab.read_into(PROC_REQ_SLOT_IDX, 0, &mut out[..count]) {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(count)
+    }
+
+    /// Shared two-slot read helper (`key` in slot 0, response bytes in slot 1).
+    fn two_slot_read(
+        &mut self,
+        sys: &mut SystemRing,
+        op: u16,
+        key: &str,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        let key_bytes = key.as_bytes();
+        let slot_size = self.slab.slot_size() as usize;
+        if key_bytes.is_empty() || key_bytes.len() > slot_size {
+            return Err(errno::ERR_INVAL);
+        }
+        let dst_max = out.len().min(slot_size) as u32;
+        if self
+            .slab
+            .validate_range(PROC_DATA_SLOT_IDX, 0, dst_max)
+            .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        if !self.slab.write_from(PROC_REQ_SLOT_IDX, 0, key_bytes) {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: op,
+                user_data: ud,
+                slab_slot: self.slab.slab_slot(),
+                slab_gen: self.slab.slab_gen(),
+                slot_idx: PROC_REQ_SLOT_IDX,
+                slab_offset: 0,
+                len: key_bytes.len() as u32,
+                args: [PROC_DATA_SLOT_IDX as u64, dst_max as u64, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        if (cqe.flags & cqe_flags::SLAB) == 0
+            || cqe.slab_slot() != self.slab.slab_slot()
+            || cqe.slab_gen() != self.slab.slab_gen()
+            || cqe.slot_idx() != PROC_DATA_SLOT_IDX
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let count = (cqe.result as usize).min(dst_max as usize);
+        if count > 0
+            && !self
+                .slab
+                .read_into(PROC_DATA_SLOT_IDX, 0, &mut out[..count])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(count)
+    }
+
+    /// Shared two-slot write helper (`key` in slot 0, payload in slot 1).
+    fn two_slot_write(
+        &mut self,
+        sys: &mut SystemRing,
+        op: u16,
+        key: &str,
+        data: &[u8],
+    ) -> Result<(), i64> {
+        let key_bytes = key.as_bytes();
+        let slot_size = self.slab.slot_size() as usize;
+        if key_bytes.is_empty() || key_bytes.len() > slot_size || data.len() > slot_size {
+            return Err(errno::ERR_INVAL);
+        }
+        if !self.slab.write_from(PROC_REQ_SLOT_IDX, 0, key_bytes) {
+            return Err(errno::ERR_INVAL);
+        }
+        if data.is_empty() {
+            if self.slab.validate_range(PROC_DATA_SLOT_IDX, 0, 0).is_none() {
+                return Err(errno::ERR_INVAL);
+            }
+        } else if !self.slab.write_from(PROC_DATA_SLOT_IDX, 0, data) {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: op,
+                user_data: ud,
+                slab_slot: self.slab.slab_slot(),
+                slab_gen: self.slab.slab_gen(),
+                slot_idx: PROC_REQ_SLOT_IDX,
+                slab_offset: 0,
+                len: key_bytes.len() as u32,
+                args: [PROC_DATA_SLOT_IDX as u64, data.len() as u64, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Reads a named `cairn-store` object into `out` via slab slot 0 (name) and slot 1 (data).
+    pub fn store_get(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.two_slot_read(sys, proc_op::STORE_GET, name, out)
+    }
+
+    /// Writes or creates a named `cairn-store` object via slab slot 0 (name) and slot 1 (data).
+    pub fn store_put(&mut self, sys: &mut SystemRing, name: &str, data: &[u8]) -> Result<(), i64> {
+        self.two_slot_write(sys, proc_op::STORE_PUT, name, data)
+    }
+
+    /// Reads a `/ext4/...` or `/boot/...` file into `out` via slab slot 0 (path) and slot 1 (data).
+    pub fn fs_read(
+        &mut self,
+        sys: &mut SystemRing,
+        path: &str,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.two_slot_read(sys, proc_op::FS_READ, path, out)
+    }
+
+    /// Writes a `/ext4/...` file via slab slot 0 (path) and slot 1 (data).
+    pub fn fs_write(&mut self, sys: &mut SystemRing, path: &str, data: &[u8]) -> Result<(), i64> {
+        self.two_slot_write(sys, proc_op::FS_WRITE, path, data)
+    }
+
+    /// Notifies the supervisor of clean program termination with `code`.
+    pub fn exit(&mut self, sys: &mut SystemRing, code: i64) -> Result<(), i64> {
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: proc_op::EXIT,
+                user_data: ud,
+                args: [code as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// [`core::fmt::Write`] adapter over [`ProcClient::write_str`] for `write!`/`writeln!` formatting.
+pub struct ProcStdout<'a, 'b> {
+    pub client: &'a mut ProcClient,
+    pub sys: &'b mut SystemRing,
+}
+
+impl<'a, 'b> ProcStdout<'a, 'b> {
+    #[inline]
+    pub fn new(client: &'a mut ProcClient, sys: &'b mut SystemRing) -> Self {
+        Self { client, sys }
+    }
+}
+
+impl fmt::Write for ProcStdout<'_, '_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.client
+            .write_str(self.sys, s)
+            .map(|_| ())
+            .map_err(|_| fmt::Error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cairn_abi::{ConsumerControl, ProducerControl, RingConsumer};
+    use cairn_rt::InflightSlotSet;
+    use core::fmt::Write as _;
+    use core::ptr::NonNull;
+    use std::boxed::Box;
+    use std::collections::BTreeMap;
+    use std::string::{String, ToString};
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::vec;
+    use std::vec::Vec;
+
+    const RING_LEN: u32 = 16;
+    const SLAB_SLOT: u16 = 5;
+    const SLAB_GEN: u16 = 19;
+    const SLAB_SLOT_SIZE: u32 = 512;
+    const SLAB_SLOT_COUNT: u32 = 16;
+
+    struct RingBacking {
+        prod: *mut ProducerControl,
+        cons: *mut ConsumerControl,
+        sq: Box<[Sqe]>,
+        cq: Box<[Cqe]>,
+    }
+
+    impl RingBacking {
+        fn new() -> Self {
+            Self {
+                prod: Box::into_raw(Box::new(ProducerControl::new())),
+                cons: Box::into_raw(Box::new(ConsumerControl::new())),
+                sq: vec![Sqe::default(); RING_LEN as usize].into_boxed_slice(),
+                cq: vec![Cqe::default(); RING_LEN as usize].into_boxed_slice(),
+            }
+        }
+
+        fn split(&mut self) -> (RingProducer, RingConsumer) {
+            let prod_nn = NonNull::new(self.prod).unwrap();
+            let cons_nn = NonNull::new(self.cons).unwrap();
+            let sq_nn = NonNull::new(self.sq.as_mut_ptr()).unwrap();
+            let cq_nn = NonNull::new(self.cq.as_mut_ptr()).unwrap();
+            unsafe {
+                (
+                    RingProducer::new(prod_nn, cons_nn, sq_nn, RING_LEN, cq_nn, RING_LEN),
+                    RingConsumer::new(prod_nn, cons_nn, sq_nn, RING_LEN, cq_nn, RING_LEN),
+                )
+            }
+        }
+    }
+
+    impl Drop for RingBacking {
+        fn drop(&mut self) {
+            unsafe {
+                drop(Box::from_raw(self.prod));
+                drop(Box::from_raw(self.cons));
+            }
+        }
+    }
+
+    #[test]
+    fn launch_block_encode_and_parse() {
+        let mut buf = [0xAAu8; 4096];
+        let grants = [
+            LaunchGrant {
+                tag: 1,
+                grant_id: 42,
+                seq_token: 0xDEAD_BEEF_0000_0001,
+            },
+            LaunchGrant {
+                tag: 2,
+                grant_id: 99,
+                seq_token: 0xCAFE_BABE_0000_0002,
+            },
+        ];
+        let args = ["cat", "/ext4/hello.txt", "", "--verbose"];
+
+        let written = encode_launch_block(&mut buf, LAUNCH_FLAG_INTERACTIVE, &args, &grants)
+            .expect("encode_launch_block failed");
+        assert_eq!(
+            written,
+            size_of::<LaunchHeader>() + args.iter().map(|s| s.len()).sum::<usize>()
+        );
+        // Trailing bytes are zeroed.
+        assert!(buf[written..].iter().all(|&b| b == 0));
+
+        let view = LaunchView::parse(&buf).expect("LaunchView::parse failed");
+        assert_eq!(view.flags(), LAUNCH_FLAG_INTERACTIVE);
+        assert_eq!(view.argc(), 4);
+        assert_eq!(view.arg(0), Some("cat"));
+        assert_eq!(view.arg(1), Some("/ext4/hello.txt"));
+        assert_eq!(view.arg(2), Some(""));
+        assert_eq!(view.arg(3), Some("--verbose"));
+        assert_eq!(view.arg(4), None);
+        assert_eq!(view.grant_count(), 2);
+        assert_eq!(view.grant(0), Some(grants[0]));
+        assert_eq!(view.grant(1), Some(grants[1]));
+        assert_eq!(view.grant(2), None);
+
+        // Error cases: buffer too small, too many args, too many grants, bad magic.
+        let mut small = [0u8; 64];
+        assert_eq!(
+            encode_launch_block(&mut small, 0, &["a"], &[]),
+            Err(errno::ERR_INVAL)
+        );
+        let mut exact_hdr = [0u8; size_of::<LaunchHeader>()];
+        assert_eq!(
+            encode_launch_block(&mut exact_hdr, 0, &["a"], &[]),
+            Err(errno::ERR_INVAL)
+        );
+        assert_eq!(
+            encode_launch_block(&mut exact_hdr, 0, &[], &[]),
+            Ok(size_of::<LaunchHeader>())
+        );
+
+        let too_many_args = ["x"; LAUNCH_MAX_ARGS + 1];
+        assert_eq!(
+            encode_launch_block(&mut buf, 0, &too_many_args, &[]),
+            Err(errno::ERR_INVAL)
+        );
+        let too_many_grants = [LaunchGrant::default(); LAUNCH_MAX_GRANTS + 1];
+        assert_eq!(
+            encode_launch_block(&mut buf, 0, &[], &too_many_grants),
+            Err(errno::ERR_INVAL)
+        );
+
+        assert!(LaunchView::parse(&small).is_none());
+        let mut bad_magic = buf;
+        bad_magic[0] ^= 0xFF;
+        assert!(LaunchView::parse(&bad_magic).is_none());
+    }
+
+    #[test]
+    fn proc_client_full_protocol_loopback() {
+        let mut sys_backing = RingBacking::new();
+        let (sys_prod, mut sys_cons) = sys_backing.split();
+        let mut sys = SystemRing::new(sys_prod);
+
+        let mut peer_backing = RingBacking::new();
+        let (_peer_prod, mut peer_cons) = peer_backing.split();
+
+        let mut slab_mem =
+            vec![0u8; (SLAB_SLOT_SIZE * SLAB_SLOT_COUNT) as usize].into_boxed_slice();
+        let slab_base = slab_mem.as_mut_ptr() as usize;
+
+        // Stage launch block into slot 15 before starting child.
+        let launch_grant = LaunchGrant {
+            tag: 7,
+            grant_id: 123,
+            seq_token: 0x1122_3344_5566_7788,
+        };
+        {
+            let mut init_slab = unsafe {
+                SlabView::new(
+                    slab_base as *mut u8,
+                    SLAB_SLOT,
+                    SLAB_GEN,
+                    SLAB_SLOT_SIZE,
+                    SLAB_SLOT_COUNT,
+                )
+            };
+            let slot15 = init_slab
+                .slot_slice_mut(LAUNCH_SLAB_SLOT_IDX, 0, SLAB_SLOT_SIZE)
+                .unwrap();
+            encode_launch_block(
+                slot15,
+                LAUNCH_FLAG_INTERACTIVE,
+                &["echo-tool", "alpha", "beta"],
+                &[launch_grant],
+            )
+            .expect("stage launch block");
+        }
+
+        // Build a synthetic UserBootstrap to verify `ProcClient::from_bootstrap`.
+        let boot = UserBootstrap {
+            sys_prod_va: 0,
+            sys_cons_va: 0,
+            sys_sq_va: 0,
+            sys_cq_va: 0,
+            sys_sq_len: 0,
+            sys_cq_len: 0,
+            active_bitmap_va: 0,
+            peer_prod_va: peer_backing.prod as usize,
+            peer_cons_va: peer_backing.cons as usize,
+            peer_sq_va: peer_backing.sq.as_mut_ptr() as usize,
+            peer_cq_va: peer_backing.cq.as_mut_ptr() as usize,
+            peer_ring_len: RING_LEN,
+            slab_va: slab_base,
+            slab_slot: SLAB_SLOT,
+            slab_gen: SLAB_GEN,
+            slab_slot_size: SLAB_SLOT_SIZE,
+            slab_slot_count: SLAB_SLOT_COUNT,
+            peer_doorbell_cap: 88,
+            cap_endpoint_cap: 44,
+            peer_watch_idx: 0,
+            domain_id: 9,
+            is_producer: 1,
+        };
+
+        // Consumer role must be rejected by from_bootstrap.
+        let mut consumer_boot = boot;
+        consumer_boot.is_producer = 0;
+        assert!(unsafe { ProcClient::from_bootstrap(&consumer_boot) }.is_none());
+
+        let mut client =
+            unsafe { ProcClient::from_bootstrap(&boot) }.expect("from_bootstrap failed");
+
+        // Verify launch view accessors directly through ProcClient.
+        assert_eq!(client.launch_flags(), LAUNCH_FLAG_INTERACTIVE);
+        assert_eq!(client.argc(), 3);
+        assert_eq!(client.arg(0), Some("echo-tool"));
+        assert_eq!(client.arg(1), Some("alpha"));
+        assert_eq!(client.arg(2), Some("beta"));
+        assert_eq!(client.arg(3), None);
+        assert_eq!(client.grant_count(), 1);
+        assert_eq!(client.grant(0), Some(launch_grant));
+        assert_eq!(client.endpoint(), CapId(44));
+
+        let stdout_log: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let stdin_queue: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(b"typed input\n".to_vec()));
+        let store_map: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let fs_map: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new({
+            let mut m = BTreeMap::new();
+            m.insert("/boot/motd".to_string(), b"welcome to cairn\n".to_vec());
+            m
+        }));
+        let exit_seen = Arc::new(AtomicBool::new(false));
+        let exit_code = Arc::new(AtomicI64::new(-999));
+
+        let stdout_srv = Arc::clone(&stdout_log);
+        let stdin_srv = Arc::clone(&stdin_queue);
+        let store_srv = Arc::clone(&store_map);
+        let fs_srv = Arc::clone(&fs_map);
+        let exit_seen_srv = Arc::clone(&exit_seen);
+        let exit_code_srv = Arc::clone(&exit_code);
+
+        let supervisor_thread = thread::spawn(move || {
+            let mut server_slab = unsafe {
+                SlabView::new(
+                    slab_base as *mut u8,
+                    SLAB_SLOT,
+                    SLAB_GEN,
+                    SLAB_SLOT_SIZE,
+                    SLAB_SLOT_COUNT,
+                )
+            };
+            let mut inflight = InflightSlotSet::new();
+
+            loop {
+                peer_cons.clear_notify_on_empty();
+                let mut handled = false;
+                let mut done = false;
+
+                while let Some(sqe) = peer_cons.pop_sqe() {
+                    handled = true;
+                    let reply = match sqe.opcode {
+                        proc_op::WRITE_STDOUT => {
+                            if sqe.slab_slot != SLAB_SLOT
+                                || sqe.slab_gen != SLAB_GEN
+                                || server_slab
+                                    .validate_range(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                                    .is_none()
+                            {
+                                Cqe::slab(
+                                    sqe.user_data,
+                                    errno::ERR_INVAL,
+                                    0,
+                                    sqe.slab_slot,
+                                    sqe.slab_gen,
+                                    sqe.slot_idx,
+                                    0,
+                                )
+                            } else if !inflight.acquire(sqe.slot_idx) {
+                                Cqe::slab(
+                                    sqe.user_data,
+                                    errno::ERR_DUP_SLOT,
+                                    0,
+                                    sqe.slab_slot,
+                                    sqe.slab_gen,
+                                    sqe.slot_idx,
+                                    0,
+                                )
+                            } else {
+                                let res = match server_slab.slot_slice(
+                                    sqe.slot_idx,
+                                    sqe.slab_offset,
+                                    sqe.len,
+                                ) {
+                                    Some(src) => {
+                                        stdout_srv.lock().unwrap().extend_from_slice(src);
+                                        src.len() as i64
+                                    }
+                                    None => errno::ERR_INVAL,
+                                };
+                                let _ = inflight.release(sqe.slot_idx);
+                                Cqe::slab(
+                                    sqe.user_data,
+                                    res,
+                                    0,
+                                    sqe.slab_slot,
+                                    sqe.slab_gen,
+                                    sqe.slot_idx,
+                                    0,
+                                )
+                            }
+                        }
+                        proc_op::READ_STDIN => {
+                            if sqe.slab_slot != SLAB_SLOT
+                                || sqe.slab_gen != SLAB_GEN
+                                || server_slab
+                                    .validate_range(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                                    .is_none()
+                            {
+                                Cqe::slab(
+                                    sqe.user_data,
+                                    errno::ERR_INVAL,
+                                    0,
+                                    sqe.slab_slot,
+                                    sqe.slab_gen,
+                                    sqe.slot_idx,
+                                    0,
+                                )
+                            } else if !inflight.acquire(sqe.slot_idx) {
+                                Cqe::slab(
+                                    sqe.user_data,
+                                    errno::ERR_DUP_SLOT,
+                                    0,
+                                    sqe.slab_slot,
+                                    sqe.slab_gen,
+                                    sqe.slot_idx,
+                                    0,
+                                )
+                            } else {
+                                let res = match server_slab.slot_slice_mut(
+                                    sqe.slot_idx,
+                                    sqe.slab_offset,
+                                    sqe.len,
+                                ) {
+                                    Some(dst) => {
+                                        let mut q = stdin_srv.lock().unwrap();
+                                        let n = q.len().min(dst.len());
+                                        dst[..n].copy_from_slice(&q[..n]);
+                                        q.drain(..n);
+                                        n as i64
+                                    }
+                                    None => errno::ERR_INVAL,
+                                };
+                                let _ = inflight.release(sqe.slot_idx);
+                                Cqe::slab(
+                                    sqe.user_data,
+                                    res,
+                                    0,
+                                    sqe.slab_slot,
+                                    sqe.slab_gen,
+                                    sqe.slot_idx,
+                                    0,
+                                )
+                            }
+                        }
+                        proc_op::STORE_GET | proc_op::FS_READ => {
+                            let dst_slot = sqe.args[0] as u32;
+                            let dst_max = sqe.args[1] as u32;
+                            let map = if sqe.opcode == proc_op::STORE_GET {
+                                &store_srv
+                            } else {
+                                &fs_srv
+                            };
+                            let key = server_slab
+                                .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                                .and_then(|b| core::str::from_utf8(b).ok())
+                                .map(ToString::to_string);
+                            match key {
+                                Some(k) => {
+                                    let guard = map.lock().unwrap();
+                                    match guard.get(&k) {
+                                        Some(val) => {
+                                            let n = val.len().min(dst_max as usize);
+                                            if let Some(dst) =
+                                                server_slab.slot_slice_mut(dst_slot, 0, n as u32)
+                                            {
+                                                dst.copy_from_slice(&val[..n]);
+                                                Cqe::slab(
+                                                    sqe.user_data,
+                                                    n as i64,
+                                                    0,
+                                                    sqe.slab_slot,
+                                                    sqe.slab_gen,
+                                                    dst_slot,
+                                                    0,
+                                                )
+                                            } else {
+                                                Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                                            }
+                                        }
+                                        None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                                    }
+                                }
+                                None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                            }
+                        }
+                        proc_op::STORE_PUT | proc_op::FS_WRITE => {
+                            let src_slot = sqe.args[0] as u32;
+                            let src_len = sqe.args[1] as u32;
+                            let map = if sqe.opcode == proc_op::STORE_PUT {
+                                &store_srv
+                            } else {
+                                &fs_srv
+                            };
+                            let key = server_slab
+                                .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                                .and_then(|b| core::str::from_utf8(b).ok())
+                                .map(ToString::to_string);
+                            let data = server_slab
+                                .slot_slice(src_slot, 0, src_len)
+                                .map(|b| b.to_vec());
+                            match (key, data) {
+                                (Some(k), Some(v)) => {
+                                    map.lock().unwrap().insert(k, v);
+                                    Cqe::simple(sqe.user_data, errno::OK, 0)
+                                }
+                                _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                            }
+                        }
+                        proc_op::EXIT => {
+                            exit_code_srv.store(sqe.args[0] as i64, Ordering::SeqCst);
+                            exit_seen_srv.store(true, Ordering::SeqCst);
+                            done = true;
+                            Cqe::simple(sqe.user_data, errno::OK, 0)
+                        }
+                        _ => Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0),
+                    };
+
+                    while peer_cons.push_cqe(reply).is_err() {
+                        peer_cons.flush_cq();
+                        thread::yield_now();
+                    }
+                    if done {
+                        break;
+                    }
+                }
+
+                if handled {
+                    peer_cons.commit_sq();
+                    peer_cons.flush_cq();
+                    if done {
+                        break;
+                    }
+                    continue;
+                }
+
+                if peer_cons.arm_notify_and_check_empty() {
+                    thread::yield_now();
+                }
+            }
+        });
+
+        // 1. WRITE_STDOUT (direct + multi-chunk + ProcStdout fmt::Write)
+        let n = client
+            .write_str(&mut sys, "hello ")
+            .expect("write_str failed");
+        assert_eq!(n, 6);
+        {
+            let mut out = client.stdout(&mut sys);
+            writeln!(out, "cairn #{}", 8).expect("writeln! failed");
+        }
+        let big = vec![b'Z'; (SLAB_SLOT_SIZE as usize) + 37];
+        let big_n = client
+            .write_stdout(&mut sys, &big)
+            .expect("chunked write_stdout failed");
+        assert_eq!(big_n, big.len());
+
+        let mut expected_stdout = b"hello cairn #8\n".to_vec();
+        expected_stdout.extend_from_slice(&big);
+        assert_eq!(stdout_log.lock().unwrap().as_slice(), expected_stdout.as_slice());
+
+        // 2. READ_STDIN
+        let mut rx = [0u8; 32];
+        let r1 = client
+            .read_stdin(&mut sys, &mut rx[..5])
+            .expect("read_stdin 1 failed");
+        assert_eq!(&rx[..r1], b"typed");
+        let r2 = client
+            .read_stdin(&mut sys, &mut rx)
+            .expect("read_stdin 2 failed");
+        assert_eq!(&rx[..r2], b" input\n");
+        let r3 = client
+            .read_stdin(&mut sys, &mut rx)
+            .expect("read_stdin empty failed");
+        assert_eq!(r3, 0);
+
+        // 3. STORE_PUT & STORE_GET
+        client
+            .store_put(&mut sys, "config/theme", b"nord-dark")
+            .expect("store_put failed");
+        let mut val_buf = [0u8; 64];
+        let vn = client
+            .store_get(&mut sys, "config/theme", &mut val_buf)
+            .expect("store_get failed");
+        assert_eq!(&val_buf[..vn], b"nord-dark");
+        assert_eq!(
+            client.store_get(&mut sys, "config/missing", &mut val_buf),
+            Err(errno::ERR_INVAL)
+        );
+
+        // 4. FS_READ & FS_WRITE
+        let fn1 = client
+            .fs_read(&mut sys, "/boot/motd", &mut val_buf)
+            .expect("fs_read failed");
+        assert_eq!(&val_buf[..fn1], b"welcome to cairn\n");
+        client
+            .fs_write(&mut sys, "/ext4/out.txt", b"written by proc\n")
+            .expect("fs_write failed");
+        let fn2 = client
+            .fs_read(&mut sys, "/ext4/out.txt", &mut val_buf)
+            .expect("fs_read back failed");
+        assert_eq!(&val_buf[..fn2], b"written by proc\n");
+
+        // 5. EXIT
+        client.exit(&mut sys, 0).expect("exit failed");
+
+        supervisor_thread.join().expect("mock supervisor panicked");
+        assert!(exit_seen.load(Ordering::SeqCst));
+        assert_eq!(exit_code.load(Ordering::SeqCst), 0);
+
+        // Drain any doorbell notifications staged on the System SQ.
+        while let Some(sqe) = sys_cons.pop_sqe() {
+            assert_eq!(sqe.opcode, opcode::OP_DOORBELL_RING);
+            assert_eq!(sqe.cap_or_grant, 88);
+        }
+        sys_cons.commit_sq();
+
+        // 6. Verify claim_grant stages the exact OP_CAP_RECV SQE with seq_token
+        // (host ring_enter returns ERR_NOSYS after flushing the SQE).
+        let claim_res = client.claim_grant(&mut sys, launch_grant, CapId(64), 0xABCD);
+        assert_eq!(claim_res, Err(errno::ERR_NOSYS));
+        let recv_sqe = sys_cons.pop_sqe().expect("OP_CAP_RECV SQE not staged");
+        sys_cons.commit_sq();
+        assert_eq!(recv_sqe.opcode, opcode::OP_CAP_RECV);
+        assert_eq!(recv_sqe.cap_or_grant, 44);
+        assert_eq!(recv_sqe.user_data, 0xABCD);
+        assert_eq!(recv_sqe.args[0], launch_grant.grant_id as u64);
+        assert_eq!(recv_sqe.args[1], 64);
+        assert_eq!(recv_sqe.args[2], launch_grant.seq_token);
+    }
+}

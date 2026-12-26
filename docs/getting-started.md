@@ -40,8 +40,9 @@ On boot, Cairn initializes 4 CPU cores (Core 1 is dedicated to zero-trap `SQPOLL
 cairn ▸
 ```
 
-### Exiting Cleanly
-- Type **`shutdown`** (or **`exit`**) at the `cairn ▸` prompt to power off QEMU cleanly.
+### Exiting vs. Shutting Down
+- Type **`exit`** (or press **`Ctrl+D`** on an empty line) to end your current shell session — the supervisor immediately restarts a fresh `cairn-sh` session (clearing your prompt scope and line state) without powering off the OS.
+- Type **`shutdown`** at the `cairn ▸` prompt to power off Cairn OS and exit QEMU cleanly.
 - Emergency QEMU exit: press **`Ctrl+A`** then **`X`**.
 
 > **Persistent disks:** `just shell` automatically creates persistent 4 MiB disk images in `build/ext4-<arch>.img` and `build/store-<arch>.img`, so files, `cairn-store` objects, snapshots, and rotated logs survive reboots! Run `just reset-disks aarch64` any time you want fresh empty disks.
@@ -99,24 +100,30 @@ cairn ▸ ps
 ### Live `htop`-Style Monitor (`top`)
 
 ```text
+# Interactive live dashboard (probes real terminal size via VT100 DSR 6)
 cairn ▸ top
+
+# Single-shot snapshot via standalone top.elf
+cairn ▸ top --once
 ```
 
-`top` refreshes every 500 ms directly from the read-only `SystemTelemetryPage` (press **`q`** or **`Ctrl+C`** to exit):
+`top` dynamically probes your real terminal window dimensions over the serial console using VT100 `DSR 6` (`ESC[6n`, falling back cleanly to `80×24` in headless mode) and refreshes every 500 ms directly from Ring-0's read-only `SystemTelemetryPage`. CPU meters measure true nanosecond CPU utilization with cache-warm core affinity, and the domain table immediately displays Cairn's auto-booted core services (`init`, `brokerd`, and `tty0`) right on boot (press **`q`** or **`Ctrl+C`** to exit):
 
 ```text
- 0[|||||||||||||||||||||  99.6% Sys   ]   2[|||||||||||||||||||||  99.2% Idle  ]
- 1[||||||||||||||||||||| 100.0% SQPOLL]   3[|||||||||||||||||||||  98.2% Idle  ]
-Mem[|                      3.5M/197.1M]  Domains: 1 visible, 1 VCores; 0 running
-Slb[||                       8K/197.1M]  Rings: 2 | SQPOLL: 0 (0/s) | Traps: 67338
+ 0[|                       1.8% Sys   ]   2[|                       0.4% Sys   ]
+ 1[||||||||||||||||||||| 100.0% SQPOLL]   3[                        0.0% Idle  ]
+Mem[|                      4.2M/197.1M]  Domains: 3 visible, 3 VCores; 1 running
+Slb[||                      64K/197.1M]  Rings: 6 | SQPOLL: 0 (0/s) | Traps: 18420
 Qsb[                           0B ep=8]  IOMMU: ARM SMMUv3 (1 doms) | Uptime: 00:00:33
 ────────────────────────────────────────────────────────────────────────────────
 ALIAS        CAP     DOM TIER       STATE    RING_ENTERS     SQES FAULTS(I/P) QUOTA
-init         @0        1 system     RUNNING        66924    45412        14/0 143K/64M
+init         @0        1 system     RUNNING        14210    11042        14/0 143K/64M
+brokerd      @10       2 system     PARKED           124       86         6/0  48K/4M
+tty0         @11       3 system     PARKED          4086     3912         7/0  52K/4M
 ```
 
 Reading the header bars:
-- **Per-CPU meters (`0`, `1`, `2`, `3`)**: Green = user ticks, Red = kernel ticks, Cyan = zero-trap `SQPOLL` ticks (Core 1), plus the live role tag (`Sys`, `User`, `Untrst`, `SQPOLL`, `Idle`).
+- **Per-CPU meters (`0`, `1`, `2`, `3`)**: Green = user nanoseconds, Red = kernel nanoseconds, Cyan = zero-trap `SQPOLL` core (Core 1), plus the live role tag (`Sys`, `User`, `Untrst`, `SQPOLL`, `Idle`).
 - **`Mem`**: Total physical RAM in use (green = domain memory, yellow = shared `BufferSlab`s).
 - **`Slb`**: Shared zero-copy `BufferSlab` frames vs total RAM.
 - **`Qsb`**: Frames currently quarantined in QSBR awaiting grace-period reclamation + current global epoch (`ep=N`). Normally `0B`.
@@ -124,8 +131,10 @@ Reading the header bars:
 ### Kernel & Service Logs (`dmesg`, `logs`)
 
 ```text
-# Dump Ring-0's lock-free overwriting kmsg buffer
+# Dump Ring-0's lock-free overwriting kmsg buffer (runs standalone dmesg.elf)
 cairn ▸ dmesg
+cairn ▸ dmesg --tail 10
+cairn ▸ dmesg --subsys IOMMU
 
 # Read bounded, rotating persistent logs stored in cairn-store (default: kmsg, 20 lines)
 cairn ▸ logs
@@ -148,10 +157,15 @@ Cairn's native disk (`blk2`) is a crash-safe, CRC32C-checksummed, copy-on-write 
 cairn ▸ put notes.txt "First Cairn boot!" #personal topic=os
 cairn ▸ put httpd.conf "port = 8080" #config app=httpd env=prod
 
-# List all objects, or filter by any combination of tags
+# List user objects (hides internal #log segments, caps to 25 newest, prints tag summary)
 cairn ▸ ls
 cairn ▸ ls #config
 cairn ▸ ls #config app=httpd
+
+# Inspect the tag index, include hidden #log segments / all objects, or query #log directly
+cairn ▸ ls --tags        # shorthand: ls -t
+cairn ▸ ls -a            # shorthand for --all (includes #log and lifts the 25-object cap)
+cairn ▸ ls #log
 
 # Read an object (CRC32C verified on every read)
 cairn ▸ cat httpd.conf
@@ -241,6 +255,27 @@ cairn ▸ blk read 0
 cairn ▸ hexdump /boot/limine/limine.conf 128
 ```
 
+### Interactive & Batch Text Editing (`edit`)
+
+`edit` runs as a standalone pure-Cairn TUI editor (`edit.elf`) in its own isolated domain with zero direct disk or PCI authority — all reads and writes go through capability-scoped `cairn.proc.v1` RPCs. It works identically on both pathless `cairn-store` objects and `/ext4` files:
+
+```text
+# Open a cairn-store object in the full-screen ANSI/VT100 editor
+cairn ▸ edit httpd.conf
+
+# Open (or create) a file on the RW /ext4 volume
+cairn ▸ edit /ext4/etc/motd
+```
+
+- **Interactive keys:** Arrow keys, `Home`/`Ctrl+A`, `End`/`Ctrl+E`, `PgUp`/`PgDn`, **`Ctrl+S`** to Save, **`Ctrl+Q`** (or **`Ctrl+C`**) to Quit.
+- **Scripted / batch mode:** Update or append without entering the TUI using `--set` or `--append`:
+
+```text
+cairn ▸ edit httpd.conf --set "port = 8080"
+cairn ▸ edit httpd.conf --append "workers = 4"
+cairn ▸ edit /ext4/etc/motd --set "Welcome to Cairn OS!"
+```
+
 ---
 
 ## 7. Services, Supervision (`sv`), and Running Programs
@@ -259,10 +294,11 @@ cairn ▸ sv manifest
 
 ### Self-Describing Services (`describe`)
 
-Every service in Cairn implements the universal `SVC_OP_DESCRIBE` (`0xFFFF`) introspection opcode:
+Every service in Cairn implements the universal `SVC_OP_DESCRIBE` (`0xFFFF`) introspection opcode. On boot, `init` automatically starts **`brokerd`** (the out-of-process service registry, `cairn.broker.v1`) and **`tty0`** (the out-of-process UART console service, `cairn.tty.v1`, through which `cairn-sh` routes terminal I/O):
 
 ```text
 cairn ▸ describe init
+cairn ▸ describe brokerd
 cairn ▸ describe tty0
 cairn ▸ describe blk0
 cairn ▸ describe ext4
@@ -270,19 +306,26 @@ cairn ▸ describe store
 cairn ▸ describe net0
 ```
 
-For example, `describe tty0` launches `tty-svc.elf`, claims the platform UART IRQ via `OP_IRQ_CLAIM`, and queries `SVC_OP_DESCRIBE` over a zero-copy SPSC ring:
+For example, `describe brokerd` queries `brokerd.elf` over its SPSC ring, and `describe tty0` queries `tty-svc.elf`:
+
+```text
+service: brokerd
+protocol: cairn.broker.v1
+ops: REGISTER(1) LOOKUP(2) LIST(3) UNREGISTER(4) SHUTDOWN(5) DESCRIBE(65535)
+services: 2
+```
 
 ```text
 service: tty-svc
 protocol: cairn.tty.v1
 ops: ATTACH_IRQ(1) WRITE(2) READ(3) SHUTDOWN(4) DESCRIBE(65535)
 irq: 33
-bytes_tx: 0
-bytes_rx: 0
-domain   : 2 (ipc_group=11, tier=system)
+bytes_tx: 4120
+bytes_rx: 128
+domain   : 3 (ipc_group=11, tier=system)
 ```
 
-### Running Standalone `.elf` Programs
+### Running Standalone `.elf` & `#bin` Programs
 
 List all bundled programs in `initrd.tar`:
 
@@ -290,11 +333,22 @@ List all bundled programs in `initrd.tar`:
 cairn ▸ initrd
 ```
 
-Any `.elf` program in `initrd.tar` can be run **directly by name** from `cairn-sh` (no `spawn` boilerplate needed!). For example, run the multi-core SMP & FPU isolation probe:
+Any standalone `.elf` program in `initrd.tar` — **or any custom ELF binary stored in `cairn-store` tagged `#bin`** — can be run **directly by name** from `cairn-sh` (no `spawn` boilerplate and no `initrd.tar` rebuild needed for `#bin` apps!). Standalone CLI/TUI utilities run in isolated domains over `cairn.proc.v1` with arguments passed in shared slab slot 15:
 
 ```text
+# Standalone pure-Cairn CLI & TUI binaries
+cairn ▸ dmesg --tail 10
+cairn ▸ lspci -v
+cairn ▸ top --once
+cairn ▸ edit httpd.conf
+
+# Multi-core SMP & FPU isolation probe
 cairn ▸ smp-probe
-smp-probe (domain 3) completed OK (marker=0xcafebabe00000008)
+smp-probe (domain 4) completed OK (marker=0xcafebabe00000008)
+
+# List and execute custom ELF binaries installed in cairn-store with #bin
+cairn ▸ ls #bin
+cairn ▸ my-tool --help
 ```
 
 Press `Ctrl+C` to interrupt and tear down a long-running standalone program cleanly.
@@ -334,8 +388,9 @@ cairn ▸ trace init
 # Attach OP_RING_TAP to an IPC group, snapshot ring head/tail + RO BufferSlab, and detach
 cairn ▸ tap 1
 
-# Inspect PCIe ECAM devices and active hardware IOMMU translation
+# Inspect PCIe ECAM devices and active hardware IOMMU translation (standalone lspci.elf)
 cairn ▸ lspci
+cairn ▸ lspci -v
 cairn ▸ iommu
 ```
 

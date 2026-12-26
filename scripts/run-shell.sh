@@ -50,9 +50,9 @@ esac
 echo "[cairn-sh] Building kernel + userspace for arch=$ARCH ($TARGET)..."
 if [[ -n "$K_RUSTFLAGS" ]]; then
     RUSTFLAGS="$K_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel --target "$TARGET"
-    RUSTFLAGS="$U_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-smp-probe --target "$TARGET"
+    RUSTFLAGS="$U_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit --target "$TARGET"
 else
-    cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-smp-probe --target "$TARGET"
+    cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit --target "$TARGET"
 fi
 
 BIN_DIR="$ROOT_DIR/target/$TARGET/debug"
@@ -81,6 +81,11 @@ cp "$BIN_DIR/virtio-blk" "$INITRD_STAGE/virtio-blk.elf"
 cp "$BIN_DIR/blk-svc" "$INITRD_STAGE/blk-svc.elf"
 cp "$BIN_DIR/tty-svc" "$INITRD_STAGE/tty-svc.elf"
 cp "$BIN_DIR/smp-probe" "$INITRD_STAGE/smp-probe.elf"
+cp "$BIN_DIR/brokerd" "$INITRD_STAGE/brokerd.elf"
+cp "$BIN_DIR/dmesg" "$INITRD_STAGE/dmesg.elf"
+cp "$BIN_DIR/top" "$INITRD_STAGE/top.elf"
+cp "$BIN_DIR/lspci" "$INITRD_STAGE/lspci.elf"
+cp "$BIN_DIR/edit" "$INITRD_STAGE/edit.elf"
 COPYFILE_DISABLE=1 tar --format=ustar -cf "$INITRD_TAR" -C "$INITRD_STAGE" .
 
 cp "$EFI_SRC" "$ESP_DIR/EFI/BOOT/$EFI_DST"
