@@ -1,0 +1,393 @@
+# Getting Started with Cairn OS
+
+A hands-on guide to booting, navigating, and using **Cairn OS** — a capability-based SPSC ring-buffer operating system with a fish-like shell (`cairn-sh`), pathless CoW storage (`cairn-store`), RW Linux `ext4` interop, live `htop`-style telemetry, and hardware-IOMMU-isolated userspace drivers.
+
+> Want to **build** your own programs or services in Rust or C for Cairn? See [docs/userland-guide.md](./userland-guide.md).  
+> Want the full microkernel wire ABI and architecture spec? See [docs/spec.md](./spec.md).
+
+---
+
+## 1. Prerequisites & Booting Cairn
+
+### Requirements (Host Machine)
+- **Rust** (stable, with bare-metal targets installed: `aarch64-unknown-none`, `x86_64-unknown-none`, `riscv64gc-unknown-none-elf`)
+- **QEMU** (`qemu-system-aarch64`, `qemu-system-x86_64`, `qemu-system-riscv64`) + EDK2 UEFI firmware
+- **`just`** (optional, recommended for one-word workflows)
+
+### Launch the Interactive Shell
+
+```bash
+# Boot Cairn on AArch64 (-smp 4, ARM SMMUv3 IOMMU, 3 VirtIO disks, VirtIO-net)
+just shell
+
+# Or choose a specific architecture:
+just shell aarch64
+just shell x86_64
+just shell riscv64
+```
+
+Without `just`, run `./scripts/run-shell.sh aarch64` (or `x86_64` / `riscv64`).
+
+On boot, Cairn initializes 4 CPU cores (Core 1 is dedicated to zero-trap `SQPOLL`; Cores 0, 2, and 3 schedule userspace VCores), attaches the hardware IOMMU, and drops you directly into `cairn-sh`:
+
+```text
+  ╔══════════════════════════════════════════════════════════════╗
+  ║  CAIRN OS  — Capability-Native Interactive Shell (cairn-sh)  ║
+  ╚══════════════════════════════════════════════════════════════╝
+  arch: aarch64  cpus: 4  ram: 193/197 MiB free  iommu: ARM SMMUv3
+  Quick start: type 'help', 'ps', 'top', 'caps', or 'ls /'. Tab completes; → accepts hints.
+
+cairn ▸
+```
+
+### Exiting Cleanly
+- Type **`shutdown`** (or **`exit`**) at the `cairn ▸` prompt to power off QEMU cleanly.
+- Emergency QEMU exit: press **`Ctrl+A`** then **`X`**.
+
+> **Persistent disks:** `just shell` automatically creates persistent 4 MiB disk images in `build/ext4-<arch>.img` and `build/store-<arch>.img`, so files, `cairn-store` objects, snapshots, and rotated logs survive reboots! Run `just reset-disks aarch64` any time you want fresh empty disks.
+
+---
+
+## 2. Cairn Mental Model (60-Second Cheat Sheet)
+
+If you are coming from Linux or macOS, Cairn keeps the terminal ergonomic while replacing POSIX's global ambient state with explicit capabilities:
+
+| Linux / POSIX | Cairn OS | Why it's different |
+| :--- | :--- | :--- |
+| Global `PID` (`kill 421`) | Local alias or `@cap` (`revoke probe`) | There is no global process table. You can only inspect or revoke domains you hold a capability for. |
+| Directory tree (`/etc/app/conf`) | Pathless `cairn-store` (`#config app=httpd`) | Native objects live in a CRC32C-verified CoW store indexed by `#labels` and `k=v` tags. Legacy `/ext4/...` and `/boot/...` paths still work when you want them. |
+| `cd /etc/httpd` | `use #config app=httpd` | Scopes your shell prompt (`cairn [#config app=httpd] ▸`). Every `ls` filters by it and every `put` inherits those tags automatically. |
+| `systemd` / `systemctl` | `sv` & `boot.tree` | Supervision is a strict capability & `MemoryQuota` tree; revoking a parent supervisor tears down its entire subtree atomically. |
+| Guessing flags / manpages | `describe <service>` | Every Cairn service answers `SVC_OP_DESCRIBE` (`0xFFFF`) over its own SPSC ring with its live protocol, opcodes, and stats. |
+| `htop` / `/proc` | `top` & `ps` | Powered by lock-free read-only kernel telemetry pages (`SystemTelemetryPage` + `DomainTelemetry`), zero `/proc` parsing. |
+| `dmesg` / `journalctl` | `dmesg` & `logs <svc>` | `dmesg` reads Ring-0's lock-free `kmsg` ring; `logs` reads bounded, auto-rotating `#log` segments in `cairn-store`. |
+
+---
+
+## 3. Navigating `cairn-sh`
+
+`cairn-sh` is modeled after **fish**:
+
+- **Live syntax highlighting:** Valid built-in commands and bundled `.elf` programs highlight in green, unknown commands in red, `@cap` slots and paths in cyan, `#labels` and `k=v` tags in magenta/yellow.
+- **Inline autosuggestions:** Dim ghost text appears as you type from history and known commands/objects.
+- **Keybindings:**
+  - `Tab` — context-aware completion (commands, `@cap` aliases, initrd `.elf` programs, `cairn-store` object names, `#tags`, snapshot names)
+  - `→` or `Ctrl+F` — accept inline autosuggestion
+  - `↑` / `↓` — cycle command history
+  - `Ctrl+R` — interactive reverse history search
+  - `Ctrl+A` / `Ctrl+E` — jump to start / end of line
+  - `Ctrl+W` / `Ctrl+U` — delete previous word / clear line
+  - `Ctrl+L` — clear screen
+  - `Ctrl+C` — cancel current line or interrupt a running program / `top`
+
+Type `help` at any time for a categorized summary of all commands.
+
+---
+
+## 4. System Monitoring, Telemetry & Logs
+
+### Quick Overview (`sysinfo`, `uptime`, `ps`)
+
+```text
+cairn ▸ sysinfo
+cairn ▸ uptime
+cairn ▸ ps
+```
+
+`ps` lists every domain reachable via your shell's capabilities, showing its local alias, `@cap` slot, domain ID, immutable trust tier (`system` / `user` / `untrusted`), state, `ring_enter` traps, SQEs processed, inline/pager page faults (`I/P`), and `MemoryQuota` usage.
+
+### Live `htop`-Style Monitor (`top`)
+
+```text
+cairn ▸ top
+```
+
+`top` refreshes every 500 ms directly from the read-only `SystemTelemetryPage` (press **`q`** or **`Ctrl+C`** to exit):
+
+```text
+ 0[|||||||||||||||||||||  99.6% Sys   ]   2[|||||||||||||||||||||  99.2% Idle  ]
+ 1[||||||||||||||||||||| 100.0% SQPOLL]   3[|||||||||||||||||||||  98.2% Idle  ]
+Mem[|                      3.5M/197.1M]  Domains: 1 visible, 1 VCores; 0 running
+Slb[||                       8K/197.1M]  Rings: 2 | SQPOLL: 0 (0/s) | Traps: 67338
+Qsb[                           0B ep=8]  IOMMU: ARM SMMUv3 (1 doms) | Uptime: 00:00:33
+────────────────────────────────────────────────────────────────────────────────
+ALIAS        CAP     DOM TIER       STATE    RING_ENTERS     SQES FAULTS(I/P) QUOTA
+init         @0        1 system     RUNNING        66924    45412        14/0 143K/64M
+```
+
+Reading the header bars:
+- **Per-CPU meters (`0`, `1`, `2`, `3`)**: Green = user ticks, Red = kernel ticks, Cyan = zero-trap `SQPOLL` ticks (Core 1), plus the live role tag (`Sys`, `User`, `Untrst`, `SQPOLL`, `Idle`).
+- **`Mem`**: Total physical RAM in use (green = domain memory, yellow = shared `BufferSlab`s).
+- **`Slb`**: Shared zero-copy `BufferSlab` frames vs total RAM.
+- **`Qsb`**: Frames currently quarantined in QSBR awaiting grace-period reclamation + current global epoch (`ep=N`). Normally `0B`.
+
+### Kernel & Service Logs (`dmesg`, `logs`)
+
+```text
+# Dump Ring-0's lock-free overwriting kmsg buffer
+cairn ▸ dmesg
+
+# Read bounded, rotating persistent logs stored in cairn-store (default: kmsg, 20 lines)
+cairn ▸ logs
+cairn ▸ logs kmsg 10
+cairn ▸ logs tty0 20
+```
+
+`logs` automatically enforces a strict per-service disk budget (`256 KiB × 8` segments by default) so logs can never fill up your disk.
+
+---
+
+## 5. Native Storage: `cairn-store` (Pathless CoW + Tags)
+
+Cairn's native disk (`blk2`) is a crash-safe, CRC32C-checksummed, copy-on-write object store. Instead of inventing nested folders, you attach **`#labels`** and **`key=value`** metadata tags to objects.
+
+### Basic Create, Read, Append & Query
+
+```text
+# Save objects with #labels and k=v tags (created_at is added automatically)
+cairn ▸ put notes.txt "First Cairn boot!" #personal topic=os
+cairn ▸ put httpd.conf "port = 8080" #config app=httpd env=prod
+
+# List all objects, or filter by any combination of tags
+cairn ▸ ls
+cairn ▸ ls #config
+cairn ▸ ls #config app=httpd
+
+# Read an object (CRC32C verified on every read)
+cairn ▸ cat httpd.conf
+
+# Append to an existing object
+cairn ▸ append httpd.conf "workers = 4"
+cairn ▸ cat httpd.conf
+```
+
+### Working with Scopes (`use`)
+
+Instead of typing `#config app=httpd` over and over, lock your prompt into a tag scope with **`use`**:
+
+```text
+cairn ▸ use #config app=httpd
+cairn [#config app=httpd] ▸ ls
+# Only shows objects matching #config AND app=httpd
+
+cairn [#config app=httpd] ▸ put tls.conf "min_version = 1.3"
+# Automatically tagged with #config, app=httpd, and created_at=<ms>!
+
+cairn [#config app=httpd] ▸ use clear
+cairn ▸
+```
+
+### Editing Tags, Sealing & Deleting
+
+```text
+# Inspect tags on an object
+cairn ▸ tag httpd.conf
+
+# Add (+...) and remove (-...) labels or k=v tags in one command
+cairn ▸ tag httpd.conf +reviewed owner=alice -env=prod
+
+# Seal an object permanently immutable (blocks edits and deletion)
+cairn ▸ seal tls.conf
+cairn ▸ rm tls.conf
+# -> rm: ERR_PERM (sealed objects cannot be modified or deleted)
+
+# Delete an unsealed object
+cairn ▸ rm notes.txt
+```
+
+### O(1) Snapshots & Atomic Rollback
+
+Because `cairn-store` is copy-on-write with dual atomic superblocks, snapshots are instant:
+
+```text
+# Take a named snapshot
+cairn ▸ snap before-edit
+cairn ▸ snap ls
+
+# Make a bad edit
+cairn ▸ put httpd.conf "port = BROKEN"
+cairn ▸ cat httpd.conf
+
+# Roll back the entire store atomically to the snapshot
+cairn ▸ rollback before-edit
+cairn ▸ cat httpd.conf
+# -> back to the exact state at 'before-edit'!
+```
+
+---
+
+## 6. Linux Disk Interop (`/ext4`) & Boot Volume (`/boot`)
+
+Whenever a command receives an argument starting with **`/`**, `cairn-sh` seamlessly routes it to the mounted filesystems:
+- **`/boot/...`** — Read-only FAT32 EFI System Partition (`blk0`)
+- **`/ext4/...`** — Full read-write Linux `ext4` volume (`blk1`)
+
+```text
+# Browse the boot partition and inspect Limine's boot config
+cairn ▸ ls /
+cairn ▸ ls /boot/limine
+cairn ▸ cat /boot/limine/limine.conf
+
+# Create directories and files on the RW ext4 interop disk
+cairn ▸ mkdir /ext4/etc
+cairn ▸ write /ext4/etc/motd "Hello from Cairn on ext4!"
+cairn ▸ ls /ext4/etc
+cairn ▸ cat /ext4/etc/motd
+cairn ▸ rm /ext4/etc/motd
+
+# Low-level block & hex inspection (over hardware IOMMU)
+cairn ▸ blk info
+cairn ▸ blk read 0
+cairn ▸ hexdump /boot/limine/limine.conf 128
+```
+
+---
+
+## 7. Services, Supervision (`sv`), and Running Programs
+
+### Inspecting the Supervision Tree (`sv`)
+
+Cairn declares its boot supervision tree in [userspace/boot.tree](../userspace/boot.tree) using nested blocks that define strict `MemoryQuota` and `TrustTier` boundaries:
+
+```text
+# Visual status of the supervision tree + live domains
+cairn ▸ sv
+
+# Print the raw declarative boot.tree manifest
+cairn ▸ sv manifest
+```
+
+### Self-Describing Services (`describe`)
+
+Every service in Cairn implements the universal `SVC_OP_DESCRIBE` (`0xFFFF`) introspection opcode:
+
+```text
+cairn ▸ describe init
+cairn ▸ describe tty0
+cairn ▸ describe blk0
+cairn ▸ describe ext4
+cairn ▸ describe store
+cairn ▸ describe net0
+```
+
+For example, `describe tty0` launches `tty-svc.elf`, claims the platform UART IRQ via `OP_IRQ_CLAIM`, and queries `SVC_OP_DESCRIBE` over a zero-copy SPSC ring:
+
+```text
+service: tty-svc
+protocol: cairn.tty.v1
+ops: ATTACH_IRQ(1) WRITE(2) READ(3) SHUTDOWN(4) DESCRIBE(65535)
+irq: 33
+bytes_tx: 0
+bytes_rx: 0
+domain   : 2 (ipc_group=11, tier=system)
+```
+
+### Running Standalone `.elf` Programs
+
+List all bundled programs in `initrd.tar`:
+
+```text
+cairn ▸ initrd
+```
+
+Any `.elf` program in `initrd.tar` can be run **directly by name** from `cairn-sh` (no `spawn` boilerplate needed!). For example, run the multi-core SMP & FPU isolation probe:
+
+```text
+cairn ▸ smp-probe
+smp-probe (domain 3) completed OK (marker=0xcafebabe00000008)
+```
+
+Press `Ctrl+C` to interrupt and tear down a long-running standalone program cleanly.
+
+### Spawning & Revoking Long-Lived Domains (`spawn`, `revoke`)
+
+To keep a domain running in the background with explicit trust tier, memory quota, and local alias:
+
+```text
+# Spawn a domain with a 4 MiB quota at TrustTier::User
+cairn ▸ spawn fault-probe.elf --tier user --quota 4M --as probe
+
+# Verify it appears in your local domain table
+cairn ▸ ps
+
+# Revoke its capability — tears down its VSpace, VCores, and refunds its quota
+cairn ▸ revoke probe
+```
+
+You can also target any domain by its local capability slot (e.g. `revoke @4`, `caps @0`).
+
+---
+
+## 8. Live Capability, Flight-Recorder & Ring Inspection
+
+Cairn's observability primitives work without pausing or breaking isolation:
+
+```text
+# Inspect all live capability slots (kind, rights, CDT node, object ID) in a domain
+cairn ▸ caps
+cairn ▸ caps init
+
+# Dump a domain's lock-free overwriting flight-recorder ring
+cairn ▸ trace
+cairn ▸ trace init
+
+# Attach OP_RING_TAP to an IPC group, snapshot ring head/tail + RO BufferSlab, and detach
+cairn ▸ tap 1
+
+# Inspect PCIe ECAM devices and active hardware IOMMU translation
+cairn ▸ lspci
+cairn ▸ iommu
+```
+
+---
+
+## 9. Networking
+
+Cairn ships a userspace VirtIO-PCI 1.0 network driver (`cairn-net`) behind the hardware IOMMU with Ethernet/ARP/IPv4/ICMP/UDP/TCP/HTTP support connected to QEMU's user-mode SLIRP gateway (`10.0.2.2`, guest IP `10.0.2.15`):
+
+```text
+# Show NIC MAC, IPv4 config, gateway, and IOMMU backend
+cairn ▸ net
+
+# Ping QEMU's virtual gateway (default: 10.0.2.2, 3 packets)
+cairn ▸ ping
+cairn ▸ ping 10.0.2.2 5
+
+# Fetch an HTTP/1.0 endpoint (e.g., a local server running on your host at 10.0.2.2:8000)
+cairn ▸ http 10.0.2.2:8000 /
+```
+
+> **Tip:** To test `http` locally, start `python3 -m http.server 8000` in another terminal on your host machine, then run `http 10.0.2.2:8000 /` inside `cairn-sh`.
+
+---
+
+## 10. Running Self-Tests & Host Workflow (`just`)
+
+### Inside `cairn-sh`
+Run the full 20-test integration suite on demand without rebooting:
+
+```text
+cairn ▸ test
+```
+
+### From Your Host Terminal (`justfile`)
+
+| Command | What it does |
+| :--- | :--- |
+| `just` | List all available recipes |
+| `just shell [arch]` | Boot interactive `cairn-sh` in QEMU (`aarch64` default, or `x86_64` / `riscv64`) |
+| `just test` | Run all host unit & doc tests (`cargo test`) |
+| `just test-qemu [arch]` | Run full CI suite (`all` runs host tests + all 3 arches on `-smp 4`, 20/20 PASS) |
+| `just build [arch]` | Build kernel + all userspace ELFs for one arch (`just build-all` for all 3) |
+| `just check-all` | Strict `RUSTFLAGS="-D warnings"` check across host + all 3 bare-metal targets |
+| `just check-c-header` | Verify `include/cairn.h` under strict C11 and C++11 `-Werror` |
+| `just reset-disks [arch]` | Wipe persistent `ext4` and `cairn-store` disk images for clean re-formatting |
+| `just version` | Print the workspace version (`just bump-version X.Y.Z` to bump cleanly) |
+| `just log` | Show recent Jujutsu (`jj`) history |
+| `just clean` | Clean Cargo and generated ESP/initrd/disk artifacts (keeps cached Limine) |
+
+---
+
+## Where to Go Next
+- **Write your own Cairn apps & services** (Rust `cairn-std` or C `include/cairn.h`): [docs/userland-guide.md](./userland-guide.md)
+- **Deep dive into Cairn's kernel & wire ABI**: [docs/spec.md](./docs/spec.md)
