@@ -62,8 +62,8 @@ run_arch() {
     local INITRD_STAGE="$ROOT_DIR/build/initrd-stage-$ARCH"
     local INITRD_TAR="$ROOT_DIR/build/initrd-$ARCH.tar"
     local ESP_DIR="$ROOT_DIR/build/esp-$ARCH"
-    local EXT4_IMG="$ROOT_DIR/build/ext4-$ARCH.img"
-    local STORE_IMG="$ROOT_DIR/build/store-$ARCH.img"
+    local EXT4_IMG="$ROOT_DIR/build/test-ext4-$ARCH.img"
+    local STORE_IMG="$ROOT_DIR/build/test-store-$ARCH.img"
     local LOG_FILE="$ROOT_DIR/build/test-$ARCH.log"
 
     rm -rf "$INITRD_STAGE" "$INITRD_TAR" "$ESP_DIR"

@@ -4991,6 +4991,7 @@ impl ShellHost for InitShellHost {
         }
         let start = self.monotonic_ns();
         let end = start.saturating_add(timeout_ms.saturating_mul(1_000_000));
+        let active_bitmap = unsafe { self.boot.active_bitmap() };
         loop {
             if self.poll_console_rx() > 0 {
                 return;
@@ -4998,6 +4999,12 @@ impl ShellHost for InitShellHost {
             let now = self.monotonic_ns();
             if now >= end {
                 return;
+            }
+            // Drain any already-consumed doorbell bits and System CQEs before parking so
+            // Ring-0 puts Core 0 into WFI/HLT instead of returning immediately.
+            let _ = active_bitmap.drain_range(1, |_| {});
+            if let Some(sys) = self.sys.as_mut() {
+                let _ = sys.drain_cq(|_| {});
             }
             let slice_deadline = now.saturating_add(INPUT_POLL_SLICE_NS).min(end).max(1);
             let _ = ring_enter(enter_flags::WAIT, 1, slice_deadline);

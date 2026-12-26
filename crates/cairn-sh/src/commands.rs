@@ -52,6 +52,8 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "mkdir",
     "write",
     "initrd",
+    "programs",
+    "apps",
     "spawn",
     "revoke",
     "net",
@@ -291,6 +293,7 @@ fn exec_command_internal<H: ShellHost>(
         "mkdir" => cmd_mkdir(host, rest),
         "write" => cmd_write(host, rest),
         "initrd" => cmd_initrd(host),
+        "programs" | "apps" => cmd_programs(host),
         "spawn" => cmd_spawn(host, rest),
         "revoke" => cmd_revoke(host, rest),
         "net" => cmd_net(host),
@@ -386,7 +389,8 @@ fn cmd_help<H: ShellHost>(host: &mut H) {
 
     let _ = writeln!(out, "  {BOLD_CYAN}Domains & Lifecycle{RESET}");
     let _ = writeln!(out, "    {BOLD_GREEN}sv{RESET} [status|manifest]         Show supervision tree or raw boot.tree manifest");
-    let _ = writeln!(out, "    {BOLD_GREEN}initrd{RESET}                       List bundled ELF binaries in initrd.tar");
+    let _ = writeln!(out, "    {BOLD_GREEN}programs{RESET} (or {BOLD_GREEN}apps{RESET})           List all installed programs (initrd + store #bin) & built-ins");
+    let _ = writeln!(out, "    {BOLD_GREEN}initrd{RESET}                       List raw files bundled in initrd.tar");
     let _ = writeln!(out, "    {BOLD_GREEN}spawn{RESET} <elf> [--tier system|user|untrusted] [--quota 4M] [--as <alias>]");
     let _ = writeln!(out, "    {BOLD_GREEN}revoke{RESET} <alias|@cap>          Revoke a local capability (CDT teardown)\n");
 
@@ -1688,6 +1692,71 @@ fn cmd_hexdump<H: ShellHost>(host: &mut H, args: &[String]) {
             ));
         }
     }
+}
+
+fn cmd_programs<H: ShellHost>(host: &mut H) {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{BOLD_WHITE}{:<20} {:<14} {:>8}{RESET}",
+        "PROGRAM", "SOURCE", "SIZE"
+    );
+
+    let mut count = 0usize;
+
+    // 1. Standalone programs bundled in initrd (display clean extensionless names).
+    for (name, size) in host.list_initrd() {
+        if name == "boot.tree" {
+            continue;
+        }
+        let clean = name.strip_suffix(".elf").unwrap_or(&name);
+        let _ = writeln!(
+            out,
+            "{BOLD_GREEN}{:<20}{RESET} {:<14} {:>8}",
+            clean,
+            "initrd",
+            format_human_size(size as u64)
+        );
+        count += 1;
+    }
+
+    // 2. User-installed `#bin` programs stored in cairn-store.
+    if let Ok(objs) = host.store_query(&[("tag", "bin")]) {
+        for obj in objs {
+            let clean = obj.name.strip_suffix(".elf").unwrap_or(&obj.name);
+            let _ = writeln!(
+                out,
+                "{BOLD_CYAN}{:<20}{RESET} {:<14} {:>8}",
+                clean,
+                "store #bin",
+                format_human_size(obj.size)
+            );
+            count += 1;
+        }
+    }
+
+    if count == 0 {
+        let _ = writeln!(out, "  {DIM_GRAY}(no standalone programs installed){RESET}");
+    } else {
+        let _ = writeln!(
+            out,
+            "{DIM_GRAY}{count} runnable program(s) — invoke directly by name (no '.elf' needed){RESET}"
+        );
+    }
+
+    let _ = write!(out, "\n{BOLD_WHITE}Shell Built-ins:{RESET}\n  ");
+    for (i, cmd) in KNOWN_COMMANDS.iter().enumerate() {
+        if i > 0 {
+            if i % 10 == 0 {
+                out.push_str("\n  ");
+            } else {
+                out.push_str("  ");
+            }
+        }
+        let _ = write!(out, "{CYAN}{cmd}{RESET}");
+    }
+    out.push('\n');
+    host.write_str(&out);
 }
 
 fn cmd_initrd<H: ShellHost>(host: &mut H) {
@@ -3778,5 +3847,15 @@ mod tests {
         let help = host.take_out();
         assert!(help.contains("dmesg"));
         assert!(help.contains("logs"));
+
+        // `programs` (alias `apps`) lists extensionless initrd binaries and shell built-ins.
+        exec_command(&mut host, "programs");
+        let progs = host.take_out();
+        assert!(progs.contains("virtio-blk"));
+        assert!(!progs.contains("virtio-blk.elf"));
+        assert!(progs.contains("initrd"));
+        assert!(progs.contains("Shell Built-ins:"));
+        exec_command(&mut host, "apps");
+        assert!(host.take_out().contains("Shell Built-ins:"));
     }
 }

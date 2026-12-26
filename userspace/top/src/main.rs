@@ -8,7 +8,7 @@
 
 use cairn::prelude::*;
 use cairn::std::{env, io, sys, time};
-use cairn_sh::top_ui::render_htop_header;
+use cairn_sh::top_ui::render_htop_header_sized;
 use cairn_sh::{ShellCpuStat, ShellSystemTelemetry};
 
 const REFRESH_INTERVAL_NS: u64 = 500_000_000;
@@ -80,20 +80,38 @@ fn main() -> Result<()> {
     if single_shot {
         let cur = to_shell_telemetry(&sys::telemetry()?);
         let mut raw = String::with_capacity(1024);
-        render_htop_header(&cur, None, cur.active_domains as usize, &mut raw);
+        render_htop_header_sized(
+            &cur,
+            None,
+            cur.active_domains as usize,
+            io::DEFAULT_TERM_COLS,
+            &mut raw,
+        );
         io::write_raw(io::to_crlf(&raw).as_bytes())?;
         return Ok(());
     }
+
+    let probe = io::probe_terminal_size();
+    let term_cols = probe.cols;
 
     let mut prev: Option<ShellSystemTelemetry> = None;
     loop {
         let cur = to_shell_telemetry(&sys::telemetry()?);
         let mut raw = String::with_capacity(1024);
         raw.push_str("\x1b[2J\x1b[H");
-        render_htop_header(&cur, prev.as_ref(), cur.active_domains as usize, &mut raw);
+        render_htop_header_sized(
+            &cur,
+            prev.as_ref(),
+            cur.active_domains as usize,
+            term_cols,
+            &mut raw,
+        );
         raw.push_str(FOOTER);
 
         if io::write_raw(io::to_crlf(&raw).as_bytes()).is_err() {
+            break;
+        }
+        if probe.exit_requested {
             break;
         }
         prev = Some(cur);

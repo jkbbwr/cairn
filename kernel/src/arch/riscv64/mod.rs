@@ -14,6 +14,9 @@ pub const ARCH_NAME: &str = "riscv64";
 /// QEMU `virt` 16550A UART0 PLIC external IRQ number.
 #[allow(dead_code)]
 pub const PLATFORM_CONSOLE_IRQ: u32 = 10;
+/// QEMU `virt` NS16550A UART0 physical MMIO base + controller kind for userspace `tty-svc`.
+pub const PLATFORM_UART_MMIO: Option<(u64, u32)> =
+    Some((0x1000_0000, cairn_abi::platform_mmio::UART_KIND_NS16550A));
 
 /// `sstatus.FS` = Dirty (`0b11 << 13`): enables RV64F/D floating-point instructions.
 const SSTATUS_FS_DIRTY: u64 = 0b11 << 13;

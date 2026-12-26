@@ -10,6 +10,7 @@
 
 use core::panic::PanicInfo;
 
+use cairn_abi::platform_mmio;
 use cairn_rt::{
     ACTIVE_BITMAP_WORDS, CapId, Cqe, InflightSlotSet, RingConsumer, Sqe, SystemRing,
     UserBootstrap, enter_flags, errno, opcode, ring_enter, sqe_flags,
@@ -23,6 +24,128 @@ const CONSOLE_INLINE_WRITE_MAX: usize = 24;
 const IRQ_WATCH_IDX: u32 = 1;
 const RX_FIFO_CAP: usize = 256;
 const SYS_UD_DOORBELL_BASE: u64 = 0x7000_0000_0000_0000;
+const UART_MMIO_VA: u64 = 0x0000_0000_0430_0000;
+
+/// Active serial transport backend for `tty-svc`.
+///
+/// On MMIO UART platforms (`aarch64` PL011 and `riscv64` NS16550A), `tty-svc` maps the
+/// hardware UART page directly into EL0/U-mode via `OP_PLATFORM_MMIO_MAP` and drives TX/RX
+/// with zero `OP_CONSOLE_*` kernel traps. On x86_64 (port-I/O COM1), it falls back to
+/// `OP_CONSOLE_WRITE`/`OP_CONSOLE_READ`.
+#[derive(Clone, Copy)]
+enum UartBackend {
+    KernelConsole,
+    Pl011(usize),
+    Ns16550a(usize),
+}
+
+impl UartBackend {
+    fn probe(sys: &mut SystemRing, next_ud: &mut u64) -> Self {
+        match sys.submit_sync(Sqe {
+            opcode: opcode::OP_PLATFORM_MMIO_MAP,
+            user_data: bump_ud(next_ud),
+            args: [platform_mmio::CONSOLE_UART, UART_MMIO_VA, 0, 0],
+            ..Sqe::default()
+        }) {
+            Ok(cqe) if cqe.result >= 0 => match cqe.aux32 {
+                platform_mmio::UART_KIND_PL011 => Self::Pl011(UART_MMIO_VA as usize),
+                platform_mmio::UART_KIND_NS16550A => Self::Ns16550a(UART_MMIO_VA as usize),
+                _ => Self::KernelConsole,
+            },
+            _ => Self::KernelConsole,
+        }
+    }
+
+    const fn describe_label(self) -> &'static str {
+        match self {
+            Self::Pl011(_) => "userspace-mmio (PL011)",
+            Self::Ns16550a(_) => "userspace-mmio (16550A)",
+            Self::KernelConsole => "kernel-console (COM1)",
+        }
+    }
+
+    #[inline]
+    fn write_all(self, sys: &mut SystemRing, next_ud: &mut u64, bytes: &[u8]) -> Result<usize, i64> {
+        match self {
+            Self::Pl011(base) => {
+                // PL011: DR = +0x00, FR = +0x18 (bit 5 = TXFF).
+                let dr = base as *mut u32;
+                let fr = (base + 0x18) as *const u32;
+                for &b in bytes {
+                    unsafe {
+                        while (fr.read_volatile() & (1 << 5)) != 0 {
+                            core::hint::spin_loop();
+                        }
+                        dr.write_volatile(b as u32);
+                    }
+                }
+                Ok(bytes.len())
+            }
+            Self::Ns16550a(base) => {
+                // NS16550A: THR = +0x00, LSR = +0x05 (bit 5 = THRE).
+                let thr = base as *mut u8;
+                let lsr = (base + 0x05) as *const u8;
+                for &b in bytes {
+                    unsafe {
+                        while (lsr.read_volatile() & (1 << 5)) == 0 {
+                            core::hint::spin_loop();
+                        }
+                        thr.write_volatile(b);
+                    }
+                }
+                Ok(bytes.len())
+            }
+            Self::KernelConsole => console_write_all(sys, next_ud, bytes),
+        }
+    }
+
+    #[inline]
+    fn read_byte_mmio(self) -> Option<u8> {
+        match self {
+            Self::Pl011(base) => {
+                // PL011: DR = +0x00, FR = +0x18 (bit 4 = RXFE), ICR = +0x44 (RXIC|RTIC).
+                let dr = base as *const u32;
+                let fr = (base + 0x18) as *const u32;
+                let icr = (base + 0x44) as *mut u32;
+                unsafe {
+                    if (fr.read_volatile() & (1 << 4)) != 0 {
+                        icr.write_volatile((1 << 4) | (1 << 6));
+                        None
+                    } else {
+                        Some((dr.read_volatile() & 0xFF) as u8)
+                    }
+                }
+            }
+            Self::Ns16550a(base) => {
+                // NS16550A: RBR = +0x00, LSR = +0x05 (bit 0 = DR).
+                let rbr = base as *const u8;
+                let lsr = (base + 0x05) as *const u8;
+                unsafe {
+                    if (lsr.read_volatile() & 1) != 0 {
+                        Some(rbr.read_volatile())
+                    } else {
+                        None
+                    }
+                }
+            }
+            Self::KernelConsole => None,
+        }
+    }
+
+    fn drain_into_fifo(self, sys: &mut SystemRing, next_ud: &mut u64, rx_fifo: &mut RxFifo) {
+        match self {
+            Self::Pl011(_) | Self::Ns16550a(_) => {
+                while rx_fifo.free_space() > 0 {
+                    let Some(b) = self.read_byte_mmio() else {
+                        break;
+                    };
+                    let _ = rx_fifo.push(b);
+                }
+            }
+            Self::KernelConsole => drain_console_into_fifo(sys, next_ud, rx_fifo),
+        }
+    }
+}
 
 struct SliceWriter<'a> {
     buf: &'a mut [u8],
@@ -109,11 +232,19 @@ impl RxFifo {
     }
 }
 
-fn write_describe(dst: &mut [u8], hw_irq: u32, bytes_tx: u64, bytes_rx: u64) -> usize {
+fn write_describe(
+    dst: &mut [u8],
+    backend: UartBackend,
+    hw_irq: u32,
+    bytes_tx: u64,
+    bytes_rx: u64,
+) -> usize {
     let mut w = SliceWriter::new(dst);
     w.write_str("service: tty-svc\n");
     w.write_str("protocol: cairn.tty.v1\n");
-    w.write_str("ops: ATTACH_IRQ(1) WRITE(2) READ(3) SHUTDOWN(4) DESCRIBE(65535)\n");
+    w.write_str("backend: ");
+    w.write_str(backend.describe_label());
+    w.write_str("\nops: ATTACH_IRQ(1) WRITE(2) READ(3) SHUTDOWN(4) DESCRIBE(65535)\n");
     w.write_str("irq: ");
     w.write_u64(hw_irq as u64);
     w.write_str("\nbytes_tx: ");
@@ -224,6 +355,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let watch_words = ((max_watch_idx as usize) / 64 + 1).min(ACTIVE_BITMAP_WORDS);
     let mut next_ud: u64 = 1;
     let mut doorbell_seq: u64 = 0;
+    let uart = UartBackend::probe(&mut sys, &mut next_ud);
 
     let mut irq_cap: Option<CapId> = None;
     let mut hw_irq: u32 = 0;
@@ -241,7 +373,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             }
         });
         if irq_fired && irq_cap.is_some() {
-            drain_console_into_fifo(&mut sys, &mut next_ud, &mut rx_fifo);
+            uart.drain_into_fifo(&mut sys, &mut next_ud, &mut rx_fifo);
             ack_console_irq(&mut sys, &mut next_ud, irq_cap);
         }
         peer.clear_notify_on_empty();
@@ -370,7 +502,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                 sqe.slab_offset,
                                 sqe.len,
                             ) {
-                                Some(src) => match console_write_all(&mut sys, &mut next_ud, src) {
+                                Some(src) => match uart.write_all(&mut sys, &mut next_ud, src) {
                                     Ok(written) => {
                                         bytes_tx = bytes_tx.saturating_add(written as u64);
                                         written as i64
@@ -419,36 +551,49 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                         copied += 1;
                                     }
                                     let mut read_err: Option<i64> = None;
-                                    while copied < dst.len() {
-                                        match sys.submit_sync(Sqe {
-                                            opcode: opcode::OP_CONSOLE_READ,
-                                            flags: CONSOLE_FLAG_INLINE,
-                                            user_data: bump_ud(&mut next_ud),
-                                            ..Sqe::default()
-                                        }) {
-                                            Ok(cqe) if cqe.result > 0 => {
-                                                let n = (cqe.result as usize).min(8);
-                                                let raw = cqe.aux64.to_le_bytes();
-                                                for &b in &raw[..n] {
-                                                    if copied < dst.len() {
-                                                        dst[copied] = b;
-                                                        copied += 1;
-                                                    } else {
-                                                        let _ = rx_fifo.push(b);
+                                    match uart {
+                                        UartBackend::Pl011(_) | UartBackend::Ns16550a(_) => {
+                                            while copied < dst.len() {
+                                                let Some(b) = uart.read_byte_mmio() else {
+                                                    break;
+                                                };
+                                                dst[copied] = b;
+                                                copied += 1;
+                                            }
+                                        }
+                                        UartBackend::KernelConsole => {
+                                            while copied < dst.len() {
+                                                match sys.submit_sync(Sqe {
+                                                    opcode: opcode::OP_CONSOLE_READ,
+                                                    flags: CONSOLE_FLAG_INLINE,
+                                                    user_data: bump_ud(&mut next_ud),
+                                                    ..Sqe::default()
+                                                }) {
+                                                    Ok(cqe) if cqe.result > 0 => {
+                                                        let n = (cqe.result as usize).min(8);
+                                                        let raw = cqe.aux64.to_le_bytes();
+                                                        for &b in &raw[..n] {
+                                                            if copied < dst.len() {
+                                                                dst[copied] = b;
+                                                                copied += 1;
+                                                            } else {
+                                                                let _ = rx_fifo.push(b);
+                                                            }
+                                                        }
+                                                        if n < 8 {
+                                                            break;
+                                                        }
+                                                    }
+                                                    Ok(cqe) if cqe.result == 0 => break,
+                                                    Ok(cqe) => {
+                                                        read_err = Some(cqe.result);
+                                                        break;
+                                                    }
+                                                    Err(e) => {
+                                                        read_err = Some(e);
+                                                        break;
                                                     }
                                                 }
-                                                if n < 8 {
-                                                    break;
-                                                }
-                                            }
-                                            Ok(cqe) if cqe.result == 0 => break,
-                                            Ok(cqe) => {
-                                                read_err = Some(cqe.result);
-                                                break;
-                                            }
-                                            Err(e) => {
-                                                read_err = Some(e);
-                                                break;
                                             }
                                         }
                                     }
@@ -498,7 +643,9 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                 sqe.slab_offset,
                                 max_len,
                             ) {
-                                Some(dst) => write_describe(dst, hw_irq, bytes_tx, bytes_rx) as i64,
+                                Some(dst) => {
+                                    write_describe(dst, uart, hw_irq, bytes_tx, bytes_rx) as i64
+                                }
                                 None => errno::ERR_INVAL,
                             };
                             let _ = inflight.release(sqe.slot_idx);

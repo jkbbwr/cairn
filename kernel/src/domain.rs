@@ -149,6 +149,20 @@ static CPU_QUIESCENT_EPOCH: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }
 /// Bitmask of scheduler cores currently sleeping in `wait_for_interrupt` (for instant IPI wakeup).
 static IDLE_SCHED_CORES: AtomicU64 = AtomicU64::new(0);
 
+/// True while the dedicated `SQPOLL` core (Core 1) is parked in adaptive idle `wait_for_interrupt`.
+static SQPOLL_SLEEPING: AtomicBool = AtomicBool::new(false);
+
+/// Adaptive `SQPOLL` active-spin grace window (5 ms) before Core 1 parks in `WFI`/`HLT`.
+const SQPOLL_IDLE_TIMEOUT_NS: u64 = 5_000_000;
+
+/// Wakes the dedicated `SQPOLL` core (Core 1) via IPI if it is currently parked in adaptive sleep.
+#[inline]
+fn wake_sqpoll_core() {
+    if SQPOLL_SLEEPING.swap(false, Ordering::AcqRel) {
+        crate::arch::send_ipi(1);
+    }
+}
+
 /// Sends a wake IPI to one idle scheduler core (excluding `exclude_cpu`), if any core is idle.
 #[inline]
 fn wake_idle_scheduler_core(exclude_cpu: u32) {
@@ -526,6 +540,7 @@ impl KernelRuntime {
             if (mask & (1u64 << c)) != 0
                 && (c == me
                     || (idle_mask & (1u64 << c)) != 0
+                    || (c == 1 && SQPOLL_SLEEPING.load(Ordering::Acquire))
                     || CPU_QUIESCENT_EPOCH[c].load(Ordering::Acquire) >= cur_epoch)
             {
                 self.qsbr.quiescent_state(c);
@@ -742,6 +757,7 @@ impl KernelRuntime {
                     dom_id, prod_ptr, cons_ptr, sq_ptr, SYS_SQ_LEN, cq_ptr, SYS_CQ_LEN,
                 )
             };
+            wake_sqpoll_core();
         }
         if self.domains[target_idx].wake_parked_vcores() {
             wake_idle_scheduler_core(crate::arch::current_cpu().cpu_id);
@@ -1542,6 +1558,7 @@ impl KernelRuntime {
                     dom_id, prod_ptr, cons_ptr, sq_ptr, SYS_SQ_LEN, cq_ptr, SYS_CQ_LEN,
                 )
             };
+            wake_sqpoll_core();
         }
     }
 
@@ -1609,6 +1626,7 @@ impl KernelRuntime {
             opcode::OP_IOMMU_UNMAP => self.op_iommu_unmap(domain_idx, sqe),
             opcode::OP_DMA_DRAIN_CONFIRM => self.op_dma_drain_confirm(domain_idx, sqe),
             opcode::OP_IRQ_CLAIM => self.op_irq_claim(domain_idx, sqe),
+            opcode::OP_PLATFORM_MMIO_MAP => self.op_platform_mmio_map(domain_idx, sqe),
             opcode::OP_IRQ_ACK => self.op_irq_ack(domain_idx, sqe),
             _ => Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0),
         }
@@ -4038,6 +4056,40 @@ impl KernelRuntime {
         })
     }
 
+    fn op_platform_mmio_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier > TrustTier::System {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let device_id = sqe.args[0];
+        let dst_va = sqe.args[1];
+        if device_id != cairn_abi::platform_mmio::CONSOLE_UART
+            || dst_va == 0
+            || (dst_va & 0xFFF) != 0
+        {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        if let Err(e) = validate_user_va_range(dst_va, PAGE_SIZE as u64) {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+        let Some((uart_pa, uart_kind)) = crate::arch::PLATFORM_UART_MMIO else {
+            return Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0);
+        };
+        let flags = MapFlags::USER | MapFlags::READ | MapFlags::WRITE | MapFlags::DEVICE;
+        if let Err(e) = self.domains[domain_idx]
+            .vspace
+            .map_page(dst_va, PhysAddr(uart_pa), flags)
+        {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+        Cqe {
+            user_data: sqe.user_data,
+            result: PAGE_SIZE as i64,
+            flags: 0,
+            aux32: uart_kind,
+            aux64: uart_pa,
+        }
+    }
+
     fn op_pci_bar_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
         if self.domains[domain_idx].trust_tier > TrustTier::System {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
@@ -4312,7 +4364,11 @@ pub fn ap_main(cpu_id: u32) -> ! {
     smp_vcore_scheduler_loop(cpu_id);
 }
 
-/// Dedicated zero-trap `SQPOLL` loop executed on Core 1.
+/// Dedicated zero-trap `SQPOLL` loop executed on Core 1 with adaptive idle sleep.
+///
+/// Actively spins with zero traps while registered rings are submitting work (plus a 5 ms
+/// grace window after the last serviced SQE), then arms `SQ_NOTIFY_ON_EMPTY` with a full
+/// Dekker re-check and parks in `wait_for_interrupt()` so idle systems burn ~0% CPU.
 fn sqpoll_core_loop(cpu_id: u32) -> ! {
     let cpu = crate::arch::current_cpu();
     let idx = (cpu_id as usize).min(MAX_CPUS - 1);
@@ -4322,16 +4378,27 @@ fn sqpoll_core_loop(cpu_id: u32) -> ! {
         telem.cpus[idx].current_domain_id.store(0, Ordering::Relaxed);
     }
 
+    crate::arch::enable_interrupts();
+    let mut last_active_ns: u64 = 0;
+
     loop {
+        let poll_start_ns = crate::arch::monotonic_ns();
         let serviced = sqpoll::poll_once();
+        let now_ns = crate::arch::monotonic_ns();
+
         cpu.qsbr_epoch.fetch_add(1, Ordering::Release);
         fence(Ordering::SeqCst);
         CPU_QUIESCENT_EPOCH[idx].store(
             GLOBAL_QSBR_EPOCH.load(Ordering::Acquire),
             Ordering::Release,
         );
+
+        let active_rings = sqpoll::active_count();
+        if serviced > 0 {
+            last_active_ns = now_ns;
+        }
+
         if let Some(telem) = crate::kmsg::sys_telemetry() {
-            telem.cpus[idx].sqpoll_ticks.fetch_add(1, Ordering::Relaxed);
             telem.cpus[idx].ipi_count.store(
                 cpu.ipi_count.load(Ordering::Relaxed) as u64,
                 Ordering::Relaxed,
@@ -4339,9 +4406,70 @@ fn sqpoll_core_loop(cpu_id: u32) -> ! {
             telem
                 .sqpoll_total_ops
                 .store(sqpoll::total_serviced(), Ordering::Relaxed);
+            if serviced > 0 {
+                let busy_ns = now_ns.saturating_sub(poll_start_ns).max(1);
+                telem.cpus[idx]
+                    .sqpoll_ticks
+                    .fetch_add(busy_ns, Ordering::Relaxed);
+            }
         }
-        if serviced == 0 {
+
+        if serviced > 0 {
+            continue;
+        }
+
+        // Stay in zero-trap active spin while at least one ring is registered and inside
+        // the adaptive 5 ms idle grace window; otherwise enter Dekker-safe WFI/HLT sleep.
+        let idle_elapsed = now_ns.saturating_sub(last_active_ns);
+        if active_rings > 0 && last_active_ns != 0 && idle_elapsed < SQPOLL_IDLE_TIMEOUT_NS {
+            let spin_start = crate::arch::monotonic_ns();
             core::hint::spin_loop();
+            let spin_ns = crate::arch::monotonic_ns().saturating_sub(spin_start).max(1);
+            if let Some(telem) = crate::kmsg::sys_telemetry() {
+                telem.cpus[idx]
+                    .sqpoll_ticks
+                    .fetch_add(spin_ns, Ordering::Relaxed);
+            }
+            continue;
+        }
+
+        // Dekker sleep protocol: publish SQ_NOTIFY_ON_EMPTY, SeqCst fence, re-check rings.
+        if active_rings > 0 {
+            sqpoll::set_notify_on_empty(true);
+            fence(Ordering::SeqCst);
+            if sqpoll::poll_once() > 0 {
+                last_active_ns = crate::arch::monotonic_ns();
+                continue;
+            }
+        }
+
+        // Re-publish QSBR quiescent epoch immediately before parking.
+        fence(Ordering::SeqCst);
+        CPU_QUIESCENT_EPOCH[idx].store(
+            GLOBAL_QSBR_EPOCH.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+
+        let sleep_start_ns = crate::arch::monotonic_ns();
+        SQPOLL_SLEEPING.store(true, Ordering::Release);
+        crate::arch::enable_interrupts();
+        crate::arch::wait_for_interrupt();
+        SQPOLL_SLEEPING.store(false, Ordering::Release);
+        let sleep_ns = crate::arch::monotonic_ns()
+            .saturating_sub(sleep_start_ns)
+            .max(1);
+
+        if let Some(telem) = crate::kmsg::sys_telemetry() {
+            telem.cpus[idx]
+                .idle_ticks
+                .fetch_add(sleep_ns, Ordering::Relaxed);
+        }
+
+        // If woken while rings are registered (e.g. OP_SQPOLL_ENABLE or SUBMIT kick),
+        // grant a fresh 5 ms zero-trap polling window.
+        if sqpoll::active_count() > 0 {
+            sqpoll::set_notify_on_empty(false);
+            last_active_ns = crate::arch::monotonic_ns();
         }
     }
 }
@@ -4349,7 +4477,12 @@ fn sqpoll_core_loop(cpu_id: u32) -> ! {
 /// Boots the Root Supervisor (`init.elf`), publishes the global `SCHED` runtime, and runs
 /// the SMP VCore scheduler loop on Core 0 forever (until `OP_SYSTEM_SHUTDOWN`).
 pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
-    let (mut rt, root_quota) = KernelRuntime::new(64 * 1024 * 1024);
+    // Size the Root Supervisor's quota dynamically to 75% of available physical RAM
+    // (minimum 64 MiB) so multi-GiB guests can delegate large domain quotas cleanly.
+    let (_, free_frames) = frame::stats();
+    let dynamic_quota = ((free_frames as u64).saturating_mul(PAGE_SIZE as u64) * 3 / 4)
+        .max(64 * 1024 * 1024);
+    let (mut rt, root_quota) = KernelRuntime::new(dynamic_quota);
     let init_idx = rt
         .create_empty_domain(
             TrustTier::System,

@@ -214,6 +214,7 @@ dependencies = [
  "cairn-abi",
  "cairn-rt",
  "cairn-std",
+ "cairn-svc",
 ]
 
 [[package]]

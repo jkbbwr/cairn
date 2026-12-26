@@ -16,6 +16,8 @@ use core::mem::size_of;
 pub const ARCH_NAME: &str = "x86_64";
 /// COM1 ISA IRQ 4 routed via IOAPIC to IDT vector `0x34`.
 pub const PLATFORM_CONSOLE_IRQ: u32 = 4;
+/// x86_64 COM1 uses legacy I/O port `0x3F8` rather than MMIO.
+pub const PLATFORM_UART_MMIO: Option<(u64, u32)> = None;
 
 pub use apic::{
     enable_external_irq, mask_external_irq, pop_pending_external_irq, timer_freq_hz,

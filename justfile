@@ -54,10 +54,12 @@ check-all:
 clippy:
     cargo clippy --all-targets -- -D warnings
 
-# Verify include/cairn.h parses cleanly under strict C11 and C++11
+# Verify C11 (cairn.h, cairn_app.h) and C++20 (cairn.hpp) SDK headers compile cleanly
 check-c-header:
-    cc -std=c11 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -x c - <<< '#include "include/cairn.h"'
-    c++ -std=c++11 -Wall -Wextra -Wpedantic -Werror -fsyntax-only -x c++ - <<< '#include "include/cairn.h"'
+    cc -std=c11 -Wall -Wextra -Wpedantic -Werror -Iinclude -fsyntax-only -x c - <<< '#include "cairn.h"'
+    cc -std=c11 -Wall -Wextra -Wpedantic -Werror -Iinclude -fsyntax-only -x c - <<< '#include "cairn_app.h"'
+    c++ -std=c++11 -Wall -Wextra -Wpedantic -Werror -Iinclude -fsyntax-only -x c++ - <<< '#include "cairn.h"'
+    c++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti -ffreestanding -Iinclude -fsyntax-only -x c++ - <<< '#include "cairn.hpp"'
 
 # Print the single workspace version (from Cargo.toml)
 version:

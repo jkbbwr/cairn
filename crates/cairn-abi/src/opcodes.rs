@@ -109,6 +109,7 @@ pub mod opcode {
     pub const OP_PCI_BAR_MAP: u16 = 0x0055;
     pub const OP_IOMMU_DOMAIN_CREATE: u16 = 0x0056;
     pub const OP_IRQ_CLAIM: u16 = 0x0057;
+    pub const OP_PLATFORM_MMIO_MAP: u16 = 0x0058;
 
     // Faults, Inspection & Live Interposition
     pub const OP_FAULT_REPLY: u16 = 0x0060;
@@ -196,6 +197,17 @@ pub mod iommu_kind {
     pub const ARM_SMMUV3: u32 = 1;
     pub const INTEL_VTD: u32 = 2;
     pub const RISCV_IOMMU: u32 = 3;
+}
+
+/// Platform MMIO device selectors and UART controller identifiers for `OP_PLATFORM_MMIO_MAP`.
+pub mod platform_mmio {
+    /// Platform serial console UART MMIO device (`args[0]`).
+    pub const CONSOLE_UART: u64 = 0;
+
+    /// ARM PL011 UART (`aarch64` QEMU `virt` @ `0x0900_0000`).
+    pub const UART_KIND_PL011: u32 = 1;
+    /// NS16550A UART (`riscv64` QEMU `virt` @ `0x1000_0000`).
+    pub const UART_KIND_NS16550A: u32 = 2;
 }
 
 /// `OP_PCI_ENUM_INFO` sub-query selectors (`Sqe.args[1]`).

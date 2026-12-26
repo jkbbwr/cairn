@@ -112,6 +112,126 @@ pub mod io {
         }
     }
 
+    /// Default terminal dimensions when VT100 `DSR 6` probing is unavailable or non-interactive.
+    pub const DEFAULT_TERM_COLS: usize = 80;
+    pub const DEFAULT_TERM_ROWS: usize = 24;
+
+    /// Result of probing live terminal dimensions over a serial VT100 console (`ESC[6n`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct TerminalProbe {
+        pub cols: usize,
+        pub rows: usize,
+        /// True if an exit key (`q`, `Q`, or `Ctrl+C`) arrived during the probe window.
+        pub exit_requested: bool,
+    }
+
+    /// Parse `<rows>;<cols>` from a VT100 Cursor Position Report (`ESC[<rows>;<cols>R`).
+    pub fn parse_cpr_response(body: &[u8]) -> Option<(usize, usize)> {
+        let s = core::str::from_utf8(body).ok()?;
+        let (r_str, c_str) = s.split_once(';')?;
+        let rows = r_str.parse::<usize>().ok()?;
+        let cols = c_str.parse::<usize>().ok()?;
+        if rows == 0 || cols == 0 {
+            return None;
+        }
+        Some((rows, cols))
+    }
+
+    /// Probe live terminal dimensions `(cols, rows)` using VT100 `ESC[s ESC[999;999H ESC[6n ESC[u`.
+    ///
+    /// Immediately returns `(80, 24)` without writing escape codes when not launched in an
+    /// interactive session (`!env::is_interactive()`), caps poll iterations (`<= 12`), and
+    /// preserves quit keypresses (`q`, `Q`, `Ctrl+C`) via `exit_requested`.
+    pub fn probe_terminal_size() -> TerminalProbe {
+        if !crate::std::env::is_interactive() {
+            return TerminalProbe {
+                cols: DEFAULT_TERM_COLS,
+                rows: DEFAULT_TERM_ROWS,
+                exit_requested: false,
+            };
+        }
+
+        let _ = write_raw(b"\x1b[s\x1b[999;999H\x1b[6n\x1b[u");
+
+        let start = crate::std::time::now_ns();
+        let deadline = start.saturating_add(60_000_000); // 60 ms
+        const MAX_POLLS: usize = 12;
+        let mut seq = [0u8; 32];
+        let mut len = 0usize;
+        let mut in_csi = false;
+        let mut exit_requested = false;
+        let mut in_buf = [0u8; 32];
+
+        for _ in 0..MAX_POLLS {
+            if let Ok(n) = read_stdin(&mut in_buf) {
+                for &b in &in_buf[..n] {
+                    if !in_csi {
+                        if b == 0x1B {
+                            in_csi = true;
+                            len = 0;
+                        } else if matches!(b, b'q' | b'Q' | 0x03) {
+                            return TerminalProbe {
+                                cols: DEFAULT_TERM_COLS,
+                                rows: DEFAULT_TERM_ROWS,
+                                exit_requested: true,
+                            };
+                        }
+                        continue;
+                    }
+                    if len == 0 {
+                        if b == b'[' {
+                            seq[0] = b;
+                            len = 1;
+                        } else {
+                            in_csi = false;
+                            if matches!(b, b'q' | b'Q' | 0x03) {
+                                exit_requested = true;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    if len < seq.len() {
+                        seq[len] = b;
+                        len += 1;
+                    }
+                    if b == b'R' {
+                        if let Some((rows, cols)) = parse_cpr_response(&seq[1..len - 1]) {
+                            return TerminalProbe {
+                                cols: cols.clamp(80, 240),
+                                rows: rows.clamp(24, 120),
+                                exit_requested,
+                            };
+                        }
+                        in_csi = false;
+                        len = 0;
+                    } else if !b.is_ascii_digit() && b != b';' {
+                        in_csi = false;
+                        len = 0;
+                        if matches!(b, b'q' | b'Q' | 0x03) {
+                            exit_requested = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if exit_requested {
+                break;
+            }
+            let now = crate::std::time::now_ns();
+            if start > 0 && now >= deadline {
+                break;
+            }
+            crate::std::time::sleep_ms(5);
+        }
+
+        TerminalProbe {
+            cols: DEFAULT_TERM_COLS,
+            rows: DEFAULT_TERM_ROWS,
+            exit_requested,
+        }
+    }
+
     /// Convert bare `\n` line endings to `\r\n` for clean VT100/serial rendering.
     pub fn to_crlf(input: &str) -> String {
         let mut out = String::with_capacity(input.len() + 32);

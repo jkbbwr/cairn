@@ -18,14 +18,9 @@ use cairn::std::{env, fs, io, store, time};
 /// Idle input poll sleep slice (25 ms).
 const INPUT_POLL_SLICE_MS: u64 = 25;
 
-/// Standard 24x80 VT100 layout geometry.
-const TERM_COLS: usize = 80;
+/// Line-number gutter width (`"1234 "`).
+const GUTTER_WIDTH: usize = 5;
 const TEXT_FIRST_ROW: usize = 2;
-const TEXT_LAST_ROW: usize = 22;
-const TEXT_ROWS: usize = TEXT_LAST_ROW - TEXT_FIRST_ROW + 1;
-const GUTTER_WIDTH: usize = 5; // "1234 "
-const TEXT_COLS: usize = TERM_COLS - GUTTER_WIDTH;
-const STATUS_ROW: usize = 24;
 
 const USAGE: &str = "usage: edit <object|/ext4/path> [--set <text> | --append <text>]";
 
@@ -88,6 +83,8 @@ struct Editor {
     row: usize,
     col: usize,
     scroll_row: usize,
+    term_cols: usize,
+    term_rows: usize,
     dirty: bool,
     status: String,
     esc: EscState,
@@ -95,7 +92,13 @@ struct Editor {
 }
 
 impl Editor {
-    fn from_bytes(target: &str, bytes: &[u8], existed: bool) -> Self {
+    fn from_bytes(
+        target: &str,
+        bytes: &[u8],
+        existed: bool,
+        term_cols: usize,
+        term_rows: usize,
+    ) -> Self {
         let mut lines = Vec::new();
         let text = String::from_utf8_lossy(bytes);
         let trimmed = text.strip_suffix('\n').unwrap_or(&text);
@@ -131,11 +134,24 @@ impl Editor {
             row: 0,
             col: 0,
             scroll_row: 0,
+            term_cols: term_cols.clamp(80, 240),
+            term_rows: term_rows.clamp(24, 120),
             dirty: false,
             status,
             esc: EscState::Normal,
             last_was_cr: false,
         }
+    }
+
+    #[inline]
+    fn text_rows(&self) -> usize {
+        // Row 1 header, last row status bar, second-to-last row spacer.
+        self.term_rows.saturating_sub(3).max(1)
+    }
+
+    #[inline]
+    fn text_cols(&self) -> usize {
+        self.term_cols.saturating_sub(GUTTER_WIDTH).max(1)
     }
 
     fn serialize(&self) -> Vec<u8> {
@@ -152,10 +168,11 @@ impl Editor {
     }
 
     fn adjust_scroll(&mut self) {
+        let text_rows = self.text_rows();
         if self.row < self.scroll_row {
             self.scroll_row = self.row;
-        } else if self.row >= self.scroll_row + TEXT_ROWS {
-            self.scroll_row = self.row + 1 - TEXT_ROWS;
+        } else if self.row >= self.scroll_row + text_rows {
+            self.scroll_row = self.row + 1 - text_rows;
         }
     }
 
@@ -192,12 +209,12 @@ impl Editor {
     }
 
     fn page_up(&mut self) {
-        self.row = self.row.saturating_sub(TEXT_ROWS);
+        self.row = self.row.saturating_sub(self.text_rows());
         self.col = self.col.min(self.lines[self.row].len());
     }
 
     fn page_down(&mut self) {
-        self.row = (self.row + TEXT_ROWS).min(self.lines.len() - 1);
+        self.row = (self.row + self.text_rows()).min(self.lines.len() - 1);
         self.col = self.col.min(self.lines[self.row].len());
     }
 
@@ -357,14 +374,19 @@ impl Editor {
             modified_tag
         );
         out.push_str("\x1b[1;1H\x1b[7m");
-        write_padded_bar(out, &header, TERM_COLS);
+        write_padded_bar(out, &header, self.term_cols);
         out.push_str("\x1b[0m\x1b[K");
 
-        // Horizontal scroll offset for active line if cursor exceeds viewport width.
-        let active_hscroll = self.col.saturating_sub(TEXT_COLS.saturating_sub(1));
+        let text_rows = self.text_rows();
+        let text_cols = self.text_cols();
+        let spacer_row = TEXT_FIRST_ROW + text_rows;
+        let status_row = self.term_rows;
 
-        // Rows 2..=22: 4-digit line numbers + line content.
-        for view_idx in 0..TEXT_ROWS {
+        // Horizontal scroll offset for active line if cursor exceeds viewport width.
+        let active_hscroll = self.col.saturating_sub(text_cols.saturating_sub(1));
+
+        // Text viewport rows: 4-digit line numbers + line content.
+        for view_idx in 0..text_rows {
             let screen_row = TEXT_FIRST_ROW + view_idx;
             let line_idx = self.scroll_row + view_idx;
             let _ = write!(out, "\x1b[{screen_row};1H");
@@ -376,7 +398,7 @@ impl Editor {
                     0
                 };
                 if hscroll < line.len() {
-                    let visible_end = (hscroll + TEXT_COLS).min(line.len());
+                    let visible_end = (hscroll + text_cols).min(line.len());
                     out.push_str(&line[hscroll..visible_end]);
                 }
             } else {
@@ -385,10 +407,10 @@ impl Editor {
             out.push_str("\x1b[K");
         }
 
-        // Row 23: clear spacer line cleanly above status bar.
-        out.push_str("\x1b[23;1H\x1b[K");
+        // Clear spacer line cleanly above status bar.
+        let _ = write!(out, "\x1b[{spacer_row};1H\x1b[K");
 
-        // Row 24: inverse status bar.
+        // Bottom row: inverse status bar.
         let status_bar = format!(
             " ^S Save  |  ^Q Quit  |  Ln {}/{}, Col {}  |  {} ",
             self.row + 1,
@@ -396,8 +418,8 @@ impl Editor {
             self.col + 1,
             self.status
         );
-        let _ = write!(out, "\x1b[{STATUS_ROW};1H\x1b[7m");
-        write_padded_bar(out, &status_bar, TERM_COLS);
+        let _ = write!(out, "\x1b[{status_row};1H\x1b[7m");
+        write_padded_bar(out, &status_bar, self.term_cols);
         out.push_str("\x1b[0m\x1b[K");
 
         // Position terminal cursor inside the text viewport and show it.
@@ -505,10 +527,11 @@ fn main() -> Result<()> {
         }
     }
 
-    // Interactive full-screen ANSI TUI mode.
+    // Interactive full-screen ANSI TUI mode with live VT100 terminal size probing.
+    let probe = io::probe_terminal_size();
     let (initial_bytes, existed) = load_target(target);
-    let mut editor = Editor::from_bytes(target, &initial_bytes, existed);
-    let mut frame = String::with_capacity(2560);
+    let mut editor = Editor::from_bytes(target, &initial_bytes, existed, probe.cols, probe.rows);
+    let mut frame = String::with_capacity(probe.cols * probe.rows + 512);
     let mut in_buf = [0u8; 64];
 
     // Clear screen once before first paint.

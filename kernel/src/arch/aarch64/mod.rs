@@ -16,6 +16,9 @@ use core::arch::{asm, global_asm};
 pub const ARCH_NAME: &str = "aarch64";
 /// QEMU `virt` PL011 UART SPI 1 (`INTID 33`).
 pub const PLATFORM_CONSOLE_IRQ: u32 = gic::PLATFORM_CONSOLE_IRQ;
+/// QEMU `virt` PL011 UART physical MMIO base + controller kind for userspace `tty-svc`.
+pub const PLATFORM_UART_MMIO: Option<(u64, u32)> =
+    Some((0x0900_0000, cairn_abi::platform_mmio::UART_KIND_PL011));
 
 pub use cpu::{current_cpu, disable_interrupts, enable_interrupts, shutdown, wait_for_interrupt};
 pub use gic::{

@@ -3,6 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARCH="${1:-aarch64}"
+CAIRN_SMP="${CAIRN_SMP:-6}"
+CAIRN_MEM="${CAIRN_MEM:-4G}"
 LIMINE_DIR="$ROOT_DIR/build/limine"
 LIMINE_BRANCH="v9.x-binary"
 
@@ -112,8 +114,8 @@ case "$ARCH" in
             qemu-system-aarch64
             -M virt,gic-version=3,iommu=smmuv3
             -cpu cortex-a72
-            -smp 4
-            -m 256M
+            -smp "$CAIRN_SMP"
+            -m "$CAIRN_MEM"
             -display none
             -serial mon:stdio
             -bios "$EDK2_FW"
@@ -133,8 +135,8 @@ case "$ARCH" in
             -M q35
             -device intel-iommu,intremap=off
             -cpu qemu64,+fsgsbase
-            -smp 4
-            -m 256M
+            -smp "$CAIRN_SMP"
+            -m "$CAIRN_MEM"
             -display none
             -serial mon:stdio
             -no-reboot
@@ -156,8 +158,8 @@ case "$ARCH" in
             qemu-system-riscv64
             -M virt
             -device riscv-iommu-pci,off=false
-            -smp 4
-            -m 256M
+            -smp "$CAIRN_SMP"
+            -m "$CAIRN_MEM"
             -display none
             -serial mon:stdio
             -drive "if=pflash,format=raw,readonly=on,file=$EDK2_FW"
@@ -176,7 +178,7 @@ esac
 
 echo ""
 echo "============================================================"
-echo "  Cairn OS Interactive Shell ($ARCH, -smp 4, native IOMMU)"
+echo "  Cairn OS Interactive Shell ($ARCH, -smp $CAIRN_SMP, -m $CAIRN_MEM, native IOMMU)"
 echo "  Tip: Ctrl+A X exits QEMU, or type 'shutdown' in cairn-sh"
 echo "============================================================"
 echo ""

@@ -138,10 +138,22 @@ impl<T> Drop for SpinLockGuard<'_, T> {
 ///
 /// Physical address `0` is never placed on the free-list and serves as the list
 /// terminator sentinel.
+/// Maximum number of disjoint `USABLE` physical RAM regions tracked for O(1) lazy bump
+/// allocation (avoids pre-touching gigabytes of RAM at boot).
+const MAX_BUMP_REGIONS: usize = 64;
+
+/// Hybrid lazy bump-region + intrusive free-list physical 4 KiB frame allocator.
+///
+/// `USABLE` Limine memory regions are recorded in O(1) without touching guest RAM, so
+/// multi-gigabyte machines (e.g. 4 GiB+) boot instantaneously and consume host RAM lazily.
+/// Freed frames are recycled first in O(1) via an intrusive free-list anchored at `head`.
 pub struct FrameAllocator {
     hhdm_offset: u64,
-    /// Physical address of the head free frame, or `0` when empty.
+    /// Physical address of the head recycled free frame, or `0` when empty.
     head: u64,
+    /// Untouched `[start, end)` page-aligned physical RAM regions for O(1) lazy allocation.
+    regions: [(u64, u64); MAX_BUMP_REGIONS],
+    region_count: usize,
     total_frames: usize,
     free_frames: usize,
 }
@@ -152,6 +164,8 @@ impl FrameAllocator {
         Self {
             hhdm_offset: 0,
             head: 0,
+            regions: [(0, 0); MAX_BUMP_REGIONS],
+            region_count: 0,
             total_frames: 0,
             free_frames: 0,
         }
@@ -172,13 +186,13 @@ impl FrameAllocator {
         unsafe { (self.frame_ptr(pa) as *mut u64).write_volatile(next) }
     }
 
-    /// Seeds the free-list from all `USABLE` regions in Limine's memory map.
-    ///
-    /// Region starts are aligned up to 4 KiB, ends are aligned down to 4 KiB,
-    /// and physical frame `0` is explicitly skipped if present.
+    /// Seeds the allocator from all `USABLE` regions in Limine's memory map in O(regions)
+    /// time without touching physical memory pages until they are allocated.
     pub fn init_from_memmap(&mut self, hhdm_offset: u64, memmap: &MemmapResponse) {
         self.hhdm_offset = hhdm_offset;
         self.head = 0;
+        self.regions = [(0, 0); MAX_BUMP_REGIONS];
+        self.region_count = 0;
         self.total_frames = 0;
         self.free_frames = 0;
 
@@ -199,33 +213,53 @@ impl FrameAllocator {
                 continue;
             }
 
-            // Push frames from high to low so each region forms an ascending contiguous
-            // chain in the free-list, enabling fast contiguous multi-page allocation.
-            let mut addr = end;
-            while addr > start {
-                addr -= PAGE_SIZE as u64;
-                unsafe {
-                    self.write_next(addr, self.head);
+            let pages = ((end - start) / (PAGE_SIZE as u64)) as usize;
+            if self.region_count < MAX_BUMP_REGIONS {
+                self.regions[self.region_count] = (start, end);
+                self.region_count += 1;
+                self.total_frames += pages;
+                self.free_frames += pages;
+            } else {
+                // Overflow fallback if a firmware map has > 64 usable regions.
+                let mut addr = end;
+                while addr > start {
+                    addr -= PAGE_SIZE as u64;
+                    unsafe {
+                        self.write_next(addr, self.head);
+                    }
+                    self.head = addr;
+                    self.total_frames += 1;
+                    self.free_frames += 1;
                 }
-                self.head = addr;
-                self.total_frames += 1;
-                self.free_frames += 1;
             }
         }
     }
 
     /// Allocates a single zeroed 4 KiB physical frame in O(1) time.
     pub fn alloc_frame(&mut self) -> Option<PhysAddr> {
-        let pa = self.head;
-        if pa == 0 {
-            return None;
+        if self.head != 0 {
+            let pa = self.head;
+            unsafe {
+                self.head = self.read_next(pa);
+                ptr::write_bytes(self.frame_ptr(pa), 0, PAGE_SIZE);
+            }
+            self.free_frames -= 1;
+            return Some(PhysAddr(pa));
         }
-        unsafe {
-            self.head = self.read_next(pa);
-            ptr::write_bytes(self.frame_ptr(pa), 0, PAGE_SIZE);
+
+        for i in 0..self.region_count {
+            let (start, end) = self.regions[i];
+            if start < end {
+                self.regions[i].0 = start + PAGE_SIZE as u64;
+                self.free_frames -= 1;
+                unsafe {
+                    ptr::write_bytes(self.frame_ptr(start), 0, PAGE_SIZE);
+                }
+                return Some(PhysAddr(start));
+            }
         }
-        self.free_frames -= 1;
-        Some(PhysAddr(pa))
+
+        None
     }
 
     /// Allocates `pages` physically contiguous, zeroed 4 KiB frames.
@@ -236,7 +270,25 @@ impl FrameAllocator {
         if pages == 1 {
             return self.alloc_frame();
         }
-        if self.free_frames < pages || self.head == 0 {
+        if self.free_frames < pages {
+            return None;
+        }
+
+        // Fast path: carve directly from an untouched bump region in O(1).
+        let needed_bytes = (pages as u64).checked_mul(PAGE_SIZE as u64)?;
+        for i in 0..self.region_count {
+            let (start, end) = self.regions[i];
+            if end.saturating_sub(start) >= needed_bytes {
+                self.regions[i].0 = start + needed_bytes;
+                self.free_frames -= pages;
+                unsafe {
+                    ptr::write_bytes(self.frame_ptr(start), 0, pages * PAGE_SIZE);
+                }
+                return Some(PhysAddr(start));
+            }
+        }
+
+        if self.head == 0 {
             return None;
         }
 

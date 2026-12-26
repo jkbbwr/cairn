@@ -317,6 +317,41 @@ impl SqpollRegistry {
         total
     }
 
+    /// Sets or clears `CONSUMER_FLAG_SQ_NOTIFY_ON_EMPTY` on all currently active `SQPOLL`
+    /// rings (used by Core 1's Dekker sleep protocol before parking in `WFI`/`HLT`).
+    pub fn set_notify_on_empty(&self, notify: bool) {
+        for slot in &self.slots {
+            if slot.state.load(Ordering::Acquire) != SLOT_ACTIVE {
+                continue;
+            }
+            if slot
+                .state
+                .compare_exchange(
+                    SLOT_ACTIVE,
+                    SLOT_POLLING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            let cons_addr = slot.cons_ptr.load(Ordering::Relaxed);
+            if cons_addr != 0 {
+                // SAFETY: `SLOT_POLLING` prevents concurrent unregistration/reclamation.
+                let cons = unsafe { &*(cons_addr as *const ConsumerControl) };
+                if notify {
+                    cons.flags
+                        .fetch_or(CONSUMER_FLAG_SQ_NOTIFY_ON_EMPTY, Ordering::Release);
+                } else {
+                    cons.flags
+                        .fetch_and(!CONSUMER_FLAG_SQ_NOTIFY_ON_EMPTY, Ordering::Release);
+                }
+            }
+            slot.state.store(SLOT_ACTIVE, Ordering::Release);
+        }
+    }
+
     /// Returns the cumulative number of SQEs serviced by this registry across all domains.
     #[inline]
     pub fn total_serviced(&self) -> u64 {
@@ -398,6 +433,12 @@ where
     F: FnMut(u32, Sqe) -> Cqe,
 {
     SQPOLL.poll_once_with(handler)
+}
+
+/// Sets or clears `SQ_NOTIFY_ON_EMPTY` on all active global `SQPOLL` rings.
+#[inline]
+pub fn set_notify_on_empty(notify: bool) {
+    SQPOLL.set_notify_on_empty(notify);
 }
 
 /// Returns total SQEs serviced by the global [`SQPOLL`] registry.

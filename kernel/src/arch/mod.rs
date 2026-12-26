@@ -149,7 +149,7 @@ pub enum UserExit {
 pub mod aarch64;
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::{
-    ARCH_NAME, PLATFORM_CONSOLE_IRQ, console_read_byte, console_write_byte, cross_tier_barrier,
+    ARCH_NAME, PLATFORM_CONSOLE_IRQ, PLATFORM_UART_MMIO, console_read_byte, console_write_byte, cross_tier_barrier,
     current_cpu, disable_interrupts, early_init, enable_external_irq, enable_interrupts,
     init_irq_and_timer, iommu, map_kernel_mmio_region, mask_external_irq, monotonic_ns,
     online_cpu_count, pop_pending_external_irq, send_ipi, shutdown, shutdown_with_code,
@@ -161,7 +161,7 @@ pub use aarch64::{
 pub mod x86_64;
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::{
-    ARCH_NAME, PLATFORM_CONSOLE_IRQ, console_read_byte, console_write_byte, cross_tier_barrier,
+    ARCH_NAME, PLATFORM_CONSOLE_IRQ, PLATFORM_UART_MMIO, console_read_byte, console_write_byte, cross_tier_barrier,
     current_cpu, disable_interrupts, early_init, enable_external_irq, enable_interrupts,
     init_irq_and_timer, iommu, map_kernel_mmio_region, mask_external_irq, monotonic_ns,
     online_cpu_count, pop_pending_external_irq, send_ipi, shutdown, shutdown_with_code,
@@ -173,7 +173,7 @@ pub use x86_64::{
 pub mod riscv64;
 #[cfg(target_arch = "riscv64")]
 pub use riscv64::{
-    ARCH_NAME, PLATFORM_CONSOLE_IRQ, console_read_byte, console_write_byte, cross_tier_barrier,
+    ARCH_NAME, PLATFORM_CONSOLE_IRQ, PLATFORM_UART_MMIO, console_read_byte, console_write_byte, cross_tier_barrier,
     current_cpu, disable_interrupts, early_init, enable_external_irq, enable_interrupts,
     init_irq_and_timer, iommu, map_kernel_mmio_region, mask_external_irq, monotonic_ns,
     online_cpu_count, pop_pending_external_irq, send_ipi, shutdown, shutdown_with_code,

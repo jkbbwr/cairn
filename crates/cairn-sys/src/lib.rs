@@ -10,20 +10,26 @@
 //!   `OP_DOORBELL_RING`, inline `OP_CONSOLE_WRITE`, `OP_TIMER_ARM`, `OP_ANON_RANGE_ADD`)
 //! - Per-domain single-VCore [`Runtime`] lifecycle (`cairn_runtime_init`, console I/O,
 //!   monotonic clock, sleep, and raw SQE submission)
+//! - High-level application runtime (`cairn_app_init`, `cairn.proc.v1` I/O, store/fs,
+//!   launch arguments, capability grant claiming, and clean exit — paired with `include/cairn_app.h`)
 //! - Demand-zero heap allocation (`cairn_alloc` / `cairn_free` / `cairn_heap_init`)
 //!   backed by [`DemandZeroHeap`].
 
 #[cfg(test)]
 extern crate std;
 
+mod app;
+
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+pub use app::*;
 pub use cairn_abi;
 pub use cairn_rt;
 pub use cairn_std;
+pub use cairn_svc;
 
 use cairn_abi::{CapId, Cqe, Sqe, enter_flags, errno, opcode, sqe_flags};
 use cairn_rt::{UserBootstrap, ring_enter};
@@ -31,6 +37,7 @@ use cairn_std::app::{
     MAX_CONSOLE_INLINE_LEN, Runtime, sqe_console_write_inline, sqe_timer_arm,
 };
 use cairn_std::{DemandZeroHeap, alloc_heap::anon_range_add_sqe};
+use cairn_svc::ProcClient;
 
 /// Cairn userland C ABI version `1.0` (`0x0001_0000`).
 pub const CAIRN_ABI_VERSION: u32 = 0x0001_0000;
@@ -41,9 +48,30 @@ pub const DEFAULT_HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
 /// Default demand-zero heap virtual reservation size (8 MiB, lazily faulted on demand).
 pub const DEFAULT_HEAP_SIZE_BYTES: usize = 8 * 1024 * 1024;
 
-struct RuntimeCell {
+/// Capacity of the internal line-buffered stdout staging buffer used by `cairn_write`/`cairn_puts`.
+pub(crate) const APP_OUT_BUF_CAP: usize = 512;
+
+pub(crate) struct AppState {
+    pub(crate) rt: Runtime,
+    pub(crate) proc: Option<ProcClient>,
+    pub(crate) out_buf: [u8; APP_OUT_BUF_CAP],
+    pub(crate) out_len: usize,
+}
+
+impl AppState {
+    pub(crate) fn new(rt: Runtime, proc: Option<ProcClient>) -> Self {
+        Self {
+            rt,
+            proc,
+            out_buf: [0; APP_OUT_BUF_CAP],
+            out_len: 0,
+        }
+    }
+}
+
+pub(crate) struct RuntimeCell {
     lock: AtomicBool,
-    inner: UnsafeCell<Option<Runtime>>,
+    inner: UnsafeCell<Option<AppState>>,
 }
 
 // SAFETY: Access to `inner` is serialized by the `AtomicBool` spinlock with
@@ -59,7 +87,7 @@ impl RuntimeCell {
     }
 
     #[inline]
-    fn with_lock<R>(&self, f: impl FnOnce(&mut Option<Runtime>) -> R) -> R {
+    pub(crate) fn with_lock<R>(&self, f: impl FnOnce(&mut Option<AppState>) -> R) -> R {
         while self
             .lock
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -83,8 +111,11 @@ impl RuntimeCell {
     }
 }
 
-static RUNTIME: RuntimeCell = RuntimeCell::new();
-static GLOBAL_HEAP: DemandZeroHeap = DemandZeroHeap::new();
+pub(crate) static RUNTIME: RuntimeCell = RuntimeCell::new();
+pub(crate) static GLOBAL_HEAP: DemandZeroHeap = DemandZeroHeap::new();
+
+#[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // ---------------------------------------------------------------------------
 // Core single-trap & ABI metadata
@@ -336,7 +367,7 @@ pub unsafe extern "C" fn cairn_runtime_init(boot_ptr: usize) -> i32 {
     }
 
     RUNTIME.with_lock(|slot| {
-        *slot = Some(rt);
+        *slot = Some(AppState::new(rt, None));
     });
     0
 }
@@ -351,7 +382,7 @@ pub extern "C" fn cairn_heap_init(base_va: usize, size_bytes: usize) -> i64 {
         return errno::ERR_INVAL;
     }
     RUNTIME.with_lock(|slot| match slot.as_mut() {
-        Some(rt) => match rt.enable_heap(&GLOBAL_HEAP, base_va, size_bytes) {
+        Some(state) => match state.rt.enable_heap(&GLOBAL_HEAP, base_va, size_bytes) {
             Ok(()) => errno::OK,
             Err(e) => e,
         },
@@ -363,7 +394,7 @@ pub extern "C" fn cairn_heap_init(base_va: usize, size_bytes: usize) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn cairn_domain_id() -> u32 {
     RUNTIME.with_lock(|slot| match slot.as_ref() {
-        Some(rt) => rt.domain_id(),
+        Some(state) => state.rt.domain_id(),
         None => u32::MAX,
     })
 }
@@ -379,7 +410,7 @@ pub unsafe extern "C" fn cairn_submit_sqe(sqe: *const Sqe, out_cqe: *mut Cqe) ->
     }
     let sqe_val = unsafe { sqe.read() };
     RUNTIME.with_lock(|slot| match slot.as_mut() {
-        Some(rt) => match rt.sys().submit_sync(sqe_val) {
+        Some(state) => match state.rt.sys().submit_sync(sqe_val) {
             Ok(cqe) => {
                 if !out_cqe.is_null() {
                     unsafe {
@@ -408,7 +439,7 @@ pub unsafe extern "C" fn cairn_console_write(ptr: *const u8, len: usize) -> i64 
     }
     let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
     RUNTIME.with_lock(|slot| match slot.as_mut() {
-        Some(rt) => match rt.write_console(bytes) {
+        Some(state) => match state.rt.write_console(bytes) {
             Ok(n) => n as i64,
             Err(e) => e,
         },
@@ -429,7 +460,7 @@ pub unsafe extern "C" fn cairn_console_read(out: *mut u8, max_len: usize) -> i64
     }
     let buf = unsafe { core::slice::from_raw_parts_mut(out, max_len) };
     RUNTIME.with_lock(|slot| match slot.as_mut() {
-        Some(rt) => match rt.read_console(buf) {
+        Some(state) => match state.rt.read_console(buf) {
             Ok(n) => n as i64,
             Err(e) => e,
         },
@@ -442,7 +473,7 @@ pub unsafe extern "C" fn cairn_console_read(out: *mut u8, max_len: usize) -> i64
 #[unsafe(no_mangle)]
 pub extern "C" fn cairn_time_ns() -> u64 {
     RUNTIME.with_lock(|slot| match slot.as_mut() {
-        Some(rt) => rt.monotonic_ns(),
+        Some(state) => state.rt.monotonic_ns(),
         None => 0,
     })
 }
@@ -451,8 +482,8 @@ pub extern "C" fn cairn_time_ns() -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn cairn_sleep_ms(ms: u64) {
     RUNTIME.with_lock(|slot| {
-        if let Some(rt) = slot.as_mut() {
-            rt.sleep_ms(ms);
+        if let Some(state) = slot.as_mut() {
+            state.rt.sleep_ms(ms);
         }
     });
 }
@@ -504,11 +535,7 @@ mod tests {
     use cairn_abi::{ActiveBitmap, ConsumerControl, ProducerControl, RingConsumer};
     use core::ptr::NonNull;
     use std::boxed::Box;
-    use std::sync::Mutex;
     use std::vec;
-
-    // Serialize tests that touch the process-global `RUNTIME` / `GLOBAL_HEAP` statics.
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[repr(align(4096))]
     struct AlignedBacking([u8; 64 * 1024]);

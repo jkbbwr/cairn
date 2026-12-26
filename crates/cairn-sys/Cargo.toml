@@ -8,3 +8,4 @@ license.workspace = true
 cairn-abi.workspace = true
 cairn-rt.workspace = true
 cairn-std.workspace = true
+cairn-svc.workspace = true

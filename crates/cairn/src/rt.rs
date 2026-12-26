@@ -6,7 +6,7 @@ use core::fmt::{self, Write as _};
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use cairn_abi::{Sqe, enter_flags, opcode};
+use cairn_abi::{ActiveBitmap, Sqe, enter_flags, opcode};
 use cairn_rt::{SystemRing, UserBootstrap, ring_enter};
 use cairn_std::DemandZeroHeap;
 use cairn_std::app::{SYS_INFO_BOOT_MODE_AND_CLOCK, sqe_console_read_inline, sqe_console_write_inline};
@@ -30,6 +30,7 @@ const STDOUT_BUF_CAP: usize = 512;
 pub struct RuntimeState {
     pub sys: SystemRing,
     pub proc: Option<ProcClient>,
+    active_bitmap: &'static ActiveBitmap,
     next_ud: u64,
     stdout_buf: [u8; STDOUT_BUF_CAP],
     stdout_pos: usize,
@@ -38,10 +39,15 @@ pub struct RuntimeState {
 }
 
 impl RuntimeState {
-    fn new(sys: SystemRing, proc: Option<ProcClient>) -> Self {
+    fn new(
+        sys: SystemRing,
+        proc: Option<ProcClient>,
+        active_bitmap: &'static ActiveBitmap,
+    ) -> Self {
         Self {
             sys,
             proc,
+            active_bitmap,
             next_ud: 2,
             stdout_buf: [0u8; STDOUT_BUF_CAP],
             stdout_pos: 0,
@@ -167,6 +173,8 @@ impl RuntimeState {
         }
         let now = self.monotonic_ns();
         let deadline = now.saturating_add(duration_ns).max(1);
+        let _ = self.active_bitmap.drain_range(1, |_| {});
+        let _ = self.sys.drain_cq(|_| {});
         let _ = ring_enter(enter_flags::WAIT, 1, deadline);
         let _ = self.sys.drain_cq(|_| {});
     }
@@ -246,6 +254,7 @@ where
     // SAFETY: Ring-0 passes a valid `UserBootstrap` pointer in `boot_ptr`.
     let boot = unsafe { UserBootstrap::from_entry_arg(boot_ptr) };
     let mut sys = unsafe { boot.system_ring() };
+    let active_bitmap = unsafe { boot.active_bitmap() };
     let proc = unsafe { ProcClient::from_bootstrap(&boot) };
 
     if let Some((allocator, heap_bytes)) = heap {
@@ -268,7 +277,7 @@ where
         {}
         // SAFETY: Exclusive access held via `GLOBAL_RT.locked`.
         unsafe {
-            *GLOBAL_RT.cell.get() = Some(RuntimeState::new(sys, proc));
+            *GLOBAL_RT.cell.get() = Some(RuntimeState::new(sys, proc, active_bitmap));
         }
         GLOBAL_RT.locked.store(false, Ordering::Release);
     }

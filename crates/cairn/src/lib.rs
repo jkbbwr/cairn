@@ -99,7 +99,7 @@ pub mod prelude {
 mod tests {
     use crate::error::{Error, ExitCode, Termination, errno_name};
     use crate::std::fs::cap_utf8_slice;
-    use crate::std::io::to_crlf;
+    use crate::std::io::{parse_cpr_response, to_crlf};
     use crate::std::sys::{iommu_kind_name, kmsg_subsys_name, parse_kmsg_subsys, pci_class_short};
     use cairn_abi::{errno, iommu_kind, kmsg_subsys};
 
@@ -127,6 +127,9 @@ mod tests {
     #[test]
     fn to_crlf_and_utf8_capping_preserve_boundaries() {
         assert_eq!(to_crlf("a\nb\r\nc\n"), "a\r\nb\r\nc\r\n");
+        assert_eq!(parse_cpr_response(b"42;132"), Some((42, 132)));
+        assert_eq!(parse_cpr_response(b"0;80"), None);
+        assert_eq!(parse_cpr_response(b"invalid"), None);
 
         // Multi-byte UTF-8 character ("€" is 3 bytes: E2 82 AC).
         let text = "ab€cd";
