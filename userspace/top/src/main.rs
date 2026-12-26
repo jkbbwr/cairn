@@ -9,10 +9,31 @@
 
 use cairn::prelude::*;
 use cairn::std::{env, io, sys, time};
-use cairn_sh::{ShellCpuStat, ShellSystemTelemetry, TopAction, TopState};
+use cairn_sh::{ShellCpuStat, ShellDomainEntry, ShellSystemTelemetry, TopAction, TopState};
 
 const POLL_SLICE_MS: u64 = 25;
 const USAGE: &str = "usage: top [--once | -1 | -n]";
+
+fn fetch_shell_domains() -> Vec<ShellDomainEntry> {
+    sys::domains()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| ShellDomainEntry {
+            alias: d.alias,
+            cap_id: d.cap_id.raw(),
+            domain_id: d.domain_id,
+            trust_tier: d.trust_tier,
+            state: d.state,
+            ring_enters: d.ring_enters,
+            sqes_processed: d.sqes_processed,
+            faults_inline: d.faults_inline,
+            faults_pager: d.faults_pager,
+            quota_used: d.quota_used,
+            quota_limit: d.quota_limit,
+            tap_active: d.tap_active,
+        })
+        .collect()
+}
 
 fn to_shell_telemetry(t: &sys::SystemTelemetry) -> ShellSystemTelemetry {
     ShellSystemTelemetry {
@@ -65,8 +86,9 @@ fn main() -> Result<()> {
     if single_shot {
         let mut state = TopState::new(io::DEFAULT_TERM_COLS, io::DEFAULT_TERM_ROWS);
         state.push_telemetry(Some(to_shell_telemetry(&sys::telemetry()?)));
+        let domains = fetch_shell_domains();
         let mut raw = String::with_capacity(2048);
-        state.render(None, 0, &[], &mut raw);
+        state.render(None, 0, &domains, &mut raw);
         raw.push_str("\x1b[?25h\n");
         io::write_raw(io::to_crlf(&raw).as_bytes())?;
         return Ok(());
@@ -90,7 +112,8 @@ fn main() -> Result<()> {
         if !state.paused {
             state.push_telemetry(Some(to_shell_telemetry(&sys::telemetry()?)));
         }
-        state.render(None, 0, &[], &mut raw);
+        let domains = fetch_shell_domains();
+        state.render(None, 0, &domains, &mut raw);
 
         if io::write_raw(io::to_crlf(&raw).as_bytes()).is_err() {
             break;
@@ -111,7 +134,7 @@ fn main() -> Result<()> {
                 && n > 0
             {
                 for &b in &in_buf[..n] {
-                    match state.handle_byte(b, &[]) {
+                    match state.handle_byte(b, &domains) {
                         TopAction::Exit => {
                             should_exit = true;
                             break;
@@ -119,7 +142,21 @@ fn main() -> Result<()> {
                         TopAction::Continue { redraw } => {
                             immediate_redraw |= redraw;
                         }
-                        TopAction::Revoke { .. } => {}
+                        TopAction::Revoke { cap_id, alias } => {
+                            match sys::revoke_domain(cap_id) {
+                                Ok(n) => {
+                                    state.status_notice = Some(format!(
+                                        "Revoked '{alias}' (@{}) — {n} CDT node(s) torn down",
+                                        cap_id.raw()
+                                    ));
+                                }
+                                Err(e) => {
+                                    state.status_notice =
+                                        Some(format!("Revoke '{alias}' failed: {e}"));
+                                }
+                            }
+                            immediate_redraw = true;
+                        }
                     }
                 }
                 if should_exit || immediate_redraw {

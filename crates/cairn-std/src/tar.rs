@@ -64,6 +64,8 @@ impl<'a> TarArchive<'a> {
 
         let mut iter = self.iter();
         let mut basename_match: Option<&'a [u8]> = None;
+        let mut stem_match: Option<&'a [u8]> = None;
+        let query_stem = query.strip_suffix(".elf").unwrap_or(query);
 
         while let Some((prefix, entry)) = iter.next_with_prefix() {
             if entry.is_dir {
@@ -74,12 +76,17 @@ impl<'a> TarArchive<'a> {
                 return Some(entry.data);
             }
 
-            if basename_match.is_none() && basename(entry.name) == query {
+            let base = basename(entry.name);
+            if basename_match.is_none() && base == query {
                 basename_match = Some(entry.data);
+            } else if stem_match.is_none()
+                && base.strip_suffix(".elf").unwrap_or(base) == query_stem
+            {
+                stem_match = Some(entry.data);
             }
         }
 
-        basename_match
+        basename_match.or(stem_match)
     }
 
     /// Counts the total number of entries yielded by [`Self::iter`].

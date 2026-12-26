@@ -82,6 +82,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-httpd"
+version = "0.1.0"
+dependencies = [
+ "cairn",
+]
+
+[[package]]
 name = "cairn-init"
 version = "0.1.0"
 dependencies = [
@@ -135,6 +142,17 @@ version = "0.1.0"
 dependencies = [
  "cairn-abi",
  "cairn-rt",
+]
+
+[[package]]
+name = "cairn-net-svc"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-net",
+ "cairn-rt",
+ "cairn-std",
+ "cairn-svc",
 ]
 
 [[package]]

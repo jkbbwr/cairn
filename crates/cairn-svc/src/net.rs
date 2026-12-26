@@ -1,0 +1,1362 @@
+//! Zero-copy SPSC out-of-process network stack service protocol (`net-svc`, `cairn.net.v1`).
+//!
+//! Connects a client domain (such as `init`, `cairn-sh`, `httpd`, or standalone apps via
+//! `cairn::std::net`) to an isolated out-of-process VirtIO-PCI network driver + TCP/IP/DNS/TLS
+//! service domain (`net-svc`) running in its own `VSpace` and hardware `IommuDomain` over a
+//! direct SPSC `RingProducer`/`RingConsumer` pair, shared `BufferSlab`, and Dekker
+//! `Doorbell`/`ActiveBitmap` wakeup channel.
+
+use core::mem::size_of;
+
+use cairn_abi::{CapId, Cqe, RingProducer, Sqe, cqe_flags, errno};
+use cairn_rt::{SlabView, SystemRing};
+
+/// Completion marker emitted via `OP_NOP` by `net-svc` after cleanly shutting down
+/// its VirtIO-PCI NIC and unmapping its hardware IOMMU DMA region on [`net_op::SHUTDOWN`].
+pub const NET_SVC_SHUTDOWN_MARKER: u64 = 0xCAFE_BABE_0000_000A;
+
+/// Default shared `BufferSlab` slot index used by synchronous [`NetServiceClient`] RPCs.
+pub const DEFAULT_IO_SLOT_IDX: u32 = 0;
+
+/// Default byte offset within the shared `BufferSlab` slot for network transfers.
+pub const DEFAULT_IO_SLAB_OFFSET: u32 = 0;
+
+/// Fixed wire size in bytes of [`NetInfo`].
+pub const NET_INFO_SIZE: usize = 32;
+
+/// Fixed wire size in bytes of [`UdpRecvHeader`].
+pub const UDP_RECV_HEADER_SIZE: usize = 8;
+
+/// Optional [`net_op::HTTP_GET`] flag (`args[1]`) forcing TLS 1.3 even without an `https://` prefix.
+pub const HTTP_FLAG_TLS: u64 = 1 << 0;
+
+/// High-bit tag applied to `OP_DOORBELL_RING` `user_data` values submitted on the
+/// client's `SystemRing` so they remain distinct from caller-issued opcodes.
+const SYS_DOORBELL_UD_TAG: u64 = 0x9E70_0000_0000_0000;
+
+/// Wire opcodes for the Cairn out-of-process network service (`net-svc`, `cairn.net.v1`).
+pub mod net_op {
+    /// Query NIC configuration, link status, and hardware IOMMU kind.
+    ///
+    /// Server writes a 32-byte [`NetInfo`](super::NetInfo) into shared `BufferSlab`
+    /// `(slab_slot, slab_gen, slot_idx, slab_offset)` and replies
+    /// `Cqe::slab(ud, NET_INFO_SIZE as i64, 0, slab_slot, slab_gen, slot_idx, 0)`.
+    pub const INFO: u16 = 1;
+
+    /// Send an ICMP Echo Request to `dst_ip` (`args[0]` = BE `u32` IPv4), sequence
+    /// `args[1] as u16`, with optional poll limit `args[2]` (`0` = service default).
+    ///
+    /// Completion: `Cqe::simple(ud, echoed_seq as i64, 0)`.
+    pub const PING: u16 = 2;
+
+    /// Resolve a UTF-8 hostname stored in shared `BufferSlab` (`len = hostname.len()`) via
+    /// DNS over UDP port 53 (`args[0]` = optional DNS server BE `u32` IPv4, `0` = default).
+    ///
+    /// Completion: `Cqe::simple(ud, ipv4_be_u32 as i64, 0)` (or negative errno).
+    pub const DNS_RESOLVE: u16 = 3;
+
+    /// Perform an HTTP/1.0 or HTTPS (TLS 1.3) GET request for the UTF-8 URL stored in shared
+    /// `BufferSlab` (`len = url.len()`).
+    /// - `args[0]`: optional pre-resolved IPv4 (BE `u32`, `0` = resolve via DNS)
+    /// - `args[1]`: flags (`HTTP_FLAG_TLS` bit 0)
+    /// - `args[2]`: caller receive buffer capacity (`<= slab.slot_size()`)
+    ///
+    /// Server writes response bytes into the same slab slot at offset 0 and replies
+    /// `Cqe::slab(ud, written_bytes as i64, 0, slab_slot, slab_gen, slot_idx, total_bytes as u32)`.
+    pub const HTTP_GET: u16 = 4;
+
+    /// Begin passively listening for incoming TCP connections on local port `args[0] as u16`.
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)`.
+    pub const TCP_LISTEN: u16 = 5;
+
+    /// Accept an established incoming TCP connection on listening port `args[0] as u16`,
+    /// polling up to `args[1]` iterations (`0` = non-blocking check).
+    ///
+    /// Completion: `Cqe { user_data, result: conn_id as i64, flags: 0, aux32: peer_port as u32, aux64: peer_ip_be as u64 }`
+    /// or `Cqe::simple(ud, ERR_AGAIN, 0)` when no connection is pending.
+    pub const TCP_ACCEPT: u16 = 6;
+
+    /// Send `sqe.len` bytes from shared `BufferSlab` over TCP connection `args[0] as u32`.
+    ///
+    /// Completion: `Cqe::slab(ud, sent_bytes as i64, 0, slab_slot, slab_gen, slot_idx, 0)`.
+    pub const TCP_SEND: u16 = 7;
+
+    /// Receive up to `sqe.len` bytes from TCP connection `args[0] as u32` into shared
+    /// `BufferSlab`, polling up to `args[1]` iterations (`0` = non-blocking).
+    ///
+    /// Completion: `Cqe::slab(ud, recv_bytes as i64, 0, slab_slot, slab_gen, slot_idx, 0)`
+    /// (`0` = clean peer EOF, `ERR_AGAIN`/`ERR_TIMEOUT` = no data ready yet).
+    pub const TCP_RECV: u16 = 8;
+
+    /// Initiate clean TCP `FIN|ACK` close on connection `args[0] as u32`.
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)`.
+    pub const TCP_CLOSE: u16 = 9;
+
+    /// Send a UDP datagram of `sqe.len` bytes from shared `BufferSlab`:
+    /// - `args[0]`: destination IPv4 (BE `u32`)
+    /// - `args[1]`: `((src_port as u64) << 16) | (dst_port as u64)`
+    ///
+    /// Completion: `Cqe::slab(ud, sent_bytes as i64, 0, slab_slot, slab_gen, slot_idx, 0)`.
+    pub const UDP_SEND: u16 = 10;
+
+    /// Receive a UDP datagram addressed to `local_port` (`args[0] as u16`), polling up to
+    /// `args[1]` iterations (`0` = non-blocking).
+    ///
+    /// Server writes an 8-byte [`UdpRecvHeader`](super::UdpRecvHeader) followed by the
+    /// datagram payload into shared `BufferSlab` (up to `sqe.len` total bytes) and replies
+    /// `Cqe::slab(ud, total_bytes as i64, 0, slab_slot, slab_gen, slot_idx, 0)`
+    /// (or `ERR_AGAIN` in `result` if no datagram is pending).
+    pub const UDP_RECV: u16 = 11;
+
+    /// Open an outbound TCP connection to `(args[0] as u32 BE IPv4, args[1] as u16 port)`
+    /// with optional poll limit `args[2]`.
+    ///
+    /// Completion: `Cqe::simple(ud, conn_id as i64, 0)`.
+    pub const TCP_CONNECT: u16 = 12;
+
+    /// Quiesce the VirtIO-Net device, unmap its hardware IOMMU DMA region, reply `OK`,
+    /// emit [`NET_SVC_SHUTDOWN_MARKER`](super::NET_SVC_SHUTDOWN_MARKER), and park cleanly.
+    pub const SHUTDOWN: u16 = 13;
+}
+
+/// Fixed 32-byte NIC configuration and status record returned by [`net_op::INFO`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetInfo {
+    pub mac: [u8; 6],
+    pub link_up: u8,
+    pub _reserved0: u8,
+    pub ip: [u8; 4],
+    pub mask: [u8; 4],
+    pub gateway: [u8; 4],
+    pub dns: [u8; 4],
+    pub iommu_kind: u32,
+    pub _reserved1: u32,
+}
+
+const _: () = {
+    assert!(size_of::<NetInfo>() == NET_INFO_SIZE);
+};
+
+impl NetInfo {
+    /// Serializes this [`NetInfo`] into a 32-byte wire buffer.
+    pub fn to_bytes(&self) -> [u8; NET_INFO_SIZE] {
+        let mut buf = [0u8; NET_INFO_SIZE];
+        buf[0..6].copy_from_slice(&self.mac);
+        buf[6] = self.link_up;
+        buf[7] = self._reserved0;
+        buf[8..12].copy_from_slice(&self.ip);
+        buf[12..16].copy_from_slice(&self.mask);
+        buf[16..20].copy_from_slice(&self.gateway);
+        buf[20..24].copy_from_slice(&self.dns);
+        buf[24..28].copy_from_slice(&self.iommu_kind.to_le_bytes());
+        buf[28..32].copy_from_slice(&self._reserved1.to_le_bytes());
+        buf
+    }
+
+    /// Parses a [`NetInfo`] from a 32-byte wire slice.
+    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
+        if buf.len() < NET_INFO_SIZE {
+            return None;
+        }
+        let mut mac = [0u8; 6];
+        let mut ip = [0u8; 4];
+        let mut mask = [0u8; 4];
+        let mut gateway = [0u8; 4];
+        let mut dns = [0u8; 4];
+        mac.copy_from_slice(&buf[0..6]);
+        ip.copy_from_slice(&buf[8..12]);
+        mask.copy_from_slice(&buf[12..16]);
+        gateway.copy_from_slice(&buf[16..20]);
+        dns.copy_from_slice(&buf[20..24]);
+        let iommu_kind = u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]);
+        let _reserved1 = u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]);
+        Some(Self {
+            mac,
+            link_up: buf[6],
+            _reserved0: buf[7],
+            ip,
+            mask,
+            gateway,
+            dns,
+            iommu_kind,
+            _reserved1,
+        })
+    }
+}
+
+/// Accepted incoming TCP connection metadata returned by [`NetServiceClient::tcp_accept`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpAccepted {
+    pub conn_id: u32,
+    pub peer_ip: [u8; 4],
+    pub peer_port: u16,
+}
+
+/// 8-byte wire header prepended to shared `BufferSlab` payload returned by [`net_op::UDP_RECV`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UdpRecvHeader {
+    pub src_ip: [u8; 4],
+    pub src_port: u16,
+    pub payload_len: u16,
+}
+
+const _: () = {
+    assert!(size_of::<UdpRecvHeader>() == UDP_RECV_HEADER_SIZE);
+};
+
+impl UdpRecvHeader {
+    pub fn to_bytes(&self) -> [u8; UDP_RECV_HEADER_SIZE] {
+        let mut buf = [0u8; UDP_RECV_HEADER_SIZE];
+        buf[0..4].copy_from_slice(&self.src_ip);
+        buf[4..6].copy_from_slice(&self.src_port.to_le_bytes());
+        buf[6..8].copy_from_slice(&self.payload_len.to_le_bytes());
+        buf
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
+        if buf.len() < UDP_RECV_HEADER_SIZE {
+            return None;
+        }
+        let mut src_ip = [0u8; 4];
+        src_ip.copy_from_slice(&buf[0..4]);
+        let src_port = u16::from_le_bytes([buf[4], buf[5]]);
+        let payload_len = u16::from_le_bytes([buf[6], buf[7]]);
+        Some(Self {
+            src_ip,
+            src_port,
+            payload_len,
+        })
+    }
+}
+
+/// Client handle for an out-of-process Cairn network service (`net-svc`, `cairn.net.v1`).
+pub struct NetServiceClient {
+    ring: RingProducer,
+    slab: SlabView,
+    doorbell: CapId,
+    next_ud: u64,
+}
+
+impl NetServiceClient {
+    /// Creates a new [`NetServiceClient`] over an established peer SPSC ring,
+    /// shared `BufferSlab`, and peer wakeup `Doorbell` capability.
+    pub fn new(ring: RingProducer, slab: SlabView, doorbell: CapId) -> Self {
+        Self {
+            ring,
+            slab,
+            doorbell,
+            next_ud: 0,
+        }
+    }
+
+    #[inline]
+    fn alloc_ud(&mut self) -> u64 {
+        self.next_ud = self.next_ud.wrapping_add(1);
+        if self.next_ud == 0 {
+            self.next_ud = 1;
+        }
+        self.next_ud
+    }
+
+    fn verify_slab_cqe(&self, cqe: &Cqe) -> Result<(), i64> {
+        if (cqe.flags & cqe_flags::SLAB) == 0
+            || cqe.slab_slot() != self.slab.slab_slot()
+            || cqe.slab_gen() != self.slab.slab_gen()
+            || cqe.slot_idx() != DEFAULT_IO_SLOT_IDX
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(())
+    }
+
+    /// Submits one SQE over the peer SPSC ring, rings the peer doorbell if the
+    /// Dekker `flush_sq()` check reports `SQ_NOTIFY_ON_EMPTY`, and polls the CQ
+    /// until the matching CQE arrives.
+    fn submit_and_wait(&mut self, sys: &mut SystemRing, sqe: Sqe) -> Result<Cqe, i64> {
+        let target_ud = sqe.user_data;
+
+        while self.ring.push_sqe(sqe).is_err() {
+            let _ = sys.yield_now();
+            #[cfg(test)]
+            std::thread::yield_now();
+        }
+
+        if self.ring.flush_sq() && self.doorbell != CapId::INVALID {
+            let db_ud = SYS_DOORBELL_UD_TAG | target_ud;
+            if sys.push_doorbell_ring(self.doorbell, db_ud).is_ok() {
+                let _ = sys.submit();
+                let _ = sys.drain_cq(|_| {});
+            }
+        }
+
+        loop {
+            let mut matched = None;
+            let mut popped = false;
+            while let Some(cqe) = self.ring.pop_cqe() {
+                popped = true;
+                if cqe.user_data == target_ud {
+                    matched = Some(cqe);
+                    break;
+                }
+            }
+            if popped {
+                self.ring.commit_cq();
+            }
+            if let Some(cqe) = matched {
+                let _ = sys.drain_cq(|_| {});
+                return Ok(cqe);
+            }
+            let _ = sys.yield_now();
+            #[cfg(test)]
+            std::thread::yield_now();
+        }
+    }
+
+    /// Queries NIC configuration, IPv4 parameters, link state, and hardware IOMMU kind.
+    pub fn info(&mut self, sys: &mut SystemRing) -> Result<NetInfo, i64> {
+        if self
+            .slab
+            .validate_range(
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                NET_INFO_SIZE as u32,
+            )
+            .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: net_op::INFO,
+                user_data: ud,
+                slab_slot: self.slab.slab_slot(),
+                slab_gen: self.slab.slab_gen(),
+                slot_idx: DEFAULT_IO_SLOT_IDX,
+                slab_offset: DEFAULT_IO_SLAB_OFFSET,
+                len: NET_INFO_SIZE as u32,
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.verify_slab_cqe(&cqe)?;
+        if (cqe.result as usize) < NET_INFO_SIZE {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let mut buf = [0u8; NET_INFO_SIZE];
+        if !self
+            .slab
+            .read_into(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut buf)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        NetInfo::from_bytes(&buf).ok_or(errno::ERR_INVAL)
+    }
+
+    /// Sends an ICMP Echo Request to `dst_ip` and waits for the matching reply.
+    pub fn ping(
+        &mut self,
+        sys: &mut SystemRing,
+        dst_ip: [u8; 4],
+        seq: u16,
+        max_polls: u32,
+    ) -> Result<u16, i64> {
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: net_op::PING,
+                user_data: ud,
+                args: [u32::from_be_bytes(dst_ip) as u64, seq as u64, max_polls as u64, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe.result as u16)
+        }
+    }
+
+    /// Resolves `hostname` to an IPv4 address via `net-svc` (RFC 1035 DNS over UDP port 53).
+    ///
+    /// Pass `dns_server = None` to use the service's default DNS forwarder (`10.0.2.3`).
+    pub fn dns_resolve(
+        &mut self,
+        sys: &mut SystemRing,
+        hostname: &str,
+        dns_server: Option<[u8; 4]>,
+    ) -> Result<[u8; 4], i64> {
+        let bytes = hostname.as_bytes();
+        if bytes.is_empty() || bytes.len() > self.slab.slot_size() as usize {
+            return Err(errno::ERR_INVAL);
+        }
+        if !self
+            .slab
+            .write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, bytes)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let server_be = dns_server.map(u32::from_be_bytes).unwrap_or(0) as u64;
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: net_op::DNS_RESOLVE,
+                user_data: ud,
+                slab_slot: self.slab.slab_slot(),
+                slab_gen: self.slab.slab_gen(),
+                slot_idx: DEFAULT_IO_SLOT_IDX,
+                slab_offset: DEFAULT_IO_SLAB_OFFSET,
+                len: bytes.len() as u32,
+                args: [server_be, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        Ok((cqe.result as u32).to_be_bytes())
+    }
+
+    /// Executes an HTTP/1.0 or HTTPS (TLS 1.3) GET request through `net-svc`, writing up to
+    /// `out.len()` response bytes into `out` and returning the number of bytes written.
+    pub fn http_get(
+        &mut self,
+        sys: &mut SystemRing,
+        url: &str,
+        resolved_ip: Option<[u8; 4]>,
+        use_tls: bool,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        let url_bytes = url.as_bytes();
+        let max_resp = out.len().min(self.slab.slot_size() as usize);
+        if url_bytes.is_empty() || url_bytes.len() > self.slab.slot_size() as usize || max_resp == 0
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        if !self
+            .slab
+            .write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, url_bytes)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let ip_arg = resolved_ip.map(u32::from_be_bytes).unwrap_or(0) as u64;
+        let flags_arg = if use_tls { HTTP_FLAG_TLS } else { 0 };
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: net_op::HTTP_GET,
+                user_data: ud,
+                slab_slot: self.slab.slab_slot(),
+                slab_gen: self.slab.slab_gen(),
+                slot_idx: DEFAULT_IO_SLOT_IDX,
+                slab_offset: DEFAULT_IO_SLAB_OFFSET,
+                len: url_bytes.len() as u32,
+                args: [ip_arg, flags_arg, max_resp as u64, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.verify_slab_cqe(&cqe)?;
+
+        let n = (cqe.result as usize).min(max_resp);
+        if n > 0
+            && !self
+                .slab
+                .read_into(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..n])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(n)
+    }
+
+    /// Registers `port` on `net-svc` to passively accept incoming TCP connections.
+    pub fn tcp_listen(&mut self, sys: &mut SystemRing, port: u16) -> Result<(), i64> {
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: net_op::TCP_LISTEN,
+                user_data: ud,
+                args: [port as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Accepts an established incoming TCP connection on `port`, returning `Ok(None)` if no
+    /// connection is ready (`ERR_AGAIN`).
+    pub fn tcp_accept(
+        &mut self,
+        sys: &mut SystemRing,
+        port: u16,
+        max_polls: u32,
+    ) -> Result<Option<TcpAccepted>, i64> {
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: net_op::TCP_ACCEPT,
+                user_data: ud,
+                args: [port as u64, max_polls as u64, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result == errno::ERR_AGAIN {
+            return Ok(None);
+        }
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        Ok(Some(TcpAccepted {
+            conn_id: cqe.result as u32,
+            peer_ip: (cqe.aux64 as u32).to_be_bytes(),
+            peer_port: cqe.aux32 as u16,
+        }))
+    }
+
+    /// Opens an outbound TCP connection to `(dst_ip, dst_port)` and returns its `conn_id`.
+    pub fn tcp_connect(
+        &mut self,
+        sys: &mut SystemRing,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+        max_polls: u32,
+    ) -> Result<u32, i64> {
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: net_op::TCP_CONNECT,
+                user_data: ud,
+                args: [
+                    u32::from_be_bytes(dst_ip) as u64,
+                    dst_port as u64,
+                    max_polls as u64,
+                    0,
+                ],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe.result as u32)
+        }
+    }
+
+    /// Sends `data` over TCP connection `conn_id` (chunked automatically to shared slab slot size).
+    pub fn tcp_send(
+        &mut self,
+        sys: &mut SystemRing,
+        conn_id: u32,
+        data: &[u8],
+    ) -> Result<usize, i64> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let max_chunk = self.slab.slot_size() as usize;
+        if max_chunk == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let mut total = 0usize;
+        for chunk in data.chunks(max_chunk) {
+            if !self
+                .slab
+                .write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, chunk)
+            {
+                return Err(errno::ERR_INVAL);
+            }
+            let ud = self.alloc_ud();
+            let cqe = self.submit_and_wait(
+                sys,
+                Sqe {
+                    opcode: net_op::TCP_SEND,
+                    user_data: ud,
+                    slab_slot: self.slab.slab_slot(),
+                    slab_gen: self.slab.slab_gen(),
+                    slot_idx: DEFAULT_IO_SLOT_IDX,
+                    slab_offset: DEFAULT_IO_SLAB_OFFSET,
+                    len: chunk.len() as u32,
+                    args: [conn_id as u64, 0, 0, 0],
+                    ..Sqe::default()
+                },
+            )?;
+            if cqe.result < 0 {
+                return Err(cqe.result);
+            }
+            self.verify_slab_cqe(&cqe)?;
+            let sent = (cqe.result as usize).min(chunk.len());
+            total += sent;
+            if sent < chunk.len() {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Receives up to `out.len()` bytes from TCP connection `conn_id`.
+    ///
+    /// Returns `Ok(0)` on clean peer EOF, or `Err(ERR_AGAIN)` / `Err(ERR_TIMEOUT)` when no
+    /// data arrived within `max_polls`.
+    pub fn tcp_recv(
+        &mut self,
+        sys: &mut SystemRing,
+        conn_id: u32,
+        max_polls: u32,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let req_len = out.len().min(self.slab.slot_size() as usize) as u32;
+        if req_len == 0
+            || self
+                .slab
+                .validate_range(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, req_len)
+                .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: net_op::TCP_RECV,
+                user_data: ud,
+                slab_slot: self.slab.slab_slot(),
+                slab_gen: self.slab.slab_gen(),
+                slot_idx: DEFAULT_IO_SLOT_IDX,
+                slab_offset: DEFAULT_IO_SLAB_OFFSET,
+                len: req_len,
+                args: [conn_id as u64, max_polls as u64, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.verify_slab_cqe(&cqe)?;
+        let n = (cqe.result as usize).min(req_len as usize);
+        if n > 0
+            && !self
+                .slab
+                .read_into(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..n])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(n)
+    }
+
+    /// Initiates a clean TCP close on `conn_id`.
+    pub fn tcp_close(&mut self, sys: &mut SystemRing, conn_id: u32) -> Result<(), i64> {
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: net_op::TCP_CLOSE,
+                user_data: ud,
+                args: [conn_id as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Sends a UDP datagram from `src_port` to `(dst_ip, dst_port)`.
+    pub fn udp_send(
+        &mut self,
+        sys: &mut SystemRing,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+        src_port: u16,
+        data: &[u8],
+    ) -> Result<usize, i64> {
+        if data.len() > self.slab.slot_size() as usize {
+            return Err(errno::ERR_INVAL);
+        }
+        if !data.is_empty()
+            && !self
+                .slab
+                .write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, data)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let ports = ((src_port as u64) << 16) | (dst_port as u64);
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: net_op::UDP_SEND,
+                user_data: ud,
+                slab_slot: self.slab.slab_slot(),
+                slab_gen: self.slab.slab_gen(),
+                slot_idx: DEFAULT_IO_SLOT_IDX,
+                slab_offset: DEFAULT_IO_SLAB_OFFSET,
+                len: data.len() as u32,
+                args: [u32::from_be_bytes(dst_ip) as u64, ports, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.verify_slab_cqe(&cqe)?;
+        Ok(cqe.result as usize)
+    }
+
+    /// Receives a UDP datagram addressed to `local_port`, copying payload bytes into `out`.
+    ///
+    /// Returns `Ok(Some((src_ip, src_port, payload_len)))` on arrival, or `Ok(None)` when
+    /// no datagram is pending (`ERR_AGAIN`).
+    pub fn udp_recv(
+        &mut self,
+        sys: &mut SystemRing,
+        local_port: u16,
+        max_polls: u32,
+        out: &mut [u8],
+    ) -> Result<Option<([u8; 4], u16, usize)>, i64> {
+        let slot_cap = self.slab.slot_size() as usize;
+        if slot_cap <= UDP_RECV_HEADER_SIZE {
+            return Err(errno::ERR_INVAL);
+        }
+        let req_len = (UDP_RECV_HEADER_SIZE + out.len()).min(slot_cap) as u32;
+        if self
+            .slab
+            .validate_range(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, req_len)
+            .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: net_op::UDP_RECV,
+                user_data: ud,
+                slab_slot: self.slab.slab_slot(),
+                slab_gen: self.slab.slab_gen(),
+                slot_idx: DEFAULT_IO_SLOT_IDX,
+                slab_offset: DEFAULT_IO_SLAB_OFFSET,
+                len: req_len,
+                args: [local_port as u64, max_polls as u64, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result == errno::ERR_AGAIN {
+            return Ok(None);
+        }
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.verify_slab_cqe(&cqe)?;
+
+        let total = (cqe.result as usize).min(req_len as usize);
+        if total < UDP_RECV_HEADER_SIZE {
+            return Err(errno::ERR_INVAL);
+        }
+        let mut hdr_bytes = [0u8; UDP_RECV_HEADER_SIZE];
+        if !self
+            .slab
+            .read_into(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut hdr_bytes)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let hdr = UdpRecvHeader::from_bytes(&hdr_bytes).ok_or(errno::ERR_INVAL)?;
+        let avail = total - UDP_RECV_HEADER_SIZE;
+        let copy_len = (hdr.payload_len as usize).min(avail).min(out.len());
+        if copy_len > 0
+            && !self.slab.read_into(
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET + UDP_RECV_HEADER_SIZE as u32,
+                &mut out[..copy_len],
+            )
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(Some((hdr.src_ip, hdr.src_port, copy_len)))
+    }
+
+    /// Queries the service's universal self-description (`SVC_OP_DESCRIBE`) into `out`,
+    /// returning the number of UTF-8 bytes written.
+    pub fn describe(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        let req_len = out.len().min(self.slab.slot_size() as usize) as u32;
+        if req_len == 0
+            || self
+                .slab
+                .validate_range(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, req_len)
+                .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: crate::SVC_OP_DESCRIBE,
+                user_data: ud,
+                slab_slot: self.slab.slab_slot(),
+                slab_gen: self.slab.slab_gen(),
+                slot_idx: DEFAULT_IO_SLOT_IDX,
+                slab_offset: DEFAULT_IO_SLAB_OFFSET,
+                len: req_len,
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.verify_slab_cqe(&cqe)?;
+
+        let len = (cqe.result as usize).min(req_len as usize);
+        if len > 0
+            && !self
+                .slab
+                .read_into(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..len])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(len)
+    }
+
+    /// Quiesces the remote VirtIO-Net device, unmaps its IOMMU DMA region, and parks `net-svc`.
+    pub fn shutdown_service(&mut self, sys: &mut SystemRing) -> Result<(), i64> {
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: net_op::SHUTDOWN,
+                user_data: ud,
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cairn_abi::{ConsumerControl, ProducerControl, RingConsumer, iommu_kind};
+    use cairn_rt::InflightSlotSet;
+    use core::ptr::NonNull;
+    use std::boxed::Box;
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::vec;
+    use std::vec::Vec;
+
+    const RING_LEN: u32 = 16;
+    const SLAB_SLOT: u16 = 5;
+    const SLAB_GEN: u16 = 13;
+    const SLAB_SLOT_SIZE: u32 = 4096;
+    const SLAB_SLOT_COUNT: u32 = 4;
+
+    struct RingBacking {
+        prod: *mut ProducerControl,
+        cons: *mut ConsumerControl,
+        sq: Box<[Sqe]>,
+        cq: Box<[Cqe]>,
+    }
+
+    impl RingBacking {
+        fn new() -> Self {
+            Self {
+                prod: Box::into_raw(Box::new(ProducerControl::new())),
+                cons: Box::into_raw(Box::new(ConsumerControl::new())),
+                sq: vec![Sqe::default(); RING_LEN as usize].into_boxed_slice(),
+                cq: vec![Cqe::default(); RING_LEN as usize].into_boxed_slice(),
+            }
+        }
+
+        fn split(&mut self) -> (RingProducer, RingConsumer) {
+            let prod_nn = NonNull::new(self.prod).unwrap();
+            let cons_nn = NonNull::new(self.cons).unwrap();
+            let sq_nn = NonNull::new(self.sq.as_mut_ptr()).unwrap();
+            let cq_nn = NonNull::new(self.cq.as_mut_ptr()).unwrap();
+            unsafe {
+                (
+                    RingProducer::new(prod_nn, cons_nn, sq_nn, RING_LEN, cq_nn, RING_LEN),
+                    RingConsumer::new(prod_nn, cons_nn, sq_nn, RING_LEN, cq_nn, RING_LEN),
+                )
+            }
+        }
+    }
+
+    impl Drop for RingBacking {
+        fn drop(&mut self) {
+            unsafe {
+                drop(Box::from_raw(self.prod));
+                drop(Box::from_raw(self.cons));
+            }
+        }
+    }
+
+    #[test]
+    fn net_info_and_udp_header_roundtrip() {
+        let info = NetInfo {
+            mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            link_up: 1,
+            _reserved0: 0,
+            ip: [10, 0, 2, 15],
+            mask: [255, 255, 255, 0],
+            gateway: [10, 0, 2, 2],
+            dns: [10, 0, 2, 3],
+            iommu_kind: iommu_kind::ARM_SMMUV3,
+            _reserved1: 0,
+        };
+        let encoded = info.to_bytes();
+        assert_eq!(NetInfo::from_bytes(&encoded), Some(info));
+        assert_eq!(NetInfo::from_bytes(&encoded[..16]), None);
+
+        let hdr = UdpRecvHeader {
+            src_ip: [10, 0, 2, 3],
+            src_port: 53,
+            payload_len: 42,
+        };
+        assert_eq!(UdpRecvHeader::from_bytes(&hdr.to_bytes()), Some(hdr));
+        assert_eq!(UdpRecvHeader::from_bytes(&[0u8; 4]), None);
+    }
+
+    #[test]
+    fn net_service_client_full_protocol_loopback() {
+        let mut sys_backing = RingBacking::new();
+        let (sys_prod, mut sys_cons) = sys_backing.split();
+        let mut sys = SystemRing::new(sys_prod);
+
+        let mut peer_backing = RingBacking::new();
+        let (peer_prod, mut peer_cons) = peer_backing.split();
+
+        let mut slab_mem =
+            vec![0u8; (SLAB_SLOT_SIZE * SLAB_SLOT_COUNT) as usize].into_boxed_slice();
+        let slab_base = slab_mem.as_mut_ptr() as usize;
+        let client_slab = unsafe {
+            SlabView::new(
+                slab_base as *mut u8,
+                SLAB_SLOT,
+                SLAB_GEN,
+                SLAB_SLOT_SIZE,
+                SLAB_SLOT_COUNT,
+            )
+        };
+
+        let shutdown_seen = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown_seen);
+
+        let server_thread = thread::spawn(move || {
+            let mut server_slab = unsafe {
+                SlabView::new(
+                    slab_base as *mut u8,
+                    SLAB_SLOT,
+                    SLAB_GEN,
+                    SLAB_SLOT_SIZE,
+                    SLAB_SLOT_COUNT,
+                )
+            };
+            let mut inflight = InflightSlotSet::new();
+            let mut listening_port: Option<u16> = None;
+            let mut accepted_once = false;
+            let mut tcp_rx: VecDeque<u8> = VecDeque::new();
+            let mut tcp_closed = false;
+            let mut udp_inbox: VecDeque<([u8; 4], u16, u16, Vec<u8>)> = VecDeque::new();
+
+            let nic_info = NetInfo {
+                mac: [0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC],
+                link_up: 1,
+                _reserved0: 0,
+                ip: [10, 0, 2, 15],
+                mask: [255, 255, 255, 0],
+                gateway: [10, 0, 2, 2],
+                dns: [10, 0, 2, 3],
+                iommu_kind: iommu_kind::INTEL_VTD,
+                _reserved1: 0,
+            };
+
+            loop {
+                peer_cons.clear_notify_on_empty();
+                let mut handled = false;
+                let mut done = false;
+
+                while let Some(sqe) = peer_cons.pop_sqe() {
+                    handled = true;
+                    let reply = match sqe.opcode {
+                        net_op::INFO => {
+                            if !inflight.acquire(sqe.slot_idx) {
+                                Cqe::slab(
+                                    sqe.user_data,
+                                    errno::ERR_DUP_SLOT,
+                                    0,
+                                    sqe.slab_slot,
+                                    sqe.slab_gen,
+                                    sqe.slot_idx,
+                                    0,
+                                )
+                            } else {
+                                let bytes = nic_info.to_bytes();
+                                let res = match server_slab.slot_slice_mut(
+                                    sqe.slot_idx,
+                                    sqe.slab_offset,
+                                    bytes.len() as u32,
+                                ) {
+                                    Some(dst) => {
+                                        dst.copy_from_slice(&bytes);
+                                        bytes.len() as i64
+                                    }
+                                    None => errno::ERR_INVAL,
+                                };
+                                let _ = inflight.release(sqe.slot_idx);
+                                Cqe::slab(
+                                    sqe.user_data,
+                                    res,
+                                    0,
+                                    sqe.slab_slot,
+                                    sqe.slab_gen,
+                                    sqe.slot_idx,
+                                    0,
+                                )
+                            }
+                        }
+                        net_op::PING => {
+                            let dst = (sqe.args[0] as u32).to_be_bytes();
+                            if dst == [10, 0, 2, 2] {
+                                Cqe::simple(sqe.user_data, sqe.args[1] as i64, 0)
+                            } else {
+                                Cqe::simple(sqe.user_data, errno::ERR_TIMEOUT, 0)
+                            }
+                        }
+                        net_op::DNS_RESOLVE => {
+                            let host = server_slab
+                                .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                                .and_then(|b| core::str::from_utf8(b).ok());
+                            match host {
+                                Some("cairn.os") => {
+                                    let ip = u32::from_be_bytes([93, 184, 216, 34]);
+                                    Cqe::simple(sqe.user_data, ip as i64, 0)
+                                }
+                                _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                            }
+                        }
+                        net_op::HTTP_GET => {
+                            let url = server_slab
+                                .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                                .and_then(|b| core::str::from_utf8(b).ok())
+                                .unwrap_or("");
+                            let body: &[u8] = if url.starts_with("https://")
+                                || (sqe.args[1] & HTTP_FLAG_TLS) != 0
+                            {
+                                b"HTTP/1.1 200 OK\r\n\r\nsecure-cairn"
+                            } else {
+                                b"HTTP/1.0 200 OK\r\n\r\nplain-cairn"
+                            };
+                            let max_resp = (sqe.args[2] as usize).min(SLAB_SLOT_SIZE as usize);
+                            let n = body.len().min(max_resp);
+                            let res = match server_slab.slot_slice_mut(sqe.slot_idx, 0, n as u32) {
+                                Some(dst) => {
+                                    dst.copy_from_slice(&body[..n]);
+                                    n as i64
+                                }
+                                None => errno::ERR_INVAL,
+                            };
+                            Cqe::slab(
+                                sqe.user_data,
+                                res,
+                                0,
+                                sqe.slab_slot,
+                                sqe.slab_gen,
+                                sqe.slot_idx,
+                                body.len() as u32,
+                            )
+                        }
+                        net_op::TCP_LISTEN => {
+                            listening_port = Some(sqe.args[0] as u16);
+                            Cqe::simple(sqe.user_data, errno::OK, 0)
+                        }
+                        net_op::TCP_ACCEPT => {
+                            if listening_port == Some(sqe.args[0] as u16) && !accepted_once {
+                                accepted_once = true;
+                                tcp_rx.extend(b"GET / HTTP/1.1\r\n\r\n");
+                                Cqe {
+                                    user_data: sqe.user_data,
+                                    result: 7,
+                                    flags: 0,
+                                    aux32: 51234,
+                                    aux64: u32::from_be_bytes([10, 0, 2, 2]) as u64,
+                                }
+                            } else {
+                                Cqe::simple(sqe.user_data, errno::ERR_AGAIN, 0)
+                            }
+                        }
+                        net_op::TCP_CONNECT => Cqe::simple(sqe.user_data, 8, 0),
+                        net_op::TCP_SEND => {
+                            let n = sqe.len as i64;
+                            Cqe::slab(
+                                sqe.user_data,
+                                n,
+                                0,
+                                sqe.slab_slot,
+                                sqe.slab_gen,
+                                sqe.slot_idx,
+                                0,
+                            )
+                        }
+                        net_op::TCP_RECV => {
+                            let take = tcp_rx.len().min(sqe.len as usize);
+                            let res = if take > 0 {
+                                match server_slab.slot_slice_mut(
+                                    sqe.slot_idx,
+                                    sqe.slab_offset,
+                                    take as u32,
+                                ) {
+                                    Some(dst) => {
+                                        for b in dst.iter_mut() {
+                                            *b = tcp_rx.pop_front().unwrap();
+                                        }
+                                        take as i64
+                                    }
+                                    None => errno::ERR_INVAL,
+                                }
+                            } else if tcp_closed {
+                                0
+                            } else {
+                                errno::ERR_AGAIN
+                            };
+                            Cqe::slab(
+                                sqe.user_data,
+                                res,
+                                0,
+                                sqe.slab_slot,
+                                sqe.slab_gen,
+                                sqe.slot_idx,
+                                0,
+                            )
+                        }
+                        net_op::TCP_CLOSE => {
+                            tcp_closed = true;
+                            Cqe::simple(sqe.user_data, errno::OK, 0)
+                        }
+                        net_op::UDP_SEND => {
+                            let dst_ip = (sqe.args[0] as u32).to_be_bytes();
+                            let src_port = (sqe.args[1] >> 16) as u16;
+                            let dst_port = (sqe.args[1] & 0xFFFF) as u16;
+                            let payload = server_slab
+                                .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                                .unwrap_or(&[])
+                                .to_vec();
+                            // Echo back to src_port.
+                            udp_inbox.push_back((dst_ip, dst_port, src_port, payload));
+                            Cqe::slab(
+                                sqe.user_data,
+                                sqe.len as i64,
+                                0,
+                                sqe.slab_slot,
+                                sqe.slab_gen,
+                                sqe.slot_idx,
+                                0,
+                            )
+                        }
+                        net_op::UDP_RECV => {
+                            let local_port = sqe.args[0] as u16;
+                            if let Some(pos) =
+                                udp_inbox.iter().position(|(_, _, lp, _)| *lp == local_port)
+                            {
+                                let (sip, sport, _, data) = udp_inbox.remove(pos).unwrap();
+                                let hdr = UdpRecvHeader {
+                                    src_ip: sip,
+                                    src_port: sport,
+                                    payload_len: data.len() as u16,
+                                };
+                                let total = UDP_RECV_HEADER_SIZE + data.len();
+                                let res = match server_slab.slot_slice_mut(
+                                    sqe.slot_idx,
+                                    sqe.slab_offset,
+                                    total as u32,
+                                ) {
+                                    Some(dst) => {
+                                        dst[..UDP_RECV_HEADER_SIZE]
+                                            .copy_from_slice(&hdr.to_bytes());
+                                        dst[UDP_RECV_HEADER_SIZE..].copy_from_slice(&data);
+                                        total as i64
+                                    }
+                                    None => errno::ERR_INVAL,
+                                };
+                                Cqe::slab(
+                                    sqe.user_data,
+                                    res,
+                                    0,
+                                    sqe.slab_slot,
+                                    sqe.slab_gen,
+                                    sqe.slot_idx,
+                                    0,
+                                )
+                            } else {
+                                Cqe::slab(
+                                    sqe.user_data,
+                                    errno::ERR_AGAIN,
+                                    0,
+                                    sqe.slab_slot,
+                                    sqe.slab_gen,
+                                    sqe.slot_idx,
+                                    0,
+                                )
+                            }
+                        }
+                        crate::SVC_OP_DESCRIBE => {
+                            let desc = b"service  : net-svc\nprotocol : cairn.net.v1\n";
+                            let n = desc.len().min(sqe.len as usize);
+                            let res = match server_slab.slot_slice_mut(
+                                sqe.slot_idx,
+                                sqe.slab_offset,
+                                n as u32,
+                            ) {
+                                Some(dst) => {
+                                    dst.copy_from_slice(&desc[..n]);
+                                    n as i64
+                                }
+                                None => errno::ERR_INVAL,
+                            };
+                            Cqe::slab(
+                                sqe.user_data,
+                                res,
+                                0,
+                                sqe.slab_slot,
+                                sqe.slab_gen,
+                                sqe.slot_idx,
+                                0,
+                            )
+                        }
+                        net_op::SHUTDOWN => {
+                            shutdown_srv.store(true, Ordering::SeqCst);
+                            done = true;
+                            Cqe::simple(sqe.user_data, errno::OK, 0)
+                        }
+                        _ => Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0),
+                    };
+
+                    while peer_cons.push_cqe(reply).is_err() {
+                        peer_cons.flush_cq();
+                        thread::yield_now();
+                    }
+                    if done {
+                        break;
+                    }
+                }
+
+                if handled {
+                    peer_cons.commit_sq();
+                    peer_cons.flush_cq();
+                    if done {
+                        break;
+                    }
+                    continue;
+                }
+
+                if peer_cons.arm_notify_and_check_empty() {
+                    thread::yield_now();
+                }
+            }
+        });
+
+        let mut client = NetServiceClient::new(peer_prod, client_slab, CapId(44));
+
+        // 1. INFO + DESCRIBE
+        let info = client.info(&mut sys).expect("info");
+        assert_eq!(info.ip, [10, 0, 2, 15]);
+        assert_eq!(info.iommu_kind, iommu_kind::INTEL_VTD);
+        let mut desc_buf = [0u8; 256];
+        let desc_n = client.describe(&mut sys, &mut desc_buf).expect("describe");
+        assert!(core::str::from_utf8(&desc_buf[..desc_n])
+            .unwrap()
+            .contains("cairn.net.v1"));
+
+        // 2. PING + DNS_RESOLVE
+        assert_eq!(client.ping(&mut sys, [10, 0, 2, 2], 7, 16), Ok(7));
+        assert_eq!(
+            client.dns_resolve(&mut sys, "cairn.os", None),
+            Ok([93, 184, 216, 34])
+        );
+
+        // 3. HTTP_GET (plain + HTTPS)
+        let mut http_buf = [0u8; 256];
+        let n = client
+            .http_get(&mut sys, "https://cairn.os/", None, false, &mut http_buf)
+            .expect("https_get");
+        assert_eq!(&http_buf[..n], b"HTTP/1.1 200 OK\r\n\r\nsecure-cairn");
+
+        // 4. TCP listen / accept / recv / send / close + connect
+        client.tcp_listen(&mut sys, 80).expect("tcp_listen");
+        let acc = client
+            .tcp_accept(&mut sys, 80, 16)
+            .expect("tcp_accept")
+            .expect("accepted");
+        assert_eq!(acc.conn_id, 7);
+        assert_eq!(acc.peer_ip, [10, 0, 2, 2]);
+        assert_eq!(acc.peer_port, 51234);
+        assert_eq!(client.tcp_accept(&mut sys, 80, 0), Ok(None));
+
+        let mut rx = [0u8; 64];
+        let rn = client.tcp_recv(&mut sys, acc.conn_id, 0, &mut rx).expect("tcp_recv");
+        assert_eq!(&rx[..rn], b"GET / HTTP/1.1\r\n\r\n");
+        assert_eq!(client.tcp_send(&mut sys, acc.conn_id, b"OK"), Ok(2));
+        client.tcp_close(&mut sys, acc.conn_id).expect("tcp_close");
+        assert_eq!(client.tcp_recv(&mut sys, acc.conn_id, 0, &mut rx), Ok(0));
+        assert_eq!(client.tcp_connect(&mut sys, [10, 0, 2, 2], 443, 16), Ok(8));
+
+        // 5. UDP send / recv
+        assert_eq!(
+            client.udp_send(&mut sys, [10, 0, 2, 3], 53, 50000, b"query"),
+            Ok(5)
+        );
+        let mut ubuf = [0u8; 64];
+        let (sip, sport, ulen) = client
+            .udp_recv(&mut sys, 50000, 0, &mut ubuf)
+            .expect("udp_recv")
+            .expect("dgram");
+        assert_eq!(sip, [10, 0, 2, 3]);
+        assert_eq!(sport, 53);
+        assert_eq!(&ubuf[..ulen], b"query");
+        assert_eq!(client.udp_recv(&mut sys, 50000, 0, &mut ubuf), Ok(None));
+
+        // 6. SHUTDOWN
+        client.shutdown_service(&mut sys).expect("shutdown");
+        server_thread.join().expect("server thread panicked");
+        assert!(shutdown_seen.load(Ordering::SeqCst));
+
+        // Drain any doorbell ring SQEs submitted to sys ring.
+        while sys_cons.pop_sqe().is_some() {}
+    }
+}

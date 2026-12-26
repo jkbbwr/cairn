@@ -50,8 +50,8 @@ use cairn_std::{
 use cairn_store::CairnStore;
 use cairn_svc::{
     BlkServiceClient, BrokerClient, BrokerRecord, LAUNCH_FLAG_INTERACTIVE, LAUNCH_SLAB_SLOT_IDX,
-    LaunchGrant, LaunchProp, LaunchPropValue, TtyServiceClient, encode_launch_block_with_props,
-    proc_op,
+    LaunchGrant, LaunchProp, LaunchPropValue, NetServiceClient, TtyServiceClient,
+    encode_launch_block_with_props, proc_op,
 };
 use cairn_test::{
     CapId, Console, ConsumerControl, Cqe, DomainTelemetry, FLIGHT_RECORDER_SLOTS, FlightRecord,
@@ -117,6 +117,8 @@ const EXEC_RING_VA: u64 = 0x0000_0000_0E30_0000;
 // Out-of-process `brokerd.elf` SPSC ring + shared BufferSlab (18 pages = 0x0E40_0000..0x0E41_2000).
 const BROKER_IPC_GROUP: u32 = 13;
 const BROKER_RING_VA: u64 = 0x0000_0000_0E40_0000;
+const NET_SVC_IPC_GROUP: u32 = 14;
+const NET_SVC_RING_VA: u64 = 0x0000_0000_0E50_0000;
 
 // Kernel read-only log ring (`kmsg`) and `htop`-style system telemetry page VAs.
 const KMSG_VA: u64 = 0x0000_0000_0420_0000;
@@ -147,6 +149,7 @@ const CAP_RESTART_PROBE_QUOTA: CapId = CapId(59);
 const CAP_ESCROW_RECV_SLOT: CapId = CapId(60);
 const CAP_BROKER_QUOTA: CapId = CapId(61);
 const CAP_EXEC_TEST_QUOTA: CapId = CapId(62);
+const CAP_NET_SVC_QUOTA: CapId = CapId(63);
 const CAP_EXEC_ENDPOINT: CapId = CapId(63);
 
 // Shell child quota slots (separate L2 range from test suite slots).
@@ -379,18 +382,23 @@ fn test_sys_info_and_boot_modules(
 
     for required in [
         "boot.tree",
-        "ping.elf",
-        "pong.elf",
-        "fault-probe.elf",
-        "virtio-blk.elf",
-        "blk-svc.elf",
-        "tty-svc.elf",
-        "smp-probe.elf",
-        "brokerd.elf",
-        "dmesg.elf",
-        "top.elf",
-        "lspci.elf",
-        "edit.elf",
+        "ping",
+        "pong",
+        "fault-probe",
+        "virtio-blk",
+        "blk-svc",
+        "tty-svc",
+        "net-svc",
+        "smp-probe",
+        "brokerd",
+        "dmesg",
+        "top",
+        "lspci",
+        "edit",
+        "httpd",
+        "hello-c",
+        "hello-cpp",
+        "hello-zig",
     ] {
         let data = archive.find(required);
         cairn_check!(
@@ -1848,6 +1856,112 @@ trait ProcIo {
         path: &str,
         data: &[u8],
     ) -> Result<(), i64>;
+
+    fn list_domains(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+    ) -> Result<Vec<cairn_svc::proc::ProcDomainRecord>, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    fn revoke_domain(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _cap_id: CapId,
+    ) -> Result<u64, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    fn net_dns_resolve(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _hostname: &str,
+    ) -> Result<[u8; 4], i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    fn net_tcp_connect(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _ip: [u8; 4],
+        _port: u16,
+    ) -> Result<u32, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    fn net_tcp_listen(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _port: u16,
+    ) -> Result<(), i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    fn net_tcp_accept(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _port: u16,
+        _max_polls: u32,
+    ) -> Result<(u32, [u8; 4], u16), i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    fn net_tcp_send(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _conn_id: u32,
+        _data: &[u8],
+    ) -> Result<usize, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    fn net_tcp_recv(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _conn_id: u32,
+        _out: &mut [u8],
+    ) -> Result<usize, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    fn net_tcp_close(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _conn_id: u32,
+    ) -> Result<(), i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    fn net_udp_send(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _dst_ip: [u8; 4],
+        _dst_port: u16,
+        _src_port: u16,
+        _data: &[u8],
+    ) -> Result<usize, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    fn net_udp_recv(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _local_port: u16,
+        _out: &mut [u8],
+    ) -> Result<(usize, [u8; 4], u16), i64> {
+        Err(errno::ERR_NOSYS)
+    }
 }
 
 struct CaptureProcIo<'a> {
@@ -2338,6 +2452,265 @@ fn run_proc_program_with_props<IO: ProcIo>(
                         }
                         let _ = inflight.release(sqe.slot_idx);
                         Cqe::simple(sqe.user_data, res, 0)
+                    }
+                }
+
+                proc_op::LIST_DOMAINS => {
+                    let dst_slot = sqe.args[0] as u32;
+                    let dst_max = (sqe.args[1] as usize).min(slab.slot_size() as usize);
+                    if sqe.slab_slot != expected_slab_slot
+                        || sqe.slab_gen != expected_slab_gen
+                        || slab.validate_range(dst_slot, 0, dst_max as u32).is_none()
+                    {
+                        Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                    } else if !inflight.acquire(dst_slot) {
+                        Cqe::simple(sqe.user_data, errno::ERR_DUP_SLOT, 0)
+                    } else {
+                        let reply = match io.list_domains(sys, next_ud) {
+                            Ok(records) => {
+                                let max_recs = dst_max / cairn_svc::proc::ProcDomainRecord::SIZE;
+                                let count = records.len().min(max_recs);
+                                let mut raw = [0u8; cairn_svc::proc::ProcDomainRecord::SIZE];
+                                let mut ok = true;
+                                for (i, rec) in records.iter().take(count).enumerate() {
+                                    rec.write_bytes(&mut raw);
+                                    let off = (i * cairn_svc::proc::ProcDomainRecord::SIZE) as u32;
+                                    if !slab.write_from(dst_slot, off, &raw) {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if ok {
+                                    let bytes = count * cairn_svc::proc::ProcDomainRecord::SIZE;
+                                    Cqe::slab(
+                                        sqe.user_data,
+                                        bytes as i64,
+                                        0,
+                                        expected_slab_slot,
+                                        expected_slab_gen,
+                                        dst_slot,
+                                        0,
+                                    )
+                                } else {
+                                    Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                                }
+                            }
+                            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                        };
+                        let _ = inflight.release(dst_slot);
+                        reply
+                    }
+                }
+
+                proc_op::REVOKE_DOMAIN => {
+                    let target_cap = CapId(sqe.args[0] as u32);
+                    match io.revoke_domain(sys, next_ud, target_cap) {
+                        Ok(count) => Cqe::simple(sqe.user_data, count as i64, 0),
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    }
+                }
+
+                proc_op::NET_DNS_RESOLVE => {
+                    if sqe.slab_slot != expected_slab_slot
+                        || sqe.slab_gen != expected_slab_gen
+                        || sqe.len == 0
+                        || slab
+                            .validate_range(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .is_none()
+                    {
+                        Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                    } else if !inflight.acquire(sqe.slot_idx) {
+                        Cqe::simple(sqe.user_data, errno::ERR_DUP_SLOT, 0)
+                    } else {
+                        let host_opt = slab
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .and_then(|b| core::str::from_utf8(b).ok())
+                            .map(String::from);
+                        let reply = match host_opt {
+                            Some(hostname) => match io.net_dns_resolve(sys, next_ud, &hostname) {
+                                Ok(ip) => Cqe {
+                                    user_data: sqe.user_data,
+                                    result: errno::OK,
+                                    flags: 0,
+                                    aux32: u32::from_be_bytes(ip),
+                                    aux64: 0,
+                                },
+                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                            },
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        };
+                        let _ = inflight.release(sqe.slot_idx);
+                        reply
+                    }
+                }
+
+                proc_op::NET_TCP_CONNECT => {
+                    let ip = (sqe.args[0] as u32).to_be_bytes();
+                    let port = sqe.args[1] as u16;
+                    match io.net_tcp_connect(sys, next_ud, ip, port) {
+                        Ok(cid) => Cqe::simple(sqe.user_data, cid as i64, 0),
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    }
+                }
+
+                proc_op::NET_TCP_LISTEN => {
+                    let port = sqe.args[0] as u16;
+                    match io.net_tcp_listen(sys, next_ud, port) {
+                        Ok(()) => Cqe::simple(sqe.user_data, errno::OK, 0),
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    }
+                }
+
+                proc_op::NET_TCP_ACCEPT => {
+                    let port = sqe.args[0] as u16;
+                    let max_polls = sqe.args[1] as u32;
+                    match io.net_tcp_accept(sys, next_ud, port, max_polls) {
+                        Ok((cid, peer_ip, peer_port)) => Cqe {
+                            user_data: sqe.user_data,
+                            result: cid as i64,
+                            flags: 0,
+                            aux32: u32::from_be_bytes(peer_ip),
+                            aux64: peer_port as u64,
+                        },
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    }
+                }
+
+                proc_op::NET_TCP_SEND => {
+                    let conn_id = sqe.args[0] as u32;
+                    if sqe.slab_slot != expected_slab_slot
+                        || sqe.slab_gen != expected_slab_gen
+                        || slab
+                            .validate_range(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .is_none()
+                    {
+                        Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                    } else if !inflight.acquire(sqe.slot_idx) {
+                        Cqe::simple(sqe.user_data, errno::ERR_DUP_SLOT, 0)
+                    } else {
+                        let data_opt = slab
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .map(<[u8]>::to_vec);
+                        let reply = match data_opt {
+                            Some(data) => match io.net_tcp_send(sys, next_ud, conn_id, &data) {
+                                Ok(n) => Cqe::simple(sqe.user_data, n as i64, 0),
+                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                            },
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        };
+                        let _ = inflight.release(sqe.slot_idx);
+                        reply
+                    }
+                }
+
+                proc_op::NET_TCP_RECV => {
+                    let dst_slot = sqe.args[0] as u32;
+                    let dst_max = (sqe.args[1] as usize).min(slab.slot_size() as usize);
+                    let conn_id = sqe.args[2] as u32;
+                    if sqe.slab_slot != expected_slab_slot
+                        || sqe.slab_gen != expected_slab_gen
+                        || slab.validate_range(dst_slot, 0, dst_max as u32).is_none()
+                    {
+                        Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                    } else if !inflight.acquire(dst_slot) {
+                        Cqe::simple(sqe.user_data, errno::ERR_DUP_SLOT, 0)
+                    } else {
+                        let mut tmp = vec![0u8; dst_max];
+                        let reply = match io.net_tcp_recv(sys, next_ud, conn_id, &mut tmp) {
+                            Ok(n) => {
+                                let n = n.min(dst_max);
+                                if n == 0 || slab.write_from(dst_slot, 0, &tmp[..n]) {
+                                    Cqe::slab(
+                                        sqe.user_data,
+                                        n as i64,
+                                        0,
+                                        expected_slab_slot,
+                                        expected_slab_gen,
+                                        dst_slot,
+                                        0,
+                                    )
+                                } else {
+                                    Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                                }
+                            }
+                            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                        };
+                        let _ = inflight.release(dst_slot);
+                        reply
+                    }
+                }
+
+                proc_op::NET_TCP_CLOSE => {
+                    let conn_id = sqe.args[0] as u32;
+                    match io.net_tcp_close(sys, next_ud, conn_id) {
+                        Ok(()) => Cqe::simple(sqe.user_data, errno::OK, 0),
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    }
+                }
+
+                proc_op::NET_UDP_SEND => {
+                    let dst_ip = (sqe.args[0] as u32).to_be_bytes();
+                    let dst_port = sqe.args[1] as u16;
+                    let src_port = sqe.args[2] as u16;
+                    if sqe.slab_slot != expected_slab_slot
+                        || sqe.slab_gen != expected_slab_gen
+                        || slab
+                            .validate_range(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .is_none()
+                    {
+                        Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                    } else if !inflight.acquire(sqe.slot_idx) {
+                        Cqe::simple(sqe.user_data, errno::ERR_DUP_SLOT, 0)
+                    } else {
+                        let data_opt = slab
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .map(<[u8]>::to_vec);
+                        let reply = match data_opt {
+                            Some(data) => match io.net_udp_send(
+                                sys, next_ud, dst_ip, dst_port, src_port, &data,
+                            ) {
+                                Ok(n) => Cqe::simple(sqe.user_data, n as i64, 0),
+                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                            },
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        };
+                        let _ = inflight.release(sqe.slot_idx);
+                        reply
+                    }
+                }
+
+                proc_op::NET_UDP_RECV => {
+                    let dst_slot = sqe.args[0] as u32;
+                    let dst_max = (sqe.args[1] as usize).min(slab.slot_size() as usize);
+                    let local_port = sqe.args[2] as u16;
+                    if sqe.slab_slot != expected_slab_slot
+                        || sqe.slab_gen != expected_slab_gen
+                        || slab.validate_range(dst_slot, 0, dst_max as u32).is_none()
+                    {
+                        Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                    } else if !inflight.acquire(dst_slot) {
+                        Cqe::simple(sqe.user_data, errno::ERR_DUP_SLOT, 0)
+                    } else {
+                        let mut tmp = vec![0u8; dst_max];
+                        let reply = match io.net_udp_recv(sys, next_ud, local_port, &mut tmp) {
+                            Ok((n, src_ip, src_port)) => {
+                                let n = n.min(dst_max);
+                                if n == 0 || slab.write_from(dst_slot, 0, &tmp[..n]) {
+                                    Cqe {
+                                        user_data: sqe.user_data,
+                                        result: n as i64,
+                                        flags: cqe_flags::SLAB,
+                                        aux32: u32::from_be_bytes(src_ip),
+                                        aux64: src_port as u64,
+                                    }
+                                } else {
+                                    Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                                }
+                            }
+                            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                        };
+                        let _ = inflight.release(dst_slot);
+                        reply
                     }
                 }
 
@@ -3337,13 +3710,13 @@ fn test_boot_tree_supervisor_autostart_and_fault_restart(
     let has_tty0 = root
         .children
         .iter()
-        .any(|c| c.name == "tty0" && c.elf.as_deref() == Some("tty-svc.elf"));
+        .any(|c| c.name == "tty0" && matches!(c.elf.as_deref(), Some("tty-svc" | "tty-svc.elf")));
     let has_blk0 = root
         .children
         .iter()
-        .any(|c| c.name == "blk0" && c.elf.as_deref() == Some("blk-svc.elf"));
-    cairn_check!(has_tty0, "boot.tree missing tty0 (tty-svc.elf) service");
-    cairn_check!(has_blk0, "boot.tree missing blk0 (blk-svc.elf) service");
+        .any(|c| c.name == "blk0" && matches!(c.elf.as_deref(), Some("blk-svc" | "blk-svc.elf")));
+    cairn_check!(has_tty0, "boot.tree missing tty0 (tty-svc) service");
+    cairn_check!(has_blk0, "boot.tree missing blk0 (blk-svc) service");
 
     // 2. Spawn out-of-process tty-svc.elf over SPSC ring + shared slab & exercise ATTACH_IRQ + DESCRIBE + WRITE + SHUTDOWN.
     let (prod, slab, db_cap) = {
@@ -4010,6 +4383,144 @@ fn test_standalone_edit_elf_and_store_bin_execution(
     Ok(())
 }
 
+fn test_multilang_c11_cpp20_zig_and_net_svc_elf_execution(
+    ctx: &mut TestCtx<'_>,
+    archive: TarArchive<'_>,
+) -> Result<(), &'static str> {
+    let console_slab = ctx.slab();
+
+    // 1. Run real compiled standalone C11 (`hello-c`), C++20 (`hello-cpp`), and Zig (`hello-zig`)
+    // ELFs over `cairn.proc.v1` and verify argv delivery, stdout capture, and clean exit(0).
+    let sdk_cases: [(&str, &str, &str); 3] = [
+        ("hello-c", "cairn", "hello from Cairn C11 SDK (argc=1"),
+        ("hello-cpp", "raii", "hello from Cairn C++20 SDK (argc=1"),
+        ("hello-zig", "zig", "hello from Cairn Zig SDK (argc=1"),
+    ];
+    for (bin_name, arg0, expected_banner) in sdk_cases {
+        let elf_bytes = archive
+            .find(bin_name)
+            .ok_or("missing multi-language SDK ELF in initrd.tar")?;
+        let mut captured = Vec::new();
+        let res = {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            let mut io = CaptureProcIo {
+                capture_stdout: Some(&mut captured),
+                console_slab,
+                store: None,
+                ext4: None,
+                fat: None,
+            };
+            run_proc_program(
+                sys,
+                next_ud,
+                elf_bytes,
+                &[arg0],
+                &[],
+                CAP_EXEC_TEST_QUOTA,
+                TrustTier::User,
+                false,
+                &mut io,
+            )
+            .map_err(|_| "failed executing multi-language SDK ELF")?
+        };
+        cairn_check!(
+            !res.faulted && !res.timed_out,
+            "multi-language SDK ELF faulted or timed out"
+        );
+        cairn_check_eq!(res.exit_code, 0, "multi-language SDK ELF exited non-zero");
+        let text = core::str::from_utf8(&captured)
+            .map_err(|_| "multi-language SDK ELF stdout not valid UTF-8")?;
+        cairn_check!(
+            text.contains(expected_banner),
+            "multi-language SDK ELF stdout missing expected SDK banner"
+        );
+        cairn_check!(
+            text.contains(arg0),
+            "multi-language SDK ELF stdout missing expected argv[0]"
+        );
+    }
+
+    // 2. Spawn out-of-process `net-svc` over hardware IOMMU + `cairn.net.v1` SPSC ring.
+    let (prod, slab, db_cap) = {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        attach_producer_ring(sys, next_ud, NET_SVC_IPC_GROUP, NET_SVC_RING_VA)
+            .map_err(|_| "OP_RING_CREATE(net-svc producer) failed")?
+    };
+
+    let nq = match ctx.quota_split(CapId::SELF_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, CAP_NET_SVC_QUOTA) {
+        Ok(cap) => cap,
+        Err(_) => {
+            let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, NET_SVC_RING_VA);
+            return Err("splitting net-svc child quota failed");
+        }
+    };
+    cairn_check_eq!(nq, CAP_NET_SVC_QUOTA, "unexpected net-svc quota slot");
+
+    let net_cap = match spawn_elf_from_initrd(
+        ctx,
+        archive,
+        "net-svc",
+        CAP_NET_SVC_QUOTA,
+        TrustTier::System,
+        NET_SVC_IPC_GROUP,
+        spawn_role::IPC_CONSUMER,
+    ) {
+        Ok(cap) => cap,
+        Err(e) => {
+            let _ = ctx.cap_revoke(CAP_NET_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, NET_SVC_RING_VA);
+            return Err(e);
+        }
+    };
+
+    let mut net_client = NetServiceClient::new(prod, slab, db_cap);
+    let svc_res: Result<(), &'static str> = (|| {
+        let mut desc_buf = [0u8; 512];
+        let desc_len = net_client
+            .describe(ctx.sys(), &mut desc_buf)
+            .map_err(|_| "net-svc SVC_OP_DESCRIBE failed")?;
+        let desc = core::str::from_utf8(&desc_buf[..desc_len])
+            .map_err(|_| "net-svc describe not UTF-8")?;
+        cairn_check!(
+            desc.contains("cairn.net.v1"),
+            "net-svc describe missing cairn.net.v1"
+        );
+
+        let info = net_client
+            .info(ctx.sys())
+            .map_err(|_| "net-svc NET_OP_INFO failed")?;
+        cairn_check!(
+            info.mac.iter().any(|&b| b != 0),
+            "net-svc reported all-zero MAC"
+        );
+        cairn_check_eq!(info.ip, [10, 0, 2, 15], "net-svc unexpected guest IP");
+        cairn_check_eq!(info.gateway, [10, 0, 2, 2], "net-svc unexpected gateway IP");
+
+        let reply_seq = net_client
+            .ping(ctx.sys(), [10, 0, 2, 2], 7, 250_000)
+            .map_err(|_| "net-svc out-of-process ICMP ping(10.0.2.2) failed")?;
+        cairn_check_eq!(reply_seq, 7, "net-svc ping reply sequence mismatch");
+
+        net_client
+            .shutdown_service(ctx.sys())
+            .map_err(|_| "net-svc shutdown_service failed")?;
+        Ok(())
+    })();
+
+    let _ = ctx.cap_revoke(net_cap, sqe_flags::FORCE_CASCADE);
+    let _ = ctx.cap_revoke(CAP_NET_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+    let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+    {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        unmap_peer_ring(sys, next_ud, NET_SVC_RING_VA);
+    }
+    svc_res
+}
+
 fn run_all_tests(suite: &mut TestSuite, archive: TarArchive<'_>) {
     let mut env = DiscoveredEnv::default();
 
@@ -4091,6 +4602,9 @@ fn run_all_tests(suite: &mut TestSuite, archive: TarArchive<'_>) {
     suite.run("standalone_edit_elf_and_store_bin_execution", |ctx| {
         test_standalone_edit_elf_and_store_bin_execution(ctx, archive)
     });
+    suite.run("multilang_c11_cpp20_zig_and_net_svc_elf_execution", |ctx| {
+        test_multilang_c11_cpp20_zig_and_net_svc_elf_execution(ctx, archive)
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -4103,6 +4617,7 @@ struct TrackedDomain {
     domain_id: u32,
     trust_tier: TrustTier,
     quota_cap: Option<CapId>,
+    launch_env: Vec<(String, String)>,
 }
 
 fn ensure_blk_opt(
@@ -4158,6 +4673,20 @@ fn ensure_store_opt(
     Ok(())
 }
 
+fn ensure_net_opt(
+    net: &mut Option<NetStack<VirtioNetDriver>>,
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+) -> Result<(), i64> {
+    if net.is_some() {
+        return Ok(());
+    }
+    ensure_dma_buffer_at(sys, next_ud, NET_DMA_VA)?;
+    let drv = VirtioNetDriver::probe_and_init(sys, next_ud, NET_BAR_VA, NET_DMA_VA, NET_IOVA)?;
+    *net = Some(NetStack::new(drv, NetConfig::qemu_slirp()));
+    Ok(())
+}
+
 struct ShellProcIo<'a> {
     slab: SlabView,
     tty: &'a mut Option<(TtyServiceClient, CapId, CapId)>,
@@ -4167,6 +4696,10 @@ struct ShellProcIo<'a> {
     blk: &'a mut Option<(VirtioBlkDriver, FatVolume)>,
     ext4: &'a mut Option<Ext4Volume<VirtioBlkDriver>>,
     store: &'a mut Option<CairnStore<VirtioBlkDriver>>,
+    net: &'a mut Option<NetStack<VirtioNetDriver>>,
+    tracked: &'a mut Vec<TrackedDomain>,
+    allow_sys_ops: bool,
+    capture_stdout: Option<&'a mut String>,
 }
 
 impl ProcIo for ShellProcIo<'_> {
@@ -4178,6 +4711,10 @@ impl ProcIo for ShellProcIo<'_> {
     ) -> Result<usize, i64> {
         if bytes.is_empty() {
             return Ok(0);
+        }
+        if let Some(buf) = self.capture_stdout.as_mut() {
+            buf.push_str(&String::from_utf8_lossy(bytes));
+            return Ok(bytes.len());
         }
         if let Some((tty, _, _)) = self.tty.as_mut() {
             if let Ok(n) = tty.write(sys, bytes) {
@@ -4302,6 +4839,230 @@ impl ProcIo for ShellProcIo<'_> {
         let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
         ext4.write_file(sub, data)
     }
+
+    fn list_domains(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+    ) -> Result<Vec<cairn_svc::proc::ProcDomainRecord>, i64> {
+        if !self.allow_sys_ops {
+            return Err(errno::ERR_PERM);
+        }
+        let mut out = Vec::with_capacity(self.tracked.len());
+        for d in self.tracked.iter() {
+            let state = match submit_checked(sys, sqe_inspect_domain(d.cap_id, bump_ud(next_ud))) {
+                Ok(cqe) => cqe.result,
+                Err(_) => domain_state::EXITED,
+            };
+            let mut ring_enters = 0u64;
+            let mut sqes_processed = 0u64;
+            let mut faults_inline = 0u64;
+            let mut faults_pager = 0u64;
+            let mut quota_used = 0u64;
+            let mut quota_limit = 0u64;
+            let mut tap_active = false;
+            if submit_checked(
+                sys,
+                sqe_telemetry_map(d.cap_id, SHELL_TELEMETRY_SCRATCH_VA, bump_ud(next_ud)),
+            )
+            .is_ok()
+            {
+                let telem = unsafe { &*(SHELL_TELEMETRY_SCRATCH_VA as *const DomainTelemetry) };
+                ring_enters = telem.ring_enters.load(Ordering::Acquire);
+                sqes_processed = telem.sqes_processed.load(Ordering::Acquire);
+                faults_inline = telem.page_faults_inline.load(Ordering::Acquire);
+                faults_pager = telem.page_faults_pager.load(Ordering::Acquire);
+                quota_used = telem.quota_used_bytes.load(Ordering::Acquire);
+                quota_limit = telem.quota_limit_bytes.load(Ordering::Acquire);
+                tap_active = telem.tap_active.load(Ordering::Acquire) != 0;
+                let _ = submit_checked(
+                    sys,
+                    cairn_std::elf::sqe_mem_unmap(
+                        CapId::SELF_DOMAIN,
+                        SHELL_TELEMETRY_SCRATCH_VA,
+                        PAGE_SIZE as u64,
+                        bump_ud(next_ud),
+                    ),
+                );
+            }
+            let tier_u8 = d.trust_tier as u8;
+            let mut rec = cairn_svc::proc::ProcDomainRecord {
+                cap_id: d.cap_id.raw(),
+                domain_id: d.domain_id,
+                trust_tier: tier_u8,
+                state: state.clamp(0, 255) as u8,
+                tap_active: u8::from(tap_active),
+                alias_len: 0,
+                _pad: 0,
+                ring_enters,
+                sqes_processed,
+                faults_inline,
+                faults_pager,
+                quota_used,
+                quota_limit,
+                alias: [0u8; 32],
+            };
+            rec.set_alias(&d.alias);
+            out.push(rec);
+        }
+        Ok(out)
+    }
+
+    fn revoke_domain(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        cap_id: CapId,
+    ) -> Result<u64, i64> {
+        if !self.allow_sys_ops || cap_id == CapId::SELF_DOMAIN {
+            return Err(errno::ERR_PERM);
+        }
+        let cqe = submit_checked(
+            sys,
+            sqe_cap_revoke(cap_id, sqe_flags::FORCE_CASCADE, bump_ud(next_ud)),
+        )?;
+        self.tracked.retain(|d| d.cap_id != cap_id);
+        Ok(cqe.result.max(0) as u64)
+    }
+
+    fn net_dns_resolve(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        hostname: &str,
+    ) -> Result<[u8; 4], i64> {
+        ensure_net_opt(self.net, sys, next_ud)?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        let ip = stack.dns_resolve(Ipv4Addr::QEMU_DNS, hostname, 200_000, || {
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+        })?;
+        Ok(ip.octets())
+    }
+
+    fn net_tcp_connect(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        ip: [u8; 4],
+        port: u16,
+    ) -> Result<u32, i64> {
+        ensure_net_opt(self.net, sys, next_ud)?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        let cid = stack.tcp_connect(Ipv4Addr(ip), port, 200_000, || {
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+        })?;
+        Ok(cid as u32)
+    }
+
+    fn net_tcp_listen(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        port: u16,
+    ) -> Result<(), i64> {
+        ensure_net_opt(self.net, sys, next_ud)?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        stack.tcp_listen(port);
+        Ok(())
+    }
+
+    fn net_tcp_accept(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        port: u16,
+        max_polls: u32,
+    ) -> Result<(u32, [u8; 4], u16), i64> {
+        ensure_net_opt(self.net, sys, next_ud)?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        let polls = (max_polls as usize).clamp(1, 200_000);
+        for _ in 0..polls {
+            let _ = stack.poll_once();
+            if let Some(cid) = stack.tcp_accept(port) {
+                let (peer_ip, peer_port) = stack
+                    .tcp_peer_addr(cid)
+                    .unwrap_or((Ipv4Addr::UNSPECIFIED, 0));
+                return Ok((cid as u32, peer_ip.octets(), peer_port));
+            }
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+        }
+        Err(errno::ERR_AGAIN)
+    }
+
+    fn net_tcp_send(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        conn_id: u32,
+        data: &[u8],
+    ) -> Result<usize, i64> {
+        ensure_net_opt(self.net, sys, next_ud)?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        stack.tcp_send(conn_id as usize, data)
+    }
+
+    fn net_tcp_recv(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        conn_id: u32,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        ensure_net_opt(self.net, sys, next_ud)?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        stack.tcp_recv_into(conn_id as usize, out, 200_000, || {
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+        })
+    }
+
+    fn net_tcp_close(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        conn_id: u32,
+    ) -> Result<(), i64> {
+        ensure_net_opt(self.net, sys, next_ud)?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        stack.tcp_close(conn_id as usize)
+    }
+
+    fn net_udp_send(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+        src_port: u16,
+        data: &[u8],
+    ) -> Result<usize, i64> {
+        ensure_net_opt(self.net, sys, next_ud)?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        stack.udp_send(Ipv4Addr(dst_ip), src_port, dst_port, data, || {
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+        })?;
+        Ok(data.len())
+    }
+
+    fn net_udp_recv(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        local_port: u16,
+        out: &mut [u8],
+    ) -> Result<(usize, [u8; 4], u16), i64> {
+        ensure_net_opt(self.net, sys, next_ud)?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        for _ in 0..50_000 {
+            let _ = stack.poll_once();
+            if let Some((src_ip, src_port, payload)) = stack.udp_recv(local_port) {
+                let n = payload.len().min(out.len());
+                out[..n].copy_from_slice(&payload[..n]);
+                return Ok((n, src_ip.octets(), src_port));
+            }
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+        }
+        Err(errno::ERR_AGAIN)
+    }
 }
 
 struct InitShellHost {
@@ -4339,6 +5100,7 @@ impl InitShellHost {
             domain_id: boot.domain_id,
             trust_tier: TrustTier::System,
             quota_cap: None,
+            launch_env: Vec::new(),
         });
         Self {
             boot,
@@ -4404,6 +5166,7 @@ impl InitShellHost {
                             domain_id: dom_id,
                             trust_tier: TrustTier::System,
                             quota_cap: Some(CAP_SHELL_BROKER_QUOTA),
+                            launch_env: Vec::new(),
                         });
                     } else {
                         let ud_q = self.alloc_ud();
@@ -4475,6 +5238,7 @@ impl InitShellHost {
                                 domain_id: dom_id,
                                 trust_tier: TrustTier::System,
                                 quota_cap: Some(CAP_SHELL_TTY_QUOTA),
+                                launch_env: Vec::new(),
                             });
                         } else {
                             let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -4981,6 +5745,125 @@ impl InitShellHost {
             format!("{base}-{dom_id}")
         }
     }
+
+    fn exec_program_inner(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        raw_props: &[(&str, &str)],
+        capture_stdout: Option<&mut String>,
+    ) -> Result<Option<i64>, i64> {
+        let elf_candidate = if name.ends_with(".elf") {
+            String::from(name)
+        } else {
+            format!("{name}.elf")
+        };
+
+        let owned_elf: Vec<u8>;
+        let elf_slice: &[u8] = if let Some(bytes) = self
+            .archive
+            .find(name)
+            .or_else(|| self.archive.find(&elf_candidate))
+        {
+            bytes
+        } else {
+            if self.ensure_store().is_err() {
+                return Ok(None);
+            }
+            let stem = name.strip_suffix(".elf").unwrap_or(name);
+            let found_id = self.store.as_ref().and_then(|store| {
+                store
+                    .query(&[("tag", "bin")])
+                    .into_iter()
+                    .find(|m| {
+                        matches!(
+                            m.name(),
+                            Some(n) if n == name || n == stem || n == elf_candidate.as_str()
+                        )
+                    })
+                    .map(|m| m.id)
+            });
+            let Some(obj_id) = found_id else {
+                return Ok(None);
+            };
+            owned_elf = self
+                .store
+                .as_mut()
+                .ok_or(errno::ERR_INVAL)?
+                .read_all(obj_id)?;
+            &owned_elf
+        };
+
+        let stem = name.strip_suffix(".elf").unwrap_or(name);
+        let tier = match stem {
+            "dmesg" | "lspci" | "top" => TrustTier::System,
+            _ => TrustTier::User,
+        };
+
+        let typed_props: Vec<LaunchProp<'_>> = raw_props
+            .iter()
+            .map(|&(k, v)| {
+                let value = if v == "true" {
+                    LaunchPropValue::Bool(true)
+                } else if v == "false" {
+                    LaunchPropValue::Bool(false)
+                } else if let Ok(n) = v.parse::<i64>() {
+                    LaunchPropValue::Int(n)
+                } else {
+                    LaunchPropValue::Str(v)
+                };
+                LaunchProp { key: k, value }
+            })
+            .collect();
+
+        let quota_slot = self.alloc_shell_quota_slot()?;
+        let interactive = capture_stdout.is_none();
+        let res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let mut io = ShellProcIo {
+                slab: self.slab,
+                tty: &mut self.tty,
+                rx_buf: &mut self.rx_buf,
+                rx_head: &mut self.rx_head,
+                rx_len: &mut self.rx_len,
+                blk: &mut self.blk,
+                ext4: &mut self.ext4,
+                store: &mut self.store,
+                net: &mut self.net,
+                tracked: &mut self.tracked,
+                allow_sys_ops: tier == TrustTier::System,
+                capture_stdout,
+            };
+            run_proc_program_with_props(
+                sys,
+                &mut self.next_ud,
+                elf_slice,
+                args,
+                &typed_props,
+                &[],
+                quota_slot,
+                tier,
+                interactive,
+                &mut io,
+            )?
+        };
+
+        if res.faulted {
+            let msg = format!(
+                "\x1b[31m{name}\x1b[0m (domain {}) faulted\r\n",
+                res.domain_id
+            );
+            self.write_str(&msg);
+        } else if !res.used_proc_ipc && res.exit_code == 0 {
+            let msg = format!(
+                "\x1b[32m{name}\x1b[0m (domain {}) completed OK\r\n",
+                res.domain_id
+            );
+            self.write_str(&msg);
+        }
+
+        Ok(Some(res.exit_code))
+    }
 }
 
 fn arch_name() -> &'static str {
@@ -5336,6 +6219,17 @@ impl ShellHost for InitShellHost {
         tier: TrustTier,
         quota_bytes: u64,
     ) -> Result<(String, CapId, u32), i64> {
+        self.spawn_from_initrd_with_env(elf_name, alias, tier, quota_bytes, &[])
+    }
+
+    fn spawn_from_initrd_with_env(
+        &mut self,
+        elf_name: &str,
+        alias: Option<&str>,
+        tier: TrustTier,
+        quota_bytes: u64,
+        launch_env: &[(&str, &str)],
+    ) -> Result<(String, CapId, u32), i64> {
         let elf_bytes = self.archive.find(elf_name).ok_or(errno::ERR_INVAL)?;
         let quota_slot = self.alloc_shell_quota_slot()?;
 
@@ -5368,6 +6262,10 @@ impl ShellHost for InitShellHost {
             domain_id,
             trust_tier: tier,
             quota_cap: Some(quota_slot),
+            launch_env: launch_env
+                .iter()
+                .map(|&(k, v)| (String::from(k), String::from(v)))
+                .collect(),
         });
         Ok((assigned_alias, cap_id, domain_id))
     }
@@ -5721,6 +6619,53 @@ impl ShellHost for InitShellHost {
         })
     }
 
+    fn net_dns_resolve(&mut self, hostname: &str) -> Result<[u8; 4], i64> {
+        self.ensure_net()?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        let ip = stack.dns_resolve(Ipv4Addr::QEMU_DNS, hostname, 250_000, || {
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+        })?;
+        Ok(ip.octets())
+    }
+
+    fn net_https_get(
+        &mut self,
+        dst_ip: [u8; 4],
+        port: u16,
+        host_hdr: &str,
+        path: &str,
+    ) -> Result<Vec<u8>, i64> {
+        let mut entropy = [0u8; 64];
+        if self.ensure_rng().is_ok()
+            && let Some(rng) = self.rng.as_mut()
+            && rng.fill_bytes(&mut entropy).is_ok()
+        {
+            // Hardware entropy from virtio-rng-pci.
+        } else {
+            // Deterministic fallback mixing monotonic clock if RNG device isn't attached.
+            let mut seed = self.monotonic_ns() ^ 0x9E37_79B9_7F4A_7C15;
+            for chunk in entropy.chunks_exact_mut(8) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                chunk.copy_from_slice(&seed.to_le_bytes());
+            }
+        }
+        self.ensure_net()?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        stack.https_get(
+            Ipv4Addr(dst_ip),
+            port,
+            host_hdr,
+            path,
+            entropy,
+            1_000_000,
+            || {
+                let _ = ring_enter(enter_flags::YIELD, 0, 0);
+            },
+        )
+    }
+
     fn describe_service(&mut self, target: &str) -> Result<String, i64> {
         match target {
             "init" | "@0" => {
@@ -5969,110 +6914,17 @@ impl ShellHost for InitShellHost {
         args: &[&str],
         raw_props: &[(&str, &str)],
     ) -> Result<Option<i64>, i64> {
-        let elf_candidate = if name.ends_with(".elf") {
-            String::from(name)
-        } else {
-            format!("{name}.elf")
-        };
+        self.exec_program_inner(name, args, raw_props, None)
+    }
 
-        let owned_elf: Vec<u8>;
-        let elf_slice: &[u8] = if let Some(bytes) = self
-            .archive
-            .find(&elf_candidate)
-            .or_else(|| self.archive.find(name))
-        {
-            bytes
-        } else {
-            if self.ensure_store().is_err() {
-                return Ok(None);
-            }
-            let found_id = self.store.as_ref().and_then(|store| {
-                store
-                    .query(&[("tag", "bin")])
-                    .into_iter()
-                    .find(|m| {
-                        matches!(
-                            m.name(),
-                            Some(n) if n == name || n == elf_candidate.as_str()
-                        )
-                    })
-                    .map(|m| m.id)
-            });
-            let Some(obj_id) = found_id else {
-                return Ok(None);
-            };
-            owned_elf = self
-                .store
-                .as_mut()
-                .ok_or(errno::ERR_INVAL)?
-                .read_all(obj_id)?;
-            &owned_elf
-        };
-
-        let stem = name.strip_suffix(".elf").unwrap_or(name);
-        let tier = match stem {
-            "dmesg" | "lspci" | "top" => TrustTier::System,
-            _ => TrustTier::User,
-        };
-
-        let typed_props: Vec<LaunchProp<'_>> = raw_props
-            .iter()
-            .map(|&(k, v)| {
-                let value = if v == "true" {
-                    LaunchPropValue::Bool(true)
-                } else if v == "false" {
-                    LaunchPropValue::Bool(false)
-                } else if let Ok(n) = v.parse::<i64>() {
-                    LaunchPropValue::Int(n)
-                } else {
-                    LaunchPropValue::Str(v)
-                };
-                LaunchProp { key: k, value }
-            })
-            .collect();
-
-        let quota_slot = self.alloc_shell_quota_slot()?;
-        let res = {
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            let mut io = ShellProcIo {
-                slab: self.slab,
-                tty: &mut self.tty,
-                rx_buf: &mut self.rx_buf,
-                rx_head: &mut self.rx_head,
-                rx_len: &mut self.rx_len,
-                blk: &mut self.blk,
-                ext4: &mut self.ext4,
-                store: &mut self.store,
-            };
-            run_proc_program_with_props(
-                sys,
-                &mut self.next_ud,
-                elf_slice,
-                args,
-                &typed_props,
-                &[],
-                quota_slot,
-                tier,
-                true,
-                &mut io,
-            )?
-        };
-
-        if res.faulted {
-            let msg = format!(
-                "\x1b[31m{name}\x1b[0m (domain {}) faulted\r\n",
-                res.domain_id
-            );
-            self.write_str(&msg);
-        } else if !res.used_proc_ipc && res.exit_code == 0 {
-            let msg = format!(
-                "\x1b[32m{name}\x1b[0m (domain {}) completed OK\r\n",
-                res.domain_id
-            );
-            self.write_str(&msg);
-        }
-
-        Ok(Some(res.exit_code))
+    fn exec_program_capture(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        raw_props: &[(&str, &str)],
+        captured_out: &mut String,
+    ) -> Result<Option<i64>, i64> {
+        self.exec_program_inner(name, args, raw_props, Some(captured_out))
     }
 
     fn inspect_domain_env(&mut self, target: &str) -> Result<Vec<(String, String)>, i64> {
@@ -6099,9 +6951,8 @@ impl ShellHost for InitShellHost {
         if (rights & cap_rights::INSPECT) == 0 {
             return Err(errno::ERR_PERM);
         }
-        // Tracked services start with an empty env unless explicitly given launch vars.
-        if self.tracked.iter().any(|d| d.cap_id == cap) {
-            Ok(Vec::new())
+        if let Some(dom) = self.tracked.iter().find(|d| d.cap_id == cap) {
+            Ok(dom.launch_env.clone())
         } else {
             Err(errno::ERR_BADCAP)
         }

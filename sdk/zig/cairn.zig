@@ -340,7 +340,7 @@ pub fn entry(comptime mainFn: anytype) void {
 /// Same as `entry`, with an explicit lazy demand-zero heap reservation size (pass `0` to disable).
 pub fn entryWithHeap(comptime mainFn: anytype, comptime heap_bytes: usize) void {
     const Wrapper = struct {
-        fn start(boot_ptr: usize) callconv(.c) noreturn {
+        fn run(boot_ptr: usize) noreturn {
             const init_rc = abi.cairn_app_init(boot_ptr, heap_bytes);
             if (init_rc < 0) {
                 abi.cairn_app_exit(@intCast(init_rc));
@@ -369,11 +369,19 @@ pub fn entryWithHeap(comptime mainFn: anytype, comptime heap_bytes: usize) void 
 
             abi.cairn_app_exit(exit_code);
         }
+
+        fn startElf(boot_ptr: usize) linksection(".text._start") callconv(.c) noreturn {
+            run(boot_ptr);
+        }
+
+        fn startOther(boot_ptr: usize) callconv(.c) noreturn {
+            run(boot_ptr);
+        }
     };
 
-    const section_name: ?[]const u8 = if (builtin.object_format == .elf) ".text._start" else null;
-    @export(&Wrapper.start, .{
-        .name = "_start",
-        .section = section_name,
-    });
+    if (builtin.object_format == .elf) {
+        @export(&Wrapper.startElf, .{ .name = "_start", .section = ".text._start" });
+    } else {
+        @export(&Wrapper.startOther, .{ .name = "_start" });
+    }
 }

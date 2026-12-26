@@ -14,12 +14,16 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("cairn.zig"),
         .target = target,
         .optimize = optimize,
+        .red_zone = false,
+        .pic = false,
     });
 
     const hello_mod = b.createModule(.{
         .root_source_file = b.path("examples/hello.zig"),
         .target = target,
         .optimize = optimize,
+        .red_zone = false,
+        .pic = false,
         .imports = &.{
             .{ .name = "cairn", .module = cairn_mod },
         },

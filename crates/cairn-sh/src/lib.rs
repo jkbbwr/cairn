@@ -244,6 +244,19 @@ pub trait ShellHost {
         quota_bytes: u64,
     ) -> Result<(String, CapId, u32), i64>;
 
+    /// Spawn an ELF binary from `initrd.tar` with explicit `K=V` launch environment pairs.
+    fn spawn_from_initrd_with_env(
+        &mut self,
+        elf_name: &str,
+        alias: Option<&str>,
+        tier: TrustTier,
+        quota_bytes: u64,
+        launch_env: &[(&str, &str)],
+    ) -> Result<(String, CapId, u32), i64> {
+        let _ = launch_env;
+        self.spawn_from_initrd(elf_name, alias, tier, quota_bytes)
+    }
+
     /// Revoke a local capability (returning the number of CDT nodes torn down).
     fn revoke_cap(&mut self, cap_id: CapId) -> Result<u64, i64>;
 
@@ -382,6 +395,24 @@ pub trait ShellHost {
         Err(cairn_abi::errno::ERR_NOSYS)
     }
 
+    /// Resolve a hostname to an IPv4 address via DNS (UDP/53).
+    fn net_dns_resolve(&mut self, hostname: &str) -> Result<[u8; 4], i64> {
+        let _ = hostname;
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
+    /// Execute a TLS 1.3 HTTPS GET request to `dst_ip:port` with SNI `host_hdr` for `path`.
+    fn net_https_get(
+        &mut self,
+        dst_ip: [u8; 4],
+        port: u16,
+        host_hdr: &str,
+        path: &str,
+    ) -> Result<Vec<u8>, i64> {
+        let _ = (dst_ip, port, host_hdr, path);
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
     /// Invoke universal `SVC_OP_DESCRIBE` against a named service or `@cap` handle.
     fn describe_service(&mut self, target: &str) -> Result<String, i64> {
         let _ = target;
@@ -424,6 +455,19 @@ pub trait ShellHost {
     ) -> Result<Option<i64>, i64> {
         let _ = props;
         self.exec_program(name, args)
+    }
+
+    /// Run a standalone program while capturing its stdout into `captured_out` (for pipelines
+    /// and `>`/`>>` redirection). Defaults to writing normally via `exec_program_with_props`.
+    fn exec_program_capture(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        props: &[(&str, &str)],
+        captured_out: &mut String,
+    ) -> Result<Option<i64>, i64> {
+        let _ = captured_out;
+        self.exec_program_with_props(name, args, props)
     }
 
     /// Capability-gated inspection of another domain's launch environment (`@cap` or alias).

@@ -1205,4 +1205,311 @@ pub mod sys {
             Ok(devs)
         })
     }
+
+    /// Snapshot of one supervisor-tracked domain returned by [`domains`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct DomainInfo {
+        pub alias: String,
+        pub cap_id: cairn_abi::CapId,
+        pub domain_id: u32,
+        pub trust_tier: cairn_abi::TrustTier,
+        pub state: i64,
+        pub ring_enters: u64,
+        pub sqes_processed: u64,
+        pub faults_inline: u64,
+        pub faults_pager: u64,
+        pub quota_used: u64,
+        pub quota_limit: u64,
+        pub tap_active: bool,
+    }
+
+    /// Query active supervisor-tracked domains via `cairn.proc.v1` (`PROC_OP_LIST_DOMAINS`).
+    pub fn domains() -> Result<Vec<DomainInfo>> {
+        try_with_runtime(|rt| {
+            let proc = rt
+                .proc
+                .as_mut()
+                .ok_or(Error::NotAvailable("proc channel"))?;
+            let mut buf = [cairn_svc::proc::ProcDomainRecord::default(); 32];
+            let count = proc.list_domains(&mut rt.sys, &mut buf)?;
+            let mut out = Vec::with_capacity(count);
+            for rec in &buf[..count] {
+                let tier = match rec.trust_tier {
+                    0 => cairn_abi::TrustTier::Kernel,
+                    1 => cairn_abi::TrustTier::System,
+                    2 => cairn_abi::TrustTier::User,
+                    _ => cairn_abi::TrustTier::Untrusted,
+                };
+                out.push(DomainInfo {
+                    alias: String::from(rec.alias_str()),
+                    cap_id: cairn_abi::CapId(rec.cap_id),
+                    domain_id: rec.domain_id,
+                    trust_tier: tier,
+                    state: rec.state as i64,
+                    ring_enters: rec.ring_enters,
+                    sqes_processed: rec.sqes_processed,
+                    faults_inline: rec.faults_inline,
+                    faults_pager: rec.faults_pager,
+                    quota_used: rec.quota_used,
+                    quota_limit: rec.quota_limit,
+                    tap_active: rec.tap_active != 0,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// Request the supervisor to revoke a tracked domain capability (`PROC_OP_REVOKE_DOMAIN`).
+    /// Returns the number of CDT nodes torn down on success.
+    pub fn revoke_domain(cap_id: cairn_abi::CapId) -> Result<u64> {
+        try_with_runtime(|rt| {
+            let proc = rt
+                .proc
+                .as_mut()
+                .ok_or(Error::NotAvailable("proc channel"))?;
+            Ok(proc.revoke_domain(&mut rt.sys, cap_id)?)
+        })
+    }
+}
+
+/// Low-level capability-scoped networking primitives (`Ipv4Addr`, DNS `resolve`, `TcpStream`,
+/// `TcpListener`, `UdpSocket`) — mirroring Rust's `std::net` with zero PCI or IOMMU authority.
+///
+/// Higher-level protocols (HTTP, TLS 1.3, SNTP) live in external libraries (e.g. `cairn-net`)
+/// or standalone userland apps layered on top of `cairn::std::net`.
+pub mod net {
+    use core::fmt;
+
+    use crate::error::{Error, Result};
+    use crate::rt::try_with_runtime;
+
+    /// An IPv4 address (`a.b.c.d`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct Ipv4Addr(pub [u8; 4]);
+
+    impl Ipv4Addr {
+        pub const LOCALHOST: Self = Self([127, 0, 0, 1]);
+        pub const UNSPECIFIED: Self = Self([0, 0, 0, 0]);
+
+        #[inline]
+        pub const fn new(a: u8, b: u8, c: u8, d: u8) -> Self {
+            Self([a, b, c, d])
+        }
+
+        #[inline]
+        pub const fn octets(self) -> [u8; 4] {
+            self.0
+        }
+
+        /// Parse a dotted-quad IPv4 literal (`"10.0.2.15"`).
+        pub fn parse(s: &str) -> Option<Self> {
+            let mut parts = s.split('.');
+            let a = parts.next()?.parse::<u8>().ok()?;
+            let b = parts.next()?.parse::<u8>().ok()?;
+            let c = parts.next()?.parse::<u8>().ok()?;
+            let d = parts.next()?.parse::<u8>().ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(Self([a, b, c, d]))
+        }
+    }
+
+    impl fmt::Display for Ipv4Addr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{}.{}.{}.{}", self.0[0], self.0[1], self.0[2], self.0[3])
+        }
+    }
+
+    /// Resolve a hostname (or IPv4 literal) to an [`Ipv4Addr`] via DNS.
+    pub fn resolve(hostname: &str) -> Result<Ipv4Addr> {
+        if let Some(ip) = Ipv4Addr::parse(hostname) {
+            return Ok(ip);
+        }
+        try_with_runtime(|rt| {
+            let proc = rt
+                .proc
+                .as_mut()
+                .ok_or(Error::NotAvailable("proc channel"))?;
+            Ok(Ipv4Addr(proc.net_dns_resolve(&mut rt.sys, hostname)?))
+        })
+    }
+
+    /// A connected TCP stream backed by Cairn's out-of-process network service.
+    #[derive(Debug)]
+    pub struct TcpStream {
+        conn_id: u32,
+        closed: bool,
+    }
+
+    impl TcpStream {
+        /// Open an outbound TCP connection to `(addr, port)`.
+        pub fn connect(addr: Ipv4Addr, port: u16) -> Result<Self> {
+            try_with_runtime(|rt| {
+                let proc = rt
+                    .proc
+                    .as_mut()
+                    .ok_or(Error::NotAvailable("proc channel"))?;
+                let conn_id = proc.net_tcp_connect(&mut rt.sys, addr.0, port)?;
+                Ok(Self {
+                    conn_id,
+                    closed: false,
+                })
+            })
+        }
+
+        /// Read up to `buf.len()` bytes from the stream (`Ok(0)` indicates EOF).
+        pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            if self.closed {
+                return Ok(0);
+            }
+            try_with_runtime(|rt| {
+                let proc = rt
+                    .proc
+                    .as_mut()
+                    .ok_or(Error::NotAvailable("proc channel"))?;
+                Ok(proc.net_tcp_recv(&mut rt.sys, self.conn_id, buf)?)
+            })
+        }
+
+        /// Write bytes to the stream, returning the number of bytes sent.
+        pub fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            if self.closed {
+                return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
+            }
+            try_with_runtime(|rt| {
+                let proc = rt
+                    .proc
+                    .as_mut()
+                    .ok_or(Error::NotAvailable("proc channel"))?;
+                Ok(proc.net_tcp_send(&mut rt.sys, self.conn_id, buf)?)
+            })
+        }
+
+        /// Write the entire buffer to the stream across as many chunks as needed.
+        pub fn write_all(&mut self, mut buf: &[u8]) -> Result<()> {
+            while !buf.is_empty() {
+                let n = self.write(buf)?;
+                if n == 0 {
+                    return Err(Error::Errno(cairn_abi::errno::ERR_AGAIN));
+                }
+                buf = &buf[n..];
+            }
+            Ok(())
+        }
+
+        /// Close the TCP stream explicitly.
+        pub fn close(mut self) -> Result<()> {
+            self.close_inner()
+        }
+
+        fn close_inner(&mut self) -> Result<()> {
+            if self.closed {
+                return Ok(());
+            }
+            self.closed = true;
+            try_with_runtime(|rt| {
+                let proc = rt
+                    .proc
+                    .as_mut()
+                    .ok_or(Error::NotAvailable("proc channel"))?;
+                Ok(proc.net_tcp_close(&mut rt.sys, self.conn_id)?)
+            })
+        }
+    }
+
+    impl Drop for TcpStream {
+        fn drop(&mut self) {
+            let _ = self.close_inner();
+        }
+    }
+
+    /// A TCP socket server listening for incoming connections on a local port.
+    #[derive(Debug)]
+    pub struct TcpListener {
+        port: u16,
+    }
+
+    impl TcpListener {
+        /// Bind and start listening for incoming TCP connections on `port`.
+        pub fn bind(port: u16) -> Result<Self> {
+            try_with_runtime(|rt| {
+                let proc = rt
+                    .proc
+                    .as_mut()
+                    .ok_or(Error::NotAvailable("proc channel"))?;
+                proc.net_tcp_listen(&mut rt.sys, port)?;
+                Ok(Self { port })
+            })
+        }
+
+        /// Local port this listener is bound to.
+        #[inline]
+        pub const fn port(&self) -> u16 {
+            self.port
+        }
+
+        /// Accept one incoming TCP connection (polling up to `max_polls` ticks).
+        /// Returns `(stream, peer_ip, peer_port)` or `Err(ERR_AGAIN)` if none arrived.
+        pub fn accept_timeout(&self, max_polls: u32) -> Result<(TcpStream, Ipv4Addr, u16)> {
+            try_with_runtime(|rt| {
+                let proc = rt
+                    .proc
+                    .as_mut()
+                    .ok_or(Error::NotAvailable("proc channel"))?;
+                let (conn_id, ip, peer_port) =
+                    proc.net_tcp_accept(&mut rt.sys, self.port, max_polls)?;
+                Ok((
+                    TcpStream {
+                        conn_id,
+                        closed: false,
+                    },
+                    Ipv4Addr(ip),
+                    peer_port,
+                ))
+            })
+        }
+
+        /// Accept one incoming TCP connection with a default poll budget.
+        pub fn accept(&self) -> Result<(TcpStream, Ipv4Addr, u16)> {
+            self.accept_timeout(4_000)
+        }
+    }
+
+    /// A UDP datagram socket bound to a local port.
+    #[derive(Debug)]
+    pub struct UdpSocket {
+        local_port: u16,
+    }
+
+    impl UdpSocket {
+        /// Create a UDP socket bound to `local_port`.
+        #[inline]
+        pub const fn bind(local_port: u16) -> Self {
+            Self { local_port }
+        }
+
+        /// Send a UDP datagram to `(addr, port)`.
+        pub fn send_to(&self, buf: &[u8], addr: Ipv4Addr, port: u16) -> Result<usize> {
+            try_with_runtime(|rt| {
+                let proc = rt
+                    .proc
+                    .as_mut()
+                    .ok_or(Error::NotAvailable("proc channel"))?;
+                Ok(proc.net_udp_send(&mut rt.sys, addr.0, port, self.local_port, buf)?)
+            })
+        }
+
+        /// Receive a UDP datagram into `buf`, returning `(len, src_ip, src_port)`.
+        pub fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, Ipv4Addr, u16)> {
+            try_with_runtime(|rt| {
+                let proc = rt
+                    .proc
+                    .as_mut()
+                    .ok_or(Error::NotAvailable("proc channel"))?;
+                let (n, ip, src_port) = proc.net_udp_recv(&mut rt.sys, self.local_port, buf)?;
+                Ok((n, Ipv4Addr(ip), src_port))
+            })
+        }
+    }
 }

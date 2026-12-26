@@ -30,7 +30,7 @@ pub mod error;
 pub mod rt;
 pub mod std_mod;
 
-/// Idiomatic high-level Cairn standard library (`cairn::std::{io, env, fs, store, sys, time, process, cap, alloc}`).
+/// Idiomatic high-level Cairn standard library (`cairn::std::{io, env, fs, store, net, sys, time, process, cap, alloc}`).
 pub use std_mod as std;
 
 /// Attribute macro marking a Cairn OS userspace application entry point (`#[cairn::main]`).

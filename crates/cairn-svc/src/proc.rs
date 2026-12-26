@@ -579,7 +579,164 @@ pub mod proc_op {
     ///
     /// Completion: `Cqe::simple(ud, OK, 0)`.
     pub const EXIT: u16 = 7;
+
+    /// Query active supervisor-tracked domains (requires `TrustTier::System` authority).
+    ///
+    /// `args[0] = dst_slot_idx` (`1`), `args[1] = dst_max_len`.
+    /// Supervisor writes packed [`super::ProcDomainRecord`] entries into `dst_slot_idx` and
+    /// replies `Cqe::slab(ud, byte_len, 0, slab_slot, slab_gen, dst_slot_idx, 0)`.
+    pub const LIST_DOMAINS: u16 = 8;
+
+    /// Revoke a supervisor-tracked domain capability (`args[0] = cap_id.raw() as u64`).
+    ///
+    /// Supervisor verifies caller authority (`TrustTier::System`), revokes the domain cap,
+    /// and replies `Cqe::simple(ud, torn_down_nodes, 0)` (or negative errno).
+    pub const REVOKE_DOMAIN: u16 = 9;
+
+    /// Resolve a hostname to an IPv4 address (`hostname` UTF-8 in slab slot 0, `len = name_len`).
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)` with `aux32 = u32::from_be_bytes(ipv4)`.
+    pub const NET_DNS_RESOLVE: u16 = 10;
+
+    /// Open a TCP connection (`args[0] = u32::from_be_bytes(ip) as u64`, `args[1] = port`).
+    ///
+    /// Completion: `Cqe::simple(ud, conn_id as i64, 0)` (or negative errno).
+    pub const NET_TCP_CONNECT: u16 = 11;
+
+    /// Bind a TCP listener on `args[0] = port`.
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)` (or negative errno).
+    pub const NET_TCP_LISTEN: u16 = 12;
+
+    /// Accept one incoming TCP connection on `args[0] = port` (`args[1] = max_polls`).
+    ///
+    /// Completion: `result = conn_id` (`>= 0`, or `ERR_AGAIN`), `aux32 = peer_ip_be`, `aux64 = peer_port`.
+    pub const NET_TCP_ACCEPT: u16 = 13;
+
+    /// Send payload bytes from slab slot 0 (`len = byte_len`) on `args[0] = conn_id`.
+    ///
+    /// Completion: `Cqe::simple(ud, sent_bytes, 0)` (or negative errno).
+    pub const NET_TCP_SEND: u16 = 14;
+
+    /// Receive up to `args[1] = max_len` bytes into `args[0] = dst_slot_idx (1)` on `args[2] = conn_id`.
+    ///
+    /// Completion: `Cqe::slab(ud, read_bytes, 0, slab_slot, slab_gen, dst_slot_idx, 0)` (`0` on EOF).
+    pub const NET_TCP_RECV: u16 = 15;
+
+    /// Close TCP connection `args[0] = conn_id`.
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)`.
+    pub const NET_TCP_CLOSE: u16 = 16;
+
+    /// Send a UDP datagram from slab slot 0 (`len = byte_len`):
+    /// `args[0] = dst_ip_be`, `args[1] = dst_port`, `args[2] = src_port`.
+    ///
+    /// Completion: `Cqe::simple(ud, sent_bytes, 0)`.
+    pub const NET_UDP_SEND: u16 = 17;
+
+    /// Receive a UDP datagram on `args[2] = local_port` into `args[0] = dst_slot_idx (1)` (`args[1] = max_len`).
+    ///
+    /// Completion: `Cqe::slab(ud, payload_len, 0, slab_slot, slab_gen, dst_slot_idx, src_ip_be)`
+    /// with `aux64 = src_port` (or `ERR_AGAIN` if no packet pending).
+    pub const NET_UDP_RECV: u16 = 18;
 }
+
+/// Fixed-size wire record returned by [`proc_op::LIST_DOMAINS`] (96 bytes, zero padding).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcDomainRecord {
+    pub cap_id: u32,
+    pub domain_id: u32,
+    pub trust_tier: u8,
+    pub state: u8,
+    pub tap_active: u8,
+    pub alias_len: u8,
+    pub _pad: u32,
+    pub ring_enters: u64,
+    pub sqes_processed: u64,
+    pub faults_inline: u64,
+    pub faults_pager: u64,
+    pub quota_used: u64,
+    pub quota_limit: u64,
+    pub alias: [u8; 32],
+}
+
+impl Default for ProcDomainRecord {
+    fn default() -> Self {
+        Self {
+            cap_id: 0,
+            domain_id: 0,
+            trust_tier: 0,
+            state: 0,
+            tap_active: 0,
+            alias_len: 0,
+            _pad: 0,
+            ring_enters: 0,
+            sqes_processed: 0,
+            faults_inline: 0,
+            faults_pager: 0,
+            quota_used: 0,
+            quota_limit: 0,
+            alias: [0u8; 32],
+        }
+    }
+}
+
+impl ProcDomainRecord {
+    pub const SIZE: usize = size_of::<Self>();
+
+    /// Copy `alias_str` (truncated cleanly on UTF-8 boundary to 32 bytes) into `self.alias`.
+    pub fn set_alias(&mut self, alias_str: &str) {
+        let mut len = alias_str.len().min(self.alias.len());
+        while len > 0 && !alias_str.is_char_boundary(len) {
+            len -= 1;
+        }
+        self.alias.fill(0);
+        self.alias[..len].copy_from_slice(&alias_str.as_bytes()[..len]);
+        self.alias_len = len as u8;
+    }
+
+    /// Borrow the UTF-8 alias slice stored in this record.
+    pub fn alias_str(&self) -> &str {
+        let len = (self.alias_len as usize).min(self.alias.len());
+        core::str::from_utf8(&self.alias[..len]).unwrap_or("")
+    }
+
+    /// Serialize this record into `dst` (must be at least [`Self::SIZE`] bytes).
+    pub fn write_bytes(&self, dst: &mut [u8]) -> bool {
+        if dst.len() < Self::SIZE {
+            return false;
+        }
+        // SAFETY: `ProcDomainRecord` is `#[repr(C)]` with 0 uninitialized padding bytes (verified below).
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (self as *const Self).cast::<u8>(),
+                dst.as_mut_ptr(),
+                Self::SIZE,
+            );
+        }
+        true
+    }
+
+    /// Deserialize a record from `src` (must be at least [`Self::SIZE`] bytes).
+    pub fn from_bytes(src: &[u8]) -> Option<Self> {
+        if src.len() < Self::SIZE {
+            return None;
+        }
+        let mut out = Self::default();
+        // SAFETY: `ProcDomainRecord` is plain-old-data `#[repr(C)]`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                (&mut out as *mut Self).cast::<u8>(),
+                Self::SIZE,
+            );
+        }
+        Some(out)
+    }
+}
+
+const _: () = assert!(size_of::<ProcDomainRecord>() == 96);
 
 /// Child-side client handle for the `cairn.proc.v1` standalone program protocol.
 pub struct ProcClient {
@@ -1062,6 +1219,379 @@ impl ProcClient {
     /// Writes a `/ext4/...` file via slab slot 0 (path) and slot 1 (data).
     pub fn fs_write(&mut self, sys: &mut SystemRing, path: &str, data: &[u8]) -> Result<(), i64> {
         self.two_slot_write(sys, proc_op::FS_WRITE, path, data)
+    }
+
+    /// Queries the supervisor's tracked domain list into `out`, returning record count.
+    pub fn list_domains(
+        &mut self,
+        sys: &mut SystemRing,
+        out: &mut [ProcDomainRecord],
+    ) -> Result<usize, i64> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let slot_size = self.slab.slot_size() as usize;
+        let max_bytes = (out.len().saturating_mul(ProcDomainRecord::SIZE)).min(slot_size);
+        let max_bytes = max_bytes - (max_bytes % ProcDomainRecord::SIZE);
+        if max_bytes == 0 {
+            return Ok(0);
+        }
+        if self
+            .slab
+            .validate_range(PROC_DATA_SLOT_IDX, 0, max_bytes as u32)
+            .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: proc_op::LIST_DOMAINS,
+                user_data: ud,
+                slab_slot: self.slab.slab_slot(),
+                slab_gen: self.slab.slab_gen(),
+                slot_idx: PROC_DATA_SLOT_IDX,
+                slab_offset: 0,
+                len: 0,
+                args: [PROC_DATA_SLOT_IDX as u64, max_bytes as u64, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        if (cqe.flags & cqe_flags::SLAB) == 0
+            || cqe.slab_slot() != self.slab.slab_slot()
+            || cqe.slab_gen() != self.slab.slab_gen()
+            || cqe.slot_idx() != PROC_DATA_SLOT_IDX
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let byte_len = (cqe.result as usize).min(max_bytes);
+        let count = byte_len / ProcDomainRecord::SIZE;
+        let mut raw = [0u8; ProcDomainRecord::SIZE];
+        for (i, slot) in out.iter_mut().take(count).enumerate() {
+            let off = (i * ProcDomainRecord::SIZE) as u32;
+            if !self.slab.read_into(PROC_DATA_SLOT_IDX, off, &mut raw) {
+                return Err(errno::ERR_INVAL);
+            }
+            *slot = ProcDomainRecord::from_bytes(&raw).ok_or(errno::ERR_INVAL)?;
+        }
+        Ok(count)
+    }
+
+    /// Requests the supervisor to revoke a tracked domain capability by slot ID.
+    /// Returns the number of CDT nodes torn down on success.
+    pub fn revoke_domain(&mut self, sys: &mut SystemRing, cap_id: CapId) -> Result<u64, i64> {
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: proc_op::REVOKE_DOMAIN,
+                user_data: ud,
+                args: [cap_id.raw() as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe.result as u64)
+        }
+    }
+
+    /// Resolves `hostname` to an IPv4 address via the supervisor's DNS/network service.
+    pub fn net_dns_resolve(
+        &mut self,
+        sys: &mut SystemRing,
+        hostname: &str,
+    ) -> Result<[u8; 4], i64> {
+        let bytes = hostname.as_bytes();
+        let slot_size = self.slab.slot_size() as usize;
+        if bytes.is_empty() || bytes.len() > slot_size {
+            return Err(errno::ERR_INVAL);
+        }
+        if !self.slab.write_from(PROC_REQ_SLOT_IDX, 0, bytes) {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: proc_op::NET_DNS_RESOLVE,
+                user_data: ud,
+                slab_slot: self.slab.slab_slot(),
+                slab_gen: self.slab.slab_gen(),
+                slot_idx: PROC_REQ_SLOT_IDX,
+                slab_offset: 0,
+                len: bytes.len() as u32,
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe.aux32.to_be_bytes())
+        }
+    }
+
+    /// Opens an outbound TCP connection to `dst_ip:dst_port`, returning a `conn_id`.
+    pub fn net_tcp_connect(
+        &mut self,
+        sys: &mut SystemRing,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+    ) -> Result<u32, i64> {
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: proc_op::NET_TCP_CONNECT,
+                user_data: ud,
+                args: [u32::from_be_bytes(dst_ip) as u64, dst_port as u64, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe.result as u32)
+        }
+    }
+
+    /// Binds a TCP listener on `port`.
+    pub fn net_tcp_listen(&mut self, sys: &mut SystemRing, port: u16) -> Result<(), i64> {
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: proc_op::NET_TCP_LISTEN,
+                user_data: ud,
+                args: [port as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Accepts one incoming TCP connection on `port`, returning `(conn_id, peer_ip, peer_port)`.
+    pub fn net_tcp_accept(
+        &mut self,
+        sys: &mut SystemRing,
+        port: u16,
+        max_polls: u32,
+    ) -> Result<(u32, [u8; 4], u16), i64> {
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: proc_op::NET_TCP_ACCEPT,
+                user_data: ud,
+                args: [port as u64, max_polls as u64, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok((cqe.result as u32, cqe.aux32.to_be_bytes(), cqe.aux64 as u16))
+        }
+    }
+
+    /// Sends bytes on an established TCP connection `conn_id`.
+    pub fn net_tcp_send(
+        &mut self,
+        sys: &mut SystemRing,
+        conn_id: u32,
+        data: &[u8],
+    ) -> Result<usize, i64> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let chunk_len = data.len().min(self.slab.slot_size() as usize);
+        if !self.slab.write_from(PROC_REQ_SLOT_IDX, 0, &data[..chunk_len]) {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: proc_op::NET_TCP_SEND,
+                user_data: ud,
+                slab_slot: self.slab.slab_slot(),
+                slab_gen: self.slab.slab_gen(),
+                slot_idx: PROC_REQ_SLOT_IDX,
+                slab_offset: 0,
+                len: chunk_len as u32,
+                args: [conn_id as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe.result as usize)
+        }
+    }
+
+    /// Receives bytes from TCP connection `conn_id` into `out` (`Ok(0)` on EOF).
+    pub fn net_tcp_recv(
+        &mut self,
+        sys: &mut SystemRing,
+        conn_id: u32,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let dst_max = (out.len() as u32).min(self.slab.slot_size());
+        if self
+            .slab
+            .validate_range(PROC_DATA_SLOT_IDX, 0, dst_max)
+            .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: proc_op::NET_TCP_RECV,
+                user_data: ud,
+                slab_slot: self.slab.slab_slot(),
+                slab_gen: self.slab.slab_gen(),
+                slot_idx: PROC_DATA_SLOT_IDX,
+                slab_offset: 0,
+                len: 0,
+                args: [PROC_DATA_SLOT_IDX as u64, dst_max as u64, conn_id as u64, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        let count = (cqe.result as usize).min(dst_max as usize);
+        if count > 0
+            && !self
+                .slab
+                .read_into(PROC_DATA_SLOT_IDX, 0, &mut out[..count])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(count)
+    }
+
+    /// Closes TCP connection `conn_id`.
+    pub fn net_tcp_close(&mut self, sys: &mut SystemRing, conn_id: u32) -> Result<(), i64> {
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: proc_op::NET_TCP_CLOSE,
+                user_data: ud,
+                args: [conn_id as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Sends a UDP datagram to `dst_ip:dst_port` from `src_port`.
+    pub fn net_udp_send(
+        &mut self,
+        sys: &mut SystemRing,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+        src_port: u16,
+        data: &[u8],
+    ) -> Result<usize, i64> {
+        let chunk_len = data.len().min(self.slab.slot_size() as usize);
+        if chunk_len > 0 && !self.slab.write_from(PROC_REQ_SLOT_IDX, 0, &data[..chunk_len]) {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: proc_op::NET_UDP_SEND,
+                user_data: ud,
+                slab_slot: self.slab.slab_slot(),
+                slab_gen: self.slab.slab_gen(),
+                slot_idx: PROC_REQ_SLOT_IDX,
+                slab_offset: 0,
+                len: chunk_len as u32,
+                args: [
+                    u32::from_be_bytes(dst_ip) as u64,
+                    dst_port as u64,
+                    src_port as u64,
+                    0,
+                ],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe.result as usize)
+        }
+    }
+
+    /// Receives a UDP datagram on `local_port`, returning `(len, src_ip, src_port)`.
+    pub fn net_udp_recv(
+        &mut self,
+        sys: &mut SystemRing,
+        local_port: u16,
+        out: &mut [u8],
+    ) -> Result<(usize, [u8; 4], u16), i64> {
+        if out.is_empty() {
+            return Err(errno::ERR_INVAL);
+        }
+        let dst_max = (out.len() as u32).min(self.slab.slot_size());
+        if self
+            .slab
+            .validate_range(PROC_DATA_SLOT_IDX, 0, dst_max)
+            .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.alloc_ud();
+        let cqe = self.submit_and_wait(
+            sys,
+            Sqe {
+                opcode: proc_op::NET_UDP_RECV,
+                user_data: ud,
+                slab_slot: self.slab.slab_slot(),
+                slab_gen: self.slab.slab_gen(),
+                slot_idx: PROC_DATA_SLOT_IDX,
+                slab_offset: 0,
+                len: 0,
+                args: [PROC_DATA_SLOT_IDX as u64, dst_max as u64, local_port as u64, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        let count = (cqe.result as usize).min(dst_max as usize);
+        if count > 0
+            && !self
+                .slab
+                .read_into(PROC_DATA_SLOT_IDX, 0, &mut out[..count])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok((count, cqe.aux32.to_be_bytes(), cqe.aux64 as u16))
     }
 
     /// Notifies the supervisor of clean program termination with `code`.

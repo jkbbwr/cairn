@@ -7,11 +7,18 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod dns;
 pub mod proto;
 pub mod sntp;
 pub mod stack;
+pub mod tls;
 pub mod virtio_net;
 
+pub use dns::{
+    DEFAULT_DNS_SERVER, DNS_CLASS_IN, DNS_FLAG_QR, DNS_FLAG_RD, DNS_HEADER_LEN, DNS_PORT,
+    DNS_TYPE_A, DNS_TYPE_CNAME, MAX_DNS_LABEL_LEN, MAX_DNS_NAME_LEN, encode_dns_query,
+    parse_dns_response,
+};
 pub use proto::{
     ARP_LEN, ARP_OP_REPLY, ARP_OP_REQUEST, ArpPacket, ETH_ARP, ETH_HEADER_LEN, ETH_IPV4,
     EthHeader, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, ICMP_HEADER_LEN, IP_PROTO_ICMP, IP_PROTO_TCP,
@@ -25,6 +32,12 @@ pub use sntp::{
     parse_sntp_response,
 };
 pub use stack::{NetStack, TcpState};
+pub use tls::{
+    AEAD_TAG_LEN, Sha256, TLS_CHACHA20_POLY1305_SHA256, Tls13Client, TlsState, X25519_BASEPOINT,
+    chacha20_block, chacha20_poly1305_open, chacha20_poly1305_seal, chacha20_xor, derive_secret,
+    hkdf_expand, hkdf_expand_label, hkdf_extract, hmac_sha256, poly1305_mac, sha256, x25519,
+    x25519_public_key,
+};
 pub use virtio_net::{
     BAR_MAP_STRIDE, DEFAULT_DMA_IOVA, DEFAULT_MAC, DMA_LEN, MAX_FRAME_LEN, NET_BUF_SIZE,
     NetDevice, VIRTIO_NET_HDR_LEN, VirtioNetDriver,
@@ -301,5 +314,114 @@ mod tests {
 
         assert!(served);
         assert_eq!(resp, b"HTTP/1.0 200 OK\r\n\r\nok");
+    }
+
+    #[test]
+    fn dns_resolve_ipv4_literal_and_udp_loopback() {
+        let (mut guest, mut dns_srv) = make_paired_stacks();
+
+        // 1. Direct IPv4 literal resolves immediately without sending UDP.
+        let lit = guest
+            .dns_resolve(Ipv4Addr::QEMU_GATEWAY, "10.0.2.2", 4, || {})
+            .expect("ipv4 literal");
+        assert_eq!(lit, Ipv4Addr::QEMU_GATEWAY);
+
+        // 2. Full UDP port 53 DNS query/response roundtrip over loopback.
+        let mut answered = false;
+        let resolved = guest
+            .dns_resolve(Ipv4Addr::QEMU_GATEWAY, "api.cairn.os", 64, || {
+                let _ = dns_srv.poll_once();
+                if let Some((src_ip, src_port, query)) = dns_srv.udp_recv(DNS_PORT) {
+                    // Build compressed DNS response mirroring the query's ID and question.
+                    let mut resp = query.clone();
+                    resp[2] = 0x81; // QR=1, RD=1
+                    resp[3] = 0x80; // RA=1, RCODE=0
+                    resp[6] = 0x00;
+                    resp[7] = 0x01; // ANCOUNT=1
+                    // Compressed pointer to QNAME at offset 12 (0xC00C) + A record -> 198.51.100.7
+                    resp.extend_from_slice(&[
+                        0xC0, 0x0C, // name pointer
+                        0x00, 0x01, // TYPE = A
+                        0x00, 0x01, // CLASS = IN
+                        0x00, 0x00, 0x00, 0x3C, // TTL = 60
+                        0x00, 0x04, // RDLENGTH = 4
+                        198, 51, 100, 7,
+                    ]);
+                    let _ = dns_srv.udp_send(src_ip, src_port, DNS_PORT, &resp, || {});
+                    answered = true;
+                }
+            })
+            .expect("dns_resolve loopback");
+
+        assert!(answered);
+        assert_eq!(resolved, Ipv4Addr::new(198, 51, 100, 7));
+    }
+
+    #[test]
+    fn https_get_end_to_end_tls13_over_loopback_tcp() {
+        let (mut client, mut server) = make_paired_stacks();
+        server.tcp_listen(443);
+
+        let mut tls_srv =
+            crate::tls::test_server::LoopbackTls13Server::new([0x33; 32], [0x77; 32]);
+        let mut srv_conn: Option<usize> = None;
+        let mut ch_done = false;
+        let mut responded = false;
+
+        let mut entropy = [0u8; 64];
+        for (i, b) in entropy.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(17).wrapping_add(3);
+        }
+
+        let resp = client
+            .https_get(
+                Ipv4Addr::QEMU_GATEWAY,
+                443,
+                "secure.cairn.os",
+                "/v1/health",
+                entropy,
+                128,
+                || {
+                    let _ = server.poll_once();
+                    if srv_conn.is_none() {
+                        srv_conn = server.tcp_accept(443);
+                    }
+                    if let Some(cid) = srv_conn
+                        && let Ok(chunk) = server.tcp_recv(cid, 0, || {})
+                        && !chunk.is_empty()
+                    {
+                        if !ch_done {
+                            let flight = tls_srv
+                                .handle_client_hello(&chunk)
+                                .expect("server handle ClientHello");
+                            if !flight.is_empty() {
+                                let _ = server.tcp_send(cid, &flight);
+                                ch_done = true;
+                            }
+                        } else if !responded {
+                            let app = tls_srv
+                                .handle_client_bytes(&chunk)
+                                .expect("server handle client bytes");
+                            if !app.is_empty() {
+                                assert!(app.starts_with(b"GET /v1/health HTTP/1.1\r\n"));
+                                let enc = tls_srv
+                                    .encrypt_response_and_close(
+                                        b"HTTP/1.1 200 OK\r\n\r\n{\"tls\":\"1.3\"}",
+                                    )
+                                    .expect("server encrypt response");
+                                let _ = server.tcp_send(cid, &enc);
+                                let _ = server.tcp_close(cid);
+                                responded = true;
+                            }
+                        }
+                    }
+                },
+            )
+            .expect("https_get over loopback TCP");
+
+        assert!(tls_srv.handshake_done);
+        assert!(responded);
+        assert_eq!(tls_srv.received_sni.as_deref(), Some("secure.cairn.os"));
+        assert_eq!(resp, b"HTTP/1.1 200 OK\r\n\r\n{\"tls\":\"1.3\"}");
     }
 }

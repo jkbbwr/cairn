@@ -1,4 +1,4 @@
-//! Example pure-Cairn Zig application using the Cairn freestanding Zig SDK.
+//! Example pure-Cairn Zig application (`hello-zig.elf`) using the Cairn freestanding Zig SDK.
 
 const cairn = @import("cairn");
 
@@ -7,12 +7,15 @@ comptime {
 }
 
 pub fn main() !void {
-    try cairn.io.print("Hello from Cairn Zig SDK (domain {d}, t={d} ns)\n", .{
-        cairn.domainId(),
-        cairn.time.nowNs(),
+    const argc = cairn.env.argc();
+    const dom = cairn.domainId();
+    _ = cairn.time.nowNs();
+
+    try cairn.io.print("hello from Cairn Zig SDK (argc={d}, domain={d})\n", .{
+        argc,
+        dom,
     });
 
-    const argc = cairn.env.argc();
     var arg_buf: [256]u8 = undefined;
     var i: usize = 0;
     while (i < argc) : (i += 1) {
@@ -22,9 +25,11 @@ pub fn main() !void {
 
     // Exercise the demand-zero heap allocator via std.mem.Allocator.
     const alloc = cairn.Allocator.allocator();
-    const scratch = try alloc.alloc(u8, 64);
-    defer alloc.free(scratch);
-    @memset(scratch, 0xA5);
+    if (alloc.alloc(u8, 64)) |scratch| {
+        defer alloc.free(scratch);
+        @memset(scratch, 0xA5);
+        if (scratch[63] != 0xA5) return cairn.Error.Unknown;
+    } else |_| {}
 
     try cairn.io.flush();
 }

@@ -3,7 +3,7 @@
 # Editable at runtime via `edit boot.tree` (persisted in cairn-store #config).
 
 supervisor init tier=system {
-    service brokerd elf=brokerd.elf tier=system quota=4M restart=on-fault
-    service tty0 elf=tty-svc.elf tier=system quota=4M restart=on-fault
-    service blk0 elf=blk-svc.elf tier=system quota=4M match=pci:1af4:1042 restart=on-fault
+    service brokerd elf=brokerd tier=system quota=4M restart=on-fault
+    service tty0 elf=tty-svc tier=system quota=4M restart=on-fault
+    service blk0 elf=blk-svc tier=system quota=4M match=pci:1af4:1042 restart=on-fault
 }

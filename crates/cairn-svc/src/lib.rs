@@ -15,6 +15,9 @@
 //!   [`ProcClient`], and [`ProcStdout`].
 //! - [`broker`]: Out-of-process service registry and capability broker protocol
 //!   (`brokerd.elf`, `cairn.broker.v1`) with [`BrokerRecord`] and [`BrokerClient`].
+//! - [`net`]: Out-of-process VirtIO-Net + TCP/IP/DNS/TLS network service protocol
+//!   (`net-svc`, `cairn.net.v1`) with [`NetInfo`], [`TcpAccepted`], [`UdpRecvHeader`],
+//!   and [`NetServiceClient`].
 
 #[cfg(test)]
 extern crate std;
@@ -28,6 +31,7 @@ pub const SVC_OP_DESCRIBE: u16 = 0xFFFF;
 
 pub mod blk;
 pub mod broker;
+pub mod net;
 pub mod proc;
 pub mod tty;
 
@@ -37,6 +41,10 @@ pub use blk::{
 pub use broker::{
     BROKER_NAME_MAX, BROKER_PROTO_MAX, BROKER_RECORD_SIZE, BROKER_SHUTDOWN_MARKER,
     BrokerClient, BrokerRecord, broker_op,
+};
+pub use net::{
+    HTTP_FLAG_TLS, NET_INFO_SIZE, NET_SVC_SHUTDOWN_MARKER, NetInfo, NetServiceClient, TcpAccepted,
+    UDP_RECV_HEADER_SIZE, UdpRecvHeader, net_op,
 };
 pub use proc::{
     LAUNCH_FLAG_HAS_PROPS, LAUNCH_FLAG_INTERACTIVE, LAUNCH_MAGIC, LAUNCH_MAX_ARGS,

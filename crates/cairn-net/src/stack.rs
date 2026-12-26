@@ -72,6 +72,7 @@ pub struct NetStack<D: NetDevice> {
     ephemeral_port: u16,
     ip_id: u16,
     icmp_id: u16,
+    dns_id: u16,
     isn_counter: u32,
     icmp_replies: VecDeque<(Ipv4Addr, u16, u16)>,
     udp_inbox: VecDeque<UdpDatagram>,
@@ -91,6 +92,7 @@ impl<D: NetDevice> NetStack<D> {
             ephemeral_port: 49152,
             ip_id: 1,
             icmp_id: 0xCA1A,
+            dns_id: 0x5301,
             isn_counter: isn_seed,
             icmp_replies: VecDeque::new(),
             udp_inbox: VecDeque::new(),
@@ -143,6 +145,15 @@ impl<D: NetDevice> NetStack<D> {
     fn next_isn(&mut self) -> u32 {
         self.isn_counter = self.isn_counter.wrapping_add(0x0001_0001);
         self.isn_counter
+    }
+
+    fn next_dns_id(&mut self) -> u16 {
+        let id = self.dns_id;
+        self.dns_id = self.dns_id.wrapping_add(1);
+        if self.dns_id == 0 {
+            self.dns_id = 1;
+        }
+        id
     }
 
     /// Looks up a cached MAC address for `ip` in the ARP table.
@@ -634,6 +645,14 @@ impl<D: NetDevice> NetStack<D> {
         self.tcp_conns.get(conn_id)?.as_ref().map(|c| c.state)
     }
 
+    /// Returns the remote `(ip, port)` of `conn_id`, if valid.
+    pub fn tcp_peer_addr(&self, conn_id: usize) -> Option<(Ipv4Addr, u16)> {
+        self.tcp_conns
+            .get(conn_id)?
+            .as_ref()
+            .map(|c| (c.remote_ip, c.remote_port))
+    }
+
     /// Opens an outbound TCP connection via full 3-way handshake (`SYN` -> `SYN|ACK` -> `ACK`),
     /// returning the allocated `conn_id`.
     pub fn tcp_connect(
@@ -812,6 +831,101 @@ impl<D: NetDevice> NetStack<D> {
         Ok(())
     }
 
+    /// Receives up to `out.len()` available bytes on `conn_id` into `out`, polling up to
+    /// `max_polls`. Leaves any unread buffered bytes queued for subsequent reads.
+    ///
+    /// Returns `Ok(0)` on clean peer EOF (`CloseWait`/`Closed`), or `Err(ERR_TIMEOUT)`
+    /// if the connection remains open with no data arriving within `max_polls`.
+    pub fn tcp_recv_into(
+        &mut self,
+        conn_id: usize,
+        out: &mut [u8],
+        max_polls: usize,
+        mut yield_fn: impl FnMut(),
+    ) -> Result<usize, i64> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        for _ in 0..=max_polls {
+            if let Some(conn) = self.tcp_conns.get_mut(conn_id).and_then(|s| s.as_mut()) {
+                if !conn.rx_buf.is_empty() {
+                    let take = conn.rx_buf.len().min(out.len());
+                    for dst in &mut out[..take] {
+                        *dst = conn.rx_buf.pop_front().unwrap_or(0);
+                    }
+                    return Ok(take);
+                }
+                if matches!(conn.state, TcpState::CloseWait | TcpState::Closed) {
+                    return Ok(0);
+                }
+            } else {
+                return Err(errno::ERR_INVAL);
+            }
+
+            let _ = self.poll_once()?;
+            if let Some(conn) = self.tcp_conns.get_mut(conn_id).and_then(|s| s.as_mut()) {
+                if !conn.rx_buf.is_empty() {
+                    let take = conn.rx_buf.len().min(out.len());
+                    for dst in &mut out[..take] {
+                        *dst = conn.rx_buf.pop_front().unwrap_or(0);
+                    }
+                    return Ok(take);
+                }
+                if matches!(conn.state, TcpState::CloseWait | TcpState::Closed) {
+                    return Ok(0);
+                }
+            }
+            yield_fn();
+        }
+
+        Err(errno::ERR_TIMEOUT)
+    }
+
+    /// Resolves `hostname` to an IPv4 address using RFC 1035 DNS over UDP port 53 to
+    /// `server` (typically `Ipv4Addr::QEMU_DNS` = `10.0.2.3`).
+    ///
+    /// Direct dotted-quad IPv4 literals (e.g. `"10.0.2.2"`) are returned immediately
+    /// without transmitting any UDP packet.
+    pub fn dns_resolve(
+        &mut self,
+        server: Ipv4Addr,
+        hostname: &str,
+        max_polls: usize,
+        mut delay_fn: impl FnMut(),
+    ) -> Result<Ipv4Addr, i64> {
+        if let Some(ip) = Ipv4Addr::parse(hostname) {
+            return Ok(ip);
+        }
+
+        let txid = self.next_dns_id();
+        let query = crate::dns::encode_dns_query(txid, hostname)?;
+        let local_port = self.alloc_ephemeral_port();
+
+        self.udp_send(server, crate::dns::DNS_PORT, local_port, &query, &mut delay_fn)?;
+
+        let retry_interval = (max_polls / 4).max(32);
+        for attempt in 0..max_polls {
+            let _ = self.poll_once()?;
+            while let Some((src_ip, src_port, payload)) = self.udp_recv(local_port) {
+                if src_ip == server && src_port == crate::dns::DNS_PORT && payload.len() >= 2 {
+                    let resp_id = u16::from_be_bytes([payload[0], payload[1]]);
+                    if resp_id != txid {
+                        continue;
+                    }
+                    let addrs = crate::dns::parse_dns_response(&payload, txid)?;
+                    return addrs.first().copied().ok_or(errno::ERR_INVAL);
+                }
+            }
+            if attempt > 0 && attempt % retry_interval == 0 {
+                let _ =
+                    self.udp_send(server, crate::dns::DNS_PORT, local_port, &query, &mut delay_fn);
+            }
+            delay_fn();
+        }
+
+        Err(errno::ERR_TIMEOUT)
+    }
+
     /// Convenience HTTP/1.0 GET client helper over TCP.
     pub fn http_get(
         &mut self,
@@ -841,6 +955,123 @@ impl<D: NetDevice> NetStack<D> {
             }
         }
 
+        let _ = self.tcp_close(conn_id);
+        Ok(response)
+    }
+
+    /// Convenience HTTPS (TLS 1.3 `TLS_CHACHA20_POLY1305_SHA256` + `x25519`) GET client
+    /// helper over TCP.
+    ///
+    /// `entropy[0..32]` seeds TLS `ClientHello.random`, and `entropy[32..64]` seeds the
+    /// client's ephemeral X25519 secret scalar.
+    #[allow(clippy::too_many_arguments)]
+    pub fn https_get(
+        &mut self,
+        dst_ip: Ipv4Addr,
+        port: u16,
+        host: &str,
+        path: &str,
+        entropy: [u8; 64],
+        max_polls: usize,
+        mut yield_fn: impl FnMut(),
+    ) -> Result<Vec<u8>, i64> {
+        let mut client_random = [0u8; 32];
+        let mut ephemeral_secret = [0u8; 32];
+        client_random.copy_from_slice(&entropy[0..32]);
+        ephemeral_secret.copy_from_slice(&entropy[32..64]);
+
+        let conn_id = self.tcp_connect(dst_ip, port, max_polls, &mut yield_fn)?;
+        let mut tls = crate::tls::Tls13Client::new(host, client_random, ephemeral_secret);
+
+        let ch = tls.build_client_hello();
+        if let Err(e) = self.tcp_send(conn_id, &ch) {
+            let _ = self.tcp_close(conn_id);
+            return Err(e);
+        }
+
+        while !tls.is_established() {
+            let chunk = match self.tcp_recv(conn_id, max_polls, &mut yield_fn) {
+                Ok(c) if !c.is_empty() => c,
+                Ok(_) => {
+                    let _ = self.tcp_close(conn_id);
+                    return Err(errno::ERR_INVAL);
+                }
+                Err(e) => {
+                    let _ = self.tcp_close(conn_id);
+                    return Err(e);
+                }
+            };
+            match tls.process_server_bytes(&chunk) {
+                Ok(Some(client_fin)) => {
+                    if let Err(e) = self.tcp_send(conn_id, &client_fin) {
+                        let _ = self.tcp_close(conn_id);
+                        return Err(e);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = self.tcp_close(conn_id);
+                    return Err(e);
+                }
+            }
+        }
+
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: CairnOS/0.1\r\n\r\n"
+        );
+        let enc_req = match tls.encrypt_app_data(req.as_bytes()) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = self.tcp_close(conn_id);
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.tcp_send(conn_id, &enc_req) {
+            let _ = self.tcp_close(conn_id);
+            return Err(e);
+        }
+
+        let mut response = Vec::new();
+        // Flush any app-data bytes that arrived coalesced with the final handshake flight.
+        if let Ok((app, closed)) = tls.process_app_bytes(&[]) {
+            response.extend_from_slice(&app);
+            if closed {
+                if let Ok(cn) = tls.build_close_notify() {
+                    let _ = self.tcp_send(conn_id, &cn);
+                }
+                let _ = self.tcp_close(conn_id);
+                return Ok(response);
+            }
+        }
+
+        loop {
+            match self.tcp_recv(conn_id, max_polls, &mut yield_fn) {
+                Ok(chunk) if chunk.is_empty() => break,
+                Ok(chunk) => match tls.process_app_bytes(&chunk) {
+                    Ok((app, closed)) => {
+                        response.extend_from_slice(&app);
+                        if closed {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = self.tcp_close(conn_id);
+                        return Err(e);
+                    }
+                },
+                Err(errno::ERR_TIMEOUT) if !response.is_empty() => break,
+                Err(e) => {
+                    let _ = self.tcp_close(conn_id);
+                    return Err(e);
+                }
+            }
+        }
+
+        if tls.is_established() {
+            if let Ok(cn) = tls.build_close_notify() {
+                let _ = self.tcp_send(conn_id, &cn);
+            }
+        }
         let _ = self.tcp_close(conn_id);
         Ok(response)
     }

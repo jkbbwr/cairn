@@ -5,7 +5,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use cairn_abi::{CapId, PAGE_SIZE, TrustTier, kmsg_level};
+use cairn_abi::{CapId, PAGE_SIZE, TrustTier};
 
 use crate::boottree::{parse_boot_tree, render_supervision_tree};
 use crate::editor::{CompletionContext, EditEvent, LineEditor};
@@ -13,10 +13,9 @@ use crate::highlight::{
     BOLD_CYAN, BOLD_GREEN, BOLD_MAGENTA, BOLD_RED, BOLD_WHITE, CYAN, DIM_GRAY, MAGENTA, RESET,
     YELLOW, split_kv_token,
 };
-use crate::top_ui::{TopAction, TopState, probe_terminal_size_checked};
 use crate::{
     ShellDomainEntry, ShellHost, cap_kind_name, domain_state_name, errno_name, flight_event_name,
-    format_cap_rights, iommu_kind_name, kmsg_subsys_name, trust_tier_name,
+    format_cap_rights, iommu_kind_name, trust_tier_name,
 };
 
 /// Complete list of built-in Cairn shell commands (used for syntax highlighting and completion).
@@ -42,6 +41,10 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "ls",
     "cat",
     "hexdump",
+    "grep",
+    "head",
+    "tail",
+    "wc",
     "use",
     "put",
     "append",
@@ -58,10 +61,13 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "spawn",
     "revoke",
     "net",
+    "dns",
     "ping",
     "http",
     "describe",
     "edit",
+    "alias",
+    "unalias",
     "env",
     "set",
     "unset",
@@ -70,7 +76,7 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "exit",
 ];
 
-/// Persistent interactive shell session state (active `cairn-store` scope and session env vars).
+/// Persistent interactive shell session state (active `cairn-store` scope, session env vars, and aliases).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShellState {
     /// Active working scope tags set by `use` (auto-applied to `ls` queries and `put` objects).
@@ -78,6 +84,8 @@ pub struct ShellState {
     /// Session `K=V` environment variables (`set KEY=VAL`, `unset KEY`, `env`).
     /// Never inherited by child domains by default — pass inline `K=V cmd` or `env -E cmd`.
     pub env: Vec<(String, String)>,
+    /// Persistent command aliases (`alias name=cmd`, stored in `cairn-store` object `shell.aliases`).
+    pub aliases: Vec<(String, String)>,
 }
 
 impl ShellState {
@@ -136,6 +144,80 @@ const MAX_CAT_BYTES: usize = 65_536;
 /// Default bytes dumped by `hexdump`.
 const DEFAULT_HEXDUMP_BYTES: usize = 512;
 
+const SHELL_ALIASES_OBJ: &str = "shell.aliases";
+const SHELL_HISTORY_OBJ: &str = "shell.history";
+const MAX_PERSISTED_HISTORY: usize = 128;
+
+fn load_persisted_aliases<H: ShellHost>(host: &mut H, state: &mut ShellState) {
+    let Ok(bytes) = host.store_get(SHELL_ALIASES_OBJ) else {
+        return;
+    };
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        return;
+    };
+    state.aliases.clear();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=')
+            && !k.is_empty()
+        {
+            set_alias_entry(state, k.trim(), v.trim());
+        }
+    }
+}
+
+fn save_persisted_aliases<H: ShellHost>(host: &mut H, state: &ShellState) {
+    let mut body = String::new();
+    for (k, v) in &state.aliases {
+        let _ = writeln!(body, "{k}={v}");
+    }
+    let _ = host.store_put(
+        SHELL_ALIASES_OBJ,
+        &[("tag", "config"), ("tag", "shell")],
+        body.as_bytes(),
+    );
+}
+
+fn load_persisted_history<H: ShellHost>(host: &mut H, editor: &mut LineEditor) {
+    let Ok(bytes) = host.store_get(SHELL_HISTORY_OBJ) else {
+        return;
+    };
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        return;
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            editor.push_history(trimmed);
+        }
+    }
+}
+
+fn save_persisted_history<H: ShellHost>(host: &mut H, editor: &LineEditor) {
+    let hist = editor.history();
+    let start = hist.len().saturating_sub(MAX_PERSISTED_HISTORY);
+    let mut body = String::new();
+    for entry in &hist[start..] {
+        let _ = writeln!(body, "{entry}");
+    }
+    let _ = host.store_put(
+        SHELL_HISTORY_OBJ,
+        &[("tag", "config"), ("tag", "shell")],
+        body.as_bytes(),
+    );
+}
+
+fn set_alias_entry(state: &mut ShellState, name: &str, value: &str) {
+    if let Some((_, existing)) = state.aliases.iter_mut().find(|(k, _)| k == name) {
+        *existing = String::from(value);
+    } else {
+        state.aliases.push((String::from(name), String::from(value)));
+    }
+}
+
 /// Print the Cairn OS welcome banner and run the interactive capability-native REPL forever.
 pub fn run_shell<H: ShellHost>(host: &mut H) -> ! {
     let info = host.sys_info();
@@ -173,12 +255,17 @@ pub fn run_shell<H: ShellHost>(host: &mut H) -> ! {
 
     let mut state = ShellState::default();
     let mut editor = LineEditor::new();
+    load_persisted_aliases(host, &mut state);
+    load_persisted_history(host, &mut editor);
     loop {
         editor.set_scope_label(state.scope_label());
         let ctx = build_completion_context(host);
 
         match editor.read_line(host, &ctx) {
             EditEvent::Submit(line) => {
+                if !line.trim().is_empty() {
+                    save_persisted_history(host, &editor);
+                }
                 if let ExecOutcome::ExitSession(code) =
                     exec_command_internal(host, &mut state, &line)
                 {
@@ -187,6 +274,8 @@ pub fn run_shell<H: ShellHost>(host: &mut H) -> ! {
                     ));
                     state = ShellState::default();
                     editor = LineEditor::new();
+                    load_persisted_aliases(host, &mut state);
+                    load_persisted_history(host, &mut editor);
                 }
             }
             EditEvent::Cancel | EditEvent::Continue => {}
@@ -196,6 +285,8 @@ pub fn run_shell<H: ShellHost>(host: &mut H) -> ! {
                 ));
                 state = ShellState::default();
                 editor = LineEditor::new();
+                load_persisted_aliases(host, &mut state);
+                load_persisted_history(host, &mut editor);
             }
         }
     }
@@ -290,16 +381,440 @@ fn try_run_standalone<H: ShellHost>(
     }
 }
 
+/// Wrapper around any [`ShellHost`] that captures stdout (including standalone ELF output
+/// via `exec_program_capture`) into an in-memory buffer for `|` pipelines and `>`/`>>` redirection.
+struct CaptureHost<'a, H: ShellHost> {
+    inner: &'a mut H,
+    captured: String,
+}
+
+impl<'a, H: ShellHost> CaptureHost<'a, H> {
+    fn new(inner: &'a mut H) -> Self {
+        Self {
+            inner,
+            captured: String::new(),
+        }
+    }
+}
+
+impl<H: ShellHost> ShellHost for CaptureHost<'_, H> {
+    fn write_str(&mut self, s: &str) {
+        self.captured.push_str(s);
+    }
+    fn read_byte(&mut self) -> Option<u8> {
+        self.inner.read_byte()
+    }
+    fn wait_for_input_or_timeout(&mut self, timeout_ms: u64) {
+        self.inner.wait_for_input_or_timeout(timeout_ms);
+    }
+    fn monotonic_ns(&mut self) -> u64 {
+        self.inner.monotonic_ns()
+    }
+    fn sys_info(&mut self) -> crate::ShellSysInfo {
+        self.inner.sys_info()
+    }
+    fn pci_devices(&mut self) -> Vec<crate::ShellPciDev> {
+        self.inner.pci_devices()
+    }
+    fn list_domains(&mut self) -> Vec<ShellDomainEntry> {
+        self.inner.list_domains()
+    }
+    fn inspect_caps(&mut self, target_cap: CapId) -> Result<Vec<crate::ShellCapEntry>, i64> {
+        self.inner.inspect_caps(target_cap)
+    }
+    fn read_flight_records(
+        &mut self,
+        target_cap: CapId,
+    ) -> Result<(Vec<cairn_abi::FlightRecord>, u64), i64> {
+        self.inner.read_flight_records(target_cap)
+    }
+    fn tap_snapshot(&mut self, ipc_group: u32) -> Result<crate::ShellTapSnapshot, i64> {
+        self.inner.tap_snapshot(ipc_group)
+    }
+    fn list_initrd(&mut self) -> Vec<(String, usize)> {
+        self.inner.list_initrd()
+    }
+    fn spawn_from_initrd(
+        &mut self,
+        elf_name: &str,
+        alias: Option<&str>,
+        tier: TrustTier,
+        quota_bytes: u64,
+    ) -> Result<(String, CapId, u32), i64> {
+        self.inner
+            .spawn_from_initrd(elf_name, alias, tier, quota_bytes)
+    }
+    fn spawn_from_initrd_with_env(
+        &mut self,
+        elf_name: &str,
+        alias: Option<&str>,
+        tier: TrustTier,
+        quota_bytes: u64,
+        launch_env: &[(&str, &str)],
+    ) -> Result<(String, CapId, u32), i64> {
+        self.inner
+            .spawn_from_initrd_with_env(elf_name, alias, tier, quota_bytes, launch_env)
+    }
+    fn revoke_cap(&mut self, cap_id: CapId) -> Result<u64, i64> {
+        self.inner.revoke_cap(cap_id)
+    }
+    fn blk_info(&mut self) -> Result<(u64, u32, String), i64> {
+        self.inner.blk_info()
+    }
+    fn blk_read_sector(&mut self, lba: u64) -> Result<[u8; 512], i64> {
+        self.inner.blk_read_sector(lba)
+    }
+    fn fs_ls(&mut self, path: &str) -> Result<Vec<crate::ShellFsEntry>, i64> {
+        self.inner.fs_ls(path)
+    }
+    fn fs_cat(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>, i64> {
+        self.inner.fs_cat(path, max_bytes)
+    }
+    fn boot_tree_source(&mut self) -> Option<String> {
+        self.inner.boot_tree_source()
+    }
+    fn store_query(&mut self, filters: &[(&str, &str)]) -> Result<Vec<crate::ShellStoreObj>, i64> {
+        self.inner.store_query(filters)
+    }
+    fn store_put(&mut self, name: &str, tags: &[(&str, &str)], data: &[u8]) -> Result<u64, i64> {
+        self.inner.store_put(name, tags, data)
+    }
+    fn store_append(&mut self, name: &str, data: &[u8]) -> Result<(), i64> {
+        self.inner.store_append(name, data)
+    }
+    fn store_get(&mut self, name: &str) -> Result<Vec<u8>, i64> {
+        self.inner.store_get(name)
+    }
+    fn store_tag_edit(
+        &mut self,
+        name: &str,
+        add: &[(&str, &str)],
+        remove: &[(&str, &str)],
+    ) -> Result<Vec<(String, String)>, i64> {
+        self.inner.store_tag_edit(name, add, remove)
+    }
+    fn store_seal(&mut self, name: &str) -> Result<(), i64> {
+        self.inner.store_seal(name)
+    }
+    fn store_delete(&mut self, name: &str) -> Result<(), i64> {
+        self.inner.store_delete(name)
+    }
+    fn store_snap_create(&mut self, name: &str) -> Result<u64, i64> {
+        self.inner.store_snap_create(name)
+    }
+    fn store_snap_list(&mut self) -> Result<Vec<crate::ShellStoreSnap>, i64> {
+        self.inner.store_snap_list()
+    }
+    fn store_rollback(&mut self, name: &str) -> Result<(), i64> {
+        self.inner.store_rollback(name)
+    }
+    fn ext4_mkdir(&mut self, path: &str) -> Result<(), i64> {
+        self.inner.ext4_mkdir(path)
+    }
+    fn ext4_write(&mut self, path: &str, data: &[u8]) -> Result<(), i64> {
+        self.inner.ext4_write(path, data)
+    }
+    fn ext4_rm(&mut self, path: &str) -> Result<(), i64> {
+        self.inner.ext4_rm(path)
+    }
+    fn net_info(&mut self) -> Result<crate::ShellNetInfo, i64> {
+        self.inner.net_info()
+    }
+    fn net_ping(&mut self, dst_ip: [u8; 4], seq: u16) -> Result<u64, i64> {
+        self.inner.net_ping(dst_ip, seq)
+    }
+    fn net_http_get(
+        &mut self,
+        dst_ip: [u8; 4],
+        port: u16,
+        host_hdr: &str,
+        path: &str,
+    ) -> Result<Vec<u8>, i64> {
+        self.inner.net_http_get(dst_ip, port, host_hdr, path)
+    }
+    fn net_dns_resolve(&mut self, hostname: &str) -> Result<[u8; 4], i64> {
+        self.inner.net_dns_resolve(hostname)
+    }
+    fn net_https_get(
+        &mut self,
+        dst_ip: [u8; 4],
+        port: u16,
+        host_hdr: &str,
+        path: &str,
+    ) -> Result<Vec<u8>, i64> {
+        self.inner.net_https_get(dst_ip, port, host_hdr, path)
+    }
+    fn describe_service(&mut self, target: &str) -> Result<String, i64> {
+        self.inner.describe_service(target)
+    }
+    fn system_telemetry(&mut self) -> Option<crate::ShellSystemTelemetry> {
+        self.inner.system_telemetry()
+    }
+    fn read_kmsg(&mut self) -> Result<(Vec<crate::ShellKmsgEntry>, u64), i64> {
+        self.inner.read_kmsg()
+    }
+    fn read_service_logs(&mut self, service: &str, max_lines: usize) -> Result<Vec<String>, i64> {
+        self.inner.read_service_logs(service, max_lines)
+    }
+    fn exec_program(&mut self, name: &str, args: &[&str]) -> Result<Option<i64>, i64> {
+        self.exec_program_with_props(name, args, &[])
+    }
+    fn exec_program_with_props(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        props: &[(&str, &str)],
+    ) -> Result<Option<i64>, i64> {
+        self.inner
+            .exec_program_capture(name, args, props, &mut self.captured)
+    }
+    fn exec_program_capture(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        props: &[(&str, &str)],
+        captured_out: &mut String,
+    ) -> Result<Option<i64>, i64> {
+        self.inner
+            .exec_program_capture(name, args, props, captured_out)
+    }
+    fn inspect_domain_env(&mut self, target: &str) -> Result<Vec<(String, String)>, i64> {
+        self.inner.inspect_domain_env(target)
+    }
+    fn wall_clock_unix_secs(&mut self) -> Option<u64> {
+        self.inner.wall_clock_unix_secs()
+    }
+    fn random_bytes(&mut self, dst: &mut [u8]) -> Result<usize, i64> {
+        self.inner.random_bytes(dst)
+    }
+    fn run_self_tests(&mut self) -> (u32, u32, u32) {
+        self.inner.run_self_tests()
+    }
+    fn shutdown(&mut self, exit_code: u32) -> ! {
+        self.inner.shutdown(exit_code)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Redirect {
+    Overwrite(String),
+    Append(String),
+}
+
+/// Split a shell line on unquoted `|` into pipeline stages, plus optional trailing `>`/`>>` redirect.
+fn split_pipeline_and_redirect(line: &str) -> (Vec<String>, Option<Redirect>) {
+    let mut stages = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+
+    for ch in line.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            cur.push(ch);
+            escape = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            cur.push(ch);
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            cur.push(ch);
+            continue;
+        }
+        if ch == '|' && !in_single && !in_double {
+            stages.push(cur);
+            cur = String::new();
+            continue;
+        }
+        cur.push(ch);
+    }
+    stages.push(cur);
+
+    // Check trailing `>` or `>>` outside quotes on the last stage.
+    let mut redirect = None;
+    if let Some(last) = stages.last_mut() {
+        let mut s_single = false;
+        let mut s_double = false;
+        let mut s_esc = false;
+        let mut redir_pos: Option<(usize, bool)> = None;
+        let bytes = last.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if s_esc {
+                s_esc = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' && !s_single {
+                s_esc = true;
+                i += 1;
+                continue;
+            }
+            if b == b'\'' && !s_double {
+                s_single = !s_single;
+                i += 1;
+                continue;
+            }
+            if b == b'"' && !s_single {
+                s_double = !s_double;
+                i += 1;
+                continue;
+            }
+            if b == b'>' && !s_single && !s_double {
+                let append = bytes.get(i + 1) == Some(&b'>');
+                redir_pos = Some((i, append));
+                break;
+            }
+            i += 1;
+        }
+        if let Some((pos, append)) = redir_pos {
+            let target_raw = &last[pos + if append { 2 } else { 1 }..];
+            let target_tokens = parse_args(target_raw);
+            if let Some(target) = target_tokens.into_iter().next() {
+                last.truncate(pos);
+                redirect = Some(if append {
+                    Redirect::Append(target)
+                } else {
+                    Redirect::Overwrite(target)
+                });
+            }
+        }
+    }
+
+    (stages, redirect)
+}
+
+fn write_redirect_output<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    redirect: &Redirect,
+    data: &str,
+) {
+    let bytes = data.as_bytes();
+    match redirect {
+        Redirect::Overwrite(target) => {
+            if target.starts_with("/ext4/") {
+                if let Err(e) = host.ext4_write(target, bytes) {
+                    host.write_str(&format!(
+                        "{BOLD_RED}redirect:{RESET} write '{target}' failed: {} ({e})\n",
+                        errno_name(e)
+                    ));
+                }
+            } else {
+                let scope_refs: Vec<(&str, &str)> = state
+                    .scope
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                if let Err(e) = host.store_put(target, &scope_refs, bytes) {
+                    host.write_str(&format!(
+                        "{BOLD_RED}redirect:{RESET} store put '{target}' failed: {} ({e})\n",
+                        errno_name(e)
+                    ));
+                }
+            }
+        }
+        Redirect::Append(target) => {
+            if target.starts_with("/ext4/") {
+                let mut combined = host.fs_cat(target, MAX_CAT_BYTES).unwrap_or_default();
+                combined.extend_from_slice(bytes);
+                if let Err(e) = host.ext4_write(target, &combined) {
+                    host.write_str(&format!(
+                        "{BOLD_RED}redirect:{RESET} append '{target}' failed: {} ({e})\n",
+                        errno_name(e)
+                    ));
+                }
+            } else if host.store_append(target, bytes).is_err() {
+                let scope_refs: Vec<(&str, &str)> = state
+                    .scope
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                if let Err(e) = host.store_put(target, &scope_refs, bytes) {
+                    host.write_str(&format!(
+                        "{BOLD_RED}redirect:{RESET} store append '{target}' failed: {} ({e})\n",
+                        errno_name(e)
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn expand_aliases(mut args: Vec<String>, state: &ShellState) -> Vec<String> {
+    for _ in 0..4 {
+        let Some(first) = args.first() else {
+            break;
+        };
+        if let Some((_, replacement)) = state.aliases.iter().find(|(k, _)| k == first) {
+            let mut expanded = parse_args(replacement);
+            if expanded.is_empty() || expanded[0] == *first {
+                break;
+            }
+            expanded.extend(args.into_iter().skip(1));
+            args = expanded;
+        } else {
+            break;
+        }
+    }
+    args
+}
+
 fn exec_command_internal<H: ShellHost>(
     host: &mut H,
     state: &mut ShellState,
     line: &str,
 ) -> ExecOutcome {
-    let raw_args = parse_args(line);
+    let (stages, redirect) = split_pipeline_and_redirect(line);
+    if stages.len() == 1 && redirect.is_none() {
+        return exec_stage(host, state, &stages[0], None);
+    }
+
+    let mut piped_in: Option<String> = None;
+    let last_idx = stages.len().saturating_sub(1);
+    for (idx, stage) in stages.iter().enumerate() {
+        let must_capture = idx < last_idx || redirect.is_some();
+        if must_capture {
+            let mut cap_host = CaptureHost::new(host);
+            let outcome = exec_stage(&mut cap_host, state, stage, piped_in.as_deref());
+            let captured = cap_host.captured;
+            if let ExecOutcome::ExitSession(code) = outcome {
+                return ExecOutcome::ExitSession(code);
+            }
+            piped_in = Some(captured);
+        } else {
+            return exec_stage(host, state, stage, piped_in.as_deref());
+        }
+    }
+
+    if let (Some(redir), Some(data)) = (redirect, piped_in) {
+        write_redirect_output(host, state, &redir, &data);
+    }
+    ExecOutcome::Continue
+}
+
+fn exec_stage<H: ShellHost>(
+    host: &mut H,
+    state: &mut ShellState,
+    stage: &str,
+    stdin: Option<&str>,
+) -> ExecOutcome {
+    let raw_args = parse_args(stage);
     if raw_args.is_empty() {
         return ExecOutcome::Continue;
     }
-    let expanded: Vec<String> = raw_args
+    let aliased = expand_aliases(raw_args, state);
+    let expanded: Vec<String> = aliased
         .iter()
         .map(|a| expand_session_vars(a, state))
         .collect();
@@ -329,7 +844,7 @@ fn exec_command_internal<H: ShellHost>(
         return ExecOutcome::Continue;
     }
 
-    exec_command_with_env(host, state, &expanded[cmd_start..], &inline_env)
+    exec_command_with_env(host, state, &expanded[cmd_start..], &inline_env, stdin)
 }
 
 fn exec_command_with_env<H: ShellHost>(
@@ -337,6 +852,7 @@ fn exec_command_with_env<H: ShellHost>(
     state: &mut ShellState,
     args: &[String],
     launch_env: &[(String, String)],
+    stdin: Option<&str>,
 ) -> ExecOutcome {
     let Some(cmd) = args.first().map(String::as_str) else {
         return ExecOutcome::Continue;
@@ -360,34 +876,20 @@ fn exec_command_with_env<H: ShellHost>(
         "rand" => cmd_rand(host, rest),
         "sysinfo" => cmd_sysinfo(host),
         "ps" => cmd_ps(host),
-        "top" => {
-            if (!rest.is_empty() || !env_refs.is_empty())
-                && try_run_standalone(host, "top", rest, &env_refs)
-            {
-                return ExecOutcome::Continue;
-            }
-            cmd_top(host);
-        }
-        "dmesg" => {
-            if !try_run_standalone(host, "dmesg", rest, &env_refs) {
-                cmd_dmesg(host);
-            }
-        }
         "logs" => cmd_logs(host, rest),
         "sv" => cmd_sv(host, rest),
         "caps" => cmd_caps(host, rest),
         "trace" => cmd_trace(host, rest),
         "tap" => cmd_tap(host, rest),
-        "lspci" => {
-            if !try_run_standalone(host, "lspci", rest, &env_refs) {
-                cmd_lspci(host);
-            }
-        }
         "iommu" => cmd_iommu(host),
         "blk" => cmd_blk(host, rest),
         "ls" => cmd_ls(host, state, rest),
         "cat" => cmd_cat(host, rest),
         "hexdump" => cmd_hexdump(host, rest),
+        "grep" => cmd_grep(host, rest, stdin),
+        "head" => cmd_head(host, rest, stdin),
+        "tail" => cmd_tail(host, rest, stdin),
+        "wc" => cmd_wc(host, rest, stdin),
         "use" => cmd_use(host, state, rest),
         "put" => cmd_put(host, state, rest),
         "append" => cmd_append(host, rest),
@@ -400,13 +902,16 @@ fn exec_command_with_env<H: ShellHost>(
         "write" => cmd_write(host, rest),
         "initrd" => cmd_initrd(host),
         "programs" | "apps" => cmd_programs(host),
-        "spawn" => cmd_spawn(host, rest),
+        "spawn" => cmd_spawn(host, rest, &env_refs),
         "revoke" => cmd_revoke(host, rest),
         "net" => cmd_net(host),
+        "dns" => cmd_dns(host, rest),
         "ping" => cmd_ping(host, rest),
         "http" => cmd_http(host, rest),
         "describe" => cmd_describe(host, rest),
-        "env" => return cmd_env(host, state, rest, launch_env),
+        "alias" => cmd_alias(host, state, rest),
+        "unalias" => cmd_unalias(host, state, rest),
+        "env" => return cmd_env(host, state, rest, launch_env, stdin),
         "set" => cmd_set(host, state, rest),
         "unset" => cmd_unset(host, state, rest),
         "test" => cmd_test(host),
@@ -428,26 +933,11 @@ fn exec_command_with_env<H: ShellHost>(
             host.shutdown(code);
         }
         unknown => {
-            let arg_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
-            match host.exec_program_with_props(unknown, &arg_refs, &env_refs) {
-                Ok(Some(0)) => {}
-                Ok(Some(code)) => {
-                    host.write_str(&format!(
-                        "{YELLOW}{unknown}:{RESET} exited with code {code}\n"
-                    ));
-                }
-                Ok(None) => {
-                    let msg = format!(
-                        "{BOLD_RED}cairn:{RESET} unknown command '{unknown}' (try 'help' or 'initrd')\n"
-                    );
-                    host.write_str(msg.as_str());
-                }
-                Err(e) => {
-                    host.write_str(&format!(
-                        "{BOLD_RED}{unknown}:{RESET} exec failed: {} ({e})\n",
-                        errno_name(e)
-                    ));
-                }
+            if !try_run_standalone(host, unknown, rest, &env_refs) {
+                let msg = format!(
+                    "{BOLD_RED}cairn:{RESET} unknown command '{unknown}' (try 'help' or 'initrd')\n"
+                );
+                host.write_str(msg.as_str());
             }
         }
     }
@@ -506,11 +996,15 @@ fn cmd_help<H: ShellHost>(host: &mut H) {
 
     let _ = writeln!(out, "  {BOLD_CYAN}Networking & Services{RESET}");
     let _ = writeln!(out, "    {BOLD_GREEN}net{RESET}                          VirtIO-net MAC, IPv4, gateway & IOMMU status");
-    let _ = writeln!(out, "    {BOLD_GREEN}ping{RESET} [ip] [count]            Send ICMP Echo Requests (default: 10.0.2.2, 3)");
-    let _ = writeln!(out, "    {BOLD_GREEN}http{RESET} <ip[:port]> [path]      Perform HTTP/1.0 GET request (default: :80 /)");
+    let _ = writeln!(out, "    {BOLD_GREEN}dns{RESET} <hostname>               Resolve hostname to IPv4 via UDP/53 DNS");
+    let _ = writeln!(out, "    {BOLD_GREEN}ping{RESET} [host|ip] [count]       Send ICMP Echo Requests (default: 10.0.2.2, 3)");
+    let _ = writeln!(out, "    {BOLD_GREEN}http{RESET} <url|host[:port]> [path] HTTP/1.0 or TLS 1.3 HTTPS GET request");
     let _ = writeln!(out, "    {BOLD_GREEN}describe{RESET} <target>            Query service self-description (SVC_OP_DESCRIBE)\n");
 
-    let _ = writeln!(out, "  {BOLD_CYAN}Shell, Env & Keys{RESET}");
+    let _ = writeln!(out, "  {BOLD_CYAN}Shell, Pipes, Env & Keys{RESET}");
+    let _ = writeln!(out, "    {BOLD_GREEN}cmd1 | cmd2{RESET} / {BOLD_GREEN}> out{RESET} / {BOLD_GREEN}>> out{RESET} Pipe stdout or redirect to store object or /ext4/path");
+    let _ = writeln!(out, "    {BOLD_GREEN}grep{RESET} / {BOLD_GREEN}head{RESET} / {BOLD_GREEN}tail{RESET} / {BOLD_GREEN}wc{RESET}      Stream filters for piped input or files/objects");
+    let _ = writeln!(out, "    {BOLD_GREEN}alias{RESET} [k=v] / {BOLD_GREEN}unalias{RESET} <k>    Manage persistent shell command aliases");
     let _ = writeln!(out, "    {BOLD_GREEN}K=V <cmd>{RESET}                    Pass env var(s) inline to a single launch (no default inheritance)");
     let _ = writeln!(out, "    {BOLD_GREEN}set{RESET} K=V / {BOLD_GREEN}unset{RESET} K / {BOLD_GREEN}env{RESET}      Manage session vars; 'env -E <cmd>' inherits; 'env @cap' inspects (cap-gated)");
     let _ = writeln!(out, "    {BOLD_GREEN}help{RESET}, {BOLD_GREEN}clear{RESET}, {BOLD_GREEN}echo{RESET}, {BOLD_GREEN}exit{RESET} (restart shell session), {BOLD_GREEN}shutdown{RESET} (power off OS)");
@@ -672,157 +1166,6 @@ fn cmd_sv<H: ShellHost>(host: &mut H, args: &[String]) {
         },
         _ => {
             host.write_str("usage: sv [status|manifest]\n");
-        }
-    }
-}
-
-fn cmd_top<H: ShellHost>(host: &mut H) {
-    let probe = probe_terminal_size_checked(host);
-    let mut state = TopState::new(probe.cols, probe.rows);
-    let mut frame = String::with_capacity(probe.cols * probe.rows + 1024);
-
-    loop {
-        if !state.paused {
-            state.push_telemetry(host.system_telemetry());
-        }
-        let domains = host.list_domains();
-        let fallback_info = if !state.has_telemetry() {
-            Some(host.sys_info())
-        } else {
-            None
-        };
-        let fallback_uptime = if fallback_info.is_some() {
-            host.monotonic_ns()
-        } else {
-            0
-        };
-
-        state.render(fallback_info.as_ref(), fallback_uptime, &domains, &mut frame);
-        host.write_str(&frame);
-
-        if probe.exit_requested {
-            break;
-        }
-
-        // Drain any pending keys immediately before waiting.
-        let mut exit_now = false;
-        let mut immediate_redraw = false;
-        while let Some(b) = host.read_byte() {
-            match state.handle_byte(b, &domains) {
-                TopAction::Exit => {
-                    exit_now = true;
-                    break;
-                }
-                TopAction::Revoke { cap_id, alias } => {
-                    match host.revoke_cap(cap_id) {
-                        Ok(n) => {
-                            state.status_notice = Some(format!(
-                                "Revoked '{alias}' (@{}) — {n} CDT node(s) torn down",
-                                cap_id.raw()
-                            ));
-                        }
-                        Err(e) => {
-                            state.status_notice = Some(format!(
-                                "Revoke '{alias}' failed: {} ({e})",
-                                errno_name(e)
-                            ));
-                        }
-                    }
-                    immediate_redraw = true;
-                }
-                TopAction::Continue { redraw } => {
-                    immediate_redraw |= redraw;
-                }
-            }
-        }
-        if exit_now {
-            break;
-        }
-        if immediate_redraw {
-            continue;
-        }
-
-        // Wait up to `state.refresh_ms()` while remaining responsive to keypresses.
-        host.wait_for_input_or_timeout(state.refresh_ms());
-
-        while let Some(b) = host.read_byte() {
-            match state.handle_byte(b, &domains) {
-                TopAction::Exit => {
-                    exit_now = true;
-                    break;
-                }
-                TopAction::Revoke { cap_id, alias } => {
-                    match host.revoke_cap(cap_id) {
-                        Ok(n) => {
-                            state.status_notice = Some(format!(
-                                "Revoked '{alias}' (@{}) — {n} CDT node(s) torn down",
-                                cap_id.raw()
-                            ));
-                        }
-                        Err(e) => {
-                            state.status_notice = Some(format!(
-                                "Revoke '{alias}' failed: {} ({e})",
-                                errno_name(e)
-                            ));
-                        }
-                    }
-                }
-                TopAction::Continue { .. } => {}
-            }
-        }
-        if exit_now {
-            break;
-        }
-    }
-    host.write_str("\x1b[?25h\n");
-}
-
-fn cmd_dmesg<H: ShellHost>(host: &mut H) {
-    match host.read_kmsg() {
-        Ok((entries, dropped)) => {
-            let mut out = String::new();
-            if dropped > 0 {
-                let _ = writeln!(
-                    out,
-                    "{YELLOW}[kmsg: {dropped} message(s) dropped by ring overwrite]{RESET}"
-                );
-            }
-            if entries.is_empty() && dropped == 0 {
-                let _ = writeln!(out, "{DIM_GRAY}(kernel log ring is empty){RESET}");
-            } else {
-                for entry in &entries {
-                    let tenths_ms = entry.timestamp_ns / 100_000;
-                    let ms_whole = tenths_ms / 10;
-                    let ms_frac = tenths_ms % 10;
-                    let subsys = kmsg_subsys_name(entry.subsys);
-                    let (tag_color, text_color) = match entry.level {
-                        kmsg_level::WARN => (YELLOW, YELLOW),
-                        kmsg_level::ERROR => (BOLD_RED, BOLD_RED),
-                        kmsg_level::FAULT => (BOLD_MAGENTA, BOLD_RED),
-                        _ => (BOLD_CYAN, ""),
-                    };
-                    if text_color.is_empty() {
-                        let _ = writeln!(
-                            out,
-                            "{DIM_GRAY}[{ms_whole:>4}.{ms_frac}ms]{RESET} {tag_color}[{subsys:<5}]{RESET} {}",
-                            entry.text
-                        );
-                    } else {
-                        let _ = writeln!(
-                            out,
-                            "{DIM_GRAY}[{ms_whole:>4}.{ms_frac}ms]{RESET} {tag_color}[{subsys:<5}]{RESET} {text_color}{}{RESET}",
-                            entry.text
-                        );
-                    }
-                }
-            }
-            host.write_str(&out);
-        }
-        Err(e) => {
-            host.write_str(&format!(
-                "{BOLD_RED}dmesg:{RESET} read_kmsg failed: {} ({e})\n",
-                errno_name(e)
-            ));
         }
     }
 }
@@ -1091,43 +1434,6 @@ fn cmd_tap<H: ShellHost>(host: &mut H, args: &[String]) {
             ));
         }
     }
-}
-
-fn cmd_lspci<H: ShellHost>(host: &mut H) {
-    let devs = host.pci_devices();
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "{BOLD_WHITE}{:<4} {:<8} {:<10} {:<13} {:>3} {:<18} {:<9} {:<10}{RESET}",
-        "IDX", "BDF", "VEN:DEV", "CLASS", "IRQ", "BAR0", "SIZE", "CAPS"
-    );
-    if devs.is_empty() {
-        let _ = writeln!(out, "  {DIM_GRAY}(no PCIe devices enumerated){RESET}");
-    } else {
-        for d in &devs {
-            let bdf = format!("{:02x}:{:02x}.{:x}", d.bus, d.dev, d.func);
-            let ven_dev = format!("{:04x}:{:04x}", d.vendor_id, d.device_id);
-            let cls = format!(
-                "{:02x}:{:02x} {}",
-                d.class,
-                d.subclass,
-                pci_class_short(d.class, d.subclass)
-            );
-            let bar0 = format!("{:#018x}", d.bar0);
-            let bar_size = format_human_size(d.bar0_size);
-            let badge = if d.has_virtio_caps {
-                format!("{BOLD_GREEN}[VirtIO]{RESET}")
-            } else {
-                format!("{DIM_GRAY}-{RESET}")
-            };
-            let _ = writeln!(
-                out,
-                "{:<4} {BOLD_CYAN}{:<8}{RESET} {:<10} {:<13} {:>3} {:<18} {:<9} {}",
-                d.idx, bdf, ven_dev, cls, d.irq_line, bar0, bar_size, badge
-            );
-        }
-    }
-    host.write_str(&out);
 }
 
 fn cmd_iommu<H: ShellHost>(host: &mut H) {
@@ -1913,6 +2219,7 @@ fn cmd_env<H: ShellHost>(
     state: &mut ShellState,
     args: &[String],
     inline_env: &[(String, String)],
+    stdin: Option<&str>,
 ) -> ExecOutcome {
     // 1. `env -E <cmd...>` / `env --inherit <cmd...>`: explicitly inherit session vars (+ inline overrides).
     if let Some(first) = args.first().map(String::as_str)
@@ -1930,7 +2237,7 @@ fn cmd_env<H: ShellHost>(
                 merged.push((k.clone(), v.clone()));
             }
         }
-        return exec_command_with_env(host, state, &args[1..], &merged);
+        return exec_command_with_env(host, state, &args[1..], &merged, stdin);
     }
 
     // 2. `env <@cap|alias>`: capability-gated inspection of another domain's launch env.
@@ -1979,7 +2286,7 @@ fn cmd_env<H: ShellHost>(
 
 fn cmd_set<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) {
     if args.is_empty() {
-        let _ = cmd_env(host, state, &[], &[]);
+        let _ = cmd_env(host, state, &[], &[], None);
         return;
     }
     let (key, value) = if args.len() == 1 {
@@ -2113,7 +2420,257 @@ fn cmd_initrd<H: ShellHost>(host: &mut H) {
     host.write_str(&out);
 }
 
-fn cmd_spawn<H: ShellHost>(host: &mut H, args: &[String]) {
+fn cmd_alias<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) {
+    if args.is_empty() {
+        if state.aliases.is_empty() {
+            host.write_str(&format!(
+                "{DIM_GRAY}(no aliases defined — use 'alias name=\"cmd args\"'){RESET}\n"
+            ));
+            return;
+        }
+        let mut out = String::new();
+        for (k, v) in &state.aliases {
+            let _ = writeln!(out, "{BOLD_CYAN}{k}{RESET}={BOLD_WHITE}'{v}'{RESET}");
+        }
+        host.write_str(&out);
+        return;
+    }
+    if args.len() == 1 {
+        if let Some((k, v)) = args[0].split_once('=') {
+            if k.is_empty() || v.is_empty() {
+                host.write_str("usage: alias [name=cmd | name cmd...]\n");
+                return;
+            }
+            set_alias_entry(state, k, v);
+            save_persisted_aliases(host, state);
+            host.write_str(&format!("alias {BOLD_CYAN}{k}{RESET}='{v}'\n"));
+            return;
+        }
+        if let Some((_, v)) = state.aliases.iter().find(|(k, _)| k == &args[0]) {
+            host.write_str(&format!("{BOLD_CYAN}{}{RESET}='{v}'\n", args[0]));
+        } else {
+            host.write_str(&format!("{DIM_GRAY}alias: '{}' not found{RESET}\n", args[0]));
+        }
+        return;
+    }
+    let name = &args[0];
+    let val = args[1..].join(" ");
+    set_alias_entry(state, name, &val);
+    save_persisted_aliases(host, state);
+    host.write_str(&format!("alias {BOLD_CYAN}{name}{RESET}='{val}'\n"));
+}
+
+fn cmd_unalias<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) {
+    if args.is_empty() {
+        host.write_str("usage: unalias <name>...\n");
+        return;
+    }
+    let mut changed = false;
+    for name in args {
+        let before = state.aliases.len();
+        state.aliases.retain(|(k, _)| k != name);
+        if state.aliases.len() != before {
+            changed = true;
+            host.write_str(&format!("unaliased {BOLD_CYAN}{name}{RESET}\n"));
+        } else {
+            host.write_str(&format!("{DIM_GRAY}unalias: '{name}' not found{RESET}\n"));
+        }
+    }
+    if changed {
+        save_persisted_aliases(host, state);
+    }
+}
+
+fn read_text_source<H: ShellHost>(
+    host: &mut H,
+    target: Option<&str>,
+    stdin: Option<&str>,
+) -> Result<String, String> {
+    if let Some(t) = target {
+        let bytes = if t.starts_with('/') {
+            host.fs_cat(t, MAX_CAT_BYTES)
+                .map_err(|e| format!("cannot read '{t}': {} ({e})", errno_name(e)))?
+        } else {
+            host.store_get(t)
+                .map_err(|e| format!("cannot read '{t}': {} ({e})", errno_name(e)))?
+        };
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    } else if let Some(piped) = stdin {
+        Ok(String::from(piped))
+    } else {
+        Err(String::from("missing input (pipe stdin or pass target)"))
+    }
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn cmd_grep<H: ShellHost>(host: &mut H, args: &[String], stdin: Option<&str>) {
+    let mut ignore_case = false;
+    let mut invert = false;
+    let mut line_numbers = false;
+    let mut positional: Vec<&str> = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "-i" => ignore_case = true,
+            "-v" => invert = true,
+            "-n" => line_numbers = true,
+            _ => positional.push(a.as_str()),
+        }
+    }
+    let Some(&pattern) = positional.first() else {
+        host.write_str("usage: grep [-i] [-v] [-n] <pattern> [target]\n");
+        return;
+    };
+    let text = match read_text_source(host, positional.get(1).copied(), stdin) {
+        Ok(t) => t,
+        Err(msg) => {
+            host.write_str(&format!("{BOLD_RED}grep:{RESET} {msg}\n"));
+            return;
+        }
+    };
+    let pat_cmp = if ignore_case {
+        pattern.to_ascii_lowercase()
+    } else {
+        String::from(pattern)
+    };
+    let mut out = String::new();
+    for (idx, line) in text.lines().enumerate() {
+        let plain = strip_ansi(line);
+        let matched = if ignore_case {
+            plain.to_ascii_lowercase().contains(&pat_cmp)
+        } else {
+            plain.contains(&pat_cmp)
+        };
+        if matched ^ invert {
+            if line_numbers {
+                let _ = writeln!(out, "{DIM_GRAY}{}:{RESET}{line}", idx + 1);
+            } else {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+    }
+    host.write_str(&out);
+}
+
+fn parse_n_flag_and_target<'a>(args: &'a [String], default_n: usize) -> Result<(usize, Option<&'a str>), &'static str> {
+    let mut n = default_n;
+    let mut target = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "-n" {
+            let Some(val) = args.get(i + 1) else {
+                return Err("-n requires a count");
+            };
+            n = val.parse::<usize>().map_err(|_| "invalid line count")?;
+            i += 2;
+        } else if let Some(rest) = args[i].strip_prefix("-n") {
+            n = rest.parse::<usize>().map_err(|_| "invalid line count")?;
+            i += 1;
+        } else {
+            target = Some(args[i].as_str());
+            i += 1;
+        }
+    }
+    Ok((n, target))
+}
+
+fn cmd_head<H: ShellHost>(host: &mut H, args: &[String], stdin: Option<&str>) {
+    let (n, target) = match parse_n_flag_and_target(args, 10) {
+        Ok(v) => v,
+        Err(msg) => {
+            host.write_str(&format!("{BOLD_RED}head:{RESET} {msg}\n"));
+            return;
+        }
+    };
+    let text = match read_text_source(host, target, stdin) {
+        Ok(t) => t,
+        Err(msg) => {
+            host.write_str(&format!("{BOLD_RED}head:{RESET} {msg}\n"));
+            return;
+        }
+    };
+    let mut out = String::new();
+    for line in text.lines().take(n) {
+        let _ = writeln!(out, "{line}");
+    }
+    host.write_str(&out);
+}
+
+fn cmd_tail<H: ShellHost>(host: &mut H, args: &[String], stdin: Option<&str>) {
+    let (n, target) = match parse_n_flag_and_target(args, 10) {
+        Ok(v) => v,
+        Err(msg) => {
+            host.write_str(&format!("{BOLD_RED}tail:{RESET} {msg}\n"));
+            return;
+        }
+    };
+    let text = match read_text_source(host, target, stdin) {
+        Ok(t) => t,
+        Err(msg) => {
+            host.write_str(&format!("{BOLD_RED}tail:{RESET} {msg}\n"));
+            return;
+        }
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(n);
+    let mut out = String::new();
+    for line in &lines[start..] {
+        let _ = writeln!(out, "{line}");
+    }
+    host.write_str(&out);
+}
+
+fn cmd_wc<H: ShellHost>(host: &mut H, args: &[String], stdin: Option<&str>) {
+    let mut lines_only = false;
+    let mut words_only = false;
+    let mut bytes_only = false;
+    let mut target = None;
+    for a in args {
+        match a.as_str() {
+            "-l" => lines_only = true,
+            "-w" => words_only = true,
+            "-c" => bytes_only = true,
+            _ => target = Some(a.as_str()),
+        }
+    }
+    let text = match read_text_source(host, target, stdin) {
+        Ok(t) => t,
+        Err(msg) => {
+            host.write_str(&format!("{BOLD_RED}wc:{RESET} {msg}\n"));
+            return;
+        }
+    };
+    let lc = text.lines().count();
+    let wc = text.split_whitespace().count();
+    let bc = text.len();
+    if lines_only {
+        host.write_str(&format!("{lc}\n"));
+    } else if words_only {
+        host.write_str(&format!("{wc}\n"));
+    } else if bytes_only {
+        host.write_str(&format!("{bc}\n"));
+    } else {
+        host.write_str(&format!("{lc:>7} {wc:>7} {bc:>7}\n"));
+    }
+}
+
+fn cmd_spawn<H: ShellHost>(host: &mut H, args: &[String], launch_env: &[(&str, &str)]) {
     if args.is_empty() {
         host.write_str(
             "usage: spawn <elf> [--tier system|user|untrusted] [--quota 4M] [--as <alias>]\n",
@@ -2193,7 +2750,7 @@ fn cmd_spawn<H: ShellHost>(host: &mut H, args: &[String]) {
         return;
     };
 
-    match host.spawn_from_initrd(elf, alias, tier, quota_bytes) {
+    match host.spawn_from_initrd_with_env(elf, alias, tier, quota_bytes, launch_env) {
         Ok((assigned_alias, cap_id, domain_id)) => {
             let msg = format!(
                 "{BOLD_GREEN}spawned{RESET} {BOLD_CYAN}{assigned_alias}{RESET} (@{}, dom={domain_id}) from '{elf}' [tier={}, quota={}]\n",
@@ -2285,6 +2842,35 @@ fn cmd_net<H: ShellHost>(host: &mut H) {
     }
 }
 
+fn resolve_host_or_ipv4<H: ShellHost>(host: &mut H, s: &str) -> Result<[u8; 4], String> {
+    if let Ok(ip) = parse_ipv4(s) {
+        return Ok(ip);
+    }
+    host.net_dns_resolve(s)
+        .map_err(|e| format!("DNS lookup failed for '{s}': {} ({e})", errno_name(e)))
+}
+
+fn cmd_dns<H: ShellHost>(host: &mut H, args: &[String]) {
+    let Some(name) = args.first().map(String::as_str) else {
+        host.write_str("usage: dns <hostname>\n");
+        return;
+    };
+    match host.net_dns_resolve(name) {
+        Ok(ip) => {
+            host.write_str(&format!(
+                "{BOLD_CYAN}{name}{RESET} -> {BOLD_GREEN}{}{RESET}\n",
+                format_ipv4(ip)
+            ));
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}dns:{RESET} lookup '{name}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
+}
+
 fn cmd_ping<H: ShellHost>(host: &mut H, args: &[String]) {
     const DEFAULT_PING_IP: [u8; 4] = [10, 0, 2, 2];
     const DEFAULT_PING_COUNT: u16 = 3;
@@ -2292,12 +2878,10 @@ fn cmd_ping<H: ShellHost>(host: &mut H, args: &[String]) {
 
     let ip = match args.first() {
         None => DEFAULT_PING_IP,
-        Some(s) => match parse_ipv4(s) {
+        Some(s) => match resolve_host_or_ipv4(host, s) {
             Ok(addr) => addr,
-            Err(_) => {
-                host.write_str(&format!(
-                    "{BOLD_RED}ping:{RESET} invalid IPv4 address '{s}' (usage: ping [ip] [count])\n"
-                ));
+            Err(msg) => {
+                host.write_str(&format!("{BOLD_RED}ping:{RESET} {msg}\n"));
                 return;
             }
         },
@@ -2340,25 +2924,58 @@ fn cmd_ping<H: ShellHost>(host: &mut H, args: &[String]) {
 }
 
 fn cmd_http<H: ShellHost>(host: &mut H, args: &[String]) {
-    let Some(target) = args.first().map(String::as_str) else {
-        host.write_str("usage: http <ip[:port]> [path]\n");
+    let Some(raw_target) = args.first().map(String::as_str) else {
+        host.write_str("usage: http <http[s]://host[:port][/path] | host[:port] [path]>\n");
         return;
     };
-    let (ip, port) = match parse_ipv4_port(target) {
-        Ok(v) => v,
+
+    let (is_https, rest) = if let Some(r) = raw_target.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = raw_target.strip_prefix("http://") {
+        (false, r)
+    } else {
+        (false, raw_target)
+    };
+
+    let (host_port, url_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], Some(&rest[idx..])),
+        None => (rest, None),
+    };
+
+    let default_port = if is_https { 443u16 } else { 80u16 };
+    let (host_only, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => match p.parse::<u16>() {
+            Ok(port) if port > 0 => (h, port),
+            _ => {
+                host.write_str(&format!("{BOLD_RED}http:{RESET} invalid port '{p}'\n"));
+                return;
+            }
+        },
+        None => (host_port, default_port),
+    };
+
+    let ip = match resolve_host_or_ipv4(host, host_only) {
+        Ok(ip) => ip,
         Err(msg) => {
-            host.write_str(&format!(
-                "{BOLD_RED}http:{RESET} {msg} '{target}' (usage: http <ip[:port]> [path])\n"
-            ));
+            host.write_str(&format!("{BOLD_RED}http:{RESET} {msg}\n"));
             return;
         }
     };
-    let path = match args.get(1).map(String::as_str) {
-        Some(p) if !p.is_empty() => p,
+
+    let path = match (url_path, args.get(1).map(String::as_str)) {
+        (Some(p), _) if !p.is_empty() => p,
+        (_, Some(p)) if !p.is_empty() => p,
         _ => "/",
     };
 
-    match host.net_http_get(ip, port, target, path) {
+    let scheme = if is_https { "https" } else { "http" };
+    let resp = if is_https {
+        host.net_https_get(ip, port, host_only, path)
+    } else {
+        host.net_http_get(ip, port, host_port, path)
+    };
+
+    match resp {
         Ok(bytes) => {
             if let Some(text) = as_printable_utf8(&bytes) {
                 let mut out = String::with_capacity(text.len() + 1);
@@ -2371,7 +2988,7 @@ fn cmd_http<H: ShellHost>(host: &mut H, args: &[String]) {
                 let mut out = String::new();
                 let _ = writeln!(
                     out,
-                    "{DIM_GRAY}http://{target}{path} ({} binary bytes):{RESET}",
+                    "{DIM_GRAY}{scheme}://{host_port}{path} ({} binary bytes):{RESET}",
                     bytes.len()
                 );
                 format_hex_dump(&bytes, 0, &mut out);
@@ -2380,7 +2997,7 @@ fn cmd_http<H: ShellHost>(host: &mut H, args: &[String]) {
         }
         Err(e) => {
             host.write_str(&format!(
-                "{BOLD_RED}http:{RESET} GET http://{target}{path} failed: {} ({e})\n",
+                "{BOLD_RED}http:{RESET} GET {scheme}://{host_port}{path} failed: {} ({e})\n",
                 errno_name(e)
             ));
         }
@@ -2661,23 +3278,6 @@ fn parse_ipv4(s: &str) -> Result<[u8; 4], &'static str> {
     Ok(octets)
 }
 
-/// Parse an IPv4 address with an optional `:port` suffix (defaulting to port 80).
-fn parse_ipv4_port(s: &str) -> Result<([u8; 4], u16), &'static str> {
-    if let Some((ip_str, port_str)) = s.split_once(':') {
-        let ip = parse_ipv4(ip_str)?;
-        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("invalid port");
-        }
-        let port = port_str.parse::<u16>().map_err(|_| "invalid port")?;
-        if port == 0 {
-            return Err("port must be non-zero");
-        }
-        Ok((ip, port))
-    } else {
-        Ok((parse_ipv4(s)?, 80))
-    }
-}
-
 /// Parse decimal or `0x`-prefixed hexadecimal unsigned 64-bit integer.
 fn parse_u64_auto(s: &str) -> Result<u64, &'static str> {
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -2795,33 +3395,15 @@ pub fn format_hex_dump(data: &[u8], base_offset: u64, out: &mut String) {
     }
 }
 
-fn pci_class_short(class: u8, subclass: u8) -> &'static str {
-    match (class, subclass) {
-        (0x01, 0x00) => "SCSI",
-        (0x01, 0x01) => "IDE",
-        (0x01, 0x06) => "SATA",
-        (0x01, 0x08) => "NVMe",
-        (0x01, _) => "Stor",
-        (0x02, 0x00) => "Eth",
-        (0x02, _) => "Net",
-        (0x03, _) => "Disp",
-        (0x06, 0x00) => "Host",
-        (0x06, 0x04) => "Brdg",
-        (0x06, _) => "Brdg",
-        (0x0c, 0x03) => "USB",
-        _ => "Dev",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::collections::VecDeque;
     use alloc::vec;
-    use cairn_abi::{FlightRecord, cap_rights, cpu_role, errno, flight_event, iommu_kind, kmsg_level, kmsg_subsys};
+    use cairn_abi::{FlightRecord, cap_rights, errno, flight_event, iommu_kind};
 
     use crate::{
-        ShellCapEntry, ShellCpuStat, ShellFsEntry, ShellKmsgEntry, ShellNetInfo, ShellPciDev,
+        ShellCapEntry, ShellFsEntry, ShellKmsgEntry, ShellNetInfo, ShellPciDev,
         ShellStoreObj, ShellStoreSnap, ShellSysInfo, ShellSystemTelemetry, ShellTapSnapshot,
     };
 
@@ -2850,6 +3432,7 @@ mod tests {
         caps: Vec<ShellCapEntry>,
         records: Vec<FlightRecord>,
         spawned: Vec<(String, Option<String>, TrustTier, u64)>,
+        spawned_env: Vec<Vec<(String, String)>>,
         revoked: Vec<CapId>,
         deny_revoke: bool,
         boot_tree: Option<String>,
@@ -2946,6 +3529,7 @@ mod tests {
                     },
                 ],
                 spawned: Vec::new(),
+                spawned_env: Vec::new(),
                 revoked: Vec::new(),
                 deny_revoke: false,
                 boot_tree: None,
@@ -3082,6 +3666,17 @@ mod tests {
             tier: TrustTier,
             quota_bytes: u64,
         ) -> Result<(String, CapId, u32), i64> {
+            self.spawn_from_initrd_with_env(elf_name, alias, tier, quota_bytes, &[])
+        }
+
+        fn spawn_from_initrd_with_env(
+            &mut self,
+            elf_name: &str,
+            alias: Option<&str>,
+            tier: TrustTier,
+            quota_bytes: u64,
+            launch_env: &[(&str, &str)],
+        ) -> Result<(String, CapId, u32), i64> {
             let assigned = alias.unwrap_or("ping0").to_string();
             self.spawned.push((
                 elf_name.to_string(),
@@ -3089,6 +3684,12 @@ mod tests {
                 tier,
                 quota_bytes,
             ));
+            self.spawned_env.push(
+                launch_env
+                    .iter()
+                    .map(|&(k, v)| (String::from(k), String::from(v)))
+                    .collect(),
+            );
             Ok((assigned, CapId(12), 5))
         }
 
@@ -3408,6 +4009,26 @@ mod tests {
             Ok(format!("HTTP/1.0 200 OK\r\n\r\nHello from {host_hdr}{path}").into_bytes())
         }
 
+        fn net_dns_resolve(&mut self, hostname: &str) -> Result<[u8; 4], i64> {
+            match hostname {
+                "example.com" => Ok([93, 184, 216, 34]),
+                "cairn.local" => Ok([10, 0, 2, 2]),
+                _ => Err(errno::ERR_INVAL),
+            }
+        }
+
+        fn net_https_get(
+            &mut self,
+            dst_ip: [u8; 4],
+            port: u16,
+            host_hdr: &str,
+            path: &str,
+        ) -> Result<Vec<u8>, i64> {
+            self.http_calls
+                .push((dst_ip, port, host_hdr.into(), path.into()));
+            Ok(format!("HTTP/1.1 200 OK\r\n\r\nTLS13 from {host_hdr}{path}").into_bytes())
+        }
+
         fn describe_service(&mut self, target: &str) -> Result<String, i64> {
             match target {
                 "blk0" | "@7" => Ok(
@@ -3446,6 +4067,21 @@ mod tests {
             args: &[&str],
             props: &[(&str, &str)],
         ) -> Result<Option<i64>, i64> {
+            let mut buf = String::new();
+            let res = self.exec_program_capture(name, args, props, &mut buf);
+            if !buf.is_empty() {
+                self.write_str(&buf);
+            }
+            res
+        }
+
+        fn exec_program_capture(
+            &mut self,
+            name: &str,
+            args: &[&str],
+            props: &[(&str, &str)],
+            captured_out: &mut String,
+        ) -> Result<Option<i64>, i64> {
             self.exec_calls.push((
                 name.into(),
                 args.iter().map(|s| (*s).into()).collect(),
@@ -3458,7 +4094,19 @@ mod tests {
             );
             match name {
                 "smp-probe" | "smp-probe.elf" => {
-                    self.write_str("smp-probe: 4 CPUs online OK\n");
+                    captured_out.push_str("smp-probe: 4 CPUs online OK\n");
+                    Ok(Some(0))
+                }
+                "dmesg" | "dmesg.elf" => {
+                    captured_out.push_str("[  12.4ms] [HW   ] ecam=0x4010000000\n[  25.0ms] [IOMMU] smmuv3 active\n");
+                    Ok(Some(0))
+                }
+                "lspci" | "lspci.elf" => {
+                    captured_out.push_str("00:02.0 1af4:1042 [VirtIO]\n");
+                    Ok(Some(0))
+                }
+                "top" | "top.elf" => {
+                    captured_out.push_str("cairn top: blk0 init\n");
                     Ok(Some(0))
                 }
                 "fault-probe" => Ok(Some(139)),
@@ -3992,9 +4640,9 @@ mod tests {
         assert!(out.contains("ERR_TIMEOUT"));
         assert!(out.contains("64 bytes from 192.168.1.1: icmp_seq=10 time=350 us"));
 
-        // Invalid ping arguments are rejected cleanly.
+        // Unresolvable host / invalid ping count are rejected cleanly.
         exec_command(&mut host, "ping not-an-ip");
-        assert!(host.take_out().contains("invalid IPv4 address"));
+        assert!(host.take_out().contains("DNS lookup failed"));
         exec_command(&mut host, "ping 10.0.2.2 0");
         assert!(host.take_out().contains("invalid count"));
 
@@ -4023,7 +4671,7 @@ mod tests {
         exec_command(&mut host, "http");
         assert!(host.take_out().contains("usage: http"));
         exec_command(&mut host, "http 10.0.2.2:0 /");
-        assert!(host.take_out().contains("port must be non-zero"));
+        assert!(host.take_out().contains("invalid port"));
 
         // `describe` prints SVC_OP_DESCRIBE payload and handles errors cleanly.
         exec_command(&mut host, "describe blk0");
@@ -4053,42 +4701,13 @@ mod tests {
     fn commands_dmesg_logs_top_htop_and_standalone_elf_exec() {
         let mut host = MockHost::new();
 
-        // `dmesg` prints color-coded kmsg entries and dropped-message hint.
-        host.kmsg_entries = vec![
-            ShellKmsgEntry {
-                timestamp_ns: 12_400_000,
-                cpu_id: 0,
-                level: kmsg_level::INFO,
-                subsys: kmsg_subsys::HW,
-                text: "ecam=0x4010000000 bus=0..255".into(),
-            },
-            ShellKmsgEntry {
-                timestamp_ns: 25_000_000,
-                cpu_id: 1,
-                level: kmsg_level::WARN,
-                subsys: kmsg_subsys::IOMMU,
-                text: "smmuv3 cmdq slow drain".into(),
-            },
-            ShellKmsgEntry {
-                timestamp_ns: 40_100_000,
-                cpu_id: 2,
-                level: kmsg_level::FAULT,
-                subsys: kmsg_subsys::FAULT,
-                text: "dom=3 page fault @0xdead0000".into(),
-            },
-        ];
-        host.kmsg_dropped = 5;
-
+        // `dmesg`, `lspci`, and `top` all dispatch directly to standalone ELFs (zero built-in duplication).
         exec_command(&mut host, "dmesg");
         let out = host.take_out();
-        assert!(out.contains("5 message(s) dropped"));
-        assert!(out.contains("[  12.4ms]"));
         assert!(out.contains("[HW   ]"));
         assert!(out.contains("ecam=0x4010000000"));
         assert!(out.contains("[IOMMU]"));
-        assert!(out.contains("\x1b[33m")); // WARN yellow
-        assert!(out.contains("[FAULT]"));
-        assert!(out.contains("\x1b[1;31m")); // FAULT red text
+        assert_eq!(host.exec_calls.last().unwrap().0, "dmesg");
 
         // `logs` defaults to service="kmsg", max_lines=20, and supports custom service + lines.
         host.service_logs = vec![
@@ -4118,68 +4737,18 @@ mod tests {
         exec_command(&mut host, "logs kmsg 0");
         assert!(host.take_out().contains("invalid line count"));
 
-        // `top` renders the htop-style header when system_telemetry() returns Some(...).
-        let frame1 = ShellSystemTelemetry {
-            online_cpus: 2,
-            iommu_kind: iommu_kind::ARM_SMMUV3,
-            iommu_domains: 1,
-            active_rings: 4,
-            active_domains: 2,
-            active_vcores: 3,
-            running_vcores: 2,
-            total_frames: 65_536,
-            free_frames: 57_344,
-            slab_frames: 2_048,
-            qsbr_epoch: 7,
-            qsbr_quarantined: 16,
-            sqpoll_total_ops: 1_000,
-            trap_total_count: 50,
-            uptime_ns: 10_000_000_000,
-            cpus: vec![
-                ShellCpuStat {
-                    cpu_id: 0,
-                    online: true,
-                    role: cpu_role::SYSTEM,
-                    current_domain_id: 1,
-                    user_ticks: 100,
-                    kernel_ticks: 50,
-                    sqpoll_ticks: 50,
-                    idle_ticks: 800,
-                },
-                ShellCpuStat {
-                    cpu_id: 1,
-                    online: true,
-                    role: cpu_role::SQPOLL,
-                    current_domain_id: 0,
-                    user_ticks: 0,
-                    kernel_ticks: 10,
-                    sqpoll_ticks: 290,
-                    idle_ticks: 700,
-                },
-            ],
-        };
-        let mut frame2 = frame1.clone();
-        frame2.uptime_ns += 500_000_000;
-        frame2.sqpoll_total_ops += 2_000; // 4000/s delta
-        frame2.cpus[0].user_ticks += 400;
-        frame2.cpus[0].idle_ticks += 100; // 80.0% delta on frame 2
-        frame2.cpus[1].sqpoll_ticks += 500; // 100.0% delta on frame 2
-        host.telemetry_frames.push_back(frame1);
-        host.telemetry_frames.push_back(frame2);
-        host.auto_quit_top_after_waits = 2;
-        exec_command(&mut host, "top");
+        // `top` dispatches directly to standalone `top.elf` with optional inline env (`REFRESH_MS=250 top`).
+        exec_command(&mut host, "REFRESH_MS=250 top");
         let out = host.take_out();
-        assert!(out.contains("Mem"));
-        assert!(out.contains("Slb"));
-        assert!(out.contains("Qsb"));
-        assert!(out.contains("ep=7"));
-        assert!(out.contains("20.0%"));
-        assert!(out.contains("30.0%"));
-        assert!(out.contains("80.0%"));
-        assert!(out.contains("100.0%"));
-        assert!(out.contains("4000/s"));
-        assert!(out.contains("00:00:10"));
-        assert!(out.contains("blk0"));
+        assert!(out.contains("cairn top"));
+        assert_eq!(host.exec_calls.last().unwrap().0, "top");
+        assert!(
+            host.exec_props
+                .last()
+                .unwrap()
+                .iter()
+                .any(|(k, v)| k == "REFRESH_MS" && v == "250")
+        );
 
         // Standalone `.elf` auto-execution fallback:
         // 1. Exit code 0 -> prints program output only (no extra exit banner).
@@ -4264,5 +4833,65 @@ mod tests {
         assert!(host.take_out().contains("2026-12-26 07:26:40 UTC"));
         exec_command(&mut host, "rand 4");
         assert!(host.take_out().contains("a0a1a2a3"));
+
+        // Pipes, filters (`grep`, `head`, `tail`, `wc`), and redirection (`>`, `>>`)!
+        exec_command(&mut host, "dmesg | grep IOMMU");
+        let piped = host.take_out();
+        assert!(piped.contains("smmuv3 active"));
+        assert!(!piped.contains("ecam="));
+
+        exec_command(&mut host, "dmesg | grep -i -n iommu | wc -l");
+        assert_eq!(host.take_out().trim(), "1");
+
+        exec_command(&mut host, "dmesg | head -n 1 > iommu.log");
+        assert_eq!(host.take_out(), "");
+        let stored = String::from_utf8(host.store_get("iommu.log").unwrap()).unwrap();
+        assert!(stored.contains("ecam="));
+        assert!(!stored.contains("smmuv3"));
+
+        exec_command(&mut host, "echo second >> iommu.log");
+        let appended = String::from_utf8(host.store_get("iommu.log").unwrap()).unwrap();
+        assert!(appended.contains("ecam="));
+        assert!(appended.contains("second"));
+
+        exec_command(&mut host, "dmesg | tail -n 1 > /ext4/tail.txt");
+        let ext4_tail = String::from_utf8(host.fs_cat("/ext4/tail.txt", 1024).unwrap()).unwrap();
+        assert!(ext4_tail.contains("smmuv3 active"));
+
+        // Persistent `alias` / `unalias` + expansion + inline `K=V` passed into `spawn`.
+        let mut st2 = ShellState::default();
+        exec_command_with_state(&mut host, &mut st2, "alias fasttop=\"REFRESH_MS=100 top\"");
+        let _ = host.take_out();
+        exec_command_with_state(&mut host, &mut st2, "fasttop");
+        assert_eq!(host.exec_calls.last().unwrap().0, "top");
+        assert!(
+            host.exec_props
+                .last()
+                .unwrap()
+                .iter()
+                .any(|(k, v)| k == "REFRESH_MS" && v == "100")
+        );
+
+        // Reload persisted aliases from `cairn-store` into a fresh ShellState.
+        let mut st_reloaded = ShellState::default();
+        load_persisted_aliases(&mut host, &mut st_reloaded);
+        assert_eq!(st_reloaded.aliases, st2.aliases);
+
+        exec_command_with_state(&mut host, &mut st2, "unalias fasttop");
+        assert!(st2.aliases.is_empty());
+
+        exec_command_with_state(&mut host, &mut st2, "LOG=debug spawn ping.elf --as dbgping");
+        assert_eq!(
+            host.spawned_env.last().unwrap(),
+            &vec![("LOG".into(), "debug".into())]
+        );
+
+        // DNS + hostname `ping` + `https://` GET.
+        exec_command(&mut host, "dns example.com");
+        assert!(host.take_out().contains("93.184.216.34"));
+        exec_command(&mut host, "ping cairn.local 1");
+        assert!(host.take_out().contains("10.0.2.2"));
+        exec_command(&mut host, "http https://example.com/status");
+        assert!(host.take_out().contains("TLS13 from example.com/status"));
     }
 }
