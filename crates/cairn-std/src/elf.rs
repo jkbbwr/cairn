@@ -1,27 +1,96 @@
-//! Pure userspace ELF64 `PT_LOAD` parser and strict-W^X domain spawner.
+//! Pure userspace ELF64 `PT_LOAD` / `PT_DYNAMIC` PIE parser and strict-W^X domain spawner.
 //!
 //! Mirrors the microkernel's ELF64 validation and W^X policy (`kernel/src/elf.rs`)
 //! completely in userspace so a root supervisor (`init`) or shell (`cairn-sh`) can
-//! parse ELF64 binaries from a tar `initrd` and spawn isolated child domains using
-//! only explicit capability syscalls (`OP_DOMAIN_CREATE`, `OP_MEM_ALLOC`, `OP_MEM_MAP`,
-//! `OP_MEM_UNMAP`, `OP_CAP_CLOSE`, `OP_VCORE_START`, and `OP_CAP_REVOKE` on rollback).
+//! parse `ET_EXEC` and position-independent `ET_DYN` ELF64 binaries from a tar `initrd`,
+//! apply `R_*_RELATIVE` relocations inside a temporary RW scratch window with per-domain
+//! load-base ASLR, and spawn isolated child domains using only explicit capability
+//! syscalls (`OP_DOMAIN_CREATE`, `OP_MEM_ALLOC`, `OP_MEM_MAP`, `OP_MEM_UNMAP`,
+//! `OP_CAP_CLOSE`, `OP_VCORE_START`, and `OP_CAP_REVOKE` on rollback).
+
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use cairn_abi::{CapId, PAGE_SIZE, Sqe, TrustTier, cap_rights, errno, opcode, sqe_flags};
 use cairn_rt::SystemRing;
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
+
+/// Static non-relocatable ELF64 executable (`e_type`).
+pub const ET_EXEC: u16 = 2;
+/// Position-independent ELF64 executable / shared object (`e_type`).
+pub const ET_DYN: u16 = 3;
+
 const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
 const PF_X: u32 = 1 << 0;
 const PF_W: u32 = 1 << 1;
 const PF_R: u32 = 1 << 2;
+
+const DT_NULL: u64 = 0;
+const DT_RELA: u64 = 7;
+const DT_RELASZ: u64 = 8;
+const DT_RELAENT: u64 = 9;
+const DT_RELSZ: u64 = 18;
+
+/// No-op ELF64 relocation (`R_NONE`).
+pub const R_NONE: u32 = 0;
+/// RISC-V 64-bit base-relative relocation (`R_RISCV_RELATIVE`).
+pub const R_RISCV_RELATIVE: u32 = 3;
+/// x86_64 64-bit base-relative relocation (`R_X86_64_RELATIVE`).
+pub const R_X86_64_RELATIVE: u32 = 8;
+/// AArch64 64-bit base-relative relocation (`R_AARCH64_RELATIVE`).
+pub const R_AARCH64_RELATIVE: u32 = 1027;
 
 const ELF64_EHDR_SIZE: usize = 64;
 const ELF64_PHDR_SIZE: usize = 56;
 const ELF64_SHDR_SIZE: usize = 64;
 const ELF64_SYM_SIZE: usize = 24;
+const ELF64_DYN_SIZE: usize = 16;
+const ELF64_RELA_SIZE: usize = 24;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
+
+/// Lower bound of the randomized per-domain PIE load-base ASLR window (inclusive).
+/// Placed well above bootstrap rings (`0x0100_0000..0x0300_0000`), heaps (`0x1000_0000`),
+/// and `INITRD_VA` (`0x4000_0000`) to prevent any overlap.
+pub const PIE_LOAD_BASE_MIN: u64 = 0x0000_0000_5000_0000;
+/// Number of 4 KiB ASLR slots (`65536 = 2^16`, 16 bits of code/data ASLR = 256 MiB window).
+pub const PIE_LOAD_BASE_SLOTS: u64 = 65_536;
+/// Upper bound of the randomized per-domain PIE load-base ASLR window (exclusive).
+pub const PIE_LOAD_BASE_MAX: u64 = PIE_LOAD_BASE_MIN + PIE_LOAD_BASE_SLOTS * (PAGE_SIZE as u64);
+
+static PIE_ASLR_COUNTER: AtomicU64 = AtomicU64::new(1);
+static LAST_PIE_ASLR_SLOT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[inline]
+const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Computes a page-aligned randomized PIE load bias in `[0x5000_0000 .. 0x6000_0000)`
+/// (65,536 4 KiB slots = 16 bits of code/data ASLR), mixing an atomic spawn counter
+/// and caller-provided entropy (such as `OP_SYS_INFO`'s monotonic clock) through
+/// SplitMix64.
+///
+/// Consecutive invocations are guaranteed to yield distinct load biases even when
+/// `entropy_seed` is identical across calls.
+pub fn choose_pie_load_bias(entropy_seed: u64) -> u64 {
+    let seq = PIE_ASLR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mixed = splitmix64(entropy_seed ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut slot = mixed & (PIE_LOAD_BASE_SLOTS - 1);
+    let prev = LAST_PIE_ASLR_SLOT.swap(slot, Ordering::Relaxed);
+    if slot == prev {
+        let step = 1 + ((mixed >> 16) % (PIE_LOAD_BASE_SLOTS - 1));
+        slot = (slot + step) & (PIE_LOAD_BASE_SLOTS - 1);
+        LAST_PIE_ASLR_SLOT.store(slot, Ordering::Relaxed);
+    }
+    PIE_LOAD_BASE_MIN + slot * (PAGE_SIZE as u64)
+}
 
 /// Self-describing Cairn ABI compatibility layer embedded in `.rodata.cairn.abi`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,8 +149,22 @@ pub fn cairn_abi_layer(elf_bytes: &[u8]) -> CairnAbiLayer {
 /// Resolve a virtual instruction pointer `pc` against an ELF64 image's `.symtab`/`.strtab`
 /// sections, returning `(symbol_name, offset_within_symbol)` for crash diagnostics.
 ///
-/// Pure safe bounds-checked parsing — returns `None` cleanly for stripped or invalid images.
+/// Equivalent to [`resolve_elf_symbol_with_bias`] with `load_bias = 0`.
 pub fn resolve_elf_symbol<'a>(elf_bytes: &'a [u8], pc: u64) -> Option<(&'a str, u64)> {
+    resolve_elf_symbol_with_bias(elf_bytes, pc, 0)
+}
+
+/// Resolve a runtime virtual instruction pointer `pc` in a relocated PIE (or static)
+/// ELF64 image by subtracting `load_bias` before searching `.symtab`/`.strtab`.
+///
+/// Pure safe bounds-checked parsing — returns `None` cleanly for stripped, out-of-range,
+/// or invalid images.
+pub fn resolve_elf_symbol_with_bias<'a>(
+    elf_bytes: &'a [u8],
+    pc: u64,
+    load_bias: u64,
+) -> Option<(&'a str, u64)> {
+    let link_pc = pc.checked_sub(load_bias)?;
     if elf_bytes.len() < ELF64_EHDR_SIZE
         || elf_bytes[0..4] != ELF_MAGIC
         || elf_bytes[4] != ELFCLASS64
@@ -137,10 +220,11 @@ pub fn resolve_elf_symbol<'a>(elf_bytes: &'a [u8], pc: u64) -> Option<(&'a str, 
 
             let sym_type = st_info & 0x0F;
             // Match FUNC (2) or NOTYPE (0) code labels with non-zero address.
-            if st_name == 0 || st_value == 0 || pc < st_value || (sym_type != 2 && sym_type != 0) {
+            if st_name == 0 || st_value == 0 || link_pc < st_value || (sym_type != 2 && sym_type != 0)
+            {
                 continue;
             }
-            let delta = pc - st_value;
+            let delta = link_pc - st_value;
             if st_size > 0 && delta >= st_size {
                 continue;
             }
@@ -177,15 +261,31 @@ pub struct ElfSegment<'a> {
     pub rights: u32,
 }
 
+/// Decoded ELF64 `Elf64_Rela` entry from `PT_DYNAMIC`'s `DT_RELA` table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Elf64Rela {
+    /// Link-time virtual offset within the image to patch (8-byte word).
+    pub r_offset: u64,
+    /// Architecture-specific relocation type (`ELF64_R_TYPE(r_info)`).
+    pub r_type: u32,
+    /// Signed addend (`r_addend`).
+    pub r_addend: i64,
+}
+
 /// Validated ELF64 image header ready for segment iteration or userspace loading.
 #[derive(Clone, Copy, Debug)]
 pub struct ParsedElf<'a> {
-    /// User entry point virtual address (`e_entry`).
+    /// ELF object file type (`ET_EXEC = 2` or `ET_DYN = 3`).
+    pub e_type: u16,
+    /// User entry point virtual address (`e_entry`; link-time offset for `ET_DYN`).
     pub entry: u64,
     bytes: &'a [u8],
     phoff: usize,
     phentsize: usize,
     phnum: usize,
+    rela_file_off: usize,
+    rela_count: usize,
+    rela_entsize: usize,
 }
 
 /// Configuration for spawning a child domain via [`spawn_elf_from_bytes`].
@@ -293,18 +393,188 @@ fn decode_phdr<'a>(bytes: &'a [u8], off: usize) -> Result<Option<ElfSegment<'a>>
     }))
 }
 
-/// Parses and pre-validates an ELF64 image and all of its `PT_LOAD` program headers.
+fn vaddr_range_to_file_offset(
+    bytes: &[u8],
+    phoff: usize,
+    phentsize: usize,
+    phnum: usize,
+    vaddr: u64,
+    size: u64,
+) -> Result<usize, i64> {
+    let range_end = vaddr.checked_add(size).ok_or(errno::ERR_INVAL)?;
+    for i in 0..phnum {
+        let off = phoff + i * phentsize;
+        let p_type = read_u32_le(bytes, off)?;
+        if p_type != PT_LOAD {
+            continue;
+        }
+        let p_offset = read_u64_le(bytes, off + 8)?;
+        let p_vaddr = read_u64_le(bytes, off + 16)?;
+        let p_filesz = read_u64_le(bytes, off + 32)?;
+        if p_filesz == 0 {
+            continue;
+        }
+        let seg_file_va_end = p_vaddr.checked_add(p_filesz).ok_or(errno::ERR_INVAL)?;
+        if vaddr >= p_vaddr && range_end <= seg_file_va_end {
+            let file_off_u64 = p_offset
+                .checked_add(vaddr - p_vaddr)
+                .ok_or(errno::ERR_INVAL)?;
+            let file_off = usize::try_from(file_off_u64).map_err(|_| errno::ERR_INVAL)?;
+            let size_usize = usize::try_from(size).map_err(|_| errno::ERR_INVAL)?;
+            let file_end = file_off.checked_add(size_usize).ok_or(errno::ERR_INVAL)?;
+            if file_end > bytes.len() {
+                return Err(errno::ERR_INVAL);
+            }
+            return Ok(file_off);
+        }
+    }
+    Err(errno::ERR_INVAL)
+}
+
+fn validate_rela_target(
+    bytes: &[u8],
+    phoff: usize,
+    phentsize: usize,
+    phnum: usize,
+    r_offset: u64,
+) -> Result<(), i64> {
+    let r_end = r_offset.checked_add(8).ok_or(errno::ERR_INVAL)?;
+    for i in 0..phnum {
+        let off = phoff + i * phentsize;
+        let p_type = read_u32_le(bytes, off)?;
+        if p_type != PT_LOAD {
+            continue;
+        }
+        let p_flags = read_u32_le(bytes, off + 4)?;
+        let p_vaddr = read_u64_le(bytes, off + 16)?;
+        let p_memsz = read_u64_le(bytes, off + 40)?;
+        if p_memsz == 0 {
+            continue;
+        }
+        let seg_va_end = p_vaddr.checked_add(p_memsz).ok_or(errno::ERR_INVAL)?;
+        if r_offset >= p_vaddr && r_end <= seg_va_end {
+            if (p_flags & PF_X) != 0 {
+                return Err(errno::ERR_PERM);
+            }
+            return Ok(());
+        }
+    }
+    Err(errno::ERR_INVAL)
+}
+
+fn is_supported_rela_type(r_type: u32) -> bool {
+    matches!(
+        r_type,
+        R_NONE | R_AARCH64_RELATIVE | R_X86_64_RELATIVE | R_RISCV_RELATIVE
+    )
+}
+
+fn parse_dynamic_relocations(
+    bytes: &[u8],
+    phoff: usize,
+    phentsize: usize,
+    phnum: usize,
+) -> Result<(usize, usize, usize), i64> {
+    let mut dyn_slice: Option<(usize, usize)> = None;
+    for i in 0..phnum {
+        let off = phoff + i * phentsize;
+        let p_type = read_u32_le(bytes, off)?;
+        if p_type != PT_DYNAMIC {
+            continue;
+        }
+        let p_offset = read_u64_le(bytes, off + 8)?;
+        let p_filesz = read_u64_le(bytes, off + 32)?;
+        let start = usize::try_from(p_offset).map_err(|_| errno::ERR_INVAL)?;
+        let len = usize::try_from(p_filesz).map_err(|_| errno::ERR_INVAL)?;
+        let end = start.checked_add(len).ok_or(errno::ERR_INVAL)?;
+        if end > bytes.len() {
+            return Err(errno::ERR_INVAL);
+        }
+        dyn_slice = Some((start, end));
+        break;
+    }
+
+    let Some((dyn_start, dyn_end)) = dyn_slice else {
+        return Ok((0, 0, ELF64_RELA_SIZE));
+    };
+
+    let mut rela_vaddr: Option<u64> = None;
+    let mut rela_sz: u64 = 0;
+    let mut rela_ent: Option<u64> = None;
+
+    let mut cur = dyn_start;
+    while cur + ELF64_DYN_SIZE <= dyn_end {
+        let d_tag = read_u64_le(bytes, cur)?;
+        let d_val = read_u64_le(bytes, cur + 8)?;
+        cur += ELF64_DYN_SIZE;
+
+        match d_tag {
+            DT_NULL => break,
+            DT_RELA => rela_vaddr = Some(d_val),
+            DT_RELASZ => rela_sz = d_val,
+            DT_RELAENT => rela_ent = Some(d_val),
+            DT_RELSZ if d_val != 0 => return Err(errno::ERR_INVAL),
+            _ => {}
+        }
+    }
+
+    if rela_sz == 0 {
+        return Ok((0, 0, ELF64_RELA_SIZE));
+    }
+
+    let vaddr = rela_vaddr.ok_or(errno::ERR_INVAL)?;
+    let entsize_u64 = rela_ent.unwrap_or(ELF64_RELA_SIZE as u64);
+    if entsize_u64 < ELF64_RELA_SIZE as u64 || (rela_sz % entsize_u64) != 0 {
+        return Err(errno::ERR_INVAL);
+    }
+
+    let rela_file_off =
+        vaddr_range_to_file_offset(bytes, phoff, phentsize, phnum, vaddr, rela_sz)?;
+    let rela_entsize = usize::try_from(entsize_u64).map_err(|_| errno::ERR_INVAL)?;
+    let rela_count = usize::try_from(rela_sz / entsize_u64).map_err(|_| errno::ERR_INVAL)?;
+
+    // Pre-validate every relocation entry before any domain creation occurs.
+    for i in 0..rela_count {
+        let entry_off = rela_file_off
+            .checked_add(i.checked_mul(rela_entsize).ok_or(errno::ERR_INVAL)?)
+            .ok_or(errno::ERR_INVAL)?;
+        let r_offset = read_u64_le(bytes, entry_off)?;
+        let r_info = read_u64_le(bytes, entry_off + 8)?;
+        let _r_addend = read_u64_le(bytes, entry_off + 16)?;
+        let r_type = (r_info & 0xFFFF_FFFF) as u32;
+
+        if !is_supported_rela_type(r_type) {
+            return Err(errno::ERR_INVAL);
+        }
+        if r_type != R_NONE {
+            validate_rela_target(bytes, phoff, phentsize, phnum, r_offset)?;
+        }
+    }
+
+    Ok((rela_file_off, rela_count, rela_entsize))
+}
+
+/// Parses and pre-validates an ELF64 image (`ET_EXEC` or `ET_DYN`), all of its `PT_LOAD`
+/// program headers, and any `PT_DYNAMIC` `DT_RELA` relocations.
 ///
 /// Validates:
-/// - ELF magic (`\x7fELF`) and `ELFCLASS64`
+/// - ELF magic (`\x7fELF`), `ELFCLASS64`, and `e_type` (`ET_EXEC` or `ET_DYN`)
 /// - `e_phoff`, `e_phentsize >= 56`, `e_phnum` table bounds
 /// - Every `PT_LOAD` segment's `p_filesz <= p_memsz`, file bounds, and VA overflow
 /// - Strict W^X: rejects any `PT_LOAD` segment with both `PF_W` and `PF_X` (`ERR_PERM`)
+///   or any relocation targeting an executable (`PF_X`) segment
+/// - Every `DT_RELA` entry's relocation type (`R_NONE`, `R_AARCH64_RELATIVE`,
+///   `R_X86_64_RELATIVE`, `R_RISCV_RELATIVE`) and `r_offset + 8` bounds against `PT_LOAD`
 pub fn parse_elf64<'a>(bytes: &'a [u8]) -> Result<ParsedElf<'a>, i64> {
     if bytes.len() < ELF64_EHDR_SIZE {
         return Err(errno::ERR_INVAL);
     }
     if bytes[0..4] != ELF_MAGIC || bytes[4] != ELFCLASS64 {
+        return Err(errno::ERR_INVAL);
+    }
+
+    let e_type = read_u16_le(bytes, 16)?;
+    if e_type != ET_EXEC && e_type != ET_DYN {
         return Err(errno::ERR_INVAL);
     }
 
@@ -329,16 +599,36 @@ pub fn parse_elf64<'a>(bytes: &'a [u8]) -> Result<ParsedElf<'a>, i64> {
         let _ = decode_phdr(bytes, off)?;
     }
 
+    // Pre-validate PT_DYNAMIC -> DT_RELA relocations before creating a domain.
+    let (rela_file_off, rela_count, rela_entsize) =
+        parse_dynamic_relocations(bytes, phoff, phentsize, phnum)?;
+
     Ok(ParsedElf {
+        e_type,
         entry,
         bytes,
         phoff,
         phentsize,
         phnum,
+        rela_file_off,
+        rela_count,
+        rela_entsize,
     })
 }
 
 impl<'a> ParsedElf<'a> {
+    /// Returns `true` if this image is a position-independent `ET_DYN` executable.
+    #[inline]
+    pub const fn is_pie(&self) -> bool {
+        self.e_type == ET_DYN
+    }
+
+    /// Returns the number of pre-validated `DT_RELA` entries in this image.
+    #[inline]
+    pub const fn relocation_count(&self) -> usize {
+        self.rela_count
+    }
+
     /// Iterates over all non-empty `PT_LOAD` segments in program-header order.
     pub fn segments(&self) -> impl Iterator<Item = Result<ElfSegment<'a>, i64>> + '_ {
         let mut idx = 0usize;
@@ -359,6 +649,69 @@ impl<'a> ParsedElf<'a> {
             }
             None
         })
+    }
+
+    /// Iterates over all pre-validated `DT_RELA` relocation entries.
+    pub fn relocations(&self) -> impl Iterator<Item = Elf64Rela> + '_ {
+        let mut idx = 0usize;
+        let bytes = self.bytes;
+        let base = self.rela_file_off;
+        let count = self.rela_count;
+        let entsize = self.rela_entsize;
+
+        core::iter::from_fn(move || {
+            if idx >= count {
+                return None;
+            }
+            let off = base + idx * entsize;
+            idx += 1;
+            let r_offset = read_u64_le(bytes, off).ok()?;
+            let r_info = read_u64_le(bytes, off + 8).ok()?;
+            let r_addend = read_u64_le(bytes, off + 16).ok()? as i64;
+            Some(Elf64Rela {
+                r_offset,
+                r_type: (r_info & 0xFFFF_FFFF) as u32,
+                r_addend,
+            })
+        })
+    }
+}
+
+/// Applies all `R_*_RELATIVE` relocations falling within segment `[seg_vaddr, seg_vaddr + seg_memsz)`
+/// that overlap the staged scratch window covering link-time virtual range
+/// `[chunk_va, chunk_va + window.len())`.
+fn apply_relocations_to_window(
+    parsed: &ParsedElf<'_>,
+    load_bias: u64,
+    seg_vaddr: u64,
+    seg_memsz: u64,
+    chunk_va: u64,
+    window: &mut [u8],
+) {
+    if parsed.rela_count == 0 {
+        return;
+    }
+    let seg_va_end = seg_vaddr.saturating_add(seg_memsz);
+    let chunk_va_end = chunk_va.saturating_add(window.len() as u64);
+
+    for rela in parsed.relocations() {
+        if rela.r_type == R_NONE {
+            continue;
+        }
+        let rel_start = rela.r_offset;
+        let rel_end = rel_start.saturating_add(8);
+        if rel_start < seg_vaddr || rel_end > seg_va_end {
+            continue;
+        }
+        let ov_start = rel_start.max(chunk_va);
+        let ov_end = rel_end.min(chunk_va_end);
+        if ov_start < ov_end {
+            let val = load_bias.wrapping_add(rela.r_addend as u64).to_le_bytes();
+            let src_off = (ov_start - rel_start) as usize;
+            let dst_off = (ov_start - chunk_va) as usize;
+            let count = (ov_end - ov_start) as usize;
+            window[dst_off..dst_off + count].copy_from_slice(&val[src_off..src_off + count]);
+        }
     }
 }
 
@@ -511,10 +864,12 @@ fn load_segments_and_start(
     parsed: &ParsedElf<'_>,
     cfg: SpawnConfig,
     child_dom_cap: CapId,
+    load_bias: u64,
     next_ud: &mut u64,
 ) -> Result<(), i64> {
     let page_size = PAGE_SIZE as u64;
     let page_mask = page_size - 1;
+    let entry_va = parsed.entry.checked_add(load_bias).ok_or(errno::ERR_INVAL)?;
 
     for seg_res in parsed.segments() {
         let seg = seg_res?;
@@ -525,6 +880,7 @@ fn load_segments_and_start(
             .and_then(|v| v.checked_add(page_mask))
             .ok_or(errno::ERR_INVAL)?
             & !page_mask;
+        let _biased_end = seg_end.checked_add(load_bias).ok_or(errno::ERR_INVAL)?;
         let seg_len = seg_end - seg_start;
         let num_pages = seg_len / page_size;
         if num_pages == 0 {
@@ -542,7 +898,9 @@ fn load_segments_and_start(
             let chunk_pages = remaining_pages.min(MAX_CHUNK_PAGES);
             let chunk_len = chunk_pages * page_size;
             let chunk_va_end = chunk_va + chunk_len;
-            let scratch_base = usize::try_from(cfg.loader_scratch_va).map_err(|_| errno::ERR_INVAL)?;
+            let dst_va = chunk_va.checked_add(load_bias).ok_or(errno::ERR_INVAL)?;
+            let scratch_base =
+                usize::try_from(cfg.loader_scratch_va).map_err(|_| errno::ERR_INVAL)?;
             let chunk_len_usize = usize::try_from(chunk_len).map_err(|_| errno::ERR_INVAL)?;
             let _scratch_end = scratch_base
                 .checked_add(chunk_len_usize)
@@ -572,23 +930,32 @@ fn load_segments_and_start(
             }
 
             // 3. Copy overlapping initialized file bytes into the scratch mapping
-            //    (fresh frames are already zeroed by the kernel for `.bss`).
-            let copy_start = chunk_va.max(file_va_start);
-            let copy_end = chunk_va_end.min(file_va_end);
-            if copy_start < copy_end {
-                let dst_off = (copy_start - chunk_va) as usize;
-                let src_off = (copy_start - file_va_start) as usize;
-                let count = (copy_end - copy_start) as usize;
-                let dst_addr = scratch_base + dst_off;
-                // SAFETY: `OP_MEM_MAP` succeeded for `[loader_scratch_va, loader_scratch_va + chunk_len)`
-                // RW and `dst_off + count <= chunk_len`, `src_off + count <= seg.data.len()`.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        seg.data.as_ptr().add(src_off),
-                        dst_addr as *mut u8,
-                        count,
-                    );
+            //    (fresh frames are already zeroed by the kernel for `.bss`), then apply
+            //    any PIE `R_*_RELATIVE` relocations directly in the RW scratch window
+            //    so the child mapping preserves 100% strict W^X.
+            {
+                // SAFETY: `OP_MEM_MAP` succeeded for
+                // `[loader_scratch_va, loader_scratch_va + chunk_len)` with RW rights.
+                let scratch_window = unsafe {
+                    core::slice::from_raw_parts_mut(scratch_base as *mut u8, chunk_len_usize)
+                };
+                let copy_start = chunk_va.max(file_va_start);
+                let copy_end = chunk_va_end.min(file_va_end);
+                if copy_start < copy_end {
+                    let dst_off = (copy_start - chunk_va) as usize;
+                    let src_off = (copy_start - file_va_start) as usize;
+                    let count = (copy_end - copy_start) as usize;
+                    scratch_window[dst_off..dst_off + count]
+                        .copy_from_slice(&seg.data[src_off..src_off + count]);
                 }
+                apply_relocations_to_window(
+                    parsed,
+                    load_bias,
+                    seg.vaddr,
+                    seg.memsz,
+                    chunk_va,
+                    scratch_window,
+                );
             }
 
             // 4. Unmap the temporary scratch mapping from our own address space.
@@ -612,7 +979,7 @@ fn load_segments_and_start(
                 sqe_mem_map(
                     mem_cap,
                     child_dom_cap,
-                    chunk_va,
+                    dst_va,
                     seg.rights,
                     next_user_data(next_ud),
                 ),
@@ -627,19 +994,20 @@ fn load_segments_and_start(
         }
     }
 
-    // 7. Start the child domain's initial VCore at `e_entry`.
+    // 7. Start the child domain's initial VCore at `e_entry + load_bias`.
     let _ = submit_checked(
         sys,
-        sqe_vcore_start(child_dom_cap, parsed.entry, next_user_data(next_ud)),
+        sqe_vcore_start(child_dom_cap, entry_va, next_user_data(next_ud)),
     )?;
     Ok(())
 }
 
-/// Spawns a new isolated child domain completely from userspace ELF64 bytes.
+/// Spawns a new isolated child domain completely from userspace ELF64 bytes (`ET_EXEC` or
+/// position-independent `ET_DYN` with per-domain load-base ASLR).
 ///
-/// Performs upfront ELF64 & strict-W^X validation before creating the domain. If any
-/// subsequent step fails, revokes `child_dom_cap` with [`sqe_flags::FORCE_CASCADE`]
-/// before returning the error.
+/// Performs upfront ELF64, strict-W^X, and `DT_RELA` relocation validation before creating
+/// the domain. If any subsequent step fails, revokes `child_dom_cap` with
+/// [`sqe_flags::FORCE_CASCADE`] before returning the error.
 ///
 /// Returns `(child_domain_cap, child_domain_id)` on success.
 pub fn spawn_elf_from_bytes(
@@ -652,16 +1020,34 @@ pub fn spawn_elf_from_bytes(
         return Err(errno::ERR_INVAL);
     }
 
-    // Step 1: Parse & pre-validate all PT_LOAD segments before creating any kernel objects.
+    // Step 1: Parse & pre-validate all PT_LOAD segments and DT_RELA entries before
+    // creating any kernel objects.
     let parsed = parse_elf64(elf_bytes)?;
 
-    // Step 2: Create the suspended child domain.
+    // Step 2: Select per-domain randomized load bias for ET_DYN PIE images (0 for ET_EXEC).
+    let load_bias = if parsed.is_pie() {
+        let clock_entropy = sys
+            .submit_sync(crate::app::sqe_sys_info(
+                crate::app::SYS_INFO_BOOT_MODE_AND_CLOCK,
+                next_user_data(next_ud),
+            ))
+            .map(|cqe| cqe.aux64 ^ ((cqe.aux32 as u64) << 32) ^ (cqe.result as u64))
+            .unwrap_or(0);
+        let seed = clock_entropy
+            ^ parsed.entry.rotate_left(17)
+            ^ (elf_bytes.len() as u64).rotate_left(33);
+        choose_pie_load_bias(seed)
+    } else {
+        0
+    };
+
+    // Step 3: Create the suspended child domain.
     let create_cqe = submit_checked(sys, sqe_domain_create(cfg, next_user_data(next_ud)))?;
     let child_dom_cap = CapId(create_cqe.result as u32);
     let child_dom_id = create_cqe.aux32;
 
-    // Steps 3-4: Load all PT_LOAD segments and start the child VCore; revoke on any failure.
-    if let Err(e) = load_segments_and_start(sys, &parsed, cfg, child_dom_cap, next_ud) {
+    // Steps 4-5: Load & relocate all PT_LOAD segments and start the child VCore; revoke on failure.
+    if let Err(e) = load_segments_and_start(sys, &parsed, cfg, child_dom_cap, load_bias, next_ud) {
         let _ = sys.submit_sync(Sqe {
             opcode: opcode::OP_CAP_REVOKE,
             flags: sqe_flags::FORCE_CASCADE,
@@ -969,5 +1355,269 @@ mod tests {
             b"plain rodata....",
         );
         assert_eq!(cairn_abi_layer(&native_elf), CairnAbiLayer::Native);
+    }
+
+    fn build_elf64_typed(e_type: u16, entry: u64, phdrs: &[TestPhdr], payload: &[u8]) -> Vec<u8> {
+        let mut out = build_elf64(entry, phdrs, payload);
+        out[16..18].copy_from_slice(&e_type.to_le_bytes());
+        out
+    }
+
+    fn push_dyn(buf: &mut Vec<u8>, tag: u64, val: u64) {
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn push_rela(buf: &mut Vec<u8>, offset: u64, r_type: u32, addend: i64) {
+        buf.extend_from_slice(&offset.to_le_bytes());
+        buf.extend_from_slice(&(r_type as u64).to_le_bytes());
+        buf.extend_from_slice(&(addend as u64).to_le_bytes());
+    }
+
+    fn build_pie_with_relas(relas: &[(u64, u32, i64)], extra_dyn: &[(u64, u64)]) -> Vec<u8> {
+        // Layout:
+        //   PT_LOAD[0] (RX): .text @ VA 0x1000 (16 bytes)
+        //   PT_LOAD[1] (R):  .rela.dyn @ VA 0x2000 (relas)
+        //   PT_LOAD[2] (RW): .data + .got + .dynamic @ VA 0x3000 (256 bytes + dynamic table)
+        //   PT_DYNAMIC:      pointing to .dynamic inside PT_LOAD[2]
+        let phdr_count = 4usize;
+        let data_base = (ELF64_EHDR_SIZE + phdr_count * ELF64_PHDR_SIZE) as u64;
+
+        let text_bytes = [0x90u8; 16];
+        let mut rela_bytes = Vec::new();
+        for &(off, ty, add) in relas {
+            push_rela(&mut rela_bytes, off, ty, add);
+        }
+
+        let mut dyn_bytes = Vec::new();
+        if !rela_bytes.is_empty() {
+            push_dyn(&mut dyn_bytes, DT_RELA, 0x2000);
+            push_dyn(&mut dyn_bytes, DT_RELASZ, rela_bytes.len() as u64);
+            push_dyn(&mut dyn_bytes, DT_RELAENT, ELF64_RELA_SIZE as u64);
+        }
+        for &(tag, val) in extra_dyn {
+            push_dyn(&mut dyn_bytes, tag, val);
+        }
+        push_dyn(&mut dyn_bytes, DT_NULL, 0);
+
+        let mut data_seg = vec![0u8; 256];
+        let dyn_in_data_off = data_seg.len() as u64;
+        data_seg.extend_from_slice(&dyn_bytes);
+
+        let text_off = data_base;
+        let rela_off = text_off + text_bytes.len() as u64;
+        let data_off = rela_off + rela_bytes.len() as u64;
+        let dyn_off = data_off + dyn_in_data_off;
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&text_bytes);
+        payload.extend_from_slice(&rela_bytes);
+        payload.extend_from_slice(&data_seg);
+
+        let phdrs = [
+            TestPhdr {
+                p_type: PT_LOAD,
+                p_flags: PF_R | PF_X,
+                p_offset: text_off,
+                p_vaddr: 0x1000,
+                p_filesz: text_bytes.len() as u64,
+                p_memsz: text_bytes.len() as u64,
+            },
+            TestPhdr {
+                p_type: PT_LOAD,
+                p_flags: PF_R,
+                p_offset: rela_off,
+                p_vaddr: 0x2000,
+                p_filesz: rela_bytes.len() as u64,
+                p_memsz: (rela_bytes.len().max(16)) as u64,
+            },
+            TestPhdr {
+                p_type: PT_LOAD,
+                p_flags: PF_R | PF_W,
+                p_offset: data_off,
+                p_vaddr: 0x3000,
+                p_filesz: data_seg.len() as u64,
+                p_memsz: 4096,
+            },
+            TestPhdr {
+                p_type: PT_DYNAMIC,
+                p_flags: PF_R | PF_W,
+                p_offset: dyn_off,
+                p_vaddr: 0x3000 + dyn_in_data_off,
+                p_filesz: dyn_bytes.len() as u64,
+                p_memsz: dyn_bytes.len() as u64,
+            },
+        ];
+
+        build_elf64_typed(ET_DYN, 0x1000, &phdrs, &payload)
+    }
+
+    #[test]
+    fn parse_et_dyn_and_apply_all_arch_relative_relocations() {
+        let relas = [
+            (0x3000, R_AARCH64_RELATIVE, 0x1000),
+            (0x3008, R_X86_64_RELATIVE, 0x3040),
+            (0x3010, R_RISCV_RELATIVE, 0x2008),
+            (0x0000, R_NONE, 0),
+        ];
+        let elf = build_pie_with_relas(&relas, &[]);
+        let parsed = parse_elf64(&elf).expect("valid ET_DYN PIE must parse");
+        assert_eq!(parsed.e_type, ET_DYN);
+        assert!(parsed.is_pie());
+        assert_eq!(parsed.entry, 0x1000);
+        assert_eq!(parsed.relocation_count(), 4);
+
+        let decoded: Vec<Elf64Rela> = parsed.relocations().collect();
+        assert_eq!(
+            decoded,
+            vec![
+                Elf64Rela {
+                    r_offset: 0x3000,
+                    r_type: R_AARCH64_RELATIVE,
+                    r_addend: 0x1000,
+                },
+                Elf64Rela {
+                    r_offset: 0x3008,
+                    r_type: R_X86_64_RELATIVE,
+                    r_addend: 0x3040,
+                },
+                Elf64Rela {
+                    r_offset: 0x3010,
+                    r_type: R_RISCV_RELATIVE,
+                    r_addend: 0x2008,
+                },
+                Elf64Rela {
+                    r_offset: 0x0000,
+                    r_type: R_NONE,
+                    r_addend: 0,
+                },
+            ]
+        );
+
+        let load_bias = 0x0123_4000u64;
+        let mut window = vec![0u8; PAGE_SIZE];
+        apply_relocations_to_window(&parsed, load_bias, 0x3000, 4096, 0x3000, &mut window);
+        assert_eq!(
+            u64::from_le_bytes(window[0..8].try_into().unwrap()),
+            load_bias + 0x1000
+        );
+        assert_eq!(
+            u64::from_le_bytes(window[8..16].try_into().unwrap()),
+            load_bias + 0x3040
+        );
+        assert_eq!(
+            u64::from_le_bytes(window[16..24].try_into().unwrap()),
+            load_bias + 0x2008
+        );
+    }
+
+    #[test]
+    fn parse_rejects_unsupported_rela_type_oob_offset_and_wx_pie() {
+        // Unsupported relocation type (e.g., R_X86_64_GLOB_DAT = 6)
+        let bad_type = build_pie_with_relas(&[(0x3000, 6, 0x1000)], &[]);
+        assert_eq!(parse_elf64(&bad_type).unwrap_err(), errno::ERR_INVAL);
+
+        // OOB r_offset (outside any PT_LOAD segment)
+        let oob = build_pie_with_relas(&[(0x9000, R_AARCH64_RELATIVE, 0x1000)], &[]);
+        assert_eq!(parse_elf64(&oob).unwrap_err(), errno::ERR_INVAL);
+
+        // Partially OOB r_offset (r_offset + 8 crosses segment end 0x4000)
+        let partial_oob = build_pie_with_relas(&[(0x3FFC, R_X86_64_RELATIVE, 0x1000)], &[]);
+        assert_eq!(parse_elf64(&partial_oob).unwrap_err(), errno::ERR_INVAL);
+
+        // Relocation targeting RX .text segment violates W^X -> ERR_PERM
+        let text_reloc = build_pie_with_relas(&[(0x1000, R_RISCV_RELATIVE, 0x1000)], &[]);
+        assert_eq!(parse_elf64(&text_reloc).unwrap_err(), errno::ERR_PERM);
+
+        // Non-zero DT_RELSZ (unsupported DT_REL) rejected with ERR_INVAL
+        let bad_rel = build_pie_with_relas(&[(0x3000, R_AARCH64_RELATIVE, 0x1000)], &[(DT_RELSZ, 16)]);
+        assert_eq!(parse_elf64(&bad_rel).unwrap_err(), errno::ERR_INVAL);
+
+        // W+X PT_LOAD on ET_DYN rejected with ERR_PERM
+        let data_base = (ELF64_EHDR_SIZE + ELF64_PHDR_SIZE) as u64;
+        let wx_pie = build_elf64_typed(
+            ET_DYN,
+            0x1000,
+            &[TestPhdr {
+                p_type: PT_LOAD,
+                p_flags: PF_R | PF_W | PF_X,
+                p_offset: data_base,
+                p_vaddr: 0x1000,
+                p_filesz: 8,
+                p_memsz: 8,
+            }],
+            &[0u8; 8],
+        );
+        assert_eq!(parse_elf64(&wx_pie).unwrap_err(), errno::ERR_PERM);
+    }
+
+    #[test]
+    fn choose_pie_load_bias_is_page_aligned_in_range_and_distinct() {
+        let mut prev = choose_pie_load_bias(0xDEAD_BEEF);
+        let mut seen = std::collections::BTreeSet::new();
+        seen.insert(prev);
+
+        // Even with identical clock entropy, consecutive spawns MUST always differ.
+        for _ in 0..64 {
+            let cur = choose_pie_load_bias(0xDEAD_BEEF);
+            assert!(cur >= PIE_LOAD_BASE_MIN && cur < PIE_LOAD_BASE_MAX);
+            assert_eq!(cur & ((PAGE_SIZE as u64) - 1), 0);
+            assert_ne!(cur, prev);
+            seen.insert(cur);
+            prev = cur;
+        }
+        // Should spread widely across the 8,192-slot window.
+        assert!(seen.len() > 50);
+    }
+
+    #[test]
+    fn resolve_elf_symbol_with_bias_handles_relocated_pie() {
+        let strtab = b"\0_start\0pie_fn\0";
+        let mut img = vec![0u8; 512];
+        img[0..4].copy_from_slice(&ELF_MAGIC);
+        img[4] = ELFCLASS64;
+        img[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+        let shoff: u64 = 256;
+        img[40..48].copy_from_slice(&shoff.to_le_bytes());
+        img[58..60].copy_from_slice(&(ELF64_SHDR_SIZE as u16).to_le_bytes());
+        img[60..62].copy_from_slice(&3u16.to_le_bytes());
+
+        let str_off = 64usize;
+        img[str_off..str_off + strtab.len()].copy_from_slice(strtab);
+
+        let sym_off = 128usize;
+        img[sym_off..sym_off + 4].copy_from_slice(&1u32.to_le_bytes());
+        img[sym_off + 4] = 0x12;
+        img[sym_off + 8..sym_off + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+        img[sym_off + 16..sym_off + 24].copy_from_slice(&0x40u64.to_le_bytes());
+
+        let sym1 = sym_off + ELF64_SYM_SIZE;
+        img[sym1..sym1 + 4].copy_from_slice(&8u32.to_le_bytes());
+        img[sym1 + 4] = 0x12;
+        img[sym1 + 8..sym1 + 16].copy_from_slice(&0x1200u64.to_le_bytes());
+        img[sym1 + 16..sym1 + 24].copy_from_slice(&0x80u64.to_le_bytes());
+
+        let sh1 = 256 + ELF64_SHDR_SIZE;
+        img[sh1 + 4..sh1 + 8].copy_from_slice(&SHT_SYMTAB.to_le_bytes());
+        img[sh1 + 24..sh1 + 32].copy_from_slice(&(sym_off as u64).to_le_bytes());
+        img[sh1 + 32..sh1 + 40].copy_from_slice(&((2 * ELF64_SYM_SIZE) as u64).to_le_bytes());
+        img[sh1 + 40..sh1 + 44].copy_from_slice(&2u32.to_le_bytes());
+        img[sh1 + 56..sh1 + 64].copy_from_slice(&(ELF64_SYM_SIZE as u64).to_le_bytes());
+
+        let sh2 = 256 + 2 * ELF64_SHDR_SIZE;
+        img[sh2 + 4..sh2 + 8].copy_from_slice(&SHT_STRTAB.to_le_bytes());
+        img[sh2 + 24..sh2 + 32].copy_from_slice(&(str_off as u64).to_le_bytes());
+        img[sh2 + 32..sh2 + 40].copy_from_slice(&(strtab.len() as u64).to_le_bytes());
+
+        let bias = 0x0150_0000u64;
+        assert_eq!(
+            resolve_elf_symbol_with_bias(&img, bias + 0x1018, bias),
+            Some(("_start", 0x18))
+        );
+        assert_eq!(
+            resolve_elf_symbol_with_bias(&img, bias + 0x1230, bias),
+            Some(("pie_fn", 0x30))
+        );
+        assert_eq!(resolve_elf_symbol_with_bias(&img, 0x1018, bias), None);
     }
 }

@@ -76,7 +76,7 @@ global_asm!(
     "slli t1, t1, 15",
     ".option push",
     ".option norelax",
-    "la t2, AP_STACKS",
+    "lla t2, AP_STACKS",
     ".option pop",
     "add sp, t2, t1",
     // Clear frame pointer and enter Rust AP bring-up with a0 = cpu_id.

@@ -185,6 +185,19 @@ impl VSpaceToken {
     }
 }
 
+const INIT_PIE_BASE_VA: u64 = 0x0000_0000_5000_0000;
+const INIT_PIE_ASLR_SLOTS: u64 = 65_536; // 256 MiB page-aligned PIE window: [0x5000_0000 .. 0x6000_0000)
+
+#[inline]
+fn init_pie_base_va() -> u64 {
+    // SplitMix64 mixing monotonic clock for per-boot page-aligned PIE load-base ASLR.
+    let mut z = crate::arch::monotonic_ns() ^ 0xA076_1D64_78BD_642F;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    INIT_PIE_BASE_VA + (z % INIT_PIE_ASLR_SLOTS) * (PAGE_SIZE as u64)
+}
+
 const USER_STACK_BASE_VA: u64 = 0x0000_0000_00A0_0000;
 const USER_STACK_PAGES: usize = 16; // 64 KiB eager initial stack
 const USER_STACK_GROW_BYTES: u64 = 1024 * 1024; // 1 MiB demand-zero stack growth zone below initial stack
@@ -1299,7 +1312,8 @@ pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
             SPAWN_ROLE_STANDALONE,
         )
         .expect("failed to create root supervisor domain");
-    let entry_va = elf::load_elf64(&mut rt.domains[init_idx].vspace, init_elf)
+    let init_pie_base = init_pie_base_va();
+    let entry_va = elf::load_elf64(&mut rt.domains[init_idx].vspace, init_elf, init_pie_base)
         .expect("failed to load init.elf");
     let init_sp = rt.domains[init_idx].stack_top_va;
     rt.domains[init_idx].vcores[0].ctx =

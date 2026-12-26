@@ -287,7 +287,7 @@ build_arch() {
     mkdir -p "$out_dir" "$genhdr" "$obj_dir" "$rt_target_dir"
 
     echo "==> [$arch] Building cairn-c-rt staticlib ($rust_target)"
-    cargo build \
+    RUSTFLAGS="-C relocation-model=pic" cargo build \
         --manifest-path "$REPO_ROOT/sdk/cairn-c-rt/Cargo.toml" \
         --target-dir "$rt_target_dir" \
         --release \
@@ -306,8 +306,7 @@ build_arch() {
         -fno-builtin
         -fno-stack-protector
         -fno-sanitize=undefined
-        -fno-pic
-        -fno-pie
+        -fPIE
         -ffunction-sections
         -fdata-sections
         -Os
@@ -441,7 +440,8 @@ build_arch() {
         -T "$linker_script" \
         --gc-sections \
         --strip-debug \
-        -static \
+        -pie \
+        --no-dynamic-linker \
         -o "$out_dir/python.elf" \
         "${objs[@]}" \
         "$rt_lib"

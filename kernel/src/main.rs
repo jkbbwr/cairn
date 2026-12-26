@@ -23,10 +23,13 @@ pub extern "C" fn kmain() -> ! {
     kprintln!("\n==========================================");
     kprintln!("  Cairn microkernel v{} ({})", env!("CARGO_PKG_VERSION"), arch::ARCH_NAME);
     kprintln!("==========================================");
+    let kaslr_slide = info.kernel_virt_base.wrapping_sub(0xffff_ffff_8000_0000);
     kprintln!(
-        "[boot] Limine rev3={} HHDM={:#018x} RAM={}MiB modules={}",
+        "[boot] Limine rev3={} HHDM={:#018x} kbase={:#018x} kaslr_slide={:#x} RAM={}MiB modules={}",
         boot::BASE_REVISION.is_supported(),
         info.hhdm_offset,
+        info.kernel_virt_base,
+        kaslr_slide,
         info.usable_bytes / (1024 * 1024),
         info.module_count
     );

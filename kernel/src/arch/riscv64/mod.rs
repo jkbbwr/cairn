@@ -68,7 +68,7 @@ global_asm!(
     // Switch onto our own 64 KiB kernel boot stack using PC-relative addressing.
     ".option push",
     ".option norelax",
-    "la sp, BOOT_STACK",
+    "lla sp, BOOT_STACK",
     ".option pop",
     "li t0, 65536",
     "add sp, sp, t0",

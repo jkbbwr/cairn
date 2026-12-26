@@ -1,17 +1,10 @@
 # Cairn OS Queued Roadmap
 
-Ordered queue of upcoming work (reviewed after PIE + KASLR lands).
+Ordered queue of upcoming work.
 
-## In Progress
-1. **Wave B Architecture Lifts**
-   - Shared `cairn_svc::{wire, rpc}` (`RpcClient`, `RpcServer`, `WireWriter`/`WireReader`) across `cairn-svc` + daemons
-   - Full `cairn::std::store` API (`query`, `tag`, `seal`, `delete`, `snap_create`, `snap_list`, `rollback`)
-   - Split `userspace/init/src/main.rs` into `main.rs`, `proc_host.rs`, `sh_host.rs`, `supervisor.rs`, `tests/`
-
-## Next Up (Before `stone`)
-2. **Full Userspace PIE (`ET_DYN` + Load-Base ASLR) & Kernel KASLR**
-   - Relocatable `ET_DYN` userspace ELFs (`aarch64`, `x86_64`, `riscv64`) with `R_*_RELATIVE` relocation in `cairn-std::elf` and randomized load base
-   - Relocatable PIE kernel with Limine `kaslr: yes` across all 3 architectures
+## Completed Recently
+- **6 Architecture Lifts** (`cairn-crypto`, `cairn-virtio`, `cairn_svc::{wire, rpc}`, full `cairn::std::store`, and monolith splits of `kernel/src/domain/`, `crates/cairn-sh/src/commands/`, `userspace/init/src/`)
+- **Full Userspace PIE (`ET_DYN` + 16-bit Load-Base ASLR) & Kernel KASLR** (Limine `kaslr: yes` across `aarch64`, `x86_64`, `riscv64` for kernel + all Rust, C11, C++20, Zig, and MicroPython ELFs)
 
 ## Queued Userland & Subsystem Items
 3. **Capability-Native `stone` Package Manager (`userspace/stone`)** — built on `cairn-crypto` + full `cairn::std::store` + `.rodata.cairn.abi`
@@ -30,3 +23,4 @@ Ordered queue of upcoming work (reviewed after PIE + KASLR lands).
 14. **Unify Shell Storage UX (`cairn-store` vs `/ext4`)** — single set of path-dispatched verbs (`ls`, `cat`, `rm`) with `/ext4/...` as an explicit mounted namespace
 15. **Strip DWARF Debug Info (`--strip-debug`) While Keeping `.symtab`** — shrink `initrd.tar` (~36 MiB → ~5 MiB) without losing crash symbolization
 16. **Strict Verified TLS by Default** — bundle root CAs in `cairn-store`, sync wall clock with SNTP (`date --sync`), and default `https` to `TlsVerifyMode::Strict` (with explicit `--insecure` opt-out)
+17. **Direct `booti` / OpenSBI `-kernel` Boot (`aarch64` & `riscv64`)** — split `kernel/src/boot.rs` into bootloader-neutral `BootInfo` + `boot/limine.rs` + direct `Image`/OpenSBI trampoline with PSCI `CPU_ON` / SBI HSM `hart_start` and DTB `-initrd` loading (sub-second QEMU boots & U-Boot SBC support alongside Limine)

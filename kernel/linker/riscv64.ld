@@ -3,10 +3,11 @@ ENTRY(_start)
 
 PHDRS
 {
-    limine_requests PT_LOAD FLAGS(6); /* PF_R | PF_W */
-    text            PT_LOAD FLAGS(5); /* PF_R | PF_X */
-    rodata          PT_LOAD FLAGS(4); /* PF_R */
-    data            PT_LOAD FLAGS(6); /* PF_R | PF_W */
+    limine_requests PT_LOAD    FLAGS(6); /* PF_R | PF_W */
+    text            PT_LOAD    FLAGS(5); /* PF_R | PF_X */
+    rodata          PT_LOAD    FLAGS(4); /* PF_R */
+    data            PT_LOAD    FLAGS(6); /* PF_R | PF_W */
+    dynamic         PT_DYNAMIC FLAGS(6); /* PF_R | PF_W */
 }
 
 SECTIONS
@@ -29,14 +30,29 @@ SECTIONS
     . = ALIGN(CONSTANT(MAXPAGESIZE));
 
     .rodata : {
-        *(.rodata .rodata.* .srodata .srodata.*)
+        *(EXCLUDE_FILE(*core-*.rcgu.o *alloc-*.rcgu.o) .rodata .rodata.* .srodata .srodata.*)
+    } :rodata
+
+    .rela.dyn : {
+        *(.rela .rela.*)
     } :rodata
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
 
     .data : {
+        *core-*.rcgu.o(.rodata .rodata.* .srodata .srodata.* .Lanon.* .Lswitch.*)
+        *alloc-*.rcgu.o(.rodata .rodata.* .srodata .srodata.* .Lanon.* .Lswitch.*)
+        *(.data.rel.ro .data.rel.ro.*)
         *(.data .data.* .sdata .sdata.*)
     } :data
+
+    .got : {
+        *(.got .got.*)
+    } :data
+
+    .dynamic : {
+        *(.dynamic)
+    } :data :dynamic
 
     .bss : {
         *(.bss .bss.* .sbss .sbss.*)

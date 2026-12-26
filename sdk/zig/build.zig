@@ -15,7 +15,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .red_zone = false,
-        .pic = false,
+        .pic = true,
     });
 
     const hello_mod = b.createModule(.{
@@ -23,7 +23,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .red_zone = false,
-        .pic = false,
+        .pic = true,
         .imports = &.{
             .{ .name = "cairn", .module = cairn_mod },
         },

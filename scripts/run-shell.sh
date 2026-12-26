@@ -19,8 +19,6 @@ TARGET=""
 EFI_SRC=""
 EFI_DST=""
 EDK2_FW=""
-K_RUSTFLAGS=""
-U_RUSTFLAGS=""
 
 case "$ARCH" in
     aarch64)
@@ -34,8 +32,6 @@ case "$ARCH" in
         EFI_SRC="$LIMINE_DIR/BOOTX64.EFI"
         EFI_DST="BOOTX64.EFI"
         EDK2_FW="/opt/homebrew/share/qemu/edk2-x86_64-code.fd"
-        K_RUSTFLAGS="-C relocation-model=static -C code-model=kernel"
-        U_RUSTFLAGS="-C relocation-model=static"
         ;;
     riscv64)
         TARGET="riscv64gc-unknown-none-elf"
@@ -50,12 +46,7 @@ case "$ARCH" in
 esac
 
 echo "[cairn-sh] Building kernel + userspace for arch=$ARCH ($TARGET)..."
-if [[ -n "$K_RUSTFLAGS" ]]; then
-    RUSTFLAGS="$K_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel --target "$TARGET"
-    RUSTFLAGS="$U_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin --target "$TARGET"
-else
-    cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin --target "$TARGET"
-fi
+RUSTFLAGS="-C relocation-model=pic" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sh-bin --target "$TARGET"
 "$ROOT_DIR/scripts/build-sdk-examples.sh" "$ARCH"
 "$ROOT_DIR/scripts/build-micropython.sh" "$ARCH"
 
@@ -110,6 +101,7 @@ serial: yes
 
 /Cairn
     protocol: limine
+    kaslr: yes
     path: boot():/boot/cairn-kernel.elf
     module_path: boot():/boot/init.elf
     module_cmdline: shell
