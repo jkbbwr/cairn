@@ -256,6 +256,9 @@ pub unsafe fn run_user(ctx: &mut UserContext) -> UserExit {
     let exit = if scause == super::trap::SCAUSE_SUPERVISOR_TIMER {
         super::trap::handle_timer_irq();
         UserExit::Irq
+    } else if scause == super::trap::SCAUSE_SUPERVISOR_SOFTWARE {
+        super::smp::handle_ipi();
+        UserExit::Irq
     } else if (scause & super::trap::SCAUSE_INTERRUPT_BIT) != 0 {
         UserExit::Irq
     } else {

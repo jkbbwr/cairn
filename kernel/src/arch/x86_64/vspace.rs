@@ -95,6 +95,12 @@ pub fn map_kernel_mmio_page(va: u64, pa: PhysAddr) -> Result<(), i64> {
     Ok(())
 }
 
+/// Returns the physical address of the kernel PML4 root suitable for loading into `CR3`.
+#[inline]
+pub fn kernel_cr3() -> u64 {
+    kernel_pml4_phys().0 & PHYS_ADDR_MASK
+}
+
 #[inline]
 fn kernel_pml4_phys() -> PhysAddr {
     let saved = KERNEL_PML4_PHYS.load(Ordering::Acquire);

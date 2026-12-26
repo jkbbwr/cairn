@@ -179,6 +179,24 @@ extern "C" fn cairn_x86_64_kernel_isr(frame: &InterruptFrame) {
         return;
     }
 
+    if vec == super::smp::IPI_VECTOR {
+        let cpu = super::cpu::current_cpu();
+        cpu.irq_nesting.fetch_add(1, Ordering::Relaxed);
+        super::smp::handle_ipi();
+        super::apic::eoi();
+        cpu.irq_nesting.fetch_sub(1, Ordering::Relaxed);
+        return;
+    }
+
+    if vec == super::smp::TLB_SHOOTDOWN_VECTOR {
+        let cpu = super::cpu::current_cpu();
+        cpu.irq_nesting.fetch_add(1, Ordering::Relaxed);
+        super::smp::handle_tlb_shootdown();
+        super::apic::eoi();
+        cpu.irq_nesting.fetch_sub(1, Ordering::Relaxed);
+        return;
+    }
+
     if vec == super::apic::SPURIOUS_VECTOR {
         return;
     }
@@ -254,6 +272,8 @@ global_asm!(
     "ISR_ERR   30",
     "ISR_NOERR 31",
     "ISR_NOERR 32",
+    "ISR_NOERR 64",
+    "ISR_NOERR 65",
     "ISR_NOERR 254",
     "ISR_NOERR 255",
 
@@ -346,9 +366,16 @@ unsafe extern "C" {
     fn cairn_isr_30();
     fn cairn_isr_31();
     fn cairn_isr_32();
+    fn cairn_isr_64();
+    fn cairn_isr_65();
     fn cairn_isr_254();
     fn cairn_isr_255();
 }
+
+const _: () = {
+    assert!(super::smp::IPI_VECTOR == 64);
+    assert!(super::smp::TLB_SHOOTDOWN_VECTOR == 65);
+};
 
 fn init_gdt_and_tss(initial_rsp0: u64) {
     unsafe {
@@ -454,6 +481,10 @@ fn init_idt() {
         for slot in &mut idt[33..255] {
             *slot = IdtEntry::interrupt_gate(unexpected, 0);
         }
+        idt[super::smp::IPI_VECTOR as usize] =
+            IdtEntry::interrupt_gate(cairn_isr_64 as *const () as u64, 0);
+        idt[super::smp::TLB_SHOOTDOWN_VECTOR as usize] =
+            IdtEntry::interrupt_gate(cairn_isr_65 as *const () as u64, 0);
         idt[255] = IdtEntry::interrupt_gate(spurious, 0);
 
         let idtr = DescriptorTablePtr {
@@ -473,4 +504,46 @@ fn init_idt() {
 pub fn init(initial_rsp0: u64) {
     init_gdt_and_tss(initial_rsp0);
     init_idt();
+}
+
+/// Loads the shared kernel GDT (without reloading BSP's busy TSS) and shared 256-entry IDT on an AP.
+///
+/// Must be called before writing `IA32_GS_BASE` on the AP because `mov gs, ax` clears `GS_BASE`.
+pub fn init_ap() {
+    unsafe {
+        let gdtr = DescriptorTablePtr {
+            limit: (size_of::<GdtTable>() - 1) as u16,
+            base: GDT.0.get() as u64,
+        };
+        let idtr = DescriptorTablePtr {
+            limit: (size_of::<IdtTable>() - 1) as u16,
+            base: IDT.0.get() as u64,
+        };
+
+        asm!(
+            "lgdt [{gdtr}]",
+            "push 0x08",
+            "lea {tmp}, [rip + 2f]",
+            "push {tmp}",
+            "retfq",
+            "2:",
+            "mov ax, 0x10",
+            "mov ds, ax",
+            "mov es, ax",
+            "mov ss, ax",
+            "xor eax, eax",
+            "mov fs, ax",
+            "mov gs, ax",
+            gdtr = in(reg) &gdtr,
+            tmp = out(reg) _,
+            out("ax") _,
+            options(preserves_flags)
+        );
+
+        asm!(
+            "lidt [{idtr}]",
+            idtr = in(reg) &idtr,
+            options(readonly, nostack, preserves_flags)
+        );
+    }
 }

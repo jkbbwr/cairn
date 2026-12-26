@@ -339,6 +339,12 @@ extern "C" fn cairn_handle_user_irq(vector: u64) {
     cpu.irq_nesting.fetch_add(1, Ordering::Relaxed);
     if vec == super::apic::TIMER_VECTOR {
         super::apic::handle_timer_irq();
+    } else if vec == super::smp::IPI_VECTOR {
+        super::smp::handle_ipi();
+        super::apic::eoi();
+    } else if vec == super::smp::TLB_SHOOTDOWN_VECTOR {
+        super::smp::handle_tlb_shootdown();
+        super::apic::eoi();
     } else {
         super::apic::eoi();
     }

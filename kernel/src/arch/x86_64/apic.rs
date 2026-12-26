@@ -1,9 +1,11 @@
 //! x86_64 Local APIC (xAPIC MMIO / x2APIC MSR) driver, legacy 8259 PIC masking,
 //! and periodic Local APIC timer.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
-use super::cpu::{IA32_APIC_BASE, outb, rdmsr, wrmsr};
+use super::cpu::{
+    IA32_APIC_BASE, outb, rdmsr, restore_interrupts, save_and_disable_interrupts, wrmsr,
+};
 
 /// IDT vector assigned to the Local APIC periodic timer IRQ.
 pub const TIMER_VECTOR: u8 = 32;
@@ -14,14 +16,23 @@ const APIC_BASE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 const APIC_BASE_X2APIC_ENABLE: u64 = 1 << 10;
 const APIC_BASE_GLOBAL_ENABLE: u64 = 1 << 11;
 
+const APIC_REG_ID: u32 = 0x020;
 const APIC_REG_TPR: u32 = 0x080;
 const APIC_REG_EOI: u32 = 0x0B0;
 const APIC_REG_SVR: u32 = 0x0F0;
+const APIC_REG_ICR_LO: u32 = 0x300;
+const APIC_REG_ICR_HI: u32 = 0x310;
 const APIC_REG_LVT_TMR: u32 = 0x320;
 const APIC_REG_TMR_ICR: u32 = 0x380;
 const APIC_REG_TMR_DCR: u32 = 0x3E0;
 
 const X2APIC_MSR_BASE: u32 = 0x800;
+const X2APIC_MSR_ID: u32 = 0x802;
+const X2APIC_MSR_ICR: u32 = 0x830;
+
+const ICR_DELIVERY_STATUS: u32 = 1 << 12;
+const ICR_LEVEL_ASSERT: u32 = 1 << 14;
+const ICR_WAIT_MAX_SPINS: u32 = 1_000_000;
 
 const SVR_ENABLE: u32 = 1 << 8;
 const LVT_TIMER_PERIODIC: u32 = 1 << 17;
@@ -39,6 +50,21 @@ static USE_X2APIC: AtomicBool = AtomicBool::new(false);
 /// Records the Limine HHDM base offset during `early_init`.
 pub fn set_hhdm_offset(hhdm_offset: u64) {
     HHDM_OFFSET.store(hhdm_offset, Ordering::Release);
+}
+
+#[inline]
+fn apic_read(reg: u32) -> u32 {
+    if USE_X2APIC.load(Ordering::Relaxed) {
+        let msr = X2APIC_MSR_BASE + (reg >> 4);
+        unsafe { rdmsr(msr) as u32 }
+    } else {
+        let base = APIC_MMIO_VIRT.load(Ordering::Acquire);
+        if base != 0 {
+            unsafe { ((base + reg as u64) as *const u32).read_volatile() }
+        } else {
+            0
+        }
+    }
 }
 
 #[inline]
@@ -112,6 +138,74 @@ pub fn init() {
     apic_write(APIC_REG_TMR_DCR, TMR_DIVIDE_BY_16);
     apic_write(APIC_REG_LVT_TMR, LVT_TIMER_PERIODIC | (TIMER_VECTOR as u32));
     apic_write(APIC_REG_TMR_ICR, TMR_INITIAL_COUNT);
+
+    super::smp::record_bsp_lapic_id(lapic_id());
+}
+
+/// Enables the calling secondary CPU's Local APIC (`SVR = 0x1FF`, `TPR = 0`)
+/// without touching the legacy 8259 PIC or reprogramming BSP mappings.
+pub fn init_ap() {
+    let x2apic = USE_X2APIC.load(Ordering::Acquire);
+    let mut msr = unsafe { rdmsr(IA32_APIC_BASE) };
+    if (msr & APIC_BASE_GLOBAL_ENABLE) == 0 {
+        msr |= APIC_BASE_GLOBAL_ENABLE;
+        unsafe {
+            wrmsr(IA32_APIC_BASE, msr);
+        }
+    }
+    if x2apic && (msr & APIC_BASE_X2APIC_ENABLE) == 0 {
+        msr |= APIC_BASE_X2APIC_ENABLE;
+        unsafe {
+            wrmsr(IA32_APIC_BASE, msr);
+        }
+    }
+
+    apic_write(APIC_REG_TPR, 0);
+    apic_write(APIC_REG_SVR, SVR_ENABLE | (SPURIOUS_VECTOR as u32));
+}
+
+/// Returns the calling CPU's hardware Local APIC ID.
+#[inline]
+pub fn lapic_id() -> u32 {
+    if USE_X2APIC.load(Ordering::Acquire) {
+        unsafe { rdmsr(X2APIC_MSR_ID) as u32 }
+    } else {
+        apic_read(APIC_REG_ID) >> 24
+    }
+}
+
+/// Sends a fixed-delivery physical-destination IPI with `vector` to `target_lapic_id`.
+pub fn send_ipi_vector(target_lapic_id: u32, vector: u8) {
+    fence(Ordering::SeqCst);
+
+    if USE_X2APIC.load(Ordering::Acquire) {
+        let icr = ((target_lapic_id as u64) << 32) | (ICR_LEVEL_ASSERT as u64) | (vector as u64);
+        unsafe {
+            wrmsr(X2APIC_MSR_ICR, icr);
+        }
+        return;
+    }
+
+    if APIC_MMIO_VIRT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+
+    let saved_flags = save_and_disable_interrupts();
+    for _ in 0..ICR_WAIT_MAX_SPINS {
+        if (apic_read(APIC_REG_ICR_LO) & ICR_DELIVERY_STATUS) == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    apic_write(APIC_REG_ICR_HI, target_lapic_id << 24);
+    apic_write(APIC_REG_ICR_LO, ICR_LEVEL_ASSERT | (vector as u32));
+    for _ in 0..ICR_WAIT_MAX_SPINS {
+        if (apic_read(APIC_REG_ICR_LO) & ICR_DELIVERY_STATUS) == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    restore_interrupts(saved_flags);
 }
 
 /// Sends End-Of-Interrupt (EOI) to the Local APIC.

@@ -4,7 +4,6 @@
 #![allow(dead_code)]
 
 use core::arch::asm;
-use core::cell::UnsafeCell;
 use core::mem::offset_of;
 
 use crate::arch::PerCpu;
@@ -58,21 +57,11 @@ const _: () = {
     assert!(offset_of!(CpuLocal, active_user_ctx) == 88);
 };
 
-struct SyncCpuLocal(UnsafeCell<CpuLocal>);
-unsafe impl Sync for SyncCpuLocal {}
-
-static BSP_CPU_LOCAL: SyncCpuLocal = SyncCpuLocal(UnsafeCell::new(CpuLocal::new(0)));
-
-/// Initializes BSP `CpuLocal` and binds `IA32_GS_BASE` (with `IA32_KERNEL_GS_BASE = 0`).
+/// Initializes BSP `CpuLocal` (`&CPUS[0]`) and binds `IA32_GS_BASE` (with `IA32_KERNEL_GS_BASE = 0`).
 ///
 /// Must be called after `gdt_idt::init()` so segment selector reloads cannot clobber `GS_BASE`.
 pub fn init_bsp() {
-    let ptr = BSP_CPU_LOCAL.0.get() as u64;
-    unsafe {
-        (*BSP_CPU_LOCAL.0.get()).self_ptr = ptr;
-        wrmsr(IA32_GS_BASE, ptr);
-        wrmsr(IA32_KERNEL_GS_BASE, 0);
-    }
+    super::smp::init_bsp_cpu();
 }
 
 /// Returns the current physical CPU's `PerCpu` record via `gs:[64]`.
@@ -206,6 +195,30 @@ pub fn enable_interrupts() {
 pub fn disable_interrupts() {
     unsafe {
         asm!("cli", options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Saves `RFLAGS` and masks maskable interrupts (`cli`).
+#[inline]
+pub fn save_and_disable_interrupts() -> u64 {
+    let rflags: u64;
+    unsafe {
+        asm!(
+            "pushfq",
+            "pop {0}",
+            "cli",
+            out(reg) rflags,
+            options(nomem)
+        );
+    }
+    rflags
+}
+
+/// Re-enables interrupts if `IF` (bit 9) was set in `saved_rflags`.
+#[inline]
+pub fn restore_interrupts(saved_rflags: u64) {
+    if (saved_rflags & (1 << 9)) != 0 {
+        enable_interrupts();
     }
 }
 

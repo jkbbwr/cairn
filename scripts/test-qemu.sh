@@ -103,6 +103,7 @@ EOF
                 qemu-system-x86_64
                 -M q35
                 -cpu qemu64,+fsgsbase
+                -smp 2
                 -m 256M
                 -display none
                 -serial stdio
@@ -118,6 +119,7 @@ EOF
             QEMU_CMD=(
                 qemu-system-riscv64
                 -M virt
+                -smp 2
                 -m 256M
                 -display none
                 -serial stdio
@@ -142,8 +144,8 @@ EOF
         echo "[cairn-test] FAIL ($ARCH): one or more userspace tests failed" >&2
         return 1
     fi
-    if ! grep -q "\[TEST-SUMMARY\] passed=[1-9][0-9]* failed=0" "$LOG_FILE"; then
-        echo "[cairn-test] FAIL ($ARCH): summary did not report failed=0" >&2
+    if ! grep -q "\[TEST-SUMMARY\] passed=5 failed=0 skipped=0" "$LOG_FILE"; then
+        echo "[cairn-test] FAIL ($ARCH): expected passed=5 failed=0 skipped=0 (full SMP+SQPOLL parity)" >&2
         return 1
     fi
     echo "[cairn-test] PASS ($ARCH): $(grep '\[TEST-SUMMARY\]' "$LOG_FILE" | tail -n 1)"
@@ -156,7 +158,7 @@ if [[ "$MODE" == "all" ]]; then
     run_arch x86_64
     run_arch riscv64
     echo ""
-    echo "[cairn-test] ALL HOST TESTS + AARCH64 (SMP+SQPOLL) + X86_64 + RISCV64 PASSED!"
+    echo "[cairn-test] ALL 44 HOST TESTS + AARCH64 + X86_64 + RISCV64 (ALL -smp 2, 5/5 PASS, 0 SKIP) PASSED!"
 else
     run_arch "$MODE"
 fi

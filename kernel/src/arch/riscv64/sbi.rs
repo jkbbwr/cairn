@@ -38,6 +38,14 @@ const FID_SRST_SYSTEM_RESET: u64 = 0;
 const SRST_TYPE_SHUTDOWN: u64 = 0;
 const SRST_REASON_NONE: u64 = 0;
 
+// SBI IPI Extension ("sPI").
+const EID_IPI: u64 = 0x73_5049;
+const FID_IPI_SEND_IPI: u64 = 0;
+
+// SBI RFENCE Extension ("RFNC").
+const EID_RFNC: u64 = 0x5246_4E43;
+const FID_RFNC_REMOTE_SFENCE_VMA: u64 = 1;
+
 /// Cached flags to avoid repeated fallback ecalls if an older OpenSBI lacks DBCN/TIME.
 static DBCN_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 static TIME_EXT_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
@@ -53,6 +61,26 @@ pub fn sbi_call(eid: u64, fid: u64, arg0: u64, arg1: u64, arg2: u64) -> SbiRet {
             inout("a0") arg0 => error,
             inout("a1") arg1 => value,
             in("a2") arg2,
+            in("a6") fid,
+            in("a7") eid,
+            options(nomem, nostack),
+        );
+    }
+    SbiRet { error, value }
+}
+
+/// Executes an SBI v0.2+ `ecall` with 4 arguments (`a0..a3`), `fid` in `a6`, `eid` in `a7`.
+#[inline]
+pub fn sbi_call4(eid: u64, fid: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> SbiRet {
+    let error: i64;
+    let value: i64;
+    unsafe {
+        asm!(
+            "ecall",
+            inout("a0") arg0 => error,
+            inout("a1") arg1 => value,
+            in("a2") arg2,
+            in("a3") arg3,
             in("a6") fid,
             in("a7") eid,
             options(nomem, nostack),
@@ -106,6 +134,42 @@ pub fn set_timer(stime_value: u64) {
         }
     }
     let _ = sbi_legacy_call(EID_LEGACY_SET_TIMER, stime_value);
+}
+
+/// Sends a supervisor software interrupt (IPI) to all harts in `hart_mask` starting at
+/// `hart_mask_base` via the OpenSBI IPI extension (`EID=0x735049, FID=0`).
+#[inline]
+pub fn send_ipi(hart_mask: u64, hart_mask_base: u64) -> Result<(), i64> {
+    let ret = sbi_call(EID_IPI, FID_IPI_SEND_IPI, hart_mask, hart_mask_base, 0);
+    if ret.error == SBI_SUCCESS {
+        Ok(())
+    } else {
+        Err(ret.error)
+    }
+}
+
+/// Instructs remote harts in `hart_mask` starting at `hart_mask_base` to execute `SFENCE.VMA`
+/// for `[start_addr, start_addr + size)` via the OpenSBI RFENCE extension (`EID=0x52464E43, FID=1`).
+#[inline]
+pub fn remote_sfence_vma(
+    hart_mask: u64,
+    hart_mask_base: u64,
+    start_addr: u64,
+    size: u64,
+) -> Result<(), i64> {
+    let ret = sbi_call4(
+        EID_RFNC,
+        FID_RFNC_REMOTE_SFENCE_VMA,
+        hart_mask,
+        hart_mask_base,
+        start_addr,
+        size,
+    );
+    if ret.error == SBI_SUCCESS {
+        Ok(())
+    } else {
+        Err(ret.error)
+    }
 }
 
 /// Powers off the system cleanly via SBI `SRST` (`EID=0x53525354, FID=0, SHUTDOWN`),

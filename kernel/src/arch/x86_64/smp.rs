@@ -1,0 +1,458 @@
+//! x86_64 SMP bring-up via Limine `MP_REQUEST`, per-CPU `IA32_GS_BASE` locals,
+//! Local APIC cross-core IPIs & TLB shootdowns, and monotonic TSC nanosecond clock.
+
+#![allow(dead_code)]
+
+use core::arch::{asm, global_asm};
+use core::cell::UnsafeCell;
+use core::mem::{align_of, offset_of, size_of};
+use core::ptr::addr_of_mut;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+
+use super::cpu::{CpuLocal, IA32_GS_BASE, IA32_KERNEL_GS_BASE, read_cr3, write_cr3, wrmsr};
+use crate::arch::{MAX_CPUS, PerCpu};
+use crate::boot::MpInfo;
+
+/// IDT vector used for general cross-core kernel IPIs.
+pub const IPI_VECTOR: u8 = 0x40;
+/// IDT vector used for cross-core TLB shootdown IPIs.
+pub const TLB_SHOOTDOWN_VECTOR: u8 = 0x41;
+
+/// Per-AP boot stack size (32 KiB, 16-byte aligned).
+const AP_STACK_SIZE: usize = 32 * 1024;
+/// Shift matching `AP_STACK_SIZE` (`1 << 15 == 32768`).
+const AP_STACK_SHIFT: usize = 15;
+
+/// Bounded wait timeout when bringing each secondary core online (500 ms).
+const AP_START_TIMEOUT_NS: u64 = 500_000_000;
+/// Fallback spin bound for AP bring-up wait loop.
+const AP_START_MAX_SPINS: u64 = 50_000_000;
+
+/// Bounded wait timeout for cross-core TLB shootdown acknowledgements (50 ms).
+const SHOOTDOWN_TIMEOUT_NS: u64 = 50_000_000;
+/// Fallback spin bound for TLB shootdown waits and lock acquisition.
+const SHOOTDOWN_MAX_SPINS: u64 = 5_000_000;
+
+/// Fallback TSC frequency (2000 MHz) when CPUID leaves `0x15` and `0x16` report 0.
+const DEFAULT_TSC_FREQ_HZ: u64 = 2_000_000_000;
+
+struct SyncCpuLocal(UnsafeCell<CpuLocal>);
+unsafe impl Sync for SyncCpuLocal {}
+
+/// Static per-CPU `CpuLocal` array indexed by logical `cpu_id` (`0..MAX_CPUS`).
+static CPUS: [SyncCpuLocal; MAX_CPUS] = {
+    let mut arr = [const { SyncCpuLocal(UnsafeCell::new(CpuLocal::new(0))) }; MAX_CPUS];
+    let mut i = 0;
+    while i < MAX_CPUS {
+        arr[i] = SyncCpuLocal(UnsafeCell::new(CpuLocal::new(i as u32)));
+        i += 1;
+    }
+    arr
+};
+
+/// Hardware Local APIC IDs indexed by logical `cpu_id`.
+static CPU_LAPIC_ID: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+
+/// Rust entry point invoked by each secondary core once arch bring-up completes.
+static AP_ENTRY_FN: AtomicUsize = AtomicUsize::new(0);
+
+/// Serializes cross-core TLB shootdowns so concurrent initiators do not clobber `SHOOTDOWN_ACK`.
+static SHOOTDOWN_LOCK: AtomicBool = AtomicBool::new(false);
+/// Number of remote CPUs that have acknowledged the active TLB shootdown IPI.
+static SHOOTDOWN_ACK: AtomicU32 = AtomicU32::new(0);
+
+/// Cached TSC frequency in Hz (`0` until detected).
+static TSC_FREQ_HZ: AtomicU64 = AtomicU64::new(0);
+/// High-water mark enforcing cross-core monotonic `monotonic_ns()`.
+static LAST_MONOTONIC_NS: AtomicU64 = AtomicU64::new(0);
+
+#[repr(C, align(16))]
+struct ApStack([u8; AP_STACK_SIZE]);
+
+/// 32 KiB 16-byte-aligned boot stacks for secondary CPUs (`AP_STACKS[cpu_id]`).
+#[unsafe(no_mangle)]
+static mut AP_STACKS: [ApStack; MAX_CPUS] = [const { ApStack([0u8; AP_STACK_SIZE]) }; MAX_CPUS];
+
+const _: () = {
+    assert!(offset_of!(MpInfo, extra_argument) == 24);
+    assert!(size_of::<ApStack>() == AP_STACK_SIZE);
+    assert!(AP_STACK_SIZE == (1usize << AP_STACK_SHIFT));
+    assert!(align_of::<ApStack>() == 16);
+};
+
+global_asm!(
+    ".section .text, \"ax\"",
+    ".balign 16",
+    ".global cairn_x86_64_ap_entry",
+    "cairn_x86_64_ap_entry:",
+    // Mask interrupts and clear DF before switching stacks or entering Rust.
+    "    cli",
+    "    cld",
+    // Enable SSE/FXSR (CR0: clear EM[2], set MP[1]; CR4: set OSFXSR[9] | OSXMMEXCPT[10])
+    // so compiler-emitted SSE2 instructions never trigger #UD.
+    "    mov rax, cr0",
+    "    and ax, 0xfffb",
+    "    or  ax, 0x0002",
+    "    mov cr0, rax",
+    "    mov rax, cr4",
+    "    or  ax, 0x0600",
+    "    mov cr4, rax",
+    // Load logical cpu_id from MpInfo.extra_argument (byte offset 24).
+    "    mov rdi, [rdi + 24]",
+    // Compute RSP = &AP_STACKS[cpu_id] top = &AP_STACKS + (cpu_id + 1) * 32768, 16-byte aligned.
+    "    mov rax, rdi",
+    "    add rax, 1",
+    "    shl rax, 15",
+    "    lea rsp, [rip + AP_STACKS]",
+    "    add rsp, rax",
+    "    and rsp, -16",
+    // Clear frame pointer and enter Rust AP bring-up with rdi = cpu_id.
+    "    xor rbp, rbp",
+    "    call cairn_x86_64_ap_rust_entry",
+    "1:  cli",
+    "    hlt",
+    "    jmp 1b",
+);
+
+unsafe extern "C" {
+    fn cairn_x86_64_ap_entry(mp_info: *const MpInfo) -> !;
+}
+
+#[inline]
+fn cpu_per_cpu(cpu_idx: usize) -> &'static PerCpu {
+    unsafe { &(*CPUS[cpu_idx].0.get()).per_cpu }
+}
+
+/// Initializes `CPUS[cpu_idx].self_ptr` and binds `IA32_GS_BASE` on the calling CPU.
+#[inline]
+fn bind_cpu_local(cpu_idx: usize) {
+    let raw = CPUS[cpu_idx].0.get();
+    let ptr = raw as u64;
+    unsafe {
+        addr_of_mut!((*raw).self_ptr).write(ptr);
+        wrmsr(IA32_GS_BASE, ptr);
+        wrmsr(IA32_KERNEL_GS_BASE, 0);
+    }
+}
+
+/// Executes `cpuid` for `(leaf, subleaf)` while preserving LLVM-reserved `rbx`.
+#[inline]
+fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+    let eax: u32;
+    let ebx_64: u64;
+    let ecx: u32;
+    let edx: u32;
+    unsafe {
+        asm!(
+            "mov {tmp}, rbx",
+            "cpuid",
+            "xchg {tmp}, rbx",
+            inout("eax") leaf => eax,
+            tmp = out(reg) ebx_64,
+            inout("ecx") subleaf => ecx,
+            out("edx") edx,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    (eax, ebx_64 as u32, ecx, edx)
+}
+
+/// Detects TSC frequency in Hz from CPUID leaf `0x15` (TSC/crystal clock) or leaf `0x16`
+/// (processor base MHz), falling back to `DEFAULT_TSC_FREQ_HZ` (2000 MHz).
+fn detect_tsc_freq_hz() -> u64 {
+    let (max_leaf, _, _, _) = cpuid(0, 0);
+
+    if max_leaf >= 0x15 {
+        let (denom, numer, crystal_hz, _) = cpuid(0x15, 0);
+        if denom != 0 && numer != 0 && crystal_hz != 0 {
+            let hz = (((crystal_hz as u128) * (numer as u128)) / (denom as u128)) as u64;
+            if hz != 0 {
+                return hz;
+            }
+        }
+    }
+
+    if max_leaf >= 0x16 {
+        let (base_mhz, _, _, _) = cpuid(0x16, 0);
+        let mhz = (base_mhz & 0xFFFF) as u64;
+        if mhz != 0 {
+            return mhz * 1_000_000;
+        }
+    }
+
+    DEFAULT_TSC_FREQ_HZ
+}
+
+#[inline]
+fn tsc_freq_hz() -> u64 {
+    let cached = TSC_FREQ_HZ.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    let detected = detect_tsc_freq_hz();
+    TSC_FREQ_HZ.store(detected, Ordering::Relaxed);
+    detected
+}
+
+#[inline]
+fn read_tsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        asm!(
+            "lfence",
+            "rdtsc",
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+/// Rust secondary-CPU initialization invoked from `cairn_x86_64_ap_entry`.
+#[unsafe(no_mangle)]
+extern "C" fn cairn_x86_64_ap_rust_entry(cpu_id: u64) -> ! {
+    let cpu_idx = cpu_id as usize;
+    if cpu_idx == 0 || cpu_idx >= MAX_CPUS {
+        loop {
+            super::cpu::disable_interrupts();
+            super::cpu::wait_for_interrupt();
+        }
+    }
+
+    // Enable EFER.NXE before loading the kernel PML4 (which marks MMIO pages NX).
+    super::vspace::ensure_nxe();
+    let kcr3 = super::vspace::kernel_cr3();
+    if kcr3 != 0 {
+        unsafe {
+            write_cr3(kcr3);
+        }
+    }
+
+    // Load shared kernel GDT (without reloading BSP's busy TSS) and shared kernel IDT.
+    super::gdt_idt::init_ap();
+
+    // Must run after GDT segment reload so `mov gs, ax` does not clear `IA32_GS_BASE`.
+    bind_cpu_local(cpu_idx);
+
+    // Enable this AP's Local APIC (SVR = 0x1FF, TPR = 0) without touching the 8259 PIC.
+    super::apic::init_ap();
+    CPU_LAPIC_ID[cpu_idx].store(super::apic::lapic_id(), Ordering::Release);
+
+    // Enable interrupts before announcing online so IPIs and TLB shootdowns are serviced immediately.
+    super::cpu::enable_interrupts();
+    cpu_per_cpu(cpu_idx).online.store(1, Ordering::Release);
+
+    // Jump to the registered secondary-CPU entry function.
+    let entry_addr = AP_ENTRY_FN.load(Ordering::Acquire);
+    if entry_addr != 0 {
+        let entry: fn(u32) -> ! = unsafe { core::mem::transmute(entry_addr) };
+        entry(cpu_id as u32);
+    }
+
+    loop {
+        super::cpu::wait_for_interrupt();
+    }
+}
+
+/// Binds `&CPUS[0]` into `IA32_GS_BASE`, records BSP's initial Local APIC ID, caches
+/// TSC frequency, and marks `CPUS[0]` online.
+///
+/// Must be called after `gdt_idt::init()` so segment selector reloads cannot clobber `GS_BASE`.
+pub fn init_bsp_cpu() {
+    bind_cpu_local(0);
+    let (_, ebx, _, _) = cpuid(1, 0);
+    let initial_lapic_id = (ebx >> 24) & 0xFF;
+    CPU_LAPIC_ID[0].store(initial_lapic_id, Ordering::Release);
+    let _ = tsc_freq_hz();
+    cpu_per_cpu(0).online.store(1, Ordering::Release);
+}
+
+/// Updates BSP's recorded hardware Local APIC ID once the Local APIC is active.
+pub fn record_bsp_lapic_id(lapic_id: u32) {
+    CPU_LAPIC_ID[0].store(lapic_id, Ordering::Release);
+}
+
+/// Returns a reference to logical CPU `cpu_id`'s `PerCpu` record, if in range.
+#[inline]
+pub fn cpu_by_id(cpu_id: usize) -> Option<&'static PerCpu> {
+    CPUS.get(cpu_id)
+        .map(|c| unsafe { &(*c.0.get()).per_cpu })
+}
+
+/// Returns the total number of CPUs currently marked online (including BSP).
+pub fn online_cpu_count() -> u32 {
+    let mut count = 0u32;
+    for slot in &CPUS {
+        let per_cpu = unsafe { &(*slot.0.get()).per_cpu };
+        if per_cpu.online.load(Ordering::Acquire) != 0 {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Brings up all secondary CPUs reported by Limine's `MP_REQUEST` and invokes `ap_entry_fn(cpu_id)`
+/// on each launched core.
+///
+/// Returns the number of secondary CPUs that came online (excluding BSP).
+pub fn start_secondary_cpus(ap_entry_fn: fn(u32) -> !) -> u32 {
+    if cpu_per_cpu(0).online.load(Ordering::Acquire) == 0 {
+        init_bsp_cpu();
+    }
+
+    AP_ENTRY_FN.store(ap_entry_fn as usize, Ordering::Release);
+
+    let Some(resp) = crate::boot::MP_REQUEST.response() else {
+        return 0;
+    };
+
+    let bsp_lapic_id = resp.bsp_id;
+    CPU_LAPIC_ID[0].store(bsp_lapic_id, Ordering::Release);
+
+    let mut next_cpu_id = 1usize;
+    let mut started = 0u32;
+
+    for mp in resp.cpus() {
+        if mp.lapic_id == bsp_lapic_id {
+            continue;
+        }
+        if next_cpu_id >= MAX_CPUS {
+            break;
+        }
+
+        let cpu_id = next_cpu_id;
+        next_cpu_id += 1;
+
+        CPU_LAPIC_ID[cpu_id].store(mp.lapic_id, Ordering::Release);
+        mp.extra_argument.store(cpu_id as u64, Ordering::Release);
+        fence(Ordering::SeqCst);
+        mp.goto_addr.store(
+            cairn_x86_64_ap_entry as *const () as *mut (),
+            Ordering::Release,
+        );
+
+        // Wait with a bounded timeout for the AP to finish arch init and set online = 1.
+        let start_ns = monotonic_ns();
+        let mut spins = 0u64;
+        while cpu_per_cpu(cpu_id).online.load(Ordering::Acquire) == 0 {
+            core::hint::spin_loop();
+            spins += 1;
+            if monotonic_ns().saturating_sub(start_ns) >= AP_START_TIMEOUT_NS
+                || spins >= AP_START_MAX_SPINS
+            {
+                break;
+            }
+        }
+
+        if cpu_per_cpu(cpu_id).online.load(Ordering::Acquire) != 0 {
+            started += 1;
+        }
+    }
+
+    started
+}
+
+/// Sends a cross-core `IPI_VECTOR` (`0x40`) interrupt to logical CPU `target_cpu_id`.
+pub fn send_ipi(target_cpu_id: u32) {
+    let idx = target_cpu_id as usize;
+    if idx >= MAX_CPUS || cpu_per_cpu(idx).online.load(Ordering::Acquire) == 0 {
+        return;
+    }
+
+    let lapic_id = CPU_LAPIC_ID[idx].load(Ordering::Acquire);
+    super::apic::send_ipi_vector(lapic_id, IPI_VECTOR);
+}
+
+/// Records receipt of an `IPI_VECTOR` (`0x40`) interrupt on the current CPU.
+#[inline]
+pub fn handle_ipi() {
+    super::cpu::current_cpu()
+        .ipi_count
+        .fetch_add(1, Ordering::Release);
+}
+
+/// Handles a `TLB_SHOOTDOWN_VECTOR` (`0x41`) interrupt on the current CPU by reloading
+/// `CR3` and acknowledging completion to the shootdown initiator.
+#[inline]
+pub fn handle_tlb_shootdown() {
+    let cr3 = read_cr3();
+    unsafe {
+        write_cr3(cr3);
+    }
+    SHOOTDOWN_ACK.fetch_add(1, Ordering::Release);
+}
+
+/// Flushes local TLB via `CR3` reload and, when multiple CPUs are online, broadcasts
+/// `TLB_SHOOTDOWN_VECTOR` (`0x41`) to all other online CPUs and waits (bounded) for acks.
+pub fn tlb_shootdown_all() {
+    let cr3 = read_cr3();
+    unsafe {
+        write_cr3(cr3);
+    }
+
+    if online_cpu_count() <= 1 {
+        return;
+    }
+
+    let mut lock_spins = 0u64;
+    let mut locked = false;
+    while lock_spins < SHOOTDOWN_MAX_SPINS {
+        if SHOOTDOWN_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            locked = true;
+            break;
+        }
+        core::hint::spin_loop();
+        lock_spins += 1;
+    }
+
+    if !locked {
+        return;
+    }
+
+    SHOOTDOWN_ACK.store(0, Ordering::Release);
+    let me = super::cpu::current_cpu().cpu_id as usize;
+    let mut expected = 0u32;
+
+    for cpu_id in 0..MAX_CPUS {
+        if cpu_id == me {
+            continue;
+        }
+        if cpu_per_cpu(cpu_id).online.load(Ordering::Acquire) != 0 {
+            let lapic_id = CPU_LAPIC_ID[cpu_id].load(Ordering::Acquire);
+            expected += 1;
+            super::apic::send_ipi_vector(lapic_id, TLB_SHOOTDOWN_VECTOR);
+        }
+    }
+
+    if expected > 0 {
+        let start_ns = monotonic_ns();
+        let mut spins = 0u64;
+        while SHOOTDOWN_ACK.load(Ordering::Acquire) < expected {
+            core::hint::spin_loop();
+            spins += 1;
+            if monotonic_ns().saturating_sub(start_ns) >= SHOOTDOWN_TIMEOUT_NS
+                || spins >= SHOOTDOWN_MAX_SPINS
+            {
+                break;
+            }
+        }
+    }
+
+    SHOOTDOWN_LOCK.store(false, Ordering::Release);
+}
+
+/// Returns monotonic elapsed nanoseconds derived from `rdtsc` and CPUID `0x15`/`0x16`
+/// TSC frequency (with 2000 MHz fallback).
+#[inline]
+pub fn monotonic_ns() -> u64 {
+    let tsc = read_tsc();
+    let freq = tsc_freq_hz();
+    let raw_ns = (((tsc as u128) * 1_000_000_000u128) / (freq as u128)) as u64;
+    let prev = LAST_MONOTONIC_NS.fetch_max(raw_ns, Ordering::AcqRel);
+    if raw_ns >= prev { raw_ns } else { prev }
+}

@@ -1,25 +1,19 @@
 //! RISC-V 64-bit per-CPU locals (`tp`), interrupt masking (`sstatus.SIE`), `rdtime`, and shutdown.
 
 use core::arch::asm;
-use core::sync::atomic::Ordering;
 
 use crate::arch::PerCpu;
 
 /// Standard QEMU `virt` RISC-V timebase frequency (10 MHz).
 pub const TIMER_FREQ_HZ: u64 = 10_000_000;
 
-static BSP_CPU: PerCpu = PerCpu::new(0);
-
 /// Binds the BSP [`PerCpu`] record into the `tp` (`x4`) register.
+#[allow(dead_code)]
 pub fn init_bsp() {
-    BSP_CPU.online.store(1, Ordering::Release);
-    let ptr = (&raw const BSP_CPU) as u64;
-    unsafe {
-        asm!("mv tp, {0}", in(reg) ptr, options(nomem, nostack));
-    }
+    super::smp::init_bsp_cpu();
 }
 
-/// Returns the current physical hart's [`PerCpu`] record via `tp` (falling back to `BSP_CPU`).
+/// Returns the current physical hart's [`PerCpu`] record via `tp` (falling back to `CPUS[0]`).
 #[inline]
 pub fn current_cpu() -> &'static PerCpu {
     let ptr: u64;
@@ -27,7 +21,7 @@ pub fn current_cpu() -> &'static PerCpu {
         asm!("mv {0}, tp", out(reg) ptr, options(nomem, nostack));
     }
     if ptr == 0 {
-        &BSP_CPU
+        super::smp::bsp_cpu()
     } else {
         unsafe { &*(ptr as *const PerCpu) }
     }

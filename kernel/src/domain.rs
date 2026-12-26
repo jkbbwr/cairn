@@ -900,14 +900,19 @@ impl KernelRuntime {
             }
         }
 
+        let mut tore_down_domain = false;
         for did in revoked_domains {
             if let Some(didx) = self.find_domain_idx(did) {
                 if did != self.domains[domain_idx].id {
                     self.domains[didx].sqpoll_enabled = false;
                     sqpoll::unregister_domain(did);
                     self.domains[didx].state = VCoreState::Dead;
+                    tore_down_domain = true;
                 }
             }
+        }
+        if tore_down_domain {
+            crate::arch::tlb_shootdown_all();
         }
         for qid in revoked_quotas {
             let _ = self.quotas.revoke(qid, force_cascade);

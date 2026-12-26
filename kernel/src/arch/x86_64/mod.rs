@@ -5,6 +5,7 @@ pub mod apic;
 pub mod cpu;
 pub mod gdt_idt;
 pub mod serial;
+pub mod smp;
 pub mod user;
 pub mod vspace;
 
@@ -18,6 +19,8 @@ pub use cpu::{current_cpu, disable_interrupts, enable_interrupts, shutdown, wait
 #[allow(unused_imports)]
 pub use cpu::shutdown_with_code;
 pub use serial::console_write_byte;
+#[allow(unused_imports)]
+pub use smp::{monotonic_ns, online_cpu_count, send_ipi, start_secondary_cpus, tlb_shootdown_all};
 
 /// 64 KiB 16-byte-aligned early boot stack for BSP.
 #[repr(C, align(16))]
@@ -73,12 +76,4 @@ pub fn early_init(hhdm_offset: u64, kernel_phys_base: u64, kernel_virt_base: u64
 /// Masks the legacy 8259 PIC, enables the Local APIC, and starts the periodic APIC timer.
 pub fn init_irq_and_timer() {
     apic::init();
-}
-
-pub fn online_cpu_count() -> u32 {
-    1
-}
-
-pub fn start_secondary_cpus(_ap_entry: fn(u32) -> !) -> u32 {
-    0
 }

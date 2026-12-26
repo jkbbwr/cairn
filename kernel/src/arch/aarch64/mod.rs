@@ -15,7 +15,7 @@ use core::arch::global_asm;
 pub const ARCH_NAME: &str = "aarch64";
 
 pub use cpu::{current_cpu, disable_interrupts, enable_interrupts, shutdown, wait_for_interrupt};
-pub use smp::{online_cpu_count, start_secondary_cpus};
+pub use smp::{monotonic_ns, online_cpu_count, send_ipi, start_secondary_cpus, tlb_shootdown_all};
 pub use timer::timer_freq_hz;
 pub use uart::console_write_byte;
 

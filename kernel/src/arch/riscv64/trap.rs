@@ -17,6 +17,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 /// `scause` interrupt flag bit (bit 63 on RV64).
 pub const SCAUSE_INTERRUPT_BIT: u64 = 1u64 << 63;
+/// `scause` value for Supervisor Software Interrupt (`interrupt=1, code=1`).
+pub const SCAUSE_SUPERVISOR_SOFTWARE: u64 = SCAUSE_INTERRUPT_BIT | 1;
 /// `scause` value for Supervisor Timer Interrupt (`interrupt=1, code=5`).
 pub const SCAUSE_SUPERVISOR_TIMER: u64 = SCAUSE_INTERRUPT_BIT | 5;
 
@@ -201,8 +203,13 @@ extern "C" fn cairn_s_trap_handler(tf: &mut TrapFrame) {
         return;
     }
 
+    if tf.scause == SCAUSE_SUPERVISOR_SOFTWARE {
+        super::smp::handle_ipi();
+        return;
+    }
+
     if (tf.scause & SCAUSE_INTERRUPT_BIT) != 0 {
-        // Ignore unexpected supervisor software/external IRQs gracefully.
+        // Ignore unexpected supervisor external IRQs gracefully.
         return;
     }
 

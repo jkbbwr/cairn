@@ -2,6 +2,7 @@
 
 pub mod cpu;
 pub mod sbi;
+pub mod smp;
 pub mod trap;
 pub mod user;
 pub mod vspace;
@@ -15,6 +16,10 @@ pub use cpu::{
     wait_for_interrupt,
 };
 pub use sbi::console_write_byte;
+#[allow(unused_imports)]
+pub use smp::{
+    monotonic_ns, online_cpu_count, send_ipi, start_secondary_cpus, tlb_shootdown_all,
+};
 
 /// 64 KiB 16-byte-aligned early boot stack for BSP.
 #[repr(C, align(16))]
@@ -53,7 +58,7 @@ global_asm!(
 
 /// Initializes BSP per-CPU `tp`, captures boot `satp` paging mode (Sv39/Sv48), and installs `stvec`.
 pub fn early_init(_hhdm_offset: u64, _kernel_phys_base: u64, _kernel_virt_base: u64) {
-    cpu::init_bsp();
+    smp::init_bsp_cpu();
     vspace::init();
     trap::install();
 }
@@ -61,14 +66,6 @@ pub fn early_init(_hhdm_offset: u64, _kernel_phys_base: u64, _kernel_virt_base: 
 /// Arms the 10 ms OpenSBI supervisor timer tick and enables `sie.STIE`.
 pub fn init_irq_and_timer() {
     trap::init_timer(10);
-}
-
-pub fn online_cpu_count() -> u32 {
-    1
-}
-
-pub fn start_secondary_cpus(_ap_entry: fn(u32) -> !) -> u32 {
-    0
 }
 
 pub fn shutdown_with_code(_code: u32) -> ! {

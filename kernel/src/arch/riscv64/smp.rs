@@ -1,0 +1,308 @@
+//! RISC-V 64-bit SMP bring-up via Limine `MP_REQUEST`, per-hart `tp` locals,
+//! OpenSBI IPI (`sPI`) and remote TLB shootdown (`RFNC`), and monotonic nanosecond clock.
+
+#![allow(dead_code)]
+
+use core::arch::{asm, global_asm};
+use core::mem::{align_of, offset_of, size_of};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+
+use crate::arch::{MAX_CPUS, PerCpu};
+use crate::boot::MpInfo;
+
+/// Per-AP boot stack size (32 KiB, 16-byte aligned).
+const AP_STACK_SIZE: usize = 32 * 1024;
+/// Shift matching `AP_STACK_SIZE` (`1 << 15 == 32768`).
+const AP_STACK_SHIFT: usize = 15;
+
+/// Bounded wait timeout when bringing each secondary hart online (500 ms in `rdtime` ticks).
+const AP_START_TIMEOUT_TICKS: u64 = super::cpu::TIMER_FREQ_HZ / 2;
+
+/// Static per-hart state array indexed by logical `cpu_id` (`0..MAX_CPUS`).
+static CPUS: [PerCpu; MAX_CPUS] = {
+    let mut arr = [const { PerCpu::new(0) }; MAX_CPUS];
+    let mut i = 0;
+    while i < MAX_CPUS {
+        arr[i] = PerCpu::new(i as u32);
+        i += 1;
+    }
+    arr
+};
+
+/// Hardware RISC-V `hartid` values indexed by logical `cpu_id`.
+static CPU_HARTID: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Rust entry point invoked by each secondary hart once arch bring-up completes.
+static AP_ENTRY_FN: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(C, align(16))]
+struct ApStack([u8; AP_STACK_SIZE]);
+
+/// 32 KiB 16-byte-aligned boot stacks for secondary harts (`AP_STACKS[cpu_id]`).
+#[unsafe(no_mangle)]
+static mut AP_STACKS: [ApStack; MAX_CPUS] = [const { ApStack([0u8; AP_STACK_SIZE]) }; MAX_CPUS];
+
+const _: () = {
+    assert!(MAX_CPUS <= 32);
+    assert!(offset_of!(MpInfo, processor_id) == 0);
+    assert!(offset_of!(MpInfo, hartid) == 8);
+    assert!(offset_of!(MpInfo, _resvd1) == 16);
+    assert!(offset_of!(MpInfo, goto_addr) == 24);
+    assert!(offset_of!(MpInfo, extra_argument) == 32);
+    assert!(size_of::<ApStack>() == AP_STACK_SIZE);
+    assert!(AP_STACK_SIZE == (1usize << AP_STACK_SHIFT));
+    assert!(align_of::<ApStack>() == 16);
+};
+
+global_asm!(
+    ".section .text, \"ax\"",
+    ".balign 4",
+    ".global cairn_riscv64_ap_entry",
+    "cairn_riscv64_ap_entry:",
+    // Mask sstatus.SIE, zero sie, and establish S-mode invariant sscratch == 0.
+    "csrci sstatus, 2",
+    "csrw sie, zero",
+    "csrw sscratch, zero",
+    "mv tp, zero",
+    // Clear sstatus.SUM (bit 18) and set sstatus.FS = Initial (0b01 << 13).
+    "li t0, (1 << 18) | (3 << 13)",
+    "csrc sstatus, t0",
+    "li t0, 1 << 13",
+    "csrs sstatus, t0",
+    // Load logical cpu_id from MpInfo.extra_argument (byte offset 32).
+    "ld t0, 32(a0)",
+    // Compute SP = &AP_STACKS[cpu_id] top = &AP_STACKS + (cpu_id + 1) * 32768.
+    "addi t1, t0, 1",
+    "slli t1, t1, 15",
+    ".option push",
+    ".option norelax",
+    "la t2, AP_STACKS",
+    ".option pop",
+    "add sp, t2, t1",
+    // Clear frame pointer and enter Rust AP bring-up with a0 = cpu_id.
+    "mv s0, zero",
+    "mv a0, t0",
+    "call cairn_riscv64_ap_rust_entry",
+    "1: wfi",
+    "j 1b",
+);
+
+unsafe extern "C" {
+    fn cairn_riscv64_ap_entry(mp_info: *const MpInfo) -> !;
+}
+
+/// Rust secondary-hart initialization invoked from `cairn_riscv64_ap_entry`.
+#[unsafe(no_mangle)]
+extern "C" fn cairn_riscv64_ap_rust_entry(cpu_id: u64) -> ! {
+    let cpu_idx = cpu_id as usize;
+    if cpu_idx == 0 || cpu_idx >= MAX_CPUS {
+        loop {
+            super::cpu::wait_for_interrupt();
+        }
+    }
+
+    // Bind &CPUS[cpu_id] into tp (x4).
+    let percpu_ptr = (&CPUS[cpu_idx] as *const PerCpu) as u64;
+    unsafe {
+        asm!("mv tp, {0}", in(reg) percpu_ptr, options(nomem, nostack));
+    }
+
+    // Install S-mode trap vector (stvec) and enforce sscratch == 0.
+    super::trap::install();
+
+    // Clear any stale software interrupt pending bit, enable sie.SSIE (bit 1),
+    // and unmask sstatus.SIE so this AP receives OpenSBI IPIs while polling SQPOLL.
+    unsafe {
+        asm!("csrci sip, 2", "csrsi sie, 2", options(nomem, nostack));
+    }
+    super::cpu::enable_interrupts();
+
+    // Announce online status to BSP.
+    CPUS[cpu_idx].online.store(1, Ordering::Release);
+
+    // Jump to the registered secondary-hart entry function.
+    let entry_addr = AP_ENTRY_FN.load(Ordering::Acquire);
+    if entry_addr != 0 {
+        let entry: fn(u32) -> ! = unsafe { core::mem::transmute(entry_addr) };
+        entry(cpu_id as u32);
+    }
+
+    loop {
+        super::cpu::wait_for_interrupt();
+    }
+}
+
+/// Binds `&CPUS[0]` into `tp`, records BSP's `hartid` from Limine's `MP_REQUEST`,
+/// and marks `CPUS[0]` online.
+pub fn init_bsp_cpu() {
+    let ptr = (&CPUS[0] as *const PerCpu) as u64;
+    unsafe {
+        asm!("mv tp, {0}", in(reg) ptr, options(nomem, nostack));
+    }
+
+    let bsp_hartid = crate::boot::MP_REQUEST
+        .response()
+        .map(|r| r.bsp_id)
+        .unwrap_or(0);
+    CPU_HARTID[0].store(bsp_hartid, Ordering::Release);
+    CPUS[0].online.store(1, Ordering::Release);
+}
+
+/// Returns a reference to the BSP `PerCpu` record (`CPUS[0]`).
+#[inline]
+pub fn bsp_cpu() -> &'static PerCpu {
+    &CPUS[0]
+}
+
+/// Returns a reference to logical CPU `cpu_id`'s `PerCpu` record, if in range.
+#[inline]
+pub fn cpu_by_id(cpu_id: usize) -> Option<&'static PerCpu> {
+    CPUS.get(cpu_id)
+}
+
+/// Returns the total number of harts currently marked online (including BSP).
+pub fn online_cpu_count() -> u32 {
+    let mut count = 0u32;
+    for cpu in &CPUS {
+        if cpu.online.load(Ordering::Acquire) != 0 {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Brings up all secondary harts reported by Limine's `MP_REQUEST` and invokes `ap_entry_fn(cpu_id)`
+/// on each launched hart.
+///
+/// Returns the number of secondary harts that came online (excluding BSP).
+pub fn start_secondary_cpus(ap_entry_fn: fn(u32) -> !) -> u32 {
+    if CPUS[0].online.load(Ordering::Acquire) == 0 {
+        init_bsp_cpu();
+    }
+
+    // Ensure BSP can also receive OpenSBI Supervisor Software Interrupts (IPIs).
+    unsafe {
+        asm!("csrci sip, 2", "csrsi sie, 2", options(nomem, nostack));
+    }
+
+    AP_ENTRY_FN.store(ap_entry_fn as usize, Ordering::Release);
+
+    let Some(resp) = crate::boot::MP_REQUEST.response() else {
+        return 0;
+    };
+
+    let bsp_hartid = resp.bsp_id;
+    CPU_HARTID[0].store(bsp_hartid, Ordering::Release);
+
+    let mut next_cpu_id = 1usize;
+    let mut started = 0u32;
+
+    for mp in resp.cpus() {
+        if mp.hartid == bsp_hartid {
+            continue;
+        }
+        if next_cpu_id >= MAX_CPUS {
+            break;
+        }
+
+        let cpu_id = next_cpu_id;
+        next_cpu_id += 1;
+
+        CPU_HARTID[cpu_id].store(mp.hartid, Ordering::Release);
+        mp.extra_argument.store(cpu_id as u64, Ordering::Release);
+        fence(Ordering::SeqCst);
+        mp.goto_addr.store(
+            cairn_riscv64_ap_entry as *const () as *mut (),
+            Ordering::Release,
+        );
+
+        // Wait with a bounded `rdtime` timeout for the AP to complete arch init and set online = 1.
+        let start_ticks = super::cpu::rdtime();
+        while CPUS[cpu_id].online.load(Ordering::Acquire) == 0 {
+            core::hint::spin_loop();
+            if super::cpu::rdtime().wrapping_sub(start_ticks) >= AP_START_TIMEOUT_TICKS {
+                break;
+            }
+        }
+
+        if CPUS[cpu_id].online.load(Ordering::Acquire) != 0 {
+            started += 1;
+        }
+    }
+
+    started
+}
+
+/// Sends an OpenSBI Supervisor Software Interrupt (IPI) to logical CPU `target_cpu_id`.
+pub fn send_ipi(target_cpu_id: u32) {
+    let idx = target_cpu_id as usize;
+    if idx >= MAX_CPUS || CPUS[idx].online.load(Ordering::Acquire) == 0 {
+        return;
+    }
+
+    let hartid = CPU_HARTID[idx].load(Ordering::Acquire);
+    let _ = super::sbi::send_ipi(1, hartid);
+}
+
+/// Clears `sip.SSIP` (bit 1) and records receipt of an OpenSBI IPI on the current hart.
+#[inline]
+pub fn handle_ipi() {
+    unsafe {
+        asm!("csrci sip, 2", options(nomem, nostack));
+    }
+    super::cpu::current_cpu()
+        .ipi_count
+        .fetch_add(1, Ordering::Release);
+}
+
+/// Issues a remote full-range `SFENCE.VMA` via OpenSBI `RFNC` across all other online harts
+/// and flushes the local hart's TLB with `sfence.vma`.
+pub fn tlb_shootdown_all() {
+    let my_cpu_id = super::cpu::current_cpu().cpu_id as usize;
+
+    // Batch other online harts into 64-hart base windows so contiguous hart IDs
+    // (0..63 on QEMU virt) require only a single OpenSBI RFENCE ecall.
+    let mut handled = 0u32;
+    for i in 0..MAX_CPUS {
+        if i == my_cpu_id || (handled & (1u32 << i)) != 0 {
+            continue;
+        }
+        if CPUS[i].online.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+
+        let base = CPU_HARTID[i].load(Ordering::Acquire);
+        let mut hart_mask = 1u64;
+        handled |= 1u32 << i;
+
+        for j in (i + 1)..MAX_CPUS {
+            if j == my_cpu_id || (handled & (1u32 << j)) != 0 {
+                continue;
+            }
+            if CPUS[j].online.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let h = CPU_HARTID[j].load(Ordering::Acquire);
+            if let Some(delta) = h.checked_sub(base) {
+                if delta < 64 {
+                    hart_mask |= 1u64 << delta;
+                    handled |= 1u32 << j;
+                }
+            }
+        }
+
+        let _ = super::sbi::remote_sfence_vma(hart_mask, base, 0, u64::MAX);
+    }
+
+    unsafe {
+        asm!("sfence.vma", options(nomem, nostack));
+    }
+}
+
+/// Returns monotonic elapsed nanoseconds derived from `rdtime()` / `TIMER_FREQ_HZ`
+/// using `u128` intermediate arithmetic to avoid overflow.
+#[inline]
+pub fn monotonic_ns() -> u64 {
+    ((super::cpu::rdtime() as u128 * 1_000_000_000u128) / (super::cpu::TIMER_FREQ_HZ as u128))
+        as u64
+}
