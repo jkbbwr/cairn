@@ -25,12 +25,16 @@
 
 extern crate alloc;
 
+pub mod async_mod;
 pub mod error;
 #[doc(hidden)]
 pub mod rt;
 pub mod std_mod;
 
-/// Idiomatic high-level Cairn standard library (`cairn::std::{io, env, fs, store, net, sys, time, process, cap, alloc}`).
+/// Native `#![no_std]` async task runtime (`cairn::task::{block_on, spawn, yield_now, ...}`).
+pub use async_mod as task;
+
+/// Idiomatic high-level Cairn standard library (`cairn::std::{io, env, fs, store, net, sys, time, process, thread, cap, alloc}`).
 pub use std_mod as std;
 
 /// Attribute macro marking a Cairn OS userspace application entry point (`#[cairn::main]`).

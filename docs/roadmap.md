@@ -20,4 +20,10 @@ All 15 queued userland, subsystem, and architectural upgrades have been implemen
 15. **Direct `booti` / OpenSBI `-kernel` Boot (`aarch64` & `riscv64`)** — bootloader-neutral `kernel/src/boot/{mod,limine,direct}.rs`, ARM64 `Image` + PSCI `CPU_ON`, RISC-V OpenSBI + SBI HSM `hart_start`, and `scripts/test-qemu-direct.sh` (<0.11s kernel boot, ~1.3s full SMP bringup without EDK2/Limine).
 
 ## Future Notes
+- **Layer-2 Dynamic `glibc` Support (`userspace/linux-emu`, zero kernel changes)**:
+  - Static `glibc`: ensure `uname.release >= "5.15.0"`, return `-ENOSYS` for `rseq`, add `statx` + single-thread `futex` stub, and populate `AT_HWCAP`/`AT_PLATFORM`/`AT_EXECFN` in `auxv`.
+  - Dynamic `glibc` (`PT_INTERP = /lib/ld-linux-*.so.*`):
+    1. Load both the guest ELF and `ld-linux.so` into `GuestMem`, pass `AT_BASE = ld_so_base` + `AT_ENTRY = guest_entry`, and transfer control to `ld-linux.so` (which handles all `.so` loading, symbols, and `IFUNC` relocations itself).
+    2. Add file-backed `mmap(fd, offset)` + `MAP_FIXED` + `pread64` in `GuestMem` so `ld-linux.so` can map `libc.so.6` and shared libraries from `/ext4/lib/` or a sealed immutable `cairn-store` sysroot installed via `stone`.
+    3. For multi-threaded glibc apps, map Linux `clone(CLONE_THREAD | CLONE_VM | CLONE_SETTLS)` + `futex` onto Cairn's existing `OP_VCORE_CREATE` / `OP_VCORE_START`.
 - See [formal-verification.md](formal-verification.md) for the Kani / Loom / GenMC verification plan.

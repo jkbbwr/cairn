@@ -5,9 +5,11 @@
  * Cairn OS High-Level C11 Application Runtime (v1.0)
  *
  * Clean, zero-POSIX runtime layered over `include/cairn.h` and `cairn.proc.v1`.
- * Provides startup initialization, command-line arguments, buffered stdout/stdin,
- * cairn-store object access, filesystem I/O, monotonic time/sleep, capability
- * grant claiming, and opt-in `_start` entry macros (`CAIRN_MAIN()`, `CAIRN_ENTRY()`).
+ * Provides startup initialization, command-line arguments, scoped environment
+ * variables, buffered stdout/stdin, full cairn-store object/tag/seal/snapshot
+ * access, filesystem I/O, capability-scoped DNS/TCP/UDP networking, monotonic
+ * and hardware RTC wall-clock time, capability grant claiming, and opt-in
+ * `_start` entry macros (`CAIRN_MAIN()`, `CAIRN_ENTRY()`).
  */
 
 #include "cairn.h"
@@ -45,10 +47,22 @@ extern "C" {
  * LaunchBlock limits & default heap configuration
  * ------------------------------------------------------------------------- */
 
-#define CAIRN_LAUNCH_MAX_ARGS        16U
-#define CAIRN_LAUNCH_MAX_GRANTS      8U
+#define CAIRN_LAUNCH_MAX_ARGS         16U
+#define CAIRN_LAUNCH_MAX_GRANTS       8U
 #define CAIRN_LAUNCH_FLAG_INTERACTIVE (1U << 0)
-#define CAIRN_DEFAULT_HEAP_BYTES     ((size_t)(8U * 1024U * 1024U))
+#define CAIRN_DEFAULT_HEAP_BYTES      ((size_t)(8U * 1024U * 1024U))
+
+/* Internal header-only string length helper (zero libc dependency). */
+CAIRN_MAYBE_UNUSED static inline size_t cairn_cstr_len_(const char *s) {
+    size_t n = 0U;
+    if (s == (const char *)0) {
+        return 0U;
+    }
+    while (s[n] != '\0') {
+        ++n;
+    }
+    return n;
+}
 
 /* -------------------------------------------------------------------------
  * Application lifecycle & launch arguments
@@ -105,18 +119,181 @@ int64_t  cairn_store_get(const char *name, uint8_t *buf, size_t cap);
 /* Writes or creates named `cairn-store` object. Returns 0 or negative errno. */
 int64_t  cairn_store_put(const char *name, const uint8_t *data, size_t len);
 
+/*
+ * Queries `cairn-store` objects matching optional `"key=value"` filter (`filter_len == 0`
+ * queries all). Writes newline-delimited UTF-8 records `"name\tsize\tsealed\ttags\n"`
+ * into `out_buf[0..out_cap]`. Passing `out_buf == NULL` and `out_cap == 0` queries total
+ * byte length. Returns bytes written or negative errno (`CAIRN_ERR_OVERFLOW` if truncated).
+ */
+int64_t  cairn_store_query(const char *filter_ptr, size_t filter_len,
+                           uint8_t *out_buf, size_t out_cap);
+
+/*
+ * Sets (`val_ptr != NULL`) or removes (`val_ptr == NULL`) metadata tag `key` on named
+ * `cairn-store` object `name`. Returns 0 or negative errno.
+ */
+int64_t  cairn_store_tag(const char *name_ptr, size_t name_len,
+                         const char *key_ptr, size_t key_len,
+                         const char *val_ptr, size_t val_len);
+
+/* Permanently seals named `cairn-store` object immutable. Returns 0 or negative errno. */
+int64_t  cairn_store_seal(const char *name_ptr, size_t name_len);
+
+/* Deletes an unsealed named `cairn-store` object. Returns 0 or negative errno. */
+int64_t  cairn_store_delete(const char *name_ptr, size_t name_len);
+
+/* Creates an O(1) CoW snapshot named `label`. Returns snapshot ID (`>= 0`) or negative errno. */
+int64_t  cairn_store_snap_create(const char *label_ptr, size_t label_len);
+
+/* Atomically rolls back `cairn-store` to snapshot `label`. Returns 0 or negative errno. */
+int64_t  cairn_store_rollback(const char *label_ptr, size_t label_len);
+
 /* Reads `/ext4/...` or `/boot/...` file into `buf[0..cap]`. Returns bytes read or negative errno. */
 int64_t  cairn_fs_read(const char *path, uint8_t *buf, size_t cap);
 
 /* Writes `/ext4/...` file. Returns 0 or negative errno. */
 int64_t  cairn_fs_write(const char *path, const uint8_t *data, size_t len);
 
+/* Convenience NUL-terminated C-string `cairn-store` inline helpers. */
+CAIRN_MAYBE_UNUSED static inline int64_t cairn_store_query_str(
+    const char *filter, uint8_t *out_buf, size_t out_cap) {
+    return cairn_store_query(filter, cairn_cstr_len_(filter), out_buf, out_cap);
+}
+
+CAIRN_MAYBE_UNUSED static inline int64_t cairn_store_tag_str(
+    const char *name, const char *key, const char *val) {
+    return cairn_store_tag(
+        name, cairn_cstr_len_(name),
+        key, cairn_cstr_len_(key),
+        val, val != (const char *)0 ? cairn_cstr_len_(val) : 0U);
+}
+
+CAIRN_MAYBE_UNUSED static inline int64_t cairn_store_seal_str(const char *name) {
+    return cairn_store_seal(name, cairn_cstr_len_(name));
+}
+
+CAIRN_MAYBE_UNUSED static inline int64_t cairn_store_delete_str(const char *name) {
+    return cairn_store_delete(name, cairn_cstr_len_(name));
+}
+
+CAIRN_MAYBE_UNUSED static inline int64_t cairn_store_snap_create_str(const char *label) {
+    return cairn_store_snap_create(label, cairn_cstr_len_(label));
+}
+
+CAIRN_MAYBE_UNUSED static inline int64_t cairn_store_rollback_str(const char *label) {
+    return cairn_store_rollback(label, cairn_cstr_len_(label));
+}
+
 /* -------------------------------------------------------------------------
- * Monotonic clock & sleep
+ * Capability-scoped networking (`cairn.proc.v1` -> `net-svc`)
+ * ------------------------------------------------------------------------- */
+
+/* Resolves hostname (or IPv4 literal) into 4-byte `out_ip4`. Returns 0 or negative errno. */
+int64_t  cairn_net_resolve(const char *host_ptr, size_t host_len, uint8_t *out_ip4);
+
+/* Opens outbound TCP connection to `(ip4[0..4], port)`. Returns `conn_id >= 0` or negative errno. */
+int64_t  cairn_tcp_connect(const uint8_t *ip4, uint16_t port);
+
+/* Binds a TCP listener on local `port`. Returns 0 or negative errno. */
+int64_t  cairn_tcp_listen(uint16_t port);
+
+/*
+ * Accepts one incoming TCP connection on `port` (polling up to `max_polls` ticks).
+ * Writes peer IPv4/port into `out_peer_ip4`/`out_peer_port` when non-NULL.
+ * Returns `conn_id >= 0`, `CAIRN_ERR_AGAIN`, or another negative errno.
+ */
+int64_t  cairn_tcp_accept(uint16_t port, uint32_t max_polls,
+                          uint8_t *out_peer_ip4, uint16_t *out_peer_port);
+
+/* Reads up to `out_cap` bytes from `conn_id` into `out_buf` (0 on EOF). */
+int64_t  cairn_tcp_read(uint32_t conn_id, uint8_t *out_buf, size_t out_cap);
+
+/* Writes up to `data_len` bytes to `conn_id`. Returns bytes sent or negative errno. */
+int64_t  cairn_tcp_write(uint32_t conn_id, const uint8_t *data_ptr, size_t data_len);
+
+/* Closes TCP connection `conn_id`. Returns 0 or negative errno. */
+int64_t  cairn_tcp_close(uint32_t conn_id);
+
+/* Sends a UDP datagram to `(dst_ip4[0..4], dst_port)` from `src_port`. */
+int64_t  cairn_udp_send(const uint8_t *dst_ip4, uint16_t dst_port, uint16_t src_port,
+                        const uint8_t *data_ptr, size_t data_len);
+
+/*
+ * Receives a UDP datagram on `local_port` into `out_buf[0..out_cap]`.
+ * Writes source IPv4/port into `out_src_ip4`/`out_src_port` when non-NULL.
+ * Returns payload length (`>= 0`), `CAIRN_ERR_AGAIN`, or another negative errno.
+ */
+int64_t  cairn_udp_recv(uint16_t local_port, uint8_t *out_buf, size_t out_cap,
+                        uint8_t *out_src_ip4, uint16_t *out_src_port);
+
+CAIRN_MAYBE_UNUSED static inline int64_t cairn_net_resolve_str(
+    const char *host, uint8_t *out_ip4) {
+    return cairn_net_resolve(host, cairn_cstr_len_(host), out_ip4);
+}
+
+/* -------------------------------------------------------------------------
+ * Scoped domain environment (`LaunchBlock` props + in-process overlay)
+ * ------------------------------------------------------------------------- */
+
+/*
+ * Reads scoped environment variable `key` into `out_buf[0..out_cap]`.
+ * Writes a convenience NUL terminator whenever `len < out_cap`.
+ * Passing `out_buf == NULL` and `out_cap == 0` queries byte length without copying.
+ * Returns byte length (`>= 0`), `CAIRN_ERR_OVERFLOW`, or `CAIRN_ERR_INVAL` if unset.
+ */
+int64_t  cairn_env_get(const char *key_ptr, size_t key_len,
+                       char *out_buf, size_t out_cap);
+
+/* Sets or updates scoped environment variable `key` in this domain's overlay. */
+int64_t  cairn_env_set(const char *key_ptr, size_t key_len,
+                       const char *val_ptr, size_t val_len);
+
+/* Removes scoped environment variable `key` from this domain's effective environment. */
+int64_t  cairn_env_remove(const char *key_ptr, size_t key_len);
+
+/*
+ * NUL-terminated C-string variant of `cairn_env_get`: reserves 1 byte for `'\0'`
+ * whenever `out_buf != NULL`, returning `CAIRN_ERR_OVERFLOW` if `len + 1 > out_cap`.
+ */
+CAIRN_MAYBE_UNUSED static inline int64_t cairn_env_get_str(
+    const char *key, char *out_buf, size_t out_cap) {
+    size_t klen = cairn_cstr_len_(key);
+    if (out_buf == (char *)0) {
+        return cairn_env_get(key, klen, (char *)0, out_cap);
+    }
+    if (out_cap == 0U) {
+        return CAIRN_ERR_OVERFLOW;
+    }
+    int64_t n = cairn_env_get(key, klen, out_buf, out_cap - 1U);
+    if (n >= 0) {
+        out_buf[(size_t)n] = '\0';
+    } else if (n == CAIRN_ERR_OVERFLOW) {
+        out_buf[out_cap - 1U] = '\0';
+    }
+    return n;
+}
+
+CAIRN_MAYBE_UNUSED static inline int64_t cairn_env_set_str(
+    const char *key, const char *val) {
+    if (val == (const char *)0) {
+        return CAIRN_ERR_INVAL;
+    }
+    return cairn_env_set(key, cairn_cstr_len_(key), val, cairn_cstr_len_(val));
+}
+
+CAIRN_MAYBE_UNUSED static inline int64_t cairn_env_remove_str(const char *key) {
+    return cairn_env_remove(key, cairn_cstr_len_(key));
+}
+
+/* -------------------------------------------------------------------------
+ * Monotonic clock, hardware RTC wall clock & sleep
  * ------------------------------------------------------------------------- */
 
 /* Returns monotonic kernel timestamp in nanoseconds (0 if unavailable). */
 uint64_t cairn_clock_ns(void);
+
+/* Returns wall-clock UTC Unix seconds from the platform hardware RTC (0 if unavailable). */
+uint64_t cairn_wall_clock_unix_secs(void);
 
 /* Parks the calling VCore for at least `ns` nanoseconds. */
 void     cairn_sleep_ns(uint64_t ns);

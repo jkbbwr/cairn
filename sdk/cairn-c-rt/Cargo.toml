@@ -5,14 +5,17 @@ name = "cairn-c-rt"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Standalone staticlib runtime bundling cairn-sys C ABI and bare-metal glue for Cairn C11/C++20/Zig executables"
+description = "Standalone staticlib runtime providing the Cairn OS L0 C11/C++20/Zig ABI and bare-metal glue"
 
 [lib]
 name = "cairn_c_rt"
 crate-type = ["staticlib"]
 
 [dependencies]
-cairn-sys = { path = "../../crates/cairn-sys" }
+cairn-abi = { path = "../../crates/cairn-abi" }
+cairn-rt = { path = "../../crates/cairn-rt" }
+cairn-std = { path = "../../crates/cairn-std" }
+cairn-svc = { path = "../../crates/cairn-svc" }
 
 [profile.release]
 opt-level = "s"

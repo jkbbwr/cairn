@@ -653,6 +653,277 @@ pub mod fs {
     /// Maximum streaming read size (`4 MiB`) to protect bounded child domain memory quotas.
     const MAX_STREAM_READ_BYTES: usize = 4 * 1024 * 1024;
 
+    /// One directory entry returned by [`read_dir`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct DirEntry {
+        pub name: String,
+        pub is_dir: bool,
+        pub size: u64,
+    }
+
+    /// File or directory metadata returned by [`metadata`] and [`File::metadata`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Metadata {
+        pub is_dir: bool,
+        pub size: u64,
+    }
+
+    /// Enumeration of possible methods to seek within an open [`File`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SeekFrom {
+        Start(u64),
+        Current(i64),
+        End(i64),
+    }
+
+    pub(crate) fn decode_dir_entries(raw: &[u8]) -> Result<Vec<DirEntry>> {
+        let mut r = cairn_svc::WireReader::new(raw);
+        let count = r
+            .read_u16()
+            .ok_or(Error::Errno(cairn_abi::errno::ERR_INVAL))? as usize;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let entry = cairn_svc::proc::decode_fs_dir_entry(&mut r)
+                .ok_or(Error::Errno(cairn_abi::errno::ERR_INVAL))?;
+            out.push(DirEntry {
+                name: String::from(entry.name),
+                is_dir: entry.is_dir,
+                size: entry.size,
+            });
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn compute_seek_offset(
+        cur_pos: u64,
+        pos: SeekFrom,
+        file_len: impl FnOnce() -> Result<u64>,
+    ) -> Result<u64> {
+        let target: i128 = match pos {
+            SeekFrom::Start(n) => i128::from(n),
+            SeekFrom::Current(delta) => i128::from(cur_pos) + i128::from(delta),
+            SeekFrom::End(delta) => i128::from(file_len()?) + i128::from(delta),
+        };
+        if target < 0 {
+            return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
+        }
+        u64::try_from(target).map_err(|_| Error::Errno(cairn_abi::errno::ERR_OVERFLOW))
+    }
+
+    /// List directory entries at `path` (e.g. `"/ext4"`, `"/boot"`, or `"/"`).
+    pub fn read_dir(path: &str) -> Result<Vec<DirEntry>> {
+        try_with_runtime(|rt| {
+            let proc = rt
+                .proc
+                .as_mut()
+                .ok_or(Error::NotAvailable("proc channel"))?;
+            let slot_size = proc.slab().slot_size() as usize;
+            if slot_size == 0 {
+                return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
+            }
+            let mut buf = vec![0u8; slot_size];
+            let n = proc.fs_list_dir(&mut rt.sys, path, &mut buf)?;
+            decode_dir_entries(&buf[..n])
+        })
+    }
+
+    /// Create a directory at `path` (requires writable `/ext4/...` path).
+    pub fn create_dir(path: &str) -> Result<()> {
+        try_with_runtime(|rt| {
+            let proc = rt
+                .proc
+                .as_mut()
+                .ok_or(Error::NotAvailable("proc channel"))?;
+            proc.fs_mkdir(&mut rt.sys, path)?;
+            Ok(())
+        })
+    }
+
+    /// Remove a file or empty directory at `path` (requires writable `/ext4/...` path).
+    pub fn remove(path: &str) -> Result<()> {
+        try_with_runtime(|rt| {
+            let proc = rt
+                .proc
+                .as_mut()
+                .ok_or(Error::NotAvailable("proc channel"))?;
+            proc.fs_remove(&mut rt.sys, path)?;
+            Ok(())
+        })
+    }
+
+    /// Query file or directory metadata for `path`.
+    pub fn metadata(path: &str) -> Result<Metadata> {
+        try_with_runtime(|rt| {
+            let proc = rt
+                .proc
+                .as_mut()
+                .ok_or(Error::NotAvailable("proc channel"))?;
+            let stat = proc.fs_stat(&mut rt.sys, path)?;
+            if !stat.exists {
+                return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
+            }
+            Ok(Metadata {
+                is_dir: stat.is_dir,
+                size: stat.size,
+            })
+        })
+    }
+
+    /// Returns `true` if a file or directory exists at `path`.
+    pub fn exists(path: &str) -> bool {
+        try_with_runtime(|rt| {
+            let proc = rt
+                .proc
+                .as_mut()
+                .ok_or(Error::NotAvailable("proc channel"))?;
+            let stat = proc.fs_stat(&mut rt.sys, path)?;
+            Ok(stat.exists)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Streaming seekable file handle backed by chunked `cairn.proc.v1` `FS_READ`/`FS_WRITE`
+    /// offset operations.
+    #[derive(Clone, Debug)]
+    pub struct File {
+        path: String,
+        pos: u64,
+        writable: bool,
+    }
+
+    impl File {
+        /// Open an existing file at `path` for reading.
+        pub fn open(path: &str) -> Result<Self> {
+            let meta = metadata(path)?;
+            if meta.is_dir {
+                return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
+            }
+            Ok(Self {
+                path: String::from(path),
+                pos: 0,
+                writable: false,
+            })
+        }
+
+        /// Create or truncate a file at `path` for reading and writing.
+        pub fn create(path: &str) -> Result<Self> {
+            write(path, &[])?;
+            Ok(Self {
+                path: String::from(path),
+                pos: 0,
+                writable: true,
+            })
+        }
+
+        /// Read up to `buf.len()` bytes starting at the current cursor, advancing the cursor.
+        /// Returns `Ok(0)` at EOF.
+        pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let offset = self.pos;
+            let path = self.path.as_str();
+            let n = try_with_runtime(|rt| {
+                let proc = rt
+                    .proc
+                    .as_mut()
+                    .ok_or(Error::NotAvailable("proc channel"))?;
+                let slot_size = proc.slab().slot_size() as usize;
+                if slot_size == 0 {
+                    return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
+                }
+                let req_len = buf.len().min(slot_size);
+                let n = proc.fs_read_at(&mut rt.sys, path, offset, &mut buf[..req_len])?;
+                Ok(n.min(req_len))
+            })?;
+            self.pos = self.pos.saturating_add(n as u64);
+            Ok(n)
+        }
+
+        /// Read all remaining bytes from the current cursor until EOF into `buf`.
+        pub fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
+            let chunk_size = max_transfer_size().max(1);
+            let mut chunk = vec![0u8; chunk_size];
+            let mut total = 0usize;
+            loop {
+                let n = self.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                total = total.saturating_add(n);
+                if total >= MAX_STREAM_READ_BYTES {
+                    break;
+                }
+            }
+            Ok(total)
+        }
+
+        /// Write up to one slab chunk from `buf` at the current cursor, advancing the cursor.
+        pub fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            if !self.writable {
+                return Err(Error::Errno(cairn_abi::errno::ERR_PERM));
+            }
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let offset = self.pos;
+            let path = self.path.as_str();
+            let written = try_with_runtime(|rt| {
+                let proc = rt
+                    .proc
+                    .as_mut()
+                    .ok_or(Error::NotAvailable("proc channel"))?;
+                let slot_size = proc.slab().slot_size() as usize;
+                if slot_size == 0 {
+                    return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
+                }
+                let chunk_len = buf.len().min(slot_size);
+                proc.fs_write_at(&mut rt.sys, path, offset, &buf[..chunk_len])?;
+                Ok(chunk_len)
+            })?;
+            self.pos = self.pos.saturating_add(written as u64);
+            Ok(written)
+        }
+
+        /// Write the entire `buf` across as many chunks as needed.
+        pub fn write_all(&mut self, mut buf: &[u8]) -> Result<()> {
+            while !buf.is_empty() {
+                let n = self.write(buf)?;
+                if n == 0 {
+                    return Err(Error::Errno(cairn_abi::errno::ERR_AGAIN));
+                }
+                buf = &buf[n..];
+            }
+            Ok(())
+        }
+
+        /// Seek to a new byte offset in the file and return the resulting position.
+        pub fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+            let next = compute_seek_offset(self.pos, pos, || Ok(self.metadata()?.size))?;
+            self.pos = next;
+            Ok(next)
+        }
+
+        /// Reset the file cursor to byte offset 0.
+        #[inline]
+        pub fn rewind(&mut self) -> Result<()> {
+            self.seek(SeekFrom::Start(0)).map(|_| ())
+        }
+
+        /// Flush buffered file writes (writes commit synchronously through the host block device).
+        #[inline]
+        pub fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        /// Query metadata for the underlying file.
+        #[inline]
+        pub fn metadata(&self) -> Result<Metadata> {
+            metadata(&self.path)
+        }
+    }
+
     /// Read a file at `path` (e.g. `"/ext4/notes.txt"` or `"/boot/README.TXT"`), streaming
     /// seamlessly across multiple slab chunks for files larger than 4 KiB.
     pub fn read(path: &str) -> Result<Vec<u8>> {
@@ -725,6 +996,68 @@ pub mod fs {
             len -= 1;
         }
         (&data[..len], capped)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn decode_dir_entries_and_seek_calculations() {
+            let mut buf = [0u8; 128];
+            let mut w = cairn_svc::WireWriter::new(&mut buf);
+            assert!(w.write_u16(2));
+            assert!(cairn_svc::proc::encode_fs_dir_entry(&mut w, "hello.txt", false, 64));
+            assert!(cairn_svc::proc::encode_fs_dir_entry(&mut w, "docs", true, 0));
+            let len = w.finish();
+
+            let entries = decode_dir_entries(&buf[..len]).expect("decode_dir_entries");
+            assert_eq!(
+                entries,
+                vec![
+                    DirEntry {
+                        name: String::from("hello.txt"),
+                        is_dir: false,
+                        size: 64,
+                    },
+                    DirEntry {
+                        name: String::from("docs"),
+                        is_dir: true,
+                        size: 0,
+                    },
+                ]
+            );
+            assert!(decode_dir_entries(&buf[..1]).is_err());
+
+            assert_eq!(
+                compute_seek_offset(10, SeekFrom::Start(42), || Ok(100)),
+                Ok(42)
+            );
+            assert_eq!(
+                compute_seek_offset(10, SeekFrom::Current(-4), || Ok(100)),
+                Ok(6)
+            );
+            assert_eq!(
+                compute_seek_offset(10, SeekFrom::Current(-11), || Ok(100)),
+                Err(Error::Errno(cairn_abi::errno::ERR_INVAL))
+            );
+            assert_eq!(
+                compute_seek_offset(10, SeekFrom::End(-25), || Ok(100)),
+                Ok(75)
+            );
+            assert_eq!(
+                compute_seek_offset(10, SeekFrom::End(-101), || Ok(100)),
+                Err(Error::Errno(cairn_abi::errno::ERR_INVAL))
+            );
+
+            assert!(!exists("/ext4/none"));
+            assert!(matches!(read_dir("/ext4"), Err(Error::NotAvailable(_))));
+            assert!(matches!(create_dir("/ext4/d"), Err(Error::NotAvailable(_))));
+            assert!(matches!(remove("/ext4/d"), Err(Error::NotAvailable(_))));
+            assert!(matches!(metadata("/ext4/f"), Err(Error::NotAvailable(_))));
+            assert!(matches!(File::open("/ext4/f"), Err(Error::NotAvailable(_))));
+            assert!(matches!(File::create("/ext4/f"), Err(Error::NotAvailable(_))));
+        }
     }
 }
 
@@ -881,6 +1214,156 @@ pub mod store {
         })
     }
 
+    /// Fluent, type-safe query builder over `cairn-store` objects.
+    ///
+    /// Example:
+    /// ```ignore
+    /// let docs = cairn::std::store::Query::new()
+    ///     .tag("kind", "doc")
+    ///     .has_tag("author")
+    ///     .sealed(true)
+    ///     .name_prefix("notes/")
+    ///     .limit(10)
+    ///     .run()?;
+    /// ```
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct Query {
+        tags: Vec<(String, String)>,
+        has_tags: Vec<String>,
+        sealed: Option<bool>,
+        name_prefix: Option<String>,
+        limit: Option<usize>,
+    }
+
+    impl Query {
+        /// Create an empty query matching all objects.
+        #[inline]
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Require that matching objects carry metadata tag `key = val`.
+        pub fn tag(mut self, key: impl Into<String>, val: impl Into<String>) -> Self {
+            self.tags.push((key.into(), val.into()));
+            self
+        }
+
+        /// Require that matching objects carry metadata tag `key` (with any value).
+        pub fn has_tag(mut self, key: impl Into<String>) -> Self {
+            self.has_tags.push(key.into());
+            self
+        }
+
+        /// Filter objects by their immutable `sealed` flag.
+        pub fn sealed(mut self, sealed: bool) -> Self {
+            self.sealed = Some(sealed);
+            self
+        }
+
+        /// Require that matching object names start with `prefix`.
+        pub fn name_prefix(mut self, prefix: impl Into<String>) -> Self {
+            self.name_prefix = Some(prefix.into());
+            self
+        }
+
+        /// Cap the number of returned objects to at most `max`.
+        pub fn limit(mut self, max: usize) -> Self {
+            self.limit = Some(max);
+            self
+        }
+
+        /// Build a server-side wire filter string for pushdown when tokens are whitespace-safe.
+        pub(crate) fn build_wire_filter(&self) -> Option<String> {
+            let mut parts: Vec<String> = Vec::new();
+            for (k, v) in &self.tags {
+                if !k.is_empty()
+                    && !k.contains(char::is_whitespace)
+                    && !k.contains('=')
+                    && !v.contains(char::is_whitespace)
+                {
+                    parts.push(alloc::format!("{k}={v}"));
+                }
+            }
+            for k in &self.has_tags {
+                if !k.is_empty() && !k.contains(char::is_whitespace) && !k.contains('=') {
+                    parts.push(k.clone());
+                }
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(" "))
+            }
+        }
+
+        /// Evaluate all configured predicates against a single [`StoreObjectInfo`].
+        pub(crate) fn matches(&self, obj: &StoreObjectInfo) -> bool {
+            if let Some(want_sealed) = self.sealed
+                && obj.sealed != want_sealed
+            {
+                return false;
+            }
+            if let Some(prefix) = &self.name_prefix
+                && !obj.name.starts_with(prefix.as_str())
+            {
+                return false;
+            }
+            for (k, v) in &self.tags {
+                if !obj.tags.iter().any(|(tk, tv)| tk == k && tv == v) {
+                    return false;
+                }
+            }
+            for k in &self.has_tags {
+                if !obj.tags.iter().any(|(tk, _)| tk == k) {
+                    return false;
+                }
+            }
+            true
+        }
+
+        /// Apply all predicates and the optional `limit` to an object list.
+        pub(crate) fn apply(&self, objs: Vec<StoreObjectInfo>) -> Vec<StoreObjectInfo> {
+            let iter = objs.into_iter().filter(|o| self.matches(o));
+            match self.limit {
+                Some(max) => iter.take(max).collect(),
+                None => iter.collect(),
+            }
+        }
+
+        /// Execute the query against `cairn-store`.
+        pub fn run(self) -> Result<Vec<StoreObjectInfo>> {
+            let wire_filter = self.build_wire_filter();
+            let raw = query(wire_filter.as_deref())?;
+            Ok(self.apply(raw))
+        }
+    }
+
+    /// List all objects currently stored in `cairn-store`.
+    #[inline]
+    pub fn list() -> Result<Vec<StoreObjectInfo>> {
+        query(None)
+    }
+
+    /// Query all `cairn-store` objects carrying metadata tag `key = val`.
+    #[inline]
+    pub fn by_tag(key: &str, val: &str) -> Result<Vec<StoreObjectInfo>> {
+        Query::new().tag(key, val).run()
+    }
+
+    /// Return `true` if a named object `name` exists in `cairn-store`.
+    pub fn exists(name: &str) -> Result<bool> {
+        if name.is_empty() {
+            return Ok(false);
+        }
+        let filter = if !name.contains(char::is_whitespace) && !name.contains('=') {
+            Some(name)
+        } else {
+            None
+        };
+        let objs = query(filter)?;
+        Ok(objs.into_iter().any(|o| o.name == name))
+    }
+
     /// Set (`Some(value)`) or remove (`None`) metadata tag `key` on named object `name`.
     pub fn tag(name: &str, key: &str, value: Option<&str>) -> Result<()> {
         try_with_runtime(|rt| {
@@ -1027,6 +1510,13 @@ pub mod store {
 
             // Without initialized runtime, all store APIs fail cleanly with NotAvailable.
             assert!(matches!(query(None), Err(Error::NotAvailable(_))));
+            assert!(matches!(list(), Err(Error::NotAvailable(_))));
+            assert!(matches!(by_tag("k", "v"), Err(Error::NotAvailable(_))));
+            assert!(matches!(exists("a"), Err(Error::NotAvailable(_))));
+            assert!(matches!(
+                Query::new().tag("kind", "doc").run(),
+                Err(Error::NotAvailable(_))
+            ));
             assert!(matches!(
                 tag("a", "k", Some("v")),
                 Err(Error::NotAvailable(_))
@@ -1036,6 +1526,96 @@ pub mod store {
             assert!(matches!(snap_create("s"), Err(Error::NotAvailable(_))));
             assert!(matches!(snap_list(), Err(Error::NotAvailable(_))));
             assert!(matches!(rollback("s"), Err(Error::NotAvailable(_))));
+        }
+
+        #[test]
+        fn query_builder_filters_tags_sealed_prefix_and_limit() {
+            let sample = vec![
+                StoreObjectInfo {
+                    id: 1,
+                    name: String::from("doc/readme"),
+                    size: 100,
+                    sealed: true,
+                    tags: vec![
+                        (String::from("kind"), String::from("doc")),
+                        (String::from("lang"), String::from("en")),
+                    ],
+                },
+                StoreObjectInfo {
+                    id: 2,
+                    name: String::from("doc/draft"),
+                    size: 50,
+                    sealed: false,
+                    tags: vec![
+                        (String::from("kind"), String::from("doc")),
+                        (String::from("author"), String::from("alice")),
+                    ],
+                },
+                StoreObjectInfo {
+                    id: 3,
+                    name: String::from("doc/spec"),
+                    size: 200,
+                    sealed: true,
+                    tags: vec![
+                        (String::from("kind"), String::from("doc")),
+                        (String::from("author"), String::from("bob")),
+                    ],
+                },
+                StoreObjectInfo {
+                    id: 4,
+                    name: String::from("bin/stone"),
+                    size: 8192,
+                    sealed: true,
+                    tags: vec![(String::from("tag"), String::from("bin"))],
+                },
+            ];
+
+            // Tag key=val match
+            let docs = Query::new().tag("kind", "doc").apply(sample.clone());
+            assert_eq!(docs.len(), 3);
+
+            // has_tag match
+            let authored = Query::new().has_tag("author").apply(sample.clone());
+            assert_eq!(authored.len(), 2);
+            assert_eq!(authored[0].id, 2);
+            assert_eq!(authored[1].id, 3);
+
+            // sealed match (true and false)
+            let unsealed = Query::new().sealed(false).apply(sample.clone());
+            assert_eq!(unsealed.len(), 1);
+            assert_eq!(unsealed[0].name, "doc/draft");
+
+            let sealed_docs = Query::new()
+                .tag("kind", "doc")
+                .sealed(true)
+                .apply(sample.clone());
+            assert_eq!(sealed_docs.len(), 2);
+            assert_eq!(sealed_docs[0].id, 1);
+            assert_eq!(sealed_docs[1].id, 3);
+
+            // name_prefix + limit
+            let limited = Query::new()
+                .name_prefix("doc/")
+                .limit(2)
+                .apply(sample.clone());
+            assert_eq!(limited.len(), 2);
+            assert_eq!(limited[0].name, "doc/readme");
+            assert_eq!(limited[1].name, "doc/draft");
+
+            // Combined chain
+            let q = Query::new()
+                .tag("kind", "doc")
+                .has_tag("author")
+                .sealed(true)
+                .name_prefix("doc/")
+                .limit(5);
+            assert_eq!(q.build_wire_filter().as_deref(), Some("kind=doc author"));
+            let res = q.apply(sample.clone());
+            assert_eq!(res.len(), 1);
+            assert_eq!(res[0].name, "doc/spec");
+
+            // Limit 0 returns empty
+            assert!(Query::new().limit(0).apply(sample).is_empty());
         }
     }
 }
@@ -1083,18 +1663,458 @@ pub mod time {
     }
 }
 
-/// Process lifecycle control.
+/// Process lifecycle control and child command spawning (`Command`, `Output`).
 pub mod process {
+    use alloc::string::String;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
     use cairn_abi::enter_flags;
     use cairn_rt::ring_enter;
 
-    use crate::rt::with_runtime;
+    use crate::error::{Error, Result};
+    use crate::rt::{try_with_runtime, with_runtime};
+
+    /// Captured output and exit status of a spawned child command.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Output {
+        pub status: i32,
+        pub stdout: Vec<u8>,
+    }
+
+    /// Fluent builder for spawning child programs from `initrd` or `cairn-store`
+    /// over `cairn.proc.v1` (`PROC_SPAWN`).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Command {
+        program: String,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+    }
+
+    impl Command {
+        /// Create a new [`Command`] configured to launch `program`.
+        pub fn new(program: impl Into<String>) -> Self {
+            Self {
+                program: program.into(),
+                args: Vec::new(),
+                env: Vec::new(),
+            }
+        }
+
+        /// Append a single argument to pass to the child program.
+        pub fn arg(&mut self, arg: impl Into<String>) -> &mut Self {
+            self.args.push(arg.into());
+            self
+        }
+
+        /// Append multiple arguments to pass to the child program.
+        pub fn args<I, S>(&mut self, args: I) -> &mut Self
+        where
+            I: IntoIterator<Item = S>,
+            S: Into<String>,
+        {
+            for a in args {
+                self.args.push(a.into());
+            }
+            self
+        }
+
+        /// Set a scoped environment variable (`LaunchProp`) on the child program.
+        pub fn env(&mut self, key: impl Into<String>, val: impl Into<String>) -> &mut Self {
+            let k = key.into();
+            let v = val.into();
+            if let Some((_, existing)) = self.env.iter_mut().find(|(ek, _)| ek == &k) {
+                *existing = v;
+            } else {
+                self.env.push((k, v));
+            }
+            self
+        }
+
+        /// Execute the child program, capturing its stdout and returning [`Output`].
+        pub fn output(&self) -> Result<Output> {
+            try_with_runtime(|rt| {
+                let proc = rt
+                    .proc
+                    .as_mut()
+                    .ok_or(Error::NotAvailable("proc channel"))?;
+                let slot_size = proc.slab().slot_size() as usize;
+                let mut buf = vec![0u8; slot_size];
+                let arg_refs: Vec<&str> = self.args.iter().map(String::as_str).collect();
+                let env_refs: Vec<(&str, &str)> = self
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                let (status, n) = proc.proc_spawn(
+                    &mut rt.sys,
+                    &self.program,
+                    &arg_refs,
+                    &env_refs,
+                    &mut buf,
+                )?;
+                buf.truncate(n);
+                Ok(Output {
+                    status,
+                    stdout: buf,
+                })
+            })
+        }
+
+        /// Execute the child program and return its exit status code.
+        pub fn status(&self) -> Result<i32> {
+            try_with_runtime(|rt| {
+                let proc = rt
+                    .proc
+                    .as_mut()
+                    .ok_or(Error::NotAvailable("proc channel"))?;
+                let arg_refs: Vec<&str> = self.args.iter().map(String::as_str).collect();
+                let env_refs: Vec<(&str, &str)> = self
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                let (status, _) =
+                    proc.proc_spawn(&mut rt.sys, &self.program, &arg_refs, &env_refs, &mut [])?;
+                Ok(status)
+            })
+        }
+    }
 
     /// Flush stdout, report `code` to the supervisor, and terminate cleanly.
     pub fn exit(code: i32) -> ! {
         let _ = with_runtime(|rt| rt.exit(code as i64));
         loop {
             let _ = ring_enter(enter_flags::WAIT, 1, 0);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn command_builder_collects_args_and_env() {
+            let mut cmd = Command::new("stone");
+            cmd.arg("ls")
+                .args(["--sealed", "--limit", "5"])
+                .env("THEME", "dark")
+                .env("THEME", "nord");
+            assert_eq!(cmd.program, "stone");
+            assert_eq!(cmd.args, vec!["ls", "--sealed", "--limit", "5"]);
+            assert_eq!(
+                cmd.env,
+                vec![(String::from("THEME"), String::from("nord"))]
+            );
+            assert!(matches!(cmd.output(), Err(Error::NotAvailable(_))));
+            assert!(matches!(cmd.status(), Err(Error::NotAvailable(_))));
+        }
+    }
+}
+
+/// True multi-VCore SMP threading (`spawn`, `JoinHandle`, `yield_now`, `available_parallelism`).
+pub mod thread {
+    use alloc::boxed::Box;
+    use alloc::sync::Arc;
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use cairn_abi::{CapId, PAGE_SIZE, Sqe, cap_rights, enter_flags, errno, opcode};
+    use cairn_rt::ring_enter;
+
+    use crate::error::{Error, Result};
+    use crate::rt::{try_with_runtime, with_runtime};
+
+    /// Dedicated stack size per spawned VCore thread (64 KiB = 16 pages).
+    const THREAD_STACK_PAGES: u64 = 16;
+    const THREAD_STACK_BYTES: u64 = THREAD_STACK_PAGES * (PAGE_SIZE as u64);
+
+    struct ThreadShared<T> {
+        done: AtomicBool,
+        result: UnsafeCell<Option<T>>,
+    }
+
+    // SAFETY: The spawned VCore writes `result` once before publishing `done = true` with
+    // `Ordering::Release`. `JoinHandle::join` reads `result` only after observing `done == true`
+    // with `Ordering::Acquire` and `Arc::strong_count == 1`.
+    unsafe impl<T: Send> Sync for ThreadShared<T> {}
+
+    struct ThreadStart<F, T> {
+        func: F,
+        shared: Arc<ThreadShared<T>>,
+    }
+
+    extern "C" fn thread_trampoline<F, T>(arg0: usize) -> !
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        // SAFETY: `spawn` allocated `ThreadStart` via `Box::into_raw` and passed it once in `arg0`.
+        let start = unsafe { Box::from_raw(arg0 as *mut ThreadStart<F, T>) };
+        let ThreadStart { func, shared } = *start;
+        let val = func();
+        // SAFETY: Exclusive single write prior to releasing `done = true`.
+        unsafe {
+            *shared.result.get() = Some(val);
+        }
+        shared.done.store(true, Ordering::Release);
+        drop(shared);
+        loop {
+            let _ = ring_enter(enter_flags::WAIT, 1, 0);
+        }
+    }
+
+    /// Handle to a spawned SMP VCore thread, allowing the caller to wait for completion and
+    /// reclaim its dedicated stack and VCore capability.
+    pub struct JoinHandle<T> {
+        vcore_cap: CapId,
+        stack_mem_cap: CapId,
+        stack_va: u64,
+        shared: Arc<ThreadShared<T>>,
+    }
+
+    impl<T: Send + 'static> JoinHandle<T> {
+        /// Wait for the spawned VCore to finish, reclaim its stack and VCore capability, and
+        /// return its computed value `T`.
+        pub fn join(self) -> Result<T> {
+            // Wait outside `GLOBAL_RT` so the worker thread can call `cairn::std::*` safely.
+            while !self.shared.done.load(Ordering::Acquire)
+                || Arc::strong_count(&self.shared) > 1
+            {
+                yield_now();
+            }
+
+            let vcore_cap = self.vcore_cap;
+            let stack_mem_cap = self.stack_mem_cap;
+            let stack_va = self.stack_va;
+
+            let _ = try_with_runtime(|rt| {
+                let ud = rt.alloc_ud();
+                let _ = rt.sys.submit_sync(Sqe {
+                    opcode: opcode::OP_VCORE_STOP,
+                    cap_or_grant: vcore_cap.raw(),
+                    user_data: ud,
+                    ..Sqe::default()
+                });
+                let ud = rt.alloc_ud();
+                let _ = rt.sys.submit_sync(Sqe {
+                    opcode: opcode::OP_CAP_REVOKE,
+                    cap_or_grant: vcore_cap.raw(),
+                    user_data: ud,
+                    ..Sqe::default()
+                });
+                let ud = rt.alloc_ud();
+                let _ = rt.sys.submit_sync(Sqe {
+                    opcode: opcode::OP_MEM_UNMAP,
+                    cap_or_grant: CapId::SELF_DOMAIN.raw(),
+                    user_data: ud,
+                    args: [stack_va, THREAD_STACK_BYTES, 0, 0],
+                    ..Sqe::default()
+                });
+                let ud = rt.alloc_ud();
+                let _ = rt.sys.submit_sync(Sqe {
+                    opcode: opcode::OP_CAP_REVOKE,
+                    cap_or_grant: stack_mem_cap.raw(),
+                    user_data: ud,
+                    ..Sqe::default()
+                });
+                Ok(())
+            });
+
+            // SAFETY: `done == true` (Acquire) and `Arc::strong_count == 1`, so we have
+            // exclusive access to `self.shared.result`.
+            let val = unsafe { (*self.shared.result.get()).take() };
+            val.ok_or(Error::Errno(errno::ERR_INVAL))
+        }
+    }
+
+    /// Spawn a new thread running `f` concurrently on a dedicated SMP VCore inside this domain.
+    ///
+    /// Allocates a 64 KiB thread stack via `OP_MEM_ALLOC` + `OP_MEM_MAP(va = 0)` (kernel VMA
+    /// auto-allocator) and starts a new VCore on `CapId::SELF_DOMAIN` via `OP_VCORE_CREATE`.
+    pub fn spawn<F, T>(f: F) -> Result<JoinHandle<T>>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        try_with_runtime(|rt| {
+            // 1. Allocate 64 KiB (16 pages) backing memory billed to SELF_QUOTA.
+            let ud = rt.alloc_ud();
+            let alloc_cqe = rt
+                .sys
+                .submit_sync(Sqe {
+                    opcode: opcode::OP_MEM_ALLOC,
+                    cap_or_grant: CapId::SELF_QUOTA.raw(),
+                    user_data: ud,
+                    args: [THREAD_STACK_PAGES, 0, 0, 0],
+                    ..Sqe::default()
+                })
+                .map_err(Error::Errno)?;
+            if alloc_cqe.result < 0 {
+                return Err(Error::Errno(alloc_cqe.result));
+            }
+            let stack_mem_cap = CapId(alloc_cqe.result as u32);
+
+            // 2. Map RW into SELF_DOMAIN using `va = 0` so Ring-0 auto-allocates a disjoint VMA.
+            let ud = rt.alloc_ud();
+            let map_res = rt
+                .sys
+                .submit_sync(Sqe {
+                    opcode: opcode::OP_MEM_MAP,
+                    cap_or_grant: stack_mem_cap.raw(),
+                    user_data: ud,
+                    args: [
+                        CapId::SELF_DOMAIN.raw() as u64,
+                        0,
+                        (cap_rights::READ | cap_rights::WRITE) as u64,
+                        0,
+                    ],
+                    ..Sqe::default()
+                })
+                .map_err(Error::Errno);
+            let stack_va = match map_res {
+                Ok(cqe) if cqe.result >= 0 && cqe.aux64 != 0 => cqe.aux64,
+                Ok(cqe) => {
+                    let ud = rt.alloc_ud();
+                    let _ = rt.sys.submit_sync(Sqe {
+                        opcode: opcode::OP_CAP_REVOKE,
+                        cap_or_grant: stack_mem_cap.raw(),
+                        user_data: ud,
+                        ..Sqe::default()
+                    });
+                    return Err(Error::Errno(if cqe.result < 0 {
+                        cqe.result
+                    } else {
+                        errno::ERR_INVAL
+                    }));
+                }
+                Err(e) => {
+                    let ud = rt.alloc_ud();
+                    let _ = rt.sys.submit_sync(Sqe {
+                        opcode: opcode::OP_CAP_REVOKE,
+                        cap_or_grant: stack_mem_cap.raw(),
+                        user_data: ud,
+                        ..Sqe::default()
+                    });
+                    return Err(e);
+                }
+            };
+
+            let shared = Arc::new(ThreadShared {
+                done: AtomicBool::new(false),
+                result: UnsafeCell::new(None),
+            });
+            let start_ptr = Box::into_raw(Box::new(ThreadStart {
+                func: f,
+                shared: Arc::clone(&shared),
+            }));
+
+            // 3. Create & schedule the new VCore on SELF_DOMAIN with `start_ptr` in `arg0`.
+            let ud = rt.alloc_ud();
+            let vcore_res = rt
+                .sys
+                .submit_sync(Sqe {
+                    opcode: opcode::OP_VCORE_CREATE,
+                    cap_or_grant: CapId::SELF_DOMAIN.raw(),
+                    user_data: ud,
+                    args: [
+                        thread_trampoline::<F, T> as *const () as usize as u64,
+                        stack_va.wrapping_add(THREAD_STACK_BYTES),
+                        start_ptr as usize as u64,
+                        0,
+                    ],
+                    ..Sqe::default()
+                })
+                .map_err(Error::Errno);
+
+            let vcore_cap = match vcore_res {
+                Ok(cqe) if cqe.result >= 0 => CapId(cqe.result as u32),
+                Ok(cqe) => {
+                    // SAFETY: VCore creation failed so ownership of `start_ptr` never transferred.
+                    unsafe {
+                        drop(Box::from_raw(start_ptr));
+                    }
+                    let ud = rt.alloc_ud();
+                    let _ = rt.sys.submit_sync(Sqe {
+                        opcode: opcode::OP_MEM_UNMAP,
+                        cap_or_grant: CapId::SELF_DOMAIN.raw(),
+                        user_data: ud,
+                        args: [stack_va, THREAD_STACK_BYTES, 0, 0],
+                        ..Sqe::default()
+                    });
+                    let ud = rt.alloc_ud();
+                    let _ = rt.sys.submit_sync(Sqe {
+                        opcode: opcode::OP_CAP_REVOKE,
+                        cap_or_grant: stack_mem_cap.raw(),
+                        user_data: ud,
+                        ..Sqe::default()
+                    });
+                    return Err(Error::Errno(cqe.result));
+                }
+                Err(e) => {
+                    // SAFETY: VCore creation failed so ownership of `start_ptr` never transferred.
+                    unsafe {
+                        drop(Box::from_raw(start_ptr));
+                    }
+                    let ud = rt.alloc_ud();
+                    let _ = rt.sys.submit_sync(Sqe {
+                        opcode: opcode::OP_MEM_UNMAP,
+                        cap_or_grant: CapId::SELF_DOMAIN.raw(),
+                        user_data: ud,
+                        args: [stack_va, THREAD_STACK_BYTES, 0, 0],
+                        ..Sqe::default()
+                    });
+                    let ud = rt.alloc_ud();
+                    let _ = rt.sys.submit_sync(Sqe {
+                        opcode: opcode::OP_CAP_REVOKE,
+                        cap_or_grant: stack_mem_cap.raw(),
+                        user_data: ud,
+                        ..Sqe::default()
+                    });
+                    return Err(e);
+                }
+            };
+
+            Ok(JoinHandle {
+                vcore_cap,
+                stack_mem_cap,
+                stack_va,
+                shared,
+            })
+        })
+    }
+
+    /// Cooperatively yield the calling VCore's remaining time slice to the Ring-0 scheduler.
+    #[inline]
+    pub fn yield_now() {
+        let _ = ring_enter(enter_flags::YIELD, 0, 0);
+    }
+
+    /// Return the number of online CPU cores reported by Ring-0 (`OP_SYS_INFO(0)`), clamped to `>= 1`.
+    pub fn available_parallelism() -> usize {
+        with_runtime(|rt| {
+            let ud = rt.alloc_ud();
+            match rt.sys.submit_sync(Sqe {
+                opcode: opcode::OP_SYS_INFO,
+                user_data: ud,
+                args: [0, 0, 0, 0],
+                ..Sqe::default()
+            }) {
+                Ok(cqe) if cqe.result > 0 => cqe.result as usize,
+                _ => 1,
+            }
+        })
+        .unwrap_or(1)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn thread_api_without_runtime_is_safe() {
+            assert_eq!(available_parallelism(), 1);
+            assert!(matches!(spawn(|| 42u32), Err(Error::NotAvailable(_))));
         }
     }
 }
@@ -1546,15 +2566,45 @@ pub mod sys {
 }
 
 /// Low-level capability-scoped networking primitives (`Ipv4Addr`, DNS `resolve`, `TcpStream`,
-/// `TcpListener`, `UdpSocket`) — mirroring Rust's `std::net` with zero PCI or IOMMU authority.
-///
-/// Higher-level protocols (HTTP, TLS 1.3, SNTP) live in external libraries (e.g. `cairn-net`)
-/// or standalone userland apps layered on top of `cairn::std::net`.
+/// `TlsStream`, `TcpListener`, `UdpSocket`) — mirroring Rust's `std::net` with zero PCI or IOMMU
+/// authority.
 pub mod net {
+    use alloc::vec::Vec;
     use core::fmt;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    use cairn_net::tls::{Tls13Client, TlsState, TlsVerifyMode};
 
     use crate::error::{Error, Result};
     use crate::rt::try_with_runtime;
+
+    static TLS_ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    pub(crate) fn tls_entropy(hostname: &str, port: u16) -> ([u8; 32], [u8; 32]) {
+        let seq = TLS_ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mono = crate::std::time::now_ns();
+        let wall = crate::std::time::wall_clock_unix_secs();
+        let stack_addr = (&seq as *const u64) as usize as u64;
+
+        let mut h1 = cairn_crypto::Sha256::new();
+        h1.update(b"cairn-tls13-client-random");
+        h1.update(&seq.to_le_bytes());
+        h1.update(&mono.to_le_bytes());
+        h1.update(&wall.to_le_bytes());
+        h1.update(&stack_addr.to_le_bytes());
+        h1.update(&port.to_le_bytes());
+        h1.update(hostname.as_bytes());
+        let client_random = h1.finalize();
+
+        let mut h2 = cairn_crypto::Sha256::new();
+        h2.update(b"cairn-tls13-x25519-ephemeral");
+        h2.update(&client_random);
+        h2.update(&seq.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
+        h2.update(&crate::std::time::now_ns().to_le_bytes());
+        let ephemeral_secret = h2.finalize();
+
+        (client_random, ephemeral_secret)
+    }
 
     /// An IPv4 address (`a.b.c.d`).
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1773,7 +2823,7 @@ pub mod net {
             })
         }
 
-        /// Receive a UDP datagram into `buf`, returning `(len, src_ip, src_port)`.
+    /// Receive a UDP datagram into `buf`, returning `(len, src_ip, src_port)`.
         pub fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, Ipv4Addr, u16)> {
             try_with_runtime(|rt| {
                 let proc = rt
@@ -1783,6 +2833,178 @@ pub mod net {
                 let (n, ip, src_port) = proc.net_udp_recv(&mut rt.sys, self.local_port, buf)?;
                 Ok((n, Ipv4Addr(ip), src_port))
             })
+        }
+    }
+
+    /// Strict-by-default TLS 1.3 stream (`cairn-net` + `cairn-crypto`) over [`TcpStream`].
+    pub struct TlsStream {
+        stream: TcpStream,
+        tls: Tls13Client,
+        rx_buf: Vec<u8>,
+    }
+
+    impl TlsStream {
+        /// Resolve `hostname`, connect TCP on `port`, and complete a strictly verified TLS 1.3
+        /// handshake using Cairn's embedded WebPKI root CA bundle (`cairn_crypto::default_root_ca_ders()`)
+        /// and hardware RTC wall-clock time (`cairn::std::time::wall_clock_unix_secs()`).
+        pub fn connect(hostname: &str, port: u16) -> Result<Self> {
+            let roots = cairn_crypto::default_root_ca_ders();
+            let now_unix_secs = crate::std::time::wall_clock_unix_secs();
+            Self::connect_with_mode(
+                hostname,
+                port,
+                TlsVerifyMode::Strict {
+                    root_cas_der: &roots,
+                    now_unix_secs,
+                },
+            )
+        }
+
+        /// Explicit opt-out constructor that skips X.509 certificate chain and `CertificateVerify`
+        /// validation. Intended only for local or self-signed development endpoints.
+        pub fn connect_insecure(hostname: &str, port: u16) -> Result<Self> {
+            Self::connect_with_mode(hostname, port, TlsVerifyMode::InsecureNoVerify)
+        }
+
+        fn connect_with_mode(
+            hostname: &str,
+            port: u16,
+            mode: TlsVerifyMode<'_>,
+        ) -> Result<Self> {
+            let ip = resolve(hostname)?;
+            let mut stream = TcpStream::connect(ip, port)?;
+            let (client_random, ephemeral_secret) = tls_entropy(hostname, port);
+            let mut tls = Tls13Client::new_with_mode(hostname, client_random, ephemeral_secret, mode);
+
+            let client_hello = tls.build_client_hello();
+            stream.write_all(&client_hello)?;
+
+            let mut wire = [0u8; 4096];
+            while !tls.is_established() {
+                let n = stream.read(&mut wire)?;
+                if n == 0 {
+                    return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
+                }
+                if let Some(client_fin) = tls.process_server_bytes(&wire[..n])? {
+                    stream.write_all(&client_fin)?;
+                }
+            }
+
+            Ok(Self {
+                stream,
+                tls,
+                rx_buf: Vec::new(),
+            })
+        }
+
+        /// Return the negotiated TLS 1.3 cipher suite ID (e.g. `0x1303`, `0x1301`, or `0x1302`).
+        #[inline]
+        pub fn cipher_suite(&self) -> Option<u16> {
+            self.tls.cipher_suite()
+        }
+
+        /// Read decrypted application bytes into `buf` (`Ok(0)` indicates clean EOF / `close_notify`).
+        pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            if !self.rx_buf.is_empty() {
+                let n = buf.len().min(self.rx_buf.len());
+                buf[..n].copy_from_slice(&self.rx_buf[..n]);
+                self.rx_buf.drain(..n);
+                return Ok(n);
+            }
+            if self.tls.state() == TlsState::Closed {
+                return Ok(0);
+            }
+
+            let mut wire = [0u8; 4096];
+            for _ in 0..256 {
+                let n = self.stream.read(&mut wire)?;
+                if n == 0 {
+                    let (app, _closed) = self.tls.process_app_bytes(&[])?;
+                    if app.is_empty() {
+                        return Ok(0);
+                    }
+                    let take = buf.len().min(app.len());
+                    buf[..take].copy_from_slice(&app[..take]);
+                    if take < app.len() {
+                        self.rx_buf.extend_from_slice(&app[take..]);
+                    }
+                    return Ok(take);
+                }
+
+                let (app, closed) = self.tls.process_app_bytes(&wire[..n])?;
+                if !app.is_empty() {
+                    let take = buf.len().min(app.len());
+                    buf[..take].copy_from_slice(&app[..take]);
+                    if take < app.len() {
+                        self.rx_buf.extend_from_slice(&app[take..]);
+                    }
+                    return Ok(take);
+                }
+                if closed {
+                    return Ok(0);
+                }
+            }
+            Err(Error::Errno(cairn_abi::errno::ERR_AGAIN))
+        }
+
+        /// Encrypt and transmit `buf` as TLS 1.3 application data record(s).
+        pub fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let record = self.tls.encrypt_app_data(buf)?;
+            self.stream.write_all(&record)?;
+            Ok(buf.len())
+        }
+
+        /// Encrypt and transmit the entire `buf`.
+        pub fn write_all(&mut self, mut buf: &[u8]) -> Result<()> {
+            while !buf.is_empty() {
+                let n = self.write(buf)?;
+                if n == 0 {
+                    return Err(Error::Errno(cairn_abi::errno::ERR_AGAIN));
+                }
+                buf = &buf[n..];
+            }
+            Ok(())
+        }
+
+        /// Send a TLS 1.3 `close_notify` alert and close the underlying [`TcpStream`].
+        pub fn close(mut self) -> Result<()> {
+            if self.tls.is_established()
+                && let Ok(alert) = self.tls.build_close_notify()
+            {
+                let _ = self.stream.write_all(&alert);
+            }
+            self.stream.close()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn tls_entropy_is_unique_and_connect_fails_cleanly_without_runtime() {
+            let (r1, e1) = tls_entropy("example.com", 443);
+            let (r2, e2) = tls_entropy("example.com", 443);
+            assert_ne!(r1, [0u8; 32]);
+            assert_ne!(e1, [0u8; 32]);
+            assert_ne!(r1, e1);
+            assert_ne!(r1, r2);
+            assert_ne!(e1, e2);
+
+            assert!(matches!(
+                TlsStream::connect("example.com", 443),
+                Err(Error::NotAvailable(_))
+            ));
+            assert!(matches!(
+                TlsStream::connect_insecure("127.0.0.1", 8443),
+                Err(Error::NotAvailable(_))
+            ));
         }
     }
 }

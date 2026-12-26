@@ -6,27 +6,33 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cairn_ext4::Ext4Volume;
 use cairn_fs::{FatVolume, VirtioBlkDriver};
 use cairn_net::{Ipv4Addr, NetStack, VirtioNetDriver};
 use cairn_rt::{InflightSlotSet, RingConsumer};
-use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes};
+use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, TarArchive, spawn_elf_from_bytes};
 use cairn_store::CairnStore;
+use cairn_svc::proc::{
+    FS_STAT_WIRE_LEN, FsStatSummary, LaunchPropValue, decode_fs_path_req, decode_proc_spawn_arg,
+    decode_proc_spawn_env_count, decode_proc_spawn_env_pair, decode_proc_spawn_header,
+    encode_fs_dir_entry, encode_fs_stat_resp,
+};
 use cairn_svc::store_svc::{
     StoreServiceClient, decode_kv_pair, decode_obj_record_header, decode_snap_record,
 };
 use cairn_svc::{
-    LAUNCH_FLAG_INTERACTIVE, LAUNCH_SLAB_SLOT_IDX, LaunchGrant, LaunchProp, NetServiceClient,
-    TtyServiceClient, WireReader, WireWriter, decode_store_name_req, decode_store_query_req,
-    decode_store_tag_req, encode_launch_block_with_props, encode_store_obj_summary,
-    encode_store_snap_summary, proc_op,
+    LAUNCH_FLAG_INTERACTIVE, LAUNCH_MAX_ARGS, LAUNCH_SLAB_SLOT_IDX, LaunchGrant, LaunchProp,
+    NetServiceClient, TtyServiceClient, WireReader, WireWriter, decode_store_name_req,
+    decode_store_query_req, decode_store_tag_req, encode_launch_block_with_props,
+    encode_store_obj_summary, encode_store_snap_summary, proc_op,
 };
 use cairn_test::{
     CapId, Console, Cqe, DomainTelemetry, PAGE_SIZE, SlabView, Sqe, SystemRing, TrustTier,
-    cqe_flags, domain_state, enter_flags, errno, opcode, ring_enter, spawn_role, sqe_cap_revoke,
-    sqe_console_read_inline, sqe_flags, sqe_inspect_domain, sqe_quota_split, sqe_telemetry_map,
+    boot_module_id, cqe_flags, domain_state, enter_flags, errno, opcode, ring_enter, spawn_role,
+    sqe_boot_module_info, sqe_cap_revoke, sqe_console_read_inline, sqe_flags, sqe_inspect_domain,
+    sqe_quota_split, sqe_telemetry_map,
 };
 
 use crate::supervisor::{
@@ -35,9 +41,164 @@ use crate::supervisor::{
 };
 use crate::{
     CAP_EXEC_ENDPOINT, CHILD_DOMAIN_QUOTA_BYTES, EXEC_IPC_GROUP, EXEC_RING_VA, FAIL_MARKER_MASK,
-    FAIL_MARKER_PREFIX, MAX_IPC_POLL_ITERS, SHELL_TELEMETRY_SCRATCH_VA, SUCCESS_MARKER_MASK,
-    SUCCESS_MARKER_PREFIX, bump_ud, submit_checked,
+    FAIL_MARKER_PREFIX, INITRD_VA, MAX_BOOT_MODULES, MAX_IPC_POLL_ITERS,
+    SHELL_TELEMETRY_SCRATCH_VA, SUCCESS_MARKER_MASK, SUCCESS_MARKER_PREFIX, bump_ud,
+    submit_checked,
 };
+
+/// Dedicated secondary IPC group, ring VA, endpoint, and quota slot for single-level
+/// nested `PROC_SPAWN` invocations so child commands never collide with `EXEC_IPC_GROUP`.
+const SUB_EXEC_IPC_GROUP: u32 = 17;
+const SUB_EXEC_RING_VA: u64 = 0x0000_0000_0E80_0000;
+const CAP_SUB_EXEC_ENDPOINT: CapId = CapId(133);
+const CAP_SUB_EXEC_QUOTA: CapId = CapId(134);
+const MAX_SPAWN_ENV: usize = 32;
+
+static SUB_EXEC_IN_USE: AtomicBool = AtomicBool::new(false);
+static INITRD_LEN_CACHE: AtomicUsize = AtomicUsize::new(0);
+
+struct SubExecGuard;
+
+impl Drop for SubExecGuard {
+    fn drop(&mut self) {
+        SUB_EXEC_IN_USE.store(false, Ordering::Release);
+    }
+}
+
+fn cached_initrd_archive(sys: &mut SystemRing, next_ud: &mut u64) -> Option<TarArchive<'static>> {
+    let mut len = INITRD_LEN_CACHE.load(Ordering::Acquire);
+    if len == 0 {
+        for idx in 0..MAX_BOOT_MODULES {
+            match sys.submit_sync(sqe_boot_module_info(idx, bump_ud(next_ud))) {
+                Ok(cqe) if cqe.result > 0 => {
+                    if cqe.aux32 == boot_module_id::INITRD {
+                        len = cqe.result as usize;
+                        INITRD_LEN_CACHE.store(len, Ordering::Release);
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: `init` mapped `initrd.tar` read-only at `INITRD_VA` for `len` bytes during boot.
+    let slice = unsafe { core::slice::from_raw_parts(INITRD_VA as *const u8, len) };
+    Some(TarArchive::new(slice))
+}
+
+fn find_initrd_elf(archive: TarArchive<'static>, name: &str) -> Option<&'static [u8]> {
+    if let Some(bytes) = archive.find(name) {
+        return Some(bytes);
+    }
+    let stem = name.strip_suffix(".elf").unwrap_or(name);
+    if let Some(bytes) = archive.find(stem) {
+        return Some(bytes);
+    }
+    let with_ext = format!("{stem}.elf");
+    archive.find(&with_ext)
+}
+
+pub(crate) struct ProcFsEntry {
+    pub(crate) name: String,
+    pub(crate) is_dir: bool,
+    pub(crate) size: u64,
+}
+
+pub(crate) struct ProcFsStat {
+    pub(crate) exists: bool,
+    pub(crate) is_dir: bool,
+    pub(crate) size: u64,
+}
+
+fn fs_list_dir_ext4(
+    ext4: &mut Ext4Volume<VirtioBlkDriver>,
+    sub: &str,
+) -> Result<Vec<ProcFsEntry>, i64> {
+    let raw = ext4.list_dir(sub)?;
+    let mut entries = Vec::with_capacity(raw.len());
+    for e in raw {
+        if e.name == "." || e.name == ".." {
+            continue;
+        }
+        let size = if e.is_dir {
+            0
+        } else {
+            ext4.stat_ino(e.ino).map(|s| s.size).unwrap_or(0)
+        };
+        entries.push(ProcFsEntry {
+            name: e.name,
+            is_dir: e.is_dir,
+            size,
+        });
+    }
+    Ok(entries)
+}
+
+fn fs_list_dir_fat(
+    drv: &mut VirtioBlkDriver,
+    vol: &FatVolume,
+    path: &str,
+    include_ext4_mount: bool,
+) -> Result<Vec<ProcFsEntry>, i64> {
+    let mut entries = Vec::new();
+    vol.list_dir(drv, path, |e| {
+        entries.push(ProcFsEntry {
+            name: String::from(e.name_str()),
+            is_dir: e.is_dir,
+            size: e.size as u64,
+        });
+    })?;
+    if (path == "/" || path.is_empty())
+        && include_ext4_mount
+        && !entries.iter().any(|e| e.name == "ext4")
+    {
+        entries.push(ProcFsEntry {
+            name: String::from("ext4"),
+            is_dir: true,
+            size: 0,
+        });
+    }
+    Ok(entries)
+}
+
+fn fs_stat_ext4(ext4: &mut Ext4Volume<VirtioBlkDriver>, sub: &str) -> Result<ProcFsStat, i64> {
+    match ext4.stat(sub) {
+        Ok(st) => Ok(ProcFsStat {
+            exists: true,
+            is_dir: st.is_dir,
+            size: st.size,
+        }),
+        Err(e) if e == errno::ERR_INVAL => Ok(ProcFsStat {
+            exists: false,
+            is_dir: false,
+            size: 0,
+        }),
+        Err(e) => Err(e),
+    }
+}
+
+fn fs_stat_fat(
+    drv: &mut VirtioBlkDriver,
+    vol: &FatVolume,
+    path: &str,
+) -> Result<ProcFsStat, i64> {
+    match vol.stat(drv, path) {
+        Ok(meta) => Ok(ProcFsStat {
+            exists: true,
+            is_dir: meta.is_dir,
+            size: meta.size as u64,
+        }),
+        Err(e) if e == errno::ERR_INVAL => Ok(ProcFsStat {
+            exists: false,
+            is_dir: false,
+            size: 0,
+        }),
+        Err(e) => Err(e),
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct EscrowGrantReq {
@@ -234,6 +395,48 @@ pub(crate) trait ProcIo {
         path: &str,
         data: &[u8],
     ) -> Result<(), i64>;
+    fn fs_list_dir(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _path: &str,
+    ) -> Result<Vec<ProcFsEntry>, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+    fn fs_mkdir(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _path: &str,
+    ) -> Result<(), i64> {
+        Err(errno::ERR_NOSYS)
+    }
+    fn fs_remove(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _path: &str,
+    ) -> Result<(), i64> {
+        Err(errno::ERR_NOSYS)
+    }
+    fn fs_stat(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _path: &str,
+    ) -> Result<ProcFsStat, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+    fn proc_spawn(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _name: &str,
+        _args: &[String],
+        _env: &[(String, String)],
+    ) -> Result<(i32, Vec<u8>), i64> {
+        Err(errno::ERR_NOSYS)
+    }
 
     fn list_domains(
         &mut self,
@@ -520,6 +723,422 @@ impl ProcIo for CaptureProcIo<'_> {
         let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
         ext4.write_file(sub, data)
     }
+
+    fn fs_list_dir(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        path: &str,
+    ) -> Result<Vec<ProcFsEntry>, i64> {
+        if let Some(sub) = strip_ext4_prefix(path) {
+            let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+            return fs_list_dir_ext4(ext4, sub);
+        }
+        let has_ext4 = self.ext4.is_some();
+        let (drv, vol) = self.fat.as_mut().ok_or(errno::ERR_INVAL)?;
+        fs_list_dir_fat(drv, vol, path, has_ext4)
+    }
+
+    fn fs_mkdir(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        path: &str,
+    ) -> Result<(), i64> {
+        let sub = strip_ext4_prefix(path).ok_or(errno::ERR_PERM)?;
+        let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+        ext4.mkdir(sub).map(|_| ())
+    }
+
+    fn fs_remove(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        path: &str,
+    ) -> Result<(), i64> {
+        let sub = strip_ext4_prefix(path).ok_or(errno::ERR_PERM)?;
+        let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+        ext4.unlink(sub)
+    }
+
+    fn fs_stat(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        path: &str,
+    ) -> Result<ProcFsStat, i64> {
+        if let Some(sub) = strip_ext4_prefix(path) {
+            let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+            return fs_stat_ext4(ext4, sub);
+        }
+        let (drv, vol) = self.fat.as_mut().ok_or(errno::ERR_INVAL)?;
+        fs_stat_fat(drv, vol, path)
+    }
+
+    fn proc_spawn(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        name: &str,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> Result<(i32, Vec<u8>), i64> {
+        spawn_nested_child(self, sys, next_ud, name, args, env)
+    }
+}
+
+struct SubCaptureProcIo<'a, IO: ProcIo> {
+    inner: &'a mut IO,
+    captured: &'a mut Vec<u8>,
+}
+
+impl<IO: ProcIo> ProcIo for SubCaptureProcIo<'_, IO> {
+    fn write_stdout(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        bytes: &[u8],
+    ) -> Result<usize, i64> {
+        self.captured.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn read_stdin(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _out: &mut [u8],
+    ) -> Result<usize, i64> {
+        Ok(0)
+    }
+
+    fn store_get(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        name: &str,
+    ) -> Result<Vec<u8>, i64> {
+        self.inner.store_get(sys, next_ud, name)
+    }
+
+    fn store_put(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        name: &str,
+        data: &[u8],
+    ) -> Result<(), i64> {
+        self.inner.store_put(sys, next_ud, name, data)
+    }
+
+    fn store_query(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        filter: Option<&str>,
+    ) -> Result<Vec<ProcStoreObj>, i64> {
+        self.inner.store_query(sys, next_ud, filter)
+    }
+
+    fn store_tag(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        name: &str,
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<(), i64> {
+        self.inner.store_tag(sys, next_ud, name, key, value)
+    }
+
+    fn store_seal(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        name: &str,
+    ) -> Result<(), i64> {
+        self.inner.store_seal(sys, next_ud, name)
+    }
+
+    fn store_delete(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        name: &str,
+    ) -> Result<(), i64> {
+        self.inner.store_delete(sys, next_ud, name)
+    }
+
+    fn store_snap_create(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        label: &str,
+    ) -> Result<u64, i64> {
+        self.inner.store_snap_create(sys, next_ud, label)
+    }
+
+    fn store_snap_list(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+    ) -> Result<Vec<ProcStoreSnap>, i64> {
+        self.inner.store_snap_list(sys, next_ud)
+    }
+
+    fn store_rollback(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        label: &str,
+    ) -> Result<(), i64> {
+        self.inner.store_rollback(sys, next_ud, label)
+    }
+
+    fn fs_read(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        path: &str,
+        max_len: usize,
+    ) -> Result<Vec<u8>, i64> {
+        self.inner.fs_read(sys, next_ud, path, max_len)
+    }
+
+    fn fs_write(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        path: &str,
+        data: &[u8],
+    ) -> Result<(), i64> {
+        self.inner.fs_write(sys, next_ud, path, data)
+    }
+
+    fn fs_list_dir(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        path: &str,
+    ) -> Result<Vec<ProcFsEntry>, i64> {
+        self.inner.fs_list_dir(sys, next_ud, path)
+    }
+
+    fn fs_mkdir(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        path: &str,
+    ) -> Result<(), i64> {
+        self.inner.fs_mkdir(sys, next_ud, path)
+    }
+
+    fn fs_remove(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        path: &str,
+    ) -> Result<(), i64> {
+        self.inner.fs_remove(sys, next_ud, path)
+    }
+
+    fn fs_stat(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        path: &str,
+    ) -> Result<ProcFsStat, i64> {
+        self.inner.fs_stat(sys, next_ud, path)
+    }
+
+    fn list_domains(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+    ) -> Result<Vec<cairn_svc::proc::ProcDomainRecord>, i64> {
+        Err(errno::ERR_PERM)
+    }
+
+    fn revoke_domain(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _cap_id: CapId,
+    ) -> Result<u64, i64> {
+        Err(errno::ERR_PERM)
+    }
+
+    fn proc_spawn(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _name: &str,
+        _args: &[String],
+        _env: &[(String, String)],
+    ) -> Result<(i32, Vec<u8>), i64> {
+        Err(errno::ERR_BUSY)
+    }
+
+    fn net_dns_resolve(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        hostname: &str,
+    ) -> Result<[u8; 4], i64> {
+        self.inner.net_dns_resolve(sys, next_ud, hostname)
+    }
+
+    fn net_tcp_connect(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        ip: [u8; 4],
+        port: u16,
+    ) -> Result<u32, i64> {
+        self.inner.net_tcp_connect(sys, next_ud, ip, port)
+    }
+
+    fn net_tcp_listen(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        port: u16,
+    ) -> Result<(), i64> {
+        self.inner.net_tcp_listen(sys, next_ud, port)
+    }
+
+    fn net_tcp_accept(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        port: u16,
+        max_polls: u32,
+    ) -> Result<(u32, [u8; 4], u16), i64> {
+        self.inner.net_tcp_accept(sys, next_ud, port, max_polls)
+    }
+
+    fn net_tcp_send(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        conn_id: u32,
+        data: &[u8],
+    ) -> Result<usize, i64> {
+        self.inner.net_tcp_send(sys, next_ud, conn_id, data)
+    }
+
+    fn net_tcp_recv(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        conn_id: u32,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.inner.net_tcp_recv(sys, next_ud, conn_id, out)
+    }
+
+    fn net_tcp_close(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        conn_id: u32,
+    ) -> Result<(), i64> {
+        self.inner.net_tcp_close(sys, next_ud, conn_id)
+    }
+
+    fn net_udp_send(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+        src_port: u16,
+        data: &[u8],
+    ) -> Result<usize, i64> {
+        self.inner
+            .net_udp_send(sys, next_ud, dst_ip, dst_port, src_port, data)
+    }
+
+    fn net_udp_recv(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        local_port: u16,
+        out: &mut [u8],
+    ) -> Result<(usize, [u8; 4], u16), i64> {
+        self.inner.net_udp_recv(sys, next_ud, local_port, out)
+    }
+}
+
+fn spawn_nested_child<IO: ProcIo>(
+    io: &mut IO,
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+    name: &str,
+    args: &[String],
+    env: &[(String, String)],
+) -> Result<(i32, Vec<u8>), i64> {
+    if name.is_empty() {
+        return Err(errno::ERR_INVAL);
+    }
+    if SUB_EXEC_IN_USE
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return Err(errno::ERR_BUSY);
+    }
+    let _guard = SubExecGuard;
+
+    let owned_elf: Vec<u8>;
+    let elf_slice: &[u8] = if let Some(bytes) =
+        cached_initrd_archive(sys, next_ud).and_then(|arch| find_initrd_elf(arch, name))
+    {
+        bytes
+    } else {
+        let stem = name.strip_suffix(".elf").unwrap_or(name);
+        let with_ext = format!("{stem}.elf");
+        if let Ok(b) = io.store_get(sys, next_ud, name) {
+            owned_elf = b;
+        } else if let Ok(b) = io.store_get(sys, next_ud, stem) {
+            owned_elf = b;
+        } else if let Ok(b) = io.store_get(sys, next_ud, &with_ext) {
+            owned_elf = b;
+        } else {
+            return Err(errno::ERR_INVAL);
+        }
+        &owned_elf
+    };
+
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let prop_refs: Vec<LaunchProp<'_>> = env
+        .iter()
+        .map(|(k, v)| LaunchProp {
+            key: k.as_str(),
+            value: LaunchPropValue::Str(v.as_str()),
+        })
+        .collect();
+
+    let mut captured = Vec::new();
+    let mut sub_io = SubCaptureProcIo {
+        inner: io,
+        captured: &mut captured,
+    };
+    let res = run_proc_program_on_channel(
+        sys,
+        next_ud,
+        elf_slice,
+        &arg_refs,
+        &prop_refs,
+        &[],
+        CAP_SUB_EXEC_QUOTA,
+        TrustTier::User,
+        false,
+        SUB_EXEC_IPC_GROUP,
+        SUB_EXEC_RING_VA,
+        CAP_SUB_EXEC_ENDPOINT,
+        &mut sub_io,
+    )?;
+    Ok((res.exit_code as i32, captured))
 }
 
 pub(crate) fn push_proc_cqe(peer: &mut RingConsumer, sys: &mut SystemRing, cqe: Cqe) {
@@ -568,12 +1187,45 @@ pub(crate) fn run_proc_program_with_props<IO: ProcIo>(
     interactive: bool,
     io: &mut IO,
 ) -> Result<ProcRunResult, i64> {
-    let (mut peer_cons, mut slab, db_cap) = attach_consumer_ring(
+    run_proc_program_on_channel(
         sys,
         next_ud,
+        elf_bytes,
+        args,
+        props,
+        escrow_reqs,
+        quota_cap,
+        tier,
+        interactive,
         EXEC_IPC_GROUP,
         EXEC_RING_VA,
         CAP_EXEC_ENDPOINT,
+        io,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_proc_program_on_channel<IO: ProcIo>(
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+    elf_bytes: &[u8],
+    args: &[&str],
+    props: &[LaunchProp<'_>],
+    escrow_reqs: &[EscrowGrantReq],
+    quota_cap: CapId,
+    tier: TrustTier,
+    interactive: bool,
+    ipc_group: u32,
+    ring_va: u64,
+    endpoint_cap: CapId,
+    io: &mut IO,
+) -> Result<ProcRunResult, i64> {
+    let (mut peer_cons, mut slab, db_cap) = attach_consumer_ring(
+        sys,
+        next_ud,
+        ipc_group,
+        ring_va,
+        endpoint_cap,
     )?;
 
     let cleanup_ring_and_ep =
@@ -588,7 +1240,7 @@ pub(crate) fn run_proc_program_with_props<IO: ProcIo>(
             }
             let _ = sys.submit_sync(Sqe {
                 opcode: opcode::OP_CAP_CLOSE,
-                cap_or_grant: CAP_EXEC_ENDPOINT.raw(),
+                cap_or_grant: endpoint_cap.raw(),
                 user_data: bump_ud(next_ud),
                 ..Sqe::default()
             });
@@ -597,17 +1249,17 @@ pub(crate) fn run_proc_program_with_props<IO: ProcIo>(
                 sqe_flags::FORCE_CASCADE,
                 bump_ud(next_ud),
             ));
-            unmap_peer_ring(sys, next_ud, EXEC_RING_VA);
+            unmap_peer_ring(sys, next_ud, ring_va);
         };
 
-    // Pre-stage any capability escrow grants on CAP_EXEC_ENDPOINT before starting the child.
+    // Pre-stage any capability escrow grants on endpoint_cap before starting the child.
     let mut staged_grants: Vec<LaunchGrant> = Vec::with_capacity(escrow_reqs.len());
     for req in escrow_reqs {
         match submit_checked(
             sys,
             Sqe {
                 opcode: opcode::OP_CAP_SEND,
-                cap_or_grant: CAP_EXEC_ENDPOINT.raw(),
+                cap_or_grant: endpoint_cap.raw(),
                 user_data: bump_ud(next_ud),
                 args: [req.src_cap.raw() as u64, req.rights as u64, req.seq_token, 0],
                 ..Sqe::default()
@@ -640,7 +1292,7 @@ pub(crate) fn run_proc_program_with_props<IO: ProcIo>(
         return Err(e);
     }
 
-    // Split dedicated child quota and spawn the child as IPC_PRODUCER on EXEC_IPC_GROUP.
+    // Split dedicated child quota and spawn the child as IPC_PRODUCER on ipc_group.
     if let Err(e) = submit_checked(
         sys,
         sqe_quota_split(
@@ -657,7 +1309,7 @@ pub(crate) fn run_proc_program_with_props<IO: ProcIo>(
     let cfg = SpawnConfig {
         quota_cap,
         trust_tier: tier,
-        ipc_group: EXEC_IPC_GROUP,
+        ipc_group,
         role: spawn_role::IPC_PRODUCER,
         loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
     };
@@ -875,7 +1527,10 @@ pub(crate) fn run_proc_program_with_props<IO: ProcIo>(
                 proc_op::STORE_PUT | proc_op::FS_WRITE => {
                     let src_slot = sqe.args[0] as u32;
                     let payload_len = sqe.args[1] as u32;
-                    let append = (sqe.args[2] & 1) != 0;
+                    let write_mode = sqe.args[2];
+                    let append = (write_mode & 1) != 0;
+                    let at_offset = (write_mode & 2) != 0;
+                    let byte_offset = sqe.args[3] as usize;
                     if sqe.slab_slot != expected_slab_slot
                         || sqe.slab_gen != expected_slab_gen
                         || sqe.len == 0
@@ -911,6 +1566,23 @@ pub(crate) fn run_proc_program_with_props<IO: ProcIo>(
                                         io.store_put(sys, next_ud, &key, &cur)
                                     } else {
                                         io.store_put(sys, next_ud, &key, &payload)
+                                    }
+                                } else if at_offset {
+                                    match byte_offset.checked_add(payload.len()) {
+                                        None => Err(errno::ERR_OVERFLOW),
+                                        Some(end) if end > 4 * 1024 * 1024 => {
+                                            Err(errno::ERR_OVERFLOW)
+                                        }
+                                        Some(end) => {
+                                            let mut cur = io
+                                                .fs_read(sys, next_ud, &key, 4 * 1024 * 1024)
+                                                .unwrap_or_default();
+                                            if cur.len() < end {
+                                                cur.resize(end, 0);
+                                            }
+                                            cur[byte_offset..end].copy_from_slice(&payload);
+                                            io.fs_write(sys, next_ud, &key, &cur)
+                                        }
                                     }
                                 } else if append {
                                     let mut cur = io
@@ -1405,6 +2077,237 @@ pub(crate) fn run_proc_program_with_props<IO: ProcIo>(
                     }
                 }
 
+                proc_op::FS_LIST_DIR => {
+                    let dst_slot = sqe.args[0] as u32;
+                    let dst_max = (sqe.args[1] as usize).min(slab.slot_size() as usize);
+                    if sqe.slab_slot != expected_slab_slot
+                        || sqe.slab_gen != expected_slab_gen
+                        || slab
+                            .validate_range(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .is_none()
+                        || slab.validate_range(dst_slot, 0, dst_max as u32).is_none()
+                    {
+                        Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                    } else if !inflight.acquire(sqe.slot_idx) {
+                        Cqe::simple(sqe.user_data, errno::ERR_DUP_SLOT, 0)
+                    } else if dst_slot != sqe.slot_idx && !inflight.acquire(dst_slot) {
+                        let _ = inflight.release(sqe.slot_idx);
+                        Cqe::simple(sqe.user_data, errno::ERR_DUP_SLOT, 0)
+                    } else {
+                        let path_opt = slab
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .and_then(decode_fs_path_req)
+                            .map(String::from);
+                        let reply = match path_opt {
+                            Some(path) => match io.fs_list_dir(sys, next_ud, &path) {
+                                Ok(entries) => {
+                                    let mut out = vec![0u8; dst_max];
+                                    let mut w = WireWriter::new(&mut out);
+                                    if !w.write_u16(0) {
+                                        Cqe::simple(sqe.user_data, errno::ERR_OVERFLOW, 0)
+                                    } else {
+                                        let mut written: u16 = 0;
+                                        for e in &entries {
+                                            if !encode_fs_dir_entry(&mut w, &e.name, e.is_dir, e.size) {
+                                                break;
+                                            }
+                                            written = written.saturating_add(1);
+                                        }
+                                        let byte_len = w.finish();
+                                        out[0..2].copy_from_slice(&written.to_le_bytes());
+                                        if slab.write_from(dst_slot, 0, &out[..byte_len]) {
+                                            Cqe::slab(
+                                                sqe.user_data,
+                                                byte_len as i64,
+                                                0,
+                                                expected_slab_slot,
+                                                expected_slab_gen,
+                                                dst_slot,
+                                                0,
+                                            )
+                                        } else {
+                                            Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                                        }
+                                    }
+                                }
+                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                            },
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        };
+                        if dst_slot != sqe.slot_idx {
+                            let _ = inflight.release(dst_slot);
+                        }
+                        let _ = inflight.release(sqe.slot_idx);
+                        reply
+                    }
+                }
+
+                proc_op::FS_MKDIR | proc_op::FS_REMOVE => {
+                    if sqe.slab_slot != expected_slab_slot
+                        || sqe.slab_gen != expected_slab_gen
+                        || slab
+                            .validate_range(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .is_none()
+                    {
+                        Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                    } else if !inflight.acquire(sqe.slot_idx) {
+                        Cqe::simple(sqe.user_data, errno::ERR_DUP_SLOT, 0)
+                    } else {
+                        let path_opt = slab
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .and_then(decode_fs_path_req)
+                            .map(String::from);
+                        let reply = match path_opt {
+                            Some(path) => {
+                                let res = if sqe.opcode == proc_op::FS_MKDIR {
+                                    io.fs_mkdir(sys, next_ud, &path)
+                                } else {
+                                    io.fs_remove(sys, next_ud, &path)
+                                };
+                                match res {
+                                    Ok(()) => Cqe::simple(sqe.user_data, errno::OK, 0),
+                                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                }
+                            }
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        };
+                        let _ = inflight.release(sqe.slot_idx);
+                        reply
+                    }
+                }
+
+                proc_op::FS_STAT => {
+                    let dst_slot = sqe.args[0] as u32;
+                    let dst_max = (sqe.args[1] as usize).min(slab.slot_size() as usize);
+                    if sqe.slab_slot != expected_slab_slot
+                        || sqe.slab_gen != expected_slab_gen
+                        || dst_max < FS_STAT_WIRE_LEN
+                        || slab
+                            .validate_range(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .is_none()
+                        || slab.validate_range(dst_slot, 0, dst_max as u32).is_none()
+                    {
+                        Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                    } else if !inflight.acquire(sqe.slot_idx) {
+                        Cqe::simple(sqe.user_data, errno::ERR_DUP_SLOT, 0)
+                    } else if dst_slot != sqe.slot_idx && !inflight.acquire(dst_slot) {
+                        let _ = inflight.release(sqe.slot_idx);
+                        Cqe::simple(sqe.user_data, errno::ERR_DUP_SLOT, 0)
+                    } else {
+                        let path_opt = slab
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .and_then(decode_fs_path_req)
+                            .map(String::from);
+                        let reply = match path_opt {
+                            Some(path) => match io.fs_stat(sys, next_ud, &path) {
+                                Ok(st) => {
+                                    let mut raw = [0u8; FS_STAT_WIRE_LEN];
+                                    let wire = FsStatSummary {
+                                        exists: st.exists,
+                                        is_dir: st.is_dir,
+                                        size: st.size,
+                                    };
+                                    match encode_fs_stat_resp(&mut raw, wire) {
+                                        Some(n) if slab.write_from(dst_slot, 0, &raw[..n]) => {
+                                            Cqe::slab(
+                                                sqe.user_data,
+                                                n as i64,
+                                                0,
+                                                expected_slab_slot,
+                                                expected_slab_gen,
+                                                dst_slot,
+                                                0,
+                                            )
+                                        }
+                                        _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                                    }
+                                }
+                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                            },
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        };
+                        if dst_slot != sqe.slot_idx {
+                            let _ = inflight.release(dst_slot);
+                        }
+                        let _ = inflight.release(sqe.slot_idx);
+                        reply
+                    }
+                }
+
+                proc_op::PROC_SPAWN => {
+                    let dst_slot = sqe.args[0] as u32;
+                    let dst_max = (sqe.args[1] as usize).min(slab.slot_size() as usize);
+                    if sqe.slab_slot != expected_slab_slot
+                        || sqe.slab_gen != expected_slab_gen
+                        || slab
+                            .validate_range(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .is_none()
+                        || slab.validate_range(dst_slot, 0, dst_max as u32).is_none()
+                    {
+                        Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                    } else if !inflight.acquire(sqe.slot_idx) {
+                        Cqe::simple(sqe.user_data, errno::ERR_DUP_SLOT, 0)
+                    } else if dst_slot != sqe.slot_idx && !inflight.acquire(dst_slot) {
+                        let _ = inflight.release(sqe.slot_idx);
+                        Cqe::simple(sqe.user_data, errno::ERR_DUP_SLOT, 0)
+                    } else {
+                        let parsed = slab
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .and_then(|req| {
+                                let mut r = WireReader::new(req);
+                                let (name, argc) = decode_proc_spawn_header(&mut r)?;
+                                if (argc as usize) > LAUNCH_MAX_ARGS {
+                                    return None;
+                                }
+                                let mut arg_list = Vec::with_capacity(argc as usize);
+                                for _ in 0..argc {
+                                    arg_list.push(String::from(decode_proc_spawn_arg(&mut r)?));
+                                }
+                                let envc = decode_proc_spawn_env_count(&mut r)?;
+                                if (envc as usize) > MAX_SPAWN_ENV {
+                                    return None;
+                                }
+                                let mut env_list = Vec::with_capacity(envc as usize);
+                                for _ in 0..envc {
+                                    let (k, v) = decode_proc_spawn_env_pair(&mut r)?;
+                                    env_list.push((String::from(k), String::from(v)));
+                                }
+                                Some((String::from(name), arg_list, env_list))
+                            });
+                        let reply = match parsed {
+                            Some((name, arg_list, env_list)) => {
+                                match io.proc_spawn(sys, next_ud, &name, &arg_list, &env_list) {
+                                    Ok((code, stdout)) => {
+                                        let copy_len = stdout.len().min(dst_max);
+                                        if copy_len == 0
+                                            || slab.write_from(dst_slot, 0, &stdout[..copy_len])
+                                        {
+                                            Cqe::slab(
+                                                sqe.user_data,
+                                                copy_len as i64,
+                                                0,
+                                                expected_slab_slot,
+                                                expected_slab_gen,
+                                                dst_slot,
+                                                code as u32,
+                                            )
+                                        } else {
+                                            Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                                        }
+                                    }
+                                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                }
+                            }
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        };
+                        if dst_slot != sqe.slot_idx {
+                            let _ = inflight.release(dst_slot);
+                        }
+                        let _ = inflight.release(sqe.slot_idx);
+                        reply
+                    }
+                }
+
                 proc_op::EXIT => {
                     *exit_code = sqe.args[0] as i64;
                     exited = true;
@@ -1520,7 +2423,7 @@ pub(crate) fn run_proc_program_with_props<IO: ProcIo>(
     ));
     let _ = sys.submit_sync(Sqe {
         opcode: opcode::OP_CAP_CLOSE,
-        cap_or_grant: CAP_EXEC_ENDPOINT.raw(),
+        cap_or_grant: endpoint_cap.raw(),
         user_data: bump_ud(next_ud),
         ..Sqe::default()
     });
@@ -1529,7 +2432,7 @@ pub(crate) fn run_proc_program_with_props<IO: ProcIo>(
         sqe_flags::FORCE_CASCADE,
         bump_ud(next_ud),
     ));
-    unmap_peer_ring(sys, next_ud, EXEC_RING_VA);
+    unmap_peer_ring(sys, next_ud, ring_va);
 
     Ok(ProcRunResult {
         exit_code,
@@ -1896,6 +2799,74 @@ impl ProcIo for ShellProcIo<'_> {
         ensure_ext4_opt(self.ext4, sys, next_ud)?;
         let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
         ext4.write_file(sub, data)
+    }
+
+    fn fs_list_dir(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        path: &str,
+    ) -> Result<Vec<ProcFsEntry>, i64> {
+        if let Some(sub) = strip_ext4_prefix(path) {
+            ensure_ext4_opt(self.ext4, sys, next_ud)?;
+            let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+            return fs_list_dir_ext4(ext4, sub);
+        }
+        ensure_blk_opt(self.blk, sys, next_ud)?;
+        let has_ext4 = self.ext4.is_some();
+        let (drv, vol) = self.blk.as_mut().ok_or(errno::ERR_INVAL)?;
+        fs_list_dir_fat(drv, vol, path, has_ext4)
+    }
+
+    fn fs_mkdir(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        path: &str,
+    ) -> Result<(), i64> {
+        let sub = strip_ext4_prefix(path).ok_or(errno::ERR_PERM)?;
+        ensure_ext4_opt(self.ext4, sys, next_ud)?;
+        let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+        ext4.mkdir(sub).map(|_| ())
+    }
+
+    fn fs_remove(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        path: &str,
+    ) -> Result<(), i64> {
+        let sub = strip_ext4_prefix(path).ok_or(errno::ERR_PERM)?;
+        ensure_ext4_opt(self.ext4, sys, next_ud)?;
+        let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+        ext4.unlink(sub)
+    }
+
+    fn fs_stat(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        path: &str,
+    ) -> Result<ProcFsStat, i64> {
+        if let Some(sub) = strip_ext4_prefix(path) {
+            ensure_ext4_opt(self.ext4, sys, next_ud)?;
+            let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+            return fs_stat_ext4(ext4, sub);
+        }
+        ensure_blk_opt(self.blk, sys, next_ud)?;
+        let (drv, vol) = self.blk.as_mut().ok_or(errno::ERR_INVAL)?;
+        fs_stat_fat(drv, vol, path)
+    }
+
+    fn proc_spawn(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        name: &str,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> Result<(i32, Vec<u8>), i64> {
+        spawn_nested_child(self, sys, next_ud, name, args, env)
     }
 
     fn list_domains(

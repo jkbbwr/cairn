@@ -6,7 +6,9 @@ license.workspace = true
 
 [dependencies]
 cairn-abi = { workspace = true }
+cairn-crypto = { workspace = true }
 cairn-macros = { workspace = true }
+cairn-net = { workspace = true }
 cairn-rt = { workspace = true }
 cairn-std = { workspace = true }
 cairn-svc = { workspace = true }

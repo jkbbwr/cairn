@@ -1,6 +1,6 @@
 //! Cairn OS Native Freestanding Zig SDK.
 //!
-//! Wraps the pure-Cairn C ABI (`crates/cairn-sys`, `include/cairn.h`,
+//! Wraps the pure-Cairn L0 C ABI (`sdk/cairn-c-rt`, `include/cairn.h`,
 //! `include/cairn_app.h`) and single-trap `ring_enter` inline assembly across
 //! `aarch64`, `x86_64`, and `riscv64` into idiomatic freestanding Zig.
 
@@ -70,7 +70,12 @@ inline fn checkSize(rc: i64) Error!usize {
     return @intCast(rc);
 }
 
-/// Raw `extern "C"` symbols exported by `crates/cairn-sys`.
+inline fn checkU64(rc: i64) Error!u64 {
+    if (rc < 0) return errorFromCode(rc);
+    return @intCast(rc);
+}
+
+/// Raw `extern "C"` symbols exported by `sdk/cairn-c-rt` (`libcairn_c_rt.a`).
 pub const abi = struct {
     pub extern fn cairn_ring_enter(flags: u64, min_complete: u64, deadline_ns: u64) callconv(.c) i64;
     pub extern fn cairn_yield() callconv(.c) i64;
@@ -90,11 +95,32 @@ pub const abi = struct {
 
     pub extern fn cairn_store_get(name: [*:0]const u8, buf: ?[*]u8, cap: usize) callconv(.c) i64;
     pub extern fn cairn_store_put(name: [*:0]const u8, data: ?[*]const u8, len: usize) callconv(.c) i64;
+    pub extern fn cairn_store_query(filter_ptr: ?[*]const u8, filter_len: usize, out_buf: ?[*]u8, out_cap: usize) callconv(.c) i64;
+    pub extern fn cairn_store_tag(name_ptr: ?[*]const u8, name_len: usize, key_ptr: ?[*]const u8, key_len: usize, val_ptr: ?[*]const u8, val_len: usize) callconv(.c) i64;
+    pub extern fn cairn_store_seal(name_ptr: ?[*]const u8, name_len: usize) callconv(.c) i64;
+    pub extern fn cairn_store_delete(name_ptr: ?[*]const u8, name_len: usize) callconv(.c) i64;
+    pub extern fn cairn_store_snap_create(label_ptr: ?[*]const u8, label_len: usize) callconv(.c) i64;
+    pub extern fn cairn_store_rollback(label_ptr: ?[*]const u8, label_len: usize) callconv(.c) i64;
 
     pub extern fn cairn_fs_read(path: [*:0]const u8, buf: ?[*]u8, cap: usize) callconv(.c) i64;
     pub extern fn cairn_fs_write(path: [*:0]const u8, data: ?[*]const u8, len: usize) callconv(.c) i64;
 
+    pub extern fn cairn_net_resolve(host_ptr: ?[*]const u8, host_len: usize, out_ip4: ?[*]u8) callconv(.c) i64;
+    pub extern fn cairn_tcp_connect(ip4: ?[*]const u8, port: u16) callconv(.c) i64;
+    pub extern fn cairn_tcp_listen(port: u16) callconv(.c) i64;
+    pub extern fn cairn_tcp_accept(port: u16, max_polls: u32, out_peer_ip4: ?[*]u8, out_peer_port: ?*u16) callconv(.c) i64;
+    pub extern fn cairn_tcp_read(conn_id: u32, out_buf: ?[*]u8, out_cap: usize) callconv(.c) i64;
+    pub extern fn cairn_tcp_write(conn_id: u32, data_ptr: ?[*]const u8, data_len: usize) callconv(.c) i64;
+    pub extern fn cairn_tcp_close(conn_id: u32) callconv(.c) i64;
+    pub extern fn cairn_udp_send(dst_ip4: ?[*]const u8, dst_port: u16, src_port: u16, data_ptr: ?[*]const u8, data_len: usize) callconv(.c) i64;
+    pub extern fn cairn_udp_recv(local_port: u16, out_buf: ?[*]u8, out_cap: usize, out_src_ip4: ?[*]u8, out_src_port: ?*u16) callconv(.c) i64;
+
+    pub extern fn cairn_env_get(key_ptr: ?[*]const u8, key_len: usize, out_buf: ?[*]u8, out_cap: usize) callconv(.c) i64;
+    pub extern fn cairn_env_set(key_ptr: ?[*]const u8, key_len: usize, val_ptr: ?[*]const u8, val_len: usize) callconv(.c) i64;
+    pub extern fn cairn_env_remove(key_ptr: ?[*]const u8, key_len: usize) callconv(.c) i64;
+
     pub extern fn cairn_clock_ns() callconv(.c) u64;
+    pub extern fn cairn_wall_clock_unix_secs() callconv(.c) u64;
     pub extern fn cairn_sleep_ns(ns: u64) callconv(.c) void;
     pub extern fn cairn_sleep_ms(ms: u64) callconv(.c) void;
 
@@ -234,7 +260,7 @@ pub const io = struct {
     }
 };
 
-/// Named `cairn-store` object access (`cairn.proc.v1`).
+/// Named `cairn-store` object, metadata tag, seal, and O(1) CoW snapshot access (`cairn.proc.v1`).
 pub const store = struct {
     /// Reads object `name` into `buf`, returning the populated subslice.
     pub fn get(name: [:0]const u8, buf: []u8) Error![]u8 {
@@ -247,6 +273,55 @@ pub const store = struct {
     pub fn put(name: [:0]const u8, data: []const u8) Error!void {
         const ptr: ?[*]const u8 = if (data.len == 0) null else data.ptr;
         return checkVoid(abi.cairn_store_put(name.ptr, ptr, data.len));
+    }
+
+    /// Queries objects matching an optional `"key=value"` filter (`null` queries all),
+    /// writing newline-delimited UTF-8 records `"name\tsize\tsealed\ttags\n"` into `buf`.
+    pub fn query(filter: ?[]const u8, buf: []u8) Error![]u8 {
+        const fptr: ?[*]const u8 = if (filter) |f| (if (f.len == 0) null else f.ptr) else null;
+        const flen: usize = if (filter) |f| f.len else 0;
+        const out_ptr: ?[*]u8 = if (buf.len == 0) null else buf.ptr;
+        const n = try checkSize(abi.cairn_store_query(fptr, flen, out_ptr, buf.len));
+        return buf[0..n];
+    }
+
+    /// Sets metadata tag `key=value` on named object `name`.
+    pub fn tag(name: []const u8, key: []const u8, value: []const u8) Error!void {
+        const nptr: ?[*]const u8 = if (name.len == 0) null else name.ptr;
+        const kptr: ?[*]const u8 = if (key.len == 0) null else key.ptr;
+        const vptr: [*]const u8 = if (value.len == 0) "".ptr else value.ptr;
+        return checkVoid(abi.cairn_store_tag(nptr, name.len, kptr, key.len, vptr, value.len));
+    }
+
+    /// Removes metadata tag `key` from named object `name`.
+    pub fn untag(name: []const u8, key: []const u8) Error!void {
+        const nptr: ?[*]const u8 = if (name.len == 0) null else name.ptr;
+        const kptr: ?[*]const u8 = if (key.len == 0) null else key.ptr;
+        return checkVoid(abi.cairn_store_tag(nptr, name.len, kptr, key.len, null, 0));
+    }
+
+    /// Permanently seals named object `name` immutable.
+    pub fn seal(name: []const u8) Error!void {
+        const nptr: ?[*]const u8 = if (name.len == 0) null else name.ptr;
+        return checkVoid(abi.cairn_store_seal(nptr, name.len));
+    }
+
+    /// Deletes unsealed named object `name`.
+    pub fn delete(name: []const u8) Error!void {
+        const nptr: ?[*]const u8 = if (name.len == 0) null else name.ptr;
+        return checkVoid(abi.cairn_store_delete(nptr, name.len));
+    }
+
+    /// Creates an O(1) CoW snapshot named `label`, returning its snapshot ID (`txg`).
+    pub fn snapCreate(label: []const u8) Error!u64 {
+        const lptr: ?[*]const u8 = if (label.len == 0) null else label.ptr;
+        return checkU64(abi.cairn_store_snap_create(lptr, label.len));
+    }
+
+    /// Atomically rolls back `cairn-store` to the named snapshot `label`.
+    pub fn rollback(label: []const u8) Error!void {
+        const lptr: ?[*]const u8 = if (label.len == 0) null else label.ptr;
+        return checkVoid(abi.cairn_store_rollback(lptr, label.len));
     }
 };
 
@@ -266,11 +341,159 @@ pub const fs = struct {
     }
 };
 
-/// Monotonic kernel clock and VCore sleep helpers.
+/// Capability-scoped networking (`Ipv4Addr`, DNS `resolve`, `TcpStream`, `TcpListener`, `UdpSocket`).
+pub const net = struct {
+    /// Four-octet IPv4 address (`a.b.c.d`).
+    pub const Ipv4Addr = struct {
+        octets: [4]u8,
+
+        pub const localhost: Ipv4Addr = .{ .octets = .{ 127, 0, 0, 1 } };
+        pub const unspecified: Ipv4Addr = .{ .octets = .{ 0, 0, 0, 0 } };
+
+        pub inline fn init(a: u8, b: u8, c: u8, d: u8) Ipv4Addr {
+            return .{ .octets = .{ a, b, c, d } };
+        }
+    };
+
+    /// Resolves a hostname (or IPv4 literal) to an `Ipv4Addr` via DNS.
+    pub fn resolve(host: []const u8) Error!Ipv4Addr {
+        if (host.len == 0) return Error.InvalidArgument;
+        var out: [4]u8 = .{ 0, 0, 0, 0 };
+        try checkVoid(abi.cairn_net_resolve(host.ptr, host.len, &out));
+        return .{ .octets = out };
+    }
+
+    /// Connected TCP stream backed by Cairn's out-of-process network service.
+    pub const TcpStream = struct {
+        conn_id: u32,
+        closed: bool = false,
+
+        /// Opens an outbound TCP connection to `(addr, port)`.
+        pub fn connect(addr: Ipv4Addr, port: u16) Error!TcpStream {
+            const id = try checkSize(abi.cairn_tcp_connect(&addr.octets, port));
+            return .{ .conn_id = @intCast(id), .closed = false };
+        }
+
+        /// Reads up to `buf.len` bytes from the stream (`0` indicates EOF).
+        pub fn read(self: *TcpStream, buf: []u8) Error!usize {
+            if (self.closed or buf.len == 0) return 0;
+            return checkSize(abi.cairn_tcp_read(self.conn_id, buf.ptr, buf.len));
+        }
+
+        /// Writes bytes to the stream, returning the number of bytes sent.
+        pub fn write(self: *TcpStream, data: []const u8) Error!usize {
+            if (self.closed) return Error.InvalidArgument;
+            if (data.len == 0) return 0;
+            return checkSize(abi.cairn_tcp_write(self.conn_id, data.ptr, data.len));
+        }
+
+        /// Writes all of `data` to the stream across as many chunks as needed.
+        pub fn writeAll(self: *TcpStream, data: []const u8) Error!void {
+            var offset: usize = 0;
+            while (offset < data.len) {
+                const n = try self.write(data[offset..]);
+                if (n == 0) return Error.WouldBlock;
+                offset += n;
+            }
+        }
+
+        /// Closes the stream (idempotent; suitable for `defer stream.close();`).
+        pub fn close(self: *TcpStream) void {
+            if (self.closed) return;
+            self.closed = true;
+            _ = abi.cairn_tcp_close(self.conn_id);
+        }
+
+        /// Closes the stream and propagates any transport error.
+        pub fn closeChecked(self: *TcpStream) Error!void {
+            if (self.closed) return;
+            self.closed = true;
+            return checkVoid(abi.cairn_tcp_close(self.conn_id));
+        }
+    };
+
+    /// Result returned by `TcpListener.accept`.
+    pub const AcceptedTcp = struct {
+        stream: TcpStream,
+        peer_ip: Ipv4Addr,
+        peer_port: u16,
+    };
+
+    /// TCP listener bound to a local port.
+    pub const TcpListener = struct {
+        port: u16,
+
+        /// Binds and begins listening on `port`.
+        pub fn bind(port: u16) Error!TcpListener {
+            try checkVoid(abi.cairn_tcp_listen(port));
+            return .{ .port = port };
+        }
+
+        /// Accepts one incoming connection with an explicit poll budget.
+        pub fn acceptTimeout(self: TcpListener, max_polls: u32) Error!AcceptedTcp {
+            var peer_ip: [4]u8 = .{ 0, 0, 0, 0 };
+            var peer_port: u16 = 0;
+            const id = try checkSize(abi.cairn_tcp_accept(self.port, max_polls, &peer_ip, &peer_port));
+            return .{
+                .stream = .{ .conn_id = @intCast(id), .closed = false },
+                .peer_ip = .{ .octets = peer_ip },
+                .peer_port = peer_port,
+            };
+        }
+
+        /// Accepts one incoming connection with the default poll budget.
+        pub fn accept(self: TcpListener) Error!AcceptedTcp {
+            return self.acceptTimeout(4_000);
+        }
+    };
+
+    /// Result returned by `UdpSocket.recvFrom`.
+    pub const UdpDatagram = struct {
+        len: usize,
+        src_ip: Ipv4Addr,
+        src_port: u16,
+    };
+
+    /// UDP datagram socket bound to a local port.
+    pub const UdpSocket = struct {
+        local_port: u16,
+
+        /// Creates a UDP socket bound to `local_port`.
+        pub inline fn bind(local_port: u16) UdpSocket {
+            return .{ .local_port = local_port };
+        }
+
+        /// Sends a UDP datagram to `(dst, dst_port)`.
+        pub fn sendTo(self: UdpSocket, data: []const u8, dst: Ipv4Addr, dst_port: u16) Error!usize {
+            const ptr: ?[*]const u8 = if (data.len == 0) null else data.ptr;
+            return checkSize(abi.cairn_udp_send(&dst.octets, dst_port, self.local_port, ptr, data.len));
+        }
+
+        /// Receives a UDP datagram into `buf`, returning payload length and sender endpoint.
+        pub fn recvFrom(self: UdpSocket, buf: []u8) Error!UdpDatagram {
+            if (buf.len == 0) return Error.InvalidArgument;
+            var src_ip: [4]u8 = .{ 0, 0, 0, 0 };
+            var src_port: u16 = 0;
+            const n = try checkSize(abi.cairn_udp_recv(self.local_port, buf.ptr, buf.len, &src_ip, &src_port));
+            return .{
+                .len = n,
+                .src_ip = .{ .octets = src_ip },
+                .src_port = src_port,
+            };
+        }
+    };
+};
+
+/// Monotonic kernel clock, hardware RTC wall clock, and VCore sleep helpers.
 pub const time = struct {
     /// Returns the monotonic kernel timestamp in nanoseconds.
     pub inline fn nowNs() u64 {
         return abi.cairn_clock_ns();
+    }
+
+    /// Returns wall-clock UTC Unix seconds read from the platform hardware RTC.
+    pub inline fn wallClockUnixSecs() u64 {
+        return abi.cairn_wall_clock_unix_secs();
     }
 
     /// Parks the calling VCore for at least `ns` nanoseconds.
@@ -284,7 +507,7 @@ pub const time = struct {
     }
 };
 
-/// Launch arguments, session flags, and pre-staged capability grants.
+/// Launch arguments, scoped domain environment, session flags, and pre-staged capability grants.
 pub const env = struct {
     /// Returns the number of launch arguments.
     pub inline fn argc() usize {
@@ -297,6 +520,27 @@ pub const env = struct {
         const ptr: ?[*]u8 = if (buf.len == 0) null else buf.ptr;
         const n = try checkSize(abi.cairn_app_arg(idx, ptr, buf.len));
         return buf[0..n];
+    }
+
+    /// Reads scoped environment variable `key` into `buf`, returning the populated subslice.
+    pub fn get(key: []const u8, buf: []u8) Error![]u8 {
+        if (key.len == 0) return Error.InvalidArgument;
+        const out_ptr: ?[*]u8 = if (buf.len == 0) null else buf.ptr;
+        const n = try checkSize(abi.cairn_env_get(key.ptr, key.len, out_ptr, buf.len));
+        return buf[0..n];
+    }
+
+    /// Sets or updates scoped environment variable `key` in this domain's overlay.
+    pub fn set(key: []const u8, value: []const u8) Error!void {
+        if (key.len == 0) return Error.InvalidArgument;
+        const vptr: [*]const u8 = if (value.len == 0) "".ptr else value.ptr;
+        return checkVoid(abi.cairn_env_set(key.ptr, key.len, vptr, value.len));
+    }
+
+    /// Removes scoped environment variable `key` from this domain's effective environment.
+    pub fn remove(key: []const u8) Error!void {
+        if (key.len == 0) return Error.InvalidArgument;
+        return checkVoid(abi.cairn_env_remove(key.ptr, key.len));
     }
 
     /// Returns `true` if launched in an interactive session.

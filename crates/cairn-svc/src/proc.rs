@@ -697,6 +697,50 @@ pub mod proc_op {
     ///
     /// Completion: `Cqe::simple(ud, OK, 0)` (or negative errno).
     pub const STORE_ROLLBACK: u16 = 25;
+
+    /// List directory entries at `path`.
+    ///
+    /// - Request in `PROC_REQ_SLOT_IDX` (slot 0): `path: str16` (see [`super::encode_fs_path_req`]).
+    /// - `args[0] = PROC_DATA_SLOT_IDX (1)`, `args[1] = dst_max_len`.
+    /// - Response in `PROC_DATA_SLOT_IDX` (slot 1): `count: u16`, followed by `count` records
+    ///   encoded via [`super::encode_fs_dir_entry`].
+    ///
+    /// Completion: `Cqe::slab(ud, byte_len, 0, slab_slot, slab_gen, PROC_DATA_SLOT_IDX, 0)`.
+    pub const FS_LIST_DIR: u16 = 26;
+
+    /// Create a directory at `path`.
+    ///
+    /// - Request in `PROC_REQ_SLOT_IDX` (slot 0): `path: str16` (see [`super::encode_fs_path_req`]).
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)` (or negative errno).
+    pub const FS_MKDIR: u16 = 27;
+
+    /// Remove a file or empty directory at `path`.
+    ///
+    /// - Request in `PROC_REQ_SLOT_IDX` (slot 0): `path: str16` (see [`super::encode_fs_path_req`]).
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)` (or negative errno).
+    pub const FS_REMOVE: u16 = 28;
+
+    /// Query file/directory metadata for `path`.
+    ///
+    /// - Request in `PROC_REQ_SLOT_IDX` (slot 0): `path: str16` (see [`super::encode_fs_path_req`]).
+    /// - `args[0] = PROC_DATA_SLOT_IDX (1)`, `args[1] = dst_max_len`.
+    /// - Response in `PROC_DATA_SLOT_IDX` (slot 1): `(exists: bool, is_dir: bool, size: u64)`
+    ///   encoded via [`super::encode_fs_stat_resp`].
+    ///
+    /// Completion: `Cqe::slab(ud, byte_len, 0, slab_slot, slab_gen, PROC_DATA_SLOT_IDX, 0)`.
+    pub const FS_STAT: u16 = 29;
+
+    /// Spawn a child program from `initrd` or `cairn-store`, capturing stdout into slot 1.
+    ///
+    /// - Request in `PROC_REQ_SLOT_IDX` (slot 0): `(name: str16, argc: u16, args: [str16],
+    ///   env_count: u16, env: [(str16, str16)])` (see [`super::encode_proc_spawn_req`]).
+    /// - `args[0] = PROC_DATA_SLOT_IDX (1)`, `args[1] = dst_max_len`.
+    /// - Response: captured stdout bytes in `PROC_DATA_SLOT_IDX` (slot 1).
+    ///
+    /// Completion: `Cqe::slab(ud, stdout_len, 0, slab_slot, slab_gen, PROC_DATA_SLOT_IDX, exit_code as u32)`.
+    pub const PROC_SPAWN: u16 = 30;
 }
 
 /// Borrowed summary header for one [`proc_op::STORE_QUERY`] object record.
@@ -872,6 +916,158 @@ pub fn decode_store_snap_summary<'a>(r: &mut WireReader<'a>) -> Option<StoreSnap
         name,
         object_count,
     })
+}
+
+/// Borrowed directory entry summary for [`proc_op::FS_LIST_DIR`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FsDirEntrySummary<'a> {
+    pub name: &'a str,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+/// File or directory metadata returned by [`proc_op::FS_STAT`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FsStatSummary {
+    pub exists: bool,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+/// Encoded byte length of [`FsStatSummary`] on the wire (`exists: u8 + is_dir: u8 + size: u64`).
+pub const FS_STAT_WIRE_LEN: usize = 10;
+
+/// Encodes a filesystem path request (`FS_LIST_DIR`, `FS_MKDIR`, `FS_REMOVE`, `FS_STAT`) into `dst`.
+///
+/// Rejects an empty `path`.
+pub fn encode_fs_path_req(dst: &mut [u8], path: &str) -> Option<usize> {
+    if path.is_empty() {
+        return None;
+    }
+    let mut w = WireWriter::new(dst);
+    if !w.write_str16(path) {
+        return None;
+    }
+    Some(w.finish())
+}
+
+/// Decodes a filesystem path request from `src`, rejecting empty paths.
+pub fn decode_fs_path_req(src: &[u8]) -> Option<&str> {
+    let mut r = WireReader::new(src);
+    let path = r.read_str16()?;
+    if path.is_empty() { None } else { Some(path) }
+}
+
+/// Encodes one [`proc_op::FS_LIST_DIR`] directory entry into `w`, rewinding cleanly on overflow.
+///
+/// Wire layout: `(name: str16, is_dir: bool, size: u64)`.
+pub fn encode_fs_dir_entry(w: &mut WireWriter<'_>, name: &str, is_dir: bool, size: u64) -> bool {
+    let mark = w.checkpoint();
+    if !w.write_str16(name) || !w.write_bool(is_dir) || !w.write_u64(size) {
+        w.rewind(mark);
+        return false;
+    }
+    true
+}
+
+/// Decodes one [`proc_op::FS_LIST_DIR`] directory entry from `r`.
+pub fn decode_fs_dir_entry<'a>(r: &mut WireReader<'a>) -> Option<FsDirEntrySummary<'a>> {
+    let name = r.read_str16()?;
+    let is_dir = r.read_bool()?;
+    let size = r.read_u64()?;
+    Some(FsDirEntrySummary { name, is_dir, size })
+}
+
+/// Encodes a [`proc_op::FS_STAT`] response `(exists: bool, is_dir: bool, size: u64)` into `dst`.
+pub fn encode_fs_stat_resp(dst: &mut [u8], stat: FsStatSummary) -> Option<usize> {
+    let mut w = WireWriter::new(dst);
+    if !w.write_bool(stat.exists) || !w.write_bool(stat.is_dir) || !w.write_u64(stat.size) {
+        return None;
+    }
+    Some(w.finish())
+}
+
+/// Decodes a [`proc_op::FS_STAT`] response from `src`.
+pub fn decode_fs_stat_resp(src: &[u8]) -> Option<FsStatSummary> {
+    let mut r = WireReader::new(src);
+    let exists = r.read_bool()?;
+    let is_dir = r.read_bool()?;
+    let size = r.read_u64()?;
+    Some(FsStatSummary {
+        exists,
+        is_dir,
+        size,
+    })
+}
+
+/// Encodes a [`proc_op::PROC_SPAWN`] request into `dst`.
+///
+/// Wire layout: `(name: str16, argc: u16, args: [str16; argc], env_count: u16, env: [(str16, str16); env_count])`.
+/// Rejects an empty `name`, an empty environment key, or buffer overflow.
+pub fn encode_proc_spawn_req(
+    dst: &mut [u8],
+    name: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
+    let argc = u16::try_from(args.len()).ok()?;
+    let env_count = u16::try_from(env.len()).ok()?;
+    let mut w = WireWriter::new(dst);
+    if !w.write_str16(name) || !w.write_u16(argc) {
+        return None;
+    }
+    for arg in args {
+        if !w.write_str16(arg) {
+            return None;
+        }
+    }
+    if !w.write_u16(env_count) {
+        return None;
+    }
+    for &(k, v) in env {
+        if k.is_empty() || !w.write_str16(k) || !w.write_str16(v) {
+            return None;
+        }
+    }
+    Some(w.finish())
+}
+
+/// Decodes the `(name, argc)` header of a [`proc_op::PROC_SPAWN`] request from `r`.
+///
+/// Immediately afterwards, call [`decode_proc_spawn_arg`] `argc` times, then
+/// [`decode_proc_spawn_env_count`] and [`decode_proc_spawn_env_pair`] `env_count` times.
+pub fn decode_proc_spawn_header<'a>(r: &mut WireReader<'a>) -> Option<(&'a str, u16)> {
+    let name = r.read_str16()?;
+    if name.is_empty() {
+        return None;
+    }
+    let argc = r.read_u16()?;
+    Some((name, argc))
+}
+
+/// Decodes one argument string from a [`proc_op::PROC_SPAWN`] request in `r`.
+#[inline]
+pub fn decode_proc_spawn_arg<'a>(r: &mut WireReader<'a>) -> Option<&'a str> {
+    r.read_str16()
+}
+
+/// Decodes the environment variable count from a [`proc_op::PROC_SPAWN`] request in `r`.
+#[inline]
+pub fn decode_proc_spawn_env_count(r: &mut WireReader<'_>) -> Option<u16> {
+    r.read_u16()
+}
+
+/// Decodes one `(key, value)` environment pair from a [`proc_op::PROC_SPAWN`] request in `r`.
+pub fn decode_proc_spawn_env_pair<'a>(r: &mut WireReader<'a>) -> Option<(&'a str, &'a str)> {
+    let k = r.read_str16()?;
+    if k.is_empty() {
+        return None;
+    }
+    let v = r.read_str16()?;
+    Some((k, v))
 }
 
 /// Fixed-size wire record returned by [`proc_op::LIST_DOMAINS`] (96 bytes, zero padding).
@@ -1287,14 +1483,18 @@ impl ProcClient {
         Ok(count)
     }
 
-    /// Shared two-slot write helper (`key` in slot 0, payload in slot 1, `append` flag in `args[2]`).
-    fn two_slot_write_flags(
+    /// Shared two-slot write helper (`key` in slot 0, payload in slot 1, mode flags in `args[2]`,
+    /// optional byte offset in `args[3]`).
+    ///
+    /// `mode_flags`: `0` = overwrite/truncate, `1` = append, `2` = write at `offset`.
+    fn two_slot_write_raw(
         &mut self,
         sys: &mut SystemRing,
         op: u16,
         key: &str,
         data: &[u8],
-        append: bool,
+        mode_flags: u64,
+        offset: u64,
     ) -> Result<(), i64> {
         let key_bytes = key.as_bytes();
         let slot_size = self.rpc.slab().slot_size() as usize;
@@ -1331,8 +1531,8 @@ impl ProcClient {
             [
                 PROC_DATA_SLOT_IDX as u64,
                 data.len() as u64,
-                u64::from(append),
-                0,
+                mode_flags,
+                offset,
             ],
         );
         let cqe = self.rpc.submit_sqe(sys, sqe)?;
@@ -1342,6 +1542,18 @@ impl ProcClient {
         } else {
             Ok(())
         }
+    }
+
+    /// Shared two-slot write helper (`key` in slot 0, payload in slot 1, `append` flag in `args[2]`).
+    fn two_slot_write_flags(
+        &mut self,
+        sys: &mut SystemRing,
+        op: u16,
+        key: &str,
+        data: &[u8],
+        append: bool,
+    ) -> Result<(), i64> {
+        self.two_slot_write_raw(sys, op, key, data, u64::from(append), 0)
     }
 
     /// Helper: encodes a request payload into `PROC_REQ_SLOT_IDX` (slot 0) via `encode`
@@ -1596,6 +1808,209 @@ impl ProcClient {
         append: bool,
     ) -> Result<(), i64> {
         self.two_slot_write_flags(sys, proc_op::FS_WRITE, path, data, append)
+    }
+
+    /// Writes `data` into a `/ext4/...` file starting at byte `offset` without truncating bytes
+    /// past `offset + data.len()`.
+    pub fn fs_write_at(
+        &mut self,
+        sys: &mut SystemRing,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(), i64> {
+        self.two_slot_write_raw(sys, proc_op::FS_WRITE, path, data, 2, offset)
+    }
+
+    /// Lists directory entries at `path`, writing wire-encoded [`FsDirEntrySummary`] records
+    /// prefixed with `count: u16` into `out` and returning byte length.
+    pub fn fs_list_dir(
+        &mut self,
+        sys: &mut SystemRing,
+        path: &str,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        let dst_max = out.len().min(slot_size) as u32;
+        if dst_max == 0
+            || self
+                .rpc
+                .slab()
+                .validate_range(PROC_DATA_SLOT_IDX, 0, dst_max)
+                .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let req_len = {
+            let Some(dst) =
+                self.rpc
+                    .slab_mut()
+                    .slot_slice_mut(PROC_REQ_SLOT_IDX, 0, slot_size as u32)
+            else {
+                return Err(errno::ERR_INVAL);
+            };
+            let Some(n) = encode_fs_path_req(dst, path) else {
+                return Err(errno::ERR_INVAL);
+            };
+            n as u32
+        };
+
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            proc_op::FS_LIST_DIR,
+            ud,
+            PROC_REQ_SLOT_IDX,
+            0,
+            req_len,
+            [PROC_DATA_SLOT_IDX as u64, dst_max as u64, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, PROC_DATA_SLOT_IDX)?;
+
+        let count = (cqe.result as usize).min(dst_max as usize);
+        if count > 0
+            && !self
+                .rpc
+                .slab()
+                .read_into(PROC_DATA_SLOT_IDX, 0, &mut out[..count])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(count)
+    }
+
+    /// Creates a directory at `path`.
+    pub fn fs_mkdir(&mut self, sys: &mut SystemRing, path: &str) -> Result<(), i64> {
+        self.store_req_simple(sys, proc_op::FS_MKDIR, |dst| encode_fs_path_req(dst, path))?;
+        Ok(())
+    }
+
+    /// Removes a file or empty directory at `path`.
+    pub fn fs_remove(&mut self, sys: &mut SystemRing, path: &str) -> Result<(), i64> {
+        self.store_req_simple(sys, proc_op::FS_REMOVE, |dst| {
+            encode_fs_path_req(dst, path)
+        })?;
+        Ok(())
+    }
+
+    /// Queries metadata `(exists, is_dir, size)` for `path`.
+    pub fn fs_stat(&mut self, sys: &mut SystemRing, path: &str) -> Result<FsStatSummary, i64> {
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        let dst_max = (FS_STAT_WIRE_LEN.min(slot_size)) as u32;
+        if (dst_max as usize) < FS_STAT_WIRE_LEN
+            || self
+                .rpc
+                .slab()
+                .validate_range(PROC_DATA_SLOT_IDX, 0, dst_max)
+                .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let req_len = {
+            let Some(dst) =
+                self.rpc
+                    .slab_mut()
+                    .slot_slice_mut(PROC_REQ_SLOT_IDX, 0, slot_size as u32)
+            else {
+                return Err(errno::ERR_INVAL);
+            };
+            let Some(n) = encode_fs_path_req(dst, path) else {
+                return Err(errno::ERR_INVAL);
+            };
+            n as u32
+        };
+
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            proc_op::FS_STAT,
+            ud,
+            PROC_REQ_SLOT_IDX,
+            0,
+            req_len,
+            [PROC_DATA_SLOT_IDX as u64, dst_max as u64, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, PROC_DATA_SLOT_IDX)?;
+
+        let byte_len = (cqe.result as usize).min(FS_STAT_WIRE_LEN);
+        let mut raw = [0u8; FS_STAT_WIRE_LEN];
+        if byte_len < FS_STAT_WIRE_LEN
+            || !self
+                .rpc
+                .slab()
+                .read_into(PROC_DATA_SLOT_IDX, 0, &mut raw[..byte_len])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        decode_fs_stat_resp(&raw).ok_or(errno::ERR_INVAL)
+    }
+
+    /// Spawns a child program `name` with `args` and `env`, capturing stdout into `stdout_out`
+    /// and returning `(exit_code, stdout_bytes_written)`.
+    pub fn proc_spawn(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+        stdout_out: &mut [u8],
+    ) -> Result<(i32, usize), i64> {
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        let dst_max = stdout_out.len().min(slot_size) as u32;
+        if self
+            .rpc
+            .slab()
+            .validate_range(PROC_DATA_SLOT_IDX, 0, dst_max)
+            .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let req_len = {
+            let Some(dst) =
+                self.rpc
+                    .slab_mut()
+                    .slot_slice_mut(PROC_REQ_SLOT_IDX, 0, slot_size as u32)
+            else {
+                return Err(errno::ERR_INVAL);
+            };
+            let Some(n) = encode_proc_spawn_req(dst, name, args, env) else {
+                return Err(errno::ERR_INVAL);
+            };
+            n as u32
+        };
+
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            proc_op::PROC_SPAWN,
+            ud,
+            PROC_REQ_SLOT_IDX,
+            0,
+            req_len,
+            [PROC_DATA_SLOT_IDX as u64, dst_max as u64, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, PROC_DATA_SLOT_IDX)?;
+
+        let exit_code = ((cqe.aux64 >> 32) as u32) as i32;
+        let count = (cqe.result as usize).min(dst_max as usize);
+        if count > 0
+            && !self
+                .rpc
+                .slab()
+                .read_into(PROC_DATA_SLOT_IDX, 0, &mut stdout_out[..count])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok((exit_code, count))
     }
 
     /// Queries the supervisor's tracked domain list into `out`, returning record count.
@@ -3218,6 +3633,439 @@ mod tests {
         let qn2 = client.store_query(&mut sys, None, &mut qbuf).unwrap();
         let mut qr2 = WireReader::new(&qbuf[..qn2]);
         assert_eq!(qr2.read_u16(), Some(2));
+
+        client.exit(&mut sys, 0).unwrap();
+        srv.join().unwrap();
+        while sys_cons.pop_sqe().is_some() {}
+    }
+
+    #[test]
+    fn fs_and_proc_spawn_wire_codecs_roundtrip_and_bounds() {
+        let mut buf = [0u8; 256];
+
+        // 1. FS path request codec
+        let plen = encode_fs_path_req(&mut buf, "/ext4/docs").expect("encode_fs_path_req");
+        assert_eq!(decode_fs_path_req(&buf[..plen]), Some("/ext4/docs"));
+        assert_eq!(encode_fs_path_req(&mut buf, ""), None);
+        assert_eq!(decode_fs_path_req(&[0, 0]), None);
+        assert_eq!(encode_fs_path_req(&mut [0u8; 4], "/ext4/docs"), None);
+
+        // 2. FS_LIST_DIR response codec + overflow rewind
+        let mut w = WireWriter::new(&mut buf);
+        assert!(w.write_u16(0));
+        assert!(encode_fs_dir_entry(&mut w, "notes.txt", false, 128));
+        assert!(encode_fs_dir_entry(&mut w, "sub", true, 0));
+        assert!(w.patch_u16(0, 2));
+        let dlen = w.finish();
+
+        let mut r = WireReader::new(&buf[..dlen]);
+        assert_eq!(r.read_u16(), Some(2));
+        assert_eq!(
+            decode_fs_dir_entry(&mut r),
+            Some(FsDirEntrySummary {
+                name: "notes.txt",
+                is_dir: false,
+                size: 128,
+            })
+        );
+        assert_eq!(
+            decode_fs_dir_entry(&mut r),
+            Some(FsDirEntrySummary {
+                name: "sub",
+                is_dir: true,
+                size: 0,
+            })
+        );
+        assert_eq!(r.remaining(), 0);
+
+        let mut tiny = [0u8; 8];
+        let mut tw = WireWriter::new(&mut tiny);
+        assert!(!encode_fs_dir_entry(&mut tw, "too-long.txt", false, 42));
+        assert_eq!(tw.pos(), 0);
+
+        // 3. FS_STAT response codec
+        let stat = FsStatSummary {
+            exists: true,
+            is_dir: false,
+            size: 4096,
+        };
+        let slen = encode_fs_stat_resp(&mut buf, stat).expect("encode_fs_stat_resp");
+        assert_eq!(slen, FS_STAT_WIRE_LEN);
+        assert_eq!(decode_fs_stat_resp(&buf[..slen]), Some(stat));
+        assert_eq!(decode_fs_stat_resp(&buf[..slen - 1]), None);
+        assert_eq!(encode_fs_stat_resp(&mut [0u8; 4], stat), None);
+
+        // 4. PROC_SPAWN request codec
+        let req_len = encode_proc_spawn_req(
+            &mut buf,
+            "stone",
+            &["ls", "--sealed"],
+            &[("THEME", "dark"), ("COLOR", "1")],
+        )
+        .expect("encode_proc_spawn_req");
+        let mut sr = WireReader::new(&buf[..req_len]);
+        assert_eq!(decode_proc_spawn_header(&mut sr), Some(("stone", 2)));
+        assert_eq!(decode_proc_spawn_arg(&mut sr), Some("ls"));
+        assert_eq!(decode_proc_spawn_arg(&mut sr), Some("--sealed"));
+        assert_eq!(decode_proc_spawn_env_count(&mut sr), Some(2));
+        assert_eq!(decode_proc_spawn_env_pair(&mut sr), Some(("THEME", "dark")));
+        assert_eq!(decode_proc_spawn_env_pair(&mut sr), Some(("COLOR", "1")));
+        assert_eq!(sr.remaining(), 0);
+
+        assert_eq!(encode_proc_spawn_req(&mut buf, "", &[], &[]), None);
+        assert_eq!(
+            encode_proc_spawn_req(&mut buf, "app", &[], &[("", "v")]),
+            None
+        );
+        assert_eq!(
+            encode_proc_spawn_req(&mut [0u8; 6], "app", &["longarg"], &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn proc_client_fs_extended_and_spawn_loopback() {
+        let mut sys_backing = RingBacking::new();
+        let (sys_prod, mut sys_cons) = sys_backing.split();
+        let mut sys = SystemRing::new(sys_prod);
+
+        let mut peer_backing = RingBacking::new();
+        let (peer_prod, mut peer_cons) = peer_backing.split();
+
+        let mut slab_mem =
+            vec![0u8; (SLAB_SLOT_SIZE * SLAB_SLOT_COUNT) as usize].into_boxed_slice();
+        let slab_base = slab_mem.as_mut_ptr() as usize;
+        let client_slab = unsafe {
+            SlabView::new(
+                slab_base as *mut u8,
+                SLAB_SLOT,
+                SLAB_GEN,
+                SLAB_SLOT_SIZE,
+                SLAB_SLOT_COUNT,
+            )
+        };
+
+        let srv = thread::spawn(move || {
+            let mut srv_slab = unsafe {
+                SlabView::new(
+                    slab_base as *mut u8,
+                    SLAB_SLOT,
+                    SLAB_GEN,
+                    SLAB_SLOT_SIZE,
+                    SLAB_SLOT_COUNT,
+                )
+            };
+
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            let mut dirs: Vec<String> = vec![String::from("/ext4")];
+
+            loop {
+                peer_cons.clear_notify_on_empty();
+                let mut handled = false;
+                let mut done = false;
+
+                while let Some(sqe) = peer_cons.pop_sqe() {
+                    handled = true;
+                    let reply = match sqe.opcode {
+                        proc_op::FS_MKDIR => {
+                            let req = srv_slab
+                                .slot_slice(PROC_REQ_SLOT_IDX, 0, sqe.len)
+                                .unwrap();
+                            let path = decode_fs_path_req(req).unwrap().to_string();
+                            if dirs.contains(&path) {
+                                Cqe::simple(sqe.user_data, errno::ERR_DUP_SLOT, 0)
+                            } else {
+                                dirs.push(path);
+                                Cqe::simple(sqe.user_data, errno::OK, 0)
+                            }
+                        }
+                        proc_op::FS_WRITE => {
+                            let path = srv_slab
+                                .slot_slice(sqe.slot_idx, 0, sqe.len)
+                                .and_then(|b| core::str::from_utf8(b).ok())
+                                .unwrap()
+                                .to_string();
+                            let data = srv_slab
+                                .slot_slice(sqe.args[0] as u32, 0, sqe.args[1] as u32)
+                                .unwrap()
+                                .to_vec();
+                            let mode = sqe.args[2];
+                            let offset = sqe.args[3] as usize;
+                            let entry = files.entry(path).or_default();
+                            if mode == 2 {
+                                let end = offset + data.len();
+                                if entry.len() < end {
+                                    entry.resize(end, 0);
+                                }
+                                entry[offset..end].copy_from_slice(&data);
+                            } else if (mode & 1) != 0 {
+                                entry.extend_from_slice(&data);
+                            } else {
+                                *entry = data;
+                            }
+                            Cqe::simple(sqe.user_data, errno::OK, 0)
+                        }
+                        proc_op::FS_READ => {
+                            let path = srv_slab
+                                .slot_slice(sqe.slot_idx, 0, sqe.len)
+                                .and_then(|b| core::str::from_utf8(b).ok())
+                                .unwrap()
+                                .to_string();
+                            let dst_slot = sqe.args[0] as u32;
+                            let dst_max = sqe.args[1] as usize;
+                            let offset = sqe.args[2] as usize;
+                            match files.get(&path) {
+                                Some(data) => {
+                                    let slice = if offset >= data.len() {
+                                        &[][..]
+                                    } else {
+                                        &data[offset..]
+                                    };
+                                    let n = slice.len().min(dst_max);
+                                    if n > 0 {
+                                        srv_slab.write_from(dst_slot, 0, &slice[..n]);
+                                    }
+                                    Cqe::slab(
+                                        sqe.user_data,
+                                        n as i64,
+                                        0,
+                                        SLAB_SLOT,
+                                        SLAB_GEN,
+                                        dst_slot,
+                                        0,
+                                    )
+                                }
+                                None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                            }
+                        }
+                        proc_op::FS_STAT => {
+                            let req = srv_slab
+                                .slot_slice(PROC_REQ_SLOT_IDX, 0, sqe.len)
+                                .unwrap();
+                            let path = decode_fs_path_req(req).unwrap();
+                            let dst_slot = sqe.args[0] as u32;
+                            let dst_max = sqe.args[1] as usize;
+                            let stat = if dirs.iter().any(|d| d == path) {
+                                FsStatSummary {
+                                    exists: true,
+                                    is_dir: true,
+                                    size: 0,
+                                }
+                            } else if let Some(f) = files.get(path) {
+                                FsStatSummary {
+                                    exists: true,
+                                    is_dir: false,
+                                    size: f.len() as u64,
+                                }
+                            } else {
+                                FsStatSummary::default()
+                            };
+                            let mut tmp = [0u8; FS_STAT_WIRE_LEN];
+                            let n = encode_fs_stat_resp(&mut tmp, stat).unwrap().min(dst_max);
+                            srv_slab.write_from(dst_slot, 0, &tmp[..n]);
+                            Cqe::slab(
+                                sqe.user_data,
+                                n as i64,
+                                0,
+                                SLAB_SLOT,
+                                SLAB_GEN,
+                                dst_slot,
+                                0,
+                            )
+                        }
+                        proc_op::FS_LIST_DIR => {
+                            let req = srv_slab
+                                .slot_slice(PROC_REQ_SLOT_IDX, 0, sqe.len)
+                                .unwrap();
+                            let path = decode_fs_path_req(req).unwrap().trim_end_matches('/');
+                            let dst_slot = sqe.args[0] as u32;
+                            let dst_max = sqe.args[1] as usize;
+                            let mut tmp = vec![0u8; dst_max];
+                            let mut w = WireWriter::new(&mut tmp);
+                            w.write_u16(0);
+                            let mut count = 0u16;
+                            for d in &dirs {
+                                if let Some(rest) = d.strip_prefix(path).and_then(|s| s.strip_prefix('/')) {
+                                    if !rest.is_empty() && !rest.contains('/')
+                                        && encode_fs_dir_entry(&mut w, rest, true, 0)
+                                    {
+                                        count += 1;
+                                    }
+                                }
+                            }
+                            for (p, data) in &files {
+                                if let Some(rest) = p.strip_prefix(path).and_then(|s| s.strip_prefix('/')) {
+                                    if !rest.is_empty() && !rest.contains('/')
+                                        && encode_fs_dir_entry(&mut w, rest, false, data.len() as u64)
+                                    {
+                                        count += 1;
+                                    }
+                                }
+                            }
+                            w.patch_u16(0, count);
+                            let n = w.finish();
+                            srv_slab.write_from(dst_slot, 0, &tmp[..n]);
+                            Cqe::slab(
+                                sqe.user_data,
+                                n as i64,
+                                0,
+                                SLAB_SLOT,
+                                SLAB_GEN,
+                                dst_slot,
+                                0,
+                            )
+                        }
+                        proc_op::FS_REMOVE => {
+                            let req = srv_slab
+                                .slot_slice(PROC_REQ_SLOT_IDX, 0, sqe.len)
+                                .unwrap();
+                            let path = decode_fs_path_req(req).unwrap();
+                            if files.remove(path).is_some() {
+                                Cqe::simple(sqe.user_data, errno::OK, 0)
+                            } else if let Some(pos) = dirs.iter().position(|d| d == path) {
+                                dirs.remove(pos);
+                                Cqe::simple(sqe.user_data, errno::OK, 0)
+                            } else {
+                                Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                            }
+                        }
+                        proc_op::PROC_SPAWN => {
+                            let req = srv_slab
+                                .slot_slice(PROC_REQ_SLOT_IDX, 0, sqe.len)
+                                .unwrap();
+                            let dst_slot = sqe.args[0] as u32;
+                            let dst_max = sqe.args[1] as usize;
+                            let mut r = WireReader::new(req);
+                            let (prog, argc) = decode_proc_spawn_header(&mut r).unwrap();
+                            let mut arg_list = Vec::new();
+                            for _ in 0..argc {
+                                arg_list.push(decode_proc_spawn_arg(&mut r).unwrap().to_string());
+                            }
+                            let envc = decode_proc_spawn_env_count(&mut r).unwrap();
+                            let mut env_list = Vec::new();
+                            for _ in 0..envc {
+                                let (k, v) = decode_proc_spawn_env_pair(&mut r).unwrap();
+                                env_list.push((k.to_string(), v.to_string()));
+                            }
+                            let code: i32 = if prog == "fail" { 7 } else { 0 };
+                            let out_text = std::format!(
+                                "{prog}:{}:{}",
+                                arg_list.join(","),
+                                env_list
+                                    .iter()
+                                    .map(|(k, v)| std::format!("{k}={v}"))
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            );
+                            let bytes = out_text.as_bytes();
+                            let n = bytes.len().min(dst_max);
+                            if n > 0 {
+                                srv_slab.write_from(dst_slot, 0, &bytes[..n]);
+                            }
+                            Cqe::slab(
+                                sqe.user_data,
+                                n as i64,
+                                0,
+                                SLAB_SLOT,
+                                SLAB_GEN,
+                                dst_slot,
+                                code as u32,
+                            )
+                        }
+                        proc_op::EXIT => {
+                            done = true;
+                            Cqe::simple(sqe.user_data, errno::OK, 0)
+                        }
+                        _ => Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0),
+                    };
+
+                    while peer_cons.push_cqe(reply).is_err() {
+                        peer_cons.flush_cq();
+                        thread::yield_now();
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                if handled {
+                    peer_cons.commit_sq();
+                    peer_cons.flush_cq();
+                    if done {
+                        break;
+                    }
+                    continue;
+                }
+                if peer_cons.arm_notify_and_check_empty() {
+                    thread::yield_now();
+                }
+            }
+        });
+
+        let mut client = ProcClient::new(peer_prod, client_slab, CapId(92), CapId::INVALID);
+
+        client.fs_mkdir(&mut sys, "/ext4/work").unwrap();
+        client.fs_write(&mut sys, "/ext4/work/a.txt", b"hello world").unwrap();
+        client.fs_write_at(&mut sys, "/ext4/work/a.txt", 6, b"cairn").unwrap();
+
+        let mut fbuf = [0u8; 32];
+        let fn_len = client.fs_read(&mut sys, "/ext4/work/a.txt", &mut fbuf).unwrap();
+        assert_eq!(&fbuf[..fn_len], b"hello cairn");
+
+        let st_file = client.fs_stat(&mut sys, "/ext4/work/a.txt").unwrap();
+        assert_eq!(
+            st_file,
+            FsStatSummary {
+                exists: true,
+                is_dir: false,
+                size: 11,
+            }
+        );
+        let st_dir = client.fs_stat(&mut sys, "/ext4/work").unwrap();
+        assert_eq!(
+            st_dir,
+            FsStatSummary {
+                exists: true,
+                is_dir: true,
+                size: 0,
+            }
+        );
+        let st_missing = client.fs_stat(&mut sys, "/ext4/missing").unwrap();
+        assert!(!st_missing.exists);
+
+        let mut lbuf = [0u8; 256];
+        let ln = client.fs_list_dir(&mut sys, "/ext4/work", &mut lbuf).unwrap();
+        let mut lr = WireReader::new(&lbuf[..ln]);
+        assert_eq!(lr.read_u16(), Some(1));
+        assert_eq!(
+            decode_fs_dir_entry(&mut lr),
+            Some(FsDirEntrySummary {
+                name: "a.txt",
+                is_dir: false,
+                size: 11,
+            })
+        );
+
+        client.fs_remove(&mut sys, "/ext4/work/a.txt").unwrap();
+        assert!(!client.fs_stat(&mut sys, "/ext4/work/a.txt").unwrap().exists);
+
+        // PROC_SPAWN with args, env, and captured stdout + non-zero exit code.
+        let mut out = [0u8; 256];
+        let (code, n) = client
+            .proc_spawn(
+                &mut sys,
+                "echo",
+                &["hi", "cairn"],
+                &[("MODE", "fast")],
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(&out[..n], b"echo:hi,cairn:MODE=fast");
+
+        let (fail_code, _) = client
+            .proc_spawn(&mut sys, "fail", &[], &[], &mut [])
+            .unwrap();
+        assert_eq!(fail_code, 7);
 
         client.exit(&mut sys, 0).unwrap();
         srv.join().unwrap();

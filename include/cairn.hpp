@@ -553,6 +553,71 @@ namespace store {
     return put(name, data.as_bytes());
 }
 
+/*
+ * Queries `cairn-store` objects matching `filter` (`"key=value"`, or empty for all).
+ * Populates `out` with newline-delimited UTF-8 records `"name\tsize\tsealed\ttags\n"`.
+ */
+[[nodiscard]] inline Result<size_t> query(StrView filter, Span<uint8_t> out) noexcept {
+    int64_t rc = cairn_store_query(filter.data(), filter.size(), out.data(), out.size());
+    if (rc < 0) {
+        return Result<size_t>::err(rc);
+    }
+    return Result<size_t>::ok(static_cast<size_t>(rc));
+}
+
+[[nodiscard]] inline Result<size_t> query(Span<uint8_t> out) noexcept {
+    return query(StrView{}, out);
+}
+
+[[nodiscard]] inline Result<void> tag(StrView name, StrView key, StrView val) noexcept {
+    const char *vptr = val.data() != nullptr ? val.data() : "";
+    int64_t rc = cairn_store_tag(name.data(), name.size(), key.data(), key.size(), vptr, val.size());
+    if (rc < 0) {
+        return Result<void>::err(rc);
+    }
+    return Result<void>::ok();
+}
+
+[[nodiscard]] inline Result<void> untag(StrView name, StrView key) noexcept {
+    int64_t rc = cairn_store_tag(name.data(), name.size(), key.data(), key.size(), nullptr, 0U);
+    if (rc < 0) {
+        return Result<void>::err(rc);
+    }
+    return Result<void>::ok();
+}
+
+[[nodiscard]] inline Result<void> seal(StrView name) noexcept {
+    int64_t rc = cairn_store_seal(name.data(), name.size());
+    if (rc < 0) {
+        return Result<void>::err(rc);
+    }
+    return Result<void>::ok();
+}
+
+[[nodiscard]] inline Result<void> del(StrView name) noexcept {
+    int64_t rc = cairn_store_delete(name.data(), name.size());
+    if (rc < 0) {
+        return Result<void>::err(rc);
+    }
+    return Result<void>::ok();
+}
+
+[[nodiscard]] inline Result<uint64_t> snap_create(StrView label) noexcept {
+    int64_t rc = cairn_store_snap_create(label.data(), label.size());
+    if (rc < 0) {
+        return Result<uint64_t>::err(rc);
+    }
+    return Result<uint64_t>::ok(static_cast<uint64_t>(rc));
+}
+
+[[nodiscard]] inline Result<void> rollback(StrView label) noexcept {
+    int64_t rc = cairn_store_rollback(label.data(), label.size());
+    if (rc < 0) {
+        return Result<void>::err(rc);
+    }
+    return Result<void>::ok();
+}
+
 } // namespace store
 
 /* -------------------------------------------------------------------------
@@ -584,13 +649,267 @@ namespace fs {
 } // namespace fs
 
 /* -------------------------------------------------------------------------
- * Monotonic Clock & Sleep (`cairn::time`)
+ * Capability-Scoped Networking (`cairn::net`)
+ * ------------------------------------------------------------------------- */
+
+namespace net {
+
+struct Ipv4Addr {
+    uint8_t octets[4];
+
+    [[nodiscard]] static constexpr Ipv4Addr make(uint8_t a, uint8_t b, uint8_t c, uint8_t d) noexcept {
+        return Ipv4Addr{{a, b, c, d}};
+    }
+
+    [[nodiscard]] static constexpr Ipv4Addr localhost() noexcept {
+        return Ipv4Addr{{127U, 0U, 0U, 1U}};
+    }
+
+    [[nodiscard]] static constexpr Ipv4Addr unspecified() noexcept {
+        return Ipv4Addr{{0U, 0U, 0U, 0U}};
+    }
+
+    [[nodiscard]] constexpr bool operator==(const Ipv4Addr &rhs) const noexcept {
+        return octets[0] == rhs.octets[0] && octets[1] == rhs.octets[1] &&
+               octets[2] == rhs.octets[2] && octets[3] == rhs.octets[3];
+    }
+
+    [[nodiscard]] constexpr bool operator!=(const Ipv4Addr &rhs) const noexcept {
+        return !(*this == rhs);
+    }
+};
+
+[[nodiscard]] inline Result<Ipv4Addr> resolve(StrView host) noexcept {
+    Ipv4Addr addr{{0U, 0U, 0U, 0U}};
+    int64_t rc = cairn_net_resolve(host.data(), host.size(), addr.octets);
+    if (rc < 0) {
+        return Result<Ipv4Addr>::err(rc);
+    }
+    return Result<Ipv4Addr>::ok(addr);
+}
+
+class TcpListener;
+
+class TcpStream {
+public:
+    static constexpr uint32_t INVALID_CONN = 0xFFFFFFFFU;
+
+    constexpr TcpStream() noexcept : conn_id_(INVALID_CONN) {}
+
+    TcpStream(const TcpStream &) = delete;
+    TcpStream &operator=(const TcpStream &) = delete;
+
+    constexpr TcpStream(TcpStream &&other) noexcept : conn_id_(other.conn_id_) {
+        other.conn_id_ = INVALID_CONN;
+    }
+
+    TcpStream &operator=(TcpStream &&other) noexcept {
+        if (this != &other) {
+            (void)close();
+            conn_id_ = other.conn_id_;
+            other.conn_id_ = INVALID_CONN;
+        }
+        return *this;
+    }
+
+    ~TcpStream() noexcept {
+        (void)close();
+    }
+
+    [[nodiscard]] static Result<TcpStream> connect(Ipv4Addr addr, uint16_t port) noexcept {
+        int64_t rc = cairn_tcp_connect(addr.octets, port);
+        if (rc < 0) {
+            return Result<TcpStream>::err(rc);
+        }
+        return Result<TcpStream>::ok(TcpStream(static_cast<uint32_t>(rc)));
+    }
+
+    [[nodiscard]] constexpr bool valid() const noexcept {
+        return conn_id_ != INVALID_CONN;
+    }
+
+    [[nodiscard]] explicit constexpr operator bool() const noexcept {
+        return valid();
+    }
+
+    [[nodiscard]] constexpr uint32_t raw() const noexcept {
+        return conn_id_;
+    }
+
+    [[nodiscard]] Result<size_t> read(Span<uint8_t> buf) noexcept {
+        if (!valid()) {
+            return Result<size_t>::ok(0U);
+        }
+        int64_t rc = cairn_tcp_read(conn_id_, buf.data(), buf.size());
+        if (rc < 0) {
+            return Result<size_t>::err(rc);
+        }
+        return Result<size_t>::ok(static_cast<size_t>(rc));
+    }
+
+    [[nodiscard]] Result<size_t> write(Span<const uint8_t> data) noexcept {
+        if (!valid()) {
+            return Result<size_t>::err(CAIRN_ERR_INVAL);
+        }
+        int64_t rc = cairn_tcp_write(conn_id_, data.data(), data.size());
+        if (rc < 0) {
+            return Result<size_t>::err(rc);
+        }
+        return Result<size_t>::ok(static_cast<size_t>(rc));
+    }
+
+    [[nodiscard]] Result<size_t> write(StrView text) noexcept {
+        return write(text.as_bytes());
+    }
+
+    [[nodiscard]] Result<void> write_all(Span<const uint8_t> data) noexcept {
+        size_t offset = 0U;
+        while (offset < data.size()) {
+            auto res = write(data.subspan(offset, data.size() - offset));
+            if (res.is_err()) {
+                return Result<void>::err(res.error());
+            }
+            if (res.value() == 0U) {
+                return Result<void>::err(CAIRN_ERR_AGAIN);
+            }
+            offset += res.value();
+        }
+        return Result<void>::ok();
+    }
+
+    [[nodiscard]] Result<void> write_all(StrView text) noexcept {
+        return write_all(text.as_bytes());
+    }
+
+    [[nodiscard]] Result<void> close() noexcept {
+        if (conn_id_ == INVALID_CONN) {
+            return Result<void>::ok();
+        }
+        uint32_t id = conn_id_;
+        conn_id_ = INVALID_CONN;
+        int64_t rc = cairn_tcp_close(id);
+        if (rc < 0) {
+            return Result<void>::err(rc);
+        }
+        return Result<void>::ok();
+    }
+
+private:
+    friend class TcpListener;
+
+    explicit constexpr TcpStream(uint32_t conn_id) noexcept : conn_id_(conn_id) {}
+
+    uint32_t conn_id_;
+};
+
+struct AcceptedTcp {
+    TcpStream stream;
+    Ipv4Addr peer_ip;
+    uint16_t peer_port;
+};
+
+class TcpListener {
+public:
+    [[nodiscard]] static Result<TcpListener> bind(uint16_t port) noexcept {
+        int64_t rc = cairn_tcp_listen(port);
+        if (rc < 0) {
+            return Result<TcpListener>::err(rc);
+        }
+        return Result<TcpListener>::ok(TcpListener(port));
+    }
+
+    [[nodiscard]] constexpr uint16_t port() const noexcept {
+        return port_;
+    }
+
+    [[nodiscard]] Result<AcceptedTcp> accept(uint32_t max_polls = 4000U) const noexcept {
+        Ipv4Addr peer_ip{{0U, 0U, 0U, 0U}};
+        uint16_t peer_port = 0U;
+        int64_t rc = cairn_tcp_accept(port_, max_polls, peer_ip.octets, &peer_port);
+        if (rc < 0) {
+            return Result<AcceptedTcp>::err(rc);
+        }
+        return Result<AcceptedTcp>::ok(AcceptedTcp{
+            TcpStream(static_cast<uint32_t>(rc)),
+            peer_ip,
+            peer_port,
+        });
+    }
+
+private:
+    explicit constexpr TcpListener(uint16_t port) noexcept : port_(port) {}
+
+    uint16_t port_;
+};
+
+struct UdpDatagram {
+    size_t len;
+    Ipv4Addr src_ip;
+    uint16_t src_port;
+};
+
+class UdpSocket {
+public:
+    [[nodiscard]] static constexpr UdpSocket bind(uint16_t local_port) noexcept {
+        return UdpSocket(local_port);
+    }
+
+    [[nodiscard]] constexpr uint16_t local_port() const noexcept {
+        return local_port_;
+    }
+
+    [[nodiscard]] Result<size_t> send_to(
+        Span<const uint8_t> data,
+        Ipv4Addr dst,
+        uint16_t dst_port) const noexcept {
+        int64_t rc = cairn_udp_send(dst.octets, dst_port, local_port_, data.data(), data.size());
+        if (rc < 0) {
+            return Result<size_t>::err(rc);
+        }
+        return Result<size_t>::ok(static_cast<size_t>(rc));
+    }
+
+    [[nodiscard]] Result<size_t> send_to(
+        StrView text,
+        Ipv4Addr dst,
+        uint16_t dst_port) const noexcept {
+        return send_to(text.as_bytes(), dst, dst_port);
+    }
+
+    [[nodiscard]] Result<UdpDatagram> recv_from(Span<uint8_t> buf) const noexcept {
+        Ipv4Addr src_ip{{0U, 0U, 0U, 0U}};
+        uint16_t src_port = 0U;
+        int64_t rc = cairn_udp_recv(local_port_, buf.data(), buf.size(), src_ip.octets, &src_port);
+        if (rc < 0) {
+            return Result<UdpDatagram>::err(rc);
+        }
+        return Result<UdpDatagram>::ok(UdpDatagram{
+            static_cast<size_t>(rc),
+            src_ip,
+            src_port,
+        });
+    }
+
+private:
+    explicit constexpr UdpSocket(uint16_t local_port) noexcept : local_port_(local_port) {}
+
+    uint16_t local_port_;
+};
+
+} // namespace net
+
+/* -------------------------------------------------------------------------
+ * Monotonic Clock, Hardware RTC Wall Clock & Sleep (`cairn::time`)
  * ------------------------------------------------------------------------- */
 
 namespace time {
 
 [[nodiscard]] inline uint64_t now_ns() noexcept {
     return cairn_clock_ns();
+}
+
+[[nodiscard]] inline uint64_t wall_clock_unix_secs() noexcept {
+    return cairn_wall_clock_unix_secs();
 }
 
 inline void sleep_ns(uint64_t ns) noexcept {
@@ -604,7 +923,7 @@ inline void sleep_ms(uint64_t ms) noexcept {
 } // namespace time
 
 /* -------------------------------------------------------------------------
- * Launch Environment & Capability Grants (`cairn::env`)
+ * Launch Environment, Scoped Env & Capability Grants (`cairn::env`)
  * ------------------------------------------------------------------------- */
 
 namespace env {
@@ -619,6 +938,31 @@ namespace env {
         return Result<size_t>::err(rc);
     }
     return Result<size_t>::ok(static_cast<size_t>(rc));
+}
+
+[[nodiscard]] inline Result<size_t> get(StrView key, Span<char> out) noexcept {
+    int64_t rc = cairn_env_get(key.data(), key.size(), out.data(), out.size());
+    if (rc < 0) {
+        return Result<size_t>::err(rc);
+    }
+    return Result<size_t>::ok(static_cast<size_t>(rc));
+}
+
+[[nodiscard]] inline Result<void> set(StrView key, StrView val) noexcept {
+    const char *vptr = val.data() != nullptr ? val.data() : "";
+    int64_t rc = cairn_env_set(key.data(), key.size(), vptr, val.size());
+    if (rc < 0) {
+        return Result<void>::err(rc);
+    }
+    return Result<void>::ok();
+}
+
+[[nodiscard]] inline Result<void> remove(StrView key) noexcept {
+    int64_t rc = cairn_env_remove(key.data(), key.size());
+    if (rc < 0) {
+        return Result<void>::err(rc);
+    }
+    return Result<void>::ok();
 }
 
 [[nodiscard]] inline bool is_interactive() noexcept {

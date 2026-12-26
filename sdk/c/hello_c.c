@@ -4,7 +4,8 @@
  * Demonstrates the pure-Cairn C11 runtime (`include/cairn_app.h`):
  *   - `CAIRN_MAIN()` entry point in `.text._start`
  *   - Launch arguments (`argc` / `argv`)
- *   - Domain metadata (`cairn_domain_id`, `cairn_clock_ns`)
+ *   - Scoped environment (`cairn_env_set_str`, `cairn_env_get_str`, `cairn_env_remove_str`)
+ *   - Domain metadata (`cairn_domain_id`, `cairn_clock_ns`, `cairn_wall_clock_unix_secs`)
  *   - Demand-zero heap allocation (`cairn_alloc` / `cairn_free`)
  *   - Buffered `cairn.proc.v1` stdout I/O (`cairn_write`, `cairn_flush`) and clean exit
  */
@@ -50,6 +51,7 @@ static void fmt_push_u64(fmt_buf_t *b, uint64_t val) {
 int cairn_main(int argc, const char **argv) {
     uint32_t dom = cairn_domain_id();
     uint64_t now_ns = cairn_clock_ns();
+    uint64_t unix_secs = cairn_wall_clock_unix_secs();
     (void)now_ns;
 
     fmt_buf_t out = { .len = 0 };
@@ -73,6 +75,28 @@ int cairn_main(int argc, const char **argv) {
         if (cairn_write((const uint8_t *)line.data, line.len) < 0) {
             return 1;
         }
+    }
+
+    /* Exercise scoped in-process environment overlay and hardware RTC wall clock. */
+    if (cairn_env_set_str("CAIRN_SDK", "c11") < 0) {
+        return 3;
+    }
+    char env_val[32];
+    int64_t env_len = cairn_env_get_str("CAIRN_SDK", env_val, sizeof(env_val));
+    if (env_len != 3 || env_val[0] != 'c' || env_val[1] != '1' || env_val[2] != '1') {
+        return 4;
+    }
+    if (cairn_env_remove_str("CAIRN_SDK") < 0 ||
+        cairn_env_get_str("CAIRN_SDK", env_val, sizeof(env_val)) >= 0) {
+        return 5;
+    }
+
+    fmt_buf_t meta = { .len = 0 };
+    fmt_push_cstr(&meta, "  env[CAIRN_SDK] = c11, unix_secs = ");
+    fmt_push_u64(&meta, unix_secs);
+    fmt_push_bytes(&meta, "\n", 1U);
+    if (cairn_write((const uint8_t *)meta.data, meta.len) < 0) {
+        return 1;
     }
 
     /* Exercise the lazy demand-zero heap allocator if enabled. */
