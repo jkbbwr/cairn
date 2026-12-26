@@ -11,7 +11,8 @@
 #![allow(dead_code)]
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::hint::spin_loop;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cairn_abi::errno;
 
@@ -36,9 +37,36 @@ const PTE_A: u64 = 1 << 6;
 const PTE_D: u64 = 1 << 7;
 const PTE_RWX: u64 = PTE_R | PTE_W | PTE_X;
 
+#[repr(C, align(4096))]
+struct PageTable([u64; 512]);
+
+/// Static sub-table installed into a free upper-half kernel root slot during `vspace::init()`
+/// so all future user `VSpace`s automatically inherit every dynamic kernel MMIO mapping.
+static mut MMIO_SUB_TABLE: PageTable = PageTable([0; 512]);
+
 /// Boot-captured `satp` mode (`8 = Sv39`, `9 = Sv48`, `10 = Sv57`) and kernel root page table PA.
 static BOOT_SATP_MODE: AtomicU64 = AtomicU64::new(0);
 static KERNEL_ROOT_PA: AtomicU64 = AtomicU64::new(0);
+static MMIO_DYN_NEXT: AtomicU64 = AtomicU64::new(0);
+static MMIO_DYN_END: AtomicU64 = AtomicU64::new(0);
+static MMIO_LOCK: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn lock_mmio() {
+    while MMIO_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        while MMIO_LOCK.load(Ordering::Relaxed) {
+            spin_loop();
+        }
+    }
+}
+
+#[inline]
+fn unlock_mmio() {
+    MMIO_LOCK.store(false, Ordering::Release);
+}
 
 /// Active RISC-V virtual memory paging mode detected from `satp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,14 +125,126 @@ fn read_satp() -> u64 {
     satp
 }
 
-/// Captures the active paging mode (`Sv39`/`Sv48`) and kernel root page table from `satp`.
-pub fn init() {
+/// Captures the active paging mode (`Sv39`/`Sv48`/`Sv57`), records the kernel root page table,
+/// and pre-installs `MMIO_SUB_TABLE` into a free upper-half root entry (`256..510`) so all
+/// future user `VSpace`s automatically inherit every dynamic kernel MMIO mapping.
+pub fn init(hhdm_offset: u64, kernel_phys_base: u64, kernel_virt_base: u64) {
     let satp = read_satp();
     let mode = satp >> 60;
     let root_pa = (satp & SATP_PPN_MASK) << 12;
-    let _ = PagingMode::from_satp_mode(mode);
+    let paging_mode = PagingMode::from_satp_mode(mode);
     BOOT_SATP_MODE.store(mode, Ordering::Release);
     KERNEL_ROOT_PA.store(root_pa, Ordering::Release);
+
+    let root = (hhdm_offset + root_pa) as *mut u64;
+    let sub_virt = &raw const MMIO_SUB_TABLE as u64;
+    let sub_phys = kernel_phys_base + (sub_virt - kernel_virt_base);
+
+    let top_level = paging_mode.levels() - 1;
+    let shift = 12 + top_level * 9;
+    let sign_mask = !((1u64 << (shift + 9)) - 1);
+    let slot_span = 1u64 << shift;
+
+    // Scan downward from 509 to 256 to avoid kernel text (510/511) and Limine HHDM (256..).
+    for slot in (256..=509usize).rev() {
+        let entry = unsafe { root.add(slot).read_volatile() };
+        if (entry & PTE_V) == 0 {
+            let branch = pa_to_pte_ppn(PhysAddr(sub_phys)) | PTE_V;
+            unsafe {
+                root.add(slot).write_volatile(branch);
+                asm!("sfence.vma", options(nomem, nostack));
+            }
+            let base = sign_mask | ((slot as u64) << shift);
+            MMIO_DYN_NEXT.store(base, Ordering::Release);
+            MMIO_DYN_END.store(base.wrapping_add(slot_span), Ordering::Release);
+            break;
+        }
+    }
+}
+
+/// Maps `[phys, phys + size)` into the dedicated shared upper-half kernel MMIO window
+/// (`PTE_V | PTE_R | PTE_W | PTE_A | PTE_D`, non-executable, supervisor-only), preserving
+/// the sub-page offset of `phys`.
+pub fn map_kernel_mmio_region(phys: u64, size: usize) -> Result<*mut u8, i64> {
+    if size == 0 {
+        return Err(errno::ERR_INVAL);
+    }
+
+    let offset = (phys & PAGE_OFFSET_MASK) as usize;
+    let phys_aligned = phys & !PAGE_OFFSET_MASK;
+    let total_len = offset.checked_add(size).ok_or(errno::ERR_INVAL)?;
+    let pages = total_len
+        .checked_add(PAGE_SIZE - 1)
+        .ok_or(errno::ERR_INVAL)?
+        / PAGE_SIZE;
+    let map_bytes = (pages as u64)
+        .checked_mul(PAGE_SIZE as u64)
+        .ok_or(errno::ERR_INVAL)?;
+    phys_aligned.checked_add(map_bytes).ok_or(errno::ERR_INVAL)?;
+
+    lock_mmio();
+    let result = map_dynamic_mmio_locked(phys_aligned, pages, offset);
+    unlock_mmio();
+    result
+}
+
+fn map_dynamic_mmio_locked(
+    phys_aligned: u64,
+    pages: usize,
+    offset: usize,
+) -> Result<*mut u8, i64> {
+    let va_base = MMIO_DYN_NEXT.load(Ordering::Acquire);
+    let va_limit = MMIO_DYN_END.load(Ordering::Acquire);
+    if va_base == 0 || va_limit == 0 {
+        return Err(errno::ERR_NOMEM);
+    }
+    let map_bytes = (pages as u64) * (PAGE_SIZE as u64);
+    let va_end = va_base.checked_add(map_bytes).ok_or(errno::ERR_NOMEM)?;
+    if va_end > va_limit {
+        return Err(errno::ERR_NOMEM);
+    }
+
+    let top_level = active_mode().levels() - 1;
+    let root_pa = kernel_root_phys();
+    let pte_flags = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D;
+
+    for i in 0..pages {
+        let va = va_base + (i as u64) * (PAGE_SIZE as u64);
+        let pa = PhysAddr(phys_aligned + (i as u64) * (PAGE_SIZE as u64));
+        let mut table_pa = root_pa;
+
+        for level in (1..=top_level).rev() {
+            let idx = va_level_index(va, level);
+            let table = table_slice_mut(table_pa);
+            let entry = unsafe { (&raw const table[idx]).read_volatile() };
+            if (entry & PTE_V) == 0 {
+                let next_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+                let branch = pa_to_pte_ppn(next_pa) | PTE_V;
+                unsafe {
+                    (&raw mut table[idx]).write_volatile(branch);
+                }
+                table_pa = next_pa;
+            } else if is_branch(entry) {
+                table_pa = pte_to_pa(entry);
+            } else {
+                return Err(errno::ERR_BUSY);
+            }
+        }
+
+        let l0_idx = va_level_index(va, 0);
+        let l0 = table_slice_mut(table_pa);
+        let pte = pa_to_pte_ppn(pa) | pte_flags;
+        unsafe {
+            (&raw mut l0[l0_idx]).write_volatile(pte);
+        }
+    }
+
+    MMIO_DYN_NEXT.store(va_end, Ordering::Release);
+    unsafe {
+        asm!("sfence.vma", options(nomem, nostack));
+    }
+
+    Ok((va_base + offset as u64) as *mut u8)
 }
 
 /// Returns the active paging mode (preferring boot-captured `satp.MODE`, or reading live `satp`).

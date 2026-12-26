@@ -1,13 +1,14 @@
 //! RISC-V 64-bit HAL backend (QEMU `virt`, OpenSBI DBCN/TIME/SRST, Sv39/Sv48, `tp` per-CPU).
 
 pub mod cpu;
+pub mod iommu;
 pub mod sbi;
 pub mod smp;
 pub mod trap;
 pub mod user;
 pub mod vspace;
 
-use core::arch::global_asm;
+use core::arch::{asm, global_asm};
 
 pub const ARCH_NAME: &str = "riscv64";
 
@@ -20,6 +21,15 @@ pub use sbi::console_write_byte;
 pub use smp::{
     monotonic_ns, online_cpu_count, send_ipi, start_secondary_cpus, tlb_shootdown_all,
 };
+pub use vspace::map_kernel_mmio_region;
+
+/// Microarchitectural speculation/serialization barrier executed on trust-tier transitions.
+#[inline]
+pub fn cross_tier_barrier() {
+    unsafe {
+        asm!("fence rw, rw", "fence.i", options(nomem, nostack));
+    }
+}
 
 /// 64 KiB 16-byte-aligned early boot stack for BSP.
 #[repr(C, align(16))]
@@ -57,9 +67,9 @@ global_asm!(
 );
 
 /// Initializes BSP per-CPU `tp`, captures boot `satp` paging mode (Sv39/Sv48), and installs `stvec`.
-pub fn early_init(_hhdm_offset: u64, _kernel_phys_base: u64, _kernel_virt_base: u64) {
+pub fn early_init(hhdm_offset: u64, kernel_phys_base: u64, kernel_virt_base: u64) {
     smp::init_bsp_cpu();
-    vspace::init();
+    vspace::init(hhdm_offset, kernel_phys_base, kernel_virt_base);
     trap::install();
 }
 

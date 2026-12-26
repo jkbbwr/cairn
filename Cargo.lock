@@ -14,11 +14,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-fault-probe"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+]
+
+[[package]]
 name = "cairn-init"
 version = "0.1.0"
 dependencies = [
  "cairn-abi",
  "cairn-rt",
+ "cairn-std",
  "cairn-test",
 ]
 
@@ -55,7 +64,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-std"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+]
+
+[[package]]
 name = "cairn-test"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+]
+
+[[package]]
+name = "cairn-virtio-blk"
 version = "0.1.0"
 dependencies = [
  "cairn-abi",

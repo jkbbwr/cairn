@@ -105,12 +105,20 @@ pub mod opcode {
     pub const OP_IOMMU_UNMAP: u16 = 0x0051;
     pub const OP_IRQ_ACK: u16 = 0x0052;
     pub const OP_DMA_DRAIN_CONFIRM: u16 = 0x0053;
+    pub const OP_PCI_ENUM_INFO: u16 = 0x0054;
+    pub const OP_PCI_BAR_MAP: u16 = 0x0055;
+    pub const OP_IOMMU_DOMAIN_CREATE: u16 = 0x0056;
 
     // Faults, Inspection & Live Interposition
     pub const OP_FAULT_REPLY: u16 = 0x0060;
     pub const OP_INSPECT: u16 = 0x0061;
     pub const OP_RING_TAP_ATTACH: u16 = 0x0062;
     pub const OP_RING_TAP_DETACH: u16 = 0x0063;
+    pub const OP_PAGER_REGISTER: u16 = 0x0064;
+    pub const OP_ANON_RANGE_ADD: u16 = 0x0065;
+    pub const OP_TELEMETRY_MAP: u16 = 0x0066;
+    pub const OP_FLIGHT_RECORDER_MAP: u16 = 0x0067;
+    pub const OP_PARK_WAIT_TARGET: u16 = 0x0068;
 
     // Root Supervisor bootstrap & early console (System/Kernel tier capability-gated)
     pub const OP_CONSOLE_WRITE: u16 = 0x0070;
@@ -164,4 +172,34 @@ pub mod errno {
     pub const ERR_TIMEOUT: i64 = -12;
     pub const ERR_OVERFLOW: i64 = -13;
     pub const ERR_NOSYS: i64 = -14;
+}
+
+/// `OP_FAULT_REPLY` action codes (`Sqe.args[0]`).
+pub mod fault_reply {
+    /// Resume the frozen faulting VCore without mapping a page (pager mapped it directly).
+    pub const RESUME: u64 = 0;
+    /// Map a fresh zeroed page (billed to domain quota) at the faulting VA and resume.
+    pub const RESUME_MAP_ZERO: u64 = 1;
+    /// Terminate the faulting domain.
+    pub const TERMINATE: u64 = 2;
+}
+
+/// Hardware IOMMU backend identifiers returned by `OP_IOMMU_DOMAIN_CREATE` (`Cqe.aux32`).
+pub mod iommu_kind {
+    pub const IDENTITY_FALLBACK: u32 = 0;
+    pub const ARM_SMMUV3: u32 = 1;
+    pub const INTEL_VTD: u32 = 2;
+    pub const RISCV_IOMMU: u32 = 3;
+}
+
+/// `OP_PCI_ENUM_INFO` sub-query selectors (`Sqe.args[1]`).
+pub mod pci_query {
+    /// Returns `(vendor_id << 16) | device_id` in `result`, packed BDF+IRQ in `aux32`,
+    /// class/subclass/prog_if in `aux64`.
+    pub const IDENTITY: u64 = 0;
+    /// Returns BAR size in `result`, BAR flags in `aux32`, BAR physical base in `aux64` (`args[2] = bar_idx`).
+    pub const BAR_INFO: u64 = 1;
+    /// Returns VirtIO-PCI modern cap BAR index in `result`, cap offset in `aux32`, notify multiplier in `aux64`
+    /// (`args[2] = virtio_cfg_type`: 1=common, 2=notify, 3=isr, 4=device).
+    pub const VIRTIO_CAP: u64 = 2;
 }

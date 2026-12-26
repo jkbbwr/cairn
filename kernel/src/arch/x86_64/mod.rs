@@ -4,12 +4,13 @@
 pub mod apic;
 pub mod cpu;
 pub mod gdt_idt;
+pub mod iommu;
 pub mod serial;
 pub mod smp;
 pub mod user;
 pub mod vspace;
 
-use core::arch::global_asm;
+use core::arch::{asm, global_asm};
 use core::mem::size_of;
 
 pub const ARCH_NAME: &str = "x86_64";
@@ -21,6 +22,15 @@ pub use cpu::shutdown_with_code;
 pub use serial::console_write_byte;
 #[allow(unused_imports)]
 pub use smp::{monotonic_ns, online_cpu_count, send_ipi, start_secondary_cpus, tlb_shootdown_all};
+pub use vspace::map_kernel_mmio_region;
+
+/// Microarchitectural speculation/serialization barrier executed on trust-tier transitions.
+#[inline]
+pub fn cross_tier_barrier() {
+    unsafe {
+        asm!("lfence", "mfence", options(nomem, nostack));
+    }
+}
 
 /// 64 KiB 16-byte-aligned early boot stack for BSP.
 #[repr(C, align(16))]
@@ -60,7 +70,6 @@ global_asm!(
 /// Initializes COM1 serial, GDT/TSS/IDT, per-CPU `IA32_GS_BASE`, `EFER.NXE` + kernel PML4
 /// tracking, `SYSCALL` MSRs, and records HHDM for the Local APIC.
 pub fn early_init(hhdm_offset: u64, kernel_phys_base: u64, kernel_virt_base: u64) {
-    let _ = (kernel_phys_base, kernel_virt_base);
     serial::init();
 
     let boot_stack_top = (&raw const BOOT_STACK as u64) + (size_of::<BootStack>() as u64);
@@ -68,7 +77,7 @@ pub fn early_init(hhdm_offset: u64, kernel_phys_base: u64, kernel_virt_base: u64
 
     // Must run after GDT segment reload so `mov gs, ax` does not clear `IA32_GS_BASE`.
     cpu::init_bsp();
-    vspace::init();
+    vspace::init(hhdm_offset, kernel_phys_base, kernel_virt_base);
     user::init_syscall();
     apic::set_hhdm_offset(hhdm_offset);
 }

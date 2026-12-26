@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Physical 4 KiB frame allocator backed by an intrusive free-list in HHDM RAM.
 //!
 //! Seeded from Limine's `MemmapResponse` (`USABLE` regions), this allocator stores the

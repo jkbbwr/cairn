@@ -6,10 +6,14 @@ extern crate std;
 pub mod bitmap;
 pub mod opcodes;
 pub mod ring;
+pub mod telemetry;
 
 pub use bitmap::ActiveBitmap;
 pub use opcodes::*;
 pub use ring::{ConsumerControl, Cqe, ProducerControl, RingConsumer, RingFull, RingProducer, Sqe};
+pub use telemetry::{
+    DomainTelemetry, FLIGHT_RECORDER_SLOTS, FlightRecord, FlightRecorderPage, flight_event,
+};
 
 /// Fixed hardware page size used for asymmetric control pages, ActiveBitmap, and BufferSlabs.
 pub const PAGE_SIZE: usize = 4096;

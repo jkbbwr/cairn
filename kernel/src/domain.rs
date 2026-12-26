@@ -14,12 +14,16 @@ use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 
 use cairn_abi::{
-    ActiveBitmap, CapId, ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, RingConsumer, Sqe,
-    TrustTier, cap_rights, cqe_flags, enter_flags, errno, opcode, sqe_flags,
+    ActiveBitmap, CapId, ConsumerControl, Cqe, DomainTelemetry, FLIGHT_RECORDER_SLOTS,
+    FlightRecorderPage, PAGE_SIZE, ProducerControl, RingConsumer, Sqe, TrustTier, cap_rights,
+    cqe_flags, enter_flags, errno, fault_reply, flight_event, opcode, pci_query, sqe_flags,
 };
 use cairn_core::cdt::{Cdt, CdtNodeId, DEFAULT_REVOKE_QUANTUM, RevokeProgress};
 use cairn_core::cspace::{CSpace, CapEntry, CapKind, L2_SLAB_BYTES, NO_CDT_NODE};
+use cairn_core::dag::DagWatchdog;
+use cairn_core::dma_drain::{DEFAULT_DMA_DRAIN_WINDOW_NS, DmaDrainEntry, DmaDrainManager};
 use cairn_core::escrow::{EscrowTable, GrantId};
+use cairn_core::flight::emit_flight;
 use cairn_core::qsbr::{QsbrEngine, RetiredItem};
 use cairn_core::quota::{MemoryQuotaTable, QuotaId};
 use cairn_core::slab::BufferSlabMeta;
@@ -30,6 +34,7 @@ use crate::arch::vspace::VSpace;
 use crate::arch::{MAX_CPUS, MapFlags};
 use crate::boot::{self, LimineFile};
 use crate::elf;
+use crate::hw;
 use crate::mm::frame::{self, PhysAddr};
 use crate::sqpoll;
 
@@ -77,6 +82,12 @@ const DOMAIN_STATE_EXITED: i64 = 3;
 enum VCoreState {
     Runnable,
     Parked { min_complete: u64 },
+    FrozenFault {
+        far: u64,
+        pc: u64,
+        is_write: bool,
+        is_exec: bool,
+    },
     Faulted,
     Dead,
 }
@@ -85,6 +96,15 @@ struct DoorbellTarget {
     target_domain_id: u32,
     watch_idx: u32,
     watch_gen: u64,
+}
+
+#[derive(Clone, Copy)]
+struct RingTapState {
+    tap_domain_id: u32,
+    tap_base_va: u64,
+    tap_up_cons_pa: PhysAddr,
+    tap_dn_prod_pa: PhysAddr,
+    resync_mode: bool,
 }
 
 struct IpcGroup {
@@ -98,6 +118,7 @@ struct IpcGroup {
     consumer_domain_id: Option<u32>,
     db_to_consumer: usize,
     db_to_producer: usize,
+    tap: Option<RingTapState>,
 }
 
 struct Domain {
@@ -110,18 +131,33 @@ struct Domain {
     sys_prod_pa: PhysAddr,
     sys_cons_pa: PhysAddr,
     bitmap_pa: PhysAddr,
+    telemetry_pa: PhysAddr,
+    flight_pa: PhysAddr,
     slab_pa: PhysAddr,
     slab_meta: BufferSlabMeta,
     sys_consumer: RingConsumer,
     state: VCoreState,
     sqpoll_enabled: bool,
     last_nop_user_data: u64,
+    anon_ranges: Vec<(u64, u64)>,
+    pager_domain_id: Option<u32>,
+    pager_cookie: u64,
 }
 
 impl Domain {
     #[inline]
     fn active_bitmap(&self) -> &'static ActiveBitmap {
         unsafe { &*(frame::phys_to_virt(self.bitmap_pa) as *const ActiveBitmap) }
+    }
+
+    #[inline]
+    fn telemetry(&self) -> &'static DomainTelemetry {
+        unsafe { &*(frame::phys_to_virt(self.telemetry_pa) as *const DomainTelemetry) }
+    }
+
+    #[inline]
+    fn flight_page(&self) -> &'static FlightRecorderPage {
+        unsafe { &*(frame::phys_to_virt(self.flight_pa) as *const FlightRecorderPage) }
     }
 
     #[inline]
@@ -160,7 +196,7 @@ impl Domain {
         match self.state {
             VCoreState::Runnable => DOMAIN_STATE_RUNNING,
             VCoreState::Parked { .. } => DOMAIN_STATE_PARKED,
-            VCoreState::Faulted => DOMAIN_STATE_FAULTED,
+            VCoreState::Faulted | VCoreState::FrozenFault { .. } => DOMAIN_STATE_FAULTED,
             VCoreState::Dead => DOMAIN_STATE_EXITED,
         }
     }
@@ -171,6 +207,10 @@ struct KernelRuntime {
     qsbr: QsbrEngine<MAX_CPUS>,
     cdt: Cdt,
     escrow: EscrowTable,
+    dag: DagWatchdog,
+    dma_drain: DmaDrainManager,
+    /// Active IOMMU page mappings: `(iommu_dom_id, iova, phys, owner_domain_id)`.
+    iommu_mappings: Vec<(u32, u64, u64, u32)>,
     doorbells: Vec<DoorbellTarget>,
     ipc_groups: Vec<IpcGroup>,
     domains: Vec<Domain>,
@@ -204,6 +244,9 @@ impl KernelRuntime {
                 qsbr,
                 cdt: Cdt::new(),
                 escrow: EscrowTable::default(),
+                dag: DagWatchdog::new(),
+                dma_drain: DmaDrainManager::new(),
+                iommu_mappings: Vec::new(),
                 doorbells: Vec::new(),
                 ipc_groups: Vec::new(),
                 domains: Vec::new(),
@@ -221,6 +264,85 @@ impl KernelRuntime {
         self.domains.iter().position(|d| d.id == domain_id)
     }
 
+    #[inline]
+    fn domain_timestamp_ns(&self, domain_idx: usize) -> u64 {
+        let ns = crate::arch::monotonic_ns();
+        if self.domains[domain_idx].trust_tier >= TrustTier::Untrusted {
+            ns & !0xF_FFFF
+        } else {
+            ns
+        }
+    }
+
+    #[inline]
+    fn sync_domain_quota_telemetry(&self, domain_idx: usize) {
+        let qid = self.domains[domain_idx].quota_id;
+        if let Some(q) = self.quotas.get(qid) {
+            let tel = self.domains[domain_idx].telemetry();
+            tel.quota_used_bytes.store(q.used_bytes(), Ordering::Relaxed);
+            tel.quota_limit_bytes
+                .store(q.limit_bytes(), Ordering::Relaxed);
+        }
+    }
+
+    fn push_system_cqe(&mut self, target_idx: usize, cqe: Cqe) {
+        let was_sqpoll = self.domains[target_idx].sqpoll_enabled;
+        let dom_id = self.domains[target_idx].id;
+        if was_sqpoll {
+            sqpoll::unregister_domain(dom_id);
+            self.domains[target_idx].rebuild_sys_consumer();
+        }
+        let _ = self.domains[target_idx].sys_consumer.push_cqe(cqe);
+        self.domains[target_idx].sys_consumer.flush_cq();
+        if was_sqpoll && self.domains[target_idx].state != VCoreState::Dead {
+            let prod_pa = self.domains[target_idx].sys_prod_pa;
+            let cons_pa = self.domains[target_idx].sys_cons_pa;
+            let prod_ptr = frame::phys_to_virt(prod_pa) as *const ProducerControl;
+            let cons_ptr = frame::phys_to_virt(cons_pa) as *mut ConsumerControl;
+            let sq_ptr = unsafe { frame::phys_to_virt(prod_pa).add(64) } as *const Sqe;
+            let cq_ptr = unsafe { frame::phys_to_virt(cons_pa).add(64) } as *mut Cqe;
+            let _ = unsafe {
+                sqpoll::register_ring(
+                    dom_id, prod_ptr, cons_ptr, sq_ptr, SYS_SQ_LEN, cq_ptr, SYS_CQ_LEN,
+                )
+            };
+        }
+        if matches!(self.domains[target_idx].state, VCoreState::Parked { .. }) {
+            self.domains[target_idx].state = VCoreState::Runnable;
+        }
+    }
+
+    fn finish_dma_drain_unmap(&mut self, entry: DmaDrainEntry) {
+        let page_count = entry.phys_pages.len();
+        hw::iommu::with_backend(|be| {
+            for i in 0..page_count {
+                let page_iova = entry.iova.wrapping_add((i * PAGE_SIZE) as u64);
+                let _ = be.unmap_page(entry.iommu_domain_id, page_iova);
+            }
+            be.sync_iotlb(entry.iommu_domain_id);
+        });
+        let end_iova = entry.iova.saturating_add((page_count * PAGE_SIZE) as u64);
+        self.iommu_mappings.retain(|&(dom, iova, _, _)| {
+            !(dom == entry.iommu_domain_id && iova >= entry.iova && iova < end_iova)
+        });
+        for phys in entry.phys_pages {
+            self.qsbr
+                .retire(RetiredItem::QuarantinedFrame { phys, pages: 1 });
+        }
+        let _ = self.qsbr.advance_epoch();
+        let _ = self.qsbr.drain_reclaimable(|_| {});
+    }
+
+    fn poll_expired_dma_drains(&mut self) {
+        if self.dma_drain.is_empty() {
+            return;
+        }
+        let expired = self.dma_drain.poll_expired(crate::arch::monotonic_ns());
+        for entry in expired {
+            self.finish_dma_drain_unmap(entry);
+        }
+    }
+
     fn module_tag(path: &str) -> u32 {
         if path.ends_with("init.elf") {
             1
@@ -228,6 +350,10 @@ impl KernelRuntime {
             2
         } else if path.ends_with("pong.elf") {
             3
+        } else if path.ends_with("fault-probe.elf") {
+            4
+        } else if path.ends_with("virtio-blk.elf") {
+            5
         } else {
             0
         }
@@ -338,6 +464,7 @@ impl KernelRuntime {
             consumer_domain_id: None,
             db_to_consumer,
             db_to_producer,
+            tap: None,
         });
         Ok(idx)
     }
@@ -369,11 +496,24 @@ impl KernelRuntime {
             )?;
         }
 
-        // Allocate asymmetric System Ring pages + RW ActiveBitmap page.
+        // Allocate asymmetric System Ring pages + RW ActiveBitmap page + telemetry/flight pages.
         let sys_prod_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
         let sys_cons_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
         let bitmap_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+        let telemetry_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+        let flight_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
         self.quotas.charge(quota_id, (3 * PAGE_SIZE) as u64)?;
+
+        // Initialize DomainTelemetry and FlightRecorderPage in-place on the zeroed frames
+        // (matching `DomainTelemetry::new(id, trust_tier as u32)` and `FlightRecorderPage::new()`
+        // without placing 4 KiB structs on the kernel stack).
+        unsafe {
+            let tel = &*(frame::phys_to_virt(telemetry_pa) as *const DomainTelemetry);
+            tel.domain_id.store(id, Ordering::Release);
+            tel.trust_tier.store(trust_tier as u32, Ordering::Release);
+            let fl = &mut *(frame::phys_to_virt(flight_pa) as *mut FlightRecorderPage);
+            fl.capacity = FLIGHT_RECORDER_SLOTS as u32;
+        }
 
         vspace.map_page(
             SYS_PROD_VA,
@@ -403,8 +543,19 @@ impl KernelRuntime {
                         MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
                     )
                 };
-                let peer_prod_pa = self.ipc_groups[gidx].peer_prod_pa;
-                let peer_cons_pa = self.ipc_groups[gidx].peer_cons_pa;
+                let tap = self.ipc_groups[gidx].tap;
+                let peer_prod_pa = if !is_prod {
+                    tap.map(|t| t.tap_dn_prod_pa)
+                        .unwrap_or(self.ipc_groups[gidx].peer_prod_pa)
+                } else {
+                    self.ipc_groups[gidx].peer_prod_pa
+                };
+                let peer_cons_pa = if is_prod {
+                    tap.map(|t| t.tap_up_cons_pa)
+                        .unwrap_or(self.ipc_groups[gidx].peer_cons_pa)
+                } else {
+                    self.ipc_groups[gidx].peer_cons_pa
+                };
                 let slab_pa = self.ipc_groups[gidx].slab_pa;
                 let slab_meta = self.ipc_groups[gidx].slab_meta;
 
@@ -508,13 +659,19 @@ impl KernelRuntime {
             sys_prod_pa,
             sys_cons_pa,
             bitmap_pa,
+            telemetry_pa,
+            flight_pa,
             slab_pa,
             slab_meta,
             sys_consumer,
             state: VCoreState::Runnable,
             sqpoll_enabled: false,
             last_nop_user_data: 0,
+            anon_ranges: Vec::new(),
+            pager_domain_id: None,
+            pager_cookie: 0,
         });
+        self.sync_domain_quota_telemetry(idx);
 
         // Standard self capabilities (CapId 0..3).
         let quota_rights = if trust_tier <= TrustTier::System {
@@ -619,10 +776,27 @@ impl KernelRuntime {
                 None => break,
             };
             drained = true;
+            let op = sqe.opcode;
+            let ud = sqe.user_data;
             let cqe = self.execute_sqe(domain_idx, sqe);
+            self.domains[domain_idx]
+                .telemetry()
+                .sqes_processed
+                .fetch_add(1, Ordering::Relaxed);
+            let ts = self.domain_timestamp_ns(domain_idx);
+            emit_flight(
+                self.domains[domain_idx].flight_page(),
+                ts,
+                flight_event::SQE_EXEC,
+                dom_id,
+                op as u32,
+                ud,
+                cqe.result as u64,
+            );
             let _ = self.domains[domain_idx].sys_consumer.push_cqe(cqe);
         }
         if drained {
+            self.sync_domain_quota_telemetry(domain_idx);
             self.domains[domain_idx].sys_consumer.commit_sq();
             self.domains[domain_idx].sys_consumer.flush_cq();
         }
@@ -659,7 +833,7 @@ impl KernelRuntime {
                 let exit_code = sqe.args[0] as u32;
                 crate::arch::shutdown_with_code(exit_code);
             }
-            opcode::OP_SYS_INFO => self.op_sys_info(sqe),
+            opcode::OP_SYS_INFO => self.op_sys_info(domain_idx, sqe),
             opcode::OP_BOOT_MODULE_INFO => self.op_boot_module_info(domain_idx, sqe),
             opcode::OP_QUOTA_SPLIT => self.op_quota_split(domain_idx, sqe),
             opcode::OP_CAP_MINT => self.op_cap_mint(domain_idx, sqe),
@@ -671,6 +845,22 @@ impl KernelRuntime {
             opcode::OP_DOMAIN_SPAWN_ELF => self.op_domain_spawn_elf(domain_idx, sqe),
             opcode::OP_INSPECT => self.op_inspect(domain_idx, sqe),
             opcode::OP_SQPOLL_ENABLE => self.op_sqpoll_enable(domain_idx, sqe),
+            opcode::OP_TELEMETRY_MAP => self.op_telemetry_or_flight_map(domain_idx, sqe, false),
+            opcode::OP_FLIGHT_RECORDER_MAP => {
+                self.op_telemetry_or_flight_map(domain_idx, sqe, true)
+            }
+            opcode::OP_PAGER_REGISTER => self.op_pager_register(domain_idx, sqe),
+            opcode::OP_ANON_RANGE_ADD => self.op_anon_range_add(domain_idx, sqe),
+            opcode::OP_FAULT_REPLY => self.op_fault_reply(domain_idx, sqe),
+            opcode::OP_PARK_WAIT_TARGET => self.op_park_wait_target(domain_idx, sqe),
+            opcode::OP_RING_TAP_ATTACH => self.op_ring_tap_attach(domain_idx, sqe),
+            opcode::OP_RING_TAP_DETACH => self.op_ring_tap_detach(domain_idx, sqe),
+            opcode::OP_PCI_ENUM_INFO => self.op_pci_enum_info(domain_idx, sqe),
+            opcode::OP_PCI_BAR_MAP => self.op_pci_bar_map(domain_idx, sqe),
+            opcode::OP_IOMMU_DOMAIN_CREATE => self.op_iommu_domain_create(domain_idx, sqe),
+            opcode::OP_IOMMU_MAP => self.op_iommu_map(domain_idx, sqe),
+            opcode::OP_IOMMU_UNMAP => self.op_iommu_unmap(domain_idx, sqe),
+            opcode::OP_DMA_DRAIN_CONFIRM => self.op_dma_drain_confirm(domain_idx, sqe),
             _ => Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0),
         }
     }
@@ -713,7 +903,7 @@ impl KernelRuntime {
         Cqe::simple(sqe.user_data, sqe.len as i64, 0)
     }
 
-    fn op_sys_info(&self, sqe: Sqe) -> Cqe {
+    fn op_sys_info(&self, domain_idx: usize, sqe: Sqe) -> Cqe {
         let (total_frames, free_frames) = frame::stats();
         match sqe.args[0] {
             0 => Cqe {
@@ -729,6 +919,13 @@ impl KernelRuntime {
                 flags: 0,
                 aux32: 0,
                 aux64: sqpoll::total_serviced(),
+            },
+            2 => Cqe {
+                user_data: sqe.user_data,
+                result: self.domain_timestamp_ns(domain_idx) as i64,
+                flags: 0,
+                aux32: self.domains[domain_idx].trust_tier as u32,
+                aux64: hw::iommu::active_kind() as u64,
             },
             _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
         }
@@ -859,6 +1056,7 @@ impl KernelRuntime {
 
         let mut revoked_domains: Vec<u32> = Vec::new();
         let mut revoked_quotas: Vec<QuotaId> = Vec::new();
+        let mut revoked_iommu_domains: Vec<u32> = Vec::new();
 
         // Bounded 64-node work-quantum teardown loop (preemptible across slices).
         let domains = &mut self.domains;
@@ -880,6 +1078,9 @@ impl KernelRuntime {
                                 CapKind::MemoryQuota => {
                                     revoked_quotas.push(QuotaId(target.object_id as u32));
                                 }
+                                CapKind::IommuDomain => {
+                                    revoked_iommu_domains.push(target.object_id as u32);
+                                }
                                 _ => {}
                             }
                         }
@@ -893,10 +1094,11 @@ impl KernelRuntime {
 
         // Tear down any revoked owned child domains and freeze revoked owned quotas.
         if root_owns_object {
-            if kind == CapKind::Domain {
-                revoked_domains.push(obj_id as u32);
-            } else if kind == CapKind::MemoryQuota {
-                revoked_quotas.push(QuotaId(obj_id as u32));
+            match kind {
+                CapKind::Domain => revoked_domains.push(obj_id as u32),
+                CapKind::MemoryQuota => revoked_quotas.push(QuotaId(obj_id as u32)),
+                CapKind::IommuDomain => revoked_iommu_domains.push(obj_id as u32),
+                _ => {}
             }
         }
 
@@ -907,6 +1109,7 @@ impl KernelRuntime {
                     self.domains[didx].sqpoll_enabled = false;
                     sqpoll::unregister_domain(did);
                     self.domains[didx].state = VCoreState::Dead;
+                    self.dag.remove_domain(did);
                     tore_down_domain = true;
                 }
             }
@@ -917,6 +1120,69 @@ impl KernelRuntime {
         for qid in revoked_quotas {
             let _ = self.quotas.revoke(qid, force_cascade);
         }
+
+        // Initiate bounded graceful DMA drain for any revoked IOMMU domain with active mappings.
+        if !revoked_iommu_domains.is_empty() {
+            let now_ns = crate::arch::monotonic_ns();
+            for iommu_dom in revoked_iommu_domains {
+                let mut matching: Vec<(u64, u64, u32)> = self
+                    .iommu_mappings
+                    .iter()
+                    .filter(|&&(d, _, _, _)| d == iommu_dom)
+                    .map(|&(_, iova, phys, owner)| (iova, phys, owner))
+                    .collect();
+                matching.sort_by_key(|&(iova, _, owner)| (owner, iova));
+
+                let mut i = 0usize;
+                while i < matching.len() {
+                    let (base_iova, first_phys, owner_id) = matching[i];
+                    let mut phys_pages = Vec::new();
+                    phys_pages.push(first_phys);
+                    let mut expected_next = base_iova.wrapping_add(PAGE_SIZE as u64);
+                    i += 1;
+                    while i < matching.len()
+                        && matching[i].2 == owner_id
+                        && matching[i].0 == expected_next
+                    {
+                        phys_pages.push(matching[i].1);
+                        expected_next = expected_next.wrapping_add(PAGE_SIZE as u64);
+                        i += 1;
+                    }
+
+                    let drain_id = self.dma_drain.begin_drain(
+                        iommu_dom,
+                        owner_id,
+                        base_iova,
+                        phys_pages,
+                        now_ns,
+                        DEFAULT_DMA_DRAIN_WINDOW_NS,
+                    );
+                    if let Some(owner_idx) = self.find_domain_idx(owner_id) {
+                        if self.domains[owner_idx].state != VCoreState::Dead {
+                            let revoke_cqe = Cqe {
+                                user_data: drain_id,
+                                result: base_iova as i64,
+                                flags: cqe_flags::REVOKED,
+                                aux32: iommu_dom,
+                                aux64: drain_id,
+                            };
+                            self.push_system_cqe(owner_idx, revoke_cqe);
+                        }
+                    }
+                }
+            }
+        }
+
+        let ts = self.domain_timestamp_ns(domain_idx);
+        emit_flight(
+            self.domains[domain_idx].flight_page(),
+            ts,
+            flight_event::CAP_REVOKE,
+            self.domains[domain_idx].id,
+            root_cap.raw(),
+            total as u64,
+            obj_id,
+        );
 
         let _ = self.qsbr.advance_epoch();
         let _ = self.qsbr.drain_reclaimable(|_| {});
@@ -1166,6 +1432,848 @@ impl KernelRuntime {
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 
+    fn op_telemetry_or_flight_map(
+        &mut self,
+        domain_idx: usize,
+        sqe: Sqe,
+        is_flight: bool,
+    ) -> Cqe {
+        let target_cap = CapId(sqe.cap_or_grant);
+        let dst_va = sqe.args[0];
+        if dst_va == 0 || (dst_va & 0xFFF) != 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        let target_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(target_cap, cap_rights::INSPECT)
+        {
+            Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(tidx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        if !is_flight {
+            self.sync_domain_quota_telemetry(tidx);
+        }
+        let pa = if is_flight {
+            self.domains[tidx].flight_pa
+        } else {
+            self.domains[tidx].telemetry_pa
+        };
+        match self.domains[domain_idx]
+            .vspace
+            .map_page(dst_va, pa, MapFlags::USER | MapFlags::READ)
+        {
+            Ok(()) => Cqe::simple(sqe.user_data, dst_va as i64, 0),
+            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+        }
+    }
+
+    fn op_pager_register(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let target_cap = CapId(sqe.cap_or_grant);
+        let target_id = match self.domains[domain_idx].cspace.lookup(target_cap, 0) {
+            Ok(e)
+                if e.kind == CapKind::Domain
+                    && (e.rights & (cap_rights::GRANT | cap_rights::REVOKE)) != 0 =>
+            {
+                e.object_id as u32
+            }
+            Ok(e) if e.kind == CapKind::Domain => {
+                return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+            }
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(tidx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        let caller_id = self.domains[domain_idx].id;
+        self.domains[tidx].pager_domain_id = Some(caller_id);
+        self.domains[tidx].pager_cookie = sqe.args[0];
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    fn op_anon_range_add(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let target_cap = CapId(sqe.cap_or_grant);
+        let start_va = sqe.args[0];
+        let len = sqe.args[1];
+        let target_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(target_cap, cap_rights::READ)
+        {
+            Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(tidx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        if start_va == 0
+            || len == 0
+            || (start_va & 0xFFF) != 0
+            || (len & 0xFFF) != 0
+        {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        let Some(end_va) = start_va.checked_add(len) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+        if end_va >= (1u64 << 47) {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        self.domains[tidx].anon_ranges.push((start_va, end_va));
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    fn op_fault_reply(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let target_cap = CapId(sqe.cap_or_grant);
+        let target_id = match self.domains[domain_idx].cspace.lookup(target_cap, 0) {
+            Ok(e)
+                if e.kind == CapKind::Domain
+                    && (e.rights & (cap_rights::REVOKE | cap_rights::GRANT | cap_rights::READ))
+                        != 0 =>
+            {
+                e.object_id as u32
+            }
+            Ok(e) if e.kind == CapKind::Domain => {
+                return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+            }
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(tidx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        let caller_id = self.domains[domain_idx].id;
+        if self.domains[tidx].pager_domain_id != Some(caller_id) {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let VCoreState::FrozenFault {
+            far,
+            pc,
+            is_write,
+            is_exec,
+        } = self.domains[tidx].state
+        else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+
+        let action = sqe.args[0];
+        match action {
+            fault_reply::RESUME => {
+                self.domains[tidx].state = VCoreState::Runnable;
+            }
+            fault_reply::RESUME_MAP_ZERO => {
+                let qid = self.domains[tidx].quota_id;
+                if let Err(e) = self.quotas.charge(qid, PAGE_SIZE as u64) {
+                    return Cqe::simple(sqe.user_data, e, 0);
+                }
+                let Some(pa) = frame::alloc_frame() else {
+                    self.quotas.refund(qid, PAGE_SIZE as u64);
+                    return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+                };
+                let page_va = far & !0xFFF;
+                if let Err(e) = self.domains[tidx].vspace.map_page(
+                    page_va,
+                    pa,
+                    MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+                ) {
+                    frame::free_frame(pa);
+                    self.quotas.refund(qid, PAGE_SIZE as u64);
+                    return Cqe::simple(sqe.user_data, e, 0);
+                }
+                self.sync_domain_quota_telemetry(tidx);
+                self.domains[tidx].state = VCoreState::Runnable;
+            }
+            fault_reply::TERMINATE => {
+                self.domains[tidx].sqpoll_enabled = false;
+                sqpoll::unregister_domain(target_id);
+                self.domains[tidx].state = VCoreState::Dead;
+                self.dag.remove_domain(target_id);
+            }
+            _ => return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+        }
+
+        let ts = self.domain_timestamp_ns(tidx);
+        let aux = (action as u32) | ((is_write as u32) << 8) | ((is_exec as u32) << 9);
+        emit_flight(
+            self.domains[tidx].flight_page(),
+            ts,
+            flight_event::FAULT_PAGER,
+            target_id,
+            aux,
+            far,
+            pc,
+        );
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    fn op_park_wait_target(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let waiter_cap_raw = sqe.args[0] as u32;
+        let waiter_idx = if waiter_cap_raw == 0 || waiter_cap_raw == CapId::SELF_DOMAIN.raw() {
+            domain_idx
+        } else {
+            let waiter_id = match self.domains[domain_idx]
+                .cspace
+                .lookup(CapId(waiter_cap_raw), cap_rights::REVOKE)
+            {
+                Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+                Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+                Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+            };
+            match self.find_domain_idx(waiter_id) {
+                Some(idx) => idx,
+                None => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            }
+        };
+
+        let waiter_id = self.domains[waiter_idx].id;
+        let waiter_tier = self.domains[waiter_idx].trust_tier;
+
+        if sqe.cap_or_grant == u32::MAX {
+            self.dag.clear_wait_intent(waiter_id);
+            return Cqe::simple(sqe.user_data, errno::OK, 0);
+        }
+
+        let target_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(CapId(sqe.cap_or_grant), cap_rights::READ)
+        {
+            Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(target_idx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        let target_tier = self.domains[target_idx].trust_tier;
+
+        if let Err(e) =
+            self.dag
+                .set_wait_intent(waiter_id, waiter_tier, target_id, target_tier)
+        {
+            if e == errno::ERR_DEADLOCK {
+                self.domains[waiter_idx]
+                    .telemetry()
+                    .deadlock_injections
+                    .fetch_add(1, Ordering::Relaxed);
+                let ts = self.domain_timestamp_ns(waiter_idx);
+                emit_flight(
+                    self.domains[waiter_idx].flight_page(),
+                    ts,
+                    flight_event::DEADLOCK,
+                    waiter_id,
+                    target_id,
+                    e as u64,
+                    0,
+                );
+            }
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+
+        let victims = self.dag.detect_and_break_cycles();
+        if !victims.is_empty() {
+            for &vid in &victims {
+                if let Some(vidx) = self.find_domain_idx(vid) {
+                    self.domains[vidx]
+                        .telemetry()
+                        .deadlock_injections
+                        .fetch_add(1, Ordering::Relaxed);
+                    let ts = self.domain_timestamp_ns(vidx);
+                    emit_flight(
+                        self.domains[vidx].flight_page(),
+                        ts,
+                        flight_event::DEADLOCK,
+                        vid,
+                        waiter_id,
+                        errno::ERR_DEADLOCK as u64,
+                        victims.len() as u64,
+                    );
+                    if matches!(self.domains[vidx].state, VCoreState::Parked { .. }) {
+                        self.domains[vidx].state = VCoreState::Runnable;
+                        self.domains[vidx].ctx.set_return(errno::ERR_DEADLOCK);
+                    }
+                }
+            }
+            return Cqe {
+                user_data: sqe.user_data,
+                result: errno::ERR_DEADLOCK,
+                flags: 0,
+                aux32: victims[0],
+                aux64: victims.len() as u64,
+            };
+        }
+
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    fn op_ring_tap_attach(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier > TrustTier::System {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let group_id = sqe.cap_or_grant;
+        let tap_base_va = sqe.args[0];
+        if tap_base_va == 0 || (tap_base_va & 0xFFF) != 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        let Some(gidx) = self.ipc_groups.iter().position(|g| g.group_id == group_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+        if self.ipc_groups[gidx].tap.is_some() {
+            return Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0);
+        }
+
+        let peer_prod_pa = self.ipc_groups[gidx].peer_prod_pa;
+        let peer_cons_pa = self.ipc_groups[gidx].peer_cons_pa;
+        let slab_pa = self.ipc_groups[gidx].slab_pa;
+        let slab_meta = self.ipc_groups[gidx].slab_meta;
+        let slab_pages = (slab_meta.total_bytes() as usize + PAGE_SIZE - 1) / PAGE_SIZE;
+
+        let total_tap_bytes = ((4 + slab_pages) as u64).saturating_mul(PAGE_SIZE as u64);
+        if tap_base_va.checked_add(total_tap_bytes).is_none() {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let Some(tap_up_cons_pa) = frame::alloc_frame() else {
+            return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+        };
+        let Some(tap_dn_prod_pa) = frame::alloc_frame() else {
+            frame::free_frame(tap_up_cons_pa);
+            return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+        };
+
+        // Preserve monotonic u32 counters across attach.
+        unsafe {
+            let src_cons = &*(frame::phys_to_virt(peer_cons_pa) as *const ConsumerControl);
+            let dst_cons = &*(frame::phys_to_virt(tap_up_cons_pa) as *const ConsumerControl);
+            dst_cons
+                .sq_head
+                .store(src_cons.sq_head.load(Ordering::Acquire), Ordering::Release);
+            dst_cons
+                .cq_tail
+                .store(src_cons.cq_tail.load(Ordering::Acquire), Ordering::Release);
+            dst_cons
+                .flags
+                .store(src_cons.flags.load(Ordering::Acquire), Ordering::Release);
+
+            let src_prod = &*(frame::phys_to_virt(peer_prod_pa) as *const ProducerControl);
+            let dst_prod = &*(frame::phys_to_virt(tap_dn_prod_pa) as *const ProducerControl);
+            dst_prod
+                .sq_tail
+                .store(src_prod.sq_tail.load(Ordering::Acquire), Ordering::Release);
+            dst_prod
+                .cq_head
+                .store(src_prod.cq_head.load(Ordering::Acquire), Ordering::Release);
+            dst_prod
+                .flags
+                .store(src_prod.flags.load(Ordering::Acquire), Ordering::Release);
+        }
+
+        // Map ring pages + strictly RO BufferSlab view into tap domain.
+        let map_res: Result<(), i64> = (|| {
+            let vs = &mut self.domains[domain_idx].vspace;
+            vs.map_page(tap_base_va, peer_prod_pa, MapFlags::USER | MapFlags::READ)?;
+            vs.map_page(
+                tap_base_va + 0x1000,
+                tap_up_cons_pa,
+                MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+            )?;
+            vs.map_page(
+                tap_base_va + 0x2000,
+                tap_dn_prod_pa,
+                MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+            )?;
+            vs.map_page(
+                tap_base_va + 0x3000,
+                peer_cons_pa,
+                MapFlags::USER | MapFlags::READ,
+            )?;
+            for p in 0..slab_pages {
+                let va = tap_base_va + 0x4000 + (p * PAGE_SIZE) as u64;
+                let pa = PhysAddr(slab_pa.0 + (p * PAGE_SIZE) as u64);
+                vs.map_page(va, pa, MapFlags::USER | MapFlags::READ)?;
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = map_res {
+            let vs = &mut self.domains[domain_idx].vspace;
+            for p in 0..(4 + slab_pages) {
+                let _ = vs.unmap_page(tap_base_va + (p * PAGE_SIZE) as u64);
+            }
+            frame::free_frame(tap_up_cons_pa);
+            frame::free_frame(tap_dn_prod_pa);
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+
+        let prod_dom_id = self.ipc_groups[gidx].producer_domain_id;
+        let cons_dom_id = self.ipc_groups[gidx].consumer_domain_id;
+
+        if let Some(pid) = prod_dom_id {
+            if let Some(pidx) = self.find_domain_idx(pid) {
+                let _ = self.domains[pidx].vspace.map_page(
+                    PEER_CONS_VA,
+                    tap_up_cons_pa,
+                    MapFlags::USER | MapFlags::READ,
+                );
+                self.domains[pidx]
+                    .telemetry()
+                    .tap_active
+                    .store(1, Ordering::Release);
+            }
+        }
+        if let Some(cid) = cons_dom_id {
+            if let Some(cidx) = self.find_domain_idx(cid) {
+                let _ = self.domains[cidx].vspace.map_page(
+                    PEER_PROD_VA,
+                    tap_dn_prod_pa,
+                    MapFlags::USER | MapFlags::READ,
+                );
+                self.domains[cidx]
+                    .telemetry()
+                    .tap_active
+                    .store(1, Ordering::Release);
+            }
+        }
+
+        crate::arch::tlb_shootdown_all();
+
+        let caller_id = self.domains[domain_idx].id;
+        let resync_mode = (sqe.flags & sqe_flags::TAP_RESYNC_MODE) != 0;
+        self.ipc_groups[gidx].tap = Some(RingTapState {
+            tap_domain_id: caller_id,
+            tap_base_va,
+            tap_up_cons_pa,
+            tap_dn_prod_pa,
+            resync_mode,
+        });
+
+        let ts = self.domain_timestamp_ns(domain_idx);
+        emit_flight(
+            self.domains[domain_idx].flight_page(),
+            ts,
+            flight_event::RING_TAP,
+            caller_id,
+            group_id,
+            1,
+            tap_base_va,
+        );
+
+        Cqe {
+            user_data: sqe.user_data,
+            result: errno::OK,
+            flags: 0,
+            aux32: slab_meta.slot_count,
+            aux64: slab_meta.slot_size as u64,
+        }
+    }
+
+    fn op_ring_tap_detach(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let group_id = sqe.cap_or_grant;
+        let caller_id = self.domains[domain_idx].id;
+        let Some(gidx) = self.ipc_groups.iter().position(|g| g.group_id == group_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+        let Some(tap) = self.ipc_groups[gidx].tap else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+        if tap.tap_domain_id != caller_id {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        self.ipc_groups[gidx].tap = None;
+
+        let peer_prod_pa = self.ipc_groups[gidx].peer_prod_pa;
+        let peer_cons_pa = self.ipc_groups[gidx].peer_cons_pa;
+        let slab_meta = self.ipc_groups[gidx].slab_meta;
+        let slab_pages = (slab_meta.total_bytes() as usize + PAGE_SIZE - 1) / PAGE_SIZE;
+
+        // Copy monotonic u32 counters back onto the direct peer headers.
+        unsafe {
+            let dn_prod = &*(frame::phys_to_virt(tap.tap_dn_prod_pa) as *const ProducerControl);
+            let peer_prod = &*(frame::phys_to_virt(peer_prod_pa) as *const ProducerControl);
+            peer_prod
+                .sq_tail
+                .store(dn_prod.sq_tail.load(Ordering::Acquire), Ordering::Release);
+            peer_prod
+                .cq_head
+                .store(dn_prod.cq_head.load(Ordering::Acquire), Ordering::Release);
+
+            let up_cons = &*(frame::phys_to_virt(tap.tap_up_cons_pa) as *const ConsumerControl);
+            let peer_cons = &*(frame::phys_to_virt(peer_cons_pa) as *const ConsumerControl);
+            peer_cons
+                .sq_head
+                .store(up_cons.sq_head.load(Ordering::Acquire), Ordering::Release);
+            peer_cons
+                .cq_tail
+                .store(up_cons.cq_tail.load(Ordering::Acquire), Ordering::Release);
+
+            if tap.resync_mode {
+                peer_prod
+                    .flags
+                    .fetch_or(cairn_abi::ring::CTRL_FLAG_RESYNC_COUNTERS, Ordering::Release);
+                peer_cons
+                    .flags
+                    .fetch_or(cairn_abi::ring::CTRL_FLAG_RESYNC_COUNTERS, Ordering::Release);
+            }
+        }
+
+        let prod_dom_id = self.ipc_groups[gidx].producer_domain_id;
+        let cons_dom_id = self.ipc_groups[gidx].consumer_domain_id;
+
+        if let Some(pid) = prod_dom_id {
+            if let Some(pidx) = self.find_domain_idx(pid) {
+                let _ = self.domains[pidx].vspace.map_page(
+                    PEER_CONS_VA,
+                    peer_cons_pa,
+                    MapFlags::USER | MapFlags::READ,
+                );
+                self.domains[pidx]
+                    .telemetry()
+                    .tap_active
+                    .store(0, Ordering::Release);
+            }
+        }
+        if let Some(cid) = cons_dom_id {
+            if let Some(cidx) = self.find_domain_idx(cid) {
+                let _ = self.domains[cidx].vspace.map_page(
+                    PEER_PROD_VA,
+                    peer_prod_pa,
+                    MapFlags::USER | MapFlags::READ,
+                );
+                self.domains[cidx]
+                    .telemetry()
+                    .tap_active
+                    .store(0, Ordering::Release);
+            }
+        }
+
+        {
+            let vs = &mut self.domains[domain_idx].vspace;
+            for p in 0..(4 + slab_pages) {
+                let _ = vs.unmap_page(tap.tap_base_va + (p * PAGE_SIZE) as u64);
+            }
+        }
+
+        crate::arch::tlb_shootdown_all();
+
+        self.qsbr.retire(RetiredItem::QuarantinedFrame {
+            phys: tap.tap_up_cons_pa.0,
+            pages: 1,
+        });
+        self.qsbr.retire(RetiredItem::QuarantinedFrame {
+            phys: tap.tap_dn_prod_pa.0,
+            pages: 1,
+        });
+
+        let ts = self.domain_timestamp_ns(domain_idx);
+        emit_flight(
+            self.domains[domain_idx].flight_page(),
+            ts,
+            flight_event::RING_TAP,
+            caller_id,
+            group_id,
+            0,
+            tap.tap_base_va,
+        );
+
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    fn op_pci_enum_info(&self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier > TrustTier::System {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let dev_idx = sqe.args[0] as usize;
+        let query = sqe.args[1];
+        let sub = sqe.args[2] as usize;
+
+        hw::iommu::with_hardware_state(|st| {
+            let Some(dev) = st.device(dev_idx) else {
+                return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+            };
+            match query {
+                pci_query::IDENTITY => Cqe {
+                    user_data: sqe.user_data,
+                    result: dev.packed_vendor_device() as i64,
+                    flags: 0,
+                    aux32: dev.packed_bdf_irq(),
+                    aux64: dev.packed_class(),
+                },
+                pci_query::BAR_INFO => {
+                    if sub >= 6 {
+                        return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+                    }
+                    let bar = dev.bars[sub];
+                    Cqe {
+                        user_data: sqe.user_data,
+                        result: bar.size as i64,
+                        flags: 0,
+                        aux32: bar.flags(),
+                        aux64: bar.base,
+                    }
+                }
+                pci_query::VIRTIO_CAP => {
+                    if !(1..=4).contains(&sub) {
+                        return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+                    }
+                    let Some(cap) = dev.virtio_caps[sub] else {
+                        return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+                    };
+                    Cqe {
+                        user_data: sqe.user_data,
+                        result: cap.bar as i64,
+                        flags: 0,
+                        aux32: cap.offset,
+                        aux64: cap.notify_off_multiplier as u64,
+                    }
+                }
+                _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+            }
+        })
+    }
+
+    fn op_pci_bar_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier > TrustTier::System {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let dev_idx = sqe.args[0] as usize;
+        let bar_idx = sqe.args[1] as usize;
+        let dst_va = sqe.args[2];
+        if bar_idx >= 6 || dst_va == 0 || (dst_va & 0xFFF) != 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let Some(bar) =
+            hw::iommu::with_hardware_state(|st| st.device(dev_idx).map(|d| d.bars[bar_idx]))
+        else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+        if bar.base == 0 || bar.size == 0 || bar.is_io {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let base_aligned = bar.base & !0xFFF;
+        let pages = ((bar.size as usize).saturating_add(PAGE_SIZE - 1) / PAGE_SIZE).clamp(1, 64);
+        let flags = MapFlags::USER | MapFlags::READ | MapFlags::WRITE | MapFlags::DEVICE;
+
+        for p in 0..pages {
+            let va = dst_va.wrapping_add((p * PAGE_SIZE) as u64);
+            let pa = PhysAddr(base_aligned.wrapping_add((p * PAGE_SIZE) as u64));
+            if let Err(e) = self.domains[domain_idx].vspace.map_page(va, pa, flags) {
+                for r in 0..p {
+                    let _ = self.domains[domain_idx]
+                        .vspace
+                        .unmap_page(dst_va.wrapping_add((r * PAGE_SIZE) as u64));
+                }
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+        }
+        Cqe::simple(sqe.user_data, bar.size as i64, 0)
+    }
+
+    fn op_iommu_domain_create(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier > TrustTier::System {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let dev_idx = sqe.args[0] as usize;
+        let Some(req_id) =
+            hw::iommu::with_hardware_state(|st| st.device(dev_idx).map(|d| d.requester_id()))
+        else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+
+        let (iommu_dom, kind) = match hw::iommu::with_backend(|be| {
+            let dom = be.create_domain()?;
+            be.attach_device(dom, req_id)?;
+            Ok::<(u32, u32), i64>((dom, be.kind()))
+        }) {
+            Ok(v) => v,
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+
+        let rights = cap_rights::READ
+            | cap_rights::WRITE
+            | cap_rights::DMA
+            | cap_rights::REVOKE
+            | cap_rights::GRANT;
+        match self.alloc_cap(
+            domain_idx,
+            CapKind::IommuDomain,
+            iommu_dom as u64,
+            rights,
+            None,
+        ) {
+            Ok((cap_id, _)) => {
+                let ts = self.domain_timestamp_ns(domain_idx);
+                emit_flight(
+                    self.domains[domain_idx].flight_page(),
+                    ts,
+                    flight_event::IOMMU_OP,
+                    self.domains[domain_idx].id,
+                    iommu_dom,
+                    req_id as u64,
+                    kind as u64,
+                );
+                Cqe {
+                    user_data: sqe.user_data,
+                    result: cap_id.raw() as i64,
+                    flags: 0,
+                    aux32: kind,
+                    aux64: iommu_dom as u64,
+                }
+            }
+            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+        }
+    }
+
+    fn op_iommu_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let cap_id = CapId(sqe.cap_or_grant);
+        let iommu_dom_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(cap_id, cap_rights::DMA)
+        {
+            Ok(e) if e.kind == CapKind::IommuDomain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+
+        let iova = sqe.args[0];
+        let user_va = sqe.args[1];
+        let len = sqe.args[2];
+        let writable = sqe.args[3] != 0;
+
+        if (iova & 0xFFF) != 0
+            || (user_va & 0xFFF) != 0
+            || (len & 0xFFF) != 0
+            || !(4096..=65536).contains(&len)
+            || iova.checked_add(len).is_none()
+            || user_va.checked_add(len).is_none()
+        {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let page_count = (len as usize) / PAGE_SIZE;
+        let mut translated: Vec<(u64, u64)> = Vec::with_capacity(page_count);
+        for p in 0..page_count {
+            let off = (p * PAGE_SIZE) as u64;
+            let Some(pa) = self.domains[domain_idx].vspace.translate(user_va + off) else {
+                return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+            };
+            translated.push((iova + off, pa.0 & !0xFFF));
+        }
+
+        let map_res: Result<(), i64> = hw::iommu::with_backend(|be| {
+            for (idx, &(page_iova, page_pa)) in translated.iter().enumerate() {
+                if let Err(e) = be.map_page(iommu_dom_id, page_iova, page_pa, writable) {
+                    for &(prev_iova, _) in &translated[..idx] {
+                        let _ = be.unmap_page(iommu_dom_id, prev_iova);
+                    }
+                    be.sync_iotlb(iommu_dom_id);
+                    return Err(e);
+                }
+            }
+            be.sync_iotlb(iommu_dom_id);
+            Ok(())
+        });
+
+        if let Err(e) = map_res {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+
+        let owner_id = self.domains[domain_idx].id;
+        for (page_iova, page_pa) in translated {
+            self.iommu_mappings
+                .push((iommu_dom_id, page_iova, page_pa, owner_id));
+        }
+        self.domains[domain_idx]
+            .telemetry()
+            .iommu_maps
+            .fetch_add(1, Ordering::Relaxed);
+        let ts = self.domain_timestamp_ns(domain_idx);
+        emit_flight(
+            self.domains[domain_idx].flight_page(),
+            ts,
+            flight_event::IOMMU_OP,
+            owner_id,
+            iommu_dom_id,
+            iova,
+            len,
+        );
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    fn op_iommu_unmap(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let cap_id = CapId(sqe.cap_or_grant);
+        let iommu_dom_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(cap_id, cap_rights::DMA)
+        {
+            Ok(e) if e.kind == CapKind::IommuDomain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+
+        let iova = sqe.args[0];
+        let len = sqe.args[1];
+        if (iova & 0xFFF) != 0
+            || (len & 0xFFF) != 0
+            || !(4096..=65536).contains(&len)
+            || iova.checked_add(len).is_none()
+        {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let page_count = (len as usize) / PAGE_SIZE;
+        let res: Result<(), i64> = hw::iommu::with_backend(|be| {
+            let mut first_err = Ok(());
+            for p in 0..page_count {
+                let page_iova = iova + (p * PAGE_SIZE) as u64;
+                if let Err(e) = be.unmap_page(iommu_dom_id, page_iova) {
+                    if first_err.is_ok() {
+                        first_err = Err(e);
+                    }
+                }
+            }
+            be.sync_iotlb(iommu_dom_id);
+            first_err
+        });
+
+        let end_iova = iova + len;
+        self.iommu_mappings.retain(|&(dom, page_iova, _, _)| {
+            !(dom == iommu_dom_id && page_iova >= iova && page_iova < end_iova)
+        });
+
+        let ts = self.domain_timestamp_ns(domain_idx);
+        emit_flight(
+            self.domains[domain_idx].flight_page(),
+            ts,
+            flight_event::IOMMU_OP,
+            self.domains[domain_idx].id,
+            iommu_dom_id,
+            iova,
+            len,
+        );
+
+        match res {
+            Ok(()) => Cqe::simple(sqe.user_data, errno::OK, 0),
+            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+        }
+    }
+
+    fn op_dma_drain_confirm(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let drain_id = sqe.args[0];
+        let caller_id = self.domains[domain_idx].id;
+        match self.dma_drain.confirm_drain(caller_id, drain_id) {
+            Ok(entry) => {
+                self.finish_dma_drain_unmap(entry);
+                Cqe::simple(sqe.user_data, errno::OK, 0)
+            }
+            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+        }
+    }
+
     fn next_runnable(&self, start_after: usize) -> Option<usize> {
         let n = self.domains.len();
         for offset in 1..=n {
@@ -1193,7 +2301,10 @@ pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
         .expect("failed to spawn root supervisor init.elf");
 
     let mut current = 0usize;
+    let mut last_tier = rt.domains[0].trust_tier;
     loop {
+        rt.poll_expired_dma_drains();
+
         if rt.domains[current].state != VCoreState::Runnable {
             match rt.next_runnable(current) {
                 Some(next) => current = next,
@@ -1206,8 +2317,20 @@ pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
             }
         }
 
+        let cur_tier = rt.domains[current].trust_tier;
+        if cur_tier != last_tier {
+            crate::arch::cross_tier_barrier();
+            last_tier = cur_tier;
+        }
+
         rt.domains[current].vspace.activate();
+        let enter_ns = crate::arch::monotonic_ns();
         let exit = unsafe { user::run_user(&mut rt.domains[current].ctx) };
+        let exit_ns = crate::arch::monotonic_ns();
+        rt.domains[current]
+            .telemetry()
+            .cpu_ns
+            .fetch_add(exit_ns.saturating_sub(enter_ns), Ordering::Relaxed);
 
         // Record QSBR quiescent state on every userspace -> kernel boundary.
         rt.qsbr.quiescent_state(0);
@@ -1216,8 +2339,23 @@ pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
             UserExit::RingEnter {
                 flags,
                 min_complete,
-                deadline_ns: _,
+                deadline_ns,
             } => {
+                rt.domains[current]
+                    .telemetry()
+                    .ring_enters
+                    .fetch_add(1, Ordering::Relaxed);
+                let ts = rt.domain_timestamp_ns(current);
+                emit_flight(
+                    rt.domains[current].flight_page(),
+                    ts,
+                    flight_event::RING_ENTER,
+                    rt.domains[current].id,
+                    flags as u32,
+                    min_complete,
+                    deadline_ns,
+                );
+
                 if (flags & enter_flags::SUBMIT) != 0 {
                     rt.drain_system_sq(current);
                 }
@@ -1251,6 +2389,94 @@ pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
                 is_exec,
             } => {
                 let dom_id = rt.domains[current].id;
+
+                // 1. Inline demand-zero anon page fault fast-path (§8).
+                let in_anon = !is_exec
+                    && rt.domains[current]
+                        .anon_ranges
+                        .iter()
+                        .any(|&(s, e)| far >= s && far < e);
+                if in_anon {
+                    let qid = rt.domains[current].quota_id;
+                    let page_va = far & !0xFFF;
+                    if rt.quotas.charge(qid, PAGE_SIZE as u64).is_ok() {
+                        if let Some(pa) = frame::alloc_frame() {
+                            if rt.domains[current]
+                                .vspace
+                                .map_page(
+                                    page_va,
+                                    pa,
+                                    MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+                                )
+                                .is_ok()
+                            {
+                                rt.domains[current]
+                                    .telemetry()
+                                    .page_faults_inline
+                                    .fetch_add(1, Ordering::Relaxed);
+                                rt.sync_domain_quota_telemetry(current);
+                                let ts = rt.domain_timestamp_ns(current);
+                                emit_flight(
+                                    rt.domains[current].flight_page(),
+                                    ts,
+                                    flight_event::FAULT_INLINE,
+                                    dom_id,
+                                    is_write as u32,
+                                    far,
+                                    pc,
+                                );
+                                continue;
+                            }
+                            frame::free_frame(pa);
+                        }
+                        rt.quotas.refund(qid, PAGE_SIZE as u64);
+                    }
+                }
+
+                // 2. Registered userspace pager ring notification (§8).
+                if let Some(pager_id) = rt.domains[current].pager_domain_id {
+                    if let Some(pager_idx) = rt.find_domain_idx(pager_id) {
+                        if rt.domains[pager_idx].state != VCoreState::Dead {
+                            let pager_cookie = rt.domains[current].pager_cookie;
+                            rt.domains[current].state = VCoreState::FrozenFault {
+                                far,
+                                pc,
+                                is_write,
+                                is_exec,
+                            };
+                            rt.domains[current]
+                                .telemetry()
+                                .page_faults_pager
+                                .fetch_add(1, Ordering::Relaxed);
+                            let access_flags = if is_write {
+                                cqe_flags::FAULT_WRITE
+                            } else if is_exec {
+                                cqe_flags::FAULT_EXEC
+                            } else {
+                                cqe_flags::FAULT_READ
+                            };
+                            let ts = rt.domain_timestamp_ns(current);
+                            emit_flight(
+                                rt.domains[current].flight_page(),
+                                ts,
+                                flight_event::FAULT_PAGER,
+                                dom_id,
+                                access_flags,
+                                far,
+                                pc,
+                            );
+                            let fault_cqe =
+                                Cqe::fault(pager_cookie, far, access_flags, dom_id as u16, 0, pc);
+                            rt.push_system_cqe(pager_idx, fault_cqe);
+                            if let Some(next) = rt.next_runnable(current) {
+                                current = next;
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                // 3. Unhandled page fault.
                 crate::kprintln!(
                     "[FAULT] domain={} page fault: FAR={:#018x} PC={:#018x} ESR={:#018x} W={} X={}",
                     dom_id,

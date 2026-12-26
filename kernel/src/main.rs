@@ -8,6 +8,7 @@ mod boot;
 mod console;
 mod domain;
 mod elf;
+mod hw;
 mod mm;
 mod sqpoll;
 
@@ -51,6 +52,7 @@ pub extern "C" fn kmain() -> ! {
     let _heap_bytes = mm::heap::init(512);
 
     arch::init_irq_and_timer();
+    hw::init(info.dtb_addr, info.rsdp_addr);
     let started_aps = arch::start_secondary_cpus(ap_sqpoll_loop);
     kprintln!(
         "[smp ] online_cpus={} (secondary SQPOLL cores={})",

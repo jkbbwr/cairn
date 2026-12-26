@@ -4,16 +4,20 @@ members = [
     "crates/cairn-abi",
     "crates/cairn-core",
     "crates/cairn-rt",
+    "crates/cairn-std",
     "crates/cairn-test",
     "kernel",
     "userspace/init",
     "userspace/ping",
     "userspace/pong",
+    "userspace/fault-probe",
+    "userspace/virtio-blk",
 ]
 default-members = [
     "crates/cairn-abi",
     "crates/cairn-core",
     "crates/cairn-rt",
+    "crates/cairn-std",
     "crates/cairn-test",
 ]
 
@@ -26,6 +30,7 @@ license = "MIT OR Apache-2.0"
 cairn-abi = { path = "crates/cairn-abi" }
 cairn-core = { path = "crates/cairn-core" }
 cairn-rt = { path = "crates/cairn-rt" }
+cairn-std = { path = "crates/cairn-std" }
 
 [profile.dev]
 panic = "abort"

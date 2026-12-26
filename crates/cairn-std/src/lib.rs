@@ -1,0 +1,40 @@
+#![no_std]
+
+//! Native high-level `#![no_std]` Rust standard library for Cairn OS userspace (`cairn-std`).
+//!
+//! Layered cleanly over [`cairn_abi`] and [`cairn_rt`] with zero heap allocation and
+//! zero external dependencies so bare-metal userspace domains (`init`, `ping`, `pong`,
+//! `virtio-blk`, etc.) can link and use it directly:
+//!
+//! - [`cap`]: Zero-cost phantom-typed capabilities (`Cap<K, const RIGHTS: u32>`) with
+//!   compile-time rights attenuation and linear `close(self)`.
+//! - [`slab`]: Single-VCore affine [`SlabPool`] and [`SlabLease`] for linear zero-copy
+//!   `BufferSlab` slot ownership.
+//! - [`channel`]: Typed zero-copy SPSC [`ZeroCopySender`] and [`ZeroCopyReceiver`] with
+//!   automatic slot reclamation and anti-duplicate-slot validation.
+//! - [`executor`]: Single-VCore, stack-pinned, ring-driven `async/await` [`Executor`],
+//!   [`yield_once`], [`join2`], and [`SystemOpFuture`].
+
+#[cfg(test)]
+extern crate std;
+
+pub mod cap;
+pub mod channel;
+pub mod executor;
+pub mod slab;
+
+pub use cairn_abi;
+pub use cairn_rt;
+
+pub use cairn_abi::{
+    CapId, Cqe, RingFull, Sqe, cap_rights, cqe_flags, enter_flags, errno, opcode, sqe_flags,
+};
+pub use cairn_rt::{InflightSlotSet, SlabView, SystemRing, UserBootstrap, ring_enter};
+
+pub use cap::{
+    BufferSlab, Cap, CapEndpoint, Domain, Doorbell, IommuDomain, MemoryQuota, PciDevice,
+    RingEndpoint,
+};
+pub use channel::{ZeroCopyReceiver, ZeroCopySender};
+pub use executor::{Executor, Join2, SystemOpFuture, YieldOnce, join2, yield_once};
+pub use slab::{SlabLease, SlabPool};

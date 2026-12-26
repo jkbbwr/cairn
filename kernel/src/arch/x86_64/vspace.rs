@@ -7,7 +7,8 @@
 //! kernel image and Limine HHDM remain mapped across `CR3` switches.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::hint::spin_loop;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cairn_abi::errno;
 
@@ -17,6 +18,11 @@ use crate::mm::frame::{self, PAGE_SIZE, PhysAddr};
 
 /// Exclusive upper bound of canonical 4-level lower-half user virtual addresses (PML4 0..256).
 pub const USER_VA_LIMIT: u64 = 1u64 << 47;
+
+/// Default PML4 slot (384 -> `0xffff_c000_0000_0000`, 512 GiB) reserved for dynamic kernel MMIO.
+const MMIO_PML4_START: usize = 384;
+const MMIO_PML4_END: usize = 510;
+const PML4_ENTRY_SPAN: u64 = 1u64 << 39;
 
 const PHYS_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 const PAGE_OFFSET_MASK: u64 = (PAGE_SIZE as u64) - 1;
@@ -29,14 +35,112 @@ const PTE_PCD: u64 = 1 << 4;
 const PTE_PS: u64 = 1 << 7;
 const PTE_NX: u64 = 1 << 63;
 
+#[repr(C, align(4096))]
+struct PageTable([u64; 512]);
+
+/// Static PDPT pre-installed into `kernel_pml4[MMIO_PML4_SLOT]` during `vspace::init()`
+/// so every user `VSpace::new()` automatically inherits all future dynamic MMIO mappings.
+static mut MMIO_PDPT: PageTable = PageTable([0; 512]);
+
 /// Kernel boot PML4 physical address captured during `early_init`.
 static KERNEL_PML4_PHYS: AtomicU64 = AtomicU64::new(0);
+static MMIO_DYN_NEXT: AtomicU64 = AtomicU64::new(0);
+static MMIO_DYN_END: AtomicU64 = AtomicU64::new(0);
+static MMIO_LOCK: AtomicBool = AtomicBool::new(false);
 
-/// Ensures `IA32_EFER.NXE` is enabled and records the boot kernel PML4 root.
-pub fn init() {
+#[inline]
+fn lock_mmio() {
+    while MMIO_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        while MMIO_LOCK.load(Ordering::Relaxed) {
+            spin_loop();
+        }
+    }
+}
+
+#[inline]
+fn unlock_mmio() {
+    MMIO_LOCK.store(false, Ordering::Release);
+}
+
+/// Ensures `IA32_EFER.NXE` is enabled, records the boot kernel PML4 root, and pre-populates
+/// a dedicated upper-half PML4 slot (`384` -> `0xffff_c000_0000_0000`) with `MMIO_PDPT` so
+/// dynamic kernel MMIO mappings are automatically shared across all future user `VSpace`s.
+pub fn init(hhdm_offset: u64, kernel_phys_base: u64, kernel_virt_base: u64) {
     ensure_nxe();
     let cr3_phys = read_cr3() & PHYS_ADDR_MASK;
     KERNEL_PML4_PHYS.store(cr3_phys, Ordering::Release);
+
+    let pml4 = (hhdm_offset + cr3_phys) as *mut u64;
+    let pdpt_virt = &raw const MMIO_PDPT as u64;
+    let pdpt_phys = kernel_phys_base + (pdpt_virt - kernel_virt_base);
+
+    for slot in MMIO_PML4_START..MMIO_PML4_END {
+        let entry = unsafe { pml4.add(slot).read_volatile() };
+        if (entry & PTE_PRESENT) == 0 {
+            let desc = (pdpt_phys & PHYS_ADDR_MASK) | PTE_PRESENT | PTE_WRITABLE;
+            unsafe {
+                pml4.add(slot).write_volatile(desc);
+            }
+            let base = 0xffff_0000_0000_0000u64 | ((slot as u64) << 39);
+            MMIO_DYN_NEXT.store(base, Ordering::Release);
+            MMIO_DYN_END.store(base.wrapping_add(PML4_ENTRY_SPAN), Ordering::Release);
+            break;
+        }
+    }
+}
+
+/// Maps `[phys, phys + size)` into the dedicated shared kernel MMIO virtual window
+/// (`PML4[384]`, uncacheable `P | W | PCD | PWT | NX`), preserving sub-page offset.
+pub fn map_kernel_mmio_region(phys: u64, size: usize) -> Result<*mut u8, i64> {
+    if size == 0 {
+        return Err(errno::ERR_INVAL);
+    }
+
+    let offset = (phys & PAGE_OFFSET_MASK) as usize;
+    let phys_aligned = phys & !PAGE_OFFSET_MASK;
+    let total_len = offset.checked_add(size).ok_or(errno::ERR_INVAL)?;
+    let pages = total_len
+        .checked_add(PAGE_SIZE - 1)
+        .ok_or(errno::ERR_INVAL)?
+        / PAGE_SIZE;
+    let map_bytes = (pages as u64)
+        .checked_mul(PAGE_SIZE as u64)
+        .ok_or(errno::ERR_INVAL)?;
+    phys_aligned.checked_add(map_bytes).ok_or(errno::ERR_INVAL)?;
+
+    lock_mmio();
+    let result = map_dynamic_mmio_locked(phys_aligned, pages, offset);
+    unlock_mmio();
+    result
+}
+
+fn map_dynamic_mmio_locked(
+    phys_aligned: u64,
+    pages: usize,
+    offset: usize,
+) -> Result<*mut u8, i64> {
+    let va_base = MMIO_DYN_NEXT.load(Ordering::Acquire);
+    let va_limit = MMIO_DYN_END.load(Ordering::Acquire);
+    if va_base == 0 || va_limit == 0 {
+        return Err(errno::ERR_NOMEM);
+    }
+    let map_bytes = (pages as u64) * (PAGE_SIZE as u64);
+    let va_end = va_base.checked_add(map_bytes).ok_or(errno::ERR_NOMEM)?;
+    if va_end > va_limit {
+        return Err(errno::ERR_NOMEM);
+    }
+
+    for i in 0..pages {
+        let va = va_base + (i as u64) * (PAGE_SIZE as u64);
+        let pa = PhysAddr(phys_aligned + (i as u64) * (PAGE_SIZE as u64));
+        map_kernel_mmio_page(va, pa)?;
+    }
+
+    MMIO_DYN_NEXT.store(va_end, Ordering::Release);
+    Ok((va_base + offset as u64) as *mut u8)
 }
 
 /// Ensures `IA32_EFER.NXE` (bit 11) is set so setting bit 63 (`PTE_NX`) never causes `#PF(RSVD)`.

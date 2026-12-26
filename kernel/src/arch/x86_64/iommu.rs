@@ -1,0 +1,463 @@
+//! Native Intel VT-d (DMAR DRHD) hardware IOMMU driver (`QEMU -M q35 -device intel-iommu,intremap=off`).
+//!
+//! Dynamically selects 3-level (39-bit AGAW, QEMU default `aw-bits=39`) or 4-level (48-bit AGAW)
+//! Second-Level Page Tables (SLPT) from `CAP.SAGAW`, initializes unattached bus devices to
+//! Pass-Through when `ECAP.PT` is supported, and synchronizes Context Cache and IOTLB via
+//! hardware register invalidation (`CCMD`, `IOTLB_REG`).
+
+#![allow(dead_code)]
+
+use core::hint::spin_loop;
+use core::sync::atomic::{Ordering, fence};
+
+use cairn_abi::{errno, iommu_kind};
+
+use crate::mm::frame::{self, PAGE_SIZE, PhysAddr};
+
+const VTD_MMIO_SIZE: usize = 0x1000;
+
+// Intel VT-d register offsets.
+const REG_VER: usize = 0x00;
+const REG_CAP: usize = 0x08;
+const REG_ECAP: usize = 0x10;
+const REG_GCMD: usize = 0x18;
+const REG_GSTS: usize = 0x1C;
+const REG_RTADDR: usize = 0x20;
+const REG_CCMD: usize = 0x28;
+const REG_FSTS: usize = 0x34;
+
+// GCMD / GSTS bits.
+const GCMD_TE: u32 = 1 << 31;
+const GCMD_SRTP: u32 = 1 << 30;
+const GSTS_TES: u32 = 1 << 31;
+const GSTS_RTPS: u32 = 1 << 30;
+// Persistent enable bits in GSTS that may be preserved when writing GCMD.
+const GSTS_PERSISTENT_MASK: u32 = (1 << 31) | (1 << 28) | (1 << 26) | (1 << 25) | (1 << 23);
+
+// CCMD bits.
+const CCMD_ICC: u64 = 1 << 63;
+const CCMD_CIRG_GLOBAL: u64 = 1 << 61;
+
+// IOTLB_REG bits.
+const IOTLB_IVT: u64 = 1 << 63;
+const IOTLB_IIRG_GLOBAL: u64 = 1 << 60;
+const IOTLB_IIRG_DOMAIN: u64 = 2 << 60;
+const IOTLB_DR: u64 = 1 << 49;
+const IOTLB_DW: u64 = 1 << 48;
+
+// SLPT constants.
+const PAGE_OFFSET_MASK: u64 = (PAGE_SIZE as u64) - 1;
+const PHYS_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+const SLPT_READ: u64 = 1 << 0;
+const SLPT_WRITE: u64 = 1 << 1;
+
+const POLL_MAX_SPINS: usize = 1_000_000;
+const MAX_DOMAINS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct VtdDomain {
+    id: u32,
+    slpt_root: PhysAddr,
+}
+
+/// Intel VT-d DMA Remapping Hardware Unit (DRHD) driver.
+pub struct IntelVtd {
+    mmio: *mut u8,
+    root_table_phys: PhysAddr,
+    iotlb_reg_offset: usize,
+    aw_field: u64,
+    slpt_levels: usize,
+    supports_pt: bool,
+    max_domain_id: u32,
+    next_domain_id: u32,
+    domains: [Option<VtdDomain>; MAX_DOMAINS],
+}
+
+unsafe impl Send for IntelVtd {}
+
+#[inline]
+fn table_slice(pa: PhysAddr) -> &'static [u64; 512] {
+    unsafe { &*(frame::phys_to_virt(pa) as *const [u64; 512]) }
+}
+
+#[inline]
+fn table_slice_mut(pa: PhysAddr) -> &'static mut [u64; 512] {
+    unsafe { &mut *(frame::phys_to_virt(pa) as *mut [u64; 512]) }
+}
+
+impl IntelVtd {
+    #[inline]
+    fn read32(&self, offset: usize) -> u32 {
+        unsafe { (self.mmio.add(offset) as *const u32).read_volatile() }
+    }
+
+    #[inline]
+    fn write32(&self, offset: usize, val: u32) {
+        unsafe {
+            (self.mmio.add(offset) as *mut u32).write_volatile(val);
+        }
+    }
+
+    #[inline]
+    fn read64(&self, offset: usize) -> u64 {
+        unsafe { (self.mmio.add(offset) as *const u64).read_volatile() }
+    }
+
+    #[inline]
+    fn write64(&self, offset: usize, val: u64) {
+        unsafe {
+            (self.mmio.add(offset) as *mut u64).write_volatile(val);
+        }
+    }
+
+    #[inline]
+    fn iova_limit(&self) -> u64 {
+        1u64 << (12 + self.slpt_levels * 9)
+    }
+
+    fn issue_gcmd(&self, cmd_bit: u32, status_bit: u32) -> bool {
+        let gsts = self.read32(REG_GSTS) & GSTS_PERSISTENT_MASK;
+        self.write32(REG_GCMD, gsts | cmd_bit);
+        for _ in 0..POLL_MAX_SPINS {
+            if (self.read32(REG_GSTS) & status_bit) != 0 {
+                return true;
+            }
+            spin_loop();
+        }
+        false
+    }
+
+    fn invalidate_context_global(&self) {
+        self.write64(REG_CCMD, CCMD_ICC | CCMD_CIRG_GLOBAL);
+        for _ in 0..POLL_MAX_SPINS {
+            if (self.read64(REG_CCMD) & CCMD_ICC) == 0 {
+                break;
+            }
+            spin_loop();
+        }
+    }
+
+    fn invalidate_iotlb_global(&self) {
+        self.write64(
+            self.iotlb_reg_offset,
+            IOTLB_IVT | IOTLB_IIRG_GLOBAL | IOTLB_DR | IOTLB_DW,
+        );
+        for _ in 0..POLL_MAX_SPINS {
+            if (self.read64(self.iotlb_reg_offset) & IOTLB_IVT) == 0 {
+                break;
+            }
+            spin_loop();
+        }
+    }
+
+    fn invalidate_iotlb_domain(&self, domain_id: u32) {
+        let val = IOTLB_IVT
+            | IOTLB_IIRG_DOMAIN
+            | IOTLB_DR
+            | IOTLB_DW
+            | (((domain_id as u64) & 0xFFFF) << 32);
+        self.write64(self.iotlb_reg_offset, val);
+        for _ in 0..POLL_MAX_SPINS {
+            if (self.read64(self.iotlb_reg_offset) & IOTLB_IVT) == 0 {
+                break;
+            }
+            spin_loop();
+        }
+    }
+
+    /// Allocates and links a 4 KiB Context Table for `bus` if not already present.
+    fn ensure_bus_context_table(&self, bus: usize) -> Result<PhysAddr, i64> {
+        if bus >= 256 {
+            return Err(errno::ERR_INVAL);
+        }
+        let root_ptr = frame::phys_to_virt(self.root_table_phys) as *mut u64;
+        let root_lo = unsafe { root_ptr.add(bus * 2).read_volatile() };
+        if (root_lo & 1) != 0 {
+            return Ok(PhysAddr(root_lo & PHYS_ADDR_MASK));
+        }
+
+        let ctx_phys = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+        if self.supports_pt {
+            // Initialize all 256 devfn slots on this bus to Pass-Through (P=1, TT=0b10).
+            let ctx_ptr = frame::phys_to_virt(ctx_phys) as *mut u64;
+            let pt_lo: u64 = 1u64 | (0b10u64 << 2);
+            let pt_hi: u64 = self.aw_field;
+            for devfn in 0..256 {
+                unsafe {
+                    ctx_ptr.add(devfn * 2 + 1).write_volatile(pt_hi);
+                    ctx_ptr.add(devfn * 2).write_volatile(pt_lo);
+                }
+            }
+        }
+        fence(Ordering::SeqCst);
+
+        unsafe {
+            root_ptr.add(bus * 2 + 1).write_volatile(0);
+            root_ptr
+                .add(bus * 2)
+                .write_volatile((ctx_phys.0 & PHYS_ADDR_MASK) | 1);
+        }
+        fence(Ordering::SeqCst);
+        Ok(ctx_phys)
+    }
+
+    fn find_domain(&self, domain_id: u32) -> Option<VtdDomain> {
+        self.domains
+            .iter()
+            .flatten()
+            .copied()
+            .find(|d| d.id == domain_id)
+    }
+
+    /// Probes an Intel VT-d unit at `mmio_phys`, programs its Root/Context tables with
+    /// dynamically detected 39-bit or 48-bit SLPT depth, invalidates caches, and enables translation.
+    pub fn probe_and_init(mmio_phys: u64) -> Option<Self> {
+        if mmio_phys == 0 {
+            return None;
+        }
+        let mmio = super::vspace::map_kernel_mmio_region(mmio_phys, VTD_MMIO_SIZE).ok()?;
+
+        let ver = unsafe { (mmio.add(REG_VER) as *const u32).read_volatile() };
+        let cap = unsafe { (mmio.add(REG_CAP) as *const u64).read_volatile() };
+        let ecap = unsafe { (mmio.add(REG_ECAP) as *const u64).read_volatile() };
+        if ver == 0 || ver == u32::MAX || cap == 0 || cap == u64::MAX {
+            return None;
+        }
+
+        // Detect supported SLPT levels from CAP.SAGAW (bits [12:8]).
+        // Bit 2 => 48-bit AGAW (4-level SLPT, AW=0b010).
+        // Bit 1 => 39-bit AGAW (3-level SLPT, AW=0b001, QEMU intel-iommu default).
+        let sagaw = (cap >> 8) & 0x1F;
+        let (slpt_levels, aw_field) = if (sagaw & (1 << 2)) != 0 {
+            (4usize, 0b010u64)
+        } else if (sagaw & (1 << 1)) != 0 {
+            (3usize, 0b001u64)
+        } else {
+            return None;
+        };
+
+        let iro = (((ecap >> 8) & 0x3FF) as usize) * 16;
+        let iotlb_reg_offset = iro + 8;
+        if iotlb_reg_offset + 8 > VTD_MMIO_SIZE {
+            return None;
+        }
+
+        let nd = (cap & 0x7) as u32;
+        let max_domain_id = (1u32 << (4 + 2 * nd.min(6))).saturating_sub(1);
+        let supports_pt = (ecap & (1 << 6)) != 0;
+
+        let root_table_phys = frame::alloc_frame()?;
+
+        let vtd = Self {
+            mmio,
+            root_table_phys,
+            iotlb_reg_offset,
+            aw_field,
+            slpt_levels,
+            supports_pt,
+            max_domain_id,
+            next_domain_id: 1,
+            domains: [None; MAX_DOMAINS],
+        };
+
+        // Pre-populate bus 0 Context Table so unattached devices pass through cleanly.
+        if vtd.ensure_bus_context_table(0).is_err() {
+            return None;
+        }
+
+        // Clear any latched fault status bits.
+        let fsts = vtd.read32(REG_FSTS);
+        if fsts != 0 {
+            vtd.write32(REG_FSTS, fsts);
+        }
+
+        // 1. Program RTADDR (legacy mode TTM=0b00) and latch with SRTP.
+        vtd.write64(REG_RTADDR, root_table_phys.0 & PHYS_ADDR_MASK);
+        if !vtd.issue_gcmd(GCMD_SRTP, GSTS_RTPS) {
+            return None;
+        }
+
+        // 2. Global Context-Cache and IOTLB invalidation prior to enabling translation.
+        vtd.invalidate_context_global();
+        vtd.invalidate_iotlb_global();
+
+        // 3. Enable DMA translation (GCMD.TE -> GSTS.TES).
+        if !vtd.issue_gcmd(GCMD_TE, GSTS_TES) {
+            return None;
+        }
+
+        Some(vtd)
+    }
+
+    #[inline]
+    pub const fn kind(&self) -> u32 {
+        iommu_kind::INTEL_VTD
+    }
+
+    /// Creates a new isolated VT-d DMA domain backed by a fresh SLPT root table.
+    pub fn create_domain(&mut self) -> Result<u32, i64> {
+        let slot = self
+            .domains
+            .iter()
+            .position(|d| d.is_none())
+            .ok_or(errno::ERR_NOMEM)?;
+        if self.next_domain_id > self.max_domain_id {
+            return Err(errno::ERR_NOMEM);
+        }
+
+        let slpt_root = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+        let domain_id = self.next_domain_id;
+        self.next_domain_id += 1;
+
+        self.domains[slot] = Some(VtdDomain {
+            id: domain_id,
+            slpt_root,
+        });
+        Ok(domain_id)
+    }
+
+    /// Attaches PCIe device `requester_id` (`(bus << 8) | (dev << 3) | func`) to `domain_id`.
+    pub fn attach_device(&mut self, domain_id: u32, requester_id: u16) -> Result<(), i64> {
+        let dom = self.find_domain(domain_id).ok_or(errno::ERR_INVAL)?;
+        let bus = (requester_id >> 8) as usize;
+        let devfn = (requester_id & 0xFF) as usize;
+        let ctx_phys = self.ensure_bus_context_table(bus)?;
+
+        let ctx_ptr = frame::phys_to_virt(ctx_phys) as *mut u64;
+        // Context Entry: lo = SLPT root | P(1) | TT=0b00 (Translated); hi = AW | (DID << 8).
+        let ce_lo = (dom.slpt_root.0 & PHYS_ADDR_MASK) | 1u64;
+        let ce_hi = self.aw_field | (((domain_id as u64) & 0xFFFF) << 8);
+
+        unsafe {
+            // Clear present bit first if modifying an existing entry, then write hi + lo.
+            ctx_ptr.add(devfn * 2).write_volatile(0);
+            fence(Ordering::SeqCst);
+            ctx_ptr.add(devfn * 2 + 1).write_volatile(ce_hi);
+            fence(Ordering::SeqCst);
+            ctx_ptr.add(devfn * 2).write_volatile(ce_lo);
+        }
+        fence(Ordering::SeqCst);
+
+        self.invalidate_context_global();
+        self.invalidate_iotlb_domain(domain_id);
+        Ok(())
+    }
+
+    /// Maps a 4 KiB DMA page `iova -> phys` inside `domain_id`'s Second-Level Page Table.
+    pub fn map_page(
+        &mut self,
+        domain_id: u32,
+        iova: u64,
+        phys: u64,
+        writable: bool,
+    ) -> Result<(), i64> {
+        if iova >= self.iova_limit()
+            || (iova & PAGE_OFFSET_MASK) != 0
+            || (phys & PAGE_OFFSET_MASK) != 0
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let dom = self.find_domain(domain_id).ok_or(errno::ERR_INVAL)?;
+        let top_level = self.slpt_levels - 1;
+        let mut table_pa = dom.slpt_root;
+
+        for level in (1..=top_level).rev() {
+            let idx = ((iova >> (12 + level * 9)) & 0x1FF) as usize;
+            let table = table_slice_mut(table_pa);
+            let entry = unsafe { (&raw const table[idx]).read_volatile() };
+            if (entry & (SLPT_READ | SLPT_WRITE)) == 0 {
+                let next_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+                let desc = (next_pa.0 & PHYS_ADDR_MASK) | SLPT_READ | SLPT_WRITE;
+                unsafe {
+                    (&raw mut table[idx]).write_volatile(desc);
+                }
+                table_pa = next_pa;
+            } else {
+                table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
+            }
+        }
+
+        let l0_idx = ((iova >> 12) & 0x1FF) as usize;
+        let l0 = table_slice_mut(table_pa);
+        let perm = if writable {
+            SLPT_READ | SLPT_WRITE
+        } else {
+            SLPT_READ
+        };
+        let pte = (phys & PHYS_ADDR_MASK) | perm;
+        unsafe {
+            (&raw mut l0[l0_idx]).write_volatile(pte);
+        }
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Unmaps a 4 KiB DMA page at `iova` from `domain_id`, flushes IOTLB, and returns the old PA.
+    pub fn unmap_page(&mut self, domain_id: u32, iova: u64) -> Result<u64, i64> {
+        if iova >= self.iova_limit() || (iova & PAGE_OFFSET_MASK) != 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        let dom = self.find_domain(domain_id).ok_or(errno::ERR_INVAL)?;
+        let top_level = self.slpt_levels - 1;
+        let mut table_pa = dom.slpt_root;
+
+        for level in (1..=top_level).rev() {
+            let idx = ((iova >> (12 + level * 9)) & 0x1FF) as usize;
+            let table = table_slice(table_pa);
+            let entry = unsafe { (&raw const table[idx]).read_volatile() };
+            if (entry & (SLPT_READ | SLPT_WRITE)) == 0 {
+                return Err(errno::ERR_INVAL);
+            }
+            table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
+        }
+
+        let l0_idx = ((iova >> 12) & 0x1FF) as usize;
+        let l0 = table_slice_mut(table_pa);
+        let slot = &raw mut l0[l0_idx];
+        let entry = unsafe { slot.read_volatile() };
+        if (entry & (SLPT_READ | SLPT_WRITE)) == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        let old_phys = entry & PHYS_ADDR_MASK;
+        unsafe {
+            slot.write_volatile(0);
+        }
+        fence(Ordering::SeqCst);
+        self.sync_iotlb(domain_id);
+        Ok(old_phys)
+    }
+
+    /// Invalidates VT-d Context Cache and Domain-Selective IOTLB entries for `domain_id`.
+    pub fn sync_iotlb(&mut self, domain_id: u32) {
+        self.invalidate_context_global();
+        self.invalidate_iotlb_domain(domain_id);
+    }
+
+    /// Walks `domain_id`'s SLPT in software to translate `iova` for diagnostics.
+    pub fn translate_debug(&self, domain_id: u32, iova: u64) -> Option<u64> {
+        if iova >= self.iova_limit() {
+            return None;
+        }
+        let dom = self.find_domain(domain_id)?;
+        let top_level = self.slpt_levels - 1;
+        let mut table_pa = dom.slpt_root;
+
+        for level in (1..=top_level).rev() {
+            let idx = ((iova >> (12 + level * 9)) & 0x1FF) as usize;
+            let table = table_slice(table_pa);
+            let entry = unsafe { (&raw const table[idx]).read_volatile() };
+            if (entry & (SLPT_READ | SLPT_WRITE)) == 0 {
+                return None;
+            }
+            table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
+        }
+
+        let l0_idx = ((iova >> 12) & 0x1FF) as usize;
+        let l0 = table_slice(table_pa);
+        let entry = unsafe { (&raw const l0[l0_idx]).read_volatile() };
+        if (entry & (SLPT_READ | SLPT_WRITE)) == 0 {
+            return None;
+        }
+        Some((entry & PHYS_ADDR_MASK) | (iova & PAGE_OFFSET_MASK))
+    }
+}

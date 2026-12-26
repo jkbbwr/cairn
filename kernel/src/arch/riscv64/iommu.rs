@@ -1,0 +1,574 @@
+//! Native RISC-V IOMMU v1.0 hardware driver (`QEMU -M virt -device riscv-iommu-pci`).
+//!
+//! Uses a 2-level Device Directory Table (`DDTP.MODE = 3`, supporting both 32-byte Base and
+//! 64-byte Extended Device Contexts based on `CAP.MSI_FLAT`) with First-Stage `Sv39` (or `Sv48`
+//! fallback) DMA translation, Bare pass-through defaults for unattached bus-0 devices, and
+//! hardware Command/Fault Queues (`IODIR.INVAL_DDT`, `IOTINVAL.VMA`, `IOFENCE.C`).
+
+#![allow(dead_code)]
+
+use core::arch::asm;
+use core::hint::spin_loop;
+
+use cairn_abi::{errno, iommu_kind};
+
+use crate::mm::frame::{self, PAGE_SIZE, PhysAddr};
+
+const RISCV_IOMMU_MMIO_SIZE: usize = 0x1000;
+
+// RISC-V IOMMU v1.0 register offsets.
+const REG_CAPABILITIES: usize = 0x000;
+const REG_FCTL: usize = 0x008;
+const REG_DDTP: usize = 0x010;
+const REG_CQB: usize = 0x018;
+const REG_CQH: usize = 0x020;
+const REG_CQT: usize = 0x024;
+const REG_FQB: usize = 0x028;
+const REG_FQH: usize = 0x030;
+const REG_FQT: usize = 0x034;
+const REG_CQCSR: usize = 0x048;
+const REG_FQCSR: usize = 0x04C;
+
+// CAPABILITIES bits.
+const CAP_SV39: u64 = 1 << 9;
+const CAP_SV48: u64 = 1 << 10;
+const CAP_MSI_FLAT: u64 = 1 << 22;
+
+// DDTP bits.
+const DDTP_MODE_OFF: u64 = 0;
+const DDTP_MODE_2LVL: u64 = 3;
+const DDTP_BUSY: u64 = 1 << 4;
+
+// CQCSR / FQCSR bits.
+const QCSR_EN: u32 = 1 << 0;
+const QCSR_ON: u32 = 1 << 16;
+const CQCSR_ERR_MASK: u32 = (1 << 8) | (1 << 9) | (1 << 10);
+
+// Queue sizing: 1 frame (4 KiB) each.
+const CQ_ENTRIES: u32 = 256; // 256 * 16B = 4 KiB -> LOG2SZ - 1 = 7
+const CQ_LOG2SZ_MINUS_1: u64 = 7;
+const FQ_LOG2SZ_MINUS_1: u64 = 6; // 128 * 32B = 4 KiB -> LOG2SZ - 1 = 6
+
+// First-stage Sv39 / Sv48 page table constants.
+const IOSATP_MODE_SV39: u64 = 8;
+const IOSATP_MODE_SV48: u64 = 9;
+const PAGE_OFFSET_MASK: u64 = (PAGE_SIZE as u64) - 1;
+const PTE_PPN_MASK: u64 = 0x0000_0FFF_FFFF_FFFF;
+const PTE_V: u64 = 1 << 0;
+const PTE_R: u64 = 1 << 1;
+const PTE_W: u64 = 1 << 2;
+const PTE_X: u64 = 1 << 3;
+const PTE_A: u64 = 1 << 6;
+const PTE_D: u64 = 1 << 7;
+const PTE_RWX: u64 = PTE_R | PTE_W | PTE_X;
+
+// Device Context (DC) Translation Control (`tc`) bits.
+const DC_TC_V: u64 = 1 << 0;
+
+// Command opcodes (RISC-V IOMMU v1.0 §3.1).
+const CMD_IOTINVAL_VMA: u64 = 1; // opcode=1, func3=0
+const CMD_IODIR_INVAL_DDT: u64 = 2; // opcode=2, func3=0
+const CMD_IOFENCE_C: u64 = 3; // opcode=3, func3=0
+
+const POLL_MAX_SPINS: usize = 1_000_000;
+const MAX_DOMAINS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct RiscvIommuDomain {
+    id: u32,
+    root_pt: PhysAddr,
+}
+
+/// RISC-V IOMMU v1.0 hardware controller driver.
+pub struct RiscvIommu {
+    mmio: *mut u8,
+    ddt_root: PhysAddr,
+    cq_phys: PhysAddr,
+    fq_phys: PhysAddr,
+    cqt: u32,
+    extended_dc: bool,
+    pt_mode: u64,
+    pt_levels: usize,
+    next_domain_id: u32,
+    domains: [Option<RiscvIommuDomain>; MAX_DOMAINS],
+}
+
+unsafe impl Send for RiscvIommu {}
+
+#[inline]
+fn fence_rw() {
+    unsafe {
+        asm!("fence rw, rw", options(nomem, nostack));
+    }
+}
+
+#[inline]
+fn table_slice(pa: PhysAddr) -> &'static [u64; 512] {
+    unsafe { &*(frame::phys_to_virt(pa) as *const [u64; 512]) }
+}
+
+#[inline]
+fn table_slice_mut(pa: PhysAddr) -> &'static mut [u64; 512] {
+    unsafe { &mut *(frame::phys_to_virt(pa) as *mut [u64; 512]) }
+}
+
+#[inline]
+fn pa_to_pte_ppn(pa: PhysAddr) -> u64 {
+    ((pa.0 >> 12) & PTE_PPN_MASK) << 10
+}
+
+#[inline]
+fn pte_to_pa(pte: u64) -> PhysAddr {
+    PhysAddr(((pte >> 10) & PTE_PPN_MASK) << 12)
+}
+
+#[inline]
+fn is_leaf(pte: u64) -> bool {
+    (pte & PTE_V) != 0 && (pte & PTE_RWX) != 0
+}
+
+#[inline]
+fn is_branch(pte: u64) -> bool {
+    (pte & PTE_V) != 0 && (pte & PTE_RWX) == 0
+}
+
+impl RiscvIommu {
+    #[inline]
+    fn read32(&self, offset: usize) -> u32 {
+        unsafe { (self.mmio.add(offset) as *const u32).read_volatile() }
+    }
+
+    #[inline]
+    fn write32(&self, offset: usize, val: u32) {
+        unsafe {
+            (self.mmio.add(offset) as *mut u32).write_volatile(val);
+        }
+    }
+
+    #[inline]
+    fn read64(&self, offset: usize) -> u64 {
+        unsafe { (self.mmio.add(offset) as *const u64).read_volatile() }
+    }
+
+    #[inline]
+    fn write64(&self, offset: usize, val: u64) {
+        unsafe {
+            (self.mmio.add(offset) as *mut u64).write_volatile(val);
+        }
+    }
+
+    #[inline]
+    fn iova_limit(&self) -> u64 {
+        // Lower canonical Sv39 (< 1<<38) or Sv48 (< 1<<47) IOVA space.
+        1u64 << (12 + self.pt_levels * 9 - 1)
+    }
+
+    fn wait_ddtp_ready(&self) -> bool {
+        for _ in 0..POLL_MAX_SPINS {
+            if (self.read64(REG_DDTP) & DDTP_BUSY) == 0 {
+                return true;
+            }
+            spin_loop();
+        }
+        false
+    }
+
+    fn push_cmd(&mut self, dw0: u64, dw1: u64) {
+        let mask = CQ_ENTRIES - 1;
+        let next_tail = (self.cqt + 1) & mask;
+
+        for _ in 0..POLL_MAX_SPINS {
+            if (self.read32(REG_CQCSR) & CQCSR_ERR_MASK) != 0 {
+                return;
+            }
+            if self.read32(REG_CQH) != next_tail {
+                break;
+            }
+            spin_loop();
+        }
+
+        let cq_ptr = frame::phys_to_virt(self.cq_phys) as *mut u64;
+        let idx = (self.cqt & mask) as usize;
+        unsafe {
+            cq_ptr.add(idx * 2).write_volatile(dw0);
+            cq_ptr.add(idx * 2 + 1).write_volatile(dw1);
+        }
+        fence_rw();
+
+        self.cqt = next_tail;
+        self.write32(REG_CQT, self.cqt);
+    }
+
+    fn iofence_sync(&mut self) {
+        // IOFENCE.C with PR=1 (bit 12), PW=1 (bit 13).
+        self.push_cmd(CMD_IOFENCE_C | (1u64 << 12) | (1u64 << 13), 0);
+        for _ in 0..POLL_MAX_SPINS {
+            if (self.read32(REG_CQCSR) & CQCSR_ERR_MASK) != 0 {
+                break;
+            }
+            if self.read32(REG_CQH) == self.cqt {
+                break;
+            }
+            spin_loop();
+        }
+    }
+
+    /// Splits a 16-bit PCIe requester_id into `(ddi1, ddi0)` for 2LVL DDT.
+    #[inline]
+    fn ddt_indices(&self, requester_id: u16) -> Option<(usize, usize)> {
+        if self.extended_dc {
+            // 64-byte Extended DC: 64 entries/leaf -> DDI[0]=bits[5:0], DDI[1]=bits[14:6].
+            let id = requester_id as usize;
+            if id >= (1 << 15) {
+                return None;
+            }
+            Some(((id >> 6) & 0x1FF, id & 0x3F))
+        } else {
+            // 32-byte Base DC: 128 entries/leaf -> DDI[0]=bits[6:0], DDI[1]=bits[15:7].
+            let id = requester_id as usize;
+            Some(((id >> 7) & 0x1FF, id & 0x7F))
+        }
+    }
+
+    /// Ensures the leaf DDT page at root index `ddi1` is allocated and pre-initialized
+    /// with Bare pass-through Device Contexts (`tc = V`, `iohgatp = 0`, `fsc = 0`).
+    fn ensure_ddt_leaf(&self, ddi1: usize) -> Result<PhysAddr, i64> {
+        let root = table_slice_mut(self.ddt_root);
+        let ddte = unsafe { (&raw const root[ddi1]).read_volatile() };
+        if (ddte & 1) != 0 {
+            return Ok(PhysAddr(((ddte >> 10) & PTE_PPN_MASK) << 12));
+        }
+
+        let leaf_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+        let dc_words = if self.extended_dc { 8usize } else { 4usize };
+        let entries_per_leaf = PAGE_SIZE / (dc_words * 8);
+        let leaf_ptr = frame::phys_to_virt(leaf_pa) as *mut u64;
+        for i in 0..entries_per_leaf {
+            unsafe {
+                // Valid Bare pass-through DC: tc.V = 1, iohgatp = 0 (Bare), ta = 0, fsc = 0 (Bare).
+                leaf_ptr.add(i * dc_words).write_volatile(DC_TC_V);
+            }
+        }
+        fence_rw();
+
+        let new_ddte = (((leaf_pa.0 >> 12) & PTE_PPN_MASK) << 10) | 1u64;
+        unsafe {
+            (&raw mut root[ddi1]).write_volatile(new_ddte);
+        }
+        fence_rw();
+        Ok(leaf_pa)
+    }
+
+    fn find_domain(&self, domain_id: u32) -> Option<RiscvIommuDomain> {
+        self.domains
+            .iter()
+            .flatten()
+            .copied()
+            .find(|d| d.id == domain_id)
+    }
+
+    /// Probes a RISC-V IOMMU v1.0 controller at `mmio_phys`, sets up 2LVL DDT + Command/Fault
+    /// Queues, initializes bus-0 DCs to Bare pass-through, and activates hardware translation.
+    pub fn probe_and_init(mmio_phys: u64) -> Option<Self> {
+        if mmio_phys == 0 {
+            return None;
+        }
+        let mmio = super::vspace::map_kernel_mmio_region(mmio_phys, RISCV_IOMMU_MMIO_SIZE).ok()?;
+
+        let cap = unsafe { (mmio.add(REG_CAPABILITIES) as *const u64).read_volatile() };
+        if cap == 0 || cap == u64::MAX {
+            return None;
+        }
+
+        // Prefer First-Stage Sv39 (3 levels), falling back to Sv48 (4 levels).
+        let (pt_mode, pt_levels) = if (cap & CAP_SV39) != 0 {
+            (IOSATP_MODE_SV39, 3usize)
+        } else if (cap & CAP_SV48) != 0 {
+            (IOSATP_MODE_SV48, 4usize)
+        } else {
+            return None;
+        };
+        let extended_dc = (cap & CAP_MSI_FLAT) != 0;
+
+        let ddt_root = frame::alloc_frame()?;
+        let cq_phys = frame::alloc_frame()?;
+        let fq_phys = frame::alloc_frame()?;
+
+        let mut iommu = Self {
+            mmio,
+            ddt_root,
+            cq_phys,
+            fq_phys,
+            cqt: 0,
+            extended_dc,
+            pt_mode,
+            pt_levels,
+            next_domain_id: 1,
+            domains: [None; MAX_DOMAINS],
+        };
+
+        // 1. Place IOMMU into Off mode before configuring FCTL and queues.
+        if !iommu.wait_ddtp_ready() {
+            return None;
+        }
+        iommu.write64(REG_DDTP, DDTP_MODE_OFF);
+        if !iommu.wait_ddtp_ready() {
+            return None;
+        }
+
+        // Ensure little-endian, 64-bit GXL=0 in FCTL.
+        let fctl = iommu.read32(REG_FCTL);
+        if (fctl & 0x5) != 0 {
+            iommu.write32(REG_FCTL, fctl & !0x5);
+        }
+
+        // 2. Configure and enable Command Queue.
+        let cqb = (((cq_phys.0 >> 12) & PTE_PPN_MASK) << 10) | CQ_LOG2SZ_MINUS_1;
+        iommu.write64(REG_CQB, cqb);
+        iommu.write32(REG_CQH, 0);
+        iommu.write32(REG_CQT, 0);
+        iommu.write32(REG_CQCSR, QCSR_EN);
+        let mut cq_on = false;
+        for _ in 0..POLL_MAX_SPINS {
+            if (iommu.read32(REG_CQCSR) & QCSR_ON) != 0 {
+                cq_on = true;
+                break;
+            }
+            spin_loop();
+        }
+        if !cq_on {
+            return None;
+        }
+
+        // 3. Configure and enable Fault Queue.
+        let fqb = (((fq_phys.0 >> 12) & PTE_PPN_MASK) << 10) | FQ_LOG2SZ_MINUS_1;
+        iommu.write64(REG_FQB, fqb);
+        iommu.write32(REG_FQH, 0);
+        iommu.write32(REG_FQT, 0);
+        iommu.write32(REG_FQCSR, QCSR_EN);
+        for _ in 0..POLL_MAX_SPINS {
+            if (iommu.read32(REG_FQCSR) & QCSR_ON) != 0 {
+                break;
+            }
+            spin_loop();
+        }
+
+        // 4. Pre-populate bus-0 leaf pages (device_id 0..255) with Bare pass-through DCs.
+        let bus0_leaves = if extended_dc { 4usize } else { 2usize };
+        for ddi1 in 0..bus0_leaves {
+            if iommu.ensure_ddt_leaf(ddi1).is_err() {
+                return None;
+            }
+        }
+        fence_rw();
+
+        // 5. Activate 2LVL DDT (DDTP.MODE = 3).
+        let ddtp = (((ddt_root.0 >> 12) & PTE_PPN_MASK) << 10) | DDTP_MODE_2LVL;
+        iommu.write64(REG_DDTP, ddtp);
+        if !iommu.wait_ddtp_ready() {
+            return None;
+        }
+
+        // 6. Flush any cached DDT / IOATC entries.
+        iommu.push_cmd(CMD_IODIR_INVAL_DDT, 0);
+        iommu.push_cmd(CMD_IOTINVAL_VMA, 0);
+        iommu.iofence_sync();
+
+        Some(iommu)
+    }
+
+    #[inline]
+    pub const fn kind(&self) -> u32 {
+        iommu_kind::RISCV_IOMMU
+    }
+
+    /// Creates a new isolated RISC-V IOMMU DMA domain backed by a fresh Sv39/Sv48 root table.
+    pub fn create_domain(&mut self) -> Result<u32, i64> {
+        let slot = self
+            .domains
+            .iter()
+            .position(|d| d.is_none())
+            .ok_or(errno::ERR_NOMEM)?;
+
+        let root_pt = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+        let domain_id = self.next_domain_id;
+        self.next_domain_id = self.next_domain_id.wrapping_add(1);
+        if self.next_domain_id == 0 {
+            self.next_domain_id = 1;
+        }
+
+        self.domains[slot] = Some(RiscvIommuDomain {
+            id: domain_id,
+            root_pt,
+        });
+        Ok(domain_id)
+    }
+
+    /// Attaches PCIe device `requester_id` to `domain_id` by programming its 2LVL DDT Device Context.
+    pub fn attach_device(&mut self, domain_id: u32, requester_id: u16) -> Result<(), i64> {
+        let dom = self.find_domain(domain_id).ok_or(errno::ERR_INVAL)?;
+        let (ddi1, ddi0) = self.ddt_indices(requester_id).ok_or(errno::ERR_INVAL)?;
+        let leaf_pa = self.ensure_ddt_leaf(ddi1)?;
+
+        let dc_words = if self.extended_dc { 8usize } else { 4usize };
+        let dc = unsafe { (frame::phys_to_virt(leaf_pa) as *mut u64).add(ddi0 * dc_words) };
+
+        let ta = ((domain_id as u64) & 0xF_FFFF) << 12; // PSCID = domain_id
+        let fsc = (self.pt_mode << 60) | ((dom.root_pt.0 >> 12) & PTE_PPN_MASK); // IOSATP
+        let inval_ddt = CMD_IODIR_INVAL_DDT | (1u64 << 33) | ((requester_id as u64) << 40);
+
+        // Break-before-make DC update: clear tc.V and flush DDT cache before rewriting fields.
+        unsafe {
+            dc.add(0).write_volatile(0);
+        }
+        fence_rw();
+        self.push_cmd(inval_ddt, 0);
+        self.iofence_sync();
+
+        unsafe {
+            // Write iohgatp=0 (Bare), ta (PSCID), fsc (IOSATP), then publish tc=V.
+            dc.add(1).write_volatile(0);
+            dc.add(2).write_volatile(ta);
+            dc.add(3).write_volatile(fsc);
+            if self.extended_dc {
+                dc.add(4).write_volatile(0);
+                dc.add(5).write_volatile(0);
+                dc.add(6).write_volatile(0);
+                dc.add(7).write_volatile(0);
+            }
+            fence_rw();
+            dc.add(0).write_volatile(DC_TC_V);
+        }
+        fence_rw();
+
+        // Invalidate DDT cache for this device_id + IOATC for domain PSCID, then fence.
+        let inval_vma =
+            CMD_IOTINVAL_VMA | (1u64 << 32) | (((domain_id as u64) & 0xF_FFFF) << 12);
+        self.push_cmd(inval_ddt, 0);
+        self.push_cmd(inval_vma, 0);
+        self.iofence_sync();
+        Ok(())
+    }
+
+    /// Maps a 4 KiB DMA page `iova -> phys` inside `domain_id`'s First-Stage Sv39/Sv48 table.
+    pub fn map_page(
+        &mut self,
+        domain_id: u32,
+        iova: u64,
+        phys: u64,
+        writable: bool,
+    ) -> Result<(), i64> {
+        if iova >= self.iova_limit()
+            || (iova & PAGE_OFFSET_MASK) != 0
+            || (phys & PAGE_OFFSET_MASK) != 0
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let dom = self.find_domain(domain_id).ok_or(errno::ERR_INVAL)?;
+        let top_level = self.pt_levels - 1;
+        let mut table_pa = dom.root_pt;
+
+        for level in (1..=top_level).rev() {
+            let idx = ((iova >> (12 + level * 9)) & 0x1FF) as usize;
+            let table = table_slice_mut(table_pa);
+            let entry = unsafe { (&raw const table[idx]).read_volatile() };
+            if (entry & PTE_V) == 0 {
+                let next_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+                let branch = pa_to_pte_ppn(next_pa) | PTE_V;
+                unsafe {
+                    (&raw mut table[idx]).write_volatile(branch);
+                }
+                table_pa = next_pa;
+            } else if is_branch(entry) {
+                table_pa = pte_to_pa(entry);
+            } else {
+                return Err(errno::ERR_BUSY);
+            }
+        }
+
+        let l0_idx = ((iova >> 12) & 0x1FF) as usize;
+        let l0 = table_slice_mut(table_pa);
+        // Non-PASID First-Stage DMA runs at Supervisor privilege (U=0); set A|D in software.
+        let mut flags = PTE_V | PTE_R | PTE_A | PTE_D;
+        if writable {
+            flags |= PTE_W;
+        }
+        let pte = pa_to_pte_ppn(PhysAddr(phys)) | flags;
+        unsafe {
+            (&raw mut l0[l0_idx]).write_volatile(pte);
+        }
+        fence_rw();
+        Ok(())
+    }
+
+    /// Unmaps a 4 KiB DMA page at `iova` from `domain_id`, syncs the IOATC, and returns the old PA.
+    pub fn unmap_page(&mut self, domain_id: u32, iova: u64) -> Result<u64, i64> {
+        if iova >= self.iova_limit() || (iova & PAGE_OFFSET_MASK) != 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        let dom = self.find_domain(domain_id).ok_or(errno::ERR_INVAL)?;
+        let top_level = self.pt_levels - 1;
+        let mut table_pa = dom.root_pt;
+
+        for level in (1..=top_level).rev() {
+            let idx = ((iova >> (12 + level * 9)) & 0x1FF) as usize;
+            let table = table_slice(table_pa);
+            let entry = unsafe { (&raw const table[idx]).read_volatile() };
+            if !is_branch(entry) {
+                return Err(errno::ERR_INVAL);
+            }
+            table_pa = pte_to_pa(entry);
+        }
+
+        let l0_idx = ((iova >> 12) & 0x1FF) as usize;
+        let l0 = table_slice_mut(table_pa);
+        let slot = &raw mut l0[l0_idx];
+        let entry = unsafe { slot.read_volatile() };
+        if !is_leaf(entry) {
+            return Err(errno::ERR_INVAL);
+        }
+        let old_phys = pte_to_pa(entry).0;
+        unsafe {
+            slot.write_volatile(0);
+        }
+        fence_rw();
+        self.sync_iotlb(domain_id);
+        Ok(old_phys)
+    }
+
+    /// Invalidates First-Stage IOATC entries for `domain_id` (`PSCID`) and waits for `IOFENCE.C`.
+    pub fn sync_iotlb(&mut self, domain_id: u32) {
+        let inval_vma =
+            CMD_IOTINVAL_VMA | (1u64 << 32) | (((domain_id as u64) & 0xF_FFFF) << 12);
+        self.push_cmd(inval_vma, 0);
+        self.iofence_sync();
+    }
+
+    /// Walks `domain_id`'s First-Stage Sv39/Sv48 page table in software to translate `iova`.
+    pub fn translate_debug(&self, domain_id: u32, iova: u64) -> Option<u64> {
+        if iova >= self.iova_limit() {
+            return None;
+        }
+        let dom = self.find_domain(domain_id)?;
+        let top_level = self.pt_levels - 1;
+        let mut table_pa = dom.root_pt;
+
+        for level in (1..=top_level).rev() {
+            let idx = ((iova >> (12 + level * 9)) & 0x1FF) as usize;
+            let table = table_slice(table_pa);
+            let entry = unsafe { (&raw const table[idx]).read_volatile() };
+            if !is_branch(entry) {
+                return None;
+            }
+            table_pa = pte_to_pa(entry);
+        }
+
+        let l0_idx = ((iova >> 12) & 0x1FF) as usize;
+        let l0 = table_slice(table_pa);
+        let entry = unsafe { (&raw const l0[l0_idx]).read_volatile() };
+        if !is_leaf(entry) {
+            return None;
+        }
+        Some(pte_to_pa(entry).0 | (iova & PAGE_OFFSET_MASK))
+    }
+}

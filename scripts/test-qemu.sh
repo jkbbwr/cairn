@@ -53,9 +53,9 @@ run_arch() {
 
     if [[ -n "$K_RUSTFLAGS" ]]; then
         RUSTFLAGS="$K_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel --target "$TARGET"
-        RUSTFLAGS="$U_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-init -p cairn-ping -p cairn-pong --target "$TARGET"
+        RUSTFLAGS="$U_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk --target "$TARGET"
     else
-        cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong --target "$TARGET"
+        cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk --target "$TARGET"
     fi
 
     local BIN_DIR="$ROOT_DIR/target/$TARGET/debug"
@@ -69,6 +69,8 @@ run_arch() {
     cp "$BIN_DIR/init" "$ESP_DIR/boot/init.elf"
     cp "$BIN_DIR/ping" "$ESP_DIR/boot/ping.elf"
     cp "$BIN_DIR/pong" "$ESP_DIR/boot/pong.elf"
+    cp "$BIN_DIR/fault-probe" "$ESP_DIR/boot/fault-probe.elf"
+    cp "$BIN_DIR/virtio-blk" "$ESP_DIR/boot/virtio-blk.elf"
 
     cat > "$ESP_DIR/boot/limine/limine.conf" <<'EOF'
 timeout: 0
@@ -80,6 +82,8 @@ serial: yes
     module_path: boot():/boot/init.elf
     module_path: boot():/boot/ping.elf
     module_path: boot():/boot/pong.elf
+    module_path: boot():/boot/fault-probe.elf
+    module_path: boot():/boot/virtio-blk.elf
 EOF
 
     local QEMU_CMD=()
@@ -95,13 +99,14 @@ EOF
                 -serial stdio
                 -bios "$EDK2_FW"
                 -drive "format=raw,file=fat:rw:$ESP_DIR,if=none,id=esp"
-                -device virtio-blk-pci,drive=esp
+                -device virtio-blk-pci,drive=esp,disable-legacy=on,iommu_platform=on
             )
             ;;
         x86_64)
             QEMU_CMD=(
                 qemu-system-x86_64
                 -M q35
+                -device intel-iommu,intremap=off
                 -cpu qemu64,+fsgsbase
                 -smp 2
                 -m 256M
@@ -110,7 +115,7 @@ EOF
                 -no-reboot
                 -drive "if=pflash,format=raw,readonly=on,file=$EDK2_FW"
                 -drive "format=raw,file=fat:rw:$ESP_DIR,if=none,id=esp"
-                -device virtio-blk-pci,drive=esp
+                -device virtio-blk-pci,drive=esp,disable-legacy=on,iommu_platform=on
             )
             ;;
         riscv64)
@@ -119,6 +124,7 @@ EOF
             QEMU_CMD=(
                 qemu-system-riscv64
                 -M virt
+                -device riscv-iommu-pci,off=false
                 -smp 2
                 -m 256M
                 -display none
@@ -126,7 +132,7 @@ EOF
                 -drive "if=pflash,format=raw,readonly=on,file=$EDK2_FW"
                 -drive "if=pflash,format=raw,file=$RISCV_VARS"
                 -drive "format=raw,file=fat:rw:$ESP_DIR,if=none,id=esp"
-                -device virtio-blk-pci,drive=esp
+                -device virtio-blk-pci,drive=esp,disable-legacy=on,iommu_platform=on
             )
             ;;
     esac
@@ -144,8 +150,8 @@ EOF
         echo "[cairn-test] FAIL ($ARCH): one or more userspace tests failed" >&2
         return 1
     fi
-    if ! grep -q "\[TEST-SUMMARY\] passed=5 failed=0 skipped=0" "$LOG_FILE"; then
-        echo "[cairn-test] FAIL ($ARCH): expected passed=5 failed=0 skipped=0 (full SMP+SQPOLL parity)" >&2
+    if ! grep -q "\[TEST-SUMMARY\] passed=10 failed=0 skipped=0" "$LOG_FILE"; then
+        echo "[cairn-test] FAIL ($ARCH): expected passed=10 failed=0 skipped=0 (full M3 SMP+IOMMU parity)" >&2
         return 1
     fi
     echo "[cairn-test] PASS ($ARCH): $(grep '\[TEST-SUMMARY\]' "$LOG_FILE" | tail -n 1)"
@@ -158,7 +164,7 @@ if [[ "$MODE" == "all" ]]; then
     run_arch x86_64
     run_arch riscv64
     echo ""
-    echo "[cairn-test] ALL 44 HOST TESTS + AARCH64 + X86_64 + RISCV64 (ALL -smp 2, 5/5 PASS, 0 SKIP) PASSED!"
+    echo "[cairn-test] ALL HOST TESTS + AARCH64 + X86_64 + RISCV64 (ALL -smp 2 + NATIVE IOMMU, 10/10 PASS, 0 SKIP) PASSED!"
 else
     run_arch "$MODE"
 fi

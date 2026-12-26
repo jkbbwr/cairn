@@ -45,6 +45,24 @@
 //!     - `cap_or_grant = child_domain_cap.raw()`.
 //!     - Returns `state` in `Cqe.result` (`0 = running`, `1 = parked`, `2 = faulted`, `3 = exited`)
 //!       and `last_nop_user_data` in `Cqe.aux64`.
+//! 11. **`OP_PAGER_REGISTER` (`0x0064`)**:
+//!     - `cap_or_grant = domain_cap.raw()`, `args[0] = pager_cookie`.
+//! 12. **`OP_FAULT_REPLY` (`0x0060`)**:
+//!     - `cap_or_grant = domain_cap.raw()`, `args[0] = action` (`fault_reply::*`).
+//! 13. **`OP_ANON_RANGE_ADD` (`0x0065`)**:
+//!     - `cap_or_grant = domain_cap.raw()`, `args[0] = start_va`, `args[1] = len`.
+//! 14. **`OP_TELEMETRY_MAP` (`0x0066`)**:
+//!     - `cap_or_grant = domain_cap.raw()`, `args[0] = dst_va`.
+//! 15. **`OP_FLIGHT_RECORDER_MAP` (`0x0067`)**:
+//!     - `cap_or_grant = domain_cap.raw()`, `args[0] = dst_va`.
+//! 16. **`OP_PARK_WAIT_TARGET` (`0x0068`)**:
+//!     - `cap_or_grant = target_cap.raw()` (`CapId::INVALID` clears), `args[0] = waiter_cap.raw()`.
+//! 17. **`OP_RING_TAP_ATTACH` (`0x0062`)**:
+//!     - `cap_or_grant = ipc_group`, `flags = 0 | sqe_flags::TAP_RESYNC_MODE`, `args[0] = tap_base_va`.
+//! 18. **`OP_RING_TAP_DETACH` (`0x0063`)**:
+//!     - `cap_or_grant = ipc_group`.
+//! 19. **`OP_PCI_ENUM_INFO` (`0x0054`)**:
+//!     - `args[0] = dev_idx`, `args[1] = query` (`pci_query::*`), `args[2] = sub_idx`.
 
 #[cfg(test)]
 extern crate std;
@@ -52,8 +70,9 @@ extern crate std;
 use core::fmt::{self, Write};
 
 pub use cairn_abi::{
-    CapId, Cqe, PAGE_SIZE, Sqe, TrustTier, cap_rights, cqe_flags, enter_flags, errno, opcode,
-    sqe_flags,
+    CapId, ConsumerControl, Cqe, DomainTelemetry, FLIGHT_RECORDER_SLOTS, FlightRecord,
+    FlightRecorderPage, PAGE_SIZE, ProducerControl, Sqe, TrustTier, cap_rights, cqe_flags,
+    enter_flags, errno, fault_reply, flight_event, iommu_kind, opcode, pci_query, sqe_flags,
 };
 pub use cairn_rt::{SlabView, SystemRing, UserBootstrap, ring_enter};
 
@@ -83,6 +102,8 @@ pub mod boot_module_id {
     pub const INIT: u32 = 1;
     pub const PING: u32 = 2;
     pub const PONG: u32 = 3;
+    pub const FAULT_PROBE: u32 = 4;
+    pub const VIRTIO_BLK: u32 = 5;
 }
 
 /// `OP_DOMAIN_SPAWN_ELF` role flags (`Sqe.args[3]`).
@@ -378,6 +399,170 @@ pub const fn sqe_inspect_domain(domain_cap: CapId, user_data: u64) -> Sqe {
     }
 }
 
+/// Builds an `OP_PAGER_REGISTER` SQE registering the caller as `domain_cap`'s pager.
+#[inline]
+pub const fn sqe_pager_register(domain_cap: CapId, pager_cookie: u64, user_data: u64) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_PAGER_REGISTER,
+        flags: 0,
+        cap_or_grant: domain_cap.raw(),
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [pager_cookie, 0, 0, 0],
+    }
+}
+
+/// Builds an `OP_FAULT_REPLY` SQE replying to a frozen faulting domain.
+#[inline]
+pub const fn sqe_fault_reply(domain_cap: CapId, action: u64, user_data: u64) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_FAULT_REPLY,
+        flags: 0,
+        cap_or_grant: domain_cap.raw(),
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [action, 0, 0, 0],
+    }
+}
+
+/// Builds an `OP_ANON_RANGE_ADD` SQE registering a kernel-approved demand-zero anonymous range.
+#[inline]
+pub const fn sqe_anon_range_add(
+    domain_cap: CapId,
+    start_va: u64,
+    len: u64,
+    user_data: u64,
+) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_ANON_RANGE_ADD,
+        flags: 0,
+        cap_or_grant: domain_cap.raw(),
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [start_va, len, 0, 0],
+    }
+}
+
+/// Builds an `OP_TELEMETRY_MAP` SQE mapping a domain's RO `DomainTelemetry` page at `dst_va`.
+#[inline]
+pub const fn sqe_telemetry_map(domain_cap: CapId, dst_va: u64, user_data: u64) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_TELEMETRY_MAP,
+        flags: 0,
+        cap_or_grant: domain_cap.raw(),
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [dst_va, 0, 0, 0],
+    }
+}
+
+/// Builds an `OP_FLIGHT_RECORDER_MAP` SQE mapping a domain's RO `FlightRecorderPage` at `dst_va`.
+#[inline]
+pub const fn sqe_flight_recorder_map(domain_cap: CapId, dst_va: u64, user_data: u64) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_FLIGHT_RECORDER_MAP,
+        flags: 0,
+        cap_or_grant: domain_cap.raw(),
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [dst_va, 0, 0, 0],
+    }
+}
+
+/// Builds an `OP_PARK_WAIT_TARGET` SQE setting or clearing (`target_cap = CapId::INVALID`)
+/// a DAG-checked wait edge from `waiter_cap` to `target_cap`.
+#[inline]
+pub const fn sqe_park_wait_target(waiter_cap: CapId, target_cap: CapId, user_data: u64) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_PARK_WAIT_TARGET,
+        flags: 0,
+        cap_or_grant: target_cap.raw(),
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [waiter_cap.raw() as u64, 0, 0, 0],
+    }
+}
+
+/// Builds an `OP_RING_TAP_ATTACH` SQE attaching a live ring tap to `ipc_group` at `tap_base_va`.
+#[inline]
+pub const fn sqe_ring_tap_attach(
+    ipc_group: u32,
+    tap_base_va: u64,
+    flags: u16,
+    user_data: u64,
+) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_RING_TAP_ATTACH,
+        flags,
+        cap_or_grant: ipc_group,
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [tap_base_va, 0, 0, 0],
+    }
+}
+
+/// Builds an `OP_RING_TAP_DETACH` SQE detaching an active ring tap from `ipc_group`.
+#[inline]
+pub const fn sqe_ring_tap_detach(ipc_group: u32, user_data: u64) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_RING_TAP_DETACH,
+        flags: 0,
+        cap_or_grant: ipc_group,
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [0; 4],
+    }
+}
+
+/// Builds an `OP_PCI_ENUM_INFO` SQE querying discovered PCIe devices from userspace.
+#[inline]
+pub const fn sqe_pci_enum_info(dev_idx: u32, query: u64, sub_idx: u64, user_data: u64) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_PCI_ENUM_INFO,
+        flags: 0,
+        cap_or_grant: 0,
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [dev_idx as u64, query, sub_idx, 0],
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Console writer backed by SystemRing + reserved BufferSlab slot 0
 // ---------------------------------------------------------------------------
@@ -665,6 +850,7 @@ pub struct TestCtx<'a> {
     boot: UserBootstrap,
     console_slot: u32,
     next_ud: &'a mut u64,
+    pending_fault: &'a mut Option<Cqe>,
 }
 
 impl<'a> TestCtx<'a> {
@@ -701,17 +887,84 @@ impl<'a> TestCtx<'a> {
     }
 
     /// Submits a raw `Sqe` synchronously on the System SQ and returns its `Cqe`.
+    ///
+    /// Preserves any interleaved `cqe_flags::FAULT` CQE in `pending_fault` so that
+    /// pager fault notifications are never silently dropped during synchronous ops.
+    pub fn submit_sync(&mut self, sqe: Sqe) -> Result<Cqe, i64> {
+        let target_ud = sqe.user_data;
+        if self.sys.push_sqe(sqe).is_err() {
+            return Err(errno::ERR_AGAIN);
+        }
+        let rc = self.sys.submit_and_wait(1, 0);
+        if rc < 0 {
+            return Err(rc);
+        }
+        loop {
+            let mut found = None;
+            let mut popped = false;
+            while let Some(cqe) = self.sys.pop_cqe() {
+                popped = true;
+                if (cqe.flags & cqe_flags::FAULT) != 0 {
+                    if self.pending_fault.is_none() {
+                        *self.pending_fault = Some(cqe);
+                    }
+                    continue;
+                }
+                if (cqe.flags & cqe_flags::WATCH) == 0 && cqe.user_data == target_ud {
+                    found = Some(cqe);
+                    break;
+                }
+            }
+            if popped {
+                self.sys.commit_cq();
+            }
+            if let Some(cqe) = found {
+                return Ok(cqe);
+            }
+            let rc = self.sys.wait(1, 0);
+            if rc < 0 {
+                return Err(rc);
+            }
+        }
+    }
+
+    /// Submits a raw `Sqe` synchronously on the System SQ and returns its `Cqe`.
     #[inline]
     pub fn submit_sqe(&mut self, sqe: Sqe) -> Result<Cqe, i64> {
-        self.sys.submit_sync(sqe)
+        self.submit_sync(sqe)
+    }
+
+    /// Drains the System CQ looking for an `OP_FAULT` CQE (`(cqe.flags & cqe_flags::FAULT) != 0`),
+    /// yielding between polls up to `max_yields` times if none is currently queued.
+    pub fn wait_for_fault(&mut self, max_yields: usize) -> Result<Cqe, &'static str> {
+        if let Some(cqe) = self.pending_fault.take() {
+            return Ok(cqe);
+        }
+        for _ in 0..max_yields {
+            let mut found = None;
+            let mut popped = false;
+            while let Some(cqe) = self.sys.pop_cqe() {
+                popped = true;
+                if (cqe.flags & cqe_flags::FAULT) != 0 {
+                    found = Some(cqe);
+                    break;
+                }
+            }
+            if popped {
+                self.sys.commit_cq();
+            }
+            if let Some(cqe) = found {
+                return Ok(cqe);
+            }
+            let _ = self.sys.yield_now();
+        }
+        Err("timed out waiting for OP_FAULT CQE")
     }
 
     /// Queries `OP_SYS_INFO(0)` (`online_cpus`, `total_frames`).
     pub fn sys_info_cpus_and_frames(&mut self) -> Result<SysCpuFrameInfo, i64> {
         let ud = self.next_ud();
-        let cqe = self
-            .sys
-            .submit_sync(sqe_sys_info(sys_info_query::CPUS_AND_FRAMES, ud))?;
+        let cqe = self.submit_sync(sqe_sys_info(sys_info_query::CPUS_AND_FRAMES, ud))?;
         if cqe.result < 0 {
             return Err(cqe.result);
         }
@@ -724,9 +977,7 @@ impl<'a> TestCtx<'a> {
     /// Queries `OP_SYS_INFO(1)` (`free_frames`, `sqpoll_serviced`).
     pub fn sys_info_free_and_sqpoll(&mut self) -> Result<SysFreeSqpollInfo, i64> {
         let ud = self.next_ud();
-        let cqe = self
-            .sys
-            .submit_sync(sqe_sys_info(sys_info_query::FREE_AND_SQPOLL, ud))?;
+        let cqe = self.submit_sync(sqe_sys_info(sys_info_query::FREE_AND_SQPOLL, ud))?;
         if cqe.result < 0 {
             return Err(cqe.result);
         }
@@ -739,9 +990,7 @@ impl<'a> TestCtx<'a> {
     /// Queries `OP_BOOT_MODULE_INFO(module_index)`.
     pub fn boot_module_info(&mut self, module_index: u32) -> Result<BootModuleInfo, i64> {
         let ud = self.next_ud();
-        let cqe = self
-            .sys
-            .submit_sync(sqe_boot_module_info(module_index, ud))?;
+        let cqe = self.submit_sync(sqe_boot_module_info(module_index, ud))?;
         if cqe.result < 0 {
             return Err(cqe.result);
         }
@@ -759,7 +1008,7 @@ impl<'a> TestCtx<'a> {
         dst_cap: CapId,
     ) -> Result<CapId, i64> {
         let ud = self.next_ud();
-        let cqe = self.sys.submit_sync(sqe_quota_split(
+        let cqe = self.submit_sync(sqe_quota_split(
             parent_quota,
             child_limit_bytes,
             dst_cap,
@@ -779,9 +1028,7 @@ impl<'a> TestCtx<'a> {
         dst_cap: CapId,
     ) -> Result<CapId, i64> {
         let ud = self.next_ud();
-        let cqe = self
-            .sys
-            .submit_sync(sqe_cap_mint(src_cap, attenuated_rights, dst_cap, ud))?;
+        let cqe = self.submit_sync(sqe_cap_mint(src_cap, attenuated_rights, dst_cap, ud))?;
         if cqe.result < 0 {
             return Err(cqe.result);
         }
@@ -791,9 +1038,7 @@ impl<'a> TestCtx<'a> {
     /// Invokes `OP_CAP_REVOKE`, returning `total_revoked` on success.
     pub fn cap_revoke(&mut self, root_cap: CapId, flags: u16) -> Result<u64, i64> {
         let ud = self.next_ud();
-        let cqe = self
-            .sys
-            .submit_sync(sqe_cap_revoke(root_cap, flags, ud))?;
+        let cqe = self.submit_sync(sqe_cap_revoke(root_cap, flags, ud))?;
         if cqe.result < 0 {
             return Err(cqe.result);
         }
@@ -803,7 +1048,7 @@ impl<'a> TestCtx<'a> {
     /// Invokes `OP_SQPOLL_ENABLE` on `CapId::SELF_SYSTEM_RING`.
     pub fn sqpoll_enable(&mut self) -> Result<(), i64> {
         let ud = self.next_ud();
-        let cqe = self.sys.submit_sync(sqe_sqpoll_enable(ud))?;
+        let cqe = self.submit_sync(sqe_sqpoll_enable(ud))?;
         if cqe.result < 0 {
             return Err(cqe.result);
         }
@@ -820,7 +1065,7 @@ impl<'a> TestCtx<'a> {
         role_flags: u64,
     ) -> Result<CapId, i64> {
         let ud = self.next_ud();
-        let cqe = self.sys.submit_sync(sqe_domain_spawn_elf(
+        let cqe = self.submit_sync(sqe_domain_spawn_elf(
             ipc_group,
             module_index,
             quota_cap,
@@ -837,9 +1082,7 @@ impl<'a> TestCtx<'a> {
     /// Invokes `OP_INSPECT` on `domain_cap`, returning `(state, last_nop_user_data)`.
     pub fn inspect_domain(&mut self, domain_cap: CapId) -> Result<DomainInspectInfo, i64> {
         let ud = self.next_ud();
-        let cqe = self
-            .sys
-            .submit_sync(sqe_inspect_domain(domain_cap, ud))?;
+        let cqe = self.submit_sync(sqe_inspect_domain(domain_cap, ud))?;
         if cqe.result < 0 {
             return Err(cqe.result);
         }
@@ -847,6 +1090,116 @@ impl<'a> TestCtx<'a> {
             state: cqe.result,
             last_nop_user_data: cqe.aux64,
         })
+    }
+
+    /// Invokes `OP_PAGER_REGISTER`, registering the caller as `domain_cap`'s pager.
+    pub fn pager_register(&mut self, domain_cap: CapId, pager_cookie: u64) -> Result<(), i64> {
+        let ud = self.next_ud();
+        let cqe = self.submit_sync(sqe_pager_register(domain_cap, pager_cookie, ud))?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        Ok(())
+    }
+
+    /// Invokes `OP_FAULT_REPLY` for a frozen faulting domain.
+    pub fn fault_reply(&mut self, domain_cap: CapId, action: u64) -> Result<(), i64> {
+        let ud = self.next_ud();
+        let cqe = self.submit_sync(sqe_fault_reply(domain_cap, action, ud))?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        Ok(())
+    }
+
+    /// Invokes `OP_ANON_RANGE_ADD` to authorize a demand-zero anonymous virtual range.
+    pub fn anon_range_add(
+        &mut self,
+        domain_cap: CapId,
+        start_va: u64,
+        len: u64,
+    ) -> Result<(), i64> {
+        let ud = self.next_ud();
+        let cqe = self.submit_sync(sqe_anon_range_add(domain_cap, start_va, len, ud))?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        Ok(())
+    }
+
+    /// Invokes `OP_TELEMETRY_MAP` to map `domain_cap`'s RO `DomainTelemetry` page at `dst_va`.
+    pub fn telemetry_map(&mut self, domain_cap: CapId, dst_va: u64) -> Result<(), i64> {
+        let ud = self.next_ud();
+        let cqe = self.submit_sync(sqe_telemetry_map(domain_cap, dst_va, ud))?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        Ok(())
+    }
+
+    /// Invokes `OP_FLIGHT_RECORDER_MAP` to map `domain_cap`'s RO `FlightRecorderPage` at `dst_va`.
+    pub fn flight_recorder_map(&mut self, domain_cap: CapId, dst_va: u64) -> Result<(), i64> {
+        let ud = self.next_ud();
+        let cqe = self.submit_sync(sqe_flight_recorder_map(domain_cap, dst_va, ud))?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        Ok(())
+    }
+
+    /// Invokes `OP_PARK_WAIT_TARGET`, registering or clearing (`target_cap = CapId::INVALID`)
+    /// a DAG-checked wait edge from `waiter_cap` to `target_cap`.
+    pub fn park_wait_target(
+        &mut self,
+        waiter_cap: CapId,
+        target_cap: CapId,
+    ) -> Result<(), i64> {
+        let ud = self.next_ud();
+        let cqe = self.submit_sync(sqe_park_wait_target(waiter_cap, target_cap, ud))?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        Ok(())
+    }
+
+    /// Invokes `OP_RING_TAP_ATTACH` on `ipc_group`, mapping tap pages starting at `tap_base_va`.
+    pub fn ring_tap_attach(
+        &mut self,
+        ipc_group: u32,
+        tap_base_va: u64,
+        flags: u16,
+    ) -> Result<(), i64> {
+        let ud = self.next_ud();
+        let cqe = self.submit_sync(sqe_ring_tap_attach(ipc_group, tap_base_va, flags, ud))?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        Ok(())
+    }
+
+    /// Invokes `OP_RING_TAP_DETACH` on `ipc_group`.
+    pub fn ring_tap_detach(&mut self, ipc_group: u32) -> Result<(), i64> {
+        let ud = self.next_ud();
+        let cqe = self.submit_sync(sqe_ring_tap_detach(ipc_group, ud))?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        Ok(())
+    }
+
+    /// Invokes `OP_PCI_ENUM_INFO(dev_idx, query, sub_idx)` and returns the raw `Cqe`.
+    pub fn pci_enum_info(
+        &mut self,
+        dev_idx: u32,
+        query: u64,
+        sub_idx: u64,
+    ) -> Result<Cqe, i64> {
+        let ud = self.next_ud();
+        let cqe = self.submit_sync(sqe_pci_enum_info(dev_idx, query, sub_idx, ud))?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        Ok(cqe)
     }
 }
 
@@ -858,6 +1211,7 @@ pub struct TestSuite {
     console_slot: u32,
     counts: TestCounts,
     next_ud: u64,
+    pending_fault: Option<Cqe>,
 }
 
 impl TestSuite {
@@ -875,6 +1229,7 @@ impl TestSuite {
                 skipped: 0,
             },
             next_ud: 0x1000,
+            pending_fault: None,
         }
     }
 
@@ -914,6 +1269,7 @@ impl TestSuite {
                 boot: self.boot,
                 console_slot: self.console_slot,
                 next_ud: &mut self.next_ud,
+                pending_fault: &mut self.pending_fault,
             };
             f(&mut ctx)
         };
@@ -1140,5 +1496,146 @@ mod tests {
         let ins = sqe_inspect_domain(CapId(50), 0x1B);
         assert_eq!(ins.opcode, opcode::OP_INSPECT);
         assert_eq!(ins.cap_or_grant, 50);
+
+        assert_eq!(boot_module_id::FAULT_PROBE, 4);
+        assert_eq!(boot_module_id::VIRTIO_BLK, 5);
+
+        let pr = sqe_pager_register(CapId(12), 0xFACE_0001, 0x20);
+        assert_eq!(pr.opcode, opcode::OP_PAGER_REGISTER);
+        assert_eq!(pr.cap_or_grant, 12);
+        assert_eq!(pr.args[0], 0xFACE_0001);
+        assert_eq!(pr.user_data, 0x20);
+
+        let fr = sqe_fault_reply(CapId(12), fault_reply::RESUME_MAP_ZERO, 0x21);
+        assert_eq!(fr.opcode, opcode::OP_FAULT_REPLY);
+        assert_eq!(fr.cap_or_grant, 12);
+        assert_eq!(fr.args[0], fault_reply::RESUME_MAP_ZERO);
+
+        let ar = sqe_anon_range_add(CapId::SELF_DOMAIN, 0x0500_0000, 0x1000, 0x22);
+        assert_eq!(ar.opcode, opcode::OP_ANON_RANGE_ADD);
+        assert_eq!(ar.cap_or_grant, CapId::SELF_DOMAIN.raw());
+        assert_eq!(ar.args[0], 0x0500_0000);
+        assert_eq!(ar.args[1], 0x1000);
+
+        let tm = sqe_telemetry_map(CapId(12), 0x0400_0000, 0x23);
+        assert_eq!(tm.opcode, opcode::OP_TELEMETRY_MAP);
+        assert_eq!(tm.cap_or_grant, 12);
+        assert_eq!(tm.args[0], 0x0400_0000);
+
+        let fm = sqe_flight_recorder_map(CapId::SELF_DOMAIN, 0x0402_0000, 0x24);
+        assert_eq!(fm.opcode, opcode::OP_FLIGHT_RECORDER_MAP);
+        assert_eq!(fm.cap_or_grant, CapId::SELF_DOMAIN.raw());
+        assert_eq!(fm.args[0], 0x0402_0000);
+
+        let pw = sqe_park_wait_target(CapId(14), CapId(15), 0x25);
+        assert_eq!(pw.opcode, opcode::OP_PARK_WAIT_TARGET);
+        assert_eq!(pw.cap_or_grant, 15);
+        assert_eq!(pw.args[0], 14);
+
+        let pw_clear = sqe_park_wait_target(CapId(14), CapId::INVALID, 0x26);
+        assert_eq!(pw_clear.cap_or_grant, u32::MAX);
+        assert_eq!(pw_clear.args[0], 14);
+
+        let ta = sqe_ring_tap_attach(1, 0x0410_0000, sqe_flags::TAP_RESYNC_MODE, 0x27);
+        assert_eq!(ta.opcode, opcode::OP_RING_TAP_ATTACH);
+        assert_eq!(ta.cap_or_grant, 1);
+        assert_eq!(ta.flags, sqe_flags::TAP_RESYNC_MODE);
+        assert_eq!(ta.args[0], 0x0410_0000);
+
+        let td = sqe_ring_tap_detach(1, 0x28);
+        assert_eq!(td.opcode, opcode::OP_RING_TAP_DETACH);
+        assert_eq!(td.cap_or_grant, 1);
+
+        let pci = sqe_pci_enum_info(2, pci_query::BAR_INFO, 4, 0x29);
+        assert_eq!(pci.opcode, opcode::OP_PCI_ENUM_INFO);
+        assert_eq!(pci.args[0], 2);
+        assert_eq!(pci.args[1], pci_query::BAR_INFO);
+        assert_eq!(pci.args[2], 4);
+    }
+
+    #[test]
+    fn wait_for_fault_extracts_fault_cqe_and_skips_watches() {
+        use cairn_abi::{RingConsumer, RingProducer};
+        use core::ptr::NonNull;
+        use std::boxed::Box;
+
+        let prod_ctrl = Box::into_raw(Box::new(ProducerControl::new()));
+        let cons_ctrl = Box::into_raw(Box::new(ConsumerControl::new()));
+        let mut sq = std::vec![Sqe::default(); 8].into_boxed_slice();
+        let mut cq = std::vec![Cqe::default(); 8].into_boxed_slice();
+        let prod_nn = NonNull::new(prod_ctrl).unwrap();
+        let cons_nn = NonNull::new(cons_ctrl).unwrap();
+        let sq_nn = NonNull::new(sq.as_mut_ptr()).unwrap();
+        let cq_nn = NonNull::new(cq.as_mut_ptr()).unwrap();
+
+        let producer = unsafe { RingProducer::new(prod_nn, cons_nn, sq_nn, 8, cq_nn, 8) };
+        let mut mock_kernel = unsafe { RingConsumer::new(prod_nn, cons_nn, sq_nn, 8, cq_nn, 8) };
+        let mut sys = SystemRing::new(producer);
+        let mut slab_backing = [0u8; 64];
+        let slab = unsafe { SlabView::new(slab_backing.as_mut_ptr(), 1, 1, 64, 1) };
+        let boot = UserBootstrap {
+            sys_prod_va: 0,
+            sys_cons_va: 0,
+            sys_sq_va: 0,
+            sys_cq_va: 0,
+            sys_sq_len: 8,
+            sys_cq_len: 8,
+            active_bitmap_va: 0,
+            peer_prod_va: 0,
+            peer_cons_va: 0,
+            peer_sq_va: 0,
+            peer_cq_va: 0,
+            peer_ring_len: 0,
+            slab_va: 0,
+            slab_slot: 1,
+            slab_gen: 1,
+            slab_slot_size: 64,
+            slab_slot_count: 1,
+            peer_doorbell_cap: 0,
+            cap_endpoint_cap: 0,
+            peer_watch_idx: 0,
+            domain_id: 1,
+            is_producer: 0,
+        };
+
+        mock_kernel
+            .push_cqe(Cqe::watch(0x99, 0, cqe_flags::MORE, 0, 1))
+            .unwrap();
+        mock_kernel
+            .push_cqe(Cqe::fault(
+                0xFACE_0001,
+                0x0000_0000_0600_0000,
+                cqe_flags::FAULT_WRITE,
+                2,
+                0,
+                0x40_1000,
+            ))
+            .unwrap();
+        mock_kernel.flush_cq();
+
+        let mut next_ud = 0x1000u64;
+        let mut pending_fault = None;
+        let mut ctx = TestCtx {
+            sys: &mut sys,
+            slab,
+            boot,
+            console_slot: 0,
+            next_ud: &mut next_ud,
+            pending_fault: &mut pending_fault,
+        };
+
+        let cqe = ctx.wait_for_fault(4).expect("should find queued FAULT CQE");
+        assert_eq!(cqe.user_data, 0xFACE_0001);
+        assert_eq!(cqe.fault_addr(), 0x0000_0000_0600_0000);
+        assert_ne!(cqe.flags & cqe_flags::FAULT, 0);
+        assert_ne!(cqe.flags & cqe_flags::FAULT_WRITE, 0);
+
+        // No second fault -> times out cleanly.
+        assert!(ctx.wait_for_fault(2).is_err());
+
+        unsafe {
+            drop(Box::from_raw(prod_ctrl));
+            drop(Box::from_raw(cons_ctrl));
+        }
     }
 }
