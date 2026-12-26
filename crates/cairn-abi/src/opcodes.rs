@@ -89,12 +89,16 @@ pub mod opcode {
     pub const OP_WATCH_ADD: u16 = 0x0032;
     pub const OP_WATCH_DEL: u16 = 0x0033;
     pub const OP_TIMER_ARM: u16 = 0x0034;
+    pub const OP_DOORBELL_CREATE: u16 = 0x0035;
+    pub const OP_ENDPOINT_CREATE: u16 = 0x0036;
+    pub const OP_SQPOLL_ENABLE: u16 = 0x0037;
 
     // Domain & VCore lifecycle
     pub const OP_DOMAIN_CREATE: u16 = 0x0040;
     pub const OP_VCORE_CREATE: u16 = 0x0041;
     pub const OP_VCORE_START: u16 = 0x0042;
     pub const OP_VCORE_STOP: u16 = 0x0043;
+    pub const OP_DOMAIN_SPAWN_ELF: u16 = 0x0044;
 
     // Hardware, IRQ & IOMMU DMA
     pub const OP_IOMMU_MAP: u16 = 0x0050;
@@ -107,6 +111,12 @@ pub mod opcode {
     pub const OP_INSPECT: u16 = 0x0061;
     pub const OP_RING_TAP_ATTACH: u16 = 0x0062;
     pub const OP_RING_TAP_DETACH: u16 = 0x0063;
+
+    // Root Supervisor bootstrap & early console (System/Kernel tier capability-gated)
+    pub const OP_CONSOLE_WRITE: u16 = 0x0070;
+    pub const OP_SYSTEM_SHUTDOWN: u16 = 0x0071;
+    pub const OP_BOOT_MODULE_INFO: u16 = 0x0072;
+    pub const OP_SYS_INFO: u16 = 0x0073;
 }
 
 /// SQE flags.

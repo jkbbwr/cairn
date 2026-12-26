@@ -1,10 +1,17 @@
 //! Architecture Hardware Abstraction Layer (HAL) boundary.
 //!
-//! M0 implements `aarch64`; M2 adds `x86_64` and `riscv64` behind this identical surface.
+//! Shared arch-independent types (`PerCpu`, `MapFlags`, `UserExit`) plus identical
+//! per-arch module exports for `aarch64`, `x86_64`, and `riscv64`.
 
+#![allow(dead_code, unused_imports)]
+
+use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 use core::sync::atomic::{AtomicU32, AtomicU64};
 
-/// Cache-line-aligned per-CPU local state (SMP-ready from day 1).
+/// Maximum physical CPU cores supported in v1.
+pub const MAX_CPUS: usize = 16;
+
+/// Cache-line-aligned per-CPU local state (SMP-ready across all 3 architectures).
 #[repr(C, align(64))]
 pub struct PerCpu {
     pub cpu_id: u32,
@@ -12,7 +19,9 @@ pub struct PerCpu {
     pub tick_count: AtomicU64,
     pub qsbr_epoch: AtomicU64,
     pub irq_nesting: AtomicU32,
-    _pad: [u8; 36],
+    pub ipi_count: AtomicU32,
+    pub online: AtomicU32,
+    _pad: [u8; 28],
 }
 
 impl PerCpu {
@@ -23,7 +32,9 @@ impl PerCpu {
             tick_count: AtomicU64::new(0),
             qsbr_epoch: AtomicU64::new(0),
             irq_nesting: AtomicU32::new(0),
-            _pad: [0; 36],
+            ipi_count: AtomicU32::new(0),
+            online: AtomicU32::new(0),
+            _pad: [0; 28],
         }
     }
 }
@@ -33,11 +44,130 @@ const _: () = {
     assert!(core::mem::align_of::<PerCpu>() == 64);
 };
 
+/// Arch-independent page mapping permissions and memory-type bitflags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct MapFlags(u32);
+
+impl MapFlags {
+    pub const NONE: Self = Self(0);
+    pub const READ: Self = Self(1 << 0);
+    pub const WRITE: Self = Self(1 << 1);
+    pub const EXEC: Self = Self(1 << 2);
+    pub const USER: Self = Self(1 << 3);
+    pub const DEVICE: Self = Self(1 << 4);
+
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn from_bits_truncate(bits: u32) -> Self {
+        Self(bits & (Self::READ.0 | Self::WRITE.0 | Self::EXEC.0 | Self::USER.0 | Self::DEVICE.0))
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl BitOr for MapFlags {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for MapFlags {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl BitAnd for MapFlags {
+    type Output = Self;
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
+impl BitAndAssign for MapFlags {
+    #[inline]
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.0 &= rhs.0;
+    }
+}
+
+/// Decoded arch-independent reason why userspace execution returned to the kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserExit {
+    /// Userspace invoked the single `ring_enter(flags, min_complete, deadline_ns)` trap.
+    RingEnter {
+        flags: u64,
+        min_complete: u64,
+        deadline_ns: u64,
+    },
+    /// A timer or external IRQ preempted userspace (already acknowledged and EOI'd).
+    Irq,
+    /// Userspace triggered an instruction or data page fault.
+    PageFault {
+        far: u64,
+        pc: u64,
+        esr: u64,
+        is_write: bool,
+        is_exec: bool,
+    },
+    /// Any other synchronous trap or hardware error.
+    Exception {
+        ec: u64,
+        esr: u64,
+        elr: u64,
+        far: u64,
+    },
+}
+
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;
-
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::{
     ARCH_NAME, console_write_byte, current_cpu, disable_interrupts, early_init, enable_interrupts,
-    init_irq_and_timer, shutdown, timer_freq_hz, wait_for_interrupt,
+    init_irq_and_timer, online_cpu_count, shutdown, shutdown_with_code, start_secondary_cpus,
+    timer_freq_hz, user, vspace, wait_for_interrupt,
+};
+
+#[cfg(target_arch = "x86_64")]
+pub mod x86_64;
+#[cfg(target_arch = "x86_64")]
+pub use x86_64::{
+    ARCH_NAME, console_write_byte, current_cpu, disable_interrupts, early_init, enable_interrupts,
+    init_irq_and_timer, online_cpu_count, shutdown, shutdown_with_code, start_secondary_cpus,
+    timer_freq_hz, user, vspace, wait_for_interrupt,
+};
+
+#[cfg(target_arch = "riscv64")]
+pub mod riscv64;
+#[cfg(target_arch = "riscv64")]
+pub use riscv64::{
+    ARCH_NAME, console_write_byte, current_cpu, disable_interrupts, early_init, enable_interrupts,
+    init_irq_and_timer, online_cpu_count, shutdown, shutdown_with_code, start_secondary_cpus,
+    timer_freq_hz, user, vspace, wait_for_interrupt,
 };

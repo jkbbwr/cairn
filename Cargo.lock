@@ -14,6 +14,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-init"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-test",
+]
+
+[[package]]
 name = "cairn-kernel"
 version = "0.1.0"
 dependencies = [
@@ -43,4 +52,12 @@ name = "cairn-rt"
 version = "0.1.0"
 dependencies = [
  "cairn-abi",
+]
+
+[[package]]
+name = "cairn-test"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
 ]

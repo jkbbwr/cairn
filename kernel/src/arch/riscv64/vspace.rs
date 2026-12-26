@@ -1,0 +1,411 @@
+//! RISC-V 64-bit dynamic Sv39 / Sv48 (`satp`) user address-space manager (`VSpace`).
+//!
+//! Dynamically inspects the active `satp.MODE` field (`satp >> 60`) established by Limine:
+//! - **Sv39** (`mode == 8`, 3 page-table levels, lower canonical user VA `< 1 << 38`)
+//! - **Sv48** (`mode == 9`, 4 page-table levels, lower canonical user VA `< 1 << 47`)
+//!
+//! On [`VSpace::new`], upper-half root page-table entries (`256..512`) are copied from the
+//! active kernel `satp` root so the higher-half kernel image and HHDM remain mapped across
+//! `satp` switches. [`VSpace::free_page_tables`] releases only lower-half (`0..256`) user tables.
+
+#![allow(dead_code)]
+
+use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use cairn_abi::errno;
+
+use crate::arch::MapFlags;
+use crate::mm::frame::{self, PAGE_SIZE, PhysAddr};
+
+const PAGE_OFFSET_MASK: u64 = (PAGE_SIZE as u64) - 1;
+const SATP_PPN_MASK: u64 = 0x0000_0FFF_FFFF_FFFF;
+const PTE_PPN_MASK: u64 = 0x0000_0FFF_FFFF_FFFF;
+
+const SATP_MODE_SV39: u64 = 8;
+const SATP_MODE_SV48: u64 = 9;
+const SATP_MODE_SV57: u64 = 10;
+
+// Architectural RISC-V PTE flag bits (Sv39 / Sv48 / Sv57).
+const PTE_V: u64 = 1 << 0;
+const PTE_R: u64 = 1 << 1;
+const PTE_W: u64 = 1 << 2;
+const PTE_X: u64 = 1 << 3;
+const PTE_U: u64 = 1 << 4;
+const PTE_A: u64 = 1 << 6;
+const PTE_D: u64 = 1 << 7;
+const PTE_RWX: u64 = PTE_R | PTE_W | PTE_X;
+
+/// Boot-captured `satp` mode (`8 = Sv39`, `9 = Sv48`, `10 = Sv57`) and kernel root page table PA.
+static BOOT_SATP_MODE: AtomicU64 = AtomicU64::new(0);
+static KERNEL_ROOT_PA: AtomicU64 = AtomicU64::new(0);
+
+/// Active RISC-V virtual memory paging mode detected from `satp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PagingMode {
+    Sv39,
+    Sv48,
+    Sv57,
+}
+
+impl PagingMode {
+    #[inline]
+    const fn from_satp_mode(mode: u64) -> Self {
+        match mode {
+            SATP_MODE_SV39 => Self::Sv39,
+            SATP_MODE_SV48 => Self::Sv48,
+            SATP_MODE_SV57 => Self::Sv57,
+            _ => panic!("unsupported RISC-V satp paging mode"),
+        }
+    }
+
+    #[inline]
+    pub const fn satp_mode_bits(self) -> u64 {
+        match self {
+            Self::Sv39 => SATP_MODE_SV39,
+            Self::Sv48 => SATP_MODE_SV48,
+            Self::Sv57 => SATP_MODE_SV57,
+        }
+    }
+
+    #[inline]
+    pub const fn levels(self) -> usize {
+        match self {
+            Self::Sv39 => 3,
+            Self::Sv48 => 4,
+            Self::Sv57 => 5,
+        }
+    }
+
+    /// Exclusive upper bound of valid lower-half canonical user virtual addresses.
+    #[inline]
+    pub const fn user_va_limit(self) -> u64 {
+        match self {
+            Self::Sv39 => 1u64 << 38,
+            Self::Sv48 => 1u64 << 47,
+            Self::Sv57 => 1u64 << 56,
+        }
+    }
+}
+
+#[inline]
+fn read_satp() -> u64 {
+    let satp: u64;
+    unsafe {
+        asm!("csrr {0}, satp", out(reg) satp, options(nomem, nostack));
+    }
+    satp
+}
+
+/// Captures the active paging mode (`Sv39`/`Sv48`) and kernel root page table from `satp`.
+pub fn init() {
+    let satp = read_satp();
+    let mode = satp >> 60;
+    let root_pa = (satp & SATP_PPN_MASK) << 12;
+    let _ = PagingMode::from_satp_mode(mode);
+    BOOT_SATP_MODE.store(mode, Ordering::Release);
+    KERNEL_ROOT_PA.store(root_pa, Ordering::Release);
+}
+
+/// Returns the active paging mode (preferring boot-captured `satp.MODE`, or reading live `satp`).
+#[inline]
+pub fn active_mode() -> PagingMode {
+    let mode = BOOT_SATP_MODE.load(Ordering::Acquire);
+    if mode != 0 {
+        PagingMode::from_satp_mode(mode)
+    } else {
+        PagingMode::from_satp_mode(read_satp() >> 60)
+    }
+}
+
+#[inline]
+fn kernel_root_phys() -> PhysAddr {
+    let pa = KERNEL_ROOT_PA.load(Ordering::Acquire);
+    if pa != 0 {
+        PhysAddr(pa)
+    } else {
+        PhysAddr((read_satp() & SATP_PPN_MASK) << 12)
+    }
+}
+
+#[inline]
+fn table_slice_mut(pa: PhysAddr) -> &'static mut [u64; 512] {
+    unsafe { &mut *(frame::phys_to_virt(pa) as *mut [u64; 512]) }
+}
+
+#[inline]
+fn table_slice(pa: PhysAddr) -> &'static [u64; 512] {
+    unsafe { &*(frame::phys_to_virt(pa) as *const [u64; 512]) }
+}
+
+#[inline]
+fn pte_to_pa(pte: u64) -> PhysAddr {
+    PhysAddr(((pte >> 10) & PTE_PPN_MASK) << 12)
+}
+
+#[inline]
+fn pa_to_pte_ppn(pa: PhysAddr) -> u64 {
+    ((pa.0 >> 12) & PTE_PPN_MASK) << 10
+}
+
+#[inline]
+fn va_level_index(va: u64, level: usize) -> usize {
+    ((va >> (12 + level * 9)) & 0x1FF) as usize
+}
+
+#[inline]
+fn is_leaf(pte: u64) -> bool {
+    (pte & PTE_V) != 0 && (pte & PTE_RWX) != 0
+}
+
+#[inline]
+fn is_branch(pte: u64) -> bool {
+    (pte & PTE_V) != 0 && (pte & PTE_RWX) == 0
+}
+
+/// RISC-V 64-bit user address space (`satp` root + ASID, dynamic Sv39 / Sv48).
+pub struct VSpace {
+    pub root_phys: PhysAddr,
+    pub asid: u16,
+}
+
+impl VSpace {
+    /// Allocates a zeroed 4 KiB root page table and copies upper-half kernel entries (`256..512`)
+    /// from the active kernel root so the higher-half kernel and HHDM stay mapped across `satp` switches.
+    pub fn new(asid: u16) -> Option<Self> {
+        let root_phys = frame::alloc_frame()?;
+        let kernel_root = table_slice(kernel_root_phys());
+        let new_root = table_slice_mut(root_phys);
+
+        for i in 256..512 {
+            let entry = unsafe { (&raw const kernel_root[i]).read_volatile() };
+            unsafe {
+                (&raw mut new_root[i]).write_volatile(entry);
+            }
+        }
+
+        Some(Self { root_phys, asid })
+    }
+
+    #[inline]
+    pub const fn root_phys(&self) -> PhysAddr {
+        self.root_phys
+    }
+
+    #[inline]
+    pub const fn asid(&self) -> u16 {
+        self.asid
+    }
+
+    /// Maps a single 4 KiB physical frame `pa` at virtual address `va` with `flags`.
+    ///
+    /// Walks 3 levels (Sv39) or 4 levels (Sv48), allocating intermediate tables on demand,
+    /// writes a leaf PTE with `V | A | D | R/W/X/U` (never setting `X` on kernel-only pages
+    /// or `U` on kernel pages), and issues `sfence.vma` (plus `fence.i` for executable pages).
+    pub fn map_page(&mut self, va: u64, pa: PhysAddr, flags: MapFlags) -> Result<(), i64> {
+        let mode = active_mode();
+        if va >= mode.user_va_limit() || (va & PAGE_OFFSET_MASK) != 0 || !pa.is_aligned() {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let mut pte_flags = PTE_V | PTE_A | PTE_D;
+        if flags.contains(MapFlags::USER) {
+            pte_flags |= PTE_U;
+            if flags.contains(MapFlags::READ) {
+                pte_flags |= PTE_R;
+            }
+            if flags.contains(MapFlags::WRITE) {
+                // RISC-V reserves W=1, R=0; writable pages must also be readable.
+                pte_flags |= PTE_R | PTE_W;
+            }
+            if flags.contains(MapFlags::EXEC) {
+                pte_flags |= PTE_X;
+            }
+            if (pte_flags & PTE_RWX) == 0 {
+                return Err(errno::ERR_INVAL);
+            }
+        } else {
+            // Kernel-only page: never set U, and never set X.
+            pte_flags |= PTE_R;
+            if flags.contains(MapFlags::WRITE) {
+                pte_flags |= PTE_W;
+            }
+        }
+
+        let top_level = mode.levels() - 1;
+        let mut table_pa = self.root_phys;
+
+        // Walk from root level down to level 1, allocating missing intermediate tables.
+        for level in (1..=top_level).rev() {
+            let idx = va_level_index(va, level);
+            let table = table_slice_mut(table_pa);
+            let entry = unsafe { (&raw const table[idx]).read_volatile() };
+
+            if (entry & PTE_V) == 0 {
+                let next_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+                let branch = pa_to_pte_ppn(next_pa) | PTE_V;
+                unsafe {
+                    (&raw mut table[idx]).write_volatile(branch);
+                }
+                table_pa = next_pa;
+            } else if is_branch(entry) {
+                table_pa = pte_to_pa(entry);
+            } else {
+                // Superpage leaf encountered where a next-level table was expected.
+                return Err(errno::ERR_BUSY);
+            }
+        }
+
+        let l0_idx = va_level_index(va, 0);
+        let l0 = table_slice_mut(table_pa);
+        let pte = pa_to_pte_ppn(pa) | pte_flags;
+
+        unsafe {
+            (&raw mut l0[l0_idx]).write_volatile(pte);
+            asm!(
+                "sfence.vma {va}, {asid}",
+                va = in(reg) va,
+                asid = in(reg) self.asid as u64,
+                options(nomem, nostack),
+            );
+            if flags.contains(MapFlags::EXEC) {
+                asm!("fence.i", options(nomem, nostack));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Unmaps the 4 KiB page at `va`, issues `sfence.vma va, asid`, and returns the previous PA.
+    pub fn unmap_page(&mut self, va: u64) -> Option<PhysAddr> {
+        let mode = active_mode();
+        if va >= mode.user_va_limit() || (va & PAGE_OFFSET_MASK) != 0 {
+            return None;
+        }
+
+        let top_level = mode.levels() - 1;
+        let mut table_pa = self.root_phys;
+
+        for level in (1..=top_level).rev() {
+            let idx = va_level_index(va, level);
+            let table = table_slice(table_pa);
+            let entry = unsafe { (&raw const table[idx]).read_volatile() };
+            if !is_branch(entry) {
+                return None;
+            }
+            table_pa = pte_to_pa(entry);
+        }
+
+        let l0_idx = va_level_index(va, 0);
+        let l0 = table_slice_mut(table_pa);
+        let slot = &raw mut l0[l0_idx];
+        let entry = unsafe { slot.read_volatile() };
+        if !is_leaf(entry) {
+            return None;
+        }
+
+        let pa = pte_to_pa(entry);
+        unsafe {
+            slot.write_volatile(0);
+            asm!(
+                "sfence.vma {va}, {asid}",
+                va = in(reg) va,
+                asid = in(reg) self.asid as u64,
+                options(nomem, nostack),
+            );
+        }
+        Some(pa)
+    }
+
+    /// Translates a lower-half virtual address through this page table without mutating it.
+    pub fn translate(&self, va: u64) -> Option<PhysAddr> {
+        let mode = active_mode();
+        if va >= mode.user_va_limit() {
+            return None;
+        }
+
+        let top_level = mode.levels() - 1;
+        let mut table_pa = self.root_phys;
+
+        for level in (0..=top_level).rev() {
+            let idx = va_level_index(va, level);
+            let table = table_slice(table_pa);
+            let entry = unsafe { (&raw const table[idx]).read_volatile() };
+            if (entry & PTE_V) == 0 {
+                return None;
+            }
+            if is_leaf(entry) {
+                let shift = 12 + level * 9;
+                let offset_mask = (1u64 << shift) - 1;
+                let base = pte_to_pa(entry).0 & !offset_mask;
+                return Some(PhysAddr(base | (va & offset_mask)));
+            }
+            table_pa = pte_to_pa(entry);
+        }
+
+        None
+    }
+
+    /// Activates this `VSpace` on the current hart by loading `satp` and issuing `sfence.vma`.
+    pub fn activate(&self) {
+        let mode = active_mode().satp_mode_bits();
+        let satp = (mode << 60)
+            | ((self.asid as u64) << 44)
+            | ((self.root_phys.0 >> 12) & SATP_PPN_MASK);
+        unsafe {
+            asm!(
+                "csrw satp, {0}",
+                "sfence.vma",
+                in(reg) satp,
+                options(nomem, nostack),
+            );
+        }
+    }
+
+    /// Invalidates all TLB entries tagged with `asid`.
+    pub fn flush_asid(asid: u16) {
+        unsafe {
+            if asid == 0 {
+                asm!("sfence.vma", options(nomem, nostack));
+            } else {
+                asm!(
+                    "sfence.vma zero, {0}",
+                    in(reg) asid as u64,
+                    options(nomem, nostack),
+                );
+            }
+        }
+    }
+
+    /// Releases all lower-half (`0..256`) user intermediate page-table frames and the root frame
+    /// without touching the shared kernel upper-half (`256..512`) tables or mapped data frames.
+    pub fn free_page_tables(&mut self) {
+        if self.root_phys.is_null() {
+            return;
+        }
+
+        let top_level = active_mode().levels() - 1;
+        let root = table_slice(self.root_phys);
+        for &entry in &root[0..256] {
+            if is_branch(entry) {
+                free_subtree(pte_to_pa(entry), top_level - 1);
+            }
+        }
+
+        frame::free_frame(self.root_phys);
+        self.root_phys = PhysAddr::ZERO;
+    }
+}
+
+/// Recursively frees non-leaf page-table frames below the root table down to level 0.
+fn free_subtree(table_pa: PhysAddr, level: usize) {
+    if level > 0 {
+        let table = table_slice(table_pa);
+        for &entry in table.iter() {
+            if is_branch(entry) {
+                free_subtree(pte_to_pa(entry), level - 1);
+            }
+        }
+    }
+    frame::free_frame(table_pa);
+}

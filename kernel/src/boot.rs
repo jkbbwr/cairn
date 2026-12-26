@@ -205,10 +205,87 @@ pub static DTB_REQUEST: Request<DtbResponse> =
 pub static RSDP_REQUEST: Request<RsdpResponse> =
     Request::new([0xc5e77b6b397e7b43, 0x27637845accdcf3c], 0);
 
+#[repr(C)]
+pub struct MpInfo {
+    #[cfg(target_arch = "riscv64")]
+    pub processor_id: u64,
+    #[cfg(not(target_arch = "riscv64"))]
+    pub processor_id: u32,
+    #[cfg(target_arch = "x86_64")]
+    pub lapic_id: u32,
+    #[cfg(target_arch = "aarch64")]
+    pub _resvd0: u32,
+    #[cfg(target_arch = "aarch64")]
+    pub mpidr: u64,
+    #[cfg(target_arch = "riscv64")]
+    pub hartid: u64,
+    pub _resvd1: u64,
+    pub goto_addr: core::sync::atomic::AtomicPtr<()>,
+    pub extra_argument: core::sync::atomic::AtomicU64,
+}
+
+#[repr(C)]
+pub struct MpResponse {
+    pub revision: u64,
+    #[cfg(target_arch = "x86_64")]
+    pub flags: u32,
+    #[cfg(target_arch = "x86_64")]
+    pub bsp_id: u32,
+    #[cfg(not(target_arch = "x86_64"))]
+    pub flags: u64,
+    #[cfg(not(target_arch = "x86_64"))]
+    pub bsp_id: u64,
+    pub cpu_count: u64,
+    pub cpus: *const *const MpInfo,
+}
+
+impl MpResponse {
+    pub fn cpus(&self) -> impl Iterator<Item = &'static MpInfo> {
+        let count = self.cpu_count as usize;
+        let ptrs = self.cpus;
+        (0..count).map(move |i| unsafe { &**ptrs.add(i) })
+    }
+}
+
+#[repr(C)]
+pub struct MpRequest {
+    magic: [u64; 2],
+    id: [u64; 2],
+    revision: u64,
+    response: UnsafeCell<*const MpResponse>,
+    flags: u64,
+}
+unsafe impl Sync for MpRequest {}
+
+impl MpRequest {
+    const fn new(flags: u64) -> Self {
+        Self {
+            magic: COMMON_MAGIC,
+            id: [0x95a67b819a1b857e, 0xa0b61b723b6a73e0],
+            revision: 0,
+            response: UnsafeCell::new(null_mut()),
+            flags,
+        }
+    }
+
+    pub fn response(&self) -> Option<&'static MpResponse> {
+        let ptr = unsafe { self.response.get().read_volatile() };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { &*ptr })
+        }
+    }
+}
+
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 pub static MODULES_REQUEST: Request<ModulesResponse> =
     Request::new([0x3e7e279702be32af, 0xca1c4f3bd1280cee], 0);
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+pub static MP_REQUEST: MpRequest = MpRequest::new(0);
 
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
@@ -216,6 +293,7 @@ static REQUESTS_END: RequestsEndMarker =
     RequestsEndMarker([0xadc0e0531bb10d03, 0x9572709f31764c62]);
 
 /// Architecture-independent boot summary extracted from Limine responses.
+#[allow(dead_code)]
 pub struct BootInfo {
     pub hhdm_offset: u64,
     pub kernel_phys_base: u64,

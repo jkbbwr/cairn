@@ -21,6 +21,8 @@ use core::arch::{asm, global_asm};
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::Ordering;
 
+pub use crate::arch::UserExit;
+
 /// Trap reason returned by `run_el0_once` for a synchronous EL0 exception (`svc`, page fault, etc.).
 pub const TRAP_SYNC: u64 = 0;
 /// Trap reason returned by `run_el0_once` when an IRQ preempted EL0 (GICv3 IRQ already handled).
@@ -72,34 +74,6 @@ impl UserContext {
     pub fn set_return(&mut self, value: i64) {
         self.x[0] = value as u64;
     }
-}
-
-/// Decoded reason why EL0 execution returned to the EL1 microkernel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UserExit {
-    /// EL0 invoked `svc #0` (`ring_enter(flags, min_complete, deadline_ns)`).
-    RingEnter {
-        flags: u64,
-        min_complete: u64,
-        deadline_ns: u64,
-    },
-    /// A timer or external IRQ preempted EL0 (already acknowledged and EOI'd).
-    Irq,
-    /// EL0 triggered an instruction or data abort (page fault).
-    PageFault {
-        far: u64,
-        pc: u64,
-        esr: u64,
-        is_write: bool,
-        is_exec: bool,
-    },
-    /// Any other EL0 synchronous exception, FIQ, or SError.
-    Exception {
-        ec: u64,
-        esr: u64,
-        elr: u64,
-        far: u64,
-    },
 }
 
 global_asm!(

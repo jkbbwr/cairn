@@ -7,10 +7,7 @@
 //! TTBR0 walk initialization.
 
 use core::arch::asm;
-use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
-
-use cairn_abi::errno;
-
+use crate::arch::MapFlags;
 use crate::mm::frame::{self, PAGE_SIZE, PhysAddr};
 
 /// Exclusive upper bound of valid 48-bit `TTBR0_EL1` user virtual addresses.
@@ -50,80 +47,7 @@ const TCR_TTBR0_MASK: u64 = 0xFFFF | (1 << 22);
 const TCR_TTBR0_VALUE: u64 =
     TCR_T0SZ_48BIT | TCR_EPD0_ENABLE | TCR_IRGN0_WBWA | TCR_ORGN0_WBWA | TCR_SH0_ISH | TCR_TG0_4K | TCR_A1_TTBR0;
 
-/// Page mapping permissions and memory-type bitflags.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct MapFlags(u32);
-
-impl MapFlags {
-    pub const NONE: Self = Self(0);
-    pub const READ: Self = Self(1 << 0);
-    pub const WRITE: Self = Self(1 << 1);
-    pub const EXEC: Self = Self(1 << 2);
-    pub const USER: Self = Self(1 << 3);
-    pub const DEVICE: Self = Self(1 << 4);
-
-    #[inline]
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-
-    #[inline]
-    pub const fn from_bits_truncate(bits: u32) -> Self {
-        Self(bits & (Self::READ.0 | Self::WRITE.0 | Self::EXEC.0 | Self::USER.0 | Self::DEVICE.0))
-    }
-
-    #[inline]
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
-
-    #[inline]
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    #[inline]
-    pub const fn intersection(self, other: Self) -> Self {
-        Self(self.0 & other.0)
-    }
-
-    #[inline]
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-}
-
-impl BitOr for MapFlags {
-    type Output = Self;
-
-    #[inline]
-    fn bitor(self, rhs: Self) -> Self {
-        Self(self.0 | rhs.0)
-    }
-}
-
-impl BitOrAssign for MapFlags {
-    #[inline]
-    fn bitor_assign(&mut self, rhs: Self) {
-        self.0 |= rhs.0;
-    }
-}
-
-impl BitAnd for MapFlags {
-    type Output = Self;
-
-    #[inline]
-    fn bitand(self, rhs: Self) -> Self {
-        Self(self.0 & rhs.0)
-    }
-}
-
-impl BitAndAssign for MapFlags {
-    #[inline]
-    fn bitand_assign(&mut self, rhs: Self) {
-        self.0 &= rhs.0;
-    }
-}
+use cairn_abi::errno;
 
 /// Ensures `TCR_EL1` is configured for 48-bit 4 KiB `TTBR0_EL1` translation walks
 /// with `EPD0 = 0`, `A1 = 0`, and 16-bit ASIDs when hardware supports them.

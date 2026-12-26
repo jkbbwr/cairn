@@ -170,6 +170,8 @@ extern "C" fn el1_irq_handler(_tf: &mut TrapFrame) {
     if intid < 1020 {
         if intid == super::timer::TIMER_PPI_INTID {
             super::timer::handle_irq();
+        } else if intid == super::smp::IPI_SGI_INTID {
+            super::smp::handle_ipi();
         }
         super::gic::eoi_irq(intid);
     }

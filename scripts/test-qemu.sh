@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MODE="${1:-all}"
+LIMINE_DIR="$ROOT_DIR/build/limine"
+LIMINE_BRANCH="v9.x-binary"
+
+mkdir -p "$ROOT_DIR/build"
+
+if [[ ! -d "$LIMINE_DIR" ]]; then
+    echo "[cairn] Fetching Limine ($LIMINE_BRANCH)..."
+    git clone --depth=1 --branch="$LIMINE_BRANCH" https://github.com/limine-bootloader/limine.git "$LIMINE_DIR"
+fi
+
+run_arch() {
+    local ARCH="$1"
+    local TARGET EFI_SRC EFI_DST EDK2_FW
+    local K_RUSTFLAGS=""
+    local U_RUSTFLAGS=""
+
+    case "$ARCH" in
+        aarch64)
+            TARGET="aarch64-unknown-none"
+            EFI_SRC="$LIMINE_DIR/BOOTAA64.EFI"
+            EFI_DST="BOOTAA64.EFI"
+            EDK2_FW="/opt/homebrew/share/qemu/edk2-aarch64-code.fd"
+            ;;
+        x86_64)
+            TARGET="x86_64-unknown-none"
+            EFI_SRC="$LIMINE_DIR/BOOTX64.EFI"
+            EFI_DST="BOOTX64.EFI"
+            EDK2_FW="/opt/homebrew/share/qemu/edk2-x86_64-code.fd"
+            K_RUSTFLAGS="-C relocation-model=static -C code-model=kernel"
+            U_RUSTFLAGS="-C relocation-model=static"
+            ;;
+        riscv64)
+            TARGET="riscv64gc-unknown-none-elf"
+            EFI_SRC="$LIMINE_DIR/BOOTRISCV64.EFI"
+            EFI_DST="BOOTRISCV64.EFI"
+            EDK2_FW="/opt/homebrew/share/qemu/edk2-riscv-code.fd"
+            ;;
+        *)
+            echo "Unsupported arch: $ARCH" >&2
+            exit 1
+            ;;
+    esac
+
+    echo ""
+    echo "============================================================"
+    echo "[cairn-test] Building & testing arch=$ARCH ($TARGET)"
+    echo "============================================================"
+
+    if [[ -n "$K_RUSTFLAGS" ]]; then
+        RUSTFLAGS="$K_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel --target "$TARGET"
+        RUSTFLAGS="$U_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-init -p cairn-ping -p cairn-pong --target "$TARGET"
+    else
+        cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong --target "$TARGET"
+    fi
+
+    local BIN_DIR="$ROOT_DIR/target/$TARGET/debug"
+    local ESP_DIR="$ROOT_DIR/build/esp-$ARCH"
+    local LOG_FILE="$ROOT_DIR/build/test-$ARCH.log"
+    rm -rf "$ESP_DIR"
+    mkdir -p "$ESP_DIR/EFI/BOOT" "$ESP_DIR/boot/limine"
+
+    cp "$EFI_SRC" "$ESP_DIR/EFI/BOOT/$EFI_DST"
+    cp "$BIN_DIR/cairn-kernel" "$ESP_DIR/boot/cairn-kernel.elf"
+    cp "$BIN_DIR/init" "$ESP_DIR/boot/init.elf"
+    cp "$BIN_DIR/ping" "$ESP_DIR/boot/ping.elf"
+    cp "$BIN_DIR/pong" "$ESP_DIR/boot/pong.elf"
+
+    cat > "$ESP_DIR/boot/limine/limine.conf" <<'EOF'
+timeout: 0
+serial: yes
+
+/Cairn
+    protocol: limine
+    path: boot():/boot/cairn-kernel.elf
+    module_path: boot():/boot/init.elf
+    module_path: boot():/boot/ping.elf
+    module_path: boot():/boot/pong.elf
+EOF
+
+    local QEMU_CMD=()
+    case "$ARCH" in
+        aarch64)
+            QEMU_CMD=(
+                qemu-system-aarch64
+                -M virt,gic-version=3,iommu=smmuv3
+                -cpu cortex-a72
+                -smp 2
+                -m 256M
+                -display none
+                -serial stdio
+                -bios "$EDK2_FW"
+                -drive "format=raw,file=fat:rw:$ESP_DIR,if=none,id=esp"
+                -device virtio-blk-pci,drive=esp
+            )
+            ;;
+        x86_64)
+            QEMU_CMD=(
+                qemu-system-x86_64
+                -M q35
+                -cpu qemu64,+fsgsbase
+                -m 256M
+                -display none
+                -serial stdio
+                -no-reboot
+                -drive "if=pflash,format=raw,readonly=on,file=$EDK2_FW"
+                -drive "format=raw,file=fat:rw:$ESP_DIR,if=none,id=esp"
+                -device virtio-blk-pci,drive=esp
+            )
+            ;;
+        riscv64)
+            local RISCV_VARS="$ROOT_DIR/build/edk2-riscv-vars.fd"
+            cp /opt/homebrew/share/qemu/edk2-riscv-vars.fd "$RISCV_VARS"
+            QEMU_CMD=(
+                qemu-system-riscv64
+                -M virt
+                -m 256M
+                -display none
+                -serial stdio
+                -drive "if=pflash,format=raw,readonly=on,file=$EDK2_FW"
+                -drive "if=pflash,format=raw,file=$RISCV_VARS"
+                -drive "format=raw,file=fat:rw:$ESP_DIR,if=none,id=esp"
+                -device virtio-blk-pci,drive=esp
+            )
+            ;;
+    esac
+
+    set +e
+    "${QEMU_CMD[@]}" 2>&1 | tee "$LOG_FILE"
+    local QEMU_RC="${PIPESTATUS[0]}"
+    set -e
+
+    if ! grep -q "\[TEST-SUMMARY\]" "$LOG_FILE"; then
+        echo "[cairn-test] FAIL ($ARCH): missing [TEST-SUMMARY] in serial output (qemu rc=$QEMU_RC)" >&2
+        return 1
+    fi
+    if grep -q "\[TEST\].*FAIL" "$LOG_FILE"; then
+        echo "[cairn-test] FAIL ($ARCH): one or more userspace tests failed" >&2
+        return 1
+    fi
+    if ! grep -q "\[TEST-SUMMARY\] passed=[1-9][0-9]* failed=0" "$LOG_FILE"; then
+        echo "[cairn-test] FAIL ($ARCH): summary did not report failed=0" >&2
+        return 1
+    fi
+    echo "[cairn-test] PASS ($ARCH): $(grep '\[TEST-SUMMARY\]' "$LOG_FILE" | tail -n 1)"
+}
+
+if [[ "$MODE" == "all" ]]; then
+    echo "[cairn-test] Running host unit tests (cargo test)..."
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml"
+    run_arch aarch64
+    run_arch x86_64
+    run_arch riscv64
+    echo ""
+    echo "[cairn-test] ALL HOST TESTS + AARCH64 (SMP+SQPOLL) + X86_64 + RISCV64 PASSED!"
+else
+    run_arch "$MODE"
+fi

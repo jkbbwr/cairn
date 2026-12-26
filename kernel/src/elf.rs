@@ -2,7 +2,8 @@
 
 use cairn_abi::errno;
 
-use crate::arch::aarch64::vspace::{MapFlags, VSpace};
+use crate::arch::MapFlags;
+use crate::arch::vspace::VSpace;
 use crate::mm::frame::{self, PAGE_SIZE};
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];

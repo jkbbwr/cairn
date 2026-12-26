@@ -1,0 +1,84 @@
+//! x86_64 HAL backend (QEMU `q35`, COM1 `0x3F8`, GDT/TSS/IDT, Local APIC, `IA32_GS_BASE`,
+//! 4-level PML4 paging, Ring-3 `iretq` + `syscall`).
+
+pub mod apic;
+pub mod cpu;
+pub mod gdt_idt;
+pub mod serial;
+pub mod user;
+pub mod vspace;
+
+use core::arch::global_asm;
+use core::mem::size_of;
+
+pub const ARCH_NAME: &str = "x86_64";
+
+pub use apic::timer_freq_hz;
+pub use cpu::{current_cpu, disable_interrupts, enable_interrupts, shutdown, wait_for_interrupt};
+#[allow(unused_imports)]
+pub use cpu::shutdown_with_code;
+pub use serial::console_write_byte;
+
+/// 64 KiB 16-byte-aligned early boot stack for BSP.
+#[repr(C, align(16))]
+struct BootStack([u8; 64 * 1024]);
+
+#[unsafe(no_mangle)]
+static mut BOOT_STACK: BootStack = BootStack([0; 64 * 1024]);
+
+global_asm!(
+    ".section .text._start, \"ax\"",
+    ".global _start",
+    "_start:",
+    // Mask interrupts and clear DF before entering Rust.
+    "cli",
+    "cld",
+    // Enable SSE/FXSR (CR0: clear EM[2], set MP[1]; CR4: set OSFXSR[9] | OSXMMEXCPT[10])
+    // so compiler-emitted SSE2 instructions never trigger #UD.
+    "mov rax, cr0",
+    "and ax, 0xfffb",
+    "or  ax, 0x0002",
+    "mov cr0, rax",
+    "mov rax, cr4",
+    "or  ax, 0x0600",
+    "mov cr4, rax",
+    // Switch onto our own 64 KiB 16-byte-aligned kernel boot stack.
+    "lea rsp, [rip + BOOT_STACK]",
+    "add rsp, 65536",
+    "and rsp, -16",
+    // Clear frame pointer and enter Rust kernel main.
+    "xor rbp, rbp",
+    "call kmain",
+    "1: cli",
+    "hlt",
+    "jmp 1b",
+);
+
+/// Initializes COM1 serial, GDT/TSS/IDT, per-CPU `IA32_GS_BASE`, `EFER.NXE` + kernel PML4
+/// tracking, `SYSCALL` MSRs, and records HHDM for the Local APIC.
+pub fn early_init(hhdm_offset: u64, kernel_phys_base: u64, kernel_virt_base: u64) {
+    let _ = (kernel_phys_base, kernel_virt_base);
+    serial::init();
+
+    let boot_stack_top = (&raw const BOOT_STACK as u64) + (size_of::<BootStack>() as u64);
+    gdt_idt::init(boot_stack_top);
+
+    // Must run after GDT segment reload so `mov gs, ax` does not clear `IA32_GS_BASE`.
+    cpu::init_bsp();
+    vspace::init();
+    user::init_syscall();
+    apic::set_hhdm_offset(hhdm_offset);
+}
+
+/// Masks the legacy 8259 PIC, enables the Local APIC, and starts the periodic APIC timer.
+pub fn init_irq_and_timer() {
+    apic::init();
+}
+
+pub fn online_cpu_count() -> u32 {
+    1
+}
+
+pub fn start_secondary_cpus(_ap_entry: fn(u32) -> !) -> u32 {
+    0
+}

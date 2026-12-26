@@ -1,0 +1,378 @@
+#![allow(dead_code)]
+//! x86_64 Ring-3 user-mode transition (`iretq`) and `syscall` (`ring_enter`) trap interface.
+//!
+//! Uses `iretq` uniformly for initial Ring-3 entry, `syscall` return, and IRQ preemption
+//! resume so all 16 GPRs, `rip`, `rsp`, and `rflags` are preserved without `rcx`/`r11`
+//! clobber hazards on asynchronous preemption.
+
+use core::arch::global_asm;
+use core::mem::{offset_of, size_of};
+use core::sync::atomic::Ordering;
+
+use super::cpu::{
+    EFER_NXE, EFER_SCE, IA32_CSTAR, IA32_EFER, IA32_LSTAR, IA32_SFMASK, IA32_STAR, rdmsr, wrmsr,
+};
+pub use crate::arch::UserExit;
+
+const TRAP_SYSCALL: u64 = 0;
+const TRAP_IRQ: u64 = 1;
+const TRAP_EXCEPTION: u64 = 2;
+
+/// Page fault exception vector (`#PF`).
+const VEC_PAGE_FAULT: u64 = 14;
+/// `#PF` error code bit 1: write access caused the fault.
+const PF_ERR_WRITE: u64 = 1 << 1;
+/// `#PF` error code bit 4: instruction fetch caused the fault.
+const PF_ERR_EXEC: u64 = 1 << 4;
+
+/// `RFLAGS` bits cleared by hardware on `syscall`: TF(8) | IF(9) | DF(10) | NT(14).
+const SYSCALL_RFLAGS_MASK: u64 = 0x4700;
+
+/// Full Ring-3 x86_64 architectural register context saved/restored across `iretq`,
+/// `syscall`, and Ring-3 interrupts/exceptions.
+#[repr(C)]
+#[derive(Clone, Debug)]
+pub struct UserContext {
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rip: u64,
+    pub rsp: u64,
+    pub rflags: u64,
+    pub trap_vector: u64,
+    pub trap_error: u64,
+    pub trap_cr2: u64,
+}
+
+const _: () = {
+    assert!(offset_of!(UserContext, rax) == 0);
+    assert!(offset_of!(UserContext, rbx) == 8);
+    assert!(offset_of!(UserContext, rcx) == 16);
+    assert!(offset_of!(UserContext, rdx) == 24);
+    assert!(offset_of!(UserContext, rsi) == 32);
+    assert!(offset_of!(UserContext, rdi) == 40);
+    assert!(offset_of!(UserContext, rbp) == 48);
+    assert!(offset_of!(UserContext, r8) == 56);
+    assert!(offset_of!(UserContext, r9) == 64);
+    assert!(offset_of!(UserContext, r10) == 72);
+    assert!(offset_of!(UserContext, r11) == 80);
+    assert!(offset_of!(UserContext, r12) == 88);
+    assert!(offset_of!(UserContext, r13) == 96);
+    assert!(offset_of!(UserContext, r14) == 104);
+    assert!(offset_of!(UserContext, r15) == 112);
+    assert!(offset_of!(UserContext, rip) == 120);
+    assert!(offset_of!(UserContext, rsp) == 128);
+    assert!(offset_of!(UserContext, rflags) == 136);
+    assert!(offset_of!(UserContext, trap_vector) == 144);
+    assert!(offset_of!(UserContext, trap_error) == 152);
+    assert!(offset_of!(UserContext, trap_cr2) == 160);
+    assert!(size_of::<UserContext>() == 168);
+};
+
+impl UserContext {
+    /// Creates an initial Ring-3 context with `IF=1` (`rflags = 0x202`), `arg0` in `rdi`,
+    /// and `rsp` positioned at `(stack_top_va & !0xF) - 8` so `extern "C" fn _start`
+    /// observes the SysV x86_64 function-entry stack alignment (`rsp % 16 == 8`).
+    pub const fn new(entry_va: u64, stack_top_va: u64, arg0: u64) -> Self {
+        let aligned_rsp = (stack_top_va & !0xFu64).saturating_sub(8);
+        Self {
+            rax: 0,
+            rbx: 0,
+            rcx: 0,
+            rdx: 0,
+            rsi: 0,
+            rdi: arg0,
+            rbp: 0,
+            r8: 0,
+            r9: 0,
+            r10: 0,
+            r11: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            rip: entry_va,
+            rsp: aligned_rsp,
+            rflags: 0x0202,
+            trap_vector: 0,
+            trap_error: 0,
+            trap_cr2: 0,
+        }
+    }
+
+    /// Sets the `ring_enter` return value delivered to Ring 3 in `rax`.
+    #[inline]
+    pub fn set_return(&mut self, value: i64) {
+        self.rax = value as u64;
+    }
+}
+
+/// Configures `IA32_EFER`, `IA32_STAR`, `IA32_LSTAR`, `IA32_CSTAR`, and `IA32_SFMASK`
+/// for 64-bit Ring-3 `syscall` transitions into `cairn_syscall_entry`.
+pub fn init_syscall() {
+    // GDT selectors:
+    //   Kernel CS = 0x08, Kernel DS = 0x10 -> STAR[47:32] = 0x0008
+    //   User DS = 0x18|3 (0x1B), User CS = 0x20|3 (0x23) -> STAR[63:48] = 0x0010
+    //   (SYSRET loads CS = (STAR[63:48] + 16) | 3 = 0x23, SS = (STAR[63:48] + 8) | 3 = 0x1B)
+    let star: u64 = (0x0010u64 << 48) | (0x0008u64 << 32);
+    let lstar: u64 = cairn_syscall_entry as *const () as u64;
+
+    unsafe {
+        let efer = rdmsr(IA32_EFER);
+        wrmsr(IA32_EFER, efer | EFER_SCE | EFER_NXE);
+        wrmsr(IA32_STAR, star);
+        wrmsr(IA32_LSTAR, lstar);
+        wrmsr(IA32_CSTAR, 0);
+        wrmsr(IA32_SFMASK, SYSCALL_RFLAGS_MASK);
+    }
+}
+
+global_asm!(
+    ".section .text, \"ax\"",
+    // extern "C" fn cairn_run_user_once(ctx: *mut UserContext) -> u64
+    //   rdi = ctx
+    ".balign 16",
+    ".global cairn_run_user_once",
+    "cairn_run_user_once:",
+    // Save caller RFLAGS and mask interrupts during the kernel <-> Ring-3 transition.
+    "    pushfq",
+    "    cli",
+    // Save callee-saved kernel registers.
+    // On entry RSP % 16 == 8; pushfq + 6 pushes = 7 * 8 = 56 bytes -> RSP % 16 == 0!
+    "    push rbx",
+    "    push rbp",
+    "    push r12",
+    "    push r13",
+    "    push r14",
+    "    push r15",
+
+    // Preserve ctx in callee-saved rbx and record kernel_rsp + active_user_ctx in CpuLocal.
+    "    mov rbx, rdi",
+    "    mov gs:[72], rsp",         // CpuLocal::kernel_rsp
+    "    mov gs:[88], rbx",         // CpuLocal::active_user_ctx
+
+    // Point TSS.rsp0 to this exact 16-byte-aligned kernel_rsp so Ring-3 IRQs/faults land here.
+    "    mov rdi, rsp",
+    "    call cairn_set_tss_rsp0",
+
+    // Build iretq frame on the kernel stack: [SS, RSP, RFLAGS, CS, RIP].
+    // Sanitize RFLAGS: keep user flags (CF,PF,AF,ZF,SF,DF,OF,AC,ID), force IF=1 and bit 1=1.
+    "    mov rax, [rbx + 136]",
+    "    and rax, 0x00254dd5",
+    "    or  rax, 0x00000202",
+    "    push 0x1b",                // USER_DS (0x18 | 3)
+    "    push qword ptr [rbx + 128]", // ctx.rsp
+    "    push rax",                 // sanitized ctx.rflags
+    "    push 0x23",                // USER_CS (0x20 | 3)
+    "    push qword ptr [rbx + 120]", // ctx.rip
+
+    // Restore all 15 user GPRs from ctx (rbx last).
+    "    mov rax, [rbx + 0]",
+    "    mov rcx, [rbx + 16]",
+    "    mov rdx, [rbx + 24]",
+    "    mov rsi, [rbx + 32]",
+    "    mov rdi, [rbx + 40]",
+    "    mov rbp, [rbx + 48]",
+    "    mov r8,  [rbx + 56]",
+    "    mov r9,  [rbx + 64]",
+    "    mov r10, [rbx + 72]",
+    "    mov r11, [rbx + 80]",
+    "    mov r12, [rbx + 88]",
+    "    mov r13, [rbx + 96]",
+    "    mov r14, [rbx + 104]",
+    "    mov r15, [rbx + 112]",
+    "    mov rbx, [rbx + 8]",
+
+    // Switch GS_BASE to user GS and enter Ring 3.
+    "    swapgs",
+    "    iretq",
+
+    // Ring-3 `syscall` entry trampoline (`IA32_LSTAR`).
+    // Hardware sets: RCX = user RIP, R11 = user RFLAGS, IF = 0, DF = 0, CS = 0x08, SS = 0x10.
+    // RSP still holds user RSP; RDI/RSI/RDX hold ring_enter(flags, min_complete, deadline_ns).
+    ".balign 16",
+    ".global cairn_syscall_entry",
+    "cairn_syscall_entry:",
+    "    swapgs",
+    "    cld",
+    "    mov gs:[80], rsp",         // save user RSP without clobbering any GPR
+    "    mov rsp, gs:[72]",         // restore kernel_rsp (16-byte aligned)
+
+    "    push rax",
+    "    mov rax, gs:[88]",         // rax = ctx (*mut UserContext)
+    "    mov [rax + 8],   rbx",
+    "    mov [rax + 16],  rcx",
+    "    mov [rax + 24],  rdx",
+    "    mov [rax + 32],  rsi",
+    "    mov [rax + 40],  rdi",
+    "    mov [rax + 48],  rbp",
+    "    mov [rax + 56],  r8",
+    "    mov [rax + 64],  r9",
+    "    mov [rax + 72],  r10",
+    "    mov [rax + 80],  r11",
+    "    mov [rax + 88],  r12",
+    "    mov [rax + 96],  r13",
+    "    mov [rax + 104], r14",
+    "    mov [rax + 112], r15",
+    "    mov [rax + 120], rcx",     // ctx.rip = RCX (return RIP after syscall)
+    "    mov [rax + 136], r11",     // ctx.rflags = R11 (saved user RFLAGS)
+    "    mov rcx, gs:[80]",
+    "    mov [rax + 128], rcx",     // ctx.rsp = user RSP
+    "    pop rcx",                  // recover user RAX (rsp back to kernel_rsp)
+    "    mov [rax + 0],   rcx",
+    "    mov qword ptr [rax + 144], 0",
+    "    mov qword ptr [rax + 152], 0",
+    "    mov qword ptr [rax + 160], 0",
+    "    mov qword ptr gs:[88], 0", // clear active_user_ctx
+
+    // Return TRAP_SYSCALL (0) to cairn_run_user_once's caller.
+    "    xor eax, eax",
+    "    pop r15",
+    "    pop r14",
+    "    pop r13",
+    "    pop r12",
+    "    pop rbp",
+    "    pop rbx",
+    "    popfq",
+    "    ret",
+
+    // Ring-3 interrupt / exception exit trampoline jumped to from `cairn_isr_common`
+    // when `(saved_cs & 3) == 3`. All 16 user GPRs are untouched on entry!
+    // Stack layout on entry:
+    //   [rsp + 0]  = vector
+    //   [rsp + 8]  = error_code
+    //   [rsp + 16] = user_rip
+    //   [rsp + 24] = user_cs
+    //   [rsp + 32] = user_rflags
+    //   [rsp + 40] = user_rsp
+    //   [rsp + 48] = user_ss
+    ".balign 16",
+    ".global cairn_user_trap_from_isr",
+    "cairn_user_trap_from_isr:",
+    "    swapgs",
+    "    cld",
+    "    push rax",
+    "    mov rax, gs:[88]",         // rax = ctx (*mut UserContext)
+    "    mov [rax + 8],   rbx",
+    "    mov [rax + 16],  rcx",
+    "    mov [rax + 24],  rdx",
+    "    mov [rax + 32],  rsi",
+    "    mov [rax + 40],  rdi",
+    "    mov [rax + 48],  rbp",
+    "    mov [rax + 56],  r8",
+    "    mov [rax + 64],  r9",
+    "    mov [rax + 72],  r10",
+    "    mov [rax + 80],  r11",
+    "    mov [rax + 88],  r12",
+    "    mov [rax + 96],  r13",
+    "    mov [rax + 104], r14",
+    "    mov [rax + 112], r15",
+    "    pop rcx",                  // recover user RAX (rsp back to ISR frame)
+    "    mov [rax + 0],   rcx",
+
+    // Save hardware-pushed RIP, RSP, RFLAGS, vector, error_code, and CR2.
+    "    mov rcx, [rsp + 16]",
+    "    mov [rax + 120], rcx",     // ctx.rip
+    "    mov rcx, [rsp + 40]",
+    "    mov [rax + 128], rcx",     // ctx.rsp
+    "    mov rcx, [rsp + 32]",
+    "    mov [rax + 136], rcx",     // ctx.rflags
+    "    mov rbx, [rsp + 0]",       // rbx = vector (callee-saved across optional IRQ call)
+    "    mov [rax + 144], rbx",     // ctx.trap_vector
+    "    mov rcx, [rsp + 8]",
+    "    mov [rax + 152], rcx",     // ctx.trap_error
+    "    mov rcx, cr2",
+    "    mov [rax + 160], rcx",     // ctx.trap_cr2
+    "    mov qword ptr gs:[88], 0", // clear active_user_ctx
+
+    // Restore 16-byte-aligned kernel_rsp before invoking Rust or returning.
+    "    mov rsp, gs:[72]",
+
+    // Hardware IRQs have vector >= 32; CPU exceptions have vector < 32.
+    "    cmp rbx, 32",
+    "    jb 2f",
+    "    mov rdi, rbx",
+    "    call cairn_handle_user_irq",
+    "    mov eax, 1",               // TRAP_IRQ
+    "    jmp 3f",
+
+    "2:",
+    "    mov eax, 2",               // TRAP_EXCEPTION
+
+    "3:",
+    "    pop r15",
+    "    pop r14",
+    "    pop r13",
+    "    pop r12",
+    "    pop rbp",
+    "    pop rbx",
+    "    popfq",
+    "    ret",
+);
+
+unsafe extern "C" {
+    fn cairn_run_user_once(ctx: *mut UserContext) -> u64;
+    fn cairn_syscall_entry();
+}
+
+/// Handles a hardware IRQ (vector >= 32) that preempted Ring 3 before returning `TRAP_IRQ`.
+#[unsafe(no_mangle)]
+extern "C" fn cairn_handle_user_irq(vector: u64) {
+    let vec = vector as u8;
+    if vec == super::apic::SPURIOUS_VECTOR {
+        return;
+    }
+
+    let cpu = super::cpu::current_cpu();
+    cpu.irq_nesting.fetch_add(1, Ordering::Relaxed);
+    if vec == super::apic::TIMER_VECTOR {
+        super::apic::handle_timer_irq();
+    } else {
+        super::apic::eoi();
+    }
+    cpu.irq_nesting.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// Enters Ring 3 using `ctx`, runs until the next `syscall`, IRQ preemption, or fault,
+/// saves full Ring-3 state back into `ctx`, and returns the decoded `UserExit`.
+///
+/// # Safety
+/// - The target `VSpace` must already be active in `CR3`.
+/// - GDT/TSS/IDT, `IA32_GS_BASE`, and `SYSCALL` MSRs must be initialized via `early_init`.
+pub unsafe fn run_user(ctx: &mut UserContext) -> UserExit {
+    let trap_kind = unsafe { cairn_run_user_once(ctx as *mut UserContext) };
+
+    match trap_kind {
+        TRAP_SYSCALL => UserExit::RingEnter {
+            flags: ctx.rdi,
+            min_complete: ctx.rsi,
+            deadline_ns: ctx.rdx,
+        },
+        TRAP_IRQ => UserExit::Irq,
+        TRAP_EXCEPTION if ctx.trap_vector == VEC_PAGE_FAULT => UserExit::PageFault {
+            far: ctx.trap_cr2,
+            pc: ctx.rip,
+            esr: ctx.trap_error,
+            is_write: (ctx.trap_error & PF_ERR_WRITE) != 0,
+            is_exec: (ctx.trap_error & PF_ERR_EXEC) != 0,
+        },
+        _ => UserExit::Exception {
+            ec: ctx.trap_vector,
+            esr: ctx.trap_error,
+            elr: ctx.rip,
+            far: ctx.trap_cr2,
+        },
+    }
+}

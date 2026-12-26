@@ -3,6 +3,7 @@
 pub mod cpu;
 pub mod gic;
 pub mod mm;
+pub mod smp;
 pub mod timer;
 pub mod uart;
 pub mod user;
@@ -14,8 +15,13 @@ use core::arch::global_asm;
 pub const ARCH_NAME: &str = "aarch64";
 
 pub use cpu::{current_cpu, disable_interrupts, enable_interrupts, shutdown, wait_for_interrupt};
+pub use smp::{online_cpu_count, start_secondary_cpus};
 pub use timer::timer_freq_hz;
 pub use uart::console_write_byte;
+
+pub fn shutdown_with_code(_code: u32) -> ! {
+    shutdown()
+}
 
 /// 64 KiB 16-byte-aligned early boot stack for BSP.
 #[repr(C, align(16))]
@@ -51,7 +57,7 @@ global_asm!(
 
 /// Initializes Device-nGnRnE MMIO, early PL011 serial, per-CPU `TPIDR_EL1`, and EL1 vectors.
 pub fn early_init(hhdm_offset: u64, kernel_phys_base: u64, kernel_virt_base: u64) {
-    cpu::init_bsp();
+    smp::init_bsp_cpu();
     mm::init_early_mmio(hhdm_offset, kernel_phys_base, kernel_virt_base);
     uart::init();
     vectors::install();
