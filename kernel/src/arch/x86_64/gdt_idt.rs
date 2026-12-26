@@ -16,18 +16,20 @@ use core::mem::size_of;
 use core::ptr::addr_of_mut;
 use core::sync::atomic::Ordering;
 
+use crate::arch::MAX_CPUS;
+
 pub const KERNEL_CS: u16 = 0x08;
 pub const KERNEL_DS: u16 = 0x10;
 pub const USER_DS: u16 = 0x18 | 3; // 0x1B
 pub const USER_CS: u16 = 0x20 | 3; // 0x23
 pub const TSS_SEL: u16 = 0x28;
 
-/// Dedicated 16 KiB IST1 stack for `#DF` (Double Fault, vector 8).
+/// Dedicated 16 KiB IST1 stack for `#DF` (Double Fault, vector 8) per physical CPU.
 #[repr(C, align(16))]
 struct DoubleFaultStack([u8; 16 * 1024]);
 
-static DF_STACK: SyncCell<DoubleFaultStack> =
-    SyncCell(UnsafeCell::new(DoubleFaultStack([0; 16 * 1024])));
+static DF_STACKS: SyncCell<[DoubleFaultStack; MAX_CPUS]> =
+    SyncCell(UnsafeCell::new([const { DoubleFaultStack([0; 16 * 1024]) }; MAX_CPUS]));
 
 struct SyncCell<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for SyncCell<T> {}
@@ -68,10 +70,7 @@ impl Tss64 {
     }
 }
 
-#[repr(C, align(16))]
-struct GdtTable([u64; 7]);
-
-static GDT: SyncCell<GdtTable> = SyncCell(UnsafeCell::new(GdtTable([
+const BASE_GDT_ENTRIES: [u64; 7] = [
     0x0000_0000_0000_0000, // 0x00: Null
     0x00AF_9A00_0000_FFFF, // 0x08: Kernel 64-bit Code (P=1, DPL=0, L=1)
     0x00CF_9200_0000_FFFF, // 0x10: Kernel Data (P=1, DPL=0)
@@ -79,9 +78,16 @@ static GDT: SyncCell<GdtTable> = SyncCell(UnsafeCell::new(GdtTable([
     0x00AF_FA00_0000_FFFF, // 0x20: User 64-bit Code (P=1, DPL=3, L=1) -> 0x23
     0x0000_0000_0000_0000, // 0x28: TSS low  (filled at runtime)
     0x0000_0000_0000_0000, // 0x30: TSS high (filled at runtime)
-])));
+];
 
-static TSS: SyncCell<Tss64> = SyncCell(UnsafeCell::new(Tss64::new()));
+#[repr(C, align(16))]
+struct GdtTable([u64; 7]);
+
+static GDTS: SyncCell<[GdtTable; MAX_CPUS]> =
+    SyncCell(UnsafeCell::new([const { GdtTable(BASE_GDT_ENTRIES) }; MAX_CPUS]));
+
+static TSSS: SyncCell<[Tss64; MAX_CPUS]> =
+    SyncCell(UnsafeCell::new([const { Tss64::new() }; MAX_CPUS]));
 
 /// 16-byte 64-bit IDT Gate Descriptor.
 #[repr(C)]
@@ -158,13 +164,21 @@ pub struct InterruptFrame {
     pub ss: u64,
 }
 
-/// Updates `TSS.rsp0` so hardware Ring-3 -> Ring-0 interrupts switch to `rsp0`.
+/// Updates the calling CPU's `TSSS[cpu_id].rsp[0]` so hardware Ring-3 -> Ring-0 interrupts
+/// switch to `rsp0`.
 #[unsafe(no_mangle)]
 pub extern "C" fn cairn_set_tss_rsp0(rsp0: u64) {
+    let cpu_idx = (super::cpu::current_cpu().cpu_id as usize).min(MAX_CPUS - 1);
     unsafe {
-        let tss = TSS.0.get();
+        let tss = addr_of_mut!((*TSSS.0.get())[cpu_idx]);
         addr_of_mut!((*tss).rsp).cast::<u64>().write_unaligned(rsp0);
     }
+}
+
+/// Rust wrapper around [`cairn_set_tss_rsp0`] updating the current CPU's TSS `rsp0`.
+#[inline]
+pub fn set_tss_rsp0(rsp0: u64) {
+    cairn_set_tss_rsp0(rsp0);
 }
 
 /// Ring-0 interrupt and exception dispatcher called from `cairn_isr_common`.
@@ -175,6 +189,15 @@ extern "C" fn cairn_x86_64_kernel_isr(frame: &InterruptFrame) {
         let cpu = super::cpu::current_cpu();
         cpu.irq_nesting.fetch_add(1, Ordering::Relaxed);
         super::apic::handle_timer_irq();
+        cpu.irq_nesting.fetch_sub(1, Ordering::Relaxed);
+        return;
+    }
+
+    if (super::apic::EXT_IRQ_VECTOR_BASE..super::apic::EXT_IRQ_VECTOR_END).contains(&vec) {
+        let cpu = super::cpu::current_cpu();
+        cpu.irq_nesting.fetch_add(1, Ordering::Relaxed);
+        super::apic::record_external_irq((vec - super::apic::EXT_IRQ_VECTOR_BASE) as u32);
+        super::apic::eoi();
         cpu.irq_nesting.fetch_sub(1, Ordering::Relaxed);
         return;
     }
@@ -272,6 +295,22 @@ global_asm!(
     "ISR_ERR   30",
     "ISR_NOERR 31",
     "ISR_NOERR 32",
+    "ISR_NOERR 48",
+    "ISR_NOERR 49",
+    "ISR_NOERR 50",
+    "ISR_NOERR 51",
+    "ISR_NOERR 52",
+    "ISR_NOERR 53",
+    "ISR_NOERR 54",
+    "ISR_NOERR 55",
+    "ISR_NOERR 56",
+    "ISR_NOERR 57",
+    "ISR_NOERR 58",
+    "ISR_NOERR 59",
+    "ISR_NOERR 60",
+    "ISR_NOERR 61",
+    "ISR_NOERR 62",
+    "ISR_NOERR 63",
     "ISR_NOERR 64",
     "ISR_NOERR 65",
     "ISR_NOERR 254",
@@ -366,6 +405,22 @@ unsafe extern "C" {
     fn cairn_isr_30();
     fn cairn_isr_31();
     fn cairn_isr_32();
+    fn cairn_isr_48();
+    fn cairn_isr_49();
+    fn cairn_isr_50();
+    fn cairn_isr_51();
+    fn cairn_isr_52();
+    fn cairn_isr_53();
+    fn cairn_isr_54();
+    fn cairn_isr_55();
+    fn cairn_isr_56();
+    fn cairn_isr_57();
+    fn cairn_isr_58();
+    fn cairn_isr_59();
+    fn cairn_isr_60();
+    fn cairn_isr_61();
+    fn cairn_isr_62();
+    fn cairn_isr_63();
     fn cairn_isr_64();
     fn cairn_isr_65();
     fn cairn_isr_254();
@@ -373,14 +428,18 @@ unsafe extern "C" {
 }
 
 const _: () = {
+    assert!(super::apic::EXT_IRQ_VECTOR_BASE == 48);
+    assert!(super::apic::EXT_IRQ_VECTOR_END == 64);
     assert!(super::smp::IPI_VECTOR == 64);
     assert!(super::smp::TLB_SHOOTDOWN_VECTOR == 65);
 };
 
-fn init_gdt_and_tss(initial_rsp0: u64) {
+fn init_gdt_and_tss_for_cpu(cpu_idx: usize, initial_rsp0: u64) {
+    let idx = cpu_idx.min(MAX_CPUS - 1);
     unsafe {
-        let tss = TSS.0.get();
-        let df_top = (DF_STACK.0.get() as u64) + (size_of::<DoubleFaultStack>() as u64);
+        let tss = addr_of_mut!((*TSSS.0.get())[idx]);
+        let df_stack = addr_of_mut!((*DF_STACKS.0.get())[idx]);
+        let df_top = (df_stack as u64) + (size_of::<DoubleFaultStack>() as u64);
         addr_of_mut!((*tss).rsp)
             .cast::<u64>()
             .write_unaligned(initial_rsp0);
@@ -398,13 +457,14 @@ fn init_gdt_and_tss(initial_rsp0: u64) {
             | (((base >> 24) & 0xFF) << 56);
         let tss_high = base >> 32;
 
-        let gdt = &mut (*GDT.0.get()).0;
+        let gdt_ptr = addr_of_mut!((*GDTS.0.get())[idx]);
+        let gdt = &mut (*gdt_ptr).0;
         gdt[5] = tss_low;
         gdt[6] = tss_high;
 
         let gdtr = DescriptorTablePtr {
             limit: (size_of::<GdtTable>() - 1) as u16,
-            base: GDT.0.get() as u64,
+            base: gdt_ptr as u64,
         };
 
         asm!(
@@ -468,6 +528,25 @@ fn init_idt() {
         cairn_isr_32 as *const () as u64,
     ];
 
+    let ext_irq_handlers: [u64; 16] = [
+        cairn_isr_48 as *const () as u64,
+        cairn_isr_49 as *const () as u64,
+        cairn_isr_50 as *const () as u64,
+        cairn_isr_51 as *const () as u64,
+        cairn_isr_52 as *const () as u64,
+        cairn_isr_53 as *const () as u64,
+        cairn_isr_54 as *const () as u64,
+        cairn_isr_55 as *const () as u64,
+        cairn_isr_56 as *const () as u64,
+        cairn_isr_57 as *const () as u64,
+        cairn_isr_58 as *const () as u64,
+        cairn_isr_59 as *const () as u64,
+        cairn_isr_60 as *const () as u64,
+        cairn_isr_61 as *const () as u64,
+        cairn_isr_62 as *const () as u64,
+        cairn_isr_63 as *const () as u64,
+    ];
+
     let unexpected = cairn_isr_254 as *const () as u64;
     let spurious = cairn_isr_255 as *const () as u64;
 
@@ -480,6 +559,10 @@ fn init_idt() {
         }
         for slot in &mut idt[33..255] {
             *slot = IdtEntry::interrupt_gate(unexpected, 0);
+        }
+        for (i, &handler) in ext_irq_handlers.iter().enumerate() {
+            idt[(super::apic::EXT_IRQ_VECTOR_BASE as usize) + i] =
+                IdtEntry::interrupt_gate(handler, 0);
         }
         idt[super::smp::IPI_VECTOR as usize] =
             IdtEntry::interrupt_gate(cairn_isr_64 as *const () as u64, 0);
@@ -500,45 +583,23 @@ fn init_idt() {
     }
 }
 
-/// Installs the GDT, 64-bit TSS, and 256-entry IDT on the BSP.
+/// Installs the GDT, 64-bit TSS, and 256-entry IDT on the BSP (CPU 0).
 pub fn init(initial_rsp0: u64) {
-    init_gdt_and_tss(initial_rsp0);
+    init_gdt_and_tss_for_cpu(0, initial_rsp0);
     init_idt();
 }
 
-/// Loads the shared kernel GDT (without reloading BSP's busy TSS) and shared 256-entry IDT on an AP.
+/// Installs this AP core's private `GDTS[cpu_idx]` + `TSSS[cpu_idx]` (`ltr`) and loads the
+/// shared 256-entry IDT so the AP can run Ring-3 VCores with its own `rsp0` and `#DF` stack.
 ///
 /// Must be called before writing `IA32_GS_BASE` on the AP because `mov gs, ax` clears `GS_BASE`.
-pub fn init_ap() {
+pub fn init_ap(cpu_idx: usize) {
+    init_gdt_and_tss_for_cpu(cpu_idx, 0);
     unsafe {
-        let gdtr = DescriptorTablePtr {
-            limit: (size_of::<GdtTable>() - 1) as u16,
-            base: GDT.0.get() as u64,
-        };
         let idtr = DescriptorTablePtr {
             limit: (size_of::<IdtTable>() - 1) as u16,
             base: IDT.0.get() as u64,
         };
-
-        asm!(
-            "lgdt [{gdtr}]",
-            "push 0x08",
-            "lea {tmp}, [rip + 2f]",
-            "push {tmp}",
-            "retfq",
-            "2:",
-            "mov ax, 0x10",
-            "mov ds, ax",
-            "mov es, ax",
-            "mov ss, ax",
-            "xor eax, eax",
-            "mov fs, ax",
-            "mov gs, ax",
-            gdtr = in(reg) &gdtr,
-            tmp = out(reg) _,
-            out("ax") _,
-            options(preserves_flags)
-        );
 
         asm!(
             "lidt [{idtr}]",

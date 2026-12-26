@@ -9,7 +9,7 @@
 //!   domain purely in userspace via [`cairn_std::elf::spawn_elf_from_bytes`]
 //!   (`OP_DOMAIN_CREATE` + `OP_MEM_ALLOC` + strict-W^X `OP_MEM_MAP` + `OP_VCORE_START`).
 //! - Queries `OP_SYS_INFO(3)` (`BOOT_MODE_AND_CLOCK`) to select between:
-//!   - `boot_mode == 0`: CI integration test suite (16 tests) followed by `OP_SYSTEM_SHUTDOWN`.
+//!   - `boot_mode == 0`: CI integration test suite (20 tests) followed by `OP_SYSTEM_SHUTDOWN`.
 //!   - `boot_mode == 1`: Interactive fish-like `cairn-sh` capability shell.
 
 extern crate alloc;
@@ -24,10 +24,14 @@ use core::panic::PanicInfo;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU8, Ordering};
 
+use cairn_abi::kmsg::{
+    KernelLogPage, MAX_TELEMETRY_CPUS, SystemTelemetryPage, cpu_role, kmsg_level,
+};
 use cairn_ext4::{Ext4Stat, Ext4Volume};
 use cairn_fs::fat::SECTOR_SIZE;
 use cairn_fs::virtio::DMA_LEN;
 use cairn_fs::{FatKind, FatVolume, VirtioBlkDriver};
+use cairn_log::{RotatingLogger, RotationPolicy};
 use cairn_net::{DMA_LEN as NET_DMA_LEN, Ipv4Addr, NetConfig, NetStack, VirtioNetDriver};
 use cairn_posix::{
     CLOCK_MONOTONIC, Dirent, EACCES, EINVAL, ENOENT, ENOTEMPTY, O_CREAT, O_DIRECTORY, O_RDONLY,
@@ -36,15 +40,15 @@ use cairn_posix::{
 };
 use cairn_rt::RingProducer;
 use cairn_sh::{
-    ShellCapEntry, ShellDomainEntry, ShellFsEntry, ShellHost, ShellNetInfo, ShellPciDev,
-    ShellStoreObj, ShellStoreSnap, ShellSysInfo, ShellTapSnapshot, domain_state_name,
-    iommu_kind_name, trust_tier_name,
+    ShellCapEntry, ShellCpuStat, ShellDomainEntry, ShellFsEntry, ShellHost, ShellKmsgEntry,
+    ShellNetInfo, ShellPciDev, ShellStoreObj, ShellStoreSnap, ShellSysInfo, ShellSystemTelemetry,
+    ShellTapSnapshot, domain_state_name, iommu_kind_name, parse_boot_tree, trust_tier_name,
 };
 use cairn_std::{
     DEFAULT_LOADER_SCRATCH_VA, DemandZeroHeap, SpawnConfig, TarArchive, spawn_elf_from_bytes,
 };
 use cairn_store::CairnStore;
-use cairn_svc::BlkServiceClient;
+use cairn_svc::{BlkServiceClient, TtyServiceClient};
 use cairn_test::{
     CapId, Console, ConsumerControl, Cqe, DomainTelemetry, FLIGHT_RECORDER_SLOTS, FlightRecord,
     FlightRecorderPage, PAGE_SIZE, ProducerControl, SlabView, Sqe, SystemRing, TestCtx, TestSuite,
@@ -90,6 +94,17 @@ const BLK_SVC_SLAB_SLOTS: u32 = 16;
 const BLK_SVC_RING_LEN_BYTES: u64 = ((2 + BLK_SVC_SLAB_SLOTS as usize) * PAGE_SIZE) as u64;
 const RING_CREATE_FLAG_RESET: u16 = 1;
 
+// Out-of-process `tty-svc` SPSC ring + 64 KiB shared BufferSlab (18 pages = 0x0E10_0000..0x0E11_2000).
+const TTY_SVC_IPC_GROUP: u32 = 11;
+const TTY_SVC_RING_VA: u64 = 0x0000_0000_0E10_0000;
+
+// Standalone BufferSlab mapping scratch VA for M7 Test 18.
+const TEST_SLAB_VA: u64 = 0x0000_0000_0E20_0000;
+
+// Kernel read-only log ring (`kmsg`) and `htop`-style system telemetry page VAs.
+const KMSG_VA: u64 = 0x0000_0000_0420_0000;
+const SYS_TELEM_VA: u64 = 0x0000_0000_0421_0000;
+
 // Non-overlapping CSpace slots within the initial L2 slab (slots 32..63), well
 // above bootstrap capabilities (0..31) and dynamically allocated domain caps.
 const CAP_QUOTA_SMALL: CapId = CapId(32);
@@ -107,6 +122,12 @@ const CAP_DAG_QUOTA_A: CapId = CapId(51);
 const CAP_DAG_QUOTA_B: CapId = CapId(52);
 const CAP_VIRTIO_BLK_QUOTA: CapId = CapId(53);
 const CAP_BLK_SVC_QUOTA: CapId = CapId(54);
+const CAP_SMP_PROBE_A_QUOTA: CapId = CapId(55);
+const CAP_SMP_PROBE_B_QUOTA: CapId = CapId(56);
+const CAP_QSBR_CHURN_QUOTA: CapId = CapId(57);
+const CAP_TTY_SVC_QUOTA: CapId = CapId(58);
+const CAP_RESTART_PROBE_QUOTA: CapId = CapId(59);
+const CAP_ESCROW_RECV_SLOT: CapId = CapId(60);
 
 // Shell child quota slots (separate L2 range from test suite slots).
 const SHELL_QUOTA_SLOT_START: u32 = 64;
@@ -121,6 +142,9 @@ const PING_SUCCESS_MARKER: u64 = 0xCAFE_BABE_0000_0001;
 const PONG_SUCCESS_MARKER: u64 = 0xCAFE_BABE_0000_0002;
 const FAULT_PROBE_SUCCESS_MARKER: u64 = 0xCAFE_BABE_0000_0004;
 const VIRTIO_BLK_SUCCESS_MARKER: u64 = 0xCAFE_BABE_0000_0005;
+const SMP_PROBE_SUCCESS_MARKER: u64 = 0xCAFE_BABE_0000_0008;
+const SUCCESS_MARKER_MASK: u64 = 0xFFFF_FFFF_0000_0000;
+const SUCCESS_MARKER_PREFIX: u64 = 0xCAFE_BABE_0000_0000;
 const FAIL_MARKER_MASK: u64 = 0xFFFF_FFFF_0000_0000;
 const FAIL_MARKER_PREFIX: u64 = 0xDEAD_BEEF_0000_0000;
 
@@ -143,6 +167,44 @@ const MAX_SQPOLL_SPIN_ITERS: usize = 50_000_000;
 const INPUT_POLL_SLICE_NS: u64 = 5_000_000; // 5 ms sleep slice for snappy interactive RX
 
 static DMA_BUF_READY_MASK: AtomicU8 = AtomicU8::new(0);
+static RO_PAGE_READY_MASK: AtomicU8 = AtomicU8::new(0);
+const RO_PAGE_KMSG_BIT: u8 = 1 << 0;
+const RO_PAGE_SYS_TELEM_BIT: u8 = 1 << 1;
+
+fn ensure_kmsg_mapped(sys: &mut SystemRing, next_ud: &mut u64) -> Result<&'static KernelLogPage, i64> {
+    if (RO_PAGE_READY_MASK.load(Ordering::Acquire) & RO_PAGE_KMSG_BIT) == 0 {
+        let _ = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_KMSG_MAP,
+                user_data: bump_ud(next_ud),
+                args: [KMSG_VA, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        RO_PAGE_READY_MASK.fetch_or(RO_PAGE_KMSG_BIT, Ordering::Release);
+    }
+    Ok(unsafe { &*(KMSG_VA as *const KernelLogPage) })
+}
+
+fn ensure_sys_telemetry_mapped(
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+) -> Result<&'static SystemTelemetryPage, i64> {
+    if (RO_PAGE_READY_MASK.load(Ordering::Acquire) & RO_PAGE_SYS_TELEM_BIT) == 0 {
+        let _ = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_SYS_TELEMETRY_MAP,
+                user_data: bump_ud(next_ud),
+                args: [SYS_TELEM_VA, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        RO_PAGE_READY_MASK.fetch_or(RO_PAGE_SYS_TELEM_BIT, Ordering::Release);
+    }
+    Ok(unsafe { &*(SYS_TELEM_VA as *const SystemTelemetryPage) })
+}
 
 #[derive(Clone, Copy, Default)]
 struct DiscoveredEnv {
@@ -251,7 +313,7 @@ fn spawn_elf_from_initrd(
 }
 
 // ---------------------------------------------------------------------------
-// CI Integration Test Suite (16 Tests)
+// CI Integration Test Suite (20 Tests)
 // ---------------------------------------------------------------------------
 
 fn test_sys_info_and_boot_modules(
@@ -262,7 +324,7 @@ fn test_sys_info_and_boot_modules(
     let cpu_info = ctx
         .sys_info_cpus_and_frames()
         .map_err(|_| "OP_SYS_INFO(0) failed")?;
-    cairn_check!(cpu_info.online_cpus >= 1, "expected online_cpus >= 1");
+    cairn_check!(cpu_info.online_cpus >= 4, "expected online_cpus >= 4 (-smp 4)");
     cairn_check!(cpu_info.total_frames > 0, "expected total_frames > 0");
     env.online_cpus = cpu_info.online_cpus;
 
@@ -299,6 +361,8 @@ fn test_sys_info_and_boot_modules(
         "fault-probe.elf",
         "virtio-blk.elf",
         "blk-svc.elf",
+        "tty-svc.elf",
+        "smp-probe.elf",
     ] {
         let data = archive.find(required);
         cairn_check!(
@@ -1636,13 +1700,17 @@ fn attach_producer_ring(
     Ok((prod, slab, db_cap))
 }
 
-fn unmap_blk_svc_ring(sys: &mut SystemRing, next_ud: &mut u64) {
+fn unmap_peer_ring(sys: &mut SystemRing, next_ud: &mut u64, base_va: u64) {
     let _ = sys.submit_sync(cairn_std::elf::sqe_mem_unmap(
         CapId::SELF_DOMAIN,
-        BLK_SVC_RING_VA,
+        base_va,
         BLK_SVC_RING_LEN_BYTES,
         bump_ud(next_ud),
     ));
+}
+
+fn unmap_blk_svc_ring(sys: &mut SystemRing, next_ud: &mut u64) {
+    unmap_peer_ring(sys, next_ud, BLK_SVC_RING_VA);
 }
 
 fn test_out_of_process_blk_svc_and_cairn_store_over_spsc_ring(
@@ -1807,6 +1875,858 @@ fn test_virtio_net_iommu_arp_and_icmp_ping_gateway(
     Ok(())
 }
 
+fn test_fpu_simd_and_tls_isolation_and_multi_vcore_smp(
+    ctx: &mut TestCtx<'_>,
+    archive: TarArchive<'_>,
+) -> Result<(), &'static str> {
+    let qa = ctx
+        .quota_split(
+            CapId::SELF_QUOTA,
+            CHILD_DOMAIN_QUOTA_BYTES,
+            CAP_SMP_PROBE_A_QUOTA,
+        )
+        .map_err(|_| "splitting smp-probe A quota failed")?;
+    cairn_check_eq!(qa, CAP_SMP_PROBE_A_QUOTA, "unexpected smp-probe A quota slot");
+
+    let qb = match ctx.quota_split(
+        CapId::SELF_QUOTA,
+        CHILD_DOMAIN_QUOTA_BYTES,
+        CAP_SMP_PROBE_B_QUOTA,
+    ) {
+        Ok(cap) => cap,
+        Err(_) => {
+            let _ = ctx.cap_revoke(CAP_SMP_PROBE_A_QUOTA, sqe_flags::FORCE_CASCADE);
+            return Err("splitting smp-probe B quota failed");
+        }
+    };
+    cairn_check_eq!(qb, CAP_SMP_PROBE_B_QUOTA, "unexpected smp-probe B quota slot");
+
+    let probe_a = match spawn_elf_from_initrd(
+        ctx,
+        archive,
+        "smp-probe.elf",
+        CAP_SMP_PROBE_A_QUOTA,
+        TrustTier::User,
+        0,
+        spawn_role::STANDALONE,
+    ) {
+        Ok(cap) => cap,
+        Err(e) => {
+            let _ = ctx.cap_revoke(CAP_SMP_PROBE_A_QUOTA, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(CAP_SMP_PROBE_B_QUOTA, sqe_flags::FORCE_CASCADE);
+            return Err(e);
+        }
+    };
+
+    let probe_b = match spawn_elf_from_initrd(
+        ctx,
+        archive,
+        "smp-probe.elf",
+        CAP_SMP_PROBE_B_QUOTA,
+        TrustTier::User,
+        0,
+        spawn_role::STANDALONE,
+    ) {
+        Ok(cap) => cap,
+        Err(e) => {
+            let _ = ctx.cap_revoke(probe_a, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(CAP_SMP_PROBE_A_QUOTA, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(CAP_SMP_PROBE_B_QUOTA, sqe_flags::FORCE_CASCADE);
+            return Err(e);
+        }
+    };
+
+    let mut a_done = false;
+    let mut b_done = false;
+    let mut run_err: Option<&'static str> = None;
+
+    for _ in 0..MAX_IPC_POLL_ITERS {
+        if !a_done {
+            match ctx.inspect_domain(probe_a) {
+                Ok(info) => {
+                    if info.state == domain_state::FAULTED {
+                        run_err = Some("smp-probe A faulted");
+                        break;
+                    }
+                    if (info.last_nop_user_data & FAIL_MARKER_MASK) == FAIL_MARKER_PREFIX {
+                        run_err = Some("smp-probe A emitted failure marker");
+                        break;
+                    }
+                    if info.last_nop_user_data == SMP_PROBE_SUCCESS_MARKER {
+                        a_done = true;
+                    }
+                }
+                Err(_) => {
+                    run_err = Some("OP_INSPECT(smp-probe A) failed");
+                    break;
+                }
+            }
+        }
+
+        if !b_done {
+            match ctx.inspect_domain(probe_b) {
+                Ok(info) => {
+                    if info.state == domain_state::FAULTED {
+                        run_err = Some("smp-probe B faulted");
+                        break;
+                    }
+                    if (info.last_nop_user_data & FAIL_MARKER_MASK) == FAIL_MARKER_PREFIX {
+                        run_err = Some("smp-probe B emitted failure marker");
+                        break;
+                    }
+                    if info.last_nop_user_data == SMP_PROBE_SUCCESS_MARKER {
+                        b_done = true;
+                    }
+                }
+                Err(_) => {
+                    run_err = Some("OP_INSPECT(smp-probe B) failed");
+                    break;
+                }
+            }
+        }
+
+        if a_done && b_done {
+            break;
+        }
+        let _ = ctx.sys().yield_now();
+    }
+
+    let r_a = ctx.cap_revoke(probe_a, sqe_flags::FORCE_CASCADE);
+    let r_b = ctx.cap_revoke(probe_b, sqe_flags::FORCE_CASCADE);
+    let r_qa = ctx.cap_revoke(CAP_SMP_PROBE_A_QUOTA, sqe_flags::FORCE_CASCADE);
+    let r_qb = ctx.cap_revoke(CAP_SMP_PROBE_B_QUOTA, sqe_flags::FORCE_CASCADE);
+
+    if let Some(err) = run_err {
+        return Err(err);
+    }
+    cairn_check!(a_done, "timed out waiting for smp-probe A completion marker");
+    cairn_check!(b_done, "timed out waiting for smp-probe B completion marker");
+    cairn_check!(matches!(r_a, Ok(n) if n >= 1), "revoking smp-probe A failed");
+    cairn_check!(matches!(r_b, Ok(n) if n >= 1), "revoking smp-probe B failed");
+    cairn_check!(
+        matches!(r_qa, Ok(n) if n >= 1),
+        "revoking smp-probe A quota failed"
+    );
+    cairn_check!(
+        matches!(r_qb, Ok(n) if n >= 1),
+        "revoking smp-probe B quota failed"
+    );
+    Ok(())
+}
+
+fn test_first_class_slab_qsbr_reclaim_and_va_hardening(
+    ctx: &mut TestCtx<'_>,
+    archive: TarArchive<'_>,
+) -> Result<(), &'static str> {
+    // 1. Higher-half VA bounds hardening on kernel mapping opcodes.
+    {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        let bad_anon = submit_checked(
+            sys,
+            sqe_anon_range_add(
+                CapId::SELF_DOMAIN,
+                0xFFFF_8000_0000_0000,
+                PAGE_SIZE as u64,
+                bump_ud(next_ud),
+            ),
+        );
+        cairn_check_eq!(
+            bad_anon,
+            Err(errno::ERR_INVAL),
+            "higher-half OP_ANON_RANGE_ADD must return ERR_INVAL"
+        );
+
+        let bad_kmsg = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_KMSG_MAP,
+                user_data: bump_ud(next_ud),
+                args: [0xFFFF_8000_0000_0000, 0, 0, 0],
+                ..Sqe::default()
+            },
+        );
+        cairn_check_eq!(
+            bad_kmsg,
+            Err(errno::ERR_INVAL),
+            "higher-half OP_KMSG_MAP must return ERR_INVAL"
+        );
+
+        let bad_telem = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_SYS_TELEMETRY_MAP,
+                user_data: bump_ud(next_ud),
+                args: [0x0000_8000_0000_0000, 0, 0, 0],
+                ..Sqe::default()
+            },
+        );
+        cairn_check_eq!(
+            bad_telem,
+            Err(errno::ERR_INVAL),
+            "out-of-range OP_SYS_TELEMETRY_MAP must return ERR_INVAL"
+        );
+    }
+
+    // 2. First-class standalone BufferSlab create / map / read-write / unmap / revoke.
+    {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        let slab_cqe = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_SLAB_CREATE,
+                cap_or_grant: CapId::SELF_QUOTA.raw(),
+                user_data: bump_ud(next_ud),
+                args: [PAGE_SIZE as u64, 2, 0, 0],
+                ..Sqe::default()
+            },
+        )
+        .map_err(|_| "OP_SLAB_CREATE failed")?;
+        let slab_cap = CapId(slab_cqe.result as u32);
+        cairn_check_eq!(slab_cqe.aux64, (2 * PAGE_SIZE) as u64, "slab size mismatch");
+
+        let map_cqe = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_SLAB_MAP,
+                cap_or_grant: slab_cap.raw(),
+                user_data: bump_ud(next_ud),
+                args: [
+                    CapId::SELF_DOMAIN.raw() as u64,
+                    TEST_SLAB_VA,
+                    (cap_rights::READ | cap_rights::WRITE) as u64,
+                    0,
+                ],
+                ..Sqe::default()
+            },
+        )
+        .map_err(|_| "OP_SLAB_MAP failed")?;
+        cairn_check_eq!(
+            map_cqe.result,
+            (2 * PAGE_SIZE) as i64,
+            "OP_SLAB_MAP mapped bytes mismatch"
+        );
+
+        unsafe {
+            let p0 = TEST_SLAB_VA as *mut u64;
+            let p1 = (TEST_SLAB_VA + PAGE_SIZE as u64) as *mut u64;
+            ptr::write_volatile(p0, 0xC0DE_51AB_0000_0001);
+            ptr::write_volatile(p1, 0xC0DE_51AB_0000_0002);
+            cairn_check_eq!(
+                ptr::read_volatile(p0),
+                0xC0DE_51AB_0000_0001,
+                "standalone slab slot 0 readback mismatch"
+            );
+            cairn_check_eq!(
+                ptr::read_volatile(p1),
+                0xC0DE_51AB_0000_0002,
+                "standalone slab slot 1 readback mismatch"
+            );
+        }
+
+        let _ = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_SLAB_UNMAP,
+                cap_or_grant: slab_cap.raw(),
+                user_data: bump_ud(next_ud),
+                args: [CapId::SELF_DOMAIN.raw() as u64, TEST_SLAB_VA, 0, 0],
+                ..Sqe::default()
+            },
+        )
+        .map_err(|_| "OP_SLAB_UNMAP failed")?;
+
+        let rev = submit_checked(
+            sys,
+            sqe_cap_revoke(slab_cap, sqe_flags::FORCE_CASCADE, bump_ud(next_ud)),
+        )
+        .map_err(|_| "OP_CAP_REVOKE(standalone slab) failed")?;
+        cairn_check!(rev.result >= 1, "expected standalone slab revoke >= 1");
+    }
+
+    // 3. First-class Doorbell, CapEndpoint, OP_CAP_SEND, OP_CAP_CANCEL_GRANT, and OP_CAP_RECV.
+    {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        let db_cqe = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_DOORBELL_CREATE,
+                cap_or_grant: CapId::SELF_DOMAIN.raw(),
+                user_data: bump_ud(next_ud),
+                args: [5, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )
+        .map_err(|_| "OP_DOORBELL_CREATE failed")?;
+        let db_cap = CapId(db_cqe.result as u32);
+        let _ = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_DOORBELL_RING,
+                cap_or_grant: db_cap.raw(),
+                user_data: bump_ud(next_ud),
+                ..Sqe::default()
+            },
+        )
+        .map_err(|_| "OP_DOORBELL_RING(standalone doorbell) failed")?;
+        let _ = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_CAP_CLOSE,
+                cap_or_grant: db_cap.raw(),
+                user_data: bump_ud(next_ud),
+                ..Sqe::default()
+            },
+        )
+        .map_err(|_| "OP_CAP_CLOSE(standalone doorbell) failed")?;
+
+        let ep_cqe = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_ENDPOINT_CREATE,
+                user_data: bump_ud(next_ud),
+                ..Sqe::default()
+            },
+        )
+        .map_err(|_| "OP_ENDPOINT_CREATE failed")?;
+        let ep_cap = CapId(ep_cqe.result as u32);
+
+        // Send a capability into escrow, cancel it via OP_CAP_CANCEL_GRANT, and verify recv fails.
+        let grant1_cqe = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_CAP_SEND,
+                cap_or_grant: ep_cap.raw(),
+                user_data: bump_ud(next_ud),
+                args: [
+                    CapId::SELF_QUOTA.raw() as u64,
+                    cap_rights::READ as u64,
+                    0x1234_5678,
+                    0,
+                ],
+                ..Sqe::default()
+            },
+        )
+        .map_err(|_| "OP_CAP_SEND(cancel test) failed")?;
+        let grant1 = grant1_cqe.result as u32;
+
+        let _ = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_CAP_CANCEL_GRANT,
+                cap_or_grant: grant1,
+                user_data: bump_ud(next_ud),
+                ..Sqe::default()
+            },
+        )
+        .map_err(|_| "OP_CAP_CANCEL_GRANT failed")?;
+
+        let recv_cancelled = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_CAP_RECV,
+                cap_or_grant: ep_cap.raw(),
+                user_data: bump_ud(next_ud),
+                args: [
+                    grant1 as u64,
+                    CAP_ESCROW_RECV_SLOT.raw() as u64,
+                    0x1234_5678,
+                    0,
+                ],
+                ..Sqe::default()
+            },
+        );
+        cairn_check!(
+            recv_cancelled.is_err(),
+            "OP_CAP_RECV on cancelled grant must fail"
+        );
+
+        // Verify valid escrow OP_CAP_SEND -> OP_CAP_RECV roundtrip and cleanup.
+        let grant2_cqe = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_CAP_SEND,
+                cap_or_grant: ep_cap.raw(),
+                user_data: bump_ud(next_ud),
+                args: [
+                    CapId::SELF_QUOTA.raw() as u64,
+                    cap_rights::READ as u64,
+                    0xABCD_EF01,
+                    0,
+                ],
+                ..Sqe::default()
+            },
+        )
+        .map_err(|_| "OP_CAP_SEND(roundtrip) failed")?;
+        let grant2 = grant2_cqe.result as u32;
+
+        let recv_ok = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_CAP_RECV,
+                cap_or_grant: ep_cap.raw(),
+                user_data: bump_ud(next_ud),
+                args: [
+                    grant2 as u64,
+                    CAP_ESCROW_RECV_SLOT.raw() as u64,
+                    0xABCD_EF01,
+                    0,
+                ],
+                ..Sqe::default()
+            },
+        )
+        .map_err(|_| "OP_CAP_RECV(roundtrip) failed")?;
+        cairn_check_eq!(
+            recv_ok.result,
+            CAP_ESCROW_RECV_SLOT.raw() as i64,
+            "OP_CAP_RECV returned unexpected destination slot"
+        );
+
+        let _ = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_CAP_CLOSE,
+                cap_or_grant: CAP_ESCROW_RECV_SLOT.raw(),
+                user_data: bump_ud(next_ud),
+                ..Sqe::default()
+            },
+        )
+        .map_err(|_| "OP_CAP_CLOSE(escrow recv cap) failed")?;
+        let _ = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_CAP_CLOSE,
+                cap_or_grant: ep_cap.raw(),
+                user_data: bump_ud(next_ud),
+                ..Sqe::default()
+            },
+        )
+        .map_err(|_| "OP_CAP_CLOSE(endpoint) failed")?;
+    }
+
+    // 4. Real QSBR physical frame reclamation across repeated domain spawn + revoke cycles.
+    // Warm up one cycle so kernel Vec capacities stabilize before sampling free_frames.
+    let spawn_and_reclaim = |ctx: &mut TestCtx<'_>| -> Result<(), &'static str> {
+        ctx.quota_split(
+            CapId::SELF_QUOTA,
+            CHILD_DOMAIN_QUOTA_BYTES,
+            CAP_QSBR_CHURN_QUOTA,
+        )
+        .map_err(|_| "QSBR churn quota split failed")?;
+        let dom = match spawn_elf_from_initrd(
+            ctx,
+            archive,
+            "fault-probe.elf",
+            CAP_QSBR_CHURN_QUOTA,
+            TrustTier::User,
+            0,
+            spawn_role::STANDALONE,
+        ) {
+            Ok(cap) => cap,
+            Err(e) => {
+                let _ = ctx.cap_revoke(CAP_QSBR_CHURN_QUOTA, sqe_flags::FORCE_CASCADE);
+                return Err(e);
+            }
+        };
+        for _ in 0..4 {
+            let _ = ctx.sys().yield_now();
+        }
+        let _ = ctx.cap_revoke(dom, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(CAP_QSBR_CHURN_QUOTA, sqe_flags::FORCE_CASCADE);
+        for _ in 0..16 {
+            let _ = ctx.sys().yield_now();
+        }
+        Ok(())
+    };
+
+    let settle_qsbr = |ctx: &mut TestCtx<'_>| {
+        if let Ok((_, _, now_ns)) = ctx.sys_info_boot_mode() {
+            let deadline = now_ns.saturating_add(25_000_000); // 25 ms for all TCG vCPUs to pass QSBR epoch
+            let _ = ring_enter(enter_flags::WAIT, 1, deadline);
+        }
+        for _ in 0..16 {
+            let _ = ctx.sys().yield_now();
+        }
+    };
+
+    spawn_and_reclaim(ctx)?;
+    settle_qsbr(ctx);
+    let free_before = ctx
+        .sys_info_free_and_sqpoll()
+        .map_err(|_| "OP_SYS_INFO(1) before QSBR churn failed")?
+        .free_frames;
+
+    for _ in 0..4 {
+        spawn_and_reclaim(ctx)?;
+    }
+    settle_qsbr(ctx);
+
+    let free_after = ctx
+        .sys_info_free_and_sqpoll()
+        .map_err(|_| "OP_SYS_INFO(1) after QSBR churn failed")?
+        .free_frames;
+
+    // 4 full domain lifecycles allocate >120 frames total; real QSBR reclamation must keep
+    // net frame delta near zero (allowing small slack for steady-state ring/metadata buffers).
+    cairn_check!(
+        free_before.saturating_sub(free_after) <= 16,
+        "physical frames leaked across domain revocations (QSBR reclamation inactive)"
+    );
+    Ok(())
+}
+
+fn test_irq_as_cqe_kmsg_sys_telemetry_and_logd_rotation(
+    ctx: &mut TestCtx<'_>,
+) -> Result<(), &'static str> {
+    // 1. Map RO KernelLogPage (kmsg) and verify boot records are present.
+    let kmsg = {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        ensure_kmsg_mapped(sys, next_ud).map_err(|_| "OP_KMSG_MAP failed")?
+    };
+    cairn_check!(
+        kmsg.write_seq.load(Ordering::Acquire) > 0,
+        "expected kmsg write_seq > 0"
+    );
+    let mut kmsg_cursor = 0u64;
+    let mut saw_cairn = false;
+    while let Some((entry, _dropped)) = kmsg.read_next(&mut kmsg_cursor) {
+        if entry.as_str().contains("Cairn") || entry.as_str().contains("kernel") {
+            saw_cairn = true;
+        }
+    }
+    cairn_check!(saw_cairn, "kmsg ring missing expected kernel boot record");
+
+    // 2. Map RO SystemTelemetryPage and verify -smp 4 + dedicated SQPOLL telemetry.
+    let sys_telem = {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        ensure_sys_telemetry_mapped(sys, next_ud).map_err(|_| "OP_SYS_TELEMETRY_MAP failed")?
+    };
+    cairn_check!(
+        sys_telem.online_cpus.load(Ordering::Acquire) >= 4,
+        "SystemTelemetryPage online_cpus < 4"
+    );
+    cairn_check!(
+        sys_telem.total_frames.load(Ordering::Acquire) > 0,
+        "SystemTelemetryPage total_frames == 0"
+    );
+    cairn_check_eq!(
+        sys_telem.cpus[0].online.load(Ordering::Acquire),
+        1,
+        "SystemTelemetryPage cpu0 not marked online"
+    );
+    cairn_check_eq!(
+        sys_telem.cpus[1].role.load(Ordering::Acquire),
+        cpu_role::SQPOLL,
+        "SystemTelemetryPage cpu1 role != SQPOLL"
+    );
+    cairn_check!(
+        sys_telem.cpus[1].sqpoll_ticks.load(Ordering::Acquire) > 0,
+        "SystemTelemetryPage cpu1 sqpoll_ticks == 0"
+    );
+
+    // 3. IRQ-as-CQE lifecycle: OP_IRQ_CLAIM(0) -> OP_WATCH_ADD -> OP_IRQ_ACK -> OP_WATCH_DEL -> OP_CAP_CLOSE.
+    {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        let claim = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_IRQ_CLAIM,
+                user_data: bump_ud(next_ud),
+                args: [0, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )
+        .map_err(|_| "OP_IRQ_CLAIM(console) failed")?;
+        let irq_cap = CapId(claim.result as u32);
+        cairn_check!(claim.aux32 > 0, "expected non-zero platform console IRQ");
+
+        let watch = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_WATCH_ADD,
+                cap_or_grant: irq_cap.raw(),
+                user_data: bump_ud(next_ud),
+                args: [2, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )
+        .map_err(|_| "OP_WATCH_ADD(console irq) failed")?;
+        cairn_check!(watch.result > 0, "expected positive watch_gen from OP_WATCH_ADD");
+
+        let _ = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_IRQ_ACK,
+                cap_or_grant: irq_cap.raw(),
+                user_data: bump_ud(next_ud),
+                ..Sqe::default()
+            },
+        )
+        .map_err(|_| "OP_IRQ_ACK(console irq) failed")?;
+
+        let _ = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_WATCH_DEL,
+                cap_or_grant: irq_cap.raw(),
+                user_data: bump_ud(next_ud),
+                ..Sqe::default()
+            },
+        )
+        .map_err(|_| "OP_WATCH_DEL(console irq) failed")?;
+
+        let _ = submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_CAP_CLOSE,
+                cap_or_grant: irq_cap.raw(),
+                user_data: bump_ud(next_ud),
+                ..Sqe::default()
+            },
+        )
+        .map_err(|_| "OP_CAP_CLOSE(console irq) failed")?;
+    }
+
+    // 4. Bounded RotatingLogger (`cairn-log`) over live `cairn-store` on blk2.
+    let (sys, next_ud) = ctx.sys_and_next_ud();
+    ensure_dma_buffer_at(sys, next_ud, BLK2_DMA_VA)
+        .map_err(|_| "OP_ANON_RANGE_ADD for BLK2 DMA buffer failed")?;
+    let drv = VirtioBlkDriver::probe_nth(sys, next_ud, 2, BLK2_BAR_VA, BLK2_DMA_VA, BLK2_IOVA)
+        .map_err(|_| "VirtioBlkDriver::probe_nth(blk2) failed")?;
+    let mut store = CairnStore::open_or_format(drv).map_err(|_| "CairnStore::open_or_format failed")?;
+
+    let log_res: Result<(), &'static str> = (|| {
+        let mut logger = RotatingLogger::new(RotationPolicy::new(128, 3));
+        let mut ingest_cursor = 0u64;
+        let (ingested, _dropped) = logger
+            .ingest_kmsg(&mut store, kmsg, &mut ingest_cursor)
+            .map_err(|_| "RotatingLogger::ingest_kmsg failed")?;
+        cairn_check!(ingested > 0, "expected >= 1 ingested kmsg entry");
+        cairn_check!(
+            logger.segment_count(&store, "kmsg") <= 3,
+            "kmsg log segments exceeded RotationPolicy cap (3)"
+        );
+
+        for i in 0u64..12 {
+            let line = format!("tty0-rotation-event-{:02}", i);
+            logger
+                .append(
+                    &mut store,
+                    "tty0",
+                    kmsg_level::INFO,
+                    (i + 1) * 1_000_000,
+                    &line,
+                )
+                .map_err(|_| "RotatingLogger::append(tty0) failed")?;
+            cairn_check!(
+                logger.segment_count(&store, "tty0") <= 3,
+                "tty0 log segments exceeded RotationPolicy cap (3)"
+            );
+        }
+
+        let recent = logger
+            .read_service_logs(&mut store, "tty0", 4)
+            .map_err(|_| "RotatingLogger::read_service_logs(tty0) failed")?;
+        cairn_check!(
+            recent.iter().any(|l| l.contains("tty0-rotation-event-11")),
+            "newest rotated tty0 log line missing"
+        );
+        Ok(())
+    })();
+
+    let shutdown_res = store.into_inner().shutdown_and_unmap(sys, next_ud);
+    log_res?;
+    shutdown_res.map_err(|_| "blk2 shutdown_and_unmap failed")?;
+    Ok(())
+}
+
+fn test_boot_tree_supervisor_autostart_and_fault_restart(
+    ctx: &mut TestCtx<'_>,
+    archive: TarArchive<'_>,
+) -> Result<(), &'static str> {
+    // 1. Parse declarative boot.tree from initrd.tar and verify tty0 + blk0 services.
+    let tree_bytes = archive
+        .find("boot.tree")
+        .ok_or("boot.tree missing from initrd.tar")?;
+    let tree_src = core::str::from_utf8(tree_bytes).map_err(|_| "boot.tree not valid UTF-8")?;
+    let roots = parse_boot_tree(tree_src).map_err(|_| "parse_boot_tree(boot.tree) failed")?;
+    let root = roots.first().ok_or("boot.tree has no root supervisor")?;
+    let has_tty0 = root
+        .children
+        .iter()
+        .any(|c| c.name == "tty0" && c.elf.as_deref() == Some("tty-svc.elf"));
+    let has_blk0 = root
+        .children
+        .iter()
+        .any(|c| c.name == "blk0" && c.elf.as_deref() == Some("blk-svc.elf"));
+    cairn_check!(has_tty0, "boot.tree missing tty0 (tty-svc.elf) service");
+    cairn_check!(has_blk0, "boot.tree missing blk0 (blk-svc.elf) service");
+
+    // 2. Spawn out-of-process tty-svc.elf over SPSC ring + shared slab & exercise ATTACH_IRQ + DESCRIBE + WRITE + SHUTDOWN.
+    let (prod, slab, db_cap) = {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        attach_producer_ring(sys, next_ud, TTY_SVC_IPC_GROUP, TTY_SVC_RING_VA)
+            .map_err(|_| "OP_RING_CREATE(tty-svc producer) failed")?
+    };
+
+    let tsq = match ctx.quota_split(CapId::SELF_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, CAP_TTY_SVC_QUOTA)
+    {
+        Ok(cap) => cap,
+        Err(_) => {
+            let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, TTY_SVC_RING_VA);
+            return Err("splitting tty-svc child quota failed");
+        }
+    };
+    cairn_check_eq!(tsq, CAP_TTY_SVC_QUOTA, "unexpected tty-svc quota slot");
+
+    let tty_svc_cap = match spawn_elf_from_initrd(
+        ctx,
+        archive,
+        "tty-svc.elf",
+        CAP_TTY_SVC_QUOTA,
+        TrustTier::System,
+        TTY_SVC_IPC_GROUP,
+        spawn_role::IPC_CONSUMER,
+    ) {
+        Ok(cap) => cap,
+        Err(e) => {
+            let _ = ctx.cap_revoke(CAP_TTY_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, TTY_SVC_RING_VA);
+            return Err(e);
+        }
+    };
+
+    let mut tty_client = TtyServiceClient::new(prod, slab, db_cap);
+    let tty_res: Result<(), &'static str> = (|| {
+        let hw_irq = tty_client
+            .attach_irq(ctx.sys())
+            .map_err(|_| "tty-svc ATTACH_IRQ failed")?;
+        cairn_check!(hw_irq > 0, "tty-svc returned hw_irq == 0");
+
+        let mut desc_buf = [0u8; 512];
+        let desc_len = tty_client
+            .describe(ctx.sys(), &mut desc_buf)
+            .map_err(|_| "tty-svc SVC_OP_DESCRIBE failed")?;
+        let desc = core::str::from_utf8(&desc_buf[..desc_len])
+            .map_err(|_| "tty-svc SVC_OP_DESCRIBE non-UTF-8")?;
+        cairn_check!(
+            desc.contains("tty-svc") && desc.contains("cairn.tty.v1"),
+            "tty-svc SVC_OP_DESCRIBE missing service/protocol fields"
+        );
+
+        let msg = b"[tty-svc] out-of-process SPSC console ring OK\n";
+        let written = tty_client
+            .write(ctx.sys(), msg)
+            .map_err(|_| "tty-svc WRITE failed")?;
+        cairn_check_eq!(written, msg.len(), "tty-svc WRITE short byte count");
+
+        tty_client
+            .shutdown_service(ctx.sys())
+            .map_err(|_| "tty-svc SHUTDOWN failed")?;
+        Ok(())
+    })();
+
+    let r_tty = ctx.cap_revoke(tty_svc_cap, sqe_flags::FORCE_CASCADE);
+    let r_db = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+    let r_tq = ctx.cap_revoke(CAP_TTY_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+    {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        unmap_peer_ring(sys, next_ud, TTY_SVC_RING_VA);
+    }
+
+    tty_res?;
+    cairn_check!(matches!(r_tty, Ok(n) if n >= 1), "revoking tty-svc failed");
+    cairn_check!(matches!(r_db, Ok(n) if n >= 1), "revoking tty-svc db failed");
+    cairn_check!(
+        matches!(r_tq, Ok(n) if n >= 1),
+        "revoking tty-svc quota failed"
+    );
+
+    // 3. Supervision `restart=on-fault` recovery loop: terminate faulted instance #1,
+    //    automatically respawn instance #2, and verify instance #2 completes cleanly.
+    ctx.quota_split(
+        CapId::SELF_QUOTA,
+        CHILD_DOMAIN_QUOTA_BYTES,
+        CAP_RESTART_PROBE_QUOTA,
+    )
+    .map_err(|_| "splitting restart-probe #1 quota failed")?;
+    let probe1 = spawn_elf_from_initrd(
+        ctx,
+        archive,
+        "fault-probe.elf",
+        CAP_RESTART_PROBE_QUOTA,
+        TrustTier::User,
+        0,
+        spawn_role::STANDALONE,
+    )?;
+    ctx.pager_register(probe1, PAGER_COOKIE)
+        .map_err(|_| "OP_PAGER_REGISTER(restart-probe #1) failed")?;
+    let fault1 = ctx.wait_for_fault(MAX_FAULT_POLL_ITERS)?;
+    cairn_check_eq!(
+        fault1.fault_addr(),
+        FAULT_PROBE_PAGER_VA,
+        "restart-probe #1 unexpected fault VA"
+    );
+    ctx.fault_reply(probe1, fault_reply::TERMINATE)
+        .map_err(|_| "OP_FAULT_REPLY(TERMINATE) failed")?;
+    let _ = ctx.cap_revoke(probe1, sqe_flags::FORCE_CASCADE);
+    let _ = ctx.cap_revoke(CAP_RESTART_PROBE_QUOTA, sqe_flags::FORCE_CASCADE);
+
+    // Respawn fresh replacement instance #2 on the same supervision slot.
+    ctx.quota_split(
+        CapId::SELF_QUOTA,
+        CHILD_DOMAIN_QUOTA_BYTES,
+        CAP_RESTART_PROBE_QUOTA,
+    )
+    .map_err(|_| "splitting restart-probe #2 quota failed")?;
+    let probe2 = spawn_elf_from_initrd(
+        ctx,
+        archive,
+        "fault-probe.elf",
+        CAP_RESTART_PROBE_QUOTA,
+        TrustTier::User,
+        0,
+        spawn_role::STANDALONE,
+    )?;
+
+    let restart_res: Result<(), &'static str> = (|| {
+        ctx.pager_register(probe2, PAGER_COOKIE)
+            .map_err(|_| "OP_PAGER_REGISTER(restart-probe #2) failed")?;
+        let fault2 = ctx.wait_for_fault(MAX_FAULT_POLL_ITERS)?;
+        cairn_check_eq!(
+            fault2.fault_addr(),
+            FAULT_PROBE_PAGER_VA,
+            "restart-probe #2 unexpected fault VA"
+        );
+        ctx.fault_reply(probe2, fault_reply::RESUME_MAP_ZERO)
+            .map_err(|_| "OP_FAULT_REPLY(RESUME_MAP_ZERO) failed")?;
+
+        let mut ok = false;
+        for _ in 0..MAX_FAULT_POLL_ITERS {
+            let info = ctx
+                .inspect_domain(probe2)
+                .map_err(|_| "OP_INSPECT(restart-probe #2) failed")?;
+            if info.state == domain_state::FAULTED {
+                return Err("restart-probe #2 faulted after RESUME_MAP_ZERO");
+            }
+            if info.last_nop_user_data == FAULT_PROBE_SUCCESS_MARKER {
+                ok = true;
+                break;
+            }
+            let _ = ctx.sys().yield_now();
+        }
+        cairn_check!(ok, "timed out waiting for restarted probe #2 completion");
+        Ok(())
+    })();
+
+    let _ = ctx.cap_revoke(probe2, sqe_flags::FORCE_CASCADE);
+    let _ = ctx.cap_revoke(CAP_RESTART_PROBE_QUOTA, sqe_flags::FORCE_CASCADE);
+    restart_res
+}
+
 fn run_all_tests(suite: &mut TestSuite, archive: TarArchive<'_>) {
     let mut env = DiscoveredEnv::default();
 
@@ -1867,6 +2787,18 @@ fn run_all_tests(suite: &mut TestSuite, archive: TarArchive<'_>) {
     suite.run("virtio_net_iommu_arp_and_icmp_ping_gateway", |ctx| {
         test_virtio_net_iommu_arp_and_icmp_ping_gateway(ctx)
     });
+    suite.run("fpu_simd_and_tls_isolation_and_multi_vcore_smp", |ctx| {
+        test_fpu_simd_and_tls_isolation_and_multi_vcore_smp(ctx, archive)
+    });
+    suite.run("first_class_slab_qsbr_reclaim_and_va_hardening", |ctx| {
+        test_first_class_slab_qsbr_reclaim_and_va_hardening(ctx, archive)
+    });
+    suite.run("irq_as_cqe_kmsg_sys_telemetry_and_logd_rotation", |ctx| {
+        test_irq_as_cqe_kmsg_sys_telemetry_and_logd_rotation(ctx)
+    });
+    suite.run("boot_tree_supervisor_autostart_and_fault_restart", |ctx| {
+        test_boot_tree_supervisor_autostart_and_fault_restart(ctx, archive)
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1895,6 +2827,7 @@ struct InitShellHost {
     ext4: Option<Ext4Volume<VirtioBlkDriver>>,
     store: Option<CairnStore<VirtioBlkDriver>>,
     net: Option<NetStack<VirtioNetDriver>>,
+    kmsg_log_cursor: u64,
 }
 
 impl InitShellHost {
@@ -1927,6 +2860,7 @@ impl InitShellHost {
             ext4: None,
             store: None,
             net: None,
+            kmsg_log_cursor: 0,
         }
     }
 
@@ -2153,6 +3087,84 @@ impl InitShellHost {
         {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             unmap_blk_svc_ring(sys, &mut self.next_ud);
+        }
+
+        desc_res
+    }
+
+    fn describe_tty_svc_live(&mut self) -> Result<String, i64> {
+        let elf_bytes = self.archive.find("tty-svc.elf").ok_or(errno::ERR_INVAL)?;
+        let quota_slot = self.alloc_shell_quota_slot()?;
+
+        let (prod, slab, db_cap) = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            attach_producer_ring(sys, &mut self.next_ud, TTY_SVC_IPC_GROUP, TTY_SVC_RING_VA)?
+        };
+
+        let ud_qs = self.alloc_ud();
+        if let Err(e) = self.submit(sqe_quota_split(
+            CapId::SELF_QUOTA,
+            CHILD_DOMAIN_QUOTA_BYTES,
+            quota_slot,
+            ud_qs,
+        )) {
+            let ud_db = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut self.next_ud, TTY_SVC_RING_VA);
+            return Err(e);
+        }
+
+        let cfg = SpawnConfig {
+            quota_cap: quota_slot,
+            trust_tier: TrustTier::System,
+            ipc_group: TTY_SVC_IPC_GROUP,
+            role: spawn_role::IPC_CONSUMER,
+            loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
+        };
+        let spawn_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+        };
+        let (dom_cap, dom_id) = match spawn_res {
+            Ok(v) => v,
+            Err(e) => {
+                let ud_q = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(quota_slot, sqe_flags::FORCE_CASCADE, ud_q));
+                let ud_db = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                unmap_peer_ring(sys, &mut self.next_ud, TTY_SVC_RING_VA);
+                return Err(e);
+            }
+        };
+
+        let mut client = TtyServiceClient::new(prod, slab, db_cap);
+        let desc_res: Result<String, i64> = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            (|| {
+                let _ = client.attach_irq(sys)?;
+                let mut desc_buf = [0u8; 512];
+                let desc_len = client.describe(sys, &mut desc_buf)?;
+                let _ = client.shutdown_service(sys);
+                let live =
+                    core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
+                Ok(format!(
+                    "{}domain   : {dom_id} (ipc_group={TTY_SVC_IPC_GROUP}, tier=system)",
+                    live
+                ))
+            })()
+        };
+
+        let ud_dom = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_dom));
+        let ud_db = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+        let ud_q = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(quota_slot, sqe_flags::FORCE_CASCADE, ud_q));
+        {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut self.next_ud, TTY_SVC_RING_VA);
         }
 
         desc_res
@@ -2905,7 +3917,7 @@ impl ShellHost for InitShellHost {
                     "service: init (Root Supervisor)\n\
                      domain_id: {} (cap=@0, tier=system, arch={}, abi=0x{:08x})\n\
                      cpus: {} | iommu: {}\n\
-                     services: blk0, ext4, store, net0\n\
+                     services: tty0, blk0, ext4, store, net0\n\
                      capabilities: ELF64 loader, CDT supervisor, SPSC ring manager, cairn-sh",
                     self.boot.domain_id,
                     info.arch_name,
@@ -2914,6 +3926,7 @@ impl ShellHost for InitShellHost {
                     iommu_kind_name(info.iommu_kind),
                 ))
             }
+            "tty0" | "tty-svc" => self.describe_tty_svc_live(),
             "blk0" | "blk-svc" => match self.describe_blk_svc_live() {
                 Ok(desc) => Ok(desc),
                 Err(_) => {
@@ -3005,6 +4018,183 @@ impl ShellHost for InitShellHost {
                 ))
             }
         }
+    }
+
+    fn system_telemetry(&mut self) -> Option<ShellSystemTelemetry> {
+        let sys = self.sys.as_mut().expect("SystemRing missing");
+        let page = ensure_sys_telemetry_mapped(sys, &mut self.next_ud).ok()?;
+        let online_cpus = page.online_cpus.load(Ordering::Acquire);
+        let cpu_count = (online_cpus as usize).clamp(1, MAX_TELEMETRY_CPUS);
+        let mut cpus = Vec::with_capacity(cpu_count);
+        for i in 0..cpu_count {
+            let c = &page.cpus[i];
+            cpus.push(ShellCpuStat {
+                cpu_id: i as u32,
+                online: c.online.load(Ordering::Acquire) != 0,
+                role: c.role.load(Ordering::Acquire),
+                current_domain_id: c.current_domain_id.load(Ordering::Acquire),
+                user_ticks: c.user_ticks.load(Ordering::Acquire),
+                kernel_ticks: c.kernel_ticks.load(Ordering::Acquire),
+                sqpoll_ticks: c.sqpoll_ticks.load(Ordering::Acquire),
+                idle_ticks: c.idle_ticks.load(Ordering::Acquire),
+            });
+        }
+        Some(ShellSystemTelemetry {
+            online_cpus,
+            iommu_kind: page.iommu_kind.load(Ordering::Acquire),
+            iommu_domains: page.iommu_domains.load(Ordering::Acquire),
+            active_rings: page.active_rings.load(Ordering::Acquire),
+            active_domains: page.active_domains.load(Ordering::Acquire),
+            active_vcores: page.active_vcores.load(Ordering::Acquire),
+            running_vcores: page.running_vcores.load(Ordering::Acquire),
+            total_frames: page.total_frames.load(Ordering::Acquire),
+            free_frames: page.free_frames.load(Ordering::Acquire),
+            slab_frames: page.slab_frames.load(Ordering::Acquire),
+            qsbr_epoch: page.qsbr_epoch.load(Ordering::Acquire),
+            qsbr_quarantined: page.qsbr_quarantined.load(Ordering::Acquire),
+            sqpoll_total_ops: page.sqpoll_total_ops.load(Ordering::Acquire),
+            trap_total_count: page.trap_total_count.load(Ordering::Acquire),
+            uptime_ns: page.uptime_ns.load(Ordering::Acquire),
+            cpus,
+        })
+    }
+
+    fn read_kmsg(&mut self) -> Result<(Vec<ShellKmsgEntry>, u64), i64> {
+        let sys = self.sys.as_mut().expect("SystemRing missing");
+        let page = ensure_kmsg_mapped(sys, &mut self.next_ud)?;
+        let mut cursor = 0u64;
+        let mut total_dropped = 0u64;
+        let mut entries = Vec::new();
+        while let Some((entry, dropped)) = page.read_next(&mut cursor) {
+            total_dropped = total_dropped.saturating_add(dropped);
+            entries.push(ShellKmsgEntry {
+                timestamp_ns: entry.timestamp_ns,
+                cpu_id: entry.cpu_id,
+                level: entry.level,
+                subsys: entry.subsys,
+                text: String::from(entry.as_str()),
+            });
+        }
+        Ok((entries, total_dropped))
+    }
+
+    fn read_service_logs(&mut self, service: &str, max_lines: usize) -> Result<Vec<String>, i64> {
+        self.ensure_store()?;
+        let mut logger = RotatingLogger::default();
+        if service == "kmsg" {
+            let kmsg = {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                ensure_kmsg_mapped(sys, &mut self.next_ud)?
+            };
+            let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+            let _ = logger.ingest_kmsg(store, kmsg, &mut self.kmsg_log_cursor);
+        }
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        logger.read_service_logs(store, service, max_lines)
+    }
+
+    fn exec_program(&mut self, name: &str, _args: &[&str]) -> Result<Option<i64>, i64> {
+        let elf_candidate = if name.ends_with(".elf") {
+            String::from(name)
+        } else {
+            format!("{name}.elf")
+        };
+        let elf_bytes = match self
+            .archive
+            .find(&elf_candidate)
+            .or_else(|| self.archive.find(name))
+        {
+            Some(bytes) => bytes,
+            None => return Ok(None),
+        };
+
+        let quota_slot = self.alloc_shell_quota_slot()?;
+        let ud_qs = self.alloc_ud();
+        self.submit(sqe_quota_split(
+            CapId::SELF_QUOTA,
+            CHILD_DOMAIN_QUOTA_BYTES,
+            quota_slot,
+            ud_qs,
+        ))?;
+
+        let cfg = SpawnConfig::standalone(quota_slot, TrustTier::User);
+        let spawn_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+        };
+        let (dom_cap, dom_id) = match spawn_res {
+            Ok(v) => v,
+            Err(e) => {
+                let ud_rev = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(quota_slot, sqe_flags::FORCE_CASCADE, ud_rev));
+                return Err(e);
+            }
+        };
+
+        let mut exit_code: i64 = 0;
+        let mut status_msg = String::new();
+        for _ in 0..MAX_IPC_POLL_ITERS {
+            let ud_ins = self.alloc_ud();
+            match self.submit(sqe_inspect_domain(dom_cap, ud_ins)) {
+                Ok(info) => {
+                    if info.result == domain_state::FAULTED {
+                        exit_code = -1;
+                        status_msg = format!(
+                            "\x1b[31m{name}\x1b[0m (domain {dom_id}) faulted\r\n"
+                        );
+                        break;
+                    }
+                    if info.result == domain_state::EXITED {
+                        exit_code = 0;
+                        status_msg = format!(
+                            "\x1b[32m{name}\x1b[0m (domain {dom_id}) exited cleanly\r\n"
+                        );
+                        break;
+                    }
+                    let marker = info.aux64;
+                    if (marker & FAIL_MARKER_MASK) == FAIL_MARKER_PREFIX {
+                        exit_code = (marker & 0xFFFF) as i64;
+                        if exit_code == 0 {
+                            exit_code = 1;
+                        }
+                        status_msg = format!(
+                            "\x1b[31m{name}\x1b[0m (domain {dom_id}) failed (marker=0x{marker:016x})\r\n"
+                        );
+                        break;
+                    }
+                    if (marker & SUCCESS_MARKER_MASK) == SUCCESS_MARKER_PREFIX {
+                        exit_code = 0;
+                        status_msg = format!(
+                            "\x1b[32m{name}\x1b[0m (domain {dom_id}) completed OK (marker=0x{marker:016x})\r\n"
+                        );
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+            if let Some(0x03) = self.read_byte() {
+                exit_code = 130;
+                status_msg = format!(
+                    "\x1b[33m{name}\x1b[0m (domain {dom_id}) interrupted (Ctrl+C)\r\n"
+                );
+                break;
+            }
+            let _ = self.sys_mut().yield_now();
+        }
+
+        if status_msg.is_empty() {
+            exit_code = -2;
+            status_msg = format!(
+                "\x1b[33m{name}\x1b[0m (domain {dom_id}) timed out waiting for completion\r\n"
+            );
+        }
+
+        let ud_dom = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_dom));
+        let ud_q = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(quota_slot, sqe_flags::FORCE_CASCADE, ud_q));
+        self.write_str(&status_msg);
+        Ok(Some(exit_code))
     }
 
     fn run_self_tests(&mut self) -> (u32, u32, u32) {

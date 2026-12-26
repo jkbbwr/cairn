@@ -10,6 +10,8 @@ const REG_LCR: u16 = COM1_PORT + 3;
 const REG_MCR: u16 = COM1_PORT + 4;
 const REG_LSR: u16 = COM1_PORT + 5;
 
+/// Interrupt Enable Register bit 0: Received Data Available Interrupt (ERBFI).
+const IER_ERBFI: u8 = 1 << 0;
 /// Line Status Register bit 0: Data Ready (DR).
 const LSR_DR: u8 = 1 << 0;
 /// Line Status Register bit 5: Transmitter Holding Register Empty (THRE).
@@ -25,6 +27,19 @@ pub fn init() {
         outb(REG_LCR, 0x03); // 8 bits, no parity, one stop bit, DLAB=0
         outb(REG_FCR, 0xC7); // Enable FIFO, clear RX/TX, 14-byte threshold
         outb(REG_MCR, 0x0B); // IRQs enabled on UART side, RTS/DSR set
+    }
+}
+
+/// Enables or disables COM1 receive-data-available interrupts (`REG_IER` bit 0, `ERBFI`).
+pub fn set_rx_irq_enabled(enable: bool) {
+    unsafe {
+        let ier = inb(REG_IER);
+        let next = if enable {
+            ier | IER_ERBFI
+        } else {
+            ier & !IER_ERBFI
+        };
+        outb(REG_IER, next);
     }
 }
 

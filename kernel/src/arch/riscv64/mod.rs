@@ -11,6 +11,12 @@ pub mod vspace;
 use core::arch::{asm, global_asm};
 
 pub const ARCH_NAME: &str = "riscv64";
+/// QEMU `virt` 16550A UART0 PLIC external IRQ number.
+#[allow(dead_code)]
+pub const PLATFORM_CONSOLE_IRQ: u32 = 10;
+
+/// `sstatus.FS` = Dirty (`0b11 << 13`): enables RV64F/D floating-point instructions.
+const SSTATUS_FS_DIRTY: u64 = 0b11 << 13;
 
 pub use cpu::{
     current_cpu, disable_interrupts, enable_interrupts, shutdown, timer_freq_hz,
@@ -20,6 +26,10 @@ pub use sbi::{console_read_byte, console_write_byte};
 #[allow(unused_imports)]
 pub use smp::{
     monotonic_ns, online_cpu_count, send_ipi, start_secondary_cpus, tlb_shootdown_all,
+};
+#[allow(unused_imports)]
+pub use trap::{
+    enable_external_irq, mask_external_irq, pop_pending_external_irq, unmask_external_irq,
 };
 pub use vspace::map_kernel_mmio_region;
 
@@ -66,8 +76,12 @@ global_asm!(
     "j 1b",
 );
 
-/// Initializes BSP per-CPU `tp`, captures boot `satp` paging mode (Sv39/Sv48), and installs `stvec`.
+/// Initializes BSP per-CPU `tp`, enables `sstatus.FS`, captures boot `satp` paging mode
+/// (Sv39/Sv48), and installs `stvec`.
 pub fn early_init(hhdm_offset: u64, kernel_phys_base: u64, kernel_virt_base: u64) {
+    unsafe {
+        asm!("csrs sstatus, {0}", in(reg) SSTATUS_FS_DIRTY, options(nomem, nostack));
+    }
     smp::init_bsp_cpu();
     vspace::init(hhdm_offset, kernel_phys_base, kernel_virt_base);
     trap::install();

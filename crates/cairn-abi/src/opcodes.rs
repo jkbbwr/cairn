@@ -108,6 +108,7 @@ pub mod opcode {
     pub const OP_PCI_ENUM_INFO: u16 = 0x0054;
     pub const OP_PCI_BAR_MAP: u16 = 0x0055;
     pub const OP_IOMMU_DOMAIN_CREATE: u16 = 0x0056;
+    pub const OP_IRQ_CLAIM: u16 = 0x0057;
 
     // Faults, Inspection & Live Interposition
     pub const OP_FAULT_REPLY: u16 = 0x0060;
@@ -120,6 +121,8 @@ pub mod opcode {
     pub const OP_FLIGHT_RECORDER_MAP: u16 = 0x0067;
     pub const OP_PARK_WAIT_TARGET: u16 = 0x0068;
     pub const OP_CAP_INSPECT: u16 = 0x0069;
+    pub const OP_KMSG_MAP: u16 = 0x006A;
+    pub const OP_SYS_TELEMETRY_MAP: u16 = 0x006B;
 
     // Root Supervisor bootstrap & early console (System/Kernel tier capability-gated)
     pub const OP_CONSOLE_WRITE: u16 = 0x0070;

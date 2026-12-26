@@ -1,0 +1,13 @@
+[package]
+name = "cairn-smp-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "smp-probe"
+path = "src/main.rs"
+
+[dependencies]
+cairn-abi.workspace = true
+cairn-rt.workspace = true

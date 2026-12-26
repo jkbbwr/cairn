@@ -14,8 +14,13 @@ use core::arch::{asm, global_asm};
 use core::mem::size_of;
 
 pub const ARCH_NAME: &str = "x86_64";
+/// COM1 ISA IRQ 4 routed via IOAPIC to IDT vector `0x34`.
+pub const PLATFORM_CONSOLE_IRQ: u32 = 4;
 
-pub use apic::timer_freq_hz;
+pub use apic::{
+    enable_external_irq, mask_external_irq, pop_pending_external_irq, timer_freq_hz,
+    unmask_external_irq,
+};
 pub use cpu::{current_cpu, disable_interrupts, enable_interrupts, shutdown, wait_for_interrupt};
 #[allow(unused_imports)]
 pub use cpu::shutdown_with_code;
@@ -46,10 +51,10 @@ global_asm!(
     // Mask interrupts and clear DF before entering Rust.
     "cli",
     "cld",
-    // Enable SSE/FXSR (CR0: clear EM[2], set MP[1]; CR4: set OSFXSR[9] | OSXMMEXCPT[10])
-    // so compiler-emitted SSE2 instructions never trigger #UD.
+    // Enable SSE/FXSR (CR0: clear EM[2] & TS[3], set MP[1]; CR4: set OSFXSR[9] | OSXMMEXCPT[10])
+    // so compiler-emitted SSE2 instructions never trigger #UD or #NM.
     "mov rax, cr0",
-    "and ax, 0xfffb",
+    "and ax, 0xfff3",
     "or  ax, 0x0002",
     "mov cr0, rax",
     "mov rax, cr4",
@@ -70,6 +75,7 @@ global_asm!(
 /// Initializes COM1 serial, GDT/TSS/IDT, per-CPU `IA32_GS_BASE`, `EFER.NXE` + kernel PML4
 /// tracking, `SYSCALL` MSRs, and records HHDM for the Local APIC.
 pub fn early_init(hhdm_offset: u64, kernel_phys_base: u64, kernel_virt_base: u64) {
+    user::ensure_fpu_enabled();
     serial::init();
 
     let boot_stack_top = (&raw const BOOT_STACK as u64) + (size_of::<BootStack>() as u64);

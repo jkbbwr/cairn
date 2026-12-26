@@ -50,9 +50,9 @@ esac
 echo "[cairn-sh] Building kernel + userspace for arch=$ARCH ($TARGET)..."
 if [[ -n "$K_RUSTFLAGS" ]]; then
     RUSTFLAGS="$K_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel --target "$TARGET"
-    RUSTFLAGS="$U_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc --target "$TARGET"
+    RUSTFLAGS="$U_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-smp-probe --target "$TARGET"
 else
-    cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc --target "$TARGET"
+    cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-smp-probe --target "$TARGET"
 fi
 
 BIN_DIR="$ROOT_DIR/target/$TARGET/debug"
@@ -79,6 +79,8 @@ cp "$BIN_DIR/pong" "$INITRD_STAGE/pong.elf"
 cp "$BIN_DIR/fault-probe" "$INITRD_STAGE/fault-probe.elf"
 cp "$BIN_DIR/virtio-blk" "$INITRD_STAGE/virtio-blk.elf"
 cp "$BIN_DIR/blk-svc" "$INITRD_STAGE/blk-svc.elf"
+cp "$BIN_DIR/tty-svc" "$INITRD_STAGE/tty-svc.elf"
+cp "$BIN_DIR/smp-probe" "$INITRD_STAGE/smp-probe.elf"
 COPYFILE_DISABLE=1 tar --format=ustar -cf "$INITRD_TAR" -C "$INITRD_STAGE" .
 
 cp "$EFI_SRC" "$ESP_DIR/EFI/BOOT/$EFI_DST"
@@ -105,7 +107,7 @@ case "$ARCH" in
             qemu-system-aarch64
             -M virt,gic-version=3,iommu=smmuv3
             -cpu cortex-a72
-            -smp 2
+            -smp 4
             -m 256M
             -display none
             -serial mon:stdio
@@ -126,7 +128,7 @@ case "$ARCH" in
             -M q35
             -device intel-iommu,intremap=off
             -cpu qemu64,+fsgsbase
-            -smp 2
+            -smp 4
             -m 256M
             -display none
             -serial mon:stdio
@@ -149,7 +151,7 @@ case "$ARCH" in
             qemu-system-riscv64
             -M virt
             -device riscv-iommu-pci,off=false
-            -smp 2
+            -smp 4
             -m 256M
             -display none
             -serial mon:stdio
@@ -169,7 +171,7 @@ esac
 
 echo ""
 echo "============================================================"
-echo "  Cairn OS Interactive Shell ($ARCH, -smp 2, native IOMMU)"
+echo "  Cairn OS Interactive Shell ($ARCH, -smp 4, native IOMMU)"
 echo "  Tip: Ctrl+A X exits QEMU, or type 'shutdown' in cairn-sh"
 echo "============================================================"
 echo ""

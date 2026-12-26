@@ -2,11 +2,13 @@
 # Nested blocks define strict MemoryQuota, TrustTier, and CDT boundaries.
 
 supervisor init tier=system {
+    service tty0 elf=tty-svc.elf tier=system quota=4M restart=on-fault
     service blk0 elf=blk-svc.elf tier=system quota=4M match=pci:1af4:1042 restart=on-fault
     service net0 elf=virtio-net.elf tier=system quota=4M match=pci:1af4:1041 optional=true
 
     supervisor demo-sv tier=user quota=12M {
         service fault-probe elf=fault-probe.elf tier=user quota=4M autostart=false
+        service smp-probe elf=smp-probe.elf tier=user quota=4M autostart=false
         service ping elf=ping.elf tier=user quota=4M autostart=false
         service pong elf=pong.elf tier=user quota=4M autostart=false
     }

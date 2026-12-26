@@ -263,6 +263,10 @@ extern "C" fn cairn_ap_rust_entry(cpu_id: u64) -> ! {
     // Wake this CPU's GICv3 redistributor and enable ICC + SGI 0 + PPI 30.
     init_ap_gic(cpu_idx, mpidr);
 
+    // Arm this AP's local physical timer (10 ms periodic tick) so EL0 VCores get preemptive IRQs.
+    super::timer::init(10);
+    super::cpu::enable_interrupts();
+
     // Announce online status to BSP.
     CPUS[cpu_idx].online.store(1, Ordering::Release);
 

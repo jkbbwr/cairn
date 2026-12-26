@@ -14,12 +14,34 @@ pub mod vspace;
 use core::arch::{asm, global_asm};
 
 pub const ARCH_NAME: &str = "aarch64";
+/// QEMU `virt` PL011 UART SPI 1 (`INTID 33`).
+pub const PLATFORM_CONSOLE_IRQ: u32 = gic::PLATFORM_CONSOLE_IRQ;
 
 pub use cpu::{current_cpu, disable_interrupts, enable_interrupts, shutdown, wait_for_interrupt};
+pub use gic::{
+    enable_external_irq, mask_external_irq, pop_pending_external_irq, unmask_external_irq,
+};
 pub use mm::map_kernel_mmio_region;
 pub use smp::{monotonic_ns, online_cpu_count, send_ipi, start_secondary_cpus, tlb_shootdown_all};
 pub use timer::timer_freq_hz;
 pub use uart::{console_read_byte, console_write_byte};
+
+/// Ensures FP/SIMD (`CPACR_EL1.FPEN = 0b11`) is enabled for both EL1 and EL0 on the current core.
+#[inline]
+pub fn enable_fpu() {
+    unsafe {
+        let cpacr: u64;
+        asm!("mrs {0}, cpacr_el1", out(reg) cpacr, options(nomem, nostack));
+        if (cpacr & (3 << 20)) != (3 << 20) {
+            asm!(
+                "msr cpacr_el1, {0}",
+                "isb",
+                in(reg) cpacr | (3 << 20),
+                options(nomem, nostack)
+            );
+        }
+    }
+}
 
 /// Microarchitectural speculation/serialization barrier executed on trust-tier transitions.
 #[inline]
@@ -65,8 +87,9 @@ global_asm!(
     "b 1b",
 );
 
-/// Initializes Device-nGnRnE MMIO, early PL011 serial, per-CPU `TPIDR_EL1`, and EL1 vectors.
+/// Initializes Device-nGnRnE MMIO, early PL011 serial, per-CPU `TPIDR_EL1`, FP/SIMD, and EL1 vectors.
 pub fn early_init(hhdm_offset: u64, kernel_phys_base: u64, kernel_virt_base: u64) {
+    enable_fpu();
     smp::init_bsp_cpu();
     mm::init_early_mmio(hhdm_offset, kernel_phys_base, kernel_virt_base);
     uart::init();

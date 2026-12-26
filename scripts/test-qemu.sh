@@ -53,9 +53,9 @@ run_arch() {
 
     if [[ -n "$K_RUSTFLAGS" ]]; then
         RUSTFLAGS="$K_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel --target "$TARGET"
-        RUSTFLAGS="$U_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc --target "$TARGET"
+        RUSTFLAGS="$U_RUSTFLAGS" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-smp-probe --target "$TARGET"
     else
-        cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc --target "$TARGET"
+        cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-smp-probe --target "$TARGET"
     fi
 
     local BIN_DIR="$ROOT_DIR/target/$TARGET/debug"
@@ -79,6 +79,8 @@ run_arch() {
     cp "$BIN_DIR/fault-probe" "$INITRD_STAGE/fault-probe.elf"
     cp "$BIN_DIR/virtio-blk" "$INITRD_STAGE/virtio-blk.elf"
     cp "$BIN_DIR/blk-svc" "$INITRD_STAGE/blk-svc.elf"
+    cp "$BIN_DIR/tty-svc" "$INITRD_STAGE/tty-svc.elf"
+    cp "$BIN_DIR/smp-probe" "$INITRD_STAGE/smp-probe.elf"
     COPYFILE_DISABLE=1 tar --format=ustar -cf "$INITRD_TAR" -C "$INITRD_STAGE" .
 
     cp "$EFI_SRC" "$ESP_DIR/EFI/BOOT/$EFI_DST"
@@ -105,7 +107,7 @@ EOF
                 qemu-system-aarch64
                 -M virt,gic-version=3,iommu=smmuv3
                 -cpu cortex-a72
-                -smp 2
+                -smp 4
                 -m 256M
                 -display none
                 -serial stdio
@@ -126,7 +128,7 @@ EOF
                 -M q35
                 -device intel-iommu,intremap=off
                 -cpu qemu64,+fsgsbase
-                -smp 2
+                -smp 4
                 -m 256M
                 -display none
                 -serial stdio
@@ -149,7 +151,7 @@ EOF
                 qemu-system-riscv64
                 -M virt
                 -device riscv-iommu-pci,off=false
-                -smp 2
+                -smp 4
                 -m 256M
                 -display none
                 -serial stdio
@@ -180,8 +182,8 @@ EOF
         echo "[cairn-test] FAIL ($ARCH): one or more userspace tests failed" >&2
         return 1
     fi
-    if ! grep -q "\[TEST-SUMMARY\] passed=16 failed=0 skipped=0" "$LOG_FILE"; then
-        echo "[cairn-test] FAIL ($ARCH): expected passed=16 failed=0 skipped=0 (full M6 SMP+IOMMU+ext4+store+POSIX+blk-svc+net parity)" >&2
+    if ! grep -q "\[TEST-SUMMARY\] passed=20 failed=0 skipped=0" "$LOG_FILE"; then
+        echo "[cairn-test] FAIL ($ARCH): expected passed=20 failed=0 skipped=0 (full M7 SMP-4+FPU+IOMMU+QSBR+kmsg+tty-svc parity)" >&2
         return 1
     fi
     echo "[cairn-test] PASS ($ARCH): $(grep '\[TEST-SUMMARY\]' "$LOG_FILE" | tail -n 1)"
@@ -194,7 +196,7 @@ if [[ "$MODE" == "all" ]]; then
     run_arch x86_64
     run_arch riscv64
     echo ""
-    echo "[cairn-test] ALL HOST TESTS + AARCH64 + X86_64 + RISCV64 (ALL -smp 2 + NATIVE IOMMU, 16/16 PASS, 0 SKIP) PASSED!"
+    echo "[cairn-test] ALL HOST TESTS + AARCH64 + X86_64 + RISCV64 (ALL -smp 4 + NATIVE IOMMU, 20/20 PASS, 0 SKIP) PASSED!"
 else
     run_arch "$MODE"
 fi

@@ -12,13 +12,15 @@
 //!     VECTOR_ENTRY cairn_el0_serror_entry
 //! ```
 //! Because `SP_EL1` is untouched while executing in EL0, any exception taken from
-//! EL0 lands with `SP` pointing directly to the 112-byte kernel frame established by
-//! `run_el0_once`. `cairn_el0_trap_exit` saves the full EL0 architectural state back
-//! into `UserContext`, acknowledges GICv3 IRQs on `TRAP_IRQ`, restores EL1 callee-saved
-//! registers `x19..x30`, and returns the trap reason to `run_el0_once`'s caller.
+//! EL0 lands with `SP` pointing directly to the 176-byte kernel frame established by
+//! `run_el0_once`. `cairn_el0_trap_exit` saves the full EL0 architectural state
+//! (GPRs, `SP_EL0`, `ELR_EL1`, `SPSR_EL1`, `TPIDR_EL0`, `FPCR`/`FPSR`, and NEON/FP
+//! `q0..q31`) back into `UserContext`, acknowledges GICv3 IRQs on `TRAP_IRQ`, restores
+//! EL1 callee-saved registers `d8..d15` and `x19..x30`, and returns the trap reason to
+//! `run_el0_once`'s caller.
 
 use core::arch::{asm, global_asm};
-use core::mem::{offset_of, size_of};
+use core::mem::{align_of, offset_of, size_of};
 use core::sync::atomic::Ordering;
 
 pub use crate::arch::UserExit;
@@ -37,14 +39,20 @@ const EC_SVC_AARCH64: u64 = 0x15;
 const EC_INST_ABORT_LOWER_EL: u64 = 0x20;
 const EC_DATA_ABORT_LOWER_EL: u64 = 0x24;
 
-/// Full EL0 architectural register context saved/restored across `eret` and traps.
-#[repr(C)]
+/// Full EL0 architectural register context saved/restored across `eret` and traps,
+/// including `TPIDR_EL0` TLS base and full NEON/FP state (`FPCR`/`FPSR` + `q0..q31`).
+#[repr(C, align(16))]
 #[derive(Clone, Debug)]
 pub struct UserContext {
     pub x: [u64; 31],
     pub sp_el0: u64,
     pub elr_el1: u64,
     pub spsr_el1: u64,
+    pub tpidr_el0: u64,
+    pub fpcr: u64,
+    pub fpsr: u64,
+    pub _fp_pad: u64,
+    pub q: [[u64; 2]; 32],
 }
 
 const _: () = {
@@ -52,12 +60,19 @@ const _: () = {
     assert!(offset_of!(UserContext, sp_el0) == 248);
     assert!(offset_of!(UserContext, elr_el1) == 256);
     assert!(offset_of!(UserContext, spsr_el1) == 264);
-    assert!(size_of::<UserContext>() == 272);
+    assert!(offset_of!(UserContext, tpidr_el0) == 272);
+    assert!(offset_of!(UserContext, fpcr) == 280);
+    assert!(offset_of!(UserContext, fpsr) == 288);
+    assert!(offset_of!(UserContext, _fp_pad) == 296);
+    assert!(offset_of!(UserContext, q) == 304);
+    assert!(size_of::<UserContext>() == 816);
+    assert!(align_of::<UserContext>() == 16);
 };
 
 impl UserContext {
     /// Creates an initial EL0t user context with DAIF unmasked (`spsr_el1 = 0x0`)
-    /// so hardware timer IRQs preempt EL0 cleanly, with `arg0` passed in `x0`.
+    /// so hardware timer IRQs preempt EL0 cleanly, with `arg0` passed in `x0` and
+    /// zeroed TLS/NEON/FP state to prevent cross-domain leakage.
     pub const fn new(entry_va: u64, stack_top_va: u64, arg0: u64) -> Self {
         let mut x = [0u64; 31];
         x[0] = arg0;
@@ -66,6 +81,11 @@ impl UserContext {
             sp_el0: stack_top_va,
             elr_el1: entry_va,
             spsr_el1: 0x0,
+            tpidr_el0: 0,
+            fpcr: 0,
+            fpsr: 0,
+            _fp_pad: 0,
+            q: [[0u64; 2]; 32],
         }
     }
 
@@ -84,25 +104,52 @@ global_asm!(
     // Save caller DAIF and mask IRQ/FIQ so switching to EL0 state is atomic.
     "mrs x9, daif",
     "msr daifset, #0x3",
-    // Allocate 112-byte (7 * 16, 16-byte aligned) kernel frame on SP_EL1:
-    //   [sp, #0..96]  = callee-saved x19..x30
-    //   [sp, #96]     = ctx (*mut UserContext)
-    //   [sp, #104]    = caller saved DAIF
-    "sub sp, sp, #112",
+    // Allocate 176-byte (11 * 16, 16-byte aligned) kernel frame on SP_EL1:
+    //   [sp, #0..96]    = callee-saved GPRs x19..x30
+    //   [sp, #96..160]  = callee-saved FP/SIMD d8..d15
+    //   [sp, #160]      = ctx (*mut UserContext)
+    //   [sp, #168]      = caller saved DAIF
+    "sub sp, sp, #176",
     "stp x19, x20, [sp, #0]",
     "stp x21, x22, [sp, #16]",
     "stp x23, x24, [sp, #32]",
     "stp x25, x26, [sp, #48]",
     "stp x27, x28, [sp, #64]",
     "stp x29, x30, [sp, #80]",
-    "stp x0,  x9,  [sp, #96]",
+    "stp d8,  d9,  [sp, #96]",
+    "stp d10, d11, [sp, #112]",
+    "stp d12, d13, [sp, #128]",
+    "stp d14, d15, [sp, #144]",
+    "stp x0,  x9,  [sp, #160]",
 
-    // Load EL0 system registers from ctx (x0).
+    // Load EL0 system, TLS, and FP control/status registers from ctx (x0).
     "ldp x10, x11, [x0, #248]",
-    "ldr x12,      [x0, #264]",
-    "msr sp_el0,   x10",
-    "msr elr_el1,  x11",
-    "msr spsr_el1, x12",
+    "ldp x12, x13, [x0, #264]",
+    "ldp x14, x15, [x0, #280]",
+    "msr sp_el0,    x10",
+    "msr elr_el1,   x11",
+    "msr spsr_el1,  x12",
+    "msr tpidr_el0, x13",
+    "msr fpcr,      x14",
+    "msr fpsr,      x15",
+
+    // Load EL0 NEON/FP registers q0..q31 from ctx.q ([x0, #304..816]).
+    "ldp q0,  q1,  [x0, #304]",
+    "ldp q2,  q3,  [x0, #336]",
+    "ldp q4,  q5,  [x0, #368]",
+    "ldp q6,  q7,  [x0, #400]",
+    "ldp q8,  q9,  [x0, #432]",
+    "ldp q10, q11, [x0, #464]",
+    "ldp q12, q13, [x0, #496]",
+    "ldp q14, q15, [x0, #528]",
+    "ldp q16, q17, [x0, #560]",
+    "ldp q18, q19, [x0, #592]",
+    "ldp q20, q21, [x0, #624]",
+    "ldp q22, q23, [x0, #656]",
+    "ldp q24, q25, [x0, #688]",
+    "ldp q26, q27, [x0, #720]",
+    "ldp q28, q29, [x0, #752]",
+    "ldp q30, q31, [x0, #784]",
 
     // Load EL0 general-purpose registers x2..x30, then x0..x1 last.
     "ldp x2,  x3,  [x0, #16]",
@@ -153,14 +200,14 @@ global_asm!(
     "b cairn_el0_trap_exit",
 
     // Shared EL0 trap exit trampoline:
-    //   [sp, #0..16]  = temporarily pushed user x0, x1
-    //   [sp, #16..128] = 112-byte kernel frame from cairn_run_el0_once
-    //   x1            = trap reason (TRAP_SYNC / TRAP_IRQ / TRAP_FIQ / TRAP_SERROR)
+    //   [sp, #0..16]   = temporarily pushed user x0, x1
+    //   [sp, #16..192] = 176-byte kernel frame from cairn_run_el0_once
+    //   x1             = trap reason (TRAP_SYNC / TRAP_IRQ / TRAP_FIQ / TRAP_SERROR)
     ".balign 4",
     ".global cairn_el0_trap_exit",
     "cairn_el0_trap_exit:",
-    // Recover ctx (*mut UserContext) from [sp, #112] (16 + 96).
-    "ldr x0, [sp, #112]",
+    // Recover ctx (*mut UserContext) from [sp, #176] (16 + 160).
+    "ldr x0, [sp, #176]",
 
     // Save EL0 general-purpose registers x2..x30 directly into ctx.
     "stp x2,  x3,  [x0, #16]",
@@ -180,16 +227,41 @@ global_asm!(
     "str x30,      [x0, #240]",
 
     // Pop temporarily saved user x0, x1 and store them into ctx.x[0..2].
-    // After this post-index load, sp points back to the 112-byte kernel frame.
+    // After this post-index load, sp points back to the 176-byte kernel frame.
     "ldp x2, x3, [sp], #16",
     "stp x2, x3, [x0, #0]",
 
-    // Save EL0 SP_EL0, ELR_EL1, and SPSR_EL1 into ctx.
+    // Save EL0 SP_EL0, ELR_EL1, SPSR_EL1, TPIDR_EL0, FPCR, and FPSR into ctx.
     "mrs x2, sp_el0",
     "mrs x3, elr_el1",
     "mrs x4, spsr_el1",
+    "mrs x5, tpidr_el0",
+    "mrs x6, fpcr",
+    "mrs x7, fpsr",
     "stp x2, x3, [x0, #248]",
-    "str x4,     [x0, #264]",
+    "stp x4, x5, [x0, #264]",
+    "stp x6, x7, [x0, #280]",
+
+    // Save EL0 NEON/FP registers q0..q31 into ctx.q ([x0, #304..816]) before any Rust code runs.
+    "stp q0,  q1,  [x0, #304]",
+    "stp q2,  q3,  [x0, #336]",
+    "stp q4,  q5,  [x0, #368]",
+    "stp q6,  q7,  [x0, #400]",
+    "stp q8,  q9,  [x0, #432]",
+    "stp q10, q11, [x0, #464]",
+    "stp q12, q13, [x0, #496]",
+    "stp q14, q15, [x0, #528]",
+    "stp q16, q17, [x0, #560]",
+    "stp q18, q19, [x0, #592]",
+    "stp q20, q21, [x0, #624]",
+    "stp q22, q23, [x0, #656]",
+    "stp q24, q25, [x0, #688]",
+    "stp q26, q27, [x0, #720]",
+    "stp q28, q29, [x0, #752]",
+    "stp q30, q31, [x0, #784]",
+
+    // Reset FPCR to default IEEE-754 mode for EL1 before invoking any Rust handler.
+    "msr fpcr, xzr",
 
     // If an IRQ preempted EL0 (x1 == TRAP_IRQ), ack/handle/EOI it while IRQs are masked.
     "cmp x1, #1",
@@ -200,14 +272,18 @@ global_asm!(
     "1:",
     // Return trap reason in x0, restore EL1 callee-saved registers, SP, and DAIF.
     "mov x0, x1",
-    "ldr x9,       [sp, #104]",
+    "ldr x9,       [sp, #168]",
+    "ldp d8,  d9,  [sp, #96]",
+    "ldp d10, d11, [sp, #112]",
+    "ldp d12, d13, [sp, #128]",
+    "ldp d14, d15, [sp, #144]",
     "ldp x19, x20, [sp, #0]",
     "ldp x21, x22, [sp, #16]",
     "ldp x23, x24, [sp, #32]",
     "ldp x25, x26, [sp, #48]",
     "ldp x27, x28, [sp, #64]",
     "ldp x29, x30, [sp, #80]",
-    "add sp, sp, #112",
+    "add sp, sp, #176",
     "msr daif, x9",
     "ret",
 );
@@ -226,6 +302,10 @@ extern "C" fn cairn_handle_el0_irq() {
     if intid < 1020 {
         if intid == super::timer::TIMER_PPI_INTID {
             super::timer::handle_irq();
+        } else if intid == super::smp::IPI_SGI_INTID {
+            super::smp::handle_ipi();
+        } else if (32..256).contains(&intid) {
+            super::gic::record_external_irq(intid);
         }
         super::gic::eoi_irq(intid);
     }
@@ -242,6 +322,7 @@ extern "C" fn cairn_handle_el0_irq() {
 /// - `ctx` must hold a valid EL0 `spsr_el1` (mode bits `0b0000`).
 #[inline]
 pub unsafe fn run_el0_once(ctx: &mut UserContext) -> u64 {
+    super::enable_fpu();
     unsafe { cairn_run_el0_once(ctx as *mut UserContext) }
 }
 

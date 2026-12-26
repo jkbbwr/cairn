@@ -221,6 +221,9 @@ extern "C" fn cairn_x86_64_ap_rust_entry(cpu_id: u64) -> ! {
         }
     }
 
+    // Enable x87/SSE/FXSR state (clear EM & TS, set MP/OSFXSR/OSXMMEXCPT).
+    super::user::ensure_fpu_enabled();
+
     // Enable EFER.NXE before loading the kernel PML4 (which marks MMIO pages NX).
     super::vspace::ensure_nxe();
     let kcr3 = super::vspace::kernel_cr3();
@@ -230,14 +233,18 @@ extern "C" fn cairn_x86_64_ap_rust_entry(cpu_id: u64) -> ! {
         }
     }
 
-    // Load shared kernel GDT (without reloading BSP's busy TSS) and shared kernel IDT.
-    super::gdt_idt::init_ap();
+    // Load this AP's private GDT + 64-bit TSS (`ltr`) and shared kernel IDT.
+    super::gdt_idt::init_ap(cpu_idx);
 
     // Must run after GDT segment reload so `mov gs, ax` does not clear `IA32_GS_BASE`.
     bind_cpu_local(cpu_idx);
 
-    // Enable this AP's Local APIC (SVR = 0x1FF, TPR = 0) without touching the 8259 PIC.
+    // Configure SYSCALL/SYSRET MSRs so Ring-3 VCores on this AP can invoke `ring_enter`.
+    super::user::init_syscall();
+
+    // Enable this AP's Local APIC (SVR = 0x1FF, TPR = 0) and periodic preemptive timer.
     super::apic::init_ap();
+    super::apic::init_ap_timer();
     CPU_LAPIC_ID[cpu_idx].store(super::apic::lapic_id(), Ordering::Release);
 
     // Enable interrupts before announcing online so IPIs and TLB shootdowns are serviced immediately.

@@ -13,7 +13,7 @@
 
 use core::arch::{asm, global_asm};
 use core::mem::{offset_of, size_of};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// `scause` interrupt flag bit (bit 63 on RV64).
 pub const SCAUSE_INTERRUPT_BIT: u64 = 1u64 << 63;
@@ -21,11 +21,38 @@ pub const SCAUSE_INTERRUPT_BIT: u64 = 1u64 << 63;
 pub const SCAUSE_SUPERVISOR_SOFTWARE: u64 = SCAUSE_INTERRUPT_BIT | 1;
 /// `scause` value for Supervisor Timer Interrupt (`interrupt=1, code=5`).
 pub const SCAUSE_SUPERVISOR_TIMER: u64 = SCAUSE_INTERRUPT_BIT | 5;
+/// `scause` value for Supervisor External Interrupt (`interrupt=1, code=9`).
+pub const SCAUSE_SUPERVISOR_EXTERNAL: u64 = SCAUSE_INTERRUPT_BIT | 9;
 
+/// `sstatus.SIE` (Supervisor Interrupt Enable, bit 1).
+const SSTATUS_SIE: u64 = 1u64 << 1;
 /// `sie.STIE` (Supervisor Timer Interrupt Enable, bit 5).
 const SIE_STIE: u64 = 1u64 << 5;
+/// `sie.SEIE` (Supervisor External Interrupt Enable, bit 9).
+const SIE_SEIE: u64 = 1u64 << 9;
+
+// QEMU `virt` PLIC physical memory map (Hart 0 S-mode = Context 1).
+const PLIC_PHYS_BASE: u64 = 0x0C00_0000;
+const PLIC_CTRL_SIZE: usize = 0x3000;
+const PLIC_CTX1_ENABLE_OFFSET: usize = 0x2080;
+const PLIC_CTX1_PHYS_BASE: u64 = 0x0C20_1000;
+const PLIC_CTX1_SIZE: usize = 0x1000;
+const PLIC_CTX1_THRESHOLD_OFFSET: usize = 0x0000;
+const PLIC_CTX1_CLAIM_OFFSET: usize = 0x0004;
+
+/// Maximum external IRQ ID supported by the lock-free pending bitmap (`4 * 64 = 256`).
+const MAX_EXTERNAL_IRQS: u32 = 256;
 
 static TICK_INTERVAL: AtomicU64 = AtomicU64::new(0);
+static PLIC_CTRL_BASE: AtomicUsize = AtomicUsize::new(0);
+static PLIC_CTX1_BASE: AtomicUsize = AtomicUsize::new(0);
+static PLIC_LOCK: AtomicBool = AtomicBool::new(false);
+static PENDING_EXT_IRQS: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 
 /// Full S-mode trap frame saved on the kernel stack for S-mode interrupts and exceptions.
 #[repr(C)]
@@ -196,6 +223,195 @@ pub fn handle_timer_irq() {
     cpu.irq_nesting.fetch_sub(1, Ordering::Relaxed);
 }
 
+/// Runs `f` with local S-mode interrupts masked and the PLIC register spinlock held.
+#[inline]
+fn with_plic_lock<F: FnOnce()>(f: F) {
+    let saved_sstatus: u64;
+    unsafe {
+        asm!("csrrci {0}, sstatus, 2", out(reg) saved_sstatus, options(nomem, nostack));
+    }
+    while PLIC_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        while PLIC_LOCK.load(Ordering::Relaxed) {
+            core::hint::spin_loop();
+        }
+    }
+    f();
+    PLIC_LOCK.store(false, Ordering::Release);
+    if (saved_sstatus & SSTATUS_SIE) != 0 {
+        unsafe {
+            asm!("csrsi sstatus, 2", options(nomem, nostack));
+        }
+    }
+}
+
+/// Lazily maps the QEMU `virt` PLIC priority/enable (`0x0C00_0000`, 3 pages) and
+/// Context 1 threshold/claim (`0x0C20_1000`, 1 page) MMIO regions and caches their VAs.
+fn ensure_plic_mapped() -> Option<(usize, usize)> {
+    let mut ctrl = PLIC_CTRL_BASE.load(Ordering::Acquire);
+    let mut ctx1 = PLIC_CTX1_BASE.load(Ordering::Acquire);
+    if ctrl != 0 && ctx1 != 0 {
+        return Some((ctrl, ctx1));
+    }
+    if crate::mm::frame::stats().0 == 0 {
+        return None;
+    }
+    if ctrl == 0 {
+        let ptr = super::vspace::map_kernel_mmio_region(PLIC_PHYS_BASE, PLIC_CTRL_SIZE).ok()?;
+        match PLIC_CTRL_BASE.compare_exchange(
+            0,
+            ptr as usize,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => ctrl = ptr as usize,
+            Err(existing) => ctrl = existing,
+        }
+    }
+    if ctx1 == 0 {
+        let ptr =
+            super::vspace::map_kernel_mmio_region(PLIC_CTX1_PHYS_BASE, PLIC_CTX1_SIZE).ok()?;
+        match PLIC_CTX1_BASE.compare_exchange(
+            0,
+            ptr as usize,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => ctx1 = ptr as usize,
+            Err(existing) => ctx1 = existing,
+        }
+    }
+    Some((ctrl, ctx1))
+}
+
+#[inline]
+unsafe fn plic_set_enable_unlocked(ctrl: usize, irq: u32, enable: bool) {
+    let reg = (ctrl + PLIC_CTX1_ENABLE_OFFSET + ((irq as usize) / 32) * 4) as *mut u32;
+    let bit = 1u32 << (irq % 32);
+    unsafe {
+        let cur = reg.read_volatile();
+        let next = if enable { cur | bit } else { cur & !bit };
+        reg.write_volatile(next);
+    }
+}
+
+/// Enables PLIC external interrupt `irq` for Hart 0 S-mode (Context 1) and sets `sie.SEIE`.
+#[allow(dead_code)]
+pub fn enable_external_irq(irq: u32) {
+    if irq == 0 || irq >= MAX_EXTERNAL_IRQS {
+        return;
+    }
+    let Some((ctrl, ctx1)) = ensure_plic_mapped() else {
+        return;
+    };
+    if irq == super::PLATFORM_CONSOLE_IRQ {
+        super::sbi::set_rx_irq_enabled(true);
+    }
+    with_plic_lock(|| unsafe {
+        // Set source priority to 1 (lowest non-zero enabled priority).
+        let prio_reg = (ctrl + (irq as usize) * 4) as *mut u32;
+        prio_reg.write_volatile(1);
+        // Allow all non-zero priorities on Context 1 (threshold = 0).
+        let thresh_reg = (ctx1 + PLIC_CTX1_THRESHOLD_OFFSET) as *mut u32;
+        thresh_reg.write_volatile(0);
+        // Enable IRQ bit in Context 1 enable bitmap.
+        plic_set_enable_unlocked(ctrl, irq, true);
+    });
+    unsafe {
+        asm!("csrs sie, {0}", in(reg) SIE_SEIE, options(nomem, nostack));
+    }
+}
+
+/// Masks PLIC external interrupt `irq` for Context 1 (Hart 0 S-mode).
+#[allow(dead_code)]
+pub fn mask_external_irq(irq: u32) {
+    if irq == 0 || irq >= MAX_EXTERNAL_IRQS {
+        return;
+    }
+    let Some((ctrl, _)) = ensure_plic_mapped() else {
+        return;
+    };
+    with_plic_lock(|| unsafe {
+        plic_set_enable_unlocked(ctrl, irq, false);
+    });
+}
+
+/// Unmasks PLIC external interrupt `irq` for Context 1 (Hart 0 S-mode).
+#[allow(dead_code)]
+pub fn unmask_external_irq(irq: u32) {
+    if irq == 0 || irq >= MAX_EXTERNAL_IRQS {
+        return;
+    }
+    let Some((ctrl, _)) = ensure_plic_mapped() else {
+        return;
+    };
+    with_plic_lock(|| unsafe {
+        plic_set_enable_unlocked(ctrl, irq, true);
+    });
+}
+
+/// Records a fired external IRQ in `PENDING_EXT_IRQS` and masks it in the PLIC
+/// so level-triggered sources do not storm before userspace completes the CQE.
+fn record_external_irq(irq: u32) {
+    if irq == 0 || irq >= MAX_EXTERNAL_IRQS {
+        return;
+    }
+    let word = (irq / 64) as usize;
+    let bit = irq % 64;
+    PENDING_EXT_IRQS[word].fetch_or(1u64 << bit, Ordering::Release);
+
+    let ctrl = PLIC_CTRL_BASE.load(Ordering::Acquire);
+    if ctrl != 0 {
+        with_plic_lock(|| unsafe {
+            plic_set_enable_unlocked(ctrl, irq, false);
+        });
+    }
+}
+
+/// Pops one pending external IRQ number from the lock-free `PENDING_EXT_IRQS` bitmap.
+#[allow(dead_code)]
+pub fn pop_pending_external_irq() -> Option<u32> {
+    for (word_idx, slot) in PENDING_EXT_IRQS.iter().enumerate() {
+        loop {
+            let bits = slot.load(Ordering::Acquire);
+            if bits == 0 {
+                break;
+            }
+            let bit = bits.trailing_zeros();
+            let mask = 1u64 << bit;
+            if slot
+                .compare_exchange_weak(bits, bits & !mask, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some((word_idx as u32) * 64 + bit);
+            }
+        }
+    }
+    None
+}
+
+/// Claims, records/masks, and completes a Supervisor External Interrupt from PLIC Context 1.
+pub fn handle_external_irq() {
+    let cpu = super::cpu::current_cpu();
+    cpu.irq_nesting.fetch_add(1, Ordering::Relaxed);
+
+    let ctx1 = PLIC_CTX1_BASE.load(Ordering::Acquire);
+    if ctx1 != 0 {
+        let claim_reg = (ctx1 + PLIC_CTX1_CLAIM_OFFSET) as *mut u32;
+        let irq = unsafe { claim_reg.read_volatile() };
+        if irq > 0 {
+            record_external_irq(irq);
+            unsafe {
+                claim_reg.write_volatile(irq);
+            }
+        }
+    }
+
+    cpu.irq_nesting.fetch_sub(1, Ordering::Relaxed);
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn cairn_s_trap_handler(tf: &mut TrapFrame) {
     if tf.scause == SCAUSE_SUPERVISOR_TIMER {
@@ -208,8 +424,13 @@ extern "C" fn cairn_s_trap_handler(tf: &mut TrapFrame) {
         return;
     }
 
+    if tf.scause == SCAUSE_SUPERVISOR_EXTERNAL {
+        handle_external_irq();
+        return;
+    }
+
     if (tf.scause & SCAUSE_INTERRUPT_BIT) != 0 {
-        // Ignore unexpected supervisor external IRQs gracefully.
+        // Ignore unexpected supervisor interrupts gracefully.
         return;
     }
 

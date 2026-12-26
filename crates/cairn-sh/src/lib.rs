@@ -14,17 +14,22 @@ extern crate std;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub use cairn_abi::{CapId, FlightRecord, TrustTier, cap_rights, errno, flight_event, iommu_kind};
+pub use cairn_abi::{
+    CapId, FlightRecord, TrustTier, cap_rights, cpu_role, errno, flight_event, iommu_kind,
+    kmsg_level, kmsg_subsys,
+};
 
 pub mod boottree;
 pub mod commands;
 pub mod editor;
 pub mod highlight;
+pub mod top_ui;
 
 pub use boottree::{BootNode, NodeKind, parse_boot_tree, render_supervision_tree};
 pub use commands::{KNOWN_COMMANDS, exec_command, format_hex_dump, parse_human_size, run_shell};
 pub use editor::{CompletionContext, EditEvent, LineEditor, MAX_HISTORY};
-pub use highlight::render_highlighted;
+pub use highlight::{render_highlighted, render_highlighted_with_programs};
+pub use top_ui::render_htop_header;
 
 /// Snapshot of global hardware and kernel runtime statistics returned by [`ShellHost::sys_info`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +137,50 @@ pub struct ShellNetInfo {
     pub mask: [u8; 4],
     pub gateway: [u8; 4],
     pub iommu_kind: u32,
+}
+
+/// Per-CPU telemetry snapshot used by Cairn's `htop`-style `top` header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellCpuStat {
+    pub cpu_id: u32,
+    pub online: bool,
+    pub role: u32,
+    pub current_domain_id: u32,
+    pub user_ticks: u64,
+    pub kernel_ticks: u64,
+    pub sqpoll_ticks: u64,
+    pub idle_ticks: u64,
+}
+
+/// System-wide telemetry snapshot returned by [`ShellHost::system_telemetry`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellSystemTelemetry {
+    pub online_cpus: u32,
+    pub iommu_kind: u32,
+    pub iommu_domains: u32,
+    pub active_rings: u32,
+    pub active_domains: u32,
+    pub active_vcores: u32,
+    pub running_vcores: u32,
+    pub total_frames: u64,
+    pub free_frames: u64,
+    pub slab_frames: u64,
+    pub qsbr_epoch: u64,
+    pub qsbr_quarantined: u64,
+    pub sqpoll_total_ops: u64,
+    pub trap_total_count: u64,
+    pub uptime_ns: u64,
+    pub cpus: Vec<ShellCpuStat>,
+}
+
+/// Single kernel log ring (`kmsg`) record returned by [`ShellHost::read_kmsg`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellKmsgEntry {
+    pub timestamp_ns: u64,
+    pub cpu_id: u32,
+    pub level: u8,
+    pub subsys: u8,
+    pub text: String,
 }
 
 /// Runtime host abstraction decoupling `cairn-sh` from userspace syscalls and QEMU I/O.
@@ -335,6 +384,32 @@ pub trait ShellHost {
         Err(cairn_abi::errno::ERR_NOSYS)
     }
 
+    // --- System Telemetry (`top`), Kernel Log Ring (`dmesg`), Service Logs (`logs`), Standalone ELF Exec ---
+
+    /// Read a live snapshot of Cairn's read-only system telemetry page for `htop`-style `top`.
+    fn system_telemetry(&mut self) -> Option<ShellSystemTelemetry> {
+        None
+    }
+
+    /// Drain/read entries from the lock-free kernel log ring (`kmsg`), returning `(entries, dropped)`.
+    fn read_kmsg(&mut self) -> Result<(Vec<ShellKmsgEntry>, u64), i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Read up to `max_lines` bounded rotated log lines from `cairn-log` for `service`.
+    fn read_service_logs(&mut self, service: &str, max_lines: usize) -> Result<Vec<String>, i64> {
+        let _ = (service, max_lines);
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Attempt to run a standalone `.elf` program matching `name` with `args` in an isolated domain.
+    ///
+    /// Returns `Ok(None)` when no matching `.elf` exists, or `Ok(Some(exit_code))` once it finishes.
+    fn exec_program(&mut self, name: &str, args: &[&str]) -> Result<Option<i64>, i64> {
+        let _ = (name, args);
+        Ok(None)
+    }
+
     // --- Actions ---
 
     /// Execute the on-demand integration self-test suite, returning `(passed, failed, skipped)`.
@@ -352,6 +427,42 @@ pub fn iommu_kind_name(kind: u32) -> &'static str {
         iommu_kind::RISCV_IOMMU => "RISC-V IOMMU",
         iommu_kind::IDENTITY_FALLBACK => "Identity Fallback",
         _ => "Unknown IOMMU",
+    }
+}
+
+/// Short role tag displayed per CPU in Cairn's `htop`-style `top` header.
+pub fn cpu_role_tag(role: u32) -> &'static str {
+    match role {
+        cpu_role::SYSTEM => "Sys",
+        cpu_role::USER => "User",
+        cpu_role::UNTRUSTED => "Untrst",
+        cpu_role::SQPOLL => "SQPOLL",
+        cpu_role::KERNEL => "Kern",
+        _ => "Idle",
+    }
+}
+
+/// Short subsystem label for `kmsg` / `dmesg` log records.
+pub fn kmsg_subsys_name(subsys: u8) -> &'static str {
+    match subsys {
+        kmsg_subsys::BOOT => "BOOT",
+        kmsg_subsys::HW => "HW",
+        kmsg_subsys::SMP => "SMP",
+        kmsg_subsys::IOMMU => "IOMMU",
+        kmsg_subsys::SCHED => "SCHED",
+        kmsg_subsys::FAULT => "FAULT",
+        kmsg_subsys::IRQ => "IRQ",
+        _ => "KERN",
+    }
+}
+
+/// Severity label for `kmsg` / `dmesg` log records.
+pub fn kmsg_level_name(level: u8) -> &'static str {
+    match level {
+        kmsg_level::WARN => "WARN",
+        kmsg_level::ERROR => "ERROR",
+        kmsg_level::FAULT => "FAULT",
+        _ => "INFO",
     }
 }
 

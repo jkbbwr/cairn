@@ -4,11 +4,16 @@
 extern crate std;
 
 pub mod bitmap;
+pub mod kmsg;
 pub mod opcodes;
 pub mod ring;
 pub mod telemetry;
 
 pub use bitmap::ActiveBitmap;
+pub use kmsg::{
+    CpuTelemetry, KMSG_SLOTS, KernelLogEntry, KernelLogPage, MAX_TELEMETRY_CPUS,
+    SystemTelemetryPage, cpu_role, kmsg_level, kmsg_subsys,
+};
 pub use opcodes::*;
 pub use ring::{ConsumerControl, Cqe, ProducerControl, RingConsumer, RingFull, RingProducer, Sqe};
 pub use telemetry::{

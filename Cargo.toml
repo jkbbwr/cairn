@@ -9,6 +9,7 @@ members = [
     "crates/cairn-fs",
     "crates/cairn-ext4",
     "crates/cairn-store",
+    "crates/cairn-log",
     "crates/cairn-net",
     "crates/cairn-svc",
     "crates/cairn-posix",
@@ -21,6 +22,8 @@ members = [
     "userspace/fault-probe",
     "userspace/virtio-blk",
     "userspace/blk-svc",
+    "userspace/tty-svc",
+    "userspace/smp-probe",
 ]
 default-members = [
     "crates/cairn-abi",
@@ -31,6 +34,7 @@ default-members = [
     "crates/cairn-fs",
     "crates/cairn-ext4",
     "crates/cairn-store",
+    "crates/cairn-log",
     "crates/cairn-net",
     "crates/cairn-svc",
     "crates/cairn-posix",
@@ -52,6 +56,7 @@ cairn-sys = { path = "crates/cairn-sys" }
 cairn-fs = { path = "crates/cairn-fs" }
 cairn-ext4 = { path = "crates/cairn-ext4" }
 cairn-store = { path = "crates/cairn-store" }
+cairn-log = { path = "crates/cairn-log" }
 cairn-net = { path = "crates/cairn-net" }
 cairn-svc = { path = "crates/cairn-svc" }
 cairn-posix = { path = "crates/cairn-posix" }

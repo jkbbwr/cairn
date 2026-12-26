@@ -1,7 +1,7 @@
-//! x86_64 Local APIC (xAPIC MMIO / x2APIC MSR) driver, legacy 8259 PIC masking,
-//! and periodic Local APIC timer.
+//! x86_64 Local APIC (xAPIC MMIO / x2APIC MSR) driver, IOAPIC external IRQ routing,
+//! legacy 8259 PIC masking, and periodic Local APIC timer.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 
 use super::cpu::{
     IA32_APIC_BASE, outb, rdmsr, restore_interrupts, save_and_disable_interrupts, wrmsr,
@@ -9,8 +9,19 @@ use super::cpu::{
 
 /// IDT vector assigned to the Local APIC periodic timer IRQ.
 pub const TIMER_VECTOR: u8 = 32;
+/// Base IDT vector assigned to IOAPIC external IRQs (`0x30 + irq`).
+pub const EXT_IRQ_VECTOR_BASE: u8 = 0x30;
+/// Exclusive upper bound of IDT vectors registered for ISA external IRQs (`0x30..0x40`).
+pub const EXT_IRQ_VECTOR_END: u8 = 0x40;
 /// IDT vector assigned to APIC spurious interrupts (must NOT be EOI'd).
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
+
+const IOAPIC_PHYS_BASE: u64 = 0xFEC0_0000;
+const IOAPIC_REG_SEL: usize = 0x00;
+const IOAPIC_REG_WIN: usize = 0x10;
+const IOAPIC_REDTBL_BASE: u32 = 0x10;
+const IOAPIC_REDIR_MASKED: u32 = 1 << 16;
+const IOAPIC_MAX_GSI: u32 = 24;
 
 const APIC_BASE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 const APIC_BASE_X2APIC_ENABLE: u64 = 1 << 10;
@@ -46,6 +57,9 @@ const DEFAULT_TIMER_FREQ_HZ: u64 = 62_500_000;
 static HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
 static APIC_MMIO_VIRT: AtomicU64 = AtomicU64::new(0);
 static USE_X2APIC: AtomicBool = AtomicBool::new(false);
+static IOAPIC_MMIO_VIRT: AtomicUsize = AtomicUsize::new(0);
+static IOAPIC_LOCK: AtomicBool = AtomicBool::new(false);
+static PENDING_EXT_IRQS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Records the Limine HHDM base offset during `early_init`.
 pub fn set_hhdm_offset(hhdm_offset: u64) {
@@ -164,6 +178,14 @@ pub fn init_ap() {
     apic_write(APIC_REG_SVR, SVR_ENABLE | (SPURIOUS_VECTOR as u32));
 }
 
+/// Programs this secondary CPU's Local APIC periodic timer (vector `0x20`, divider 16,
+/// initial count `100_000`) so Ring-3 VCores scheduled on AP cores receive preemptive ticks.
+pub fn init_ap_timer() {
+    apic_write(APIC_REG_TMR_DCR, TMR_DIVIDE_BY_16);
+    apic_write(APIC_REG_LVT_TMR, LVT_TIMER_PERIODIC | (TIMER_VECTOR as u32));
+    apic_write(APIC_REG_TMR_ICR, 100_000);
+}
+
 /// Returns the calling CPU's hardware Local APIC ID.
 #[inline]
 pub fn lapic_id() -> u32 {
@@ -227,4 +249,167 @@ pub fn handle_timer_irq() {
 #[inline]
 pub fn timer_freq_hz() -> u64 {
     DEFAULT_TIMER_FREQ_HZ
+}
+
+#[inline]
+fn ioapic_lock() -> u64 {
+    let saved = save_and_disable_interrupts();
+    while IOAPIC_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        while IOAPIC_LOCK.load(Ordering::Relaxed) {
+            core::hint::spin_loop();
+        }
+    }
+    saved
+}
+
+#[inline]
+fn ioapic_unlock(saved_flags: u64) {
+    IOAPIC_LOCK.store(false, Ordering::Release);
+    restore_interrupts(saved_flags);
+}
+
+#[inline]
+fn ioapic_base() -> usize {
+    let cached = IOAPIC_MMIO_VIRT.load(Ordering::Acquire);
+    if cached != 0 {
+        return cached;
+    }
+
+    if let Ok(ptr) = super::vspace::map_kernel_mmio_region(IOAPIC_PHYS_BASE, 4096) {
+        let addr = ptr as usize;
+        match IOAPIC_MMIO_VIRT.compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => addr,
+            Err(existing) => existing,
+        }
+    } else {
+        0
+    }
+}
+
+#[inline]
+unsafe fn ioapic_read_reg(base: usize, reg: u32) -> u32 {
+    unsafe {
+        ((base + IOAPIC_REG_SEL) as *mut u32).write_volatile(reg);
+        ((base + IOAPIC_REG_WIN) as *const u32).read_volatile()
+    }
+}
+
+#[inline]
+unsafe fn ioapic_write_reg(base: usize, reg: u32, val: u32) {
+    unsafe {
+        ((base + IOAPIC_REG_SEL) as *mut u32).write_volatile(reg);
+        ((base + IOAPIC_REG_WIN) as *mut u32).write_volatile(val);
+    }
+}
+
+/// Programs IOAPIC redirection entry `gsi` to deliver fixed-mode `vector` to LAPIC 0.
+fn ioapic_write_redir(gsi: u32, vector: u8, masked: bool) {
+    if gsi >= IOAPIC_MAX_GSI {
+        return;
+    }
+    let base = ioapic_base();
+    if base == 0 {
+        return;
+    }
+
+    let reg_lo = IOAPIC_REDTBL_BASE + 2 * gsi;
+    let reg_hi = reg_lo + 1;
+    let lo = (vector as u32) | if masked { IOAPIC_REDIR_MASKED } else { 0 };
+    let hi = 0u32; // Destination LAPIC ID 0.
+
+    let saved = ioapic_lock();
+    unsafe {
+        ioapic_write_reg(base, reg_hi, hi);
+        ioapic_write_reg(base, reg_lo, lo);
+    }
+    ioapic_unlock(saved);
+}
+
+/// Routes IOAPIC GSI `irq` (`< 24`) to IDT vector `0x30 + irq`, unmasked, targeting LAPIC 0.
+///
+/// For COM1 (`irq == 4`), also enables UART receive-data-available interrupts (`IER.ERBFI`).
+pub fn enable_external_irq(irq: u32) {
+    if irq >= IOAPIC_MAX_GSI {
+        return;
+    }
+
+    let vector = EXT_IRQ_VECTOR_BASE.wrapping_add(irq as u8);
+    ioapic_write_redir(irq, vector, false);
+
+    if irq == super::PLATFORM_CONSOLE_IRQ {
+        super::serial::set_rx_irq_enabled(true);
+    }
+}
+
+/// Masks IOAPIC redirection entry `irq` by setting mask bit 16.
+pub fn mask_external_irq(irq: u32) {
+    if irq >= IOAPIC_MAX_GSI {
+        return;
+    }
+    let base = ioapic_base();
+    if base == 0 {
+        return;
+    }
+
+    let reg_lo = IOAPIC_REDTBL_BASE + 2 * irq;
+    let saved = ioapic_lock();
+    unsafe {
+        let val = ioapic_read_reg(base, reg_lo);
+        ioapic_write_reg(base, reg_lo, val | IOAPIC_REDIR_MASKED);
+    }
+    ioapic_unlock(saved);
+}
+
+/// Unmasks IOAPIC redirection entry `irq` by clearing mask bit 16.
+pub fn unmask_external_irq(irq: u32) {
+    if irq >= IOAPIC_MAX_GSI {
+        return;
+    }
+    let base = ioapic_base();
+    if base == 0 {
+        return;
+    }
+
+    let reg_lo = IOAPIC_REDTBL_BASE + 2 * irq;
+    let saved = ioapic_lock();
+    unsafe {
+        let val = ioapic_read_reg(base, reg_lo);
+        ioapic_write_reg(base, reg_lo, val & !IOAPIC_REDIR_MASKED);
+    }
+    ioapic_unlock(saved);
+}
+
+/// Masks IOAPIC line `irq` and records it in the lock-free pending external IRQ bitmap
+/// for asynchronous IRQ-as-CQE delivery.
+pub fn record_external_irq(irq: u32) {
+    mask_external_irq(irq);
+    let idx = (irq / 64) as usize;
+    if idx < PENDING_EXT_IRQS.len() {
+        let bit = 1u64 << (irq % 64);
+        PENDING_EXT_IRQS[idx].fetch_or(bit, Ordering::Release);
+    }
+}
+
+/// Pops and returns the lowest pending external IRQ number, if any.
+pub fn pop_pending_external_irq() -> Option<u32> {
+    for (word_idx, word) in PENDING_EXT_IRQS.iter().enumerate() {
+        loop {
+            let bits = word.load(Ordering::Acquire);
+            if bits == 0 {
+                break;
+            }
+            let bit = bits.trailing_zeros();
+            let cleared = bits & !(1u64 << bit);
+            if word
+                .compare_exchange_weak(bits, cleared, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some((word_idx as u32) * 64 + bit);
+            }
+        }
+    }
+    None
 }

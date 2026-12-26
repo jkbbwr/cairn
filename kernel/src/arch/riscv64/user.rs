@@ -3,9 +3,10 @@
 //! Uses `sscratch` to point to a 144-byte kernel frame while executing in U-mode.
 //! When any trap arrives from U-mode into [`super::trap`]'s `cairn_trap_vector`,
 //! `csrrw sp, sscratch, sp` yields the non-zero kernel frame pointer and branches
-//! to `cairn_u_trap_exit`, which saves all 31 user GPRs (`x1..x31`), `sepc`, and
-//! `sstatus` into [`UserContext`], restores `sscratch = 0` and all kernel registers
-//! (including `tp` and `sstatus`), and returns cleanly to [`run_user`].
+//! to `cairn_u_trap_exit`, which saves all 31 user GPRs (`x1..x31`), `sepc`,
+//! `sstatus`, `fcsr`, and all 32 RV64D FP registers (`f0..f31`) into [`UserContext`],
+//! restores `sscratch = 0` and all kernel registers (including `tp` and `sstatus`),
+//! and returns cleanly to [`run_user`].
 
 #![allow(dead_code)]
 
@@ -18,6 +19,8 @@ pub use crate::arch::UserExit;
 const SSTATUS_SPIE: u64 = 1 << 5;
 /// `sstatus.SIE` (bit 1): supervisor global interrupt enable bit.
 const SSTATUS_SIE: u64 = 1 << 1;
+/// `sstatus.FS` = Dirty (`0b11 << 13`): enables RV64F/D floating-point instructions.
+const SSTATUS_FS_DIRTY: u64 = 0b11 << 13;
 
 // `UserContext.x` indices (`x[i]` corresponds to architectural register `x(i+1)`).
 const REG_SP: usize = 1; // x2 (sp)
@@ -31,26 +34,33 @@ const SCAUSE_INST_PAGE_FAULT: u64 = 12;
 const SCAUSE_LOAD_PAGE_FAULT: u64 = 13;
 const SCAUSE_STORE_PAGE_FAULT: u64 = 15;
 
-/// Full RV64 U-mode architectural register context saved/restored across `sret` and traps.
-#[repr(C)]
+/// Full RV64D U-mode architectural register context saved/restored across `sret` and traps.
+#[repr(C, align(8))]
 #[derive(Clone, Debug)]
 pub struct UserContext {
     /// General-purpose registers `x1..x31` (`x[0] = x1/ra`, `x[1] = x2/sp`, ..., `x[30] = x31/t6`).
     pub x: [u64; 31],
     pub sepc: u64,
     pub sstatus: u64,
+    /// Floating-point control and status register (`fcsr`).
+    pub fcsr: u64,
+    /// RV64D double-precision floating-point registers `f0..f31`.
+    pub f: [u64; 32],
 }
 
 const _: () = {
     assert!(offset_of!(UserContext, x) == 0);
     assert!(offset_of!(UserContext, sepc) == 248);
     assert!(offset_of!(UserContext, sstatus) == 256);
-    assert!(size_of::<UserContext>() == 264);
+    assert!(offset_of!(UserContext, fcsr) == 264);
+    assert!(offset_of!(UserContext, f) == 272);
+    assert!(size_of::<UserContext>() == 528);
 };
 
 impl UserContext {
     /// Creates an initial U-mode context with `a0 (x10) = arg0`, `sp (x2) = stack_top_va`,
-    /// `sepc = entry_va`, and `sstatus = (1 << 5)` (`SPIE=1, SPP=0, SUM=0`).
+    /// `sepc = entry_va`, `sstatus = (1 << 5) | (3 << 13)` (`SPIE=1, FS=Dirty, SPP=0, SUM=0`),
+    /// and zeroed RV64D FP state (`f0..f31`, `fcsr`).
     pub const fn new(entry_va: u64, stack_top_va: u64, arg0: u64) -> Self {
         let mut x = [0u64; 31];
         x[REG_SP] = stack_top_va;
@@ -58,7 +68,9 @@ impl UserContext {
         Self {
             x,
             sepc: entry_va,
-            sstatus: SSTATUS_SPIE,
+            sstatus: SSTATUS_SPIE | SSTATUS_FS_DIRTY,
+            fcsr: 0,
+            f: [0u64; 32],
         }
     }
 
@@ -106,14 +118,52 @@ global_asm!(
     // Point sscratch at our kernel frame for trap return from U-mode.
     "csrw sscratch, sp",
 
-    // Load user sepc and sstatus (enforcing SPP=0, SUM=0, SIE=0 before sret).
+    // Load user sepc and sstatus (enforcing SPP=0, SUM=0, SIE=0, FS=Dirty before sret).
     "ld t0, 248(a0)",
     "ld t1, 256(a0)",
     "li t2, (1 << 8) | (1 << 18) | (1 << 1)",
     "not t2, t2",
     "and t1, t1, t2",
+    "li t2, 3 << 13",
+    "or  t1, t1, t2",
     "csrw sepc, t0",
     "csrw sstatus, t1",
+
+    // Restore U-mode RV64D FP state: fcsr (offset 264) and f0..f31 (offsets 272..520).
+    "ld t0, 264(a0)",
+    "fscsr t0",
+    "fld f0,  272(a0)",
+    "fld f1,  280(a0)",
+    "fld f2,  288(a0)",
+    "fld f3,  296(a0)",
+    "fld f4,  304(a0)",
+    "fld f5,  312(a0)",
+    "fld f6,  320(a0)",
+    "fld f7,  328(a0)",
+    "fld f8,  336(a0)",
+    "fld f9,  344(a0)",
+    "fld f10, 352(a0)",
+    "fld f11, 360(a0)",
+    "fld f12, 368(a0)",
+    "fld f13, 376(a0)",
+    "fld f14, 384(a0)",
+    "fld f15, 392(a0)",
+    "fld f16, 400(a0)",
+    "fld f17, 408(a0)",
+    "fld f18, 416(a0)",
+    "fld f19, 424(a0)",
+    "fld f20, 432(a0)",
+    "fld f21, 440(a0)",
+    "fld f22, 448(a0)",
+    "fld f23, 456(a0)",
+    "fld f24, 464(a0)",
+    "fld f25, 472(a0)",
+    "fld f26, 480(a0)",
+    "fld f27, 488(a0)",
+    "fld f28, 496(a0)",
+    "fld f29, 504(a0)",
+    "fld f30, 512(a0)",
+    "fld f31, 520(a0)",
 
     // Restore all U-mode GPRs x1..x31 from ctx (a0), loading a0 (x10) last.
     "ld x1,    0(a0)",
@@ -204,6 +254,46 @@ global_asm!(
     "sd t1, 248(t0)",
     "sd t2, 256(t0)",
 
+    // Ensure sstatus.FS is non-zero before saving RV64D FP state.
+    "li t1, 3 << 13",
+    "csrs sstatus, t1",
+
+    // Save U-mode RV64D FP state: fcsr (offset 264) and f0..f31 (offsets 272..520).
+    "frcsr t1",
+    "sd t1, 264(t0)",
+    "fsd f0,  272(t0)",
+    "fsd f1,  280(t0)",
+    "fsd f2,  288(t0)",
+    "fsd f3,  296(t0)",
+    "fsd f4,  304(t0)",
+    "fsd f5,  312(t0)",
+    "fsd f6,  320(t0)",
+    "fsd f7,  328(t0)",
+    "fsd f8,  336(t0)",
+    "fsd f9,  344(t0)",
+    "fsd f10, 352(t0)",
+    "fsd f11, 360(t0)",
+    "fsd f12, 368(t0)",
+    "fsd f13, 376(t0)",
+    "fsd f14, 384(t0)",
+    "fsd f15, 392(t0)",
+    "fsd f16, 400(t0)",
+    "fsd f17, 408(t0)",
+    "fsd f18, 416(t0)",
+    "fsd f19, 424(t0)",
+    "fsd f20, 432(t0)",
+    "fsd f21, 440(t0)",
+    "fsd f22, 448(t0)",
+    "fsd f23, 456(t0)",
+    "fsd f24, 464(t0)",
+    "fsd f25, 472(t0)",
+    "fsd f26, 480(t0)",
+    "fsd f27, 488(t0)",
+    "fsd f28, 496(t0)",
+    "fsd f29, 504(t0)",
+    "fsd f30, 512(t0)",
+    "fsd f31, 520(t0)",
+
     // Restore kernel callee-saved registers, gp, tp, sstatus, and sp, then return.
     "ld ra,    0(sp)",
     "ld gp,    8(sp)",
@@ -245,6 +335,8 @@ pub unsafe fn run_user(ctx: &mut UserContext) -> UserExit {
     let stval: u64;
 
     unsafe {
+        // Ensure sstatus.FS is enabled on this hart (including secondary harts) before FP access.
+        asm!("csrs sstatus, {0}", in(reg) SSTATUS_FS_DIRTY, options(nomem, nostack));
         // Save sstatus and ensure S-mode SIE=0 while entering/returning from U-mode
         // so scause/stval cannot be clobbered before we read them.
         asm!("csrrci {0}, sstatus, 2", out(reg) saved_sstatus, options(nomem, nostack));
@@ -258,6 +350,9 @@ pub unsafe fn run_user(ctx: &mut UserContext) -> UserExit {
         UserExit::Irq
     } else if scause == super::trap::SCAUSE_SUPERVISOR_SOFTWARE {
         super::smp::handle_ipi();
+        UserExit::Irq
+    } else if scause == super::trap::SCAUSE_SUPERVISOR_EXTERNAL {
+        super::trap::handle_external_irq();
         UserExit::Irq
     } else if (scause & super::trap::SCAUSE_INTERRUPT_BIT) != 0 {
         UserExit::Irq

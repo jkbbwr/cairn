@@ -9,25 +9,11 @@ mod console;
 mod domain;
 mod elf;
 mod hw;
+mod kmsg;
 mod mm;
 mod sqpoll;
 
 use core::panic::PanicInfo;
-use core::sync::atomic::Ordering;
-
-/// Entry point executed on secondary SMP cores: continuously polls registered `SQPOLL` rings
-/// with zero traps from userspace.
-fn ap_sqpoll_loop(cpu_id: u32) -> ! {
-    let cpu = arch::current_cpu();
-    let _ = cpu_id;
-    loop {
-        let serviced = sqpoll::poll_once();
-        cpu.qsbr_epoch.fetch_add(1, Ordering::Release);
-        if serviced == 0 {
-            core::hint::spin_loop();
-        }
-    }
-}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain() -> ! {
@@ -49,15 +35,21 @@ pub extern "C" fn kmain() -> ! {
         .response()
         .expect("Limine memmap missing");
     mm::frame::init(info.hhdm_offset, memmap);
+    kmsg::init();
     let _heap_bytes = mm::heap::init(512);
 
     arch::init_irq_and_timer();
     hw::init(info.dtb_addr, info.rsdp_addr);
-    let started_aps = arch::start_secondary_cpus(ap_sqpoll_loop);
+    let started_aps = arch::start_secondary_cpus(domain::ap_main);
+    let online = arch::online_cpu_count();
+    let sched_cores = if online >= 2 { online - 1 } else { 1 };
+    let sqpoll_cores = if online >= 2 { 1 } else { 0 };
     kprintln!(
-        "[smp ] online_cpus={} (secondary SQPOLL cores={})",
-        arch::online_cpu_count(),
-        started_aps
+        "[smp ] online_cpus={} (aps={}, vcore_sched_cores={}, sqpoll_cores={})",
+        online,
+        started_aps,
+        sched_cores,
+        sqpoll_cores
     );
 
     let init_elf = boot::find_module("init.elf").expect("missing Limine module init.elf");

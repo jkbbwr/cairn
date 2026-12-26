@@ -360,6 +360,18 @@ impl VSpace {
         }
     }
 
+    /// Detaches any user `VSpace` from `TTBR0_EL1` on the current CPU (higher-half kernel
+    /// mappings live exclusively in `TTBR1_EL1`).
+    pub fn activate_kernel() {
+        unsafe {
+            asm!(
+                "msr ttbr0_el1, xzr",
+                "isb",
+                options(nomem, nostack)
+            );
+        }
+    }
+
     /// Invalidates all Inner-Shareable EL1/EL0 TLB entries tagged with `asid`.
     pub fn flush_asid(asid: u16) {
         let arg = (asid as u64) << 48;

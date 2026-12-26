@@ -22,9 +22,39 @@ pub const BLUE: &str = "\x1b[34m";
 pub const DIM_GRAY: &str = "\x1b[90m";
 pub const BOLD_WHITE: &str = "\x1b[1;37m";
 
+/// Well-known bundled initrd standalone program basenames recognized in command position.
+pub const KNOWN_INITRD_PROGRAMS: &[&str] = &[
+    "smp-probe",
+    "blk-svc",
+    "tty-svc",
+    "fault-probe",
+    "ping",
+    "pong",
+    "virtio-blk",
+];
+
+/// Strip an optional `.elf` suffix from an initrd binary name to obtain its command basename.
+pub fn initrd_program_basename(name: &str) -> &str {
+    name.strip_suffix(".elf").unwrap_or(name)
+}
+
 /// Returns `true` if `tok` is a known built-in shell command.
 pub fn is_known_command(tok: &str) -> bool {
     KNOWN_COMMANDS.contains(&tok)
+}
+
+/// Returns `true` if `tok` matches a known standalone initrd program basename (or `.elf` name).
+pub fn is_known_program(tok: &str, known_programs: &[&str]) -> bool {
+    if tok.is_empty() {
+        return false;
+    }
+    let tok_base = initrd_program_basename(tok);
+    if KNOWN_INITRD_PROGRAMS.contains(&tok_base) {
+        return true;
+    }
+    known_programs
+        .iter()
+        .any(|p| *p == tok || initrd_program_basename(p) == tok_base)
 }
 
 /// Returns `true` if `tok` is a bare `#label` tag token (e.g. `#config`).
@@ -135,6 +165,18 @@ pub fn is_number_or_size(tok: &str) -> bool {
 
 /// Append a syntax-highlighted version of `buf` into `out`, preserving exact whitespace.
 pub fn render_highlighted(buf: &str, known_aliases: &[&str], out: &mut String) {
+    render_highlighted_with_programs(buf, known_aliases, &[], out);
+}
+
+/// Append a syntax-highlighted version of `buf` into `out`, recognizing built-in commands,
+/// built-in initrd program basenames, and dynamic `known_programs` (`.elf` or basename) in
+/// command position.
+pub fn render_highlighted_with_programs(
+    buf: &str,
+    known_aliases: &[&str],
+    known_programs: &[&str],
+    out: &mut String,
+) {
     let bytes = buf.as_bytes();
     let len = bytes.len();
     let mut pos = 0;
@@ -187,7 +229,7 @@ pub fn render_highlighted(buf: &str, known_aliases: &[&str], out: &mut String) {
 
         if is_first_token {
             is_first_token = false;
-            if is_known_command(tok) {
+            if is_known_command(tok) || is_known_program(tok, known_programs) {
                 write_colored(out, BOLD_GREEN, tok);
             } else {
                 write_colored(out, BOLD_RED, tok);
@@ -325,5 +367,30 @@ mod tests {
         out.clear();
         render_highlighted("describe blk0", &["init", "blk0"], &mut out);
         assert_eq!(out, "\x1b[1;32mdescribe\x1b[0m \x1b[1;36mblk0\x1b[0m");
+    }
+
+    #[test]
+    fn highlights_dmesg_logs_and_initrd_program_basenames() {
+        let mut out = String::new();
+        render_highlighted("dmesg", &[], &mut out);
+        assert_eq!(out, "\x1b[1;32mdmesg\x1b[0m");
+
+        out.clear();
+        render_highlighted("logs kmsg 20", &[], &mut out);
+        assert_eq!(out, "\x1b[1;32mlogs\x1b[0m kmsg \x1b[34m20\x1b[0m");
+
+        for prog in ["smp-probe", "blk-svc", "tty-svc", "fault-probe"] {
+            out.clear();
+            render_highlighted(prog, &[], &mut out);
+            assert_eq!(out, alloc::format!("\x1b[1;32m{prog}\x1b[0m"));
+        }
+
+        // Dynamic initrd binary passed via known_programs highlights green by basename.
+        out.clear();
+        render_highlighted_with_programs("custom-tool --flag", &[], &["custom-tool.elf"], &mut out);
+        assert_eq!(
+            out,
+            "\x1b[1;32mcustom-tool\x1b[0m \x1b[33m--flag\x1b[0m"
+        );
     }
 }

@@ -403,6 +403,17 @@ impl VSpace {
         }
     }
 
+    /// Switches `CR3` back to the kernel's permanent boot PML4 so this CPU never holds
+    /// a reference to a user PML4 while idle or running Ring-0 scheduler code.
+    pub fn activate_kernel() {
+        let kroot = kernel_pml4_phys();
+        if !kroot.is_null() && (read_cr3() & PHYS_ADDR_MASK) != kroot.0 {
+            unsafe {
+                write_cr3(kroot.0 & PHYS_ADDR_MASK);
+            }
+        }
+    }
+
     /// Flushes all non-global TLB entries on the current CPU by reloading `CR3`.
     pub fn flush_asid(_asid: u16) {
         let cr3 = read_cr3();

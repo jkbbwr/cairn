@@ -5,12 +5,13 @@
 //! resume so all 16 GPRs, `rip`, `rsp`, and `rflags` are preserved without `rcx`/`r11`
 //! clobber hazards on asynchronous preemption.
 
-use core::arch::global_asm;
-use core::mem::{offset_of, size_of};
+use core::arch::{asm, global_asm};
+use core::mem::{align_of, offset_of, size_of};
 use core::sync::atomic::Ordering;
 
 use super::cpu::{
-    EFER_NXE, EFER_SCE, IA32_CSTAR, IA32_EFER, IA32_LSTAR, IA32_SFMASK, IA32_STAR, rdmsr, wrmsr,
+    EFER_NXE, EFER_SCE, IA32_CSTAR, IA32_EFER, IA32_FS_BASE, IA32_LSTAR, IA32_SFMASK, IA32_STAR,
+    rdmsr, wrmsr,
 };
 pub use crate::arch::UserExit;
 
@@ -28,9 +29,20 @@ const PF_ERR_EXEC: u64 = 1 << 4;
 /// `RFLAGS` bits cleared by hardware on `syscall`: TF(8) | IF(9) | DF(10) | NT(14).
 const SYSCALL_RFLAGS_MASK: u64 = 0x4700;
 
+/// Default IEEE-754 x87 FPU control word (`FCW`): all exceptions masked, 64-bit precision.
+const DEFAULT_FCW: u16 = 0x037F;
+/// Default IEEE-754 SSE `MXCSR`: all SIMD FP exceptions masked, round-to-nearest.
+const DEFAULT_MXCSR: u32 = 0x1F80;
+
+/// Kernel default `MXCSR` reloaded immediately after saving user SSE state.
+#[used]
+#[unsafe(no_mangle)]
+static CAIRN_DEFAULT_MXCSR: u32 = DEFAULT_MXCSR;
+
 /// Full Ring-3 x86_64 architectural register context saved/restored across `iretq`,
-/// `syscall`, and Ring-3 interrupts/exceptions.
-#[repr(C)]
+/// `syscall`, and Ring-3 interrupts/exceptions, including `IA32_FS_BASE` TLS and
+/// 512-byte 16-byte-aligned `fxsave64`/`fxrstor64` x87/MMX/SSE/XMM state.
+#[repr(C, align(16))]
 #[derive(Clone, Debug)]
 pub struct UserContext {
     pub rax: u64,
@@ -54,6 +66,8 @@ pub struct UserContext {
     pub trap_vector: u64,
     pub trap_error: u64,
     pub trap_cr2: u64,
+    pub fs_base: u64,
+    pub fxsave: [u8; 512],
 }
 
 const _: () = {
@@ -78,15 +92,29 @@ const _: () = {
     assert!(offset_of!(UserContext, trap_vector) == 144);
     assert!(offset_of!(UserContext, trap_error) == 152);
     assert!(offset_of!(UserContext, trap_cr2) == 160);
-    assert!(size_of::<UserContext>() == 168);
+    assert!(offset_of!(UserContext, fs_base) == 168);
+    assert!(offset_of!(UserContext, fxsave) == 176);
+    assert!(offset_of!(UserContext, fxsave) % 16 == 0);
+    assert!(align_of::<UserContext>() == 16);
+    assert!(size_of::<UserContext>() == 688);
 };
 
 impl UserContext {
     /// Creates an initial Ring-3 context with `IF=1` (`rflags = 0x202`), `arg0` in `rdi`,
+    /// clean IEEE-754 x87/SSE state (`FCW = 0x037F`, `MXCSR = 0x1F80`), zero `fs_base`,
     /// and `rsp` positioned at `(stack_top_va & !0xF) - 8` so `extern "C" fn _start`
     /// observes the SysV x86_64 function-entry stack alignment (`rsp % 16 == 8`).
     pub const fn new(entry_va: u64, stack_top_va: u64, arg0: u64) -> Self {
         let aligned_rsp = (stack_top_va & !0xFu64).saturating_sub(8);
+        let mut fxsave = [0u8; 512];
+        let fcw = DEFAULT_FCW.to_le_bytes();
+        fxsave[0] = fcw[0];
+        fxsave[1] = fcw[1];
+        let mxcsr = DEFAULT_MXCSR.to_le_bytes();
+        fxsave[24] = mxcsr[0];
+        fxsave[25] = mxcsr[1];
+        fxsave[26] = mxcsr[2];
+        fxsave[27] = mxcsr[3];
         Self {
             rax: 0,
             rbx: 0,
@@ -109,6 +137,8 @@ impl UserContext {
             trap_vector: 0,
             trap_error: 0,
             trap_cr2: 0,
+            fs_base: 0,
+            fxsave,
         }
     }
 
@@ -116,6 +146,33 @@ impl UserContext {
     #[inline]
     pub fn set_return(&mut self, value: i64) {
         self.rax = value as u64;
+    }
+}
+
+/// Ensures x87/SSE/FXSR is enabled on the calling CPU (`CR0`: clear `EM[2]` & `TS[3]`,
+/// set `MP[1]`; `CR4`: set `OSFXSR[9]` & `OSXMMEXCPT[10]`).
+#[inline]
+pub fn ensure_fpu_enabled() {
+    const CR0_MP: u64 = 1 << 1;
+    const CR0_EM: u64 = 1 << 2;
+    const CR0_TS: u64 = 1 << 3;
+    const CR4_OSFXSR: u64 = 1 << 9;
+    const CR4_OSXMMEXCPT: u64 = 1 << 10;
+
+    unsafe {
+        let cr0: u64;
+        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        let next_cr0 = (cr0 & !(CR0_EM | CR0_TS)) | CR0_MP;
+        if next_cr0 != cr0 {
+            asm!("mov cr0, {}", in(reg) next_cr0, options(nomem, nostack, preserves_flags));
+        }
+
+        let cr4: u64;
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        let next_cr4 = cr4 | CR4_OSFXSR | CR4_OSXMMEXCPT;
+        if next_cr4 != cr4 {
+            asm!("mov cr4, {}", in(reg) next_cr4, options(nomem, nostack, preserves_flags));
+        }
     }
 }
 
@@ -166,6 +223,9 @@ global_asm!(
     // Point TSS.rsp0 to this exact 16-byte-aligned kernel_rsp so Ring-3 IRQs/faults land here.
     "    mov rdi, rsp",
     "    call cairn_set_tss_rsp0",
+
+    // Restore user x87/MMX/SSE/XMM + MXCSR state (ctx.fxsave at offset 176, 16-byte aligned).
+    "    fxrstor64 [rbx + 176]",
 
     // Build iretq frame on the kernel stack: [SS, RSP, RFLAGS, CS, RIP].
     // Sanitize RFLAGS: keep user flags (CF,PF,AF,ZF,SF,DF,OF,AC,ID), force IF=1 and bit 1=1.
@@ -235,6 +295,8 @@ global_asm!(
     "    mov qword ptr [rax + 144], 0",
     "    mov qword ptr [rax + 152], 0",
     "    mov qword ptr [rax + 160], 0",
+    "    fxsave64 [rax + 176]",
+    "    ldmxcsr dword ptr [rip + CAIRN_DEFAULT_MXCSR]",
     "    mov qword ptr gs:[88], 0", // clear active_user_ctx
 
     // Return TRAP_SYSCALL (0) to cairn_run_user_once's caller.
@@ -295,6 +357,8 @@ global_asm!(
     "    mov [rax + 152], rcx",     // ctx.trap_error
     "    mov rcx, cr2",
     "    mov [rax + 160], rcx",     // ctx.trap_cr2
+    "    fxsave64 [rax + 176]",
+    "    ldmxcsr dword ptr [rip + CAIRN_DEFAULT_MXCSR]",
     "    mov qword ptr gs:[88], 0", // clear active_user_ctx
 
     // Restore 16-byte-aligned kernel_rsp before invoking Rust or returning.
@@ -339,6 +403,9 @@ extern "C" fn cairn_handle_user_irq(vector: u64) {
     cpu.irq_nesting.fetch_add(1, Ordering::Relaxed);
     if vec == super::apic::TIMER_VECTOR {
         super::apic::handle_timer_irq();
+    } else if (super::apic::EXT_IRQ_VECTOR_BASE..super::apic::EXT_IRQ_VECTOR_END).contains(&vec) {
+        super::apic::record_external_irq((vec - super::apic::EXT_IRQ_VECTOR_BASE) as u32);
+        super::apic::eoi();
     } else if vec == super::smp::IPI_VECTOR {
         super::smp::handle_ipi();
         super::apic::eoi();
@@ -352,13 +419,19 @@ extern "C" fn cairn_handle_user_irq(vector: u64) {
 }
 
 /// Enters Ring 3 using `ctx`, runs until the next `syscall`, IRQ preemption, or fault,
-/// saves full Ring-3 state back into `ctx`, and returns the decoded `UserExit`.
+/// saves full Ring-3 state (GPRs, `IA32_FS_BASE`, and `fxsave64` SSE/XMM) back into `ctx`,
+/// and returns the decoded `UserExit`.
 ///
 /// # Safety
 /// - The target `VSpace` must already be active in `CR3`.
 /// - GDT/TSS/IDT, `IA32_GS_BASE`, and `SYSCALL` MSRs must be initialized via `early_init`.
 pub unsafe fn run_user(ctx: &mut UserContext) -> UserExit {
+    ensure_fpu_enabled();
+    unsafe {
+        wrmsr(IA32_FS_BASE, ctx.fs_base);
+    }
     let trap_kind = unsafe { cairn_run_user_once(ctx as *mut UserContext) };
+    ctx.fs_base = unsafe { rdmsr(IA32_FS_BASE) };
 
     match trap_kind {
         TRAP_SYSCALL => UserExit::RingEnter {

@@ -53,7 +53,9 @@ static TIME_EXT_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 /// QEMU `virt` 16550A UART physical base address (for non-blocking RX).
 const UART16550_PHYS_BASE: u64 = 0x1000_0000;
 const UART_RBR_OFFSET: usize = 0;
+const UART_IER_OFFSET: usize = 1;
 const UART_LSR_OFFSET: usize = 5;
+const UART_IER_RDA: u8 = 1 << 0;
 const UART_LSR_DR: u8 = 1 << 0;
 
 static UART_RX_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -164,6 +166,28 @@ pub fn console_read_byte() -> Option<u8> {
         } else {
             None
         }
+    }
+}
+
+/// Enables or disables the 16550A UART Receive Data Available interrupt (IER bit 0).
+pub fn set_rx_irq_enabled(enable: bool) {
+    let mut base = UART_RX_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        init_uart_rx();
+        base = UART_RX_BASE.load(Ordering::Acquire);
+        if base == 0 {
+            return;
+        }
+    }
+    unsafe {
+        let ier = (base + UART_IER_OFFSET) as *mut u8;
+        let cur = ier.read_volatile();
+        let next = if enable {
+            cur | UART_IER_RDA
+        } else {
+            cur & !UART_IER_RDA
+        };
+        ier.write_volatile(next);
     }
 }
 

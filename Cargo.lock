@@ -54,6 +54,7 @@ dependencies = [
  "cairn-abi",
  "cairn-ext4",
  "cairn-fs",
+ "cairn-log",
  "cairn-net",
  "cairn-posix",
  "cairn-rt",
@@ -72,6 +73,15 @@ dependencies = [
  "cairn-abi",
  "cairn-core",
  "cairn-rt",
+]
+
+[[package]]
+name = "cairn-log"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-fs",
+ "cairn-store",
 ]
 
 [[package]]
@@ -120,6 +130,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-smp-probe"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+]
+
+[[package]]
 name = "cairn-std"
 version = "0.1.0"
 dependencies = [
@@ -159,6 +177,15 @@ version = "0.1.0"
 dependencies = [
  "cairn-abi",
  "cairn-rt",
+]
+
+[[package]]
+name = "cairn-tty-svc"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-svc",
 ]
 
 [[package]]

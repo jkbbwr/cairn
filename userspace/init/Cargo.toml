@@ -16,6 +16,7 @@ cairn-sys.workspace = true
 cairn-fs.workspace = true
 cairn-ext4.workspace = true
 cairn-store.workspace = true
+cairn-log.workspace = true
 cairn-net.workspace = true
 cairn-svc.workspace = true
 cairn-posix.workspace = true

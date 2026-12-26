@@ -110,10 +110,17 @@ extern "C" fn cairn_riscv64_ap_rust_entry(cpu_id: u64) -> ! {
     // Install S-mode trap vector (stvec) and enforce sscratch == 0.
     super::trap::install();
 
-    // Clear any stale software interrupt pending bit, enable sie.SSIE (bit 1),
-    // and unmask sstatus.SIE so this AP receives OpenSBI IPIs while polling SQPOLL.
+    // Clear any stale software interrupt pending bit, arm the local supervisor timer,
+    // enable sie.SSIE (bit 1) + sie.STIE (bit 5), and unmask sstatus.SIE so this AP
+    // receives both OpenSBI IPIs and preemptive timer ticks for U-mode VCores.
+    super::sbi::set_timer(super::cpu::rdtime().wrapping_add(100_000));
     unsafe {
-        asm!("csrci sip, 2", "csrsi sie, 2", options(nomem, nostack));
+        asm!(
+            "csrci sip, 2",
+            "csrs sie, {0}",
+            in(reg) (1u64 << 1) | (1u64 << 5),
+            options(nomem, nostack)
+        );
     }
     super::cpu::enable_interrupts();
 

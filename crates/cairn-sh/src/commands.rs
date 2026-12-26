@@ -5,7 +5,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use cairn_abi::{CapId, PAGE_SIZE, TrustTier};
+use cairn_abi::{CapId, PAGE_SIZE, TrustTier, kmsg_level};
 
 use crate::boottree::{parse_boot_tree, render_supervision_tree};
 use crate::editor::{CompletionContext, EditEvent, LineEditor};
@@ -13,9 +13,11 @@ use crate::highlight::{
     BOLD_CYAN, BOLD_GREEN, BOLD_MAGENTA, BOLD_RED, BOLD_WHITE, CYAN, DIM_GRAY, RESET, YELLOW,
     split_kv_token,
 };
+use crate::top_ui::render_htop_header;
 use crate::{
-    ShellDomainEntry, ShellHost, cap_kind_name, domain_state_name, errno_name, flight_event_name,
-    format_cap_rights, iommu_kind_name, trust_tier_name,
+    ShellDomainEntry, ShellHost, ShellSystemTelemetry, cap_kind_name, domain_state_name,
+    errno_name, flight_event_name, format_cap_rights, iommu_kind_name, kmsg_subsys_name,
+    trust_tier_name,
 };
 
 /// Complete list of built-in Cairn shell commands (used for syntax highlighting and completion).
@@ -27,6 +29,8 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "sysinfo",
     "ps",
     "top",
+    "dmesg",
+    "logs",
     "sv",
     "caps",
     "trace",
@@ -206,6 +210,8 @@ pub fn exec_command_with_state<H: ShellHost>(
         "sysinfo" => cmd_sysinfo(host),
         "ps" => cmd_ps(host),
         "top" => cmd_top(host),
+        "dmesg" => cmd_dmesg(host),
+        "logs" => cmd_logs(host, rest),
         "sv" => cmd_sv(host, rest),
         "caps" => cmd_caps(host, rest),
         "trace" => cmd_trace(host, rest),
@@ -244,10 +250,27 @@ pub fn exec_command_with_state<H: ShellHost>(
             host.shutdown(code);
         }
         unknown => {
-            let msg = format!(
-                "{BOLD_RED}cairn-sh:{RESET} unknown command '{unknown}' (type 'help' for available commands)\n"
-            );
-            host.write_str(&msg);
+            let arg_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+            match host.exec_program(unknown, &arg_refs) {
+                Ok(Some(0)) => {}
+                Ok(Some(code)) => {
+                    host.write_str(&format!(
+                        "{YELLOW}{unknown}:{RESET} exited with code {code}\n"
+                    ));
+                }
+                Ok(None) => {
+                    let msg = format!(
+                        "{BOLD_RED}cairn:{RESET} unknown command '{unknown}' (try 'help' or 'initrd')\n"
+                    );
+                    host.write_str(&msg);
+                }
+                Err(e) => {
+                    host.write_str(&format!(
+                        "{BOLD_RED}{unknown}:{RESET} exec failed: {} ({e})\n",
+                        errno_name(e)
+                    ));
+                }
+            }
         }
     }
 }
@@ -262,7 +285,9 @@ fn cmd_help<H: ShellHost>(host: &mut H) {
     let _ = writeln!(out, "    {BOLD_GREEN}sysinfo{RESET}                      Architecture, CPUs, RAM, SQPOLL & IOMMU");
     let _ = writeln!(out, "    {BOLD_GREEN}uptime{RESET}                       Monotonic kernel uptime");
     let _ = writeln!(out, "    {BOLD_GREEN}ps{RESET}                           Capability-scoped domain telemetry table");
-    let _ = writeln!(out, "    {BOLD_GREEN}top{RESET}                          Live-refreshing telemetry viewer (q to exit)");
+    let _ = writeln!(out, "    {BOLD_GREEN}top{RESET}                          Live htop-style CPU/Mem/domain viewer (q to exit)");
+    let _ = writeln!(out, "    {BOLD_GREEN}dmesg{RESET}                        Dump lock-free kernel log ring (kmsg)");
+    let _ = writeln!(out, "    {BOLD_GREEN}logs{RESET} [service] [lines]       Read bounded service logs (default: kmsg, 20)");
     let _ = writeln!(out, "    {BOLD_GREEN}test{RESET}                         Run on-demand integration self-tests\n");
 
     let _ = writeln!(out, "  {BOLD_CYAN}Capabilities & Live Inspection{RESET}");
@@ -404,27 +429,34 @@ fn cmd_sv<H: ShellHost>(host: &mut H, args: &[String]) {
 }
 
 fn cmd_top<H: ShellHost>(host: &mut H) {
+    let mut prev_telem: Option<ShellSystemTelemetry> = None;
     loop {
-        let info = host.sys_info();
-        let ns = host.monotonic_ns();
+        let telem = host.system_telemetry();
         let domains = host.list_domains();
-        let total_bytes = info.total_frames * PAGE_SIZE as u64;
-        let free_bytes = info.free_frames * PAGE_SIZE as u64;
-        let used_bytes = total_bytes.saturating_sub(free_bytes);
 
         let mut frame = String::new();
         frame.push_str("\x1b[2J\x1b[H");
-        let _ = writeln!(
-            frame,
-            "{BOLD_CYAN}cairn top{RESET} — {BOLD_WHITE}{}{RESET} | CPUs: {} | RAM: {}/{} | SQPOLL: {} | IOMMU: {BOLD_GREEN}{}{RESET} | up {}",
-            info.arch_name,
-            info.online_cpus,
-            format_human_size(used_bytes),
-            format_human_size(total_bytes),
-            info.sqpoll_serviced,
-            iommu_kind_name(info.iommu_kind),
-            format_uptime(ns)
-        );
+        if let Some(ref cur) = telem {
+            render_htop_header(cur, prev_telem.as_ref(), domains.len(), &mut frame);
+            prev_telem = telem;
+        } else {
+            let info = host.sys_info();
+            let ns = host.monotonic_ns();
+            let total_bytes = info.total_frames * PAGE_SIZE as u64;
+            let free_bytes = info.free_frames * PAGE_SIZE as u64;
+            let used_bytes = total_bytes.saturating_sub(free_bytes);
+            let _ = writeln!(
+                frame,
+                "{BOLD_CYAN}cairn top{RESET} — {BOLD_WHITE}{}{RESET} | CPUs: {} | RAM: {}/{} | SQPOLL: {} | IOMMU: {BOLD_GREEN}{}{RESET} | up {}",
+                info.arch_name,
+                info.online_cpus,
+                format_human_size(used_bytes),
+                format_human_size(total_bytes),
+                info.sqpoll_serviced,
+                iommu_kind_name(info.iommu_kind),
+                format_uptime(ns)
+            );
+        }
         let _ = writeln!(
             frame,
             "{DIM_GRAY}────────────────────────────────────────────────────────────────────────────────{RESET}"
@@ -445,6 +477,97 @@ fn cmd_top<H: ShellHost>(host: &mut H) {
         }
     }
     host.write_str("\n");
+}
+
+fn cmd_dmesg<H: ShellHost>(host: &mut H) {
+    match host.read_kmsg() {
+        Ok((entries, dropped)) => {
+            let mut out = String::new();
+            if dropped > 0 {
+                let _ = writeln!(
+                    out,
+                    "{YELLOW}[kmsg: {dropped} message(s) dropped by ring overwrite]{RESET}"
+                );
+            }
+            if entries.is_empty() && dropped == 0 {
+                let _ = writeln!(out, "{DIM_GRAY}(kernel log ring is empty){RESET}");
+            } else {
+                for entry in &entries {
+                    let tenths_ms = entry.timestamp_ns / 100_000;
+                    let ms_whole = tenths_ms / 10;
+                    let ms_frac = tenths_ms % 10;
+                    let subsys = kmsg_subsys_name(entry.subsys);
+                    let (tag_color, text_color) = match entry.level {
+                        kmsg_level::WARN => (YELLOW, YELLOW),
+                        kmsg_level::ERROR => (BOLD_RED, BOLD_RED),
+                        kmsg_level::FAULT => (BOLD_MAGENTA, BOLD_RED),
+                        _ => (BOLD_CYAN, ""),
+                    };
+                    if text_color.is_empty() {
+                        let _ = writeln!(
+                            out,
+                            "{DIM_GRAY}[{ms_whole:>4}.{ms_frac}ms]{RESET} {tag_color}[{subsys:<5}]{RESET} {}",
+                            entry.text
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "{DIM_GRAY}[{ms_whole:>4}.{ms_frac}ms]{RESET} {tag_color}[{subsys:<5}]{RESET} {text_color}{}{RESET}",
+                            entry.text
+                        );
+                    }
+                }
+            }
+            host.write_str(&out);
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}dmesg:{RESET} read_kmsg failed: {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
+}
+
+fn cmd_logs<H: ShellHost>(host: &mut H, args: &[String]) {
+    let service = args.first().map(String::as_str).unwrap_or("kmsg");
+    let max_lines = match args.get(1) {
+        None => 20usize,
+        Some(s) => match parse_u64_auto(s) {
+            Ok(v) if v >= 1 => v as usize,
+            _ => {
+                host.write_str(&format!(
+                    "{BOLD_RED}logs:{RESET} invalid line count '{s}' (usage: logs [service] [lines])\n"
+                ));
+                return;
+            }
+        },
+    };
+
+    match host.read_service_logs(service, max_lines) {
+        Ok(lines) => {
+            if lines.is_empty() {
+                host.write_str(&format!(
+                    "{DIM_GRAY}(no log entries for '{service}'){RESET}\n"
+                ));
+                return;
+            }
+            let mut out = String::new();
+            for line in &lines {
+                out.push_str(line);
+                if !line.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            host.write_str(&out);
+        }
+        Err(e) => {
+            host.write_str(&format!(
+                "{BOLD_RED}logs:{RESET} '{service}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+        }
+    }
 }
 
 fn poll_top_exit<H: ShellHost>(host: &mut H) -> bool {
@@ -2135,11 +2258,11 @@ mod tests {
     use super::*;
     use alloc::collections::VecDeque;
     use alloc::vec;
-    use cairn_abi::{FlightRecord, cap_rights, errno, flight_event, iommu_kind};
+    use cairn_abi::{FlightRecord, cap_rights, cpu_role, errno, flight_event, iommu_kind, kmsg_level, kmsg_subsys};
 
     use crate::{
-        ShellCapEntry, ShellFsEntry, ShellNetInfo, ShellPciDev, ShellStoreObj, ShellStoreSnap,
-        ShellSysInfo, ShellTapSnapshot,
+        ShellCapEntry, ShellCpuStat, ShellFsEntry, ShellKmsgEntry, ShellNetInfo, ShellPciDev,
+        ShellStoreObj, ShellStoreSnap, ShellSysInfo, ShellSystemTelemetry, ShellTapSnapshot,
     };
 
     #[derive(Clone)]
@@ -2179,6 +2302,13 @@ mod tests {
         ping_calls: Vec<([u8; 4], u16)>,
         http_calls: Vec<([u8; 4], u16, String, String)>,
         fail_ping_seq: Option<u16>,
+        telemetry_frames: VecDeque<ShellSystemTelemetry>,
+        auto_quit_top_after_waits: usize,
+        kmsg_entries: Vec<ShellKmsgEntry>,
+        kmsg_dropped: u64,
+        service_logs: Vec<(String, Vec<String>)>,
+        log_calls: Vec<(String, usize)>,
+        exec_calls: Vec<(String, Vec<String>)>,
     }
 
     impl MockHost {
@@ -2266,6 +2396,13 @@ mod tests {
                 ping_calls: Vec::new(),
                 http_calls: Vec::new(),
                 fail_ping_seq: None,
+                telemetry_frames: VecDeque::new(),
+                auto_quit_top_after_waits: 0,
+                kmsg_entries: Vec::new(),
+                kmsg_dropped: 0,
+                service_logs: Vec::new(),
+                log_calls: Vec::new(),
+                exec_calls: Vec::new(),
             }
         }
 
@@ -2285,6 +2422,12 @@ mod tests {
 
         fn wait_for_input_or_timeout(&mut self, timeout_ms: u64) {
             self.now_ns += timeout_ms * 1_000_000;
+            if self.auto_quit_top_after_waits > 0 {
+                self.auto_quit_top_after_waits -= 1;
+                if self.auto_quit_top_after_waits == 0 {
+                    self.rx.push_back(b'q');
+                }
+            }
         }
 
         fn monotonic_ns(&mut self) -> u64 {
@@ -2696,6 +2839,40 @@ mod tests {
                 ),
                 "init" | "@0" => Ok("service=init v1\nops: SVC_OP_DESCRIBE\n".into()),
                 _ => Err(errno::ERR_BADCAP),
+            }
+        }
+
+        fn system_telemetry(&mut self) -> Option<ShellSystemTelemetry> {
+            self.telemetry_frames.pop_front()
+        }
+
+        fn read_kmsg(&mut self) -> Result<(Vec<ShellKmsgEntry>, u64), i64> {
+            Ok((self.kmsg_entries.clone(), self.kmsg_dropped))
+        }
+
+        fn read_service_logs(&mut self, service: &str, max_lines: usize) -> Result<Vec<String>, i64> {
+            self.log_calls.push((service.into(), max_lines));
+            if let Some((_, lines)) = self.service_logs.iter().find(|(s, _)| s == service) {
+                let start = lines.len().saturating_sub(max_lines);
+                Ok(lines[start..].to_vec())
+            } else {
+                Err(errno::ERR_INVAL)
+            }
+        }
+
+        fn exec_program(&mut self, name: &str, args: &[&str]) -> Result<Option<i64>, i64> {
+            self.exec_calls.push((
+                name.into(),
+                args.iter().map(|s| (*s).into()).collect(),
+            ));
+            match name {
+                "smp-probe" | "smp-probe.elf" => {
+                    self.write_str("smp-probe: 4 CPUs online OK\n");
+                    Ok(Some(0))
+                }
+                "fault-probe" => Ok(Some(139)),
+                "broken-elf" => Err(errno::ERR_NOMEM),
+                _ => Ok(None),
             }
         }
 
@@ -3260,5 +3437,167 @@ mod tests {
         for verb in ["net", "ping", "http", "describe"] {
             assert!(help.contains(verb), "help missing verb '{verb}'");
         }
+    }
+
+    #[test]
+    fn commands_dmesg_logs_top_htop_and_standalone_elf_exec() {
+        let mut host = MockHost::new();
+
+        // `dmesg` prints color-coded kmsg entries and dropped-message hint.
+        host.kmsg_entries = vec![
+            ShellKmsgEntry {
+                timestamp_ns: 12_400_000,
+                cpu_id: 0,
+                level: kmsg_level::INFO,
+                subsys: kmsg_subsys::HW,
+                text: "ecam=0x4010000000 bus=0..255".into(),
+            },
+            ShellKmsgEntry {
+                timestamp_ns: 25_000_000,
+                cpu_id: 1,
+                level: kmsg_level::WARN,
+                subsys: kmsg_subsys::IOMMU,
+                text: "smmuv3 cmdq slow drain".into(),
+            },
+            ShellKmsgEntry {
+                timestamp_ns: 40_100_000,
+                cpu_id: 2,
+                level: kmsg_level::FAULT,
+                subsys: kmsg_subsys::FAULT,
+                text: "dom=3 page fault @0xdead0000".into(),
+            },
+        ];
+        host.kmsg_dropped = 5;
+
+        exec_command(&mut host, "dmesg");
+        let out = host.take_out();
+        assert!(out.contains("5 message(s) dropped"));
+        assert!(out.contains("[  12.4ms]"));
+        assert!(out.contains("[HW   ]"));
+        assert!(out.contains("ecam=0x4010000000"));
+        assert!(out.contains("[IOMMU]"));
+        assert!(out.contains("\x1b[33m")); // WARN yellow
+        assert!(out.contains("[FAULT]"));
+        assert!(out.contains("\x1b[1;31m")); // FAULT red text
+
+        // `logs` defaults to service="kmsg", max_lines=20, and supports custom service + lines.
+        host.service_logs = vec![
+            (
+                "kmsg".into(),
+                vec!["line1".into(), "line2".into(), "line3".into()],
+            ),
+            (
+                "blk-svc".into(),
+                vec!["blk init".into(), "blk ready".into(), "blk io ok".into()],
+            ),
+        ];
+
+        exec_command(&mut host, "logs");
+        let out = host.take_out();
+        assert_eq!(out, "line1\nline2\nline3\n");
+        assert_eq!(host.log_calls.last().unwrap(), &("kmsg".into(), 20));
+
+        exec_command(&mut host, "logs blk-svc 2");
+        let out = host.take_out();
+        assert_eq!(out, "blk ready\nblk io ok\n");
+        assert_eq!(host.log_calls.last().unwrap(), &("blk-svc".into(), 2));
+
+        exec_command(&mut host, "logs missing-svc");
+        assert!(host.take_out().contains("ERR_INVAL"));
+
+        exec_command(&mut host, "logs kmsg 0");
+        assert!(host.take_out().contains("invalid line count"));
+
+        // `top` renders the htop-style header when system_telemetry() returns Some(...).
+        let frame1 = ShellSystemTelemetry {
+            online_cpus: 2,
+            iommu_kind: iommu_kind::ARM_SMMUV3,
+            iommu_domains: 1,
+            active_rings: 4,
+            active_domains: 2,
+            active_vcores: 3,
+            running_vcores: 2,
+            total_frames: 65_536,
+            free_frames: 57_344,
+            slab_frames: 2_048,
+            qsbr_epoch: 7,
+            qsbr_quarantined: 16,
+            sqpoll_total_ops: 1_000,
+            trap_total_count: 50,
+            uptime_ns: 10_000_000_000,
+            cpus: vec![
+                ShellCpuStat {
+                    cpu_id: 0,
+                    online: true,
+                    role: cpu_role::SYSTEM,
+                    current_domain_id: 1,
+                    user_ticks: 100,
+                    kernel_ticks: 50,
+                    sqpoll_ticks: 50,
+                    idle_ticks: 800,
+                },
+                ShellCpuStat {
+                    cpu_id: 1,
+                    online: true,
+                    role: cpu_role::SQPOLL,
+                    current_domain_id: 0,
+                    user_ticks: 0,
+                    kernel_ticks: 10,
+                    sqpoll_ticks: 290,
+                    idle_ticks: 700,
+                },
+            ],
+        };
+        let mut frame2 = frame1.clone();
+        frame2.uptime_ns += 500_000_000;
+        frame2.sqpoll_total_ops += 2_000; // 4000/s delta
+        frame2.cpus[0].user_ticks += 400;
+        frame2.cpus[0].idle_ticks += 100; // 80.0% delta on frame 2
+        frame2.cpus[1].sqpoll_ticks += 500; // 100.0% delta on frame 2
+        host.telemetry_frames.push_back(frame1);
+        host.telemetry_frames.push_back(frame2);
+        host.auto_quit_top_after_waits = 2;
+        exec_command(&mut host, "top");
+        let out = host.take_out();
+        assert!(out.contains("Mem"));
+        assert!(out.contains("Slb"));
+        assert!(out.contains("Qsb"));
+        assert!(out.contains("ep=7"));
+        assert!(out.contains("20.0%"));
+        assert!(out.contains("30.0%"));
+        assert!(out.contains("80.0%"));
+        assert!(out.contains("100.0%"));
+        assert!(out.contains("4000/s"));
+        assert!(out.contains("00:00:10"));
+        assert!(out.contains("blk0"));
+
+        // Standalone `.elf` auto-execution fallback:
+        // 1. Exit code 0 -> prints program output only (no extra exit banner).
+        exec_command(&mut host, "smp-probe --verbose 4");
+        assert_eq!(host.take_out(), "smp-probe: 4 CPUs online OK\n");
+        assert_eq!(
+            host.exec_calls.last().unwrap(),
+            &("smp-probe".into(), vec!["--verbose".into(), "4".into()])
+        );
+
+        // 2. Non-zero exit code -> concise exit code message.
+        exec_command(&mut host, "fault-probe");
+        assert!(host.take_out().contains("exited with code 139"));
+
+        // 3. Exec error -> formatted errno.
+        exec_command(&mut host, "broken-elf");
+        assert!(host.take_out().contains("ERR_NOMEM"));
+
+        // 4. Ok(None) -> unknown command hint mentioning help and initrd.
+        exec_command(&mut host, "definitely-not-a-bin");
+        let out = host.take_out();
+        assert!(out.contains("unknown command 'definitely-not-a-bin'"));
+        assert!(out.contains("try 'help' or 'initrd'"));
+
+        // `help` lists dmesg and logs.
+        exec_command(&mut host, "help");
+        let help = host.take_out();
+        assert!(help.contains("dmesg"));
+        assert!(help.contains("logs"));
     }
 }

@@ -9,7 +9,10 @@ use core::fmt::Write;
 
 use crate::ShellHost;
 use crate::commands::KNOWN_COMMANDS;
-use crate::highlight::{BOLD_CYAN, BOLD_GREEN, CYAN, DIM_GRAY, RESET, render_highlighted};
+use crate::highlight::{
+    BOLD_CYAN, BOLD_GREEN, CYAN, DIM_GRAY, RESET, initrd_program_basename,
+    render_highlighted_with_programs,
+};
 
 /// Maximum number of history entries retained by [`LineEditor`].
 pub const MAX_HISTORY: usize = 64;
@@ -26,6 +29,8 @@ const BUILTIN_SUGGESTIONS: &[&str] = &[
     "sysinfo",
     "ps",
     "top",
+    "dmesg",
+    "logs kmsg 20",
     "sv status",
     "sv manifest",
     "caps init",
@@ -66,9 +71,12 @@ const BUILTIN_SUGGESTIONS: &[&str] = &[
 
 /// Fallback initrd binary suggestions when the host reports an empty initrd list.
 const DEFAULT_INITRD_BINS: &[&str] = &[
+    "smp-probe.elf",
+    "blk-svc.elf",
+    "tty-svc.elf",
+    "fault-probe.elf",
     "ping.elf",
     "pong.elf",
-    "fault-probe.elf",
     "virtio-blk.elf",
 ];
 
@@ -744,6 +752,15 @@ impl LineEditor {
             for &c in KNOWN_COMMANDS {
                 pool.push(c.to_string());
             }
+            if ctx.initrd_bins.is_empty() {
+                for &b in DEFAULT_INITRD_BINS {
+                    pool.push(initrd_program_basename(b).to_string());
+                }
+            } else {
+                for b in &ctx.initrd_bins {
+                    pool.push(initrd_program_basename(b).to_string());
+                }
+            }
         } else {
             match cmd {
                 "spawn" => {
@@ -793,6 +810,25 @@ impl LineEditor {
                     if tok_idx == 1 {
                         pool.push("status".to_string());
                         pool.push("manifest".to_string());
+                    }
+                }
+                "logs" => {
+                    if tok_idx == 1 {
+                        pool.push("kmsg".to_string());
+                        for a in &ctx.aliases {
+                            if !a.starts_with('@') {
+                                pool.push(a.clone());
+                            }
+                        }
+                        if ctx.initrd_bins.is_empty() {
+                            for &b in DEFAULT_INITRD_BINS {
+                                pool.push(initrd_program_basename(b).to_string());
+                            }
+                        } else {
+                            for b in &ctx.initrd_bins {
+                                pool.push(initrd_program_basename(b).to_string());
+                            }
+                        }
                     }
                 }
                 "ls" => {
@@ -940,10 +976,11 @@ impl LineEditor {
     /// Render `\r` + prompt + highlighted buffer + optional ghost text + `\x1b[K` + cursor backtrack.
     pub fn redraw(&self, ctx: &CompletionContext, out: &mut String, show_ghost: bool) {
         let alias_refs: Vec<&str> = ctx.aliases.iter().map(String::as_str).collect();
+        let prog_refs: Vec<&str> = ctx.initrd_bins.iter().map(String::as_str).collect();
 
         out.push('\r');
         self.render_prompt(out);
-        render_highlighted(&self.buf, &alias_refs, out);
+        render_highlighted_with_programs(&self.buf, &alias_refs, &prog_refs, out);
 
         let ghost = if show_ghost && !self.buf.is_empty() {
             self.suggest(&self.buf)
@@ -1353,5 +1390,44 @@ mod tests {
         assert_eq!(ed.suggest("pi").as_deref(), Some("ng 10.0.2.2"));
         assert_eq!(ed.suggest("ht").as_deref(), Some("tp 10.0.2.2:80 /"));
         assert_eq!(ed.suggest("des").as_deref(), Some("cribe blk0"));
+    }
+
+    #[test]
+    fn tab_completion_and_suggestions_for_dmesg_logs_and_initrd_programs() {
+        let mut ctx = test_ctx();
+        ctx.initrd_bins.push("smp-probe.elf".into());
+        ctx.initrd_bins.push("blk-svc.elf".into());
+        ctx.initrd_bins.push("tty-svc.elf".into());
+
+        let mut ed = LineEditor::new();
+        assert_eq!(ed.suggest("dm").as_deref(), Some("esg"));
+        assert_eq!(ed.suggest("lo").as_deref(), Some("gs kmsg 20"));
+
+        feed(&mut ed, b"dme\t", &ctx);
+        assert_eq!(ed.buffer(), "dmesg ");
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"log\t", &ctx);
+        assert_eq!(ed.buffer(), "logs ");
+        feed(&mut ed, b"k\t", &ctx);
+        assert_eq!(ed.buffer(), "logs kmsg ");
+
+        // Standalone initrd binary basenames Tab-complete in command position and highlight green.
+        feed(&mut ed, &[0x15], &ctx);
+        let (_, out) = feed(&mut ed, b"smp\t", &ctx);
+        assert_eq!(ed.buffer(), "smp-probe ");
+        assert!(out.contains("\x1b[1;32msmp-probe\x1b[0m"));
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"tty\t", &ctx);
+        assert_eq!(ed.buffer(), "tty-svc ");
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"faul\t", &ctx);
+        assert_eq!(ed.buffer(), "fault-probe ");
+
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, b"blk-\t", &ctx);
+        assert_eq!(ed.buffer(), "blk-svc ");
     }
 }

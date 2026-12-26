@@ -172,6 +172,8 @@ extern "C" fn el1_irq_handler(_tf: &mut TrapFrame) {
             super::timer::handle_irq();
         } else if intid == super::smp::IPI_SGI_INTID {
             super::smp::handle_ipi();
+        } else if (32..256).contains(&intid) {
+            super::gic::record_external_irq(intid);
         }
         super::gic::eoi_irq(intid);
     }

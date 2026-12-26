@@ -502,6 +502,28 @@ impl VSpace {
         }
     }
 
+    /// Switches `satp` back to the kernel's permanent boot root page table so this hart never
+    /// holds a reference to a user page-table root while idle or running S-mode scheduler code.
+    pub fn activate_kernel() {
+        let kroot = kernel_root_phys();
+        if kroot.is_null() {
+            return;
+        }
+        let cur_pa = (read_satp() & SATP_PPN_MASK) << 12;
+        if cur_pa != kroot.0 {
+            let mode = active_mode().satp_mode_bits();
+            let satp = (mode << 60) | ((kroot.0 >> 12) & SATP_PPN_MASK);
+            unsafe {
+                asm!(
+                    "csrw satp, {0}",
+                    "sfence.vma",
+                    in(reg) satp,
+                    options(nomem, nostack),
+                );
+            }
+        }
+    }
+
     /// Invalidates all TLB entries tagged with `asid`.
     pub fn flush_asid(asid: u16) {
         unsafe {
@@ -522,6 +544,9 @@ impl VSpace {
     pub fn free_page_tables(&mut self) {
         if self.root_phys.is_null() {
             return;
+        }
+        if ((read_satp() & SATP_PPN_MASK) << 12) == self.root_phys.0 {
+            Self::activate_kernel();
         }
 
         let top_level = active_mode().levels() - 1;
