@@ -1,0 +1,573 @@
+//! `cairn.sh.v1` User-tier RPC dispatcher and upstream SAK console byte filter.
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use cairn_sh::ShellHost;
+use cairn_test::{Cqe, SlabView, Sqe, errno};
+
+use super::InitShellHost;
+
+impl InitShellHost {
+    /// Read available console bytes upstream of `User sh`, intercepting `SAK_BYTE` (`Ctrl+]` / `0x1D`)
+    /// so `sh` can never observe, forge, or suppress the Secure Attention Key.
+    fn read_console_filtered(&mut self, max_bytes: usize, out: &mut [u8]) -> (usize, bool) {
+        let limit = max_bytes.min(out.len());
+        let mut copied = 0usize;
+        let mut saw_sak = false;
+        while copied < limit {
+            let Some(b) = self.read_byte() else {
+                break;
+            };
+            if b == cairn_sh::SAK_BYTE {
+                saw_sak = true;
+                break;
+            }
+            out[copied] = b;
+            copied += 1;
+        }
+        (copied, saw_sak)
+    }
+
+    /// Handle one `cairn.sh.v1` User-tier RPC SQE from the isolated `sh` domain.
+    /// Returns `(reply_cqe, sak_triggered)`.
+    pub(super) fn handle_sh_rpc_sqe(&mut self, sqe: Sqe, mut slab: SlabView) -> (Cqe, bool) {
+        use cairn_svc::sh_rpc::{
+            SH_EXEC_FLAG_CAPTURE_STDOUT, SH_HTTP_FLAG_TLS, SH_REQ_SLOT_IDX, SH_RESP_SLOT_IDX,
+            ShNetInfo, ShSysInfo, WireReader, WireWriter, encode_exec_response, encode_fs_entry,
+            encode_initrd_entry, encode_snap_entry, encode_store_obj_record, sh_op,
+        };
+
+        let slot_size = slab.slot_size() as usize;
+        let req_bytes: Vec<u8> = if sqe.len > 0
+            && sqe.slab_slot == slab.slab_slot()
+            && sqe.slab_gen == slab.slab_gen()
+            && let Some(slice) = slab.slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+        {
+            slice.to_vec()
+        } else {
+            Vec::new()
+        };
+
+        let mut reply_slab = |bytes: &[u8]| -> Cqe {
+            let n = bytes.len().min(slot_size);
+            if n == 0 || slab.write_from(SH_RESP_SLOT_IDX, 0, &bytes[..n]) {
+                Cqe::slab(
+                    sqe.user_data,
+                    n as i64,
+                    0,
+                    slab.slab_slot(),
+                    slab.slab_gen(),
+                    SH_RESP_SLOT_IDX,
+                    0,
+                )
+            } else {
+                Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+            }
+        };
+
+        match sqe.opcode {
+            sh_op::CONSOLE_WRITE => {
+                if let Ok(s) = core::str::from_utf8(&req_bytes) {
+                    self.write_str(s);
+                }
+                (
+                    Cqe::slab(
+                        sqe.user_data,
+                        req_bytes.len() as i64,
+                        0,
+                        slab.slab_slot(),
+                        slab.slab_gen(),
+                        SH_REQ_SLOT_IDX,
+                        0,
+                    ),
+                    false,
+                )
+            }
+            sh_op::CONSOLE_READ => {
+                let want = (sqe.len as usize).min(slot_size);
+                let mut buf = vec![0u8; want];
+                let (n, sak) = self.read_console_filtered(want, &mut buf);
+                (reply_slab(&buf[..n]), sak)
+            }
+            sh_op::CONSOLE_WAIT => {
+                let timeout_ms = sqe.args[0].min(100);
+                let want = (sqe.len as usize).min(slot_size);
+                let mut buf = vec![0u8; want];
+                let (mut n, mut sak) = self.read_console_filtered(want, &mut buf);
+                if n == 0 && !sak && timeout_ms > 0 {
+                    self.wait_for_input_or_timeout(timeout_ms);
+                    let (n2, sak2) = self.read_console_filtered(want, &mut buf);
+                    n = n2;
+                    sak = sak2;
+                }
+                (reply_slab(&buf[..n]), sak)
+            }
+            sh_op::MONOTONIC_NS => (
+                Cqe {
+                    user_data: sqe.user_data,
+                    result: errno::OK,
+                    flags: 0,
+                    aux32: 0,
+                    aux64: self.monotonic_ns(),
+                },
+                false,
+            ),
+            sh_op::SYS_INFO => {
+                let info = self.sys_info();
+                let wire = ShSysInfo {
+                    online_cpus: info.online_cpus,
+                    iommu_kind: info.iommu_kind,
+                    total_frames: info.total_frames,
+                    free_frames: info.free_frames,
+                    sqpoll_serviced: info.sqpoll_serviced,
+                };
+                (reply_slab(&wire.to_bytes()), false)
+            }
+            sh_op::WALL_CLOCK => match self.wall_clock_unix_secs() {
+                Some(secs) => (
+                    Cqe {
+                        user_data: sqe.user_data,
+                        result: 1,
+                        flags: 0,
+                        aux32: 0,
+                        aux64: secs,
+                    },
+                    false,
+                ),
+                None => (Cqe::simple(sqe.user_data, 0, 0), false),
+            },
+            sh_op::RANDOM_BYTES => {
+                let want = (sqe.len as usize).min(slot_size);
+                let mut buf = vec![0u8; want];
+                match self.random_bytes(&mut buf) {
+                    Ok(n) => (reply_slab(&buf[..n]), false),
+                    Err(e) => (Cqe::simple(sqe.user_data, e, 0), false),
+                }
+            }
+            sh_op::LIST_INITRD => {
+                let list = self.list_initrd();
+                let mut out = vec![0u8; slot_size];
+                let mut w = WireWriter::new(&mut out);
+                let _ = w.write_u16(0);
+                let mut count = 0u16;
+                for (name, size) in list {
+                    if !encode_initrd_entry(&mut w, &name, size as u32) {
+                        break;
+                    }
+                    count = count.saturating_add(1);
+                }
+                let _ = w.patch_u16(0, count);
+                let len = w.finish();
+                (reply_slab(&out[..len]), false)
+            }
+            sh_op::FS_LS => {
+                let mut r = WireReader::new(&req_bytes);
+                let cqe = match r.read_str16() {
+                    Some(path) => match self.fs_ls(path) {
+                        Ok(entries) => {
+                            let max_resp = (sqe.args[0] as usize).clamp(4, slot_size);
+                            let mut out = vec![0u8; max_resp];
+                            let mut w = WireWriter::new(&mut out);
+                            let _ = w.write_u16(0);
+                            let mut count = 0u16;
+                            for e in entries {
+                                if !encode_fs_entry(&mut w, &e.name, e.size, e.is_dir) {
+                                    break;
+                                }
+                                count = count.saturating_add(1);
+                            }
+                            let _ = w.patch_u16(0, count);
+                            let len = w.finish();
+                            reply_slab(&out[..len])
+                        }
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    },
+                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::FS_CAT => {
+                let mut r = WireReader::new(&req_bytes);
+                let max_resp = (sqe.args[0] as usize).min(slot_size);
+                let cqe = match r.read_str16() {
+                    Some(path) => match self.fs_cat(path, max_resp) {
+                        Ok(data) => reply_slab(&data[..data.len().min(max_resp)]),
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    },
+                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::EXT4_MKDIR => {
+                let mut r = WireReader::new(&req_bytes);
+                let res = match r.read_str16() {
+                    Some(p) => self.ext4_mkdir(p).err().unwrap_or(errno::OK),
+                    None => errno::ERR_INVAL,
+                };
+                (Cqe::simple(sqe.user_data, res, 0), false)
+            }
+            sh_op::EXT4_WRITE => {
+                let mut r = WireReader::new(&req_bytes);
+                let res = match (r.read_str16(), r.read_bytes16()) {
+                    (Some(p), Some(d)) => self.ext4_write(p, d).err().unwrap_or(errno::OK),
+                    _ => errno::ERR_INVAL,
+                };
+                (Cqe::simple(sqe.user_data, res, 0), false)
+            }
+            sh_op::EXT4_RM => {
+                let mut r = WireReader::new(&req_bytes);
+                let res = match r.read_str16() {
+                    Some(p) => self.ext4_rm(p).err().unwrap_or(errno::OK),
+                    None => errno::ERR_INVAL,
+                };
+                (Cqe::simple(sqe.user_data, res, 0), false)
+            }
+            sh_op::STORE_QUERY => {
+                let mut r = WireReader::new(&req_bytes);
+                let cqe = match r.read_u16() {
+                    Some(fc) => {
+                        let mut filters: Vec<(&str, &str)> = Vec::new();
+                        let mut ok = true;
+                        for _ in 0..fc {
+                            if let (Some(k), Some(v)) = (r.read_str16(), r.read_str16()) {
+                                filters.push((k, v));
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                        } else {
+                            match self.store_query(&filters) {
+                                Ok(objs) => {
+                                    let max_resp = (sqe.args[0] as usize).clamp(4, slot_size);
+                                    let mut out = vec![0u8; max_resp];
+                                    let mut w = WireWriter::new(&mut out);
+                                    let _ = w.write_u16(0);
+                                    let mut count = 0u16;
+                                    for o in &objs {
+                                        let tag_refs: Vec<(&str, &str)> = o
+                                            .tags
+                                            .iter()
+                                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                                            .collect();
+                                        if !encode_store_obj_record(
+                                            &mut w,
+                                            o.id,
+                                            &o.name,
+                                            o.size as u64,
+                                            o.generation,
+                                            o.sealed,
+                                            &tag_refs,
+                                        ) {
+                                            break;
+                                        }
+                                        count = count.saturating_add(1);
+                                    }
+                                    let _ = w.patch_u16(0, count);
+                                    let len = w.finish();
+                                    reply_slab(&out[..len])
+                                }
+                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                            }
+                        }
+                    }
+                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::STORE_PUT => {
+                let mut r = WireReader::new(&req_bytes);
+                let cqe = match (r.read_str16(), r.read_u16()) {
+                    (Some(name), Some(tc)) => {
+                        let mut tags: Vec<(&str, &str)> = Vec::new();
+                        let mut ok = true;
+                        for _ in 0..tc {
+                            if let (Some(k), Some(v)) = (r.read_str16(), r.read_str16()) {
+                                tags.push((k, v));
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        match (ok, r.read_bytes16()) {
+                            (true, Some(data)) => match self.store_put(name, &tags, data) {
+                                Ok(id) => Cqe::simple(sqe.user_data, id as i64, 0),
+                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                            },
+                            _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        }
+                    }
+                    _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::STORE_APPEND => {
+                let mut r = WireReader::new(&req_bytes);
+                let res = match (r.read_str16(), r.read_bytes16()) {
+                    (Some(n), Some(d)) => self.store_append(n, d).err().unwrap_or(errno::OK),
+                    _ => errno::ERR_INVAL,
+                };
+                (Cqe::simple(sqe.user_data, res, 0), false)
+            }
+            sh_op::STORE_GET => {
+                let mut r = WireReader::new(&req_bytes);
+                let max_resp = (sqe.args[0] as usize).min(slot_size);
+                let cqe = match r.read_str16() {
+                    Some(name) => match self.store_get(name) {
+                        Ok(data) => reply_slab(&data[..data.len().min(max_resp)]),
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    },
+                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::STORE_TAG_EDIT => {
+                let mut r = WireReader::new(&req_bytes);
+                let cqe = match (r.read_str16(), r.read_u16()) {
+                    (Some(name), Some(ac)) => {
+                        let mut add = Vec::new();
+                        let mut ok = true;
+                        for _ in 0..ac {
+                            if let (Some(k), Some(v)) = (r.read_str16(), r.read_str16()) {
+                                add.push((k, v));
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        let mut rem = Vec::new();
+                        if ok {
+                            if let Some(rc) = r.read_u16() {
+                                for _ in 0..rc {
+                                    if let (Some(k), Some(v)) = (r.read_str16(), r.read_str16()) {
+                                        rem.push((k, v));
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        if !ok {
+                            Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                        } else {
+                            match self.store_tag_edit(name, &add, &rem) {
+                                Ok(updated) => {
+                                    let max_resp = (sqe.args[0] as usize).clamp(4, slot_size);
+                                    let mut out = vec![0u8; max_resp];
+                                    let mut w = WireWriter::new(&mut out);
+                                    let refs: Vec<(&str, &str)> = updated
+                                        .iter()
+                                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                                        .collect();
+                                    let _ = w.write_kv_list(&refs);
+                                    let len = w.finish();
+                                    reply_slab(&out[..len])
+                                }
+                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                            }
+                        }
+                    }
+                    _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::STORE_SEAL => {
+                let mut r = WireReader::new(&req_bytes);
+                let res = match r.read_str16() {
+                    Some(n) => self.store_seal(n).err().unwrap_or(errno::OK),
+                    None => errno::ERR_INVAL,
+                };
+                (Cqe::simple(sqe.user_data, res, 0), false)
+            }
+            sh_op::STORE_DELETE => {
+                let mut r = WireReader::new(&req_bytes);
+                let res = match r.read_str16() {
+                    Some(n) => self.store_delete(n).err().unwrap_or(errno::OK),
+                    None => errno::ERR_INVAL,
+                };
+                (Cqe::simple(sqe.user_data, res, 0), false)
+            }
+            sh_op::STORE_SNAP_CREATE => {
+                let mut r = WireReader::new(&req_bytes);
+                let cqe = match r.read_str16() {
+                    Some(n) => match self.store_snap_create(n) {
+                        Ok(txg) => Cqe::simple(sqe.user_data, txg as i64, 0),
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    },
+                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::STORE_SNAP_LIST => {
+                let cqe = match self.store_snap_list() {
+                    Ok(snaps) => {
+                        let max_resp = (sqe.len as usize).clamp(4, slot_size);
+                        let mut out = vec![0u8; max_resp];
+                        let mut w = WireWriter::new(&mut out);
+                        let _ = w.write_u16(0);
+                        let mut count = 0u16;
+                        for s in snaps {
+                            if !encode_snap_entry(&mut w, &s.name, s.txg, s.object_count as u32) {
+                                break;
+                            }
+                            count = count.saturating_add(1);
+                        }
+                        let _ = w.patch_u16(0, count);
+                        let len = w.finish();
+                        reply_slab(&out[..len])
+                    }
+                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::STORE_ROLLBACK => {
+                let mut r = WireReader::new(&req_bytes);
+                let res = match r.read_str16() {
+                    Some(n) => self.store_rollback(n).err().unwrap_or(errno::OK),
+                    None => errno::ERR_INVAL,
+                };
+                (Cqe::simple(sqe.user_data, res, 0), false)
+            }
+            sh_op::NET_INFO => {
+                let cqe = match self.net_info() {
+                    Ok(ni) => {
+                        let wire = ShNetInfo {
+                            mac: ni.mac,
+                            _pad: [0; 2],
+                            ip: ni.ip,
+                            mask: ni.mask,
+                            gateway: ni.gateway,
+                            iommu_kind: ni.iommu_kind,
+                        };
+                        reply_slab(&wire.to_bytes())
+                    }
+                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::NET_DNS_RESOLVE => {
+                let mut r = WireReader::new(&req_bytes);
+                let cqe = match r.read_str16() {
+                    Some(host) => match self.net_dns_resolve(host) {
+                        Ok(ip) => Cqe {
+                            user_data: sqe.user_data,
+                            result: errno::OK,
+                            flags: 0,
+                            aux32: u32::from_be_bytes(ip),
+                            aux64: 0,
+                        },
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    },
+                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::NET_PING => {
+                let ip = (sqe.args[0] as u32).to_be_bytes();
+                let seq = sqe.args[1] as u16;
+                let cqe = match self.net_ping(ip, seq) {
+                    Ok(rtt_us) => Cqe::simple(sqe.user_data, rtt_us as i64, 0),
+                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::NET_HTTP_GET => {
+                let mut r = WireReader::new(&req_bytes);
+                let ip = (sqe.args[0] as u32).to_be_bytes();
+                let port = sqe.args[1] as u16;
+                let use_tls = (sqe.args[2] & SH_HTTP_FLAG_TLS) != 0;
+                let max_resp = (sqe.args[3] as usize).min(slot_size);
+                let cqe = match (r.read_str16(), r.read_str16()) {
+                    (Some(host_hdr), Some(path)) => {
+                        let res = if use_tls {
+                            self.net_https_get(ip, port, host_hdr, path)
+                        } else {
+                            self.net_http_get(ip, port, host_hdr, path)
+                        };
+                        match res {
+                            Ok(bytes) => reply_slab(&bytes[..bytes.len().min(max_resp)]),
+                            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                        }
+                    }
+                    _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::EXEC_USER_PROGRAM => {
+                let mut r = WireReader::new(&req_bytes);
+                let capture = (sqe.args[0] & SH_EXEC_FLAG_CAPTURE_STDOUT) != 0;
+                let max_resp = (sqe.args[1] as usize).clamp(16, slot_size);
+                let cqe = match (r.read_str16(), r.read_u16()) {
+                    (Some(name), Some(argc)) => {
+                        let mut arg_strs: Vec<&str> = Vec::new();
+                        let mut ok = true;
+                        for _ in 0..argc {
+                            if let Some(a) = r.read_str16() {
+                                arg_strs.push(a);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        let mut env_pairs: Vec<(&str, &str)> = Vec::new();
+                        if ok {
+                            if let Some(ec) = r.read_u16() {
+                                for _ in 0..ec {
+                                    if let (Some(k), Some(v)) = (r.read_str16(), r.read_str16()) {
+                                        env_pairs.push((k, v));
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        if !ok {
+                            Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                        } else {
+                            let mut cap_buf = String::new();
+                            let exec_res = if capture {
+                                self.exec_user_only_program(
+                                    name,
+                                    &arg_strs,
+                                    &env_pairs,
+                                    Some(&mut cap_buf),
+                                )
+                            } else {
+                                self.exec_user_only_program(name, &arg_strs, &env_pairs, None)
+                            };
+                            match exec_res {
+                                Ok(opt_code) => {
+                                    let (found, code) = match opt_code {
+                                        Some(c) => (true, c),
+                                        None => (false, 0),
+                                    };
+                                    let mut out = vec![0u8; max_resp];
+                                    let max_cap = max_resp.saturating_sub(16);
+                                    let cap_slice = &cap_buf.as_bytes()[..cap_buf.len().min(max_cap)];
+                                    match encode_exec_response(&mut out, found, code, cap_slice) {
+                                        Some(len) => reply_slab(&out[..len]),
+                                        None => Cqe::simple(sqe.user_data, errno::ERR_OVERFLOW, 0),
+                                    }
+                                }
+                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                            }
+                        }
+                    }
+                    _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            _ => (Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0), false),
+        }
+    }
+}

@@ -1,0 +1,117 @@
+//! Cairn OS Layer-0 Native Platform C ABI Bridge (`cairn-store`, `fs`, `net`, `env`, wall-clock time).
+//!
+//! Exposes full L0 platform parity for standalone C11, C++20, and Zig applications
+//! over the unified `RUNTIME` (`SystemRing` + `ProcClient` `cairn.proc.v1`).
+
+mod env;
+mod fs;
+mod net;
+mod store;
+#[cfg(test)]
+mod tests;
+
+use core::ffi::c_char;
+use core::slice;
+
+use cairn_abi::errno;
+
+pub(crate) use env::env_overlay_reset;
+pub use env::{cairn_env_get, cairn_env_remove, cairn_env_set, cairn_wall_clock_unix_secs};
+pub use fs::{cairn_fs_list_dir, cairn_fs_mkdir, cairn_fs_remove, cairn_fs_stat};
+pub use net::{
+    cairn_net_resolve, cairn_tcp_accept, cairn_tcp_close, cairn_tcp_connect, cairn_tcp_listen,
+    cairn_tcp_read, cairn_tcp_write, cairn_udp_recv, cairn_udp_send,
+};
+pub use store::{
+    cairn_store_delete, cairn_store_query, cairn_store_rollback, cairn_store_seal,
+    cairn_store_snap_create, cairn_store_tag,
+};
+
+// ---------------------------------------------------------------------------
+// Internal helpers shared across L0 submodules
+// ---------------------------------------------------------------------------
+
+#[inline]
+pub(super) unsafe fn ptr_len_to_str<'a>(ptr: *const c_char, len: usize) -> Result<&'a str, i64> {
+    if len == 0 {
+        return Ok("");
+    }
+    if ptr.is_null() {
+        return Err(errno::ERR_INVAL);
+    }
+    let bytes = unsafe { slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    core::str::from_utf8(bytes).map_err(|_| errno::ERR_INVAL)
+}
+
+#[inline]
+pub(super) unsafe fn bytes_ptr_len_to_str<'a>(ptr: *const u8, len: usize) -> Result<&'a str, i64> {
+    if len == 0 {
+        return Ok("");
+    }
+    if ptr.is_null() {
+        return Err(errno::ERR_INVAL);
+    }
+    let bytes = unsafe { slice::from_raw_parts(ptr, len) };
+    core::str::from_utf8(bytes).map_err(|_| errno::ERR_INVAL)
+}
+
+/// Zero-allocation byte formatter writing into an optional bounded slice while
+/// tracking total uncompressed byte count.
+pub(super) struct OutWriter<'a> {
+    dst: Option<&'a mut [u8]>,
+    pub(super) total: usize,
+    pub(super) overflowed: bool,
+}
+
+impl<'a> OutWriter<'a> {
+    pub(super) fn new(dst: Option<&'a mut [u8]>) -> Self {
+        Self {
+            dst,
+            total: 0,
+            overflowed: false,
+        }
+    }
+
+    pub(super) fn push_bytes(&mut self, bytes: &[u8]) {
+        if let Some(buf) = self.dst.as_deref_mut() {
+            if self.total < buf.len() {
+                let avail = buf.len() - self.total;
+                let n = bytes.len().min(avail);
+                buf[self.total..self.total + n].copy_from_slice(&bytes[..n]);
+                if n < bytes.len() {
+                    self.overflowed = true;
+                }
+            } else if !bytes.is_empty() {
+                self.overflowed = true;
+            }
+        }
+        self.total = self.total.saturating_add(bytes.len());
+    }
+
+    #[inline]
+    pub(super) fn push_str(&mut self, s: &str) {
+        self.push_bytes(s.as_bytes());
+    }
+
+    #[inline]
+    pub(super) fn push_byte(&mut self, b: u8) {
+        self.push_bytes(&[b]);
+    }
+
+    pub(super) fn push_u64(&mut self, mut val: u64) {
+        let mut tmp = [0u8; 20];
+        let mut n = 0usize;
+        if val == 0 {
+            tmp[0] = b'0';
+            n = 1;
+        } else {
+            while val > 0 && n < tmp.len() {
+                tmp[n] = b'0' + (val % 10) as u8;
+                val /= 10;
+                n += 1;
+            }
+            tmp[..n].reverse();
+        }
+        self.push_bytes(&tmp[..n]);
+    }
+}

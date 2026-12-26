@@ -1,0 +1,365 @@
+//! Block device, FAT/ext4 filesystem, and `cairn-store` operations for `InitShellHost`.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use cairn_fs::fat::SECTOR_SIZE;
+use cairn_sh::{ShellFsEntry, ShellHost, ShellStoreObj, ShellStoreSnap};
+use cairn_svc::WireReader;
+use cairn_svc::store_svc::{decode_kv_pair, decode_obj_record_header, decode_snap_record};
+use cairn_test::errno;
+
+use super::InitShellHost;
+use crate::supervisor::{ext4_subpath, fat_kind_name, strip_ext4_prefix};
+
+impl InitShellHost {
+    pub(super) fn blk_info_impl(&mut self) -> Result<(u64, u32, String), i64> {
+        self.ensure_blk_mounted()?;
+        let (drv, vol) = self.blk.as_ref().ok_or(errno::ERR_INVAL)?;
+        let label = vol.label();
+        let summary = if label.is_empty() {
+            format!(
+                "{} (part LBA {})",
+                fat_kind_name(vol.kind()),
+                vol.partition_lba()
+            )
+        } else {
+            format!(
+                "{} (part LBA {}, label \"{}\")",
+                fat_kind_name(vol.kind()),
+                vol.partition_lba(),
+                label
+            )
+        };
+        Ok((drv.capacity_sectors(), drv.iommu_kind(), summary))
+    }
+
+    pub(super) fn blk_read_sector_impl(&mut self, lba: u64) -> Result<[u8; SECTOR_SIZE], i64> {
+        self.ensure_blk_mounted()?;
+        let (drv, _vol) = self.blk.as_mut().ok_or(errno::ERR_INVAL)?;
+        let mut buf = [0u8; SECTOR_SIZE];
+        drv.read_sector(lba, &mut buf)?;
+        Ok(buf)
+    }
+
+    pub(super) fn fs_ls_impl(&mut self, path: &str) -> Result<Vec<ShellFsEntry>, i64> {
+        if let Some(sub) = strip_ext4_prefix(path) {
+            self.ensure_ext4()?;
+            let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+            let raw = ext4.list_dir(sub)?;
+            let mut entries = Vec::new();
+            for e in raw {
+                if e.name == "." || e.name == ".." {
+                    continue;
+                }
+                let size = if e.is_dir {
+                    0
+                } else {
+                    ext4.stat_ino(e.ino)
+                        .map(|s| s.size.min(u32::MAX as u64) as u32)
+                        .unwrap_or(0)
+                };
+                entries.push(ShellFsEntry {
+                    name: e.name,
+                    size,
+                    is_dir: e.is_dir,
+                });
+            }
+            return Ok(entries);
+        }
+
+        self.ensure_blk_mounted()?;
+        let mut entries = Vec::new();
+        {
+            let (drv, vol) = self.blk.as_mut().ok_or(errno::ERR_INVAL)?;
+            vol.list_dir(drv, path, |e| {
+                entries.push(ShellFsEntry {
+                    name: String::from(e.name_str()),
+                    size: e.size,
+                    is_dir: e.is_dir,
+                });
+            })?;
+        }
+
+        if (path == "/" || path.is_empty())
+            && self.has_ext4_disk()
+            && !entries.iter().any(|e| e.name == "ext4")
+        {
+            entries.push(ShellFsEntry {
+                name: String::from("ext4"),
+                size: 0,
+                is_dir: true,
+            });
+        }
+        Ok(entries)
+    }
+
+    pub(super) fn fs_cat_impl(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>, i64> {
+        if let Some(sub) = strip_ext4_prefix(path) {
+            self.ensure_ext4()?;
+            let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+            let mut bytes = ext4.read_file(sub)?;
+            if bytes.len() > max_bytes {
+                bytes.truncate(max_bytes);
+            }
+            return Ok(bytes);
+        }
+
+        self.ensure_blk_mounted()?;
+        let (drv, vol) = self.blk.as_mut().ok_or(errno::ERR_INVAL)?;
+        let meta = vol.stat(drv, path)?;
+        if meta.is_dir {
+            return Err(errno::ERR_INVAL);
+        }
+        let read_len = (meta.size as usize).min(max_bytes);
+        let mut buf = vec![0u8; read_len];
+        let n = vol.read_file(drv, path, &mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    pub(super) fn store_query_impl(
+        &mut self,
+        filters: &[(&str, &str)],
+    ) -> Result<Vec<ShellStoreObj>, i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let mut buf = vec![0u8; 4096];
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let len = svc.query_raw(sys, filters, &mut buf)?;
+            let mut r = WireReader::new(&buf[..len]);
+            let count = r.read_u16().ok_or(errno::ERR_INVAL)?;
+            let mut out = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let hdr = decode_obj_record_header(&mut r).ok_or(errno::ERR_INVAL)?;
+                let mut tags = Vec::with_capacity(hdr.tag_count as usize);
+                for _ in 0..hdr.tag_count {
+                    let (k, v) = decode_kv_pair(&mut r).ok_or(errno::ERR_INVAL)?;
+                    tags.push((String::from(k), String::from(v)));
+                }
+                out.push(ShellStoreObj {
+                    id: hdr.id,
+                    name: String::from(hdr.name),
+                    size: hdr.size,
+                    generation: hdr.generation,
+                    sealed: hdr.sealed,
+                    tags,
+                });
+            }
+            return Ok(out);
+        }
+        self.ensure_store()?;
+        let store = self.store.as_ref().ok_or(errno::ERR_INVAL)?;
+        let out = store
+            .query(filters)
+            .into_iter()
+            .map(|m| {
+                let name = m
+                    .name()
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("#{}", m.id));
+                let tags = m.tags.into_iter().map(|t| (t.key, t.val)).collect();
+                ShellStoreObj {
+                    id: m.id,
+                    name,
+                    size: m.size,
+                    generation: m.generation,
+                    sealed: m.sealed,
+                    tags,
+                }
+            })
+            .collect();
+        Ok(out)
+    }
+
+    pub(super) fn store_put_impl(
+        &mut self,
+        name: &str,
+        tags: &[(&str, &str)],
+        data: &[u8],
+    ) -> Result<u64, i64> {
+        let has_created_at = tags.iter().any(|(k, _)| *k == "created_at");
+        let ts_str = if has_created_at {
+            String::new()
+        } else {
+            format!("{}", self.monotonic_ns() / 1_000_000)
+        };
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return if has_created_at {
+                svc.put(sys, name, tags, data)
+            } else {
+                let mut merged: Vec<(&str, &str)> = Vec::with_capacity(tags.len() + 1);
+                merged.extend_from_slice(tags);
+                merged.push(("created_at", ts_str.as_str()));
+                svc.put(sys, name, &merged, data)
+            };
+        }
+        self.ensure_store()?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        if has_created_at {
+            store.put_named(name, tags, data)
+        } else {
+            let mut merged: Vec<(&str, &str)> = Vec::with_capacity(tags.len() + 1);
+            merged.extend_from_slice(tags);
+            merged.push(("created_at", ts_str.as_str()));
+            store.put_named(name, &merged, data)
+        }
+    }
+
+    pub(super) fn store_append_impl(&mut self, name: &str, data: &[u8]) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return svc.append(sys, name, data);
+        }
+        self.ensure_store()?;
+        let id = self.resolve_store_obj_id(name)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        store.append(id, data)
+    }
+
+    pub(super) fn store_get_impl(&mut self, name: &str) -> Result<Vec<u8>, i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let mut buf = vec![0u8; 4096];
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let n = svc.get(sys, name, &mut buf)?;
+            buf.truncate(n);
+            return Ok(buf);
+        }
+        self.ensure_store()?;
+        let id = self.resolve_store_obj_id(name)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        store.read_all(id)
+    }
+
+    pub(super) fn store_tag_edit_impl(
+        &mut self,
+        name: &str,
+        add: &[(&str, &str)],
+        remove: &[(&str, &str)],
+    ) -> Result<Vec<(String, String)>, i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let mut buf = vec![0u8; 4096];
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let len = svc.tag_edit_raw(sys, name, add, remove, &mut buf)?;
+            let mut r = WireReader::new(&buf[..len]);
+            let count = r.read_u16().ok_or(errno::ERR_INVAL)?;
+            let mut out = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let (k, v) = decode_kv_pair(&mut r).ok_or(errno::ERR_INVAL)?;
+                out.push((String::from(k), String::from(v)));
+            }
+            return Ok(out);
+        }
+        self.ensure_store()?;
+        let id = self.resolve_store_obj_id(name)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        for &(k, v) in add {
+            store.add_tag(id, k, v)?;
+        }
+        for &(k, v) in remove {
+            store.remove_tag(id, k, v)?;
+        }
+        let meta = store.meta(id)?;
+        Ok(meta
+            .tags
+            .iter()
+            .map(|t| (t.key.clone(), t.val.clone()))
+            .collect())
+    }
+
+    pub(super) fn store_seal_impl(&mut self, name: &str) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return svc.seal(sys, name);
+        }
+        self.ensure_store()?;
+        let id = self.resolve_store_obj_id(name)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        store.seal(id)
+    }
+
+    pub(super) fn store_delete_impl(&mut self, name: &str) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return svc.delete(sys, name);
+        }
+        self.ensure_store()?;
+        let id = self.resolve_store_obj_id(name)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        store.delete(id)
+    }
+
+    pub(super) fn store_snap_create_impl(&mut self, name: &str) -> Result<u64, i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return svc.snap_create(sys, name);
+        }
+        self.ensure_store()?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        store.snapshot(name)
+    }
+
+    pub(super) fn store_snap_list_impl(&mut self) -> Result<Vec<ShellStoreSnap>, i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let mut buf = vec![0u8; 4096];
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let len = svc.snap_list_raw(sys, &mut buf)?;
+            let mut r = WireReader::new(&buf[..len]);
+            let count = r.read_u16().ok_or(errno::ERR_INVAL)?;
+            let mut out = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let s = decode_snap_record(&mut r).ok_or(errno::ERR_INVAL)?;
+                out.push(ShellStoreSnap {
+                    name: String::from(s.name),
+                    txg: s.txg,
+                    object_count: s.object_count as usize,
+                });
+            }
+            return Ok(out);
+        }
+        self.ensure_store()?;
+        let store = self.store.as_ref().ok_or(errno::ERR_INVAL)?;
+        Ok(store
+            .list_snapshots()
+            .into_iter()
+            .map(|s| ShellStoreSnap {
+                name: s.name,
+                txg: s.txg,
+                object_count: s.object_count,
+            })
+            .collect())
+    }
+
+    pub(super) fn store_rollback_impl(&mut self, name: &str) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return svc.rollback(sys, name);
+        }
+        self.ensure_store()?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        store.rollback(name)
+    }
+
+    pub(super) fn ext4_mkdir_impl(&mut self, path: &str) -> Result<(), i64> {
+        self.ensure_ext4()?;
+        let sub = ext4_subpath(path);
+        let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+        ext4.mkdir(sub).map(|_| ())
+    }
+
+    pub(super) fn ext4_write_impl(&mut self, path: &str, data: &[u8]) -> Result<(), i64> {
+        self.ensure_ext4()?;
+        let sub = ext4_subpath(path);
+        let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+        ext4.write_file(sub, data)
+    }
+
+    pub(super) fn ext4_rm_impl(&mut self, path: &str) -> Result<(), i64> {
+        self.ensure_ext4()?;
+        let sub = ext4_subpath(path);
+        let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+        ext4.unlink(sub)
+    }
+}

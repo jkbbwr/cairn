@@ -1,0 +1,599 @@
+//! Client handle for the least-privilege Cairn user shell RPC protocol (`cairn.sh.v1`).
+
+use cairn_abi::{CapId, Cqe, RingProducer, Sqe, errno};
+use cairn_rt::{SlabView, SystemRing, UserBootstrap};
+
+use crate::rpc::RpcClient;
+use crate::wire::WireWriter;
+
+use super::codec::{
+    DEFAULT_IO_SLAB_OFFSET, SH_EXEC_FLAG_CAPTURE_STDOUT, SH_HTTP_FLAG_TLS, SH_NET_INFO_SIZE,
+    SH_REQ_SLOT_IDX, SH_RESP_SLOT_IDX, SH_SYS_INFO_SIZE, ShNetInfo, ShSysInfo,
+    decode_exec_response, sh_op,
+};
+
+/// High-bit tag applied to `OP_DOORBELL_RING` `user_data` values submitted on the
+/// client's `SystemRing` so they remain distinct from caller-issued opcodes.
+const SYS_DOORBELL_UD_TAG: u64 = 0x5400_0000_0000_0000;
+
+
+/// Client handle for the least-privilege Cairn user shell RPC protocol (`cairn.sh.v1`).
+pub struct ShellRpcClient {
+    rpc: RpcClient,
+}
+
+impl ShellRpcClient {
+    /// Creates a new [`ShellRpcClient`] over an established peer SPSC ring,
+    /// shared `BufferSlab`, and peer wakeup `Doorbell` capability.
+    pub fn new(ring: RingProducer, slab: SlabView, doorbell: CapId) -> Self {
+        Self {
+            rpc: RpcClient::new(ring, slab, doorbell).with_doorbell_tag(SYS_DOORBELL_UD_TAG),
+        }
+    }
+
+    /// Constructs a [`ShellRpcClient`] from a `TrustTier::User` shell domain's
+    /// [`UserBootstrap`] descriptor (`is_producer == 1`).
+    ///
+    /// # Safety
+    /// Must be called at most once per domain; the peer ring and shared slab virtual
+    /// addresses in `boot` must be valid, properly aligned mappings.
+    pub unsafe fn from_bootstrap(boot: &UserBootstrap) -> Option<Self> {
+        let rpc = unsafe { RpcClient::from_bootstrap(boot, 2)? }
+            .with_doorbell_tag(SYS_DOORBELL_UD_TAG);
+        Some(Self { rpc })
+    }
+
+    /// Byte capacity of one shared `BufferSlab` slot (typically 4096 bytes).
+    #[inline]
+    pub fn slab_slot_size(&self) -> usize {
+        self.rpc.slab().slot_size() as usize
+    }
+
+    /// Helper: encodes request into slot 0 via `encode`, submits `opcode` with `args`,
+    /// and returns the raw `Cqe` (erroring on negative `result`).
+    fn call_req_simple(
+        &mut self,
+        sys: &mut SystemRing,
+        opcode: u16,
+        args: [u64; 4],
+        encode: impl FnOnce(&mut WireWriter<'_>) -> bool,
+    ) -> Result<Cqe, i64> {
+        let slot_cap = self.rpc.slab().slot_size();
+        let req_len = {
+            let Some(dst) =
+                self.rpc
+                    .slab_mut()
+                    .slot_slice_mut(SH_REQ_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, slot_cap)
+            else {
+                return Err(errno::ERR_INVAL);
+            };
+            let mut w = WireWriter::new(dst);
+            if !encode(&mut w) {
+                return Err(errno::ERR_OVERFLOW);
+            }
+            w.finish() as u32
+        };
+
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            opcode,
+            ud,
+            SH_REQ_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            req_len,
+            args,
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        Ok(cqe)
+    }
+
+    /// Helper: encodes request into slot 0 via `encode`, submits `opcode` with `args`,
+    /// validates the slot-1 response CQE, and copies the response bytes into `out`.
+    fn call_req_resp(
+        &mut self,
+        sys: &mut SystemRing,
+        opcode: u16,
+        mut args: [u64; 4],
+        resp_arg_idx: Option<usize>,
+        out: &mut [u8],
+        encode: impl FnOnce(&mut WireWriter<'_>) -> bool,
+    ) -> Result<usize, i64> {
+        let max_resp = out.len().min(self.rpc.slab().slot_size() as usize);
+        if max_resp == 0
+            || self
+                .rpc
+                .slab()
+                .validate_range(SH_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, max_resp as u32)
+                .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        if let Some(idx) = resp_arg_idx {
+            args[idx] = max_resp as u64;
+        }
+        let cqe = self.call_req_simple(sys, opcode, args, encode)?;
+        self.rpc.verify_slab_cqe(&cqe, SH_RESP_SLOT_IDX)?;
+        let n = (cqe.result as usize).min(max_resp);
+        if n > 0
+            && !self
+                .rpc
+                .slab()
+                .read_into(SH_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..n])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(n)
+    }
+
+    /// Helper: submits a response-only slab RPC targeting slot 1 and copies reply bytes into `out`.
+    fn call_resp_only(
+        &mut self,
+        sys: &mut SystemRing,
+        opcode: u16,
+        args: [u64; 4],
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        let req_len = out.len().min(self.rpc.slab().slot_size() as usize) as u32;
+        if req_len == 0
+            || self
+                .rpc
+                .slab()
+                .validate_range(SH_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, req_len)
+                .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            opcode,
+            ud,
+            SH_RESP_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            req_len,
+            args,
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, SH_RESP_SLOT_IDX)?;
+        let n = (cqe.result as usize).min(req_len as usize);
+        if n > 0
+            && !self
+                .rpc
+                .slab()
+                .read_into(SH_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..n])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(n)
+    }
+
+    // --- Console I/O ---
+
+    /// Writes `bytes` to console output (automatically chunked to slab slot capacity).
+    pub fn console_write(&mut self, sys: &mut SystemRing, bytes: &[u8]) -> Result<usize, i64> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let max_chunk = self.rpc.slab().slot_size() as usize;
+        if max_chunk == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        let mut total = 0usize;
+        for chunk in bytes.chunks(max_chunk) {
+            if !self
+                .rpc
+                .slab_mut()
+                .write_from(SH_REQ_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, chunk)
+            {
+                return Err(errno::ERR_INVAL);
+            }
+            let ud = self.rpc.next_user_data();
+            let sqe = self.rpc.slab_sqe(
+                sh_op::CONSOLE_WRITE,
+                ud,
+                SH_REQ_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                chunk.len() as u32,
+                [0; 4],
+            );
+            let cqe = self.rpc.submit_sqe(sys, sqe)?;
+            if cqe.result < 0 {
+                return Err(cqe.result);
+            }
+            self.rpc.verify_slab_cqe(&cqe, SH_REQ_SLOT_IDX)?;
+            let written = (cqe.result as usize).min(chunk.len());
+            total += written;
+            if written < chunk.len() {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Non-blocking read of up to `out.len()` console input bytes.
+    pub fn console_read(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        self.call_resp_only(sys, sh_op::CONSOLE_READ, [0; 4], out)
+    }
+
+    /// Parks in the supervisor up to `timeout_ms` waiting for console input, returning
+    /// any ready bytes into `out`.
+    pub fn console_wait(
+        &mut self,
+        sys: &mut SystemRing,
+        timeout_ms: u64,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        self.call_resp_only(sys, sh_op::CONSOLE_WAIT, [timeout_ms, 0, 0, 0], out)
+    }
+
+    // --- Clocks, Basic System Summary, Entropy, Initrd ---
+
+    /// Queries monotonic uptime in nanoseconds.
+    pub fn monotonic_ns(&mut self, sys: &mut SystemRing) -> Result<u64, i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: sh_op::MONOTONIC_NS,
+                user_data: ud,
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe.aux64)
+        }
+    }
+
+    /// Queries basic non-privileged system summary ([`ShSysInfo`]).
+    pub fn sys_info(&mut self, sys: &mut SystemRing) -> Result<ShSysInfo, i64> {
+        let mut buf = [0u8; SH_SYS_INFO_SIZE];
+        let n = self.call_resp_only(sys, sh_op::SYS_INFO, [0; 4], &mut buf)?;
+        if n < SH_SYS_INFO_SIZE {
+            return Err(errno::ERR_INVAL);
+        }
+        ShSysInfo::from_bytes(&buf).ok_or(errno::ERR_INVAL)
+    }
+
+    /// Queries hardware RTC UTC Unix timestamp in seconds (`Ok(None)` if unavailable).
+    pub fn wall_clock_unix_secs(&mut self, sys: &mut SystemRing) -> Result<Option<u64>, i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: sh_op::WALL_CLOCK,
+                user_data: ud,
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else if cqe.result > 0 && cqe.aux64 > 0 {
+            Ok(Some(cqe.aux64))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Fills `out` with hardware entropy bytes from the supervisor's VirtIO-RNG service.
+    pub fn random_bytes(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        self.call_resp_only(sys, sh_op::RANDOM_BYTES, [0; 4], out)
+    }
+
+    /// Fetches the encoded `initrd.tar` file listing into `out`, returning byte length.
+    pub fn list_initrd_raw(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::LIST_INITRD, [0; 4], out)
+    }
+
+    // --- `/boot` & `/ext4` Filesystem Ops ---
+
+    /// Fetches the encoded directory listing for `path` into `out`, returning byte length.
+    pub fn fs_ls_raw(
+        &mut self,
+        sys: &mut SystemRing,
+        path: &str,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.call_req_resp(sys, sh_op::FS_LS, [0; 4], Some(0), out, |w| {
+            w.write_str16(path)
+        })
+    }
+
+    /// Reads up to `out.len()` bytes from file `path` (`/boot/...` or `/ext4/...`).
+    pub fn fs_cat(
+        &mut self,
+        sys: &mut SystemRing,
+        path: &str,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.call_req_resp(sys, sh_op::FS_CAT, [0; 4], Some(0), out, |w| {
+            w.write_str16(path)
+        })
+    }
+
+    /// Creates a directory at `path` under `/ext4/...`.
+    pub fn ext4_mkdir(&mut self, sys: &mut SystemRing, path: &str) -> Result<(), i64> {
+        self.call_req_simple(sys, sh_op::EXT4_MKDIR, [0; 4], |w| w.write_str16(path))?;
+        Ok(())
+    }
+
+    /// Writes/overwrites a file at `path` under `/ext4/...`.
+    pub fn ext4_write(
+        &mut self,
+        sys: &mut SystemRing,
+        path: &str,
+        data: &[u8],
+    ) -> Result<(), i64> {
+        self.call_req_simple(sys, sh_op::EXT4_WRITE, [0; 4], |w| {
+            w.write_str16(path) && w.write_bytes16(data)
+        })?;
+        Ok(())
+    }
+
+    /// Removes a file or empty directory at `path` under `/ext4/...`.
+    pub fn ext4_rm(&mut self, sys: &mut SystemRing, path: &str) -> Result<(), i64> {
+        self.call_req_simple(sys, sh_op::EXT4_RM, [0; 4], |w| w.write_str16(path))?;
+        Ok(())
+    }
+
+    // --- `cairn-store` Queries, CRUD & O(1) CoW Snapshots ---
+
+    /// Queries `cairn-store` objects matching `filters`, writing encoded records into `out`.
+    pub fn store_query_raw(
+        &mut self,
+        sys: &mut SystemRing,
+        filters: &[(&str, &str)],
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.call_req_resp(sys, sh_op::STORE_QUERY, [0; 4], Some(0), out, |w| {
+            w.write_kv_list(filters)
+        })
+    }
+
+    /// Creates or overwrites a named `cairn-store` object, returning its assigned object ID.
+    pub fn store_put(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        tags: &[(&str, &str)],
+        data: &[u8],
+    ) -> Result<u64, i64> {
+        let cqe = self.call_req_simple(sys, sh_op::STORE_PUT, [0; 4], |w| {
+            w.write_str16(name) && w.write_kv_list(tags) && w.write_bytes16(data)
+        })?;
+        Ok(cqe.result as u64)
+    }
+
+    /// Appends `data` to an existing named `cairn-store` object.
+    pub fn store_append(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        data: &[u8],
+    ) -> Result<(), i64> {
+        self.call_req_simple(sys, sh_op::STORE_APPEND, [0; 4], |w| {
+            w.write_str16(name) && w.write_bytes16(data)
+        })?;
+        Ok(())
+    }
+
+    /// Reads the payload of named `cairn-store` object `name` into `out`.
+    pub fn store_get(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.call_req_resp(sys, sh_op::STORE_GET, [0; 4], Some(0), out, |w| {
+            w.write_str16(name)
+        })
+    }
+
+    /// Edits tags on a named `cairn-store` object, writing updated `kv_list` into `out`.
+    pub fn store_tag_edit_raw(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        add: &[(&str, &str)],
+        remove: &[(&str, &str)],
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.call_req_resp(sys, sh_op::STORE_TAG_EDIT, [0; 4], Some(0), out, |w| {
+            w.write_str16(name) && w.write_kv_list(add) && w.write_kv_list(remove)
+        })
+    }
+
+    /// Seals a named `cairn-store` object immutable.
+    pub fn store_seal(&mut self, sys: &mut SystemRing, name: &str) -> Result<(), i64> {
+        self.call_req_simple(sys, sh_op::STORE_SEAL, [0; 4], |w| w.write_str16(name))?;
+        Ok(())
+    }
+
+    /// Deletes a named `cairn-store` object.
+    pub fn store_delete(&mut self, sys: &mut SystemRing, name: &str) -> Result<(), i64> {
+        self.call_req_simple(sys, sh_op::STORE_DELETE, [0; 4], |w| w.write_str16(name))?;
+        Ok(())
+    }
+
+    /// Creates an O(1) CoW `cairn-store` snapshot, returning its `txg`.
+    pub fn store_snap_create(&mut self, sys: &mut SystemRing, name: &str) -> Result<u64, i64> {
+        let cqe =
+            self.call_req_simple(sys, sh_op::STORE_SNAP_CREATE, [0; 4], |w| w.write_str16(name))?;
+        Ok(cqe.result as u64)
+    }
+
+    /// Fetches the encoded `cairn-store` snapshot list into `out`, returning byte length.
+    pub fn store_snap_list_raw(
+        &mut self,
+        sys: &mut SystemRing,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::STORE_SNAP_LIST, [0; 4], out)
+    }
+
+    /// Rolls back `cairn-store` atomically to snapshot `name`.
+    pub fn store_rollback(&mut self, sys: &mut SystemRing, name: &str) -> Result<(), i64> {
+        self.call_req_simple(sys, sh_op::STORE_ROLLBACK, [0; 4], |w| w.write_str16(name))?;
+        Ok(())
+    }
+
+    // --- Networking (`info`, `dns`, `ping`, `http`, `https`) ---
+
+    /// Queries VirtIO-net interface status ([`ShNetInfo`]).
+    pub fn net_info(&mut self, sys: &mut SystemRing) -> Result<ShNetInfo, i64> {
+        let mut buf = [0u8; SH_NET_INFO_SIZE];
+        let n = self.call_resp_only(sys, sh_op::NET_INFO, [0; 4], &mut buf)?;
+        if n < SH_NET_INFO_SIZE {
+            return Err(errno::ERR_INVAL);
+        }
+        ShNetInfo::from_bytes(&buf).ok_or(errno::ERR_INVAL)
+    }
+
+    /// Resolves `hostname` to an IPv4 address via DNS over UDP/53.
+    pub fn net_dns_resolve(
+        &mut self,
+        sys: &mut SystemRing,
+        hostname: &str,
+    ) -> Result<[u8; 4], i64> {
+        let cqe = self.call_req_simple(sys, sh_op::NET_DNS_RESOLVE, [0; 4], |w| {
+            w.write_str16(hostname)
+        })?;
+        Ok(cqe.aux32.to_be_bytes())
+    }
+
+    /// Sends an ICMP Echo Request to `dst_ip` with `seq`, returning RTT in microseconds.
+    pub fn net_ping(
+        &mut self,
+        sys: &mut SystemRing,
+        dst_ip: [u8; 4],
+        seq: u16,
+    ) -> Result<u64, i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: sh_op::NET_PING,
+                user_data: ud,
+                args: [u32::from_be_bytes(dst_ip) as u64, seq as u64, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe.result as u64)
+        }
+    }
+
+    /// Executes an HTTP/1.0 (`use_tls = false`) or TLS 1.3 HTTPS (`use_tls = true`) GET request,
+    /// writing up to `out.len()` response bytes into `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn net_http_get(
+        &mut self,
+        sys: &mut SystemRing,
+        dst_ip: [u8; 4],
+        port: u16,
+        use_tls: bool,
+        host_hdr: &str,
+        path: &str,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        let flags = if use_tls { SH_HTTP_FLAG_TLS } else { 0 };
+        self.call_req_resp(
+            sys,
+            sh_op::NET_HTTP_GET,
+            [u32::from_be_bytes(dst_ip) as u64, port as u64, flags, 0],
+            Some(3),
+            out,
+            |w| w.write_str16(host_hdr) && w.write_str16(path),
+        )
+    }
+
+    // --- User-Tier Standalone Program Execution ---
+
+    /// Executes a standalone `TrustTier::User` program with `args` and explicit `launch_env`.
+    ///
+    /// When `capture_out` is `Some(buf)`, sets [`SH_EXEC_FLAG_CAPTURE_STDOUT`] and copies
+    /// captured stdout bytes into `buf`.
+    ///
+    /// Returns:
+    /// - `Ok(None)` if no matching User program exists
+    /// - `Ok(Some((exit_code, captured_len)))` if the program ran
+    /// - `Err(errno)` if launch failed or was denied
+    pub fn exec_user_program(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        args: &[&str],
+        launch_env: &[(&str, &str)],
+        capture_out: Option<&mut [u8]>,
+    ) -> Result<Option<(i64, usize)>, i64> {
+        let slot_cap = self.rpc.slab().slot_size() as usize;
+        if slot_cap < 16 {
+            return Err(errno::ERR_INVAL);
+        }
+        let flags = if capture_out.is_some() {
+            SH_EXEC_FLAG_CAPTURE_STDOUT
+        } else {
+            0
+        };
+        let cqe = self.call_req_simple(
+            sys,
+            sh_op::EXEC_USER_PROGRAM,
+            [flags, slot_cap as u64, 0, 0],
+            |w| {
+                let Ok(argc) = u16::try_from(args.len()) else {
+                    return false;
+                };
+                if !w.write_str16(name) || !w.write_u16(argc) {
+                    return false;
+                }
+                for &arg in args {
+                    if !w.write_str16(arg) {
+                        return false;
+                    }
+                }
+                w.write_kv_list(launch_env)
+            },
+        )?;
+        self.rpc.verify_slab_cqe(&cqe, SH_RESP_SLOT_IDX)?;
+
+        let resp_len = (cqe.result as usize).min(slot_cap);
+        let Some(resp_slice) =
+            self.rpc
+                .slab()
+                .slot_slice(SH_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, resp_len as u32)
+        else {
+            return Err(errno::ERR_INVAL);
+        };
+        let (found, exit_code, captured) =
+            decode_exec_response(resp_slice).ok_or(errno::ERR_INVAL)?;
+        if !found {
+            return Ok(None);
+        }
+        let copied = if let Some(dst) = capture_out {
+            let n = captured.len().min(dst.len());
+            dst[..n].copy_from_slice(&captured[..n]);
+            n
+        } else {
+            0
+        };
+        Ok(Some((exit_code, copied)))
+    }
+}

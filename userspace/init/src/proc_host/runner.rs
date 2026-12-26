@@ -1,0 +1,387 @@
+//! Child program lifecycle: channel attachment, capability escrow staging,
+//! LaunchBlock encoding, polling loop, and teardown.
+
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use cairn_rt::{InflightSlotSet, RingConsumer};
+use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes};
+use cairn_svc::{
+    LAUNCH_FLAG_INTERACTIVE, LAUNCH_SLAB_SLOT_IDX, LaunchGrant, LaunchProp,
+    encode_launch_block_with_props,
+};
+use cairn_test::{
+    CapId, Cqe, SlabView, Sqe, SystemRing, TrustTier, domain_state, errno, opcode, spawn_role,
+    sqe_cap_revoke, sqe_flags, sqe_inspect_domain, sqe_quota_split, sqe_sys_info, sys_info_query,
+};
+
+use super::dispatch::dispatch_proc_sqe;
+use super::io_trait::{EscrowGrantReq, ProcIo, ProcRunResult};
+use crate::supervisor::{attach_consumer_ring, unmap_peer_ring};
+use crate::{
+    CAP_EXEC_ENDPOINT, CHILD_DOMAIN_QUOTA_BYTES, EXEC_IPC_GROUP, EXEC_RING_VA, FAIL_MARKER_MASK,
+    FAIL_MARKER_PREFIX, MAX_IPC_POLL_ITERS, SUCCESS_MARKER_MASK, SUCCESS_MARKER_PREFIX, bump_ud,
+    proportional_child_quota, submit_checked,
+};
+
+static CHILD_QUOTA_CACHE: AtomicU64 = AtomicU64::new(0);
+
+fn effective_child_quota(sys: &mut SystemRing, next_ud: &mut u64) -> u64 {
+    let cached = CHILD_QUOTA_CACHE.load(Ordering::Acquire);
+    if cached != 0 {
+        return cached;
+    }
+    let bytes =
+        match sys.submit_sync(sqe_sys_info(sys_info_query::CPUS_AND_FRAMES, bump_ud(next_ud))) {
+            Ok(cqe) if cqe.result > 0 && cqe.aux64 > 0 => proportional_child_quota(cqe.aux64),
+            _ => CHILD_DOMAIN_QUOTA_BYTES,
+        };
+    CHILD_QUOTA_CACHE.store(bytes, Ordering::Release);
+    bytes
+}
+
+pub(crate) fn push_proc_cqe(peer: &mut RingConsumer, sys: &mut SystemRing, cqe: Cqe) {
+    while peer.push_cqe(cqe).is_err() {
+        peer.flush_cq();
+        let _ = sys.yield_now();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_proc_program<IO: ProcIo>(
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+    elf_bytes: &[u8],
+    args: &[&str],
+    escrow_reqs: &[EscrowGrantReq],
+    quota_cap: CapId,
+    tier: TrustTier,
+    interactive: bool,
+    io: &mut IO,
+) -> Result<ProcRunResult, i64> {
+    run_proc_program_with_props(
+        sys,
+        next_ud,
+        elf_bytes,
+        args,
+        &[],
+        escrow_reqs,
+        quota_cap,
+        tier,
+        interactive,
+        io,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_proc_program_with_props<IO: ProcIo>(
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+    elf_bytes: &[u8],
+    args: &[&str],
+    props: &[LaunchProp<'_>],
+    escrow_reqs: &[EscrowGrantReq],
+    quota_cap: CapId,
+    tier: TrustTier,
+    interactive: bool,
+    io: &mut IO,
+) -> Result<ProcRunResult, i64> {
+    run_proc_program_on_channel(
+        sys,
+        next_ud,
+        elf_bytes,
+        args,
+        props,
+        escrow_reqs,
+        quota_cap,
+        tier,
+        interactive,
+        EXEC_IPC_GROUP,
+        EXEC_RING_VA,
+        CAP_EXEC_ENDPOINT,
+        io,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+    elf_bytes: &[u8],
+    args: &[&str],
+    props: &[LaunchProp<'_>],
+    escrow_reqs: &[EscrowGrantReq],
+    quota_cap: CapId,
+    tier: TrustTier,
+    interactive: bool,
+    ipc_group: u32,
+    ring_va: u64,
+    endpoint_cap: CapId,
+    io: &mut IO,
+) -> Result<ProcRunResult, i64> {
+    let (mut peer_cons, mut slab, db_cap) =
+        attach_consumer_ring(sys, next_ud, ipc_group, ring_va, endpoint_cap)?;
+
+    let cleanup_ring_and_ep =
+        |sys: &mut SystemRing, next_ud: &mut u64, db_cap: CapId, grants: &[LaunchGrant]| {
+            for g in grants {
+                let _ = sys.submit_sync(Sqe {
+                    opcode: opcode::OP_CAP_CANCEL_GRANT,
+                    cap_or_grant: g.grant_id,
+                    user_data: bump_ud(next_ud),
+                    ..Sqe::default()
+                });
+            }
+            let _ = sys.submit_sync(Sqe {
+                opcode: opcode::OP_CAP_CLOSE,
+                cap_or_grant: endpoint_cap.raw(),
+                user_data: bump_ud(next_ud),
+                ..Sqe::default()
+            });
+            let _ = sys.submit_sync(sqe_cap_revoke(
+                db_cap,
+                sqe_flags::FORCE_CASCADE,
+                bump_ud(next_ud),
+            ));
+            unmap_peer_ring(sys, next_ud, ring_va);
+        };
+
+    // Pre-stage any capability escrow grants on endpoint_cap before starting the child.
+    let mut staged_grants: Vec<LaunchGrant> = Vec::with_capacity(escrow_reqs.len());
+    for req in escrow_reqs {
+        match submit_checked(
+            sys,
+            Sqe {
+                opcode: opcode::OP_CAP_SEND,
+                cap_or_grant: endpoint_cap.raw(),
+                user_data: bump_ud(next_ud),
+                args: [req.src_cap.raw() as u64, req.rights as u64, req.seq_token, 0],
+                ..Sqe::default()
+            },
+        ) {
+            Ok(cqe) => staged_grants.push(LaunchGrant {
+                tag: req.tag,
+                grant_id: cqe.result as u32,
+                seq_token: req.seq_token,
+            }),
+            Err(e) => {
+                cleanup_ring_and_ep(sys, next_ud, db_cap, &staged_grants);
+                return Err(e);
+            }
+        }
+    }
+
+    // Encode LaunchBlock (args, flags, grants) into shared BufferSlab slot 15.
+    let launch_flags = if interactive {
+        LAUNCH_FLAG_INTERACTIVE
+    } else {
+        0
+    };
+    let encode_res = match slab.slot_slice_mut(LAUNCH_SLAB_SLOT_IDX, 0, slab.slot_size()) {
+        Some(dst) => encode_launch_block_with_props(dst, launch_flags, args, &staged_grants, props),
+        None => Err(errno::ERR_INVAL),
+    };
+    if let Err(e) = encode_res {
+        cleanup_ring_and_ep(sys, next_ud, db_cap, &staged_grants);
+        return Err(e);
+    }
+
+    // Split dedicated child quota (scaled proportionally to system RAM) and spawn the child as IPC_PRODUCER.
+    let child_quota_bytes = effective_child_quota(sys, next_ud);
+    if let Err(e) = submit_checked(
+        sys,
+        sqe_quota_split(
+            CapId::SELF_QUOTA,
+            child_quota_bytes,
+            quota_cap,
+            bump_ud(next_ud),
+        ),
+    ) {
+        cleanup_ring_and_ep(sys, next_ud, db_cap, &staged_grants);
+        return Err(e);
+    }
+
+    let cfg = SpawnConfig {
+        quota_cap,
+        trust_tier: tier,
+        ipc_group,
+        role: spawn_role::IPC_PRODUCER,
+        loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
+    };
+    let (dom_cap, dom_id) = match spawn_elf_from_bytes(sys, elf_bytes, cfg, next_ud) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = sys.submit_sync(sqe_cap_revoke(
+                quota_cap,
+                sqe_flags::FORCE_CASCADE,
+                bump_ud(next_ud),
+            ));
+            cleanup_ring_and_ep(sys, next_ud, db_cap, &staged_grants);
+            return Err(e);
+        }
+    };
+
+    let mut inflight = InflightSlotSet::new();
+    let mut exit_code: i64 = 0;
+    let mut faulted = false;
+    let mut timed_out = false;
+    let mut used_proc_ipc = false;
+    let mut idle_iters: usize = 0;
+    let expected_slab_slot = slab.slab_slot();
+    let expected_slab_gen = slab.slab_gen();
+
+    let mut drain_peer_sq = |peer_cons: &mut RingConsumer,
+                             slab: &mut SlabView,
+                             sys: &mut SystemRing,
+                             next_ud: &mut u64,
+                             io: &mut IO,
+                             exit_code: &mut i64,
+                             used_proc_ipc: &mut bool|
+     -> (bool, bool) {
+        peer_cons.clear_notify_on_empty();
+        let mut handled = false;
+        let mut exited = false;
+
+        while let Some(sqe) = peer_cons.pop_sqe() {
+            handled = true;
+            *used_proc_ipc = true;
+            let (reply, sqe_exited) = dispatch_proc_sqe(
+                sqe,
+                slab,
+                &mut inflight,
+                expected_slab_slot,
+                expected_slab_gen,
+                interactive,
+                sys,
+                next_ud,
+                io,
+                exit_code,
+            );
+            if sqe_exited {
+                exited = true;
+            }
+            push_proc_cqe(peer_cons, sys, reply);
+            if exited {
+                break;
+            }
+        }
+
+        if handled {
+            peer_cons.commit_sq();
+            peer_cons.flush_cq();
+            if db_cap != CapId::INVALID {
+                let db_ud = bump_ud(next_ud);
+                if sys.push_doorbell_ring(db_cap, db_ud).is_ok() {
+                    let _ = sys.submit();
+                    let _ = sys.drain_cq(|_| {});
+                }
+            }
+        }
+
+        (handled, exited)
+    };
+
+    loop {
+        let (handled, exited) = drain_peer_sq(
+            &mut peer_cons,
+            &mut slab,
+            sys,
+            next_ud,
+            io,
+            &mut exit_code,
+            &mut used_proc_ipc,
+        );
+        if exited {
+            break;
+        }
+        if handled {
+            idle_iters = 0;
+            continue;
+        }
+
+        idle_iters += 1;
+        let _ = sys.drain_cq(|_| {});
+
+        // Periodically inspect the child domain so interactive TUIs stay snappy while
+        // still detecting faults, clean exits, and legacy marker ELFs (e.g. smp-probe).
+        if (idle_iters & 15) == 0 {
+            if let Ok(info) = submit_checked(sys, sqe_inspect_domain(dom_cap, bump_ud(next_ud))) {
+                let mut done = false;
+                if info.result == domain_state::FAULTED {
+                    exit_code = -1;
+                    faulted = true;
+                    done = true;
+                } else if info.result == domain_state::EXITED {
+                    exit_code = 0;
+                    done = true;
+                } else {
+                    let marker = info.aux64;
+                    if (marker & FAIL_MARKER_MASK) == FAIL_MARKER_PREFIX {
+                        let mut code = (marker & 0xFFFF) as i64;
+                        if code == 0 {
+                            code = 1;
+                        }
+                        exit_code = code;
+                        done = true;
+                    } else if (marker & SUCCESS_MARKER_MASK) == SUCCESS_MARKER_PREFIX {
+                        exit_code = 0;
+                        done = true;
+                    }
+                }
+                if done {
+                    // Drain any final buffered stdout/exit SQE before tearing down.
+                    let _ = drain_peer_sq(
+                        &mut peer_cons,
+                        &mut slab,
+                        sys,
+                        next_ud,
+                        io,
+                        &mut exit_code,
+                        &mut used_proc_ipc,
+                    );
+                    break;
+                }
+            }
+        }
+
+        if !interactive && idle_iters >= MAX_IPC_POLL_ITERS {
+            exit_code = -2;
+            timed_out = true;
+            break;
+        }
+
+        let _ = sys.yield_now();
+    }
+
+    // Clean teardown: revoke child domain, doorbell, close endpoint, revoke quota, unmap ring.
+    let _ = sys.submit_sync(sqe_cap_revoke(
+        dom_cap,
+        sqe_flags::FORCE_CASCADE,
+        bump_ud(next_ud),
+    ));
+    let _ = sys.submit_sync(sqe_cap_revoke(
+        db_cap,
+        sqe_flags::FORCE_CASCADE,
+        bump_ud(next_ud),
+    ));
+    let _ = sys.submit_sync(Sqe {
+        opcode: opcode::OP_CAP_CLOSE,
+        cap_or_grant: endpoint_cap.raw(),
+        user_data: bump_ud(next_ud),
+        ..Sqe::default()
+    });
+    let _ = sys.submit_sync(sqe_cap_revoke(
+        quota_cap,
+        sqe_flags::FORCE_CASCADE,
+        bump_ud(next_ud),
+    ));
+    unmap_peer_ring(sys, next_ud, ring_va);
+
+    Ok(ProcRunResult {
+        exit_code,
+        faulted,
+        timed_out,
+        used_proc_ipc,
+        domain_id: dom_id,
+    })
+}

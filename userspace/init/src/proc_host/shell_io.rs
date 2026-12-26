@@ -1,0 +1,719 @@
+//! Interactive shell `ProcIo` adapter bridging child programs to `InitShellHost` resources.
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt::Write as _;
+use core::sync::atomic::Ordering;
+
+use cairn_ext4::Ext4Volume;
+use cairn_fs::{FatVolume, VirtioBlkDriver};
+use cairn_net::{Ipv4Addr, NetStack, VirtioNetDriver};
+use cairn_store::CairnStore;
+use cairn_svc::store_svc::{
+    StoreServiceClient, decode_kv_pair, decode_obj_record_header, decode_snap_record,
+};
+use cairn_svc::{NetServiceClient, TtyServiceClient, WireReader};
+use cairn_test::{
+    CapId, Console, DomainTelemetry, PAGE_SIZE, SlabView, SystemRing, domain_state, enter_flags,
+    errno, ring_enter, sqe_cap_revoke, sqe_console_read_inline, sqe_flags, sqe_inspect_domain,
+    sqe_telemetry_map,
+};
+
+use super::io_trait::{
+    ProcFsEntry, ProcFsStat, ProcIo, ProcStoreObj, ProcStoreSnap, fs_list_dir_ext4,
+    fs_list_dir_fat, fs_stat_ext4, fs_stat_fat, store_query_objects, store_tag_object,
+};
+use super::sub_io::spawn_nested_child;
+use crate::supervisor::{
+    TrackedDomain, ensure_blk_opt, ensure_ext4_opt, ensure_net_opt, ensure_store_opt,
+    strip_ext4_prefix,
+};
+use crate::{SHELL_TELEMETRY_SCRATCH_VA, bump_ud, submit_checked};
+
+pub(crate) struct ShellProcIo<'a> {
+    pub(crate) slab: SlabView,
+    pub(crate) tty: &'a mut Option<(TtyServiceClient, CapId, CapId)>,
+    pub(crate) rx_buf: &'a mut [u8; 64],
+    pub(crate) rx_head: &'a mut usize,
+    pub(crate) rx_len: &'a mut usize,
+    pub(crate) blk: &'a mut Option<(VirtioBlkDriver, FatVolume)>,
+    pub(crate) ext4: &'a mut Option<Ext4Volume<VirtioBlkDriver>>,
+    pub(crate) store: &'a mut Option<CairnStore<VirtioBlkDriver>>,
+    pub(crate) store_svc: &'a mut Option<(StoreServiceClient, CapId, CapId)>,
+    pub(crate) net: &'a mut Option<NetStack<VirtioNetDriver>>,
+    pub(crate) net_svc: &'a mut Option<(NetServiceClient, CapId, CapId)>,
+    pub(crate) tracked: &'a mut Vec<TrackedDomain>,
+    pub(crate) allow_sys_ops: bool,
+    pub(crate) capture_stdout: Option<&'a mut String>,
+}
+
+impl ProcIo for ShellProcIo<'_> {
+    fn write_stdout(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        bytes: &[u8],
+    ) -> Result<usize, i64> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        if let Some(buf) = self.capture_stdout.as_mut() {
+            buf.push_str(&String::from_utf8_lossy(bytes));
+            return Ok(bytes.len());
+        }
+        if let Some((tty, _, _)) = self.tty.as_mut() {
+            if let Ok(n) = tty.write(sys, bytes) {
+                return Ok(n);
+            }
+        }
+        if let Ok(s) = core::str::from_utf8(bytes) {
+            let mut console = Console::new(sys, self.slab, next_ud);
+            let _ = console.write_str(s);
+            console.flush();
+        }
+        Ok(bytes.len())
+    }
+
+    fn read_stdin(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let mut copied = 0usize;
+        while copied < out.len() && *self.rx_head < *self.rx_len {
+            out[copied] = self.rx_buf[*self.rx_head];
+            *self.rx_head += 1;
+            copied += 1;
+        }
+        if copied >= out.len() {
+            return Ok(copied);
+        }
+
+        if let Some((tty, _, _)) = self.tty.as_mut() {
+            if let Ok(n) = tty.read(sys, &mut out[copied..]) {
+                return Ok(copied + n);
+            }
+        }
+
+        match submit_checked(sys, sqe_console_read_inline(bump_ud(next_ud))) {
+            Ok(cqe) if cqe.result > 0 => {
+                let count = (cqe.result as usize).min(8);
+                let raw = cqe.aux64.to_le_bytes();
+                let take = count.min(out.len() - copied);
+                out[copied..copied + take].copy_from_slice(&raw[..take]);
+                copied += take;
+                let rem = count - take;
+                if rem > 0 {
+                    self.rx_buf[..rem].copy_from_slice(&raw[take..count]);
+                    *self.rx_head = 0;
+                    *self.rx_len = rem;
+                }
+            }
+            _ => {}
+        }
+        Ok(copied)
+    }
+
+    fn store_get(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        name: &str,
+    ) -> Result<Vec<u8>, i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let mut buf = vec![0u8; 4096];
+            let n = svc.get(sys, name, &mut buf)?;
+            buf.truncate(n);
+            return Ok(buf);
+        }
+        ensure_store_opt(self.store, sys, next_ud)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        let meta = store.find_by_name(name).ok_or(errno::ERR_INVAL)?;
+        let id = meta.id;
+        store.read_all(id)
+    }
+
+    fn store_put(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        name: &str,
+        data: &[u8],
+    ) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            return svc.put(sys, name, &[], data).map(|_| ());
+        }
+        ensure_store_opt(self.store, sys, next_ud)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        store.put_named(name, &[], data).map(|_| ())
+    }
+
+    fn store_query(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        filter: Option<&str>,
+    ) -> Result<Vec<ProcStoreObj>, i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let mut kv_filters: Vec<(&str, &str)> = Vec::new();
+            let mut bare_keys: Vec<&str> = Vec::new();
+            if let Some(raw) = filter {
+                for tok in raw.split_whitespace() {
+                    if let Some((k, v)) = tok.split_once('=') {
+                        if !k.is_empty() {
+                            kv_filters.push((k, v));
+                        }
+                    } else if !tok.is_empty() {
+                        bare_keys.push(tok);
+                    }
+                }
+            }
+            let mut buf = vec![0u8; 4096];
+            let len = svc.query_raw(sys, &kv_filters, &mut buf)?;
+            let mut r = WireReader::new(&buf[..len]);
+            let count = r.read_u16().ok_or(errno::ERR_INVAL)?;
+            let mut out = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let hdr = decode_obj_record_header(&mut r).ok_or(errno::ERR_INVAL)?;
+                let mut tags = Vec::with_capacity(hdr.tag_count as usize);
+                for _ in 0..hdr.tag_count {
+                    let (k, v) = decode_kv_pair(&mut r).ok_or(errno::ERR_INVAL)?;
+                    tags.push((String::from(k), String::from(v)));
+                }
+                let matches_bare = bare_keys.iter().all(|bk| {
+                    hdr.name == *bk || tags.iter().any(|(k, _)| k.as_str() == *bk)
+                });
+                if matches_bare {
+                    out.push(ProcStoreObj {
+                        id: hdr.id,
+                        name: String::from(hdr.name),
+                        size: hdr.size,
+                        sealed: hdr.sealed,
+                        tags,
+                    });
+                }
+            }
+            return Ok(out);
+        }
+        ensure_store_opt(self.store, sys, next_ud)?;
+        let store = self.store.as_ref().ok_or(errno::ERR_INVAL)?;
+        Ok(store_query_objects(store, filter))
+    }
+
+    fn store_tag(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        name: &str,
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let mut resp = [0u8; 512];
+            return match value {
+                Some(v) => svc
+                    .tag_edit_raw(sys, name, &[(key, v)], &[], &mut resp)
+                    .map(|_| ()),
+                None => {
+                    let mut qbuf = vec![0u8; 4096];
+                    let qlen = svc.query_raw(sys, &[("name", name)], &mut qbuf)?;
+                    let mut r = WireReader::new(&qbuf[..qlen]);
+                    let count = r.read_u16().ok_or(errno::ERR_INVAL)?;
+                    let mut to_remove: Vec<String> = Vec::new();
+                    let mut found = false;
+                    for _ in 0..count {
+                        let hdr = decode_obj_record_header(&mut r).ok_or(errno::ERR_INVAL)?;
+                        let is_match = hdr.name == name;
+                        for _ in 0..hdr.tag_count {
+                            let (k, v) = decode_kv_pair(&mut r).ok_or(errno::ERR_INVAL)?;
+                            if is_match && k == key {
+                                to_remove.push(String::from(v));
+                            }
+                        }
+                        if is_match {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        return Err(errno::ERR_INVAL);
+                    }
+                    let rem_refs: Vec<(&str, &str)> = to_remove
+                        .iter()
+                        .map(|v| (key, v.as_str()))
+                        .collect();
+                    svc.tag_edit_raw(sys, name, &[], &rem_refs, &mut resp)
+                        .map(|_| ())
+                }
+            };
+        }
+        ensure_store_opt(self.store, sys, next_ud)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        store_tag_object(store, name, key, value)
+    }
+
+    fn store_seal(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        name: &str,
+    ) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            return svc.seal(sys, name);
+        }
+        ensure_store_opt(self.store, sys, next_ud)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        let id = store.find_by_name(name).ok_or(errno::ERR_INVAL)?.id;
+        store.seal(id)
+    }
+
+    fn store_delete(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        name: &str,
+    ) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            return svc.delete(sys, name);
+        }
+        ensure_store_opt(self.store, sys, next_ud)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        let id = store.find_by_name(name).ok_or(errno::ERR_INVAL)?.id;
+        store.delete(id)
+    }
+
+    fn store_snap_create(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        label: &str,
+    ) -> Result<u64, i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            return svc.snap_create(sys, label);
+        }
+        ensure_store_opt(self.store, sys, next_ud)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        store.snapshot(label)
+    }
+
+    fn store_snap_list(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+    ) -> Result<Vec<ProcStoreSnap>, i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let mut buf = vec![0u8; 4096];
+            let len = svc.snap_list_raw(sys, &mut buf)?;
+            let mut r = WireReader::new(&buf[..len]);
+            let count = r.read_u16().ok_or(errno::ERR_INVAL)?;
+            let mut out = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let s = decode_snap_record(&mut r).ok_or(errno::ERR_INVAL)?;
+                out.push(ProcStoreSnap {
+                    id: s.txg,
+                    name: String::from(s.name),
+                    object_count: s.object_count as u64,
+                });
+            }
+            return Ok(out);
+        }
+        ensure_store_opt(self.store, sys, next_ud)?;
+        let store = self.store.as_ref().ok_or(errno::ERR_INVAL)?;
+        Ok(store
+            .list_snapshots()
+            .into_iter()
+            .map(|s| ProcStoreSnap {
+                id: s.txg,
+                name: s.name,
+                object_count: s.object_count as u64,
+            })
+            .collect())
+    }
+
+    fn store_rollback(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        label: &str,
+    ) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            return svc.rollback(sys, label);
+        }
+        ensure_store_opt(self.store, sys, next_ud)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        store.rollback(label)
+    }
+
+    fn fs_read(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        path: &str,
+        max_len: usize,
+    ) -> Result<Vec<u8>, i64> {
+        if let Some(sub) = strip_ext4_prefix(path) {
+            ensure_ext4_opt(self.ext4, sys, next_ud)?;
+            let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+            let mut data = ext4.read_file(sub)?;
+            if data.len() > max_len {
+                data.truncate(max_len);
+            }
+            return Ok(data);
+        }
+        ensure_blk_opt(self.blk, sys, next_ud)?;
+        let (drv, vol) = self.blk.as_mut().ok_or(errno::ERR_INVAL)?;
+        let meta = vol.stat(drv, path)?;
+        if meta.is_dir {
+            return Err(errno::ERR_INVAL);
+        }
+        let read_len = (meta.size as usize).min(max_len);
+        let mut buf = vec![0u8; read_len];
+        let n = vol.read_file(drv, path, &mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    fn fs_write(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        path: &str,
+        data: &[u8],
+    ) -> Result<(), i64> {
+        let sub = strip_ext4_prefix(path).ok_or(errno::ERR_PERM)?;
+        ensure_ext4_opt(self.ext4, sys, next_ud)?;
+        let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+        ext4.write_file(sub, data)
+    }
+
+    fn fs_list_dir(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        path: &str,
+    ) -> Result<Vec<ProcFsEntry>, i64> {
+        if let Some(sub) = strip_ext4_prefix(path) {
+            ensure_ext4_opt(self.ext4, sys, next_ud)?;
+            let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+            return fs_list_dir_ext4(ext4, sub);
+        }
+        ensure_blk_opt(self.blk, sys, next_ud)?;
+        let has_ext4 = self.ext4.is_some();
+        let (drv, vol) = self.blk.as_mut().ok_or(errno::ERR_INVAL)?;
+        fs_list_dir_fat(drv, vol, path, has_ext4)
+    }
+
+    fn fs_mkdir(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        path: &str,
+    ) -> Result<(), i64> {
+        let sub = strip_ext4_prefix(path).ok_or(errno::ERR_PERM)?;
+        ensure_ext4_opt(self.ext4, sys, next_ud)?;
+        let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+        ext4.mkdir(sub).map(|_| ())
+    }
+
+    fn fs_remove(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        path: &str,
+    ) -> Result<(), i64> {
+        let sub = strip_ext4_prefix(path).ok_or(errno::ERR_PERM)?;
+        ensure_ext4_opt(self.ext4, sys, next_ud)?;
+        let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+        ext4.unlink(sub)
+    }
+
+    fn fs_stat(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        path: &str,
+    ) -> Result<ProcFsStat, i64> {
+        if let Some(sub) = strip_ext4_prefix(path) {
+            ensure_ext4_opt(self.ext4, sys, next_ud)?;
+            let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
+            return fs_stat_ext4(ext4, sub);
+        }
+        ensure_blk_opt(self.blk, sys, next_ud)?;
+        let (drv, vol) = self.blk.as_mut().ok_or(errno::ERR_INVAL)?;
+        fs_stat_fat(drv, vol, path)
+    }
+
+    fn proc_spawn(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        name: &str,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> Result<(i32, Vec<u8>), i64> {
+        spawn_nested_child(self, sys, next_ud, name, args, env)
+    }
+
+    fn list_domains(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+    ) -> Result<Vec<cairn_svc::proc::ProcDomainRecord>, i64> {
+        if !self.allow_sys_ops {
+            return Err(errno::ERR_PERM);
+        }
+        let mut out = Vec::with_capacity(self.tracked.len());
+        for d in self.tracked.iter() {
+            let state = match submit_checked(sys, sqe_inspect_domain(d.cap_id, bump_ud(next_ud))) {
+                Ok(cqe) => cqe.result,
+                Err(_) => domain_state::EXITED,
+            };
+            let mut ring_enters = 0u64;
+            let mut sqes_processed = 0u64;
+            let mut faults_inline = 0u64;
+            let mut faults_pager = 0u64;
+            let mut quota_used = 0u64;
+            let mut quota_limit = 0u64;
+            let mut tap_active = false;
+            if submit_checked(
+                sys,
+                sqe_telemetry_map(d.cap_id, SHELL_TELEMETRY_SCRATCH_VA, bump_ud(next_ud)),
+            )
+            .is_ok()
+            {
+                let telem = unsafe { &*(SHELL_TELEMETRY_SCRATCH_VA as *const DomainTelemetry) };
+                ring_enters = telem.ring_enters.load(Ordering::Acquire);
+                sqes_processed = telem.sqes_processed.load(Ordering::Acquire);
+                faults_inline = telem.page_faults_inline.load(Ordering::Acquire);
+                faults_pager = telem.page_faults_pager.load(Ordering::Acquire);
+                quota_used = telem.quota_used_bytes.load(Ordering::Acquire);
+                quota_limit = telem.quota_limit_bytes.load(Ordering::Acquire);
+                tap_active = telem.tap_active.load(Ordering::Acquire) != 0;
+                let _ = submit_checked(
+                    sys,
+                    cairn_std::elf::sqe_mem_unmap(
+                        CapId::SELF_DOMAIN,
+                        SHELL_TELEMETRY_SCRATCH_VA,
+                        PAGE_SIZE as u64,
+                        bump_ud(next_ud),
+                    ),
+                );
+            }
+            let tier_u8 = d.trust_tier as u8;
+            let mut rec = cairn_svc::proc::ProcDomainRecord {
+                cap_id: d.cap_id.raw(),
+                domain_id: d.domain_id,
+                trust_tier: tier_u8,
+                state: state.clamp(0, 255) as u8,
+                tap_active: u8::from(tap_active),
+                alias_len: 0,
+                _pad: 0,
+                ring_enters,
+                sqes_processed,
+                faults_inline,
+                faults_pager,
+                quota_used,
+                quota_limit,
+                alias: [0u8; 32],
+            };
+            rec.set_alias(&d.alias);
+            out.push(rec);
+        }
+        Ok(out)
+    }
+
+    fn revoke_domain(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        cap_id: CapId,
+    ) -> Result<u64, i64> {
+        if !self.allow_sys_ops || cap_id == CapId::SELF_DOMAIN {
+            return Err(errno::ERR_PERM);
+        }
+        let cqe = submit_checked(
+            sys,
+            sqe_cap_revoke(cap_id, sqe_flags::FORCE_CASCADE, bump_ud(next_ud)),
+        )?;
+        self.tracked.retain(|d| d.cap_id != cap_id);
+        Ok(cqe.result.max(0) as u64)
+    }
+
+    fn net_dns_resolve(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        hostname: &str,
+    ) -> Result<[u8; 4], i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            return svc.dns_resolve(sys, hostname, None);
+        }
+        ensure_net_opt(self.net, sys, next_ud)?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        let ip = stack.dns_resolve(Ipv4Addr::QEMU_DNS, hostname, 200_000, || {
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+        })?;
+        Ok(ip.octets())
+    }
+
+    fn net_tcp_connect(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        ip: [u8; 4],
+        port: u16,
+    ) -> Result<u32, i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            return svc.tcp_connect(sys, ip, port, 200_000);
+        }
+        ensure_net_opt(self.net, sys, next_ud)?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        let cid = stack.tcp_connect(Ipv4Addr(ip), port, 200_000, || {
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+        })?;
+        Ok(cid as u32)
+    }
+
+    fn net_tcp_listen(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        port: u16,
+    ) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            return svc.tcp_listen(sys, port);
+        }
+        ensure_net_opt(self.net, sys, next_ud)?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        stack.tcp_listen(port);
+        Ok(())
+    }
+
+    fn net_tcp_accept(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        port: u16,
+        max_polls: u32,
+    ) -> Result<(u32, [u8; 4], u16), i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            let polls = max_polls.clamp(1, 200_000);
+            return match svc.tcp_accept(sys, port, polls)? {
+                Some(acc) => Ok((acc.conn_id, acc.peer_ip, acc.peer_port)),
+                None => Err(errno::ERR_AGAIN),
+            };
+        }
+        ensure_net_opt(self.net, sys, next_ud)?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        let polls = (max_polls as usize).clamp(1, 200_000);
+        for _ in 0..polls {
+            let _ = stack.poll_once();
+            if let Some(cid) = stack.tcp_accept(port) {
+                let (peer_ip, peer_port) = stack
+                    .tcp_peer_addr(cid)
+                    .unwrap_or((Ipv4Addr::UNSPECIFIED, 0));
+                return Ok((cid as u32, peer_ip.octets(), peer_port));
+            }
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+        }
+        Err(errno::ERR_AGAIN)
+    }
+
+    fn net_tcp_send(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        conn_id: u32,
+        data: &[u8],
+    ) -> Result<usize, i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            return svc.tcp_send(sys, conn_id, data);
+        }
+        ensure_net_opt(self.net, sys, next_ud)?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        stack.tcp_send(conn_id as usize, data)
+    }
+
+    fn net_tcp_recv(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        conn_id: u32,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            return svc.tcp_recv(sys, conn_id, 200_000, out);
+        }
+        ensure_net_opt(self.net, sys, next_ud)?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        stack.tcp_recv_into(conn_id as usize, out, 200_000, || {
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+        })
+    }
+
+    fn net_tcp_close(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        conn_id: u32,
+    ) -> Result<(), i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            return svc.tcp_close(sys, conn_id);
+        }
+        ensure_net_opt(self.net, sys, next_ud)?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        stack.tcp_close(conn_id as usize)
+    }
+
+    fn net_udp_send(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+        src_port: u16,
+        data: &[u8],
+    ) -> Result<usize, i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            return svc.udp_send(sys, dst_ip, dst_port, src_port, data);
+        }
+        ensure_net_opt(self.net, sys, next_ud)?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        stack.udp_send(Ipv4Addr(dst_ip), src_port, dst_port, data, || {
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+        })?;
+        Ok(data.len())
+    }
+
+    fn net_udp_recv(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        local_port: u16,
+        out: &mut [u8],
+    ) -> Result<(usize, [u8; 4], u16), i64> {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            return match svc.udp_recv(sys, local_port, 50_000, out)? {
+                Some((src_ip, src_port, n)) => Ok((n, src_ip, src_port)),
+                None => Err(errno::ERR_AGAIN),
+            };
+        }
+        ensure_net_opt(self.net, sys, next_ud)?;
+        let stack = self.net.as_mut().ok_or(errno::ERR_INVAL)?;
+        for _ in 0..50_000 {
+            let _ = stack.poll_once();
+            if let Some((src_ip, src_port, payload)) = stack.udp_recv(local_port) {
+                let n = payload.len().min(out.len());
+                out[..n].copy_from_slice(&payload[..n]);
+                return Ok((n, src_ip.octets(), src_port));
+            }
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+        }
+        Err(errno::ERR_AGAIN)
+    }
+}

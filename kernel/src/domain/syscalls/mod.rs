@@ -1,0 +1,329 @@
+//! System Submission Queue drain loop, opcode dispatch table, and core capability,
+//! console, domain/VCore lifecycle, IRQ/timer, observability, and deadlock-watchdog
+//! syscall handlers.
+
+mod cap_ops;
+mod domain_ops;
+mod trap_ops;
+mod wait_ops;
+
+use core::sync::atomic::Ordering;
+
+use cairn_abi::{
+    ConsumerControl, Cqe, ProducerControl, Sqe, TrustTier, errno, flight_event, opcode,
+};
+use cairn_core::flight::emit_flight;
+
+use crate::boot;
+use crate::hw;
+use crate::mm::frame;
+use crate::sqpoll;
+
+use super::scheduler::wake_sqpoll_core;
+use super::state::domain_meta;
+use super::{
+    CONSOLE_WRITE_FLAG_INLINE, KernelRuntime, MAX_CONSOLE_RX_BUF, SYS_CQ_LEN, SYS_SQ_LEN,
+};
+
+impl KernelRuntime {
+    pub(super) fn drain_system_sq(&mut self, domain_idx: usize) {
+        let was_sqpoll = self.domains[domain_idx].sqpoll_enabled;
+        let dom_id = self.domains[domain_idx].id;
+        if was_sqpoll {
+            // Pause secondary SQPOLL core and resync shadow counters before BSP drains.
+            sqpoll::unregister_domain(dom_id);
+            self.domains[domain_idx].rebuild_sys_consumer();
+        }
+
+        let mut drained = false;
+        loop {
+            let sqe = match self.domains[domain_idx].sys_consumer.pop_sqe() {
+                Some(s) => s,
+                None => break,
+            };
+            drained = true;
+            let op = sqe.opcode;
+            let ud = sqe.user_data;
+            let maybe_cqe = if op == opcode::OP_WAIT_ANY {
+                self.op_wait_any(domain_idx, sqe)
+            } else {
+                Some(self.execute_sqe(domain_idx, sqe))
+            };
+            self.domains[domain_idx]
+                .telemetry()
+                .sqes_processed
+                .fetch_add(1, Ordering::Relaxed);
+            if let Some(meta) = domain_meta(dom_id) {
+                meta.sqes_processed.fetch_add(1, Ordering::Relaxed);
+            }
+            let ts = self.domain_timestamp_ns(domain_idx);
+            emit_flight(
+                self.domains[domain_idx].flight_page(),
+                ts,
+                flight_event::SQE_EXEC,
+                dom_id,
+                op as u32,
+                ud,
+                maybe_cqe.map_or(0, |c| c.result as u64),
+            );
+            if let Some(cqe) = maybe_cqe {
+                let _ = self.domains[domain_idx].sys_consumer.push_cqe(cqe);
+            }
+        }
+        if drained {
+            self.sync_domain_quota_telemetry(domain_idx);
+            self.domains[domain_idx].sys_consumer.commit_sq();
+            self.domains[domain_idx].sys_consumer.flush_cq();
+        }
+
+        // Re-register with SQPOLL if still enabled and domain is alive.
+        if self.domains[domain_idx].sqpoll_enabled && !self.domains[domain_idx].is_dead() {
+            let prod_pa = self.domains[domain_idx].sys_prod_pa;
+            let cons_pa = self.domains[domain_idx].sys_cons_pa;
+            let prod_ptr = frame::phys_to_virt(prod_pa) as *const ProducerControl;
+            let cons_ptr = frame::phys_to_virt(cons_pa) as *mut ConsumerControl;
+            let sq_ptr = unsafe { frame::phys_to_virt(prod_pa).add(64) } as *const Sqe;
+            let cq_ptr = unsafe { frame::phys_to_virt(cons_pa).add(64) } as *mut Cqe;
+            let _ = unsafe {
+                sqpoll::register_ring(
+                    dom_id, prod_ptr, cons_ptr, sq_ptr, SYS_SQ_LEN, cq_ptr, SYS_CQ_LEN,
+                )
+            };
+            wake_sqpoll_core();
+        }
+    }
+
+    fn execute_sqe(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        match sqe.opcode {
+            opcode::OP_NOP => {
+                self.domains[domain_idx].last_nop_user_data = sqe.user_data;
+                Cqe::simple(sqe.user_data, errno::OK, 0)
+            }
+            opcode::OP_CONSOLE_WRITE => self.op_console_write(domain_idx, sqe),
+            opcode::OP_CONSOLE_READ => self.op_console_read(domain_idx, sqe),
+            opcode::OP_SYSTEM_SHUTDOWN => {
+                if self.domains[domain_idx].trust_tier > TrustTier::System {
+                    return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+                }
+                let exit_code = sqe.args[0] as u32;
+                crate::arch::shutdown_with_code(exit_code);
+            }
+            opcode::OP_SYS_INFO => self.op_sys_info(domain_idx, sqe),
+            opcode::OP_BOOT_MODULE_INFO => self.op_boot_module_info(domain_idx, sqe),
+            opcode::OP_BOOT_MODULE_MAP => self.op_boot_module_map(domain_idx, sqe),
+            opcode::OP_MEM_ALLOC => self.op_mem_alloc(domain_idx, sqe),
+            opcode::OP_MEM_MAP => self.op_mem_map(domain_idx, sqe),
+            opcode::OP_MEM_UNMAP => self.op_mem_unmap(domain_idx, sqe),
+            opcode::OP_SLAB_CREATE => self.op_slab_create(domain_idx, sqe),
+            opcode::OP_SLAB_MAP => self.op_slab_map(domain_idx, sqe),
+            opcode::OP_SLAB_UNMAP => self.op_slab_unmap(domain_idx, sqe),
+            opcode::OP_QUOTA_SPLIT => self.op_quota_split(domain_idx, sqe),
+            opcode::OP_CAP_MINT => self.op_cap_mint(domain_idx, sqe),
+            opcode::OP_CAP_REVOKE => self.op_cap_revoke(domain_idx, sqe),
+            opcode::OP_CAP_CLOSE => self.op_cap_close(domain_idx, sqe),
+            opcode::OP_CAP_SEND => self.op_cap_send(domain_idx, sqe),
+            opcode::OP_CAP_RECV => self.op_cap_recv(domain_idx, sqe),
+            opcode::OP_CAP_CANCEL_GRANT => self.op_cap_cancel_grant(domain_idx, sqe),
+            opcode::OP_RING_CREATE => self.op_ring_create(domain_idx, sqe),
+            opcode::OP_DOORBELL_RING => self.op_doorbell_ring(domain_idx, sqe),
+            opcode::OP_DOORBELL_CREATE => self.op_doorbell_create(domain_idx, sqe),
+            opcode::OP_ENDPOINT_CREATE => self.op_endpoint_create(domain_idx, sqe),
+            opcode::OP_WATCH_ADD => self.op_watch_add(domain_idx, sqe),
+            opcode::OP_WATCH_DEL => self.op_watch_del(domain_idx, sqe),
+            opcode::OP_TIMER_ARM => self.op_timer_arm(domain_idx, sqe),
+            opcode::OP_DOMAIN_CREATE => self.op_domain_create(domain_idx, sqe),
+            opcode::OP_VCORE_CREATE => self.op_vcore_create(domain_idx, sqe),
+            opcode::OP_VCORE_START => self.op_vcore_start(domain_idx, sqe),
+            opcode::OP_VCORE_STOP => self.op_vcore_stop(domain_idx, sqe),
+            opcode::OP_INSPECT => self.op_inspect(domain_idx, sqe),
+            opcode::OP_CAP_INSPECT => self.op_cap_inspect(domain_idx, sqe),
+            opcode::OP_SQPOLL_ENABLE => self.op_sqpoll_enable(domain_idx, sqe),
+            opcode::OP_TELEMETRY_MAP => self.op_telemetry_or_flight_map(domain_idx, sqe, false),
+            opcode::OP_FLIGHT_RECORDER_MAP => {
+                self.op_telemetry_or_flight_map(domain_idx, sqe, true)
+            }
+            opcode::OP_KMSG_MAP => self.op_kmsg_map(domain_idx, sqe),
+            opcode::OP_SYS_TELEMETRY_MAP => self.op_sys_telemetry_map(domain_idx, sqe),
+            opcode::OP_SYSCALL_TRAP_REGISTER => self.op_syscall_trap_register(domain_idx, sqe),
+            opcode::OP_SYSCALL_REPLY => self.op_syscall_reply(domain_idx, sqe),
+            opcode::OP_PAGER_REGISTER => self.op_pager_register(domain_idx, sqe),
+            opcode::OP_ANON_RANGE_ADD => self.op_anon_range_add(domain_idx, sqe),
+            opcode::OP_FAULT_REPLY => self.op_fault_reply(domain_idx, sqe),
+            opcode::OP_PARK_WAIT_TARGET => self.op_park_wait_target(domain_idx, sqe),
+            opcode::OP_RING_TAP_ATTACH => self.op_ring_tap_attach(domain_idx, sqe),
+            opcode::OP_RING_TAP_DETACH => self.op_ring_tap_detach(domain_idx, sqe),
+            opcode::OP_PCI_ENUM_INFO => self.op_pci_enum_info(domain_idx, sqe),
+            opcode::OP_PCI_BAR_MAP => self.op_pci_bar_map(domain_idx, sqe),
+            opcode::OP_IOMMU_DOMAIN_CREATE => self.op_iommu_domain_create(domain_idx, sqe),
+            opcode::OP_IOMMU_MAP => self.op_iommu_map(domain_idx, sqe),
+            opcode::OP_IOMMU_UNMAP => self.op_iommu_unmap(domain_idx, sqe),
+            opcode::OP_DMA_DRAIN_CONFIRM => self.op_dma_drain_confirm(domain_idx, sqe),
+            opcode::OP_IRQ_CLAIM => self.op_irq_claim(domain_idx, sqe),
+            opcode::OP_PLATFORM_MMIO_MAP => self.op_platform_mmio_map(domain_idx, sqe),
+            opcode::OP_IRQ_ACK => self.op_irq_ack(domain_idx, sqe),
+            _ => Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0),
+        }
+    }
+
+    fn op_console_write(&self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier > TrustTier::System {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        if sqe.flags == CONSOLE_WRITE_FLAG_INLINE {
+            let len = (sqe.len as usize).min(24);
+            let mut buf = [0u8; 24];
+            buf[0..8].copy_from_slice(&sqe.args[0].to_le_bytes());
+            buf[8..16].copy_from_slice(&sqe.args[1].to_le_bytes());
+            buf[16..24].copy_from_slice(&sqe.args[2].to_le_bytes());
+            for &b in &buf[..len] {
+                if b == b'\n' {
+                    crate::arch::console_write_byte(b'\r');
+                }
+                crate::arch::console_write_byte(b);
+            }
+            return Cqe::simple(sqe.user_data, len as i64, 0);
+        }
+
+        let dom = &self.domains[domain_idx];
+        let offset = match dom
+            .slab_meta
+            .validate_range(sqe.slab_gen, sqe.slot_idx, sqe.slab_offset, sqe.len)
+        {
+            Ok(off) => off,
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let ptr = unsafe { frame::phys_to_virt(dom.slab_pa).add(offset) };
+        let bytes = unsafe { core::slice::from_raw_parts(ptr, sqe.len as usize) };
+        for &b in bytes {
+            if b == b'\n' {
+                crate::arch::console_write_byte(b'\r');
+            }
+            crate::arch::console_write_byte(b);
+        }
+        Cqe::simple(sqe.user_data, sqe.len as i64, 0)
+    }
+
+    fn poll_console_rx(&mut self) -> bool {
+        while self.console_rx_buf.len() < MAX_CONSOLE_RX_BUF {
+            match crate::arch::console_read_byte() {
+                Some(b) => self.console_rx_buf.push_back(b),
+                None => break,
+            }
+        }
+        !self.console_rx_buf.is_empty()
+    }
+
+    fn pop_console_rx(&mut self) -> Option<u8> {
+        if let Some(b) = self.console_rx_buf.pop_front() {
+            Some(b)
+        } else {
+            crate::arch::console_read_byte()
+        }
+    }
+
+    fn op_console_read(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if self.domains[domain_idx].trust_tier > TrustTier::System {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        if sqe.flags == CONSOLE_WRITE_FLAG_INLINE {
+            let mut buf = [0u8; 8];
+            let mut count = 0usize;
+            while count < 8 {
+                match self.pop_console_rx() {
+                    Some(b) => {
+                        buf[count] = b;
+                        count += 1;
+                    }
+                    None => break,
+                }
+            }
+            return Cqe {
+                user_data: sqe.user_data,
+                result: count as i64,
+                flags: 0,
+                aux32: 0,
+                aux64: u64::from_le_bytes(buf),
+            };
+        }
+
+        let (slab_pa, offset) = {
+            let dom = &self.domains[domain_idx];
+            match dom
+                .slab_meta
+                .validate_range(sqe.slab_gen, sqe.slot_idx, sqe.slab_offset, sqe.len)
+            {
+                Ok(off) => (dom.slab_pa, off),
+                Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+            }
+        };
+        let ptr = unsafe { frame::phys_to_virt(slab_pa).add(offset) };
+        let dst = unsafe { core::slice::from_raw_parts_mut(ptr, sqe.len as usize) };
+        let mut count = 0usize;
+        while count < dst.len() {
+            match self.pop_console_rx() {
+                Some(b) => {
+                    dst[count] = b;
+                    count += 1;
+                }
+                None => break,
+            }
+        }
+        Cqe::simple(sqe.user_data, count as i64, 0)
+    }
+
+    fn op_sys_info(&self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let (total_frames, free_frames) = frame::stats();
+        match sqe.args[0] {
+            0 => Cqe {
+                user_data: sqe.user_data,
+                result: crate::arch::online_cpu_count() as i64,
+                flags: 0,
+                aux32: 0,
+                aux64: total_frames as u64,
+            },
+            1 => Cqe {
+                user_data: sqe.user_data,
+                result: free_frames as i64,
+                flags: 0,
+                aux32: 0,
+                aux64: sqpoll::total_serviced(),
+            },
+            2 => Cqe {
+                user_data: sqe.user_data,
+                result: self.domain_timestamp_ns(domain_idx) as i64,
+                flags: 0,
+                aux32: self.domains[domain_idx].trust_tier as u32,
+                aux64: hw::iommu::active_kind() as u64,
+            },
+            3 => {
+                let cmdline = boot::init_cmdline();
+                let boot_mode = if cmdline.contains("shell") {
+                    1
+                } else if cmdline.contains("bench") {
+                    2
+                } else {
+                    0
+                };
+                let now = self.domain_timestamp_ns(domain_idx);
+                Cqe {
+                    user_data: sqe.user_data,
+                    result: boot_mode,
+                    flags: 0,
+                    aux32: hw::iommu::active_kind(),
+                    aux64: now,
+                }
+            }
+            4 => {
+                let unix_secs = hw::rtc::read_wall_clock_unix_secs();
+                Cqe {
+                    user_data: sqe.user_data,
+                    result: errno::OK,
+                    flags: 0,
+                    aux32: 0,
+                    aux64: unix_secs,
+                }
+            }
+            _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+        }
+    }
+}

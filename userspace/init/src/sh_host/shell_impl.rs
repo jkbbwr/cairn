@@ -1,0 +1,529 @@
+//! `ShellHost` trait implementation for `InitShellHost`.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::Write as _;
+
+use cairn_fs::fat::SECTOR_SIZE;
+use cairn_sh::{
+    ShellCapEntry, ShellDomainEntry, ShellFsEntry, ShellHost, ShellKmsgEntry, ShellNetInfo,
+    ShellPciDev, ShellStoreObj, ShellStoreSnap, ShellSysInfo, ShellSystemTelemetry,
+    ShellTapSnapshot,
+};
+use cairn_std::{SpawnConfig, spawn_elf_from_bytes};
+use cairn_test::{
+    CapId, Console, FlightRecord, Sqe, TestSuite, TrustTier, enter_flags, errno, iommu_kind,
+    opcode, ring_enter, sqe_cap_revoke, sqe_flags, sqe_quota_split, sqe_sys_info,
+    sqe_system_shutdown, sys_info_query,
+};
+
+use super::InitShellHost;
+use crate::supervisor::{
+    DEFAULT_MAX_SUPERVISED_RESTARTS, RestartPolicy, TrackedDomain, arch_name, unmap_peer_ring,
+};
+use crate::tests::run_all_tests;
+use crate::{
+    BROKER_RING_VA, CAP_SHELL_STORE_ENDPOINT, INPUT_POLL_SLICE_NS, NET_SVC_RING_VA,
+    STORE_SVC_RING_VA, TTY_SVC_RING_VA,
+};
+
+impl ShellHost for InitShellHost {
+    fn read_byte(&mut self) -> Option<u8> {
+        if self.rx_head >= self.rx_len && self.poll_console_rx() == 0 {
+            return None;
+        }
+        let b = self.rx_buf[self.rx_head];
+        self.rx_head += 1;
+        Some(b)
+    }
+
+    fn write_str(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        if let Some((tty, _, _)) = self.tty.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            if tty.write(sys, s.as_bytes()).is_ok() {
+                return;
+            }
+        }
+        let slab = self.slab;
+        let sys = self.sys.as_mut().expect("SystemRing missing");
+        let mut console = Console::new(sys, slab, &mut self.next_ud);
+        let _ = console.write_str(s);
+        console.flush();
+    }
+
+    fn wait_for_input_or_timeout(&mut self, timeout_ms: u64) {
+        if self.poll_console_rx() > 0 {
+            return;
+        }
+        let start = self.monotonic_ns();
+        let end = start.saturating_add(timeout_ms.saturating_mul(1_000_000));
+        let active_bitmap = unsafe { self.boot.active_bitmap() };
+        loop {
+            if self.poll_console_rx() > 0 {
+                return;
+            }
+            let now = self.monotonic_ns();
+            if now >= end {
+                return;
+            }
+            // Drain any already-consumed doorbell bits and System CQEs before parking so
+            // Ring-0 puts Core 0 into WFI/HLT instead of returning immediately.
+            let _ = active_bitmap.drain_range(1, |_| {});
+            if let Some(sys) = self.sys.as_mut() {
+                let _ = sys.drain_cq(|_| {});
+            }
+            let slice_deadline = now.saturating_add(INPUT_POLL_SLICE_NS).min(end).max(1);
+            let _ = ring_enter(enter_flags::WAIT, 1, slice_deadline);
+            self.supervise_poll_ticks = self.supervise_poll_ticks.wrapping_add(1);
+            if self.supervise_poll_ticks % 16 == 0 {
+                let _ = self.poll_supervised_restarts();
+            }
+        }
+    }
+
+    fn monotonic_ns(&mut self) -> u64 {
+        let ud = self.alloc_ud();
+        match self.submit(sqe_sys_info(sys_info_query::BOOT_MODE_AND_CLOCK, ud)) {
+            Ok(cqe) => cqe.aux64,
+            Err(_) => 0,
+        }
+    }
+
+    fn sys_info(&mut self) -> ShellSysInfo {
+        let ud0 = self.alloc_ud();
+        let (online_cpus, total_frames) =
+            match self.submit(sqe_sys_info(sys_info_query::CPUS_AND_FRAMES, ud0)) {
+                Ok(cqe) => (cqe.result as u32, cqe.aux64),
+                Err(_) => (1, 0),
+            };
+        let ud1 = self.alloc_ud();
+        let (free_frames, sqpoll_serviced) =
+            match self.submit(sqe_sys_info(sys_info_query::FREE_AND_SQPOLL, ud1)) {
+                Ok(cqe) => (cqe.result as u64, cqe.aux64),
+                Err(_) => (0, 0),
+            };
+        let ud3 = self.alloc_ud();
+        let iommu_kind = match self.submit(sqe_sys_info(sys_info_query::BOOT_MODE_AND_CLOCK, ud3)) {
+            Ok(cqe) => cqe.aux32,
+            Err(_) => iommu_kind::IDENTITY_FALLBACK,
+        };
+        ShellSysInfo {
+            online_cpus,
+            total_frames,
+            free_frames,
+            sqpoll_serviced,
+            iommu_kind,
+            arch_name: arch_name(),
+        }
+    }
+
+    fn pci_devices(&mut self) -> Vec<ShellPciDev> {
+        self.pci_devices_impl()
+    }
+
+    fn list_domains(&mut self) -> Vec<ShellDomainEntry> {
+        self.list_domains_impl()
+    }
+
+    fn inspect_caps(&mut self, target_cap: CapId) -> Result<Vec<ShellCapEntry>, i64> {
+        self.inspect_caps_impl(target_cap)
+    }
+
+    fn read_flight_records(&mut self, target_cap: CapId) -> Result<(Vec<FlightRecord>, u64), i64> {
+        self.read_flight_records_impl(target_cap)
+    }
+
+    fn tap_snapshot(&mut self, ipc_group: u32) -> Result<ShellTapSnapshot, i64> {
+        self.tap_snapshot_impl(ipc_group)
+    }
+
+    fn list_initrd(&mut self) -> Vec<(String, usize)> {
+        let mut out = Vec::new();
+        for entry in self.archive.iter() {
+            if !entry.is_dir {
+                out.push((String::from(entry.name), entry.data.len()));
+            }
+        }
+        out
+    }
+
+    fn program_abi_layer(&mut self, name: &str) -> &'static str {
+        self.archive
+            .find(name)
+            .map(|b| cairn_std::elf::cairn_abi_layer(b).as_str())
+            .unwrap_or("native")
+    }
+
+    fn spawn_from_initrd(
+        &mut self,
+        elf_name: &str,
+        alias: Option<&str>,
+        tier: TrustTier,
+        quota_bytes: u64,
+    ) -> Result<(String, CapId, u32), i64> {
+        self.spawn_from_initrd_with_env(elf_name, alias, tier, quota_bytes, &[])
+    }
+
+    fn spawn_from_initrd_with_env(
+        &mut self,
+        elf_name: &str,
+        alias: Option<&str>,
+        tier: TrustTier,
+        quota_bytes: u64,
+        launch_env: &[(&str, &str)],
+    ) -> Result<(String, CapId, u32), i64> {
+        let elf_bytes = self.archive.find(elf_name).ok_or(errno::ERR_INVAL)?;
+        let quota_slot = self.alloc_shell_quota_slot()?;
+
+        let ud_qs = self.alloc_ud();
+        let _ = self.submit(sqe_quota_split(
+            CapId::SELF_QUOTA,
+            quota_bytes,
+            quota_slot,
+            ud_qs,
+        ))?;
+
+        let cfg = SpawnConfig::standalone(quota_slot, tier);
+        let spawn_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+        };
+        let (cap_id, domain_id) = match spawn_res {
+            Ok(v) => v,
+            Err(e) => {
+                let ud_rev = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(quota_slot, sqe_flags::FORCE_CASCADE, ud_rev));
+                return Err(e);
+            }
+        };
+
+        let assigned_alias = self.unique_alias(alias, elf_name, domain_id);
+        self.tracked.push(TrackedDomain {
+            alias: assigned_alias.clone(),
+            cap_id,
+            domain_id,
+            trust_tier: tier,
+            quota_cap: Some(quota_slot),
+            launch_env: launch_env
+                .iter()
+                .map(|&(k, v)| (String::from(k), String::from(v)))
+                .collect(),
+            elf_name: Some(String::from(elf_name)),
+            quota_bytes,
+            restart_policy: RestartPolicy::Never,
+            restarts: 0,
+            max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
+        });
+        Ok((assigned_alias, cap_id, domain_id))
+    }
+
+    fn revoke_cap(&mut self, cap_id: CapId) -> Result<u64, i64> {
+        if cap_id == CapId::SELF_DOMAIN {
+            return Err(errno::ERR_PERM);
+        }
+
+        // If revoking a live autostarted service (tty0, broker-svc, store0, or net0), detach its ring cleanly.
+        let mut extra_db_unmap: Option<(CapId, u64, Option<CapId>)> = None;
+        if let Some((_, tty_dom, tty_db)) = &self.tty
+            && *tty_dom == cap_id
+        {
+            let db = *tty_db;
+            let (mut tty, _, _) = self.tty.take().expect("tty missing");
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = tty.shutdown_service(sys);
+            extra_db_unmap = Some((db, TTY_SVC_RING_VA, None));
+        } else if let Some((_, brk_dom, brk_db)) = &self.broker
+            && *brk_dom == cap_id
+        {
+            let db = *brk_db;
+            let (mut broker, _, _) = self.broker.take().expect("broker missing");
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = broker.shutdown_service(sys);
+            extra_db_unmap = Some((db, BROKER_RING_VA, None));
+        } else if let Some((_, st_dom, st_db)) = &self.store_svc
+            && *st_dom == cap_id
+        {
+            let db = *st_db;
+            let (mut store_svc, _, _) = self.store_svc.take().expect("store_svc missing");
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = store_svc.shutdown_service(sys);
+            extra_db_unmap = Some((db, STORE_SVC_RING_VA, Some(CAP_SHELL_STORE_ENDPOINT)));
+        } else if let Some((_, net_dom, net_db)) = &self.net_svc
+            && *net_dom == cap_id
+        {
+            let db = *net_db;
+            let (mut net_svc, _, _) = self.net_svc.take().expect("net_svc missing");
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = net_svc.shutdown_service(sys);
+            extra_db_unmap = Some((db, NET_SVC_RING_VA, None));
+        }
+
+        let ud = self.alloc_ud();
+        let cqe = self.submit(sqe_cap_revoke(cap_id, sqe_flags::FORCE_CASCADE, ud))?;
+        let mut total = cqe.result as u64;
+
+        if let Some((db_cap, ring_va, ep_opt)) = extra_db_unmap {
+            if let Some(ep_cap) = ep_opt {
+                let ud_ep = self.alloc_ud();
+                let _ = self.submit(Sqe {
+                    opcode: opcode::OP_CAP_CLOSE,
+                    cap_or_grant: ep_cap.raw(),
+                    user_data: ud_ep,
+                    ..Sqe::default()
+                });
+            }
+            let ud_db = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut self.next_ud, ring_va);
+        }
+
+        if let Some(pos) = self.tracked.iter().position(|d| d.cap_id == cap_id) {
+            let removed = self.tracked.remove(pos);
+            if let Some(qcap) = removed.quota_cap {
+                let ud_q = self.alloc_ud();
+                if let Ok(qcqe) = self.submit(sqe_cap_revoke(qcap, sqe_flags::FORCE_CASCADE, ud_q)) {
+                    total = total.saturating_add(qcqe.result as u64);
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    fn revoke_domain(&mut self, domain_id: u32) -> Result<u64, i64> {
+        let cap_id = self
+            .tracked
+            .iter()
+            .find(|d| d.domain_id == domain_id)
+            .or_else(|| self.tracked.iter().find(|d| d.cap_id.raw() == domain_id))
+            .map(|d| d.cap_id)
+            .ok_or(errno::ERR_BADCAP)?;
+        self.revoke_cap(cap_id)
+    }
+
+    fn blk_info(&mut self) -> Result<(u64, u32, String), i64> {
+        self.blk_info_impl()
+    }
+
+    fn blk_read_sector(&mut self, lba: u64) -> Result<[u8; SECTOR_SIZE], i64> {
+        self.blk_read_sector_impl(lba)
+    }
+
+    fn fs_ls(&mut self, path: &str) -> Result<Vec<ShellFsEntry>, i64> {
+        self.fs_ls_impl(path)
+    }
+
+    fn fs_list(&mut self, path: &str) -> Result<Vec<ShellFsEntry>, i64> {
+        self.fs_ls(path)
+    }
+
+    fn fs_cat(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>, i64> {
+        self.fs_cat_impl(path, max_bytes)
+    }
+
+    fn boot_tree_source(&mut self) -> Option<String> {
+        self.boot_tree_source_supervised()
+    }
+
+    fn store_query(&mut self, filters: &[(&str, &str)]) -> Result<Vec<ShellStoreObj>, i64> {
+        self.store_query_impl(filters)
+    }
+
+    fn store_put(
+        &mut self,
+        name: &str,
+        tags: &[(&str, &str)],
+        data: &[u8],
+    ) -> Result<u64, i64> {
+        self.store_put_impl(name, tags, data)
+    }
+
+    fn store_append(&mut self, name: &str, data: &[u8]) -> Result<(), i64> {
+        self.store_append_impl(name, data)
+    }
+
+    fn store_get(&mut self, name: &str) -> Result<Vec<u8>, i64> {
+        self.store_get_impl(name)
+    }
+
+    fn store_tag_edit(
+        &mut self,
+        name: &str,
+        add: &[(&str, &str)],
+        remove: &[(&str, &str)],
+    ) -> Result<Vec<(String, String)>, i64> {
+        self.store_tag_edit_impl(name, add, remove)
+    }
+
+    fn store_seal(&mut self, name: &str) -> Result<(), i64> {
+        self.store_seal_impl(name)
+    }
+
+    fn store_delete(&mut self, name: &str) -> Result<(), i64> {
+        self.store_delete_impl(name)
+    }
+
+    fn store_snap_create(&mut self, name: &str) -> Result<u64, i64> {
+        self.store_snap_create_impl(name)
+    }
+
+    fn store_snap_list(&mut self) -> Result<Vec<ShellStoreSnap>, i64> {
+        self.store_snap_list_impl()
+    }
+
+    fn store_rollback(&mut self, name: &str) -> Result<(), i64> {
+        self.store_rollback_impl(name)
+    }
+
+    fn ext4_mkdir(&mut self, path: &str) -> Result<(), i64> {
+        self.ext4_mkdir_impl(path)
+    }
+
+    fn ext4_write(&mut self, path: &str, data: &[u8]) -> Result<(), i64> {
+        self.ext4_write_impl(path, data)
+    }
+
+    fn ext4_rm(&mut self, path: &str) -> Result<(), i64> {
+        self.ext4_rm_impl(path)
+    }
+
+    fn net_info(&mut self) -> Result<ShellNetInfo, i64> {
+        self.net_info_impl()
+    }
+
+    fn net_ping(&mut self, dst_ip: [u8; 4], seq: u16) -> Result<u64, i64> {
+        self.net_ping_impl(dst_ip, seq)
+    }
+
+    fn net_http_get(
+        &mut self,
+        dst_ip: [u8; 4],
+        port: u16,
+        host_hdr: &str,
+        path: &str,
+    ) -> Result<Vec<u8>, i64> {
+        self.net_http_get_impl(dst_ip, port, host_hdr, path)
+    }
+
+    fn net_dns_resolve(&mut self, hostname: &str) -> Result<[u8; 4], i64> {
+        self.net_dns_resolve_impl(hostname)
+    }
+
+    fn net_https_get(
+        &mut self,
+        dst_ip: [u8; 4],
+        port: u16,
+        host_hdr: &str,
+        path: &str,
+    ) -> Result<Vec<u8>, i64> {
+        self.net_https_get_with_opts(dst_ip, port, host_hdr, path, false)
+    }
+
+    fn net_https_get_with_opts(
+        &mut self,
+        dst_ip: [u8; 4],
+        port: u16,
+        host_hdr: &str,
+        path: &str,
+        insecure: bool,
+    ) -> Result<Vec<u8>, i64> {
+        self.net_https_get_with_opts_impl(dst_ip, port, host_hdr, path, insecure)
+    }
+
+    fn net_sntp_sync(&mut self, server_ip: [u8; 4]) -> Result<u64, i64> {
+        self.net_sntp_sync_impl(server_ip)
+    }
+
+    fn describe_service(&mut self, target: &str) -> Result<String, i64> {
+        self.describe_service_supervised(target)
+    }
+
+    fn system_telemetry(&mut self) -> Option<ShellSystemTelemetry> {
+        self.system_telemetry_impl()
+    }
+
+    fn read_kmsg(&mut self) -> Result<(Vec<ShellKmsgEntry>, u64), i64> {
+        self.read_kmsg_impl()
+    }
+
+    fn read_service_logs(&mut self, service: &str, max_lines: usize) -> Result<Vec<String>, i64> {
+        self.read_service_logs_impl(service, max_lines)
+    }
+
+    fn exec_program(&mut self, name: &str, args: &[&str]) -> Result<Option<i64>, i64> {
+        self.exec_program_with_props(name, args, &[])
+    }
+
+    fn exec_program_with_props(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        raw_props: &[(&str, &str)],
+    ) -> Result<Option<i64>, i64> {
+        self.exec_program_inner(name, args, raw_props, None)
+    }
+
+    fn exec_program_capture(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        raw_props: &[(&str, &str)],
+        captured_out: &mut String,
+    ) -> Result<Option<i64>, i64> {
+        self.exec_program_inner(name, args, raw_props, Some(captured_out))
+    }
+
+    fn inspect_domain_env(&mut self, target: &str) -> Result<Vec<(String, String)>, i64> {
+        self.inspect_domain_env_impl(target)
+    }
+
+    fn wall_clock_unix_secs(&mut self) -> Option<u64> {
+        if let Some((base_unix, base_mono_ns)) = self.sntp_sync_anchor {
+            let elapsed_secs = self.monotonic_ns().saturating_sub(base_mono_ns) / 1_000_000_000;
+            return Some(base_unix.saturating_add(elapsed_secs));
+        }
+        let ud = self.alloc_ud();
+        match self.submit(sqe_sys_info(4, ud)) {
+            Ok(cqe) if cqe.result >= 0 && cqe.aux64 > 0 => Some(cqe.aux64),
+            _ => None,
+        }
+    }
+
+    fn random_bytes(&mut self, dst: &mut [u8]) -> Result<usize, i64> {
+        self.ensure_rng()?;
+        let rng = self.rng.as_mut().ok_or(errno::ERR_NOSYS)?;
+        rng.fill_bytes(dst)
+    }
+
+    fn run_self_tests(&mut self) -> (u32, u32, u32) {
+        // Release autostarted services and mounted PCI/IOMMU drivers so all 23 tests own
+        // IRQs, IPC groups, and PCI devices cleanly.
+        self.shutdown_boot_tree_services();
+        self.shutdown_all_devices();
+
+        let sys = self.sys.take().expect("SystemRing missing");
+        let mut suite = TestSuite::with_next_ud(self.boot, sys, self.slab, self.next_ud);
+        run_all_tests(&mut suite, self.archive);
+        let (counts, sys, next_ud) = suite.finish_without_shutdown();
+        self.sys = Some(sys);
+        self.next_ud = next_ud;
+        self.autostart_boot_tree_services();
+        (counts.passed, counts.failed, counts.skipped)
+    }
+
+    fn shutdown(&mut self, exit_code: u32) -> ! {
+        self.shutdown_boot_tree_services();
+        self.shutdown_all_devices();
+        let ud = self.alloc_ud();
+        let sqe = sqe_system_shutdown(exit_code, ud);
+        let sys = self.sys_mut();
+        let _ = sys.push_sqe(sqe);
+        let _ = sys.submit();
+        loop {
+            let _ = ring_enter(enter_flags::WAIT, 1, 0);
+        }
+    }
+}

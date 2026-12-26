@@ -1,0 +1,317 @@
+//! Syscall trap registration/reply and wait-DAG deadlock-watchdog handlers.
+
+use core::sync::atomic::Ordering;
+
+use cairn_abi::{
+    CapId, Cqe, PAGE_SIZE, Sqe, SyscallTrapFrame, cap_rights, errno, flight_event, syscall_reply,
+};
+use cairn_core::cspace::CapKind;
+use cairn_core::flight::emit_flight;
+use cairn_rt::USER_BOOTSTRAP_VA;
+
+use crate::arch::MapFlags;
+use crate::arch::vspace::VSpace;
+use crate::domain::scheduler::wake_idle_scheduler_core_prefer;
+use crate::domain::state::domain_meta;
+use crate::domain::{
+    ACTIVE_BITMAP_VA, KernelRuntime, SLAB_VA, SYS_CONS_VA, SYS_PROD_VA, USER_STACK_PAGES,
+    VCoreState, validate_user_va_range,
+};
+use crate::mm::frame::{self, PhysAddr};
+
+impl KernelRuntime {
+    pub(super) fn op_syscall_trap_register(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let target_cap = CapId(sqe.cap_or_grant);
+        let requested_va = sqe.args[0];
+        if requested_va != 0 {
+            if let Err(e) = validate_user_va_range(requested_va, PAGE_SIZE as u64) {
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+        }
+        let target_id = match self.domains[domain_idx].cspace.lookup(target_cap, 0) {
+            Ok(e)
+                if e.kind == CapKind::Domain
+                    && (e.rights & (cap_rights::REVOKE | cap_rights::INSPECT)) != 0 =>
+            {
+                e.object_id as u32
+            }
+            Ok(e) if e.kind == CapKind::Domain => {
+                return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+            }
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(tidx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        if tidx == domain_idx {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        if self.domains[tidx].is_dead() {
+            return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
+        }
+        if self.domains[tidx].syscall_trap_supervisor.is_some() {
+            return Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0);
+        }
+
+        let Some(frame_pa) = frame::alloc_frame() else {
+            return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+        };
+
+        let auto_allocated = requested_va == 0;
+        let dst_va = if auto_allocated {
+            let entropy = crate::arch::monotonic_ns()
+                ^ (self.domains[domain_idx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ sqe.user_data;
+            match self.domains[domain_idx].alloc_auto_va(PAGE_SIZE as u64, entropy) {
+                Ok(va) => va,
+                Err(e) => {
+                    frame::free_frame(frame_pa);
+                    return Cqe::simple(sqe.user_data, e, 0);
+                }
+            }
+        } else {
+            requested_va
+        };
+
+        if let Err(e) = self.domains[domain_idx].vspace.map_page(
+            dst_va,
+            frame_pa,
+            MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+        ) {
+            frame::free_frame(frame_pa);
+            if auto_allocated {
+                self.domains[domain_idx].free_auto_va(dst_va, PAGE_SIZE as u64);
+            }
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+
+        // Owned by supervisor so the mapping remains valid until supervisor teardown.
+        self.domains[domain_idx].owned_frames.push(frame_pa);
+        self.domains[tidx].syscall_trap_supervisor = Some(domain_idx);
+        self.domains[tidx].syscall_trap_frame_pa = frame_pa.0;
+
+        // A syscall-trapped foreign domain never accesses Cairn's native ring/bootstrap
+        // mappings. Unmap them before start so unmodified foreign ELFs (e.g. static musl
+        // linked at 0x0100_0000) observe a clean, collision-free virtual address space.
+        if self.domains[tidx].vcores[0].state == VCoreState::Created {
+            let child = &mut self.domains[tidx];
+            let asid = child.vspace.asid();
+            let _ = child.vspace.unmap_page(SYS_PROD_VA);
+            let _ = child.vspace.unmap_page(SYS_CONS_VA);
+            let _ = child.vspace.unmap_page(ACTIVE_BITMAP_VA);
+            let _ = child.vspace.unmap_page(USER_BOOTSTRAP_VA as u64);
+            let slab_pages = (child.slab_meta.total_bytes() as usize + PAGE_SIZE - 1) / PAGE_SIZE;
+            for p in 0..slab_pages {
+                let _ = child.vspace.unmap_page(SLAB_VA + (p * PAGE_SIZE) as u64);
+            }
+            let stack_base = child
+                .stack_top_va
+                .saturating_sub((USER_STACK_PAGES * PAGE_SIZE) as u64);
+            for p in 0..USER_STACK_PAGES {
+                let _ = child.vspace.unmap_page(stack_base + (p * PAGE_SIZE) as u64);
+            }
+            child.anon_ranges.clear();
+            VSpace::flush_asid(asid);
+        }
+
+        Cqe {
+            user_data: sqe.user_data,
+            result: dst_va as i64,
+            flags: 0,
+            aux32: target_id,
+            aux64: dst_va,
+        }
+    }
+
+    pub(super) fn op_syscall_reply(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let target_cap = CapId(sqe.cap_or_grant);
+        let target_id = match self.domains[domain_idx].cspace.lookup(target_cap, 0) {
+            Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(tidx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        if self.domains[tidx].syscall_trap_supervisor != Some(domain_idx) {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let Some(trapped_vidx) = self.domains[tidx]
+            .vcores
+            .iter()
+            .position(|vc| vc.state == VCoreState::SyscallTrapped)
+        else {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        };
+
+        let action = sqe.args[0];
+        let ret_val = sqe.args[1] as i64;
+        let new_tls_base = sqe.args[2];
+        let frame_pa = self.domains[tidx].syscall_trap_frame_pa;
+
+        match action {
+            syscall_reply::RESUME | syscall_reply::RESUME_SET_TLS => {
+                let vc = &mut self.domains[tidx].vcores[trapped_vidx];
+                vc.ctx.set_return(ret_val);
+                if action == syscall_reply::RESUME_SET_TLS {
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        vc.ctx.tpidr_el0 = new_tls_base;
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        vc.ctx.fs_base = new_tls_base;
+                    }
+                    #[cfg(target_arch = "riscv64")]
+                    {
+                        vc.ctx.x[3] = new_tls_base;
+                    }
+                }
+                if frame_pa != 0 {
+                    let frame_ptr = frame::phys_to_virt(PhysAddr(frame_pa)) as *mut SyscallTrapFrame;
+                    unsafe {
+                        (*frame_ptr).ret = ret_val;
+                    }
+                }
+                let pref = vc.last_cpu;
+                vc.state = VCoreState::Runnable;
+                self.sync_domain_meta(tidx);
+                wake_idle_scheduler_core_prefer(crate::arch::current_cpu().cpu_id, pref);
+                Cqe::simple(sqe.user_data, errno::OK, 0)
+            }
+            syscall_reply::TERMINATE => {
+                if frame_pa != 0 {
+                    let frame_ptr = frame::phys_to_virt(PhysAddr(frame_pa)) as *mut SyscallTrapFrame;
+                    unsafe {
+                        (*frame_ptr).ret = ret_val;
+                    }
+                }
+                self.teardown_domain(tidx);
+                if let Some(meta) = domain_meta(target_id) {
+                    meta.exit_marker.store(
+                        (1u64 << 62) | ((ret_val as u64) & 0xFFFF_FFFF),
+                        Ordering::Release,
+                    );
+                }
+                Cqe::simple(sqe.user_data, errno::OK, 0)
+            }
+            _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+        }
+    }
+
+    pub(super) fn op_park_wait_target(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let waiter_cap_raw = sqe.args[0] as u32;
+        let waiter_idx = if waiter_cap_raw == 0 || waiter_cap_raw == CapId::SELF_DOMAIN.raw() {
+            domain_idx
+        } else {
+            let waiter_id = match self.domains[domain_idx]
+                .cspace
+                .lookup(CapId(waiter_cap_raw), cap_rights::REVOKE)
+            {
+                Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+                Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+                Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+            };
+            match self.find_domain_idx(waiter_id) {
+                Some(idx) => idx,
+                None => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            }
+        };
+
+        let waiter_id = self.domains[waiter_idx].id;
+        let waiter_tier = self.domains[waiter_idx].trust_tier;
+
+        if sqe.cap_or_grant == u32::MAX {
+            self.dag.clear_wait_intent(waiter_id);
+            return Cqe::simple(sqe.user_data, errno::OK, 0);
+        }
+
+        let target_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(CapId(sqe.cap_or_grant), cap_rights::READ)
+        {
+            Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(target_idx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        let target_tier = self.domains[target_idx].trust_tier;
+
+        if let Err(e) =
+            self.dag
+                .set_wait_intent(waiter_id, waiter_tier, target_id, target_tier)
+        {
+            if e == errno::ERR_DEADLOCK {
+                self.domains[waiter_idx]
+                    .telemetry()
+                    .deadlock_injections
+                    .fetch_add(1, Ordering::Relaxed);
+                let ts = self.domain_timestamp_ns(waiter_idx);
+                emit_flight(
+                    self.domains[waiter_idx].flight_page(),
+                    ts,
+                    flight_event::DEADLOCK,
+                    waiter_id,
+                    target_id,
+                    e as u64,
+                    0,
+                );
+            }
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
+
+        let victims = self.dag.detect_and_break_cycles();
+        if !victims.is_empty() {
+            let me = crate::arch::current_cpu().cpu_id;
+            for &vid in &victims {
+                if let Some(vidx) = self.find_domain_idx(vid) {
+                    if self.domains[vidx].is_dead() {
+                        continue;
+                    }
+                    self.domains[vidx]
+                        .telemetry()
+                        .deadlock_injections
+                        .fetch_add(1, Ordering::Relaxed);
+                    let ts = self.domain_timestamp_ns(vidx);
+                    emit_flight(
+                        self.domains[vidx].flight_page(),
+                        ts,
+                        flight_event::DEADLOCK,
+                        vid,
+                        waiter_id,
+                        errno::ERR_DEADLOCK as u64,
+                        victims.len() as u64,
+                    );
+                    let mut woke = false;
+                    let mut pref_cpu = None;
+                    for vc in &mut self.domains[vidx].vcores {
+                        if matches!(vc.state, VCoreState::Parked { .. }) {
+                            vc.state = VCoreState::Runnable;
+                            vc.ctx.set_return(errno::ERR_DEADLOCK);
+                            if pref_cpu.is_none() {
+                                pref_cpu = vc.last_cpu;
+                            }
+                            woke = true;
+                        }
+                    }
+                    if woke {
+                        self.sync_domain_meta(vidx);
+                        wake_idle_scheduler_core_prefer(me, pref_cpu);
+                    }
+                }
+            }
+            return Cqe {
+                user_data: sqe.user_data,
+                result: errno::ERR_DEADLOCK,
+                flags: 0,
+                aux32: victims[0],
+                aux64: victims.len() as u64,
+            };
+        }
+
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+}

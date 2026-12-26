@@ -1,0 +1,266 @@
+//! Supervised domain watchdog and automatic fault-restart loop.
+
+use alloc::format;
+use alloc::vec::Vec;
+
+use cairn_sh::ShellHost;
+use cairn_std::{SpawnConfig, spawn_elf_from_bytes};
+use cairn_test::{
+    CapId, Sqe, domain_state, opcode, sqe_cap_revoke, sqe_flags, sqe_inspect_domain,
+    sqe_quota_split,
+};
+
+use super::RestartPolicy;
+use super::rings::unmap_peer_ring;
+use crate::sh_host::InitShellHost;
+use crate::{
+    BROKER_RING_VA, CAP_SHELL_BROKER_QUOTA, CAP_SHELL_NET_QUOTA, CAP_SHELL_STORE_ENDPOINT,
+    CAP_SHELL_STORE_QUOTA, CAP_SHELL_TTY_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, NET_SVC_RING_VA,
+    STORE_SVC_RING_VA, TTY_SVC_RING_VA,
+};
+
+impl InitShellHost {
+    /// Inspects all supervised [`super::TrackedDomain`] entries whose restart policy is
+    /// `always` or `on-fault`. Whenever a tracked service transitions to `FAULTED` or
+    /// unexpected `EXITED` (with `restarts < max_restarts`), automatically revokes the
+    /// dead capability, respawns the service from `initrd.tar`, updates `TrackedDomain`,
+    /// and logs `[supervisor] restarted '<name>' (attempt N/M)`.
+    pub(crate) fn poll_supervised_restarts(&mut self) -> usize {
+        let mut candidates: Vec<usize> = Vec::new();
+        for (idx, dom) in self.tracked.iter().enumerate() {
+            if dom.cap_id == CapId::SELF_DOMAIN
+                || dom.restart_policy == RestartPolicy::Never
+                || dom.restarts >= dom.max_restarts
+                || dom.elf_name.is_none()
+            {
+                continue;
+            }
+            candidates.push(idx);
+        }
+
+        let mut restarted_count = 0usize;
+        for idx in candidates {
+            let (
+                alias,
+                dead_cap,
+                tier,
+                old_quota_cap,
+                elf_name,
+                quota_bytes,
+                policy,
+                restarts,
+                max_restarts,
+            ) = {
+                let Some(d) = self.tracked.get(idx) else {
+                    continue;
+                };
+                let Some(ref elf) = d.elf_name else {
+                    continue;
+                };
+                (
+                    d.alias.clone(),
+                    d.cap_id,
+                    d.trust_tier,
+                    d.quota_cap,
+                    elf.clone(),
+                    d.quota_bytes.max(CHILD_DOMAIN_QUOTA_BYTES),
+                    d.restart_policy,
+                    d.restarts,
+                    d.max_restarts,
+                )
+            };
+
+            let ud_ins = self.alloc_ud();
+            let state = match self.submit(sqe_inspect_domain(dead_cap, ud_ins)) {
+                Ok(cqe) => cqe.result,
+                Err(_) => domain_state::EXITED,
+            };
+            if !policy.should_restart_for_state(state) {
+                continue;
+            }
+
+            let attempt = restarts.saturating_add(1);
+            let respawned: Option<(CapId, u32, Option<CapId>)> =
+                if alias == "broker-svc" || alias == "broker" || alias == "brokerd" {
+                    if let Some((_, old_dom, old_db)) = self.broker.take() {
+                        let ud_d = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
+                        let ud_db = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
+                        let ud_q = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(
+                            CAP_SHELL_BROKER_QUOTA,
+                            sqe_flags::FORCE_CASCADE,
+                            ud_q,
+                        ));
+                        let sys = self.sys.as_mut().expect("SystemRing missing");
+                        unmap_peer_ring(sys, &mut self.next_ud, BROKER_RING_VA);
+                    } else {
+                        let ud_d = self.alloc_ud();
+                        let _ =
+                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
+                    }
+                    self.spawn_broker_svc_instance(quota_bytes)
+                        .map(|(cap, dom_id)| {
+                            let tty_dom_id = self
+                                .tracked
+                                .iter()
+                                .find(|d| d.alias == "tty0")
+                                .map(|d| d.domain_id)
+                                .unwrap_or(0);
+                            let store_dom_id = self
+                                .tracked
+                                .iter()
+                                .find(|d| d.alias == "store0" || d.alias == "store")
+                                .map(|d| d.domain_id)
+                                .unwrap_or(0);
+                            let net_dom_id = self
+                                .tracked
+                                .iter()
+                                .find(|d| d.alias == "net0")
+                                .map(|d| d.domain_id)
+                                .unwrap_or(0);
+                            self.register_core_broker_records(
+                                dom_id,
+                                tty_dom_id,
+                                store_dom_id,
+                                net_dom_id,
+                            );
+                            (cap, dom_id, Some(CAP_SHELL_BROKER_QUOTA))
+                        })
+                } else if alias == "tty0" {
+                    if let Some((_, old_dom, old_db)) = self.tty.take() {
+                        let ud_d = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
+                        let ud_db = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
+                        let ud_q = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(
+                            CAP_SHELL_TTY_QUOTA,
+                            sqe_flags::FORCE_CASCADE,
+                            ud_q,
+                        ));
+                        let sys = self.sys.as_mut().expect("SystemRing missing");
+                        unmap_peer_ring(sys, &mut self.next_ud, TTY_SVC_RING_VA);
+                    } else {
+                        let ud_d = self.alloc_ud();
+                        let _ =
+                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
+                    }
+                    self.spawn_tty_svc_instance(quota_bytes)
+                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SHELL_TTY_QUOTA)))
+                } else if alias == "store0" || alias == "store" {
+                    if let Some((_, old_dom, old_db)) = self.store_svc.take() {
+                        let ud_d = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
+                        let ud_ep = self.alloc_ud();
+                        let _ = self.submit(Sqe {
+                            opcode: opcode::OP_CAP_CLOSE,
+                            cap_or_grant: CAP_SHELL_STORE_ENDPOINT.raw(),
+                            user_data: ud_ep,
+                            ..Sqe::default()
+                        });
+                        let ud_db = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
+                        let ud_q = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(
+                            CAP_SHELL_STORE_QUOTA,
+                            sqe_flags::FORCE_CASCADE,
+                            ud_q,
+                        ));
+                        let sys = self.sys.as_mut().expect("SystemRing missing");
+                        unmap_peer_ring(sys, &mut self.next_ud, STORE_SVC_RING_VA);
+                    } else {
+                        let ud_d = self.alloc_ud();
+                        let _ =
+                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
+                    }
+                    self.spawn_store_svc_instance(quota_bytes)
+                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SHELL_STORE_QUOTA)))
+                } else if alias == "net0" {
+                    if let Some((_, old_dom, old_db)) = self.net_svc.take() {
+                        let ud_d = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
+                        let ud_db = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
+                        let ud_q = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(
+                            CAP_SHELL_NET_QUOTA,
+                            sqe_flags::FORCE_CASCADE,
+                            ud_q,
+                        ));
+                        let sys = self.sys.as_mut().expect("SystemRing missing");
+                        unmap_peer_ring(sys, &mut self.next_ud, NET_SVC_RING_VA);
+                    } else {
+                        let ud_d = self.alloc_ud();
+                        let _ =
+                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
+                    }
+                    self.spawn_net_svc_instance(quota_bytes)
+                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SHELL_NET_QUOTA)))
+                } else {
+                    // Standalone supervised service: revoke dead cap + old quota, then respawn from initrd.
+                    let ud_d = self.alloc_ud();
+                    let _ = self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
+                    if let Some(qcap) = old_quota_cap {
+                        let ud_q = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(qcap, sqe_flags::FORCE_CASCADE, ud_q));
+                    }
+                    let elf_bytes = self.find_archive_elf(&elf_name);
+                    let quota_slot = old_quota_cap.or_else(|| self.alloc_shell_quota_slot().ok());
+                    match (elf_bytes, quota_slot) {
+                        (Some(bytes), Some(qslot)) => {
+                            let ud_qs = self.alloc_ud();
+                            if self
+                                .submit(sqe_quota_split(
+                                    CapId::SELF_QUOTA,
+                                    quota_bytes,
+                                    qslot,
+                                    ud_qs,
+                                ))
+                                .is_ok()
+                            {
+                                let cfg = SpawnConfig::standalone(qslot, tier);
+                                let spawn_res = {
+                                    let sys = self.sys.as_mut().expect("SystemRing missing");
+                                    spawn_elf_from_bytes(sys, bytes, cfg, &mut self.next_ud)
+                                };
+                                match spawn_res {
+                                    Ok((cap, dom_id)) => Some((cap, dom_id, Some(qslot))),
+                                    Err(_) => {
+                                        let ud_rq = self.alloc_ud();
+                                        let _ = self.submit(sqe_cap_revoke(
+                                            qslot,
+                                            sqe_flags::FORCE_CASCADE,
+                                            ud_rq,
+                                        ));
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+
+            if let Some((new_cap, new_dom_id, new_quota_cap)) = respawned {
+                if let Some(entry) = self.tracked.get_mut(idx) {
+                    entry.cap_id = new_cap;
+                    entry.domain_id = new_dom_id;
+                    entry.quota_cap = new_quota_cap;
+                    entry.restarts = attempt;
+                }
+                self.write_str(&format!(
+                    "[supervisor] restarted '{alias}' (attempt {attempt}/{max_restarts})\r\n"
+                ));
+                restarted_count += 1;
+            } else if let Some(entry) = self.tracked.get_mut(idx) {
+                entry.restarts = attempt;
+            }
+        }
+
+        restarted_count
+    }
+}
