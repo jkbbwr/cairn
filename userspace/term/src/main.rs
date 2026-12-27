@@ -460,7 +460,7 @@ fn execute_command(grid: &mut TermGrid, line: &str, fb: Option<&mut FbServiceCli
                 Some((fb_spawn_app::TERM, "Cairn Terminal (term)"))
             }
             "monitor" => Some((fb_spawn_app::MONITOR, "Cairn System Monitor (top --gui)")),
-            "top" if rest.iter().any(|a| a == "--gui") => {
+            "top" if rest.is_empty() || rest.iter().any(|a| a == "--gui") => {
                 Some((fb_spawn_app::MONITOR, "Cairn System Monitor (top --gui)"))
             }
             "clock" if rest.is_empty() || rest.iter().any(|a| a == "--gui") => {
@@ -503,9 +503,10 @@ fn execute_command(grid: &mut TermGrid, line: &str, fb: Option<&mut FbServiceCli
             grid.write_str("    clear / help / exit   Screen control & exit\r\n");
             grid.write_str("  \x1b[1;32mGUI apps (open tiled windows):\x1b[0m\r\n");
             grid.write_str("    term [&]              Open a new isolated terminal window\r\n");
-            grid.write_str("    top --gui [&]         Open Cairn System Monitor window\r\n");
+            grid.write_str("    top / monitor [&]     Open Cairn System Monitor window\r\n");
+            grid.write_str("    clock [&]             Open Cairn Clock & Stopwatch window\r\n");
             grid.write_str("  \x1b[1;32mDesktop shortcuts:\x1b[0m\r\n");
-            grid.write_str("    Super+Enter / Super+M Spawn Term / System Monitor\r\n");
+            grid.write_str("    Super+Enter/M/C       Spawn Term / Monitor / Clock\r\n");
             grid.write_str("    Super+HJKL / Space / F Focus / Swap Master / Fullscreen\r\n");
             grid.write_str("    Super+Q / Alt+1..3    Close window / Switch workspace\r\n");
         }

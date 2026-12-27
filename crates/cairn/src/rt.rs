@@ -391,6 +391,10 @@ pub struct SharedRuntimeState {
 
 struct GlobalRuntimeInner {
     proc: Option<ProcClient>,
+    /// Read-only `LaunchBlock` metadata handle when the bootstrap peer ring belongs to an
+    /// external service (e.g. `fb-svc`) rather than `cairn.proc.v1`. Keeping `proc = None`
+    /// guarantees no `cairn.proc.v1` RPC can ever be submitted onto an external service ring.
+    launch_meta: Option<ProcClient>,
     shared: SharedRuntimeState,
 }
 
@@ -419,6 +423,7 @@ impl SharedRuntimeState {
 pub struct RuntimeState<'a> {
     pub sys: &'a mut SystemRing,
     pub proc: &'a mut Option<ProcClient>,
+    launch_meta: Option<&'a ProcClient>,
     active_bitmap: &'static ActiveBitmap,
     next_ud: &'a Cell<u64>,
     shared: &'a mut SharedRuntimeState,
@@ -441,13 +446,20 @@ impl DerefMut for RuntimeState<'_> {
 }
 
 impl RuntimeState<'_> {
+    /// Read-only access to the `LaunchBlock` metadata (argv, env props, launch flags, grants),
+    /// available even when the bootstrap peer ring belongs to an external service (`fb-svc`).
+    #[inline]
+    pub fn proc_meta(&self) -> Option<&ProcClient> {
+        self.proc.as_ref().or(self.launch_meta)
+    }
+
     /// Lazily hydrate the mutable process env table from `LaunchBlock` slot 15 on first access.
     pub fn ensure_env_loaded(&mut self) {
         if self.shared.env_loaded {
             return;
         }
         self.shared.env_loaded = true;
-        if let Some(proc) = self.proc.as_ref() {
+        if let Some(proc) = self.proc.as_ref().or(self.launch_meta) {
             let n = proc.prop_count();
             self.shared.env_entries.reserve(n);
             for i in 0..n {
@@ -772,6 +784,7 @@ pub fn with_runtime<R>(f: impl FnOnce(&mut RuntimeState<'_>) -> R) -> Option<R> 
     let mut rt = RuntimeState {
         sys,
         proc: &mut inner.proc,
+        launch_meta: inner.launch_meta.as_ref(),
         active_bitmap,
         next_ud: &vc.next_ud,
         shared: &mut inner.shared,
@@ -812,6 +825,7 @@ fn try_with_runtime_bounded<R>(f: impl FnOnce(&mut RuntimeState<'_>) -> R) -> Op
             let mut rt = RuntimeState {
                 sys,
                 proc: &mut inner.proc,
+                launch_meta: inner.launch_meta.as_ref(),
                 active_bitmap,
                 next_ud: &vc.next_ud,
                 shared: &mut inner.shared,
@@ -1226,12 +1240,21 @@ where
     }
 
     // Install shared domain-wide runtime state before entering user `main()`.
+    // When the bootstrap peer ring belongs to an external service (e.g. `fb-svc`), keep
+    // `proc = None` so no `cairn.proc.v1` RPC can ever corrupt the external ring, while
+    // retaining read-only `launch_meta` for `env::args()` / `env::var()`.
+    let (proc_rpc, launch_meta) = if proc_ring_is_external {
+        (None, proc)
+    } else {
+        (proc, None)
+    };
     {
         let _guard = acquire_runtime_lock();
         // SAFETY: Exclusive access held via `GLOBAL_RT.locked`.
         unsafe {
             *GLOBAL_RT.cell.get() = Some(GlobalRuntimeInner {
-                proc,
+                proc: proc_rpc,
+                launch_meta,
                 shared: SharedRuntimeState::new(
                     proc_ring_is_external,
                     kmsg_map_va,

@@ -14,7 +14,7 @@ pub fn argc() -> usize {
     if let Some(n) = crate::mock::with_active_mock(|m| m.args.len()) {
         return n;
     }
-    with_runtime(|rt| rt.proc.as_ref().map(|p| p.argc()).unwrap_or(0)).unwrap_or(0)
+    with_runtime(|rt| rt.proc_meta().map(|p| p.argc()).unwrap_or(0)).unwrap_or(0)
 }
 
 /// Returns the `idx`-th command-line argument as an owned [`String`].
@@ -24,8 +24,7 @@ pub fn arg(idx: usize) -> Option<String> {
         return v;
     }
     with_runtime(|rt| {
-        rt.proc
-            .as_ref()
+        rt.proc_meta()
             .and_then(|p| p.arg(idx))
             .map(String::from)
     })
@@ -43,10 +42,10 @@ pub fn with_arg<R>(idx: usize, f: impl FnOnce(&str) -> R) -> Option<R> {
             return res;
         }
         let f = f.unwrap();
-        return with_runtime(|rt| rt.proc.as_ref().and_then(|p| p.arg(idx)).map(f)).flatten();
+        return with_runtime(|rt| rt.proc_meta().and_then(|p| p.arg(idx)).map(f)).flatten();
     }
     #[cfg(target_os = "none")]
-    with_runtime(|rt| rt.proc.as_ref().and_then(|p| p.arg(idx)).map(f)).flatten()
+    with_runtime(|rt| rt.proc_meta().and_then(|p| p.arg(idx)).map(f)).flatten()
 }
 
 /// Collect all command-line arguments into a `Vec<String>`.
@@ -56,7 +55,7 @@ pub fn args() -> Vec<String> {
         return v;
     }
     with_runtime(|rt| {
-        let Some(p) = rt.proc.as_ref() else {
+        let Some(p) = rt.proc_meta() else {
             return Vec::new();
         };
         let n = p.argc();
@@ -78,7 +77,7 @@ pub fn launch_flags() -> u32 {
     if let Some(flags) = crate::mock::with_active_mock(|m| m.launch_flags) {
         return flags;
     }
-    with_runtime(|rt| rt.proc.as_ref().map(|p| p.launch_flags()).unwrap_or(0)).unwrap_or(0)
+    with_runtime(|rt| rt.proc_meta().map(|p| p.launch_flags()).unwrap_or(0)).unwrap_or(0)
 }
 
 /// True if the program was launched in an interactive terminal session.
@@ -90,13 +89,13 @@ pub fn is_interactive() -> bool {
 /// Number of capability escrow grants pre-staged in the launch block.
 #[inline]
 pub fn grant_count() -> usize {
-    with_runtime(|rt| rt.proc.as_ref().map(|p| p.grant_count()).unwrap_or(0)).unwrap_or(0)
+    with_runtime(|rt| rt.proc_meta().map(|p| p.grant_count()).unwrap_or(0)).unwrap_or(0)
 }
 
 /// Inspect the `idx`-th pre-staged [`LaunchGrant`] descriptor.
 #[inline]
 pub fn grant(idx: usize) -> Option<LaunchGrant> {
-    with_runtime(|rt| rt.proc.as_ref().and_then(|p| p.grant(idx))).flatten()
+    with_runtime(|rt| rt.proc_meta().and_then(|p| p.grant(idx))).flatten()
 }
 
 /// Claim the `idx`-th pre-staged capability grant into `dst_slot` via `OP_CAP_RECV`.
