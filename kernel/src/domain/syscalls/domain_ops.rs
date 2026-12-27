@@ -263,7 +263,10 @@ impl KernelRuntime {
             let asid = self.domains[tidx].vspace_token.asid;
             self.shootdown_domain_tlb(target_id, asid);
             (
-                Some(VCoreSysRing::new(base_va, prod_pa, cons_pa, bitmap_pa)),
+                Some(alloc::sync::Arc::new(crate::domain::state::VCoreFastState::new(
+                    VCoreSysRing::new(base_va, prod_pa, cons_pa, bitmap_pa),
+                    crate::domain::state::VCORE_FAST_RUNNABLE,
+                ))),
                 base_va,
             )
         } else {
@@ -386,7 +389,7 @@ impl KernelRuntime {
         }
         self.domains[tidx].entry_va = entry_va;
         self.domains[tidx].vcores[0].ctx = ctx;
-        self.domains[tidx].vcores[0].state = VCoreState::Runnable;
+        self.domains[tidx].vcores[0].set_state(VCoreState::Runnable);
         self.sync_domain_meta(tidx);
         self.enqueue_and_wake(tidx, 0);
         Cqe::simple(sqe.user_data, errno::OK, 0)
@@ -471,8 +474,8 @@ impl KernelRuntime {
             .is_empty();
         let has_cq_room = self.domains[domain_idx].vcores[target_vcore]
             .sys_ring
-            .as_mut()
-            .is_some_and(|sr| sr.consumer.cq_free_slots() > RESERVED_CTRL_CQ_HEADROOM);
+            .as_ref()
+            .is_some_and(|sr| sr.lock_ring().consumer.cq_free_slots() > RESERVED_CTRL_CQ_HEADROOM);
         if (transitioned || has_wait_any) && has_cq_room {
             let watch_cqe = Cqe::watch(VCORE_WAKE_WATCH_IDX as u64, errno::OK, 0, 0, 0);
             self.push_system_cqe_vcore(domain_idx, target_vcore, watch_cqe);
@@ -506,7 +509,9 @@ impl KernelRuntime {
             2 => dom.last_fault_far,
             3 => dom.last_fault_esr,
             4 => dom.entry_va,
-            _ => dom.last_nop_user_data,
+            _ => domain_meta(dom.id)
+                .map(|m| m.last_nop_user_data.load(Ordering::Acquire))
+                .unwrap_or(dom.last_nop_user_data),
         };
         Cqe {
             user_data: sqe.user_data,
@@ -530,6 +535,9 @@ impl KernelRuntime {
         }
         if !self.domains[domain_idx].sqpoll_enabled {
             self.domains[domain_idx].sqpoll_enabled = true;
+            if let Some(meta) = domain_meta(self.domains[domain_idx].id) {
+                meta.sqpoll_enabled.store(true, Ordering::SeqCst);
+            }
             crate::domain::scheduler::on_sqpoll_domain_enabled();
             self.migrate_sqpoll_cpu_runqueue();
         }

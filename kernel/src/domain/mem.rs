@@ -673,12 +673,12 @@ impl KernelRuntime {
             && fvidx < self.domains[tidx].vcores.len()
             && self.domains[tidx].vcores[fvidx].state == VCoreState::Faulted
         {
-            self.domains[tidx].vcores[fvidx].state = VCoreState::FrozenFault {
+            self.domains[tidx].vcores[fvidx].set_state(VCoreState::FrozenFault {
                 far,
                 pc,
                 is_write,
                 is_exec,
-            };
+            });
             self.sync_domain_meta(tidx);
             if let Some(meta) = domain_meta(target_id) {
                 meta.exit_marker.store(0, Ordering::Release);
@@ -713,9 +713,12 @@ impl KernelRuntime {
                 pc,
             );
             if vcore_idx == 0 {
-                if let Some(sr) = self.domains[domain_idx].vcores[0].sys_ring.as_mut() {
-                    let _ = sr.consumer.push_cqe(Cqe::simple(sqe.user_data, errno::OK, 0));
-                    let _ = sr.consumer.push_cqe(fault_cqe);
+                if let Some(sr) = self.domains[domain_idx].vcores[0].sys_ring.as_ref() {
+                    let mut ring = sr.lock_ring();
+                    let _ = ring
+                        .consumer
+                        .push_cqe(Cqe::simple(sqe.user_data, errno::OK, 0));
+                    let _ = ring.consumer.push_cqe(fault_cqe);
                 }
                 return None;
             }
@@ -803,7 +806,7 @@ impl KernelRuntime {
         let action = sqe.args[0];
         match action {
             fault_reply::RESUME => {
-                self.domains[tidx].vcores[frozen_vidx].state = VCoreState::Runnable;
+                self.domains[tidx].vcores[frozen_vidx].set_state(VCoreState::Runnable);
                 self.sync_domain_meta(tidx);
                 self.enqueue_and_wake(tidx, frozen_vidx);
             }
@@ -844,7 +847,7 @@ impl KernelRuntime {
                     return Cqe::simple(sqe.user_data, e, 0);
                 }
                 self.sync_domain_quota_telemetry(tidx);
-                self.domains[tidx].vcores[frozen_vidx].state = VCoreState::Runnable;
+                self.domains[tidx].vcores[frozen_vidx].set_state(VCoreState::Runnable);
                 self.sync_domain_meta(tidx);
                 self.enqueue_and_wake(tidx, frozen_vidx);
             }

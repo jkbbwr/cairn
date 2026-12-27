@@ -468,6 +468,7 @@ pub struct SurfaceEntry {
     pub mapped_va: u64,
     pub mapped_len: u64,
     pub focused: bool,
+    pub letterbox_dirty: bool,
     pub pending_resize: Option<(u32, u32)>,
     pub input_queue: VecDeque<FbInputEvent>,
 }
@@ -502,6 +503,7 @@ impl SurfaceEntry {
             mapped_va: 0,
             mapped_len: 0,
             focused: false,
+            letterbox_dirty: true,
             pending_resize: None,
             input_queue: VecDeque::new(),
         }
@@ -1035,6 +1037,7 @@ impl Compositor {
             s.mem_cap = dst_cap;
             s.mapped_va = mapped_va;
             s.mapped_len = mapped_len;
+            s.letterbox_dirty = true;
             old
         };
         if prev.0 != CapId::INVALID || prev.1 != 0 {
@@ -1431,6 +1434,7 @@ impl Compositor {
                 .saturating_add(TITLE_BAR_HEIGHT);
             s.content_w = w.saturating_sub(BORDER_THICKNESS * 2);
             s.content_h = h.saturating_sub(BORDER_THICKNESS * 2 + TITLE_BAR_HEIGHT);
+            s.letterbox_dirty = true;
             if s.content_w > 0
                 && s.content_h > 0
                 && (old_cw != s.content_w || old_ch != s.content_h)
@@ -1518,12 +1522,29 @@ impl Compositor {
         if self.surfaces[idx].workspace != self.active_workspace || self.surfaces[idx].w == 0 {
             return Ok(());
         }
-        self.begin_canvas_update(canvas);
-        blit_surface_region(canvas, &self.surfaces[idx], dirty_x, dirty_y, dirty_w, dirty_h);
+        let s = &self.surfaces[idx];
+        let content_x = s.x.saturating_add(BORDER_THICKNESS);
+        let content_y = s.y.saturating_add(BORDER_THICKNESS + TITLE_BAR_HEIGHT);
+        let content_w = s.w.saturating_sub(BORDER_THICKNESS * 2);
+        let content_h = s.h.saturating_sub(BORDER_THICKNESS * 2 + TITLE_BAR_HEIGHT);
+        let cx = self.cursor_x.max(0) as u32;
+        let cy = self.cursor_y.max(0) as u32;
+        let cursor_overlaps = (self.launcher_open && !self.sak_active)
+            || (cx < content_x.saturating_add(content_w)
+                && cx.saturating_add(CURSOR_SPRITE_W) > content_x
+                && cy < content_y.saturating_add(content_h)
+                && cy.saturating_add(CURSOR_SPRITE_H) > content_y);
+
+        if cursor_overlaps {
+            self.begin_canvas_update(canvas);
+        }
+        blit_surface_region(canvas, &mut self.surfaces[idx], dirty_x, dirty_y, dirty_w, dirty_h);
         if self.launcher_open && !self.sak_active {
             self.draw_launcher_menu(canvas);
         }
-        self.finish_canvas_update(canvas);
+        if cursor_overlaps {
+            self.finish_canvas_update(canvas);
+        }
         Ok(())
     }
 
@@ -2349,10 +2370,11 @@ impl Compositor {
         );
         self.draw_top_bar(canvas);
 
-        for s in &self.surfaces {
+        for s in &mut self.surfaces {
             if s.workspace != ws || s.w == 0 || s.h == 0 {
                 continue;
             }
+            s.letterbox_dirty = true;
             draw_window_chrome(canvas, s);
             if s.mapped_va != 0 {
                 blit_surface_region(canvas, s, 0, 0, s.buf_w, s.buf_h);
@@ -3209,7 +3231,7 @@ fn draw_window_chrome(canvas: &mut Canvas<'_>, s: &SurfaceEntry) {
 /// into the compositor's [`Canvas`] strictly within the surface's content bounds.
 fn blit_surface_region(
     canvas: &mut Canvas<'_>,
-    s: &SurfaceEntry,
+    s: &mut SurfaceEntry,
     dirty_x: u32,
     dirty_y: u32,
     dirty_w: u32,
@@ -3265,8 +3287,10 @@ fn blit_surface_region(
         let fit_x = s.content_x.saturating_add(pad_x);
         let fit_y = s.content_y.saturating_add(pad_y);
 
-        // Clear letterbox / pillarbox bars on full-surface present.
-        if dirty_w == 0 || dirty_h == 0 || (dirty_w >= s.buf_w && dirty_h >= s.buf_h) {
+        // Clear letterbox / pillarbox bars once after layout/attach (avoid marking black
+        // bars dirty on every subsequent frame of a 60 FPS fixed-size surface like DOOM).
+        if s.letterbox_dirty {
+            s.letterbox_dirty = false;
             if pad_y > 0 {
                 canvas.fill_rect(s.content_x, s.content_y, s.content_w, pad_y, 0x0000_0000);
                 let bot_y = fit_y.saturating_add(fit_h);

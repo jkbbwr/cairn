@@ -41,8 +41,8 @@ impl KernelRuntime {
         if was_sqpoll {
             // Pause secondary SQPOLL core and resync shadow counters before BSP drains.
             sqpoll::unregister_domain(dom_id);
-            if let Some(sr) = self.domains[domain_idx].vcores[0].sys_ring.as_mut() {
-                sr.rebuild_consumer();
+            if let Some(sr) = self.domains[domain_idx].vcores[0].sys_ring.as_ref() {
+                sr.lock_ring().rebuild_consumer();
             }
         }
 
@@ -51,8 +51,8 @@ impl KernelRuntime {
         loop {
             let sqe = match self.domains[domain_idx].vcores[vcore_idx]
                 .sys_ring
-                .as_mut()
-                .and_then(|sr| sr.consumer.pop_sqe())
+                .as_ref()
+                .and_then(|sr| sr.lock_ring().consumer.pop_sqe())
             {
                 Some(s) => s,
                 None => break,
@@ -80,9 +80,9 @@ impl KernelRuntime {
                 );
                 if let Some(sr) = self.domains[domain_idx].vcores[vcore_idx]
                     .sys_ring
-                    .as_mut()
+                    .as_ref()
                 {
-                    sr.consumer.commit_sq();
+                    sr.lock_ring().consumer.commit_sq();
                 }
                 self.op_vcore_exit(domain_idx, vcore_idx);
                 exited_self = true;
@@ -117,9 +117,9 @@ impl KernelRuntime {
             if let Some(cqe) = maybe_cqe {
                 if let Some(sr) = self.domains[domain_idx].vcores[vcore_idx]
                     .sys_ring
-                    .as_mut()
+                    .as_ref()
                 {
-                    let _ = sr.consumer.push_cqe(cqe);
+                    let _ = sr.lock_ring().consumer.push_cqe(cqe);
                 }
             }
         }
@@ -127,10 +127,11 @@ impl KernelRuntime {
             self.sync_domain_quota_telemetry(domain_idx);
             if let Some(sr) = self.domains[domain_idx].vcores[vcore_idx]
                 .sys_ring
-                .as_mut()
+                .as_ref()
             {
-                sr.consumer.commit_sq();
-                sr.consumer.flush_cq();
+                let mut ring = sr.lock_ring();
+                ring.consumer.commit_sq();
+                ring.consumer.flush_cq();
             }
         }
 
@@ -160,6 +161,10 @@ impl KernelRuntime {
         match sqe.opcode {
             opcode::OP_NOP => {
                 self.domains[domain_idx].last_nop_user_data = sqe.user_data;
+                if let Some(meta) = domain_meta(self.domains[domain_idx].id) {
+                    meta.last_nop_user_data
+                        .store(sqe.user_data, Ordering::Release);
+                }
                 Cqe::simple(sqe.user_data, errno::OK, 0)
             }
             opcode::OP_CONSOLE_WRITE => self.op_console_write(domain_idx, sqe),

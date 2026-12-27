@@ -35,6 +35,9 @@
 //!   - [`CPU_RUNQUEUES`]`[cpu]` (`[CachePadded<IrqSpinLock<CpuRunQueue>>; MAX_CPUS]`) —
 //!     per-CPU cache-line-padded FIFO ready queues. Never hold two CPU runqueue locks
 //!     simultaneously.
+//!   - [`VCoreFastState::sys_ring`] (`IrqSpinLock<VCoreSysRing>`) — per-VCore SystemRing
+//!     consumer/producer lock enabling zero-`SCHED` fast-path syscalls and cross-domain
+//!     doorbell watch CQE delivery. Never hold two `VCoreFastState::sys_ring` locks at once.
 //!
 //! **Invariants**:
 //! 1. Never acquire a lower-or-equal level lock while holding a higher level lock.
@@ -47,8 +50,8 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use cairn_abi::{
-    ConsumerControl, DomainTelemetry, FlightRecorderPage, PAGE_SIZE, ProducerControl, TrustTier,
-    errno,
+    ActiveBitmap, ConsumerControl, DomainTelemetry, FlightRecorderPage, PAGE_SIZE, ProducerControl,
+    TrustTier, errno,
 };
 use cairn_core::quota::{MemoryQuotaTable, QuotaId};
 use cairn_core::slab::BufferSlabMeta;
@@ -59,7 +62,7 @@ use crate::mm::frame::{self, PhysAddr};
 
 use super::{
     DoorbellTarget, FutexWaiter, KernelRuntime, PEER_PROD_VA, PeerRingPair, SLAB_SLOT_COUNT,
-    SLAB_SLOT_SIZE, SLAB_VA, StandaloneSlab, VmaAllocator, WATCH_IDX_PEER,
+    SLAB_SLOT_SIZE, SLAB_VA, StandaloneSlab, VCoreSysRing, VmaAllocator, WATCH_IDX_PEER,
 };
 
 /// Maximum number of domains mirrored in the lock-free [`DOMAIN_META`] shadow table.
@@ -252,12 +255,16 @@ pub(super) struct DomainAtomicMeta {
     pub(super) sqes_processed: AtomicU64,
     /// Monotonic doorbell signal sequence delivered to this domain.
     pub(super) doorbell_seq: AtomicU64,
+    /// Most recent `OP_NOP` `user_data` observed for this domain (read by `OP_INSPECT`).
+    pub(super) last_nop_user_data: AtomicU64,
     /// Exact count of currently parked `OP_FUTEX(WAIT)` waiters in this domain (Level 0 fast path).
     pub(super) futex_waiters_count: AtomicU32,
     /// Shadow of `Domain::inspect_state() as u8`, or [`DOMAIN_META_STATE_NONE`] if unused.
     pub(super) state: AtomicU8,
     /// `true` once this domain is registered for foreign syscall trapping (`OP_SYSCALL_TRAP_REGISTER`).
     pub(super) syscall_trapped: AtomicBool,
+    /// `true` while Core 1 SQPOLL is actively polling this domain's VCore 0 SystemRing.
+    pub(super) sqpoll_enabled: AtomicBool,
 }
 
 impl DomainAtomicMeta {
@@ -267,9 +274,11 @@ impl DomainAtomicMeta {
             ring_enters: AtomicU64::new(0),
             sqes_processed: AtomicU64::new(0),
             doorbell_seq: AtomicU64::new(0),
+            last_nop_user_data: AtomicU64::new(0),
             futex_waiters_count: AtomicU32::new(0),
             state: AtomicU8::new(DOMAIN_META_STATE_NONE),
             syscall_trapped: AtomicBool::new(false),
+            sqpoll_enabled: AtomicBool::new(false),
         }
     }
 
@@ -279,9 +288,11 @@ impl DomainAtomicMeta {
         self.ring_enters.store(0, Ordering::Relaxed);
         self.sqes_processed.store(0, Ordering::Relaxed);
         self.doorbell_seq.store(0, Ordering::Relaxed);
+        self.last_nop_user_data.store(0, Ordering::Relaxed);
         self.futex_waiters_count.store(0, Ordering::Release);
         self.state.store(initial_state, Ordering::Release);
         self.syscall_trapped.store(false, Ordering::Release);
+        self.sqpoll_enabled.store(false, Ordering::Release);
     }
 }
 
@@ -290,14 +301,84 @@ const _: () = {
     assert!(core::mem::align_of::<DomainAtomicMeta>() == 128);
 };
 
-/// Mutable per-domain virtual memory, anonymous range, auto-VMA, owned-frame, and futex
-/// state protected by [`DomainMemLock`] (Level 2 in the lock hierarchy).
+/// Fast-path VCore state mirror stored in [`VCoreFastState::state`].
+pub(super) const VCORE_FAST_RUNNABLE: u8 = 0;
+pub(super) const VCORE_FAST_PARKED: u8 = 1;
+pub(super) const VCORE_FAST_DEAD: u8 = 2;
+pub(super) const VCORE_FAST_OTHER: u8 = 3;
+
+/// Per-VCore fast-path handle shared between `VCoreSlot`, the scheduler loop, and
+/// `DoorbellTarget::target_fast` so hot syscalls execute without acquiring Level 1 [`SCHED`].
+///
+/// Physical ring pages (`prod_pa`, `cons_pa`, `bitmap_pa`) are always retired through QSBR
+/// after all VCores cease running, guaranteeing zero use-after-free while a CPU holds an
+/// `Arc<VCoreFastState>` between userspace exits.
+pub(super) struct VCoreFastState {
+    pub(super) base_va: u64,
+    pub(super) prod_pa: PhysAddr,
+    pub(super) cons_pa: PhysAddr,
+    pub(super) bitmap_pa: PhysAddr,
+    /// Lock-free mirror of `VCoreState` (`VCORE_FAST_*`), synchronized with `SeqCst` on park.
+    pub(super) state: AtomicU8,
+    /// Exact count of `pending_wait_any` entries on this VCore.
+    pub(super) pending_wait_any_count: AtomicU32,
+    /// Level 3 leaf lock protecting the mutable `RingConsumer` cursors of this VCore's SystemRing.
+    pub(super) sys_ring: IrqSpinLock<VCoreSysRing>,
+}
+
+impl VCoreFastState {
+    pub(super) fn new(ring: VCoreSysRing, initial_state: u8) -> Self {
+        let base_va = ring.base_va;
+        let prod_pa = ring.prod_pa;
+        let cons_pa = ring.cons_pa;
+        let bitmap_pa = ring.bitmap_pa;
+        Self {
+            base_va,
+            prod_pa,
+            cons_pa,
+            bitmap_pa,
+            state: AtomicU8::new(initial_state),
+            pending_wait_any_count: AtomicU32::new(0),
+            sys_ring: IrqSpinLock::new(ring),
+        }
+    }
+
+    #[inline]
+    pub(super) fn lock_ring(&self) -> IrqSpinLockGuard<'_, VCoreSysRing> {
+        self.sys_ring.lock()
+    }
+
+    #[inline]
+    pub(super) fn active_bitmap(&self) -> &'static ActiveBitmap {
+        unsafe { &*(frame::phys_to_virt(self.bitmap_pa) as *const ActiveBitmap) }
+    }
+
+    #[inline]
+    pub(super) fn unread_cqes(&self) -> u32 {
+        let p = unsafe { &*(frame::phys_to_virt(self.prod_pa) as *const ProducerControl) };
+        let c = unsafe { &*(frame::phys_to_virt(self.cons_pa) as *const ConsumerControl) };
+        let tail = c.cq_tail.load(Ordering::Acquire);
+        let head = p.cq_head.load(Ordering::Acquire);
+        tail.wrapping_sub(head)
+    }
+
+    #[inline]
+    pub(super) fn owns_frame(&self, pa: PhysAddr) -> bool {
+        self.prod_pa == pa || self.cons_pa == pa || self.bitmap_pa == pa
+    }
+}
+
+/// Mutable per-domain virtual memory, anonymous range, auto-VMA, owned-frame, futex,
+/// and doorbell-capability mirror state protected by [`DomainMemLock`] (Level 2).
 pub(super) struct DomainMemState {
     pub(super) vspace: VSpace,
     pub(super) anon_ranges: Vec<(u64, u64)>,
     pub(super) vma: VmaAllocator,
     pub(super) owned_frames: Vec<PhysAddr>,
     pub(super) futex_waiters: Vec<FutexWaiter>,
+    /// Mirror of live `(cap_id_raw, doorbell_id)` entries with `cap_rights::SIGNAL` in this
+    /// domain's `CSpace`, enabling zero-`SCHED` `OP_DOORBELL_RING` capability lookup.
+    pub(super) doorbell_caps: Vec<(u32, usize)>,
     /// Set to `true` under lock during `teardown_domain` so standalone demand-zero fault
     /// fast paths immediately abort before page tables can be reclaimed.
     pub(super) dead: bool,
@@ -306,7 +387,7 @@ pub(super) struct DomainMemState {
 }
 
 /// Cache-line-isolated Level 2 per-domain lock wrapping [`DomainMemState`] plus immutable
-/// domain descriptors needed by the zero-`SCHED` demand-zero page-fault fast path.
+/// domain descriptors needed by zero-`SCHED` demand-zero fault and syscall fast paths.
 #[repr(C, align(128))]
 pub(super) struct DomainMemLock {
     pub(super) domain_id: u32,
@@ -314,18 +395,23 @@ pub(super) struct DomainMemLock {
     pub(super) quota_id: QuotaId,
     pub(super) telemetry_pa: PhysAddr,
     pub(super) flight_pa: PhysAddr,
+    pub(super) slab_pa: PhysAddr,
+    pub(super) slab_meta: BufferSlabMeta,
     /// Lock-free mirror of `state.futex_waiters.len()` (also mirrored into [`DOMAIN_META`]).
     pub(super) futex_waiters_count: AtomicU32,
     state: IrqSpinLock<DomainMemState>,
 }
 
 impl DomainMemLock {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         domain_id: u32,
         trust_tier: TrustTier,
         quota_id: QuotaId,
         telemetry_pa: PhysAddr,
         flight_pa: PhysAddr,
+        slab_pa: PhysAddr,
+        slab_meta: BufferSlabMeta,
         state: DomainMemState,
     ) -> Self {
         Self {
@@ -334,6 +420,8 @@ impl DomainMemLock {
             quota_id,
             telemetry_pa,
             flight_pa,
+            slab_pa,
+            slab_meta,
             futex_waiters_count: AtomicU32::new(0),
             state: IrqSpinLock::new(state),
         }
@@ -342,6 +430,34 @@ impl DomainMemLock {
     #[inline]
     pub(super) fn lock(&self) -> IrqSpinLockGuard<'_, DomainMemState> {
         self.state.lock()
+    }
+
+    #[inline]
+    pub(super) fn register_doorbell_cap(&self, cap_id: u32, db_id: usize) {
+        let mut mem = self.state.lock();
+        if let Some(entry) = mem.doorbell_caps.iter_mut().find(|(c, _)| *c == cap_id) {
+            entry.1 = db_id;
+        } else {
+            mem.doorbell_caps.push((cap_id, db_id));
+        }
+    }
+
+    #[inline]
+    pub(super) fn unregister_doorbell_cap(&self, cap_id: u32) {
+        let mut mem = self.state.lock();
+        mem.doorbell_caps.retain(|&(c, _)| c != cap_id);
+    }
+
+    #[inline]
+    pub(super) fn lookup_doorbell_cap(&self, cap_id: u32) -> Option<usize> {
+        let mem = self.state.lock();
+        if mem.dead {
+            return None;
+        }
+        mem.doorbell_caps
+            .iter()
+            .find(|&&(c, _)| c == cap_id)
+            .map(|&(_, db_id)| db_id)
     }
 
     #[inline]
@@ -498,6 +614,12 @@ pub(super) static HAS_CONSOLE_WAITERS: CachePadded<AtomicBool> =
 /// True while `KernelRuntime.qsbr.pending_count() > 0` so Core 0 drains quarantined frames.
 pub(super) static PENDING_QSBR_RECLAIM: AtomicBool = AtomicBool::new(false);
 
+/// Exact lock-free count of active `PendingWaitAny` registrations across all live domains.
+pub(super) static GLOBAL_PENDING_WAIT_ANY_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Exact lock-free count of active `PendingWaitAny` registrations watching a `WaitSource::Doorbell`.
+pub(super) static GLOBAL_DOORBELL_WAIT_ANY_COUNT: AtomicU32 = AtomicU32::new(0);
+
 /// Lock-free mirror of `IPC_STATE.peer_rings.len()` for telemetry reads without locking `IPC_STATE`.
 pub(super) static PEER_RING_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -603,6 +725,7 @@ impl IpcRegistry {
             watch_idx: WATCH_IDX_PEER,
             watch_gen: gen1,
             pending_signals: 0,
+            target_fast: None,
         });
 
         let db_to_producer = self.doorbells.len();
@@ -613,6 +736,7 @@ impl IpcRegistry {
             watch_idx: WATCH_IDX_PEER,
             watch_gen: gen2,
             pending_signals: 0,
+            target_fast: None,
         });
 
         let idx = self.peer_rings.len();
@@ -643,11 +767,13 @@ impl IpcRegistry {
             db.target_domain_id = 0;
             db.target_vcore = 0;
             db.pending_signals = 0;
+            db.target_fast = None;
         }
         if let Some(db) = self.doorbells.get_mut(ring.db_to_producer) {
             db.target_domain_id = 0;
             db.target_vcore = 0;
             db.pending_signals = 0;
+            db.target_fast = None;
         }
         PEER_RING_COUNT.store(self.peer_rings.len() as u32, Ordering::Release);
         Some(ring)
@@ -679,6 +805,7 @@ impl IpcRegistry {
                 if let Some(db) = self.doorbells.get_mut(ring.db_to_producer) {
                     db.target_domain_id = 0;
                     db.target_vcore = 0;
+                    db.target_fast = None;
                 }
             }
             if ring.consumer_domain_id == Some(domain_id) {
@@ -688,7 +815,13 @@ impl IpcRegistry {
                 if let Some(db) = self.doorbells.get_mut(ring.db_to_consumer) {
                     db.target_domain_id = 0;
                     db.target_vcore = 0;
+                    db.target_fast = None;
                 }
+            }
+        }
+        for db in &mut self.doorbells {
+            if db.target_domain_id == domain_id {
+                db.target_fast = None;
             }
         }
         for slab in &mut self.standalone_slabs {

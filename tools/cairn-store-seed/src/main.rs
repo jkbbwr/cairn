@@ -18,8 +18,8 @@ use cairn_store::{
     AutoMetaContext, BLOCK_SIZE, CairnStore, MIN_VOLUME_BLOCKS, PolicyMode, SECTORS_PER_BLOCK,
 };
 
-/// Default disk image size in MiB when creating or formatting a new `store.img`.
-pub const DEFAULT_SIZE_MB: u64 = 32;
+/// Default disk image size in MiB when creating or formatting a new `store.img` (sparse).
+pub const DEFAULT_SIZE_MB: u64 = 512;
 
 const ERR_INVAL: i64 = -1;
 const BYTES_PER_MIB: u64 = 1024 * 1024;

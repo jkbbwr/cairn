@@ -106,8 +106,14 @@ const FAIL_MARKER_BASE: u64 = 0xDEAD_BEEF_0000_0C00;
 /// Maximum queued application launch requests buffered for the supervisor.
 const MAX_PENDING_SPAWNS: usize = 64;
 
-/// Periodic `OP_WAIT_ANY` wakeup horizon (`50 ms`) for smooth input & live widget refreshes.
-const IDLE_WAIT_ANY_TIMEOUT_NS: u64 = 50_000_000;
+/// Idle `OP_WAIT_ANY` wakeup horizon (`33 ms` / ~30 Hz) when no recent pointer/key activity.
+const IDLE_WAIT_ANY_TIMEOUT_NS: u64 = 33_000_000;
+
+/// Active-input `OP_WAIT_ANY` wakeup horizon (`8 ms` / 125 Hz) while pointer/keyboard is active.
+const ACTIVE_INPUT_TIMEOUT_NS: u64 = 8_000_000;
+
+/// Duration (`250 ms`) after the latest input event to keep 125 Hz input responsiveness.
+const ACTIVE_INPUT_WINDOW_NS: u64 = 250_000_000;
 
 /// Minimum interval (`500 ms`) between live status bar / dashboard metric redraws.
 const WIDGET_REFRESH_INTERVAL_NS: u64 = 500_000_000;
@@ -479,12 +485,45 @@ struct FbState {
     active_client_mask: u32,
     published_domains: Vec<u8>,
     toppled: bool,
+    frame_dirty: bool,
+    last_input_mono_ns: u64,
     next_ud: u64,
     flushes: u64,
     requests_served: u64,
 }
 
 impl FbState {
+    #[inline]
+    fn mark_frame_dirty(&mut self) {
+        self.frame_dirty = true;
+    }
+
+    /// Flushes all accumulated dirty rectangles for this compositor turn in a single
+    /// coalesced VirtIO-GPU `present()` call (no-op if nothing changed).
+    fn flush_frame_if_dirty(&mut self) -> Result<(), i64> {
+        if !self.frame_dirty {
+            return Ok(());
+        }
+        self.frame_dirty = false;
+        let Some(be) = self.backend.as_mut() else {
+            return Ok(());
+        };
+        be.present()?;
+        self.flushes = self.flushes.saturating_add(1);
+        Ok(())
+    }
+
+    #[inline]
+    fn current_wait_timeout_ns(&mut self) -> u64 {
+        let now_ns = self.telemetry.clock.mono_ns();
+        if self.last_input_mono_ns != 0
+            && now_ns.saturating_sub(self.last_input_mono_ns) < ACTIVE_INPUT_WINDOW_NS
+        {
+            ACTIVE_INPUT_TIMEOUT_NS
+        } else {
+            IDLE_WAIT_ANY_TIMEOUT_NS
+        }
+    }
     fn queue_spawn_app_internal(&mut self, app_kind: u32, allow_sak: bool) -> Result<(), i64> {
         let allowed = app_kind == fb_spawn_app::TERM
             || app_kind == fb_spawn_app::MONITOR
@@ -521,6 +560,7 @@ impl FbState {
         if self.toppled || events.is_empty() {
             return;
         }
+        self.last_input_mono_ns = self.telemetry.clock.mono_ns();
         let Some(be) = self.backend.as_ref() else {
             return;
         };
@@ -596,9 +636,7 @@ impl FbState {
                         self.compositor.refresh_cursor(&mut canvas);
                     }
                 }
-                if be.present().is_ok() {
-                    self.flushes = self.flushes.saturating_add(1);
-                }
+                self.mark_frame_dirty();
             }
         }
     }
@@ -629,9 +667,7 @@ impl FbState {
                 let mut canvas = be.canvas_mut();
                 self.compositor.redraw_live_widgets(&mut canvas);
             }
-            if be.present().is_ok() {
-                self.flushes = self.flushes.saturating_add(1);
-            }
+            self.mark_frame_dirty();
         }
     }
 }
@@ -682,9 +718,7 @@ fn detach_client_slot(
                 let mut canvas = be.canvas_mut();
                 st.compositor.redraw_all(&mut canvas, label);
             }
-            if be.present().is_ok() {
-                st.flushes = st.flushes.saturating_add(1);
-            }
+            st.mark_frame_dirty();
         }
     }
 
@@ -885,6 +919,7 @@ fn dispatch_sqe(
         }
 
         fb_op::FLUSH => {
+            st.frame_dirty = false;
             let result = match st.backend.as_mut() {
                 Some(be) => match be.present() {
                     Ok(()) => {
@@ -935,9 +970,7 @@ fn dispatch_sqe(
                                             let mut canvas = be.canvas_mut();
                                             st.compositor.redraw_all(&mut canvas, label);
                                         }
-                                        if be.present().is_ok() {
-                                            st.flushes = st.flushes.saturating_add(1);
-                                        }
+                                        st.mark_frame_dirty();
                                         sid as i64
                                     }
                                     Err(e) => e,
@@ -1002,13 +1035,10 @@ fn dispatch_sqe(
                         )
                     };
                     match blit_res {
-                        Ok(()) => match be.present() {
-                            Ok(()) => {
-                                st.flushes = st.flushes.saturating_add(1);
-                                errno::OK
-                            }
-                            Err(e) => e,
-                        },
+                        Ok(()) => {
+                            st.mark_frame_dirty();
+                            errno::OK
+                        }
                         Err(e) => e,
                     }
                 }
@@ -1041,21 +1071,18 @@ fn dispatch_sqe(
                             )
                         };
                         match upd_res {
-                            Ok(true) => match be.present() {
-                                Ok(()) => {
-                                    st.flushes = st.flushes.saturating_add(1);
-                                    Cqe::slab(
-                                        sqe.user_data,
-                                        errno::OK,
-                                        0,
-                                        sqe.slab_slot,
-                                        sqe.slab_gen,
-                                        sqe.slot_idx,
-                                        0,
-                                    )
-                                }
-                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
-                            },
+                            Ok(true) => {
+                                st.mark_frame_dirty();
+                                Cqe::slab(
+                                    sqe.user_data,
+                                    errno::OK,
+                                    0,
+                                    sqe.slab_slot,
+                                    sqe.slab_gen,
+                                    sqe.slot_idx,
+                                    0,
+                                )
+                            }
                             Ok(false) => Cqe::slab(
                                 sqe.user_data,
                                 errno::OK,
@@ -1096,9 +1123,7 @@ fn dispatch_sqe(
                                 let mut canvas = be.canvas_mut();
                                 st.compositor.redraw_all(&mut canvas, label);
                             }
-                            if be.present().is_ok() {
-                                st.flushes = st.flushes.saturating_add(1);
-                            }
+                            st.mark_frame_dirty();
                             errno::OK
                         }
                         Err(e) => e,
@@ -1169,9 +1194,7 @@ fn dispatch_sqe(
                                         st.compositor.redraw_chrome(&mut canvas);
                                     }
                                 }
-                                if be.present().is_ok() {
-                                    st.flushes = st.flushes.saturating_add(1);
-                                }
+                                st.mark_frame_dirty();
                                 errno::OK
                             }
                             Err(e) => e,
@@ -1291,9 +1314,7 @@ fn dispatch_sqe(
                         let mut canvas = be.canvas_mut();
                         st.compositor.redraw_all(&mut canvas, label);
                     }
-                    if be.present().is_ok() {
-                        st.flushes = st.flushes.saturating_add(1);
-                    }
+                    st.mark_frame_dirty();
                     if open { 1 } else { 0 }
                 }
                 None => errno::ERR_INVAL,
@@ -1486,6 +1507,7 @@ fn dispatch_sqe(
                 };
                 let _ = srv.release_slot(sqe.slot_idx);
                 st.toppled = true;
+                st.frame_dirty = false;
                 if let Some(be) = st.backend.as_mut() {
                     {
                         let mut canvas = be.canvas_mut();
@@ -1807,6 +1829,8 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         active_client_mask: 0,
         published_domains: Vec::new(),
         toppled: false,
+        frame_dirty: false,
+        last_input_mono_ns: 0,
         next_ud,
         flushes: initial_flushes,
         requests_served: 0,
@@ -1889,18 +1913,23 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             clients.restore(slot, client);
         }
 
+        // 6b-flush. Present all dirty blits/chrome/cursor/widget updates accumulated in this
+        //           event-loop turn via ONE coalesced pipelined VirtIO-GPU flush.
+        let _ = state.flush_frame_if_dirty();
+
         if any_work {
             continue;
         }
 
         // 6c. Race-free multi-ring Dekker idle park: arm SQ_NOTIFY_ON_EMPTY on supervisor AND
         //     every active client ring before checking active_bitmap and parking in OP_WAIT_ANY.
+        let wait_timeout = state.current_wait_timeout_ns();
         clients.park_with_wait_any(
             &mut server,
             &mut sys,
             active_bitmap,
             &mut state.next_ud,
-            IDLE_WAIT_ANY_TIMEOUT_NS,
+            wait_timeout,
         );
     }
 
@@ -1998,6 +2027,8 @@ mod tests {
             active_client_mask: 0,
             published_domains: Vec::new(),
             toppled: false,
+            frame_dirty: false,
+            last_input_mono_ns: 0,
             next_ud: 1,
             flushes: 0,
             requests_served: 0,

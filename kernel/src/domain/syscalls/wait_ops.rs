@@ -11,7 +11,8 @@ use cairn_core::flight::emit_flight;
 use cairn_rt::ACTIVE_BITMAP_WORDS;
 
 use crate::domain::state::{
-    HAS_CONSOLE_WAITERS, IPC_STATE, NEXT_WATCH_GEN, PENDING_WAIT_DEADLINES, domain_meta,
+    GLOBAL_PENDING_WAIT_ANY_COUNT, HAS_CONSOLE_WAITERS, IPC_STATE, NEXT_WATCH_GEN,
+    PENDING_WAIT_DEADLINES, domain_meta,
 };
 use crate::domain::{
     DOMAIN_STATE_EXITED, DOMAIN_STATE_FAULTED, DOMAIN_STATE_PARKED, DOMAIN_STATE_RUNNING,
@@ -276,9 +277,7 @@ impl KernelRuntime {
                 }
             }
             if let Some(e) = cap_err {
-                self.domains[domain_idx].vcores[vcore_idx]
-                    .pending_wait_any
-                    .remove(i);
+                self.domains[domain_idx].vcores[vcore_idx].remove_wait_any(i);
                 if has_other_domain {
                     removed_domain_wait = true;
                 }
@@ -288,9 +287,7 @@ impl KernelRuntime {
 
             let mask = self.eval_wait_any_mask(domain_idx, vcore_idx, &wait.sources);
             if mask != 0 {
-                self.domains[domain_idx].vcores[vcore_idx]
-                    .pending_wait_any
-                    .remove(i);
+                self.domains[domain_idx].vcores[vcore_idx].remove_wait_any(i);
                 if has_other_domain {
                     removed_domain_wait = true;
                 }
@@ -298,9 +295,7 @@ impl KernelRuntime {
                 continue;
             }
             if wait.deadline_ns > 0 && now_ns >= wait.deadline_ns {
-                self.domains[domain_idx].vcores[vcore_idx]
-                    .pending_wait_any
-                    .remove(i);
+                self.domains[domain_idx].vcores[vcore_idx].remove_wait_any(i);
                 if has_other_domain {
                     removed_domain_wait = true;
                 }
@@ -338,11 +333,7 @@ impl KernelRuntime {
     }
 
     pub(in crate::domain) fn poll_all_wait_any(&mut self) -> bool {
-        if !self
-            .domains
-            .iter()
-            .any(|d| !d.is_dead() && d.has_any_pending_wait_any())
-        {
+        if GLOBAL_PENDING_WAIT_ANY_COUNT.load(Ordering::Acquire) == 0 {
             return false;
         }
         let now = crate::arch::monotonic_ns();
@@ -539,7 +530,7 @@ impl KernelRuntime {
                                         .iter()
                                         .any(|s| matches!(s, WaitSource::OtherDomain(_)))
                                     {
-                                        self.domains[vidx].vcores[vi].pending_wait_any.remove(wi);
+                                        self.domains[vidx].vcores[vi].remove_wait_any(wi);
                                         aborted_cqes.push((
                                             vi,
                                             Cqe::simple(w.user_data, errno::ERR_DEADLOCK, 0),
@@ -561,7 +552,8 @@ impl KernelRuntime {
                                         self.domains[vidx].vcores[vi].state,
                                         VCoreState::Parked { .. }
                                     ) {
-                                        self.domains[vidx].vcores[vi].state = VCoreState::Runnable;
+                                        self.domains[vidx].vcores[vi]
+                                            .set_state(VCoreState::Runnable);
                                         self.domains[vidx].vcores[vi]
                                             .ctx
                                             .set_return(errno::ERR_DEADLOCK);
@@ -606,14 +598,23 @@ impl KernelRuntime {
         {
             HAS_CONSOLE_WAITERS.store(true, Ordering::Release);
         }
-        self.domains[domain_idx].vcores[vcore_idx]
-            .pending_wait_any
-            .push(PendingWaitAny {
-                user_data: sqe.user_data,
-                caps,
-                sources,
-                deadline_ns,
-            });
+        self.domains[domain_idx].vcores[vcore_idx].push_wait_any(PendingWaitAny {
+            user_data: sqe.user_data,
+            caps,
+            sources,
+            deadline_ns,
+        });
+        // Dekker re-check after publishing `pending_wait_any_count` (`SeqCst`) so a concurrent
+        // zero-`SCHED` doorbell ring cannot be missed while registering this wait.
+        let mask = self.eval_wait_any_mask(domain_idx, vcore_idx, &sources);
+        if mask != 0 {
+            let last = self.domains[domain_idx].vcores[vcore_idx]
+                .pending_wait_any
+                .len()
+                - 1;
+            let _ = self.domains[domain_idx].vcores[vcore_idx].remove_wait_any(last);
+            return Some(Cqe::simple(sqe.user_data, mask as i64, 0));
+        }
         None
     }
 
@@ -737,9 +738,9 @@ impl KernelRuntime {
                         // Self-wake inside the active `drain_system_sq` batch.
                         if let Some(sr) = self.domains[domain_idx].vcores[vcore_idx]
                             .sys_ring
-                            .as_mut()
+                            .as_ref()
                         {
-                            let _ = sr.consumer.push_cqe(cqe);
+                            let _ = sr.lock_ring().consumer.push_cqe(cqe);
                         }
                     } else {
                         // Deliver completion directly to `w.vcore_idx`'s own SystemRing and

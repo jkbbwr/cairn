@@ -7,22 +7,25 @@ use core::sync::atomic::{AtomicU32, Ordering, fence};
 
 use cairn_abi::kmsg::cpu_role;
 use cairn_abi::{
-    Cqe, SyscallTrapFrame, TrustTier, cqe_flags, enter_flags, errno, flight_event, trap_arch,
+    CapId, Cqe, PAGE_SIZE, Sqe, SyscallTrapFrame, TrustTier, cqe_flags, enter_flags, errno,
+    flight_event, futex_op, opcode, sqe_flags, trap_arch,
 };
 use cairn_core::flight::emit_flight;
 
 use crate::arch::MAX_CPUS;
 use crate::arch::user::{self, UserContext, UserExit};
 use crate::arch::vspace::VSpace;
+use crate::boot;
+use crate::hw;
 use crate::mm::frame::{self, PhysAddr};
 use crate::sqpoll;
 
 use super::state::{
-    CORE_IDLE_DOMAIN, CORE_STATES, CPU_RUNQUEUES, DomainMemLock, GLOBAL_QSBR_EPOCH,
-    GLOBAL_RUNNABLE_COUNT, HAS_CONSOLE_WAITERS, IDLE_SCHED_CORES, LAST_HOUSEKEEP_NS,
-    PENDING_QSBR_RECLAIM, PENDING_WAIT_DEADLINES, SCHED, SCHED_READY, SCHED_WAKE_SEQ,
-    SHUTDOWN_PARKED_CPUS, SQPOLL_SLEEPING, SYSTEM_SHUTTING_DOWN, decrement_global_runnable,
-    domain_meta,
+    CORE_IDLE_DOMAIN, CORE_STATES, CPU_RUNQUEUES, DomainMemLock, GLOBAL_DOORBELL_WAIT_ANY_COUNT,
+    GLOBAL_QSBR_EPOCH, GLOBAL_RUNNABLE_COUNT, HAS_CONSOLE_WAITERS, IDLE_SCHED_CORES, IPC_STATE,
+    LAST_HOUSEKEEP_NS, PENDING_QSBR_RECLAIM, PENDING_WAIT_DEADLINES, SCHED, SCHED_READY,
+    SCHED_WAKE_SEQ, SHUTDOWN_PARKED_CPUS, SQPOLL_SLEEPING, SYSTEM_SHUTTING_DOWN,
+    VCORE_FAST_PARKED, VCORE_FAST_RUNNABLE, VCoreFastState, decrement_global_runnable, domain_meta,
 };
 
 /// Off-hot-path external IRQ / DMA housekeeping cadence (2 ms).
@@ -86,9 +89,482 @@ fn park_if_shutting_down() {
     }
 }
 use super::{
-    DEFAULT_ESCROW_TTL_NS, IrqWatch, KernelRuntime, MAX_CONSOLE_RX_BUF, SQPOLL_IDLE_TIMEOUT_NS,
-    VCoreState, VSpaceToken, try_handle_demand_zero_fault,
+    CONSOLE_WRITE_FLAG_INLINE, DEFAULT_ESCROW_TTL_NS, IrqWatch, KernelRuntime, MAX_ANON_RANGES,
+    MAX_CONSOLE_RX_BUF, MAX_USER_VA_END, RESERVED_CTRL_CQ_HEADROOM, SQPOLL_IDLE_TIMEOUT_NS,
+    VCoreState, VSpaceToken, try_handle_demand_zero_fault, validate_user_va_range,
 };
+
+/// Handle to the currently picked VCore owned by a scheduler CPU loop.
+pub(super) struct PickedVCore {
+    dom_idx: usize,
+    vcore_idx: usize,
+    dom_id: u32,
+    tier: TrustTier,
+    vspace_token: VSpaceToken,
+    dom_mem: Arc<DomainMemLock>,
+    vcore_fast: Option<Arc<VCoreFastState>>,
+}
+
+/// Outcome of a single SQE attempted on the zero-`SCHED` syscall fast path.
+enum FastSqeResult {
+    /// SQE completed with zero `SCHED` lock acquisition.
+    Completed(Cqe),
+    /// SQE (doorbell ring) completed and committed, but target concurrently transitioned
+    /// to `Parked` or registered `OP_WAIT_ANY`; wake target under `SCHED` before resuming.
+    CompletedNeedWake {
+        cqe: Cqe,
+        target_domain_id: u32,
+        target_vcore: usize,
+    },
+    /// SQE requires Level 1 `SCHED` (leave unpopped on the SQ for `drain_system_sq`).
+    FallbackToSched,
+}
+
+/// Outcome of attempting to handle an entire `UserExit::RingEnter` without Level 1 `SCHED`.
+enum FastEnterOutcome {
+    /// Entire `RingEnter` (all submitted SQEs + `WAIT` readiness) completed with zero `SCHED`
+    /// lock acquisition, zero `VSpace` switch, and zero FPU flush; caller resumes directly.
+    Resumed,
+    /// Must enter Level 1 `SCHED` (for remaining slow SQEs, parking, or post-Dekker wake).
+    Fallthrough {
+        wake_target: Option<(u32, usize)>,
+    },
+}
+
+/// Attempts to execute a single System SQE completely without acquiring Level 1 [`SCHED`].
+///
+/// Lock hierarchy strictly respected:
+/// - Level 0 atomics (`DOMAIN_META`, `GLOBAL_DOORBELL_WAIT_ANY_COUNT`, `ActiveBitmap`)
+/// - Level 2 (`dom_mem.lock()` — never held across Level 3 `IPC_STATE` or target `sys_ring`)
+/// - Level 3 strict leaf locks (`IPC_STATE` OR target `VCoreFastState::sys_ring`, never nested;
+///   caller's own `sys_ring` lock is NOT held while this function runs).
+fn try_fast_execute_sqe(dom_mem: &DomainMemLock, sqe: Sqe) -> FastSqeResult {
+    match sqe.opcode {
+        opcode::OP_NOP => {
+            if let Some(meta) = domain_meta(dom_mem.domain_id) {
+                meta.last_nop_user_data
+                    .store(sqe.user_data, Ordering::Release);
+            }
+            FastSqeResult::Completed(Cqe::simple(sqe.user_data, errno::OK, 0))
+        }
+
+        opcode::OP_RANDOM => {
+            if (sqe.flags & sqe_flags::RANDOM_INLINE) != 0 {
+                let val = crate::rng::next_u64();
+                return FastSqeResult::Completed(Cqe {
+                    user_data: sqe.user_data,
+                    result: 8,
+                    flags: 0,
+                    aux32: 0,
+                    aux64: val,
+                });
+            }
+            if sqe.len == 0 {
+                return FastSqeResult::Completed(Cqe::simple(sqe.user_data, 0, 0));
+            }
+            let offset = match dom_mem.slab_meta.validate_range(
+                sqe.slab_gen,
+                sqe.slot_idx,
+                sqe.slab_offset,
+                sqe.len,
+            ) {
+                Ok(off) => off,
+                Err(e) => return FastSqeResult::Completed(Cqe::simple(sqe.user_data, e, 0)),
+            };
+            let ptr = unsafe { frame::phys_to_virt(dom_mem.slab_pa).add(offset) };
+            let dst = unsafe { core::slice::from_raw_parts_mut(ptr, sqe.len as usize) };
+            crate::rng::fill_bytes(dst);
+            FastSqeResult::Completed(Cqe::simple(sqe.user_data, sqe.len as i64, 0))
+        }
+
+        opcode::OP_SYS_INFO => {
+            crate::vdso::update_fallback_mono(crate::arch::monotonic_ns());
+            let (total_frames, free_frames) = frame::stats();
+            let cqe = match sqe.args[0] {
+                0 => Cqe {
+                    user_data: sqe.user_data,
+                    result: crate::arch::online_cpu_count() as i64,
+                    flags: 0,
+                    aux32: 0,
+                    aux64: total_frames as u64,
+                },
+                1 => Cqe {
+                    user_data: sqe.user_data,
+                    result: free_frames as i64,
+                    flags: 0,
+                    aux32: 0,
+                    aux64: sqpoll::total_serviced(),
+                },
+                2 => Cqe {
+                    user_data: sqe.user_data,
+                    result: dom_mem.domain_timestamp_ns() as i64,
+                    flags: 0,
+                    aux32: dom_mem.trust_tier as u32,
+                    aux64: hw::iommu::active_kind() as u64,
+                },
+                3 => {
+                    let cmdline = boot::init_cmdline();
+                    let boot_mode = if cmdline.contains("gui") {
+                        3
+                    } else if cmdline.contains("shell") {
+                        1
+                    } else if cmdline.contains("bench") {
+                        2
+                    } else {
+                        0
+                    };
+                    let now = dom_mem.domain_timestamp_ns();
+                    Cqe {
+                        user_data: sqe.user_data,
+                        result: boot_mode,
+                        flags: 0,
+                        aux32: hw::iommu::active_kind(),
+                        aux64: now,
+                    }
+                }
+                4 => {
+                    let unix_secs = hw::rtc::read_wall_clock_unix_secs();
+                    crate::vdso::update_wall_clock(unix_secs, crate::arch::monotonic_ns());
+                    Cqe {
+                        user_data: sqe.user_data,
+                        result: errno::OK,
+                        flags: 0,
+                        aux32: 0,
+                        aux64: unix_secs,
+                    }
+                }
+                _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+            };
+            FastSqeResult::Completed(cqe)
+        }
+
+        opcode::OP_CONSOLE_WRITE => {
+            if dom_mem.trust_tier > TrustTier::System {
+                return FastSqeResult::Completed(Cqe::simple(sqe.user_data, errno::ERR_PERM, 0));
+            }
+            if sqe.flags == CONSOLE_WRITE_FLAG_INLINE {
+                let len = (sqe.len as usize).min(24);
+                let mut buf = [0u8; 24];
+                buf[0..8].copy_from_slice(&sqe.args[0].to_le_bytes());
+                buf[8..16].copy_from_slice(&sqe.args[1].to_le_bytes());
+                buf[16..24].copy_from_slice(&sqe.args[2].to_le_bytes());
+                for &b in &buf[..len] {
+                    if b == b'\n' {
+                        crate::arch::console_write_byte(b'\r');
+                    }
+                    crate::arch::console_write_byte(b);
+                }
+                return FastSqeResult::Completed(Cqe::simple(sqe.user_data, len as i64, 0));
+            }
+            let offset = match dom_mem.slab_meta.validate_range(
+                sqe.slab_gen,
+                sqe.slot_idx,
+                sqe.slab_offset,
+                sqe.len,
+            ) {
+                Ok(off) => off,
+                Err(e) => return FastSqeResult::Completed(Cqe::simple(sqe.user_data, e, 0)),
+            };
+            let ptr = unsafe { frame::phys_to_virt(dom_mem.slab_pa).add(offset) };
+            let bytes = unsafe { core::slice::from_raw_parts(ptr, sqe.len as usize) };
+            for &b in bytes {
+                if b == b'\n' {
+                    crate::arch::console_write_byte(b'\r');
+                }
+                crate::arch::console_write_byte(b);
+            }
+            FastSqeResult::Completed(Cqe::simple(sqe.user_data, sqe.len as i64, 0))
+        }
+
+        opcode::OP_ANON_RANGE_ADD => {
+            if CapId(sqe.cap_or_grant) != CapId::SELF_DOMAIN {
+                return FastSqeResult::FallbackToSched;
+            }
+            let start_va = sqe.args[0];
+            let len = sqe.args[1];
+            if (len & 0xFFF) != 0 {
+                return FastSqeResult::Completed(Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0));
+            }
+            if let Err(e) = validate_user_va_range(start_va, len) {
+                return FastSqeResult::Completed(Cqe::simple(sqe.user_data, e, 0));
+            }
+            let end_va = start_va + len;
+            let mut mem = dom_mem.lock();
+            if mem.dead || mem.page_tables_freed {
+                return FastSqeResult::FallbackToSched;
+            }
+            if mem.anon_ranges.len() >= MAX_ANON_RANGES {
+                return FastSqeResult::Completed(Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0));
+            }
+            mem.anon_ranges.push((start_va, end_va));
+            FastSqeResult::Completed(Cqe::simple(sqe.user_data, errno::OK, 0))
+        }
+
+        opcode::OP_FUTEX => {
+            let uaddr = sqe.args[0];
+            let op = sqe.args[1];
+            let val = sqe.args[2];
+            if uaddr < PAGE_SIZE as u64
+                || (uaddr & 3) != 0
+                || uaddr.checked_add(4).is_none_or(|e| e > MAX_USER_VA_END)
+            {
+                return FastSqeResult::Completed(Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0));
+            }
+            match op {
+                futex_op::WAKE => {
+                    if val == 0 || dom_mem.futex_waiter_count() == 0 {
+                        FastSqeResult::Completed(Cqe::simple(sqe.user_data, 0, 0))
+                    } else {
+                        FastSqeResult::FallbackToSched
+                    }
+                }
+                futex_op::WAIT => {
+                    let expected = val as u32;
+                    let mem = dom_mem.lock();
+                    if mem.dead || mem.page_tables_freed {
+                        return FastSqeResult::Completed(Cqe::simple(
+                            sqe.user_data,
+                            errno::ERR_REVOKED,
+                            0,
+                        ));
+                    }
+                    let Some(pa) = mem.vspace.translate(uaddr) else {
+                        return FastSqeResult::Completed(Cqe::simple(
+                            sqe.user_data,
+                            errno::ERR_INVAL,
+                            0,
+                        ));
+                    };
+                    if !frame::is_usable_ram(pa.align_down()) {
+                        return FastSqeResult::Completed(Cqe::simple(
+                            sqe.user_data,
+                            errno::ERR_PERM,
+                            0,
+                        ));
+                    }
+                    let atomic_ptr = frame::phys_to_virt(pa) as *const AtomicU32;
+                    let current = unsafe { (*atomic_ptr).load(Ordering::Acquire) };
+                    if current != expected {
+                        FastSqeResult::Completed(Cqe::simple(sqe.user_data, errno::ERR_AGAIN, 0))
+                    } else {
+                        // Value matches expected: fall back to `SCHED` to enqueue waiter & park.
+                        FastSqeResult::FallbackToSched
+                    }
+                }
+                _ => FastSqeResult::Completed(Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)),
+            }
+        }
+
+        opcode::OP_DOORBELL_RING => {
+            if GLOBAL_DOORBELL_WAIT_ANY_COUNT.load(Ordering::Acquire) > 0 {
+                return FastSqeResult::FallbackToSched;
+            }
+            let Some(db_id) = dom_mem.lookup_doorbell_cap(sqe.cap_or_grant) else {
+                return FastSqeResult::FallbackToSched;
+            };
+            let (target_dom_id, target_vcore, watch_idx, watch_gen, target_fast) = {
+                let mut ipc = IPC_STATE.lock();
+                let Some(target) = ipc.doorbells.get_mut(db_id) else {
+                    return FastSqeResult::FallbackToSched;
+                };
+                let Some(tf) = target.target_fast.as_ref() else {
+                    return FastSqeResult::FallbackToSched;
+                };
+                if tf.state.load(Ordering::Acquire) != VCORE_FAST_RUNNABLE
+                    || tf.pending_wait_any_count.load(Ordering::Acquire) != 0
+                    || domain_meta(target.target_domain_id)
+                        .is_none_or(|m| m.sqpoll_enabled.load(Ordering::Acquire))
+                {
+                    return FastSqeResult::FallbackToSched;
+                }
+                target.pending_signals = target.pending_signals.saturating_add(1);
+                (
+                    target.target_domain_id,
+                    target.target_vcore,
+                    target.watch_idx,
+                    target.watch_gen,
+                    Arc::clone(tf),
+                )
+            };
+
+            if let Some(meta) = domain_meta(target_dom_id) {
+                meta.doorbell_seq.fetch_add(1, Ordering::Release);
+            }
+            let transitioned = target_fast.active_bitmap().mark_active(watch_idx as usize);
+            if transitioned {
+                let mut ring = target_fast.lock_ring();
+                if ring.consumer.cq_free_slots() > RESERVED_CTRL_CQ_HEADROOM {
+                    let watch_cqe = Cqe::watch(
+                        watch_idx as u64,
+                        errno::OK,
+                        cqe_flags::MORE,
+                        watch_idx / 64,
+                        watch_gen,
+                    );
+                    let _ = ring.consumer.push_cqe(watch_cqe);
+                    ring.consumer.flush_cq();
+                }
+            }
+
+            // Dekker SeqCst post-check: if target concurrently entered `Parked` or registered
+            // `OP_WAIT_ANY` while we delivered the signal, fall through to `SCHED` solely to
+            // wake/poll the target (without re-ringing the doorbell).
+            fence(Ordering::SeqCst);
+            let still_fast = target_fast.state.load(Ordering::Acquire) == VCORE_FAST_RUNNABLE
+                && target_fast.pending_wait_any_count.load(Ordering::Acquire) == 0
+                && domain_meta(target_dom_id)
+                    .is_some_and(|m| !m.sqpoll_enabled.load(Ordering::Acquire))
+                && GLOBAL_DOORBELL_WAIT_ANY_COUNT.load(Ordering::Acquire) == 0;
+
+            let cqe = Cqe::simple(sqe.user_data, errno::OK, 0);
+            if still_fast {
+                FastSqeResult::Completed(cqe)
+            } else {
+                FastSqeResult::CompletedNeedWake {
+                    cqe,
+                    target_domain_id: target_dom_id,
+                    target_vcore: target_vcore as usize,
+                }
+            }
+        }
+
+        _ => FastSqeResult::FallbackToSched,
+    }
+}
+
+/// Zero-`SCHED` fast-path `RingEnter` dispatcher.
+///
+/// Drains eligible SQEs from `vcore_fast` and checks `enter_flags::WAIT` completion
+/// without acquiring Level 1 [`SCHED`], switching `VSpace`, or flushing FPU/SIMD state.
+#[allow(clippy::too_many_arguments)]
+fn try_fast_ring_enter(
+    dom_mem: &DomainMemLock,
+    vcore_fast: &VCoreFastState,
+    flags: u64,
+    min_complete: u64,
+    deadline_ns: u64,
+) -> FastEnterOutcome {
+    let dom_id = dom_mem.domain_id;
+    let mut drained = false;
+    let mut hit_slow = false;
+    let mut wake_target: Option<(u32, usize)> = None;
+
+    if (flags & enter_flags::SUBMIT) != 0 {
+        loop {
+            let next_sqe = {
+                let mut ring = vcore_fast.lock_ring();
+                ring.consumer.peek_sqe()
+            };
+            let Some(sqe) = next_sqe else {
+                break;
+            };
+            let op = sqe.opcode;
+            let ud = sqe.user_data;
+            match try_fast_execute_sqe(dom_mem, sqe) {
+                FastSqeResult::Completed(cqe) => {
+                    drained = true;
+                    {
+                        let mut ring = vcore_fast.lock_ring();
+                        ring.consumer.advance_sq();
+                        let _ = ring.consumer.push_cqe(cqe);
+                    }
+                    dom_mem
+                        .telemetry()
+                        .sqes_processed
+                        .fetch_add(1, Ordering::Relaxed);
+                    if let Some(meta) = domain_meta(dom_id) {
+                        meta.sqes_processed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let ts = dom_mem.domain_timestamp_ns();
+                    emit_flight(
+                        dom_mem.flight_page(),
+                        ts,
+                        flight_event::SQE_EXEC,
+                        dom_id,
+                        op as u32,
+                        ud,
+                        cqe.result as u64,
+                    );
+                }
+                FastSqeResult::CompletedNeedWake {
+                    cqe,
+                    target_domain_id,
+                    target_vcore,
+                } => {
+                    drained = true;
+                    {
+                        let mut ring = vcore_fast.lock_ring();
+                        ring.consumer.advance_sq();
+                        let _ = ring.consumer.push_cqe(cqe);
+                    }
+                    dom_mem
+                        .telemetry()
+                        .sqes_processed
+                        .fetch_add(1, Ordering::Relaxed);
+                    if let Some(meta) = domain_meta(dom_id) {
+                        meta.sqes_processed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let ts = dom_mem.domain_timestamp_ns();
+                    emit_flight(
+                        dom_mem.flight_page(),
+                        ts,
+                        flight_event::SQE_EXEC,
+                        dom_id,
+                        op as u32,
+                        ud,
+                        cqe.result as u64,
+                    );
+                    wake_target = Some((target_domain_id, target_vcore));
+                    hit_slow = true;
+                    break;
+                }
+                FastSqeResult::FallbackToSched => {
+                    hit_slow = true;
+                    break;
+                }
+            }
+        }
+        if drained {
+            let mut ring = vcore_fast.lock_ring();
+            ring.consumer.commit_sq();
+            ring.consumer.flush_cq();
+        }
+    }
+
+    if hit_slow {
+        return FastEnterOutcome::Fallthrough { wake_target };
+    }
+
+    if (flags & enter_flags::WAIT) != 0 {
+        let ready = vcore_fast.unread_cqes() as u64;
+        let has_pending_wait = vcore_fast.pending_wait_any_count.load(Ordering::Acquire) > 0
+            || dom_mem.futex_waiter_count() > 0;
+        let bm_pending = !has_pending_wait && vcore_fast.active_bitmap().any_pending(1);
+        if ready < min_complete && !bm_pending {
+            return FastEnterOutcome::Fallthrough { wake_target: None };
+        }
+    }
+
+    // Entire `RingEnter` completed cleanly with zero `SCHED` lock acquisition!
+    dom_mem
+        .telemetry()
+        .ring_enters
+        .fetch_add(1, Ordering::Relaxed);
+    if let Some(meta) = domain_meta(dom_id) {
+        meta.ring_enters.fetch_add(1, Ordering::Relaxed);
+    }
+    let ts = dom_mem.domain_timestamp_ns();
+    emit_flight(
+        dom_mem.flight_page(),
+        ts,
+        flight_event::RING_ENTER,
+        dom_id,
+        flags as u32,
+        min_complete,
+        deadline_ns,
+    );
+    FastEnterOutcome::Resumed
+}
 
 /// Result of the lock-free pre-check executed by idle scheduler cores before acquiring `SCHED`.
 enum IdleWakeReason {
@@ -345,7 +821,7 @@ impl KernelRuntime {
                     VCoreState::Parked { deadline_ns, .. } if deadline_ns > 0 && now >= deadline_ns
                 );
                 if timed_out {
-                    self.domains[idx].vcores[vidx].state = VCoreState::Runnable;
+                    self.domains[idx].vcores[vidx].set_state(VCoreState::Runnable);
                     self.domains[idx].vcores[vidx]
                         .ctx
                         .set_return(errno::ERR_TIMEOUT);
@@ -425,10 +901,7 @@ impl KernelRuntime {
     /// `CPU_RUNQUEUES[cpu_id]` (cache affinity) with O(MAX_CPUS) busiest-queue work-stealing,
     /// respecting lock-free SMT sibling trust-tier isolation, and marks it `running_on = Some(cpu_id)`.
     /// Never holds two CPU runqueue locks simultaneously.
-    pub(super) fn pick_next_vcore(
-        &mut self,
-        cpu_id: u32,
-    ) -> Option<(usize, usize, u32, TrustTier, VSpaceToken, Arc<DomainMemLock>)> {
+    pub(super) fn pick_next_vcore(&mut self, cpu_id: u32) -> Option<PickedVCore> {
         if GLOBAL_RUNNABLE_COUNT.load(Ordering::Acquire) == 0 {
             return None;
         }
@@ -524,13 +997,22 @@ impl KernelRuntime {
         let vspace_token = dom.vspace_token;
         let dom_mem = Arc::clone(&dom.mem);
         let vc = &mut dom.vcores[chosen_vidx];
+        let vcore_fast = vc.sys_ring.clone();
         vc.running_on = Some(cpu_id);
         vc.last_cpu = Some(cpu_id);
         vc.slice_used_ns = 0;
         if cpu_idx < MAX_CPUS {
             CORE_STATES[cpu_idx].set_running(dom_id, tier);
         }
-        Some((chosen_didx, chosen_vidx, dom_id, tier, vspace_token, dom_mem))
+        Some(PickedVCore {
+            dom_idx: chosen_didx,
+            vcore_idx: chosen_vidx,
+            dom_id,
+            tier,
+            vspace_token,
+            dom_mem,
+            vcore_fast,
+        })
     }
 }
 
@@ -743,10 +1225,11 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
     // Ensure IRQs are unmasked outside critical sections so AP/BSP cores service IPIs & timers.
     crate::arch::enable_interrupts();
 
-    let mut picked: Option<(usize, usize, u32, TrustTier, VSpaceToken, Arc<DomainMemLock>)> = None;
+    let mut picked: Option<PickedVCore> = None;
     let mut local_ctx = UserContext::new(0, 0, 0);
     let mut fpu_in_hw = false;
     let mut vspace_active = false;
+    let mut fast_slice_ns: u64 = 0;
     let mut pending_wake: Option<IdleWakeReason> = None;
 
     loop {
@@ -851,8 +1334,9 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                     rt.sync_sched_fastpath_state(true);
                 } else {
                     picked = rt.pick_next_vcore(cpu_id);
-                    if let Some((nd, nv, _, _, _, _)) = picked {
-                        local_ctx = rt.domains[nd].vcores[nv].ctx.clone();
+                    if let Some(ref p) = picked {
+                        local_ctx = rt.domains[p.dom_idx].vcores[p.vcore_idx].ctx.clone();
+                        fast_slice_ns = 0;
                     }
                     rt.sync_sched_fastpath_state(picked.is_some());
                 }
@@ -911,8 +1395,15 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
             }
         }
 
-        let (dom_idx, vcore_idx, dom_id, tier, vspace_token, dom_mem) =
-            picked.take().expect("picked VCore");
+        let PickedVCore {
+            dom_idx,
+            vcore_idx,
+            dom_id,
+            tier,
+            vspace_token,
+            dom_mem,
+            vcore_fast,
+        } = picked.take().expect("picked VCore");
 
         if tier != last_tier {
             crate::arch::cross_tier_barrier();
@@ -979,8 +1470,77 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 Ordering::Release,
             );
             local_ctx.set_return(errno::OK);
-            picked = Some((dom_idx, vcore_idx, dom_id, tier, vspace_token, dom_mem));
+            picked = Some(PickedVCore {
+                dom_idx,
+                vcore_idx,
+                dom_id,
+                tier,
+                vspace_token,
+                dom_mem,
+                vcore_fast,
+            });
             continue;
+        }
+
+        // Zero-`SCHED` Fast-Path Syscall Dispatcher (`OP_DOORBELL_RING`, `OP_NOP`, `OP_RANDOM`,
+        // `OP_SYS_INFO`, `OP_CONSOLE_WRITE`, `OP_ANON_RANGE_ADD`, uncontended `OP_FUTEX`):
+        // Drains eligible SQEs and resolves non-blocking `WAIT` without ever acquiring Level 1
+        // `SCHED`, without switching `VSpace`, and without flushing live FPU/SIMD registers.
+        let mut fast_wake_target: Option<(u32, usize)> = None;
+        let slice_budget_fast = if tier <= TrustTier::System {
+            SYSTEM_SLICE_NS
+        } else {
+            USER_SLICE_NS
+        };
+        let next_fast_slice_ns = fast_slice_ns.saturating_add(exit_ns.saturating_sub(enter_ns));
+        if let UserExit::RingEnter {
+            flags,
+            min_complete,
+            deadline_ns,
+        } = exit
+            && (flags & enter_flags::YIELD) == 0
+            && let Some(ref vf) = vcore_fast
+            && !CORE_STATES[cpu_idx].need_resched.load(Ordering::Acquire)
+            && !(stop_on_sqpoll && sqpoll_mode_active())
+            && PENDING_WAIT_DEADLINES.load(Ordering::Acquire) > exit_ns
+            && (next_fast_slice_ns < slice_budget_fast
+                || GLOBAL_RUNNABLE_COUNT.load(Ordering::Acquire) == 0)
+            && domain_meta(dom_id).is_some_and(|m| {
+                !m.syscall_trapped.load(Ordering::Acquire)
+                    && !m.sqpoll_enabled.load(Ordering::Acquire)
+            })
+        {
+            match try_fast_ring_enter(&dom_mem, vf, flags, min_complete, deadline_ns) {
+                FastEnterOutcome::Resumed => {
+                    if let Some(telem) = crate::kmsg::sys_telemetry() {
+                        telem.trap_total_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    dom_mem
+                        .telemetry()
+                        .cpu_ns
+                        .fetch_add(exit_ns.saturating_sub(enter_ns), Ordering::Relaxed);
+                    fast_slice_ns = next_fast_slice_ns;
+                    cpu.qsbr_epoch.fetch_add(1, Ordering::Release);
+                    CORE_STATES[cpu_idx].quiescent_epoch.store(
+                        GLOBAL_QSBR_EPOCH.load(Ordering::Acquire),
+                        Ordering::Release,
+                    );
+                    local_ctx.set_return(errno::OK);
+                    picked = Some(PickedVCore {
+                        dom_idx,
+                        vcore_idx,
+                        dom_id,
+                        tier,
+                        vspace_token,
+                        dom_mem,
+                        vcore_fast,
+                    });
+                    continue;
+                }
+                FastEnterOutcome::Fallthrough { wake_target } => {
+                    fast_wake_target = wake_target;
+                }
+            }
         }
 
         // Zero-`SCHED` Demand-Zero Page Fault Fast Path (Level 2 `DomainMemLock` + Level 3 `QUOTAS`):
@@ -1002,6 +1562,7 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 .telemetry()
                 .cpu_ns
                 .fetch_add(exit_ns.saturating_sub(enter_ns), Ordering::Relaxed);
+            fast_slice_ns = next_fast_slice_ns;
             cpu.qsbr_epoch.fetch_add(1, Ordering::Release);
             CORE_STATES[cpu_idx].quiescent_epoch.store(
                 GLOBAL_QSBR_EPOCH.load(Ordering::Acquire),
@@ -1011,11 +1572,20 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 && !(stop_on_sqpoll && sqpoll_mode_active())
                 && PENDING_WAIT_DEADLINES.load(Ordering::Acquire) > exit_ns
             {
-                picked = Some((dom_idx, vcore_idx, dom_id, tier, vspace_token, dom_mem));
+                picked = Some(PickedVCore {
+                    dom_idx,
+                    vcore_idx,
+                    dom_id,
+                    tier,
+                    vspace_token,
+                    dom_mem,
+                    vcore_fast,
+                });
                 continue;
             }
             fault_handled_fast = true;
         }
+        drop(vcore_fast);
         drop(dom_mem);
 
         // Detach the user VSpace and clear lock-free per-CPU running state before re-acquiring
@@ -1071,6 +1641,20 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
             if rt.qsbr.pending_count() > 0 {
                 rt.sync_remote_quiescent_states();
                 rt.drain_qsbr_reclaimable();
+            }
+
+            // Complete any post-Dekker wakeup detected by the zero-`SCHED` doorbell fast path.
+            if let Some((wake_dom_id, wake_vcore)) = fast_wake_target.take() {
+                if let Some(tidx) = rt.find_domain_idx(wake_dom_id) {
+                    if !rt.domains[tidx].is_dead() {
+                        let vidx = rt.domains[tidx].resolve_live_vcore(wake_vcore);
+                        let _ = rt.poll_vcore_wait_any(tidx, vidx, exit_ns);
+                        let _ = rt.wake_vcore_if_parked(tidx, vidx);
+                    }
+                }
+                if GLOBAL_DOORBELL_WAIT_ANY_COUNT.load(Ordering::Acquire) > 0 {
+                    let _ = rt.poll_all_wait_any();
+                }
             }
 
             if !fault_handled_fast
@@ -1153,8 +1737,8 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                                     core::ptr::write_volatile(frame_ptr, trap_frame);
                                 }
                                 fence(Ordering::Release);
-                                rt.domains[dom_idx].vcores[vcore_idx].state =
-                                    VCoreState::SyscallTrapped;
+                                rt.domains[dom_idx].vcores[vcore_idx]
+                                    .set_state(VCoreState::SyscallTrapped);
                                 rt.sync_domain_meta(dom_idx);
                                 let trap_cqe = Cqe {
                                     user_data: 0,
@@ -1195,6 +1779,14 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                                     .set_return(errno::OK);
 
                                 if (flags & enter_flags::WAIT) != 0 {
+                                    // Dekker SeqCst publication: advertise `VCORE_FAST_PARKED`
+                                    // BEFORE re-checking `unread_cqes()` / `active_bitmap()` so
+                                    // concurrent zero-`SCHED` doorbell rings can never miss a wake.
+                                    if let Some(ref vf) =
+                                        rt.domains[dom_idx].vcores[vcore_idx].sys_ring
+                                    {
+                                        vf.state.store(VCORE_FAST_PARKED, Ordering::SeqCst);
+                                    }
                                     let ready =
                                         rt.domains[dom_idx].vcores[vcore_idx].unread_cqes() as u64;
                                     let has_pending_wait = !rt.domains[dom_idx].vcores[vcore_idx]
@@ -1215,21 +1807,32 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                                         if deadline_ns > 0
                                             && crate::arch::monotonic_ns() >= deadline_ns
                                         {
+                                            if let Some(ref vf) =
+                                                rt.domains[dom_idx].vcores[vcore_idx].sys_ring
+                                            {
+                                                vf.state
+                                                    .store(VCORE_FAST_RUNNABLE, Ordering::Release);
+                                            }
                                             rt.domains[dom_idx].vcores[vcore_idx]
                                                 .ctx
                                                 .set_return(errno::ERR_TIMEOUT);
                                         } else {
-                                            rt.domains[dom_idx].vcores[vcore_idx].state =
+                                            rt.domains[dom_idx].vcores[vcore_idx].set_state(
                                                 VCoreState::Parked {
                                                     min_complete,
                                                     deadline_ns,
-                                                };
+                                                },
+                                            );
                                             if deadline_ns > 0 {
                                                 PENDING_WAIT_DEADLINES
                                                     .fetch_min(deadline_ns, Ordering::AcqRel);
                                             }
                                             rt.sync_domain_meta(dom_idx);
                                         }
+                                    } else if let Some(ref vf) =
+                                        rt.domains[dom_idx].vcores[vcore_idx].sys_ring
+                                    {
+                                        vf.state.store(VCORE_FAST_RUNNABLE, Ordering::Release);
                                     }
                                 }
                             }
@@ -1279,7 +1882,8 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 did_housekeep = true;
             }
 
-            let ran_ns = exit_ns.saturating_sub(enter_ns);
+            let ran_ns = fast_slice_ns.saturating_add(exit_ns.saturating_sub(enter_ns));
+            fast_slice_ns = 0;
             let still_runnable = !rt.domains[dom_idx].is_dead()
                 && rt.domains[dom_idx].vcores[vcore_idx].state == VCoreState::Runnable;
             let slice_expired = if still_runnable {
@@ -1322,12 +1926,21 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                     let vspace_now = dom.vspace_token;
                     let mem_now = Arc::clone(&dom.mem);
                     let vc = &mut dom.vcores[vcore_idx];
+                    let vcore_fast_now = vc.sys_ring.clone();
                     vc.running_on = Some(cpu_id);
                     vc.last_cpu = Some(cpu_id);
                     if cpu_idx < MAX_CPUS {
                         CORE_STATES[cpu_idx].set_running(dom_id, tier_now);
                     }
-                    picked = Some((dom_idx, vcore_idx, dom_id, tier_now, vspace_now, mem_now));
+                    picked = Some(PickedVCore {
+                        dom_idx,
+                        vcore_idx,
+                        dom_id,
+                        tier: tier_now,
+                        vspace_token: vspace_now,
+                        dom_mem: mem_now,
+                        vcore_fast: vcore_fast_now,
+                    });
                 }
                 rt.sync_sched_fastpath_state(true);
             } else if still_runnable {
@@ -1343,12 +1956,21 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                     let vspace_now = dom.vspace_token;
                     let mem_now = Arc::clone(&dom.mem);
                     let vc = &mut dom.vcores[vcore_idx];
+                    let vcore_fast_now = vc.sys_ring.clone();
                     vc.running_on = Some(cpu_id);
                     vc.last_cpu = Some(cpu_id);
                     if cpu_idx < MAX_CPUS {
                         CORE_STATES[cpu_idx].set_running(dom_id, tier_now);
                     }
-                    picked = Some((dom_idx, vcore_idx, dom_id, tier_now, vspace_now, mem_now));
+                    picked = Some(PickedVCore {
+                        dom_idx,
+                        vcore_idx,
+                        dom_id,
+                        tier: tier_now,
+                        vspace_token: vspace_now,
+                        dom_mem: mem_now,
+                        vcore_fast: vcore_fast_now,
+                    });
                 } else {
                     rt.domains[dom_idx].vcores[vcore_idx].slice_used_ns = 0;
                     let _ = rt.enqueue_runnable(dom_idx, vcore_idx);
@@ -1387,8 +2009,8 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
             //   100% race-free with zero cross-CPU FPU IPIs.
             let same_vcore = matches!(
                 picked,
-                Some((nd, nv, ndid, _, _, _))
-                    if nd == dom_idx && nv == vcore_idx && ndid == dom_id
+                Some(ref p)
+                    if p.dom_idx == dom_idx && p.vcore_idx == vcore_idx && p.dom_id == dom_id
             );
             if fpu_in_hw && !same_vcore {
                 if rt.domains[dom_idx].vcores[vcore_idx].state != VCoreState::Dead {
@@ -1404,11 +2026,11 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                     }
                 }
             }
-            if let Some((nd, nv, _, _, _, _)) = picked {
+            if let Some(ref p) = picked {
                 if same_vcore {
-                    local_ctx.copy_non_fpu_from(&rt.domains[nd].vcores[nv].ctx);
+                    local_ctx.copy_non_fpu_from(&rt.domains[p.dom_idx].vcores[p.vcore_idx].ctx);
                 } else {
-                    local_ctx = rt.domains[nd].vcores[nv].ctx.clone();
+                    local_ctx = rt.domains[p.dom_idx].vcores[p.vcore_idx].ctx.clone();
                 }
             }
             SCHED_WAKE_SEQ.load(Ordering::Acquire)

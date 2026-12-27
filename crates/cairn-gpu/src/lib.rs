@@ -573,27 +573,34 @@ mod tests {
         };
 
         let observed_cmds: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
-        let observed_transfer: Arc<Mutex<Option<(VirtioGpuRect, u64)>>> =
-            Arc::new(Mutex::new(None));
+        let observed_transfers: Arc<Mutex<Vec<(VirtioGpuRect, u64)>>> =
+            Arc::new(Mutex::new(Vec::new()));
         let cmds_dev = Arc::clone(&observed_cmds);
-        let xfer_dev = Arc::clone(&observed_transfer);
+        let xfers_dev = Arc::clone(&observed_transfers);
 
-        // Simulated VirtIO-GPU device handling 6 commands:
-        // GET_DISPLAY_INFO, RESOURCE_CREATE_2D, RESOURCE_ATTACH_BACKING,
-        // SET_SCANOUT, TRANSFER_TO_HOST_2D, RESOURCE_FLUSH.
+        // Simulated VirtIO-GPU device handling 10 commands across 4 init cmds +
+        // 1 single-rect pipelined present (2 cmds) + 1 two-rect pipelined present (4 cmds).
         let dev_thread = thread::spawn(move || {
             let base = ctrl_base as *mut u8;
+            let descs = base as *const VirtqDesc;
             let avail = unsafe { base.add(0x0200) as *const VirtqAvail<DEFAULT_QUEUE_SIZE> };
             let used = unsafe { base.add(0x0400) as *mut VirtqUsed<DEFAULT_QUEUE_SIZE> };
-            let cmd_ptr = unsafe { base.add(0x1000) };
-            let resp_ptr = unsafe { base.add(0x2000) };
 
-            for step in 0u16..6 {
-                let target_idx = step + 1;
-                while unsafe { ptr::read_volatile(ptr::addr_of!((*avail).idx)) } != target_idx {
+            for step in 0u16..10 {
+                while unsafe { ptr::read_volatile(ptr::addr_of!((*avail).idx)) }
+                    .wrapping_sub(step)
+                    == 0
+                {
                     thread::yield_now();
                 }
                 dma_rmb();
+
+                let slot = (step as usize) % DEFAULT_QUEUE_SIZE;
+                let head = unsafe { ptr::read_volatile(ptr::addr_of!((*avail).ring[slot])) };
+                let d0 = unsafe { ptr::read_volatile(descs.add(head as usize)) };
+                let d1 = unsafe { ptr::read_volatile(descs.add(d0.next as usize)) };
+                let cmd_ptr = unsafe { base.add((d0.addr - ctrl_iova) as usize) };
+                let resp_ptr = unsafe { base.add((d1.addr - ctrl_iova) as usize) };
 
                 let hdr = unsafe { ptr::read_volatile(cmd_ptr as *const VirtioGpuCtrlHdr) };
                 cmds_dev.lock().unwrap().push(hdr.hdr_type);
@@ -616,7 +623,7 @@ mod tests {
                         let t2d = unsafe {
                             ptr::read_volatile(cmd_ptr as *const VirtioGpuTransferToHost2d)
                         };
-                        *xfer_dev.lock().unwrap() = Some((t2d.r, t2d.offset));
+                        xfers_dev.lock().unwrap().push((t2d.r, t2d.offset));
                         unsafe {
                             ptr::write_volatile(
                                 resp_ptr as *mut VirtioGpuCtrlHdr,
@@ -636,17 +643,16 @@ mod tests {
                     }
                 };
 
-                let slot = (step as usize) % DEFAULT_QUEUE_SIZE;
                 unsafe {
                     ptr::write_volatile(
                         ptr::addr_of_mut!((*used).ring[slot]),
                         VirtqUsedElem {
-                            id: 0,
+                            id: head as u32,
                             len: resp_len,
                         },
                     );
                     dma_wmb();
-                    ptr::write_volatile(ptr::addr_of_mut!((*used).idx), target_idx);
+                    ptr::write_volatile(ptr::addr_of_mut!((*used).idx), step.wrapping_add(1));
                 }
             }
         });
@@ -679,6 +685,12 @@ mod tests {
         // Second present() with no changes must be a no-op (no extra command submitted).
         drv.present().expect("no-op present");
 
+        // Multi-rect pipelined present: two disjoint rects submitted in a single virtqueue kick.
+        drv.canvas_mut().fill_rect(0, 0, 8, 8, 0x10B981);
+        drv.canvas_mut().fill_rect(40, 30, 10, 10, 0xF59E0B);
+        drv.present().expect("present 2 disjoint rects");
+        assert_eq!(drv.dirty_rect(), None);
+
         dev_thread.join().unwrap();
 
         let cmds = observed_cmds.lock().unwrap().clone();
@@ -691,13 +703,21 @@ mod tests {
                 VIRTIO_GPU_CMD_SET_SCANOUT,
                 VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
                 VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+                VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
+                VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+                VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
+                VIRTIO_GPU_CMD_RESOURCE_FLUSH,
             ]
         );
 
-        let expected_offset = (10u64 * 64 + 8) * 4;
+        let xfers = observed_transfers.lock().unwrap().clone();
         assert_eq!(
-            *observed_transfer.lock().unwrap(),
-            Some((VirtioGpuRect::new(8, 10, 12, 6), expected_offset))
+            xfers,
+            vec![
+                (VirtioGpuRect::new(8, 10, 12, 6), (10u64 * 64 + 8) * 4),
+                (VirtioGpuRect::new(0, 0, 8, 8), 0),
+                (VirtioGpuRect::new(40, 30, 10, 10), (30u64 * 64 + 40) * 4),
+            ]
         );
     }
 }

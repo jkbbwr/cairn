@@ -190,7 +190,7 @@ impl KernelRuntime {
                         (*frame_ptr).ret = ret_val;
                     }
                 }
-                vc.state = VCoreState::Runnable;
+                vc.set_state(VCoreState::Runnable);
                 self.sync_domain_meta(tidx);
                 self.enqueue_and_wake(tidx, trapped_vidx);
                 Cqe::simple(sqe.user_data, errno::OK, 0)
@@ -304,7 +304,7 @@ impl KernelRuntime {
                     for vi in 0..vcount {
                         if matches!(self.domains[vidx].vcores[vi].state, VCoreState::Parked { .. })
                         {
-                            self.domains[vidx].vcores[vi].state = VCoreState::Runnable;
+                            self.domains[vidx].vcores[vi].set_state(VCoreState::Runnable);
                             self.domains[vidx].vcores[vi]
                                 .ctx
                                 .set_return(errno::ERR_DEADLOCK);

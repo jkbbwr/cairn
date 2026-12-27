@@ -53,10 +53,11 @@ use scheduler::{
 };
 use state::{
     CORE_IDLE_DOMAIN, CORE_STATES, CPU_RUNQUEUES, DomainMemLock, DomainMemState,
-    GLOBAL_QSBR_EPOCH, GLOBAL_RUNNABLE_COUNT, HAS_CONSOLE_WAITERS, IDLE_SCHED_CORES,
-    IPC_STATE, PEER_RING_COUNT, PENDING_QSBR_RECLAIM, PENDING_WAIT_DEADLINES, QUOTAS, SCHED,
-    SCHED_READY, SCHED_WAKE_SEQ, SQPOLL_SLEEPING, STANDALONE_SLAB_PAGES, decrement_global_runnable,
-    domain_meta,
+    GLOBAL_DOORBELL_WAIT_ANY_COUNT, GLOBAL_PENDING_WAIT_ANY_COUNT, GLOBAL_QSBR_EPOCH,
+    GLOBAL_RUNNABLE_COUNT, HAS_CONSOLE_WAITERS, IDLE_SCHED_CORES, IPC_STATE, PEER_RING_COUNT,
+    PENDING_QSBR_RECLAIM, PENDING_WAIT_DEADLINES, QUOTAS, SCHED, SCHED_READY, SCHED_WAKE_SEQ,
+    SQPOLL_SLEEPING, STANDALONE_SLAB_PAGES, VCORE_FAST_DEAD, VCORE_FAST_OTHER, VCORE_FAST_PARKED,
+    VCORE_FAST_RUNNABLE, VCoreFastState, decrement_global_runnable, domain_meta,
 };
 
 /// Strictly lower canonical user VA ceiling valid across Sv39, Sv48, x86_64, and AArch64.
@@ -328,27 +329,8 @@ impl VCoreSysRing {
     }
 
     #[inline]
-    pub(super) fn active_bitmap(&self) -> &'static ActiveBitmap {
-        unsafe { &*(frame::phys_to_virt(self.bitmap_pa) as *const ActiveBitmap) }
-    }
-
-    #[inline]
-    pub(super) fn unread_cqes(&self) -> u32 {
-        let p = unsafe { &*(frame::phys_to_virt(self.prod_pa) as *const ProducerControl) };
-        let c = unsafe { &*(frame::phys_to_virt(self.cons_pa) as *const ConsumerControl) };
-        let tail = c.cq_tail.load(Ordering::Acquire);
-        let head = p.cq_head.load(Ordering::Acquire);
-        tail.wrapping_sub(head)
-    }
-
-    #[inline]
     pub(super) fn rebuild_consumer(&mut self) {
         self.consumer = Self::build_consumer(self.prod_pa, self.cons_pa);
-    }
-
-    #[inline]
-    pub(super) fn owns_frame(&self, pa: PhysAddr) -> bool {
-        self.prod_pa == pa || self.cons_pa == pa || self.bitmap_pa == pa
     }
 }
 
@@ -360,12 +342,92 @@ struct VCoreSlot {
     queued_on: Option<usize>,
     slice_used_ns: u64,
     cap_revoked: bool,
-    sys_ring: Option<VCoreSysRing>,
+    sys_ring: Option<Arc<VCoreFastState>>,
     pending_wait_any: Vec<PendingWaitAny>,
     timer_deadline_ns: Option<(u64, u64)>,
 }
 
+#[inline]
+fn vcore_fast_state_code(state: VCoreState) -> u8 {
+    match state {
+        VCoreState::Runnable => VCORE_FAST_RUNNABLE,
+        VCoreState::Parked { .. } => VCORE_FAST_PARKED,
+        VCoreState::Dead => VCORE_FAST_DEAD,
+        VCoreState::Created | VCoreState::FrozenFault { .. } | VCoreState::Faulted | VCoreState::SyscallTrapped => {
+            VCORE_FAST_OTHER
+        }
+    }
+}
+
 impl VCoreSlot {
+    #[inline]
+    pub(super) fn set_state(&mut self, next: VCoreState) {
+        self.state = next;
+        if let Some(ref fast) = self.sys_ring {
+            fast.state.store(vcore_fast_state_code(next), Ordering::SeqCst);
+        }
+    }
+
+    #[inline]
+    pub(super) fn push_wait_any(&mut self, wait: PendingWaitAny) {
+        let has_db = wait
+            .sources
+            .iter()
+            .any(|s| matches!(s, WaitSource::Doorbell(_)));
+        self.pending_wait_any.push(wait);
+        GLOBAL_PENDING_WAIT_ANY_COUNT.fetch_add(1, Ordering::SeqCst);
+        if has_db {
+            GLOBAL_DOORBELL_WAIT_ANY_COUNT.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some(ref fast) = self.sys_ring {
+            fast.pending_wait_any_count
+                .store(self.pending_wait_any.len() as u32, Ordering::SeqCst);
+        }
+    }
+
+    #[inline]
+    pub(super) fn remove_wait_any(&mut self, idx: usize) -> PendingWaitAny {
+        let removed = self.pending_wait_any.remove(idx);
+        let has_db = removed
+            .sources
+            .iter()
+            .any(|s| matches!(s, WaitSource::Doorbell(_)));
+        GLOBAL_PENDING_WAIT_ANY_COUNT.fetch_sub(1, Ordering::AcqRel);
+        if has_db {
+            GLOBAL_DOORBELL_WAIT_ANY_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
+        if let Some(ref fast) = self.sys_ring {
+            fast.pending_wait_any_count
+                .store(self.pending_wait_any.len() as u32, Ordering::Release);
+        }
+        removed
+    }
+
+    #[inline]
+    pub(super) fn clear_wait_any(&mut self) {
+        if self.pending_wait_any.is_empty() {
+            return;
+        }
+        let total = self.pending_wait_any.len() as u32;
+        let db_count = self
+            .pending_wait_any
+            .iter()
+            .filter(|w| {
+                w.sources
+                    .iter()
+                    .any(|s| matches!(s, WaitSource::Doorbell(_)))
+            })
+            .count() as u32;
+        self.pending_wait_any.clear();
+        GLOBAL_PENDING_WAIT_ANY_COUNT.fetch_sub(total, Ordering::AcqRel);
+        if db_count > 0 {
+            GLOBAL_DOORBELL_WAIT_ANY_COUNT.fetch_sub(db_count, Ordering::AcqRel);
+        }
+        if let Some(ref fast) = self.sys_ring {
+            fast.pending_wait_any_count.store(0, Ordering::Release);
+        }
+    }
+
     #[inline]
     pub(super) fn active_bitmap(&self) -> Option<&'static ActiveBitmap> {
         self.sys_ring.as_ref().map(|sr| sr.active_bitmap())
@@ -388,6 +450,8 @@ struct DoorbellTarget {
     watch_idx: u32,
     watch_gen: u64,
     pending_signals: u64,
+    /// Cached per-VCore fast-path handle for zero-`SCHED` `OP_DOORBELL_RING` delivery.
+    target_fast: Option<Arc<VCoreFastState>>,
 }
 
 #[inline]
@@ -1038,7 +1102,7 @@ impl KernelRuntime {
         let had_deadline = match self.domains[target_idx].vcores.get_mut(vcore_idx) {
             Some(vc) => match vc.state {
                 VCoreState::Parked { deadline_ns, .. } => {
-                    vc.state = VCoreState::Runnable;
+                    vc.set_state(VCoreState::Runnable);
                     deadline_ns > 0
                 }
                 _ => return false,
@@ -1063,6 +1127,7 @@ impl KernelRuntime {
         let Some(sr) = self.domains[dom_idx].vcores[vcore_idx].sys_ring.take() else {
             return;
         };
+        sr.state.store(VCORE_FAST_DEAD, Ordering::SeqCst);
         let qid = self.domains[dom_idx].quota_id;
         let dom_id = self.domains[dom_idx].id;
         let asid = self.domains[dom_idx].vspace_token.asid;
@@ -1112,11 +1177,11 @@ impl KernelRuntime {
         self.remove_from_runqueue(tidx, vidx);
         let running_on = {
             let vc = &mut self.domains[tidx].vcores[vidx];
-            vc.state = VCoreState::Dead;
+            vc.set_state(VCoreState::Dead);
             if cap_revoked {
                 vc.cap_revoked = true;
             }
-            vc.pending_wait_any.clear();
+            vc.clear_wait_any();
             vc.timer_deadline_ns = None;
             vc.running_on
         };
@@ -1614,6 +1679,7 @@ impl KernelRuntime {
         let mut secondary_ring_pages: usize = 0;
         for vc in self.domains[didx].vcores.iter_mut().skip(1) {
             if let Some(sr) = vc.sys_ring.take() {
+                sr.state.store(VCORE_FAST_DEAD, Ordering::SeqCst);
                 self.qsbr.retire(RetiredItem::QuarantinedFrame {
                     phys: sr.prod_pa.0,
                     pages: 1,
@@ -1671,16 +1737,20 @@ impl KernelRuntime {
         let me = crate::arch::current_cpu().cpu_id;
         let was_sqpoll = self.domains[didx].sqpoll_enabled;
         self.domains[didx].sqpoll_enabled = false;
-        // Mark dead and clear futex waiters under Level 2 lock BEFORE tearing down page tables
-        // so any concurrent standalone demand-zero fault fast path immediately aborts.
+        if let Some(meta) = domain_meta(did) {
+            meta.sqpoll_enabled.store(false, Ordering::Release);
+        }
+        // Mark dead and clear futex waiters & doorbell cap mirrors under Level 2 lock BEFORE
+        // tearing down page tables so any concurrent standalone fast path immediately aborts.
         {
             let mut mem = self.domains[didx].mem.lock();
             mem.dead = true;
             mem.futex_waiters.clear();
+            mem.doorbell_caps.clear();
         }
         self.domains[didx].mem.sync_futex_waiter_count(0);
         for vc in &mut self.domains[didx].vcores {
-            vc.pending_wait_any.clear();
+            vc.clear_wait_any();
             vc.timer_deadline_ns = None;
         }
         self.sched_hints_dirty = true;
@@ -1737,7 +1807,7 @@ impl KernelRuntime {
         for vi in 0..vcount {
             self.remove_from_runqueue(didx, vi);
             let vc = &mut self.domains[didx].vcores[vi];
-            vc.state = VCoreState::Dead;
+            vc.set_state(VCoreState::Dead);
             if let Some(cpu) = vc.running_on {
                 if (cpu as usize) < MAX_CPUS {
                     CORE_STATES[cpu as usize]
@@ -2158,18 +2228,24 @@ impl KernelRuntime {
             quota_id,
             telemetry_pa,
             flight_pa,
+            slab_pa,
+            slab_meta,
             DomainMemState {
                 vspace,
                 anon_ranges: vec![(stack_base_va - USER_STACK_GROW_BYTES, stack_base_va)],
                 vma: VmaAllocator::new(),
                 owned_frames,
                 futex_waiters: Vec::new(),
+                doorbell_caps: Vec::new(),
                 dead: false,
                 page_tables_freed: false,
             },
         ));
 
-        let vcore0_sys_ring = VCoreSysRing::new(SYS_PROD_VA, sys_prod_pa, sys_cons_pa, bitmap_pa);
+        let vcore0_sys_ring = Arc::new(VCoreFastState::new(
+            VCoreSysRing::new(SYS_PROD_VA, sys_prod_pa, sys_cons_pa, bitmap_pa),
+            VCORE_FAST_OTHER,
+        ));
         let ctx = UserContext::new(0, stack_top_va, USER_BOOTSTRAP_VA as u64);
         let idx = self.domains.len();
         self.domains.push(Domain {
@@ -2357,12 +2433,12 @@ impl KernelRuntime {
             if let Some(pager_idx) = self.find_domain_idx(pager_id) {
                 if !self.domains[pager_idx].is_dead() {
                     let pager_cookie = self.domains[dom_idx].pager_cookie;
-                    self.domains[dom_idx].vcores[vcore_idx].state = VCoreState::FrozenFault {
+                    self.domains[dom_idx].vcores[vcore_idx].set_state(VCoreState::FrozenFault {
                         far,
                         pc,
                         is_write,
                         is_exec,
-                    };
+                    });
                     self.sync_domain_meta(dom_idx);
                     self.domains[dom_idx]
                         .telemetry()
@@ -2415,7 +2491,7 @@ impl KernelRuntime {
             is_exec
         );
         self.dump_user_fault_state(dom_idx, vcore_idx, pc);
-        self.domains[dom_idx].vcores[vcore_idx].state = VCoreState::Faulted;
+        self.domains[dom_idx].vcores[vcore_idx].set_state(VCoreState::Faulted);
         self.sync_domain_meta(dom_idx);
         if let Some(meta) = domain_meta(dom_id) {
             meta.exit_marker.store(
@@ -2568,7 +2644,7 @@ impl KernelRuntime {
             far
         );
         self.dump_user_fault_state(dom_idx, vcore_idx, elr);
-        self.domains[dom_idx].vcores[vcore_idx].state = VCoreState::Faulted;
+        self.domains[dom_idx].vcores[vcore_idx].set_state(VCoreState::Faulted);
         self.sync_domain_meta(dom_idx);
         if let Some(meta) = domain_meta(dom_id) {
             meta.exit_marker.store(
@@ -2704,7 +2780,7 @@ pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
     rt.domains[init_idx].entry_va = entry_va;
     rt.domains[init_idx].vcores[0].ctx =
         UserContext::new(entry_va, init_sp, USER_BOOTSTRAP_VA as u64);
-    rt.domains[init_idx].vcores[0].state = VCoreState::Runnable;
+    rt.domains[init_idx].vcores[0].set_state(VCoreState::Runnable);
     rt.enqueue_runnable(init_idx, 0);
     rt.sync_domain_meta(init_idx);
     rt.refresh_system_telemetry();

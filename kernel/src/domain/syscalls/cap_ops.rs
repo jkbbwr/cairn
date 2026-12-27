@@ -114,6 +114,9 @@ impl KernelRuntime {
 
         if root_cdt == NO_CDT_NODE {
             let _ = self.domains[domain_idx].cspace.remove(root_cap);
+            self.domains[domain_idx]
+                .mem
+                .unregister_doorbell_cap(root_cap.raw());
             return Cqe::simple(sqe.user_data, 1, 0);
         }
 
@@ -158,6 +161,7 @@ impl KernelRuntime {
                 .step_revoke(&mut job, DEFAULT_REVOKE_QUANTUM, |target| {
                     if let Some(dom) = domains.iter_mut().find(|d| d.id == target.domain_id) {
                         let _ = dom.cspace.remove(target.cap_id);
+                        dom.mem.unregister_doorbell_cap(target.cap_id.raw());
                     }
                     escrow.purge_cdt_node(target.node.0);
                     qsbr.retire(RetiredItem::CdtNode(target.node.0));
@@ -387,6 +391,9 @@ impl KernelRuntime {
         let cap_id = CapId(sqe.cap_or_grant);
         match self.domains[domain_idx].cspace.remove(cap_id) {
             Ok(removed) => {
+                self.domains[domain_idx]
+                    .mem
+                    .unregister_doorbell_cap(cap_id.raw());
                 if removed.cdt_node != NO_CDT_NODE {
                     let _ = self.cdt.close_node(CdtNodeId(removed.cdt_node));
                     self.qsbr.retire(RetiredItem::CdtNode(removed.cdt_node));

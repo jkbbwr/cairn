@@ -48,6 +48,23 @@ const USED_OFF: usize = 0x0400;
 const CMD_OFF: usize = 0x1000;
 const RESP_OFF: usize = 0x2000;
 
+/// Per-command slot stride inside the 4 KiB command region (`0x1000..0x2000`).
+/// Largest pipelined command (`VirtioGpuTransferToHost2d`) is 56 bytes -> 64-byte alignment.
+const PIPE_CMD_STRIDE: usize = 64;
+/// Per-response slot stride inside the 4 KiB response region (`0x2000..0x3000`).
+/// `VirtioGpuCtrlHdr` is 24 bytes -> 32-byte alignment.
+const PIPE_RESP_STRIDE: usize = 32;
+/// Maximum dirty rects pipelined in a single VirtIO `controlq` kick (`2` chains / `4` descs per rect).
+const MAX_PIPELINED_RECTS: usize = QUEUE_SIZE / 4;
+
+const _: () = {
+    assert!(size_of::<VirtioGpuTransferToHost2d>() <= PIPE_CMD_STRIDE);
+    assert!(size_of::<VirtioGpuResourceFlush>() <= PIPE_CMD_STRIDE);
+    assert!(size_of::<VirtioGpuCtrlHdr>() <= PIPE_RESP_STRIDE);
+    assert!(MAX_PIPELINED_RECTS * 2 * PIPE_CMD_STRIDE <= (RESP_OFF - CMD_OFF));
+    assert!(MAX_PIPELINED_RECTS * 2 * PIPE_RESP_STRIDE <= (CTRL_DMA_LEN as usize - RESP_OFF));
+};
+
 #[inline]
 const fn align_up_page(len: u64) -> u64 {
     let mask = (PAGE_SIZE as u64) - 1;
@@ -459,7 +476,9 @@ impl VirtioGpuDriver {
     }
 
     /// Transfers and flushes each disjoint accumulated dirty rectangle to the host display
-    /// (`TRANSFER_TO_HOST_2D` followed by `RESOURCE_FLUSH`).
+    /// (`TRANSFER_TO_HOST_2D` followed by `RESOURCE_FLUSH`), pipelining up to
+    /// [`MAX_PIPELINED_RECTS`] (`4`) transfer+flush pairs (`8` descriptor chains) per single
+    /// VirtIO doorbell kick to minimize VM exits.
     ///
     /// Returns `Ok(())` immediately as a no-op if no pixels have changed since the last flush.
     pub fn present(&mut self) -> Result<(), i64> {
@@ -477,15 +496,80 @@ impl VirtioGpuDriver {
         // Ensure all CPU framebuffer pixel stores are visible to PCIe DMA before submitting.
         dma_wmb();
 
-        for rect in &rects[..count] {
-            let gpu_rect = rect.to_gpu_rect();
-            let offset = ((rect.y as u64) * (self.width as u64) + (rect.x as u64)) * 4;
+        let dma_va = self.transport.dma_va();
+        let dma_iova = self.transport.dma_iova();
+        let xfer_len = size_of::<VirtioGpuTransferToHost2d>() as u32;
+        let flush_len = size_of::<VirtioGpuResourceFlush>() as u32;
+        let resp_len = size_of::<VirtioGpuCtrlHdr>() as u32;
 
-            let transfer = VirtioGpuTransferToHost2d::new(self.resource_id, gpu_rect, offset);
-            Self::exec_nodata(&self.transport, &mut self.controlq, &transfer)?;
+        for chunk in rects[..count].chunks(MAX_PIPELINED_RECTS) {
+            let total_cmds = chunk.len() * 2;
+            unsafe {
+                for (i, rect) in chunk.iter().enumerate() {
+                    let gpu_rect = rect.to_gpu_rect();
+                    let offset = ((rect.y as u64) * (self.width as u64) + (rect.x as u64)) * 4;
 
-            let flush = VirtioGpuResourceFlush::new(self.resource_id, gpu_rect);
-            Self::exec_nodata(&self.transport, &mut self.controlq, &flush)?;
+                    // Chain 2*i: TRANSFER_TO_HOST_2D
+                    let s0 = i * 2;
+                    let cmd0_off = CMD_OFF + s0 * PIPE_CMD_STRIDE;
+                    let resp0_off = RESP_OFF + s0 * PIPE_RESP_STRIDE;
+                    let transfer =
+                        VirtioGpuTransferToHost2d::new(self.resource_id, gpu_rect, offset);
+                    ptr::write_volatile(
+                        dma_va.add(cmd0_off) as *mut VirtioGpuTransferToHost2d,
+                        transfer,
+                    );
+                    ptr::write_bytes(dma_va.add(resp0_off), 0, size_of::<VirtioGpuCtrlHdr>());
+                    let head0 = (s0 * 2) as u16;
+                    self.controlq.write_chain(
+                        head0,
+                        &[
+                            (dma_iova + cmd0_off as u64, xfer_len, 0),
+                            (dma_iova + resp0_off as u64, resp_len, VIRTQ_DESC_F_WRITE),
+                        ],
+                    );
+                    self.controlq.push_avail_staged(head0);
+
+                    // Chain 2*i + 1: RESOURCE_FLUSH (strictly ordered after TRANSFER in controlq)
+                    let s1 = s0 + 1;
+                    let cmd1_off = CMD_OFF + s1 * PIPE_CMD_STRIDE;
+                    let resp1_off = RESP_OFF + s1 * PIPE_RESP_STRIDE;
+                    let flush = VirtioGpuResourceFlush::new(self.resource_id, gpu_rect);
+                    ptr::write_volatile(
+                        dma_va.add(cmd1_off) as *mut VirtioGpuResourceFlush,
+                        flush,
+                    );
+                    ptr::write_bytes(dma_va.add(resp1_off), 0, size_of::<VirtioGpuCtrlHdr>());
+                    let head1 = (s1 * 2) as u16;
+                    self.controlq.write_chain(
+                        head1,
+                        &[
+                            (dma_iova + cmd1_off as u64, flush_len, 0),
+                            (dma_iova + resp1_off as u64, resp_len, VIRTQ_DESC_F_WRITE),
+                        ],
+                    );
+                    self.controlq.push_avail_staged(head1);
+                }
+
+                // Publish all staged descriptor chains and ring the VirtIO doorbell ONCE.
+                self.controlq.commit_avail();
+                self.controlq.notify();
+
+                // Drain all `2 * chunk.len()` completions for this pipelined batch.
+                for _ in 0..total_cmds {
+                    self.controlq.wait_used()?;
+                }
+                dma_rmb();
+
+                for s in 0..total_cmds {
+                    let resp_off = RESP_OFF + s * PIPE_RESP_STRIDE;
+                    let resp =
+                        ptr::read_volatile(dma_va.add(resp_off) as *const VirtioGpuCtrlHdr);
+                    if resp.hdr_type != VIRTIO_GPU_RESP_OK_NODATA {
+                        return Err(errno::ERR_INVAL);
+                    }
+                }
+            }
         }
 
         Ok(())

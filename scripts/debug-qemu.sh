@@ -143,13 +143,13 @@ rm -rf "$ESP_DIR"
 mkdir -p "$ESP_DIR/EFI/BOOT" "$ESP_DIR/boot/limine"
 
 if [[ ! -f "$EXT4_IMG" ]]; then
-    dd if=/dev/zero of="$EXT4_IMG" bs=1048576 count=0 seek=64 status=none
+    dd if=/dev/zero of="$EXT4_IMG" bs=1048576 count=0 seek="${CAIRN_EXT4_MB:-512}" status=none
 fi
 if [[ ! -f "$STORE_IMG" ]]; then
-    dd if=/dev/zero of="$STORE_IMG" bs=1048576 count=0 seek=64 status=none
+    dd if=/dev/zero of="$STORE_IMG" bs=1048576 count=0 seek="${CAIRN_STORE_MB:-512}" status=none
 fi
 if [[ ! -f "$NVME_IMG" ]]; then
-    dd if=/dev/zero of="$NVME_IMG" bs=1048576 count=0 seek=16 status=none
+    dd if=/dev/zero of="$NVME_IMG" bs=1048576 count=0 seek="${CAIRN_NVME_MB:-128}" status=none
 fi
 
 cp "$EFI_SRC" "$ESP_DIR/EFI/BOOT/$EFI_DST"

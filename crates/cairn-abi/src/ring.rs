@@ -473,6 +473,27 @@ impl RingConsumer {
             .fetch_and(!CONSUMER_FLAG_SQ_NOTIFY_ON_EMPTY, Ordering::Release);
     }
 
+    /// Non-destructively peeks the next unconsumed `Sqe` by value (anti-TOCTOU single-fetch)
+    /// without advancing `local_sq_head`. Call [`Self::advance_sq`] once consumed.
+    #[inline]
+    pub fn peek_sqe(&mut self) -> Option<Sqe> {
+        if self.local_sq_head == self.cached_sq_tail {
+            let p = unsafe { self.prod.as_ref() };
+            self.cached_sq_tail = p.sq_tail.load(Ordering::Acquire);
+            if self.local_sq_head == self.cached_sq_tail {
+                return None;
+            }
+        }
+        let idx = (self.local_sq_head & self.sq_mask) as usize;
+        Some(unsafe { self.sq_entries.as_ptr().add(idx).read_volatile() })
+    }
+
+    /// Advances `local_sq_head` by one slot after a [`Self::peek_sqe`] entry is consumed.
+    #[inline]
+    pub fn advance_sq(&mut self) {
+        self.local_sq_head = self.local_sq_head.wrapping_add(1);
+    }
+
     /// Pops one `Sqe` by value into private memory (anti-TOCTOU single-fetch).
     #[inline]
     pub fn pop_sqe(&mut self) -> Option<Sqe> {

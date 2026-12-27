@@ -24,8 +24,8 @@ use crate::sqpoll;
 
 use super::scheduler::wake_sqpoll_core;
 use super::state::{
-    IPC_STATE, NEXT_ENDPOINT_ID, NEXT_SLAB_ID, NEXT_SLAB_SLOT, NEXT_WATCH_GEN,
-    PENDING_WAIT_DEADLINES, QUOTAS, domain_meta,
+    GLOBAL_DOORBELL_WAIT_ANY_COUNT, IPC_STATE, NEXT_ENDPOINT_ID, NEXT_SLAB_ID, NEXT_SLAB_SLOT,
+    NEXT_WATCH_GEN, PENDING_WAIT_DEADLINES, QUOTAS, domain_meta,
 };
 use super::{
     DEFAULT_ESCROW_TTL_NS, DoorbellTarget, KernelRuntime, PEER_RING_LEN,
@@ -51,13 +51,14 @@ impl KernelRuntime {
         let dom_id = self.domains[target_idx].id;
         if was_sqpoll {
             sqpoll::unregister_domain(dom_id);
-            if let Some(sr) = self.domains[target_idx].vcores[0].sys_ring.as_mut() {
-                sr.rebuild_consumer();
+            if let Some(sr) = self.domains[target_idx].vcores[0].sys_ring.as_ref() {
+                sr.lock_ring().rebuild_consumer();
             }
         }
-        if let Some(sr) = self.domains[target_idx].vcores[vidx].sys_ring.as_mut() {
-            let _ = sr.consumer.push_cqe(cqe);
-            sr.consumer.flush_cq();
+        if let Some(sr) = self.domains[target_idx].vcores[vidx].sys_ring.as_ref() {
+            let mut ring = sr.lock_ring();
+            let _ = ring.consumer.push_cqe(cqe);
+            ring.consumer.flush_cq();
         }
         if was_sqpoll && !self.domains[target_idx].is_dead() {
             if let Some(sr) = self.domains[target_idx].vcores[0].sys_ring.as_ref() {
@@ -153,6 +154,11 @@ impl KernelRuntime {
                         return Err(e);
                     }
                 }
+                if kind == CapKind::Doorbell && (rights & cap_rights::SIGNAL) != 0 {
+                    self.domains[domain_idx]
+                        .mem
+                        .register_doorbell_cap(slot.raw(), object_id as usize);
+                }
                 Ok(cdt_node)
             }
             Err(e) => {
@@ -202,6 +208,11 @@ impl KernelRuntime {
         let _ = self.domains[domain_idx].cspace.remove(slot);
         let entry = CapEntry::new(kind, object_id, rights, cdt_node.0);
         self.domains[domain_idx].cspace.insert_at(slot, entry)?;
+        if kind == CapKind::Doorbell && (rights & cap_rights::SIGNAL) != 0 {
+            self.domains[domain_idx]
+                .mem
+                .register_doorbell_cap(slot.raw(), object_id as usize);
+        }
         Ok((slot, cdt_node))
     }
 
@@ -518,6 +529,10 @@ impl KernelRuntime {
 
         let target_dom_id = self.domains[target_idx].id;
         let initial_target_vcore = if target_child { 0 } else { vcore_idx as u32 };
+        let initial_target_fast = self.domains[target_idx]
+            .vcores
+            .get(initial_target_vcore as usize)
+            .and_then(|v| v.sys_ring.clone());
         let slab_va = base_va + (2 * PAGE_SIZE) as u64;
         {
             let mut ipc = IPC_STATE.lock();
@@ -527,12 +542,14 @@ impl KernelRuntime {
                 ipc.peer_rings[ridx].producer_slab_va = slab_va;
                 ipc.doorbells[db_to_prod].target_domain_id = target_dom_id;
                 ipc.doorbells[db_to_prod].target_vcore = initial_target_vcore;
+                ipc.doorbells[db_to_prod].target_fast = initial_target_fast;
             } else {
                 ipc.peer_rings[ridx].consumer_domain_id = Some(target_dom_id);
                 ipc.peer_rings[ridx].consumer_ring_va = base_va;
                 ipc.peer_rings[ridx].consumer_slab_va = slab_va;
                 ipc.doorbells[db_to_cons].target_domain_id = target_dom_id;
                 ipc.doorbells[db_to_cons].target_vcore = initial_target_vcore;
+                ipc.doorbells[db_to_cons].target_fast = initial_target_fast;
             }
         }
         if tap.is_some() {
@@ -593,8 +610,8 @@ impl KernelRuntime {
                     .is_empty();
                 let has_cq_room = self.domains[target_idx].vcores[vidx]
                     .sys_ring
-                    .as_mut()
-                    .is_some_and(|sr| sr.consumer.cq_free_slots() > RESERVED_CTRL_CQ_HEADROOM);
+                    .as_ref()
+                    .is_some_and(|sr| sr.lock_ring().consumer.cq_free_slots() > RESERVED_CTRL_CQ_HEADROOM);
 
                 if (transitioned || has_wait_any) && has_cq_room {
                     let watch_cqe = Cqe::watch(
@@ -606,11 +623,20 @@ impl KernelRuntime {
                     );
                     self.push_system_cqe_vcore(target_idx, vidx, watch_cqe);
                 } else {
+                    if has_wait_any {
+                        let _ = self.poll_vcore_wait_any(
+                            target_idx,
+                            vidx,
+                            crate::arch::monotonic_ns(),
+                        );
+                    }
                     let _ = self.wake_vcore_if_parked(target_idx, vidx);
                 }
             }
         }
-        self.poll_all_wait_any();
+        if GLOBAL_DOORBELL_WAIT_ANY_COUNT.load(Ordering::Acquire) > 0 {
+            self.poll_all_wait_any();
+        }
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 
@@ -644,11 +670,15 @@ impl KernelRuntime {
         }
 
         let dom_id = self.domains[domain_idx].id;
+        let bound_fast = self.domains[domain_idx].vcores[requested_vcore]
+            .sys_ring
+            .clone();
         let mut ipc = IPC_STATE.lock();
         let mut bound = false;
         if let Some(target) = ipc.doorbells.get_mut(db_id) {
             if target.target_domain_id == dom_id {
                 target.target_vcore = requested_vcore as u32;
+                target.target_fast = bound_fast.clone();
                 bound = true;
             }
         }
@@ -672,6 +702,7 @@ impl KernelRuntime {
                 if let Some(target) = ipc.doorbells.get_mut(in_idx) {
                     if target.target_domain_id == dom_id {
                         target.target_vcore = requested_vcore as u32;
+                        target.target_fast = bound_fast;
                         bound = true;
                     }
                 }
@@ -722,6 +753,11 @@ impl KernelRuntime {
         };
 
         let watch_gen = NEXT_WATCH_GEN.fetch_add(1, Ordering::Relaxed);
+        let resolved_vidx = self.domains[tidx].resolve_live_vcore(target_vcore as usize);
+        let target_fast = self.domains[tidx]
+            .vcores
+            .get(resolved_vidx)
+            .and_then(|v| v.sys_ring.clone());
         let db_idx = {
             let mut ipc = IPC_STATE.lock();
             let idx = ipc.doorbells.len();
@@ -731,6 +767,7 @@ impl KernelRuntime {
                 watch_idx,
                 watch_gen,
                 pending_signals: 0,
+                target_fast,
             });
             idx
         };

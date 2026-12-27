@@ -335,12 +335,14 @@ cairn_check_all() {
 cairn_ensure_sparse_disks() {
     local ext4_img="$1"
     local nvme_img="$2"
+    local ext4_mb="${CAIRN_EXT4_MB:-512}"
+    local nvme_mb="${CAIRN_NVME_MB:-128}"
     mkdir -p "$(dirname "$ext4_img")" "$(dirname "$nvme_img")"
     if [[ ! -f "$ext4_img" ]]; then
-        dd if=/dev/zero of="$ext4_img" bs=1048576 count=0 seek=64 status=none
+        dd if=/dev/zero of="$ext4_img" bs=1048576 count=0 seek="$ext4_mb" status=none
     fi
     if [[ ! -f "$nvme_img" ]]; then
-        dd if=/dev/zero of="$nvme_img" bs=1048576 count=0 seek=16 status=none
+        dd if=/dev/zero of="$nvme_img" bs=1048576 count=0 seek="$nvme_mb" status=none
     fi
 }
 
@@ -377,7 +379,7 @@ cairn_needs_store_seed() {
     fi
     local img_bytes expected_bytes
     img_bytes="$(wc -c < "$store_img" | tr -d ' ')"
-    expected_bytes=$(( ${CAIRN_STORE_MB:-64} * 1048576 ))
+    expected_bytes=$(( ${CAIRN_STORE_MB:-512} * 1048576 ))
     if [[ "$img_bytes" -lt "$expected_bytes" ]]; then
         CAIRN_STORE_NEEDS_FORMAT=1
         return 0
@@ -402,7 +404,7 @@ cairn_build_and_seed_stage2() {
     local seed_bin="$5"
     local force_format="${6:-0}"
     local tag="${CAIRN_LOG_TAG:-cairn}"
-    local store_mb="${CAIRN_STORE_MB:-64}"
+    local store_mb="${CAIRN_STORE_MB:-512}"
 
     echo "[$tag] Building Stage-2 userspace + SDK/guest payloads for arch=$arch ($target, profile=$CAIRN_PROFILE)..."
     local stage2_pkg_flags=()
@@ -476,7 +478,7 @@ cairn_seed_store_cli() {
 
     CAIRN_LOG_TAG="${CAIRN_LOG_TAG:-seed-store}"
     CAIRN_PROFILE="${CAIRN_PROFILE:-cairn-slim}"
-    CAIRN_STORE_MB="${CAIRN_STORE_MB:-64}"
+    CAIRN_STORE_MB="${CAIRN_STORE_MB:-512}"
     cairn_resolve_profile
     local target
     target="$(cairn_target_for_arch "$arch")"
@@ -870,7 +872,7 @@ cairn_launch_vm() {
         CAIRN_LOG_TAG="${CAIRN_LOG_TAG:-cairn-sh}"
     fi
     CAIRN_PROFILE="${CAIRN_PROFILE:-cairn-slim}"
-    CAIRN_STORE_MB="${CAIRN_STORE_MB:-64}"
+    CAIRN_STORE_MB="${CAIRN_STORE_MB:-512}"
     CAIRN_SMP="${CAIRN_SMP:-6}"
     CAIRN_MEM="${CAIRN_MEM:-4G}"
 
