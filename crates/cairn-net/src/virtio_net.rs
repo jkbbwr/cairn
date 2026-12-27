@@ -4,6 +4,7 @@
 //! isolation, and split virtqueue management to perform Ethernet frame transmit and
 //! receive over split virtqueues 0 (RX) and 1 (TX), implementing [`NetDevice`].
 
+use core::hint::spin_loop;
 use core::mem::size_of;
 use core::ptr;
 
@@ -12,14 +13,14 @@ use cairn_rt::SystemRing;
 use cairn_virtio::{
     DEFAULT_QUEUE_SIZE, DeviceCfgMode, ProbeConfig, SplitVirtqueue, VIRTQ_DESC_F_WRITE,
     VIRTIO_DEV_NET_MODERN, VIRTIO_DEV_NET_TRANSITIONAL, VirtioPciTransport, VirtqDesc,
-    count_virtio_pci_devices,
+    count_virtio_pci_devices, dma_rmb, dma_wmb,
 };
 
 /// Default non-identity IOVA used for VirtIO-Net DMA mappings.
 pub const DEFAULT_DMA_IOVA: u64 = 0x0000_0000_2800_0000;
 
-/// Size in bytes of the 16-page (64 KiB) contiguous DMA region required by [`VirtioNetDriver`].
-pub const DMA_LEN: u64 = 65536;
+/// Size in bytes of the 32-page (128 KiB) contiguous DMA region required by [`VirtioNetDriver`].
+pub const DMA_LEN: u64 = 128 * 1024;
 
 /// Virtual address stride per PCI BAR slot mapped via `OP_PCI_BAR_MAP`.
 pub const BAR_MAP_STRIDE: u64 = cairn_virtio::BAR_MAP_STRIDE;
@@ -39,11 +40,11 @@ pub const DEFAULT_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 // Feature word 0 bits (feature bits 0..31).
 const VIRTIO_NET_F_MAC_LO: u32 = 1 << 5; // bit 5
 
-// Split virtqueue parameters and 16-page (64 KiB) DMA layout offsets.
+// Split virtqueue parameters and 32-page (128 KiB) DMA layout offsets.
 // Page 0 (0x0000..0x0FFF): RX Virtqueue 0
 // Page 1 (0x1000..0x1FFF): TX Virtqueue 1
 // Pages 2..10 (0x2000..0x9FFF): 16 RX buffers x 2048 bytes each
-// Pages 10..12 (0xA000..0xBFFF): TX staging buffer (2048 bytes)
+// Pages 10..18 (0xA000..0x11FFF): 16 pipelined TX buffers x 2048 bytes each
 const QUEUE_SIZE: usize = DEFAULT_QUEUE_SIZE;
 
 const RX_DESC_OFF: usize = 0x0000;
@@ -55,7 +56,9 @@ const TX_AVAIL_OFF: usize = 0x1200;
 const TX_USED_OFF: usize = 0x1400;
 
 const RX_BUFS_OFF: usize = 0x2000;
-const TX_BUF_OFF: usize = 0xA000;
+const TX_BUFS_OFF: usize = 0xA000;
+#[cfg(test)]
+const TX_BUF_OFF: usize = TX_BUFS_OFF;
 
 /// Abstract Layer-2 Ethernet frame network device implemented by hardware drivers
 /// (such as [`VirtioNetDriver`]) and in-memory loopback transports.
@@ -90,8 +93,8 @@ struct VirtioNetHdr {
 
 const _: () = {
     assert!(size_of::<VirtioNetHdr>() == VIRTIO_NET_HDR_LEN);
-    assert!(RX_BUFS_OFF + QUEUE_SIZE * NET_BUF_SIZE == TX_BUF_OFF);
-    assert!(TX_BUF_OFF + NET_BUF_SIZE <= DMA_LEN as usize);
+    assert!(RX_BUFS_OFF + QUEUE_SIZE * NET_BUF_SIZE == TX_BUFS_OFF);
+    assert!(TX_BUFS_OFF + QUEUE_SIZE * NET_BUF_SIZE <= DMA_LEN as usize);
 };
 
 /// Userspace VirtIO-PCI 1.0 modern network device driver with hardware IOMMU DMA isolation.
@@ -99,6 +102,8 @@ pub struct VirtioNetDriver {
     transport: VirtioPciTransport,
     rx_queue: SplitVirtqueue<QUEUE_SIZE>,
     tx_queue: SplitVirtqueue<QUEUE_SIZE>,
+    tx_in_flight: [bool; QUEUE_SIZE],
+    tx_cursor: usize,
     mac: [u8; 6],
 }
 
@@ -167,6 +172,8 @@ impl VirtioNetDriver {
             transport,
             rx_queue,
             tx_queue,
+            tx_in_flight: [false; QUEUE_SIZE],
+            tx_cursor: 0,
             mac,
         })
     }
@@ -225,35 +232,72 @@ impl VirtioNetDriver {
         Ok((rx_queue, tx_queue, mac))
     }
 
-    /// Transmits a raw Ethernet II frame via TX Virtqueue 1 and waits for TX completion.
+    #[inline]
+    fn reclaim_tx_used(&mut self) {
+        while let Some(elem) = unsafe { self.tx_queue.poll_used() } {
+            let id = elem.id as usize;
+            if id < QUEUE_SIZE {
+                self.tx_in_flight[id] = false;
+            }
+        }
+    }
+
+    fn alloc_tx_slot(&mut self) -> Result<usize, i64> {
+        self.reclaim_tx_used();
+        for offset in 0..QUEUE_SIZE {
+            let slot = (self.tx_cursor + offset) % QUEUE_SIZE;
+            if !self.tx_in_flight[slot] {
+                self.tx_cursor = (slot + 1) % QUEUE_SIZE;
+                return Ok(slot);
+            }
+        }
+        for spins in 0..cairn_virtio::MAX_IO_SPINS {
+            self.reclaim_tx_used();
+            for offset in 0..QUEUE_SIZE {
+                let slot = (self.tx_cursor + offset) % QUEUE_SIZE;
+                if !self.tx_in_flight[slot] {
+                    self.tx_cursor = (slot + 1) % QUEUE_SIZE;
+                    return Ok(slot);
+                }
+            }
+            if spins > 0 && (spins % cairn_virtio::YIELD_EVERY_SPINS) == 0 {
+                let _ = cairn_rt::ring_enter(cairn_rt::enter_flags::YIELD, 0, 0);
+            }
+            spin_loop();
+        }
+        Err(errno::ERR_TIMEOUT)
+    }
+
+    /// Transmits a raw Ethernet II frame via pipelined TX Virtqueue 1 without blocking
+    /// per packet (reclaims completed TX descriptors lazily across 16 TX DMA buffers).
     pub fn send_frame(&mut self, frame: &[u8]) -> Result<(), i64> {
         if frame.is_empty() || frame.len() > MAX_FRAME_LEN {
             return Err(errno::ERR_INVAL);
         }
 
+        let slot = self.alloc_tx_slot()?;
+        let slot_off = TX_BUFS_OFF + slot * NET_BUF_SIZE;
         let dma_va = self.transport.dma_va();
         let dma_iova = self.transport.dma_iova();
 
         unsafe {
-            // Write zeroed 12-byte VirtIO 1.0 net header followed by Ethernet frame bytes.
-            let tx_buf = dma_va.add(TX_BUF_OFF);
-            ptr::write_volatile(tx_buf as *mut VirtioNetHdr, VirtioNetHdr::default());
-            let payload_dst = tx_buf.add(VIRTIO_NET_HDR_LEN);
-            for (i, &b) in frame.iter().enumerate() {
-                ptr::write_volatile(payload_dst.add(i), b);
-            }
+            // Write zeroed 12-byte VirtIO 1.0 net header followed by bulk memcpy of the frame.
+            let tx_buf = dma_va.add(slot_off);
+            ptr::write(tx_buf as *mut VirtioNetHdr, VirtioNetHdr::default());
+            ptr::copy_nonoverlapping(frame.as_ptr(), tx_buf.add(VIRTIO_NET_HDR_LEN), frame.len());
+            dma_wmb();
 
-            // Submit single TX descriptor (index 0) on TX queue 1 and wait for completion.
             self.tx_queue.write_desc(
-                0,
+                slot as u16,
                 VirtqDesc {
-                    addr: dma_iova + TX_BUF_OFF as u64,
+                    addr: dma_iova + slot_off as u64,
                     len: (VIRTIO_NET_HDR_LEN + frame.len()) as u32,
                     flags: 0,
                     next: 0,
                 },
             );
-            self.tx_queue.submit_and_wait(0)?;
+            self.tx_in_flight[slot] = true;
+            self.tx_queue.submit(slot as u16);
         }
 
         Ok(())
@@ -284,9 +328,8 @@ impl VirtioNetDriver {
                 } else {
                     let src_ptr =
                         dma_va.add(RX_BUFS_OFF + desc_id * NET_BUF_SIZE + VIRTIO_NET_HDR_LEN);
-                    for (i, dst) in out[..frame_len].iter_mut().enumerate() {
-                        *dst = ptr::read_volatile(src_ptr.add(i));
-                    }
+                    dma_rmb();
+                    ptr::copy_nonoverlapping(src_ptr, out.as_mut_ptr(), frame_len);
                     Ok(Some(frame_len))
                 }
             } else {
@@ -437,6 +480,8 @@ mod tests {
             transport,
             rx_queue,
             tx_queue,
+            tx_in_flight: [false; QUEUE_SIZE],
+            tx_cursor: 0,
             mac: [0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC],
         }
     }

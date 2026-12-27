@@ -99,11 +99,8 @@ pub(super) fn dispatch_net_sqe<IO: ProcIo>(
             } else if !inflight.acquire(sqe.slot_idx) {
                 Cqe::simple(sqe.user_data, errno::ERR_DUP_SLOT, 0)
             } else {
-                let data_opt = slab
-                    .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
-                    .map(<[u8]>::to_vec);
-                let reply = match data_opt {
-                    Some(data) => match io.net_tcp_send(sys, next_ud, conn_id, &data) {
+                let reply = match slab.slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len) {
+                    Some(data) => match io.net_tcp_send(sys, next_ud, conn_id, data) {
                         Ok(n) => Cqe::simple(sqe.user_data, n as i64, 0),
                         Err(e) => Cqe::simple(sqe.user_data, e, 0),
                     },
@@ -127,11 +124,21 @@ pub(super) fn dispatch_net_sqe<IO: ProcIo>(
             } else if !inflight.acquire(dst_slot) {
                 Cqe::simple(sqe.user_data, errno::ERR_DUP_SLOT, 0)
             } else {
-                let mut tmp = vec![0u8; dst_max];
-                let reply = match io.net_tcp_recv(sys, next_ud, conn_id, max_polls, &mut tmp) {
+                let mut stack_buf = [0u8; 4096];
+                let mut heap_buf = if dst_max > stack_buf.len() {
+                    vec![0u8; dst_max]
+                } else {
+                    alloc::vec::Vec::new()
+                };
+                let dst = if dst_max <= stack_buf.len() {
+                    &mut stack_buf[..dst_max]
+                } else {
+                    &mut heap_buf[..dst_max]
+                };
+                let reply = match io.net_tcp_recv(sys, next_ud, conn_id, max_polls, dst) {
                     Ok(n) => {
                         let n = n.min(dst_max);
-                        if n == 0 || slab.write_from(dst_slot, 0, &tmp[..n]) {
+                        if n == 0 || slab.write_from(dst_slot, 0, &dst[..n]) {
                             Cqe::slab(
                                 sqe.user_data,
                                 n as i64,

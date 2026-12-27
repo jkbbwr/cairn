@@ -64,3 +64,37 @@ pub fn handle_irq() {
     cpu.qsbr_epoch.fetch_add(1, Ordering::Release);
     crate::vdso::update_fallback_mono(super::smp::monotonic_ns());
 }
+
+/// Shortens the current CPU's ARMv8 virtual timer countdown before `wfi` when an active
+/// `OP_WAIT_ANY` / timer deadline is closer than the periodic 10 ms tick.
+///
+/// Clamped to `[50 µs, 10 ms]` so sub-millisecond async wakeups fire accurately without
+/// increasing idle IRQ rate when no short deadline is pending.
+#[inline]
+pub fn arm_timer_deadline(now_ns: u64, deadline_ns: u64) {
+    let tick_interval = TICK_INTERVAL.load(Ordering::Relaxed);
+    if tick_interval == 0 {
+        return;
+    }
+    let delta_ns = deadline_ns.saturating_sub(now_ns).clamp(50_000, 10_000_000);
+    let freq = timer_freq_hz();
+    if freq == 0 {
+        return;
+    }
+    let want_ticks = ((delta_ns as u128 * freq as u128) / 1_000_000_000)
+        .clamp(1, tick_interval as u128) as u64;
+    let cur_tval: i64;
+    unsafe {
+        asm!("mrs {0}, cntv_tval_el0", out(reg) cur_tval, options(nomem, nostack));
+    }
+    if cur_tval > 0 && (want_ticks as i64) < cur_tval {
+        unsafe {
+            asm!(
+                "msr cntv_tval_el0, {0}",
+                "isb",
+                in(reg) want_ticks,
+                options(nomem, nostack)
+            );
+        }
+    }
+}

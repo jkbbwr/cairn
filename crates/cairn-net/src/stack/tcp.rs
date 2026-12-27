@@ -7,7 +7,8 @@ use alloc::vec::Vec;
 use cairn_abi::errno;
 
 use crate::proto::{
-    IP_PROTO_TCP, Ipv4Addr, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader, encode_tcp,
+    ETH_HEADER_LEN, ETH_IPV4, IP_PROTO_TCP, IPV4_HEADER_LEN, Ipv4Addr, TCP_ACK, TCP_FIN,
+    TCP_HEADER_LEN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader, checksum16, transport_checksum,
 };
 use crate::virtio_net::NetDevice;
 
@@ -372,18 +373,60 @@ impl<D: NetDevice> NetStack<D> {
         window: u16,
         payload: &[u8],
     ) -> Result<(), i64> {
-        let seg = encode_tcp(
-            self.config.ip,
-            dst_ip,
-            src_port,
-            dst_port,
-            seq,
-            ack,
-            flags,
-            window,
-            payload,
-        );
-        self.send_ipv4_frame(dst_mac, dst_ip, IP_PROTO_TCP, &seg)
+        let tcp_len = TCP_HEADER_LEN + payload.len();
+        let total_len = ETH_HEADER_LEN + IPV4_HEADER_LEN + tcp_len;
+        if total_len > super::RX_SCRATCH_LEN {
+            return Err(errno::ERR_INVAL);
+        }
+        let src_ip = if dst_ip == Ipv4Addr::LOCALHOST {
+            Ipv4Addr::LOCALHOST
+        } else {
+            self.config.ip
+        };
+        let id = self.next_ip_id();
+        let our_mac = self.mac();
+
+        let mut frame = [0u8; super::RX_SCRATCH_LEN];
+        // Ethernet II header (14 B)
+        frame[0..6].copy_from_slice(&dst_mac);
+        frame[6..12].copy_from_slice(&our_mac);
+        frame[12..14].copy_from_slice(&ETH_IPV4.to_be_bytes());
+        // IPv4 header (20 B)
+        let ip_total = (IPV4_HEADER_LEN + tcp_len) as u16;
+        {
+            let ip = &mut frame[ETH_HEADER_LEN..ETH_HEADER_LEN + IPV4_HEADER_LEN];
+            ip[0] = 0x45;
+            ip[1] = 0;
+            ip[2..4].copy_from_slice(&ip_total.to_be_bytes());
+            ip[4..6].copy_from_slice(&id.to_be_bytes());
+            ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+            ip[8] = 64;
+            ip[9] = IP_PROTO_TCP;
+            ip[10..12].copy_from_slice(&0u16.to_be_bytes());
+            ip[12..16].copy_from_slice(&src_ip.0);
+            ip[16..20].copy_from_slice(&dst_ip.0);
+            let ip_csum = checksum16(ip);
+            ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+        }
+        // TCP header (20 B) + payload
+        let tcp_start = ETH_HEADER_LEN + IPV4_HEADER_LEN;
+        {
+            let tcp = &mut frame[tcp_start..total_len];
+            tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
+            tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+            tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+            tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+            tcp[12] = 0x50; // data offset = 5 (20 bytes)
+            tcp[13] = flags;
+            tcp[14..16].copy_from_slice(&window.to_be_bytes());
+            tcp[16..18].copy_from_slice(&0u16.to_be_bytes());
+            tcp[18..20].copy_from_slice(&0u16.to_be_bytes());
+            tcp[TCP_HEADER_LEN..].copy_from_slice(payload);
+            let tcp_csum = transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, tcp);
+            tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
+        }
+
+        self.transmit_frame(dst_ip, &frame[..total_len])
     }
 
     fn maybe_send_window_update(&mut self, conn_id: usize, prev_wnd: u16) {
@@ -948,6 +991,9 @@ impl<D: NetDevice> NetStack<D> {
     ///
     /// Returns the number of bytes transmitted (`0` if the peer's window is currently full).
     pub fn tcp_send(&mut self, conn_id: usize, data: &[u8]) -> Result<usize, i64> {
+        // Drain any pending ACKs before checking the peer's advertised send window so
+        // in-flight bytes from prior chunks don't stall multi-segment responses.
+        let _ = self.poll_drain(32);
         let now = self.now_tcp_ticks();
         let (mac, dst_ip, sport, dport, mut seq, ack, rcv_wnd, to_send, rto) = {
             let conn = self
@@ -1173,9 +1219,13 @@ impl<D: NetDevice> NetStack<D> {
                 if !conn.rx_buf.is_empty() {
                     let prev_wnd = conn.rcv_wnd();
                     let take = conn.rx_buf.len().min(out.len());
-                    for dst in &mut out[..take] {
-                        *dst = conn.rx_buf.pop_front().unwrap_or(0);
+                    let (head, tail) = conn.rx_buf.as_slices();
+                    let first = take.min(head.len());
+                    out[..first].copy_from_slice(&head[..first]);
+                    if first < take {
+                        out[first..take].copy_from_slice(&tail[..take - first]);
                     }
+                    conn.rx_buf.drain(..take);
                     conn.drain_ooo_contiguous();
                     Some((take, prev_wnd))
                 } else if matches!(
@@ -1195,7 +1245,7 @@ impl<D: NetDevice> NetStack<D> {
                 return Ok(take);
             }
 
-            let _ = self.poll_once()?;
+            let _ = self.poll_drain(32)?;
 
             let taken = if let Some(conn) =
                 self.tcp_conns.get_mut(conn_id).and_then(|s| s.as_mut())
@@ -1203,9 +1253,13 @@ impl<D: NetDevice> NetStack<D> {
                 if !conn.rx_buf.is_empty() {
                     let prev_wnd = conn.rcv_wnd();
                     let take = conn.rx_buf.len().min(out.len());
-                    for dst in &mut out[..take] {
-                        *dst = conn.rx_buf.pop_front().unwrap_or(0);
+                    let (head, tail) = conn.rx_buf.as_slices();
+                    let first = take.min(head.len());
+                    out[..first].copy_from_slice(&head[..first]);
+                    if first < take {
+                        out[first..take].copy_from_slice(&tail[..take - first]);
                     }
+                    conn.rx_buf.drain(..take);
                     conn.drain_ooo_contiguous();
                     Some((take, prev_wnd))
                 } else if matches!(

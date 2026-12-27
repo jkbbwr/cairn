@@ -50,6 +50,7 @@ impl Ipv4Addr {
     pub const UNSPECIFIED: Self = Self([0, 0, 0, 0]);
     pub const BROADCAST: Self = Self([255, 255, 255, 255]);
     pub const LOOPBACK: Self = Self([127, 0, 0, 1]);
+    pub const LOCALHOST: Self = Self::LOOPBACK;
 
     /// Default QEMU user-mode (SLIRP) guest IP address (`10.0.2.15`).
     pub const QEMU_GUEST: Self = Self([10, 0, 2, 15]);

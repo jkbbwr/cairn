@@ -17,11 +17,11 @@ use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use core::ptr;
 
-use cairn_abi::iommu_kind;
+use cairn_abi::{CLOCK_VDSO_MAGIC, ClockVdsoPage, iommu_kind};
 use cairn_net::{DMA_LEN, Ipv4Addr, NetConfig, NetStack, VirtioNetDriver, sha256};
 use cairn_rt::{
     CapId, Cqe, PAGE_SIZE, Sqe, SystemRing, UserBootstrap, enter_flags, errno, opcode, ring_enter,
-    sqe_flags,
+    sqe_clock_vdso_map, sqe_flags,
 };
 use cairn_std::DemandZeroHeap;
 use cairn_svc::{
@@ -236,11 +236,42 @@ fn current_net_info(stack: Option<&NetStack<VirtioNetDriver>>) -> NetInfo {
 
 struct NetState {
     stack: Option<NetStack<VirtioNetDriver>>,
+    vdso_va: usize,
     next_ud: u64,
     domain_id: u32,
     requests_served: u64,
     last_http_id: u64,
     last_http_body: Vec<u8>,
+}
+
+/// Reads monotonic milliseconds from the read-only Clock vDSO page (zero-syscall, ~2 ns),
+/// falling back to `OP_SYS_INFO(3)` if the vDSO page was not mapped.
+#[inline]
+fn monotonic_ms(vdso_va: usize, sys: &mut SystemRing, next_ud: &mut u64) -> Option<u64> {
+    if vdso_va != 0 {
+        let page = unsafe { &*(vdso_va as *const ClockVdsoPage) };
+        if let Some(ns) = page.read_mono_ns() {
+            return Some(ns / 1_000_000);
+        }
+    }
+    sys.submit_sync(Sqe {
+        opcode: opcode::OP_SYS_INFO,
+        user_data: bump_ud(next_ud),
+        args: [3, 0, 0, 0],
+        ..Sqe::default()
+    })
+    .ok()
+    .filter(|c| c.result >= 0)
+    .map(|c| c.aux64 / 1_000_000)
+}
+
+#[inline]
+fn sync_stack_clock(st: &mut NetState, sys: &mut SystemRing) {
+    if let Some(now_ms) = monotonic_ms(st.vdso_va, sys, &mut st.next_ud) {
+        if let Some(net) = st.stack.as_mut() {
+            net.set_monotonic_ms(now_ms);
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -286,8 +317,23 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
     }
 
+    // Map the kernel's read-only Clock vDSO page so TCP RTT/RTO/TIME_WAIT timers run on
+    // real monotonic milliseconds (~2 ns read, zero syscall overhead, zero spurious poll-tick RTOs).
+    let vdso_va = match sys.submit_sync(sqe_clock_vdso_map(0, bump_ud(&mut next_ud))) {
+        Ok(cqe) if cqe.result >= 0 && cqe.aux64 != 0 => {
+            let va = cqe.aux64 as usize;
+            let page = unsafe { &*(va as *const ClockVdsoPage) };
+            if page.magic == CLOCK_VDSO_MAGIC {
+                va
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    };
+
     // 3. Probe and initialize VirtIO-PCI modern NIC behind an isolated hardware IommuDomain.
-    let stack = match VirtioNetDriver::probe_and_init(
+    let mut stack = match VirtioNetDriver::probe_and_init(
         &mut sys,
         &mut next_ud,
         BAR_MAP_BASE_VA,
@@ -297,9 +343,16 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         Ok(drv) => Some(NetStack::new(drv, NetConfig::qemu_slirp())),
         Err(_) => None,
     };
+    if let (Some(net), Some(now_ms)) = (
+        stack.as_mut(),
+        monotonic_ms(vdso_va, &mut sys, &mut next_ud),
+    ) {
+        net.set_monotonic_ms(now_ms);
+    }
 
     let mut state = NetState {
         stack,
+        vdso_va,
         next_ud,
         domain_id: boot.domain_id,
         requests_served: 0,
@@ -312,15 +365,11 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         active_bitmap,
         &mut state,
         |_st, _idx| {},
-        |st, _sys| {
-            // Service any pending inbound Ethernet frames (ARP, ICMP, TCP, UDP).
+        |st, sys| {
+            // Update real monotonic clock and drain inbound Ethernet frames in one burst.
+            sync_stack_clock(st, sys);
             if let Some(net) = st.stack.as_mut() {
-                for _ in 0..8 {
-                    match net.poll_once() {
-                        Ok(true) => {}
-                        _ => break,
-                    }
-                }
+                let _ = net.poll_drain(32);
             }
         },
         |sqe, slab, inflight| {
@@ -359,6 +408,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         },
         |op| op == net_op::SHUTDOWN,
         |st, srv, sys, sqe, err| {
+            sync_stack_clock(st, sys);
             let mut is_shutdown = false;
             let reply = match sqe.opcode {
                 net_op::INFO => {
@@ -654,7 +704,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                         Some(net) => {
                             let mut accepted = None;
                             for attempt in 0..=max_polls {
-                                let _ = net.poll_once();
+                                let _ = net.poll_drain(32);
                                 if let Some(cid) = net.tcp_accept(port) {
                                     accepted = Some(cid);
                                     break;

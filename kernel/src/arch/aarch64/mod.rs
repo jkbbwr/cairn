@@ -31,7 +31,7 @@ pub use smp::{
     monotonic_ns, online_cpu_count, send_ipi, start_secondary_cpus, tlb_shootdown_all,
     tlb_shootdown_asid,
 };
-pub use timer::timer_freq_hz;
+pub use timer::{arm_timer_deadline, timer_freq_hz};
 pub use uart::{console_read_byte, console_write_byte};
 
 /// `CPACR_EL1` FP/SIMD & SVE trap-control bitfields (ARMv8-A D13.2.29).

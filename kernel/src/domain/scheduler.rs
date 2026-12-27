@@ -717,6 +717,10 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                     continue;
                 }
                 let idle_start_ns = crate::arch::monotonic_ns();
+                let next_deadline = PENDING_WAIT_DEADLINES.load(Ordering::Acquire);
+                if next_deadline != u64::MAX {
+                    crate::arch::arm_timer_deadline(idle_start_ns, next_deadline);
+                }
                 crate::arch::enable_interrupts();
                 crate::arch::wait_for_interrupt();
                 IDLE_SCHED_CORES.fetch_and(!(1u64 << cpu_idx), Ordering::AcqRel);
@@ -803,6 +807,10 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                     continue;
                 }
                 let idle_start_ns = crate::arch::monotonic_ns();
+                let next_deadline = PENDING_WAIT_DEADLINES.load(Ordering::Acquire);
+                if next_deadline != u64::MAX {
+                    crate::arch::arm_timer_deadline(idle_start_ns, next_deadline);
+                }
                 crate::arch::enable_interrupts();
                 crate::arch::wait_for_interrupt();
                 IDLE_SCHED_CORES.fetch_and(!(1u64 << cpu_idx), Ordering::AcqRel);
@@ -1149,6 +1157,10 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 continue;
             }
             let idle_start_ns = crate::arch::monotonic_ns();
+            let next_deadline = PENDING_WAIT_DEADLINES.load(Ordering::Acquire);
+            if next_deadline != u64::MAX {
+                crate::arch::arm_timer_deadline(idle_start_ns, next_deadline);
+            }
             crate::arch::enable_interrupts();
             crate::arch::wait_for_interrupt();
             IDLE_SCHED_CORES.fetch_and(!(1u64 << cpu_idx), Ordering::AcqRel);

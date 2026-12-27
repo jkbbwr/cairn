@@ -90,7 +90,7 @@ async fn fast_read(
     idle_deadline_ns: Option<u64>,
 ) -> ReadStatus {
     let mut quick_yields: u32 = 0;
-    let mut backoff_ns: u64 = 200_000; // 200 us
+    let mut backoff_ns: u64 = 80_000; // 80 us (honored by high-res one-shot timer)
     loop {
         match stream.try_read(buf) {
             Ok(0) => return ReadStatus::Eof,
@@ -101,12 +101,12 @@ async fn fast_read(
                 {
                     return ReadStatus::Timeout;
                 }
-                if quick_yields < 2 {
+                if quick_yields < 8 {
                     quick_yields += 1;
                     task::yield_now().await;
                 } else {
                     task::sleep_ns(backoff_ns).await;
-                    backoff_ns = (backoff_ns * 2).min(1_000_000);
+                    backoff_ns = (backoff_ns * 2).min(500_000);
                 }
             }
             Err(_) => return ReadStatus::Error,
@@ -114,29 +114,36 @@ async fn fast_read(
     }
 }
 
-/// Coalesced async write: transmits responses up to 4 KiB in a single IPC call without
-/// unnecessary yields, and yields cooperatively between 4 KiB chunks on larger bodies.
+/// Coalesced async write: blasts multi-chunk responses directly into the pipelined
+/// VirtIO-net TX ring, yielding cooperatively if the peer TCP window temporarily fills.
 async fn fast_write_all(stream: &mut net::TcpStream, mut buf: &[u8]) -> Result<()> {
-    let mut backoff_ns: u64 = 150_000;
+    let mut quick_yields: u32 = 0;
+    let mut backoff_ns: u64 = 80_000;
     while !buf.is_empty() {
         let chunk = &buf[..buf.len().min(IPC_WRITE_CHUNK)];
         match stream.write(chunk) {
             Ok(0) => {
-                task::yield_now().await;
-                task::sleep_ns(backoff_ns).await;
-                backoff_ns = (backoff_ns * 2).min(1_000_000);
-            }
-            Ok(n) => {
-                backoff_ns = 150_000;
-                buf = &buf[n..];
-                if !buf.is_empty() {
+                if quick_yields < 16 {
+                    quick_yields += 1;
                     task::yield_now().await;
+                } else {
+                    task::sleep_ns(backoff_ns).await;
+                    backoff_ns = (backoff_ns * 2).min(500_000);
                 }
             }
+            Ok(n) => {
+                quick_yields = 0;
+                backoff_ns = 80_000;
+                buf = &buf[n..];
+            }
             Err(Error::Errno(e)) if e == errno::ERR_AGAIN || e == errno::ERR_TIMEOUT => {
-                task::yield_now().await;
-                task::sleep_ns(backoff_ns).await;
-                backoff_ns = (backoff_ns * 2).min(1_000_000);
+                if quick_yields < 16 {
+                    quick_yields += 1;
+                    task::yield_now().await;
+                } else {
+                    task::sleep_ns(backoff_ns).await;
+                    backoff_ns = (backoff_ns * 2).min(500_000);
+                }
             }
             Err(err) => return Err(err),
         }
@@ -882,23 +889,29 @@ async fn main() -> cairn::Result<()> {
     );
     io::flush();
 
-    let mut idle_backoff_ns: u64 = 150_000; // 150 us
+    let mut idle_backoff_ns: u64 = 100_000; // 100 us
+    let mut last_stdin_check_ns: u64 = 0;
+    const STDIN_POLL_INTERVAL_NS: u64 = 25_000_000; // 25 ms
     loop {
-        if let Some(b) = io::read_byte()
-            && matches!(b, b'q' | b'Q' | 0x03)
-        {
-            println!("httpd: stopped");
-            io::flush();
-            break;
+        let now_ns = time::now_ns();
+        if now_ns.saturating_sub(last_stdin_check_ns) >= STDIN_POLL_INTERVAL_NS {
+            last_stdin_check_ns = now_ns;
+            if let Some(b) = io::read_byte()
+                && matches!(b, b'q' | b'Q' | 0x03)
+            {
+                println!("httpd: stopped");
+                io::flush();
+                break;
+            }
         }
 
         // Drain all ready connections in a tight burst without sleeping between accepts.
         let mut accepted_any = false;
         for _ in 0..ACCEPT_BURST_MAX {
-            match listener.accept_timeout(1) {
+            match listener.accept_timeout(0) {
                 Ok((stream, peer_ip, peer_port)) => {
                     accepted_any = true;
-                    idle_backoff_ns = 150_000;
+                    idle_backoff_ns = 100_000;
                     let handle =
                         task::spawn(handle_client(stream, peer_ip, peer_port, state.clone()));
                     if state.once {
@@ -913,13 +926,11 @@ async fn main() -> cairn::Result<()> {
         if accepted_any {
             task::yield_now().await;
         } else if state.active_conns.get() > 0 {
-            // While connections are active, yield first so connection tasks get full throughput,
-            // then sleep briefly before re-checking for newly arriving connections.
             task::yield_now().await;
-            task::sleep_ns(500_000).await;
+            task::sleep_ns(150_000).await;
         } else {
             task::sleep_ns(idle_backoff_ns).await;
-            idle_backoff_ns = (idle_backoff_ns * 2).min(2_000_000);
+            idle_backoff_ns = (idle_backoff_ns * 2).min(1_000_000);
         }
     }
 

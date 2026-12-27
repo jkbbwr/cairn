@@ -15,10 +15,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use cairn_crypto::Sha256;
 
 use crate::proto::{
-    ARP_OP_REPLY, ARP_OP_REQUEST, ArpPacket, ETH_ARP, ETH_IPV4, EthHeader, ICMP_ECHO_REPLY,
-    ICMP_ECHO_REQUEST, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, Ipv4Addr, MAC_BROADCAST,
-    NetConfig, encode_eth, encode_icmp_echo, encode_ipv4, parse_icmp_echo, parse_ipv4, parse_tcp,
-    parse_udp,
+    ARP_OP_REPLY, ARP_OP_REQUEST, ArpPacket, ETH_ARP, ETH_HEADER_LEN, ETH_IPV4, EthHeader,
+    ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_HEADER_LEN,
+    Ipv4Addr, MAC_BROADCAST, NetConfig, checksum16, encode_eth, encode_icmp_echo, parse_icmp_echo,
+    parse_ipv4, parse_tcp, parse_udp,
 };
 use crate::virtio_net::NetDevice;
 
@@ -28,6 +28,7 @@ use tcp::TcpConn;
 use udp_dns::UdpDatagram;
 
 const RX_SCRATCH_LEN: usize = 2048;
+const MAX_LOOPBACK_FRAMES: usize = 128;
 const MAX_UDP_INBOX: usize = 64;
 const MAX_ICMP_REPLIES: usize = 32;
 const MAX_ARP_ENTRIES: usize = 64;
@@ -56,6 +57,7 @@ pub struct NetStack<D: NetDevice> {
     wall_clock_unix_secs: u64,
     icmp_replies: VecDeque<(Ipv4Addr, u16, u16)>,
     udp_inbox: VecDeque<UdpDatagram>,
+    loopback_rx: VecDeque<Vec<u8>>,
     tcp_listeners: Vec<u16>,
     tcp_conns: Vec<Option<TcpConn>>,
 }
@@ -93,6 +95,7 @@ impl<D: NetDevice> NetStack<D> {
             wall_clock_unix_secs: DEFAULT_WALL_CLOCK_UNIX_SECS,
             icmp_replies: VecDeque::new(),
             udp_inbox: VecDeque::new(),
+            loopback_rx: VecDeque::new(),
             tcp_listeners: Vec::new(),
             tcp_conns: Vec::new(),
         }
@@ -232,6 +235,24 @@ impl<D: NetDevice> NetStack<D> {
         if xid == 0 { 0xCA1A_2131 } else { xid }
     }
 
+    #[inline]
+    pub(super) fn is_local_loopback(&self, dst_ip: Ipv4Addr) -> bool {
+        dst_ip == Ipv4Addr::LOCALHOST || dst_ip == self.config.ip
+    }
+
+    #[inline]
+    pub(super) fn transmit_frame(&mut self, dst_ip: Ipv4Addr, frame: &[u8]) -> Result<(), i64> {
+        if self.is_local_loopback(dst_ip) {
+            if self.loopback_rx.len() >= MAX_LOOPBACK_FRAMES {
+                self.loopback_rx.pop_front();
+            }
+            self.loopback_rx.push_back(frame.to_vec());
+            Ok(())
+        } else {
+            self.device.send_frame(frame)
+        }
+    }
+
     pub(super) fn send_ipv4_frame_from(
         &mut self,
         dst_mac: [u8; 6],
@@ -240,10 +261,35 @@ impl<D: NetDevice> NetStack<D> {
         protocol: u8,
         payload: &[u8],
     ) -> Result<(), i64> {
+        let total_len = ETH_HEADER_LEN + IPV4_HEADER_LEN + payload.len();
+        if total_len > RX_SCRATCH_LEN {
+            return Err(cairn_abi::errno::ERR_INVAL);
+        }
         let id = self.next_ip_id();
-        let ip_pkt = encode_ipv4(src_ip, dst_ip, protocol, id, payload);
-        let frame = encode_eth(dst_mac, self.mac(), ETH_IPV4, &ip_pkt);
-        self.device.send_frame(&frame)
+        let our_mac = self.mac();
+        let mut frame = [0u8; RX_SCRATCH_LEN];
+        // Ethernet II header (14 B)
+        frame[0..6].copy_from_slice(&dst_mac);
+        frame[6..12].copy_from_slice(&our_mac);
+        frame[12..14].copy_from_slice(&ETH_IPV4.to_be_bytes());
+        // IPv4 header (20 B)
+        let ip_total = (IPV4_HEADER_LEN + payload.len()) as u16;
+        let ip = &mut frame[ETH_HEADER_LEN..ETH_HEADER_LEN + IPV4_HEADER_LEN];
+        ip[0] = 0x45;
+        ip[1] = 0;
+        ip[2..4].copy_from_slice(&ip_total.to_be_bytes());
+        ip[4..6].copy_from_slice(&id.to_be_bytes());
+        ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // Don't Fragment
+        ip[8] = 64;
+        ip[9] = protocol;
+        ip[10..12].copy_from_slice(&0u16.to_be_bytes());
+        ip[12..16].copy_from_slice(&src_ip.0);
+        ip[16..20].copy_from_slice(&dst_ip.0);
+        let csum = checksum16(ip);
+        ip[10..12].copy_from_slice(&csum.to_be_bytes());
+        // Payload
+        frame[ETH_HEADER_LEN + IPV4_HEADER_LEN..total_len].copy_from_slice(payload);
+        self.transmit_frame(dst_ip, &frame[..total_len])
     }
 
     fn send_ipv4_frame(
@@ -256,26 +302,53 @@ impl<D: NetDevice> NetStack<D> {
         self.send_ipv4_frame_from(dst_mac, self.config.ip, dst_ip, protocol, payload)
     }
 
-    /// Polls the underlying [`NetDevice`] for a single incoming Ethernet frame and
-    /// processes ARP, IPv4, ICMP, UDP, TCP state transitions, and TCP retransmission timers.
+    /// Polls the underlying [`NetDevice`] (and local loopback queue) for a single incoming
+    /// Ethernet frame and processes ARP, IPv4, ICMP, UDP, TCP state transitions, and TCP
+    /// retransmission timers.
     ///
     /// Returns `Ok(true)` if a frame was received and processed, or `Ok(false)` if idle.
     pub fn poll_once(&mut self) -> Result<bool, i64> {
         self.poll_ticks = self.poll_ticks.wrapping_add(1);
+        let got = self.poll_one_frame()?;
+        self.tcp_retransmit_tick();
+        Ok(got)
+    }
+
+    /// Drains up to `max_frames` queued incoming Ethernet frames (local loopback + NIC RX
+    /// ring) in a single burst, running TCP retransmission timers once at the end.
+    pub fn poll_drain(&mut self, max_frames: usize) -> Result<usize, i64> {
+        self.poll_ticks = self.poll_ticks.wrapping_add(1);
+        let mut drained = 0usize;
+        let limit = max_frames.max(1);
+        while drained < limit {
+            if !self.poll_one_frame()? {
+                break;
+            }
+            drained += 1;
+        }
+        self.tcp_retransmit_tick();
+        Ok(drained)
+    }
+
+    fn poll_one_frame(&mut self) -> Result<bool, i64> {
         let mut buf = [0u8; RX_SCRATCH_LEN];
-        let Some(len) = self.device.recv_frame(&mut buf)? else {
-            self.tcp_retransmit_tick();
-            return Ok(false);
+        let len = if let Some(lo_frame) = self.loopback_rx.pop_front() {
+            let n = lo_frame.len().min(RX_SCRATCH_LEN);
+            buf[..n].copy_from_slice(&lo_frame[..n]);
+            n
+        } else {
+            let Some(n) = self.device.recv_frame(&mut buf)? else {
+                return Ok(false);
+            };
+            n
         };
         let frame = &buf[..len];
         let Some((eth, eth_payload)) = EthHeader::parse(frame) else {
-            self.tcp_retransmit_tick();
             return Ok(true);
         };
 
         let our_mac = self.mac();
         if eth.dst != our_mac && eth.dst != MAC_BROADCAST {
-            self.tcp_retransmit_tick();
             return Ok(true);
         }
 
@@ -318,6 +391,7 @@ impl<D: NetDevice> NetStack<D> {
                         && u16::from_be_bytes([ip_payload[2], ip_payload[3]])
                             == crate::dhcp::DHCP_CLIENT_PORT;
                     if ip.dst == self.config.ip
+                        || ip.dst == Ipv4Addr::LOCALHOST
                         || ip.dst == Ipv4Addr::BROADCAST
                         || is_unicast_dhcp_reply
                     {
@@ -375,7 +449,6 @@ impl<D: NetDevice> NetStack<D> {
             _ => {}
         }
 
-        self.tcp_retransmit_tick();
         Ok(true)
     }
 }

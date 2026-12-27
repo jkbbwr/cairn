@@ -990,7 +990,7 @@ impl KernelRuntime {
         if (iova & 0xFFF) != 0
             || (user_va & 0xFFF) != 0
             || (len & 0xFFF) != 0
-            || !(4096..=65536).contains(&len)
+            || !(4096..=(2 * 1024 * 1024)).contains(&len)
             || iova.checked_add(len).is_none()
             || user_va.checked_add(len).is_none()
         {
@@ -1107,7 +1107,7 @@ impl KernelRuntime {
         let len = sqe.args[1];
         if (iova & 0xFFF) != 0
             || (len & 0xFFF) != 0
-            || !(4096..=65536).contains(&len)
+            || !(4096..=(2 * 1024 * 1024)).contains(&len)
             || iova.checked_add(len).is_none()
         {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);

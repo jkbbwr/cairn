@@ -438,13 +438,13 @@ try:
 
         # Small settle delay, then pace one character per 60ms while draining serial redraws
         # so cairn-sh finishes each line-editor render and never drops a UART RX byte.
-        time.sleep(0.25)
+        time.sleep(0.5)
         fd = qemu_proc.stdout.fileno()
         cmd_bytes = b"httpd 8080 --quiet\r"
         for b in cmd_bytes:
             qemu_proc.stdin.write(bytes([b]))
             qemu_proc.stdin.flush()
-            char_deadline = time.monotonic() + 0.06
+            char_deadline = time.monotonic() + 0.08
             while True:
                 rem = char_deadline - time.monotonic()
                 if rem <= 0:

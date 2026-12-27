@@ -389,7 +389,7 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
         // - When `interactive == true`, active if the child has not polled `READ_STDIN`
         //   within `CTRL_C_STDIN_GRACE_NS` (500 ms), so TUIs like `edit`/`top` continue
         //   receiving `0x03` directly while stuck/non-interactive loops are killed cleanly.
-        if (loop_iters & 15) == 0 {
+        if (loop_iters & 255) == 0 {
             let allow_preempt = !interactive
                 || monotonic_ns(sys, next_ud).saturating_sub(last_stdin_ns)
                     >= CTRL_C_STDIN_GRACE_NS;

@@ -36,6 +36,10 @@ pub use smp::{
 };
 pub use vspace::map_kernel_mmio_region;
 
+/// No-op timer deadline hint on x86_64 (periodic Local APIC timer stays active).
+#[inline]
+pub fn arm_timer_deadline(_now_ns: u64, _deadline_ns: u64) {}
+
 /// Microarchitectural speculation/serialization barrier executed on trust-tier transitions.
 #[inline]
 pub fn cross_tier_barrier() {

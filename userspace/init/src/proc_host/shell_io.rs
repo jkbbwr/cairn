@@ -688,7 +688,7 @@ impl ProcIo for ShellProcIo<'_> {
         max_polls: u32,
     ) -> Result<(u32, [u8; 4], u16), i64> {
         if let Some((svc, _, _)) = self.net_svc.as_mut() {
-            let polls = max_polls.clamp(1, 200_000);
+            let polls = max_polls.min(200_000);
             return match svc.tcp_accept(sys, port, polls)? {
                 Some(acc) => Ok((acc.conn_id, acc.peer_ip, acc.peer_port)),
                 None => Err(errno::ERR_AGAIN),

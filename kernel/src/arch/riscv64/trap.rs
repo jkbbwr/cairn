@@ -393,6 +393,30 @@ pub fn pop_pending_external_irq() -> Option<u32> {
     None
 }
 
+/// Shortens the current hart's SBI timer compare before `wfi` when an active timer or
+/// `OP_WAIT_ANY` deadline is closer than the periodic 10 ms tick.
+#[inline]
+pub fn arm_timer_deadline(now_ns: u64, deadline_ns: u64) {
+    let tick_interval = TICK_INTERVAL.load(Ordering::Relaxed);
+    if tick_interval == 0 {
+        return;
+    }
+    let delta_ns = deadline_ns.saturating_sub(now_ns).clamp(50_000, 10_000_000);
+    let freq = super::cpu::timer_freq_hz();
+    if freq == 0 {
+        return;
+    }
+    let want_ticks = ((delta_ns as u128 * freq as u128) / 1_000_000_000)
+        .clamp(1, tick_interval as u128) as u64;
+    if want_ticks < tick_interval {
+        let now_ticks: u64;
+        unsafe {
+            asm!("rdtime {0}", out(reg) now_ticks, options(nomem, nostack));
+        }
+        super::sbi::set_timer(now_ticks.wrapping_add(want_ticks));
+    }
+}
+
 /// Claims, records/masks, and completes a Supervisor External Interrupt from PLIC Context 1.
 pub fn handle_external_irq() {
     let cpu = super::cpu::current_cpu();

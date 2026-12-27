@@ -79,6 +79,9 @@ impl<D: NetDevice> NetStack<D> {
         if target_ip == Ipv4Addr::BROADCAST {
             return Ok(MAC_BROADCAST);
         }
+        if self.is_local_loopback(target_ip) {
+            return Ok(self.mac());
+        }
         let next_hop = self.config.next_hop(target_ip);
         if let Some(mac) = self.arp_lookup(next_hop) {
             return Ok(mac);
