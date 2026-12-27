@@ -13,6 +13,7 @@ mod kmsg;
 mod mm;
 mod rng;
 mod sqpoll;
+mod topple;
 mod vdso;
 
 use core::panic::PanicInfo;
@@ -103,7 +104,7 @@ fn boot_common(info: boot::BootInfo) -> ! {
     #[cfg(not(feature = "direct-boot"))]
     {
         let kaslr_slide = info.kernel_virt_base.wrapping_sub(0xffff_ffff_8000_0000);
-        kprintln!(
+        kbootln!(
             "[boot] Limine rev3={} HHDM={:#018x} kbase={:#018x} kaslr_slide={:#x} RAM={}MiB modules={}",
             boot::BASE_REVISION.is_supported(),
             info.hhdm_offset,
@@ -121,7 +122,7 @@ fn boot_common(info: boot::BootInfo) -> ! {
 
     #[cfg(feature = "direct-boot")]
     {
-        kprintln!(
+        kbootln!(
             "[boot] {} HHDM={:#018x} kbase={:#018x} kphys={:#x} RAM={}MiB modules={} cmdline=\"{}\"",
             info.bootloader,
             info.hhdm_offset,
@@ -142,8 +143,15 @@ fn boot_common(info: boot::BootInfo) -> ! {
     } else {
         2048
     };
-    let _heap_bytes = mm::heap::init(heap_pages);
+    let heap_bytes = mm::heap::init(heap_pages);
     verify_2m_huge_page_support();
+    let (total_frames, free_frames) = mm::frame::stats();
+    kbootln!(
+        "[mm  ] buddy allocator ready ({}/{} frames free, heap={}KiB, 2MiB huge-pages OK)",
+        free_frames,
+        total_frames,
+        heap_bytes / 1024
+    );
 
     arch::init_irq_and_timer();
     hw::init(info.dtb_addr, info.rsdp_addr);
@@ -156,11 +164,12 @@ fn boot_common(info: boot::BootInfo) -> ! {
         ^ hw::rtc::read_wall_clock_unix_secs();
     rng::init(boot_seed);
     vdso::init();
+    kbootln!("[rng ] CSPRNG seeded; clock vDSO & timer ({} Hz) active", arch::timer_freq_hz());
     let started_aps = arch::start_secondary_cpus(domain::ap_main);
     let online = arch::online_cpu_count();
     let sched_cores = if online >= 2 { online - 1 } else { 1 };
     let sqpoll_cores = if online >= 2 { 1 } else { 0 };
-    kprintln!(
+    kbootln!(
         "[smp ] online_cpus={} (aps={}, vcore_sched_cores={}, sqpoll_cores={})",
         online,
         started_aps,
@@ -171,15 +180,23 @@ fn boot_common(info: boot::BootInfo) -> ! {
     #[cfg(not(feature = "direct-boot"))]
     {
         let init_elf = boot::find_module("init.elf").expect("missing Limine module init.elf");
+        kbootln!(
+            "[boot] handing off to root supervisor init.elf ({} KiB)",
+            init_elf.len() / 1024
+        );
         domain::boot_root_supervisor(init_elf);
     }
 
     #[cfg(feature = "direct-boot")]
     {
         if let Some(init_elf) = boot::find_module("init.elf") {
+            kbootln!(
+                "[boot] handing off to root supervisor init.elf ({} KiB)",
+                init_elf.len() / 1024
+            );
             domain::boot_root_supervisor(init_elf);
         }
-        kprintln!("[boot] no init.elf in -initrd; direct kernel bring-up complete");
+        kbootln!("[boot] no init.elf in -initrd; direct kernel bring-up complete");
         arch::shutdown_with_code(0);
     }
 }
@@ -213,7 +230,5 @@ pub extern "C" fn kmain_direct(
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    arch::disable_interrupts();
-    kprintln!("\n[KERNEL PANIC] {}", info);
-    arch::shutdown_with_code(1);
+    topple::on_panic(info)
 }

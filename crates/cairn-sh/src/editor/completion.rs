@@ -38,7 +38,7 @@ const DEFAULT_INITRD_BINS: &[&str] = &[
 ];
 
 /// Well-known standalone external userspace tools always offered in command-position Tab completion.
-const EXTERNAL_TOOL_PROGRAMS: &[&str] = &["ssh", "curl", "nc", "dig", "tar", "hexdump", "play"];
+const EXTERNAL_TOOL_PROGRAMS: &[&str] = &["ssh", "curl", "nc", "dig", "tar", "hexdump", "play", "tracker"];
 
 /// Default mounted filesystem paths offered for `ls`, `cat`, `cd`, `use`, and `hexdump` completion.
 const DEFAULT_FS_PATHS: &[&str] = &["/", "/boot", "/boot/limine", "/EFI", "/ext4"];

@@ -231,6 +231,8 @@ pub mod fb_spawn_app {
     pub const MONITOR: u32 = 2;
     /// Spawn an independent graphical analog/digital clock & stopwatch widget (`clock --gui`).
     pub const CLOCK: u32 = 3;
+    /// Spawn an independent graphical 4-channel MIDI/chiptune tracker (`tracker`).
+    pub const TRACKER: u32 = 4;
 }
 
 /// Event kind discriminants carried in [`FbInputEvent::kind`].

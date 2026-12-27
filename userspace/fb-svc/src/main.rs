@@ -511,6 +511,7 @@ impl FbState {
         if app_kind != fb_spawn_app::TERM
             && app_kind != fb_spawn_app::MONITOR
             && app_kind != fb_spawn_app::CLOCK
+            && app_kind != fb_spawn_app::TRACKER
         {
             return Err(errno::ERR_INVAL);
         }

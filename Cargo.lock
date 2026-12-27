@@ -603,6 +603,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-tracker"
+version = "0.1.0"
+dependencies = [
+ "cairn",
+ "cairn-abi",
+ "cairn-audio",
+ "cairn-gpu",
+ "cairn-rt",
+ "cairn-svc",
+]
+
+[[package]]
 name = "cairn-tty-svc"
 version = "0.1.0"
 dependencies = [

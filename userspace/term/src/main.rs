@@ -466,6 +466,9 @@ fn execute_command(grid: &mut TermGrid, line: &str, fb: Option<&mut FbServiceCli
             "clock" if rest.is_empty() || rest.iter().any(|a| a == "--gui") => {
                 Some((fb_spawn_app::CLOCK, "Cairn Clock (clock --gui)"))
             }
+            "tracker" if !rest.iter().any(|a| a == "--help" || a == "-h") => {
+                Some((fb_spawn_app::TRACKER, "Cairn Tracker (tracker)"))
+            }
             _ => None,
         };
         if let Some((kind, label)) = spawn_kind {

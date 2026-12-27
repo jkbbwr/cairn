@@ -251,7 +251,7 @@ pub fn init(dtb_addr: Option<u64>, rsdp_addr: Option<u64>) {
             (be, kind, name)
         }
         None => {
-            crate::kprintln!("[hw  ] iommu=identity-fallback");
+            crate::kbootln!("[hw  ] iommu=identity-fallback");
             (
                 Box::new(iommu::IdentityIommu::new()) as Box<dyn iommu::IommuBackend>,
                 cairn_abi::iommu_kind::IDENTITY_FALLBACK,
@@ -271,7 +271,7 @@ pub fn init(dtb_addr: Option<u64>, rsdp_addr: Option<u64>) {
     });
     iommu::register_backend(backend);
 
-    crate::kprintln!(
+    crate::kbootln!(
         "[hw  ] ecam={:#x} pci_devs={} iommu={}",
         desc.ecam_phys.unwrap_or(0),
         dev_count,

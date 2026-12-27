@@ -222,9 +222,13 @@ pub(crate) fn submit_checked(sys: &mut SystemRing, sqe: Sqe) -> Result<Cqe, i64>
 // Root Supervisor Entrypoint
 // ---------------------------------------------------------------------------
 
+static INIT_BOOT_PTR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static INIT_TOPPLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start(boot_ptr: usize) -> ! {
+    INIT_BOOT_PTR.store(boot_ptr, core::sync::atomic::Ordering::Release);
     let boot = unsafe { UserBootstrap::from_entry_arg(boot_ptr) };
     let mut sys = unsafe { boot.system_ring() };
     let slab = unsafe { boot.slab_view() };
@@ -512,7 +516,54 @@ fn run_bench_mode(
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
+fn panic(info: &PanicInfo) -> ! {
+    use core::fmt::Write as _;
+    if !INIT_TOPPLED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        let bp = INIT_BOOT_PTR.load(core::sync::atomic::Ordering::Acquire);
+        if bp != 0 {
+            let boot = unsafe { UserBootstrap::from_entry_arg(bp) };
+            let mut sys = unsafe { boot.system_ring() };
+            let slab = unsafe { boot.slab_view() };
+            let mut ud = 0xDEAD_0000_0000_0001u64;
+            let mut console = cairn_test::Console::new(&mut sys, slab, &mut ud);
+            let _ = writeln!(console, "");
+            let _ = writeln!(
+                console,
+                "\x1b[1;31m========================================================================\x1b[0m"
+            );
+            let _ = writeln!(
+                console,
+                "\x1b[1;37;41m  !! CAIRN TOPPLED !!  \x1b[0m  \x1b[1;33mRoot supervisor (init) encountered a fatal panic\x1b[0m"
+            );
+            let _ = writeln!(
+                console,
+                "\x1b[1;31m========================================================================\x1b[0m"
+            );
+            let _ = writeln!(console, "\x1b[36m             .-\"\"\"-.");
+            let _ = writeln!(console, "            / x   x \\      *bonk*");
+            let _ = writeln!(console, "            \\   ^   /   . '");
+            let _ = writeln!(console, "         .---'-...-'---'");
+            let _ = writeln!(console, "       .'    _______    '.");
+            let _ = writeln!(console, "      /  .-'         '-.  \\     .-.");
+            let _ = writeln!(console, "     /__/               \\__\\   ( o )  .");
+            let _ = writeln!(console, "   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\x1b[0m");
+            if let Some(loc) = info.location() {
+                let _ = writeln!(
+                    console,
+                    "  \x1b[1mWhere  :\x1b[0m {}:{}:{}",
+                    loc.file(),
+                    loc.line(),
+                    loc.column()
+                );
+            }
+            let _ = writeln!(console, "  \x1b[1mDetail :\x1b[0m {}", info.message());
+            let _ = writeln!(
+                console,
+                "\x1b[1;31m========================================================================\x1b[0m"
+            );
+            console.flush();
+        }
+    }
     loop {
         let _ = ring_enter(enter_flags::WAIT, 1, 0);
     }

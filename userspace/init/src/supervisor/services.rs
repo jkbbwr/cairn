@@ -155,6 +155,8 @@ struct GuiClientProc {
     dom_id: u32,
     quota_cap: CapId,
     endpoint_cap: CapId,
+    audio_slot: Option<usize>,
+    audio_ep_cap: Option<CapId>,
     close_grace_ticks: u8,
 }
 
@@ -1660,7 +1662,7 @@ impl InitShellHost {
             spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
-            let mut client = AudioServiceClient::new(prod, slab, db_cap);
+            let mut client = AudioServiceClient::new_with_endpoint(prod, slab, db_cap, ep_cap);
             let ready = {
                 let sys = self.sys.as_mut().expect("SystemRing missing");
                 client.info(sys).is_ok()
@@ -1921,6 +1923,13 @@ impl InitShellHost {
                 alloc::vec![String::from("--gui")],
                 Some(4 * 1024 * 1024),
             ),
+            fb_spawn_app::TRACKER => (
+                "tracker",
+                TrustTier::User,
+                String::from("Cairn Tracker"),
+                alloc::vec![String::from("--gui")],
+                Some(8 * 1024 * 1024),
+            ),
             _ => return None,
         };
         let _ = title_owned;
@@ -1938,6 +1947,63 @@ impl InitShellHost {
         };
         let (_, mut stage_slab, stage_db_cap, client_ep_cap, _client_ep_id, ring_len) =
             stage_res.ok()?;
+
+        // Optional direct audio-svc channel (attenuated to PLAY-only) for audio GUI apps.
+        let mut audio_slot_attached: Option<usize> = None;
+        let mut audio_ep_cap_owned: Option<CapId> = None;
+        let mut audio_grant_id: i64 = 0;
+        let mut audio_seq_token: i64 = 0;
+        if app_kind == fb_spawn_app::TRACKER && self.audio_svc.is_some() {
+            let audio_slot = slot % cairn_svc::audio::MAX_AUDIO_CLIENTS;
+            let ep_ud = self.alloc_ud();
+            if let Ok(ep_cqe) = self.submit(cairn_abi::Sqe {
+                opcode: opcode::OP_ENDPOINT_CREATE,
+                user_data: ep_ud,
+                ..cairn_abi::Sqe::default()
+            }) && ep_cqe.result >= 0
+            {
+                let aep = CapId(ep_cqe.result as u32);
+                let attached = if let Some((audio_svc, _, _)) = self.audio_svc.as_mut() {
+                    let sys = self.sys.as_mut().expect("SystemRing missing");
+                    audio_svc
+                        .attach_client(sys, audio_slot, aep, cairn_svc::audio::audio_rights::PLAY)
+                        .is_ok()
+                } else {
+                    false
+                };
+                if attached {
+                    let seq_tok = self.alloc_ud();
+                    let send_ud = self.alloc_ud();
+                    let rights = (cairn_abi::cap_rights::READ
+                        | cairn_abi::cap_rights::WRITE
+                        | cairn_abi::cap_rights::MAP
+                        | cairn_abi::cap_rights::GRANT) as u64;
+                    if let Ok(scqe) = self.submit(cairn_abi::Sqe {
+                        opcode: opcode::OP_CAP_SEND,
+                        cap_or_grant: client_ep_cap.raw(),
+                        user_data: send_ud,
+                        args: [aep.raw() as u64, rights, seq_tok, 0],
+                        ..cairn_abi::Sqe::default()
+                    }) && scqe.result > 0
+                    {
+                        audio_slot_attached = Some(audio_slot);
+                        audio_ep_cap_owned = Some(aep);
+                        audio_grant_id = scqe.result;
+                        audio_seq_token = seq_tok as i64;
+                    } else {
+                        if let Some((audio_svc, _, _)) = self.audio_svc.as_mut() {
+                            let sys = self.sys.as_mut().expect("SystemRing missing");
+                            let _ = audio_svc.detach_client(sys, audio_slot);
+                        }
+                        let ud_r = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(aep, sqe_flags::FORCE_CASCADE, ud_r));
+                    }
+                } else {
+                    let ud_r = self.alloc_ud();
+                    let _ = self.submit(sqe_cap_revoke(aep, sqe_flags::FORCE_CASCADE, ud_r));
+                }
+            }
+        }
 
         let props = [
             LaunchProp {
@@ -1987,6 +2053,14 @@ impl InitShellHost {
             LaunchProp {
                 key: "FB_ENDPOINT_CAP",
                 value: LaunchPropValue::Cap(CHILD_PEER_ENDPOINT_CAP),
+            },
+            LaunchProp {
+                key: "AUDIO_GRANT_ID",
+                value: LaunchPropValue::Int(audio_grant_id),
+            },
+            LaunchProp {
+                key: "AUDIO_SEQ_TOKEN",
+                value: LaunchPropValue::Int(audio_seq_token),
             },
         ];
 
@@ -2128,12 +2202,24 @@ impl InitShellHost {
             dom_id,
             quota_cap,
             endpoint_cap: client_ep_cap,
+            audio_slot: audio_slot_attached,
+            audio_ep_cap: audio_ep_cap_owned,
             close_grace_ticks: 0,
         })
     }
 
-    /// Cleanly tears down an exited or closed GUI client domain and frees its `fb-svc` slot.
+    /// Cleanly tears down an exited or closed GUI client domain and frees its `fb-svc` & `audio-svc` slots.
     fn teardown_gui_client(&mut self, proc: GuiClientProc) {
+        if let Some(aslot) = proc.audio_slot
+            && let Some((audio_svc, _, _)) = self.audio_svc.as_mut()
+        {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = audio_svc.detach_client(sys, aslot);
+        }
+        if let Some(aep) = proc.audio_ep_cap {
+            let ud_aep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(aep, sqe_flags::FORCE_CASCADE, ud_aep));
+        }
         if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = fb_svc.detach_client(sys, proc.slot);
@@ -2282,7 +2368,7 @@ impl InitShellHost {
             }
         }
         self.write_str(
-            "\x1b[1;36m[gui] Multi-app capability desktop active (Super+Enter/+Term, Super+M/+Monitor, Super+C/+Clock, Super+Q close, Super+Space swap, Super+F monocle, Ctrl+] Admin).\x1b[0m\r\n",
+            "\x1b[1;36m[gui] Multi-app capability desktop active ([CAIRN]/Alt+Space Launcher, Super+Enter Term, Super+A Tracker, Super+C Clock, Super+M Monitor, Super+Q Close, Ctrl+] SAK Admin).\x1b[0m\r\n",
         );
 
         let mut poll_ticks = 0u32;
@@ -2329,6 +2415,7 @@ impl InitShellHost {
                         let label = match poll.app_kind {
                             fb_spawn_app::MONITOR => "top --gui",
                             fb_spawn_app::CLOCK => "clock --gui",
+                            fb_spawn_app::TRACKER => "tracker",
                             _ => "term",
                         };
                         let msg = format!(
@@ -2354,19 +2441,40 @@ impl InitShellHost {
                     proc.close_grace_ticks = proc.close_grace_ticks.saturating_add(1);
                 }
                 let ud_ins = self.alloc_ud();
+                let mut fault_detail: Option<(i64, u64)> = None;
                 let exited = force_reap
                     || match self.submit(sqe_inspect_domain(dom_cap, ud_ins)) {
                         Ok(info) => {
                             let marker = info.aux64;
+                            let is_fault = info.result == domain_state::FAULTED
+                                || (marker & FAIL_MARKER_MASK) == FAIL_MARKER_PREFIX;
+                            if is_fault {
+                                fault_detail = Some((info.result, marker));
+                            }
                             info.result == domain_state::EXITED
-                                || info.result == domain_state::FAULTED
+                                || is_fault
                                 || (marker & SUCCESS_MARKER_MASK) == SUCCESS_MARKER_PREFIX
-                                || (marker & FAIL_MARKER_MASK) == FAIL_MARKER_PREFIX
                         }
                         Err(_) => true,
                     };
                 if exited {
                     if let Some(dead) = gui_clients[slot].take() {
+                        if let Some((state, marker)) = fault_detail {
+                            let ns = self.monotonic_ns();
+                            let secs = ns / 1_000_000_000;
+                            let us = (ns % 1_000_000_000) / 1_000;
+                            let alias = self
+                                .tracked
+                                .iter()
+                                .find(|d| d.cap_id == dead.dom_cap)
+                                .map(|d| d.alias.clone())
+                                .unwrap_or_else(|| String::from("gui-app"));
+                            let msg = format!(
+                                "\x1b[1;31m[{secs:5}.{us:06}] [fault] GUI app '{alias}' (dom {}, slot {}) faulted (state={state} marker={marker:#x}) — cleaning up window & reclaiming quota\x1b[0m\r\n",
+                                dead.dom_id, dead.slot
+                            );
+                            self.write_str(&msg);
+                        }
                         self.teardown_gui_client(dead);
                         reaped_any = true;
                     }
@@ -2382,7 +2490,16 @@ impl InitShellHost {
                 self.publish_gui_domains();
             }
             if poll_ticks % 16 == 0 {
-                let _ = self.poll_supervised_restarts();
+                let restarted = self.poll_supervised_restarts();
+                if restarted > 0 {
+                    let ns = self.monotonic_ns();
+                    let secs = ns / 1_000_000_000;
+                    let us = (ns % 1_000_000_000) / 1_000;
+                    let msg = format!(
+                        "\x1b[33m[{secs:5}.{us:06}] [init] auto-recovered {restarted} faulted system service(s)\x1b[0m\r\n"
+                    );
+                    self.write_str(&msg);
+                }
             }
             if self.fb_svc.is_none() {
                 for slot in 0..MAX_FB_CLIENTS {
@@ -2408,13 +2525,17 @@ impl InitShellHost {
     }
 
     pub(crate) fn autostart_boot_tree_services(&mut self) {
+        let start_ns = self.monotonic_ns();
+        let start_s = start_ns / 1_000_000_000;
+        let start_us = (start_ns % 1_000_000_000) / 1_000;
         let mut broker_dom_id: u32 = 0;
         let mut tty_dom_id: u32 = 0;
         let mut store_dom_id: u32 = 0;
         let mut net_dom_id: u32 = 0;
 
         // 1. Autostart out-of-process broker-svc on its capability endpoint.
-        self.write_str("[boot] services:");
+        let hdr = format!("[{start_s:5}.{start_us:06}] [boot] services:");
+        self.write_str(&hdr);
         if self.broker.is_none() {
             let (policy, quota_bytes) = self.boot_tree_service_policy(
                 &["broker", "broker-svc"],
@@ -2773,7 +2894,15 @@ impl InitShellHost {
         if self.start_audio_svc_if_present() {
             self.write_str(" audio");
         }
-        self.write_str("\r\n");
+        let end_ns = self.monotonic_ns();
+        let end_s = end_ns / 1_000_000_000;
+        let end_us = (end_ns % 1_000_000_000) / 1_000;
+        let elapsed_ms = end_ns.saturating_sub(start_ns) / 1_000_000;
+        let svc_count = self.tracked.len();
+        let summary = format!(
+            "\r\n[{end_s:5}.{end_us:06}] [init] boot.tree online ({svc_count} services ready in {elapsed_ms} ms)\r\n"
+        );
+        self.write_str(&summary);
     }
 
     pub(crate) fn shutdown_boot_tree_services(&mut self) {

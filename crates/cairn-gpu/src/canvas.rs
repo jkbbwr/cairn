@@ -857,6 +857,56 @@ impl<'a> Canvas<'a> {
         max_w
     }
 
+    /// Draws a UTF-8 string starting at `(x, y)` using the crisp 8×16 Unicode font,
+    /// clipping cleanly to `max_px` horizontal pixels.
+    pub fn draw_str_8x16_clipped(
+        &mut self,
+        x: u32,
+        y: u32,
+        max_px: u32,
+        text: &str,
+        fg: u32,
+        bg: Option<u32>,
+    ) -> u32 {
+        let max_chars = (max_px / (GLYPH_8X16_W as u32)) as usize;
+        if max_chars == 0 {
+            return 0;
+        }
+        let mut cx = x;
+        for ch in text.chars().take(max_chars) {
+            if cx >= self.width || y >= self.height {
+                break;
+            }
+            self.draw_char_8x16(cx, y, ch, fg, bg);
+            cx = cx.saturating_add(GLYPH_8X16_W as u32);
+        }
+        cx.saturating_sub(x)
+    }
+
+    /// Draws a bold crisp 8×16 UTF-8 string (1px faux-bold emboldening for crisp UI headers).
+    pub fn draw_str_8x16_bold(
+        &mut self,
+        x: u32,
+        y: u32,
+        max_px: u32,
+        text: &str,
+        fg: u32,
+        bg: Option<u32>,
+    ) -> u32 {
+        let w = self.draw_str_8x16_clipped(x, y, max_px, text, fg, bg);
+        if max_px > 1 {
+            let _ = self.draw_str_8x16_clipped(
+                x.saturating_add(1),
+                y,
+                max_px.saturating_sub(1),
+                text,
+                fg,
+                None,
+            );
+        }
+        w
+    }
+
     /// Draws the crisp 12×18 diagonal arrow mouse cursor sprite with its tip hotspot at
     /// `(x, y)` (white fill with 1-pixel dark outline), clipped cleanly to canvas bounds.
     pub fn draw_cursor_sprite(&mut self, x: u32, y: u32) {
@@ -881,12 +931,14 @@ impl<'a> Canvas<'a> {
         self.record_clipped_dirty(cx, cy, cw, ch);
     }
 
-    /// Draws a Cairn OS display status banner onto the framebuffer.
+    /// Draws a clean Cairn OS desktop welcome backdrop onto the framebuffer using crisp 8×16 typography.
     pub fn draw_cairn_banner(&mut self, backend_label: &str) {
-        const BG_DARK: u32 = 0x0F172A;
-        const CARD_BG: u32 = 0x1E293B;
-        const BORDER: u32 = 0x38BDF8;
-        const ACCENT_A: u32 = 0x0EA5E9;
+        const BG_DARK: u32 = 0x0B1120;
+        const BG_GRID: u32 = 0x111A2E;
+        const CARD_BG: u32 = 0x131D33;
+        const CARD_INNER: u32 = 0x0F172A;
+        const BORDER: u32 = 0x24344D;
+        const ACCENT_A: u32 = 0x38BDF8;
         const ACCENT_B: u32 = 0x22C55E;
         const ACCENT_C: u32 = 0xF59E0B;
         const ACCENT_D: u32 = 0xA855F7;
@@ -901,79 +953,92 @@ impl<'a> Canvas<'a> {
             return;
         }
 
-        // Top accent bar.
-        self.fill_rect(0, 0, w, 4, ACCENT_A);
-
-        // Centered header panel.
-        let margin = 20u32.min(w / 10);
-        let card_w = w.saturating_sub(margin * 2);
-        let card_h = 96u32.min(h.saturating_sub(32));
-        let card_x = margin;
-        let card_y = 20u32.min(h.saturating_sub(card_h));
-
-        self.fill_rect(card_x, card_y, card_w, card_h, CARD_BG);
-        self.draw_rect_outline(card_x, card_y, card_w, card_h, BORDER);
-
-        // Decorative 4-color cairn stone glyph on the left of the header card.
-        let icon_x = card_x + 14;
-        let icon_y = card_y + 18;
-        if card_w >= 80 && card_h >= 64 {
-            self.fill_rect(icon_x + 10, icon_y, 12, 8, ACCENT_A);
-            self.fill_rect(icon_x + 6, icon_y + 11, 20, 10, ACCENT_B);
-            self.fill_rect(icon_x + 3, icon_y + 24, 26, 11, ACCENT_C);
-            self.fill_rect(icon_x, icon_y + 38, 32, 12, ACCENT_D);
-        }
-
-        let text_x = card_x + 60;
-        let text_y = card_y + 18;
-        self.draw_str(
-            text_x,
-            text_y,
-            "CAIRN OS // DISPLAY SUBSYSTEM",
-            TEXT_PRIMARY,
-            CARD_BG,
-        );
-        self.draw_str(
-            text_x,
-            text_y + 16,
-            "Service : fb-svc (cairn.fb.v1)",
-            TEXT_MUTED,
-            CARD_BG,
-        );
-
-        // Format backend line using a small stack buffer.
-        let mut line = [0u8; 64];
-        let prefix = b"Backend : ";
-        let mut pos = 0usize;
-        let p_len = prefix.len().min(line.len());
-        line[..p_len].copy_from_slice(&prefix[..p_len]);
-        pos += p_len;
-        let b_bytes = backend_label.as_bytes();
-        let b_len = b_bytes.len().min(line.len().saturating_sub(pos));
-        line[pos..pos + b_len].copy_from_slice(&b_bytes[..b_len]);
-        pos += b_len;
-        if let Ok(s) = core::str::from_utf8(&line[..pos]) {
-            self.draw_str(text_x, text_y + 32, s, ACCENT_B, CARD_BG);
-        }
-
-        // Format resolution line: "Mode    : WxH BGRX8888"
-        let mut mode_buf = [0u8; 48];
-        let mode_len = format_mode_line(&mut mode_buf, w, h);
-        if let Ok(s) = core::str::from_utf8(&mode_buf[..mode_len]) {
-            self.draw_str(text_x, text_y + 48, s, TEXT_MUTED, CARD_BG);
-        }
-
-        // Color calibration strip below the banner card if space allows.
-        let strip_y = card_y.saturating_add(card_h).saturating_add(16);
-        if strip_y + 14 < h {
-            let swatches = [ACCENT_A, ACCENT_B, ACCENT_C, ACCENT_D, 0xEF4444, 0xF8FAFC];
-            let sw = 32u32;
-            for (i, &color) in swatches.iter().enumerate() {
-                let sx = card_x.saturating_add((i as u32) * (sw + 8));
-                if sx + sw <= card_x + card_w {
-                    self.fill_rect(sx, strip_y, sw, 10, color);
-                }
+        // Subtle architectural dot grid across the desktop wallpaper.
+        let mut gy = 56u32;
+        while gy + 8 < h {
+            let mut gx = 24u32;
+            while gx + 8 < w {
+                self.fill_rect(gx, gy, 2, 2, BG_GRID);
+                gx += 32;
             }
+            gy += 32;
+        }
+
+        // Centered modern welcome card.
+        let card_w = 480u32.min(w.saturating_sub(32));
+        let card_h = 196u32.min(h.saturating_sub(72));
+        let card_x = (w.saturating_sub(card_w)) / 2;
+        let card_y = 36u32 + (h.saturating_sub(36).saturating_sub(card_h)) / 2;
+
+        // Soft drop shadow + rounded card body + subtle border.
+        if card_x + 4 < w && card_y + 4 < h {
+            self.fill_rounded_rect(card_x + 4, card_y + 4, card_w, card_h, 10, 0x060A14);
+        }
+        self.fill_rounded_rect(card_x, card_y, card_w, card_h, 10, CARD_BG);
+        self.draw_rect_outline(card_x, card_y, card_w, card_h, BORDER);
+        self.fill_rect(card_x + 12, card_y, card_w.saturating_sub(24), 2, ACCENT_A);
+
+        // Balanced 4-stone Cairn emblem on the left.
+        let icon_x = card_x + 24;
+        let icon_y = card_y + 34;
+        if card_w >= 160 && card_h >= 120 {
+            self.fill_rounded_rect(icon_x + 14, icon_y, 16, 12, 4, ACCENT_A);
+            self.fill_rounded_rect(icon_x + 8, icon_y + 16, 28, 14, 5, ACCENT_B);
+            self.fill_rounded_rect(icon_x + 4, icon_y + 34, 36, 16, 6, ACCENT_C);
+            self.fill_rounded_rect(icon_x, icon_y + 54, 44, 18, 6, ACCENT_D);
+        }
+
+        let text_x = card_x + 88;
+        let text_w = card_w.saturating_sub(104);
+        let text_y = card_y + 24;
+        self.draw_str_8x16_bold(text_x, text_y, text_w, "CAIRN OS DESKTOP", TEXT_PRIMARY, None);
+        self.draw_str_8x16_clipped(
+            text_x,
+            text_y + 24,
+            text_w,
+            "Capability-native microkernel compositor",
+            TEXT_MUTED,
+            None,
+        );
+
+        // Backend + Mode pill well
+        if card_h >= 130 {
+            let well_y = text_y + 52;
+            let well_h = 46u32.min(card_y + card_h - well_y - 12);
+            self.fill_rounded_rect(text_x, well_y, text_w, well_h, 6, CARD_INNER);
+
+            let mut line = [0u8; 64];
+            let prefix = b"Display : ";
+            let mut pos = 0usize;
+            let p_len = prefix.len().min(line.len());
+            line[..p_len].copy_from_slice(&prefix[..p_len]);
+            pos += p_len;
+            let b_bytes = backend_label.as_bytes();
+            let b_len = b_bytes.len().min(line.len().saturating_sub(pos));
+            line[pos..pos + b_len].copy_from_slice(&b_bytes[..b_len]);
+            pos += b_len;
+            if let Ok(s) = core::str::from_utf8(&line[..pos]) {
+                self.draw_str_8x16_clipped(text_x + 10, well_y + 5, text_w.saturating_sub(16), s, ACCENT_B, None);
+            }
+
+            let mut mode_buf = [0u8; 48];
+            let mode_len = format_mode_line(&mut mode_buf, w, h);
+            if let Ok(s) = core::str::from_utf8(&mode_buf[..mode_len]) {
+                self.draw_str_8x16_clipped(text_x + 10, well_y + 24, text_w.saturating_sub(16), s, TEXT_MUTED, None);
+            }
+        }
+
+        // Bottom quick-hint strip inside the welcome card
+        if card_h >= 176 {
+            let hint_y = card_y + card_h - 32;
+            self.draw_str_8x16_clipped(
+                card_x + 24,
+                hint_y,
+                card_w.saturating_sub(48),
+                "Click [CAIRN] or press Alt+Space to open Apps",
+                ACCENT_A,
+                None,
+            );
         }
     }
 }

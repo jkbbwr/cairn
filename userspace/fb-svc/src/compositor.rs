@@ -45,23 +45,89 @@ pub const MAX_INPUT_QUEUE: usize = 128;
 /// Base CSpace slot index reserved by `fb-svc` for claimed client `MemoryObject` caps.
 pub const SURFACE_CAP_SLOT_BASE: u32 = 64;
 
-/// Height in pixels of the unspoofable top system status bar (`32px`).
-pub const TOP_BAR_HEIGHT: u32 = 32;
+/// Height in pixels of the unspoofable top system status bar (`36px`).
+pub const TOP_BAR_HEIGHT: u32 = 36;
 
-/// Width in pixels of the toggleable right-hand live Dashboard Drawer (`260px`).
-pub const DASHBOARD_WIDTH: u32 = 260;
+/// Width in pixels of the toggleable right-hand live Dashboard Drawer (`280px`).
+pub const DASHBOARD_WIDTH: u32 = 280;
 
-/// Height in pixels of each tiled window's title bar.
-pub const TITLE_BAR_HEIGHT: u32 = 20;
+/// Height in pixels of each tiled window's title bar (`26px` for crisp 8×16 text).
+pub const TITLE_BAR_HEIGHT: u32 = 26;
 
 /// Width in pixels of each tiled window's TrustTier frame border.
-pub const BORDER_THICKNESS: u32 = 3;
+pub const BORDER_THICKNESS: u32 = 2;
 
 /// Gap in pixels between tiled windows and workspace edges.
-pub const WINDOW_GAP: u32 = 6;
+pub const WINDOW_GAP: u32 = 8;
 
-/// Linux evdev keycode for `KEY_F12` (`88`) used to toggle the live Dashboard Drawer.
+/// Linux evdev keycodes used by the compositor & Start Menu launcher.
+const KEY_ESC: u16 = 1;
+const KEY_A: u16 = 30;
+const KEY_F1: u16 = 59;
 const KEY_F12: u16 = 88;
+const KEY_UP: u16 = 103;
+const KEY_DOWN: u16 = 108;
+
+/// Start Menu / App Launcher item descriptor.
+#[derive(Clone, Copy)]
+struct LauncherEntry {
+    badge: &'static str,
+    title: &'static str,
+    subtitle: &'static str,
+    accent: u32,
+    action: LauncherAction,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LauncherAction {
+    Spawn(u32),
+    ToggleDashboard,
+}
+
+const LAUNCHER_ITEMS: [LauncherEntry; 5] = [
+    LauncherEntry {
+        badge: ">_",
+        title: "Terminal",
+        subtitle: "Interactive Cairn shell",
+        accent: 0x000E_7490,
+        action: LauncherAction::Spawn(fb_spawn_app::TERM),
+    },
+    LauncherEntry {
+        badge: "♪ ",
+        title: "MIDI Tracker",
+        subtitle: "4-ch synth & sequencer",
+        accent: 0x007C_3AED,
+        action: LauncherAction::Spawn(fb_spawn_app::TRACKER),
+    },
+    LauncherEntry {
+        badge: "◷ ",
+        title: "Clock",
+        subtitle: "Analog clock & stopwatch",
+        accent: 0x0004_7857,
+        action: LauncherAction::Spawn(fb_spawn_app::CLOCK),
+    },
+    LauncherEntry {
+        badge: "▤ ",
+        title: "System Monitor",
+        subtitle: "Live CPU, RAM & domains",
+        accent: 0x00B4_5309,
+        action: LauncherAction::Spawn(fb_spawn_app::MONITOR),
+    },
+    LauncherEntry {
+        badge: "≡ ",
+        title: "System Dashboard",
+        subtitle: "Toggle telemetry drawer",
+        accent: 0x001D_4ED8,
+        action: LauncherAction::ToggleDashboard,
+    },
+];
+
+const LAUNCHER_MENU_W: u32 = 276;
+const LAUNCHER_HEADER_H: u32 = 34;
+const LAUNCHER_ITEM_H: u32 = 44;
+const LAUNCHER_FOOTER_H: u32 = 28;
+const LAUNCHER_MENU_H: u32 =
+    LAUNCHER_HEADER_H + (LAUNCHER_ITEMS.len() as u32) * LAUNCHER_ITEM_H + LAUNCHER_FOOTER_H + 10;
 
 // Unspoofable TrustTier chrome palette (`0x00RRGGBB`).
 pub const COLOR_BORDER_KERNEL: u32 = 0x00EF_4444; // Crimson Red = Kernel
@@ -428,13 +494,13 @@ impl SurfaceEntry {
     /// Hit-box for the `[x]` close button in the top-right corner of the title bar.
     #[inline]
     fn close_button_rect(&self) -> HitRect {
-        if self.w < BORDER_THICKNESS * 2 + 24 || self.h < BORDER_THICKNESS * 2 + TITLE_BAR_HEIGHT {
+        if self.w < BORDER_THICKNESS * 2 + 28 || self.h < BORDER_THICKNESS * 2 + TITLE_BAR_HEIGHT {
             return HitRect::default();
         }
         let tx = self.x + BORDER_THICKNESS;
         let ty = self.y + BORDER_THICKNESS;
         let tw = self.w - BORDER_THICKNESS * 2;
-        HitRect::new(tx + tw - 22, ty + 2, 18, TITLE_BAR_HEIGHT.saturating_sub(4))
+        HitRect::new(tx + tw - 26, ty + 3, 22, TITLE_BAR_HEIGHT.saturating_sub(6))
     }
 
     fn push_input(&mut self, ev: FbInputEvent) {
@@ -460,6 +526,8 @@ pub struct Compositor {
     monocle: [bool; WORKSPACE_COUNT as usize],
     sak_active: bool,
     dashboard_open: bool,
+    launcher_open: bool,
+    launcher_selected: usize,
     privileged_channel: bool,
     super_left_held: bool,
     super_right_held: bool,
@@ -482,6 +550,8 @@ impl Compositor {
             monocle: [false; WORKSPACE_COUNT as usize],
             sak_active: false,
             dashboard_open: false,
+            launcher_open: false,
+            launcher_selected: 0,
             privileged_channel: false,
             super_left_held: false,
             super_right_held: false,
@@ -1322,39 +1392,46 @@ impl Compositor {
 
     /// Computes the horizontal start of the right-hand telemetry/clock/SAK zone in the top bar.
     fn top_bar_right_x(&self, w: u32) -> u32 {
-        // Right elements: [CPU bars 40] + gap 8 + [RAM 88] + gap 8 + [HH:MM:SS 68] + gap 6 + [SAK 46] + pad 6
-        let right_w = if w >= 600 { 270u32 } else { 150u32 };
+        // Right elements: [CPU bars 46] + gap 6 + [RAM 96] + gap 6 + [HH:MM:SS 76] + gap 6 + [SAK 50] + pad 8
+        let right_w = if w >= 640 { 296u32 } else { 156u32 };
         w.saturating_sub(right_w)
     }
 
-    /// Hit rectangle for the clickable `[+ Term]` launcher pill in the `32px` top status bar.
+    /// Hit rectangle for the top-left `[ CAIRN ▾ ]` Start Menu / App Launcher button.
     #[inline]
-    pub const fn top_bar_launcher_term_rect(_screen_w: u32) -> HitRect {
-        // After [CAIRN] (6..56) + gap 6 + 3×workspace pills (22px + 3px gap each = 75px) + gap 5 = x 142
-        HitRect::new(142, 5, 58, 20)
+    pub const fn top_bar_start_button_rect() -> HitRect {
+        HitRect::new(8, 5, 86, 26)
     }
 
-    /// Hit rectangle for the clickable `[+ Monitor]` launcher pill in the `32px` top status bar.
+    /// Hit rectangle for the floating Start Menu / App Launcher dropdown when open.
     #[inline]
-    pub const fn top_bar_launcher_monitor_rect(screen_w: u32) -> HitRect {
-        let term = Self::top_bar_launcher_term_rect(screen_w);
-        let mon_w = if screen_w >= 960 { 82 } else { 54 };
-        HitRect::new(term.x + term.w + 4, 5, mon_w, 20)
+    pub const fn launcher_menu_rect() -> HitRect {
+        HitRect::new(8, TOP_BAR_HEIGHT + 6, LAUNCHER_MENU_W, LAUNCHER_MENU_H)
     }
 
-    /// Hit rectangle for the clickable `[+ Clock]` launcher pill in the `32px` top status bar
-    /// (shown on displays `>= 800px` wide).
+    /// Hit rectangle for Start Menu / App Launcher item `idx` (`0..LAUNCHER_ITEMS.len()`).
     #[inline]
-    pub const fn top_bar_launcher_clock_rect(screen_w: u32) -> HitRect {
-        if screen_w < 800 {
+    pub const fn launcher_item_rect(idx: usize) -> HitRect {
+        if idx >= LAUNCHER_ITEMS.len() {
             return HitRect::new(0, 0, 0, 0);
         }
-        let mon = Self::top_bar_launcher_monitor_rect(screen_w);
-        let clk_w = if screen_w >= 960 { 66 } else { 52 };
-        HitRect::new(mon.x + mon.w + 4, 5, clk_w, 20)
+        let menu = Self::launcher_menu_rect();
+        HitRect::new(
+            menu.x + 8,
+            menu.y + LAUNCHER_HEADER_H + 4 + (idx as u32) * LAUNCHER_ITEM_H,
+            menu.w - 16,
+            LAUNCHER_ITEM_H - 4,
+        )
     }
 
-    /// Hit rectangle for the clickable `[+ Term]` button inside the `260px` Dashboard Drawer.
+    /// Returns `true` when the Start Menu / App Launcher dropdown is currently open.
+    #[cfg(test)]
+    #[inline]
+    pub const fn is_launcher_open(&self) -> bool {
+        self.launcher_open
+    }
+
+    /// Hit rectangle for the clickable `[+ Term]` button inside the Dashboard Drawer.
     #[inline]
     pub fn drawer_launcher_term_rect(&self, screen_w: u32) -> HitRect {
         let dw = self.effective_drawer_width(screen_w);
@@ -1365,10 +1442,10 @@ impl Compositor {
         let pad_x = dx + 10;
         let inner_w = dw.saturating_sub(18);
         let btn_w = inner_w.saturating_sub(8) / 3;
-        HitRect::new(pad_x, TOP_BAR_HEIGHT + 34, btn_w, 18)
+        HitRect::new(pad_x, TOP_BAR_HEIGHT + 38, btn_w, 24)
     }
 
-    /// Hit rectangle for the clickable `[+ Monitor]` button inside the `260px` Dashboard Drawer.
+    /// Hit rectangle for the clickable `[+ Mon]` button inside the Dashboard Drawer.
     #[inline]
     pub fn drawer_launcher_monitor_rect(&self, screen_w: u32) -> HitRect {
         let dw = self.effective_drawer_width(screen_w);
@@ -1376,10 +1453,10 @@ impl Compositor {
             return HitRect::default();
         }
         let term = self.drawer_launcher_term_rect(screen_w);
-        HitRect::new(term.x + term.w + 4, term.y, term.w, 18)
+        HitRect::new(term.x + term.w + 4, term.y, term.w, 24)
     }
 
-    /// Hit rectangle for the clickable `[+ Clock]` button inside the `260px` Dashboard Drawer.
+    /// Hit rectangle for the clickable `[+ Clock]` button inside the Dashboard Drawer.
     #[inline]
     pub fn drawer_launcher_clock_rect(&self, screen_w: u32) -> HitRect {
         let dw = self.effective_drawer_width(screen_w);
@@ -1392,12 +1469,123 @@ impl Compositor {
         let inner_w = dw.saturating_sub(18);
         let clk_x = mon.x + mon.w + 4;
         let clk_w = (pad_x + inner_w).saturating_sub(clk_x);
-        HitRect::new(clk_x, mon.y, clk_w, 18)
+        HitRect::new(clk_x, mon.y, clk_w, 24)
     }
 
-    /// Draws the unspoofable `32px` dark-slate top status bar with workspace pills, open
-    /// window tabs, focused `TrustTier` pill, live CPU/RAM meters, `HH:MM:SS` clock, and
-    /// `[SAK]` shield (or crimson SAK banner when active).
+    /// Draws the floating `[ CAIRN ]` Start Menu / App Launcher dropdown when `launcher_open`.
+    pub fn draw_launcher_menu(&self, canvas: &mut Canvas<'_>) {
+        if !self.launcher_open || self.sak_active {
+            return;
+        }
+        let menu = Self::launcher_menu_rect();
+        if canvas.width() < menu.x + menu.w + 4 || canvas.height() < menu.y + menu.h + 4 {
+            return;
+        }
+        const MENU_SHADOW: u32 = 0x0004_0812;
+        const MENU_BG: u32 = 0x0011_1A2E;
+        const MENU_BORDER: u32 = 0x0038_BDF8;
+        const MENU_ROW_HOVER: u32 = 0x001E_2D4A;
+        const MENU_ROW_BG: u32 = 0x0015_2036;
+
+        // Soft drop shadow + rounded menu container.
+        canvas.fill_rounded_rect(menu.x + 4, menu.y + 4, menu.w, menu.h, 8, MENU_SHADOW);
+        canvas.fill_rounded_rect(menu.x, menu.y, menu.w, menu.h, 8, MENU_BG);
+        canvas.draw_rect_outline(menu.x, menu.y, menu.w, menu.h, MENU_BORDER);
+
+        // Header bar.
+        canvas.draw_str_8x16_bold(
+            menu.x + 12,
+            menu.y + 9,
+            menu.w.saturating_sub(24),
+            "APPLICATIONS",
+            COLOR_TOPBAR_ACCENT,
+            None,
+        );
+        canvas.fill_rect(
+            menu.x + 8,
+            menu.y + LAUNCHER_HEADER_H - 1,
+            menu.w.saturating_sub(16),
+            1,
+            COLOR_TOPBAR_BORDER,
+        );
+
+        // Clickable / keyboard-selectable application rows.
+        for (idx, item) in LAUNCHER_ITEMS.iter().enumerate() {
+            let r = Self::launcher_item_rect(idx);
+            let selected = idx == self.launcher_selected;
+            let row_bg = if selected { MENU_ROW_HOVER } else { MENU_ROW_BG };
+            canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 6, row_bg);
+            if selected {
+                canvas.draw_rect_outline(r.x, r.y, r.w, r.h, COLOR_TOPBAR_ACCENT);
+            }
+            // Colored app icon pill on the left.
+            let icon_x = r.x + 8;
+            let icon_y = r.y + 6;
+            canvas.fill_rounded_rect(icon_x, icon_y, 28, 28, 6, item.accent);
+            canvas.draw_str_8x16_clipped(
+                icon_x + 6,
+                icon_y + 6,
+                20,
+                item.badge,
+                COLOR_TEXT_PRIMARY,
+                None,
+            );
+
+            // Title + subtle subtitle.
+            let tx = icon_x + 36;
+            let tw = r.w.saturating_sub(48);
+            canvas.draw_str_8x16_bold(tx, r.y + 4, tw, item.title, COLOR_TEXT_PRIMARY, None);
+            canvas.draw_str_8x16_clipped(tx, r.y + 21, tw, item.subtitle, COLOR_TEXT_MUTED, None);
+        }
+
+        // Footer hotkey hint strip.
+        let foot_y = menu.y + menu.h - LAUNCHER_FOOTER_H;
+        canvas.fill_rect(
+            menu.x + 8,
+            foot_y,
+            menu.w.saturating_sub(16),
+            1,
+            COLOR_TOPBAR_BORDER,
+        );
+        canvas.draw_str_8x16_clipped(
+            menu.x + 12,
+            foot_y + 6,
+            menu.w.saturating_sub(24),
+            "Alt+Space:Menu  Esc:Close",
+            COLOR_TEXT_MUTED,
+            None,
+        );
+    }
+
+    fn activate_launcher_item(
+        &mut self,
+        idx: usize,
+        screen_w: u32,
+        screen_h: u32,
+        out: &mut InputOutcome,
+    ) {
+        self.launcher_open = false;
+        out.redraw_all = true;
+        let Some(item) = LAUNCHER_ITEMS.get(idx) else {
+            return;
+        };
+        match item.action {
+            LauncherAction::Spawn(kind) => {
+                if !self.sak_active {
+                    self.spawn_requests = self.spawn_requests.saturating_add(1);
+                    out.spawn_window_requested = true;
+                    out.spawn_app_kind = Some(kind);
+                }
+            }
+            LauncherAction::ToggleDashboard => {
+                let _ = self.set_dashboard_mode(0, screen_w, screen_h);
+            }
+        }
+    }
+
+    /// Draws the unspoofable `36px` dark-slate top status bar with `[ CAIRN ▾ ]` Start Menu
+    /// button, workspace pills `[1] [2] [3]`, crisp 8×16 window tabs, live CPU/RAM meters,
+    /// `HH:MM:SS` clock, and `[SAK]` shield (or crimson SAK banner when active).
     pub fn draw_top_bar(&self, canvas: &mut Canvas<'_>) {
         let w = canvas.width();
         if w == 0 || canvas.height() < TOP_BAR_HEIGHT {
@@ -1415,41 +1603,55 @@ impl Compositor {
         };
 
         canvas.fill_rect(0, 0, w, TOP_BAR_HEIGHT, bg);
-        canvas.fill_rect(0, TOP_BAR_HEIGHT - 2, w, 2, accent);
+        canvas.fill_rect(0, TOP_BAR_HEIGHT - 1, w, 1, COLOR_TOPBAR_BORDER);
 
         if self.sak_active {
             // Unspoofable crimson SAK ADMIN trusted-path banner.
-            let msg = "[SAK ADMIN - UNTRUSTED INPUT SUSPENDED]";
-            let pill_w = ((msg.len() as u32) * 8 + 16).min(w.saturating_sub(12));
+            let msg = "SAK ADMIN - UNTRUSTED INPUT SUSPENDED";
+            let pill_w = ((msg.len() as u32) * 8 + 24).min(w.saturating_sub(12));
             let pill_x = (w.saturating_sub(pill_w)) / 2;
-            canvas.fill_rect(pill_x, 4, pill_w, TOP_BAR_HEIGHT - 10, COLOR_TOPBAR_SAK_PILL);
-            draw_str_clipped(
-                canvas,
-                pill_x + 8,
-                11,
-                pill_w.saturating_sub(16),
+            canvas.fill_rounded_rect(pill_x, 5, pill_w, 26, 5, COLOR_TOPBAR_SAK_PILL);
+            canvas.draw_str_8x16_bold(
+                pill_x + 12,
+                10,
+                pill_w.saturating_sub(24),
                 msg,
                 COLOR_TEXT_PRIMARY,
-                COLOR_TOPBAR_SAK_PILL,
+                None,
             );
             return;
         }
 
-        // --- LEFT: [CAIRN] badge + workspace pills [1] [2] [3] + launcher pills [+ Term] [+ Monitor] ---
-        let mut x = 6u32;
+        // --- LEFT: [ CAIRN ▾ ] Start Menu button + workspace pills [1] [2] [3] ---
         let pill_y = 5u32;
-        let pill_h = 20u32;
-        let text_y = 11u32;
+        let pill_h = 26u32;
+        let text_y = 10u32;
 
-        // [CAIRN] badge (50px)
-        let cairn_w = 50u32;
-        canvas.fill_rounded_rect(x, pill_y, cairn_w, pill_h, 4, COLOR_TOPBAR_PILL_ACTIVE);
-        canvas.draw_str(x + 5, text_y, "CAIRN", COLOR_TEXT_PRIMARY, COLOR_TOPBAR_PILL_ACTIVE);
-        x += cairn_w + 6;
+        let start_rect = Self::top_bar_start_button_rect();
+        let start_bg = if self.launcher_open {
+            COLOR_TOPBAR_ACCENT
+        } else {
+            COLOR_TOPBAR_PILL_ACTIVE
+        };
+        let start_fg = if self.launcher_open {
+            COLOR_DESKTOP_BG
+        } else {
+            COLOR_TEXT_PRIMARY
+        };
+        canvas.fill_rounded_rect(start_rect.x, start_rect.y, start_rect.w, start_rect.h, 6, start_bg);
+        canvas.draw_str_8x16_bold(
+            start_rect.x + 10,
+            text_y,
+            start_rect.w.saturating_sub(14),
+            if self.launcher_open { "CAIRN ▴" } else { "CAIRN ▾" },
+            start_fg,
+            None,
+        );
+        let mut x = start_rect.x + start_rect.w + 10;
 
-        // Workspace pills [1] [2] [3] (22px each + 3px gap)
+        // Workspace pills [1] [2] [3] (26px each + 4px gap)
         for ws in 0..WORKSPACE_COUNT {
-            let ws_w = 22u32;
+            let ws_w = 26u32;
             let active = ws == self.active_workspace;
             let has_win = self.surfaces.iter().any(|s| s.workspace == ws);
             let pbg = if active {
@@ -1464,157 +1666,94 @@ impl Compositor {
             } else {
                 COLOR_TEXT_MUTED
             };
-            canvas.fill_rounded_rect(x, pill_y, ws_w, pill_h, 4, pbg);
+            canvas.fill_rounded_rect(x, pill_y, ws_w, pill_h, 5, pbg);
             let digit = (b'1' + ws) as char;
-            canvas.draw_char(x + 7, text_y, digit, pfg, pbg);
+            canvas.draw_char_8x16(x + 9, text_y, digit, pfg, None);
             if has_win && !active {
-                canvas.fill_rect(x + 9, pill_y + pill_h - 3, 4, 2, COLOR_TOPBAR_ACCENT);
+                canvas.fill_rect(x + 9, pill_y + pill_h - 3, 8, 2, COLOR_TOPBAR_ACCENT);
             }
-            x += ws_w + 3;
+            x += ws_w + 4;
         }
+        x += 6;
 
-        // Clickable launcher pills: [+ Term] and [+ Monitor] (or [+ Top] on narrow displays)
         let right_start = self.top_bar_right_x(w);
-        let term_pill = Self::top_bar_launcher_term_rect(w);
-        if term_pill.x + term_pill.w + 4 < right_start {
-            canvas.fill_rounded_rect(
-                term_pill.x,
-                term_pill.y,
-                term_pill.w,
-                term_pill.h,
-                4,
-                COLOR_LAUNCHER_TERM_BG,
-            );
-            canvas.draw_str(
-                term_pill.x + 5,
-                text_y,
-                "+ Term",
-                COLOR_TEXT_PRIMARY,
-                COLOR_LAUNCHER_TERM_BG,
-            );
-            x = term_pill.x + term_pill.w + 4;
-        }
-        let mon_pill = Self::top_bar_launcher_monitor_rect(w);
-        if mon_pill.x + mon_pill.w + 4 < right_start {
-            canvas.fill_rounded_rect(
-                mon_pill.x,
-                mon_pill.y,
-                mon_pill.w,
-                mon_pill.h,
-                4,
-                COLOR_LAUNCHER_MON_BG,
-            );
-            let mon_label = if w >= 960 { "+ Monitor" } else { "+ Top" };
-            canvas.draw_str(
-                mon_pill.x + 5,
-                text_y,
-                mon_label,
-                COLOR_TEXT_PRIMARY,
-                COLOR_LAUNCHER_MON_BG,
-            );
-            x = mon_pill.x + mon_pill.w + 4;
-        }
-        let clk_pill = Self::top_bar_launcher_clock_rect(w);
-        if clk_pill.w > 0 && clk_pill.x + clk_pill.w + 4 < right_start {
-            canvas.fill_rounded_rect(
-                clk_pill.x,
-                clk_pill.y,
-                clk_pill.w,
-                clk_pill.h,
-                4,
-                COLOR_LAUNCHER_CLOCK_BG,
-            );
-            let clk_label = if w >= 960 { "+ Clock" } else { "+ Clk" };
-            canvas.draw_str(
-                clk_pill.x + 5,
-                text_y,
-                clk_label,
-                COLOR_TEXT_PRIMARY,
-                COLOR_LAUNCHER_CLOCK_BG,
-            );
-            x = clk_pill.x + clk_pill.w + 6;
-        } else {
-            x += 2;
-        }
-        if self.is_monocle() && x + 28 < right_start {
-            canvas.fill_rounded_rect(x, pill_y, 24, pill_h, 4, COLOR_TOPBAR_PILL_BG);
-            canvas.draw_str(x + 4, text_y, "FS", COLOR_BORDER_FOCUSED, COLOR_TOPBAR_PILL_BG);
-            x += 28;
+        if self.is_monocle() && x + 36 < right_start {
+            canvas.fill_rounded_rect(x, pill_y, 32, pill_h, 5, COLOR_TOPBAR_PILL_BG);
+            canvas.draw_str_8x16_bold(x + 8, text_y, 20, "FS", COLOR_BORDER_FOCUSED, None);
+            x += 38;
         }
 
         // --- RIGHT: CPU mini-bars + RAM bar + HH:MM:SS clock + [SAK] shield ---
-        let mut rx = w.saturating_sub(6);
+        let mut rx = w.saturating_sub(8);
 
-        // [SAK] shield badge (46px)
-        let sak_w = 46u32;
+        // [SAK] shield badge (50px)
+        let sak_w = 50u32;
         rx = rx.saturating_sub(sak_w);
-        canvas.fill_rect(rx, pill_y, sak_w, pill_h, COLOR_SAK_READY_BG);
-        canvas.draw_rect_outline(rx, pill_y, sak_w, pill_h, COLOR_TOPBAR_ACCENT);
-        canvas.draw_str(rx + 3, text_y, "[SAK]", COLOR_TEXT_PRIMARY, COLOR_SAK_READY_BG);
+        canvas.fill_rounded_rect(rx, pill_y, sak_w, pill_h, 5, COLOR_SAK_READY_BG);
+        canvas.draw_rect_outline(rx, pill_y, sak_w, pill_h, accent);
+        canvas.draw_str_8x16_bold(rx + 12, text_y, sak_w.saturating_sub(14), "SAK", COLOR_TEXT_PRIMARY, None);
 
-        // Live HH:MM:SS wall clock (68px)
+        // Live HH:MM:SS wall clock (76px)
         rx = rx.saturating_sub(6);
-        let clock_w = 68u32;
+        let clock_w = 76u32;
         rx = rx.saturating_sub(clock_w);
         let (hh, mm, ss) = self.telemetry.clock_hms();
         let mut clock_buf = [0u8; 8];
         format_hms(&mut clock_buf, hh, mm, ss);
         if let Ok(cs) = core::str::from_utf8(&clock_buf) {
-            canvas.fill_rect(rx, pill_y, clock_w, pill_h, COLOR_TOPBAR_PILL_BG);
-            canvas.draw_str(rx + 2, text_y, cs, COLOR_TEXT_PRIMARY, COLOR_TOPBAR_PILL_BG);
+            canvas.fill_rounded_rect(rx, pill_y, clock_w, pill_h, 5, COLOR_TOPBAR_PILL_BG);
+            canvas.draw_str_8x16_clipped(rx + 6, text_y, clock_w.saturating_sub(10), cs, COLOR_TEXT_PRIMARY, None);
         }
 
-        if w >= 600 {
-            // RAM usage mini-bar (90px)
+        if w >= 640 {
+            // RAM usage mini-bar (96px)
             rx = rx.saturating_sub(6);
-            let ram_w = 90u32;
+            let ram_w = 96u32;
             rx = rx.saturating_sub(ram_w);
             let (used_mib, total_mib, ram_pct) = self.telemetry.ram_mib();
-            canvas.fill_rect(rx, pill_y, ram_w, pill_h, COLOR_TOPBAR_PILL_BG);
+            canvas.fill_rounded_rect(rx, pill_y, ram_w, pill_h, 5, COLOR_TOPBAR_PILL_BG);
             let mut ram_buf = [0u8; 16];
             let ram_len = format_ram_short(&mut ram_buf, used_mib, total_mib);
             if let Ok(rs) = core::str::from_utf8(&ram_buf[..ram_len]) {
-                draw_str_clipped(
-                    canvas,
-                    rx + 4,
-                    pill_y + 3,
-                    ram_w.saturating_sub(8),
+                canvas.draw_str_8x16_clipped(
+                    rx + 6,
+                    pill_y + 2,
+                    ram_w.saturating_sub(10),
                     rs,
                     COLOR_TEXT_MUTED,
-                    COLOR_TOPBAR_PILL_BG,
+                    None,
                 );
             }
-            // Bottom mini progress bar inside RAM pill
-            let bar_x = rx + 4;
+            let bar_x = rx + 6;
             let bar_y = pill_y + pill_h - 5;
-            let bar_w = ram_w.saturating_sub(8);
+            let bar_w = ram_w.saturating_sub(12);
             canvas.fill_rect(bar_x, bar_y, bar_w, 3, COLOR_DESKTOP_BG);
             let fill_w = (bar_w.saturating_mul(ram_pct as u32)) / 100;
             if fill_w > 0 {
                 canvas.fill_rect(bar_x, bar_y, fill_w, 3, meter_color(ram_pct));
             }
 
-            // Live CPU load mini-bars (42px)
+            // Live CPU load mini-bars (46px)
             rx = rx.saturating_sub(6);
-            let cpu_w = 42u32;
+            let cpu_w = 46u32;
             rx = rx.saturating_sub(cpu_w);
-            canvas.fill_rect(rx, pill_y, cpu_w, pill_h, COLOR_TOPBAR_PILL_BG);
+            canvas.fill_rounded_rect(rx, pill_y, cpu_w, pill_h, 5, COLOR_TOPBAR_PILL_BG);
             let cpu_n = (self.telemetry.online_cpus as usize).clamp(1, 8);
-            let slot_w = (cpu_w.saturating_sub(6)) / (cpu_n as u32);
+            let slot_w = (cpu_w.saturating_sub(8)) / (cpu_n as u32);
             let bar_w = slot_w.saturating_sub(1).max(2);
-            let max_bar_h = pill_h.saturating_sub(6);
+            let max_bar_h = pill_h.saturating_sub(8);
             for i in 0..cpu_n {
                 let pct = self.telemetry.cpu_util_pct[i];
-                let bx = rx + 3 + (i as u32) * slot_w;
+                let bx = rx + 4 + (i as u32) * slot_w;
                 let bh = ((max_bar_h.saturating_mul(pct as u32)) / 100).max(2);
-                let by = pill_y + pill_h - 3 - bh;
-                canvas.fill_rect(bx, pill_y + 3, bar_w, max_bar_h, COLOR_DESKTOP_BG);
+                let by = pill_y + pill_h - 4 - bh;
+                canvas.fill_rect(bx, pill_y + 4, bar_w, max_bar_h, COLOR_DESKTOP_BG);
                 canvas.fill_rect(bx, by, bar_w, bh, meter_color(pct));
             }
         }
 
-        // --- CENTER / LEFT-CENTER: Window tab pills + Focused TrustTier pill & title ---
-        let avail_mid_end = right_start.saturating_sub(6);
+        // --- CENTER: Clean open window tab pills ---
+        let avail_mid_end = right_start.saturating_sub(8);
         let ws_surfaces: Vec<&SurfaceEntry> = self
             .surfaces
             .iter()
@@ -1622,64 +1761,48 @@ impl Compositor {
             .collect();
 
         if ws_surfaces.is_empty() {
-            if x + 128 < avail_mid_end {
-                canvas.draw_str(x + 4, text_y, "Compositor Ready", COLOR_TEXT_MUTED, bg);
+            if x + 120 < avail_mid_end {
+                canvas.draw_str_8x16_clipped(
+                    x + 4,
+                    text_y,
+                    avail_mid_end.saturating_sub(x + 8),
+                    "Desktop Ready",
+                    COLOR_TEXT_MUTED,
+                    None,
+                );
             }
             return;
         }
 
-        // Draw open window tab pills on the left
         for s in &ws_surfaces {
-            let tab_w = 68u32;
-            if x + tab_w + 8 > avail_mid_end {
+            let tab_w = 132u32;
+            if x + tab_w + 6 > avail_mid_end {
                 break;
             }
             let (tier_color, _) = trust_chrome(s.trust_tier);
             let tbg = if s.focused {
                 COLOR_TITLE_FOCUSED_BG
             } else {
-                COLOR_TOPBAR_BORDER
+                COLOR_TOPBAR_PILL_BG
             };
-            canvas.fill_rect(x, pill_y, tab_w, pill_h, tbg);
-            canvas.fill_rect(x, pill_y, 3, pill_h, tier_color);
-            draw_str_clipped(
-                canvas,
-                x + 6,
+            canvas.fill_rounded_rect(x, pill_y, tab_w, pill_h, 5, tbg);
+            canvas.fill_rect(x, pill_y + 4, 3, pill_h - 8, tier_color);
+            if s.focused {
+                canvas.fill_rect(x + 6, pill_y + pill_h - 2, tab_w - 12, 2, COLOR_TOPBAR_ACCENT);
+            }
+            canvas.draw_str_8x16_clipped(
+                x + 10,
                 text_y,
-                tab_w.saturating_sub(9),
+                tab_w.saturating_sub(14),
                 &s.title,
                 if s.focused {
                     COLOR_TEXT_PRIMARY
                 } else {
                     COLOR_TEXT_MUTED
                 },
-                tbg,
+                None,
             );
-            x += tab_w + 4;
-        }
-
-        // Focused surface TrustTier pill + title in remaining center space
-        if let Some(focused) = ws_surfaces.iter().find(|s| s.focused) {
-            let (tier_color, badge) = trust_chrome(focused.trust_tier);
-            let badge_w = (badge.len() as u32) * 8 + 8;
-            if x + badge_w + 8 <= avail_mid_end {
-                let cx = x + 6;
-                canvas.fill_rect(cx, pill_y, badge_w, pill_h, tier_color);
-                canvas.draw_str(cx + 4, text_y, badge, COLOR_DESKTOP_BG, tier_color);
-                let title_x = cx + badge_w + 6;
-                let rem = avail_mid_end.saturating_sub(title_x);
-                if rem >= 16 {
-                    draw_str_clipped(
-                        canvas,
-                        title_x,
-                        text_y,
-                        rem,
-                        &focused.title,
-                        COLOR_TEXT_PRIMARY,
-                        bg,
-                    );
-                }
-            }
+            x += tab_w + 6;
         }
     }
 
@@ -1711,19 +1834,18 @@ impl Compositor {
         let mut y = dy + 8;
 
         // Header + [x] close button
-        draw_str_clipped(
-            canvas,
+        canvas.draw_str_8x16_bold(
             pad_x,
             y + 2,
-            inner_w.saturating_sub(24),
+            inner_w.saturating_sub(28),
             "SYSTEM DASHBOARD",
             accent,
-            COLOR_DRAWER_BG,
+            None,
         );
-        let close_x = dx + dw - 24;
-        canvas.fill_rect(close_x, y, 16, 14, COLOR_CLOSE_BTN_BG);
-        canvas.draw_char(close_x + 4, y + 3, 'x', COLOR_TEXT_PRIMARY, COLOR_CLOSE_BTN_BG);
-        y += 20;
+        let close_x = dx + dw - 28;
+        canvas.fill_rounded_rect(close_x, y, 20, 20, 4, COLOR_CLOSE_BTN_BG);
+        canvas.draw_char_8x16(close_x + 6, y + 2, 'x', COLOR_TEXT_PRIMARY, None);
+        y += 24;
         canvas.fill_rect(pad_x, y, inner_w, 1, COLOR_TOPBAR_BORDER);
 
         // Quick-launch app buttons: [+ Term], [+ Mon], and [+ Clock]
@@ -1735,129 +1857,127 @@ impl Compositor {
             term_btn.y,
             term_btn.w,
             term_btn.h,
-            4,
+            5,
             COLOR_LAUNCHER_TERM_BG,
         );
-        draw_str_clipped(
-            canvas,
-            term_btn.x + 6,
-            term_btn.y + 5,
-            term_btn.w.saturating_sub(8),
+        canvas.draw_str_8x16_clipped(
+            term_btn.x + 8,
+            term_btn.y + 4,
+            term_btn.w.saturating_sub(10),
             "+ Term",
             COLOR_TEXT_PRIMARY,
-            COLOR_LAUNCHER_TERM_BG,
+            None,
         );
         canvas.fill_rounded_rect(
             mon_btn.x,
             mon_btn.y,
             mon_btn.w,
             mon_btn.h,
-            4,
+            5,
             COLOR_LAUNCHER_MON_BG,
         );
-        draw_str_clipped(
-            canvas,
-            mon_btn.x + 6,
-            mon_btn.y + 5,
-            mon_btn.w.saturating_sub(8),
+        canvas.draw_str_8x16_clipped(
+            mon_btn.x + 8,
+            mon_btn.y + 4,
+            mon_btn.w.saturating_sub(10),
             "+ Mon",
             COLOR_TEXT_PRIMARY,
-            COLOR_LAUNCHER_MON_BG,
+            None,
         );
         canvas.fill_rounded_rect(
             clk_btn.x,
             clk_btn.y,
             clk_btn.w,
             clk_btn.h,
-            4,
+            5,
             COLOR_LAUNCHER_CLOCK_BG,
         );
-        draw_str_clipped(
-            canvas,
+        canvas.draw_str_8x16_clipped(
             clk_btn.x + 6,
-            clk_btn.y + 5,
+            clk_btn.y + 4,
             clk_btn.w.saturating_sub(8),
             "+ Clock",
             COLOR_TEXT_PRIMARY,
-            COLOR_LAUNCHER_CLOCK_BG,
+            None,
         );
-        y = term_btn.y + term_btn.h + 8;
+        y = term_btn.y + term_btn.h + 10;
 
         // --- Section 1: Per-CPU Utilization Bars ---
-        canvas.draw_str(pad_x, y, "CPU CORES", COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
-        y += 12;
+        canvas.draw_str_8x16_bold(pad_x, y, inner_w, "CPU CORES", COLOR_TEXT_MUTED, None);
+        y += 18;
         let cpu_n = (self.telemetry.online_cpus as usize).clamp(1, 8);
         for i in 0..cpu_n {
-            if y + 14 > sh.saturating_sub(80) {
+            if y + 18 > sh.saturating_sub(110) {
                 break;
             }
             let pct = self.telemetry.cpu_util_pct[i];
             let mut lbl = [0u8; 12];
             let lbl_len = format_cpu_label(&mut lbl, i as u32);
             if let Ok(ls) = core::str::from_utf8(&lbl[..lbl_len]) {
-                canvas.draw_str(pad_x, y + 1, ls, COLOR_TEXT_PRIMARY, COLOR_DRAWER_BG);
+                canvas.draw_str_8x16_clipped(pad_x, y, 40, ls, COLOR_TEXT_PRIMARY, None);
             }
-            let bar_x = pad_x + 36;
-            let bar_w = inner_w.saturating_sub(72);
-            canvas.fill_rect(bar_x, y + 1, bar_w, 8, COLOR_METER_BG);
+            let bar_x = pad_x + 40;
+            let bar_w = inner_w.saturating_sub(82);
+            canvas.fill_rounded_rect(bar_x, y + 3, bar_w, 10, 3, COLOR_METER_BG);
             let fw = (bar_w.saturating_mul(pct as u32)) / 100;
             if fw > 0 {
-                canvas.fill_rect(bar_x, y + 1, fw, 8, meter_color(pct));
+                canvas.fill_rounded_rect(bar_x, y + 3, fw, 10, 3, meter_color(pct));
             }
             let mut pbuf = [0u8; 6];
             let plen = format_pct(&mut pbuf, pct);
             if let Ok(ps) = core::str::from_utf8(&pbuf[..plen]) {
-                canvas.draw_str(
-                    bar_x + bar_w + 4,
-                    y + 1,
+                canvas.draw_str_8x16_clipped(
+                    bar_x + bar_w + 6,
+                    y,
+                    36,
                     ps,
                     COLOR_TEXT_MUTED,
-                    COLOR_DRAWER_BG,
+                    None,
                 );
             }
-            y += 13;
+            y += 18;
         }
         y += 6;
 
         // --- Section 2: RAM / Frames & Kernel Counters ---
-        if y + 66 < sh {
+        if y + 110 < sh {
             canvas.fill_rect(pad_x, y, inner_w, 1, COLOR_TOPBAR_BORDER);
             y += 6;
-            canvas.draw_str(pad_x, y, "MEMORY & KERNEL", COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
-            y += 12;
+            canvas.draw_str_8x16_bold(pad_x, y, inner_w, "MEMORY & KERNEL", COLOR_TEXT_MUTED, None);
+            y += 18;
 
             let (used_mib, total_mib, ram_pct) = self.telemetry.ram_mib();
-            canvas.fill_rect(pad_x, y, inner_w, 8, COLOR_METER_BG);
+            canvas.fill_rounded_rect(pad_x, y, inner_w, 10, 3, COLOR_METER_BG);
             let fw = (inner_w.saturating_mul(ram_pct as u32)) / 100;
             if fw > 0 {
-                canvas.fill_rect(pad_x, y, fw, 8, meter_color(ram_pct));
+                canvas.fill_rounded_rect(pad_x, y, fw, 10, 3, meter_color(ram_pct));
             }
-            y += 11;
+            y += 14;
 
             let mut line = [0u8; 40];
             let len = format_kv_ratio(&mut line, b"RAM   : ", used_mib, total_mib, b" MiB");
             if let Ok(s) = core::str::from_utf8(&line[..len]) {
-                draw_str_clipped(canvas, pad_x, y, inner_w, s, COLOR_TEXT_PRIMARY, COLOR_DRAWER_BG);
+                canvas.draw_str_8x16_clipped(pad_x, y, inner_w, s, COLOR_TEXT_PRIMARY, None);
             }
-            y += 11;
+            y += 17;
 
             let len = format_kv_u64(&mut line, b"FreeFr: ", self.telemetry.free_frames);
             if let Ok(s) = core::str::from_utf8(&line[..len]) {
-                draw_str_clipped(canvas, pad_x, y, inner_w, s, COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
+                canvas.draw_str_8x16_clipped(pad_x, y, inner_w, s, COLOR_TEXT_MUTED, None);
             }
-            y += 11;
+            y += 17;
 
             let len = format_kv_u64(&mut line, b"Traps : ", self.telemetry.trap_total_count);
             if let Ok(s) = core::str::from_utf8(&line[..len]) {
-                draw_str_clipped(canvas, pad_x, y, inner_w, s, COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
+                canvas.draw_str_8x16_clipped(pad_x, y, inner_w, s, COLOR_TEXT_MUTED, None);
             }
-            y += 11;
+            y += 17;
 
             let len = format_kv_u64(&mut line, b"IRQs  : ", self.telemetry.irq_ipi_count);
             if let Ok(s) = core::str::from_utf8(&line[..len]) {
-                draw_str_clipped(canvas, pad_x, y, inner_w, s, COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
+                canvas.draw_str_8x16_clipped(pad_x, y, inner_w, s, COLOR_TEXT_MUTED, None);
             }
-            y += 11;
+            y += 17;
 
             let len = format_kv_ratio(
                 &mut line,
@@ -1867,24 +1987,24 @@ impl Compositor {
                 b"",
             );
             if let Ok(s) = core::str::from_utf8(&line[..len]) {
-                draw_str_clipped(canvas, pad_x, y, inner_w, s, COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
+                canvas.draw_str_8x16_clipped(pad_x, y, inner_w, s, COLOR_TEXT_MUTED, None);
             }
-            y += 14;
+            y += 20;
         }
 
         // --- Section 3: Active Surfaces (Click-to-Focus) ---
         let surf_list_start = self.drawer_surface_list_y(sh);
-        let y = y.max(surf_list_start.saturating_sub(14));
-        if y + 28 < sh {
+        let y = y.max(surf_list_start.saturating_sub(20));
+        if y + 40 < sh {
             canvas.fill_rect(pad_x, y, inner_w, 1, COLOR_TOPBAR_BORDER);
             let mut sy = y + 6;
-            canvas.draw_str(pad_x, sy, "SURFACES (CLICK)", COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
-            sy += 12;
+            canvas.draw_str_8x16_bold(pad_x, sy, inner_w, "WINDOWS", COLOR_TEXT_MUTED, None);
+            sy += 18;
             if self.surfaces.is_empty() {
-                canvas.draw_str(pad_x, sy, "(no windows)", COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
+                canvas.draw_str_8x16_clipped(pad_x, sy, inner_w, "(no windows)", COLOR_TEXT_MUTED, None);
             } else {
                 for s in &self.surfaces {
-                    if sy + 16 > sh.saturating_sub(82) {
+                    if sy + 22 > sh.saturating_sub(124) {
                         break;
                     }
                     let (tier_color, _) = trust_chrome(s.trust_tier);
@@ -1893,69 +2013,61 @@ impl Compositor {
                     } else {
                         COLOR_DRAWER_CARD
                     };
-                    canvas.fill_rect(pad_x, sy, inner_w, 14, row_bg);
-                    canvas.fill_rect(pad_x, sy, 3, 14, tier_color);
+                    canvas.fill_rounded_rect(pad_x, sy, inner_w, 20, 4, row_bg);
+                    canvas.fill_rect(pad_x, sy + 2, 3, 16, tier_color);
                     let ws_ch = (b'1' + s.workspace) as char;
-                    canvas.draw_char(pad_x + 6, sy + 3, ws_ch, COLOR_TEXT_MUTED, row_bg);
-                    canvas.draw_str(
-                        pad_x + 18,
-                        sy + 3,
+                    canvas.draw_char_8x16(pad_x + 8, sy + 2, ws_ch, COLOR_TEXT_MUTED, None);
+                    canvas.draw_str_8x16_clipped(
+                        pad_x + 22,
+                        sy + 2,
+                        32,
                         trust_short_tag(s.trust_tier),
                         tier_color,
-                        row_bg,
+                        None,
                     );
-                    draw_str_clipped(
-                        canvas,
-                        pad_x + 48,
-                        sy + 3,
-                        inner_w.saturating_sub(52),
+                    canvas.draw_str_8x16_clipped(
+                        pad_x + 56,
+                        sy + 2,
+                        inner_w.saturating_sub(60),
                         &s.title,
                         COLOR_TEXT_PRIMARY,
-                        row_bg,
+                        None,
                     );
-                    sy += 16;
+                    sy += 24;
                 }
             }
         }
 
         // --- Section 4: Shortcut Quick Reference (pinned at bottom) ---
-        let ref_h = 90u32;
-        if sh > TOP_BAR_HEIGHT + ref_h + 120 {
+        let ref_h = 122u32;
+        if sh > TOP_BAR_HEIGHT + ref_h + 140 {
             let mut ky = sh - ref_h;
             canvas.fill_rect(pad_x, ky, inner_w, 1, COLOR_TOPBAR_BORDER);
             ky += 6;
-            canvas.draw_str(pad_x, ky, "SHORTCUTS", COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
-            ky += 12;
+            canvas.draw_str_8x16_bold(pad_x, ky, inner_w, "SHORTCUTS", COLOR_TEXT_MUTED, None);
+            ky += 18;
             const HINTS: [&str; 6] = [
-                "Sup+Ent/M Term/Mon",
-                "Sup+C     Clock",
-                "Sup+Q/F   Close/FS",
-                "Sup+Spc   MasterSwp",
-                "Sup+HJKL  Focus",
-                "Ctrl+]    SAK Admin",
+                "Alt+Spc  App Launcher",
+                "Sup+Ent  Terminal",
+                "Sup+A/C  Tracker / Clk",
+                "Sup+Q/F  Close / Full",
+                "Sup+HJKL Focus Window",
+                "Ctrl+]   SAK Admin",
             ];
             for hint in HINTS {
-                draw_str_clipped(
-                    canvas,
-                    pad_x,
-                    ky,
-                    inner_w,
-                    hint,
-                    COLOR_TEXT_PRIMARY,
-                    COLOR_DRAWER_BG,
-                );
-                ky += 11;
+                canvas.draw_str_8x16_clipped(pad_x, ky, inner_w, hint, COLOR_TEXT_PRIMARY, None);
+                ky += 16;
             }
         }
     }
 
     fn drawer_surface_list_y(&self, _screen_h: u32) -> u32 {
         let cpu_n = (self.telemetry.online_cpus as u32).clamp(1, 8);
-        TOP_BAR_HEIGHT + 34 + 18 + 8 + 12 + cpu_n * 13 + 6 + 6 + 12 + 11 + 55 + 14 + 18
+        TOP_BAR_HEIGHT + 38 + 24 + 10 + 18 + cpu_n * 18 + 6 + 6 + 18 + 14 + 85 + 20 + 24
     }
 
     /// Redraws the full compositor scene (top bar, workspace backdrop, tiled windows,
-    /// dashboard drawer, and mouse cursor overlay).
+    /// dashboard drawer, Start Menu overlay, and mouse cursor overlay).
     pub fn redraw_all(&mut self, canvas: &mut Canvas<'_>, backend_label: &str) {
         self.begin_canvas_update(canvas);
 
@@ -1968,6 +2080,7 @@ impl Compositor {
             canvas.draw_cairn_banner(backend_label);
             self.draw_top_bar(canvas);
             self.draw_dashboard_drawer(canvas);
+            self.draw_launcher_menu(canvas);
             self.finish_canvas_update(canvas);
             return;
         }
@@ -1992,10 +2105,11 @@ impl Compositor {
             }
         }
         self.draw_dashboard_drawer(canvas);
+        self.draw_launcher_menu(canvas);
         self.finish_canvas_update(canvas);
     }
 
-    /// Redraws only window borders/titlebars, top status bar, dashboard drawer, and cursor.
+    /// Redraws only window borders/titlebars, top status bar, dashboard drawer, Start Menu, and cursor.
     pub fn redraw_chrome(&mut self, canvas: &mut Canvas<'_>) {
         self.begin_canvas_update(canvas);
         self.draw_top_bar(canvas);
@@ -2006,14 +2120,16 @@ impl Compositor {
             }
         }
         self.draw_dashboard_drawer(canvas);
+        self.draw_launcher_menu(canvas);
         self.finish_canvas_update(canvas);
     }
 
-    /// Redraws only the top status bar and dashboard drawer (for periodic 500ms live metrics).
+    /// Redraws only the top status bar, dashboard drawer, and Start Menu (for periodic 500ms live metrics).
     pub fn redraw_live_widgets(&mut self, canvas: &mut Canvas<'_>) {
         self.begin_canvas_update(canvas);
         self.draw_top_bar(canvas);
         self.draw_dashboard_drawer(canvas);
+        self.draw_launcher_menu(canvas);
         self.finish_canvas_update(canvas);
     }
 
@@ -2031,7 +2147,11 @@ impl Compositor {
         match ev {
             InputEvent::SakToggle => {
                 self.sak_active = !self.sak_active;
+                if self.sak_active {
+                    self.launcher_open = false;
+                }
                 out.redraw_chrome = true;
+                out.redraw_all = true;
             }
             InputEvent::Key {
                 code: KEY_LEFTMETA,
@@ -2048,6 +2168,59 @@ impl Compositor {
                 self.super_right_held = pressed;
             }
             InputEvent::Key {
+                code: KEY_F1,
+                pressed: true,
+                ..
+            }
+            | InputEvent::Key {
+                code: KEY_SPACE,
+                pressed: true,
+                alt: true,
+                ..
+            } => {
+                if !self.sak_active {
+                    self.launcher_open = !self.launcher_open;
+                    self.launcher_selected = 0;
+                    out.redraw_all = true;
+                }
+            }
+            InputEvent::Key {
+                code: KEY_ESC,
+                pressed: true,
+                ..
+            } if self.launcher_open => {
+                self.launcher_open = false;
+                out.redraw_all = true;
+            }
+            InputEvent::Key {
+                code: KEY_UP,
+                pressed: true,
+                ..
+            } if self.launcher_open => {
+                self.launcher_selected = if self.launcher_selected == 0 {
+                    LAUNCHER_ITEMS.len() - 1
+                } else {
+                    self.launcher_selected - 1
+                };
+                out.redraw_chrome = true;
+            }
+            InputEvent::Key {
+                code: KEY_DOWN,
+                pressed: true,
+                ..
+            } if self.launcher_open => {
+                self.launcher_selected = (self.launcher_selected + 1) % LAUNCHER_ITEMS.len();
+                out.redraw_chrome = true;
+            }
+            InputEvent::Key {
+                code: KEY_ENTER,
+                pressed: true,
+                ..
+            } if self.launcher_open && !self.super_held() => {
+                let idx = self.launcher_selected;
+                self.activate_launcher_item(idx, screen_w, screen_h, &mut out);
+            }
+            InputEvent::Key {
                 code: KEY_F12,
                 pressed: true,
                 ..
@@ -2058,6 +2231,7 @@ impl Compositor {
                 alt: true,
                 ..
             } => {
+                self.launcher_open = false;
                 let _ = self.set_dashboard_mode(0, screen_w, screen_h);
                 out.redraw_all = true;
             }
@@ -2067,6 +2241,7 @@ impl Compositor {
                 ..
             } if self.super_held() => {
                 if !self.sak_active {
+                    self.launcher_open = false;
                     self.spawn_requests = self.spawn_requests.saturating_add(1);
                     out.spawn_window_requested = true;
                     out.spawn_app_kind = Some(fb_spawn_app::TERM);
@@ -2079,6 +2254,7 @@ impl Compositor {
                 ..
             } => {
                 if !self.sak_active {
+                    self.launcher_open = false;
                     self.spawn_requests = self.spawn_requests.saturating_add(1);
                     out.spawn_window_requested = true;
                     out.spawn_app_kind = Some(fb_spawn_app::TERM);
@@ -2090,6 +2266,7 @@ impl Compositor {
                 ..
             } if self.super_held() => {
                 if !self.sak_active {
+                    self.launcher_open = false;
                     self.spawn_requests = self.spawn_requests.saturating_add(1);
                     out.spawn_window_requested = true;
                     out.spawn_app_kind = Some(fb_spawn_app::MONITOR);
@@ -2101,9 +2278,22 @@ impl Compositor {
                 ..
             } if self.super_held() => {
                 if !self.sak_active {
+                    self.launcher_open = false;
                     self.spawn_requests = self.spawn_requests.saturating_add(1);
                     out.spawn_window_requested = true;
                     out.spawn_app_kind = Some(fb_spawn_app::CLOCK);
+                }
+            }
+            InputEvent::Key {
+                code: KEY_A,
+                pressed: true,
+                ..
+            } if self.super_held() => {
+                if !self.sak_active {
+                    self.launcher_open = false;
+                    self.spawn_requests = self.spawn_requests.saturating_add(1);
+                    out.spawn_window_requested = true;
+                    out.spawn_app_kind = Some(fb_spawn_app::TRACKER);
                 }
             }
             InputEvent::Key {
@@ -2296,9 +2486,21 @@ impl Compositor {
                     out.cursor_moved = true;
                 }
 
-                // Hover targets the surface under the cursor on the active workspace.
+                // Hover updates Start Menu selection when open, or forwards to surface under cursor.
                 let cx = self.cursor_x.max(0) as u32;
                 let cy = self.cursor_y.max(0) as u32;
+                if self.launcher_open && !self.sak_active {
+                    for idx in 0..LAUNCHER_ITEMS.len() {
+                        if Self::launcher_item_rect(idx).contains(cx, cy) {
+                            if self.launcher_selected != idx {
+                                self.launcher_selected = idx;
+                                out.redraw_chrome = true;
+                            }
+                            break;
+                        }
+                    }
+                    return out;
+                }
                 let ws = self.active_workspace;
                 let sak = self.sak_active;
                 if let Some(target) = self
@@ -2368,11 +2570,39 @@ impl Compositor {
         screen_h: u32,
         out: &mut InputOutcome,
     ) -> bool {
+        // 0. Floating Start Menu / App Launcher dropdown when open
+        if self.launcher_open && !self.sak_active {
+            let start_rect = Self::top_bar_start_button_rect();
+            if start_rect.contains(cx, cy) {
+                self.launcher_open = false;
+                out.redraw_all = true;
+                return true;
+            }
+            if Self::launcher_menu_rect().contains(cx, cy) {
+                for idx in 0..LAUNCHER_ITEMS.len() {
+                    if Self::launcher_item_rect(idx).contains(cx, cy) {
+                        self.activate_launcher_item(idx, screen_w, screen_h, out);
+                        return true;
+                    }
+                }
+                return true;
+            }
+            // Clicking anywhere outside closes the Start Menu cleanly.
+            self.launcher_open = false;
+            out.redraw_all = true;
+            return true;
+        }
+
         // 1. Top bar clicks
         if cy < TOP_BAR_HEIGHT {
             if self.sak_active {
-                // Clicking crimson SAK bar exits SAK admin mode? Keep Ctrl+] as the
-                // hardware SAK toggle so accidental clicks don't leave SAK, just consume click.
+                return true;
+            }
+            // [ CAIRN ▾ ] Start Menu button
+            if Self::top_bar_start_button_rect().contains(cx, cy) {
+                self.launcher_open = !self.launcher_open;
+                self.launcher_selected = 0;
+                out.redraw_all = true;
                 return true;
             }
             // Right telemetry/clock/SAK zone toggles Dashboard Drawer.
@@ -2382,65 +2612,39 @@ impl Compositor {
                 out.redraw_all = true;
                 return true;
             }
-            // Workspace pills [1] [2] [3] at x = 62, 87, 112 (width 22 + gap 3)
-            let mut wx = 6u32 + 50 + 6;
+            // Workspace pills [1] [2] [3]
+            let start_rect = Self::top_bar_start_button_rect();
+            let mut wx = start_rect.x + start_rect.w + 10;
             for ws in 0..WORKSPACE_COUNT {
-                if HitRect::new(wx, 5, 22, 20).contains(cx, cy) {
+                if HitRect::new(wx, 5, 26, 26).contains(cx, cy) {
                     if self.switch_workspace(ws, screen_w, screen_h) {
                         out.redraw_all = true;
                     }
                     return true;
                 }
-                wx += 25;
+                wx += 30;
             }
-            // Clickable launcher pills: [+ Term] and [+ Monitor]
-            let term_pill = Self::top_bar_launcher_term_rect(screen_w);
-            if term_pill.x + term_pill.w + 4 < right_start && term_pill.contains(cx, cy) {
-                self.spawn_requests = self.spawn_requests.saturating_add(1);
-                out.spawn_window_requested = true;
-                out.spawn_app_kind = Some(fb_spawn_app::TERM);
-                return true;
-            }
-            let mon_pill = Self::top_bar_launcher_monitor_rect(screen_w);
-            if mon_pill.x + mon_pill.w + 4 < right_start && mon_pill.contains(cx, cy) {
-                self.spawn_requests = self.spawn_requests.saturating_add(1);
-                out.spawn_window_requested = true;
-                out.spawn_app_kind = Some(fb_spawn_app::MONITOR);
-                return true;
-            }
-            let clk_pill = Self::top_bar_launcher_clock_rect(screen_w);
-            if clk_pill.w > 0 && clk_pill.x + clk_pill.w + 4 < right_start && clk_pill.contains(cx, cy)
-            {
-                self.spawn_requests = self.spawn_requests.saturating_add(1);
-                out.spawn_window_requested = true;
-                out.spawn_app_kind = Some(fb_spawn_app::CLOCK);
-                return true;
-            }
-            // Open window tab pills starting after launcher pills
-            let mut tx = if clk_pill.w > 0 && clk_pill.x + clk_pill.w + 4 < right_start {
-                clk_pill.x + clk_pill.w + 6
-            } else {
-                mon_pill.x + mon_pill.w + 6
-            };
+            // Open window tab pills starting after workspace pills
+            let mut tx = wx + 6;
             if self.is_monocle() {
-                tx += 28;
+                tx += 38;
             }
             let active_ws = self.active_workspace;
-            let avail_end = right_start.saturating_sub(6);
+            let avail_end = right_start.saturating_sub(8);
             let mut clicked_sid = None;
             for s in &self.surfaces {
                 if s.workspace != active_ws {
                     continue;
                 }
-                let tab_w = 68u32;
-                if tx + tab_w + 8 > avail_end {
+                let tab_w = 132u32;
+                if tx + tab_w + 6 > avail_end {
                     break;
                 }
-                if HitRect::new(tx, 5, tab_w, 20).contains(cx, cy) {
+                if HitRect::new(tx, 5, tab_w, 26).contains(cx, cy) {
                     clicked_sid = Some(s.id);
                     break;
                 }
-                tx += tab_w + 4;
+                tx += tab_w + 6;
             }
             if let Some(sid) = clicked_sid {
                 if self.set_focus(sid, screen_w, screen_h).is_ok() {
@@ -2460,7 +2664,7 @@ impl Compositor {
         if dw > 0 && cx >= screen_w - dw {
             let dx = screen_w - dw;
             // Drawer close [x] button
-            if HitRect::new(dx + dw - 24, TOP_BAR_HEIGHT + 8, 16, 14).contains(cx, cy) {
+            if HitRect::new(dx + dw - 28, TOP_BAR_HEIGHT + 8, 20, 20).contains(cx, cy) {
                 let _ = self.set_dashboard_mode(2, screen_w, screen_h);
                 out.redraw_all = true;
                 return true;
@@ -2491,14 +2695,14 @@ impl Compositor {
             let mut sy = list_y;
             let mut clicked_sid = None;
             for s in &self.surfaces {
-                if sy + 16 > screen_h.saturating_sub(82) {
+                if sy + 22 > screen_h.saturating_sub(124) {
                     break;
                 }
-                if HitRect::new(pad_x, sy, inner_w, 14).contains(cx, cy) {
+                if HitRect::new(pad_x, sy, inner_w, 20).contains(cx, cy) {
                     clicked_sid = Some(s.id);
                     break;
                 }
-                sy += 16;
+                sy += 24;
             }
             if let Some(sid) = clicked_sid {
                 if let Ok(ws_changed) = self.set_focus(sid, screen_w, screen_h) {
@@ -2673,35 +2877,39 @@ fn draw_window_chrome(canvas: &mut Canvas<'_>, s: &SurfaceEntry) {
         } else {
             COLOR_CLOSE_BTN_BG
         };
-        canvas.fill_rect(close_rect.x, close_rect.y, close_rect.w, close_rect.h, cbg);
-        canvas.draw_char(
-            close_rect.x + 5,
-            close_rect.y + 4,
+        canvas.fill_rounded_rect(close_rect.x, close_rect.y, close_rect.w, close_rect.h, 4, cbg);
+        canvas.draw_char_8x16(
+            close_rect.x + 7,
+            close_rect.y + 2,
             'x',
             COLOR_TEXT_PRIMARY,
-            cbg,
+            None,
         );
     }
 
-    // Unspoofable TrustTier colored pill badge + title text clipped before the close button.
-    let badge_x = tx + 8;
-    let badge_w = (short_tag.len() as u32) * 8 + 8;
-    let pill_y = ty + 2;
+    // Unspoofable TrustTier colored pill badge + crisp 8×16 title text clipped before close button.
+    let badge_x = tx + 10;
+    let badge_w = (short_tag.len() as u32) * 8 + 12;
+    let pill_y = ty + 3;
     let pill_h = TITLE_BAR_HEIGHT.saturating_sub(6);
     if badge_x + badge_w < tx + tw {
-        canvas.fill_rounded_rect(badge_x, pill_y, badge_w, pill_h, 3, tier_color);
-        canvas.draw_str(badge_x + 4, ty + 5, short_tag, COLOR_DESKTOP_BG, tier_color);
+        canvas.fill_rounded_rect(badge_x, pill_y, badge_w, pill_h, 4, tier_color);
+        canvas.draw_str_8x16_bold(badge_x + 6, ty + 5, badge_w.saturating_sub(8), short_tag, COLOR_DESKTOP_BG, None);
     }
     let text_y = ty + 5;
-    let title_x = badge_x.saturating_add(badge_w + 8);
+    let title_x = badge_x.saturating_add(badge_w + 10);
     let right_limit = if close_rect.w > 0 {
-        close_rect.x.saturating_sub(4)
+        close_rect.x.saturating_sub(6)
     } else {
-        tx + tw - 4
+        tx + tw - 6
     };
     let avail_w = right_limit.saturating_sub(title_x);
     if avail_w >= 8 && !s.title.is_empty() {
-        draw_str_clipped(canvas, title_x, text_y, avail_w, &s.title, title_fg, title_bg);
+        if s.focused {
+            canvas.draw_str_8x16_bold(title_x, text_y, avail_w, &s.title, title_fg, None);
+        } else {
+            canvas.draw_str_8x16_clipped(title_x, text_y, avail_w, &s.title, title_fg, None);
+        }
     }
 
     // Fill empty content area when no MemoryObject is attached yet.
@@ -2716,23 +2924,6 @@ fn draw_window_chrome(canvas: &mut Canvas<'_>, s: &SurfaceEntry) {
     }
 }
 
-fn draw_str_clipped(
-    canvas: &mut Canvas<'_>,
-    x: u32,
-    y: u32,
-    max_px: u32,
-    text: &str,
-    fg: u32,
-    bg: u32,
-) {
-    let max_chars = (max_px / 8) as usize;
-    if max_chars == 0 {
-        return;
-    }
-    for (i, ch) in text.chars().take(max_chars).enumerate() {
-        canvas.draw_char(x + (i as u32) * 8, y, ch, fg, bg);
-    }
-}
 
 /// Blits a clipped dirty rectangle directly from a surface's zero-copy read-only `MemoryObject`
 /// into the compositor's [`Canvas`] strictly within the surface's content bounds.
@@ -3312,11 +3503,11 @@ mod tests {
         assert_eq!(evs[0].kind, fb_input_kind::POINTER_BUTTON);
         assert_eq!((evs[0].x, evs[0].y), (20, 20));
 
-        // Top-bar clickable launcher pills: [+ Term] and [+ Monitor].
-        let term_pill = Compositor::top_bar_launcher_term_rect(screen_w);
-        comp.cursor_x = (term_pill.x + 8) as i32;
-        comp.cursor_y = (term_pill.y + 8) as i32;
-        let out_term = comp.handle_input_event(
+        // Top-left [ CAIRN ▾ ] Start Menu / App Launcher click + item selection.
+        let start_btn = Compositor::top_bar_start_button_rect();
+        comp.cursor_x = (start_btn.x + 12) as i32;
+        comp.cursor_y = (start_btn.y + 10) as i32;
+        let out_open = comp.handle_input_event(
             InputEvent::PointerButton {
                 button: 0,
                 pressed: true,
@@ -3324,36 +3515,43 @@ mod tests {
             screen_w,
             screen_h,
         );
-        assert_eq!(out_term.spawn_app_kind, Some(fb_spawn_app::TERM));
+        assert!(out_open.redraw_all);
+        assert!(comp.is_launcher_open());
 
-        let mon_pill = Compositor::top_bar_launcher_monitor_rect(screen_w);
-        comp.cursor_x = (mon_pill.x + 8) as i32;
-        comp.cursor_y = (mon_pill.y + 8) as i32;
-        let out_mon = comp.handle_input_event(
-            InputEvent::PointerButton {
-                button: 0,
-                pressed: true,
-            },
-            screen_w,
-            screen_h,
-        );
-        assert_eq!(out_mon.spawn_app_kind, Some(fb_spawn_app::MONITOR));
-
-        let clk_pill = Compositor::top_bar_launcher_clock_rect(screen_w);
-        assert!(clk_pill.w > 0);
-        assert_eq!(Compositor::top_bar_launcher_clock_rect(640).w, 0);
-        assert!(Compositor::top_bar_launcher_clock_rect(800).w > 0);
-        comp.cursor_x = (clk_pill.x + 8) as i32;
-        comp.cursor_y = (clk_pill.y + 8) as i32;
-        let out_clk = comp.handle_input_event(
-            InputEvent::PointerButton {
-                button: 0,
-                pressed: true,
-            },
-            screen_w,
-            screen_h,
-        );
-        assert_eq!(out_clk.spawn_app_kind, Some(fb_spawn_app::CLOCK));
+        // Click item 0 (Terminal), then re-open and click item 1 (MIDI Tracker), item 2 (Clock), item 3 (Monitor).
+        let expected_items = [
+            (0usize, fb_spawn_app::TERM),
+            (1usize, fb_spawn_app::TRACKER),
+            (2usize, fb_spawn_app::CLOCK),
+            (3usize, fb_spawn_app::MONITOR),
+        ];
+        for (idx, expected_kind) in expected_items {
+            if !comp.is_launcher_open() {
+                comp.cursor_x = (start_btn.x + 12) as i32;
+                comp.cursor_y = (start_btn.y + 10) as i32;
+                let _ = comp.handle_input_event(
+                    InputEvent::PointerButton {
+                        button: 0,
+                        pressed: true,
+                    },
+                    screen_w,
+                    screen_h,
+                );
+            }
+            let item_rect = Compositor::launcher_item_rect(idx);
+            comp.cursor_x = (item_rect.x + 20) as i32;
+            comp.cursor_y = (item_rect.y + 12) as i32;
+            let out_item = comp.handle_input_event(
+                InputEvent::PointerButton {
+                    button: 0,
+                    pressed: true,
+                },
+                screen_w,
+                screen_h,
+            );
+            assert_eq!(out_item.spawn_app_kind, Some(expected_kind));
+            assert!(!comp.is_launcher_open());
+        }
 
         // Open dashboard drawer and click drawer's [+ Term], [+ Mon], and [+ Clock] pills too.
         comp.set_dashboard_mode(1, screen_w, screen_h);

@@ -137,16 +137,18 @@ pub fn install() {
 
 #[unsafe(no_mangle)]
 extern "C" fn el1_sync_handler(tf: &TrapFrame) -> ! {
-    let ec = (tf.esr_el1 >> 26) & 0x3f;
-    crate::kprintln!(
-        "\n[PANIC] EL1 sync exception: EC={:#x} ESR={:#018x} ELR={:#018x} FAR={:#018x} SPSR={:#018x}",
-        ec,
-        tf.esr_el1,
-        tf.elr_el1,
-        tf.far_el1,
-        tf.spsr_el1,
-    );
-    crate::arch::shutdown();
+    crate::topple::on_fatal_trap(crate::topple::FatalTrapInfo {
+        kind: "AArch64 EL1 Synchronous Fault",
+        code_label: "ESR",
+        code_val: tf.esr_el1,
+        pc_label: "ELR",
+        pc: tf.elr_el1,
+        fault_addr_label: "FAR",
+        fault_addr: tf.far_el1,
+        sp: (tf as *const TrapFrame) as u64,
+        flags_label: "SPSR",
+        flags: tf.spsr_el1,
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -184,11 +186,16 @@ extern "C" fn el1_irq_handler(_tf: &mut TrapFrame) {
 
 #[unsafe(no_mangle)]
 extern "C" fn unhandled_exception_handler(tf: &TrapFrame) -> ! {
-    crate::kprintln!(
-        "\n[PANIC] Unhandled exception: ESR={:#018x} ELR={:#018x} FAR={:#018x}",
-        tf.esr_el1,
-        tf.elr_el1,
-        tf.far_el1
-    );
-    crate::arch::shutdown();
+    crate::topple::on_fatal_trap(crate::topple::FatalTrapInfo {
+        kind: "AArch64 Unhandled Kernel Exception",
+        code_label: "ESR",
+        code_val: tf.esr_el1,
+        pc_label: "ELR",
+        pc: tf.elr_el1,
+        fault_addr_label: "FAR",
+        fault_addr: tf.far_el1,
+        sp: (tf as *const TrapFrame) as u64,
+        flags_label: "SPSR",
+        flags: tf.spsr_el1,
+    })
 }

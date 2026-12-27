@@ -230,17 +230,26 @@ extern "C" fn cairn_x86_64_kernel_isr(frame: &InterruptFrame) {
     }
 
     let cr2 = super::cpu::read_cr2();
-    crate::kprintln!(
-        "\n[EXC ] Ring-0 x86_64 exception vec={} err={:#x} RIP={:#018x} CS={:#x} RFLAGS={:#x} RSP={:#018x} CR2={:#018x}",
-        frame.vector,
-        frame.error_code,
-        frame.rip,
-        frame.cs,
-        frame.rflags,
-        frame.rsp,
-        cr2
-    );
-    super::cpu::shutdown();
+    let kind = match frame.vector {
+        0 => "x86_64 #DE Divide Error",
+        6 => "x86_64 #UD Invalid Opcode",
+        8 => "x86_64 #DF Double Fault",
+        13 => "x86_64 #GP General Protection Fault",
+        14 => "x86_64 #PF Ring-0 Page Fault",
+        _ => "x86_64 Unhandled Ring-0 Exception",
+    };
+    crate::topple::on_fatal_trap(crate::topple::FatalTrapInfo {
+        kind,
+        code_label: "VEC/ERR",
+        code_val: (frame.vector << 32) | (frame.error_code & 0xFFFF_FFFF),
+        pc_label: "RIP",
+        pc: frame.rip,
+        fault_addr_label: "CR2",
+        fault_addr: cr2,
+        sp: frame.rsp,
+        flags_label: "RFLAGS",
+        flags: frame.rflags,
+    });
 }
 
 global_asm!(

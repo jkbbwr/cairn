@@ -460,12 +460,23 @@ extern "C" fn cairn_s_trap_handler(tf: &mut TrapFrame) {
         return;
     }
 
-    crate::kprintln!(
-        "\n[PANIC] S-mode sync exception: scause={:#x} sepc={:#018x} stval={:#018x} sstatus={:#018x}",
-        tf.scause,
-        tf.sepc,
-        tf.stval,
-        tf.sstatus,
-    );
-    crate::arch::shutdown();
+    let kind = match tf.scause {
+        2 => "RISC-V Illegal Instruction (S-mode)",
+        12 => "RISC-V Instruction Page Fault (S-mode)",
+        13 => "RISC-V Load Page Fault (S-mode)",
+        15 => "RISC-V Store/AMO Page Fault (S-mode)",
+        _ => "RISC-V Unhandled S-mode Sync Exception",
+    };
+    crate::topple::on_fatal_trap(crate::topple::FatalTrapInfo {
+        kind,
+        code_label: "SCAUSE",
+        code_val: tf.scause,
+        pc_label: "SEPC",
+        pc: tf.sepc,
+        fault_addr_label: "STVAL",
+        fault_addr: tf.stval,
+        sp: tf.x[2],
+        flags_label: "SSTATUS",
+        flags: tf.sstatus,
+    });
 }

@@ -68,6 +68,7 @@ members = [
     "userspace/play",
     "userspace/term",
     "userspace/clock",
+    "userspace/tracker",
     "userspace/linux-emu",
     "userspace/bench",
     "userspace/git",

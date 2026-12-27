@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use cairn_abi::{CapId, Cqe, RingProducer, Sqe, errno, iommu_kind};
+use cairn_abi::{CapId, Cqe, RingProducer, Sqe, cap_rights, errno, iommu_kind, opcode};
 use cairn_audio::{
     AudioMixer, AudioStreamDir, MIXER_CHANNELS, MIXER_SAMPLE_RATE, PcmFormat, SampleFormat,
     StreamId, StreamInfo, generate_chime_s16, generate_chord_s16, generate_melody_s16,
@@ -33,7 +33,11 @@ pub const AUDIO_RESP_SLOT_IDX: u32 = 1;
 /// Wire size of [`AudioInfo`] in bytes.
 pub const AUDIO_INFO_WIRE_SIZE: usize = 56;
 
+/// Maximum number of concurrent direct SPSC audio clients attached via [`audio_op::ATTACH_CLIENT`].
+pub const MAX_AUDIO_CLIENTS: usize = 8;
+
 const SYS_DOORBELL_UD_TAG: u64 = 0x6175_0000_0000_0000;
+const SYS_CAP_SEND_UD_TAG: u64 = 0x6176_0000_0000_0000;
 
 /// Attenuatable capability rights enforced by `audio-svc` per client channel.
 pub mod audio_rights {
@@ -95,6 +99,14 @@ pub mod audio_op {
     pub const LIST_STREAMS: u16 = 10;
     /// Clean service shutdown (`AUDIO_SVC_SHUTDOWN_MARKER`).
     pub const SHUTDOWN: u16 = 11;
+    /// Supervisor-only: attach a direct audio client `CapEndpoint` via escrow grant.
+    /// - `cap_or_grant`: escrow `grant_id`
+    /// - `args[0]`: `client_slot` (`0..MAX_AUDIO_CLIENTS`)
+    /// - `args[1]`: attenuated `audio_rights::*` mask
+    /// - `args[2]`: `escrow_seq_token`
+    pub const ATTACH_CLIENT: u16 = 12;
+    /// Supervisor-only: detach direct audio client slot `args[0]` and close all streams it owns.
+    pub const DETACH_CLIENT: u16 = 13;
 }
 
 /// Live audio hardware and mixer telemetry returned by [`audio_op::INFO`].
@@ -607,17 +619,36 @@ impl AudioRouter {
         w.write_str("\n");
         w.written()
     }
+
+    /// Closes all playback and capture streams owned by `owner_slot` (used on client detach).
+    pub fn close_owner_streams(&mut self, owner_slot: usize) {
+        self.mixer.close_streams_for_owner(owner_slot);
+    }
 }
 
 /// Client handle for the out-of-process `audio-svc` (`cairn.audio.v1`) SPSC channel.
 pub struct AudioServiceClient {
     rpc: RpcClient,
+    endpoint: CapId,
 }
 
 impl AudioServiceClient {
     pub fn new(ring: RingProducer, slab: SlabView, doorbell: CapId) -> Self {
         Self {
             rpc: RpcClient::new(ring, slab, doorbell).with_doorbell_tag(SYS_DOORBELL_UD_TAG),
+            endpoint: CapId::INVALID,
+        }
+    }
+
+    pub fn new_with_endpoint(
+        ring: RingProducer,
+        slab: SlabView,
+        doorbell: CapId,
+        endpoint: CapId,
+    ) -> Self {
+        Self {
+            rpc: RpcClient::new(ring, slab, doorbell).with_doorbell_tag(SYS_DOORBELL_UD_TAG),
+            endpoint,
         }
     }
 
@@ -909,6 +940,87 @@ impl AudioServiceClient {
 
     pub fn describe(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
         self.rpc.describe_slot(sys, AUDIO_REQ_SLOT_IDX, out)
+    }
+
+    /// Supervisor-only: transfers `client_endpoint_cap` via `OP_CAP_SEND` on `self.endpoint`
+    /// and attaches it to `audio-svc` client slot `client_slot` with attenuated `rights`.
+    pub fn attach_client(
+        &mut self,
+        sys: &mut SystemRing,
+        client_slot: usize,
+        client_endpoint_cap: CapId,
+        rights: u32,
+    ) -> Result<(), i64> {
+        if client_slot >= MAX_AUDIO_CLIENTS {
+            return Err(errno::ERR_INVAL);
+        }
+        if self.endpoint == CapId::INVALID || client_endpoint_cap == CapId::INVALID {
+            return Err(errno::ERR_BADCAP);
+        }
+        let seq_token = self.rpc.next_user_data();
+        let send_cqe = sys.submit_sync(Sqe {
+            opcode: opcode::OP_CAP_SEND,
+            cap_or_grant: self.endpoint.raw(),
+            user_data: SYS_CAP_SEND_UD_TAG | seq_token,
+            args: [
+                client_endpoint_cap.raw() as u64,
+                (cap_rights::READ | cap_rights::WRITE | cap_rights::MAP | cap_rights::GRANT) as u64,
+                seq_token,
+                0,
+            ],
+            ..Sqe::default()
+        })?;
+        if send_cqe.result < 0 {
+            return Err(send_cqe.result);
+        }
+        let grant_id = send_cqe.result as u32;
+        if grant_id == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: audio_op::ATTACH_CLIENT,
+                cap_or_grant: grant_id,
+                user_data: ud,
+                args: [client_slot as u64, rights as u64, seq_token, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            let _ = sys.submit_sync(Sqe {
+                opcode: opcode::OP_CAP_CANCEL_GRANT,
+                cap_or_grant: grant_id,
+                user_data: SYS_CAP_SEND_UD_TAG | self.rpc.next_user_data(),
+                ..Sqe::default()
+            });
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Supervisor-only: detaches direct client slot `client_slot` and closes all streams it owns.
+    pub fn detach_client(&mut self, sys: &mut SystemRing, client_slot: usize) -> Result<(), i64> {
+        if client_slot >= MAX_AUDIO_CLIENTS {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: audio_op::DETACH_CLIENT,
+                user_data: ud,
+                args: [client_slot as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn shutdown_service(&mut self, sys: &mut SystemRing) -> Result<(), i64> {

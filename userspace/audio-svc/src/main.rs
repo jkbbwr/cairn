@@ -11,12 +11,15 @@ extern crate alloc;
 use core::panic::PanicInfo;
 use core::ptr::{self, NonNull};
 
-use cairn_abi::{ConsumerControl, ProducerControl, RingConsumer, cap_rights, iommu_kind};
+use cairn_abi::{
+    ConsumerControl, ProducerControl, RingConsumer, cap_rights, errno, iommu_kind, sqe_flags,
+};
 use cairn_audio::{HDA_DMA_LEN, HDA_PCM_PERIOD_BYTES, HdaController};
 use cairn_rt::{CapId, Cqe, PAGE_SIZE, SlabView, Sqe, SystemRing, UserBootstrap, opcode};
 use cairn_std::DemandZeroHeap;
 use cairn_svc::audio::{
-    AUDIO_SVC_SHUTDOWN_MARKER, AudioHwStatus, AudioRouter, audio_backend, audio_op, audio_rights,
+    AUDIO_SVC_SHUTDOWN_MARKER, AudioHwStatus, AudioRouter, MAX_AUDIO_CLIENTS, audio_backend,
+    audio_op, audio_rights,
 };
 use cairn_svc::{DEFAULT_MAX_BATCH, RpcServer, ServerAction};
 
@@ -31,7 +34,144 @@ const HDA_DMA_VA: u64 = 0x0000_0000_0A00_0000;
 const HDA_DMA_IOVA: u64 = 0x0000_0000_2900_0000;
 
 const BOOTSTRAP_RING_VA: u64 = 0x0000_0000_0800_0000;
+const CLIENT_RING_VA_BASE: u64 = 0x0000_0000_0B00_0000;
+const CLIENT_RING_STRIDE: u64 = 0x0000_0000_0010_0000;
+const CLIENT_EP_CAP_BASE: u32 = 32;
 const DEFAULT_SLAB_SLOTS: u32 = 16;
+
+struct AudioClientSlot {
+    server: RpcServer,
+    ring_va: u64,
+    endpoint_cap: CapId,
+    db_cap: CapId,
+    rights: u32,
+}
+
+fn attach_audio_client(
+    clients: &mut [Option<AudioClientSlot>; MAX_AUDIO_CLIENTS],
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+    supervisor_ep_cap: CapId,
+    slot: usize,
+    grant_id: u32,
+    seq_token: u64,
+    rights: u32,
+) -> Result<(), i64> {
+    if slot >= MAX_AUDIO_CLIENTS || grant_id == 0 {
+        return Err(errno::ERR_INVAL);
+    }
+    if clients[slot].is_some() {
+        return Err(errno::ERR_BUSY);
+    }
+    let ring_va = CLIENT_RING_VA_BASE + (slot as u64) * CLIENT_RING_STRIDE;
+    let ep_cap = CapId(CLIENT_EP_CAP_BASE + slot as u32);
+    let _ = sys.submit_sync(Sqe {
+        opcode: opcode::OP_CAP_CLOSE,
+        cap_or_grant: ep_cap.raw(),
+        user_data: bump_ud(next_ud),
+        ..Sqe::default()
+    });
+    let recv = sys.submit_sync(Sqe {
+        opcode: opcode::OP_CAP_RECV,
+        cap_or_grant: supervisor_ep_cap.raw(),
+        user_data: bump_ud(next_ud),
+        args: [grant_id as u64, ep_cap.raw() as u64, seq_token, 0],
+        ..Sqe::default()
+    })?;
+    if recv.result < 0 {
+        return Err(recv.result);
+    }
+    let ring_cqe = sys.submit_sync(Sqe {
+        opcode: opcode::OP_RING_CREATE,
+        flags: 0,
+        cap_or_grant: ep_cap.raw(),
+        user_data: bump_ud(next_ud),
+        args: [ring_va, 0, 0, 0],
+        ..Sqe::default()
+    })?;
+    if ring_cqe.result < 0 {
+        let _ = sys.submit_sync(Sqe {
+            opcode: opcode::OP_CAP_CLOSE,
+            cap_or_grant: ep_cap.raw(),
+            user_data: bump_ud(next_ud),
+            ..Sqe::default()
+        });
+        return Err(ring_cqe.result);
+    }
+    let db_cap = CapId(ring_cqe.result as u32);
+    let slab_slot = (ring_cqe.aux32 & 0xFFFF) as u16;
+    let slab_gen = (ring_cqe.aux32 >> 16) as u16;
+    let ring_len = (ring_cqe.aux64 & 0xFFFF_FFFF) as u32;
+    let slot_size = (ring_cqe.aux64 >> 32) as u32;
+    if ring_len < 16 || slot_size < PAGE_SIZE as u32 {
+        return Err(errno::ERR_INVAL);
+    }
+    let cons = unsafe {
+        RingConsumer::new(
+            NonNull::new_unchecked(ring_va as *mut ProducerControl),
+            NonNull::new_unchecked((ring_va + PAGE_SIZE as u64) as *mut ConsumerControl),
+            NonNull::new_unchecked((ring_va + 64) as *mut Sqe),
+            ring_len,
+            NonNull::new_unchecked((ring_va + PAGE_SIZE as u64 + 64) as *mut Cqe),
+            ring_len,
+        )
+    };
+    let slab = unsafe {
+        SlabView::new(
+            (ring_va + (2 * PAGE_SIZE) as u64) as *mut u8,
+            slab_slot,
+            slab_gen,
+            slot_size,
+            DEFAULT_SLAB_SLOTS,
+        )
+    };
+    let srv = RpcServer::new(cons, slab, db_cap, 1)
+        .with_doorbell_tag(SYS_UD_DOORBELL_BASE | ((slot as u64 + 1) << 40));
+    clients[slot] = Some(AudioClientSlot {
+        server: srv,
+        ring_va,
+        endpoint_cap: ep_cap,
+        db_cap,
+        rights: rights & audio_rights::ALL,
+    });
+    Ok(())
+}
+
+fn detach_audio_client(
+    clients: &mut [Option<AudioClientSlot>; MAX_AUDIO_CLIENTS],
+    router: &mut AudioRouter,
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+    slot: usize,
+) -> Result<(), i64> {
+    if slot >= MAX_AUDIO_CLIENTS {
+        return Err(errno::ERR_INVAL);
+    }
+    router.close_owner_streams(slot + 1);
+    if let Some(c) = clients[slot].take() {
+        let _ = sys.submit_sync(Sqe {
+            opcode: opcode::OP_CAP_REVOKE,
+            flags: sqe_flags::FORCE_CASCADE,
+            cap_or_grant: c.db_cap.raw(),
+            user_data: bump_ud(next_ud),
+            ..Sqe::default()
+        });
+        let _ = sys.submit_sync(Sqe {
+            opcode: opcode::OP_MEM_UNMAP,
+            cap_or_grant: CapId::SELF_DOMAIN.raw(),
+            user_data: bump_ud(next_ud),
+            args: [c.ring_va, (18 * PAGE_SIZE) as u64, 0, 0],
+            ..Sqe::default()
+        });
+        let _ = sys.submit_sync(Sqe {
+            opcode: opcode::OP_CAP_CLOSE,
+            cap_or_grant: c.endpoint_cap.raw(),
+            user_data: bump_ud(next_ud),
+            ..Sqe::default()
+        });
+    }
+    Ok(())
+}
 
 const SYS_UD_DOORBELL_BASE: u64 = 0x6175_0000_0000_0000;
 const FAIL_MARKER_BASE: u64 = 0xDEAD_BEEF_0000_2500;
@@ -162,10 +302,18 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 1);
     }
 
+    let supervisor_ep_cap =
+        if boot.cap_endpoint_cap != 0 && boot.cap_endpoint_cap != CapId::INVALID.raw() {
+            CapId(boot.cap_endpoint_cap)
+        } else {
+            CapId::BOOTSTRAP_ENDPOINT
+        };
+
     // 2. Attach bootstrap SPSC RPC channel.
     let Some(mut server) = attach_bootstrap_server(&boot, &mut sys, &mut next_ud) else {
         RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 2);
     };
+    let mut clients: [Option<AudioClientSlot>; MAX_AUDIO_CLIENTS] = Default::default();
 
     // 3. Allocate 64 KiB DMA pool via OP_MEM_ALLOC + OP_MEM_MAP and probe Intel HDA PCIe
     //    controller (falls back cleanly to headless software mixer if no HDA is present).
@@ -231,19 +379,55 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             let mut should_shutdown = false;
             for &(sqe, err) in &batch[..batch_len] {
                 let status = hw_status(hda.as_ref());
-                let action = router.handle_sqe(
-                    &mut server,
-                    &sqe,
-                    err,
-                    0,
-                    audio_rights::ALL,
-                    status,
-                );
-                let reply = match action {
-                    ServerAction::Reply(cqe) => cqe,
-                    ServerAction::Shutdown(cqe) => {
-                        should_shutdown = true;
-                        cqe
+                let reply = match sqe.opcode {
+                    audio_op::ATTACH_CLIENT => {
+                        let slot = sqe.args[0] as usize;
+                        let rights = sqe.args[1] as u32;
+                        let seq_token = sqe.args[2];
+                        let res = match attach_audio_client(
+                            &mut clients,
+                            &mut sys,
+                            &mut next_ud,
+                            supervisor_ep_cap,
+                            slot,
+                            sqe.cap_or_grant,
+                            seq_token,
+                            rights,
+                        ) {
+                            Ok(()) => errno::OK,
+                            Err(e) => e,
+                        };
+                        Cqe::simple(sqe.user_data, res, 0)
+                    }
+                    audio_op::DETACH_CLIENT => {
+                        let slot = sqe.args[0] as usize;
+                        let res = match detach_audio_client(
+                            &mut clients,
+                            &mut router,
+                            &mut sys,
+                            &mut next_ud,
+                            slot,
+                        ) {
+                            Ok(()) => errno::OK,
+                            Err(e) => e,
+                        };
+                        Cqe::simple(sqe.user_data, res, 0)
+                    }
+                    _ => {
+                        match router.handle_sqe(
+                            &mut server,
+                            &sqe,
+                            err,
+                            0,
+                            audio_rights::ALL,
+                            status,
+                        ) {
+                            ServerAction::Reply(cqe) => cqe,
+                            ServerAction::Shutdown(cqe) => {
+                                should_shutdown = true;
+                                cqe
+                            }
+                        }
                     }
                 };
                 server.push_cqe_retry(reply);
@@ -252,6 +436,41 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             if should_shutdown {
                 break;
             }
+        }
+
+        // Poll all attached direct client channels (enforcing per-slot attenuated rights).
+        for slot in 0..MAX_AUDIO_CLIENTS {
+            let Some(c) = clients[slot].as_mut() else {
+                continue;
+            };
+            let (cbatch, clen) =
+                c.server
+                    .poll_batch::<DEFAULT_MAX_BATCH>(|_| false, AudioRouter::prepare_sqe);
+            if clen == 0 {
+                continue;
+            }
+            let owner_id = slot + 1;
+            let rights = c.rights;
+            for &(sqe, err) in &cbatch[..clen] {
+                let status = hw_status(hda.as_ref());
+                let reply = match sqe.opcode {
+                    audio_op::ATTACH_CLIENT | audio_op::DETACH_CLIENT | audio_op::SHUTDOWN => {
+                        Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+                    }
+                    _ => match router.handle_sqe(
+                        &mut c.server,
+                        &sqe,
+                        err,
+                        owner_id,
+                        rights,
+                        status,
+                    ) {
+                        ServerAction::Reply(cqe) | ServerAction::Shutdown(cqe) => cqe,
+                    },
+                };
+                c.server.push_cqe_retry(reply);
+            }
+            c.server.commit_and_notify(&mut sys);
         }
 
         // Pump hardware playback DMA ring from software mixer.
@@ -306,16 +525,24 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             }
         }
 
-        let park_ns = if has_play || has_cap || hda.as_ref().is_some_and(HdaController::output_running)
+        let any_client = clients.iter().any(Option::is_some);
+        let park_ns = if has_play
+            || has_cap
+            || any_client
+            || hda.as_ref().is_some_and(HdaController::output_running)
         {
             ACTIVE_POLL_NS
         } else {
             IDLE_POLL_NS
         };
 
-        if server.peer_mut().arm_notify_and_check_empty()
-            && !active_bitmap.any_pending(server.watch_words())
-        {
+        let mut all_empty = server.peer_mut().arm_notify_and_check_empty();
+        for c in clients.iter_mut().flatten() {
+            if !c.server.peer_mut().arm_notify_and_check_empty() {
+                all_empty = false;
+            }
+        }
+        if all_empty && !active_bitmap.any_pending(server.watch_words()) {
             let wait_ud = bump_ud(&mut next_ud);
             let _ = sys.wait_any(
                 [CapId::SELF_SYSTEM_RING, CapId::INVALID, CapId::INVALID],

@@ -74,10 +74,23 @@ fn valid_utf8_prefix(bytes: &[u8]) -> &str {
 
 #[inline]
 fn infer_level_and_subsys(line: &str) -> (u8, u8) {
-    let s = line.trim_start();
-    if s.starts_with("[KERNEL PANIC]") || s.starts_with("[FAULT]") || s.starts_with("[EXC ]") || s.starts_with("[EXC]") {
+    let mut s = line.trim_start();
+    // Strip optional Linux-style `[  0.001234] ` boot timestamp prefix before classifying.
+    if s.starts_with('[')
+        && let Some(close) = s.find("] ")
+        && close <= 16
+        && s[1..close].bytes().all(|b| b.is_ascii_digit() || b == b'.' || b == b' ')
+    {
+        s = s[close + 2..].trim_start();
+    }
+    if s.starts_with("[KERNEL PANIC]")
+        || s.starts_with("[CAIRN TOPPLED]")
+        || s.starts_with("[FAULT]")
+        || s.starts_with("[EXC ]")
+        || s.starts_with("[EXC]")
+    {
         (kmsg_level::FAULT, kmsg_subsys::FAULT)
-    } else if s.starts_with("[boot]") {
+    } else if s.starts_with("[boot]") || s.starts_with("[mm  ]") || s.starts_with("[rng ]") {
         (kmsg_level::INFO, kmsg_subsys::BOOT)
     } else if s.starts_with("[hw  ]") || s.starts_with("[hw]") {
         (kmsg_level::INFO, kmsg_subsys::HW)
@@ -176,6 +189,15 @@ pub fn _print(args: fmt::Arguments<'_>) {
     let _ = ConsoleWriter.write_fmt(args);
 }
 
+pub fn _print_timestamped(args: fmt::Arguments<'_>) {
+    let ns = crate::arch::monotonic_ns();
+    let secs = ns / 1_000_000_000;
+    let us = (ns % 1_000_000_000) / 1_000;
+    let _ = write!(ConsoleWriter, "[{:5}.{:06}] ", secs, us);
+    let _ = ConsoleWriter.write_fmt(args);
+    let _ = ConsoleWriter.write_str("\n");
+}
+
 #[macro_export]
 macro_rules! kprint {
     ($($arg:tt)*) => {{
@@ -191,5 +213,13 @@ macro_rules! kprintln {
     ($($arg:tt)*) => {{
         $crate::console::_print(format_args!($($arg)*));
         $crate::kprint!("\n");
+    }};
+}
+
+/// Prints a kernel log line prefixed with Linux-style seconds-since-boot (`[   0.004218] ...`).
+#[macro_export]
+macro_rules! kbootln {
+    ($($arg:tt)*) => {{
+        $crate::console::_print_timestamped(format_args!($($arg)*));
     }};
 }

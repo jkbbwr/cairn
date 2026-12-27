@@ -323,7 +323,7 @@ cairn_build_and_seed_stage2() {
         -p cairn-sshd -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig \
         -p cairn-tar -p cairn-hexdump -p cairn-sh-bin -p cairn-edit -p cairn-top \
         -p cairn-dmesg -p cairn-lspci -p cairn-stone -p cairn-bench -p cairn-term \
-        -p cairn-clock -p cairn-fb-svc -p cairn-linux-emu \
+        -p cairn-clock -p cairn-tracker -p cairn-fb-svc -p cairn-linux-emu \
         --target "$target"
 
     "$ROOT_DIR/scripts/build-sdk-examples.sh" "$arch"
@@ -338,7 +338,7 @@ cairn_build_and_seed_stage2() {
     for prog in \
         net-svc vault-svc pty-svc usb-svc hid-svc time-svc log-svc session-svc \
         crash-svc dns-svc dev-svc audio-svc play httpd sshd ssh curl nc dig tar hexdump sh \
-        edit top dmesg lspci stone bench term clock fb-svc linux-emu; do
+        edit top dmesg lspci stone bench term clock tracker fb-svc linux-emu; do
         cp "$bin_dir/$prog" "$stage2_stage/$prog"
     done
     cp "$ROOT_DIR/build/sdk-bins-$arch/hello-c.elf" "$stage2_stage/hello-c"
