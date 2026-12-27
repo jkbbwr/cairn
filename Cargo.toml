@@ -17,6 +17,7 @@ members = [
     "crates/cairn-virtio",
     "crates/cairn-nvme",
     "crates/cairn-gpu",
+    "crates/cairn-slint",
     "crates/cairn-audio",
     "crates/cairn-input",
     "crates/cairn-usb",
@@ -70,6 +71,7 @@ members = [
     "userspace/term",
     "userspace/clock",
     "userspace/tracker",
+    "userspace/explorer",
     "userspace/linux-emu",
     "userspace/bench",
     "userspace/git",
@@ -94,6 +96,7 @@ default-members = [
     "crates/cairn-virtio",
     "crates/cairn-nvme",
     "crates/cairn-gpu",
+    "crates/cairn-slint",
     "crates/cairn-audio",
     "crates/cairn-input",
     "crates/cairn-usb",
@@ -128,6 +131,18 @@ cairn-crypto = { path = "crates/cairn-crypto" }
 cairn-virtio = { path = "crates/cairn-virtio" }
 cairn-nvme = { path = "crates/cairn-nvme" }
 cairn-gpu = { path = "crates/cairn-gpu" }
+cairn-slint = { path = "crates/cairn-slint" }
+slint = { version = "1.19.1", default-features = false, features = [
+    "compat-1-2",
+    "unsafe-single-threaded",
+    "renderer-software",
+    "software-renderer-path",
+    "libm",
+] }
+slint-build = { version = "1.19.1", default-features = false, features = [
+    "compat-1-18",
+    "renderer-software",
+] }
 cairn-audio = { path = "crates/cairn-audio" }
 cairn-input = { path = "crates/cairn-input" }
 cairn-usb = { path = "crates/cairn-usb" }
