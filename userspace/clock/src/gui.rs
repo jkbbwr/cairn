@@ -14,19 +14,10 @@
 
 use alloc::format;
 use alloc::string::String;
-use core::ptr::NonNull;
-use core::slice;
 
-use cairn::lifecycle::{self, LifecycleEvent, LifecycleState};
+use cairn::gui::{Canvas, FbInputEvent, GuiWindow, GuiWindowConfig, Rect, fb_input_kind};
 use cairn::prelude::*;
-use cairn::std::{env, time};
-use cairn_abi::{
-    ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, RingProducer, Sqe, TrustTier, cap_rights,
-    opcode,
-};
-use cairn_gpu::{Canvas, glyph_8x16};
-use cairn_rt::{SlabView, SystemRing};
-use cairn_svc::fb::{FbInputEvent, FbServiceClient, fb_input_kind};
+use cairn::std::time;
 
 use crate::{UtcDateTime, format_uptime};
 
@@ -158,22 +149,14 @@ pub(crate) enum PillAction {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct PillHitBox {
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
+    rect: Rect,
     action: Option<PillAction>,
 }
 
 impl PillHitBox {
     #[inline]
     const fn contains(&self, px: u32, py: u32) -> bool {
-        self.w > 0
-            && self.h > 0
-            && px >= self.x
-            && py >= self.y
-            && px < self.x.saturating_add(self.w)
-            && py < self.y.saturating_add(self.h)
+        self.rect.contains(px, py)
     }
 }
 
@@ -796,7 +779,7 @@ impl ClockWidgetState {
 
         let text_x = well_x + well_w.saturating_sub(total_row_w) / 2;
         let text_y = start_y + well_h.saturating_sub(glyph_h) / 2;
-        draw_scaled_str_8x16(canvas, text_x, text_y, &main_text, scale, main_col);
+        canvas.draw_scaled_str_8x16(text_x, text_y, &main_text, scale, main_col);
 
         if let Some(tag) = am_pm {
             let ax = text_x + time_w + 6;
@@ -937,10 +920,7 @@ impl ClockWidgetState {
 
             if self.pill_count < MAX_PILLS {
                 self.pills[self.pill_count] = PillHitBox {
-                    x: cx,
-                    y: py,
-                    w: pw,
-                    h: pill_h,
+                    rect: Rect::new(cx, py, pw, pill_h),
                     action: Some(action),
                 };
                 self.pill_count += 1;
@@ -1182,34 +1162,6 @@ fn stamp_disc_alpha(canvas: &mut Canvas<'_>, cx: i32, cy: i32, r: i32, rgb: u32,
     }
 }
 
-fn draw_scaled_str_8x16(
-    canvas: &mut Canvas<'_>,
-    x: u32,
-    y: u32,
-    text: &str,
-    scale: u32,
-    fg: u32,
-) {
-    let scale = scale.max(1);
-    let step = 8 * scale;
-    let mut cx = x;
-    for ch in text.chars() {
-        let bits = glyph_8x16(ch);
-        for (row, &row_bits) in bits.iter().enumerate() {
-            if row_bits == 0 {
-                continue;
-            }
-            let py = y + (row as u32) * scale;
-            for col in 0..8u32 {
-                if ((row_bits >> (7 - col)) & 1) != 0 {
-                    canvas.fill_rect(cx + col * scale, py, scale, scale, fg);
-                }
-            }
-        }
-        cx = cx.saturating_add(step);
-    }
-}
-
 fn draw_transparent_str_8x8(canvas: &mut Canvas<'_>, x: u32, y: u32, text: &str, fg: u32) {
     let mut cx = x;
     for ch in text.chars() {
@@ -1249,265 +1201,16 @@ fn draw_centered_clipped_8x8(
     }
 }
 
-// --- Zero-copy `MemoryObject` surface & `fb-svc` event loop ---
-
-struct ClockSurface {
-    width: u32,
-    height: u32,
-    cap: CapId,
-    va: u64,
-    len: u64,
-}
-
-impl ClockSurface {
-    fn allocate(width: u32, height: u32) -> Option<Self> {
-        let width = width.clamp(MIN_GUI_W, MAX_GUI_W);
-        let height = height.clamp(MIN_GUI_H, MAX_GUI_H);
-        let byte_len = (width as usize)
-            .checked_mul(height as usize)?
-            .checked_mul(4)?;
-        let pages = (byte_len as u64).div_ceil(PAGE_SIZE as u64).max(1);
-
-        cairn::__rt::with_runtime(|rt| {
-            let alloc_ud = rt.alloc_ud();
-            let alloc_cqe = rt
-                .sys
-                .submit_sync(Sqe {
-                    opcode: opcode::OP_MEM_ALLOC,
-                    cap_or_grant: CapId::SELF_QUOTA.raw(),
-                    user_data: alloc_ud,
-                    args: [pages, 0, 0, 0],
-                    ..Sqe::default()
-                })
-                .ok()?;
-            if alloc_cqe.result < 0 {
-                return None;
-            }
-            let cap = CapId(alloc_cqe.result as u32);
-            let map_ud = rt.alloc_ud();
-            let map_cqe = rt
-                .sys
-                .submit_sync(Sqe {
-                    opcode: opcode::OP_MEM_MAP,
-                    cap_or_grant: cap.raw(),
-                    user_data: map_ud,
-                    args: [
-                        CapId::SELF_DOMAIN.raw() as u64,
-                        0,
-                        (cap_rights::READ | cap_rights::WRITE) as u64,
-                        0,
-                    ],
-                    ..Sqe::default()
-                })
-                .ok()?;
-            if map_cqe.result < (byte_len as i64) || map_cqe.aux64 == 0 {
-                let close_ud = rt.alloc_ud();
-                let _ = rt.sys.submit_sync(Sqe {
-                    opcode: opcode::OP_CAP_CLOSE,
-                    cap_or_grant: cap.raw(),
-                    user_data: close_ud,
-                    ..Sqe::default()
-                });
-                return None;
-            }
-            Some(Self {
-                width,
-                height,
-                cap,
-                va: map_cqe.aux64,
-                len: map_cqe.result as u64,
-            })
-        })
-        .flatten()
-    }
-
-    fn pixels_mut(&mut self) -> &mut [u32] {
-        let count = (self.width as usize) * (self.height as usize);
-        unsafe { slice::from_raw_parts_mut(self.va as *mut u32, count) }
-    }
-
-    fn release(self) {
-        let _ = cairn::__rt::with_runtime(|rt| {
-            let unmap_ud = rt.alloc_ud();
-            let _ = rt.sys.submit_sync(Sqe {
-                opcode: opcode::OP_MEM_UNMAP,
-                cap_or_grant: CapId::SELF_DOMAIN.raw(),
-                user_data: unmap_ud,
-                args: [self.va, self.len, 0, 0],
-                ..Sqe::default()
-            });
-            let close_ud = rt.alloc_ud();
-            let _ = rt.sys.submit_sync(Sqe {
-                opcode: opcode::OP_CAP_CLOSE,
-                cap_or_grant: self.cap.raw(),
-                user_data: close_ud,
-                ..Sqe::default()
-            });
-        });
-    }
-}
-
-fn connect_fb_from_env() -> Option<FbServiceClient> {
-    let prod_va = env::var::<u64>("FB_PROD_VA")?;
-    let cons_va = env::var::<u64>("FB_CONS_VA")?;
-    let sq_va = env::var::<u64>("FB_SQ_VA")?;
-    let cq_va = env::var::<u64>("FB_CQ_VA")?;
-    let ring_len = env::var::<u64>("FB_RING_LEN")? as u32;
-    let slab_va = env::var::<u64>("FB_SLAB_VA")?;
-    let slab_slot = env::var::<u64>("FB_SLAB_SLOT")? as u16;
-    let slab_gen = env::var::<u64>("FB_SLAB_GEN")? as u16;
-    let slab_slot_size = env::var::<u64>("FB_SLAB_SLOT_SIZE")? as u32;
-    let slab_slot_count = env::var::<u64>("FB_SLAB_SLOT_COUNT")? as u32;
-    let doorbell = env::var::<CapId>("FB_DOORBELL_CAP").unwrap_or(CapId::INVALID);
-    let endpoint = env::var::<CapId>("FB_ENDPOINT_CAP").unwrap_or(CapId::INVALID);
-
-    if prod_va == 0
-        || cons_va == 0
-        || sq_va == 0
-        || cq_va == 0
-        || ring_len == 0
-        || slab_va == 0
-        || slab_slot_size == 0
-        || slab_slot_count < 2
-    {
-        return None;
-    }
-
-    let ring = unsafe {
-        RingProducer::new(
-            NonNull::new(prod_va as *mut ProducerControl)?,
-            NonNull::new(cons_va as *mut ConsumerControl)?,
-            NonNull::new(sq_va as *mut Sqe)?,
-            ring_len,
-            NonNull::new(cq_va as *mut Cqe)?,
-            ring_len,
-        )
-    };
-    let slab = unsafe {
-        SlabView::new(
-            slab_va as *mut u8,
-            slab_slot,
-            slab_gen,
-            slab_slot_size,
-            slab_slot_count,
-        )
-    };
-    Some(FbServiceClient::new(ring, slab, doorbell).with_endpoint(endpoint))
-}
-
-fn reattach_surface(
-    fb: &mut FbServiceClient,
-    surface_id: u32,
-    surface: &mut ClockSurface,
-    attach_seq: &mut u64,
-    new_w: u32,
-    new_h: u32,
-) -> bool {
-    let clamped_w = new_w.clamp(MIN_GUI_W, MAX_GUI_W);
-    let clamped_h = new_h.clamp(MIN_GUI_H, MAX_GUI_H);
-    if clamped_w == surface.width && clamped_h == surface.height {
-        return false;
-    }
-    // Under a tight 4 MiB quota, try requested size first; if a simultaneous old+new surface
-    // allocation exceeds quota, gracefully fall back to a proportionally fitted size.
-    let new_surf = ClockSurface::allocate(clamped_w, clamped_h)
-        .or_else(|| ClockSurface::allocate((clamped_w * 3) / 4, (clamped_h * 3) / 4));
-    let Some(new_surf) = new_surf else {
-        return false;
-    };
-    *attach_seq = attach_seq.wrapping_add(1);
-    let token = 0x434C_4B57_0000_0000u64 | (*attach_seq << 16) | (surface_id as u64);
-    let ok = cairn::__rt::with_runtime(|rt| {
-        fb.surface_attach_mem(
-            rt.sys,
-            surface_id,
-            new_surf.width,
-            new_surf.height,
-            new_surf.cap,
-            token,
-        )
-        .is_ok()
-    })
-    .unwrap_or(false);
-    if ok {
-        let old = core::mem::replace(surface, new_surf);
-        old.release();
-        true
-    } else {
-        new_surf.release();
-        false
-    }
-}
-
-fn poll_lifecycle_exit() -> bool {
-    while let Some(ev) = lifecycle::try_next() {
-        match ev.event() {
-            LifecycleEvent::Interrupt
-            | LifecycleEvent::Stop { .. }
-            | LifecycleEvent::Shutdown { .. } => {
-                ev.ack(LifecycleState::Draining);
-                return true;
-            }
-            _ => {
-                ev.ack(LifecycleState::Running);
-            }
-        }
-    }
-    lifecycle::is_cancelled()
-}
+// --- Zero-copy `GuiWindow` event loop ---
 
 /// Entrypoint for `clock --gui`: connects to `fb-svc`, creates `"Cairn Clock"`,
 /// and runs the zero-busy-spin `OP_WAIT_ANY` analog/digital clock & stopwatch loop.
 pub(crate) fn run_gui() -> Result<()> {
-    let mut fb = connect_fb_from_env()
-        .ok_or(Error::NotAvailable("fb-svc channel (launch inside `just gui`)"))?;
-    let mut attach_seq: u64 = 1;
-
-    // Create compositor surface first and query assigned tile size so our very first
-    // MemoryObject allocation matches the exact compositor tile geometry.
-    let surface_id = cairn::__rt::try_with_runtime(|rt| {
-        let sys_ring: &mut SystemRing = rt.sys;
-        fb.surface_create(
-            sys_ring,
-            DEFAULT_GUI_W,
-            DEFAULT_GUI_H,
-            TrustTier::User,
-            "Cairn Clock",
-        )
-        .map_err(Error::Errno)
-    })?;
-
-    let (init_w, init_h) =
-        cairn::__rt::with_runtime(|rt| fb.surface_resize_info(rt.sys, surface_id))
-            .and_then(core::result::Result::ok)
-            .filter(|&(w, h)| w >= MIN_GUI_W && h >= MIN_GUI_H)
-            .unwrap_or((DEFAULT_GUI_W, DEFAULT_GUI_H));
-
-    let mut surface = ClockSurface::allocate(init_w, init_h)
-        .or_else(|| ClockSurface::allocate(DEFAULT_GUI_W, DEFAULT_GUI_H))
-        .ok_or(Error::NotAvailable("MemoryObject backing"))?;
-
-    let attach_res = cairn::__rt::try_with_runtime(|rt| {
-        let token = 0x434C_4B57_0000_0000u64 | (attach_seq << 16) | (surface_id as u64);
-        fb.surface_attach_mem(
-            rt.sys,
-            surface_id,
-            surface.width,
-            surface.height,
-            surface.cap,
-            token,
-        )
-        .map_err(Error::Errno)
-    });
-    if let Err(e) = attach_res {
-        let _ = cairn::__rt::with_runtime(|rt| {
-            let _ = fb.surface_destroy(rt.sys, surface_id);
-        });
-        surface.release();
-        return Err(e);
-    }
-
-    lifecycle::set_state(LifecycleState::Running);
+    let cfg = GuiWindowConfig::new("Cairn Clock", DEFAULT_GUI_W, DEFAULT_GUI_H)
+        .with_min_size(MIN_GUI_W, MIN_GUI_H)
+        .with_max_size(MAX_GUI_W, MAX_GUI_H)
+        .with_token_tag(0x434C_4B57);
+    let mut win = GuiWindow::open(cfg)?;
 
     let init_mono = time::now_ns();
     let init_wall = time::wall_clock_unix_secs();
@@ -1520,7 +1223,7 @@ pub(crate) fn run_gui() -> Result<()> {
     let mut tick_fallback = 0u32;
 
     loop {
-        if poll_lifecycle_exit() {
+        if win.handle_lifecycle() {
             break;
         }
 
@@ -1552,47 +1255,26 @@ pub(crate) fn run_gui() -> Result<()> {
         if need_redraw {
             last_draw_ns = now_ns;
             last_rendered_sec = sec_key;
-            let sw = surface.width;
-            let sh = surface.height;
             {
-                let mut canvas = Canvas::new(sw, sh, sw, surface.pixels_mut());
+                let mut canvas = win.canvas();
                 state.render(&mut canvas);
             }
-            let present_ok = cairn::__rt::with_runtime(|rt| {
-                fb.surface_present(rt.sys, surface_id, 0, 0, sw, sh)
-                    .is_ok()
-            })
-            .unwrap_or(false);
-            if !present_ok {
+            if !win.present() {
                 break;
             }
             need_redraw = false;
         }
 
         // Poll compositor input events; Err indicates window closed via [x] or Super+Q.
-        let poll_res = cairn::__rt::with_runtime(|rt| {
-            fb.poll_input(rt.sys, surface_id, &mut events)
-        });
-        let n = match poll_res {
-            Some(Ok(count)) => count,
-            Some(Err(_)) | None => break,
+        let Ok(n) = win.poll_events(&mut events) else {
+            break;
         };
 
         let mut should_exit = false;
         for ev in &events[..n] {
             match ev.kind {
                 fb_input_kind::RESIZE => {
-                    if ev.x > 0
-                        && ev.y > 0
-                        && reattach_surface(
-                            &mut fb,
-                            surface_id,
-                            &mut surface,
-                            &mut attach_seq,
-                            ev.x as u32,
-                            ev.y as u32,
-                        )
-                    {
+                    if ev.x > 0 && ev.y > 0 && win.resize(ev.x as u32, ev.y as u32) {
                         need_redraw = true;
                     }
                 }
@@ -1626,21 +1308,10 @@ pub(crate) fn run_gui() -> Result<()> {
                 .frame_interval_ns()
                 .saturating_sub(elapsed)
                 .clamp(5_000_000, INPUT_WAIT_SLICE_NS);
-            let _ = cairn::__rt::with_runtime(|rt| {
-                let wait_ud = rt.alloc_ud();
-                let _ = rt.sys.wait_any(
-                    [CapId::SELF_SYSTEM_RING, CapId::INVALID, CapId::INVALID],
-                    wait_ns,
-                    wait_ud,
-                );
-            });
+            win.wait_timeout_ns(wait_ns);
         }
     }
 
-    let _ = cairn::__rt::with_runtime(|rt| {
-        let _ = fb.surface_destroy(rt.sys, surface_id);
-    });
-    surface.release();
     Ok(())
 }
 
@@ -1705,7 +1376,7 @@ mod tests {
         // Click first pill ([M] Stopw) -> switches into Stopwatch mode!
         let p0 = st.pills[0];
         assert_eq!(
-            st.handle_click((p0.x + 8) as i32, (p0.y + 8) as i32),
+            st.handle_click((p0.rect.x + 8) as i32, (p0.rect.y + 8) as i32),
             (true, false)
         );
         assert_eq!(st.mode, ClockMode::Stopwatch);

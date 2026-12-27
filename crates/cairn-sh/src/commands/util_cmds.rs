@@ -1370,7 +1370,7 @@ const CMD_DOCS: &[CmdDoc] = &[
     CmdDoc { name: "ping", usage: "ping [host|ip] [count]", summary: "Send ICMP Echo Requests (default: 10.0.2.2, 3).", details: "Accepts IPv4 literal or DNS hostname." },
     CmdDoc { name: "http", usage: "http [--insecure|-k] <url|host[:port]> [path]", summary: "Perform an HTTP/1.0 or HTTPS GET request.", details: "Example: http 10.0.2.2:80 /" },
     CmdDoc { name: "https", usage: "https [--insecure|-k] <https://host[:port][/path]>", summary: "Perform a strict-by-default TLS 1.3 HTTPS GET request.", details: "Pass --insecure/-k to skip certificate verification." },
-    CmdDoc { name: "describe", usage: "describe <target>", summary: "Query universal SVC_OP_DESCRIBE metadata for a service.", details: "Example: describe blk" },
+    CmdDoc { name: "describe", usage: "describe [svc [op] | protocol [proto] | caps [topic]]", summary: "Inspect live services and browse man-style Cairn protocol, opcode & capability docs.", details: "Examples: describe, describe audio, describe audio stream_open, describe protocol, describe caps audio" },
     CmdDoc { name: "stone", usage: "stone <subcommand> [args...]", summary: "Cairn package manager (pack, add, install, ls, verify, rollback, ...).", details: "Standalone program with tab-completed subcommands." },
     CmdDoc { name: "edit", usage: "edit <name|/ext4/...>", summary: "Launch the interactive TUI text editor.", details: "Standalone program." },
     CmdDoc { name: "fs_ls", usage: "fs_ls [path]", summary: "Backwards-compatible alias for filesystem 'ls /path'.", details: "Defaults to '/'." },

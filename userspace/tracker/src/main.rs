@@ -14,20 +14,14 @@ mod synth;
 
 use alloc::format;
 use core::ptr::NonNull;
-use core::slice;
 
-use cairn::lifecycle::{self, LifecycleEvent, LifecycleState};
+use cairn::gui::{Canvas, FbInputEvent, GuiWindow, GuiWindowConfig, Rect, fb_input_kind};
 use cairn::prelude::*;
 use cairn::std::{env, time};
-use cairn_abi::{
-    ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, RingProducer, Sqe, TrustTier, cap_rights,
-    opcode,
-};
+use cairn_abi::{ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, RingProducer, Sqe, opcode};
 use cairn_audio::{AudioStreamDir, PcmFormat, StreamId};
-use cairn_gpu::Canvas;
 use cairn_rt::SlabView;
 use cairn_svc::audio::{AudioServiceClient, audio_rights};
-use cairn_svc::fb::{FbInputEvent, FbServiceClient, fb_input_kind};
 
 use crate::synth::{
     DEMO_SONG_NAMES, MIDI_MAX, MIDI_MIN, NOTE_EMPTY, NUM_CHANNELS, NUM_PATTERNS, PATTERN_ROWS,
@@ -85,158 +79,6 @@ const ACCENT_PURPLE: u32 = 0x00A8_55F7;
 
 const CH_COLORS: [u32; NUM_CHANNELS] = [ACCENT_CYAN, ACCENT_GREEN, ACCENT_AMBER, 0x00FB_7185];
 const CH_NAMES: [&str; NUM_CHANNELS] = ["CH1 LEAD", "CH2 ARP ", "CH3 BASS", "CH4 DRUM"];
-
-#[derive(Clone, Copy, Default)]
-struct Rect {
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-}
-
-impl Rect {
-    const fn new(x: u32, y: u32, w: u32, h: u32) -> Self {
-        Self { x, y, w, h }
-    }
-    const fn contains(self, px: u32, py: u32) -> bool {
-        px >= self.x && py >= self.y && px < self.x + self.w && py < self.y + self.h
-    }
-}
-
-struct TrackerSurface {
-    width: u32,
-    height: u32,
-    cap: CapId,
-    va: u64,
-    len: u64,
-}
-
-impl TrackerSurface {
-    fn allocate(width: u32, height: u32) -> Option<Self> {
-        let width = width.clamp(MIN_W, MAX_W);
-        let height = height.clamp(MIN_H, MAX_H);
-        let byte_len = (width as usize)
-            .checked_mul(height as usize)?
-            .checked_mul(4)?;
-        let pages = (byte_len as u64).div_ceil(PAGE_SIZE as u64).max(1);
-
-        cairn::__rt::with_runtime(|rt| {
-            let ud = rt.alloc_ud();
-            let alloc = rt
-                .sys
-                .submit_sync(Sqe {
-                    opcode: opcode::OP_MEM_ALLOC,
-                    cap_or_grant: CapId::SELF_QUOTA.raw(),
-                    user_data: ud,
-                    args: [pages, 0, 0, 0],
-                    ..Sqe::default()
-                })
-                .ok()?;
-            if alloc.result < 0 {
-                return None;
-            }
-            let cap = CapId(alloc.result as u32);
-            let map_ud = rt.alloc_ud();
-            let map = rt
-                .sys
-                .submit_sync(Sqe {
-                    opcode: opcode::OP_MEM_MAP,
-                    cap_or_grant: cap.raw(),
-                    user_data: map_ud,
-                    args: [
-                        CapId::SELF_DOMAIN.raw() as u64,
-                        0,
-                        (cap_rights::READ | cap_rights::WRITE) as u64,
-                        0,
-                    ],
-                    ..Sqe::default()
-                })
-                .ok()?;
-            if map.result < 0 || map.aux64 == 0 {
-                let close_ud = rt.alloc_ud();
-                let _ = rt.sys.submit_sync(Sqe {
-                    opcode: opcode::OP_CAP_CLOSE,
-                    cap_or_grant: cap.raw(),
-                    user_data: close_ud,
-                    ..Sqe::default()
-                });
-                return None;
-            }
-            Some(Self {
-                width,
-                height,
-                cap,
-                va: map.aux64,
-                len: pages * (PAGE_SIZE as u64),
-            })
-        })
-        .flatten()
-    }
-
-    fn pixels_mut(&mut self) -> &mut [u32] {
-        let count = (self.width as usize) * (self.height as usize);
-        unsafe { slice::from_raw_parts_mut(self.va as *mut u32, count) }
-    }
-
-    fn release(self) {
-        let _ = cairn::__rt::with_runtime(|rt| {
-            let ud1 = rt.alloc_ud();
-            let _ = rt.sys.submit_sync(Sqe {
-                opcode: opcode::OP_MEM_UNMAP,
-                cap_or_grant: CapId::SELF_DOMAIN.raw(),
-                user_data: ud1,
-                args: [self.va, self.len, 0, 0],
-                ..Sqe::default()
-            });
-            let ud2 = rt.alloc_ud();
-            let _ = rt.sys.submit_sync(Sqe {
-                opcode: opcode::OP_CAP_CLOSE,
-                cap_or_grant: self.cap.raw(),
-                user_data: ud2,
-                ..Sqe::default()
-            });
-        });
-    }
-}
-
-fn connect_fb() -> Option<(FbServiceClient, CapId)> {
-    let prod_va = env::var::<u64>("FB_PROD_VA")?;
-    let cons_va = env::var::<u64>("FB_CONS_VA")?;
-    let sq_va = env::var::<u64>("FB_SQ_VA")?;
-    let cq_va = env::var::<u64>("FB_CQ_VA")?;
-    let ring_len = env::var::<u64>("FB_RING_LEN")? as u32;
-    let slab_va = env::var::<u64>("FB_SLAB_VA")?;
-    let slab_slot = env::var::<u64>("FB_SLAB_SLOT")? as u16;
-    let slab_gen = env::var::<u64>("FB_SLAB_GEN")? as u16;
-    let slot_size = env::var::<u64>("FB_SLAB_SLOT_SIZE")? as u32;
-    let slot_count = env::var::<u64>("FB_SLAB_SLOT_COUNT")? as u32;
-    let db_cap = env::var::<CapId>("FB_DOORBELL_CAP").unwrap_or(CapId::INVALID);
-    let ep_cap = env::var::<CapId>("FB_ENDPOINT_CAP").unwrap_or(CapId::INVALID);
-
-    let prod = unsafe {
-        RingProducer::new(
-            NonNull::new(prod_va as *mut ProducerControl)?,
-            NonNull::new(cons_va as *mut ConsumerControl)?,
-            NonNull::new(sq_va as *mut Sqe)?,
-            ring_len,
-            NonNull::new(cq_va as *mut Cqe)?,
-            ring_len,
-        )
-    };
-    let slab = unsafe {
-        SlabView::new(
-            slab_va as *mut u8,
-            slab_slot,
-            slab_gen,
-            slot_size,
-            slot_count,
-        )
-    };
-    Some((
-        FbServiceClient::new(prod, slab, db_cap).with_endpoint(ep_cap),
-        ep_cap,
-    ))
-}
 
 fn connect_audio(fb_ep_cap: CapId) -> Option<(AudioServiceClient, StreamId)> {
     let grant_id = env::var::<u64>("AUDIO_GRANT_ID").unwrap_or(0);
@@ -473,24 +315,24 @@ impl TrackerUiState {
 
         let play_bg = if self.engine.playing { ACCENT_RED } else { ACCENT_GREEN };
         let play_lbl = if self.engine.playing { "■ STOP" } else { "▶ PLAY" };
-        draw_pill(canvas, layout.btn_play, play_bg, BG_ROOT, play_lbl, true);
+        canvas.draw_pill(layout.btn_play, play_bg, BG_ROOT, play_lbl, true);
 
-        draw_pill(canvas, layout.btn_bpm_down, BG_CARD, TEXT_PRIMARY, "-", true);
+        canvas.draw_pill(layout.btn_bpm_down, BG_CARD, TEXT_PRIMARY, "-", true);
         let bpm_txt = format!("{} BPM", self.engine.bpm);
         canvas.draw_str_8x16_bold(132, 16, 58, &bpm_txt, TEXT_PRIMARY, None);
-        draw_pill(canvas, layout.btn_bpm_up, BG_CARD, TEXT_PRIMARY, "+", true);
+        canvas.draw_pill(layout.btn_bpm_up, BG_CARD, TEXT_PRIMARY, "+", true);
 
-        draw_pill(canvas, layout.btn_oct_down, BG_CARD, TEXT_PRIMARY, "-", true);
+        canvas.draw_pill(layout.btn_oct_down, BG_CARD, TEXT_PRIMARY, "-", true);
         let oct_txt = format!("O{}", self.octave);
         canvas.draw_str_8x16_bold(260, 16, 30, &oct_txt, ACCENT_CYAN, None);
-        draw_pill(canvas, layout.btn_oct_up, BG_CARD, TEXT_PRIMARY, "+", true);
+        canvas.draw_pill(layout.btn_oct_up, BG_CARD, TEXT_PRIMARY, "+", true);
 
         let pat_txt = format!("P{}", self.engine.pattern_idx);
-        draw_pill(canvas, layout.btn_pat, 0x001E_3A5F, ACCENT_CYAN, &pat_txt, true);
+        canvas.draw_pill(layout.btn_pat, 0x001E_3A5F, ACCENT_CYAN, &pat_txt, true);
 
         let song_name = DEMO_SONG_NAMES[self.engine.song_preset % DEMO_SONG_NAMES.len()];
-        draw_pill(canvas, layout.btn_song, 0x002E_1065, TEXT_PRIMARY, song_name, false);
-        draw_pill(canvas, layout.btn_clear, 0x003F_1D2E, TEXT_PRIMARY, "CLR", false);
+        canvas.draw_pill(layout.btn_song, 0x002E_1065, TEXT_PRIMARY, song_name, false);
+        canvas.draw_pill(layout.btn_clear, 0x003F_1D2E, TEXT_PRIMARY, "CLR", false);
 
         // Audio status badge on right of toolbar
         if w >= 660 {
@@ -501,7 +343,7 @@ impl TrackerUiState {
             } else {
                 (0x0033_4155, TEXT_MUTED, "NO AUDIO")
             };
-            draw_pill(canvas, Rect::new(bx, 10, badge_w, 28), abg, afg, albl, false);
+            canvas.draw_pill(Rect::new(bx, 10, badge_w, 28), abg, afg, albl, false);
         }
 
         // --- 2. Channel Header Strip with Wave Selector, Mute & Live VU Meters ---
@@ -523,8 +365,7 @@ impl TrackerUiState {
             );
 
             // Wave pill
-            draw_pill(
-                canvas,
+            canvas.draw_pill(
                 layout.ch_wave[c],
                 0x000F_172A,
                 col_accent,
@@ -538,7 +379,7 @@ impl TrackerUiState {
             } else {
                 (0x001E_293B, TEXT_MUTED, "ON")
             };
-            draw_pill(canvas, layout.ch_mute[c], mbg, mfg, mlbl, false);
+            canvas.draw_pill(layout.ch_mute[c], mbg, mfg, mlbl, false);
 
             // Live VU meter bar along bottom of channel card
             let vu_x = cx + 6;
@@ -659,18 +500,6 @@ impl TrackerUiState {
     }
 }
 
-fn draw_pill(canvas: &mut Canvas<'_>, r: Rect, bg: u32, fg: u32, text: &str, bold: bool) {
-    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 5, bg);
-    let tw = (text.chars().count() as u32) * 8;
-    let tx = r.x + r.w.saturating_sub(tw) / 2;
-    let ty = r.y + r.h.saturating_sub(16) / 2;
-    if bold {
-        canvas.draw_str_8x16_bold(tx, ty, r.w.saturating_sub(4), text, fg, None);
-    } else {
-        canvas.draw_str_8x16_clipped(tx, ty, r.w.saturating_sub(4), text, fg, None);
-    }
-}
-
 /// Maps classic QWERTY tracker keyboard layout (`Z S X D C V G B H N J M` + `Q 2 W 3 E R 5 T 6 Y 7 U`)
 /// to semitone offsets (`0..=23`).
 fn ascii_to_piano_semi(ch: u8) -> Option<u8> {
@@ -713,68 +542,24 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let Some((mut fb, fb_ep_cap)) = connect_fb() else {
+    if !GuiWindow::has_fb_env() {
         cairn::println!("tracker: requires Cairn graphical desktop (launch via [CAIRN] -> MIDI Tracker)");
-        return Ok(());
-    };
-
-    let mut audio = connect_audio(fb_ep_cap);
-    let mut state = TrackerUiState::new(audio.is_some());
-    let mut attach_seq: u64 = 1;
-
-    let surface_id = cairn::__rt::with_runtime(|rt| {
-        fb.surface_create(
-            rt.sys,
-            DEFAULT_W,
-            DEFAULT_H,
-            TrustTier::User,
-            "Cairn MIDI Tracker",
-        )
-        .ok()
-    })
-    .flatten();
-    let Some(surface_id) = surface_id else {
-        return Ok(());
-    };
-
-    let (init_w, init_h) = cairn::__rt::with_runtime(|rt| fb.surface_resize_info(rt.sys, surface_id))
-        .and_then(core::result::Result::ok)
-        .filter(|&(w, h)| w >= MIN_W && h >= MIN_H)
-        .unwrap_or((DEFAULT_W, DEFAULT_H));
-
-    let Some(mut surface) = TrackerSurface::allocate(init_w, init_h)
-        .or_else(|| TrackerSurface::allocate(DEFAULT_W, DEFAULT_H))
-    else {
-        let _ = cairn::__rt::with_runtime(|rt| {
-            let _ = fb.surface_destroy(rt.sys, surface_id);
-        });
-        return Ok(());
-    };
-
-    let attached_ok = cairn::__rt::with_runtime(|rt| {
-        let token = 0x5452_4B52_0000_0000u64 | (attach_seq << 16) | (surface_id as u64);
-        fb.surface_attach_mem(
-            rt.sys,
-            surface_id,
-            surface.width,
-            surface.height,
-            surface.cap,
-            token,
-        )
-        .is_ok()
-    })
-    .unwrap_or(false);
-    if !attached_ok {
-        let _ = cairn::__rt::with_runtime(|rt| {
-            let _ = fb.surface_destroy(rt.sys, surface_id);
-        });
-        surface.release();
         return Ok(());
     }
 
-    lifecycle::set_state(LifecycleState::Running);
+    let cfg = GuiWindowConfig::new("Cairn MIDI Tracker", DEFAULT_W, DEFAULT_H)
+        .with_min_size(MIN_W, MIN_H)
+        .with_max_size(MAX_W, MAX_H)
+        .with_token_tag(0x5452_4B52);
+    let mut win = match GuiWindow::open(cfg) {
+        Ok(w) => w,
+        Err(_) => return Ok(()),
+    };
 
-    let mut layout = UiLayout::compute(surface.width, surface.height);
+    let mut audio = connect_audio(win.endpoint_cap());
+    let mut state = TrackerUiState::new(audio.is_some());
+
+    let mut layout = UiLayout::compute(win.width(), win.height());
     let mut dirty = true;
     let mut pcm_buf = [0u8; AUDIO_CHUNK_BYTES];
     let mut events = [FbInputEvent::default(); 32];
@@ -783,60 +568,22 @@ fn main() -> Result<()> {
     let mut running = true;
 
     while running {
-        while let Some(rec) = lifecycle::try_next() {
-            if matches!(
-                rec.event(),
-                LifecycleEvent::Stop { .. }
-                    | LifecycleEvent::Shutdown { .. }
-                    | LifecycleEvent::Interrupt
-            ) {
-                lifecycle::set_state(LifecycleState::Draining);
-                running = false;
-                break;
-            }
-        }
-        if !running {
+        if win.handle_lifecycle() {
             break;
         }
 
         // 1. Poll compositor input & resize events.
-        let n_ev = cairn::__rt::with_runtime(|rt| {
-            fb.poll_input(rt.sys, surface_id, &mut events).unwrap_or(0)
-        })
-        .unwrap_or(0);
+        let Ok(n_ev) = win.poll_events(&mut events) else {
+            break;
+        };
 
         for ev in &events[..n_ev] {
             match ev.kind {
                 fb_input_kind::RESIZE => {
-                    let nw = (ev.x as u32).clamp(MIN_W, MAX_W);
-                    let nh = (ev.y as u32).clamp(MIN_H, MAX_H);
-                    if nw != surface.width || nh != surface.height {
-                        if let Some(new_surf) = TrackerSurface::allocate(nw, nh) {
-                            attach_seq = attach_seq.wrapping_add(1);
-                            let token =
-                                0x5452_4B52_0000_0000u64 | (attach_seq << 16) | (surface_id as u64);
-                            let attached = cairn::__rt::with_runtime(|rt| {
-                                fb.surface_attach_mem(
-                                    rt.sys,
-                                    surface_id,
-                                    new_surf.width,
-                                    new_surf.height,
-                                    new_surf.cap,
-                                    token,
-                                )
-                                .is_ok()
-                            })
-                            .unwrap_or(false);
-                            if attached {
-                                let old = core::mem::replace(&mut surface, new_surf);
-                                old.release();
-                                layout = UiLayout::compute(surface.width, surface.height);
-                                state.ensure_cursor_visible(layout.visible_rows);
-                                dirty = true;
-                            } else {
-                                new_surf.release();
-                            }
-                        }
+                    if ev.x > 0 && ev.y > 0 && win.resize(ev.x as u32, ev.y as u32) {
+                        layout = UiLayout::compute(win.width(), win.height());
+                        state.ensure_cursor_visible(layout.visible_rows);
+                        dirty = true;
                     }
                 }
                 fb_input_kind::KEY if ev.pressed() => {
@@ -1009,15 +756,13 @@ fn main() -> Result<()> {
         // 3. Redraw & present pixel surface when dirty.
         if dirty {
             dirty = false;
-            let w = surface.width;
-            let h = surface.height;
             {
-                let mut canvas = Canvas::new(w, h, w, surface.pixels_mut());
+                let mut canvas = win.canvas();
                 state.render(&mut canvas, &layout);
             }
-            let _ = cairn::__rt::with_runtime(|rt| {
-                let _ = fb.surface_present(rt.sys, surface_id, 0, 0, w, h);
-            });
+            if !win.present() {
+                break;
+            }
         }
 
         // 4. Park cleanly until next audio pump or input poll (zero busy-spinning!).
@@ -1026,14 +771,7 @@ fn main() -> Result<()> {
         } else {
             IDLE_WAIT_NS
         };
-        let _ = cairn::__rt::with_runtime(|rt| {
-            let ud = rt.alloc_ud();
-            let _ = rt.sys.wait_any(
-                [CapId::SELF_SYSTEM_RING, CapId::INVALID, CapId::INVALID],
-                sleep_ns,
-                ud,
-            );
-        });
+        win.wait_timeout_ns(sleep_ns);
     }
 
     // Clean teardown
@@ -1042,9 +780,5 @@ fn main() -> Result<()> {
             let _ = aclient.close_stream(rt.sys, asid);
         });
     }
-    let _ = cairn::__rt::with_runtime(|rt| {
-        let _ = fb.surface_destroy(rt.sys, surface_id);
-    });
-    surface.release();
     Ok(())
 }

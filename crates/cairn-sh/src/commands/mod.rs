@@ -1558,10 +1558,7 @@ pub(super) fn exec_command_with_env_status<H: ShellHost>(
             net_cmds::cmd_https(host, rest);
             0
         }
-        "describe" => {
-            net_cmds::cmd_describe(host, rest);
-            0
-        }
+        "describe" => svc_cmds::cmd_describe(host, rest),
         "alias" => {
             cmd_alias(host, state, rest);
             0
@@ -1727,7 +1724,7 @@ fn cmd_help<H: ShellHost>(host: &mut H, privilege: ShellPrivilege) {
     let _ = writeln!(out, "    {BOLD_GREEN}ping{RESET} [host|ip] [count]       Send ICMP Echo Requests (default: 10.0.2.2, 3)");
     let _ = writeln!(out, "    {BOLD_GREEN}http{RESET} <url|host[:port]> [path] HTTP/1.0 or TLS 1.3 HTTPS GET request");
     let _ = writeln!(out, "    {BOLD_GREEN}https{RESET} [--insecure|-k] <url>  Strict-by-default TLS 1.3 HTTPS GET request");
-    let _ = writeln!(out, "    {BOLD_GREEN}describe{RESET} <target>            Query service self-description (SVC_OP_DESCRIBE)");
+    let _ = writeln!(out, "    {BOLD_GREEN}describe{RESET} [svc [op]|protocol|caps] Live service introspection & man-style protocol/cap docs");
     let _ = writeln!(out, "    {BOLD_GREEN}ssh{RESET} / {BOLD_GREEN}curl{RESET} / {BOLD_GREEN}nc{RESET} / {BOLD_GREEN}dig{RESET} / {BOLD_GREEN}tar{RESET}  Standalone network & archive tools\n");
 
     let _ = writeln!(out, "  {BOLD_CYAN}Shell, Pipes, Filters, Env & Keys{RESET}");

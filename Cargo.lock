@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "cairn-abi",
  "cairn-crypto",
+ "cairn-gpu",
  "cairn-macros",
  "cairn-net",
  "cairn-rt",
@@ -439,6 +440,7 @@ name = "cairn-sh"
 version = "0.1.0"
 dependencies = [
  "cairn-abi",
+ "cairn-svc",
 ]
 
 [[package]]

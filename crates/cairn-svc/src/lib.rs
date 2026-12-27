@@ -63,6 +63,8 @@ pub mod rpc;
 #[cfg(feature = "alloc")]
 pub mod session;
 pub mod sh_rpc;
+#[cfg(feature = "alloc")]
+pub mod spec;
 pub mod store_svc;
 #[cfg(feature = "alloc")]
 pub mod time;

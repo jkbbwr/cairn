@@ -539,28 +539,6 @@ fn exec_http_request<H: ShellHost>(host: &mut H, args: &[String], force_https: b
     }
 }
 
-pub(super) fn cmd_describe<H: ShellHost>(host: &mut H, args: &[String]) {
-    let Some(target) = args.first().map(String::as_str) else {
-        host.write_str("usage: describe <target>\n");
-        return;
-    };
-    match host.describe_service(target) {
-        Ok(desc) => {
-            let mut out = desc;
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
-            host.write_str(&out);
-        }
-        Err(e) => {
-            host.write_str(&format!(
-                "{BOLD_RED}describe:{RESET} '{target}' failed: {} ({e})\n",
-                errno_name(e)
-            ));
-        }
-    }
-}
-
 /// Format an IPv4 address as dotted-quad decimal text.
 fn format_ipv4(ip: [u8; 4]) -> String {
     format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])

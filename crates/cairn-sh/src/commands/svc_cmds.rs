@@ -10,6 +10,7 @@ use alloc::string::String;
 use core::fmt::Write;
 
 use cairn_abi::errno;
+use cairn_svc::spec;
 
 use crate::highlight::{BOLD_CYAN, BOLD_GREEN, BOLD_RED, BOLD_WHITE, DIM_GRAY, RESET};
 use crate::{ShellHost, ShellPrivilege, errno_name};
@@ -430,4 +431,206 @@ pub(super) fn cmd_audio<H: ShellHost>(host: &mut H, args: &[String]) -> i64 {
     let sub = args.first().map(String::as_str).unwrap_or("info");
     let res = host.audio_cmd(&joined);
     write_service_result(host, "audio", sub, res)
+}
+
+// --- `describe [<svc> [<op>] | protocol [proto] | caps [topic]]` ---
+
+fn extract_proto_from_live_desc(live: &str) -> Option<&'static spec::ProtocolSpec> {
+    for tok in live.split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']')) {
+        if let Some(val) = tok
+            .strip_prefix("protocol=")
+            .or_else(|| tok.strip_prefix("proto="))
+            .or_else(|| tok.strip_prefix("service="))
+        {
+            if let Some(p) = spec::find_protocol(val) {
+                return Some(p);
+            }
+        } else if tok.starts_with("cairn.")
+            && let Some(p) = spec::find_protocol(tok)
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn write_describe_help<H: ShellHost>(host: &mut H) {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{BOLD_WHITE}describe{RESET} — live service introspection & `man`-style Cairn protocol/capability reference\n"
+    );
+    let _ = writeln!(out, "  {BOLD_CYAN}Usage:{RESET}");
+    let _ = writeln!(out, "    describe                      List live services + quick-reference hints");
+    let _ = writeln!(out, "    describe <svc|@cap>           Show live metadata + protocol opcode table");
+    let _ = writeln!(out, "    describe <svc> <op|0xNNNN>    Show man-style SQE/CQE reference for one opcode");
+    let _ = writeln!(out, "    describe protocol [proto]     List all Cairn protocols or show full spec");
+    let _ = writeln!(out, "    describe caps [topic]         Explain capability rights & TrustTier DAG rules");
+    host.write_str(&out);
+}
+
+pub(super) fn cmd_describe<H: ShellHost>(host: &mut H, args: &[String]) -> i64 {
+    if args.iter().any(|a| is_help_flag(a)) {
+        write_describe_help(host);
+        return 0;
+    }
+
+    match args.first().map(String::as_str) {
+        None => {
+            let domains = host.list_domains();
+            let mut out = String::new();
+            if domains.is_empty() {
+                let _ = writeln!(out, "{DIM_GRAY}(no live domains visible in current scope){RESET}");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{BOLD_WHITE}LIVE SERVICES & DOMAINS{RESET} ({})",
+                    domains.len()
+                );
+                let _ = writeln!(
+                    out,
+                    "  {BOLD_CYAN}{:<14} {:<6} {:<6} {:<10} {:<20}{RESET}",
+                    "ALIAS", "CAP", "DOM", "TIER", "PROTOCOL"
+                );
+                for d in &domains {
+                    let proto_id = spec::find_protocol(&d.alias)
+                        .map(|p| p.protocol_id)
+                        .unwrap_or("-");
+                    let _ = writeln!(
+                        out,
+                        "  {:<14} @{:<5} {:<6} {:<10?} {:<20}",
+                        d.alias, d.cap_id, d.domain_id, d.trust_tier, proto_id
+                    );
+                }
+            }
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "{DIM_GRAY}usage: describe <svc> | describe <svc> <op> | describe protocol [proto] | describe caps [topic]{RESET}"
+            );
+            host.write_str(&out);
+            0
+        }
+        Some("protocol" | "protocols" | "proto") => match (args.get(1), args.get(2)) {
+            (None, _) => {
+                host.write_str(&spec::format_protocol_list());
+                0
+            }
+            (Some(proto_q), None) => match spec::find_protocol(proto_q) {
+                Some(proto) => {
+                    host.write_str(&spec::format_protocol_summary(proto));
+                    0
+                }
+                None => {
+                    host.write_err(&format!(
+                        "{BOLD_RED}describe protocol:{RESET} unknown protocol '{proto_q}' (run `describe protocol` to list all)\n"
+                    ));
+                    1
+                }
+            },
+            (Some(proto_q), Some(op_q)) => {
+                let Some(proto) = spec::find_protocol(proto_q) else {
+                    host.write_err(&format!(
+                        "{BOLD_RED}describe protocol:{RESET} unknown protocol '{proto_q}'\n"
+                    ));
+                    return 1;
+                };
+                match spec::find_op(proto, op_q) {
+                    Some(op) => {
+                        host.write_str(&spec::format_op_manpage(proto, op));
+                        0
+                    }
+                    None => {
+                        host.write_err(&format!(
+                            "{BOLD_RED}describe:{RESET} unknown opcode '{op_q}' in {} (run `describe {}` to list ops)\n",
+                            proto.protocol_id, proto.short_name
+                        ));
+                        1
+                    }
+                }
+            }
+        },
+        Some("caps" | "cap") => {
+            let topic = args.get(1).map(String::as_str);
+            match spec::format_caps_guide(topic) {
+                Some(guide) => {
+                    host.write_str(&guide);
+                    0
+                }
+                None => {
+                    let q = topic.unwrap_or("");
+                    host.write_err(&format!(
+                        "{BOLD_RED}describe caps:{RESET} unknown capability topic '{q}' (available: trust_tier, kernel, domain_priv, audio, fs, session, usb)\n"
+                    ));
+                    1
+                }
+            }
+        }
+        Some(target) => {
+            if let Some(op_q) = args.get(1) {
+                let proto = spec::find_protocol(target).or_else(|| {
+                    host.describe_service(target)
+                        .ok()
+                        .and_then(|live| extract_proto_from_live_desc(&live))
+                });
+                let Some(proto) = proto else {
+                    host.write_err(&format!(
+                        "{BOLD_RED}describe:{RESET} unknown service or protocol '{target}' (run `describe protocol` to list all)\n"
+                    ));
+                    return 1;
+                };
+                match spec::find_op(proto, op_q) {
+                    Some(op) => {
+                        host.write_str(&spec::format_op_manpage(proto, op));
+                        0
+                    }
+                    None => {
+                        host.write_err(&format!(
+                            "{BOLD_RED}describe:{RESET} unknown opcode '{op_q}' in {} (run `describe {}` to list ops)\n",
+                            proto.protocol_id, proto.short_name
+                        ));
+                        1
+                    }
+                }
+            } else {
+                let live_res = host.describe_service(target);
+                let direct_proto = spec::find_protocol(target);
+                match live_res {
+                    Ok(mut live) => {
+                        if !live.ends_with('\n') {
+                            live.push('\n');
+                        }
+                        let proto = direct_proto.or_else(|| extract_proto_from_live_desc(&live));
+                        let mut out = String::new();
+                        let _ = writeln!(out, "{BOLD_WHITE}LIVE SERVICE{RESET} ({BOLD_CYAN}{target}{RESET})");
+                        out.push_str(&live);
+                        if let Some(p) = proto {
+                            out.push('\n');
+                            let _ = spec::fmt_protocol_summary(p, &mut out);
+                        }
+                        host.write_str(&out);
+                        0
+                    }
+                    Err(e) => {
+                        if let Some(p) = direct_proto {
+                            let mut out = String::new();
+                            let _ = writeln!(
+                                out,
+                                "{DIM_GRAY}(offline spec — '{target}' is not currently running){RESET}\n"
+                            );
+                            let _ = spec::fmt_protocol_summary(p, &mut out);
+                            host.write_str(&out);
+                            0
+                        } else {
+                            host.write_str(&format!(
+                                "{BOLD_RED}describe:{RESET} '{target}' failed: {} ({e})\n",
+                                errno_name(e)
+                            ));
+                            1
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

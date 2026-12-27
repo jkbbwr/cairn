@@ -22,17 +22,12 @@ extern crate alloc;
 
 mod grid;
 
-use core::ptr::NonNull;
-use core::slice;
-
+use cairn::gui::{
+    Canvas, FbInputEvent, GuiWindow, GuiWindowConfig, SurfaceMemory, fb_input_kind,
+};
 use cairn::prelude::*;
 use cairn::std::{env, fs, process::Command, store, sys, time};
-use cairn_abi::{
-    ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, RingProducer, Sqe, cap_rights, opcode,
-};
-use cairn_gpu::Canvas;
-use cairn_rt::{SlabView, SystemRing};
-use cairn_svc::fb::{FbInputEvent, FbServiceClient, fb_input_kind};
+use cairn_svc::fb::FbServiceClient;
 
 use crate::grid::{
     CELL_H, CELL_W, TERM_COLS, TERM_PIXEL_H, TERM_PIXEL_W, TERM_ROWS, TermGrid, fnv1a_pixels,
@@ -58,149 +53,52 @@ const MAX_SURFACE_H: u32 = 1200;
 const PROMPT_STR: &str = "\x1b[1;32mcairn@term\x1b[0m:\x1b[1;34m/\x1b[0m$ ";
 const PROMPT_VISIBLE_COLS: usize = 14;
 
-/// Pixel buffer backing the graphical terminal (`MemoryObject` zero-copy or heap fallback).
-struct SurfaceBuffer {
-    width: u32,
-    height: u32,
-    backing: SurfaceBacking,
+/// Pixel buffer backing standalone / `--demo` rendering (`SurfaceMemory` or heap fallback).
+enum DemoSurface {
+    MemoryObject(SurfaceMemory),
+    Heap { width: u32, height: u32, pixels: Vec<u32> },
 }
 
-enum SurfaceBacking {
-    MemoryObject { cap: CapId, va: u64, len: u64 },
-    Heap(Vec<u32>),
-}
-
-impl SurfaceBuffer {
-    /// Allocates a `MemoryObject` sized for `(width, height)` BGRX8888 pixels via
-    /// `OP_MEM_ALLOC` + `OP_MEM_MAP(va=0)` RW, falling back cleanly to a heap `Vec<u32>`.
+impl DemoSurface {
     fn allocate(width: u32, height: u32) -> Self {
         let width = width.max(CELL_W);
         let height = height.max(CELL_H);
-        let pixel_count = (width as usize).saturating_mul(height as usize);
-        let byte_len = pixel_count.saturating_mul(4);
-        let pages = (byte_len as u64).div_ceil(PAGE_SIZE as u64).max(1);
-
-        let mem_res = cairn::__rt::with_runtime(|rt| {
-            let alloc_ud = rt.alloc_ud();
-            let alloc_cqe = rt
-                .sys
-                .submit_sync(Sqe {
-                    opcode: opcode::OP_MEM_ALLOC,
-                    cap_or_grant: CapId::SELF_QUOTA.raw(),
-                    user_data: alloc_ud,
-                    args: [pages, 0, 0, 0],
-                    ..Sqe::default()
-                })
-                .ok()?;
-            if alloc_cqe.result < 0 {
-                return None;
-            }
-            let cap = CapId(alloc_cqe.result as u32);
-
-            let map_ud = rt.alloc_ud();
-            let map_cqe = rt
-                .sys
-                .submit_sync(Sqe {
-                    opcode: opcode::OP_MEM_MAP,
-                    cap_or_grant: cap.raw(),
-                    user_data: map_ud,
-                    args: [
-                        CapId::SELF_DOMAIN.raw() as u64,
-                        0,
-                        (cap_rights::READ | cap_rights::WRITE) as u64,
-                        0,
-                    ],
-                    ..Sqe::default()
-                })
-                .ok()?;
-            if map_cqe.result < (byte_len as i64) || map_cqe.aux64 == 0 {
-                let close_ud = rt.alloc_ud();
-                let _ = rt.sys.submit_sync(Sqe {
-                    opcode: opcode::OP_CAP_CLOSE,
-                    cap_or_grant: cap.raw(),
-                    user_data: close_ud,
-                    ..Sqe::default()
-                });
-                return None;
-            }
-            Some((cap, map_cqe.aux64, map_cqe.result as u64))
-        })
-        .flatten();
-
-        let backing = match mem_res {
-            Some((cap, va, len)) => SurfaceBacking::MemoryObject { cap, va, len },
-            None => SurfaceBacking::Heap(vec![0u32; pixel_count]),
-        };
-        Self {
-            width,
-            height,
-            backing,
+        match SurfaceMemory::allocate(width, height) {
+            Some(mem) => Self::MemoryObject(mem),
+            None => Self::Heap {
+                width,
+                height,
+                pixels: vec![0u32; (width as usize).saturating_mul(height as usize)],
+            },
         }
     }
 
     #[inline]
     fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
-    }
-
-    #[inline]
-    fn pixel_count(&self) -> usize {
-        (self.width as usize) * (self.height as usize)
-    }
-
-    fn backing_name(&self) -> &'static str {
-        match self.backing {
-            SurfaceBacking::MemoryObject { .. } => "MemoryObject (zero-copy)",
-            SurfaceBacking::Heap(_) => "heap canvas (fallback)",
+        match self {
+            Self::MemoryObject(m) => m.size(),
+            Self::Heap { width, height, .. } => (*width, *height),
         }
     }
 
-    fn mem_cap(&self) -> Option<CapId> {
-        match self.backing {
-            SurfaceBacking::MemoryObject { cap, .. } => Some(cap),
-            SurfaceBacking::Heap(_) => None,
+    fn backing_name(&self) -> &'static str {
+        match self {
+            Self::MemoryObject(_) => "MemoryObject (zero-copy)",
+            Self::Heap { .. } => "heap canvas (fallback)",
         }
     }
 
     fn pixels(&self) -> &[u32] {
-        let count = self.pixel_count();
-        match &self.backing {
-            SurfaceBacking::MemoryObject { va, .. } => unsafe {
-                slice::from_raw_parts(*va as *const u32, count)
-            },
-            SurfaceBacking::Heap(v) => v.as_slice(),
+        match self {
+            Self::MemoryObject(m) => m.pixels(),
+            Self::Heap { pixels, .. } => pixels.as_slice(),
         }
     }
 
     fn pixels_mut(&mut self) -> &mut [u32] {
-        let count = self.pixel_count();
-        match &mut self.backing {
-            SurfaceBacking::MemoryObject { va, .. } => unsafe {
-                slice::from_raw_parts_mut(*va as *mut u32, count)
-            },
-            SurfaceBacking::Heap(v) => v.as_mut_slice(),
-        }
-    }
-
-    fn release(self) {
-        if let SurfaceBacking::MemoryObject { cap, va, len } = self.backing {
-            let _ = cairn::__rt::with_runtime(|rt| {
-                let unmap_ud = rt.alloc_ud();
-                let _ = rt.sys.submit_sync(Sqe {
-                    opcode: opcode::OP_MEM_UNMAP,
-                    cap_or_grant: CapId::SELF_DOMAIN.raw(),
-                    user_data: unmap_ud,
-                    args: [va, len, 0, 0],
-                    ..Sqe::default()
-                });
-                let close_ud = rt.alloc_ud();
-                let _ = rt.sys.submit_sync(Sqe {
-                    opcode: opcode::OP_CAP_CLOSE,
-                    cap_or_grant: cap.raw(),
-                    user_data: close_ud,
-                    ..Sqe::default()
-                });
-            });
+        match self {
+            Self::MemoryObject(m) => m.pixels_mut(),
+            Self::Heap { pixels, .. } => pixels.as_mut_slice(),
         }
     }
 }
@@ -698,55 +596,6 @@ fn execute_command(grid: &mut TermGrid, line: &str, fb: Option<&mut FbServiceCli
     false
 }
 
-/// Optional `fb-svc` peer channel passed via launch properties for interactive graphical mode.
-fn connect_fb_from_env() -> Option<FbServiceClient> {
-    let prod_va = env::var::<u64>("FB_PROD_VA")?;
-    let cons_va = env::var::<u64>("FB_CONS_VA")?;
-    let sq_va = env::var::<u64>("FB_SQ_VA")?;
-    let cq_va = env::var::<u64>("FB_CQ_VA")?;
-    let ring_len = env::var::<u64>("FB_RING_LEN")? as u32;
-    let slab_va = env::var::<u64>("FB_SLAB_VA")?;
-    let slab_slot = env::var::<u64>("FB_SLAB_SLOT")? as u16;
-    let slab_gen = env::var::<u64>("FB_SLAB_GEN")? as u16;
-    let slab_slot_size = env::var::<u64>("FB_SLAB_SLOT_SIZE")? as u32;
-    let slab_slot_count = env::var::<u64>("FB_SLAB_SLOT_COUNT")? as u32;
-    let doorbell = env::var::<CapId>("FB_DOORBELL_CAP").unwrap_or(CapId::INVALID);
-    let endpoint = env::var::<CapId>("FB_ENDPOINT_CAP").unwrap_or(CapId::INVALID);
-
-    if prod_va == 0
-        || cons_va == 0
-        || sq_va == 0
-        || cq_va == 0
-        || ring_len == 0
-        || slab_va == 0
-        || slab_slot_size == 0
-        || slab_slot_count < 2
-    {
-        return None;
-    }
-
-    let ring = unsafe {
-        RingProducer::new(
-            NonNull::new(prod_va as *mut ProducerControl)?,
-            NonNull::new(cons_va as *mut ConsumerControl)?,
-            NonNull::new(sq_va as *mut Sqe)?,
-            ring_len,
-            NonNull::new(cq_va as *mut Cqe)?,
-            ring_len,
-        )
-    };
-    let slab = unsafe {
-        SlabView::new(
-            slab_va as *mut u8,
-            slab_slot,
-            slab_gen,
-            slab_slot_size,
-            slab_slot_count,
-        )
-    };
-    Some(FbServiceClient::new(ring, slab, doorbell).with_endpoint(endpoint))
-}
-
 fn write_demo_session(grid: &mut TermGrid) {
     grid.write_str("\x1b[1;36mCAIRN OS // Graphical Terminal Emulator (term)\x1b[0m\r\n");
     grid.write_str(
@@ -770,85 +619,28 @@ fn write_demo_session(grid: &mut TermGrid) {
     grid.write_str(PROMPT_STR);
 }
 
-fn handle_resize_event(
-    fb: &mut FbServiceClient,
-    surface_id: u32,
-    grid: &mut TermGrid,
-    surface: &mut SurfaceBuffer,
-    attach_seq: &mut u64,
-    new_w_px: u32,
-    new_h_px: u32,
-) {
+fn handle_resize_event(win: &mut GuiWindow, grid: &mut TermGrid, new_w_px: u32, new_h_px: u32) {
     let clamped_w = new_w_px.clamp(CELL_W, MAX_SURFACE_W);
     let clamped_h = new_h_px.clamp(CELL_H, MAX_SURFACE_H);
     if !grid.resize(clamped_w, clamped_h) {
         return;
     }
     let (pix_w, pix_h) = grid.pixel_size();
-    if (pix_w, pix_h) == surface.size() {
+    if (pix_w, pix_h) == win.size() || win.resize(pix_w, pix_h) {
         grid.mark_all_dirty();
-        return;
-    }
-    let new_buf = SurfaceBuffer::allocate(pix_w, pix_h);
-    let Some(new_cap) = new_buf.mem_cap() else {
-        new_buf.release();
-        return;
-    };
-    *attach_seq = attach_seq.wrapping_add(1);
-    let token = 0x5445_524D_0000_0000u64 | (*attach_seq << 16) | (surface_id as u64);
-    let attached = cairn::__rt::with_runtime(|rt| {
-        fb.surface_attach_mem(&mut rt.sys, surface_id, pix_w, pix_h, new_cap, token)
-            .is_ok()
-    })
-    .unwrap_or(false);
-    if attached {
-        let old = core::mem::replace(surface, new_buf);
-        old.release();
-        grid.mark_all_dirty();
-    } else {
-        new_buf.release();
     }
 }
 
-fn run_interactive(
-    fb: &mut FbServiceClient,
-    grid: &mut TermGrid,
-    surface: &mut SurfaceBuffer,
-    title: &str,
-) -> Result<()> {
-    let mem_cap = surface
-        .mem_cap()
-        .ok_or(Error::NotAvailable("MemoryObject backing"))?;
-    let (init_w, init_h) = surface.size();
-    let mut attach_seq: u64 = 1;
+fn run_interactive(grid: &mut TermGrid, title: &str) -> Result<()> {
+    let cfg = GuiWindowConfig::new(title, TERM_PIXEL_W, TERM_PIXEL_H)
+        .with_min_size(CELL_W, CELL_H)
+        .with_max_size(MAX_SURFACE_W, MAX_SURFACE_H)
+        .with_token_tag(0x5445_524D);
+    let mut win = GuiWindow::open(cfg)?;
 
-    let surface_id = cairn::__rt::try_with_runtime(|rt| {
-        let sys: &mut SystemRing = &mut rt.sys;
-        let sid = fb
-            .surface_create(sys, init_w, init_h, TrustTier::User, title)
-            .map_err(Error::Errno)?;
-        let token = 0x5445_524D_0000_0000u64 | (attach_seq << 16) | (sid as u64);
-        fb.surface_attach_mem(sys, sid, init_w, init_h, mem_cap, token)
-            .map_err(Error::Errno)?;
-        Ok(sid)
-    })?;
-
-    // Check actual assigned tile content dimensions right away so we fit the compositor tile.
-    if let Some(Ok((tile_w, tile_h))) =
-        cairn::__rt::with_runtime(|rt| fb.surface_resize_info(&mut rt.sys, surface_id))
-    {
-        if tile_w >= CELL_W && tile_h >= CELL_H {
-            handle_resize_event(
-                fb,
-                surface_id,
-                grid,
-                surface,
-                &mut attach_seq,
-                tile_w,
-                tile_h,
-            );
-        }
-    }
+    // Fit terminal cell grid to the compositor-assigned tile dimensions immediately.
+    let (tile_w, tile_h) = win.size();
+    handle_resize_event(&mut win, grid, tile_w, tile_h);
 
     grid.write_str("\x1b[1;36mCairn OS VT100 Graphical Terminal\x1b[0m  (type 'help', Ctrl+D to exit)\r\n");
     grid.write_str(PROMPT_STR);
@@ -857,27 +649,21 @@ fn run_interactive(
     let mut events = [FbInputEvent::default(); 16];
 
     loop {
-        let (surf_w, surf_h) = surface.size();
+        if win.handle_lifecycle() {
+            break;
+        }
+
         let dirty = {
-            let mut canvas = Canvas::new(surf_w, surf_h, surf_w, surface.pixels_mut());
+            let mut canvas = win.canvas();
             grid.render_to_canvas(&mut canvas)
         };
         if let Some(r) = dirty {
-            let _ = cairn::__rt::with_runtime(|rt| {
-                let _ = fb.surface_present(&mut rt.sys, surface_id, r.x, r.y, r.width, r.height);
-            });
+            let _ = win.present_dirty(r);
         }
 
-        let poll_res = cairn::__rt::with_runtime(|rt| {
-            fb.poll_input(&mut rt.sys, surface_id, &mut events)
-        });
-        let n = match poll_res {
-            Some(Ok(count)) => count,
-            Some(Err(_)) => {
-                // Surface was closed by compositor chrome ([x] button or Super+Q).
-                break;
-            }
-            None => break,
+        let Ok(n) = win.poll_events(&mut events) else {
+            // Surface was closed by compositor chrome ([x] button or Super+Q).
+            break;
         };
 
         if n == 0 {
@@ -889,15 +675,7 @@ fn run_interactive(
         for ev in &events[..n] {
             if ev.kind == fb_input_kind::RESIZE {
                 if ev.x > 0 && ev.y > 0 {
-                    handle_resize_event(
-                        fb,
-                        surface_id,
-                        grid,
-                        surface,
-                        &mut attach_seq,
-                        ev.x as u32,
-                        ev.y as u32,
-                    );
+                    handle_resize_event(&mut win, grid, ev.x as u32, ev.y as u32);
                 }
                 continue;
             }
@@ -1031,7 +809,7 @@ fn run_interactive(
                         let cmd_line = editor.as_string();
                         editor.push_history(&cmd_line);
                         editor.clear_line();
-                        if execute_command(grid, &cmd_line, Some(fb)) {
+                        if execute_command(grid, &cmd_line, Some(win.fb_mut())) {
                             should_exit = true;
                             break;
                         }
@@ -1055,9 +833,6 @@ fn run_interactive(
         }
     }
 
-    let _ = cairn::__rt::with_runtime(|rt| {
-        let _ = fb.surface_destroy(&mut rt.sys, surface_id);
-    });
     Ok(())
 }
 
@@ -1090,18 +865,14 @@ fn main() -> Result<()> {
         i += 1;
     }
 
-    let mut surface = SurfaceBuffer::allocate(TERM_PIXEL_W, TERM_PIXEL_H);
     let mut grid = TermGrid::new();
 
-    if !force_demo {
-        if let Some(mut fb) = connect_fb_from_env() {
-            let res = run_interactive(&mut fb, &mut grid, &mut surface, &title);
-            surface.release();
-            return res;
-        }
+    if !force_demo && GuiWindow::has_fb_env() {
+        return run_interactive(&mut grid, &title);
     }
 
     // Standalone / --demo verification mode: render initial ANSI frame + incremental dirty update.
+    let mut surface = DemoSurface::allocate(TERM_PIXEL_W, TERM_PIXEL_H);
     write_demo_session(&mut grid);
     let (surf_w, surf_h) = surface.size();
     let initial_dirty = {
@@ -1143,7 +914,6 @@ fn main() -> Result<()> {
         );
     }
 
-    surface.release();
     Ok(())
 }
 

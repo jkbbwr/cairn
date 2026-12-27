@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 cairn-abi = { workspace = true, features = ["alloc"] }
+cairn-svc = { workspace = true }

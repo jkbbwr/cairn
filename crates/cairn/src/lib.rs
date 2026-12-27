@@ -29,6 +29,7 @@ extern crate std as host_std;
 
 pub mod async_mod;
 pub mod error;
+pub mod gui;
 pub mod lifecycle;
 #[cfg(not(target_os = "none"))]
 pub mod mock;

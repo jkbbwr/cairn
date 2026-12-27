@@ -135,11 +135,6 @@ pub(crate) fn format_uptime(uptime_ns: u64) -> String {
     }
 }
 
-fn has_fb_launch_env() -> bool {
-    env::var::<u64>("FB_PROD_VA").is_some_and(|v| v != 0)
-        || env::var::<CapId>("FB_ENDPOINT_CAP").is_some_and(|c| c != CapId::INVALID)
-}
-
 #[cfg(not(test))]
 #[cairn::main(heap = "512K")]
 fn main() -> Result<()> {
@@ -158,7 +153,7 @@ fn main() -> Result<()> {
         }
     }
 
-    if force_gui || (!force_cli && has_fb_launch_env()) {
+    if force_gui || (!force_cli && cairn::gui::GuiWindow::has_fb_env()) {
         return gui::run_gui();
     }
 

@@ -75,6 +75,40 @@ pub const fn blend_bgrx(dst: u32, rgb: u32, alpha: u8) -> u32 {
     0xFF00_0000 | (r << 16) | (g << 8) | b
 }
 
+/// Simple unsigned integer pixel rectangle (`x, y, w, h`) for UI layout and pointer hit-testing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Rect {
+    /// Creates a new [`Rect`] at `(x, y)` with dimensions `(w, h)`.
+    #[inline]
+    pub const fn new(x: u32, y: u32, w: u32, h: u32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    /// Returns `true` if unsigned point `(px, py)` lies inside this non-empty rectangle.
+    #[inline]
+    pub const fn contains(self, px: u32, py: u32) -> bool {
+        self.w > 0
+            && self.h > 0
+            && px >= self.x
+            && py >= self.y
+            && px < self.x.saturating_add(self.w)
+            && py < self.y.saturating_add(self.h)
+    }
+
+    /// Returns `true` if signed point `(px, py)` lies inside this non-empty rectangle.
+    #[inline]
+    pub const fn contains_i32(self, px: i32, py: i32) -> bool {
+        px >= 0 && py >= 0 && self.contains(px as u32, py as u32)
+    }
+}
+
 /// Bounding rectangle of modified pixels tracked for incremental display flushes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DirtyRect {
@@ -907,6 +941,87 @@ impl<'a> Canvas<'a> {
         w
     }
 
+    /// Draws a UTF-8 string using the crisp 8×16 bitmap font scaled uniformly by integer
+    /// `scale` (`scale >= 1`, transparent background). Returns total horizontal pixel width
+    /// advanced.
+    pub fn draw_scaled_str_8x16(
+        &mut self,
+        x: u32,
+        y: u32,
+        text: &str,
+        scale: u32,
+        fg: u32,
+    ) -> u32 {
+        let scale = scale.max(1);
+        let step = (GLYPH_8X16_W as u32).saturating_mul(scale);
+        let mut cx = x;
+        for ch in text.chars() {
+            if cx >= self.width {
+                break;
+            }
+            let bits = glyph_8x16(ch);
+            for (row, &row_bits) in bits.iter().enumerate() {
+                if row_bits == 0 {
+                    continue;
+                }
+                let py = y.saturating_add((row as u32).saturating_mul(scale));
+                if py >= self.height {
+                    break;
+                }
+                for col in 0..(GLYPH_8X16_W as u32) {
+                    if ((row_bits >> (7 - col)) & 1) != 0 {
+                        self.fill_rect(
+                            cx.saturating_add(col.saturating_mul(scale)),
+                            py,
+                            scale,
+                            scale,
+                            fg,
+                        );
+                    }
+                }
+            }
+            cx = cx.saturating_add(step);
+        }
+        cx.saturating_sub(x)
+    }
+
+    /// Draws a rounded pill badge filling `rect` with background `bg` and centered crisp
+    /// 8×16 `text` in `fg` (faux-bold when `bold == true`).
+    pub fn draw_pill(&mut self, rect: Rect, bg: u32, fg: u32, text: &str, bold: bool) {
+        if rect.w == 0 || rect.h == 0 {
+            return;
+        }
+        self.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 5, bg);
+        let max_w = rect.w.saturating_sub(4);
+        let max_chars = (max_w / (GLYPH_8X16_W as u32)) as usize;
+        let char_len = text.chars().count().min(max_chars);
+        let tw = (char_len as u32).saturating_mul(GLYPH_8X16_W as u32);
+        let tx = rect.x.saturating_add(rect.w.saturating_sub(tw) / 2);
+        let ty = rect
+            .y
+            .saturating_add(rect.h.saturating_sub(GLYPH_8X16_H as u32) / 2);
+        if bold {
+            self.draw_str_8x16_bold(tx, ty, max_w, text, fg, None);
+        } else {
+            self.draw_str_8x16_clipped(tx, ty, max_w, text, fg, None);
+        }
+    }
+
+    /// Draws an outlined rounded pill badge with a 1-pixel `border` around `rect`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_pill_outlined(
+        &mut self,
+        rect: Rect,
+        bg: u32,
+        border: u32,
+        fg: u32,
+        text: &str,
+        bold: bool,
+    ) {
+        self.draw_pill(rect, bg, fg, text, bold);
+        self.draw_rect_outline(rect.x, rect.y, rect.w, rect.h, border);
+    }
+
     /// Draws the crisp 12×18 diagonal arrow mouse cursor sprite with its tip hotspot at
     /// `(x, y)` (white fill with 1-pixel dark outline), clipped cleanly to canvas bounds.
     pub fn draw_cursor_sprite(&mut self, x: u32, y: u32) {
@@ -1102,4 +1217,45 @@ fn format_mode_line(dst: &mut [u8], w: u32, h: u32) -> usize {
     push_u32_dec(dst, &mut pos, h);
     push_bytes(dst, &mut pos, b" BGRX8888");
     pos
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn rect_hit_testing_handles_bounds_and_empty_rects() {
+        let r = Rect::new(10, 20, 40, 24);
+        assert!(r.contains(10, 20));
+        assert!(r.contains(49, 43));
+        assert!(!r.contains(9, 20));
+        assert!(!r.contains(50, 20));
+        assert!(!r.contains(10, 44));
+        assert!(r.contains_i32(15, 25));
+        assert!(!r.contains_i32(-1, 25));
+
+        let empty = Rect::new(10, 20, 0, 24);
+        assert!(!empty.contains(10, 20));
+    }
+
+    #[test]
+    fn draw_pill_and_scaled_str_8x16_render_and_track_dirty() {
+        let mut pixels = vec![0u32; 160 * 80];
+        let mut canvas = Canvas::new(160, 80, 160, &mut pixels);
+        canvas.clear(0x000B_1120);
+        canvas.clear_dirty();
+
+        let pill = Rect::new(12, 10, 72, 26);
+        canvas.draw_pill(pill, 0x001A_2742, 0x00F8_FAFC, "PLAY", true);
+        let dirty = canvas.take_dirty_rect().expect("pill marks dirty");
+        assert_eq!(dirty, DirtyRect::new(12, 10, 72, 26).unwrap());
+        // Center of pill contains either bg or fg pixel (not root clear color).
+        let center_px = canvas.get_pixel(48, 23).unwrap();
+        assert_ne!(center_px, rgb_to_bgrx(0x000B_1120));
+
+        let adv = canvas.draw_scaled_str_8x16(8, 44, "12:34", 2, 0x0038_BDF8);
+        assert_eq!(adv, 5 * 8 * 2);
+        assert!(canvas.dirty_rect().is_some());
+    }
 }

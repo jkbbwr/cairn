@@ -1535,20 +1535,72 @@ fn commands_net_ping_http_describe() {
     exec_command(&mut host, "http 10.0.2.2:0 /");
     assert!(host.take_out().contains("invalid port"));
 
-    // `describe` prints SVC_OP_DESCRIBE payload and handles errors cleanly.
+    // `describe` prints SVC_OP_DESCRIBE payload + protocol spec, lists live services, and handles errors cleanly.
     exec_command(&mut host, "describe blk");
     let out = host.take_out();
     assert!(out.contains("service=virtio-blk v1"));
     assert!(out.contains("SVC_OP_DESCRIBE"));
+    assert!(out.contains("cairn.blk.v1"));
+    assert!(out.contains("read_sector"));
 
     exec_command(&mut host, "describe @0");
     assert!(host.take_out().contains("service=init v1"));
+
+    // Offline protocol lookup works even when service is not currently running.
+    exec_command(&mut host, "describe audio");
+    let audio_out = host.take_out();
+    assert!(audio_out.contains("cairn.audio.v1"));
+    assert!(audio_out.contains("stream_open"));
+
+    // `man`-style opcode reference by name and by hex opcode.
+    exec_command(&mut host, "describe audio stream_open");
+    let op_out = host.take_out();
+    assert!(op_out.contains("NAME"));
+    assert!(op_out.contains("PROTOCOL & OPCODE"));
+    assert!(op_out.contains("REQUIRED CAPABILITY"));
+    assert!(op_out.contains("AUDIO(PLAY)"));
+    assert!(op_out.contains("REQUEST (SQE / Slab)"));
+    assert!(op_out.contains("RESPONSE (CQE / Slab)"));
+    assert!(op_out.contains("ERRORS"));
+    assert!(op_out.contains("EXAMPLE"));
+
+    exec_command(&mut host, "describe kernel 0x0010");
+    let k_out = host.take_out();
+    assert!(k_out.contains("kernel.mem_alloc"));
+    assert!(k_out.contains("0x0010"));
+
+    // `describe protocol [proto]` lists all protocols or shows one spec.
+    exec_command(&mut host, "describe protocol");
+    let plist = host.take_out();
+    assert!(plist.contains("cairn.store.v1"));
+    assert!(plist.contains("cairn.fb.v1"));
+    assert!(plist.contains("cairn.lifecycle.v1"));
+
+    exec_command(&mut host, "describe protocol cairn.vault.v1");
+    let vout = host.take_out();
+    assert!(vout.contains("sign_ed25519"));
+    assert!(vout.contains("cairn.vault.v1"));
+
+    // `describe caps [topic]` documents capability rights and TrustTier DAG rules.
+    exec_command(&mut host, "describe caps");
+    let caps_out = host.take_out();
+    assert!(caps_out.contains("CAIRN OS CAPABILITY & TRUST-TIER MODEL"));
+    assert!(caps_out.contains("CAPABILITY: trust_tier"));
+    assert!(caps_out.contains("CAPABILITY: kernel"));
+    assert!(caps_out.contains("CAPABILITY: domain_priv"));
+
+    exec_command(&mut host, "describe caps audio");
+    let acaps = host.take_out();
+    assert!(acaps.contains("CAPTURE"));
+    assert!(acaps.contains("MIXER_CTRL"));
 
     exec_command(&mut host, "describe unknown");
     assert!(host.take_out().contains("ERR_BADCAP"));
 
     exec_command(&mut host, "describe");
-    assert!(host.take_out().contains("usage: describe"));
+    let bare = host.take_out();
+    assert!(bare.contains("usage: describe"));
+    assert!(bare.contains("describe caps"));
 
     // `help` documents the new Networking & Services section.
     exec_command(&mut host, "help");
