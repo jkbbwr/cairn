@@ -267,6 +267,30 @@ fn encode_key_to_vt100(ev: &FbInputEvent, out: &mut [u8; 8]) -> usize {
     0
 }
 
+fn sync_grid_to_window(
+    win: &mut GuiWindow,
+    grid: &mut TermGrid,
+    pty: Option<&mut PtyMasterChannel>,
+) {
+    let (actual_w, actual_h) = win.size();
+    grid.resize(actual_w, actual_h);
+    grid.mark_all_dirty();
+    {
+        let mut canvas = win.canvas();
+        canvas.clear(crate::grid::DEFAULT_BG);
+    }
+    let _ = win.present();
+    let new_cols = (actual_w / CELL_W).max(1) as u16;
+    let new_rows = (actual_h / CELL_H).max(1) as u16;
+    if let Some(ch) = pty {
+        let _ = cairn::__rt::with_runtime(|rt| {
+            let _ = ch
+                .client
+                .resize(rt.sys, ch.pty_id, ch.master_token, new_cols, new_rows);
+        });
+    }
+}
+
 fn handle_resize_event(
     win: &mut GuiWindow,
     grid: &mut TermGrid,
@@ -275,22 +299,7 @@ fn handle_resize_event(
     new_h_px: u32,
 ) {
     if win.resize(new_w_px, new_h_px) {
-        let (actual_w, actual_h) = win.size();
-        grid.resize(actual_w, actual_h);
-        grid.mark_all_dirty();
-        let new_cols = (actual_w / CELL_W).max(1) as u16;
-        let new_rows = (actual_h / CELL_H).max(1) as u16;
-        if let Some(ch) = pty {
-            let _ = cairn::__rt::with_runtime(|rt| {
-                let _ = ch.client.resize(
-                    rt.sys,
-                    ch.pty_id,
-                    ch.master_token,
-                    new_cols,
-                    new_rows,
-                );
-            });
-        }
+        sync_grid_to_window(win, grid, pty);
     }
 }
 
@@ -305,10 +314,10 @@ fn run_interactive(grid: &mut TermGrid, title: &str, sak_mode: bool) -> Result<(
     let mut win = GuiWindow::open(cfg)?;
     let mut pty = connect_pty_master();
 
-    // Fit terminal cell grid to the compositor-assigned tile dimensions immediately and
-    // sync the initial PTY geometry (`cols x rows`).
-    let (tile_w, tile_h) = win.size();
-    handle_resize_event(&mut win, grid, pty.as_mut(), tile_w, tile_h);
+    // Fit terminal cell grid to the compositor-assigned tile dimensions immediately, paint the
+    // full surface background (avoiding unpainted black regions outside 80x25), and sync the
+    // initial PTY geometry (`cols x rows`).
+    sync_grid_to_window(&mut win, grid, pty.as_mut());
 
     if pty.is_none() {
         grid.write_str(

@@ -97,7 +97,7 @@ const INTR_MAX_REPORT_LEN: usize = 64;
 const POLL_SPINS_CMD: usize = 2_000_000;
 const POLL_SPINS_RESET: usize = 4_000_000;
 const YIELD_STRIDE: usize = 20_000;
-const SERVER_SPIN_ITERS: u32 = 512;
+const SERVER_SPIN_ITERS: u32 = 32;
 
 #[inline]
 fn yield_vcore() {
@@ -2108,15 +2108,19 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         // drain -> ERDP|EHB -> clear IMAN.IP & USBSTS.EINT -> OP_IRQ_ACK.
         let mut intr_ready = false;
         if let Some(ctrl) = state.ctrl.as_mut() {
-            let _ = ctrl.drain_events(&mut state.claims);
+            let drained = ctrl.drain_events(&mut state.claims);
             if ctrl.intr_data_ready {
                 ctrl.intr_data_ready = false;
                 intr_ready = true;
             }
-            if irq_fired {
-                ctrl.irq_count = ctrl.irq_count.saturating_add(1);
+            if irq_fired || drained > 0 {
+                if irq_fired {
+                    ctrl.irq_count = ctrl.irq_count.saturating_add(1);
+                }
                 ctrl.ack_event_ring();
-                if let Some(cap) = state.irq_cap {
+                if irq_fired
+                    && let Some(cap) = state.irq_cap
+                {
                     let _ = sys.submit_sync(Sqe {
                         opcode: opcode::OP_IRQ_ACK,
                         cap_or_grant: cap.raw(),
@@ -2248,6 +2252,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             }
         }
         if all_empty && !active_bitmap.any_pending(1) {
+            let _ = sys.drain_cq(|_| {});
             let _ = sys.wait(1, 0);
         }
     }

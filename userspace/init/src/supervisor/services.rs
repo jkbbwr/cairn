@@ -2461,12 +2461,12 @@ impl InitShellHost {
                 let _ = ring_enter(enter_flags::YIELD, 0, 0);
                 continue;
             }
+            let now = self.monotonic_ns();
             let active_bitmap = unsafe { self.boot.active_bitmap() };
             let _ = active_bitmap.drain_range(1, |_| {});
             if let Some(sys) = self.sys.as_mut() {
                 let _ = sys.drain_cq(|_| {});
             }
-            let now = self.monotonic_ns();
             // Wakes immediately on any client `cairn.proc.v1` / `cairn.sh.v1` doorbell via
             // `active_bitmap`; 35 ms fallback timer polls `fb-svc` spawn/close queue cleanly.
             let deadline = now.saturating_add(35_000_000).max(1);

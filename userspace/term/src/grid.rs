@@ -805,6 +805,7 @@ impl TermGrid {
             self.dirty_rows[self.cursor_row] = true;
         }
 
+        let all_dirty = self.dirty_rows.iter().all(|&d| d);
         let default_cell = TermCell::default();
         for row in 0..self.rows {
             if !self.dirty_rows[row] {
@@ -829,6 +830,17 @@ impl TermGrid {
                 canvas.draw_char_8x16(px, py, cell.ch, fg, Some(bg));
             }
             self.dirty_rows[row] = false;
+        }
+
+        if all_dirty {
+            let used_w = (self.cols as u32) * CELL_W;
+            let used_h = (self.rows as u32) * CELL_H;
+            if canvas.width() > used_w {
+                canvas.fill_rect(used_w, 0, canvas.width() - used_w, canvas.height(), DEFAULT_BG);
+            }
+            if canvas.height() > used_h {
+                canvas.fill_rect(0, used_h, canvas.width(), canvas.height() - used_h, DEFAULT_BG);
+            }
         }
 
         self.prev_cursor_row = self.cursor_row;

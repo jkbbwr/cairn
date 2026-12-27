@@ -23,7 +23,7 @@ use cairn_abi::{
     ActiveBitmap, CapId, ConsumerControl, Cqe, FlightRecord, PAGE_SIZE, ProducerControl,
     RingProducer, Sqe, TrustTier, enter_flags, errno, iommu_kind, opcode,
 };
-use cairn_rt::{SlabView, SystemRing, UserBootstrap, ring_enter};
+use cairn_rt::{ClockVdso, SlabView, SystemRing, UserBootstrap, bump_ud, ring_enter};
 use cairn_sh::{
     ShellCapEntry, ShellDomainEntry, ShellFsEntry, ShellHost, ShellNetInfo, ShellPciDev,
     ShellPrivilege, ShellStoreObj, ShellStoreSnap, ShellSysInfo, ShellTapSnapshot,
@@ -158,6 +158,8 @@ fn connect_pty_slave(sys: &mut SystemRing, rpc: &ShellRpcClient) -> Option<PtySl
 struct RpcShellHost {
     sys: SystemRing,
     active_bitmap: &'static ActiveBitmap,
+    clock: ClockVdso,
+    next_sys_ud: u64,
     rpc: ShellRpcClient,
     pty: Option<PtySlaveChannel>,
     is_admin: bool,
@@ -176,10 +178,14 @@ impl RpcShellHost {
                 Some(LaunchPropValue::Int(1)) | Some(LaunchPropValue::Bool(true))
             )
         });
+        let mut next_sys_ud: u64 = 0x5348_1000;
+        let clock = ClockVdso::map(&mut sys, &mut next_sys_ud);
         let pty = connect_pty_slave(&mut sys, &rpc);
         Self {
             sys,
             active_bitmap,
+            clock,
+            next_sys_ud,
             rpc,
             pty,
             is_admin,
@@ -190,12 +196,34 @@ impl RpcShellHost {
         }
     }
 
+    /// Reads monotonic nanoseconds directly via `ClockVdso` (zero syscalls / zero RPCs) with
+    /// kernel fast-path `OP_SYS_INFO(2)` fallback — never triggers a `cairn.sh.v1` doorbell
+    /// round-trip to `init`.
+    #[inline]
+    fn local_monotonic_ns(&mut self) -> u64 {
+        if let Some(ns) = self.clock.try_mono_ns() {
+            return ns;
+        }
+        if let Ok(cqe) = self.sys.submit_sync(Sqe {
+            opcode: opcode::OP_SYS_INFO,
+            user_data: bump_ud(&mut self.next_sys_ud),
+            args: [2, 0, 0, 0],
+            ..Sqe::default()
+        }) && cqe.result > 0
+        {
+            return cqe.result as u64;
+        }
+        self.clock.kernel_fallback_mono_ns().unwrap_or(0)
+    }
+
     #[inline]
     fn sleep_park_ns(&mut self, wait_ns: u64) {
+        // Compute deadline BEFORE draining wakeups so no IPC doorbell can fire between drain
+        // and `ring_enter(WAIT)`.
+        let now = self.local_monotonic_ns();
+        let deadline = now.saturating_add(wait_ns).max(1);
         let _ = self.active_bitmap.drain_range(1, |_| {});
         let _ = self.sys.drain_cq(|_| {});
-        let now = self.monotonic_ns();
-        let deadline = now.saturating_add(wait_ns).max(1);
         let _ = ring_enter(enter_flags::WAIT, 1, deadline);
         let _ = self.active_bitmap.drain_range(1, |_| {});
         let _ = self.sys.drain_cq(|_| {});
@@ -342,7 +370,7 @@ impl ShellHost for RpcShellHost {
     }
 
     fn monotonic_ns(&mut self) -> u64 {
-        self.rpc.monotonic_ns(&mut self.sys).unwrap_or(0)
+        self.local_monotonic_ns()
     }
 
     // --- Non-Privileged System Summary ---
