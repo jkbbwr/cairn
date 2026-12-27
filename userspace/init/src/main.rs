@@ -93,6 +93,10 @@ pub(crate) const STORE_SVC_RING_VA: u64 = 0x0000_0000_0E70_0000;
 pub(crate) const FB_SVC_IPC_GROUP: u32 = 18;
 pub(crate) const FB_SVC_RING_VA: u64 = 0x0000_0000_0E90_0000;
 
+// Multi-client GUI desktop IPC channels (`fb-svc` slots 0..8 -> IPC groups 30..38).
+pub(crate) const FB_CLIENT_IPC_GROUP_BASE: u32 = 30;
+pub(crate) const FB_CLIENT_STAGING_VA: u64 = 0x0000_0000_0EF0_0000;
+
 // Asynchronous background `&` program pool (`cairn.proc.v1` SPSC rings, 4 concurrent slots).
 pub(crate) const MAX_BG_JOBS: usize = 4;
 pub(crate) const BG_IPC_GROUP_BASE: u32 = 20;

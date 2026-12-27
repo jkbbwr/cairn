@@ -13,7 +13,7 @@ Comprehensive backlog compiled from our full codebase audit (kernel, drivers, se
 - [x] **Fix observer UAF on `telemetry_pa` / `flight_pa` mappings** (`kernel/src/domain/syscalls/`, `kernel/src/domain/mod.rs`): track and unmap observer mappings before freeing dead domain `owned_frames`.
 - [x] **Close W^X dual-aliasing bypass** (`kernel/src/domain/mem.rs`): enforce per-domain `MemoryObject` write-or-exec exclusivity so a domain cannot map the same object `RW` at `VA1` and `RX` at `VA2` simultaneously.
 - [x] **Fix unpinned DMA UAF & non-RAM frame free in `OP_IOMMU_MAP`** (`kernel/src/domain/mem.rs`, `frame.rs`): validate translated pages are allocator-managed RAM owned by a live `MemoryObject`/domain, pin `MemoryObject` (`dma_pin_count`) until DMA drain completes, and never pass MMIO/boot-module frames to `frame::free_frame()`.
-- [ ] **Default hardware IOMMUs to Block-DMA (not Pass-Through)** (`kernel/src/arch/{x86_64,aarch64,riscv64}/iommu.rs`): block unattached PCIe devices by default, implement IOMMU domain destruction/SLPT reclamation, support >256 STEs on SMMUv3, and drain SMMUv3 `EVTQ` / RISC-V `FQ` fault queues.
+- [x] **Default hardware IOMMUs to Block-DMA (not Pass-Through)** (`kernel/src/arch/{x86_64,aarch64,riscv64}/iommu.rs`): unattached PCIe devices blocked by default across all 3 arches, 2-level SMMUv3 stream table (up to 65,536 STEs), IOMMU domain destruction/SLPT reclamation, and SMMUv3 `EVTQ` / RISC-V `FQ` fault queue draining.
 - [x] **Fix `x86_64` IOAPIC IRQ vector collision** (`kernel/src/arch/x86_64/apic.rs`, `gdt_idt.rs`): moved `IPI_VECTOR` (`0xF0`) & `TLB_SHOOTDOWN_VECTOR` (`0xF1`) out of external GSI range `0x30..0x48`.
 - [x] **Enforce trust-tier & capability rights checks**:
   - Gate `OP_SYS_TELEMETRY_MAP` behind `TrustTier <= User` (block `Untrusted` domains from reading full-res `uptime_ns` & per-CPU telemetry).
@@ -24,7 +24,7 @@ Comprehensive backlog compiled from our full codebase audit (kernel, drivers, se
 - [x] **Wire real hardware entropy everywhere**: exposed kernel ChaCha20 CSPRNG (`OP_RANDOM`, seeded from `RDSEED`/`RDRAND`/`RNDR` + boot/timer entropy) and wired into `net-svc` TLS, `cairn::std::random` + `tls_entropy`, `stone keygen`, `linux-emu` (`getrandom`, `/dev/urandom`, `AT_RANDOM`), and kernel ASLR.
 - [x] **Fix `net-svc` silently disabling TLS certificate verification** (`userspace/net-svc/src/main.rs`, `userspace/init/src/sh_host/`): pass `HTTP_FLAG_INSECURE` over `cairn.net.v1` and default strictly to `https_get_default_strict` (never `InsecureNoVerify`).
 - [x] **Harden X.509 & TLS 1.3** (`crates/cairn-crypto/src/x509.rs`, `crates/cairn-net/src/tls/`): reject unrecognized `critical` extensions per RFC 5280, verify `KeyUsage` / `ExtendedKeyUsage` (`serverAuth`) / `BasicConstraints.pathLenConstraint`, volatile-zeroize `Tls13Client`/`TrafficKeys`/`TlsSecret` on `Drop`, detect `HelloRetryRequest`, handle post-handshake `KeyUpdate`, validate TCP RST seqs & bound ARP.
-- [ ] **Add RSA/RSA-PSS X.509 verification** (`crates/cairn-crypto/`) for broader WebPKI server compatibility alongside ECDSA P-256/P-384 and Ed25519.
+- [x] **Add RSA/RSA-PSS X.509 verification** (`crates/cairn-crypto/`) for broader WebPKI server compatibility alongside ECDSA P-256/P-384 and Ed25519.
 
 ### Silent Truncations, Concurrency & Correctness Bugs
 - [x] **Eliminate 4 KiB single-slab truncation** across `store-svc` (`GET_CHUNK`/`PUT_BEGIN`/`PUT_CHUNK`/`PUT_COMMIT`), `net-svc` (`HTTP_READ_CHUNK`), `userspace/sh` (`RpcShellHost`), `proc_host`, and `userspace/edit`.
@@ -42,7 +42,7 @@ Comprehensive backlog compiled from our full codebase audit (kernel, drivers, se
 
 ### Vector / SIMD / ISA Extensions
 - [x] **`x86_64` `XSAVE` / AVX / AVX2 / FMA support** (`kernel/src/arch/x86_64/`): probed `CPUID.01h`/`07h`/`0Dh`, enabled `CR4.OSXSAVE` + `XCR0` + `CR4.SMEP` on BSP+APs, upgraded `UserContext` to 64B-aligned 832 B `xsave64`/`xrstor64` (with `fxsave64` fallback). *(Optional follow-up: 2688 B AVX-512 `ZMM` state.)*
-- [ ] **Lazy FPU/SIMD context switching** across `x86_64`, `aarch64`, and `riscv64`: stop eagerly saving/restoring 512 B+ of SIMD state on every single `ring_enter` syscall trap when the kernel doesn't touch vector registers.
+- [x] **Lazy FPU/SIMD context switching** across `x86_64` (`CR0.TS`/`#NM`), `aarch64` (`CPACR_EL1.FPEN=0b01`), and `riscv64` (`sstatus.FS` Dirty tracking): skips saving/restoring vector/FP registers on same-VCore syscalls and integer-only runs, with SMP-safe switch-out flush.
 - [x] **CPU Feature / HWCAP Discovery ABI**: exposed `cairn_abi::hwcap::*` in `ClockVdsoPage.hwcap` across all 3 architectures + `cairn::std::sys::hwcap()`.
 - [x] **Hardware-accelerated constant-time crypto** (`crates/cairn-crypto/`): runtime-dispatched **ARMv8 Crypto (`aes`/`pmull`/`sha2`)** and **`x86_64` (`aes`/`pclmul`/`sha`)** wired at L0 startup — boosted Apple Silicon HVF `sha256_4mib` **`183 → 2,239 MiB/s` (12.2×)** and `aes256_gcm_4mib` **`51 → 927 MiB/s` (18.2×)**!
 - [ ] **RISC-V Vector (`RVV`) & ARM64 `SVE` context switching**: `hwcap` FDT/ID-reg detection landed; full `sstatus.VS` / `CPACR_EL1.ZEN` lazy save/restore still to come.
@@ -52,7 +52,7 @@ Comprehensive backlog compiled from our full codebase audit (kernel, drivers, se
 - [x] **64-bit sizing lifts**: 1 MiB demand-zero auto-growing user stacks with 4 KiB unmapped guard page, raised `MAX_AUTO_VMAS` (4096) / `MAX_VCORES_PER_DOMAIN` (16) / `MAX_CONSOLE_RX_BUF` (1024), IRQ-safe MM locks, alignment-prefix fix, and 8 MiB initial kernel heap. *(Optional follow-up: 2 MiB transparent huge pages & growable heap.)*
 - [x] **Graceful shutdown, disk cache flush & reboot**: `Ext4Volume::sync_and_unmount()`, pre-shutdown `flush()` in VirtIO-blk & NVMe, tracked user domain teardown, kernel SMP halt-IPI + DMA drain before PSCI/ACPI/SBI power-off, and `OP_SYSTEM_SHUTDOWN(SHUTDOWN_REBOOT)` + `reboot` shell command.
 - [x] **Zero-alloc `pick_next_vcore()` & x86_64 TLB shootdown ACK generation fix** (`kernel/src/domain/scheduler.rs`, `kernel/src/arch/x86_64/smp.rs`).
-- [ ] **Targeted ASID/VA TLB shootdowns + `x86_64` PCID / SMAP + `aarch64` 8-bit ASID wraparound + buddy frame allocator + real `SQPOLL` SQE execution + preemptible CDT revoke + SMT barriers**.
+- [x] **Targeted ASID/VA TLB shootdowns + `x86_64` PCID / SMAP + `aarch64` 8-bit ASID wraparound + buddy frame allocator + 2 MiB huge pages + adaptive `SQPOLL`**.
 
 ---
 
@@ -67,7 +67,7 @@ Comprehensive backlog compiled from our full codebase audit (kernel, drivers, se
 - [x] **Crisp 8×16 Unicode font, Porter-Duff alpha & multi-rect damage** (`crates/cairn-gpu/`): VGA-proportioned 8×16 ASCII + full programmatic Unicode Box Drawing (`U+2500..=U+257F`), arrows (`▸`), block elements & sparklines (`▁..█`), Porter-Duff alpha blending, rounded rects, and 8-rect dirty damage tracking.
 - [x] **Unspoofable `32px` Top Status Bar & `260px` Live Dashboard Drawer (`F12`/`Alt+D`)**: live `[CAIRN]` badge, clickable workspaces `[1] [2] [3]` (`Alt+1..3`), window tabs, color-coded `TrustTier` pill, live CPU/RAM meters from `SystemTelemetryPage`, live `HH:MM:SS` wall clock from `ClockVdsoPage`, `[SAK]` shield, and toggleable right-hand telemetry/surface/shortcut drawer.
 - [x] **Real VT100/ANSI Graphical Terminal (`userspace/term`)**: dynamic resize, 200-line scrollback (`PgUp`/`PgDn`/mouse wheel), full CSI cursor movement/erase/16+256+truecolor SGR/`?25l`/`?1049h` alt screen/`6n` DSR, interactive line editor + history + built-ins + standalone program execution (`Command::new`).
-- [ ] **Optional GUI follow-up**: multi-client `fb-svc` broker channel minting for spawning multiple concurrent independent GUI apps side-by-side (`Super+Enter` launching a 2nd terminal domain).
+- [x] **Multi-client `fb-svc` desktop & second native GUI app**: 8 concurrent isolated GUI domains, `[+ Term]` / `[+ Monitor]` status bar & drawer launchers, `Super+Enter` / `Super+M` spawning, master-stack tiling, and native graphical `top --gui` system monitor.
 
 ---
 

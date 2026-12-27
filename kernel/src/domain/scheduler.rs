@@ -349,7 +349,7 @@ impl KernelRuntime {
     pub(super) fn pick_next_vcore(
         &mut self,
         cpu_id: u32,
-    ) -> Option<(usize, usize, u32, TrustTier, VSpaceToken, UserContext)> {
+    ) -> Option<(usize, usize, u32, TrustTier, VSpaceToken)> {
         let mut n: usize = 0;
         let mut first = (0usize, 0usize);
         for (didx, dom) in self.domains.iter().enumerate() {
@@ -456,11 +456,10 @@ impl KernelRuntime {
         let vc = &mut dom.vcores[chosen_vidx];
         vc.running_on = Some(cpu_id);
         vc.last_cpu = Some(cpu_id);
-        let local_ctx = vc.ctx.clone();
         if (cpu_id as usize) < MAX_CPUS {
             CORE_STATES[cpu_id as usize].set_running(dom_id, tier);
         }
-        Some((chosen_didx, chosen_vidx, dom_id, tier, vspace_token, local_ctx))
+        Some((chosen_didx, chosen_vidx, dom_id, tier, vspace_token))
     }
 }
 
@@ -671,7 +670,9 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
     // Ensure IRQs are unmasked outside critical sections so AP/BSP cores service IPIs & timers.
     crate::arch::enable_interrupts();
 
-    let mut picked: Option<(usize, usize, u32, TrustTier, VSpaceToken, UserContext)> = None;
+    let mut picked: Option<(usize, usize, u32, TrustTier, VSpaceToken)> = None;
+    let mut local_ctx = UserContext::new(0, 0, 0);
+    let mut fpu_in_hw = false;
     let mut pending_wake: Option<IdleWakeReason> = None;
 
     loop {
@@ -760,6 +761,9 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                     rt.sync_sched_fastpath_state(true);
                 } else {
                     picked = rt.pick_next_vcore(cpu_id);
+                    if let Some((nd, nv, _, _, _)) = picked {
+                        local_ctx = rt.domains[nd].vcores[nv].ctx.clone();
+                    }
                     // Only nudge another idle core if we took work (if `picked.is_none()`, either
                     // nothing is runnable or `pick_next_vcore` already nudged the preferred core).
                     rt.sync_sched_fastpath_state(picked.is_some());
@@ -814,7 +818,7 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
             }
         }
 
-        let (dom_idx, vcore_idx, dom_id, tier, vspace_token, mut local_ctx) =
+        let (dom_idx, vcore_idx, dom_id, tier, vspace_token) =
             picked.take().expect("picked VCore");
 
         if tier != last_tier {
@@ -841,7 +845,7 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
 
         vspace_token.activate();
         let enter_ns = crate::arch::monotonic_ns();
-        let exit = unsafe { user::run_user(&mut local_ctx) };
+        let exit = unsafe { user::run_user(&mut local_ctx, &mut fpu_in_hw) };
         let exit_ns = crate::arch::monotonic_ns();
         // Detach the user VSpace and clear lock-free per-CPU running state before re-acquiring
         // `SCHED` so SMT siblings immediately see this core idle and dead page tables are safe.
@@ -874,7 +878,7 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 let vc = &mut rt.domains[dom_idx].vcores[vcore_idx];
                 vc.running_on = None;
                 if vc.state != VCoreState::Dead {
-                    vc.ctx = local_ctx;
+                    vc.ctx.commit_from_run(&mut local_ctx, fpu_in_hw);
                 }
             }
 
@@ -1066,6 +1070,39 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
             } else {
                 picked = rt.pick_next_vcore(cpu_id);
                 rt.sync_sched_fastpath_state(picked.is_some());
+            }
+
+            // SMP-safe lazy FPU switch-out flush:
+            // - Same VCore resumed: leave live FPU/SIMD state in hardware (zero save/restore!)
+            //   and refresh only the non-FPU registers (e.g. syscall return value).
+            // - Different VCore, idle, or SQPOLL transition: flush hardware FPU state into
+            //   the outgoing VCore's UserContext BEFORE releasing `SCHED` so SMP migration is
+            //   100% race-free with zero cross-CPU FPU IPIs.
+            let same_vcore = matches!(
+                picked,
+                Some((nd, nv, ndid, _, _))
+                    if nd == dom_idx && nv == vcore_idx && ndid == dom_id
+            );
+            if fpu_in_hw && !same_vcore {
+                if rt.domains[dom_idx].vcores[vcore_idx].state != VCoreState::Dead {
+                    unsafe {
+                        user::flush_fpu_on_switch_out(
+                            &mut rt.domains[dom_idx].vcores[vcore_idx].ctx,
+                            &mut fpu_in_hw,
+                        );
+                    }
+                } else {
+                    unsafe {
+                        user::discard_fpu_on_switch_out(&mut fpu_in_hw);
+                    }
+                }
+            }
+            if let Some((nd, nv, _, _, _)) = picked {
+                if same_vcore {
+                    local_ctx.copy_non_fpu_from(&rt.domains[nd].vcores[nv].ctx);
+                } else {
+                    local_ctx = rt.domains[nd].vcores[nv].ctx.clone();
+                }
             }
             SCHED_WAKE_SEQ.load(Ordering::Acquire)
         };

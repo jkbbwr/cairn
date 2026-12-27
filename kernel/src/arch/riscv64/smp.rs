@@ -71,11 +71,9 @@ global_asm!(
     "csrw sie, zero",
     "csrw sscratch, zero",
     "mv tp, zero",
-    // Clear sstatus.SUM (bit 18) and set sstatus.FS = Initial (0b01 << 13).
-    "li t0, (1 << 18) | (3 << 13)",
+    // Clear sstatus.SUM (bit 18), sstatus.FS (bits 14:13, lazy FPU), and sstatus.VS (bits 10:9, RVV Off).
+    "li t0, (1 << 18) | (3 << 13) | (3 << 9)",
     "csrc sstatus, t0",
-    "li t0, 1 << 13",
-    "csrs sstatus, t0",
     // Load logical cpu_id from MpInfo.extra_argument (byte offset 32).
     "ld t0, 32(a0)",
     // Compute SP = &AP_STACKS[cpu_id] top = &AP_STACKS + (cpu_id + 1) * 32768.
@@ -138,11 +136,9 @@ global_asm!(
     ".balign 4",
     ".global cairn_direct_rv_ap_higher_half",
     "cairn_direct_rv_ap_higher_half:",
-    // Clear sstatus.SUM (bit 18) and set sstatus.FS = Initial (0b01 << 13).
-    "li t0, (1 << 18) | (3 << 13)",
+    // Clear sstatus.SUM (bit 18), sstatus.FS (bits 14:13, lazy FPU), and sstatus.VS (bits 10:9, RVV Off).
+    "li t0, (1 << 18) | (3 << 13) | (3 << 9)",
     "csrc sstatus, t0",
-    "li t0, 1 << 13",
-    "csrs sstatus, t0",
     // Logical cpu_id arrived in a1 (opaque from SBI HSM hart_start).
     "mv t0, a1",
     "addi t1, t0, 1",

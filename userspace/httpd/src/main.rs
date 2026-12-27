@@ -1,244 +1,193 @@
 #![no_std]
 #![no_main]
+#![forbid(unsafe_code)]
 
 //! Cairn OS standalone capability-sandboxed async HTTP/1.1 server (`httpd`).
 //!
-//! Built purely on top of `#[cairn::main] async fn main()`, `cairn::select!`,
-//! `cairn::task::spawn`, `cairn::task::io`, `cairn::std::net::TcpListener`,
-//! `cairn::std::fs`, and `cairn::std::store` with zero `unsafe`, zero PCI/IOMMU
-//! authority, and zero HTTP logic inside the `cairn` runtime.
+//! Built purely on top of `#[cairn::main] async fn main()`, `cairn::task::spawn`,
+//! `cairn::std::net::TcpListener`, `cairn::std::fs`, `cairn::std::store`, and
+//! `httparse` (RFC 9112 compliant HTTP/1.1 with persistent keep-alive connections,
+//! `Transfer-Encoding: chunked` PUT uploads, `Range` partial content, and `ETag`
+//! conditional `304 Not Modified`) with zero `unsafe` and zero PCI/IOMMU authority.
 //!
 //! Usage:
-//!   `httpd [port] [--once] [--root <dir>] [--allow-upload]`
+//!   `httpd [port] [--once|-1] [--quiet|-q] [--root <dir>] [--allow-upload]`
 //!   `PORT=8080 httpd`
 
+extern crate alloc;
+
+mod http;
+
+use alloc::rc::Rc;
+use core::cell::Cell;
 use core::fmt::Write as _;
 
+use cairn::abi::errno;
 use cairn::prelude::*;
-use cairn::std::{env, fs, io, net, store};
+use cairn::std::{env, fs, io, net, store, time};
 use cairn::task;
-use cairn::task::io::{accept_nonblocking, read_async, stdin_read_byte, write_all_async};
 
-const USAGE: &str = "usage: httpd [port] [--once] [--root <dir>] [--allow-upload]";
-const MAX_HEADER_BYTES: usize = 16 * 1024;
-const MAX_UPLOAD_BYTES: usize = 2 * 1024 * 1024;
+use crate::http::{
+    BodyFraming, ChunkedDecoder, ChunkedError, DEFAULT_INDEX_BODY, HEALTH_BODY, HttpMethod,
+    KEEPALIVE_TIMEOUT_SECS, MAX_KEEPALIVE_REQUESTS, MAX_UPLOAD_BYTES, ParseOutcome, ParsedRequest,
+    build_bench_16k_payload, compute_etag, format_human_size, html_escape, is_safe_path,
+    join_root_path, mime_type_for_path, parse_http_request, write_entity_response_into,
+    write_simple_response_into,
+};
 
-#[derive(Clone, Debug)]
-struct ServerConfig {
+const USAGE: &str =
+    "usage: httpd [port] [--once|-1] [--quiet|-q] [--root <dir>] [--allow-upload]";
+const IPC_WRITE_CHUNK: usize = 4096;
+const KEEPALIVE_TIMEOUT_NS: u64 = KEEPALIVE_TIMEOUT_SECS * 1_000_000_000;
+const ACCEPT_BURST_MAX: usize = 16;
+
+struct ServerState {
     root: Option<String>,
     allow_upload: bool,
+    quiet: bool,
+    once: bool,
+    index_etag: String,
+    health_etag: String,
+    bench_16k: Vec<u8>,
+    bench_16k_etag: String,
+    active_conns: Cell<usize>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HttpMethod {
-    Get,
-    Head,
-    Put,
+struct ConnGuard {
+    state: Rc<ServerState>,
 }
 
-impl HttpMethod {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Get => "GET",
-            Self::Head => "HEAD",
-            Self::Put => "PUT",
-        }
+impl ConnGuard {
+    fn new(state: Rc<ServerState>) -> Self {
+        state.active_conns.set(state.active_conns.get() + 1);
+        Self { state }
     }
 }
 
-struct ParsedRequest {
-    method: HttpMethod,
-    path: String,
-    content_length: Option<usize>,
-    expect_continue: bool,
-    body_prefix: Vec<u8>,
-}
-
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.state
+            .active_conns
+            .set(self.state.active_conns.get().saturating_sub(1));
     }
 }
 
-fn percent_decode(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return None;
-            }
-            let hi = hex_nibble(bytes[i + 1])?;
-            let lo = hex_nibble(bytes[i + 2])?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
+enum ReadStatus {
+    Data(usize),
+    Eof,
+    Timeout,
+    Error,
 }
 
-fn is_safe_path(path: &str) -> bool {
-    if path.contains('\0') || path.contains('\r') || path.contains('\n') || path.contains('\\') {
-        return false;
-    }
-    !path.split('/').any(|seg| seg == "..")
-}
-
-fn mime_type_for_path(path: &str) -> &'static str {
-    let basename = path.rsplit('/').next().unwrap_or(path);
-    let Some((_, ext)) = basename.rsplit_once('.') else {
-        return "application/octet-stream";
-    };
-    if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
-        "text/html; charset=utf-8"
-    } else if ext.eq_ignore_ascii_case("css") {
-        "text/css; charset=utf-8"
-    } else if ext.eq_ignore_ascii_case("js") {
-        "application/javascript; charset=utf-8"
-    } else if ext.eq_ignore_ascii_case("json") {
-        "application/json"
-    } else if ext.eq_ignore_ascii_case("svg") {
-        "image/svg+xml"
-    } else if ext.eq_ignore_ascii_case("png") {
-        "image/png"
-    } else if ext.eq_ignore_ascii_case("txt") {
-        "text/plain; charset=utf-8"
-    } else if ext.eq_ignore_ascii_case("md") {
-        "text/markdown; charset=utf-8"
-    } else if ext.eq_ignore_ascii_case("rs") {
-        "text/x-rust; charset=utf-8"
-    } else if ext.eq_ignore_ascii_case("c") {
-        "text/x-c; charset=utf-8"
-    } else if ext.eq_ignore_ascii_case("wasm") {
-        "application/wasm"
-    } else if ext.eq_ignore_ascii_case("elf") {
-        "application/x-elf"
-    } else {
-        "application/octet-stream"
-    }
-}
-
-fn html_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn format_human_size(bytes: u64) -> String {
-    const KIB: u64 = 1024;
-    const MIB: u64 = 1024 * 1024;
-    if bytes >= MIB {
-        format!("{}.{} MiB", bytes / MIB, ((bytes % MIB) * 10) / MIB)
-    } else if bytes >= KIB {
-        format!("{}.{} KiB", bytes / KIB, ((bytes % KIB) * 10) / KIB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-fn build_http_response(status: &str, content_type: &str, body: &[u8], omit_body: bool) -> Vec<u8> {
-    let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nServer: cairn-httpd/0.2\r\n\r\n",
-        body.len()
-    );
-    let cap = if omit_body {
-        header.len()
-    } else {
-        header.len() + body.len()
-    };
-    let mut out = Vec::with_capacity(cap);
-    out.extend_from_slice(header.as_bytes());
-    if !omit_body {
-        out.extend_from_slice(body);
-    }
-    out
-}
-
-fn parse_request_headers(raw_headers: &[u8], body_prefix: Vec<u8>) -> core::result::Result<ParsedRequest, &'static str> {
-    let text = core::str::from_utf8(raw_headers).map_err(|_| "400 Bad Request")?;
-    let mut lines = text.split("\r\n");
-    let first_line = lines.next().ok_or("400 Bad Request")?;
-    let mut parts = first_line.split_whitespace();
-    let method_str = parts.next().ok_or("400 Bad Request")?;
-    let method = match method_str {
-        "GET" => HttpMethod::Get,
-        "HEAD" => HttpMethod::Head,
-        "PUT" => HttpMethod::Put,
-        _ => return Err("405 Method Not Allowed"),
-    };
-    let raw_target = parts.next().ok_or("400 Bad Request")?;
-    let raw_path = raw_target.split('?').next().unwrap_or(raw_target);
-    let path = percent_decode(raw_path).ok_or("400 Bad Request")?;
-    if !path.starts_with('/') || !is_safe_path(&path) {
-        return Err("400 Bad Request");
-    }
-
-    let mut content_length: Option<usize> = None;
-    let mut expect_continue = false;
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            let key = name.trim();
-            let val = value.trim();
-            if key.eq_ignore_ascii_case("content-length") {
-                let parsed = val.parse::<usize>().map_err(|_| "400 Bad Request")?;
-                content_length = Some(parsed);
-            } else if key.eq_ignore_ascii_case("expect")
-                && val.eq_ignore_ascii_case("100-continue")
-            {
-                expect_continue = true;
-            }
-        }
-    }
-
-    Ok(ParsedRequest {
-        method,
-        path,
-        content_length,
-        expect_continue,
-        body_prefix,
-    })
-}
-
-async fn read_request(stream: &mut net::TcpStream) -> core::result::Result<Option<ParsedRequest>, &'static str> {
-    let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 2048];
+/// Low-latency adaptive async read over a non-blocking Cairn `TcpStream`.
+///
+/// Tries immediately without yielding when buffered data is already ready (fast keep-alive /
+/// pipelined path), yields cooperatively for a short burst, and backs off smoothly to
+/// tickless `sleep_ns` while enforcing the keep-alive idle deadline.
+async fn fast_read(
+    stream: &mut net::TcpStream,
+    buf: &mut [u8],
+    idle_deadline_ns: Option<u64>,
+) -> ReadStatus {
+    let mut quick_yields: u32 = 0;
+    let mut backoff_ns: u64 = 200_000; // 200 us
     loop {
-        if let Some(pos) = find_header_end(&buf) {
-            let body_prefix = buf[pos + 4..].to_vec();
-            return parse_request_headers(&buf[..pos], body_prefix).map(Some);
-        }
-        if buf.len() >= MAX_HEADER_BYTES {
-            return Err("431 Request Header Fields Too Large");
-        }
-        let max_read = chunk.len().min(MAX_HEADER_BYTES - buf.len());
-        match read_async(stream, &mut chunk[..max_read]).await {
-            Ok(0) => {
-                if buf.is_empty() {
-                    return Ok(None);
+        match stream.try_read(buf) {
+            Ok(0) => return ReadStatus::Eof,
+            Ok(n) => return ReadStatus::Data(n),
+            Err(Error::Errno(e)) if e == errno::ERR_AGAIN || e == errno::ERR_TIMEOUT => {
+                if let Some(deadline) = idle_deadline_ns
+                    && time::now_ns() >= deadline
+                {
+                    return ReadStatus::Timeout;
                 }
-                return Err("400 Bad Request");
+                if quick_yields < 2 {
+                    quick_yields += 1;
+                    task::yield_now().await;
+                } else {
+                    task::sleep_ns(backoff_ns).await;
+                    backoff_ns = (backoff_ns * 2).min(1_000_000);
+                }
             }
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(_) => return Ok(None),
+            Err(_) => return ReadStatus::Error,
+        }
+    }
+}
+
+/// Coalesced async write: transmits responses up to 4 KiB in a single IPC call without
+/// unnecessary yields, and yields cooperatively between 4 KiB chunks on larger bodies.
+async fn fast_write_all(stream: &mut net::TcpStream, mut buf: &[u8]) -> Result<()> {
+    let mut backoff_ns: u64 = 150_000;
+    while !buf.is_empty() {
+        let chunk = &buf[..buf.len().min(IPC_WRITE_CHUNK)];
+        match stream.write(chunk) {
+            Ok(0) => {
+                task::yield_now().await;
+                task::sleep_ns(backoff_ns).await;
+                backoff_ns = (backoff_ns * 2).min(1_000_000);
+            }
+            Ok(n) => {
+                backoff_ns = 150_000;
+                buf = &buf[n..];
+                if !buf.is_empty() {
+                    task::yield_now().await;
+                }
+            }
+            Err(Error::Errno(e)) if e == errno::ERR_AGAIN || e == errno::ERR_TIMEOUT => {
+                task::yield_now().await;
+                task::sleep_ns(backoff_ns).await;
+                backoff_ns = (backoff_ns * 2).min(1_000_000);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+struct ReadBuffer {
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl ReadBuffer {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(4096),
+            pos: 0,
+        }
+    }
+
+    #[inline]
+    fn available(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+
+    #[inline]
+    fn consume(&mut self, n: usize) {
+        self.pos = (self.pos + n).min(self.buf.len());
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= 4096 && self.pos * 2 >= self.buf.len() {
+            let rem = self.buf.len() - self.pos;
+            self.buf.copy_within(self.pos.., 0);
+            self.buf.truncate(rem);
+            self.pos = 0;
+        }
+    }
+
+    async fn read_more(
+        &mut self,
+        stream: &mut net::TcpStream,
+        idle_deadline_ns: Option<u64>,
+    ) -> ReadStatus {
+        let mut tmp = [0u8; 4096];
+        match fast_read(stream, &mut tmp, idle_deadline_ns).await {
+            ReadStatus::Data(n) => {
+                self.buf.extend_from_slice(&tmp[..n]);
+                ReadStatus::Data(n)
+            }
+            other => other,
         }
     }
 }
@@ -325,7 +274,13 @@ fn render_store_listing(objs: &[store::StoreObjectInfo]) -> Vec<u8> {
     html.into_bytes()
 }
 
-fn serve_fs_path(url_path: &str, fs_path: &str, omit_body: bool) -> (&'static str, Vec<u8>) {
+fn serve_fs_path(
+    req: &ParsedRequest,
+    fs_path: &str,
+    keep_alive: bool,
+    out: &mut Vec<u8>,
+) -> &'static str {
+    let omit_body = req.method == HttpMethod::Head;
     let normalized = if fs_path.len() > 1 {
         fs_path.trim_end_matches('/')
     } else {
@@ -334,109 +289,164 @@ fn serve_fs_path(url_path: &str, fs_path: &str, omit_body: bool) -> (&'static st
     match fs::metadata(normalized) {
         Ok(meta) if meta.is_dir => match fs::read_dir(normalized) {
             Ok(entries) => {
-                let body = render_fs_dir_listing(url_path, normalized, &entries);
-                (
-                    "200 OK",
-                    build_http_response("200 OK", "text/html; charset=utf-8", &body, omit_body),
+                let body = render_fs_dir_listing(&req.path, normalized, &entries);
+                write_entity_response_into(
+                    out,
+                    req,
+                    "text/html; charset=utf-8",
+                    &body,
+                    None,
+                    keep_alive,
                 )
             }
             Err(_) => {
                 let body = format!("500 Internal Server Error: failed to list '{normalized}'\n");
-                (
+                write_simple_response_into(
+                    out,
                     "500 Internal Server Error",
-                    build_http_response("500 Internal Server Error", "text/plain", body.as_bytes(), omit_body),
+                    "text/plain",
+                    body.as_bytes(),
+                    "",
+                    keep_alive,
+                    omit_body,
                 )
             }
         },
         Ok(_) => match fs::read(normalized) {
             Ok(data) => {
                 let ctype = mime_type_for_path(normalized);
-                (
-                    "200 OK",
-                    build_http_response("200 OK", ctype, &data, omit_body),
-                )
+                write_entity_response_into(out, req, ctype, &data, None, keep_alive)
             }
             Err(_) => {
                 let body = format!("500 Internal Server Error: failed to read '{normalized}'\n");
-                (
+                write_simple_response_into(
+                    out,
                     "500 Internal Server Error",
-                    build_http_response("500 Internal Server Error", "text/plain", body.as_bytes(), omit_body),
+                    "text/plain",
+                    body.as_bytes(),
+                    "",
+                    keep_alive,
+                    omit_body,
                 )
             }
         },
         Err(_) => {
             let body = format!("404 Not Found: '{normalized}' does not exist\n");
-            (
+            write_simple_response_into(
+                out,
                 "404 Not Found",
-                build_http_response("404 Not Found", "text/plain", body.as_bytes(), omit_body),
+                "text/plain",
+                body.as_bytes(),
+                "",
+                keep_alive,
+                omit_body,
             )
         }
     }
 }
 
-fn serve_store_object(obj_name: &str, omit_body: bool) -> (&'static str, Vec<u8>) {
+fn serve_store_object(
+    req: &ParsedRequest,
+    obj_name: &str,
+    keep_alive: bool,
+    out: &mut Vec<u8>,
+) -> &'static str {
+    let omit_body = req.method == HttpMethod::Head;
     match store::get(obj_name) {
         Ok(data) => {
             let ctype = mime_type_for_path(obj_name);
-            (
-                "200 OK",
-                build_http_response("200 OK", ctype, &data, omit_body),
-            )
+            write_entity_response_into(out, req, ctype, &data, None, keep_alive)
         }
         Err(_) => {
             let body = format!("404 Not Found: store object '{obj_name}' does not exist\n");
-            (
+            write_simple_response_into(
+                out,
                 "404 Not Found",
-                build_http_response("404 Not Found", "text/plain", body.as_bytes(), omit_body),
+                "text/plain",
+                body.as_bytes(),
+                "",
+                keep_alive,
+                omit_body,
             )
         }
     }
 }
 
-fn join_root_path(root: &str, url_path: &str) -> String {
-    let clean_root = root.trim_end_matches('/');
-    let rel = url_path.trim_start_matches('/');
-    if rel.is_empty() {
-        if clean_root.is_empty() {
-            String::from("/")
-        } else {
-            String::from(clean_root)
+/// Read an exact `content_len` body from `rbuf` + `stream`, preserving any trailing pipelined bytes.
+async fn read_fixed_body(
+    stream: &mut net::TcpStream,
+    rbuf: &mut ReadBuffer,
+    content_len: usize,
+) -> core::result::Result<Vec<u8>, &'static str> {
+    let mut body = Vec::with_capacity(content_len);
+    let deadline = time::now_ns().saturating_add(KEEPALIVE_TIMEOUT_NS);
+    while body.len() < content_len {
+        let avail = rbuf.available();
+        if !avail.is_empty() {
+            let take = avail.len().min(content_len - body.len());
+            body.extend_from_slice(&avail[..take]);
+            rbuf.consume(take);
+            continue;
         }
-    } else {
-        format!("{clean_root}/{rel}")
+        match rbuf.read_more(stream, Some(deadline)).await {
+            ReadStatus::Data(_) => {}
+            ReadStatus::Eof | ReadStatus::Timeout | ReadStatus::Error => {
+                return Err("400 Bad Request");
+            }
+        }
+    }
+    Ok(body)
+}
+
+/// Read and decode a `Transfer-Encoding: chunked` body, preserving any trailing pipelined bytes.
+async fn read_chunked_body(
+    stream: &mut net::TcpStream,
+    rbuf: &mut ReadBuffer,
+) -> core::result::Result<Vec<u8>, &'static str> {
+    let mut decoder = ChunkedDecoder::new(MAX_UPLOAD_BYTES);
+    let deadline = time::now_ns().saturating_add(KEEPALIVE_TIMEOUT_NS);
+    loop {
+        if !rbuf.available().is_empty() {
+            match decoder.feed(rbuf.available()) {
+                Ok((consumed, done)) => {
+                    rbuf.consume(consumed);
+                    if done {
+                        return Ok(decoder.into_bytes());
+                    }
+                }
+                Err(ChunkedError::TooLarge) => return Err("413 Payload Too Large"),
+                Err(ChunkedError::Malformed) => return Err("400 Bad Request"),
+            }
+        }
+        match rbuf.read_more(stream, Some(deadline)).await {
+            ReadStatus::Data(_) => {}
+            ReadStatus::Eof | ReadStatus::Timeout | ReadStatus::Error => {
+                return Err("400 Bad Request");
+            }
+        }
     }
 }
 
 async fn handle_put(
     stream: &mut net::TcpStream,
-    req: ParsedRequest,
-    cfg: &ServerConfig,
-) -> (&'static str, Vec<u8>) {
-    if !cfg.allow_upload {
+    rbuf: &mut ReadBuffer,
+    req: &ParsedRequest,
+    state: &ServerState,
+    keep_alive: bool,
+    out: &mut Vec<u8>,
+) -> (&'static str, bool) {
+    if !state.allow_upload {
         let body = b"403 Forbidden: upload disabled (start httpd with --allow-upload)\n";
-        return (
+        let st = write_simple_response_into(
+            out,
             "403 Forbidden",
-            build_http_response("403 Forbidden", "text/plain", body, false),
+            "text/plain",
+            body,
+            "",
+            false,
+            false,
         );
-    }
-
-    let Some(content_len) = req.content_length else {
-        let body = b"411 Length Required: Content-Length header is required for PUT\n";
-        return (
-            "411 Length Required",
-            build_http_response("411 Length Required", "text/plain", body, false),
-        );
-    };
-
-    if content_len > MAX_UPLOAD_BYTES {
-        let body = format!(
-            "413 Payload Too Large: max upload size is {} bytes\n",
-            MAX_UPLOAD_BYTES
-        );
-        return (
-            "413 Payload Too Large",
-            build_http_response("413 Payload Too Large", "text/plain", body.as_bytes(), false),
-        );
+        return (st, false);
     }
 
     enum PutTarget {
@@ -448,161 +458,347 @@ async fn handle_put(
         let rel = rel.trim_start_matches('/');
         if rel.is_empty() || rel.ends_with('/') {
             let body = b"400 Bad Request: PUT /ext4/<path> requires a file path\n";
-            return (
+            let st = write_simple_response_into(
+                out,
                 "400 Bad Request",
-                build_http_response("400 Bad Request", "text/plain", body, false),
+                "text/plain",
+                body,
+                "",
+                false,
+                false,
             );
+            return (st, false);
         }
         PutTarget::Fs(format!("/ext4/{rel}"))
     } else if let Some(obj) = req.path.strip_prefix("/store/") {
         if obj.is_empty() {
             let body = b"400 Bad Request: PUT /store/<name> requires an object name\n";
-            return (
+            let st = write_simple_response_into(
+                out,
                 "400 Bad Request",
-                build_http_response("400 Bad Request", "text/plain", body, false),
+                "text/plain",
+                body,
+                "",
+                false,
+                false,
             );
+            return (st, false);
         }
         PutTarget::Store(String::from(obj))
     } else {
         let body = b"400 Bad Request: PUT target must be /ext4/<path> or /store/<name>\n";
-        return (
+        let st = write_simple_response_into(
+            out,
             "400 Bad Request",
-            build_http_response("400 Bad Request", "text/plain", body, false),
+            "text/plain",
+            body,
+            "",
+            false,
+            false,
         );
+        return (st, false);
     };
 
-    let mut body = Vec::with_capacity(content_len);
-    let prefix_take = req.body_prefix.len().min(content_len);
-    body.extend_from_slice(&req.body_prefix[..prefix_take]);
-
-    if req.expect_continue && body.len() < content_len {
-        let _ = write_all_async(stream, b"HTTP/1.1 100 Continue\r\n\r\n").await;
-    }
-
-    let mut chunk = [0u8; 4096];
-    while body.len() < content_len {
-        let want = chunk.len().min(content_len - body.len());
-        match read_async(stream, &mut chunk[..want]).await {
-            Ok(0) | Err(_) => {
-                let msg = b"400 Bad Request: unexpected EOF while reading PUT body\n";
-                return (
-                    "400 Bad Request",
-                    build_http_response("400 Bad Request", "text/plain", msg, false),
-                );
-            }
-            Ok(n) => body.extend_from_slice(&chunk[..n]),
+    let body = match req.framing {
+        BodyFraming::None => {
+            let msg = b"411 Length Required: Content-Length or Transfer-Encoding: chunked required for PUT\n";
+            let st = write_simple_response_into(
+                out,
+                "411 Length Required",
+                "text/plain",
+                msg,
+                "",
+                false,
+                false,
+            );
+            return (st, false);
         }
-    }
+        BodyFraming::ContentLength(content_len) => {
+            if content_len > MAX_UPLOAD_BYTES {
+                let msg = format!(
+                    "413 Payload Too Large: max upload size is {} bytes\n",
+                    MAX_UPLOAD_BYTES
+                );
+                let st = write_simple_response_into(
+                    out,
+                    "413 Payload Too Large",
+                    "text/plain",
+                    msg.as_bytes(),
+                    "",
+                    false,
+                    false,
+                );
+                return (st, false);
+            }
+            if req.expect_continue && rbuf.available().len() < content_len {
+                let _ = fast_write_all(stream, b"HTTP/1.1 100 Continue\r\n\r\n").await;
+            }
+            match read_fixed_body(stream, rbuf, content_len).await {
+                Ok(b) => b,
+                Err(status) => {
+                    let msg = format!("{status}: unexpected EOF while reading PUT body\n");
+                    let st = write_simple_response_into(
+                        out,
+                        status,
+                        "text/plain",
+                        msg.as_bytes(),
+                        "",
+                        false,
+                        false,
+                    );
+                    return (st, false);
+                }
+            }
+        }
+        BodyFraming::Chunked => {
+            if req.expect_continue && rbuf.available().is_empty() {
+                let _ = fast_write_all(stream, b"HTTP/1.1 100 Continue\r\n\r\n").await;
+            }
+            match read_chunked_body(stream, rbuf).await {
+                Ok(b) => b,
+                Err(status) => {
+                    let msg = format!("{status}: invalid or oversized chunked PUT body\n");
+                    let st = write_simple_response_into(
+                        out,
+                        status,
+                        "text/plain",
+                        msg.as_bytes(),
+                        "",
+                        false,
+                        false,
+                    );
+                    return (st, false);
+                }
+            }
+        }
+    };
 
-    match target {
+    let status = match target {
         PutTarget::Fs(fs_path) => match fs::write(&fs_path, &body) {
             Ok(()) => {
                 let msg = format!("201 Created: wrote {} bytes to {fs_path}\n", body.len());
-                (
+                write_simple_response_into(
+                    out,
                     "201 Created",
-                    build_http_response("201 Created", "text/plain", msg.as_bytes(), false),
+                    "text/plain",
+                    msg.as_bytes(),
+                    "",
+                    keep_alive,
+                    false,
                 )
             }
             Err(e) => {
                 let msg = format!("500 Internal Server Error: failed to write {fs_path} ({e})\n");
-                (
+                write_simple_response_into(
+                    out,
                     "500 Internal Server Error",
-                    build_http_response("500 Internal Server Error", "text/plain", msg.as_bytes(), false),
+                    "text/plain",
+                    msg.as_bytes(),
+                    "",
+                    keep_alive,
+                    false,
                 )
             }
         },
         PutTarget::Store(obj_name) => match store::put(&obj_name, &body) {
             Ok(()) => {
                 let msg = format!("201 Created: stored {} bytes in {obj_name}\n", body.len());
-                (
+                write_simple_response_into(
+                    out,
                     "201 Created",
-                    build_http_response("201 Created", "text/plain", msg.as_bytes(), false),
+                    "text/plain",
+                    msg.as_bytes(),
+                    "",
+                    keep_alive,
+                    false,
                 )
             }
             Err(e) => {
                 let msg = format!("500 Internal Server Error: failed to store {obj_name} ({e})\n");
-                (
+                write_simple_response_into(
+                    out,
                     "500 Internal Server Error",
-                    build_http_response("500 Internal Server Error", "text/plain", msg.as_bytes(), false),
+                    "text/plain",
+                    msg.as_bytes(),
+                    "",
+                    keep_alive,
+                    false,
                 )
             }
         },
-    }
+    };
+    (status, keep_alive)
 }
 
 async fn handle_client(
     mut stream: net::TcpStream,
     peer_ip: net::Ipv4Addr,
     peer_port: u16,
-    cfg: ServerConfig,
+    state: Rc<ServerState>,
 ) {
-    let req = match read_request(&mut stream).await {
-        Ok(Some(req)) => req,
-        Ok(None) => return,
-        Err(err_status) => {
-            let msg = format!("{err_status}\n");
-            let resp = build_http_response(err_status, "text/plain", msg.as_bytes(), false);
-            let _ = write_all_async(&mut stream, &resp).await;
-            println!("httpd: {peer_ip}:{peer_port} <invalid> -> {err_status}");
-            io::flush();
-            return;
-        }
-    };
+    let _guard = ConnGuard::new(state.clone());
+    let mut rbuf = ReadBuffer::new();
+    let mut wbuf = Vec::with_capacity(4096);
+    let mut requests_served: usize = 0;
 
-    let method_str = req.method.as_str();
-    let path_log = req.path.clone();
+    loop {
+        let idle_deadline = Some(time::now_ns().saturating_add(KEEPALIVE_TIMEOUT_NS));
 
-    let (status, resp) = if req.method == HttpMethod::Put {
-        handle_put(&mut stream, req, &cfg).await
-    } else {
-        let omit_body = req.method == HttpMethod::Head;
-        if req.path == "/ext4" || req.path.starts_with("/ext4/") {
-            serve_fs_path(&req.path, &req.path, omit_body)
-        } else if req.path == "/store" || req.path == "/store/" {
-            match store::list() {
-                Ok(objs) => {
-                    let body = render_store_listing(&objs);
-                    (
-                        "200 OK",
-                        build_http_response("200 OK", "text/html; charset=utf-8", &body, omit_body),
-                    )
-                }
-                Err(_) => {
-                    let body = b"500 Internal Server Error: failed to list cairn-store\n";
-                    (
-                        "500 Internal Server Error",
-                        build_http_response("500 Internal Server Error", "text/plain", body, omit_body),
-                    )
+        // Parse next HTTP/1.x request head from buffered bytes (or read more from stream).
+        let req = loop {
+            if !rbuf.available().is_empty() {
+                match parse_http_request(rbuf.available()) {
+                    ParseOutcome::Complete(parsed) => {
+                        rbuf.consume(parsed.header_len);
+                        break parsed;
+                    }
+                    ParseOutcome::Error(err) => {
+                        let msg = format!("{}\n", err.status);
+                        write_simple_response_into(
+                            &mut wbuf,
+                            err.status,
+                            "text/plain",
+                            msg.as_bytes(),
+                            err.extra_headers,
+                            false,
+                            false,
+                        );
+                        let _ = fast_write_all(&mut stream, &wbuf).await;
+                        if !state.quiet {
+                            println!("httpd: {peer_ip}:{peer_port} <invalid> -> {}", err.status);
+                            io::flush();
+                        }
+                        return;
+                    }
+                    ParseOutcome::Partial => {}
                 }
             }
-        } else if let Some(obj_name) = req.path.strip_prefix("/store/") {
-            serve_store_object(obj_name, omit_body)
-        } else if let Some(ref root) = cfg.root {
-            let fs_path = join_root_path(root, &req.path);
-            serve_fs_path(&req.path, &fs_path, omit_body)
+
+            match rbuf.read_more(&mut stream, idle_deadline).await {
+                ReadStatus::Data(_) => {}
+                ReadStatus::Eof | ReadStatus::Timeout | ReadStatus::Error => {
+                    if !rbuf.available().is_empty() {
+                        let msg = b"400 Bad Request\n";
+                        write_simple_response_into(
+                            &mut wbuf,
+                            "400 Bad Request",
+                            "text/plain",
+                            msg,
+                            "",
+                            false,
+                            false,
+                        );
+                        let _ = fast_write_all(&mut stream, &wbuf).await;
+                    }
+                    return;
+                }
+            }
+        };
+
+        requests_served += 1;
+        let mut keep_alive =
+            req.keep_alive && !state.once && requests_served < MAX_KEEPALIVE_REQUESTS;
+
+        // If a GET/HEAD request unexpectedly carries a request body, close after responding
+        // so pipelined framing cannot desynchronize.
+        if req.method != HttpMethod::Put && !matches!(req.framing, BodyFraming::None | BodyFraming::ContentLength(0)) {
+            keep_alive = false;
+        }
+
+        let (status, keep_open) = if req.method == HttpMethod::Put {
+            handle_put(&mut stream, &mut rbuf, &req, &state, keep_alive, &mut wbuf).await
         } else {
-            let obj_name = req.path.trim_start_matches('/');
-            if obj_name.is_empty() {
-                let body = b"Cairn OS httpd (capability-sandboxed store & ext4 server)\nGET /<store-object> or /store/ for cairn-store, GET /ext4/ for ext4 files.\n";
-                (
-                    "200 OK",
-                    build_http_response("200 OK", "text/plain; charset=utf-8", body, omit_body),
+            let st = if req.path == "/health" {
+                write_entity_response_into(
+                    &mut wbuf,
+                    &req,
+                    "text/plain; charset=utf-8",
+                    HEALTH_BODY,
+                    Some(&state.health_etag),
+                    keep_alive,
+                )
+            } else if req.path == "/bench/16k" {
+                write_entity_response_into(
+                    &mut wbuf,
+                    &req,
+                    "text/plain; charset=utf-8",
+                    &state.bench_16k,
+                    Some(&state.bench_16k_etag),
+                    keep_alive,
+                )
+            } else if req.path == "/ext4" || req.path.starts_with("/ext4/") {
+                serve_fs_path(&req, &req.path, keep_alive, &mut wbuf)
+            } else if req.path == "/store" || req.path == "/store/" {
+                match store::list() {
+                    Ok(objs) => {
+                        let body = render_store_listing(&objs);
+                        write_entity_response_into(
+                            &mut wbuf,
+                            &req,
+                            "text/html; charset=utf-8",
+                            &body,
+                            None,
+                            keep_alive,
+                        )
+                    }
+                    Err(_) => {
+                        let body = b"500 Internal Server Error: failed to list cairn-store\n";
+                        write_simple_response_into(
+                            &mut wbuf,
+                            "500 Internal Server Error",
+                            "text/plain",
+                            body,
+                            "",
+                            keep_alive,
+                            req.method == HttpMethod::Head,
+                        )
+                    }
+                }
+            } else if let Some(obj_name) = req.path.strip_prefix("/store/") {
+                serve_store_object(&req, obj_name, keep_alive, &mut wbuf)
+            } else if let Some(ref root) = state.root {
+                let fs_path = join_root_path(root, &req.path);
+                serve_fs_path(&req, &fs_path, keep_alive, &mut wbuf)
+            } else if req.path == "/" {
+                write_entity_response_into(
+                    &mut wbuf,
+                    &req,
+                    "text/plain; charset=utf-8",
+                    DEFAULT_INDEX_BODY,
+                    Some(&state.index_etag),
+                    keep_alive,
                 )
             } else {
-                serve_store_object(obj_name, omit_body)
-            }
-        }
-    };
+                let obj_name = req.path.trim_start_matches('/');
+                serve_store_object(&req, obj_name, keep_alive, &mut wbuf)
+            };
+            (st, keep_alive)
+        };
 
-    let _ = write_all_async(&mut stream, &resp).await;
-    println!("httpd: {peer_ip}:{peer_port} {method_str} {path_log} -> {status}");
-    io::flush();
+        if fast_write_all(&mut stream, &wbuf).await.is_err() {
+            return;
+        }
+
+        if !state.quiet {
+            println!(
+                "httpd: {peer_ip}:{peer_port} {} {} -> {status}",
+                req.method.as_str(),
+                req.path
+            );
+            io::flush();
+        }
+
+        if !keep_open {
+            return;
+        }
+    }
 }
 
 #[cairn::main]
 async fn main() -> cairn::Result<()> {
     let mut port: u16 = env::var_or("PORT", 8080u32).clamp(1, 65535) as u16;
     let mut once = false;
+    let mut quiet = false;
     let mut root: Option<String> = None;
     let mut allow_upload = false;
 
@@ -611,6 +807,7 @@ async fn main() -> cairn::Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--once" | "-1" => once = true,
+            "--quiet" | "-q" => quiet = true,
             "--allow-upload" => allow_upload = true,
             "--root" => {
                 i += 1;
@@ -655,42 +852,74 @@ async fn main() -> cairn::Result<()> {
         i += 1;
     }
 
-    let cfg = ServerConfig { root, allow_upload };
+    let bench_16k = build_bench_16k_payload();
+    let bench_16k_etag = compute_etag(&bench_16k);
+    let state = Rc::new(ServerState {
+        root,
+        allow_upload,
+        quiet,
+        once,
+        index_etag: compute_etag(DEFAULT_INDEX_BODY),
+        health_etag: compute_etag(HEALTH_BODY),
+        bench_16k,
+        bench_16k_etag,
+        active_conns: Cell::new(0),
+    });
+
     let listener = net::TcpListener::bind(port)?;
-    let mode_desc = match (&cfg.root, cfg.allow_upload) {
-        (Some(r), true) => format!("root={r}, /store, /ext4, PUT uploads enabled"),
-        (Some(r), false) => format!("root={r}, /store, /ext4"),
-        (None, true) => String::from("cairn-store, /ext4, PUT uploads enabled"),
-        (None, false) => String::from("cairn-store, /ext4"),
+    let mode_desc = match (&state.root, state.allow_upload, state.quiet) {
+        (Some(r), true, true) => format!("root={r}, /store, /ext4, PUT uploads, quiet"),
+        (Some(r), true, false) => format!("root={r}, /store, /ext4, PUT uploads enabled"),
+        (Some(r), false, true) => format!("root={r}, /store, /ext4, quiet"),
+        (Some(r), false, false) => format!("root={r}, /store, /ext4"),
+        (None, true, true) => String::from("cairn-store, /ext4, PUT uploads, quiet"),
+        (None, true, false) => String::from("cairn-store, /ext4, PUT uploads enabled"),
+        (None, false, true) => String::from("cairn-store, /ext4, quiet"),
+        (None, false, false) => String::from("cairn-store, /ext4"),
     };
     println!(
-        "httpd: listening on 0.0.0.0:{port} ({mode_desc}; press q or Ctrl+C to stop)"
+        "httpd: listening on 0.0.0.0:{port} (HTTP/1.1 keep-alive, {mode_desc}; press q or Ctrl+C to stop)"
     );
     io::flush();
 
+    let mut idle_backoff_ns: u64 = 150_000; // 150 us
     loop {
-        cairn::select! {
-            conn = accept_nonblocking(&listener) => {
-                match conn {
-                    Ok((stream, peer_ip, peer_port)) => {
-                        let handle = task::spawn(handle_client(stream, peer_ip, peer_port, cfg.clone()));
-                        if once {
-                            handle.await;
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        task::sleep_ms(10).await;
+        if let Some(b) = io::read_byte()
+            && matches!(b, b'q' | b'Q' | 0x03)
+        {
+            println!("httpd: stopped");
+            io::flush();
+            break;
+        }
+
+        // Drain all ready connections in a tight burst without sleeping between accepts.
+        let mut accepted_any = false;
+        for _ in 0..ACCEPT_BURST_MAX {
+            match listener.accept_timeout(1) {
+                Ok((stream, peer_ip, peer_port)) => {
+                    accepted_any = true;
+                    idle_backoff_ns = 150_000;
+                    let handle =
+                        task::spawn(handle_client(stream, peer_ip, peer_port, state.clone()));
+                    if state.once {
+                        handle.await;
+                        return Ok(());
                     }
                 }
+                Err(_) => break,
             }
-            b = stdin_read_byte() => {
-                if matches!(b, b'q' | b'Q' | 0x03) {
-                    println!("httpd: stopped");
-                    io::flush();
-                    break;
-                }
-            }
+        }
+
+        if accepted_any {
+            task::yield_now().await;
+        } else if state.active_conns.get() > 0 {
+            // While connections are active, yield first so connection tasks get full throughput,
+            // then sleep briefly before re-checking for newly arriving connections.
+            task::yield_now().await;
+            task::sleep_ns(500_000).await;
+        } else {
+            task::sleep_ns(idle_backoff_ns).await;
+            idle_backoff_ns = (idle_backoff_ns * 2).min(2_000_000);
         }
     }
 

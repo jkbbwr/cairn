@@ -314,8 +314,16 @@ impl VmaAllocator {
         }
     }
 
-    fn find_gap(&self, start: u64, limit: u64, aligned_len: u64) -> Option<u64> {
-        let mut cand = start.max(AUTO_VA_BASE);
+    fn find_gap(&self, start: u64, limit: u64, aligned_len: u64, align: u64) -> Option<u64> {
+        let align_mask = align.saturating_sub(1);
+        let align_up = |v: u64| -> Option<u64> {
+            if align <= PAGE_SIZE as u64 {
+                Some(v)
+            } else {
+                Some(v.checked_add(align_mask)? & !align_mask)
+            }
+        };
+        let mut cand = align_up(start.max(AUTO_VA_BASE))?;
         for &(base, len) in &self.ranges {
             let end = base.saturating_add(len);
             if end <= cand {
@@ -328,7 +336,7 @@ impl VmaAllocator {
             } else {
                 return None;
             }
-            cand = end.max(cand);
+            cand = align_up(end.max(cand))?;
             if cand >= limit {
                 return None;
             }
@@ -342,7 +350,11 @@ impl VmaAllocator {
     }
 
     fn alloc_auto_va(&mut self, len: u64, entropy: u64) -> Result<u64, i64> {
-        if len == 0 {
+        self.alloc_auto_va_aligned(len, PAGE_SIZE as u64, entropy)
+    }
+
+    fn alloc_auto_va_aligned(&mut self, len: u64, align: u64, entropy: u64) -> Result<u64, i64> {
+        if len == 0 || !align.is_power_of_two() || align < PAGE_SIZE as u64 {
             return Err(errno::ERR_INVAL);
         }
         let page_mask = (PAGE_SIZE - 1) as u64;
@@ -366,19 +378,19 @@ impl VmaAllocator {
 
         let start_hint = self.cursor.saturating_add(gap_bytes);
         let chosen = if start_hint < AUTO_VA_LIMIT {
-            self.find_gap(start_hint, AUTO_VA_LIMIT, aligned_len)
+            self.find_gap(start_hint, AUTO_VA_LIMIT, aligned_len, align)
         } else {
             None
         }
         .or_else(|| {
             let wrap_hint = AUTO_VA_BASE.saturating_add(gap_bytes);
             if wrap_hint < AUTO_VA_LIMIT {
-                self.find_gap(wrap_hint, AUTO_VA_LIMIT, aligned_len)
+                self.find_gap(wrap_hint, AUTO_VA_LIMIT, aligned_len, align)
             } else {
                 None
             }
         })
-        .or_else(|| self.find_gap(AUTO_VA_BASE, AUTO_VA_LIMIT, aligned_len))
+        .or_else(|| self.find_gap(AUTO_VA_BASE, AUTO_VA_LIMIT, aligned_len, align))
         .ok_or(errno::ERR_NOMEM)?;
 
         validate_user_va_range(chosen, aligned_len)?;
@@ -525,6 +537,16 @@ impl Domain {
     #[inline]
     pub(super) fn alloc_auto_va(&mut self, len: u64, entropy: u64) -> Result<u64, i64> {
         self.vma.alloc_auto_va(len, entropy)
+    }
+
+    #[inline]
+    pub(super) fn alloc_auto_va_aligned(
+        &mut self,
+        len: u64,
+        align: u64,
+        entropy: u64,
+    ) -> Result<u64, i64> {
+        self.vma.alloc_auto_va_aligned(len, align, entropy)
     }
 
     #[inline]
@@ -851,11 +873,7 @@ impl KernelRuntime {
                     continue;
                 }
                 let asid = self.domains[didx].vspace.asid();
-                for p in 0..m.pages {
-                    let _ = self.domains[didx]
-                        .vspace
-                        .unmap_page(m.va + (p * PAGE_SIZE) as u64);
-                }
+                self.domains[didx].vspace.unmap_range(m.va, m.pages);
                 self.domains[didx].free_auto_va(m.va, (m.pages * PAGE_SIZE) as u64);
                 VSpace::flush_asid(asid);
                 unmapped_any = true;
@@ -872,11 +890,7 @@ impl KernelRuntime {
                     continue;
                 }
                 let asid = self.domains[didx].vspace.asid();
-                for p in 0..m.pages {
-                    let _ = self.domains[didx]
-                        .vspace
-                        .unmap_page(m.va + (p * PAGE_SIZE) as u64);
-                }
+                self.domains[didx].vspace.unmap_range(m.va, m.pages);
                 self.domains[didx].free_auto_va(m.va, (m.pages * PAGE_SIZE) as u64);
                 VSpace::flush_asid(asid);
                 unmapped_any = true;

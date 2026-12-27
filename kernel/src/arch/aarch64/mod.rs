@@ -34,21 +34,46 @@ pub use smp::{
 pub use timer::timer_freq_hz;
 pub use uart::{console_read_byte, console_write_byte};
 
-/// Ensures FP/SIMD (`CPACR_EL1.FPEN = 0b11`) is enabled for both EL1 and EL0 on the current core.
+/// `CPACR_EL1` FP/SIMD & SVE trap-control bitfields (ARMv8-A D13.2.29).
+/// - `FPEN = 0b01`: allows EL1 FP/SIMD while trapping EL0 FP/SIMD with `ESR_EL1.EC = 0x07`.
+/// - `FPEN = 0b11`: allows both EL1 and EL0 FP/SIMD.
+/// - `ZEN = 0b00`: traps EL0/EL1 SVE instructions with `ESR_EL1.EC = 0x19` so SVE vector
+///   registers (`z0..z31`, `p0..p15`) can never leak across domains while disabled.
+const CPACR_ZEN_MASK: u64 = 0b11 << 16;
+const CPACR_FPEN_MASK: u64 = 0b11 << 20;
+const CPACR_FPEN_EL1_ONLY: u64 = 0b01 << 20;
+
+/// Configures `CPACR_EL1` for lazy EL0 FP/SIMD (`FPEN = 0b01`, allowing EL1 NEON while
+/// trapping EL0 on first FP/SIMD use) and disables SVE (`ZEN = 0b00`) on the current core.
 #[inline]
 pub fn enable_fpu() {
     unsafe {
         let cpacr: u64;
         asm!("mrs {0}, cpacr_el1", out(reg) cpacr, options(nomem, nostack));
-        if (cpacr & (3 << 20)) != (3 << 20) {
+        let desired = (cpacr & !(CPACR_FPEN_MASK | CPACR_ZEN_MASK)) | CPACR_FPEN_EL1_ONLY;
+        if desired != cpacr {
             asm!(
                 "msr cpacr_el1, {0}",
                 "isb",
-                in(reg) cpacr | (3 << 20),
+                in(reg) desired,
                 options(nomem, nostack)
             );
         }
     }
+}
+
+/// Returns `true` if the CPU advertises SVE in `ID_AA64PFR0_EL1.SVE` (bits `[35:32] >= 1`).
+///
+/// Note: SVE remains trapped for EL0 (`CPACR_EL1.ZEN = 0b00`, `ESR_EL1.EC = 0x19`) so
+/// variable-length SVE state (`z0..z31`, `p0..p15`, `ffr`) is never leaked across domains.
+#[inline]
+#[allow(dead_code)]
+pub fn hw_has_sve() -> bool {
+    let pfr0: u64;
+    unsafe {
+        asm!("mrs {0}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack));
+    }
+    ((pfr0 >> 32) & 0xF) >= 1
 }
 
 /// Microarchitectural speculation/serialization barrier executed on trust-tier transitions.
@@ -79,9 +104,11 @@ global_asm!(
     "msr daifset, #0xf",
     // Switch from EL1t (SP_EL0) to EL1h (SP_EL1) so exceptions and kernel share BOOT_STACK.
     "msr spsel, #1",
-    // Ensure FP/SIMD (CPACR_EL1.FPEN = 0b11) is enabled for EL1 so compiler-emitted NEON never traps.
+    // Enable EL1 FP/SIMD (`CPACR_EL1.FPEN = 0b01`, trapping EL0 lazily) and trap SVE (`ZEN = 0b00`).
     "mrs x0, cpacr_el1",
-    "orr x0, x0, #(3 << 20)",
+    "bic x0, x0, #(3 << 16)",
+    "bic x0, x0, #(3 << 20)",
+    "orr x0, x0, #(1 << 20)",
     "msr cpacr_el1, x0",
     "isb",
     // Switch onto our own 64 KiB kernel boot stack.
@@ -187,10 +214,12 @@ global_asm!(
     "eret",
 
     "1:",
-    // Switch to EL1h (SP_EL1) and enable FP/SIMD (CPACR_EL1.FPEN = 0b11).
+    // Switch to EL1h (SP_EL1), enable EL1 FP/SIMD (`FPEN = 0b01`), and trap SVE (`ZEN = 0b00`).
     "msr spsel, #1",
     "mrs x9, cpacr_el1",
-    "orr x9, x9, #(3 << 20)",
+    "bic x9, x9, #(3 << 16)",
+    "bic x9, x9, #(3 << 20)",
+    "orr x9, x9, #(1 << 20)",
     "msr cpacr_el1, x9",
     "isb",
 
@@ -403,9 +432,10 @@ pub fn detect_hwcap() -> u64 {
     if ((isar0 >> 60) & 0xF) >= 1 {
         cap |= hwcap::AARCH64_RNDR;
     }
-    if ((pfr0 >> 32) & 0xF) >= 1 {
-        cap |= hwcap::AARCH64_SVE;
-    }
+    // Probe SVE presence via `ID_AA64PFR0_EL1.SVE`, but keep `hwcap::AARCH64_SVE` masked
+    // while `CPACR_EL1.ZEN = 0b00` traps EL0 SVE (`ESR_EL1.EC = 0x19`) so SVE vector state
+    // cannot leak across domains.
+    let _sve_present = ((pfr0 >> 32) & 0xF) >= 1;
 
     cap
 }

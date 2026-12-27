@@ -18,8 +18,10 @@ pub const PLATFORM_CONSOLE_IRQ: u32 = 10;
 pub const PLATFORM_UART_MMIO: Option<(u64, u32)> =
     Some((0x1000_0000, cairn_abi::platform_mmio::UART_KIND_NS16550A));
 
-/// `sstatus.FS` = Dirty (`0b11 << 13`): enables RV64F/D floating-point instructions.
-const SSTATUS_FS_DIRTY: u64 = 0b11 << 13;
+/// `sstatus.FS` mask (`0b11 << 13`) and `sstatus.VS` mask (`0b11 << 9`).
+/// Keep both `FS = Off` (lazy FPU activation on first U-mode FP use) and `VS = Off`
+/// (RVV trapped cleanly so vector registers cannot leak across domains) in S-mode.
+const SSTATUS_FS_VS_MASK: u64 = (0b11 << 13) | (0b11 << 9);
 
 pub use cpu::{
     current_cpu, disable_interrupts, enable_interrupts, reboot, shutdown, timer_freq_hz,
@@ -62,11 +64,9 @@ global_asm!(
     "csrw sie, zero",
     // Maintain S-mode invariant: sscratch == 0 while executing in S-mode.
     "csrw sscratch, zero",
-    // Ensure SUM=0 (S-mode cannot accidentally access U pages) and FS=Initial (F/D enabled).
-    "li t0, 1 << 18",
+    // Ensure SUM=0 (S-mode cannot accidentally access U pages), FS=Off (lazy FPU), and VS=Off (RVV trapped).
+    "li t0, (1 << 18) | (3 << 13) | (3 << 9)",
     "csrc sstatus, t0",
-    "li t0, 1 << 13",
-    "csrs sstatus, t0",
     // Switch onto our own 64 KiB kernel boot stack using PC-relative addressing.
     ".option push",
     ".option norelax",
@@ -318,11 +318,9 @@ global_asm!(
     "addi t0, t0, 8",
     "j 8b",
     "9:",
-    // Clear SUM=0 and enable F/D (FS=Initial).
-    "li t0, 1 << 18",
+    // Clear SUM=0, FS=Off (lazy FPU), and VS=Off (RVV trapped).
+    "li t0, (1 << 18) | (3 << 13) | (3 << 9)",
     "csrc sstatus, t0",
-    "li t0, 1 << 13",
-    "csrs sstatus, t0",
     // Switch onto our 64 KiB higher-half kernel boot stack.
     "lla sp, BOOT_STACK",
     "li t0, 65536",
@@ -342,18 +340,23 @@ global_asm!(
     ".option pop",
 );
 
-/// Detects RISC-V 64-bit ISA extension flags (`RISCV_RVV`, `RISCV_ZKN`) parsed from the FDT
-/// (`riscv,isa` / `riscv,isa-extensions`), returning `0` when unavailable.
+/// Detects RISC-V 64-bit ISA extension flags parsed from the FDT (`riscv,isa` /
+/// `riscv,isa-extensions`), returning `0` when unavailable.
+///
+/// Note: `sstatus.VS` is forced `Off (0b00)` so RVV instructions trap cleanly as illegal
+/// instructions (`scause = 2`) without leaking vector register state (`v0..v31`) across
+/// domains; `RISCV_RVV` is therefore masked out until per-VCore RVV context save/restore
+/// is enabled. Hardware FDT probing remains available via `hw::dtb::riscv_isa_hwcap()`.
 pub fn detect_hwcap() -> u64 {
-    crate::hw::dtb::riscv_isa_hwcap()
+    crate::hw::dtb::riscv_isa_hwcap() & !cairn_abi::hwcap::RISCV_RVV
 }
 
-/// Initializes BSP per-CPU `tp`, enables `sstatus.FS`, permits U-mode `rdtime`
-/// (`scounteren.TM = 1`), captures boot `satp` paging mode (Sv39/Sv48), and installs `stvec`.
+/// Initializes BSP per-CPU `tp`, disables `sstatus.FS`/`VS` (lazy FPU + trapped RVV), permits
+/// U-mode `rdtime` (`scounteren.TM = 1`), captures boot `satp` paging mode (Sv39/Sv48), and installs `stvec`.
 pub fn early_init(hhdm_offset: u64, kernel_phys_base: u64, kernel_virt_base: u64) {
     const SCOUNTEREN_TM: u64 = 1 << 1;
     unsafe {
-        asm!("csrs sstatus, {0}", in(reg) SSTATUS_FS_DIRTY, options(nomem, nostack));
+        asm!("csrc sstatus, {0}", in(reg) SSTATUS_FS_VS_MASK, options(nomem, nostack));
         asm!("csrs scounteren, {0}", in(reg) SCOUNTEREN_TM, options(nomem, nostack));
     }
     smp::init_bsp_cpu();

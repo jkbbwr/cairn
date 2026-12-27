@@ -23,6 +23,29 @@ use super::{
     validate_user_va_range,
 };
 
+const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
+const HUGE_PAGE_PAGES: usize = HUGE_PAGE_SIZE / PAGE_SIZE;
+const HUGE_PAGE_MASK: u64 = (HUGE_PAGE_SIZE as u64) - 1;
+
+/// Returns `true` iff `pages[..512]` forms a naturally 2 MiB-aligned, physically contiguous
+/// 2 MiB block eligible for hardware `VSpace::map_2m_page`.
+#[inline]
+fn is_contiguous_2m_block(pages: &[PhysAddr]) -> bool {
+    if pages.len() < HUGE_PAGE_PAGES {
+        return false;
+    }
+    let base = pages[0].0;
+    if (base & HUGE_PAGE_MASK) != 0 {
+        return false;
+    }
+    for (k, pa) in pages[..HUGE_PAGE_PAGES].iter().enumerate().skip(1) {
+        if pa.0 != base + (k * PAGE_SIZE) as u64 {
+            return false;
+        }
+    }
+    true
+}
+
 impl KernelRuntime {
     pub(super) fn finish_dma_drain_unmap(&mut self, entry: DmaDrainEntry, force_flr: bool) {
         let page_count = entry.phys_pages.len();
@@ -244,7 +267,7 @@ impl KernelRuntime {
     pub(super) fn op_mem_alloc(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
         let quota_cap = CapId(sqe.cap_or_grant);
         let num_pages = sqe.args[0] as usize;
-        if !(1..=512).contains(&num_pages) {
+        if !(1..=2048).contains(&num_pages) {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
         }
         let qid = match self.domains[domain_idx]
@@ -262,7 +285,20 @@ impl KernelRuntime {
         }
 
         let mut pages = Vec::with_capacity(num_pages);
-        for _ in 0..num_pages {
+        let mut remaining = num_pages;
+        // Prefer naturally 2 MiB-aligned buddy order-9 blocks for >= 2 MiB requests so
+        // `OP_MEM_MAP` automatically promotes them to hardware 2 MiB huge/large pages.
+        while remaining >= HUGE_PAGE_PAGES {
+            if let Some(base_pa) = frame::alloc_contiguous(HUGE_PAGE_PAGES) {
+                for k in 0..HUGE_PAGE_PAGES {
+                    pages.push(base_pa.add((k * PAGE_SIZE) as u64));
+                }
+                remaining -= HUGE_PAGE_PAGES;
+            } else {
+                break;
+            }
+        }
+        for _ in 0..remaining {
             match frame::alloc_frame() {
                 Some(pa) => pages.push(pa),
                 None => {
@@ -404,11 +440,22 @@ impl KernelRuntime {
         }
         let map_bytes = (count * PAGE_SIZE) as u64;
         let auto_allocated = requested_va == 0;
+        let has_2m_buddy_block = count >= HUGE_PAGE_PAGES
+            && is_contiguous_2m_block(&self.memory_objects[mem_idx].pages[page_offset..]);
         let dst_va = if auto_allocated {
             let entropy = crate::arch::monotonic_ns()
                 ^ (self.domains[tidx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
                 ^ sqe.user_data;
-            match self.domains[tidx].alloc_auto_va(map_bytes, entropy) {
+            let alloc_res = if has_2m_buddy_block {
+                self.domains[tidx].alloc_auto_va_aligned(
+                    map_bytes,
+                    HUGE_PAGE_SIZE as u64,
+                    entropy,
+                )
+            } else {
+                self.domains[tidx].alloc_auto_va(map_bytes, entropy)
+            };
+            match alloc_res {
                 Ok(va) => va,
                 Err(e) => return Cqe::simple(sqe.user_data, e, 0),
             }
@@ -434,15 +481,26 @@ impl KernelRuntime {
         let map_res: Result<(), i64> = {
             let vspace = &mut self.domains[tidx].vspace;
             let mut res = Ok(());
-            for i in 0..count {
+            let mut i = 0usize;
+            while i < count {
                 let va = dst_va + (i * PAGE_SIZE) as u64;
-                let pa = pages[page_offset + i];
-                if let Err(e) = vspace.map_page(va, pa, flags) {
-                    for r in 0..i {
-                        let _ = vspace.unmap_page(dst_va + (r * PAGE_SIZE) as u64);
+                if (count - i) >= HUGE_PAGE_PAGES
+                    && (va & HUGE_PAGE_MASK) == 0
+                    && is_contiguous_2m_block(&pages[page_offset + i..page_offset + count])
+                {
+                    if let Err(e) = vspace.map_2m_page(va, pages[page_offset + i], flags) {
+                        vspace.unmap_range(dst_va, i);
+                        res = Err(e);
+                        break;
                     }
-                    res = Err(e);
-                    break;
+                    i += HUGE_PAGE_PAGES;
+                } else {
+                    if let Err(e) = vspace.map_page(va, pages[page_offset + i], flags) {
+                        vspace.unmap_range(dst_va, i);
+                        res = Err(e);
+                        break;
+                    }
+                    i += 1;
                 }
             }
             res
@@ -505,11 +563,7 @@ impl KernelRuntime {
 
         let pages = (len as usize) / PAGE_SIZE;
         let asid = self.domains[tidx].vspace.asid();
-        for p in 0..pages {
-            let _ = self.domains[tidx]
-                .vspace
-                .unmap_page(va + (p * PAGE_SIZE) as u64);
-        }
+        self.domains[tidx].vspace.unmap_range(va, pages);
         self.domains[tidx].free_auto_va(va, len);
 
         // Remove/trim/split tracked active MemoryObject mappings overlapping `[va, va + len)`.

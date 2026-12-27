@@ -47,6 +47,15 @@ pub const MAX_SURFACE_TITLE_LEN: usize = 64;
 /// Maximum byte capacity of the compositor-owned capability clipboard (`4 KiB`).
 pub const MAX_CLIPBOARD_BYTES: usize = 4096;
 
+/// Maximum number of concurrent independent GUI client domains connected to `fb-svc`.
+pub const MAX_FB_CLIENTS: usize = 8;
+
+/// Wire size in bytes of a packed [`FbDomainRecord`] entry (`64` bytes).
+pub const FB_DOMAIN_RECORD_SIZE: usize = 64;
+
+/// Maximum UTF-8 byte length of a domain alias inside [`FbDomainRecord`].
+pub const FB_DOMAIN_ALIAS_MAX: usize = 16;
+
 /// Wire size in bytes of a packed [`FbInputEvent`] record returned by [`fb_op::POLL_INPUT`].
 pub const FB_INPUT_EVENT_SIZE: usize = 16;
 
@@ -175,6 +184,61 @@ pub mod fb_op {
     ///
     /// Completion: `Cqe::simple(ud, is_open as i64, 0)` (`1` = open, `0` = closed).
     pub const TOGGLE_DASHBOARD: u16 = 16;
+
+    /// Supervisor-only: attach an independent GUI client SPSC channel (`OP_RING_CREATE`
+    /// consumer end + `CapEndpoint`) into `fb-svc` client slot `args[0]` (`0..MAX_FB_CLIENTS`):
+    /// - `args[0]`: `client_slot` (`0..8`)
+    /// - `args[1]`: `ipc_group_id` (`u32`, non-zero)
+    /// - `args[2]`: `max_trust_tier` (`TrustTier as u8`, e.g. `User` or `System`)
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)` or `ERR_PERM`/`ERR_INVAL`/`ERR_BUSY`.
+    pub const ATTACH_CLIENT: u16 = 17;
+
+    /// Supervisor-only: detach GUI client slot `args[0]` (`0..MAX_FB_CLIENTS`), destroying
+    /// any surfaces owned by that slot, re-tiling remaining windows, and unmapping its ring:
+    /// - `args[0]`: `client_slot` (`0..8`)
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)`.
+    pub const DETACH_CLIENT: u16 = 18;
+
+    /// Supervisor-only: pop the next pending GUI app launch request (`fb_spawn_app::*`)
+    /// triggered by hotkeys (`Super+Enter`, `Super+T`, `Super+M`), top-bar/drawer launcher
+    /// pills (`[+ Term]`, `[+ Monitor]`), or client [`SPAWN_APP`] RPCs, and retrieve a
+    /// bitmask of client slots whose windows were closed by compositor chrome (`[x]` / `Super+Q`):
+    ///
+    /// Completion: `Cqe { result: app_kind as i64, aux32: closed_client_mask, aux64: active_client_mask }`.
+    pub const POLL_SPAWN_REQ: u16 = 19;
+
+    /// Request the supervisor to spawn a new isolated native GUI application domain:
+    /// - `args[0]`: `app_kind` (`fb_spawn_app::TERM` or `fb_spawn_app::MONITOR`)
+    ///
+    /// Blocked during `Ctrl+]` SAK mode (`ERR_PERM`).
+    /// Completion: `Cqe::simple(ud, OK, 0)`.
+    pub const SPAWN_APP: u16 = 20;
+
+    /// Supervisor-only: publish packed [`FbDomainRecord`](super::FbDomainRecord) telemetry
+    /// snapshots in shared `BufferSlab` slot 0 for authorized `System`-tier GUI monitors
+    /// (`top --gui`).
+    ///
+    /// Completion: `Cqe::slab(ud, OK, 0, slab_slot, slab_gen, slot_idx, 0)`.
+    pub const PUBLISH_DOMAINS: u16 = 21;
+
+    /// Query the latest supervisor-published [`FbDomainRecord`](super::FbDomainRecord)
+    /// telemetry records into shared `BufferSlab` slot 0. Strictly gated to channels with
+    /// `max_trust_tier <= TrustTier::System` (`ERR_PERM` for `User`/`Untrusted` clients).
+    ///
+    /// Completion: `Cqe::slab(ud, bytes_written as i64, 0, slab_slot, slab_gen, slot_idx, 0)`.
+    pub const QUERY_DOMAINS: u16 = 22;
+}
+
+/// Application identifiers for [`fb_op::SPAWN_APP`] and [`fb_op::POLL_SPAWN_REQ`].
+pub mod fb_spawn_app {
+    /// No pending application spawn request.
+    pub const NONE: u32 = 0;
+    /// Spawn an independent graphical terminal emulator (`term`).
+    pub const TERM: u32 = 1;
+    /// Spawn an independent graphical live system monitor (`top --gui`).
+    pub const MONITOR: u32 = 2;
 }
 
 /// Event kind discriminants carried in [`FbInputEvent::kind`].
@@ -360,14 +424,20 @@ impl FbInputEvent {
     /// Constructs a [`fb_input_kind::POINTER_BUTTON`] wire event.
     #[inline]
     pub const fn pointer_button(button: u8, pressed: bool) -> Self {
+        Self::pointer_button_at(button, pressed, 0, 0)
+    }
+
+    /// Constructs a [`fb_input_kind::POINTER_BUTTON`] wire event carrying surface-local `(x, y)`.
+    #[inline]
+    pub const fn pointer_button_at(button: u8, pressed: bool, x: i32, y: i32) -> Self {
         Self {
             kind: fb_input_kind::POINTER_BUTTON,
             flags: if pressed { fb_input_mod::PRESSED } else { 0 },
             ascii_or_btn: button,
             reserved: 0,
             code: 0,
-            x: 0,
-            y: 0,
+            x,
+            y,
         }
     }
 
@@ -622,6 +692,183 @@ pub fn decode_fb_input_events(src: &[u8], out: &mut [FbInputEvent]) -> usize {
             break;
         };
         out[count] = ev;
+        count += 1;
+    }
+    count
+}
+
+/// Result returned by [`FbServiceClient::poll_spawn_request`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FbSpawnPoll {
+    /// Next queued [`fb_spawn_app`] kind (`fb_spawn_app::NONE` if empty).
+    pub app_kind: u32,
+    /// Bitmask of client slots (`0..MAX_FB_CLIENTS`) whose windows were closed via chrome.
+    pub closed_client_mask: u32,
+    /// Bitmask of currently attached client slots (`0..MAX_FB_CLIENTS`).
+    pub active_client_mask: u32,
+}
+
+/// Fixed 64-byte supervisor-published domain telemetry snapshot carried over
+/// [`fb_op::PUBLISH_DOMAINS`] and [`fb_op::QUERY_DOMAINS`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FbDomainRecord {
+    pub domain_id: u32,
+    pub trust_tier: u8,
+    pub state: u8,
+    pub alias_len: u8,
+    pub flags: u8,
+    pub sqes_processed: u64,
+    pub faults_total: u64,
+    pub quota_used: u64,
+    pub quota_limit: u64,
+    pub ring_enters: u64,
+    pub alias: [u8; FB_DOMAIN_ALIAS_MAX],
+}
+
+impl FbDomainRecord {
+    /// Creates an [`FbDomainRecord`] truncating `alias_str` to [`FB_DOMAIN_ALIAS_MAX`] bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        domain_id: u32,
+        trust_tier: TrustTier,
+        state: u8,
+        tap_active: bool,
+        sqes_processed: u64,
+        faults_total: u64,
+        quota_used: u64,
+        quota_limit: u64,
+        ring_enters: u64,
+        alias_str: &str,
+    ) -> Self {
+        let mut alias = [0u8; FB_DOMAIN_ALIAS_MAX];
+        let bytes = alias_str.as_bytes();
+        let n = bytes.len().min(FB_DOMAIN_ALIAS_MAX);
+        alias[..n].copy_from_slice(&bytes[..n]);
+        Self {
+            domain_id,
+            trust_tier: trust_tier as u8,
+            state,
+            alias_len: n as u8,
+            flags: u8::from(tap_active),
+            sqes_processed,
+            faults_total,
+            quota_used,
+            quota_limit,
+            ring_enters,
+            alias,
+        }
+    }
+
+    /// Returns the UTF-8 alias slice.
+    #[inline]
+    pub fn alias_str(&self) -> &str {
+        let len = (self.alias_len as usize).min(FB_DOMAIN_ALIAS_MAX);
+        core::str::from_utf8(&self.alias[..len]).unwrap_or("?")
+    }
+
+    /// Returns the decoded [`TrustTier`].
+    #[inline]
+    pub const fn tier(&self) -> TrustTier {
+        trust_tier_from_u8(self.trust_tier)
+    }
+
+    /// `true` if ring tap introspection is active on this domain.
+    #[inline]
+    pub const fn tap_active(&self) -> bool {
+        (self.flags & 1) != 0
+    }
+}
+
+/// Encodes a single [`FbDomainRecord`] into `dst` (`64` bytes).
+pub fn encode_fb_domain_record(rec: &FbDomainRecord, dst: &mut [u8]) -> Option<usize> {
+    if dst.len() < FB_DOMAIN_RECORD_SIZE {
+        return None;
+    }
+    let mut w = WireWriter::new(dst);
+    if !w.write_u32(rec.domain_id)
+        || !w.write_u8(rec.trust_tier)
+        || !w.write_u8(rec.state)
+        || !w.write_u8(rec.alias_len.min(FB_DOMAIN_ALIAS_MAX as u8))
+        || !w.write_u8(rec.flags)
+        || !w.write_u64(rec.sqes_processed)
+        || !w.write_u64(rec.faults_total)
+        || !w.write_u64(rec.quota_used)
+        || !w.write_u64(rec.quota_limit)
+        || !w.write_u64(rec.ring_enters)
+    {
+        return None;
+    }
+    for &b in &rec.alias {
+        if !w.write_u8(b) {
+            return None;
+        }
+    }
+    Some(w.finish())
+}
+
+/// Decodes a single 64-byte [`FbDomainRecord`] from `src`.
+pub fn decode_fb_domain_record(src: &[u8]) -> Option<FbDomainRecord> {
+    if src.len() < FB_DOMAIN_RECORD_SIZE {
+        return None;
+    }
+    let mut r = WireReader::new(src);
+    let domain_id = r.read_u32()?;
+    let trust_tier = r.read_u8()?;
+    let state = r.read_u8()?;
+    let alias_len = r.read_u8()?.min(FB_DOMAIN_ALIAS_MAX as u8);
+    let flags = r.read_u8()?;
+    let sqes_processed = r.read_u64()?;
+    let faults_total = r.read_u64()?;
+    let quota_used = r.read_u64()?;
+    let quota_limit = r.read_u64()?;
+    let ring_enters = r.read_u64()?;
+    let mut alias = [0u8; FB_DOMAIN_ALIAS_MAX];
+    for b in &mut alias {
+        *b = r.read_u8()?;
+    }
+    Some(FbDomainRecord {
+        domain_id,
+        trust_tier,
+        state,
+        alias_len,
+        flags,
+        sqes_processed,
+        faults_total,
+        quota_used,
+        quota_limit,
+        ring_enters,
+        alias,
+    })
+}
+
+/// Encodes as many complete [`FbDomainRecord`] entries as fit into `dst`, returning total
+/// bytes written (always a multiple of [`FB_DOMAIN_RECORD_SIZE`]).
+pub fn encode_fb_domain_records(records: &[FbDomainRecord], dst: &mut [u8]) -> usize {
+    let mut pos = 0usize;
+    for rec in records {
+        if pos + FB_DOMAIN_RECORD_SIZE > dst.len() {
+            break;
+        }
+        if let Some(n) = encode_fb_domain_record(rec, &mut dst[pos..pos + FB_DOMAIN_RECORD_SIZE]) {
+            pos += n;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+/// Decodes packed 64-byte [`FbDomainRecord`] entries from `src` into `out`, returning the
+/// number of records decoded.
+pub fn decode_fb_domain_records(src: &[u8], out: &mut [FbDomainRecord]) -> usize {
+    let max_recs = (src.len() / FB_DOMAIN_RECORD_SIZE).min(out.len());
+    let mut count = 0usize;
+    while count < max_recs {
+        let off = count * FB_DOMAIN_RECORD_SIZE;
+        let Some(rec) = decode_fb_domain_record(&src[off..off + FB_DOMAIN_RECORD_SIZE]) else {
+            break;
+        };
+        out[count] = rec;
         count += 1;
     }
     count
@@ -1209,6 +1456,192 @@ impl FbServiceClient {
         } else {
             Ok(cqe.result != 0)
         }
+    }
+
+    /// Supervisor-only: attaches an independent GUI client IPC group to `fb-svc` client slot
+    /// `client_slot` (`0..MAX_FB_CLIENTS`) with ceiling `max_trust_tier`.
+    pub fn attach_client(
+        &mut self,
+        sys: &mut SystemRing,
+        client_slot: usize,
+        ipc_group: u32,
+        max_trust_tier: TrustTier,
+    ) -> Result<(), i64> {
+        if client_slot >= MAX_FB_CLIENTS || ipc_group == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: fb_op::ATTACH_CLIENT,
+                user_data: ud,
+                args: [client_slot as u64, ipc_group as u64, max_trust_tier as u64, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Supervisor-only: detaches GUI client slot `client_slot` (`0..MAX_FB_CLIENTS`),
+    /// destroying any surfaces owned by that slot and freeing its ring mapping.
+    pub fn detach_client(
+        &mut self,
+        sys: &mut SystemRing,
+        client_slot: usize,
+    ) -> Result<(), i64> {
+        if client_slot >= MAX_FB_CLIENTS {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: fb_op::DETACH_CLIENT,
+                user_data: ud,
+                args: [client_slot as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Supervisor-only: polls the next queued GUI application launch request and bitmask of
+    /// compositor-closed client slots via [`fb_op::POLL_SPAWN_REQ`].
+    pub fn poll_spawn_request(&mut self, sys: &mut SystemRing) -> Result<FbSpawnPoll, i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: fb_op::POLL_SPAWN_REQ,
+                user_data: ud,
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(FbSpawnPoll {
+                app_kind: cqe.result as u32,
+                closed_client_mask: cqe.aux32,
+                active_client_mask: cqe.aux64 as u32,
+            })
+        }
+    }
+
+    /// Requests the supervisor to launch a new isolated GUI application domain
+    /// (`fb_spawn_app::TERM` or `fb_spawn_app::MONITOR`) via [`fb_op::SPAWN_APP`].
+    pub fn request_spawn_app(&mut self, sys: &mut SystemRing, app_kind: u32) -> Result<(), i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: fb_op::SPAWN_APP,
+                user_data: ud,
+                args: [app_kind as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Supervisor-only: publishes domain telemetry snapshots in shared `BufferSlab` slot 0
+    /// via [`fb_op::PUBLISH_DOMAINS`].
+    pub fn publish_domains(
+        &mut self,
+        sys: &mut SystemRing,
+        records: &[FbDomainRecord],
+    ) -> Result<(), i64> {
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        let encoded_len = if records.is_empty() {
+            0
+        } else {
+            let dst = self
+                .rpc
+                .slab_mut()
+                .slot_slice_mut(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, slot_size as u32)
+                .ok_or(errno::ERR_INVAL)?;
+            encode_fb_domain_records(records, dst)
+        };
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            fb_op::PUBLISH_DOMAINS,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            encoded_len as u32,
+            [0; 4],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+        Ok(())
+    }
+
+    /// Queries the latest supervisor-published domain telemetry records into `out` via
+    /// [`fb_op::QUERY_DOMAINS`], returning the number of decoded records.
+    pub fn query_domains(
+        &mut self,
+        sys: &mut SystemRing,
+        out: &mut [FbDomainRecord],
+    ) -> Result<usize, i64> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        let max_bytes = (out.len().saturating_mul(FB_DOMAIN_RECORD_SIZE)).min(slot_size);
+        let req_bytes = (max_bytes / FB_DOMAIN_RECORD_SIZE) * FB_DOMAIN_RECORD_SIZE;
+        if req_bytes == 0
+            || self
+                .rpc
+                .slab()
+                .validate_range(
+                    DEFAULT_IO_SLOT_IDX,
+                    DEFAULT_IO_SLAB_OFFSET,
+                    req_bytes as u32,
+                )
+                .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            fb_op::QUERY_DOMAINS,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            req_bytes as u32,
+            [0; 4],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+        let written = (cqe.result as usize).min(req_bytes);
+        if written == 0 {
+            return Ok(0);
+        }
+        let src = self
+            .rpc
+            .slab()
+            .slot_slice(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, written as u32)
+            .ok_or(errno::ERR_INVAL)?;
+        Ok(decode_fb_domain_records(src, out))
     }
 
     /// Queries the service's universal self-description (`SVC_OP_DESCRIBE`) into `out`,
@@ -1916,5 +2349,287 @@ mod tests {
         assert_eq!(recorded.presents, vec![(1, 8, 16, 120, 32)]);
         assert_eq!(recorded.focus_changes, vec![1]);
         assert_eq!(recorded.destroys, vec![2, 1]);
+    }
+
+    #[test]
+    fn fb_multi_client_and_domain_snapshot_wire_roundtrip() {
+        // Test FbDomainRecord packing/unpacking and truncation.
+        let recs = [
+            FbDomainRecord::new(
+                1,
+                TrustTier::System,
+                1,
+                false,
+                4200,
+                12,
+                1_048_576,
+                16_777_216,
+                900,
+                "init",
+            ),
+            FbDomainRecord::new(
+                7,
+                TrustTier::User,
+                2,
+                true,
+                888,
+                3,
+                524_288,
+                8_388_608,
+                150,
+                "cairn-terminal-long-name",
+            ),
+        ];
+        assert_eq!(recs[0].alias_str(), "init");
+        assert_eq!(recs[0].tier(), TrustTier::System);
+        assert!(!recs[0].tap_active());
+        assert_eq!(recs[1].alias_str(), "cairn-terminal-l");
+        assert_eq!(recs[1].tier(), TrustTier::User);
+        assert!(recs[1].tap_active());
+
+        let mut buf = [0u8; 256];
+        assert_eq!(
+            encode_fb_domain_record(&recs[0], &mut buf[..FB_DOMAIN_RECORD_SIZE - 1]),
+            None
+        );
+        let written = encode_fb_domain_records(&recs, &mut buf);
+        assert_eq!(written, 2 * FB_DOMAIN_RECORD_SIZE);
+        let mut decoded = [FbDomainRecord::default(); 4];
+        assert_eq!(decode_fb_domain_records(&buf[..written], &mut decoded), 2);
+        assert_eq!(decoded[0], recs[0]);
+        assert_eq!(decoded[1], recs[1]);
+
+        // Pointer button with local coordinates round-trips cleanly.
+        let click = FbInputEvent::pointer_button_at(0, true, 123, 45);
+        assert_eq!(click.kind, fb_input_kind::POINTER_BUTTON);
+        assert!(click.pressed());
+        assert_eq!((click.x, click.y), (123, 45));
+        let mut ev_buf = [0u8; FB_INPUT_EVENT_SIZE];
+        assert_eq!(encode_fb_input_event(&click, &mut ev_buf), Some(FB_INPUT_EVENT_SIZE));
+        assert_eq!(decode_fb_input_event(&ev_buf), Some(click));
+
+        // End-to-end client/server roundtrip for ATTACH_CLIENT / DETACH_CLIENT /
+        // SPAWN_APP / POLL_SPAWN_REQ / PUBLISH_DOMAINS / QUERY_DOMAINS.
+        let mut client_sys_backing = RingBacking::new();
+        let (client_sys_prod, _) = client_sys_backing.split();
+        let mut client_sys = SystemRing::new(client_sys_prod);
+
+        let mut srv_sys_backing = RingBacking::new();
+        let (srv_sys_prod, _) = srv_sys_backing.split();
+        let mut srv_sys = SystemRing::new(srv_sys_prod);
+
+        let mut peer_backing = RingBacking::new();
+        let (peer_prod, peer_cons) = peer_backing.split();
+
+        let mut slab_mem =
+            vec![0u8; (SLAB_SLOT_SIZE * SLAB_SLOT_COUNT) as usize].into_boxed_slice();
+        let slab_base = slab_mem.as_mut_ptr() as usize;
+        let client_slab = unsafe {
+            SlabView::new(
+                slab_base as *mut u8,
+                SLAB_SLOT,
+                SLAB_GEN,
+                SLAB_SLOT_SIZE,
+                SLAB_SLOT_COUNT,
+            )
+        };
+
+        struct MultiClientMock {
+            attached_mask: u32,
+            closed_mask: u32,
+            spawns: Vec<u32>,
+            domains: Vec<u8>,
+        }
+
+        let server_thread = thread::spawn(move || {
+            let srv_slab = unsafe {
+                SlabView::new(
+                    slab_base as *mut u8,
+                    SLAB_SLOT,
+                    SLAB_GEN,
+                    SLAB_SLOT_SIZE,
+                    SLAB_SLOT_COUNT,
+                )
+            };
+            let bitmap = ActiveBitmap::new();
+            let mut server = RpcServer::new(peer_cons, srv_slab, CapId::INVALID, 1);
+            let mut st = MultiClientMock {
+                attached_mask: 0,
+                closed_mask: 0b0010,
+                spawns: Vec::new(),
+                domains: Vec::new(),
+            };
+            server.run_loop::<DEFAULT_MAX_BATCH, MultiClientMock>(
+                &mut srv_sys,
+                &bitmap,
+                &mut st,
+                |_, _| {},
+                |_, _| {},
+                |sqe, slab, inflight| match sqe.opcode {
+                    fb_op::PUBLISH_DOMAINS => {
+                        RpcServer::acquire_slab_range(slab, inflight, sqe, false)
+                    }
+                    fb_op::QUERY_DOMAINS => {
+                        RpcServer::acquire_slab_range(slab, inflight, sqe, true)
+                    }
+                    _ => errno::OK,
+                },
+                |op| op == fb_op::SHUTDOWN,
+                |st, srv, _, sqe, err| match sqe.opcode {
+                    fb_op::ATTACH_CLIENT => {
+                        let slot = sqe.args[0] as usize;
+                        let bit = 1u32 << slot;
+                        let res = if slot >= MAX_FB_CLIENTS {
+                            errno::ERR_INVAL
+                        } else if (st.attached_mask & bit) != 0 {
+                            errno::ERR_BUSY
+                        } else {
+                            st.attached_mask |= bit;
+                            errno::OK
+                        };
+                        ServerAction::Reply(Cqe::simple(sqe.user_data, res, 0))
+                    }
+                    fb_op::DETACH_CLIENT => {
+                        let slot = sqe.args[0] as usize;
+                        if slot < MAX_FB_CLIENTS {
+                            st.attached_mask &= !(1u32 << slot);
+                            ServerAction::Reply(Cqe::simple(sqe.user_data, errno::OK, 0))
+                        } else {
+                            ServerAction::Reply(Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0))
+                        }
+                    }
+                    fb_op::SPAWN_APP => {
+                        st.spawns.push(sqe.args[0] as u32);
+                        ServerAction::Reply(Cqe::simple(sqe.user_data, errno::OK, 0))
+                    }
+                    fb_op::POLL_SPAWN_REQ => {
+                        let next = if st.spawns.is_empty() {
+                            fb_spawn_app::NONE
+                        } else {
+                            st.spawns.remove(0)
+                        };
+                        let closed = st.closed_mask;
+                        st.closed_mask = 0;
+                        ServerAction::Reply(Cqe {
+                            user_data: sqe.user_data,
+                            result: next as i64,
+                            flags: 0,
+                            aux32: closed,
+                            aux64: st.attached_mask as u64,
+                        })
+                    }
+                    fb_op::PUBLISH_DOMAINS => {
+                        let res = if err != errno::OK {
+                            err
+                        } else {
+                            let r = if sqe.len == 0 {
+                                st.domains.clear();
+                                errno::OK
+                            } else if let Some(src) = srv.slab().slot_slice(
+                                sqe.slot_idx,
+                                sqe.slab_offset,
+                                sqe.len,
+                            ) {
+                                st.domains.clear();
+                                st.domains.extend_from_slice(src);
+                                errno::OK
+                            } else {
+                                errno::ERR_INVAL
+                            };
+                            let _ = srv.release_slot(sqe.slot_idx);
+                            r
+                        };
+                        ServerAction::Reply(Cqe::slab(
+                            sqe.user_data,
+                            res,
+                            0,
+                            sqe.slab_slot,
+                            sqe.slab_gen,
+                            sqe.slot_idx,
+                            0,
+                        ))
+                    }
+                    fb_op::QUERY_DOMAINS => {
+                        let res = if err != errno::OK {
+                            err
+                        } else {
+                            let r = match srv.slab_mut().slot_slice_mut(
+                                sqe.slot_idx,
+                                sqe.slab_offset,
+                                sqe.len,
+                            ) {
+                                Some(dst) => {
+                                    let n = st.domains.len().min(dst.len());
+                                    dst[..n].copy_from_slice(&st.domains[..n]);
+                                    n as i64
+                                }
+                                None => errno::ERR_INVAL,
+                            };
+                            let _ = srv.release_slot(sqe.slot_idx);
+                            r
+                        };
+                        ServerAction::Reply(Cqe::slab(
+                            sqe.user_data,
+                            res,
+                            0,
+                            sqe.slab_slot,
+                            sqe.slab_gen,
+                            sqe.slot_idx,
+                            0,
+                        ))
+                    }
+                    fb_op::SHUTDOWN => {
+                        ServerAction::Shutdown(Cqe::simple(sqe.user_data, errno::OK, 0))
+                    }
+                    _ => ServerAction::Reply(Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0)),
+                },
+            );
+        });
+
+        let mut client = FbServiceClient::new(peer_prod, client_slab, CapId::INVALID);
+        client
+            .attach_client(&mut client_sys, 0, 30, TrustTier::User)
+            .expect("attach slot 0");
+        client
+            .attach_client(&mut client_sys, 1, 31, TrustTier::System)
+            .expect("attach slot 1");
+        assert_eq!(
+            client.attach_client(&mut client_sys, 0, 30, TrustTier::User),
+            Err(errno::ERR_BUSY)
+        );
+        assert_eq!(
+            client.attach_client(&mut client_sys, MAX_FB_CLIENTS, 38, TrustTier::User),
+            Err(errno::ERR_INVAL)
+        );
+
+        client
+            .request_spawn_app(&mut client_sys, fb_spawn_app::TERM)
+            .expect("spawn term");
+        client
+            .request_spawn_app(&mut client_sys, fb_spawn_app::MONITOR)
+            .expect("spawn monitor");
+        let p1 = client.poll_spawn_request(&mut client_sys).expect("poll 1");
+        assert_eq!(p1.app_kind, fb_spawn_app::TERM);
+        assert_eq!(p1.closed_client_mask, 0b0010);
+        assert_eq!(p1.active_client_mask, 0b0011);
+        let p2 = client.poll_spawn_request(&mut client_sys).expect("poll 2");
+        assert_eq!(p2.app_kind, fb_spawn_app::MONITOR);
+        assert_eq!(p2.closed_client_mask, 0);
+
+        client
+            .publish_domains(&mut client_sys, &recs)
+            .expect("publish domains");
+        let mut queried = [FbDomainRecord::default(); 4];
+        let qn = client
+            .query_domains(&mut client_sys, &mut queried)
+            .expect("query domains");
+        assert_eq!(qn, 2);
+        assert_eq!(queried[0], recs[0]);
+        assert_eq!(queried[1], recs[1]);
+
+        client.detach_client(&mut client_sys, 1).expect("detach 1");
+        client.detach_client(&mut client_sys, 0).expect("detach 0");
+        client.shutdown_service(&mut client_sys).expect("shutdown");
+        server_thread.join().unwrap();
     }
 }

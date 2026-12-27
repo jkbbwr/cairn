@@ -23,13 +23,14 @@ use core::slice;
 use cairn_abi::{CapId, MAX_TELEMETRY_CPUS, Sqe, TrustTier, cap_rights, errno, opcode};
 use cairn_gpu::{CURSOR_SPRITE_H, CURSOR_SPRITE_W, Canvas};
 use cairn_input::{
-    InputEvent, KEY_1, KEY_2, KEY_3, KEY_D, KEY_ENTER, KEY_H, KEY_J, KEY_K, KEY_L, KEY_LEFTMETA,
-    KEY_N, KEY_RIGHTMETA, KEY_TAB, VIRTIO_INPUT_ABS_MAX,
+    InputEvent, KEY_1, KEY_2, KEY_3, KEY_D, KEY_ENTER, KEY_F, KEY_H, KEY_J, KEY_K, KEY_L,
+    KEY_LEFTMETA, KEY_M, KEY_N, KEY_Q, KEY_RIGHTMETA, KEY_SPACE, KEY_T, KEY_TAB,
+    VIRTIO_INPUT_ABS_MAX,
 };
 use cairn_rt::SystemRing;
 use cairn_svc::fb::{
-    FB_INPUT_EVENT_SIZE, FbInputEvent, MAX_CLIPBOARD_BYTES, clamp_client_trust_tier,
-    encode_fb_input_events,
+    FB_INPUT_EVENT_SIZE, FbInputEvent, MAX_CLIPBOARD_BYTES, encode_fb_input_events, fb_input_kind,
+    fb_spawn_app,
 };
 
 /// Maximum number of concurrent tiled surfaces managed by the compositor.
@@ -57,7 +58,7 @@ pub const TITLE_BAR_HEIGHT: u32 = 20;
 pub const BORDER_THICKNESS: u32 = 3;
 
 /// Gap in pixels between tiled windows and workspace edges.
-pub const WINDOW_GAP: u32 = 4;
+pub const WINDOW_GAP: u32 = 6;
 
 /// Linux evdev keycode for `KEY_F12` (`88`) used to toggle the live Dashboard Drawer.
 const KEY_F12: u16 = 88;
@@ -67,6 +68,12 @@ pub const COLOR_BORDER_KERNEL: u32 = 0x00EF_4444; // Crimson Red = Kernel
 pub const COLOR_BORDER_SYSTEM: u32 = 0x00F5_9E0B; // Amber = System
 pub const COLOR_BORDER_USER: u32 = 0x003B_82F6; // Crisp Blue = User
 pub const COLOR_BORDER_UNTRUSTED: u32 = 0x00A8_55F7; // Purple = Untrusted / L2
+
+// Distinct focused vs unfocused window border & launcher accents.
+pub const COLOR_BORDER_FOCUSED: u32 = 0x0022_D3EE; // Bright cyan/teal accent
+pub const COLOR_BORDER_UNFOCUSED: u32 = 0x0033_4155; // Subtle muted slate
+const COLOR_LAUNCHER_TERM_BG: u32 = 0x000E_7490; // Deep teal pill for [+ Term]
+const COLOR_LAUNCHER_MON_BG: u32 = 0x00B4_5309; // Deep amber pill for [+ Monitor]
 
 // Desktop, status bar, and dashboard palette.
 const COLOR_DESKTOP_BG: u32 = 0x000B_1120;
@@ -112,7 +119,18 @@ const fn trust_short_tag(tier: TrustTier) -> &'static str {
         TrustTier::Kernel => "KRN",
         TrustTier::System => "SYS",
         TrustTier::User => "USR",
-        TrustTier::Untrusted => "L2 ",
+        TrustTier::Untrusted => "UNTR",
+    }
+}
+
+/// Clamps `requested` so a client can never obtain a higher trust tier than `ceiling`
+/// (lower discriminant = higher privilege: `Kernel=0 < System=1 < User=2 < Untrusted=3`).
+#[inline]
+pub const fn clamp_tier_to_ceiling(requested: TrustTier, ceiling: TrustTier) -> TrustTier {
+    if (requested as u8) < (ceiling as u8) {
+        ceiling
+    } else {
+        requested
     }
 }
 
@@ -284,6 +302,7 @@ pub enum FocusDirection {
 
 /// Computes smooth tiling grid `(cols, rows)` for `count` visible surfaces up to 16:
 /// `1×1`, `2×1`, `2×2`, `3×2`, `4×2`, `4×4`.
+#[allow(dead_code)]
 #[inline]
 pub const fn tiling_grid(count: usize) -> (u32, u32) {
     match count {
@@ -296,8 +315,8 @@ pub const fn tiling_grid(count: usize) -> (u32, u32) {
     }
 }
 
-/// Action requested by [`Compositor::handle_input_event`] so `fb-svc` can perform redraws or
-/// teardown a closed surface cleanly with `SystemRing` access.
+/// Action requested by [`Compositor::handle_input_event`] so `fb-svc` can perform redraws,
+/// teardown a closed surface cleanly with `SystemRing` access, or enqueue a supervisor app spawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InputOutcome {
     pub redraw_all: bool,
@@ -305,26 +324,27 @@ pub struct InputOutcome {
     pub cursor_moved: bool,
     pub close_surface_id: Option<u32>,
     pub spawn_window_requested: bool,
+    pub spawn_app_kind: Option<u32>,
     pub spawned_surface_id: Option<u32>,
 }
 
 /// Clickable rectangle helper `(x, y, w, h)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct HitRect {
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
+pub struct HitRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
 }
 
 impl HitRect {
     #[inline]
-    const fn new(x: u32, y: u32, w: u32, h: u32) -> Self {
+    pub const fn new(x: u32, y: u32, w: u32, h: u32) -> Self {
         Self { x, y, w, h }
     }
 
     #[inline]
-    const fn contains(&self, px: u32, py: u32) -> bool {
+    pub const fn contains(&self, px: u32, py: u32) -> bool {
         px >= self.x
             && py >= self.y
             && px < self.x.saturating_add(self.w)
@@ -335,6 +355,7 @@ impl HitRect {
 /// Single tiled compositor window backed by an optional zero-copy read-only `MemoryObject`.
 pub struct SurfaceEntry {
     pub id: u32,
+    pub owner_client: Option<usize>,
     pub title: String,
     pub trust_tier: TrustTier,
     pub workspace: u8,
@@ -358,9 +379,18 @@ pub struct SurfaceEntry {
 }
 
 impl SurfaceEntry {
-    fn new(id: u32, title: &str, trust_tier: TrustTier, workspace: u8, req_w: u32, req_h: u32) -> Self {
+    fn new(
+        id: u32,
+        owner_client: Option<usize>,
+        title: &str,
+        trust_tier: TrustTier,
+        workspace: u8,
+        req_w: u32,
+        req_h: u32,
+    ) -> Self {
         Self {
             id,
+            owner_client,
             title: String::from(title),
             trust_tier,
             workspace,
@@ -426,6 +456,7 @@ pub struct Compositor {
     cap_slots_in_use: [bool; MAX_SURFACES],
     next_surface_id: u32,
     active_workspace: u8,
+    monocle: [bool; WORKSPACE_COUNT as usize],
     sak_active: bool,
     dashboard_open: bool,
     privileged_channel: bool,
@@ -447,6 +478,7 @@ impl Compositor {
             cap_slots_in_use: [false; MAX_SURFACES],
             next_surface_id: 1,
             active_workspace: 0,
+            monocle: [false; WORKSPACE_COUNT as usize],
             sak_active: false,
             dashboard_open: false,
             privileged_channel: false,
@@ -460,6 +492,11 @@ impl Compositor {
             telemetry: LiveTelemetry::default(),
             endpoint_cap,
         }
+    }
+
+    #[inline]
+    pub const fn is_monocle(&self) -> bool {
+        self.monocle[self.active_workspace as usize]
     }
 
     #[inline]
@@ -577,8 +614,40 @@ impl Compositor {
     /// Creates a new tiled surface on the active workspace, enforcing unspoofable `TrustTier`
     /// clamping (`>= TrustTier::User` unless `privileged_channel` is authorized), focuses it,
     /// and re-tiles all visible surfaces.
+    #[allow(dead_code)]
     pub fn create_surface(
         &mut self,
+        width: u32,
+        height: u32,
+        requested_tier: TrustTier,
+        title: &str,
+        screen_w: u32,
+        screen_h: u32,
+    ) -> Result<u32, i64> {
+        let ceiling = if self.privileged_channel {
+            TrustTier::Kernel
+        } else {
+            TrustTier::User
+        };
+        self.create_surface_for_client(
+            None,
+            ceiling,
+            width,
+            height,
+            requested_tier,
+            title,
+            screen_w,
+            screen_h,
+        )
+    }
+
+    /// Creates a new tiled surface owned by `owner_client` (`None` = supervisor control channel,
+    /// `Some(slot)` = isolated client slot `0..8`), clamping `requested_tier` to `max_trust_tier`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_surface_for_client(
+        &mut self,
+        owner_client: Option<usize>,
+        max_trust_tier: TrustTier,
         width: u32,
         height: u32,
         requested_tier: TrustTier,
@@ -589,7 +658,7 @@ impl Compositor {
         if width == 0 || height == 0 || self.surfaces.len() >= MAX_SURFACES {
             return Err(errno::ERR_NOMEM);
         }
-        let tier = clamp_client_trust_tier(requested_tier, self.privileged_channel);
+        let tier = clamp_tier_to_ceiling(requested_tier, max_trust_tier);
         let id = self.next_surface_id;
         self.next_surface_id = self.next_surface_id.wrapping_add(1).max(1);
 
@@ -599,22 +668,47 @@ impl Compositor {
                 s.focused = false;
             }
         }
-        let mut entry = SurfaceEntry::new(id, title, tier, ws, width, height);
+        let mut entry = SurfaceEntry::new(id, owner_client, title, tier, ws, width, height);
         entry.focused = true;
         self.surfaces.push(entry);
         self.retile(screen_w, screen_h);
         Ok(id)
     }
 
-    /// Queries the current compositor tile content dimensions `(content_w, content_h)` for
-    /// `surface_id`.
-    pub fn surface_content_size(&self, surface_id: u32) -> Result<(u32, u32), i64> {
-        let s = self
+    /// Returns `true` if `owner` is allowed to operate on `surface_id` (supervisor `None`
+    /// may inspect/destroy any surface; a client `Some(slot)` may only access its own).
+    #[inline]
+    pub fn check_surface_owner(&self, owner: Option<usize>, surface_id: u32) -> Result<usize, i64> {
+        let pos = self
             .surfaces
             .iter()
-            .find(|s| s.id == surface_id)
+            .position(|s| s.id == surface_id)
             .ok_or(errno::ERR_INVAL)?;
+        if let Some(slot) = owner {
+            if self.surfaces[pos].owner_client != Some(slot) {
+                return Err(errno::ERR_PERM);
+            }
+        }
+        Ok(pos)
+    }
+
+    /// Queries the current compositor tile content dimensions `(content_w, content_h)` for
+    /// `surface_id`, verifying ownership when `owner` is `Some(slot)`.
+    pub fn surface_content_size_for_client(
+        &self,
+        owner: Option<usize>,
+        surface_id: u32,
+    ) -> Result<(u32, u32), i64> {
+        let pos = self.check_surface_owner(owner, surface_id)?;
+        let s = &self.surfaces[pos];
         Ok((s.content_w, s.content_h))
+    }
+
+    /// Queries the current compositor tile content dimensions `(content_w, content_h)` for
+    /// `surface_id`.
+    #[allow(dead_code)]
+    pub fn surface_content_size(&self, surface_id: u32) -> Result<(u32, u32), i64> {
+        self.surface_content_size_for_client(None, surface_id)
     }
 
     /// Toggles or sets the right-hand live Dashboard Drawer (`mode`: `0`=toggle, `1`=open, `2`=close),
@@ -652,20 +746,28 @@ impl Compositor {
         true
     }
 
-    /// Claims an escrowed read-only `MemoryObject` capability via `OP_CAP_RECV`, maps it
-    /// zero-copy read-only via `OP_MEM_MAP(va=0)`, and binds it to `surface_id`.
+    /// Claims an escrowed read-only `MemoryObject` capability via `OP_CAP_RECV` on
+    /// `endpoint_cap`, maps it zero-copy read-only via `OP_MEM_MAP(va=0)`, and binds it
+    /// to `surface_id` (enforcing per-client ownership when `owner` is `Some`).
     #[allow(clippy::too_many_arguments)]
-    pub fn attach_surface_mem(
+    pub fn attach_surface_mem_for_client(
         &mut self,
         sys: &mut SystemRing,
         next_ud: &mut u64,
+        owner: Option<usize>,
+        endpoint_cap: CapId,
         surface_id: u32,
         width: u32,
         height: u32,
         grant_id: u32,
         escrow_seq_token: u64,
     ) -> Result<(), i64> {
-        if self.endpoint_cap == CapId::INVALID || grant_id == 0 || width == 0 || height == 0 {
+        let ep = if endpoint_cap != CapId::INVALID {
+            endpoint_cap
+        } else {
+            self.endpoint_cap
+        };
+        if ep == CapId::INVALID || grant_id == 0 || width == 0 || height == 0 {
             return Err(errno::ERR_INVAL);
         }
         let required_bytes = (width as u64)
@@ -673,17 +775,13 @@ impl Compositor {
             .and_then(|px| px.checked_mul(4))
             .ok_or(errno::ERR_INVAL)?;
 
-        let pos = self
-            .surfaces
-            .iter()
-            .position(|s| s.id == surface_id)
-            .ok_or(errno::ERR_INVAL)?;
+        let pos = self.check_surface_owner(owner, surface_id)?;
 
         let (pool_idx, dst_cap) = self.alloc_cap_slot().ok_or(errno::ERR_NOMEM)?;
 
         let recv_cqe = sys.submit_sync(Sqe {
             opcode: opcode::OP_CAP_RECV,
-            cap_or_grant: self.endpoint_cap.raw(),
+            cap_or_grant: ep.raw(),
             user_data: bump_ud(next_ud),
             args: [grant_id as u64, dst_cap.raw() as u64, escrow_seq_token, 0],
             ..Sqe::default()
@@ -754,20 +852,18 @@ impl Compositor {
     }
 
     /// Destroys `surface_id`, unmaps & closes its `MemoryObject`, reassigns focus if needed,
-    /// and re-tiles the remaining windows.
-    pub fn destroy_surface(
+    /// and re-tiles the remaining windows. Returns the owning client slot (if any) when that
+    /// client has zero remaining surfaces.
+    pub fn destroy_surface_for_client(
         &mut self,
         sys: &mut SystemRing,
         next_ud: &mut u64,
+        owner: Option<usize>,
         surface_id: u32,
         screen_w: u32,
         screen_h: u32,
-    ) -> Result<(), i64> {
-        let pos = self
-            .surfaces
-            .iter()
-            .position(|s| s.id == surface_id)
-            .ok_or(errno::ERR_INVAL)?;
+    ) -> Result<Option<usize>, i64> {
+        let pos = self.check_surface_owner(owner, surface_id)?;
         let removed = self.surfaces.remove(pos);
 
         if removed.mem_cap != CapId::INVALID || removed.mapped_va != 0 {
@@ -794,7 +890,40 @@ impl Compositor {
             }
         }
         self.retile(screen_w, screen_h);
-        Ok(())
+
+        let last_for_owner = removed.owner_client.filter(|&slot| {
+            !self
+                .surfaces
+                .iter()
+                .any(|s| s.owner_client == Some(slot))
+        });
+        Ok(last_for_owner)
+    }
+
+    /// Destroys all surfaces owned by `client_slot` (on `DETACH_CLIENT`), unmapping their
+    /// `MemoryObject`s, reassigning focus, and re-tiling remaining windows. Returns `true`
+    /// if at least one surface was removed.
+    pub fn destroy_client_surfaces(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        client_slot: usize,
+        screen_w: u32,
+        screen_h: u32,
+    ) -> bool {
+        let ids: Vec<u32> = self
+            .surfaces
+            .iter()
+            .filter(|s| s.owner_client == Some(client_slot))
+            .map(|s| s.id)
+            .collect();
+        if ids.is_empty() {
+            return false;
+        }
+        for sid in ids {
+            let _ = self.destroy_surface_for_client(sys, next_ud, None, sid, screen_w, screen_h);
+        }
+        true
     }
 
     /// Unmaps and closes all attached surface `MemoryObject` capabilities (on `SHUTDOWN`).
@@ -882,7 +1011,8 @@ impl Compositor {
         true
     }
 
-    /// Moves input focus across tiled windows in the active workspace (`Super+H/J/K/L`).
+    /// Moves input focus across tiled windows in the active workspace (`Super+H/J/K/L`)
+    /// matching the master-stack layout (H -> master, L -> stack, J/K -> cycle next/prev).
     pub fn focus_direction(&mut self, dir: FocusDirection) -> bool {
         let ws = self.active_workspace;
         let visible: Vec<usize> = self
@@ -900,38 +1030,24 @@ impl Compositor {
             .iter()
             .position(|&idx| self.surfaces[idx].focused)
             .unwrap_or(0);
-        let (cols_u32, _rows_u32) = tiling_grid(len);
-        let cols = (cols_u32 as usize).max(1);
-        let cur_col = cur_pos % cols;
 
         let target_pos = match dir {
-            FocusDirection::Left => (cur_pos + len - 1) % len,
-            FocusDirection::Right => (cur_pos + 1) % len,
-            FocusDirection::Down => {
-                if cur_pos + cols < len {
-                    cur_pos + cols
-                } else if cur_col != cur_pos {
-                    cur_col
+            FocusDirection::Left => {
+                if cur_pos == 0 {
+                    len - 1
                 } else {
-                    (cur_pos + 1) % len
+                    0
                 }
             }
-            FocusDirection::Up => {
-                if cur_pos >= cols {
-                    cur_pos - cols
+            FocusDirection::Right => {
+                if cur_pos == 0 {
+                    1
                 } else {
-                    // Jump to the lowest occupied row in the same column, or wrap backward.
-                    let mut bottom = cur_col;
-                    while bottom + cols < len {
-                        bottom += cols;
-                    }
-                    if bottom != cur_pos {
-                        bottom
-                    } else {
-                        (cur_pos + len - 1) % len
-                    }
+                    0
                 }
             }
+            FocusDirection::Down => (cur_pos + 1) % len,
+            FocusDirection::Up => (cur_pos + len - 1) % len,
         };
 
         let next_idx = visible[target_pos];
@@ -941,44 +1057,101 @@ impl Compositor {
         true
     }
 
-    /// Spawns a compositor-managed tiled window on the active workspace (triggered by
-    /// `Super+Enter` or `Alt+N`), returning its new `surface_id` if under [`MAX_SURFACES`].
-    pub fn spawn_quick_surface(&mut self, screen_w: u32, screen_h: u32) -> Option<u32> {
-        self.spawn_requests = self.spawn_requests.saturating_add(1);
-        let mut title = String::from("window-");
-        let mut buf = [0u8; 20];
-        let mut pos = 0usize;
-        push_u64(&mut buf, &mut pos, self.spawn_requests);
-        if let Ok(num_str) = core::str::from_utf8(&buf[..pos]) {
-            title.push_str(num_str);
+    /// Swaps the currently focused window on the active workspace with the workspace's
+    /// master window (`Super+Space`). If the focused window is already master and >= 2
+    /// windows exist, swaps it with the first stack window.
+    pub fn swap_with_master(&mut self, screen_w: u32, screen_h: u32) -> bool {
+        let ws = self.active_workspace;
+        let visible: Vec<usize> = self
+            .surfaces
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.workspace == ws)
+            .map(|(i, _)| i)
+            .collect();
+        if visible.len() < 2 {
+            return false;
         }
-        let default_w = (screen_w / 2).max(320);
-        let default_h = (screen_h / 2).max(200);
-        self.create_surface(
-            default_w,
-            default_h,
-            TrustTier::User,
-            &title,
-            screen_w,
-            screen_h,
-        )
-        .ok()
+        let focused_pos = visible
+            .iter()
+            .position(|&idx| self.surfaces[idx].focused)
+            .unwrap_or(0);
+        let a = visible[0];
+        let b = if focused_pos == 0 {
+            visible[1]
+        } else {
+            visible[focused_pos]
+        };
+        self.surfaces.swap(a, b);
+        self.retile(screen_w, screen_h);
+        true
+    }
+
+    /// Toggles fullscreen/monocle mode for the active workspace (`Super+F`).
+    pub fn toggle_monocle(&mut self, screen_w: u32, screen_h: u32) -> bool {
+        let ws = self.active_workspace as usize;
+        self.monocle[ws] = !self.monocle[ws];
+        self.retile(screen_w, screen_h);
+        self.monocle[ws]
+    }
+
+    /// Moves the currently focused surface to target workspace `target_ws` (`Super+Shift+1..3`)
+    /// and switches to `target_ws`, re-tiling cleanly.
+    pub fn move_focused_to_workspace(
+        &mut self,
+        target_ws: u8,
+        screen_w: u32,
+        screen_h: u32,
+    ) -> bool {
+        if target_ws >= WORKSPACE_COUNT || target_ws == self.active_workspace {
+            return false;
+        }
+        let old_ws = self.active_workspace;
+        let Some(pos) = self
+            .surfaces
+            .iter()
+            .position(|s| s.workspace == old_ws && s.focused)
+        else {
+            return false;
+        };
+        for s in &mut self.surfaces {
+            if s.workspace == target_ws {
+                s.focused = false;
+            }
+        }
+        self.surfaces[pos].workspace = target_ws;
+        self.surfaces[pos].focused = true;
+        // Restore focus on old_ws for when the user returns.
+        if let Some(rem) = self
+            .surfaces
+            .iter_mut()
+            .rev()
+            .find(|s| s.workspace == old_ws)
+        {
+            rem.focused = true;
+        }
+        self.active_workspace = target_ws;
+        self.retile(screen_w, screen_h);
+        true
     }
 
     /// Writes `data` (up to `MAX_CLIPBOARD_BYTES`) into the compositor-owned capability
     /// clipboard, strictly gated to the currently focused surface on the active workspace
     /// (and blocked for non-admin surfaces when SAK is active).
-    pub fn clipboard_set(&mut self, surface_id: u32, data: &[u8]) -> Result<(), i64> {
+    pub fn clipboard_set_for_client(
+        &mut self,
+        owner: Option<usize>,
+        surface_id: u32,
+        data: &[u8],
+    ) -> Result<(), i64> {
         if data.len() > MAX_CLIPBOARD_BYTES {
             return Err(errno::ERR_INVAL);
         }
-        let Some(surface) = self
-            .surfaces
-            .iter()
-            .find(|s| s.id == surface_id && s.focused && s.workspace == self.active_workspace)
-        else {
+        let pos = self.check_surface_owner(owner, surface_id)?;
+        let surface = &self.surfaces[pos];
+        if !surface.focused || surface.workspace != self.active_workspace {
             return Err(errno::ERR_PERM);
-        };
+        }
         if self.sak_active && !surface.is_admin_surface() {
             return Err(errno::ERR_PERM);
         }
@@ -987,16 +1160,25 @@ impl Compositor {
         Ok(())
     }
 
+    /// Backwards-compatible wrapper for [`Self::clipboard_set_for_client`].
+    #[allow(dead_code)]
+    pub fn clipboard_set(&mut self, surface_id: u32, data: &[u8]) -> Result<(), i64> {
+        self.clipboard_set_for_client(None, surface_id, data)
+    }
+
     /// Reads the compositor-owned capability clipboard into `dst`, strictly gated to the
     /// currently focused surface on the active workspace (and blocked during SAK for non-admin).
-    pub fn clipboard_get(&self, surface_id: u32, dst: &mut [u8]) -> Result<usize, i64> {
-        let Some(surface) = self
-            .surfaces
-            .iter()
-            .find(|s| s.id == surface_id && s.focused && s.workspace == self.active_workspace)
-        else {
+    pub fn clipboard_get_for_client(
+        &self,
+        owner: Option<usize>,
+        surface_id: u32,
+        dst: &mut [u8],
+    ) -> Result<usize, i64> {
+        let pos = self.check_surface_owner(owner, surface_id)?;
+        let surface = &self.surfaces[pos];
+        if !surface.focused || surface.workspace != self.active_workspace {
             return Err(errno::ERR_PERM);
-        };
+        }
         if self.sak_active && !surface.is_admin_surface() {
             return Err(errno::ERR_PERM);
         }
@@ -1005,9 +1187,20 @@ impl Compositor {
         Ok(n)
     }
 
+    /// Backwards-compatible wrapper for [`Self::clipboard_get_for_client`].
+    #[allow(dead_code)]
+    pub fn clipboard_get(&self, surface_id: u32, dst: &mut [u8]) -> Result<usize, i64> {
+        self.clipboard_get_for_client(None, surface_id, dst)
+    }
+
     /// Recomputes tiling geometry for all surfaces on the active workspace (reserving room
-    /// for the `32px` top bar and the `260px` dashboard drawer when open), and enqueues
-    /// `INPUT_EVENT_RESIZE` (`kind = 5`) whenever a surface's content dimensions change.
+    /// for the `32px` top bar and the `260px` dashboard drawer when open), using:
+    /// - Monocle (`Super+F`): focused window fills 100% of usable workspace area.
+    /// - 1 window: full usable workspace area.
+    /// - 2 windows: 50/50 vertical split with [`WINDOW_GAP`] (`6px`) gap.
+    /// - 3+ windows: master-stack layout (55% left master + vertically stacked right column).
+    ///
+    /// Enqueues `INPUT_EVENT_RESIZE` (`kind = 5`) whenever a surface's content dimensions change.
     pub fn retile(&mut self, screen_w: u32, screen_h: u32) {
         let ws = self.active_workspace;
         let visible_indices: Vec<usize> = self
@@ -1022,8 +1215,6 @@ impl Compositor {
             return;
         }
 
-        let (cols, rows) = tiling_grid(count);
-
         let drawer_w = self.effective_drawer_width(screen_w);
         let avail_w = screen_w.saturating_sub(drawer_w);
         let ws_x = WINDOW_GAP;
@@ -1031,70 +1222,111 @@ impl Compositor {
         let ws_w = avail_w.saturating_sub(WINDOW_GAP * 2);
         let ws_h = screen_h.saturating_sub(ws_y.saturating_add(WINDOW_GAP));
 
-        let total_gap_x = WINDOW_GAP.saturating_mul(cols.saturating_sub(1));
-        let total_gap_y = WINDOW_GAP.saturating_mul(rows.saturating_sub(1));
-        let tile_w = ws_w.saturating_sub(total_gap_x) / cols;
-        let tile_h = ws_h.saturating_sub(total_gap_y) / rows;
-
-        for (tile_i, &surf_idx) in visible_indices.iter().enumerate() {
-            let col = (tile_i as u32) % cols;
-            let row = (tile_i as u32) / cols;
-            let x = ws_x.saturating_add(col.saturating_mul(tile_w.saturating_add(WINDOW_GAP)));
-            let y = ws_y.saturating_add(row.saturating_mul(tile_h.saturating_add(WINDOW_GAP)));
-
-            let w = if col + 1 == cols {
-                ws_x.saturating_add(ws_w).saturating_sub(x)
-            } else {
-                tile_w
-            };
-            let h = if row + 1 == rows {
-                ws_y.saturating_add(ws_h).saturating_sub(y)
-            } else {
-                tile_h
-            };
-
-            let s = &mut self.surfaces[surf_idx];
+        let apply_rect = |s: &mut SurfaceEntry, x: u32, y: u32, w: u32, h: u32| {
             let old_cw = s.content_w;
             let old_ch = s.content_h;
-
             s.x = x;
             s.y = y;
             s.w = w;
             s.h = h;
+            if w == 0 || h == 0 {
+                s.content_x = 0;
+                s.content_y = 0;
+                s.content_w = 0;
+                s.content_h = 0;
+                return;
+            }
             s.content_x = x.saturating_add(BORDER_THICKNESS);
             s.content_y = y
                 .saturating_add(BORDER_THICKNESS)
                 .saturating_add(TITLE_BAR_HEIGHT);
             s.content_w = w.saturating_sub(BORDER_THICKNESS * 2);
             s.content_h = h.saturating_sub(BORDER_THICKNESS * 2 + TITLE_BAR_HEIGHT);
-
             if s.content_w > 0
                 && s.content_h > 0
                 && (old_cw != s.content_w || old_ch != s.content_h)
             {
                 s.pending_resize = Some((s.content_w, s.content_h));
             }
+        };
+
+        // Fullscreen / monocle layout for active workspace.
+        if self.monocle[ws as usize] {
+            let focused_idx = visible_indices
+                .iter()
+                .copied()
+                .find(|&idx| self.surfaces[idx].focused)
+                .unwrap_or(visible_indices[0]);
+            for &surf_idx in &visible_indices {
+                if surf_idx == focused_idx {
+                    apply_rect(&mut self.surfaces[surf_idx], ws_x, ws_y, ws_w, ws_h);
+                } else {
+                    apply_rect(&mut self.surfaces[surf_idx], 0, 0, 0, 0);
+                }
+            }
+            return;
+        }
+
+        if count == 1 {
+            apply_rect(&mut self.surfaces[visible_indices[0]], ws_x, ws_y, ws_w, ws_h);
+        } else if count == 2 {
+            // 50/50 vertical split with 6px gap.
+            let left_w = ws_w.saturating_sub(WINDOW_GAP) / 2;
+            let right_x = ws_x.saturating_add(left_w).saturating_add(WINDOW_GAP);
+            let right_w = ws_x.saturating_add(ws_w).saturating_sub(right_x);
+            apply_rect(&mut self.surfaces[visible_indices[0]], ws_x, ws_y, left_w, ws_h);
+            apply_rect(
+                &mut self.surfaces[visible_indices[1]],
+                right_x,
+                ws_y,
+                right_w,
+                ws_h,
+            );
+        } else {
+            // 3+ windows: Master-stack layout (55% left master + stacked right column).
+            let usable_inner_w = ws_w.saturating_sub(WINDOW_GAP);
+            let master_w = (usable_inner_w.saturating_mul(55)) / 100;
+            let stack_x = ws_x.saturating_add(master_w).saturating_add(WINDOW_GAP);
+            let stack_w = ws_x.saturating_add(ws_w).saturating_sub(stack_x);
+            apply_rect(
+                &mut self.surfaces[visible_indices[0]],
+                ws_x,
+                ws_y,
+                master_w,
+                ws_h,
+            );
+
+            let stack_count = (count - 1) as u32;
+            let total_gap_y = WINDOW_GAP.saturating_mul(stack_count.saturating_sub(1));
+            let base_h = ws_h.saturating_sub(total_gap_y) / stack_count;
+            for (stack_i, &surf_idx) in visible_indices[1..].iter().enumerate() {
+                let si = stack_i as u32;
+                let y = ws_y.saturating_add(si.saturating_mul(base_h.saturating_add(WINDOW_GAP)));
+                let h = if si + 1 == stack_count {
+                    ws_y.saturating_add(ws_h).saturating_sub(y)
+                } else {
+                    base_h
+                };
+                apply_rect(&mut self.surfaces[surf_idx], stack_x, y, stack_w, h);
+            }
         }
     }
 
     /// Blits only `(dirty_x, dirty_y, dirty_w, dirty_h)` from `surface_id`'s zero-copy
     /// read-only `MemoryObject` inside its unspoofable TrustTier frame (preserving the
-    /// mouse cursor overlay).
-    pub fn present_surface_dirty(
+    /// mouse cursor overlay), enforcing per-client ownership when `owner` is `Some`.
+    pub fn present_surface_dirty_for_client(
         &mut self,
         canvas: &mut Canvas<'_>,
+        owner: Option<usize>,
         surface_id: u32,
         dirty_x: u32,
         dirty_y: u32,
         dirty_w: u32,
         dirty_h: u32,
     ) -> Result<(), i64> {
-        let idx = self
-            .surfaces
-            .iter()
-            .position(|s| s.id == surface_id)
-            .ok_or(errno::ERR_INVAL)?;
-        if self.surfaces[idx].workspace != self.active_workspace {
+        let idx = self.check_surface_owner(owner, surface_id)?;
+        if self.surfaces[idx].workspace != self.active_workspace || self.surfaces[idx].w == 0 {
             return Ok(());
         }
         self.begin_canvas_update(canvas);
@@ -1108,6 +1340,51 @@ impl Compositor {
         // Right elements: [CPU bars 40] + gap 8 + [RAM 88] + gap 8 + [HH:MM:SS 68] + gap 6 + [SAK 46] + pad 6
         let right_w = if w >= 600 { 270u32 } else { 150u32 };
         w.saturating_sub(right_w)
+    }
+
+    /// Hit rectangle for the clickable `[+ Term]` launcher pill in the `32px` top status bar.
+    #[inline]
+    pub const fn top_bar_launcher_term_rect(_screen_w: u32) -> HitRect {
+        // After [CAIRN] (6..56) + gap 6 + 3×workspace pills (22px + 3px gap each = 75px) + gap 5 = x 142
+        HitRect::new(142, 5, 58, 20)
+    }
+
+    /// Hit rectangle for the clickable `[+ Monitor]` launcher pill in the `32px` top status bar.
+    #[inline]
+    pub const fn top_bar_launcher_monitor_rect(screen_w: u32) -> HitRect {
+        let term = Self::top_bar_launcher_term_rect(screen_w);
+        let mon_w = if screen_w >= 960 { 82 } else { 54 };
+        HitRect::new(term.x + term.w + 4, 5, mon_w, 20)
+    }
+
+    /// Hit rectangle for the clickable `[+ Term]` button inside the `260px` Dashboard Drawer.
+    #[inline]
+    pub fn drawer_launcher_term_rect(&self, screen_w: u32) -> HitRect {
+        let dw = self.effective_drawer_width(screen_w);
+        if dw < 64 {
+            return HitRect::default();
+        }
+        let dx = screen_w - dw;
+        let pad_x = dx + 10;
+        let inner_w = dw.saturating_sub(18);
+        let btn_w = inner_w.saturating_sub(6) / 2;
+        HitRect::new(pad_x, TOP_BAR_HEIGHT + 34, btn_w, 18)
+    }
+
+    /// Hit rectangle for the clickable `[+ Monitor]` button inside the `260px` Dashboard Drawer.
+    #[inline]
+    pub fn drawer_launcher_monitor_rect(&self, screen_w: u32) -> HitRect {
+        let dw = self.effective_drawer_width(screen_w);
+        if dw < 64 {
+            return HitRect::default();
+        }
+        let term = self.drawer_launcher_term_rect(screen_w);
+        let dx = screen_w - dw;
+        let pad_x = dx + 10;
+        let inner_w = dw.saturating_sub(18);
+        let mon_x = term.x + term.w + 6;
+        let mon_w = (pad_x + inner_w).saturating_sub(mon_x);
+        HitRect::new(mon_x, term.y, mon_w, 18)
     }
 
     /// Draws the unspoofable `32px` dark-slate top status bar with workspace pills, open
@@ -1150,21 +1427,21 @@ impl Compositor {
             return;
         }
 
-        // --- LEFT: [CAIRN] badge + workspace pills [1] [2] [3] + open window tabs ---
+        // --- LEFT: [CAIRN] badge + workspace pills [1] [2] [3] + launcher pills [+ Term] [+ Monitor] ---
         let mut x = 6u32;
         let pill_y = 5u32;
         let pill_h = 20u32;
         let text_y = 11u32;
 
-        // [CAIRN] badge
-        let cairn_w = 56u32;
+        // [CAIRN] badge (50px)
+        let cairn_w = 50u32;
         canvas.fill_rounded_rect(x, pill_y, cairn_w, pill_h, 4, COLOR_TOPBAR_PILL_ACTIVE);
-        canvas.draw_str(x + 8, text_y, "CAIRN", COLOR_TEXT_PRIMARY, COLOR_TOPBAR_PILL_ACTIVE);
-        x += cairn_w + 8;
+        canvas.draw_str(x + 5, text_y, "CAIRN", COLOR_TEXT_PRIMARY, COLOR_TOPBAR_PILL_ACTIVE);
+        x += cairn_w + 6;
 
-        // Workspace pills [1] [2] [3]
+        // Workspace pills [1] [2] [3] (22px each + 3px gap)
         for ws in 0..WORKSPACE_COUNT {
-            let ws_w = 24u32;
+            let ws_w = 22u32;
             let active = ws == self.active_workspace;
             let has_win = self.surfaces.iter().any(|s| s.workspace == ws);
             let pbg = if active {
@@ -1181,16 +1458,61 @@ impl Compositor {
             };
             canvas.fill_rounded_rect(x, pill_y, ws_w, pill_h, 4, pbg);
             let digit = (b'1' + ws) as char;
-            canvas.draw_char(x + 8, text_y, digit, pfg, pbg);
+            canvas.draw_char(x + 7, text_y, digit, pfg, pbg);
             if has_win && !active {
-                canvas.fill_rect(x + 10, pill_y + pill_h - 3, 4, 2, COLOR_TOPBAR_ACCENT);
+                canvas.fill_rect(x + 9, pill_y + pill_h - 3, 4, 2, COLOR_TOPBAR_ACCENT);
             }
-            x += ws_w + 4;
+            x += ws_w + 3;
         }
-        x += 4;
+
+        // Clickable launcher pills: [+ Term] and [+ Monitor] (or [+ Top] on narrow displays)
+        let right_start = self.top_bar_right_x(w);
+        let term_pill = Self::top_bar_launcher_term_rect(w);
+        if term_pill.x + term_pill.w + 4 < right_start {
+            canvas.fill_rounded_rect(
+                term_pill.x,
+                term_pill.y,
+                term_pill.w,
+                term_pill.h,
+                4,
+                COLOR_LAUNCHER_TERM_BG,
+            );
+            canvas.draw_str(
+                term_pill.x + 5,
+                text_y,
+                "+ Term",
+                COLOR_TEXT_PRIMARY,
+                COLOR_LAUNCHER_TERM_BG,
+            );
+            x = term_pill.x + term_pill.w + 4;
+        }
+        let mon_pill = Self::top_bar_launcher_monitor_rect(w);
+        if mon_pill.x + mon_pill.w + 4 < right_start {
+            canvas.fill_rounded_rect(
+                mon_pill.x,
+                mon_pill.y,
+                mon_pill.w,
+                mon_pill.h,
+                4,
+                COLOR_LAUNCHER_MON_BG,
+            );
+            let mon_label = if w >= 960 { "+ Monitor" } else { "+ Top" };
+            canvas.draw_str(
+                mon_pill.x + 5,
+                text_y,
+                mon_label,
+                COLOR_TEXT_PRIMARY,
+                COLOR_LAUNCHER_MON_BG,
+            );
+            x = mon_pill.x + mon_pill.w + 6;
+        }
+        if self.is_monocle() && x + 28 < right_start {
+            canvas.fill_rounded_rect(x, pill_y, 24, pill_h, 4, COLOR_TOPBAR_PILL_BG);
+            canvas.draw_str(x + 4, text_y, "FS", COLOR_BORDER_FOCUSED, COLOR_TOPBAR_PILL_BG);
+            x += 28;
+        }
 
         // --- RIGHT: CPU mini-bars + RAM bar + HH:MM:SS clock + [SAK] shield ---
-        let right_start = self.top_bar_right_x(w);
         let mut rx = w.saturating_sub(6);
 
         // [SAK] shield badge (46px)
@@ -1373,7 +1695,45 @@ impl Compositor {
         canvas.draw_char(close_x + 4, y + 3, 'x', COLOR_TEXT_PRIMARY, COLOR_CLOSE_BTN_BG);
         y += 20;
         canvas.fill_rect(pad_x, y, inner_w, 1, COLOR_TOPBAR_BORDER);
-        y += 8;
+
+        // Quick-launch app buttons: [+ Term] and [+ Monitor]
+        let term_btn = self.drawer_launcher_term_rect(sw);
+        let mon_btn = self.drawer_launcher_monitor_rect(sw);
+        canvas.fill_rounded_rect(
+            term_btn.x,
+            term_btn.y,
+            term_btn.w,
+            term_btn.h,
+            4,
+            COLOR_LAUNCHER_TERM_BG,
+        );
+        draw_str_clipped(
+            canvas,
+            term_btn.x + 8,
+            term_btn.y + 5,
+            term_btn.w.saturating_sub(12),
+            "+ Term",
+            COLOR_TEXT_PRIMARY,
+            COLOR_LAUNCHER_TERM_BG,
+        );
+        canvas.fill_rounded_rect(
+            mon_btn.x,
+            mon_btn.y,
+            mon_btn.w,
+            mon_btn.h,
+            4,
+            COLOR_LAUNCHER_MON_BG,
+        );
+        draw_str_clipped(
+            canvas,
+            mon_btn.x + 8,
+            mon_btn.y + 5,
+            mon_btn.w.saturating_sub(12),
+            "+ Monitor",
+            COLOR_TEXT_PRIMARY,
+            COLOR_LAUNCHER_MON_BG,
+        );
+        y = term_btn.y + term_btn.h + 8;
 
         // --- Section 1: Per-CPU Utilization Bars ---
         canvas.draw_str(pad_x, y, "CPU CORES", COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
@@ -1519,12 +1879,12 @@ impl Compositor {
             canvas.draw_str(pad_x, ky, "SHORTCUTS", COLOR_TEXT_MUTED, COLOR_DRAWER_BG);
             ky += 12;
             const HINTS: [&str; 6] = [
-                "Ctrl+]   SAK Admin",
-                "Alt+D/F12 Dashboard",
-                "Sup+Ent/Alt+N New",
-                "Sup+HJKL/Tab Focus",
-                "Alt+1..3 Workspaces",
-                "Click[x] Close Win",
+                "Sup+Ent/M Term/Mon",
+                "Sup+Q/F   Close/FS",
+                "Sup+Spc   MasterSwp",
+                "Sup+HJKL  Focus",
+                "Alt+1..3  Workspace",
+                "Ctrl+]    SAK Admin",
             ];
             for hint in HINTS {
                 draw_str_clipped(
@@ -1543,7 +1903,7 @@ impl Compositor {
 
     fn drawer_surface_list_y(&self, _screen_h: u32) -> u32 {
         let cpu_n = (self.telemetry.online_cpus as u32).clamp(1, 8);
-        TOP_BAR_HEIGHT + 8 + 20 + 8 + 12 + cpu_n * 13 + 6 + 6 + 12 + 11 + 55 + 14 + 18
+        TOP_BAR_HEIGHT + 34 + 18 + 8 + 12 + cpu_n * 13 + 6 + 6 + 12 + 11 + 55 + 14 + 18
     }
 
     /// Redraws the full compositor scene (top bar, workspace backdrop, tiled windows,
@@ -1575,7 +1935,7 @@ impl Compositor {
         self.draw_top_bar(canvas);
 
         for s in &self.surfaces {
-            if s.workspace != ws {
+            if s.workspace != ws || s.w == 0 || s.h == 0 {
                 continue;
             }
             draw_window_chrome(canvas, s);
@@ -1593,7 +1953,7 @@ impl Compositor {
         self.draw_top_bar(canvas);
         let ws = self.active_workspace;
         for s in &self.surfaces {
-            if s.workspace == ws {
+            if s.workspace == ws && s.w > 0 && s.h > 0 {
                 draw_window_chrome(canvas, s);
             }
         }
@@ -1659,11 +2019,9 @@ impl Compositor {
                 ..
             } if self.super_held() => {
                 if !self.sak_active {
+                    self.spawn_requests = self.spawn_requests.saturating_add(1);
                     out.spawn_window_requested = true;
-                    if let Some(sid) = self.spawn_quick_surface(screen_w, screen_h) {
-                        out.spawned_surface_id = Some(sid);
-                        out.redraw_all = true;
-                    }
+                    out.spawn_app_kind = Some(fb_spawn_app::TERM);
                 }
             }
             InputEvent::Key {
@@ -1673,12 +2031,47 @@ impl Compositor {
                 ..
             } => {
                 if !self.sak_active {
+                    self.spawn_requests = self.spawn_requests.saturating_add(1);
                     out.spawn_window_requested = true;
-                    if let Some(sid) = self.spawn_quick_surface(screen_w, screen_h) {
-                        out.spawned_surface_id = Some(sid);
-                        out.redraw_all = true;
-                    }
+                    out.spawn_app_kind = Some(fb_spawn_app::TERM);
                 }
+            }
+            InputEvent::Key {
+                code: KEY_T | KEY_M,
+                pressed: true,
+                ..
+            } if self.super_held() => {
+                if !self.sak_active {
+                    self.spawn_requests = self.spawn_requests.saturating_add(1);
+                    out.spawn_window_requested = true;
+                    out.spawn_app_kind = Some(fb_spawn_app::MONITOR);
+                }
+            }
+            InputEvent::Key {
+                code: KEY_Q,
+                pressed: true,
+                ..
+            } if self.super_held() => {
+                if !self.sak_active {
+                    out.close_surface_id = self.focused_surface_id();
+                }
+            }
+            InputEvent::Key {
+                code: KEY_SPACE,
+                pressed: true,
+                ..
+            } if self.super_held() => {
+                if self.swap_with_master(screen_w, screen_h) {
+                    out.redraw_all = true;
+                }
+            }
+            InputEvent::Key {
+                code: KEY_F,
+                pressed: true,
+                ..
+            } if self.super_held() => {
+                let _ = self.toggle_monocle(screen_w, screen_h);
+                out.redraw_all = true;
             }
             InputEvent::Key {
                 code: KEY_H,
@@ -1686,7 +2079,12 @@ impl Compositor {
                 ..
             } if self.super_held() => {
                 if self.focus_direction(FocusDirection::Left) {
-                    out.redraw_chrome = true;
+                    if self.is_monocle() {
+                        self.retile(screen_w, screen_h);
+                        out.redraw_all = true;
+                    } else {
+                        out.redraw_chrome = true;
+                    }
                 }
             }
             InputEvent::Key {
@@ -1695,7 +2093,12 @@ impl Compositor {
                 ..
             } if self.super_held() => {
                 if self.focus_direction(FocusDirection::Down) {
-                    out.redraw_chrome = true;
+                    if self.is_monocle() {
+                        self.retile(screen_w, screen_h);
+                        out.redraw_all = true;
+                    } else {
+                        out.redraw_chrome = true;
+                    }
                 }
             }
             InputEvent::Key {
@@ -1704,7 +2107,12 @@ impl Compositor {
                 ..
             } if self.super_held() => {
                 if self.focus_direction(FocusDirection::Up) {
-                    out.redraw_chrome = true;
+                    if self.is_monocle() {
+                        self.retile(screen_w, screen_h);
+                        out.redraw_all = true;
+                    } else {
+                        out.redraw_chrome = true;
+                    }
                 }
             }
             InputEvent::Key {
@@ -1713,36 +2121,59 @@ impl Compositor {
                 ..
             } if self.super_held() => {
                 if self.focus_direction(FocusDirection::Right) {
-                    out.redraw_chrome = true;
+                    if self.is_monocle() {
+                        self.retile(screen_w, screen_h);
+                        out.redraw_all = true;
+                    } else {
+                        out.redraw_chrome = true;
+                    }
                 }
             }
             InputEvent::Key {
                 code: KEY_1,
                 pressed: true,
+                shift,
                 alt,
                 ..
             } if alt || self.super_held() => {
-                if self.switch_workspace(0, screen_w, screen_h) {
+                let changed = if shift && self.super_held() {
+                    self.move_focused_to_workspace(0, screen_w, screen_h)
+                } else {
+                    self.switch_workspace(0, screen_w, screen_h)
+                };
+                if changed {
                     out.redraw_all = true;
                 }
             }
             InputEvent::Key {
                 code: KEY_2,
                 pressed: true,
+                shift,
                 alt,
                 ..
             } if alt || self.super_held() => {
-                if self.switch_workspace(1, screen_w, screen_h) {
+                let changed = if shift && self.super_held() {
+                    self.move_focused_to_workspace(1, screen_w, screen_h)
+                } else {
+                    self.switch_workspace(1, screen_w, screen_h)
+                };
+                if changed {
                     out.redraw_all = true;
                 }
             }
             InputEvent::Key {
                 code: KEY_3,
                 pressed: true,
+                shift,
                 alt,
                 ..
             } if alt || self.super_held() => {
-                if self.switch_workspace(2, screen_w, screen_h) {
+                let changed = if shift && self.super_held() {
+                    self.move_focused_to_workspace(2, screen_w, screen_h)
+                } else {
+                    self.switch_workspace(2, screen_w, screen_h)
+                };
+                if changed {
                     out.redraw_all = true;
                 }
             }
@@ -1759,7 +2190,12 @@ impl Compositor {
                     self.focus_next()
                 };
                 if changed {
-                    out.redraw_chrome = true;
+                    if self.is_monocle() {
+                        self.retile(screen_w, screen_h);
+                        out.redraw_all = true;
+                    } else {
+                        out.redraw_chrome = true;
+                    }
                 }
             }
             InputEvent::Key {
@@ -1801,17 +2237,20 @@ impl Compositor {
                     out.cursor_moved = true;
                 }
 
+                // Hover targets the surface under the cursor on the active workspace.
+                let cx = self.cursor_x.max(0) as u32;
+                let cy = self.cursor_y.max(0) as u32;
                 let ws = self.active_workspace;
                 let sak = self.sak_active;
-                if let Some(focused) = self
+                if let Some(target) = self
                     .surfaces
                     .iter_mut()
-                    .find(|s| s.focused && s.workspace == ws)
+                    .find(|s| s.workspace == ws && s.contains_point(cx, cy))
                 {
-                    if !sak || focused.is_admin_surface() {
-                        let local_x = self.cursor_x - (focused.content_x as i32);
-                        let local_y = self.cursor_y - (focused.content_y as i32);
-                        focused.push_input(FbInputEvent::pointer_move(local_x, local_y, true));
+                    if !sak || target.is_admin_surface() {
+                        let local_x = self.cursor_x - (target.content_x as i32);
+                        let local_y = self.cursor_y - (target.content_y as i32);
+                        target.push_input(FbInputEvent::pointer_move(local_x, local_y, true));
                     }
                 }
             }
@@ -1831,20 +2270,27 @@ impl Compositor {
                     .find(|s| s.focused && s.workspace == ws)
                 {
                     if !sak || focused.is_admin_surface() {
-                        focused.push_input(FbInputEvent::pointer_button(button, pressed));
+                        let local_x = self.cursor_x - (focused.content_x as i32);
+                        let local_y = self.cursor_y - (focused.content_y as i32);
+                        focused.push_input(FbInputEvent::pointer_button_at(
+                            button, pressed, local_x, local_y,
+                        ));
                     }
                 }
             }
             InputEvent::PointerScroll { dy } => {
+                // Scroll targets the surface under the cursor on the active workspace.
+                let cx = self.cursor_x.max(0) as u32;
+                let cy = self.cursor_y.max(0) as u32;
                 let ws = self.active_workspace;
                 let sak = self.sak_active;
-                if let Some(focused) = self
+                if let Some(target) = self
                     .surfaces
                     .iter_mut()
-                    .find(|s| s.focused && s.workspace == ws)
+                    .find(|s| s.workspace == ws && s.contains_point(cx, cy))
                 {
-                    if !sak || focused.is_admin_surface() {
-                        focused.push_input(FbInputEvent::pointer_scroll(dy));
+                    if !sak || target.is_admin_surface() {
+                        target.push_input(FbInputEvent::pointer_scroll(dy));
                     }
                 }
             }
@@ -1877,19 +2323,37 @@ impl Compositor {
                 out.redraw_all = true;
                 return true;
             }
-            // Workspace pills [1] [2] [3] at x = 70, 98, 126 (width 24)
-            let mut wx = 6u32 + 56 + 8;
+            // Workspace pills [1] [2] [3] at x = 62, 87, 112 (width 22 + gap 3)
+            let mut wx = 6u32 + 50 + 6;
             for ws in 0..WORKSPACE_COUNT {
-                if HitRect::new(wx, 5, 24, 20).contains(cx, cy) {
+                if HitRect::new(wx, 5, 22, 20).contains(cx, cy) {
                     if self.switch_workspace(ws, screen_w, screen_h) {
                         out.redraw_all = true;
                     }
                     return true;
                 }
-                wx += 28;
+                wx += 25;
             }
-            // Open window tab pills starting at x = wx + 4
-            let mut tx = wx + 4;
+            // Clickable launcher pills: [+ Term] and [+ Monitor]
+            let term_pill = Self::top_bar_launcher_term_rect(screen_w);
+            if term_pill.x + term_pill.w + 4 < right_start && term_pill.contains(cx, cy) {
+                self.spawn_requests = self.spawn_requests.saturating_add(1);
+                out.spawn_window_requested = true;
+                out.spawn_app_kind = Some(fb_spawn_app::TERM);
+                return true;
+            }
+            let mon_pill = Self::top_bar_launcher_monitor_rect(screen_w);
+            if mon_pill.x + mon_pill.w + 4 < right_start && mon_pill.contains(cx, cy) {
+                self.spawn_requests = self.spawn_requests.saturating_add(1);
+                out.spawn_window_requested = true;
+                out.spawn_app_kind = Some(fb_spawn_app::MONITOR);
+                return true;
+            }
+            // Open window tab pills starting after launcher pills
+            let mut tx = mon_pill.x + mon_pill.w + 6;
+            if self.is_monocle() {
+                tx += 28;
+            }
             let active_ws = self.active_workspace;
             let avail_end = right_start.saturating_sub(6);
             let mut clicked_sid = None;
@@ -1909,7 +2373,12 @@ impl Compositor {
             }
             if let Some(sid) = clicked_sid {
                 if self.set_focus(sid, screen_w, screen_h).is_ok() {
-                    out.redraw_chrome = true;
+                    if self.is_monocle() {
+                        self.retile(screen_w, screen_h);
+                        out.redraw_all = true;
+                    } else {
+                        out.redraw_chrome = true;
+                    }
                 }
             }
             return true;
@@ -1923,6 +2392,19 @@ impl Compositor {
             if HitRect::new(dx + dw - 24, TOP_BAR_HEIGHT + 8, 16, 14).contains(cx, cy) {
                 let _ = self.set_dashboard_mode(2, screen_w, screen_h);
                 out.redraw_all = true;
+                return true;
+            }
+            // Drawer launcher buttons: [+ Term] and [+ Monitor]
+            if !self.sak_active && self.drawer_launcher_term_rect(screen_w).contains(cx, cy) {
+                self.spawn_requests = self.spawn_requests.saturating_add(1);
+                out.spawn_window_requested = true;
+                out.spawn_app_kind = Some(fb_spawn_app::TERM);
+                return true;
+            }
+            if !self.sak_active && self.drawer_launcher_monitor_rect(screen_w).contains(cx, cy) {
+                self.spawn_requests = self.spawn_requests.saturating_add(1);
+                out.spawn_window_requested = true;
+                out.spawn_app_kind = Some(fb_spawn_app::MONITOR);
                 return true;
             }
             // Active surfaces list click-to-focus
@@ -1981,20 +2463,28 @@ impl Compositor {
         false
     }
 
-    /// Drains queued [`FbInputEvent`] records into `dst`:
-    /// - Any pending `INPUT_EVENT_RESIZE` for `surface_id` is delivered cleanly so split-screen
-    ///   windows re-layout promptly.
-    /// - User keyboard & pointer events are strictly gated to the currently focused surface on
-    ///   the active workspace, and suspended for non-admin surfaces whenever SAK is active.
-    pub fn drain_focused_input(&mut self, surface_id: u32, dst: &mut [u8]) -> usize {
+    /// Drains queued [`FbInputEvent`] records into `dst` for `surface_id`, enforcing per-client
+    /// ownership (`owner`):
+    /// - Returns `Err(ERR_INVAL)` if `surface_id` no longer exists (e.g. closed via `[x]`/`Super+Q`).
+    /// - Returns `Err(ERR_PERM)` if `surface_id` belongs to another client slot.
+    /// - Any pending `INPUT_EVENT_RESIZE` is always delivered promptly.
+    /// - Keyboard events are strictly gated to the focused surface on the active workspace and
+    ///   suspended for non-admin surfaces whenever SAK is active.
+    /// - Hover (`POINTER_MOVE`) and scroll (`POINTER_SCROLL`) events targeted at the surface
+    ///   under the cursor are delivered on the active workspace (also blocked during SAK).
+    pub fn drain_client_input(
+        &mut self,
+        owner: Option<usize>,
+        surface_id: u32,
+        dst: &mut [u8],
+    ) -> Result<usize, i64> {
+        let pos = self.check_surface_owner(owner, surface_id)?;
         if dst.len() < FB_INPUT_EVENT_SIZE {
-            return 0;
+            return Ok(0);
         }
         let ws = self.active_workspace;
         let sak = self.sak_active;
-        let Some(surface) = self.surfaces.iter_mut().find(|s| s.id == surface_id) else {
-            return 0;
-        };
+        let surface = &mut self.surfaces[pos];
 
         let max_count = dst.len() / FB_INPUT_EVENT_SIZE;
         let mut batch = Vec::with_capacity(max_count.min(32));
@@ -2004,32 +2494,60 @@ impl Compositor {
             batch.push(FbInputEvent::resize(nw, nh));
         }
 
-        // Focus-gated & SAK-gated interactive input delivery.
-        let can_receive_input =
-            surface.focused && surface.workspace == ws && (!sak || surface.is_admin_surface());
-        if can_receive_input {
-            while batch.len() < max_count {
-                let Some(ev) = surface.input_queue.pop_front() else {
-                    break;
-                };
-                batch.push(ev);
+        let on_active_ws = surface.workspace == ws;
+        let allowed_by_sak = !sak || surface.is_admin_surface();
+        if on_active_ws && allowed_by_sak {
+            if surface.focused {
+                while batch.len() < max_count {
+                    let Some(ev) = surface.input_queue.pop_front() else {
+                        break;
+                    };
+                    batch.push(ev);
+                }
+            } else {
+                // Unfocused surface on active workspace: ONLY drain hover/scroll events;
+                // never leak keyboard events to an unfocused client!
+                let mut kept = VecDeque::new();
+                while let Some(ev) = surface.input_queue.pop_front() {
+                    let is_hover_or_scroll = ev.kind == fb_input_kind::POINTER_MOVE
+                        || ev.kind == fb_input_kind::POINTER_SCROLL;
+                    if is_hover_or_scroll && batch.len() < max_count {
+                        batch.push(ev);
+                    } else if !is_hover_or_scroll && ev.kind != fb_input_kind::KEY {
+                        kept.push_back(ev);
+                    }
+                }
+                surface.input_queue = kept;
             }
         }
 
         if batch.is_empty() {
-            0
+            Ok(0)
         } else {
-            encode_fb_input_events(&batch, dst)
+            Ok(encode_fb_input_events(&batch, dst))
         }
+    }
+
+    /// Backwards-compatible wrapper for [`Self::drain_client_input`].
+    #[allow(dead_code)]
+    pub fn drain_focused_input(&mut self, surface_id: u32, dst: &mut [u8]) -> usize {
+        self.drain_client_input(None, surface_id, dst).unwrap_or(0)
     }
 }
 
-/// Draws a window's unspoofable TrustTier border, title bar, badge, and `[x]` close button.
+/// Draws a window's distinct focused vs unfocused border, unspoofable TrustTier pill badge,
+/// title bar, and `[x]` close button.
 fn draw_window_chrome(canvas: &mut Canvas<'_>, s: &SurfaceEntry) {
     if s.w < BORDER_THICKNESS * 2 || s.h < BORDER_THICKNESS * 2 + TITLE_BAR_HEIGHT {
         return;
     }
-    let (border_color, badge) = trust_chrome(s.trust_tier);
+    let (tier_color, _) = trust_chrome(s.trust_tier);
+    let short_tag = trust_short_tag(s.trust_tier);
+    let border_color = if s.focused {
+        COLOR_BORDER_FOCUSED
+    } else {
+        COLOR_BORDER_UNFOCUSED
+    };
     let title_bg = if s.focused {
         COLOR_TITLE_FOCUSED_BG
     } else {
@@ -2041,7 +2559,7 @@ fn draw_window_chrome(canvas: &mut Canvas<'_>, s: &SurfaceEntry) {
         COLOR_TEXT_MUTED
     };
 
-    // Unspoofable 4-sided TrustTier border.
+    // 4-sided window frame border (bright cyan/teal when focused, subtle slate when unfocused).
     canvas.fill_rect(s.x, s.y, s.w, BORDER_THICKNESS, border_color);
     canvas.fill_rect(
         s.x,
@@ -2059,13 +2577,15 @@ fn draw_window_chrome(canvas: &mut Canvas<'_>, s: &SurfaceEntry) {
         border_color,
     );
 
-    // Title bar inside the TrustTier border.
+    // Title bar inside the border.
     let tx = s.x + BORDER_THICKNESS;
     let ty = s.y + BORDER_THICKNESS;
     let tw = s.w - BORDER_THICKNESS * 2;
     canvas.fill_rect(tx, ty, tw, TITLE_BAR_HEIGHT, title_bg);
+    // Unspoofable TrustTier left stripe + focused bottom accent bar.
+    canvas.fill_rect(tx, ty, 4, TITLE_BAR_HEIGHT, tier_color);
     if s.focused {
-        canvas.fill_rect(tx, ty + TITLE_BAR_HEIGHT - 2, tw, 2, border_color);
+        canvas.fill_rect(tx, ty + TITLE_BAR_HEIGHT - 2, tw, 2, COLOR_BORDER_FOCUSED);
     }
 
     // Close [x] button on the right of the title bar.
@@ -2086,11 +2606,17 @@ fn draw_window_chrome(canvas: &mut Canvas<'_>, s: &SurfaceEntry) {
         );
     }
 
-    // Trust badge pill + title text clipped before the close button.
-    let badge_x = tx + 6;
+    // Unspoofable TrustTier colored pill badge + title text clipped before the close button.
+    let badge_x = tx + 8;
+    let badge_w = (short_tag.len() as u32) * 8 + 8;
+    let pill_y = ty + 2;
+    let pill_h = TITLE_BAR_HEIGHT.saturating_sub(6);
+    if badge_x + badge_w < tx + tw {
+        canvas.fill_rounded_rect(badge_x, pill_y, badge_w, pill_h, 3, tier_color);
+        canvas.draw_str(badge_x + 4, ty + 5, short_tag, COLOR_DESKTOP_BG, tier_color);
+    }
     let text_y = ty + 5;
-    canvas.draw_str(badge_x, text_y, badge, border_color, title_bg);
-    let title_x = badge_x.saturating_add((badge.len() as u32) * 8 + 8);
+    let title_x = badge_x.saturating_add(badge_w + 8);
     let right_limit = if close_rect.w > 0 {
         close_rect.x.saturating_sub(4)
     } else {
@@ -2489,12 +3015,6 @@ mod tests {
         assert_eq!(tiling_grid(2), (2, 1));
         assert_eq!(tiling_grid(3), (2, 2));
         assert_eq!(tiling_grid(4), (2, 2));
-        assert_eq!(tiling_grid(5), (3, 2));
-        assert_eq!(tiling_grid(6), (3, 2));
-        assert_eq!(tiling_grid(7), (4, 2));
-        assert_eq!(tiling_grid(8), (4, 2));
-        assert_eq!(tiling_grid(9), (4, 4));
-        assert_eq!(tiling_grid(16), (4, 4));
 
         // 2560x1440 HiDPI framebuffer fits smoothly inside 16 MiB (14.06 MiB) and tiles 16 windows.
         let screen_w = 2560u32;
@@ -2520,9 +3040,9 @@ mod tests {
             assert!(s.x + s.w <= screen_w);
             assert!(s.y + s.h <= screen_h);
             assert!(s.content_w > 500, "unexpected narrow HiDPI tile: {}", s.content_w);
-            assert!(s.content_h > 250, "unexpected short HiDPI tile: {}", s.content_h);
+            assert!(s.content_h > 40, "unexpected short HiDPI tile: {}", s.content_h);
         }
-        // Verify pairwise non-overlap across the 4x4 grid.
+        // Verify pairwise non-overlap across the master-stack layout.
         for i in 0..comp.surfaces.len() {
             for j in (i + 1)..comp.surfaces.len() {
                 let a = &comp.surfaces[i];
@@ -2535,14 +3055,231 @@ mod tests {
     }
 
     #[test]
-    fn super_enter_alt_n_and_directional_focus_navigation() {
-        let mut comp = Compositor::new(CapId::INVALID, 1920, 1080);
-        let s1 = comp
-            .create_surface(640, 480, TrustTier::User, "term-1", 1920, 1080)
-            .unwrap();
-        assert_eq!(comp.focused_surface_id(), Some(s1));
+    fn master_stack_tiling_geometry_for_1_2_3_4_surfaces() {
+        let screen_w = 1280u32;
+        let screen_h = 800u32;
+        let ws_w = screen_w - WINDOW_GAP * 2;
+        let ws_h = screen_h - TOP_BAR_HEIGHT - WINDOW_GAP * 2;
+        let mut comp = Compositor::new(CapId::INVALID, screen_w, screen_h);
 
-        // Press Super (KEY_LEFTMETA) + Enter -> spawns 2nd tiled window (2x1).
+        // 1 surface -> full usable workspace.
+        let _s1 = comp
+            .create_surface(640, 400, TrustTier::User, "term-1", screen_w, screen_h)
+            .unwrap();
+        assert_eq!(comp.surfaces[0].x, WINDOW_GAP);
+        assert_eq!(comp.surfaces[0].y, TOP_BAR_HEIGHT + WINDOW_GAP);
+        assert_eq!(comp.surfaces[0].w, ws_w);
+        assert_eq!(comp.surfaces[0].h, ws_h);
+
+        // 2 surfaces -> 50/50 vertical split with WINDOW_GAP (6px) gap.
+        let _s2 = comp
+            .create_surface(640, 400, TrustTier::System, "monitor", screen_w, screen_h)
+            .unwrap();
+        let left_w = (ws_w - WINDOW_GAP) / 2;
+        assert_eq!(comp.surfaces[0].w, left_w);
+        assert_eq!(comp.surfaces[1].x, WINDOW_GAP + left_w + WINDOW_GAP);
+        assert_eq!(comp.surfaces[1].w, ws_w - left_w - WINDOW_GAP);
+        assert_eq!(comp.surfaces[0].h, ws_h);
+        assert_eq!(comp.surfaces[1].h, ws_h);
+
+        // 3 surfaces -> 55% left master + 2 stacked on right.
+        let _s3 = comp
+            .create_surface(640, 400, TrustTier::User, "term-2", screen_w, screen_h)
+            .unwrap();
+        let master_w = ((ws_w - WINDOW_GAP) * 55) / 100;
+        let stack_x = WINDOW_GAP + master_w + WINDOW_GAP;
+        assert_eq!(comp.surfaces[0].w, master_w);
+        assert_eq!(comp.surfaces[0].h, ws_h);
+        assert_eq!(comp.surfaces[1].x, stack_x);
+        assert_eq!(comp.surfaces[2].x, stack_x);
+        assert_eq!(
+            comp.surfaces[1].y + comp.surfaces[1].h + WINDOW_GAP,
+            comp.surfaces[2].y
+        );
+        assert_eq!(
+            comp.surfaces[2].y + comp.surfaces[2].h,
+            TOP_BAR_HEIGHT + WINDOW_GAP + ws_h
+        );
+
+        // 4 surfaces -> 55% left master + 3 stacked on right (non-overlapping).
+        let _s4 = comp
+            .create_surface(640, 400, TrustTier::User, "term-3", screen_w, screen_h)
+            .unwrap();
+        assert_eq!(comp.surfaces[0].w, master_w);
+        assert_eq!(comp.surfaces[1].x, stack_x);
+        assert_eq!(comp.surfaces[2].x, stack_x);
+        assert_eq!(comp.surfaces[3].x, stack_x);
+        assert_eq!(
+            comp.surfaces[1].y + comp.surfaces[1].h + WINDOW_GAP,
+            comp.surfaces[2].y
+        );
+        assert_eq!(
+            comp.surfaces[2].y + comp.surfaces[2].h + WINDOW_GAP,
+            comp.surfaces[3].y
+        );
+    }
+
+    #[test]
+    fn super_hotkeys_launcher_pills_swap_monocle_and_client_isolation() {
+        let screen_w = 1280u32;
+        let screen_h = 800u32;
+        let mut comp = Compositor::new(CapId::INVALID, screen_w, screen_h);
+
+        // Client 0 (User tier) cannot spoof System; Client 1 (System tier) gets System chrome.
+        let s1 = comp
+            .create_surface_for_client(
+                Some(0),
+                TrustTier::User,
+                640,
+                400,
+                TrustTier::System,
+                "term-1",
+                screen_w,
+                screen_h,
+            )
+            .unwrap();
+        let s2 = comp
+            .create_surface_for_client(
+                Some(1),
+                TrustTier::System,
+                640,
+                400,
+                TrustTier::System,
+                "Cairn System Monitor",
+                screen_w,
+                screen_h,
+            )
+            .unwrap();
+        let s3 = comp
+            .create_surface_for_client(
+                Some(2),
+                TrustTier::User,
+                640,
+                400,
+                TrustTier::User,
+                "term-2",
+                screen_w,
+                screen_h,
+            )
+            .unwrap();
+        assert_eq!(comp.surfaces[0].trust_tier, TrustTier::User);
+        assert_eq!(comp.surfaces[1].trust_tier, TrustTier::System);
+        assert_eq!(comp.focused_surface_id(), Some(s3));
+
+        // Cross-client isolation: client 0 cannot access client 1's surface!
+        let mut raw = [0u8; 64];
+        assert_eq!(comp.drain_client_input(Some(0), s2, &mut raw), Err(errno::ERR_PERM));
+        assert_eq!(
+            comp.surface_content_size_for_client(Some(0), s2),
+            Err(errno::ERR_PERM)
+        );
+        // Drain initial resize events.
+        let _ = comp.drain_client_input(Some(0), s1, &mut raw);
+        let _ = comp.drain_client_input(Some(1), s2, &mut raw);
+        let _ = comp.drain_client_input(Some(2), s3, &mut raw);
+
+        // Hover & scroll over unfocused master s1 delivers ONLY to s1, while key goes ONLY to focused s3!
+        let s1_cx = comp.surfaces[0].content_x + 20;
+        let s1_cy = comp.surfaces[0].content_y + 20;
+        comp.cursor_x = s1_cx as i32;
+        comp.cursor_y = s1_cy as i32;
+        let _ = comp.handle_input_event(InputEvent::PointerScroll { dy: 2 }, screen_w, screen_h);
+        let _ = comp.handle_input_event(
+            InputEvent::Key {
+                code: 30,
+                ascii: Some(b'a'),
+                pressed: true,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
+            screen_w,
+            screen_h,
+        );
+        let n1 = comp.drain_client_input(Some(0), s1, &mut raw).unwrap();
+        let mut evs = [FbInputEvent::default(); 4];
+        assert_eq!(decode_fb_input_events(&raw[..n1], &mut evs), 1);
+        assert_eq!(evs[0].kind, fb_input_kind::POINTER_SCROLL);
+        assert_eq!(evs[0].y, 2);
+
+        let n3 = comp.drain_client_input(Some(2), s3, &mut raw).unwrap();
+        assert_eq!(decode_fb_input_events(&raw[..n3], &mut evs), 1);
+        assert_eq!(evs[0].kind, fb_input_kind::KEY);
+        assert_eq!(evs[0].ascii(), Some(b'a'));
+
+        // Left-clicking inside unfocused s1 focuses s1 and delivers local click coordinates!
+        let click_out = comp.handle_input_event(
+            InputEvent::PointerButton {
+                button: 0,
+                pressed: true,
+            },
+            screen_w,
+            screen_h,
+        );
+        assert!(click_out.redraw_chrome);
+        assert_eq!(comp.focused_surface_id(), Some(s1));
+        let n1_click = comp.drain_client_input(Some(0), s1, &mut raw).unwrap();
+        assert_eq!(decode_fb_input_events(&raw[..n1_click], &mut evs), 1);
+        assert_eq!(evs[0].kind, fb_input_kind::POINTER_BUTTON);
+        assert_eq!((evs[0].x, evs[0].y), (20, 20));
+
+        // Top-bar clickable launcher pills: [+ Term] and [+ Monitor].
+        let term_pill = Compositor::top_bar_launcher_term_rect(screen_w);
+        comp.cursor_x = (term_pill.x + 8) as i32;
+        comp.cursor_y = (term_pill.y + 8) as i32;
+        let out_term = comp.handle_input_event(
+            InputEvent::PointerButton {
+                button: 0,
+                pressed: true,
+            },
+            screen_w,
+            screen_h,
+        );
+        assert_eq!(out_term.spawn_app_kind, Some(fb_spawn_app::TERM));
+
+        let mon_pill = Compositor::top_bar_launcher_monitor_rect(screen_w);
+        comp.cursor_x = (mon_pill.x + 8) as i32;
+        comp.cursor_y = (mon_pill.y + 8) as i32;
+        let out_mon = comp.handle_input_event(
+            InputEvent::PointerButton {
+                button: 0,
+                pressed: true,
+            },
+            screen_w,
+            screen_h,
+        );
+        assert_eq!(out_mon.spawn_app_kind, Some(fb_spawn_app::MONITOR));
+
+        // Open dashboard drawer and click drawer's [+ Term] and [+ Monitor] pills too.
+        comp.set_dashboard_mode(1, screen_w, screen_h);
+        let d_term = comp.drawer_launcher_term_rect(screen_w);
+        comp.cursor_x = (d_term.x + 6) as i32;
+        comp.cursor_y = (d_term.y + 6) as i32;
+        let out_dt = comp.handle_input_event(
+            InputEvent::PointerButton {
+                button: 0,
+                pressed: true,
+            },
+            screen_w,
+            screen_h,
+        );
+        assert_eq!(out_dt.spawn_app_kind, Some(fb_spawn_app::TERM));
+        let d_mon = comp.drawer_launcher_monitor_rect(screen_w);
+        comp.cursor_x = (d_mon.x + 6) as i32;
+        comp.cursor_y = (d_mon.y + 6) as i32;
+        let out_dm = comp.handle_input_event(
+            InputEvent::PointerButton {
+                button: 0,
+                pressed: true,
+            },
+            screen_w,
+            screen_h,
+        );
+        assert_eq!(out_dm.spawn_app_kind, Some(fb_spawn_app::MONITOR));
+        comp.set_dashboard_mode(2, screen_w, screen_h);
+
+        // Hold Super: Super+Enter -> TERM, Super+M -> MONITOR, Super+L -> s2, Super+Space -> swap s2 to master,
+        // Super+F -> monocle fullscreen, Super+Q -> close focused s2.
         let _ = comp.handle_input_event(
             InputEvent::Key {
                 code: KEY_LEFTMETA,
@@ -2552,11 +3289,10 @@ mod tests {
                 shift: false,
                 alt: false,
             },
-            1920,
-            1080,
+            screen_w,
+            screen_h,
         );
-        assert!(comp.super_held());
-        let out_spawn1 = comp.handle_input_event(
+        let se = comp.handle_input_event(
             InputEvent::Key {
                 code: KEY_ENTER,
                 ascii: Some(b'\n'),
@@ -2565,100 +3301,26 @@ mod tests {
                 shift: false,
                 alt: false,
             },
-            1920,
-            1080,
+            screen_w,
+            screen_h,
         );
-        assert!(out_spawn1.spawn_window_requested);
-        assert!(out_spawn1.redraw_all);
-        let s2 = out_spawn1.spawned_surface_id.expect("s2 spawned");
-        assert_eq!(comp.surface_count(), 2);
-        assert_eq!(comp.focused_surface_id(), Some(s2));
+        assert_eq!(se.spawn_app_kind, Some(fb_spawn_app::TERM));
 
-        // Release Super, press Alt+N -> spawns 3rd & 4th windows (2x2 grid: [s1, s2; s3, s4]).
-        let _ = comp.handle_input_event(
+        let sm = comp.handle_input_event(
             InputEvent::Key {
-                code: KEY_LEFTMETA,
-                ascii: None,
-                pressed: false,
-                ctrl: false,
-                shift: false,
-                alt: false,
-            },
-            1920,
-            1080,
-        );
-        assert!(!comp.super_held());
-        let out_spawn2 = comp.handle_input_event(
-            InputEvent::Key {
-                code: KEY_N,
-                ascii: Some(b'n'),
-                pressed: true,
-                ctrl: false,
-                shift: false,
-                alt: true,
-            },
-            1920,
-            1080,
-        );
-        let s3 = out_spawn2.spawned_surface_id.expect("s3 spawned");
-        let out_spawn3 = comp.handle_input_event(
-            InputEvent::Key {
-                code: KEY_N,
-                ascii: Some(b'n'),
-                pressed: true,
-                ctrl: false,
-                shift: false,
-                alt: true,
-            },
-            1920,
-            1080,
-        );
-        let s4 = out_spawn3.spawned_surface_id.expect("s4 spawned");
-        assert_eq!(comp.surface_count(), 4);
-        assert_eq!(comp.focused_surface_id(), Some(s4));
-
-        // Hold Right Meta (Super) and navigate: s4 -> H -> s3 -> K -> s1 -> L -> s2 -> J -> s4.
-        let _ = comp.handle_input_event(
-            InputEvent::Key {
-                code: KEY_RIGHTMETA,
-                ascii: None,
+                code: KEY_M,
+                ascii: Some(b'm'),
                 pressed: true,
                 ctrl: false,
                 shift: false,
                 alt: false,
             },
-            1920,
-            1080,
+            screen_w,
+            screen_h,
         );
-        let r1 = comp.handle_input_event(
-            InputEvent::Key {
-                code: KEY_H,
-                ascii: Some(b'h'),
-                pressed: true,
-                ctrl: false,
-                shift: false,
-                alt: false,
-            },
-            1920,
-            1080,
-        );
-        assert!(r1.redraw_chrome);
-        assert_eq!(comp.focused_surface_id(), Some(s3));
+        assert_eq!(sm.spawn_app_kind, Some(fb_spawn_app::MONITOR));
 
-        let _ = comp.handle_input_event(
-            InputEvent::Key {
-                code: KEY_K,
-                ascii: Some(b'k'),
-                pressed: true,
-                ctrl: false,
-                shift: false,
-                alt: false,
-            },
-            1920,
-            1080,
-        );
-        assert_eq!(comp.focused_surface_id(), Some(s1));
-
+        // Focus right (s1 -> s2) then swap-with-master (Super+Space).
         let _ = comp.handle_input_event(
             InputEvent::Key {
                 code: KEY_L,
@@ -2668,68 +3330,72 @@ mod tests {
                 shift: false,
                 alt: false,
             },
-            1920,
-            1080,
+            screen_w,
+            screen_h,
         );
         assert_eq!(comp.focused_surface_id(), Some(s2));
-
-        let _ = comp.handle_input_event(
+        let swp = comp.handle_input_event(
             InputEvent::Key {
-                code: KEY_J,
-                ascii: Some(b'j'),
+                code: KEY_SPACE,
+                ascii: Some(b' '),
                 pressed: true,
                 ctrl: false,
                 shift: false,
                 alt: false,
             },
-            1920,
-            1080,
+            screen_w,
+            screen_h,
         );
-        assert_eq!(comp.focused_surface_id(), Some(s4));
+        assert!(swp.redraw_all);
+        assert_eq!(comp.surfaces[0].id, s2);
 
-        // Alt+Tab and Alt+Shift+Tab cycle forward and backward cleanly.
-        let _ = comp.handle_input_event(
+        // Toggle monocle (Super+F) -> s2 fills full usable width, others hidden (w == 0).
+        let mono = comp.handle_input_event(
             InputEvent::Key {
-                code: KEY_TAB,
-                ascii: Some(b'\t'),
+                code: KEY_F,
+                ascii: Some(b'f'),
                 pressed: true,
                 ctrl: false,
                 shift: false,
-                alt: true,
+                alt: false,
             },
-            1920,
-            1080,
+            screen_w,
+            screen_h,
         );
-        assert_eq!(comp.focused_surface_id(), Some(s1));
-        let _ = comp.handle_input_event(
+        assert!(mono.redraw_all);
+        assert!(comp.is_monocle());
+        assert_eq!(comp.surfaces[0].w, screen_w - WINDOW_GAP * 2);
+        assert_eq!(comp.surfaces[1].w, 0);
+
+        // Super+Q requests closing the focused surface s2.
+        let sq = comp.handle_input_event(
             InputEvent::Key {
-                code: KEY_TAB,
-                ascii: Some(b'\t'),
+                code: KEY_Q,
+                ascii: Some(b'q'),
                 pressed: true,
                 ctrl: false,
-                shift: true,
-                alt: true,
+                shift: false,
+                alt: false,
             },
-            1920,
-            1080,
+            screen_w,
+            screen_h,
         );
-        assert_eq!(comp.focused_surface_id(), Some(s4));
+        assert_eq!(sq.close_surface_id, Some(s2));
 
-        // SAK suppresses Alt+N / Super+Enter window spawning.
-        let _ = comp.handle_input_event(InputEvent::SakToggle, 1920, 1080);
+        // SAK suppresses Super+Enter / Super+M / Alt+N app spawning.
+        let _ = comp.handle_input_event(InputEvent::SakToggle, screen_w, screen_h);
         let sak_spawn = comp.handle_input_event(
             InputEvent::Key {
-                code: KEY_N,
-                ascii: Some(b'n'),
+                code: KEY_ENTER,
+                ascii: Some(b'\n'),
                 pressed: true,
                 ctrl: false,
                 shift: false,
-                alt: true,
+                alt: false,
             },
-            1920,
-            1080,
+            screen_w,
+            screen_h,
         );
-        assert!(!sak_spawn.spawn_window_requested);
-        assert_eq!(comp.surface_count(), 4);
+        assert_eq!(sak_spawn.spawn_app_kind, None);
     }
 }

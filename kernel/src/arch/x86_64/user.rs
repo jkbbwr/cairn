@@ -19,6 +19,8 @@ const TRAP_SYSCALL: u64 = 0;
 const TRAP_IRQ: u64 = 1;
 const TRAP_EXCEPTION: u64 = 2;
 
+/// Device Not Available exception vector (`#NM`, lazy FPU/SIMD first-use trap).
+const VEC_DEVICE_NOT_AVAILABLE: u64 = 7;
 /// Page fault exception vector (`#PF`).
 const VEC_PAGE_FAULT: u64 = 14;
 /// `#PF` error code bit 1: write access caused the fault.
@@ -26,8 +28,9 @@ const PF_ERR_WRITE: u64 = 1 << 1;
 /// `#PF` error code bit 4: instruction fetch caused the fault.
 const PF_ERR_EXEC: u64 = 1 << 4;
 
-/// `RFLAGS` bits cleared by hardware on `syscall`: TF(8) | IF(9) | DF(10) | NT(14).
-const SYSCALL_RFLAGS_MASK: u64 = 0x4700;
+/// `RFLAGS` bits cleared by hardware on `syscall`: TF(8) | IF(9) | DF(10) | NT(14) | AC(18).
+/// Clearing `AC` prevents Ring 3 from leaking `RFLAGS.AC = 1` across `syscall` when `CR4.SMAP` is active.
+const SYSCALL_RFLAGS_MASK: u64 = 0x0004_4700;
 
 /// Default IEEE-754 x87 FPU control word (`FCW`): all exceptions masked, 64-bit precision.
 const DEFAULT_FCW: u16 = 0x037F;
@@ -50,6 +53,15 @@ static XSAVE_ENABLED: AtomicBool = AtomicBool::new(false);
 #[unsafe(no_mangle)]
 static XSAVE_MASK: AtomicU64 = AtomicU64::new(0);
 
+/// `true` once `CR4.PCIDE` (bit 17) has been enabled on CPUs advertising `CPUID.01h:ECX[17]`.
+static PCID_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// `true` when `CPUID.07h:EBX[10]` (`INVPCID`) is present alongside `PCID`.
+static INVPCID_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// `true` once `CR4.SMAP` (bit 21) has been enabled on CPUs advertising `CPUID.07h:EBX[20]`.
+static SMAP_ENABLED: AtomicBool = AtomicBool::new(false);
+
 /// Size of the 64-byte-aligned XSAVE buffer: 512B legacy FXSAVE + 64B XSAVE header + 256B YMM_Hi128.
 const XSAVE_AREA_SIZE: usize = 832;
 
@@ -63,6 +75,59 @@ pub fn is_xsave_enabled() -> bool {
 #[inline]
 pub fn xsave_mask() -> u64 {
     XSAVE_MASK.load(Ordering::Acquire)
+}
+
+/// Returns `true` if `CR4.PCIDE` (Process-Context Identifiers) is enabled.
+#[inline]
+pub fn is_pcid_enabled() -> bool {
+    PCID_ENABLED.load(Ordering::Acquire)
+}
+
+/// Returns `true` if the `INVPCID` instruction is supported alongside `CR4.PCIDE`.
+#[inline]
+pub fn is_invpcid_enabled() -> bool {
+    INVPCID_ENABLED.load(Ordering::Acquire)
+}
+
+/// Returns `true` if `CR4.SMAP` (Supervisor Mode Access Prevention) is enabled.
+#[inline]
+pub fn is_smap_enabled() -> bool {
+    SMAP_ENABLED.load(Ordering::Acquire)
+}
+
+/// Temporarily sets `RFLAGS.AC` (`stac`) when `CR4.SMAP` is enabled so explicit kernel
+/// user-memory copies succeed without faulting; no-op when SMAP is unavailable (avoids `#UD`).
+#[inline]
+pub unsafe fn stac() {
+    if is_smap_enabled() {
+        unsafe {
+            asm!("stac", options(nomem, nostack));
+        }
+    }
+}
+
+/// Clears `RFLAGS.AC` (`clac`) when `CR4.SMAP` is enabled to re-arm SMAP protection;
+/// no-op when SMAP is unavailable (avoids `#UD`).
+#[inline]
+pub unsafe fn clac() {
+    if is_smap_enabled() {
+        unsafe {
+            asm!("clac", options(nomem, nostack));
+        }
+    }
+}
+
+/// Executes `f` with `stac`/`clac` bracketing when `CR4.SMAP` is active.
+///
+/// Note: Cairn's kernel normally accesses user pages through supervisor-only HHDM
+/// (`vspace.translate(va)` -> `frame::phys_to_virt(pa)`), so direct user-VA access is
+/// never performed without explicitly entering this guard.
+#[inline]
+pub unsafe fn with_user_access<R>(f: impl FnOnce() -> R) -> R {
+    unsafe { stac() };
+    let res = f();
+    unsafe { clac() };
+    res
 }
 
 /// Full Ring-3 x86_64 architectural register context saved/restored across `iretq`,
@@ -175,6 +240,41 @@ impl UserContext {
         }
     }
 
+    /// Copies only the integer GPR, control, trap, and `fs_base` fields from `src`,
+    /// skipping the 832-byte `xsave` buffer.
+    #[inline]
+    pub fn copy_non_fpu_from(&mut self, src: &Self) {
+        self.rax = src.rax;
+        self.rbx = src.rbx;
+        self.rcx = src.rcx;
+        self.rdx = src.rdx;
+        self.rsi = src.rsi;
+        self.rdi = src.rdi;
+        self.rbp = src.rbp;
+        self.r8 = src.r8;
+        self.r9 = src.r9;
+        self.r10 = src.r10;
+        self.r11 = src.r11;
+        self.r12 = src.r12;
+        self.r13 = src.r13;
+        self.r14 = src.r14;
+        self.r15 = src.r15;
+        self.rip = src.rip;
+        self.rsp = src.rsp;
+        self.rflags = src.rflags;
+        self.trap_vector = src.trap_vector;
+        self.trap_error = src.trap_error;
+        self.trap_cr2 = src.trap_cr2;
+        self.fs_base = src.fs_base;
+    }
+
+    /// Commits `src` back into `self` after `run_user` returns. Because Ring-0 kernel code
+    /// is soft-float (`-mmx,-sse,-sse2`), live FPU/SIMD state stays in hardware until switch-out.
+    #[inline]
+    pub fn commit_from_run(&mut self, src: &mut Self, _fpu_in_hw: bool) {
+        self.copy_non_fpu_from(src);
+    }
+
     /// Sets the `ring_enter` return value delivered to Ring 3 in `rax`.
     #[inline]
     pub fn set_return(&mut self, value: i64) {
@@ -229,11 +329,35 @@ pub fn ensure_fpu_enabled() {
     }
 }
 
+/// Sets `CR0.TS` (bit 3) so any Ring-3 FPU/MMX/SSE/AVX instruction traps with `#NM` (vector 7).
+#[inline]
+pub fn set_cr0_ts() {
+    const CR0_TS: u64 = 1 << 3;
+    unsafe {
+        let cr0: u64;
+        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        if (cr0 & CR0_TS) == 0 {
+            asm!("mov cr0, {}", in(reg) cr0 | CR0_TS, options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+/// Clears `CR0.TS` (bit 3) via `clts` so FPU/SSE/AVX instructions execute without `#NM`.
+#[inline]
+pub fn clear_cr0_ts() {
+    unsafe {
+        asm!("clts", options(nomem, nostack, preserves_flags));
+    }
+}
+
 /// Enables FPU/SSE, `CR4.OSXSAVE` + `XCR0` (`xsetbv`, up to `0x7` for x87|SSE|AVX),
-/// and `CR4.SMEP` when supported by CPUID on the calling CPU (BSP and APs).
+/// `CR4.PCIDE` (when `CPUID.01h:ECX[17]` is present), `CR4.SMEP` (`CPUID.07h:EBX[7]`),
+/// and `CR4.SMAP` (`CPUID.07h:EBX[20]`) on the calling CPU (BSP and APs).
 pub fn init_cpu_features() {
+    const CR4_PCIDE: u64 = 1 << 17;
     const CR4_OSXSAVE: u64 = 1 << 18;
     const CR4_SMEP: u64 = 1 << 20;
+    const CR4_SMAP: u64 = 1 << 21;
 
     ensure_fpu_enabled();
 
@@ -292,19 +416,48 @@ pub fn init_cpu_features() {
         }
     }
 
-    // Enable Supervisor Mode Execution Prevention (`CR4.SMEP`) when supported by CPUID.07h.
-    // Limine maps the higher-half kernel with supervisor-only PTEs and Cairn never executes
-    // lower-half user pages in Ring 0 after `early_init`.
+    // Enable Process-Context Identifiers (`CR4.PCIDE`, bit 17) when `CPUID.01h:ECX[17]` is present.
+    // Architecture requires `CR3[11:0] == 0` when transitioning `CR4.PCIDE` from 0 -> 1.
+    if (ecx1 & (1 << 17)) != 0 {
+        unsafe {
+            let cr4: u64;
+            asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+            if (cr4 & CR4_PCIDE) == 0 {
+                let cr3 = super::cpu::read_cr3();
+                if (cr3 & 0xFFF) != 0 {
+                    super::cpu::write_cr3(cr3 & !0xFFF);
+                }
+                asm!("mov cr4, {}", in(reg) cr4 | CR4_PCIDE, options(nomem, nostack, preserves_flags));
+            }
+        }
+        PCID_ENABLED.store(true, Ordering::Release);
+    }
+
+    // Enable SMEP (`CR4.SMEP`, bit 20), SMAP (`CR4.SMAP`, bit 21), and probe INVPCID (`EBX[10]`).
     if max_leaf >= 7 {
         let (_, ebx7, _, _) = super::smp::cpuid(7, 0);
+        let mut cr4_add = 0u64;
         if (ebx7 & (1 << 7)) != 0 {
+            cr4_add |= CR4_SMEP;
+        }
+        if (ebx7 & (1 << 20)) != 0 {
+            cr4_add |= CR4_SMAP;
+            SMAP_ENABLED.store(true, Ordering::Release);
+        }
+        if (ebx7 & (1 << 10)) != 0 && is_pcid_enabled() {
+            INVPCID_ENABLED.store(true, Ordering::Release);
+        }
+        if cr4_add != 0 {
             unsafe {
                 let cr4: u64;
                 asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-                if (cr4 & CR4_SMEP) == 0 {
-                    asm!("mov cr4, {}", in(reg) cr4 | CR4_SMEP, options(nomem, nostack, preserves_flags));
+                if (cr4 & cr4_add) != cr4_add {
+                    asm!("mov cr4, {}", in(reg) cr4 | cr4_add, options(nomem, nostack, preserves_flags));
                 }
             }
+        }
+        if is_smap_enabled() {
+            unsafe { clac() };
         }
     }
 }
@@ -357,16 +510,8 @@ global_asm!(
     "    mov rdi, rsp",
     "    call cairn_set_tss_rsp0",
 
-    // Restore user x87/MMX/SSE/AVX state (ctx.xsave at offset 192, 64-byte aligned).
-    "    cmp byte ptr [rip + XSAVE_ENABLED], 0",
-    "    je 10f",
-    "    mov eax, dword ptr [rip + XSAVE_MASK]",
-    "    xor edx, edx",
-    "    xrstor64 [rbx + 192]",
-    "    jmp 11f",
-    "10:",
-    "    fxrstor64 [rbx + 192]",
-    "11:",
+    // Lazy FPU/SIMD: x87/SSE/AVX registers are NOT restored on syscall/IRQ return.
+    // If CR0.TS=1, the first Ring-3 FPU/SIMD instruction raises #NM (vector 7) and restores lazily.
 
     // Build iretq frame on the kernel stack: [SS, RSP, RFLAGS, CS, RIP].
     // Sanitize RFLAGS: keep user flags (CF,PF,AF,ZF,SF,DF,OF,AC,ID), force IF=1 and bit 1=1.
@@ -436,18 +581,7 @@ global_asm!(
     "    mov qword ptr [rax + 144], 0",
     "    mov qword ptr [rax + 152], 0",
     "    mov qword ptr [rax + 160], 0",
-    "    mov rcx, rax",
-    "    cmp byte ptr [rip + XSAVE_ENABLED], 0",
-    "    je 20f",
-    "    mov eax, dword ptr [rip + XSAVE_MASK]",
-    "    xor edx, edx",
-    "    xsave64 [rcx + 192]",
-    "    jmp 21f",
-    "20:",
-    "    fxsave64 [rcx + 192]",
-    "21:",
-    "    ldmxcsr dword ptr [rip + CAIRN_DEFAULT_MXCSR]",
-    "    mov qword ptr gs:[88], 0", // clear active_user_ctx
+    "    mov qword ptr gs:[88], 0", // clear active_user_ctx (FPU stays live in hardware)
 
     // Return TRAP_SYSCALL (0) to cairn_run_user_once's caller.
     "    xor eax, eax",
@@ -507,18 +641,7 @@ global_asm!(
     "    mov [rax + 152], rcx",     // ctx.trap_error
     "    mov rcx, cr2",
     "    mov [rax + 160], rcx",     // ctx.trap_cr2
-    "    mov rcx, rax",
-    "    cmp byte ptr [rip + XSAVE_ENABLED], 0",
-    "    je 30f",
-    "    mov eax, dword ptr [rip + XSAVE_MASK]",
-    "    xor edx, edx",
-    "    xsave64 [rcx + 192]",
-    "    jmp 31f",
-    "30:",
-    "    fxsave64 [rcx + 192]",
-    "31:",
-    "    ldmxcsr dword ptr [rip + CAIRN_DEFAULT_MXCSR]",
-    "    mov qword ptr gs:[88], 0", // clear active_user_ctx
+    "    mov qword ptr gs:[88], 0", // clear active_user_ctx (FPU stays live in hardware)
 
     // Restore 16-byte-aligned kernel_rsp before invoking Rust or returning.
     "    mov rsp, gs:[72]",
@@ -543,11 +666,65 @@ global_asm!(
     "    pop rbx",
     "    popfq",
     "    ret",
+
+    // Lazy FPU/SIMD restore helper: clears CR0.TS and loads ctx.xsave (offset 192).
+    ".balign 16",
+    ".global cairn_x86_fpu_restore",
+    "cairn_x86_fpu_restore:",
+    "    clts",
+    "    cmp byte ptr [rip + XSAVE_ENABLED], 0",
+    "    je 40f",
+    "    mov eax, dword ptr [rip + XSAVE_MASK]",
+    "    xor edx, edx",
+    "    xrstor64 [rdi + 192]",
+    "    ret",
+    "40:",
+    "    fxrstor64 [rdi + 192]",
+    "    ret",
+
+    // Lazy FPU/SIMD save helper: clears CR0.TS, saves hardware state to ctx.xsave, and resets MXCSR.
+    ".balign 16",
+    ".global cairn_x86_fpu_save",
+    "cairn_x86_fpu_save:",
+    "    clts",
+    "    cmp byte ptr [rip + XSAVE_ENABLED], 0",
+    "    je 50f",
+    "    mov eax, dword ptr [rip + XSAVE_MASK]",
+    "    xor edx, edx",
+    "    xsave64 [rdi + 192]",
+    "    jmp 51f",
+    "50:",
+    "    fxsave64 [rdi + 192]",
+    "51:",
+    "    ldmxcsr dword ptr [rip + CAIRN_DEFAULT_MXCSR]",
+    "    ret",
 );
 
 unsafe extern "C" {
     fn cairn_run_user_once(ctx: *mut UserContext) -> u64;
     fn cairn_syscall_entry();
+    fn cairn_x86_fpu_restore(ctx: *const UserContext);
+    fn cairn_x86_fpu_save(ctx: *mut UserContext);
+}
+
+/// Flushes hardware-resident x87/SSE/AVX state into `ctx` before switching out a VCore,
+/// then sets `CR0.TS = 1` so the next VCore traps lazily on first FPU/SIMD use.
+#[inline]
+pub unsafe fn flush_fpu_on_switch_out(ctx: &mut UserContext, fpu_in_hw: &mut bool) {
+    if *fpu_in_hw {
+        unsafe { cairn_x86_fpu_save(ctx as *mut UserContext) };
+        set_cr0_ts();
+        *fpu_in_hw = false;
+    }
+}
+
+/// Discards hardware-resident x87/SSE/AVX state for a terminated VCore and arms `CR0.TS = 1`.
+#[inline]
+pub unsafe fn discard_fpu_on_switch_out(fpu_in_hw: &mut bool) {
+    if *fpu_in_hw {
+        set_cr0_ts();
+        *fpu_in_hw = false;
+    }
 }
 
 /// Handles a hardware IRQ (vector >= 32) that preempted Ring 3 before returning `TRAP_IRQ`.
@@ -578,39 +755,59 @@ extern "C" fn cairn_handle_user_irq(vector: u64) {
 }
 
 /// Enters Ring 3 using `ctx`, runs until the next `syscall`, IRQ preemption, or fault,
-/// saves full Ring-3 state (GPRs, `IA32_FS_BASE`, and `fxsave64` SSE/XMM) back into `ctx`,
 /// and returns the decoded `UserExit`.
+///
+/// Implements lazy x87/SSE/AVX activation via `CR0.TS`: when `*fpu_in_hw == false`, `CR0.TS`
+/// is set so integer-only VCores and same-VCore `ring_enter` syscalls execute zero
+/// `xsave64`/`xrstor64` instructions. On the first Ring-3 FPU/SIMD instruction (`#NM`, vector 7),
+/// `CR0.TS` is cleared, `ctx.xsave` is restored, `*fpu_in_hw` becomes `true`, and `iretq`
+/// seamlessly re-executes the trapping instruction.
 ///
 /// # Safety
 /// - The target `VSpace` must already be active in `CR3`.
 /// - GDT/TSS/IDT, `IA32_GS_BASE`, and `SYSCALL` MSRs must be initialized via `early_init`.
-pub unsafe fn run_user(ctx: &mut UserContext) -> UserExit {
-    ensure_fpu_enabled();
+pub unsafe fn run_user(ctx: &mut UserContext, fpu_in_hw: &mut bool) -> UserExit {
+    if *fpu_in_hw {
+        clear_cr0_ts();
+    } else {
+        set_cr0_ts();
+    }
     unsafe {
         wrmsr(IA32_FS_BASE, ctx.fs_base);
     }
-    let trap_kind = unsafe { cairn_run_user_once(ctx as *mut UserContext) };
-    ctx.fs_base = unsafe { rdmsr(IA32_FS_BASE) };
 
-    match trap_kind {
-        TRAP_SYSCALL => UserExit::RingEnter {
-            flags: ctx.rdi,
-            min_complete: ctx.rsi,
-            deadline_ns: ctx.rdx,
-        },
-        TRAP_IRQ => UserExit::Irq,
-        TRAP_EXCEPTION if ctx.trap_vector == VEC_PAGE_FAULT => UserExit::PageFault {
-            far: ctx.trap_cr2,
-            pc: ctx.rip,
-            esr: ctx.trap_error,
-            is_write: (ctx.trap_error & PF_ERR_WRITE) != 0,
-            is_exec: (ctx.trap_error & PF_ERR_EXEC) != 0,
-        },
-        _ => UserExit::Exception {
-            ec: ctx.trap_vector,
-            esr: ctx.trap_error,
-            elr: ctx.rip,
-            far: ctx.trap_cr2,
-        },
+    loop {
+        let trap_kind = unsafe { cairn_run_user_once(ctx as *mut UserContext) };
+        if trap_kind == TRAP_EXCEPTION
+            && ctx.trap_vector == VEC_DEVICE_NOT_AVAILABLE
+            && !*fpu_in_hw
+        {
+            unsafe { cairn_x86_fpu_restore(ctx as *const UserContext) };
+            *fpu_in_hw = true;
+            continue;
+        }
+
+        ctx.fs_base = unsafe { rdmsr(IA32_FS_BASE) };
+        return match trap_kind {
+            TRAP_SYSCALL => UserExit::RingEnter {
+                flags: ctx.rdi,
+                min_complete: ctx.rsi,
+                deadline_ns: ctx.rdx,
+            },
+            TRAP_IRQ => UserExit::Irq,
+            TRAP_EXCEPTION if ctx.trap_vector == VEC_PAGE_FAULT => UserExit::PageFault {
+                far: ctx.trap_cr2,
+                pc: ctx.rip,
+                esr: ctx.trap_error,
+                is_write: (ctx.trap_error & PF_ERR_WRITE) != 0,
+                is_exec: (ctx.trap_error & PF_ERR_EXEC) != 0,
+            },
+            _ => UserExit::Exception {
+                ec: ctx.trap_vector,
+                esr: ctx.trap_error,
+                elr: ctx.rip,
+                far: ctx.trap_cr2,
+            },
+        };
     }
 }

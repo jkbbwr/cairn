@@ -83,9 +83,11 @@ global_asm!(
     "msr daifset, #0xf",
     // Switch to EL1h (SP_EL1).
     "msr spsel, #1",
-    // Enable FP/SIMD (CPACR_EL1.FPEN = 0b11) so compiler-emitted NEON never traps.
+    // Enable EL1 FP/SIMD (`CPACR_EL1.FPEN = 0b01`, trapping EL0 lazily) and trap SVE (`ZEN = 0b00`).
     "mrs x1, cpacr_el1",
-    "orr x1, x1, #(3 << 20)",
+    "bic x1, x1, #(3 << 16)",
+    "bic x1, x1, #(3 << 20)",
+    "orr x1, x1, #(1 << 20)",
     "msr cpacr_el1, x1",
     "isb",
     // Load logical cpu_id from MpInfo.extra_argument (byte offset 32).
@@ -140,7 +142,9 @@ global_asm!(
     "1:",
     "msr spsel, #1",
     "mrs x9, cpacr_el1",
-    "orr x9, x9, #(3 << 20)",
+    "bic x9, x9, #(3 << 16)",
+    "bic x9, x9, #(3 << 20)",
+    "orr x9, x9, #(1 << 20)",
     "msr cpacr_el1, x9",
     "isb",
 

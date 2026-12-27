@@ -19,6 +19,10 @@ use cairn_abi::errno;
 use crate::arch::MapFlags;
 use crate::mm::frame::{self, PAGE_SIZE, PhysAddr};
 
+/// Hardware 2 MiB megapage size (Sv39/Sv48 L1 leaf PTE, 512 * 4 KiB pages).
+pub const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
+const HUGE_PAGE_MASK: u64 = (HUGE_PAGE_SIZE as u64) - 1;
+
 const PAGE_OFFSET_MASK: u64 = (PAGE_SIZE as u64) - 1;
 const SATP_PPN_MASK: u64 = 0x0000_0FFF_FFFF_FFFF;
 const PTE_PPN_MASK: u64 = 0x0000_0FFF_FFFF_FFFF;
@@ -348,17 +352,7 @@ impl VSpace {
         self.asid
     }
 
-    /// Maps a single 4 KiB physical frame `pa` at virtual address `va` with `flags`.
-    ///
-    /// Walks 3 levels (Sv39) or 4 levels (Sv48), allocating intermediate tables on demand,
-    /// writes a leaf PTE with `V | A | D | R/W/X/U` (never setting `X` on kernel-only pages
-    /// or `U` on kernel pages), and issues `sfence.vma` (plus `fence.i` for executable pages).
-    pub fn map_page(&mut self, va: u64, pa: PhysAddr, flags: MapFlags) -> Result<(), i64> {
-        let mode = active_mode();
-        if va >= mode.user_va_limit() || (va & PAGE_OFFSET_MASK) != 0 || !pa.is_aligned() {
-            return Err(errno::ERR_INVAL);
-        }
-
+    fn encode_leaf_flags(flags: MapFlags) -> Result<u64, i64> {
         let mut pte_flags = PTE_V | PTE_A | PTE_D;
         if flags.contains(MapFlags::USER) {
             pte_flags |= PTE_U;
@@ -390,7 +384,57 @@ impl VSpace {
                 pte_flags |= PTE_W;
             }
         }
+        Ok(pte_flags)
+    }
 
+    /// Splits a 2 MiB L1 megapage leaf PTE at `(l1_pa, l1_idx)` into a 512-entry 4 KiB L0
+    /// page table preserving all PTE permissions, optionally leaving `skip_l0_idx` unmapped.
+    fn split_2m_page(
+        &mut self,
+        l1_pa: PhysAddr,
+        l1_idx: usize,
+        leaf_pte: u64,
+        skip_l0_idx: Option<usize>,
+    ) -> Result<PhysAddr, i64> {
+        let l0_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+        let base_pa = pte_to_pa(leaf_pte).0 & !HUGE_PAGE_MASK;
+        let pte_flags = leaf_pte & 0x3FF;
+        let l0 = table_slice_mut(l0_pa);
+        for i in 0..512usize {
+            if skip_l0_idx == Some(i) {
+                continue;
+            }
+            let pte = pa_to_pte_ppn(PhysAddr(base_pa + (i * PAGE_SIZE) as u64)) | pte_flags;
+            unsafe {
+                (&raw mut l0[i]).write_volatile(pte);
+            }
+        }
+
+        let l1 = table_slice_mut(l1_pa);
+        let branch = pa_to_pte_ppn(l0_pa) | PTE_V;
+        unsafe {
+            (&raw mut l1[l1_idx]).write_volatile(branch);
+            asm!(
+                "sfence.vma zero, {asid}",
+                asid = in(reg) self.asid as u64,
+                options(nomem, nostack),
+            );
+        }
+        Ok(l0_pa)
+    }
+
+    /// Maps a single 4 KiB physical frame `pa` at virtual address `va` with `flags`.
+    ///
+    /// Walks 3 levels (Sv39) or 4 levels (Sv48), allocating intermediate tables on demand
+    /// (cleanly splitting a 2 MiB L1 megapage if `va` falls within it), writes a leaf PTE,
+    /// and issues `sfence.vma` (plus `fence.i` for executable pages).
+    pub fn map_page(&mut self, va: u64, pa: PhysAddr, flags: MapFlags) -> Result<(), i64> {
+        let mode = active_mode();
+        if va >= mode.user_va_limit() || (va & PAGE_OFFSET_MASK) != 0 || !pa.is_aligned() {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let pte_flags = Self::encode_leaf_flags(flags)?;
         let top_level = mode.levels() - 1;
         let mut table_pa = self.root_phys;
 
@@ -409,8 +453,10 @@ impl VSpace {
                 table_pa = next_pa;
             } else if is_branch(entry) {
                 table_pa = pte_to_pa(entry);
+            } else if level == 1 && is_leaf(entry) {
+                table_pa = self.split_2m_page(table_pa, idx, entry, None)?;
             } else {
-                // Superpage leaf encountered where a next-level table was expected.
+                // 1 GiB gigapage leaf encountered where a next-level table was expected.
                 return Err(errno::ERR_BUSY);
             }
         }
@@ -435,7 +481,121 @@ impl VSpace {
         Ok(())
     }
 
-    /// Unmaps the 4 KiB page at `va`, issues `sfence.vma va, asid`, and returns the previous PA.
+    /// Maps a 2 MiB physically contiguous, 2 MiB-aligned block `pa` at 2 MiB-aligned `va`
+    /// using an Sv39/Sv48 L1 megapage leaf PTE.
+    pub fn map_2m_page(&mut self, va: u64, pa: PhysAddr, flags: MapFlags) -> Result<(), i64> {
+        let mode = active_mode();
+        if (va & HUGE_PAGE_MASK) != 0
+            || (pa.0 & HUGE_PAGE_MASK) != 0
+            || va
+                .checked_add(HUGE_PAGE_SIZE as u64)
+                .is_none_or(|end| end > mode.user_va_limit())
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let pte_flags = Self::encode_leaf_flags(flags)?;
+        let top_level = mode.levels() - 1;
+        let mut table_pa = self.root_phys;
+
+        // Walk from root level down to level 2 to reach the L1 table.
+        for level in (2..=top_level).rev() {
+            let idx = va_level_index(va, level);
+            let table = table_slice_mut(table_pa);
+            let entry = unsafe { (&raw const table[idx]).read_volatile() };
+            if (entry & PTE_V) == 0 {
+                let next_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+                let branch = pa_to_pte_ppn(next_pa) | PTE_V;
+                unsafe {
+                    (&raw mut table[idx]).write_volatile(branch);
+                }
+                table_pa = next_pa;
+            } else if is_branch(entry) {
+                table_pa = pte_to_pa(entry);
+            } else {
+                return Err(errno::ERR_BUSY);
+            }
+        }
+
+        let l1_idx = va_level_index(va, 1);
+        let l1 = table_slice_mut(table_pa);
+        let slot = &raw mut l1[l1_idx];
+        let old = unsafe { slot.read_volatile() };
+        if is_branch(old) {
+            let old_l0_pa = pte_to_pa(old);
+            let old_l0 = table_slice(old_l0_pa);
+            if old_l0.iter().any(|&e| (e & PTE_V) != 0) {
+                return Err(errno::ERR_BUSY);
+            }
+            unsafe {
+                slot.write_volatile(0);
+                asm!(
+                    "sfence.vma zero, {asid}",
+                    asid = in(reg) self.asid as u64,
+                    options(nomem, nostack),
+                );
+            }
+            frame::free_frame(old_l0_pa);
+        }
+
+        let pte = pa_to_pte_ppn(pa) | pte_flags;
+        unsafe {
+            slot.write_volatile(pte);
+            asm!(
+                "sfence.vma zero, {asid}",
+                asid = in(reg) self.asid as u64,
+                options(nomem, nostack),
+            );
+            if flags.contains(MapFlags::EXEC) {
+                asm!("fence.i", options(nomem, nostack));
+            }
+        }
+        Ok(())
+    }
+
+    /// Unmaps a 2 MiB Sv39/Sv48 L1 megapage leaf PTE at 2 MiB-aligned `va`, flushes TLB,
+    /// and returns its base physical address.
+    pub fn unmap_2m_page(&mut self, va: u64) -> Option<PhysAddr> {
+        let mode = active_mode();
+        if va >= mode.user_va_limit() || (va & HUGE_PAGE_MASK) != 0 {
+            return None;
+        }
+
+        let top_level = mode.levels() - 1;
+        let mut table_pa = self.root_phys;
+
+        for level in (2..=top_level).rev() {
+            let idx = va_level_index(va, level);
+            let table = table_slice(table_pa);
+            let entry = unsafe { (&raw const table[idx]).read_volatile() };
+            if !is_branch(entry) {
+                return None;
+            }
+            table_pa = pte_to_pa(entry);
+        }
+
+        let l1_idx = va_level_index(va, 1);
+        let l1 = table_slice_mut(table_pa);
+        let slot = &raw mut l1[l1_idx];
+        let entry = unsafe { slot.read_volatile() };
+        if !is_leaf(entry) {
+            return None;
+        }
+
+        let pa = PhysAddr(pte_to_pa(entry).0 & !HUGE_PAGE_MASK);
+        unsafe {
+            slot.write_volatile(0);
+            asm!(
+                "sfence.vma zero, {asid}",
+                asid = in(reg) self.asid as u64,
+                options(nomem, nostack),
+            );
+        }
+        Some(pa)
+    }
+
+    /// Unmaps the 4 KiB page at `va`, issues `sfence.vma`, and returns the previous PA.
+    /// Cleanly splits a 2 MiB L1 megapage if `va` targets a 4 KiB sub-page within it.
     pub fn unmap_page(&mut self, va: u64) -> Option<PhysAddr> {
         let mode = active_mode();
         if va >= mode.user_va_limit() || (va & PAGE_OFFSET_MASK) != 0 {
@@ -449,10 +609,17 @@ impl VSpace {
             let idx = va_level_index(va, level);
             let table = table_slice(table_pa);
             let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if !is_branch(entry) {
+            if is_branch(entry) {
+                table_pa = pte_to_pa(entry);
+            } else if level == 1 && is_leaf(entry) {
+                let l0_idx = va_level_index(va, 0);
+                let target_pa =
+                    PhysAddr((pte_to_pa(entry).0 & !HUGE_PAGE_MASK) + (l0_idx * PAGE_SIZE) as u64);
+                self.split_2m_page(table_pa, idx, entry, Some(l0_idx)).ok()?;
+                return Some(target_pa);
+            } else {
                 return None;
             }
-            table_pa = pte_to_pa(entry);
         }
 
         let l0_idx = va_level_index(va, 0);
@@ -474,6 +641,24 @@ impl VSpace {
             );
         }
         Some(pa)
+    }
+
+    /// Unmaps `pages` contiguous 4 KiB virtual pages starting at `va`, fast-pathing aligned
+    /// 2 MiB L1 megapages via [`Self::unmap_2m_page`] without splitting.
+    pub fn unmap_range(&mut self, va: u64, pages: usize) {
+        let mut i = 0usize;
+        while i < pages {
+            let cur_va = va.wrapping_add((i * PAGE_SIZE) as u64);
+            if (pages - i) >= 512
+                && (cur_va & HUGE_PAGE_MASK) == 0
+                && self.unmap_2m_page(cur_va).is_some()
+            {
+                i += 512;
+                continue;
+            }
+            let _ = self.unmap_page(cur_va);
+            i += 1;
+        }
     }
 
     /// Translates a lower-half virtual address through this page table without mutating it.

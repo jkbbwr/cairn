@@ -1,9 +1,11 @@
 //! Native ARM SMMUv3 hardware IOMMU driver (`QEMU -M virt,gic-version=3,iommu=smmuv3`).
 //!
 //! Implements Stage-1 AArch64 4-level (48-bit, 4 KiB granule) DMA translation using a
-//! linear Stream Table (256 STEs, unattached streams default to bypass), per-domain
-//! Context Descriptors, and hardware Command/Event Queues with `CMD_CFGI_STE`,
-//! `CMD_TLBI_NH_ASID`, and `CMD_SYNC` synchronization.
+//! 2-level Stream Table (`STRTAB_BASE_CFG.FMT = 0b01`, up to 65,536 Stream IDs when
+//! `IDR0.ST_LEVEL >= 1`, with an expanded linear fallback up to 4096 STEs), defaulting
+//! every unattached stream to **Abort / Block** (`Config = 0b000`, `V = 1`) rather than
+//! Bypass, per-domain Context Descriptors, and hardware Command/Event Queues with
+//! `CMD_CFGI_STE`, `CMD_TLBI_NH_ASID`, and `CMD_SYNC` synchronization.
 
 #![allow(dead_code)]
 
@@ -40,9 +42,19 @@ const CR0_CMDQEN: u32 = 1 << 3;
 const CR0_ENABLE_ALL: u32 = CR0_SMMUEN | CR0_EVTQEN | CR0_CMDQEN;
 
 // Queue & table sizing.
-const STRTAB_LOG2SIZE: u32 = 8; // 256 STEs * 64B = 16 KiB (4 contiguous frames, 16 KiB-aligned)
+/// 2-level Stream Table split (`2^6 = 64` STEs * 64B = 4 KiB per L2 leaf table).
+const STRTAB_2LVL_SPLIT: u32 = 6;
+/// Maximum StreamID bit-width supported in 2-level mode (`2^16 = 65536` full 16-bit PCIe BDF space).
+const STRTAB_2LVL_MAX_LOG2: u32 = 16;
+/// Maximum StreamID bit-width for linear fallback (`2^12 = 4096` STEs = 256 KiB).
+const STRTAB_LINEAR_MAX_LOG2: u32 = 12;
 const CMDQ_LOG2SIZE: u32 = 8; // 256 entries * 16B = 4 KiB
 const EVTQ_LOG2SIZE: u32 = 7; // 128 entries * 32B = 4 KiB
+
+/// STE DW0 encoding for Abort / Block (`V = 1`, `Config = 0b000`).
+const STE_ABORT_DW0: u64 = 1u64;
+/// `STRTAB_BASE_CFG.FMT` value for 2-level Stream Table (`0b01 << 16`).
+const STRTAB_FMT_2LVL: u32 = 0b01 << 16;
 
 const POLL_MAX_SPINS: usize = 1_000_000;
 const MAX_DOMAINS: usize = 64;
@@ -82,6 +94,8 @@ pub struct ArmSmmuV3 {
     mmio: *mut u8,
     strtab_phys: PhysAddr,
     strtab_entries: usize,
+    two_level_strtab: bool,
+    strtab_split: u32,
     cmdq_phys: PhysAddr,
     cmdq_log2size: u32,
     cmdq_prod: u32,
@@ -272,8 +286,61 @@ impl ArmSmmuV3 {
             .find(|d| d.id == domain_id)
     }
 
-    /// Probes an ARM SMMUv3 controller at `mmio_phys`, allocates its Stream Table,
-    /// Command Queue, and Event Queue, initializes all STEs to bypass, and enables translation.
+    /// Resolves the virtual pointer to the 64-byte STE for `sid`.
+    ///
+    /// In 2-level mode, lazily allocates a 4 KiB L2 table (64 STEs initialized to
+    /// `STE_ABORT_DW0`, i.e., Abort/Block) when `allocate_l2` is `true` and returns
+    /// `(ste_ptr, true)` so the caller issues a non-leaf `CMD_CFGI_STE` (`Leaf = 0`).
+    fn resolve_ste(&mut self, sid: usize, allocate_l2: bool) -> Result<(*mut u64, bool), i64> {
+        if sid >= self.strtab_entries {
+            return Err(errno::ERR_INVAL);
+        }
+        if !self.two_level_strtab {
+            let ste = unsafe { (frame::phys_to_virt(self.strtab_phys) as *mut u64).add(sid * 8) };
+            return Ok((ste, false));
+        }
+
+        let l1_idx = sid >> self.strtab_split;
+        let l2_idx = sid & ((1usize << self.strtab_split) - 1);
+        let l1_ptr = frame::phys_to_virt(self.strtab_phys) as *mut u64;
+        let l1_desc = unsafe { l1_ptr.add(l1_idx).read_volatile() };
+        let span = l1_desc & 0x1F;
+
+        if span != 0 {
+            let l2_phys = PhysAddr(l1_desc & 0x000F_FFFF_FFFF_FFC0);
+            let ste = unsafe { (frame::phys_to_virt(l2_phys) as *mut u64).add(l2_idx * 8) };
+            return Ok((ste, false));
+        }
+
+        if !allocate_l2 {
+            return Err(errno::ERR_INVAL);
+        }
+
+        // Allocate 1 page (4 KiB = 64 * 64B STEs) and initialize every STE to Abort/Block.
+        let l2_phys = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+        let l2_base = frame::phys_to_virt(l2_phys) as *mut u64;
+        let l2_entries = 1usize << self.strtab_split;
+        for i in 0..l2_entries {
+            unsafe {
+                l2_base.add(i * 8).write_volatile(STE_ABORT_DW0);
+            }
+        }
+        dsb_ishst();
+
+        // Publish L1STD: L2Ptr[51:6] | Span = SPLIT + 1 (64 valid STEs in L2 table).
+        let new_l1 = (l2_phys.0 & 0x000F_FFFF_FFFF_FFC0) | ((self.strtab_split + 1) as u64);
+        unsafe {
+            l1_ptr.add(l1_idx).write_volatile(new_l1);
+        }
+        dsb_sy();
+
+        let ste = unsafe { l2_base.add(l2_idx * 8) };
+        Ok((ste, true))
+    }
+
+    /// Probes an ARM SMMUv3 controller at `mmio_phys`, allocates its 2-level (or linear)
+    /// Stream Table, Command Queue, and Event Queue, initializes all unattached STEs to
+    /// Abort/Block (`Config = 0b000, V = 1`), and enables hardware DMA isolation.
     pub fn probe_and_init(mmio_phys: u64) -> Option<Self> {
         if mmio_phys == 0 {
             return None;
@@ -284,6 +351,8 @@ impl ArmSmmuV3 {
             mmio,
             strtab_phys: PhysAddr::ZERO,
             strtab_entries: 0,
+            two_level_strtab: false,
+            strtab_split: STRTAB_2LVL_SPLIT,
             cmdq_phys: PhysAddr::ZERO,
             cmdq_log2size: CMDQ_LOG2SIZE,
             cmdq_prod: 0,
@@ -309,11 +378,8 @@ impl ArmSmmuV3 {
         let hw_oas = (idr5 & 0x7) as u64;
         smmu.oas_code = hw_oas.min(0b101);
 
-        let hw_sidsize = idr1 & 0x3F;
-        let strtab_log2 = STRTAB_LOG2SIZE.min(hw_sidsize.max(1));
-        let strtab_entries = 1usize << strtab_log2;
-        let strtab_bytes = strtab_entries * 64;
-        let strtab_pages = strtab_bytes.div_ceil(PAGE_SIZE);
+        let hw_sidsize = (idr1 & 0x3F).max(1);
+        let supports_2lvl = ((idr0 >> 27) & 0x3) >= 1 && hw_sidsize > STRTAB_2LVL_SPLIT;
 
         let hw_cmdqs = (idr1 >> 21) & 0x1F;
         let cmdq_log2 = CMDQ_LOG2SIZE.min(hw_cmdqs.max(1));
@@ -326,36 +392,61 @@ impl ArmSmmuV3 {
             return None;
         }
 
-        // 2. Allocate linear Stream Table (aligned to table size), Command Queue, Event Queue.
-        let strtab_phys = alloc_aligned_contiguous(strtab_pages, strtab_bytes.max(64))?;
+        // 2. Allocate Stream Table (prefer 2-level supporting up to 65,536 SIDs with only
+        //    8 KiB L1 footprint; fall back to linear up to 4096 STEs if ST_LEVEL == 0),
+        //    plus Command Queue and Event Queue.
+        let (strtab_phys, strtab_entries, strtab_base_cfg, two_level_strtab) = if supports_2lvl {
+            let log2size = hw_sidsize.min(STRTAB_2LVL_MAX_LOG2);
+            let l1_entries = 1usize << (log2size - STRTAB_2LVL_SPLIT);
+            let l1_bytes = (l1_entries * 8).max(64);
+            let l1_pages = l1_bytes.div_ceil(PAGE_SIZE);
+            // Zeroed L1STDs have Span = 0 -> hardware aborts all unattached streams!
+            let phys = alloc_aligned_contiguous(l1_pages, l1_bytes.next_power_of_two())?;
+            let cfg = STRTAB_FMT_2LVL | (STRTAB_2LVL_SPLIT << 6) | (log2size & 0x3F);
+            (phys, 1usize << log2size, cfg, true)
+        } else {
+            let (_, free_frames) = frame::stats();
+            let ram_bounded_log2 = if free_frames >= 2048 {
+                STRTAB_LINEAR_MAX_LOG2
+            } else {
+                10 // 1024 STEs (64 KiB) on constrained RAM
+            };
+            let log2size = hw_sidsize.min(ram_bounded_log2);
+            let entries = 1usize << log2size;
+            let bytes = entries * 64;
+            let pages = bytes.div_ceil(PAGE_SIZE);
+            let phys = alloc_aligned_contiguous(pages, bytes.max(64))?;
+            // Initialize every linear STE to Abort/Block (Config = 0b000, V = 1).
+            let ste_base = frame::phys_to_virt(phys) as *mut u64;
+            for sid in 0..entries {
+                unsafe {
+                    ste_base.add(sid * 8).write_volatile(STE_ABORT_DW0);
+                }
+            }
+            (phys, entries, log2size & 0x3F, false)
+        };
+
         let cmdq_phys = frame::alloc_frame()?;
         let evtq_phys = frame::alloc_frame()?;
 
         smmu.strtab_phys = strtab_phys;
         smmu.strtab_entries = strtab_entries;
+        smmu.two_level_strtab = two_level_strtab;
+        smmu.strtab_split = STRTAB_2LVL_SPLIT;
         smmu.cmdq_phys = cmdq_phys;
         smmu.cmdq_log2size = cmdq_log2;
         smmu.evtq_phys = evtq_phys;
         smmu.evtq_log2size = evtq_log2;
-
-        // 3. Initialize every STE to Bypass (Config = 0b100, V = 1) so unattached streams never fault.
-        let ste_base = frame::phys_to_virt(strtab_phys) as *mut u64;
-        let bypass_dw0: u64 = (0b100u64 << 1) | 1u64;
-        for sid in 0..strtab_entries {
-            unsafe {
-                ste_base.add(sid * 8).write_volatile(bypass_dw0);
-            }
-        }
         dsb_sy();
 
-        // 4. Program CR1 (WB cacheable, inner-shareable) and CR2 (PTM | RECINVSID).
+        // 3. Program CR1 (WB cacheable, inner-shareable) and CR2 (PTM | RECINVSID).
         let cr1: u32 = (0b11 << 10) | (0b01 << 8) | (0b01 << 6) | (0b11 << 4) | (0b01 << 2) | 0b01;
         smmu.write32(REG_CR1, cr1);
         smmu.write32(REG_CR2, (1 << 2) | (1 << 1));
 
-        // 5. Program Stream Table, Command Queue, and Event Queue registers.
+        // 4. Program Stream Table, Command Queue, and Event Queue registers.
         smmu.write64(REG_STRTAB_BASE, (1u64 << 62) | (strtab_phys.0 & !0x3F));
-        smmu.write32(REG_STRTAB_BASE_CFG, strtab_log2 & 0x3F);
+        smmu.write32(REG_STRTAB_BASE_CFG, strtab_base_cfg);
 
         smmu.write64(
             REG_CMDQ_BASE,
@@ -372,13 +463,13 @@ impl ArmSmmuV3 {
         smmu.write32(REG_EVTQ_CONS, 0);
         dsb_sy();
 
-        // 6. Enable SMMU, Command Queue, and Event Queue.
+        // 5. Enable SMMU, Command Queue, and Event Queue.
         smmu.write32(REG_CR0, CR0_ENABLE_ALL);
         if !smmu.poll_cr0ack(CR0_ENABLE_ALL, CR0_ENABLE_ALL) {
             return None;
         }
 
-        // 7. Invalidate all cached stream configs and TLB entries.
+        // 6. Invalidate all cached stream configs and TLB entries.
         smmu.push_cmd(CMD_CFGI_ALL, 31);
         smmu.push_cmd(CMD_TLBI_NSNH_ALL, 0);
         smmu.push_cmd(CMD_TLBI_NH_ALL, 0);
@@ -509,8 +600,9 @@ impl ArmSmmuV3 {
         Ok(domain_id)
     }
 
-    /// Reclaims `domain_id`, restoring its attached STE to Bypass, flushing STE/IOTLB caches,
-    /// draining `EVTQ`, and freeing all Stage-1 page-table frames and its Context Descriptor.
+    /// Reclaims `domain_id`, reverting its attached STE to Abort/Block (`Config = 0b000, V = 1`),
+    /// flushing STE/IOTLB caches, draining `EVTQ`, and freeing all Stage-1 page-table frames
+    /// and its Context Descriptor.
     pub fn free_domain(&mut self, domain_id: u32) {
         let Some(slot) = self
             .domains
@@ -524,11 +616,8 @@ impl ArmSmmuV3 {
         };
 
         if let Some(sid) = dom.attached_sid {
-            if (sid as usize) < self.strtab_entries {
-                let ste = unsafe {
-                    (frame::phys_to_virt(self.strtab_phys) as *mut u64).add((sid as usize) * 8)
-                };
-                // Break-before-make STE revert back to Bypass (Config = 0b100, V = 1).
+            if let Ok((ste, _)) = self.resolve_ste(sid as usize, false) {
+                // Break-before-make STE revert back to Abort/Block (Config = 0b000, V = 1).
                 unsafe {
                     ste.add(0).write_volatile(0);
                 }
@@ -536,13 +625,12 @@ impl ArmSmmuV3 {
                 self.push_cmd(CMD_CFGI_STE | ((sid as u64) << 32), 1);
                 self.cmd_sync();
 
-                let bypass_dw0: u64 = (0b100u64 << 1) | 1u64;
                 unsafe {
                     for i in 1..8 {
                         ste.add(i).write_volatile(0);
                     }
                     dsb_ishst();
-                    ste.add(0).write_volatile(bypass_dw0);
+                    ste.add(0).write_volatile(STE_ABORT_DW0);
                 }
                 dsb_ishst();
                 self.push_cmd(CMD_CFGI_STE | ((sid as u64) << 32), 1);
@@ -577,18 +665,20 @@ impl ArmSmmuV3 {
             .ok_or(errno::ERR_INVAL)?;
         let dom = self.domains[slot].unwrap();
 
+        let (ste, new_l2) = self.resolve_ste(sid, true)?;
+        let cfgi_leaf = if new_l2 { 0u64 } else { 1u64 };
+
         // STE dw0: V=1, Config=0b101 (Stage 1 translate), S1Fmt=0b00 (linear), S1ContextPtr=cd_phys, S1CDMax=0.
         let ste_dw0: u64 = 1u64 | (0b101u64 << 1) | (dom.cd_phys.0 & 0x000F_FFFF_FFFF_FFC0);
         // STE dw1: S1DSS=0b10 (use CD0), S1CIR=1 (WB), S1COR=1 (WB), S1CSH=3 (Inner Shareable), STRW=0 (NS-EL1).
         let ste_dw1: u64 = 0b10u64 | (0b01u64 << 2) | (0b01u64 << 4) | (0b11u64 << 6);
 
-        let ste = unsafe { (frame::phys_to_virt(self.strtab_phys) as *mut u64).add(sid * 8) };
         // Break-before-make STE update (ARM IHI 0070 §3.21.3.1): invalidate old valid STE first.
         unsafe {
             ste.add(0).write_volatile(0);
         }
         dsb_ishst();
-        self.push_cmd(CMD_CFGI_STE | ((requester_id as u64) << 32), 1);
+        self.push_cmd(CMD_CFGI_STE | ((requester_id as u64) << 32), cfgi_leaf);
         self.cmd_sync();
 
         unsafe {
@@ -606,8 +696,8 @@ impl ArmSmmuV3 {
             d.attached_sid = Some(requester_id);
         }
 
-        // Invalidate STE cache for this stream and sync.
-        self.push_cmd(CMD_CFGI_STE | ((requester_id as u64) << 32), 1);
+        // Invalidate STE cache (L1+L2 if newly populated) for this stream and sync.
+        self.push_cmd(CMD_CFGI_STE | ((requester_id as u64) << 32), cfgi_leaf);
         self.push_cmd(
             CMD_TLBI_NH_ASID | (((domain_id as u64) & 0xFFFF) << 48),
             0,

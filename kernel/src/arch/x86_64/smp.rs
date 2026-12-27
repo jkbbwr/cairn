@@ -399,15 +399,27 @@ pub fn handle_ipi() {
 }
 
 /// Handles a `TLB_SHOOTDOWN_VECTOR` (`0xF1`) interrupt on the current CPU by capturing the
-/// active shootdown generation, reloading `CR3`, and publishing this CPU's ack generation.
+/// active shootdown generation, flushing cached PCIDs/TLB, and publishing this CPU's ack generation.
 #[inline]
 pub fn handle_tlb_shootdown() {
     // Capture generation BEFORE flushing CR3 so this flush is only credited to shootdowns
     // whose page-table updates were already visible when the CR3 reload executed.
     let shootdown_gen = SHOOTDOWN_GEN.load(Ordering::Acquire);
-    let cr3 = read_cr3();
-    unsafe {
-        write_cr3(cr3);
+    if super::user::is_pcid_enabled() {
+        super::vspace::clear_local_cpu_pcids();
+        if super::user::is_invpcid_enabled() {
+            unsafe { super::vspace::invpcid_all_context() };
+        } else {
+            let cr3 = read_cr3() & !super::vspace::CR3_NOFLUSH;
+            unsafe {
+                write_cr3(cr3);
+            }
+        }
+    } else {
+        let cr3 = read_cr3();
+        unsafe {
+            write_cr3(cr3);
+        }
     }
     let me = super::cpu::current_cpu().cpu_id as usize;
     if me < MAX_CPUS {
@@ -415,13 +427,25 @@ pub fn handle_tlb_shootdown() {
     }
 }
 
-/// Flushes local TLB via `CR3` reload and, when multiple CPUs are online, broadcasts
+/// Flushes local TLB (PCID-aware) and, when multiple CPUs are online, broadcasts
 /// `TLB_SHOOTDOWN_VECTOR` (`0xF1`) to all other online CPUs and waits (bounded) until each
 /// target acknowledges the current monotonic shootdown generation.
 pub fn tlb_shootdown_all() {
-    let cr3 = read_cr3();
-    unsafe {
-        write_cr3(cr3);
+    if super::user::is_pcid_enabled() {
+        super::vspace::invalidate_all_pcids_all_cpus();
+        if super::user::is_invpcid_enabled() {
+            unsafe { super::vspace::invpcid_all_context() };
+        } else {
+            let cr3 = read_cr3() & !super::vspace::CR3_NOFLUSH;
+            unsafe {
+                write_cr3(cr3);
+            }
+        }
+    } else {
+        let cr3 = read_cr3();
+        unsafe {
+            write_cr3(cr3);
+        }
     }
 
     if online_cpu_count() <= 1 {
@@ -490,10 +514,13 @@ pub fn tlb_shootdown_all() {
     SHOOTDOWN_LOCK.store(false, Ordering::Release);
 }
 
-/// Performs an ASID-targeted cross-core TLB shootdown on x86_64 via the generational
-/// `TLB_SHOOTDOWN_VECTOR` IPI protocol.
+/// Performs an ASID/PCID-targeted cross-core TLB shootdown on x86_64 via the generational
+/// `TLB_SHOOTDOWN_VECTOR` IPI protocol (marking the target PCID dirty on all CPUs first).
 #[inline]
-pub fn tlb_shootdown_asid(_asid: u16) {
+pub fn tlb_shootdown_asid(asid: u16) {
+    if super::user::is_pcid_enabled() {
+        super::vspace::invalidate_pcid_all_cpus(super::vspace::pcid_for_asid(asid));
+    }
     tlb_shootdown_all();
 }
 

@@ -32,7 +32,7 @@ use cairn_abi::{
 };
 use cairn_gpu::Canvas;
 use cairn_rt::{SlabView, SystemRing};
-use cairn_svc::fb::{FbInputEvent, FbServiceClient, fb_input_kind};
+use cairn_svc::fb::{FbInputEvent, FbServiceClient, fb_input_kind, fb_spawn_app};
 
 use crate::grid::{
     CELL_H, CELL_W, TERM_COLS, TERM_PIXEL_H, TERM_PIXEL_W, TERM_ROWS, TermGrid, fnv1a_pixels,
@@ -436,13 +436,52 @@ fn write_output_crlf(grid: &mut TermGrid, bytes: &[u8]) {
 
 /// Executes one interactive command inside the graphical terminal.
 /// Returns `true` if the shell should exit.
-fn execute_command(grid: &mut TermGrid, line: &str) -> bool {
-    let tokens = split_shell_args(line);
+fn execute_command(grid: &mut TermGrid, line: &str, fb: Option<&mut FbServiceClient>) -> bool {
+    let mut tokens = split_shell_args(line);
+    if tokens.is_empty() {
+        return false;
+    }
+    let background = if tokens.last().map(String::as_str) == Some("&") {
+        tokens.pop();
+        true
+    } else {
+        false
+    };
     if tokens.is_empty() {
         return false;
     }
     let cmd = tokens[0].as_str();
     let rest = &tokens[1..];
+
+    // Native multi-window GUI app launchers (`term`, `term &`, `top --gui`, `top --gui &`, `monitor`).
+    if let Some(fb_client) = fb {
+        let spawn_kind = match cmd {
+            "term" if !rest.iter().any(|a| a == "--demo" || a == "--help" || a == "-h") => {
+                Some((fb_spawn_app::TERM, "Cairn Terminal (term)"))
+            }
+            "monitor" => Some((fb_spawn_app::MONITOR, "Cairn System Monitor (top --gui)")),
+            "top" if rest.iter().any(|a| a == "--gui") => {
+                Some((fb_spawn_app::MONITOR, "Cairn System Monitor (top --gui)"))
+            }
+            _ => None,
+        };
+        if let Some((kind, label)) = spawn_kind {
+            let res = cairn::__rt::with_runtime(|rt| fb_client.request_spawn_app(&mut rt.sys, kind));
+            match res {
+                Some(Ok(())) => {
+                    let mode = if background { " &" } else { "" };
+                    grid.write_str(&format!("\x1b[32m[gui]\x1b[0m launched {label}{mode}\r\n"));
+                }
+                Some(Err(e)) => {
+                    grid.write_str(&format!("\x1b[31m[gui] failed to launch {label}: errno {e}\x1b[0m\r\n"));
+                }
+                None => {
+                    grid.write_str("\x1b[31m[gui] runtime unavailable\x1b[0m\r\n");
+                }
+            }
+            return false;
+        }
+    }
 
     match cmd {
         "exit" | "quit" => return true,
@@ -459,12 +498,13 @@ fn execute_command(grid: &mut TermGrid, line: &str) -> bool {
             grid.write_str("    sys                   Live Ring-0 telemetry (CPUs, RAM, traps)\r\n");
             grid.write_str("    echo [args...]        Echo arguments\r\n");
             grid.write_str("    clear / help / exit   Screen control & exit\r\n");
-            grid.write_str("  \x1b[1;32mExternal programs:\x1b[0m\r\n");
-            grid.write_str("    Run any Cairn binary (e.g. bench, stone, hello-c, python,\r\n");
-            grid.write_str("    linux-emu, dmesg, lspci, top --once)\r\n");
-            grid.write_str("  \x1b[1;32mShortcuts:\x1b[0m\r\n");
-            grid.write_str("    Left/Right/Home/End/Del, Up/Down history, Ctrl+L clear,\r\n");
-            grid.write_str("    Ctrl+C cancel, Shift+PgUp/PgDn scrollback, Ctrl+D exit\r\n");
+            grid.write_str("  \x1b[1;32mGUI apps (open tiled windows):\x1b[0m\r\n");
+            grid.write_str("    term [&]              Open a new isolated terminal window\r\n");
+            grid.write_str("    top --gui [&]         Open Cairn System Monitor window\r\n");
+            grid.write_str("  \x1b[1;32mDesktop shortcuts:\x1b[0m\r\n");
+            grid.write_str("    Super+Enter / Super+M Spawn Term / System Monitor\r\n");
+            grid.write_str("    Super+HJKL / Space / F Focus / Swap Master / Fullscreen\r\n");
+            grid.write_str("    Super+Q / Alt+1..3    Close window / Switch workspace\r\n");
         }
         "echo" => {
             let joined = rest.join(" ");
@@ -813,11 +853,17 @@ fn run_interactive(
             });
         }
 
-        let n = cairn::__rt::with_runtime(|rt| {
+        let poll_res = cairn::__rt::with_runtime(|rt| {
             fb.poll_input(&mut rt.sys, surface_id, &mut events)
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
+        });
+        let n = match poll_res {
+            Some(Ok(count)) => count,
+            Some(Err(_)) => {
+                // Surface was closed by compositor chrome ([x] button or Super+Q).
+                break;
+            }
+            None => break,
+        };
 
         if n == 0 {
             time::sleep_ms(16);
@@ -970,7 +1016,7 @@ fn run_interactive(
                         let cmd_line = editor.as_string();
                         editor.push_history(&cmd_line);
                         editor.clear_line();
-                        if execute_command(grid, &cmd_line) {
+                        if execute_command(grid, &cmd_line, Some(fb)) {
                             should_exit = true;
                             break;
                         }

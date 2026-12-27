@@ -1,18 +1,23 @@
 //! Dual-mapped capability-backed guest memory manager (`GuestMem`).
 //!
 //! Every page mapped into the sandboxed `TrustTier::Untrusted` Linux guest domain
-//! (ELF `PT_LOAD` segments, Linux initial stack, `brk` heap, and `mmap` regions) is
-//! allocated by `linux-emu` via `OP_MEM_ALLOC` and mapped into BOTH:
+//! (main ELF `PT_LOAD` segments, dynamic linker `PT_INTERP` segments, Linux initial
+//! stack, `brk` heap, `mmap` regions, and clone thread trampoline) is allocated by
+//! `linux-emu` via `OP_MEM_ALLOC` and mapped into BOTH:
 //! - `linux-emu` (RW mirror via `OP_MEM_MAP(SELF_DOMAIN, va=0)` auto-VMA), and
 //! - the child domain (strict-W^X via `OP_MEM_MAP(child_cap, guest_va)`).
 //!
 //! This gives `linux-emu` O(1), bounds-checked read/write access to every byte of
-//! guest memory with ZERO kernel cross-process memory syscalls.
+//! guest memory — as well as direct host-VA translation for kernel `OP_FUTEX` — with
+//! ZERO kernel cross-process memory syscalls.
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicU32;
 
-use cairn_abi::{CapId, Cqe, PAGE_SIZE, Sqe, cap_rights, cqe_flags, opcode};
+use cairn_abi::{CapId, Cqe, PAGE_SIZE, Sqe, cap_rights, cqe_flags, opcode, trap_arch};
 
 /// Maximum pages permitted per single `OP_MEM_ALLOC` SQE (matches microkernel limit).
 const MAX_ALLOC_PAGES: usize = 512;
@@ -21,20 +26,34 @@ const MAX_ALLOC_PAGES: usize = 512;
 pub const GUEST_STACK_TOP: u64 = 0x0000_0000_7F00_0000;
 /// Initial eagerly mapped Linux guest stack size (256 KiB).
 pub const GUEST_STACK_INITIAL_BYTES: u64 = 256 * 1024;
-/// Minimum allowed guest stack growth floor (1 MiB total stack cap).
-pub const GUEST_STACK_MIN: u64 = GUEST_STACK_TOP - 1024 * 1024;
+/// Minimum allowed guest stack growth floor (8 MiB total stack cap, matching `RLIMIT_STACK`).
+pub const GUEST_STACK_MIN: u64 = GUEST_STACK_TOP - 8 * 1024 * 1024;
 
-/// Starting virtual address for anonymous `mmap` allocations in the Linux guest.
-const GUEST_MMAP_BASE: u64 = 0x0000_0000_4000_0000;
-/// Upper ceiling for `mmap` allocations (kept safely below the guest stack).
-const GUEST_MMAP_LIMIT: u64 = 0x0000_0000_7000_0000;
-/// Maximum `brk` heap growth permitted per guest (8 MiB).
-const MAX_BRK_GROWTH: u64 = 8 * 1024 * 1024;
+/// Dedicated 1-page RX guest trampoline for `clone(CLONE_THREAD)` secondary VCores.
+pub const CLONE_TRAMPOLINE_VA: u64 = 0x0000_0000_7E00_0000;
+/// Dedicated 1-page RW per-thread init block array for `clone(CLONE_THREAD)` (`32 * 128` bytes).
+pub const CLONE_DATA_VA: u64 = 0x0000_0000_7E00_1000;
+/// Byte stride of each `ThreadInitBlock` slot in `CLONE_DATA_VA`.
+pub const CLONE_SLOT_STRIDE: u64 = 128;
+/// Maximum concurrent clone thread init slots in `CLONE_DATA_VA`.
+pub const MAX_CLONE_SLOTS: usize = (PAGE_SIZE as u64 / CLONE_SLOT_STRIDE) as usize;
+
+/// Load bias for dynamically linked / PIE (`ET_DYN`) main executables.
+pub const MAIN_PIE_LOAD_BIAS: u64 = 0x0000_0000_4000_0000;
+/// Starting virtual address for `mmap` allocations in the Linux guest (512 MiB window).
+pub const GUEST_MMAP_BASE: u64 = 0x0000_0000_5000_0000;
+/// Upper ceiling for `mmap` allocations (kept safely below `INTERP_LOAD_BIAS`).
+pub const GUEST_MMAP_LIMIT: u64 = 0x0000_0000_7000_0000;
+/// Load bias for `PT_INTERP` dynamic linker ELFs (`ld-linux.so` / `ld-musl.so`).
+pub const INTERP_LOAD_BIAS: u64 = 0x0000_0000_7000_0000;
+/// Maximum `brk` heap growth permitted per guest (64 MiB; stays below `GUEST_MMAP_BASE`).
+const MAX_BRK_GROWTH: u64 = 64 * 1024 * 1024;
 
 /// Standard Linux errno values used by memory helpers.
-pub const EFAULT: i64 = -14;
-pub const EINVAL: i64 = -22;
 pub const ENOMEM: i64 = -12;
+pub const EFAULT: i64 = -14;
+pub const EEXIST: i64 = -17;
+pub const EINVAL: i64 = -22;
 pub const ENAMETOOLONG: i64 = -36;
 
 /// Linux `PROT_*` flags.
@@ -46,6 +65,64 @@ pub const PROT_EXEC: u64 = 0x4;
 pub const MREMAP_MAYMOVE: u64 = 1;
 pub const MREMAP_FIXED: u64 = 2;
 pub const MREMAP_DONTUNMAP: u64 = 4;
+
+/// Placement mode for `mmap` calls (`MAP_FIXED` vs `MAP_FIXED_NOREPLACE` vs hint).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapFixedMode {
+    None,
+    Fixed,
+    FixedNoReplace,
+}
+
+/// Verified aarch64 clone child trampoline:
+/// ```asm
+/// mov x9, x0              // save init_block_va
+/// ldr x10, [x9, #0]       // entry_pc (instruction after svc #0)
+/// ldr x11, [x9, #16]      // tls_base
+/// msr tpidr_el0, x11      // install child TLS directly in EL0
+/// mov x0, #0              // child clone() return value = 0
+/// br  x10                 // resume at frame.pc with sp = newsp
+/// ```
+pub const AARCH64_CLONE_TRAMPOLINE: [u8; 24] = [
+    0xE9, 0x03, 0x00, 0xAA, 0x2A, 0x01, 0x40, 0xF9, 0x2B, 0x09, 0x40, 0xF9, 0x4B, 0xD0, 0x1B,
+    0xD5, 0x00, 0x00, 0x80, 0xD2, 0x40, 0x01, 0x1F, 0xD6,
+];
+
+/// Verified RV64I clone child trampoline (uncompressed instructions, universal RV64):
+/// ```asm
+/// ld   t0, 0(a0)          // entry_pc
+/// ld   tp, 16(a0)         // tls_base -> tp (x4)
+/// addi a0, zero, 0        // child clone() return value = 0
+/// jalr zero, 0(t0)        // resume at frame.pc with sp = newsp
+/// ```
+pub const RISCV64_CLONE_TRAMPOLINE: [u8; 16] = [
+    0x83, 0x32, 0x05, 0x00, 0x03, 0x32, 0x05, 0x01, 0x13, 0x05, 0x00, 0x00, 0x67, 0x80, 0x02,
+    0x00,
+];
+
+/// Verified x86_64 clone child trampoline:
+/// ```asm
+/// mov r12, rdi
+/// mov rsi, [r12 + 16]     // tls_base
+/// test rsi, rsi
+/// jz .skip_tls
+/// mov eax, 158            // SYS_arch_prctl
+/// mov edi, 0x1002         // ARCH_SET_FS
+/// syscall                 // linux-emu replies RESUME_SET_TLS
+/// .skip_tls:
+/// mov r9,  [r12 + 24]     // preserve musl __clone function pointer in %r9
+/// mov rsp, [r12 + 8]      // exact child_sp = newsp
+/// mov r11, [r12 + 0]      // entry_pc = frame.pc
+/// xor r12d, r12d
+/// xor eax, eax            // child clone() return value = 0
+/// jmp r11
+/// ```
+pub const X86_64_CLONE_TRAMPOLINE: [u8; 47] = [
+    0x49, 0x89, 0xFC, 0x49, 0x8B, 0x74, 0x24, 0x10, 0x48, 0x85, 0xF6, 0x74, 0x0C, 0xB8, 0x9E,
+    0x00, 0x00, 0x00, 0xBF, 0x02, 0x10, 0x00, 0x00, 0x0F, 0x05, 0x4D, 0x8B, 0x4C, 0x24, 0x18,
+    0x49, 0x8B, 0x64, 0x24, 0x08, 0x4D, 0x8B, 0x1C, 0x24, 0x45, 0x31, 0xE4, 0x31, 0xC0, 0x41,
+    0xFF, 0xE3,
+];
 
 #[inline]
 pub const fn align_down(addr: u64, align: u64) -> u64 {
@@ -85,12 +162,65 @@ pub fn prot_to_cairn_rights(prot: u64) -> Result<Option<u32>, i64> {
     Ok(Some(rights))
 }
 
+/// Pure interval subtraction `[r_start, r_end) \ [cut_start, cut_end)` returning up to
+/// two surviving `(start, len)` pieces.
+#[inline]
+pub fn subtract_interval(
+    r_start: u64,
+    r_len: u64,
+    cut_start: u64,
+    cut_end: u64,
+) -> (Option<(u64, u64)>, Option<(u64, u64)>) {
+    let r_end = r_start.saturating_add(r_len);
+    if r_end <= cut_start || r_start >= cut_end {
+        return (Some((r_start, r_len)), None);
+    }
+    let left = if r_start < cut_start {
+        Some((r_start, cut_start - r_start))
+    } else {
+        None
+    };
+    let right = if r_end > cut_end {
+        Some((cut_end, r_end - cut_end))
+    } else {
+        None
+    };
+    (left, right)
+}
+
+/// Pure interval split of `[r_start, r_end)` against `[cut_start, cut_end)` into
+/// `(prefix, overlap, suffix)`.
+#[inline]
+pub fn split_interval(
+    r_start: u64,
+    r_len: u64,
+    cut_start: u64,
+    cut_end: u64,
+) -> (Option<(u64, u64)>, Option<(u64, u64)>, Option<(u64, u64)>) {
+    let r_end = r_start.saturating_add(r_len);
+    if r_end <= cut_start || r_start >= cut_end {
+        return (Some((r_start, r_len)), None, None);
+    }
+    let ov_start = r_start.max(cut_start);
+    let ov_end = r_end.min(cut_end);
+    let prefix = if ov_start > r_start {
+        Some((r_start, ov_start - r_start))
+    } else {
+        None
+    };
+    let overlap = Some((ov_start, ov_end - ov_start));
+    let suffix = if ov_end < r_end {
+        Some((ov_end, r_end - ov_end))
+    } else {
+        None
+    };
+    (prefix, overlap, suffix)
+}
+
 /// Submit a single System SQE synchronously via the global `cairn` runtime,
 /// preserving any interleaved `SYSCALL_TRAP` / `FAULT` CQEs in `pending_events`.
-pub fn submit_sys_sqe(
-    mut sqe: Sqe,
-    pending_events: &mut alloc::collections::VecDeque<Cqe>,
-) -> Result<Cqe, i64> {
+pub fn submit_sys_sqe(sqe: Sqe, pending_events: &mut VecDeque<Cqe>) -> Result<Cqe, i64> {
+    let mut sqe = sqe;
     cairn::__rt::with_runtime(|rt| {
         let target_ud = rt.alloc_ud();
         sqe.user_data = target_ud;
@@ -128,13 +258,24 @@ pub fn submit_sys_sqe(
     .unwrap_or(Err(cairn_abi::errno::ERR_INVAL))
 }
 
+/// Shared ownership record for an allocated `MemoryObject` and its host RW mirror.
+/// When a `GuestRegion` is split by `mprotect`, the split sub-regions share this backing
+/// so the host mirror and capability are released cleanly once the final sub-region is unmapped.
+#[derive(Debug)]
+struct MemCapBacking {
+    mem_cap: CapId,
+    host_base: u64,
+    total_len: u64,
+}
+
 /// One capability-backed region mapped into both `linux-emu` (RW mirror) and the guest.
 #[derive(Clone, Debug)]
 pub struct GuestRegion {
     pub guest_va: u64,
     pub host_va: u64,
     pub len: u64,
-    pub mem_cap: CapId,
+    pub mem_page_offset: u32,
+    backing: Arc<MemCapBacking>,
     pub child_rights: u32,
     pub mapped_in_child: bool,
 }
@@ -144,27 +285,42 @@ impl GuestRegion {
     pub const fn guest_end(&self) -> u64 {
         self.guest_va.saturating_add(self.len)
     }
+
+    #[inline]
+    fn mem_cap(&self) -> CapId {
+        self.backing.mem_cap
+    }
 }
 
 /// Reserved `PROT_NONE` virtual range in the guest (no backing frames until `mprotect`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReservedRange {
     start: u64,
     len: u64,
 }
 
-/// Tracks all dual-mapped regions, `brk` heap, `mmap` cursor, and stack bounds for a guest.
+/// Threshold above which anonymous RW `mmap` / `mprotect` regions eagerly map their top
+/// 64 KiB (for TLS / TSD / initial thread stack frames) and demand-page the lower region on fault.
+const LAZY_ANON_THRESHOLD: u64 = 256 * 1024;
+/// Eagerly mapped tail window (64 KiB) for large anonymous RW regions (e.g. 8 MiB thread stacks).
+const LAZY_EAGER_TAIL_BYTES: u64 = 64 * 1024;
+/// Granularity (16 KiB = 4 pages) for demand-faulting pages inside a `lazy_rw` region.
+const LAZY_FAULT_CHUNK_BYTES: u64 = 16 * 1024;
+
+/// Tracks all dual-mapped regions, `brk` heap, `mmap` cursor, stack bounds, and clone trampoline.
 pub struct GuestMem {
     pub child_cap: CapId,
     pub quota_cap: CapId,
     regions: Vec<GuestRegion>,
     reserved: Vec<ReservedRange>,
+    lazy_rw: Vec<ReservedRange>,
     pub brk_start: u64,
     pub brk_cur: u64,
     pub brk_mapped_end: u64,
     mmap_cursor: u64,
     pub stack_bottom: u64,
     pub stack_top: u64,
+    clone_trampoline_mapped: bool,
 }
 
 impl GuestMem {
@@ -174,12 +330,14 @@ impl GuestMem {
             quota_cap,
             regions: Vec::new(),
             reserved: Vec::new(),
+            lazy_rw: Vec::new(),
             brk_start: 0,
             brk_cur: 0,
             brk_mapped_end: 0,
             mmap_cursor: GUEST_MMAP_BASE,
             stack_bottom: GUEST_STACK_TOP,
             stack_top: GUEST_STACK_TOP,
+            clone_trampoline_mapped: false,
         }
     }
 
@@ -190,7 +348,7 @@ impl GuestMem {
         self.brk_mapped_end = aligned;
     }
 
-    /// Returns true if any existing mapped or reserved interval overlaps `[start, start + len)`.
+    /// Returns true if any existing mapped, reserved, or lazy-RW interval overlaps `[start, start + len)`.
     pub fn overlaps(&self, start: u64, len: u64) -> bool {
         let end = start.saturating_add(len);
         self.regions
@@ -200,6 +358,123 @@ impl GuestMem {
                 .reserved
                 .iter()
                 .any(|r| r.start < end && start < r.start.saturating_add(r.len))
+            || self
+                .lazy_rw
+                .iter()
+                .any(|r| r.start < end && start < r.start.saturating_add(r.len))
+    }
+
+    /// Allocate an anonymous RW range: eagerly map small ranges (`<= LAZY_ANON_THRESHOLD`),
+    /// or eagerly map the top 64 KiB and demand-page the lower sub-range for large allocations
+    /// (such as 8 MiB `pthread_create` thread stacks).
+    fn alloc_anon_rw_or_lazy(
+        &mut self,
+        guest_va: u64,
+        aligned_len: u64,
+        rights: u32,
+        pending: &mut VecDeque<Cqe>,
+    ) -> Result<(), i64> {
+        if rights == (cap_rights::READ | cap_rights::WRITE)
+            && aligned_len > LAZY_ANON_THRESHOLD
+            && aligned_len > LAZY_EAGER_TAIL_BYTES
+        {
+            let lazy_len = aligned_len - LAZY_EAGER_TAIL_BYTES;
+            let eager_va = guest_va.saturating_add(lazy_len);
+            self.alloc_and_map(eager_va, LAZY_EAGER_TAIL_BYTES, rights, pending)?;
+            self.lazy_rw.push(ReservedRange {
+                start: guest_va,
+                len: lazy_len,
+            });
+            Ok(())
+        } else {
+            self.alloc_and_map(guest_va, aligned_len, rights, pending)?;
+            Ok(())
+        }
+    }
+
+    /// Demand-fault a page (and up to `LAZY_FAULT_CHUNK_BYTES` aligned around it) if `far`
+    /// falls within a `lazy_rw` anonymous RW reservation.
+    pub fn fault_lazy_rw(&mut self, far: u64, pending: &mut VecDeque<Cqe>) -> Result<bool, i64> {
+        let page_va = align_down(far, PAGE_SIZE as u64);
+        let Some(idx) = self
+            .lazy_rw
+            .iter()
+            .position(|r| page_va >= r.start && page_va < r.start.saturating_add(r.len))
+        else {
+            return Ok(false);
+        };
+        let r = self.lazy_rw[idx];
+        let r_end = r.start.saturating_add(r.len);
+        let chunk_start = align_down(page_va, LAZY_FAULT_CHUNK_BYTES).max(r.start);
+        let chunk_end = chunk_start
+            .saturating_add(LAZY_FAULT_CHUNK_BYTES)
+            .min(r_end);
+        let chunk_len = chunk_end - chunk_start;
+
+        self.alloc_and_map(
+            chunk_start,
+            chunk_len,
+            cap_rights::READ | cap_rights::WRITE,
+            pending,
+        )?;
+
+        self.lazy_rw.remove(idx);
+        let (left, right) = subtract_interval(r.start, r.len, chunk_start, chunk_end);
+        if let Some((s, l)) = left {
+            self.lazy_rw.push(ReservedRange { start: s, len: l });
+        }
+        if let Some((s, l)) = right {
+            self.lazy_rw.push(ReservedRange { start: s, len: l });
+        }
+        Ok(true)
+    }
+
+    /// Returns true if the single page `[page_va, page_va + PAGE_SIZE)` is already mapped.
+    pub fn is_page_mapped(&self, page_va: u64) -> bool {
+        let page_end = page_va.saturating_add(PAGE_SIZE as u64);
+        self.regions
+            .iter()
+            .any(|r| r.guest_va < page_end && page_va < r.guest_end())
+    }
+
+    /// Lazily map the arch-specific `clone(CLONE_THREAD)` RX trampoline and RW init-block page.
+    pub fn ensure_clone_trampoline(
+        &mut self,
+        arch_id: u32,
+        pending: &mut VecDeque<Cqe>,
+    ) -> Result<(u64, u64), i64> {
+        if self.clone_trampoline_mapped {
+            return Ok((CLONE_TRAMPOLINE_VA, CLONE_DATA_VA));
+        }
+        let code: &[u8] = match arch_id {
+            trap_arch::AARCH64 => &AARCH64_CLONE_TRAMPOLINE,
+            trap_arch::X86_64 => &X86_64_CLONE_TRAMPOLINE,
+            trap_arch::RISCV64 => &RISCV64_CLONE_TRAMPOLINE,
+            _ => return Err(EINVAL),
+        };
+        self.alloc_and_map_with_init(
+            CLONE_TRAMPOLINE_VA,
+            PAGE_SIZE as u64,
+            cap_rights::READ | cap_rights::EXEC,
+            pending,
+            |chunk_off, host_buf| {
+                if chunk_off == 0 {
+                    let n = code.len().min(host_buf.len());
+                    host_buf[..n].copy_from_slice(&code[..n]);
+                }
+            },
+        )?;
+        if let Err(e) = self.alloc_and_map(
+            CLONE_DATA_VA,
+            PAGE_SIZE as u64,
+            cap_rights::READ | cap_rights::WRITE,
+            pending,
+        ) {
+            let _ = self.munmap(CLONE_TRAMPOLINE_VA, PAGE_SIZE as u64, pending);
+            return Err(e);
+        }
+        self.clone_trampoline_mapped = true;
+        Ok((CLONE_TRAMPOLINE_VA, CLONE_DATA_VA))
     }
 
     /// Allocate backing `MemoryObject`(s) billed to `quota_cap`, map RW mirror(s) into
@@ -211,7 +486,7 @@ impl GuestMem {
         guest_va: u64,
         len: u64,
         child_rights: u32,
-        pending: &mut alloc::collections::VecDeque<Cqe>,
+        pending: &mut VecDeque<Cqe>,
         mut init_chunk: F,
     ) -> Result<u64, i64>
     where
@@ -326,11 +601,17 @@ impl GuestMem {
                 return Err(ENOMEM);
             }
 
+            let backing = Arc::new(MemCapBacking {
+                mem_cap,
+                host_base: host_va,
+                total_len: chunk_bytes,
+            });
             self.regions.push(GuestRegion {
                 guest_va: chunk_guest_va,
                 host_va,
                 len: chunk_bytes,
-                mem_cap,
+                mem_page_offset: 0,
+                backing,
                 child_rights,
                 mapped_in_child: true,
             });
@@ -348,16 +629,34 @@ impl GuestMem {
         guest_va: u64,
         len: u64,
         child_rights: u32,
-        pending: &mut alloc::collections::VecDeque<Cqe>,
+        pending: &mut VecDeque<Cqe>,
     ) -> Result<u64, i64> {
         self.alloc_and_map_with_init(guest_va, len, child_rights, pending, |_, _| {})
     }
 
-    fn rollback_regions(
-        &mut self,
-        keep_len: usize,
-        pending: &mut alloc::collections::VecDeque<Cqe>,
-    ) {
+    fn release_backing_if_last(backing: Arc<MemCapBacking>, pending: &mut VecDeque<Cqe>) {
+        if let Ok(inner) = Arc::try_unwrap(backing) {
+            let _ = submit_sys_sqe(
+                Sqe {
+                    opcode: opcode::OP_MEM_UNMAP,
+                    cap_or_grant: CapId::SELF_DOMAIN.raw(),
+                    args: [inner.host_base, inner.total_len, 0, 0],
+                    ..Sqe::default()
+                },
+                pending,
+            );
+            let _ = submit_sys_sqe(
+                Sqe {
+                    opcode: opcode::OP_CAP_REVOKE,
+                    cap_or_grant: inner.mem_cap.raw(),
+                    ..Sqe::default()
+                },
+                pending,
+            );
+        }
+    }
+
+    fn rollback_regions(&mut self, keep_len: usize, pending: &mut VecDeque<Cqe>) {
         while self.regions.len() > keep_len {
             if let Some(r) = self.regions.pop() {
                 if r.mapped_in_child {
@@ -371,32 +670,13 @@ impl GuestMem {
                         pending,
                     );
                 }
-                let _ = submit_sys_sqe(
-                    Sqe {
-                        opcode: opcode::OP_MEM_UNMAP,
-                        cap_or_grant: CapId::SELF_DOMAIN.raw(),
-                        args: [r.host_va, r.len, 0, 0],
-                        ..Sqe::default()
-                    },
-                    pending,
-                );
-                let _ = submit_sys_sqe(
-                    Sqe {
-                        opcode: opcode::OP_CAP_REVOKE,
-                        cap_or_grant: r.mem_cap.raw(),
-                        ..Sqe::default()
-                    },
-                    pending,
-                );
+                Self::release_backing_if_last(r.backing, pending);
             }
         }
     }
 
     /// Allocate the initial Linux guest stack `[GUEST_STACK_TOP - GUEST_STACK_INITIAL_BYTES, GUEST_STACK_TOP)`.
-    pub fn alloc_initial_stack(
-        &mut self,
-        pending: &mut alloc::collections::VecDeque<Cqe>,
-    ) -> Result<u64, i64> {
+    pub fn alloc_initial_stack(&mut self, pending: &mut VecDeque<Cqe>) -> Result<u64, i64> {
         let base = GUEST_STACK_TOP - GUEST_STACK_INITIAL_BYTES;
         self.alloc_and_map(
             base,
@@ -410,11 +690,7 @@ impl GuestMem {
     }
 
     /// Demand-grow the guest stack downwards to cover faulting address `far`.
-    pub fn grow_stack_to(
-        &mut self,
-        far: u64,
-        pending: &mut alloc::collections::VecDeque<Cqe>,
-    ) -> Result<(), i64> {
+    pub fn grow_stack_to(&mut self, far: u64, pending: &mut VecDeque<Cqe>) -> Result<(), i64> {
         let page_va = align_down(far, PAGE_SIZE as u64);
         if page_va < GUEST_STACK_MIN || page_va >= self.stack_bottom {
             return Err(EFAULT);
@@ -444,6 +720,28 @@ impl GuestMem {
         None
     }
 
+    /// Translate a mapped guest virtual address to its dual-mapped host RW mirror address.
+    /// Useful for kernel `OP_FUTEX` which operates on the exact same physical frame.
+    #[inline]
+    pub fn translate_to_host_va(&self, guest_va: u64) -> Option<u64> {
+        let (ptr, avail) = self.locate(guest_va)?;
+        if avail < 4 {
+            return None;
+        }
+        Some(ptr as usize as u64)
+    }
+
+    /// Obtain a live `AtomicU32` view of a 4-byte-aligned mapped guest word via the RW mirror.
+    #[inline]
+    pub fn guest_atomic_u32(&self, guest_va: u64) -> Option<&AtomicU32> {
+        if (guest_va & 3) != 0 {
+            return None;
+        }
+        let host_va = self.translate_to_host_va(guest_va)?;
+        // SAFETY: `host_va` is 4-byte aligned and points to a valid dual-mapped RW page.
+        Some(unsafe { &*(host_va as *const AtomicU32) })
+    }
+
     /// Safely copy `dst.len()` bytes out of the guest's virtual address space.
     pub fn read_guest(&self, mut guest_va: u64, dst: &mut [u8]) -> Result<(), i64> {
         let mut written = 0usize;
@@ -453,7 +751,11 @@ impl GuestMem {
             };
             let take = (dst.len() - written).min(avail);
             unsafe {
-                core::ptr::copy_nonoverlapping(ptr as *const u8, dst.as_mut_ptr().add(written), take);
+                core::ptr::copy_nonoverlapping(
+                    ptr as *const u8,
+                    dst.as_mut_ptr().add(written),
+                    take,
+                );
             }
             written += take;
             guest_va = guest_va.checked_add(take as u64).ok_or(EFAULT)?;
@@ -523,11 +825,7 @@ impl GuestMem {
     }
 
     /// Emulate Linux `brk(new_brk)`.
-    pub fn set_brk(
-        &mut self,
-        new_brk: u64,
-        pending: &mut alloc::collections::VecDeque<Cqe>,
-    ) -> u64 {
+    pub fn set_brk(&mut self, new_brk: u64, pending: &mut VecDeque<Cqe>) -> u64 {
         if new_brk == 0 || new_brk < self.brk_start {
             return self.brk_cur;
         }
@@ -561,23 +859,50 @@ impl GuestMem {
         self.brk_cur
     }
 
-    /// Pick a free page-aligned guest VA range of `aligned_len` bytes inside
-    /// `[GUEST_MMAP_BASE, GUEST_MMAP_LIMIT)`.
+    /// Pick a free page-aligned guest VA range of `aligned_len` bytes, honoring
+    /// `MapFixedMode::Fixed` (replace overlapping sub-ranges) and
+    /// `MapFixedMode::FixedNoReplace` (fail with `EEXIST` on any overlap).
     fn choose_mmap_va(
         &mut self,
         addr_hint: u64,
         aligned_len: u64,
-        fixed: bool,
-        pending: &mut alloc::collections::VecDeque<Cqe>,
+        mode: MapFixedMode,
+        pending: &mut VecDeque<Cqe>,
     ) -> Result<u64, i64> {
-        if fixed {
-            if addr_hint == 0 || (addr_hint & 0xFFF) != 0 {
-                return Err(EINVAL);
+        match mode {
+            MapFixedMode::Fixed => {
+                if addr_hint < PAGE_SIZE as u64 || (addr_hint & 0xFFF) != 0 {
+                    return Err(EINVAL);
+                }
+                let Some(end) = addr_hint.checked_add(aligned_len) else {
+                    return Err(ENOMEM);
+                };
+                if end > GUEST_STACK_TOP {
+                    return Err(ENOMEM);
+                }
+                // MAP_FIXED cleanly unmaps/splits any overlapping existing mappings or reservations
+                // without disturbing adjacent sub-ranges.
+                let _ = self.munmap(addr_hint, aligned_len, pending);
+                return Ok(addr_hint);
             }
-            // MAP_FIXED may overwrite existing mappings in `[addr_hint, addr_hint + aligned_len)`.
-            let _ = self.munmap(addr_hint, aligned_len, pending);
-            return Ok(addr_hint);
+            MapFixedMode::FixedNoReplace => {
+                if addr_hint < PAGE_SIZE as u64 || (addr_hint & 0xFFF) != 0 {
+                    return Err(EINVAL);
+                }
+                let Some(end) = addr_hint.checked_add(aligned_len) else {
+                    return Err(ENOMEM);
+                };
+                if end > GUEST_STACK_TOP {
+                    return Err(ENOMEM);
+                }
+                if self.overlaps(addr_hint, aligned_len) {
+                    return Err(EEXIST);
+                }
+                return Ok(addr_hint);
+            }
+            MapFixedMode::None => {}
         }
+
         if addr_hint != 0
             && (addr_hint & 0xFFF) == 0
             && addr_hint >= GUEST_MMAP_BASE
@@ -613,18 +938,18 @@ impl GuestMem {
         addr_hint: u64,
         len: u64,
         prot: u64,
-        fixed: bool,
-        pending: &mut alloc::collections::VecDeque<Cqe>,
+        mode: MapFixedMode,
+        pending: &mut VecDeque<Cqe>,
     ) -> Result<u64, i64> {
         if len == 0 {
             return Err(EINVAL);
         }
         let aligned_len = align_up(len, PAGE_SIZE as u64).ok_or(ENOMEM)?;
         let maybe_rights = prot_to_cairn_rights(prot)?;
-        let guest_va = self.choose_mmap_va(addr_hint, aligned_len, fixed, pending)?;
+        let guest_va = self.choose_mmap_va(addr_hint, aligned_len, mode, pending)?;
 
         if let Some(rights) = maybe_rights {
-            self.alloc_and_map(guest_va, aligned_len, rights, pending)?;
+            self.alloc_anon_rw_or_lazy(guest_va, aligned_len, rights, pending)?;
         } else {
             // PROT_NONE guard reservation: reserve VA range without burning physical frames.
             self.reserved.push(ReservedRange {
@@ -636,25 +961,26 @@ impl GuestMem {
     }
 
     /// Emulate file-backed `mmap(addr, len, prot, MAP_PRIVATE, fd, offset)` by populating
-    /// dual-mapped `MemoryObject` page(s) with `data` (zero-padded past `data.len()`).
+    /// dual-mapped `MemoryObject` page(s) with `data` (zero-padded past `data.len()` for `.bss` tails).
     pub fn mmap_with_data(
         &mut self,
         addr_hint: u64,
         len: u64,
         prot: u64,
-        fixed: bool,
+        mode: MapFixedMode,
         data: &[u8],
-        pending: &mut alloc::collections::VecDeque<Cqe>,
+        pending: &mut VecDeque<Cqe>,
     ) -> Result<u64, i64> {
         if len == 0 {
             return Err(EINVAL);
         }
         let aligned_len = align_up(len, PAGE_SIZE as u64).ok_or(ENOMEM)?;
         let maybe_rights = prot_to_cairn_rights(prot)?;
-        let guest_va = self.choose_mmap_va(addr_hint, aligned_len, fixed, pending)?;
+        let guest_va = self.choose_mmap_va(addr_hint, aligned_len, mode, pending)?;
 
         if let Some(rights) = maybe_rights {
-            let copy_limit = data.len().min(len as usize);
+            // Copy up to `min(data.len(), aligned_len)` bytes; remaining `.bss`/tail bytes stay 0.
+            let copy_limit = data.len().min(aligned_len as usize);
             self.alloc_and_map_with_init(
                 guest_va,
                 aligned_len,
@@ -686,7 +1012,7 @@ impl GuestMem {
         new_size: u64,
         flags: u64,
         new_addr: u64,
-        pending: &mut alloc::collections::VecDeque<Cqe>,
+        pending: &mut VecDeque<Cqe>,
     ) -> Result<u64, i64> {
         let valid_flags = MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP;
         if (flags & !valid_flags) != 0 {
@@ -804,7 +1130,7 @@ impl GuestMem {
         if copy_len > 0 && existing_rights.is_some() {
             self.read_guest(old_addr, &mut saved)?;
         }
-        let dst_va = self.choose_mmap_va(0, new_len, false, pending)?;
+        let dst_va = self.choose_mmap_va(0, new_len, MapFixedMode::None, pending)?;
         if existing_rights.is_some() {
             self.alloc_and_map_with_init(
                 dst_va,
@@ -830,13 +1156,9 @@ impl GuestMem {
         Ok(dst_va)
     }
 
-    /// Emulate Linux `munmap(addr, len)`.
-    pub fn munmap(
-        &mut self,
-        addr: u64,
-        len: u64,
-        pending: &mut alloc::collections::VecDeque<Cqe>,
-    ) -> i64 {
+    /// Emulate Linux `munmap(addr, len)`, cleanly trimming/splitting overlapping mapped
+    /// regions and `PROT_NONE` reservations without corrupting adjacent mappings.
+    pub fn munmap(&mut self, addr: u64, len: u64, pending: &mut VecDeque<Cqe>) -> i64 {
         if (addr & 0xFFF) != 0 || len == 0 {
             return EINVAL;
         }
@@ -845,30 +1167,32 @@ impl GuestMem {
         };
         let end = addr.saturating_add(aligned_len);
 
-        // Trim or drop reserved `PROT_NONE` ranges overlapping `[addr, end)`.
+        // Trim or drop reserved `PROT_NONE` and lazy-RW ranges overlapping `[addr, end)`.
         let mut new_reserved = Vec::with_capacity(self.reserved.len());
         for r in self.reserved.drain(..) {
-            let r_end = r.start.saturating_add(r.len);
-            if r_end <= addr || r.start >= end {
-                new_reserved.push(r);
-            } else {
-                if r.start < addr {
-                    new_reserved.push(ReservedRange {
-                        start: r.start,
-                        len: addr - r.start,
-                    });
-                }
-                if r_end > end {
-                    new_reserved.push(ReservedRange {
-                        start: end,
-                        len: r_end - end,
-                    });
-                }
+            let (left, right) = subtract_interval(r.start, r.len, addr, end);
+            if let Some((s, l)) = left {
+                new_reserved.push(ReservedRange { start: s, len: l });
+            }
+            if let Some((s, l)) = right {
+                new_reserved.push(ReservedRange { start: s, len: l });
             }
         }
         self.reserved = new_reserved;
 
-        // Unmap matching child pages and release any completely unmapped backing `MemoryObject`s.
+        let mut new_lazy = Vec::with_capacity(self.lazy_rw.len());
+        for r in self.lazy_rw.drain(..) {
+            let (left, right) = subtract_interval(r.start, r.len, addr, end);
+            if let Some((s, l)) = left {
+                new_lazy.push(ReservedRange { start: s, len: l });
+            }
+            if let Some((s, l)) = right {
+                new_lazy.push(ReservedRange { start: s, len: l });
+            }
+        }
+        self.lazy_rw = new_lazy;
+
+        // Unmap matching child pages and compact or split surviving sub-ranges.
         let mut i = 0usize;
         while i < self.regions.len() {
             let r_start = self.regions[i].guest_va;
@@ -895,238 +1219,194 @@ impl GuestMem {
 
             if overlap_start == r_start && overlap_end == r_end {
                 let removed = self.regions.remove(i);
-                let _ = submit_sys_sqe(
-                    Sqe {
-                        opcode: opcode::OP_MEM_UNMAP,
-                        cap_or_grant: CapId::SELF_DOMAIN.raw(),
-                        args: [removed.host_va, removed.len, 0, 0],
-                        ..Sqe::default()
-                    },
-                    pending,
-                );
-                let _ = submit_sys_sqe(
-                    Sqe {
-                        opcode: opcode::OP_CAP_REVOKE,
-                        cap_or_grant: removed.mem_cap.raw(),
-                        ..Sqe::default()
-                    },
-                    pending,
-                );
+                Self::release_backing_if_last(removed.backing, pending);
             } else {
-                // Partial unmap (prefix, suffix, or middle hole-punch): compact surviving
-                // sub-range(s) into right-sized `MemoryObject`(s) so all unmapped physical
-                // frames and quota bytes are immediately returned to the microkernel.
                 let old = self.regions[i].clone();
-                let mut pieces: [(u64, u64, u64); 2] = [(0, 0, 0); 2];
+                let mut pieces: [(u64, u64, u64, u32); 2] = [(0, 0, 0, 0); 2];
                 let mut piece_count = 0usize;
                 if overlap_start > r_start {
-                    pieces[piece_count] = (r_start, old.host_va, overlap_start - r_start);
+                    pieces[piece_count] =
+                        (r_start, old.host_va, overlap_start - r_start, old.mem_page_offset);
                     piece_count += 1;
                 }
                 if overlap_end < r_end {
                     let tail_off = overlap_end - r_start;
-                    pieces[piece_count] = (overlap_end, old.host_va + tail_off, r_end - overlap_end);
+                    let tail_page_off =
+                        old.mem_page_offset + (tail_off / PAGE_SIZE as u64) as u32;
+                    pieces[piece_count] = (
+                        overlap_end,
+                        old.host_va + tail_off,
+                        r_end - overlap_end,
+                        tail_page_off,
+                    );
                     piece_count += 1;
                 }
 
-                // Allocate new right-sized host mirrors and copy surviving bytes before
-                // modifying the child's existing mappings.
-                let mut new_regs: Vec<GuestRegion> = Vec::with_capacity(piece_count);
-                let mut clone_ok = true;
-                for &(p_guest_va, p_old_host_va, p_len) in &pieces[..piece_count] {
-                    let mut rem_pages = (p_len as usize) / PAGE_SIZE;
-                    let mut done = 0u64;
-                    while rem_pages > 0 {
-                        let cp = rem_pages.min(MAX_ALLOC_PAGES);
-                        let cb = (cp * PAGE_SIZE) as u64;
-                        let alloc_cqe = submit_sys_sqe(
-                            Sqe {
-                                opcode: opcode::OP_MEM_ALLOC,
-                                cap_or_grant: self.quota_cap.raw(),
-                                args: [cp as u64, 0, 0, 0],
-                                ..Sqe::default()
-                            },
-                            pending,
-                        );
-                        let new_cap = match alloc_cqe {
-                            Ok(c) if c.result >= 0 => CapId(c.result as u32),
-                            _ => {
-                                clone_ok = false;
-                                break;
-                            }
-                        };
-                        let map_cqe = submit_sys_sqe(
-                            Sqe {
-                                opcode: opcode::OP_MEM_MAP,
-                                cap_or_grant: new_cap.raw(),
-                                args: [
-                                    CapId::SELF_DOMAIN.raw() as u64,
-                                    0,
-                                    (cap_rights::READ | cap_rights::WRITE) as u64,
-                                    0,
-                                ],
-                                ..Sqe::default()
-                            },
-                            pending,
-                        );
-                        let new_host_va = match map_cqe {
-                            Ok(c) if c.result >= 0 && c.aux64 != 0 => c.aux64,
-                            _ => {
-                                let _ = submit_sys_sqe(
-                                    Sqe {
-                                        opcode: opcode::OP_CAP_REVOKE,
-                                        cap_or_grant: new_cap.raw(),
-                                        ..Sqe::default()
-                                    },
-                                    pending,
-                                );
-                                clone_ok = false;
-                                break;
-                            }
-                        };
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                (p_old_host_va + done) as *const u8,
-                                new_host_va as *mut u8,
-                                cb as usize,
-                            );
-                        }
-                        new_regs.push(GuestRegion {
-                            guest_va: p_guest_va + done,
-                            host_va: new_host_va,
-                            len: cb,
-                            mem_cap: new_cap,
-                            child_rights: old.child_rights,
-                            mapped_in_child: old.mapped_in_child,
-                        });
-                        rem_pages -= cp;
-                        done += cb;
-                    }
-                    if !clone_ok {
-                        break;
-                    }
-                }
-
-                if clone_ok {
-                    // Swap child mappings for surviving pieces onto the right-sized caps.
-                    if old.mapped_in_child {
-                        for &(p_guest_va, _, p_len) in &pieces[..piece_count] {
-                            let _ = submit_sys_sqe(
+                // If this region exclusively owns its backing `MemoryObject`, compact surviving
+                // sub-ranges into right-sized `MemoryObject`(s) to return quota immediately.
+                // If shared (from an earlier `mprotect` split), simply split the metadata views
+                // so sibling regions referencing the same backing remain intact.
+                let exclusive = Arc::strong_count(&old.backing) == 2; // `old` + `self.regions[i]`
+                if exclusive {
+                    let mut new_regs: Vec<GuestRegion> = Vec::with_capacity(piece_count);
+                    let mut clone_ok = true;
+                    for &(p_guest_va, p_old_host_va, p_len, _) in &pieces[..piece_count] {
+                        let mut rem_pages = (p_len as usize) / PAGE_SIZE;
+                        let mut done = 0u64;
+                        while rem_pages > 0 {
+                            let cp = rem_pages.min(MAX_ALLOC_PAGES);
+                            let cb = (cp * PAGE_SIZE) as u64;
+                            let alloc_cqe = submit_sys_sqe(
                                 Sqe {
-                                    opcode: opcode::OP_MEM_UNMAP,
-                                    cap_or_grant: self.child_cap.raw(),
-                                    args: [p_guest_va, p_len, 0, 0],
+                                    opcode: opcode::OP_MEM_ALLOC,
+                                    cap_or_grant: self.quota_cap.raw(),
+                                    args: [cp as u64, 0, 0, 0],
                                     ..Sqe::default()
                                 },
                                 pending,
                             );
-                        }
-                        for nr in &new_regs {
-                            let _ = submit_sys_sqe(
+                            let new_cap = match alloc_cqe {
+                                Ok(c) if c.result >= 0 => CapId(c.result as u32),
+                                _ => {
+                                    clone_ok = false;
+                                    break;
+                                }
+                            };
+                            let map_cqe = submit_sys_sqe(
                                 Sqe {
                                     opcode: opcode::OP_MEM_MAP,
-                                    cap_or_grant: nr.mem_cap.raw(),
+                                    cap_or_grant: new_cap.raw(),
                                     args: [
-                                        self.child_cap.raw() as u64,
-                                        nr.guest_va,
-                                        nr.child_rights as u64,
+                                        CapId::SELF_DOMAIN.raw() as u64,
+                                        0,
+                                        (cap_rights::READ | cap_rights::WRITE) as u64,
                                         0,
                                     ],
                                     ..Sqe::default()
                                 },
                                 pending,
                             );
+                            let new_host_va = match map_cqe {
+                                Ok(c) if c.result >= 0 && c.aux64 != 0 => c.aux64,
+                                _ => {
+                                    let _ = submit_sys_sqe(
+                                        Sqe {
+                                            opcode: opcode::OP_CAP_REVOKE,
+                                            cap_or_grant: new_cap.raw(),
+                                            ..Sqe::default()
+                                        },
+                                        pending,
+                                    );
+                                    clone_ok = false;
+                                    break;
+                                }
+                            };
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    (p_old_host_va + done) as *const u8,
+                                    new_host_va as *mut u8,
+                                    cb as usize,
+                                );
+                            }
+                            let backing = Arc::new(MemCapBacking {
+                                mem_cap: new_cap,
+                                host_base: new_host_va,
+                                total_len: cb,
+                            });
+                            new_regs.push(GuestRegion {
+                                guest_va: p_guest_va + done,
+                                host_va: new_host_va,
+                                len: cb,
+                                mem_page_offset: 0,
+                                backing,
+                                child_rights: old.child_rights,
+                                mapped_in_child: old.mapped_in_child,
+                            });
+                            rem_pages -= cp;
+                            done += cb;
+                        }
+                        if !clone_ok {
+                            break;
                         }
                     }
-                    // Release the entire old oversized host mirror and `MemoryObject`.
-                    let _ = submit_sys_sqe(
-                        Sqe {
-                            opcode: opcode::OP_MEM_UNMAP,
-                            cap_or_grant: CapId::SELF_DOMAIN.raw(),
-                            args: [old.host_va, old.len, 0, 0],
-                            ..Sqe::default()
-                        },
-                        pending,
-                    );
-                    let _ = submit_sys_sqe(
-                        Sqe {
-                            opcode: opcode::OP_CAP_REVOKE,
-                            cap_or_grant: old.mem_cap.raw(),
-                            ..Sqe::default()
-                        },
-                        pending,
-                    );
-                    self.regions.remove(i);
-                    let added = new_regs.len();
-                    for (offset, nr) in new_regs.into_iter().enumerate() {
-                        self.regions.insert(i + offset, nr);
+
+                    if clone_ok {
+                        if old.mapped_in_child {
+                            for &(p_guest_va, _, p_len, _) in &pieces[..piece_count] {
+                                let _ = submit_sys_sqe(
+                                    Sqe {
+                                        opcode: opcode::OP_MEM_UNMAP,
+                                        cap_or_grant: self.child_cap.raw(),
+                                        args: [p_guest_va, p_len, 0, 0],
+                                        ..Sqe::default()
+                                    },
+                                    pending,
+                                );
+                            }
+                            for nr in &new_regs {
+                                let _ = submit_sys_sqe(
+                                    Sqe {
+                                        opcode: opcode::OP_MEM_MAP,
+                                        cap_or_grant: nr.mem_cap().raw(),
+                                        args: [
+                                            self.child_cap.raw() as u64,
+                                            nr.guest_va,
+                                            nr.child_rights as u64,
+                                            0,
+                                        ],
+                                        ..Sqe::default()
+                                    },
+                                    pending,
+                                );
+                            }
+                        }
+                        let removed = self.regions.remove(i);
+                        drop(old);
+                        Self::release_backing_if_last(removed.backing, pending);
+                        let added = new_regs.len();
+                        for (offset, nr) in new_regs.into_iter().enumerate() {
+                            self.regions.insert(i + offset, nr);
+                        }
+                        i += added;
+                        continue;
+                    } else {
+                        for nr in new_regs {
+                            Self::release_backing_if_last(nr.backing, pending);
+                        }
                     }
-                    i += added;
-                } else {
-                    // Roll back any partially allocated clone regions and fall back to
-                    // metadata trimming on prefix/suffix unmaps.
-                    for nr in new_regs {
-                        let _ = submit_sys_sqe(
-                            Sqe {
-                                opcode: opcode::OP_MEM_UNMAP,
-                                cap_or_grant: CapId::SELF_DOMAIN.raw(),
-                                args: [nr.host_va, nr.len, 0, 0],
-                                ..Sqe::default()
-                            },
-                            pending,
-                        );
-                        let _ = submit_sys_sqe(
-                            Sqe {
-                                opcode: opcode::OP_CAP_REVOKE,
-                                cap_or_grant: nr.mem_cap.raw(),
-                                ..Sqe::default()
-                            },
-                            pending,
-                        );
-                    }
-                    if overlap_start == r_start {
-                        let host_unmap_va = self.regions[i].host_va;
-                        let _ = submit_sys_sqe(
-                            Sqe {
-                                opcode: opcode::OP_MEM_UNMAP,
-                                cap_or_grant: CapId::SELF_DOMAIN.raw(),
-                                args: [host_unmap_va, overlap_len, 0, 0],
-                                ..Sqe::default()
-                            },
-                            pending,
-                        );
-                        self.regions[i].guest_va += overlap_len;
-                        self.regions[i].host_va += overlap_len;
-                        self.regions[i].len -= overlap_len;
-                    } else if overlap_end == r_end {
-                        let host_unmap_va = self.regions[i].host_va + (overlap_start - r_start);
-                        let _ = submit_sys_sqe(
-                            Sqe {
-                                opcode: opcode::OP_MEM_UNMAP,
-                                cap_or_grant: CapId::SELF_DOMAIN.raw(),
-                                args: [host_unmap_va, overlap_len, 0, 0],
-                                ..Sqe::default()
-                            },
-                            pending,
-                        );
-                        self.regions[i].len -= overlap_len;
-                    }
-                    i += 1;
                 }
+
+                // Metadata-split fallback (also used when `backing` is shared across `mprotect` splits).
+                let removed = self.regions.remove(i);
+                let backing = removed.backing;
+                drop(old);
+                for (idx, &(p_guest_va, p_host_va, p_len, p_page_off)) in
+                    pieces[..piece_count].iter().enumerate()
+                {
+                    self.regions.insert(
+                        i + idx,
+                        GuestRegion {
+                            guest_va: p_guest_va,
+                            host_va: p_host_va,
+                            len: p_len,
+                            mem_page_offset: p_page_off,
+                            backing: Arc::clone(&backing),
+                            child_rights: removed.child_rights,
+                            mapped_in_child: removed.mapped_in_child,
+                        },
+                    );
+                }
+                Self::release_backing_if_last(backing, pending);
+                i += piece_count;
             }
         }
         0
     }
 
     /// Emulate Linux `mprotect(addr, len, prot)`, upgrading `PROT_NONE` reservations to
-    /// real dual-mapped pages and enforcing strict W^X on permission transitions.
-    pub fn mprotect(
-        &mut self,
-        addr: u64,
-        len: u64,
-        prot: u64,
-        pending: &mut alloc::collections::VecDeque<Cqe>,
-    ) -> i64 {
+    /// real dual-mapped pages, cleanly splitting partially covered `GuestRegion`s (critical
+    /// for `PT_GNU_RELRO` in `ld-linux.so`), and enforcing strict W^X on permission transitions.
+    pub fn mprotect(&mut self, addr: u64, len: u64, prot: u64, pending: &mut VecDeque<Cqe>) -> i64 {
         if (addr & 0xFFF) != 0 {
             return EINVAL;
         }
@@ -1147,51 +1427,131 @@ impl GuestMem {
             let mut to_alloc: Vec<(u64, u64)> = Vec::new();
             let mut remaining = Vec::with_capacity(self.reserved.len());
             for r in self.reserved.drain(..) {
-                let r_end = r.start.saturating_add(r.len);
-                if r_end <= addr || r.start >= end {
-                    remaining.push(r);
-                } else {
-                    if r.start < addr {
-                        remaining.push(ReservedRange {
-                            start: r.start,
-                            len: addr - r.start,
-                        });
-                    }
-                    let ov_start = r.start.max(addr);
-                    let ov_end = r_end.min(end);
-                    to_alloc.push((ov_start, ov_end - ov_start));
-                    if r_end > end {
-                        remaining.push(ReservedRange {
-                            start: end,
-                            len: r_end - end,
-                        });
-                    }
+                let (prefix, overlap, suffix) = split_interval(r.start, r.len, addr, end);
+                if let Some((s, l)) = prefix {
+                    remaining.push(ReservedRange { start: s, len: l });
+                }
+                if let Some((s, l)) = overlap {
+                    to_alloc.push((s, l));
+                }
+                if let Some((s, l)) = suffix {
+                    remaining.push(ReservedRange { start: s, len: l });
                 }
             }
             self.reserved = remaining;
             for (s, l) in to_alloc {
-                if let Err(e) = self.alloc_and_map(s, l, rights, pending) {
+                if let Err(e) = self.alloc_anon_rw_or_lazy(s, l, rights, pending) {
                     return e;
                 }
             }
         }
 
-        // 2. Update permissions on any already-mapped regions overlapping `[addr, end)`.
-        for r in &mut self.regions {
-            let r_start = r.guest_va;
-            let r_end = r.guest_end();
-            if r_end <= addr || r_start >= end {
+        // 1b. Handle `lazy_rw` sub-ranges overlapping `[addr, end)` when downgrading permissions.
+        if !self.lazy_rw.is_empty() {
+            let mut remaining_lazy = Vec::with_capacity(self.lazy_rw.len());
+            let mut to_materialize: Vec<(u64, u64)> = Vec::new();
+            for r in self.lazy_rw.drain(..) {
+                let (prefix, overlap, suffix) = split_interval(r.start, r.len, addr, end);
+                if let Some((s, l)) = prefix {
+                    remaining_lazy.push(ReservedRange { start: s, len: l });
+                }
+                if let Some((s, l)) = overlap {
+                    match maybe_rights {
+                        None => self.reserved.push(ReservedRange { start: s, len: l }),
+                        Some(rights) if rights == (cap_rights::READ | cap_rights::WRITE) => {
+                            remaining_lazy.push(ReservedRange { start: s, len: l });
+                        }
+                        Some(_) => to_materialize.push((s, l)),
+                    }
+                }
+                if let Some((s, l)) = suffix {
+                    remaining_lazy.push(ReservedRange { start: s, len: l });
+                }
+            }
+            self.lazy_rw = remaining_lazy;
+            if let Some(rights) = maybe_rights {
+                for (s, l) in to_materialize {
+                    if let Err(e) = self.alloc_and_map(s, l, rights, pending) {
+                        return e;
+                    }
+                }
+            }
+        }
+
+        // 2. Update permissions on any already-mapped regions overlapping `[addr, end)`,
+        //    splitting `GuestRegion` entries cleanly when `mprotect` targets a sub-range.
+        let mut i = 0usize;
+        while i < self.regions.len() {
+            let r_start = self.regions[i].guest_va;
+            let r_len = self.regions[i].len;
+            let (prefix, overlap, suffix) = split_interval(r_start, r_len, addr, end);
+            let Some((ov_start, ov_len)) = overlap else {
+                i += 1;
+                continue;
+            };
+
+            let old_mapped = self.regions[i].mapped_in_child;
+            let old_rights = self.regions[i].child_rights;
+            let is_partial = prefix.is_some() || suffix.is_some();
+
+            // Check if changing to `new_rights` would violate Ring-0's per-MemoryObject
+            // W^X dual-aliasing invariant (another sibling piece of the same MemoryObject
+            // holds WRITE while we want EXEC, or holds EXEC while we want WRITE).
+            let needs_wx_clone = if let Some(new_rights) = maybe_rights {
+                let target_cap = self.regions[i].mem_cap();
+                let want_w = (new_rights & cap_rights::WRITE) != 0;
+                let want_x = (new_rights & cap_rights::EXEC) != 0;
+                if !want_w && !want_x {
+                    false
+                } else {
+                    let conflict_with_split_siblings = is_partial
+                        && old_mapped
+                        && ((want_x && (old_rights & cap_rights::WRITE) != 0)
+                            || (want_w && (old_rights & cap_rights::EXEC) != 0));
+                    let conflict_with_other_regions = self.regions.iter().enumerate().any(|(j, o)| {
+                        j != i
+                            && o.mapped_in_child
+                            && o.mem_cap() == target_cap
+                            && ((want_x && (o.child_rights & cap_rights::WRITE) != 0)
+                                || (want_w && (o.child_rights & cap_rights::EXEC) != 0))
+                    });
+                    conflict_with_split_siblings || conflict_with_other_regions
+                }
+            } else {
+                false
+            };
+
+            if needs_wx_clone {
+                let new_rights = maybe_rights.unwrap();
+                let mut saved = alloc::vec![0u8; ov_len as usize];
+                if let Err(e) = self.read_guest(ov_start, &mut saved) {
+                    return e;
+                }
+                let _ = self.munmap(ov_start, ov_len, pending);
+                if let Err(e) = self.alloc_and_map_with_init(
+                    ov_start,
+                    ov_len,
+                    new_rights,
+                    pending,
+                    |chunk_off, host_buf| {
+                        let take = (saved.len() - chunk_off).min(host_buf.len());
+                        host_buf[..take].copy_from_slice(&saved[chunk_off..chunk_off + take]);
+                    },
+                ) {
+                    return e;
+                }
+                // Restart scan safely since `munmap` + `alloc_and_map` modified `self.regions`.
+                i = 0;
                 continue;
             }
-            let ov_start = r_start.max(addr);
-            let ov_end = r_end.min(end);
-            let ov_len = ov_end - ov_start;
-            let page_off = ((ov_start - r_start) / PAGE_SIZE as u64) & 0xFFFF_FFFF;
-            let page_cnt = (ov_len / PAGE_SIZE as u64) & 0xFFFF_FFFF;
 
-            match maybe_rights {
+            let ov_page_off =
+                self.regions[i].mem_page_offset + ((ov_start - r_start) / PAGE_SIZE as u64) as u32;
+            let ov_page_cnt = (ov_len / PAGE_SIZE as u64) as u32;
+
+            let (new_mapped, new_rights_val) = match maybe_rights {
                 None => {
-                    if r.mapped_in_child {
+                    if old_mapped {
                         let _ = submit_sys_sqe(
                             Sqe {
                                 opcode: opcode::OP_MEM_UNMAP,
@@ -1201,55 +1561,224 @@ impl GuestMem {
                             },
                             pending,
                         );
-                        if ov_start == r_start && ov_end == r_end {
-                            r.mapped_in_child = false;
+                    }
+                    (false, 0u32)
+                }
+                Some(new_rights) => {
+                    if !old_mapped || new_rights != old_rights {
+                        if old_mapped {
+                            let _ = submit_sys_sqe(
+                                Sqe {
+                                    opcode: opcode::OP_MEM_UNMAP,
+                                    cap_or_grant: self.child_cap.raw(),
+                                    args: [ov_start, ov_len, 0, 0],
+                                    ..Sqe::default()
+                                },
+                                pending,
+                            );
+                        }
+                        let packed = ((ov_page_cnt as u64) << 32) | (ov_page_off as u64);
+                        let res = submit_sys_sqe(
+                            Sqe {
+                                opcode: opcode::OP_MEM_MAP,
+                                cap_or_grant: self.regions[i].mem_cap().raw(),
+                                args: [
+                                    self.child_cap.raw() as u64,
+                                    ov_start,
+                                    new_rights as u64,
+                                    packed,
+                                ],
+                                ..Sqe::default()
+                            },
+                            pending,
+                        );
+                        if !matches!(res, Ok(cqe) if cqe.result >= 0) {
+                            return ENOMEM;
                         }
                     }
+                    (true, new_rights)
                 }
-                Some(new_rights) if !r.mapped_in_child || new_rights != r.child_rights => {
-                    if r.mapped_in_child {
-                        let _ = submit_sys_sqe(
-                            Sqe {
-                                opcode: opcode::OP_MEM_UNMAP,
-                                cap_or_grant: self.child_cap.raw(),
-                                args: [ov_start, ov_len, 0, 0],
-                                ..Sqe::default()
-                            },
-                            pending,
-                        );
-                    }
-                    let packed = (page_cnt << 32) | page_off;
-                    let res = submit_sys_sqe(
-                        Sqe {
-                            opcode: opcode::OP_MEM_MAP,
-                            cap_or_grant: r.mem_cap.raw(),
-                            args: [
-                                self.child_cap.raw() as u64,
-                                ov_start,
-                                new_rights as u64,
-                                packed,
-                            ],
-                            ..Sqe::default()
+            };
+
+            if !is_partial {
+                self.regions[i].mapped_in_child = new_mapped;
+                self.regions[i].child_rights = new_rights_val;
+                i += 1;
+            } else {
+                // Split `self.regions[i]` cleanly into prefix, updated overlap, and suffix.
+                let orig = self.regions.remove(i);
+                let mut inserted = 0usize;
+                if let Some((ps, pl)) = prefix {
+                    self.regions.insert(
+                        i + inserted,
+                        GuestRegion {
+                            guest_va: ps,
+                            host_va: orig.host_va,
+                            len: pl,
+                            mem_page_offset: orig.mem_page_offset,
+                            backing: Arc::clone(&orig.backing),
+                            child_rights: orig.child_rights,
+                            mapped_in_child: orig.mapped_in_child,
                         },
-                        pending,
                     );
-                    if !matches!(res, Ok(cqe) if cqe.result >= 0) {
-                        return ENOMEM;
-                    }
-                    if ov_start == r_start && ov_end == r_end {
-                        r.child_rights = new_rights;
-                        r.mapped_in_child = true;
-                    }
+                    inserted += 1;
                 }
-                _ => {}
+                self.regions.insert(
+                    i + inserted,
+                    GuestRegion {
+                        guest_va: ov_start,
+                        host_va: orig.host_va + (ov_start - orig.guest_va),
+                        len: ov_len,
+                        mem_page_offset: ov_page_off,
+                        backing: Arc::clone(&orig.backing),
+                        child_rights: new_rights_val,
+                        mapped_in_child: new_mapped,
+                    },
+                );
+                inserted += 1;
+                if let Some((ss, sl)) = suffix {
+                    let s_off = ss - orig.guest_va;
+                    self.regions.insert(
+                        i + inserted,
+                        GuestRegion {
+                            guest_va: ss,
+                            host_va: orig.host_va + s_off,
+                            len: sl,
+                            mem_page_offset: orig.mem_page_offset
+                                + (s_off / PAGE_SIZE as u64) as u32,
+                            backing: Arc::clone(&orig.backing),
+                            child_rights: orig.child_rights,
+                            mapped_in_child: orig.mapped_in_child,
+                        },
+                    );
+                    inserted += 1;
+                }
+                i += inserted;
             }
         }
         0
     }
 
     /// Release all dual-mapped mirrors and capability handles on guest teardown.
-    pub fn cleanup(&mut self, pending: &mut alloc::collections::VecDeque<Cqe>) {
+    pub fn cleanup(&mut self, pending: &mut VecDeque<Cqe>) {
         self.rollback_regions(0, pending);
         self.reserved.clear();
+        self.lazy_rw.clear();
+        self.clone_trampoline_mapped = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prot_flags_enforce_strict_wx() {
+        assert_eq!(prot_to_cairn_rights(0), Ok(None));
+        assert_eq!(prot_to_cairn_rights(PROT_READ), Ok(Some(cap_rights::READ)));
+        assert_eq!(
+            prot_to_cairn_rights(PROT_READ | PROT_WRITE),
+            Ok(Some(cap_rights::READ | cap_rights::WRITE))
+        );
+        assert_eq!(
+            prot_to_cairn_rights(PROT_READ | PROT_EXEC),
+            Ok(Some(cap_rights::READ | cap_rights::EXEC))
+        );
+        assert_eq!(
+            prot_to_cairn_rights(PROT_EXEC),
+            Ok(Some(cap_rights::READ | cap_rights::EXEC))
+        );
+        assert_eq!(prot_to_cairn_rights(PROT_WRITE | PROT_EXEC), Err(EINVAL));
+        assert_eq!(
+            prot_to_cairn_rights(PROT_READ | PROT_WRITE | PROT_EXEC),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn interval_subtraction_handles_prefix_suffix_middle_and_disjoint() {
+        // Disjoint
+        assert_eq!(
+            subtract_interval(0x1000, 0x3000, 0x5000, 0x6000),
+            (Some((0x1000, 0x3000)), None)
+        );
+        // Full cover
+        assert_eq!(
+            subtract_interval(0x1000, 0x3000, 0x1000, 0x4000),
+            (None, None)
+        );
+        // Prefix cut
+        assert_eq!(
+            subtract_interval(0x1000, 0x3000, 0x1000, 0x2000),
+            (None, Some((0x2000, 0x2000)))
+        );
+        // Suffix cut
+        assert_eq!(
+            subtract_interval(0x1000, 0x3000, 0x3000, 0x5000),
+            (Some((0x1000, 0x2000)), None)
+        );
+        // Middle hole punch (MAP_FIXED overlaying inside a reservation)
+        assert_eq!(
+            subtract_interval(0x1000, 0x4000, 0x2000, 0x3000),
+            (Some((0x1000, 0x1000)), Some((0x3000, 0x2000)))
+        );
+    }
+
+    #[test]
+    fn interval_split_handles_relro_subrange() {
+        // PT_GNU_RELRO: 4-page RW segment [0x5000_0000, 0x5000_4000) -> make pages 1..3 PROT_READ
+        let (pre, ov, suf) = split_interval(0x5000_0000, 0x4000, 0x5000_1000, 0x5000_3000);
+        assert_eq!(pre, Some((0x5000_0000, 0x1000)));
+        assert_eq!(ov, Some((0x5000_1000, 0x2000)));
+        assert_eq!(suf, Some((0x5000_3000, 0x1000)));
+
+        // Disjoint
+        let (pre, ov, suf) = split_interval(0x5000_0000, 0x4000, 0x6000_0000, 0x6000_1000);
+        assert_eq!(pre, Some((0x5000_0000, 0x4000)));
+        assert_eq!(ov, None);
+        assert_eq!(suf, None);
+    }
+
+    #[test]
+    fn guest_va_layout_is_strictly_non_overlapping() {
+        assert!(MAIN_PIE_LOAD_BIAS + MAX_BRK_GROWTH <= GUEST_MMAP_BASE);
+        assert!(GUEST_MMAP_BASE < GUEST_MMAP_LIMIT);
+        assert!(GUEST_MMAP_LIMIT <= INTERP_LOAD_BIAS);
+        assert!(INTERP_LOAD_BIAS + 0x0100_0000 < CLONE_TRAMPOLINE_VA);
+        assert!(CLONE_TRAMPOLINE_VA + PAGE_SIZE as u64 == CLONE_DATA_VA);
+        assert!(CLONE_DATA_VA + PAGE_SIZE as u64 <= GUEST_STACK_MIN);
+        assert_eq!(GUEST_STACK_TOP - GUEST_STACK_MIN, 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn clone_trampolines_are_non_empty_and_fit_in_page() {
+        assert_eq!(AARCH64_CLONE_TRAMPOLINE.len(), 24);
+        assert_eq!(RISCV64_CLONE_TRAMPOLINE.len(), 16);
+        assert_eq!(X86_64_CLONE_TRAMPOLINE.len(), 47);
+        assert!(MAX_CLONE_SLOTS >= 32);
+    }
+
+    #[test]
+    fn map_fixed_noreplace_rejects_reserved_overlap() {
+        let mut gm = GuestMem::new(CapId::INVALID, CapId::INVALID);
+        gm.reserved.push(ReservedRange {
+            start: 0x5000_0000,
+            len: 0x4000,
+        });
+        let mut pending = VecDeque::new();
+        assert_eq!(
+            gm.choose_mmap_va(0x5000_1000, 0x1000, MapFixedMode::FixedNoReplace, &mut pending),
+            Err(EEXIST)
+        );
+        // Non-overlapping fixed noreplace succeeds.
+        assert_eq!(
+            gm.choose_mmap_va(0x5000_4000, 0x1000, MapFixedMode::FixedNoReplace, &mut pending),
+            Ok(0x5000_4000)
+        );
+        // Unaligned fixed address fails with EINVAL.
+        assert_eq!(
+            gm.choose_mmap_va(0x5000_4001, 0x1000, MapFixedMode::Fixed, &mut pending),
+            Err(EINVAL)
+        );
     }
 }

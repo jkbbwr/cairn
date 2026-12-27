@@ -17,12 +17,19 @@ static MAX_HW_ASID: AtomicU16 = AtomicU16::new(0);
 /// Exclusive upper bound of valid 48-bit `TTBR0_EL1` user virtual addresses.
 pub const USER_VA_LIMIT: u64 = 1u64 << 48;
 
+/// Hardware 2 MiB huge/large page size (L2 block descriptor, 512 * 4 KiB pages).
+pub const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
+const HUGE_PAGE_MASK: u64 = (HUGE_PAGE_SIZE as u64) - 1;
+const HUGE_PHYS_ADDR_MASK: u64 = 0x0000_FFFF_FFE0_0000;
+
 const PHYS_ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 const PAGE_OFFSET_MASK: u64 = (PAGE_SIZE as u64) - 1;
 
 const DESC_VALID: u64 = 1 << 0;
+const DESC_BLOCK: u64 = 0b01;
 const DESC_TABLE: u64 = 0b11;
 const DESC_PAGE: u64 = 0b11;
+const DESC_TYPE_MASK: u64 = 0b11;
 
 const AP_EL1_RW_EL0_NONE: u64 = 0b00 << 6;
 const AP_EL1_RW_EL0_RW: u64 = 0b01 << 6;
@@ -238,38 +245,8 @@ impl VSpace {
         self.asid
     }
 
-    /// Maps a single 4 KiB physical frame `pa` at user virtual address `va` with `flags`.
-    ///
-    /// Intermediate L1/L2/L3 tables are allocated on demand from the physical frame allocator.
-    /// User mappings always set `PXN` (EL1 never executes EL0 code) and `nG` (ASID-tagged),
-    /// and set `UXN` whenever `MapFlags::EXEC` is not present.
-    pub fn map_page(&mut self, va: u64, pa: PhysAddr, flags: MapFlags) -> Result<(), i64> {
-        if va >= USER_VA_LIMIT || (va & PAGE_OFFSET_MASK) != 0 || !pa.is_aligned() {
-            return Err(errno::ERR_INVAL);
-        }
-
-        let idxs = va_indices(va);
-        let mut table_pa = self.root_phys;
-
-        // Walk L0 -> L1 -> L2, allocating missing intermediate tables.
-        for &idx in &idxs[..3] {
-            let table = table_slice_mut(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & DESC_VALID) == 0 {
-                let next_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-                let desc = (next_pa.0 & PHYS_ADDR_MASK) | DESC_TABLE;
-                unsafe {
-                    (&raw mut table[idx]).write_volatile(desc);
-                }
-                table_pa = next_pa;
-            } else if (entry & DESC_TABLE) == DESC_TABLE {
-                table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
-            } else {
-                // Encountered a block descriptor where a table was expected.
-                return Err(errno::ERR_BUSY);
-            }
-        }
-
+    #[inline]
+    fn encode_leaf_attrs(flags: MapFlags) -> u64 {
         let attr_idx = if flags.contains(MapFlags::DEVICE) {
             device_mair_index()
         } else {
@@ -308,7 +285,82 @@ impl VSpace {
             }
         }
 
-        let pte = (pa.0 & PHYS_ADDR_MASK) | DESC_PAGE | (attr_idx << 2) | ap | sh | AF | NG | xn;
+        (attr_idx << 2) | ap | sh | AF | NG | xn
+    }
+
+    /// Splits a 2 MiB L2 block descriptor at `(l2_pa, l2_idx)` into a 512-entry 4 KiB L3
+    /// page table preserving all attributes, optionally leaving `skip_l3_idx` unmapped.
+    fn split_2m_block(
+        &mut self,
+        l2_pa: PhysAddr,
+        l2_idx: usize,
+        block_entry: u64,
+        skip_l3_idx: Option<usize>,
+    ) -> Result<PhysAddr, i64> {
+        let l3_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+        let base_pa = block_entry & HUGE_PHYS_ADDR_MASK;
+        let page_attrs = (block_entry & !HUGE_PHYS_ADDR_MASK & !DESC_TYPE_MASK) | DESC_PAGE;
+        let l3 = table_slice_mut(l3_pa);
+        for i in 0..512usize {
+            if skip_l3_idx == Some(i) {
+                continue;
+            }
+            let pte = (base_pa + (i * PAGE_SIZE) as u64) | page_attrs;
+            unsafe {
+                (&raw mut l3[i]).write_volatile(pte);
+            }
+        }
+
+        // Break-before-make L2 block -> L2 table transition.
+        let l2 = table_slice_mut(l2_pa);
+        let slot = &raw mut l2[l2_idx];
+        unsafe {
+            slot.write_volatile(0);
+        }
+        Self::flush_asid(self.asid);
+        let desc = (l3_pa.0 & PHYS_ADDR_MASK) | DESC_TABLE;
+        unsafe {
+            slot.write_volatile(desc);
+            asm!("dsb ishst", options(nomem, nostack));
+        }
+        Ok(l3_pa)
+    }
+
+    /// Maps a single 4 KiB physical frame `pa` at user virtual address `va` with `flags`.
+    ///
+    /// Intermediate L1/L2/L3 tables are allocated on demand from the physical frame allocator.
+    /// If `va` falls inside an existing 2 MiB L2 block mapping, the block is cleanly split into
+    /// 512 4 KiB L3 entries before updating the target slot.
+    pub fn map_page(&mut self, va: u64, pa: PhysAddr, flags: MapFlags) -> Result<(), i64> {
+        if va >= USER_VA_LIMIT || (va & PAGE_OFFSET_MASK) != 0 || !pa.is_aligned() {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let idxs = va_indices(va);
+        let mut table_pa = self.root_phys;
+
+        // Walk L0 -> L1 -> L2, allocating missing intermediate tables (or splitting a 2 MiB block).
+        for (level, &idx) in idxs[..3].iter().enumerate() {
+            let table = table_slice_mut(table_pa);
+            let entry = unsafe { (&raw const table[idx]).read_volatile() };
+            if (entry & DESC_VALID) == 0 {
+                let next_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+                let desc = (next_pa.0 & PHYS_ADDR_MASK) | DESC_TABLE;
+                unsafe {
+                    (&raw mut table[idx]).write_volatile(desc);
+                }
+                table_pa = next_pa;
+            } else if (entry & DESC_TYPE_MASK) == DESC_TABLE {
+                table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
+            } else if level == 2 && (entry & DESC_TYPE_MASK) == DESC_BLOCK {
+                table_pa = self.split_2m_block(table_pa, idx, entry, None)?;
+            } else {
+                // Encountered an L1 1 GiB block descriptor where a table was expected.
+                return Err(errno::ERR_BUSY);
+            }
+        }
+
+        let pte = (pa.0 & PHYS_ADDR_MASK) | DESC_PAGE | Self::encode_leaf_attrs(flags);
 
         let l3 = table_slice_mut(table_pa);
         let slot = &raw mut l3[idxs[3]];
@@ -334,8 +386,108 @@ impl VSpace {
         Ok(())
     }
 
+    /// Maps a 2 MiB physically contiguous, 2 MiB-aligned block `pa` at 2 MiB-aligned `va`
+    /// using an AArch64 L2 block descriptor (`0b01`).
+    pub fn map_2m_page(&mut self, va: u64, pa: PhysAddr, flags: MapFlags) -> Result<(), i64> {
+        if (va & HUGE_PAGE_MASK) != 0
+            || (pa.0 & HUGE_PAGE_MASK) != 0
+            || va.checked_add(HUGE_PAGE_SIZE as u64).is_none_or(|end| end > USER_VA_LIMIT)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let idxs = va_indices(va);
+        let mut table_pa = self.root_phys;
+
+        // Walk L0 -> L1 to reach the L2 table.
+        for &idx in &idxs[..2] {
+            let table = table_slice_mut(table_pa);
+            let entry = unsafe { (&raw const table[idx]).read_volatile() };
+            if (entry & DESC_VALID) == 0 {
+                let next_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+                let desc = (next_pa.0 & PHYS_ADDR_MASK) | DESC_TABLE;
+                unsafe {
+                    (&raw mut table[idx]).write_volatile(desc);
+                }
+                table_pa = next_pa;
+            } else if (entry & DESC_TYPE_MASK) == DESC_TABLE {
+                table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
+            } else {
+                return Err(errno::ERR_BUSY);
+            }
+        }
+
+        let l2 = table_slice_mut(table_pa);
+        let slot = &raw mut l2[idxs[2]];
+        let old = unsafe { slot.read_volatile() };
+        if (old & DESC_TYPE_MASK) == DESC_TABLE {
+            // Reclaim empty L3 table if all 512 entries are invalid; otherwise report busy.
+            let old_l3_pa = PhysAddr(old & PHYS_ADDR_MASK);
+            let old_l3 = table_slice(old_l3_pa);
+            if old_l3.iter().any(|&e| (e & DESC_VALID) != 0) {
+                return Err(errno::ERR_BUSY);
+            }
+            unsafe {
+                slot.write_volatile(0);
+            }
+            Self::flush_asid(self.asid);
+            frame::free_frame(old_l3_pa);
+        } else if (old & DESC_VALID) != 0 {
+            unsafe {
+                slot.write_volatile(0);
+            }
+            Self::flush_asid(self.asid);
+        }
+
+        let block_desc =
+            (pa.0 & HUGE_PHYS_ADDR_MASK) | DESC_BLOCK | Self::encode_leaf_attrs(flags);
+        unsafe {
+            slot.write_volatile(block_desc);
+            asm!("dsb ishst", options(nomem, nostack));
+            if flags.contains(MapFlags::EXEC) {
+                asm!("ic ialluis", "dsb ish", "isb", options(nomem, nostack));
+            }
+        }
+        Ok(())
+    }
+
+    /// Unmaps a 2 MiB L2 block descriptor at 2 MiB-aligned `va`, invalidates TLB entries,
+    /// and returns its base physical address if a 2 MiB block was mapped there.
+    pub fn unmap_2m_page(&mut self, va: u64) -> Option<PhysAddr> {
+        if va >= USER_VA_LIMIT || (va & HUGE_PAGE_MASK) != 0 {
+            return None;
+        }
+
+        let idxs = va_indices(va);
+        let mut table_pa = self.root_phys;
+
+        for &idx in &idxs[..2] {
+            let table = table_slice(table_pa);
+            let entry = unsafe { (&raw const table[idx]).read_volatile() };
+            if (entry & DESC_TYPE_MASK) != DESC_TABLE {
+                return None;
+            }
+            table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
+        }
+
+        let l2 = table_slice_mut(table_pa);
+        let slot = &raw mut l2[idxs[2]];
+        let entry = unsafe { slot.read_volatile() };
+        if (entry & DESC_TYPE_MASK) != DESC_BLOCK {
+            return None;
+        }
+
+        let pa = PhysAddr(entry & HUGE_PHYS_ADDR_MASK);
+        unsafe {
+            slot.write_volatile(0);
+        }
+        Self::flush_asid(self.asid);
+        Some(pa)
+    }
+
     /// Unmaps the 4 KiB page at `va`, invalidates its TLB entry, and returns the
-    /// previously mapped physical address if present.
+    /// previously mapped physical address if present. Cleanly splits a 2 MiB L2 block
+    /// if `va` targets a 4 KiB sub-page within it.
     pub fn unmap_page(&mut self, va: u64) -> Option<PhysAddr> {
         if va >= USER_VA_LIMIT || (va & PAGE_OFFSET_MASK) != 0 {
             return None;
@@ -344,19 +496,25 @@ impl VSpace {
         let idxs = va_indices(va);
         let mut table_pa = self.root_phys;
 
-        for &idx in &idxs[..3] {
+        for (level, &idx) in idxs[..3].iter().enumerate() {
             let table = table_slice(table_pa);
             let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & DESC_TABLE) != DESC_TABLE {
+            if (entry & DESC_TYPE_MASK) == DESC_TABLE {
+                table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
+            } else if level == 2 && (entry & DESC_TYPE_MASK) == DESC_BLOCK {
+                let target_pa =
+                    PhysAddr((entry & HUGE_PHYS_ADDR_MASK) + (idxs[3] * PAGE_SIZE) as u64);
+                self.split_2m_block(table_pa, idx, entry, Some(idxs[3])).ok()?;
+                return Some(target_pa);
+            } else {
                 return None;
             }
-            table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
         }
 
         let l3 = table_slice_mut(table_pa);
         let slot = &raw mut l3[idxs[3]];
         let entry = unsafe { slot.read_volatile() };
-        if (entry & DESC_PAGE) != DESC_PAGE {
+        if (entry & DESC_TYPE_MASK) != DESC_PAGE {
             return None;
         }
 
@@ -368,7 +526,26 @@ impl VSpace {
         Some(pa)
     }
 
-    /// Translates a user virtual address through this page table without mutating it.
+    /// Unmaps `pages` contiguous 4 KiB virtual pages starting at `va`, fast-pathing aligned
+    /// 2 MiB L2 block descriptors via [`Self::unmap_2m_page`] without splitting.
+    pub fn unmap_range(&mut self, va: u64, pages: usize) {
+        let mut i = 0usize;
+        while i < pages {
+            let cur_va = va.wrapping_add((i * PAGE_SIZE) as u64);
+            if (pages - i) >= 512
+                && (cur_va & HUGE_PAGE_MASK) == 0
+                && self.unmap_2m_page(cur_va).is_some()
+            {
+                i += 512;
+                continue;
+            }
+            let _ = self.unmap_page(cur_va);
+            i += 1;
+        }
+    }
+
+    /// Translates a user virtual address through this page table (supporting both 4 KiB
+    /// L3 pages and 2 MiB L2 block descriptors) without mutating it.
     pub fn translate(&self, va: u64) -> Option<PhysAddr> {
         if va >= USER_VA_LIMIT {
             return None;
@@ -377,18 +554,23 @@ impl VSpace {
         let idxs = va_indices(va);
         let mut table_pa = self.root_phys;
 
-        for &idx in &idxs[..3] {
+        for (level, &idx) in idxs[..3].iter().enumerate() {
             let table = table_slice(table_pa);
             let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & DESC_TABLE) != DESC_TABLE {
+            if (entry & DESC_TYPE_MASK) == DESC_TABLE {
+                table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
+            } else if level == 2 && (entry & DESC_TYPE_MASK) == DESC_BLOCK {
+                return Some(PhysAddr(
+                    (entry & HUGE_PHYS_ADDR_MASK) | (va & HUGE_PAGE_MASK),
+                ));
+            } else {
                 return None;
             }
-            table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
         }
 
         let l3 = table_slice(table_pa);
         let entry = unsafe { (&raw const l3[idxs[3]]).read_volatile() };
-        if (entry & DESC_PAGE) != DESC_PAGE {
+        if (entry & DESC_TYPE_MASK) != DESC_PAGE {
             return None;
         }
 

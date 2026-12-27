@@ -19,8 +19,12 @@ pub use crate::arch::UserExit;
 const SSTATUS_SPIE: u64 = 1 << 5;
 /// `sstatus.SIE` (bit 1): supervisor global interrupt enable bit.
 const SSTATUS_SIE: u64 = 1 << 1;
-/// `sstatus.FS` = Dirty (`0b11 << 13`): enables RV64F/D floating-point instructions.
+/// `sstatus.FS` bitmask (`0b11 << 13`) and state encodings.
+const SSTATUS_FS_MASK: u64 = 0b11 << 13;
+const SSTATUS_FS_CLEAN: u64 = 0b10 << 13;
 const SSTATUS_FS_DIRTY: u64 = 0b11 << 13;
+/// `sstatus.VS` bitmask (`0b11 << 9`): kept `Off (0b00)` so RVV traps cleanly.
+const SSTATUS_VS_MASK: u64 = 0b11 << 9;
 
 // `UserContext.x` indices (`x[i]` corresponds to architectural register `x(i+1)`).
 const REG_SP: usize = 1; // x2 (sp)
@@ -29,6 +33,7 @@ const REG_A1: usize = 10; // x11 (a1)
 const REG_A2: usize = 11; // x12 (a2)
 
 // RISC-V synchronous `scause` exception codes from U-mode.
+const SCAUSE_ILLEGAL_INST: u64 = 2;
 const SCAUSE_ECALL_U: u64 = 8;
 const SCAUSE_INST_PAGE_FAULT: u64 = 12;
 const SCAUSE_LOAD_PAGE_FAULT: u64 = 13;
@@ -59,8 +64,8 @@ const _: () = {
 
 impl UserContext {
     /// Creates an initial U-mode context with `a0 (x10) = arg0`, `sp (x2) = stack_top_va`,
-    /// `sepc = entry_va`, `sstatus = (1 << 5) | (3 << 13)` (`SPIE=1, FS=Dirty, SPP=0, SUM=0`),
-    /// and zeroed RV64D FP state (`f0..f31`, `fcsr`).
+    /// `sepc = entry_va`, `sstatus = (1 << 5)` (`SPIE=1, FS=Off, VS=Off, SPP=0, SUM=0`),
+    /// and zeroed RV64D FP state (`f0..f31`, `fcsr`) for lazy FPU activation on first use.
     pub const fn new(entry_va: u64, stack_top_va: u64, arg0: u64) -> Self {
         let mut x = [0u64; 31];
         x[REG_SP] = stack_top_va;
@@ -68,10 +73,26 @@ impl UserContext {
         Self {
             x,
             sepc: entry_va,
-            sstatus: SSTATUS_SPIE | SSTATUS_FS_DIRTY,
+            sstatus: SSTATUS_SPIE,
             fcsr: 0,
             f: [0u64; 32],
         }
+    }
+
+    /// Copies only the integer GPR and trap CSR fields from `src`, skipping the
+    /// 264-byte RV64D FP register file (`fcsr` + `f0..f31`).
+    #[inline]
+    pub fn copy_non_fpu_from(&mut self, src: &Self) {
+        self.x = src.x;
+        self.sepc = src.sepc;
+        self.sstatus = src.sstatus;
+    }
+
+    /// Commits `src` back into `self` after `run_user` returns. Because RISC-V S-mode never
+    /// executes FP instructions, live FP state stays in hardware until switch-out flush.
+    #[inline]
+    pub fn commit_from_run(&mut self, src: &mut Self, _fpu_in_hw: bool) {
+        self.copy_non_fpu_from(src);
     }
 
     /// Sets the `ring_enter` return value delivered to U-mode in `a0` (`x10`).
@@ -136,54 +157,17 @@ global_asm!(
     // Point sscratch at our kernel frame for trap return from U-mode.
     "csrw sscratch, sp",
 
-    // Load user sepc and sstatus (enforcing SPP=0, SUM=0, SIE=0, FS=Dirty before sret).
+    // Load user sepc and sstatus (enforcing SPP=0, SUM=0, SIE=0, VS=Off while honoring ctx.sstatus.FS).
     "ld t0, 248(a0)",
     "ld t1, 256(a0)",
-    "li t2, (1 << 8) | (1 << 18) | (1 << 1)",
+    "li t2, (1 << 8) | (1 << 18) | (1 << 1) | (3 << 9)",
     "not t2, t2",
     "and t1, t1, t2",
-    "li t2, 3 << 13",
-    "or  t1, t1, t2",
     "csrw sepc, t0",
     "csrw sstatus, t1",
 
-    // Restore U-mode RV64D FP state: fcsr (offset 264) and f0..f31 (offsets 272..520).
-    "ld t0, 264(a0)",
-    "fscsr t0",
-    "fld f0,  272(a0)",
-    "fld f1,  280(a0)",
-    "fld f2,  288(a0)",
-    "fld f3,  296(a0)",
-    "fld f4,  304(a0)",
-    "fld f5,  312(a0)",
-    "fld f6,  320(a0)",
-    "fld f7,  328(a0)",
-    "fld f8,  336(a0)",
-    "fld f9,  344(a0)",
-    "fld f10, 352(a0)",
-    "fld f11, 360(a0)",
-    "fld f12, 368(a0)",
-    "fld f13, 376(a0)",
-    "fld f14, 384(a0)",
-    "fld f15, 392(a0)",
-    "fld f16, 400(a0)",
-    "fld f17, 408(a0)",
-    "fld f18, 416(a0)",
-    "fld f19, 424(a0)",
-    "fld f20, 432(a0)",
-    "fld f21, 440(a0)",
-    "fld f22, 448(a0)",
-    "fld f23, 456(a0)",
-    "fld f24, 464(a0)",
-    "fld f25, 472(a0)",
-    "fld f26, 480(a0)",
-    "fld f27, 488(a0)",
-    "fld f28, 496(a0)",
-    "fld f29, 504(a0)",
-    "fld f30, 512(a0)",
-    "fld f31, 520(a0)",
-
     // Restore all U-mode GPRs x1..x31 from ctx (a0), loading a0 (x10) last.
+    // FP registers f0..f31 / fcsr are NOT touched on syscall entry/exit (lazy FPU).
     "ld x1,    0(a0)",
     "ld x2,    8(a0)",
     "ld x3,   16(a0)",
@@ -266,51 +250,12 @@ global_asm!(
     "ld t1, 136(sp)",
     "sd t1, 32(t0)",
 
-    // Save user sepc and sstatus into ctx.
+    // Save user sepc and sstatus (preserving hardware-updated FS Dirty bit) into ctx.
+    // FP registers f0..f31 / fcsr remain untouched in hardware until VCore switch-out.
     "csrr t1, sepc",
     "csrr t2, sstatus",
     "sd t1, 248(t0)",
     "sd t2, 256(t0)",
-
-    // Ensure sstatus.FS is non-zero before saving RV64D FP state.
-    "li t1, 3 << 13",
-    "csrs sstatus, t1",
-
-    // Save U-mode RV64D FP state: fcsr (offset 264) and f0..f31 (offsets 272..520).
-    "frcsr t1",
-    "sd t1, 264(t0)",
-    "fsd f0,  272(t0)",
-    "fsd f1,  280(t0)",
-    "fsd f2,  288(t0)",
-    "fsd f3,  296(t0)",
-    "fsd f4,  304(t0)",
-    "fsd f5,  312(t0)",
-    "fsd f6,  320(t0)",
-    "fsd f7,  328(t0)",
-    "fsd f8,  336(t0)",
-    "fsd f9,  344(t0)",
-    "fsd f10, 352(t0)",
-    "fsd f11, 360(t0)",
-    "fsd f12, 368(t0)",
-    "fsd f13, 376(t0)",
-    "fsd f14, 384(t0)",
-    "fsd f15, 392(t0)",
-    "fsd f16, 400(t0)",
-    "fsd f17, 408(t0)",
-    "fsd f18, 416(t0)",
-    "fsd f19, 424(t0)",
-    "fsd f20, 432(t0)",
-    "fsd f21, 440(t0)",
-    "fsd f22, 448(t0)",
-    "fsd f23, 456(t0)",
-    "fsd f24, 464(t0)",
-    "fsd f25, 472(t0)",
-    "fsd f26, 480(t0)",
-    "fsd f27, 488(t0)",
-    "fsd f28, 496(t0)",
-    "fsd f29, 504(t0)",
-    "fsd f30, 512(t0)",
-    "fsd f31, 520(t0)",
 
     // Restore kernel callee-saved registers, gp, tp, sstatus, and sp, then return.
     "ld ra,    0(sp)",
@@ -332,80 +277,219 @@ global_asm!(
     "addi sp, sp, 144",
     "csrw sstatus, t0",
     "ret",
+
+    // Lazy FPU restore helper: loads ctx.fcsr and f0..f31 into hardware registers.
+    ".balign 4",
+    ".global cairn_rv_fpu_restore",
+    "cairn_rv_fpu_restore:",
+    "li t0, 3 << 13",
+    "csrs sstatus, t0",
+    "ld t1, 264(a0)",
+    "fscsr t1",
+    "fld f0,  272(a0)",
+    "fld f1,  280(a0)",
+    "fld f2,  288(a0)",
+    "fld f3,  296(a0)",
+    "fld f4,  304(a0)",
+    "fld f5,  312(a0)",
+    "fld f6,  320(a0)",
+    "fld f7,  328(a0)",
+    "fld f8,  336(a0)",
+    "fld f9,  344(a0)",
+    "fld f10, 352(a0)",
+    "fld f11, 360(a0)",
+    "fld f12, 368(a0)",
+    "fld f13, 376(a0)",
+    "fld f14, 384(a0)",
+    "fld f15, 392(a0)",
+    "fld f16, 400(a0)",
+    "fld f17, 408(a0)",
+    "fld f18, 416(a0)",
+    "fld f19, 424(a0)",
+    "fld f20, 432(a0)",
+    "fld f21, 440(a0)",
+    "fld f22, 448(a0)",
+    "fld f23, 456(a0)",
+    "fld f24, 464(a0)",
+    "fld f25, 472(a0)",
+    "fld f26, 480(a0)",
+    "fld f27, 488(a0)",
+    "fld f28, 496(a0)",
+    "fld f29, 504(a0)",
+    "fld f30, 512(a0)",
+    "fld f31, 520(a0)",
+    "csrc sstatus, t0",
+    "ret",
+
+    // Lazy FPU save helper: saves hardware fcsr and f0..f31 into ctx on VCore switch-out.
+    ".balign 4",
+    ".global cairn_rv_fpu_save",
+    "cairn_rv_fpu_save:",
+    "li t0, 3 << 13",
+    "csrs sstatus, t0",
+    "frcsr t1",
+    "sd t1, 264(a0)",
+    "fsd f0,  272(a0)",
+    "fsd f1,  280(a0)",
+    "fsd f2,  288(a0)",
+    "fsd f3,  296(a0)",
+    "fsd f4,  304(a0)",
+    "fsd f5,  312(a0)",
+    "fsd f6,  320(a0)",
+    "fsd f7,  328(a0)",
+    "fsd f8,  336(a0)",
+    "fsd f9,  344(a0)",
+    "fsd f10, 352(a0)",
+    "fsd f11, 360(a0)",
+    "fsd f12, 368(a0)",
+    "fsd f13, 376(a0)",
+    "fsd f14, 384(a0)",
+    "fsd f15, 392(a0)",
+    "fsd f16, 400(a0)",
+    "fsd f17, 408(a0)",
+    "fsd f18, 416(a0)",
+    "fsd f19, 424(a0)",
+    "fsd f20, 432(a0)",
+    "fsd f21, 440(a0)",
+    "fsd f22, 448(a0)",
+    "fsd f23, 456(a0)",
+    "fsd f24, 464(a0)",
+    "fsd f25, 472(a0)",
+    "fsd f26, 480(a0)",
+    "fsd f27, 488(a0)",
+    "fsd f28, 496(a0)",
+    "fsd f29, 504(a0)",
+    "fsd f30, 512(a0)",
+    "fsd f31, 520(a0)",
+    "csrc sstatus, t0",
+    "ret",
 );
 
 unsafe extern "C" {
     fn cairn_run_u_once(ctx: *mut UserContext);
+    fn cairn_rv_fpu_restore(ctx: *const UserContext);
+    fn cairn_rv_fpu_save(ctx: *mut UserContext);
+}
+
+/// Flushes hardware-resident RV64D FP state into `ctx` on VCore switch-out if and only if
+/// `sstatus.FS == Dirty (0b11)`, then disables `FS` (`Off`) on this hart.
+#[inline]
+pub unsafe fn flush_fpu_on_switch_out(ctx: &mut UserContext, fpu_in_hw: &mut bool) {
+    if *fpu_in_hw {
+        if (ctx.sstatus & SSTATUS_FS_MASK) == SSTATUS_FS_DIRTY {
+            unsafe { cairn_rv_fpu_save(ctx as *mut UserContext) };
+        }
+        ctx.sstatus &= !SSTATUS_FS_MASK;
+        unsafe {
+            asm!("csrc sstatus, {0}", in(reg) SSTATUS_FS_MASK, options(nomem, nostack));
+        }
+        *fpu_in_hw = false;
+    }
+}
+
+/// Discards hardware-resident RV64D FP state for a terminated VCore and disables `sstatus.FS`.
+#[inline]
+pub unsafe fn discard_fpu_on_switch_out(fpu_in_hw: &mut bool) {
+    if *fpu_in_hw {
+        unsafe {
+            asm!("csrc sstatus, {0}", in(reg) SSTATUS_FS_MASK, options(nomem, nostack));
+        }
+        *fpu_in_hw = false;
+    }
 }
 
 /// Runs U-mode once using `ctx` and returns the decoded [`UserExit`].
 ///
-/// Masks S-mode interrupts around `cairn_run_u_once` so `scause` and `stval` are read
-/// atomically before restoring the caller's `sstatus.SIE` state.
+/// Implements lazy RV64F/D activation: U-mode starts with `sstatus.FS = Off` (`*fpu_in_hw == false`)
+/// and executes zero `fld`/`fsd` instructions on `ecall` (`ring_enter`) or IRQ traps. On the first
+/// U-mode FP instruction (`scause = 2` while `!*fpu_in_hw`), hardware FP registers are restored from
+/// `ctx`, `sstatus.FS` is set to `Clean`, `*fpu_in_hw = true`, and `sepc` is re-executed seamlessly.
+/// `sstatus.VS` remains `Off` so RVV traps cleanly without leaking vector state across domains.
 ///
 /// # Safety
 /// - The target [`super::vspace::VSpace`] must already be active in `satp`.
 /// - `stvec` must point to `cairn_trap_vector` (installed by `early_init`).
 /// - `ctx` must hold a valid U-mode context.
-pub unsafe fn run_user(ctx: &mut UserContext) -> UserExit {
-    let saved_sstatus: u64;
-    let scause: u64;
-    let stval: u64;
-
-    unsafe {
-        // Ensure sstatus.FS is enabled on this hart (including secondary harts) before FP access.
-        asm!("csrs sstatus, {0}", in(reg) SSTATUS_FS_DIRTY, options(nomem, nostack));
-        // Save sstatus and ensure S-mode SIE=0 while entering/returning from U-mode
-        // so scause/stval cannot be clobbered before we read them.
-        asm!("csrrci {0}, sstatus, 2", out(reg) saved_sstatus, options(nomem, nostack));
-        cairn_run_u_once(ctx as *mut UserContext);
-        asm!("csrr {0}, scause", out(reg) scause, options(nomem, nostack));
-        asm!("csrr {0}, stval", out(reg) stval, options(nomem, nostack));
+pub unsafe fn run_user(ctx: &mut UserContext, fpu_in_hw: &mut bool) -> UserExit {
+    ctx.sstatus &= !SSTATUS_VS_MASK;
+    if !*fpu_in_hw {
+        ctx.sstatus &= !SSTATUS_FS_MASK;
+    } else if (ctx.sstatus & SSTATUS_FS_MASK) == 0 {
+        ctx.sstatus |= SSTATUS_FS_CLEAN;
     }
 
-    let exit = if scause == super::trap::SCAUSE_SUPERVISOR_TIMER {
-        super::trap::handle_timer_irq();
-        UserExit::Irq
-    } else if scause == super::trap::SCAUSE_SUPERVISOR_SOFTWARE {
-        super::smp::handle_ipi();
-        UserExit::Irq
-    } else if scause == super::trap::SCAUSE_SUPERVISOR_EXTERNAL {
-        super::trap::handle_external_irq();
-        UserExit::Irq
-    } else if (scause & super::trap::SCAUSE_INTERRUPT_BIT) != 0 {
-        UserExit::Irq
-    } else {
-        match scause {
-            SCAUSE_ECALL_U => {
-                // RISC-V sets sepc to the `ecall` instruction itself; advance past the 4-byte ecall.
-                ctx.sepc = ctx.sepc.wrapping_add(4);
-                UserExit::RingEnter {
-                    flags: ctx.x[REG_A0],
-                    min_complete: ctx.x[REG_A1],
-                    deadline_ns: ctx.x[REG_A2],
-                }
-            }
-            SCAUSE_INST_PAGE_FAULT | SCAUSE_LOAD_PAGE_FAULT | SCAUSE_STORE_PAGE_FAULT => {
-                UserExit::PageFault {
-                    far: stval,
-                    pc: ctx.sepc,
-                    esr: scause,
-                    is_write: scause == SCAUSE_STORE_PAGE_FAULT,
-                    is_exec: scause == SCAUSE_INST_PAGE_FAULT,
-                }
-            }
-            _ => UserExit::Exception {
-                ec: scause,
-                esr: scause,
-                elr: ctx.sepc,
-                far: stval,
-            },
+    loop {
+        let saved_sstatus: u64;
+        let scause: u64;
+        let stval: u64;
+
+        unsafe {
+            // Save sstatus and ensure S-mode SIE=0 while entering/returning from U-mode
+            // so scause/stval cannot be clobbered before we read them.
+            asm!("csrrci {0}, sstatus, 2", out(reg) saved_sstatus, options(nomem, nostack));
+            cairn_run_u_once(ctx as *mut UserContext);
+            asm!("csrr {0}, scause", out(reg) scause, options(nomem, nostack));
+            asm!("csrr {0}, stval", out(reg) stval, options(nomem, nostack));
         }
-    };
 
-    if (saved_sstatus & SSTATUS_SIE) != 0 {
-        super::cpu::enable_interrupts();
+        // Lazy FPU activation: on the first Illegal Instruction while FS == Off, restore this
+        // VCore's RV64D state, mark FS = Clean, and retry sepc. If the instruction was genuinely
+        // illegal (or an RVV instruction with VS == Off), retrying with *fpu_in_hw == true traps
+        // immediately and is delivered cleanly as UserExit::Exception.
+        if scause == SCAUSE_ILLEGAL_INST && !*fpu_in_hw {
+            unsafe { cairn_rv_fpu_restore(ctx as *const UserContext) };
+            ctx.sstatus = (ctx.sstatus & !(SSTATUS_FS_MASK | SSTATUS_VS_MASK)) | SSTATUS_FS_CLEAN;
+            *fpu_in_hw = true;
+            if (saved_sstatus & SSTATUS_SIE) != 0 {
+                super::cpu::enable_interrupts();
+            }
+            continue;
+        }
+
+        let exit = if scause == super::trap::SCAUSE_SUPERVISOR_TIMER {
+            super::trap::handle_timer_irq();
+            UserExit::Irq
+        } else if scause == super::trap::SCAUSE_SUPERVISOR_SOFTWARE {
+            super::smp::handle_ipi();
+            UserExit::Irq
+        } else if scause == super::trap::SCAUSE_SUPERVISOR_EXTERNAL {
+            super::trap::handle_external_irq();
+            UserExit::Irq
+        } else if (scause & super::trap::SCAUSE_INTERRUPT_BIT) != 0 {
+            UserExit::Irq
+        } else {
+            match scause {
+                SCAUSE_ECALL_U => {
+                    // RISC-V sets sepc to the `ecall` instruction itself; advance past the 4-byte ecall.
+                    ctx.sepc = ctx.sepc.wrapping_add(4);
+                    UserExit::RingEnter {
+                        flags: ctx.x[REG_A0],
+                        min_complete: ctx.x[REG_A1],
+                        deadline_ns: ctx.x[REG_A2],
+                    }
+                }
+                SCAUSE_INST_PAGE_FAULT | SCAUSE_LOAD_PAGE_FAULT | SCAUSE_STORE_PAGE_FAULT => {
+                    UserExit::PageFault {
+                        far: stval,
+                        pc: ctx.sepc,
+                        esr: scause,
+                        is_write: scause == SCAUSE_STORE_PAGE_FAULT,
+                        is_exec: scause == SCAUSE_INST_PAGE_FAULT,
+                    }
+                }
+                _ => UserExit::Exception {
+                    ec: scause,
+                    esr: scause,
+                    elr: ctx.sepc,
+                    far: stval,
+                },
+            }
+        };
+
+        if (saved_sstatus & SSTATUS_SIE) != 0 {
+            super::cpu::enable_interrupts();
+        }
+
+        return exit;
     }
-
-    exit
 }

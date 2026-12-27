@@ -17,6 +17,82 @@ mod vdso;
 
 use core::panic::PanicInfo;
 
+/// Verifies 2 MiB huge/large page mapping, translation, unmapping, and 2 MiB -> 4 KiB
+/// splitting on a temporary `VSpace` backed by a buddy order-9 (2 MiB) physical block,
+/// asserting zero leaked frames upon teardown.
+fn verify_2m_huge_page_support() {
+    use arch::MapFlags;
+    use arch::vspace::VSpace;
+    use mm::frame::{self, PAGE_SIZE};
+
+    const HUGE_PAGES: usize = 512;
+    const HUGE_BYTES: u64 = (HUGE_PAGES * PAGE_SIZE) as u64;
+    const TEST_VA: u64 = 0x0000_0000_2000_0000; // 2 MiB-aligned lower-half VA
+
+    let (_, free_before) = frame::stats();
+    if free_before < HUGE_PAGES + 16 {
+        return;
+    }
+
+    let Some(block_pa) = frame::alloc_contiguous(HUGE_PAGES) else {
+        return;
+    };
+    assert_eq!(
+        block_pa.0 & (HUGE_BYTES - 1),
+        0,
+        "buddy order-9 block must be 2 MiB-aligned"
+    );
+
+    let mut vs = VSpace::new(1).expect("VSpace::new for 2MiB self-test");
+    let flags = MapFlags::USER | MapFlags::READ | MapFlags::WRITE;
+
+    // 1. Map 2 MiB huge page and verify translation across start, middle, and tail offsets.
+    vs.map_2m_page(TEST_VA, block_pa, flags)
+        .expect("VSpace::map_2m_page failed");
+    assert_eq!(vs.translate(TEST_VA), Some(block_pa));
+    assert_eq!(
+        vs.translate(TEST_VA + 0x10_0123),
+        Some(block_pa.add(0x10_0123))
+    );
+    assert_eq!(
+        vs.translate(TEST_VA + HUGE_BYTES - PAGE_SIZE as u64),
+        Some(block_pa.add(HUGE_BYTES - PAGE_SIZE as u64))
+    );
+
+    // 2. Direct 2 MiB unmap clears the huge page without splitting.
+    assert_eq!(vs.unmap_2m_page(TEST_VA), Some(block_pa));
+    assert_eq!(vs.translate(TEST_VA), None);
+    assert_eq!(vs.translate(TEST_VA + 0x10_0000), None);
+
+    // 3. Re-map as 2 MiB, then unmap a single 4 KiB page inside it to verify clean splitting.
+    vs.map_2m_page(TEST_VA, block_pa, flags)
+        .expect("VSpace::map_2m_page (split test) failed");
+    let hole_va = TEST_VA + PAGE_SIZE as u64;
+    assert_eq!(vs.unmap_page(hole_va), Some(block_pa.add(PAGE_SIZE as u64)));
+    assert_eq!(vs.translate(hole_va), None);
+    assert_eq!(vs.translate(TEST_VA), Some(block_pa));
+    assert_eq!(
+        vs.translate(TEST_VA + 2 * PAGE_SIZE as u64),
+        Some(block_pa.add(2 * PAGE_SIZE as u64))
+    );
+    assert_eq!(
+        vs.translate(TEST_VA + HUGE_BYTES - PAGE_SIZE as u64),
+        Some(block_pa.add(HUGE_BYTES - PAGE_SIZE as u64))
+    );
+
+    // 4. Unmap remaining range, free page tables + 2 MiB block, and verify zero frame leaks.
+    vs.unmap_range(TEST_VA, HUGE_PAGES);
+    assert_eq!(vs.translate(TEST_VA), None);
+    vs.free_page_tables();
+    frame::free_contiguous(block_pa, HUGE_PAGES);
+
+    let (_, free_after) = frame::stats();
+    assert_eq!(
+        free_after, free_before,
+        "2MiB huge-page self-test leaked physical frames"
+    );
+}
+
 fn boot_common(info: boot::BootInfo) -> ! {
     arch::early_init(info.hhdm_offset, info.kernel_phys_base, info.kernel_virt_base);
 
@@ -67,6 +143,7 @@ fn boot_common(info: boot::BootInfo) -> ! {
         2048
     };
     let _heap_bytes = mm::heap::init(heap_pages);
+    verify_2m_huge_page_support();
 
     arch::init_irq_and_timer();
     hw::init(info.dtb_addr, info.rsdp_addr);

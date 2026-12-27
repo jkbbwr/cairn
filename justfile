@@ -34,6 +34,10 @@ gui arch="aarch64":
 bench:
     ./scripts/bench-compare.sh
 
+# Run apples-to-apples macOS vs Cairn HTTP/1.1 (httparse) server benchmark
+bench-httpd:
+    ./scripts/bench-httpd.sh
+
 # Fast ~1s inner dev loop: build & run a single crate or prebuilt .elf via direct -kernel boot
 run-app pkg_or_elf *ARGS:
     ./scripts/run-app.sh {{pkg_or_elf}} {{ARGS}}

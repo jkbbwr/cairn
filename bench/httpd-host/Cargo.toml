@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "httpd-host"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "httpd-host"
+path = "src/main.rs"
+
+[dependencies]
+httparse = { version = "1.10", default-features = false }
+
+[profile.release]
+lto = "thin"

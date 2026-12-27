@@ -35,12 +35,19 @@ pub const TRAP_FIQ: u64 = 2;
 pub const TRAP_SERROR: u64 = 3;
 
 /// `ESR_EL1.EC` values for AArch64 EL0 synchronous traps.
+const EC_FP_SIMD_ACCESS: u64 = 0x07;
 const EC_SVC_AARCH64: u64 = 0x15;
+const EC_SVE_ACCESS: u64 = 0x19;
 const EC_INST_ABORT_LOWER_EL: u64 = 0x20;
 const EC_DATA_ABORT_LOWER_EL: u64 = 0x24;
 
+/// `UserContext::fpu_flags` bit 0: EL0 FP/SIMD (`CPACR_EL1.FPEN = 0b11`) is active for this entry.
+const FPU_FLAG_ACTIVE: u64 = 1 << 0;
+/// `UserContext::fpu_flags` bit 1: `cairn_el0_trap_exit` saved updated FP/NEON state into `ctx`.
+const FPU_FLAG_SAVED: u64 = 1 << 1;
+
 /// Full EL0 architectural register context saved/restored across `eret` and traps,
-/// including `TPIDR_EL0` TLS base and full NEON/FP state (`FPCR`/`FPSR` + `q0..q31`).
+/// including `TPIDR_EL0` TLS base and lazily saved/restored NEON/FP state (`FPCR`/`FPSR` + `q0..q31`).
 #[repr(C, align(16))]
 #[derive(Clone, Debug)]
 pub struct UserContext {
@@ -51,7 +58,7 @@ pub struct UserContext {
     pub tpidr_el0: u64,
     pub fpcr: u64,
     pub fpsr: u64,
-    pub _fp_pad: u64,
+    pub fpu_flags: u64,
     pub q: [[u64; 2]; 32],
 }
 
@@ -63,7 +70,7 @@ const _: () = {
     assert!(offset_of!(UserContext, tpidr_el0) == 272);
     assert!(offset_of!(UserContext, fpcr) == 280);
     assert!(offset_of!(UserContext, fpsr) == 288);
-    assert!(offset_of!(UserContext, _fp_pad) == 296);
+    assert!(offset_of!(UserContext, fpu_flags) == 296);
     assert!(offset_of!(UserContext, q) == 304);
     assert!(size_of::<UserContext>() == 816);
     assert!(align_of::<UserContext>() == 16);
@@ -84,9 +91,34 @@ impl UserContext {
             tpidr_el0: 0,
             fpcr: 0,
             fpsr: 0,
-            _fp_pad: 0,
+            fpu_flags: 0,
             q: [[0u64; 2]; 32],
         }
+    }
+
+    /// Copies only the integer GPR and EL0 system/TLS registers from `src`, skipping the
+    /// 528-byte FP/NEON register file when FP state was not modified during the trap.
+    #[inline]
+    pub fn copy_non_fpu_from(&mut self, src: &Self) {
+        self.x = src.x;
+        self.sp_el0 = src.sp_el0;
+        self.elr_el1 = src.elr_el1;
+        self.spsr_el1 = src.spsr_el1;
+        self.tpidr_el0 = src.tpidr_el0;
+    }
+
+    /// Commits `src` back into `self`, copying the 528-byte NEON/FP state only if the
+    /// just-completed EL0 run actually enabled and dirtied FP/SIMD.
+    #[inline]
+    pub fn commit_from_run(&mut self, src: &mut Self, _fpu_in_hw: bool) {
+        self.copy_non_fpu_from(src);
+        if (src.fpu_flags & FPU_FLAG_SAVED) != 0 {
+            self.fpcr = src.fpcr;
+            self.fpsr = src.fpsr;
+            self.q = src.q;
+            src.fpu_flags = 0;
+        }
+        self.fpu_flags = 0;
     }
 
     /// Sets the `ring_enter` return value delivered to EL0 in `x0`.
@@ -124,7 +156,7 @@ global_asm!(
     "msr daifset, #0x3",
     // Allocate 176-byte (11 * 16, 16-byte aligned) kernel frame on SP_EL1:
     //   [sp, #0..96]    = callee-saved GPRs x19..x30
-    //   [sp, #96..160]  = callee-saved FP/SIMD d8..d15
+    //   [sp, #96..160]  = callee-saved FP/SIMD d8..d15 (saved lazily when fpu_flags.ACTIVE != 0)
     //   [sp, #160]      = ctx (*mut UserContext)
     //   [sp, #168]      = caller saved DAIF
     "sub sp, sp, #176",
@@ -134,24 +166,36 @@ global_asm!(
     "stp x25, x26, [sp, #48]",
     "stp x27, x28, [sp, #64]",
     "stp x29, x30, [sp, #80]",
-    "stp d8,  d9,  [sp, #96]",
-    "stp d10, d11, [sp, #112]",
-    "stp d12, d13, [sp, #128]",
-    "stp d14, d15, [sp, #144]",
     "stp x0,  x9,  [sp, #160]",
 
-    // Load EL0 system, TLS, and FP control/status registers from ctx (x0).
+    // Load EL0 system and TLS registers from ctx (x0).
     "ldp x10, x11, [x0, #248]",
     "ldp x12, x13, [x0, #264]",
-    "ldp x14, x15, [x0, #280]",
     "msr sp_el0,    x10",
     "msr elr_el1,   x11",
     "msr spsr_el1,  x12",
     "msr tpidr_el0, x13",
+
+    // Lazy FP/SIMD path: if ctx.fpu_flags & FPU_FLAG_ACTIVE == 0, keep CPACR_EL1.FPEN = 0b01
+    // (EL1 NEON enabled, EL0 FP/SIMD traps with EC=0x07) and skip all 32 NEON loads.
+    "ldr x14, [x0, #296]",
+    "tst x14, #1",
+    "b.eq 2f",
+
+    // Active FP/SIMD path: preserve EL1 callee-saved d8..d15, enable EL0 FP/SIMD (FPEN = 0b11,
+    // ZEN = 0b00), and restore EL0 FPCR/FPSR + q0..q31 from ctx.
+    "stp d8,  d9,  [sp, #96]",
+    "stp d10, d11, [sp, #112]",
+    "stp d12, d13, [sp, #128]",
+    "stp d14, d15, [sp, #144]",
+    "mrs x14, cpacr_el1",
+    "bic x14, x14, #(3 << 16)",
+    "orr x14, x14, #(3 << 20)",
+    "msr cpacr_el1, x14",
+    "isb",
+    "ldp x14, x15, [x0, #280]",
     "msr fpcr,      x14",
     "msr fpsr,      x15",
-
-    // Load EL0 NEON/FP registers q0..q31 from ctx.q ([x0, #304..816]).
     "ldp q0,  q1,  [x0, #304]",
     "ldp q2,  q3,  [x0, #336]",
     "ldp q4,  q5,  [x0, #368]",
@@ -168,6 +212,21 @@ global_asm!(
     "ldp q26, q27, [x0, #720]",
     "ldp q28, q29, [x0, #752]",
     "ldp q30, q31, [x0, #784]",
+    "b 3f",
+
+    "2:",
+    // Ensure CPACR_EL1.FPEN = 0b01 (EL1 enabled, EL0 trapped) and ZEN = 0b00 (SVE trapped).
+    "mrs x14, cpacr_el1",
+    "mov x15, x14",
+    "bic x15, x15, #(3 << 16)",
+    "bic x15, x15, #(3 << 20)",
+    "orr x15, x15, #(1 << 20)",
+    "cmp x14, x15",
+    "b.eq 3f",
+    "msr cpacr_el1, x15",
+    "isb",
+
+    "3:",
 
     // Load EL0 general-purpose registers x2..x30, then x0..x1 last.
     "ldp x2,  x3,  [x0, #16]",
@@ -249,18 +308,23 @@ global_asm!(
     "ldp x2, x3, [sp], #16",
     "stp x2, x3, [x0, #0]",
 
-    // Save EL0 SP_EL0, ELR_EL1, SPSR_EL1, TPIDR_EL0, FPCR, and FPSR into ctx.
+    // Save EL0 SP_EL0, ELR_EL1, SPSR_EL1, and TPIDR_EL0 into ctx.
     "mrs x2, sp_el0",
     "mrs x3, elr_el1",
     "mrs x4, spsr_el1",
     "mrs x5, tpidr_el0",
-    "mrs x6, fpcr",
-    "mrs x7, fpsr",
     "stp x2, x3, [x0, #248]",
     "stp x4, x5, [x0, #264]",
-    "stp x6, x7, [x0, #280]",
 
-    // Save EL0 NEON/FP registers q0..q31 into ctx.q ([x0, #304..816]) before any Rust code runs.
+    // Lazy FP/SIMD save: skip all 32 NEON stores when EL0 did not activate FP/SIMD.
+    "ldr x6, [x0, #296]",
+    "tst x6, #1",
+    "b.eq 4f",
+
+    // Save EL0 FPCR/FPSR and q0..q31 into ctx BEFORE any EL1 Rust code (which may use NEON) runs.
+    "mrs x6, fpcr",
+    "mrs x7, fpsr",
+    "stp x6, x7, [x0, #280]",
     "stp q0,  q1,  [x0, #304]",
     "stp q2,  q3,  [x0, #336]",
     "stp q4,  q5,  [x0, #368]",
@@ -278,9 +342,23 @@ global_asm!(
     "stp q28, q29, [x0, #752]",
     "stp q30, q31, [x0, #784]",
 
-    // Reset FPCR to default IEEE-754 mode for EL1 before invoking any Rust handler.
+    // Reset FPCR to default IEEE-754 mode for EL1, restore EL1 callee-saved d8..d15,
+    // re-arm lazy EL0 FP trap (FPEN = 0b01, ZEN = 0b00), and mark FPU_FLAG_SAVED (2).
     "msr fpcr, xzr",
+    "ldp d8,  d9,  [sp, #96]",
+    "ldp d10, d11, [sp, #112]",
+    "ldp d12, d13, [sp, #128]",
+    "ldp d14, d15, [sp, #144]",
+    "mrs x6, cpacr_el1",
+    "bic x6, x6, #(3 << 16)",
+    "bic x6, x6, #(3 << 20)",
+    "orr x6, x6, #(1 << 20)",
+    "msr cpacr_el1, x6",
+    "isb",
+    "mov x6, #2",
+    "str x6, [x0, #296]",
 
+    "4:",
     // If an IRQ preempted EL0 (x1 == TRAP_IRQ), ack/handle/EOI it while IRQs are masked.
     "cmp x1, #1",
     "b.ne 1f",
@@ -288,13 +366,9 @@ global_asm!(
     "mov x1, #1",
 
     "1:",
-    // Return trap reason in x0, restore EL1 callee-saved registers, SP, and DAIF.
+    // Return trap reason in x0, restore EL1 callee-saved GPRs, SP, and DAIF.
     "mov x0, x1",
     "ldr x9,       [sp, #168]",
-    "ldp d8,  d9,  [sp, #96]",
-    "ldp d10, d11, [sp, #112]",
-    "ldp d12, d13, [sp, #128]",
-    "ldp d14, d15, [sp, #144]",
     "ldp x19, x20, [sp, #0]",
     "ldp x21, x22, [sp, #16]",
     "ldp x23, x24, [sp, #32]",
@@ -340,8 +414,23 @@ extern "C" fn cairn_handle_el0_irq() {
 /// - `ctx` must hold a valid EL0 `spsr_el1` (mode bits `0b0000`).
 #[inline]
 pub unsafe fn run_el0_once(ctx: &mut UserContext) -> u64 {
-    super::enable_fpu();
     unsafe { cairn_run_el0_once(ctx as *mut UserContext) }
+}
+
+/// Flushes any hardware-resident FPU/SIMD state into `ctx` before switching out a VCore.
+///
+/// On AArch64 (`aarch64-unknown-none`, where EL1 compiler codegen may use NEON),
+/// `cairn_el0_trap_exit` already saved EL0 NEON state into `ctx` whenever EL0 activated FP/SIMD,
+/// so switch-out is a zero-cost no-op.
+#[inline]
+pub unsafe fn flush_fpu_on_switch_out(_ctx: &mut UserContext, fpu_in_hw: &mut bool) {
+    *fpu_in_hw = false;
+}
+
+/// Discards any hardware-resident FPU/SIMD state for a dead VCore on switch-out.
+#[inline]
+pub unsafe fn discard_fpu_on_switch_out(fpu_in_hw: &mut bool) {
+    *fpu_in_hw = false;
 }
 
 /// Decodes a synchronous EL0 trap (`TRAP_SYNC`) into a structured `UserExit`.
@@ -378,35 +467,60 @@ pub fn decode_sync_exit(ctx: &UserContext, esr: u64, far: u64) -> UserExit {
 
 /// Runs EL0 once and returns the decoded `UserExit`.
 ///
-/// Masks EL1 IRQs around the trap return so `ESR_EL1` and `FAR_EL1` are captured
-/// atomically before restoring the caller's `DAIF` state. (EL0 itself runs with
-/// `ctx.spsr_el1`, which leaves IRQs unmasked.)
+/// Handles lazy FP/SIMD first-use traps (`ESR_EL1.EC = 0x07` while `CPACR_EL1.FPEN = 0b01`)
+/// transparently in-place by enabling `FPEN = 0b11`, restoring `ctx.q[0..32]`/`FPCR`/`FPSR`,
+/// and re-executing the trapping EL0 instruction without acquiring scheduler locks.
+/// SVE traps (`ESR_EL1.EC = 0x19` with `CPACR_EL1.ZEN = 0b00`) are never enabled and
+/// return cleanly as `UserExit::Exception`.
 ///
 /// # Safety
 /// Same requirements as [`run_el0_once`].
-pub unsafe fn run_user(ctx: &mut UserContext) -> UserExit {
-    let saved_daif: u64;
-    let esr: u64;
-    let far: u64;
-    let trap_kind: u64;
+pub unsafe fn run_user(ctx: &mut UserContext, fpu_in_hw: &mut bool) -> UserExit {
+    *fpu_in_hw = false;
+    ctx.fpu_flags = 0;
+    let mut enabled_fp_this_run = false;
 
-    unsafe {
-        asm!("mrs {0}, daif", out(reg) saved_daif, options(nomem, nostack));
-        asm!("msr daifset, #2", options(nomem, nostack));
-        trap_kind = run_el0_once(ctx);
-        asm!("mrs {0}, esr_el1", out(reg) esr, options(nomem, nostack));
-        asm!("mrs {0}, far_el1", out(reg) far, options(nomem, nostack));
-        asm!("msr daif, {0}", in(reg) saved_daif, options(nomem, nostack));
-    }
+    loop {
+        let saved_daif: u64;
+        let esr: u64;
+        let far: u64;
+        let trap_kind: u64;
 
-    match trap_kind {
-        TRAP_SYNC => decode_sync_exit(ctx, esr, far),
-        TRAP_IRQ => UserExit::Irq,
-        _ => UserExit::Exception {
-            ec: (esr >> 26) & 0x3F,
-            esr,
-            elr: ctx.elr_el1,
-            far,
-        },
+        unsafe {
+            asm!("mrs {0}, daif", out(reg) saved_daif, options(nomem, nostack));
+            asm!("msr daifset, #2", options(nomem, nostack));
+            trap_kind = run_el0_once(ctx);
+            asm!("mrs {0}, esr_el1", out(reg) esr, options(nomem, nostack));
+            asm!("mrs {0}, far_el1", out(reg) far, options(nomem, nostack));
+            asm!("msr daif, {0}", in(reg) saved_daif, options(nomem, nostack));
+        }
+
+        if trap_kind == TRAP_SYNC {
+            let ec = (esr >> 26) & 0x3F;
+            if ec == EC_FP_SIMD_ACCESS && !enabled_fp_this_run {
+                ctx.fpu_flags = FPU_FLAG_ACTIVE;
+                enabled_fp_this_run = true;
+                continue;
+            }
+            if ec == EC_SVE_ACCESS {
+                return UserExit::Exception {
+                    ec,
+                    esr,
+                    elr: ctx.elr_el1,
+                    far,
+                };
+            }
+            return decode_sync_exit(ctx, esr, far);
+        }
+
+        return match trap_kind {
+            TRAP_IRQ => UserExit::Irq,
+            _ => UserExit::Exception {
+                ec: (esr >> 26) & 0x3F,
+                esr,
+                elr: ctx.elr_el1,
+                far,
+            },
+        };
     }
 }

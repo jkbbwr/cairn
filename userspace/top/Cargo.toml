@@ -10,4 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 cairn.workspace = true
+cairn-abi.workspace = true
+cairn-gpu.workspace = true
+cairn-rt.workspace = true
 cairn-sh.workspace = true
+cairn-svc.workspace = true

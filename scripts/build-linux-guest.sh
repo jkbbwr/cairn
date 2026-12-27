@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build unmodified static Linux musl ELF64 guest binaries (`hello-linux.elf`)
-# for Cairn OS Layer-2 foreign binary compatibility (`linux-emu`) into
-# `build/linux-guest-<arch>/hello-linux.elf`.
+# Build unmodified Linux ELF64 guest binaries for Cairn OS Layer-2 foreign binary
+# compatibility (`linux-emu`) into `build/linux-guest-<arch>/`:
+#   - `hello-linux.elf`       : unmodified static Linux musl guest (CI baseline)
+#   - `thread-test-linux.elf` : multi-threaded pthreads + MAP_FIXED/RELRO + glibc-syscall guest
+#   - `dyn-hello-linux.elf`   : dynamically-linked glibc ELF with `PT_INTERP` (`ld-linux*.so`)
 #
 # Usage:
 #   scripts/build-linux-guest.sh <aarch64|x86_64|riscv64|all>
@@ -20,17 +22,21 @@ fi
 
 build_arch() {
     local arch="$1"
-    local zig_target
+    local musl_target
+    local gnu_target
 
     case "$arch" in
         aarch64)
-            zig_target="aarch64-linux-musl"
+            musl_target="aarch64-linux-musl"
+            gnu_target="aarch64-linux-gnu"
             ;;
         x86_64)
-            zig_target="x86_64-linux-musl"
+            musl_target="x86_64-linux-musl"
+            gnu_target="x86_64-linux-gnu"
             ;;
         riscv64)
-            zig_target="riscv64-linux-musl"
+            musl_target="riscv64-linux-musl"
+            gnu_target="riscv64-linux-gnu"
             ;;
         *)
             echo "error: unsupported arch '$arch' (expected aarch64, x86_64, riscv64, or all)" >&2
@@ -39,23 +45,47 @@ build_arch() {
     esac
 
     local out_dir="$REPO_ROOT/build/linux-guest-$arch"
-    local out_elf="$out_dir/hello-linux.elf"
+    local out_hello="$out_dir/hello-linux.elf"
+    local out_thread="$out_dir/thread-test-linux.elf"
+    local out_dyn="$out_dir/dyn-hello-linux.elf"
     mkdir -p "$out_dir"
 
-    echo "==> [$arch] Building unmodified static Linux musl guest ($zig_target)"
+    echo "==> [$arch] Building unmodified static Linux musl guest ($musl_target)"
     zig cc -std=c11 \
-        -target "$zig_target" \
+        -target "$musl_target" \
         -static \
         -Os \
         -Wall \
         -Wextra \
         -Werror \
         "$REPO_ROOT/sdk/linux-guest/hello_linux.c" \
-        -o "$out_elf"
+        -o "$out_hello"
 
-    ls -lh "$out_elf"
+    echo "==> [$arch] Building multi-threaded + glibc-syscall Linux guest ($musl_target)"
+    zig cc -std=c11 \
+        -target "$musl_target" \
+        -static \
+        -Os \
+        -Wall \
+        -Wextra \
+        -Werror \
+        "$REPO_ROOT/userspace/linux-emu/guests/thread_test.c" \
+        -lpthread \
+        -o "$out_thread"
+
+    echo "==> [$arch] Building dynamically-linked glibc Linux guest ($gnu_target)"
+    zig cc -std=c11 \
+        -target "$gnu_target" \
+        -Os \
+        -Wall \
+        -Wextra \
+        -Werror \
+        "$REPO_ROOT/userspace/linux-emu/guests/dyn_hello.c" \
+        -o "$out_dyn"
+
+    ls -lh "$out_hello" "$out_thread" "$out_dyn"
     if command -v file >/dev/null 2>&1; then
-        file "$out_elf"
+        file "$out_hello" "$out_thread" "$out_dyn"
     fi
 }
 

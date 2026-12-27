@@ -65,6 +65,7 @@ pub(crate) struct BackgroundJob {
 }
 
 /// Peer SPSC ring/slab geometry for the active `fb-svc` (`cairn.fb.v1`) channel.
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(crate) struct FbChannelMeta {
     pub(crate) ring_len: u32,

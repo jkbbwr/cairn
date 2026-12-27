@@ -2,7 +2,8 @@
 //!
 //! Uses a 2-level Device Directory Table (`DDTP.MODE = 3`, supporting both 32-byte Base and
 //! 64-byte Extended Device Contexts based on `CAP.MSI_FLAT`) with First-Stage `Sv39` (or `Sv48`
-//! fallback) DMA translation, Bare pass-through defaults for unattached bus-0 devices, and
+//! fallback) DMA translation, defaulting all unattached Device Directory / Device Context
+//! entries to invalid (`V = 0`, blocking unattached DMA) rather than Bare pass-through, and
 //! hardware Command/Fault Queues (`IODIR.INVAL_DDT`, `IOTINVAL.VMA`, `IOFENCE.C`).
 
 #![allow(dead_code)]
@@ -247,8 +248,10 @@ impl RiscvIommu {
         }
     }
 
-    /// Ensures the leaf DDT page at root index `ddi1` is allocated and pre-initialized
-    /// with Bare pass-through Device Contexts (`tc = V`, `iohgatp = 0`, `fsc = 0`).
+    /// Ensures the zeroed leaf DDT page at root index `ddi1` is allocated and linked.
+    ///
+    /// Every Device Context in the leaf starts invalid (`tc.V = 0`), blocking DMA from any
+    /// unattached device until explicitly attached via [`Self::attach_device`].
     fn ensure_ddt_leaf(&self, ddi1: usize) -> Result<PhysAddr, i64> {
         let root = table_slice_mut(self.ddt_root);
         let ddte = unsafe { (&raw const root[ddi1]).read_volatile() };
@@ -256,16 +259,8 @@ impl RiscvIommu {
             return Ok(PhysAddr(((ddte >> 10) & PTE_PPN_MASK) << 12));
         }
 
+        // Freshly allocated frame is zeroed: all DCs have tc.V = 0 (block DMA).
         let leaf_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-        let dc_words = if self.extended_dc { 8usize } else { 4usize };
-        let entries_per_leaf = PAGE_SIZE / (dc_words * 8);
-        let leaf_ptr = frame::phys_to_virt(leaf_pa) as *mut u64;
-        for i in 0..entries_per_leaf {
-            unsafe {
-                // Valid Bare pass-through DC: tc.V = 1, iohgatp = 0 (Bare), ta = 0, fsc = 0 (Bare).
-                leaf_ptr.add(i * dc_words).write_volatile(DC_TC_V);
-            }
-        }
         fence_rw();
 
         let new_ddte = (((leaf_pa.0 >> 12) & PTE_PPN_MASK) << 10) | 1u64;
@@ -370,13 +365,8 @@ impl RiscvIommu {
             spin_loop();
         }
 
-        // 4. Pre-populate bus-0 leaf pages (device_id 0..255) with Bare pass-through DCs.
-        let bus0_leaves = if extended_dc { 4usize } else { 2usize };
-        for ddi1 in 0..bus0_leaves {
-            if iommu.ensure_ddt_leaf(ddi1).is_err() {
-                return None;
-            }
-        }
+        // 4. Leave the zeroed DDT root empty (`DDTE.V = 0` for all devices) so unattached
+        //    PCIe devices are blocked from DMA until explicitly attached via `attach_device`.
         fence_rw();
 
         // 5. Activate 2LVL DDT (DDTP.MODE = 3).
@@ -476,8 +466,8 @@ impl RiscvIommu {
         Ok(domain_id)
     }
 
-    /// Reclaims `domain_id`, restoring its attached Device Context to Bare pass-through,
-    /// invalidating DDT/IOATC caches, draining `FQ`, and freeing its Sv39/Sv48 page tables.
+    /// Reclaims `domain_id`, clearing its attached Device Context back to invalid (`tc.V = 0`,
+    /// blocking DMA), invalidating DDT/IOATC caches, draining `FQ`, and freeing its Sv39/Sv48 page tables.
     pub fn free_domain(&mut self, domain_id: u32) {
         let Some(slot) = self
             .domains
@@ -501,7 +491,7 @@ impl RiscvIommu {
                         unsafe { (frame::phys_to_virt(leaf_pa) as *mut u64).add(ddi0 * dc_words) };
                     let inval_ddt = CMD_IODIR_INVAL_DDT | (1u64 << 33) | ((rid as u64) << 40);
 
-                    // Break-before-make revert to Bare pass-through DC.
+                    // Clear tc.V = 0 first, flush DDT cache, then zero remaining DC words -> blocks DMA.
                     unsafe {
                         dc.add(0).write_volatile(0);
                     }
@@ -513,8 +503,6 @@ impl RiscvIommu {
                         for w in 1..dc_words {
                             dc.add(w).write_volatile(0);
                         }
-                        fence_rw();
-                        dc.add(0).write_volatile(DC_TC_V);
                     }
                     fence_rw();
                     self.push_cmd(inval_ddt, 0);

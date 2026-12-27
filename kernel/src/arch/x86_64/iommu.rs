@@ -1,9 +1,9 @@
 //! Native Intel VT-d (DMAR DRHD) hardware IOMMU driver (`QEMU -M q35 -device intel-iommu,intremap=off`).
 //!
 //! Dynamically selects 3-level (39-bit AGAW, QEMU default `aw-bits=39`) or 4-level (48-bit AGAW)
-//! Second-Level Page Tables (SLPT) from `CAP.SAGAW`, initializes unattached bus devices to
-//! Pass-Through when `ECAP.PT` is supported, and synchronizes Context Cache and IOTLB via
-//! hardware register invalidation (`CCMD`, `IOTLB_REG`).
+//! Second-Level Page Tables (SLPT) from `CAP.SAGAW`, defaults all unattached Root and Context
+//! entries to non-present (`Present = 0`, blocking unattached DMA) rather than Pass-Through,
+//! and synchronizes Context Cache and IOTLB via hardware register invalidation (`CCMD`, `IOTLB_REG`).
 
 #![allow(dead_code)]
 
@@ -68,7 +68,6 @@ pub struct IntelVtd {
     iotlb_reg_offset: usize,
     aw_field: u64,
     slpt_levels: usize,
-    supports_pt: bool,
     max_domain_id: u32,
     next_domain_id: u32,
     domains: [Option<VtdDomain>; MAX_DOMAINS],
@@ -179,7 +178,10 @@ impl IntelVtd {
         }
     }
 
-    /// Allocates and links a 4 KiB Context Table for `bus` if not already present.
+    /// Allocates and links a zeroed 4 KiB Context Table for `bus` if not already present.
+    ///
+    /// All 256 devfn slots start non-present (`Present = 0`), blocking DMA from any unattached
+    /// device on `bus` until explicitly attached via [`Self::attach_device`].
     fn ensure_bus_context_table(&self, bus: usize) -> Result<PhysAddr, i64> {
         if bus >= 256 {
             return Err(errno::ERR_INVAL);
@@ -190,19 +192,8 @@ impl IntelVtd {
             return Ok(PhysAddr(root_lo & PHYS_ADDR_MASK));
         }
 
+        // Freshly allocated frame is zeroed: every Context Entry has Present = 0 (block DMA).
         let ctx_phys = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-        if self.supports_pt {
-            // Initialize all 256 devfn slots on this bus to Pass-Through (P=1, TT=0b10).
-            let ctx_ptr = frame::phys_to_virt(ctx_phys) as *mut u64;
-            let pt_lo: u64 = 1u64 | (0b10u64 << 2);
-            let pt_hi: u64 = self.aw_field;
-            for devfn in 0..256 {
-                unsafe {
-                    ctx_ptr.add(devfn * 2 + 1).write_volatile(pt_hi);
-                    ctx_ptr.add(devfn * 2).write_volatile(pt_lo);
-                }
-            }
-        }
         fence(Ordering::SeqCst);
 
         unsafe {
@@ -258,7 +249,6 @@ impl IntelVtd {
 
         let nd = (cap & 0x7) as u32;
         let max_domain_id = (1u32 << (4 + 2 * nd.min(6))).saturating_sub(1);
-        let supports_pt = (ecap & (1 << 6)) != 0;
 
         let root_table_phys = frame::alloc_frame()?;
 
@@ -268,16 +258,13 @@ impl IntelVtd {
             iotlb_reg_offset,
             aw_field,
             slpt_levels,
-            supports_pt,
             max_domain_id,
             next_domain_id: 1,
             domains: [None; MAX_DOMAINS],
         };
 
-        // Pre-populate bus 0 Context Table so unattached devices pass through cleanly.
-        if vtd.ensure_bus_context_table(0).is_err() {
-            return None;
-        }
+        // Leave the zeroed Root Table empty (Present = 0 for all buses) so all unattached
+        // PCIe devices are blocked from DMA until explicitly attached via `attach_device`.
 
         // Clear any latched fault status bits.
         let fsts = vtd.read32(REG_FSTS);
@@ -344,8 +331,9 @@ impl IntelVtd {
         Ok(domain_id)
     }
 
-    /// Reclaims `domain_id`, detaching any attached device back to Pass-Through/non-present,
-    /// invalidating Context Cache & IOTLB, and freeing all SLPT page-table frames.
+    /// Reclaims `domain_id`, clearing any attached Context Entry back to non-present
+    /// (`Present = 0`, blocking DMA), invalidating Context Cache & IOTLB, and freeing
+    /// all SLPT page-table frames.
     pub fn free_domain(&mut self, domain_id: u32) {
         let Some(slot) = self
             .domains
@@ -368,17 +356,10 @@ impl IntelVtd {
                     let ctx_phys = PhysAddr(root_lo & PHYS_ADDR_MASK);
                     let ctx_ptr = frame::phys_to_virt(ctx_phys) as *mut u64;
                     unsafe {
+                        // Clear Present bit first, then clear upper word -> blocks DMA.
                         ctx_ptr.add(devfn * 2).write_volatile(0);
                         fence(Ordering::SeqCst);
-                        if self.supports_pt {
-                            let pt_lo: u64 = 1u64 | (0b10u64 << 2);
-                            let pt_hi: u64 = self.aw_field;
-                            ctx_ptr.add(devfn * 2 + 1).write_volatile(pt_hi);
-                            fence(Ordering::SeqCst);
-                            ctx_ptr.add(devfn * 2).write_volatile(pt_lo);
-                        } else {
-                            ctx_ptr.add(devfn * 2 + 1).write_volatile(0);
-                        }
+                        ctx_ptr.add(devfn * 2 + 1).write_volatile(0);
                     }
                     fence(Ordering::SeqCst);
                 }

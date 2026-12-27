@@ -3,19 +3,22 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use cairn_sh::{BootNode, SAK_BYTE, ShellHost, parse_boot_tree};
 use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes};
-use cairn_svc::fb::{FB_SVC_PROTOCOL, FbServiceClient};
+use cairn_svc::fb::{
+    FB_SVC_PROTOCOL, FbDomainRecord, FbServiceClient, MAX_FB_CLIENTS, fb_spawn_app,
+};
 use cairn_svc::store_svc::StoreServiceClient;
 use cairn_svc::{
     BrokerClient, BrokerRecord, LAUNCH_FLAG_INTERACTIVE, LAUNCH_SLAB_SLOT_IDX, LaunchProp,
     LaunchPropValue, NetServiceClient, TtyServiceClient, encode_launch_block_with_props,
 };
 use cairn_test::{
-    CapId, PAGE_SIZE, SlabView, Sqe, TrustTier, domain_state, enter_flags, opcode, pci_query,
-    ring_enter, spawn_role, sqe_cap_revoke, sqe_flags, sqe_inspect_domain, sqe_pci_enum_info,
-    sqe_quota_split,
+    CapId, DomainTelemetry, PAGE_SIZE, Sqe, TrustTier, domain_state, enter_flags, opcode,
+    pci_query, ring_enter, spawn_role, sqe_cap_revoke, sqe_flags, sqe_inspect_domain,
+    sqe_pci_enum_info, sqe_quota_split, sqe_telemetry_map,
 };
 
 use super::rings::{
@@ -28,9 +31,11 @@ use crate::{
     BLK_SVC_IPC_GROUP, BROKER_IPC_GROUP, BROKER_RING_VA, CAP_FB_SVC_ENDPOINT, CAP_FB_SVC_QUOTA,
     CAP_SHELL_BROKER_QUOTA, CAP_SHELL_NET_QUOTA, CAP_SHELL_STORE_ENDPOINT, CAP_SHELL_STORE_QUOTA,
     CAP_SHELL_TTY_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, FAIL_MARKER_MASK, FAIL_MARKER_PREFIX,
-    FB_SVC_IPC_GROUP, FB_SVC_RING_VA, MAX_PCI_DEVICES, NET_SVC_IPC_GROUP, NET_SVC_RING_VA,
-    RING_CREATE_FLAG_RESET, STORE_SVC_IPC_GROUP, STORE_SVC_RING_VA, SUCCESS_MARKER_MASK,
-    SUCCESS_MARKER_PREFIX, TTY_SVC_IPC_GROUP, TTY_SVC_RING_VA, proportional_child_quota,
+    FB_CLIENT_IPC_GROUP_BASE, FB_CLIENT_STAGING_VA, FB_SVC_IPC_GROUP, FB_SVC_RING_VA,
+    MAX_PCI_DEVICES, NET_SVC_IPC_GROUP, NET_SVC_RING_VA, RING_CREATE_FLAG_RESET,
+    SHELL_TELEMETRY_SCRATCH_VA, STORE_SVC_IPC_GROUP, STORE_SVC_RING_VA, SUCCESS_MARKER_MASK,
+    SUCCESS_MARKER_PREFIX, TTY_SVC_IPC_GROUP, TTY_SVC_RING_VA, bump_ud, proportional_child_quota,
+    submit_checked,
 };
 
 const VIRTIO_PCI_VENDOR: u16 = 0x1AF4;
@@ -43,6 +48,15 @@ const CHILD_PEER_CONS_VA: u64 = 0x0000_0000_0200_1000;
 const CHILD_PEER_SLAB_VA: u64 = 0x0000_0000_0300_0000;
 const CHILD_PEER_DOORBELL_CAP: CapId = CapId(10);
 const CHILD_PEER_ENDPOINT_CAP: CapId = CapId(11);
+
+/// Active capability-isolated GUI client domain managed in `run_gui_mode`.
+struct GuiClientProc {
+    slot: usize,
+    dom_cap: CapId,
+    dom_id: u32,
+    quota_cap: CapId,
+    close_grace_ticks: u8,
+}
 
 fn find_boot_node<'a>(nodes: &'a [BootNode], name: &str) -> Option<&'a BootNode> {
     for node in nodes {
@@ -628,72 +642,56 @@ impl InitShellHost {
         false
     }
 
-    /// Re-attaches `init` as the producer endpoint of [`FB_SVC_IPC_GROUP`] without resetting
-    /// the live ring pages, resyncing `RingProducer` counters and retargeting `db_to_prod`
-    /// back to `init` after a graphical client (`term`) exits.
-    fn reattach_fb_svc_producer(&mut self) {
-        let Some((_, dom_cap, old_db_cap, _)) = self.fb_svc.take() else {
-            return;
-        };
-        let ud_db = self.alloc_ud();
-        let _ = self.submit(sqe_cap_revoke(old_db_cap, sqe_flags::FORCE_CASCADE, ud_db));
-        {
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            unmap_peer_ring(sys, &mut self.next_ud, FB_SVC_RING_VA);
+    /// Spawns one capability-isolated GUI client domain (`term` or `top --gui`) in
+    /// multi-client slot `slot` (`0..MAX_FB_CLIENTS`) with its own `IpcGroup`, `BufferSlab`,
+    /// `Doorbell`, `CapEndpoint`, and `MemoryQuota`, wiring the consumer end into `fb-svc`.
+    fn spawn_gui_client(
+        &mut self,
+        slot: usize,
+        app_kind: u32,
+        term_seq: &mut u32,
+    ) -> Option<GuiClientProc> {
+        if slot >= MAX_FB_CLIENTS {
+            return None;
         }
-        let reattach = {
+        let (elf_name, tier, title_owned, args_vec): (&str, TrustTier, String, Vec<String>) =
+            match app_kind {
+                fb_spawn_app::TERM => {
+                    *term_seq = term_seq.wrapping_add(1);
+                    let title = if *term_seq == 1 {
+                        String::from("Cairn Terminal")
+                    } else {
+                        format!("Cairn Terminal #{}", *term_seq)
+                    };
+                    let args = alloc::vec![String::from("--title"), title.clone()];
+                    ("term", TrustTier::User, title, args)
+                }
+                fb_spawn_app::MONITOR => (
+                    "top",
+                    TrustTier::System,
+                    String::from("Cairn System Monitor"),
+                    alloc::vec![String::from("--gui")],
+                ),
+                _ => return None,
+            };
+        let _ = title_owned;
+        let elf_bytes = self.find_archive_elf(elf_name)?;
+        let ipc_group = FB_CLIENT_IPC_GROUP_BASE + slot as u32;
+
+        // 1. Create/reset the client's dedicated IpcGroup and stage LaunchBlock into slab slot 15.
+        let stage_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             attach_producer_ring_full(
                 sys,
                 &mut self.next_ud,
-                FB_SVC_IPC_GROUP,
-                FB_SVC_RING_VA,
-                CAP_FB_SVC_ENDPOINT,
-                0,
+                ipc_group,
+                FB_CLIENT_STAGING_VA,
+                CapId(0),
+                RING_CREATE_FLAG_RESET,
             )
         };
-        if let Ok((prod, slab, new_db_cap, ring_len)) = reattach {
-            let meta = FbChannelMeta {
-                ring_len,
-                slab_slot: slab.slab_slot(),
-                slab_gen: slab.slab_gen(),
-                slab_slot_size: slab.slot_size(),
-                slab_slot_count: slab.slot_count(),
-            };
-            let client =
-                FbServiceClient::new(prod, slab, new_db_cap).with_endpoint(CAP_FB_SVC_ENDPOINT);
-            self.fb_svc = Some((client, dom_cap, new_db_cap, meta));
-        }
-    }
+        let (_, mut stage_slab, stage_db_cap, ring_len) = stage_res.ok()?;
 
-    /// Live graphical boot mode (`boot_mode == 3`, `module_cmdline: gui`).
-    ///
-    /// Starts `fb-svc` on VirtIO-GPU (`1af4:1050`), launches the standalone graphical
-    /// terminal emulator (`term`) wired directly to `fb-svc`'s SPSC ring + shared
-    /// `BufferSlab` + `Doorbell` + `CapEndpoint` via typed `LaunchProp`s in slab slot 15,
-    /// and falls back seamlessly to the serial interactive `cairn-sh` shell if `term` exits
-    /// or no VirtIO-GPU is present.
-    pub(crate) fn run_gui_mode(&mut self) -> ! {
-        if !self.start_fb_svc_if_present() {
-            self.write_str(
-                "\x1b[33m[gui] VirtIO-GPU (1af4:1050) not present; falling back to serial cairn-sh.\x1b[0m\r\n",
-            );
-            self.run_user_shell_with_sak();
-        }
-
-        let Some(term_elf) = self.find_archive_elf("term") else {
-            self.write_str(
-                "\x1b[33m[gui] 'term' ELF not found in initrd; falling back to serial cairn-sh.\x1b[0m\r\n",
-            );
-            self.run_user_shell_with_sak();
-        };
-
-        let Some((_, _, _, meta)) = self.fb_svc.as_ref().map(|(c, d, b, m)| (c as *const _, *d, *b, *m)) else {
-            self.run_user_shell_with_sak();
-        };
-
-        // Stage the typed LaunchBlock in FB_SVC_IPC_GROUP's shared BufferSlab slot 15
-        // matching the exact `FB_*` launch properties expected by `userspace/term/src/main.rs`.
         let props = [
             LaunchProp {
                 key: "FB_PROD_VA",
@@ -713,7 +711,7 @@ impl InitShellHost {
             },
             LaunchProp {
                 key: "FB_RING_LEN",
-                value: LaunchPropValue::Int(meta.ring_len as i64),
+                value: LaunchPropValue::Int(ring_len as i64),
             },
             LaunchProp {
                 key: "FB_SLAB_VA",
@@ -721,19 +719,19 @@ impl InitShellHost {
             },
             LaunchProp {
                 key: "FB_SLAB_SLOT",
-                value: LaunchPropValue::Int(meta.slab_slot as i64),
+                value: LaunchPropValue::Int(stage_slab.slab_slot() as i64),
             },
             LaunchProp {
                 key: "FB_SLAB_GEN",
-                value: LaunchPropValue::Int(meta.slab_gen as i64),
+                value: LaunchPropValue::Int(stage_slab.slab_gen() as i64),
             },
             LaunchProp {
                 key: "FB_SLAB_SLOT_SIZE",
-                value: LaunchPropValue::Int(meta.slab_slot_size as i64),
+                value: LaunchPropValue::Int(stage_slab.slot_size() as i64),
             },
             LaunchProp {
                 key: "FB_SLAB_SLOT_COUNT",
-                value: LaunchPropValue::Int(meta.slab_slot_count as i64),
+                value: LaunchPropValue::Int(stage_slab.slot_count() as i64),
             },
             LaunchProp {
                 key: "FB_DOORBELL_CAP",
@@ -745,123 +743,347 @@ impl InitShellHost {
             },
         ];
 
-        let mut fb_slab = unsafe {
-            SlabView::new(
-                (FB_SVC_RING_VA + (2 * PAGE_SIZE) as u64) as *mut u8,
-                meta.slab_slot,
-                meta.slab_gen,
-                meta.slab_slot_size,
-                meta.slab_slot_count,
-            )
-        };
-        let encoded_ok = fb_slab
-            .slot_slice_mut(LAUNCH_SLAB_SLOT_IDX, 0, meta.slab_slot_size)
+        let arg_refs: Vec<&str> = args_vec.iter().map(String::as_str).collect();
+        let slab_slot_size = stage_slab.slot_size();
+        let encoded_ok = stage_slab
+            .slot_slice_mut(LAUNCH_SLAB_SLOT_IDX, 0, slab_slot_size)
             .is_some_and(|dst| {
                 encode_launch_block_with_props(
                     dst,
                     LAUNCH_FLAG_INTERACTIVE,
-                    &["--title", "Cairn Terminal"],
+                    &arg_refs,
                     &[],
                     &props,
                 )
                 .is_ok()
             });
+
+        // Release init's temporary staging mapping (IpcGroup frames & slot 15 stay intact).
+        let ud_db = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(stage_db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+        {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut self.next_ud, FB_CLIENT_STAGING_VA);
+        }
         if !encoded_ok {
-            self.write_str(
-                "\x1b[33m[gui] failed to stage term LaunchBlock; falling back to serial cairn-sh.\x1b[0m\r\n",
-            );
-            self.run_user_shell_with_sak();
+            return None;
         }
 
-        let Ok(term_quota_slot) = self.alloc_shell_quota_slot() else {
-            self.run_user_shell_with_sak();
+        // 2. Attach `fb-svc` as the consumer end of `ipc_group` via the supervisor control ring.
+        let attached_ok = if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            fb_svc.attach_client(sys, slot, ipc_group, tier).is_ok()
+        } else {
+            false
         };
-        let term_quota_bytes = proportional_child_quota(self.sys_info().total_frames);
+        if !attached_ok {
+            return None;
+        }
+
+        // 3. Allocate a dedicated MemoryQuota and spawn the isolated GUI app as IPC_PRODUCER.
+        let Ok(quota_cap) = self.alloc_shell_quota_slot() else {
+            if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = fb_svc.detach_client(sys, slot);
+            }
+            return None;
+        };
+        let quota_bytes = proportional_child_quota(self.sys_info().total_frames);
         let ud_qs = self.alloc_ud();
         if self
             .submit(sqe_quota_split(
                 CapId::SELF_QUOTA,
-                term_quota_bytes,
-                term_quota_slot,
+                quota_bytes,
+                quota_cap,
                 ud_qs,
             ))
             .is_err()
         {
-            self.run_user_shell_with_sak();
+            if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = fb_svc.detach_client(sys, slot);
+            }
+            return None;
         }
 
         let cfg = SpawnConfig {
-            quota_cap: term_quota_slot,
-            trust_tier: TrustTier::User,
-            ipc_group: FB_SVC_IPC_GROUP,
+            quota_cap,
+            trust_tier: tier,
+            ipc_group,
             role: spawn_role::IPC_PRODUCER,
             loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, term_elf, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
         };
-        let Ok((term_cap, term_dom_id)) = spawn_res else {
+        let Ok((dom_cap, dom_id)) = spawn_res else {
             let ud_q = self.alloc_ud();
-            let _ = self.submit(sqe_cap_revoke(
-                term_quota_slot,
-                sqe_flags::FORCE_CASCADE,
-                ud_q,
-            ));
-            self.write_str(
-                "\x1b[33m[gui] failed to spawn graphical term; falling back to serial cairn-sh.\x1b[0m\r\n",
-            );
-            self.run_user_shell_with_sak();
+            let _ = self.submit(sqe_cap_revoke(quota_cap, sqe_flags::FORCE_CASCADE, ud_q));
+            if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = fb_svc.detach_client(sys, slot);
+            }
+            return None;
         };
 
+        let alias = self.unique_alias(None, elf_name, dom_id);
         self.tracked.push(TrackedDomain {
-            alias: String::from("term"),
-            cap_id: term_cap,
-            domain_id: term_dom_id,
-            trust_tier: TrustTier::User,
-            quota_cap: Some(term_quota_slot),
+            alias,
+            cap_id: dom_cap,
+            domain_id: dom_id,
+            trust_tier: tier,
+            quota_cap: Some(quota_cap),
             launch_env: Vec::new(),
-            elf_name: Some(String::from("term")),
-            quota_bytes: term_quota_bytes,
+            elf_name: Some(String::from(elf_name)),
+            quota_bytes,
             restart_policy: RestartPolicy::Never,
             restarts: 0,
             max_restarts: 0,
         });
 
+        Some(GuiClientProc {
+            slot,
+            dom_cap,
+            dom_id,
+            quota_cap,
+            close_grace_ticks: 0,
+        })
+    }
+
+    /// Cleanly tears down an exited or closed GUI client domain and frees its `fb-svc` slot.
+    fn teardown_gui_client(&mut self, proc: GuiClientProc) {
+        if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = fb_svc.detach_client(sys, proc.slot);
+        }
+        self.tracked.retain(|d| d.cap_id != proc.dom_cap);
+        let ud_d = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(proc.dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
+        let ud_q = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(
+            proc.quota_cap,
+            sqe_flags::FORCE_CASCADE,
+            ud_q,
+        ));
+    }
+
+    /// Snapshots Ring-0 telemetry for all supervisor-tracked domains and publishes it to
+    /// `fb-svc` via [`fb_op::PUBLISH_DOMAINS`] for authorized `System`-tier monitors (`top --gui`).
+    fn publish_gui_domains(&mut self) {
+        if self.fb_svc.is_none() {
+            return;
+        }
+        let mut records = Vec::with_capacity(self.tracked.len().min(48));
+        {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            for d in self.tracked.iter().take(48) {
+                let state =
+                    match submit_checked(sys, sqe_inspect_domain(d.cap_id, bump_ud(&mut self.next_ud)))
+                    {
+                        Ok(cqe) => cqe.result.clamp(0, 255) as u8,
+                        Err(_) => domain_state::EXITED as u8,
+                    };
+                let mut ring_enters = 0u64;
+                let mut sqes_processed = 0u64;
+                let mut faults_total = 0u64;
+                let mut quota_used = 0u64;
+                let mut quota_limit = 0u64;
+                let mut tap_active = false;
+                if submit_checked(
+                    sys,
+                    sqe_telemetry_map(
+                        d.cap_id,
+                        SHELL_TELEMETRY_SCRATCH_VA,
+                        bump_ud(&mut self.next_ud),
+                    ),
+                )
+                .is_ok()
+                {
+                    let telem =
+                        unsafe { &*(SHELL_TELEMETRY_SCRATCH_VA as *const DomainTelemetry) };
+                    ring_enters = telem.ring_enters.load(Ordering::Acquire);
+                    sqes_processed = telem.sqes_processed.load(Ordering::Acquire);
+                    faults_total = telem
+                        .page_faults_inline
+                        .load(Ordering::Acquire)
+                        .saturating_add(telem.page_faults_pager.load(Ordering::Acquire));
+                    quota_used = telem.quota_used_bytes.load(Ordering::Acquire);
+                    quota_limit = telem.quota_limit_bytes.load(Ordering::Acquire);
+                    tap_active = telem.tap_active.load(Ordering::Acquire) != 0;
+                    let _ = submit_checked(
+                        sys,
+                        cairn_std::elf::sqe_mem_unmap(
+                            CapId::SELF_DOMAIN,
+                            SHELL_TELEMETRY_SCRATCH_VA,
+                            PAGE_SIZE as u64,
+                            bump_ud(&mut self.next_ud),
+                        ),
+                    );
+                }
+                records.push(FbDomainRecord::new(
+                    d.domain_id,
+                    d.trust_tier,
+                    state,
+                    tap_active,
+                    sqes_processed,
+                    faults_total,
+                    quota_used,
+                    quota_limit,
+                    ring_enters,
+                    &d.alias,
+                ));
+            }
+        }
+        if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = fb_svc.publish_domains(sys, &records);
+        }
+    }
+
+    /// Live graphical desktop mode (`boot_mode == 3`, `module_cmdline: gui`).
+    ///
+    /// Starts `fb-svc` on VirtIO-GPU (`1af4:1050`), keeps `init` connected on the persistent
+    /// supervisor control channel (`FB_SVC_IPC_GROUP`), and dynamically spawns/manages up to
+    /// [`MAX_FB_CLIENTS`] (`8`) independent capability-isolated GUI applications (`term`,
+    /// `top --gui`) in response to `Super+Enter`, `Super+T`/`Super+M`, status-bar/drawer
+    /// launcher pills (`[+ Term]`, `[+ Monitor]`), or in-terminal launch commands.
+    pub(crate) fn run_gui_mode(&mut self) -> ! {
+        if !self.start_fb_svc_if_present() {
+            self.write_str(
+                "\x1b[33m[gui] VirtIO-GPU (1af4:1050) not present; falling back to serial cairn-sh.\x1b[0m\r\n",
+            );
+            self.run_user_shell_with_sak();
+        }
+
+        let mut gui_clients: [Option<GuiClientProc>; MAX_FB_CLIENTS] =
+            [const { None }; MAX_FB_CLIENTS];
+        let mut term_seq: u32 = 0;
+
+        // Launch the initial graphical terminal emulator in client slot 0.
+        match self.spawn_gui_client(0, fb_spawn_app::TERM, &mut term_seq) {
+            Some(proc) => gui_clients[0] = Some(proc),
+            None => {
+                self.write_str(
+                    "\x1b[33m[gui] failed to spawn initial graphical term; falling back to serial cairn-sh.\x1b[0m\r\n",
+                );
+                self.run_user_shell_with_sak();
+            }
+        }
+
+        self.publish_gui_domains();
         self.write_str(
-            "\x1b[1;36m[gui] fb-svc + graphical term active on VirtIO-GPU (Esc/Ctrl+D in GUI exits to serial shell; Ctrl+] on serial opens Admin).\x1b[0m\r\n",
+            "\x1b[1;36m[gui] Multi-app capability desktop active (Super+Enter/+Term, Super+M/+Monitor, Super+Q close, Super+Space swap, Super+F monocle, Ctrl+] Admin).\x1b[0m\r\n",
         );
 
         let mut poll_ticks = 0u32;
         loop {
-            // Check serial input for Secure Attention Key (Ctrl+]) while GUI term runs.
+            // 1. Check serial input for Secure Attention Key (Ctrl+]) while GUI desktop runs.
             while let Some(b) = self.read_byte() {
                 if b == SAK_BYTE {
                     cairn_sh::run_admin_session(self);
                     self.write_str(
-                        "\x1b[32m[SAK] Returned from Admin Console (graphical term still active).\x1b[0m\r\n",
+                        "\x1b[32m[SAK] Returned from Admin Console (graphical desktop still active).\x1b[0m\r\n",
                     );
                 }
             }
 
-            let ud_ins = self.alloc_ud();
-            match self.submit(sqe_inspect_domain(term_cap, ud_ins)) {
-                Ok(info) => {
-                    let marker = info.aux64;
-                    let exited = info.result == domain_state::EXITED
-                        || info.result == domain_state::FAULTED
-                        || (marker & SUCCESS_MARKER_MASK) == SUCCESS_MARKER_PREFIX
-                        || (marker & FAIL_MARKER_MASK) == FAIL_MARKER_PREFIX;
-                    if exited {
-                        break;
+            // 2. Poll `fb-svc` for queued app launches and chrome-closed window notifications.
+            for _ in 0..4 {
+                let poll_res = if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+                    let sys = self.sys.as_mut().expect("SystemRing missing");
+                    fb_svc.poll_spawn_request(sys).ok()
+                } else {
+                    None
+                };
+                let Some(poll) = poll_res else {
+                    break;
+                };
+                if poll.closed_client_mask != 0 {
+                    for (slot, entry) in gui_clients.iter_mut().enumerate() {
+                        if (poll.closed_client_mask & (1u32 << slot)) != 0 {
+                            if let Some(p) = entry.as_mut() {
+                                if p.close_grace_ticks == 0 {
+                                    p.close_grace_ticks = 1;
+                                }
+                            }
+                        }
                     }
                 }
-                Err(_) => break,
+                if poll.app_kind == fb_spawn_app::NONE {
+                    break;
+                }
+                if let Some(free_slot) = gui_clients.iter().position(Option::is_none) {
+                    if let Some(proc) =
+                        self.spawn_gui_client(free_slot, poll.app_kind, &mut term_seq)
+                    {
+                        let label = match poll.app_kind {
+                            fb_spawn_app::MONITOR => "top --gui",
+                            _ => "term",
+                        };
+                        let msg = format!(
+                            "\x1b[36m[gui]\x1b[0m spawned {label} in client slot {free_slot} (dom {})\r\n",
+                            proc.dom_id
+                        );
+                        self.write_str(&msg);
+                        gui_clients[free_slot] = Some(proc);
+                        self.publish_gui_domains();
+                    }
+                }
             }
 
+            // 3. Reap exited/faulted/closed GUI client domains and free their `fb-svc` slots.
+            let mut reaped_any = false;
+            for slot in 0..MAX_FB_CLIENTS {
+                let Some(proc) = gui_clients[slot].as_mut() else {
+                    continue;
+                };
+                let dom_cap = proc.dom_cap;
+                let force_reap = proc.close_grace_ticks >= 6;
+                if proc.close_grace_ticks > 0 {
+                    proc.close_grace_ticks = proc.close_grace_ticks.saturating_add(1);
+                }
+                let ud_ins = self.alloc_ud();
+                let exited = force_reap
+                    || match self.submit(sqe_inspect_domain(dom_cap, ud_ins)) {
+                        Ok(info) => {
+                            let marker = info.aux64;
+                            info.result == domain_state::EXITED
+                                || info.result == domain_state::FAULTED
+                                || (marker & SUCCESS_MARKER_MASK) == SUCCESS_MARKER_PREFIX
+                                || (marker & FAIL_MARKER_MASK) == FAIL_MARKER_PREFIX
+                        }
+                        Err(_) => true,
+                    };
+                if exited {
+                    if let Some(dead) = gui_clients[slot].take() {
+                        self.teardown_gui_client(dead);
+                        reaped_any = true;
+                    }
+                }
+            }
+            if reaped_any {
+                self.publish_gui_domains();
+            }
+
+            // 4. Periodically publish live domain telemetry (~250 ms) and check service health.
             poll_ticks = poll_ticks.wrapping_add(1);
+            if poll_ticks % 10 == 0 {
+                self.publish_gui_domains();
+            }
             if poll_ticks % 16 == 0 {
                 let _ = self.poll_supervised_restarts();
+            }
+            if self.fb_svc.is_none() {
+                for slot in 0..MAX_FB_CLIENTS {
+                    if let Some(proc) = gui_clients[slot].take() {
+                        self.teardown_gui_client(proc);
+                    }
+                }
+                self.write_str(
+                    "\x1b[33m[gui] fb-svc unavailable; starting serial cairn-sh fallback.\x1b[0m\r\n",
+                );
+                self.run_user_shell_with_sak();
             }
 
             let active_bitmap = unsafe { self.boot.active_bitmap() };
@@ -873,23 +1095,6 @@ impl InitShellHost {
             let deadline = now.saturating_add(25_000_000).max(1);
             let _ = ring_enter(enter_flags::WAIT, 1, deadline);
         }
-
-        // Cleanly tear down exited `term` domain and re-attach `init` to `fb-svc`.
-        self.tracked.retain(|d| d.cap_id != term_cap);
-        let ud_d = self.alloc_ud();
-        let _ = self.submit(sqe_cap_revoke(term_cap, sqe_flags::FORCE_CASCADE, ud_d));
-        let ud_q = self.alloc_ud();
-        let _ = self.submit(sqe_cap_revoke(
-            term_quota_slot,
-            sqe_flags::FORCE_CASCADE,
-            ud_q,
-        ));
-        self.reattach_fb_svc_producer();
-
-        self.write_str(
-            "\x1b[33m[gui] graphical term exited; starting serial cairn-sh fallback.\x1b[0m\r\n",
-        );
-        self.run_user_shell_with_sak()
     }
 
     pub(crate) fn autostart_boot_tree_services(&mut self) {

@@ -13,11 +13,28 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cairn_abi::errno;
 
 use super::cpu::{EFER_NXE, IA32_EFER, rdmsr, read_cr3, write_cr3, wrmsr};
-use crate::arch::MapFlags;
+use crate::arch::{MAX_CPUS, MapFlags};
 use crate::mm::frame::{self, PAGE_SIZE, PhysAddr};
 
 /// Exclusive upper bound of canonical 4-level lower-half user virtual addresses (PML4 0..256).
 pub const USER_VA_LIMIT: u64 = 1u64 << 47;
+
+/// Hardware 2 MiB huge/large page size (`PDE` with `PS = 1`, 512 * 4 KiB pages).
+pub const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
+const HUGE_PAGE_MASK: u64 = (HUGE_PAGE_SIZE as u64) - 1;
+const HUGE_PHYS_ADDR_MASK: u64 = 0x000F_FFFF_FFE0_0000;
+
+/// `CR3` bit 63 (`NOFLUSH`) when `CR4.PCIDE = 1`: skip flushing cached TLB entries for the target PCID.
+pub const CR3_NOFLUSH: u64 = 1u64 << 63;
+/// Maximum non-zero 12-bit user PCID (`0` is reserved for the kernel PML4).
+const MAX_PCID: u16 = 4095;
+
+/// Per-CPU 4096-bit clean-PCID bitmap (`64 * 64 = 4096` bits = 512 B per CPU).
+///
+/// Bit `p` is `1` iff CPU `c` has loaded PCID `p` with a flush since the last invalidation
+/// affecting PCID `p`, making `CR3 | p | CR3_NOFLUSH` safe on subsequent context switches.
+static CPU_PCID_CLEAN: [[AtomicU64; 64]; MAX_CPUS] =
+    [const { [const { AtomicU64::new(0) }; 64] }; MAX_CPUS];
 
 /// Default PML4 slot (384 -> `0xffff_c000_0000_0000`, 512 GiB) reserved for dynamic kernel MMIO.
 const MMIO_PML4_START: usize = 384;
@@ -242,14 +259,105 @@ fn invlpg(va: u64) {
     }
 }
 
-/// Allocates the next non-zero logical ASID, flushing TLBs on generation rollover.
+/// Maps a logical user ASID to a non-zero 12-bit hardware PCID (`1..=4095`; `0` is kernel-only).
+#[inline]
+pub const fn pcid_for_asid(asid: u16) -> u16 {
+    if asid == 0 {
+        1
+    } else if asid <= MAX_PCID {
+        asid
+    } else {
+        ((asid - 1) % MAX_PCID) + 1
+    }
+}
+
+/// Marks `pcid` dirty on every CPU so the next `VSpace::activate` for `pcid` flushes its TLB.
+#[inline]
+pub fn invalidate_pcid_all_cpus(pcid: u16) {
+    let p = (pcid & 0x0FFF) as usize;
+    let word = p >> 6;
+    let mask = !(1u64 << (p & 63));
+    for cpu_bits in &CPU_PCID_CLEAN {
+        cpu_bits[word].fetch_and(mask, Ordering::AcqRel);
+    }
+}
+
+/// Marks all 4096 PCIDs dirty on every CPU.
+#[inline]
+pub fn invalidate_all_pcids_all_cpus() {
+    for cpu_bits in &CPU_PCID_CLEAN {
+        for word in cpu_bits {
+            word.store(0, Ordering::Release);
+        }
+    }
+}
+
+/// Marks all 4096 PCIDs dirty on the calling CPU.
+#[inline]
+pub fn clear_local_cpu_pcids() {
+    let cpu_idx = (super::cpu::current_cpu().cpu_id as usize).min(MAX_CPUS - 1);
+    for word in &CPU_PCID_CLEAN[cpu_idx] {
+        word.store(0, Ordering::Release);
+    }
+}
+
+/// Executes `invpcid` type 1 (Single-Context Invalidation) for `pcid` when `INVPCID` is supported.
+#[inline]
+pub unsafe fn invpcid_single_context(pcid: u16) {
+    #[repr(C, align(16))]
+    struct InvpcidDesc {
+        pcid: u64,
+        addr: u64,
+    }
+    let desc = InvpcidDesc {
+        pcid: (pcid & 0x0FFF) as u64,
+        addr: 0,
+    };
+    let kind: u64 = 1;
+    unsafe {
+        asm!(
+            "invpcid {kind}, [{desc}]",
+            kind = in(reg) kind,
+            desc = in(reg) &desc,
+            options(readonly, nostack, preserves_flags)
+        );
+    }
+}
+
+/// Executes `invpcid` type 2 (All-Context Invalidation) when `INVPCID` is supported.
+#[inline]
+pub unsafe fn invpcid_all_context() {
+    #[repr(C, align(16))]
+    struct InvpcidDesc {
+        pcid: u64,
+        addr: u64,
+    }
+    let desc = InvpcidDesc { pcid: 0, addr: 0 };
+    let kind: u64 = 2;
+    unsafe {
+        asm!(
+            "invpcid {kind}, [{desc}]",
+            kind = in(reg) kind,
+            desc = in(reg) &desc,
+            options(readonly, nostack, preserves_flags)
+        );
+    }
+}
+
+/// Allocates the next non-zero logical ASID (bounded to 12-bit PCIDs `1..=4095` when
+/// `CR4.PCIDE` is active), flushing TLBs on generation rollover.
 pub fn alloc_asid(next_asid: &mut u16) -> u16 {
-    if *next_asid == 0 {
+    let max_asid = if super::user::is_pcid_enabled() {
+        MAX_PCID
+    } else {
+        u16::MAX
+    };
+    if *next_asid == 0 || *next_asid > max_asid {
         super::smp::tlb_shootdown_all();
         *next_asid = 1;
     }
     let asid = *next_asid;
-    *next_asid = asid.wrapping_add(1);
+    *next_asid = if asid >= max_asid { 0 } else { asid + 1 };
     asid
 }
 
@@ -288,11 +396,75 @@ impl VSpace {
         self.asid
     }
 
+    #[inline]
+    fn encode_leaf_flags(flags: MapFlags) -> u64 {
+        let mut bits = PTE_PRESENT;
+        if flags.contains(MapFlags::WRITE) {
+            bits |= PTE_WRITABLE;
+        }
+        if flags.contains(MapFlags::USER) {
+            bits |= PTE_USER;
+        }
+        if !flags.contains(MapFlags::EXEC) {
+            bits |= PTE_NX;
+        }
+        if flags.contains(MapFlags::DEVICE) {
+            bits |= PTE_PCD | PTE_PWT;
+        }
+        bits
+    }
+
+    #[inline]
+    fn invalidate_self_pcid(&self) {
+        if super::user::is_pcid_enabled() {
+            let pcid = pcid_for_asid(self.asid);
+            invalidate_pcid_all_cpus(pcid);
+            if super::user::is_invpcid_enabled() {
+                unsafe { invpcid_single_context(pcid) };
+            }
+        }
+    }
+
+    /// Splits a 2 MiB PDE (`PTE_PS = 1`) at `(pd_pa, pd_idx)` into a 512-entry 4 KiB PT
+    /// preserving all permissions/caching bits, optionally leaving `skip_pt_idx` unmapped.
+    fn split_2m_page(
+        &mut self,
+        pd_pa: PhysAddr,
+        pd_idx: usize,
+        pde: u64,
+        va_2m_base: u64,
+        skip_pt_idx: Option<usize>,
+    ) -> Result<PhysAddr, i64> {
+        let pt_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+        let base_pa = pde & HUGE_PHYS_ADDR_MASK;
+        // Preserve Present, Writable, User, PWT, PCD, and NX; clear PS (bit 7).
+        let leaf_flags = pde & (PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_PWT | PTE_PCD | PTE_NX);
+        let pt = table_slice_mut(pt_pa);
+        for i in 0..512usize {
+            if skip_pt_idx == Some(i) {
+                continue;
+            }
+            let pte = (base_pa + (i * PAGE_SIZE) as u64) | leaf_flags;
+            unsafe {
+                (&raw mut pt[i]).write_volatile(pte);
+            }
+        }
+
+        let pd = table_slice_mut(pd_pa);
+        let desc = (pt_pa.0 & PHYS_ADDR_MASK) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+        unsafe {
+            (&raw mut pd[pd_idx]).write_volatile(desc);
+        }
+        invlpg(va_2m_base);
+        self.invalidate_self_pcid();
+        Ok(pt_pa)
+    }
+
     /// Maps a single 4 KiB physical frame `pa` at lower-half virtual address `va` with `flags`.
     ///
-    /// Allocates intermediate PDPT/PD/PT tables on demand, enforces `PTE_PRESENT`, `PTE_WRITABLE`,
-    /// `PTE_USER`, `PTE_NX` (when `EXEC` is absent), and `PTE_PCD | PTE_PWT` for `DEVICE`,
-    /// and executes `invlpg` when replacing an existing mapping.
+    /// Allocates intermediate PDPT/PD/PT tables on demand (cleanly splitting a 2 MiB PDE
+    /// if `va` falls within a huge page), enforces `PTE_PRESENT`, `PTE_WRITABLE`, `PTE_USER`,
+    /// `PTE_NX`, and `PTE_PCD | PTE_PWT` for `DEVICE`, and invalidates TLB/PCID on overwrite.
     pub fn map_page(&mut self, va: u64, pa: PhysAddr, flags: MapFlags) -> Result<(), i64> {
         if va >= USER_VA_LIMIT || (va & PAGE_OFFSET_MASK) != 0 || !pa.is_aligned() {
             return Err(errno::ERR_INVAL);
@@ -301,9 +473,60 @@ impl VSpace {
         let idxs = va_indices(va);
         let mut table_pa = self.root_phys;
 
-        // Walk PML4 -> PDPT -> PD, allocating missing intermediate tables with permissive
-        // P|W|U flags so exact access control is enforced at the PT leaf entry.
-        for &idx in &idxs[..3] {
+        // Walk PML4 -> PDPT -> PD, allocating missing intermediate tables (or splitting a 2 MiB PDE).
+        for (level, &idx) in idxs[..3].iter().enumerate() {
+            let table = table_slice_mut(table_pa);
+            let entry = unsafe { (&raw const table[idx]).read_volatile() };
+            if (entry & PTE_PRESENT) == 0 {
+                let next_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+                let desc = (next_pa.0 & PHYS_ADDR_MASK) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+                unsafe {
+                    (&raw mut table[idx]).write_volatile(desc);
+                }
+                table_pa = next_pa;
+            } else if (entry & PTE_PS) != 0 {
+                if level == 2 {
+                    table_pa =
+                        self.split_2m_page(table_pa, idx, entry, va & !HUGE_PAGE_MASK, None)?;
+                } else {
+                    return Err(errno::ERR_BUSY);
+                }
+            } else {
+                table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
+            }
+        }
+
+        let pte = (pa.0 & PHYS_ADDR_MASK) | Self::encode_leaf_flags(flags);
+
+        let pt = table_slice_mut(table_pa);
+        let slot = &raw mut pt[idxs[3]];
+        let old = unsafe { slot.read_volatile() };
+        unsafe {
+            slot.write_volatile(pte);
+        }
+        if (old & PTE_PRESENT) != 0 {
+            invlpg(va);
+            self.invalidate_self_pcid();
+        }
+
+        Ok(())
+    }
+
+    /// Maps a 2 MiB physically contiguous, 2 MiB-aligned block `pa` at 2 MiB-aligned `va`
+    /// using an x86_64 PDE leaf (`PTE_PS = 1`).
+    pub fn map_2m_page(&mut self, va: u64, pa: PhysAddr, flags: MapFlags) -> Result<(), i64> {
+        if (va & HUGE_PAGE_MASK) != 0
+            || (pa.0 & HUGE_PAGE_MASK) != 0
+            || va.checked_add(HUGE_PAGE_SIZE as u64).is_none_or(|end| end > USER_VA_LIMIT)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let idxs = va_indices(va);
+        let mut table_pa = self.root_phys;
+
+        // Walk PML4 -> PDPT to reach the PD table.
+        for &idx in &idxs[..2] {
             let table = table_slice_mut(table_pa);
             let entry = unsafe { (&raw const table[idx]).read_volatile() };
             if (entry & PTE_PRESENT) == 0 {
@@ -320,34 +543,71 @@ impl VSpace {
             }
         }
 
-        let mut pte = (pa.0 & PHYS_ADDR_MASK) | PTE_PRESENT;
-        if flags.contains(MapFlags::WRITE) {
-            pte |= PTE_WRITABLE;
-        }
-        if flags.contains(MapFlags::USER) {
-            pte |= PTE_USER;
-        }
-        if !flags.contains(MapFlags::EXEC) {
-            pte |= PTE_NX;
-        }
-        if flags.contains(MapFlags::DEVICE) {
-            pte |= PTE_PCD | PTE_PWT;
+        let pd = table_slice_mut(table_pa);
+        let slot = &raw mut pd[idxs[2]];
+        let old = unsafe { slot.read_volatile() };
+        if (old & PTE_PRESENT) != 0 && (old & PTE_PS) == 0 {
+            let old_pt_pa = PhysAddr(old & PHYS_ADDR_MASK);
+            let old_pt = table_slice(old_pt_pa);
+            if old_pt.iter().any(|&e| (e & PTE_PRESENT) != 0) {
+                return Err(errno::ERR_BUSY);
+            }
+            unsafe {
+                slot.write_volatile(0);
+            }
+            invlpg(va);
+            self.invalidate_self_pcid();
+            frame::free_frame(old_pt_pa);
         }
 
-        let pt = table_slice_mut(table_pa);
-        let slot = &raw mut pt[idxs[3]];
-        let old = unsafe { slot.read_volatile() };
+        let pde = (pa.0 & HUGE_PHYS_ADDR_MASK) | PTE_PS | Self::encode_leaf_flags(flags);
         unsafe {
-            slot.write_volatile(pte);
+            slot.write_volatile(pde);
         }
         if (old & PTE_PRESENT) != 0 {
             invlpg(va);
+            self.invalidate_self_pcid();
         }
-
         Ok(())
     }
 
-    /// Unmaps the 4 KiB page at `va`, executes `invlpg`, and returns the previously mapped `PhysAddr`.
+    /// Unmaps a 2 MiB PDE leaf (`PTE_PS = 1`) at 2 MiB-aligned `va`, invalidates TLB/PCID,
+    /// and returns the previously mapped 2 MiB physical base address.
+    pub fn unmap_2m_page(&mut self, va: u64) -> Option<PhysAddr> {
+        if va >= USER_VA_LIMIT || (va & HUGE_PAGE_MASK) != 0 {
+            return None;
+        }
+
+        let idxs = va_indices(va);
+        let mut table_pa = self.root_phys;
+
+        for &idx in &idxs[..2] {
+            let table = table_slice(table_pa);
+            let entry = unsafe { (&raw const table[idx]).read_volatile() };
+            if (entry & PTE_PRESENT) == 0 || (entry & PTE_PS) != 0 {
+                return None;
+            }
+            table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
+        }
+
+        let pd = table_slice_mut(table_pa);
+        let slot = &raw mut pd[idxs[2]];
+        let entry = unsafe { slot.read_volatile() };
+        if (entry & (PTE_PRESENT | PTE_PS)) != (PTE_PRESENT | PTE_PS) {
+            return None;
+        }
+
+        let pa = PhysAddr(entry & HUGE_PHYS_ADDR_MASK);
+        unsafe {
+            slot.write_volatile(0);
+        }
+        invlpg(va);
+        self.invalidate_self_pcid();
+        Some(pa)
+    }
+
+    /// Unmaps the 4 KiB page at `va`, invalidates TLB/PCID, and returns the previously mapped
+    /// `PhysAddr`. Cleanly splits a 2 MiB PDE leaf if `va` targets a 4 KiB sub-page within it.
     pub fn unmap_page(&mut self, va: u64) -> Option<PhysAddr> {
         if va >= USER_VA_LIMIT || (va & PAGE_OFFSET_MASK) != 0 {
             return None;
@@ -356,10 +616,26 @@ impl VSpace {
         let idxs = va_indices(va);
         let mut table_pa = self.root_phys;
 
-        for &idx in &idxs[..3] {
+        for (level, &idx) in idxs[..3].iter().enumerate() {
             let table = table_slice(table_pa);
             let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & PTE_PRESENT) == 0 || (entry & PTE_PS) != 0 {
+            if (entry & PTE_PRESENT) == 0 {
+                return None;
+            }
+            if (entry & PTE_PS) != 0 {
+                if level == 2 {
+                    let target_pa =
+                        PhysAddr((entry & HUGE_PHYS_ADDR_MASK) + (idxs[3] * PAGE_SIZE) as u64);
+                    self.split_2m_page(
+                        table_pa,
+                        idx,
+                        entry,
+                        va & !HUGE_PAGE_MASK,
+                        Some(idxs[3]),
+                    )
+                    .ok()?;
+                    return Some(target_pa);
+                }
                 return None;
             }
             table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
@@ -377,10 +653,30 @@ impl VSpace {
             slot.write_volatile(0);
         }
         invlpg(va);
+        self.invalidate_self_pcid();
         Some(pa)
     }
 
-    /// Translates a lower-half virtual address through this page table without mutating it.
+    /// Unmaps `pages` contiguous 4 KiB virtual pages starting at `va`, fast-pathing aligned
+    /// 2 MiB PDE huge pages via [`Self::unmap_2m_page`] without splitting.
+    pub fn unmap_range(&mut self, va: u64, pages: usize) {
+        let mut i = 0usize;
+        while i < pages {
+            let cur_va = va.wrapping_add((i * PAGE_SIZE) as u64);
+            if (pages - i) >= 512
+                && (cur_va & HUGE_PAGE_MASK) == 0
+                && self.unmap_2m_page(cur_va).is_some()
+            {
+                i += 512;
+                continue;
+            }
+            let _ = self.unmap_page(cur_va);
+            i += 1;
+        }
+    }
+
+    /// Translates a lower-half virtual address through this page table (supporting both
+    /// 4 KiB PT entries and 2 MiB `PTE_PS` PDE huge pages) without mutating it.
     pub fn translate(&self, va: u64) -> Option<PhysAddr> {
         if va >= USER_VA_LIMIT {
             return None;
@@ -389,10 +685,18 @@ impl VSpace {
         let idxs = va_indices(va);
         let mut table_pa = self.root_phys;
 
-        for &idx in &idxs[..3] {
+        for (level, &idx) in idxs[..3].iter().enumerate() {
             let table = table_slice(table_pa);
             let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & PTE_PRESENT) == 0 || (entry & PTE_PS) != 0 {
+            if (entry & PTE_PRESENT) == 0 {
+                return None;
+            }
+            if (entry & PTE_PS) != 0 {
+                if level == 2 {
+                    return Some(PhysAddr(
+                        (entry & HUGE_PHYS_ADDR_MASK) | (va & HUGE_PAGE_MASK),
+                    ));
+                }
                 return None;
             }
             table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
@@ -407,29 +711,71 @@ impl VSpace {
         Some(PhysAddr((entry & PHYS_ADDR_MASK) | (va & PAGE_OFFSET_MASK)))
     }
 
-    /// Activates this `VSpace` on the current CPU by loading its PML4 root into `CR3`.
+    /// Activates this `VSpace` on the current CPU by loading its PML4 root (and non-zero
+    /// 12-bit PCID with `CR3_NOFLUSH` when clean and `CR4.PCIDE` is enabled) into `CR3`.
     pub fn activate(&self) {
-        unsafe {
-            write_cr3(self.root_phys.0 & PHYS_ADDR_MASK);
-        }
-    }
-
-    /// Switches `CR3` back to the kernel's permanent boot PML4 so this CPU never holds
-    /// a reference to a user PML4 while idle or running Ring-0 scheduler code.
-    pub fn activate_kernel() {
-        let kroot = kernel_pml4_phys();
-        if !kroot.is_null() && (read_cr3() & PHYS_ADDR_MASK) != kroot.0 {
+        if super::user::is_pcid_enabled() {
+            let pcid = pcid_for_asid(self.asid);
+            let cpu_idx = (super::cpu::current_cpu().cpu_id as usize).min(MAX_CPUS - 1);
+            let word = (pcid as usize) >> 6;
+            let bit = 1u64 << (pcid & 63);
+            let was_clean =
+                (CPU_PCID_CLEAN[cpu_idx][word].fetch_or(bit, Ordering::AcqRel) & bit) != 0;
+            let cr3 = (self.root_phys.0 & PHYS_ADDR_MASK)
+                | (pcid as u64)
+                | if was_clean { CR3_NOFLUSH } else { 0 };
             unsafe {
-                write_cr3(kroot.0 & PHYS_ADDR_MASK);
+                write_cr3(cr3);
+            }
+        } else {
+            unsafe {
+                write_cr3(self.root_phys.0 & PHYS_ADDR_MASK);
             }
         }
     }
 
-    /// Flushes all non-global TLB entries on the current CPU by reloading `CR3`.
-    pub fn flush_asid(_asid: u16) {
-        let cr3 = read_cr3();
-        unsafe {
-            write_cr3(cr3);
+    /// Switches `CR3` back to the kernel's permanent boot PML4 (PCID `0`, setting `CR3_NOFLUSH`
+    /// when `CR4.PCIDE` is enabled and PCID `0` is clean) so this CPU never holds a reference to
+    /// a user PML4 while idle or running Ring-0 scheduler code.
+    pub fn activate_kernel() {
+        let kroot = kernel_pml4_phys();
+        if !kroot.is_null() && (read_cr3() & PHYS_ADDR_MASK) != kroot.0 {
+            if super::user::is_pcid_enabled() {
+                let cpu_idx = (super::cpu::current_cpu().cpu_id as usize).min(MAX_CPUS - 1);
+                let was_clean =
+                    (CPU_PCID_CLEAN[cpu_idx][0].fetch_or(1u64, Ordering::AcqRel) & 1u64) != 0;
+                let cr3 = (kroot.0 & PHYS_ADDR_MASK) | if was_clean { CR3_NOFLUSH } else { 0 };
+                unsafe {
+                    write_cr3(cr3);
+                }
+            } else {
+                unsafe {
+                    write_cr3(kroot.0 & PHYS_ADDR_MASK);
+                }
+            }
+        }
+    }
+
+    /// Flushes TLB entries for `asid` on the current CPU (PCID-aware when `CR4.PCIDE` is enabled).
+    pub fn flush_asid(asid: u16) {
+        if super::user::is_pcid_enabled() {
+            let pcid = pcid_for_asid(asid);
+            invalidate_pcid_all_cpus(pcid);
+            if super::user::is_invpcid_enabled() {
+                unsafe { invpcid_single_context(pcid) };
+                return;
+            }
+            let cr3 = read_cr3();
+            if (cr3 & 0xFFF) == (pcid as u64) {
+                unsafe {
+                    write_cr3(cr3 & !CR3_NOFLUSH);
+                }
+            }
+        } else {
+            let cr3 = read_cr3();
+            unsafe {
+                write_cr3(cr3);
+            }
         }
     }
 
@@ -440,14 +786,12 @@ impl VSpace {
             return;
         }
 
+        // Invalidate this domain's PCID across all CPUs before releasing its page tables.
+        self.invalidate_self_pcid();
+
         // If this VSpace is currently loaded in CR3, switch back to the kernel PML4 first.
         if (read_cr3() & PHYS_ADDR_MASK) == self.root_phys.0 {
-            let kroot = kernel_pml4_phys();
-            if !kroot.is_null() && kroot != self.root_phys {
-                unsafe {
-                    write_cr3(kroot.0 & PHYS_ADDR_MASK);
-                }
-            }
+            Self::activate_kernel();
         }
 
         let pml4 = table_slice(self.root_phys);

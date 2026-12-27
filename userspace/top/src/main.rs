@@ -1,18 +1,25 @@
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
+#![cfg_attr(test, allow(dead_code, unused_imports))]
 
 //! Cairn OS standalone `btop`/`htop`-style system monitor (`top.elf`).
 //!
-//! Snapshots Ring-0's live `SystemTelemetryPage` via `cairn::std::sys::telemetry()` and
-//! renders rounded Unicode panels, per-CPU load bars, live CPU/SQPOLL sparklines, pause,
-//! refresh rate stepping, and keybindings help via [`cairn_sh::TopState`].
+//! - Default / `--once` TUI mode: snapshots Ring-0's live `SystemTelemetryPage` via
+//!   `cairn::std::sys::telemetry()` and renders rounded Unicode panels, per-CPU load bars,
+//!   live CPU/SQPOLL sparklines, pause, refresh rate stepping, and keybindings help via
+//!   [`cairn_sh::TopState`].
+//! - `--gui` native framebuffer mode: connects to `fb-svc` (`cairn.fb.v1`) and renders a
+//!   native resizable `cairn-gpu` System Monitor window with per-CPU bars, rolling 60-sample
+//!   sparkline graph, RAM usage bar, and interactive domain telemetry table.
+
+mod gui;
 
 use cairn::prelude::*;
 use cairn::std::{env, io, sys, time};
 use cairn_sh::{ShellCpuStat, ShellDomainEntry, ShellSystemTelemetry, TopAction, TopState};
 
 const POLL_SLICE_MS: u64 = 25;
-const USAGE: &str = "usage: top [--once | -1 | -n]";
+const USAGE: &str = "usage: top [--gui | --once | -1 | -n]";
 
 fn fetch_shell_domains() -> Vec<ShellDomainEntry> {
     sys::domains()
@@ -69,11 +76,14 @@ fn to_shell_telemetry(t: &sys::SystemTelemetry) -> ShellSystemTelemetry {
     }
 }
 
-#[cairn::main(heap = "1M")]
+#[cfg(not(test))]
+#[cairn::main(heap = "2M")]
 fn main() -> Result<()> {
     let mut single_shot = false;
+    let mut gui_mode = false;
     for arg in env::args() {
         match arg.as_str() {
+            "--gui" => gui_mode = true,
             "--once" | "-1" | "-n" => single_shot = true,
             "--help" | "-h" => {
                 println!("{USAGE}");
@@ -81,6 +91,10 @@ fn main() -> Result<()> {
             }
             _ => {}
         }
+    }
+
+    if gui_mode {
+        return gui::run_gui();
     }
 
     if single_shot {
