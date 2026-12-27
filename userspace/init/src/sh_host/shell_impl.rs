@@ -850,4 +850,19 @@ impl ShellHost for InitShellHost {
             let _ = ring_enter(enter_flags::WAIT, 1, 0);
         }
     }
+
+    fn trigger_topple(&mut self, mode: u32) -> Result<(), i64> {
+        if mode == 1 {
+            panic!("intentional init supervisor topple test triggered by admin");
+        }
+        let ud = self.alloc_ud();
+        let sqe = cairn_abi::Sqe {
+            opcode: cairn_abi::opcode::OP_DEBUG_TOPPLE,
+            user_data: ud,
+            args: [0xC41A_7099, 0, 0, 0],
+            ..cairn_abi::Sqe::default()
+        };
+        let _ = self.submit(sqe)?;
+        Ok(())
+    }
 }

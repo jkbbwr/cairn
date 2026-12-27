@@ -1377,6 +1377,8 @@ const CMD_DOCS: &[CmdDoc] = &[
     CmdDoc { name: "back", usage: "back", summary: "Return from Trusted Admin Console to least-privilege User sh.", details: "Shortcut: Ctrl+]" },
     CmdDoc { name: "exit", usage: "exit [code]", summary: "Exit the current shell session (supervisor restarts cleanly).", details: "In Admin Console, returns to User sh." },
     CmdDoc { name: "reboot", usage: "reboot", summary: "Cleanly reboot the OS (Admin Console).", details: "Requires Trusted Admin Console." },
+    CmdDoc { name: "topple", usage: "topple [--init]", summary: "Trigger CAIRN TOPPLED fatal screen test (Admin Console).", details: "Submits OP_DEBUG_TOPPLE to Ring 0 (or panics init with --init) to test the CAIRN TOPPLED diagnostic screen." },
+    CmdDoc { name: "audio", usage: "audio [info|vol|mute|unmute|tone|chord|chime|melody|play|record|streams]", summary: "Control Intel HDA audio-svc playback, mixer & capture.", details: "Examples: audio melody, audio tone 440 500, audio play cairn-boot-jingle, audio record 500 rec.wav." },
     CmdDoc { name: "shutdown", usage: "shutdown [code]", summary: "Power off the OS with optional exit code (Admin Console).", details: "Requires Trusted Admin Console." },
 ];
 

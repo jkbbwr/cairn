@@ -24,6 +24,7 @@ extern crate alloc;
 mod compositor;
 
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 #[cfg(not(test))]
@@ -497,7 +498,7 @@ struct FbState {
     compositor: Compositor,
     telemetry: TelemetrySampler,
     supervisor_ep_cap: CapId,
-    pending_spawns: VecDeque<u32>,
+    pending_spawns: VecDeque<(u32, Option<String>)>,
     closed_client_mask: u32,
     active_client_mask: u32,
     published_domains: Vec<u8>,
@@ -518,7 +519,19 @@ impl FbState {
         if self.pending_spawns.len() >= MAX_PENDING_SPAWNS {
             return Err(errno::ERR_BUSY);
         }
-        self.pending_spawns.push_back(app_kind);
+        self.pending_spawns.push_back((app_kind, None));
+        Ok(())
+    }
+
+    fn queue_spawn_named(&mut self, name: String) -> Result<(), i64> {
+        if name.is_empty() || name.len() > 48 {
+            return Err(errno::ERR_INVAL);
+        }
+        if self.pending_spawns.len() >= MAX_PENDING_SPAWNS {
+            return Err(errno::ERR_BUSY);
+        }
+        self.pending_spawns
+            .push_back((fb_spawn_app::BY_NAME, Some(name)));
         Ok(())
     }
 
@@ -1377,7 +1390,19 @@ fn dispatch_sqe(
                 Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
             } else {
                 st.poll_hardware_inputs(sys);
-                let next_app = st.pending_spawns.pop_front().unwrap_or(fb_spawn_app::NONE);
+                let (next_app, maybe_name) = st
+                    .pending_spawns
+                    .pop_front()
+                    .unwrap_or((fb_spawn_app::NONE, None));
+                let mut name_len = 0u64;
+                if next_app == fb_spawn_app::BY_NAME
+                    && let Some(ref name) = maybe_name
+                {
+                    let bytes = name.as_bytes();
+                    if srv.slab_mut().write_from(0, 0, bytes) {
+                        name_len = bytes.len() as u64;
+                    }
+                }
                 let closed_mask = st.closed_client_mask;
                 st.closed_client_mask = 0;
                 Cqe {
@@ -1385,7 +1410,7 @@ fn dispatch_sqe(
                     result: next_app as i64,
                     flags: 0,
                     aux32: closed_mask,
-                    aux64: st.active_client_mask as u64,
+                    aux64: (name_len << 32) | (st.active_client_mask as u64),
                 }
             }
         }
@@ -1395,9 +1420,33 @@ fn dispatch_sqe(
                 errno::ERR_PERM
             } else {
                 let app_kind = sqe.args[0] as u32;
-                match st.queue_spawn_app(app_kind) {
-                    Ok(()) => errno::OK,
-                    Err(e) => e,
+                if app_kind == fb_spawn_app::BY_NAME {
+                    let req_len = (sqe.args[1] as usize).min(48);
+                    let mut buf = [0u8; 48];
+                    if req_len > 0
+                        && srv.slab().read_into(
+                            sqe.slot_idx,
+                            sqe.slab_offset,
+                            &mut buf[..req_len],
+                        )
+                    {
+                        if let Ok(name) = core::str::from_utf8(&buf[..req_len]) {
+                            let trimmed = name.trim();
+                            match st.queue_spawn_named(String::from(trimmed)) {
+                                Ok(()) => errno::OK,
+                                Err(e) => e,
+                            }
+                        } else {
+                            errno::ERR_INVAL
+                        }
+                    } else {
+                        errno::ERR_INVAL
+                    }
+                } else {
+                    match st.queue_spawn_app(app_kind) {
+                        Ok(()) => errno::OK,
+                        Err(e) => e,
+                    }
                 }
             };
             Cqe::simple(sqe.user_data, res, 0)

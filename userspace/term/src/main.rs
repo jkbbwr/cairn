@@ -32,7 +32,7 @@ use cairn_abi::{
 };
 use cairn_gpu::Canvas;
 use cairn_rt::{SlabView, SystemRing};
-use cairn_svc::fb::{FbInputEvent, FbServiceClient, fb_input_kind, fb_spawn_app};
+use cairn_svc::fb::{FbInputEvent, FbServiceClient, fb_input_kind};
 
 use crate::grid::{
     CELL_H, CELL_W, TERM_COLS, TERM_PIXEL_H, TERM_PIXEL_W, TERM_ROWS, TermGrid, fnv1a_pixels,
@@ -453,46 +453,35 @@ fn execute_command(grid: &mut TermGrid, line: &str, fb: Option<&mut FbServiceCli
     let cmd = tokens[0].as_str();
     let rest = &tokens[1..];
 
-    // Native multi-window GUI app launchers (`term`, `term &`, `top --gui`, `top --gui &`, `monitor`).
-    if let Some(fb_client) = fb {
-        let spawn_kind = match cmd {
-            "term" if !rest.iter().any(|a| a == "--demo" || a == "--help" || a == "-h") => {
-                Some((fb_spawn_app::TERM, "Cairn Terminal (term)"))
-            }
-            "monitor" => Some((fb_spawn_app::MONITOR, "Cairn System Monitor (top --gui)")),
-            "top" if rest.is_empty() || rest.iter().any(|a| a == "--gui") => {
-                Some((fb_spawn_app::MONITOR, "Cairn System Monitor (top --gui)"))
-            }
-            "clock" if rest.is_empty() || rest.iter().any(|a| a == "--gui") => {
-                Some((fb_spawn_app::CLOCK, "Cairn Clock (clock --gui)"))
-            }
-            "tracker" if !rest.iter().any(|a| a == "--help" || a == "-h") => {
-                Some((fb_spawn_app::TRACKER, "Cairn Tracker (tracker)"))
-            }
-            _ => None,
-        };
-        if let Some((kind, label)) = spawn_kind {
-            let res = cairn::__rt::with_runtime(|rt| fb_client.request_spawn_app(&mut rt.sys, kind));
-            match res {
-                Some(Ok(())) => {
-                    let mode = if background { " &" } else { "" };
-                    grid.write_str(&format!("\x1b[32m[gui]\x1b[0m launched {label}{mode}\r\n"));
-                }
-                Some(Err(e)) => {
-                    grid.write_str(&format!("\x1b[31m[gui] failed to launch {label}: errno {e}\x1b[0m\r\n"));
-                }
-                None => {
-                    grid.write_str("\x1b[31m[gui] runtime unavailable\x1b[0m\r\n");
-                }
-            }
-            return false;
-        }
-    }
-
     match cmd {
         "exit" | "quit" => return true,
         "clear" => {
             grid.write_str("\x1b[2J\x1b[H");
+        }
+        "open" => {
+            if let Some(target) = rest.first().map(String::as_str) {
+                if let Some(fb_client) = fb {
+                    let res = cairn::__rt::with_runtime(|rt| {
+                        fb_client.request_spawn_named(&mut rt.sys, target)
+                    });
+                    match res {
+                        Some(Ok(())) => {
+                            let mode = if background { " &" } else { "" };
+                            grid.write_str(&format!("\x1b[32m[gui]\x1b[0m requested '{target}'{mode}\r\n"));
+                        }
+                        Some(Err(e)) => {
+                            grid.write_str(&format!("\x1b[31m[gui] open '{target}' failed: errno {e}\x1b[0m\r\n"));
+                        }
+                        None => {
+                            grid.write_str("\x1b[31m[gui] runtime unavailable\x1b[0m\r\n");
+                        }
+                    }
+                } else {
+                    grid.write_str("\x1b[33mopen: compositor not attached\x1b[0m\r\n");
+                }
+            } else {
+                grid.write_str("\x1b[33musage: open <app>\x1b[0m\r\n");
+            }
         }
         "help" => {
             grid.write_str("\x1b[1;36mCairn Graphical Terminal Shell\x1b[0m\r\n");
@@ -502,14 +491,12 @@ fn execute_command(grid: &mut TermGrid, line: &str, fb: Option<&mut FbServiceCli
             grid.write_str("    store [ls|get|put|snaps]  Inspect cairn-store objects\r\n");
             grid.write_str("    env [set K V|unset K] View or edit domain environment\r\n");
             grid.write_str("    sys                   Live Ring-0 telemetry (CPUs, RAM, traps)\r\n");
+            grid.write_str("    open <app>            Launch any GUI app by name\r\n");
             grid.write_str("    echo [args...]        Echo arguments\r\n");
             grid.write_str("    clear / help / exit   Screen control & exit\r\n");
-            grid.write_str("  \x1b[1;32mGUI apps (open tiled windows):\x1b[0m\r\n");
-            grid.write_str("    term [&]              Open a new isolated terminal window\r\n");
-            grid.write_str("    top / monitor [&]     Open Cairn System Monitor window\r\n");
-            grid.write_str("    clock [&]             Open Cairn Clock & Stopwatch window\r\n");
             grid.write_str("  \x1b[1;32mDesktop shortcuts:\x1b[0m\r\n");
-            grid.write_str("    Super+Enter/M/C       Spawn Term / Monitor / Clock\r\n");
+            grid.write_str("    [CAIRN] / Alt+Space   Open App Launcher / Start Menu\r\n");
+            grid.write_str("    Super+Enter/A/C/M     Spawn Term / Tracker / Clock / Monitor\r\n");
             grid.write_str("    Super+HJKL / Space / F Focus / Swap Master / Fullscreen\r\n");
             grid.write_str("    Super+Q / Alt+1..3    Close window / Switch workspace\r\n");
         }
@@ -679,6 +666,27 @@ fn execute_command(grid: &mut TermGrid, line: &str, fb: Option<&mut FbServiceCli
                     }
                     if out.status != 0 {
                         grid.write_str(&format!("\x1b[33m[exit {}]\x1b[0m\r\n", out.status));
+                    }
+                }
+                Err(Error::NotAvailable(_)) if fb.is_some() => {
+                    // Under fb-svc, delegate unknown app launches generically to the compositor/supervisor
+                    // without hardcoding GUI app names inside `term`.
+                    if let Some(fb_client) = fb {
+                        let res = cairn::__rt::with_runtime(|rt| {
+                            fb_client.request_spawn_named(&mut rt.sys, cmd)
+                        });
+                        match res {
+                            Some(Ok(())) => {
+                                let mode = if background { " &" } else { "" };
+                                grid.write_str(&format!("\x1b[32m[gui]\x1b[0m launching '{cmd}'{mode}\r\n"));
+                            }
+                            Some(Err(e)) => {
+                                grid.write_str(&format!("\x1b[31mterm: {cmd}: launch error ({e})\x1b[0m\r\n"));
+                            }
+                            None => {
+                                grid.write_str("\x1b[31mterm: runtime unavailable\x1b[0m\r\n");
+                            }
+                        }
                     }
                 }
                 Err(e) => {

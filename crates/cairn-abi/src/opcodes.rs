@@ -204,6 +204,8 @@ pub mod opcode {
     pub const OP_SYS_INFO: u16 = 0x0073;
     pub const OP_CONSOLE_READ: u16 = 0x0074;
     pub const OP_BOOT_MODULE_MAP: u16 = 0x0075;
+    /// Capability-gated (`SYSTEM_POWER`) intentional fatal panic trigger for testing CAIRN TOPPLED.
+    pub const OP_DEBUG_TOPPLE: u16 = 0x007E;
 }
 
 /// SQE flags.

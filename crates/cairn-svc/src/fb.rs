@@ -233,6 +233,8 @@ pub mod fb_spawn_app {
     pub const CLOCK: u32 = 3;
     /// Spawn an independent graphical 4-channel MIDI/chiptune tracker (`tracker`).
     pub const TRACKER: u32 = 4;
+    /// Spawn a GUI application resolved dynamically by UTF-8 name in slab slot 0.
+    pub const BY_NAME: u32 = 0xFFFF;
 }
 
 /// Event kind discriminants carried in [`FbInputEvent::kind`].
@@ -620,7 +622,7 @@ pub fn decode_fb_input_events(src: &[u8], out: &mut [FbInputEvent]) -> usize {
 }
 
 /// Result returned by [`FbServiceClient::poll_spawn_request`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FbSpawnPoll {
     /// Next queued [`fb_spawn_app`] kind (`fb_spawn_app::NONE` if empty).
     pub app_kind: u32,
@@ -628,6 +630,29 @@ pub struct FbSpawnPoll {
     pub closed_client_mask: u32,
     /// Bitmask of currently attached client slots (`0..MAX_FB_CLIENTS`).
     pub active_client_mask: u32,
+    /// UTF-8 application name when `app_kind == fb_spawn_app::BY_NAME`.
+    pub app_name: [u8; 48],
+    pub app_name_len: u8,
+}
+
+impl Default for FbSpawnPoll {
+    fn default() -> Self {
+        Self {
+            app_kind: 0,
+            closed_client_mask: 0,
+            active_client_mask: 0,
+            app_name: [0u8; 48],
+            app_name_len: 0,
+        }
+    }
+}
+
+impl FbSpawnPoll {
+    #[inline]
+    pub fn app_name_str(&self) -> &str {
+        let n = (self.app_name_len as usize).min(self.app_name.len());
+        core::str::from_utf8(&self.app_name[..n]).unwrap_or("")
+    }
 }
 
 /// Fixed 64-byte supervisor-published domain telemetry snapshot carried over
@@ -1405,10 +1430,25 @@ impl FbServiceClient {
         if cqe.result < 0 {
             Err(cqe.result)
         } else {
+            let app_kind = cqe.result as u32;
+            let name_len = ((cqe.aux64 >> 32) as usize).min(48);
+            let mut app_name = [0u8; 48];
+            let mut actual_len = 0u8;
+            if app_kind == fb_spawn_app::BY_NAME && name_len > 0 {
+                if self
+                    .rpc
+                    .slab()
+                    .read_into(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut app_name[..name_len])
+                {
+                    actual_len = name_len as u8;
+                }
+            }
             Ok(FbSpawnPoll {
-                app_kind: cqe.result as u32,
+                app_kind,
                 closed_client_mask: cqe.aux32,
-                active_client_mask: cqe.aux64 as u32,
+                active_client_mask: (cqe.aux64 & 0xFFFF_FFFF) as u32,
+                app_name,
+                app_name_len: actual_len,
             })
         }
     }
@@ -1426,6 +1466,37 @@ impl FbServiceClient {
                 ..Sqe::default()
             },
         )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Requests the supervisor to launch any GUI application by UTF-8 name (`fb_spawn_app::BY_NAME`),
+    /// resolved dynamically by `init` against `cairn-store` / initrd metadata.
+    pub fn request_spawn_named(&mut self, sys: &mut SystemRing, name: &str) -> Result<(), i64> {
+        let bytes = name.as_bytes();
+        if bytes.is_empty() || bytes.len() > 48 {
+            return Err(errno::ERR_INVAL);
+        }
+        if !self
+            .rpc
+            .slab_mut()
+            .write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, bytes)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            fb_op::SPAWN_APP,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            bytes.len() as u32,
+            [fb_spawn_app::BY_NAME as u64, bytes.len() as u64, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result < 0 {
             Err(cqe.result)
         } else {

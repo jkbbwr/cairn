@@ -765,6 +765,12 @@ pub trait ShellHost {
     fn reboot(&mut self) -> ! {
         self.shutdown(0)
     }
+
+    /// Intentionally trigger a **CAIRN TOPPLED** fatal error test (`mode = 0`: Ring-0 kernel
+    /// panic via `OP_DEBUG_TOPPLE`, `mode = 1`: root supervisor `init` panic).
+    fn trigger_topple(&mut self, _mode: u32) -> Result<(), i64> {
+        Err(errno::ERR_PERM)
+    }
 }
 
 /// Human-readable hardware IOMMU backend name.

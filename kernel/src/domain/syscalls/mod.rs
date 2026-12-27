@@ -172,6 +172,16 @@ impl KernelRuntime {
                 let do_reboot = (sqe.flags & sqe_flags::SHUTDOWN_REBOOT) != 0;
                 self.graceful_shutdown(exit_code, do_reboot);
             }
+            opcode::OP_DEBUG_TOPPLE => {
+                if !self.domains[domain_idx].has_priv(domain_priv::SYSTEM_POWER) {
+                    return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+                }
+                let dom_id = self.domains[domain_idx].id;
+                panic!(
+                    "intentional kernel topple test triggered by domain {} (code={:#x})",
+                    dom_id, sqe.args[0]
+                );
+            }
             opcode::OP_SYS_INFO => self.op_sys_info(domain_idx, sqe),
             opcode::OP_BOOT_MODULE_INFO => self.op_boot_module_info(domain_idx, sqe),
             opcode::OP_BOOT_MODULE_MAP => self.op_boot_module_map(domain_idx, sqe),

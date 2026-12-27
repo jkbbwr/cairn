@@ -116,6 +116,7 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "test",
     "back",
     "reboot",
+    "topple",
     "shutdown",
     "exit",
 ];
@@ -1585,6 +1586,23 @@ pub(super) fn exec_command_with_env_status<H: ShellHost>(
                 1
             } else {
                 sys_cmds::cmd_reboot(host);
+            }
+        }
+        "topple" => {
+            if privilege == ShellPrivilege::User {
+                host.write_err(
+                    "topple: requires Trusted Admin Console (press Ctrl+] then run `topple` or `topple --init`)\n",
+                );
+                1
+            } else {
+                let mode = if rest.iter().any(|a| a == "--init") { 1 } else { 0 };
+                match host.trigger_topple(mode) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        host.write_err(&format!("topple failed: {} ({e})\n", errno_name(e)));
+                        1
+                    }
+                }
             }
         }
         "shutdown" => {
