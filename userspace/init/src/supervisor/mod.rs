@@ -23,6 +23,7 @@ pub(crate) use rings::{
     ensure_dma_buffer_at, ensure_kmsg_mapped, ensure_sys_telemetry_mapped, unmap_blk_svc_ring,
     unmap_peer_ring,
 };
+pub(crate) use services::{attach_usb_direct_client, detach_usb_direct_client};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RestartPolicy {

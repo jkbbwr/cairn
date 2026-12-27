@@ -9,7 +9,7 @@
 //!   domain purely in userspace via [`cairn_std::elf::spawn_elf_from_bytes`]
 //!   (`OP_DOMAIN_CREATE` + `OP_MEM_ALLOC` + strict-W^X `OP_MEM_MAP` + `OP_VCORE_START`).
 //! - Queries `OP_SYS_INFO(3)` (`BOOT_MODE_AND_CLOCK`) to select between:
-//!   - `boot_mode == 0`: CI integration test suite (25 tests) followed by `OP_SYSTEM_SHUTDOWN`.
+//!   - `boot_mode == 0`: CI integration test suite (26 tests) followed by `OP_SYSTEM_SHUTDOWN`.
 //!   - `boot_mode == 1`: Interactive fish-like `cairn-sh` capability shell.
 
 extern crate alloc;
@@ -84,6 +84,9 @@ pub(crate) const NET_SVC_RING_VA: u64 = 0x0000_0000_0E50_0000;
 pub(crate) const SH_RING_VA: u64 = 0x0000_0000_0E60_0000;
 pub(crate) const STORE_SVC_RING_VA: u64 = 0x0000_0000_0E70_0000;
 pub(crate) const FB_SVC_RING_VA: u64 = 0x0000_0000_0E90_0000;
+pub(crate) const VAULT_SVC_RING_VA: u64 = 0x0000_0000_0F00_0000;
+pub(crate) const PTY_SVC_RING_VA: u64 = 0x0000_0000_0F10_0000;
+pub(crate) const USB_SVC_RING_VA: u64 = 0x0000_0000_0F20_0000;
 
 // Multi-client GUI desktop temporary LaunchBlock staging VA.
 pub(crate) const FB_CLIENT_STAGING_VA: u64 = 0x0000_0000_0EF0_0000;
@@ -140,6 +143,10 @@ pub(crate) const CAP_STORE_SEALED_MAP: CapId = CapId(129);
 pub(crate) const CAP_SHELL_STORE_QUOTA: CapId = CapId(130);
 pub(crate) const CAP_SHELL_NET_QUOTA: CapId = CapId(132);
 pub(crate) const CAP_FB_SVC_QUOTA: CapId = CapId(136);
+pub(crate) const CAP_VAULT_SVC_QUOTA: CapId = CapId(137);
+pub(crate) const CAP_PTY_SVC_QUOTA: CapId = CapId(138);
+pub(crate) const CAP_USB_SVC_QUOTA: CapId = CapId(139);
+pub(crate) const CAP_HID_SVC_QUOTA: CapId = CapId(140);
 
 pub(crate) const MAX_BOOT_MODULES: u32 = 16;
 pub(crate) const MAX_PCI_DEVICES: u32 = 32;

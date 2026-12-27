@@ -17,6 +17,7 @@ use cairn_abi::{CapId, RingProducer, Sqe, cap_rights, errno, opcode};
 use cairn_rt::{SlabView, SystemRing, extract_grant_id};
 
 use crate::rpc::{RpcClient, SysRingOps};
+use crate::wire::{WireReader, WireWriter};
 
 /// Completion marker emitted via `OP_NOP` by `net-svc` after cleanly shutting down
 /// its VirtIO-PCI NIC and unmapping its hardware IOMMU DMA region on [`net_op::SHUTDOWN`].
@@ -358,6 +359,36 @@ impl NetAcceptRouter {
         self.shards.get(&port).map_or(0, |s| s.subscribers.len())
     }
 
+    /// Selects the next subscriber for `port` in round-robin order without mutating pending queues.
+    pub fn pick_subscriber(&mut self, port: u16) -> Option<ClientKey> {
+        let shard = self.shards.get_mut(&port)?;
+        if shard.subscribers.is_empty() {
+            return None;
+        }
+        let idx = shard.rr_cursor % shard.subscribers.len();
+        let chosen = shard.subscribers[idx];
+        shard.rr_cursor = shard.rr_cursor.wrapping_add(1);
+        Some(chosen)
+    }
+
+    /// Returns the number of currently owned TCP connections attributed to `client`.
+    pub fn owned_conn_count(&self, client: ClientKey) -> usize {
+        let mut count = self.client_state(client).map_or(0, |st| {
+            st.owner_mask
+                .iter()
+                .map(|w| w.count_ones() as usize)
+                .sum::<usize>()
+        });
+        let bitmap_cap = NET_READINESS_WORDS * 64;
+        if self.conn_owner.len() > bitmap_cap {
+            count += self.conn_owner[bitmap_cap..]
+                .iter()
+                .filter(|slot| **slot == Some(client))
+                .count();
+        }
+        count
+    }
+
     /// Assigns ownership of `conn_id` exclusively to `owner`.
     pub fn set_conn_owner(&mut self, conn_id: usize, owner: ClientKey) {
         if let ClientKey::Direct(idx) = owner
@@ -681,6 +712,833 @@ pub mod net_op {
     /// Supervisor-only: detach direct client slot `args[0]` from `net-svc`, unmapping its
     /// ring & revoking its peer doorbell.
     pub const DETACH_CLIENT: u16 = 16;
+
+    /// Set or monotonically attenuate a client's [`NetPolicy`](super::NetPolicy).
+    /// - Shared `BufferSlab` input: `NET_POLICY_WIRE_SIZE` (58) bytes encoded policy
+    /// - `args[0]`: target client slot (`0..MAX_NET_CLIENTS` for supervisor, or `NET_POLICY_SELF`)
+    /// - `args[1]`: optional flags (`NET_POLICY_FLAG_ATTENUATE` forces attenuation even for supervisor)
+    ///
+    /// Direct clients may only target `NET_POLICY_SELF` (or their own slot) and are ALWAYS
+    /// strictly monotonically attenuated (they can never widen their policy).
+    /// Completion: `Cqe::slab(ud, OK, 0, slab_slot, slab_gen, slot_idx, 0)` (or `ERR_PERM`).
+    pub const SET_CLIENT_POLICY: u16 = 17;
+
+    /// Query a client's active [`NetPolicy`](super::NetPolicy).
+    /// - `args[0]`: target client slot (`0..MAX_NET_CLIENTS` for supervisor, or `NET_POLICY_SELF`)
+    ///
+    /// Server writes `NET_POLICY_WIRE_SIZE` bytes into shared `BufferSlab` and replies
+    /// `Cqe::slab(ud, NET_POLICY_WIRE_SIZE as i64, 0, slab_slot, slab_gen, slot_idx, 0)`.
+    pub const GET_CLIENT_POLICY: u16 = 18;
+
+    /// Query local IPv6 interface configuration (EUI-64 link-local `fe80::...`, global/ULA
+    /// address, and default router).
+    ///
+    /// Server writes a 56-byte [`NetIpv6Info`](super::NetIpv6Info) into shared `BufferSlab`
+    /// and replies `Cqe::slab(ud, NET_IPV6_INFO_SIZE as i64, 0, slab_slot, slab_gen, slot_idx, 0)`.
+    pub const IPV6_INFO: u16 = 19;
+
+    /// Resolve a UTF-8 hostname stored in shared `BufferSlab` (`len = hostname.len()`) via
+    /// DNS `QTYPE = AAAA` over UDP port 53 (`args[0]` = optional IPv4 DNS server BE `u32`,
+    /// `0` = default).
+    ///
+    /// Server writes the 16-byte IPv6 address at `(slot_idx, 0)` in shared `BufferSlab`
+    /// and replies `Cqe::slab(ud, 16, 0, slab_slot, slab_gen, slot_idx, 0)`.
+    pub const DNS_RESOLVE_AAAA: u16 = 20;
+
+    /// Open an outbound IPv6 TCP connection:
+    /// - `args[0]`: destination IPv6 bytes `0..8` (BE `u64`)
+    /// - `args[1]`: destination IPv6 bytes `8..16` (BE `u64`)
+    /// - `args[2]`: destination TCP port (`u16`)
+    /// - `args[3]`: optional poll limit (`0` = service default)
+    ///
+    /// Completion: `Cqe::simple(ud, conn_id as i64, 0)`.
+    pub const TCP_CONNECT_V6: u16 = 21;
+
+    /// Begin passively listening for incoming IPv6 (or dual-stack) TCP connections:
+    /// - `args[0]`: local port (`u16`)
+    /// - `args[1]`: `v6_only` (`0` = dual-stack IPv4+IPv6, `1` = IPv6-only `IPV6_V6ONLY`)
+    ///
+    /// Completion: `Cqe::simple(ud, port as i64, 0)`.
+    pub const TCP_LISTEN_V6: u16 = 22;
+
+    /// Send an IPv6 UDP datagram of `sqe.len` bytes from shared `BufferSlab`:
+    /// - `args[0]`: destination IPv6 bytes `0..8` (BE `u64`)
+    /// - `args[1]`: destination IPv6 bytes `8..16` (BE `u64`)
+    /// - `args[2]`: `((src_port as u64) << 16) | (dst_port as u64)`
+    ///
+    /// Completion: `Cqe::slab(ud, sent_bytes as i64, 0, slab_slot, slab_gen, slot_idx, 0)`.
+    pub const UDP_SEND_V6: u16 = 23;
+
+    /// Receive an IPv6 UDP datagram addressed to `local_port` (`args[0] as u16`), polling up to
+    /// `args[1]` iterations (`0` = non-blocking).
+    ///
+    /// Server writes a 20-byte [`UdpRecvHeaderV6`](super::UdpRecvHeaderV6) followed by the
+    /// datagram payload into shared `BufferSlab` and replies
+    /// `Cqe::slab(ud, total_bytes as i64, 0, slab_slot, slab_gen, slot_idx, 0)` (or `ERR_AGAIN`).
+    pub const UDP_RECV_V6: u16 = 24;
+
+    /// Send an ICMPv6 Echo Request to `dst_ip`:
+    /// - `args[0]`: destination IPv6 bytes `0..8` (BE `u64`)
+    /// - `args[1]`: destination IPv6 bytes `8..16` (BE `u64`)
+    /// - `args[2]`: Echo sequence (`u16`)
+    /// - `args[3]`: optional poll limit (`0` = service default)
+    ///
+    /// Completion: `Cqe { user_data, result: rtt_us as i64, flags: 0, aux32: echoed_seq as u32, aux64: rtt_us }`.
+    pub const PING6: u16 = 25;
+
+    /// Accept an established incoming IPv6 (or dual-stack) TCP connection on `args[0] as u16`,
+    /// polling up to `args[1]` iterations (`0` = non-blocking).
+    ///
+    /// Server writes a 20-byte peer descriptor (`[peer_ip: 16, peer_port: u16 LE, is_v6: u8, pad: u8]`)
+    /// into shared `BufferSlab` and replies
+    /// `Cqe::slab(ud, conn_id as i64, 0, slab_slot, slab_gen, slot_idx, peer_port as u32)`
+    /// (or `ERR_AGAIN`).
+    pub const TCP_ACCEPT_V6: u16 = 26;
+}
+
+/// Bitmask type for per-client attenuated network capabilities ([`NetPolicy::flags`]).
+pub type NetCap = u32;
+
+/// Allow IPv4 network operations.
+pub const NET_CAP_IPV4: u32 = 1 << 0;
+/// Allow IPv6 network operations.
+pub const NET_CAP_IPV6: u32 = 1 << 1;
+/// Allow outbound TCP connections (`TCP_CONNECT`, `TCP_CONNECT_V6`).
+pub const NET_CAP_TCP_CONNECT: u32 = 1 << 2;
+/// Allow passive TCP listening (`TCP_LISTEN`, `TCP_LISTEN_V6`).
+pub const NET_CAP_TCP_LISTEN: u32 = 1 << 3;
+/// Allow UDP datagram send and receive (`UDP_SEND`, `UDP_RECV`, `UDP_SEND_V6`, `UDP_RECV_V6`).
+pub const NET_CAP_UDP: u32 = 1 << 4;
+/// Allow DNS resolution (`DNS_RESOLVE`, `DNS_RESOLVE_AAAA`).
+pub const NET_CAP_DNS: u32 = 1 << 5;
+/// Allow ICMP / ICMPv6 echo (`PING`, `PING6`).
+pub const NET_CAP_ICMP: u32 = 1 << 6;
+/// Allow HTTP / HTTPS client requests (`HTTP_GET`, `HTTP_READ_CHUNK`).
+pub const NET_CAP_HTTP: u32 = 1 << 7;
+/// Allow traffic targeting loopback addresses (`127.0.0.0/8`, `::1`).
+pub const NET_CAP_RAW_LOOPBACK: u32 = 1 << 8;
+/// Union of all defined network capability bits.
+pub const NET_CAP_ALL: u32 = NET_CAP_IPV4
+    | NET_CAP_IPV6
+    | NET_CAP_TCP_CONNECT
+    | NET_CAP_TCP_LISTEN
+    | NET_CAP_UDP
+    | NET_CAP_DNS
+    | NET_CAP_ICMP
+    | NET_CAP_HTTP
+    | NET_CAP_RAW_LOOPBACK;
+
+/// Target slot sentinel for [`net_op::SET_CLIENT_POLICY`] / [`net_op::GET_CLIENT_POLICY`]
+/// referring to the calling client channel itself.
+pub const NET_POLICY_SELF: u64 = u64::MAX;
+
+/// Flag (`args[1]`) for supervisor [`net_op::SET_CLIENT_POLICY`] forcing monotonic
+/// attenuation against the slot's existing policy instead of direct assignment.
+pub const NET_POLICY_FLAG_ATTENUATE: u64 = 1 << 0;
+
+/// Fixed wire size in bytes of an encoded [`NetPolicy`].
+pub const NET_POLICY_WIRE_SIZE: usize = 58;
+
+/// Fixed wire size in bytes of [`NetIpv6Info`].
+pub const NET_IPV6_INFO_SIZE: usize = 56;
+
+/// Fixed wire size in bytes of [`UdpRecvHeaderV6`].
+pub const UDP_RECV_V6_HEADER_SIZE: usize = 20;
+
+/// Fixed wire size in bytes of the peer record written by [`net_op::TCP_ACCEPT_V6`].
+pub const TCP_ACCEPTED_V6_WIRE_SIZE: usize = 20;
+
+#[inline]
+const fn ipv4_prefix_mask(prefix_len: u8) -> u32 {
+    if prefix_len == 0 {
+        0
+    } else if prefix_len >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - prefix_len)
+    }
+}
+
+#[inline]
+const fn cidr_is_valid(entry: (u32, u8)) -> bool {
+    entry.1 > 0 && entry.1 <= 32
+}
+
+#[inline]
+const fn cidr_canonical(entry: (u32, u8)) -> (u32, u8) {
+    let mask = ipv4_prefix_mask(entry.1);
+    (entry.0 & mask, entry.1)
+}
+
+#[inline]
+const fn cidr_matches(ip_be: u32, entry: (u32, u8)) -> bool {
+    if !cidr_is_valid(entry) {
+        return false;
+    }
+    let mask = ipv4_prefix_mask(entry.1);
+    (ip_be & mask) == (entry.0 & mask)
+}
+
+#[inline]
+const fn cidr_intersect(a: (u32, u8), b: (u32, u8)) -> Option<(u32, u8)> {
+    if !cidr_is_valid(a) || !cidr_is_valid(b) {
+        return None;
+    }
+    let min_len = if a.1 < b.1 { a.1 } else { b.1 };
+    let common_mask = ipv4_prefix_mask(min_len);
+    if (a.0 & common_mask) != (b.0 & common_mask) {
+        return None;
+    }
+    let chosen = if a.1 >= b.1 { a } else { b };
+    Some(cidr_canonical(chosen))
+}
+
+#[inline]
+const fn cidr_contains(outer: (u32, u8), inner: (u32, u8)) -> bool {
+    if !cidr_is_valid(outer) || !cidr_is_valid(inner) || outer.1 > inner.1 {
+        return false;
+    }
+    let mask = ipv4_prefix_mask(outer.1);
+    (outer.0 & mask) == (inner.0 & mask)
+}
+
+#[inline]
+fn dedup_ports(src: &[u16; 8]) -> ([u16; 8], usize) {
+    let mut out = [0u16; 8];
+    let mut len = 0usize;
+    for &p in src {
+        if p == 0 {
+            continue;
+        }
+        if !out[..len].contains(&p) {
+            out[len] = p;
+            len += 1;
+        }
+    }
+    (out, len)
+}
+
+#[inline]
+fn intersect_ports(a: &[u16; 8], b: &[u16; 8]) -> ([u16; 8], bool, bool) {
+    let a_has = a.iter().any(|&p| p != 0);
+    let b_has = b.iter().any(|&p| p != 0);
+    match (a_has, b_has) {
+        (false, false) => ([0u16; 8], false, false),
+        (false, true) => {
+            let (ports, count) = dedup_ports(b);
+            (ports, true, count == 0)
+        }
+        (true, false) => {
+            let (ports, count) = dedup_ports(a);
+            (ports, true, count == 0)
+        }
+        (true, true) => {
+            let mut out = [0u16; 8];
+            let mut len = 0usize;
+            for &p in a {
+                if p != 0 && b.contains(&p) && !out[..len].contains(&p) {
+                    out[len] = p;
+                    len += 1;
+                }
+            }
+            (out, true, len == 0)
+        }
+    }
+}
+
+#[inline]
+fn push_cidr_dedup(out: &mut [(u32, u8); 4], len: &mut usize, cand: (u32, u8)) {
+    if !cidr_is_valid(cand) {
+        return;
+    }
+    let c = cidr_canonical(cand);
+    // Skip if already covered by an existing broader or equal entry.
+    for existing in &out[..*len] {
+        if cidr_contains(*existing, c) {
+            return;
+        }
+    }
+    // Remove any existing entries strictly narrower than `c`.
+    let mut i = 0;
+    while i < *len {
+        if cidr_contains(c, out[i]) {
+            let last = *len - 1;
+            out[i] = out[last];
+            out[last] = (0, 0);
+            *len -= 1;
+        } else {
+            i += 1;
+        }
+    }
+    if *len < 4 {
+        out[*len] = c;
+        *len += 1;
+    }
+}
+
+#[inline]
+fn intersect_cidrs(a: &[(u32, u8); 4], b: &[(u32, u8); 4]) -> ([(u32, u8); 4], bool) {
+    let a_has = a.iter().any(|&c| c != (0, 0));
+    let b_has = b.iter().any(|&c| c != (0, 0));
+    let mut out = [(0u32, 0u8); 4];
+    let mut len = 0usize;
+    match (a_has, b_has) {
+        (false, false) => (out, false),
+        (false, true) => {
+            for &c in b {
+                push_cidr_dedup(&mut out, &mut len, c);
+            }
+            (out, len == 0)
+        }
+        (true, false) => {
+            for &c in a {
+                push_cidr_dedup(&mut out, &mut len, c);
+            }
+            (out, len == 0)
+        }
+        (true, true) => {
+            for &ca in a {
+                if !cidr_is_valid(ca) {
+                    continue;
+                }
+                for &cb in b {
+                    if let Some(inter) = cidr_intersect(ca, cb) {
+                        push_cidr_dedup(&mut out, &mut len, inter);
+                    }
+                }
+            }
+            (out, len == 0)
+        }
+    }
+}
+
+/// Compact wire-serializable per-client attenuated network capability policy enforced by
+/// `net-svc` on every client RPC (`cairn.net.v1`).
+///
+/// Capabilities are strictly monotonic under [`NetPolicy::attenuate`]: a child or self-attenuating
+/// client can only restrict flags, ports, IPv4 CIDRs, and socket quotas — never widen them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetPolicy {
+    /// Allowed operation bitmask (`NET_CAP_*`).
+    pub flags: NetCap,
+    /// Optional outbound destination port allowlist for TCP connect / UDP / HTTP.
+    /// All-zero means any port is allowed (when the corresponding `flags` bit is set).
+    pub allow_connect_ports: [u16; 8],
+    /// Optional local bind/listen port allowlist for `TCP_LISTEN` / `TCP_LISTEN_V6`.
+    /// All-zero means any port is allowed (when `NET_CAP_TCP_LISTEN` is set).
+    pub allow_bind_ports: [u16; 8],
+    /// Optional IPv4 destination `(ip_be, prefix_len)` CIDR allowlist (`prefix_len` in `1..=32`).
+    /// All `(0, 0)` means any IPv4 address is allowed (when `NET_CAP_IPV4` is set).
+    pub allow_cidrs_v4: [(u32, u8); 4],
+    /// Optional maximum concurrent active sockets for this client (`0` = service default).
+    pub max_sockets: u16,
+}
+
+impl Default for NetPolicy {
+    fn default() -> Self {
+        Self::full()
+    }
+}
+
+impl NetPolicy {
+    /// Unrestricted network policy granting all [`NET_CAP_ALL`] capabilities with no port,
+    /// CIDR, or socket count restrictions.
+    #[inline]
+    pub const fn full() -> Self {
+        Self {
+            flags: NET_CAP_ALL,
+            allow_connect_ports: [0; 8],
+            allow_bind_ports: [0; 8],
+            allow_cidrs_v4: [(0, 0); 4],
+            max_sockets: 0,
+        }
+    }
+
+    /// Empty deny-all network policy granting zero capabilities.
+    #[inline]
+    pub const fn none() -> Self {
+        Self {
+            flags: 0,
+            allow_connect_ports: [0; 8],
+            allow_bind_ports: [0; 8],
+            allow_cidrs_v4: [(0, 0); 4],
+            max_sockets: 0,
+        }
+    }
+
+    /// Least-privilege HTTP/HTTPS server policy: allows dual-stack passive `TCP_LISTEN`
+    /// strictly on `ports` (up to 8 non-zero ports; empty slice allows any bind port) with
+    /// zero outbound connect, UDP, DNS, ICMP, HTTP client, or raw loopback rights.
+    pub fn http_server(ports: &[u16]) -> Self {
+        let mut allow_bind_ports = [0u16; 8];
+        let mut idx = 0usize;
+        for &p in ports {
+            if p != 0 && idx < allow_bind_ports.len() && !allow_bind_ports[..idx].contains(&p) {
+                allow_bind_ports[idx] = p;
+                idx += 1;
+            }
+        }
+        Self {
+            flags: NET_CAP_IPV4 | NET_CAP_IPV6 | NET_CAP_TCP_LISTEN,
+            allow_connect_ports: [0; 8],
+            allow_bind_ports,
+            allow_cidrs_v4: [(0, 0); 4],
+            max_sockets: 0,
+        }
+    }
+
+    /// Least-privilege outbound HTTPS-only client policy: allows dual-stack DNS resolution
+    /// and outbound TCP/HTTPS strictly to destination port `443` (excluding loopback SSRF,
+    /// passive listeners, raw UDP, and ICMP).
+    #[inline]
+    pub const fn outbound_https_only() -> Self {
+        Self {
+            flags: NET_CAP_IPV4 | NET_CAP_IPV6 | NET_CAP_TCP_CONNECT | NET_CAP_DNS | NET_CAP_HTTP,
+            allow_connect_ports: [443, 0, 0, 0, 0, 0, 0, 0],
+            allow_bind_ports: [0; 8],
+            allow_cidrs_v4: [(0, 0); 4],
+            max_sockets: 0,
+        }
+    }
+
+    /// Strictly monotonic capability attenuation (`self ∩ mask`).
+    ///
+    /// Guarantees that for every network operation `op`,
+    /// `self.attenuate(mask).allows(op) => self.allows(op) && mask.allows(op)`.
+    /// Empty port or CIDR intersections fail closed by clearing the corresponding capability bits.
+    pub fn attenuate(&self, mask: &NetPolicy) -> NetPolicy {
+        let mut flags = (self.flags & mask.flags) & NET_CAP_ALL;
+
+        let (allow_connect_ports, _, connect_empty) =
+            intersect_ports(&self.allow_connect_ports, &mask.allow_connect_ports);
+        if connect_empty {
+            flags &= !(NET_CAP_TCP_CONNECT | NET_CAP_UDP | NET_CAP_HTTP);
+        }
+
+        let (allow_bind_ports, _, bind_empty) =
+            intersect_ports(&self.allow_bind_ports, &mask.allow_bind_ports);
+        if bind_empty {
+            flags &= !NET_CAP_TCP_LISTEN;
+        }
+
+        let (allow_cidrs_v4, cidr_empty) =
+            intersect_cidrs(&self.allow_cidrs_v4, &mask.allow_cidrs_v4);
+        if cidr_empty {
+            flags &= !NET_CAP_IPV4;
+        }
+
+        let max_sockets = match (self.max_sockets, mask.max_sockets) {
+            (0, m) => m,
+            (p, 0) => p,
+            (p, m) => p.min(m),
+        };
+
+        NetPolicy {
+            flags,
+            allow_connect_ports,
+            allow_bind_ports,
+            allow_cidrs_v4,
+            max_sockets,
+        }
+    }
+
+    #[inline]
+    fn allows_connect_port(&self, port: u16) -> bool {
+        let restricted = self.allow_connect_ports.iter().any(|&p| p != 0);
+        if !restricted {
+            true
+        } else {
+            port != 0 && self.allow_connect_ports.contains(&port)
+        }
+    }
+
+    /// Returns `true` if this policy permits targeting IPv4 address `ip` (checking `NET_CAP_IPV4`,
+    /// `NET_CAP_RAW_LOOPBACK` for `127.0.0.0/8`, and `allow_cidrs_v4`).
+    #[inline]
+    pub fn allows_ipv4_addr(&self, ip: [u8; 4]) -> bool {
+        if (self.flags & NET_CAP_IPV4) == 0 {
+            return false;
+        }
+        if ip[0] == 127 && (self.flags & NET_CAP_RAW_LOOPBACK) == 0 {
+            return false;
+        }
+        let has_cidrs = self.allow_cidrs_v4.iter().any(|&c| c != (0, 0));
+        if !has_cidrs {
+            return true;
+        }
+        let ip_be = u32::from_be_bytes(ip);
+        self.allow_cidrs_v4
+            .iter()
+            .any(|&entry| cidr_matches(ip_be, entry))
+    }
+
+    /// Returns `true` if this policy permits targeting IPv6 address `ip` (checking `NET_CAP_IPV6`
+    /// and `NET_CAP_RAW_LOOPBACK` for `::1`).
+    #[inline]
+    pub fn allows_ipv6_addr(&self, ip: [u8; 16]) -> bool {
+        if (self.flags & NET_CAP_IPV6) == 0 {
+            return false;
+        }
+        const V6_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        if ip == V6_LOOPBACK && (self.flags & NET_CAP_RAW_LOOPBACK) == 0 {
+            return false;
+        }
+        true
+    }
+
+    /// Returns `true` if this policy allows outbound IPv4 TCP connection to `(ip, port)`.
+    #[inline]
+    pub fn allows_connect_v4(&self, ip: [u8; 4], port: u16) -> bool {
+        (self.flags & NET_CAP_TCP_CONNECT) != 0
+            && self.allows_ipv4_addr(ip)
+            && self.allows_connect_port(port)
+    }
+
+    /// Returns `true` if this policy allows outbound IPv6 TCP connection to `(ip, port)`.
+    #[inline]
+    pub fn allows_connect_v6(&self, ip: [u8; 16], port: u16) -> bool {
+        (self.flags & NET_CAP_TCP_CONNECT) != 0
+            && self.allows_ipv6_addr(ip)
+            && self.allows_connect_port(port)
+    }
+
+    /// Returns `true` if this policy allows passively listening on local TCP `port`.
+    #[inline]
+    pub fn allows_bind(&self, port: u16) -> bool {
+        if (self.flags & NET_CAP_TCP_LISTEN) == 0 {
+            return false;
+        }
+        let restricted = self.allow_bind_ports.iter().any(|&p| p != 0);
+        if !restricted {
+            true
+        } else {
+            port != 0 && self.allow_bind_ports.contains(&port)
+        }
+    }
+
+    /// Returns `true` if this policy allows passive IPv4 TCP listening on `port`.
+    #[inline]
+    pub fn allows_bind_v4(&self, port: u16) -> bool {
+        (self.flags & NET_CAP_IPV4) != 0 && self.allows_bind(port)
+    }
+
+    /// Returns `true` if this policy allows passive IPv6 TCP listening on `port`.
+    #[inline]
+    pub fn allows_bind_v6(&self, port: u16) -> bool {
+        (self.flags & NET_CAP_IPV6) != 0 && self.allows_bind(port)
+    }
+
+    /// Returns `true` if this policy allows DNS resolution (`DNS_RESOLVE` / `DNS_RESOLVE_AAAA`).
+    #[inline]
+    pub fn allows_dns(&self) -> bool {
+        (self.flags & NET_CAP_DNS) != 0
+    }
+
+    /// Returns `true` if this policy allows UDP traffic targeting `port`.
+    #[inline]
+    pub fn allows_udp(&self, port: u16) -> bool {
+        (self.flags & NET_CAP_UDP) != 0 && self.allows_connect_port(port)
+    }
+
+    /// Returns `true` if this policy allows sending an IPv4 UDP datagram to `(ip, port)`.
+    #[inline]
+    pub fn allows_udp_v4(&self, ip: [u8; 4], port: u16) -> bool {
+        self.allows_udp(port) && self.allows_ipv4_addr(ip)
+    }
+
+    /// Returns `true` if this policy allows sending an IPv6 UDP datagram to `(ip, port)`.
+    #[inline]
+    pub fn allows_udp_v6(&self, ip: [u8; 16], port: u16) -> bool {
+        self.allows_udp(port) && self.allows_ipv6_addr(ip)
+    }
+
+    /// Returns `true` if this policy allows ICMPv4 echo (`PING`) to `ip`.
+    #[inline]
+    pub fn allows_icmp_v4(&self, ip: [u8; 4]) -> bool {
+        (self.flags & NET_CAP_ICMP) != 0 && self.allows_ipv4_addr(ip)
+    }
+
+    /// Returns `true` if this policy allows ICMPv6 echo (`PING6`) to `ip`.
+    #[inline]
+    pub fn allows_icmp_v6(&self, ip: [u8; 16]) -> bool {
+        (self.flags & NET_CAP_ICMP) != 0 && self.allows_ipv6_addr(ip)
+    }
+
+    /// Returns `true` if this policy allows HTTP/HTTPS requests to IPv4 `(ip, port)`.
+    #[inline]
+    pub fn allows_http_v4(&self, ip: [u8; 4], port: u16) -> bool {
+        (self.flags & NET_CAP_HTTP) != 0 && self.allows_connect_v4(ip, port)
+    }
+
+    /// Returns `true` if this policy allows HTTP/HTTPS requests to IPv6 `(ip, port)`.
+    #[inline]
+    pub fn allows_http_v6(&self, ip: [u8; 16], port: u16) -> bool {
+        (self.flags & NET_CAP_HTTP) != 0 && self.allows_connect_v6(ip, port)
+    }
+
+    /// Returns `true` if opening one more socket does not exceed `max_sockets`.
+    #[inline]
+    pub fn allows_socket_count(&self, current_active: usize) -> bool {
+        self.max_sockets == 0 || current_active < (self.max_sockets as usize)
+    }
+
+    /// Encodes this [`NetPolicy`] into `dst` (requires at least [`NET_POLICY_WIRE_SIZE`] bytes).
+    pub fn encode(&self, dst: &mut [u8]) -> Option<usize> {
+        if dst.len() < NET_POLICY_WIRE_SIZE {
+            return None;
+        }
+        let mut w = WireWriter::new(dst);
+        if !w.write_u32(self.flags & NET_CAP_ALL) {
+            return None;
+        }
+        for &p in &self.allow_connect_ports {
+            if !w.write_u16(p) {
+                return None;
+            }
+        }
+        for &p in &self.allow_bind_ports {
+            if !w.write_u16(p) {
+                return None;
+            }
+        }
+        for &(ip, prefix_len) in &self.allow_cidrs_v4 {
+            if !w.write_u32(ip) || !w.write_u8(prefix_len) {
+                return None;
+            }
+        }
+        if !w.write_u16(self.max_sockets) {
+            return None;
+        }
+        Some(w.finish())
+    }
+
+    /// Serializes this [`NetPolicy`] into a fixed 58-byte wire buffer.
+    pub fn to_bytes(&self) -> [u8; NET_POLICY_WIRE_SIZE] {
+        let mut buf = [0u8; NET_POLICY_WIRE_SIZE];
+        let _ = self.encode(&mut buf);
+        buf
+    }
+
+    /// Decodes a [`NetPolicy`] from a wire slice (`>= NET_POLICY_WIRE_SIZE` bytes).
+    /// Rejects malformed CIDR entries (`prefix_len > 32` or non-zero IP with `prefix_len == 0`).
+    pub fn decode(src: &[u8]) -> Option<Self> {
+        if src.len() < NET_POLICY_WIRE_SIZE {
+            return None;
+        }
+        let mut r = WireReader::new(src);
+        let flags = r.read_u32()? & NET_CAP_ALL;
+        let mut allow_connect_ports = [0u16; 8];
+        for slot in &mut allow_connect_ports {
+            *slot = r.read_u16()?;
+        }
+        let mut allow_bind_ports = [0u16; 8];
+        for slot in &mut allow_bind_ports {
+            *slot = r.read_u16()?;
+        }
+        let mut allow_cidrs_v4 = [(0u32, 0u8); 4];
+        for slot in &mut allow_cidrs_v4 {
+            let ip = r.read_u32()?;
+            let prefix_len = r.read_u8()?;
+            if prefix_len > 32 || (prefix_len == 0 && ip != 0) {
+                return None;
+            }
+            *slot = if prefix_len == 0 {
+                (0, 0)
+            } else {
+                cidr_canonical((ip, prefix_len))
+            };
+        }
+        let max_sockets = r.read_u16()?;
+        Some(Self {
+            flags,
+            allow_connect_ports,
+            allow_bind_ports,
+            allow_cidrs_v4,
+            max_sockets,
+        })
+    }
+}
+
+/// Packs a 16-byte network-order IPv6 address into two big-endian `u64` words for `Sqe::args`.
+#[inline]
+pub const fn ipv6_to_u64_pair(ip: [u8; 16]) -> (u64, u64) {
+    let hi = u64::from_be_bytes([ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7]]);
+    let lo = u64::from_be_bytes([
+        ip[8], ip[9], ip[10], ip[11], ip[12], ip[13], ip[14], ip[15],
+    ]);
+    (hi, lo)
+}
+
+/// Unpacks two big-endian `u64` words from `Sqe::args` back into a 16-byte IPv6 address.
+#[inline]
+pub const fn ipv6_from_u64_pair(hi: u64, lo: u64) -> [u8; 16] {
+    let h = hi.to_be_bytes();
+    let l = lo.to_be_bytes();
+    [
+        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], l[0], l[1], l[2], l[3], l[4], l[5], l[6],
+        l[7],
+    ]
+}
+
+/// Fixed 56-byte IPv6 interface configuration record returned by [`net_op::IPV6_INFO`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetIpv6Info {
+    /// Interface EUI-64 link-local IPv6 address (`fe80::...`).
+    pub link_local: [u8; 16],
+    /// Configured or SLAAC-learned global/ULA IPv6 address (valid when `has_global != 0`).
+    pub global: [u8; 16],
+    /// Default IPv6 router link-local address (valid when `has_router != 0`).
+    pub router: [u8; 16],
+    /// Default IPv6 router MAC address (valid when `has_router != 0`).
+    pub router_mac: [u8; 6],
+    /// Non-zero when `global` is present.
+    pub has_global: u8,
+    /// Non-zero when `router` and `router_mac` are present.
+    pub has_router: u8,
+}
+
+const _: () = {
+    assert!(size_of::<NetIpv6Info>() == NET_IPV6_INFO_SIZE);
+};
+
+impl NetIpv6Info {
+    /// Serializes this [`NetIpv6Info`] into a 56-byte wire buffer.
+    pub fn to_bytes(&self) -> [u8; NET_IPV6_INFO_SIZE] {
+        let mut buf = [0u8; NET_IPV6_INFO_SIZE];
+        buf[0..16].copy_from_slice(&self.link_local);
+        buf[16..32].copy_from_slice(&self.global);
+        buf[32..48].copy_from_slice(&self.router);
+        buf[48..54].copy_from_slice(&self.router_mac);
+        buf[54] = self.has_global;
+        buf[55] = self.has_router;
+        buf
+    }
+
+    /// Parses a [`NetIpv6Info`] from a 56-byte wire slice.
+    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
+        if buf.len() < NET_IPV6_INFO_SIZE {
+            return None;
+        }
+        let mut link_local = [0u8; 16];
+        let mut global = [0u8; 16];
+        let mut router = [0u8; 16];
+        let mut router_mac = [0u8; 6];
+        link_local.copy_from_slice(&buf[0..16]);
+        global.copy_from_slice(&buf[16..32]);
+        router.copy_from_slice(&buf[32..48]);
+        router_mac.copy_from_slice(&buf[48..54]);
+        Some(Self {
+            link_local,
+            global,
+            router,
+            router_mac,
+            has_global: buf[54],
+            has_router: buf[55],
+        })
+    }
+
+    /// Returns the configured global/ULA IPv6 address if present.
+    #[inline]
+    pub const fn global_addr(&self) -> Option<[u8; 16]> {
+        if self.has_global != 0 {
+            Some(self.global)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the default IPv6 router `(address, mac)` if present.
+    #[inline]
+    pub const fn router_info(&self) -> Option<([u8; 16], [u8; 6])> {
+        if self.has_router != 0 {
+            Some((self.router, self.router_mac))
+        } else {
+            None
+        }
+    }
+}
+
+/// Accepted incoming IPv6 (or dual-stack) TCP connection metadata returned by
+/// [`NetServiceClient::tcp_accept_v6`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpAcceptedV6 {
+    pub conn_id: u32,
+    pub peer_ip: [u8; 16],
+    pub peer_port: u16,
+    /// `true` for native IPv6 peers; `false` when an IPv4 peer was mapped into `::ffff:a.b.c.d`.
+    pub is_v6: bool,
+}
+
+impl TcpAcceptedV6 {
+    /// Encodes the 20-byte peer descriptor written into shared `BufferSlab` by [`net_op::TCP_ACCEPT_V6`].
+    pub fn encode_peer(peer_ip: [u8; 16], peer_port: u16, is_v6: bool) -> [u8; TCP_ACCEPTED_V6_WIRE_SIZE] {
+        let mut buf = [0u8; TCP_ACCEPTED_V6_WIRE_SIZE];
+        buf[0..16].copy_from_slice(&peer_ip);
+        buf[16..18].copy_from_slice(&peer_port.to_le_bytes());
+        buf[18] = u8::from(is_v6);
+        buf[19] = 0;
+        buf
+    }
+
+    /// Decodes the 20-byte peer descriptor from shared `BufferSlab` alongside `conn_id`.
+    pub fn decode_peer(conn_id: u32, buf: &[u8]) -> Option<Self> {
+        if buf.len() < TCP_ACCEPTED_V6_WIRE_SIZE {
+            return None;
+        }
+        let mut peer_ip = [0u8; 16];
+        peer_ip.copy_from_slice(&buf[0..16]);
+        let peer_port = u16::from_le_bytes([buf[16], buf[17]]);
+        let is_v6 = match buf[18] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        Some(Self {
+            conn_id,
+            peer_ip,
+            peer_port,
+            is_v6,
+        })
+    }
+}
+
+/// 20-byte wire header prepended to shared `BufferSlab` payload returned by [`net_op::UDP_RECV_V6`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UdpRecvHeaderV6 {
+    pub src_ip: [u8; 16],
+    pub src_port: u16,
+    pub payload_len: u16,
+}
+
+const _: () = {
+    assert!(size_of::<UdpRecvHeaderV6>() == UDP_RECV_V6_HEADER_SIZE);
+};
+
+impl UdpRecvHeaderV6 {
+    pub fn to_bytes(&self) -> [u8; UDP_RECV_V6_HEADER_SIZE] {
+        let mut buf = [0u8; UDP_RECV_V6_HEADER_SIZE];
+        buf[0..16].copy_from_slice(&self.src_ip);
+        buf[16..18].copy_from_slice(&self.src_port.to_le_bytes());
+        buf[18..20].copy_from_slice(&self.payload_len.to_le_bytes());
+        buf
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
+        if buf.len() < UDP_RECV_V6_HEADER_SIZE {
+            return None;
+        }
+        let mut src_ip = [0u8; 16];
+        src_ip.copy_from_slice(&buf[0..16]);
+        let src_port = u16::from_le_bytes([buf[16], buf[17]]);
+        let payload_len = u16::from_le_bytes([buf[18], buf[19]]);
+        Some(Self {
+            src_ip,
+            src_port,
+            payload_len,
+        })
+    }
 }
 
 /// Fixed 32-byte NIC configuration and status record returned by [`net_op::INFO`].
@@ -1559,6 +2417,430 @@ impl NetServiceClient {
         self.rpc.describe_slot(sys, DEFAULT_IO_SLOT_IDX, out)
     }
 
+    /// Sets or monotonically attenuates the [`NetPolicy`] for `target_slot`
+    /// (`0..MAX_NET_CLIENTS` for supervisor, or [`NET_POLICY_SELF`] for self-attenuation).
+    ///
+    /// Direct clients can only monotonically self-attenuate their own policy; attempting to
+    /// target another slot fails with `ERR_PERM`.
+    pub fn set_client_policy<S: SysRingOps + ?Sized>(
+        &mut self,
+        sys: &mut S,
+        target_slot: u64,
+        policy: &NetPolicy,
+        attenuate_only: bool,
+    ) -> Result<(), i64> {
+        let encoded = policy.to_bytes();
+        if !self.rpc.slab_mut().write_from(
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            &encoded,
+        ) {
+            return Err(errno::ERR_INVAL);
+        }
+        let flags = if attenuate_only {
+            NET_POLICY_FLAG_ATTENUATE
+        } else {
+            0
+        };
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            net_op::SET_CLIENT_POLICY,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            NET_POLICY_WIRE_SIZE as u32,
+            [target_slot, flags, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+            Ok(())
+        }
+    }
+
+    /// Monotonically attenuates the calling client's own [`NetPolicy`] (`current = current.attenuate(mask)`).
+    pub fn attenuate_self_policy<S: SysRingOps + ?Sized>(
+        &mut self,
+        sys: &mut S,
+        mask: &NetPolicy,
+    ) -> Result<(), i64> {
+        self.set_client_policy(sys, NET_POLICY_SELF, mask, true)
+    }
+
+    /// Queries the active [`NetPolicy`] for `target_slot` (`NET_POLICY_SELF` or `0..MAX_NET_CLIENTS`).
+    pub fn get_client_policy<S: SysRingOps + ?Sized>(
+        &mut self,
+        sys: &mut S,
+        target_slot: u64,
+    ) -> Result<NetPolicy, i64> {
+        if self
+            .rpc
+            .slab()
+            .validate_range(
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                NET_POLICY_WIRE_SIZE as u32,
+            )
+            .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            net_op::GET_CLIENT_POLICY,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            NET_POLICY_WIRE_SIZE as u32,
+            [target_slot, 0, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+        if (cqe.result as usize) < NET_POLICY_WIRE_SIZE {
+            return Err(errno::ERR_INVAL);
+        }
+        let mut buf = [0u8; NET_POLICY_WIRE_SIZE];
+        if !self
+            .rpc
+            .slab()
+            .read_into(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut buf)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        NetPolicy::decode(&buf).ok_or(errno::ERR_INVAL)
+    }
+
+    /// Queries the interface's IPv6 configuration (link-local, global/ULA, default router).
+    pub fn ipv6_info<S: SysRingOps + ?Sized>(&mut self, sys: &mut S) -> Result<NetIpv6Info, i64> {
+        if self
+            .rpc
+            .slab()
+            .validate_range(
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                NET_IPV6_INFO_SIZE as u32,
+            )
+            .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            net_op::IPV6_INFO,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            NET_IPV6_INFO_SIZE as u32,
+            [0; 4],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+        if (cqe.result as usize) < NET_IPV6_INFO_SIZE {
+            return Err(errno::ERR_INVAL);
+        }
+        let mut buf = [0u8; NET_IPV6_INFO_SIZE];
+        if !self
+            .rpc
+            .slab()
+            .read_into(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut buf)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        NetIpv6Info::from_bytes(&buf).ok_or(errno::ERR_INVAL)
+    }
+
+    /// Resolves `hostname` to an IPv6 address via DNS `QTYPE = AAAA` over UDP port 53.
+    pub fn dns_resolve_aaaa<S: SysRingOps + ?Sized>(
+        &mut self,
+        sys: &mut S,
+        hostname: &str,
+        dns_server: Option<[u8; 4]>,
+    ) -> Result<[u8; 16], i64> {
+        let bytes = hostname.as_bytes();
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        if bytes.is_empty() || bytes.len() > slot_size || slot_size < 16 {
+            return Err(errno::ERR_INVAL);
+        }
+        if !self
+            .rpc
+            .slab_mut()
+            .write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, bytes)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let server_be = dns_server.map(u32::from_be_bytes).unwrap_or(0) as u64;
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            net_op::DNS_RESOLVE_AAAA,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            bytes.len() as u32,
+            [server_be, 0, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+        if (cqe.result as usize) < 16 {
+            return Err(errno::ERR_INVAL);
+        }
+        let mut addr = [0u8; 16];
+        if !self
+            .rpc
+            .slab()
+            .read_into(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut addr)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(addr)
+    }
+
+    /// Opens an outbound IPv6 TCP connection to `(dst_ip, dst_port)` and returns its `conn_id`.
+    pub fn tcp_connect_v6<S: SysRingOps + ?Sized>(
+        &mut self,
+        sys: &mut S,
+        dst_ip: [u8; 16],
+        dst_port: u16,
+        max_polls: u32,
+    ) -> Result<u32, i64> {
+        let (hi, lo) = ipv6_to_u64_pair(dst_ip);
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: net_op::TCP_CONNECT_V6,
+                user_data: ud,
+                args: [hi, lo, dst_port as u64, max_polls as u64],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe.result as u32)
+        }
+    }
+
+    /// Registers `port` on `net-svc` to passively accept incoming IPv6 (or dual-stack) TCP
+    /// connections, returning the listener port handle on success.
+    pub fn tcp_listen_v6<S: SysRingOps + ?Sized>(
+        &mut self,
+        sys: &mut S,
+        port: u16,
+        v6_only: bool,
+    ) -> Result<u32, i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: net_op::TCP_LISTEN_V6,
+                user_data: ud,
+                args: [port as u64, u64::from(v6_only), 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe.result as u32)
+        }
+    }
+
+    /// Accepts an established incoming IPv6 (or dual-stack) TCP connection on `port`, returning
+    /// `Ok(None)` when no connection is ready (`ERR_AGAIN`).
+    pub fn tcp_accept_v6<S: SysRingOps + ?Sized>(
+        &mut self,
+        sys: &mut S,
+        port: u16,
+        max_polls: u32,
+    ) -> Result<Option<TcpAcceptedV6>, i64> {
+        if self
+            .rpc
+            .slab()
+            .validate_range(
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                TCP_ACCEPTED_V6_WIRE_SIZE as u32,
+            )
+            .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            net_op::TCP_ACCEPT_V6,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            TCP_ACCEPTED_V6_WIRE_SIZE as u32,
+            [port as u64, max_polls as u64, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result == errno::ERR_AGAIN {
+            return Ok(None);
+        }
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+        let mut peer_buf = [0u8; TCP_ACCEPTED_V6_WIRE_SIZE];
+        if !self.rpc.slab().read_into(
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            &mut peer_buf,
+        ) {
+            return Err(errno::ERR_INVAL);
+        }
+        TcpAcceptedV6::decode_peer(cqe.result as u32, &peer_buf)
+            .map(Some)
+            .ok_or(errno::ERR_INVAL)
+    }
+
+    /// Sends an IPv6 UDP datagram from `src_port` to `(dst_ip, dst_port)`.
+    pub fn udp_send_v6<S: SysRingOps + ?Sized>(
+        &mut self,
+        sys: &mut S,
+        dst_ip: [u8; 16],
+        dst_port: u16,
+        src_port: u16,
+        data: &[u8],
+    ) -> Result<usize, i64> {
+        if data.len() > self.rpc.slab().slot_size() as usize {
+            return Err(errno::ERR_INVAL);
+        }
+        if !data.is_empty()
+            && !self
+                .rpc
+                .slab_mut()
+                .write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, data)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let (hi, lo) = ipv6_to_u64_pair(dst_ip);
+        let ports = ((src_port as u64) << 16) | (dst_port as u64);
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            net_op::UDP_SEND_V6,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            data.len() as u32,
+            [hi, lo, ports, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+        Ok(cqe.result as usize)
+    }
+
+    /// Receives an IPv6 UDP datagram addressed to `local_port`, copying payload bytes into `out`.
+    ///
+    /// Returns `Ok(Some((src_ip, src_port, payload_len)))` on arrival, or `Ok(None)` when
+    /// no datagram is pending (`ERR_AGAIN`).
+    pub fn udp_recv_v6<S: SysRingOps + ?Sized>(
+        &mut self,
+        sys: &mut S,
+        local_port: u16,
+        max_polls: u32,
+        out: &mut [u8],
+    ) -> Result<Option<([u8; 16], u16, usize)>, i64> {
+        let slot_cap = self.rpc.slab().slot_size() as usize;
+        if slot_cap <= UDP_RECV_V6_HEADER_SIZE {
+            return Err(errno::ERR_INVAL);
+        }
+        let req_len = (UDP_RECV_V6_HEADER_SIZE + out.len()).min(slot_cap) as u32;
+        if self
+            .rpc
+            .slab()
+            .validate_range(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, req_len)
+            .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            net_op::UDP_RECV_V6,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            req_len,
+            [local_port as u64, max_polls as u64, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result == errno::ERR_AGAIN {
+            return Ok(None);
+        }
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+
+        let total = (cqe.result as usize).min(req_len as usize);
+        if total < UDP_RECV_V6_HEADER_SIZE {
+            return Err(errno::ERR_INVAL);
+        }
+        let mut hdr_bytes = [0u8; UDP_RECV_V6_HEADER_SIZE];
+        if !self.rpc.slab().read_into(
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            &mut hdr_bytes,
+        ) {
+            return Err(errno::ERR_INVAL);
+        }
+        let hdr = UdpRecvHeaderV6::from_bytes(&hdr_bytes).ok_or(errno::ERR_INVAL)?;
+        let avail = total - UDP_RECV_V6_HEADER_SIZE;
+        let copy_len = (hdr.payload_len as usize).min(avail).min(out.len());
+        if copy_len > 0
+            && !self.rpc.slab().read_into(
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET + UDP_RECV_V6_HEADER_SIZE as u32,
+                &mut out[..copy_len],
+            )
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(Some((hdr.src_ip, hdr.src_port, copy_len)))
+    }
+
+    /// Sends an ICMPv6 Echo Request to `dst_ip` and returns the measured round-trip time
+    /// in microseconds (`rtt_us`).
+    pub fn ping6<S: SysRingOps + ?Sized>(
+        &mut self,
+        sys: &mut S,
+        dst_ip: [u8; 16],
+        seq: u16,
+        max_polls: u32,
+    ) -> Result<u64, i64> {
+        let (hi, lo) = ipv6_to_u64_pair(dst_ip);
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: net_op::PING6,
+                user_data: ud,
+                args: [hi, lo, seq as u64, max_polls as u64],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe.result as u64)
+        }
+    }
+
     /// Quiesces the remote VirtIO-Net device, unmaps its IOMMU DMA region, and parks `net-svc`.
     pub fn shutdown_service(&mut self, sys: &mut SystemRing) -> Result<(), i64> {
         let ud = self.rpc.next_user_data();
@@ -2428,5 +3710,611 @@ mod tests {
                 .conn_id,
             9
         );
+    }
+
+    #[test]
+    fn net_policy_presets_port_cidr_and_loopback_enforcement() {
+        let full = NetPolicy::full();
+        assert!(full.allows_connect_v4([93, 184, 216, 34], 443));
+        assert!(full.allows_connect_v4([127, 0, 0, 1], 8080));
+        assert!(full.allows_connect_v6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 443));
+        assert!(full.allows_bind(80));
+        assert!(full.allows_dns());
+        assert!(full.allows_udp(53));
+        assert!(full.allows_icmp_v4([10, 0, 2, 2]));
+        assert!(full.allows_icmp_v6([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+
+        let http_srv = NetPolicy::http_server(&[8080, 8443]);
+        assert!(http_srv.allows_bind(8080));
+        assert!(http_srv.allows_bind(8443));
+        assert!(http_srv.allows_bind_v4(8080));
+        assert!(http_srv.allows_bind_v6(8443));
+        assert!(!http_srv.allows_bind(80));
+        assert!(!http_srv.allows_bind(0));
+        assert!(!http_srv.allows_connect_v4([93, 184, 216, 34], 443));
+        assert!(!http_srv.allows_dns());
+        assert!(!http_srv.allows_udp(53));
+        assert!(!http_srv.allows_icmp_v4([10, 0, 2, 2]));
+
+        let https_only = NetPolicy::outbound_https_only();
+        assert!(https_only.allows_connect_v4([93, 184, 216, 34], 443));
+        assert!(https_only.allows_http_v4([93, 184, 216, 34], 443));
+        assert!(!https_only.allows_connect_v4([93, 184, 216, 34], 80));
+        assert!(!https_only.allows_http_v4([93, 184, 216, 34], 80));
+        // SSRF guard: outbound_https_only lacks NET_CAP_RAW_LOOPBACK.
+        assert!(!https_only.allows_connect_v4([127, 0, 0, 1], 443));
+        assert!(!https_only.allows_connect_v6(
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            443
+        ));
+        assert!(https_only.allows_connect_v6(
+            [0x26, 0x06, 0x28, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            443
+        ));
+        assert!(https_only.allows_dns());
+        assert!(!https_only.allows_udp(443));
+        assert!(!https_only.allows_bind(443));
+
+        // IPv4 CIDR allowlist enforcement.
+        let mut cidr_pol = NetPolicy::full();
+        cidr_pol.allow_cidrs_v4[0] = (u32::from_be_bytes([10, 0, 2, 0]), 24);
+        assert!(cidr_pol.allows_connect_v4([10, 0, 2, 15], 80));
+        assert!(cidr_pol.allows_connect_v4([10, 0, 2, 255], 443));
+        assert!(!cidr_pol.allows_connect_v4([10, 0, 3, 1], 80));
+        assert!(!cidr_pol.allows_connect_v4([93, 184, 216, 34], 443));
+        assert!(cidr_pol.allows_udp_v4([10, 0, 2, 3], 53));
+        assert!(!cidr_pol.allows_udp_v4([8, 8, 8, 8], 53));
+
+        // Socket quota enforcement.
+        let mut quota_pol = NetPolicy::full();
+        quota_pol.max_sockets = 2;
+        assert!(quota_pol.allows_socket_count(0));
+        assert!(quota_pol.allows_socket_count(1));
+        assert!(!quota_pol.allows_socket_count(2));
+    }
+
+    #[test]
+    fn net_policy_attenuate_is_strictly_monotonic() {
+        // 1. Child CANNOT widen flags, ports, CIDRs, or socket quota with NetPolicy::full().
+        let mut parent = NetPolicy::outbound_https_only();
+        parent.allow_cidrs_v4[0] = (u32::from_be_bytes([10, 0, 0, 0]), 8);
+        parent.max_sockets = 4;
+
+        let attempted_widen = parent.attenuate(&NetPolicy::full());
+        assert_eq!(attempted_widen.flags, parent.flags);
+        assert_eq!(attempted_widen.allow_connect_ports, parent.allow_connect_ports);
+        assert_eq!(attempted_widen.allow_cidrs_v4, parent.allow_cidrs_v4);
+        assert_eq!(attempted_widen.max_sockets, 4);
+
+        // 2. Narrowing CIDR (10.0.0.0/8 ∩ 10.0.2.0/24 = 10.0.2.0/24) + narrowing max_sockets.
+        let mut child_mask = NetPolicy::full();
+        child_mask.allow_cidrs_v4[0] = (u32::from_be_bytes([10, 0, 2, 99]), 24);
+        child_mask.max_sockets = 2;
+        let narrowed = parent.attenuate(&child_mask);
+        assert_eq!(narrowed.allow_cidrs_v4[0], (u32::from_be_bytes([10, 0, 2, 0]), 24));
+        assert!(narrowed.allows_connect_v4([10, 0, 2, 2], 443));
+        assert!(!narrowed.allows_connect_v4([10, 0, 3, 2], 443));
+        assert!(!narrowed.allows_connect_v4([10, 0, 2, 2], 80));
+        assert_eq!(narrowed.max_sockets, 2);
+
+        // Attempting to raise max_sockets back to 10 keeps 2.
+        let mut raise_quota = NetPolicy::full();
+        raise_quota.max_sockets = 10;
+        assert_eq!(narrowed.attenuate(&raise_quota).max_sockets, 2);
+
+        // 3. Disjoint port intersection MUST fail closed (never widen to all-zero "any port"!).
+        let mut port80_mask = NetPolicy::full();
+        port80_mask.allow_connect_ports = [80, 0, 0, 0, 0, 0, 0, 0];
+        let disjoint_ports = parent.attenuate(&port80_mask);
+        assert!(!disjoint_ports.allows_connect_v4([10, 0, 2, 2], 80));
+        assert!(!disjoint_ports.allows_connect_v4([10, 0, 2, 2], 443));
+        assert!(!disjoint_ports.allows_connect_v4([10, 0, 2, 2], 22));
+        assert!(!disjoint_ports.allows_udp(53));
+        assert!(!disjoint_ports.allows_http_v4([10, 0, 2, 2], 443));
+
+        // 4. Disjoint bind port intersection MUST fail closed.
+        let srv_a = NetPolicy::http_server(&[8080, 8443]);
+        let srv_b = NetPolicy::http_server(&[9000]);
+        let disjoint_bind = srv_a.attenuate(&srv_b);
+        assert!(!disjoint_bind.allows_bind(8080));
+        assert!(!disjoint_bind.allows_bind(9000));
+        assert!(!disjoint_bind.allows_bind(80));
+
+        // Overlapping bind port intersection keeps ONLY the shared port.
+        let srv_c = NetPolicy::http_server(&[8443, 9000]);
+        let shared_bind = srv_a.attenuate(&srv_c);
+        assert!(shared_bind.allows_bind(8443));
+        assert!(!shared_bind.allows_bind(8080));
+        assert!(!shared_bind.allows_bind(9000));
+
+        // 5. Disjoint CIDR intersection MUST fail closed on IPv4 while preserving IPv6.
+        let mut other_cidr = NetPolicy::full();
+        other_cidr.allow_cidrs_v4[0] = (u32::from_be_bytes([192, 168, 1, 0]), 24);
+        let disjoint_cidr = parent.attenuate(&other_cidr);
+        assert!(!disjoint_cidr.allows_connect_v4([10, 0, 2, 2], 443));
+        assert!(!disjoint_cidr.allows_connect_v4([192, 168, 1, 1], 443));
+        assert!((disjoint_cidr.flags & NET_CAP_IPV4) == 0);
+        assert!(disjoint_cidr.allows_connect_v6(
+            [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            443
+        ));
+    }
+
+    #[test]
+    fn net_policy_and_ipv6_wire_codecs_roundtrip() {
+        let mut policy = NetPolicy::outbound_https_only();
+        policy.allow_bind_ports = [8080, 8443, 0, 0, 0, 0, 0, 0];
+        policy.allow_cidrs_v4 = [
+            (u32::from_be_bytes([10, 0, 2, 0]), 24),
+            (u32::from_be_bytes([198, 51, 100, 0]), 24),
+            (0, 0),
+            (0, 0),
+        ];
+        policy.max_sockets = 12;
+
+        let mut buf = [0u8; NET_POLICY_WIRE_SIZE];
+        assert_eq!(policy.encode(&mut buf), Some(NET_POLICY_WIRE_SIZE));
+        assert_eq!(NetPolicy::decode(&buf), Some(policy));
+        assert_eq!(NetPolicy::decode(&buf[..NET_POLICY_WIRE_SIZE - 1]), None);
+
+        // Corrupt prefix_len > 32 must be rejected on decode.
+        let mut bad_prefix = buf;
+        bad_prefix[4 + 16 + 16 + 4] = 33;
+        assert_eq!(NetPolicy::decode(&bad_prefix), None);
+
+        // Corrupt non-zero IP with prefix_len == 0 must be rejected on decode.
+        let mut bad_zero_prefix = buf;
+        bad_zero_prefix[4 + 16 + 16 + 4] = 0;
+        assert_eq!(NetPolicy::decode(&bad_zero_prefix), None);
+
+        // NetIpv6Info roundtrip.
+        let v6_info = NetIpv6Info {
+            link_local: [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x50, 0x54, 0x00, 0xff, 0xfe, 0x12, 0x34, 0x56],
+            global: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x42],
+            router: [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01],
+            router_mac: [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02],
+            has_global: 1,
+            has_router: 1,
+        };
+        let encoded_v6 = v6_info.to_bytes();
+        assert_eq!(NetIpv6Info::from_bytes(&encoded_v6), Some(v6_info));
+        assert_eq!(v6_info.global_addr(), Some(v6_info.global));
+        assert_eq!(v6_info.router_info(), Some((v6_info.router, v6_info.router_mac)));
+        assert_eq!(NetIpv6Info::from_bytes(&encoded_v6[..32]), None);
+
+        // UdpRecvHeaderV6 roundtrip.
+        let uh6 = UdpRecvHeaderV6 {
+            src_ip: v6_info.global,
+            src_port: 5353,
+            payload_len: 128,
+        };
+        let ubytes = uh6.to_bytes();
+        assert_eq!(UdpRecvHeaderV6::from_bytes(&ubytes), Some(uh6));
+        assert_eq!(UdpRecvHeaderV6::from_bytes(&ubytes[..12]), None);
+
+        // TcpAcceptedV6 peer codec roundtrip.
+        let peer_bytes = TcpAcceptedV6::encode_peer(v6_info.link_local, 49152, true);
+        let acc6 = TcpAcceptedV6::decode_peer(99, &peer_bytes).expect("decode peer");
+        assert_eq!(acc6.conn_id, 99);
+        assert_eq!(acc6.peer_ip, v6_info.link_local);
+        assert_eq!(acc6.peer_port, 49152);
+        assert!(acc6.is_v6);
+        let mut bad_peer = peer_bytes;
+        bad_peer[18] = 2; // invalid bool
+        assert_eq!(TcpAcceptedV6::decode_peer(99, &bad_peer), None);
+
+        // ipv6 u64 pair pack/unpack roundtrip.
+        let (hi, lo) = ipv6_to_u64_pair(v6_info.global);
+        assert_eq!(ipv6_from_u64_pair(hi, lo), v6_info.global);
+    }
+
+    #[test]
+    fn net_service_client_ipv6_and_policy_rpc_loopback() {
+        let mut sys_backing = RingBacking::new();
+        let (sys_prod, mut sys_cons) = sys_backing.split();
+        let mut sys = SystemRing::new(sys_prod);
+
+        let mut peer_backing = RingBacking::new();
+        let (peer_prod, mut peer_cons) = peer_backing.split();
+
+        let mut slab_mem =
+            vec![0u8; (SLAB_SLOT_SIZE * SLAB_SLOT_COUNT) as usize].into_boxed_slice();
+        let slab_base = slab_mem.as_mut_ptr() as usize;
+        let client_slab = unsafe {
+            SlabView::new(
+                slab_base as *mut u8,
+                SLAB_SLOT,
+                SLAB_GEN,
+                SLAB_SLOT_SIZE,
+                SLAB_SLOT_COUNT,
+            )
+        };
+
+        let expected_ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x50, 0x54, 0, 0xff, 0xfe, 0x12, 0x34, 0x56];
+        let expected_glb = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10];
+        let expected_rtr = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01];
+        let expected_aaaa = [0x26, 0x06, 0x28, 0x00, 0x02, 0x20, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0x02];
+
+        let server_thread = thread::spawn(move || {
+            let mut server_slab = unsafe {
+                SlabView::new(
+                    slab_base as *mut u8,
+                    SLAB_SLOT,
+                    SLAB_GEN,
+                    SLAB_SLOT_SIZE,
+                    SLAB_SLOT_COUNT,
+                )
+            };
+            let mut active_policy = NetPolicy::full();
+            let mut udp6_inbox: VecDeque<([u8; 16], u16, u16, Vec<u8>)> = VecDeque::new();
+            let mut v6_listening: Option<(u16, bool)> = None;
+            let mut v6_accepted_once = false;
+
+            loop {
+                peer_cons.clear_notify_on_empty();
+                let mut handled = false;
+                let mut done = false;
+
+                while let Some(sqe) = peer_cons.pop_sqe() {
+                    handled = true;
+                    let reply = match sqe.opcode {
+                        net_op::SET_CLIENT_POLICY => {
+                            let res = match server_slab
+                                .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                                .and_then(NetPolicy::decode)
+                            {
+                                Some(pol) => {
+                                    if sqe.args[0] == NET_POLICY_SELF
+                                        || (sqe.args[1] & NET_POLICY_FLAG_ATTENUATE) != 0
+                                    {
+                                        active_policy = active_policy.attenuate(&pol);
+                                    } else {
+                                        active_policy = pol;
+                                    }
+                                    errno::OK
+                                }
+                                None => errno::ERR_INVAL,
+                            };
+                            Cqe::slab(
+                                sqe.user_data,
+                                res,
+                                0,
+                                sqe.slab_slot,
+                                sqe.slab_gen,
+                                sqe.slot_idx,
+                                0,
+                            )
+                        }
+                        net_op::GET_CLIENT_POLICY => {
+                            let bytes = active_policy.to_bytes();
+                            let res = match server_slab.slot_slice_mut(
+                                sqe.slot_idx,
+                                sqe.slab_offset,
+                                bytes.len() as u32,
+                            ) {
+                                Some(dst) => {
+                                    dst.copy_from_slice(&bytes);
+                                    bytes.len() as i64
+                                }
+                                None => errno::ERR_INVAL,
+                            };
+                            Cqe::slab(
+                                sqe.user_data,
+                                res,
+                                0,
+                                sqe.slab_slot,
+                                sqe.slab_gen,
+                                sqe.slot_idx,
+                                0,
+                            )
+                        }
+                        net_op::IPV6_INFO => {
+                            let info = NetIpv6Info {
+                                link_local: expected_ll,
+                                global: expected_glb,
+                                router: expected_rtr,
+                                router_mac: [0x52, 0x55, 0, 0, 0, 1],
+                                has_global: 1,
+                                has_router: 1,
+                            };
+                            let bytes = info.to_bytes();
+                            let res = match server_slab.slot_slice_mut(
+                                sqe.slot_idx,
+                                sqe.slab_offset,
+                                bytes.len() as u32,
+                            ) {
+                                Some(dst) => {
+                                    dst.copy_from_slice(&bytes);
+                                    bytes.len() as i64
+                                }
+                                None => errno::ERR_INVAL,
+                            };
+                            Cqe::slab(
+                                sqe.user_data,
+                                res,
+                                0,
+                                sqe.slab_slot,
+                                sqe.slab_gen,
+                                sqe.slot_idx,
+                                0,
+                            )
+                        }
+                        net_op::DNS_RESOLVE_AAAA => {
+                            let res = if !active_policy.allows_dns()
+                                || (active_policy.flags & NET_CAP_IPV6) == 0
+                            {
+                                errno::ERR_PERM
+                            } else {
+                                let host = server_slab
+                                    .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                                    .and_then(|b| core::str::from_utf8(b).ok())
+                                    .map(std::string::String::from);
+                                match host.as_deref() {
+                                    Some("v6.cairn.os") => {
+                                        match server_slab.slot_slice_mut(sqe.slot_idx, 0, 16) {
+                                            Some(dst) => {
+                                                dst.copy_from_slice(&expected_aaaa);
+                                                16
+                                            }
+                                            None => errno::ERR_INVAL,
+                                        }
+                                    }
+                                    _ => errno::ERR_INVAL,
+                                }
+                            };
+                            Cqe::slab(
+                                sqe.user_data,
+                                res,
+                                0,
+                                sqe.slab_slot,
+                                sqe.slab_gen,
+                                sqe.slot_idx,
+                                0,
+                            )
+                        }
+                        net_op::TCP_CONNECT_V6 => {
+                            let dst = ipv6_from_u64_pair(sqe.args[0], sqe.args[1]);
+                            let port = sqe.args[2] as u16;
+                            if !active_policy.allows_connect_v6(dst, port) {
+                                Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+                            } else {
+                                Cqe::simple(sqe.user_data, 42, 0)
+                            }
+                        }
+                        net_op::TCP_LISTEN_V6 => {
+                            let port = sqe.args[0] as u16;
+                            let v6_only = sqe.args[1] != 0;
+                            if !active_policy.allows_bind_v6(port) {
+                                Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+                            } else {
+                                v6_listening = Some((port, v6_only));
+                                Cqe::simple(sqe.user_data, port as i64, 0)
+                            }
+                        }
+                        net_op::TCP_ACCEPT_V6 => {
+                            let port = sqe.args[0] as u16;
+                            let res = if v6_listening.map(|(p, _)| p) == Some(port)
+                                && !v6_accepted_once
+                            {
+                                v6_accepted_once = true;
+                                let peer = TcpAcceptedV6::encode_peer(expected_aaaa, 55123, true);
+                                match server_slab.slot_slice_mut(
+                                    sqe.slot_idx,
+                                    sqe.slab_offset,
+                                    TCP_ACCEPTED_V6_WIRE_SIZE as u32,
+                                ) {
+                                    Some(dst) => {
+                                        dst.copy_from_slice(&peer);
+                                        77
+                                    }
+                                    None => errno::ERR_INVAL,
+                                }
+                            } else {
+                                errno::ERR_AGAIN
+                            };
+                            Cqe::slab(
+                                sqe.user_data,
+                                res,
+                                0,
+                                sqe.slab_slot,
+                                sqe.slab_gen,
+                                sqe.slot_idx,
+                                55123,
+                            )
+                        }
+                        net_op::UDP_SEND_V6 => {
+                            let dst = ipv6_from_u64_pair(sqe.args[0], sqe.args[1]);
+                            let src_port = (sqe.args[2] >> 16) as u16;
+                            let dst_port = (sqe.args[2] & 0xFFFF) as u16;
+                            let res = if !active_policy.allows_udp_v6(dst, dst_port) {
+                                errno::ERR_PERM
+                            } else {
+                                let payload = server_slab
+                                    .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                                    .unwrap_or(&[])
+                                    .to_vec();
+                                udp6_inbox.push_back((dst, dst_port, src_port, payload));
+                                sqe.len as i64
+                            };
+                            Cqe::slab(
+                                sqe.user_data,
+                                res,
+                                0,
+                                sqe.slab_slot,
+                                sqe.slab_gen,
+                                sqe.slot_idx,
+                                0,
+                            )
+                        }
+                        net_op::UDP_RECV_V6 => {
+                            let local_port = sqe.args[0] as u16;
+                            let res = if let Some(pos) =
+                                udp6_inbox.iter().position(|(_, _, lp, _)| *lp == local_port)
+                            {
+                                let (sip, sport, _, data) = udp6_inbox.remove(pos).unwrap();
+                                let hdr = UdpRecvHeaderV6 {
+                                    src_ip: sip,
+                                    src_port: sport,
+                                    payload_len: data.len() as u16,
+                                };
+                                let total = UDP_RECV_V6_HEADER_SIZE + data.len();
+                                match server_slab.slot_slice_mut(
+                                    sqe.slot_idx,
+                                    sqe.slab_offset,
+                                    total as u32,
+                                ) {
+                                    Some(dst) => {
+                                        dst[..UDP_RECV_V6_HEADER_SIZE]
+                                            .copy_from_slice(&hdr.to_bytes());
+                                        dst[UDP_RECV_V6_HEADER_SIZE..total]
+                                            .copy_from_slice(&data);
+                                        total as i64
+                                    }
+                                    None => errno::ERR_INVAL,
+                                }
+                            } else {
+                                errno::ERR_AGAIN
+                            };
+                            Cqe::slab(
+                                sqe.user_data,
+                                res,
+                                0,
+                                sqe.slab_slot,
+                                sqe.slab_gen,
+                                sqe.slot_idx,
+                                0,
+                            )
+                        }
+                        net_op::PING6 => {
+                            let dst = ipv6_from_u64_pair(sqe.args[0], sqe.args[1]);
+                            let seq = sqe.args[2] as u16;
+                            if !active_policy.allows_icmp_v6(dst) {
+                                Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+                            } else {
+                                Cqe {
+                                    user_data: sqe.user_data,
+                                    result: 350, // 350 us RTT
+                                    flags: 0,
+                                    aux32: seq as u32,
+                                    aux64: 350,
+                                }
+                            }
+                        }
+                        net_op::SHUTDOWN => {
+                            done = true;
+                            Cqe::simple(sqe.user_data, errno::OK, 0)
+                        }
+                        _ => Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0),
+                    };
+
+                    while peer_cons.push_cqe(reply).is_err() {
+                        peer_cons.flush_cq();
+                        thread::yield_now();
+                    }
+                    if done {
+                        break;
+                    }
+                }
+
+                if handled {
+                    peer_cons.commit_sq();
+                    peer_cons.flush_cq();
+                    if done {
+                        break;
+                    }
+                    continue;
+                }
+                if peer_cons.arm_notify_and_check_empty() {
+                    thread::yield_now();
+                }
+            }
+        });
+
+        let mut client = NetServiceClient::new(peer_prod, client_slab, CapId(45));
+
+        // 1. IPV6_INFO + DNS_RESOLVE_AAAA + PING6
+        let info6 = client.ipv6_info(&mut sys).expect("ipv6_info");
+        assert_eq!(info6.link_local, expected_ll);
+        assert_eq!(info6.global_addr(), Some(expected_glb));
+        assert_eq!(info6.router_info(), Some((expected_rtr, [0x52, 0x55, 0, 0, 0, 1])));
+        assert_eq!(
+            client.dns_resolve_aaaa(&mut sys, "v6.cairn.os", None),
+            Ok(expected_aaaa)
+        );
+        assert_eq!(client.ping6(&mut sys, expected_rtr, 3, 16), Ok(350));
+
+        // 2. TCP_LISTEN_V6 + TCP_ACCEPT_V6 + TCP_CONNECT_V6
+        assert_eq!(client.tcp_listen_v6(&mut sys, 8443, true), Ok(8443));
+        let acc6 = client
+            .tcp_accept_v6(&mut sys, 8443, 4)
+            .expect("tcp_accept_v6")
+            .expect("accepted v6");
+        assert_eq!(acc6.conn_id, 77);
+        assert_eq!(acc6.peer_ip, expected_aaaa);
+        assert_eq!(acc6.peer_port, 55123);
+        assert!(acc6.is_v6);
+        assert_eq!(client.tcp_accept_v6(&mut sys, 8443, 0), Ok(None));
+        assert_eq!(client.tcp_connect_v6(&mut sys, expected_aaaa, 443, 16), Ok(42));
+
+        // 3. UDP_SEND_V6 + UDP_RECV_V6
+        assert_eq!(
+            client.udp_send_v6(&mut sys, expected_aaaa, 5353, 45000, b"hello-v6"),
+            Ok(8)
+        );
+        let mut u6_buf = [0u8; 64];
+        let (sip6, sport6, u6_len) = client
+            .udp_recv_v6(&mut sys, 45000, 0, &mut u6_buf)
+            .expect("udp_recv_v6")
+            .expect("dgram v6");
+        assert_eq!(sip6, expected_aaaa);
+        assert_eq!(sport6, 5353);
+        assert_eq!(&u6_buf[..u6_len], b"hello-v6");
+        assert_eq!(client.udp_recv_v6(&mut sys, 45000, 0, &mut u6_buf), Ok(None));
+
+        // 4. Self-attenuation to outbound_https_only() enforces ERR_PERM and cannot be widened.
+        assert_eq!(client.get_client_policy(&mut sys, NET_POLICY_SELF), Ok(NetPolicy::full()));
+        client
+            .attenuate_self_policy(&mut sys, &NetPolicy::outbound_https_only())
+            .expect("self-attenuate");
+        assert_eq!(
+            client.get_client_policy(&mut sys, NET_POLICY_SELF),
+            Ok(NetPolicy::outbound_https_only())
+        );
+        // Attempting to self-widen back to full() is a no-op (monotonic).
+        client
+            .attenuate_self_policy(&mut sys, &NetPolicy::full())
+            .expect("monotonic no-op");
+        assert_eq!(
+            client.get_client_policy(&mut sys, NET_POLICY_SELF),
+            Ok(NetPolicy::outbound_https_only())
+        );
+
+        // Allowed under outbound_https_only:
+        assert_eq!(client.tcp_connect_v6(&mut sys, expected_aaaa, 443, 16), Ok(42));
+        assert_eq!(
+            client.dns_resolve_aaaa(&mut sys, "v6.cairn.os", None),
+            Ok(expected_aaaa)
+        );
+        // Denied under outbound_https_only -> ERR_PERM:
+        assert_eq!(
+            client.tcp_connect_v6(&mut sys, expected_aaaa, 80, 16),
+            Err(errno::ERR_PERM)
+        );
+        assert_eq!(
+            client.tcp_listen_v6(&mut sys, 8080, false),
+            Err(errno::ERR_PERM)
+        );
+        assert_eq!(
+            client.udp_send_v6(&mut sys, expected_aaaa, 443, 45000, b"blocked"),
+            Err(errno::ERR_PERM)
+        );
+        assert_eq!(
+            client.ping6(&mut sys, expected_rtr, 4, 16),
+            Err(errno::ERR_PERM)
+        );
+
+        client.shutdown_service(&mut sys).expect("shutdown");
+        server_thread.join().expect("server thread panicked");
+        while sys_cons.pop_sqe().is_some() {}
     }
 }

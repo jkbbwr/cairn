@@ -8,5 +8,9 @@ supervisor init tier=system {
     service blk0   elf=blk-svc    tier=system quota=4M match=pci:1af4:1042 restart=on-fault
     service store0 elf=store-svc  tier=system quota=8M restart=on-fault
     service net0   elf=net-svc    tier=system quota=8M restart=on-fault
+    service vault0 elf=vault-svc  tier=system quota=4M restart=on-fault
+    service pty0   elf=pty-svc    tier=system quota=4M restart=on-fault
+    service usb0   elf=usb-svc    tier=system quota=8M match=pci:class:0c0330 restart=on-fault
+    service hid0   elf=hid-svc    tier=system quota=4M restart=on-fault
     service fb0    elf=fb-svc     tier=system quota=32M match=pci:1af4:1050 restart=on-fault
 }

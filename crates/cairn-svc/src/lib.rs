@@ -42,6 +42,8 @@ pub const SVC_OP_DESCRIBE: u16 = 0xFFFF;
 pub mod blk;
 pub mod broker;
 pub mod fb;
+#[cfg(feature = "alloc")]
+pub mod fs;
 pub mod net;
 pub mod proc;
 pub mod pty;
@@ -60,6 +62,14 @@ pub use blk::{
 pub use broker::{
     BROKER_NAME_MAX, BROKER_PROTO_MAX, BROKER_RECORD_SIZE, BROKER_SHUTDOWN_MARKER,
     BrokerClient, BrokerRecord, broker_op,
+};
+#[cfg(feature = "alloc")]
+pub use fs::{
+    DirCapTable, Ext4Mount, FS_MAX_STAGED_WRITE_BYTES, FS_REQ_SLOT_IDX, FS_RESP_SLOT_IDX,
+    FS_STAT_WIRE_SIZE, FS_SVC_PROTOCOL, FS_SVC_SHUTDOWN_MARKER, FS_WRITE_SMALL_MAX, FsDirEntry,
+    FsKind, FsRouter, FsServiceClient, FsStat, MOUNTS_STORE_KIND, MOUNTS_STORE_NAME,
+    MOUNTS_STORE_OWNER, MOUNTS_STORE_SCHEMA, MountInfo, MountSpec, MountsConfError,
+    format_mounts_conf, fs_op, parse_mounts_conf,
 };
 pub use net::{
     HTTP_FLAG_INSECURE, HTTP_FLAG_TLS, MAX_NET_CLIENTS, NET_CLIENT_CHILD_STRIDE,

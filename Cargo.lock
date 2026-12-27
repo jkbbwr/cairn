@@ -117,6 +117,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-fs-svc"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-ext4",
+ "cairn-fs",
+ "cairn-rt",
+ "cairn-std",
+ "cairn-svc",
+]
+
+[[package]]
 name = "cairn-gpu"
 version = "0.1.0"
 dependencies = [
@@ -371,6 +383,7 @@ version = "0.1.0"
 dependencies = [
  "cairn-abi",
  "cairn-crypto",
+ "cairn-ext4",
  "cairn-fs",
  "cairn-rt",
  "cairn-store",

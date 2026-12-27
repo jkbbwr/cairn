@@ -21,7 +21,10 @@ use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, TarArchive, spawn_elf_fr
 use cairn_store::CairnStore;
 use cairn_svc::fb::FbServiceClient;
 use cairn_svc::proc::EXIT_INTERRUPTED;
+use cairn_svc::pty::PtyClient;
 use cairn_svc::store_svc::StoreServiceClient;
+use cairn_svc::usb::UsbServiceClient;
+use cairn_svc::vault::VaultClient;
 use cairn_svc::{
     BrokerClient, LAUNCH_SLAB_SLOT_IDX, LaunchProp, LaunchPropValue, LifecycleEvent,
     NetServiceClient, TtyServiceClient, encode_launch_block_with_props,
@@ -152,6 +155,14 @@ pub(crate) struct InitShellHost {
     pub(crate) store_ep: Option<(CapId, u32)>,
     pub(crate) net_svc: Option<(NetServiceClient, CapId, CapId)>,
     pub(crate) net_ep: Option<(CapId, u32)>,
+    pub(crate) vault_svc: Option<(VaultClient, CapId, CapId)>,
+    pub(crate) vault_ep: Option<(CapId, u32)>,
+    pub(crate) pty_svc: Option<(PtyClient, CapId, CapId)>,
+    pub(crate) pty_ep: Option<(CapId, u32)>,
+    pub(crate) usb_svc: Option<(UsbServiceClient, CapId, CapId)>,
+    pub(crate) usb_ep: Option<(CapId, u32)>,
+    pub(crate) hid_svc: Option<(CapId, CapId, u32)>,
+    pub(crate) hid_ep: Option<(CapId, u32)>,
     pub(crate) fb_svc: Option<(FbServiceClient, CapId, CapId, FbChannelMeta)>,
     pub(crate) fb_ep: Option<(CapId, u32)>,
     pub(crate) blk: Option<(VirtioBlkDriver, FatVolume)>,
@@ -208,6 +219,14 @@ impl InitShellHost {
             store_ep: None,
             net_svc: None,
             net_ep: None,
+            vault_svc: None,
+            vault_ep: None,
+            pty_svc: None,
+            pty_ep: None,
+            usb_svc: None,
+            usb_ep: None,
+            hid_svc: None,
+            hid_ep: None,
             fb_svc: None,
             fb_ep: None,
             blk: None,

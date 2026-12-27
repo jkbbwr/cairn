@@ -44,6 +44,7 @@ members = [
     "userspace/sh",
     "userspace/stone",
     "userspace/store-svc",
+    "userspace/fs-svc",
     "userspace/vault-svc",
     "userspace/pty-svc",
     "userspace/usb-svc",

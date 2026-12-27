@@ -5,10 +5,19 @@ use alloc::vec::Vec;
 
 use cairn_ext4::Ext4Volume;
 use cairn_fs::{SECTOR_SIZE, VirtioBlkDriver};
+use cairn_net::tls::{
+    Ed25519Signer, Tls13Client, Tls13Server, ed25519_verify,
+    generate_default_self_signed_ed25519_cert,
+};
 use cairn_sh::parse_boot_tree;
 use cairn_std::TarArchive;
 use cairn_store::CairnStore;
+use cairn_svc::pty::PtyClient;
 use cairn_svc::store_svc::{StoreServiceClient, decode_kv_pair};
+use cairn_svc::usb::{
+    USB_CLASS_ANY, USB_CLASS_MASK_HID, UsbInterfaceInfo, UsbServiceClient,
+};
+use cairn_svc::vault::{VaultClient, VaultKeyKind};
 use cairn_svc::{
     BlkServiceClient, BrokerClient, BrokerRecord, NetServiceClient, TtyServiceClient, WireReader,
 };
@@ -20,15 +29,18 @@ use cairn_test::{
 use super::{spawn_elf_from_initrd, strip_ansi};
 use crate::proc_host::{CaptureProcIo, EscrowGrantReq, push_proc_cqe, run_proc_program};
 use crate::supervisor::{
-    create_consumer_ring, create_producer_ring, ensure_dma_buffer_at, unmap_peer_ring,
+    attach_usb_direct_client, create_consumer_ring, create_endpoint, create_producer_ring,
+    detach_usb_direct_client, ensure_dma_buffer_at, unmap_peer_ring,
 };
 use crate::{
     BLK_ATTACH_NVME_FLAG, BLK_SVC_RING_VA, BLK1_BAR_VA, BLK1_DMA_VA, BLK1_IOVA, BLK2_BAR_VA,
     BLK2_DMA_VA, BLK2_IOVA, BROKER_RING_VA, CAP_BLK_SVC_QUOTA, CAP_BROKER_QUOTA,
-    CAP_EXEC_TEST_QUOTA, CAP_NET_SVC_QUOTA, CAP_RESTART_PROBE_QUOTA, CAP_SH_TEST_QUOTA,
-    CAP_STORE_SEALED_MAP, CAP_STORE_SVC_QUOTA, CAP_TTY_SVC_QUOTA, CHILD_DOMAIN_QUOTA_BYTES,
+    CAP_EXEC_TEST_QUOTA, CAP_HID_SVC_QUOTA, CAP_NET_SVC_QUOTA, CAP_PTY_SVC_QUOTA,
+    CAP_RESTART_PROBE_QUOTA, CAP_SH_TEST_QUOTA, CAP_STORE_SEALED_MAP, CAP_STORE_SVC_QUOTA,
+    CAP_TTY_SVC_QUOTA, CAP_USB_SVC_QUOTA, CAP_VAULT_SVC_QUOTA, CHILD_DOMAIN_QUOTA_BYTES,
     FAULT_PROBE_PAGER_VA, FAULT_PROBE_SUCCESS_MARKER, MAX_FAULT_POLL_ITERS, NET_SVC_RING_VA,
-    PAGER_COOKIE, SH_RING_VA, STORE_SVC_RING_VA, TTY_SVC_RING_VA, bump_ud,
+    PAGER_COOKIE, PTY_SVC_RING_VA, SH_RING_VA, STORE_SVC_RING_VA, TTY_SVC_RING_VA,
+    USB_SVC_RING_VA, VAULT_SVC_RING_VA, bump_ud,
 };
 
 pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
@@ -60,11 +72,34 @@ pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
         .children
         .iter()
         .any(|c| c.name == "net0" && matches!(c.elf.as_deref(), Some("net-svc" | "net-svc.elf")));
+    let has_vault0 = root.children.iter().any(|c| {
+        c.name == "vault0" && matches!(c.elf.as_deref(), Some("vault-svc" | "vault-svc.elf"))
+    });
+    let has_pty0 = root
+        .children
+        .iter()
+        .any(|c| c.name == "pty0" && matches!(c.elf.as_deref(), Some("pty-svc" | "pty-svc.elf")));
+    let has_usb0 = root.children.iter().any(|c| {
+        c.name == "usb0"
+            && matches!(c.elf.as_deref(), Some("usb-svc" | "usb-svc.elf"))
+            && c.pci_match.as_deref() == Some("pci:class:0c0330")
+    });
+    let has_hid0 = root
+        .children
+        .iter()
+        .any(|c| c.name == "hid0" && matches!(c.elf.as_deref(), Some("hid-svc" | "hid-svc.elf")));
     cairn_check!(has_broker, "boot.tree missing broker (broker-svc) service");
     cairn_check!(has_tty0, "boot.tree missing tty0 (tty-svc) service");
     cairn_check!(has_blk0, "boot.tree missing blk0 (blk-svc) service");
     cairn_check!(has_store0, "boot.tree missing store0 (store-svc) service");
     cairn_check!(has_net0, "boot.tree missing net0 (net-svc) service");
+    cairn_check!(has_vault0, "boot.tree missing vault0 (vault-svc) service");
+    cairn_check!(has_pty0, "boot.tree missing pty0 (pty-svc) service");
+    cairn_check!(
+        has_usb0,
+        "boot.tree missing usb0 (usb-svc, match=pci:class:0c0330) service"
+    );
+    cairn_check!(has_hid0, "boot.tree missing hid0 (hid-svc) service");
 
     // 2. Spawn out-of-process tty-svc.elf over SPSC ring + shared slab & exercise ATTACH_IRQ + DESCRIBE + WRITE + SHUTDOWN.
     let (prod, slab, db_cap, ep_cap, _ep_id) = {
@@ -1702,6 +1737,609 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
                 && text.contains("frame1 dirty=")
                 && text.contains("checksum=0x"),
             "term --demo stdout missing expected geometry/dirty-rect/checksum output"
+        );
+    }
+
+    Ok(())
+}
+
+pub(super) fn test_vault_pty_usb_hid_and_tls_services(
+    ctx: &mut TestCtx<'_>,
+    archive: TarArchive<'_>,
+) -> Result<(), &'static str> {
+    let console_slab = ctx.slab();
+
+    // 1. Out-of-process `vault-svc` (`cairn.vault.v1`): locked fail-closed, passphrase init,
+    //    Ed25519 keygen + sign + verify oracle, seal/unseal AAD roundtrip, lock/unlock, shutdown.
+    {
+        let (prod, slab, db_cap, ep_cap, _ep_id) = {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            create_producer_ring(sys, next_ud, VAULT_SVC_RING_VA)
+                .map_err(|_| "OP_RING_CREATE(vault-svc producer) failed")?
+        };
+        let vq = match ctx.quota_split(
+            CapId::SELF_QUOTA,
+            CHILD_DOMAIN_QUOTA_BYTES,
+            CAP_VAULT_SVC_QUOTA,
+        ) {
+            Ok(cap) => cap,
+            Err(_) => {
+                let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, VAULT_SVC_RING_VA);
+                return Err("splitting vault-svc child quota failed");
+            }
+        };
+        cairn_check_eq!(vq, CAP_VAULT_SVC_QUOTA, "unexpected vault-svc quota slot");
+
+        let vault_cap = match spawn_elf_from_initrd(
+            ctx,
+            archive,
+            "vault-svc",
+            CAP_VAULT_SVC_QUOTA,
+            TrustTier::System,
+            ep_cap,
+            spawn_role::IPC_CONSUMER,
+        ) {
+            Ok(cap) => cap,
+            Err(e) => {
+                let _ = ctx.cap_revoke(CAP_VAULT_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, VAULT_SVC_RING_VA);
+                return Err(e);
+            }
+        };
+
+        let mut vault = VaultClient::new(prod, slab, db_cap);
+        let vault_res: Result<(), &'static str> = (|| {
+            let mut desc_buf = [0u8; 512];
+            let desc_len = vault
+                .describe(ctx.sys(), &mut desc_buf)
+                .map_err(|_| "vault-svc SVC_OP_DESCRIBE failed")?;
+            let desc = core::str::from_utf8(&desc_buf[..desc_len])
+                .map_err(|_| "vault-svc describe not UTF-8")?;
+            cairn_check!(
+                desc.contains("vault-svc") && desc.contains("cairn.vault.v1"),
+                "vault-svc describe missing service/protocol fields"
+            );
+
+            let st0 = vault
+                .status(ctx.sys())
+                .map_err(|_| "vault-svc initial STATUS failed")?;
+            cairn_check!(
+                !st0.is_initialized() && !st0.is_unlocked(),
+                "fresh vault-svc must start uninitialized & locked"
+            );
+
+            // Fail-closed check while locked.
+            let mut tmp_pk = [0u8; 32];
+            cairn_check_eq!(
+                vault.generate_key(ctx.sys(), VaultKeyKind::Ed25519, "locked", &mut tmp_pk),
+                Err(errno::ERR_PERM),
+                "vault-svc must deny GENERATE_KEY while locked"
+            );
+
+            // Fast CI Argon2id parameters (256 KiB, t=1, lanes=1) for deterministic TCG timing.
+            let pass = b"cairn-ci-vault-passphrase";
+            vault
+                .init_passphrase(ctx.sys(), pass, 256, 1, 1)
+                .map_err(|_| "vault-svc INIT_PASSPHRASE failed")?;
+            let st1 = vault
+                .status(ctx.sys())
+                .map_err(|_| "vault-svc STATUS after init failed")?;
+            cairn_check!(
+                st1.is_initialized() && st1.is_unlocked(),
+                "vault-svc must be initialized & unlocked after INIT_PASSPHRASE"
+            );
+
+            // Ed25519 keygen + signing oracle + verify (private key never leaves vault-svc).
+            let mut pubkey = [0u8; 32];
+            let (key_id, pk_len) = vault
+                .generate_key(ctx.sys(), VaultKeyKind::Ed25519, "ci-ed25519", &mut pubkey)
+                .map_err(|_| "vault-svc GENERATE_KEY(Ed25519) failed")?;
+            cairn_check!(key_id != 0, "vault-svc returned zero key_id");
+            cairn_check_eq!(pk_len, 32, "Ed25519 public key length must be 32");
+
+            let msg = b"cairn-vault-svc-ed25519-oracle-check";
+            let sig = vault
+                .sign_ed25519(ctx.sys(), key_id, "", msg)
+                .map_err(|_| "vault-svc SIGN_ED25519 failed")?;
+            cairn_check!(
+                ed25519_verify(&pubkey, msg, &sig),
+                "Ed25519 oracle signature failed verification"
+            );
+            cairn_check!(
+                !ed25519_verify(&pubkey, b"tampered-message", &sig),
+                "Ed25519 oracle signature unexpectedly verified tampered message"
+            );
+
+            // Authenticated secret seal / unseal roundtrip + AAD binding check.
+            let aad = b"ci-secret-scope";
+            let secret = b"cairn-top-secret-material-42";
+            let mut sealed = [0u8; 256];
+            let sealed_len = vault
+                .seal_secret(ctx.sys(), aad, secret, &mut sealed)
+                .map_err(|_| "vault-svc SEAL_SECRET failed")?;
+            cairn_check!(sealed_len > secret.len(), "sealed blob missing nonce/tag");
+
+            let mut plain = [0u8; 256];
+            let plain_len = vault
+                .unseal_secret(ctx.sys(), aad, &sealed[..sealed_len], &mut plain)
+                .map_err(|_| "vault-svc UNSEAL_SECRET failed")?;
+            cairn_check_eq!(
+                &plain[..plain_len],
+                secret.as_slice(),
+                "vault-svc unsealed plaintext mismatch"
+            );
+            cairn_check!(
+                vault
+                    .unseal_secret(ctx.sys(), b"wrong-aad", &sealed[..sealed_len], &mut plain)
+                    .is_err(),
+                "vault-svc UNSEAL_SECRET must reject mismatched AAD"
+            );
+
+            // Lock (volatile zeroization) + unlock roundtrip.
+            vault.lock(ctx.sys()).map_err(|_| "vault-svc LOCK failed")?;
+            let st_locked = vault
+                .status(ctx.sys())
+                .map_err(|_| "vault-svc STATUS after lock failed")?;
+            cairn_check!(
+                !st_locked.is_unlocked(),
+                "vault-svc must report locked after LOCK"
+            );
+            vault
+                .unlock_passphrase(ctx.sys(), pass)
+                .map_err(|_| "vault-svc UNLOCK_PASSPHRASE failed")?;
+            let st_unlocked = vault
+                .status(ctx.sys())
+                .map_err(|_| "vault-svc STATUS after unlock failed")?;
+            cairn_check!(
+                st_unlocked.is_unlocked() && st_unlocked.key_count == 1,
+                "vault-svc must be unlocked with 1 persisted key"
+            );
+
+            vault
+                .shutdown_service(ctx.sys())
+                .map_err(|_| "vault-svc SHUTDOWN failed")?;
+            Ok(())
+        })();
+
+        let _ = ctx.cap_revoke(vault_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(CAP_VAULT_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+        {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, VAULT_SVC_RING_VA);
+        }
+        vault_res?;
+    }
+
+    // 2. Out-of-process `pty-svc` (`cairn.pty.v1`): pair open, token role isolation,
+    //    master<->slave cooked CR->LF / ONLCR roundtrip, window resize epoch, close, shutdown.
+    {
+        let (prod, slab, db_cap, ep_cap, _ep_id) = {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            create_producer_ring(sys, next_ud, PTY_SVC_RING_VA)
+                .map_err(|_| "OP_RING_CREATE(pty-svc producer) failed")?
+        };
+        let pq = match ctx.quota_split(
+            CapId::SELF_QUOTA,
+            CHILD_DOMAIN_QUOTA_BYTES,
+            CAP_PTY_SVC_QUOTA,
+        ) {
+            Ok(cap) => cap,
+            Err(_) => {
+                let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, PTY_SVC_RING_VA);
+                return Err("splitting pty-svc child quota failed");
+            }
+        };
+        cairn_check_eq!(pq, CAP_PTY_SVC_QUOTA, "unexpected pty-svc quota slot");
+
+        let pty_cap = match spawn_elf_from_initrd(
+            ctx,
+            archive,
+            "pty-svc",
+            CAP_PTY_SVC_QUOTA,
+            TrustTier::System,
+            ep_cap,
+            spawn_role::IPC_CONSUMER,
+        ) {
+            Ok(cap) => cap,
+            Err(e) => {
+                let _ = ctx.cap_revoke(CAP_PTY_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, PTY_SVC_RING_VA);
+                return Err(e);
+            }
+        };
+
+        let mut pty = PtyClient::new(prod, slab, db_cap);
+        let pty_res: Result<(), &'static str> = (|| {
+            let mut desc_buf = [0u8; 512];
+            let desc_len = pty
+                .describe(ctx.sys(), &mut desc_buf)
+                .map_err(|_| "pty-svc SVC_OP_DESCRIBE failed")?;
+            let desc = core::str::from_utf8(&desc_buf[..desc_len])
+                .map_err(|_| "pty-svc describe not UTF-8")?;
+            cairn_check!(
+                desc.contains("pty-svc") && desc.contains("cairn.pty.v1"),
+                "pty-svc describe missing service/protocol fields"
+            );
+
+            let pair = pty
+                .open(ctx.sys(), 80, 24)
+                .map_err(|_| "pty-svc OPEN(80x24) failed")?;
+            cairn_check!(pair.pty_id != 0, "pty-svc returned zero pty_id");
+            cairn_check!(
+                pair.master_token != 0 && pair.slave_token != 0 && pair.master_token != pair.slave_token,
+                "pty-svc master/slave capability tokens invalid"
+            );
+
+            // Role separation check: slave token cannot write master side.
+            cairn_check_eq!(
+                pty.master_write(ctx.sys(), pair.pty_id, pair.slave_token, b"bad"),
+                Err(errno::ERR_PERM),
+                "pty-svc must reject slave_token on MASTER_WRITE"
+            );
+
+            // Master -> Slave cooked input (CR -> LF).
+            let w1 = pty
+                .master_write(ctx.sys(), pair.pty_id, pair.master_token, b"hello\r")
+                .map_err(|_| "pty-svc MASTER_WRITE failed")?;
+            cairn_check_eq!(w1, 6, "pty-svc MASTER_WRITE short count");
+            let mut sbuf = [0u8; 32];
+            let r1 = pty
+                .slave_read(ctx.sys(), pair.pty_id, pair.slave_token, &mut sbuf)
+                .map_err(|_| "pty-svc SLAVE_READ failed")?;
+            cairn_check_eq!(
+                &sbuf[..r1],
+                b"hello\n".as_slice(),
+                "pty-svc slave_read CR->LF mismatch"
+            );
+
+            // Slave -> Master ONLCR output (LF -> CRLF).
+            let w2 = pty
+                .slave_write(ctx.sys(), pair.pty_id, pair.slave_token, b"world\n")
+                .map_err(|_| "pty-svc SLAVE_WRITE failed")?;
+            cairn_check_eq!(w2, 6, "pty-svc SLAVE_WRITE short count");
+            let mut mbuf = [0u8; 32];
+            let r2 = pty
+                .master_read(ctx.sys(), pair.pty_id, pair.master_token, &mut mbuf)
+                .map_err(|_| "pty-svc MASTER_READ failed")?;
+            cairn_check_eq!(
+                &mbuf[..r2],
+                b"world\r\n".as_slice(),
+                "pty-svc master_read ONLCR mismatch"
+            );
+
+            // Window resize + GET_STATE verification.
+            let epoch = pty
+                .resize(ctx.sys(), pair.pty_id, pair.master_token, 120, 40)
+                .map_err(|_| "pty-svc RESIZE(120x40) failed")?;
+            cairn_check_eq!(epoch, 1, "pty-svc RESIZE expected epoch == 1");
+            let st = pty
+                .get_state(ctx.sys(), pair.pty_id, pair.slave_token)
+                .map_err(|_| "pty-svc GET_STATE failed")?;
+            cairn_check_eq!(st.cols, 120, "pty-svc cols mismatch after RESIZE");
+            cairn_check_eq!(st.rows, 40, "pty-svc rows mismatch after RESIZE");
+            cairn_check_eq!(st.resize_epoch, 1, "pty-svc resize_epoch mismatch");
+
+            pty.close(ctx.sys(), pair.pty_id, pair.master_token)
+                .map_err(|_| "pty-svc CLOSE(master) failed")?;
+            pty.close(ctx.sys(), pair.pty_id, pair.slave_token)
+                .map_err(|_| "pty-svc CLOSE(slave) failed")?;
+            pty.shutdown_service(ctx.sys())
+                .map_err(|_| "pty-svc SHUTDOWN failed")?;
+            Ok(())
+        })();
+
+        let _ = ctx.cap_revoke(pty_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(CAP_PTY_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+        {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, PTY_SVC_RING_VA);
+        }
+        pty_res?;
+    }
+
+    // 3. Out-of-process `usb-svc` (`cairn.usb.v1`) xHCI probe behind native hardware IOMMU
+    //    + live `hid-svc` (`cairn.hid.v1`) CapEndpoint attach and HID device claim (`usb-kbd`, `usb-tablet`).
+    {
+        let (prod, slab, db_cap, usb_ep_cap, _usb_ep_id) = {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            create_producer_ring(sys, next_ud, USB_SVC_RING_VA)
+                .map_err(|_| "OP_RING_CREATE(usb-svc producer) failed")?
+        };
+        let uq = match ctx.quota_split(
+            CapId::SELF_QUOTA,
+            CHILD_DOMAIN_QUOTA_BYTES,
+            CAP_USB_SVC_QUOTA,
+        ) {
+            Ok(cap) => cap,
+            Err(_) => {
+                let _ = ctx.cap_revoke(usb_ep_cap, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, USB_SVC_RING_VA);
+                return Err("splitting usb-svc child quota failed");
+            }
+        };
+        cairn_check_eq!(uq, CAP_USB_SVC_QUOTA, "unexpected usb-svc quota slot");
+
+        let usb_cap = match spawn_elf_from_initrd(
+            ctx,
+            archive,
+            "usb-svc",
+            CAP_USB_SVC_QUOTA,
+            TrustTier::System,
+            usb_ep_cap,
+            spawn_role::IPC_CONSUMER,
+        ) {
+            Ok(cap) => cap,
+            Err(e) => {
+                let _ = ctx.cap_revoke(CAP_USB_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(usb_ep_cap, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, USB_SVC_RING_VA);
+                return Err(e);
+            }
+        };
+
+        let mut usb = UsbServiceClient::new(prod, slab, db_cap);
+        let usb_hid_res: Result<(), &'static str> = (|| {
+            let mut desc_buf = [0u8; 512];
+            let desc_len = usb
+                .describe(ctx.sys(), &mut desc_buf)
+                .map_err(|_| "usb-svc SVC_OP_DESCRIBE failed")?;
+            let desc = core::str::from_utf8(&desc_buf[..desc_len])
+                .map_err(|_| "usb-svc describe not UTF-8")?;
+            cairn_check!(
+                desc.contains("usb-svc") && desc.contains("cairn.usb.v1"),
+                "usb-svc describe missing service/protocol fields"
+            );
+            cairn_check!(
+                desc.contains("SMMUv3") || desc.contains("VT-d") || desc.contains("RISC-V"),
+                "usb-svc did not attach behind native hardware IOMMU"
+            );
+
+            // Verify QEMU qemu-xhci root hub enumerated both usb-kbd and usb-tablet HID interfaces.
+            let mut ifaces = [UsbInterfaceInfo::default(); 16];
+            let total_ifaces = usb
+                .enum_interfaces(ctx.sys(), USB_CLASS_ANY, &mut ifaces)
+                .map_err(|_| "usb-svc ENUM_INTERFACES failed")?;
+            let hid_count = ifaces[..total_ifaces]
+                .iter()
+                .filter(|i| i.class == 0x03)
+                .count();
+            cairn_check!(
+                hid_count >= 2,
+                "usb-svc expected >= 2 USB HID interfaces (usb-kbd + usb-tablet)"
+            );
+
+            // Attach isolated `hid-svc` over a class-0x03 CapEndpoint to `usb-svc`.
+            let (hid_ep_cap, _hid_ep_id) = {
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                create_endpoint(sys, next_ud).map_err(|_| "OP_ENDPOINT_CREATE(hid-svc) failed")?
+            };
+            let client_slot = {
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                match attach_usb_direct_client(
+                    sys,
+                    next_ud,
+                    &mut usb,
+                    usb_ep_cap,
+                    hid_ep_cap,
+                    USB_CLASS_MASK_HID,
+                ) {
+                    Ok(slot) => slot,
+                    Err(_) => {
+                        let _ = ctx.cap_revoke(hid_ep_cap, sqe_flags::FORCE_CASCADE);
+                        return Err("usb-svc ATTACH_CLIENT(hid-svc) failed");
+                    }
+                }
+            };
+
+            if ctx
+                .quota_split(
+                    CapId::SELF_QUOTA,
+                    CHILD_DOMAIN_QUOTA_BYTES,
+                    CAP_HID_SVC_QUOTA,
+                )
+                .is_err()
+            {
+                let _ = detach_usb_direct_client(ctx.sys(), &mut usb, client_slot);
+                let _ = ctx.cap_revoke(hid_ep_cap, sqe_flags::FORCE_CASCADE);
+                return Err("splitting hid-svc child quota failed");
+            }
+
+            let hid_cap = match spawn_elf_from_initrd(
+                ctx,
+                archive,
+                "hid-svc",
+                CAP_HID_SVC_QUOTA,
+                TrustTier::System,
+                hid_ep_cap,
+                spawn_role::IPC_PRODUCER,
+            ) {
+                Ok(cap) => cap,
+                Err(e) => {
+                    let _ = ctx.cap_revoke(CAP_HID_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+                    let _ = detach_usb_direct_client(ctx.sys(), &mut usb, client_slot);
+                    let _ = ctx.cap_revoke(hid_ep_cap, sqe_flags::FORCE_CASCADE);
+                    return Err(e);
+                }
+            };
+
+            // Wait for `hid-svc` to discover and exclusively claim the USB HID interfaces.
+            let mut claimed_hids = 0usize;
+            for _ in 0..40_000 {
+                let mut polled = [UsbInterfaceInfo::default(); 16];
+                if let Ok(n) = usb.enum_interfaces(ctx.sys(), 0x03, &mut polled) {
+                    claimed_hids = polled[..n].iter().filter(|i| i.claimed != 0).count();
+                    if claimed_hids >= 2 {
+                        break;
+                    }
+                }
+                let _ = ctx.sys().yield_now();
+            }
+
+            // Tear down `hid-svc` and verify `usb-svc` releases its claims on detach.
+            let _ = ctx.cap_revoke(hid_cap, sqe_flags::FORCE_CASCADE);
+            let detach_ok = detach_usb_direct_client(ctx.sys(), &mut usb, client_slot).is_ok();
+            let _ = ctx.cap_revoke(hid_ep_cap, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(CAP_HID_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+
+            cairn_check!(
+                claimed_hids >= 2,
+                "hid-svc failed to discover and claim >= 2 USB HID interfaces"
+            );
+            cairn_check!(detach_ok, "usb-svc DETACH_CLIENT(hid-svc) failed");
+
+            let mut after = [UsbInterfaceInfo::default(); 16];
+            let n_after = usb
+                .enum_interfaces(ctx.sys(), 0x03, &mut after)
+                .map_err(|_| "usb-svc post-detach ENUM_INTERFACES failed")?;
+            cairn_check!(
+                after[..n_after].iter().all(|i| i.claimed == 0),
+                "usb-svc retained stale HID claims after DETACH_CLIENT"
+            );
+
+            usb.shutdown(ctx.sys())
+                .map_err(|_| "usb-svc SHUTDOWN failed")?;
+            Ok(())
+        })();
+
+        let _ = ctx.cap_revoke(usb_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(usb_ep_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(CAP_USB_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+        {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, USB_SVC_RING_VA);
+        }
+        usb_hid_res?;
+    }
+
+    // 4. `sshd` ELF presence + `httpd --help` (`--tls`) standalone binary check + live
+    //    pinned Ed25519 TLS 1.3 handshake and encrypted application-data roundtrip.
+    {
+        let sshd_elf = archive
+            .find("sshd")
+            .or_else(|| archive.find("sshd.elf"))
+            .ok_or("missing sshd ELF in initrd.tar")?;
+        cairn_check!(
+            sshd_elf.len() >= 64 && &sshd_elf[..4] == b"\x7fELF",
+            "sshd initrd entry is not a valid ELF64 binary"
+        );
+
+        let httpd_elf = archive
+            .find("httpd")
+            .or_else(|| archive.find("httpd.elf"))
+            .ok_or("missing httpd ELF in initrd.tar")?;
+        let mut httpd_out = Vec::new();
+        let httpd_res = {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            let mut io = CaptureProcIo {
+                capture_stdout: Some(&mut httpd_out),
+                console_slab,
+                store: None,
+                ext4: None,
+                fat: None,
+            };
+            run_proc_program(
+                sys,
+                next_ud,
+                httpd_elf,
+                &["--help"],
+                &[],
+                CAP_EXEC_TEST_QUOTA,
+                TrustTier::User,
+                false,
+                &mut io,
+            )
+            .map_err(|_| "launching httpd --help failed")?
+        };
+        cairn_check!(
+            !httpd_res.faulted && !httpd_res.timed_out,
+            "httpd --help faulted or timed out"
+        );
+        cairn_check_eq!(httpd_res.exit_code, 0, "httpd --help exited non-zero");
+        let httpd_text =
+            core::str::from_utf8(&httpd_out).map_err(|_| "httpd --help stdout not UTF-8")?;
+        cairn_check!(
+            httpd_text.contains("--tls") && httpd_text.contains("--cert"),
+            "httpd --help missing --tls/--cert flags"
+        );
+
+        // Live pinned Ed25519 X.509v3 TLS 1.3 handshake + encrypted HTTP/1.1 app-data roundtrip.
+        const TLS_NOW: u64 = 1_800_000_000;
+        let server_seed = [0x42u8; 32];
+        let cert_der = generate_default_self_signed_ed25519_cert(
+            &server_seed,
+            "cairn.local",
+            0x2601,
+            TLS_NOW - 86_400,
+            TLS_NOW + 86_400 * 365,
+        );
+        let mut tls_srv = Tls13Server::new(
+            Ed25519Signer::new(server_seed),
+            alloc::vec![cert_der.clone()],
+            [0x11u8; 32],
+            [0x22u8; 32],
+        );
+        let mut tls_cli =
+            Tls13Client::new_pinned("cairn.local", [0x33u8; 32], [0x44u8; 32], &cert_der, TLS_NOW);
+
+        let ch = tls_cli.build_client_hello();
+        let step1 = tls_srv
+            .process_client_bytes(&ch)
+            .map_err(|_| "TLS 1.3 server failed processing ClientHello")?;
+        let cli_fin = tls_cli
+            .process_server_bytes(&step1.tx_records)
+            .map_err(|_| "TLS 1.3 client failed verifying ServerHello/Cert/Finished")?
+            .ok_or("TLS 1.3 client did not emit Finished")?;
+        let _step2 = tls_srv
+            .process_client_bytes(&cli_fin)
+            .map_err(|_| "TLS 1.3 server failed verifying client Finished")?;
+        cairn_check!(
+            tls_cli.is_established() && tls_srv.is_established(),
+            "TLS 1.3 client/server handshake did not reach Established"
+        );
+
+        let req_ct = tls_cli
+            .encrypt_app_data(b"GET /health HTTP/1.1\r\nHost: cairn.local\r\n\r\n")
+            .map_err(|_| "TLS 1.3 client encrypt_app_data failed")?;
+        let srv_rx = tls_srv
+            .process_client_bytes(&req_ct)
+            .map_err(|_| "TLS 1.3 server decrypt app data failed")?;
+        cairn_check_eq!(
+            srv_rx.app_data.as_slice(),
+            b"GET /health HTTP/1.1\r\nHost: cairn.local\r\n\r\n".as_slice(),
+            "TLS 1.3 server decrypted request mismatch"
+        );
+
+        let resp_ct = tls_srv
+            .encrypt_app_data(b"HTTP/1.1 200 OK\r\n\r\nok")
+            .map_err(|_| "TLS 1.3 server encrypt_app_data failed")?;
+        let (cli_rx, _closed) = tls_cli
+            .process_app_bytes(&resp_ct)
+            .map_err(|_| "TLS 1.3 client decrypt app data failed")?;
+        cairn_check_eq!(
+            cli_rx.as_slice(),
+            b"HTTP/1.1 200 OK\r\n\r\nok".as_slice(),
+            "TLS 1.3 client decrypted response mismatch"
         );
     }
 

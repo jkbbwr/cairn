@@ -10,31 +10,121 @@ use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes};
 use cairn_svc::fb::{
     FB_SVC_PROTOCOL, FbDomainRecord, FbServiceClient, MAX_FB_CLIENTS, fb_spawn_app,
 };
+use cairn_svc::pty::{PTY_SVC_PROTOCOL, PtyClient};
 use cairn_svc::store_svc::StoreServiceClient;
+use cairn_svc::usb::{USB_CLASS_MASK_HID, USB_SVC_PROTOCOL, UsbServiceClient, usb_op};
+use cairn_svc::vault::{VAULT_SVC_PROTOCOL, VaultClient};
 use cairn_svc::{
     BrokerClient, BrokerRecord, LAUNCH_FLAG_INTERACTIVE, LAUNCH_SLAB_SLOT_IDX, LaunchProp,
     LaunchPropValue, NetServiceClient, TtyServiceClient, encode_launch_block_with_props,
 };
 use cairn_test::{
-    CapId, DomainTelemetry, PAGE_SIZE, TrustTier, domain_state, enter_flags, pci_query, ring_enter,
-    spawn_role, sqe_cap_revoke, sqe_flags, sqe_inspect_domain, sqe_pci_enum_info, sqe_quota_split,
-    sqe_telemetry_map,
+    CapId, DomainTelemetry, PAGE_SIZE, Sqe, SystemRing, TrustTier, cap_rights, domain_state,
+    enter_flags, errno, opcode, pci_query, ring_enter, spawn_role, sqe_cap_revoke, sqe_flags,
+    sqe_inspect_domain, sqe_pci_enum_info, sqe_quota_split, sqe_telemetry_map,
 };
 
-use super::rings::{create_producer_ring, create_producer_ring_full, unmap_peer_ring};
+use super::rings::{
+    create_endpoint, create_producer_ring, create_producer_ring_full, unmap_peer_ring,
+};
 use super::{DEFAULT_MAX_SUPERVISED_RESTARTS, RestartPolicy, TrackedDomain};
 use crate::sh_host::{FbChannelMeta, InitShellHost};
 use crate::{
-    BROKER_RING_VA, CAP_FB_SVC_QUOTA, CAP_SHELL_BROKER_QUOTA, CAP_SHELL_NET_QUOTA,
-    CAP_SHELL_STORE_QUOTA, CAP_SHELL_TTY_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, FAIL_MARKER_MASK,
+    BROKER_RING_VA, CAP_FB_SVC_QUOTA, CAP_HID_SVC_QUOTA, CAP_PTY_SVC_QUOTA,
+    CAP_SHELL_BROKER_QUOTA, CAP_SHELL_NET_QUOTA, CAP_SHELL_STORE_QUOTA, CAP_SHELL_TTY_QUOTA,
+    CAP_USB_SVC_QUOTA, CAP_VAULT_SVC_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, FAIL_MARKER_MASK,
     FAIL_MARKER_PREFIX, FB_CLIENT_STAGING_VA, FB_SVC_RING_VA, MAX_PCI_DEVICES, NET_SVC_RING_VA,
-    RING_CREATE_FLAG_RESET, SHELL_TELEMETRY_SCRATCH_VA, STORE_SVC_RING_VA, SUCCESS_MARKER_MASK,
-    SUCCESS_MARKER_PREFIX, TTY_SVC_RING_VA, bump_ud, proportional_child_quota, submit_checked,
+    PTY_SVC_RING_VA, RING_CREATE_FLAG_RESET, SHELL_TELEMETRY_SCRATCH_VA, STORE_SVC_RING_VA,
+    SUCCESS_MARKER_MASK, SUCCESS_MARKER_PREFIX, TTY_SVC_RING_VA, USB_SVC_RING_VA,
+    VAULT_SVC_RING_VA, bump_ud, proportional_child_quota, submit_checked,
 };
 
 const VIRTIO_PCI_VENDOR: u16 = 0x1AF4;
 const VIRTIO_GPU_PCI_DEVICE: u16 = 0x1050;
+const XHCI_PCI_PACKED_CLASS: u64 = 0x000C_0330;
+const HID_SVC_PROTOCOL: &str = "cairn.hid.v1";
 const FB_SVC_MIN_QUOTA_BYTES: u64 = 48 * 1024 * 1024;
+
+/// Transfers `client_ep_cap` to `usb-svc` via `OP_CAP_SEND` escrow on `usb_ep_cap` and
+/// submits `usb_op::ATTACH_CLIENT` with `allowed_class_mask`, returning the direct client slot.
+pub(crate) fn attach_usb_direct_client(
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+    usb_client: &mut UsbServiceClient,
+    usb_ep_cap: CapId,
+    client_ep_cap: CapId,
+    allowed_class_mask: u32,
+) -> Result<u32, i64> {
+    let seq_token = bump_ud(next_ud);
+    let send_cqe = submit_checked(
+        sys,
+        Sqe {
+            opcode: opcode::OP_CAP_SEND,
+            cap_or_grant: usb_ep_cap.raw(),
+            user_data: bump_ud(next_ud),
+            args: [
+                client_ep_cap.raw() as u64,
+                (cap_rights::READ | cap_rights::WRITE | cap_rights::MAP | cap_rights::GRANT) as u64,
+                seq_token,
+                0,
+            ],
+            ..Sqe::default()
+        },
+    )?;
+    if send_cqe.result <= 0 {
+        return Err(errno::ERR_INVAL);
+    }
+    let grant_id = send_cqe.result as u32;
+    let ud = usb_client.rpc_mut().next_user_data();
+    let res = usb_client.rpc_mut().submit_sqe(
+        sys,
+        Sqe {
+            opcode: usb_op::ATTACH_CLIENT,
+            cap_or_grant: grant_id,
+            user_data: ud,
+            args: [allowed_class_mask as u64, 0, seq_token, 0],
+            ..Sqe::default()
+        },
+    );
+    match res {
+        Ok(cqe) if cqe.result >= 0 => Ok(cqe.result as u32),
+        other => {
+            let _ = sys.submit_sync(Sqe {
+                opcode: opcode::OP_CAP_CANCEL_GRANT,
+                cap_or_grant: grant_id,
+                user_data: bump_ud(next_ud),
+                ..Sqe::default()
+            });
+            Err(match other {
+                Ok(cqe) => cqe.result,
+                Err(e) => e,
+            })
+        }
+    }
+}
+
+/// Detaches a direct client slot from `usb-svc` via `usb_op::DETACH_CLIENT`.
+pub(crate) fn detach_usb_direct_client(
+    sys: &mut SystemRing,
+    usb_client: &mut UsbServiceClient,
+    client_slot: u32,
+) -> Result<(), i64> {
+    let ud = usb_client.rpc_mut().next_user_data();
+    let cqe = usb_client.rpc_mut().submit_sqe(
+        sys,
+        Sqe {
+            opcode: usb_op::DETACH_CLIENT,
+            user_data: ud,
+            args: [client_slot as u64, 0, 0, 0],
+            ..Sqe::default()
+        },
+    )?;
+    if cqe.result < 0 {
+        Err(cqe.result)
+    } else {
+        Ok(())
+    }
+}
 
 // Kernel-assigned child peer ring VAs and bootstrap CSpace slots for IPC-paired domains.
 const CHILD_PEER_PROD_VA: u64 = 0x0000_0000_0200_0000;
@@ -114,12 +204,40 @@ impl InitShellHost {
         store_dom_id: u32,
         net_dom_id: u32,
     ) {
+        let vault_dom_id = self
+            .tracked
+            .iter()
+            .find(|d| d.alias == "vault0")
+            .map(|d| d.domain_id)
+            .unwrap_or(0);
+        let pty_dom_id = self
+            .tracked
+            .iter()
+            .find(|d| d.alias == "pty0")
+            .map(|d| d.domain_id)
+            .unwrap_or(0);
+        let usb_dom_id = self
+            .tracked
+            .iter()
+            .find(|d| d.alias == "usb0")
+            .map(|d| d.domain_id)
+            .unwrap_or(0);
+        let hid_dom_id = self
+            .tracked
+            .iter()
+            .find(|d| d.alias == "hid0")
+            .map(|d| d.domain_id)
+            .unwrap_or(0);
         if let Some((broker, _, _)) = self.broker.as_mut() {
             let init_dom_id = self.boot.domain_id;
             let broker_ep_id = self.broker_ep.map(|(_, id)| id).unwrap_or(0);
             let tty_ep_id = self.tty_ep.map(|(_, id)| id).unwrap_or(0);
             let store_ep_id = self.store_ep.map(|(_, id)| id).unwrap_or(0);
             let net_ep_id = self.net_ep.map(|(_, id)| id).unwrap_or(0);
+            let vault_ep_id = self.vault_ep.map(|(_, id)| id).unwrap_or(0);
+            let pty_ep_id = self.pty_ep.map(|(_, id)| id).unwrap_or(0);
+            let usb_ep_id = self.usb_ep.map(|(_, id)| id).unwrap_or(0);
+            let hid_ep_id = self.hid_ep.map(|(_, id)| id).unwrap_or(0);
             let records = [
                 (
                     BrokerRecord::new(
@@ -194,6 +312,50 @@ impl InitShellHost {
                         1,
                     ),
                     TrustTier::User,
+                ),
+                (
+                    BrokerRecord::new(
+                        "vault0",
+                        VAULT_SVC_PROTOCOL,
+                        if vault_dom_id != 0 { vault_ep_id } else { 0 },
+                        vault_dom_id,
+                        TrustTier::System as u8,
+                        if vault_dom_id != 0 { 1 } else { 0 },
+                    ),
+                    TrustTier::User,
+                ),
+                (
+                    BrokerRecord::new(
+                        "pty0",
+                        PTY_SVC_PROTOCOL,
+                        if pty_dom_id != 0 { pty_ep_id } else { 0 },
+                        pty_dom_id,
+                        TrustTier::System as u8,
+                        if pty_dom_id != 0 { 1 } else { 0 },
+                    ),
+                    TrustTier::User,
+                ),
+                (
+                    BrokerRecord::new(
+                        "usb0",
+                        USB_SVC_PROTOCOL,
+                        if usb_dom_id != 0 { usb_ep_id } else { 0 },
+                        usb_dom_id,
+                        TrustTier::System as u8,
+                        if usb_dom_id != 0 { 1 } else { 0 },
+                    ),
+                    TrustTier::System,
+                ),
+                (
+                    BrokerRecord::new(
+                        "hid0",
+                        HID_SVC_PROTOCOL,
+                        if hid_dom_id != 0 { hid_ep_id } else { 0 },
+                        hid_dom_id,
+                        TrustTier::System as u8,
+                        if hid_dom_id != 0 { 1 } else { 0 },
+                    ),
+                    TrustTier::System,
                 ),
             ];
             let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -470,6 +632,310 @@ impl InitShellHost {
         let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
         let sys = self.sys.as_mut().expect("SystemRing missing");
         unmap_peer_ring(sys, &mut self.next_ud, NET_SVC_RING_VA);
+        None
+    }
+
+    pub(super) fn spawn_vault_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
+        let elf_bytes = self.find_archive_elf("vault-svc")?;
+        let attach_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            create_producer_ring(sys, &mut self.next_ud, VAULT_SVC_RING_VA)
+        };
+        let (prod, slab, db_cap, ep_cap, ep_id) = attach_res.ok()?;
+        let ud_qs = self.alloc_ud();
+        if self
+            .submit(sqe_quota_split(
+                CapId::SELF_QUOTA,
+                quota_bytes,
+                CAP_VAULT_SVC_QUOTA,
+                ud_qs,
+            ))
+            .is_err()
+        {
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+            let ud_db = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut self.next_ud, VAULT_SVC_RING_VA);
+            return None;
+        }
+        let cfg = SpawnConfig {
+            quota_cap: CAP_VAULT_SVC_QUOTA,
+            trust_tier: TrustTier::System,
+            endpoint_cap: ep_cap,
+            role: spawn_role::IPC_CONSUMER,
+            loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
+        };
+        let spawn_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+        };
+        if let Ok((dom_cap, dom_id)) = spawn_res {
+            let mut client = VaultClient::new(prod, slab, db_cap);
+            let ready = {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                client.status(sys).is_ok()
+            };
+            if ready {
+                self.vault_svc = Some((client, dom_cap, db_cap));
+                self.vault_ep = Some((ep_cap, ep_id));
+                return Some((dom_cap, dom_id));
+            }
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = client.shutdown_service(sys);
+            let ud_d = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
+        }
+        let ud_q = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(
+            CAP_VAULT_SVC_QUOTA,
+            sqe_flags::FORCE_CASCADE,
+            ud_q,
+        ));
+        let ud_ep = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+        let ud_db = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+        let sys = self.sys.as_mut().expect("SystemRing missing");
+        unmap_peer_ring(sys, &mut self.next_ud, VAULT_SVC_RING_VA);
+        None
+    }
+
+    pub(super) fn spawn_pty_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
+        let elf_bytes = self.find_archive_elf("pty-svc")?;
+        let attach_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            create_producer_ring(sys, &mut self.next_ud, PTY_SVC_RING_VA)
+        };
+        let (prod, slab, db_cap, ep_cap, ep_id) = attach_res.ok()?;
+        let ud_qs = self.alloc_ud();
+        if self
+            .submit(sqe_quota_split(
+                CapId::SELF_QUOTA,
+                quota_bytes,
+                CAP_PTY_SVC_QUOTA,
+                ud_qs,
+            ))
+            .is_err()
+        {
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+            let ud_db = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut self.next_ud, PTY_SVC_RING_VA);
+            return None;
+        }
+        let cfg = SpawnConfig {
+            quota_cap: CAP_PTY_SVC_QUOTA,
+            trust_tier: TrustTier::System,
+            endpoint_cap: ep_cap,
+            role: spawn_role::IPC_CONSUMER,
+            loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
+        };
+        let spawn_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+        };
+        if let Ok((dom_cap, dom_id)) = spawn_res {
+            let mut client = PtyClient::new(prod, slab, db_cap);
+            let ready = {
+                let mut desc = [0u8; 256];
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                client.describe(sys, &mut desc).is_ok()
+            };
+            if ready {
+                self.pty_svc = Some((client, dom_cap, db_cap));
+                self.pty_ep = Some((ep_cap, ep_id));
+                return Some((dom_cap, dom_id));
+            }
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = client.shutdown_service(sys);
+            let ud_d = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
+        }
+        let ud_q = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(
+            CAP_PTY_SVC_QUOTA,
+            sqe_flags::FORCE_CASCADE,
+            ud_q,
+        ));
+        let ud_ep = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+        let ud_db = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+        let sys = self.sys.as_mut().expect("SystemRing missing");
+        unmap_peer_ring(sys, &mut self.next_ud, PTY_SVC_RING_VA);
+        None
+    }
+
+    fn has_xhci_pci(&mut self) -> bool {
+        for dev_idx in 0..MAX_PCI_DEVICES {
+            let ud = self.alloc_ud();
+            let Ok(cqe) = self.submit(sqe_pci_enum_info(dev_idx, pci_query::IDENTITY, 0, ud))
+            else {
+                break;
+            };
+            if (cqe.aux64 & 0x00FF_FFFF) == XHCI_PCI_PACKED_CLASS {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn spawn_usb_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
+        let elf_bytes = self.find_archive_elf("usb-svc")?;
+        let attach_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            create_producer_ring(sys, &mut self.next_ud, USB_SVC_RING_VA)
+        };
+        let (prod, slab, db_cap, ep_cap, ep_id) = attach_res.ok()?;
+        let ud_qs = self.alloc_ud();
+        if self
+            .submit(sqe_quota_split(
+                CapId::SELF_QUOTA,
+                quota_bytes,
+                CAP_USB_SVC_QUOTA,
+                ud_qs,
+            ))
+            .is_err()
+        {
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+            let ud_db = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut self.next_ud, USB_SVC_RING_VA);
+            return None;
+        }
+        let cfg = SpawnConfig {
+            quota_cap: CAP_USB_SVC_QUOTA,
+            trust_tier: TrustTier::System,
+            endpoint_cap: ep_cap,
+            role: spawn_role::IPC_CONSUMER,
+            loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
+        };
+        let spawn_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+        };
+        if let Ok((dom_cap, dom_id)) = spawn_res {
+            let mut client = UsbServiceClient::new(prod, slab, db_cap);
+            let ready = {
+                let mut desc = [0u8; 512];
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                client.describe(sys, &mut desc).is_ok()
+            };
+            if ready {
+                self.usb_svc = Some((client, dom_cap, db_cap));
+                self.usb_ep = Some((ep_cap, ep_id));
+                return Some((dom_cap, dom_id));
+            }
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = client.shutdown(sys);
+            let ud_d = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
+        }
+        let ud_q = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(
+            CAP_USB_SVC_QUOTA,
+            sqe_flags::FORCE_CASCADE,
+            ud_q,
+        ));
+        let ud_ep = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+        let ud_db = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+        let sys = self.sys.as_mut().expect("SystemRing missing");
+        unmap_peer_ring(sys, &mut self.next_ud, USB_SVC_RING_VA);
+        None
+    }
+
+    pub(super) fn spawn_hid_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
+        let elf_bytes = self.find_archive_elf("hid-svc")?;
+        let (usb_ep_cap, _) = self.usb_ep?;
+        if self.usb_svc.is_none() {
+            return None;
+        }
+        let (hid_ep_cap, hid_ep_id) = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            create_endpoint(sys, &mut self.next_ud).ok()?
+        };
+
+        let client_slot = {
+            let Some((usb_client, _, _)) = self.usb_svc.as_mut() else {
+                let ud_ep = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(hid_ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+                return None;
+            };
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            match attach_usb_direct_client(
+                sys,
+                &mut self.next_ud,
+                usb_client,
+                usb_ep_cap,
+                hid_ep_cap,
+                USB_CLASS_MASK_HID,
+            ) {
+                Ok(slot) => slot,
+                Err(_) => {
+                    let ud_ep = self.alloc_ud();
+                    let _ =
+                        self.submit(sqe_cap_revoke(hid_ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+                    return None;
+                }
+            }
+        };
+
+        let ud_qs = self.alloc_ud();
+        if self
+            .submit(sqe_quota_split(
+                CapId::SELF_QUOTA,
+                quota_bytes,
+                CAP_HID_SVC_QUOTA,
+                ud_qs,
+            ))
+            .is_err()
+        {
+            if let Some((usb_client, _, _)) = self.usb_svc.as_mut() {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = detach_usb_direct_client(sys, usb_client, client_slot);
+            }
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(hid_ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+            return None;
+        }
+
+        let cfg = SpawnConfig {
+            quota_cap: CAP_HID_SVC_QUOTA,
+            trust_tier: TrustTier::System,
+            endpoint_cap: hid_ep_cap,
+            role: spawn_role::IPC_PRODUCER,
+            loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
+        };
+        let spawn_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+        };
+        if let Ok((dom_cap, dom_id)) = spawn_res {
+            self.hid_svc = Some((dom_cap, hid_ep_cap, client_slot));
+            self.hid_ep = Some((hid_ep_cap, hid_ep_id));
+            return Some((dom_cap, dom_id));
+        }
+
+        let ud_q = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(
+            CAP_HID_SVC_QUOTA,
+            sqe_flags::FORCE_CASCADE,
+            ud_q,
+        ));
+        if let Some((usb_client, _, _)) = self.usb_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = detach_usb_direct_client(sys, usb_client, client_slot);
+        }
+        let ud_ep = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(hid_ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
         None
     }
 
@@ -1214,14 +1680,196 @@ impl InitShellHost {
             }
         }
 
-        // 5. Register core boot-tree services in broker-svc.
+        // 5. Autostart out-of-process vault-svc (`cairn.vault.v1`).
+        if self.vault_svc.is_none() {
+            let (policy, quota_bytes) =
+                self.boot_tree_service_policy(&["vault0", "vault-svc"], RestartPolicy::OnFault);
+            if let Some((dom_cap, dom_id)) = self.spawn_vault_svc_instance(quota_bytes) {
+                self.tracked.push(TrackedDomain {
+                    alias: String::from("vault0"),
+                    cap_id: dom_cap,
+                    domain_id: dom_id,
+                    trust_tier: TrustTier::System,
+                    quota_cap: Some(CAP_VAULT_SVC_QUOTA),
+                    launch_env: Vec::new(),
+                    elf_name: Some(String::from("vault-svc")),
+                    quota_bytes,
+                    restart_policy: policy,
+                    restarts: 0,
+                    max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
+                    lifecycle_mailbox_va: 0,
+                    doorbell_cap: None,
+                });
+            }
+        }
+
+        // 6. Autostart out-of-process pty-svc (`cairn.pty.v1`).
+        if self.pty_svc.is_none() {
+            let (policy, quota_bytes) =
+                self.boot_tree_service_policy(&["pty0", "pty-svc"], RestartPolicy::OnFault);
+            if let Some((dom_cap, dom_id)) = self.spawn_pty_svc_instance(quota_bytes) {
+                self.tracked.push(TrackedDomain {
+                    alias: String::from("pty0"),
+                    cap_id: dom_cap,
+                    domain_id: dom_id,
+                    trust_tier: TrustTier::System,
+                    quota_cap: Some(CAP_PTY_SVC_QUOTA),
+                    launch_env: Vec::new(),
+                    elf_name: Some(String::from("pty-svc")),
+                    quota_bytes,
+                    restart_policy: policy,
+                    restarts: 0,
+                    max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
+                    lifecycle_mailbox_va: 0,
+                    doorbell_cap: None,
+                });
+            }
+        }
+
+        // 7. Autostart out-of-process usb-svc (`cairn.usb.v1`) when a PCIe xHCI controller is present,
+        //    followed by isolated class-0x03 hid-svc (`cairn.hid.v1`).
+        if self.usb_svc.is_none() && self.has_xhci_pci() {
+            let (policy, quota_bytes) =
+                self.boot_tree_service_policy(&["usb0", "usb-svc"], RestartPolicy::OnFault);
+            if let Some((dom_cap, dom_id)) = self.spawn_usb_svc_instance(quota_bytes) {
+                self.tracked.push(TrackedDomain {
+                    alias: String::from("usb0"),
+                    cap_id: dom_cap,
+                    domain_id: dom_id,
+                    trust_tier: TrustTier::System,
+                    quota_cap: Some(CAP_USB_SVC_QUOTA),
+                    launch_env: Vec::new(),
+                    elf_name: Some(String::from("usb-svc")),
+                    quota_bytes,
+                    restart_policy: policy,
+                    restarts: 0,
+                    max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
+                    lifecycle_mailbox_va: 0,
+                    doorbell_cap: None,
+                });
+            }
+        }
+        if self.hid_svc.is_none() && self.usb_svc.is_some() {
+            let (policy, quota_bytes) =
+                self.boot_tree_service_policy(&["hid0", "hid-svc"], RestartPolicy::OnFault);
+            if let Some((dom_cap, dom_id)) = self.spawn_hid_svc_instance(quota_bytes) {
+                self.tracked.push(TrackedDomain {
+                    alias: String::from("hid0"),
+                    cap_id: dom_cap,
+                    domain_id: dom_id,
+                    trust_tier: TrustTier::System,
+                    quota_cap: Some(CAP_HID_SVC_QUOTA),
+                    launch_env: Vec::new(),
+                    elf_name: Some(String::from("hid-svc")),
+                    quota_bytes,
+                    restart_policy: policy,
+                    restarts: 0,
+                    max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
+                    lifecycle_mailbox_va: 0,
+                    doorbell_cap: None,
+                });
+            }
+        }
+
+        // 8. Register core boot-tree services in broker-svc.
         self.register_core_broker_records(broker_dom_id, tty_dom_id, store_dom_id, net_dom_id);
 
-        // 6. Autostart fb-svc (`cairn.fb.v1`) only when a VirtIO-GPU PCI device (`1af4:1050`) is present.
+        // 9. Autostart fb-svc (`cairn.fb.v1`) only when a VirtIO-GPU PCI device (`1af4:1050`) is present.
         let _ = self.start_fb_svc_if_present();
     }
 
     pub(crate) fn shutdown_boot_tree_services(&mut self) {
+        if let Some((dom_cap, ep_cap, client_slot)) = self.hid_svc.take() {
+            let ud_d = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
+            if let Some((usb_svc, _, _)) = self.usb_svc.as_mut() {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = detach_usb_direct_client(sys, usb_svc, client_slot);
+            }
+            let _ = self.hid_ep.take();
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+            let ud_q = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(
+                CAP_HID_SVC_QUOTA,
+                sqe_flags::FORCE_CASCADE,
+                ud_q,
+            ));
+            self.tracked.retain(|d| d.cap_id != dom_cap);
+        }
+
+        if let Some((mut usb_svc, dom_cap, db_cap)) = self.usb_svc.take() {
+            {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = usb_svc.shutdown(sys);
+            }
+            let ud_d = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
+            if let Some((ep_cap, _)) = self.usb_ep.take() {
+                let ud_ep = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+            }
+            let ud_db = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+            let ud_q = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(
+                CAP_USB_SVC_QUOTA,
+                sqe_flags::FORCE_CASCADE,
+                ud_q,
+            ));
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut self.next_ud, USB_SVC_RING_VA);
+            self.tracked.retain(|d| d.cap_id != dom_cap);
+        }
+
+        if let Some((mut pty_svc, dom_cap, db_cap)) = self.pty_svc.take() {
+            {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = pty_svc.shutdown_service(sys);
+            }
+            let ud_d = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
+            if let Some((ep_cap, _)) = self.pty_ep.take() {
+                let ud_ep = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+            }
+            let ud_db = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+            let ud_q = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(
+                CAP_PTY_SVC_QUOTA,
+                sqe_flags::FORCE_CASCADE,
+                ud_q,
+            ));
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut self.next_ud, PTY_SVC_RING_VA);
+            self.tracked.retain(|d| d.cap_id != dom_cap);
+        }
+
+        if let Some((mut vault_svc, dom_cap, db_cap)) = self.vault_svc.take() {
+            {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = vault_svc.shutdown_service(sys);
+            }
+            let ud_d = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
+            if let Some((ep_cap, _)) = self.vault_ep.take() {
+                let ud_ep = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+            }
+            let ud_db = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+            let ud_q = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(
+                CAP_VAULT_SVC_QUOTA,
+                sqe_flags::FORCE_CASCADE,
+                ud_q,
+            ));
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut self.next_ud, VAULT_SVC_RING_VA);
+            self.tracked.retain(|d| d.cap_id != dom_cap);
+        }
+
         if let Some((mut fb_svc, dom_cap, db_cap, _)) = self.fb_svc.take() {
             {
                 let sys = self.sys.as_mut().expect("SystemRing missing");
