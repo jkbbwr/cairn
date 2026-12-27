@@ -330,10 +330,13 @@ void D_Display (void)
 
     do
     {
+	extern void I_SleepIdle(void);
 	do
 	{
 	    nowtime = I_GetTime ();
 	    tics = nowtime - wipestart;
+	    if (!tics)
+		I_SleepIdle ();
 	} while (!tics);
 	wipestart = nowtime;
 	done = wipe_ScreenWipe(wipe_Melt

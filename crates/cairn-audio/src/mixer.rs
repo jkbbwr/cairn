@@ -194,10 +194,28 @@ impl AudioMixer {
             .count()
     }
 
+    /// Maximum ready native 48 kHz stereo `S16LE` byte count across active unpaused playback
+    /// streams (lets `audio-svc` pace hardware DMA refills without injecting mid-stream silence).
+    pub fn max_ready_playback_bytes(&self) -> usize {
+        self.streams
+            .iter()
+            .filter(|s| s.dir == AudioStreamDir::Playback && !s.paused)
+            .map(|s| s.ring.len().saturating_mul(4))
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn open_playback_count(&self) -> usize {
         self.streams
             .iter()
             .filter(|s| s.dir == AudioStreamDir::Playback)
+            .count()
+    }
+
+    pub fn unpaused_playback_count(&self) -> usize {
+        self.streams
+            .iter()
+            .filter(|s| s.dir == AudioStreamDir::Playback && !s.paused)
             .count()
     }
 
@@ -296,6 +314,11 @@ impl AudioMixer {
         }
         if let Some(p) = paused {
             s.paused = p;
+            if p {
+                // Immediately flush stale queued audio on pause so pause/resume stays crisp and
+                // in sync with interactive UIs (tracker, games).
+                s.ring.clear();
+            }
         }
         Ok(())
     }
@@ -618,5 +641,21 @@ mod tests {
         assert_eq!(mixer.read_capture(1, cap, &mut dst), Ok(32));
         assert_eq!(&dst, &hw[..]);
         assert_eq!(mixer.frames_captured(), 8);
+    }
+
+    #[test]
+    fn mixer_pause_flushes_ring_and_reports_ready_bytes() {
+        let mut mixer = AudioMixer::new();
+        let sid = mixer
+            .open_stream(0, AudioStreamDir::Playback, PcmFormat::NATIVE, 100, "tracker")
+            .unwrap();
+        let chunk = vec![0x11u8; 3072]; // 768 frames
+        assert_eq!(mixer.write_playback(0, sid, &chunk), Ok(3072));
+        assert_eq!(mixer.max_ready_playback_bytes(), 3072);
+
+        // Pausing immediately flushes queued frames so Pause/Play stays tightly in sync.
+        mixer.control_stream(0, sid, None, None, Some(true)).unwrap();
+        assert_eq!(mixer.max_ready_playback_bytes(), 0);
+        assert_eq!(mixer.active_playback_count(), 0);
     }
 }

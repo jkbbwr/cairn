@@ -38,9 +38,9 @@ const MIN_H: u32 = 260;
 const MAX_W: u32 = 1600;
 const MAX_H: u32 = 1200;
 
-/// 1024 stereo S16LE frames = 4096 bytes (~21.3 ms per audio pump slice).
-const AUDIO_CHUNK_BYTES: usize = 4096;
-const AUDIO_PUMP_NS: u64 = 16_000_000; // pump every ~16 ms while active (ahead of 85 ms HDA ring)
+/// Exact 16.000 ms slice at 48,000 Hz stereo S16LE: 768 frames = 3,072 bytes (1.000x realtime!).
+const AUDIO_CHUNK_BYTES: usize = 768 * 4;
+const AUDIO_PUMP_NS: u64 = 16_000_000;
 const IDLE_WAIT_NS: u64 = 35_000_000;
 
 // Evdev keycodes
@@ -742,6 +742,7 @@ fn main() -> Result<()> {
     let mut events = [FbInputEvent::default(); 32];
     let mut next_audio_ns = time::now_ns();
     let mut last_rendered_play_row = usize::MAX;
+    let mut prev_audible = false;
     let mut running = true;
 
     while running {
@@ -897,19 +898,41 @@ fn main() -> Result<()> {
             }
         }
 
-        // 2. Real-time audio synthesis pump -> direct SPSC ring into `audio-svc` -> Intel HDA!
+        // 2. Real-time sample-accurate audio synthesis pump -> direct SPSC ring into `audio-svc`.
         let now = time::now_ns();
-        if state.engine.is_audible() {
+        let audible = state.engine.is_audible();
+        if audible != prev_audible {
+            if let Some((ref mut aclient, asid)) = audio {
+                let _ = cairn::__rt::with_runtime(|rt| {
+                    // Pause immediately flushes queued mixer frames so Play/Pause stays in sync.
+                    let _ = aclient.control_stream(rt.sys, asid, None, None, Some(!audible));
+                });
+            }
+            prev_audible = audible;
+            if audible {
+                // Pre-fill one 16 ms slice immediately on play/note trigger so DMA starts crisp.
+                next_audio_ns = now;
+            }
+        }
+        if audible {
             if now >= next_audio_ns {
-                let n = state.engine.render_pcm(&mut pcm_buf);
-                if n > 0
-                    && let Some((ref mut aclient, asid)) = audio
-                {
-                    let _ = cairn::__rt::with_runtime(|rt| {
-                        let _ = aclient.write_stream(rt.sys, asid, &pcm_buf[..n]);
-                    });
+                // Catch up at most 2 slices (32 ms) if a frame redraw ran long, without phase drift.
+                if now.saturating_sub(next_audio_ns) > AUDIO_PUMP_NS * 4 {
+                    next_audio_ns = now;
                 }
-                next_audio_ns = now.saturating_add(AUDIO_PUMP_NS);
+                let mut pumped = 0u32;
+                while now >= next_audio_ns && pumped < 2 {
+                    let n = state.engine.render_pcm(&mut pcm_buf);
+                    if n > 0
+                        && let Some((ref mut aclient, asid)) = audio
+                    {
+                        let _ = cairn::__rt::with_runtime(|rt| {
+                            let _ = aclient.write_stream(rt.sys, asid, &pcm_buf[..n]);
+                        });
+                    }
+                    next_audio_ns = next_audio_ns.saturating_add(AUDIO_PUMP_NS);
+                    pumped += 1;
+                }
                 if state.engine.play_row != last_rendered_play_row {
                     last_rendered_play_row = state.engine.play_row;
                     if state.engine.playing {

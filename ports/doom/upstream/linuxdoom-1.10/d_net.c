@@ -713,6 +713,8 @@ void TryRunTics (void)
     }// demoplayback
 	
     // wait for new tics if needed
+    /* Park cleanly instead of busy-spinning at 100% CPU between 35 Hz tics. */
+    extern void I_SleepIdle(void);
     while (lowtic < gametic/ticdup + counts)	
     {
 	NetUpdate ();   
@@ -730,7 +732,9 @@ void TryRunTics (void)
 	{
 	    M_Ticker ();
 	    return;
-	} 
+	}
+	if (lowtic < gametic/ticdup + counts)
+	    I_SleepIdle ();
     }
     
     // run the count * ticdup dics

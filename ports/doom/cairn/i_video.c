@@ -120,7 +120,9 @@ void I_InitGraphics(void) {
     memset(&g_win, 0, sizeof(g_win));
     g_fb_open = 0;
 
-    int64_t rc = cairn_fb_window_open("DOOM", 640U, 400U, CAIRN_FB_FLAG_FIXED_SIZE, &g_win);
+    /* Open DOOM's native 320x200 surface (256 KiB, 4x less bandwidth than 640x400);
+       fb-svc performs aspect-preserving scaling cleanly to fit any tiled or fullscreen window. */
+    int64_t rc = cairn_fb_window_open("DOOM", SCREENWIDTH, SCREENHEIGHT, CAIRN_FB_FLAG_FIXED_SIZE, &g_win);
     if (rc == 0 && g_win.pixels != NULL) {
         g_fb_open = 1;
         memset(g_win.pixels, 0, (size_t)g_win.stride * (size_t)g_win.height * sizeof(uint32_t));
@@ -170,35 +172,17 @@ void I_FinishUpdate(void) {
     uint32_t *dst = g_win.pixels;
     uint32_t stride = g_win.stride;
 
-    if (g_win.width >= 640U && g_win.height >= 400U) {
-        /* Crisp 2x nearest-neighbor upscale: 320x200 -> 640x400 */
-        for (uint32_t y = 0; y < SCREENHEIGHT; ++y) {
-            const byte *srow = src + y * SCREENWIDTH;
-            uint32_t *drow0 = dst + (y * 2U) * stride;
-            uint32_t *drow1 = drow0 + stride;
-            for (uint32_t x = 0; x < SCREENWIDTH; ++x) {
-                uint32_t px = g_palette[srow[x]];
-                uint32_t dx = x * 2U;
-                drow0[dx] = px;
-                drow0[dx + 1U] = px;
-                drow1[dx] = px;
-                drow1[dx + 1U] = px;
-            }
+    /* 1x native 320x200 palette conversion (compositor handles aspect-fit scaling to tile size) */
+    uint32_t copy_w = g_win.width < SCREENWIDTH ? g_win.width : SCREENWIDTH;
+    uint32_t copy_h = g_win.height < SCREENHEIGHT ? g_win.height : SCREENHEIGHT;
+    for (uint32_t y = 0; y < copy_h; ++y) {
+        const byte *srow = src + y * SCREENWIDTH;
+        uint32_t *drow = dst + y * stride;
+        for (uint32_t x = 0; x < copy_w; ++x) {
+            drow[x] = g_palette[srow[x]];
         }
-        (void)cairn_fb_present(&g_win, 0U, 0U, 640U, 400U);
-    } else {
-        /* 1x direct blit fallback (e.g. 320x200) */
-        uint32_t copy_w = g_win.width < SCREENWIDTH ? g_win.width : SCREENWIDTH;
-        uint32_t copy_h = g_win.height < SCREENHEIGHT ? g_win.height : SCREENHEIGHT;
-        for (uint32_t y = 0; y < copy_h; ++y) {
-            const byte *srow = src + y * SCREENWIDTH;
-            uint32_t *drow = dst + y * stride;
-            for (uint32_t x = 0; x < copy_w; ++x) {
-                drow[x] = g_palette[srow[x]];
-            }
-        }
-        (void)cairn_fb_present(&g_win, 0U, 0U, copy_w, copy_h);
     }
+    (void)cairn_fb_present(&g_win, 0U, 0U, copy_w, copy_h);
 }
 
 void I_ReadScreen(byte *scr) {

@@ -813,7 +813,8 @@ impl HdaController {
         self.out_running = true;
     }
 
-    /// Stops the hardware output DMA stream (`OSD0`) and zeroes the DMA output ring.
+    /// Stops the hardware output DMA stream (`OSD0`), zeroes the DMA output ring, and
+    /// resynchronizes the software write cursor to the hardware `LPIB`.
     pub fn stop_output(&mut self) {
         if !self.out_running {
             return;
@@ -826,6 +827,16 @@ impl HdaController {
             ptr::write_bytes(self.dma_va.add(OFF_PCM_OUT), 0, HDA_PCM_BUF_BYTES);
         }
         self.out_running = false;
+        self.out_write_pos = (self.output_lpib() as usize) % HDA_PCM_BUF_BYTES;
+    }
+
+    /// Synchronizes `out_write_pos` to the current hardware `LPIB` while output DMA is stopped,
+    /// ensuring pre-filled PCM starts immediately at the hardware read cursor.
+    #[inline]
+    pub fn sync_output_write_pos(&mut self) {
+        if !self.out_running {
+            self.out_write_pos = (self.output_lpib() as usize) % HDA_PCM_BUF_BYTES;
+        }
     }
 
     /// Starts the hardware input (capture) DMA stream (`ISD0`) if supported and not running.
@@ -881,14 +892,18 @@ impl HdaController {
         self.mmio_read32(REG_WALCLK)
     }
 
+    /// Returns how many bytes of PCM are currently queued in the cyclic output DMA buffer
+    /// ahead of the hardware `LPIB` cursor.
+    #[inline]
+    pub fn output_buffered_bytes(&self) -> usize {
+        let lpib = (self.output_lpib() as usize) % HDA_PCM_BUF_BYTES;
+        ((self.out_write_pos + HDA_PCM_BUF_BYTES - lpib) % HDA_PCM_BUF_BYTES) & !3
+    }
+
     /// Returns how many bytes of writable headroom exist in the cyclic output DMA buffer
     /// ahead of the hardware `LPIB` cursor (keeping a 1-frame safety guard).
     pub fn output_writable_bytes(&self) -> usize {
-        if !self.out_running {
-            return HDA_PCM_BUF_BYTES.saturating_sub(4);
-        }
-        let lpib = (self.output_lpib() as usize) % HDA_PCM_BUF_BYTES;
-        let buffered = (self.out_write_pos + HDA_PCM_BUF_BYTES - lpib) % HDA_PCM_BUF_BYTES;
+        let buffered = self.output_buffered_bytes();
         HDA_PCM_BUF_BYTES.saturating_sub(buffered + 4) & !3
     }
 

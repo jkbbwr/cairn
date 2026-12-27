@@ -28,7 +28,7 @@
 
 #define MIX_RATE        48000U
 #define MIX_MAX_CHANS   8
-#define MIX_CHUNK_MAX   2048U /* ~42.6 ms max per pump */
+#define MIX_CHUNK_MAX   4096U /* ~85.3 ms max catch-up per pump */
 
 typedef struct {
     int            active;
@@ -92,6 +92,10 @@ void I_InitSound(void) {
 
     if (cairn_audio_open(MIX_RATE, 2U, CAIRN_AUDIO_FMT_S16LE, &g_audio) == 0) {
         g_audio_ready = 1;
+        /* Pre-fill a 16 ms silent cushion so HDA starts cleanly without initial click/underrun. */
+        memset(g_mix_buf, 0, 768U * 2U * sizeof(int16_t));
+        (void)cairn_audio_write(&g_audio, g_mix_buf, 768U);
+        g_last_pump_ns = cairn_time_ns();
         fprintf(stderr, "I_InitSound: connected to cairn.audio.v1 (48000 Hz stereo S16LE)\n");
     } else {
         fprintf(stderr, "I_InitSound: audio-svc unavailable, running in silent mode\n");
@@ -219,9 +223,15 @@ void I_UpdateSound(void) {
     }
 
     uint64_t dt_ns = now - g_last_pump_ns;
-    /* Only mix once at least ~4 ms of audio has elapsed to amortize IPC. */
-    if (dt_ns < 4000000ULL) {
+    /* Only mix once at least ~8 ms of audio has elapsed (~384 frames = 1.5 KiB) to keep
+       IPC overhead low while staying well inside audio-svc's 32 ms HDA cushion. */
+    if (dt_ns < 8000000ULL) {
         return;
+    }
+    /* If a long stall occurred (e.g. level load), resync cleanly instead of bursting huge audio. */
+    if (dt_ns > 85000000ULL) {
+        g_last_pump_ns = now - 32000000ULL;
+        dt_ns = 32000000ULL;
     }
     uint64_t frames_u64 = (dt_ns * (uint64_t)MIX_RATE) / 1000000000ULL;
     if (frames_u64 == 0ULL) {
@@ -231,7 +241,8 @@ void I_UpdateSound(void) {
         frames_u64 = MIX_CHUNK_MAX;
     }
     uint32_t frames = (uint32_t)frames_u64;
-    g_last_pump_ns = now;
+    /* Advance by exact rendered sample duration (zero cumulative nanosecond drift!). */
+    g_last_pump_ns += ((uint64_t)frames * 1000000000ULL) / (uint64_t)MIX_RATE;
 
     /* 1. Render OPL2/FM .MUS music first */
     if (g_mus != NULL && opl_mus_is_playing(g_mus)) {

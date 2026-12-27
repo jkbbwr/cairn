@@ -3204,6 +3204,95 @@ fn blit_surface_region(
         return;
     }
 
+    let src_stride = s.buf_w as usize;
+    let dst_stride = canvas.stride() as usize;
+
+    // SAFETY: `s.mapped_va` was mapped read-only via `OP_MEM_MAP` for at least `total_bytes`
+    // (`total_pixels * 4`), is page-aligned (`>= align_of::<u32>()`), and remains valid until
+    // `SURFACE_DESTROY` / re-attach / `SHUTDOWN`.
+    let src_pixels = unsafe { slice::from_raw_parts(s.mapped_va as *const u32, total_pixels) };
+
+    // Aspect-preserving scaled blit for fixed-size surfaces (e.g. DOOM 320x200 / 640x400) whose
+    // pixel buffer dimensions do not match the compositor's tiled content rect.
+    if s.buf_w != s.content_w || s.buf_h != s.content_h {
+        let cw = s.content_w as u64;
+        let ch = s.content_h as u64;
+        let bw = s.buf_w as u64;
+        let bh = s.buf_h as u64;
+
+        let (fit_w, fit_h) = if cw * bh <= ch * bw {
+            let w = cw.max(1);
+            let h = ((w * bh) / bw).max(1).min(ch);
+            (w as u32, h as u32)
+        } else {
+            let h = ch.max(1);
+            let w = ((h * bw) / bh).max(1).min(cw);
+            (w as u32, h as u32)
+        };
+
+        let pad_x = (s.content_w.saturating_sub(fit_w)) / 2;
+        let pad_y = (s.content_h.saturating_sub(fit_h)) / 2;
+        let fit_x = s.content_x.saturating_add(pad_x);
+        let fit_y = s.content_y.saturating_add(pad_y);
+
+        // Clear letterbox / pillarbox bars on full-surface present.
+        if dirty_w == 0 || dirty_h == 0 || (dirty_w >= s.buf_w && dirty_h >= s.buf_h) {
+            if pad_y > 0 {
+                canvas.fill_rect(s.content_x, s.content_y, s.content_w, pad_y, 0x0000_0000);
+                let bot_y = fit_y.saturating_add(fit_h);
+                let bot_h = s.content_y.saturating_add(s.content_h).saturating_sub(bot_y);
+                if bot_h > 0 {
+                    canvas.fill_rect(s.content_x, bot_y, s.content_w, bot_h, 0x0000_0000);
+                }
+            }
+            if pad_x > 0 {
+                canvas.fill_rect(s.content_x, fit_y, pad_x, fit_h, 0x0000_0000);
+                let right_x = fit_x.saturating_add(fit_w);
+                let right_w = s.content_x.saturating_add(s.content_w).saturating_sub(right_x);
+                if right_w > 0 {
+                    canvas.fill_rect(right_x, fit_y, right_w, fit_h, 0x0000_0000);
+                }
+            }
+        }
+
+        if fit_x >= canvas.width() || fit_y >= canvas.height() {
+            return;
+        }
+        let clipped_w = fit_w.min(canvas.width() - fit_x) as usize;
+        let clipped_h = fit_h.min(canvas.height() - fit_y) as usize;
+        if clipped_w == 0 || clipped_h == 0 {
+            return;
+        }
+
+        let dst_pixels = canvas.pixels_mut();
+        let x_step_fp = ((bw << 16) / (fit_w as u64)).max(1);
+        let y_step_fp = ((bh << 16) / (fit_h as u64)).max(1);
+        let mut prev_src_y = usize::MAX;
+        let mut prev_dst_off = 0usize;
+
+        for dy in 0..clipped_h {
+            let src_y = (((dy as u64) * y_step_fp) >> 16).min(bh - 1) as usize;
+            let dst_off = ((fit_y as usize) + dy) * dst_stride + (fit_x as usize);
+            if src_y == prev_src_y {
+                // Fast row-duplication memcpy for upscaled rows.
+                dst_pixels.copy_within(prev_dst_off..prev_dst_off + clipped_w, dst_off);
+                continue;
+            }
+            let src_row = &src_pixels[src_y * src_stride..(src_y + 1) * src_stride];
+            let dst_row = &mut dst_pixels[dst_off..dst_off + clipped_w];
+            let mut x_acc = 0u64;
+            for px in dst_row.iter_mut() {
+                let sx = (x_acc >> 16) as usize;
+                *px = src_row[sx.min(src_stride - 1)];
+                x_acc += x_step_fp;
+            }
+            prev_src_y = src_y;
+            prev_dst_off = dst_off;
+        }
+        canvas.mark_dirty(fit_x, fit_y, clipped_w as u32, clipped_h as u32);
+        return;
+    }
+
     let (rx, ry, rw, rh) = if dirty_w == 0 || dirty_h == 0 {
         (0, 0, s.buf_w, s.buf_h)
     } else {
@@ -3233,13 +3322,6 @@ fn blit_surface_region(
         return;
     }
 
-    let src_stride = s.buf_w as usize;
-    let dst_stride = canvas.stride() as usize;
-
-    // SAFETY: `s.mapped_va` was mapped read-only via `OP_MEM_MAP` for at least `total_bytes`
-    // (`total_pixels * 4`), is page-aligned (`>= align_of::<u32>()`), and remains valid until
-    // `SURFACE_DESTROY` / re-attach / `SHUTDOWN`.
-    let src_pixels = unsafe { slice::from_raw_parts(s.mapped_va as *const u32, total_pixels) };
     let dst_pixels = canvas.pixels_mut();
 
     for row in 0..clipped_h {
@@ -4063,5 +4145,34 @@ mod tests {
         let sak_off = comp.handle_input_event(InputEvent::SakToggle, screen_w, screen_h);
         assert!(!comp.sak_active());
         assert!(sak_off.close_admin_surfaces);
+    }
+
+    #[test]
+    fn fixed_size_surface_scales_aspect_preserving_into_tiled_window() {
+        let (screen_w, screen_h) = (1024u32, 768u32);
+        let mut comp = Compositor::new(CapId::INVALID, screen_w, screen_h);
+        let sid = comp
+            .create_surface(320, 200, TrustTier::User, "DOOM", screen_w, screen_h)
+            .expect("create fixed-size surface");
+        let mut surface_px = alloc::vec![0x0012_3456u32; 320 * 200];
+        comp.surfaces[0].mapped_va = surface_px.as_mut_ptr() as u64;
+        comp.surfaces[0].mapped_len = (surface_px.len() * 4) as u64;
+        comp.surfaces[0].buf_w = 320;
+        comp.surfaces[0].buf_h = 200;
+
+        let mut fb = alloc::vec![0x00AA_AAAAu32; (screen_w * screen_h) as usize];
+        let mut canvas = Canvas::new(screen_w, screen_h, screen_w, &mut fb);
+        comp.present_surface_dirty_for_client(&mut canvas, None, sid, 0, 0, 320, 200)
+            .expect("present scaled surface");
+
+        let s = &comp.surfaces[0];
+        // Center of content rect MUST contain the scaled DOOM pixel (0x0012_3456).
+        let mid_x = (s.content_x + s.content_w / 2) as usize;
+        let mid_y = (s.content_y + s.content_h / 2) as usize;
+        assert_eq!(fb[mid_y * (screen_w as usize) + mid_x], 0x0012_3456);
+
+        // Top-most row of content rect is letterboxed black (since 1004x686 is taller than 16:10).
+        let top_y = s.content_y as usize;
+        assert_eq!(fb[top_y * (screen_w as usize) + mid_x] & 0x00FF_FFFF, 0x0000_0000);
     }
 }

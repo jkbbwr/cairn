@@ -26,8 +26,8 @@
 #define WAD_IO_MAX_FDS     32
 #define WAD_IO_FIRST_FD    3
 #define WAD_IO_NAME_MAX    128
-#define WAD_CACHE_BLOCKS   8
-#define WAD_CACHE_BLK_SZ   4096U
+#define WAD_CACHE_BLOCKS   128
+#define WAD_CACHE_BLK_SZ   8192U
 
 enum {
     BACKING_NONE  = 0,

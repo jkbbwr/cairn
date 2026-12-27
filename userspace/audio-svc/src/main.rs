@@ -49,10 +49,15 @@ type AudioClientTable = ClientSlotTable<u32, MAX_AUDIO_CLIENTS>;
 const SYS_UD_DOORBELL_BASE: u64 = 0x6175_0000_0000_0000;
 const FAIL_MARKER_BASE: u64 = 0xDEAD_BEEF_0000_2500;
 
-/// Tight 4 ms wakeup slice while playback/capture DMA is active (~85 ms BDL ring = >20x margin).
+/// Tight 4 ms wakeup slice while playback/capture DMA is active.
 const ACTIVE_POLL_NS: u64 = 4_000_000;
 /// Relaxed 50 ms idle park when no audio streams are active.
 const IDLE_POLL_NS: u64 = 50_000_000;
+/// Low-latency target HDA output cushion: 6,144 B = 1,536 stereo frames (~32 ms at 48 kHz).
+/// Keeps play/pause responsive while preventing jitter underruns under QEMU CoreAudio.
+const TARGET_HDA_BUFFERED_BYTES: usize = 6144;
+/// Minimum safety cushion (~10.6 ms) below which silence is padded to avoid DMA wrap glitches.
+const UNDERRUN_GUARD_BYTES: usize = 2048;
 
 fn hw_status(hda: Option<&HdaController>) -> AudioHwStatus {
     match hda {
@@ -272,33 +277,63 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             c.server.commit_and_notify(&mut sys);
         }
 
-        // Pump hardware playback DMA ring from software mixer.
-        let has_play = router.mixer().active_playback_count() > 0;
+        // Pump hardware playback DMA ring from software mixer with low-latency pacing.
+        // Instead of stuffing the entire 16 KiB (85 ms) BDL ring at 5x realtime (which drains
+        // client streams prematurely and causes mid-stream silence glitches + pause lag), we keep
+        // hardware buffered near `TARGET_HDA_BUFFERED_BYTES` (~32 ms) and only mix bytes that
+        // clients actually have ready.
+        let ready_bytes = router.mixer().max_ready_playback_bytes();
+        let has_play = ready_bytes > 0;
         let has_cap = router.mixer().open_capture_count() > 0;
 
         if let Some(ref mut ctrl) = hda {
             if has_play {
                 silent_ticks = 0;
-                // Pre-fill before starting DMA on first chunk so hardware plays cleanly.
-                let writable = ctrl.output_writable_bytes().min(mix_buf.len());
-                if writable >= 256 {
-                    let _ = router.mixer_mut().mix_output(&mut mix_buf[..writable]);
-                    let _ = ctrl.write_output_pcm(&mix_buf[..writable]);
-                }
                 if !ctrl.output_running() {
+                    ctrl.sync_output_write_pos();
+                    let prefill = ready_bytes
+                        .min(TARGET_HDA_BUFFERED_BYTES)
+                        .min(mix_buf.len())
+                        & !3;
+                    if prefill >= 256 {
+                        let _ = router.mixer_mut().mix_output(&mut mix_buf[..prefill]);
+                        let _ = ctrl.write_output_pcm(&mix_buf[..prefill]);
+                    }
                     ctrl.start_output();
+                } else {
+                    let buffered = ctrl.output_buffered_bytes();
+                    let need = TARGET_HDA_BUFFERED_BYTES.saturating_sub(buffered) & !3;
+                    let take = need
+                        .min(ready_bytes)
+                        .min(ctrl.output_writable_bytes())
+                        .min(mix_buf.len())
+                        & !3;
+                    if take >= 128 {
+                        let _ = router.mixer_mut().mix_output(&mut mix_buf[..take]);
+                        let _ = ctrl.write_output_pcm(&mix_buf[..take]);
+                    }
                 }
             } else if ctrl.output_running() {
-                // Feed silence until the cyclic ring drains cleanly, then stop DMA.
-                let writable = ctrl.output_writable_bytes().min(mix_buf.len());
-                if writable >= 256 {
-                    mix_buf[..writable].fill(0);
-                    let _ = ctrl.write_output_pcm(&mix_buf[..writable]);
-                }
-                silent_ticks = silent_ticks.saturating_add(1);
-                if silent_ticks >= 40 {
+                if router.mixer().unpaused_playback_count() == 0 {
+                    // All playback streams are paused or closed -> stop DMA immediately for crisp
+                    // zero-lag Pause response in interactive apps (tracker, games).
                     ctrl.stop_output();
                     silent_ticks = 0;
+                } else {
+                    // Unpaused stream briefly between chunks: keep a minimal 10 ms cushion and
+                    // stop DMA after ~40 ms if no further audio arrives.
+                    let buffered = ctrl.output_buffered_bytes();
+                    let need = UNDERRUN_GUARD_BYTES.saturating_sub(buffered) & !3;
+                    let pad = need.min(ctrl.output_writable_bytes()).min(mix_buf.len()) & !3;
+                    if pad >= 128 {
+                        mix_buf[..pad].fill(0);
+                        let _ = ctrl.write_output_pcm(&mix_buf[..pad]);
+                    }
+                    silent_ticks = silent_ticks.saturating_add(1);
+                    if silent_ticks >= 10 {
+                        ctrl.stop_output();
+                        silent_ticks = 0;
+                    }
                 }
             }
 

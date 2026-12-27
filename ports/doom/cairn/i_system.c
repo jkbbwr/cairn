@@ -66,6 +66,12 @@ ticcmd_t *I_BaseTiccmd(void) {
     return &g_empty_cmd;
 }
 
+void I_SleepIdle(void) {
+    I_UpdateSound();
+    I_SubmitSound();
+    cairn_sleep_ms(2ULL);
+}
+
 void I_WaitVBL(int count) {
     if (count <= 0) {
         return;
