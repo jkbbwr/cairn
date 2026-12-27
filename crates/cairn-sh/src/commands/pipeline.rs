@@ -281,6 +281,9 @@ impl<H: ShellHost> ShellHost for CaptureHost<'_, H> {
     fn crash_clear(&mut self) -> Result<String, i64> {
         self.inner.crash_clear()
     }
+    fn audio_cmd(&mut self, args: &str) -> Result<String, i64> {
+        self.inner.audio_cmd(args)
+    }
     fn net_info(&mut self) -> Result<crate::ShellNetInfo, i64> {
         self.inner.net_info()
     }

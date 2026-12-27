@@ -3986,3 +3986,245 @@ pub(super) fn test_stone_repo_dogfood_and_ports(
     test_res
 }
 
+/// Test #31: Live Intel HDA (`ich9-intel-hda` + `hda-duplex`) + `audio-svc` (`cairn.audio.v1`)
+/// over native hardware IOMMU:
+/// 1. Spawns isolated `audio-svc` and verifies live Intel HDA controller + codec discovery over
+///    native hardware IOMMU (`SMMUv3` / `VT-d` / `RISC-V IOMMU`).
+/// 2. Opens 2 concurrent playback streams (48 kHz stereo S16LE + 11.025 kHz U8 mono Doom-format),
+///    mixes PCM, verifies master & per-stream volume/mute, and verifies hardware DMA advances.
+/// 3. Enforces capability separation: a PLAY-only attenuated client is denied (`ERR_PERM`) from
+///    opening a microphone capture stream.
+/// 4. Opens an authorized capture stream (`AUDIO_CAPTURE`), reads captured PCM from HDA `ISD0`,
+///    verifies `SVC_OP_DESCRIBE`, and cleanly tears down `audio-svc` (`AUDIO_SVC_SHUTDOWN_MARKER`).
+pub(crate) fn test_intel_hda_audio_svc_mixer_playback_and_capture(
+    ctx: &mut TestCtx<'_>,
+    archive: TarArchive<'_>,
+) -> Result<(), &'static str> {
+    use cairn_audio::{AudioStreamDir, PcmFormat, SampleFormat, generate_tone_s16};
+    use cairn_svc::audio::{
+        AUDIO_SVC_SHUTDOWN_MARKER, AudioServiceClient, audio_backend, audio_rights, audio_tone_kind,
+    };
+    use cairn_test::{enter_flags, iommu_kind, ring_enter};
+
+    use crate::{AUDIO_SVC_RING_VA, CAP_AUDIO_SVC_QUOTA};
+
+    let (prod, slab, db_cap, ep_cap, _ep_id) = {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        create_producer_ring(sys, next_ud, AUDIO_SVC_RING_VA)
+            .map_err(|_| "audio-svc create_producer_ring failed")?
+    };
+
+    let q_res = ctx.quota_split(CapId::SELF_QUOTA, 8 * 1024 * 1024, CAP_AUDIO_SVC_QUOTA);
+    if q_res.is_err() {
+        let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        unmap_peer_ring(sys, next_ud, AUDIO_SVC_RING_VA);
+        return Err("audio-svc quota_split failed");
+    }
+
+    let dom_cap = match spawn_elf_from_initrd(
+        ctx,
+        archive,
+        "audio-svc",
+        CAP_AUDIO_SVC_QUOTA,
+        TrustTier::System,
+        ep_cap,
+        spawn_role::IPC_CONSUMER,
+    ) {
+        Ok(cap) => cap,
+        Err(e) => {
+            let _ = ctx.cap_revoke(CAP_AUDIO_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, AUDIO_SVC_RING_VA);
+            return Err(e);
+        }
+    };
+
+    let mut client = AudioServiceClient::new(prod, slab, db_cap);
+
+    let test_res: Result<(), &'static str> = (|| {
+        // 1. Verify live Intel HDA probe + hardware IOMMU + duplex codec discovery.
+        let info0 = client
+            .info(ctx.sys())
+            .map_err(|_| "audio-svc INFO failed")?;
+        cairn_check_eq!(
+            info0.backend_kind,
+            audio_backend::INTEL_HDA,
+            "expected live Intel HDA backend (ich9-intel-hda)"
+        );
+        cairn_check!(
+            info0.iommu_kind != iommu_kind::IDENTITY_FALLBACK,
+            "expected native hardware IOMMU for audio-svc HDA DMA"
+        );
+        cairn_check!(
+            info0.codec_vendor_id != 0,
+            "expected non-zero HDA codec vendor ID from CORB/RIRB"
+        );
+        cairn_check!(info0.has_input, "expected full-duplex HDA input stream");
+
+        // 2. Verify mixer control (volume + mute roundtrip).
+        client
+            .set_mixer(ctx.sys(), 72, true)
+            .map_err(|_| "audio-svc MIXER_SET(72, true) failed")?;
+        let (v, m) = client
+            .get_mixer(ctx.sys())
+            .map_err(|_| "audio-svc MIXER_GET failed")?;
+        cairn_check_eq!(v, 72, "unexpected master volume");
+        cairn_check!(m, "expected master muted");
+        client
+            .set_mixer(ctx.sys(), 90, false)
+            .map_err(|_| "audio-svc MIXER_SET(90, false) failed")?;
+
+        // 3. Open 2 concurrent playback streams: 48 kHz stereo S16LE + 11.025 kHz U8 mono (Doom SFX).
+        let sid_hi = client
+            .open_stream(
+                ctx.sys(),
+                AudioStreamDir::Playback,
+                PcmFormat::NATIVE,
+                80,
+                "tone-48k",
+                audio_rights::PLAY,
+            )
+            .map_err(|_| "open_stream 48kHz playback failed")?;
+        let sid_doom = client
+            .open_stream(
+                ctx.sys(),
+                AudioStreamDir::Playback,
+                PcmFormat {
+                    sample_rate: 11_025,
+                    channels: 1,
+                    sample_fmt: SampleFormat::U8,
+                },
+                90,
+                "doom-sfx",
+                audio_rights::PLAY,
+            )
+            .map_err(|_| "open_stream 11025Hz U8 mono playback failed")?;
+
+        // Write PCM to both streams + trigger built-in synth chime.
+        let tone_pcm = generate_tone_s16(440, 80, 75);
+        let doom_pcm = [180u8; 880]; // ~80 ms at 11.025 kHz U8 mono
+        let w1 = client
+            .write_stream(ctx.sys(), sid_hi, &tone_pcm)
+            .map_err(|_| "write_stream 48kHz failed")?;
+        cairn_check!(w1 == tone_pcm.len(), "short write on 48kHz playback stream");
+        let w2 = client
+            .write_stream(ctx.sys(), sid_doom, &doom_pcm)
+            .map_err(|_| "write_stream doom-sfx failed")?;
+        cairn_check!(w2 == doom_pcm.len(), "short write on 11025Hz playback stream");
+        let _ = client
+            .play_tone(ctx.sys(), 880, 40, 70, audio_tone_kind::CHIME)
+            .map_err(|_| "play_tone chime failed")?;
+        client
+            .control_stream(ctx.sys(), sid_doom, Some(60), Some(false), Some(false))
+            .map_err(|_| "control_stream failed")?;
+        let list = client
+            .list_streams(ctx.sys())
+            .map_err(|_| "list_streams failed")?;
+        cairn_check!(list.len() >= 2, "expected at least 2 open playback streams");
+
+        // Wait briefly for audio-svc's mixer pump + HDA DMA to mix and advance OSD0.
+        let mut mixed_ok = false;
+        for _ in 0..40 {
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+            let info = client
+                .info(ctx.sys())
+                .map_err(|_| "audio-svc INFO poll failed")?;
+            if info.frames_mixed > 0 {
+                mixed_ok = true;
+                break;
+            }
+        }
+        cairn_check!(mixed_ok, "expected audio-svc mixer frames_mixed > 0");
+
+        // 4. Capability separation: PLAY-only attenuated client MUST be denied CAPTURE (`ERR_PERM`).
+        let denied = client.open_stream(
+            ctx.sys(),
+            AudioStreamDir::Capture,
+            PcmFormat::NATIVE,
+            100,
+            "unauth-mic",
+            audio_rights::PLAY,
+        );
+        cairn_check_eq!(
+            denied,
+            Err(errno::ERR_PERM),
+            "PLAY-only client must be denied CAPTURE stream with ERR_PERM"
+        );
+
+        // 5. Authorized capture stream (`AUDIO_CAPTURE`): open ISD0, poll captured PCM frames.
+        let sid_cap = client
+            .open_stream(
+                ctx.sys(),
+                AudioStreamDir::Capture,
+                PcmFormat::NATIVE,
+                100,
+                "mic-in",
+                audio_rights::CAPTURE,
+            )
+            .map_err(|_| "open_stream CAPTURE failed")?;
+        let mut cap_buf = [0u8; 1024];
+        let mut got_cap = 0usize;
+        for _ in 0..80 {
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+            let n = client
+                .read_stream(ctx.sys(), sid_cap, &mut cap_buf)
+                .map_err(|_| "read_stream CAPTURE failed")?;
+            if n > 0 {
+                got_cap += n;
+                break;
+            }
+        }
+        let _ = got_cap;
+
+        // 6. Verify SVC_OP_DESCRIBE and close streams cleanly.
+        let mut desc = [0u8; 512];
+        let n = client
+            .describe(ctx.sys(), &mut desc)
+            .map_err(|_| "audio-svc DESCRIBE failed")?;
+        let text = core::str::from_utf8(&desc[..n]).unwrap_or("");
+        cairn_check!(
+            text.contains("cairn.audio.v1") && text.contains("intel-hda"),
+            "audio-svc DESCRIBE missing cairn.audio.v1 or intel-hda"
+        );
+        client
+            .close_stream(ctx.sys(), sid_hi)
+            .map_err(|_| "close_stream sid_hi failed")?;
+        client
+            .close_stream(ctx.sys(), sid_doom)
+            .map_err(|_| "close_stream sid_doom failed")?;
+        client
+            .close_stream(ctx.sys(), sid_cap)
+            .map_err(|_| "close_stream sid_cap failed")?;
+
+        Ok(())
+    })();
+
+    // Cleanly shut down `audio-svc`, wait for shutdown marker, and revoke resources.
+    let shutdown_res = client.shutdown_service(ctx.sys());
+    let mut saw_marker = false;
+    for _ in 0..400 {
+        let _ = ring_enter(enter_flags::YIELD, 0, 0);
+        if let Ok(info) = ctx.inspect_domain(dom_cap)
+            && info.last_nop_user_data == AUDIO_SVC_SHUTDOWN_MARKER
+        {
+            saw_marker = true;
+            break;
+        }
+    }
+    let _ = ctx.cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE);
+    let _ = ctx.cap_revoke(CAP_AUDIO_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+    let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+    let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+    let (sys, next_ud) = ctx.sys_and_next_ud();
+    unmap_peer_ring(sys, next_ud, AUDIO_SVC_RING_VA);
+
+    test_res?;
+    cairn_check!(shutdown_res.is_ok(), "audio-svc SHUTDOWN RPC failed");
+    cairn_check!(saw_marker, "audio-svc did not emit AUDIO_SVC_SHUTDOWN_MARKER");
+    Ok(())
+}
+

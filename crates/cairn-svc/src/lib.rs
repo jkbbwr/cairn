@@ -39,6 +39,8 @@ extern crate std;
 pub const SVC_OP_DESCRIBE: u16 = 0xFFFF;
 
 #[cfg(feature = "alloc")]
+pub mod audio;
+#[cfg(feature = "alloc")]
 pub mod blk;
 pub mod broker;
 #[cfg(feature = "alloc")]
@@ -71,6 +73,12 @@ pub mod vault;
 pub mod wg;
 pub mod wire;
 
+#[cfg(feature = "alloc")]
+pub use audio::{
+    AUDIO_INFO_WIRE_SIZE, AUDIO_REQ_SLOT_IDX, AUDIO_RESP_SLOT_IDX, AUDIO_SVC_PROTOCOL,
+    AUDIO_SVC_SHUTDOWN_MARKER, AudioHwStatus, AudioInfo, AudioRouter, AudioServiceClient,
+    audio_backend, audio_op, audio_rights, audio_tone_kind,
+};
 #[cfg(feature = "alloc")]
 pub use blk::{
     BLK_SVC_SHUTDOWN_MARKER, BlkServiceClient, RemoteBlockDevice, blk_op,

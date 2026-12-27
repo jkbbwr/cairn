@@ -13,6 +13,8 @@ pub const RISCV_IOMMU_VENDOR_ID: u16 = 0x1EFD;
 /// QEMU / Red Hat RISC-V IOMMU PCI device ID.
 pub const RISCV_IOMMU_DEVICE_ID: u16 = 0xEDF1;
 
+const PCI_CLASS_MULTIMEDIA: u8 = 0x04;
+const PCI_SUBCLASS_HDA: u8 = 0x03;
 const PCI_CLASS_SYSTEM_PERIPHERAL: u8 = 0x08;
 const PCI_SUBCLASS_IOMMU: u8 = 0x06;
 const PCI_CLASS_SERIAL_BUS: u8 = 0x0C;
@@ -303,6 +305,7 @@ fn probe_function(ecam_virt: *mut u8, bus: u8, dev: u8, func: u8) -> Option<PciD
     let is_xhci = class == PCI_CLASS_SERIAL_BUS
         && subclass == PCI_SUBCLASS_USB
         && prog_if == PCI_PROG_IF_XHCI;
+    let is_hda = class == PCI_CLASS_MULTIMEDIA && subclass == PCI_SUBCLASS_HDA;
 
     let mut bars = [PciBar::default(); 6];
     if bar_count > 0 {
@@ -385,7 +388,7 @@ fn probe_function(ecam_virt: *mut u8, bus: u8, dev: u8, func: u8) -> Option<PciD
         }
 
         const PCI_CMD_INTX_DISABLE: u16 = 1 << 10;
-        let final_cmd = if is_virtio || is_riscv_iommu || is_xhci {
+        let final_cmd = if is_virtio || is_riscv_iommu || is_xhci || is_hda {
             (orig_cmd | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER) & !PCI_CMD_INTX_DISABLE
         } else {
             orig_cmd
@@ -446,7 +449,7 @@ fn probe_function(ecam_virt: *mut u8, bus: u8, dev: u8, func: u8) -> Option<PciD
                     has_flr = true;
                     flr_cap_offset = cap_ptr;
                 }
-            } else if (is_virtio || is_xhci) && (cap_id == 0x05 || cap_id == 0x11) {
+            } else if (is_virtio || is_xhci || is_hda) && (cap_id == 0x05 || cap_id == 0x11) {
                 // Ensure UEFI firmware did not leave MSI or MSI-X enabled on VirtIO/xHCI devices
                 // (PCIe spec prohibits INTx assertion while MSI/MSI-X is enabled).
                 let ctrl_off = cap_ptr as u16 + 2;

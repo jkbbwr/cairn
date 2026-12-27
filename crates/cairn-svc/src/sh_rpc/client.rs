@@ -833,4 +833,16 @@ impl ShellRpcClient {
     ) -> Result<usize, i64> {
         self.call_resp_only(sys, sh_op::CRASH_SHOW, [crash_id, 0, 0, 0], out)
     }
+
+    /// Executes an `audio` command line against `audio-svc`, writing UTF-8 output into `out`.
+    pub fn audio_cmd(
+        &mut self,
+        sys: &mut SystemRing,
+        args: &str,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.call_req_resp(sys, sh_op::AUDIO_CMD, [0; 4], Some(0), out, |w| {
+            w.write_str16(args)
+        })
+    }
 }

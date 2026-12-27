@@ -681,6 +681,10 @@ impl ShellHost for InitShellHost {
         self.crash_clear_impl()
     }
 
+    fn audio_cmd(&mut self, args: &str) -> Result<String, i64> {
+        self.audio_cmd_impl(args)
+    }
+
     fn net_info(&mut self) -> Result<ShellNetInfo, i64> {
         self.net_info_impl()
     }

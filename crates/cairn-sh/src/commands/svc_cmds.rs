@@ -402,3 +402,32 @@ pub(super) fn cmd_crash<H: ShellHost>(
         }
     }
 }
+
+// --- `audio [info|vol|mute|unmute|tone|chord|chime|melody|play|record|streams]` (`audio-svc`) ---
+
+pub(super) fn cmd_audio<H: ShellHost>(host: &mut H, args: &[String]) -> i64 {
+    if args.iter().any(|a| is_help_flag(a)) {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "{BOLD_WHITE}audio{RESET} — Intel HDA + software mixer audio service (`audio-svc`)\n"
+        );
+        let _ = writeln!(out, "  {BOLD_CYAN}Usage:{RESET}");
+        let _ = writeln!(out, "    audio [info]               Show HDA hardware, IOMMU, volume, LPIB & counters");
+        let _ = writeln!(out, "    audio vol <0..100>         Set master mixer volume");
+        let _ = writeln!(out, "    audio mute | unmute        Mute or unmute master output");
+        let _ = writeln!(out, "    audio tone [hz] [ms]       Play a sine tone (default: 440 Hz, 400 ms)");
+        let _ = writeln!(out, "    audio chord [ms]           Play a C-major triad chord (default: 600 ms)");
+        let _ = writeln!(out, "    audio chime | melody       Play built-in chime or arpeggio melody");
+        let _ = writeln!(out, "    audio play <path|obj>      Play a WAV file from filesystem or cairn-store");
+        let _ = writeln!(out, "    audio record <ms> <out>    Record mic input to a WAV file/store object");
+        let _ = writeln!(out, "    audio streams              List active playback & capture streams");
+        host.write_str(&out);
+        return 0;
+    }
+
+    let joined = args.join(" ");
+    let sub = args.first().map(String::as_str).unwrap_or("info");
+    let res = host.audio_cmd(&joined);
+    write_service_result(host, "audio", sub, res)
+}

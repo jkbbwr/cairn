@@ -94,6 +94,7 @@ pub(crate) const SESSION_SVC_RING_VA: u64 = 0x0000_0000_0F60_0000;
 pub(crate) const CRASH_SVC_RING_VA: u64 = 0x0000_0000_0F70_0000;
 pub(crate) const DNS_SVC_RING_VA: u64 = 0x0000_0000_0F80_0000;
 pub(crate) const DEV_SVC_RING_VA: u64 = 0x0000_0000_0F90_0000;
+pub(crate) const AUDIO_SVC_RING_VA: u64 = 0x0000_0000_0FA0_0000;
 
 // Multi-client GUI desktop temporary LaunchBlock staging VA.
 pub(crate) const FB_CLIENT_STAGING_VA: u64 = 0x0000_0000_0EF0_0000;
@@ -161,6 +162,7 @@ pub(crate) const CAP_SESSION_SVC_QUOTA: CapId = CapId(144);
 pub(crate) const CAP_CRASH_SVC_QUOTA: CapId = CapId(145);
 pub(crate) const CAP_DNS_SVC_QUOTA: CapId = CapId(146);
 pub(crate) const CAP_DEV_SVC_QUOTA: CapId = CapId(147);
+pub(crate) const CAP_AUDIO_SVC_QUOTA: CapId = CapId(148);
 
 pub(crate) const MAX_BOOT_MODULES: u32 = 16;
 pub(crate) const MAX_PCI_DEVICES: u32 = 32;

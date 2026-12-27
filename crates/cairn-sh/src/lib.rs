@@ -576,6 +576,12 @@ pub trait ShellHost {
         Err(errno::ERR_NOSYS)
     }
 
+    /// Execute an `audio` service command (`info|vol|mute|unmute|tone|chord|chime|melody|play|record|streams`).
+    fn audio_cmd(&mut self, args: &str) -> Result<String, i64> {
+        let _ = args;
+        Err(errno::ERR_NOSYS)
+    }
+
     // --- Networking (`cairn-net`) & Universal Service Self-Description (`SVC_OP_DESCRIBE`) ---
 
     /// Query VirtIO-PCI network interface status (MAC, IPv4, gateway, IOMMU backend).

@@ -20,6 +20,7 @@ const DEFAULT_INITRD_BINS: &[&str] = &[
     "net-svc",
     "store-svc",
     "fb-svc",
+    "audio-svc",
     "fs-svc",
     "log-svc",
     "time-svc",
@@ -37,7 +38,7 @@ const DEFAULT_INITRD_BINS: &[&str] = &[
 ];
 
 /// Well-known standalone external userspace tools always offered in command-position Tab completion.
-const EXTERNAL_TOOL_PROGRAMS: &[&str] = &["ssh", "curl", "nc", "dig", "tar", "hexdump"];
+const EXTERNAL_TOOL_PROGRAMS: &[&str] = &["ssh", "curl", "nc", "dig", "tar", "hexdump", "play"];
 
 /// Default mounted filesystem paths offered for `ls`, `cat`, `cd`, `use`, and `hexdump` completion.
 const DEFAULT_FS_PATHS: &[&str] = &["/", "/boot", "/boot/limine", "/EFI", "/ext4"];

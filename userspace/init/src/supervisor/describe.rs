@@ -577,6 +577,28 @@ impl InitShellHost {
                     "{live}{sep}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
                 ))
             }
+            "audio" | "audio-svc" => {
+                let ep_cap = self.audio_ep.map(|(c, _)| c.raw()).unwrap_or(0);
+                let Some((svc, dom_cap, _)) = self.audio_svc.as_mut() else {
+                    return Err(errno::ERR_INVAL);
+                };
+                let dom_cap = *dom_cap;
+                let dom_id = self
+                    .tracked
+                    .iter()
+                    .find(|d| d.cap_id == dom_cap)
+                    .map(|d| d.domain_id)
+                    .unwrap_or(0);
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let mut desc_buf = [0u8; 512];
+                let desc_len = svc.describe(sys, &mut desc_buf)?;
+                let live =
+                    core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
+                let sep = if live.ends_with('\n') { "" } else { "\n" };
+                Ok(format!(
+                    "{live}{sep}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
+                ))
+            }
             "net" | "net-svc" => {
                 let ep_cap = self.net_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 if let Some((svc, dom_cap, _)) = self.net_svc.as_mut() {

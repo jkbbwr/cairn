@@ -664,4 +664,211 @@ impl InitShellHost {
         };
         Ok(format!("cleared {cleared} crash report(s)"))
     }
+
+    // --- Intel HDA + Software Mixer Audio (`audio-svc`) ---
+
+    pub(super) fn audio_cmd_impl(&mut self, args: &str) -> Result<String, i64> {
+        use alloc::vec;
+        use alloc::vec::Vec;
+        use cairn_audio::{AudioStreamDir, PcmFormat, encode_wav_s16, parse_wav};
+        use cairn_svc::audio::{audio_backend, audio_rights, audio_tone_kind};
+        use cairn_test::{enter_flags, iommu_kind, ring_enter};
+
+        let parts: Vec<&str> = args.split_whitespace().collect();
+        let sub = parts.first().copied().unwrap_or("info");
+
+        match sub {
+            "info" | "status" => {
+                let (audio, _, _) = self.audio_svc.as_mut().ok_or(errno::ERR_NOSYS)?;
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let info = audio.info(sys)?;
+                let backend = if info.backend_kind == audio_backend::INTEL_HDA {
+                    "intel-hda (48kHz S16LE stereo)"
+                } else {
+                    "software-mixer"
+                };
+                let iommu = match info.iommu_kind {
+                    iommu_kind::ARM_SMMUV3 => "ARM SMMUv3",
+                    iommu_kind::INTEL_VTD => "Intel VT-d",
+                    iommu_kind::RISCV_IOMMU => "RISC-V IOMMU",
+                    _ => "identity",
+                };
+                Ok(format!(
+                    "audio-svc ({backend})\n\
+                     iommu    : {iommu} | codec: {:#010x} | capture: {}\n\
+                     mixer    : volume={}%{} | streams: play={} capture={}\n\
+                     dma      : lpib_out={} lpib_in={} | frames: out={} in={}",
+                    info.codec_vendor_id,
+                    if info.has_input { "duplex" } else { "output-only" },
+                    info.master_volume,
+                    if info.master_muted { " (muted)" } else { "" },
+                    info.open_playback,
+                    info.open_capture,
+                    info.lpib_out,
+                    info.lpib_in,
+                    info.frames_mixed,
+                    info.frames_captured,
+                ))
+            }
+            "vol" | "volume" => {
+                let raw = parts.get(1).copied().ok_or(errno::ERR_INVAL)?;
+                let vol: u8 = raw.parse().map_err(|_| errno::ERR_INVAL)?;
+                let (audio, _, _) = self.audio_svc.as_mut().ok_or(errno::ERR_NOSYS)?;
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let (_, muted) = audio.get_mixer(sys)?;
+                let clamped = vol.min(100);
+                audio.set_mixer(sys, clamped, muted)?;
+                Ok(format!(
+                    "master volume set to {clamped}%{}",
+                    if muted { " (muted)" } else { "" }
+                ))
+            }
+            "mute" | "unmute" => {
+                let mute = sub == "mute";
+                let (audio, _, _) = self.audio_svc.as_mut().ok_or(errno::ERR_NOSYS)?;
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let (vol, _) = audio.get_mixer(sys)?;
+                audio.set_mixer(sys, vol, mute)?;
+                Ok(format!(
+                    "master output {} (volume={vol}%)",
+                    if mute { "muted" } else { "unmuted" }
+                ))
+            }
+            "tone" | "chord" | "chime" | "melody" => {
+                let (freq, ms, kind) = match sub {
+                    "chord" => (
+                        262u32,
+                        parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(600u32),
+                        audio_tone_kind::CHORD,
+                    ),
+                    "chime" => (880u32, 360u32, audio_tone_kind::CHIME),
+                    "melody" => (523u32, 750u32, audio_tone_kind::MELODY),
+                    _ => (
+                        parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(440u32),
+                        parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(400u32),
+                        audio_tone_kind::SINE,
+                    ),
+                };
+                let (audio, _, _) = self.audio_svc.as_mut().ok_or(errno::ERR_NOSYS)?;
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let frames = audio.play_tone(sys, freq, ms, 85, kind)?;
+                Ok(format!("playing {sub} ({freq} Hz, {ms} ms, {frames} frames queued)"))
+            }
+            "streams" => {
+                let (audio, _, _) = self.audio_svc.as_mut().ok_or(errno::ERR_NOSYS)?;
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let streams = audio.list_streams(sys)?;
+                if streams.is_empty() {
+                    return Ok(String::from("(no active audio streams)"));
+                }
+                let mut out = String::from("ID   DIR      RATE    CH  FMT    VOL   BUFFERED  LABEL\n");
+                for s in streams {
+                    let dir = match s.dir {
+                        AudioStreamDir::Playback => "play",
+                        AudioStreamDir::Capture => "capture",
+                    };
+                    let _ = writeln!(
+                        out,
+                        "#{:<3} {:<8} {:<7} {:<3} {:?}  {:>3}%{}  {:>8}  {}",
+                        s.id,
+                        dir,
+                        s.format.sample_rate,
+                        s.format.channels,
+                        s.format.sample_fmt,
+                        s.volume,
+                        if s.muted { "M" } else { " " },
+                        s.buffered_frames,
+                        s.label,
+                    );
+                }
+                Ok(out)
+            }
+            "play" => {
+                let target = parts.get(1).copied().ok_or(errno::ERR_INVAL)?;
+                let bytes = if target.starts_with('/') {
+                    self.fs_cat_impl(target, 4 * 1024 * 1024)?
+                } else {
+                    self.store_get(target)?
+                };
+                let wav = parse_wav(&bytes)?;
+                let fmt = wav.format;
+                let pcm_len = wav.pcm_bytes.len();
+                let (audio, _, _) = self.audio_svc.as_mut().ok_or(errno::ERR_NOSYS)?;
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let sid = audio.open_stream(
+                    sys,
+                    AudioStreamDir::Playback,
+                    fmt,
+                    100,
+                    target,
+                    audio_rights::PLAY,
+                )?;
+                let written = audio.write_stream(sys, sid, wav.pcm_bytes)?;
+                let ms = (written / fmt.frame_bytes().max(1)) as u64 * 1000
+                    / (fmt.sample_rate.max(1) as u64);
+                Ok(format!(
+                    "playing '{target}' ({} Hz {} ch {:?}, {written}/{pcm_len} B, ~{ms} ms, stream #{sid})",
+                    fmt.sample_rate, fmt.channels, fmt.sample_fmt
+                ))
+            }
+            "record" => {
+                let ms: u64 = parts
+                    .get(1)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(500u64)
+                    .clamp(50, 3000);
+                let dest = parts.get(2).copied().ok_or(errno::ERR_INVAL)?;
+                let want_bytes = ((48_000u64 * ms / 1000) as usize) * 4;
+
+                let sid = {
+                    let (audio, _, _) = self.audio_svc.as_mut().ok_or(errno::ERR_NOSYS)?;
+                    let sys = self.sys.as_mut().expect("SystemRing missing");
+                    audio.open_stream(
+                        sys,
+                        AudioStreamDir::Capture,
+                        PcmFormat::NATIVE,
+                        100,
+                        dest,
+                        audio_rights::CAPTURE,
+                    )?
+                };
+
+                let mut captured = Vec::with_capacity(want_bytes);
+                let mut tmp = vec![0u8; 4096];
+                let start = self.monotonic_ns();
+                let deadline = start.saturating_add((ms + 250).saturating_mul(1_000_000));
+                while captured.len() < want_bytes && self.monotonic_ns() < deadline {
+                    let got = {
+                        let (audio, _, _) = self.audio_svc.as_mut().ok_or(errno::ERR_NOSYS)?;
+                        let sys = self.sys.as_mut().expect("SystemRing missing");
+                        audio.read_stream(sys, sid, &mut tmp)?
+                    };
+                    if got > 0 {
+                        let take = got.min(want_bytes - captured.len());
+                        captured.extend_from_slice(&tmp[..take]);
+                    } else {
+                        let _ = ring_enter(enter_flags::YIELD, 0, 0);
+                    }
+                }
+                {
+                    let (audio, _, _) = self.audio_svc.as_mut().ok_or(errno::ERR_NOSYS)?;
+                    let sys = self.sys.as_mut().expect("SystemRing missing");
+                    let _ = audio.close_stream(sys, sid);
+                }
+
+                let wav = encode_wav_s16(48_000, 2, &captured);
+                if dest.starts_with('/') {
+                    self.ext4_write_impl(dest, &wav)?;
+                } else {
+                    self.store_put(dest, &[("kind", "audio"), ("format", "wav")], &wav)?;
+                }
+                Ok(format!(
+                    "recorded {} frames ({} B WAV) to '{dest}'",
+                    captured.len() / 4,
+                    wav.len()
+                ))
+            }
+            _ => Err(errno::ERR_INVAL),
+        }
+    }
 }

@@ -20,6 +20,26 @@ name = "cairn-abi"
 version = "0.1.0"
 
 [[package]]
+name = "cairn-audio"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-virtio",
+]
+
+[[package]]
+name = "cairn-audio-svc"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-audio",
+ "cairn-rt",
+ "cairn-std",
+ "cairn-svc",
+]
+
+[[package]]
 name = "cairn-bench"
 version = "0.1.0"
 dependencies = [
@@ -241,6 +261,7 @@ name = "cairn-init"
 version = "0.1.0"
 dependencies = [
  "cairn-abi",
+ "cairn-audio",
  "cairn-ext4",
  "cairn-fs",
  "cairn-log",
@@ -358,6 +379,17 @@ version = "0.1.0"
 dependencies = [
  "cairn-abi",
  "cairn-rt",
+]
+
+[[package]]
+name = "cairn-play"
+version = "0.1.0"
+dependencies = [
+ "cairn",
+ "cairn-abi",
+ "cairn-audio",
+ "cairn-rt",
+ "cairn-svc",
 ]
 
 [[package]]
@@ -496,6 +528,7 @@ name = "cairn-svc"
 version = "0.1.0"
 dependencies = [
  "cairn-abi",
+ "cairn-audio",
  "cairn-crypto",
  "cairn-ext4",
  "cairn-fs",

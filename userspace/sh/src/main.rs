@@ -691,6 +691,11 @@ impl ShellHost for RpcShellHost {
         Err(errno::ERR_PERM)
     }
 
+    fn audio_cmd(&mut self, args: &str) -> Result<String, i64> {
+        let n = self.rpc.audio_cmd(&mut self.sys, args, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
     // --- Privileged Actions (Denied) ---
 
     fn run_self_tests(&mut self) -> (u32, u32, u32) {

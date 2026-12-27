@@ -283,6 +283,9 @@ pub mod sh_op {
 
     /// Admin-only crash dump clearing (rejected with `ERR_PERM` for `TrustTier::User`).
     pub const CRASH_CLEAR: u16 = 54;
+
+    /// Execute an `audio` subcommand against `audio-svc` (`args: str16` in slot 0, `args[0] = max_resp`).
+    pub const AUDIO_CMD: u16 = 55;
 }
 
 /// Fixed 32-byte non-privileged system summary returned by [`sh_op::SYS_INFO`].

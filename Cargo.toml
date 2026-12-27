@@ -16,6 +16,7 @@ members = [
     "crates/cairn-virtio",
     "crates/cairn-nvme",
     "crates/cairn-gpu",
+    "crates/cairn-audio",
     "crates/cairn-input",
     "crates/cairn-usb",
     "crates/cairn-net",
@@ -63,6 +64,8 @@ members = [
     "userspace/usb-svc",
     "userspace/hid-svc",
     "userspace/fb-svc",
+    "userspace/audio-svc",
+    "userspace/play",
     "userspace/term",
     "userspace/clock",
     "userspace/linux-emu",
@@ -88,6 +91,7 @@ default-members = [
     "crates/cairn-virtio",
     "crates/cairn-nvme",
     "crates/cairn-gpu",
+    "crates/cairn-audio",
     "crates/cairn-input",
     "crates/cairn-usb",
     "crates/cairn-net",
@@ -120,6 +124,7 @@ cairn-crypto = { path = "crates/cairn-crypto" }
 cairn-virtio = { path = "crates/cairn-virtio" }
 cairn-nvme = { path = "crates/cairn-nvme" }
 cairn-gpu = { path = "crates/cairn-gpu" }
+cairn-audio = { path = "crates/cairn-audio" }
 cairn-input = { path = "crates/cairn-input" }
 cairn-usb = { path = "crates/cairn-usb" }
 cairn-net = { path = "crates/cairn-net" }

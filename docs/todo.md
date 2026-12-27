@@ -187,4 +187,7 @@ Comprehensive backlog compiled from our full codebase audit (kernel, drivers, se
 - [x] **Tier 1 — Custom Target JSON (`targets/{aarch64,x86_64,riscv64gc}-unknown-cairn.json` + `targets/README.md`)**:
   - Baked `os: "cairn"`, `relocation-model: "pic"`, `position-independent-executables: true`, Cairn linker scripts, and baseline SIMD/FP features into all 3 target specs.
 - [ ] **Tier 2 — Native Rust `std` Port (`library/std/src/sys/pal/cairn/`)**: *(upstream / `rustc` fork milestone; all Cairn kernel & runtime prerequisites — `OP_FUTEX`, `OP_RANDOM`, `ClockVdsoPage`, `OP_VCORE_CREATE`, `cairn::std::*` — are now in place!)*
-- [ ] **Additional Bare-Metal Drivers**: EFI GOP / SimpleFB display fallback, AHCI/SATA, SDHCI/eMMC, Intel `e1000e`/`igc` NICs, and `audio-svc` (VirtIO-snd).
+- [x] **Intel HDA Sound Stack (`crates/cairn-audio`, `audio-svc`, `cairn.audio.v1`, `play`, `audio` shell CLI)**: PCIe `ich9-intel-hda` + `hda-duplex` over native hardware IOMMU across all 3 architectures + macOS `coreaudio`, multi-stream software mixer & resampler (supporting 8–96 kHz `U8`/`S16LE`/`F32LE`, including 11.025 kHz U8 mono), full-duplex playback & capability-isolated capture (`PLAY` vs `CAPTURE`), RIFF/WAVE codec, and built-in synth.
+- [ ] **USB Audio Class (`usb-audio` / UAC1 over `usb-svc` xHCI)**: deferred for later — pluggable second backend behind `audio-svc` once needed.
+- [ ] **Doom Port (L0 / L1)**: framebuffer on `fb-svc` + 11.025 kHz U8 mono SFX & music on `audio-svc` (`cairn.audio.v1`).
+- [ ] **Additional Bare-Metal Drivers**: EFI GOP / SimpleFB display fallback, AHCI/SATA, SDHCI/eMMC, Intel `e1000e`/`igc` NICs.

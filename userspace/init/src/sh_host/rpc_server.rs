@@ -721,6 +721,25 @@ impl InitShellHost {
                 };
                 (cqe, false)
             }
+            sh_op::AUDIO_CMD => {
+                let mut r = WireReader::new(&req_bytes);
+                let max_resp = (sqe.args[0] as usize).min(slot_size);
+                let cqe = match r.read_str16() {
+                    Some(args) => match self.audio_cmd(args) {
+                        Ok(text) => {
+                            let bytes = text.as_bytes();
+                            let mut len = bytes.len().min(max_resp);
+                            while len > 0 && !text.is_char_boundary(len) {
+                                len -= 1;
+                            }
+                            reply_slab(&bytes[..len])
+                        }
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    },
+                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
             sh_op::FS_MOUNT
             | sh_op::FS_UMOUNT
             | sh_op::AUDIT_ROTATE

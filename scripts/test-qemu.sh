@@ -105,7 +105,7 @@ run_arch() {
     echo "[cairn-test] Building & testing arch=$ARCH ($TARGET, profile=$CAIRN_PROFILE)"
     echo "============================================================"
 
-    RUSTFLAGS="-C relocation-model=pic" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" "${CARGO_PROFILE_ARGS[@]}" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-fs-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-broker-svc -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-fb-svc -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig -p cairn-tar -p cairn-hexdump -p cairn-term -p cairn-linux-emu -p cairn-bench --target "$TARGET"
+    RUSTFLAGS="-C relocation-model=pic" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" "${CARGO_PROFILE_ARGS[@]}" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-fs-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-broker-svc -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-fb-svc -p cairn-audio-svc -p cairn-play -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig -p cairn-tar -p cairn-hexdump -p cairn-term -p cairn-linux-emu -p cairn-bench --target "$TARGET"
     "$ROOT_DIR/scripts/build-sdk-examples.sh" "$ARCH"
     "$ROOT_DIR/scripts/build-micropython.sh" "$ARCH"
     "$ROOT_DIR/scripts/build-linux-guest.sh" "$ARCH"
@@ -153,6 +153,8 @@ run_arch() {
     cp "$BIN_DIR/usb-svc" "$INITRD_STAGE/usb-svc"
     cp "$BIN_DIR/hid-svc" "$INITRD_STAGE/hid-svc"
     cp "$BIN_DIR/fb-svc" "$INITRD_STAGE/fb-svc"
+    cp "$BIN_DIR/audio-svc" "$INITRD_STAGE/audio-svc"
+    cp "$BIN_DIR/play" "$INITRD_STAGE/play"
     cp "$BIN_DIR/time-svc" "$INITRD_STAGE/time-svc"
     cp "$BIN_DIR/log-svc" "$INITRD_STAGE/log-svc"
     cp "$BIN_DIR/session-svc" "$INITRD_STAGE/session-svc"
@@ -227,6 +229,9 @@ EOF
                 -device nvme,drive=nvmedisk,serial=cairn-nvme0
                 -netdev user,id=net0
                 -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
+                -audiodev none,id=snd0
+                -device ich9-intel-hda
+                -device hda-duplex,audiodev=snd0
                 -device qemu-xhci,id=xhci
                 -device usb-kbd,bus=xhci.0
                 -device usb-tablet,bus=xhci.0
@@ -254,6 +259,9 @@ EOF
                 -device nvme,drive=nvmedisk,serial=cairn-nvme0
                 -netdev user,id=net0
                 -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
+                -audiodev none,id=snd0
+                -device ich9-intel-hda
+                -device hda-duplex,audiodev=snd0
                 -device qemu-xhci,id=xhci
                 -device usb-kbd,bus=xhci.0
                 -device usb-tablet,bus=xhci.0
@@ -282,6 +290,9 @@ EOF
                 -device nvme,drive=nvmedisk,serial=cairn-nvme0
                 -netdev user,id=net0
                 -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on
+                -audiodev none,id=snd0
+                -device ich9-intel-hda
+                -device hda-duplex,audiodev=snd0
                 -device qemu-xhci,id=xhci
                 -device usb-kbd,bus=xhci.0
                 -device usb-tablet,bus=xhci.0
@@ -302,8 +313,8 @@ EOF
         echo "[cairn-test] FAIL ($ARCH): one or more userspace tests failed" >&2
         return 1
     fi
-    if ! grep -q "\[TEST-SUMMARY\] passed=30 failed=0 skipped=0" "$LOG_FILE"; then
-        echo "[cairn-test] FAIL ($ARCH): expected passed=30 failed=0 skipped=0 (full SMP-4 + IOMMU + fs-svc + net-svc + vault/pty/usb/hid + time/log/session/crash/dns/dev + multi-lang + MicroPython + User sh + Two-Stage Store + Stone Repo Dogfood)" >&2
+    if ! grep -q "\[TEST-SUMMARY\] passed=31 failed=0 skipped=0" "$LOG_FILE"; then
+        echo "[cairn-test] FAIL ($ARCH): expected passed=31 failed=0 skipped=0 (full SMP-4 + IOMMU + fs-svc + net-svc + vault/pty/usb/hid/audio + time/log/session/crash/dns/dev + multi-lang + MicroPython + User sh + Two-Stage Store + Stone Repo Dogfood)" >&2
         return 1
     fi
     echo "[cairn-test] PASS ($ARCH): $(grep '\[TEST-SUMMARY\]' "$LOG_FILE" | tail -n 1)"
@@ -316,7 +327,7 @@ if [[ "$MODE" == "all" ]]; then
     run_arch x86_64
     run_arch riscv64
     echo ""
-    echo "[cairn-test] ALL HOST TESTS + AARCH64 + X86_64 + RISCV64 (ALL -smp 4 + NATIVE IOMMU, 30/30 PASS, 0 SKIP) PASSED!"
+    echo "[cairn-test] ALL HOST TESTS + AARCH64 + X86_64 + RISCV64 (ALL -smp 4 + NATIVE IOMMU, 31/31 PASS, 0 SKIP) PASSED!"
 else
     run_arch "$MODE"
 fi

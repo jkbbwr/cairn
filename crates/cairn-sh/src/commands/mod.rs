@@ -1424,6 +1424,7 @@ pub(super) fn exec_command_with_env_status<H: ShellHost>(
         "session" => svc_cmds::cmd_session(host, state, rest),
         "dev" => svc_cmds::cmd_dev(host, rest),
         "crash" => svc_cmds::cmd_crash(host, privilege, rest),
+        "audio" => svc_cmds::cmd_audio(host, rest),
         "ls" => store_cmds::cmd_ls(host, state, rest),
         "store" => store_cmds::cmd_store(host, state, privilege, rest),
         "fs_ls" => fs_cmds::cmd_fs_ls_alias(host, state, rest),

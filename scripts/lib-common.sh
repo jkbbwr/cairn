@@ -318,7 +318,8 @@ cairn_build_and_seed_stage2() {
         ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} \
         -p cairn-net-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc \
         -p cairn-hid-svc -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc \
-        -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-httpd \
+        -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-audio-svc \
+        -p cairn-play -p cairn-httpd \
         -p cairn-sshd -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig \
         -p cairn-tar -p cairn-hexdump -p cairn-sh-bin -p cairn-edit -p cairn-top \
         -p cairn-dmesg -p cairn-lspci -p cairn-stone -p cairn-bench -p cairn-term \
@@ -336,7 +337,7 @@ cairn_build_and_seed_stage2() {
     local prog
     for prog in \
         net-svc vault-svc pty-svc usb-svc hid-svc time-svc log-svc session-svc \
-        crash-svc dns-svc dev-svc httpd sshd ssh curl nc dig tar hexdump sh \
+        crash-svc dns-svc dev-svc audio-svc play httpd sshd ssh curl nc dig tar hexdump sh \
         edit top dmesg lspci stone bench term clock fb-svc linux-emu; do
         cp "$bin_dir/$prog" "$stage2_stage/$prog"
     done
@@ -576,7 +577,19 @@ cairn_build_qemu_base_cmd() {
         )
     fi
 
+    local audio_drv="${CAIRN_AUDIO_BACKEND:-}"
+    if [[ -z "$audio_drv" ]]; then
+        if [[ "$(uname -s)" == "Darwin" ]]; then
+            audio_drv="coreaudio"
+        else
+            audio_drv="none"
+        fi
+    fi
+
     QEMU_CMD+=(
+        -audiodev "${audio_drv},id=snd0"
+        -device ich9-intel-hda
+        -device hda-duplex,audiodev=snd0
         -device qemu-xhci,id=xhci
         -device usb-kbd,bus=xhci.0
         -device usb-tablet,bus=xhci.0

@@ -6,9 +6,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
+use cairn_audio::is_hda_pci_class;
 use cairn_fs::DirRights;
 use cairn_sh::{BootNode, SAK_BYTE, ShellHost, parse_boot_tree};
 use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes};
+use cairn_svc::audio::{AUDIO_SVC_PROTOCOL, AudioServiceClient};
 use cairn_svc::crash::{CRASH_SVC_PROTOCOL, CrashServiceClient};
 use cairn_svc::dev::{DEV_SVC_PROTOCOL, DevServiceClient};
 use cairn_svc::dns::{DNS_SVC_PROTOCOL, DnsServiceClient};
@@ -39,7 +41,8 @@ use super::rings::{
 use super::{DEFAULT_MAX_SUPERVISED_RESTARTS, RestartPolicy, TrackedDomain};
 use crate::sh_host::{FbChannelMeta, InitShellHost};
 use crate::{
-    BROKER_RING_VA, CAP_CRASH_SVC_QUOTA, CAP_DEV_SVC_QUOTA, CAP_DNS_SVC_QUOTA, CAP_FB_SVC_QUOTA,
+    AUDIO_SVC_RING_VA, BROKER_RING_VA, CAP_AUDIO_SVC_QUOTA, CAP_CRASH_SVC_QUOTA,
+    CAP_DEV_SVC_QUOTA, CAP_DNS_SVC_QUOTA, CAP_FB_SVC_QUOTA,
     CAP_FS_SVC_QUOTA, CAP_HID_SVC_QUOTA, CAP_LOG_SVC_QUOTA, CAP_PTY_SVC_QUOTA,
     CAP_SESSION_SVC_QUOTA, CAP_SHELL_BROKER_QUOTA, CAP_SHELL_NET_QUOTA, CAP_SHELL_STORE_QUOTA,
     CAP_SHELL_TTY_QUOTA, CAP_TIME_SVC_QUOTA, CAP_USB_SVC_QUOTA, CAP_VAULT_SVC_QUOTA,
@@ -1604,6 +1607,134 @@ impl InitShellHost {
         None
     }
 
+    fn has_hda_pci(&mut self) -> bool {
+        for dev_idx in 0..MAX_PCI_DEVICES {
+            let ud = self.alloc_ud();
+            let Ok(cqe) = self.submit(sqe_pci_enum_info(dev_idx, pci_query::IDENTITY, 0, ud))
+            else {
+                break;
+            };
+            let base_class = ((cqe.aux64 >> 16) & 0xFF) as u8;
+            let sub_class = ((cqe.aux64 >> 8) & 0xFF) as u8;
+            if is_hda_pci_class(base_class, sub_class) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn spawn_audio_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
+        let elf_bytes = self.load_elf_bytes("audio-svc")?;
+        let attach_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            create_producer_ring(sys, &mut self.next_ud, AUDIO_SVC_RING_VA)
+        };
+        let (prod, slab, db_cap, ep_cap, ep_id) = attach_res.ok()?;
+        let ud_qs = self.alloc_ud();
+        if self
+            .submit(sqe_quota_split(
+                CapId::SELF_QUOTA,
+                quota_bytes,
+                CAP_AUDIO_SVC_QUOTA,
+                ud_qs,
+            ))
+            .is_err()
+        {
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+            let ud_db = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut self.next_ud, AUDIO_SVC_RING_VA);
+            return None;
+        }
+        let cfg = SpawnConfig {
+            quota_cap: CAP_AUDIO_SVC_QUOTA,
+            trust_tier: TrustTier::System,
+            endpoint_cap: ep_cap,
+            role: spawn_role::IPC_CONSUMER,
+            loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
+        };
+        let spawn_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
+        };
+        if let Ok((dom_cap, dom_id)) = spawn_res {
+            let mut client = AudioServiceClient::new(prod, slab, db_cap);
+            let ready = {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                client.info(sys).is_ok()
+            };
+            if ready {
+                self.audio_svc = Some((client, dom_cap, db_cap));
+                self.audio_ep = Some((ep_cap, ep_id));
+                return Some((dom_cap, dom_id));
+            }
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = client.shutdown_service(sys);
+            let ud_d = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
+        }
+        let ud_q = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(
+            CAP_AUDIO_SVC_QUOTA,
+            sqe_flags::FORCE_CASCADE,
+            ud_q,
+        ));
+        let ud_ep = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+        let ud_db = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+        let sys = self.sys.as_mut().expect("SystemRing missing");
+        unmap_peer_ring(sys, &mut self.next_ud, AUDIO_SVC_RING_VA);
+        None
+    }
+
+    pub(crate) fn start_audio_svc_if_present(&mut self) -> bool {
+        if self.audio_svc.is_some() {
+            return true;
+        }
+        if !self.has_hda_pci() {
+            return false;
+        }
+        let (policy, parsed_quota) =
+            self.boot_tree_service_policy(&["audio", "audio-svc"], RestartPolicy::OnFault);
+        let quota_bytes = parsed_quota.max(8 * 1024 * 1024);
+        if let Some((dom_cap, dom_id)) = self.spawn_audio_svc_instance(quota_bytes) {
+            self.tracked.push(TrackedDomain {
+                alias: String::from("audio"),
+                cap_id: dom_cap,
+                domain_id: dom_id,
+                trust_tier: TrustTier::System,
+                quota_cap: Some(CAP_AUDIO_SVC_QUOTA),
+                launch_env: Vec::new(),
+                elf_name: Some(String::from("audio-svc")),
+                quota_bytes,
+                restart_policy: policy,
+                restarts: 0,
+                max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
+                lifecycle_mailbox_va: 0,
+                doorbell_cap: None,
+            });
+            let audio_ep_id = self.audio_ep.map(|(_, id)| id).unwrap_or(0);
+            if let Some((broker, _, _)) = self.broker.as_mut() {
+                let init_dom_id = self.boot.domain_id;
+                let rec = BrokerRecord::new(
+                    "audio",
+                    AUDIO_SVC_PROTOCOL,
+                    audio_ep_id,
+                    dom_id,
+                    TrustTier::System as u8,
+                    1,
+                );
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = broker.register(sys, &rec, init_dom_id, TrustTier::User);
+            }
+            return true;
+        }
+        false
+    }
+
     fn has_virtio_gpu_pci(&mut self) -> bool {
         for dev_idx in 0..MAX_PCI_DEVICES {
             let ud = self.alloc_ud();
@@ -2638,10 +2769,37 @@ impl InitShellHost {
         if self.start_fb_svc_if_present() {
             self.write_str(" fb");
         }
+        // 10. Autostart audio-svc (`cairn.audio.v1`) only when an Intel HDA PCI device (`04:03`) is present.
+        if self.start_audio_svc_if_present() {
+            self.write_str(" audio");
+        }
         self.write_str("\r\n");
     }
 
     pub(crate) fn shutdown_boot_tree_services(&mut self) {
+        if let Some((mut audio_svc, dom_cap, db_cap)) = self.audio_svc.take() {
+            {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = audio_svc.shutdown_service(sys);
+            }
+            let ud_d = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
+            if let Some((ep_cap, _)) = self.audio_ep.take() {
+                let ud_ep = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+            }
+            let ud_db = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+            let ud_q = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(
+                CAP_AUDIO_SVC_QUOTA,
+                sqe_flags::FORCE_CASCADE,
+                ud_q,
+            ));
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut self.next_ud, AUDIO_SVC_RING_VA);
+            self.tracked.retain(|d| d.cap_id != dom_cap);
+        }
         if let Some((mut dev_svc, dom_cap, db_cap)) = self.dev_svc.take() {
             {
                 let sys = self.sys.as_mut().expect("SystemRing missing");

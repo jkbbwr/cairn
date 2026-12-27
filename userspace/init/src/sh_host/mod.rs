@@ -23,6 +23,7 @@ use cairn_rt::{InflightSlotSet, RingConsumer};
 use cairn_sh::ShellHost;
 use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, TarArchive, spawn_elf_from_bytes};
 use cairn_store::CairnStore;
+use cairn_svc::audio::AudioServiceClient;
 use cairn_svc::crash::{CrashServiceClient, crash_fault};
 use cairn_svc::dev::DevServiceClient;
 use cairn_svc::dns::DnsServiceClient;
@@ -226,6 +227,8 @@ pub(crate) struct InitShellHost {
     pub(crate) dns_ep: Option<(CapId, u32)>,
     pub(crate) dev_svc: Option<(DevServiceClient, CapId, CapId)>,
     pub(crate) dev_ep: Option<(CapId, u32)>,
+    pub(crate) audio_svc: Option<(AudioServiceClient, CapId, CapId)>,
+    pub(crate) audio_ep: Option<(CapId, u32)>,
     pub(crate) blk: Option<(VirtioBlkDriver, FatVolume)>,
     pub(crate) ext4: Option<Ext4Volume<VirtioBlkDriver>>,
     pub(crate) store: Option<CairnStore<VirtioBlkDriver>>,
@@ -306,6 +309,8 @@ impl InitShellHost {
             dns_ep: None,
             dev_svc: None,
             dev_ep: None,
+            audio_svc: None,
+            audio_ep: None,
             blk: None,
             ext4: None,
             store: None,

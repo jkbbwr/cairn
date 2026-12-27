@@ -165,5 +165,8 @@ pub(crate) fn run_all_tests(suite: &mut TestSuite, archive: TarArchive<'static>)
     suite.run("stone_repo_dogfood_and_ports", |ctx| {
         services::test_stone_repo_dogfood_and_ports(ctx, archive)
     });
+    suite.run("intel_hda_audio_svc_mixer_playback_and_capture", |ctx| {
+        services::test_intel_hda_audio_svc_mixer_playback_and_capture(ctx, archive)
+    });
 }
 
