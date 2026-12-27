@@ -16,6 +16,7 @@ mod syscalls;
 pub use scheduler::ap_main;
 
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
@@ -33,7 +34,7 @@ use cairn_core::dma_drain::DmaDrainManager;
 use cairn_core::escrow::EscrowTable;
 use cairn_core::flight::emit_flight;
 use cairn_core::qsbr::{QsbrEngine, RetiredItem};
-use cairn_core::quota::{MemoryQuotaTable, QuotaId};
+use cairn_core::quota::QuotaId;
 use cairn_core::slab::BufferSlabMeta;
 use cairn_rt::{USER_BOOTSTRAP_VA, UserBootstrap};
 
@@ -51,9 +52,11 @@ use scheduler::{
     smp_vcore_scheduler_loop,
 };
 use state::{
-    CORE_IDLE_DOMAIN, CORE_STATES, GLOBAL_QSBR_EPOCH, GLOBAL_RUNNABLE_COUNT, HAS_CONSOLE_WAITERS,
-    IDLE_SCHED_CORES, IPC_GROUP_COUNT, IPC_STATE, PENDING_QSBR_RECLAIM, PENDING_WAIT_DEADLINES,
-    SCHED, SCHED_READY, SCHED_WAKE_SEQ, SQPOLL_SLEEPING, STANDALONE_SLAB_PAGES, domain_meta,
+    CORE_IDLE_DOMAIN, CORE_STATES, CPU_RUNQUEUES, DomainMemLock, DomainMemState,
+    GLOBAL_QSBR_EPOCH, GLOBAL_RUNNABLE_COUNT, HAS_CONSOLE_WAITERS, IDLE_SCHED_CORES,
+    IPC_GROUP_COUNT, IPC_STATE, PENDING_QSBR_RECLAIM, PENDING_WAIT_DEADLINES, QUOTAS, SCHED,
+    SCHED_READY, SCHED_WAKE_SEQ, SQPOLL_SLEEPING, STANDALONE_SLAB_PAGES, decrement_global_runnable,
+    domain_meta,
 };
 
 /// Strictly lower canonical user VA ceiling valid across Sv39, Sv48, x86_64, and AArch64.
@@ -397,7 +400,7 @@ fn splitmix64(mut z: u64) -> u64 {
 
 /// Lightweight, bounded `#![no_std]` per-domain VMA allocator managing
 /// `[AUTO_VA_BASE .. AUTO_VA_LIMIT)` with SplitMix64 ASLR guard-page spacing.
-struct VmaAllocator {
+pub(super) struct VmaAllocator {
     /// Sorted, non-overlapping `(base, len)` page-aligned intervals.
     ranges: Vec<(u64, u64)>,
     cursor: u64,
@@ -405,7 +408,7 @@ struct VmaAllocator {
 }
 
 impl VmaAllocator {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             ranges: Vec::new(),
             cursor: AUTO_VA_BASE,
@@ -448,11 +451,16 @@ impl VmaAllocator {
         }
     }
 
-    fn alloc_auto_va(&mut self, len: u64, entropy: u64) -> Result<u64, i64> {
+    pub(super) fn alloc_auto_va(&mut self, len: u64, entropy: u64) -> Result<u64, i64> {
         self.alloc_auto_va_aligned(len, PAGE_SIZE as u64, entropy)
     }
 
-    fn alloc_auto_va_aligned(&mut self, len: u64, align: u64, entropy: u64) -> Result<u64, i64> {
+    pub(super) fn alloc_auto_va_aligned(
+        &mut self,
+        len: u64,
+        align: u64,
+        entropy: u64,
+    ) -> Result<u64, i64> {
         if len == 0 || !align.is_power_of_two() || align < PAGE_SIZE as u64 {
             return Err(errno::ERR_INVAL);
         }
@@ -504,7 +512,7 @@ impl VmaAllocator {
         Ok(chosen)
     }
 
-    fn free_auto_va(&mut self, va: u64, len: u64) {
+    pub(super) fn free_auto_va(&mut self, va: u64, len: u64) {
         if len == 0 {
             return;
         }
@@ -598,10 +606,12 @@ struct Domain {
     id: u32,
     trust_tier: TrustTier,
     quota_id: QuotaId,
-    vspace: VSpace,
+    /// Immutable hardware activation token (`root_phys` + `asid`) for lock-free scheduling & shootdowns.
+    vspace_token: VSpaceToken,
+    /// Level 2 per-domain lock protecting `VSpace`, `anon_ranges`, `vma`, `owned_frames`, and `futex_waiters`.
+    mem: Arc<DomainMemLock>,
     cspace: CSpace,
     vcores: Vec<VCoreSlot>,
-    owned_frames: Vec<PhysAddr>,
     boot_module_frames: Vec<PhysAddr>,
     boot_pa: PhysAddr,
     page_tables_freed: bool,
@@ -616,35 +626,20 @@ struct Domain {
     last_fault_pc: u64,
     last_fault_far: u64,
     last_fault_esr: u64,
-    anon_ranges: Vec<(u64, u64)>,
+    /// Pending un-paged page fault `(vcore_idx, far, pc, is_write, is_exec)` captured if a
+    /// freshly started child faults before its supervisor finishes `OP_PAGER_REGISTER`.
+    last_page_fault: Option<(usize, u64, u64, bool, bool)>,
     pager_domain_id: Option<u32>,
     pager_cookie: u64,
     syscall_trap_supervisor: Option<usize>,
     syscall_trap_frame_pa: u64,
     stack_top_va: u64,
-    vma: VmaAllocator,
-    futex_waiters: Vec<FutexWaiter>,
 }
 
 impl Domain {
     #[inline]
-    pub(super) fn alloc_auto_va(&mut self, len: u64, entropy: u64) -> Result<u64, i64> {
-        self.vma.alloc_auto_va(len, entropy)
-    }
-
-    #[inline]
-    pub(super) fn alloc_auto_va_aligned(
-        &mut self,
-        len: u64,
-        align: u64,
-        entropy: u64,
-    ) -> Result<u64, i64> {
-        self.vma.alloc_auto_va_aligned(len, align, entropy)
-    }
-
-    #[inline]
-    pub(super) fn free_auto_va(&mut self, va: u64, len: u64) {
-        self.vma.free_auto_va(va, len);
+    pub(super) fn futex_waiter_count(&self) -> u32 {
+        self.mem.futex_waiter_count()
     }
 
     #[inline]
@@ -708,7 +703,6 @@ impl Domain {
 }
 
 struct KernelRuntime {
-    quotas: MemoryQuotaTable,
     qsbr: QsbrEngine<MAX_CPUS>,
     cdt: Cdt,
     escrow: EscrowTable,
@@ -733,13 +727,6 @@ struct KernelRuntime {
     next_domain_id: u32,
     next_asid: u16,
     modules: Vec<&'static LimineFile>,
-    /// Per-CPU FIFO ready queues storing unowned runnable `(dom_idx, vcore_idx)` pairs.
-    /// Strong invariant: `(d, v)` is in `cpu_runqueues[c]` iff `vcores[v].queued_on == Some(c)`,
-    /// `!domains[d].is_dead()`, `vcores[v].state == VCoreState::Runnable`, and
-    /// `vcores[v].running_on.is_none()`.
-    cpu_runqueues: [VecDeque<(usize, usize)>; MAX_CPUS],
-    /// Exact total number of queued unowned runnable VCores across all `cpu_runqueues`.
-    total_queued_runnable: u32,
 }
 
 // All raw HHDM ring pointers and static Limine module refs inside `KernelRuntime` refer
@@ -748,8 +735,7 @@ unsafe impl Send for KernelRuntime {}
 
 impl KernelRuntime {
     fn new(root_quota_bytes: u64) -> (Self, QuotaId) {
-        let mut quotas = MemoryQuotaTable::new();
-        let root_quota = quotas.create_root(root_quota_bytes);
+        let root_quota = QUOTAS.lock().create_root(root_quota_bytes);
         let qsbr = QsbrEngine::<MAX_CPUS>::new();
         let online = crate::arch::online_cpu_count().min(MAX_CPUS as u32);
         for c in 0..online {
@@ -766,7 +752,6 @@ impl KernelRuntime {
 
         (
             Self {
-                quotas,
                 qsbr,
                 cdt: Cdt::new(),
                 escrow: EscrowTable::default(),
@@ -786,8 +771,6 @@ impl KernelRuntime {
                 next_domain_id: 1,
                 next_asid: 1,
                 modules,
-                cpu_runqueues: core::array::from_fn(|_| VecDeque::new()),
-                total_queued_runnable: 0,
             },
             root_quota,
         )
@@ -848,7 +831,8 @@ impl KernelRuntime {
                     CORE_STATES[c].running_domain.load(Ordering::Acquire) != CORE_IDLE_DOMAIN
                         || (online > 1 && c == me),
                 );
-                let load = (self.cpu_runqueues[c].len() << 1) + running_pen;
+                let qlen = CORE_STATES[c].local_runnable_hint.load(Ordering::Acquire) as usize;
+                let load = (qlen << 1) + running_pen;
                 if load < best_load {
                     best_load = load;
                     best_c = c;
@@ -857,13 +841,15 @@ impl KernelRuntime {
             best_c
         };
 
-        self.cpu_runqueues[target_cpu].push_back((dom_idx, vcore_idx));
+        {
+            let mut q = CPU_RUNQUEUES[target_cpu].lock();
+            q.entries.push_back((dom_idx, vcore_idx));
+            CORE_STATES[target_cpu]
+                .local_runnable_hint
+                .store(q.entries.len() as u32, Ordering::Release);
+            GLOBAL_RUNNABLE_COUNT.fetch_add(1, Ordering::AcqRel);
+        }
         self.domains[dom_idx].vcores[vcore_idx].queued_on = Some(target_cpu);
-        self.total_queued_runnable = self.total_queued_runnable.saturating_add(1);
-        CORE_STATES[target_cpu]
-            .local_runnable_hint
-            .store(self.cpu_runqueues[target_cpu].len() as u32, Ordering::Release);
-        GLOBAL_RUNNABLE_COUNT.store(self.total_queued_runnable, Ordering::Release);
         SCHED_WAKE_SEQ.fetch_add(1, Ordering::Release);
         Some(target_cpu as u32)
     }
@@ -890,39 +876,44 @@ impl KernelRuntime {
         let Some(c) = self.domains[dom_idx].vcores[vcore_idx].queued_on.take() else {
             return;
         };
-        if let Some(pos) = self.cpu_runqueues[c]
+        let mut q = CPU_RUNQUEUES[c].lock();
+        if let Some(pos) = q
+            .entries
             .iter()
             .position(|&(d, v)| d == dom_idx && v == vcore_idx)
         {
-            self.cpu_runqueues[c].remove(pos);
-            self.total_queued_runnable = self.total_queued_runnable.saturating_sub(1);
+            q.entries.remove(pos);
             CORE_STATES[c]
                 .local_runnable_hint
-                .store(self.cpu_runqueues[c].len() as u32, Ordering::Release);
-            GLOBAL_RUNNABLE_COUNT.store(self.total_queued_runnable, Ordering::Release);
+                .store(q.entries.len() as u32, Ordering::Release);
+            decrement_global_runnable(1);
         }
     }
 
     /// Migrates any runnable VCores queued on Core 1 to non-SQPOLL CPUs when Core 1
     /// transitions into dedicated `SQPOLL` mode.
     pub(super) fn migrate_sqpoll_cpu_runqueue(&mut self) {
-        if MAX_CPUS <= 1 || self.cpu_runqueues[1].is_empty() {
+        if MAX_CPUS <= 1 || CORE_STATES[1].local_runnable_hint.load(Ordering::Acquire) == 0 {
             return;
         }
-        let mut drained = Vec::new();
-        while let Some((d, v)) = self.cpu_runqueues[1].pop_front() {
-            self.total_queued_runnable = self.total_queued_runnable.saturating_sub(1);
+        let drained: Vec<(usize, usize)> = {
+            let mut q = CPU_RUNQUEUES[1].lock();
+            if q.entries.is_empty() {
+                return;
+            }
+            let count = q.entries.len() as u32;
+            let items: Vec<(usize, usize)> = q.entries.drain(..).collect();
+            CORE_STATES[1]
+                .local_runnable_hint
+                .store(0, Ordering::Release);
+            decrement_global_runnable(count);
+            items
+        };
+        for (d, v) in drained {
             if d < self.domains.len() && v < self.domains[d].vcores.len() {
                 self.domains[d].vcores[v].queued_on = None;
-                drained.push((d, v));
+                self.enqueue_and_wake(d, v);
             }
-        }
-        CORE_STATES[1]
-            .local_runnable_hint
-            .store(0, Ordering::Release);
-        GLOBAL_RUNNABLE_COUNT.store(self.total_queued_runnable, Ordering::Release);
-        for (d, v) in drained {
-            self.enqueue_and_wake(d, v);
         }
     }
 
@@ -960,11 +951,19 @@ impl KernelRuntime {
             return;
         };
         let qid = self.domains[dom_idx].quota_id;
-        if !self.domains[dom_idx].page_tables_freed {
-            let dom_id = self.domains[dom_idx].id;
-            let asid = self.domains[dom_idx].vspace.asid();
-            self.domains[dom_idx].vspace.unmap_range(sr.base_va, 3);
-            self.domains[dom_idx].free_auto_va(sr.base_va, (3 * PAGE_SIZE) as u64);
+        let dom_id = self.domains[dom_idx].id;
+        let asid = self.domains[dom_idx].vspace_token.asid;
+        let did_unmap = {
+            let mut mem = self.domains[dom_idx].mem.lock();
+            if !mem.page_tables_freed {
+                mem.vspace.unmap_range(sr.base_va, 3);
+                mem.vma.free_auto_va(sr.base_va, (3 * PAGE_SIZE) as u64);
+                true
+            } else {
+                false
+            }
+        };
+        if did_unmap {
             self.shootdown_domain_tlb(dom_id, asid);
         }
         self.qsbr.retire(RetiredItem::QuarantinedFrame {
@@ -979,7 +978,7 @@ impl KernelRuntime {
             phys: sr.bitmap_pa.0,
             pages: 1,
         });
-        self.quotas.refund(qid, (3 * PAGE_SIZE) as u64);
+        QUOTAS.lock().refund(qid, (3 * PAGE_SIZE) as u64);
         self.sync_domain_quota_telemetry(dom_idx);
         self.advance_qsbr_epoch();
         self.sync_remote_quiescent_states();
@@ -1008,9 +1007,13 @@ impl KernelRuntime {
             vc.timer_deadline_ns = None;
             vc.running_on
         };
-        self.domains[tidx]
-            .futex_waiters
-            .retain(|w| w.vcore_idx != vidx);
+        if self.domains[tidx].futex_waiter_count() > 0 {
+            let mut mem = self.domains[tidx].mem.lock();
+            mem.futex_waiters.retain(|w| w.vcore_idx != vidx);
+            let rem = mem.futex_waiters.len();
+            drop(mem);
+            self.domains[tidx].mem.sync_futex_waiter_count(rem);
+        }
         if had_other_domain_wait {
             self.refresh_domain_wait_any_dag(tidx);
         }
@@ -1048,9 +1051,12 @@ impl KernelRuntime {
             if dom.is_dead() {
                 continue;
             }
-            for fw in &dom.futex_waiters {
-                if fw.deadline_ns > 0 {
-                    earliest_deadline = earliest_deadline.min(fw.deadline_ns);
+            if dom.futex_waiter_count() > 0 {
+                let mem = dom.mem.lock();
+                for fw in &mem.futex_waiters {
+                    if fw.deadline_ns > 0 {
+                        earliest_deadline = earliest_deadline.min(fw.deadline_ns);
+                    }
                 }
             }
             for (vidx, vc) in dom.vcores.iter().enumerate() {
@@ -1078,18 +1084,7 @@ impl KernelRuntime {
             }
         }
 
-        for c in 0..MAX_CPUS {
-            let hint = self.cpu_runqueues[c].len() as u32;
-            if CORE_STATES[c].local_runnable_hint.load(Ordering::Relaxed) != hint {
-                CORE_STATES[c]
-                    .local_runnable_hint
-                    .store(hint, Ordering::Release);
-            }
-        }
-        let global_runnable = self.total_queued_runnable;
-        if GLOBAL_RUNNABLE_COUNT.load(Ordering::Relaxed) != global_runnable {
-            GLOBAL_RUNNABLE_COUNT.store(global_runnable, Ordering::Release);
-        }
+        let global_runnable = GLOBAL_RUNNABLE_COUNT.load(Ordering::Acquire);
         if PENDING_WAIT_DEADLINES.load(Ordering::Relaxed) != earliest_deadline {
             PENDING_WAIT_DEADLINES.store(earliest_deadline, Ordering::Release);
         }
@@ -1140,9 +1135,9 @@ impl KernelRuntime {
         }
         if self.domains.iter().any(|d| {
             !d.is_dead()
-                && (d.owned_frames.contains(&pa)
-                    || d.boot_module_frames.contains(&pa)
-                    || d.vcores.iter().skip(1).any(|vc| vc.owns_frame(pa)))
+                && (d.boot_module_frames.contains(&pa)
+                    || d.vcores.iter().skip(1).any(|vc| vc.owns_frame(pa))
+                    || d.mem.lock().owned_frames.contains(&pa))
         }) {
             return true;
         }
@@ -1157,9 +1152,14 @@ impl KernelRuntime {
                 if self.domains[didx].is_dead() {
                     continue;
                 }
-                let asid = self.domains[didx].vspace.asid();
-                self.domains[didx].vspace.unmap_range(m.va, m.pages);
-                self.domains[didx].free_auto_va(m.va, (m.pages * PAGE_SIZE) as u64);
+                let asid = self.domains[didx].vspace_token.asid;
+                {
+                    let mut mem = self.domains[didx].mem.lock();
+                    if !mem.page_tables_freed {
+                        mem.vspace.unmap_range(m.va, m.pages);
+                        mem.vma.free_auto_va(m.va, (m.pages * PAGE_SIZE) as u64);
+                    }
+                }
                 if !affected.contains(&(m.domain_id, asid)) {
                     affected.push((m.domain_id, asid));
                 }
@@ -1180,9 +1180,14 @@ impl KernelRuntime {
                 if self.domains[didx].is_dead() {
                     continue;
                 }
-                let asid = self.domains[didx].vspace.asid();
-                self.domains[didx].vspace.unmap_range(m.va, m.pages);
-                self.domains[didx].free_auto_va(m.va, (m.pages * PAGE_SIZE) as u64);
+                let asid = self.domains[didx].vspace_token.asid;
+                {
+                    let mut mem = self.domains[didx].mem.lock();
+                    if !mem.page_tables_freed {
+                        mem.vspace.unmap_range(m.va, m.pages);
+                        mem.vma.free_auto_va(m.va, (m.pages * PAGE_SIZE) as u64);
+                    }
+                }
                 if !affected.contains(&(m.domain_id, asid)) {
                     affected.push((m.domain_id, asid));
                 }
@@ -1214,7 +1219,7 @@ impl KernelRuntime {
                 self.qsbr
                     .retire(RetiredItem::QuarantinedFrame { phys: pa.0, pages: 1 });
             }
-            self.quotas.refund(mem.owner_quota, refund_bytes);
+            QUOTAS.lock().refund(mem.owner_quota, refund_bytes);
             return true;
         }
         false
@@ -1261,7 +1266,7 @@ impl KernelRuntime {
                     for pa in mem.pages {
                         retire_frames.push((pa.0, 1));
                     }
-                    self.quotas.refund(qid, refund_bytes);
+                    QUOTAS.lock().refund(qid, refund_bytes);
                 }
             } else {
                 i += 1;
@@ -1274,7 +1279,7 @@ impl KernelRuntime {
                 let _ = self.unmap_slab_mappings(&slab.mappings);
                 let refund_bytes = (slab.pages * PAGE_SIZE) as u64;
                 retire_frames.push((slab.slab_pa.0, slab.pages as u32));
-                self.quotas.refund(qid, refund_bytes);
+                QUOTAS.lock().refund(qid, refund_bytes);
             }
         }
 
@@ -1298,9 +1303,14 @@ impl KernelRuntime {
         for (obs_dom_id, obs_va) in obs_maps {
             if let Some(obs_idx) = self.find_domain_idx(obs_dom_id) {
                 if !self.domains[obs_idx].is_dead() {
-                    let _ = self.domains[obs_idx].vspace.unmap_page(obs_va);
-                    self.domains[obs_idx].free_auto_va(obs_va, PAGE_SIZE as u64);
-                    let asid = self.domains[obs_idx].vspace.asid();
+                    let asid = self.domains[obs_idx].vspace_token.asid;
+                    {
+                        let mut obs_mem = self.domains[obs_idx].mem.lock();
+                        if !obs_mem.page_tables_freed {
+                            let _ = obs_mem.vspace.unmap_page(obs_va);
+                            obs_mem.vma.free_auto_va(obs_va, PAGE_SIZE as u64);
+                        }
+                    }
                     if !affected_obs.contains(&(obs_dom_id, asid)) {
                         affected_obs.push((obs_dom_id, asid));
                     }
@@ -1312,9 +1322,17 @@ impl KernelRuntime {
         }
 
         let dead_dom_id = self.domains[didx].id;
-        let dead_asid = self.domains[didx].vspace.asid();
+        let dead_asid = self.domains[didx].vspace_token.asid;
         self.shootdown_domain_tlb(dead_dom_id, dead_asid);
-        self.domains[didx].vspace.free_page_tables();
+        let frames: Vec<PhysAddr> = {
+            let mut mem = self.domains[didx].mem.lock();
+            mem.dead = true;
+            if !mem.page_tables_freed {
+                mem.page_tables_freed = true;
+                mem.vspace.free_page_tables();
+            }
+            mem.owned_frames.drain(..).collect()
+        };
         let mut secondary_ring_pages: usize = 0;
         for vc in self.domains[didx].vcores.iter_mut().skip(1) {
             if let Some(sr) = vc.sys_ring.take() {
@@ -1333,7 +1351,6 @@ impl KernelRuntime {
                 secondary_ring_pages += 3;
             }
         }
-        let frames: Vec<PhysAddr> = self.domains[didx].owned_frames.drain(..).collect();
         for pa in frames {
             self.qsbr
                 .retire(RetiredItem::QuarantinedFrame { phys: pa.0, pages: 1 });
@@ -1354,13 +1371,15 @@ impl KernelRuntime {
             .any(|(i, d)| i != didx && !d.is_dead() && d.quota_id == qid);
         if qid != QuotaId(0) && !other_live_shares_quota {
             self.reclaim_quota_backed_objects(qid);
-            if let Some(used) = self.quotas.get(qid).map(|q| q.used_bytes()) {
+            let mut quotas = QUOTAS.lock();
+            if let Some(used) = quotas.get(qid).map(|q| q.used_bytes()) {
                 if used > 0 {
-                    self.quotas.refund(qid, used);
+                    quotas.refund(qid, used);
                 }
             }
         } else if secondary_ring_pages > 0 {
-            self.quotas
+            QUOTAS
+                .lock()
                 .refund(qid, (secondary_ring_pages * PAGE_SIZE) as u64);
         }
 
@@ -1374,7 +1393,14 @@ impl KernelRuntime {
         let me = crate::arch::current_cpu().cpu_id;
         let was_sqpoll = self.domains[didx].sqpoll_enabled;
         self.domains[didx].sqpoll_enabled = false;
-        self.domains[didx].futex_waiters.clear();
+        // Mark dead and clear futex waiters under Level 2 lock BEFORE tearing down page tables
+        // so any concurrent standalone demand-zero fault fast path immediately aborts.
+        {
+            let mut mem = self.domains[didx].mem.lock();
+            mem.dead = true;
+            mem.futex_waiters.clear();
+        }
+        self.domains[didx].mem.sync_futex_waiter_count(0);
         for vc in &mut self.domains[didx].vcores {
             vc.pending_wait_any.clear();
             vc.timer_deadline_ns = None;
@@ -1498,11 +1524,14 @@ impl KernelRuntime {
             return;
         }
         let qid = self.domains[domain_idx].quota_id;
-        if let Some(q) = self.quotas.get(qid) {
+        let snapshot = QUOTAS
+            .lock()
+            .get(qid)
+            .map(|q| (q.used_bytes(), q.limit_bytes()));
+        if let Some((used, limit)) = snapshot {
             let tel = self.domains[domain_idx].telemetry();
-            tel.quota_used_bytes.store(q.used_bytes(), Ordering::Relaxed);
-            tel.quota_limit_bytes
-                .store(q.limit_bytes(), Ordering::Relaxed);
+            tel.quota_used_bytes.store(used, Ordering::Relaxed);
+            tel.quota_limit_bytes.store(limit, Ordering::Relaxed);
         }
     }
 
@@ -1609,16 +1638,13 @@ impl KernelRuntime {
 
         // Rollback helper invoked on any pre-push allocation/quota/map failure so
         // page tables, physical frames, and quota charges are never leaked.
-        let rollback = |quotas: &mut MemoryQuotaTable,
-                        mut vs: VSpace,
-                        frames: Vec<PhysAddr>,
-                        charged: u64| {
+        let rollback = |mut vs: VSpace, frames: Vec<PhysAddr>, charged: u64| {
             vs.free_page_tables();
             for pa in frames {
                 frame::free_frame(pa);
             }
             if charged > 0 {
-                quotas.refund(quota_id, charged);
+                QUOTAS.lock().refund(quota_id, charged);
             }
         };
 
@@ -1626,8 +1652,8 @@ impl KernelRuntime {
         // BEFORE allocating physical frames.
         let upfront_pages = USER_STACK_PAGES + 3 + if ipc_group_id.is_none() { 2 } else { 0 };
         let upfront_bytes = (upfront_pages * PAGE_SIZE) as u64;
-        if let Err(e) = self.quotas.charge(quota_id, upfront_bytes) {
-            rollback(&mut self.quotas, vspace, owned_frames, charged_bytes);
+        if let Err(e) = QUOTAS.lock().charge(quota_id, upfront_bytes) {
+            rollback(vspace, owned_frames, charged_bytes);
             return Err(e);
         }
         charged_bytes += upfront_bytes;
@@ -1637,7 +1663,7 @@ impl KernelRuntime {
         let stack_top_va = stack_base_va + (USER_STACK_PAGES * PAGE_SIZE) as u64;
         for p in 0..USER_STACK_PAGES {
             let Some(pa) = frame::alloc_frame() else {
-                rollback(&mut self.quotas, vspace, owned_frames, charged_bytes);
+                rollback(vspace, owned_frames, charged_bytes);
                 return Err(errno::ERR_NOMEM);
             };
             owned_frames.push(pa);
@@ -1646,7 +1672,7 @@ impl KernelRuntime {
                 pa,
                 MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
             ) {
-                rollback(&mut self.quotas, vspace, owned_frames, charged_bytes);
+                rollback(vspace, owned_frames, charged_bytes);
                 return Err(e);
             }
         }
@@ -1669,7 +1695,7 @@ impl KernelRuntime {
             })() {
                 Ok(v) => v,
                 Err(e) => {
-                    rollback(&mut self.quotas, vspace, owned_frames, charged_bytes);
+                    rollback(vspace, owned_frames, charged_bytes);
                     return Err(e);
                 }
             };
@@ -1700,7 +1726,7 @@ impl KernelRuntime {
             Ok(())
         })();
         if let Err(e) = sys_map_res {
-            rollback(&mut self.quotas, vspace, owned_frames, charged_bytes);
+            rollback(vspace, owned_frames, charged_bytes);
             return Err(e);
         }
 
@@ -1777,7 +1803,7 @@ impl KernelRuntime {
         ) = match ipc_setup_res {
             Ok(v) => v,
             Err(e) => {
-                rollback(&mut self.quotas, vspace, owned_frames, charged_bytes);
+                rollback(vspace, owned_frames, charged_bytes);
                 return Err(e);
             }
         };
@@ -1790,14 +1816,14 @@ impl KernelRuntime {
                 pa,
                 MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
             ) {
-                rollback(&mut self.quotas, vspace, owned_frames, charged_bytes);
+                rollback(vspace, owned_frames, charged_bytes);
                 return Err(e);
             }
         }
 
         // Map read-only UserBootstrap page at USER_BOOTSTRAP_VA.
         let Some(boot_pa) = frame::alloc_frame() else {
-            rollback(&mut self.quotas, vspace, owned_frames, charged_bytes);
+            rollback(vspace, owned_frames, charged_bytes);
             return Err(errno::ERR_NOMEM);
         };
         owned_frames.push(boot_pa);
@@ -1833,9 +1859,27 @@ impl KernelRuntime {
             boot_pa,
             MapFlags::USER | MapFlags::READ,
         ) {
-            rollback(&mut self.quotas, vspace, owned_frames, charged_bytes);
+            rollback(vspace, owned_frames, charged_bytes);
             return Err(e);
         }
+
+        let vspace_token = VSpaceToken::from_vspace(&vspace);
+        let mem_lock = Arc::new(DomainMemLock::new(
+            id,
+            trust_tier,
+            quota_id,
+            telemetry_pa,
+            flight_pa,
+            DomainMemState {
+                vspace,
+                anon_ranges: vec![(stack_base_va - USER_STACK_GROW_BYTES, stack_base_va)],
+                vma: VmaAllocator::new(),
+                owned_frames,
+                futex_waiters: Vec::new(),
+                dead: false,
+                page_tables_freed: false,
+            },
+        ));
 
         let vcore0_sys_ring = VCoreSysRing::new(SYS_PROD_VA, sys_prod_pa, sys_cons_pa, bitmap_pa);
         let ctx = UserContext::new(0, stack_top_va, USER_BOOTSTRAP_VA as u64);
@@ -1844,7 +1888,8 @@ impl KernelRuntime {
             id,
             trust_tier,
             quota_id,
-            vspace,
+            vspace_token,
+            mem: mem_lock,
             cspace: CSpace::new(),
             vcores: vec![VCoreSlot {
                 ctx,
@@ -1857,7 +1902,6 @@ impl KernelRuntime {
                 pending_wait_any: Vec::new(),
                 timer_deadline_ns: None,
             }],
-            owned_frames,
             boot_module_frames: Vec::new(),
             boot_pa,
             page_tables_freed: false,
@@ -1872,14 +1916,12 @@ impl KernelRuntime {
             last_fault_pc: 0,
             last_fault_far: 0,
             last_fault_esr: 0,
-            anon_ranges: vec![(stack_base_va - USER_STACK_GROW_BYTES, stack_base_va)],
+            last_page_fault: None,
             pager_domain_id: None,
             pager_cookie: 0,
             syscall_trap_supervisor: None,
             syscall_trap_frame_pa: 0,
             stack_top_va,
-            vma: VmaAllocator::new(),
-            futex_waiters: Vec::new(),
         });
         self.sync_domain_quota_telemetry(idx);
         if let Some(meta) = domain_meta(id) {
@@ -1981,7 +2023,7 @@ impl KernelRuntime {
                 .any(|(i, d)| i != idx && !d.is_dead() && d.quota_id == quota_id);
             self.teardown_domain(idx);
             if quota_id == QuotaId(0) || other_live_shares_quota {
-                self.quotas.refund(quota_id, charged_bytes);
+                QUOTAS.lock().refund(quota_id, charged_bytes);
             }
             return Err(e);
         }
@@ -2003,62 +2045,10 @@ impl KernelRuntime {
         is_write: bool,
         is_exec: bool,
     ) {
-        // 1. Inline demand-zero anon page fault fast-path.
-        let in_anon = !is_exec
-            && self.domains[dom_idx]
-                .anon_ranges
-                .iter()
-                .any(|&(s, e)| far >= s && far < e);
-        if in_anon {
-            let page_va = far & !0xFFF;
-            // SMP race check: another VCore in this domain may have faulted and mapped
-            // `page_va` while we waited on the runtime lock. Never overwrite an existing
-            // demand-zero mapping with a fresh zeroed frame (would wipe sibling VCore data!).
-            // Local ASID flush only — no cross-CPU shootdown IPI needed for `None -> Some`.
-            if self.domains[dom_idx].vspace.translate(page_va).is_some() {
-                let asid = self.domains[dom_idx].vspace.asid();
-                VSpace::flush_asid(asid);
-                return;
-            }
-            let qid = self.domains[dom_idx].quota_id;
-            if validate_user_va_range(page_va, PAGE_SIZE as u64).is_ok()
-                && self.quotas.charge(qid, PAGE_SIZE as u64).is_ok()
-            {
-                if let Some(pa) = frame::alloc_frame() {
-                    // Fresh demand-zero `None -> Some` PTE install: local barrier/invalidation
-                    // inside `map_page` is sufficient across all 3 architectures (invalid PTEs
-                    // are never cached in TLBs; no cross-CPU shootdown IPI required).
-                    if self.domains[dom_idx]
-                        .vspace
-                        .map_page(
-                            page_va,
-                            pa,
-                            MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
-                        )
-                        .is_ok()
-                    {
-                        self.domains[dom_idx].owned_frames.push(pa);
-                        self.domains[dom_idx]
-                            .telemetry()
-                            .page_faults_inline
-                            .fetch_add(1, Ordering::Relaxed);
-                        self.sync_domain_quota_telemetry(dom_idx);
-                        let ts = self.domain_timestamp_ns(dom_idx);
-                        emit_flight(
-                            self.domains[dom_idx].flight_page(),
-                            ts,
-                            flight_event::FAULT_INLINE,
-                            dom_id,
-                            is_write as u32,
-                            far,
-                            pc,
-                        );
-                        return;
-                    }
-                    frame::free_frame(pa);
-                }
-                self.quotas.refund(qid, PAGE_SIZE as u64);
-            }
+        // 1. Inline demand-zero anon page fault fallback (normally already handled on the
+        //    zero-`SCHED` Level 2 + Level 3 fast path before entering `SCHED`).
+        if !is_exec && try_handle_demand_zero_fault(&self.domains[dom_idx].mem, far, pc, is_write) {
+            return;
         }
 
         // 2. Registered userspace pager ring notification.
@@ -2112,6 +2102,7 @@ impl KernelRuntime {
         self.domains[dom_idx].last_fault_pc = pc;
         self.domains[dom_idx].last_fault_far = far;
         self.domains[dom_idx].last_fault_esr = esr;
+        self.domains[dom_idx].last_page_fault = Some((vcore_idx, far, pc, is_write, is_exec));
         crate::kprintln!(
             "[FAULT] domain={} vcore={} page fault: FAR={:#018x} PC={:#018x} ESR={:#018x} W={} X={}",
             dom_id,
@@ -2176,39 +2167,45 @@ impl KernelRuntime {
 
         let mut cur_fp = fp;
         let mut walked = 0usize;
-        while walked < MAX_WALK_FRAMES {
-            if cur_fp == 0 || (cur_fp & 7) != 0 || cur_fp > MAX_USER_VA_END {
-                break;
-            }
-            #[cfg(target_arch = "riscv64")]
-            let (Some(prev_fp_va), Some(ret_va)) = (cur_fp.checked_sub(16), cur_fp.checked_sub(8))
-            else {
-                break;
-            };
-            #[cfg(not(target_arch = "riscv64"))]
-            let (prev_fp_va, Some(ret_va)) = (cur_fp, cur_fp.checked_add(8)) else {
-                break;
-            };
+        {
+            let mem = dom.mem.lock();
+            if !mem.page_tables_freed {
+                while walked < MAX_WALK_FRAMES {
+                    if cur_fp == 0 || (cur_fp & 7) != 0 || cur_fp > MAX_USER_VA_END {
+                        break;
+                    }
+                    #[cfg(target_arch = "riscv64")]
+                    let (Some(prev_fp_va), Some(ret_va)) =
+                        (cur_fp.checked_sub(16), cur_fp.checked_sub(8))
+                    else {
+                        break;
+                    };
+                    #[cfg(not(target_arch = "riscv64"))]
+                    let (prev_fp_va, Some(ret_va)) = (cur_fp, cur_fp.checked_add(8)) else {
+                        break;
+                    };
 
-            let (Some(prev_fp), Some(ret_addr)) = (
-                Self::read_user_u64_safe(&dom.vspace, prev_fp_va),
-                Self::read_user_u64_safe(&dom.vspace, ret_va),
-            ) else {
-                break;
-            };
+                    let (Some(prev_fp), Some(ret_addr)) = (
+                        Self::read_user_u64_safe(&mem.vspace, prev_fp_va),
+                        Self::read_user_u64_safe(&mem.vspace, ret_va),
+                    ) else {
+                        break;
+                    };
 
-            if ret_addr == 0 || ret_addr > MAX_USER_VA_END {
-                break;
-            }
-            frames[count] = ret_addr;
-            count += 1;
-            walked += 1;
+                    if ret_addr == 0 || ret_addr > MAX_USER_VA_END {
+                        break;
+                    }
+                    frames[count] = ret_addr;
+                    count += 1;
+                    walked += 1;
 
-            // Enforce strict upward stack progression so cycles/corrupted frames cannot loop.
-            if prev_fp <= cur_fp {
-                break;
+                    // Enforce strict upward stack progression so cycles/corrupted frames cannot loop.
+                    if prev_fp <= cur_fp {
+                        break;
+                    }
+                    cur_fp = prev_fp;
+                }
             }
-            cur_fp = prev_fp;
         }
 
         // Leaf-function fallback: if FP chain produced no frames, record non-zero LR.
@@ -2285,6 +2282,93 @@ impl KernelRuntime {
     }
 }
 
+/// Standalone Level 2 + Level 3 demand-zero page fault fast path.
+///
+/// Acquires ONLY this domain's [`DomainMemLock`] (Level 2) and [`QUOTAS`] (Level 3)
+/// — **ZERO Level 1 [`SCHED`] lock acquisition!**
+///
+/// Returns `true` if the data fault on a registered `anon_range` was resolved (either
+/// mapped now or already mapped by a concurrent sibling VCore), or `false` to fall back
+/// to the full [`SCHED`] page-fault handler (pager notification or fatal fault isolation).
+fn try_handle_demand_zero_fault(
+    dom_mem: &DomainMemLock,
+    far: u64,
+    pc: u64,
+    is_write: bool,
+) -> bool {
+    let page_va = far & !0xFFF;
+    if validate_user_va_range(page_va, PAGE_SIZE as u64).is_err() {
+        return false;
+    }
+
+    let mut mem = dom_mem.lock();
+    if mem.dead || mem.page_tables_freed {
+        return false;
+    }
+    let in_anon = mem.anon_ranges.iter().any(|&(s, e)| far >= s && far < e);
+    if !in_anon {
+        return false;
+    }
+    let asid = mem.vspace.asid();
+    // SMP race check: another VCore in this domain may have faulted and mapped `page_va`
+    // while we waited on `dom_mem`. Never overwrite an existing mapping with a fresh zero
+    // frame (would wipe sibling VCore writes!).
+    if mem.vspace.translate(page_va).is_some() {
+        VSpace::flush_asid(asid);
+        return true;
+    }
+
+    let qid = dom_mem.quota_id;
+    let quota_snapshot = {
+        let mut quotas = QUOTAS.lock();
+        if quotas.charge(qid, PAGE_SIZE as u64).is_err() {
+            return false;
+        }
+        quotas.get(qid).map(|q| (q.used_bytes(), q.limit_bytes()))
+    };
+
+    let Some(pa) = frame::alloc_frame() else {
+        QUOTAS.lock().refund(qid, PAGE_SIZE as u64);
+        return false;
+    };
+
+    if mem
+        .vspace
+        .map_page(
+            page_va,
+            pa,
+            MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+        )
+        .is_err()
+    {
+        frame::free_frame(pa);
+        QUOTAS.lock().refund(qid, PAGE_SIZE as u64);
+        return false;
+    }
+
+    VSpace::flush_asid(asid);
+    mem.owned_frames.push(pa);
+    drop(mem);
+
+    let tel = dom_mem.telemetry();
+    tel.page_faults_inline.fetch_add(1, Ordering::Relaxed);
+    if let Some((used, limit)) = quota_snapshot {
+        tel.quota_used_bytes.store(used, Ordering::Relaxed);
+        tel.quota_limit_bytes.store(limit, Ordering::Relaxed);
+    }
+    let ts = dom_mem.domain_timestamp_ns();
+    emit_flight(
+        dom_mem.flight_page(),
+        ts,
+        flight_event::FAULT_INLINE,
+        dom_mem.domain_id,
+        is_write as u32,
+        far,
+        pc,
+    );
+    true
+}
+
 /// Boots the Root Supervisor (`init.elf`), publishes the global `SCHED` runtime, and runs
 /// the SMP VCore scheduler loop on Core 0 forever (until `OP_SYSTEM_SHUTDOWN`).
 pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
@@ -2304,9 +2388,15 @@ pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
         .expect("failed to create root supervisor domain");
     let init_pie_base = init_pie_base_va();
     let entry_va = {
-        let dom = &mut rt.domains[init_idx];
-        elf::load_elf64(&mut dom.vspace, init_elf, init_pie_base, &mut dom.owned_frames)
-            .expect("failed to load init.elf")
+        let mut mem = rt.domains[init_idx].mem.lock();
+        let mem_ref = &mut *mem;
+        elf::load_elf64(
+            &mut mem_ref.vspace,
+            init_elf,
+            init_pie_base,
+            &mut mem_ref.owned_frames,
+        )
+        .expect("failed to load init.elf")
     };
     let init_sp = rt.domains[init_idx].stack_top_va;
     rt.domains[init_idx].entry_va = entry_va;

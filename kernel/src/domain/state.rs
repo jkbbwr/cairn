@@ -1,4 +1,4 @@
-//! Lock-free per-CPU & per-domain fast-path state and strict multi-lock hierarchy.
+//! Lock-free per-CPU & per-domain fast-path state and strict 4-level lock hierarchy.
 //!
 //! # Strict Lock Ordering Hierarchy
 //! To guarantee AB-BA deadlock freedom across all SMP cores (`aarch64`, `x86_64`, `riscv64`),
@@ -6,35 +6,60 @@
 //!
 //! - **Level 0 (Lock-free atomics)**:
 //!   - [`CORE_STATES`] (cache-line-aligned per-CPU scheduling/SMT/QSBR state)
-//!   - [`DOMAIN_META`] (cache-line-aligned per-domain state & telemetry shadow)
-//!   - [`GLOBAL_RUNNABLE_COUNT`], [`PENDING_WAIT_DEADLINES`], [`SCHED_WAKE_SEQ`]
+//!   - [`DOMAIN_META`] (cache-line-aligned per-domain state, futex waiter count & telemetry shadow)
+//!   - [`DomainMemLock::futex_waiters_count`] (per-domain lock-free futex waiter count)
+//!   - [`GLOBAL_RUNNABLE_COUNT`], [`PENDING_WAIT_DEADLINES`], [`SCHED_WAKE_SEQ`],
+//!     [`LAST_HOUSEKEEP_NS`]
 //!   - [`GLOBAL_QSBR_EPOCH`], [`IDLE_SCHED_CORES`], [`SQPOLL_SLEEPING`], [`SCHED_READY`]
+//!   - [`SYSTEM_SHUTTING_DOWN`], [`SHUTDOWN_PARKED_CPUS`]
 //!   - [`HAS_CONSOLE_WAITERS`], [`PENDING_QSBR_RECLAIM`]
 //!   - [`IPC_GROUP_COUNT`], [`STANDALONE_SLAB_PAGES`], [`NEXT_ENDPOINT_ID`],
 //!     [`NEXT_WATCH_GEN`], [`NEXT_SLAB_ID`], [`NEXT_SLAB_SLOT`]
-//! - **Level 1**: [`SCHED`] (`IrqSpinLock<Option<KernelRuntime>>`) — domain table, VCore
-//!   contexts/states, CSpace/CDT, quotas, QSBR, memory objects, timers, IRQs.
-//! - **Level 2**: [`IPC_STATE`] (`IrqSpinLock<IpcRegistry>`) — inter-domain IPC groups,
-//!   doorbell routing table, and standalone shared buffer slabs.
+//! - **Level 1**: [`SCHED`] (`IrqSpinLock<Option<KernelRuntime>>`) — global domain table,
+//!   VCore contexts/states, CSpace/CDT, QSBR, memory objects, IOMMU/DMA drain, global
+//!   timers/IRQs, escrow, DAG watchdog, console RX buffer.
+//! - **Level 2**: Per-domain [`DomainMemLock`] (`IrqSpinLock<DomainMemState>`) — per-domain
+//!   `VSpace`, `anon_ranges`, auto-allocated VMAs (`vma`), `owned_frames`, `futex_waiters`,
+//!   and teardown flags (`dead`, `page_tables_freed`).
+//!   - Standalone Level 2 acquisitions (without holding [`SCHED`]) are valid (used by the
+//!     zero-`SCHED` demand-zero page-fault fast path).
+//!   - Never acquire [`SCHED`] while holding any [`DomainMemLock`].
+//!   - Hold at most ONE [`DomainMemLock`] at a time (if ever holding two, acquire strictly
+//!     in ascending `domain_id` order).
+//! - **Level 3 (Leaf locks — mutually non-nesting, NEVER acquire Level 1, Level 2, or
+//!   another Level 3 lock)**:
+//!   - [`QUOTAS`] (`IrqSpinLock<MemoryQuotaTable>`) — hierarchical attenuated memory quotas.
+//!     May be acquired under [`SCHED`] (Level 1) or standalone [`DomainMemLock`] (Level 2).
+//!   - [`IPC_STATE`] (`IrqSpinLock<IpcRegistry>`) — inter-domain IPC groups, doorbell
+//!     routing table, and standalone shared buffer slabs.
+//!   - [`CPU_RUNQUEUES`]`[cpu]` (`[CachePadded<IrqSpinLock<CpuRunQueue>>; MAX_CPUS]`) —
+//!     per-CPU cache-line-padded FIFO ready queues. Never hold two CPU runqueue locks
+//!     simultaneously.
 //!
-//! **Invariant**: Never acquire [`SCHED`] while holding [`IPC_STATE`]. Standalone Level 2
-//! acquisitions (without holding [`SCHED`]) are valid because Level 2 never nests into Level 1.
+//! **Invariants**:
+//! 1. Never acquire a lower-or-equal level lock while holding a higher level lock.
+//! 2. All Level 3 locks are strict leaves (only heap/frame allocation may occur inside).
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use cairn_abi::{ConsumerControl, PAGE_SIZE, ProducerControl, TrustTier, errno};
-use cairn_core::quota::QuotaId;
+use cairn_abi::{
+    ConsumerControl, DomainTelemetry, FlightRecorderPage, PAGE_SIZE, ProducerControl, TrustTier,
+    errno,
+};
+use cairn_core::quota::{MemoryQuotaTable, QuotaId};
 use cairn_core::slab::BufferSlabMeta;
 
 use crate::arch::MAX_CPUS;
+use crate::arch::vspace::VSpace;
 use crate::mm::frame::{self, PhysAddr};
 
 use super::{
-    DoorbellTarget, IpcGroup, KernelRuntime, PEER_PROD_VA, SLAB_SLOT_COUNT, SLAB_SLOT_SIZE,
-    StandaloneSlab, WATCH_IDX_PEER,
+    DoorbellTarget, FutexWaiter, IpcGroup, KernelRuntime, PEER_PROD_VA, SLAB_SLOT_COUNT,
+    SLAB_SLOT_SIZE, StandaloneSlab, VmaAllocator, WATCH_IDX_PEER,
 };
 
 /// Maximum number of domains mirrored in the lock-free [`DOMAIN_META`] shadow table.
@@ -213,9 +238,10 @@ const _: () = {
 
 /// Cache-line-aligned per-domain lock-free state and hot telemetry shadow.
 ///
-/// Updated atomically on every state transition, ring enter, SQE execution, and doorbell
-/// signal so hot status checks (`OP_INSPECT`, `WaitSource::OtherDomain`) avoid scanning
-/// `KernelRuntime.domains`.
+/// Updated atomically on every state transition, ring enter, SQE execution, futex wait/wake,
+/// and doorbell signal so hot status checks (`OP_INSPECT`, `WaitSource::OtherDomain`,
+/// uncontended `OP_FUTEX(WAKE)`) avoid scanning `KernelRuntime.domains` or locking
+/// [`DomainMemLock`].
 #[repr(C, align(128))]
 pub(super) struct DomainAtomicMeta {
     /// Non-zero exit or fatal fault marker once the domain terminates/faults (`0` while live).
@@ -226,6 +252,8 @@ pub(super) struct DomainAtomicMeta {
     pub(super) sqes_processed: AtomicU64,
     /// Monotonic doorbell signal sequence delivered to this domain.
     pub(super) doorbell_seq: AtomicU64,
+    /// Exact count of currently parked `OP_FUTEX(WAIT)` waiters in this domain (Level 0 fast path).
+    pub(super) futex_waiters_count: AtomicU32,
     /// Shadow of `Domain::inspect_state() as u8`, or [`DOMAIN_META_STATE_NONE`] if unused.
     pub(super) state: AtomicU8,
     /// `true` once this domain is registered for foreign syscall trapping (`OP_SYSCALL_TRAP_REGISTER`).
@@ -239,6 +267,7 @@ impl DomainAtomicMeta {
             ring_enters: AtomicU64::new(0),
             sqes_processed: AtomicU64::new(0),
             doorbell_seq: AtomicU64::new(0),
+            futex_waiters_count: AtomicU32::new(0),
             state: AtomicU8::new(DOMAIN_META_STATE_NONE),
             syscall_trapped: AtomicBool::new(false),
         }
@@ -250,6 +279,7 @@ impl DomainAtomicMeta {
         self.ring_enters.store(0, Ordering::Relaxed);
         self.sqes_processed.store(0, Ordering::Relaxed);
         self.doorbell_seq.store(0, Ordering::Relaxed);
+        self.futex_waiters_count.store(0, Ordering::Release);
         self.state.store(initial_state, Ordering::Release);
         self.syscall_trapped.store(false, Ordering::Release);
     }
@@ -259,6 +289,111 @@ const _: () = {
     assert!(core::mem::size_of::<DomainAtomicMeta>() == 128);
     assert!(core::mem::align_of::<DomainAtomicMeta>() == 128);
 };
+
+/// Mutable per-domain virtual memory, anonymous range, auto-VMA, owned-frame, and futex
+/// state protected by [`DomainMemLock`] (Level 2 in the lock hierarchy).
+pub(super) struct DomainMemState {
+    pub(super) vspace: VSpace,
+    pub(super) anon_ranges: Vec<(u64, u64)>,
+    pub(super) vma: VmaAllocator,
+    pub(super) owned_frames: Vec<PhysAddr>,
+    pub(super) futex_waiters: Vec<FutexWaiter>,
+    /// Set to `true` under lock during `teardown_domain` so standalone demand-zero fault
+    /// fast paths immediately abort before page tables can be reclaimed.
+    pub(super) dead: bool,
+    /// Set to `true` under lock in `finalize_dead_domain_resources` before freeing page tables.
+    pub(super) page_tables_freed: bool,
+}
+
+/// Cache-line-isolated Level 2 per-domain lock wrapping [`DomainMemState`] plus immutable
+/// domain descriptors needed by the zero-`SCHED` demand-zero page-fault fast path.
+#[repr(C, align(128))]
+pub(super) struct DomainMemLock {
+    pub(super) domain_id: u32,
+    pub(super) trust_tier: TrustTier,
+    pub(super) quota_id: QuotaId,
+    pub(super) telemetry_pa: PhysAddr,
+    pub(super) flight_pa: PhysAddr,
+    /// Lock-free mirror of `state.futex_waiters.len()` (also mirrored into [`DOMAIN_META`]).
+    pub(super) futex_waiters_count: AtomicU32,
+    state: IrqSpinLock<DomainMemState>,
+}
+
+impl DomainMemLock {
+    pub(super) fn new(
+        domain_id: u32,
+        trust_tier: TrustTier,
+        quota_id: QuotaId,
+        telemetry_pa: PhysAddr,
+        flight_pa: PhysAddr,
+        state: DomainMemState,
+    ) -> Self {
+        Self {
+            domain_id,
+            trust_tier,
+            quota_id,
+            telemetry_pa,
+            flight_pa,
+            futex_waiters_count: AtomicU32::new(0),
+            state: IrqSpinLock::new(state),
+        }
+    }
+
+    #[inline]
+    pub(super) fn lock(&self) -> IrqSpinLockGuard<'_, DomainMemState> {
+        self.state.lock()
+    }
+
+    #[inline]
+    pub(super) fn futex_waiter_count(&self) -> u32 {
+        self.futex_waiters_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn sync_futex_waiter_count(&self, count: usize) {
+        let n = count as u32;
+        self.futex_waiters_count.store(n, Ordering::Release);
+        if let Some(meta) = domain_meta(self.domain_id) {
+            meta.futex_waiters_count.store(n, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(super) fn telemetry(&self) -> &'static DomainTelemetry {
+        unsafe { &*(frame::phys_to_virt(self.telemetry_pa) as *const DomainTelemetry) }
+    }
+
+    #[inline]
+    pub(super) fn flight_page(&self) -> &'static FlightRecorderPage {
+        unsafe { &*(frame::phys_to_virt(self.flight_pa) as *const FlightRecorderPage) }
+    }
+
+    #[inline]
+    pub(super) fn domain_timestamp_ns(&self) -> u64 {
+        let ns = crate::arch::monotonic_ns();
+        if self.trust_tier >= TrustTier::Untrusted {
+            ns & !0xF_FFFF
+        } else {
+            ns
+        }
+    }
+}
+
+/// Per-CPU FIFO ready queue storing unowned runnable `(dom_idx, vcore_idx)` pairs.
+///
+/// Protected by [`CPU_RUNQUEUES`]`[cpu]` (Level 3 leaf lock). Never acquires [`SCHED`],
+/// [`DomainMemLock`], [`QUOTAS`], [`IPC_STATE`], or another CPU's runqueue lock.
+pub(super) struct CpuRunQueue {
+    pub(super) entries: VecDeque<(usize, usize)>,
+}
+
+impl CpuRunQueue {
+    pub(super) const fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+        }
+    }
+}
 
 /// Per-CPU cache-line-aligned lock-free state array indexed by logical `cpu_id`.
 pub(super) static CORE_STATES: [CoreState; MAX_CPUS] = [const { CoreState::new() }; MAX_CPUS];
@@ -277,10 +412,44 @@ pub(super) fn domain_meta(domain_id: u32) -> Option<&'static DomainAtomicMeta> {
 pub(super) static SCHED: CachePadded<IrqSpinLock<Option<KernelRuntime>>> =
     CachePadded::new(IrqSpinLock::new(None));
 
-/// Level 2 IPC group, doorbell routing, and standalone slab registry protected by its own
-/// [`IrqSpinLock`]. Strictly ordered after [`SCHED`] (never acquires [`SCHED`] while held).
+/// Level 3 leaf lock protecting the hierarchical attenuated [`MemoryQuotaTable`].
+/// Strictly ordered after [`SCHED`] (Level 1) and [`DomainMemLock`] (Level 2); never acquires
+/// any other lock so the demand-zero page fault fast path can enforce exact byte-for-byte
+/// quota limits without touching [`SCHED`].
+pub(super) static QUOTAS: CachePadded<IrqSpinLock<MemoryQuotaTable>> =
+    CachePadded::new(IrqSpinLock::new(MemoryQuotaTable::new()));
+
+/// Level 3 leaf lock protecting inter-domain IPC groups, doorbell routing, and standalone
+/// shared buffer slabs. Never acquires [`SCHED`], [`DomainMemLock`], [`QUOTAS`], or [`CPU_RUNQUEUES`].
 pub(super) static IPC_STATE: CachePadded<IrqSpinLock<IpcRegistry>> =
     CachePadded::new(IrqSpinLock::new(IpcRegistry::new()));
+
+/// Level 3 per-CPU cache-line-padded FIFO ready queues indexed by logical `cpu_id`.
+/// Strict leaf lock: never acquires [`SCHED`], [`DomainMemLock`], [`QUOTAS`], [`IPC_STATE`],
+/// or another CPU's runqueue lock simultaneously.
+pub(super) static CPU_RUNQUEUES: [CachePadded<IrqSpinLock<CpuRunQueue>>; MAX_CPUS] =
+    [const { CachePadded::new(IrqSpinLock::new(CpuRunQueue::new())) }; MAX_CPUS];
+
+/// Atomically decrements [`GLOBAL_RUNNABLE_COUNT`] by `n` with saturating protection.
+#[inline]
+pub(super) fn decrement_global_runnable(n: u32) {
+    if n == 0 {
+        return;
+    }
+    let mut cur = GLOBAL_RUNNABLE_COUNT.load(Ordering::Acquire);
+    loop {
+        let next = cur.saturating_sub(n);
+        match GLOBAL_RUNNABLE_COUNT.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 /// Published once Core 0 has loaded `init.elf` into `SCHED` so AP scheduler cores can start.
 pub(super) static SCHED_READY: AtomicBool = AtomicBool::new(false);

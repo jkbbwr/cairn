@@ -10,7 +10,7 @@ use cairn_rt::USER_BOOTSTRAP_VA;
 
 use crate::arch::user::UserContext;
 use crate::arch::{MAX_CPUS, MapFlags};
-use crate::domain::state::{CORE_STATES, DOMAIN_META_STATE_NONE, domain_meta};
+use crate::domain::state::{CORE_STATES, DOMAIN_META_STATE_NONE, QUOTAS, domain_meta};
 use crate::domain::{
     KernelRuntime, MAX_USER_VA_END, MAX_VCORES_PER_DOMAIN, RESERVED_CTRL_CQ_HEADROOM,
     SPAWN_ROLE_STANDALONE, VCORE_WAKE_WATCH_IDX, VCoreSlot, VCoreState, VCoreSysRing,
@@ -158,67 +158,76 @@ impl KernelRuntime {
         let qid = self.domains[tidx].quota_id;
         let ring_bytes = (3 * PAGE_SIZE) as u64;
         let (sys_ring, sysring_base_va) = if !is_trapped {
-            if let Err(e) = self.quotas.charge(qid, ring_bytes) {
+            if let Err(e) = QUOTAS.lock().charge(qid, ring_bytes) {
                 return Cqe::simple(sqe.user_data, e, 0);
             }
             let Some(prod_pa) = frame::alloc_frame() else {
-                self.quotas.refund(qid, ring_bytes);
+                QUOTAS.lock().refund(qid, ring_bytes);
                 return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
             };
             let Some(cons_pa) = frame::alloc_frame() else {
                 frame::free_frame(prod_pa);
-                self.quotas.refund(qid, ring_bytes);
+                QUOTAS.lock().refund(qid, ring_bytes);
                 return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
             };
             let Some(bitmap_pa) = frame::alloc_frame() else {
                 frame::free_frame(cons_pa);
                 frame::free_frame(prod_pa);
-                self.quotas.refund(qid, ring_bytes);
+                QUOTAS.lock().refund(qid, ring_bytes);
                 return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
             };
             let entropy = crate::arch::monotonic_ns()
                 ^ (target_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
                 ^ ((vcore_idx as u64) << 12)
                 ^ sqe.user_data;
-            let base_va = match self.domains[tidx].alloc_auto_va(ring_bytes, entropy) {
+            let map_res: Result<u64, i64> = {
+                let mut mem = self.domains[tidx].mem.lock();
+                if mem.dead || mem.page_tables_freed {
+                    Err(errno::ERR_REVOKED)
+                } else {
+                    match mem.vma.alloc_auto_va(ring_bytes, entropy) {
+                        Ok(base_va) => {
+                            let r: Result<(), i64> = (|| {
+                                mem.vspace.map_page(
+                                    base_va,
+                                    prod_pa,
+                                    MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+                                )?;
+                                mem.vspace.map_page(
+                                    base_va + PAGE_SIZE as u64,
+                                    cons_pa,
+                                    MapFlags::USER | MapFlags::READ,
+                                )?;
+                                mem.vspace.map_page(
+                                    base_va + (2 * PAGE_SIZE) as u64,
+                                    bitmap_pa,
+                                    MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+                                )?;
+                                Ok(())
+                            })();
+                            if let Err(e) = r {
+                                mem.vspace.unmap_range(base_va, 3);
+                                mem.vma.free_auto_va(base_va, ring_bytes);
+                                Err(e)
+                            } else {
+                                Ok(base_va)
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            let base_va = match map_res {
                 Ok(va) => va,
                 Err(e) => {
                     frame::free_frame(bitmap_pa);
                     frame::free_frame(cons_pa);
                     frame::free_frame(prod_pa);
-                    self.quotas.refund(qid, ring_bytes);
+                    QUOTAS.lock().refund(qid, ring_bytes);
                     return Cqe::simple(sqe.user_data, e, 0);
                 }
             };
-            let map_res: Result<(), i64> = (|| {
-                let vs = &mut self.domains[tidx].vspace;
-                vs.map_page(
-                    base_va,
-                    prod_pa,
-                    MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
-                )?;
-                vs.map_page(
-                    base_va + PAGE_SIZE as u64,
-                    cons_pa,
-                    MapFlags::USER | MapFlags::READ,
-                )?;
-                vs.map_page(
-                    base_va + (2 * PAGE_SIZE) as u64,
-                    bitmap_pa,
-                    MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
-                )?;
-                Ok(())
-            })();
-            if let Err(e) = map_res {
-                self.domains[tidx].vspace.unmap_range(base_va, 3);
-                self.domains[tidx].free_auto_va(base_va, ring_bytes);
-                frame::free_frame(bitmap_pa);
-                frame::free_frame(cons_pa);
-                frame::free_frame(prod_pa);
-                self.quotas.refund(qid, ring_bytes);
-                return Cqe::simple(sqe.user_data, e, 0);
-            }
-            let asid = self.domains[tidx].vspace.asid();
+            let asid = self.domains[tidx].vspace_token.asid;
             self.shootdown_domain_tlb(target_id, asid);
             (
                 Some(VCoreSysRing::new(base_va, prod_pa, cons_pa, bitmap_pa)),
@@ -274,14 +283,19 @@ impl KernelRuntime {
             }
             Err(e) => {
                 if let Some(sr) = sys_ring {
-                    let asid = self.domains[tidx].vspace.asid();
-                    self.domains[tidx].vspace.unmap_range(sr.base_va, 3);
-                    self.domains[tidx].free_auto_va(sr.base_va, ring_bytes);
+                    let asid = self.domains[tidx].vspace_token.asid;
+                    {
+                        let mut mem = self.domains[tidx].mem.lock();
+                        if !mem.page_tables_freed {
+                            mem.vspace.unmap_range(sr.base_va, 3);
+                            mem.vma.free_auto_va(sr.base_va, ring_bytes);
+                        }
+                    }
                     self.shootdown_domain_tlb(target_id, asid);
                     frame::free_frame(sr.bitmap_pa);
                     frame::free_frame(sr.cons_pa);
                     frame::free_frame(sr.prod_pa);
-                    self.quotas.refund(qid, ring_bytes);
+                    QUOTAS.lock().refund(qid, ring_bytes);
                 }
                 Cqe::simple(sqe.user_data, e, 0)
             }
@@ -524,22 +538,35 @@ impl KernelRuntime {
             self.domains[tidx].telemetry_pa
         };
         let auto_allocated = requested_va == 0;
-        let dst_va = if auto_allocated {
-            let entropy = crate::arch::monotonic_ns()
-                ^ (self.domains[domain_idx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                ^ sqe.user_data;
-            match self.domains[domain_idx].alloc_auto_va(PAGE_SIZE as u64, entropy) {
-                Ok(va) => va,
-                Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        let entropy = crate::arch::monotonic_ns()
+            ^ (self.domains[domain_idx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ sqe.user_data;
+        let map_res: Result<u64, i64> = {
+            let mut mem = self.domains[domain_idx].mem.lock();
+            if mem.dead || mem.page_tables_freed {
+                Err(errno::ERR_REVOKED)
+            } else {
+                let dst_va = if auto_allocated {
+                    match mem.vma.alloc_auto_va(PAGE_SIZE as u64, entropy) {
+                        Ok(va) => va,
+                        Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+                    }
+                } else {
+                    requested_va
+                };
+                match mem.vspace.map_page(dst_va, pa, MapFlags::USER | MapFlags::READ) {
+                    Ok(()) => Ok(dst_va),
+                    Err(e) => {
+                        if auto_allocated {
+                            mem.vma.free_auto_va(dst_va, PAGE_SIZE as u64);
+                        }
+                        Err(e)
+                    }
+                }
             }
-        } else {
-            requested_va
         };
-        match self.domains[domain_idx]
-            .vspace
-            .map_page(dst_va, pa, MapFlags::USER | MapFlags::READ)
-        {
-            Ok(()) => {
+        match map_res {
+            Ok(dst_va) => {
                 if tidx != domain_idx {
                     let obs_id = self.domains[domain_idx].id;
                     self.domains[tidx].observer_maps.push((obs_id, dst_va));
@@ -552,12 +579,7 @@ impl KernelRuntime {
                     aux64: dst_va,
                 }
             }
-            Err(e) => {
-                if auto_allocated {
-                    self.domains[domain_idx].free_auto_va(dst_va, PAGE_SIZE as u64);
-                }
-                Cqe::simple(sqe.user_data, e, 0)
-            }
+            Err(e) => Cqe::simple(sqe.user_data, e, 0),
         }
     }
 
@@ -575,21 +597,22 @@ impl KernelRuntime {
             return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
         };
         let auto_allocated = requested_va == 0;
+        let entropy = crate::arch::monotonic_ns()
+            ^ (self.domains[domain_idx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ sqe.user_data;
+        let mut mem = self.domains[domain_idx].mem.lock();
+        if mem.dead || mem.page_tables_freed {
+            return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
+        }
         let dst_va = if auto_allocated {
-            let entropy = crate::arch::monotonic_ns()
-                ^ (self.domains[domain_idx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                ^ sqe.user_data;
-            match self.domains[domain_idx].alloc_auto_va(PAGE_SIZE as u64, entropy) {
+            match mem.vma.alloc_auto_va(PAGE_SIZE as u64, entropy) {
                 Ok(va) => va,
                 Err(e) => return Cqe::simple(sqe.user_data, e, 0),
             }
         } else {
             requested_va
         };
-        match self.domains[domain_idx]
-            .vspace
-            .map_page(dst_va, pa, MapFlags::USER | MapFlags::READ)
-        {
+        match mem.vspace.map_page(dst_va, pa, MapFlags::USER | MapFlags::READ) {
             Ok(()) => Cqe {
                 user_data: sqe.user_data,
                 result: dst_va as i64,
@@ -599,7 +622,7 @@ impl KernelRuntime {
             },
             Err(e) => {
                 if auto_allocated {
-                    self.domains[domain_idx].free_auto_va(dst_va, PAGE_SIZE as u64);
+                    mem.vma.free_auto_va(dst_va, PAGE_SIZE as u64);
                 }
                 Cqe::simple(sqe.user_data, e, 0)
             }
@@ -619,23 +642,24 @@ impl KernelRuntime {
         let Some(pa) = crate::kmsg::sys_telemetry_pa() else {
             return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
         };
+        self.refresh_system_telemetry();
         let auto_allocated = requested_va == 0;
+        let entropy = crate::arch::monotonic_ns()
+            ^ (self.domains[domain_idx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ sqe.user_data;
+        let mut mem = self.domains[domain_idx].mem.lock();
+        if mem.dead || mem.page_tables_freed {
+            return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
+        }
         let dst_va = if auto_allocated {
-            let entropy = crate::arch::monotonic_ns()
-                ^ (self.domains[domain_idx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                ^ sqe.user_data;
-            match self.domains[domain_idx].alloc_auto_va(PAGE_SIZE as u64, entropy) {
+            match mem.vma.alloc_auto_va(PAGE_SIZE as u64, entropy) {
                 Ok(va) => va,
                 Err(e) => return Cqe::simple(sqe.user_data, e, 0),
             }
         } else {
             requested_va
         };
-        self.refresh_system_telemetry();
-        match self.domains[domain_idx]
-            .vspace
-            .map_page(dst_va, pa, MapFlags::USER | MapFlags::READ)
-        {
+        match mem.vspace.map_page(dst_va, pa, MapFlags::USER | MapFlags::READ) {
             Ok(()) => Cqe {
                 user_data: sqe.user_data,
                 result: dst_va as i64,
@@ -645,7 +669,7 @@ impl KernelRuntime {
             },
             Err(e) => {
                 if auto_allocated {
-                    self.domains[domain_idx].free_auto_va(dst_va, PAGE_SIZE as u64);
+                    mem.vma.free_auto_va(dst_va, PAGE_SIZE as u64);
                 }
                 Cqe::simple(sqe.user_data, e, 0)
             }
@@ -665,23 +689,24 @@ impl KernelRuntime {
         let Some(pa) = crate::vdso::page_pa() else {
             return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
         };
+        crate::vdso::update_fallback_mono(crate::arch::monotonic_ns());
         let auto_allocated = requested_va == 0;
+        let entropy = crate::arch::monotonic_ns()
+            ^ (self.domains[domain_idx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ sqe.user_data;
+        let mut mem = self.domains[domain_idx].mem.lock();
+        if mem.dead || mem.page_tables_freed {
+            return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
+        }
         let dst_va = if auto_allocated {
-            let entropy = crate::arch::monotonic_ns()
-                ^ (self.domains[domain_idx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                ^ sqe.user_data;
-            match self.domains[domain_idx].alloc_auto_va(PAGE_SIZE as u64, entropy) {
+            match mem.vma.alloc_auto_va(PAGE_SIZE as u64, entropy) {
                 Ok(va) => va,
                 Err(e) => return Cqe::simple(sqe.user_data, e, 0),
             }
         } else {
             requested_va
         };
-        crate::vdso::update_fallback_mono(crate::arch::monotonic_ns());
-        match self.domains[domain_idx]
-            .vspace
-            .map_page(dst_va, pa, MapFlags::USER | MapFlags::READ)
-        {
+        match mem.vspace.map_page(dst_va, pa, MapFlags::USER | MapFlags::READ) {
             Ok(()) => Cqe {
                 user_data: sqe.user_data,
                 result: dst_va as i64,
@@ -691,7 +716,7 @@ impl KernelRuntime {
             },
             Err(e) => {
                 if auto_allocated {
-                    self.domains[domain_idx].free_auto_va(dst_va, PAGE_SIZE as u64);
+                    mem.vma.free_auto_va(dst_va, PAGE_SIZE as u64);
                 }
                 Cqe::simple(sqe.user_data, e, 0)
             }

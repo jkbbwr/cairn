@@ -13,7 +13,7 @@ use cairn_core::flight::emit_flight;
 use cairn_core::qsbr::RetiredItem;
 use cairn_core::quota::QuotaId;
 
-use crate::domain::state::{IPC_STATE, PENDING_WAIT_DEADLINES};
+use crate::domain::state::{IPC_STATE, PENDING_WAIT_DEADLINES, QUOTAS};
 use crate::domain::KernelRuntime;
 
 impl KernelRuntime {
@@ -33,7 +33,7 @@ impl KernelRuntime {
         if parent_cdt != NO_CDT_NODE && !self.cdt.is_live(CdtNodeId(parent_cdt)) {
             return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
         }
-        let child_qid = match self.quotas.split(parent_qid, child_limit) {
+        let child_qid = match QUOTAS.lock().split(parent_qid, child_limit) {
             Ok(q) => q,
             Err(e) => return Cqe::simple(sqe.user_data, e, 0),
         };
@@ -49,7 +49,7 @@ impl KernelRuntime {
         ) {
             Ok(_) => Cqe::simple(sqe.user_data, dst_slot.raw() as i64, 0),
             Err(e) => {
-                let _ = self.quotas.revoke(child_qid, true);
+                let _ = QUOTAS.lock().revoke(child_qid, true);
                 Cqe::simple(sqe.user_data, e, 0)
             }
         }
@@ -226,7 +226,7 @@ impl KernelRuntime {
                     for pa in mem.pages {
                         retire_frames.push((pa.0, 1));
                     }
-                    self.quotas.refund(mem.owner_quota, refund_bytes);
+                    QUOTAS.lock().refund(mem.owner_quota, refund_bytes);
                 }
             }
         }
@@ -235,7 +235,7 @@ impl KernelRuntime {
                 let _ = self.unmap_slab_mappings(&slab.mappings);
                 let refund_bytes = (slab.pages * PAGE_SIZE) as u64;
                 retire_frames.push((slab.slab_pa.0, slab.pages as u32));
-                self.quotas.refund(slab.owner_quota, refund_bytes);
+                QUOTAS.lock().refund(slab.owner_quota, refund_bytes);
             }
         }
         for (phys, pages) in retire_frames {
@@ -256,7 +256,7 @@ impl KernelRuntime {
             }
         }
         for qid in revoked_quotas {
-            let res = self.quotas.revoke(qid, force_cascade);
+            let res = QUOTAS.lock().revoke(qid, force_cascade);
             for aqid in res.affected_quotas {
                 if aqid == QuotaId(0) {
                     continue;
@@ -268,9 +268,10 @@ impl KernelRuntime {
                 if force_cascade || !live_domain_uses_quota {
                     self.reclaim_quota_backed_objects(aqid);
                     if !live_domain_uses_quota {
-                        if let Some(used) = self.quotas.get(aqid).map(|q| q.used_bytes()) {
+                        let mut quotas = QUOTAS.lock();
+                        if let Some(used) = quotas.get(aqid).map(|q| q.used_bytes()) {
                             if used > 0 {
-                                self.quotas.refund(aqid, used);
+                                quotas.refund(aqid, used);
                             }
                         }
                     }

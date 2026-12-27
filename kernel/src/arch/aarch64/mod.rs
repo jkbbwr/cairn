@@ -12,6 +12,7 @@ pub mod vectors;
 pub mod vspace;
 
 use core::arch::{asm, global_asm};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub const ARCH_NAME: &str = "aarch64";
 /// QEMU `virt` PL011 UART SPI 1 (`INTID 33`).
@@ -63,18 +64,88 @@ pub fn enable_fpu() {
     }
 }
 
+/// Cached SVE vector length in bytes (`16..=256`, multiple of 16), or `0` if unsupported.
+static SVE_VL_BYTES: AtomicUsize = AtomicUsize::new(0);
+
 /// Returns `true` if the CPU advertises SVE in `ID_AA64PFR0_EL1.SVE` (bits `[35:32] >= 1`).
-///
-/// Note: SVE remains trapped for EL0 (`CPACR_EL1.ZEN = 0b00`, `ESR_EL1.EC = 0x19`) so
-/// variable-length SVE state (`z0..z31`, `p0..p15`, `ffr`) is never leaked across domains.
 #[inline]
-#[allow(dead_code)]
 pub fn hw_has_sve() -> bool {
     let pfr0: u64;
     unsafe {
         asm!("mrs {0}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack));
     }
     ((pfr0 >> 32) & 0xF) >= 1
+}
+
+/// Returns the probed SVE vector length in bytes (`16..=256`), or `0` if SVE is unsupported.
+#[inline]
+pub fn sve_vl_bytes() -> usize {
+    SVE_VL_BYTES.load(Ordering::Acquire)
+}
+
+/// Probes SVE presence via `ID_AA64PFR0_EL1.SVE` and measures the hardware vector length (`VL`)
+/// by briefly setting `CPACR_EL1.FPEN = 0b11 | ZEN = 0b11`, executing `rdvl x0, #1` via raw
+/// `.inst 0x04bf5020` (compiling cleanly on baseline `aarch64-unknown-none`), clamping/validating
+/// `VL` in `16..=256` bytes, and restoring `CPACR_EL1.FPEN = 0b01 | ZEN = 0b00`.
+fn probe_sve() {
+    if !hw_has_sve() {
+        SVE_VL_BYTES.store(0, Ordering::Release);
+        return;
+    }
+
+    const CPACR_FPEN_BOTH: u64 = 0b11 << 20;
+    const CPACR_ZEN_BOTH: u64 = 0b11 << 16;
+
+    let mut vl: usize;
+    unsafe {
+        let orig_cpacr: u64;
+        asm!("mrs {0}, cpacr_el1", out(reg) orig_cpacr, options(nomem, nostack));
+        let sve_on = orig_cpacr | CPACR_FPEN_BOTH | CPACR_ZEN_BOTH;
+        asm!(
+            "msr cpacr_el1, {0}",
+            "isb",
+            in(reg) sve_on,
+            options(nomem, nostack),
+        );
+
+        // `rdvl x0, #1` (0x04bf5020): reads current SVE vector length in bytes into x0.
+        asm!(
+            ".inst 0x04bf5020",
+            lateout("x0") vl,
+            options(nomem, nostack),
+        );
+
+        // Clamp VL to <= 256 bytes via ZCR_EL1.LEN = 15 (2048-bit architectural maximum).
+        if vl > 256 {
+            let max_len: u64 = 15;
+            asm!(
+                "msr S3_0_C1_C2_0, {0}",
+                "isb",
+                in(reg) max_len,
+                options(nomem, nostack),
+            );
+            asm!(
+                ".inst 0x04bf5020",
+                lateout("x0") vl,
+                options(nomem, nostack),
+            );
+        }
+
+        let desired = (orig_cpacr & !(CPACR_FPEN_MASK | CPACR_ZEN_MASK)) | CPACR_FPEN_EL1_ONLY;
+        asm!(
+            "msr cpacr_el1, {0}",
+            "isb",
+            in(reg) desired,
+            options(nomem, nostack),
+        );
+    }
+
+    let valid_vl = if (16..=256).contains(&vl) && (vl % 16) == 0 {
+        vl
+    } else {
+        0
+    };
+    SVE_VL_BYTES.store(valid_vl, Ordering::Release);
 }
 
 /// Microarchitectural speculation/serialization barrier executed on trust-tier transitions.
@@ -433,17 +504,18 @@ pub fn detect_hwcap() -> u64 {
     if ((isar0 >> 60) & 0xF) >= 1 {
         cap |= hwcap::AARCH64_RNDR;
     }
-    // Probe SVE presence via `ID_AA64PFR0_EL1.SVE`, but keep `hwcap::AARCH64_SVE` masked
-    // while `CPACR_EL1.ZEN = 0b00` traps EL0 SVE (`ESR_EL1.EC = 0x19`) so SVE vector state
-    // cannot leak across domains.
-    let _sve_present = ((pfr0 >> 32) & 0xF) >= 1;
+    // Advertise SVE whenever hardware supports it and `probe_sve()` validated VL in `16..=256` bytes.
+    if ((pfr0 >> 32) & 0xF) >= 1 && sve_vl_bytes() > 0 {
+        cap |= hwcap::AARCH64_SVE;
+    }
 
     cap
 }
 
-/// Initializes Device-nGnRnE MMIO, early PL011 serial, per-CPU `TPIDR_EL1`, FP/SIMD, and EL1 vectors.
+/// Initializes Device-nGnRnE MMIO, early PL011 serial, per-CPU `TPIDR_EL1`, FP/SIMD, SVE probe, and EL1 vectors.
 pub fn early_init(hhdm_offset: u64, kernel_phys_base: u64, kernel_virt_base: u64) {
     enable_fpu();
+    probe_sve();
     smp::init_bsp_cpu();
     mm::init_early_mmio(hhdm_offset, kernel_phys_base, kernel_virt_base);
     uart::init();

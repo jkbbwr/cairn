@@ -620,29 +620,30 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let mut irq_cap: Option<CapId> = None;
     if let Some(net) = stack.as_mut() {
         net.device().set_rx_interrupts(false);
-        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-        {
-            let hw_irq = net.device().irq_line();
-            if hw_irq != 0 {
-                if let Ok(claim) = sys.submit_sync(Sqe {
-                    opcode: opcode::OP_IRQ_CLAIM,
+        let hw_irq = net.device().irq_line();
+        #[cfg(target_arch = "x86_64")]
+        let irq_valid = hw_irq != 0 && hw_irq != 4;
+        #[cfg(not(target_arch = "x86_64"))]
+        let irq_valid = hw_irq != 0;
+        if irq_valid {
+            if let Ok(claim) = sys.submit_sync(Sqe {
+                opcode: opcode::OP_IRQ_CLAIM,
+                user_data: bump_ud(&mut next_ud),
+                args: [hw_irq as u64, 0, 0, 0],
+                ..Sqe::default()
+            }) && claim.result >= 0
+            {
+                let cap = CapId(claim.result as u32);
+                if let Ok(watch) = sys.submit_sync(Sqe {
+                    opcode: opcode::OP_WATCH_ADD,
+                    cap_or_grant: cap.raw(),
                     user_data: bump_ud(&mut next_ud),
-                    args: [hw_irq as u64, 0, 0, 0],
+                    args: [NET_IRQ_WATCH_IDX, 0, 0, 0],
                     ..Sqe::default()
-                }) && claim.result >= 0
+                }) && watch.result >= 0
                 {
-                    let cap = CapId(claim.result as u32);
-                    if let Ok(watch) = sys.submit_sync(Sqe {
-                        opcode: opcode::OP_WATCH_ADD,
-                        cap_or_grant: cap.raw(),
-                        user_data: bump_ud(&mut next_ud),
-                        args: [NET_IRQ_WATCH_IDX, 0, 0, 0],
-                        ..Sqe::default()
-                    }) && watch.result >= 0
-                    {
-                        let _ = net.device().ack_isr();
-                        irq_cap = Some(cap);
-                    }
+                    let _ = net.device().ack_isr();
+                    irq_cap = Some(cap);
                 }
             }
         }

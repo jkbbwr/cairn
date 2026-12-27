@@ -9,6 +9,7 @@ pub mod user;
 pub mod vspace;
 
 use core::arch::{asm, global_asm};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub const ARCH_NAME: &str = "riscv64";
 /// QEMU `virt` 16550A UART0 PLIC external IRQ number.
@@ -341,15 +342,66 @@ global_asm!(
     ".option pop",
 );
 
+/// Cached RISC-V Vector `vlenb` (`VLEN / 8` in bytes, power of 2 in `16..=256`), or `0` if unsupported.
+static RVV_VLENB: AtomicUsize = AtomicUsize::new(0);
+static RVV_PROBED: AtomicBool = AtomicBool::new(false);
+
+/// Probes RISC-V Vector extension (`V`) presence from the FDT ISA string and reads `vlenb`
+/// by briefly setting `sstatus.VS = Initial`, reading CSR `vlenb` (`0xC22`), and restoring
+/// `sstatus.VS = Off`. Returns the validated `vlenb` in bytes (`16..=256`), or `0` if absent.
+pub fn rvv_vlenb() -> usize {
+    if RVV_PROBED.load(Ordering::Acquire) {
+        return RVV_VLENB.load(Ordering::Acquire);
+    }
+
+    let mut vlenb: usize = 0;
+    if (crate::hw::dtb::riscv_isa_hwcap() & cairn_abi::hwcap::RISCV_RVV) != 0 {
+        const SSTATUS_VS_MASK: u64 = 0b11 << 9;
+        const SSTATUS_VS_INITIAL: u64 = 0b01 << 9;
+        const SSTATUS_SIE: u64 = 1 << 1;
+
+        let saved_sstatus: u64;
+        let raw_vlenb: usize;
+        unsafe {
+            asm!(
+                "csrrci {saved}, sstatus, 2",
+                "csrc sstatus, {vs_mask}",
+                "csrs sstatus, {vs_init}",
+                "csrr {vlenb}, 0xC22",
+                "csrc sstatus, {vs_mask}",
+                saved = out(reg) saved_sstatus,
+                vlenb = out(reg) raw_vlenb,
+                vs_mask = in(reg) SSTATUS_VS_MASK,
+                vs_init = in(reg) SSTATUS_VS_INITIAL,
+                options(nomem, nostack),
+            );
+            if (saved_sstatus & SSTATUS_SIE) != 0 {
+                asm!("csrsi sstatus, 2", options(nomem, nostack));
+            }
+        }
+        if raw_vlenb.is_power_of_two() && (16..=256).contains(&raw_vlenb) {
+            vlenb = raw_vlenb;
+        }
+    }
+
+    RVV_VLENB.store(vlenb, Ordering::Release);
+    RVV_PROBED.store(true, Ordering::Release);
+    vlenb
+}
+
 /// Detects RISC-V 64-bit ISA extension flags parsed from the FDT (`riscv,isa` /
 /// `riscv,isa-extensions`), returning `0` when unavailable.
 ///
-/// Note: `sstatus.VS` is forced `Off (0b00)` so RVV instructions trap cleanly as illegal
-/// instructions (`scause = 2`) without leaking vector register state (`v0..v31`) across
-/// domains; `RISCV_RVV` is therefore masked out until per-VCore RVV context save/restore
-/// is enabled. Hardware FDT probing remains available via `hw::dtb::riscv_isa_hwcap()`.
+/// Unmasks `RISCV_RVV` whenever FDT advertises `V` and hardware `vlenb` probes cleanly
+/// (`16..=256` bytes, power of 2), backed by per-VCore lazy RVV context save/restore.
 pub fn detect_hwcap() -> u64 {
-    crate::hw::dtb::riscv_isa_hwcap() & !cairn_abi::hwcap::RISCV_RVV
+    let mut cap = crate::hw::dtb::riscv_isa_hwcap();
+    if rvv_vlenb() > 0 {
+        cap |= cairn_abi::hwcap::RISCV_RVV;
+    } else {
+        cap &= !cairn_abi::hwcap::RISCV_RVV;
+    }
+    cap
 }
 
 /// Initializes BSP per-CPU `tp`, disables `sstatus.FS`/`VS` (lazy FPU + trapped RVV), permits

@@ -18,6 +18,7 @@ members = [
     "crates/cairn-gpu",
     "crates/cairn-input",
     "crates/cairn-net",
+    "crates/cairn-ssh",
     "crates/cairn-svc",
     "crates/cairn-posix",
     "crates/cairn-sh",
@@ -38,6 +39,7 @@ members = [
     "userspace/lspci",
     "userspace/edit",
     "userspace/httpd",
+    "userspace/sshd",
     "userspace/sh",
     "userspace/stone",
     "userspace/store-svc",
@@ -64,6 +66,7 @@ default-members = [
     "crates/cairn-gpu",
     "crates/cairn-input",
     "crates/cairn-net",
+    "crates/cairn-ssh",
     "crates/cairn-svc",
     "crates/cairn-posix",
     "crates/cairn-sh",
@@ -93,6 +96,7 @@ cairn-nvme = { path = "crates/cairn-nvme" }
 cairn-gpu = { path = "crates/cairn-gpu" }
 cairn-input = { path = "crates/cairn-input" }
 cairn-net = { path = "crates/cairn-net" }
+cairn-ssh = { path = "crates/cairn-ssh" }
 cairn-svc = { path = "crates/cairn-svc" }
 cairn-posix = { path = "crates/cairn-posix" }
 cairn-sh = { path = "crates/cairn-sh" }

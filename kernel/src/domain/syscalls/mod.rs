@@ -91,6 +91,8 @@ impl KernelRuntime {
                 self.op_wait_any(domain_idx, vcore_idx, sqe)
             } else if op == opcode::OP_FUTEX {
                 self.op_futex(domain_idx, vcore_idx, sqe)
+            } else if op == opcode::OP_PAGER_REGISTER {
+                self.op_pager_register(domain_idx, vcore_idx, sqe)
             } else {
                 Some(self.execute_sqe(domain_idx, vcore_idx, sqe))
             };
@@ -214,7 +216,6 @@ impl KernelRuntime {
             opcode::OP_SYS_TELEMETRY_MAP => self.op_sys_telemetry_map(domain_idx, sqe),
             opcode::OP_SYSCALL_TRAP_REGISTER => self.op_syscall_trap_register(domain_idx, sqe),
             opcode::OP_SYSCALL_REPLY => self.op_syscall_reply(domain_idx, sqe),
-            opcode::OP_PAGER_REGISTER => self.op_pager_register(domain_idx, sqe),
             opcode::OP_ANON_RANGE_ADD => self.op_anon_range_add(domain_idx, sqe),
             opcode::OP_FAULT_REPLY => self.op_fault_reply(domain_idx, sqe),
             opcode::OP_PARK_WAIT_TARGET => self.op_park_wait_target(domain_idx, sqe),

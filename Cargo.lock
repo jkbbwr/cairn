@@ -288,6 +288,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-ssh"
+version = "0.1.0"
+dependencies = [
+ "cairn-crypto",
+]
+
+[[package]]
+name = "cairn-sshd"
+version = "0.1.0"
+dependencies = [
+ "cairn",
+ "cairn-ssh",
+]
+
+[[package]]
 name = "cairn-std"
 version = "0.1.0"
 dependencies = [

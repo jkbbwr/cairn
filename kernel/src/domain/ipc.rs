@@ -25,7 +25,7 @@ use crate::sqpoll;
 use super::scheduler::wake_sqpoll_core;
 use super::state::{
     IPC_STATE, NEXT_ENDPOINT_ID, NEXT_SLAB_ID, NEXT_SLAB_SLOT, NEXT_WATCH_GEN,
-    PENDING_WAIT_DEADLINES, domain_meta,
+    PENDING_WAIT_DEADLINES, QUOTAS, domain_meta,
 };
 use super::{
     DEFAULT_ESCROW_TTL_NS, DoorbellTarget, KernelRuntime, PEER_RING_LEN,
@@ -124,7 +124,7 @@ impl KernelRuntime {
         let needs_new_slab = (0..64u32)
             .all(|off| self.domains[domain_idx].cspace.slot_gen(CapId(l1_base | off)) == Some(0));
         if needs_new_slab {
-            self.quotas.charge(quota_id, L2_SLAB_BYTES as u64)?;
+            QUOTAS.lock().charge(quota_id, L2_SLAB_BYTES as u64)?;
         }
 
         let cdt_node = match parent_cdt {
@@ -132,7 +132,7 @@ impl KernelRuntime {
                 Ok(n) => n,
                 Err(e) => {
                     if needs_new_slab {
-                        self.quotas.refund(quota_id, L2_SLAB_BYTES as u64);
+                        QUOTAS.lock().refund(quota_id, L2_SLAB_BYTES as u64);
                     }
                     return Err(e);
                 }
@@ -145,9 +145,9 @@ impl KernelRuntime {
         match self.domains[domain_idx].cspace.insert_at(slot, entry) {
             Ok(actual_new_slab) => {
                 if !actual_new_slab && needs_new_slab {
-                    self.quotas.refund(quota_id, L2_SLAB_BYTES as u64);
+                    QUOTAS.lock().refund(quota_id, L2_SLAB_BYTES as u64);
                 } else if actual_new_slab && !needs_new_slab {
-                    if let Err(e) = self.quotas.charge(quota_id, L2_SLAB_BYTES as u64) {
+                    if let Err(e) = QUOTAS.lock().charge(quota_id, L2_SLAB_BYTES as u64) {
                         let _ = self.domains[domain_idx].cspace.remove(slot);
                         let _ = self.cdt.close_node(cdt_node);
                         return Err(e);
@@ -158,7 +158,7 @@ impl KernelRuntime {
             Err(e) => {
                 let _ = self.cdt.close_node(cdt_node);
                 if needs_new_slab {
-                    self.quotas.refund(quota_id, L2_SLAB_BYTES as u64);
+                    QUOTAS.lock().refund(quota_id, L2_SLAB_BYTES as u64);
                 }
                 Err(e)
             }
@@ -179,7 +179,7 @@ impl KernelRuntime {
         let placeholder = CapEntry::new(kind, object_id, rights, NO_CDT_NODE);
         let (slot, new_slab) = self.domains[domain_idx].cspace.alloc(placeholder)?;
         if new_slab {
-            if let Err(e) = self.quotas.charge(quota_id, L2_SLAB_BYTES as u64) {
+            if let Err(e) = QUOTAS.lock().charge(quota_id, L2_SLAB_BYTES as u64) {
                 let _ = self.domains[domain_idx].cspace.remove(slot);
                 return Err(e);
             }
@@ -190,7 +190,7 @@ impl KernelRuntime {
                 Err(e) => {
                     let _ = self.domains[domain_idx].cspace.remove(slot);
                     if new_slab {
-                        self.quotas.refund(quota_id, L2_SLAB_BYTES as u64);
+                        QUOTAS.lock().refund(quota_id, L2_SLAB_BYTES as u64);
                     }
                     return Err(e);
                 }
@@ -440,22 +440,35 @@ impl KernelRuntime {
             peer_cons_pa
         };
 
-        let map_res: Result<(), i64> = (|| {
-            let vs = &mut self.domains[target_idx].vspace;
-            vs.map_page(base_va, prod_pa_to_map, prod_flags)?;
-            vs.map_page(base_va + PAGE_SIZE as u64, cons_pa_to_map, cons_flags)?;
-            for p in 0..slab_pages {
-                let va = base_va + ((2 + p) * PAGE_SIZE) as u64;
-                let pa = PhysAddr(slab_pa.0 + (p * PAGE_SIZE) as u64);
-                vs.map_page(va, pa, MapFlags::USER | MapFlags::READ | MapFlags::WRITE)?;
+        let map_res: Result<(), i64> = {
+            let mut mem = self.domains[target_idx].mem.lock();
+            if mem.dead || mem.page_tables_freed {
+                Err(errno::ERR_REVOKED)
+            } else {
+                let r: Result<(), i64> = (|| {
+                    mem.vspace.map_page(base_va, prod_pa_to_map, prod_flags)?;
+                    mem.vspace
+                        .map_page(base_va + PAGE_SIZE as u64, cons_pa_to_map, cons_flags)?;
+                    for p in 0..slab_pages {
+                        let va = base_va + ((2 + p) * PAGE_SIZE) as u64;
+                        let pa = PhysAddr(slab_pa.0 + (p * PAGE_SIZE) as u64);
+                        mem.vspace.map_page(
+                            va,
+                            pa,
+                            MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+                        )?;
+                    }
+                    Ok(())
+                })();
+                if r.is_err() {
+                    for p in 0..(2 + slab_pages) {
+                        let _ = mem.vspace.unmap_page(base_va + (p * PAGE_SIZE) as u64);
+                    }
+                }
+                r
             }
-            Ok(())
-        })();
+        };
         if let Err(e) = map_res {
-            let vs = &mut self.domains[target_idx].vspace;
-            for p in 0..(2 + slab_pages) {
-                let _ = vs.unmap_page(base_va + (p * PAGE_SIZE) as u64);
-            }
             return Cqe::simple(sqe.user_data, e, 0);
         }
 
@@ -469,9 +482,11 @@ impl KernelRuntime {
         ) {
             Ok((cap, _)) => cap,
             Err(e) => {
-                let vs = &mut self.domains[target_idx].vspace;
-                for p in 0..(2 + slab_pages) {
-                    let _ = vs.unmap_page(base_va + (p * PAGE_SIZE) as u64);
+                let mut mem = self.domains[target_idx].mem.lock();
+                if !mem.page_tables_freed {
+                    for p in 0..(2 + slab_pages) {
+                        let _ = mem.vspace.unmap_page(base_va + (p * PAGE_SIZE) as u64);
+                    }
                 }
                 return Cqe::simple(sqe.user_data, e, 0);
             }
@@ -492,9 +507,11 @@ impl KernelRuntime {
                 None,
             ) {
                 let _ = self.domains[target_idx].cspace.remove(db_cap);
-                let vs = &mut self.domains[target_idx].vspace;
-                for p in 0..(2 + slab_pages) {
-                    let _ = vs.unmap_page(base_va + (p * PAGE_SIZE) as u64);
+                let mut mem = self.domains[target_idx].mem.lock();
+                if !mem.page_tables_freed {
+                    for p in 0..(2 + slab_pages) {
+                        let _ = mem.vspace.unmap_page(base_va + (p * PAGE_SIZE) as u64);
+                    }
                 }
                 return Cqe::simple(sqe.user_data, e, 0);
             }
@@ -523,7 +540,7 @@ impl KernelRuntime {
                 .store(1, Ordering::Release);
         }
 
-        let asid = self.domains[target_idx].vspace.asid();
+        let asid = self.domains[target_idx].vspace_token.asid;
         self.shootdown_domain_tlb(target_dom_id, asid);
 
         Cqe {
@@ -786,11 +803,11 @@ impl KernelRuntime {
         };
 
         let total_bytes = (pages * PAGE_SIZE) as u64;
-        if let Err(e) = self.quotas.charge(qid, total_bytes) {
+        if let Err(e) = QUOTAS.lock().charge(qid, total_bytes) {
             return Cqe::simple(sqe.user_data, e, 0);
         }
         let Some(slab_pa) = frame::alloc_contiguous(pages) else {
-            self.quotas.refund(qid, total_bytes);
+            QUOTAS.lock().refund(qid, total_bytes);
             return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
         };
 
@@ -806,7 +823,7 @@ impl KernelRuntime {
             Ok(m) => m,
             Err(e) => {
                 frame::free_contiguous(slab_pa, pages);
-                self.quotas.refund(qid, total_bytes);
+                QUOTAS.lock().refund(qid, total_bytes);
                 return Cqe::simple(sqe.user_data, e, 0);
             }
         };
@@ -842,7 +859,7 @@ impl KernelRuntime {
                 if let Some(s) = IPC_STATE.lock().remove_slab_by_id(slab_id) {
                     frame::free_contiguous(s.slab_pa, s.pages);
                 }
-                self.quotas.refund(qid, total_bytes);
+                QUOTAS.lock().refund(qid, total_bytes);
                 Cqe::simple(sqe.user_data, e, 0)
             }
         }
@@ -899,50 +916,48 @@ impl KernelRuntime {
         };
         let total_bytes = (pages * PAGE_SIZE) as u64;
         let auto_allocated = requested_va == 0;
-        let dst_va = if auto_allocated {
-            let entropy = crate::arch::monotonic_ns()
-                ^ (self.domains[tidx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                ^ sqe.user_data;
-            match self.domains[tidx].alloc_auto_va(total_bytes, entropy) {
-                Ok(va) => va,
-                Err(e) => return Cqe::simple(sqe.user_data, e, 0),
-            }
-        } else {
+        if !auto_allocated {
             if let Err(e) = validate_user_va_range(requested_va, total_bytes) {
                 return Cqe::simple(sqe.user_data, e, 0);
             }
-            requested_va
-        };
+        }
 
         let mut flags = MapFlags::USER | MapFlags::READ;
         if (map_rights & cap_rights::WRITE) != 0 {
             flags |= MapFlags::WRITE;
         }
 
-        let map_res: Result<u16, i64> = {
-            let vs = &mut self.domains[tidx].vspace;
-            let mut res = Ok(vs.asid());
+        let entropy = crate::arch::monotonic_ns()
+            ^ (self.domains[tidx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ sqe.user_data;
+        let asid = self.domains[tidx].vspace_token.asid;
+        let dst_va = {
+            let mut mem = self.domains[tidx].mem.lock();
+            if mem.dead || mem.page_tables_freed {
+                return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
+            }
+            let dst_va = if auto_allocated {
+                match mem.vma.alloc_auto_va(total_bytes, entropy) {
+                    Ok(va) => va,
+                    Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+                }
+            } else {
+                requested_va
+            };
             for p in 0..pages {
                 let va = dst_va + (p * PAGE_SIZE) as u64;
                 let pa = PhysAddr(slab_pa.0 + (p * PAGE_SIZE) as u64);
-                if let Err(e) = vs.map_page(va, pa, flags) {
+                if let Err(e) = mem.vspace.map_page(va, pa, flags) {
                     for r in 0..p {
-                        let _ = vs.unmap_page(dst_va + (r * PAGE_SIZE) as u64);
+                        let _ = mem.vspace.unmap_page(dst_va + (r * PAGE_SIZE) as u64);
                     }
-                    res = Err(e);
-                    break;
+                    if auto_allocated {
+                        mem.vma.free_auto_va(dst_va, total_bytes);
+                    }
+                    return Cqe::simple(sqe.user_data, e, 0);
                 }
             }
-            res
-        };
-        let asid = match map_res {
-            Ok(a) => a,
-            Err(e) => {
-                if auto_allocated {
-                    self.domains[tidx].free_auto_va(dst_va, total_bytes);
-                }
-                return Cqe::simple(sqe.user_data, e, 0);
-            }
+            dst_va
         };
         if let Some(slab) = IPC_STATE
             .lock()
@@ -1009,13 +1024,16 @@ impl KernelRuntime {
             return Cqe::simple(sqe.user_data, e, 0);
         }
 
-        let asid = self.domains[tidx].vspace.asid();
-        for p in 0..pages {
-            let _ = self.domains[tidx]
-                .vspace
-                .unmap_page(va + (p * PAGE_SIZE) as u64);
+        let asid = self.domains[tidx].vspace_token.asid;
+        {
+            let mut mem = self.domains[tidx].mem.lock();
+            if !mem.page_tables_freed {
+                for p in 0..pages {
+                    let _ = mem.vspace.unmap_page(va + (p * PAGE_SIZE) as u64);
+                }
+                mem.vma.free_auto_va(va, total_bytes);
+            }
         }
-        self.domains[tidx].free_auto_va(va, total_bytes);
         if let Some(slab) = IPC_STATE
             .lock()
             .standalone_slabs
@@ -1112,37 +1130,46 @@ impl KernelRuntime {
         }
 
         // Map ring pages + strictly RO BufferSlab view into tap domain.
-        let map_res: Result<(), i64> = (|| {
-            let vs = &mut self.domains[domain_idx].vspace;
-            vs.map_page(tap_base_va, peer_prod_pa, MapFlags::USER | MapFlags::READ)?;
-            vs.map_page(
-                tap_base_va + 0x1000,
-                tap_up_cons_pa,
-                MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
-            )?;
-            vs.map_page(
-                tap_base_va + 0x2000,
-                tap_dn_prod_pa,
-                MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
-            )?;
-            vs.map_page(
-                tap_base_va + 0x3000,
-                peer_cons_pa,
-                MapFlags::USER | MapFlags::READ,
-            )?;
-            for p in 0..slab_pages {
-                let va = tap_base_va + 0x4000 + (p * PAGE_SIZE) as u64;
-                let pa = PhysAddr(slab_pa.0 + (p * PAGE_SIZE) as u64);
-                vs.map_page(va, pa, MapFlags::USER | MapFlags::READ)?;
+        let map_res: Result<(), i64> = {
+            let mut mem = self.domains[domain_idx].mem.lock();
+            if mem.dead || mem.page_tables_freed {
+                Err(errno::ERR_REVOKED)
+            } else {
+                let r: Result<(), i64> = (|| {
+                    mem.vspace
+                        .map_page(tap_base_va, peer_prod_pa, MapFlags::USER | MapFlags::READ)?;
+                    mem.vspace.map_page(
+                        tap_base_va + 0x1000,
+                        tap_up_cons_pa,
+                        MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+                    )?;
+                    mem.vspace.map_page(
+                        tap_base_va + 0x2000,
+                        tap_dn_prod_pa,
+                        MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+                    )?;
+                    mem.vspace.map_page(
+                        tap_base_va + 0x3000,
+                        peer_cons_pa,
+                        MapFlags::USER | MapFlags::READ,
+                    )?;
+                    for p in 0..slab_pages {
+                        let va = tap_base_va + 0x4000 + (p * PAGE_SIZE) as u64;
+                        let pa = PhysAddr(slab_pa.0 + (p * PAGE_SIZE) as u64);
+                        mem.vspace.map_page(va, pa, MapFlags::USER | MapFlags::READ)?;
+                    }
+                    Ok(())
+                })();
+                if r.is_err() {
+                    for p in 0..(4 + slab_pages) {
+                        let _ = mem.vspace.unmap_page(tap_base_va + (p * PAGE_SIZE) as u64);
+                    }
+                }
+                r
             }
-            Ok(())
-        })();
+        };
 
         if let Err(e) = map_res {
-            let vs = &mut self.domains[domain_idx].vspace;
-            for p in 0..(4 + slab_pages) {
-                let _ = vs.unmap_page(tap_base_va + (p * PAGE_SIZE) as u64);
-            }
             frame::free_frame(tap_up_cons_pa);
             frame::free_frame(tap_dn_prod_pa);
             return Cqe::simple(sqe.user_data, e, 0);
@@ -1150,12 +1177,17 @@ impl KernelRuntime {
 
         if let Some(pid) = prod_dom_id {
             if let Some(pidx) = self.find_domain_idx(pid) {
-                let _ = self.domains[pidx].vspace.map_page(
-                    prod_ring_va + PAGE_SIZE as u64,
-                    tap_up_cons_pa,
-                    MapFlags::USER | MapFlags::READ,
-                );
-                let asid = self.domains[pidx].vspace.asid();
+                {
+                    let mut pmem = self.domains[pidx].mem.lock();
+                    if !pmem.page_tables_freed {
+                        let _ = pmem.vspace.map_page(
+                            prod_ring_va + PAGE_SIZE as u64,
+                            tap_up_cons_pa,
+                            MapFlags::USER | MapFlags::READ,
+                        );
+                    }
+                }
+                let asid = self.domains[pidx].vspace_token.asid;
                 self.shootdown_domain_tlb(pid, asid);
                 self.domains[pidx]
                     .telemetry()
@@ -1165,12 +1197,17 @@ impl KernelRuntime {
         }
         if let Some(cid) = cons_dom_id {
             if let Some(cidx) = self.find_domain_idx(cid) {
-                let _ = self.domains[cidx].vspace.map_page(
-                    cons_ring_va,
-                    tap_dn_prod_pa,
-                    MapFlags::USER | MapFlags::READ,
-                );
-                let asid = self.domains[cidx].vspace.asid();
+                {
+                    let mut cmem = self.domains[cidx].mem.lock();
+                    if !cmem.page_tables_freed {
+                        let _ = cmem.vspace.map_page(
+                            cons_ring_va,
+                            tap_dn_prod_pa,
+                            MapFlags::USER | MapFlags::READ,
+                        );
+                    }
+                }
+                let asid = self.domains[cidx].vspace_token.asid;
                 self.shootdown_domain_tlb(cid, asid);
                 self.domains[cidx]
                     .telemetry()
@@ -1180,7 +1217,7 @@ impl KernelRuntime {
         }
 
         let caller_id = self.domains[domain_idx].id;
-        let caller_asid = self.domains[domain_idx].vspace.asid();
+        let caller_asid = self.domains[domain_idx].vspace_token.asid;
         self.shootdown_domain_tlb(caller_id, caller_asid);
         let resync_mode = (sqe.flags & sqe_flags::TAP_RESYNC_MODE) != 0;
         IPC_STATE.lock().ipc_groups[gidx].tap = Some(RingTapState {
@@ -1281,12 +1318,17 @@ impl KernelRuntime {
 
         if let Some(pid) = prod_dom_id {
             if let Some(pidx) = self.find_domain_idx(pid) {
-                let _ = self.domains[pidx].vspace.map_page(
-                    prod_ring_va + PAGE_SIZE as u64,
-                    peer_cons_pa,
-                    MapFlags::USER | MapFlags::READ,
-                );
-                let asid = self.domains[pidx].vspace.asid();
+                {
+                    let mut pmem = self.domains[pidx].mem.lock();
+                    if !pmem.page_tables_freed {
+                        let _ = pmem.vspace.map_page(
+                            prod_ring_va + PAGE_SIZE as u64,
+                            peer_cons_pa,
+                            MapFlags::USER | MapFlags::READ,
+                        );
+                    }
+                }
+                let asid = self.domains[pidx].vspace_token.asid;
                 self.shootdown_domain_tlb(pid, asid);
                 self.domains[pidx]
                     .telemetry()
@@ -1296,12 +1338,17 @@ impl KernelRuntime {
         }
         if let Some(cid) = cons_dom_id {
             if let Some(cidx) = self.find_domain_idx(cid) {
-                let _ = self.domains[cidx].vspace.map_page(
-                    cons_ring_va,
-                    peer_prod_pa,
-                    MapFlags::USER | MapFlags::READ,
-                );
-                let asid = self.domains[cidx].vspace.asid();
+                {
+                    let mut cmem = self.domains[cidx].mem.lock();
+                    if !cmem.page_tables_freed {
+                        let _ = cmem.vspace.map_page(
+                            cons_ring_va,
+                            peer_prod_pa,
+                            MapFlags::USER | MapFlags::READ,
+                        );
+                    }
+                }
+                let asid = self.domains[cidx].vspace_token.asid;
                 self.shootdown_domain_tlb(cid, asid);
                 self.domains[cidx]
                     .telemetry()
@@ -1311,13 +1358,15 @@ impl KernelRuntime {
         }
 
         {
-            let vs = &mut self.domains[domain_idx].vspace;
-            for p in 0..(4 + slab_pages) {
-                let _ = vs.unmap_page(tap.tap_base_va + (p * PAGE_SIZE) as u64);
+            let mut mem = self.domains[domain_idx].mem.lock();
+            if !mem.page_tables_freed {
+                for p in 0..(4 + slab_pages) {
+                    let _ = mem.vspace.unmap_page(tap.tap_base_va + (p * PAGE_SIZE) as u64);
+                }
             }
         }
 
-        let caller_asid = self.domains[domain_idx].vspace.asid();
+        let caller_asid = self.domains[domain_idx].vspace_token.asid;
         self.shootdown_domain_tlb(caller_id, caller_asid);
 
         self.qsbr.retire(RetiredItem::QuarantinedFrame {

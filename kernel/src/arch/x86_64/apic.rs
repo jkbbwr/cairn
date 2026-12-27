@@ -20,6 +20,8 @@ const IOAPIC_PHYS_BASE: u64 = 0xFEC0_0000;
 const IOAPIC_REG_SEL: usize = 0x00;
 const IOAPIC_REG_WIN: usize = 0x10;
 const IOAPIC_REDTBL_BASE: u32 = 0x10;
+const IOAPIC_REDIR_ACTIVE_LOW: u32 = 1 << 13;
+const IOAPIC_REDIR_LEVEL: u32 = 1 << 15;
 const IOAPIC_REDIR_MASKED: u32 = 1 << 16;
 const IOAPIC_MAX_GSI: u32 = 24;
 
@@ -307,6 +309,9 @@ unsafe fn ioapic_write_reg(base: usize, reg: u32, val: u32) {
 }
 
 /// Programs IOAPIC redirection entry `gsi` to deliver fixed-mode `vector` to LAPIC 0.
+///
+/// ISA console IRQ (`PLATFORM_CONSOLE_IRQ == 4`) is edge-triggered active-high;
+/// PCI INTx GSIs (`>= 9`, e.g. 10/11 or 16..23 on QEMU `q35`/`pc`) are level-triggered active-low.
 fn ioapic_write_redir(gsi: u32, vector: u8, masked: bool) {
     if gsi >= IOAPIC_MAX_GSI {
         return;
@@ -318,7 +323,12 @@ fn ioapic_write_redir(gsi: u32, vector: u8, masked: bool) {
 
     let reg_lo = IOAPIC_REDTBL_BASE + 2 * gsi;
     let reg_hi = reg_lo + 1;
-    let lo = (vector as u32) | if masked { IOAPIC_REDIR_MASKED } else { 0 };
+    let trig_pol = if gsi != super::PLATFORM_CONSOLE_IRQ && gsi >= 9 {
+        IOAPIC_REDIR_LEVEL | IOAPIC_REDIR_ACTIVE_LOW
+    } else {
+        0
+    };
+    let lo = (vector as u32) | trig_pol | if masked { IOAPIC_REDIR_MASKED } else { 0 };
     let hi = 0u32; // Destination LAPIC ID 0.
 
     let saved = ioapic_lock();

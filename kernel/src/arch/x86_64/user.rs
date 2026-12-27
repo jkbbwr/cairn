@@ -5,9 +5,11 @@
 //! resume so all 16 GPRs, `rip`, `rsp`, and `rflags` are preserved without `rcx`/`r11`
 //! clobber hazards on asynchronous preemption.
 
+use alloc::alloc::{Layout, alloc_zeroed};
+use alloc::boxed::Box;
 use core::arch::{asm, global_asm};
 use core::mem::{align_of, offset_of, size_of};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::cpu::{
     EFER_NXE, EFER_SCE, IA32_CSTAR, IA32_EFER, IA32_FS_BASE, IA32_LSTAR, IA32_SFMASK, IA32_STAR,
@@ -48,10 +50,17 @@ static CAIRN_DEFAULT_MXCSR: u32 = DEFAULT_MXCSR;
 #[unsafe(no_mangle)]
 static XSAVE_ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Active `XCR0` feature mask (`0x7` for x87|SSE|AVX, or `0x3` for x87|SSE when AVX is absent).
+/// Active `XCR0` feature mask (`0xE7` when AVX-512F is enabled, `0x7` for x87|SSE|AVX,
+/// or `0x3` for x87|SSE when AVX is absent).
 #[used]
 #[unsafe(no_mangle)]
 static XSAVE_MASK: AtomicU64 = AtomicU64::new(0);
+
+/// `true` once AVX-512F (`XCR0` bits `5|6|7`: opmask, `ZMM_Hi256`, `Hi16_ZMM`) is active.
+static AVX512_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Active `XSAVE` save-area size in bytes reported by `CPUID.0Dh,0:EBX` (`832` baseline, up to `2688` with AVX-512).
+static XSAVE_ACTIVE_SIZE: AtomicUsize = AtomicUsize::new(XSAVE_AREA_SIZE);
 
 /// `true` once `CR4.PCIDE` (bit 17) has been enabled on CPUs advertising `CPUID.01h:ECX[17]`.
 static PCID_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -62,8 +71,12 @@ static INVPCID_ENABLED: AtomicBool = AtomicBool::new(false);
 /// `true` once `CR4.SMAP` (bit 21) has been enabled on CPUs advertising `CPUID.07h:EBX[20]`.
 static SMAP_ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Size of the 64-byte-aligned XSAVE buffer: 512B legacy FXSAVE + 64B XSAVE header + 256B YMM_Hi128.
+/// Size of the baseline 64-byte-aligned XSAVE buffer: 512B legacy FXSAVE + 64B XSAVE header + 256B YMM_Hi128.
 const XSAVE_AREA_SIZE: usize = 832;
+/// Maximum 64-byte-aligned XSAVE buffer size for AVX-512 (`XCR0 = 0xE7`: opmask + ZMM_Hi256 + Hi16_ZMM).
+const XSAVE_AVX512_AREA_SIZE: usize = 2688;
+/// `XCR0` mask enabling x87 (0) | SSE (1) | AVX (2) | opmask (5) | ZMM_Hi256 (6) | Hi16_ZMM (7).
+const XCR0_AVX512_MASK: u64 = 0xE7;
 
 /// Returns `true` if `XSAVE`/`XRSTOR` is enabled on this machine.
 #[inline]
@@ -75,6 +88,43 @@ pub fn is_xsave_enabled() -> bool {
 #[inline]
 pub fn xsave_mask() -> u64 {
     XSAVE_MASK.load(Ordering::Acquire)
+}
+
+/// Returns `true` if AVX-512 (`XCR0` bits `5..=7`, up to 2688-byte `XSAVE` area) is active.
+#[inline]
+pub fn is_avx512_enabled() -> bool {
+    AVX512_ENABLED.load(Ordering::Acquire)
+}
+
+/// Returns the active `XSAVE` save-area size in bytes (`832` baseline, up to `2688` with AVX-512).
+#[inline]
+pub fn xsave_active_size() -> usize {
+    XSAVE_ACTIVE_SIZE.load(Ordering::Acquire)
+}
+
+/// 64-byte-aligned 2688-byte `XSAVE` save area lazily heap-allocated ONLY when AVX-512 is active.
+#[repr(C, align(64))]
+#[derive(Clone, Debug)]
+pub struct Avx512XsaveArea(pub [u8; XSAVE_AVX512_AREA_SIZE]);
+
+impl Avx512XsaveArea {
+    fn new_boxed() -> Box<Self> {
+        let layout = Layout::new::<Self>();
+        let raw = unsafe { alloc_zeroed(layout) as *mut Self };
+        assert!(!raw.is_null(), "OOM allocating AVX-512 XSAVE area");
+        let mut boxed = unsafe { Box::from_raw(raw) };
+        let fcw = DEFAULT_FCW.to_le_bytes();
+        boxed.0[0] = fcw[0];
+        boxed.0[1] = fcw[1];
+        let mxcsr = DEFAULT_MXCSR.to_le_bytes();
+        boxed.0[24] = mxcsr[0];
+        boxed.0[25] = mxcsr[1];
+        boxed.0[26] = mxcsr[2];
+        boxed.0[27] = mxcsr[3];
+        // XSTATE_BV = x87 | SSE so `xrstor64` loads FCW/MXCSR and zeroes YMM/ZMM/opmask cleanly.
+        boxed.0[512] = 0x03;
+        boxed
+    }
 }
 
 /// Returns `true` if `CR4.PCIDE` (Process-Context Identifiers) is enabled.
@@ -161,6 +211,8 @@ pub struct UserContext {
     pub fs_base: u64,
     pub _pad_xsave: [u64; 2],
     pub xsave: [u8; XSAVE_AREA_SIZE],
+    /// Lazily heap-allocated 2688 B 64-byte-aligned `XSAVE` area used ONLY when AVX-512 is active.
+    pub xsave_ext: Option<Box<Avx512XsaveArea>>,
 }
 
 const _: () = {
@@ -189,8 +241,9 @@ const _: () = {
     assert!(offset_of!(UserContext, _pad_xsave) == 176);
     assert!(offset_of!(UserContext, xsave) == 192);
     assert!(offset_of!(UserContext, xsave) % 64 == 0);
+    assert!(offset_of!(UserContext, xsave_ext) == 1024);
     assert!(align_of::<UserContext>() == 64);
-    assert!(size_of::<UserContext>() == 1024);
+    assert!(size_of::<UserContext>() == 1088);
 };
 
 impl UserContext {
@@ -237,6 +290,7 @@ impl UserContext {
             fs_base: 0,
             _pad_xsave: [0; 2],
             xsave,
+            xsave_ext: None,
         }
     }
 
@@ -269,10 +323,15 @@ impl UserContext {
     }
 
     /// Commits `src` back into `self` after `run_user` returns. Because Ring-0 kernel code
-    /// is soft-float (`-mmx,-sse,-sse2`), live FPU/SIMD state stays in hardware until switch-out.
+    /// is soft-float (`-mmx,-sse,-sse2`), live FPU/SIMD state stays in hardware until switch-out;
+    /// transfer ownership of any lazily allocated AVX-512 `xsave_ext` buffer so switch-out flush
+    /// writes directly into `self`.
     #[inline]
     pub fn commit_from_run(&mut self, src: &mut Self, _fpu_in_hw: bool) {
         self.copy_non_fpu_from(src);
+        if self.xsave_ext.is_none() && src.xsave_ext.is_some() {
+            self.xsave_ext = src.xsave_ext.take();
+        }
     }
 
     /// Sets the `ring_enter` return value delivered to Ring 3 in `rax`.
@@ -395,8 +454,25 @@ pub fn init_cpu_features() {
         };
 
         let want_avx = (ecx1 & (1 << 28)) != 0;
-        let desired_xcr0 = if want_avx { 0x7u64 } else { 0x3u64 };
+        let has_avx512f = if max_leaf >= 7 {
+            let (_, ebx7, _, _) = super::smp::cpuid(7, 0);
+            (ebx7 & (1 << 16)) != 0
+        } else {
+            false
+        };
+
+        let want_avx512 =
+            want_avx && has_avx512f && (supported_xcr0 & XCR0_AVX512_MASK) == XCR0_AVX512_MASK;
+        let desired_xcr0 = if want_avx512 {
+            XCR0_AVX512_MASK
+        } else if want_avx {
+            0x7u64
+        } else {
+            0x3u64
+        };
         let mut xcr0 = desired_xcr0 & supported_xcr0;
+        let mut avx512_active = false;
+        let mut active_size = XSAVE_AREA_SIZE;
 
         if (xcr0 & 0x3) == 0x3 {
             unsafe {
@@ -408,10 +484,40 @@ pub fn init_cpu_features() {
                     options(nomem, nostack, preserves_flags)
                 );
             }
-            // Verify enabled XSAVE area fits inside our 832-byte buffer; fall back to 0x3 if not.
             if max_leaf >= 0x0D {
                 let (_, ebx_d, _, _) = super::smp::cpuid(0x0D, 0);
-                if (ebx_d as usize) > XSAVE_AREA_SIZE && xcr0 != 0x3 {
+                let sz = ebx_d as usize;
+                if (xcr0 & XCR0_AVX512_MASK) == XCR0_AVX512_MASK {
+                    if sz <= XSAVE_AVX512_AREA_SIZE {
+                        avx512_active = true;
+                        active_size = sz.max(XSAVE_AREA_SIZE);
+                    } else {
+                        // Fall back to AVX (0x7) if AVX-512 XSAVE area exceeds 2688 bytes.
+                        xcr0 = 0x7u64 & supported_xcr0;
+                        unsafe {
+                            asm!(
+                                "xsetbv",
+                                in("ecx") 0u32,
+                                in("eax") xcr0 as u32,
+                                in("edx") 0u32,
+                                options(nomem, nostack, preserves_flags)
+                            );
+                        }
+                        let (_, ebx_fb, _, _) = super::smp::cpuid(0x0D, 0);
+                        if (ebx_fb as usize) > XSAVE_AREA_SIZE && xcr0 != 0x3 {
+                            xcr0 = 0x3;
+                            unsafe {
+                                asm!(
+                                    "xsetbv",
+                                    in("ecx") 0u32,
+                                    in("eax") xcr0 as u32,
+                                    in("edx") 0u32,
+                                    options(nomem, nostack, preserves_flags)
+                                );
+                            }
+                        }
+                    }
+                } else if sz > XSAVE_AREA_SIZE && xcr0 != 0x3 {
                     xcr0 = 0x3;
                     unsafe {
                         asm!(
@@ -425,6 +531,8 @@ pub fn init_cpu_features() {
                 }
             }
             XSAVE_MASK.store(xcr0, Ordering::Release);
+            XSAVE_ACTIVE_SIZE.store(active_size, Ordering::Release);
+            AVX512_ENABLED.store(avx512_active, Ordering::Release);
             XSAVE_ENABLED.store(true, Ordering::Release);
         }
     }
@@ -680,7 +788,7 @@ global_asm!(
     "    popfq",
     "    ret",
 
-    // Lazy FPU/SIMD restore helper: clears CR0.TS and loads ctx.xsave (offset 192).
+    // Lazy FPU/SIMD restore helper: clears CR0.TS and loads 64-byte-aligned XSAVE/FXSAVE area in rdi.
     ".balign 16",
     ".global cairn_x86_fpu_restore",
     "cairn_x86_fpu_restore:",
@@ -688,14 +796,14 @@ global_asm!(
     "    cmp byte ptr [rip + XSAVE_ENABLED], 0",
     "    je 40f",
     "    mov eax, dword ptr [rip + XSAVE_MASK]",
-    "    xor edx, edx",
-    "    xrstor64 [rdi + 192]",
+    "    mov edx, dword ptr [rip + XSAVE_MASK + 4]",
+    "    xrstor64 [rdi]",
     "    ret",
     "40:",
-    "    fxrstor64 [rdi + 192]",
+    "    fxrstor64 [rdi]",
     "    ret",
 
-    // Lazy FPU/SIMD save helper: clears CR0.TS, saves hardware state to ctx.xsave, and resets MXCSR.
+    // Lazy FPU/SIMD save helper: clears CR0.TS, saves hardware state to 64-byte-aligned rdi, resets MXCSR.
     ".balign 16",
     ".global cairn_x86_fpu_save",
     "cairn_x86_fpu_save:",
@@ -703,29 +811,37 @@ global_asm!(
     "    cmp byte ptr [rip + XSAVE_ENABLED], 0",
     "    je 50f",
     "    mov eax, dword ptr [rip + XSAVE_MASK]",
-    "    xor edx, edx",
-    "    xsave64 [rdi + 192]",
+    "    mov edx, dword ptr [rip + XSAVE_MASK + 4]",
+    "    xsave64 [rdi]",
     "    jmp 51f",
     "50:",
-    "    fxsave64 [rdi + 192]",
+    "    fxsave64 [rdi]",
     "51:",
     "    ldmxcsr dword ptr [rip + CAIRN_DEFAULT_MXCSR]",
     "    ret",
 );
 
 unsafe extern "C" {
-    fn cairn_run_user_once(ctx: *mut UserContext) -> u64;
+    fn cairn_run_user_once(ctx: *mut u8) -> u64;
     fn cairn_syscall_entry();
-    fn cairn_x86_fpu_restore(ctx: *const UserContext);
-    fn cairn_x86_fpu_save(ctx: *mut UserContext);
+    fn cairn_x86_fpu_restore(xsave_buf: *const u8);
+    fn cairn_x86_fpu_save(xsave_buf: *mut u8);
 }
 
-/// Flushes hardware-resident x87/SSE/AVX state into `ctx` before switching out a VCore,
+/// Flushes hardware-resident x87/SSE/AVX/AVX-512 state into `ctx` before switching out a VCore,
 /// then sets `CR0.TS = 1` so the next VCore traps lazily on first FPU/SIMD use.
 #[inline]
 pub unsafe fn flush_fpu_on_switch_out(ctx: &mut UserContext, fpu_in_hw: &mut bool) {
     if *fpu_in_hw {
-        unsafe { cairn_x86_fpu_save(ctx as *mut UserContext) };
+        let ptr = if is_avx512_enabled() {
+            ctx.xsave_ext
+                .get_or_insert_with(Avx512XsaveArea::new_boxed)
+                .0
+                .as_mut_ptr()
+        } else {
+            ctx.xsave.as_mut_ptr()
+        };
+        unsafe { cairn_x86_fpu_save(ptr) };
         set_cr0_ts();
         *fpu_in_hw = false;
     }
@@ -790,12 +906,20 @@ pub unsafe fn run_user(ctx: &mut UserContext, fpu_in_hw: &mut bool) -> UserExit 
     }
 
     loop {
-        let trap_kind = unsafe { cairn_run_user_once(ctx as *mut UserContext) };
+        let trap_kind = unsafe { cairn_run_user_once((ctx as *mut UserContext).cast::<u8>()) };
         if trap_kind == TRAP_EXCEPTION
             && ctx.trap_vector == VEC_DEVICE_NOT_AVAILABLE
             && !*fpu_in_hw
         {
-            unsafe { cairn_x86_fpu_restore(ctx as *const UserContext) };
+            let ptr = if is_avx512_enabled() {
+                ctx.xsave_ext
+                    .get_or_insert_with(Avx512XsaveArea::new_boxed)
+                    .0
+                    .as_ptr()
+            } else {
+                ctx.xsave.as_ptr()
+            };
+            unsafe { cairn_x86_fpu_restore(ptr) };
             *fpu_in_hw = true;
             continue;
         }

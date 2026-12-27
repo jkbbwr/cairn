@@ -45,7 +45,7 @@ Comprehensive backlog compiled from our full codebase audit (kernel, drivers, se
 - [x] **Lazy FPU/SIMD context switching** across `x86_64` (`CR0.TS`/`#NM`), `aarch64` (`CPACR_EL1.FPEN=0b01`), and `riscv64` (`sstatus.FS` Dirty tracking): skips saving/restoring vector/FP registers on same-VCore syscalls and integer-only runs, with SMP-safe switch-out flush.
 - [x] **CPU Feature / HWCAP Discovery ABI**: exposed `cairn_abi::hwcap::*` in `ClockVdsoPage.hwcap` across all 3 architectures + `cairn::std::sys::hwcap()`.
 - [x] **Hardware-accelerated constant-time crypto** (`crates/cairn-crypto/`): runtime-dispatched **ARMv8 Crypto (`aes`/`pmull`/`sha2`)** and **`x86_64` (`aes`/`pclmul`/`sha`)** wired at L0 startup — boosted Apple Silicon HVF `sha256_4mib` **`183 → 2,239 MiB/s` (12.2×)** and `aes256_gcm_4mib` **`51 → 927 MiB/s` (18.2×)**!
-- [ ] **RISC-V Vector (`RVV`) & ARM64 `SVE` context switching**: `hwcap` FDT/ID-reg detection landed; full `sstatus.VS` / `CPACR_EL1.ZEN` lazy save/restore still to come.
+- [ ] **RISC-V Vector (`RVV`) & ARM64 `SVE` context switching**: `hwcap` FDT/ID-reg detection landed; full `sstatus.VS` / `CPACR_EL1.ZEN` lazy save/restore (+ AVX-512) now tracked in **Wave 8**.
 
 ### Kernel Scaling, 64-Bit Cache Locality, Sizings & Graceful Shutdown
 - [x] **128-byte cache-line padding (`CachePadded`) for hot SMP state**: padded `CoreState`, `DomainAtomicMeta`, `PerCpu`/`CpuLocal`, `SCHED`, `IPC_STATE`, and hot global atomics to 128 B (zero false sharing on Apple Silicon & Intel/AMD spatial prefetchers).
@@ -120,7 +120,42 @@ Comprehensive backlog compiled from our full codebase audit (kernel, drivers, se
 
 ---
 
-## Wave 7 (Queued Last) — Custom Rust Native Target (`*-unknown-cairn`)
+## Wave 7 — High-Throughput Networking, Capability Lifecycle & Per-VCore SMP Scaling (Completed!)
+
+### Networking, HTTP Server & Zero-Copy Fast Paths
+- [x] **RFC 9112 `httparse` `httpd` + macOS HVF benchmark**: zero-alloc HTTP/1.1 parsing with `httparse`, persistent keep-alive, `--profile` instrumentation, zero-copy `127.0.0.1` loopback, and reproducible host/in-guest benchmarks (**15.6k req/s & 55.7 MiB/s** over SLIRP; **20.8–57.5k req/s & 200 MiB/s** on loopback).
+- [x] **VirtIO-net NAPI PCI IRQ, hardware CSUM & zero-alloc TX**: `OP_IRQ_CLAIM`/`OP_WATCH_ADD`/`OP_IRQ_ACK` interrupt-driven RX with NAPI suppression during active drain, 64-bit checksum + VirtIO-net `VIRTIO_NET_F_CSUM`/`GUEST_CSUM`, 32-slot pipelined zero-alloc TX/RX rings, RFC 7323 TCP Window Scaling, O(1)/O(log N) TCP tables, and 1 ms timer throttling.
+- [x] **Shared `NetReadinessPage` & sharded `net-svc` `accept()`**: flat async reactor reading lock-free `NetReadinessPage` readiness bitmaps, decoupled per-VCore `NetChannel`s over direct 32 KiB `RING_CREATE_TARGET_CHILD` rings, and `NetAcceptRouter` sharding incoming connections cleanly across multi-VCore workers.
+
+### Generic Capability-Native Lifecycle & SAK Security
+- [x] **Capability-native `LifecycleMailbox` & `cairn::lifecycle`**: generic async lifecycle events (`Stop`, `Reload`, `Upgrade`) delivered via capability mailboxes, wired into `init`, `cairn-sh` (`stop`/`reload`/`upgrade`), and `httpd` graceful drain/reload.
+- [x] **SAK Admin-only unseal** (`cairn-store`, `store-svc`, `init`, `cairn-sh`): sealed object mutation gated behind `Ctrl+]` Admin mode with live `MAP_SEALED` capability revocation.
+
+### Full Per-VCore SMP Architecture & Kernel Correctness
+- [x] **Per-VCore `SystemRing`, TLS, doorbells & lifecycle syscalls**: dedicated per-VCore `SystemRing`, architectural TLS (`OP_VCORE_SET_TLS`), VCore-bound doorbells (`OP_DOORBELL_BIND_VCORE`), clean worker exit/wakeup (`OP_VCORE_EXIT`, `OP_VCORE_WAKE`), and cross-VCore async channels/wakers.
+- [x] **Lock-free `DemandZeroHeap` magazines**: per-VCore slab/size-class magazines eliminating allocator lock contention across multi-VCore L0 services and benchmarks.
+- [x] **Per-CPU runqueues, targeted TLB shootdowns & SMP IRQ/idle fixes**: per-CPU runqueues + lock-free `YIELD`, targeted ASID/VA TLB shootdowns, atomic interrupt-masked `wfi` idle sleep (eliminating missed wakeup races), and GICv3/PLIC level-triggered IRQ mask-before-unmask ordering fixes.
+
+---
+
+## Wave 8 — Active & Queued Roadmap
+
+### Active Now
+- [ ] **Vector / SIMD Context Extensions (`RVV`, `SVE`, `AVX-512`)**: full lazy save/restore for RISC-V Vector (`sstatus.VS`), ARM64 `SVE` (`CPACR_EL1.ZEN`), and `x86_64` `AVX-512` (`ZMM`/`opmask` 2688 B `XSAVE` state).
+- [ ] **3-Arch Feature Parity**: portable SIMD `mem_fast` (`memcpy`/`memmove`/`memset`) across `aarch64`, `x86_64`, and `riscv64`, plus `x86_64` VirtIO-net PCI IRQ delivery parity with `aarch64`/`riscv64`.
+- [ ] **Kernel Lock Split**: split remaining global `SCHED` contention into fine-grained per-CPU runqueues + per-Domain `VSpace` and `MemoryQuota` locks.
+- [ ] **Native `#![no_std]` `sshd`**: SSH-2 server over `cairn-crypto` + `cairn-net` (`curve25519-sha256` key exchange, `ssh-ed25519` host/user authentication, `chacha20-poly1305` / `aes256-gcm` AEAD transport).
+- [ ] **`Upgrade`-as-`SIGHUP` Semantics**: clean hitless config reload / binary handoff semantics via `cairn::lifecycle::LifecycleEvent::Upgrade` across supervised services.
+
+### Queued Next
+1. [ ] **Capability PTY (`pty-svc` / virtual terminal pairs)**: isolated capability-scoped master/slave PTY pairs unifying `sshd`, GUI `term`, and serial console I/O with resize (`SIGWINCH`-equivalent) and job-control signaling.
+2. [ ] **Server-Side TLS 1.3 (`httpd --tls`) & Multi-VCore `net-svc`**: `#![no_std]` TLS 1.3 server handshake (`cairn-crypto` Ed25519/ECDSA certs + AEAD) wired into `httpd --tls`, paired with VirtIO-net multiqueue (`VIRTIO_NET_F_MQ`) + multi-VCore `net-svc` packet processing.
+3. [ ] **At-Rest Encrypted `cairn-store` & Key Vault (`vault-svc`)**: AES-256-GCM DEK/KEK envelope encryption for `cairn-store` unlocked by SAK passphrase (`Argon2id`) + optional TPM 2.0 (`tpm-svc`) unseal, plus a capability-isolated `vault-svc` for signing/decryption without exposing raw private keys to caller domains.
+4. [ ] **USB (`usb-svc` xHCI) & HID (`hid-svc`)**: userspace-only xHCI 1.2 host controller behind hardware IOMMU + per-interface capability attenuation via `broker-svc` + isolated `hid-svc` (boot keyboard/mouse + HID Report Descriptor tablet) feeding `cairn-input` / `fb-svc` / `tty-svc` — see [usb-hid.md](usb-hid.md).
+
+---
+
+## Long-Term — Custom Rust Native Target (`*-unknown-cairn`)
 
 - [x] **Tier 1 — Custom Target JSON (`targets/{aarch64,x86_64,riscv64gc}-unknown-cairn.json` + `targets/README.md`)**:
   - Baked `os: "cairn"`, `relocation-model: "pic"`, `position-independent-executables: true`, Cairn linker scripts, and baseline SIMD/FP features into all 3 target specs.

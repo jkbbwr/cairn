@@ -258,7 +258,17 @@ fn probe_function(ecam_virt: *mut u8, bus: u8, dev: u8, func: u8) -> Option<PciD
     } else {
         raw_irq_line
     };
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+    #[cfg(target_arch = "x86_64")]
+    let irq_line = if raw_irq_line != 0 && raw_irq_line != 0xFF && raw_irq_line < 24 {
+        // EDK2/OVMF programs PCI config 0x3C with the routed IOAPIC/PIC GSI (typically 10/11 on QEMU q35/pc).
+        raw_irq_line
+    } else if (1..=4).contains(&irq_pin) {
+        // Fallback for QEMU q35 ICH9 direct APIC PIRQA..PIRQD routing (IOAPIC GSIs 16..19).
+        (16 + ((dev as u16 + irq_pin as u16 - 1) % 4)) as u8
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "x86_64")))]
     let irq_line = {
         let _ = irq_pin;
         if raw_irq_line == 0xFF { 0 } else { raw_irq_line }

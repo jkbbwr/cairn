@@ -7,6 +7,8 @@ use core::ptr;
 use core::sync::atomic::Ordering;
 
 use cairn_abi::kmsg::{cpu_role, kmsg_level};
+use cairn_abi::{CLOCK_VDSO_MAGIC, ClockVdsoPage, hwcap};
+use cairn_rt::sqe_clock_vdso_map;
 use cairn_fs::VirtioBlkDriver;
 use cairn_log::{RotatingLogger, RotationPolicy};
 use cairn_std::TarArchive;
@@ -689,10 +691,234 @@ pub(super) fn test_cairn_std_async_and_linear_slab(ctx: &mut TestCtx<'_>) -> Res
     Ok(())
 }
 
+/// Verifies bare-metal `mem_fast` (`memcpy` / `memmove` / `memset`) across aligned and
+/// misaligned source/destination offsets, lengths `0..160`, and overlapping forward/backward moves.
+fn verify_fast_mem_parity() -> Result<(), &'static str> {
+    let mut src = [0u8; 256];
+    for (i, b) in src.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(37).wrapping_add(13);
+    }
+
+    let mut dst = [0u8; 256];
+    for src_off in [0usize, 1, 3, 7, 8, 15] {
+        for dst_off in [0usize, 1, 2, 5, 8, 13] {
+            for len in [0usize, 1, 2, 3, 7, 8, 15, 16, 31, 32, 63, 64, 65, 95, 127, 137] {
+                dst.fill(0xA5);
+                let d_ptr = black_box(dst[dst_off..dst_off + len].as_mut_ptr());
+                let s_ptr = black_box(src[src_off..src_off + len].as_ptr());
+                unsafe {
+                    ptr::copy_nonoverlapping(s_ptr, d_ptr, black_box(len));
+                }
+                cairn_check_eq!(
+                    &dst[dst_off..dst_off + len],
+                    &src[src_off..src_off + len],
+                    "fast memcpy mismatch across alignment/size matrix"
+                );
+                if dst_off > 0 {
+                    cairn_check_eq!(dst[dst_off - 1], 0xA5, "memcpy underflowed dst");
+                }
+                cairn_check_eq!(dst[dst_off + len], 0xA5, "memcpy overflowed dst");
+            }
+        }
+    }
+
+    // Overlapping forward & backward memmove across 1..140 bytes.
+    for len in [0usize, 1, 7, 15, 31, 64, 65, 131] {
+        for shift in [1usize, 3, 8, 17] {
+            let mut buf = src;
+            let mut expected = src;
+            for i in (0..len).rev() {
+                expected[16 + shift + i] = expected[16 + i];
+            }
+            unsafe {
+                ptr::copy(
+                    black_box(buf.as_ptr().add(16)),
+                    black_box(buf.as_mut_ptr().add(16 + shift)),
+                    black_box(len),
+                );
+            }
+            cairn_check_eq!(&buf[..], &expected[..], "fast backward memmove mismatch");
+
+            let mut buf2 = src;
+            let mut expected2 = src;
+            for i in 0..len {
+                expected2[16 + i] = expected2[16 + shift + i];
+            }
+            unsafe {
+                ptr::copy(
+                    black_box(buf2.as_ptr().add(16 + shift)),
+                    black_box(buf2.as_mut_ptr().add(16)),
+                    black_box(len),
+                );
+            }
+            cairn_check_eq!(&buf2[..], &expected2[..], "fast forward memmove mismatch");
+        }
+    }
+
+    // Fast memset across offsets and sizes.
+    for off in [0usize, 1, 3, 7, 8, 15] {
+        for len in [0usize, 1, 7, 8, 15, 16, 31, 32, 63, 64, 65, 133] {
+            dst.fill(0x5A);
+            unsafe {
+                ptr::write_bytes(
+                    black_box(dst.as_mut_ptr().add(off)),
+                    black_box(0x3C),
+                    black_box(len),
+                );
+            }
+            for &b in &dst[off..off + len] {
+                cairn_check_eq!(b, 0x3C, "fast memset byte mismatch");
+            }
+            if off > 0 {
+                cairn_check_eq!(dst[off - 1], 0x5A, "memset underflowed dst");
+            }
+            cairn_check_eq!(dst[off + len], 0x5A, "memset overflowed dst");
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates `ClockVdsoPage::hwcap` arch cleanliness and, whenever hardware advertises
+/// RVV / SVE / AVX-512F, executes a live lazy-activation + `YIELD` + register-preservation probe.
+fn verify_hwcap_and_vector_probe(ctx: &mut TestCtx<'_>) -> Result<(), &'static str> {
+    let (sys, next_ud) = ctx.sys_and_next_ud();
+    let cqe = sys
+        .submit_sync(sqe_clock_vdso_map(0, bump_ud(next_ud)))
+        .map_err(|_| "OP_CLOCK_VDSO_MAP failed")?;
+    cairn_check!(
+        cqe.result >= 0 && cqe.aux64 != 0,
+        "OP_CLOCK_VDSO_MAP returned invalid VA"
+    );
+    let page = unsafe { &*(cqe.aux64 as *const ClockVdsoPage) };
+    cairn_check_eq!(page.magic, CLOCK_VDSO_MAGIC, "ClockVdsoPage magic mismatch");
+    let cap = page.hwcap;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        cairn_check!(
+            (cap & hwcap::AARCH64_NEON) != 0,
+            "aarch64 hwcap must advertise AARCH64_NEON"
+        );
+        cairn_check!(
+            (cap & 0xFFFF) == 0 && (cap >> 32) == 0,
+            "aarch64 hwcap must not set x86/riscv bits"
+        );
+        if (cap & hwcap::AARCH64_SVE) != 0 {
+            let pat: u64 = 0x1122_3344_5566_7788;
+            let lo: u64;
+            let hi: u64;
+            let cnt: u64;
+            unsafe {
+                core::arch::asm!(
+                    ".arch_extension sve",
+                    "dup z1.d, {pat}",
+                    "ptrue p1.d",
+                    "svc #0",
+                    "fmov {lo}, d1",
+                    "ext z1.b, z1.b, z1.b, #16",
+                    "fmov {hi}, d1",
+                    "cntp {cnt}, p1, p1.d",
+                    ".arch_extension nosve",
+                    pat = in(reg) pat,
+                    lo = lateout(reg) lo,
+                    hi = lateout(reg) hi,
+                    cnt = lateout(reg) cnt,
+                    inout("x0") enter_flags::YIELD => _,
+                    in("x1") 0u64,
+                    in("x2") 0u64,
+                    lateout("d1") _,
+                    options(nostack),
+                );
+            }
+            cairn_check_eq!(lo, pat, "SVE low lane corrupted across YIELD");
+            cairn_check_eq!(hi, pat, "SVE high lane corrupted across YIELD");
+            cairn_check!(cnt >= 2, "SVE predicate p1 corrupted across YIELD");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        cairn_check!(
+            (cap >> 16) == 0,
+            "x86_64 hwcap must not set aarch64/riscv bits"
+        );
+        if (cap & hwcap::X86_AVX512F) != 0 {
+            let pat: u64 = 0x5566_7788_99AA_BBCC;
+            let kpat: u32 = 0xA5;
+            let out: u64;
+            let kout: u32;
+            unsafe {
+                core::arch::asm!(
+                    "kmovw k1, {kpat:e}",
+                    "vpbroadcastq zmm16, {pat}",
+                    "syscall",
+                    "kmovw {kout:e}, k1",
+                    "vmovq {out}, xmm16",
+                    pat = in(reg) pat,
+                    kpat = in(reg) kpat,
+                    out = lateout(reg) out,
+                    kout = lateout(reg) kout,
+                    in("rdi") enter_flags::YIELD,
+                    in("rsi") 0u64,
+                    in("rdx") 0u64,
+                    lateout("rax") _,
+                    lateout("rcx") _,
+                    lateout("r11") _,
+                    options(nostack),
+                );
+            }
+            cairn_check_eq!(out, pat, "AVX-512 zmm16 corrupted across YIELD");
+            cairn_check_eq!(kout, kpat, "AVX-512 opmask k1 corrupted across YIELD");
+        }
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    {
+        cairn_check!(
+            (cap & 0xFFFF_FFFF) == 0,
+            "riscv64 hwcap must not set x86/aarch64 bits"
+        );
+        if (cap & hwcap::RISCV_RVV) != 0 {
+            let pat: u64 = 0xCAFE_0123_4567_89AB;
+            let vl_before: u64;
+            let vl_after: u64;
+            let out: u64;
+            unsafe {
+                core::arch::asm!(
+                    ".option push",
+                    ".option arch, +v",
+                    "vsetvli {vl_before}, zero, e64, m1, ta, ma",
+                    "vmv.v.x v1, {pat}",
+                    "ecall",
+                    "csrr {vl_after}, 0xC20",
+                    "vmv.x.s {out}, v1",
+                    ".option pop",
+                    pat = in(reg) pat,
+                    vl_before = lateout(reg) vl_before,
+                    vl_after = lateout(reg) vl_after,
+                    out = lateout(reg) out,
+                    inout("a0") enter_flags::YIELD => _,
+                    in("a1") 0u64,
+                    in("a2") 0u64,
+                    options(nostack),
+                );
+            }
+            cairn_check!(vl_before >= 2, "RVV vsetvli returned vl < 2");
+            cairn_check_eq!(vl_after, vl_before, "RVV vl CSR corrupted across YIELD");
+            cairn_check_eq!(out, pat, "RVV v1 register corrupted across YIELD");
+        }
+    }
+
+    Ok(())
+}
+
 pub(super) fn test_fpu_simd_and_tls_isolation_and_multi_vcore_smp(
     ctx: &mut TestCtx<'_>,
     archive: TarArchive<'_>,
 ) -> Result<(), &'static str> {
+    verify_fast_mem_parity()?;
+    verify_hwcap_and_vector_probe(ctx)?;
     let qa = ctx
         .quota_split(
             CapId::SELF_QUOTA,

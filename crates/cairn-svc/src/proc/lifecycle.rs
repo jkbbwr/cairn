@@ -35,7 +35,9 @@ pub mod lifecycle_flag {
     pub const STOP: u32 = 1 << 1;
     /// Reload configuration, certificates, or store state without restarting.
     pub const RELOAD: u32 = 1 << 2;
-    /// Live hot-swap drain and handoff request.
+    /// Binary-defined upgrade/migration notification (analogous to `SIGHUP`): the receiving
+    /// process decides how to react (e.g. reload configuration, re-open store snapshots,
+    /// migrate state in-place, or optionally drain).
     pub const UPGRADE: u32 = 1 << 3;
     /// System memory pressure advisory (shed non-essential caches).
     pub const MEMORY_PRESSURE: u32 = 1 << 4;
@@ -95,7 +97,12 @@ pub enum LifecycleEvent {
     Stop { grace_ms: u32 },
     /// Live configuration/certificate/store reload for `generation`.
     Reload { generation: u64 },
-    /// Live hot-swap drain and handoff for `generation` within `grace_ms`.
+    /// Binary-defined upgrade/migration hook (analogous to `SIGHUP`) for `generation`.
+    ///
+    /// Unlike cancellation events (`Interrupt`, `Stop`, `Shutdown`), `Upgrade` does not
+    /// mandate exiting: each binary defines its own behavior (such as reloading config,
+    /// refreshing credentials or store snapshots, migrating state in-place, or draining
+    /// within the optional advisory `grace_ms` window).
     Upgrade { generation: u64, grace_ms: u32 },
     /// Advisory memory pressure level (higher = more urgent cache shedding).
     MemoryPressure { level: u32 },

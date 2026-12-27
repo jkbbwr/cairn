@@ -10,6 +10,9 @@
 
 #![allow(dead_code)]
 
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
 use core::arch::{asm, global_asm};
 use core::mem::{offset_of, size_of};
 
@@ -23,8 +26,10 @@ const SSTATUS_SIE: u64 = 1 << 1;
 const SSTATUS_FS_MASK: u64 = 0b11 << 13;
 const SSTATUS_FS_CLEAN: u64 = 0b10 << 13;
 const SSTATUS_FS_DIRTY: u64 = 0b11 << 13;
-/// `sstatus.VS` bitmask (`0b11 << 9`): kept `Off (0b00)` so RVV traps cleanly.
+/// `sstatus.VS` bitmask (`0b11 << 9`) and state encodings for lazy RVV activation.
 const SSTATUS_VS_MASK: u64 = 0b11 << 9;
+const SSTATUS_VS_CLEAN: u64 = 0b10 << 9;
+const SSTATUS_VS_DIRTY: u64 = 0b11 << 9;
 
 // `UserContext.x` indices (`x[i]` corresponds to architectural register `x(i+1)`).
 const REG_SP: usize = 1; // x2 (sp)
@@ -39,7 +44,79 @@ const SCAUSE_INST_PAGE_FAULT: u64 = 12;
 const SCAUSE_LOAD_PAGE_FAULT: u64 = 13;
 const SCAUSE_STORE_PAGE_FAULT: u64 = 15;
 
-/// Full RV64D U-mode architectural register context saved/restored across `sret` and traps.
+/// Fixed-layout RVV vector CSR snapshot passed to assembly save/restore helpers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct RvvCsrs {
+    vstart: u64,
+    vxsat: u64,
+    vxrm: u64,
+    vcsr: u64,
+    vl: u64,
+    vtype: u64,
+}
+
+const _: () = {
+    assert!(offset_of!(RvvCsrs, vstart) == 0);
+    assert!(offset_of!(RvvCsrs, vxsat) == 8);
+    assert!(offset_of!(RvvCsrs, vxrm) == 16);
+    assert!(offset_of!(RvvCsrs, vcsr) == 24);
+    assert!(offset_of!(RvvCsrs, vl) == 32);
+    assert!(offset_of!(RvvCsrs, vtype) == 40);
+    assert!(size_of::<RvvCsrs>() == 48);
+};
+
+/// Lazily heap-allocated RISC-V Vector (`V`) register file and CSR state (`32 * vlenb` bytes).
+#[derive(Clone, Debug)]
+pub struct RvvState {
+    pub vstart: u64,
+    pub vxsat: u64,
+    pub vxrm: u64,
+    pub vcsr: u64,
+    pub vl: u64,
+    pub vtype: u64,
+    pub vlenb: usize,
+    pub vregs: Vec<u8>,
+}
+
+impl RvvState {
+    fn new_zeroed(vlenb: usize) -> Self {
+        Self {
+            vstart: 0,
+            vxsat: 0,
+            vxrm: 0,
+            vcsr: 0,
+            vl: 0,
+            vtype: 0,
+            vlenb,
+            vregs: vec![0u8; 32 * vlenb],
+        }
+    }
+
+    #[inline]
+    fn csrs(&self) -> RvvCsrs {
+        RvvCsrs {
+            vstart: self.vstart,
+            vxsat: self.vxsat,
+            vxrm: self.vxrm,
+            vcsr: self.vcsr,
+            vl: self.vl,
+            vtype: self.vtype,
+        }
+    }
+
+    #[inline]
+    fn set_csrs(&mut self, csrs: RvvCsrs) {
+        self.vstart = csrs.vstart;
+        self.vxsat = csrs.vxsat;
+        self.vxrm = csrs.vxrm;
+        self.vcsr = csrs.vcsr;
+        self.vl = csrs.vl;
+        self.vtype = csrs.vtype;
+    }
+}
+
+/// Full RV64D (+ lazy RVV) U-mode architectural register context saved/restored across `sret` and traps.
 #[repr(C, align(8))]
 #[derive(Clone, Debug)]
 pub struct UserContext {
@@ -51,6 +128,8 @@ pub struct UserContext {
     pub fcsr: u64,
     /// RV64D double-precision floating-point registers `f0..f31`.
     pub f: [u64; 32],
+    /// Lazily allocated RVV state (`None` for non-RVV VCores — zero extra footprint).
+    pub rvv_state: Option<Box<RvvState>>,
 }
 
 const _: () = {
@@ -59,13 +138,14 @@ const _: () = {
     assert!(offset_of!(UserContext, sstatus) == 256);
     assert!(offset_of!(UserContext, fcsr) == 264);
     assert!(offset_of!(UserContext, f) == 272);
-    assert!(size_of::<UserContext>() == 528);
+    assert!(offset_of!(UserContext, rvv_state) == 528);
+    assert!(size_of::<UserContext>() == 536);
 };
 
 impl UserContext {
     /// Creates an initial U-mode context with `a0 (x10) = arg0`, `sp (x2) = stack_top_va`,
     /// `sepc = entry_va`, `sstatus = (1 << 5)` (`SPIE=1, FS=Off, VS=Off, SPP=0, SUM=0`),
-    /// and zeroed RV64D FP state (`f0..f31`, `fcsr`) for lazy FPU activation on first use.
+    /// and zeroed RV64D FP state (`f0..f31`, `fcsr`) for lazy FPU/RVV activation on first use.
     pub const fn new(entry_va: u64, stack_top_va: u64, arg0: u64) -> Self {
         let mut x = [0u64; 31];
         x[REG_SP] = stack_top_va;
@@ -76,11 +156,12 @@ impl UserContext {
             sstatus: SSTATUS_SPIE,
             fcsr: 0,
             f: [0u64; 32],
+            rvv_state: None,
         }
     }
 
     /// Copies only the integer GPR and trap CSR fields from `src`, skipping the
-    /// 264-byte RV64D FP register file (`fcsr` + `f0..f31`).
+    /// 264-byte RV64D FP register file (`fcsr` + `f0..f31`) and lazy RVV state.
     #[inline]
     pub fn copy_non_fpu_from(&mut self, src: &Self) {
         self.x = src.x;
@@ -89,10 +170,15 @@ impl UserContext {
     }
 
     /// Commits `src` back into `self` after `run_user` returns. Because RISC-V S-mode never
-    /// executes FP instructions, live FP state stays in hardware until switch-out flush.
+    /// executes FP or RVV instructions, live FP/RVV state stays in hardware until switch-out flush;
+    /// if `run_user` lazily allocated `src.rvv_state` for the first time, transfer ownership to
+    /// `self` so `flush_fpu_on_switch_out` can save hardware vector registers directly into it.
     #[inline]
     pub fn commit_from_run(&mut self, src: &mut Self, _fpu_in_hw: bool) {
         self.copy_non_fpu_from(src);
+        if self.rvv_state.is_none() && src.rvv_state.is_some() {
+            self.rvv_state = src.rvv_state.take();
+        }
     }
 
     /// Sets the `ring_enter` return value delivered to U-mode in `a0` (`x10`).
@@ -170,10 +256,10 @@ global_asm!(
     // Point sscratch at our kernel frame for trap return from U-mode.
     "csrw sscratch, sp",
 
-    // Load user sepc and sstatus (enforcing SPP=0, SUM=0, SIE=0, VS=Off while honoring ctx.sstatus.FS).
+    // Load user sepc and sstatus (enforcing SPP=0, SUM=0, SIE=0 while honoring ctx.sstatus.FS/VS).
     "ld t0, 248(a0)",
     "ld t1, 256(a0)",
-    "li t2, (1 << 8) | (1 << 18) | (1 << 1) | (3 << 9)",
+    "li t2, (1 << 8) | (1 << 18) | (1 << 1)",
     "not t2, t2",
     "and t1, t1, t2",
     "csrw sepc, t0",
@@ -376,36 +462,161 @@ global_asm!(
     "fsd f31, 520(a0)",
     "csrc sstatus, t0",
     "ret",
+
+    // Lazy RVV restore helper: loads v0..v31 and vector CSRs (a0 = vregs, a1 = vlenb, a2 = csrs).
+    ".balign 4",
+    ".global cairn_rv_rvv_restore",
+    "cairn_rv_rvv_restore:",
+    ".option push",
+    ".option arch, +v",
+    "li t0, 3 << 9",
+    "csrs sstatus, t0",
+    "csrw 0x008, zero",
+    "slli t1, a1, 3",
+    "vl8re8.v v0, (a0)",
+    "add a0, a0, t1",
+    "vl8re8.v v8, (a0)",
+    "add a0, a0, t1",
+    "vl8re8.v v16, (a0)",
+    "add a0, a0, t1",
+    "vl8re8.v v24, (a0)",
+    "ld t5, 32(a2)",
+    "ld t6, 40(a2)",
+    "vsetvl t1, t5, t6",
+    "ld t4, 24(a2)",
+    "csrw 0x00F, t4",
+    "ld t1, 0(a2)",
+    "csrw 0x008, t1",
+    "csrc sstatus, t0",
+    ".option pop",
+    "ret",
+
+    // Lazy RVV save helper: saves hardware v0..v31 and vector CSRs (a0 = vregs, a1 = vlenb, a2 = csrs).
+    ".balign 4",
+    ".global cairn_rv_rvv_save",
+    "cairn_rv_rvv_save:",
+    ".option push",
+    ".option arch, +v",
+    "li t0, 3 << 9",
+    "csrs sstatus, t0",
+    "csrr t1, 0x008",
+    "csrr t2, 0x009",
+    "csrr t3, 0x00A",
+    "csrr t4, 0x00F",
+    "csrr t5, 0xC20",
+    "csrr t6, 0xC21",
+    "sd t1,  0(a2)",
+    "sd t2,  8(a2)",
+    "sd t3, 16(a2)",
+    "sd t4, 24(a2)",
+    "sd t5, 32(a2)",
+    "sd t6, 40(a2)",
+    "csrw 0x008, zero",
+    "slli t1, a1, 3",
+    "vs8r.v v0, (a0)",
+    "add a0, a0, t1",
+    "vs8r.v v8, (a0)",
+    "add a0, a0, t1",
+    "vs8r.v v16, (a0)",
+    "add a0, a0, t1",
+    "vs8r.v v24, (a0)",
+    "csrc sstatus, t0",
+    ".option pop",
+    "ret",
 );
 
 unsafe extern "C" {
-    fn cairn_run_u_once(ctx: *mut UserContext);
-    fn cairn_rv_fpu_restore(ctx: *const UserContext);
-    fn cairn_rv_fpu_save(ctx: *mut UserContext);
+    fn cairn_run_u_once(ctx: *mut u8);
+    fn cairn_rv_fpu_restore(ctx: *const u8);
+    fn cairn_rv_fpu_save(ctx: *mut u8);
+    fn cairn_rv_rvv_restore(vregs: *const u8, vlenb: usize, csrs: *const RvvCsrs);
+    fn cairn_rv_rvv_save(vregs: *mut u8, vlenb: usize, csrs: *mut RvvCsrs);
 }
 
-/// Flushes hardware-resident RV64D FP state into `ctx` on VCore switch-out if and only if
-/// `sstatus.FS == Dirty (0b11)`, then disables `FS` (`Off`) on this hart.
+/// Returns `true` if `insn` (from `stval` on `SCAUSE_ILLEGAL_INST`) is a 32-bit RVV
+/// instruction (`OP-V` `0x57`, vector load/store `0x07`/`0x27` with non-FP width
+/// `0b000`/`0b101`/`0b110`/`0b111`, or a vector CSR access `0x008..=0x00A`/`0x00F`/`0xC20..=0xC22`).
+#[inline]
+fn is_rvv_instruction(insn: u32) -> bool {
+    if (insn & 0x3) != 0x3 {
+        return false;
+    }
+    let opcode = insn & 0x7F;
+    let funct3 = (insn >> 12) & 0x7;
+    match opcode {
+        0x57 => true, // OP-V
+        0x07 | 0x27 => matches!(funct3, 0 | 5 | 6 | 7), // Vector load/store (FP uses 1..=4)
+        0x73 if matches!(funct3, 1 | 2 | 3 | 5 | 6 | 7) => {
+            let csr = (insn >> 20) & 0xFFF;
+            matches!(csr, 0x008 | 0x009 | 0x00A | 0x00F | 0xC20 | 0xC21 | 0xC22)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if `insn` (from `stval` on `SCAUSE_ILLEGAL_INST`) is an RV64F/D/C FP instruction.
+#[inline]
+fn is_fp_instruction(insn: u32) -> bool {
+    let low2 = insn & 0x3;
+    if low2 != 0x3 {
+        // 16-bit RVC double-precision loads/stores: C.FLD/C.FSD (Q0), C.FLDSP/C.FSDSP (Q2).
+        let funct3 = (insn >> 13) & 0x7;
+        return matches!(low2, 0b00 | 0b10) && matches!(funct3, 0b001 | 0b101);
+    }
+    let opcode = insn & 0x7F;
+    let funct3 = (insn >> 12) & 0x7;
+    match opcode {
+        0x43 | 0x47 | 0x4B | 0x4F | 0x53 => true, // FMADD/FMSUB/FNMSUB/FNMADD/OP-FP
+        0x07 | 0x27 => (1..=4).contains(&funct3), // FLH/FLW/FLD/FLQ & FSH/FSW/FSD/FSQ
+        0x73 if matches!(funct3, 1 | 2 | 3 | 5 | 6 | 7) => {
+            let csr = (insn >> 20) & 0xFFF;
+            matches!(csr, 0x001 | 0x002 | 0x003) // fflags, frm, fcsr
+        }
+        _ => false,
+    }
+}
+
+/// Flushes hardware-resident RV64D FP and RVV vector state into `ctx` on VCore switch-out
+/// whenever `sstatus.FS == Dirty` or `sstatus.VS == Dirty`, then resets both `FS` and `VS`
+/// to `Off` on this hart so state never leaks across domains.
 #[inline]
 pub unsafe fn flush_fpu_on_switch_out(ctx: &mut UserContext, fpu_in_hw: &mut bool) {
     if *fpu_in_hw {
         if (ctx.sstatus & SSTATUS_FS_MASK) == SSTATUS_FS_DIRTY {
-            unsafe { cairn_rv_fpu_save(ctx as *mut UserContext) };
+            unsafe { cairn_rv_fpu_save((ctx as *mut UserContext).cast::<u8>()) };
         }
-        ctx.sstatus &= !SSTATUS_FS_MASK;
+        if (ctx.sstatus & SSTATUS_VS_MASK) == SSTATUS_VS_DIRTY {
+            if let Some(rvv) = ctx.rvv_state.as_deref_mut() {
+                let mut csrs = RvvCsrs::default();
+                unsafe {
+                    cairn_rv_rvv_save(rvv.vregs.as_mut_ptr(), rvv.vlenb, &mut csrs);
+                }
+                rvv.set_csrs(csrs);
+            }
+        }
+        ctx.sstatus &= !(SSTATUS_FS_MASK | SSTATUS_VS_MASK);
         unsafe {
-            asm!("csrc sstatus, {0}", in(reg) SSTATUS_FS_MASK, options(nomem, nostack));
+            asm!(
+                "csrc sstatus, {0}",
+                in(reg) SSTATUS_FS_MASK | SSTATUS_VS_MASK,
+                options(nomem, nostack)
+            );
         }
         *fpu_in_hw = false;
     }
 }
 
-/// Discards hardware-resident RV64D FP state for a terminated VCore and disables `sstatus.FS`.
+/// Discards hardware-resident RV64D FP and RVV vector state for a terminated VCore and
+/// disables both `sstatus.FS` and `sstatus.VS`.
 #[inline]
 pub unsafe fn discard_fpu_on_switch_out(fpu_in_hw: &mut bool) {
     if *fpu_in_hw {
         unsafe {
-            asm!("csrc sstatus, {0}", in(reg) SSTATUS_FS_MASK, options(nomem, nostack));
+            asm!(
+                "csrc sstatus, {0}",
+                in(reg) SSTATUS_FS_MASK | SSTATUS_VS_MASK,
+                options(nomem, nostack)
+            );
         }
         *fpu_in_hw = false;
     }
@@ -413,22 +624,27 @@ pub unsafe fn discard_fpu_on_switch_out(fpu_in_hw: &mut bool) {
 
 /// Runs U-mode once using `ctx` and returns the decoded [`UserExit`].
 ///
-/// Implements lazy RV64F/D activation: U-mode starts with `sstatus.FS = Off` (`*fpu_in_hw == false`)
-/// and executes zero `fld`/`fsd` instructions on `ecall` (`ring_enter`) or IRQ traps. On the first
-/// U-mode FP instruction (`scause = 2` while `!*fpu_in_hw`), hardware FP registers are restored from
-/// `ctx`, `sstatus.FS` is set to `Clean`, `*fpu_in_hw = true`, and `sepc` is re-executed seamlessly.
-/// `sstatus.VS` remains `Off` so RVV traps cleanly without leaking vector state across domains.
+/// Implements lazy RV64F/D and RVV activation: U-mode starts with `sstatus.FS = Off` and
+/// `sstatus.VS = Off` (`*fpu_in_hw == false`) and executes zero FP/vector saves or restores on
+/// `ecall` (`ring_enter`) or IRQ traps.
+/// - On the first U-mode FP instruction (`scause == 2`, `FS == Off`), restores `f0..f31`/`fcsr`,
+///   marks `FS = Clean`, sets `*fpu_in_hw = true`, and resumes `sepc`.
+/// - On the first U-mode RVV instruction (`scause == 2`, `RVV_VLENB > 0`, `VS == Off`, validated
+///   by opcode/CSR decoding so true illegal instructions still fault), lazily allocates
+///   `ctx.rvv_state`, loads `v0..v31` + vector CSRs, marks `VS = Clean`, sets `*fpu_in_hw = true`,
+///   and resumes `sepc`.
 ///
 /// # Safety
 /// - The target [`super::vspace::VSpace`] must already be active in `satp`.
 /// - `stvec` must point to `cairn_trap_vector` (installed by `early_init`).
 /// - `ctx` must hold a valid U-mode context.
 pub unsafe fn run_user(ctx: &mut UserContext, fpu_in_hw: &mut bool) -> UserExit {
-    ctx.sstatus &= !SSTATUS_VS_MASK;
+    let vlenb = super::rvv_vlenb();
     if !*fpu_in_hw {
-        ctx.sstatus &= !SSTATUS_FS_MASK;
-    } else if (ctx.sstatus & SSTATUS_FS_MASK) == 0 {
-        ctx.sstatus |= SSTATUS_FS_CLEAN;
+        ctx.sstatus &= !(SSTATUS_FS_MASK | SSTATUS_VS_MASK);
+    }
+    if vlenb == 0 {
+        ctx.sstatus &= !SSTATUS_VS_MASK;
     }
 
     loop {
@@ -440,23 +656,65 @@ pub unsafe fn run_user(ctx: &mut UserContext, fpu_in_hw: &mut bool) -> UserExit 
             // Save sstatus and ensure S-mode SIE=0 while entering/returning from U-mode
             // so scause/stval cannot be clobbered before we read them.
             asm!("csrrci {0}, sstatus, 2", out(reg) saved_sstatus, options(nomem, nostack));
-            cairn_run_u_once(ctx as *mut UserContext);
+            cairn_run_u_once((ctx as *mut UserContext).cast::<u8>());
             asm!("csrr {0}, scause", out(reg) scause, options(nomem, nostack));
             asm!("csrr {0}, stval", out(reg) stval, options(nomem, nostack));
         }
 
-        // Lazy FPU activation: on the first Illegal Instruction while FS == Off, restore this
-        // VCore's RV64D state, mark FS = Clean, and retry sepc. If the instruction was genuinely
-        // illegal (or an RVV instruction with VS == Off), retrying with *fpu_in_hw == true traps
-        // immediately and is delivered cleanly as UserExit::Exception.
-        if scause == SCAUSE_ILLEGAL_INST && !*fpu_in_hw {
-            unsafe { cairn_rv_fpu_restore(ctx as *const UserContext) };
-            ctx.sstatus = (ctx.sstatus & !(SSTATUS_FS_MASK | SSTATUS_VS_MASK)) | SSTATUS_FS_CLEAN;
-            *fpu_in_hw = true;
-            if (saved_sstatus & SSTATUS_SIE) != 0 {
-                super::cpu::enable_interrupts();
+        if scause == SCAUSE_ILLEGAL_INST {
+            let insn = stval as u32;
+            let fs_off = (ctx.sstatus & SSTATUS_FS_MASK) == 0;
+            let vs_off = (ctx.sstatus & SSTATUS_VS_MASK) == 0;
+
+            let rvv_insn = stval != 0 && is_rvv_instruction(insn);
+            let fp_insn = stval != 0 && is_fp_instruction(insn);
+
+            if vlenb > 0 && vs_off && rvv_insn {
+                let rvv = ctx
+                    .rvv_state
+                    .get_or_insert_with(|| Box::new(RvvState::new_zeroed(vlenb)));
+                let csrs = rvv.csrs();
+                unsafe {
+                    cairn_rv_rvv_restore(rvv.vregs.as_ptr(), rvv.vlenb, &csrs);
+                }
+                ctx.sstatus = (ctx.sstatus & !SSTATUS_VS_MASK) | SSTATUS_VS_CLEAN;
+                *fpu_in_hw = true;
+                if (saved_sstatus & SSTATUS_SIE) != 0 {
+                    super::cpu::enable_interrupts();
+                }
+                continue;
             }
-            continue;
+
+            // Lazy FPU activation: handles scalar FP instructions, vector-FP instructions
+            // (which require both VS != Off and FS != Off), and implementations that report
+            // stval == 0 on illegal-instruction traps.
+            if fs_off && (fp_insn || (vlenb > 0 && !vs_off && rvv_insn) || stval == 0) {
+                unsafe { cairn_rv_fpu_restore((ctx as *const UserContext).cast::<u8>()) };
+                ctx.sstatus = (ctx.sstatus & !SSTATUS_FS_MASK) | SSTATUS_FS_CLEAN;
+                *fpu_in_hw = true;
+                if (saved_sstatus & SSTATUS_SIE) != 0 {
+                    super::cpu::enable_interrupts();
+                }
+                continue;
+            }
+
+            // Fallback if hardware does not populate stval (stval == 0): after FP is active,
+            // try RVV once when supported.
+            if vlenb > 0 && vs_off && stval == 0 {
+                let rvv = ctx
+                    .rvv_state
+                    .get_or_insert_with(|| Box::new(RvvState::new_zeroed(vlenb)));
+                let csrs = rvv.csrs();
+                unsafe {
+                    cairn_rv_rvv_restore(rvv.vregs.as_ptr(), rvv.vlenb, &csrs);
+                }
+                ctx.sstatus = (ctx.sstatus & !SSTATUS_VS_MASK) | SSTATUS_VS_CLEAN;
+                *fpu_in_hw = true;
+                if (saved_sstatus & SSTATUS_SIE) != 0 {
+                    super::cpu::enable_interrupts();
+                }
+                continue;
+            }
         }
 
         let exit = if scause == super::trap::SCAUSE_SUPERVISOR_TIMER {

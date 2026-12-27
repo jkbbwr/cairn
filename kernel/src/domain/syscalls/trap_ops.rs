@@ -58,35 +58,44 @@ impl KernelRuntime {
         };
 
         let auto_allocated = requested_va == 0;
-        let dst_va = if auto_allocated {
-            let entropy = crate::arch::monotonic_ns()
-                ^ (self.domains[domain_idx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                ^ sqe.user_data;
-            match self.domains[domain_idx].alloc_auto_va(PAGE_SIZE as u64, entropy) {
-                Ok(va) => va,
-                Err(e) => {
-                    frame::free_frame(frame_pa);
-                    return Cqe::simple(sqe.user_data, e, 0);
-                }
+        let entropy = crate::arch::monotonic_ns()
+            ^ (self.domains[domain_idx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ sqe.user_data;
+        let dst_va = {
+            let mut mem = self.domains[domain_idx].mem.lock();
+            if mem.dead || mem.page_tables_freed {
+                frame::free_frame(frame_pa);
+                return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
             }
-        } else {
-            requested_va
+            let dst_va = if auto_allocated {
+                match mem.vma.alloc_auto_va(PAGE_SIZE as u64, entropy) {
+                    Ok(va) => va,
+                    Err(e) => {
+                        frame::free_frame(frame_pa);
+                        return Cqe::simple(sqe.user_data, e, 0);
+                    }
+                }
+            } else {
+                requested_va
+            };
+
+            if let Err(e) = mem.vspace.map_page(
+                dst_va,
+                frame_pa,
+                MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+            ) {
+                frame::free_frame(frame_pa);
+                if auto_allocated {
+                    mem.vma.free_auto_va(dst_va, PAGE_SIZE as u64);
+                }
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+
+            // Owned by supervisor so the mapping remains valid until supervisor teardown.
+            mem.owned_frames.push(frame_pa);
+            dst_va
         };
 
-        if let Err(e) = self.domains[domain_idx].vspace.map_page(
-            dst_va,
-            frame_pa,
-            MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
-        ) {
-            frame::free_frame(frame_pa);
-            if auto_allocated {
-                self.domains[domain_idx].free_auto_va(dst_va, PAGE_SIZE as u64);
-            }
-            return Cqe::simple(sqe.user_data, e, 0);
-        }
-
-        // Owned by supervisor so the mapping remains valid until supervisor teardown.
-        self.domains[domain_idx].owned_frames.push(frame_pa);
         self.domains[tidx].syscall_trap_supervisor = Some(domain_idx);
         self.domains[tidx].syscall_trap_frame_pa = frame_pa.0;
         if let Some(meta) = domain_meta(target_id) {
@@ -97,23 +106,28 @@ impl KernelRuntime {
         // mappings. Unmap them before start so unmodified foreign ELFs (e.g. static musl
         // linked at 0x0100_0000) observe a clean, collision-free virtual address space.
         if self.domains[tidx].vcores[0].state == VCoreState::Created {
-            let child = &mut self.domains[tidx];
-            let asid = child.vspace.asid();
-            let _ = child.vspace.unmap_page(SYS_PROD_VA);
-            let _ = child.vspace.unmap_page(SYS_CONS_VA);
-            let _ = child.vspace.unmap_page(ACTIVE_BITMAP_VA);
-            let _ = child.vspace.unmap_page(USER_BOOTSTRAP_VA as u64);
+            let child = &self.domains[tidx];
+            let asid = child.vspace_token.asid;
             let slab_pages = (child.slab_meta.total_bytes() as usize + PAGE_SIZE - 1) / PAGE_SIZE;
-            for p in 0..slab_pages {
-                let _ = child.vspace.unmap_page(SLAB_VA + (p * PAGE_SIZE) as u64);
-            }
             let stack_base = child
                 .stack_top_va
                 .saturating_sub((USER_STACK_PAGES * PAGE_SIZE) as u64);
-            for p in 0..USER_STACK_PAGES {
-                let _ = child.vspace.unmap_page(stack_base + (p * PAGE_SIZE) as u64);
+            {
+                let mut cmem = child.mem.lock();
+                if !cmem.page_tables_freed {
+                    let _ = cmem.vspace.unmap_page(SYS_PROD_VA);
+                    let _ = cmem.vspace.unmap_page(SYS_CONS_VA);
+                    let _ = cmem.vspace.unmap_page(ACTIVE_BITMAP_VA);
+                    let _ = cmem.vspace.unmap_page(USER_BOOTSTRAP_VA as u64);
+                    for p in 0..slab_pages {
+                        let _ = cmem.vspace.unmap_page(SLAB_VA + (p * PAGE_SIZE) as u64);
+                    }
+                    for p in 0..USER_STACK_PAGES {
+                        let _ = cmem.vspace.unmap_page(stack_base + (p * PAGE_SIZE) as u64);
+                    }
+                    cmem.anon_ranges.clear();
+                }
             }
-            child.anon_ranges.clear();
             VSpace::flush_asid(asid);
         }
 

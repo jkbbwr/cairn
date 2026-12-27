@@ -622,11 +622,17 @@ async fn accept_loop_primary(
             Either::Right(ev) => match ev.event() {
                 LifecycleEvent::Interrupt
                 | LifecycleEvent::Stop { .. }
-                | LifecycleEvent::Upgrade { .. }
                 | LifecycleEvent::Shutdown { .. } => {
                     ev.ack(LifecycleState::Draining);
                     stop.store(true, Ordering::Release);
                     return;
+                }
+                LifecycleEvent::Upgrade { generation, .. } => {
+                    if !state.quiet {
+                        println!("httpd: upgrade (generation {generation})");
+                        io::flush();
+                    }
+                    ev.ack(LifecycleState::Running);
                 }
                 LifecycleEvent::Reload { generation } => {
                     if !state.quiet {
