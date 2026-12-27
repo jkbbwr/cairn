@@ -96,8 +96,19 @@ pub fn read_dir(path: &str) -> Result<Vec<DirEntry>> {
             return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
         }
         let mut buf = vec![0u8; slot_size];
-        let n = proc.fs_list_dir(&mut rt.sys, path, &mut buf)?;
-        decode_dir_entries(&buf[..n])
+        let mut all = Vec::new();
+        let mut cursor = 0usize;
+        loop {
+            let (n, next) = proc.fs_list_dir_page(&mut rt.sys, path, cursor, &mut buf)?;
+            let page = decode_dir_entries(&buf[..n])?;
+            let got = page.len();
+            all.extend(page);
+            if next == 0 || next <= cursor || got == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        Ok(all)
     })
 }
 

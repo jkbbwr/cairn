@@ -962,11 +962,12 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                             let objs = b.query(&filters);
                                             let max_resp =
                                                 (sqe.args[0] as usize).clamp(2, slot_size);
+                                            let start_idx = sqe.args[1] as usize;
                                             let mut out = vec![0u8; max_resp];
                                             let mut w = WireWriter::new(&mut out);
                                             let _ = w.write_u16(0);
                                             let mut count = 0u16;
-                                            for o in &objs {
+                                            for o in objs.iter().skip(start_idx) {
                                                 let name_owned = o
                                                     .name()
                                                     .map(String::from)
@@ -989,6 +990,13 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                                 }
                                                 count = count.saturating_add(1);
                                             }
+                                            let consumed = start_idx.saturating_add(count as usize);
+                                            let next_cursor = if count > 0 && consumed < objs.len()
+                                            {
+                                                consumed as u32
+                                            } else {
+                                                0
+                                            };
                                             let _ = w.patch_u16(0, count);
                                             let len = w.finish();
                                             if srv.slab_mut().write_from(
@@ -1003,7 +1011,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                                     sqe.slab_slot,
                                                     sqe.slab_gen,
                                                     STORE_RESP_SLOT_IDX,
-                                                    0,
+                                                    next_cursor,
                                                 )
                                             } else {
                                                 Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)

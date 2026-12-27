@@ -53,6 +53,7 @@ pub(super) fn dispatch_store_fs_sqe<IO: ProcIo>(
         proc_op::STORE_QUERY => {
             let dst_slot = sqe.args[0] as u32;
             let dst_max = (sqe.args[1] as usize).min(slab.slot_size() as usize);
+            let start_idx = sqe.args[2] as usize;
             if sqe.slab_slot != expected_slab_slot
                 || sqe.slab_gen != expected_slab_gen
                 || slab
@@ -80,7 +81,7 @@ pub(super) fn dispatch_store_fs_sqe<IO: ProcIo>(
                                 Cqe::simple(sqe.user_data, errno::ERR_OVERFLOW, 0)
                             } else {
                                 let mut written: u16 = 0;
-                                for obj in &objs {
+                                for obj in objs.iter().skip(start_idx) {
                                     let tag_refs: Vec<(&str, &str)> = obj
                                         .tags
                                         .iter()
@@ -98,6 +99,12 @@ pub(super) fn dispatch_store_fs_sqe<IO: ProcIo>(
                                     }
                                     written = written.saturating_add(1);
                                 }
+                                let consumed = start_idx.saturating_add(written as usize);
+                                let next_cursor = if written > 0 && consumed < objs.len() {
+                                    consumed as u32
+                                } else {
+                                    0
+                                };
                                 let byte_len = w.finish();
                                 out[0..2].copy_from_slice(&written.to_le_bytes());
                                 if slab.write_from(dst_slot, 0, &out[..byte_len]) {
@@ -108,7 +115,7 @@ pub(super) fn dispatch_store_fs_sqe<IO: ProcIo>(
                                         expected_slab_slot,
                                         expected_slab_gen,
                                         dst_slot,
-                                        0,
+                                        next_cursor,
                                     )
                                 } else {
                                     Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
@@ -205,6 +212,7 @@ pub(super) fn dispatch_store_fs_sqe<IO: ProcIo>(
         proc_op::STORE_SNAP_LIST => {
             let dst_slot = sqe.args[0] as u32;
             let dst_max = (sqe.args[1] as usize).min(slab.slot_size() as usize);
+            let start_idx = sqe.args[2] as usize;
             if sqe.slab_slot != expected_slab_slot
                 || sqe.slab_gen != expected_slab_gen
                 || slab.validate_range(dst_slot, 0, dst_max as u32).is_none()
@@ -221,7 +229,7 @@ pub(super) fn dispatch_store_fs_sqe<IO: ProcIo>(
                             Cqe::simple(sqe.user_data, errno::ERR_OVERFLOW, 0)
                         } else {
                             let mut written: u16 = 0;
-                            for s in &snaps {
+                            for s in snaps.iter().skip(start_idx) {
                                 if !encode_store_snap_summary(
                                     &mut w,
                                     s.id,
@@ -232,6 +240,12 @@ pub(super) fn dispatch_store_fs_sqe<IO: ProcIo>(
                                 }
                                 written = written.saturating_add(1);
                             }
+                            let consumed = start_idx.saturating_add(written as usize);
+                            let next_cursor = if written > 0 && consumed < snaps.len() {
+                                consumed as u32
+                            } else {
+                                0
+                            };
                             let byte_len = w.finish();
                             out[0..2].copy_from_slice(&written.to_le_bytes());
                             if slab.write_from(dst_slot, 0, &out[..byte_len]) {
@@ -242,7 +256,7 @@ pub(super) fn dispatch_store_fs_sqe<IO: ProcIo>(
                                     expected_slab_slot,
                                     expected_slab_gen,
                                     dst_slot,
-                                    0,
+                                    next_cursor,
                                 )
                             } else {
                                 Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
@@ -259,6 +273,7 @@ pub(super) fn dispatch_store_fs_sqe<IO: ProcIo>(
         proc_op::FS_LIST_DIR => {
             let dst_slot = sqe.args[0] as u32;
             let dst_max = (sqe.args[1] as usize).min(slab.slot_size() as usize);
+            let start_idx = sqe.args[2] as usize;
             if sqe.slab_slot != expected_slab_slot
                 || sqe.slab_gen != expected_slab_gen
                 || slab
@@ -286,12 +301,18 @@ pub(super) fn dispatch_store_fs_sqe<IO: ProcIo>(
                                 Cqe::simple(sqe.user_data, errno::ERR_OVERFLOW, 0)
                             } else {
                                 let mut written: u16 = 0;
-                                for e in &entries {
+                                for e in entries.iter().skip(start_idx) {
                                     if !encode_fs_dir_entry(&mut w, &e.name, e.is_dir, e.size) {
                                         break;
                                     }
                                     written = written.saturating_add(1);
                                 }
+                                let consumed = start_idx.saturating_add(written as usize);
+                                let next_cursor = if written > 0 && consumed < entries.len() {
+                                    consumed as u32
+                                } else {
+                                    0
+                                };
                                 let byte_len = w.finish();
                                 out[0..2].copy_from_slice(&written.to_le_bytes());
                                 if slab.write_from(dst_slot, 0, &out[..byte_len]) {
@@ -302,7 +323,7 @@ pub(super) fn dispatch_store_fs_sqe<IO: ProcIo>(
                                         expected_slab_slot,
                                         expected_slab_gen,
                                         dst_slot,
-                                        0,
+                                        next_cursor,
                                     )
                                 } else {
                                     Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)

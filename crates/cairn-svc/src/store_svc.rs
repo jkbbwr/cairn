@@ -1457,34 +1457,75 @@ impl StoreServiceClient {
                 .ok_or(errno::ERR_INVAL)?;
             encode_query_req(dst, filters).ok_or(errno::ERR_OVERFLOW)?
         };
-        let max_resp = out.len().min(slot_size as usize);
-        if max_resp < 2 {
+        if out.len() < 2 {
             return Err(errno::ERR_INVAL);
         }
-        let ud = self.rpc.next_user_data();
-        let sqe = self.rpc.slab_sqe(
-            store_svc_op::QUERY,
-            ud,
-            STORE_REQ_SLOT_IDX,
-            DEFAULT_IO_SLAB_OFFSET,
-            req_len as u32,
-            [max_resp as u64, 0, 0, 0],
-        );
-        let cqe = self.rpc.submit_sqe(sys, sqe)?;
-        if cqe.result < 0 {
-            return Err(cqe.result);
+        let max_page = out.len().min(slot_size as usize);
+        if max_page < 2 {
+            return Err(errno::ERR_INVAL);
         }
-        self.rpc.verify_slab_cqe(&cqe, STORE_RESP_SLOT_IDX)?;
-        let len = (cqe.result as usize).min(max_resp);
-        if len > 0
-            && !self
+
+        let mut total_count: u16 = 0;
+        let mut out_pos: usize = 2;
+        out[0..2].copy_from_slice(&0u16.to_le_bytes());
+        let mut cursor: u64 = 0;
+
+        loop {
+            let remaining = out.len().saturating_sub(out_pos);
+            let page_cap = max_page.min(remaining.saturating_add(2));
+            if page_cap < 2 {
+                break;
+            }
+            let ud = self.rpc.next_user_data();
+            let sqe = self.rpc.slab_sqe(
+                store_svc_op::QUERY,
+                ud,
+                STORE_REQ_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                req_len as u32,
+                [page_cap as u64, cursor, 0, 0],
+            );
+            let cqe = self.rpc.submit_sqe(sys, sqe)?;
+            if cqe.result < 0 {
+                return Err(cqe.result);
+            }
+            self.rpc.verify_slab_cqe(&cqe, STORE_RESP_SLOT_IDX)?;
+            let len = (cqe.result as usize).min(page_cap);
+            if len < 2 {
+                return Err(errno::ERR_INVAL);
+            }
+            let mut hdr = [0u8; 2];
+            if !self
                 .rpc
                 .slab()
-                .read_into(STORE_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..len])
-        {
-            return Err(errno::ERR_INVAL);
+                .read_into(STORE_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut hdr)
+            {
+                return Err(errno::ERR_INVAL);
+            }
+            let page_count = u16::from_le_bytes(hdr);
+            let payload_len = len - 2;
+            if payload_len > out.len().saturating_sub(out_pos) {
+                break;
+            }
+            if payload_len > 0
+                && !self.rpc.slab().read_into(
+                    STORE_RESP_SLOT_IDX,
+                    DEFAULT_IO_SLAB_OFFSET + 2,
+                    &mut out[out_pos..out_pos + payload_len],
+                )
+            {
+                return Err(errno::ERR_INVAL);
+            }
+            out_pos += payload_len;
+            total_count = total_count.saturating_add(page_count);
+            let next_cursor = (cqe.aux64 >> 32) as u64;
+            if next_cursor == 0 || next_cursor <= cursor || page_count == 0 {
+                break;
+            }
+            cursor = next_cursor;
         }
-        Ok(len)
+        out[0..2].copy_from_slice(&total_count.to_le_bytes());
+        Ok(out_pos)
     }
 
     /// Seals named object `name` immutable (`store_svc_op::SEAL`).

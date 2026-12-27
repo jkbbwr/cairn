@@ -140,7 +140,7 @@ pub(crate) fn decode_snap_list_response(raw: &[u8]) -> Result<Vec<StoreSnapshotI
 }
 
 /// Query `cairn-store` objects matching an optional `"key=value"` filter (or all objects
-/// when `filter` is `None`).
+/// when `filter` is `None`), transparently paging across slab windows with no 4 KiB cap.
 pub fn query(filter: Option<&str>) -> Result<Vec<StoreObjectInfo>> {
     #[cfg(not(target_os = "none"))]
     if let Some(res) = crate::mock::with_active_mock(|m| m.store_query(filter)) {
@@ -156,8 +156,19 @@ pub fn query(filter: Option<&str>) -> Result<Vec<StoreObjectInfo>> {
             return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
         }
         let mut buf = vec![0u8; slot_size];
-        let n = proc.store_query(&mut rt.sys, filter, &mut buf)?;
-        decode_query_response(&buf[..n])
+        let mut all = Vec::new();
+        let mut cursor = 0usize;
+        loop {
+            let (n, next) = proc.store_query_page(&mut rt.sys, filter, cursor, &mut buf)?;
+            let page = decode_query_response(&buf[..n])?;
+            let got = page.len();
+            all.extend(page);
+            if next == 0 || next <= cursor || got == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        Ok(all)
     })
 }
 
@@ -374,7 +385,7 @@ pub fn snap_create(label: &str) -> Result<u64> {
     })
 }
 
-/// List all `cairn-store` snapshots.
+/// List all `cairn-store` snapshots, transparently paging across slab windows.
 pub fn snap_list() -> Result<Vec<StoreSnapshotInfo>> {
     #[cfg(not(target_os = "none"))]
     if let Some(res) = crate::mock::with_active_mock(|m| m.store_snap_list()) {
@@ -390,8 +401,19 @@ pub fn snap_list() -> Result<Vec<StoreSnapshotInfo>> {
             return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
         }
         let mut buf = vec![0u8; slot_size];
-        let n = proc.store_snap_list(&mut rt.sys, &mut buf)?;
-        decode_snap_list_response(&buf[..n])
+        let mut all = Vec::new();
+        let mut cursor = 0usize;
+        loop {
+            let (n, next) = proc.store_snap_list_page(&mut rt.sys, cursor, &mut buf)?;
+            let page = decode_snap_list_response(&buf[..n])?;
+            let got = page.len();
+            all.extend(page);
+            if next == 0 || next <= cursor || got == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        Ok(all)
     })
 }
 

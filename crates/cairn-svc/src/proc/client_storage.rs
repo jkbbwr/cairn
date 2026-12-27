@@ -56,6 +56,18 @@ impl ProcClient {
         filter: Option<&str>,
         out: &mut [u8],
     ) -> Result<usize, i64> {
+        self.store_query_page(sys, filter, 0, out).map(|(n, _)| n)
+    }
+
+    /// Queries one paginated slice of `cairn-store` objects starting at `start_idx`,
+    /// returning `(bytes_written, next_cursor)` where `next_cursor == 0` signals EOF.
+    pub fn store_query_page(
+        &mut self,
+        sys: &mut SystemRing,
+        filter: Option<&str>,
+        start_idx: usize,
+        out: &mut [u8],
+    ) -> Result<(usize, usize), i64> {
         let slot_size = self.rpc.slab().slot_size() as usize;
         let dst_max = out.len().min(slot_size) as u32;
         if dst_max == 0
@@ -88,7 +100,7 @@ impl ProcClient {
             PROC_REQ_SLOT_IDX,
             0,
             req_len,
-            [PROC_DATA_SLOT_IDX as u64, dst_max as u64, 0, 0],
+            [PROC_DATA_SLOT_IDX as u64, dst_max as u64, start_idx as u64, 0],
         );
         let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result < 0 {
@@ -105,7 +117,7 @@ impl ProcClient {
         {
             return Err(errno::ERR_INVAL);
         }
-        Ok(count)
+        Ok((count, (cqe.aux64 >> 32) as usize))
     }
 
     /// Sets (`Some(v)`) or removes (`None`) metadata tag `key` on named `cairn-store` object `name`.
@@ -149,6 +161,17 @@ impl ProcClient {
     /// Lists all `cairn-store` snapshots, writing wire-encoded [`StoreSnapSummary`] records
     /// into `out` and returning byte length.
     pub fn store_snap_list(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        self.store_snap_list_page(sys, 0, out).map(|(n, _)| n)
+    }
+
+    /// Queries one paginated slice of `cairn-store` snapshots starting at `start_idx`,
+    /// returning `(bytes_written, next_cursor)` where `next_cursor == 0` signals EOF.
+    pub fn store_snap_list_page(
+        &mut self,
+        sys: &mut SystemRing,
+        start_idx: usize,
+        out: &mut [u8],
+    ) -> Result<(usize, usize), i64> {
         let slot_size = self.rpc.slab().slot_size() as usize;
         let dst_max = out.len().min(slot_size) as u32;
         if dst_max == 0
@@ -168,7 +191,7 @@ impl ProcClient {
             PROC_DATA_SLOT_IDX,
             0,
             0,
-            [PROC_DATA_SLOT_IDX as u64, dst_max as u64, 0, 0],
+            [PROC_DATA_SLOT_IDX as u64, dst_max as u64, start_idx as u64, 0],
         );
         let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result < 0 {
@@ -185,7 +208,7 @@ impl ProcClient {
         {
             return Err(errno::ERR_INVAL);
         }
-        Ok(count)
+        Ok((count, (cqe.aux64 >> 32) as usize))
     }
 
     /// Atomically rolls back `cairn-store` to the named snapshot `label`.
@@ -253,6 +276,18 @@ impl ProcClient {
         path: &str,
         out: &mut [u8],
     ) -> Result<usize, i64> {
+        self.fs_list_dir_page(sys, path, 0, out).map(|(n, _)| n)
+    }
+
+    /// Queries one paginated slice of directory entries starting at `start_idx`,
+    /// returning `(bytes_written, next_cursor)` where `next_cursor == 0` signals EOF.
+    pub fn fs_list_dir_page(
+        &mut self,
+        sys: &mut SystemRing,
+        path: &str,
+        start_idx: usize,
+        out: &mut [u8],
+    ) -> Result<(usize, usize), i64> {
         let slot_size = self.rpc.slab().slot_size() as usize;
         let dst_max = out.len().min(slot_size) as u32;
         if dst_max == 0
@@ -285,7 +320,7 @@ impl ProcClient {
             PROC_REQ_SLOT_IDX,
             0,
             req_len,
-            [PROC_DATA_SLOT_IDX as u64, dst_max as u64, 0, 0],
+            [PROC_DATA_SLOT_IDX as u64, dst_max as u64, start_idx as u64, 0],
         );
         let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result < 0 {
@@ -302,7 +337,7 @@ impl ProcClient {
         {
             return Err(errno::ERR_INVAL);
         }
-        Ok(count)
+        Ok((count, (cqe.aux64 >> 32) as usize))
     }
 
     /// Creates a directory at `path`.

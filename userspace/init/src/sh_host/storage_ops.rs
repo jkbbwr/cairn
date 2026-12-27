@@ -39,9 +39,9 @@ fn fs_svc_rel_for_ext4_op(path: &str) -> String {
 }
 
 /// Scratch buffer capacity for `store-svc` metadata RPC responses (`query`, `tag_edit`, `snap_list`).
-const STORE_SVC_META_BUF_CAP: usize = 64 * 1024;
-/// Maximum payload budget for `store-svc` object reads (ready for chunked `get_vec` / Stage-2 ELFs).
-pub(crate) const STORE_SVC_GET_BUF_CAP: usize = 4 * 1024 * 1024;
+const STORE_SVC_META_BUF_CAP: usize = 512 * 1024;
+/// Maximum payload budget for `store-svc` object reads (handles 12.4 MiB `DOOM.wad` & Stage-2 ELFs).
+pub(crate) const STORE_SVC_GET_BUF_CAP: usize = 16 * 1024 * 1024;
 
 fn store_svc_get_all(
     svc: &mut cairn_svc::store_svc::StoreServiceClient,
