@@ -23,7 +23,7 @@ use core::slice;
 use cairn_abi::{CapId, MAX_TELEMETRY_CPUS, Sqe, TrustTier, cap_rights, errno, opcode};
 use cairn_gpu::{CURSOR_SPRITE_H, CURSOR_SPRITE_W, Canvas};
 use cairn_input::{
-    InputEvent, KEY_1, KEY_2, KEY_3, KEY_D, KEY_ENTER, KEY_F, KEY_H, KEY_J, KEY_K, KEY_L,
+    InputEvent, KEY_1, KEY_2, KEY_3, KEY_C, KEY_D, KEY_ENTER, KEY_F, KEY_H, KEY_J, KEY_K, KEY_L,
     KEY_LEFTMETA, KEY_M, KEY_N, KEY_Q, KEY_RIGHTMETA, KEY_SPACE, KEY_T, KEY_TAB,
     VIRTIO_INPUT_ABS_MAX,
 };
@@ -74,6 +74,7 @@ pub const COLOR_BORDER_FOCUSED: u32 = 0x0022_D3EE; // Bright cyan/teal accent
 pub const COLOR_BORDER_UNFOCUSED: u32 = 0x0033_4155; // Subtle muted slate
 const COLOR_LAUNCHER_TERM_BG: u32 = 0x000E_7490; // Deep teal pill for [+ Term]
 const COLOR_LAUNCHER_MON_BG: u32 = 0x00B4_5309; // Deep amber pill for [+ Monitor]
+const COLOR_LAUNCHER_CLOCK_BG: u32 = 0x0004_7857; // Deep emerald/teal pill for [+ Clock]
 
 // Desktop, status bar, and dashboard palette.
 const COLOR_DESKTOP_BG: u32 = 0x000B_1120;
@@ -1341,6 +1342,18 @@ impl Compositor {
         HitRect::new(term.x + term.w + 4, 5, mon_w, 20)
     }
 
+    /// Hit rectangle for the clickable `[+ Clock]` launcher pill in the `32px` top status bar
+    /// (shown on displays `>= 800px` wide).
+    #[inline]
+    pub const fn top_bar_launcher_clock_rect(screen_w: u32) -> HitRect {
+        if screen_w < 800 {
+            return HitRect::new(0, 0, 0, 0);
+        }
+        let mon = Self::top_bar_launcher_monitor_rect(screen_w);
+        let clk_w = if screen_w >= 960 { 66 } else { 52 };
+        HitRect::new(mon.x + mon.w + 4, 5, clk_w, 20)
+    }
+
     /// Hit rectangle for the clickable `[+ Term]` button inside the `260px` Dashboard Drawer.
     #[inline]
     pub fn drawer_launcher_term_rect(&self, screen_w: u32) -> HitRect {
@@ -1351,7 +1364,7 @@ impl Compositor {
         let dx = screen_w - dw;
         let pad_x = dx + 10;
         let inner_w = dw.saturating_sub(18);
-        let btn_w = inner_w.saturating_sub(6) / 2;
+        let btn_w = inner_w.saturating_sub(8) / 3;
         HitRect::new(pad_x, TOP_BAR_HEIGHT + 34, btn_w, 18)
     }
 
@@ -1363,12 +1376,23 @@ impl Compositor {
             return HitRect::default();
         }
         let term = self.drawer_launcher_term_rect(screen_w);
+        HitRect::new(term.x + term.w + 4, term.y, term.w, 18)
+    }
+
+    /// Hit rectangle for the clickable `[+ Clock]` button inside the `260px` Dashboard Drawer.
+    #[inline]
+    pub fn drawer_launcher_clock_rect(&self, screen_w: u32) -> HitRect {
+        let dw = self.effective_drawer_width(screen_w);
+        if dw < 64 {
+            return HitRect::default();
+        }
+        let mon = self.drawer_launcher_monitor_rect(screen_w);
         let dx = screen_w - dw;
         let pad_x = dx + 10;
         let inner_w = dw.saturating_sub(18);
-        let mon_x = term.x + term.w + 6;
-        let mon_w = (pad_x + inner_w).saturating_sub(mon_x);
-        HitRect::new(mon_x, term.y, mon_w, 18)
+        let clk_x = mon.x + mon.w + 4;
+        let clk_w = (pad_x + inner_w).saturating_sub(clk_x);
+        HitRect::new(clk_x, mon.y, clk_w, 18)
     }
 
     /// Draws the unspoofable `32px` dark-slate top status bar with workspace pills, open
@@ -1488,7 +1512,29 @@ impl Compositor {
                 COLOR_TEXT_PRIMARY,
                 COLOR_LAUNCHER_MON_BG,
             );
-            x = mon_pill.x + mon_pill.w + 6;
+            x = mon_pill.x + mon_pill.w + 4;
+        }
+        let clk_pill = Self::top_bar_launcher_clock_rect(w);
+        if clk_pill.w > 0 && clk_pill.x + clk_pill.w + 4 < right_start {
+            canvas.fill_rounded_rect(
+                clk_pill.x,
+                clk_pill.y,
+                clk_pill.w,
+                clk_pill.h,
+                4,
+                COLOR_LAUNCHER_CLOCK_BG,
+            );
+            let clk_label = if w >= 960 { "+ Clock" } else { "+ Clk" };
+            canvas.draw_str(
+                clk_pill.x + 5,
+                text_y,
+                clk_label,
+                COLOR_TEXT_PRIMARY,
+                COLOR_LAUNCHER_CLOCK_BG,
+            );
+            x = clk_pill.x + clk_pill.w + 6;
+        } else {
+            x += 2;
         }
         if self.is_monocle() && x + 28 < right_start {
             canvas.fill_rounded_rect(x, pill_y, 24, pill_h, 4, COLOR_TOPBAR_PILL_BG);
@@ -1680,9 +1726,10 @@ impl Compositor {
         y += 20;
         canvas.fill_rect(pad_x, y, inner_w, 1, COLOR_TOPBAR_BORDER);
 
-        // Quick-launch app buttons: [+ Term] and [+ Monitor]
+        // Quick-launch app buttons: [+ Term], [+ Mon], and [+ Clock]
         let term_btn = self.drawer_launcher_term_rect(sw);
         let mon_btn = self.drawer_launcher_monitor_rect(sw);
+        let clk_btn = self.drawer_launcher_clock_rect(sw);
         canvas.fill_rounded_rect(
             term_btn.x,
             term_btn.y,
@@ -1693,9 +1740,9 @@ impl Compositor {
         );
         draw_str_clipped(
             canvas,
-            term_btn.x + 8,
+            term_btn.x + 6,
             term_btn.y + 5,
-            term_btn.w.saturating_sub(12),
+            term_btn.w.saturating_sub(8),
             "+ Term",
             COLOR_TEXT_PRIMARY,
             COLOR_LAUNCHER_TERM_BG,
@@ -1710,12 +1757,29 @@ impl Compositor {
         );
         draw_str_clipped(
             canvas,
-            mon_btn.x + 8,
+            mon_btn.x + 6,
             mon_btn.y + 5,
-            mon_btn.w.saturating_sub(12),
-            "+ Monitor",
+            mon_btn.w.saturating_sub(8),
+            "+ Mon",
             COLOR_TEXT_PRIMARY,
             COLOR_LAUNCHER_MON_BG,
+        );
+        canvas.fill_rounded_rect(
+            clk_btn.x,
+            clk_btn.y,
+            clk_btn.w,
+            clk_btn.h,
+            4,
+            COLOR_LAUNCHER_CLOCK_BG,
+        );
+        draw_str_clipped(
+            canvas,
+            clk_btn.x + 6,
+            clk_btn.y + 5,
+            clk_btn.w.saturating_sub(8),
+            "+ Clock",
+            COLOR_TEXT_PRIMARY,
+            COLOR_LAUNCHER_CLOCK_BG,
         );
         y = term_btn.y + term_btn.h + 8;
 
@@ -1864,10 +1928,10 @@ impl Compositor {
             ky += 12;
             const HINTS: [&str; 6] = [
                 "Sup+Ent/M Term/Mon",
+                "Sup+C     Clock",
                 "Sup+Q/F   Close/FS",
                 "Sup+Spc   MasterSwp",
                 "Sup+HJKL  Focus",
-                "Alt+1..3  Workspace",
                 "Ctrl+]    SAK Admin",
             ];
             for hint in HINTS {
@@ -2029,6 +2093,17 @@ impl Compositor {
                     self.spawn_requests = self.spawn_requests.saturating_add(1);
                     out.spawn_window_requested = true;
                     out.spawn_app_kind = Some(fb_spawn_app::MONITOR);
+                }
+            }
+            InputEvent::Key {
+                code: KEY_C,
+                pressed: true,
+                ..
+            } if self.super_held() => {
+                if !self.sak_active {
+                    self.spawn_requests = self.spawn_requests.saturating_add(1);
+                    out.spawn_window_requested = true;
+                    out.spawn_app_kind = Some(fb_spawn_app::CLOCK);
                 }
             }
             InputEvent::Key {
@@ -2333,8 +2408,20 @@ impl Compositor {
                 out.spawn_app_kind = Some(fb_spawn_app::MONITOR);
                 return true;
             }
+            let clk_pill = Self::top_bar_launcher_clock_rect(screen_w);
+            if clk_pill.w > 0 && clk_pill.x + clk_pill.w + 4 < right_start && clk_pill.contains(cx, cy)
+            {
+                self.spawn_requests = self.spawn_requests.saturating_add(1);
+                out.spawn_window_requested = true;
+                out.spawn_app_kind = Some(fb_spawn_app::CLOCK);
+                return true;
+            }
             // Open window tab pills starting after launcher pills
-            let mut tx = mon_pill.x + mon_pill.w + 6;
+            let mut tx = if clk_pill.w > 0 && clk_pill.x + clk_pill.w + 4 < right_start {
+                clk_pill.x + clk_pill.w + 6
+            } else {
+                mon_pill.x + mon_pill.w + 6
+            };
             if self.is_monocle() {
                 tx += 28;
             }
@@ -2378,7 +2465,7 @@ impl Compositor {
                 out.redraw_all = true;
                 return true;
             }
-            // Drawer launcher buttons: [+ Term] and [+ Monitor]
+            // Drawer launcher buttons: [+ Term], [+ Mon], and [+ Clock]
             if !self.sak_active && self.drawer_launcher_term_rect(screen_w).contains(cx, cy) {
                 self.spawn_requests = self.spawn_requests.saturating_add(1);
                 out.spawn_window_requested = true;
@@ -2389,6 +2476,12 @@ impl Compositor {
                 self.spawn_requests = self.spawn_requests.saturating_add(1);
                 out.spawn_window_requested = true;
                 out.spawn_app_kind = Some(fb_spawn_app::MONITOR);
+                return true;
+            }
+            if !self.sak_active && self.drawer_launcher_clock_rect(screen_w).contains(cx, cy) {
+                self.spawn_requests = self.spawn_requests.saturating_add(1);
+                out.spawn_window_requested = true;
+                out.spawn_app_kind = Some(fb_spawn_app::CLOCK);
                 return true;
             }
             // Active surfaces list click-to-focus
@@ -3246,7 +3339,23 @@ mod tests {
         );
         assert_eq!(out_mon.spawn_app_kind, Some(fb_spawn_app::MONITOR));
 
-        // Open dashboard drawer and click drawer's [+ Term] and [+ Monitor] pills too.
+        let clk_pill = Compositor::top_bar_launcher_clock_rect(screen_w);
+        assert!(clk_pill.w > 0);
+        assert_eq!(Compositor::top_bar_launcher_clock_rect(640).w, 0);
+        assert!(Compositor::top_bar_launcher_clock_rect(800).w > 0);
+        comp.cursor_x = (clk_pill.x + 8) as i32;
+        comp.cursor_y = (clk_pill.y + 8) as i32;
+        let out_clk = comp.handle_input_event(
+            InputEvent::PointerButton {
+                button: 0,
+                pressed: true,
+            },
+            screen_w,
+            screen_h,
+        );
+        assert_eq!(out_clk.spawn_app_kind, Some(fb_spawn_app::CLOCK));
+
+        // Open dashboard drawer and click drawer's [+ Term], [+ Mon], and [+ Clock] pills too.
         comp.set_dashboard_mode(1, screen_w, screen_h);
         let d_term = comp.drawer_launcher_term_rect(screen_w);
         comp.cursor_x = (d_term.x + 6) as i32;
@@ -3272,10 +3381,22 @@ mod tests {
             screen_h,
         );
         assert_eq!(out_dm.spawn_app_kind, Some(fb_spawn_app::MONITOR));
+        let d_clk = comp.drawer_launcher_clock_rect(screen_w);
+        comp.cursor_x = (d_clk.x + 6) as i32;
+        comp.cursor_y = (d_clk.y + 6) as i32;
+        let out_dc = comp.handle_input_event(
+            InputEvent::PointerButton {
+                button: 0,
+                pressed: true,
+            },
+            screen_w,
+            screen_h,
+        );
+        assert_eq!(out_dc.spawn_app_kind, Some(fb_spawn_app::CLOCK));
         comp.set_dashboard_mode(2, screen_w, screen_h);
 
-        // Hold Super: Super+Enter -> TERM, Super+M -> MONITOR, Super+L -> s2, Super+Space -> swap s2 to master,
-        // Super+F -> monocle fullscreen, Super+Q -> close focused s2.
+        // Hold Super: Super+Enter -> TERM, Super+M -> MONITOR, Super+C -> CLOCK, Super+L -> s2,
+        // Super+Space -> swap s2 to master, Super+F -> monocle fullscreen, Super+Q -> close focused s2.
         let _ = comp.handle_input_event(
             InputEvent::Key {
                 code: KEY_LEFTMETA,
@@ -3315,6 +3436,20 @@ mod tests {
             screen_h,
         );
         assert_eq!(sm.spawn_app_kind, Some(fb_spawn_app::MONITOR));
+
+        let sc = comp.handle_input_event(
+            InputEvent::Key {
+                code: KEY_C,
+                ascii: Some(b'c'),
+                pressed: true,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
+            screen_w,
+            screen_h,
+        );
+        assert_eq!(sc.spawn_app_kind, Some(fb_spawn_app::CLOCK));
 
         // Focus right (s1 -> s2) then swap-with-master (Super+Space).
         let _ = comp.handle_input_event(

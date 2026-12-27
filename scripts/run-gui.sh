@@ -49,7 +49,7 @@ else
         ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} \
         -p cairn-kernel -p cairn-init -p cairn-broker-svc -p cairn-blk-svc \
         -p cairn-store-svc -p cairn-fs-svc -p cairn-tty-svc \
-        -p cairn-fb-svc -p cairn-term \
+        -p cairn-fb-svc -p cairn-term -p cairn-clock \
         --target "$TARGET"
 
     if [[ "$NEED_SEED" == "1" ]]; then
@@ -58,7 +58,7 @@ else
 fi
 
 cairn_stage_esp gui "$ARCH" "$BIN_DIR" "$ESP_DIR" gui \
-    broker-svc blk-svc store-svc fs-svc tty-svc fb-svc term
+    broker-svc blk-svc store-svc fs-svc tty-svc fb-svc term clock
 
 INITRD_BYTES="$(wc -c < "$ESP_DIR/boot/initrd.tar" | tr -d ' ')"
 INITRD_MIB="$(awk -v b="$INITRD_BYTES" 'BEGIN { printf "%.2f MiB", b / 1048576 }')"

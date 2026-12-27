@@ -508,7 +508,10 @@ struct FbState {
 
 impl FbState {
     fn queue_spawn_app(&mut self, app_kind: u32) -> Result<(), i64> {
-        if app_kind != fb_spawn_app::TERM && app_kind != fb_spawn_app::MONITOR {
+        if app_kind != fb_spawn_app::TERM
+            && app_kind != fb_spawn_app::MONITOR
+            && app_kind != fb_spawn_app::CLOCK
+        {
             return Err(errno::ERR_INVAL);
         }
         if self.pending_spawns.len() >= MAX_PENDING_SPAWNS {
@@ -1962,7 +1965,7 @@ mod tests {
             assert_eq!(act, ServerAction::Reply(Cqe::simple(1, errno::ERR_PERM, 0)));
         }
 
-        // Client requests SPAWN_APP(MONITOR) -> supervisor pops it via POLL_SPAWN_REQ.
+        // Client requests SPAWN_APP(MONITOR) and SPAWN_APP(CLOCK) -> supervisor pops them via POLL_SPAWN_REQ.
         let sp = dispatch_sqe(
             &mut st,
             None,
@@ -1978,6 +1981,22 @@ mod tests {
             errno::OK,
         );
         assert_eq!(sp, ServerAction::Reply(Cqe::simple(2, errno::OK, 0)));
+
+        let sp_clk = dispatch_sqe(
+            &mut st,
+            None,
+            &mut srv,
+            user_client,
+            &mut sys,
+            Sqe {
+                opcode: fb_op::SPAWN_APP,
+                user_data: 22,
+                args: [fb_spawn_app::CLOCK as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+            errno::OK,
+        );
+        assert_eq!(sp_clk, ServerAction::Reply(Cqe::simple(22, errno::OK, 0)));
 
         st.active_client_mask = 0b0011;
         st.closed_client_mask = 0b0001;
@@ -2005,6 +2024,30 @@ mod tests {
             })
         );
         assert_eq!(st.closed_client_mask, 0);
+
+        let poll_clk = dispatch_sqe(
+            &mut st,
+            None,
+            &mut srv,
+            ClientOrigin::Supervisor,
+            &mut sys,
+            Sqe {
+                opcode: fb_op::POLL_SPAWN_REQ,
+                user_data: 23,
+                ..Sqe::default()
+            },
+            errno::OK,
+        );
+        assert_eq!(
+            poll_clk,
+            ServerAction::Reply(Cqe {
+                user_data: 23,
+                result: fb_spawn_app::CLOCK as i64,
+                flags: 0,
+                aux32: 0,
+                aux64: 0b0011,
+            })
+        );
 
         // Supervisor publishes domain telemetry -> User client denied (ERR_PERM), System client succeeds!
         let rec = FbDomainRecord::new(

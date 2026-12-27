@@ -179,15 +179,16 @@ pub mod fb_op {
     pub const DETACH_CLIENT: u16 = 18;
 
     /// Supervisor-only: pop the next pending GUI app launch request (`fb_spawn_app::*`)
-    /// triggered by hotkeys (`Super+Enter`, `Super+T`, `Super+M`), top-bar/drawer launcher
-    /// pills (`[+ Term]`, `[+ Monitor]`), or client [`SPAWN_APP`] RPCs, and retrieve a
-    /// bitmask of client slots whose windows were closed by compositor chrome (`[x]` / `Super+Q`):
+    /// triggered by hotkeys (`Super+Enter`, `Super+T`, `Super+M`, `Super+C`), top-bar/drawer
+    /// launcher pills (`[+ Term]`, `[+ Monitor]`, `[+ Clock]`), or client [`SPAWN_APP`] RPCs,
+    /// and retrieve a bitmask of client slots whose windows were closed by compositor chrome
+    /// (`[x]` / `Super+Q`):
     ///
     /// Completion: `Cqe { result: app_kind as i64, aux32: closed_client_mask, aux64: active_client_mask }`.
     pub const POLL_SPAWN_REQ: u16 = 19;
 
     /// Request the supervisor to spawn a new isolated native GUI application domain:
-    /// - `args[0]`: `app_kind` (`fb_spawn_app::TERM` or `fb_spawn_app::MONITOR`)
+    /// - `args[0]`: `app_kind` (`fb_spawn_app::TERM`, `fb_spawn_app::MONITOR`, or `fb_spawn_app::CLOCK`)
     ///
     /// Blocked during `Ctrl+]` SAK mode (`ERR_PERM`).
     /// Completion: `Cqe::simple(ud, OK, 0)`.
@@ -228,6 +229,8 @@ pub mod fb_spawn_app {
     pub const TERM: u32 = 1;
     /// Spawn an independent graphical live system monitor (`top --gui`).
     pub const MONITOR: u32 = 2;
+    /// Spawn an independent graphical analog/digital clock & stopwatch widget (`clock --gui`).
+    pub const CLOCK: u32 = 3;
 }
 
 /// Event kind discriminants carried in [`FbInputEvent::kind`].
@@ -2441,6 +2444,9 @@ mod tests {
         client
             .request_spawn_app(&mut client_sys, fb_spawn_app::MONITOR)
             .expect("spawn monitor");
+        client
+            .request_spawn_app(&mut client_sys, fb_spawn_app::CLOCK)
+            .expect("spawn clock");
         let p1 = client.poll_spawn_request(&mut client_sys).expect("poll 1");
         assert_eq!(p1.app_kind, fb_spawn_app::TERM);
         assert_eq!(p1.closed_client_mask, 0b0010);
@@ -2448,6 +2454,9 @@ mod tests {
         let p2 = client.poll_spawn_request(&mut client_sys).expect("poll 2");
         assert_eq!(p2.app_kind, fb_spawn_app::MONITOR);
         assert_eq!(p2.closed_client_mask, 0);
+        let p3 = client.poll_spawn_request(&mut client_sys).expect("poll 3");
+        assert_eq!(p3.app_kind, fb_spawn_app::CLOCK);
+        assert_eq!(p3.closed_client_mask, 0);
 
         client
             .publish_domains(&mut client_sys, &recs)

@@ -1747,7 +1747,7 @@ impl InitShellHost {
         false
     }
 
-    /// Spawns one capability-isolated GUI client domain (`term` or `top --gui`) in
+    /// Spawns one capability-isolated GUI client domain (`term`, `top --gui`, or `clock --gui`) in
     /// multi-client slot `slot` (`0..MAX_FB_CLIENTS`) with its own `CapEndpoint`, `BufferSlab`,
     /// `Doorbell`, and `MemoryQuota`, wiring the consumer end into `fb-svc`.
     fn spawn_gui_client(
@@ -1759,26 +1759,39 @@ impl InitShellHost {
         if slot >= MAX_FB_CLIENTS {
             return None;
         }
-        let (elf_name, tier, title_owned, args_vec): (&str, TrustTier, String, Vec<String>) =
-            match app_kind {
-                fb_spawn_app::TERM => {
-                    *term_seq = term_seq.wrapping_add(1);
-                    let title = if *term_seq == 1 {
-                        String::from("Cairn Terminal")
-                    } else {
-                        format!("Cairn Terminal #{}", *term_seq)
-                    };
-                    let args = alloc::vec![String::from("--title"), title.clone()];
-                    ("term", TrustTier::User, title, args)
-                }
-                fb_spawn_app::MONITOR => (
-                    "top",
-                    TrustTier::System,
-                    String::from("Cairn System Monitor"),
-                    alloc::vec![String::from("--gui")],
-                ),
-                _ => return None,
-            };
+        let (elf_name, tier, title_owned, args_vec, quota_override): (
+            &str,
+            TrustTier,
+            String,
+            Vec<String>,
+            Option<u64>,
+        ) = match app_kind {
+            fb_spawn_app::TERM => {
+                *term_seq = term_seq.wrapping_add(1);
+                let title = if *term_seq == 1 {
+                    String::from("Cairn Terminal")
+                } else {
+                    format!("Cairn Terminal #{}", *term_seq)
+                };
+                let args = alloc::vec![String::from("--title"), title.clone()];
+                ("term", TrustTier::User, title, args, None)
+            }
+            fb_spawn_app::MONITOR => (
+                "top",
+                TrustTier::System,
+                String::from("Cairn System Monitor"),
+                alloc::vec![String::from("--gui")],
+                None,
+            ),
+            fb_spawn_app::CLOCK => (
+                "clock",
+                TrustTier::User,
+                String::from("Cairn Clock"),
+                alloc::vec![String::from("--gui")],
+                Some(4 * 1024 * 1024),
+            ),
+            _ => return None,
+        };
         let _ = title_owned;
         let elf_bytes = self.load_elf_bytes(elf_name)?;
 
@@ -1909,7 +1922,8 @@ impl InitShellHost {
             ));
             return None;
         };
-        let quota_bytes = proportional_child_quota(self.sys_info().total_frames);
+        let quota_bytes =
+            quota_override.unwrap_or_else(|| proportional_child_quota(self.sys_info().total_frames));
         let ud_qs = self.alloc_ud();
         if self
             .submit(sqe_quota_split(
@@ -2115,7 +2129,7 @@ impl InitShellHost {
 
         self.publish_gui_domains();
         self.write_str(
-            "\x1b[1;36m[gui] Multi-app capability desktop active (Super+Enter/+Term, Super+M/+Monitor, Super+Q close, Super+Space swap, Super+F monocle, Ctrl+] Admin).\x1b[0m\r\n",
+            "\x1b[1;36m[gui] Multi-app capability desktop active (Super+Enter/+Term, Super+M/+Monitor, Super+C/+Clock, Super+Q close, Super+Space swap, Super+F monocle, Ctrl+] Admin).\x1b[0m\r\n",
         );
 
         let mut poll_ticks = 0u32;
@@ -2161,6 +2175,7 @@ impl InitShellHost {
                     {
                         let label = match poll.app_kind {
                             fb_spawn_app::MONITOR => "top --gui",
+                            fb_spawn_app::CLOCK => "clock --gui",
                             _ => "term",
                         };
                         let msg = format!(

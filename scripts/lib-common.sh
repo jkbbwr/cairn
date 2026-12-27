@@ -279,8 +279,19 @@ cairn_needs_store_seed() {
         CAIRN_STORE_NEEDS_FORMAT=1
         return 0
     fi
-    if ! "$seed_bin" list "$store_img" >/dev/null 2>&1; then
+    local listing
+    if ! listing="$("$seed_bin" list "$store_img" 2>/dev/null)"; then
         CAIRN_STORE_NEEDS_FORMAT=1
+        return 0
+    fi
+    local img_bytes
+    img_bytes="$(wc -c < "$store_img" | tr -d ' ')"
+    if [[ "$img_bytes" -lt 16777216 ]]; then
+        CAIRN_STORE_NEEDS_FORMAT=1
+        return 0
+    fi
+    if ! printf '%s\n' "$listing" | grep -q 'net-svc'; then
+        CAIRN_STORE_NEEDS_FORMAT=0
         return 0
     fi
     if [[ "$reseed_flag" == "1" ]]; then
@@ -311,7 +322,7 @@ cairn_build_and_seed_stage2() {
         -p cairn-sshd -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig \
         -p cairn-tar -p cairn-hexdump -p cairn-sh-bin -p cairn-edit -p cairn-top \
         -p cairn-dmesg -p cairn-lspci -p cairn-stone -p cairn-bench -p cairn-term \
-        -p cairn-fb-svc -p cairn-linux-emu \
+        -p cairn-clock -p cairn-fb-svc -p cairn-linux-emu \
         --target "$target"
 
     "$ROOT_DIR/scripts/build-sdk-examples.sh" "$arch"
@@ -326,7 +337,7 @@ cairn_build_and_seed_stage2() {
     for prog in \
         net-svc vault-svc pty-svc usb-svc hid-svc time-svc log-svc session-svc \
         crash-svc dns-svc dev-svc httpd sshd ssh curl nc dig tar hexdump sh \
-        edit top dmesg lspci stone bench term fb-svc linux-emu; do
+        edit top dmesg lspci stone bench term clock fb-svc linux-emu; do
         cp "$bin_dir/$prog" "$stage2_stage/$prog"
     done
     cp "$ROOT_DIR/build/sdk-bins-$arch/hello-c.elf" "$stage2_stage/hello-c"

@@ -463,6 +463,9 @@ fn execute_command(grid: &mut TermGrid, line: &str, fb: Option<&mut FbServiceCli
             "top" if rest.iter().any(|a| a == "--gui") => {
                 Some((fb_spawn_app::MONITOR, "Cairn System Monitor (top --gui)"))
             }
+            "clock" if rest.is_empty() || rest.iter().any(|a| a == "--gui") => {
+                Some((fb_spawn_app::CLOCK, "Cairn Clock (clock --gui)"))
+            }
             _ => None,
         };
         if let Some((kind, label)) = spawn_kind {
