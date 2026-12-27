@@ -14,3 +14,6 @@ cairn-abi.workspace = true
 cairn-rt.workspace = true
 cairn-std.workspace = true
 cairn-svc.workspace = true
+
+[build-dependencies]
+cairn-build.workspace = true

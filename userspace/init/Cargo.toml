@@ -23,3 +23,6 @@ cairn-svc.workspace = true
 cairn-posix.workspace = true
 cairn-sh.workspace = true
 cairn-test = { path = "../../crates/cairn-test" }
+
+[build-dependencies]
+cairn-build.workspace = true

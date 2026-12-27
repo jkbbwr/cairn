@@ -11,3 +11,6 @@ path = "src/main.rs"
 [dependencies]
 cairn-abi.workspace = true
 cairn-rt.workspace = true
+
+[build-dependencies]
+cairn-build.workspace = true

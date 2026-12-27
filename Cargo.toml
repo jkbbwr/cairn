@@ -4,6 +4,7 @@ members = [
     "crates/cairn",
     "crates/cairn-macros",
     "crates/cairn-abi",
+    "crates/cairn-build",
     "crates/cairn-core",
     "crates/cairn-rt",
     "crates/cairn-std",
@@ -80,6 +81,7 @@ default-members = [
     "crates/cairn",
     "crates/cairn-macros",
     "crates/cairn-abi",
+    "crates/cairn-build",
     "crates/cairn-core",
     "crates/cairn-rt",
     "crates/cairn-std",
@@ -113,6 +115,7 @@ license = "MIT OR Apache-2.0"
 cairn = { path = "crates/cairn" }
 cairn-macros = { path = "crates/cairn-macros" }
 cairn-abi = { path = "crates/cairn-abi" }
+cairn-build = { path = "crates/cairn-build" }
 cairn-core = { path = "crates/cairn-core" }
 cairn-rt = { path = "crates/cairn-rt" }
 cairn-std = { path = "crates/cairn-std" }

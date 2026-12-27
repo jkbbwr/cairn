@@ -13,5 +13,10 @@ cairn-abi.workspace = true
 cairn-gpu.workspace = true
 cairn-input.workspace = true
 cairn-rt.workspace = true
-cairn-std.workspace = true
 cairn-svc.workspace = true
+
+[target.'cfg(target_os = "none")'.dependencies]
+cairn-std.workspace = true
+
+[build-dependencies]
+cairn-build.workspace = true

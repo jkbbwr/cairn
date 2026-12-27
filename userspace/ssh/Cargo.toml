@@ -12,3 +12,6 @@ path = "src/main.rs"
 cairn.workspace = true
 cairn-ssh.workspace = true
 cairn-crypto.workspace = true
+
+[build-dependencies]
+cairn-build.workspace = true

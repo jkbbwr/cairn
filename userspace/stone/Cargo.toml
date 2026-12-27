@@ -13,3 +13,6 @@ cairn.workspace = true
 cairn-abi.workspace = true
 cairn-crypto.workspace = true
 cairn-std.workspace = true
+
+[build-dependencies]
+cairn-build.workspace = true

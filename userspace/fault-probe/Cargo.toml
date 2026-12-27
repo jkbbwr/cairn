@@ -11,3 +11,6 @@ path = "src/main.rs"
 [dependencies]
 cairn-abi = { path = "../../crates/cairn-abi" }
 cairn-rt = { path = "../../crates/cairn-rt" }
+
+[build-dependencies]
+cairn-build.workspace = true
