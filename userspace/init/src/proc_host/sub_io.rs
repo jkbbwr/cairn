@@ -15,11 +15,9 @@ use super::runner::run_proc_program_on_channel;
 use crate::sh_host::proc_caps_for_program;
 use crate::{INITRD_VA, MAX_BOOT_MODULES, bump_ud};
 
-/// Dedicated secondary IPC group, ring VA, endpoint, and quota slot for single-level
-/// nested `PROC_SPAWN` invocations so child commands never collide with `EXEC_IPC_GROUP`.
-const SUB_EXEC_IPC_GROUP: u32 = 17;
+/// Dedicated secondary ring VA and quota slot for single-level nested `PROC_SPAWN`
+/// invocations so child commands never collide with `EXEC_RING_VA`.
 const SUB_EXEC_RING_VA: u64 = 0x0000_0000_0E80_0000;
-const CAP_SUB_EXEC_ENDPOINT: CapId = CapId(133);
 const CAP_SUB_EXEC_QUOTA: CapId = CapId(134);
 
 static SUB_EXEC_IN_USE: AtomicBool = AtomicBool::new(false);
@@ -445,9 +443,7 @@ pub(super) fn spawn_nested_child<IO: ProcIo>(
         TrustTier::User,
         false,
         child_caps,
-        SUB_EXEC_IPC_GROUP,
         SUB_EXEC_RING_VA,
-        CAP_SUB_EXEC_ENDPOINT,
         &mut sub_io,
     )?;
     Ok((res.exit_code as i32, captured))

@@ -13,8 +13,8 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
-use cairn_abi::{CapId, RingProducer, Sqe, errno};
-use cairn_rt::{SlabView, SystemRing};
+use cairn_abi::{CapId, RingProducer, Sqe, cap_rights, errno, opcode};
+use cairn_rt::{SlabView, SystemRing, extract_grant_id};
 
 use crate::rpc::{RpcClient, SysRingOps};
 
@@ -44,9 +44,6 @@ pub const HTTP_FLAG_INSECURE: u64 = 1 << 1;
 
 /// Maximum concurrent direct client domains attached to `net-svc` alongside the supervisor ring.
 pub const MAX_NET_CLIENTS: usize = 8;
-
-/// Base IPC group ID allocated to direct `net-svc` client channels (`40..48`).
-pub const NET_CLIENT_IPC_GROUP_BASE: u32 = 40;
 
 /// High-throughput `BufferSlab` slot size (32 KiB x 8 slots = 256 KiB) for direct `net-svc` rings.
 pub const NET_CLIENT_SLAB_SLOT_SIZE: u32 = 32 * 1024;
@@ -672,8 +669,13 @@ pub mod net_op {
     /// `Cqe::slab(ud, written_bytes as i64, 0, slab_slot, slab_gen, slot_idx, total_bytes as u32)`.
     pub const HTTP_READ_CHUNK: u16 = 14;
 
-    /// Supervisor-only: attach a direct multi-client SPSC ring (`args[0] = group_id`,
-    /// `args[1] = slot_size`) to `net-svc`, returning the allocated client slot index (`0..4`).
+    /// Supervisor-only: attach a direct multi-client SPSC ring on a capability `CapEndpoint`
+    /// transferred via `OP_CAP_SEND` escrow:
+    /// - `cap_or_grant`: escrow `grant_id` (`u32`, non-zero) transferring the client `CapEndpoint`
+    /// - `args[0]`: `slot_size` (`0` = default `NET_CLIENT_SLAB_SLOT_SIZE`)
+    /// - `args[1]`: `escrow_seq_token: u64`
+    ///
+    /// Completion: `Cqe::simple(ud, client_slot as i64, 0)`.
     pub const ATTACH_CLIENT: u16 = 15;
 
     /// Supervisor-only: detach direct client slot `args[0]` from `net-svc`, unmapping its
@@ -793,9 +795,14 @@ impl UdpRecvHeader {
     }
 }
 
+/// High-bit tag applied to internal `OP_CAP_SEND` `user_data` values when attaching direct
+/// multi-client `CapEndpoint` channels to `net-svc`.
+const SYS_CAP_SEND_UD_TAG: u64 = 0x5E71_0000_0000_0000;
+
 /// Client handle for an out-of-process Cairn network service (`net-svc`, `cairn.net.v1`).
 pub struct NetServiceClient {
     rpc: RpcClient,
+    endpoint: CapId,
 }
 
 impl NetServiceClient {
@@ -804,7 +811,16 @@ impl NetServiceClient {
     pub fn new(ring: RingProducer, slab: SlabView, doorbell: CapId) -> Self {
         Self {
             rpc: RpcClient::new(ring, slab, doorbell).with_doorbell_tag(SYS_DOORBELL_UD_TAG),
+            endpoint: CapId::INVALID,
         }
+    }
+
+    /// Associates a shared `CapEndpoint` capability with this client for supervisor-side
+    /// direct client endpoint escrow transfers ([`Self::attach_client`]).
+    #[inline]
+    pub const fn with_endpoint(mut self, endpoint: CapId) -> Self {
+        self.endpoint = endpoint;
+        self
     }
 
     /// Returns a reference to the shared lock-free [`NetReadinessPage`] mapped in the
@@ -1447,21 +1463,27 @@ impl NetServiceClient {
         Ok(Some((hdr.src_ip, hdr.src_port, copy_len)))
     }
 
-    /// Supervisor-only: attach a direct client IPC group (`group_id`, `slot_size`) to `net-svc`.
-    /// Returns the allocated client slot index (`0..MAX_NET_CLIENTS`).
-    pub fn attach_client(
+    /// Supervisor-only: attach a direct client `CapEndpoint` already staged via `OP_CAP_SEND`
+    /// (`grant_id`, `escrow_seq_token`) to `net-svc`, returning the allocated client slot index
+    /// (`0..MAX_NET_CLIENTS`).
+    pub fn attach_client_grant(
         &mut self,
         sys: &mut SystemRing,
-        group_id: u32,
+        grant_id: u32,
+        escrow_seq_token: u64,
         slot_size: u32,
     ) -> Result<u32, i64> {
+        if grant_id == 0 {
+            return Err(errno::ERR_INVAL);
+        }
         let ud = self.rpc.next_user_data();
         let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
                 opcode: net_op::ATTACH_CLIENT,
+                cap_or_grant: grant_id,
                 user_data: ud,
-                args: [group_id as u64, slot_size as u64, 0, 0],
+                args: [slot_size as u64, escrow_seq_token, 0, 0],
                 ..Sqe::default()
             },
         )?;
@@ -1470,6 +1492,46 @@ impl NetServiceClient {
         } else {
             Ok(cqe.result as u32)
         }
+    }
+
+    /// Supervisor-only: transfers `client_endpoint_cap` via `OP_CAP_SEND` on `self.endpoint`
+    /// and attaches a direct client ring (`slot_size`) to `net-svc`, returning the allocated
+    /// client slot index (`0..MAX_NET_CLIENTS`).
+    pub fn attach_client(
+        &mut self,
+        sys: &mut SystemRing,
+        client_endpoint_cap: CapId,
+        slot_size: u32,
+    ) -> Result<u32, i64> {
+        if self.endpoint == CapId::INVALID || client_endpoint_cap == CapId::INVALID {
+            return Err(errno::ERR_BADCAP);
+        }
+        let seq_token = self.rpc.next_user_data();
+        let send_ud = SYS_CAP_SEND_UD_TAG | seq_token;
+        let send_cqe = sys.submit_sync(Sqe {
+            opcode: opcode::OP_CAP_SEND,
+            cap_or_grant: self.endpoint.raw(),
+            user_data: send_ud,
+            args: [
+                client_endpoint_cap.raw() as u64,
+                (cap_rights::READ | cap_rights::WRITE | cap_rights::MAP | cap_rights::GRANT) as u64,
+                seq_token,
+                0,
+            ],
+            ..Sqe::default()
+        })?;
+        let grant_id = extract_grant_id(&send_cqe)?;
+        let res = self.attach_client_grant(sys, grant_id, seq_token, slot_size);
+        if res.is_err() {
+            let cancel_ud = SYS_CAP_SEND_UD_TAG | self.rpc.next_user_data();
+            let _ = sys.submit_sync(Sqe {
+                opcode: opcode::OP_CAP_CANCEL_GRANT,
+                cap_or_grant: grant_id,
+                user_data: cancel_ud,
+                ..Sqe::default()
+            });
+        }
+        res
     }
 
     /// Supervisor-only: detach direct client slot `slot` from `net-svc`.

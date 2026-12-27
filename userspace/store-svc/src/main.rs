@@ -22,16 +22,24 @@ use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use core::ptr;
 
-use cairn_abi::{cap_rights, iommu_kind};
+use cairn_abi::{ClockVdsoPage, cap_rights, iommu_kind};
 use cairn_fs::{BlockDevice, BlockReader, SECTOR_SIZE, VirtioBlkDriver, virtio::DMA_LEN};
-use cairn_rt::{CapId, Cqe, PAGE_SIZE, Sqe, SystemRing, UserBootstrap, errno, opcode, sqe_flags};
+use cairn_rt::{
+    CapId, Cqe, PAGE_SIZE, Sqe, SystemRing, UserBootstrap, errno, opcode, sqe_clock_vdso_map,
+    sqe_flags,
+};
 use cairn_std::DemandZeroHeap;
-use cairn_store::{CairnStore, ObjId, ObjMeta, SnapshotInfo, StoreStats};
+use cairn_store::{
+    AutoMetaContext, CairnStore, ERR_AMBIGUOUS, ObjId, ObjMeta, PolicyMode, ScopedCandidate,
+    SnapshotInfo, StoreStats, is_reserved_sys_key, is_valid_space,
+};
 use cairn_svc::store_svc::{
-    SEALED_MAP_RIGHTS, STORE_INFO_SIZE, STORE_MAX_STAGED_PUT_BYTES, STORE_RESP_SLOT_IDX,
-    STORE_SVC_PROTOCOL, STORE_SVC_SHUTDOWN_MARKER, StoreSvcInfo, decode_append_req,
-    decode_kv_pair, decode_name_req, decode_put_begin_req_header, decode_put_req_header,
-    decode_tag_edit_req_header, encode_obj_record, encode_snap_record, store_svc_op,
+    PUT_BEGIN_FLAG_SCOPED_STRICT, SEALED_MAP_RIGHTS, STORE_INFO_SIZE, STORE_MAX_STAGED_PUT_BYTES,
+    STORE_RESP_SLOT_IDX, STORE_SVC_PROTOCOL, STORE_SVC_SHUTDOWN_MARKER, StoreSvcInfo,
+    decode_append_req, decode_kv_pair, decode_name_req, decode_put_begin_req_header,
+    decode_put_req_header, decode_scoped_key_req, decode_scoped_put_req_header,
+    decode_tag_edit_req_header, encode_candidate_record, encode_obj_record, encode_snap_record,
+    store_svc_op,
 };
 use cairn_svc::{
     DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, RpcServer, SVC_OP_DESCRIBE, ServerAction,
@@ -136,8 +144,11 @@ impl StoreBackend {
     }
 
     fn resolve_id(&self, name: &str) -> Result<ObjId, i64> {
-        if let Some(meta) = self.find_by_name(name) {
-            return Ok(meta.id);
+        let matches = self.find_all_by_name(name);
+        match matches.len() {
+            1 => return Ok(matches[0].id),
+            n if n > 1 => return Err(ERR_AMBIGUOUS),
+            _ => {}
         }
         if let Some(raw_id) = name.strip_prefix('#')
             && let Ok(id) = raw_id.parse::<u64>()
@@ -148,10 +159,56 @@ impl StoreBackend {
         Err(errno::ERR_INVAL)
     }
 
-    fn find_by_name(&self, name: &str) -> Option<&ObjMeta> {
+    fn find_all_by_name(&self, name: &str) -> Vec<&ObjMeta> {
         match self {
-            Self::Disk(s) => s.find_by_name(name),
-            Self::Ram(s) => s.find_by_name(name),
+            Self::Disk(s) => s.find_all_by_name(name),
+            Self::Ram(s) => s.find_all_by_name(name),
+        }
+    }
+
+    fn find_candidates_by_name(&self, name: &str) -> Vec<ScopedCandidate> {
+        match self {
+            Self::Disk(s) => s.find_candidates_by_name(name),
+            Self::Ram(s) => s.find_candidates_by_name(name),
+        }
+    }
+
+    fn find_scoped_in_space(
+        &self,
+        owner: &str,
+        space: Option<&str>,
+        kind: &str,
+        name: &str,
+    ) -> Option<&ObjMeta> {
+        match self {
+            Self::Disk(s) => s.find_scoped_in_space(owner, space, kind, name),
+            Self::Ram(s) => s.find_scoped_in_space(owner, space, kind, name),
+        }
+    }
+
+    fn resolve_scoped(
+        &self,
+        owner: &str,
+        space: Option<&str>,
+        kind: &str,
+        name: &str,
+    ) -> Result<ObjId, i64> {
+        let norm_space = space.filter(|s| !s.is_empty());
+        if !kind.is_empty() {
+            return self
+                .find_scoped_in_space(owner, norm_space, kind, name)
+                .map(|m| m.id)
+                .ok_or(errno::ERR_INVAL);
+        }
+        let matches: Vec<&ObjMeta> = self
+            .find_all_by_name(name)
+            .into_iter()
+            .filter(|m| m.owner() == Some(owner) && m.space() == norm_space)
+            .collect();
+        match matches.len() {
+            0 => Err(errno::ERR_INVAL),
+            1 => Ok(matches[0].id),
+            _ => Err(ERR_AMBIGUOUS),
         }
     }
 
@@ -176,17 +233,24 @@ impl StoreBackend {
         }
     }
 
-    fn put_named(&mut self, name: &str, tags: &[(&str, &str)], data: &[u8]) -> Result<ObjId, i64> {
+    fn put_with_context(
+        &mut self,
+        ctx: &AutoMetaContext<'_>,
+        name: &str,
+        tags: &[(&str, &str)],
+        data: &[u8],
+        mode: PolicyMode,
+    ) -> Result<ObjId, i64> {
         match self {
-            Self::Disk(s) => s.put_named(name, tags, data),
-            Self::Ram(s) => s.put_named(name, tags, data),
+            Self::Disk(s) => s.put_with_context(ctx, name, tags, data, mode),
+            Self::Ram(s) => s.put_with_context(ctx, name, tags, data, mode),
         }
     }
 
-    fn append(&mut self, id: ObjId, data: &[u8]) -> Result<(), i64> {
+    fn append_with_ts(&mut self, id: ObjId, data: &[u8], now_ns: u64) -> Result<(), i64> {
         match self {
-            Self::Disk(s) => s.append(id, data),
-            Self::Ram(s) => s.append(id, data),
+            Self::Disk(s) => s.append_with_ts(id, data, now_ns),
+            Self::Ram(s) => s.append_with_ts(id, data, now_ns),
         }
     }
 
@@ -276,12 +340,52 @@ struct StagedPut {
     name: String,
     tags: Vec<(String, String)>,
     expected_len: usize,
+    strict_scoped: bool,
     data: Vec<u8>,
+}
+
+/// Authenticated peer identity bound to this SPSC channel.
+struct ClientIdentity {
+    owner: String,
+    tier: &'static str,
+    is_admin: bool,
+}
+
+impl ClientIdentity {
+    /// Resolves an authenticated [`AutoMetaContext`] for a write request.
+    ///
+    /// Non-admin clients NEVER control `owner` or `default_tier`; only an Admin peer
+    /// (such as the `init` supervisor) may stamp objects on behalf of a named service/owner.
+    fn resolve_auto_ctx<'a>(
+        &'a self,
+        requested_owner: Option<&'a str>,
+        default_space: Option<&'a str>,
+        now_ns: u64,
+    ) -> AutoMetaContext<'a> {
+        let owner = if self.is_admin {
+            match requested_owner {
+                Some(o) if !o.is_empty() => o,
+                _ => self.owner.as_str(),
+            }
+        } else {
+            self.owner.as_str()
+        };
+        let mut ctx = AutoMetaContext::new(owner, now_ns, self.tier, false);
+        if let Some(sp) = default_space
+            && !sp.is_empty()
+        {
+            ctx = ctx.with_space(sp);
+        }
+        ctx
+    }
 }
 
 struct StoreState {
     backend: Option<StoreBackend>,
     endpoint_cap: CapId,
+    clock_vdso: Option<&'static ClockVdsoPage>,
+    fallback_clock_ns: u64,
+    client: ClientIdentity,
     sealed_cache: Vec<SealedMapEntry>,
     staged_put: Option<StagedPut>,
     next_stage_id: u64,
@@ -290,6 +394,21 @@ struct StoreState {
 }
 
 impl StoreState {
+    /// Reads monotonic nanoseconds from the kernel-mapped read-only `ClockVdsoPage`,
+    /// falling back to a monotonic local counter if vDSO direct timing is unavailable.
+    fn now_ns(&mut self) -> u64 {
+        if let Some(vdso) = self.clock_vdso
+            && let Some(ns) = vdso.read_mono_ns()
+            && ns > 0
+        {
+            if ns > self.fallback_clock_ns {
+                self.fallback_clock_ns = ns;
+            }
+            return ns;
+        }
+        self.fallback_clock_ns = self.fallback_clock_ns.saturating_add(1);
+        self.fallback_clock_ns
+    }
     fn revoke_cap(&mut self, sys: &mut SystemRing, cap: CapId) {
         let _ = sys.submit_sync(Sqe {
             opcode: opcode::OP_CAP_REVOKE,
@@ -476,7 +595,7 @@ fn write_describe(dst: &mut [u8], state: &StoreState) -> usize {
     w.write_str(STORE_SVC_PROTOCOL);
     w.write_str("\n");
     w.write_str(
-        "ops      : INFO(1) GET(2) PUT(3) QUERY(4) SEAL(5) DELETE(6) SNAP_CREATE(7) SNAP_LIST(8) ROLLBACK(9) MAP_SEALED(10) SHUTDOWN(11) APPEND(12) TAG_EDIT(13) GET_CHUNK(14) PUT_BEGIN(15) PUT_CHUNK(16) PUT_COMMIT(17) UNSEAL(18) DESCRIBE(65535)\n",
+        "ops      : INFO(1) GET(2) PUT(3) QUERY(4) SEAL(5) DELETE(6) SNAP_CREATE(7) SNAP_LIST(8) ROLLBACK(9) MAP_SEALED(10) SHUTDOWN(11) APPEND(12) TAG_EDIT(13) GET_CHUNK(14) PUT_BEGIN(15) PUT_CHUNK(16) PUT_COMMIT(17) UNSEAL(18) PUT_SCOPED(19) GET_SCOPED(20) GET_BY_ID(21) META_BY_ID(22) DELETE_BY_ID(23) FIND_AMBIGUOUS(24) DESCRIBE(65535)\n",
     );
     if let Some(backend) = state.backend.as_ref() {
         let stats = backend.stats();
@@ -560,12 +679,31 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
     }
 
-    // 3. Open VirtIO-Blk disk 2 or fall back cleanly to an in-memory CairnStore volume.
+    // 3. Map the kernel read-only ClockVdsoPage for zero-syscall monotonic timestamps.
+    let clock_vdso: Option<&'static ClockVdsoPage> =
+        match sys.submit_sync(sqe_clock_vdso_map(0, bump_ud(&mut next_ud))) {
+            Ok(cqe) if cqe.result >= 0 && cqe.aux64 != 0 => {
+                Some(unsafe { &*(cqe.aux64 as *const ClockVdsoPage) })
+            }
+            _ => None,
+        };
+
+    // 4. Open VirtIO-Blk disk 2 or fall back cleanly to an in-memory CairnStore volume.
     let backend = open_store_backend(&mut sys, &mut next_ud);
+
+    // Bootstrap SPSC peer is the system supervisor (`init`, Admin tier).
+    let client = ClientIdentity {
+        owner: String::from("system"),
+        tier: "admin",
+        is_admin: true,
+    };
 
     let mut state = StoreState {
         backend,
         endpoint_cap: CapId(boot.cap_endpoint_cap),
+        clock_vdso,
+        fallback_clock_ns: 0,
+        client,
         sealed_cache: Vec::new(),
         staged_put: None,
         next_stage_id: 1,
@@ -594,7 +732,10 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             | store_svc_op::APPEND
             | store_svc_op::TAG_EDIT
             | store_svc_op::GET_CHUNK
-            | store_svc_op::PUT_BEGIN => {
+            | store_svc_op::PUT_BEGIN
+            | store_svc_op::PUT_SCOPED
+            | store_svc_op::GET_SCOPED
+            | store_svc_op::FIND_AMBIGUOUS => {
                 RpcServer::acquire_slab_range(slab, inflight, sqe, true)
             }
             store_svc_op::PUT_CHUNK => {
@@ -718,12 +859,25 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                 }
                                 match (ok, r.read_bytes16()) {
                                     (true, Some(data)) => {
+                                        let now_ns = st.now_ns();
+                                        let req_owner = tags
+                                            .iter()
+                                            .rev()
+                                            .find(|(k, _)| k == "owner")
+                                            .map(|(_, v)| v.as_str());
+                                        let ctx = st.client.resolve_auto_ctx(req_owner, None, now_ns);
                                         let tag_refs: Vec<(&str, &str)> = tags
                                             .iter()
                                             .map(|(k, v)| (k.as_str(), v.as_str()))
                                             .collect();
                                         let put_res = match st.backend.as_mut() {
-                                            Some(b) => b.put_named(name, &tag_refs, data),
+                                            Some(b) => b.put_with_context(
+                                                &ctx,
+                                                name,
+                                                &tag_refs,
+                                                data,
+                                                PolicyMode::LegacyCompat,
+                                            ),
                                             None => Err(errno::ERR_INVAL),
                                         };
                                         match put_res {
@@ -1058,11 +1212,12 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                             .slab()
                             .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
                             .map(<[u8]>::to_vec);
+                        let now_ns = st.now_ns();
                         let res = match req.as_deref().and_then(decode_append_req) {
                             Some((name, data)) => match st.backend.as_mut() {
                                 Some(b) => b
                                     .resolve_id(name)
-                                    .and_then(|id| b.append(id, data))
+                                    .and_then(|id| b.append_with_ts(id, data, now_ns))
                                     .err()
                                     .unwrap_or(errno::OK),
                                 None => errno::ERR_INVAL,
@@ -1113,6 +1268,15 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                     }
                                 }
                                 if !ok {
+                                    Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                                } else if adds.iter().any(|(k, _)| is_reserved_sys_key(k))
+                                    || rems.iter().any(|(k, _)| is_reserved_sys_key(k))
+                                {
+                                    Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+                                } else if adds
+                                    .iter()
+                                    .any(|(k, v)| k == "space" && !is_valid_space(v))
+                                {
                                     Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
                                 } else if let Some(b) = st.backend.as_mut() {
                                     let edit_res: Result<Vec<(String, String)>, i64> = (|| {
@@ -1305,6 +1469,9 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                             name: String::from(name),
                                             tags,
                                             expected_len,
+                                            strict_scoped: (sqe.args[1]
+                                                & PUT_BEGIN_FLAG_SCOPED_STRICT)
+                                                != 0,
                                             data: Vec::with_capacity(prealloc),
                                         });
                                         Cqe::simple(sqe.user_data, stage_id as i64, 0)
@@ -1359,13 +1526,32 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                 && (staged.expected_len == 0
                                     || staged.data.len() == staged.expected_len) =>
                         {
+                            let now_ns = st.now_ns();
+                            let req_owner = staged
+                                .tags
+                                .iter()
+                                .rev()
+                                .find(|(k, _)| k == "owner")
+                                .map(|(_, v)| v.as_str());
+                            let ctx = st.client.resolve_auto_ctx(req_owner, None, now_ns);
                             let tag_refs: Vec<(&str, &str)> = staged
                                 .tags
                                 .iter()
                                 .map(|(k, v)| (k.as_str(), v.as_str()))
                                 .collect();
+                            let mode = if staged.strict_scoped {
+                                PolicyMode::Strict
+                            } else {
+                                PolicyMode::LegacyCompat
+                            };
                             let res = match st.backend.as_mut() {
-                                Some(b) => b.put_named(&staged.name, &tag_refs, &staged.data),
+                                Some(b) => b.put_with_context(
+                                    &ctx,
+                                    &staged.name,
+                                    &tag_refs,
+                                    &staged.data,
+                                    mode,
+                                ),
                                 None => Err(errno::ERR_INVAL),
                             };
                             match res {
@@ -1375,6 +1561,328 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                         }
                         _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
                     }
+                }
+
+                store_svc_op::PUT_SCOPED => {
+                    let cqe = if err != errno::OK {
+                        Cqe::simple(sqe.user_data, err, 0)
+                    } else {
+                        let req = srv
+                            .slab()
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .map(<[u8]>::to_vec);
+                        match req.as_deref().and_then(decode_scoped_put_req_header) {
+                            Some((owner, space, kind, name, tag_count, mut r)) => {
+                                let mut tags: Vec<(String, String)> = Vec::new();
+                                let mut ok = true;
+                                for _ in 0..tag_count {
+                                    if let Some((k, v)) = decode_kv_pair(&mut r) {
+                                        tags.push((String::from(k), String::from(v)));
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                match (ok, r.read_bytes16()) {
+                                    (true, Some(data)) => {
+                                        let now_ns = st.now_ns();
+                                        let space_opt = if space.is_empty() { None } else { Some(space) };
+                                        let ctx = st.client.resolve_auto_ctx(
+                                            if owner.is_empty() { None } else { Some(owner) },
+                                            space_opt,
+                                            now_ns,
+                                        );
+                                        let mut tag_refs: Vec<(&str, &str)> = tags
+                                            .iter()
+                                            .filter(|(k, _)| {
+                                                (kind.is_empty() || k != "kind")
+                                                    && (space_opt.is_none() || k != "space")
+                                            })
+                                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                                            .collect();
+                                        if !kind.is_empty() {
+                                            tag_refs.push(("kind", kind));
+                                        }
+                                        if let Some(sp) = space_opt {
+                                            tag_refs.push(("space", sp));
+                                        }
+                                        let put_res = match st.backend.as_mut() {
+                                            Some(b) => b.put_with_context(
+                                                &ctx,
+                                                name,
+                                                &tag_refs,
+                                                data,
+                                                PolicyMode::Strict,
+                                            ),
+                                            None => Err(errno::ERR_INVAL),
+                                        };
+                                        match put_res {
+                                            Ok(id) => Cqe::simple(sqe.user_data, id as i64, 0),
+                                            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                        }
+                                    }
+                                    _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                                }
+                            }
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        }
+                    };
+                    if err == errno::OK {
+                        let _ = srv.release_slot(sqe.slot_idx);
+                    }
+                    cqe
+                }
+
+                store_svc_op::GET_SCOPED => {
+                    let cqe = if err != errno::OK {
+                        Cqe::simple(sqe.user_data, err, 0)
+                    } else {
+                        let req = srv
+                            .slab()
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .map(<[u8]>::to_vec);
+                        match req.as_deref().and_then(decode_scoped_key_req) {
+                            Some((owner, space, kind, name)) => {
+                                let eff_owner = if owner.is_empty() {
+                                    st.client.owner.as_str()
+                                } else {
+                                    owner
+                                };
+                                let space_opt = if space.is_empty() { None } else { Some(space) };
+                                let max_resp = (sqe.args[0] as usize).min(slot_size);
+                                let read_res = match st.backend.as_mut() {
+                                    Some(b) => b
+                                        .resolve_scoped(eff_owner, space_opt, kind, name)
+                                        .and_then(|id| b.read_all(id)),
+                                    None => Err(errno::ERR_INVAL),
+                                };
+                                match read_res {
+                                    Ok(data) => {
+                                        let copy_len = data.len().min(max_resp);
+                                        if copy_len == 0
+                                            || srv.slab_mut().write_from(
+                                                STORE_RESP_SLOT_IDX,
+                                                0,
+                                                &data[..copy_len],
+                                            )
+                                        {
+                                            Cqe::slab(
+                                                sqe.user_data,
+                                                copy_len as i64,
+                                                0,
+                                                sqe.slab_slot,
+                                                sqe.slab_gen,
+                                                STORE_RESP_SLOT_IDX,
+                                                data.len().min(u32::MAX as usize) as u32,
+                                            )
+                                        } else {
+                                            Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                                        }
+                                    }
+                                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                }
+                            }
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        }
+                    };
+                    if err == errno::OK {
+                        let _ = srv.release_slot(sqe.slot_idx);
+                    }
+                    cqe
+                }
+
+                store_svc_op::GET_BY_ID => {
+                    let id = sqe.args[0];
+                    let offset = sqe.args[1];
+                    let max_resp = if sqe.args[2] == 0 {
+                        slot_size
+                    } else {
+                        (sqe.args[2] as usize).min(slot_size)
+                    };
+                    let meta_res = match st.backend.as_ref() {
+                        Some(b) => b.meta(id).map(|m| m.size),
+                        None => Err(errno::ERR_INVAL),
+                    };
+                    match meta_res {
+                        Ok(total_size) => {
+                            let total_u32 = total_size.min(u32::MAX as u64) as u32;
+                            let avail = total_size.saturating_sub(offset) as usize;
+                            let want = avail.min(max_resp);
+                            if want == 0 {
+                                Cqe::slab(
+                                    sqe.user_data,
+                                    0,
+                                    0,
+                                    srv.slab().slab_slot(),
+                                    srv.slab().slab_gen(),
+                                    STORE_RESP_SLOT_IDX,
+                                    total_u32,
+                                )
+                            } else {
+                                let slab_slot = srv.slab().slab_slot();
+                                let slab_gen = srv.slab().slab_gen();
+                                match (
+                                    st.backend.as_mut(),
+                                    srv.slab_mut().slot_slice_mut(
+                                        STORE_RESP_SLOT_IDX,
+                                        0,
+                                        want as u32,
+                                    ),
+                                ) {
+                                    (Some(b), Some(dst)) => match b.read_at(id, offset, dst) {
+                                        Ok(n) => Cqe::slab(
+                                            sqe.user_data,
+                                            n as i64,
+                                            0,
+                                            slab_slot,
+                                            slab_gen,
+                                            STORE_RESP_SLOT_IDX,
+                                            total_u32,
+                                        ),
+                                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                    },
+                                    _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                                }
+                            }
+                        }
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    }
+                }
+
+                store_svc_op::META_BY_ID => {
+                    let id = sqe.args[0];
+                    let max_resp = if sqe.args[1] == 0 {
+                        slot_size
+                    } else {
+                        (sqe.args[1] as usize).min(slot_size)
+                    };
+                    if max_resp < 8 {
+                        Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                    } else if let Some(b) = st.backend.as_ref() {
+                        match b.meta(id) {
+                            Ok(o) => {
+                                let name_owned = o
+                                    .name()
+                                    .map(String::from)
+                                    .unwrap_or_else(|| alloc::format!("#{}", o.id));
+                                let tag_refs: Vec<(&str, &str)> = o
+                                    .tags
+                                    .iter()
+                                    .map(|t| (t.key.as_str(), t.val.as_str()))
+                                    .collect();
+                                let mut out = vec![0u8; max_resp];
+                                let mut w = WireWriter::new(&mut out);
+                                if encode_obj_record(
+                                    &mut w,
+                                    o.id,
+                                    &name_owned,
+                                    o.size,
+                                    o.generation,
+                                    o.sealed,
+                                    &tag_refs,
+                                ) {
+                                    let len = w.finish();
+                                    let slab_slot = srv.slab().slab_slot();
+                                    let slab_gen = srv.slab().slab_gen();
+                                    if srv.slab_mut().write_from(
+                                        STORE_RESP_SLOT_IDX,
+                                        0,
+                                        &out[..len],
+                                    ) {
+                                        Cqe::slab(
+                                            sqe.user_data,
+                                            len as i64,
+                                            0,
+                                            slab_slot,
+                                            slab_gen,
+                                            STORE_RESP_SLOT_IDX,
+                                            0,
+                                        )
+                                    } else {
+                                        Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                                    }
+                                } else {
+                                    Cqe::simple(sqe.user_data, errno::ERR_OVERFLOW, 0)
+                                }
+                            }
+                            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                        }
+                    } else {
+                        Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                    }
+                }
+
+                store_svc_op::DELETE_BY_ID => {
+                    let id = sqe.args[0];
+                    let res = match st.backend.as_mut() {
+                        Some(b) => b.delete(id).err().unwrap_or(errno::OK),
+                        None => errno::ERR_INVAL,
+                    };
+                    Cqe::simple(sqe.user_data, res, 0)
+                }
+
+                store_svc_op::FIND_AMBIGUOUS => {
+                    let cqe = if err != errno::OK {
+                        Cqe::simple(sqe.user_data, err, 0)
+                    } else {
+                        let req = srv
+                            .slab()
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .map(<[u8]>::to_vec);
+                        match req.as_deref().and_then(decode_name_req) {
+                            Some(name) => {
+                                if let Some(b) = st.backend.as_ref() {
+                                    let candidates = b.find_candidates_by_name(name);
+                                    let total_matches =
+                                        candidates.len().min(u32::MAX as usize) as u32;
+                                    let max_resp = (sqe.args[0] as usize).clamp(2, slot_size);
+                                    let mut out = vec![0u8; max_resp];
+                                    let mut w = WireWriter::new(&mut out);
+                                    let _ = w.write_u16(0);
+                                    let mut count = 0u16;
+                                    for c in &candidates {
+                                        if !encode_candidate_record(
+                                            &mut w,
+                                            c.id,
+                                            &c.owner,
+                                            &c.space,
+                                            &c.kind,
+                                            &c.name,
+                                        ) {
+                                            break;
+                                        }
+                                        count = count.saturating_add(1);
+                                    }
+                                    let _ = w.patch_u16(0, count);
+                                    let len = w.finish();
+                                    if srv.slab_mut().write_from(
+                                        STORE_RESP_SLOT_IDX,
+                                        0,
+                                        &out[..len],
+                                    ) {
+                                        Cqe::slab(
+                                            sqe.user_data,
+                                            len as i64,
+                                            0,
+                                            sqe.slab_slot,
+                                            sqe.slab_gen,
+                                            STORE_RESP_SLOT_IDX,
+                                            total_matches,
+                                        )
+                                    } else {
+                                        Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                                    }
+                                } else {
+                                    Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                                }
+                            }
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        }
+                    };
+                    if err == errno::OK {
+                        let _ = srv.release_slot(sqe.slot_idx);
+                    }
+                    cqe
                 }
 
                 SVC_OP_DESCRIBE => {

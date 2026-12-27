@@ -22,17 +22,18 @@ use cairn_test::{
 
 use super::{DiscoveredEnv, spawn_elf_from_initrd};
 use crate::supervisor::{
-    ensure_dma_buffer_at, ensure_kmsg_mapped, ensure_sys_telemetry_mapped,
+    create_endpoint, create_producer_ring, ensure_dma_buffer_at, ensure_kmsg_mapped,
+    ensure_sys_telemetry_mapped, unmap_peer_ring,
 };
 use crate::{
-    BLK2_BAR_VA, BLK2_DMA_VA, BLK2_IOVA, CAP_CDT_CHILD, CAP_CDT_GRANDCHILD, CAP_CDT_PARENT,
-    CAP_CDT_SCRATCH, CAP_DAG_QUOTA_A, CAP_DAG_QUOTA_B, CAP_ESCROW_RECV_SLOT,
+    BLK_SVC_RING_VA, BLK2_BAR_VA, BLK2_DMA_VA, BLK2_IOVA, CAP_CDT_CHILD, CAP_CDT_GRANDCHILD,
+    CAP_CDT_PARENT, CAP_CDT_SCRATCH, CAP_DAG_QUOTA_A, CAP_DAG_QUOTA_B, CAP_ESCROW_RECV_SLOT,
     CAP_FAULT_PROBE_QUOTA, CAP_PING_QUOTA, CAP_PONG_QUOTA, CAP_QSBR_CHURN_QUOTA,
     CAP_QUOTA_OVERFLOW, CAP_QUOTA_SMALL, CAP_SMP_PROBE_A_QUOTA, CAP_SMP_PROBE_B_QUOTA,
     CHILD_DOMAIN_QUOTA_BYTES, FAIL_MARKER_MASK, FAIL_MARKER_PREFIX, FAULT_PROBE_PAGER_VA,
-    FAULT_PROBE_SUCCESS_MARKER, INIT_FLIGHT_RECORDER_VA, INIT_TELEMETRY_VA, IPC_PAIR_GROUP,
-    MAX_BOOT_MODULES, MAX_FAULT_POLL_ITERS, MAX_IPC_POLL_ITERS, MAX_SQPOLL_SPIN_ITERS,
-    PAGER_COOKIE, PING_SUCCESS_MARKER, PONG_SUCCESS_MARKER, PROBE_TELEMETRY_VA, RING_TAP_BASE_VA,
+    FAULT_PROBE_SUCCESS_MARKER, INIT_FLIGHT_RECORDER_VA, INIT_TELEMETRY_VA, MAX_BOOT_MODULES,
+    MAX_FAULT_POLL_ITERS, MAX_IPC_POLL_ITERS, MAX_SQPOLL_SPIN_ITERS, PAGER_COOKIE,
+    PING_SUCCESS_MARKER, PONG_SUCCESS_MARKER, PROBE_TELEMETRY_VA, RING_TAP_BASE_VA,
     SMP_PROBE_SUCCESS_MARKER, SQPOLL_BATCH_LEN, SQPOLL_UD_BASE, TEST_SLAB_VA, bump_ud,
     submit_checked,
 };
@@ -195,17 +196,23 @@ pub(super) fn test_zero_copy_spsc_ipc_ping_pong(
     };
     cairn_check_eq!(qq, CAP_PONG_QUOTA, "unexpected pong quota slot");
 
+    let (ep_cap, _ep_id) = {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        create_endpoint(sys, next_ud).map_err(|_| "OP_ENDPOINT_CREATE(ping-pong) failed")?
+    };
+
     let ping_cap = match spawn_elf_from_initrd(
         ctx,
         archive,
         "ping.elf",
         CAP_PING_QUOTA,
         TrustTier::User,
-        IPC_PAIR_GROUP,
+        ep_cap,
         spawn_role::IPC_PRODUCER,
     ) {
         Ok(cap) => cap,
         Err(e) => {
+            let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
             let _ = ctx.cap_revoke(CAP_PING_QUOTA, sqe_flags::FORCE_CASCADE);
             let _ = ctx.cap_revoke(CAP_PONG_QUOTA, sqe_flags::FORCE_CASCADE);
             return Err(e);
@@ -218,12 +225,13 @@ pub(super) fn test_zero_copy_spsc_ipc_ping_pong(
         "pong.elf",
         CAP_PONG_QUOTA,
         TrustTier::User,
-        IPC_PAIR_GROUP,
+        ep_cap,
         spawn_role::IPC_CONSUMER,
     ) {
         Ok(cap) => cap,
         Err(e) => {
             let _ = ctx.cap_revoke(ping_cap, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
             let _ = ctx.cap_revoke(CAP_PING_QUOTA, sqe_flags::FORCE_CASCADE);
             let _ = ctx.cap_revoke(CAP_PONG_QUOTA, sqe_flags::FORCE_CASCADE);
             return Err(e);
@@ -288,6 +296,7 @@ pub(super) fn test_zero_copy_spsc_ipc_ping_pong(
 
     let r_ping = ctx.cap_revoke(ping_cap, sqe_flags::FORCE_CASCADE);
     let r_pong = ctx.cap_revoke(pong_cap, sqe_flags::FORCE_CASCADE);
+    let r_ep = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
     let r_pq = ctx.cap_revoke(CAP_PING_QUOTA, sqe_flags::FORCE_CASCADE);
     let r_qq = ctx.cap_revoke(CAP_PONG_QUOTA, sqe_flags::FORCE_CASCADE);
 
@@ -303,6 +312,10 @@ pub(super) fn test_zero_copy_spsc_ipc_ping_pong(
     cairn_check!(
         matches!(r_pong, Ok(n) if n >= 1),
         "revoking pong domain failed"
+    );
+    cairn_check!(
+        matches!(r_ep, Ok(n) if n >= 1),
+        "revoking ping-pong endpoint failed"
     );
     cairn_check!(
         matches!(r_pq, Ok(n) if n >= 1),
@@ -390,7 +403,7 @@ pub(super) fn test_op_fault_demand_zero_and_pager_ring(
         "fault-probe.elf",
         CAP_FAULT_PROBE_QUOTA,
         TrustTier::User,
-        0,
+        CapId::INVALID,
         spawn_role::STANDALONE,
     ) {
         Ok(cap) => cap,
@@ -491,7 +504,7 @@ pub(super) fn test_dag_park_wait_and_deadlock_watchdog(
         "fault-probe.elf",
         CAP_DAG_QUOTA_A,
         TrustTier::User,
-        0,
+        CapId::INVALID,
         spawn_role::STANDALONE,
     ) {
         Ok(cap) => cap,
@@ -508,7 +521,7 @@ pub(super) fn test_dag_park_wait_and_deadlock_watchdog(
         "fault-probe.elf",
         CAP_DAG_QUOTA_B,
         TrustTier::User,
-        0,
+        CapId::INVALID,
         spawn_role::STANDALONE,
     ) {
         Ok(cap) => cap,
@@ -605,22 +618,45 @@ pub(super) fn test_telemetry_flight_recorder_and_ring_tap(
         "expected >= 1 valid non-zero FlightRecord from read_next"
     );
 
-    ctx.ring_tap_attach(IPC_PAIR_GROUP, RING_TAP_BASE_VA, 0)
-        .map_err(|_| "OP_RING_TAP_ATTACH(strict) failed")?;
+    let (_prod, _slab, db_cap, ep_cap, _ep_id) = {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        create_producer_ring(sys, next_ud, BLK_SVC_RING_VA)
+            .map_err(|_| "create_producer_ring(ring_tap test) failed")?
+    };
 
-    for page in 0..4usize {
-        let ptr = (RING_TAP_BASE_VA as usize + page * PAGE_SIZE) as *const u32;
-        let word = unsafe { core::ptr::read_volatile(ptr) };
-        let _ = black_box(word);
+    let tap_res: Result<(), &'static str> = (|| {
+        ctx.ring_tap_attach(ep_cap, RING_TAP_BASE_VA, 0)
+            .map_err(|_| "OP_RING_TAP_ATTACH(strict) failed")?;
+
+        for page in 0..4usize {
+            let ptr = (RING_TAP_BASE_VA as usize + page * PAGE_SIZE) as *const u32;
+            let word = unsafe { core::ptr::read_volatile(ptr) };
+            let _ = black_box(word);
+        }
+
+        ctx.ring_tap_detach(ep_cap)
+            .map_err(|_| "OP_RING_TAP_DETACH(strict) failed")?;
+
+        ctx.ring_tap_attach(ep_cap, RING_TAP_BASE_VA, sqe_flags::TAP_RESYNC_MODE)
+            .map_err(|_| "OP_RING_TAP_ATTACH(TAP_RESYNC_MODE) failed")?;
+        ctx.ring_tap_detach(ep_cap)
+            .map_err(|_| "OP_RING_TAP_DETACH(TAP_RESYNC_MODE) failed")?;
+        Ok(())
+    })();
+
+    let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+    let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+    {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        unmap_peer_ring(sys, next_ud, BLK_SVC_RING_VA);
     }
+    tap_res?;
 
-    ctx.ring_tap_detach(IPC_PAIR_GROUP)
-        .map_err(|_| "OP_RING_TAP_DETACH(strict) failed")?;
-
-    ctx.ring_tap_attach(IPC_PAIR_GROUP, RING_TAP_BASE_VA, sqe_flags::TAP_RESYNC_MODE)
-        .map_err(|_| "OP_RING_TAP_ATTACH(TAP_RESYNC_MODE) failed")?;
-    ctx.ring_tap_detach(IPC_PAIR_GROUP)
-        .map_err(|_| "OP_RING_TAP_DETACH(TAP_RESYNC_MODE) failed")?;
+    // Verify revoked Endpoint capability is rejected by OP_RING_TAP_ATTACH.
+    cairn_check!(
+        ctx.ring_tap_attach(ep_cap, RING_TAP_BASE_VA, 0).is_err(),
+        "OP_RING_TAP_ATTACH on revoked Endpoint must fail"
+    );
 
     Ok(())
 }
@@ -947,7 +983,7 @@ pub(super) fn test_fpu_simd_and_tls_isolation_and_multi_vcore_smp(
         "smp-probe.elf",
         CAP_SMP_PROBE_A_QUOTA,
         TrustTier::User,
-        0,
+        CapId::INVALID,
         spawn_role::STANDALONE,
     ) {
         Ok(cap) => cap,
@@ -964,7 +1000,7 @@ pub(super) fn test_fpu_simd_and_tls_isolation_and_multi_vcore_smp(
         "smp-probe.elf",
         CAP_SMP_PROBE_B_QUOTA,
         TrustTier::User,
-        0,
+        CapId::INVALID,
         spawn_role::STANDALONE,
     ) {
         Ok(cap) => cap,
@@ -1358,7 +1394,7 @@ pub(super) fn test_first_class_slab_qsbr_reclaim_and_va_hardening(
             "fault-probe.elf",
             CAP_QSBR_CHURN_QUOTA,
             TrustTier::User,
-            0,
+            CapId::INVALID,
             spawn_role::STANDALONE,
         ) {
             Ok(cap) => cap,

@@ -12,12 +12,9 @@ use cairn_test::{
     sqe_inspect_domain, sqe_quota_split,
 };
 
-use super::rings::{attach_producer_ring, unmap_blk_svc_ring, unmap_peer_ring};
+use super::rings::{create_producer_ring, unmap_blk_svc_ring, unmap_peer_ring};
 use crate::sh_host::InitShellHost;
-use crate::{
-    BLK_SVC_IPC_GROUP, BLK_SVC_RING_VA, BROKER_IPC_GROUP, CHILD_DOMAIN_QUOTA_BYTES,
-    FB_SVC_IPC_GROUP, NET_SVC_IPC_GROUP, STORE_SVC_IPC_GROUP, TTY_SVC_IPC_GROUP, TTY_SVC_RING_VA,
-};
+use crate::{BLK_SVC_RING_VA, CHILD_DOMAIN_QUOTA_BYTES, TTY_SVC_RING_VA};
 
 impl InitShellHost {
     pub(crate) fn describe_blk_svc_live(&mut self) -> Result<String, i64> {
@@ -30,9 +27,9 @@ impl InitShellHost {
         let elf_bytes = self.archive.find("blk-svc.elf").ok_or(errno::ERR_INVAL)?;
         let quota_slot = self.alloc_shell_quota_slot()?;
 
-        let (prod, slab, db_cap) = {
+        let (prod, slab, db_cap, ep_cap, ep_id) = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            attach_producer_ring(sys, &mut self.next_ud, BLK_SVC_IPC_GROUP, BLK_SVC_RING_VA)?
+            create_producer_ring(sys, &mut self.next_ud, BLK_SVC_RING_VA)?
         };
 
         let ud_qs = self.alloc_ud();
@@ -42,6 +39,8 @@ impl InitShellHost {
             quota_slot,
             ud_qs,
         )) {
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
             let ud_db = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
             let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -52,7 +51,7 @@ impl InitShellHost {
         let cfg = SpawnConfig {
             quota_cap: quota_slot,
             trust_tier: TrustTier::System,
-            ipc_group: BLK_SVC_IPC_GROUP,
+            endpoint_cap: ep_cap,
             role: spawn_role::IPC_CONSUMER,
             loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
         };
@@ -65,6 +64,8 @@ impl InitShellHost {
             Err(e) => {
                 let ud_q = self.alloc_ud();
                 let _ = self.submit(sqe_cap_revoke(quota_slot, sqe_flags::FORCE_CASCADE, ud_q));
+                let ud_ep = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
                 let ud_db = self.alloc_ud();
                 let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
                 let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -84,7 +85,7 @@ impl InitShellHost {
                 let live =
                     core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
                 Ok(format!(
-                    "{}domain   : {dom_id} (ipc_group={BLK_SVC_IPC_GROUP}, tier=system)",
+                    "{}domain   : {dom_id} (endpoint={ep_id}, tier=system)",
                     live
                 ))
             })()
@@ -92,6 +93,8 @@ impl InitShellHost {
 
         let ud_dom = self.alloc_ud();
         let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_dom));
+        let ud_ep = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
         let ud_db = self.alloc_ud();
         let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
         let ud_q = self.alloc_ud();
@@ -108,9 +111,9 @@ impl InitShellHost {
         let elf_bytes = self.archive.find("tty-svc.elf").ok_or(errno::ERR_INVAL)?;
         let quota_slot = self.alloc_shell_quota_slot()?;
 
-        let (prod, slab, db_cap) = {
+        let (prod, slab, db_cap, ep_cap, ep_id) = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            attach_producer_ring(sys, &mut self.next_ud, TTY_SVC_IPC_GROUP, TTY_SVC_RING_VA)?
+            create_producer_ring(sys, &mut self.next_ud, TTY_SVC_RING_VA)?
         };
 
         let ud_qs = self.alloc_ud();
@@ -120,6 +123,8 @@ impl InitShellHost {
             quota_slot,
             ud_qs,
         )) {
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
             let ud_db = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
             let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -130,7 +135,7 @@ impl InitShellHost {
         let cfg = SpawnConfig {
             quota_cap: quota_slot,
             trust_tier: TrustTier::System,
-            ipc_group: TTY_SVC_IPC_GROUP,
+            endpoint_cap: ep_cap,
             role: spawn_role::IPC_CONSUMER,
             loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
         };
@@ -143,6 +148,8 @@ impl InitShellHost {
             Err(e) => {
                 let ud_q = self.alloc_ud();
                 let _ = self.submit(sqe_cap_revoke(quota_slot, sqe_flags::FORCE_CASCADE, ud_q));
+                let ud_ep = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
                 let ud_db = self.alloc_ud();
                 let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
                 let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -162,7 +169,7 @@ impl InitShellHost {
                 let live =
                     core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
                 Ok(format!(
-                    "{}domain   : {dom_id} (ipc_group={TTY_SVC_IPC_GROUP}, tier=system)",
+                    "{}domain   : {dom_id} (endpoint={ep_id}, tier=system)",
                     live
                 ))
             })()
@@ -170,6 +177,8 @@ impl InitShellHost {
 
         let ud_dom = self.alloc_ud();
         let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_dom));
+        let ud_ep = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
         let ud_db = self.alloc_ud();
         let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
         let ud_q = self.alloc_ud();
@@ -222,6 +231,7 @@ impl InitShellHost {
                 ))
             }
             "broker-svc" | "broker" => {
+                let ep_cap = self.broker_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 let Some((broker, dom_cap, _)) = self.broker.as_mut() else {
                     return Err(errno::ERR_INVAL);
                 };
@@ -237,19 +247,18 @@ impl InitShellHost {
                 let desc_len = broker.describe(sys, &mut desc_buf)?;
                 let live =
                     core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
-                let mut out = format!(
-                    "{live}domain   : {dom_id} (ipc_group={BROKER_IPC_GROUP}, tier=system)\n"
-                );
+                let mut out =
+                    format!("{live}domain   : {dom_id} (ep=@{ep_cap}, tier=system)\n");
                 let mut recs = [BrokerRecord::default(); 16];
                 if let Ok(count) = broker.list(sys, &mut recs) {
                     out.push_str("registered:\n");
                     for rec in &recs[..count] {
                         let _ = writeln!(
                             out,
-                            "  - {:<10} proto={:<18} group={} dom={}",
+                            "  - {:<10} proto={:<18} ep={} dom={}",
                             rec.name_str(),
                             rec.protocol_str(),
-                            rec.ipc_group,
+                            rec.endpoint_id,
                             rec.domain_id
                         );
                     }
@@ -257,6 +266,7 @@ impl InitShellHost {
                 Ok(out)
             }
             "tty0" | "tty-svc" => {
+                let ep_cap = self.tty_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 if let Some((tty, dom_cap, _)) = self.tty.as_mut() {
                     let dom_cap = *dom_cap;
                     let dom_id = self
@@ -271,7 +281,7 @@ impl InitShellHost {
                     let live = core::str::from_utf8(&desc_buf[..desc_len])
                         .map_err(|_| errno::ERR_INVAL)?;
                     return Ok(format!(
-                        "{live}domain   : {dom_id} (ipc_group={TTY_SVC_IPC_GROUP}, tier=system)"
+                        "{live}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
                     ));
                 }
                 self.describe_tty_svc_live()
@@ -299,6 +309,7 @@ impl InitShellHost {
                 ))
             }
             "store" | "store0" | "store-svc" | "cairn-store" => {
+                let ep_cap = self.store_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 if let Some((svc, dom_cap, _)) = self.store_svc.as_mut() {
                     let dom_cap = *dom_cap;
                     let dom_id = self
@@ -313,7 +324,7 @@ impl InitShellHost {
                     let live = core::str::from_utf8(&desc_buf[..desc_len])
                         .map_err(|_| errno::ERR_INVAL)?;
                     return Ok(format!(
-                        "{live}domain   : {dom_id} (ipc_group={STORE_SVC_IPC_GROUP}, tier=system)"
+                        "{live}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
                     ));
                 }
                 self.ensure_store()?;
@@ -327,6 +338,7 @@ impl InitShellHost {
                 ))
             }
             "fb0" | "fb-svc" => {
+                let ep_cap = self.fb_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 let Some((svc, dom_cap, _, _)) = self.fb_svc.as_mut() else {
                     return Err(errno::ERR_INVAL);
                 };
@@ -343,10 +355,11 @@ impl InitShellHost {
                 let live =
                     core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
                 Ok(format!(
-                    "{live}domain   : {dom_id} (ipc_group={FB_SVC_IPC_GROUP}, tier=system)"
+                    "{live}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
                 ))
             }
             "net0" | "net-svc" => {
+                let ep_cap = self.net_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 if let Some((svc, dom_cap, _)) = self.net_svc.as_mut() {
                     let dom_cap = *dom_cap;
                     let dom_id = self
@@ -361,7 +374,7 @@ impl InitShellHost {
                     let live = core::str::from_utf8(&desc_buf[..desc_len])
                         .map_err(|_| errno::ERR_INVAL)?;
                     return Ok(format!(
-                        "{live}domain   : {dom_id} (ipc_group={NET_SVC_IPC_GROUP}, tier=system)"
+                        "{live}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
                     ));
                 }
                 let info = self.net_info()?;

@@ -38,6 +38,7 @@ extern crate std;
 /// capability via a shared `BufferSlab` slice without prior protocol knowledge.
 pub const SVC_OP_DESCRIBE: u16 = 0xFFFF;
 
+#[cfg(feature = "alloc")]
 pub mod blk;
 pub mod broker;
 pub mod fb;
@@ -52,6 +53,7 @@ pub mod usb;
 pub mod vault;
 pub mod wire;
 
+#[cfg(feature = "alloc")]
 pub use blk::{
     BLK_SVC_SHUTDOWN_MARKER, BlkServiceClient, RemoteBlockDevice, blk_op,
 };
@@ -61,9 +63,9 @@ pub use broker::{
 };
 pub use net::{
     HTTP_FLAG_INSECURE, HTTP_FLAG_TLS, MAX_NET_CLIENTS, NET_CLIENT_CHILD_STRIDE,
-    NET_CLIENT_CHILD_VA, NET_CLIENT_IPC_GROUP_BASE, NET_CLIENT_SLAB_SLOT_SIZE, NET_INFO_SIZE,
-    NET_READINESS_MAGIC, NET_READINESS_WORDS, NET_SVC_SHUTDOWN_MARKER, NetInfo, NetReadinessPage,
-    NetServiceClient, TcpAccepted, UDP_RECV_HEADER_SIZE, UdpRecvHeader, net_op,
+    NET_CLIENT_CHILD_VA, NET_CLIENT_SLAB_SLOT_SIZE, NET_INFO_SIZE, NET_READINESS_MAGIC,
+    NET_READINESS_WORDS, NET_SVC_SHUTDOWN_MARKER, NetInfo, NetReadinessPage, NetServiceClient,
+    TcpAccepted, UDP_RECV_HEADER_SIZE, UdpRecvHeader, net_op,
 };
 pub use proc::{
     LAUNCH_FLAG_HAS_PROPS, LAUNCH_FLAG_INTERACTIVE, LAUNCH_MAGIC, LAUNCH_MAX_ARGS,

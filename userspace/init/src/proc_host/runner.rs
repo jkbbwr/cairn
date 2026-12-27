@@ -24,10 +24,10 @@ use cairn_test::{
 
 use super::dispatch::dispatch_proc_sqe;
 use super::io_trait::{EscrowGrantReq, ProcCaps, ProcIo, ProcRunResult};
-use crate::supervisor::{attach_consumer_ring, unmap_peer_ring};
+use crate::supervisor::{create_consumer_ring, unmap_peer_ring};
 use crate::{
-    CAP_EXEC_ENDPOINT, CHILD_DOMAIN_QUOTA_BYTES, EXEC_IPC_GROUP, EXEC_RING_VA, FAIL_MARKER_MASK,
-    FAIL_MARKER_PREFIX, MAX_IPC_POLL_ITERS, SUCCESS_MARKER_MASK, SUCCESS_MARKER_PREFIX, bump_ud,
+    CHILD_DOMAIN_QUOTA_BYTES, EXEC_RING_VA, FAIL_MARKER_MASK, FAIL_MARKER_PREFIX,
+    MAX_IPC_POLL_ITERS, SUCCESS_MARKER_MASK, SUCCESS_MARKER_PREFIX, bump_ud,
     proportional_child_quota, submit_checked,
 };
 
@@ -185,9 +185,7 @@ pub(crate) fn run_proc_program_with_props<IO: ProcIo>(
         tier,
         interactive,
         caps,
-        EXEC_IPC_GROUP,
         EXEC_RING_VA,
-        CAP_EXEC_ENDPOINT,
         io,
     )
 }
@@ -204,13 +202,11 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
     tier: TrustTier,
     interactive: bool,
     caps: ProcCaps,
-    ipc_group: u32,
     ring_va: u64,
-    endpoint_cap: CapId,
     io: &mut IO,
 ) -> Result<ProcRunResult, i64> {
-    let (mut peer_cons, mut slab, db_cap) =
-        attach_consumer_ring(sys, next_ud, ipc_group, ring_va, endpoint_cap)?;
+    let (mut peer_cons, mut slab, db_cap, endpoint_cap, _ep_id) =
+        create_consumer_ring(sys, next_ud, ring_va)?;
 
     let cleanup_ring_and_ep =
         |sys: &mut SystemRing, next_ud: &mut u64, db_cap: CapId, grants: &[LaunchGrant]| {
@@ -222,12 +218,11 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
                     ..Sqe::default()
                 });
             }
-            let _ = sys.submit_sync(Sqe {
-                opcode: opcode::OP_CAP_CLOSE,
-                cap_or_grant: endpoint_cap.raw(),
-                user_data: bump_ud(next_ud),
-                ..Sqe::default()
-            });
+            let _ = sys.submit_sync(sqe_cap_revoke(
+                endpoint_cap,
+                sqe_flags::FORCE_CASCADE,
+                bump_ud(next_ud),
+            ));
             let _ = sys.submit_sync(sqe_cap_revoke(
                 db_cap,
                 sqe_flags::FORCE_CASCADE,
@@ -309,8 +304,13 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
             bump_ud(next_ud),
         ),
     ) {
-        if let Some((_, net_slot)) = direct_net {
+        if let Some((net_ep_cap, net_slot)) = direct_net {
             io.detach_direct_net_client(sys, net_slot);
+            let _ = sys.submit_sync(sqe_cap_revoke(
+                net_ep_cap,
+                sqe_flags::FORCE_CASCADE,
+                bump_ud(next_ud),
+            ));
         }
         cleanup_ring_and_ep(sys, next_ud, db_cap, &staged_grants);
         return Err(e);
@@ -319,7 +319,7 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
     let cfg = SpawnConfig {
         quota_cap,
         trust_tier: tier,
-        ipc_group,
+        endpoint_cap,
         role: spawn_role::IPC_PRODUCER,
         loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
     };
@@ -329,13 +329,13 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
         cfg,
         next_ud,
         |sys, next_ud, child_dom_cap| {
-            if let Some((net_group_id, _)) = direct_net {
+            if let Some((net_ep_cap, _)) = direct_net {
                 if let Ok(cqe) = submit_checked(
                     sys,
                     Sqe {
                         opcode: opcode::OP_RING_CREATE,
                         flags: sqe_flags::RING_CREATE_RESET | sqe_flags::RING_CREATE_TARGET_CHILD,
-                        cap_or_grant: net_group_id,
+                        cap_or_grant: net_ep_cap.raw(),
                         user_data: bump_ud(next_ud),
                         args: [
                             NET_CLIENT_CHILD_VA,
@@ -396,8 +396,13 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
     ) {
         Ok(v) => v,
         Err(e) => {
-            if let Some((_, net_slot)) = direct_net {
+            if let Some((net_ep_cap, net_slot)) = direct_net {
                 io.detach_direct_net_client(sys, net_slot);
+                let _ = sys.submit_sync(sqe_cap_revoke(
+                    net_ep_cap,
+                    sqe_flags::FORCE_CASCADE,
+                    bump_ud(next_ud),
+                ));
             }
             let _ = sys.submit_sync(sqe_cap_revoke(
                 quota_cap,
@@ -415,7 +420,7 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
     let mut fault_pc: u64 = 0;
     let mut fault_far: u64 = 0;
     let mut load_bias: u64 = 0;
-    let mut extra_net_slots: Vec<u32> = Vec::new();
+    let mut extra_net_slots: Vec<(CapId, u32)> = Vec::new();
     let mut timed_out = false;
     let mut used_proc_ipc = false;
     let mut idle_iters: usize = 0;
@@ -458,7 +463,7 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
                     || (target_va & ((cairn_abi::PAGE_SIZE as u64) - 1)) != 0
                 {
                     Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
-                } else if let Some((net_group_id, net_slot)) =
+                } else if let Some((net_ep_cap, net_slot)) =
                     io.attach_direct_net_client(sys, next_ud)
                 {
                     match submit_checked(
@@ -467,7 +472,7 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
                             opcode: opcode::OP_RING_CREATE,
                             flags: sqe_flags::RING_CREATE_RESET
                                 | sqe_flags::RING_CREATE_TARGET_CHILD,
-                            cap_or_grant: net_group_id,
+                            cap_or_grant: net_ep_cap.raw(),
                             user_data: bump_ud(next_ud),
                             args: [
                                 target_va,
@@ -479,7 +484,7 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
                         },
                     ) {
                         Ok(cqe) => {
-                            extra_net_slots.push(net_slot);
+                            extra_net_slots.push((net_ep_cap, net_slot));
                             Cqe {
                                 user_data: sqe.user_data,
                                 result: cqe.result,
@@ -490,6 +495,11 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
                         }
                         Err(e) => {
                             io.detach_direct_net_client(sys, net_slot);
+                            let _ = sys.submit_sync(sqe_cap_revoke(
+                                net_ep_cap,
+                                sqe_flags::FORCE_CASCADE,
+                                bump_ud(next_ud),
+                            ));
                             Cqe::simple(sqe.user_data, e, 0)
                         }
                     }
@@ -700,11 +710,21 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
     }
 
     // Clean teardown: detach primary + extra worker net-svc slots, revoke child resources.
-    if let Some((_, net_slot)) = direct_net {
+    if let Some((net_ep_cap, net_slot)) = direct_net {
         io.detach_direct_net_client(sys, net_slot);
+        let _ = sys.submit_sync(sqe_cap_revoke(
+            net_ep_cap,
+            sqe_flags::FORCE_CASCADE,
+            bump_ud(next_ud),
+        ));
     }
-    for net_slot in extra_net_slots {
+    for (net_ep_cap, net_slot) in extra_net_slots {
         io.detach_direct_net_client(sys, net_slot);
+        let _ = sys.submit_sync(sqe_cap_revoke(
+            net_ep_cap,
+            sqe_flags::FORCE_CASCADE,
+            bump_ud(next_ud),
+        ));
     }
     let _ = sys.submit_sync(sqe_cap_revoke(
         dom_cap,
@@ -716,12 +736,11 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
         sqe_flags::FORCE_CASCADE,
         bump_ud(next_ud),
     ));
-    let _ = sys.submit_sync(Sqe {
-        opcode: opcode::OP_CAP_CLOSE,
-        cap_or_grant: endpoint_cap.raw(),
-        user_data: bump_ud(next_ud),
-        ..Sqe::default()
-    });
+    let _ = sys.submit_sync(sqe_cap_revoke(
+        endpoint_cap,
+        sqe_flags::FORCE_CASCADE,
+        bump_ud(next_ud),
+    ));
     let _ = sys.submit_sync(sqe_cap_revoke(
         quota_cap,
         sqe_flags::FORCE_CASCADE,

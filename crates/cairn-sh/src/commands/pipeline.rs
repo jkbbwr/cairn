@@ -101,8 +101,8 @@ impl<H: ShellHost> ShellHost for CaptureHost<'_, H> {
     ) -> Result<(Vec<cairn_abi::FlightRecord>, u64), i64> {
         self.inner.read_flight_records(target_cap)
     }
-    fn tap_snapshot(&mut self, ipc_group: u32) -> Result<crate::ShellTapSnapshot, i64> {
-        self.inner.tap_snapshot(ipc_group)
+    fn tap_snapshot(&mut self, endpoint_cap: CapId) -> Result<crate::ShellTapSnapshot, i64> {
+        self.inner.tap_snapshot(endpoint_cap)
     }
     fn list_initrd(&mut self) -> Vec<(String, usize)> {
         self.inner.list_initrd()

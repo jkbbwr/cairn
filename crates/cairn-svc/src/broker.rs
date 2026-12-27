@@ -67,7 +67,7 @@ pub mod broker_op {
     /// Broker enforces `caller_tier <= service.max_client_tier` (returning `ERR_PERM` on
     /// ACL denial or `ERR_INVAL` if not found) and replies with:
     /// - `Cqe.result`: `service_domain_id as i64`
-    /// - `Cqe.aux32`: `ipc_group`
+    /// - `Cqe.aux32`: `endpoint_id`
     /// - `Cqe.aux64`: unique `endpoint_token`
     pub const GRANT_CONNECT: u16 = 6;
 
@@ -82,8 +82,8 @@ pub mod broker_op {
 pub struct BrokerConnectGrant {
     /// Owning service domain identifier.
     pub service_domain_id: u32,
-    /// Shared IPC group identifier for establishing an SPSC channel to the service.
-    pub ipc_group: u32,
+    /// Capability endpoint identifier for the service's channel.
+    pub endpoint_id: u32,
     /// Unique broker-minted capability escrow / connection sequence token.
     pub endpoint_token: u64,
 }
@@ -97,7 +97,7 @@ pub struct BrokerRecord {
     pub proto_len: u8,
     pub tier: u8,
     pub state: u8,
-    pub ipc_group: u32,
+    pub endpoint_id: u32,
     pub domain_id: u32,
     pub cap_hint: u32,
     pub protocol: [u8; BROKER_PROTO_MAX],
@@ -117,7 +117,7 @@ impl Default for BrokerRecord {
             proto_len: 0,
             tier: 0,
             state: 0,
-            ipc_group: 0,
+            endpoint_id: 0,
             domain_id: 0,
             cap_hint: 0,
             protocol: [0; BROKER_PROTO_MAX],
@@ -142,7 +142,7 @@ impl BrokerRecord {
     pub fn new(
         name: &str,
         protocol: &str,
-        ipc_group: u32,
+        endpoint_id: u32,
         domain_id: u32,
         tier: u8,
         state: u8,
@@ -150,7 +150,7 @@ impl BrokerRecord {
         let mut rec = Self {
             tier,
             state,
-            ipc_group,
+            endpoint_id,
             domain_id,
             ..Self::default()
         };
@@ -495,7 +495,7 @@ impl BrokerClient {
         } else {
             Ok(BrokerConnectGrant {
                 service_domain_id: cqe.result as u32,
-                ipc_group: cqe.aux32,
+                endpoint_id: cqe.aux32,
                 endpoint_token: cqe.aux64,
             })
         }
@@ -617,7 +617,7 @@ mod tests {
         .with_cap_hint(9);
         assert_eq!(rec.name_str(), "tty-svc");
         assert_eq!(rec.protocol_str(), "cairn.tty.v1");
-        assert_eq!(rec.ipc_group, 3);
+        assert_eq!(rec.endpoint_id, 3);
         assert_eq!(rec.domain_id, 12);
         assert_eq!(rec.cap_hint, 9);
 
@@ -1083,14 +1083,14 @@ mod tests {
                                     } else {
                                         token_seq = token_seq.wrapping_add(1).max(1);
                                         let token =
-                                            ((entry.record.ipc_group as u64 & 0xFFFF) << 48)
+                                            ((entry.record.endpoint_id as u64 & 0xFFFF) << 48)
                                                 | ((entry.record.domain_id as u64 & 0xFFFF) << 32)
                                                 | (token_seq & 0xFFFF_FFFF);
                                         Cqe {
                                             user_data: sqe.user_data,
                                             result: entry.record.domain_id as i64,
                                             flags: 0,
-                                            aux32: entry.record.ipc_group,
+                                            aux32: entry.record.endpoint_id,
                                             aux64: token,
                                         }
                                     }
@@ -1167,7 +1167,7 @@ mod tests {
             .grant_connect(&mut sys, "blk0", TrustTier::System)
             .expect("System grant_connect blk0");
         assert_eq!(g_sys.service_domain_id, 10);
-        assert_eq!(g_sys.ipc_group, 2);
+        assert_eq!(g_sys.endpoint_id, 2);
         assert_ne!(g_sys.endpoint_token, 0);
         assert_eq!(
             client.grant_connect(&mut sys, "blk0", TrustTier::User),
@@ -1186,7 +1186,7 @@ mod tests {
             .grant_connect(&mut sys, "fb0", TrustTier::User)
             .expect("User grant_connect fb0 #2");
         assert_eq!(g_fb1.service_domain_id, 11);
-        assert_eq!(g_fb1.ipc_group, 7);
+        assert_eq!(g_fb1.endpoint_id, 7);
         assert_ne!(g_fb1.endpoint_token, 0);
         assert_ne!(g_fb1.endpoint_token, g_fb2.endpoint_token);
         assert_eq!(

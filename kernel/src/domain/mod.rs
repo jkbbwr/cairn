@@ -27,8 +27,8 @@ use cairn_abi::{
     FlightRecorderPage, PAGE_SIZE, ProducerControl, RingConsumer, Sqe, TrustTier, cap_rights,
     cqe_flags, domain_priv, errno, flight_event,
 };
-use cairn_core::cdt::Cdt;
-use cairn_core::cspace::{CSpace, CapKind};
+use cairn_core::cdt::{Cdt, CdtNodeId};
+use cairn_core::cspace::{CSpace, CapKind, NO_CDT_NODE};
 use cairn_core::dag::DagWatchdog;
 use cairn_core::dma_drain::DmaDrainManager;
 use cairn_core::escrow::EscrowTable;
@@ -54,7 +54,7 @@ use scheduler::{
 use state::{
     CORE_IDLE_DOMAIN, CORE_STATES, CPU_RUNQUEUES, DomainMemLock, DomainMemState,
     GLOBAL_QSBR_EPOCH, GLOBAL_RUNNABLE_COUNT, HAS_CONSOLE_WAITERS, IDLE_SCHED_CORES,
-    IPC_GROUP_COUNT, IPC_STATE, PENDING_QSBR_RECLAIM, PENDING_WAIT_DEADLINES, QUOTAS, SCHED,
+    IPC_STATE, PEER_RING_COUNT, PENDING_QSBR_RECLAIM, PENDING_WAIT_DEADLINES, QUOTAS, SCHED,
     SCHED_READY, SCHED_WAKE_SEQ, SQPOLL_SLEEPING, STANDALONE_SLAB_PAGES, decrement_global_runnable,
     domain_meta,
 };
@@ -180,9 +180,9 @@ const SLAB_SLOT_COUNT: u32 = 16;
 /// Reserved System CQ tail headroom for critical kernel control / fault CQEs.
 const RESERVED_CTRL_CQ_HEADROOM: u32 = 8;
 
-/// Well-known child CSpace slots populated for IPC-paired domains spawned by a supervisor.
-const CAP_PEER_DOORBELL: CapId = CapId(10);
-const CAP_ENDPOINT: CapId = CapId(11);
+/// Well-known child CSpace slots populated for IPC-paired domains spawned with an `Endpoint` cap.
+const CAP_PEER_DOORBELL: CapId = CapId::BOOTSTRAP_DOORBELL;
+const CAP_ENDPOINT: CapId = CapId::BOOTSTRAP_ENDPOINT;
 const WATCH_IDX_PEER: u32 = 0;
 
 /// Console inline-write SQE flag.
@@ -193,7 +193,6 @@ const RING_CREATE_FLAG_RESET: u16 = 1;
 /// `OP_DOMAIN_CREATE` role flags.
 const SPAWN_ROLE_STANDALONE: u64 = 0;
 const SPAWN_ROLE_IPC_PRODUCER: u64 = 1;
-#[allow(dead_code)]
 const SPAWN_ROLE_IPC_CONSUMER: u64 = 2;
 
 /// `OP_INSPECT` domain states.
@@ -586,17 +585,18 @@ struct RingTapState {
     resync_mode: bool,
 }
 
-struct IpcGroup {
-    group_id: u32,
+struct PeerRingPair {
+    endpoint_id: u64,
     peer_prod_pa: PhysAddr,
     peer_cons_pa: PhysAddr,
     slab_pa: PhysAddr,
     slab_meta: BufferSlabMeta,
-    endpoint_obj_id: u64,
     producer_domain_id: Option<u32>,
     consumer_domain_id: Option<u32>,
     producer_ring_va: u64,
+    producer_slab_va: u64,
     consumer_ring_va: u64,
+    consumer_slab_va: u64,
     db_to_consumer: usize,
     db_to_producer: usize,
     tap: Option<RingTapState>,
@@ -1139,6 +1139,10 @@ impl KernelRuntime {
         {
             return true;
         }
+        if PEER_RING_COUNT.load(Ordering::Acquire) > 0 && IPC_STATE.lock().owns_peer_ring_frame(pa)
+        {
+            return true;
+        }
         if self.domains.iter().any(|d| {
             !d.is_dead()
                 && (d.boot_module_frames.contains(&pa)
@@ -1176,6 +1180,153 @@ impl KernelRuntime {
             self.shootdown_domain_tlb(dom_id, asid);
         }
         unmapped_any
+    }
+
+    /// Safely unmaps any pages of a revoked [`PeerRingPair`] that are still mapped at
+    /// `(ring_va, slab_va)` in `dom_id`, verifying each translated PA matches the ring's
+    /// physical frames so reused VAs are never disturbed.
+    pub(super) fn teardown_peer_ring_by_endpoint(&mut self, ep_id: u64) {
+        let Some(ring) = IPC_STATE.lock().remove_peer_ring_by_endpoint(ep_id) else {
+            return;
+        };
+        let slab_pages = (ring.slab_meta.total_bytes() as usize + PAGE_SIZE - 1) / PAGE_SIZE;
+
+        let unmap_endpoint_side =
+            |domains: &[Domain],
+             dom_id: u32,
+             ring_va: u64,
+             slab_va: u64,
+             clear_tap: bool,
+             tap: Option<RingTapState>|
+             -> Option<(u32, u16)> {
+                let didx = domains.iter().position(|d| !d.is_dead() && d.id == dom_id)?;
+                let asid = domains[didx].vspace_token.asid;
+                let mut unmapped = false;
+                {
+                    let mut mem = domains[didx].mem.lock();
+                    if !mem.page_tables_freed {
+                        if ring_va != 0 {
+                            let prod_alt = tap.map(|t| t.tap_dn_prod_pa);
+                            if mem.vspace.translate(ring_va).is_some_and(|pa| {
+                                pa == ring.peer_prod_pa || prod_alt == Some(pa)
+                            }) {
+                                let _ = mem.vspace.unmap_page(ring_va);
+                                unmapped = true;
+                            }
+                            let cons_va = ring_va + PAGE_SIZE as u64;
+                            let cons_alt = tap.map(|t| t.tap_up_cons_pa);
+                            if mem.vspace.translate(cons_va).is_some_and(|pa| {
+                                pa == ring.peer_cons_pa || cons_alt == Some(pa)
+                            }) {
+                                let _ = mem.vspace.unmap_page(cons_va);
+                                unmapped = true;
+                            }
+                        }
+                        if slab_va != 0 {
+                            for p in 0..slab_pages {
+                                let va = slab_va + (p * PAGE_SIZE) as u64;
+                                let expected_pa = PhysAddr(ring.slab_pa.0 + (p * PAGE_SIZE) as u64);
+                                if mem.vspace.translate(va) == Some(expected_pa) {
+                                    let _ = mem.vspace.unmap_page(va);
+                                    unmapped = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if clear_tap {
+                    domains[didx].telemetry().tap_active.store(0, Ordering::Release);
+                }
+                unmapped.then_some((dom_id, asid))
+            };
+
+        let mut shootdowns: Vec<(u32, u16)> = Vec::new();
+        if let Some(pid) = ring.producer_domain_id {
+            if let Some(sd) = unmap_endpoint_side(
+                &self.domains,
+                pid,
+                ring.producer_ring_va,
+                ring.producer_slab_va,
+                ring.tap.is_some(),
+                ring.tap,
+            ) {
+                shootdowns.push(sd);
+            }
+        }
+        if let Some(cid) = ring.consumer_domain_id {
+            if let Some(sd) = unmap_endpoint_side(
+                &self.domains,
+                cid,
+                ring.consumer_ring_va,
+                ring.consumer_slab_va,
+                ring.tap.is_some(),
+                ring.tap,
+            ) {
+                if !shootdowns.contains(&sd) {
+                    shootdowns.push(sd);
+                }
+            }
+        }
+        if let Some(tap) = ring.tap {
+            if let Some(tidx) = self.find_domain_idx(tap.tap_domain_id) {
+                if !self.domains[tidx].is_dead() {
+                    let asid = self.domains[tidx].vspace_token.asid;
+                    let mut unmapped = false;
+                    {
+                        let mut mem = self.domains[tidx].mem.lock();
+                        if !mem.page_tables_freed {
+                            let expected_tap_pages = [
+                                (0usize, ring.peer_prod_pa),
+                                (1usize, tap.tap_up_cons_pa),
+                                (2usize, tap.tap_dn_prod_pa),
+                                (3usize, ring.peer_cons_pa),
+                            ];
+                            for (p, expected_pa) in expected_tap_pages {
+                                let va = tap.tap_base_va + (p * PAGE_SIZE) as u64;
+                                if mem.vspace.translate(va) == Some(expected_pa) {
+                                    let _ = mem.vspace.unmap_page(va);
+                                    unmapped = true;
+                                }
+                            }
+                            for p in 0..slab_pages {
+                                let va = tap.tap_base_va + ((4 + p) * PAGE_SIZE) as u64;
+                                let expected_pa = PhysAddr(ring.slab_pa.0 + (p * PAGE_SIZE) as u64);
+                                if mem.vspace.translate(va) == Some(expected_pa) {
+                                    let _ = mem.vspace.unmap_page(va);
+                                    unmapped = true;
+                                }
+                            }
+                        }
+                    }
+                    if unmapped && !shootdowns.contains(&(tap.tap_domain_id, asid)) {
+                        shootdowns.push((tap.tap_domain_id, asid));
+                    }
+                }
+            }
+            self.qsbr.retire(RetiredItem::QuarantinedFrame {
+                phys: tap.tap_up_cons_pa.0,
+                pages: 1,
+            });
+            self.qsbr.retire(RetiredItem::QuarantinedFrame {
+                phys: tap.tap_dn_prod_pa.0,
+                pages: 1,
+            });
+        }
+        for (dom_id, asid) in shootdowns {
+            self.shootdown_domain_tlb(dom_id, asid);
+        }
+        self.qsbr.retire(RetiredItem::QuarantinedFrame {
+            phys: ring.peer_prod_pa.0,
+            pages: 1,
+        });
+        self.qsbr.retire(RetiredItem::QuarantinedFrame {
+            phys: ring.peer_cons_pa.0,
+            pages: 1,
+        });
+        self.qsbr.retire(RetiredItem::QuarantinedFrame {
+            phys: ring.slab_pa.0,
+            pages: slab_pages as u32,
+        });
     }
 
     pub(super) fn unmap_slab_mappings(&mut self, mappings: &[SlabMapping]) -> bool {
@@ -1578,7 +1729,7 @@ impl KernelRuntime {
             .iommu_domains
             .store(self.iommu_devices.len() as u32, Ordering::Relaxed);
         telem.active_rings.store(
-            active_domains + IPC_GROUP_COUNT.load(Ordering::Relaxed),
+            active_domains + PEER_RING_COUNT.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
         telem
@@ -1632,7 +1783,7 @@ impl KernelRuntime {
         trust_tier: TrustTier,
         priv_caps: u64,
         quota_id: QuotaId,
-        ipc_group_id: Option<u32>,
+        endpoint_binding: Option<(u64, u32, u32)>,
         role: u64,
     ) -> Result<usize, i64> {
         let id = self.next_domain_id;
@@ -1657,7 +1808,7 @@ impl KernelRuntime {
 
         // Charge upfront quota for initial stack + System Ring/bitmap + optional standalone slab
         // BEFORE allocating physical frames.
-        let upfront_pages = USER_STACK_PAGES + 3 + if ipc_group_id.is_none() { 2 } else { 0 };
+        let upfront_pages = USER_STACK_PAGES + 3 + if endpoint_binding.is_none() { 2 } else { 0 };
         let upfront_bytes = (upfront_pages * PAGE_SIZE) as u64;
         if let Err(e) = QUOTAS.lock().charge(quota_id, upfront_bytes) {
             rollback(vspace, owned_frames, charged_bytes);
@@ -1737,26 +1888,26 @@ impl KernelRuntime {
             return Err(e);
         }
 
-        // Allocate or attach BufferSlab and optional asymmetric peer SPSC ring.
+        // Allocate or attach BufferSlab and optional capability-backed asymmetric peer SPSC ring.
         let ipc_setup_res = (|| -> Result<_, i64> {
-            if let Some(gid) = ipc_group_id {
+            if let Some((ep_id, parent_rights, parent_cdt)) = endpoint_binding {
                 let is_prod = role == SPAWN_ROLE_IPC_PRODUCER;
-                let (gidx, peer_prod_pa, peer_cons_pa, slab_pa, slab_meta) = {
+                let (ridx, peer_prod_pa, peer_cons_pa, slab_pa, slab_meta) = {
                     let mut ipc = IPC_STATE.lock();
-                    let gidx = ipc.get_or_create_group(gid)?;
-                    let g = &ipc.ipc_groups[gidx];
-                    let tap = g.tap;
+                    let ridx = ipc.get_or_create_peer_ring(ep_id)?;
+                    let r = &ipc.peer_rings[ridx];
+                    let tap = r.tap;
                     let prod_pa = if !is_prod {
-                        tap.map(|t| t.tap_dn_prod_pa).unwrap_or(g.peer_prod_pa)
+                        tap.map(|t| t.tap_dn_prod_pa).unwrap_or(r.peer_prod_pa)
                     } else {
-                        g.peer_prod_pa
+                        r.peer_prod_pa
                     };
                     let cons_pa = if is_prod {
-                        tap.map(|t| t.tap_up_cons_pa).unwrap_or(g.peer_cons_pa)
+                        tap.map(|t| t.tap_up_cons_pa).unwrap_or(r.peer_cons_pa)
                     } else {
-                        g.peer_cons_pa
+                        r.peer_cons_pa
                     };
-                    (gidx, prod_pa, cons_pa, g.slab_pa, g.slab_meta)
+                    (ridx, prod_pa, cons_pa, r.slab_pa, r.slab_meta)
                 };
                 let (prod_flags, cons_flags) = if is_prod {
                     (
@@ -1784,7 +1935,7 @@ impl KernelRuntime {
                     is_prod,
                     CAP_PEER_DOORBELL.raw(),
                     CAP_ENDPOINT.raw(),
-                    Some(gidx),
+                    Some((ridx, ep_id, parent_rights, parent_cdt)),
                 ))
             } else {
                 // Standalone domain (e.g. Root Supervisor `init`) gets a private 2-slot BufferSlab (8 KiB).
@@ -1806,7 +1957,7 @@ impl KernelRuntime {
             is_producer,
             peer_db_cap,
             ep_cap,
-            ipc_group_idx,
+            peer_ring_binding,
         ) = match ipc_setup_res {
             Ok(v) => v,
             Err(e) => {
@@ -1973,24 +2124,25 @@ impl KernelRuntime {
                 None,
             )?;
 
-            // Wire IPC group Doorbells and CapEndpoint if spawned into a paired group.
-            if let Some(gidx) = ipc_group_idx {
-                let (ep_id, peer_db_idx, tap_active) = {
+            // Wire capability-backed PeerRingPair Doorbells and CDT-derived CapEndpoint.
+            if let Some((ridx, ep_id, parent_rights, parent_cdt)) = peer_ring_binding {
+                let (peer_db_idx, tap_active) = {
                     let mut ipc = IPC_STATE.lock();
-                    let ep_id = ipc.ipc_groups[gidx].endpoint_obj_id;
-                    let tap_active = ipc.ipc_groups[gidx].tap.is_some();
-                    let db_to_prod = ipc.ipc_groups[gidx].db_to_producer;
-                    let db_to_cons = ipc.ipc_groups[gidx].db_to_consumer;
+                    let tap_active = ipc.peer_rings[ridx].tap.is_some();
+                    let db_to_prod = ipc.peer_rings[ridx].db_to_producer;
+                    let db_to_cons = ipc.peer_rings[ridx].db_to_consumer;
                     if is_producer {
-                        ipc.ipc_groups[gidx].producer_domain_id = Some(id);
-                        ipc.ipc_groups[gidx].producer_ring_va = PEER_PROD_VA;
+                        ipc.peer_rings[ridx].producer_domain_id = Some(id);
+                        ipc.peer_rings[ridx].producer_ring_va = PEER_PROD_VA;
+                        ipc.peer_rings[ridx].producer_slab_va = SLAB_VA;
                         ipc.doorbells[db_to_prod].target_domain_id = id;
-                        (ep_id, db_to_cons, tap_active)
+                        (db_to_cons, tap_active)
                     } else {
-                        ipc.ipc_groups[gidx].consumer_domain_id = Some(id);
-                        ipc.ipc_groups[gidx].consumer_ring_va = PEER_PROD_VA;
+                        ipc.peer_rings[ridx].consumer_domain_id = Some(id);
+                        ipc.peer_rings[ridx].consumer_ring_va = PEER_PROD_VA;
+                        ipc.peer_rings[ridx].consumer_slab_va = SLAB_VA;
                         ipc.doorbells[db_to_cons].target_domain_id = id;
-                        (ep_id, db_to_prod, tap_active)
+                        (db_to_prod, tap_active)
                     }
                 };
                 let db_rights = if is_producer {
@@ -2006,13 +2158,23 @@ impl KernelRuntime {
                     db_rights,
                     None,
                 )?;
+                let child_ep_rights = parent_rights
+                    & (cap_rights::READ
+                        | cap_rights::WRITE
+                        | cap_rights::MAP
+                        | cap_rights::GRANT);
+                let ep_parent = if parent_cdt != NO_CDT_NODE {
+                    Some(CdtNodeId(parent_cdt))
+                } else {
+                    None
+                };
                 let _ = self.insert_cap_at(
                     idx,
                     CAP_ENDPOINT,
                     CapKind::CapEndpoint,
                     ep_id,
-                    cap_rights::READ | cap_rights::GRANT,
-                    None,
+                    child_ep_rights,
+                    ep_parent,
                 )?;
                 if tap_active {
                     self.domains[idx]

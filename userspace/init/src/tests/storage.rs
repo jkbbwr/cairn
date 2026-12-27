@@ -22,15 +22,12 @@ use cairn_test::{
 };
 
 use super::spawn_elf_from_initrd;
-use crate::supervisor::{
-    attach_producer_ring, ensure_dma_buffer_at, unmap_blk_svc_ring,
-};
+use crate::supervisor::{create_producer_ring, ensure_dma_buffer_at, unmap_blk_svc_ring};
 use crate::{
-    BLK_SVC_IPC_GROUP, BLK_SVC_RING_VA, BLK0_BAR_VA, BLK0_DMA_VA, BLK0_IOVA, BLK1_BAR_VA,
-    BLK1_DMA_VA, BLK1_IOVA, BLK2_BAR_VA, BLK2_DMA_VA, BLK2_IOVA, CAP_BLK_SVC_QUOTA,
-    CAP_VIRTIO_BLK_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, FAIL_MARKER_MASK, FAIL_MARKER_PREFIX, HEAP,
-    MAX_DRIVER_POLL_ITERS, NET_BAR_VA, NET_DMA_VA, NET_IOVA, VIRTIO_BLK_SUCCESS_MARKER, bump_ud,
-    submit_checked,
+    BLK_SVC_RING_VA, BLK0_BAR_VA, BLK0_DMA_VA, BLK0_IOVA, BLK1_BAR_VA, BLK1_DMA_VA, BLK1_IOVA,
+    BLK2_BAR_VA, BLK2_DMA_VA, BLK2_IOVA, CAP_BLK_SVC_QUOTA, CAP_VIRTIO_BLK_QUOTA,
+    CHILD_DOMAIN_QUOTA_BYTES, FAIL_MARKER_MASK, FAIL_MARKER_PREFIX, HEAP, MAX_DRIVER_POLL_ITERS,
+    NET_BAR_VA, NET_DMA_VA, NET_IOVA, VIRTIO_BLK_SUCCESS_MARKER, bump_ud, submit_checked,
 };
 
 pub(super) fn test_pcie_iommu_and_virtio_blk_dma(
@@ -57,7 +54,7 @@ pub(super) fn test_pcie_iommu_and_virtio_blk_dma(
         "virtio-blk.elf",
         CAP_VIRTIO_BLK_QUOTA,
         TrustTier::System,
-        0,
+        CapId::INVALID,
         spawn_role::STANDALONE,
     ) {
         Ok(cap) => cap,
@@ -730,15 +727,16 @@ pub(super) fn test_out_of_process_blk_svc_and_cairn_store_over_spsc_ring(
     ctx: &mut TestCtx<'_>,
     archive: TarArchive<'_>,
 ) -> Result<(), &'static str> {
-    let (prod, slab, db_cap) = {
+    let (prod, slab, db_cap, ep_cap, _ep_id) = {
         let (sys, next_ud) = ctx.sys_and_next_ud();
-        attach_producer_ring(sys, next_ud, BLK_SVC_IPC_GROUP, BLK_SVC_RING_VA)
+        create_producer_ring(sys, next_ud, BLK_SVC_RING_VA)
             .map_err(|_| "OP_RING_CREATE(blk-svc producer) failed")?
     };
 
     let bsq = match ctx.quota_split(CapId::SELF_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, CAP_BLK_SVC_QUOTA) {
         Ok(cap) => cap,
         Err(_) => {
+            let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
             let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
             let (sys, next_ud) = ctx.sys_and_next_ud();
             unmap_blk_svc_ring(sys, next_ud);
@@ -753,12 +751,13 @@ pub(super) fn test_out_of_process_blk_svc_and_cairn_store_over_spsc_ring(
         "blk-svc.elf",
         CAP_BLK_SVC_QUOTA,
         TrustTier::System,
-        BLK_SVC_IPC_GROUP,
+        ep_cap,
         spawn_role::IPC_CONSUMER,
     ) {
         Ok(cap) => cap,
         Err(e) => {
             let _ = ctx.cap_revoke(CAP_BLK_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
             let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
             let (sys, next_ud) = ctx.sys_and_next_ud();
             unmap_blk_svc_ring(sys, next_ud);
@@ -834,6 +833,7 @@ pub(super) fn test_out_of_process_blk_svc_and_cairn_store_over_spsc_ring(
     })();
 
     let r_blk_svc = ctx.cap_revoke(blk_svc_cap, sqe_flags::FORCE_CASCADE);
+    let r_ep = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
     let r_db = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
     let r_quota = ctx.cap_revoke(CAP_BLK_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
     {
@@ -845,6 +845,10 @@ pub(super) fn test_out_of_process_blk_svc_and_cairn_store_over_spsc_ring(
     cairn_check!(
         matches!(r_blk_svc, Ok(n) if n >= 1),
         "revoking blk-svc domain failed"
+    );
+    cairn_check!(
+        matches!(r_ep, Ok(n) if n >= 1),
+        "revoking blk-svc endpoint cap failed"
     );
     cairn_check!(
         matches!(r_db, Ok(n) if n >= 1),

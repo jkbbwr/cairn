@@ -29,9 +29,9 @@ use cairn_std::DemandZeroHeap;
 use cairn_svc::net::{ClientKey, NetAcceptRouter, PendingAccept};
 use cairn_svc::{
     DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, HTTP_FLAG_INSECURE, HTTP_FLAG_TLS,
-    MAX_NET_CLIENTS, NET_CLIENT_IPC_GROUP_BASE, NET_CLIENT_SLAB_SLOT_SIZE, NET_INFO_SIZE,
-    NET_READINESS_WORDS, NET_SVC_SHUTDOWN_MARKER, NetInfo, NetReadinessPage, RpcServer,
-    SVC_OP_DESCRIBE, ServerAction, TextWriter, UDP_RECV_HEADER_SIZE, UdpRecvHeader, net_op,
+    MAX_NET_CLIENTS, NET_CLIENT_SLAB_SLOT_SIZE, NET_INFO_SIZE, NET_READINESS_WORDS,
+    NET_SVC_SHUTDOWN_MARKER, NetInfo, NetReadinessPage, RpcServer, SVC_OP_DESCRIBE, ServerAction,
+    TextWriter, UDP_RECV_HEADER_SIZE, UdpRecvHeader, net_op,
 };
 
 #[global_allocator]
@@ -242,12 +242,14 @@ fn current_net_info(stack: Option<&NetStack<VirtioNetDriver>>) -> NetInfo {
     }
 }
 
+const CLIENT_EP_CAP_BASE: u32 = 160;
+
 struct NetClientSlot {
     server: RpcServer,
     base_va: u64,
     map_len: u64,
     db_cap: CapId,
-    group_id: u32,
+    endpoint_cap: CapId,
     readiness_va: u64,
 }
 
@@ -340,6 +342,7 @@ fn sync_readiness_pages(
 struct NetState {
     stack: Option<NetStack<VirtioNetDriver>>,
     router: NetAcceptRouter,
+    supervisor_ep_cap: CapId,
     vdso_va: usize,
     next_ud: u64,
     domain_id: u32,
@@ -387,16 +390,15 @@ fn attach_direct_client(
     st: &mut NetState,
     clients: &mut [Option<NetClientSlot>; MAX_NET_CLIENTS],
     sys: &mut SystemRing,
-    requested_group: u32,
+    grant_id: u32,
+    escrow_seq_token: u64,
     requested_slot_size: u32,
-) -> Result<(u32, u32), i64> {
+) -> Result<u32, i64> {
+    if grant_id == 0 {
+        return Err(errno::ERR_INVAL);
+    }
     let Some(slot_idx) = clients.iter().position(Option::is_none) else {
         return Err(errno::ERR_BUSY);
-    };
-    let group_id = if requested_group != 0 {
-        requested_group
-    } else {
-        NET_CLIENT_IPC_GROUP_BASE + slot_idx as u32
     };
     let slot_size = if requested_slot_size != 0 {
         requested_slot_size
@@ -404,16 +406,40 @@ fn attach_direct_client(
         NET_CLIENT_SLAB_SLOT_SIZE
     };
     let base_va = CLIENT_RING_BASE_VA + (slot_idx as u64) * CLIENT_RING_STRIDE;
+    let ep_cap = CapId(CLIENT_EP_CAP_BASE + slot_idx as u32);
+
+    let _ = sys.submit_sync(Sqe {
+        opcode: opcode::OP_CAP_CLOSE,
+        cap_or_grant: ep_cap.raw(),
+        user_data: bump_ud(&mut st.next_ud),
+        ..Sqe::default()
+    });
+    let recv_cqe = sys.submit_sync(Sqe {
+        opcode: opcode::OP_CAP_RECV,
+        cap_or_grant: st.supervisor_ep_cap.raw(),
+        user_data: bump_ud(&mut st.next_ud),
+        args: [grant_id as u64, ep_cap.raw() as u64, escrow_seq_token, 0],
+        ..Sqe::default()
+    })?;
+    if recv_cqe.result < 0 {
+        return Err(recv_cqe.result);
+    }
 
     let cqe = sys.submit_sync(Sqe {
         opcode: opcode::OP_RING_CREATE,
         flags: sqe_flags::RING_CREATE_RESET,
-        cap_or_grant: group_id,
+        cap_or_grant: ep_cap.raw(),
         user_data: bump_ud(&mut st.next_ud),
         args: [base_va, 0, 0, slot_size as u64],
         ..Sqe::default()
     })?;
     if cqe.result < 0 {
+        let _ = sys.submit_sync(Sqe {
+            opcode: opcode::OP_CAP_CLOSE,
+            cap_or_grant: ep_cap.raw(),
+            user_data: bump_ud(&mut st.next_ud),
+            ..Sqe::default()
+        });
         return Err(cqe.result);
     }
 
@@ -461,10 +487,10 @@ fn attach_direct_client(
         base_va,
         map_len,
         db_cap,
-        group_id,
+        endpoint_cap: ep_cap,
         readiness_va,
     });
-    Ok((slot_idx as u32, group_id))
+    Ok(slot_idx as u32)
 }
 
 fn detach_direct_client(
@@ -491,7 +517,12 @@ fn detach_direct_client(
             let _ = net.tcp_close(cid);
         }
     }
-    let _ = client.group_id;
+    let _ = sys.submit_sync(Sqe {
+        opcode: opcode::OP_CAP_CLOSE,
+        cap_or_grant: client.endpoint_cap.raw(),
+        user_data: bump_ud(&mut st.next_ud),
+        ..Sqe::default()
+    });
     let _ = sys.submit_sync(Sqe {
         opcode: opcode::OP_CAP_REVOKE,
         flags: sqe_flags::FORCE_CASCADE,
@@ -652,6 +683,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let mut state = NetState {
         stack,
         router: NetAcceptRouter::new(),
+        supervisor_ep_cap: CapId(boot.cap_endpoint_cap),
         vdso_va,
         next_ud,
         domain_id: boot.domain_id,
@@ -683,16 +715,11 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                         st,
                         clients,
                         sys,
+                        sqe.cap_or_grant,
+                        sqe.args[1],
                         sqe.args[0] as u32,
-                        sqe.args[1] as u32,
                     ) {
-                        Ok((slot, grp)) => Cqe {
-                            user_data: sqe.user_data,
-                            result: slot as i64,
-                            flags: 0,
-                            aux32: grp,
-                            aux64: 0,
-                        },
+                        Ok(slot) => Cqe::simple(sqe.user_data, slot as i64, 0),
                         Err(e) => Cqe::simple(sqe.user_data, e, 0),
                     }
                 }

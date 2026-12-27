@@ -2,10 +2,15 @@
 //! ICMPv6 Echo Request/Reply (RFC 4443), and NDP Neighbor Solicitation /
 //! Neighbor Advertisement (RFC 4861) codecs.
 
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::proto::{checksum_add, checksum_finalize};
+use crate::proto::{
+    Ipv4Addr, TCP_HEADER_LEN, TcpHeader, UDP_HEADER_LEN, UdpHeader, checksum_add,
+    checksum_finalize,
+};
 
 /// Ethernet II EtherType for Internet Protocol version 6 (IPv6).
 pub const ETHERTYPE_IPV6: u16 = 0x86DD;
@@ -27,17 +32,32 @@ pub const ICMPV6_ECHO_REPLY: u8 = 129;
 /// Fixed ICMPv6 Echo header length in bytes.
 pub const ICMPV6_ECHO_HEADER_LEN: usize = 8;
 
+/// NDP Router Solicitation ICMPv6 type (RFC 4861 §4.1).
+pub const ICMPV6_ROUTER_SOLICITATION: u8 = 133;
+/// NDP Router Advertisement ICMPv6 type (RFC 4861 §4.2).
+pub const ICMPV6_ROUTER_ADVERTISEMENT: u8 = 134;
 /// NDP Neighbor Solicitation ICMPv6 type (RFC 4861 §4.3).
 pub const ICMPV6_NEIGHBOR_SOLICITATION: u8 = 135;
 /// NDP Neighbor Advertisement ICMPv6 type (RFC 4861 §4.4).
 pub const ICMPV6_NEIGHBOR_ADVERTISEMENT: u8 = 136;
 
+/// Fixed NDP Router Solicitation header length in bytes (before options).
+pub const NDP_RS_HEADER_LEN: usize = 8;
+/// Fixed NDP Router Advertisement header length in bytes (before options).
+pub const NDP_RA_HEADER_LEN: usize = 16;
 /// Fixed NDP NS/NA header length in bytes (before any TLV options).
 pub const NDP_HEADER_LEN: usize = 24;
 /// NDP Option Type 1: Source Link-Layer Address (RFC 4861 §4.6.1).
 pub const NDP_OPT_SOURCE_LINK_LAYER: u8 = 1;
 /// NDP Option Type 2: Target Link-Layer Address (RFC 4861 §4.6.1).
 pub const NDP_OPT_TARGET_LINK_LAYER: u8 = 2;
+/// NDP Option Type 3: Prefix Information (RFC 4861 §4.6.2).
+pub const NDP_OPT_PREFIX_INFO: u8 = 3;
+
+/// NDP Prefix Information flag: On-link (`L`).
+pub const NDP_PREFIX_FLAG_ONLINK: u8 = 0x80;
+/// NDP Prefix Information flag: Autonomous address-configuration (`A`, SLAAC).
+pub const NDP_PREFIX_FLAG_AUTONOMOUS: u8 = 0x40;
 
 /// NDP Neighbor Advertisement flag: Router (`R`).
 pub const NDP_NA_FLAG_ROUTER: u32 = 0x8000_0000;
@@ -47,7 +67,7 @@ pub const NDP_NA_FLAG_SOLICITED: u32 = 0x4000_0000;
 pub const NDP_NA_FLAG_OVERRIDE: u32 = 0x2000_0000;
 
 /// 128-bit IPv6 address (RFC 4291).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Ipv6Addr(pub [u8; 16]);
 
 impl Ipv6Addr {
@@ -159,6 +179,153 @@ impl Ipv6Addr {
         [0x33, 0x33, self.0[12], self.0[13], self.0[14], self.0[15]]
     }
 
+    /// Derives a SLAAC IPv6 address from a `/64` `prefix` (first 8 bytes) and a 48-bit
+    /// Ethernet MAC address using RFC 4291 Modified EUI-64.
+    #[inline]
+    pub const fn from_prefix_eui64(prefix: [u8; 8], mac: [u8; 6]) -> Self {
+        Self([
+            prefix[0],
+            prefix[1],
+            prefix[2],
+            prefix[3],
+            prefix[4],
+            prefix[5],
+            prefix[6],
+            prefix[7],
+            mac[0] ^ 0x02,
+            mac[1],
+            mac[2],
+            0xFF,
+            0xFE,
+            mac[3],
+            mac[4],
+            mac[5],
+        ])
+    }
+
+    /// Parses an RFC 4291 / RFC 5952 IPv6 address literal (including `::` zero compression
+    /// and optional trailing IPv4 dotted-quad such as `::ffff:192.0.2.128`).
+    pub fn parse(s: &str) -> Option<Self> {
+        if s.is_empty() {
+            return None;
+        }
+        let mut head = [0u16; 8];
+        let mut head_len = 0usize;
+        let mut tail = [0u16; 8];
+        let mut tail_len = 0usize;
+
+        let (left_str, right_opt) = match s.split_once("::") {
+            Some((l, r)) => {
+                // At most one "::" allowed.
+                if r.contains("::") {
+                    return None;
+                }
+                (l, Some(r))
+            }
+            None => (s, None),
+        };
+
+        fn parse_hextet(part: &str) -> Option<u16> {
+            if part.is_empty() || part.len() > 4 {
+                return None;
+            }
+            let mut val = 0u16;
+            for b in part.bytes() {
+                let digit = match b {
+                    b'0'..=b'9' => (b - b'0') as u16,
+                    b'a'..=b'f' => (b - b'a' + 10) as u16,
+                    b'A'..=b'F' => (b - b'A' + 10) as u16,
+                    _ => return None,
+                };
+                val = (val << 4) | digit;
+            }
+            Some(val)
+        }
+
+        fn parse_side(
+            side: &str,
+            out: &mut [u16; 8],
+            out_len: &mut usize,
+            allow_v4_tail: bool,
+        ) -> Option<()> {
+            if side.is_empty() {
+                return Some(());
+            }
+            // Reject leading or trailing single colon inside a side.
+            if side.starts_with(':') || side.ends_with(':') {
+                return None;
+            }
+            let mut parts = side.split(':').peekable();
+            while let Some(part) = parts.next() {
+                if allow_v4_tail && parts.peek().is_none() && part.contains('.') {
+                    let v4 = Ipv4Addr::parse(part)?;
+                    if *out_len + 2 > 8 {
+                        return None;
+                    }
+                    out[*out_len] = u16::from_be_bytes([v4.0[0], v4.0[1]]);
+                    out[*out_len + 1] = u16::from_be_bytes([v4.0[2], v4.0[3]]);
+                    *out_len += 2;
+                } else {
+                    if *out_len >= 8 {
+                        return None;
+                    }
+                    out[*out_len] = parse_hextet(part)?;
+                    *out_len += 1;
+                }
+            }
+            Some(())
+        }
+
+        match right_opt {
+            None => {
+                parse_side(left_str, &mut head, &mut head_len, true)?;
+                if head_len != 8 {
+                    return None;
+                }
+                Some(Self::new(head))
+            }
+            Some(right_str) => {
+                parse_side(left_str, &mut head, &mut head_len, false)?;
+                parse_side(right_str, &mut tail, &mut tail_len, true)?;
+                // "::" must represent at least one 16-bit zero group (so head + tail <= 7).
+                if head_len + tail_len >= 8 {
+                    return None;
+                }
+                let mut segs = [0u16; 8];
+                segs[..head_len].copy_from_slice(&head[..head_len]);
+                let tail_start = 8 - tail_len;
+                segs[tail_start..].copy_from_slice(&tail[..tail_len]);
+                Some(Self::new(segs))
+            }
+        }
+    }
+
+    /// Returns `true` if this address is the unspecified address (`::`).
+    #[inline]
+    pub const fn is_unspecified(self) -> bool {
+        let mut i = 0;
+        while i < 16 {
+            if self.0[i] != 0 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Returns `true` if this address is the loopback address (`::1`).
+    #[inline]
+    pub const fn is_loopback(self) -> bool {
+        let mut i = 0;
+        while i < 15 {
+            if self.0[i] != 0 {
+                return false;
+            }
+            i += 1;
+        }
+        self.0[15] == 1
+    }
+
     /// Returns `true` if this address is a multicast address (`ff00::/8`).
     #[inline]
     pub const fn is_multicast(self) -> bool {
@@ -170,6 +337,37 @@ impl Ipv6Addr {
     pub const fn is_link_local(self) -> bool {
         self.0[0] == 0xFE && (self.0[1] & 0xC0) == 0x80
     }
+
+    /// Returns `true` if this address is a Unique Local Address (`fc00::/7`).
+    #[inline]
+    pub const fn is_unique_local(self) -> bool {
+        (self.0[0] & 0xFE) == 0xFC
+    }
+
+    /// Returns `true` if `self` and `other` share the same `/64` network prefix.
+    #[inline]
+    pub const fn same_prefix64(self, other: Self) -> bool {
+        let mut i = 0;
+        while i < 8 {
+            if self.0[i] != other.0[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+/// Parses an RFC 4291 / RFC 5952 IPv6 address literal string into an [`Ipv6Addr`].
+#[inline]
+pub fn parse_ipv6_addr(s: &str) -> Option<Ipv6Addr> {
+    Ipv6Addr::parse(s)
+}
+
+/// Formats an [`Ipv6Addr`] in canonical RFC 5952 lowercase `::`-compressed textual form.
+#[inline]
+pub fn format_ipv6(addr: Ipv6Addr) -> String {
+    format!("{addr}")
 }
 
 impl fmt::Display for Ipv6Addr {
@@ -330,6 +528,172 @@ pub fn ipv6_transport_checksum(
 
     let acc = checksum_add(0, &pseudo);
     checksum_finalize(checksum_add(acc, payload))
+}
+
+/// Alias for [`ipv6_transport_checksum`]: computes the RFC 8200 §8.1 IPv6 pseudo-header
+/// checksum for TCP, UDP, or ICMPv6 upper-layer payloads.
+#[inline]
+pub fn ipv6_pseudo_checksum(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    next_header: u8,
+    payload: &[u8],
+) -> u16 {
+    ipv6_transport_checksum(src, dst, next_header, payload)
+}
+
+/// Computes the un-inverted 16-bit one's-complement sum of the IPv6 pseudo-header
+/// (placed in the TCP/UDP checksum field when using VirtIO `VIRTIO_NET_HDR_F_NEEDS_CSUM`).
+#[inline]
+pub fn ipv6_pseudo_sum(src: Ipv6Addr, dst: Ipv6Addr, next_header: u8, payload_len: u32) -> u16 {
+    let len_bytes = payload_len.to_be_bytes();
+    let mut pseudo = [0u8; 40];
+    pseudo[0..16].copy_from_slice(&src.0);
+    pseudo[16..32].copy_from_slice(&dst.0);
+    pseudo[32..36].copy_from_slice(&len_bytes);
+    pseudo[39] = next_header;
+    let mut acc = checksum_add(0, &pseudo);
+    while (acc >> 16) != 0 {
+        acc = (acc & 0xFFFF) + (acc >> 16);
+    }
+    acc as u16
+}
+
+/// Encodes a UDP datagram with mandatory RFC 8200 §8.1 IPv6 pseudo-header checksum.
+pub fn encode_udp_v6(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let len = (UDP_HEADER_LEN + payload.len()) as u16;
+    let mut buf = Vec::with_capacity(len as usize);
+    buf.extend_from_slice(&src_port.to_be_bytes());
+    buf.extend_from_slice(&dst_port.to_be_bytes());
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(&[0, 0]);
+    buf.extend_from_slice(payload);
+    let csum = ipv6_pseudo_checksum(src_ip, dst_ip, IPV6_NEXT_UDP, &buf);
+    // RFC 8200 §8.1: a computed checksum of 0 MUST be transmitted as 0xFFFF.
+    let wire_csum = if csum == 0 { 0xFFFF } else { csum };
+    buf[6..8].copy_from_slice(&wire_csum.to_be_bytes());
+    buf
+}
+
+/// Parses and checksum-validates a UDP over IPv6 datagram (RFC 8200 §8.1: rejects zero checksum).
+pub fn parse_udp_v6(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    data: &[u8],
+) -> Option<(UdpHeader, &[u8])> {
+    if data.len() < UDP_HEADER_LEN {
+        return None;
+    }
+    let length = u16::from_be_bytes([data[4], data[5]]);
+    if (length as usize) < UDP_HEADER_LEN || data.len() < length as usize {
+        return None;
+    }
+    let slice = &data[..length as usize];
+    let checksum = u16::from_be_bytes([data[6], data[7]]);
+    // RFC 8200 §8.1: IPv6 UDP receivers MUST discard packets with checksum == 0.
+    if checksum == 0 || ipv6_pseudo_checksum(src_ip, dst_ip, IPV6_NEXT_UDP, slice) != 0 {
+        return None;
+    }
+    let hdr = UdpHeader {
+        src_port: u16::from_be_bytes([data[0], data[1]]),
+        dst_port: u16::from_be_bytes([data[2], data[3]]),
+        length,
+        checksum,
+    };
+    Some((hdr, &slice[UDP_HEADER_LEN..]))
+}
+
+/// Encodes a TCP segment (20-byte header + `payload`) with IPv6 pseudo-header checksum.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_tcp_v6(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(TCP_HEADER_LEN + payload.len());
+    buf.extend_from_slice(&src_port.to_be_bytes());
+    buf.extend_from_slice(&dst_port.to_be_bytes());
+    buf.extend_from_slice(&seq.to_be_bytes());
+    buf.extend_from_slice(&ack.to_be_bytes());
+    buf.push(5 << 4);
+    buf.push(flags);
+    buf.extend_from_slice(&window.to_be_bytes());
+    buf.extend_from_slice(&[0, 0]);
+    buf.extend_from_slice(&[0, 0]);
+    buf.extend_from_slice(payload);
+    let csum = ipv6_pseudo_checksum(src_ip, dst_ip, IPV6_NEXT_TCP, &buf);
+    buf[16..18].copy_from_slice(&csum.to_be_bytes());
+    buf
+}
+
+/// Parses and checksum-validates a TCP over IPv6 segment, returning `(header, payload)`.
+pub fn parse_tcp_v6(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    data: &[u8],
+) -> Option<(TcpHeader, &[u8])> {
+    if data.len() < TCP_HEADER_LEN {
+        return None;
+    }
+    let data_offset = data[12] >> 4;
+    let hdr_len = (data_offset as usize) * 4;
+    if hdr_len < TCP_HEADER_LEN || data.len() < hdr_len {
+        return None;
+    }
+    if ipv6_pseudo_checksum(src_ip, dst_ip, IPV6_NEXT_TCP, data) != 0 {
+        return None;
+    }
+    let mut mss = None;
+    let mut wscale = None;
+    let mut opt_i = TCP_HEADER_LEN;
+    while opt_i < hdr_len {
+        match data[opt_i] {
+            0 => break,
+            1 => opt_i += 1,
+            kind => {
+                if opt_i + 1 >= hdr_len {
+                    break;
+                }
+                let opt_len = data[opt_i + 1] as usize;
+                if opt_len < 2 || opt_i + opt_len > hdr_len {
+                    break;
+                }
+                if kind == 2 && opt_len == 4 {
+                    mss = Some(u16::from_be_bytes([data[opt_i + 2], data[opt_i + 3]]));
+                } else if kind == 3 && opt_len == 3 {
+                    wscale = Some(data[opt_i + 2].min(14));
+                }
+                opt_i += opt_len;
+            }
+        }
+    }
+
+    let hdr = TcpHeader {
+        src_port: u16::from_be_bytes([data[0], data[1]]),
+        dst_port: u16::from_be_bytes([data[2], data[3]]),
+        seq: u32::from_be_bytes([data[4], data[5], data[6], data[7]]),
+        ack: u32::from_be_bytes([data[8], data[9], data[10], data[11]]),
+        data_offset,
+        flags: data[13],
+        window: u16::from_be_bytes([data[14], data[15]]),
+        checksum: u16::from_be_bytes([data[16], data[17]]),
+        urgent_ptr: u16::from_be_bytes([data[18], data[19]]),
+        mss,
+        wscale,
+    };
+    Some((hdr, &data[hdr_len..]))
 }
 
 /// Decoded ICMPv6 Echo Request (`128`) or Echo Reply (`129`) header (RFC 4443).
@@ -553,6 +917,215 @@ pub fn parse_neighbor_advertisement(
     })
 }
 
+/// Decoded NDP Router Solicitation message (RFC 4861 §4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouterSolicitation {
+    pub source_mac: Option<[u8; 6]>,
+}
+
+/// Decoded NDP Prefix Information option (RFC 4861 §4.6.2, type 3, length 32 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NdpPrefixInfo {
+    pub prefix_len: u8,
+    pub on_link: bool,
+    pub autonomous: bool,
+    pub valid_lifetime: u32,
+    pub preferred_lifetime: u32,
+    pub prefix: Ipv6Addr,
+}
+
+/// Decoded NDP Router Advertisement message (RFC 4861 §4.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouterAdvertisement {
+    pub cur_hop_limit: u8,
+    pub managed_flag: bool,
+    pub other_flag: bool,
+    pub router_lifetime: u16,
+    pub reachable_time: u32,
+    pub retrans_timer: u32,
+    pub source_mac: Option<[u8; 6]>,
+    pub prefix_info: Option<NdpPrefixInfo>,
+}
+
+/// Encodes an NDP Router Solicitation (ICMPv6 type 133) with optional Source Link-Layer
+/// Address option (type 1) and a valid RFC 8200 ICMPv6 checksum.
+pub fn encode_router_solicitation(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    source_mac: Option<[u8; 6]>,
+) -> Vec<u8> {
+    let opt_len = if source_mac.is_some() { 8 } else { 0 };
+    let mut buf = Vec::with_capacity(NDP_RS_HEADER_LEN + opt_len);
+    buf.push(ICMPV6_ROUTER_SOLICITATION);
+    buf.push(0); // code
+    buf.extend_from_slice(&[0, 0]); // checksum placeholder
+    buf.extend_from_slice(&[0, 0, 0, 0]); // reserved
+    if let Some(mac) = source_mac {
+        buf.push(NDP_OPT_SOURCE_LINK_LAYER);
+        buf.push(1);
+        buf.extend_from_slice(&mac);
+    }
+    let csum = ipv6_transport_checksum(src, dst, IPV6_NEXT_ICMPV6, &buf);
+    buf[2..4].copy_from_slice(&csum.to_be_bytes());
+    buf
+}
+
+/// Parses and validates an NDP Router Solicitation (ICMPv6 type 133).
+pub fn parse_router_solicitation(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    data: &[u8],
+) -> Option<RouterSolicitation> {
+    if data.len() < NDP_RS_HEADER_LEN {
+        return None;
+    }
+    if data[0] != ICMPV6_ROUTER_SOLICITATION || data[1] != 0 {
+        return None;
+    }
+    if ipv6_transport_checksum(src, dst, IPV6_NEXT_ICMPV6, data) != 0 {
+        return None;
+    }
+    let source_mac =
+        parse_ndp_lladdr_option(&data[NDP_RS_HEADER_LEN..], NDP_OPT_SOURCE_LINK_LAYER)?;
+    Some(RouterSolicitation { source_mac })
+}
+
+/// Encodes an NDP Router Advertisement (ICMPv6 type 134) with optional Source Link-Layer
+/// Address and Prefix Information options and a valid RFC 8200 ICMPv6 checksum.
+pub fn encode_router_advertisement(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    ra: &RouterAdvertisement,
+) -> Vec<u8> {
+    let opt_len =
+        if ra.source_mac.is_some() { 8 } else { 0 } + if ra.prefix_info.is_some() { 32 } else { 0 };
+    let mut buf = Vec::with_capacity(NDP_RA_HEADER_LEN + opt_len);
+    buf.push(ICMPV6_ROUTER_ADVERTISEMENT);
+    buf.push(0); // code
+    buf.extend_from_slice(&[0, 0]); // checksum placeholder
+    buf.push(ra.cur_hop_limit);
+    let mut flags = 0u8;
+    if ra.managed_flag {
+        flags |= 0x80;
+    }
+    if ra.other_flag {
+        flags |= 0x40;
+    }
+    buf.push(flags);
+    buf.extend_from_slice(&ra.router_lifetime.to_be_bytes());
+    buf.extend_from_slice(&ra.reachable_time.to_be_bytes());
+    buf.extend_from_slice(&ra.retrans_timer.to_be_bytes());
+    if let Some(mac) = ra.source_mac {
+        buf.push(NDP_OPT_SOURCE_LINK_LAYER);
+        buf.push(1);
+        buf.extend_from_slice(&mac);
+    }
+    if let Some(pi) = ra.prefix_info {
+        buf.push(NDP_OPT_PREFIX_INFO);
+        buf.push(4); // 4 * 8 = 32 bytes
+        buf.push(pi.prefix_len);
+        let mut pflags = 0u8;
+        if pi.on_link {
+            pflags |= NDP_PREFIX_FLAG_ONLINK;
+        }
+        if pi.autonomous {
+            pflags |= NDP_PREFIX_FLAG_AUTONOMOUS;
+        }
+        buf.push(pflags);
+        buf.extend_from_slice(&pi.valid_lifetime.to_be_bytes());
+        buf.extend_from_slice(&pi.preferred_lifetime.to_be_bytes());
+        buf.extend_from_slice(&[0, 0, 0, 0]); // reserved2
+        buf.extend_from_slice(&pi.prefix.0);
+    }
+    let csum = ipv6_transport_checksum(src, dst, IPV6_NEXT_ICMPV6, &buf);
+    buf[2..4].copy_from_slice(&csum.to_be_bytes());
+    buf
+}
+
+/// Parses and validates an NDP Router Advertisement (ICMPv6 type 134).
+pub fn parse_router_advertisement(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    data: &[u8],
+) -> Option<RouterAdvertisement> {
+    if data.len() < NDP_RA_HEADER_LEN {
+        return None;
+    }
+    if data[0] != ICMPV6_ROUTER_ADVERTISEMENT || data[1] != 0 {
+        return None;
+    }
+    if ipv6_transport_checksum(src, dst, IPV6_NEXT_ICMPV6, data) != 0 {
+        return None;
+    }
+    let cur_hop_limit = data[4];
+    let flags = data[5];
+    let router_lifetime = u16::from_be_bytes([data[6], data[7]]);
+    let reachable_time = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
+    let retrans_timer = u32::from_be_bytes([data[12], data[13], data[14], data[15]]);
+
+    let mut source_mac = None;
+    let mut prefix_info = None;
+    let options = &data[NDP_RA_HEADER_LEN..];
+    let mut pos = 0usize;
+    while pos < options.len() {
+        if pos + 2 > options.len() {
+            return None;
+        }
+        let opt_type = options[pos];
+        let opt_units = options[pos + 1] as usize;
+        if opt_units == 0 {
+            return None;
+        }
+        let opt_len = opt_units.checked_mul(8)?;
+        let opt_end = pos.checked_add(opt_len)?;
+        if opt_end > options.len() {
+            return None;
+        }
+        if opt_type == NDP_OPT_SOURCE_LINK_LAYER && opt_len == 8 {
+            let mut mac = [0u8; 6];
+            mac.copy_from_slice(&options[pos + 2..pos + 8]);
+            source_mac = Some(mac);
+        } else if opt_type == NDP_OPT_PREFIX_INFO && opt_len == 32 && prefix_info.is_none() {
+            let prefix_len = options[pos + 2];
+            let pflags = options[pos + 3];
+            let valid_lifetime = u32::from_be_bytes([
+                options[pos + 4],
+                options[pos + 5],
+                options[pos + 6],
+                options[pos + 7],
+            ]);
+            let preferred_lifetime = u32::from_be_bytes([
+                options[pos + 8],
+                options[pos + 9],
+                options[pos + 10],
+                options[pos + 11],
+            ]);
+            let mut pfx = [0u8; 16];
+            pfx.copy_from_slice(&options[pos + 16..pos + 32]);
+            prefix_info = Some(NdpPrefixInfo {
+                prefix_len,
+                on_link: (pflags & NDP_PREFIX_FLAG_ONLINK) != 0,
+                autonomous: (pflags & NDP_PREFIX_FLAG_AUTONOMOUS) != 0,
+                valid_lifetime,
+                preferred_lifetime,
+                prefix: Ipv6Addr(pfx),
+            });
+        }
+        pos = opt_end;
+    }
+
+    Some(RouterAdvertisement {
+        cur_hop_limit,
+        managed_flag: (flags & 0x80) != 0,
+        other_flag: (flags & 0x40) != 0,
+        router_lifetime,
+        reachable_time,
+        retrans_timer,
+        source_mac,
+        prefix_info,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::format;
@@ -708,5 +1281,124 @@ mod tests {
         let mut bad_na = na_bytes.clone();
         bad_na[4] ^= 0x10;
         assert!(parse_neighbor_advertisement(router_ip, client_ip, &bad_na).is_none());
+    }
+
+    #[test]
+    fn ipv6_parse_and_format_rfc5952_and_ipaddr() {
+        use crate::proto::IpAddr;
+
+        assert_eq!(parse_ipv6_addr("::"), Some(Ipv6Addr::UNSPECIFIED));
+        assert_eq!(format_ipv6(Ipv6Addr::UNSPECIFIED), "::");
+        assert_eq!(parse_ipv6_addr("::1"), Some(Ipv6Addr::LOOPBACK));
+        assert_eq!(format_ipv6(Ipv6Addr::LOOPBACK), "::1");
+
+        let full = parse_ipv6_addr("2001:0db8:0000:0000:0000:ff00:0042:8329").expect("full ipv6");
+        assert_eq!(format_ipv6(full), "2001:db8::ff00:42:8329");
+        assert_eq!(parse_ipv6_addr("2001:DB8::FF00:42:8329"), Some(full));
+
+        // RFC 5952 §4.2.2: single zero segment MUST NOT be shortened to "::".
+        let single_zero = parse_ipv6_addr("2001:db8:0:1:1:1:1:1").expect("single zero");
+        assert_eq!(format_ipv6(single_zero), "2001:db8:0:1:1:1:1:1");
+
+        // Trailing "::" compression.
+        let pfx = parse_ipv6_addr("2001:db8::").expect("trailing ::");
+        assert_eq!(format_ipv6(pfx), "2001:db8::");
+
+        // Embedded IPv4-mapped IPv6 address.
+        let v4mapped = parse_ipv6_addr("::ffff:192.0.2.128").expect("v4 mapped");
+        assert_eq!(
+            v4mapped,
+            Ipv6Addr::new([0, 0, 0, 0, 0, 0xffff, 0xc000, 0x0280])
+        );
+
+        // Invalid literals must be rejected.
+        for bad in [
+            "",
+            ":::",
+            "2001::db8::1",
+            "1:2:3:4:5:6:7",
+            "1:2:3:4:5:6:7:8:9",
+            "12345::1",
+            "2001:db8::g",
+            ":1:2",
+            "1:2:",
+            "2001:db8:1:2:3:4:5:6::",
+        ] {
+            assert_eq!(parse_ipv6_addr(bad), None, "expected None for {bad:?}");
+        }
+
+        // IpAddr dual-stack parse/display.
+        let v4 = IpAddr::parse("10.0.2.15").expect("ip v4");
+        assert_eq!(v4, IpAddr::V4([10, 0, 2, 15]));
+        assert_eq!(format!("{v4}"), "10.0.2.15");
+        let v6 = IpAddr::parse("2001:db8::1").expect("ip v6");
+        assert!(v6.is_v6());
+        assert_eq!(format!("{v6}"), "2001:db8::1");
+        assert!(IpAddr::parse("::1").unwrap().is_loopback());
+        assert!(IpAddr::parse("127.0.0.1").unwrap().is_loopback());
+    }
+
+    #[test]
+    fn ipv6_udp_tcp_and_ndp_rs_ra_codecs() {
+        use crate::proto::{TCP_ACK, TCP_SYN};
+
+        let src = parse_ipv6_addr("2001:db8::10").unwrap();
+        let dst = parse_ipv6_addr("2001:db8::20").unwrap();
+
+        // UDP over IPv6 roundtrip + mandatory non-zero checksum (RFC 8200 §8.1).
+        let udp = encode_udp_v6(src, dst, 40000, 5353, b"hello-v6-udp");
+        let (uhdr, upl) = parse_udp_v6(src, dst, &udp).expect("parse udp v6");
+        assert_eq!(uhdr.src_port, 40000);
+        assert_eq!(uhdr.dst_port, 5353);
+        assert_eq!(upl, b"hello-v6-udp");
+        assert_ne!(uhdr.checksum, 0);
+
+        let mut zero_csum = udp.clone();
+        zero_csum[6] = 0;
+        zero_csum[7] = 0;
+        assert!(parse_udp_v6(src, dst, &zero_csum).is_none());
+
+        // TCP over IPv6 roundtrip + pseudo-header validation.
+        let tcp = encode_tcp_v6(src, dst, 50000, 443, 1000, 2000, TCP_SYN | TCP_ACK, 32768, b"ok");
+        let (thdr, tpl) = parse_tcp_v6(src, dst, &tcp).expect("parse tcp v6");
+        assert_eq!(thdr.src_port, 50000);
+        assert_eq!(thdr.dst_port, 443);
+        assert_eq!(thdr.seq, 1000);
+        assert_eq!(thdr.ack, 2000);
+        assert_eq!(tpl, b"ok");
+        assert!(parse_tcp_v6(src, Ipv6Addr::LOOPBACK, &tcp).is_none());
+
+        // NDP Router Solicitation & Router Advertisement roundtrip.
+        let host_mac = [0x52, 0x54, 0x00, 0x01, 0x02, 0x03];
+        let rtr_mac = [0x52, 0x54, 0x00, 0xFE, 0xFE, 0x01];
+        let host_ll = Ipv6Addr::from_eui64_link_local(host_mac);
+        let rtr_ll = Ipv6Addr::from_eui64_link_local(rtr_mac);
+
+        let rs_bytes = encode_router_solicitation(host_ll, Ipv6Addr::ALL_ROUTERS_MULTICAST, Some(host_mac));
+        let rs = parse_router_solicitation(host_ll, Ipv6Addr::ALL_ROUTERS_MULTICAST, &rs_bytes)
+            .expect("parse RS");
+        assert_eq!(rs.source_mac, Some(host_mac));
+
+        let ra_in = RouterAdvertisement {
+            cur_hop_limit: 64,
+            managed_flag: false,
+            other_flag: true,
+            router_lifetime: 1800,
+            reachable_time: 0,
+            retrans_timer: 0,
+            source_mac: Some(rtr_mac),
+            prefix_info: Some(NdpPrefixInfo {
+                prefix_len: 64,
+                on_link: true,
+                autonomous: true,
+                valid_lifetime: 86400,
+                preferred_lifetime: 14400,
+                prefix: parse_ipv6_addr("2001:db8:cafe::").unwrap(),
+            }),
+        };
+        let ra_bytes = encode_router_advertisement(rtr_ll, Ipv6Addr::ALL_NODES_MULTICAST, &ra_in);
+        let ra_out = parse_router_advertisement(rtr_ll, Ipv6Addr::ALL_NODES_MULTICAST, &ra_bytes)
+            .expect("parse RA");
+        assert_eq!(ra_out, ra_in);
     }
 }

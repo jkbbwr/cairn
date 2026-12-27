@@ -1,21 +1,34 @@
 #![no_std]
 
-//! Cairn OS userspace filesystem & VirtIO-PCI block driver library (`cairn-fs`).
+//! Cairn OS userspace filesystem, VirtIO storage/host-share drivers, and capability-attenuated VFS (`cairn-fs`).
 //!
-//! Zero external dependencies, `#![no_std]`, stable Rust 2024:
-//! - [`fat`]: Read-only FAT12/FAT16/FAT32 + MBR filesystem with VFAT Long File Name (LFN) support.
+//! Zero external dependencies, `#![no_std]` + `alloc`, stable Rust 2024:
+//! - [`fat`]: Zero-allocation read-only FAT12/FAT16/FAT32 + MBR filesystem with VFAT LFN support.
+//! - [`fat32`]: Full read/write FAT32 filesystem with cluster allocation and UTF-16LE VFAT LFN generation.
 //! - [`virtio`]: Userspace VirtIO-PCI 1.0 modern block driver backed by native hardware IOMMU DMA.
 //! - [`virtio_rng`]: Userspace VirtIO-PCI 1.0 modern hardware entropy driver and [`EntropySource`].
+//! - [`virtio_9p`]: VirtIO-9p (`9P2000.L`) host-share wire protocol, VirtIO-PCI driver, and [`NinePFs`] client.
+//! - [`vfs`]: Capability-attenuated [`DirCap`] path confinement, [`MountTable`], and in-memory [`TmpFs`].
+
+extern crate alloc;
 
 #[cfg(test)]
 extern crate std;
 
 pub mod fat;
+pub mod fat32;
+pub mod vfs;
 pub mod virtio;
+pub mod virtio_9p;
 pub mod virtio_rng;
 
 pub use fat::{BlockReader, DirEntry, FatKind, FatVolume, SECTOR_SIZE};
+pub use fat32::{Fat32Bpb, Fat32DirEntry, Fat32Stat, Fat32Volume, format_fat32_image};
+pub use vfs::{DirCap, DirRights, MountFs, MountTable, TmpFs, VfsDirEntry, VfsStat};
 pub use virtio::VirtioBlkDriver;
+pub use virtio_9p::{
+    NinePDirEntry, NinePFs, NinePStat, NinePTransport, Qid, RMessage, TMessage, Virtio9pDevice,
+};
 pub use virtio_rng::{EntropySource, SplitMix64, VirtioRngDriver};
 
 /// Read/write 512-byte sector block device abstraction used by `cairn-ext4`,

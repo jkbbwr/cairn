@@ -187,7 +187,7 @@ impl ShellHost for RpcShellHost {
         Err(errno::ERR_PERM)
     }
 
-    fn tap_snapshot(&mut self, _ipc_group: u32) -> Result<ShellTapSnapshot, i64> {
+    fn tap_snapshot(&mut self, _endpoint_cap: CapId) -> Result<ShellTapSnapshot, i64> {
         Err(errno::ERR_PERM)
     }
 

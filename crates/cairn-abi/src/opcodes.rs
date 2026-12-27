@@ -11,6 +11,12 @@ impl CapId {
     pub const SELF_CSPACE: Self = Self(1);
     pub const SELF_QUOTA: Self = Self(2);
     pub const SELF_SYSTEM_RING: Self = Self(3);
+    /// Well-known child CSpace slot populated with the peer wakeup `Doorbell` when spawned
+    /// with a capability `Endpoint` binding.
+    pub const BOOTSTRAP_DOORBELL: Self = Self(10);
+    /// Well-known child CSpace slot populated with the derived `CapEndpoint` when spawned
+    /// with a capability `Endpoint` binding.
+    pub const BOOTSTRAP_ENDPOINT: Self = Self(11);
 
     #[inline]
     pub const fn raw(self) -> u32 {

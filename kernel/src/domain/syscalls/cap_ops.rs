@@ -244,6 +244,7 @@ impl KernelRuntime {
         }
         for ep_id in revoked_endpoints {
             let _ = self.escrow.purge_endpoint(ep_id);
+            self.teardown_peer_ring_by_endpoint(ep_id);
         }
         if self.escrow.is_empty() {
             self.earliest_escrow_expiry_ns = u64::MAX;

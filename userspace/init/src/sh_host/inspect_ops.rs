@@ -177,9 +177,9 @@ impl InitShellHost {
         Ok((records, write_seq))
     }
 
-    pub(super) fn tap_snapshot_impl(&mut self, ipc_group: u32) -> Result<ShellTapSnapshot, i64> {
+    pub(super) fn tap_snapshot_impl(&mut self, endpoint_cap: CapId) -> Result<ShellTapSnapshot, i64> {
         let ud_att = self.alloc_ud();
-        let _ = self.submit(sqe_ring_tap_attach(ipc_group, RING_TAP_BASE_VA, 0, ud_att))?;
+        let _ = self.submit(sqe_ring_tap_attach(endpoint_cap, RING_TAP_BASE_VA, 0, ud_att))?;
 
         let (
             upstream_sq_tail,
@@ -216,10 +216,10 @@ impl InitShellHost {
         };
 
         let ud_det = self.alloc_ud();
-        let _ = self.submit(sqe_ring_tap_detach(ipc_group, ud_det));
+        let _ = self.submit(sqe_ring_tap_detach(endpoint_cap, ud_det));
 
         Ok(ShellTapSnapshot {
-            ipc_group,
+            endpoint_cap,
             upstream_sq_tail,
             upstream_sq_head,
             upstream_cq_tail,

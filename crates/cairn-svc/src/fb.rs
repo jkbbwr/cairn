@@ -186,10 +186,12 @@ pub mod fb_op {
     pub const TOGGLE_DASHBOARD: u16 = 16;
 
     /// Supervisor-only: attach an independent GUI client SPSC channel (`OP_RING_CREATE`
-    /// consumer end + `CapEndpoint`) into `fb-svc` client slot `args[0]` (`0..MAX_FB_CLIENTS`):
+    /// consumer end on a capability `CapEndpoint` transferred via `OP_CAP_SEND` escrow) into
+    /// `fb-svc` client slot `args[0]` (`0..MAX_FB_CLIENTS`):
+    /// - `cap_or_grant`: escrow `grant_id` (`u32`, non-zero) transferring the client `CapEndpoint`
     /// - `args[0]`: `client_slot` (`0..8`)
-    /// - `args[1]`: `ipc_group_id` (`u32`, non-zero)
-    /// - `args[2]`: `max_trust_tier` (`TrustTier as u8`, e.g. `User` or `System`)
+    /// - `args[1]`: `max_trust_tier` (`TrustTier as u8`, e.g. `User` or `System`)
+    /// - `args[2]`: `escrow_seq_token: u64`
     ///
     /// Completion: `Cqe::simple(ud, OK, 0)` or `ERR_PERM`/`ERR_INVAL`/`ERR_BUSY`.
     pub const ATTACH_CLIENT: u16 = 17;
@@ -1458,16 +1460,18 @@ impl FbServiceClient {
         }
     }
 
-    /// Supervisor-only: attaches an independent GUI client IPC group to `fb-svc` client slot
-    /// `client_slot` (`0..MAX_FB_CLIENTS`) with ceiling `max_trust_tier`.
-    pub fn attach_client(
+    /// Supervisor-only: attaches an independent GUI client `CapEndpoint` already staged via
+    /// `OP_CAP_SEND` (`grant_id`, `escrow_seq_token`) into `fb-svc` client slot `client_slot`
+    /// (`0..MAX_FB_CLIENTS`) with ceiling `max_trust_tier`.
+    pub fn attach_client_grant(
         &mut self,
         sys: &mut SystemRing,
         client_slot: usize,
-        ipc_group: u32,
+        grant_id: u32,
+        escrow_seq_token: u64,
         max_trust_tier: TrustTier,
     ) -> Result<(), i64> {
-        if client_slot >= MAX_FB_CLIENTS || ipc_group == 0 {
+        if client_slot >= MAX_FB_CLIENTS || grant_id == 0 {
             return Err(errno::ERR_INVAL);
         }
         let ud = self.rpc.next_user_data();
@@ -1475,8 +1479,14 @@ impl FbServiceClient {
             sys,
             Sqe {
                 opcode: fb_op::ATTACH_CLIENT,
+                cap_or_grant: grant_id,
                 user_data: ud,
-                args: [client_slot as u64, ipc_group as u64, max_trust_tier as u64, 0],
+                args: [
+                    client_slot as u64,
+                    max_trust_tier as u64,
+                    escrow_seq_token,
+                    0,
+                ],
                 ..Sqe::default()
             },
         )?;
@@ -1485,6 +1495,50 @@ impl FbServiceClient {
         } else {
             Ok(())
         }
+    }
+
+    /// Supervisor-only: transfers `client_endpoint_cap` via `OP_CAP_SEND` on `self.endpoint`
+    /// and attaches it to `fb-svc` client slot `client_slot` (`0..MAX_FB_CLIENTS`) with ceiling
+    /// `max_trust_tier`.
+    pub fn attach_client(
+        &mut self,
+        sys: &mut SystemRing,
+        client_slot: usize,
+        client_endpoint_cap: CapId,
+        max_trust_tier: TrustTier,
+    ) -> Result<(), i64> {
+        if client_slot >= MAX_FB_CLIENTS {
+            return Err(errno::ERR_INVAL);
+        }
+        if self.endpoint == CapId::INVALID || client_endpoint_cap == CapId::INVALID {
+            return Err(errno::ERR_BADCAP);
+        }
+        let seq_token = self.rpc.next_user_data();
+        let send_ud = SYS_CAP_SEND_UD_TAG | seq_token;
+        let send_cqe = sys.submit_sync(Sqe {
+            opcode: opcode::OP_CAP_SEND,
+            cap_or_grant: self.endpoint.raw(),
+            user_data: send_ud,
+            args: [
+                client_endpoint_cap.raw() as u64,
+                (cap_rights::READ | cap_rights::WRITE | cap_rights::MAP | cap_rights::GRANT) as u64,
+                seq_token,
+                0,
+            ],
+            ..Sqe::default()
+        })?;
+        let grant_id = extract_grant_id(&send_cqe)?;
+        let res = self.attach_client_grant(sys, client_slot, grant_id, seq_token, max_trust_tier);
+        if res.is_err() {
+            let cancel_ud = SYS_CAP_SEND_UD_TAG | self.rpc.next_user_data();
+            let _ = sys.submit_sync(Sqe {
+                opcode: opcode::OP_CAP_CANCEL_GRANT,
+                cap_or_grant: grant_id,
+                user_data: cancel_ud,
+                ..Sqe::default()
+            });
+        }
+        res
     }
 
     /// Supervisor-only: detaches GUI client slot `client_slot` (`0..MAX_FB_CLIENTS`),
@@ -2588,17 +2642,17 @@ mod tests {
 
         let mut client = FbServiceClient::new(peer_prod, client_slab, CapId::INVALID);
         client
-            .attach_client(&mut client_sys, 0, 30, TrustTier::User)
+            .attach_client_grant(&mut client_sys, 0, 30, 0xA1, TrustTier::User)
             .expect("attach slot 0");
         client
-            .attach_client(&mut client_sys, 1, 31, TrustTier::System)
+            .attach_client_grant(&mut client_sys, 1, 31, 0xA2, TrustTier::System)
             .expect("attach slot 1");
         assert_eq!(
-            client.attach_client(&mut client_sys, 0, 30, TrustTier::User),
+            client.attach_client_grant(&mut client_sys, 0, 30, 0xA3, TrustTier::User),
             Err(errno::ERR_BUSY)
         );
         assert_eq!(
-            client.attach_client(&mut client_sys, MAX_FB_CLIENTS, 38, TrustTier::User),
+            client.attach_client_grant(&mut client_sys, MAX_FB_CLIENTS, 38, 0xA4, TrustTier::User),
             Err(errno::ERR_INVAL)
         );
 

@@ -6,17 +6,16 @@ use alloc::vec::Vec;
 use cairn_sh::ShellHost;
 use cairn_std::{SpawnConfig, spawn_elf_from_bytes};
 use cairn_test::{
-    CapId, Sqe, domain_state, opcode, sqe_cap_revoke, sqe_flags, sqe_inspect_domain,
-    sqe_quota_split,
+    CapId, domain_state, sqe_cap_revoke, sqe_flags, sqe_inspect_domain, sqe_quota_split,
 };
 
 use super::RestartPolicy;
 use super::rings::unmap_peer_ring;
 use crate::sh_host::InitShellHost;
 use crate::{
-    BROKER_RING_VA, CAP_FB_SVC_ENDPOINT, CAP_FB_SVC_QUOTA, CAP_SHELL_BROKER_QUOTA,
-    CAP_SHELL_NET_QUOTA, CAP_SHELL_STORE_ENDPOINT, CAP_SHELL_STORE_QUOTA, CAP_SHELL_TTY_QUOTA,
-    CHILD_DOMAIN_QUOTA_BYTES, FB_SVC_RING_VA, NET_SVC_RING_VA, STORE_SVC_RING_VA, TTY_SVC_RING_VA,
+    BROKER_RING_VA, CAP_FB_SVC_QUOTA, CAP_SHELL_BROKER_QUOTA, CAP_SHELL_NET_QUOTA,
+    CAP_SHELL_STORE_QUOTA, CAP_SHELL_TTY_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, FB_SVC_RING_VA,
+    NET_SVC_RING_VA, STORE_SVC_RING_VA, TTY_SVC_RING_VA,
 };
 
 impl InitShellHost {
@@ -85,6 +84,14 @@ impl InitShellHost {
                     if let Some((_, old_dom, old_db)) = self.broker.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
+                        if let Some((old_ep, _)) = self.broker_ep.take() {
+                            let ud_ep = self.alloc_ud();
+                            let _ = self.submit(sqe_cap_revoke(
+                                old_ep,
+                                sqe_flags::FORCE_CASCADE,
+                                ud_ep,
+                            ));
+                        }
                         let ud_db = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
                         let ud_q = self.alloc_ud();
@@ -132,6 +139,14 @@ impl InitShellHost {
                     if let Some((_, old_dom, old_db)) = self.tty.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
+                        if let Some((old_ep, _)) = self.tty_ep.take() {
+                            let ud_ep = self.alloc_ud();
+                            let _ = self.submit(sqe_cap_revoke(
+                                old_ep,
+                                sqe_flags::FORCE_CASCADE,
+                                ud_ep,
+                            ));
+                        }
                         let ud_db = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
                         let ud_q = self.alloc_ud();
@@ -153,13 +168,14 @@ impl InitShellHost {
                     if let Some((_, old_dom, old_db)) = self.store_svc.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
-                        let ud_ep = self.alloc_ud();
-                        let _ = self.submit(Sqe {
-                            opcode: opcode::OP_CAP_CLOSE,
-                            cap_or_grant: CAP_SHELL_STORE_ENDPOINT.raw(),
-                            user_data: ud_ep,
-                            ..Sqe::default()
-                        });
+                        if let Some((old_ep, _)) = self.store_ep.take() {
+                            let ud_ep = self.alloc_ud();
+                            let _ = self.submit(sqe_cap_revoke(
+                                old_ep,
+                                sqe_flags::FORCE_CASCADE,
+                                ud_ep,
+                            ));
+                        }
                         let ud_db = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
                         let ud_q = self.alloc_ud();
@@ -181,6 +197,14 @@ impl InitShellHost {
                     if let Some((_, old_dom, old_db)) = self.net_svc.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
+                        if let Some((old_ep, _)) = self.net_ep.take() {
+                            let ud_ep = self.alloc_ud();
+                            let _ = self.submit(sqe_cap_revoke(
+                                old_ep,
+                                sqe_flags::FORCE_CASCADE,
+                                ud_ep,
+                            ));
+                        }
                         let ud_db = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
                         let ud_q = self.alloc_ud();
@@ -202,13 +226,14 @@ impl InitShellHost {
                     if let Some((_, old_dom, old_db, _)) = self.fb_svc.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
-                        let ud_ep = self.alloc_ud();
-                        let _ = self.submit(Sqe {
-                            opcode: opcode::OP_CAP_CLOSE,
-                            cap_or_grant: CAP_FB_SVC_ENDPOINT.raw(),
-                            user_data: ud_ep,
-                            ..Sqe::default()
-                        });
+                        if let Some((old_ep, _)) = self.fb_ep.take() {
+                            let ud_ep = self.alloc_ud();
+                            let _ = self.submit(sqe_cap_revoke(
+                                old_ep,
+                                sqe_flags::FORCE_CASCADE,
+                                ud_ep,
+                            ));
+                        }
                         let ud_db = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
                         let ud_q = self.alloc_ud();

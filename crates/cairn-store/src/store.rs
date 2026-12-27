@@ -1,5 +1,6 @@
 //! CairnStore transactional Copy-on-Write Object / Tag / Snapshot storage engine.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -12,6 +13,11 @@ use crate::format::{
     BLOCK_SIZE, BlockBitmap, Extent, FIRST_DATA_BLOCK, FORMAT_VERSION, MIN_VOLUME_BLOCKS,
     ObjectRecord, SECTORS_PER_BLOCK, SUPERBLOCK_MAGIC, SnapshotEntry, Superblock, decode_catalog,
     decode_snapshot_table, encode_catalog, encode_snapshot_table,
+};
+use crate::meta::{
+    AUDIT_UNSEALED_KEY, AUDIT_UNSEALED_VAL, AutoMetaContext, ERR_AMBIGUOUS, PolicyMode,
+    ScopedCandidate, is_reserved_sys_key, is_valid_space, sha256_prefix16, sniff_kind_and_format,
+    stamp_auto_metadata, upsert_single_tag,
 };
 
 /// Monotonic unique object identifier within a `CairnStore` volume.
@@ -73,12 +79,73 @@ pub struct ObjMeta {
 }
 
 impl ObjMeta {
-    /// Returns the value of the `"name"` tag if present.
-    pub fn name(&self) -> Option<&str> {
+    /// Returns the first value attached to tag `key`, if present.
+    pub fn tag_value(&self, key: &str) -> Option<&str> {
         self.tags
             .iter()
-            .find(|t| t.key == "name")
+            .find(|t| t.key == key)
             .map(|t| t.val.as_str())
+    }
+
+    /// Returns the value of the `"name"` tag if present.
+    pub fn name(&self) -> Option<&str> {
+        self.tag_value("name")
+    }
+
+    /// Returns the value of the `"owner"` tag if present.
+    pub fn owner(&self) -> Option<&str> {
+        self.tag_value("owner")
+    }
+
+    /// Returns the value of the `"space"` tag if present.
+    pub fn space(&self) -> Option<&str> {
+        self.tag_value("space")
+    }
+
+    /// Returns the value of the `"kind"` tag if present.
+    pub fn kind(&self) -> Option<&str> {
+        self.tag_value("kind")
+    }
+
+    /// Returns the value of the `"format"` tag if present.
+    pub fn format(&self) -> Option<&str> {
+        self.tag_value("format")
+    }
+
+    /// Returns the value of the `"tier"` tag if present.
+    pub fn tier(&self) -> Option<&str> {
+        self.tag_value("tier")
+    }
+
+    /// Returns the value of the `"sha256"` tag if present.
+    pub fn sha256(&self) -> Option<&str> {
+        self.tag_value("sha256")
+    }
+
+    /// Returns the value of the `"schema"` tag if present.
+    pub fn schema(&self) -> Option<&str> {
+        self.tag_value("schema")
+    }
+
+    /// Returns the parsed `created_ns` timestamp tag if present and valid.
+    pub fn created_ns(&self) -> Option<u64> {
+        self.tag_value("created_ns").and_then(|s| s.parse::<u64>().ok())
+    }
+
+    /// Returns the parsed `updated_ns` timestamp tag if present and valid.
+    pub fn updated_ns(&self) -> Option<u64> {
+        self.tag_value("updated_ns").and_then(|s| s.parse::<u64>().ok())
+    }
+
+    /// Converts this object's scope labels into a [`ScopedCandidate`] for ambiguity reporting.
+    pub fn to_scoped_candidate(&self) -> ScopedCandidate {
+        ScopedCandidate {
+            id: self.id,
+            owner: String::from(self.owner().unwrap_or("")),
+            space: String::from(self.space().unwrap_or("")),
+            kind: String::from(self.kind().unwrap_or("")),
+            name: String::from(self.name().unwrap_or("")),
+        }
     }
 
     /// Returns `true` if this object carries the exact `(key, val)` tag.
@@ -288,20 +355,27 @@ impl<B: BlockDevice> CairnStore<B> {
 
     /// Writes an object identified by `tags`.
     ///
-    /// If `tags` contains a `("name", name)` entry and an object with that name already exists,
-    /// atomically updates that object's data and merges any additional tags; otherwise creates a
-    /// fresh object.
+    /// Upsert matches on the scoped tuple `(owner, space, kind, name)` whenever `name` is
+    /// present (falling back to unscoped `name` match only when `owner`, `space`, and `kind`
+    /// are all absent on both existing and incoming tags). Thus distinct owners, spaces, or
+    /// kinds sharing the same `name` never overwrite each other.
     pub fn put(&mut self, tags: &[(&str, &str)], data: &[u8]) -> Result<ObjId, i64> {
-        if let Some((_, name)) = tags.iter().find(|(k, _)| *k == "name")
-            && let Some(existing_id) = self.find_by_name(name).map(|m| m.id)
-        {
-            return self.update_existing_with_tags(existing_id, tags, data);
+        if let Some((_, name)) = tags.iter().rev().find(|(k, _)| *k == "name") {
+            let owner = normalize_opt_tag(tags, "owner");
+            let space = normalize_opt_tag(tags, "space");
+            let kind = normalize_opt_tag(tags, "kind");
+            if let Some(existing_id) = self
+                .find_upsert_target(owner, space, kind, name)
+                .map(|m| m.id)
+            {
+                return self.update_existing_with_tags(existing_id, tags, data);
+            }
         }
         self.create(tags, data)
     }
 
-    /// Atomically updates an existing object named `name` (merging `extra_tags`) or creates a new
-    /// object tagged `name:<name>` + `extra_tags`.
+    /// Atomically updates an existing object matching `(owner, space, kind, name)` (derived
+    /// from `extra_tags` + `name`) or creates a new object tagged `name:<name>` + `extra_tags`.
     pub fn put_named(
         &mut self,
         name: &str,
@@ -311,7 +385,13 @@ impl<B: BlockDevice> CairnStore<B> {
         if name.is_empty() {
             return Err(errno::ERR_INVAL);
         }
-        if let Some(existing_id) = self.find_by_name(name).map(|m| m.id) {
+        let owner = normalize_opt_tag(extra_tags, "owner");
+        let space = normalize_opt_tag(extra_tags, "space");
+        let kind = normalize_opt_tag(extra_tags, "kind");
+        if let Some(existing_id) = self
+            .find_upsert_target(owner, space, kind, name)
+            .map(|m| m.id)
+        {
             return self.update_existing_with_tags(existing_id, extra_tags, data);
         }
 
@@ -323,6 +403,115 @@ impl<B: BlockDevice> CairnStore<B> {
             }
         }
         self.create(&all_tags, data)
+    }
+
+    /// Scoped, policy-enforced upsert keyed by `(owner, space=None, kind, name)` with automatic
+    /// unspoofable metadata stamping (`owner`, `kind`, `format`, `created_ns`, `updated_ns`,
+    /// `sha256`, `tier`, `sealed`).
+    ///
+    /// If `extra_tags` carries a valid `("space", s)` tag, that space is included in the
+    /// uniqueness tuple `(owner, space, kind, name)`. Passing `kind == ""` infers `kind` and
+    /// `format` automatically from `data` via [`sniff_kind_and_format`].
+    pub fn put_scoped(
+        &mut self,
+        owner: &str,
+        kind: &str,
+        name: &str,
+        extra_tags: &[(&str, &str)],
+        data: &[u8],
+        now_ns: u64,
+    ) -> Result<ObjId, i64> {
+        self.put_scoped_in_space(owner, None, kind, name, extra_tags, data, now_ns)
+    }
+
+    /// Scoped, policy-enforced upsert keyed by `(owner, space, kind, name)` with automatic
+    /// unspoofable metadata stamping.
+    pub fn put_scoped_in_space(
+        &mut self,
+        owner: &str,
+        space: Option<&str>,
+        kind: &str,
+        name: &str,
+        extra_tags: &[(&str, &str)],
+        data: &[u8],
+        now_ns: u64,
+    ) -> Result<ObjId, i64> {
+        let mut ctx = AutoMetaContext::new(owner, now_ns, "user", false);
+        if let Some(sp) = space
+            && !sp.is_empty()
+        {
+            ctx = ctx.with_space(sp);
+        }
+        if kind.is_empty() {
+            self.put_with_context(&ctx, name, extra_tags, data, PolicyMode::Strict)
+        } else {
+            let mut tags = Vec::with_capacity(extra_tags.len() + 1);
+            for &(k, v) in extra_tags {
+                if k != "kind" {
+                    tags.push((k, v));
+                }
+            }
+            tags.push(("kind", kind));
+            self.put_with_context(&ctx, name, &tags, data, PolicyMode::Strict)
+        }
+    }
+
+    /// Full-control scoped upsert using an authenticated [`AutoMetaContext`] and explicit
+    /// [`PolicyMode`]. Used by `store-svc` and [`Self::put_scoped_in_space`].
+    pub fn put_with_context(
+        &mut self,
+        ctx: &AutoMetaContext<'_>,
+        name: &str,
+        extra_tags: &[(&str, &str)],
+        data: &[u8],
+        mode: PolicyMode,
+    ) -> Result<ObjId, i64> {
+        if name.is_empty() {
+            return Err(errno::ERR_INVAL);
+        }
+
+        // Resolve the effective (owner, space, kind) tuple first so upsert targets the exact
+        // scoped object without colliding across owners, spaces, or kinds.
+        let (sniffed_kind, _) = sniff_kind_and_format(data);
+        let eff_kind = match normalize_opt_tag(extra_tags, "kind") {
+            Some(k) => k,
+            None => sniffed_kind,
+        };
+        let eff_space = match extra_tags
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == "space")
+            .map(|(_, v)| *v)
+        {
+            Some(s) => {
+                if !is_valid_space(s) {
+                    return Err(errno::ERR_INVAL);
+                }
+                Some(s)
+            }
+            None => ctx.default_space.filter(|s| !s.is_empty()),
+        };
+
+        let existing = self
+            .find_scoped_in_space(ctx.owner, eff_space, eff_kind, name)
+            .cloned();
+
+        let mut caller_tags = Vec::with_capacity(extra_tags.len() + 1);
+        caller_tags.push(("name", name));
+        for &(k, v) in extra_tags {
+            if k != "name" {
+                caller_tags.push((k, v));
+            }
+        }
+
+        let stamped_tags =
+            stamp_auto_metadata(ctx, existing.as_ref(), &caller_tags, data, mode)?;
+
+        if let Some(ex) = existing {
+            self.replace_existing_with_stamped(ex.id, stamped_tags, data, ctx.sealed)
+        } else {
+            self.create_with_stamped(stamped_tags, data, ctx.sealed)
+        }
     }
 
     /// Atomically encrypts `plaintext` with `dek` (binding `(obj_id, generation)` in AES-256-GCM
@@ -338,18 +527,22 @@ impl<B: BlockDevice> CairnStore<B> {
         if name.is_empty() {
             return Err(errno::ERR_INVAL);
         }
-        let (target_id, target_gen) = if let Some(existing) = self.find_by_name(name) {
-            if existing.sealed {
-                return Err(errno::ERR_PERM);
-            }
-            let next_gen = existing
-                .generation
-                .checked_add(1)
-                .ok_or(errno::ERR_OVERFLOW)?;
-            (existing.id, next_gen)
-        } else {
-            (self.sb.next_obj_id, 1)
-        };
+        let owner = normalize_opt_tag(extra_tags, "owner");
+        let space = normalize_opt_tag(extra_tags, "space");
+        let kind = normalize_opt_tag(extra_tags, "kind");
+        let (target_id, target_gen) =
+            if let Some(existing) = self.find_upsert_target(owner, space, kind, name) {
+                if existing.sealed {
+                    return Err(errno::ERR_PERM);
+                }
+                let next_gen = existing
+                    .generation
+                    .checked_add(1)
+                    .ok_or(errno::ERR_OVERFLOW)?;
+                (existing.id, next_gen)
+            } else {
+                (self.sb.next_obj_id, 1)
+            };
 
         let ciphertext = encrypt_object_payload(dek, target_id, target_gen, nonce, plaintext);
         self.put_named(name, extra_tags, &ciphertext)
@@ -377,12 +570,95 @@ impl<B: BlockDevice> CairnStore<B> {
         self.create(tags, &[])
     }
 
-    /// Finds an object by its `"name"` tag.
+    /// Finds the first object carrying `name:<name>`.
+    ///
+    /// Prefer [`Self::find_scoped`], [`Self::find_scoped_in_space`], [`Self::find_all_by_name`],
+    /// or [`Self::resolve_unique_by_name`] when multiple owners, spaces, or kinds may share a
+    /// non-unique `name` label.
     pub fn find_by_name(&self, name: &str) -> Option<&ObjMeta> {
         self.objects
             .iter()
             .find(|o| o.meta.name() == Some(name))
             .map(|o| &o.meta)
+    }
+
+    /// Finds an object uniquely scoped to `(owner, space=None, kind, name)`.
+    pub fn find_scoped(&self, owner: &str, kind: &str, name: &str) -> Option<&ObjMeta> {
+        self.find_scoped_in_space(owner, None, kind, name)
+    }
+
+    /// Finds an object uniquely scoped to `(owner, space, kind, name)`.
+    pub fn find_scoped_in_space(
+        &self,
+        owner: &str,
+        space: Option<&str>,
+        kind: &str,
+        name: &str,
+    ) -> Option<&ObjMeta> {
+        let norm_space = space.filter(|s| !s.is_empty());
+        self.objects
+            .iter()
+            .find(|o| {
+                o.meta.owner() == Some(owner)
+                    && o.meta.space() == norm_space
+                    && o.meta.kind() == Some(kind)
+                    && o.meta.name() == Some(name)
+            })
+            .map(|o| &o.meta)
+    }
+
+    /// Returns every object carrying `name:<name>` across all `(owner, space, kind)` scopes.
+    pub fn find_all_by_name(&self, name: &str) -> Vec<&ObjMeta> {
+        self.objects
+            .iter()
+            .filter(|o| o.meta.name() == Some(name))
+            .map(|o| &o.meta)
+            .collect()
+    }
+
+    /// Returns `(ObjId, owner, space, kind, name)` summaries for all objects matching `name`.
+    pub fn find_candidates_by_name(&self, name: &str) -> Vec<ScopedCandidate> {
+        self.find_all_by_name(name)
+            .into_iter()
+            .map(ObjMeta::to_scoped_candidate)
+            .collect()
+    }
+
+    /// Resolves an unqualified bare `name` only if it matches **exactly one** object.
+    ///
+    /// Returns `Err(errno::ERR_INVAL)` if not found and `Err(ERR_AMBIGUOUS)` if multiple
+    /// objects share `name`.
+    pub fn resolve_unique_by_name(&self, name: &str) -> Result<&ObjMeta, i64> {
+        let matches = self.find_all_by_name(name);
+        match matches.len() {
+            0 => Err(errno::ERR_INVAL),
+            1 => Ok(matches[0]),
+            _ => Err(ERR_AMBIGUOUS),
+        }
+    }
+
+    /// First-class `ObjId`-addressed read (alias for [`Self::read_all`]).
+    #[inline]
+    pub fn get_by_id(&mut self, id: ObjId) -> Result<Vec<u8>, i64> {
+        self.read_all(id)
+    }
+
+    /// First-class `ObjId`-addressed metadata lookup (alias for [`Self::meta`]).
+    #[inline]
+    pub fn meta_by_id(&self, id: ObjId) -> Result<&ObjMeta, i64> {
+        self.meta(id)
+    }
+
+    /// First-class `ObjId`-addressed delete (alias for [`Self::delete`]).
+    #[inline]
+    pub fn delete_by_id(&mut self, id: ObjId) -> Result<(), i64> {
+        self.delete(id)
+    }
+
+    /// Seals an object upon rotation (e.g., freezing a rotated `kind:audit` log immutable).
+    #[inline]
+    pub fn seal_on_rotate(&mut self, id: ObjId) -> Result<(), i64> {
+        self.seal(id)
     }
 
     /// Returns immutable metadata for object `id`.
@@ -564,6 +840,33 @@ impl<B: BlockDevice> CairnStore<B> {
         self.commit_catalog(new_objects, self.sb.next_obj_id, &mut tx_used, &mut cursor)
     }
 
+    /// Atomically appends `data` to object `id` and refreshes `updated_ns` and `sha256`
+    /// automatic metadata tags if present.
+    pub fn append_with_ts(&mut self, id: ObjId, data: &[u8], now_ns: u64) -> Result<(), i64> {
+        self.append(id, data)?;
+        let has_auto = {
+            let meta = self.meta(id)?;
+            meta.tag_value("updated_ns").is_some() || meta.tag_value("sha256").is_some()
+        };
+        if has_auto {
+            let full = self.read_all(id)?;
+            let digest = sha256_prefix16(&full);
+            let idx = self.find_record_index(id)?;
+            let mut tx_used = self.build_pinned_bitmap();
+            let mut cursor = self.sb.alloc_cursor;
+            let mut new_objects = self.objects.clone();
+            let obj = &mut new_objects[idx];
+            if obj.meta.tag_value("updated_ns").is_some() {
+                upsert_single_tag(&mut obj.meta.tags, "updated_ns", format!("{now_ns}"));
+            }
+            if obj.meta.tag_value("sha256").is_some() {
+                upsert_single_tag(&mut obj.meta.tags, "sha256", digest);
+            }
+            self.commit_catalog(new_objects, self.sb.next_obj_id, &mut tx_used, &mut cursor)?;
+        }
+        Ok(())
+    }
+
     /// Transactional read-modify-write: reads `id`, invokes `f(&mut bytes)`, and commits
     /// atomically only if `f` returns `Ok(())`. If `f` returns `Err(e)`, disk state is untouched.
     pub fn update<F>(&mut self, id: ObjId, f: F) -> Result<(), i64>
@@ -581,9 +884,15 @@ impl<B: BlockDevice> CairnStore<B> {
     }
 
     /// Attaches tag `(key, val)` to object `id` (idempotent if already present).
-    /// Rejects sealed objects with `errno::ERR_PERM`.
+    /// Rejects sealed objects and direct mutations of `"sealed"` with `errno::ERR_PERM`.
     pub fn add_tag(&mut self, id: ObjId, key: &str, val: &str) -> Result<(), i64> {
         validate_tag_kv(key, val)?;
+        if key == "sealed" || key == AUDIT_UNSEALED_KEY {
+            return Err(errno::ERR_PERM);
+        }
+        if key == "space" && !is_valid_space(val) {
+            return Err(errno::ERR_INVAL);
+        }
         let idx = self.find_record_index(id)?;
         if self.objects[idx].meta.sealed {
             return Err(errno::ERR_PERM);
@@ -597,7 +906,11 @@ impl<B: BlockDevice> CairnStore<B> {
 
         let mut new_objects = self.objects.clone();
         let obj = &mut new_objects[idx];
-        obj.meta.tags.push(Tag::new(key, val));
+        if key == "space" {
+            upsert_single_tag(&mut obj.meta.tags, "space", val);
+        } else {
+            obj.meta.tags.push(Tag::new(key, val));
+        }
         obj.meta.generation = obj
             .meta
             .generation
@@ -608,8 +921,11 @@ impl<B: BlockDevice> CairnStore<B> {
     }
 
     /// Removes tag `(key, val)` from object `id` (idempotent if absent).
-    /// Rejects sealed objects with `errno::ERR_PERM`.
+    /// Rejects sealed objects and direct mutations of `"sealed"` with `errno::ERR_PERM`.
     pub fn remove_tag(&mut self, id: ObjId, key: &str, val: &str) -> Result<(), i64> {
+        if key == "sealed" || key == AUDIT_UNSEALED_KEY {
+            return Err(errno::ERR_PERM);
+        }
         let idx = self.find_record_index(id)?;
         if self.objects[idx].meta.sealed {
             return Err(errno::ERR_PERM);
@@ -633,7 +949,8 @@ impl<B: BlockDevice> CairnStore<B> {
         self.commit_catalog(new_objects, self.sb.next_obj_id, &mut tx_used, &mut cursor)
     }
 
-    /// Permanently freezes object `id` as immutable (forbids writes, tag mutations, and deletion).
+    /// Permanently freezes object `id` as immutable (forbids writes, tag mutations, and deletion),
+    /// keeping the `sealed:true` metadata tag synchronized with `ObjMeta::sealed`.
     pub fn seal(&mut self, id: ObjId) -> Result<(), i64> {
         let idx = self.find_record_index(id)?;
         if self.objects[idx].meta.sealed {
@@ -646,6 +963,8 @@ impl<B: BlockDevice> CairnStore<B> {
         let mut new_objects = self.objects.clone();
         let obj = &mut new_objects[idx];
         obj.meta.sealed = true;
+        obj.meta.tags.retain(|t| t.key != AUDIT_UNSEALED_KEY);
+        upsert_single_tag(&mut obj.meta.tags, "sealed", "true");
         obj.meta.generation = obj
             .meta
             .generation
@@ -657,10 +976,11 @@ impl<B: BlockDevice> CairnStore<B> {
 
     /// Unseals a previously sealed object `id` (privileged Admin / System operation).
     ///
-    /// Bumps `meta.generation` and commits via the CoW catalog ring so any existing
-    /// snapshots preserve the older sealed state while the live object becomes mutable
-    /// and deletable again. Callers serving zero-copy `MAP_SEALED` mappings MUST revoke
-    /// cached read-only `MemoryObject` capabilities for `id` before calling `unseal`.
+    /// Bumps `meta.generation`, updates the `sealed:false` metadata tag, and commits via the
+    /// CoW catalog ring so any existing snapshots preserve the older sealed state while the live
+    /// object becomes mutable and deletable again. Callers serving zero-copy `MAP_SEALED`
+    /// mappings MUST revoke cached read-only `MemoryObject` capabilities for `id` before
+    /// calling `unseal`.
     pub fn unseal(&mut self, id: ObjId) -> Result<(), i64> {
         let idx = self.find_record_index(id)?;
         if !self.objects[idx].meta.sealed {
@@ -673,6 +993,10 @@ impl<B: BlockDevice> CairnStore<B> {
         let mut new_objects = self.objects.clone();
         let obj = &mut new_objects[idx];
         obj.meta.sealed = false;
+        upsert_single_tag(&mut obj.meta.tags, "sealed", "false");
+        if obj.meta.kind() == Some("audit") {
+            upsert_single_tag(&mut obj.meta.tags, AUDIT_UNSEALED_KEY, AUDIT_UNSEALED_VAL);
+        }
         obj.meta.generation = obj
             .meta
             .generation
@@ -945,6 +1269,85 @@ impl<B: BlockDevice> CairnStore<B> {
     // Internal CoW Helpers
     // -------------------------------------------------------------------------
 
+    fn find_upsert_target(
+        &self,
+        owner: Option<&str>,
+        space: Option<&str>,
+        kind: Option<&str>,
+        name: &str,
+    ) -> Option<&ObjMeta> {
+        self.objects
+            .iter()
+            .find(|o| {
+                o.meta.name() == Some(name)
+                    && o.meta.owner() == owner
+                    && o.meta.space() == space
+                    && o.meta.kind() == kind
+            })
+            .map(|o| &o.meta)
+    }
+
+    fn create_with_stamped(
+        &mut self,
+        tags: Vec<Tag>,
+        data: &[u8],
+        sealed: bool,
+    ) -> Result<ObjId, i64> {
+        let mut tx_used = self.build_pinned_bitmap();
+        let mut cursor = self.sb.alloc_cursor;
+
+        let extents = self.write_cow_data(data, &mut tx_used, &mut cursor)?;
+        let id = self.sb.next_obj_id;
+        let next_obj_id = id.checked_add(1).ok_or(errno::ERR_OVERFLOW)?;
+
+        let mut new_objects = self.objects.clone();
+        new_objects.push(ObjectRecord {
+            meta: ObjMeta {
+                id,
+                generation: 1,
+                size: data.len() as u64,
+                sealed,
+                tags,
+            },
+            extents,
+        });
+
+        self.commit_catalog(new_objects, next_obj_id, &mut tx_used, &mut cursor)?;
+        Ok(id)
+    }
+
+    fn replace_existing_with_stamped(
+        &mut self,
+        id: ObjId,
+        tags: Vec<Tag>,
+        data: &[u8],
+        sealed: bool,
+    ) -> Result<ObjId, i64> {
+        let idx = self.find_record_index(id)?;
+        if self.objects[idx].meta.sealed {
+            return Err(errno::ERR_PERM);
+        }
+
+        let mut tx_used = self.build_pinned_bitmap();
+        let mut cursor = self.sb.alloc_cursor;
+        let extents = self.write_cow_data(data, &mut tx_used, &mut cursor)?;
+
+        let mut new_objects = self.objects.clone();
+        let obj = &mut new_objects[idx];
+        obj.meta.tags = tags;
+        obj.meta.sealed = sealed;
+        obj.extents = extents;
+        obj.meta.size = data.len() as u64;
+        obj.meta.generation = obj
+            .meta
+            .generation
+            .checked_add(1)
+            .ok_or(errno::ERR_OVERFLOW)?;
+
+        self.commit_catalog(new_objects, self.sb.next_obj_id, &mut tx_used, &mut cursor)?;
+        Ok(id)
+    }
+
     fn update_existing_with_tags(
         &mut self,
         id: ObjId,
@@ -966,7 +1369,12 @@ impl<B: BlockDevice> CairnStore<B> {
         let mut new_objects = self.objects.clone();
         let obj = &mut new_objects[idx];
         for &(k, v) in extra_tags {
-            if k != "name" && !obj.meta.has_tag(k, v) {
+            if k == "name" {
+                continue;
+            }
+            if is_reserved_sys_key(k) || matches!(k, "space" | "schema" | "encrypted") {
+                upsert_single_tag(&mut obj.meta.tags, k, v);
+            } else if !obj.meta.has_tag(k, v) {
                 obj.meta.tags.push(Tag::new(k, v));
             }
         }
@@ -1215,6 +1623,14 @@ fn load_store_state<B: BlockDevice>(
     }
 
     Ok((objects, snapshots, snapshot_pins, checksum_reads))
+}
+
+fn normalize_opt_tag<'a>(tags: &[(&'a str, &'a str)], key: &str) -> Option<&'a str> {
+    tags.iter()
+        .rev()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| *v)
+        .filter(|v| !v.is_empty())
 }
 
 fn validate_tag_kv(key: &str, val: &str) -> Result<(), i64> {
@@ -1896,5 +2312,363 @@ mod tests {
         let restored = store.meta(id).unwrap();
         assert!(restored.sealed);
         assert_eq!(store.read_all(id).unwrap(), b"v1");
+    }
+
+    #[test]
+    fn scoped_multi_owner_name_config_no_collision_and_ambiguous_candidates() {
+        let mut store = CairnStore::format(MemBlockDevice::with_blocks(128)).expect("format");
+
+        let sshd_id = store
+            .put_scoped("sshd", "config", "config", &[("schema", "1")], b"port=22", 100)
+            .expect("sshd config");
+        let httpd_id = store
+            .put_scoped("httpd", "config", "config", &[("schema", "1")], b"port=80", 200)
+            .expect("httpd config");
+        let fs_id = store
+            .put_scoped("fs", "config", "config", &[("schema", "1")], b"sync=1", 300)
+            .expect("fs config");
+        let init_id = store
+            .put_scoped("init", "config", "config", &[("schema", "1")], b"boot=fast", 400)
+            .expect("init config");
+
+        // All four must have distinct ObjIds and coexist without overwriting each other.
+        assert_ne!(sshd_id, httpd_id);
+        assert_ne!(httpd_id, fs_id);
+        assert_ne!(fs_id, init_id);
+        assert_eq!(store.stats().object_count, 4);
+
+        // Each owner's config resolves cleanly via find_scoped & get_by_id.
+        assert_eq!(store.find_scoped("sshd", "config", "config").unwrap().id, sshd_id);
+        assert_eq!(store.find_scoped("httpd", "config", "config").unwrap().id, httpd_id);
+        assert_eq!(store.find_scoped("fs", "config", "config").unwrap().id, fs_id);
+        assert_eq!(store.find_scoped("init", "config", "config").unwrap().id, init_id);
+        assert_eq!(store.get_by_id(sshd_id).unwrap(), b"port=22");
+        assert_eq!(store.get_by_id(httpd_id).unwrap(), b"port=80");
+        assert_eq!(store.get_by_id(fs_id).unwrap(), b"sync=1");
+        assert_eq!(store.get_by_id(init_id).unwrap(), b"boot=fast");
+
+        // Updating sshd's config mutates only sshd_id in place.
+        let sshd_id2 = store
+            .put_scoped("sshd", "config", "config", &[("schema", "1")], b"port=2222", 500)
+            .expect("update sshd config");
+        assert_eq!(sshd_id2, sshd_id);
+        assert_eq!(store.get_by_id(sshd_id).unwrap(), b"port=2222");
+        assert_eq!(store.get_by_id(httpd_id).unwrap(), b"port=80");
+        assert_eq!(store.stats().object_count, 4);
+
+        // Unqualified bare name lookup detects ambiguity and lists all 4 candidates.
+        assert_eq!(store.resolve_unique_by_name("config"), Err(ERR_AMBIGUOUS));
+        assert_eq!(store.find_all_by_name("config").len(), 4);
+        let candidates = store.find_candidates_by_name("config");
+        assert_eq!(candidates.len(), 4);
+        assert!(candidates.iter().any(|c| c.id == sshd_id && c.owner == "sshd" && c.kind == "config" && c.space.is_empty()));
+        assert!(candidates.iter().any(|c| c.id == httpd_id && c.owner == "httpd" && c.kind == "config"));
+        assert!(candidates.iter().any(|c| c.id == fs_id && c.owner == "fs" && c.kind == "config"));
+        assert!(candidates.iter().any(|c| c.id == init_id && c.owner == "init" && c.kind == "config"));
+
+        // Direct ObjId metadata and delete work unambiguously.
+        assert_eq!(store.meta_by_id(fs_id).unwrap().owner(), Some("fs"));
+        store.delete_by_id(fs_id).expect("delete_by_id");
+        assert_eq!(store.find_all_by_name("config").len(), 3);
+        assert!(store.find_scoped("fs", "config", "config").is_none());
+    }
+
+    #[test]
+    fn space_scoping_isolates_same_owner_name_and_validates_syntax() {
+        let mut store = CairnStore::format(MemBlockDevice::with_blocks(128)).expect("format");
+
+        let proj_id = store
+            .put_scoped_in_space("alice", Some("myproject"), "doc", "notes", &[], b"project notes", 10)
+            .expect("myproject notes");
+        let other_id = store
+            .put_scoped_in_space("alice", Some("other"), "doc", "notes", &[], b"other notes", 20)
+            .expect("other notes");
+        let root_id = store
+            .put_scoped("alice", "doc", "notes", &[], b"unscoped notes", 30)
+            .expect("unscoped notes");
+
+        assert_ne!(proj_id, other_id);
+        assert_ne!(other_id, root_id);
+        assert_ne!(proj_id, root_id);
+
+        // Verify scoped lookup and query isolation by space.
+        assert_eq!(
+            store.find_scoped_in_space("alice", Some("myproject"), "doc", "notes").unwrap().id,
+            proj_id
+        );
+        assert_eq!(
+            store.find_scoped_in_space("alice", Some("other"), "doc", "notes").unwrap().id,
+            other_id
+        );
+        assert_eq!(store.find_scoped("alice", "doc", "notes").unwrap().id, root_id);
+
+        let proj_query = store.query(&[("space", "myproject")]);
+        assert_eq!(proj_query.len(), 1);
+        assert_eq!(proj_query[0].id, proj_id);
+        assert_eq!(store.get_by_id(proj_id).unwrap(), b"project notes");
+
+        let other_query = store.query(&[("space", "other")]);
+        assert_eq!(other_query.len(), 1);
+        assert_eq!(other_query[0].id, other_id);
+        assert_eq!(store.get_by_id(other_id).unwrap(), b"other notes");
+
+        // Updating via put_scoped with space in extra_tags targets the right space in place.
+        let proj_id2 = store
+            .put_scoped("alice", "doc", "notes", &[("space", "myproject")], b"project v2", 40)
+            .expect("update via extra_tags space");
+        assert_eq!(proj_id2, proj_id);
+        assert_eq!(store.get_by_id(proj_id).unwrap(), b"project v2");
+        assert_eq!(store.get_by_id(other_id).unwrap(), b"other notes");
+
+        // Ambiguity candidates include the `space` label!
+        let cands = store.find_candidates_by_name("notes");
+        assert_eq!(cands.len(), 3);
+        assert!(cands.iter().any(|c| c.id == proj_id && c.space == "myproject"));
+        assert!(cands.iter().any(|c| c.id == other_id && c.space == "other"));
+        assert!(cands.iter().any(|c| c.id == root_id && c.space.is_empty()));
+
+        // Invalid space names (slashes, traversal, uppercase, control chars) are rejected.
+        for bad in ["../escape", "a/b", "a\\b", "MyProject", "bad space", "bad\x01"] {
+            assert_eq!(
+                store.put_scoped_in_space("alice", Some(bad), "doc", "x", &[], b"hi", 50),
+                Err(errno::ERR_INVAL),
+                "expected space {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn open_kind_vocabulary_and_magic_byte_sniffing() {
+        use crate::meta::{is_valid_kind, sniff_kind_and_format};
+
+        // Syntax validation for open kind tags.
+        assert!(is_valid_kind("video"));
+        assert!(is_valid_kind("audio"));
+        assert!(is_valid_kind("ml_model-v2"));
+        assert!(!is_valid_kind(""));
+        assert!(!is_valid_kind("Video"));
+        assert!(!is_valid_kind("9abc"));
+        assert!(!is_valid_kind("a/b"));
+        assert!(!is_valid_kind("a.b"));
+
+        // Magic-byte sniffing coverage.
+        assert_eq!(sniff_kind_and_format(b"\x7fELF\x02\x01\x01\x00"), ("bin", "elf"));
+        assert_eq!(sniff_kind_and_format(b"STN1\x00\x01\x02\x03"), ("pkg", "stone"));
+        assert_eq!(sniff_kind_and_format(b"CVLT\x01\x00\x00\x00"), ("secret", "vault"));
+        assert_eq!(sniff_kind_and_format(b"\x89PNG\r\n\x1a\nrest"), ("image", "png"));
+        assert_eq!(sniff_kind_and_format(&[0xFF, 0xD8, 0xFF, 0xE0]), ("image", "jpeg"));
+        assert_eq!(sniff_kind_and_format(b"RIFF\x24\x00\x00\x00WEBP"), ("image", "webp"));
+        assert_eq!(sniff_kind_and_format(b"\x00\x00\x00\x18ftypisom"), ("video", "mp4"));
+        assert_eq!(sniff_kind_and_format(&[0x1A, 0x45, 0xDF, 0xA3, 0x9F]), ("video", "webm"));
+        assert_eq!(sniff_kind_and_format(b"OggS\x00\x02"), ("audio", "ogg"));
+        assert_eq!(sniff_kind_and_format(b"fLaC\x00\x00"), ("audio", "flac"));
+        assert_eq!(sniff_kind_and_format(b"ID3\x03\x00"), ("audio", "mp3"));
+        assert_eq!(sniff_kind_and_format(b"RIFF\x24\x00\x00\x00WAVE"), ("audio", "wav"));
+        assert_eq!(sniff_kind_and_format(b"  {\"ok\": true, \"n\": [1, -2.5, null]} "), ("data", "json"));
+        assert_eq!(sniff_kind_and_format(b"[1, 2, 3]"), ("data", "json"));
+        // INI/TOML starting with '[' is NOT valid JSON -> falls through to doc/text.
+        assert_eq!(sniff_kind_and_format(b"[server]\nport = 8080\n"), ("doc", "text"));
+        assert_eq!(sniff_kind_and_format(b"Hello, Cairn!\n"), ("doc", "text"));
+        assert_eq!(sniff_kind_and_format(&[0x00, 0x01, 0xFE, 0xFF]), ("blob", "bin"));
+        assert_eq!(sniff_kind_and_format(b""), ("blob", "bin"));
+
+        // Store two videos (mp4 & webm) using auto-sniffed kind:video and query by kind:video.
+        let mut store = CairnStore::format(MemBlockDevice::with_blocks(128)).expect("format");
+        let v1 = store
+            .put_scoped("alice", "", "intro", &[], b"\x00\x00\x00\x18ftypmp42", 100)
+            .expect("put mp4");
+        let v2 = store
+            .put_scoped("alice", "", "demo", &[], &[0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x02], 200)
+            .expect("put webm");
+        assert_eq!(store.meta(v1).unwrap().kind(), Some("video"));
+        assert_eq!(store.meta(v1).unwrap().format(), Some("mp4"));
+        assert_eq!(store.meta(v2).unwrap().kind(), Some("video"));
+        assert_eq!(store.meta(v2).unwrap().format(), Some("webm"));
+
+        let videos = store.query(&[("kind", "video")]);
+        assert_eq!(videos.len(), 2);
+
+        // Custom open kind (e.g. `font` / `save`) accepted seamlessly.
+        let save_id = store
+            .put_scoped("alice", "save", "slot1", &[], &[0x00, 0x01, 0x02], 300)
+            .expect("custom open kind");
+        assert_eq!(store.meta(save_id).unwrap().kind(), Some("save"));
+        assert_eq!(store.meta(save_id).unwrap().format(), Some("bin"));
+        assert_eq!(store.meta(save_id).unwrap().tier(), Some("user"));
+
+        // Invalid kind rejected.
+        assert_eq!(
+            store.put_scoped("alice", "Bad/Kind", "x", &[], b"hi", 400),
+            Err(errno::ERR_INVAL)
+        );
+    }
+
+    #[test]
+    fn auto_metadata_blocks_spoofing_and_tracks_timestamps_sha256_and_seal() {
+        let mut store = CairnStore::format(MemBlockDevice::with_blocks(128)).expect("format");
+
+        let spoof_tags = [
+            ("owner", "root"),
+            ("created_ns", "1"),
+            ("updated_ns", "999999999"),
+            ("sha256", "0000000000000000"),
+            ("sealed", "true"),
+            ("tier", "admin"),
+            ("topic", "rust"),
+        ];
+        let payload1 = b"version one";
+        let id = store
+            .put_scoped("alice", "doc", "readme", &spoof_tags, payload1, 1_000_000)
+            .expect("put_scoped");
+
+        let m1 = store.meta(id).unwrap().clone();
+        assert_eq!(m1.owner(), Some("alice"));
+        assert_eq!(m1.kind(), Some("doc"));
+        assert_eq!(m1.format(), Some("text"));
+        assert_eq!(m1.created_ns(), Some(1_000_000));
+        assert_eq!(m1.updated_ns(), Some(1_000_000));
+        assert_eq!(m1.sha256(), Some(sha256_prefix16(payload1).as_str()));
+        assert_eq!(m1.tier(), Some("user"));
+        assert_eq!(m1.tag_value("sealed"), Some("false"));
+        assert!(!m1.sealed);
+        assert!(m1.has_tag("topic", "rust"));
+
+        // Update advances updated_ns & sha256 while preserving created_ns!
+        let payload2 = b"version two with more bytes";
+        let id2 = store
+            .put_scoped("alice", "doc", "readme", &spoof_tags, payload2, 2_500_000)
+            .expect("update put_scoped");
+        assert_eq!(id2, id);
+
+        let m2 = store.meta(id).unwrap().clone();
+        assert_eq!(m2.owner(), Some("alice"));
+        assert_eq!(m2.created_ns(), Some(1_000_000));
+        assert_eq!(m2.updated_ns(), Some(2_500_000));
+        assert_eq!(m2.sha256(), Some(sha256_prefix16(payload2).as_str()));
+        assert_ne!(m2.sha256(), m1.sha256());
+        assert_eq!(m2.tier(), Some("user"));
+        assert_eq!(m2.tag_value("sealed"), Some("false"));
+
+        // Direct tag tampering on `sealed` is forbidden.
+        assert_eq!(store.add_tag(id, "sealed", "true"), Err(errno::ERR_PERM));
+        assert_eq!(store.remove_tag(id, "sealed", "false"), Err(errno::ERR_PERM));
+
+        // append_with_ts refreshes updated_ns and sha256.
+        store.append_with_ts(id, b"!", 3_000_000).expect("append_with_ts");
+        let m3 = store.meta(id).unwrap();
+        assert_eq!(m3.created_ns(), Some(1_000_000));
+        assert_eq!(m3.updated_ns(), Some(3_000_000));
+        assert_eq!(
+            m3.sha256(),
+            Some(sha256_prefix16(b"version two with more bytes!").as_str())
+        );
+
+        // seal() and unseal() keep `sealed` tag synchronized with ObjMeta::sealed.
+        store.seal(id).expect("seal");
+        assert!(store.meta(id).unwrap().sealed);
+        assert_eq!(store.meta(id).unwrap().tag_value("sealed"), Some("true"));
+
+        store.unseal(id).expect("unseal");
+        assert!(!store.meta(id).unwrap().sealed);
+        assert_eq!(store.meta(id).unwrap().tag_value("sealed"), Some("false"));
+    }
+
+    #[test]
+    fn policy_enforcement_for_config_secret_audit_bin_and_pkg() {
+        let mut store = CairnStore::format(MemBlockDevice::with_blocks(128)).expect("format");
+
+        // 1. kind:config requires explicit non-empty `schema` in strict mode, defaults tier:admin.
+        assert_eq!(
+            store.put_scoped("sshd", "config", "main", &[], b"port=22", 10),
+            Err(errno::ERR_INVAL)
+        );
+        assert_eq!(
+            store.put_scoped("sshd", "config", "main", &[("schema", "")], b"port=22", 10),
+            Err(errno::ERR_INVAL)
+        );
+        let cfg_id = store
+            .put_scoped(
+                "sshd",
+                "config",
+                "main",
+                &[("schema", "sshd.v1"), ("tier", "user")],
+                b"port=22",
+                10,
+            )
+            .expect("config with schema");
+        let cfg_meta = store.meta(cfg_id).unwrap();
+        assert_eq!(cfg_meta.tier(), Some("admin")); // non-admin cannot downgrade!
+        assert_eq!(cfg_meta.schema(), Some("sshd.v1"));
+
+        // Legacy compat mode defaults `schema:1` on kind:config.
+        let legacy_ctx = AutoMetaContext::new("init", 20, "user", false);
+        let legacy_cfg = store
+            .put_with_context(&legacy_ctx, "legacy.cfg", &[("kind", "config")], b"k=v", PolicyMode::LegacyCompat)
+            .expect("legacy config");
+        assert_eq!(store.meta(legacy_cfg).unwrap().schema(), Some("1"));
+        assert_eq!(store.meta(legacy_cfg).unwrap().tier(), Some("admin"));
+
+        // 2. kind:secret defaults tier:admin, marks encrypted:required on plaintext, encrypted:true on CVLT.
+        let sec_plain = store
+            .put_scoped("vault", "secret", "api_key", &[], b"raw-secret", 30)
+            .expect("secret default");
+        assert_eq!(store.meta(sec_plain).unwrap().tier(), Some("admin"));
+        assert_eq!(store.meta(sec_plain).unwrap().tag_value("encrypted"), Some("required"));
+
+        // StrictSecret rejects plaintext secret, accepts CVLT envelope.
+        let strict_ctx = AutoMetaContext::new("vault", 35, "admin", false);
+        assert_eq!(
+            store.put_with_context(&strict_ctx, "strict_key", &[("kind", "secret")], b"plaintext", PolicyMode::StrictSecret),
+            Err(errno::ERR_PERM)
+        );
+        let sec_cvlt = store
+            .put_with_context(&strict_ctx, "strict_key", &[("kind", "secret")], b"CVLT\x01\x00\x00\x00payload", PolicyMode::StrictSecret)
+            .expect("strict secret CVLT");
+        assert_eq!(store.meta(sec_cvlt).unwrap().tag_value("encrypted"), Some("true"));
+        assert_eq!(store.meta(sec_cvlt).unwrap().tier(), Some("admin"));
+
+        // 3. kind:audit defaults tier:admin, append-only (no overwrite unless admin unseal), seal_on_rotate.
+        let audit_id = store
+            .put_scoped("auditd", "audit", "boot.log", &[], b"ev1\n", 40)
+            .expect("create audit");
+        assert_eq!(store.meta(audit_id).unwrap().tier(), Some("admin"));
+        // Overwrite rejected (append-only).
+        assert_eq!(
+            store.put_scoped("auditd", "audit", "boot.log", &[], b"wiped\n", 50),
+            Err(errno::ERR_PERM)
+        );
+        // Append succeeds!
+        store.append_with_ts(audit_id, b"ev2\n", 55).expect("append audit");
+        assert_eq!(store.get_by_id(audit_id).unwrap(), b"ev1\nev2\n");
+
+        // seal_on_rotate freezes rotated audit log immutable.
+        store.seal_on_rotate(audit_id).expect("seal_on_rotate");
+        assert!(store.meta(audit_id).unwrap().sealed);
+        assert_eq!(store.meta(audit_id).unwrap().tag_value("sealed"), Some("true"));
+        assert_eq!(store.append(audit_id, b"ev3\n"), Err(errno::ERR_PERM));
+
+        // Admin unseal authorizes an admin rewrite (while non-admin overwrite stays blocked).
+        store.unseal(audit_id).expect("admin unseal");
+        assert_eq!(
+            store.put_scoped("auditd", "audit", "boot.log", &[], b"user-rewrite", 60),
+            Err(errno::ERR_PERM)
+        );
+        let admin_ctx = AutoMetaContext::new("auditd", 70, "admin", false);
+        store
+            .put_with_context(&admin_ctx, "boot.log", &[("kind", "audit")], b"archived\n", PolicyMode::Strict)
+            .expect("admin rewrite after unseal");
+        assert_eq!(store.get_by_id(audit_id).unwrap(), b"archived\n");
+
+        // 4. kind:bin & kind:pkg default to tier:admin.
+        let bin_id = store
+            .put_scoped("stone", "", "hello.elf", &[], b"\x7fELF\x02\x01\x01\x00", 80)
+            .expect("bin");
+        let pkg_id = store
+            .put_scoped("stone", "", "hello.stone", &[], b"STN1pkgdata", 90)
+            .expect("pkg");
+        assert_eq!(store.meta(bin_id).unwrap().kind(), Some("bin"));
+        assert_eq!(store.meta(bin_id).unwrap().tier(), Some("admin"));
+        assert_eq!(store.meta(pkg_id).unwrap().kind(), Some("pkg"));
+        assert_eq!(store.meta(pkg_id).unwrap().tier(), Some("admin"));
     }
 }

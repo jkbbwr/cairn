@@ -263,9 +263,9 @@ impl ShellHost for MockHost {
         Ok((self.records.clone(), 42))
     }
 
-    fn tap_snapshot(&mut self, ipc_group: u32) -> Result<ShellTapSnapshot, i64> {
+    fn tap_snapshot(&mut self, endpoint_cap: CapId) -> Result<ShellTapSnapshot, i64> {
         Ok(ShellTapSnapshot {
-            ipc_group,
+            endpoint_cap,
             upstream_sq_tail: 10,
             upstream_sq_head: 9,
             upstream_cq_tail: 8,
@@ -863,9 +863,10 @@ fn commands_sysinfo_ps_caps_trace_tap_lspci_iommu() {
     assert!(out.contains("IOMMU_OP"));
     assert!(out.contains("1.500"));
 
-    exec_command(&mut host, "tap 3");
+    exec_command(&mut host, "tap @3");
     let out = host.take_out();
-    assert!(out.contains("IPC Group"));
+    assert!(out.contains("Endpoint"));
+    assert!(out.contains("@3"));
     assert!(out.contains("CAIRN-IPC-PING"));
 
     exec_command(&mut host, "lspci");
@@ -1650,7 +1651,7 @@ fn user_privilege_denies_admin_commands_and_ignores_back() {
         "spawn ping.elf --tier system",
         "caps init",
         "trace init",
-        "tap 0",
+        "tap @11",
         "blk info",
         "blk read 0",
         "test",

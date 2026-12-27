@@ -17,6 +17,7 @@ extern crate std;
 pub mod crc32c;
 pub mod envelope;
 pub mod format;
+pub mod meta;
 pub mod store;
 
 pub use crc32c::{crc32c, crc32c_update};
@@ -28,5 +29,11 @@ pub use envelope::{
 pub use format::{
     BLOCK_SIZE, Extent, FIRST_DATA_BLOCK, FORMAT_VERSION, MIN_VOLUME_BLOCKS, ObjectRecord,
     SECTORS_PER_BLOCK, SUPERBLOCK_MAGIC, SnapshotEntry, Superblock,
+};
+pub use meta::{
+    AutoMetaContext, ERR_AMBIGUOUS, POLICY_ADMIN_KINDS, PolicyDecision, PolicyMode,
+    RESERVED_SYS_KEYS, ScopedCandidate, StorePolicy, is_reserved_sys_key, is_valid_kind,
+    is_valid_owner, is_valid_space, is_valid_tier, normalize_tier, sha256_prefix16,
+    sniff_kind_and_format, stamp_auto_metadata, tier_rank, upsert_single_tag,
 };
 pub use store::{CairnStore, ObjId, ObjMeta, ObjectHandle, SnapshotInfo, StoreStats, Tag};

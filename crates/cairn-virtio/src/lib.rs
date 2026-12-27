@@ -17,10 +17,16 @@ pub use pci::{
     STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK,
     VIRTIO_DEV_BLK_MODERN, VIRTIO_DEV_BLK_TRANSITIONAL, VIRTIO_DEV_NET_MODERN,
     VIRTIO_DEV_NET_TRANSITIONAL, VIRTIO_DEV_RNG_MODERN, VIRTIO_DEV_RNG_TRANSITIONAL,
-    VIRTIO_F_ACCESS_PLATFORM_HI, VIRTIO_F_VERSION_1_HI, VIRTIO_PCI_CAP_COMMON_CFG,
-    VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_ISR_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG,
-    VIRTIO_VENDOR_ID, VirtioCapLoc, VirtioPciCaps, VirtioPciTransport, count_virtio_pci_devices,
-    find_virtio_pci_device, is_virtio_device_identity, query_virtio_caps,
+    VIRTIO_F_ACCESS_PLATFORM_HI, VIRTIO_F_VERSION_1_HI, VIRTIO_NET_CFG_MAC_OFF,
+    VIRTIO_NET_CFG_MAX_VQ_PAIRS_OFF, VIRTIO_NET_CFG_STATUS_OFF, VIRTIO_NET_CTRL_MQ,
+    VIRTIO_NET_CTRL_MQ_VQ_PAIRS_MAX, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_MIN,
+    VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET, VIRTIO_NET_ERR, VIRTIO_NET_F_CSUM, VIRTIO_NET_F_CTRL_VQ,
+    VIRTIO_NET_F_MAC, VIRTIO_NET_F_MQ, VIRTIO_NET_F_STATUS, VIRTIO_NET_OK,
+    VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_ISR_CFG,
+    VIRTIO_PCI_CAP_NOTIFY_CFG, VIRTIO_VENDOR_ID, VirtioCapLoc, VirtioNetCtrlHdr, VirtioNetCtrlMq,
+    VirtioPciCaps, VirtioPciTransport, count_virtio_pci_devices, find_virtio_pci_device,
+    is_virtio_device_identity, query_virtio_caps, virtio_net_ctrl_queue_idx,
+    virtio_net_rx_queue_idx, virtio_net_tx_queue_idx,
 };
 pub use queue::{
     DEFAULT_QUEUE_SIZE, MAX_IO_SPINS, SplitVirtqueue, VIRTQ_AVAIL_F_NO_INTERRUPT,
@@ -391,5 +397,42 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn virtio_net_mq_constants_structs_and_queue_math() {
+        assert_eq!(VIRTIO_NET_F_CTRL_VQ, 1 << 17);
+        assert_eq!(VIRTIO_NET_F_MQ, 1 << 22);
+        assert_eq!(VIRTIO_NET_CFG_MAC_OFF, 0x00);
+        assert_eq!(VIRTIO_NET_CFG_STATUS_OFF, 0x06);
+        assert_eq!(VIRTIO_NET_CFG_MAX_VQ_PAIRS_OFF, 0x08);
+        assert_eq!(VIRTIO_NET_CTRL_MQ, 4);
+        assert_eq!(VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET, 0);
+        assert_eq!(VIRTIO_NET_OK, 0);
+        assert_eq!(VIRTIO_NET_ERR, 1);
+
+        assert_eq!(size_of::<VirtioNetCtrlHdr>(), 2);
+        assert_eq!(size_of::<VirtioNetCtrlMq>(), 2);
+        let mq = VirtioNetCtrlMq::new(4);
+        assert_eq!(mq.pairs(), 4);
+
+        // VirtIO 1.2 §5.1.2 queue index layout:
+        // receiveq1..4 = 0, 2, 4, 6; transmitq1..4 = 1, 3, 5, 7
+        for qp in 0..4 {
+            assert_eq!(virtio_net_rx_queue_idx(qp), (qp * 2) as u16);
+            assert_eq!(virtio_net_tx_queue_idx(qp), (qp * 2 + 1) as u16);
+        }
+
+        // controlq index:
+        // - single-queue + CTRL_VQ (no MQ) -> 2
+        // - MQ with max_virtqueue_pairs = 1 -> 2
+        // - MQ with max_virtqueue_pairs = 4 -> 8
+        // - MQ with max_virtqueue_pairs = 8 -> 16
+        assert_eq!(virtio_net_ctrl_queue_idx(1, false), 2);
+        assert_eq!(virtio_net_ctrl_queue_idx(4, false), 2);
+        assert_eq!(virtio_net_ctrl_queue_idx(1, true), 2);
+        assert_eq!(virtio_net_ctrl_queue_idx(2, true), 4);
+        assert_eq!(virtio_net_ctrl_queue_idx(4, true), 8);
+        assert_eq!(virtio_net_ctrl_queue_idx(8, true), 16);
     }
 }

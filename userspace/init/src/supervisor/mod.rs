@@ -19,9 +19,9 @@ pub(crate) use drivers::{
     fat_kind_name, strip_ext4_prefix,
 };
 pub(crate) use rings::{
-    attach_consumer_ring, attach_producer_ring, attach_producer_ring_with_endpoint,
-    discover_and_map_initrd, ensure_dma_buffer_at, ensure_kmsg_mapped, ensure_sys_telemetry_mapped,
-    unmap_blk_svc_ring, unmap_peer_ring,
+    create_consumer_ring, create_endpoint, create_producer_ring, discover_and_map_initrd,
+    ensure_dma_buffer_at, ensure_kmsg_mapped, ensure_sys_telemetry_mapped, unmap_blk_svc_ring,
+    unmap_peer_ring,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

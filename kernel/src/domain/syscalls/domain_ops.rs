@@ -4,7 +4,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use cairn_abi::{CapId, Cqe, PAGE_SIZE, Sqe, TrustTier, cap_rights, domain_priv, errno};
-use cairn_core::cspace::CapKind;
+use cairn_core::cdt::CdtNodeId;
+use cairn_core::cspace::{CapKind, NO_CDT_NODE};
 use cairn_core::quota::QuotaId;
 use cairn_rt::USER_BOOTSTRAP_VA;
 
@@ -13,8 +14,8 @@ use crate::arch::{MAX_CPUS, MapFlags};
 use crate::domain::state::{CORE_STATES, DOMAIN_META_STATE_NONE, QUOTAS, domain_meta};
 use crate::domain::{
     KernelRuntime, MAX_USER_VA_END, MAX_VCORES_PER_DOMAIN, RESERVED_CTRL_CQ_HEADROOM,
-    SPAWN_ROLE_STANDALONE, VCORE_WAKE_WATCH_IDX, VCoreSlot, VCoreState, VCoreSysRing,
-    validate_user_va_range,
+    SPAWN_ROLE_IPC_CONSUMER, SPAWN_ROLE_IPC_PRODUCER, SPAWN_ROLE_STANDALONE, VCORE_WAKE_WATCH_IDX,
+    VCoreSlot, VCoreState, VCoreSysRing, validate_user_va_range,
 };
 use crate::mm::frame;
 
@@ -24,7 +25,7 @@ impl KernelRuntime {
         if caller_tier > TrustTier::User {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
-        let ipc_group = sqe.cap_or_grant;
+        let endpoint_cap = CapId(sqe.cap_or_grant);
         let quota_cap = CapId(sqe.args[0] as u32);
         let child_tier = match sqe.args[1] as u8 {
             0 => TrustTier::Kernel,
@@ -34,6 +35,12 @@ impl KernelRuntime {
             _ => return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
         };
         let role = sqe.args[2];
+        if !matches!(
+            role,
+            SPAWN_ROLE_STANDALONE | SPAWN_ROLE_IPC_PRODUCER | SPAWN_ROLE_IPC_CONSUMER
+        ) {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
         let priv_arg = sqe.args[3];
         if priv_arg != 0 && (priv_arg & domain_priv::EXPLICIT_MASK) == 0 {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
@@ -63,17 +70,28 @@ impl KernelRuntime {
             Err(e) => return Cqe::simple(sqe.user_data, e, 0),
         };
 
-        let group_opt = if role == SPAWN_ROLE_STANDALONE || ipc_group == 0 {
+        let endpoint_binding = if role == SPAWN_ROLE_STANDALONE {
             None
         } else {
-            Some(ipc_group)
+            let (ep_id, ep_rights, ep_cdt) = match self.domains[domain_idx]
+                .cspace
+                .lookup(endpoint_cap, cap_rights::GRANT)
+            {
+                Ok(e) if e.kind == CapKind::CapEndpoint => (e.object_id, e.rights, e.cdt_node),
+                Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+                Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+            };
+            if ep_cdt != NO_CDT_NODE && !self.cdt.is_live(CdtNodeId(ep_cdt)) {
+                return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
+            }
+            Some((ep_id, ep_rights, ep_cdt))
         };
 
         let child_idx = match self.create_empty_domain(
             child_tier,
             child_priv_caps,
             child_qid,
-            group_opt,
+            endpoint_binding,
             role,
         ) {
             Ok(i) => i,

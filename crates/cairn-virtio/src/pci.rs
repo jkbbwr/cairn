@@ -71,6 +71,107 @@ pub const VIRTIO_F_VERSION_1_HI: u32 = 1 << 0;
 /// Device requires platform/IOMMU DMA translation (`VIRTIO_F_ACCESS_PLATFORM`, bit 33).
 pub const VIRTIO_F_ACCESS_PLATFORM_HI: u32 = 1 << 1;
 
+// VirtIO-Net device feature bits (word 0, VirtIO 1.2 §5.1.3).
+/// Device handles packets with partial checksum (`VIRTIO_NET_F_CSUM`, bit 0).
+pub const VIRTIO_NET_F_CSUM: u32 = 1 << 0;
+/// Device has given MAC address (`VIRTIO_NET_F_MAC`, bit 5).
+pub const VIRTIO_NET_F_MAC: u32 = 1 << 5;
+/// Configuration `status` field is available (`VIRTIO_NET_F_STATUS`, bit 16).
+pub const VIRTIO_NET_F_STATUS: u32 = 1 << 16;
+/// Control channel virtqueue is available (`VIRTIO_NET_F_CTRL_VQ`, bit 17).
+pub const VIRTIO_NET_F_CTRL_VQ: u32 = 1 << 17;
+/// Device supports multiqueue with automatic receive steering (`VIRTIO_NET_F_MQ`, bit 22).
+pub const VIRTIO_NET_F_MQ: u32 = 1 << 22;
+
+// VirtIO-Net device-specific PCI configuration offsets (VirtIO 1.2 §5.1.4).
+/// 6-byte hardware MAC address (`mac[6]`).
+pub const VIRTIO_NET_CFG_MAC_OFF: usize = 0x00;
+/// 2-byte link status (`status`, le16).
+pub const VIRTIO_NET_CFG_STATUS_OFF: usize = 0x06;
+/// 2-byte maximum number of RX/TX virtqueue pairs (`max_virtqueue_pairs`, le16).
+pub const VIRTIO_NET_CFG_MAX_VQ_PAIRS_OFF: usize = 0x08;
+
+// VirtIO-Net control virtqueue command classes, commands, and status codes (VirtIO 1.2 §5.1.6.5).
+/// Control virtqueue acknowledgment: command succeeded (`VIRTIO_NET_OK`).
+pub const VIRTIO_NET_OK: u8 = 0;
+/// Control virtqueue acknowledgment: command failed (`VIRTIO_NET_ERR`).
+pub const VIRTIO_NET_ERR: u8 = 1;
+/// Control virtqueue class for multiqueue receive steering (`VIRTIO_NET_CTRL_MQ`).
+pub const VIRTIO_NET_CTRL_MQ: u8 = 4;
+/// Control virtqueue command to configure active RX/TX queue pairs (`VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET`).
+pub const VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET: u8 = 0;
+/// Minimum valid virtqueue pair count for `VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET`.
+pub const VIRTIO_NET_CTRL_MQ_VQ_PAIRS_MIN: u16 = 1;
+/// Maximum valid virtqueue pair count for `VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET`.
+pub const VIRTIO_NET_CTRL_MQ_VQ_PAIRS_MAX: u16 = 0x8000;
+
+/// VirtIO-Net control virtqueue command header (`virtio_net_ctrl_hdr`, VirtIO 1.2 §5.1.6.5).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VirtioNetCtrlHdr {
+    pub class: u8,
+    pub cmd: u8,
+}
+
+/// VirtIO-Net multiqueue pair-count command payload (`virtio_net_ctrl_mq`, VirtIO 1.2 §5.1.6.5.5).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VirtioNetCtrlMq {
+    /// Little-endian number of active RX/TX virtqueue pairs (`1..=max_virtqueue_pairs`).
+    pub virtqueue_pairs: u16,
+}
+
+impl VirtioNetCtrlMq {
+    /// Constructs a little-endian wire payload for `VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET`.
+    #[inline]
+    pub const fn new(virtqueue_pairs: u16) -> Self {
+        Self {
+            virtqueue_pairs: virtqueue_pairs.to_le(),
+        }
+    }
+
+    /// Returns the host-endian virtqueue pair count.
+    #[inline]
+    pub const fn pairs(self) -> u16 {
+        u16::from_le(self.virtqueue_pairs)
+    }
+}
+
+/// Returns the VirtIO-Net RX virtqueue index for zero-based queue pair `qpair` (`2 * qpair`).
+///
+/// Per VirtIO 1.2 §5.1.2: `receiveq1 = 0`, `receiveq2 = 2`, ..., `receiveqN = 2 * (N - 1)`.
+#[inline]
+pub const fn virtio_net_rx_queue_idx(qpair: usize) -> u16 {
+    (qpair * 2) as u16
+}
+
+/// Returns the VirtIO-Net TX virtqueue index for zero-based queue pair `qpair` (`2 * qpair + 1`).
+///
+/// Per VirtIO 1.2 §5.1.2: `transmitq1 = 1`, `transmitq2 = 3`, ..., `transmitqN = 2 * (N - 1) + 1`.
+#[inline]
+pub const fn virtio_net_tx_queue_idx(qpair: usize) -> u16 {
+    (qpair * 2 + 1) as u16
+}
+
+/// Returns the VirtIO-Net `controlq` virtqueue index (VirtIO 1.2 §5.1.2).
+///
+/// When `VIRTIO_NET_F_MQ` is negotiated (`has_mq == true`), `controlq` is located at
+/// `2 * max_virtqueue_pairs` (with `N >= 1`). When `VIRTIO_NET_F_MQ` is not negotiated
+/// (single-queue device with `VIRTIO_NET_F_CTRL_VQ`), `controlq` is at index `2`.
+#[inline]
+pub const fn virtio_net_ctrl_queue_idx(max_virtqueue_pairs: u16, has_mq: bool) -> u16 {
+    if has_mq && max_virtqueue_pairs > 1 {
+        max_virtqueue_pairs.saturating_mul(2)
+    } else {
+        2
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<VirtioNetCtrlHdr>() == 2);
+    assert!(core::mem::size_of::<VirtioNetCtrlMq>() == 2);
+};
+
 /// Maximum poll iterations waiting for `device_status == 0` during reset.
 pub const MAX_RESET_SPINS: usize = 1_000_000;
 

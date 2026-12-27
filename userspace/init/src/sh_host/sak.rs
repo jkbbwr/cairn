@@ -13,10 +13,8 @@ use cairn_test::{
 
 use super::InitShellHost;
 use crate::proc_host::push_proc_cqe;
-use crate::supervisor::{RestartPolicy, TrackedDomain, attach_consumer_ring, unmap_peer_ring};
-use crate::{
-    CAP_SH_ENDPOINT, CAP_SHELL_USER_QUOTA, SH_IPC_GROUP, SH_RING_VA, proportional_child_quota,
-};
+use crate::supervisor::{RestartPolicy, TrackedDomain, create_consumer_ring, unmap_peer_ring};
+use crate::{CAP_SHELL_USER_QUOTA, SH_RING_VA, proportional_child_quota};
 
 impl InitShellHost {
     /// Run Cairn's least-privilege standalone `TrustTier::User` shell (`sh`) supervised by `init`,
@@ -31,15 +29,9 @@ impl InitShellHost {
         loop {
             let attach_res = {
                 let sys = self.sys.as_mut().expect("SystemRing missing");
-                attach_consumer_ring(
-                    sys,
-                    &mut self.next_ud,
-                    SH_IPC_GROUP,
-                    SH_RING_VA,
-                    CAP_SH_ENDPOINT,
-                )
+                create_consumer_ring(sys, &mut self.next_ud, SH_RING_VA)
             };
-            let Ok((mut peer_cons, slab, db_cap)) = attach_res else {
+            let Ok((mut peer_cons, slab, db_cap, sh_ep_cap, _sh_ep_id)) = attach_res else {
                 cairn_sh::run_shell(self);
             };
 
@@ -54,11 +46,7 @@ impl InitShellHost {
                 .is_err()
             {
                 let ud_e = self.alloc_ud();
-                let _ = self.submit(sqe_cap_revoke(
-                    CAP_SH_ENDPOINT,
-                    sqe_flags::FORCE_CASCADE,
-                    ud_e,
-                ));
+                let _ = self.submit(sqe_cap_revoke(sh_ep_cap, sqe_flags::FORCE_CASCADE, ud_e));
                 let ud_d = self.alloc_ud();
                 let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_d));
                 let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -69,7 +57,7 @@ impl InitShellHost {
             let cfg = SpawnConfig {
                 quota_cap: CAP_SHELL_USER_QUOTA,
                 trust_tier: TrustTier::User,
-                ipc_group: SH_IPC_GROUP,
+                endpoint_cap: sh_ep_cap,
                 role: spawn_role::IPC_PRODUCER,
                 loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
             };
@@ -85,11 +73,7 @@ impl InitShellHost {
                     ud_q,
                 ));
                 let ud_e = self.alloc_ud();
-                let _ = self.submit(sqe_cap_revoke(
-                    CAP_SH_ENDPOINT,
-                    sqe_flags::FORCE_CASCADE,
-                    ud_e,
-                ));
+                let _ = self.submit(sqe_cap_revoke(sh_ep_cap, sqe_flags::FORCE_CASCADE, ud_e));
                 let ud_d = self.alloc_ud();
                 let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_d));
                 let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -206,11 +190,7 @@ impl InitShellHost {
                 ud_q,
             ));
             let ud_e = self.alloc_ud();
-            let _ = self.submit(sqe_cap_revoke(
-                CAP_SH_ENDPOINT,
-                sqe_flags::FORCE_CASCADE,
-                ud_e,
-            ));
+            let _ = self.submit(sqe_cap_revoke(sh_ep_cap, sqe_flags::FORCE_CASCADE, ud_e));
             let ud_d = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_d));
             let sys = self.sys.as_mut().expect("SystemRing missing");

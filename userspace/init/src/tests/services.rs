@@ -20,18 +20,15 @@ use cairn_test::{
 use super::{spawn_elf_from_initrd, strip_ansi};
 use crate::proc_host::{CaptureProcIo, EscrowGrantReq, push_proc_cqe, run_proc_program};
 use crate::supervisor::{
-    attach_consumer_ring, attach_producer_ring, attach_producer_ring_with_endpoint,
-    ensure_dma_buffer_at, unmap_peer_ring,
+    create_consumer_ring, create_producer_ring, ensure_dma_buffer_at, unmap_peer_ring,
 };
 use crate::{
-    BLK_ATTACH_NVME_FLAG, BLK_SVC_IPC_GROUP, BLK_SVC_RING_VA, BLK1_BAR_VA, BLK1_DMA_VA, BLK1_IOVA,
-    BLK2_BAR_VA, BLK2_DMA_VA, BLK2_IOVA, BROKER_IPC_GROUP, BROKER_RING_VA, CAP_BLK_SVC_QUOTA,
-    CAP_BROKER_QUOTA, CAP_EXEC_TEST_QUOTA, CAP_NET_SVC_QUOTA, CAP_RESTART_PROBE_QUOTA,
-    CAP_SH_ENDPOINT, CAP_SH_TEST_QUOTA, CAP_STORE_SEALED_MAP, CAP_STORE_SVC_ENDPOINT,
-    CAP_STORE_SVC_QUOTA, CAP_TTY_SVC_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, FAULT_PROBE_PAGER_VA,
-    FAULT_PROBE_SUCCESS_MARKER, MAX_FAULT_POLL_ITERS, NET_SVC_IPC_GROUP, NET_SVC_RING_VA,
-    PAGER_COOKIE, SH_IPC_GROUP, SH_RING_VA, STORE_SVC_IPC_GROUP, STORE_SVC_RING_VA,
-    TTY_SVC_IPC_GROUP, TTY_SVC_RING_VA, bump_ud,
+    BLK_ATTACH_NVME_FLAG, BLK_SVC_RING_VA, BLK1_BAR_VA, BLK1_DMA_VA, BLK1_IOVA, BLK2_BAR_VA,
+    BLK2_DMA_VA, BLK2_IOVA, BROKER_RING_VA, CAP_BLK_SVC_QUOTA, CAP_BROKER_QUOTA,
+    CAP_EXEC_TEST_QUOTA, CAP_NET_SVC_QUOTA, CAP_RESTART_PROBE_QUOTA, CAP_SH_TEST_QUOTA,
+    CAP_STORE_SEALED_MAP, CAP_STORE_SVC_QUOTA, CAP_TTY_SVC_QUOTA, CHILD_DOMAIN_QUOTA_BYTES,
+    FAULT_PROBE_PAGER_VA, FAULT_PROBE_SUCCESS_MARKER, MAX_FAULT_POLL_ITERS, NET_SVC_RING_VA,
+    PAGER_COOKIE, SH_RING_VA, STORE_SVC_RING_VA, TTY_SVC_RING_VA, bump_ud,
 };
 
 pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
@@ -70,9 +67,9 @@ pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
     cairn_check!(has_net0, "boot.tree missing net0 (net-svc) service");
 
     // 2. Spawn out-of-process tty-svc.elf over SPSC ring + shared slab & exercise ATTACH_IRQ + DESCRIBE + WRITE + SHUTDOWN.
-    let (prod, slab, db_cap) = {
+    let (prod, slab, db_cap, ep_cap, _ep_id) = {
         let (sys, next_ud) = ctx.sys_and_next_ud();
-        attach_producer_ring(sys, next_ud, TTY_SVC_IPC_GROUP, TTY_SVC_RING_VA)
+        create_producer_ring(sys, next_ud, TTY_SVC_RING_VA)
             .map_err(|_| "OP_RING_CREATE(tty-svc producer) failed")?
     };
 
@@ -80,6 +77,7 @@ pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
     {
         Ok(cap) => cap,
         Err(_) => {
+            let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
             let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
             let (sys, next_ud) = ctx.sys_and_next_ud();
             unmap_peer_ring(sys, next_ud, TTY_SVC_RING_VA);
@@ -94,12 +92,13 @@ pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
         "tty-svc.elf",
         CAP_TTY_SVC_QUOTA,
         TrustTier::System,
-        TTY_SVC_IPC_GROUP,
+        ep_cap,
         spawn_role::IPC_CONSUMER,
     ) {
         Ok(cap) => cap,
         Err(e) => {
             let _ = ctx.cap_revoke(CAP_TTY_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
             let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
             let (sys, next_ud) = ctx.sys_and_next_ud();
             unmap_peer_ring(sys, next_ud, TTY_SVC_RING_VA);
@@ -138,6 +137,7 @@ pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
     })();
 
     let r_tty = ctx.cap_revoke(tty_svc_cap, sqe_flags::FORCE_CASCADE);
+    let r_ep = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
     let r_db = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
     let r_tq = ctx.cap_revoke(CAP_TTY_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
     {
@@ -147,6 +147,10 @@ pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
 
     tty_res?;
     cairn_check!(matches!(r_tty, Ok(n) if n >= 1), "revoking tty-svc failed");
+    cairn_check!(
+        matches!(r_ep, Ok(n) if n >= 1),
+        "revoking tty-svc endpoint failed"
+    );
     cairn_check!(matches!(r_db, Ok(n) if n >= 1), "revoking tty-svc db failed");
     cairn_check!(
         matches!(r_tq, Ok(n) if n >= 1),
@@ -167,7 +171,7 @@ pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
         "fault-probe.elf",
         CAP_RESTART_PROBE_QUOTA,
         TrustTier::User,
-        0,
+        CapId::INVALID,
         spawn_role::STANDALONE,
     )?;
     ctx.pager_register(probe1, PAGER_COOKIE)
@@ -196,7 +200,7 @@ pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
         "fault-probe.elf",
         CAP_RESTART_PROBE_QUOTA,
         TrustTier::User,
-        0,
+        CapId::INVALID,
         spawn_role::STANDALONE,
     )?;
 
@@ -239,16 +243,17 @@ pub(super) fn test_broker_svc_service_registry_and_escrow_cap_launch(
     ctx: &mut TestCtx<'_>,
     archive: TarArchive<'_>,
 ) -> Result<(), &'static str> {
-    // 1. Out-of-process broker-svc service registry RPCs over BROKER_IPC_GROUP.
-    let (prod, slab, db_cap) = {
+    // 1. Out-of-process broker-svc service registry RPCs over capability endpoint.
+    let (prod, slab, db_cap, ep_cap, _ep_id) = {
         let (sys, next_ud) = ctx.sys_and_next_ud();
-        attach_producer_ring(sys, next_ud, BROKER_IPC_GROUP, BROKER_RING_VA)
+        create_producer_ring(sys, next_ud, BROKER_RING_VA)
             .map_err(|_| "OP_RING_CREATE(broker-svc producer) failed")?
     };
 
     let bq = match ctx.quota_split(CapId::SELF_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, CAP_BROKER_QUOTA) {
         Ok(cap) => cap,
         Err(_) => {
+            let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
             let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
             let (sys, next_ud) = ctx.sys_and_next_ud();
             unmap_peer_ring(sys, next_ud, BROKER_RING_VA);
@@ -263,12 +268,13 @@ pub(super) fn test_broker_svc_service_registry_and_escrow_cap_launch(
         "broker-svc",
         CAP_BROKER_QUOTA,
         TrustTier::System,
-        BROKER_IPC_GROUP,
+        ep_cap,
         spawn_role::IPC_CONSUMER,
     ) {
         Ok(cap) => cap,
         Err(e) => {
             let _ = ctx.cap_revoke(CAP_BROKER_QUOTA, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
             let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
             let (sys, next_ud) = ctx.sys_and_next_ud();
             unmap_peer_ring(sys, next_ud, BROKER_RING_VA);
@@ -278,10 +284,12 @@ pub(super) fn test_broker_svc_service_registry_and_escrow_cap_launch(
 
     let mut broker = BrokerClient::new(prod, slab, db_cap);
     let broker_res: Result<(), &'static str> = (|| {
+        const TTY_EP_ID: u32 = 101;
+        const BLK_EP_ID: u32 = 102;
         let tty_rec = BrokerRecord::new(
             "tty0",
             "cairn.tty.v1",
-            TTY_SVC_IPC_GROUP,
+            TTY_EP_ID,
             2,
             TrustTier::System as u8,
             1,
@@ -289,7 +297,7 @@ pub(super) fn test_broker_svc_service_registry_and_escrow_cap_launch(
         let blk_rec = BrokerRecord::new(
             "blk0",
             "cairn.blk.v1",
-            BLK_SVC_IPC_GROUP,
+            BLK_EP_ID,
             3,
             TrustTier::System as u8,
             1,
@@ -311,9 +319,9 @@ pub(super) fn test_broker_svc_service_registry_and_escrow_cap_launch(
             "broker-svc lookup(tty0) protocol mismatch"
         );
         cairn_check_eq!(
-            found.ipc_group,
-            TTY_SVC_IPC_GROUP,
-            "broker-svc lookup(tty0) ipc_group mismatch"
+            found.endpoint_id,
+            TTY_EP_ID,
+            "broker-svc lookup(tty0) endpoint_id mismatch"
         );
 
         let mut list_buf = [BrokerRecord::default(); 8];
@@ -348,6 +356,7 @@ pub(super) fn test_broker_svc_service_registry_and_escrow_cap_launch(
     })();
 
     let r_broker = ctx.cap_revoke(broker_cap, sqe_flags::FORCE_CASCADE);
+    let r_ep = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
     let r_db = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
     let r_bq = ctx.cap_revoke(CAP_BROKER_QUOTA, sqe_flags::FORCE_CASCADE);
     {
@@ -359,6 +368,10 @@ pub(super) fn test_broker_svc_service_registry_and_escrow_cap_launch(
     cairn_check!(
         matches!(r_broker, Ok(n) if n >= 1),
         "revoking broker-svc domain failed"
+    );
+    cairn_check!(
+        matches!(r_ep, Ok(n) if n >= 1),
+        "revoking broker-svc endpoint failed"
     );
     cairn_check!(
         matches!(r_db, Ok(n) if n >= 1),
@@ -792,15 +805,16 @@ pub(super) fn test_multilang_c11_cpp20_zig_and_net_svc_elf_execution(
     }
 
     // 2. Spawn out-of-process `net-svc` over hardware IOMMU + `cairn.net.v1` SPSC ring.
-    let (prod, slab, db_cap) = {
+    let (prod, slab, db_cap, ep_cap, _ep_id) = {
         let (sys, next_ud) = ctx.sys_and_next_ud();
-        attach_producer_ring(sys, next_ud, NET_SVC_IPC_GROUP, NET_SVC_RING_VA)
+        create_producer_ring(sys, next_ud, NET_SVC_RING_VA)
             .map_err(|_| "OP_RING_CREATE(net-svc producer) failed")?
     };
 
     let nq = match ctx.quota_split(CapId::SELF_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, CAP_NET_SVC_QUOTA) {
         Ok(cap) => cap,
         Err(_) => {
+            let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
             let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
             let (sys, next_ud) = ctx.sys_and_next_ud();
             unmap_peer_ring(sys, next_ud, NET_SVC_RING_VA);
@@ -815,12 +829,13 @@ pub(super) fn test_multilang_c11_cpp20_zig_and_net_svc_elf_execution(
         "net-svc",
         CAP_NET_SVC_QUOTA,
         TrustTier::System,
-        NET_SVC_IPC_GROUP,
+        ep_cap,
         spawn_role::IPC_CONSUMER,
     ) {
         Ok(cap) => cap,
         Err(e) => {
             let _ = ctx.cap_revoke(CAP_NET_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
             let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
             let (sys, next_ud) = ctx.sys_and_next_ud();
             unmap_peer_ring(sys, next_ud, NET_SVC_RING_VA);
@@ -828,7 +843,7 @@ pub(super) fn test_multilang_c11_cpp20_zig_and_net_svc_elf_execution(
         }
     };
 
-    let mut net_client = NetServiceClient::new(prod, slab, db_cap);
+    let mut net_client = NetServiceClient::new(prod, slab, db_cap).with_endpoint(ep_cap);
     let svc_res: Result<(), &'static str> = (|| {
         let mut desc_buf = [0u8; 512];
         let desc_len = net_client
@@ -864,6 +879,7 @@ pub(super) fn test_multilang_c11_cpp20_zig_and_net_svc_elf_execution(
 
     let _ = ctx.cap_revoke(net_cap, sqe_flags::FORCE_CASCADE);
     let _ = ctx.cap_revoke(CAP_NET_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+    let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
     let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
     {
         let (sys, next_ud) = ctx.sys_and_next_ud();
@@ -938,18 +954,18 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
         );
     }
 
-    // 2. Spawn standalone `TrustTier::User` `sh` over `SH_IPC_GROUP` (`cairn.sh.v1`),
+    // 2. Spawn standalone `TrustTier::User` `sh` over a capability endpoint (`cairn.sh.v1`),
     // handle its initial `SYS_INFO` + `CONSOLE_WRITE` (Cairn OS welcome banner), and verify clean teardown.
-    let (mut peer_cons, mut slab, db_cap) = {
+    let (mut peer_cons, mut slab, db_cap, sh_ep_cap, _sh_ep_id) = {
         let (sys, next_ud) = ctx.sys_and_next_ud();
-        attach_consumer_ring(sys, next_ud, SH_IPC_GROUP, SH_RING_VA, CAP_SH_ENDPOINT)
+        create_consumer_ring(sys, next_ud, SH_RING_VA)
             .map_err(|_| "OP_RING_CREATE(sh consumer) failed")?
     };
 
     let sq = match ctx.quota_split(CapId::SELF_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, CAP_SH_TEST_QUOTA) {
         Ok(cap) => cap,
         Err(_) => {
-            let _ = ctx.cap_revoke(CAP_SH_ENDPOINT, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(sh_ep_cap, sqe_flags::FORCE_CASCADE);
             let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
             let (sys, next_ud) = ctx.sys_and_next_ud();
             unmap_peer_ring(sys, next_ud, SH_RING_VA);
@@ -964,13 +980,13 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
         "sh",
         CAP_SH_TEST_QUOTA,
         TrustTier::User,
-        SH_IPC_GROUP,
+        sh_ep_cap,
         spawn_role::IPC_PRODUCER,
     ) {
         Ok(cap) => cap,
         Err(e) => {
             let _ = ctx.cap_revoke(CAP_SH_TEST_QUOTA, sqe_flags::FORCE_CASCADE);
-            let _ = ctx.cap_revoke(CAP_SH_ENDPOINT, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(sh_ep_cap, sqe_flags::FORCE_CASCADE);
             let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
             let (sys, next_ud) = ctx.sys_and_next_ud();
             unmap_peer_ring(sys, next_ud, SH_RING_VA);
@@ -1053,7 +1069,7 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
 
     let _ = ctx.cap_revoke(sh_cap, sqe_flags::FORCE_CASCADE);
     let _ = ctx.cap_revoke(CAP_SH_TEST_QUOTA, sqe_flags::FORCE_CASCADE);
-    let _ = ctx.cap_revoke(CAP_SH_ENDPOINT, sqe_flags::FORCE_CASCADE);
+    let _ = ctx.cap_revoke(sh_ep_cap, sqe_flags::FORCE_CASCADE);
     let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
     {
         let (sys, next_ud) = ctx.sys_and_next_ud();
@@ -1291,9 +1307,9 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
 
     // 6. Live PCIe NVMe 1.4 hardware I/O test over native hardware IOMMU via out-of-process `blk-svc`.
     {
-        let (prod, slab, db_cap) = {
+        let (prod, slab, db_cap, ep_cap, _ep_id) = {
             let (sys, next_ud) = ctx.sys_and_next_ud();
-            attach_producer_ring(sys, next_ud, BLK_SVC_IPC_GROUP, BLK_SVC_RING_VA)
+            create_producer_ring(sys, next_ud, BLK_SVC_RING_VA)
                 .map_err(|_| "OP_RING_CREATE(blk-svc NVMe producer) failed")?
         };
 
@@ -1301,6 +1317,7 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
         {
             Ok(cap) => cap,
             Err(_) => {
+                let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
                 let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
                 let (sys, next_ud) = ctx.sys_and_next_ud();
                 unmap_peer_ring(sys, next_ud, BLK_SVC_RING_VA);
@@ -1315,12 +1332,13 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
             "blk-svc",
             CAP_BLK_SVC_QUOTA,
             TrustTier::System,
-            BLK_SVC_IPC_GROUP,
+            ep_cap,
             spawn_role::IPC_CONSUMER,
         ) {
             Ok(cap) => cap,
             Err(e) => {
                 let _ = ctx.cap_revoke(CAP_BLK_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
                 let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
                 let (sys, next_ud) = ctx.sys_and_next_ud();
                 unmap_peer_ring(sys, next_ud, BLK_SVC_RING_VA);
@@ -1378,6 +1396,7 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
         })();
 
         let _ = ctx.cap_revoke(blk_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
         let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
         let _ = ctx.cap_revoke(CAP_BLK_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
         {
@@ -1391,16 +1410,10 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
     //    PUT -> APPEND -> TAG_EDIT -> SEAL -> `claim_and_map_sealed` zero-copy read-only
     //    `MemoryObject` mapping via `OP_MEM_MAP(va=0)` -> byte-for-byte verify -> clean shutdown.
     {
-        let (prod, slab, db_cap) = {
+        let (prod, slab, db_cap, store_ep_cap, _store_ep_id) = {
             let (sys, next_ud) = ctx.sys_and_next_ud();
-            attach_producer_ring_with_endpoint(
-                sys,
-                next_ud,
-                STORE_SVC_IPC_GROUP,
-                STORE_SVC_RING_VA,
-                CAP_STORE_SVC_ENDPOINT,
-            )
-            .map_err(|_| "OP_RING_CREATE(store-svc producer+endpoint) failed")?
+            create_producer_ring(sys, next_ud, STORE_SVC_RING_VA)
+                .map_err(|_| "OP_RING_CREATE(store-svc producer+endpoint) failed")?
         };
 
         let sq = match ctx.quota_split(
@@ -1410,13 +1423,7 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
         ) {
             Ok(cap) => cap,
             Err(_) => {
-                let (sys, next_ud) = ctx.sys_and_next_ud();
-                let _ = sys.submit_sync(Sqe {
-                    opcode: opcode::OP_CAP_CLOSE,
-                    cap_or_grant: CAP_STORE_SVC_ENDPOINT.raw(),
-                    user_data: bump_ud(next_ud),
-                    ..Sqe::default()
-                });
+                let _ = ctx.cap_revoke(store_ep_cap, sqe_flags::FORCE_CASCADE);
                 let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
                 let (sys, next_ud) = ctx.sys_and_next_ud();
                 unmap_peer_ring(sys, next_ud, STORE_SVC_RING_VA);
@@ -1431,19 +1438,13 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
             "store-svc",
             CAP_STORE_SVC_QUOTA,
             TrustTier::System,
-            STORE_SVC_IPC_GROUP,
+            store_ep_cap,
             spawn_role::IPC_CONSUMER,
         ) {
             Ok(cap) => cap,
             Err(e) => {
                 let _ = ctx.cap_revoke(CAP_STORE_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
-                let (sys, next_ud) = ctx.sys_and_next_ud();
-                let _ = sys.submit_sync(Sqe {
-                    opcode: opcode::OP_CAP_CLOSE,
-                    cap_or_grant: CAP_STORE_SVC_ENDPOINT.raw(),
-                    user_data: bump_ud(next_ud),
-                    ..Sqe::default()
-                });
+                let _ = ctx.cap_revoke(store_ep_cap, sqe_flags::FORCE_CASCADE);
                 let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
                 let (sys, next_ud) = ctx.sys_and_next_ud();
                 unmap_peer_ring(sys, next_ud, STORE_SVC_RING_VA);
@@ -1509,7 +1510,7 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
                     .claim_and_map_sealed(
                         sys,
                         next_ud,
-                        CAP_STORE_SVC_ENDPOINT,
+                        store_ep_cap,
                         CAP_STORE_SEALED_MAP,
                         obj_name,
                         0x570E_0001,
@@ -1553,15 +1554,7 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
         })();
 
         let _ = ctx.cap_revoke(store_cap, sqe_flags::FORCE_CASCADE);
-        {
-            let (sys, next_ud) = ctx.sys_and_next_ud();
-            let _ = sys.submit_sync(Sqe {
-                opcode: opcode::OP_CAP_CLOSE,
-                cap_or_grant: CAP_STORE_SVC_ENDPOINT.raw(),
-                user_data: bump_ud(next_ud),
-                ..Sqe::default()
-            });
-        }
+        let _ = ctx.cap_revoke(store_ep_cap, sqe_flags::FORCE_CASCADE);
         let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
         let _ = ctx.cap_revoke(CAP_STORE_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
         {

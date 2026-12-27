@@ -30,32 +30,38 @@ pub use dhcp::{
 };
 pub use dns::{
     DEFAULT_DNS_SERVER, DNS_CLASS_IN, DNS_FLAG_QR, DNS_FLAG_RD, DNS_HEADER_LEN, DNS_PORT,
-    DNS_TYPE_A, DNS_TYPE_CNAME, MAX_DNS_LABEL_LEN, MAX_DNS_NAME_LEN, encode_dns_query,
-    parse_dns_response,
+    DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_CNAME, DnsRecord, MAX_DNS_LABEL_LEN, MAX_DNS_NAME_LEN,
+    encode_dns_aaaa_query, encode_dns_query, encode_dns_query_type, parse_dns_aaaa,
+    parse_dns_records, parse_dns_response,
 };
 pub use ipv6::{
     ETHERTYPE_IPV6, ICMPV6_ECHO_HEADER_LEN, ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST,
-    ICMPV6_NEIGHBOR_ADVERTISEMENT, ICMPV6_NEIGHBOR_SOLICITATION, IPV6_HEADER_LEN,
-    IPV6_NEXT_ICMPV6, IPV6_NEXT_TCP, IPV6_NEXT_UDP, Icmpv6Echo, Ipv6Addr, Ipv6Header,
-    NDP_HEADER_LEN, NDP_NA_FLAG_OVERRIDE, NDP_NA_FLAG_ROUTER, NDP_NA_FLAG_SOLICITED,
-    NDP_OPT_SOURCE_LINK_LAYER, NDP_OPT_TARGET_LINK_LAYER, NeighborAdvertisement,
-    NeighborSolicitation, encode_icmpv6_echo, encode_ipv6, encode_neighbor_advertisement,
-    encode_neighbor_solicitation, ipv6_transport_checksum, parse_icmpv6_echo, parse_ipv6,
-    parse_neighbor_advertisement, parse_neighbor_solicitation,
+    ICMPV6_NEIGHBOR_ADVERTISEMENT, ICMPV6_NEIGHBOR_SOLICITATION, ICMPV6_ROUTER_ADVERTISEMENT,
+    ICMPV6_ROUTER_SOLICITATION, IPV6_HEADER_LEN, IPV6_NEXT_ICMPV6, IPV6_NEXT_TCP, IPV6_NEXT_UDP,
+    Icmpv6Echo, Ipv6Addr, Ipv6Header, NDP_HEADER_LEN, NDP_NA_FLAG_OVERRIDE, NDP_NA_FLAG_ROUTER,
+    NDP_NA_FLAG_SOLICITED, NDP_OPT_PREFIX_INFO, NDP_OPT_SOURCE_LINK_LAYER,
+    NDP_OPT_TARGET_LINK_LAYER, NDP_PREFIX_FLAG_AUTONOMOUS, NDP_PREFIX_FLAG_ONLINK,
+    NDP_RA_HEADER_LEN, NDP_RS_HEADER_LEN, NdpPrefixInfo, NeighborAdvertisement,
+    NeighborSolicitation, RouterAdvertisement, RouterSolicitation, encode_icmpv6_echo, encode_ipv6,
+    encode_neighbor_advertisement, encode_neighbor_solicitation, encode_router_advertisement,
+    encode_router_solicitation, encode_tcp_v6, encode_udp_v6, format_ipv6, ipv6_pseudo_checksum,
+    ipv6_pseudo_sum, ipv6_transport_checksum, parse_icmpv6_echo, parse_ipv6, parse_ipv6_addr,
+    parse_neighbor_advertisement, parse_neighbor_solicitation, parse_router_advertisement,
+    parse_router_solicitation, parse_tcp_v6, parse_udp_v6,
 };
 pub use proto::{
     ARP_LEN, ARP_OP_REPLY, ARP_OP_REQUEST, ArpPacket, ETH_ARP, ETH_HEADER_LEN, ETH_IPV4,
     EthHeader, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, ICMP_HEADER_LEN, IP_PROTO_ICMP, IP_PROTO_TCP,
-    IP_PROTO_UDP, IPV4_HEADER_LEN, IcmpEcho, Ipv4Addr, Ipv4Header, MAC_BROADCAST, NetConfig,
-    TCP_ACK, TCP_FIN, TCP_HEADER_LEN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader, UDP_HEADER_LEN,
-    UdpHeader, checksum16, encode_eth, encode_icmp_echo, encode_ipv4, encode_tcp, encode_udp,
-    parse_icmp_echo, parse_ipv4, parse_tcp, parse_udp, transport_checksum,
+    IP_PROTO_UDP, IPV4_HEADER_LEN, IcmpEcho, IpAddr, Ipv4Addr, Ipv4Header, MAC_BROADCAST,
+    NetConfig, TCP_ACK, TCP_FIN, TCP_HEADER_LEN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader,
+    UDP_HEADER_LEN, UdpHeader, checksum16, encode_eth, encode_icmp_echo, encode_ipv4, encode_tcp,
+    encode_udp, parse_icmp_echo, parse_ipv4, parse_tcp, parse_udp, transport_checksum,
 };
 pub use sntp::{
     DateTime, NTP_UNIX_EPOCH_DELTA, SNTP_PACKET_LEN, SNTP_PORT, SntpTimestamp, encode_sntp_request,
     parse_sntp_response,
 };
-pub use stack::{NetStack, TCP_MAX_RX_WINDOW, TcpState};
+pub use stack::{NetStack, ParsedUrl, TCP_MAX_RX_WINDOW, TcpState, parse_url};
 pub use tls::{
     AEAD_TAG_LEN, Ed25519Signer, HELLO_RETRY_REQUEST_RANDOM, SIG_SCHEME_ECDSA_SECP256R1_SHA256,
     SIG_SCHEME_ECDSA_SECP384R1_SHA384, SIG_SCHEME_ED25519, SelfSignedCertParams, ServerStepOutput,
@@ -73,8 +79,10 @@ pub use tls::{
     x25519_public_key,
 };
 pub use virtio_net::{
-    BAR_MAP_STRIDE, DEFAULT_DMA_IOVA, DEFAULT_MAC, DMA_LEN, MAX_FRAME_LEN, NET_BUF_SIZE,
-    NetDevice, VIRTIO_NET_HDR_LEN, VirtioNetDriver,
+    BAR_MAP_STRIDE, CTRL_DMA_LEN, DEFAULT_DMA_IOVA, DEFAULT_MAC, DMA_LEN, MAX_FRAME_LEN,
+    MAX_NET_QUEUE_PAIRS, MQ_DMA_LEN, NET_BUF_SIZE, NetDevice, QUEUE_PAIR_DMA_STRIDE,
+    VIRTIO_NET_HDR_LEN, VirtioNet, VirtioNetControl, VirtioNetDriver, VirtioNetQueuePair,
+    dma_len_for_queue_pairs,
 };
 pub use x509::{
     DerElem, DerReader, SignatureAlgorithm, SubjectPublicKey, X509Certificate, X509Error,

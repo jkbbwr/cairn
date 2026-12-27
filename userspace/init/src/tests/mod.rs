@@ -22,7 +22,7 @@ pub(super) fn spawn_elf_from_initrd(
     elf_name: &str,
     quota_cap: CapId,
     tier: TrustTier,
-    ipc_group: u32,
+    endpoint_cap: CapId,
     role: u64,
 ) -> Result<CapId, &'static str> {
     let elf_bytes = archive
@@ -31,7 +31,7 @@ pub(super) fn spawn_elf_from_initrd(
     let cfg = SpawnConfig {
         quota_cap,
         trust_tier: tier,
-        ipc_group,
+        endpoint_cap,
         role,
         loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
     };

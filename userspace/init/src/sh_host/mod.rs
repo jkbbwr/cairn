@@ -29,7 +29,7 @@ use cairn_svc::{
 };
 use cairn_test::{
     CapId, Cqe, PAGE_SIZE, SlabView, Sqe, SystemRing, TrustTier, UserBootstrap, domain_state,
-    enter_flags, errno, opcode, ring_enter, spawn_role, sqe_cap_inspect, sqe_cap_revoke,
+    enter_flags, errno, ring_enter, spawn_role, sqe_cap_inspect, sqe_cap_revoke,
     sqe_console_read_inline, sqe_flags, sqe_inspect_domain, sqe_quota_split,
 };
 
@@ -39,13 +39,13 @@ use crate::proc_host::{
     format_crash_summary, inspect_domain_field, push_proc_cqe, run_proc_program_with_props,
 };
 use crate::supervisor::{
-    DEFAULT_MAX_SUPERVISED_RESTARTS, RestartPolicy, TrackedDomain, attach_consumer_ring,
+    DEFAULT_MAX_SUPERVISED_RESTARTS, RestartPolicy, TrackedDomain, create_consumer_ring,
     unmap_peer_ring,
 };
 use crate::{
-    BG_ENDPOINT_CAP_BASE, BG_IPC_GROUP_BASE, BG_RING_VA_BASE, BG_RING_VA_STRIDE, FAIL_MARKER_MASK,
-    FAIL_MARKER_PREFIX, MAX_BG_JOBS, SHELL_QUOTA_SLOT_END, SHELL_QUOTA_SLOT_START,
-    SUCCESS_MARKER_MASK, SUCCESS_MARKER_PREFIX, bump_ud, submit_checked,
+    BG_RING_VA_BASE, BG_RING_VA_STRIDE, FAIL_MARKER_MASK, FAIL_MARKER_PREFIX, MAX_BG_JOBS,
+    SHELL_QUOTA_SLOT_END, SHELL_QUOTA_SLOT_START, SUCCESS_MARKER_MASK, SUCCESS_MARKER_PREFIX,
+    bump_ud, submit_checked,
 };
 
 /// Auditable least-privilege capability policy applied by `init` when spawning programs.
@@ -145,10 +145,15 @@ pub(crate) struct InitShellHost {
     pub(crate) rx_len: usize,
     pub(crate) tracked: Vec<TrackedDomain>,
     pub(crate) broker: Option<(BrokerClient, CapId, CapId)>,
+    pub(crate) broker_ep: Option<(CapId, u32)>,
     pub(crate) tty: Option<(TtyServiceClient, CapId, CapId)>,
+    pub(crate) tty_ep: Option<(CapId, u32)>,
     pub(crate) store_svc: Option<(StoreServiceClient, CapId, CapId)>,
+    pub(crate) store_ep: Option<(CapId, u32)>,
     pub(crate) net_svc: Option<(NetServiceClient, CapId, CapId)>,
+    pub(crate) net_ep: Option<(CapId, u32)>,
     pub(crate) fb_svc: Option<(FbServiceClient, CapId, CapId, FbChannelMeta)>,
+    pub(crate) fb_ep: Option<(CapId, u32)>,
     pub(crate) blk: Option<(VirtioBlkDriver, FatVolume)>,
     pub(crate) ext4: Option<Ext4Volume<VirtioBlkDriver>>,
     pub(crate) store: Option<CairnStore<VirtioBlkDriver>>,
@@ -196,10 +201,15 @@ impl InitShellHost {
             rx_len: 0,
             tracked,
             broker: None,
+            broker_ep: None,
             tty: None,
+            tty_ep: None,
             store_svc: None,
+            store_ep: None,
             net_svc: None,
+            net_ep: None,
             fb_svc: None,
+            fb_ep: None,
             blk: None,
             ext4: None,
             store: None,
@@ -471,24 +481,21 @@ impl InitShellHost {
             return Err(errno::ERR_BUSY);
         };
 
-        let ipc_group = BG_IPC_GROUP_BASE + slot_idx as u32;
         let ring_va = BG_RING_VA_BASE + (slot_idx as u64) * BG_RING_VA_STRIDE;
-        let endpoint_cap = CapId(BG_ENDPOINT_CAP_BASE + slot_idx as u32);
         let quota_cap = self.alloc_shell_quota_slot()?;
 
-        let (peer_cons, mut slab, db_cap) = {
+        let (peer_cons, mut slab, db_cap, endpoint_cap, _ep_id) = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            attach_consumer_ring(sys, &mut self.next_ud, ipc_group, ring_va, endpoint_cap)?
+            create_consumer_ring(sys, &mut self.next_ud, ring_va)?
         };
 
-        let cleanup_channel = |host: &mut Self, db_cap: CapId| {
+        let cleanup_channel = |host: &mut Self, db_cap: CapId, endpoint_cap: CapId| {
             let ud_ep = host.alloc_ud();
-            let _ = host.submit(Sqe {
-                opcode: opcode::OP_CAP_CLOSE,
-                cap_or_grant: endpoint_cap.raw(),
-                user_data: ud_ep,
-                ..Sqe::default()
-            });
+            let _ = host.submit(sqe_cap_revoke(
+                endpoint_cap,
+                sqe_flags::FORCE_CASCADE,
+                ud_ep,
+            ));
             let ud_db = host.alloc_ud();
             let _ = host.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
             let sys = host.sys.as_mut().expect("SystemRing missing");
@@ -530,7 +537,7 @@ impl InitShellHost {
             None => Err(errno::ERR_INVAL),
         };
         if let Err(e) = encode_res {
-            cleanup_channel(self, db_cap);
+            cleanup_channel(self, db_cap, endpoint_cap);
             return Err(e);
         }
 
@@ -545,14 +552,14 @@ impl InitShellHost {
             quota_cap,
             ud_qs,
         )) {
-            cleanup_channel(self, db_cap);
+            cleanup_channel(self, db_cap, endpoint_cap);
             return Err(e);
         }
 
         let cfg = SpawnConfig {
             quota_cap,
             trust_tier: tier,
-            ipc_group,
+            endpoint_cap,
             role: spawn_role::IPC_PRODUCER,
             loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
         };
@@ -565,7 +572,7 @@ impl InitShellHost {
             Err(e) => {
                 let ud_q = self.alloc_ud();
                 let _ = self.submit(sqe_cap_revoke(quota_cap, sqe_flags::FORCE_CASCADE, ud_q));
-                cleanup_channel(self, db_cap);
+                cleanup_channel(self, db_cap, endpoint_cap);
                 return Err(e);
             }
         };
@@ -629,12 +636,11 @@ impl InitShellHost {
         let ud_db = self.alloc_ud();
         let _ = self.submit(sqe_cap_revoke(job.db_cap, sqe_flags::FORCE_CASCADE, ud_db));
         let ud_ep = self.alloc_ud();
-        let _ = self.submit(Sqe {
-            opcode: opcode::OP_CAP_CLOSE,
-            cap_or_grant: job.endpoint_cap.raw(),
-            user_data: ud_ep,
-            ..Sqe::default()
-        });
+        let _ = self.submit(sqe_cap_revoke(
+            job.endpoint_cap,
+            sqe_flags::FORCE_CASCADE,
+            ud_ep,
+        ));
         if revoke_dom_and_quota {
             let ud_q = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(

@@ -346,18 +346,26 @@ pub(super) fn cmd_trace<H: ShellHost>(host: &mut H, args: &[String]) {
 }
 
 pub(super) fn cmd_tap<H: ShellHost>(host: &mut H, args: &[String]) {
-    let group = match args.first() {
-        None => 0u32,
-        Some(s) => match parse_u64_auto(s) {
-            Ok(v) => v as u32,
-            Err(_) => {
-                host.write_str(&format!("{BOLD_RED}tap:{RESET} invalid IPC group '{s}'\n"));
-                return;
+    let endpoint_cap = match args.first() {
+        None => {
+            host.write_str(&format!(
+                "{BOLD_RED}tap:{RESET} usage: tap @<endpoint_cap>\n"
+            ));
+            return;
+        }
+        Some(s) => {
+            let trimmed = s.strip_prefix('@').unwrap_or(s.as_str());
+            match parse_u64_auto(trimmed) {
+                Ok(v) if v <= u32::MAX as u64 => CapId(v as u32),
+                _ => {
+                    host.write_str(&format!("{BOLD_RED}tap:{RESET} invalid endpoint cap '{s}'\n"));
+                    return;
+                }
             }
-        },
+        }
     };
 
-    match host.tap_snapshot(group) {
+    match host.tap_snapshot(endpoint_cap) {
         Ok(snap) => {
             let up_sq_pending = snap.upstream_sq_tail.wrapping_sub(snap.upstream_sq_head);
             let up_cq_pending = snap.upstream_cq_tail.wrapping_sub(snap.upstream_cq_head);
@@ -367,8 +375,8 @@ pub(super) fn cmd_tap<H: ShellHost>(host: &mut H, args: &[String]) {
             let mut out = String::new();
             let _ = writeln!(
                 out,
-                "{BOLD_WHITE}OP_RING_TAP Snapshot — IPC Group {BOLD_CYAN}{}{RESET}",
-                snap.ipc_group
+                "{BOLD_WHITE}OP_RING_TAP Snapshot — Endpoint {BOLD_CYAN}@{}{RESET}",
+                snap.endpoint_cap.raw()
             );
             let _ = writeln!(
                 out,
@@ -404,7 +412,8 @@ pub(super) fn cmd_tap<H: ShellHost>(host: &mut H, args: &[String]) {
         }
         Err(e) => {
             host.write_str(&format!(
-                "{BOLD_RED}tap:{RESET} snapshot for group {group} failed: {} ({e})\n",
+                "{BOLD_RED}tap:{RESET} snapshot for endpoint @{} failed: {} ({e})\n",
+                endpoint_cap.raw(),
                 errno_name(e)
             ));
         }

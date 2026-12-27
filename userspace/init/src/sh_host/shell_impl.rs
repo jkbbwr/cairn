@@ -13,9 +13,8 @@ use cairn_sh::{
 use cairn_svc::LifecycleEvent;
 use cairn_std::{SpawnConfig, spawn_elf_from_bytes};
 use cairn_test::{
-    CapId, Console, FlightRecord, Sqe, TestSuite, TrustTier, enter_flags, errno, iommu_kind,
-    opcode, ring_enter, sqe_cap_revoke, sqe_flags, sqe_quota_split, sqe_sys_info,
-    sqe_system_shutdown, sys_info_query,
+    CapId, Console, FlightRecord, TestSuite, TrustTier, enter_flags, errno, iommu_kind, ring_enter,
+    sqe_cap_revoke, sqe_flags, sqe_quota_split, sqe_sys_info, sqe_system_shutdown, sys_info_query,
 };
 
 use super::InitShellHost;
@@ -24,8 +23,8 @@ use crate::supervisor::{
 };
 use crate::tests::run_all_tests;
 use crate::{
-    BROKER_RING_VA, CAP_FB_SVC_ENDPOINT, CAP_SHELL_STORE_ENDPOINT, FB_SVC_RING_VA,
-    INPUT_POLL_SLICE_NS, NET_SVC_RING_VA, STORE_SVC_RING_VA, TTY_SVC_RING_VA,
+    BROKER_RING_VA, FB_SVC_RING_VA, INPUT_POLL_SLICE_NS, NET_SVC_RING_VA, STORE_SVC_RING_VA,
+    TTY_SVC_RING_VA,
 };
 
 impl InitShellHost {
@@ -205,8 +204,8 @@ impl ShellHost for InitShellHost {
         self.read_flight_records_impl(target_cap)
     }
 
-    fn tap_snapshot(&mut self, ipc_group: u32) -> Result<ShellTapSnapshot, i64> {
-        self.tap_snapshot_impl(ipc_group)
+    fn tap_snapshot(&mut self, endpoint_cap: CapId) -> Result<ShellTapSnapshot, i64> {
+        self.tap_snapshot_impl(endpoint_cap)
     }
 
     fn list_initrd(&mut self) -> Vec<(String, usize)> {
@@ -296,48 +295,53 @@ impl ShellHost for InitShellHost {
             return Err(errno::ERR_PERM);
         }
 
-        // If revoking a live autostarted service (tty0, broker-svc, store0, or net0), detach its ring cleanly.
+        // If revoking a live autostarted service (tty0, broker-svc, store0, net0, or fb0), detach its ring cleanly.
         let mut extra_db_unmap: Option<(CapId, u64, Option<CapId>)> = None;
         if let Some((_, tty_dom, tty_db)) = &self.tty
             && *tty_dom == cap_id
         {
             let db = *tty_db;
+            let ep = self.tty_ep.take().map(|(c, _)| c);
             let (mut tty, _, _) = self.tty.take().expect("tty missing");
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = tty.shutdown_service(sys);
-            extra_db_unmap = Some((db, TTY_SVC_RING_VA, None));
+            extra_db_unmap = Some((db, TTY_SVC_RING_VA, ep));
         } else if let Some((_, brk_dom, brk_db)) = &self.broker
             && *brk_dom == cap_id
         {
             let db = *brk_db;
+            let ep = self.broker_ep.take().map(|(c, _)| c);
             let (mut broker, _, _) = self.broker.take().expect("broker missing");
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = broker.shutdown_service(sys);
-            extra_db_unmap = Some((db, BROKER_RING_VA, None));
+            extra_db_unmap = Some((db, BROKER_RING_VA, ep));
         } else if let Some((_, st_dom, st_db)) = &self.store_svc
             && *st_dom == cap_id
         {
             let db = *st_db;
+            let ep = self.store_ep.take().map(|(c, _)| c);
             let (mut store_svc, _, _) = self.store_svc.take().expect("store_svc missing");
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = store_svc.shutdown_service(sys);
-            extra_db_unmap = Some((db, STORE_SVC_RING_VA, Some(CAP_SHELL_STORE_ENDPOINT)));
+            extra_db_unmap = Some((db, STORE_SVC_RING_VA, ep));
         } else if let Some((_, net_dom, net_db)) = &self.net_svc
             && *net_dom == cap_id
         {
             let db = *net_db;
+            let ep = self.net_ep.take().map(|(c, _)| c);
             let (mut net_svc, _, _) = self.net_svc.take().expect("net_svc missing");
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = net_svc.shutdown_service(sys);
-            extra_db_unmap = Some((db, NET_SVC_RING_VA, None));
+            extra_db_unmap = Some((db, NET_SVC_RING_VA, ep));
         } else if let Some((_, fb_dom, fb_db, _)) = &self.fb_svc
             && *fb_dom == cap_id
         {
             let db = *fb_db;
+            let ep = self.fb_ep.take().map(|(c, _)| c);
             let (mut fb_svc, _, _, _) = self.fb_svc.take().expect("fb_svc missing");
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = fb_svc.shutdown_service(sys);
-            extra_db_unmap = Some((db, FB_SVC_RING_VA, Some(CAP_FB_SVC_ENDPOINT)));
+            extra_db_unmap = Some((db, FB_SVC_RING_VA, ep));
         }
 
         if let Some(pos) = self.bg_jobs.iter().position(|j| j.dom_cap == cap_id) {
@@ -352,12 +356,7 @@ impl ShellHost for InitShellHost {
         if let Some((db_cap, ring_va, ep_opt)) = extra_db_unmap {
             if let Some(ep_cap) = ep_opt {
                 let ud_ep = self.alloc_ud();
-                let _ = self.submit(Sqe {
-                    opcode: opcode::OP_CAP_CLOSE,
-                    cap_or_grant: ep_cap.raw(),
-                    user_data: ud_ep,
-                    ..Sqe::default()
-                });
+                let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
             }
             let ud_db = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));

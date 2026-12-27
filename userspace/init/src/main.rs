@@ -64,45 +64,34 @@ pub(crate) const RNG_BAR_VA: u64 = 0x0000_0000_0DE0_0000;
 pub(crate) const RNG_IOVA: u64 = 0x0000_0000_2900_0000;
 
 // Out-of-process `blk-svc` SPSC ring + 64 KiB shared BufferSlab (18 pages = 0x0E00_0000..0x0E01_2000).
-pub(crate) const BLK_SVC_IPC_GROUP: u32 = 10;
 pub(crate) const BLK_SVC_RING_VA: u64 = 0x0000_0000_0E00_0000;
 pub(crate) const BLK_SVC_SLAB_SLOTS: u32 = 16;
 pub(crate) const BLK_SVC_RING_LEN_BYTES: u64 = ((2 + BLK_SVC_SLAB_SLOTS as usize) * PAGE_SIZE) as u64;
 pub(crate) const RING_CREATE_FLAG_RESET: u16 = 1;
 
 // Out-of-process `tty-svc` SPSC ring + 64 KiB shared BufferSlab (18 pages = 0x0E10_0000..0x0E11_2000).
-pub(crate) const TTY_SVC_IPC_GROUP: u32 = 11;
 pub(crate) const TTY_SVC_RING_VA: u64 = 0x0000_0000_0E10_0000;
 
 // Standalone BufferSlab mapping scratch VA for slab mapping selftest.
 pub(crate) const TEST_SLAB_VA: u64 = 0x0000_0000_0E20_0000;
 
 // Standalone program `cairn.proc.v1` SPSC ring + shared BufferSlab (18 pages = 0x0E30_0000..0x0E31_2000).
-pub(crate) const EXEC_IPC_GROUP: u32 = 12;
 pub(crate) const EXEC_RING_VA: u64 = 0x0000_0000_0E30_0000;
 
-// Out-of-process `broker-svc` SPSC ring + shared BufferSlab (18 pages = 0x0E40_0000..0x0E41_2000).
-pub(crate) const BROKER_IPC_GROUP: u32 = 13;
+// Out-of-process service SPSC ring + shared BufferSlab virtual address windows.
 pub(crate) const BROKER_RING_VA: u64 = 0x0000_0000_0E40_0000;
-pub(crate) const NET_SVC_IPC_GROUP: u32 = 14;
 pub(crate) const NET_SVC_RING_VA: u64 = 0x0000_0000_0E50_0000;
-pub(crate) const SH_IPC_GROUP: u32 = 15;
 pub(crate) const SH_RING_VA: u64 = 0x0000_0000_0E60_0000;
-pub(crate) const STORE_SVC_IPC_GROUP: u32 = 16;
 pub(crate) const STORE_SVC_RING_VA: u64 = 0x0000_0000_0E70_0000;
-pub(crate) const FB_SVC_IPC_GROUP: u32 = 18;
 pub(crate) const FB_SVC_RING_VA: u64 = 0x0000_0000_0E90_0000;
 
-// Multi-client GUI desktop IPC channels (`fb-svc` slots 0..8 -> IPC groups 30..38).
-pub(crate) const FB_CLIENT_IPC_GROUP_BASE: u32 = 30;
+// Multi-client GUI desktop temporary LaunchBlock staging VA.
 pub(crate) const FB_CLIENT_STAGING_VA: u64 = 0x0000_0000_0EF0_0000;
 
 // Asynchronous background `&` program pool (`cairn.proc.v1` SPSC rings, 4 concurrent slots).
 pub(crate) const MAX_BG_JOBS: usize = 4;
-pub(crate) const BG_IPC_GROUP_BASE: u32 = 20;
 pub(crate) const BG_RING_VA_BASE: u64 = 0x0000_0000_0EA0_0000;
 pub(crate) const BG_RING_VA_STRIDE: u64 = 0x0000_0000_0010_0000;
-pub(crate) const BG_ENDPOINT_CAP_BASE: u32 = 140;
 
 /// High-bit flag passed in `BlkServiceClient::attach` ordinal to attach a PCIe NVMe 1.4
 /// controller instead of VirtIO-PCI block.
@@ -137,25 +126,20 @@ pub(crate) const CAP_RESTART_PROBE_QUOTA: CapId = CapId(59);
 pub(crate) const CAP_ESCROW_RECV_SLOT: CapId = CapId(60);
 pub(crate) const CAP_BROKER_QUOTA: CapId = CapId(61);
 pub(crate) const CAP_EXEC_TEST_QUOTA: CapId = CapId(62);
-pub(crate) const CAP_EXEC_ENDPOINT: CapId = CapId(63);
 
 // Shell child quota slots (separate L2 range from test suite slots).
 pub(crate) const SHELL_QUOTA_SLOT_START: u32 = 64;
 pub(crate) const SHELL_QUOTA_SLOT_END: u32 = 120;
 pub(crate) const CAP_NET_SVC_QUOTA: CapId = CapId(121);
 pub(crate) const CAP_SH_TEST_QUOTA: CapId = CapId(122);
-pub(crate) const CAP_SH_ENDPOINT: CapId = CapId(123);
 pub(crate) const CAP_SHELL_BROKER_QUOTA: CapId = CapId(124);
 pub(crate) const CAP_SHELL_TTY_QUOTA: CapId = CapId(125);
 pub(crate) const CAP_SHELL_USER_QUOTA: CapId = CapId(126);
 pub(crate) const CAP_STORE_SVC_QUOTA: CapId = CapId(127);
-pub(crate) const CAP_STORE_SVC_ENDPOINT: CapId = CapId(128);
 pub(crate) const CAP_STORE_SEALED_MAP: CapId = CapId(129);
 pub(crate) const CAP_SHELL_STORE_QUOTA: CapId = CapId(130);
-pub(crate) const CAP_SHELL_STORE_ENDPOINT: CapId = CapId(131);
 pub(crate) const CAP_SHELL_NET_QUOTA: CapId = CapId(132);
 pub(crate) const CAP_FB_SVC_QUOTA: CapId = CapId(136);
-pub(crate) const CAP_FB_SVC_ENDPOINT: CapId = CapId(137);
 
 pub(crate) const MAX_BOOT_MODULES: u32 = 16;
 pub(crate) const MAX_PCI_DEVICES: u32 = 32;
@@ -166,7 +150,6 @@ pub(crate) fn proportional_child_quota(total_frames: u64) -> u64 {
     let ram_bytes = total_frames.saturating_mul(PAGE_SIZE as u64);
     (ram_bytes / 16).clamp(16 * 1024 * 1024, 512 * 1024 * 1024)
 }
-pub(crate) const IPC_PAIR_GROUP: u32 = 1;
 
 pub(crate) const PING_SUCCESS_MARKER: u64 = 0xCAFE_BABE_0000_0001;
 pub(crate) const PONG_SUCCESS_MARKER: u64 = 0xCAFE_BABE_0000_0002;

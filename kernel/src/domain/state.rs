@@ -13,7 +13,7 @@
 //!   - [`GLOBAL_QSBR_EPOCH`], [`IDLE_SCHED_CORES`], [`SQPOLL_SLEEPING`], [`SCHED_READY`]
 //!   - [`SYSTEM_SHUTTING_DOWN`], [`SHUTDOWN_PARKED_CPUS`]
 //!   - [`HAS_CONSOLE_WAITERS`], [`PENDING_QSBR_RECLAIM`]
-//!   - [`IPC_GROUP_COUNT`], [`STANDALONE_SLAB_PAGES`], [`NEXT_ENDPOINT_ID`],
+//!   - [`PEER_RING_COUNT`], [`STANDALONE_SLAB_PAGES`], [`NEXT_ENDPOINT_ID`],
 //!     [`NEXT_WATCH_GEN`], [`NEXT_SLAB_ID`], [`NEXT_SLAB_SLOT`]
 //! - **Level 1**: [`SCHED`] (`IrqSpinLock<Option<KernelRuntime>>`) — global domain table,
 //!   VCore contexts/states, CSpace/CDT, QSBR, memory objects, IOMMU/DMA drain, global
@@ -30,8 +30,8 @@
 //!   another Level 3 lock)**:
 //!   - [`QUOTAS`] (`IrqSpinLock<MemoryQuotaTable>`) — hierarchical attenuated memory quotas.
 //!     May be acquired under [`SCHED`] (Level 1) or standalone [`DomainMemLock`] (Level 2).
-//!   - [`IPC_STATE`] (`IrqSpinLock<IpcRegistry>`) — inter-domain IPC groups, doorbell
-//!     routing table, and standalone shared buffer slabs.
+//!   - [`IPC_STATE`] (`IrqSpinLock<IpcRegistry>`) — capability-backed inter-domain peer ring
+//!     pairs, doorbell routing table, and standalone shared buffer slabs.
 //!   - [`CPU_RUNQUEUES`]`[cpu]` (`[CachePadded<IrqSpinLock<CpuRunQueue>>; MAX_CPUS]`) —
 //!     per-CPU cache-line-padded FIFO ready queues. Never hold two CPU runqueue locks
 //!     simultaneously.
@@ -58,8 +58,8 @@ use crate::arch::vspace::VSpace;
 use crate::mm::frame::{self, PhysAddr};
 
 use super::{
-    DoorbellTarget, FutexWaiter, IpcGroup, KernelRuntime, PEER_PROD_VA, SLAB_SLOT_COUNT,
-    SLAB_SLOT_SIZE, StandaloneSlab, VmaAllocator, WATCH_IDX_PEER,
+    DoorbellTarget, FutexWaiter, KernelRuntime, PEER_PROD_VA, PeerRingPair, SLAB_SLOT_COUNT,
+    SLAB_SLOT_SIZE, SLAB_VA, StandaloneSlab, VmaAllocator, WATCH_IDX_PEER,
 };
 
 /// Maximum number of domains mirrored in the lock-free [`DOMAIN_META`] shadow table.
@@ -419,8 +419,9 @@ pub(super) static SCHED: CachePadded<IrqSpinLock<Option<KernelRuntime>>> =
 pub(super) static QUOTAS: CachePadded<IrqSpinLock<MemoryQuotaTable>> =
     CachePadded::new(IrqSpinLock::new(MemoryQuotaTable::new()));
 
-/// Level 3 leaf lock protecting inter-domain IPC groups, doorbell routing, and standalone
-/// shared buffer slabs. Never acquires [`SCHED`], [`DomainMemLock`], [`QUOTAS`], or [`CPU_RUNQUEUES`].
+/// Level 3 leaf lock protecting capability-backed peer ring pairs, doorbell routing, and
+/// standalone shared buffer slabs. Never acquires [`SCHED`], [`DomainMemLock`], [`QUOTAS`], or
+/// [`CPU_RUNQUEUES`].
 pub(super) static IPC_STATE: CachePadded<IrqSpinLock<IpcRegistry>> =
     CachePadded::new(IrqSpinLock::new(IpcRegistry::new()));
 
@@ -497,8 +498,8 @@ pub(super) static HAS_CONSOLE_WAITERS: CachePadded<AtomicBool> =
 /// True while `KernelRuntime.qsbr.pending_count() > 0` so Core 0 drains quarantined frames.
 pub(super) static PENDING_QSBR_RECLAIM: AtomicBool = AtomicBool::new(false);
 
-/// Lock-free mirror of `IPC_STATE.ipc_groups.len()` for telemetry reads without locking `IPC_STATE`.
-pub(super) static IPC_GROUP_COUNT: AtomicU32 = AtomicU32::new(0);
+/// Lock-free mirror of `IPC_STATE.peer_rings.len()` for telemetry reads without locking `IPC_STATE`.
+pub(super) static PEER_RING_COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// Lock-free mirror of total physical pages held by `IPC_STATE.standalone_slabs`.
 pub(super) static STANDALONE_SLAB_PAGES: AtomicU64 = AtomicU64::new(0);
@@ -509,11 +510,12 @@ pub(super) static NEXT_WATCH_GEN: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_SLAB_ID: AtomicU64 = AtomicU64::new(2);
 pub(super) static NEXT_SLAB_SLOT: AtomicU32 = AtomicU32::new(2);
 
-/// Inter-domain IPC groups, doorbell targets, and standalone shared buffer slabs.
+/// Capability-backed inter-domain peer ring pairs, doorbell targets, and standalone shared
+/// buffer slabs.
 ///
-/// Protected by [`IPC_STATE`] (Level 2 lock). Never acquires [`SCHED`] (Level 1).
+/// Protected by [`IPC_STATE`] (Level 3 leaf lock). Never acquires [`SCHED`] (Level 1).
 pub(super) struct IpcRegistry {
-    pub(super) ipc_groups: Vec<IpcGroup>,
+    pub(super) peer_rings: Vec<PeerRingPair>,
     pub(super) doorbells: Vec<DoorbellTarget>,
     pub(super) standalone_slabs: Vec<StandaloneSlab>,
 }
@@ -521,7 +523,7 @@ pub(super) struct IpcRegistry {
 impl IpcRegistry {
     pub(super) const fn new() -> Self {
         Self {
-            ipc_groups: Vec::new(),
+            peer_rings: Vec::new(),
             doorbells: Vec::new(),
             standalone_slabs: Vec::new(),
         }
@@ -533,16 +535,27 @@ impl IpcRegistry {
         STANDALONE_SLAB_PAGES.store(total, Ordering::Release);
     }
 
-    pub(super) fn get_or_create_group(&mut self, group_id: u32) -> Result<usize, i64> {
-        self.get_or_create_group_sized(group_id, 0)
+    pub(super) fn find_peer_ring(&self, endpoint_id: u64) -> Option<usize> {
+        self.peer_rings
+            .iter()
+            .position(|r| r.endpoint_id == endpoint_id)
     }
 
-    pub(super) fn get_or_create_group_sized(
+    pub(super) fn get_or_create_peer_ring(&mut self, endpoint_id: u64) -> Result<usize, i64> {
+        self.get_or_create_peer_ring_sized(endpoint_id, 0)
+    }
+
+    pub(super) fn get_or_create_peer_ring_sized(
         &mut self,
-        group_id: u32,
+        endpoint_id: u64,
         requested_slot_size: u32,
     ) -> Result<usize, i64> {
-        if let Some(pos) = self.ipc_groups.iter().position(|g| g.group_id == group_id) {
+        if let Some(pos) = self.find_peer_ring(endpoint_id) {
+            if requested_slot_size != 0
+                && requested_slot_size != self.peer_rings[pos].slab_meta.slot_size
+            {
+                return Err(errno::ERR_INVAL);
+            }
             return Ok(pos);
         }
         let slot_size = if requested_slot_size == 0 {
@@ -562,12 +575,25 @@ impl IpcRegistry {
             8
         };
         let peer_prod_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-        let peer_cons_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+        let Some(peer_cons_pa) = frame::alloc_frame() else {
+            frame::free_frame(peer_prod_pa);
+            return Err(errno::ERR_NOMEM);
+        };
         let slab_pages = ((slot_size as usize) * (slot_count as usize)) / PAGE_SIZE;
-        let slab_pa = frame::alloc_contiguous(slab_pages).ok_or(errno::ERR_NOMEM)?;
-        let slab_meta = BufferSlabMeta::new(1, 1, slab_pa.0, slot_size, slot_count)?;
-
-        let ep_id = NEXT_ENDPOINT_ID.fetch_add(1, Ordering::Relaxed);
+        let Some(slab_pa) = frame::alloc_contiguous(slab_pages) else {
+            frame::free_frame(peer_cons_pa);
+            frame::free_frame(peer_prod_pa);
+            return Err(errno::ERR_NOMEM);
+        };
+        let slab_meta = match BufferSlabMeta::new(1, 1, slab_pa.0, slot_size, slot_count) {
+            Ok(m) => m,
+            Err(e) => {
+                frame::free_contiguous(slab_pa, slab_pages);
+                frame::free_frame(peer_cons_pa);
+                frame::free_frame(peer_prod_pa);
+                return Err(e);
+            }
+        };
 
         let db_to_consumer = self.doorbells.len();
         let gen1 = NEXT_WATCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -589,40 +615,77 @@ impl IpcRegistry {
             pending_signals: 0,
         });
 
-        let idx = self.ipc_groups.len();
-        self.ipc_groups.push(IpcGroup {
-            group_id,
+        let idx = self.peer_rings.len();
+        self.peer_rings.push(PeerRingPair {
+            endpoint_id,
             peer_prod_pa,
             peer_cons_pa,
             slab_pa,
             slab_meta,
-            endpoint_obj_id: ep_id,
             producer_domain_id: None,
             consumer_domain_id: None,
             producer_ring_va: PEER_PROD_VA,
+            producer_slab_va: SLAB_VA,
             consumer_ring_va: PEER_PROD_VA,
+            consumer_slab_va: SLAB_VA,
             db_to_consumer,
             db_to_producer,
             tap: None,
         });
-        IPC_GROUP_COUNT.store(self.ipc_groups.len() as u32, Ordering::Release);
+        PEER_RING_COUNT.store(self.peer_rings.len() as u32, Ordering::Release);
         Ok(idx)
     }
 
+    pub(super) fn remove_peer_ring_by_endpoint(&mut self, endpoint_id: u64) -> Option<PeerRingPair> {
+        let pos = self.find_peer_ring(endpoint_id)?;
+        let ring = self.peer_rings.swap_remove(pos);
+        if let Some(db) = self.doorbells.get_mut(ring.db_to_consumer) {
+            db.target_domain_id = 0;
+            db.target_vcore = 0;
+            db.pending_signals = 0;
+        }
+        if let Some(db) = self.doorbells.get_mut(ring.db_to_producer) {
+            db.target_domain_id = 0;
+            db.target_vcore = 0;
+            db.pending_signals = 0;
+        }
+        PEER_RING_COUNT.store(self.peer_rings.len() as u32, Ordering::Release);
+        Some(ring)
+    }
+
+    pub(super) fn owns_peer_ring_frame(&self, pa: PhysAddr) -> bool {
+        self.peer_rings.iter().any(|r| {
+            if pa == r.peer_prod_pa || pa == r.peer_cons_pa {
+                return true;
+            }
+            if let Some(tap) = r.tap {
+                if pa == tap.tap_up_cons_pa || pa == tap.tap_dn_prod_pa {
+                    return true;
+                }
+            }
+            let slab_bytes = r.slab_meta.total_bytes() as u64;
+            let start = r.slab_pa.0;
+            let end = start.saturating_add(slab_bytes);
+            pa.0 >= start && pa.0 < end
+        })
+    }
+
     pub(super) fn detach_domain(&mut self, domain_id: u32) {
-        for group in &mut self.ipc_groups {
-            if group.producer_domain_id == Some(domain_id) {
-                group.producer_domain_id = None;
-                group.producer_ring_va = PEER_PROD_VA;
-                if let Some(db) = self.doorbells.get_mut(group.db_to_producer) {
+        for ring in &mut self.peer_rings {
+            if ring.producer_domain_id == Some(domain_id) {
+                ring.producer_domain_id = None;
+                ring.producer_ring_va = 0;
+                ring.producer_slab_va = 0;
+                if let Some(db) = self.doorbells.get_mut(ring.db_to_producer) {
                     db.target_domain_id = 0;
                     db.target_vcore = 0;
                 }
             }
-            if group.consumer_domain_id == Some(domain_id) {
-                group.consumer_domain_id = None;
-                group.consumer_ring_va = PEER_PROD_VA;
-                if let Some(db) = self.doorbells.get_mut(group.db_to_consumer) {
+            if ring.consumer_domain_id == Some(domain_id) {
+                ring.consumer_domain_id = None;
+                ring.consumer_ring_va = 0;
+                ring.consumer_slab_va = 0;
+                if let Some(db) = self.doorbells.get_mut(ring.db_to_consumer) {
                     db.target_domain_id = 0;
                     db.target_vcore = 0;
                 }
@@ -664,22 +727,22 @@ impl IpcRegistry {
         Some(slab)
     }
 
-    pub(super) fn ipc_group_has_pending_for_domain(&self, gidx: usize, dom_id: u32) -> bool {
-        let g = &self.ipc_groups[gidx];
-        if g.producer_domain_id == Some(dom_id) {
+    pub(super) fn peer_ring_has_pending_for_domain(&self, ridx: usize, dom_id: u32) -> bool {
+        let r = &self.peer_rings[ridx];
+        if r.producer_domain_id == Some(dom_id) {
             let prod =
-                unsafe { &*(frame::phys_to_virt(g.peer_prod_pa) as *const ProducerControl) };
-            let cons_pa = g.tap.map(|t| t.tap_up_cons_pa).unwrap_or(g.peer_cons_pa);
+                unsafe { &*(frame::phys_to_virt(r.peer_prod_pa) as *const ProducerControl) };
+            let cons_pa = r.tap.map(|t| t.tap_up_cons_pa).unwrap_or(r.peer_cons_pa);
             let cons = unsafe { &*(frame::phys_to_virt(cons_pa) as *const ConsumerControl) };
             let cq_tail = cons.cq_tail.load(Ordering::Acquire);
             let cq_head = prod.cq_head.load(Ordering::Acquire);
             return cq_tail != cq_head;
         }
-        if g.consumer_domain_id == Some(dom_id) {
-            let prod_pa = g.tap.map(|t| t.tap_dn_prod_pa).unwrap_or(g.peer_prod_pa);
+        if r.consumer_domain_id == Some(dom_id) {
+            let prod_pa = r.tap.map(|t| t.tap_dn_prod_pa).unwrap_or(r.peer_prod_pa);
             let prod = unsafe { &*(frame::phys_to_virt(prod_pa) as *const ProducerControl) };
             let cons =
-                unsafe { &*(frame::phys_to_virt(g.peer_cons_pa) as *const ConsumerControl) };
+                unsafe { &*(frame::phys_to_virt(r.peer_cons_pa) as *const ConsumerControl) };
             let sq_tail = prod.sq_tail.load(Ordering::Acquire);
             let sq_head = cons.sq_head.load(Ordering::Acquire);
             return sq_tail != sq_head;
@@ -695,13 +758,13 @@ impl IpcRegistry {
         {
             return true;
         }
-        for gidx in 0..self.ipc_groups.len() {
-            let g = &self.ipc_groups[gidx];
-            if g.db_to_consumer == db_idx || g.db_to_producer == db_idx {
-                let incoming_db = if g.producer_domain_id == Some(dom_id) {
-                    Some(g.db_to_producer)
-                } else if g.consumer_domain_id == Some(dom_id) {
-                    Some(g.db_to_consumer)
+        for ridx in 0..self.peer_rings.len() {
+            let r = &self.peer_rings[ridx];
+            if r.db_to_consumer == db_idx || r.db_to_producer == db_idx {
+                let incoming_db = if r.producer_domain_id == Some(dom_id) {
+                    Some(r.db_to_producer)
+                } else if r.consumer_domain_id == Some(dom_id) {
+                    Some(r.db_to_consumer)
                 } else {
                     None
                 };
@@ -714,7 +777,7 @@ impl IpcRegistry {
                         return true;
                     }
                 }
-                if self.ipc_group_has_pending_for_domain(gidx, dom_id) {
+                if self.peer_ring_has_pending_for_domain(ridx, dom_id) {
                     return true;
                 }
             }
@@ -723,9 +786,9 @@ impl IpcRegistry {
     }
 
     pub(super) fn is_endpoint_ring_ready(&self, ep_id: u64, dom_id: u32) -> bool {
-        for gidx in 0..self.ipc_groups.len() {
-            if self.ipc_groups[gidx].endpoint_obj_id == ep_id
-                && self.ipc_group_has_pending_for_domain(gidx, dom_id)
+        for ridx in 0..self.peer_rings.len() {
+            if self.peer_rings[ridx].endpoint_id == ep_id
+                && self.peer_ring_has_pending_for_domain(ridx, dom_id)
             {
                 return true;
             }
@@ -739,13 +802,13 @@ impl IpcRegistry {
                 d.pending_signals = 0;
             }
         }
-        for gidx in 0..self.ipc_groups.len() {
-            let g = &self.ipc_groups[gidx];
-            if g.db_to_consumer == db_idx || g.db_to_producer == db_idx {
-                let incoming_db = if g.producer_domain_id == Some(dom_id) {
-                    Some(g.db_to_producer)
-                } else if g.consumer_domain_id == Some(dom_id) {
-                    Some(g.db_to_consumer)
+        for ridx in 0..self.peer_rings.len() {
+            let r = &self.peer_rings[ridx];
+            if r.db_to_consumer == db_idx || r.db_to_producer == db_idx {
+                let incoming_db = if r.producer_domain_id == Some(dom_id) {
+                    Some(r.db_to_producer)
+                } else if r.consumer_domain_id == Some(dom_id) {
+                    Some(r.db_to_consumer)
                 } else {
                     None
                 };

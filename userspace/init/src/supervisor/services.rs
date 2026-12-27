@@ -16,26 +16,20 @@ use cairn_svc::{
     LaunchPropValue, NetServiceClient, TtyServiceClient, encode_launch_block_with_props,
 };
 use cairn_test::{
-    CapId, DomainTelemetry, PAGE_SIZE, Sqe, TrustTier, domain_state, enter_flags, opcode,
-    pci_query, ring_enter, spawn_role, sqe_cap_revoke, sqe_flags, sqe_inspect_domain,
-    sqe_pci_enum_info, sqe_quota_split, sqe_telemetry_map,
+    CapId, DomainTelemetry, PAGE_SIZE, TrustTier, domain_state, enter_flags, pci_query, ring_enter,
+    spawn_role, sqe_cap_revoke, sqe_flags, sqe_inspect_domain, sqe_pci_enum_info, sqe_quota_split,
+    sqe_telemetry_map,
 };
 
-use super::rings::{
-    attach_producer_ring, attach_producer_ring_full, attach_producer_ring_with_endpoint,
-    unmap_peer_ring,
-};
+use super::rings::{create_producer_ring, create_producer_ring_full, unmap_peer_ring};
 use super::{DEFAULT_MAX_SUPERVISED_RESTARTS, RestartPolicy, TrackedDomain};
 use crate::sh_host::{FbChannelMeta, InitShellHost};
 use crate::{
-    BLK_SVC_IPC_GROUP, BROKER_IPC_GROUP, BROKER_RING_VA, CAP_FB_SVC_ENDPOINT, CAP_FB_SVC_QUOTA,
-    CAP_SHELL_BROKER_QUOTA, CAP_SHELL_NET_QUOTA, CAP_SHELL_STORE_ENDPOINT, CAP_SHELL_STORE_QUOTA,
-    CAP_SHELL_TTY_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, FAIL_MARKER_MASK, FAIL_MARKER_PREFIX,
-    FB_CLIENT_IPC_GROUP_BASE, FB_CLIENT_STAGING_VA, FB_SVC_IPC_GROUP, FB_SVC_RING_VA,
-    MAX_PCI_DEVICES, NET_SVC_IPC_GROUP, NET_SVC_RING_VA, RING_CREATE_FLAG_RESET,
-    SHELL_TELEMETRY_SCRATCH_VA, STORE_SVC_IPC_GROUP, STORE_SVC_RING_VA, SUCCESS_MARKER_MASK,
-    SUCCESS_MARKER_PREFIX, TTY_SVC_IPC_GROUP, TTY_SVC_RING_VA, bump_ud, proportional_child_quota,
-    submit_checked,
+    BROKER_RING_VA, CAP_FB_SVC_QUOTA, CAP_SHELL_BROKER_QUOTA, CAP_SHELL_NET_QUOTA,
+    CAP_SHELL_STORE_QUOTA, CAP_SHELL_TTY_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, FAIL_MARKER_MASK,
+    FAIL_MARKER_PREFIX, FB_CLIENT_STAGING_VA, FB_SVC_RING_VA, MAX_PCI_DEVICES, NET_SVC_RING_VA,
+    RING_CREATE_FLAG_RESET, SHELL_TELEMETRY_SCRATCH_VA, STORE_SVC_RING_VA, SUCCESS_MARKER_MASK,
+    SUCCESS_MARKER_PREFIX, TTY_SVC_RING_VA, bump_ud, proportional_child_quota, submit_checked,
 };
 
 const VIRTIO_PCI_VENDOR: u16 = 0x1AF4;
@@ -46,8 +40,8 @@ const FB_SVC_MIN_QUOTA_BYTES: u64 = 48 * 1024 * 1024;
 const CHILD_PEER_PROD_VA: u64 = 0x0000_0000_0200_0000;
 const CHILD_PEER_CONS_VA: u64 = 0x0000_0000_0200_1000;
 const CHILD_PEER_SLAB_VA: u64 = 0x0000_0000_0300_0000;
-const CHILD_PEER_DOORBELL_CAP: CapId = CapId(10);
-const CHILD_PEER_ENDPOINT_CAP: CapId = CapId(11);
+const CHILD_PEER_DOORBELL_CAP: CapId = CapId::BOOTSTRAP_DOORBELL;
+const CHILD_PEER_ENDPOINT_CAP: CapId = CapId::BOOTSTRAP_ENDPOINT;
 
 /// Active capability-isolated GUI client domain managed in `run_gui_mode`.
 struct GuiClientProc {
@@ -55,6 +49,7 @@ struct GuiClientProc {
     dom_cap: CapId,
     dom_id: u32,
     quota_cap: CapId,
+    endpoint_cap: CapId,
     close_grace_ticks: u8,
 }
 
@@ -121,12 +116,16 @@ impl InitShellHost {
     ) {
         if let Some((broker, _, _)) = self.broker.as_mut() {
             let init_dom_id = self.boot.domain_id;
+            let broker_ep_id = self.broker_ep.map(|(_, id)| id).unwrap_or(0);
+            let tty_ep_id = self.tty_ep.map(|(_, id)| id).unwrap_or(0);
+            let store_ep_id = self.store_ep.map(|(_, id)| id).unwrap_or(0);
+            let net_ep_id = self.net_ep.map(|(_, id)| id).unwrap_or(0);
             let records = [
                 (
                     BrokerRecord::new(
                         "broker-svc",
                         "cairn.broker.v1",
-                        BROKER_IPC_GROUP,
+                        broker_ep_id,
                         broker_dom_id,
                         TrustTier::System as u8,
                         1,
@@ -137,7 +136,7 @@ impl InitShellHost {
                     BrokerRecord::new(
                         "tty0",
                         "cairn.tty.v1",
-                        TTY_SVC_IPC_GROUP,
+                        tty_ep_id,
                         tty_dom_id,
                         TrustTier::System as u8,
                         if tty_dom_id != 0 { 1 } else { 0 },
@@ -148,7 +147,7 @@ impl InitShellHost {
                     BrokerRecord::new(
                         "blk0",
                         "cairn.blk.v1",
-                        BLK_SVC_IPC_GROUP,
+                        0,
                         init_dom_id,
                         TrustTier::System as u8,
                         1,
@@ -170,11 +169,7 @@ impl InitShellHost {
                     BrokerRecord::new(
                         "store0",
                         "cairn.store.v1",
-                        if store_dom_id != 0 {
-                            STORE_SVC_IPC_GROUP
-                        } else {
-                            0
-                        },
+                        if store_dom_id != 0 { store_ep_id } else { 0 },
                         if store_dom_id != 0 {
                             store_dom_id
                         } else {
@@ -189,11 +184,7 @@ impl InitShellHost {
                     BrokerRecord::new(
                         "net0",
                         "cairn.net.v1",
-                        if net_dom_id != 0 {
-                            NET_SVC_IPC_GROUP
-                        } else {
-                            0
-                        },
+                        if net_dom_id != 0 { net_ep_id } else { 0 },
                         if net_dom_id != 0 {
                             net_dom_id
                         } else {
@@ -216,9 +207,9 @@ impl InitShellHost {
         let elf_bytes = self.find_archive_elf("broker-svc")?;
         let attach_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            attach_producer_ring(sys, &mut self.next_ud, BROKER_IPC_GROUP, BROKER_RING_VA)
+            create_producer_ring(sys, &mut self.next_ud, BROKER_RING_VA)
         };
-        let (prod, slab, db_cap) = attach_res.ok()?;
+        let (prod, slab, db_cap, ep_cap, ep_id) = attach_res.ok()?;
         let ud_qs = self.alloc_ud();
         if self
             .submit(sqe_quota_split(
@@ -229,6 +220,8 @@ impl InitShellHost {
             ))
             .is_err()
         {
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
             let ud_db = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
             let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -238,7 +231,7 @@ impl InitShellHost {
         let cfg = SpawnConfig {
             quota_cap: CAP_SHELL_BROKER_QUOTA,
             trust_tier: TrustTier::System,
-            ipc_group: BROKER_IPC_GROUP,
+            endpoint_cap: ep_cap,
             role: spawn_role::IPC_CONSUMER,
             loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
         };
@@ -248,6 +241,7 @@ impl InitShellHost {
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
             self.broker = Some((BrokerClient::new(prod, slab, db_cap), dom_cap, db_cap));
+            self.broker_ep = Some((ep_cap, ep_id));
             Some((dom_cap, dom_id))
         } else {
             let ud_q = self.alloc_ud();
@@ -256,6 +250,8 @@ impl InitShellHost {
                 sqe_flags::FORCE_CASCADE,
                 ud_q,
             ));
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
             let ud_db = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
             let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -268,9 +264,9 @@ impl InitShellHost {
         let elf_bytes = self.find_archive_elf("tty-svc")?;
         let attach_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            attach_producer_ring(sys, &mut self.next_ud, TTY_SVC_IPC_GROUP, TTY_SVC_RING_VA)
+            create_producer_ring(sys, &mut self.next_ud, TTY_SVC_RING_VA)
         };
-        let (prod, slab, db_cap) = attach_res.ok()?;
+        let (prod, slab, db_cap, ep_cap, ep_id) = attach_res.ok()?;
         let ud_qs = self.alloc_ud();
         if self
             .submit(sqe_quota_split(
@@ -281,6 +277,8 @@ impl InitShellHost {
             ))
             .is_err()
         {
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
             let ud_db = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
             let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -290,7 +288,7 @@ impl InitShellHost {
         let cfg = SpawnConfig {
             quota_cap: CAP_SHELL_TTY_QUOTA,
             trust_tier: TrustTier::System,
-            ipc_group: TTY_SVC_IPC_GROUP,
+            endpoint_cap: ep_cap,
             role: spawn_role::IPC_CONSUMER,
             loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
         };
@@ -306,6 +304,7 @@ impl InitShellHost {
             };
             if irq_ok {
                 self.tty = Some((tty_client, dom_cap, db_cap));
+                self.tty_ep = Some((ep_cap, ep_id));
                 return Some((dom_cap, dom_id));
             }
             let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -319,6 +318,8 @@ impl InitShellHost {
             sqe_flags::FORCE_CASCADE,
             ud_q,
         ));
+        let ud_ep = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
         let ud_db = self.alloc_ud();
         let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
         let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -330,15 +331,9 @@ impl InitShellHost {
         let elf_bytes = self.find_archive_elf("store-svc")?;
         let attach_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            attach_producer_ring_with_endpoint(
-                sys,
-                &mut self.next_ud,
-                STORE_SVC_IPC_GROUP,
-                STORE_SVC_RING_VA,
-                CAP_SHELL_STORE_ENDPOINT,
-            )
+            create_producer_ring(sys, &mut self.next_ud, STORE_SVC_RING_VA)
         };
-        let (prod, slab, db_cap) = attach_res.ok()?;
+        let (prod, slab, db_cap, ep_cap, ep_id) = attach_res.ok()?;
         let ud_qs = self.alloc_ud();
         if self
             .submit(sqe_quota_split(
@@ -350,12 +345,7 @@ impl InitShellHost {
             .is_err()
         {
             let ud_ep = self.alloc_ud();
-            let _ = self.submit(Sqe {
-                opcode: opcode::OP_CAP_CLOSE,
-                cap_or_grant: CAP_SHELL_STORE_ENDPOINT.raw(),
-                user_data: ud_ep,
-                ..Sqe::default()
-            });
+            let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
             let ud_db = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
             let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -365,7 +355,7 @@ impl InitShellHost {
         let cfg = SpawnConfig {
             quota_cap: CAP_SHELL_STORE_QUOTA,
             trust_tier: TrustTier::System,
-            ipc_group: STORE_SVC_IPC_GROUP,
+            endpoint_cap: ep_cap,
             role: spawn_role::IPC_CONSUMER,
             loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
         };
@@ -393,6 +383,7 @@ impl InitShellHost {
                     }
                 }
                 self.store_svc = Some((client, dom_cap, db_cap));
+                self.store_ep = Some((ep_cap, ep_id));
                 return Some((dom_cap, dom_id));
             }
             let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -407,12 +398,7 @@ impl InitShellHost {
             ud_q,
         ));
         let ud_ep = self.alloc_ud();
-        let _ = self.submit(Sqe {
-            opcode: opcode::OP_CAP_CLOSE,
-            cap_or_grant: CAP_SHELL_STORE_ENDPOINT.raw(),
-            user_data: ud_ep,
-            ..Sqe::default()
-        });
+        let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
         let ud_db = self.alloc_ud();
         let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
         let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -424,9 +410,9 @@ impl InitShellHost {
         let elf_bytes = self.find_archive_elf("net-svc")?;
         let attach_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            attach_producer_ring(sys, &mut self.next_ud, NET_SVC_IPC_GROUP, NET_SVC_RING_VA)
+            create_producer_ring(sys, &mut self.next_ud, NET_SVC_RING_VA)
         };
-        let (prod, slab, db_cap) = attach_res.ok()?;
+        let (prod, slab, db_cap, ep_cap, ep_id) = attach_res.ok()?;
         let ud_qs = self.alloc_ud();
         if self
             .submit(sqe_quota_split(
@@ -437,6 +423,8 @@ impl InitShellHost {
             ))
             .is_err()
         {
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
             let ud_db = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
             let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -446,7 +434,7 @@ impl InitShellHost {
         let cfg = SpawnConfig {
             quota_cap: CAP_SHELL_NET_QUOTA,
             trust_tier: TrustTier::System,
-            ipc_group: NET_SVC_IPC_GROUP,
+            endpoint_cap: ep_cap,
             role: spawn_role::IPC_CONSUMER,
             loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
         };
@@ -455,13 +443,14 @@ impl InitShellHost {
             spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
-            let mut client = NetServiceClient::new(prod, slab, db_cap);
+            let mut client = NetServiceClient::new(prod, slab, db_cap).with_endpoint(ep_cap);
             let link_up = {
                 let sys = self.sys.as_mut().expect("SystemRing missing");
                 client.info(sys).ok().is_some_and(|i| i.link_up != 0)
             };
             if link_up {
                 self.net_svc = Some((client, dom_cap, db_cap));
+                self.net_ep = Some((ep_cap, ep_id));
                 return Some((dom_cap, dom_id));
             }
             let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -475,6 +464,8 @@ impl InitShellHost {
             sqe_flags::FORCE_CASCADE,
             ud_q,
         ));
+        let ud_ep = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
         let ud_db = self.alloc_ud();
         let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
         let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -503,16 +494,14 @@ impl InitShellHost {
         let elf_bytes = self.find_archive_elf("fb-svc")?;
         let attach_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            attach_producer_ring_full(
+            create_producer_ring_full(
                 sys,
                 &mut self.next_ud,
-                FB_SVC_IPC_GROUP,
                 FB_SVC_RING_VA,
-                CAP_FB_SVC_ENDPOINT,
                 RING_CREATE_FLAG_RESET,
             )
         };
-        let (prod, slab, db_cap, ring_len) = attach_res.ok()?;
+        let (prod, slab, db_cap, ep_cap, ep_id, ring_len) = attach_res.ok()?;
         let meta = FbChannelMeta {
             ring_len,
             slab_slot: slab.slab_slot(),
@@ -531,12 +520,7 @@ impl InitShellHost {
             .is_err()
         {
             let ud_ep = self.alloc_ud();
-            let _ = self.submit(Sqe {
-                opcode: opcode::OP_CAP_CLOSE,
-                cap_or_grant: CAP_FB_SVC_ENDPOINT.raw(),
-                user_data: ud_ep,
-                ..Sqe::default()
-            });
+            let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
             let ud_db = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
             let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -546,7 +530,7 @@ impl InitShellHost {
         let cfg = SpawnConfig {
             quota_cap: CAP_FB_SVC_QUOTA,
             trust_tier: TrustTier::System,
-            ipc_group: FB_SVC_IPC_GROUP,
+            endpoint_cap: ep_cap,
             role: spawn_role::IPC_CONSUMER,
             loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
         };
@@ -555,14 +539,14 @@ impl InitShellHost {
             spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
-            let mut client =
-                FbServiceClient::new(prod, slab, db_cap).with_endpoint(CAP_FB_SVC_ENDPOINT);
+            let mut client = FbServiceClient::new(prod, slab, db_cap).with_endpoint(ep_cap);
             let ready = {
                 let sys = self.sys.as_mut().expect("SystemRing missing");
                 client.info(sys).is_ok()
             };
             if ready {
                 self.fb_svc = Some((client, dom_cap, db_cap, meta));
+                self.fb_ep = Some((ep_cap, ep_id));
                 return Some((dom_cap, dom_id));
             }
             let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -577,12 +561,7 @@ impl InitShellHost {
             ud_q,
         ));
         let ud_ep = self.alloc_ud();
-        let _ = self.submit(Sqe {
-            opcode: opcode::OP_CAP_CLOSE,
-            cap_or_grant: CAP_FB_SVC_ENDPOINT.raw(),
-            user_data: ud_ep,
-            ..Sqe::default()
-        });
+        let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
         let ud_db = self.alloc_ud();
         let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
         let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -591,8 +570,7 @@ impl InitShellHost {
     }
 
     /// Probes PCIe ECAM for a VirtIO-GPU 2D device (`1af4:1050`) and spawns `fb-svc`
-    /// (`cairn.fb.v1`) on [`FB_SVC_IPC_GROUP`] if present. Skips immediately with zero
-    /// overhead on headless systems (CI / `just shell`).
+    /// (`cairn.fb.v1`) if present. Skips immediately with zero overhead on headless systems.
     pub(crate) fn start_fb_svc_if_present(&mut self) -> bool {
         if self.fb_svc.is_some() {
             return true;
@@ -619,12 +597,13 @@ impl InitShellHost {
                 lifecycle_mailbox_va: 0,
                 doorbell_cap: None,
             });
+            let fb_ep_id = self.fb_ep.map(|(_, id)| id).unwrap_or(0);
             if let Some((broker, _, _)) = self.broker.as_mut() {
                 let init_dom_id = self.boot.domain_id;
                 let rec = BrokerRecord::new(
                     "fb0",
                     FB_SVC_PROTOCOL,
-                    FB_SVC_IPC_GROUP,
+                    fb_ep_id,
                     dom_id,
                     TrustTier::System as u8,
                     1,
@@ -638,8 +617,8 @@ impl InitShellHost {
     }
 
     /// Spawns one capability-isolated GUI client domain (`term` or `top --gui`) in
-    /// multi-client slot `slot` (`0..MAX_FB_CLIENTS`) with its own `IpcGroup`, `BufferSlab`,
-    /// `Doorbell`, `CapEndpoint`, and `MemoryQuota`, wiring the consumer end into `fb-svc`.
+    /// multi-client slot `slot` (`0..MAX_FB_CLIENTS`) with its own `CapEndpoint`, `BufferSlab`,
+    /// `Doorbell`, and `MemoryQuota`, wiring the consumer end into `fb-svc`.
     fn spawn_gui_client(
         &mut self,
         slot: usize,
@@ -671,21 +650,19 @@ impl InitShellHost {
             };
         let _ = title_owned;
         let elf_bytes = self.find_archive_elf(elf_name)?;
-        let ipc_group = FB_CLIENT_IPC_GROUP_BASE + slot as u32;
 
-        // 1. Create/reset the client's dedicated IpcGroup and stage LaunchBlock into slab slot 15.
+        // 1. Create the client's dedicated CapEndpoint + ring pair and stage LaunchBlock into slab slot 15.
         let stage_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            attach_producer_ring_full(
+            create_producer_ring_full(
                 sys,
                 &mut self.next_ud,
-                ipc_group,
                 FB_CLIENT_STAGING_VA,
-                CapId(0),
                 RING_CREATE_FLAG_RESET,
             )
         };
-        let (_, mut stage_slab, stage_db_cap, ring_len) = stage_res.ok()?;
+        let (_, mut stage_slab, stage_db_cap, client_ep_cap, _client_ep_id, ring_len) =
+            stage_res.ok()?;
 
         let props = [
             LaunchProp {
@@ -753,7 +730,7 @@ impl InitShellHost {
                 .is_ok()
             });
 
-        // Release init's temporary staging mapping (IpcGroup frames & slot 15 stay intact).
+        // Release init's temporary staging mapping (PeerRingPair frames & slot 15 stay intact).
         let ud_db = self.alloc_ud();
         let _ = self.submit(sqe_cap_revoke(stage_db_cap, sqe_flags::FORCE_CASCADE, ud_db));
         {
@@ -761,17 +738,29 @@ impl InitShellHost {
             unmap_peer_ring(sys, &mut self.next_ud, FB_CLIENT_STAGING_VA);
         }
         if !encoded_ok {
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(
+                client_ep_cap,
+                sqe_flags::FORCE_CASCADE,
+                ud_ep,
+            ));
             return None;
         }
 
-        // 2. Attach `fb-svc` as the consumer end of `ipc_group` via the supervisor control ring.
+        // 2. Grant `client_ep_cap` to `fb-svc` and attach it as the consumer end via the supervisor control ring.
         let attached_ok = if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            fb_svc.attach_client(sys, slot, ipc_group, tier).is_ok()
+            fb_svc.attach_client(sys, slot, client_ep_cap, tier).is_ok()
         } else {
             false
         };
         if !attached_ok {
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(
+                client_ep_cap,
+                sqe_flags::FORCE_CASCADE,
+                ud_ep,
+            ));
             return None;
         }
 
@@ -781,6 +770,12 @@ impl InitShellHost {
                 let sys = self.sys.as_mut().expect("SystemRing missing");
                 let _ = fb_svc.detach_client(sys, slot);
             }
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(
+                client_ep_cap,
+                sqe_flags::FORCE_CASCADE,
+                ud_ep,
+            ));
             return None;
         };
         let quota_bytes = proportional_child_quota(self.sys_info().total_frames);
@@ -798,13 +793,19 @@ impl InitShellHost {
                 let sys = self.sys.as_mut().expect("SystemRing missing");
                 let _ = fb_svc.detach_client(sys, slot);
             }
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(
+                client_ep_cap,
+                sqe_flags::FORCE_CASCADE,
+                ud_ep,
+            ));
             return None;
         }
 
         let cfg = SpawnConfig {
             quota_cap,
             trust_tier: tier,
-            ipc_group,
+            endpoint_cap: client_ep_cap,
             role: spawn_role::IPC_PRODUCER,
             loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
         };
@@ -819,6 +820,12 @@ impl InitShellHost {
                 let sys = self.sys.as_mut().expect("SystemRing missing");
                 let _ = fb_svc.detach_client(sys, slot);
             }
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(
+                client_ep_cap,
+                sqe_flags::FORCE_CASCADE,
+                ud_ep,
+            ));
             return None;
         };
 
@@ -844,6 +851,7 @@ impl InitShellHost {
             dom_cap,
             dom_id,
             quota_cap,
+            endpoint_cap: client_ep_cap,
             close_grace_ticks: 0,
         })
     }
@@ -857,6 +865,12 @@ impl InitShellHost {
         self.tracked.retain(|d| d.cap_id != proc.dom_cap);
         let ud_d = self.alloc_ud();
         let _ = self.submit(sqe_cap_revoke(proc.dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
+        let ud_ep = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(
+            proc.endpoint_cap,
+            sqe_flags::FORCE_CASCADE,
+            ud_ep,
+        ));
         let ud_q = self.alloc_ud();
         let _ = self.submit(sqe_cap_revoke(
             proc.quota_cap,
@@ -941,7 +955,7 @@ impl InitShellHost {
     /// Live graphical desktop mode (`boot_mode == 3`, `module_cmdline: gui`).
     ///
     /// Starts `fb-svc` on VirtIO-GPU (`1af4:1050`), keeps `init` connected on the persistent
-    /// supervisor control channel (`FB_SVC_IPC_GROUP`), and dynamically spawns/manages up to
+    /// supervisor control channel, and dynamically spawns/manages up to
     /// [`MAX_FB_CLIENTS`] (`8`) independent capability-isolated GUI applications (`term`,
     /// `top --gui`) in response to `Super+Enter`, `Super+T`/`Super+M`, status-bar/drawer
     /// launcher pills (`[+ Term]`, `[+ Monitor]`), or in-terminal launch commands.
@@ -1100,7 +1114,7 @@ impl InitShellHost {
         let mut store_dom_id: u32 = 0;
         let mut net_dom_id: u32 = 0;
 
-        // 1. Autostart out-of-process broker-svc on BROKER_IPC_GROUP.
+        // 1. Autostart out-of-process broker-svc on its capability endpoint.
         if self.broker.is_none() {
             let (policy, quota_bytes) = self.boot_tree_service_policy(
                 &["broker", "broker-svc"],
@@ -1126,7 +1140,7 @@ impl InitShellHost {
             }
         }
 
-        // 2. Autostart out-of-process tty-svc on TTY_SVC_IPC_GROUP and attach console IRQ.
+        // 2. Autostart out-of-process tty-svc on its capability endpoint and attach console IRQ.
         if self.tty.is_none() {
             let (policy, quota_bytes) =
                 self.boot_tree_service_policy(&["tty0", "tty-svc"], RestartPolicy::OnFault);
@@ -1150,7 +1164,7 @@ impl InitShellHost {
             }
         }
 
-        // 3. Autostart out-of-process store-svc (`cairn.store.v1`) on STORE_SVC_IPC_GROUP.
+        // 3. Autostart out-of-process store-svc (`cairn.store.v1`).
         if self.store_svc.is_none() && self.store.is_none() {
             let (policy, quota_bytes) = self.boot_tree_service_policy(
                 &["store0", "store", "store-svc"],
@@ -1176,7 +1190,7 @@ impl InitShellHost {
             }
         }
 
-        // 4. Autostart out-of-process net-svc (`cairn.net.v1`) on NET_SVC_IPC_GROUP.
+        // 4. Autostart out-of-process net-svc (`cairn.net.v1`).
         if self.net_svc.is_none() && self.net.is_none() {
             let (policy, quota_bytes) =
                 self.boot_tree_service_policy(&["net0", "net-svc"], RestartPolicy::OnFault);
@@ -1215,13 +1229,10 @@ impl InitShellHost {
             }
             let ud_d = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
-            let ud_ep = self.alloc_ud();
-            let _ = self.submit(Sqe {
-                opcode: opcode::OP_CAP_CLOSE,
-                cap_or_grant: CAP_FB_SVC_ENDPOINT.raw(),
-                user_data: ud_ep,
-                ..Sqe::default()
-            });
+            if let Some((ep_cap, _)) = self.fb_ep.take() {
+                let ud_ep = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+            }
             let ud_db = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
             let ud_q = self.alloc_ud();
@@ -1242,13 +1253,10 @@ impl InitShellHost {
             }
             let ud_d = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
-            let ud_ep = self.alloc_ud();
-            let _ = self.submit(Sqe {
-                opcode: opcode::OP_CAP_CLOSE,
-                cap_or_grant: CAP_SHELL_STORE_ENDPOINT.raw(),
-                user_data: ud_ep,
-                ..Sqe::default()
-            });
+            if let Some((ep_cap, _)) = self.store_ep.take() {
+                let ud_ep = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+            }
             let ud_db = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
             let ud_q = self.alloc_ud();
@@ -1269,6 +1277,10 @@ impl InitShellHost {
             }
             let ud_d = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
+            if let Some((ep_cap, _)) = self.net_ep.take() {
+                let ud_ep = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+            }
             let ud_db = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
             let ud_q = self.alloc_ud();
@@ -1289,6 +1301,10 @@ impl InitShellHost {
             }
             let ud_d = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
+            if let Some((ep_cap, _)) = self.tty_ep.take() {
+                let ud_ep = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+            }
             let ud_db = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
             let ud_q = self.alloc_ud();
@@ -1309,6 +1325,10 @@ impl InitShellHost {
             }
             let ud_d = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
+            if let Some((ep_cap, _)) = self.broker_ep.take() {
+                let ud_ep = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+            }
             let ud_db = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
             let ud_q = self.alloc_ud();

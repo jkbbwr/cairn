@@ -40,6 +40,14 @@ pub const SEALED_MAP_RIGHTS: u32 = cap_rights::READ | cap_rights::MAP;
 /// Maximum object payload size supported by chunked `PUT_BEGIN`/`PUT_CHUNK`/`PUT_COMMIT` (4 MiB).
 pub const STORE_MAX_STAGED_PUT_BYTES: usize = 4 * 1024 * 1024;
 
+/// Error code returned when an unqualified bare `name` matches more than one object across
+/// distinct `(owner, space, kind)` scopes (matches `cairn_store::ERR_AMBIGUOUS`).
+pub const ERR_AMBIGUOUS: i64 = -15;
+
+/// Optional `sqe.args[1]` flag on [`store_svc_op::PUT_BEGIN`] requesting strict scoped
+/// policy enforcement on [`store_svc_op::PUT_COMMIT`].
+pub const PUT_BEGIN_FLAG_SCOPED_STRICT: u64 = 1;
+
 /// High-bit tag applied to `OP_DOORBELL_RING` `user_data` values submitted on the
 /// client's `SystemRing` so they remain distinct from caller-issued opcodes.
 const SYS_DOORBELL_UD_TAG: u64 = 0x570E_0000_0000_0000;
@@ -145,6 +153,40 @@ pub mod store_svc_op {
     /// - Request (`slot_idx = 0`): `encode_name_req(name)`.
     /// - Response: `Cqe::simple(ud, OK, 0)`.
     pub const UNSEAL: u16 = 18;
+
+    /// Scoped, policy-enforced upsert keyed by `(owner, space, kind, name)` with mandatory
+    /// unspoofable automatic KV stamping:
+    /// - Request (`slot_idx = 0`): `encode_scoped_put_req(owner, space, kind, name, tags, data)`.
+    /// - Response: `Cqe::simple(ud, obj_id as i64, 0)`.
+    pub const PUT_SCOPED: u16 = 19;
+
+    /// Read full CRC32C-verified payload of an object uniquely addressed by `(owner, space, kind, name)`:
+    /// - Request (`slot_idx = 0`): `encode_scoped_key_req(owner, space, kind, name)`,
+    ///   `args[0] = max_resp_bytes`.
+    /// - Response (`slot_idx = 1`): raw object bytes (`result = copied_len`, `slab_extra = total_len`).
+    pub const GET_SCOPED: u16 = 20;
+
+    /// Read CRC32C-verified payload (or slice at `byte_offset`) directly by `ObjId`:
+    /// - Request (no slab payload): `args[0] = obj_id`, `args[1] = byte_offset`,
+    ///   `args[2] = max_resp_bytes` (`0` = full slab slot).
+    /// - Response (`slot_idx = 1`): raw object bytes (`result = copied_len`, `slab_extra = total_len`).
+    pub const GET_BY_ID: u16 = 21;
+
+    /// Read object metadata record (`encode_obj_record`) directly by `ObjId`:
+    /// - Request (no slab payload): `args[0] = obj_id`, `args[1] = max_resp_bytes` (`0` = full slab slot).
+    /// - Response (`slot_idx = 1`): single `encode_obj_record(...)` (`result = byte_len`).
+    pub const META_BY_ID: u16 = 22;
+
+    /// Delete an unsealed object directly by `ObjId`:
+    /// - Request (no slab payload): `args[0] = obj_id`.
+    /// - Response: `Cqe::simple(ud, errno::OK, 0)`.
+    pub const DELETE_BY_ID: u16 = 23;
+
+    /// List all `(ObjId, owner, space, kind, name)` candidates matching a bare `name`:
+    /// - Request (`slot_idx = 0`): `encode_name_req(name)`, `args[0] = max_resp_bytes`.
+    /// - Response (`slot_idx = 1`): `[count: u16][candidate_record...]`
+    ///   (`result = byte_len`, `slab_extra = total_matches as u32`).
+    pub const FIND_AMBIGUOUS: u16 = 24;
 }
 
 /// Convenience alias for [`store_svc_op`].
@@ -223,6 +265,16 @@ pub struct StoreSvcSnapRecord<'a> {
     pub name: &'a str,
     pub txg: u64,
     pub object_count: u32,
+}
+
+/// Decoded scope candidate entry in a [`store_svc_op::FIND_AMBIGUOUS`] response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreSvcCandidate<'a> {
+    pub id: u64,
+    pub owner: &'a str,
+    pub space: &'a str,
+    pub kind: &'a str,
+    pub name: &'a str,
 }
 
 /// Escrow grant descriptor returned by [`StoreServiceClient::map_sealed`].
@@ -526,6 +578,128 @@ pub fn decode_snap_record<'a>(r: &mut WireReader<'a>) -> Option<StoreSvcSnapReco
     })
 }
 
+/// Encodes a scoped object key `(owner, space, kind, name)` for [`store_svc_op::GET_SCOPED`].
+///
+/// `owner`, `space`, and `kind` may be `""` (empty) to default to the authenticated caller's
+/// owner, unscoped space, or wildcard kind respectively; `name` must be non-empty.
+pub fn encode_scoped_key_req(
+    dst: &mut [u8],
+    owner: &str,
+    space: &str,
+    kind: &str,
+    name: &str,
+) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut w = WireWriter::new(dst);
+    if !w.write_str16(owner)
+        || !w.write_str16(space)
+        || !w.write_str16(kind)
+        || !w.write_str16(name)
+    {
+        return None;
+    }
+    Some(w.finish())
+}
+
+/// Decodes a scoped object key `(owner, space, kind, name)` encoded by [`encode_scoped_key_req`].
+pub fn decode_scoped_key_req(src: &[u8]) -> Option<(&str, &str, &str, &str)> {
+    let mut r = WireReader::new(src);
+    let owner = r.read_str16()?;
+    let space = r.read_str16()?;
+    let kind = r.read_str16()?;
+    let name = r.read_str16()?;
+    if name.is_empty() {
+        return None;
+    }
+    Some((owner, space, kind, name))
+}
+
+/// Encodes a [`store_svc_op::PUT_SCOPED`] request:
+/// `(owner, space, kind, name, tags: kv_list, data: bytes16)`.
+pub fn encode_scoped_put_req(
+    dst: &mut [u8],
+    owner: &str,
+    space: &str,
+    kind: &str,
+    name: &str,
+    tags: &[(&str, &str)],
+    data: &[u8],
+) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut w = WireWriter::new(dst);
+    if !w.write_str16(owner)
+        || !w.write_str16(space)
+        || !w.write_str16(kind)
+        || !w.write_str16(name)
+        || !w.write_kv_list(tags)
+        || !w.write_bytes16(data)
+    {
+        return None;
+    }
+    Some(w.finish())
+}
+
+/// Decodes the header of a [`store_svc_op::PUT_SCOPED`] request, returning
+/// `(owner, space, kind, name, tag_count, reader)` positioned at the first `(key, val)` tag
+/// pair, followed by `data: bytes16`.
+pub fn decode_scoped_put_req_header(
+    src: &[u8],
+) -> Option<(&str, &str, &str, &str, u16, WireReader<'_>)> {
+    let mut r = WireReader::new(src);
+    let owner = r.read_str16()?;
+    let space = r.read_str16()?;
+    let kind = r.read_str16()?;
+    let name = r.read_str16()?;
+    if name.is_empty() {
+        return None;
+    }
+    let tag_count = r.read_u16()?;
+    Some((owner, space, kind, name, tag_count, r))
+}
+
+/// Encodes one ambiguity candidate record `(id, owner, space, kind, name)` into `w`,
+/// rewinding cleanly if buffer space runs out.
+pub fn encode_candidate_record(
+    w: &mut WireWriter<'_>,
+    id: u64,
+    owner: &str,
+    space: &str,
+    kind: &str,
+    name: &str,
+) -> bool {
+    let mark = w.checkpoint();
+    if !w.write_u64(id)
+        || !w.write_str16(owner)
+        || !w.write_str16(space)
+        || !w.write_str16(kind)
+        || !w.write_str16(name)
+    {
+        w.rewind(mark);
+        return false;
+    }
+    true
+}
+
+/// Decodes one ambiguity candidate record from `r`.
+pub fn decode_candidate_record<'a>(r: &mut WireReader<'a>) -> Option<StoreSvcCandidate<'a>> {
+    let id = r.read_u64()?;
+    let owner = r.read_str16()?;
+    let space = r.read_str16()?;
+    let kind = r.read_str16()?;
+    let name = r.read_str16()?;
+    Some(StoreSvcCandidate {
+        id,
+        owner,
+        space,
+        kind,
+        name,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // SPSC Client Handle (`StoreServiceClient`)
 // ---------------------------------------------------------------------------
@@ -763,6 +937,286 @@ impl StoreServiceClient {
         }
     }
 
+    /// Scoped, policy-enforced upsert keyed by `(owner, space="", kind, name)`
+    /// (`store_svc_op::PUT_SCOPED`).
+    pub fn put_scoped(
+        &mut self,
+        sys: &mut SystemRing,
+        owner: &str,
+        kind: &str,
+        name: &str,
+        tags: &[(&str, &str)],
+        data: &[u8],
+    ) -> Result<u64, i64> {
+        self.put_scoped_in_space(sys, owner, "", kind, name, tags, data)
+    }
+
+    /// Scoped, policy-enforced upsert keyed by `(owner, space, kind, name)`
+    /// (`store_svc_op::PUT_SCOPED`, upgrading seamlessly to strict chunked `PUT_BEGIN`/`PUT_CHUNK`/`PUT_COMMIT`
+    /// when `data` exceeds single-slot capacity).
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_scoped_in_space(
+        &mut self,
+        sys: &mut SystemRing,
+        owner: &str,
+        space: &str,
+        kind: &str,
+        name: &str,
+        tags: &[(&str, &str)],
+        data: &[u8],
+    ) -> Result<u64, i64> {
+        if name.is_empty() {
+            return Err(errno::ERR_INVAL);
+        }
+        let slot_size = self.rpc.slab().slot_size();
+        let single_len = {
+            let dst = self
+                .rpc
+                .slab_mut()
+                .slot_slice_mut(STORE_REQ_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, slot_size)
+                .ok_or(errno::ERR_INVAL)?;
+            encode_scoped_put_req(dst, owner, space, kind, name, tags, data)
+        };
+        if let Some(req_len) = single_len {
+            let ud = self.rpc.next_user_data();
+            let sqe = self.rpc.slab_sqe(
+                store_svc_op::PUT_SCOPED,
+                ud,
+                STORE_REQ_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                req_len as u32,
+                [0; 4],
+            );
+            let cqe = self.rpc.submit_sqe(sys, sqe)?;
+            if cqe.result < 0 {
+                Err(cqe.result)
+            } else {
+                Ok(cqe.result as u64)
+            }
+        } else {
+            self.put_chunked_with_flags(
+                sys,
+                name,
+                owner,
+                space,
+                kind,
+                tags,
+                data,
+                PUT_BEGIN_FLAG_SCOPED_STRICT,
+            )
+        }
+    }
+
+    /// Reads an object addressed by `(owner, space="", kind, name)` (`store_svc_op::GET_SCOPED`).
+    pub fn get_scoped(
+        &mut self,
+        sys: &mut SystemRing,
+        owner: &str,
+        kind: &str,
+        name: &str,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.get_scoped_in_space(sys, owner, "", kind, name, out)
+    }
+
+    /// Reads an object addressed by `(owner, space, kind, name)` (`store_svc_op::GET_SCOPED`).
+    pub fn get_scoped_in_space(
+        &mut self,
+        sys: &mut SystemRing,
+        owner: &str,
+        space: &str,
+        kind: &str,
+        name: &str,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        let slot_size = self.rpc.slab().slot_size();
+        let req_len = {
+            let dst = self
+                .rpc
+                .slab_mut()
+                .slot_slice_mut(STORE_REQ_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, slot_size)
+                .ok_or(errno::ERR_INVAL)?;
+            encode_scoped_key_req(dst, owner, space, kind, name).ok_or(errno::ERR_INVAL)?
+        };
+        let max_resp = out.len().min(slot_size as usize);
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            store_svc_op::GET_SCOPED,
+            ud,
+            STORE_REQ_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            req_len as u32,
+            [max_resp as u64, 0, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, STORE_RESP_SLOT_IDX)?;
+        let copied = (cqe.result as usize).min(max_resp);
+        if copied > 0
+            && !self
+                .rpc
+                .slab()
+                .read_into(STORE_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..copied])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(copied)
+    }
+
+    /// Reads up to `out.len()` CRC32C-verified bytes of object `id` (`store_svc_op::GET_BY_ID`),
+    /// automatically streaming across chunks when `out.len() > slab.slot_size()`.
+    pub fn get_by_id(
+        &mut self,
+        sys: &mut SystemRing,
+        id: u64,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        if slot_size == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        let mut written = 0usize;
+        while written < out.len() {
+            let want = (out.len() - written).min(slot_size);
+            let (copied, total_size) =
+                self.get_by_id_chunk(sys, id, written as u64, &mut out[written..written + want])?;
+            written += copied;
+            if copied == 0 || written >= total_size.min(out.len()) {
+                break;
+            }
+        }
+        Ok(written)
+    }
+
+    /// Reads one chunk of object `id` starting at `offset` (`store_svc_op::GET_BY_ID`),
+    /// returning `(bytes_written, total_object_size)`.
+    pub fn get_by_id_chunk(
+        &mut self,
+        sys: &mut SystemRing,
+        id: u64,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<(usize, usize), i64> {
+        let max_resp = out.len().min(self.rpc.slab().slot_size() as usize);
+        let ud = self.rpc.next_user_data();
+        let sqe = Sqe {
+            opcode: store_svc_op::GET_BY_ID,
+            user_data: ud,
+            args: [id, offset, max_resp as u64, 0],
+            ..Sqe::default()
+        };
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, STORE_RESP_SLOT_IDX)?;
+        let copied = (cqe.result as usize).min(max_resp);
+        if copied > 0
+            && !self
+                .rpc
+                .slab()
+                .read_into(STORE_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..copied])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok((copied, cqe.slab_extra() as usize))
+    }
+
+    /// Reads the wire-encoded `encode_obj_record` metadata for object `id`
+    /// (`store_svc_op::META_BY_ID`) into `out`, returning its byte length.
+    pub fn meta_by_id_raw(
+        &mut self,
+        sys: &mut SystemRing,
+        id: u64,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        let max_resp = out.len().min(self.rpc.slab().slot_size() as usize);
+        if max_resp < 8 {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let sqe = Sqe {
+            opcode: store_svc_op::META_BY_ID,
+            user_data: ud,
+            args: [id, max_resp as u64, 0, 0],
+            ..Sqe::default()
+        };
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, STORE_RESP_SLOT_IDX)?;
+        let len = (cqe.result as usize).min(max_resp);
+        if len > 0
+            && !self
+                .rpc
+                .slab()
+                .read_into(STORE_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..len])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(len)
+    }
+
+    /// Deletes an unsealed object directly by `ObjId` (`store_svc_op::DELETE_BY_ID`).
+    pub fn delete_by_id(&mut self, sys: &mut SystemRing, id: u64) -> Result<(), i64> {
+        let ud = self.rpc.next_user_data();
+        let sqe = Sqe {
+            opcode: store_svc_op::DELETE_BY_ID,
+            user_data: ud,
+            args: [id, 0, 0, 0],
+            ..Sqe::default()
+        };
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Lists all `(ObjId, owner, space, kind, name)` candidates matching bare `name`
+    /// (`store_svc_op::FIND_AMBIGUOUS`), writing `[count: u16][candidate_record...]` into `out`
+    /// and returning `(byte_len, total_matches)`.
+    pub fn find_ambiguous_raw(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        out: &mut [u8],
+    ) -> Result<(usize, u32), i64> {
+        let req_len = self.write_name_into_req_slot(name)?;
+        let max_resp = out.len().min(self.rpc.slab().slot_size() as usize);
+        if max_resp < 2 {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            store_svc_op::FIND_AMBIGUOUS,
+            ud,
+            STORE_REQ_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            req_len as u32,
+            [max_resp as u64, 0, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, STORE_RESP_SLOT_IDX)?;
+        let len = (cqe.result as usize).min(max_resp);
+        if len > 0
+            && !self
+                .rpc
+                .slab()
+                .read_into(STORE_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut out[..len])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok((len, cqe.slab_extra()))
+    }
+
     /// Streams a multi-chunk `PUT_BEGIN` / `PUT_CHUNK` / `PUT_COMMIT` write into `store-svc`,
     /// supporting payloads up to [`STORE_MAX_STAGED_PUT_BYTES`] (4 MiB).
     pub fn put_chunked(
@@ -771,6 +1225,21 @@ impl StoreServiceClient {
         name: &str,
         tags: &[(&str, &str)],
         data: &[u8],
+    ) -> Result<u64, i64> {
+        self.put_chunked_with_flags(sys, name, "", "", "", tags, data, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_chunked_with_flags(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        owner: &str,
+        space: &str,
+        kind: &str,
+        tags: &[(&str, &str)],
+        data: &[u8],
+        begin_flags: u64,
     ) -> Result<u64, i64> {
         if name.is_empty() {
             return Err(errno::ERR_INVAL);
@@ -784,14 +1253,40 @@ impl StoreServiceClient {
             return Err(errno::ERR_INVAL);
         }
 
-        // 1. PUT_BEGIN(name, tags, expected_total_len)
+        // 1. PUT_BEGIN(name, tags, expected_total_len, begin_flags)
         let begin_len = {
             let dst = self
                 .rpc
                 .slab_mut()
                 .slot_slice_mut(STORE_REQ_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, slot_size)
                 .ok_or(errno::ERR_INVAL)?;
-            encode_put_begin_req(dst, name, tags).ok_or(errno::ERR_OVERFLOW)?
+            if owner.is_empty() && space.is_empty() && kind.is_empty() {
+                encode_put_begin_req(dst, name, tags).ok_or(errno::ERR_OVERFLOW)?
+            } else {
+                let mut w = WireWriter::new(dst);
+                let extra = usize::from(!owner.is_empty())
+                    + usize::from(!space.is_empty())
+                    + usize::from(!kind.is_empty());
+                let total_tags = u16::try_from(tags.len() + extra).map_err(|_| errno::ERR_OVERFLOW)?;
+                if !w.write_str16(name) || !w.write_u16(total_tags) {
+                    return Err(errno::ERR_OVERFLOW);
+                }
+                if !owner.is_empty() && (!w.write_str16("owner") || !w.write_str16(owner)) {
+                    return Err(errno::ERR_OVERFLOW);
+                }
+                if !space.is_empty() && (!w.write_str16("space") || !w.write_str16(space)) {
+                    return Err(errno::ERR_OVERFLOW);
+                }
+                if !kind.is_empty() && (!w.write_str16("kind") || !w.write_str16(kind)) {
+                    return Err(errno::ERR_OVERFLOW);
+                }
+                for &(k, v) in tags {
+                    if !w.write_str16(k) || !w.write_str16(v) {
+                        return Err(errno::ERR_OVERFLOW);
+                    }
+                }
+                w.finish()
+            }
         };
         let ud = self.rpc.next_user_data();
         let begin_sqe = self.rpc.slab_sqe(
@@ -800,7 +1295,7 @@ impl StoreServiceClient {
             STORE_REQ_SLOT_IDX,
             DEFAULT_IO_SLAB_OFFSET,
             begin_len as u32,
-            [data.len() as u64, 0, 0, 0],
+            [data.len() as u64, begin_flags, 0, 0],
         );
         let begin_cqe = self.rpc.submit_sqe(sys, begin_sqe)?;
         if begin_cqe.result < 0 {
@@ -1353,6 +1848,47 @@ mod tests {
         assert_eq!(srec.name, "pre-upgrade");
         assert_eq!(srec.txg, 12);
         assert_eq!(srec.object_count, 5);
+
+        // Scoped key, scoped PUT, and candidate record codecs roundtrip.
+        assert!(encode_scoped_key_req(&mut buf, "sshd", "", "config", "").is_none());
+        let sk_len = encode_scoped_key_req(&mut buf, "alice", "myproject", "doc", "notes").unwrap();
+        assert_eq!(
+            decode_scoped_key_req(&buf[..sk_len]),
+            Some(("alice", "myproject", "doc", "notes"))
+        );
+
+        let sp_len = encode_scoped_put_req(
+            &mut buf,
+            "sshd",
+            "",
+            "config",
+            "config",
+            &[("schema", "1")],
+            b"port=22",
+        )
+        .unwrap();
+        let (sp_owner, sp_space, sp_kind, sp_name, sp_tc, mut spr) =
+            decode_scoped_put_req_header(&buf[..sp_len]).unwrap();
+        assert_eq!((sp_owner, sp_space, sp_kind, sp_name, sp_tc), ("sshd", "", "config", "config", 1));
+        assert_eq!(decode_kv_pair(&mut spr), Some(("schema", "1")));
+        assert_eq!(spr.read_bytes16(), Some(&b"port=22"[..]));
+        assert_eq!(spr.remaining(), 0);
+
+        let mut cw = WireWriter::new(&mut out);
+        assert!(encode_candidate_record(&mut cw, 42, "alice", "myproject", "doc", "notes"));
+        let clen = cw.finish();
+        let mut cr = WireReader::new(&out[..clen]);
+        let cand = decode_candidate_record(&mut cr).unwrap();
+        assert_eq!(
+            cand,
+            StoreSvcCandidate {
+                id: 42,
+                owner: "alice",
+                space: "myproject",
+                kind: "doc",
+                name: "notes",
+            }
+        );
     }
 
     #[test]
@@ -1382,6 +1918,9 @@ mod tests {
 
         struct MockObj {
             id: u64,
+            owner: String,
+            space: String,
+            kind: String,
             name: String,
             tags: Vec<(String, String)>,
             data: Vec<u8>,
@@ -1462,9 +2001,12 @@ mod tests {
                                     let id = next_id;
                                     next_id += 1;
                                     txg += 1;
-                                    objects.retain(|o| o.name != name);
+                                    objects.retain(|o| o.name != name || !o.owner.is_empty());
                                     objects.push(MockObj {
                                         id,
+                                        owner: String::new(),
+                                        space: String::new(),
+                                        kind: String::new(),
                                         name: name.to_string(),
                                         tags,
                                         data,
@@ -1760,9 +2302,12 @@ mod tests {
                                     let id = next_id;
                                     next_id += 1;
                                     txg += 1;
-                                    objects.retain(|o| o.name != name);
+                                    objects.retain(|o| o.name != name || !o.owner.is_empty());
                                     objects.push(MockObj {
                                         id,
+                                        owner: String::new(),
+                                        space: String::new(),
+                                        kind: String::new(),
                                         name,
                                         tags,
                                         data,
@@ -1773,6 +2318,192 @@ mod tests {
                                 _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
                             }
                         }
+                        store_svc_op::PUT_SCOPED => {
+                            match decode_scoped_put_req_header(&req_copy) {
+                                Some((owner, space, kind, name, tc, mut r)) => {
+                                    let mut tags = Vec::new();
+                                    for _ in 0..tc {
+                                        let (k, v) = decode_kv_pair(&mut r).unwrap();
+                                        tags.push((k.to_string(), v.to_string()));
+                                    }
+                                    let data = r.read_bytes16().unwrap().to_vec();
+                                    txg += 1;
+                                    if let Some(ex) = objects.iter_mut().find(|o| {
+                                        o.owner == owner
+                                            && o.space == space
+                                            && o.kind == kind
+                                            && o.name == name
+                                    }) {
+                                        ex.tags = tags;
+                                        ex.data = data;
+                                        Cqe::simple(sqe.user_data, ex.id as i64, 0)
+                                    } else {
+                                        let id = next_id;
+                                        next_id += 1;
+                                        objects.push(MockObj {
+                                            id,
+                                            owner: owner.to_string(),
+                                            space: space.to_string(),
+                                            kind: kind.to_string(),
+                                            name: name.to_string(),
+                                            tags,
+                                            data,
+                                            sealed: false,
+                                        });
+                                        Cqe::simple(sqe.user_data, id as i64, 0)
+                                    }
+                                }
+                                None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                            }
+                        }
+                        store_svc_op::GET_SCOPED => match decode_scoped_key_req(&req_copy)
+                            .and_then(|(owner, space, kind, name)| {
+                                objects.iter().find(|o| {
+                                    o.owner == owner
+                                        && o.space == space
+                                        && o.kind == kind
+                                        && o.name == name
+                                })
+                            }) {
+                            Some(obj) => {
+                                let max_len = (sqe.args[0] as usize).min(SLAB_SLOT_SIZE as usize);
+                                let copy_len = obj.data.len().min(max_len);
+                                assert!(server_slab.write_from(
+                                    STORE_RESP_SLOT_IDX,
+                                    0,
+                                    &obj.data[..copy_len]
+                                ));
+                                Cqe::slab(
+                                    sqe.user_data,
+                                    copy_len as i64,
+                                    0,
+                                    SLAB_SLOT,
+                                    SLAB_GEN,
+                                    STORE_RESP_SLOT_IDX,
+                                    obj.data.len() as u32,
+                                )
+                            }
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        },
+                        store_svc_op::GET_BY_ID => {
+                            let id = sqe.args[0];
+                            let offset = sqe.args[1] as usize;
+                            let max_len = if sqe.args[2] == 0 {
+                                SLAB_SLOT_SIZE as usize
+                            } else {
+                                (sqe.args[2] as usize).min(SLAB_SLOT_SIZE as usize)
+                            };
+                            match objects.iter().find(|o| o.id == id) {
+                                Some(obj) => {
+                                    let avail = obj.data.len().saturating_sub(offset);
+                                    let copy_len = avail.min(max_len);
+                                    if copy_len > 0 {
+                                        assert!(server_slab.write_from(
+                                            STORE_RESP_SLOT_IDX,
+                                            0,
+                                            &obj.data[offset..offset + copy_len]
+                                        ));
+                                    }
+                                    Cqe::slab(
+                                        sqe.user_data,
+                                        copy_len as i64,
+                                        0,
+                                        SLAB_SLOT,
+                                        SLAB_GEN,
+                                        STORE_RESP_SLOT_IDX,
+                                        obj.data.len() as u32,
+                                    )
+                                }
+                                None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                            }
+                        }
+                        store_svc_op::META_BY_ID => {
+                            let id = sqe.args[0];
+                            match objects.iter().find(|o| o.id == id) {
+                                Some(o) => {
+                                    let mut out = vec![0u8; SLAB_SLOT_SIZE as usize];
+                                    let mut w = WireWriter::new(&mut out);
+                                    let refs: Vec<(&str, &str)> = o
+                                        .tags
+                                        .iter()
+                                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                                        .collect();
+                                    assert!(encode_obj_record(
+                                        &mut w,
+                                        o.id,
+                                        &o.name,
+                                        o.data.len() as u64,
+                                        1,
+                                        o.sealed,
+                                        &refs,
+                                    ));
+                                    let len = w.finish();
+                                    assert!(server_slab.write_from(
+                                        STORE_RESP_SLOT_IDX,
+                                        0,
+                                        &out[..len]
+                                    ));
+                                    Cqe::slab(
+                                        sqe.user_data,
+                                        len as i64,
+                                        0,
+                                        SLAB_SLOT,
+                                        SLAB_GEN,
+                                        STORE_RESP_SLOT_IDX,
+                                        0,
+                                    )
+                                }
+                                None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                            }
+                        }
+                        store_svc_op::DELETE_BY_ID => {
+                            let id = sqe.args[0];
+                            match objects.iter().position(|o| o.id == id) {
+                                Some(pos) if objects[pos].sealed => {
+                                    Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+                                }
+                                Some(pos) => {
+                                    objects.remove(pos);
+                                    Cqe::simple(sqe.user_data, errno::OK, 0)
+                                }
+                                None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                            }
+                        }
+                        store_svc_op::FIND_AMBIGUOUS => match decode_name_req(&req_copy) {
+                            Some(name) => {
+                                let matches: Vec<&MockObj> =
+                                    objects.iter().filter(|o| o.name == name).collect();
+                                let mut out = vec![0u8; SLAB_SLOT_SIZE as usize];
+                                let mut w = WireWriter::new(&mut out);
+                                let _ = w.write_u16(matches.len() as u16);
+                                for m in &matches {
+                                    assert!(encode_candidate_record(
+                                        &mut w,
+                                        m.id,
+                                        &m.owner,
+                                        &m.space,
+                                        &m.kind,
+                                        &m.name,
+                                    ));
+                                }
+                                let len = w.finish();
+                                assert!(server_slab.write_from(
+                                    STORE_RESP_SLOT_IDX,
+                                    0,
+                                    &out[..len]
+                                ));
+                                Cqe::slab(
+                                    sqe.user_data,
+                                    len as i64,
+                                    0,
+                                    SLAB_SLOT,
+                                    SLAB_GEN,
+                                    STORE_RESP_SLOT_IDX,
+                                    matches.len() as u32,
+                                )
+                            }
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        },
                         crate::SVC_OP_DESCRIBE => {
                             let desc = b"service  : store-svc\nprotocol : cairn.store.v1\n";
                             assert!(server_slab.write_from(sqe.slot_idx, 0, desc));
@@ -1929,6 +2660,65 @@ mod tests {
             .expect("large get failed");
         assert_eq!(big_n, large_payload.len());
         assert_eq!(&big_out[..big_n], large_payload.as_slice());
+
+        // Scoped PUT/GET, ObjId GET/META/DELETE, and FIND_AMBIGUOUS loopback verification!
+        let sshd_cfg = client
+            .put_scoped(&mut sys, "sshd", "config", "config", &[("schema", "1")], b"port=22")
+            .expect("PUT_SCOPED sshd");
+        let httpd_cfg = client
+            .put_scoped(&mut sys, "httpd", "config", "config", &[("schema", "1")], b"port=80")
+            .expect("PUT_SCOPED httpd");
+        let proj_notes = client
+            .put_scoped_in_space(&mut sys, "alice", "myproject", "doc", "config", &[], b"proj")
+            .expect("PUT_SCOPED space");
+        assert_ne!(sshd_cfg, httpd_cfg);
+        assert_ne!(httpd_cfg, proj_notes);
+
+        let mut s_out = [0u8; 64];
+        let sn = client
+            .get_scoped(&mut sys, "sshd", "config", "config", &mut s_out)
+            .expect("GET_SCOPED sshd");
+        assert_eq!(&s_out[..sn], b"port=22");
+
+        let sn2 = client
+            .get_scoped_in_space(&mut sys, "alice", "myproject", "doc", "config", &mut s_out)
+            .expect("GET_SCOPED space");
+        assert_eq!(&s_out[..sn2], b"proj");
+
+        let bn = client
+            .get_by_id(&mut sys, httpd_cfg, &mut s_out)
+            .expect("GET_BY_ID");
+        assert_eq!(&s_out[..bn], b"port=80");
+
+        let mut mbuf = [0u8; 256];
+        let mlen = client
+            .meta_by_id_raw(&mut sys, httpd_cfg, &mut mbuf)
+            .expect("META_BY_ID");
+        let mut mr = WireReader::new(&mbuf[..mlen]);
+        let mhdr = decode_obj_record_header(&mut mr).unwrap();
+        assert_eq!(mhdr.id, httpd_cfg);
+        assert_eq!(mhdr.name, "config");
+
+        let mut amb_buf = [0u8; 512];
+        let (amb_len, total) = client
+            .find_ambiguous_raw(&mut sys, "config", &mut amb_buf)
+            .expect("FIND_AMBIGUOUS");
+        assert_eq!(total, 3);
+        let mut ar = WireReader::new(&amb_buf[..amb_len]);
+        assert_eq!(ar.read_u16(), Some(3));
+        let c1 = decode_candidate_record(&mut ar).unwrap();
+        let c2 = decode_candidate_record(&mut ar).unwrap();
+        let c3 = decode_candidate_record(&mut ar).unwrap();
+        assert_eq!((c1.owner, c2.owner, c3.owner), ("sshd", "httpd", "alice"));
+        assert_eq!(c3.space, "myproject");
+
+        client
+            .delete_by_id(&mut sys, proj_notes)
+            .expect("DELETE_BY_ID");
+        let (_, total_after) = client
+            .find_ambiguous_raw(&mut sys, "config", &mut amb_buf)
+            .expect("FIND_AMBIGUOUS after delete");
+        assert_eq!(total_after, 2);
 
         client.shutdown_service(&mut sys).expect("SHUTDOWN failed");
         srv_thread.join().unwrap();

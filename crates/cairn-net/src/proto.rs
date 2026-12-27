@@ -43,7 +43,7 @@ pub const TCP_PSH: u8 = 0x08;
 pub const TCP_ACK: u8 = 0x10;
 
 /// IPv4 address (`a.b.c.d`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Ipv4Addr(pub [u8; 4]);
 
 impl Ipv4Addr {
@@ -117,6 +117,111 @@ impl Ipv4Addr {
 impl fmt::Display for Ipv4Addr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}.{}.{}", self.0[0], self.0[1], self.0[2], self.0[3])
+    }
+}
+
+/// Dual-stack IP address (IPv4 or IPv6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IpAddr {
+    /// 32-bit IPv4 address in network byte order.
+    V4([u8; 4]),
+    /// 128-bit IPv6 address in network byte order.
+    V6([u8; 16]),
+}
+
+impl IpAddr {
+    /// Constructs an [`IpAddr::V4`] from an [`Ipv4Addr`].
+    #[inline]
+    pub const fn v4(addr: Ipv4Addr) -> Self {
+        Self::V4(addr.0)
+    }
+
+    /// Constructs an [`IpAddr::V6`] from an [`crate::ipv6::Ipv6Addr`].
+    #[inline]
+    pub const fn v6(addr: crate::ipv6::Ipv6Addr) -> Self {
+        Self::V6(addr.0)
+    }
+
+    /// Returns the inner [`Ipv4Addr`] if this is [`IpAddr::V4`].
+    #[inline]
+    pub const fn as_v4(self) -> Option<Ipv4Addr> {
+        match self {
+            Self::V4(b) => Some(Ipv4Addr(b)),
+            Self::V6(_) => None,
+        }
+    }
+
+    /// Returns the inner [`crate::ipv6::Ipv6Addr`] if this is [`IpAddr::V6`].
+    #[inline]
+    pub const fn as_v6(self) -> Option<crate::ipv6::Ipv6Addr> {
+        match self {
+            Self::V4(_) => None,
+            Self::V6(b) => Some(crate::ipv6::Ipv6Addr(b)),
+        }
+    }
+
+    /// Returns `true` if this is an IPv4 address.
+    #[inline]
+    pub const fn is_v4(self) -> bool {
+        matches!(self, Self::V4(_))
+    }
+
+    /// Returns `true` if this is an IPv6 address.
+    #[inline]
+    pub const fn is_v6(self) -> bool {
+        matches!(self, Self::V6(_))
+    }
+
+    /// Returns `true` if this address is `127.0.0.1` or `::1`.
+    #[inline]
+    pub const fn is_loopback(self) -> bool {
+        match self {
+            Self::V4(b) => b[0] == 127 && b[1] == 0 && b[2] == 0 && b[3] == 1,
+            Self::V6(b) => crate::ipv6::Ipv6Addr(b).is_loopback(),
+        }
+    }
+
+    /// Returns `true` if this address is `0.0.0.0` or `::`.
+    #[inline]
+    pub const fn is_unspecified(self) -> bool {
+        match self {
+            Self::V4(b) => b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0,
+            Self::V6(b) => crate::ipv6::Ipv6Addr(b).is_unspecified(),
+        }
+    }
+
+    /// Parses either a dotted-quad IPv4 literal or an RFC 4291/5952 IPv6 literal.
+    pub fn parse(s: &str) -> Option<Self> {
+        if let Some(v4) = Ipv4Addr::parse(s) {
+            return Some(Self::V4(v4.0));
+        }
+        if let Some(v6) = crate::ipv6::Ipv6Addr::parse(s) {
+            return Some(Self::V6(v6.0));
+        }
+        None
+    }
+}
+
+impl From<Ipv4Addr> for IpAddr {
+    #[inline]
+    fn from(addr: Ipv4Addr) -> Self {
+        Self::V4(addr.0)
+    }
+}
+
+impl From<crate::ipv6::Ipv6Addr> for IpAddr {
+    #[inline]
+    fn from(addr: crate::ipv6::Ipv6Addr) -> Self {
+        Self::V6(addr.0)
+    }
+}
+
+impl fmt::Display for IpAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::V4(b) => write!(f, "{}", Ipv4Addr(b)),
+            Self::V6(b) => write!(f, "{}", crate::ipv6::Ipv6Addr(b)),
+        }
     }
 }
 

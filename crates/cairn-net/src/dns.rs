@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 use cairn_abi::errno;
 
+use crate::ipv6::Ipv6Addr;
 use crate::proto::Ipv4Addr;
 
 /// Standard DNS UDP/TCP service port (RFC 1035).
@@ -28,12 +29,23 @@ pub const DNS_FLAG_RD: u16 = 0x0100;
 /// DNS header mask for the 4-bit response code (`RCODE`).
 pub const DNS_RCODE_MASK: u16 = 0x000F;
 
-/// DNS RR type: IPv4 host address (`A`).
+/// DNS RR type: IPv4 host address (`A`, RFC 1035).
 pub const DNS_TYPE_A: u16 = 1;
-/// DNS RR type: Canonical name alias (`CNAME`).
+/// DNS RR type: Canonical name alias (`CNAME`, RFC 1035).
 pub const DNS_TYPE_CNAME: u16 = 5;
+/// DNS RR type: IPv6 host address (`AAAA`, RFC 3596).
+pub const DNS_TYPE_AAAA: u16 = 28;
 /// DNS RR class: Internet (`IN`).
 pub const DNS_CLASS_IN: u16 = 1;
+
+/// Dual-stack DNS address answer record (`A` or `AAAA`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsRecord {
+    /// IPv4 address (`TYPE = A`, 4 bytes).
+    A(Ipv4Addr),
+    /// IPv6 address (`TYPE = AAAA`, 16 bytes).
+    Aaaa(Ipv6Addr),
+}
 
 /// Maximum valid DNS hostname length in textual form (RFC 1035 §2.3.4).
 pub const MAX_DNS_NAME_LEN: usize = 253;
@@ -43,13 +55,9 @@ pub const MAX_DNS_LABEL_LEN: usize = 63;
 const MAX_COMPRESSION_JUMPS: usize = 32;
 const MAX_WIRE_NAME_LEN: usize = 255;
 
-/// Encodes an RFC 1035 DNS standard recursive query (`RD = 1`, `QTYPE = A(1)`, `QCLASS = IN(1)`)
-/// for `hostname` with transaction identifier `id`.
-///
-/// Validates that:
-/// - `hostname` (after stripping at most one trailing `.`) is non-empty and `<= 253` bytes,
-/// - each dot-separated label is `1..=63` ASCII bytes with no whitespace or control bytes.
-pub fn encode_dns_query(id: u16, hostname: &str) -> Result<Vec<u8>, i64> {
+/// Encodes an RFC 1035 DNS standard recursive query (`RD = 1`, `QCLASS = IN(1)`) with
+/// explicit `qtype` (e.g. [`DNS_TYPE_A`] or [`DNS_TYPE_AAAA`]).
+pub fn encode_dns_query_type(id: u16, hostname: &str, qtype: u16) -> Result<Vec<u8>, i64> {
     let trimmed = hostname.strip_suffix('.').unwrap_or(hostname);
     if trimmed.is_empty() || trimmed.len() > MAX_DNS_NAME_LEN {
         return Err(errno::ERR_INVAL);
@@ -87,11 +95,23 @@ pub fn encode_dns_query(id: u16, hostname: &str) -> Result<Vec<u8>, i64> {
     }
     pkt.push(0); // Root label terminator.
 
-    // QTYPE = A (1), QCLASS = IN (1).
-    pkt.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+    // QTYPE, QCLASS = IN (1).
+    pkt.extend_from_slice(&qtype.to_be_bytes());
     pkt.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
 
     Ok(pkt)
+}
+
+/// Encodes an RFC 1035 DNS standard recursive query (`RD = 1`, `QTYPE = A(1)`, `QCLASS = IN(1)`)
+/// for `hostname` with transaction identifier `id`.
+pub fn encode_dns_query(id: u16, hostname: &str) -> Result<Vec<u8>, i64> {
+    encode_dns_query_type(id, hostname, DNS_TYPE_A)
+}
+
+/// Encodes an RFC 3596 DNS standard recursive `AAAA` query (`RD = 1`, `QTYPE = AAAA(28)`,
+/// `QCLASS = IN(1)`) for `hostname` with transaction identifier `id`.
+pub fn encode_dns_aaaa_query(id: u16, hostname: &str) -> Result<Vec<u8>, i64> {
+    encode_dns_query_type(id, hostname, DNS_TYPE_AAAA)
 }
 
 /// Validates and skips an RFC 1035 domain name starting at `start_offset` in `pkt`,
@@ -174,13 +194,9 @@ fn skip_dns_name(pkt: &[u8], start_offset: usize) -> Result<usize, i64> {
     }
 }
 
-/// Parses an RFC 1035 DNS response packet `pkt` matching `expected_id` and returns all
-/// IPv4 `A` (`IN`) answer records in wire order.
-///
-/// - Verifies transaction ID, `QR = 1` (response), and `RCODE = 0` (`NOERROR`).
-/// - Handles RFC 1035 name compression pointers (`0xC0`) with bounds and cycle checks.
-/// - Cleanly skips `CNAME` and any other non-`A` answer resource records.
-pub fn parse_dns_response(pkt: &[u8], expected_id: u16) -> Result<Vec<Ipv4Addr>, i64> {
+/// Parses an RFC 1035 / RFC 3596 DNS response packet `pkt` matching `expected_id` and
+/// returns all IPv4 (`A`) and IPv6 (`AAAA`) answer records in wire order.
+pub fn parse_dns_records(pkt: &[u8], expected_id: u16) -> Result<Vec<DnsRecord>, i64> {
     if pkt.len() < DNS_HEADER_LEN {
         return Err(errno::ERR_INVAL);
     }
@@ -212,7 +228,7 @@ pub fn parse_dns_response(pkt: &[u8], expected_id: u16) -> Result<Vec<Ipv4Addr>,
     }
 
     // Parse Answer section entries.
-    let mut addrs = Vec::new();
+    let mut records = Vec::new();
     for _ in 0..ancount {
         pos = skip_dns_name(pkt, pos)?;
         if pos.checked_add(10).is_none_or(|end| end > pkt.len()) {
@@ -233,12 +249,19 @@ pub fn parse_dns_response(pkt: &[u8], expected_id: u16) -> Result<Vec<Ipv4Addr>,
             if rdlength != 4 {
                 return Err(errno::ERR_INVAL);
             }
-            addrs.push(Ipv4Addr::new(
+            records.push(DnsRecord::A(Ipv4Addr::new(
                 pkt[pos],
                 pkt[pos + 1],
                 pkt[pos + 2],
                 pkt[pos + 3],
-            ));
+            )));
+        } else if rtype == DNS_TYPE_AAAA && rclass == DNS_CLASS_IN {
+            if rdlength != 16 {
+                return Err(errno::ERR_INVAL);
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&pkt[pos..pos + 16]);
+            records.push(DnsRecord::Aaaa(Ipv6Addr(octets)));
         } else if rtype == DNS_TYPE_CNAME && rclass == DNS_CLASS_IN {
             // Validate CNAME target compression pointers so malformed aliases are rejected.
             let _ = skip_dns_name(pkt, pos)?;
@@ -247,7 +270,37 @@ pub fn parse_dns_response(pkt: &[u8], expected_id: u16) -> Result<Vec<Ipv4Addr>,
         pos = rdata_end;
     }
 
-    Ok(addrs)
+    Ok(records)
+}
+
+/// Parses an RFC 1035 DNS response packet `pkt` matching `expected_id` and returns all
+/// IPv4 `A` (`IN`) answer records in wire order.
+///
+/// - Verifies transaction ID, `QR = 1` (response), and `RCODE = 0` (`NOERROR`).
+/// - Handles RFC 1035 name compression pointers (`0xC0`) with bounds and cycle checks.
+/// - Cleanly skips `CNAME`, `AAAA`, and any other non-`A` answer resource records.
+pub fn parse_dns_response(pkt: &[u8], expected_id: u16) -> Result<Vec<Ipv4Addr>, i64> {
+    let records = parse_dns_records(pkt, expected_id)?;
+    Ok(records
+        .into_iter()
+        .filter_map(|r| match r {
+            DnsRecord::A(ip) => Some(ip),
+            DnsRecord::Aaaa(_) => None,
+        })
+        .collect())
+}
+
+/// Parses an RFC 3596 DNS response packet `pkt` matching `expected_id` and returns all
+/// IPv6 `AAAA` (`IN`) answer records in wire order.
+pub fn parse_dns_aaaa(pkt: &[u8], expected_id: u16) -> Result<Vec<Ipv6Addr>, i64> {
+    let records = parse_dns_records(pkt, expected_id)?;
+    Ok(records
+        .into_iter()
+        .filter_map(|r| match r {
+            DnsRecord::Aaaa(ip) => Some(ip),
+            DnsRecord::A(_) => None,
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -421,5 +474,67 @@ mod tests {
             10, 0, // truncated!
         ]);
         assert_eq!(parse_dns_response(&trunc, 10), Err(errno::ERR_INVAL));
+    }
+
+    #[test]
+    fn encode_dns_aaaa_query_and_parse_dual_records() {
+        let q = encode_dns_aaaa_query(0x4321, "ipv6.cairn.os").expect("encode AAAA query");
+        assert_eq!(&q[0..2], &[0x43, 0x21]);
+        // QTYPE = AAAA (28 = 0x001C), QCLASS = IN (1 = 0x0001).
+        assert_eq!(&q[q.len() - 4..], &[0x00, 0x1C, 0x00, 0x01]);
+
+        let v6_a = Ipv6Addr::parse("2001:db8::1").unwrap();
+        let v6_b = Ipv6Addr::parse("2001:db8::2").unwrap();
+
+        // Build dual-stack response containing CNAME + A + 2 AAAA records.
+        let mut resp = q.clone();
+        resp[2] = 0x81; // QR=1, RD=1
+        resp[3] = 0x80; // RA=1, NOERROR
+        resp[6..8].copy_from_slice(&3u16.to_be_bytes()); // ANCOUNT = 3
+
+        // Answer 1: A -> 203.0.113.10
+        resp.extend_from_slice(&[0xC0, 0x0C]);
+        resp.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+        resp.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        resp.extend_from_slice(&120u32.to_be_bytes());
+        resp.extend_from_slice(&4u16.to_be_bytes());
+        resp.extend_from_slice(&[203, 0, 113, 10]);
+
+        // Answer 2: AAAA -> 2001:db8::1
+        resp.extend_from_slice(&[0xC0, 0x0C]);
+        resp.extend_from_slice(&DNS_TYPE_AAAA.to_be_bytes());
+        resp.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        resp.extend_from_slice(&120u32.to_be_bytes());
+        resp.extend_from_slice(&16u16.to_be_bytes());
+        resp.extend_from_slice(&v6_a.0);
+
+        // Answer 3: AAAA -> 2001:db8::2
+        resp.extend_from_slice(&[0xC0, 0x0C]);
+        resp.extend_from_slice(&DNS_TYPE_AAAA.to_be_bytes());
+        resp.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        resp.extend_from_slice(&120u32.to_be_bytes());
+        resp.extend_from_slice(&16u16.to_be_bytes());
+        resp.extend_from_slice(&v6_b.0);
+
+        assert_eq!(parse_dns_aaaa(&resp, 0x4321), Ok(vec![v6_a, v6_b]));
+        assert_eq!(
+            parse_dns_response(&resp, 0x4321),
+            Ok(vec![Ipv4Addr::new(203, 0, 113, 10)])
+        );
+        assert_eq!(
+            parse_dns_records(&resp, 0x4321),
+            Ok(vec![
+                DnsRecord::A(Ipv4Addr::new(203, 0, 113, 10)),
+                DnsRecord::Aaaa(v6_a),
+                DnsRecord::Aaaa(v6_b),
+            ])
+        );
+
+        // Malformed AAAA with RDLENGTH != 16 must fail.
+        let mut bad_aaaa = vec![
+            0x00, 0x0B, 0x81, 0x80, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ];
+        bad_aaaa.extend_from_slice(&[1, b'v', 0, 0, 28, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+        assert_eq!(parse_dns_aaaa(&bad_aaaa, 11), Err(errno::ERR_INVAL));
     }
 }

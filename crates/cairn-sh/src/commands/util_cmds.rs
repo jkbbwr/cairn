@@ -1340,7 +1340,7 @@ const CMD_DOCS: &[CmdDoc] = &[
     CmdDoc { name: "sv", usage: "sv [status|manifest]", summary: "Show supervision tree status or raw boot.tree manifest.", details: "Default subcommand: status." },
     CmdDoc { name: "caps", usage: "caps [alias|@cap]", summary: "Inspect live CSpace capability slots (Admin Console).", details: "Defaults to init / @0." },
     CmdDoc { name: "trace", usage: "trace [alias|@cap]", summary: "Dump lock-free flight-recorder events (Admin Console).", details: "Defaults to init / @0." },
-    CmdDoc { name: "tap", usage: "tap [group]", summary: "Capture live OP_RING_TAP counters & RO slab preview (Admin Console).", details: "Default IPC group: 0." },
+    CmdDoc { name: "tap", usage: "tap @<cap>", summary: "Capture live OP_RING_TAP counters & RO slab preview (Admin Console).", details: "Specify an Endpoint capability slot (e.g. @11)." },
     CmdDoc { name: "lspci", usage: "lspci", summary: "List discovered PCIe ECAM devices and VirtIO capabilities.", details: "Requires Trusted Admin Console in User sh." },
     CmdDoc { name: "iommu", usage: "iommu", summary: "Display active hardware IOMMU DMA isolation status.", details: "Shows SMMUv3 / VT-d / RISC-V IOMMU status." },
     CmdDoc { name: "blk", usage: "blk info | blk read <lba>", summary: "Inspect block device info or dump a 512-byte sector (Admin Console).", details: "Example: blk read 0" },

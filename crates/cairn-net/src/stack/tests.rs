@@ -961,3 +961,390 @@ fn tcp_listen_is_idempotent_and_pop_accepted_drains_multi_port_connections() {
     let _ = server.tcp_close(s1);
     let _ = server.tcp_close(s2);
 }
+
+#[test]
+fn ipv6_ndp_ns_na_ra_slaac_and_ping6() {
+    use crate::ipv6::{
+        ETHERTYPE_IPV6, IPV6_NEXT_ICMPV6, Ipv6Addr, NdpPrefixInfo, RouterAdvertisement,
+        encode_ipv6, encode_router_advertisement, parse_ipv6, parse_router_solicitation,
+    };
+    use crate::proto::{EthHeader, encode_eth};
+
+    let mac_a = [0x52, 0x54, 0x00, 0x10, 0x20, 0x30];
+    let mac_b = [0x52, 0x54, 0x00, 0x40, 0x50, 0x60];
+    let (dev_a, dev_b, a_to_b, b_to_a) = FaultyLoopbackDevice::pair(mac_a, mac_b);
+
+    let mut host = NetStack::new(dev_a, NetConfig::qemu_slirp());
+    let mut peer = NetStack::new(dev_b, NetConfig::qemu_slirp());
+
+    // Verify automatic EUI-64 link-local derivation.
+    assert_eq!(host.ipv6_link_local(), Ipv6Addr::from_eui64_link_local(mac_a));
+    assert_eq!(peer.ipv6_link_local(), Ipv6Addr::from_eui64_link_local(mac_b));
+    assert!(host.ipv6_link_local().is_link_local());
+
+    // 1. NDP Neighbor Solicitation / Advertisement resolves peer's link-local MAC.
+    assert_eq!(host.ndp_lookup(peer.ipv6_link_local()), None);
+    let resolved_mac = host
+        .resolve_ndp(peer.ipv6_link_local(), 32, || {
+            let _ = peer.poll_once();
+        })
+        .expect("NDP resolve");
+    assert_eq!(resolved_mac, mac_b);
+    assert_eq!(host.ndp_lookup(peer.ipv6_link_local()), Some(mac_b));
+    assert_eq!(peer.ndp_lookup(host.ipv6_link_local()), Some(mac_a));
+
+    // 2. ICMPv6 Echo Request / Reply (ping6) roundtrip.
+    let seq = host
+        .ping6(peer.ipv6_link_local(), 42, 32, || {
+            let _ = peer.poll_once();
+        })
+        .expect("ping6");
+    assert_eq!(seq, 42);
+
+    // 3. Router Solicitation + Router Advertisement installs default router & SLAAC global IPv6.
+    host.send_router_solicitation().expect("send RS");
+    let rs_frame = a_to_b.borrow_mut().pop_front().expect("RS frame on wire");
+    let (eth, eth_pl) = EthHeader::parse(&rs_frame).expect("eth");
+    assert_eq!(eth.ethertype, ETHERTYPE_IPV6);
+    assert_eq!(eth.dst, Ipv6Addr::ALL_ROUTERS_MULTICAST.multicast_mac());
+    let (ip6, ip6_pl) = parse_ipv6(eth_pl).expect("ipv6");
+    assert_eq!(ip6.hop_limit, 255);
+    let rs = parse_router_solicitation(ip6.src, ip6.dst, ip6_pl).expect("valid RS");
+    assert_eq!(rs.source_mac, Some(mac_a));
+
+    // Inject a Router Advertisement with 2001:db8:cafe::/64 SLAAC prefix.
+    let ra = RouterAdvertisement {
+        cur_hop_limit: 64,
+        managed_flag: false,
+        other_flag: false,
+        router_lifetime: 1800,
+        reachable_time: 0,
+        retrans_timer: 0,
+        source_mac: Some(mac_b),
+        prefix_info: Some(NdpPrefixInfo {
+            prefix_len: 64,
+            on_link: true,
+            autonomous: true,
+            valid_lifetime: 86400,
+            preferred_lifetime: 14400,
+            prefix: Ipv6Addr::parse("2001:db8:cafe::").unwrap(),
+        }),
+    };
+    let ra_icmp = encode_router_advertisement(
+        peer.ipv6_link_local(),
+        Ipv6Addr::ALL_NODES_MULTICAST,
+        &ra,
+    );
+    let ra_ip6 = encode_ipv6(
+        peer.ipv6_link_local(),
+        Ipv6Addr::ALL_NODES_MULTICAST,
+        IPV6_NEXT_ICMPV6,
+        255,
+        &ra_icmp,
+    );
+    let ra_frame = encode_eth(
+        Ipv6Addr::ALL_NODES_MULTICAST.multicast_mac(),
+        mac_b,
+        ETHERTYPE_IPV6,
+        &ra_ip6,
+    );
+    b_to_a.borrow_mut().push_back(ra_frame);
+    assert_eq!(host.poll_once(), Ok(true));
+
+    assert_eq!(host.ipv6_router(), Some((peer.ipv6_link_local(), mac_b)));
+    let expected_slaac =
+        Ipv6Addr::from_prefix_eui64([0x20, 0x01, 0x0d, 0xb8, 0xca, 0xfe, 0x00, 0x00], mac_a);
+    assert_eq!(host.ipv6_global(), Some(expected_slaac));
+}
+
+#[test]
+fn ipv6_udp_loopback_and_wire_framing() {
+    use crate::ipv6::{ETHERTYPE_IPV6, IPV6_NEXT_UDP, Ipv6Addr, parse_ipv6, parse_udp_v6};
+    use crate::proto::EthHeader;
+
+    let (dev_a, dev_b, a_to_b, _b_to_a) = FaultyLoopbackDevice::pair(
+        [0x52, 0x54, 0x00, 0x11, 0x00, 0x01],
+        [0x52, 0x54, 0x00, 0x11, 0x00, 0x02],
+    );
+    let mut stack_a = NetStack::new(dev_a, NetConfig::qemu_slirp());
+    let mut stack_b = NetStack::new(dev_b, NetConfig::qemu_slirp());
+
+    // 1. Local ::1 UDP loopback (no external frames emitted).
+    stack_a
+        .udp6_send(Ipv6Addr::LOOPBACK, 9999, 41000, b"loopback-v6", || {})
+        .expect("udp6 loopback send");
+    assert!(a_to_b.borrow().is_empty());
+    assert_eq!(stack_a.poll_once(), Ok(true));
+    let (src_ip, src_port, body) = stack_a.udp6_recv(9999).expect("udp6 loopback recv");
+    assert_eq!(src_ip, Ipv6Addr::LOOPBACK);
+    assert_eq!(src_port, 41000);
+    assert_eq!(body, b"loopback-v6");
+
+    // 2. Wire IPv6 UDP between two stacks (with NDP resolution and EtherType 0x86DD check).
+    let b_ll = stack_b.ipv6_link_local();
+    stack_a
+        .udp6_send(b_ll, 5353, 42000, b"wire-ipv6-udp", || {
+            let _ = stack_b.poll_once();
+        })
+        .expect("udp6 wire send");
+
+    // Inspect the raw Ethernet frame queued for stack_b before stack_b consumes it.
+    {
+        let q = a_to_b.borrow();
+        let raw = q.back().expect("wire udp6 frame");
+        let (eth, eth_pl) = EthHeader::parse(raw).expect("eth");
+        assert_eq!(eth.ethertype, ETHERTYPE_IPV6);
+        let (ip6, ip6_pl) = parse_ipv6(eth_pl).expect("ipv6");
+        assert_eq!(ip6.next_header, IPV6_NEXT_UDP);
+        assert_eq!(ip6.src, stack_a.ipv6_link_local());
+        assert_eq!(ip6.dst, b_ll);
+        let (uhdr, upl) = parse_udp_v6(ip6.src, ip6.dst, ip6_pl).expect("udp6");
+        assert_eq!(uhdr.src_port, 42000);
+        assert_eq!(uhdr.dst_port, 5353);
+        assert_eq!(upl, b"wire-ipv6-udp");
+    }
+
+    for _ in 0..8 {
+        let _ = stack_b.poll_once();
+    }
+    let (r_ip, r_port, r_body) = stack_b.udp6_recv(5353).expect("stack_b udp6 recv");
+    assert_eq!(r_ip, stack_a.ipv6_link_local());
+    assert_eq!(r_port, 42000);
+    assert_eq!(r_body, b"wire-ipv6-udp");
+}
+
+#[test]
+fn ipv6_tcp_wire_handshake_transfer_retransmit_and_loopback() {
+    use crate::ipv6::Ipv6Addr;
+    use crate::proto::IpAddr;
+    use super::TcpState;
+
+    let (dev_c, dev_s, c_to_s, _s_to_c) = FaultyLoopbackDevice::pair(
+        [0x52, 0x54, 0x00, 0x66, 0x00, 0x01],
+        [0x52, 0x54, 0x00, 0x66, 0x00, 0x02],
+    );
+    let mut client = NetStack::new(dev_c, NetConfig::qemu_slirp());
+    let mut server = NetStack::new(dev_s, NetConfig::qemu_slirp());
+
+    let cli_v6 = Ipv6Addr::parse("2001:db8::10").unwrap();
+    let srv_v6 = Ipv6Addr::parse("2001:db8::20").unwrap();
+    client.set_ipv6_global(Some(cli_v6));
+    server.set_ipv6_global(Some(srv_v6));
+
+    // Dual-stack tcp_listen accepts IPv6 connections.
+    server.tcp_listen(8080);
+
+    // 1. Wire IPv6 TCP 3-way handshake over virtual Ethernet frames.
+    let cli_conn = client
+        .tcp_connect_v6(srv_v6, 8080, 64, || {
+            let _ = server.poll_once();
+        })
+        .expect("tcp_connect_v6");
+    for _ in 0..8 {
+        let _ = server.poll_once();
+    }
+    let (lport, srv_conn, peer_ip, _peer_port) =
+        server.tcp_pop_accepted_ip().expect("tcp_pop_accepted_ip");
+    assert_eq!(lport, 8080);
+    assert_eq!(peer_ip, IpAddr::V6(cli_v6.0));
+    assert_eq!(client.tcp_peer_ip(cli_conn).map(|(ip, _)| ip), Some(IpAddr::V6(srv_v6.0)));
+    assert_eq!(client.tcp_state(cli_conn), Some(TcpState::Established));
+    assert_eq!(server.tcp_state(srv_conn), Some(TcpState::Established));
+
+    // 2. Multi-MSS (>1440B) transfer + dropped-segment retransmission over IPv6!
+    let mut big_payload = Vec::with_capacity(2600);
+    for i in 0usize..2600 {
+        big_payload.push((i.wrapping_mul(13) & 0xFF) as u8);
+    }
+    assert_eq!(client.tcp_send(cli_conn, &big_payload), Ok(2600));
+    // Verify IPv6 MSS = 1440 split 2600 bytes into 2 segments, then drop the 1st to force RTO!
+    {
+        let mut q = c_to_s.borrow_mut();
+        assert_eq!(q.len(), 2);
+        let _dropped_first = q.pop_front().unwrap();
+    }
+
+    let mut received = Vec::new();
+    for _ in 0..64 {
+        let _ = server.poll_once();
+        let _ = client.poll_once();
+        if let Ok(chunk) = server.tcp_recv(srv_conn, 0, || {}) {
+            received.extend_from_slice(&chunk);
+        }
+        if received.len() == big_payload.len() {
+            break;
+        }
+    }
+    assert_eq!(received, big_payload);
+
+    // 3. Server -> Client reply + clean 4-way FIN close over IPv6.
+    assert_eq!(server.tcp_send(srv_conn, b"hello-over-ipv6"), Ok(15));
+    let reply = client
+        .tcp_recv(cli_conn, 16, || {
+            let _ = server.poll_once();
+        })
+        .expect("client ipv6 recv");
+    assert_eq!(reply, b"hello-over-ipv6");
+
+    client.tcp_close(cli_conn).expect("client FIN");
+    let srv_eof = server
+        .tcp_recv(srv_conn, 16, || {
+            let _ = client.poll_once();
+        })
+        .expect("server EOF");
+    assert!(srv_eof.is_empty());
+    assert_eq!(server.tcp_state(srv_conn), Some(TcpState::CloseWait));
+
+    server.tcp_close(srv_conn).expect("server FIN");
+    let cli_eof = client
+        .tcp_recv(cli_conn, 16, || {
+            let _ = server.poll_once();
+        })
+        .expect("client EOF");
+    assert!(cli_eof.is_empty());
+    let _ = server.poll_once();
+    assert_eq!(client.tcp_state(cli_conn), Some(TcpState::TimeWait));
+    assert_eq!(server.tcp_state(srv_conn), Some(TcpState::Closed));
+
+    // 4. Local ::1 TCP loopback + IPv6-only listener rejection of IPv4.
+    client.tcp_listen_v6_only(9090);
+    assert_eq!(
+        client.tcp_connect(Ipv4Addr::LOCALHOST, 9090, 4, || {}),
+        Err(errno::ERR_INVAL)
+    );
+    let lo_cli = client
+        .tcp_connect_v6(Ipv6Addr::LOOPBACK, 9090, 4, || {})
+        .expect("::1 tcp loopback connect");
+    let lo_srv = client.tcp_accept(9090).expect("::1 tcp loopback accept");
+    assert_eq!(client.tcp_send(lo_cli, b"ping-::1"), Ok(8));
+    assert_eq!(client.tcp_recv(lo_srv, 0, || {}).expect("recv ::1"), b"ping-::1");
+    client.tcp_close(lo_cli).expect("close lo_cli");
+    assert_eq!(client.tcp_recv(lo_srv, 0, || {}).expect("eof ::1"), b"");
+    client.tcp_close(lo_srv).expect("close lo_srv");
+}
+
+#[test]
+fn ipv6_dns_aaaa_and_http_bracketed_url_parsing() {
+    use crate::dns::{DNS_CLASS_IN, DNS_PORT, DNS_TYPE_AAAA};
+    use crate::ipv6::Ipv6Addr;
+    use crate::proto::IpAddr;
+    use super::parse_url;
+
+    // 1. Bracketed IPv6 URL parsing tests.
+    let u1 = parse_url("http://[::1]:8080/path").expect("http [::1]:8080/path");
+    assert!(!u1.is_https);
+    assert_eq!(u1.host, "::1");
+    assert_eq!(u1.ip, Some(IpAddr::V6(Ipv6Addr::LOOPBACK.0)));
+    assert_eq!(u1.port, 8080);
+    assert_eq!(u1.path, "/path");
+    assert_eq!(u1.host_header(), "[::1]:8080");
+
+    let u2 = parse_url("https://[2001:db8::1]/").expect("https [2001:db8::1]/");
+    assert!(u2.is_https);
+    assert_eq!(u2.host, "2001:db8::1");
+    assert_eq!(
+        u2.ip,
+        Some(IpAddr::V6(Ipv6Addr::parse("2001:db8::1").unwrap().0))
+    );
+    assert_eq!(u2.port, 443);
+    assert_eq!(u2.path, "/");
+    assert_eq!(u2.host_header(), "[2001:db8::1]");
+
+    let u3 = parse_url("http://[fe80::1]").expect("http [fe80::1] no path");
+    assert_eq!(u3.port, 80);
+    assert_eq!(u3.path, "/");
+    assert_eq!(u3.host_header(), "[fe80::1]");
+
+    let u4 = parse_url("http://10.0.2.2:8080/status").expect("ipv4 url");
+    assert_eq!(u4.ip, Some(IpAddr::V4([10, 0, 2, 2])));
+    assert_eq!(u4.port, 8080);
+    assert_eq!(u4.host_header(), "10.0.2.2:8080");
+
+    let u5 = parse_url("https://cairn.os/v1/health").expect("hostname url");
+    assert!(u5.is_https);
+    assert_eq!(u5.ip, None);
+    assert_eq!(u5.port, 443);
+    assert_eq!(u5.host_header(), "cairn.os");
+
+    // Reject malformed / unbracketed IPv6 URLs.
+    for bad in [
+        "http://2001:db8::1/path",
+        "http://[::1/path",
+        "http://[]/path",
+        "http://[not-ipv6]/",
+        "http://[::1]:0/",
+        "http://[::1]:70000/",
+        "http://[::1]junk/",
+        "ftp://[::1]/",
+        "http://[::1]/bad\r\nheader",
+    ] {
+        assert_eq!(parse_url(bad), Err(errno::ERR_INVAL), "expected Err for {bad:?}");
+    }
+
+    // 2. End-to-end DNS AAAA resolution over IPv6 UDP + HTTP GET over IPv6 TCP.
+    let (dev_c, dev_s, _, _) = FaultyLoopbackDevice::pair(
+        [0x52, 0x54, 0x00, 0x77, 0x00, 0x01],
+        [0x52, 0x54, 0x00, 0x77, 0x00, 0x02],
+    );
+    let mut client = NetStack::new(dev_c, NetConfig::qemu_slirp());
+    let mut server = NetStack::new(dev_s, NetConfig::qemu_slirp());
+
+    let cli_v6 = Ipv6Addr::parse("2001:db8::a").unwrap();
+    let srv_v6 = Ipv6Addr::parse("2001:db8::b").unwrap();
+    client.set_ipv6_global(Some(cli_v6));
+    server.set_ipv6_global(Some(srv_v6));
+
+    // Direct IPv6 literal resolves immediately.
+    assert_eq!(
+        client.dns_resolve_aaaa(IpAddr::V6(srv_v6.0), "::1", 4, || {}),
+        Ok(Ipv6Addr::LOOPBACK)
+    );
+
+    // DNS AAAA UDP query/response over IPv6.
+    let resolved_v6 = client
+        .dns_resolve_aaaa(IpAddr::V6(srv_v6.0), "web.cairn.os", 64, || {
+            let _ = server.poll_once();
+            if let Some((src_ip, src_port, query)) = server.udp6_recv(DNS_PORT) {
+                let mut resp = query.clone();
+                resp[2] = 0x81;
+                resp[3] = 0x80;
+                resp[6..8].copy_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&[0xC0, 0x0C]);
+                resp.extend_from_slice(&DNS_TYPE_AAAA.to_be_bytes());
+                resp.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+                resp.extend_from_slice(&60u32.to_be_bytes());
+                resp.extend_from_slice(&16u16.to_be_bytes());
+                resp.extend_from_slice(&srv_v6.0);
+                let _ = server.udp6_send(src_ip, src_port, DNS_PORT, &resp, || {});
+            }
+        })
+        .expect("dns_resolve_aaaa over IPv6");
+    assert_eq!(resolved_v6, srv_v6);
+
+    // HTTP GET over IPv6 TCP to the resolved AAAA address (verifying bracketed Host header!).
+    server.tcp_listen(80);
+    let mut srv_cid = None;
+    let mut served = false;
+    let body = client
+        .http_get_v6(resolved_v6, 80, "2001:db8::b", "/v6", 64, || {
+            let _ = server.poll_once();
+            if srv_cid.is_none() {
+                srv_cid = server.tcp_accept(80);
+            }
+            if !served
+                && let Some(cid) = srv_cid
+                && let Ok(req) = server.tcp_recv(cid, 0, || {})
+                && !req.is_empty()
+            {
+                let req_str = core::str::from_utf8(&req).expect("utf8 http req");
+                assert!(req_str.starts_with("GET /v6 HTTP/1.0\r\n"));
+                assert!(req_str.contains("Host: [2001:db8::b]\r\n"));
+                let _ = server.tcp_send(cid, b"HTTP/1.0 200 OK\r\n\r\nipv6-ok");
+                let _ = server.tcp_close(cid);
+                served = true;
+            }
+        })
+        .expect("http_get_v6");
+    assert!(served);
+    assert_eq!(body, b"HTTP/1.0 200 OK\r\n\r\nipv6-ok");
+}

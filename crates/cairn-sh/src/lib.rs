@@ -100,7 +100,7 @@ pub struct ShellCapEntry {
 /// Snapshot of a live `OP_RING_TAP` attachment returned by [`ShellHost::tap_snapshot`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellTapSnapshot {
-    pub ipc_group: u32,
+    pub endpoint_cap: CapId,
     pub upstream_sq_tail: u32,
     pub upstream_sq_head: u32,
     pub upstream_cq_tail: u32,
@@ -252,9 +252,9 @@ pub trait ShellHost {
     /// Read recent lock-free flight-recorder events and total `write_seq` for `target_cap`.
     fn read_flight_records(&mut self, target_cap: CapId) -> Result<(Vec<FlightRecord>, u64), i64>;
 
-    /// Temporarily attach `OP_RING_TAP` to `ipc_group`, capture ring counters + RO slab preview,
+    /// Temporarily attach `OP_RING_TAP` to `endpoint_cap`, capture ring counters + RO slab preview,
     /// and detach cleanly.
-    fn tap_snapshot(&mut self, ipc_group: u32) -> Result<ShellTapSnapshot, i64>;
+    fn tap_snapshot(&mut self, endpoint_cap: CapId) -> Result<ShellTapSnapshot, i64>;
 
     // --- Initrd & Userspace ELF Spawning / Revocation ---
 

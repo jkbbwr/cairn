@@ -295,8 +295,9 @@ pub struct SpawnConfig {
     pub quota_cap: CapId,
     /// Immutable minimum [`TrustTier`] assigned to the child (one-way narrowing).
     pub trust_tier: TrustTier,
-    /// Optional IPC peer group identifier (`0` for standalone domains).
-    pub ipc_group: u32,
+    /// Optional `CapEndpoint` capability binding the child to a peer SPSC ring
+    /// (`CapId::INVALID` for standalone domains).
+    pub endpoint_cap: CapId,
     /// Role flags passed to `OP_DOMAIN_CREATE` (`0` = standalone).
     pub role: u64,
     /// Page-aligned scratch virtual address in the calling domain for staging segment copies.
@@ -310,7 +311,7 @@ impl SpawnConfig {
         Self {
             quota_cap,
             trust_tier,
-            ipc_group: 0,
+            endpoint_cap: CapId::INVALID,
             role: 0,
             loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
         }
@@ -718,14 +719,14 @@ fn apply_relocations_to_window(
 /// Builds an `OP_DOMAIN_CREATE` SQE.
 ///
 /// Encoding:
-/// - `cap_or_grant = cfg.ipc_group`
+/// - `cap_or_grant = cfg.endpoint_cap.raw()`
 /// - `args = [cfg.quota_cap.raw(), cfg.trust_tier as u8, cfg.role, 0]`
 #[inline]
 pub const fn sqe_domain_create(cfg: SpawnConfig, user_data: u64) -> Sqe {
     Sqe {
         opcode: opcode::OP_DOMAIN_CREATE,
         flags: 0,
-        cap_or_grant: cfg.ipc_group,
+        cap_or_grant: cfg.endpoint_cap.raw(),
         user_data,
         slab_slot: 0,
         slab_gen: 0,
@@ -1256,7 +1257,7 @@ mod tests {
         let cfg = SpawnConfig {
             quota_cap: CapId(48),
             trust_tier: TrustTier::User,
-            ipc_group: 3,
+            endpoint_cap: CapId(3),
             role: 1,
             loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
         };

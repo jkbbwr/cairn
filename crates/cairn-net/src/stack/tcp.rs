@@ -6,8 +6,12 @@ use alloc::vec::Vec;
 
 use cairn_abi::errno;
 
+use crate::ipv6::{
+    ETHERTYPE_IPV6, IPV6_HEADER_LEN, IPV6_NEXT_TCP, Ipv6Addr, Ipv6Header, ipv6_pseudo_checksum,
+    ipv6_pseudo_sum,
+};
 use crate::proto::{
-    ETH_HEADER_LEN, ETH_IPV4, IP_PROTO_TCP, IPV4_HEADER_LEN, Ipv4Addr, TCP_ACK, TCP_FIN,
+    ETH_HEADER_LEN, ETH_IPV4, IP_PROTO_TCP, IPV4_HEADER_LEN, IpAddr, Ipv4Addr, TCP_ACK, TCP_FIN,
     TCP_HEADER_LEN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader, checksum16, transport_checksum,
     transport_pseudo_sum,
 };
@@ -18,10 +22,11 @@ use super::NetStack;
 /// Maximum per-connection receive buffer capacity and receive window ceiling (64 KiB).
 pub const TCP_MAX_RX_WINDOW: usize = 65_536;
 
-/// Fast in-memory loopback receive buffer capacity (256 KiB) for `127.0.0.1` / self-IP sockets.
+/// Fast in-memory loopback receive buffer capacity (256 KiB) for `127.0.0.1` / `::1` / self-IP sockets.
 const LOOPBACK_MAX_RX_BUF: usize = 256 * 1024;
 
 const TCP_MSS: usize = 1460;
+const TCP_MSS_V6: usize = 1440;
 const TCP_MAX_OOO_SEGMENTS: usize = 16;
 const TCP_MAX_OOO_BYTES: usize = 32 * 1024;
 
@@ -155,7 +160,7 @@ impl RttEstimator {
 
 struct TcpControlReply {
     dst_mac: [u8; 6],
-    dst_ip: Ipv4Addr,
+    dst_ip: IpAddr,
     src_port: u16,
     dst_port: u16,
     seq: u32,
@@ -195,7 +200,7 @@ impl TxUnackedSegment {
 
 pub(super) struct TcpConn {
     pub(super) local_port: u16,
-    pub(super) remote_ip: Ipv4Addr,
+    pub(super) remote_ip: IpAddr,
     pub(super) remote_port: u16,
     pub(super) remote_mac: [u8; 6],
     state: TcpState,
@@ -377,15 +382,34 @@ impl<D: NetDevice> NetStack<D> {
         }
     }
 
-    /// 8-byte TCP SYN/SYN-ACK options: MSS = 1460 + NOP + RFC 7323 WScale = 0
-    /// (negotiates window scaling so the peer's advertised window scales by `peer_wscale`).
+    /// 8-byte TCP SYN/SYN-ACK options for IPv4: MSS = 1460 + NOP + RFC 7323 WScale = 0.
     const SYN_OPTIONS: [u8; 8] = [2, 4, (TCP_MSS >> 8) as u8, (TCP_MSS & 0xFF) as u8, 1, 3, 3, 0];
+
+    /// 8-byte TCP SYN/SYN-ACK options for IPv6: MSS = 1440 + NOP + RFC 7323 WScale = 0.
+    const SYN_OPTIONS_V6: [u8; 8] = [
+        2,
+        4,
+        (TCP_MSS_V6 >> 8) as u8,
+        (TCP_MSS_V6 & 0xFF) as u8,
+        1,
+        3,
+        3,
+        0,
+    ];
+
+    #[inline]
+    fn syn_options_for(ip: IpAddr) -> &'static [u8] {
+        match ip {
+            IpAddr::V4(_) => &Self::SYN_OPTIONS,
+            IpAddr::V6(_) => &Self::SYN_OPTIONS_V6,
+        }
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn send_tcp_segment_inner(
         &mut self,
         dst_mac: [u8; 6],
-        dst_ip: Ipv4Addr,
+        dst_ip: IpAddr,
         src_port: u16,
         dst_port: u16,
         seq: u32,
@@ -399,73 +423,131 @@ impl<D: NetDevice> NetStack<D> {
         debug_assert!(opts.len() % 4 == 0 && opts.len() <= 40);
         let tcp_hdr_len = TCP_HEADER_LEN + opts.len();
         let tcp_len = tcp_hdr_len + payload.len();
-        let total_len = ETH_HEADER_LEN + IPV4_HEADER_LEN + tcp_len;
-        if total_len > super::RX_SCRATCH_LEN {
-            return Err(errno::ERR_INVAL);
-        }
-        let src_ip = if dst_ip == Ipv4Addr::LOCALHOST {
-            Ipv4Addr::LOCALHOST
-        } else {
-            self.config.ip
-        };
-        let id = self.next_ip_id();
         let our_mac = self.mac();
-
         let mut frame = [0u8; super::RX_SCRATCH_LEN];
-        // Ethernet II header (14 B)
-        frame[0..6].copy_from_slice(&dst_mac);
-        frame[6..12].copy_from_slice(&our_mac);
-        frame[12..14].copy_from_slice(&ETH_IPV4.to_be_bytes());
-        // IPv4 header (20 B)
-        let ip_total = (IPV4_HEADER_LEN + tcp_len) as u16;
-        {
-            let ip = &mut frame[ETH_HEADER_LEN..ETH_HEADER_LEN + IPV4_HEADER_LEN];
-            ip[0] = 0x45;
-            ip[1] = 0;
-            ip[2..4].copy_from_slice(&ip_total.to_be_bytes());
-            ip[4..6].copy_from_slice(&id.to_be_bytes());
-            ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
-            ip[8] = 64;
-            ip[9] = IP_PROTO_TCP;
-            ip[10..12].copy_from_slice(&0u16.to_be_bytes());
-            ip[12..16].copy_from_slice(&src_ip.0);
-            ip[16..20].copy_from_slice(&dst_ip.0);
-            let ip_csum = checksum16(ip);
-            ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
-        }
-        // TCP header (20 + opts) + payload
-        let tcp_start = ETH_HEADER_LEN + IPV4_HEADER_LEN;
-        let use_csum_offload =
-            !self.is_local_loopback(dst_ip) && self.device.tx_csum_offload() && !payload.is_empty();
-        {
-            let tcp = &mut frame[tcp_start..total_len];
-            tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
-            tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
-            tcp[4..8].copy_from_slice(&seq.to_be_bytes());
-            tcp[8..12].copy_from_slice(&ack.to_be_bytes());
-            tcp[12] = ((tcp_hdr_len / 4) as u8) << 4;
-            tcp[13] = flags;
-            tcp[14..16].copy_from_slice(&window.to_be_bytes());
-            tcp[16..18].copy_from_slice(&0u16.to_be_bytes());
-            tcp[18..20].copy_from_slice(&0u16.to_be_bytes());
-            if !opts.is_empty() {
-                tcp[TCP_HEADER_LEN..tcp_hdr_len].copy_from_slice(opts);
+
+        let (tcp_start, total_len, use_csum_offload) = match dst_ip {
+            IpAddr::V4(v4_bytes) => {
+                let dst_v4 = Ipv4Addr(v4_bytes);
+                let tcp_start = ETH_HEADER_LEN + IPV4_HEADER_LEN;
+                let total_len = tcp_start + tcp_len;
+                if total_len > super::RX_SCRATCH_LEN {
+                    return Err(errno::ERR_INVAL);
+                }
+                let src_v4 = if dst_v4 == Ipv4Addr::LOCALHOST {
+                    Ipv4Addr::LOCALHOST
+                } else {
+                    self.config.ip
+                };
+                let id = self.next_ip_id();
+
+                frame[0..6].copy_from_slice(&dst_mac);
+                frame[6..12].copy_from_slice(&our_mac);
+                frame[12..14].copy_from_slice(&ETH_IPV4.to_be_bytes());
+
+                let ip_total = (IPV4_HEADER_LEN + tcp_len) as u16;
+                {
+                    let ip = &mut frame[ETH_HEADER_LEN..tcp_start];
+                    ip[0] = 0x45;
+                    ip[1] = 0;
+                    ip[2..4].copy_from_slice(&ip_total.to_be_bytes());
+                    ip[4..6].copy_from_slice(&id.to_be_bytes());
+                    ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+                    ip[8] = 64;
+                    ip[9] = IP_PROTO_TCP;
+                    ip[10..12].copy_from_slice(&0u16.to_be_bytes());
+                    ip[12..16].copy_from_slice(&src_v4.0);
+                    ip[16..20].copy_from_slice(&dst_v4.0);
+                    let ip_csum = checksum16(ip);
+                    ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+                }
+
+                let use_csum_offload = !self.is_local_loopback(dst_v4)
+                    && self.device.tx_csum_offload()
+                    && !payload.is_empty();
+                {
+                    let tcp = &mut frame[tcp_start..total_len];
+                    tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
+                    tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+                    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+                    tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+                    tcp[12] = ((tcp_hdr_len / 4) as u8) << 4;
+                    tcp[13] = flags;
+                    tcp[14..16].copy_from_slice(&window.to_be_bytes());
+                    tcp[16..18].copy_from_slice(&0u16.to_be_bytes());
+                    tcp[18..20].copy_from_slice(&0u16.to_be_bytes());
+                    if !opts.is_empty() {
+                        tcp[TCP_HEADER_LEN..tcp_hdr_len].copy_from_slice(opts);
+                    }
+                    tcp[tcp_hdr_len..].copy_from_slice(payload);
+                    let tcp_csum = if use_csum_offload {
+                        transport_pseudo_sum(src_v4, dst_v4, IP_PROTO_TCP, tcp.len() as u16)
+                    } else {
+                        transport_checksum(src_v4, dst_v4, IP_PROTO_TCP, tcp)
+                    };
+                    tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
+                }
+                (tcp_start, total_len, use_csum_offload)
             }
-            tcp[tcp_hdr_len..].copy_from_slice(payload);
-            let tcp_csum = if use_csum_offload {
-                transport_pseudo_sum(src_ip, dst_ip, IP_PROTO_TCP, tcp.len() as u16)
-            } else {
-                transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, tcp)
-            };
-            tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
-        }
+            IpAddr::V6(v6_bytes) => {
+                let dst_v6 = Ipv6Addr(v6_bytes);
+                let tcp_start = ETH_HEADER_LEN + IPV6_HEADER_LEN;
+                let total_len = tcp_start + tcp_len;
+                if total_len > super::RX_SCRATCH_LEN || tcp_len > u16::MAX as usize {
+                    return Err(errno::ERR_INVAL);
+                }
+                let src_v6 = self.select_ipv6_src(dst_v6);
+
+                frame[0..6].copy_from_slice(&dst_mac);
+                frame[6..12].copy_from_slice(&our_mac);
+                frame[12..14].copy_from_slice(&ETHERTYPE_IPV6.to_be_bytes());
+
+                let ip6 = Ipv6Header {
+                    traffic_class: 0,
+                    flow_label: 0,
+                    payload_len: tcp_len as u16,
+                    next_header: IPV6_NEXT_TCP,
+                    hop_limit: 64,
+                    src: src_v6,
+                    dst: dst_v6,
+                };
+                frame[ETH_HEADER_LEN..tcp_start].copy_from_slice(&ip6.encode());
+
+                let use_csum_offload = !self.is_local_ipv6(dst_v6)
+                    && self.device.tx_csum_offload()
+                    && !payload.is_empty();
+                {
+                    let tcp = &mut frame[tcp_start..total_len];
+                    tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
+                    tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+                    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+                    tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+                    tcp[12] = ((tcp_hdr_len / 4) as u8) << 4;
+                    tcp[13] = flags;
+                    tcp[14..16].copy_from_slice(&window.to_be_bytes());
+                    tcp[16..18].copy_from_slice(&0u16.to_be_bytes());
+                    tcp[18..20].copy_from_slice(&0u16.to_be_bytes());
+                    if !opts.is_empty() {
+                        tcp[TCP_HEADER_LEN..tcp_hdr_len].copy_from_slice(opts);
+                    }
+                    tcp[tcp_hdr_len..].copy_from_slice(payload);
+                    let tcp_csum = if use_csum_offload {
+                        ipv6_pseudo_sum(src_v6, dst_v6, IPV6_NEXT_TCP, tcp.len() as u32)
+                    } else {
+                        ipv6_pseudo_checksum(src_v6, dst_v6, IPV6_NEXT_TCP, tcp)
+                    };
+                    tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
+                }
+                (tcp_start, total_len, use_csum_offload)
+            }
+        };
 
         if use_csum_offload {
-            self.transmit_frame_csum(dst_ip, &frame[..total_len], tcp_start as u16, 16, staged)
+            self.transmit_frame_csum_ip(dst_ip, &frame[..total_len], tcp_start as u16, 16, staged)
         } else if staged {
-            self.transmit_frame_staged(dst_ip, &frame[..total_len])
+            self.transmit_frame_staged_ip(dst_ip, &frame[..total_len])
         } else {
-            self.transmit_frame(dst_ip, &frame[..total_len])
+            self.transmit_frame_ip(dst_ip, &frame[..total_len])
         }
     }
 
@@ -473,7 +555,7 @@ impl<D: NetDevice> NetStack<D> {
     fn send_tcp_segment(
         &mut self,
         dst_mac: [u8; 6],
-        dst_ip: Ipv4Addr,
+        dst_ip: IpAddr,
         src_port: u16,
         dst_port: u16,
         seq: u32,
@@ -587,11 +669,11 @@ impl<D: NetDevice> NetStack<D> {
         }
         let now = self.now_tcp_ticks();
         let tw_dur = self.tcp_time_wait_duration();
-        let mut to_resend: Vec<([u8; 6], Ipv4Addr, u16, u16, u32, u32, u8, u16, Vec<u8>)> =
+        let mut to_resend: Vec<([u8; 6], IpAddr, u16, u16, u32, u32, u8, u16, Vec<u8>)> =
             Vec::new();
 
         for idx in 0..self.tcp_conns.len() {
-            let mut reclaim_key: Option<(u16, u32, u16)> = None;
+            let mut reclaim_key: Option<(u16, IpAddr, u16)> = None;
             {
                 let Some(conn) = self.tcp_conns[idx].as_mut() else {
                     continue;
@@ -607,7 +689,7 @@ impl<D: NetDevice> NetStack<D> {
                         conn.rx_buf.clear();
                         reclaim_key = Some((
                             conn.local_port,
-                            conn.remote_ip.to_u32(),
+                            conn.remote_ip,
                             conn.remote_port,
                         ));
                     }
@@ -697,7 +779,7 @@ impl<D: NetDevice> NetStack<D> {
     /// Allocates a slot in `tcp_conns` in O(1) amortized time, reclaiming empty (`None`),
     /// `TcpState::Closed`, or expired `TcpState::TimeWait` slots before growing the table.
     fn alloc_tcp_slot(&mut self, conn: TcpConn) -> usize {
-        let key = (conn.local_port, conn.remote_ip.to_u32(), conn.remote_port);
+        let key = (conn.local_port, conn.remote_ip, conn.remote_port);
 
         while let Some(idx) = self.tcp_free_slots.pop() {
             if let Some(slot) = self.tcp_conns.get_mut(idx) {
@@ -712,7 +794,7 @@ impl<D: NetDevice> NetStack<D> {
                 {
                     let old_key = (
                         existing.local_port,
-                        existing.remote_ip.to_u32(),
+                        existing.remote_ip,
                         existing.remote_port,
                     );
                     if self.tcp_index.get(&old_key) == Some(&idx) {
@@ -738,7 +820,7 @@ impl<D: NetDevice> NetStack<D> {
             if let Some(existing) = slot.as_ref() {
                 let old_key = (
                     existing.local_port,
-                    existing.remote_ip.to_u32(),
+                    existing.remote_ip,
                     existing.remote_port,
                 );
                 if self.tcp_index.get(&old_key) == Some(&idx) {
@@ -758,10 +840,18 @@ impl<D: NetDevice> NetStack<D> {
         idx
     }
 
-    pub(super) fn handle_tcp_segment(
+    #[inline]
+    fn tcp_port_accepts_ip(&self, port: u16, peer_ip: IpAddr) -> bool {
+        if self.tcp_listeners.contains(&port) {
+            return true;
+        }
+        peer_ip.is_v6() && self.tcp_v6_only_listeners.contains(&port)
+    }
+
+    pub(super) fn handle_tcp_segment_ip(
         &mut self,
         src_mac: [u8; 6],
-        src_ip: Ipv4Addr,
+        src_ip: IpAddr,
         tcp: TcpHeader,
         payload: &[u8],
     ) {
@@ -769,7 +859,7 @@ impl<D: NetDevice> NetStack<D> {
         let tw_dur = self.tcp_time_wait_duration();
 
         // O(log N) 4-tuple lookup (ignoring Closed & expired TimeWait).
-        let lookup_key = (tcp.dst_port, src_ip.to_u32(), tcp.src_port);
+        let lookup_key = (tcp.dst_port, src_ip, tcp.src_port);
         let matching_id = self.tcp_index.get(&lookup_key).copied().filter(|&id| {
             let Some(c) = self.tcp_conns.get(id).and_then(|s| s.as_ref()) else {
                 return false;
@@ -785,9 +875,9 @@ impl<D: NetDevice> NetStack<D> {
             // Check for an incoming passive SYN on a listening port.
             if (tcp.flags & TCP_SYN) != 0
                 && (tcp.flags & TCP_ACK) == 0
-                && self.tcp_listeners.contains(&tcp.dst_port)
+                && self.tcp_port_accepts_ip(tcp.dst_port, src_ip)
             {
-                let isn = self.next_isn(tcp.dst_port, src_ip, tcp.src_port);
+                let isn = self.next_isn_ip(tcp.dst_port, src_ip, tcp.src_port);
                 let rcv_nxt = tcp.seq.wrapping_add(1);
                 let peer_wscale = tcp.wscale.unwrap_or(0);
                 let use_syn_opts = tcp.wscale.is_some();
@@ -810,13 +900,17 @@ impl<D: NetDevice> NetStack<D> {
                     ooo_bytes: 0,
                     peer_fin_seq: None,
                     tx_buf: VecDeque::new(),
-            tx_unacked: VecDeque::new(),
+                    tx_unacked: VecDeque::new(),
                     accepted: false,
                     loopback_peer: None,
                 };
                 let rcv_wnd = conn.rcv_wnd();
                 self.alloc_tcp_slot(conn);
-                let opts: &[u8] = if use_syn_opts { &Self::SYN_OPTIONS } else { &[] };
+                let opts: &[u8] = if use_syn_opts {
+                    Self::syn_options_for(src_ip)
+                } else {
+                    &[]
+                };
                 let _ = self.send_tcp_segment_inner(
                     src_mac,
                     src_ip,
@@ -1097,7 +1191,7 @@ impl<D: NetDevice> NetStack<D> {
         }
     }
 
-    /// Registers `port` to passively accept incoming TCP connections.
+    /// Registers `port` to passively accept incoming dual-stack (IPv4 + IPv6) TCP connections.
     ///
     /// Calling `tcp_listen` repeatedly for an already-listening port is cleanly idempotent,
     /// allowing multiple worker channels to subscribe to the same port (`SO_REUSEPORT` style).
@@ -1107,25 +1201,60 @@ impl<D: NetDevice> NetStack<D> {
         }
     }
 
+    /// Registers `port` to passively accept incoming IPv6-only (`::` with `IPV6_V6ONLY`)
+    /// TCP connections.
+    pub fn tcp_listen_v6_only(&mut self, port: u16) {
+        if !self.tcp_v6_only_listeners.contains(&port) {
+            self.tcp_v6_only_listeners.push(port);
+        }
+    }
+
     /// Stops passively listening for new incoming TCP connections on `port`.
     ///
     /// Existing established connections on `port` remain unaffected until explicitly closed.
     pub fn tcp_unlisten(&mut self, port: u16) {
         self.tcp_listeners.retain(|&p| p != port);
+        self.tcp_v6_only_listeners.retain(|&p| p != port);
     }
 
     /// Returns `true` if `port` is currently registered as a passive TCP listener.
     #[inline]
     pub fn tcp_is_listening(&self, port: u16) -> bool {
-        self.tcp_listeners.contains(&port)
+        self.tcp_listeners.contains(&port) || self.tcp_v6_only_listeners.contains(&port)
     }
 
-    /// Pops the next newly established incoming TCP connection from any listening port,
+    /// Pops the next newly established incoming IPv4 TCP connection from any listening port,
     /// returning `(local_port, conn_id, peer_ip, peer_port)` and marking it accepted.
     ///
-    /// Used by sharded multi-channel listeners (such as `net-svc`) to drain completed
-    /// handshakes once and route each connection to a single subscriber ring.
+    /// For dual-stack callers accepting both IPv4 and IPv6 peers, use [`Self::tcp_pop_accepted_ip`].
     pub fn tcp_pop_accepted(&mut self) -> Option<(u16, usize, Ipv4Addr, u16)> {
+        let qlen = self.tcp_accept_queue.len();
+        for _ in 0..qlen {
+            let (qport, id) = self.tcp_accept_queue.pop_front()?;
+            let Some(conn) = self.tcp_conns.get_mut(id).and_then(|s| s.as_mut()) else {
+                continue;
+            };
+            if conn.accepted
+                || conn.local_port != qport
+                || !matches!(conn.state, TcpState::Established | TcpState::CloseWait)
+            {
+                continue;
+            }
+            if let Some(peer_v4) = conn.remote_ip.as_v4() {
+                conn.accepted = true;
+                let peer_port = conn.remote_port;
+                self.tcp_readiness_dirty = true;
+                return Some((qport, id, peer_v4, peer_port));
+            }
+            // Leave IPv6 connections in the accept queue for `tcp_pop_accepted_ip` / `tcp_accept`.
+            self.tcp_accept_queue.push_back((qport, id));
+        }
+        None
+    }
+
+    /// Pops the next newly established incoming dual-stack (IPv4 or IPv6) TCP connection
+    /// from any listening port, returning `(local_port, conn_id, peer_ip, peer_port)`.
+    pub fn tcp_pop_accepted_ip(&mut self) -> Option<(u16, usize, IpAddr, u16)> {
         while let Some((qport, id)) = self.tcp_accept_queue.pop_front() {
             if let Some(conn) = self.tcp_conns.get_mut(id).and_then(|s| s.as_mut())
                 && !conn.accepted
@@ -1193,27 +1322,59 @@ impl<D: NetDevice> NetStack<D> {
         self.tcp_conns.get(conn_id)?.as_ref().map(|c| c.rtt.rto())
     }
 
-    /// Returns the remote `(ip, port)` of `conn_id`, if valid.
+    /// Returns the remote IPv4 `(ip, port)` of `conn_id`, if valid and IPv4.
     pub fn tcp_peer_addr(&self, conn_id: usize) -> Option<(Ipv4Addr, u16)> {
+        self.tcp_conns
+            .get(conn_id)?
+            .as_ref()
+            .and_then(|c| c.remote_ip.as_v4().map(|ip| (ip, c.remote_port)))
+    }
+
+    /// Returns the remote dual-stack `(ip, port)` of `conn_id`, if valid.
+    pub fn tcp_peer_ip(&self, conn_id: usize) -> Option<(IpAddr, u16)> {
         self.tcp_conns
             .get(conn_id)?
             .as_ref()
             .map(|c| (c.remote_ip, c.remote_port))
     }
 
-    /// Opens an outbound TCP connection via full 3-way handshake (`SYN` -> `SYN|ACK` -> `ACK`),
+    /// Opens an outbound IPv4 TCP connection via full 3-way handshake (`SYN` -> `SYN|ACK` -> `ACK`),
     /// returning the allocated `conn_id`.
     pub fn tcp_connect(
         &mut self,
         dst_ip: Ipv4Addr,
         dst_port: u16,
         max_polls: usize,
+        yield_fn: impl FnMut(),
+    ) -> Result<usize, i64> {
+        self.tcp_connect_ip(IpAddr::V4(dst_ip.0), dst_port, max_polls, yield_fn)
+    }
+
+    /// Opens an outbound IPv6 TCP connection via full 3-way handshake (or local `::1` loopback),
+    /// returning the allocated `conn_id`.
+    pub fn tcp_connect_v6(
+        &mut self,
+        dst_ip: Ipv6Addr,
+        dst_port: u16,
+        max_polls: usize,
+        yield_fn: impl FnMut(),
+    ) -> Result<usize, i64> {
+        self.tcp_connect_ip(IpAddr::V6(dst_ip.0), dst_port, max_polls, yield_fn)
+    }
+
+    /// Opens an outbound dual-stack (IPv4 or IPv6) TCP connection via full 3-way handshake
+    /// (`SYN` -> `SYN|ACK` -> `ACK`) or zero-copy local loopback (`127.0.0.1` / `::1` / self-IP).
+    pub fn tcp_connect_ip(
+        &mut self,
+        dst_ip: IpAddr,
+        dst_port: u16,
+        max_polls: usize,
         mut yield_fn: impl FnMut(),
     ) -> Result<usize, i64> {
-        // Fast zero-copy local loopback connect for `127.0.0.1` and self-IP sockets:
+        // Fast zero-copy local loopback connect for `127.0.0.1`, `::1`, and self-IP sockets:
         // pairs client and server slots directly without synthetic Ethernet/IP/TCP wire frames.
-        if self.is_local_loopback(dst_ip) {
-            if !self.tcp_listeners.contains(&dst_port) {
+        if self.is_local_loopback_ip(dst_ip) {
+            if !self.tcp_port_accepts_ip(dst_port, dst_ip) {
                 return Err(errno::ERR_INVAL);
             }
             let local_port = self.alloc_ephemeral_port();
@@ -1237,7 +1398,7 @@ impl<D: NetDevice> NetStack<D> {
                 ooo_bytes: 0,
                 peer_fin_seq: None,
                 tx_buf: VecDeque::new(),
-            tx_unacked: VecDeque::new(),
+                tx_unacked: VecDeque::new(),
                 accepted: true,
                 loopback_peer: None,
             };
@@ -1262,7 +1423,7 @@ impl<D: NetDevice> NetStack<D> {
                 ooo_bytes: 0,
                 peer_fin_seq: None,
                 tx_buf: VecDeque::new(),
-            tx_unacked: VecDeque::new(),
+                tx_unacked: VecDeque::new(),
                 accepted: false,
                 loopback_peer: Some(cli_id),
             };
@@ -1275,9 +1436,12 @@ impl<D: NetDevice> NetStack<D> {
             return Ok(cli_id);
         }
 
-        let dst_mac = self.resolve_arp(dst_ip, max_polls, &mut yield_fn)?;
+        let dst_mac = match dst_ip {
+            IpAddr::V4(b) => self.resolve_arp(Ipv4Addr(b), max_polls, &mut yield_fn)?,
+            IpAddr::V6(b) => self.resolve_ndp(Ipv6Addr(b), max_polls, &mut yield_fn)?,
+        };
         let local_port = self.alloc_ephemeral_port();
-        let isn = self.next_isn(local_port, dst_ip, dst_port);
+        let isn = self.next_isn_ip(local_port, dst_ip, dst_port);
         let now = self.now_tcp_ticks();
 
         let conn = TcpConn {
@@ -1315,7 +1479,7 @@ impl<D: NetDevice> NetStack<D> {
             0,
             TCP_SYN,
             init_wnd,
-            &Self::SYN_OPTIONS,
+            Self::syn_options_for(dst_ip),
             &[],
             false,
         )?;
@@ -1419,9 +1583,10 @@ impl<D: NetDevice> NetStack<D> {
             return Ok(0);
         }
 
+        let mss = if dst_ip.is_v6() { TCP_MSS_V6 } else { TCP_MSS };
         let slice = &data[..to_send];
         let start_seq = seq;
-        for chunk in slice.chunks(TCP_MSS) {
+        for chunk in slice.chunks(mss) {
             self.send_tcp_segment_inner(
                 mac,
                 dst_ip,
@@ -1443,7 +1608,7 @@ impl<D: NetDevice> NetStack<D> {
             conn.snd_nxt = seq;
             conn.tx_buf.extend(slice);
             let mut s = start_seq;
-            for chunk in slice.chunks(TCP_MSS) {
+            for chunk in slice.chunks(mss) {
                 conn.tx_unacked.push_back(TxUnackedSegment {
                     seq: s,
                     payload_len: chunk.len() as u16,
@@ -1535,7 +1700,7 @@ impl<D: NetDevice> NetStack<D> {
             .tcp_conns
             .get(conn_id)
             .and_then(|s| s.as_ref())
-            .is_some_and(|c| self.is_local_loopback(c.remote_ip));
+            .is_some_and(|c| self.is_local_loopback_ip(c.remote_ip));
         let loopback_close = {
             let conn = self
                 .tcp_conns

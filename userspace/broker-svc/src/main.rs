@@ -59,9 +59,9 @@ impl BrokerState {
         }
     }
 
-    fn next_endpoint_token(&mut self, ipc_group: u32, domain_id: u32) -> u64 {
+    fn next_endpoint_token(&mut self, endpoint_id: u32, domain_id: u32) -> u64 {
         self.next_token_seq = self.next_token_seq.wrapping_add(1).max(1);
-        (((ipc_group as u64) & 0xFFFF) << 48)
+        (((endpoint_id as u64) & 0xFFFF) << 48)
             | (((domain_id as u64) & 0xFFFF) << 32)
             | (self.next_token_seq & 0xFFFF_FFFF)
     }
@@ -357,14 +357,14 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                         if caller_tier > (TrustTier::Untrusted as u64) {
                             Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
                         } else {
-                            let (dom_id, ipc_group, max_tier) = {
+                            let (dom_id, endpoint_id, max_tier) = {
                                 let e = &state.services[idx];
-                                (e.record.domain_id, e.record.ipc_group, e.max_client_tier)
+                                (e.record.domain_id, e.record.endpoint_id, e.max_client_tier)
                             };
                             if (caller_tier as u8) > max_tier {
                                 Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
                             } else {
-                                let token = state.next_endpoint_token(ipc_group, dom_id);
+                                let token = state.next_endpoint_token(endpoint_id, dom_id);
                                 state.services[idx].connect_grants =
                                     state.services[idx].connect_grants.saturating_add(1);
                                 state.total_grants = state.total_grants.saturating_add(1);
@@ -372,7 +372,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                     user_data: sqe.user_data,
                                     result: dom_id as i64,
                                     flags: 0,
-                                    aux32: ipc_group,
+                                    aux32: endpoint_id,
                                     aux64: token,
                                 }
                             }

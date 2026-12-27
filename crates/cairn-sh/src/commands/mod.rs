@@ -1613,7 +1613,7 @@ fn cmd_help<H: ShellHost>(host: &mut H, privilege: ShellPrivilege) {
     let _ = writeln!(out, "  {BOLD_CYAN}Capabilities & Live Inspection{RESET}");
     let _ = writeln!(out, "    {BOLD_GREEN}caps{RESET} [alias|@cap]            Inspect CSpace slots (default: init / @0)");
     let _ = writeln!(out, "    {BOLD_GREEN}trace{RESET} [alias|@cap]           Dump lock-free flight-recorder ring");
-    let _ = writeln!(out, "    {BOLD_GREEN}tap{RESET} [group]                  Snapshot live OP_RING_TAP counters & RO slab\n");
+    let _ = writeln!(out, "    {BOLD_GREEN}tap{RESET} @<cap>                   Snapshot live OP_RING_TAP counters & RO slab\n");
 
     let _ = writeln!(out, "  {BOLD_CYAN}Hardware & DMA Isolation{RESET}");
     let _ = writeln!(out, "    {BOLD_GREEN}lspci{RESET}                        List PCIe ECAM devices & VirtIO caps");

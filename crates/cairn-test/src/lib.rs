@@ -37,7 +37,7 @@
 //!    - `cap_or_grant = CapId::SELF_SYSTEM_RING.raw()`.
 //!    - Returns `0` on SMP success or `ERR_AGAIN` on single-core UP.
 //! 9. **`OP_DOMAIN_SPAWN_ELF` (`0x0044`)**:
-//!    - `cap_or_grant = ipc_group`, `args[0] = module_index`,
+//!    - `cap_or_grant = endpoint_cap.raw()`, `args[0] = module_index`,
 //!      `args[1] = quota_cap.raw()`, `args[2] = trust_tier as u8`,
 //!      `args[3] = role_flags` (`0 = standalone`, `1 = ipc_producer`, `2 = ipc_consumer`).
 //!    - Returns newly allocated child `domain_cap` in `Cqe.result`.
@@ -58,9 +58,9 @@
 //! 16. **`OP_PARK_WAIT_TARGET` (`0x0068`)**:
 //!     - `cap_or_grant = target_cap.raw()` (`CapId::INVALID` clears), `args[0] = waiter_cap.raw()`.
 //! 17. **`OP_RING_TAP_ATTACH` (`0x0062`)**:
-//!     - `cap_or_grant = ipc_group`, `flags = 0 | sqe_flags::TAP_RESYNC_MODE`, `args[0] = tap_base_va`.
+//!     - `cap_or_grant = endpoint_cap.raw()`, `flags = 0 | sqe_flags::TAP_RESYNC_MODE`, `args[0] = tap_base_va`.
 //! 18. **`OP_RING_TAP_DETACH` (`0x0063`)**:
-//!     - `cap_or_grant = ipc_group`.
+//!     - `cap_or_grant = endpoint_cap.raw()`.
 //! 19. **`OP_PCI_ENUM_INFO` (`0x0054`)**:
 //!     - `args[0] = dev_idx`, `args[1] = query` (`pci_query::*`), `args[2] = sub_idx`.
 
@@ -429,7 +429,7 @@ pub const fn sqe_sqpoll_enable(user_data: u64) -> Sqe {
 /// Builds an `OP_DOMAIN_SPAWN_ELF` SQE.
 #[inline]
 pub const fn sqe_domain_spawn_elf(
-    ipc_group: u32,
+    endpoint_cap: CapId,
     module_index: u32,
     quota_cap: CapId,
     trust_tier: TrustTier,
@@ -439,7 +439,7 @@ pub const fn sqe_domain_spawn_elf(
     Sqe {
         opcode: opcode::OP_DOMAIN_SPAWN_ELF,
         flags: 0,
-        cap_or_grant: ipc_group,
+        cap_or_grant: endpoint_cap.raw(),
         user_data,
         slab_slot: 0,
         slab_gen: 0,
@@ -580,10 +580,10 @@ pub const fn sqe_park_wait_target(waiter_cap: CapId, target_cap: CapId, user_dat
     }
 }
 
-/// Builds an `OP_RING_TAP_ATTACH` SQE attaching a live ring tap to `ipc_group` at `tap_base_va`.
+/// Builds an `OP_RING_TAP_ATTACH` SQE attaching a live ring tap to `endpoint_cap` at `tap_base_va`.
 #[inline]
 pub const fn sqe_ring_tap_attach(
-    ipc_group: u32,
+    endpoint_cap: CapId,
     tap_base_va: u64,
     flags: u16,
     user_data: u64,
@@ -591,7 +591,7 @@ pub const fn sqe_ring_tap_attach(
     Sqe {
         opcode: opcode::OP_RING_TAP_ATTACH,
         flags,
-        cap_or_grant: ipc_group,
+        cap_or_grant: endpoint_cap.raw(),
         user_data,
         slab_slot: 0,
         slab_gen: 0,
@@ -602,13 +602,13 @@ pub const fn sqe_ring_tap_attach(
     }
 }
 
-/// Builds an `OP_RING_TAP_DETACH` SQE detaching an active ring tap from `ipc_group`.
+/// Builds an `OP_RING_TAP_DETACH` SQE detaching an active ring tap from `endpoint_cap`.
 #[inline]
-pub const fn sqe_ring_tap_detach(ipc_group: u32, user_data: u64) -> Sqe {
+pub const fn sqe_ring_tap_detach(endpoint_cap: CapId, user_data: u64) -> Sqe {
     Sqe {
         opcode: opcode::OP_RING_TAP_DETACH,
         flags: 0,
-        cap_or_grant: ipc_group,
+        cap_or_grant: endpoint_cap.raw(),
         user_data,
         slab_slot: 0,
         slab_gen: 0,
@@ -1178,7 +1178,7 @@ impl<'a> TestCtx<'a> {
     /// Invokes `OP_DOMAIN_SPAWN_ELF`, returning the newly allocated child `domain_cap`.
     pub fn domain_spawn_elf(
         &mut self,
-        ipc_group: u32,
+        endpoint_cap: CapId,
         module_index: u32,
         quota_cap: CapId,
         trust_tier: TrustTier,
@@ -1186,7 +1186,7 @@ impl<'a> TestCtx<'a> {
     ) -> Result<CapId, i64> {
         let ud = self.next_ud();
         let cqe = self.submit_sync(sqe_domain_spawn_elf(
-            ipc_group,
+            endpoint_cap,
             module_index,
             quota_cap,
             trust_tier,
@@ -1282,25 +1282,25 @@ impl<'a> TestCtx<'a> {
         Ok(())
     }
 
-    /// Invokes `OP_RING_TAP_ATTACH` on `ipc_group`, mapping tap pages starting at `tap_base_va`.
+    /// Invokes `OP_RING_TAP_ATTACH` on `endpoint_cap`, mapping tap pages starting at `tap_base_va`.
     pub fn ring_tap_attach(
         &mut self,
-        ipc_group: u32,
+        endpoint_cap: CapId,
         tap_base_va: u64,
         flags: u16,
     ) -> Result<(), i64> {
         let ud = self.next_ud();
-        let cqe = self.submit_sync(sqe_ring_tap_attach(ipc_group, tap_base_va, flags, ud))?;
+        let cqe = self.submit_sync(sqe_ring_tap_attach(endpoint_cap, tap_base_va, flags, ud))?;
         if cqe.result < 0 {
             return Err(cqe.result);
         }
         Ok(())
     }
 
-    /// Invokes `OP_RING_TAP_DETACH` on `ipc_group`.
-    pub fn ring_tap_detach(&mut self, ipc_group: u32) -> Result<(), i64> {
+    /// Invokes `OP_RING_TAP_DETACH` on `endpoint_cap`.
+    pub fn ring_tap_detach(&mut self, endpoint_cap: CapId) -> Result<(), i64> {
         let ud = self.next_ud();
-        let cqe = self.submit_sync(sqe_ring_tap_detach(ipc_group, ud))?;
+        let cqe = self.submit_sync(sqe_ring_tap_detach(endpoint_cap, ud))?;
         if cqe.result < 0 {
             return Err(cqe.result);
         }
@@ -1628,7 +1628,7 @@ mod tests {
         assert_eq!(sqp.opcode, opcode::OP_SQPOLL_ENABLE);
         assert_eq!(sqp.cap_or_grant, CapId::SELF_SYSTEM_RING.raw());
 
-        let sp = sqe_domain_spawn_elf(7, 1, CapId(48), TrustTier::User, spawn_role::IPC_PRODUCER, 0x1A);
+        let sp = sqe_domain_spawn_elf(CapId(7), 1, CapId(48), TrustTier::User, spawn_role::IPC_PRODUCER, 0x1A);
         assert_eq!(sp.opcode, opcode::OP_DOMAIN_SPAWN_ELF);
         assert_eq!(sp.cap_or_grant, 7);
         assert_eq!(sp.args[0], 1);
@@ -1679,13 +1679,13 @@ mod tests {
         assert_eq!(pw_clear.cap_or_grant, u32::MAX);
         assert_eq!(pw_clear.args[0], 14);
 
-        let ta = sqe_ring_tap_attach(1, 0x0410_0000, sqe_flags::TAP_RESYNC_MODE, 0x27);
+        let ta = sqe_ring_tap_attach(CapId(1), 0x0410_0000, sqe_flags::TAP_RESYNC_MODE, 0x27);
         assert_eq!(ta.opcode, opcode::OP_RING_TAP_ATTACH);
         assert_eq!(ta.cap_or_grant, 1);
         assert_eq!(ta.flags, sqe_flags::TAP_RESYNC_MODE);
         assert_eq!(ta.args[0], 0x0410_0000);
 
-        let td = sqe_ring_tap_detach(1, 0x28);
+        let td = sqe_ring_tap_detach(CapId(1), 0x28);
         assert_eq!(td.opcode, opcode::OP_RING_TAP_DETACH);
         assert_eq!(td.cap_or_grant, 1);
 

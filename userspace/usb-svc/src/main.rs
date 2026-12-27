@@ -30,10 +30,9 @@ use cairn_rt::{
 };
 use cairn_std::DemandZeroHeap;
 use cairn_svc::usb::{
-    MAX_USB_CLIENTS, USB_CLASS_ANY, USB_CLASS_MASK_ALL, USB_CLIENT_IPC_GROUP_BASE,
-    USB_CLIENT_SLAB_SLOT_SIZE, USB_INTERFACE_INFO_SIZE, USB_SVC_SHUTDOWN_MARKER, UsbClaimTable,
-    UsbClientId, UsbInterfaceInfo, class_allowed, encode_interface_list, unpack_setup, usb_op,
-    validate_control_request,
+    MAX_USB_CLIENTS, USB_CLASS_ANY, USB_CLASS_MASK_ALL, USB_CLIENT_SLAB_SLOT_SIZE,
+    USB_INTERFACE_INFO_SIZE, USB_SVC_SHUTDOWN_MARKER, UsbClaimTable, UsbClientId, UsbInterfaceInfo,
+    class_allowed, encode_interface_list, unpack_setup, usb_op, validate_control_request,
 };
 use cairn_svc::{
     DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, RpcServer, SVC_OP_DESCRIBE, ServerAction,
@@ -1477,17 +1476,21 @@ fn unmap_iommu_range(
     }
 }
 
+const CLIENT_EP_CAP_BASE: u32 = 160;
+
 struct UsbClientSlot {
     server: RpcServer,
     base_va: u64,
     map_len: u64,
     db_cap: CapId,
+    endpoint_cap: CapId,
     allowed_class_mask: u32,
 }
 
 struct UsbState {
     ctrl: Option<XhciController>,
     irq_cap: Option<CapId>,
+    supervisor_ep_cap: CapId,
     claims: UsbClaimTable,
     next_ud: u64,
     requests_served: u64,
@@ -1586,17 +1589,16 @@ fn attach_direct_client(
     st: &mut UsbState,
     clients: &mut [Option<UsbClientSlot>; MAX_USB_CLIENTS],
     sys: &mut SystemRing,
-    requested_group: u32,
+    grant_id: u32,
+    escrow_seq_token: u64,
     allowed_class_mask: u32,
     requested_slot_size: u32,
-) -> Result<(u32, u32), i64> {
+) -> Result<u32, i64> {
+    if grant_id == 0 {
+        return Err(errno::ERR_INVAL);
+    }
     let Some(slot_idx) = clients.iter().position(Option::is_none) else {
         return Err(errno::ERR_BUSY);
-    };
-    let group_id = if requested_group != 0 {
-        requested_group
-    } else {
-        USB_CLIENT_IPC_GROUP_BASE + slot_idx as u32
     };
     let slot_size = if requested_slot_size != 0 {
         requested_slot_size
@@ -1604,16 +1606,40 @@ fn attach_direct_client(
         USB_CLIENT_SLAB_SLOT_SIZE
     };
     let base_va = CLIENT_RING_BASE_VA + (slot_idx as u64) * CLIENT_RING_STRIDE;
+    let ep_cap = CapId(CLIENT_EP_CAP_BASE + slot_idx as u32);
+
+    let _ = sys.submit_sync(Sqe {
+        opcode: opcode::OP_CAP_CLOSE,
+        cap_or_grant: ep_cap.raw(),
+        user_data: bump_ud(&mut st.next_ud),
+        ..Sqe::default()
+    });
+    let recv_cqe = sys.submit_sync(Sqe {
+        opcode: opcode::OP_CAP_RECV,
+        cap_or_grant: st.supervisor_ep_cap.raw(),
+        user_data: bump_ud(&mut st.next_ud),
+        args: [grant_id as u64, ep_cap.raw() as u64, escrow_seq_token, 0],
+        ..Sqe::default()
+    })?;
+    if recv_cqe.result < 0 {
+        return Err(recv_cqe.result);
+    }
 
     let cqe = sys.submit_sync(Sqe {
         opcode: opcode::OP_RING_CREATE,
         flags: sqe_flags::RING_CREATE_RESET,
-        cap_or_grant: group_id,
+        cap_or_grant: ep_cap.raw(),
         user_data: bump_ud(&mut st.next_ud),
         args: [base_va, 0, 0, slot_size as u64],
         ..Sqe::default()
     })?;
     if cqe.result < 0 {
+        let _ = sys.submit_sync(Sqe {
+            opcode: opcode::OP_CAP_CLOSE,
+            cap_or_grant: ep_cap.raw(),
+            user_data: bump_ud(&mut st.next_ud),
+            ..Sqe::default()
+        });
         return Err(cqe.result);
     }
 
@@ -1650,9 +1676,10 @@ fn attach_direct_client(
         base_va,
         map_len,
         db_cap,
+        endpoint_cap: ep_cap,
         allowed_class_mask,
     });
-    Ok((slot_idx as u32, group_id))
+    Ok(slot_idx as u32)
 }
 
 fn detach_direct_client(
@@ -1668,6 +1695,12 @@ fn detach_direct_client(
         return errno::OK;
     };
     let _ = st.claims.release_owner(UsbClientId::Direct(slot_idx as u8));
+    let _ = sys.submit_sync(Sqe {
+        opcode: opcode::OP_CAP_CLOSE,
+        cap_or_grant: client.endpoint_cap.raw(),
+        user_data: bump_ud(&mut st.next_ud),
+        ..Sqe::default()
+    });
     let _ = sys.submit_sync(Sqe {
         opcode: opcode::OP_CAP_REVOKE,
         flags: sqe_flags::FORCE_CASCADE,
@@ -2028,17 +2061,20 @@ fn dispatch_usb_sqe(
             if !is_supervisor {
                 Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
             } else {
-                let req_group = sqe.args[0] as u32;
-                let class_mask = sqe.args[1] as u32;
-                let slot_size = sqe.args[2] as u32;
-                match attach_direct_client(st, clients, sys, req_group, class_mask, slot_size) {
-                    Ok((slot_idx, group_id)) => Cqe {
-                        user_data: sqe.user_data,
-                        result: slot_idx as i64,
-                        flags: 0,
-                        aux32: group_id,
-                        aux64: 0,
-                    },
+                let grant_id = sqe.cap_or_grant;
+                let class_mask = sqe.args[0] as u32;
+                let slot_size = sqe.args[1] as u32;
+                let seq_token = sqe.args[2];
+                match attach_direct_client(
+                    st,
+                    clients,
+                    sys,
+                    grant_id,
+                    seq_token,
+                    class_mask,
+                    slot_size,
+                ) {
+                    Ok(slot_idx) => Cqe::simple(sqe.user_data, slot_idx as i64, 0),
                     Err(e) => Cqe::simple(sqe.user_data, e, 0),
                 }
             }
@@ -2159,6 +2195,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let mut state = UsbState {
         ctrl,
         irq_cap,
+        supervisor_ep_cap: CapId(boot.cap_endpoint_cap),
         claims: UsbClaimTable::new(),
         next_ud,
         requests_served: 0,

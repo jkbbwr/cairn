@@ -17,15 +17,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cairn-fs"
-version = "0.1.0"
-dependencies = [
- "cairn-abi",
- "cairn-rt",
- "cairn-virtio",
-]
-
-[[package]]
 name = "cairn-rt"
 version = "0.1.0"
 dependencies = [
@@ -42,15 +33,6 @@ dependencies = [
 
 [[package]]
 name = "cairn-svc"
-version = "0.1.0"
-dependencies = [
- "cairn-abi",
- "cairn-fs",
- "cairn-rt",
-]
-
-[[package]]
-name = "cairn-virtio"
 version = "0.1.0"
 dependencies = [
  "cairn-abi",

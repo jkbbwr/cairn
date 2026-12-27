@@ -42,9 +42,6 @@ pub const USB_INTERFACE_INFO_SIZE: usize = 24;
 /// Maximum concurrent client domains attached to `usb-svc` (in addition to supervisor).
 pub const MAX_USB_CLIENTS: usize = 8;
 
-/// Base IPC group ID used when attaching direct `usb-svc` client rings.
-pub const USB_CLIENT_IPC_GROUP_BASE: u32 = 0x5500;
-
 /// Default per-slot byte size for direct `usb-svc` client slabs.
 pub const USB_CLIENT_SLAB_SLOT_SIZE: u32 = 4096;
 
@@ -142,12 +139,14 @@ pub mod usb_op {
     /// and parks cleanly.
     pub const SHUTDOWN: u16 = 8;
 
-    /// Supervisor-only: attach an isolated direct client SPSC ring with a strict class ACL:
-    /// - `args[0]`: requested `ipc_group_id` (`0` = auto-allocate)
-    /// - `args[1]`: `allowed_class_mask` (e.g. `USB_CLASS_MASK_HID = 1 << 3`)
-    /// - `args[2]`: requested slab slot size (`0` = default 4096)
+    /// Supervisor-only: attach an isolated direct client SPSC ring on a capability `CapEndpoint`
+    /// transferred via `OP_CAP_SEND` escrow with a strict class ACL:
+    /// - `cap_or_grant`: escrow `grant_id` (`u32`, non-zero) transferring the client `CapEndpoint`
+    /// - `args[0]`: `allowed_class_mask` (e.g. `USB_CLASS_MASK_HID = 1 << 3`)
+    /// - `args[1]`: requested slab slot size (`0` = default 4096)
+    /// - `args[2]`: `escrow_seq_token: u64`
     ///
-    /// Completion: `Cqe { result: client_slot as i64, aux32: group_id, .. }`.
+    /// Completion: `Cqe::simple(ud, client_slot as i64, 0)`.
     pub const ATTACH_CLIENT: u16 = 9;
 
     /// Supervisor-only: detach direct client slot `args[0]`, releasing all its interface claims.

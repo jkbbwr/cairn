@@ -11,6 +11,7 @@ use cairn_rt::{RingConsumer, RingProducer};
 use cairn_test::{
     CapId, ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, SlabView, Sqe, SystemRing,
     boot_module_id, errno, opcode, sqe_anon_range_add, sqe_boot_module_info, sqe_boot_module_map,
+    sqe_cap_revoke, sqe_flags,
 };
 
 use crate::{
@@ -123,39 +124,62 @@ pub(crate) fn discover_and_map_initrd(
     Some((mod_idx, slice))
 }
 
-pub(crate) fn attach_producer_ring(
+/// Mints a fresh capability-backed `CapEndpoint` via `OP_ENDPOINT_CREATE`, returning
+/// `(endpoint_cap, endpoint_id)`.
+pub(crate) fn create_endpoint(
     sys: &mut SystemRing,
     next_ud: &mut u64,
-    ipc_group: u32,
-    base_va: u64,
-) -> Result<(RingProducer, SlabView, CapId), i64> {
-    attach_producer_ring_with_endpoint(sys, next_ud, ipc_group, base_va, CapId(0))
+) -> Result<(CapId, u32), i64> {
+    let cqe = submit_checked(
+        sys,
+        Sqe {
+            opcode: opcode::OP_ENDPOINT_CREATE,
+            user_data: bump_ud(next_ud),
+            ..Sqe::default()
+        },
+    )?;
+    Ok((CapId(cqe.result as u32), cqe.aux64 as u32))
 }
 
-pub(crate) fn attach_producer_ring_with_endpoint(
+/// Allocates a fresh `CapEndpoint` and attaches the calling domain as the producer end of
+/// its peer SPSC ring + shared `BufferSlab` at `base_va`.
+pub(crate) fn create_producer_ring(
     sys: &mut SystemRing,
     next_ud: &mut u64,
-    ipc_group: u32,
     base_va: u64,
-    ep_slot: CapId,
-) -> Result<(RingProducer, SlabView, CapId), i64> {
-    let (prod, slab, db_cap, _) = attach_producer_ring_full(
-        sys,
-        next_ud,
-        ipc_group,
-        base_va,
-        ep_slot,
-        RING_CREATE_FLAG_RESET,
-    )?;
-    Ok((prod, slab, db_cap))
+) -> Result<(RingProducer, SlabView, CapId, CapId, u32), i64> {
+    let (prod, slab, db_cap, ep_cap, ep_id, _) =
+        create_producer_ring_full(sys, next_ud, base_va, RING_CREATE_FLAG_RESET)?;
+    Ok((prod, slab, db_cap, ep_cap, ep_id))
+}
+
+/// Allocates a fresh `CapEndpoint` and attaches the calling domain as the producer end of
+/// its peer SPSC ring + shared `BufferSlab` at `base_va`, also returning `ring_len`.
+pub(crate) fn create_producer_ring_full(
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+    base_va: u64,
+    flags: u16,
+) -> Result<(RingProducer, SlabView, CapId, CapId, u32, u32), i64> {
+    let (ep_cap, ep_id) = create_endpoint(sys, next_ud)?;
+    match attach_producer_ring_full(sys, next_ud, ep_cap, base_va, flags) {
+        Ok((prod, slab, db_cap, ring_len)) => Ok((prod, slab, db_cap, ep_cap, ep_id, ring_len)),
+        Err(e) => {
+            let _ = sys.submit_sync(sqe_cap_revoke(
+                ep_cap,
+                sqe_flags::FORCE_CASCADE,
+                bump_ud(next_ud),
+            ));
+            Err(e)
+        }
+    }
 }
 
 pub(crate) fn attach_producer_ring_full(
     sys: &mut SystemRing,
     next_ud: &mut u64,
-    ipc_group: u32,
+    endpoint_cap: CapId,
     base_va: u64,
-    ep_slot: CapId,
     flags: u16,
 ) -> Result<(RingProducer, SlabView, CapId, u32), i64> {
     let ring_cqe = submit_checked(
@@ -163,9 +187,9 @@ pub(crate) fn attach_producer_ring_full(
         Sqe {
             opcode: opcode::OP_RING_CREATE,
             flags,
-            cap_or_grant: ipc_group,
+            cap_or_grant: endpoint_cap.raw(),
             user_data: bump_ud(next_ud),
-            args: [base_va, 1, ep_slot.raw() as u64, 0],
+            args: [base_va, 1, 0, 0],
             ..Sqe::default()
         },
     )?;
@@ -201,21 +225,41 @@ pub(crate) fn attach_producer_ring_full(
     Ok((prod, slab, db_cap, ring_len))
 }
 
+/// Allocates a fresh `CapEndpoint` and attaches the calling domain as the consumer end of
+/// its peer SPSC ring + shared `BufferSlab` at `base_va`.
+pub(crate) fn create_consumer_ring(
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+    base_va: u64,
+) -> Result<(RingConsumer, SlabView, CapId, CapId, u32), i64> {
+    let (ep_cap, ep_id) = create_endpoint(sys, next_ud)?;
+    match attach_consumer_ring(sys, next_ud, ep_cap, base_va) {
+        Ok((cons, slab, db_cap)) => Ok((cons, slab, db_cap, ep_cap, ep_id)),
+        Err(e) => {
+            let _ = sys.submit_sync(sqe_cap_revoke(
+                ep_cap,
+                sqe_flags::FORCE_CASCADE,
+                bump_ud(next_ud),
+            ));
+            Err(e)
+        }
+    }
+}
+
 pub(crate) fn attach_consumer_ring(
     sys: &mut SystemRing,
     next_ud: &mut u64,
-    ipc_group: u32,
+    endpoint_cap: CapId,
     base_va: u64,
-    ep_slot: CapId,
 ) -> Result<(RingConsumer, SlabView, CapId), i64> {
     let ring_cqe = submit_checked(
         sys,
         Sqe {
             opcode: opcode::OP_RING_CREATE,
             flags: RING_CREATE_FLAG_RESET,
-            cap_or_grant: ipc_group,
+            cap_or_grant: endpoint_cap.raw(),
             user_data: bump_ud(next_ud),
-            args: [base_va, 0, ep_slot.raw() as u64, 0],
+            args: [base_va, 0, 0, 0],
             ..Sqe::default()
         },
     )?;

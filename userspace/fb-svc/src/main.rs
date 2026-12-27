@@ -399,7 +399,7 @@ impl FbBackend {
 /// Identifies the RPC channel that submitted an SQE to `fb-svc`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClientOrigin {
-    /// Privileged root supervisor control channel (`FB_SVC_IPC_GROUP`).
+    /// Privileged root supervisor control channel.
     Supervisor,
     /// Independent GUI client domain connected on multi-client slot `0..MAX_FB_CLIENTS`.
     Client {
@@ -445,8 +445,6 @@ impl ClientOrigin {
 /// Active per-client SPSC channel attached to `fb-svc` via [`fb_op::ATTACH_CLIENT`].
 struct FbClientSlot {
     server: RpcServer,
-    #[allow(dead_code)]
-    ipc_group: u32,
     ring_va: u64,
     endpoint_cap: CapId,
     db_cap: CapId,
@@ -576,10 +574,11 @@ fn attach_client_slot(
     clients: &mut [Option<FbClientSlot>; MAX_FB_CLIENTS],
     sys: &mut SystemRing,
     slot: usize,
-    ipc_group: u32,
+    grant_id: u32,
+    escrow_seq_token: u64,
     max_trust_tier: TrustTier,
 ) -> Result<(), i64> {
-    if slot >= MAX_FB_CLIENTS || ipc_group == 0 {
+    if slot >= MAX_FB_CLIENTS || grant_id == 0 {
         return Err(errno::ERR_INVAL);
     }
     if clients[slot].is_some() {
@@ -588,17 +587,41 @@ fn attach_client_slot(
     let ring_va = FB_CLIENT_RING_VA_BASE + (slot as u64) * FB_CLIENT_RING_STRIDE;
     let ep_cap = CapId(FB_CLIENT_EP_CAP_BASE + slot as u32);
 
+    // Claim the supervisor-granted client `CapEndpoint` capability via escrow.
+    let _ = sys.submit_sync(Sqe {
+        opcode: opcode::OP_CAP_CLOSE,
+        cap_or_grant: ep_cap.raw(),
+        user_data: bump_ud(&mut st.next_ud),
+        ..Sqe::default()
+    });
+    let recv_cqe = sys.submit_sync(Sqe {
+        opcode: opcode::OP_CAP_RECV,
+        cap_or_grant: st.supervisor_ep_cap.raw(),
+        user_data: bump_ud(&mut st.next_ud),
+        args: [grant_id as u64, ep_cap.raw() as u64, escrow_seq_token, 0],
+        ..Sqe::default()
+    })?;
+    if recv_cqe.result < 0 {
+        return Err(recv_cqe.result);
+    }
+
     // Attach as IPC_CONSUMER without RING_CREATE_FLAG_RESET so init's staged LaunchBlock
     // in slab slot 15 remains intact for the child domain.
     let ring_cqe = sys.submit_sync(Sqe {
         opcode: opcode::OP_RING_CREATE,
         flags: 0,
-        cap_or_grant: ipc_group,
+        cap_or_grant: ep_cap.raw(),
         user_data: bump_ud(&mut st.next_ud),
-        args: [ring_va, 0, ep_cap.raw() as u64, 0],
+        args: [ring_va, 0, 0, 0],
         ..Sqe::default()
     })?;
     if ring_cqe.result < 0 {
+        let _ = sys.submit_sync(Sqe {
+            opcode: opcode::OP_CAP_CLOSE,
+            cap_or_grant: ep_cap.raw(),
+            user_data: bump_ud(&mut st.next_ud),
+            ..Sqe::default()
+        });
         return Err(ring_cqe.result);
     }
 
@@ -655,7 +678,6 @@ fn attach_client_slot(
 
     clients[slot] = Some(FbClientSlot {
         server,
-        ipc_group,
         ring_va,
         endpoint_cap: ep_cap,
         db_cap,
@@ -1385,9 +1407,10 @@ fn dispatch_sqe(
                 errno::ERR_PERM
             } else if let Some(table) = clients.as_deref_mut() {
                 let slot = sqe.args[0] as usize;
-                let ipc_group = sqe.args[1] as u32;
-                let max_tier = trust_tier_from_u8(sqe.args[2] as u8);
-                match attach_client_slot(st, table, sys, slot, ipc_group, max_tier) {
+                let max_tier = trust_tier_from_u8(sqe.args[1] as u8);
+                let grant_id = sqe.cap_or_grant;
+                let seq_token = sqe.args[2];
+                match attach_client_slot(st, table, sys, slot, grant_id, seq_token, max_tier) {
                     Ok(()) => errno::OK,
                     Err(e) => e,
                 }
