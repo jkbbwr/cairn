@@ -4,12 +4,17 @@ use alloc::string::String;
 use core::fmt;
 
 use cairn_abi::errno;
+pub use cairn_abi::{ErrorDetail, ErrorKind, ErrorSubsys, format_rights_bits};
+pub use cairn_svc::CairnError;
 
 /// Unified error type for `cairn::std` operations and `#[cairn::main]` return values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// Negative Cairn kernel or service errno (e.g. `errno::ERR_PERM`, `errno::ERR_NOMEM`).
     Errno(i64),
+    /// Structured Cairn diagnostic error carrying subsystem, semantic kind, optional
+    /// capability rights diff, subject, actionable hint, and causal chain.
+    Detailed(ErrorDetail),
     /// Static human-readable message (e.g. CLI usage or validation failure).
     Message(&'static str),
     /// Owned human-readable error message.
@@ -57,11 +62,28 @@ impl Error {
         }
     }
 
-    /// Returns the underlying negative Cairn errno if this is [`Error::Errno`].
+    /// Construct a structured diagnostic error from an [`ErrorDetail`].
+    #[inline]
+    pub const fn detailed(detail: ErrorDetail) -> Self {
+        Self::Detailed(detail)
+    }
+
+    /// Returns the structured [`ErrorDetail`] if this is [`Error::Detailed`].
+    #[inline]
+    pub const fn detail(&self) -> Option<&ErrorDetail> {
+        match self {
+            Self::Detailed(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// Returns the underlying negative Cairn errno if this is [`Error::Errno`] or
+    /// [`Error::Detailed`].
     #[inline]
     pub const fn errno(&self) -> Option<i64> {
         match self {
             Self::Errno(e) => Some(*e),
+            Self::Detailed(d) => Some(d.errno),
             _ => None,
         }
     }
@@ -80,6 +102,20 @@ impl From<i64> for Error {
     #[inline]
     fn from(code: i64) -> Self {
         Self::Errno(code)
+    }
+}
+
+impl From<ErrorDetail> for Error {
+    #[inline]
+    fn from(detail: ErrorDetail) -> Self {
+        Self::Detailed(detail)
+    }
+}
+
+impl From<CairnError> for Error {
+    #[inline]
+    fn from(err: CairnError) -> Self {
+        Self::Detailed(err.into_detail())
     }
 }
 
@@ -130,6 +166,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Errno(code) => write!(f, "{} ({code})", errno_name(*code)),
+            Self::Detailed(detail) => fmt::Display::fmt(detail, f),
             Self::Message(msg) => f.write_str(msg),
             Self::Owned(msg) => f.write_str(msg),
             Self::NotAvailable(what) => write!(f, "{what} not available"),

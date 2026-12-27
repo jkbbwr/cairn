@@ -865,4 +865,33 @@ impl ShellHost for InitShellHost {
         let _ = self.submit(sqe)?;
         Ok(())
     }
+
+    fn last_error_detail(&mut self) -> Option<cairn_sh::ErrorDetail> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut()
+            && let Some(d) = svc.rpc_mut().take_last_error()
+        {
+            return Some(d);
+        }
+        if let Some((svc, _, _, _)) = self.fs_svc.as_mut()
+            && let Some(d) = svc.rpc_mut().take_last_error()
+        {
+            return Some(d);
+        }
+        if let Some((svc, _, _)) = self.audio_svc.as_mut()
+            && let Some(d) = svc.rpc_mut().take_last_error()
+        {
+            return Some(d);
+        }
+        if let Some((svc, _, _, _)) = self.fb_svc.as_mut()
+            && let Some(d) = svc.rpc_mut().take_last_error()
+        {
+            return Some(d);
+        }
+        if let Some((svc, _, _)) = self.vault_svc.as_mut()
+            && let Some(d) = svc.rpc_mut().take_last_error()
+        {
+            return Some(d);
+        }
+        None
+    }
 }

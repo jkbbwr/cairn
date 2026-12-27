@@ -12,8 +12,13 @@
 #[cfg(feature = "alloc")]
 use alloc::collections::VecDeque;
 
+#[cfg(feature = "alloc")]
+use cairn_abi::{ErrorDetail, ErrorSubsys};
 use cairn_abi::{ActiveBitmap, CapId, Cqe, RingConsumer, RingProducer, Sqe, cqe_flags, enter_flags, errno};
 use cairn_rt::{ACTIVE_BITMAP_WORDS, InflightSlotSet, SlabView, SystemRing, UserBootstrap, ring_enter};
+
+#[cfg(feature = "alloc")]
+use crate::error::CairnError;
 
 /// Default high-bit tag applied to client `OP_DOORBELL_RING` `user_data` values when no
 /// external `sys_ud` counter is supplied.
@@ -107,6 +112,8 @@ pub struct RpcClient {
     max_wait_iters: u32,
     #[cfg(feature = "alloc")]
     pending_cqes: VecDeque<Cqe>,
+    #[cfg(feature = "alloc")]
+    last_error: Option<ErrorDetail>,
     #[cfg(not(feature = "alloc"))]
     pending_cqes: [Option<Cqe>; MAX_PENDING_CQES_NO_ALLOC],
 }
@@ -125,8 +132,74 @@ impl RpcClient {
             max_wait_iters: DEFAULT_RPC_MAX_WAIT_ITERS,
             #[cfg(feature = "alloc")]
             pending_cqes: VecDeque::new(),
+            #[cfg(feature = "alloc")]
+            last_error: None,
             #[cfg(not(feature = "alloc"))]
             pending_cqes: [None; MAX_PENDING_CQES_NO_ALLOC],
+        }
+    }
+
+    /// Returns the structured [`ErrorDetail`] decoded from the most recent error CQE carrying
+    /// `cqe_flags::ERROR_DETAIL`, if any.
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub fn last_error(&self) -> Option<&ErrorDetail> {
+        self.last_error.as_ref()
+    }
+
+    /// Takes and clears the most recently decoded structured [`ErrorDetail`].
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub fn take_last_error(&mut self) -> Option<ErrorDetail> {
+        self.last_error.take()
+    }
+
+    /// Decodes a slab-backed [`ErrorDetail`] attached to `cqe` when `cqe_flags::ERROR_DETAIL`
+    /// and `cqe_flags::SLAB` are both set.
+    #[cfg(feature = "alloc")]
+    pub fn decode_error_detail(&self, cqe: &Cqe) -> Option<ErrorDetail> {
+        if (cqe.flags & cqe_flags::ERROR_DETAIL) == 0 || (cqe.flags & cqe_flags::SLAB) == 0 {
+            return None;
+        }
+        if cqe.slab_slot() != self.slab.slab_slot() || cqe.slab_gen() != self.slab.slab_gen() {
+            return None;
+        }
+        let len = cqe.slab_extra();
+        if len == 0 {
+            return None;
+        }
+        let slice = self.slab.slot_slice(cqe.slot_idx(), 0, len)?;
+        ErrorDetail::decode(slice)
+    }
+
+    /// Converts an error [`Cqe`] into a structured [`CairnError`], automatically decoding
+    /// [`ErrorDetail`] from the shared `BufferSlab` when `cqe_flags::ERROR_DETAIL` is set
+    /// and synthesizing a clean `(subsys, cqe.result)` error otherwise.
+    #[cfg(feature = "alloc")]
+    pub fn decode_cairn_error(&self, subsys: ErrorSubsys, cqe: &Cqe) -> CairnError {
+        match self.decode_error_detail(cqe) {
+            Some(detail) => CairnError::new(detail),
+            None => CairnError::from_errno(subsys, cqe.result),
+        }
+    }
+
+    /// Submits `sqe` and returns `Ok(cqe)` if `cqe.result >= 0`, or automatically decodes a
+    /// structured [`CairnError`] (using slab `ErrorDetail` when present, else synthesizing
+    /// from `(subsys, cqe.result)`).
+    #[cfg(feature = "alloc")]
+    pub fn submit_sqe_checked<S: SysRingOps + ?Sized>(
+        &mut self,
+        sys: &mut S,
+        subsys: ErrorSubsys,
+        sqe: Sqe,
+    ) -> Result<Cqe, CairnError> {
+        let cqe = self
+            .submit_sqe(sys, sqe)
+            .map_err(|e| CairnError::from_errno(subsys, e))?;
+        if cqe.result < 0 {
+            Err(self.decode_cairn_error(subsys, &cqe))
+        } else {
+            Ok(cqe)
         }
     }
 
@@ -458,7 +531,16 @@ impl RpcClient {
         sys: &mut S,
         sqe: Sqe,
     ) -> Result<Cqe, i64> {
-        self.submit_sqe_inner(sys, None, sqe)
+        let cqe = self.submit_sqe_inner(sys, None, sqe)?;
+        #[cfg(feature = "alloc")]
+        {
+            if cqe.result < 0 && (cqe.flags & cqe_flags::ERROR_DETAIL) != 0 {
+                self.last_error = self.decode_error_detail(&cqe);
+            } else {
+                self.last_error = None;
+            }
+        }
+        Ok(cqe)
     }
 
     /// Allocates a `user_data` token, submits `(opcode, flags, cap_slot, args)`, rings the
@@ -735,6 +817,48 @@ impl RpcServer {
             dst[..n].copy_from_slice(&desc[..n]);
             n
         })
+    }
+
+    /// Encodes a structured [`ErrorDetail`] into shared `BufferSlab` slot `slot_idx` and
+    /// builds a backwards-compatible negative-errno [`Cqe`] carrying
+    /// `cqe_flags::SLAB | cqe_flags::ERROR_DETAIL`.
+    ///
+    /// Falls back gracefully to `Cqe::simple(user_data, detail.errno, 0)` if `slot_idx` is
+    /// out of range or too small for the encoded diagnostic.
+    #[cfg(feature = "alloc")]
+    pub fn reply_error_detail(&mut self, user_data: u64, slot_idx: u32, detail: &ErrorDetail) -> Cqe {
+        Self::reply_error_detail_on_slab(&mut self.slab, user_data, slot_idx, detail)
+    }
+
+    /// Static variant of [`Self::reply_error_detail`] operating directly on a [`SlabView`].
+    #[cfg(feature = "alloc")]
+    pub fn reply_error_detail_on_slab(
+        slab: &mut SlabView,
+        user_data: u64,
+        slot_idx: u32,
+        detail: &ErrorDetail,
+    ) -> Cqe {
+        let encoded = detail.encode_vec();
+        let errno_val = if detail.errno < 0 {
+            detail.errno
+        } else {
+            detail.kind.default_errno()
+        };
+        if encoded.len() <= (slab.slot_size() as usize)
+            && slab.write_from(slot_idx, 0, &encoded)
+        {
+            Cqe::slab(
+                user_data,
+                errno_val,
+                cqe_flags::ERROR_DETAIL,
+                slab.slab_slot(),
+                slab.slab_gen(),
+                slot_idx,
+                encoded.len() as u32,
+            )
+        } else {
+            Cqe::simple(user_data, errno_val, 0)
+        }
     }
 
     /// Pushes `cqe` onto the peer CQ, flushing and yielding until space is available.
@@ -1174,5 +1298,116 @@ mod tests {
         let c2 = client.wait_for_cqe(&mut sys, 200).expect("ud=200");
         assert_eq!(c2.result, 2222);
         assert_eq!(client.pending_cqe_count(), 0);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn error_detail_roundtrips_over_spsc_rings_with_rights_diff_and_causal_chain() {
+        use cairn_abi::{ErrorDetail, ErrorKind, ErrorSubsys};
+
+        const OP_RICH_ERR: u16 = 0x0041;
+        const OP_PLAIN_ERR: u16 = 0x0042;
+        const RESP_SLOT: u32 = 1;
+
+        let mut sys_backing = RingBacking::new();
+        let (sys_prod, _sys_cons) = sys_backing.split();
+        let mut sys = SystemRing::new(sys_prod);
+
+        let mut peer_backing = RingBacking::new();
+        let (peer_prod, peer_cons) = peer_backing.split();
+
+        let mut slab_mem = alloc::vec![0u8; 4096 * 4];
+        let slab_addr = slab_mem.as_mut_ptr() as usize;
+        let client_slab = unsafe { SlabView::new(slab_addr as *mut u8, 3, 1, 4096, 4) };
+
+        let mut client = RpcClient::new(peer_prod, client_slab, CapId::INVALID);
+
+        let expected = ErrorDetail::new(
+            ErrorSubsys::Audio,
+            ErrorKind::CapMissingRight,
+            errno::ERR_PERM,
+            "capture stream denied on PLAY-only channel",
+        )
+        .with_subject("mic-in")
+        .with_rights(1 << 1, 1 << 0)
+        .with_hint("attach to audio-svc with audio_rights::CAPTURE")
+        .with_cause(
+            ErrorDetail::new(
+                ErrorSubsys::Cdt,
+                ErrorKind::CapDenied,
+                errno::ERR_PERM,
+                "attenuated endpoint lacks CAPTURE bit",
+            )
+            .with_subject("@11"),
+        );
+
+        let srv_expected = expected.clone();
+        let srv_thread = std::thread::spawn(move || {
+            let server_slab = unsafe { SlabView::new(slab_addr as *mut u8, 3, 1, 4096, 4) };
+            let mut server = RpcServer::new(peer_cons, server_slab, CapId::INVALID, 1);
+            let mut served = 0u32;
+            while served < 2 {
+                let (batch, len) = server.poll_batch::<4>(|_| false, |_, _, _| errno::OK);
+                if len == 0 {
+                    std::thread::yield_now();
+                    continue;
+                }
+                for &(sqe, _) in &batch[..len] {
+                    let cqe = match sqe.opcode {
+                        OP_RICH_ERR => {
+                            server.reply_error_detail(sqe.user_data, RESP_SLOT, &srv_expected)
+                        }
+                        OP_PLAIN_ERR => Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0),
+                        _ => Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0),
+                    };
+                    server.push_cqe_retry(cqe);
+                    served += 1;
+                }
+                server.peer_mut().commit_sq();
+                server.peer_mut().flush_cq();
+            }
+        });
+
+        // 1. Rich ErrorDetail round-trips over SPSC ring with rights diff & causal chain preserved!
+        let ud1 = client.next_user_data();
+        let rich_err = client
+            .submit_sqe_checked(
+                &mut sys,
+                ErrorSubsys::Audio,
+                Sqe {
+                    opcode: OP_RICH_ERR,
+                    user_data: ud1,
+                    ..Sqe::default()
+                },
+            )
+            .expect_err("OP_RICH_ERR must return structured CairnError");
+        assert_eq!(rich_err.errno(), errno::ERR_PERM);
+        assert_eq!(rich_err.kind(), ErrorKind::CapMissingRight);
+        assert_eq!(rich_err.subsys(), ErrorSubsys::Audio);
+        assert_eq!(rich_err.detail(), &expected);
+        assert_eq!(client.last_error(), Some(&expected));
+        let rendered = alloc::format!("{rich_err}");
+        assert!(rendered.contains("rights: missing CAPTURE (held: PLAY)"));
+        assert!(rendered.contains("caused by: [cdt] capability denied: attenuated endpoint lacks CAPTURE bit (@11)"));
+
+        // 2. Plain legacy Cqe::simple negative errno synthesizes a clean CairnError fallback!
+        let ud2 = client.next_user_data();
+        let plain_err = client
+            .submit_sqe_checked(
+                &mut sys,
+                ErrorSubsys::Store,
+                Sqe {
+                    opcode: OP_PLAIN_ERR,
+                    user_data: ud2,
+                    ..Sqe::default()
+                },
+            )
+            .expect_err("OP_PLAIN_ERR must synthesize CairnError");
+        assert_eq!(plain_err.errno(), errno::ERR_BUSY);
+        assert_eq!(plain_err.kind(), ErrorKind::Busy);
+        assert_eq!(plain_err.subsys(), ErrorSubsys::Store);
+        assert_eq!(client.last_error(), None);
+
+        srv_thread.join().expect("server thread cleanly joined");
     }
 }

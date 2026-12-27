@@ -935,6 +935,18 @@ impl FbServiceClient {
         self.endpoint
     }
 
+    /// Shared reference to the underlying [`RpcClient`].
+    #[inline]
+    pub const fn rpc(&self) -> &RpcClient {
+        &self.rpc
+    }
+
+    /// Mutable reference to the underlying [`RpcClient`].
+    #[inline]
+    pub fn rpc_mut(&mut self) -> &mut RpcClient {
+        &mut self.rpc
+    }
+
     /// Constructs an [`FbServiceClient`] from a producer domain's [`UserBootstrap`] descriptor.
     ///
     /// # Safety

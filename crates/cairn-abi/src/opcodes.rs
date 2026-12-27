@@ -250,6 +250,10 @@ pub mod cqe_flags {
     /// CQE is a foreign-ABI syscall trap notification from a supervised child domain
     /// (`result = syscall_nr`, `aux32 = child_domain_id`, `aux64 = pc`).
     pub const SYSCALL_TRAP: u32 = 1 << 5;
+    /// When set alongside `SLAB` on a negative `Cqe.result`, the referenced `BufferSlab`
+    /// slice (`slot_idx`, length `slab_extra()`) carries a binary TLV-encoded
+    /// [`ErrorDetail`](crate::error::ErrorDetail) diagnostic payload.
+    pub const ERROR_DETAIL: u32 = 1 << 6;
     /// Fault access modifiers (valid when `FAULT` is set).
     pub const FAULT_READ: u32 = 1 << 8;
     pub const FAULT_WRITE: u32 = 1 << 9;

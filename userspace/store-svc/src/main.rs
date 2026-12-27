@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use core::ptr;
 
-use cairn_abi::{ClockVdsoPage, cap_rights, iommu_kind};
+use cairn_abi::{ClockVdsoPage, ErrorDetail, ErrorKind, ErrorSubsys, cap_rights, iommu_kind};
 use cairn_fs::{BlockDevice, BlockReader, SECTOR_SIZE, VirtioBlkDriver, virtio::DMA_LEN};
 use cairn_rt::{
     CapId, Cqe, PAGE_SIZE, Sqe, SystemRing, UserBootstrap, errno, opcode, sqe_clock_vdso_map,
@@ -663,6 +663,32 @@ fn open_store_backend(sys: &mut SystemRing, next_ud: &mut u64) -> Option<StoreBa
     CairnStore::format(ram).ok().map(StoreBackend::Ram)
 }
 
+fn store_error_cqe(srv: &mut RpcServer, user_data: u64, op: &str, name: &str, code: i64) -> Cqe {
+    let (kind, summary, hint) = match code {
+        ERR_AMBIGUOUS => (
+            ErrorKind::Ambiguous,
+            alloc::format!("{op}: object name matches multiple scopes"),
+            "disambiguate using owner/kind/name or narrow scope via 'use space=...'",
+        ),
+        errno::ERR_PERM => (
+            ErrorKind::CapDenied,
+            alloc::format!("{op}: object is immutably sealed or permission denied"),
+            "sealed objects are immutable; unseal with Admin privilege first",
+        ),
+        errno::ERR_INVAL => (
+            ErrorKind::NotFound,
+            alloc::format!("{op}: object not found"),
+            "run 'store ls' to list available objects in cairn-store",
+        ),
+        _ => (ErrorKind::from_errno(code), alloc::format!("{op} failed"), ""),
+    };
+    let mut detail = ErrorDetail::new(ErrorSubsys::Store, kind, code, summary).with_subject(name);
+    if !hint.is_empty() {
+        detail = detail.with_hint(hint);
+    }
+    srv.reply_error_detail(user_data, STORE_RESP_SLOT_IDX, &detail)
+}
+
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start(boot_ptr: usize) -> ! {
@@ -853,7 +879,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                             Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
                                         }
                                     }
-                                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                    Err(e) => store_error_cqe(srv, sqe.user_data, "get", name, e),
                                 }
                             }
                             None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
@@ -910,7 +936,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                         };
                                         match put_res {
                                             Ok(id) => Cqe::simple(sqe.user_data, id as i64, 0),
-                                            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                            Err(e) => store_error_cqe(srv, sqe.user_data, "put", name, e),
                                         }
                                     }
                                     _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
@@ -1088,20 +1114,22 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                             .slab()
                             .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
                             .map(<[u8]>::to_vec);
-                        let res = match req.as_deref().and_then(decode_name_req) {
+                        let cqe_inner = match req.as_deref().and_then(decode_name_req) {
                             Some(name) => match st.backend.as_mut() {
                                 Some(b) => match b.resolve_id(name).and_then(|id| b.delete(id)) {
                                     Ok(()) => {
                                         st.last_read_cache = None;
-                                        errno::OK
+                                        Cqe::simple(sqe.user_data, errno::OK, 0)
                                     }
-                                    Err(e) => e,
+                                    Err(e) => {
+                                        store_error_cqe(srv, sqe.user_data, "delete", name, e)
+                                    }
                                 },
-                                None => errno::ERR_INVAL,
+                                None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
                             },
-                            None => errno::ERR_INVAL,
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
                         };
-                        Cqe::simple(sqe.user_data, res, 0)
+                        cqe_inner
                     };
                     if err == errno::OK {
                         let _ = srv.release_slot(sqe.slot_idx);
@@ -1121,7 +1149,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                             Some(label) => match st.backend.as_mut() {
                                 Some(b) => match b.snapshot(label) {
                                     Ok(txg) => Cqe::simple(sqe.user_data, txg as i64, 0),
-                                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                    Err(e) => store_error_cqe(srv, sqe.user_data, "snap_create", label, e),
                                 },
                                 None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
                             },
@@ -1222,7 +1250,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                         aux32: grant_id,
                                         aux64: num_pages as u64,
                                     },
-                                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                    Err(e) => store_error_cqe(srv, sqe.user_data, "map_sealed", name, e),
                                 }
                             }
                             None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
@@ -1368,7 +1396,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                                 )
                                             }
                                         }
-                                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                        Err(e) => store_error_cqe(srv, sqe.user_data, "get", name, e),
                                     }
                                 } else {
                                     Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
@@ -1456,7 +1484,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                             }
                                         }
                                     }
-                                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                    Err(e) => store_error_cqe(srv, sqe.user_data, "get", name, e),
                                 }
                             }
                             None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
@@ -1644,7 +1672,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                         };
                                         match put_res {
                                             Ok(id) => Cqe::simple(sqe.user_data, id as i64, 0),
-                                            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                            Err(e) => store_error_cqe(srv, sqe.user_data, "put", name, e),
                                         }
                                     }
                                     _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
@@ -1705,7 +1733,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                             Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
                                         }
                                     }
-                                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                    Err(e) => store_error_cqe(srv, sqe.user_data, "get", name, e),
                                 }
                             }
                             None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
@@ -1767,7 +1795,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                             STORE_RESP_SLOT_IDX,
                                             total_u32,
                                         ),
-                                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                        Err(e) => store_error_cqe(srv, sqe.user_data, "read_chunk", "", e),
                                     },
                                     None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
                                 }

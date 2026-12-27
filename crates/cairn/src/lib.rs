@@ -54,7 +54,10 @@ pub use cairn_std as lowlevel;
 pub use cairn_std::DemandZeroHeap;
 pub use cairn_svc as svc;
 
-pub use error::{Error, ExitCode, Result, Termination, errno_name};
+pub use error::{
+    CairnError, Error, ErrorDetail, ErrorKind, ErrorSubsys, ExitCode, Result, Termination,
+    errno_name,
+};
 pub use std_mod::env::{EnvValue, FromEnv};
 
 /// Print formatted text to Cairn's buffered stdout without a trailing newline.
@@ -99,7 +102,10 @@ macro_rules! eprintln {
 
 /// Common imports for Cairn OS applications (`use cairn::prelude::*;`).
 pub mod prelude {
-    pub use crate::error::{Error, ExitCode, Result, Termination, errno_name};
+    pub use crate::error::{
+        CairnError, Error, ErrorDetail, ErrorKind, ErrorSubsys, ExitCode, Result, Termination,
+        errno_name,
+    };
     pub use crate::lifecycle::{LifecycleEvent, LifecycleState};
     pub use crate::std::alloc::{Box, String, ToString, Vec, VecDeque, format, vec};
     pub use crate::std::cap::{CapId, LaunchGrant, TrustTier, cap_rights};
@@ -139,6 +145,24 @@ mod tests {
             core::result::Result::<(), Error>::Err(exit_err).report(),
             ExitCode(42)
         );
+
+        // Structured CairnError / ErrorDetail integration into cairn::Error.
+        let detail = crate::ErrorDetail::new(
+            crate::ErrorSubsys::Audio,
+            crate::ErrorKind::CapMissingRight,
+            errno::ERR_PERM,
+            "capture denied on PLAY-only channel",
+        )
+        .with_subject("mic0")
+        .with_rights(1 << 1, 1 << 0)
+        .with_hint("attach with audio_rights::CAPTURE");
+        let structured = Error::from(crate::CairnError::new(detail.clone()));
+        assert_eq!(structured.errno(), Some(errno::ERR_PERM));
+        assert_eq!(structured.detail(), Some(&detail));
+        let rendered = alloc::format!("{structured}");
+        assert!(rendered.contains("[audio] missing capability right: capture denied on PLAY-only channel (mic0)"));
+        assert!(rendered.contains("rights: missing CAPTURE (held: PLAY)"));
+        assert!(rendered.contains("hint: attach with audio_rights::CAPTURE"));
     }
 
     #[test]

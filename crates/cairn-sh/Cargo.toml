@@ -5,4 +5,4 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-cairn-abi.workspace = true
+cairn-abi = { workspace = true, features = ["alloc"] }

@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 #[cfg(feature = "alloc")]
-use cairn_abi::Cqe;
+use cairn_abi::{Cqe, ErrorDetail, ErrorKind, ErrorSubsys};
 use cairn_abi::{CapId, RingProducer, Sqe, errno};
 use cairn_rt::{SlabView, UserBootstrap};
 
@@ -639,6 +639,46 @@ impl Drop for VaultEngine {
     fn drop(&mut self) {
         self.lock();
     }
+}
+
+#[cfg(feature = "alloc")]
+fn vault_error_cqe(
+    slab: &mut SlabView,
+    user_data: u64,
+    op: &str,
+    subject: &str,
+    code: i64,
+    is_unlocked: bool,
+) -> Cqe {
+    let (kind, summary, hint) = if !is_unlocked && code == errno::ERR_PERM {
+        (
+            ErrorKind::CapDenied,
+            alloc::format!("{op}: vault is locked"),
+            "unlock vault with a valid passphrase via UNLOCK before accessing keys or secrets",
+        )
+    } else if code == errno::ERR_INVAL {
+        (
+            ErrorKind::NotFound,
+            alloc::format!("{op}: key or secret not found"),
+            "run LIST_KEYS to inspect active vault keys",
+        )
+    } else if code == errno::ERR_PERM {
+        (
+            ErrorKind::CapDenied,
+            alloc::format!("{op}: authentication or permission check failed"),
+            "verify passphrase, AAD tag, or caller privileges",
+        )
+    } else {
+        (ErrorKind::from_errno(code), alloc::format!("{op} failed"), "")
+    };
+    let mut detail = ErrorDetail::new(ErrorSubsys::Vault, kind, code, summary);
+    if !subject.is_empty() {
+        detail = detail.with_subject(subject);
+    }
+    if !hint.is_empty() {
+        detail = detail.with_hint(hint);
+    }
+    crate::rpc::RpcServer::reply_error_detail_on_slab(slab, user_data, VAULT_RESP_SLOT_IDX, &detail)
 }
 
 #[cfg(feature = "alloc")]
@@ -1329,7 +1369,14 @@ impl VaultEngine {
                                         Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
                                     }
                                 }
-                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                Err(e) => vault_error_cqe(
+                                    slab,
+                                    sqe.user_data,
+                                    "sign_ed25519",
+                                    name,
+                                    e,
+                                    self.is_unlocked(),
+                                ),
                             }
                         }
                         None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
@@ -1364,7 +1411,14 @@ impl VaultEngine {
                                         Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
                                     }
                                 }
-                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                Err(e) => vault_error_cqe(
+                                    slab,
+                                    sqe.user_data,
+                                    "ecdh_x25519",
+                                    name,
+                                    e,
+                                    self.is_unlocked(),
+                                ),
                             }
                         }
                         None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
@@ -1448,7 +1502,14 @@ impl VaultEngine {
                                 zeroize_bytes(&mut pt);
                                 cqe
                             }
-                            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                            Err(e) => vault_error_cqe(
+                                slab,
+                                sqe.user_data,
+                                "unseal_secret",
+                                "",
+                                e,
+                                self.is_unlocked(),
+                            ),
                         },
                         None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
                     }

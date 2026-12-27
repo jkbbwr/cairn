@@ -19,8 +19,11 @@ use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 use cairn_rt::{
-    CapId, PAGE_SIZE, Sqe, SystemRing, UserBootstrap, enter_flags, opcode, ring_enter,
+    CapId, NullAlloc, PAGE_SIZE, Sqe, SystemRing, UserBootstrap, enter_flags, opcode, ring_enter,
 };
+
+#[global_allocator]
+static ALLOC: NullAlloc = NullAlloc;
 
 const SMP_PROBE_SUCCESS_MARKER: u64 = 0xCAFE_BABE_0000_0008;
 const SMP_PROBE_FAIL_BASE: u64 = 0xDEAD_BEEF_0000_8000;

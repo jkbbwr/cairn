@@ -224,6 +224,9 @@ impl<H: ShellHost> ShellHost for CaptureHost<'_, H> {
     fn fs_umount(&mut self, target: &str) -> Result<(), i64> {
         self.inner.fs_umount(target)
     }
+    fn last_error_detail(&mut self) -> Option<crate::ErrorDetail> {
+        self.inner.last_error_detail()
+    }
     fn audit_verify(&mut self) -> Result<String, i64> {
         self.inner.audit_verify()
     }

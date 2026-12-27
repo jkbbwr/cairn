@@ -3006,3 +3006,39 @@ fn core_service_commands_audit_time_session_dns_dev_crash() {
         assert!(help.contains(verb), "help missing '{verb}'");
     }
 }
+
+#[test]
+fn structured_error_detail_rendering_and_raw_errno_fallback() {
+    let mut host = MockHost::new();
+    // Raw errno fallback when host has no structured ErrorDetail.
+    assert_eq!(
+        crate::format_shell_error(&mut host, errno::ERR_PERM),
+        "ERR_PERM (-2)"
+    );
+
+    // Rich structured ErrorDetail formatting with rights diff, hint, and causal chain.
+    let detail = crate::ErrorDetail::new(
+        crate::ErrorSubsys::Audio,
+        crate::ErrorKind::CapMissingRight,
+        errno::ERR_PERM,
+        "capture stream denied on PLAY-only channel",
+    )
+    .with_subject("mic0")
+    .with_rights(1 << 1, 1 << 0)
+    .with_hint("attach with audio_rights::CAPTURE")
+    .with_cause(crate::ErrorDetail::new(
+        crate::ErrorSubsys::Cdt,
+        crate::ErrorKind::CapDenied,
+        errno::ERR_PERM,
+        "endpoint attenuated",
+    ));
+    let rendered = crate::format_error_detail(&detail);
+    assert!(rendered.contains("[audio]"));
+    assert!(rendered.contains("missing capability right"));
+    assert!(rendered.contains("mic0"));
+    assert!(rendered.contains("missing CAPTURE"));
+    assert!(rendered.contains("held: PLAY"));
+    assert!(rendered.contains("hint:"));
+    assert!(rendered.contains("caused by:"));
+    assert!(rendered.contains("[cdt]"));
+}

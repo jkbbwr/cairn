@@ -1472,10 +1472,18 @@ fn dispatch_sqe(
                     sqe.slot_idx,
                     0,
                 )
+            } else if !origin.is_supervisor() {
+                let _ = srv.release_slot(sqe.slot_idx);
+                let detail = cairn_abi::ErrorDetail::new(
+                    cairn_abi::ErrorSubsys::Fb,
+                    cairn_abi::ErrorKind::CapDenied,
+                    errno::ERR_PERM,
+                    "PUBLISH_LAUNCHER requires root supervisor channel",
+                )
+                .with_hint("only init supervisor may publish the Start Menu catalog");
+                srv.reply_error_detail(sqe.user_data, sqe.slot_idx, &detail)
             } else {
-                let result = if !origin.is_supervisor() {
-                    errno::ERR_PERM
-                } else if sqe.len == 0 {
+                let result = if sqe.len == 0 {
                     st.compositor.set_launcher_items(Vec::new());
                     0
                 } else {
@@ -1556,22 +1564,28 @@ fn dispatch_sqe(
                     sqe.slot_idx,
                     0,
                 )
+            } else if !origin.can_query_domains() {
+                let _ = srv.release_slot(sqe.slot_idx);
+                let detail = cairn_abi::ErrorDetail::new(
+                    cairn_abi::ErrorSubsys::Fb,
+                    cairn_abi::ErrorKind::CapDenied,
+                    errno::ERR_PERM,
+                    "QUERY_DOMAINS requires TrustTier::System channel",
+                )
+                .with_hint("tag GUI monitor binary with tier=system in cairn-store");
+                srv.reply_error_detail(sqe.user_data, sqe.slot_idx, &detail)
             } else {
-                let result = if !origin.can_query_domains() {
-                    errno::ERR_PERM
-                } else {
-                    match srv.slab_mut().slot_slice_mut(
-                        sqe.slot_idx,
-                        sqe.slab_offset,
-                        sqe.len,
-                    ) {
-                        Some(dst) => {
-                            let n = st.published_domains.len().min(dst.len());
-                            dst[..n].copy_from_slice(&st.published_domains[..n]);
-                            n as i64
-                        }
-                        None => errno::ERR_INVAL,
+                let result = match srv.slab_mut().slot_slice_mut(
+                    sqe.slot_idx,
+                    sqe.slab_offset,
+                    sqe.len,
+                ) {
+                    Some(dst) => {
+                        let n = st.published_domains.len().min(dst.len());
+                        dst[..n].copy_from_slice(&st.published_domains[..n]);
+                        n as i64
                     }
+                    None => errno::ERR_INVAL,
                 };
                 let _ = srv.release_slot(sqe.slot_idx);
                 Cqe::slab(
@@ -2288,8 +2302,23 @@ mod tests {
             pub_launch_sqe,
             errno::OK,
         );
-        assert!(matches!(denied_launch, ServerAction::Reply(c) if c.result == errno::ERR_PERM));
+        match denied_launch {
+            ServerAction::Reply(c) => {
+                assert_eq!(c.result, errno::ERR_PERM);
+                assert_ne!(c.flags & cairn_abi::cqe_flags::ERROR_DETAIL, 0);
+                let raw = srv.slab().slot_slice(c.slot_idx(), 0, c.slab_extra()).unwrap();
+                let detail = cairn_abi::ErrorDetail::decode(raw).expect("fb ErrorDetail");
+                assert_eq!(detail.subsys, cairn_abi::ErrorSubsys::Fb);
+                assert_eq!(detail.kind, cairn_abi::ErrorKind::CapDenied);
+            }
+            _ => panic!("expected Reply for denied PUBLISH_LAUNCHER"),
+        }
 
+        // Re-populate slot 0 with the supervisor's launcher catalog (separate client slab in production).
+        let _ = {
+            let dst = srv.slab_mut().slot_slice_mut(0, 0, 4096).unwrap();
+            cairn_svc::fb::encode_fb_launcher_entries(&launcher_entries, dst).unwrap()
+        };
         assert_eq!(
             prepare_fb_sqe(&pub_launch_sqe, &slab_copy, srv.inflight_mut()),
             errno::OK

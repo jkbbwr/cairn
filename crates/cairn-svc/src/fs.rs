@@ -23,7 +23,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use cairn_abi::{CapId, Cqe, RingProducer, Sqe, errno};
+use cairn_abi::{CapId, Cqe, ErrorDetail, ErrorKind, ErrorSubsys, RingProducer, Sqe, errno};
 use cairn_ext4::Ext4Volume;
 use cairn_fs::{BlockDevice, DirCap, DirRights, MountFs, MountTable, VfsDirEntry, VfsStat};
 use cairn_rt::{InflightSlotSet, SlabView, UserBootstrap};
@@ -1067,6 +1067,46 @@ impl Default for FsRouter {
     }
 }
 
+fn fs_error_detail(op: &str, path: &str, code: i64) -> ErrorDetail {
+    let (kind, summary, hint) = match code {
+        errno::ERR_PERM => (
+            ErrorKind::CapDenied,
+            alloc::format!("{op}: directory capability lacks required permission"),
+            "check mount rights (ro vs rw) or attenuate DirCap with required rights",
+        ),
+        errno::ERR_BADCAP => (
+            ErrorKind::CapDenied,
+            alloc::format!("{op}: invalid or unknown DirCap handle"),
+            "mint a valid DirCap via MINT_DIR_CAP",
+        ),
+        errno::ERR_REVOKED => (
+            ErrorKind::CapRevoked,
+            alloc::format!("{op}: DirCap was revoked (or underlying mount unmounted)"),
+            "re-acquire a DirCap after remounting the target path",
+        ),
+        errno::ERR_INVAL => (
+            ErrorKind::NotFound,
+            alloc::format!("{op}: path not found or invalid"),
+            "run 'ls' or 'mounts' to inspect available paths",
+        ),
+        errno::ERR_OVERFLOW => (
+            ErrorKind::InvalidArg,
+            alloc::format!("{op}: payload exceeds slab/buffer limit"),
+            "use chunked streaming WRITE_BEGIN/WRITE_CHUNK/WRITE_COMMIT for large writes",
+        ),
+        _ => (
+            ErrorKind::from_errno(code),
+            alloc::format!("{op} failed"),
+            "",
+        ),
+    };
+    let mut d = ErrorDetail::new(ErrorSubsys::Fs, kind, code, summary).with_subject(path);
+    if !hint.is_empty() {
+        d = d.with_hint(hint);
+    }
+    d
+}
+
 impl FsRouter {
     /// Creates an empty [`FsRouter`] with no mounts and no minted capabilities.
     pub fn new() -> Self {
@@ -1548,7 +1588,11 @@ impl FsRouter {
                                         }
                                     }
                                 }
-                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                Err(e) => srv.reply_error_detail(
+                                    sqe.user_data,
+                                    FS_RESP_SLOT_IDX,
+                                    &fs_error_detail("list_dir", rel_path, e),
+                                ),
                             }
                         }
                         None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
@@ -1590,7 +1634,11 @@ impl FsRouter {
                                     Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
                                 }
                             }
-                            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                            Err(e) => srv.reply_error_detail(
+                                sqe.user_data,
+                                FS_RESP_SLOT_IDX,
+                                &fs_error_detail("stat", rel_path, e),
+                            ),
                         },
                         None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
                     }
@@ -1643,7 +1691,11 @@ impl FsRouter {
                                         Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
                                     }
                                 }
-                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                Err(e) => srv.reply_error_detail(
+                                    sqe.user_data,
+                                    FS_RESP_SLOT_IDX,
+                                    &fs_error_detail("read", rel_path, e),
+                                ),
                             }
                         }
                         None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
@@ -1666,11 +1718,19 @@ impl FsRouter {
                     match req.as_deref().and_then(decode_write_small_req) {
                         Some((cap_id, rel_path, data)) => {
                             if data.len() > FS_WRITE_SMALL_MAX {
-                                Cqe::simple(sqe.user_data, errno::ERR_OVERFLOW, 0)
+                                srv.reply_error_detail(
+                                    sqe.user_data,
+                                    FS_RESP_SLOT_IDX,
+                                    &fs_error_detail("write", rel_path, errno::ERR_OVERFLOW),
+                                )
                             } else {
                                 match self.write_file(cap_id, rel_path, data) {
                                     Ok(()) => Cqe::simple(sqe.user_data, data.len() as i64, 0),
-                                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                    Err(e) => srv.reply_error_detail(
+                                        sqe.user_data,
+                                        FS_RESP_SLOT_IDX,
+                                        &fs_error_detail("write", rel_path, e),
+                                    ),
                                 }
                             }
                         }

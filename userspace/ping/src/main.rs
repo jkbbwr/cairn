@@ -13,9 +13,12 @@
 use core::panic::PanicInfo;
 
 use cairn_rt::{
-    ACTIVE_BITMAP_WORDS, CapId, InflightSlotSet, Sqe, SystemRing, UserBootstrap, cap_rights,
-    cqe_flags, enter_flags, ring_enter,
+    ACTIVE_BITMAP_WORDS, CapId, InflightSlotSet, NullAlloc, Sqe, SystemRing, UserBootstrap,
+    cap_rights, cqe_flags, enter_flags, ring_enter,
 };
+
+#[global_allocator]
+static ALLOC: NullAlloc = NullAlloc;
 
 const MSG_COUNT: usize = 8;
 const PAYLOAD_LEN: u32 = 64;

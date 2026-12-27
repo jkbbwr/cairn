@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = ["alloc"]
-alloc = ["dep:cairn-audio", "dep:cairn-crypto", "dep:cairn-ext4", "dep:cairn-fs", "dep:cairn-net", "dep:cairn-store"]
+alloc = ["cairn-abi/alloc", "dep:cairn-audio", "dep:cairn-crypto", "dep:cairn-ext4", "dep:cairn-fs", "dep:cairn-net", "dep:cairn-store"]
 
 [dependencies]
 cairn-abi.workspace = true

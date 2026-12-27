@@ -7,7 +7,7 @@ use core::fmt::Write;
 use cairn_abi::errno;
 
 use crate::highlight::{BOLD_CYAN, BOLD_GREEN, BOLD_RED, BOLD_WHITE, DIM_GRAY, RESET};
-use crate::{ShellHost, ShellPrivilege, errno_name, iommu_kind_name};
+use crate::{ShellHost, ShellPrivilege, errno_name, format_shell_error, iommu_kind_name};
 
 use super::util_cmds::{is_fs_target, resolve_path};
 use super::{
@@ -114,10 +114,8 @@ pub(super) fn cmd_fs_ls<H: ShellHost>(host: &mut H, path: &str) -> i64 {
             0
         }
         Err(e) => {
-            host.write_err(&format!(
-                "{BOLD_RED}ls:{RESET} '{path}' failed: {} ({e})\n",
-                errno_name(e)
-            ));
+            let msg = format_shell_error(host, e);
+            host.write_err(&format!("{BOLD_RED}ls:{RESET} '{path}' failed: {msg}\n"));
             1
         }
     }

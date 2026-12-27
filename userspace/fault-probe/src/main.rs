@@ -15,7 +15,10 @@ use core::panic::PanicInfo;
 use core::ptr;
 
 use cairn_abi::opcode;
-use cairn_rt::{CapId, Sqe, SystemRing, UserBootstrap, enter_flags, ring_enter};
+use cairn_rt::{CapId, NullAlloc, Sqe, SystemRing, UserBootstrap, enter_flags, ring_enter};
+
+#[global_allocator]
+static ALLOC: NullAlloc = NullAlloc;
 
 const ANON_VA: usize = 0x0000_0000_0500_0000;
 const ANON_LEN: u64 = 4096;

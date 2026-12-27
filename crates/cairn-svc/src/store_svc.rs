@@ -729,6 +729,18 @@ impl StoreServiceClient {
         Some(Self { rpc })
     }
 
+    /// Shared reference to the underlying [`RpcClient`].
+    #[inline]
+    pub const fn rpc(&self) -> &RpcClient {
+        &self.rpc
+    }
+
+    /// Mutable reference to the underlying [`RpcClient`].
+    #[inline]
+    pub fn rpc_mut(&mut self) -> &mut RpcClient {
+        &mut self.rpc
+    }
+
     /// Queries volume metadata and sealed-map cache telemetry (`store_svc_op::INFO`).
     pub fn info(&mut self, sys: &mut SystemRing) -> Result<StoreSvcInfo, i64> {
         if (self.rpc.slab().slot_size() as usize) < STORE_INFO_SIZE {

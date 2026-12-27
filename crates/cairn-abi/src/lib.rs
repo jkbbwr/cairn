@@ -1,9 +1,12 @@
 #![no_std]
 
+#[cfg(any(feature = "alloc", test))]
+extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
 pub mod bitmap;
+pub mod error;
 pub mod kmsg;
 pub mod opcodes;
 pub mod ring;
@@ -11,6 +14,12 @@ pub mod telemetry;
 pub mod vdso;
 
 pub use bitmap::ActiveBitmap;
+pub use error::{
+    ERROR_DETAIL_HDR_LEN, ERROR_DETAIL_MAGIC, ERROR_DETAIL_MAX_DEPTH, ERROR_DETAIL_VERSION,
+    ErrorKind, ErrorSubsys,
+};
+#[cfg(any(feature = "alloc", test))]
+pub use error::{ErrorDetail, format_rights_bits};
 pub use kmsg::{
     CpuTelemetry, KMSG_SLOTS, KernelLogEntry, KernelLogPage, MAX_TELEMETRY_CPUS,
     SystemTelemetryPage, cpu_role, kmsg_level, kmsg_subsys,

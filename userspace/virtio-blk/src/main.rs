@@ -22,7 +22,10 @@ use core::ptr;
 use core::sync::atomic::{Ordering, fence};
 
 use cairn_abi::{errno, iommu_kind, opcode, pci_query};
-use cairn_rt::{CapId, Cqe, Sqe, SystemRing, UserBootstrap, enter_flags, ring_enter};
+use cairn_rt::{CapId, Cqe, NullAlloc, Sqe, SystemRing, UserBootstrap, enter_flags, ring_enter};
+
+#[global_allocator]
+static ALLOC: NullAlloc = NullAlloc;
 
 const BAR_MAP_VA: u64 = 0x0000_0000_0700_0000;
 const BAR_MAP_STRIDE: u64 = 0x0000_0000_0010_0000;

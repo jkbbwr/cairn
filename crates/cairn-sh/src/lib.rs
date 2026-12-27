@@ -15,8 +15,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub use cairn_abi::{
-    CapId, FlightRecord, TrustTier, cap_rights, cpu_role, errno, flight_event, iommu_kind,
-    kmsg_level, kmsg_subsys,
+    CapId, ErrorDetail, ErrorKind, ErrorSubsys, FlightRecord, TrustTier, cap_rights, cpu_role,
+    errno, flight_event, format_rights_bits, iommu_kind, kmsg_level, kmsg_subsys,
 };
 
 pub mod boottree;
@@ -771,6 +771,15 @@ pub trait ShellHost {
     fn trigger_topple(&mut self, _mode: u32) -> Result<(), i64> {
         Err(errno::ERR_PERM)
     }
+
+    /// Optional structured [`ErrorDetail`] from the most recent service RPC failure.
+    ///
+    /// Hosts backed by out-of-process services override this so `cairn-sh` prints rich
+    /// diagnostics (subsystem, capability rights diffs, hints, and causal chains), falling
+    /// back cleanly to [`errno_name`] when `None`.
+    fn last_error_detail(&mut self) -> Option<ErrorDetail> {
+        None
+    }
 }
 
 /// Human-readable hardware IOMMU backend name.
@@ -873,6 +882,54 @@ pub fn flight_event_name(kind: u16) -> &'static str {
         flight_event::CAP_REVOKE => "CAP_REVOKE",
         _ => "UNKNOWN",
     }
+}
+
+/// Formats a structured [`ErrorDetail`] with crisp ANSI styling for interactive `cairn-sh`
+/// error output (subsystem badge, summary, subject, capability rights diff, hint, and
+/// recursive causal chain).
+pub fn format_error_detail(detail: &ErrorDetail) -> String {
+    use core::fmt::Write;
+    use crate::highlight::{BOLD_CYAN, BOLD_RED, DIM_GRAY, RESET, YELLOW};
+
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "{BOLD_RED}[{}]{RESET} {}",
+        detail.subsys, detail.kind
+    );
+    if !detail.summary.is_empty() && detail.summary != detail.kind.as_str() {
+        let _ = write!(out, ": {}", detail.summary);
+    }
+    if !detail.subject.is_empty() {
+        let _ = write!(out, " {DIM_GRAY}({}){RESET}", detail.subject);
+    }
+    if detail.missing_rights != 0 || detail.held_rights != 0 {
+        let _ = write!(
+            out,
+            "\n  {YELLOW}rights:{RESET} missing {} {DIM_GRAY}(held: {}){RESET}",
+            format_rights_bits(detail.subsys, detail.missing_rights),
+            format_rights_bits(detail.subsys, detail.held_rights),
+        );
+    }
+    if !detail.hint.is_empty() {
+        let _ = write!(out, "\n  {BOLD_CYAN}hint:{RESET} {}", detail.hint);
+    }
+    if let Some(ref cause) = detail.cause {
+        let _ = write!(out, "\n  {DIM_GRAY}caused by:{RESET} {}", format_error_detail(cause));
+    }
+    out
+}
+
+/// Formats a service or kernel error for `cairn-sh`: prefers structured [`ErrorDetail`] from
+/// [`ShellHost::last_error_detail`] when available and matching `code`, falling back to
+/// `errno_name(code)` for flat kernel errnos.
+pub fn format_shell_error<H: ShellHost>(host: &mut H, code: i64) -> String {
+    if let Some(detail) = host.last_error_detail()
+        && detail.errno == code
+    {
+        return format_error_detail(&detail);
+    }
+    alloc::format!("{} ({code})", errno_name(code))
 }
 
 /// Human-readable Cairn ABI errno label.

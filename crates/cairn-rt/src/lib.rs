@@ -7,7 +7,22 @@
 //! mapped `BufferSlab` memory, and a private `InflightSlotSet` bitset for consumer-side
 //! anti-duplicate-slot enforcement (§3.3).
 
+use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::NonNull;
+
+/// Zero-overhead fail-closed [`GlobalAlloc`] for minimal no-heap bare-metal probe domains
+/// that link against workspace crates with unified `alloc` features.
+pub struct NullAlloc;
+
+unsafe impl GlobalAlloc for NullAlloc {
+    #[inline]
+    unsafe fn alloc(&self, _layout: Layout) -> *mut u8 {
+        core::ptr::null_mut()
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+}
 
 pub use cairn_abi::{
     ActiveBitmap, CapId, ClockVdsoPage, ConsumerControl, Cqe, PAGE_SIZE, ProducerControl,

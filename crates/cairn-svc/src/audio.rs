@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use cairn_abi::{CapId, Cqe, RingProducer, Sqe, cap_rights, errno, iommu_kind, opcode};
+use cairn_abi::{CapId, Cqe, ErrorDetail, ErrorKind, ErrorSubsys, RingProducer, Sqe, cap_rights, errno, iommu_kind, opcode};
 use cairn_audio::{
     AudioMixer, AudioStreamDir, MIXER_CHANNELS, MIXER_SAMPLE_RATE, PcmFormat, SampleFormat,
     StreamId, StreamInfo, generate_chime_s16, generate_chord_s16, generate_melody_s16,
@@ -366,7 +366,25 @@ impl AudioRouter {
                                 AudioStreamDir::Capture => audio_rights::CAPTURE,
                             };
                             if (eff_rights & needed_right) == 0 {
-                                Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+                                let hint = if dir == AudioStreamDir::Capture {
+                                    "channel is attenuated without CAPTURE right; attach with audio_rights::CAPTURE to record"
+                                } else {
+                                    "channel lacks PLAY right; attach with audio_rights::PLAY to play audio"
+                                };
+                                let detail = ErrorDetail::new(
+                                    ErrorSubsys::Audio,
+                                    ErrorKind::CapMissingRight,
+                                    errno::ERR_PERM,
+                                    if dir == AudioStreamDir::Capture {
+                                        "capture stream denied on PLAY-only channel"
+                                    } else {
+                                        "playback stream denied without PLAY right"
+                                    },
+                                )
+                                .with_subject(label)
+                                .with_rights(needed_right, eff_rights)
+                                .with_hint(hint);
+                                srv.reply_error_detail(sqe.user_data, AUDIO_RESP_SLOT_IDX, &detail)
                             } else {
                                 let fmt = PcmFormat {
                                     sample_rate,
@@ -392,7 +410,15 @@ impl AudioRouter {
                 let cqe = if acquire_err != errno::OK {
                     Cqe::simple(sqe.user_data, acquire_err, 0)
                 } else if (channel_rights & audio_rights::PLAY) == 0 {
-                    Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+                    let detail = ErrorDetail::new(
+                        ErrorSubsys::Audio,
+                        ErrorKind::CapMissingRight,
+                        errno::ERR_PERM,
+                        "PCM write denied without PLAY right",
+                    )
+                    .with_rights(audio_rights::PLAY, channel_rights)
+                    .with_hint("attach to audio-svc with audio_rights::PLAY");
+                    srv.reply_error_detail(sqe.user_data, AUDIO_RESP_SLOT_IDX, &detail)
                 } else {
                     let sid = sqe.args[0] as StreamId;
                     let data = srv
@@ -415,7 +441,19 @@ impl AudioRouter {
 
             audio_op::STREAM_READ => {
                 if (channel_rights & audio_rights::CAPTURE) == 0 {
-                    return ServerAction::Reply(Cqe::simple(sqe.user_data, errno::ERR_PERM, 0));
+                    let detail = ErrorDetail::new(
+                        ErrorSubsys::Audio,
+                        ErrorKind::CapMissingRight,
+                        errno::ERR_PERM,
+                        "PCM capture read denied without CAPTURE right",
+                    )
+                    .with_rights(audio_rights::CAPTURE, channel_rights)
+                    .with_hint("channel is PLAY-only; request audio_rights::CAPTURE to record");
+                    return ServerAction::Reply(srv.reply_error_detail(
+                        sqe.user_data,
+                        AUDIO_RESP_SLOT_IDX,
+                        &detail,
+                    ));
                 }
                 let sid = sqe.args[0] as StreamId;
                 let max_len = if sqe.args[1] == 0 {
@@ -650,6 +688,16 @@ impl AudioServiceClient {
             rpc: RpcClient::new(ring, slab, doorbell).with_doorbell_tag(SYS_DOORBELL_UD_TAG),
             endpoint,
         }
+    }
+
+    #[inline]
+    pub const fn rpc(&self) -> &RpcClient {
+        &self.rpc
+    }
+
+    #[inline]
+    pub fn rpc_mut(&mut self) -> &mut RpcClient {
+        &mut self.rpc
     }
 
     pub fn info(&mut self, sys: &mut SystemRing) -> Result<AudioInfo, i64> {
@@ -1090,5 +1138,85 @@ mod tests {
         let len = w.finish();
         let mut r = WireReader::new(&buf[..len]);
         assert_eq!(decode_stream_info(&mut r), Some(s));
+    }
+
+    #[test]
+    fn play_only_client_capture_attempt_returns_structured_cap_missing_right() {
+        use core::ptr::NonNull;
+        use cairn_abi::{ConsumerControl, ProducerControl, RingConsumer, cqe_flags};
+        use crate::rpc::RpcServer;
+
+        const RING_LEN: u32 = 8;
+        let mut prod_ctrl = ProducerControl::new();
+        let mut cons_ctrl = ConsumerControl::new();
+        let mut sq = [Sqe::default(); RING_LEN as usize];
+        let mut cq = [Cqe::default(); RING_LEN as usize];
+        let mut slab_mem = [0u8; 4096 * 4];
+
+        let peer_cons = unsafe {
+            RingConsumer::new(
+                NonNull::new_unchecked(&mut prod_ctrl),
+                NonNull::new_unchecked(&mut cons_ctrl),
+                NonNull::new_unchecked(sq.as_mut_ptr()),
+                RING_LEN,
+                NonNull::new_unchecked(cq.as_mut_ptr()),
+                RING_LEN,
+            )
+        };
+        let slab = unsafe { SlabView::new(slab_mem.as_mut_ptr(), 2, 1, 4096, 4) };
+        let mut srv = RpcServer::new(peer_cons, slab, CapId::INVALID, 1);
+        let mut router = AudioRouter::new();
+        let hw = AudioHwStatus {
+            backend_kind: audio_backend::INTEL_HDA,
+            iommu_kind: iommu_kind::ARM_SMMUV3,
+            codec_vendor_id: 0x1AF4_0012,
+            has_input: true,
+            lpib_out: 0,
+            lpib_in: 0,
+        };
+
+        // Write stream label "mic-spy" into slab slot 0.
+        let label = b"mic-spy";
+        assert!(srv.slab_mut().write_from(AUDIO_REQ_SLOT_IDX, 0, label));
+        let packed = (AudioStreamDir::Capture as u64)
+            | ((SampleFormat::S16Le as u64) << 8)
+            | (2u64 << 16)
+            | (80u64 << 24);
+        let sqe = Sqe {
+            opcode: audio_op::STREAM_OPEN,
+            user_data: 42,
+            slab_slot: 2,
+            slab_gen: 1,
+            slot_idx: AUDIO_REQ_SLOT_IDX,
+            slab_offset: 0,
+            len: label.len() as u32,
+            args: [packed, 48_000, 0, 0],
+            ..Sqe::default()
+        };
+        let slab_copy = *srv.slab();
+        let acq = AudioRouter::prepare_sqe(&sqe, &slab_copy, srv.inflight_mut());
+        assert_eq!(acq, errno::OK);
+
+        // Client channel has PLAY-only rights (`audio_rights::PLAY`), tries Capture!
+        let act = router.handle_sqe(&mut srv, &sqe, acq, 1, audio_rights::PLAY, hw);
+        let ServerAction::Reply(cqe) = act else {
+            panic!("expected Reply");
+        };
+        assert_eq!(cqe.result, errno::ERR_PERM);
+        assert_ne!(cqe.flags & cqe_flags::ERROR_DETAIL, 0);
+        assert_ne!(cqe.flags & cqe_flags::SLAB, 0);
+
+        let raw_len = cqe.slab_extra();
+        let raw = srv.slab().slot_slice(cqe.slot_idx(), 0, raw_len).unwrap();
+        let detail = ErrorDetail::decode(raw).expect("decode ErrorDetail");
+        assert_eq!(detail.subsys, ErrorSubsys::Audio);
+        assert_eq!(detail.kind, ErrorKind::CapMissingRight);
+        assert_eq!(detail.errno, errno::ERR_PERM);
+        assert_eq!(detail.missing_rights, audio_rights::CAPTURE);
+        assert_eq!(detail.held_rights, audio_rights::PLAY);
+        assert_eq!(detail.subject, "mic-spy");
+        let rendered = alloc::format!("{detail}");
+        assert!(rendered.contains("rights: missing CAPTURE (held: PLAY)"));
+        assert!(rendered.contains("hint:"));
     }
 }

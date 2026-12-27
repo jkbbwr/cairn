@@ -49,6 +49,8 @@ pub mod crash;
 pub mod dev;
 #[cfg(feature = "alloc")]
 pub mod dns;
+#[cfg(feature = "alloc")]
+pub mod error;
 pub mod fb;
 #[cfg(feature = "alloc")]
 pub mod fs;
@@ -146,3 +148,8 @@ pub use wg::{
     wg_base64_encode_32, wg_base64_encode_string, wg_error_to_errno, wg_op,
 };
 pub use wire::{TextWriter, WireReader, WireWriter};
+#[cfg(feature = "alloc")]
+pub use error::CairnError;
+pub use cairn_abi::{ErrorKind, ErrorSubsys};
+#[cfg(feature = "alloc")]
+pub use cairn_abi::{ErrorDetail, format_rights_bits};

@@ -11,7 +11,7 @@ use crate::highlight::{
     BOLD_CYAN, BOLD_GREEN, BOLD_MAGENTA, BOLD_RED, BOLD_WHITE, CYAN, DIM_GRAY, MAGENTA, RESET,
     YELLOW, split_kv_token,
 };
-use crate::{ShellHost, ShellPrivilege, ShellStoreObj, errno_name};
+use crate::{ShellHost, ShellPrivilege, ShellStoreObj, errno_name, format_shell_error};
 
 use super::util_cmds::resolve_path;
 use super::{
@@ -451,10 +451,8 @@ fn fetch_scoped_store_object<H: ShellHost>(
                     0
                 }
                 Err(e) => {
-                    host.write_err(&format!(
-                        "{BOLD_RED}{verb}:{RESET} '{target}' failed: {} ({e})\n",
-                        errno_name(e)
-                    ));
+                    let msg = format_shell_error(host, e);
+                    host.write_err(&format!("{BOLD_RED}{verb}:{RESET} '{target}' failed: {msg}\n"));
                     1
                 }
             };
@@ -474,10 +472,8 @@ fn fetch_scoped_store_object<H: ShellHost>(
             0
         }
         Err(e) => {
-            host.write_err(&format!(
-                "{BOLD_RED}{verb}:{RESET} '{target}' failed: {} ({e})\n",
-                errno_name(e)
-            ));
+            let msg = format_shell_error(host, e);
+            host.write_err(&format!("{BOLD_RED}{verb}:{RESET} '{target}' failed: {msg}\n"));
             1
         }
     }
