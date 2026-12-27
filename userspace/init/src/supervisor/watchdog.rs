@@ -88,7 +88,7 @@ impl InitShellHost {
                 continue;
             }
 
-            if state == domain_state::FAULTED && alias != "crash0" && alias != "crash-svc" {
+            if state == domain_state::FAULTED && alias != "crash" && alias != "crash-svc" {
                 let runtime_entry = {
                     let sys = self.sys.as_mut().expect("SystemRing missing");
                     inspect_domain_field(sys, &mut self.next_ud, dead_cap, INSPECT_QUERY_ENTRY_VA)
@@ -140,19 +140,19 @@ impl InitShellHost {
                             let tty_dom_id = self
                                 .tracked
                                 .iter()
-                                .find(|d| d.alias == "tty0")
+                                .find(|d| d.alias == "tty")
                                 .map(|d| d.domain_id)
                                 .unwrap_or(0);
                             let store_dom_id = self
                                 .tracked
                                 .iter()
-                                .find(|d| d.alias == "store0" || d.alias == "store")
+                                .find(|d| d.alias == "store")
                                 .map(|d| d.domain_id)
                                 .unwrap_or(0);
                             let net_dom_id = self
                                 .tracked
                                 .iter()
-                                .find(|d| d.alias == "net0")
+                                .find(|d| d.alias == "net")
                                 .map(|d| d.domain_id)
                                 .unwrap_or(0);
                             self.register_core_broker_records(
@@ -163,7 +163,7 @@ impl InitShellHost {
                             );
                             (cap, dom_id, Some(CAP_SHELL_BROKER_QUOTA))
                         })
-                } else if alias == "tty0" {
+                } else if alias == "tty" || alias == "tty-svc" {
                     if let Some((_, old_dom, old_db)) = self.tty.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
@@ -192,7 +192,7 @@ impl InitShellHost {
                     }
                     self.spawn_tty_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SHELL_TTY_QUOTA)))
-                } else if alias == "store0" || alias == "store" {
+                } else if alias == "store" || alias == "store-svc" {
                     if let Some((_, old_dom, old_db)) = self.store_svc.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
@@ -221,7 +221,7 @@ impl InitShellHost {
                     }
                     self.spawn_store_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SHELL_STORE_QUOTA)))
-                } else if alias == "fs0" || alias == "fs-svc" {
+                } else if alias == "fs" || alias == "fs-svc" {
                     if let Some((_, old_dom, old_db, _)) = self.fs_svc.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
@@ -250,7 +250,7 @@ impl InitShellHost {
                     }
                     self.spawn_fs_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_FS_SVC_QUOTA)))
-                } else if alias == "net0" {
+                } else if alias == "net" || alias == "net-svc" {
                     if let Some((_, old_dom, old_db)) = self.net_svc.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
@@ -279,7 +279,7 @@ impl InitShellHost {
                     }
                     self.spawn_net_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SHELL_NET_QUOTA)))
-                } else if alias == "vault0" || alias == "vault-svc" {
+                } else if alias == "vault" || alias == "vault-svc" {
                     if let Some((_, old_dom, old_db)) = self.vault_svc.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
@@ -308,7 +308,7 @@ impl InitShellHost {
                     }
                     self.spawn_vault_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_VAULT_SVC_QUOTA)))
-                } else if alias == "pty0" || alias == "pty-svc" {
+                } else if alias == "pty" || alias == "pty-svc" {
                     if let Some((_, old_dom, old_db)) = self.pty_svc.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
@@ -337,7 +337,7 @@ impl InitShellHost {
                     }
                     self.spawn_pty_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_PTY_SVC_QUOTA)))
-                } else if alias == "usb0" || alias == "usb-svc" {
+                } else if alias == "usb" || alias == "usb-svc" {
                     if let Some((_, old_dom, old_db)) = self.usb_svc.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
@@ -366,7 +366,7 @@ impl InitShellHost {
                     }
                     self.spawn_usb_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_USB_SVC_QUOTA)))
-                } else if alias == "hid0" || alias == "hid-svc" {
+                } else if alias == "hid" || alias == "hid-svc" {
                     if let Some((old_dom, old_ep, client_slot)) = self.hid_svc.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
@@ -390,7 +390,7 @@ impl InitShellHost {
                     }
                     self.spawn_hid_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_HID_SVC_QUOTA)))
-                } else if alias == "fb0" || alias == "fb-svc" {
+                } else if alias == "fb" || alias == "fb-svc" {
                     if let Some((_, old_dom, old_db, _)) = self.fb_svc.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
@@ -419,7 +419,7 @@ impl InitShellHost {
                     }
                     self.spawn_fb_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_FB_SVC_QUOTA)))
-                } else if alias == "time0" || alias == "time-svc" {
+                } else if alias == "time" || alias == "time-svc" {
                     if let Some((_, old_dom, old_db)) = self.time_svc.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
@@ -448,7 +448,7 @@ impl InitShellHost {
                     }
                     self.spawn_time_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_TIME_SVC_QUOTA)))
-                } else if alias == "log0" || alias == "log-svc" {
+                } else if alias == "log" || alias == "log-svc" {
                     if let Some((_, old_dom, old_db)) = self.log_svc.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
@@ -477,7 +477,7 @@ impl InitShellHost {
                     }
                     self.spawn_log_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_LOG_SVC_QUOTA)))
-                } else if alias == "session0" || alias == "session-svc" {
+                } else if alias == "session" || alias == "session-svc" {
                     self.active_session = None;
                     if let Some((_, old_dom, old_db)) = self.session_svc.take() {
                         let ud_d = self.alloc_ud();
@@ -507,7 +507,7 @@ impl InitShellHost {
                     }
                     self.spawn_session_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SESSION_SVC_QUOTA)))
-                } else if alias == "crash0" || alias == "crash-svc" {
+                } else if alias == "crash" || alias == "crash-svc" {
                     if let Some((_, old_dom, old_db)) = self.crash_svc.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
@@ -536,7 +536,7 @@ impl InitShellHost {
                     }
                     self.spawn_crash_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_CRASH_SVC_QUOTA)))
-                } else if alias == "dns0" || alias == "dns-svc" {
+                } else if alias == "dns" || alias == "dns-svc" {
                     if let Some((_, old_dom, old_db)) = self.dns_svc.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
@@ -565,7 +565,7 @@ impl InitShellHost {
                     }
                     self.spawn_dns_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_DNS_SVC_QUOTA)))
-                } else if alias == "dev0" || alias == "dev-svc" {
+                } else if alias == "dev" || alias == "dev-svc" {
                     if let Some((_, old_dom, old_db)) = self.dev_svc.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));

@@ -104,7 +104,7 @@ impl MockHost {
                     tap_active: false,
                 },
                 ShellDomainEntry {
-                    alias: "blk0".into(),
+                    alias: "blk".into(),
                     cap_id: 7,
                     domain_id: 2,
                     trust_tier: TrustTier::User,
@@ -887,7 +887,7 @@ impl ShellHost for MockHost {
 
     fn describe_service(&mut self, target: &str) -> Result<String, i64> {
         match target {
-            "blk0" | "@7" => Ok(
+            "blk" | "@7" => Ok(
                 "service=virtio-blk v1\nops: BLK_INFO, BLK_READ, SVC_OP_DESCRIBE\n".into(),
             ),
             "init" | "@0" => Ok("service=init v1\nops: SVC_OP_DESCRIBE\n".into()),
@@ -962,7 +962,7 @@ impl ShellHost for MockHost {
                 Ok(Some(0))
             }
             "top" | "top.elf" => {
-                captured_out.push_str("cairn top: blk0 init\n");
+                captured_out.push_str("cairn top: blk init\n");
                 Ok(Some(0))
             }
             "fault-probe" => Ok(Some(139)),
@@ -979,7 +979,7 @@ impl ShellHost for MockHost {
 
     fn inspect_domain_env(&mut self, target: &str) -> Result<Vec<(String, String)>, i64> {
         match target {
-            "blk0" | "@7" => Ok(vec![("LOG".into(), "info".into())]),
+            "blk" | "@7" => Ok(vec![("LOG".into(), "info".into())]),
             _ => Err(errno::ERR_PERM),
         }
     }
@@ -1017,7 +1017,7 @@ fn commands_sysinfo_ps_caps_trace_tap_lspci_iommu() {
     exec_command(&mut host, "ps");
     let out = host.take_out();
     assert!(out.contains("init"));
-    assert!(out.contains("blk0"));
+    assert!(out.contains("blk"));
     assert!(out.contains("RUNNING"));
     assert!(out.contains("PARKED"));
     assert!(out.contains("[TAP]"));
@@ -1029,7 +1029,7 @@ fn commands_sysinfo_ps_caps_trace_tap_lspci_iommu() {
     assert!(out.contains("RWXMGVSTDIPQ"));
     assert!(out.contains("ACTIVE"));
 
-    exec_command(&mut host, "trace blk0");
+    exec_command(&mut host, "trace blk");
     let out = host.take_out();
     assert!(out.contains("write_seq: 42"));
     assert!(out.contains("RING_ENTER"));
@@ -1103,7 +1103,7 @@ fn commands_blk_fs_initrd_spawn_revoke_help_test_top() {
         )
     );
 
-    exec_command(&mut host, "revoke blk0");
+    exec_command(&mut host, "revoke blk");
     let out = host.take_out();
     assert!(out.contains("revoked"));
     assert!(out.contains("3 CDT node(s)"));
@@ -1128,7 +1128,7 @@ fn commands_blk_fs_initrd_spawn_revoke_help_test_top() {
     exec_command(&mut host, "top");
     let out = host.take_out();
     assert!(out.contains("cairn top"));
-    assert!(out.contains("blk0"));
+    assert!(out.contains("blk"));
 }
 
 #[test]
@@ -1175,14 +1175,14 @@ fn command_sv_status_manifest_and_fallback() {
     let out = host.take_out();
     assert!(out.contains("init"));
     assert!(out.contains("RUNNING @0"));
-    assert!(out.contains("blk0"));
+    assert!(out.contains("blk"));
 
     exec_command(&mut host, "sv manifest");
     assert!(host.take_out().contains("no boot.tree manifest"));
 
     // With a declared boot.tree manifest + ad-hoc domain.
     host.boot_tree = Some(
-        "# boot manifest\nsupervisor init tier=system {\n    service blk0 elf=virtio-blk.elf tier=system quota=4M restart=on-fault\n    service net0 elf=virtio-net.elf tier=system quota=4M optional=true\n}\n"
+        "# boot manifest\nsupervisor init tier=system {\n    service blk elf=virtio-blk.elf tier=system quota=4M restart=on-fault\n    service net elf=virtio-net.elf tier=system quota=4M optional=true\n}\n"
             .into(),
     );
     host.domains.push(ShellDomainEntry {
@@ -1203,7 +1203,7 @@ fn command_sv_status_manifest_and_fallback() {
     exec_command(&mut host, "sv status");
     let out = host.take_out();
     assert!(out.contains("init"));
-    assert!(out.contains("blk0"));
+    assert!(out.contains("blk"));
     assert!(out.contains("OPTIONAL"));
     assert!(out.contains("ping0"));
     assert!(out.contains("RUNNING @12"));
@@ -1536,7 +1536,7 @@ fn commands_net_ping_http_describe() {
     assert!(host.take_out().contains("invalid port"));
 
     // `describe` prints SVC_OP_DESCRIBE payload and handles errors cleanly.
-    exec_command(&mut host, "describe blk0");
+    exec_command(&mut host, "describe blk");
     let out = host.take_out();
     assert!(out.contains("service=virtio-blk v1"));
     assert!(out.contains("SVC_OP_DESCRIBE"));
@@ -1699,8 +1699,8 @@ fn commands_dmesg_logs_top_htop_and_standalone_elf_exec() {
     exec_command_with_state(&mut host, &mut st, "unset SECRET");
     assert_eq!(st.env.len(), 1);
 
-    // 5. Reading another domain's env is capability-gated (`blk0` allowed, `@99` -> ERR_PERM).
-    exec_command_with_state(&mut host, &mut st, "env blk0");
+    // 5. Reading another domain's env is capability-gated (`blk` allowed, `@99` -> ERR_PERM).
+    exec_command_with_state(&mut host, &mut st, "env blk");
     assert!(host.take_out().contains("LOG"));
     exec_command_with_state(&mut host, &mut st, "env @99");
     assert!(host.take_out().contains("ERR_PERM"));
@@ -1996,7 +1996,7 @@ fn job_control_background_jobs_fg_kill_and_ampersand_parsing() {
     assert!(host.revoked.contains(&CapId(12)));
     assert_eq!(state.jobs[2].status, JobStatus::Killed);
 
-    // `kill 2` (numeric domain_id for `blk0`) calls host.revoke_domain(2) -> revokes @7.
+    // `kill 2` (numeric domain_id for `blk`) calls host.revoke_domain(2) -> revokes @7.
     exec_command_with_state(&mut host, &mut state, "kill 2");
     let out = host.take_out();
     assert!(out.contains("killed"));
@@ -2510,7 +2510,7 @@ fn lifecycle_commands_stop_reload_upgrade_and_privilege_gate() {
     let mut state = ShellState::default();
 
     // User tier is denied with a Ctrl+] Admin Console hint.
-    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, "stop blk0");
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, "stop blk");
     let user_out = host.take_out();
     assert!(user_out.contains("Ctrl+]"), "got: {user_out}");
     assert!(host.lifecycle_calls.is_empty());
@@ -2527,7 +2527,7 @@ fn lifecycle_commands_stop_reload_upgrade_and_privilege_gate() {
         Some(&(CapId(12), crate::ShellLifecycleEvent::Reload { generation: 4 }))
     );
 
-    exec_command_with_state(&mut host, &mut state, "upgrade blk0 7 6000");
+    exec_command_with_state(&mut host, &mut state, "upgrade blk 7 6000");
     let out = host.take_out();
     assert!(out.contains("Upgrade (gen=7, grace=6000ms)"), "got: {out}");
     assert_eq!(
@@ -2551,7 +2551,7 @@ fn lifecycle_commands_stop_reload_upgrade_and_privilege_gate() {
 
     // ERR_NOSYS reports missing mailbox and points to `kill`.
     host.fail_lifecycle_nosys = true;
-    exec_command_with_state(&mut host, &mut state, "stop blk0");
+    exec_command_with_state(&mut host, &mut state, "stop blk");
     let nosys_out = host.take_out();
     assert!(nosys_out.contains("no lifecycle mailbox"), "got: {nosys_out}");
     assert!(nosys_out.contains("kill"), "got: {nosys_out}");

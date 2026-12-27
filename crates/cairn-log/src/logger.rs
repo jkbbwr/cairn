@@ -406,23 +406,23 @@ mod tests {
         for i in 0u64..50 {
             let msg = format!("event-{:02}", i);
             logger
-                .append(&mut store, "blk0", kmsg_level::INFO, i * 1_000_000, &msg)
+                .append(&mut store, "blk", kmsg_level::INFO, i * 1_000_000, &msg)
                 .expect("append log line");
 
             assert!(
-                logger.segment_count(&store, "blk0") <= policy.max_segments,
+                logger.segment_count(&store, "blk") <= policy.max_segments,
                 "segment count exceeded cap after line {i}"
             );
             assert!(
-                logger.total_bytes(&store, "blk0") <= max_disk_bytes,
+                logger.total_bytes(&store, "blk") <= max_disk_bytes,
                 "total bytes exceeded cap after line {i}"
             );
         }
 
-        assert_eq!(logger.segment_count(&store, "blk0"), 3);
+        assert_eq!(logger.segment_count(&store, "blk"), 3);
 
         let lines = logger
-            .read_service_logs(&mut store, "blk0", 100)
+            .read_service_logs(&mut store, "blk", 100)
             .expect("read service logs");
         assert!(!lines.is_empty());
         assert!(
@@ -438,7 +438,7 @@ mod tests {
 
         // Verify tail limiting works cleanly in chronological order.
         let tail2 = logger
-            .read_service_logs(&mut store, "blk0", 2)
+            .read_service_logs(&mut store, "blk", 2)
             .expect("read tail 2");
         assert_eq!(tail2.len(), 2);
         assert!(tail2[0].contains("event-48"));
@@ -509,48 +509,48 @@ mod tests {
         let mut store = make_store();
         let mut logger = RotatingLogger::new(RotationPolicy::new(64, 2));
 
-        // Write a few lines to net0 first.
+        // Write a few lines to net first.
         logger
-            .append(&mut store, "net0", kmsg_level::INFO, 10_000_000, "link up")
-            .expect("net0 line 1");
+            .append(&mut store, "net", kmsg_level::INFO, 10_000_000, "link up")
+            .expect("net line 1");
         logger
-            .append(&mut store, "net0", kmsg_level::INFO, 20_000_000, "dhcp ok")
-            .expect("net0 line 2");
+            .append(&mut store, "net", kmsg_level::INFO, 20_000_000, "dhcp ok")
+            .expect("net line 2");
 
-        let net0_before = logger
-            .read_service_logs(&mut store, "net0", 10)
-            .expect("read net0 before");
-        assert_eq!(net0_before.len(), 2);
+        let net_before = logger
+            .read_service_logs(&mut store, "net", 10)
+            .expect("read net before");
+        assert_eq!(net_before.len(), 2);
 
-        // Heavily churn and rotate blk0 across many segments.
+        // Heavily churn and rotate blk across many segments.
         for i in 0u64..40 {
             logger
                 .append(
                     &mut store,
-                    "blk0",
+                    "blk",
                     kmsg_level::ERROR,
                     (100 + i) * 1_000_000,
                     &format!("blk-io-{:02}", i),
                 )
-                .expect("blk0 append");
+                .expect("blk append");
         }
 
-        assert_eq!(logger.segment_count(&store, "blk0"), 2);
-        assert_eq!(logger.segment_count(&store, "net0"), 1);
+        assert_eq!(logger.segment_count(&store, "blk"), 2);
+        assert_eq!(logger.segment_count(&store, "net"), 1);
 
-        // net0 logs must be completely untouched by blk0 rotations/pruning.
-        let net0_after = logger
-            .read_service_logs(&mut store, "net0", 10)
-            .expect("read net0 after");
-        assert_eq!(net0_before, net0_after);
-        assert!(net0_after[0].contains("link up"));
-        assert!(net0_after[1].contains("dhcp ok"));
+        // net logs must be completely untouched by blk rotations/pruning.
+        let net_after = logger
+            .read_service_logs(&mut store, "net", 10)
+            .expect("read net after");
+        assert_eq!(net_before, net_after);
+        assert!(net_after[0].contains("link up"));
+        assert!(net_after[1].contains("dhcp ok"));
 
-        let blk0_logs = logger
-            .read_service_logs(&mut store, "blk0", 10)
-            .expect("read blk0");
-        assert!(blk0_logs.last().unwrap().contains("blk-io-39"));
-        assert!(!blk0_logs.iter().any(|l| l.contains("link up")));
+        let blk_logs = logger
+            .read_service_logs(&mut store, "blk", 10)
+            .expect("read blk");
+        assert!(blk_logs.last().unwrap().contains("blk-io-39"));
+        assert!(!blk_logs.iter().any(|l| l.contains("link up")));
     }
 
     #[test]
@@ -561,19 +561,19 @@ mod tests {
         logger
             .append(
                 &mut store,
-                "tty0",
+                "tty",
                 kmsg_level::INFO,
                 5_000_000,
                 "abcdefghijklmnopqrstuvwxyz-éééééééééé",
             )
             .expect("append oversized line");
 
-        assert_eq!(logger.segment_count(&store, "tty0"), 1);
-        assert!(logger.total_bytes(&store, "tty0") <= 32);
+        assert_eq!(logger.segment_count(&store, "tty"), 1);
+        assert!(logger.total_bytes(&store, "tty") <= 32);
 
         let lines = logger
-            .read_service_logs(&mut store, "tty0", 5)
-            .expect("read tty0");
+            .read_service_logs(&mut store, "tty", 5)
+            .expect("read tty");
         assert_eq!(lines.len(), 1);
     }
 }

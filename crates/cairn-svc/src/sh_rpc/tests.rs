@@ -624,7 +624,7 @@ fn sh_rpc_client_full_user_tier_loopback() {
                         )
                     }
                     sh_op::BOOT_TREE_SOURCE => {
-                        let src = b"service tty0 { restart = always; }\n";
+                        let src = b"service tty { restart = always; }\n";
                         assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, src));
                         Cqe::slab(
                             sqe.user_data,
@@ -910,12 +910,12 @@ fn sh_rpc_client_full_user_tier_loopback() {
     );
 
     let n = client
-        .read_service_logs_raw(&mut sys, "tty0", 16, &mut scratch)
+        .read_service_logs_raw(&mut sys, "tty", 16, &mut scratch)
         .unwrap();
     let mut r = WireReader::new(&scratch[..n]);
     assert_eq!(r.read_u16(), Some(2));
-    assert_eq!(r.read_str16(), Some("[tty0] booted ok"));
-    assert_eq!(r.read_str16(), Some("[tty0] ready"));
+    assert_eq!(r.read_str16(), Some("[tty] booted ok"));
+    assert_eq!(r.read_str16(), Some("[tty] ready"));
 
     let bt_len = client
         .boot_tree_source(&mut sys, &mut scratch)
@@ -923,7 +923,7 @@ fn sh_rpc_client_full_user_tier_loopback() {
         .expect("expected boot.tree source");
     assert_eq!(
         core::str::from_utf8(&scratch[..bt_len]).unwrap(),
-        "service tty0 { restart = always; }\n"
+        "service tty { restart = always; }\n"
     );
 
     // Scoped store_get_by_id + live service mesh inspection RPCs

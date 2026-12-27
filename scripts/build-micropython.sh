@@ -10,48 +10,61 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
+# shellcheck source=scripts/lib-common.sh
+source "$REPO_ROOT/scripts/lib-common.sh"
+
 TARGET_ARG="${1:-all}"
 MPY_TAG="v1.24.1"
 MPY_DIR="$REPO_ROOT/build/micropython"
 PORT_DIR="$REPO_ROOT/ports/micropython"
+LLD=""
+NCPU=""
+ZIG_LIB_DIR=""
 
-for tool in zig cargo python3 git; do
-    if ! command -v "$tool" >/dev/null 2>&1; then
-        echo "error: required tool '$tool' not found in PATH" >&2
+ensure_toolchain() {
+    if [[ -n "$LLD" ]]; then
+        return 0
+    fi
+    local tool
+    for tool in zig cargo python3 git; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            echo "error: required tool '$tool' not found in PATH" >&2
+            exit 1
+        fi
+    done
+
+    if command -v rust-lld >/dev/null 2>&1; then
+        LLD="rust-lld"
+    else
+        local sysroot
+        sysroot="$(rustc --print sysroot)"
+        LLD="$(find "$sysroot/lib/rustlib" -name rust-lld -type f 2>/dev/null | head -n 1 || true)"
+        if [[ -z "$LLD" ]]; then
+            echo "error: rust-lld not found in PATH or rustc sysroot" >&2
+            exit 1
+        fi
+    fi
+
+    if [[ ! -d "$MPY_DIR/py" ]]; then
+        echo "==> Cloning upstream MicroPython ($MPY_TAG) into build/micropython"
+        mkdir -p "$REPO_ROOT/build"
+        git clone --depth=1 --branch "$MPY_TAG" https://github.com/micropython/micropython.git "$MPY_DIR"
+    fi
+
+    if command -v nproc >/dev/null 2>&1; then
+        NCPU="$(nproc)"
+    elif command -v sysctl >/dev/null 2>&1; then
+        NCPU="$(sysctl -n hw.ncpu)"
+    else
+        NCPU=4
+    fi
+
+    ZIG_LIB_DIR="$(zig env | sed -n 's/.*\.lib_dir = "\([^"]*\)".*/\1/p' | head -n 1)"
+    if [[ -z "$ZIG_LIB_DIR" || ! -d "$ZIG_LIB_DIR/include" ]]; then
+        echo "error: failed to locate zig builtin include directory from 'zig env'" >&2
         exit 1
     fi
-done
-
-if command -v rust-lld >/dev/null 2>&1; then
-    LLD="rust-lld"
-else
-    SYSROOT="$(rustc --print sysroot)"
-    LLD="$(find "$SYSROOT/lib/rustlib" -name rust-lld -type f 2>/dev/null | head -n 1 || true)"
-    if [[ -z "$LLD" ]]; then
-        echo "error: rust-lld not found in PATH or rustc sysroot" >&2
-        exit 1
-    fi
-fi
-
-if [[ ! -d "$MPY_DIR/py" ]]; then
-    echo "==> Cloning upstream MicroPython ($MPY_TAG) into build/micropython"
-    mkdir -p "$REPO_ROOT/build"
-    git clone --depth=1 --branch "$MPY_TAG" https://github.com/micropython/micropython.git "$MPY_DIR"
-fi
-
-if command -v nproc >/dev/null 2>&1; then
-    NCPU="$(nproc)"
-elif command -v sysctl >/dev/null 2>&1; then
-    NCPU="$(sysctl -n hw.ncpu)"
-else
-    NCPU=4
-fi
-
-ZIG_LIB_DIR="$(zig env | sed -n 's/.*\.lib_dir = "\([^"]*\)".*/\1/p' | head -n 1)"
-if [[ -z "$ZIG_LIB_DIR" || ! -d "$ZIG_LIB_DIR/include" ]]; then
-    echo "error: failed to locate zig builtin include directory from 'zig env'" >&2
-    exit 1
-fi
+}
 
 # Core MicroPython py/*.c sources (matches py/py.mk PY_CORE_O_BASENAME)
 PY_CORE_SRCS=(
@@ -289,6 +302,25 @@ build_arch() {
     local obj_dir="$build_dir/obj"
     local rt_target_dir="$REPO_ROOT/build/sdk-rt-target"
 
+    if cairn_outputs_up_to_date \
+        "$out_dir/python.elf" \
+        -- \
+        "$PORT_DIR" \
+        "$REPO_ROOT/sdk/cairn-c-rt/src" \
+        "$REPO_ROOT/sdk/cairn-c-rt/Cargo.toml" \
+        "$REPO_ROOT/sdk/cairn-libc" \
+        "$REPO_ROOT/include" \
+        "$linker_script" \
+        "$REPO_ROOT/crates/cairn-abi/src" \
+        "$REPO_ROOT/crates/cairn-rt/src" \
+        "$REPO_ROOT/crates/cairn-std/src" \
+        "$REPO_ROOT/crates/cairn-svc/src" \
+        "$REPO_ROOT/scripts/build-micropython.sh"; then
+        echo "==> [$arch] micropython up-to-date (skip; set CAIRN_FORCE_REBUILD=1 to rebuild)"
+        return 0
+    fi
+
+    ensure_toolchain
     mkdir -p "$out_dir" "$genhdr" "$obj_dir" "$rt_target_dir"
 
     echo "==> [$arch] Building cairn-c-rt staticlib ($rust_target)"

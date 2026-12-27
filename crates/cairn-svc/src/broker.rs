@@ -1148,66 +1148,66 @@ mod tests {
         assert_eq!(client.list_count(&mut sys), Ok(0));
 
         // Register a System-only service owned by domain 10, and a User-accessible service owned by domain 11.
-        let blk_rec = BrokerRecord::new("blk0", "cairn.blk.v1", 2, 10, TrustTier::System as u8, 1);
-        let fb_rec = BrokerRecord::new("fb0", "cairn.fb.v1", 7, 11, TrustTier::System as u8, 1);
+        let blk_rec = BrokerRecord::new("blk", "cairn.blk.v1", 2, 10, TrustTier::System as u8, 1);
+        let fb_rec = BrokerRecord::new("fb", "cairn.fb.v1", 7, 11, TrustTier::System as u8, 1);
         assert_eq!(
             client.register(&mut sys, &blk_rec, 0, TrustTier::System),
             Err(errno::ERR_INVAL)
         );
         client
             .register(&mut sys, &blk_rec, 10, TrustTier::System)
-            .expect("register blk0");
+            .expect("register blk");
         client
             .register(&mut sys, &fb_rec, 11, TrustTier::User)
-            .expect("register fb0");
+            .expect("register fb");
         assert_eq!(client.list_count(&mut sys), Ok(2));
 
-        // Unauthorized hijack attempt on blk0 by domain 99 must be rejected with ERR_PERM.
-        let spoof = BrokerRecord::new("blk0", "cairn.evil.v1", 99, 99, TrustTier::User as u8, 1);
+        // Unauthorized hijack attempt on blk by domain 99 must be rejected with ERR_PERM.
+        let spoof = BrokerRecord::new("blk", "cairn.evil.v1", 99, 99, TrustTier::User as u8, 1);
         assert_eq!(
             client.register(&mut sys, &spoof, 99, TrustTier::Untrusted),
             Err(errno::ERR_PERM)
         );
-        // Legitimate owner (domain 10) can update blk0 cleanly.
-        let blk_v2 = BrokerRecord::new("blk0", "cairn.blk.v1", 2, 10, TrustTier::System as u8, 2);
+        // Legitimate owner (domain 10) can update blk cleanly.
+        let blk_v2 = BrokerRecord::new("blk", "cairn.blk.v1", 2, 10, TrustTier::System as u8, 2);
         client
             .register(&mut sys, &blk_v2, 10, TrustTier::System)
-            .expect("owner update blk0");
+            .expect("owner update blk");
 
         // Zero domain ID and unauthorized unregister by domain 99 must be rejected.
-        assert_eq!(client.unregister(&mut sys, "blk0", 0), Err(errno::ERR_INVAL));
-        assert_eq!(client.unregister(&mut sys, "blk0", 99), Err(errno::ERR_PERM));
+        assert_eq!(client.unregister(&mut sys, "blk", 0), Err(errno::ERR_INVAL));
+        assert_eq!(client.unregister(&mut sys, "blk", 99), Err(errno::ERR_PERM));
 
         // GRANT_CONNECT ACL checks:
-        // blk0 (System-only): System & Kernel allowed, User & Untrusted denied.
+        // blk (System-only): System & Kernel allowed, User & Untrusted denied.
         let g_sys = client
-            .grant_connect(&mut sys, "blk0", TrustTier::System)
-            .expect("System grant_connect blk0");
+            .grant_connect(&mut sys, "blk", TrustTier::System)
+            .expect("System grant_connect blk");
         assert_eq!(g_sys.service_domain_id, 10);
         assert_eq!(g_sys.endpoint_id, 2);
         assert_ne!(g_sys.endpoint_token, 0);
         assert_eq!(
-            client.grant_connect(&mut sys, "blk0", TrustTier::User),
+            client.grant_connect(&mut sys, "blk", TrustTier::User),
             Err(errno::ERR_PERM)
         );
         assert_eq!(
-            client.grant_connect(&mut sys, "blk0", TrustTier::Untrusted),
+            client.grant_connect(&mut sys, "blk", TrustTier::Untrusted),
             Err(errno::ERR_PERM)
         );
 
-        // fb0 (User-accessible): User allowed, Untrusted denied, tokens are unique.
+        // fb (User-accessible): User allowed, Untrusted denied, tokens are unique.
         let g_fb1 = client
-            .grant_connect(&mut sys, "fb0", TrustTier::User)
-            .expect("User grant_connect fb0 #1");
+            .grant_connect(&mut sys, "fb", TrustTier::User)
+            .expect("User grant_connect fb #1");
         let g_fb2 = client
-            .grant_connect(&mut sys, "fb0", TrustTier::User)
-            .expect("User grant_connect fb0 #2");
+            .grant_connect(&mut sys, "fb", TrustTier::User)
+            .expect("User grant_connect fb #2");
         assert_eq!(g_fb1.service_domain_id, 11);
         assert_eq!(g_fb1.endpoint_id, 7);
         assert_ne!(g_fb1.endpoint_token, 0);
         assert_ne!(g_fb1.endpoint_token, g_fb2.endpoint_token);
         assert_eq!(
-            client.grant_connect(&mut sys, "fb0", TrustTier::Untrusted),
+            client.grant_connect(&mut sys, "fb", TrustTier::Untrusted),
             Err(errno::ERR_PERM)
         );
         assert_eq!(
@@ -1215,10 +1215,10 @@ mod tests {
             Err(errno::ERR_INVAL)
         );
 
-        // Legitimate owner can unregister blk0.
+        // Legitimate owner can unregister blk.
         client
-            .unregister(&mut sys, "blk0", 10)
-            .expect("owner unregister blk0");
+            .unregister(&mut sys, "blk", 10)
+            .expect("owner unregister blk");
         assert_eq!(client.list_count(&mut sys), Ok(1));
 
         client.shutdown_service(&mut sys).expect("shutdown");

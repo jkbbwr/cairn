@@ -13,12 +13,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-TARGET_ARG="${1:-all}"
+# shellcheck source=scripts/lib-common.sh
+source "$REPO_ROOT/scripts/lib-common.sh"
 
-if ! command -v zig >/dev/null 2>&1; then
-    echo "error: zig compiler not found in PATH" >&2
-    exit 1
-fi
+TARGET_ARG="${1:-all}"
 
 build_arch() {
     local arch="$1"
@@ -48,6 +46,24 @@ build_arch() {
     local out_hello="$out_dir/hello-linux.elf"
     local out_thread="$out_dir/thread-test-linux.elf"
     local out_dyn="$out_dir/dyn-hello-linux.elf"
+
+    if cairn_outputs_up_to_date \
+        "$out_hello" \
+        "$out_thread" \
+        "$out_dyn" \
+        -- \
+        "$REPO_ROOT/sdk/linux-guest" \
+        "$REPO_ROOT/userspace/linux-emu/guests" \
+        "$REPO_ROOT/scripts/build-linux-guest.sh"; then
+        echo "==> [$arch] linux-guest up-to-date (skip; set CAIRN_FORCE_REBUILD=1 to rebuild)"
+        return 0
+    fi
+
+    if ! command -v zig >/dev/null 2>&1; then
+        echo "error: zig compiler not found in PATH" >&2
+        exit 1
+    fi
+
     mkdir -p "$out_dir"
 
     echo "==> [$arch] Building unmodified static Linux musl guest ($musl_target)"

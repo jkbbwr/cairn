@@ -80,85 +80,85 @@ pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
     let has_broker = root.children.iter().any(|c| {
         c.name == "broker" && matches!(c.elf.as_deref(), Some("broker-svc" | "broker-svc.elf"))
     });
-    let has_tty0 = root
+    let has_tty = root
         .children
         .iter()
-        .any(|c| c.name == "tty0" && matches!(c.elf.as_deref(), Some("tty-svc" | "tty-svc.elf")));
-    let has_blk0 = root
+        .any(|c| c.name == "tty" && matches!(c.elf.as_deref(), Some("tty-svc" | "tty-svc.elf")));
+    let has_blk = root
         .children
         .iter()
-        .any(|c| c.name == "blk0" && matches!(c.elf.as_deref(), Some("blk-svc" | "blk-svc.elf")));
-    let has_fs0 = root
+        .any(|c| c.name == "blk" && matches!(c.elf.as_deref(), Some("blk-svc" | "blk-svc.elf")));
+    let has_fs = root
         .children
         .iter()
-        .any(|c| c.name == "fs0" && matches!(c.elf.as_deref(), Some("fs-svc" | "fs-svc.elf")));
-    let has_store0 = root.children.iter().any(|c| {
-        c.name == "store0" && matches!(c.elf.as_deref(), Some("store-svc" | "store-svc.elf"))
+        .any(|c| c.name == "fs" && matches!(c.elf.as_deref(), Some("fs-svc" | "fs-svc.elf")));
+    let has_store = root.children.iter().any(|c| {
+        c.name == "store" && matches!(c.elf.as_deref(), Some("store-svc" | "store-svc.elf"))
     });
-    let has_net0 = root
+    let has_net = root
         .children
         .iter()
-        .any(|c| c.name == "net0" && matches!(c.elf.as_deref(), Some("net-svc" | "net-svc.elf")));
-    let has_vault0 = root.children.iter().any(|c| {
-        c.name == "vault0" && matches!(c.elf.as_deref(), Some("vault-svc" | "vault-svc.elf"))
+        .any(|c| c.name == "net" && matches!(c.elf.as_deref(), Some("net-svc" | "net-svc.elf")));
+    let has_vault = root.children.iter().any(|c| {
+        c.name == "vault" && matches!(c.elf.as_deref(), Some("vault-svc" | "vault-svc.elf"))
     });
-    let has_pty0 = root
+    let has_pty = root
         .children
         .iter()
-        .any(|c| c.name == "pty0" && matches!(c.elf.as_deref(), Some("pty-svc" | "pty-svc.elf")));
-    let has_usb0 = root.children.iter().any(|c| {
-        c.name == "usb0"
+        .any(|c| c.name == "pty" && matches!(c.elf.as_deref(), Some("pty-svc" | "pty-svc.elf")));
+    let has_usb = root.children.iter().any(|c| {
+        c.name == "usb"
             && matches!(c.elf.as_deref(), Some("usb-svc" | "usb-svc.elf"))
             && c.pci_match.as_deref() == Some("pci:class:0c0330")
     });
-    let has_hid0 = root
+    let has_hid = root
         .children
         .iter()
-        .any(|c| c.name == "hid0" && matches!(c.elf.as_deref(), Some("hid-svc" | "hid-svc.elf")));
-    let has_time0 = root.children.iter().any(|c| {
-        c.name == "time0" && matches!(c.elf.as_deref(), Some("time-svc" | "time-svc.elf"))
+        .any(|c| c.name == "hid" && matches!(c.elf.as_deref(), Some("hid-svc" | "hid-svc.elf")));
+    let has_time = root.children.iter().any(|c| {
+        c.name == "time" && matches!(c.elf.as_deref(), Some("time-svc" | "time-svc.elf"))
     });
-    let has_log0 = root
+    let has_log = root
         .children
         .iter()
-        .any(|c| c.name == "log0" && matches!(c.elf.as_deref(), Some("log-svc" | "log-svc.elf")));
-    let has_session0 = root.children.iter().any(|c| {
-        c.name == "session0"
+        .any(|c| c.name == "log" && matches!(c.elf.as_deref(), Some("log-svc" | "log-svc.elf")));
+    let has_session = root.children.iter().any(|c| {
+        c.name == "session"
             && matches!(c.elf.as_deref(), Some("session-svc" | "session-svc.elf"))
     });
-    let has_crash0 = root.children.iter().any(|c| {
-        c.name == "crash0" && matches!(c.elf.as_deref(), Some("crash-svc" | "crash-svc.elf"))
+    let has_crash = root.children.iter().any(|c| {
+        c.name == "crash" && matches!(c.elf.as_deref(), Some("crash-svc" | "crash-svc.elf"))
     });
-    let has_dns0 = root
+    let has_dns = root
         .children
         .iter()
-        .any(|c| c.name == "dns0" && matches!(c.elf.as_deref(), Some("dns-svc" | "dns-svc.elf")));
-    let has_dev0 = root
+        .any(|c| c.name == "dns" && matches!(c.elf.as_deref(), Some("dns-svc" | "dns-svc.elf")));
+    let has_dev = root
         .children
         .iter()
-        .any(|c| c.name == "dev0" && matches!(c.elf.as_deref(), Some("dev-svc" | "dev-svc.elf")));
+        .any(|c| c.name == "dev" && matches!(c.elf.as_deref(), Some("dev-svc" | "dev-svc.elf")));
     cairn_check!(has_broker, "boot.tree missing broker (broker-svc) service");
-    cairn_check!(has_tty0, "boot.tree missing tty0 (tty-svc) service");
-    cairn_check!(has_blk0, "boot.tree missing blk0 (blk-svc) service");
-    cairn_check!(has_fs0, "boot.tree missing fs0 (fs-svc) service");
-    cairn_check!(has_store0, "boot.tree missing store0 (store-svc) service");
-    cairn_check!(has_net0, "boot.tree missing net0 (net-svc) service");
-    cairn_check!(has_vault0, "boot.tree missing vault0 (vault-svc) service");
-    cairn_check!(has_pty0, "boot.tree missing pty0 (pty-svc) service");
+    cairn_check!(has_tty, "boot.tree missing tty (tty-svc) service");
+    cairn_check!(has_blk, "boot.tree missing blk (blk-svc) service");
+    cairn_check!(has_fs, "boot.tree missing fs (fs-svc) service");
+    cairn_check!(has_store, "boot.tree missing store (store-svc) service");
+    cairn_check!(has_net, "boot.tree missing net (net-svc) service");
+    cairn_check!(has_vault, "boot.tree missing vault (vault-svc) service");
+    cairn_check!(has_pty, "boot.tree missing pty (pty-svc) service");
     cairn_check!(
-        has_usb0,
-        "boot.tree missing usb0 (usb-svc, match=pci:class:0c0330) service"
+        has_usb,
+        "boot.tree missing usb (usb-svc, match=pci:class:0c0330) service"
     );
-    cairn_check!(has_hid0, "boot.tree missing hid0 (hid-svc) service");
-    cairn_check!(has_time0, "boot.tree missing time0 (time-svc) service");
-    cairn_check!(has_log0, "boot.tree missing log0 (log-svc) service");
+    cairn_check!(has_hid, "boot.tree missing hid (hid-svc) service");
+    cairn_check!(has_time, "boot.tree missing time (time-svc) service");
+    cairn_check!(has_log, "boot.tree missing log (log-svc) service");
     cairn_check!(
-        has_session0,
-        "boot.tree missing session0 (session-svc) service"
+        has_session,
+        "boot.tree missing session (session-svc) service"
     );
-    cairn_check!(has_crash0, "boot.tree missing crash0 (crash-svc) service");
-    cairn_check!(has_dns0, "boot.tree missing dns0 (dns-svc) service");
-    cairn_check!(has_dev0, "boot.tree missing dev0 (dev-svc) service");
+    cairn_check!(has_crash, "boot.tree missing crash (crash-svc) service");
+    cairn_check!(has_dns, "boot.tree missing dns (dns-svc) service");
+    cairn_check!(has_dev, "boot.tree missing dev (dev-svc) service");
 
     // 2. Spawn out-of-process tty-svc.elf over SPSC ring + shared slab & exercise ATTACH_IRQ + DESCRIBE + WRITE + SHUTDOWN.
     let (prod, slab, db_cap, ep_cap, _ep_id) = {
@@ -382,7 +382,7 @@ pub(super) fn test_broker_svc_service_registry_and_escrow_cap_launch(
         const TTY_EP_ID: u32 = 101;
         const BLK_EP_ID: u32 = 102;
         let tty_rec = BrokerRecord::new(
-            "tty0",
+            "tty",
             "cairn.tty.v1",
             TTY_EP_ID,
             2,
@@ -390,7 +390,7 @@ pub(super) fn test_broker_svc_service_registry_and_escrow_cap_launch(
             1,
         );
         let blk_rec = BrokerRecord::new(
-            "blk0",
+            "blk",
             "cairn.blk.v1",
             BLK_EP_ID,
             3,
@@ -405,23 +405,23 @@ pub(super) fn test_broker_svc_service_registry_and_escrow_cap_launch(
         );
         broker
             .register(ctx.sys(), &tty_rec, owner_dom_id, TrustTier::User)
-            .map_err(|_| "broker-svc register(tty0) failed")?;
+            .map_err(|_| "broker-svc register(tty) failed")?;
         broker
             .register(ctx.sys(), &blk_rec, owner_dom_id, TrustTier::System)
-            .map_err(|_| "broker-svc register(blk0) failed")?;
+            .map_err(|_| "broker-svc register(blk) failed")?;
 
         let found = broker
-            .lookup(ctx.sys(), "tty0")
-            .map_err(|_| "broker-svc lookup(tty0) failed")?;
+            .lookup(ctx.sys(), "tty")
+            .map_err(|_| "broker-svc lookup(tty) failed")?;
         cairn_check_eq!(
             found.protocol_str(),
             "cairn.tty.v1",
-            "broker-svc lookup(tty0) protocol mismatch"
+            "broker-svc lookup(tty) protocol mismatch"
         );
         cairn_check_eq!(
             found.endpoint_id,
             TTY_EP_ID,
-            "broker-svc lookup(tty0) endpoint_id mismatch"
+            "broker-svc lookup(tty) endpoint_id mismatch"
         );
 
         let mut list_buf = [BrokerRecord::default(); 8];
@@ -442,21 +442,21 @@ pub(super) fn test_broker_svc_service_registry_and_escrow_cap_launch(
         );
 
         cairn_check_eq!(
-            broker.unregister(ctx.sys(), "blk0", 0),
+            broker.unregister(ctx.sys(), "blk", 0),
             Err(errno::ERR_INVAL),
-            "broker-svc unregister(blk0, 0) must be rejected"
+            "broker-svc unregister(blk, 0) must be rejected"
         );
         cairn_check_eq!(
-            broker.unregister(ctx.sys(), "blk0", 999),
+            broker.unregister(ctx.sys(), "blk", 999),
             Err(errno::ERR_PERM),
-            "broker-svc unregister(blk0, non-owner) must be denied"
+            "broker-svc unregister(blk, non-owner) must be denied"
         );
         broker
-            .unregister(ctx.sys(), "blk0", owner_dom_id)
-            .map_err(|_| "broker-svc unregister(blk0) failed")?;
+            .unregister(ctx.sys(), "blk", owner_dom_id)
+            .map_err(|_| "broker-svc unregister(blk) failed")?;
         cairn_check!(
-            broker.lookup(ctx.sys(), "blk0").is_err(),
-            "broker-svc lookup(blk0) must fail after unregister"
+            broker.lookup(ctx.sys(), "blk").is_err(),
+            "broker-svc lookup(blk) must fail after unregister"
         );
 
         broker

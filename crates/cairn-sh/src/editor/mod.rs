@@ -93,7 +93,7 @@ const BUILTIN_SUGGESTIONS: &[&str] = &[
     "net",
     "ping 10.0.2.2",
     "http 10.0.2.2:80 /",
-    "describe blk0",
+    "describe blk",
     "test",
     "uptime",
     "echo ",
@@ -106,7 +106,7 @@ const BUILTIN_SUGGESTIONS: &[&str] = &[
 /// Dynamic context passed to [`LineEditor`] for syntax highlighting and tab completion.
 #[derive(Clone, Debug, Default)]
 pub struct CompletionContext {
-    /// Known local domain aliases (e.g. `init`, `blk0`, `@0`, ...).
+    /// Known local domain aliases (e.g. `init`, `blk`, `@0`, ...).
     pub aliases: Vec<String>,
     /// Bundled initrd ELF binary names (e.g. `ping.elf`, `pong.elf`, ...).
     pub initrd_bins: Vec<String>,

@@ -7,7 +7,7 @@ use super::*;
 
 fn test_ctx() -> CompletionContext {
     CompletionContext {
-        aliases: vec!["init".into(), "blk0".into(), "ping0".into(), "@0".into()],
+        aliases: vec!["init".into(), "blk".into(), "ping0".into(), "@0".into()],
         initrd_bins: vec![
             "ping.elf".into(),
             "pong.elf".into(),
@@ -95,10 +95,10 @@ fn tab_completion_unique_ambiguous_and_contextual() {
     feed(&mut ed, b"--tier un\t", &ctx);
     assert_eq!(ed.buffer(), "spawn ping.elf --tier untrusted ");
 
-    // Domain alias completion for caps: "caps bl\t" -> "caps blk0 ".
+    // Domain alias completion for caps: "caps bl\t" -> "caps blk ".
     feed(&mut ed, &[0x15], &ctx);
     feed(&mut ed, b"caps bl\t", &ctx);
-    assert_eq!(ed.buffer(), "caps blk0 ");
+    assert_eq!(ed.buffer(), "caps blk ");
 
     // blk subcommand completion: "blk i\t" -> "blk info ".
     feed(&mut ed, &[0x15], &ctx);
@@ -321,7 +321,7 @@ fn scope_prompt_width_rendering_and_store_tab_completion() {
     // Tab completion for `describe <tab>` completes domain aliases.
     feed(&mut ed, &[0x15], &ctx);
     feed(&mut ed, b"describe bl\t", &ctx);
-    assert_eq!(ed.buffer(), "describe blk0 ");
+    assert_eq!(ed.buffer(), "describe blk ");
 
     feed(&mut ed, &[0x15], &ctx);
     feed(&mut ed, b"describe in\t", &ctx);
@@ -331,7 +331,7 @@ fn scope_prompt_width_rendering_and_store_tab_completion() {
     assert_eq!(ed.suggest("ne").as_deref(), Some("t"));
     assert_eq!(ed.suggest("pi").as_deref(), Some("ng 10.0.2.2"));
     assert_eq!(ed.suggest("ht").as_deref(), Some("tp 10.0.2.2:80 /"));
-    assert_eq!(ed.suggest("des").as_deref(), Some("cribe blk0"));
+    assert_eq!(ed.suggest("des").as_deref(), Some("cribe blk"));
 }
 
 #[test]

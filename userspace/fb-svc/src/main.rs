@@ -2017,7 +2017,7 @@ mod tests {
             2 * 1024 * 1024,
             16 * 1024 * 1024,
             120,
-            "fb0",
+            "fb",
         );
         let written = {
             let dst = srv.slab_mut().slot_slice_mut(0, 0, 4096).unwrap();

@@ -83,7 +83,7 @@ impl ServiceProtocol {
     ];
 
     /// Parses a protocol identifier (`"cairn.fs.v1"`), short name (`"fs"`), instance name
-    /// (`"fs0"`, `"net1"`), or service binary name (`"fs-svc"`, `"store-svc"`).
+    /// (`"fs1"`, `"net1"`), or service binary name (`"fs-svc"`, `"store-svc"`).
     ///
     /// Returns [`Self::Unknown`] if unrecognized.
     pub fn parse(input: &str) -> Self {
@@ -104,7 +104,7 @@ impl ServiceProtocol {
         } else {
             lowered.as_str()
         };
-        // Strip common service suffixes ("-svc", ".elf") and trailing instance digits ("fs0").
+        // Strip common service suffixes ("-svc", ".elf") and trailing instance digits (e.g. "fs1").
         let token = token.strip_suffix(".elf").unwrap_or(token);
         let token = token.strip_suffix("-svc").unwrap_or(token);
         let token = token.trim_end_matches(|c: char| c.is_ascii_digit());
@@ -1306,14 +1306,16 @@ mod tests {
         assert_eq!(ServiceProtocol::parse("cairn.proc.v1"), ServiceProtocol::Proc);
 
         // Short service names, instance numbers, and `-svc` binary aliases.
-        assert_eq!(ServiceProtocol::parse("fs0"), ServiceProtocol::Fs);
-        assert_eq!(ServiceProtocol::parse("NET0"), ServiceProtocol::Net);
+        assert_eq!(ServiceProtocol::parse("fs"), ServiceProtocol::Fs);
+        assert_eq!(ServiceProtocol::parse("fs1"), ServiceProtocol::Fs);
+        assert_eq!(ServiceProtocol::parse("NET"), ServiceProtocol::Net);
+        assert_eq!(ServiceProtocol::parse("NET1"), ServiceProtocol::Net);
         assert_eq!(ServiceProtocol::parse("store-svc"), ServiceProtocol::Store);
-        assert_eq!(ServiceProtocol::parse("vault0"), ServiceProtocol::Vault);
+        assert_eq!(ServiceProtocol::parse("vault"), ServiceProtocol::Vault);
         assert_eq!(ServiceProtocol::parse("broker-svc.elf"), ServiceProtocol::Broker);
         assert_eq!(ServiceProtocol::parse("nonexistent"), ServiceProtocol::Unknown);
         assert_eq!(ServiceProtocol::from_name("nonexistent"), None);
-        assert_eq!("dns0".parse::<ServiceProtocol>(), Ok(ServiceProtocol::Dns));
+        assert_eq!("dns".parse::<ServiceProtocol>(), Ok(ServiceProtocol::Dns));
 
         // Round-trip every known protocol through protocol_id() and short_name().
         for proto in ServiceProtocol::ALL_KNOWN {

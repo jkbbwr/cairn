@@ -1601,28 +1601,28 @@ pub(super) fn test_irq_as_cqe_kmsg_sys_telemetry_and_logd_rotation(
         );
 
         for i in 0u64..12 {
-            let line = format!("tty0-rotation-event-{:02}", i);
+            let line = format!("tty-rotation-event-{:02}", i);
             logger
                 .append(
                     &mut store,
-                    "tty0",
+                    "tty",
                     kmsg_level::INFO,
                     (i + 1) * 1_000_000,
                     &line,
                 )
-                .map_err(|_| "RotatingLogger::append(tty0) failed")?;
+                .map_err(|_| "RotatingLogger::append(tty) failed")?;
             cairn_check!(
-                logger.segment_count(&store, "tty0") <= 3,
-                "tty0 log segments exceeded RotationPolicy cap (3)"
+                logger.segment_count(&store, "tty") <= 3,
+                "tty log segments exceeded RotationPolicy cap (3)"
             );
         }
 
         let recent = logger
-            .read_service_logs(&mut store, "tty0", 4)
-            .map_err(|_| "RotatingLogger::read_service_logs(tty0) failed")?;
+            .read_service_logs(&mut store, "tty", 4)
+            .map_err(|_| "RotatingLogger::read_service_logs(tty) failed")?;
         cairn_check!(
-            recent.iter().any(|l| l.contains("tty0-rotation-event-11")),
-            "newest rotated tty0 log line missing"
+            recent.iter().any(|l| l.contains("tty-rotation-event-11")),
+            "newest rotated tty log line missing"
         );
         Ok(())
     })();

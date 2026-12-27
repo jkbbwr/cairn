@@ -555,8 +555,8 @@ mod tests {
 # Nested blocks define strict MemoryQuota, TrustTier, and CDT boundaries.
 
 supervisor init tier=system {
-    service blk0 elf=virtio-blk.elf tier=system quota=4M match=pci:1af4:1042 restart=on-fault
-    service net0 elf=virtio-net.elf tier=system quota=4M match=pci:1af4:1041 optional=true
+    service blk elf=virtio-blk.elf tier=system quota=4M match=pci:1af4:1042 restart=on-fault
+    service net elf=virtio-net.elf tier=system quota=4M match=pci:1af4:1041 optional=true
 
     supervisor demo-sv tier=user quota=12M {
         service fault-probe elf=fault-probe.elf tier=user quota=4M autostart=false
@@ -594,21 +594,21 @@ supervisor init tier=system {
         assert_eq!(init.tier, TrustTier::System);
         assert_eq!(init.children.len(), 3);
 
-        let blk0 = &init.children[0];
-        assert_eq!(blk0.kind, NodeKind::Service);
-        assert_eq!(blk0.name, "blk0");
-        assert_eq!(blk0.elf.as_deref(), Some("virtio-blk.elf"));
-        assert_eq!(blk0.tier, TrustTier::System);
-        assert_eq!(blk0.quota_bytes, 4 * 1024 * 1024);
-        assert_eq!(blk0.pci_match.as_deref(), Some("pci:1af4:1042"));
-        assert_eq!(blk0.restart, "on-fault");
-        assert!(!blk0.optional);
-        assert!(blk0.autostart);
+        let blk = &init.children[0];
+        assert_eq!(blk.kind, NodeKind::Service);
+        assert_eq!(blk.name, "blk");
+        assert_eq!(blk.elf.as_deref(), Some("virtio-blk.elf"));
+        assert_eq!(blk.tier, TrustTier::System);
+        assert_eq!(blk.quota_bytes, 4 * 1024 * 1024);
+        assert_eq!(blk.pci_match.as_deref(), Some("pci:1af4:1042"));
+        assert_eq!(blk.restart, "on-fault");
+        assert!(!blk.optional);
+        assert!(blk.autostart);
 
-        let net0 = &init.children[1];
-        assert_eq!(net0.name, "net0");
-        assert_eq!(net0.pci_match.as_deref(), Some("pci:1af4:1041"));
-        assert!(net0.optional);
+        let net = &init.children[1];
+        assert_eq!(net.name, "net");
+        assert_eq!(net.pci_match.as_deref(), Some("pci:1af4:1041"));
+        assert!(net.optional);
 
         let demo_sv = &init.children[2];
         assert_eq!(demo_sv.kind, NodeKind::Supervisor);
@@ -644,7 +644,7 @@ supervisor init tier=system {
 
     #[test]
     fn rejects_unclosed_braces_and_invalid_syntax() {
-        assert!(parse_boot_tree("supervisor init tier=system {\n  service blk0 elf=blk.elf\n").is_err());
+        assert!(parse_boot_tree("supervisor init tier=system {\n  service blk elf=blk.elf\n").is_err());
         assert!(parse_boot_tree("}").is_err());
         assert!(parse_boot_tree("supervisor init tier=system").is_err());
         assert!(parse_boot_tree("service bad elf=a.elf {\n service nested elf=b.elf \n}").is_err());
@@ -658,7 +658,7 @@ supervisor init tier=system {
         let roots = parse_boot_tree(SAMPLE_BOOT_TREE).expect("valid boot.tree");
         let live = vec![
             mock_domain("init", 0, TrustTier::System, 0),
-            mock_domain("blk0", 7, TrustTier::System, 0),
+            mock_domain("blk", 7, TrustTier::System, 0),
             mock_domain("ping0", 12, TrustTier::User, 0),
         ];
 
@@ -685,7 +685,7 @@ supervisor init tier=system {
     fn renders_live_only_fallback_when_manifest_absent() {
         let live = vec![
             mock_domain("init", 0, TrustTier::System, 0),
-            mock_domain("blk0", 7, TrustTier::System, 1),
+            mock_domain("blk", 7, TrustTier::System, 1),
         ];
         let mut out = String::new();
         render_supervision_tree(&[], &live, &mut out);
@@ -693,7 +693,7 @@ supervisor init tier=system {
         assert!(out.contains("init"));
         assert!(out.contains("RUNNING @0"));
         assert!(out.contains("└── "));
-        assert!(out.contains("blk0"));
+        assert!(out.contains("blk"));
         assert!(out.contains("PARKED @7"));
     }
 }

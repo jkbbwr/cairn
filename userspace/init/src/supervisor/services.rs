@@ -257,67 +257,67 @@ impl InitShellHost {
         let vault_dom_id = self
             .tracked
             .iter()
-            .find(|d| d.alias == "vault0")
+            .find(|d| d.alias == "vault")
             .map(|d| d.domain_id)
             .unwrap_or(0);
         let pty_dom_id = self
             .tracked
             .iter()
-            .find(|d| d.alias == "pty0")
+            .find(|d| d.alias == "pty")
             .map(|d| d.domain_id)
             .unwrap_or(0);
         let usb_dom_id = self
             .tracked
             .iter()
-            .find(|d| d.alias == "usb0")
+            .find(|d| d.alias == "usb")
             .map(|d| d.domain_id)
             .unwrap_or(0);
         let hid_dom_id = self
             .tracked
             .iter()
-            .find(|d| d.alias == "hid0")
+            .find(|d| d.alias == "hid")
             .map(|d| d.domain_id)
             .unwrap_or(0);
         let fs_dom_id = self
             .tracked
             .iter()
-            .find(|d| d.alias == "fs0" || d.alias == "fs-svc")
+            .find(|d| d.alias == "fs" || d.alias == "fs-svc")
             .map(|d| d.domain_id)
             .unwrap_or(0);
         let time_dom_id = self
             .tracked
             .iter()
-            .find(|d| d.alias == "time0" || d.alias == "time-svc")
+            .find(|d| d.alias == "time" || d.alias == "time-svc")
             .map(|d| d.domain_id)
             .unwrap_or(0);
         let log_dom_id = self
             .tracked
             .iter()
-            .find(|d| d.alias == "log0" || d.alias == "log-svc")
+            .find(|d| d.alias == "log" || d.alias == "log-svc")
             .map(|d| d.domain_id)
             .unwrap_or(0);
         let session_dom_id = self
             .tracked
             .iter()
-            .find(|d| d.alias == "session0" || d.alias == "session-svc")
+            .find(|d| d.alias == "session" || d.alias == "session-svc")
             .map(|d| d.domain_id)
             .unwrap_or(0);
         let crash_dom_id = self
             .tracked
             .iter()
-            .find(|d| d.alias == "crash0" || d.alias == "crash-svc")
+            .find(|d| d.alias == "crash" || d.alias == "crash-svc")
             .map(|d| d.domain_id)
             .unwrap_or(0);
         let dns_dom_id = self
             .tracked
             .iter()
-            .find(|d| d.alias == "dns0" || d.alias == "dns-svc")
+            .find(|d| d.alias == "dns" || d.alias == "dns-svc")
             .map(|d| d.domain_id)
             .unwrap_or(0);
         let dev_dom_id = self
             .tracked
             .iter()
-            .find(|d| d.alias == "dev0" || d.alias == "dev-svc")
+            .find(|d| d.alias == "dev" || d.alias == "dev-svc")
             .map(|d| d.domain_id)
             .unwrap_or(0);
         if let Some((broker, _, _)) = self.broker.as_mut() {
@@ -351,7 +351,7 @@ impl InitShellHost {
                 ),
                 (
                     BrokerRecord::new(
-                        "tty0",
+                        "tty",
                         "cairn.tty.v1",
                         tty_ep_id,
                         tty_dom_id,
@@ -362,7 +362,7 @@ impl InitShellHost {
                 ),
                 (
                     BrokerRecord::new(
-                        "blk0",
+                        "blk",
                         "cairn.blk.v1",
                         0,
                         init_dom_id,
@@ -384,7 +384,7 @@ impl InitShellHost {
                 ),
                 (
                     BrokerRecord::new(
-                        "fs0",
+                        "fs",
                         FS_SVC_PROTOCOL,
                         if fs_dom_id != 0 { fs_ep_id } else { 0 },
                         fs_dom_id,
@@ -395,7 +395,7 @@ impl InitShellHost {
                 ),
                 (
                     BrokerRecord::new(
-                        "store0",
+                        "store",
                         "cairn.store.v1",
                         if store_dom_id != 0 { store_ep_id } else { 0 },
                         if store_dom_id != 0 {
@@ -410,7 +410,7 @@ impl InitShellHost {
                 ),
                 (
                     BrokerRecord::new(
-                        "net0",
+                        "net",
                         "cairn.net.v1",
                         if net_dom_id != 0 { net_ep_id } else { 0 },
                         if net_dom_id != 0 {
@@ -425,7 +425,7 @@ impl InitShellHost {
                 ),
                 (
                     BrokerRecord::new(
-                        "vault0",
+                        "vault",
                         VAULT_SVC_PROTOCOL,
                         if vault_dom_id != 0 { vault_ep_id } else { 0 },
                         vault_dom_id,
@@ -436,7 +436,7 @@ impl InitShellHost {
                 ),
                 (
                     BrokerRecord::new(
-                        "pty0",
+                        "pty",
                         PTY_SVC_PROTOCOL,
                         if pty_dom_id != 0 { pty_ep_id } else { 0 },
                         pty_dom_id,
@@ -447,7 +447,7 @@ impl InitShellHost {
                 ),
                 (
                     BrokerRecord::new(
-                        "usb0",
+                        "usb",
                         USB_SVC_PROTOCOL,
                         if usb_dom_id != 0 { usb_ep_id } else { 0 },
                         usb_dom_id,
@@ -458,7 +458,7 @@ impl InitShellHost {
                 ),
                 (
                     BrokerRecord::new(
-                        "hid0",
+                        "hid",
                         HID_SVC_PROTOCOL,
                         if hid_dom_id != 0 { hid_ep_id } else { 0 },
                         hid_dom_id,
@@ -469,7 +469,7 @@ impl InitShellHost {
                 ),
                 (
                     BrokerRecord::new(
-                        "time0",
+                        "time",
                         TIME_SVC_PROTOCOL,
                         if time_dom_id != 0 { time_ep_id } else { 0 },
                         time_dom_id,
@@ -480,7 +480,7 @@ impl InitShellHost {
                 ),
                 (
                     BrokerRecord::new(
-                        "log0",
+                        "log",
                         LOG_SVC_PROTOCOL,
                         if log_dom_id != 0 { log_ep_id } else { 0 },
                         log_dom_id,
@@ -491,7 +491,7 @@ impl InitShellHost {
                 ),
                 (
                     BrokerRecord::new(
-                        "session0",
+                        "session",
                         SESSION_SVC_PROTOCOL,
                         if session_dom_id != 0 { session_ep_id } else { 0 },
                         session_dom_id,
@@ -502,7 +502,7 @@ impl InitShellHost {
                 ),
                 (
                     BrokerRecord::new(
-                        "crash0",
+                        "crash",
                         CRASH_SVC_PROTOCOL,
                         if crash_dom_id != 0 { crash_ep_id } else { 0 },
                         crash_dom_id,
@@ -513,7 +513,7 @@ impl InitShellHost {
                 ),
                 (
                     BrokerRecord::new(
-                        "dns0",
+                        "dns",
                         DNS_SVC_PROTOCOL,
                         if dns_dom_id != 0 { dns_ep_id } else { 0 },
                         dns_dom_id,
@@ -524,7 +524,7 @@ impl InitShellHost {
                 ),
                 (
                     BrokerRecord::new(
-                        "dev0",
+                        "dev",
                         DEV_SVC_PROTOCOL,
                         if dev_dom_id != 0 { dev_ep_id } else { 0 },
                         dev_dom_id,
@@ -1710,11 +1710,11 @@ impl InitShellHost {
             return false;
         }
         let (policy, parsed_quota) =
-            self.boot_tree_service_policy(&["fb0", "fb-svc"], RestartPolicy::OnFault);
+            self.boot_tree_service_policy(&["fb", "fb-svc"], RestartPolicy::OnFault);
         let quota_bytes = parsed_quota.max(FB_SVC_MIN_QUOTA_BYTES);
         if let Some((dom_cap, dom_id)) = self.spawn_fb_svc_instance(quota_bytes) {
             self.tracked.push(TrackedDomain {
-                alias: String::from("fb0"),
+                alias: String::from("fb"),
                 cap_id: dom_cap,
                 domain_id: dom_id,
                 trust_tier: TrustTier::System,
@@ -1732,7 +1732,7 @@ impl InitShellHost {
             if let Some((broker, _, _)) = self.broker.as_mut() {
                 let init_dom_id = self.boot.domain_id;
                 let rec = BrokerRecord::new(
-                    "fb0",
+                    "fb",
                     FB_SVC_PROTOCOL,
                     fb_ep_id,
                     dom_id,
@@ -2274,11 +2274,11 @@ impl InitShellHost {
         // 2. Autostart out-of-process tty-svc on its capability endpoint and attach console IRQ.
         if self.tty.is_none() {
             let (policy, quota_bytes) =
-                self.boot_tree_service_policy(&["tty0", "tty-svc"], RestartPolicy::OnFault);
+                self.boot_tree_service_policy(&["tty", "tty-svc"], RestartPolicy::OnFault);
             if let Some((dom_cap, dom_id)) = self.spawn_tty_svc_instance(quota_bytes) {
                 tty_dom_id = dom_id;
                 self.tracked.push(TrackedDomain {
-                    alias: String::from("tty0"),
+                    alias: String::from("tty"),
                     cap_id: dom_cap,
                     domain_id: dom_id,
                     trust_tier: TrustTier::System,
@@ -2298,13 +2298,13 @@ impl InitShellHost {
         // 3. Autostart out-of-process store-svc (`cairn.store.v1`).
         if self.store_svc.is_none() && self.store.is_none() {
             let (policy, quota_bytes) = self.boot_tree_service_policy(
-                &["store0", "store", "store-svc"],
+                &["store", "store-svc"],
                 RestartPolicy::OnFault,
             );
             if let Some((dom_cap, dom_id)) = self.spawn_store_svc_instance(quota_bytes) {
                 store_dom_id = dom_id;
                 self.tracked.push(TrackedDomain {
-                    alias: String::from("store0"),
+                    alias: String::from("store"),
                     cap_id: dom_cap,
                     domain_id: dom_id,
                     trust_tier: TrustTier::System,
@@ -2324,10 +2324,10 @@ impl InitShellHost {
         // 3b. Autostart out-of-process fs-svc (`cairn.fs.v1`) for capability-attenuated VFS mounts.
         if self.fs_svc.is_none() && self.ext4.is_none() {
             let (policy, quota_bytes) =
-                self.boot_tree_service_policy(&["fs0", "fs-svc"], RestartPolicy::OnFault);
+                self.boot_tree_service_policy(&["fs", "fs-svc"], RestartPolicy::OnFault);
             if let Some((dom_cap, dom_id)) = self.spawn_fs_svc_instance(quota_bytes) {
                 self.tracked.push(TrackedDomain {
-                    alias: String::from("fs0"),
+                    alias: String::from("fs"),
                     cap_id: dom_cap,
                     domain_id: dom_id,
                     trust_tier: TrustTier::System,
@@ -2347,11 +2347,11 @@ impl InitShellHost {
         // 4. Autostart out-of-process net-svc (`cairn.net.v1`).
         if self.net_svc.is_none() && self.net.is_none() {
             let (policy, quota_bytes) =
-                self.boot_tree_service_policy(&["net0", "net-svc"], RestartPolicy::OnFault);
+                self.boot_tree_service_policy(&["net", "net-svc"], RestartPolicy::OnFault);
             if let Some((dom_cap, dom_id)) = self.spawn_net_svc_instance(quota_bytes) {
                 net_dom_id = dom_id;
                 self.tracked.push(TrackedDomain {
-                    alias: String::from("net0"),
+                    alias: String::from("net"),
                     cap_id: dom_cap,
                     domain_id: dom_id,
                     trust_tier: TrustTier::System,
@@ -2371,10 +2371,10 @@ impl InitShellHost {
         // 5. Autostart out-of-process vault-svc (`cairn.vault.v1`).
         if self.vault_svc.is_none() {
             let (policy, quota_bytes) =
-                self.boot_tree_service_policy(&["vault0", "vault-svc"], RestartPolicy::OnFault);
+                self.boot_tree_service_policy(&["vault", "vault-svc"], RestartPolicy::OnFault);
             if let Some((dom_cap, dom_id)) = self.spawn_vault_svc_instance(quota_bytes) {
                 self.tracked.push(TrackedDomain {
-                    alias: String::from("vault0"),
+                    alias: String::from("vault"),
                     cap_id: dom_cap,
                     domain_id: dom_id,
                     trust_tier: TrustTier::System,
@@ -2394,10 +2394,10 @@ impl InitShellHost {
         // 6. Autostart out-of-process pty-svc (`cairn.pty.v1`).
         if self.pty_svc.is_none() {
             let (policy, quota_bytes) =
-                self.boot_tree_service_policy(&["pty0", "pty-svc"], RestartPolicy::OnFault);
+                self.boot_tree_service_policy(&["pty", "pty-svc"], RestartPolicy::OnFault);
             if let Some((dom_cap, dom_id)) = self.spawn_pty_svc_instance(quota_bytes) {
                 self.tracked.push(TrackedDomain {
-                    alias: String::from("pty0"),
+                    alias: String::from("pty"),
                     cap_id: dom_cap,
                     domain_id: dom_id,
                     trust_tier: TrustTier::System,
@@ -2418,10 +2418,10 @@ impl InitShellHost {
         //    followed by isolated class-0x03 hid-svc (`cairn.hid.v1`).
         if self.usb_svc.is_none() && self.has_xhci_pci() {
             let (policy, quota_bytes) =
-                self.boot_tree_service_policy(&["usb0", "usb-svc"], RestartPolicy::OnFault);
+                self.boot_tree_service_policy(&["usb", "usb-svc"], RestartPolicy::OnFault);
             if let Some((dom_cap, dom_id)) = self.spawn_usb_svc_instance(quota_bytes) {
                 self.tracked.push(TrackedDomain {
-                    alias: String::from("usb0"),
+                    alias: String::from("usb"),
                     cap_id: dom_cap,
                     domain_id: dom_id,
                     trust_tier: TrustTier::System,
@@ -2439,10 +2439,10 @@ impl InitShellHost {
         }
         if self.hid_svc.is_none() && self.usb_svc.is_some() {
             let (policy, quota_bytes) =
-                self.boot_tree_service_policy(&["hid0", "hid-svc"], RestartPolicy::OnFault);
+                self.boot_tree_service_policy(&["hid", "hid-svc"], RestartPolicy::OnFault);
             if let Some((dom_cap, dom_id)) = self.spawn_hid_svc_instance(quota_bytes) {
                 self.tracked.push(TrackedDomain {
-                    alias: String::from("hid0"),
+                    alias: String::from("hid"),
                     cap_id: dom_cap,
                     domain_id: dom_id,
                     trust_tier: TrustTier::System,
@@ -2459,13 +2459,13 @@ impl InitShellHost {
             }
         }
 
-        // 7b. Autostart Wave C system services (`time0`, `log0`, `session0`, `crash0`, `dns0`, `dev0`).
+        // 7b. Autostart Wave C system services (`time`, `log`, `session`, `crash`, `dns`, `dev`).
         if self.time_svc.is_none() {
             let (policy, quota_bytes) =
-                self.boot_tree_service_policy(&["time0", "time-svc"], RestartPolicy::OnFault);
+                self.boot_tree_service_policy(&["time", "time-svc"], RestartPolicy::OnFault);
             if let Some((dom_cap, dom_id)) = self.spawn_time_svc_instance(quota_bytes) {
                 self.tracked.push(TrackedDomain {
-                    alias: String::from("time0"),
+                    alias: String::from("time"),
                     cap_id: dom_cap,
                     domain_id: dom_id,
                     trust_tier: TrustTier::System,
@@ -2483,10 +2483,10 @@ impl InitShellHost {
         }
         if self.log_svc.is_none() {
             let (policy, quota_bytes) =
-                self.boot_tree_service_policy(&["log0", "log-svc"], RestartPolicy::OnFault);
+                self.boot_tree_service_policy(&["log", "log-svc"], RestartPolicy::OnFault);
             if let Some((dom_cap, dom_id)) = self.spawn_log_svc_instance(quota_bytes) {
                 self.tracked.push(TrackedDomain {
-                    alias: String::from("log0"),
+                    alias: String::from("log"),
                     cap_id: dom_cap,
                     domain_id: dom_id,
                     trust_tier: TrustTier::System,
@@ -2504,10 +2504,10 @@ impl InitShellHost {
         }
         if self.session_svc.is_none() {
             let (policy, quota_bytes) = self
-                .boot_tree_service_policy(&["session0", "session-svc"], RestartPolicy::OnFault);
+                .boot_tree_service_policy(&["session", "session-svc"], RestartPolicy::OnFault);
             if let Some((dom_cap, dom_id)) = self.spawn_session_svc_instance(quota_bytes) {
                 self.tracked.push(TrackedDomain {
-                    alias: String::from("session0"),
+                    alias: String::from("session"),
                     cap_id: dom_cap,
                     domain_id: dom_id,
                     trust_tier: TrustTier::System,
@@ -2525,10 +2525,10 @@ impl InitShellHost {
         }
         if self.crash_svc.is_none() {
             let (policy, quota_bytes) =
-                self.boot_tree_service_policy(&["crash0", "crash-svc"], RestartPolicy::OnFault);
+                self.boot_tree_service_policy(&["crash", "crash-svc"], RestartPolicy::OnFault);
             if let Some((dom_cap, dom_id)) = self.spawn_crash_svc_instance(quota_bytes) {
                 self.tracked.push(TrackedDomain {
-                    alias: String::from("crash0"),
+                    alias: String::from("crash"),
                     cap_id: dom_cap,
                     domain_id: dom_id,
                     trust_tier: TrustTier::System,
@@ -2546,10 +2546,10 @@ impl InitShellHost {
         }
         if self.dns_svc.is_none() {
             let (policy, quota_bytes) =
-                self.boot_tree_service_policy(&["dns0", "dns-svc"], RestartPolicy::OnFault);
+                self.boot_tree_service_policy(&["dns", "dns-svc"], RestartPolicy::OnFault);
             if let Some((dom_cap, dom_id)) = self.spawn_dns_svc_instance(quota_bytes) {
                 self.tracked.push(TrackedDomain {
-                    alias: String::from("dns0"),
+                    alias: String::from("dns"),
                     cap_id: dom_cap,
                     domain_id: dom_id,
                     trust_tier: TrustTier::System,
@@ -2567,10 +2567,10 @@ impl InitShellHost {
         }
         if self.dev_svc.is_none() {
             let (policy, quota_bytes) =
-                self.boot_tree_service_policy(&["dev0", "dev-svc"], RestartPolicy::OnFault);
+                self.boot_tree_service_policy(&["dev", "dev-svc"], RestartPolicy::OnFault);
             if let Some((dom_cap, dom_id)) = self.spawn_dev_svc_instance(quota_bytes) {
                 self.tracked.push(TrackedDomain {
-                    alias: String::from("dev0"),
+                    alias: String::from("dev"),
                     cap_id: dom_cap,
                     domain_id: dom_id,
                     trust_tier: TrustTier::System,

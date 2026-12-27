@@ -1,0 +1,686 @@
+#!/usr/bin/env bash
+# Shared helper library for Cairn OS run & build scripts.
+# Sourced by scripts/run-shell.sh, scripts/run-gui.sh, and scripts/build-*.sh.
+# Compatible with macOS system bash 3.2+ and GNU bash 4/5.
+
+if [[ -n "${_CAIRN_LIB_COMMON_LOADED:-}" ]]; then
+    return 0
+fi
+_CAIRN_LIB_COMMON_LOADED=1
+
+# ---------------------------------------------------------------------------
+# Incremental mtime check
+# ---------------------------------------------------------------------------
+
+# cairn_outputs_up_to_date <out1> [out2 ...] -- <dep_file_or_dir1> [dep2 ...]
+# Returns 0 if CAIRN_FORCE_REBUILD != 1, all outputs exist and are non-empty,
+# and no regular file in any dependency path is newer than the oldest output.
+# Returns 1 otherwise (rebuild needed).
+cairn_outputs_up_to_date() {
+    if [[ "${CAIRN_FORCE_REBUILD:-0}" == "1" ]]; then
+        return 1
+    fi
+
+    local outputs=()
+    local deps=()
+    local in_deps=0
+    local arg
+    for arg in "$@"; do
+        if [[ "$arg" == "--" && "$in_deps" -eq 0 ]]; then
+            in_deps=1
+            continue
+        fi
+        if [[ "$in_deps" -eq 0 ]]; then
+            outputs+=("$arg")
+        else
+            deps+=("$arg")
+        fi
+    done
+
+    if [[ ${#outputs[@]} -eq 0 ]]; then
+        return 1
+    fi
+
+    local oldest=""
+    local out
+    for out in "${outputs[@]}"; do
+        if [[ ! -s "$out" ]]; then
+            return 1
+        fi
+        if [[ -z "$oldest" || "$oldest" -nt "$out" ]]; then
+            oldest="$out"
+        fi
+    done
+
+    local existing_deps=()
+    local d
+    for d in ${deps[@]+"${deps[@]}"}; do
+        if [[ -e "$d" ]]; then
+            existing_deps+=("$d")
+        fi
+    done
+
+    if [[ ${#existing_deps[@]} -eq 0 ]]; then
+        return 0
+    fi
+
+    local newer
+    newer="$(find "${existing_deps[@]}" -type f -newer "$oldest" -print -quit 2>/dev/null || true)"
+    if [[ -n "$newer" ]]; then
+        return 1
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Toolchain, profile, firmware & architecture resolution
+# ---------------------------------------------------------------------------
+
+cairn_resolve_profile() {
+    CAIRN_PROFILE="${CAIRN_PROFILE:-cairn-slim}"
+    CARGO_PROFILE_ARGS=()
+    PROFILE_DIR="$CAIRN_PROFILE"
+    case "$CAIRN_PROFILE" in
+        debug|dev)
+            PROFILE_DIR="debug"
+            ;;
+        release)
+            CARGO_PROFILE_ARGS=(--release)
+            PROFILE_DIR="release"
+            ;;
+        *)
+            CARGO_PROFILE_ARGS=(--profile "$CAIRN_PROFILE")
+            ;;
+    esac
+}
+
+cairn_ensure_limine() {
+    local tag="${1:-cairn}"
+    LIMINE_DIR="${LIMINE_DIR:-$ROOT_DIR/build/limine}"
+    LIMINE_BRANCH="${LIMINE_BRANCH:-v9.x-binary}"
+    mkdir -p "$ROOT_DIR/build"
+    if [[ ! -d "$LIMINE_DIR" ]]; then
+        echo "[$tag] Fetching Limine ($LIMINE_BRANCH)..."
+        git clone --depth=1 --branch="$LIMINE_BRANCH" \
+            https://github.com/limine-bootloader/limine.git "$LIMINE_DIR"
+    fi
+}
+
+cairn_find_edk2_fw() {
+    local arch="$1"
+    local names=()
+    case "$arch" in
+        aarch64)
+            names=(edk2-aarch64-code.fd QEMU_EFI.fd AAVMF_CODE.fd)
+            ;;
+        x86_64)
+            names=(edk2-x86_64-code.fd OVMF_CODE.fd OVMF_CODE_4M.fd OVMF.fd)
+            ;;
+        riscv64)
+            names=(edk2-riscv-code.fd RISCV_VIRT_CODE.fd)
+            ;;
+        riscv64-vars)
+            names=(edk2-riscv-vars.fd RISCV_VIRT_VARS.fd)
+            ;;
+        *)
+            echo "[cairn] Error: unknown EDK2 firmware arch '$arch'" >&2
+            return 1
+            ;;
+    esac
+    local dir name
+    for dir in \
+        "/opt/homebrew/share/qemu" \
+        "/usr/local/share/qemu" \
+        "/usr/share/qemu" \
+        "/usr/share/OVMF" \
+        "/usr/share/AAVMF" \
+        "/usr/share/qemu-efi-aarch64"; do
+        for name in "${names[@]}"; do
+            if [[ -f "$dir/$name" ]]; then
+                echo "$dir/$name"
+                return 0
+            fi
+        done
+    done
+    echo "[cairn] Error: EDK2 firmware for '$arch' not found in standard QEMU/OVMF/AAVMF paths" >&2
+    return 1
+}
+
+cairn_resolve_arch() {
+    local arch="$1"
+    LIMINE_DIR="${LIMINE_DIR:-$ROOT_DIR/build/limine}"
+    TARGET=""
+    EFI_SRC=""
+    EFI_DST=""
+    EDK2_FW=""
+    QEMU_BIN=""
+
+    case "$arch" in
+        aarch64)
+            TARGET="aarch64-unknown-none"
+            EFI_SRC="$LIMINE_DIR/BOOTAA64.EFI"
+            EFI_DST="BOOTAA64.EFI"
+            EDK2_FW="$(cairn_find_edk2_fw aarch64)"
+            QEMU_BIN="qemu-system-aarch64"
+            ;;
+        x86_64)
+            TARGET="x86_64-unknown-none"
+            EFI_SRC="$LIMINE_DIR/BOOTX64.EFI"
+            EFI_DST="BOOTX64.EFI"
+            EDK2_FW="$(cairn_find_edk2_fw x86_64)"
+            QEMU_BIN="qemu-system-x86_64"
+            ;;
+        riscv64)
+            TARGET="riscv64gc-unknown-none-elf"
+            EFI_SRC="$LIMINE_DIR/BOOTRISCV64.EFI"
+            EFI_DST="BOOTRISCV64.EFI"
+            EDK2_FW="$(cairn_find_edk2_fw riscv64)"
+            QEMU_BIN="qemu-system-riscv64"
+            ;;
+        *)
+            echo "[cairn] Error: unsupported arch '$arch' (expected aarch64, x86_64, or riscv64)" >&2
+            return 1
+            ;;
+    esac
+}
+
+cairn_find_llvm_strip() {
+    if [[ -n "${_CAIRN_LLVM_STRIP_CACHE:-}" ]]; then
+        if [[ "$_CAIRN_LLVM_STRIP_CACHE" == "NONE" ]]; then
+            return 1
+        fi
+        echo "$_CAIRN_LLVM_STRIP_CACHE"
+        return 0
+    fi
+
+    local sysroot host candidate
+    sysroot="$(rustc --print sysroot 2>/dev/null || true)"
+    host="$(rustc -vV 2>/dev/null | awk '/^host:/ {print $2}')"
+    if [[ -n "$sysroot" && -n "$host" ]]; then
+        candidate="$sysroot/lib/rustlib/$host/bin/llvm-strip"
+        if [[ -x "$candidate" ]]; then
+            _CAIRN_LLVM_STRIP_CACHE="$candidate"
+            echo "$candidate"
+            return 0
+        fi
+    fi
+    for candidate in \
+        "$(command -v llvm-strip 2>/dev/null || true)" \
+        "/opt/homebrew/opt/llvm/bin/llvm-strip" \
+        "/usr/local/opt/llvm/bin/llvm-strip" \
+        "$(xcrun -f llvm-strip 2>/dev/null || true)" \
+        "$(command -v rust-objcopy 2>/dev/null || true)"; do
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            _CAIRN_LLVM_STRIP_CACHE="$candidate"
+            echo "$candidate"
+            return 0
+        fi
+    done
+    _CAIRN_LLVM_STRIP_CACHE="NONE"
+    return 1
+}
+
+cairn_strip_elf_dir() {
+    local stage_dir="$1"
+    local strip_tool f magic
+    if ! strip_tool="$(cairn_find_llvm_strip)"; then
+        echo "[cairn] Warning: llvm-strip not found; leaving .debug_* sections in ELFs" >&2
+        return 0
+    fi
+    for f in "$stage_dir"/*; do
+        [[ -f "$f" ]] || continue
+        magic="$(od -An -tx1 -N4 "$f" | tr -d ' \n')"
+        if [[ "$magic" == "7f454c46" ]]; then
+            # Strip DWARF .debug_* sections only, preserving .symtab/.strtab and .rodata.cairn.abi.
+            "$strip_tool" --strip-debug "$f"
+        fi
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Disk images, cairn-store-seed, Stage-2 seeding & ESP staging
+# ---------------------------------------------------------------------------
+
+cairn_ensure_sparse_disks() {
+    local ext4_img="$1"
+    local nvme_img="$2"
+    mkdir -p "$(dirname "$ext4_img")" "$(dirname "$nvme_img")"
+    if [[ ! -f "$ext4_img" ]]; then
+        dd if=/dev/zero of="$ext4_img" bs=1048576 count=0 seek=64 status=none
+    fi
+    if [[ ! -f "$nvme_img" ]]; then
+        dd if=/dev/zero of="$nvme_img" bs=1048576 count=0 seek=16 status=none
+    fi
+}
+
+cairn_ensure_store_seed_bin() {
+    local tag="${1:-cairn}"
+    SEED_BIN="$ROOT_DIR/tools/cairn-store-seed/target/release/cairn-store-seed"
+    if [[ ! -x "$SEED_BIN" ]] || ! cairn_outputs_up_to_date "$SEED_BIN" -- \
+        "$ROOT_DIR/tools/cairn-store-seed/src" \
+        "$ROOT_DIR/tools/cairn-store-seed/Cargo.toml" \
+        "$ROOT_DIR/crates/cairn-store/src" \
+        "$ROOT_DIR/crates/cairn-fs/src"; then
+        echo "[$tag] Building host cairn-store-seed CLI..."
+        cargo build --quiet --release --manifest-path "$ROOT_DIR/tools/cairn-store-seed/Cargo.toml"
+    fi
+}
+
+# cairn_needs_store_seed <store_img> <seed_bin> <reseed_flag>
+# Returns 0 if store_img needs initial creation/formatting or reseed, 1 if ready.
+# Also sets CAIRN_STORE_NEEDS_FORMAT=1 when --format is required, 0 otherwise.
+cairn_needs_store_seed() {
+    local store_img="$1"
+    local seed_bin="$2"
+    local reseed_flag="${3:-0}"
+
+    CAIRN_STORE_NEEDS_FORMAT=0
+    if [[ ! -f "$store_img" ]]; then
+        CAIRN_STORE_NEEDS_FORMAT=1
+        return 0
+    fi
+    if ! "$seed_bin" list "$store_img" >/dev/null 2>&1; then
+        CAIRN_STORE_NEEDS_FORMAT=1
+        return 0
+    fi
+    if [[ "$reseed_flag" == "1" ]]; then
+        CAIRN_STORE_NEEDS_FORMAT=0
+        return 0
+    fi
+    return 1
+}
+
+# cairn_build_and_seed_stage2 <arch> <target> <bin_dir> <store_img> <seed_bin> <force_format>
+cairn_build_and_seed_stage2() {
+    local arch="$1"
+    local target="$2"
+    local bin_dir="$3"
+    local store_img="$4"
+    local seed_bin="$5"
+    local force_format="${6:-0}"
+    local tag="${CAIRN_LOG_TAG:-cairn}"
+    local store_mb="${CAIRN_STORE_MB:-32}"
+
+    echo "[$tag] Building Stage-2 userspace + SDK/guest payloads for arch=$arch ($target, profile=$CAIRN_PROFILE)..."
+    RUSTFLAGS="-C relocation-model=pic" cargo build \
+        --manifest-path "$ROOT_DIR/Cargo.toml" \
+        ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} \
+        -p cairn-net-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc \
+        -p cairn-hid-svc -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc \
+        -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-httpd \
+        -p cairn-sshd -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig \
+        -p cairn-tar -p cairn-hexdump -p cairn-sh-bin -p cairn-edit -p cairn-top \
+        -p cairn-dmesg -p cairn-lspci -p cairn-stone -p cairn-bench -p cairn-term \
+        -p cairn-fb-svc -p cairn-linux-emu \
+        --target "$target"
+
+    "$ROOT_DIR/scripts/build-sdk-examples.sh" "$arch"
+    "$ROOT_DIR/scripts/build-micropython.sh" "$arch"
+    "$ROOT_DIR/scripts/build-linux-guest.sh" "$arch"
+
+    local stage2_stage="$ROOT_DIR/build/stage2-stage-$arch"
+    rm -rf "$stage2_stage"
+    mkdir -p "$stage2_stage"
+
+    local prog
+    for prog in \
+        net-svc vault-svc pty-svc usb-svc hid-svc time-svc log-svc session-svc \
+        crash-svc dns-svc dev-svc httpd sshd ssh curl nc dig tar hexdump sh \
+        edit top dmesg lspci stone bench term fb-svc linux-emu; do
+        cp "$bin_dir/$prog" "$stage2_stage/$prog"
+    done
+    cp "$ROOT_DIR/build/sdk-bins-$arch/hello-c.elf" "$stage2_stage/hello-c"
+    cp "$ROOT_DIR/build/sdk-bins-$arch/hello-cpp.elf" "$stage2_stage/hello-cpp"
+    cp "$ROOT_DIR/build/sdk-bins-$arch/hello-zig.elf" "$stage2_stage/hello-zig"
+    cp "$ROOT_DIR/build/sdk-bins-$arch/python.elf" "$stage2_stage/python"
+    cp "$ROOT_DIR/build/linux-guest-$arch/hello-linux.elf" "$stage2_stage/hello-linux"
+    cairn_strip_elf_dir "$stage2_stage"
+
+    if [[ "$force_format" == "1" ]]; then
+        echo "[$tag] Formatting & seeding Stage-2 CairnStore ($store_img, ${store_mb} MiB)..."
+        "$seed_bin" pack "$store_img" --size-mb "$store_mb" --format "$stage2_stage"
+    else
+        echo "[$tag] Reseeding Stage-2 binaries into $store_img..."
+        "$seed_bin" pack "$store_img" --size-mb "$store_mb" "$stage2_stage"
+    fi
+}
+
+cairn_write_limine_conf() {
+    local esp_dir="$1"
+    local cmdline="$2"
+    mkdir -p "$esp_dir/boot/limine"
+    cat > "$esp_dir/boot/limine/limine.conf" <<EOF
+timeout: 0
+serial: yes
+
+/Cairn
+    protocol: limine
+    kaslr: yes
+    path: boot():/boot/cairn-kernel.elf
+    module_path: boot():/boot/init.elf
+    module_cmdline: $cmdline
+    module_path: boot():/boot/initrd.tar
+EOF
+}
+
+# cairn_stage_esp <mode> <arch> <bin_dir> <esp_dir> <cmdline> <stage1_bins...>
+# Stages Stage-1 initrd.tar + kernel + init + Limine EFI into esp_dir,
+# skipping re-stripping/re-tarring when esp_dir outputs are already newer than inputs.
+cairn_stage_esp() {
+    local mode="$1"
+    local arch="$2"
+    local bin_dir="$3"
+    local esp_dir="$4"
+    local cmdline="$5"
+    shift 5
+    local stage1_bins=("$@")
+
+    local dep_files=(
+        "$ROOT_DIR/userspace/boot.tree"
+        "$EFI_SRC"
+        "$bin_dir/cairn-kernel"
+        "$bin_dir/init"
+        "$ROOT_DIR/scripts/lib-common.sh"
+    )
+    local b
+    for b in "${stage1_bins[@]}"; do
+        dep_files+=("$bin_dir/$b")
+    done
+
+    # Verify all Stage-1 binaries exist (especially important under --no-build).
+    for b in cairn-kernel init "${stage1_bins[@]}"; do
+        if [[ ! -f "$bin_dir/$b" ]]; then
+            echo "[${CAIRN_LOG_TAG:-cairn}] Error: missing built binary $bin_dir/$b (run without --no-build first)" >&2
+            return 1
+        fi
+    done
+
+    if cairn_outputs_up_to_date \
+        "$esp_dir/EFI/BOOT/$EFI_DST" \
+        "$esp_dir/boot/cairn-kernel.elf" \
+        "$esp_dir/boot/init.elf" \
+        "$esp_dir/boot/initrd.tar" \
+        "$esp_dir/boot/limine/limine.conf" \
+        -- "${dep_files[@]}"; then
+        return 0
+    fi
+
+    local initrd_stage="$ROOT_DIR/build/initrd-stage-$mode-$arch"
+    rm -rf "$initrd_stage" "$esp_dir"
+    mkdir -p "$initrd_stage" "$esp_dir/EFI/BOOT" "$esp_dir/boot/limine"
+
+    cp "$ROOT_DIR/userspace/boot.tree" "$initrd_stage/boot.tree"
+    for b in "${stage1_bins[@]}"; do
+        cp "$bin_dir/$b" "$initrd_stage/$b"
+    done
+    cairn_strip_elf_dir "$initrd_stage"
+    COPYFILE_DISABLE=1 tar --format=ustar -cf "$esp_dir/boot/initrd.tar" -C "$initrd_stage" .
+
+    cp "$EFI_SRC" "$esp_dir/EFI/BOOT/$EFI_DST"
+    cp "$bin_dir/cairn-kernel" "$esp_dir/boot/cairn-kernel.elf"
+    cp "$bin_dir/init" "$esp_dir/boot/init.elf"
+    cairn_write_limine_conf "$esp_dir" "$cmdline"
+}
+
+# ---------------------------------------------------------------------------
+# QEMU command construction & CLI argument parsing
+# ---------------------------------------------------------------------------
+
+cairn_select_qemu_display() {
+    local qemu_bin="$1"
+    if [[ -n "${CAIRN_DISPLAY:-}" ]]; then
+        echo "$CAIRN_DISPLAY"
+        return 0
+    fi
+    case "$(uname -s)" in
+        Darwin)
+            echo "cocoa"
+            ;;
+        *)
+            local help_out
+            help_out="$("$qemu_bin" -display help 2>/dev/null || true)"
+            if grep -qx "gtk" <<<"$help_out"; then
+                echo "gtk"
+            elif grep -qx "sdl" <<<"$help_out"; then
+                echo "sdl"
+            else
+                echo "gtk"
+            fi
+            ;;
+    esac
+}
+
+# cairn_build_qemu_base_cmd <arch> <esp_dir> <ext4_img> <store_img> <nvme_img> <mode:shell|gui>
+# Populates QEMU_CMD array, ACCEL_LABEL, and DISPLAY_BACKEND.
+cairn_build_qemu_base_cmd() {
+    local arch="$1"
+    local esp_dir="$2"
+    local ext4_img="$3"
+    local store_img="$4"
+    local nvme_img="$5"
+    local mode="$6"
+
+    local smp="${CAIRN_SMP:-6}"
+    local mem="${CAIRN_MEM:-4G}"
+
+    if [[ "$mode" == "gui" ]]; then
+        DISPLAY_BACKEND="$(cairn_select_qemu_display "$QEMU_BIN")"
+    else
+        DISPLAY_BACKEND="none"
+    fi
+
+    local host_os host_arch use_hvf=0
+    host_os="$(uname -s)"
+    host_arch="$(uname -m)"
+    if [[ "$arch" == "aarch64" && "$host_os" == "Darwin" && "$host_arch" == "arm64" && "${CAIRN_TCG:-0}" != "1" ]]; then
+        use_hvf=1
+    fi
+
+    ACCEL_LABEL="native IOMMU"
+    local iommu_opt=",iommu_platform=on"
+    QEMU_CMD=()
+
+    case "$arch" in
+        aarch64)
+            if [[ "$use_hvf" == "1" ]]; then
+                ACCEL_LABEL="Apple Silicon HVF (-accel hvf -cpu host)"
+                iommu_opt=""
+                QEMU_CMD=(
+                    qemu-system-aarch64
+                    -M virt,gic-version=3
+                    -accel hvf
+                    -cpu host
+                    -smp "$smp"
+                    -m "$mem"
+                    -display "$DISPLAY_BACKEND"
+                    -serial mon:stdio
+                    -bios "$EDK2_FW"
+                )
+            else
+                QEMU_CMD=(
+                    qemu-system-aarch64
+                    -M virt,gic-version=3,iommu=smmuv3
+                    -cpu cortex-a72
+                    -smp "$smp"
+                    -m "$mem"
+                    -display "$DISPLAY_BACKEND"
+                    -serial mon:stdio
+                    -bios "$EDK2_FW"
+                )
+            fi
+            ;;
+        x86_64)
+            QEMU_CMD=(
+                qemu-system-x86_64
+                -M q35
+                -device intel-iommu,intremap=off
+                -cpu qemu64,+fsgsbase
+                -smp "$smp"
+                -m "$mem"
+                -display "$DISPLAY_BACKEND"
+                -serial mon:stdio
+                -no-reboot
+                -drive "if=pflash,format=raw,readonly=on,file=$EDK2_FW"
+            )
+            ;;
+        riscv64)
+            local riscv_vars="$ROOT_DIR/build/edk2-riscv-vars-$mode.fd"
+            cp "$(cairn_find_edk2_fw riscv64-vars)" "$riscv_vars"
+            QEMU_CMD=(
+                qemu-system-riscv64
+                -M virt
+                -device riscv-iommu-pci,off=false
+                -smp "$smp"
+                -m "$mem"
+                -display "$DISPLAY_BACKEND"
+                -serial mon:stdio
+                -drive "if=pflash,format=raw,readonly=on,file=$EDK2_FW"
+                -drive "if=pflash,format=raw,file=$riscv_vars"
+            )
+            ;;
+        *)
+            echo "[cairn] Error: unsupported arch '$arch'" >&2
+            return 1
+            ;;
+    esac
+
+    QEMU_CMD+=(
+        -drive "format=raw,file=fat:rw:$esp_dir,if=none,id=esp"
+        -device "virtio-blk-pci,drive=esp,disable-legacy=on${iommu_opt}"
+        -drive "format=raw,file=$ext4_img,if=none,id=ext4disk"
+        -device "virtio-blk-pci,drive=ext4disk,disable-legacy=on${iommu_opt}"
+        -drive "format=raw,file=$store_img,if=none,id=storedisk"
+        -device "virtio-blk-pci,drive=storedisk,disable-legacy=on${iommu_opt}"
+        -drive "format=raw,file=$nvme_img,if=none,id=nvmedisk"
+        -device "nvme,drive=nvmedisk,serial=cairn-nvme0"
+        -netdev user,id=net0
+        -device "virtio-net-pci,netdev=net0,disable-legacy=on${iommu_opt}"
+        -device "virtio-rng-pci,disable-legacy=on${iommu_opt}"
+    )
+
+    if [[ "$mode" == "gui" ]]; then
+        QEMU_CMD+=(
+            -device "virtio-gpu-pci${iommu_opt}"
+            -device "virtio-keyboard-pci${iommu_opt}"
+            -device "virtio-tablet-pci${iommu_opt}"
+        )
+    fi
+
+    QEMU_CMD+=(
+        -device qemu-xhci,id=xhci
+        -device usb-kbd,bus=xhci.0
+        -device usb-tablet,bus=xhci.0
+    )
+
+    if [[ -n "${CAIRN_HOST_SHARE_DIR:-}" ]]; then
+        QEMU_CMD+=(
+            -virtfs "local,path=$CAIRN_HOST_SHARE_DIR,mount_tag=host,security_model=none"
+        )
+    fi
+}
+
+cairn_print_run_usage() {
+    local prog="$1"
+    cat <<EOF
+Usage: $prog [aarch64|x86_64|riscv64] [--reseed] [--with-repo] [--host-dir <path>] [--no-build]
+
+Options:
+  aarch64|x86_64|riscv64   Target architecture (default: aarch64)
+  --reseed                 Rebuild Stage-2 services/SDK/guests and reseed store-<arch>.img
+  --with-repo              Mount build/stone-repo-<arch> at /host via 9P2000.L (builds if missing)
+  --host-dir <path>        Mount a host directory at /host via 9P2000.L
+  --no-build               Skip cargo/SDK builds and boot directly from existing artifacts
+  -h, --help               Show this help message
+EOF
+}
+
+cairn_parse_run_args() {
+    local prog="$1"
+    shift
+
+    ARCH="aarch64"
+    CAIRN_RESEED="${CAIRN_RESEED:-0}"
+    CAIRN_WITH_REPO="${CAIRN_WITH_REPO:-0}"
+    CAIRN_NO_BUILD="${CAIRN_NO_BUILD:-0}"
+    CAIRN_HOST_SHARE_DIR="${CAIRN_HOST_SHARE_DIR:-}"
+    local explicit_host_dir=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            aarch64|x86_64|riscv64)
+                ARCH="$1"
+                ;;
+            --reseed)
+                CAIRN_RESEED=1
+                ;;
+            --with-repo)
+                CAIRN_WITH_REPO=1
+                ;;
+            --no-build)
+                CAIRN_NO_BUILD=1
+                ;;
+            --host-dir)
+                if [[ $# -lt 2 || -z "$2" ]]; then
+                    echo "Error: --host-dir requires a directory path" >&2
+                    cairn_print_run_usage "$prog" >&2
+                    exit 1
+                fi
+                CAIRN_HOST_SHARE_DIR="$2"
+                explicit_host_dir=1
+                shift
+                ;;
+            --host-dir=*)
+                CAIRN_HOST_SHARE_DIR="${1#--host-dir=}"
+                explicit_host_dir=1
+                ;;
+            -h|--help)
+                cairn_print_run_usage "$prog"
+                exit 0
+                ;;
+            *)
+                echo "Error: unknown argument '$1'" >&2
+                cairn_print_run_usage "$prog" >&2
+                exit 1
+                ;;
+        esac
+        shift
+    done
+
+    if [[ "$CAIRN_WITH_REPO" == "1" ]]; then
+        if [[ "$explicit_host_dir" == "1" ]]; then
+            echo "Error: cannot combine --with-repo and --host-dir" >&2
+            exit 1
+        fi
+        CAIRN_HOST_SHARE_DIR="$ROOT_DIR/build/stone-repo-$ARCH"
+        if [[ ! -f "$CAIRN_HOST_SHARE_DIR/index.stone" ]]; then
+            echo "[${CAIRN_LOG_TAG:-cairn}] Building signed stone repo for $ARCH ($CAIRN_HOST_SHARE_DIR)..."
+            "$ROOT_DIR/scripts/build-stone-repo.sh" "$ARCH"
+        fi
+    fi
+
+    if [[ -n "$CAIRN_HOST_SHARE_DIR" && ! -d "$CAIRN_HOST_SHARE_DIR" ]]; then
+        echo "Error: host share directory does not exist: $CAIRN_HOST_SHARE_DIR" >&2
+        exit 1
+    fi
+}
+
+cairn_run_qemu() {
+    if [[ "${CAIRN_DRY_RUN:-0}" == "1" ]]; then
+        printf '[dry-run] %q' "${QEMU_CMD[0]}"
+        local i
+        for ((i = 1; i < ${#QEMU_CMD[@]}; i++)); do
+            printf ' %q' "${QEMU_CMD[$i]}"
+        done
+        printf '\n'
+        return 0
+    fi
+
+    if [[ -t 0 ]]; then
+        local old_stty
+        old_stty="$(stty -g)"
+        trap "stty '$old_stty' 2>/dev/null || stty sane" EXIT
+        stty raw -echo
+    fi
+
+    "${QEMU_CMD[@]}"
+}

@@ -402,7 +402,7 @@ mod tests {
         let mut out = String::new();
         render_highlighted(
             "spawn ping.elf --tier user --quota 4M --as init @12 0x2000 \"hello world\" 'raw'",
-            &["init", "blk0"],
+            &["init", "blk"],
             &mut out,
         );
         assert!(out.contains("\x1b[1;32mspawn\x1b[0m"));
@@ -476,8 +476,8 @@ mod tests {
         assert_eq!(out, "\x1b[1;32mhttp\x1b[0m \x1b[34m10.0.2.2:80\x1b[0m /");
 
         out.clear();
-        render_highlighted("describe blk0", &["init", "blk0"], &mut out);
-        assert_eq!(out, "\x1b[1;32mdescribe\x1b[0m \x1b[1;36mblk0\x1b[0m");
+        render_highlighted("describe blk", &["init", "blk"], &mut out);
+        assert_eq!(out, "\x1b[1;32mdescribe\x1b[0m \x1b[1;36mblk\x1b[0m");
     }
 
     #[test]

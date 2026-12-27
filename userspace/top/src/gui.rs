@@ -1245,7 +1245,7 @@ mod tests {
         let doms = [
             FbDomainRecord::new(1, TrustTier::System, 1, false, 1000, 0, 2_000_000, 16_000_000, 50, "init"),
             FbDomainRecord::new(2, TrustTier::User, 2, false, 5000, 4, 8_000_000, 16_000_000, 80, "term"),
-            FbDomainRecord::new(3, TrustTier::System, 1, false, 3000, 1, 4_000_000, 48_000_000, 90, "fb0"),
+            FbDomainRecord::new(3, TrustTier::System, 1, false, 3000, 1, 4_000_000, 48_000_000, 90, "fb"),
         ];
         st.update_domains(&doms);
         assert_eq!(st.rows.len(), 3);

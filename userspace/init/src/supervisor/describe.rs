@@ -221,7 +221,7 @@ impl InitShellHost {
                     "service: init (Root Supervisor)\n\
                      domain_id: {} (cap=@0, tier=system, arch={}, abi=0x{:08x})\n\
                      cpus: {} | iommu: {}\n\
-                     services: broker-svc, tty0, blk0, fs0, ext4, store0, net0, vault0, pty0, usb0, hid0, time0, log0, session0, crash0, dns0, dev0\n\
+                     services: broker-svc, tty, blk, fs, ext4, store, net, vault, pty, usb, hid, time, log, session, crash, dns, dev\n\
                      capabilities: ELF64 loader, CDT supervisor, SPSC ring manager, cairn-sh",
                     self.boot.domain_id,
                     info.arch_name,
@@ -265,7 +265,7 @@ impl InitShellHost {
                 }
                 Ok(out)
             }
-            "tty0" | "tty-svc" => {
+            "tty" | "tty-svc" => {
                 let ep_cap = self.tty_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 if let Some((tty, dom_cap, _)) = self.tty.as_mut() {
                     let dom_cap = *dom_cap;
@@ -286,19 +286,19 @@ impl InitShellHost {
                 }
                 self.describe_tty_svc_live()
             }
-            "blk0" | "blk-svc" => match self.describe_blk_svc_live() {
+            "blk" | "blk-svc" => match self.describe_blk_svc_live() {
                 Ok(desc) => Ok(desc),
                 Err(_) => {
                     let (sectors, kind, summary) = self.blk_info()?;
                     Ok(format!(
-                        "service: blk0 (in-process VirtIO-PCI fallback)\n\
+                        "service: blk (in-process VirtIO-PCI fallback)\n\
                          iommu: {} (kind={kind})\n\
                          geometry: {sectors} sectors | fs: {summary}",
                         iommu_kind_name(kind),
                     ))
                 }
             },
-            "fs0" | "fs-svc" => {
+            "fs" | "fs-svc" => {
                 let ep_cap = self.fs_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 let Some((svc, dom_cap, _, _)) = self.fs_svc.as_mut() else {
                     return Err(errno::ERR_INVAL);
@@ -321,7 +321,7 @@ impl InitShellHost {
             }
             "ext4" => {
                 if self.fs_svc.is_some() && self.ext4.is_none() {
-                    return self.describe_service_supervised("fs0");
+                    return self.describe_service_supervised("fs");
                 }
                 self.ensure_ext4()?;
                 let ext4 = self.ext4.as_ref().ok_or(errno::ERR_INVAL)?;
@@ -332,7 +332,7 @@ impl InitShellHost {
                     ext4.label(),
                 ))
             }
-            "store" | "store0" | "store-svc" | "cairn-store" => {
+            "store" | "store-svc" | "cairn-store" => {
                 let ep_cap = self.store_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 if let Some((svc, dom_cap, _)) = self.store_svc.as_mut() {
                     let dom_cap = *dom_cap;
@@ -361,7 +361,7 @@ impl InitShellHost {
                      operations: put, get, append, tag, query, seal, delete, snapshot, rollback",
                 ))
             }
-            "vault0" | "vault-svc" => {
+            "vault" | "vault-svc" => {
                 let ep_cap = self.vault_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 let Some((svc, dom_cap, _)) = self.vault_svc.as_mut() else {
                     return Err(errno::ERR_INVAL);
@@ -382,7 +382,7 @@ impl InitShellHost {
                     "{live}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
                 ))
             }
-            "pty0" | "pty-svc" => {
+            "pty" | "pty-svc" => {
                 let ep_cap = self.pty_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 let Some((svc, dom_cap, _)) = self.pty_svc.as_mut() else {
                     return Err(errno::ERR_INVAL);
@@ -403,7 +403,7 @@ impl InitShellHost {
                     "{live}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
                 ))
             }
-            "usb0" | "usb-svc" => {
+            "usb" | "usb-svc" => {
                 let ep_cap = self.usb_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 let Some((svc, dom_cap, _)) = self.usb_svc.as_mut() else {
                     return Err(errno::ERR_INVAL);
@@ -424,7 +424,7 @@ impl InitShellHost {
                     "{live}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
                 ))
             }
-            "fb0" | "fb-svc" => {
+            "fb" | "fb-svc" => {
                 let ep_cap = self.fb_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 let Some((svc, dom_cap, _, _)) = self.fb_svc.as_mut() else {
                     return Err(errno::ERR_INVAL);
@@ -445,7 +445,7 @@ impl InitShellHost {
                     "{live}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
                 ))
             }
-            "time0" | "time-svc" => {
+            "time" | "time-svc" => {
                 let ep_cap = self.time_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 let Some((svc, dom_cap, _)) = self.time_svc.as_mut() else {
                     return Err(errno::ERR_INVAL);
@@ -467,7 +467,7 @@ impl InitShellHost {
                     "{live}{sep}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
                 ))
             }
-            "log0" | "log-svc" => {
+            "log" | "log-svc" => {
                 let ep_cap = self.log_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 let Some((svc, dom_cap, _)) = self.log_svc.as_mut() else {
                     return Err(errno::ERR_INVAL);
@@ -489,7 +489,7 @@ impl InitShellHost {
                     "{live}{sep}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
                 ))
             }
-            "session0" | "session-svc" => {
+            "session" | "session-svc" => {
                 let ep_cap = self.session_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 let Some((svc, dom_cap, _)) = self.session_svc.as_mut() else {
                     return Err(errno::ERR_INVAL);
@@ -511,7 +511,7 @@ impl InitShellHost {
                     "{live}{sep}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
                 ))
             }
-            "crash0" | "crash-svc" => {
+            "crash" | "crash-svc" => {
                 let ep_cap = self.crash_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 let Some((svc, dom_cap, _)) = self.crash_svc.as_mut() else {
                     return Err(errno::ERR_INVAL);
@@ -533,7 +533,7 @@ impl InitShellHost {
                     "{live}{sep}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
                 ))
             }
-            "dns0" | "dns-svc" => {
+            "dns" | "dns-svc" => {
                 let ep_cap = self.dns_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 let Some((svc, dom_cap, _)) = self.dns_svc.as_mut() else {
                     return Err(errno::ERR_INVAL);
@@ -555,7 +555,7 @@ impl InitShellHost {
                     "{live}{sep}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
                 ))
             }
-            "dev0" | "dev-svc" => {
+            "dev" | "dev-svc" => {
                 let ep_cap = self.dev_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 let Some((svc, dom_cap, _)) = self.dev_svc.as_mut() else {
                     return Err(errno::ERR_INVAL);
@@ -577,7 +577,7 @@ impl InitShellHost {
                     "{live}{sep}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
                 ))
             }
-            "net0" | "net-svc" => {
+            "net" | "net-svc" => {
                 let ep_cap = self.net_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 if let Some((svc, dom_cap, _)) = self.net_svc.as_mut() {
                     let dom_cap = *dom_cap;
@@ -598,7 +598,7 @@ impl InitShellHost {
                 }
                 let info = self.net_info()?;
                 Ok(format!(
-                    "service: net0 (VirtIO-PCI 1.0 modern NIC + userspace TCP/IP)\n\
+                    "service: net (VirtIO-PCI 1.0 modern NIC + userspace TCP/IP)\n\
                      mac: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\n\
                      ipv4: {}.{}.{}.{} / {}.{}.{}.{} gw {}.{}.{}.{}\n\
                      iommu: {} (kind={})\n\

@@ -10,28 +10,36 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
+# shellcheck source=scripts/lib-common.sh
+source "$REPO_ROOT/scripts/lib-common.sh"
+
 TARGET_ARG="${1:-all}"
+LLD=""
 
-if ! command -v zig >/dev/null 2>&1; then
-    echo "error: zig compiler not found in PATH" >&2
-    exit 1
-fi
-
-if ! command -v cargo >/dev/null 2>&1; then
-    echo "error: cargo not found in PATH" >&2
-    exit 1
-fi
-
-if command -v rust-lld >/dev/null 2>&1; then
-    LLD="rust-lld"
-else
-    SYSROOT="$(rustc --print sysroot)"
-    LLD="$(find "$SYSROOT/lib/rustlib" -name rust-lld -type f 2>/dev/null | head -n 1 || true)"
-    if [[ -z "$LLD" ]]; then
-        echo "error: rust-lld not found in PATH or rustc sysroot" >&2
+ensure_toolchain() {
+    if [[ -n "$LLD" ]]; then
+        return 0
+    fi
+    if ! command -v zig >/dev/null 2>&1; then
+        echo "error: zig compiler not found in PATH" >&2
         exit 1
     fi
-fi
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "error: cargo not found in PATH" >&2
+        exit 1
+    fi
+    if command -v rust-lld >/dev/null 2>&1; then
+        LLD="rust-lld"
+    else
+        local sysroot
+        sysroot="$(rustc --print sysroot)"
+        LLD="$(find "$sysroot/lib/rustlib" -name rust-lld -type f 2>/dev/null | head -n 1 || true)"
+        if [[ -z "$LLD" ]]; then
+            echo "error: rust-lld not found in PATH or rustc sysroot" >&2
+            exit 1
+        fi
+    fi
+}
 
 build_arch() {
     local arch="$1"
@@ -68,6 +76,30 @@ build_arch() {
     local out_dir="$REPO_ROOT/build/sdk-bins-$arch"
     local obj_dir="$REPO_ROOT/build/sdk-obj-$arch"
     local rt_target_dir="$REPO_ROOT/build/sdk-rt-target"
+
+    if cairn_outputs_up_to_date \
+        "$out_dir/hello-c.elf" \
+        "$out_dir/hello-cpp.elf" \
+        "$out_dir/hello-zig.elf" \
+        -- \
+        "$REPO_ROOT/sdk/cairn-c-rt/src" \
+        "$REPO_ROOT/sdk/cairn-c-rt/Cargo.toml" \
+        "$REPO_ROOT/sdk/cairn-libc" \
+        "$REPO_ROOT/sdk/c" \
+        "$REPO_ROOT/sdk/cpp" \
+        "$REPO_ROOT/sdk/zig" \
+        "$REPO_ROOT/include" \
+        "$linker_script" \
+        "$REPO_ROOT/crates/cairn-abi/src" \
+        "$REPO_ROOT/crates/cairn-rt/src" \
+        "$REPO_ROOT/crates/cairn-std/src" \
+        "$REPO_ROOT/crates/cairn-svc/src" \
+        "$REPO_ROOT/scripts/build-sdk-examples.sh"; then
+        echo "==> [$arch] sdk-examples up-to-date (skip; set CAIRN_FORCE_REBUILD=1 to rebuild)"
+        return 0
+    fi
+
+    ensure_toolchain
     mkdir -p "$out_dir" "$obj_dir" "$rt_target_dir"
 
     echo "==> [$arch] Building cairn-c-rt staticlib ($rust_target)"
