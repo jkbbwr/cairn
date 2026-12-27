@@ -961,4 +961,28 @@ impl ShellRpcClient {
     ) -> Result<usize, i64> {
         self.call_resp_only(sys, sh_op::LIST_DOMAINS, [0; 4], out)
     }
+
+    /// Admin-only: graceful system poweroff (`reboot = false`) or reboot (`reboot = true`).
+    pub fn system_shutdown(
+        &mut self,
+        sys: &mut SystemRing,
+        exit_code: u32,
+        reboot: bool,
+    ) -> Result<(), i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: sh_op::SYSTEM_SHUTDOWN,
+                user_data: ud,
+                args: [exit_code as u64, u64::from(reboot), 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
 }

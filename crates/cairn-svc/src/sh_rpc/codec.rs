@@ -292,6 +292,9 @@ pub mod sh_op {
 
     /// Admin-only: list supervisor-tracked domains (`args[0] = max_resp_bytes`).
     pub const LIST_DOMAINS: u16 = 57;
+
+    /// Admin-only: graceful system poweroff (`args[1] = 0`) or reboot (`args[1] = 1`, `args[0] = exit_code`).
+    pub const SYSTEM_SHUTDOWN: u16 = 58;
 }
 
 /// Fixed 32-byte non-privileged system summary returned by [`sh_op::SYS_INFO`].

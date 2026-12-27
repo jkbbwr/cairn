@@ -818,6 +818,20 @@ impl InitShellHost {
                     (reply_slab(&out), false)
                 }
             }
+            sh_op::SYSTEM_SHUTDOWN => {
+                if !is_admin {
+                    self.record_audit_event(
+                        cairn_svc::log_svc::AuditKind::CapDenied,
+                        "sh",
+                        "User sh attempted Admin-gated SYSTEM_SHUTDOWN",
+                    );
+                    (Cqe::simple(sqe.user_data, errno::ERR_PERM, 0), false)
+                } else if sqe.args[1] != 0 {
+                    self.reboot()
+                } else {
+                    self.shutdown(sqe.args[0] as u32)
+                }
+            }
             sh_op::FS_MOUNT
             | sh_op::FS_UMOUNT
             | sh_op::AUDIT_ROTATE

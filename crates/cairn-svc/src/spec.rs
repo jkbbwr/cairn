@@ -3758,6 +3758,9 @@ const SH_OPS: &[OpSpec] = &[
     op(sh_op::DNS_FLUSH, "dns_flush", "Admin-gated DNS cache flush (ERR_PERM on User sh)", "TrustTier::System (Admin Console)", &[], "ERR_PERM on User tier", &["ERR_PERM"], "dns flush"),
     op(sh_op::CRASH_CLEAR, "crash_clear", "Admin-gated crash dump clear (ERR_PERM on User sh)", "TrustTier::System (Admin Console)", &[], "ERR_PERM on User tier", &["ERR_PERM"], "crash clear"),
     op(sh_op::AUDIO_CMD, "audio_cmd", "Execute an audio subcommand against audio-svc", "TrustTier::User", &[f("slab[0]", "args: str16"), f("args[0]", "max_resp")], "Cqe::slab(result=byte_len, slot_idx=1)", &["ERR_PERM", "ERR_INVAL"], "audio melody"),
+    op(sh_op::DEBUG_TOPPLE, "debug_topple", "Admin-gated CAIRN TOPPLED fatal screen trigger", "TrustTier::System (Admin Console)", &[f("args[0]", "mode (0=kernel, 1=init)")], "ERR_PERM on User tier", &["ERR_PERM"], "topple"),
+    op(sh_op::LIST_DOMAINS, "list_domains", "Admin-gated active supervisor domain list", "TrustTier::System (Admin Console)", &[f("args[0]", "max_resp")], "Cqe::slab(result=byte_len, slot_idx=1)", &["ERR_PERM"], "ps"),
+    op(sh_op::SYSTEM_SHUTDOWN, "system_shutdown", "Admin-gated graceful system poweroff or reboot", "TrustTier::System (Admin Console)", &[f("args[0]", "exit_code"), f("args[1]", "reboot (0=poweroff, 1=reboot)")], "ERR_PERM on User tier", &["ERR_PERM"], "shutdown"),
 ];
 
 // ============================================================================

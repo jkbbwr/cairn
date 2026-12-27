@@ -920,9 +920,25 @@ impl ShellHost for RpcShellHost {
         (0, 0, 0)
     }
 
-    fn shutdown(&mut self, _exit_code: u32) -> ! {
-        self.write_str("shutdown: ");
-        self.write_str(ADMIN_DENIAL_MSG);
+    fn shutdown(&mut self, exit_code: u32) -> ! {
+        if self.is_admin {
+            let _ = self.rpc.system_shutdown(&mut self.sys, exit_code, false);
+        } else {
+            self.write_str("shutdown: ");
+            self.write_str(ADMIN_DENIAL_MSG);
+        }
+        loop {
+            let _ = ring_enter(enter_flags::WAIT, 1, 0);
+        }
+    }
+
+    fn reboot(&mut self) -> ! {
+        if self.is_admin {
+            let _ = self.rpc.system_shutdown(&mut self.sys, 0, true);
+        } else {
+            self.write_str("reboot: ");
+            self.write_str(ADMIN_DENIAL_MSG);
+        }
         loop {
             let _ = ring_enter(enter_flags::WAIT, 1, 0);
         }
