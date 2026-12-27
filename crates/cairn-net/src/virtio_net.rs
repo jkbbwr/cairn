@@ -11,16 +11,16 @@ use core::ptr;
 use cairn_abi::errno;
 use cairn_rt::SystemRing;
 use cairn_virtio::{
-    DEFAULT_QUEUE_SIZE, DeviceCfgMode, ProbeConfig, SplitVirtqueue, VIRTQ_DESC_F_WRITE,
-    VIRTIO_DEV_NET_MODERN, VIRTIO_DEV_NET_TRANSITIONAL, VirtioPciTransport, VirtqDesc,
-    count_virtio_pci_devices, dma_rmb, dma_wmb,
+    DeviceCfgMode, ProbeConfig, SplitVirtqueue, VIRTQ_DESC_F_WRITE, VIRTIO_DEV_NET_MODERN,
+    VIRTIO_DEV_NET_TRANSITIONAL, VirtioPciTransport, VirtqDesc, count_virtio_pci_devices, dma_rmb,
+    dma_wmb,
 };
 
 /// Default non-identity IOVA used for VirtIO-Net DMA mappings.
 pub const DEFAULT_DMA_IOVA: u64 = 0x0000_0000_2800_0000;
 
-/// Size in bytes of the 32-page (128 KiB) contiguous DMA region required by [`VirtioNetDriver`].
-pub const DMA_LEN: u64 = 128 * 1024;
+/// Size in bytes of the 40-page (160 KiB) contiguous DMA region required by [`VirtioNetDriver`].
+pub const DMA_LEN: u64 = 160 * 1024;
 
 /// Virtual address stride per PCI BAR slot mapped via `OP_PCI_BAR_MAP`.
 pub const BAR_MAP_STRIDE: u64 = cairn_virtio::BAR_MAP_STRIDE;
@@ -40,12 +40,12 @@ pub const DEFAULT_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 // Feature word 0 bits (feature bits 0..31).
 const VIRTIO_NET_F_MAC_LO: u32 = 1 << 5; // bit 5
 
-// Split virtqueue parameters and 32-page (128 KiB) DMA layout offsets.
-// Page 0 (0x0000..0x0FFF): RX Virtqueue 0
-// Page 1 (0x1000..0x1FFF): TX Virtqueue 1
-// Pages 2..10 (0x2000..0x9FFF): 16 RX buffers x 2048 bytes each
-// Pages 10..18 (0xA000..0x11FFF): 16 pipelined TX buffers x 2048 bytes each
-const QUEUE_SIZE: usize = DEFAULT_QUEUE_SIZE;
+// Split virtqueue parameters and 40-page (160 KiB) DMA layout offsets.
+// Page 0 (0x0000..0x0FFF): RX Virtqueue 0 (32 descriptors)
+// Page 1 (0x1000..0x1FFF): TX Virtqueue 1 (32 descriptors)
+// Pages 2..18 (0x2000..0x11FFF): 32 RX buffers x 2048 bytes each (64 KiB)
+// Pages 18..34 (0x12000..0x21FFF): 32 pipelined TX buffers x 2048 bytes each (64 KiB)
+const QUEUE_SIZE: usize = 32;
 
 const RX_DESC_OFF: usize = 0x0000;
 const RX_AVAIL_OFF: usize = 0x0200;
@@ -56,7 +56,7 @@ const TX_AVAIL_OFF: usize = 0x1200;
 const TX_USED_OFF: usize = 0x1400;
 
 const RX_BUFS_OFF: usize = 0x2000;
-const TX_BUFS_OFF: usize = 0xA000;
+const TX_BUFS_OFF: usize = 0x12000;
 #[cfg(test)]
 const TX_BUF_OFF: usize = TX_BUFS_OFF;
 
@@ -69,9 +69,23 @@ pub trait NetDevice {
     /// Transmits a raw Ethernet II frame (without FCS).
     fn send_frame(&mut self, frame: &[u8]) -> Result<(), i64>;
 
+    /// Stages a raw Ethernet II frame for batched transmission (follow with [`Self::flush_tx`]).
+    #[inline]
+    fn stage_frame(&mut self, frame: &[u8]) -> Result<(), i64> {
+        self.send_frame(frame)
+    }
+
+    /// Commits and notifies the NIC for all frames staged via [`Self::stage_frame`].
+    #[inline]
+    fn flush_tx(&mut self) {}
+
     /// Attempts a non-blocking receive of a raw Ethernet II frame into `out`.
     /// Returns `Ok(Some(len))` when a frame was copied, or `Ok(None)` if no frame is pending.
     fn recv_frame(&mut self, out: &mut [u8]) -> Result<Option<usize>, i64>;
+
+    /// Commits and notifies the NIC for any deferred RX descriptor refills.
+    #[inline]
+    fn flush_rx(&mut self) {}
 
     /// Returns the native hardware IOMMU backend kind (`cairn_abi::iommu_kind::*`), or `0`.
     fn iommu_kind(&self) -> u32 {
@@ -104,6 +118,8 @@ pub struct VirtioNetDriver {
     tx_queue: SplitVirtqueue<QUEUE_SIZE>,
     tx_in_flight: [bool; QUEUE_SIZE],
     tx_cursor: usize,
+    tx_staged: usize,
+    rx_refill_pending: usize,
     mac: [u8; 6],
 }
 
@@ -174,6 +190,8 @@ impl VirtioNetDriver {
             tx_queue,
             tx_in_flight: [false; QUEUE_SIZE],
             tx_cursor: 0,
+            tx_staged: 0,
+            rx_refill_pending: 0,
             mac,
         })
     }
@@ -251,6 +269,10 @@ impl VirtioNetDriver {
                 return Ok(slot);
             }
         }
+        // If all TX slots are busy and some are only staged, kick the NIC first so it can drain!
+        if self.tx_staged > 0 {
+            self.flush_tx();
+        }
         for spins in 0..cairn_virtio::MAX_IO_SPINS {
             self.reclaim_tx_used();
             for offset in 0..QUEUE_SIZE {
@@ -268,9 +290,9 @@ impl VirtioNetDriver {
         Err(errno::ERR_TIMEOUT)
     }
 
-    /// Transmits a raw Ethernet II frame via pipelined TX Virtqueue 1 without blocking
-    /// per packet (reclaims completed TX descriptors lazily across 16 TX DMA buffers).
-    pub fn send_frame(&mut self, frame: &[u8]) -> Result<(), i64> {
+    /// Stages a raw Ethernet II frame into the next free TX virtqueue slot without yet
+    /// ringing the MMIO doorbell (call [`Self::flush_tx`] after staging a burst).
+    pub fn stage_frame(&mut self, frame: &[u8]) -> Result<(), i64> {
         if frame.is_empty() || frame.len() > MAX_FRAME_LEN {
             return Err(errno::ERR_INVAL);
         }
@@ -281,11 +303,9 @@ impl VirtioNetDriver {
         let dma_iova = self.transport.dma_iova();
 
         unsafe {
-            // Write zeroed 12-byte VirtIO 1.0 net header followed by bulk memcpy of the frame.
             let tx_buf = dma_va.add(slot_off);
             ptr::write(tx_buf as *mut VirtioNetHdr, VirtioNetHdr::default());
             ptr::copy_nonoverlapping(frame.as_ptr(), tx_buf.add(VIRTIO_NET_HDR_LEN), frame.len());
-            dma_wmb();
 
             self.tx_queue.write_desc(
                 slot as u16,
@@ -297,10 +317,46 @@ impl VirtioNetDriver {
                 },
             );
             self.tx_in_flight[slot] = true;
-            self.tx_queue.submit(slot as u16);
+            self.tx_queue.push_avail_staged(slot as u16);
         }
-
+        self.tx_staged += 1;
+        if self.tx_staged >= (QUEUE_SIZE / 2) {
+            self.flush_tx();
+        }
         Ok(())
+    }
+
+    /// Publishes all staged TX descriptors with a single DMA barrier and MMIO doorbell kick.
+    #[inline]
+    pub fn flush_tx(&mut self) {
+        if self.tx_staged > 0 {
+            dma_wmb();
+            unsafe {
+                self.tx_queue.commit_avail();
+                self.tx_queue.notify();
+            }
+            self.tx_staged = 0;
+        }
+    }
+
+    /// Transmits a raw Ethernet II frame via pipelined TX Virtqueue 1 without blocking
+    /// per packet (reclaims completed TX descriptors lazily across 32 TX DMA buffers).
+    pub fn send_frame(&mut self, frame: &[u8]) -> Result<(), i64> {
+        self.stage_frame(frame)?;
+        self.flush_tx();
+        Ok(())
+    }
+
+    /// Publishes any deferred RX descriptor refills with a single MMIO doorbell kick.
+    #[inline]
+    pub fn flush_rx(&mut self) {
+        if self.rx_refill_pending > 0 {
+            unsafe {
+                self.rx_queue.commit_avail();
+                self.rx_queue.notify();
+            }
+            self.rx_refill_pending = 0;
+        }
     }
 
     /// Polls RX Virtqueue 0 for a completed incoming packet, copies the Ethernet payload
@@ -336,7 +392,7 @@ impl VirtioNetDriver {
                 Ok(None)
             };
 
-            // Immediately re-post this RX descriptor onto RX avail ring and notify queue 0.
+            // Stage this RX descriptor refill; flush in batches or on `flush_rx()`.
             self.rx_queue.write_desc(
                 desc_id as u16,
                 VirtqDesc {
@@ -346,7 +402,11 @@ impl VirtioNetDriver {
                     next: 0,
                 },
             );
-            self.rx_queue.submit(desc_id as u16);
+            self.rx_queue.push_avail_staged(desc_id as u16);
+            self.rx_refill_pending += 1;
+            if self.rx_refill_pending >= 8 {
+                self.flush_rx();
+            }
 
             frame_res
         }
@@ -393,8 +453,23 @@ impl NetDevice for VirtioNetDriver {
     }
 
     #[inline]
+    fn stage_frame(&mut self, frame: &[u8]) -> Result<(), i64> {
+        VirtioNetDriver::stage_frame(self, frame)
+    }
+
+    #[inline]
+    fn flush_tx(&mut self) {
+        VirtioNetDriver::flush_tx(self)
+    }
+
+    #[inline]
     fn recv_frame(&mut self, out: &mut [u8]) -> Result<Option<usize>, i64> {
         VirtioNetDriver::recv_frame(self, out)
+    }
+
+    #[inline]
+    fn flush_rx(&mut self) {
+        VirtioNetDriver::flush_rx(self)
     }
 
     #[inline]
@@ -482,6 +557,8 @@ mod tests {
             tx_queue,
             tx_in_flight: [false; QUEUE_SIZE],
             tx_cursor: 0,
+            tx_staged: 0,
+            rx_refill_pending: 0,
             mac: [0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC],
         }
     }
@@ -576,6 +653,7 @@ mod tests {
 
         let mut out = [0u8; 64];
         let n = drv.recv_frame(&mut out).expect("rx recv").expect("frame");
+        drv.flush_rx();
         assert_eq!(n, 20);
         for (i, &byte) in out.iter().enumerate().take(20) {
             assert_eq!(byte, (i as u8) ^ 0xFF);

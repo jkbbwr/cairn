@@ -36,7 +36,7 @@ use crate::http::{
 };
 
 const USAGE: &str =
-    "usage: httpd [port] [--once|-1] [--quiet|-q] [--root <dir>] [--allow-upload]";
+    "usage: httpd [port] [--once|-1] [--quiet|-q] [--bench-local] [--root <dir>] [--allow-upload]";
 const IPC_WRITE_CHUNK: usize = 4096;
 const KEEPALIVE_TIMEOUT_NS: u64 = KEEPALIVE_TIMEOUT_SECS * 1_000_000_000;
 const ACCEPT_BURST_MAX: usize = 16;
@@ -801,11 +801,164 @@ async fn handle_client(
     }
 }
 
+async fn recv_http_response(
+    stream: &mut net::TcpStream,
+    buf: &mut Vec<u8>,
+    scratch: &mut [u8],
+) -> cairn::Result<usize> {
+    buf.clear();
+    let mut header_end: Option<usize> = None;
+    let mut content_len: usize = 0;
+
+    loop {
+        if header_end.is_none() {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let hend = pos + 4;
+                header_end = Some(hend);
+                if let Ok(hdr_str) = core::str::from_utf8(&buf[..pos]) {
+                    for line in hdr_str.split("\r\n").skip(1) {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                            && let Ok(cl) = v.trim().parse::<usize>()
+                        {
+                            content_len = cl;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(hend) = header_end
+            && buf.len() >= hend + content_len
+        {
+            return Ok(hend + content_len);
+        }
+        match fast_read(stream, scratch, None).await {
+            ReadStatus::Data(n) => buf.extend_from_slice(&scratch[..n]),
+            ReadStatus::Eof => {
+                if let Some(hend) = header_end {
+                    return Ok(buf.len().saturating_sub(hend));
+                }
+                return Err(Error::Errno(errno::ERR_AGAIN));
+            }
+            ReadStatus::Timeout | ReadStatus::Error => {
+                return Err(Error::Errno(errno::ERR_TIMEOUT));
+            }
+        }
+    }
+}
+
+async fn run_local_bench(port: u16, state: Rc<ServerState>) -> cairn::Result<()> {
+    let listener = net::TcpListener::bind(port)?;
+    let stop = Rc::new(Cell::new(false));
+    let stop_srv = stop.clone();
+    let state_srv = state.clone();
+
+    let server_task = task::spawn(async move {
+        while !stop_srv.get() {
+            let mut got = false;
+            for _ in 0..8 {
+                if let Ok((stream, ip, p)) = listener.accept_timeout(0) {
+                    got = true;
+                    task::spawn(handle_client(stream, ip, p, state_srv.clone()));
+                } else {
+                    break;
+                }
+            }
+            if !got {
+                task::yield_now().await;
+            }
+        }
+    });
+
+    let run_case = |label: &'static str, req_bytes: &'static [u8], iters: usize, keep_alive: bool| {
+        let label_owned = label;
+        async move {
+            let mut lats_ns = Vec::with_capacity(iters);
+            let mut total_bytes: u64 = 0;
+            let mut resp_buf = Vec::with_capacity(18 * 1024);
+            let mut scratch = [0u8; 4096];
+
+            let t0 = time::now_ns();
+            if keep_alive {
+                let mut cli = net::TcpStream::connect(net::Ipv4Addr::LOCALHOST, port)?;
+                // Give server task a turn to accept the established loopback socket.
+                task::yield_now().await;
+                for _ in 0..iters {
+                    let s0 = time::now_ns();
+                    fast_write_all(&mut cli, req_bytes).await?;
+                    let n = recv_http_response(&mut cli, &mut resp_buf, &mut scratch).await?;
+                    total_bytes += n as u64;
+                    lats_ns.push(time::now_ns().saturating_sub(s0));
+                }
+                let _ = cli.close();
+            } else {
+                for _ in 0..iters {
+                    let s0 = time::now_ns();
+                    let mut cli = net::TcpStream::connect(net::Ipv4Addr::LOCALHOST, port)?;
+                    task::yield_now().await;
+                    fast_write_all(&mut cli, req_bytes).await?;
+                    let n = recv_http_response(&mut cli, &mut resp_buf, &mut scratch).await?;
+                    total_bytes += n as u64;
+                    let _ = cli.close();
+                    lats_ns.push(time::now_ns().saturating_sub(s0));
+                }
+            }
+            let elapsed_ns = time::now_ns().saturating_sub(t0).max(1);
+            lats_ns.sort_unstable();
+            let p50_us = lats_ns[iters / 2] / 1_000;
+            let p99_us = lats_ns[(iters * 99) / 100] / 1_000;
+            let req_s_x10 = (iters as u128 * 10_000_000_000u128) / (elapsed_ns as u128);
+            let mib_s_x100 = (total_bytes as u128 * 100_000_000_000u128)
+                / ((elapsed_ns as u128) * 1_048_576u128);
+            println!(
+                "LOCAL-BENCH|{label_owned}|req_s={}.{}|p50_ms={}.{:03}|p99_ms={}.{:03}|mib_s={}.{:02}|ok={iters}",
+                req_s_x10 / 10,
+                req_s_x10 % 10,
+                p50_us / 1000,
+                p50_us % 1000,
+                p99_us / 1000,
+                p99_us % 1000,
+                mib_s_x100 / 100,
+                mib_s_x100 % 100,
+            );
+            io::flush();
+            Ok::<(), Error>(())
+        }
+    };
+
+    run_case(
+        "Keep-Alive GET /",
+        b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        500,
+        true,
+    )
+    .await?;
+    run_case(
+        "Keep-Alive GET /bench/16k",
+        b"GET /bench/16k HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        200,
+        true,
+    )
+    .await?;
+    run_case(
+        "Conn:close GET /",
+        b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        150,
+        false,
+    )
+    .await?;
+
+    stop.set(true);
+    let _ = server_task.await;
+    Ok(())
+}
+
 #[cairn::main]
 async fn main() -> cairn::Result<()> {
     let mut port: u16 = env::var_or("PORT", 8080u32).clamp(1, 65535) as u16;
     let mut once = false;
     let mut quiet = false;
+    let mut bench_local = false;
     let mut root: Option<String> = None;
     let mut allow_upload = false;
 
@@ -815,6 +968,10 @@ async fn main() -> cairn::Result<()> {
         match args[i].as_str() {
             "--once" | "-1" => once = true,
             "--quiet" | "-q" => quiet = true,
+            "--bench-local" => {
+                bench_local = true;
+                quiet = true;
+            }
             "--allow-upload" => allow_upload = true,
             "--root" => {
                 i += 1;
@@ -872,6 +1029,10 @@ async fn main() -> cairn::Result<()> {
         bench_16k_etag,
         active_conns: Cell::new(0),
     });
+
+    if bench_local {
+        return run_local_bench(port, state).await;
+    }
 
     let listener = net::TcpListener::bind(port)?;
     let mode_desc = match (&state.root, state.allow_upload, state.quiet) {

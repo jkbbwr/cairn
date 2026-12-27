@@ -241,6 +241,23 @@ impl<D: NetDevice> NetStack<D> {
     }
 
     #[inline]
+    pub(super) fn transmit_frame_staged(
+        &mut self,
+        dst_ip: Ipv4Addr,
+        frame: &[u8],
+    ) -> Result<(), i64> {
+        if self.is_local_loopback(dst_ip) {
+            if self.loopback_rx.len() >= MAX_LOOPBACK_FRAMES {
+                self.loopback_rx.pop_front();
+            }
+            self.loopback_rx.push_back(frame.to_vec());
+            Ok(())
+        } else {
+            self.device.stage_frame(frame)
+        }
+    }
+
+    #[inline]
     pub(super) fn transmit_frame(&mut self, dst_ip: Ipv4Addr, frame: &[u8]) -> Result<(), i64> {
         if self.is_local_loopback(dst_ip) {
             if self.loopback_rx.len() >= MAX_LOOPBACK_FRAMES {
@@ -310,12 +327,13 @@ impl<D: NetDevice> NetStack<D> {
     pub fn poll_once(&mut self) -> Result<bool, i64> {
         self.poll_ticks = self.poll_ticks.wrapping_add(1);
         let got = self.poll_one_frame()?;
+        self.device.flush_rx();
         self.tcp_retransmit_tick();
         Ok(got)
     }
 
     /// Drains up to `max_frames` queued incoming Ethernet frames (local loopback + NIC RX
-    /// ring) in a single burst, running TCP retransmission timers once at the end.
+    /// ring) in a single burst, flushing RX refills and TCP retransmission timers once at the end.
     pub fn poll_drain(&mut self, max_frames: usize) -> Result<usize, i64> {
         self.poll_ticks = self.poll_ticks.wrapping_add(1);
         let mut drained = 0usize;
@@ -326,6 +344,7 @@ impl<D: NetDevice> NetStack<D> {
             }
             drained += 1;
         }
+        self.device.flush_rx();
         self.tcp_retransmit_tick();
         Ok(drained)
     }

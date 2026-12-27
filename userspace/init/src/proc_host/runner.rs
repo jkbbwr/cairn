@@ -350,8 +350,8 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
 
         if handled {
             peer_cons.commit_sq();
-            peer_cons.flush_cq();
-            if db_cap != CapId::INVALID {
+            let needs_notify = peer_cons.flush_cq_needs_notify();
+            if needs_notify && db_cap != CapId::INVALID {
                 let db_ud = bump_ud(next_ud);
                 if sys.push_doorbell_ring(db_cap, db_ud).is_ok() {
                     let _ = sys.submit();
@@ -464,7 +464,11 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
             break;
         }
 
-        let _ = sys.yield_now();
+        if used_proc_ipc && idle_iters < 32 {
+            core::hint::spin_loop();
+        } else {
+            let _ = sys.yield_now();
+        }
     }
 
     // Clean teardown: revoke child domain, doorbell, close endpoint, revoke quota, unmap ring.

@@ -462,7 +462,7 @@ pub fn parse_udp(
     Some((hdr, &slice[UDP_HEADER_LEN..]))
 }
 
-/// Decoded TCP segment header.
+/// Decoded TCP segment header (including RFC 7323 Window Scale & MSS options when present).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TcpHeader {
     pub src_port: u16,
@@ -474,6 +474,8 @@ pub struct TcpHeader {
     pub window: u16,
     pub checksum: u16,
     pub urgent_ptr: u16,
+    pub mss: Option<u16>,
+    pub wscale: Option<u8>,
 }
 
 /// Encodes a TCP segment (20-byte header + `payload`) with IPv4 pseudo-header checksum.
@@ -522,6 +524,31 @@ pub fn parse_tcp(
     if transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, data) != 0 {
         return None;
     }
+    let mut mss = None;
+    let mut wscale = None;
+    let mut opt_i = TCP_HEADER_LEN;
+    while opt_i < hdr_len {
+        match data[opt_i] {
+            0 => break, // EOL
+            1 => opt_i += 1, // NOP
+            kind => {
+                if opt_i + 1 >= hdr_len {
+                    break;
+                }
+                let opt_len = data[opt_i + 1] as usize;
+                if opt_len < 2 || opt_i + opt_len > hdr_len {
+                    break;
+                }
+                if kind == 2 && opt_len == 4 {
+                    mss = Some(u16::from_be_bytes([data[opt_i + 2], data[opt_i + 3]]));
+                } else if kind == 3 && opt_len == 3 {
+                    wscale = Some(data[opt_i + 2].min(14));
+                }
+                opt_i += opt_len;
+            }
+        }
+    }
+
     let hdr = TcpHeader {
         src_port: u16::from_be_bytes([data[0], data[1]]),
         dst_port: u16::from_be_bytes([data[2], data[3]]),
@@ -532,6 +559,8 @@ pub fn parse_tcp(
         window: u16::from_be_bytes([data[14], data[15]]),
         checksum: u16::from_be_bytes([data[16], data[17]]),
         urgent_ptr: u16::from_be_bytes([data[18], data[19]]),
+        mss,
+        wscale,
     };
     Some((hdr, &data[hdr_len..]))
 }

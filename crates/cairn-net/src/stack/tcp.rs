@@ -198,7 +198,8 @@ pub(super) struct TcpConn {
     snd_una: u32,
     snd_nxt: u32,
     pub(super) rcv_nxt: u32,
-    pub(super) peer_window: u16,
+    pub(super) peer_window: u32,
+    pub(super) peer_wscale: u8,
     pub(super) rtt: RttEstimator,
     syn_sent_at: Option<u64>,
     time_wait_since: Option<u64>,
@@ -360,8 +361,12 @@ impl<D: NetDevice> NetStack<D> {
         }
     }
 
+    /// 8-byte TCP SYN/SYN-ACK options: MSS = 1460 + NOP + RFC 7323 WScale = 0
+    /// (negotiates window scaling so the peer's advertised window scales by `peer_wscale`).
+    const SYN_OPTIONS: [u8; 8] = [2, 4, (TCP_MSS >> 8) as u8, (TCP_MSS & 0xFF) as u8, 1, 3, 3, 0];
+
     #[allow(clippy::too_many_arguments)]
-    fn send_tcp_segment(
+    fn send_tcp_segment_inner(
         &mut self,
         dst_mac: [u8; 6],
         dst_ip: Ipv4Addr,
@@ -371,9 +376,13 @@ impl<D: NetDevice> NetStack<D> {
         ack: u32,
         flags: u8,
         window: u16,
+        opts: &[u8],
         payload: &[u8],
+        staged: bool,
     ) -> Result<(), i64> {
-        let tcp_len = TCP_HEADER_LEN + payload.len();
+        debug_assert!(opts.len() % 4 == 0 && opts.len() <= 40);
+        let tcp_hdr_len = TCP_HEADER_LEN + opts.len();
+        let tcp_len = tcp_hdr_len + payload.len();
         let total_len = ETH_HEADER_LEN + IPV4_HEADER_LEN + tcp_len;
         if total_len > super::RX_SCRATCH_LEN {
             return Err(errno::ERR_INVAL);
@@ -408,7 +417,7 @@ impl<D: NetDevice> NetStack<D> {
             let ip_csum = checksum16(ip);
             ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
         }
-        // TCP header (20 B) + payload
+        // TCP header (20 + opts) + payload
         let tcp_start = ETH_HEADER_LEN + IPV4_HEADER_LEN;
         {
             let tcp = &mut frame[tcp_start..total_len];
@@ -416,17 +425,42 @@ impl<D: NetDevice> NetStack<D> {
             tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
             tcp[4..8].copy_from_slice(&seq.to_be_bytes());
             tcp[8..12].copy_from_slice(&ack.to_be_bytes());
-            tcp[12] = 0x50; // data offset = 5 (20 bytes)
+            tcp[12] = ((tcp_hdr_len / 4) as u8) << 4;
             tcp[13] = flags;
             tcp[14..16].copy_from_slice(&window.to_be_bytes());
             tcp[16..18].copy_from_slice(&0u16.to_be_bytes());
             tcp[18..20].copy_from_slice(&0u16.to_be_bytes());
-            tcp[TCP_HEADER_LEN..].copy_from_slice(payload);
+            if !opts.is_empty() {
+                tcp[TCP_HEADER_LEN..tcp_hdr_len].copy_from_slice(opts);
+            }
+            tcp[tcp_hdr_len..].copy_from_slice(payload);
             let tcp_csum = transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, tcp);
             tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
         }
 
-        self.transmit_frame(dst_ip, &frame[..total_len])
+        if staged {
+            self.transmit_frame_staged(dst_ip, &frame[..total_len])
+        } else {
+            self.transmit_frame(dst_ip, &frame[..total_len])
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_tcp_segment(
+        &mut self,
+        dst_mac: [u8; 6],
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        window: u16,
+        payload: &[u8],
+    ) -> Result<(), i64> {
+        self.send_tcp_segment_inner(
+            dst_mac, dst_ip, src_port, dst_port, seq, ack, flags, window, &[], payload, false,
+        )
     }
 
     fn maybe_send_window_update(&mut self, conn_id: usize, prev_wnd: u16) {
@@ -596,6 +630,8 @@ impl<D: NetDevice> NetStack<D> {
             {
                 let isn = self.next_isn(tcp.dst_port, src_ip, tcp.src_port);
                 let rcv_nxt = tcp.seq.wrapping_add(1);
+                let peer_wscale = tcp.wscale.unwrap_or(0);
+                let use_syn_opts = tcp.wscale.is_some();
                 let conn = TcpConn {
                     local_port: tcp.dst_port,
                     remote_ip: src_ip,
@@ -605,7 +641,8 @@ impl<D: NetDevice> NetStack<D> {
                     snd_una: isn,
                     snd_nxt: isn.wrapping_add(1),
                     rcv_nxt,
-                    peer_window: tcp.window,
+                    peer_window: tcp.window as u32,
+                    peer_wscale,
                     rtt: self.new_rtt_estimator(),
                     syn_sent_at: Some(now),
                     time_wait_since: None,
@@ -618,7 +655,8 @@ impl<D: NetDevice> NetStack<D> {
                 };
                 let rcv_wnd = conn.rcv_wnd();
                 self.alloc_tcp_slot(conn);
-                let _ = self.send_tcp_segment(
+                let opts: &[u8] = if use_syn_opts { &Self::SYN_OPTIONS } else { &[] };
+                let _ = self.send_tcp_segment_inner(
                     src_mac,
                     src_ip,
                     tcp.dst_port,
@@ -627,7 +665,9 @@ impl<D: NetDevice> NetStack<D> {
                     rcv_nxt,
                     TCP_SYN | TCP_ACK,
                     rcv_wnd,
+                    opts,
                     &[],
+                    false,
                 );
             }
             return;
@@ -691,13 +731,17 @@ impl<D: NetDevice> NetStack<D> {
                 return;
             }
 
-            // Advance snd_una, update peer_window (including pure window-update ACKs),
+            // Advance snd_una, update peer_window (scaled per RFC 7323 on non-SYN segments),
             // and drop acknowledged segments from tx_unacked.
             if (tcp.flags & TCP_ACK) != 0 {
                 let ack_diff = tcp.ack.wrapping_sub(conn.snd_una) as i32;
                 let max_diff = conn.snd_nxt.wrapping_sub(conn.snd_una) as i32;
                 if ack_diff >= 0 && ack_diff <= max_diff {
-                    conn.peer_window = tcp.window;
+                    if (tcp.flags & TCP_SYN) == 0 {
+                        conn.peer_window = (tcp.window as u32) << conn.peer_wscale;
+                    } else {
+                        conn.peer_window = tcp.window as u32;
+                    }
                     if ack_diff > 0 {
                         conn.snd_una = tcp.ack;
                         conn.ack_tx_unacked(tcp.ack, now);
@@ -711,7 +755,8 @@ impl<D: NetDevice> NetStack<D> {
                         && tcp.ack == conn.snd_nxt
                     {
                         conn.snd_una = tcp.ack;
-                        conn.peer_window = tcp.window;
+                        conn.peer_wscale = tcp.wscale.unwrap_or(0);
+                        conn.peer_window = tcp.window as u32;
                         if let Some(sent_at) = conn.syn_sent_at.take() {
                             conn.rtt.update(now.saturating_sub(sent_at));
                         }
@@ -895,9 +940,12 @@ impl<D: NetDevice> NetStack<D> {
         self.tcp_conns.len()
     }
 
-    /// Returns the last receive window advertised by the peer on `conn_id`.
+    /// Returns the last receive window advertised by the peer on `conn_id` (clamped to `u16::MAX`).
     pub fn tcp_peer_window(&self, conn_id: usize) -> Option<u16> {
-        self.tcp_conns.get(conn_id)?.as_ref().map(|c| c.peer_window)
+        self.tcp_conns
+            .get(conn_id)?
+            .as_ref()
+            .map(|c| c.peer_window.min(u16::MAX as u32) as u16)
     }
 
     /// Returns the exact receive window currently advertised by this stack on `conn_id`.
@@ -941,7 +989,8 @@ impl<D: NetDevice> NetStack<D> {
             snd_una: isn,
             snd_nxt: isn.wrapping_add(1),
             rcv_nxt: 0,
-            peer_window: u16::MAX,
+            peer_window: u16::MAX as u32,
+            peer_wscale: 0,
             rtt: self.new_rtt_estimator(),
             syn_sent_at: Some(now),
             time_wait_since: None,
@@ -955,8 +1004,18 @@ impl<D: NetDevice> NetStack<D> {
         let init_wnd = conn.rcv_wnd();
         let conn_id = self.alloc_tcp_slot(conn);
 
-        self.send_tcp_segment(
-            dst_mac, dst_ip, local_port, dst_port, isn, 0, TCP_SYN, init_wnd, &[],
+        self.send_tcp_segment_inner(
+            dst_mac,
+            dst_ip,
+            local_port,
+            dst_port,
+            isn,
+            0,
+            TCP_SYN,
+            init_wnd,
+            &Self::SYN_OPTIONS,
+            &[],
+            false,
         )?;
 
         let retry_interval = (max_polls / 4).max(32);
@@ -1028,7 +1087,7 @@ impl<D: NetDevice> NetStack<D> {
         let slice = &data[..to_send];
         let mut queued = Vec::new();
         for chunk in slice.chunks(TCP_MSS) {
-            self.send_tcp_segment(
+            self.send_tcp_segment_inner(
                 mac,
                 dst_ip,
                 sport,
@@ -1037,7 +1096,9 @@ impl<D: NetDevice> NetStack<D> {
                 ack,
                 TCP_PSH | TCP_ACK,
                 rcv_wnd,
+                &[],
                 chunk,
+                true,
             )?;
             queued.push(TxUnackedSegment {
                 seq,
@@ -1050,6 +1111,7 @@ impl<D: NetDevice> NetStack<D> {
             });
             seq = seq.wrapping_add(chunk.len() as u32);
         }
+        self.device.flush_tx();
 
         if let Some(conn) = self.tcp_conns[conn_id].as_mut() {
             conn.snd_nxt = seq;

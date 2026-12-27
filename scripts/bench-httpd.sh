@@ -437,25 +437,28 @@ try:
             raise RuntimeError(f"Cairn shell prompt did not appear (see {serial_log_path})")
 
         # Small settle delay, then pace one character per 60ms while draining serial redraws
+        def send_paced(cmd_bytes):
+            fd_inner = qemu_proc.stdout.fileno()
+            for b in cmd_bytes:
+                qemu_proc.stdin.write(bytes([b]))
+                qemu_proc.stdin.flush()
+                char_deadline = time.monotonic() + 0.08
+                while True:
+                    rem = char_deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    r, _, _ = select.select([fd_inner], [], [], rem)
+                    if r:
+                        chunk = os.read(fd_inner, 4096)
+                        if chunk:
+                            serial_buf.extend(chunk)
+                            log_file.write(chunk)
+                            log_file.flush()
+
+        # Small settle delay, then pace one character per 80ms while draining serial redraws
         # so cairn-sh finishes each line-editor render and never drops a UART RX byte.
         time.sleep(0.5)
-        fd = qemu_proc.stdout.fileno()
-        cmd_bytes = b"httpd 8080 --quiet\r"
-        for b in cmd_bytes:
-            qemu_proc.stdin.write(bytes([b]))
-            qemu_proc.stdin.flush()
-            char_deadline = time.monotonic() + 0.08
-            while True:
-                rem = char_deadline - time.monotonic()
-                if rem <= 0:
-                    break
-                r, _, _ = select.select([fd], [], [], rem)
-                if r:
-                    chunk = os.read(fd, 4096)
-                    if chunk:
-                        serial_buf.extend(chunk)
-                        log_file.write(chunk)
-                        log_file.flush()
+        send_paced(b"httpd 8080 --quiet\r")
 
         if not wait_for_serial([b"httpd: listening on 0.0.0.0:8080"], timeout_s=20.0):
             raise RuntimeError(f"Cairn httpd did not report listening (see {serial_log_path})")
@@ -467,9 +470,45 @@ try:
         for key, label, path, extra in workloads:
             cairn_results[key] = run_oha(f"http://127.0.0.1:{cairn_port}{path}", extra, f"Cairn {label}")
 
+        # Stop external httpd and run native in-guest 127.0.0.1 loopback benchmark (zero QEMU SLIRP NAT).
+        local_results = {}
         try:
             qemu_proc.stdin.write(b"q")
             qemu_proc.stdin.flush()
+            if wait_for_serial([b"httpd: stopped"], timeout_s=5.0):
+                time.sleep(0.35)
+                serial_buf.clear()
+                print("[bench-httpd] Running Cairn native in-guest 127.0.0.1 loopback benchmark (zero SLIRP)...")
+                send_paced(b"httpd 8081 --bench-local\r")
+                wait_for_serial([b"LOCAL-BENCH|Conn:close GET /"], timeout_s=25.0)
+                time.sleep(0.25)
+                fd_inner = qemu_proc.stdout.fileno()
+                while select.select([fd_inner], [], [], 0.05)[0]:
+                    chunk = os.read(fd_inner, 4096)
+                    if not chunk:
+                        break
+                    serial_buf.extend(chunk)
+                    log_file.write(chunk)
+                    log_file.flush()
+                label_to_key = {lbl: k for k, lbl, _, _ in workloads}
+                for ln in serial_buf.decode("utf-8", "replace").splitlines():
+                    if "LOCAL-BENCH|" not in ln:
+                        continue
+                    part = ln.split("LOCAL-BENCH|", 1)[1].strip()
+                    fields = part.split("|")
+                    if len(fields) < 6:
+                        continue
+                    k = label_to_key.get(fields[0])
+                    if not k:
+                        continue
+                    kv = dict(f.split("=", 1) for f in fields[1:] if "=" in f)
+                    local_results[k] = {
+                        "rps": float(kv.get("req_s", "0")),
+                        "p50_ms": float(kv.get("p50_ms", "0")),
+                        "p99_ms": float(kv.get("p99_ms", "0")),
+                        "mib_s": float(kv.get("mib_s", "0")),
+                        "ok_200": int(kv.get("ok", "0")),
+                    }
         except Exception:
             pass
     finally:
@@ -479,10 +518,10 @@ try:
     # ------------------------------------------------------------------
     # Phase 3: Side-by-side comparison table
     # ------------------------------------------------------------------
-    print("\n" + "=" * 98)
+    print("\n" + "=" * 102)
     print(f"  HTTP/1.1 Benchmark Comparison: Cairn OS vs macOS ({accel_label}, -c {concurrency} -z {duration})")
-    print("=" * 98)
-    hdr = f"{'Workload':<26} {'Server':<10} {'Req/s':>11} {'p50 (ms)':>10} {'p99 (ms)':>10} {'MiB/s':>10} {'OK 200':>9} {'Ratio':>8}"
+    print("=" * 102)
+    hdr = f"{'Workload':<26} {'Server':<14} {'Req/s':>11} {'p50 (ms)':>10} {'p99 (ms)':>10} {'MiB/s':>10} {'OK 200':>9} {'Ratio':>8}"
     print(hdr)
     print("-" * len(hdr))
 
@@ -492,16 +531,23 @@ try:
         c = cairn_results[key]
         ratio = (c["rps"] / h["rps"] * 100.0) if h["rps"] > 0 else 0.0
         print(
-            f"{label:<26} {'macOS':<10} {h['rps']:>11,.1f} {h['p50_ms']:>10.3f} {h['p99_ms']:>10.3f} {h['mib_s']:>10.2f} {h['ok_200']:>9,} {'100.0%':>8}"
+            f"{label:<26} {'macOS 127.0':<14} {h['rps']:>11,.1f} {h['p50_ms']:>10.3f} {h['p99_ms']:>10.3f} {h['mib_s']:>10.2f} {h['ok_200']:>9,} {'100.0%':>8}"
         )
+        if key in local_results:
+            l = local_results[key]
+            l_ratio = (l["rps"] / h["rps"] * 100.0) if h["rps"] > 0 else 0.0
+            print(
+                f"{'':<26} {'Cairn 127.0':<14} {l['rps']:>11,.1f} {l['p50_ms']:>10.3f} {l['p99_ms']:>10.3f} {l['mib_s']:>10.2f} {l['ok_200']:>9,} {l_ratio:>7.1f}%"
+            )
         print(
-            f"{'':<26} {'Cairn OS':<10} {c['rps']:>11,.1f} {c['p50_ms']:>10.3f} {c['p99_ms']:>10.3f} {c['mib_s']:>10.2f} {c['ok_200']:>9,} {ratio:>7.1f}%"
+            f"{'':<26} {'Cairn SLIRP':<14} {c['rps']:>11,.1f} {c['p50_ms']:>10.3f} {c['p99_ms']:>10.3f} {c['mib_s']:>10.2f} {c['ok_200']:>9,} {ratio:>7.1f}%"
         )
         print("-" * len(hdr))
         if h["ok_200"] == 0 or c["ok_200"] == 0:
             failed = True
 
-    print("Note: Cairn OS traffic traverses macOS loopback -> QEMU SLIRP NAT -> VirtIO-net -> net-svc IPC -> httpd.")
+    print("Note: 'Cairn 127.0' = native in-guest loopback TCP (cairn-net + net-svc + httpd, 1 client, zero SLIRP).")
+    print("      'Cairn SLIRP' = macOS oha (-c 4) -> QEMU SLIRP NAT -> VirtIO-net -> net-svc -> httpd.")
     if failed:
         print("ERROR: One or more benchmark workloads recorded zero 200 OK responses!", file=sys.stderr)
         sys.exit(1)

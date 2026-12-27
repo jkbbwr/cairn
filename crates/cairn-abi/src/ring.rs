@@ -6,6 +6,8 @@ use core::sync::atomic::{AtomicU32, Ordering, fence};
 
 use crate::opcodes::cqe_flags;
 
+/// `ProducerControl.flags` bit: producer is parking/idle and requires a doorbell kick on new CQEs.
+pub const PRODUCER_FLAG_CQ_NOTIFY_ON_EMPTY: u32 = 1 << 0;
 /// `ConsumerControl.flags` bit: consumer is parking/idle and requires a doorbell kick on new SQEs.
 pub const CONSUMER_FLAG_SQ_NOTIFY_ON_EMPTY: u32 = 1 << 0;
 /// `ConsumerControl.flags` bit: completion queue overflowed at least once.
@@ -360,6 +362,35 @@ impl RingProducer {
         let p = unsafe { self.prod.as_ref() };
         p.cq_head.store(self.local_cq_head, Ordering::Release);
     }
+
+    /// Clears `PRODUCER_FLAG_CQ_NOTIFY_ON_EMPTY` while actively polling CQEs.
+    #[inline]
+    pub fn clear_cq_notify_on_empty(&mut self) {
+        let p = unsafe { self.prod.as_ref() };
+        p.flags
+            .fetch_and(!PRODUCER_FLAG_CQ_NOTIFY_ON_EMPTY, Ordering::Release);
+    }
+
+    /// Arms `PRODUCER_FLAG_CQ_NOTIFY_ON_EMPTY` with the Dekker StoreLoad fence and
+    /// re-checks `cq_tail`. Returns `true` if CQ is confirmed empty and safe to park;
+    /// returns `false` (and clears the flag) if a CQE raced in.
+    #[inline]
+    pub fn arm_cq_notify_and_check_empty(&mut self) -> bool {
+        let p = unsafe { self.prod.as_ref() };
+        p.flags
+            .fetch_or(PRODUCER_FLAG_CQ_NOTIFY_ON_EMPTY, Ordering::Release);
+        fence(Ordering::SeqCst);
+        let c = unsafe { self.cons.as_ref() };
+        let tail = c.cq_tail.load(Ordering::Acquire);
+        self.cached_cq_tail = tail;
+        if self.local_cq_head != tail {
+            p.flags
+                .fetch_and(!PRODUCER_FLAG_CQ_NOTIFY_ON_EMPTY, Ordering::Release);
+            false
+        } else {
+            true
+        }
+    }
 }
 
 /// Consumer-side handle for an asymmetric SPSC ring pair.
@@ -466,6 +497,17 @@ impl RingConsumer {
         c.sq_head.store(self.local_sq_head, Ordering::Release);
     }
 
+    /// Non-destructively checks whether at least one unconsumed SQE is currently visible.
+    #[inline]
+    pub fn has_pending_sq(&mut self) -> bool {
+        if self.local_sq_head != self.cached_sq_tail {
+            return true;
+        }
+        let p = unsafe { self.prod.as_ref() };
+        self.cached_sq_tail = p.sq_tail.load(Ordering::Acquire);
+        self.local_sq_head != self.cached_sq_tail
+    }
+
     /// Arms `SQ_NOTIFY_ON_EMPTY` with the Dekker StoreLoad fence and re-checks `sq_tail`.
     ///
     /// Returns `true` if the SQ is confirmed empty and it is safe to park;
@@ -515,6 +557,20 @@ impl RingConsumer {
     pub fn flush_cq(&mut self) {
         let c = unsafe { self.cons.as_ref() };
         c.cq_tail.store(self.local_cq_tail, Ordering::Release);
+    }
+
+    /// Publishes staged CQEs and executes the symmetric Dekker StoreLoad barrier.
+    ///
+    /// Returns `true` if `PRODUCER_FLAG_CQ_NOTIFY_ON_EMPTY` is observed set and the
+    /// consumer must ring the producer's wakeup doorbell; returns `false` when the
+    /// producer is actively polling (skipping the kernel doorbell syscall + IPI).
+    #[inline]
+    pub fn flush_cq_needs_notify(&mut self) -> bool {
+        let c = unsafe { self.cons.as_ref() };
+        c.cq_tail.store(self.local_cq_tail, Ordering::Release);
+        fence(Ordering::SeqCst);
+        let p = unsafe { self.prod.as_ref() };
+        (p.flags.load(Ordering::Acquire) & PRODUCER_FLAG_CQ_NOTIFY_ON_EMPTY) != 0
     }
 
     /// Returns number of unconsumed CQ slots available (approximate from cached head).

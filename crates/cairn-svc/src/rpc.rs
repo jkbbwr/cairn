@@ -40,6 +40,12 @@ const MAX_PENDING_CQES: usize = 64;
 #[cfg(not(feature = "alloc"))]
 const MAX_PENDING_CQES_NO_ALLOC: usize = 16;
 
+/// Short user-space spin iterations before yielding/parking on cross-core SPSC replies.
+const CLIENT_SPIN_ITERS: u32 = 128;
+
+/// Short user-space spin iterations in [`RpcServer::run_loop`] before arming Dekker idle park.
+const SERVER_SPIN_ITERS: u32 = 64;
+
 /// Yield stride between periodic `OP_WAIT_ANY` kernel parks on bare-metal Cairn targets.
 #[cfg(target_os = "none")]
 const WAIT_ANY_YIELD_STRIDE: u32 = 128;
@@ -274,29 +280,40 @@ impl RpcClient {
         }
 
         let max_iters = self.max_wait_iters.max(1);
-        for iter in 0..max_iters {
-            let mut matched = None;
-            let mut popped = false;
-            while let Some(cqe) = self.ring.pop_cqe() {
-                popped = true;
-                if cqe.user_data == target_ud {
-                    matched = Some(cqe);
-                    break;
+        let mut iter = 0u32;
+        while iter < max_iters {
+            // Fast zero-trap cross-core poll burst before entering the kernel.
+            let spin_limit = if iter == 0 { CLIENT_SPIN_ITERS } else { 1 };
+            for spin in 0..spin_limit {
+                let mut matched = None;
+                let mut popped = false;
+                while let Some(cqe) = self.ring.pop_cqe() {
+                    popped = true;
+                    if cqe.user_data == target_ud {
+                        matched = Some(cqe);
+                        break;
+                    }
+                    self.push_pending_cqe(cqe);
                 }
-                self.push_pending_cqe(cqe);
-            }
-            if popped {
-                self.ring.commit_cq();
-            }
-            if let Some(cqe) = matched {
-                // Keep the System CQ drained of coalesced peer watch notifications.
-                let _ = sys.drain_cq(|_| {});
-                return Ok(cqe);
+                if popped {
+                    self.ring.commit_cq();
+                }
+                if let Some(cqe) = matched {
+                    self.ring.clear_cq_notify_on_empty();
+                    let _ = sys.drain_cq(|_| {});
+                    return Ok(cqe);
+                }
+                if spin + 1 < spin_limit {
+                    core::hint::spin_loop();
+                }
             }
 
             #[cfg(target_os = "none")]
             if iter > 0 && (iter % WAIT_ANY_YIELD_STRIDE) == 0 {
-                // Drain stale watch notifications before parking briefly on SELF_SYSTEM_RING.
+                // Symmetric Dekker park: only park if CQ is confirmed empty after arming notify.
+                if !self.ring.arm_cq_notify_and_check_empty() {
+                    continue;
+                }
                 let _ = sys.drain_cq(|_| {});
                 let wait_ud = match sys_ud.as_deref_mut() {
                     Some(seq) => {
@@ -313,17 +330,21 @@ impl RpcClient {
                     WAIT_ANY_TIMEOUT_NS,
                     wait_ud,
                 );
+                self.ring.clear_cq_notify_on_empty();
+                iter += 1;
                 continue;
             }
 
             #[cfg(not(target_os = "none"))]
-            let _ = (&mut sys_ud, iter);
+            let _ = &mut sys_ud;
 
             let _ = sys.yield_now();
             #[cfg(test)]
             std::thread::yield_now();
+            iter += 1;
         }
 
+        self.ring.clear_cq_notify_on_empty();
         Err(errno::ERR_TIMEOUT)
     }
 
@@ -670,12 +691,13 @@ impl RpcServer {
         }
     }
 
-    /// Commits consumed SQEs, flushes produced CQEs, and rings the peer wakeup doorbell.
+    /// Commits consumed SQEs, flushes produced CQEs, and rings the peer wakeup doorbell
+    /// only when the producer armed `PRODUCER_FLAG_CQ_NOTIFY_ON_EMPTY` (Dekker fast path).
     pub fn commit_and_notify(&mut self, sys: &mut SystemRing) {
         self.peer.commit_sq();
-        self.peer.flush_cq();
+        let needs_notify = self.peer.flush_cq_needs_notify();
 
-        if self.doorbell != CapId::INVALID {
+        if needs_notify && self.doorbell != CapId::INVALID {
             self.doorbell_seq = self.doorbell_seq.wrapping_add(1);
             if sys
                 .push_doorbell_ring(self.doorbell, self.doorbell_ud_tag | self.doorbell_seq)
@@ -731,10 +753,17 @@ impl RpcServer {
         (batch, len)
     }
 
-    /// Dekker idle park protocol: arms `SQ_NOTIFY_ON_EMPTY` with a `SeqCst` fence,
-    /// re-checks `sq_tail` and `active_bitmap`, and parks in `sys.wait(1, 0)` when idle.
+    /// Dekker idle park protocol: spins briefly in userspace for burst traffic, then arms
+    /// `SQ_NOTIFY_ON_EMPTY` with a `SeqCst` fence, re-checks `sq_tail` and `active_bitmap`,
+    /// and parks in `sys.wait(1, 0)` when truly idle.
     #[inline]
     pub fn park_if_idle(&mut self, sys: &mut SystemRing, active_bitmap: &ActiveBitmap) {
+        for _ in 0..SERVER_SPIN_ITERS {
+            if self.peer.has_pending_sq() || active_bitmap.any_pending(self.watch_words) {
+                return;
+            }
+            core::hint::spin_loop();
+        }
         if self.peer.arm_notify_and_check_empty() && !active_bitmap.any_pending(self.watch_words) {
             let _ = sys.wait(1, 0);
             #[cfg(test)]
