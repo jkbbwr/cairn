@@ -27,6 +27,14 @@ pub const LIFECYCLE_MAILBOX_SIZE: usize = 64;
 /// and initialize a trailing [`LifecycleMailbox`].
 pub const LIFECYCLE_MIN_SLOT_LEN: usize = 512;
 
+/// Exit status reported by the supervisor (`init`) when a child domain is forcibly torn down
+/// via capability revocation after an interactive `Ctrl+C` (`LifecycleEvent::Interrupt`) —
+/// either on a second `Ctrl+C` or once its cooperative drain grace period expires.
+///
+/// Uses a distinct non-zero exit code (`130`) outside normal application error codes (`1..=125`)
+/// and supervisor fault/timeout codes (`-1`, `-2`).
+pub const EXIT_INTERRUPTED: i64 = 130;
+
 /// Bitmask flags stored in [`LifecycleMailbox::pending_mask`].
 pub mod lifecycle_flag {
     /// Interactive `Ctrl+C` / cancellation request.

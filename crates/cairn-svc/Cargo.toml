@@ -6,9 +6,11 @@ license.workspace = true
 
 [features]
 default = ["alloc"]
-alloc = []
+alloc = ["dep:cairn-crypto", "dep:cairn-store"]
 
 [dependencies]
 cairn-abi.workspace = true
 cairn-rt.workspace = true
 cairn-fs.workspace = true
+cairn-crypto = { workspace = true, optional = true }
+cairn-store = { workspace = true, optional = true }

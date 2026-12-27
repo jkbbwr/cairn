@@ -14,7 +14,22 @@ use cairn_svc::{
 };
 use cairn_test::{Cqe, SlabView, Sqe, SystemRing, errno};
 
-use super::io_trait::ProcIo;
+use super::io_trait::{ProcCaps, ProcIo};
+
+#[inline]
+const fn required_store_fs_cap(opcode: u16) -> Option<ProcCaps> {
+    match opcode {
+        proc_op::STORE_QUERY | proc_op::STORE_SNAP_LIST => Some(ProcCaps::STORE_READ),
+        proc_op::STORE_TAG
+        | proc_op::STORE_SEAL
+        | proc_op::STORE_DELETE
+        | proc_op::STORE_SNAP_CREATE
+        | proc_op::STORE_ROLLBACK => Some(ProcCaps::STORE_WRITE),
+        proc_op::FS_LIST_DIR | proc_op::FS_STAT => Some(ProcCaps::FS_READ),
+        proc_op::FS_MKDIR | proc_op::FS_REMOVE => Some(ProcCaps::FS_WRITE),
+        _ => None,
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_store_fs_sqe<IO: ProcIo>(
@@ -23,10 +38,16 @@ pub(super) fn dispatch_store_fs_sqe<IO: ProcIo>(
     inflight: &mut InflightSlotSet,
     expected_slab_slot: u16,
     expected_slab_gen: u16,
+    caps: ProcCaps,
     sys: &mut SystemRing,
     next_ud: &mut u64,
     io: &mut IO,
 ) -> Cqe {
+    if let Some(req) = required_store_fs_cap(sqe.opcode)
+        && !caps.contains(req)
+    {
+        return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+    }
     match sqe.opcode {
         proc_op::STORE_QUERY => {
             let dst_slot = sqe.args[0] as u32;

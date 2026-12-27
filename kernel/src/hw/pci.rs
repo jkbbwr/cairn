@@ -15,6 +15,9 @@ pub const RISCV_IOMMU_DEVICE_ID: u16 = 0xEDF1;
 
 const PCI_CLASS_SYSTEM_PERIPHERAL: u8 = 0x08;
 const PCI_SUBCLASS_IOMMU: u8 = 0x06;
+const PCI_CLASS_SERIAL_BUS: u8 = 0x0C;
+const PCI_SUBCLASS_USB: u8 = 0x03;
+const PCI_PROG_IF_XHCI: u8 = 0x30;
 
 const PCI_CMD_IO_SPACE: u16 = 1 << 0;
 const PCI_CMD_MEM_SPACE: u16 = 1 << 1;
@@ -120,6 +123,15 @@ impl PciDeviceInfo {
     pub const fn is_riscv_iommu(&self) -> bool {
         (self.vendor_id == RISCV_IOMMU_VENDOR_ID && self.device_id == RISCV_IOMMU_DEVICE_ID)
             || (self.class == PCI_CLASS_SYSTEM_PERIPHERAL && self.subclass == PCI_SUBCLASS_IOMMU)
+    }
+
+    /// Returns `true` if this device is an xHCI USB 3.x host controller
+    /// (`class = 0x0C`, `subclass = 0x03`, `prog_if = 0x30`).
+    #[inline]
+    pub const fn is_xhci(&self) -> bool {
+        self.class == PCI_CLASS_SERIAL_BUS
+            && self.subclass == PCI_SUBCLASS_USB
+            && self.prog_if == PCI_PROG_IF_XHCI
     }
 }
 
@@ -284,6 +296,14 @@ fn probe_function(ecam_virt: *mut u8, bus: u8, dev: u8, func: u8) -> Option<PciD
         _ => 0,
     };
 
+    let is_virtio = vendor_id == VIRTIO_VENDOR_ID;
+    let is_riscv_iommu = (vendor_id == RISCV_IOMMU_VENDOR_ID
+        && device_id == RISCV_IOMMU_DEVICE_ID)
+        || (class == PCI_CLASS_SYSTEM_PERIPHERAL && subclass == PCI_SUBCLASS_IOMMU);
+    let is_xhci = class == PCI_CLASS_SERIAL_BUS
+        && subclass == PCI_SUBCLASS_USB
+        && prog_if == PCI_PROG_IF_XHCI;
+
     let mut bars = [PciBar::default(); 6];
     if bar_count > 0 {
         // Temporarily disable I/O & Memory decode while probing BAR masks.
@@ -364,13 +384,8 @@ fn probe_function(ecam_virt: *mut u8, bus: u8, dev: u8, func: u8) -> Option<PciD
             }
         }
 
-        let is_virtio = vendor_id == VIRTIO_VENDOR_ID;
-        let is_riscv_iommu = (vendor_id == RISCV_IOMMU_VENDOR_ID
-            && device_id == RISCV_IOMMU_DEVICE_ID)
-            || (class == PCI_CLASS_SYSTEM_PERIPHERAL && subclass == PCI_SUBCLASS_IOMMU);
-
         const PCI_CMD_INTX_DISABLE: u16 = 1 << 10;
-        let final_cmd = if is_virtio || is_riscv_iommu {
+        let final_cmd = if is_virtio || is_riscv_iommu || is_xhci {
             (orig_cmd | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER) & !PCI_CMD_INTX_DISABLE
         } else {
             orig_cmd
@@ -431,8 +446,8 @@ fn probe_function(ecam_virt: *mut u8, bus: u8, dev: u8, func: u8) -> Option<PciD
                     has_flr = true;
                     flr_cap_offset = cap_ptr;
                 }
-            } else if vendor_id == VIRTIO_VENDOR_ID && (cap_id == 0x05 || cap_id == 0x11) {
-                // Ensure UEFI firmware did not leave MSI or MSI-X enabled on VirtIO devices
+            } else if (is_virtio || is_xhci) && (cap_id == 0x05 || cap_id == 0x11) {
+                // Ensure UEFI firmware did not leave MSI or MSI-X enabled on VirtIO/xHCI devices
                 // (PCIe spec prohibits INTx assertion while MSI/MSI-X is enabled).
                 let ctrl_off = cap_ptr as u16 + 2;
                 let ctrl = unsafe { ecam_read16(ecam_virt, bus, dev, func, ctrl_off) };

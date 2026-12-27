@@ -20,6 +20,7 @@ use cairn_sh::ShellHost;
 use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, TarArchive, spawn_elf_from_bytes};
 use cairn_store::CairnStore;
 use cairn_svc::fb::FbServiceClient;
+use cairn_svc::proc::EXIT_INTERRUPTED;
 use cairn_svc::store_svc::StoreServiceClient;
 use cairn_svc::{
     BrokerClient, LAUNCH_SLAB_SLOT_IDX, LaunchProp, LaunchPropValue, LifecycleEvent,
@@ -33,9 +34,9 @@ use cairn_test::{
 };
 
 use crate::proc_host::{
-    INSPECT_QUERY_ENTRY_VA, INSPECT_QUERY_FAULT_FAR, INSPECT_QUERY_FAULT_PC, ProcRunResult,
-    ShellProcIo, compute_load_bias, dispatch_proc_sqe, effective_child_quota, format_crash_summary,
-    inspect_domain_field, push_proc_cqe, run_proc_program_with_props,
+    INSPECT_QUERY_ENTRY_VA, INSPECT_QUERY_FAULT_FAR, INSPECT_QUERY_FAULT_PC, ProcCaps,
+    ProcRunResult, ShellProcIo, compute_load_bias, dispatch_proc_sqe, effective_child_quota,
+    format_crash_summary, inspect_domain_field, push_proc_cqe, run_proc_program_with_props,
 };
 use crate::supervisor::{
     DEFAULT_MAX_SUPERVISED_RESTARTS, RestartPolicy, TrackedDomain, attach_consumer_ring,
@@ -46,6 +47,62 @@ use crate::{
     FAIL_MARKER_PREFIX, MAX_BG_JOBS, SHELL_QUOTA_SLOT_END, SHELL_QUOTA_SLOT_START,
     SUCCESS_MARKER_MASK, SUCCESS_MARKER_PREFIX, bump_ud, submit_checked,
 };
+
+/// Auditable least-privilege capability policy applied by `init` when spawning programs.
+///
+/// Every program receives only the exact [`ProcCaps`] required for its role — eliminating
+/// ambient filesystem, object-store, network, and domain-inspection authority.
+pub(crate) fn proc_caps_for_program(stem: &str, tier: TrustTier, args: &[&str]) -> ProcCaps {
+    let mut caps = match stem {
+        // System inspection tools: zero net, zero FS write, zero store write.
+        "dmesg" | "lspci" | "top" => ProcCaps::SYS_INSPECT,
+        // Interactive text editor: storage only, zero net, zero child spawning.
+        "edit" => {
+            ProcCaps::FS_READ | ProcCaps::FS_WRITE | ProcCaps::STORE_READ | ProcCaps::STORE_WRITE
+        }
+        // Benchmark harness: read-only storage + network, zero writes, zero spawning.
+        "bench" => ProcCaps::FS_READ | ProcCaps::STORE_READ | ProcCaps::NET,
+        // HTTP server: strictly read-only unless `--allow-upload` is explicitly passed.
+        "httpd" => {
+            let mut c = ProcCaps::NET | ProcCaps::FS_READ | ProcCaps::STORE_READ;
+            if args.contains(&"--allow-upload") {
+                c = c | ProcCaps::FS_WRITE | ProcCaps::STORE_WRITE;
+            }
+            c
+        }
+        // SSH server: network + store rw + read-only FS + child spawning (zero FS write).
+        "sshd" => {
+            ProcCaps::NET
+                | ProcCaps::STORE_READ
+                | ProcCaps::STORE_WRITE
+                | ProcCaps::FS_READ
+                | ProcCaps::PROC_SPAWN
+        }
+        // Package manager: network + read-only FS + store rw (zero FS write, zero spawning).
+        "stone" => ProcCaps::NET | ProcCaps::FS_READ | ProcCaps::STORE_READ | ProcCaps::STORE_WRITE,
+        // Terminal & shell: storage + child spawning (zero direct proc-net).
+        "term" | "sh" => {
+            ProcCaps::FS_READ
+                | ProcCaps::FS_WRITE
+                | ProcCaps::STORE_READ
+                | ProcCaps::STORE_WRITE
+                | ProcCaps::PROC_SPAWN
+        }
+        // `python`, `linux-emu`, and custom user binaries from `cairn-store`/`/ext4`:
+        _ => {
+            ProcCaps::FS_READ
+                | ProcCaps::FS_WRITE
+                | ProcCaps::STORE_READ
+                | ProcCaps::STORE_WRITE
+                | ProcCaps::NET
+        }
+    };
+    // Defense in depth: never grant `SYS_INSPECT` to a non-System domain.
+    if tier != TrustTier::System {
+        caps = caps.without(ProcCaps::SYS_INSPECT);
+    }
+    caps
+}
 
 /// Active asynchronous background `&` program managed over a dedicated `cairn.proc.v1` SPSC ring.
 pub(crate) struct BackgroundJob {
@@ -60,6 +117,7 @@ pub(crate) struct BackgroundJob {
     pub(crate) peer_cons: RingConsumer,
     pub(crate) slab: SlabView,
     pub(crate) inflight: InflightSlotSet,
+    pub(crate) caps: ProcCaps,
     pub(crate) allow_sys_ops: bool,
     pub(crate) exit_code: i64,
     pub(crate) archive_elf: Option<&'static [u8]>,
@@ -300,6 +358,7 @@ impl InitShellHost {
             "dmesg" | "lspci" | "top" => TrustTier::System,
             _ => TrustTier::User,
         };
+        let caps = proc_caps_for_program(stem, tier, args);
 
         let typed_props: Vec<LaunchProp<'_>> = raw_props
             .iter()
@@ -334,7 +393,7 @@ impl InitShellHost {
                 net: &mut self.net,
                 net_svc: &mut self.net_svc,
                 tracked: &mut self.tracked,
-                allow_sys_ops: tier == TrustTier::System,
+                allow_sys_ops: tier == TrustTier::System && caps.contains(ProcCaps::SYS_INSPECT),
                 capture_stdout,
             };
             run_proc_program_with_props(
@@ -347,6 +406,7 @@ impl InitShellHost {
                 quota_slot,
                 tier,
                 interactive,
+                caps,
                 &mut io,
             )?
         };
@@ -435,8 +495,17 @@ impl InitShellHost {
             unmap_peer_ring(sys, &mut host.next_ud, ring_va);
         };
 
-        let typed_props: Vec<LaunchProp<'_>> = raw_props
+        let stem = name.strip_suffix(".elf").unwrap_or(name);
+        let tier = match stem {
+            "dmesg" | "lspci" | "top" => TrustTier::System,
+            _ => TrustTier::User,
+        };
+        let caps = proc_caps_for_program(stem, tier, args);
+        let caps_summary = caps.format_summary();
+
+        let mut typed_props: Vec<LaunchProp<'_>> = raw_props
             .iter()
+            .filter(|&&(k, _)| k != "CAIRN_CAPS")
             .map(|&(k, v)| {
                 let value = if v == "true" {
                     LaunchPropValue::Bool(true)
@@ -450,6 +519,10 @@ impl InitShellHost {
                 LaunchProp { key: k, value }
             })
             .collect();
+        typed_props.push(LaunchProp {
+            key: "CAIRN_CAPS",
+            value: LaunchPropValue::Str(caps_summary.as_str()),
+        });
 
         // Background jobs are launched non-interactively (flags = 0).
         let encode_res = match slab.slot_slice_mut(LAUNCH_SLAB_SLOT_IDX, 0, slab.slot_size()) {
@@ -476,11 +549,6 @@ impl InitShellHost {
             return Err(e);
         }
 
-        let stem = name.strip_suffix(".elf").unwrap_or(name);
-        let tier = match stem {
-            "dmesg" | "lspci" | "top" => TrustTier::System,
-            _ => TrustTier::User,
-        };
         let cfg = SpawnConfig {
             quota_cap,
             trust_tier: tier,
@@ -536,7 +604,8 @@ impl InitShellHost {
             peer_cons,
             slab,
             inflight: InflightSlotSet::new(),
-            allow_sys_ops: tier == TrustTier::System,
+            caps,
+            allow_sys_ops: tier == TrustTier::System && caps.contains(ProcCaps::SYS_INSPECT),
             exit_code: 0,
             archive_elf,
         });
@@ -629,6 +698,7 @@ impl InitShellHost {
                         expected_slot,
                         expected_gen,
                         false,
+                        job.caps,
                         sys,
                         &mut self.next_ud,
                         &mut io,
@@ -738,7 +808,7 @@ impl InitShellHost {
     }
 
     /// Block until the domain referenced by `cap_id` completes (exits or faults), continuing
-    /// to service all active background `cairn.proc.v1` jobs and honoring `Ctrl+C` (`0x03`, returning `130`).
+    /// to service all active background `cairn.proc.v1` jobs and honoring `Ctrl+C` (`0x03`, returning `EXIT_INTERRUPTED`).
     pub(crate) fn wait_domain_impl(&mut self, cap_id: CapId) -> Result<i32, i64> {
         loop {
             let worked = self.poll_background_jobs();
@@ -754,7 +824,7 @@ impl InitShellHost {
                     self.rx_head += pos + 1;
                     self.write_str("^C\r\n");
                     let _ = self.send_lifecycle_event_impl(cap_id, LifecycleEvent::Interrupt);
-                    return Ok(130);
+                    return Ok(EXIT_INTERRUPTED as i32);
                 }
             }
             if !self.tracked.iter().any(|d| d.cap_id == cap_id) {

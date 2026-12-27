@@ -15,10 +15,16 @@ extern crate alloc;
 extern crate std;
 
 pub mod crc32c;
+pub mod envelope;
 pub mod format;
 pub mod store;
 
 pub use crc32c::{crc32c, crc32c_update};
+pub use envelope::{
+    CAIRN_VAULT_ENVELOPE_MAGIC, CAIRN_VAULT_ENVELOPE_VERSION, DEK_LEN, KEK_LEN, KEY_SLOT_WIRE_LEN,
+    MAX_KEY_SLOTS, NONCE_LEN, SALT_LEN, TAG_LEN, Dek, Kek, KeySlot, KeySlotKind, VaultEnvelope,
+    decrypt_object_payload, encrypt_object_payload,
+};
 pub use format::{
     BLOCK_SIZE, Extent, FIRST_DATA_BLOCK, FORMAT_VERSION, MIN_VOLUME_BLOCKS, ObjectRecord,
     SECTORS_PER_BLOCK, SUPERBLOCK_MAGIC, SnapshotEntry, Superblock,

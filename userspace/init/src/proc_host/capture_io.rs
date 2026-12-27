@@ -11,7 +11,7 @@ use cairn_store::CairnStore;
 use cairn_test::{Console, SlabView, SystemRing, errno};
 
 use super::io_trait::{
-    ProcFsEntry, ProcFsStat, ProcIo, ProcStoreObj, ProcStoreSnap, fs_list_dir_ext4,
+    ProcCaps, ProcFsEntry, ProcFsStat, ProcIo, ProcStoreObj, ProcStoreSnap, fs_list_dir_ext4,
     fs_list_dir_fat, fs_stat_ext4, fs_stat_fat, store_query_objects, store_tag_object,
 };
 use super::sub_io::spawn_nested_child;
@@ -254,7 +254,8 @@ impl ProcIo for CaptureProcIo<'_> {
         name: &str,
         args: &[String],
         env: &[(String, String)],
+        parent_caps: ProcCaps,
     ) -> Result<(i32, Vec<u8>), i64> {
-        spawn_nested_child(self, sys, next_ud, name, args, env)
+        spawn_nested_child(self, sys, next_ud, name, args, env, parent_caps)
     }
 }

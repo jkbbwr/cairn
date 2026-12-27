@@ -14,7 +14,8 @@ pub(crate) use capture_io::CaptureProcIo;
 pub(crate) use dispatch::dispatch_proc_sqe;
 #[allow(unused_imports)]
 pub(crate) use io_trait::{
-    EscrowGrantReq, ProcFsEntry, ProcFsStat, ProcIo, ProcRunResult, ProcStoreObj, ProcStoreSnap,
+    EscrowGrantReq, ProcCaps, ProcFsEntry, ProcFsStat, ProcIo, ProcRunResult, ProcStoreObj,
+    ProcStoreSnap,
 };
 pub(crate) use runner::{
     INSPECT_QUERY_ENTRY_VA, INSPECT_QUERY_FAULT_FAR, INSPECT_QUERY_FAULT_PC, compute_load_bias,

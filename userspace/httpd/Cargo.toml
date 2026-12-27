@@ -10,4 +10,6 @@ path = "src/main.rs"
 
 [dependencies]
 cairn.workspace = true
+cairn-crypto.workspace = true
+cairn-net.workspace = true
 httparse = { version = "1.10", default-features = false }

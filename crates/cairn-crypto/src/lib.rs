@@ -19,6 +19,7 @@ extern crate std;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub mod aead;
+pub mod argon2;
 pub mod ed25519;
 pub mod p256;
 pub mod p384;
@@ -106,6 +107,31 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+/// Volatile-zeroizes every byte in `buf` and emits a compiler fence so the optimizer
+/// cannot elide scrubbing of secret key material on drop or lock.
+#[inline]
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, mutable reference to an initialized `u8`.
+        unsafe {
+            core::ptr::write_volatile(b, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// Volatile-zeroizes every `u64` word in `buf` and emits a compiler fence.
+#[inline]
+pub fn zeroize_u64s(buf: &mut [u64]) {
+    for w in buf.iter_mut() {
+        // SAFETY: `w` is a valid, aligned, mutable reference to an initialized `u64`.
+        unsafe {
+            core::ptr::write_volatile(w, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
 /// Shared 256-bit unsigned integer helpers used by `ed25519` and `p256`.
@@ -238,6 +264,11 @@ pub use aead::{
     AEAD_TAG_LEN, aes128_encrypt_block, aes128_gcm_open, aes128_gcm_seal, aes256_encrypt_block,
     aes256_gcm_open, aes256_gcm_seal, chacha20_block, chacha20_poly1305_open,
     chacha20_poly1305_seal, chacha20_xor, poly1305_mac,
+};
+pub use argon2::{
+    ARGON2_MAX_LANES, ARGON2_MAX_M_COST_KIB, ARGON2_VERSION, ARGON2ID_TYPE, Argon2Params,
+    BLAKE2B_BLOCK_LEN, BLAKE2B_MAX_OUT_LEN, Blake2b, argon2id_hash, argon2id_hash_full, blake2b,
+    blake2b_512, blake2b_keyed,
 };
 pub use ed25519::{ed25519_public_key, ed25519_sign, ed25519_verify};
 pub use p256::{ecdsa_p256_verify, ecdsa_p256_verify_digest};

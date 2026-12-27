@@ -1,0 +1,16 @@
+[package]
+name = "cairn-usb-svc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "usb-svc"
+path = "src/main.rs"
+
+[dependencies]
+cairn-abi.workspace = true
+cairn-rt.workspace = true
+cairn-std.workspace = true
+cairn-svc.workspace = true
+cairn-usb.workspace = true

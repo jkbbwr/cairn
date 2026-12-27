@@ -595,3 +595,421 @@ fn tls13_drop_zeroizes_secret_key_material() {
         );
     }
 }
+
+#[test]
+fn cert_gen_self_signed_ed25519_passes_strict_x509_parser_and_signature_verify() {
+    use cairn_crypto::x509::{
+        KEY_USAGE_DIGITAL_SIGNATURE, KEY_USAGE_KEY_CERT_SIGN, SignatureAlgorithm, X509Certificate,
+        verify_cert_chain_detailed,
+    };
+
+    let seed = [0x42u8; 32];
+    let pk = ed25519_public_key(&seed);
+    let now = test_server::TEST_NOW_UNIX;
+    let not_before = now - 3600;
+    let not_after = now + 86_400 * 365;
+
+    // 1. Default server self-signed leaf certificate (CA=false, digitalSignature, serverAuth,
+    //    SAN: localhost, cairn.local, 127.0.0.1).
+    let der = generate_default_self_signed_ed25519_cert(
+        &seed,
+        "cairn.local",
+        0x8001_0203_0405_0607, // MSB set: exercises canonical DER 0x00 integer prefix
+        not_before,
+        not_after,
+    );
+
+    let parsed = X509Certificate::parse_der(&der).expect("strict X.509 parse must succeed");
+    assert_eq!(parsed.version, 2); // v3
+    assert_eq!(parsed.sig_alg, SignatureAlgorithm::Ed25519);
+    assert_eq!(parsed.spki, SubjectPublicKey::Ed25519(pk));
+    assert_eq!(parsed.issuer_der, parsed.subject_der);
+    assert_eq!(parsed.subject_cn, Some("cairn.local"));
+    assert!(!parsed.is_ca);
+    assert_eq!(parsed.key_usage, Some(KEY_USAGE_DIGITAL_SIGNATURE));
+    assert!(parsed.has_key_usage(KEY_USAGE_DIGITAL_SIGNATURE));
+    assert!(parsed.allows_server_auth());
+    assert!(parsed.is_valid_at(now));
+    assert!(!parsed.is_valid_at(not_before - 1));
+    assert!(!parsed.is_valid_at(not_after + 1));
+    assert!(parsed.matches_hostname("cairn.local"));
+    assert!(parsed.matches_hostname("localhost"));
+    assert!(parsed.matches_hostname("127.0.0.1"));
+    assert!(!parsed.matches_hostname("evil.example"));
+    assert_eq!(parsed.verify_signature(&parsed.spki), Ok(()));
+
+    // Flipping a signature byte must fail cryptographic verification.
+    let mut bad_der = der.clone();
+    let last = bad_der.len() - 1;
+    bad_der[last] ^= 0x01;
+    let bad_parsed = X509Certificate::parse_der(&bad_der).expect("DER structure still valid");
+    assert_eq!(
+        bad_parsed.verify_signature(&bad_parsed.spki),
+        Err(errno::ERR_PERM)
+    );
+
+    // 2. Zero serial is normalized to positive 1 (RFC 5280 §4.1.2.2) and post-2050 GeneralizedTime works.
+    let future_params = SelfSignedCertParams {
+        common_name: "localhost",
+        serial: &[0, 0, 0],
+        not_before_unix: now,
+        not_after_unix: 2_556_144_000, // 2051-01-01 00:00:00 UTC -> GeneralizedTime
+        san_dns: &["localhost"],
+        san_ips: &[[127, 0, 0, 1]],
+        is_ca: true,
+    };
+    let ca_der = generate_self_signed_ed25519_cert(&seed, &future_params);
+    let ca_cert = X509Certificate::parse_der(&ca_der).expect("CA cert parses cleanly");
+    assert!(ca_cert.is_ca);
+    assert_eq!(
+        ca_cert.key_usage,
+        Some(KEY_USAGE_DIGITAL_SIGNATURE | KEY_USAGE_KEY_CERT_SIGN)
+    );
+    assert_eq!(ca_cert.serial, &[1]);
+    assert_eq!(ca_cert.verify_signature(&ca_cert.spki), Ok(()));
+    let chain = [ca_der.as_slice()];
+    let roots = [ca_der.as_slice()];
+    assert!(verify_cert_chain_detailed(&chain, &roots, "localhost", now).is_ok());
+    assert!(verify_cert_chain_detailed(&chain, &roots, "127.0.0.1", now).is_ok());
+}
+
+#[test]
+fn tls13_client_server_all_cipher_suites_and_large_bidirectional_streaming() {
+    use alloc::vec;
+
+    let now = test_server::TEST_NOW_UNIX;
+    let seed = [0x57u8; 32];
+    let leaf_cert = generate_default_self_signed_ed25519_cert(
+        &seed,
+        "cairn.local",
+        42,
+        now - 3600,
+        now + 86_400,
+    );
+
+    // Also test a self-signed CA=true cert under TlsVerifyMode::Strict.
+    let mut ca_params =
+        SelfSignedCertParams::for_server("cairn.local", &[0x09], now - 3600, now + 86_400);
+    ca_params.is_ca = true;
+    let ca_cert = generate_self_signed_ed25519_cert(&seed, &ca_params);
+
+    for (idx, cipher) in [
+        TLS_CHACHA20_POLY1305_SHA256,
+        TLS_AES_256_GCM_SHA384,
+        TLS_AES_128_GCM_SHA256,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let use_strict_root = idx == 1;
+        let cert = if use_strict_root {
+            ca_cert.clone()
+        } else {
+            leaf_cert.clone()
+        };
+
+        let mut server = Tls13Server::new(
+            Ed25519Signer::new(seed),
+            vec![cert.clone()],
+            [0x31u8.wrapping_add(idx as u8); 32],
+            [0x61u8.wrapping_add(idx as u8); 32],
+        )
+        .with_cipher_suites(&[cipher]);
+
+        let roots = [cert.as_slice()];
+        let verify_mode = if use_strict_root {
+            TlsVerifyMode::Strict {
+                root_cas_der: &roots,
+                now_unix_secs: now,
+            }
+        } else {
+            TlsVerifyMode::PinnedCert {
+                cert_der: &cert,
+                now_unix_secs: now,
+            }
+        };
+
+        let mut client = Tls13Client::new_with_mode(
+            "cairn.local",
+            [0x11u8.wrapping_add(idx as u8); 32],
+            [0x91u8.wrapping_add(idx as u8); 32],
+            verify_mode,
+        );
+
+        // 1. ClientHello delivered in small fragments to exercise wire reassembly.
+        let ch = client.build_client_hello();
+        let mut srv_flight = Vec::new();
+        for chunk in ch.chunks(23) {
+            let step = server
+                .process_client_bytes(chunk)
+                .expect("server process ClientHello chunk");
+            srv_flight.extend_from_slice(&step.tx_records);
+            assert!(step.app_data.is_empty());
+            assert!(!step.closed);
+        }
+        assert!(!srv_flight.is_empty());
+        assert_eq!(server.state(), TlsServerState::AwaitingClientFinished);
+        assert_eq!(server.cipher_suite(), Some(cipher));
+        assert_eq!(server.client_sni(), Some("cairn.local"));
+
+        // 2. Server flight delivered in 31-byte fragments -> client verifies cert & produces Finished.
+        let mut client_fin = None;
+        for chunk in srv_flight.chunks(31) {
+            if let Some(fin) = client
+                .process_server_bytes(chunk)
+                .expect("client process server flight")
+            {
+                client_fin = Some(fin);
+            }
+        }
+        let client_fin = client_fin.expect("client Finished");
+        assert!(client.is_established());
+        assert_eq!(client.cipher_suite(), Some(cipher));
+
+        // 3. Inject a legacy RFC 8446 §D.4 ChangeCipherSpec BEFORE client Finished AND coalesce
+        //    an initial >32 KiB client payload (40 KiB across 3 TLS records) in the same burst!
+        let client_payload: Vec<u8> = (0..40_000usize)
+            .map(|i| ((i * 37 + idx * 13) & 0xFF) as u8)
+            .collect();
+        let enc_cli_app = client
+            .encrypt_app_data(&client_payload)
+            .expect("client encrypt 40 KiB");
+
+        let mut burst = Vec::new();
+        burst.extend_from_slice(&[CONTENT_CHANGE_CIPHER_SPEC, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        burst.extend_from_slice(&client_fin);
+        burst.extend_from_slice(&enc_cli_app);
+
+        let mut srv_received = Vec::new();
+        for chunk in burst.chunks(137) {
+            let step = server
+                .process_client_bytes(chunk)
+                .expect("server process CCS + Finished + 40 KiB");
+            assert!(step.tx_records.is_empty());
+            assert!(!step.closed);
+            srv_received.extend_from_slice(&step.app_data);
+        }
+        assert!(server.is_established());
+        assert_eq!(srv_received, client_payload);
+
+        // 4. Server -> Client >32 KiB streaming response (48 KiB across 3 TLS records) + close_notify!
+        let server_payload: Vec<u8> = (0..48_000usize)
+            .map(|i| ((i * 53 + idx * 29) & 0xFF) as u8)
+            .collect();
+        let mut srv_wire = server
+            .encrypt_app_data(&server_payload)
+            .expect("server encrypt 48 KiB");
+        srv_wire.extend_from_slice(&server.build_close_notify().expect("server close_notify"));
+        assert_eq!(server.state(), TlsServerState::Closed);
+
+        let mut cli_received = Vec::new();
+        let mut cli_saw_close = false;
+        for chunk in srv_wire.chunks(251) {
+            let (pt, closed) = client
+                .process_app_bytes(chunk)
+                .expect("client decrypt 48 KiB + close_notify");
+            cli_received.extend_from_slice(&pt);
+            if closed {
+                cli_saw_close = true;
+            }
+        }
+        assert_eq!(cli_received, server_payload);
+        assert!(cli_saw_close);
+        assert_eq!(client.state(), TlsState::Closed);
+    }
+}
+
+#[test]
+fn tls13_server_rejects_tampered_finished_mac_and_tampered_ciphertext() {
+    use alloc::vec;
+
+    let now = test_server::TEST_NOW_UNIX;
+    let seed = [0x68u8; 32];
+    let cert = generate_default_self_signed_ed25519_cert(
+        &seed,
+        "localhost",
+        7,
+        now - 3600,
+        now + 86_400,
+    );
+
+    // 1. Tampered Client Finished (corrupted ciphertext/MAC) -> DecryptFailed.
+    {
+        let mut server =
+            Tls13Server::new(Ed25519Signer::new(seed), vec![cert.clone()], [0x21; 32], [0x31; 32]);
+        let mut client = Tls13Client::new_pinned("localhost", [0x11; 32], [0x41; 32], &cert, now);
+
+        let ch = client.build_client_hello();
+        let flight = server
+            .process_client_bytes_typed(&ch)
+            .expect("ClientHello")
+            .tx_records;
+        let mut client_fin = client
+            .process_server_bytes(&flight)
+            .expect("server flight")
+            .expect("client finished");
+
+        // Flip a byte inside the encrypted Finished record.
+        let idx = client_fin.len() - 5;
+        client_fin[idx] ^= 0x80;
+
+        assert_eq!(
+            server.process_client_bytes_typed(&client_fin),
+            Err(TlsError::DecryptFailed)
+        );
+        assert!(!server.is_established());
+    }
+
+    // 2. Wrong Client Finished verify_data encrypted validly under client_hs_traffic -> DecryptFailed.
+    {
+        let mut server =
+            Tls13Server::new(Ed25519Signer::new(seed), vec![cert.clone()], [0x22; 32], [0x32; 32]);
+        let mut client = Tls13Client::new_pinned("localhost", [0x12; 32], [0x42; 32], &cert, now);
+
+        let ch = client.build_client_hello();
+        let flight = server
+            .process_client_bytes_typed(&ch)
+            .expect("ClientHello")
+            .tx_records;
+        let _ = client
+            .process_server_bytes(&flight)
+            .expect("server flight")
+            .expect("client finished");
+
+        // Forge a validly-AEAD-encrypted Finished with an all-zero verify_data using the real
+        // derived client handshake traffic secret so AEAD passes and Finished HMAC catches it.
+        let mut real_hs_tx = TrafficKeys::from_traffic_secret(
+            TLS_CHACHA20_POLY1305_SHA256,
+            server.client_hs_traffic(),
+        );
+        let mut wrong_fin = vec![HS_FINISHED, 0, 0, 32];
+        wrong_fin.extend_from_slice(&[0u8; 32]);
+        let forged = real_hs_tx
+            .encrypt_record(CONTENT_HANDSHAKE, &wrong_fin)
+            .expect("encrypt forged");
+        assert_eq!(
+            server.process_client_bytes_typed(&forged),
+            Err(TlsError::DecryptFailed)
+        );
+        assert!(!server.is_established());
+    }
+
+    // 3. Tampered ApplicationData ciphertext after establishment -> DecryptFailed.
+    {
+        let mut server =
+            Tls13Server::new(Ed25519Signer::new(seed), vec![cert.clone()], [0x23; 32], [0x33; 32]);
+        let mut client = Tls13Client::new_pinned("localhost", [0x13; 32], [0x43; 32], &cert, now);
+
+        let ch = client.build_client_hello();
+        let flight = server
+            .process_client_bytes_typed(&ch)
+            .expect("ClientHello")
+            .tx_records;
+        let client_fin = client
+            .process_server_bytes(&flight)
+            .expect("server flight")
+            .expect("client finished");
+        server
+            .process_client_bytes_typed(&client_fin)
+            .expect("ClientFinished");
+        assert!(server.is_established());
+
+        let mut enc_app = client
+            .encrypt_app_data(b"GET /secret HTTP/1.1\r\n\r\n")
+            .expect("encrypt app");
+        let last = enc_app.len() - 1;
+        enc_app[last] ^= 0x01; // corrupt AEAD tag
+        assert_eq!(
+            server.process_client_bytes_typed(&enc_app),
+            Err(TlsError::DecryptFailed)
+        );
+    }
+}
+
+#[test]
+fn tls13_server_pluggable_signer_and_drop_zeroization() {
+    use alloc::vec;
+    use core::cell::Cell;
+    use core::mem::MaybeUninit;
+
+    struct OracleSigner {
+        seed: [u8; 32],
+        calls: Cell<usize>,
+        fail: bool,
+    }
+
+    impl TlsSigner for OracleSigner {
+        fn algorithm(&self) -> u16 {
+            SIG_SCHEME_ED25519
+        }
+        fn sign(&self, transcript_input: &[u8]) -> Result<Vec<u8>, i64> {
+            self.calls.set(self.calls.get() + 1);
+            if self.fail {
+                return Err(errno::ERR_PERM);
+            }
+            Ok(ed25519_sign(&self.seed, transcript_input).to_vec())
+        }
+    }
+
+    let now = test_server::TEST_NOW_UNIX;
+    let seed = [0x79u8; 32];
+    let cert = generate_default_self_signed_ed25519_cert(
+        &seed,
+        "127.0.0.1",
+        99,
+        now - 3600,
+        now + 86_400,
+    );
+
+    // 1. Custom oracle signer succeeds end-to-end (including IP literal pinned verification!).
+    let oracle = OracleSigner {
+        seed,
+        calls: Cell::new(0),
+        fail: false,
+    };
+    let mut server = Tls13Server::new(&oracle, vec![cert.clone()], [0x51; 32], [0x62; 32]);
+    let mut client = Tls13Client::new_pinned("127.0.0.1", [0x14; 32], [0x24; 32], &cert, now);
+
+    let ch = client.build_client_hello();
+    let flight = server
+        .process_client_bytes_typed(&ch)
+        .expect("oracle ClientHello")
+        .tx_records;
+    assert_eq!(oracle.calls.get(), 1);
+    let client_fin = client
+        .process_server_bytes(&flight)
+        .expect("client verifies oracle sig")
+        .expect("client finished");
+    server
+        .process_client_bytes_typed(&client_fin)
+        .expect("server verifies client finished");
+    assert!(server.is_established());
+
+    // 2. Failing oracle signer aborts handshake cleanly.
+    let bad_oracle = OracleSigner {
+        seed,
+        calls: Cell::new(0),
+        fail: true,
+    };
+    let mut bad_server = Tls13Server::new(&bad_oracle, vec![cert], [0x52; 32], [0x63; 32]);
+    let mut client2 = Tls13Client::new("127.0.0.1", [0x15; 32], [0x25; 32]);
+    let ch2 = client2.build_client_hello();
+    assert_eq!(
+        bad_server.process_client_bytes_typed(&ch2),
+        Err(TlsError::CertificateVerifyFailed)
+    );
+
+    // 3. Ed25519Signer::drop scrubs seed bytes via volatile writes.
+    let mut signer_slot = MaybeUninit::new(Ed25519Signer::new([0xCC; 32]));
+    unsafe {
+        core::ptr::drop_in_place(signer_slot.as_mut_ptr());
+        let raw_ptr = signer_slot.as_ptr() as *const u8;
+        for i in 0..core::mem::size_of::<Ed25519Signer>() {
+            assert_eq!(
+                core::ptr::read_volatile(raw_ptr.add(i)),
+                0,
+                "Ed25519Signer seed byte {i} must be zeroized on Drop"
+            );
+        }
+    }
+}

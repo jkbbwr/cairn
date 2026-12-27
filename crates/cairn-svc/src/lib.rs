@@ -43,10 +43,13 @@ pub mod broker;
 pub mod fb;
 pub mod net;
 pub mod proc;
+pub mod pty;
 pub mod rpc;
 pub mod sh_rpc;
 pub mod store_svc;
 pub mod tty;
+pub mod usb;
+pub mod vault;
 pub mod wire;
 
 pub use blk::{

@@ -6,11 +6,12 @@
 //!
 //! Built directly on `#[cairn::main]`, `cairn-ssh` (pure `#![no_std]` RFC 4251–4254 /
 //! RFC 8731 `curve25519-sha256` + `ssh-ed25519` + `chacha20-poly1305@openssh.com` /
-//! `aes256-gcm@openssh.com`), `cairn::task::{AsyncTcpListener, AsyncTcpStream, select2}`,
-//! `cairn::lifecycle`, and `cairn::std::{store, fs, random, process::Command}`.
+//! `aes256-gcm@openssh.com`), `cairn::svc::pty::PtyPair` (capability-scoped PTY line
+//! discipline), `cairn::task::{AsyncTcpListener, AsyncTcpStream, select2}`, `cairn::lifecycle`,
+//! and `cairn::std::{store, random, process::Command}`.
 //!
 //! Usage:
-//!   `sshd [port] [--quiet|-q] [--once|-1] [--keygen]`
+//!   `sshd [port] [--auth-keys <store_obj>] [--quiet|-q] [--once|-1] [--keygen]`
 
 extern crate alloc;
 
@@ -21,21 +22,22 @@ use alloc::sync::Arc;
 
 use cairn::lifecycle;
 use cairn::prelude::*;
-use cairn::std::{env, fs, io, net, random, store, sync::Mutex};
+use cairn::std::{env, io, net, random, store, sync::Mutex};
 use cairn::task::{self, AsyncTcpListener, AsyncTcpStream, Either};
 use cairn_ssh::{AuthorizedKeys, HostKey, SshEvent, SshServer};
 
-use crate::session::{SHELL_PROMPT, ShellSession, execute_command, format_for_terminal};
+use crate::session::{SHELL_PROMPT, ShellSession, execute_command};
 
-const USAGE: &str = "usage: sshd [port] [--quiet|-q] [--once|-1] [--keygen]";
+const USAGE: &str =
+    "usage: sshd [port] [--auth-keys <store_obj>] [--quiet|-q] [--once|-1] [--keygen]";
 const DEFAULT_PORT: u16 = 2222;
 const HOST_KEY_STORE_OBJ: &str = "ssh.host_ed25519";
 const AUTH_KEYS_STORE_OBJ: &str = "ssh.authorized_keys";
-const AUTH_KEYS_FS_PATH: &str = "/ext4/etc/ssh/authorized_keys";
 
 struct SshdState {
     host_key: HostKey,
     authorized_keys: Mutex<AuthorizedKeys>,
+    auth_keys_obj: String,
     quiet: bool,
     once: bool,
 }
@@ -73,22 +75,16 @@ fn load_or_generate_host_key(quiet: bool) -> (HostKey, &'static str) {
     (hk, source)
 }
 
-/// Loads authorized `ssh-ed25519` public keys from `cairn-store` (`ssh.authorized_keys`)
-/// with fallback to `/ext4/etc/ssh/authorized_keys`.
-fn load_authorized_keys() -> (AuthorizedKeys, &'static str) {
-    if let Ok(text) = store::get_string(AUTH_KEYS_STORE_OBJ) {
+/// Loads authorized `ssh-ed25519` public keys strictly from `cairn-store`
+/// (`ssh.authorized_keys` by default, or overridden via `--auth-keys <store_obj>`).
+fn load_authorized_keys(store_obj: &str) -> (AuthorizedKeys, String) {
+    if let Ok(text) = store::get_string(store_obj) {
         let keys = AuthorizedKeys::parse(&text);
         if !keys.is_empty() {
-            return (keys, "store:ssh.authorized_keys");
+            return (keys, format!("store:{store_obj}"));
         }
     }
-    if let Ok(text) = fs::read_to_string(AUTH_KEYS_FS_PATH) {
-        let keys = AuthorizedKeys::parse(&text);
-        if !keys.is_empty() {
-            return (keys, AUTH_KEYS_FS_PATH);
-        }
-    }
-    (AuthorizedKeys::new(), "none")
+    (AuthorizedKeys::new(), format!("none (store:{store_obj})"))
 }
 
 async fn flush_outbound(stream: &mut AsyncTcpStream, srv: &mut SshServer) -> bool {
@@ -97,6 +93,62 @@ async fn flush_outbound(stream: &mut AsyncTcpStream, srv: &mut SshServer) -> boo
     }
     let out = srv.take_outbound();
     stream.write_all(&out).await.is_ok()
+}
+
+/// Processes a single decoded slave-side input byte inside an active interactive SSH shell.
+fn process_shell_byte(
+    srv: &mut SshServer,
+    channel_id: u32,
+    ch: &mut ShellSession,
+    user: &str,
+    env_vars: &[(String, String)],
+    b: u8,
+) -> Option<u32> {
+    let has_pty = ch.has_pty();
+    match b {
+        // Ctrl+D (EOF on empty line)
+        0x04 => {
+            if ch.line.is_empty() {
+                let msg = ch.format_output(b"logout\n");
+                let _ = srv.send_channel_data(channel_id, &msg);
+                return Some(0);
+            }
+        }
+        // Backspace / DEL
+        0x7f | 0x08 => {
+            if ch.line.pop().is_some() && has_pty {
+                let _ = srv.send_channel_data(channel_id, b"\x08 \x08");
+            }
+        }
+        // Newline (Enter)
+        b'\n' => {
+            if has_pty {
+                let nl = ch.format_output(b"\n");
+                let _ = srv.send_channel_data(channel_id, &nl);
+            }
+            let cmd = core::mem::take(&mut ch.line);
+            let outcome = execute_command(&cmd, user, env_vars, ch.pty_info());
+            if !outcome.output.is_empty() {
+                let formatted = ch.format_output(&outcome.output);
+                let _ = srv.send_channel_data(channel_id, &formatted);
+            }
+            if outcome.exit_shell {
+                return Some(outcome.status);
+            }
+            let _ = srv.send_channel_data(channel_id, SHELL_PROMPT.as_bytes());
+        }
+        // Printable ASCII
+        0x20..=0x7e => {
+            if ch.line.len() < 1024 {
+                ch.line.push(b as char);
+                if has_pty {
+                    let _ = srv.send_channel_data(channel_id, &[b]);
+                }
+            }
+        }
+        _ => {}
+    }
+    None
 }
 
 async fn handle_client(
@@ -149,14 +201,27 @@ async fn handle_client(
                     }
                 }
                 SshEvent::ChannelOpen { channel_id } => {
-                    channels.insert(channel_id, ShellSession::new(false));
+                    channels.insert(channel_id, ShellSession::new());
                 }
-                SshEvent::PtyRequest { channel_id, .. } => {
+                SshEvent::PtyRequest {
+                    channel_id,
+                    term,
+                    cols,
+                    rows,
+                } => {
                     if let Some(ch) = channels.get_mut(&channel_id) {
-                        ch.pty = true;
+                        ch.attach_pty(term, cols, rows);
                     }
                 }
-                SshEvent::WindowChange { .. } => {}
+                SshEvent::WindowChange {
+                    channel_id,
+                    cols,
+                    rows,
+                } => {
+                    if let Some(ch) = channels.get_mut(&channel_id) {
+                        ch.resize_pty(cols, rows);
+                    }
+                }
                 SshEvent::Env { name, value, .. } => {
                     if let Some((_, existing)) = env_vars.iter_mut().find(|(k, _)| k == &name) {
                         *existing = value;
@@ -169,20 +234,29 @@ async fn handle_client(
                     command,
                 } => {
                     let user = srv.authenticated_user().unwrap_or("cairn");
-                    let pty = channels.get(&channel_id).is_some_and(|c| c.pty);
                     if !state.quiet {
                         println!("sshd: {peer_ip}:{peer_port} exec ({user}): {command}");
                         io::flush();
                     }
-                    let outcome = execute_command(&command, user, &env_vars);
+                    let outcome = if let Some(ch) = channels.get(&channel_id) {
+                        execute_command(&command, user, &env_vars, ch.pty_info())
+                    } else {
+                        execute_command(&command, user, &env_vars, None)
+                    };
                     if !outcome.output.is_empty() {
-                        let formatted = format_for_terminal(&outcome.output, pty);
+                        let formatted = if let Some(ch) = channels.get_mut(&channel_id) {
+                            ch.format_output(&outcome.output)
+                        } else {
+                            outcome.output
+                        };
                         let _ = srv.send_channel_data(channel_id, &formatted);
                     }
                     let _ = srv.send_exit_status(channel_id, outcome.status);
                     let _ = srv.send_channel_eof(channel_id);
                     let _ = srv.send_channel_close(channel_id);
-                    channels.remove(&channel_id);
+                    if let Some(mut ch) = channels.remove(&channel_id) {
+                        ch.close_pty();
+                    }
                 }
                 SshEvent::Shell { channel_id } => {
                     let user = srv.authenticated_user().unwrap_or("cairn");
@@ -190,16 +264,15 @@ async fn handle_client(
                         println!("sshd: {peer_ip}:{peer_port} shell ({user})");
                         io::flush();
                     }
-                    let pty = if let Some(ch) = channels.get_mut(&channel_id) {
-                        ch.active = true;
-                        ch.pty
-                    } else {
-                        false
-                    };
                     let banner = format!(
                         "Welcome to Cairn OS SSH ({user}) — type 'help' or 'exit'\n{SHELL_PROMPT}"
                     );
-                    let formatted = format_for_terminal(banner.as_bytes(), pty);
+                    let formatted = if let Some(ch) = channels.get_mut(&channel_id) {
+                        ch.active = true;
+                        ch.format_output(banner.as_bytes())
+                    } else {
+                        banner.into_bytes()
+                    };
                     let _ = srv.send_channel_data(channel_id, &formatted);
                 }
                 SshEvent::ChannelData { channel_id, data } => {
@@ -209,70 +282,104 @@ async fn handle_client(
                     if let Some(ch) = channels.get_mut(&channel_id)
                         && ch.active
                     {
-                        let pty = ch.pty;
-                        for &b in &data {
-                            if ch.skip_lf {
-                                ch.skip_lf = false;
-                                if b == b'\n' {
+                        if ch.has_pty() {
+                            for &b in &data {
+                                // Route master input through Cairn's real PtyPair line discipline
+                                // (`\r`/`\r\n` -> `\n` and `0x03` Ctrl+C -> `interrupt_epoch`).
+                                let intr_triggered = if let Some(pty) = ch.pty.as_mut() {
+                                    let _ = pty.master_write(&[b]);
+                                    let epoch = pty.interrupt_epoch();
+                                    if epoch != ch.seen_interrupt_epoch {
+                                        ch.seen_interrupt_epoch = epoch;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+
+                                if intr_triggered {
+                                    ch.line.clear();
+                                    let msg =
+                                        ch.format_output(format!("^C\n{SHELL_PROMPT}").as_bytes());
+                                    let _ = srv.send_channel_data(channel_id, &msg);
                                     continue;
                                 }
+
+                                let mut decoded = [0u8; 8];
+                                loop {
+                                    let n = match ch.pty.as_mut() {
+                                        Some(pty) => match pty.slave_read(&mut decoded) {
+                                            Ok(n) if n > 0 => n,
+                                            _ => break,
+                                        },
+                                        None => break,
+                                    };
+                                    for &sb in &decoded[..n] {
+                                        if let Some(code) = process_shell_byte(
+                                            &mut srv,
+                                            channel_id,
+                                            ch,
+                                            &user,
+                                            &env_vars,
+                                            sb,
+                                        ) {
+                                            should_close = Some(code);
+                                            break;
+                                        }
+                                    }
+                                    if should_close.is_some() {
+                                        break;
+                                    }
+                                }
+                                if should_close.is_some() {
+                                    break;
+                                }
                             }
-                            match b {
-                                // Ctrl+C
-                                0x03 => {
-                                    ch.line.clear();
-                                    let msg = format_for_terminal(
-                                        format!("^C\n{SHELL_PROMPT}").as_bytes(),
-                                        pty,
-                                    );
-                                    let _ = srv.send_channel_data(channel_id, &msg);
-                                }
-                                // Ctrl+D (EOF on empty line)
-                                0x04 => {
-                                    if ch.line.is_empty() {
-                                        let msg = format_for_terminal(b"logout\n", pty);
-                                        let _ = srv.send_channel_data(channel_id, &msg);
-                                        should_close = Some(0);
-                                        break;
+                        } else {
+                            // Non-PTY raw shell channel fallback (no ONLCR or echo).
+                            for &b in &data {
+                                if ch.skip_lf {
+                                    ch.skip_lf = false;
+                                    if b == b'\n' {
+                                        continue;
                                     }
                                 }
-                                // Backspace / DEL
-                                0x7f | 0x08 => {
-                                    if ch.line.pop().is_some() && pty {
-                                        let _ = srv.send_channel_data(channel_id, b"\x08 \x08");
+                                match b {
+                                    0x03 => {
+                                        ch.line.clear();
+                                        let msg = format!("^C\n{SHELL_PROMPT}");
+                                        let _ = srv.send_channel_data(channel_id, msg.as_bytes());
                                     }
-                                }
-                                // Enter
-                                b'\r' | b'\n' => {
-                                    if b == b'\r' {
+                                    b'\r' => {
                                         ch.skip_lf = true;
+                                        if let Some(code) = process_shell_byte(
+                                            &mut srv,
+                                            channel_id,
+                                            ch,
+                                            &user,
+                                            &env_vars,
+                                            b'\n',
+                                        ) {
+                                            should_close = Some(code);
+                                            break;
+                                        }
                                     }
-                                    if pty {
-                                        let _ = srv.send_channel_data(channel_id, b"\r\n");
-                                    }
-                                    let cmd = core::mem::take(&mut ch.line);
-                                    let outcome = execute_command(&cmd, &user, &env_vars);
-                                    if !outcome.output.is_empty() {
-                                        let formatted = format_for_terminal(&outcome.output, pty);
-                                        let _ = srv.send_channel_data(channel_id, &formatted);
-                                    }
-                                    if outcome.exit_shell {
-                                        should_close = Some(outcome.status);
-                                        break;
-                                    }
-                                    let _ =
-                                        srv.send_channel_data(channel_id, SHELL_PROMPT.as_bytes());
-                                }
-                                // Printable ASCII / UTF-8 lead/continuation bytes
-                                0x20..=0x7e => {
-                                    if ch.line.len() < 1024 {
-                                        ch.line.push(b as char);
-                                        if pty {
-                                            let _ = srv.send_channel_data(channel_id, &[b]);
+                                    other => {
+                                        if let Some(code) = process_shell_byte(
+                                            &mut srv,
+                                            channel_id,
+                                            ch,
+                                            &user,
+                                            &env_vars,
+                                            other,
+                                        ) {
+                                            should_close = Some(code);
+                                            break;
                                         }
                                     }
                                 }
-                                _ => {}
                             }
                         }
                     }
@@ -281,7 +388,9 @@ async fn handle_client(
                         let _ = srv.send_exit_status(channel_id, code);
                         let _ = srv.send_channel_eof(channel_id);
                         let _ = srv.send_channel_close(channel_id);
-                        channels.remove(&channel_id);
+                        if let Some(mut ch) = channels.remove(&channel_id) {
+                            ch.close_pty();
+                        }
                     }
                 }
                 SshEvent::Signal { channel_id, signal } => match signal.as_str() {
@@ -289,11 +398,9 @@ async fn handle_client(
                         if let Some(ch) = channels.get_mut(&channel_id)
                             && ch.active
                         {
+                            ch.post_interrupt();
                             ch.line.clear();
-                            let msg = format_for_terminal(
-                                format!("^C\n{SHELL_PROMPT}").as_bytes(),
-                                ch.pty,
-                            );
+                            let msg = ch.format_output(format!("^C\n{SHELL_PROMPT}").as_bytes());
                             let _ = srv.send_channel_data(channel_id, &msg);
                         }
                     }
@@ -301,7 +408,9 @@ async fn handle_client(
                         let _ = srv.send_exit_status(channel_id, 143);
                         let _ = srv.send_channel_eof(channel_id);
                         let _ = srv.send_channel_close(channel_id);
-                        channels.remove(&channel_id);
+                        if let Some(mut ch) = channels.remove(&channel_id) {
+                            ch.close_pty();
+                        }
                     }
                     _ => {}
                 },
@@ -312,11 +421,15 @@ async fn handle_client(
                         let _ = srv.send_exit_status(channel_id, 0);
                         let _ = srv.send_channel_eof(channel_id);
                         let _ = srv.send_channel_close(channel_id);
-                        channels.remove(&channel_id);
+                        if let Some(mut ch) = channels.remove(&channel_id) {
+                            ch.close_pty();
+                        }
                     }
                 }
                 SshEvent::ChannelClose { channel_id } => {
-                    channels.remove(&channel_id);
+                    if let Some(mut ch) = channels.remove(&channel_id) {
+                        ch.close_pty();
+                    }
                 }
                 SshEvent::ChannelExtendedData { .. } | SshEvent::Disconnected { .. } => {}
             }
@@ -325,6 +438,10 @@ async fn handle_client(
         if !flush_outbound(&mut stream, &mut srv).await {
             break;
         }
+    }
+
+    for (_, mut ch) in channels {
+        ch.close_pty();
     }
 
     if !state.quiet {
@@ -352,7 +469,7 @@ async fn accept_loop(listener: AsyncTcpListener, state: Arc<SshdState>) {
                     return;
                 }
                 LifecycleEvent::Reload { generation } => {
-                    let (keys, src) = load_authorized_keys();
+                    let (keys, src) = load_authorized_keys(&state.auth_keys_obj);
                     let count = keys.len();
                     *state.authorized_keys.lock() = keys;
                     if !state.quiet {
@@ -364,7 +481,7 @@ async fn accept_loop(listener: AsyncTcpListener, state: Arc<SshdState>) {
                     ev.ack(LifecycleState::Running);
                 }
                 LifecycleEvent::Upgrade { generation, .. } => {
-                    let (keys, src) = load_authorized_keys();
+                    let (keys, src) = load_authorized_keys(&state.auth_keys_obj);
                     let count = keys.len();
                     *state.authorized_keys.lock() = keys;
                     if !state.quiet {
@@ -386,21 +503,46 @@ async fn accept_loop(listener: AsyncTcpListener, state: Arc<SshdState>) {
 #[cairn::main]
 fn main() -> cairn::Result<()> {
     let mut port: u16 = env::var_or("SSH_PORT", DEFAULT_PORT as u32).clamp(1, 65535) as u16;
+    let mut auth_keys_obj = String::from(AUTH_KEYS_STORE_OBJ);
     let mut quiet = false;
     let mut once = false;
     let mut keygen = false;
 
-    for arg in env::args() {
+    let mut args_iter = env::args().into_iter();
+    while let Some(arg) = args_iter.next() {
         match arg.as_str() {
             "--quiet" | "-q" => quiet = true,
             "--once" | "-1" => once = true,
             "--keygen" => keygen = true,
+            "--auth-keys" => {
+                let Some(obj) = args_iter.next() else {
+                    return Err(Error::exit_with(
+                        1,
+                        format!("sshd: --auth-keys requires a cairn-store object name ({USAGE})"),
+                    ));
+                };
+                if obj.is_empty() {
+                    return Err(Error::exit_with(
+                        1,
+                        format!("sshd: --auth-keys object name cannot be empty ({USAGE})"),
+                    ));
+                }
+                auth_keys_obj = obj;
+            }
             "--help" | "-h" => {
                 println!("{USAGE}");
                 return Ok(());
             }
             other => {
-                if let Ok(p) = other.parse::<u16>()
+                if let Some(obj) = other.strip_prefix("--auth-keys=") {
+                    if obj.is_empty() {
+                        return Err(Error::exit_with(
+                            1,
+                            format!("sshd: --auth-keys object name cannot be empty ({USAGE})"),
+                        ));
+                    }
+                    auth_keys_obj = String::from(obj);
+                } else if let Ok(p) = other.parse::<u16>()
                     && p > 0
                 {
                     port = p;
@@ -423,13 +565,14 @@ fn main() -> cairn::Result<()> {
         return Ok(());
     }
 
-    let (auth_keys, auth_src) = load_authorized_keys();
+    let (auth_keys, auth_src) = load_authorized_keys(&auth_keys_obj);
     let auth_count = auth_keys.len();
     let fp = host_key.fingerprint_sha256();
 
     let state = Arc::new(SshdState {
         host_key,
         authorized_keys: Mutex::new(auth_keys),
+        auth_keys_obj,
         quiet,
         once,
     });

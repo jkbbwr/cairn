@@ -145,7 +145,7 @@ impl ProcClient {
 
     /// Requests the supervisor to post a [`LifecycleEvent`] to a tracked domain capability
     /// (`TrustTier::System` callers only), returning the assigned mailbox sequence number.
-    pub fn signal_domain(
+    pub fn post_lifecycle_event(
         &mut self,
         sys: &mut SystemRing,
         cap_id: CapId,
@@ -156,7 +156,7 @@ impl ProcClient {
         let cqe = self.rpc.submit_sqe(
             sys,
             Sqe {
-                opcode: proc_op::SIGNAL_DOMAIN,
+                opcode: proc_op::LIFECYCLE_POST,
                 user_data: ud,
                 args: [cap_id.raw() as u64, bit as u64, grace_ms as u64, arg],
                 ..Sqe::default()

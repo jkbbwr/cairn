@@ -9,6 +9,114 @@ use cairn_fs::{FatVolume, VirtioBlkDriver};
 use cairn_store::CairnStore;
 use cairn_test::{CapId, SystemRing, errno};
 
+/// Explicit bitmask of capability grants enforced by `init` on a child `cairn.proc.v1` domain.
+///
+/// Replaces ambient host authority: every `FS_*`, `STORE_*`, `NET_*`, `PROC_SPAWN`, and
+/// `SYS_INSPECT` opcode (as well as direct `net-svc` ring attachment and `NET_OPEN_CHANNEL`)
+/// requires the corresponding bit here, returning `errno::ERR_PERM` when denied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProcCaps(u32);
+
+impl ProcCaps {
+    /// Direct `net-svc` ring attachment, `NET_OPEN_CHANNEL`, and `proc_op::NET_*`.
+    pub(crate) const NET: Self = Self(1 << 0);
+    /// Filesystem read/query operations (`FS_READ`, `FS_LIST_DIR`, `FS_STAT`).
+    pub(crate) const FS_READ: Self = Self(1 << 1);
+    /// Filesystem mutating operations (`FS_WRITE`, `FS_MKDIR`, `FS_REMOVE`).
+    pub(crate) const FS_WRITE: Self = Self(1 << 2);
+    /// `cairn-store` read/query operations (`STORE_GET`, `STORE_QUERY`, `STORE_SNAP_LIST`).
+    pub(crate) const STORE_READ: Self = Self(1 << 3);
+    /// `cairn-store` mutating operations (`STORE_PUT`, `STORE_TAG`, `STORE_SEAL`,
+    /// `STORE_DELETE`, `STORE_SNAP_CREATE`, `STORE_ROLLBACK`).
+    pub(crate) const STORE_WRITE: Self = Self(1 << 4);
+    /// Nested child program spawning (`PROC_SPAWN`).
+    pub(crate) const PROC_SPAWN: Self = Self(1 << 5);
+    /// Supervisor domain inspection & lifecycle control (`LIST_DOMAINS`, `REVOKE_DOMAIN`,
+    /// `LIFECYCLE_POST`; additionally requires `TrustTier::System`).
+    pub(crate) const SYS_INSPECT: Self = Self(1 << 6);
+
+    /// Convenience default for legacy/unknown user programs and self-tests (excludes `SYS_INSPECT`).
+    pub(crate) const ALL_USER: Self = Self(
+        Self::NET.0
+            | Self::FS_READ.0
+            | Self::FS_WRITE.0
+            | Self::STORE_READ.0
+            | Self::STORE_WRITE.0
+            | Self::PROC_SPAWN.0,
+    );
+
+    /// Convenience default for `TrustTier::System` callers using legacy `run_proc_program`.
+    pub(crate) const ALL_SYSTEM: Self = Self(Self::ALL_USER.0 | Self::SYS_INSPECT.0);
+
+    #[inline]
+    pub(crate) const fn contains(self, required: Self) -> bool {
+        (self.0 & required.0) == required.0
+    }
+
+    #[inline]
+    pub(crate) const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    #[inline]
+    pub(crate) const fn without(self, removed: Self) -> Self {
+        Self(self.0 & !removed.0)
+    }
+
+    /// Formats a compact, deterministic capability summary for the `CAIRN_CAPS` launch property
+    /// (e.g. `"net,fs:r,store:r"`, `"net,fs:r,store:rw,proc"`, `"sys"`, or `"none"`).
+    pub(crate) fn format_summary(self) -> String {
+        let mut parts: Vec<&'static str> = Vec::new();
+        if self.contains(Self::NET) {
+            parts.push("net");
+        }
+        match (self.contains(Self::FS_READ), self.contains(Self::FS_WRITE)) {
+            (true, true) => parts.push("fs:rw"),
+            (true, false) => parts.push("fs:r"),
+            (false, true) => parts.push("fs:w"),
+            (false, false) => {}
+        }
+        match (
+            self.contains(Self::STORE_READ),
+            self.contains(Self::STORE_WRITE),
+        ) {
+            (true, true) => parts.push("store:rw"),
+            (true, false) => parts.push("store:r"),
+            (false, true) => parts.push("store:w"),
+            (false, false) => {}
+        }
+        if self.contains(Self::PROC_SPAWN) {
+            parts.push("proc");
+        }
+        if self.contains(Self::SYS_INSPECT) {
+            parts.push("sys");
+        }
+        if parts.is_empty() {
+            String::from("none")
+        } else {
+            parts.join(",")
+        }
+    }
+}
+
+impl core::ops::BitOr for ProcCaps {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl core::ops::BitAnd for ProcCaps {
+    type Output = Self;
+
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
 pub(crate) struct ProcFsEntry {
     pub(crate) name: String,
     pub(crate) is_dir: bool,
@@ -355,6 +463,7 @@ pub(crate) trait ProcIo {
         _name: &str,
         _args: &[String],
         _env: &[(String, String)],
+        _parent_caps: ProcCaps,
     ) -> Result<(i32, Vec<u8>), i64> {
         Err(errno::ERR_NOSYS)
     }
@@ -376,7 +485,7 @@ pub(crate) trait ProcIo {
         Err(errno::ERR_NOSYS)
     }
 
-    fn signal_domain(
+    fn post_lifecycle_event(
         &mut self,
         _sys: &mut SystemRing,
         _next_ud: &mut u64,

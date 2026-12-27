@@ -126,10 +126,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-hid-svc"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-input",
+ "cairn-rt",
+ "cairn-std",
+ "cairn-svc",
+ "cairn-usb",
+]
+
+[[package]]
 name = "cairn-httpd"
 version = "0.1.0"
 dependencies = [
  "cairn",
+ "cairn-crypto",
+ "cairn-net",
  "httparse",
 ]
 
@@ -255,6 +269,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-pty-svc"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-std",
+ "cairn-svc",
+]
+
+[[package]]
 name = "cairn-rt"
 version = "0.1.0"
 dependencies = [
@@ -325,6 +349,7 @@ name = "cairn-store"
 version = "0.1.0"
 dependencies = [
  "cairn-abi",
+ "cairn-crypto",
  "cairn-fs",
 ]
 
@@ -345,8 +370,10 @@ name = "cairn-svc"
 version = "0.1.0"
 dependencies = [
  "cairn-abi",
+ "cairn-crypto",
  "cairn-fs",
  "cairn-rt",
+ "cairn-store",
 ]
 
 [[package]]
@@ -397,6 +424,38 @@ dependencies = [
  "cairn-abi",
  "cairn-rt",
  "cairn-std",
+ "cairn-svc",
+]
+
+[[package]]
+name = "cairn-usb"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-input",
+ "cairn-rt",
+]
+
+[[package]]
+name = "cairn-usb-svc"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-std",
+ "cairn-svc",
+ "cairn-usb",
+]
+
+[[package]]
+name = "cairn-vault-svc"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-crypto",
+ "cairn-rt",
+ "cairn-std",
+ "cairn-store",
  "cairn-svc",
 ]
 

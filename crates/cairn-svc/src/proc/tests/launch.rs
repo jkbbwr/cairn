@@ -913,3 +913,20 @@ fn launch_block_reserves_and_initializes_lifecycle_mailbox() {
     );
 }
 
+#[test]
+fn lifecycle_post_opcode_exit_interrupted_and_cairn_caps_prop() {
+    assert_eq!(proc_op::LIFECYCLE_POST, 32);
+    assert_eq!(crate::proc::EXIT_INTERRUPTED, 130);
+
+    let mut slot = [0u8; 512];
+    let props = [LaunchProp {
+        key: "CAIRN_CAPS",
+        value: LaunchPropValue::Str("net,fs:r,store:r"),
+    }];
+    let used = encode_launch_block_with_props(&mut slot, 0, &["httpd", "8080"], &[], &props)
+        .expect("encode launch block with CAIRN_CAPS");
+    assert!(used > 0);
+    let view = LaunchView::parse(&slot).expect("parse launch block");
+    assert_eq!(view.prop_str("CAIRN_CAPS"), Some("net,fs:r,store:r"));
+}
+

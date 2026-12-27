@@ -11,6 +11,7 @@ use cairn_std::elf::{parse_elf64, resolve_elf_symbol, resolve_elf_symbol_with_bi
 use cairn_std::{
     DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes_with_hook,
 };
+use cairn_svc::proc::EXIT_INTERRUPTED;
 use cairn_svc::{
     LAUNCH_FLAG_INTERACTIVE, LAUNCH_SLAB_SLOT_IDX, LaunchGrant, LaunchProp, LaunchPropValue,
     LifecycleEvent, LifecycleState, NET_CLIENT_CHILD_VA, NET_CLIENT_SLAB_SLOT_SIZE,
@@ -22,7 +23,7 @@ use cairn_test::{
 };
 
 use super::dispatch::dispatch_proc_sqe;
-use super::io_trait::{EscrowGrantReq, ProcIo, ProcRunResult};
+use super::io_trait::{EscrowGrantReq, ProcCaps, ProcIo, ProcRunResult};
 use crate::supervisor::{attach_consumer_ring, unmap_peer_ring};
 use crate::{
     CAP_EXEC_ENDPOINT, CHILD_DOMAIN_QUOTA_BYTES, EXEC_IPC_GROUP, EXEC_RING_VA, FAIL_MARKER_MASK,
@@ -139,6 +140,11 @@ pub(crate) fn run_proc_program<IO: ProcIo>(
     interactive: bool,
     io: &mut IO,
 ) -> Result<ProcRunResult, i64> {
+    let default_caps = if tier == TrustTier::System {
+        ProcCaps::ALL_SYSTEM
+    } else {
+        ProcCaps::ALL_USER
+    };
     run_proc_program_with_props(
         sys,
         next_ud,
@@ -149,6 +155,7 @@ pub(crate) fn run_proc_program<IO: ProcIo>(
         quota_cap,
         tier,
         interactive,
+        default_caps,
         io,
     )
 }
@@ -164,6 +171,7 @@ pub(crate) fn run_proc_program_with_props<IO: ProcIo>(
     quota_cap: CapId,
     tier: TrustTier,
     interactive: bool,
+    caps: ProcCaps,
     io: &mut IO,
 ) -> Result<ProcRunResult, i64> {
     run_proc_program_on_channel(
@@ -176,6 +184,7 @@ pub(crate) fn run_proc_program_with_props<IO: ProcIo>(
         quota_cap,
         tier,
         interactive,
+        caps,
         EXEC_IPC_GROUP,
         EXEC_RING_VA,
         CAP_EXEC_ENDPOINT,
@@ -194,6 +203,7 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
     quota_cap: CapId,
     tier: TrustTier,
     interactive: bool,
+    caps: ProcCaps,
     ipc_group: u32,
     ring_va: u64,
     endpoint_cap: CapId,
@@ -251,14 +261,29 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
         }
     }
 
-    // Encode LaunchBlock (args, flags, grants) into shared BufferSlab slot 15.
+    // Encode LaunchBlock (args, flags, grants, typed props + supervisor-attested CAIRN_CAPS)
+    // into shared BufferSlab slot 15. Strip any caller-supplied `CAIRN_CAPS` to prevent spoofing.
+    let caps_summary = caps.format_summary();
+    let mut base_props: Vec<LaunchProp<'_>> = Vec::with_capacity(props.len() + 1);
+    for p in props {
+        if p.key != "CAIRN_CAPS" {
+            base_props.push(*p);
+        }
+    }
+    base_props.push(LaunchProp {
+        key: "CAIRN_CAPS",
+        value: LaunchPropValue::Str(caps_summary.as_str()),
+    });
+
     let launch_flags = if interactive {
         LAUNCH_FLAG_INTERACTIVE
     } else {
         0
     };
     let encode_res = match slab.slot_slice_mut(LAUNCH_SLAB_SLOT_IDX, 0, slab.slot_size()) {
-        Some(dst) => encode_launch_block_with_props(dst, launch_flags, args, &staged_grants, props),
+        Some(dst) => {
+            encode_launch_block_with_props(dst, launch_flags, args, &staged_grants, &base_props)
+        }
         None => Err(errno::ERR_INVAL),
     };
     if let Err(e) = encode_res {
@@ -266,9 +291,12 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
         return Err(e);
     }
 
-    // Optional: attach a direct 32 KiB `net-svc` client ring so child domains using
-    // `cairn::std::net` talk directly to `net-svc` with zero `init` proxy hop.
-    let direct_net = io.attach_direct_net_client(sys, next_ud);
+    // Only attach a direct 32 KiB `net-svc` client ring when this child holds `ProcCaps::NET`.
+    let direct_net = if caps.contains(ProcCaps::NET) {
+        io.attach_direct_net_client(sys, next_ud)
+    } else {
+        None
+    };
 
     // Split dedicated child quota (scaled proportionally to system RAM) and spawn the child as IPC_PRODUCER.
     let child_quota_bytes = effective_child_quota(sys, next_ud);
@@ -324,8 +352,8 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
                     let slot_size = (cqe.aux64 >> 32) as i64;
                     let ring_len = (cqe.aux64 & 0xFFFF_FFFF) as i64;
                     let mut full_props: Vec<LaunchProp<'_>> =
-                        Vec::with_capacity(props.len() + 6);
-                    full_props.extend_from_slice(props);
+                        Vec::with_capacity(base_props.len() + 6);
+                    full_props.extend_from_slice(&base_props);
                     full_props.push(LaunchProp {
                         key: "NET_PROD_VA",
                         value: LaunchPropValue::Int(NET_CLIENT_CHILD_VA as i64),
@@ -424,7 +452,11 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
             }
             let (reply, sqe_exited) = if sqe.opcode == proc_op::NET_OPEN_CHANNEL {
                 let target_va = sqe.args[0];
-                let rep = if target_va == 0 || (target_va & ((cairn_abi::PAGE_SIZE as u64) - 1)) != 0 {
+                let rep = if !caps.contains(ProcCaps::NET) {
+                    Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+                } else if target_va == 0
+                    || (target_va & ((cairn_abi::PAGE_SIZE as u64) - 1)) != 0
+                {
                     Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
                 } else if let Some((net_group_id, net_slot)) =
                     io.attach_direct_net_client(sys, next_ud)
@@ -473,6 +505,7 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
                     expected_slab_slot,
                     expected_slab_gen,
                     interactive,
+                    caps,
                     sys,
                     next_ud,
                     io,
@@ -528,7 +561,7 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
         //   within `CTRL_C_STDIN_GRACE_NS`): post `LifecycleEvent::Interrupt` into slot 15's
         //   `LifecycleMailbox` and ring the child's `Doorbell` so cooperative apps drain cleanly.
         // - Second `Ctrl+C` OR grace timeout (1500 ms unacked / 3000 ms acked `Draining`):
-        //   escalate to hard-kill via `OP_CAP_REVOKE(dom_cap, FORCE_CASCADE)` with exit code 130.
+        //   escalate to hard-kill via `OP_CAP_REVOKE(dom_cap, FORCE_CASCADE)` with `EXIT_INTERRUPTED`.
         if (loop_iters & 255) == 0
             || parked_tick
             || (interrupt_sent_ns.is_some() && (loop_iters & 31) == 0)
@@ -536,7 +569,7 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
             parked_tick = false;
             if let Some(sent_ns) = interrupt_sent_ns {
                 if io.poll_ctrl_c(sys, next_ud) {
-                    exit_code = 130;
+                    exit_code = EXIT_INTERRUPTED;
                     io.write_interrupt_notice(sys, next_ud);
                     break;
                 }
@@ -553,7 +586,7 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
                     _ => INTERRUPT_UNACKED_GRACE_NS,
                 };
                 if monotonic_ns(sys, next_ud).saturating_sub(sent_ns) >= grace_ns {
-                    exit_code = 130;
+                    exit_code = EXIT_INTERRUPTED;
                     break;
                 }
             } else {
@@ -573,7 +606,7 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
                         }
                         interrupt_sent_ns = Some(monotonic_ns(sys, next_ud));
                     } else {
-                        exit_code = 130;
+                        exit_code = EXIT_INTERRUPTED;
                         break;
                     }
                 }

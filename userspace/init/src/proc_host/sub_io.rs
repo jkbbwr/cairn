@@ -10,8 +10,9 @@ use cairn_svc::LaunchProp;
 use cairn_svc::proc::LaunchPropValue;
 use cairn_test::{CapId, SystemRing, TrustTier, boot_module_id, errno, sqe_boot_module_info};
 
-use super::io_trait::{ProcFsEntry, ProcFsStat, ProcIo, ProcStoreObj, ProcStoreSnap};
+use super::io_trait::{ProcCaps, ProcFsEntry, ProcFsStat, ProcIo, ProcStoreObj, ProcStoreSnap};
 use super::runner::run_proc_program_on_channel;
+use crate::sh_host::proc_caps_for_program;
 use crate::{INITRD_VA, MAX_BOOT_MODULES, bump_ud};
 
 /// Dedicated secondary IPC group, ring VA, endpoint, and quota slot for single-level
@@ -257,7 +258,7 @@ impl<IO: ProcIo> ProcIo for SubCaptureProcIo<'_, IO> {
         Err(errno::ERR_PERM)
     }
 
-    fn signal_domain(
+    fn post_lifecycle_event(
         &mut self,
         _sys: &mut SystemRing,
         _next_ud: &mut u64,
@@ -274,6 +275,7 @@ impl<IO: ProcIo> ProcIo for SubCaptureProcIo<'_, IO> {
         _name: &str,
         _args: &[String],
         _env: &[(String, String)],
+        _parent_caps: ProcCaps,
     ) -> Result<(i32, Vec<u8>), i64> {
         Err(errno::ERR_BUSY)
     }
@@ -378,6 +380,7 @@ pub(super) fn spawn_nested_child<IO: ProcIo>(
     name: &str,
     args: &[String],
     env: &[(String, String)],
+    parent_caps: ProcCaps,
 ) -> Result<(i32, Vec<u8>), i64> {
     if name.is_empty() {
         return Err(errno::ERR_INVAL);
@@ -419,6 +422,13 @@ pub(super) fn spawn_nested_child<IO: ProcIo>(
         })
         .collect();
 
+    // Attenuate nested child capabilities monotonically: never exceed parent capabilities,
+    // never grant `SYS_INSPECT`, and never allow recursive `PROC_SPAWN`.
+    let stem = name.strip_suffix(".elf").unwrap_or(name);
+    let child_caps = proc_caps_for_program(stem, TrustTier::User, &arg_refs)
+        .intersection(parent_caps)
+        .without(ProcCaps::PROC_SPAWN | ProcCaps::SYS_INSPECT);
+
     let mut captured = Vec::new();
     let mut sub_io = SubCaptureProcIo {
         inner: io,
@@ -434,6 +444,7 @@ pub(super) fn spawn_nested_child<IO: ProcIo>(
         CAP_SUB_EXEC_QUOTA,
         TrustTier::User,
         false,
+        child_caps,
         SUB_EXEC_IPC_GROUP,
         SUB_EXEC_RING_VA,
         CAP_SUB_EXEC_ENDPOINT,

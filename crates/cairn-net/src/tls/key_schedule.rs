@@ -164,7 +164,6 @@ impl Transcript {
         Self::Dual(Sha256::new(), Sha384::new())
     }
 
-    #[cfg(test)]
     pub(super) fn new_for_cipher(cipher_suite: u16) -> Self {
         if cipher_suite == TLS_AES_256_GCM_SHA384 {
             Self::Sha384(Sha384::new())

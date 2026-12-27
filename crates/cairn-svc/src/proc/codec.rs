@@ -219,7 +219,7 @@ pub mod proc_op {
     ///
     /// Completion: `Cqe::simple(ud, seq as i64, 0)` (or negative errno such as `ERR_PERM`,
     /// `ERR_BADCAP`, `ERR_INVAL`, or `ERR_NOSYS` if the target has no lifecycle mailbox).
-    pub const SIGNAL_DOMAIN: u16 = 32;
+    pub const LIFECYCLE_POST: u16 = 32;
 }
 
 /// Borrowed summary header for one [`proc_op::STORE_QUERY`] object record.

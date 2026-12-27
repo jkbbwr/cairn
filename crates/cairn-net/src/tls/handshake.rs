@@ -14,11 +14,11 @@ use super::{
     EXT_KEY_SHARE, EXT_SERVER_NAME, EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_GROUPS,
     EXT_SUPPORTED_VERSIONS, HELLO_RETRY_REQUEST_RANDOM, HS_CERTIFICATE, HS_CERTIFICATE_VERIFY,
     HS_CLIENT_HELLO, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED, HS_KEY_UPDATE, HS_NEW_SESSION_TICKET,
-    HS_SERVER_HELLO, MAX_CIPHERTEXT_RECORD, NAMED_GROUP_X25519, SIG_SCHEME_ECDSA_SECP256R1_SHA256,
-    SIG_SCHEME_ECDSA_SECP384R1_SHA384, SIG_SCHEME_ED25519, TLS_AES_128_GCM_SHA256,
-    TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, TLS_VERSION_1_0, TLS_VERSION_1_2,
-    TLS_VERSION_1_3, Tls13Client, TlsError, TlsState, ct_eq, ecdsa_p256_verify, ecdsa_p384_verify,
-    ed25519_verify, sha384, x25519, x25519_public_key, zeroize_bytes,
+    HS_SERVER_HELLO, MAX_CIPHERTEXT_RECORD, NAMED_GROUP_X25519, OwnedVerifyConfig,
+    SIG_SCHEME_ECDSA_SECP256R1_SHA256, SIG_SCHEME_ECDSA_SECP384R1_SHA384, SIG_SCHEME_ED25519,
+    TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, TLS_VERSION_1_0,
+    TLS_VERSION_1_2, TLS_VERSION_1_3, Tls13Client, TlsError, TlsState, ct_eq, ecdsa_p256_verify,
+    ecdsa_p384_verify, ed25519_verify, sha384, x25519, x25519_public_key, zeroize_bytes,
 };
 
 /// Builds the 130-byte RFC 8446 §4.4.3 server `CertificateVerify` signing payload
@@ -544,16 +544,53 @@ impl Tls13Client {
                             .map_err(|_| TlsError::InvalidRecord)?;
                         self.server_cert_count = certs.len();
                         if let Some(cfg) = &self.verify_cfg {
-                            let root_slices: Vec<&[u8]> =
-                                cfg.root_cas_der.iter().map(|v| v.as_slice()).collect();
-                            let leaf = x509::verify_cert_chain(
-                                &certs,
-                                &root_slices,
-                                &self.hostname,
-                                cfg.now_unix_secs,
-                            )
-                            .map_err(|_| TlsError::CertificateVerifyFailed)?;
-                            self.verified_leaf_spki = Some(leaf.spki);
+                            match cfg {
+                                OwnedVerifyConfig::Strict {
+                                    root_cas_der,
+                                    now_unix_secs,
+                                } => {
+                                    let root_slices: Vec<&[u8]> =
+                                        root_cas_der.iter().map(|v| v.as_slice()).collect();
+                                    let leaf = x509::verify_cert_chain(
+                                        &certs,
+                                        &root_slices,
+                                        &self.hostname,
+                                        *now_unix_secs,
+                                    )
+                                    .map_err(|_| TlsError::CertificateVerifyFailed)?;
+                                    self.verified_leaf_spki = Some(leaf.spki);
+                                }
+                                OwnedVerifyConfig::PinnedCert {
+                                    cert_der,
+                                    now_unix_secs,
+                                } => {
+                                    let leaf_der = certs
+                                        .first()
+                                        .copied()
+                                        .ok_or(TlsError::CertificateVerifyFailed)?;
+                                    if !ct_eq(leaf_der, cert_der) {
+                                        return Err(TlsError::CertificateVerifyFailed);
+                                    }
+                                    let leaf = x509::X509Certificate::parse_der(leaf_der)
+                                        .map_err(|_| TlsError::CertificateVerifyFailed)?;
+                                    if !leaf.is_valid_at(*now_unix_secs)
+                                        || !leaf.matches_hostname(&self.hostname)
+                                        || !leaf.allows_server_auth()
+                                    {
+                                        return Err(TlsError::CertificateVerifyFailed);
+                                    }
+                                    if let Some(ku) = leaf.key_usage {
+                                        if (ku & x509::KEY_USAGE_DIGITAL_SIGNATURE) == 0 {
+                                            return Err(TlsError::CertificateVerifyFailed);
+                                        }
+                                    }
+                                    if leaf.issuer_der == leaf.subject_der {
+                                        leaf.verify_signature(&leaf.spki)
+                                            .map_err(|_| TlsError::CertificateVerifyFailed)?;
+                                    }
+                                    self.verified_leaf_spki = Some(leaf.spki);
+                                }
+                            }
                         }
                         self.transcript.update(&msg);
                     }

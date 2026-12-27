@@ -7,7 +7,7 @@ use cairn_rt::InflightSlotSet;
 use cairn_svc::proc_op;
 use cairn_test::{Cqe, SlabView, Sqe, SystemRing, cqe_flags, errno};
 
-use super::io_trait::ProcIo;
+use super::io_trait::{ProcCaps, ProcIo};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_net_sqe<IO: ProcIo>(
@@ -16,10 +16,14 @@ pub(super) fn dispatch_net_sqe<IO: ProcIo>(
     inflight: &mut InflightSlotSet,
     expected_slab_slot: u16,
     expected_slab_gen: u16,
+    caps: ProcCaps,
     sys: &mut SystemRing,
     next_ud: &mut u64,
     io: &mut IO,
 ) -> Cqe {
+    if !caps.contains(ProcCaps::NET) {
+        return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+    }
     match sqe.opcode {
         proc_op::NET_DNS_RESOLVE => {
             if sqe.slab_slot != expected_slab_slot

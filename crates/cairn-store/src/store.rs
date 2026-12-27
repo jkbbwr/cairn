@@ -7,6 +7,7 @@ use cairn_abi::errno;
 use cairn_fs::{BlockDevice, SECTOR_SIZE};
 
 use crate::crc32c::crc32c;
+use crate::envelope::{Dek, NONCE_LEN, decrypt_object_payload, encrypt_object_payload};
 use crate::format::{
     BLOCK_SIZE, BlockBitmap, Extent, FIRST_DATA_BLOCK, FORMAT_VERSION, MIN_VOLUME_BLOCKS,
     ObjectRecord, SECTORS_PER_BLOCK, SUPERBLOCK_MAGIC, SnapshotEntry, Superblock, decode_catalog,
@@ -322,6 +323,44 @@ impl<B: BlockDevice> CairnStore<B> {
             }
         }
         self.create(&all_tags, data)
+    }
+
+    /// Atomically encrypts `plaintext` with `dek` (binding `(obj_id, generation)` in AES-256-GCM
+    /// AAD) and stores it under `name` + `extra_tags`.
+    pub fn put_named_encrypted(
+        &mut self,
+        name: &str,
+        extra_tags: &[(&str, &str)],
+        dek: &Dek,
+        nonce: &[u8; NONCE_LEN],
+        plaintext: &[u8],
+    ) -> Result<ObjId, i64> {
+        if name.is_empty() {
+            return Err(errno::ERR_INVAL);
+        }
+        let (target_id, target_gen) = if let Some(existing) = self.find_by_name(name) {
+            if existing.sealed {
+                return Err(errno::ERR_PERM);
+            }
+            let next_gen = existing
+                .generation
+                .checked_add(1)
+                .ok_or(errno::ERR_OVERFLOW)?;
+            (existing.id, next_gen)
+        } else {
+            (self.sb.next_obj_id, 1)
+        };
+
+        let ciphertext = encrypt_object_payload(dek, target_id, target_gen, nonce, plaintext);
+        self.put_named(name, extra_tags, &ciphertext)
+    }
+
+    /// Reads object `id`, verifies its CRC32C extents, and decrypts/authenticates its payload
+    /// under `dek` using the object's stored `(id, generation)` as AES-256-GCM AAD.
+    pub fn read_encrypted(&mut self, dek: &Dek, id: ObjId) -> Result<Vec<u8>, i64> {
+        let generation = self.meta(id)?.generation;
+        let ciphertext = self.read_all(id)?;
+        decrypt_object_payload(dek, id, generation, &ciphertext)
     }
 
     /// Returns the ID of an existing object matching all `tags` (when non-empty), or creates a

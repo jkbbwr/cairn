@@ -13,7 +13,7 @@ use cairn_test::{CapId, Cqe, SlabView, Sqe, SystemRing, errno};
 
 use super::dispatch_net::dispatch_net_sqe;
 use super::dispatch_store_fs::dispatch_store_fs_sqe;
-use super::io_trait::ProcIo;
+use super::io_trait::{ProcCaps, ProcIo};
 
 const MAX_SPAWN_ENV: usize = 32;
 
@@ -26,6 +26,7 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
     expected_slab_slot: u16,
     expected_slab_gen: u16,
     interactive: bool,
+    caps: ProcCaps,
     sys: &mut SystemRing,
     next_ud: &mut u64,
     io: &mut IO,
@@ -136,10 +137,17 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
         }
 
         proc_op::STORE_GET | proc_op::FS_READ => {
+            let req_cap = if sqe.opcode == proc_op::STORE_GET {
+                ProcCaps::STORE_READ
+            } else {
+                ProcCaps::FS_READ
+            };
             let dst_slot = sqe.args[0] as u32;
             let dst_max = sqe.args[1] as u32;
             let byte_offset = sqe.args[2] as usize;
-            if sqe.slab_slot != expected_slab_slot
+            if !caps.contains(req_cap) {
+                Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+            } else if sqe.slab_slot != expected_slab_slot
                 || sqe.slab_gen != expected_slab_gen
                 || sqe.len == 0
                 || slab
@@ -207,13 +215,20 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
         }
 
         proc_op::STORE_PUT | proc_op::FS_WRITE => {
+            let req_cap = if sqe.opcode == proc_op::STORE_PUT {
+                ProcCaps::STORE_WRITE
+            } else {
+                ProcCaps::FS_WRITE
+            };
             let src_slot = sqe.args[0] as u32;
             let payload_len = sqe.args[1] as u32;
             let write_mode = sqe.args[2];
             let append = (write_mode & 1) != 0;
             let at_offset = (write_mode & 2) != 0;
             let byte_offset = sqe.args[3] as usize;
-            if sqe.slab_slot != expected_slab_slot
+            if !caps.contains(req_cap) {
+                Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+            } else if sqe.slab_slot != expected_slab_slot
                 || sqe.slab_gen != expected_slab_gen
                 || sqe.len == 0
                 || slab
@@ -291,7 +306,9 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
         proc_op::LIST_DOMAINS => {
             let dst_slot = sqe.args[0] as u32;
             let dst_max = (sqe.args[1] as usize).min(slab.slot_size() as usize);
-            if sqe.slab_slot != expected_slab_slot
+            if !caps.contains(ProcCaps::SYS_INSPECT) {
+                Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+            } else if sqe.slab_slot != expected_slab_slot
                 || sqe.slab_gen != expected_slab_gen
                 || slab.validate_range(dst_slot, 0, dst_max as u32).is_none()
             {
@@ -336,24 +353,40 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
         }
 
         proc_op::REVOKE_DOMAIN => {
-            let target_cap = CapId(sqe.args[0] as u32);
-            match io.revoke_domain(sys, next_ud, target_cap) {
-                Ok(count) => Cqe::simple(sqe.user_data, count as i64, 0),
-                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+            if !caps.contains(ProcCaps::SYS_INSPECT) {
+                Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+            } else {
+                let target_cap = CapId(sqe.args[0] as u32);
+                match io.revoke_domain(sys, next_ud, target_cap) {
+                    Ok(count) => Cqe::simple(sqe.user_data, count as i64, 0),
+                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                }
             }
         }
 
-        proc_op::SIGNAL_DOMAIN => {
-            let target_cap = CapId(sqe.args[0] as u32);
-            let event_bit = sqe.args[1] as u32;
-            let grace_ms = sqe.args[2] as u32;
-            let arg = sqe.args[3];
-            match cairn_svc::LifecycleEvent::from_parts(event_bit, grace_ms, arg) {
-                Some(event) => match io.signal_domain(sys, next_ud, target_cap, event) {
-                    Ok(seq) => Cqe::simple(sqe.user_data, seq as i64, 0),
-                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
-                },
-                None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+        proc_op::LIFECYCLE_POST => {
+            if !caps.contains(ProcCaps::SYS_INSPECT) {
+                Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+            } else {
+                let target_cap = CapId(sqe.args[0] as u32);
+                let event_bit = sqe.args[1] as u32;
+                let grace_ms = sqe.args[2] as u32;
+                let arg = sqe.args[3];
+                match cairn_svc::LifecycleEvent::from_parts(event_bit, grace_ms, arg) {
+                    Some(event) => match io.post_lifecycle_event(sys, next_ud, target_cap, event) {
+                        Ok(seq) => Cqe::simple(sqe.user_data, seq as i64, 0),
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    },
+                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                }
+            }
+        }
+
+        proc_op::NET_OPEN_CHANNEL => {
+            if !caps.contains(ProcCaps::NET) {
+                Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+            } else {
+                Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0)
             }
         }
 
@@ -371,6 +404,7 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
             inflight,
             expected_slab_slot,
             expected_slab_gen,
+            caps,
             sys,
             next_ud,
             io,
@@ -392,6 +426,7 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
             inflight,
             expected_slab_slot,
             expected_slab_gen,
+            caps,
             sys,
             next_ud,
             io,
@@ -400,7 +435,9 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
         proc_op::PROC_SPAWN => {
             let dst_slot = sqe.args[0] as u32;
             let dst_max = (sqe.args[1] as usize).min(slab.slot_size() as usize);
-            if sqe.slab_slot != expected_slab_slot
+            if !caps.contains(ProcCaps::PROC_SPAWN) {
+                Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+            } else if sqe.slab_slot != expected_slab_slot
                 || sqe.slab_gen != expected_slab_gen
                 || slab
                     .validate_range(sqe.slot_idx, sqe.slab_offset, sqe.len)
@@ -439,7 +476,7 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
                     });
                 let reply = match parsed {
                     Some((name, arg_list, env_list)) => {
-                        match io.proc_spawn(sys, next_ud, &name, &arg_list, &env_list) {
+                        match io.proc_spawn(sys, next_ud, &name, &arg_list, &env_list, caps) {
                             Ok((code, stdout)) => {
                                 let copy_len = stdout.len().min(dst_max);
                                 if copy_len == 0

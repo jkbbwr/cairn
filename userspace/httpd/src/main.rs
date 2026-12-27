@@ -16,6 +16,7 @@ extern crate alloc;
 
 mod bench;
 mod http;
+mod tls;
 
 use alloc::sync::Arc;
 use core::fmt::Write as _;
@@ -24,7 +25,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use cairn::lifecycle;
 use cairn::prelude::*;
 use cairn::std::{env, fs, io, net, store, sync::Mutex, time};
-use cairn::task::{self, AsyncBufReader, AsyncTcpListener, AsyncTcpStream, Either, oneshot};
+use cairn::task::{self, AsyncTcpListener, AsyncTcpStream, Either, oneshot};
 
 use crate::http::{
     BodyFraming, ChunkedDecoder, ChunkedError, DEFAULT_INDEX_BODY, HEALTH_BODY, HttpMethod,
@@ -33,8 +34,9 @@ use crate::http::{
     join_root_path, mime_type_for_path, parse_http_request, write_entity_response_into,
     write_simple_response_into,
 };
+use crate::tls::{AsyncHttpStream, AsyncTlsServerStream, HttpBufReader, TlsServerConfig};
 
-const USAGE: &str = "usage: httpd [port] [--once|-1] [--quiet|-q] [--workers N] [--bench-local] [--profile] [--root <dir>] [--allow-upload]";
+const USAGE: &str = "usage: httpd [port] [--once|-1] [--quiet|-q] [--workers N] [--bench-local] [--profile] [--root <dir>] [--allow-upload] [--tls] [--cert <store_obj>] [--key <store_obj>]";
 const KEEPALIVE_TIMEOUT_NS: u64 = KEEPALIVE_TIMEOUT_SECS * 1_000_000_000;
 const MAX_WORKERS: usize = 4;
 
@@ -47,6 +49,7 @@ pub(crate) struct ServerState {
     pub(crate) health_etag: String,
     pub(crate) bench_16k: Vec<u8>,
     pub(crate) bench_16k_etag: String,
+    pub(crate) tls: Option<TlsServerConfig>,
 }
 
 fn render_fs_dir_listing(url_path: &str, fs_path: &str, entries: &[fs::DirEntry]) -> Vec<u8> {
@@ -228,8 +231,8 @@ fn write_text_error(
 }
 
 async fn read_fixed_body(
-    stream: &mut AsyncTcpStream,
-    reader: &mut AsyncBufReader,
+    stream: &mut AsyncHttpStream,
+    reader: &mut HttpBufReader,
     content_len: usize,
 ) -> core::result::Result<Vec<u8>, &'static str> {
     let mut body = Vec::with_capacity(content_len);
@@ -251,8 +254,8 @@ async fn read_fixed_body(
 }
 
 async fn read_chunked_body(
-    stream: &mut AsyncTcpStream,
-    reader: &mut AsyncBufReader,
+    stream: &mut AsyncHttpStream,
+    reader: &mut HttpBufReader,
 ) -> core::result::Result<Vec<u8>, &'static str> {
     let mut decoder = ChunkedDecoder::new(MAX_UPLOAD_BYTES);
     let deadline = Some(time::now_ns().saturating_add(KEEPALIVE_TIMEOUT_NS));
@@ -277,8 +280,8 @@ async fn read_chunked_body(
 }
 
 async fn handle_put(
-    stream: &mut AsyncTcpStream,
-    reader: &mut AsyncBufReader,
+    stream: &mut AsyncHttpStream,
+    reader: &mut HttpBufReader,
     req: &ParsedRequest,
     state: &ServerState,
     keep_alive: bool,
@@ -513,12 +516,28 @@ fn route_get_or_head(
 }
 
 pub(crate) async fn handle_client(
-    mut stream: AsyncTcpStream,
+    stream: AsyncTcpStream,
     peer_ip: net::Ipv4Addr,
     peer_port: u16,
     state: Arc<ServerState>,
 ) {
-    let mut reader = AsyncBufReader::new();
+    let mut stream = if let Some(ref tls_cfg) = state.tls {
+        let hs_deadline = Some(time::now_ns().saturating_add(KEEPALIVE_TIMEOUT_NS));
+        match AsyncTlsServerStream::accept(stream, tls_cfg, hs_deadline).await {
+            Ok(tls_stream) => AsyncHttpStream::Tls(tls_stream),
+            Err(_) => {
+                if !state.quiet {
+                    println!("httpd: {peer_ip}:{peer_port} <tls handshake failed>");
+                    io::flush();
+                }
+                return;
+            }
+        }
+    } else {
+        AsyncHttpStream::Plain(stream)
+    };
+
+    let mut reader = HttpBufReader::new();
     let mut wbuf = Vec::with_capacity(20 * 1024);
     let mut requests_served = 0usize;
 
@@ -544,6 +563,7 @@ pub(crate) async fn handle_client(
                             false,
                         );
                         let _ = stream.write_all(&wbuf).await;
+                        let _ = stream.close().await;
                         if !state.quiet {
                             println!("httpd: {peer_ip}:{peer_port} <invalid> -> {}", err.status);
                             io::flush();
@@ -560,6 +580,7 @@ pub(crate) async fn handle_client(
                         write_text_error(&mut wbuf, "400 Bad Request", "400 Bad Request\n", false, false);
                         let _ = stream.write_all(&wbuf).await;
                     }
+                    let _ = stream.close().await;
                     return;
                 }
                 Ok(_) => {}
@@ -582,6 +603,7 @@ pub(crate) async fn handle_client(
         };
 
         if stream.write_all(&wbuf).await.is_err() {
+            let _ = stream.close().await;
             return;
         }
 
@@ -595,6 +617,7 @@ pub(crate) async fn handle_client(
         }
 
         if !keep_open {
+            let _ = stream.close().await;
             return;
         }
     }
@@ -689,6 +712,9 @@ fn main() -> cairn::Result<()> {
     let mut workers: Option<usize> = None;
     let mut root: Option<String> = None;
     let mut allow_upload = false;
+    let mut tls_enabled = false;
+    let mut cert_obj: Option<String> = None;
+    let mut key_obj: Option<String> = None;
 
     let args = env::args();
     let mut i = 0;
@@ -705,6 +731,41 @@ fn main() -> cairn::Result<()> {
                 quiet = true;
             }
             "--allow-upload" => allow_upload = true,
+            "--tls" => tls_enabled = true,
+            "--cert" => {
+                i += 1;
+                let obj = args.get(i).ok_or_else(|| {
+                    Error::exit_with(1, format!("httpd: --cert requires a store object name ({USAGE})"))
+                })?;
+                if obj.is_empty() {
+                    return Err(Error::exit_with(1, format!("httpd: empty --cert name ({USAGE})")));
+                }
+                cert_obj = Some(obj.clone());
+            }
+            other if other.starts_with("--cert=") => {
+                let obj = &other["--cert=".len()..];
+                if obj.is_empty() {
+                    return Err(Error::exit_with(1, format!("httpd: empty --cert name ({USAGE})")));
+                }
+                cert_obj = Some(String::from(obj));
+            }
+            "--key" => {
+                i += 1;
+                let obj = args.get(i).ok_or_else(|| {
+                    Error::exit_with(1, format!("httpd: --key requires a store object name ({USAGE})"))
+                })?;
+                if obj.is_empty() {
+                    return Err(Error::exit_with(1, format!("httpd: empty --key name ({USAGE})")));
+                }
+                key_obj = Some(obj.clone());
+            }
+            other if other.starts_with("--key=") => {
+                let obj = &other["--key=".len()..];
+                if obj.is_empty() {
+                    return Err(Error::exit_with(1, format!("httpd: empty --key name ({USAGE})")));
+                }
+                key_obj = Some(String::from(obj));
+            }
             "--workers" | "-w" => {
                 i += 1;
                 let n_str = args.get(i).ok_or_else(|| {
@@ -760,6 +821,15 @@ fn main() -> cairn::Result<()> {
         i += 1;
     }
 
+    let tls = if tls_enabled {
+        let (cfg, source) = TlsServerConfig::load_or_generate(cert_obj.as_deref(), key_obj.as_deref())?;
+        println!("httpd: TLS 1.3 enabled (Ed25519, {source})");
+        io::flush();
+        Some(cfg)
+    } else {
+        None
+    };
+
     let bench_16k = build_bench_16k_payload();
     let bench_16k_etag = compute_etag(&bench_16k);
     let state = Arc::new(ServerState {
@@ -771,6 +841,7 @@ fn main() -> cairn::Result<()> {
         health_etag: compute_etag(HEALTH_BODY),
         bench_16k,
         bench_16k_etag,
+        tls,
     });
 
     let worker_count = if once { 1 } else { workers.unwrap_or(1) };
@@ -818,13 +889,18 @@ fn main() -> cairn::Result<()> {
                     txs,
                 };
                 let listener = AsyncTcpListener::bind(port)?;
+                let proto = if state.tls.is_some() {
+                    "HTTPS/1.1 TLS 1.3"
+                } else {
+                    "HTTP/1.1"
+                };
                 if worker_count > 1 {
                     println!(
-                        "httpd: listening on 0.0.0.0:{port} (HTTP/1.1 keep-alive, {worker_count} workers, {mode_desc}; press Ctrl+C to stop)"
+                        "httpd: listening on 0.0.0.0:{port} ({proto} keep-alive, {worker_count} workers, {mode_desc}; press Ctrl+C to stop)"
                     );
                 } else {
                     println!(
-                        "httpd: listening on 0.0.0.0:{port} (HTTP/1.1 keep-alive, {mode_desc}; press Ctrl+C to stop)"
+                        "httpd: listening on 0.0.0.0:{port} ({proto} keep-alive, {mode_desc}; press Ctrl+C to stop)"
                     );
                 }
                 io::flush();

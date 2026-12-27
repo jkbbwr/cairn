@@ -57,17 +57,19 @@ pub use sntp::{
 };
 pub use stack::{NetStack, TCP_MAX_RX_WINDOW, TcpState};
 pub use tls::{
-    AEAD_TAG_LEN, HELLO_RETRY_REQUEST_RANDOM, SIG_SCHEME_ECDSA_SECP256R1_SHA256,
-    SIG_SCHEME_ECDSA_SECP384R1_SHA384, SIG_SCHEME_ED25519, Sha256, Sha384, Sha512,
-    TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, Tls13Client,
-    TlsError, TlsState, TlsVerifyMode, X25519_BASEPOINT, aes128_encrypt_block, aes128_gcm_open,
+    AEAD_TAG_LEN, Ed25519Signer, HELLO_RETRY_REQUEST_RANDOM, SIG_SCHEME_ECDSA_SECP256R1_SHA256,
+    SIG_SCHEME_ECDSA_SECP384R1_SHA384, SIG_SCHEME_ED25519, SelfSignedCertParams, ServerStepOutput,
+    Sha256, Sha384, Sha512, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384,
+    TLS_CHACHA20_POLY1305_SHA256, Tls13Client, Tls13Server, TlsError, TlsServerState, TlsSigner,
+    TlsState, TlsVerifyMode, X25519_BASEPOINT, aes128_encrypt_block, aes128_gcm_open,
     aes128_gcm_seal, aes256_encrypt_block, aes256_gcm_open, aes256_gcm_seal, chacha20_block,
     chacha20_poly1305_open, chacha20_poly1305_seal, chacha20_xor, derive_secret,
     derive_secret_sha384, ecdsa_p256_verify, ecdsa_p256_verify_digest, ecdsa_p384_verify,
     ecdsa_p384_verify_message, ecdsa_p384_verify_slices, ed25519_public_key, ed25519_sign,
-    ed25519_verify, hkdf_expand, hkdf_expand_label, hkdf_expand_label_sha384, hkdf_expand_sha384,
-    hkdf_extract, hkdf_extract_sha384, hmac_sha256, hmac_sha384, poly1305_mac, sha256, sha384,
-    sha512, tls13_server_cert_verify_input, tls13_server_cert_verify_input_sha384, x25519,
+    ed25519_verify, generate_default_self_signed_ed25519_cert, generate_self_signed_ed25519_cert,
+    hkdf_expand, hkdf_expand_label, hkdf_expand_label_sha384, hkdf_expand_sha384, hkdf_extract,
+    hkdf_extract_sha384, hmac_sha256, hmac_sha384, poly1305_mac, sha256, sha384, sha512,
+    tls13_server_cert_verify_input, tls13_server_cert_verify_input_sha384, x25519,
     x25519_public_key,
 };
 pub use virtio_net::{

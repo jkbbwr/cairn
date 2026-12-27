@@ -35,7 +35,7 @@ pub use launch::{
     PropSectionHeader, encode_launch_block, encode_launch_block_with_props, prop_kind,
 };
 pub use lifecycle::{
-    LIFECYCLE_MAGIC, LIFECYCLE_MAILBOX_SIZE, LIFECYCLE_MIN_SLOT_LEN, LifecycleEvent,
-    LifecycleEventKind, LifecycleMailbox, LifecycleState, lifecycle_flag,
+    EXIT_INTERRUPTED, LIFECYCLE_MAGIC, LIFECYCLE_MAILBOX_SIZE, LIFECYCLE_MIN_SLOT_LEN,
+    LifecycleEvent, LifecycleEventKind, LifecycleMailbox, LifecycleState, lifecycle_flag,
     lifecycle_mailbox_from_slab, lifecycle_mailbox_offset,
 };

@@ -1,12 +1,17 @@
-//! SSH session command execution (`exec`) and interactive line-edited shell (`shell`)
-//! for `cairn-sshd`.
+//! SSH session command execution (`exec`) and interactive PTY-backed line-edited
+//! shell (`shell`) for `cairn-sshd`.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use cairn::prelude::*;
 use cairn::std::{fs, process::Command, store, time};
+use cairn::svc::pty::{
+    PTY_DEFAULT_COLS, PTY_DEFAULT_ROWS, PTY_MODE_ECHO, PTY_MODE_ISIG, PTY_MODE_ONLCR, PTY_MODE_RAW,
+    PtyPair, PtySide,
+};
 
 pub const SHELL_PROMPT: &str = "cairn-ssh ▸ ";
 
@@ -17,22 +22,95 @@ pub struct CommandOutcome {
     pub exit_shell: bool,
 }
 
-/// Interactive shell state for a single SSH `session` channel.
+/// Interactive shell state for a single SSH `session` channel backed by Cairn's [`PtyPair`].
 pub struct ShellSession {
-    pub pty: bool,
+    pub pty: Option<Box<PtyPair>>,
+    pub term: String,
     pub active: bool,
     pub line: String,
     pub skip_lf: bool,
+    pub seen_interrupt_epoch: u64,
 }
 
 impl ShellSession {
-    pub fn new(pty: bool) -> Self {
+    pub fn new() -> Self {
         Self {
-            pty,
+            pty: None,
+            term: String::new(),
             active: false,
             line: String::new(),
             skip_lf: false,
+            seen_interrupt_epoch: 0,
         }
+    }
+
+    #[inline]
+    pub fn has_pty(&self) -> bool {
+        self.pty.is_some()
+    }
+
+    /// Attaches a Cairn [`PtyPair`] with initial dimensions from `pty-req`.
+    pub fn attach_pty(&mut self, term: String, cols: u32, rows: u32) {
+        let c = if cols == 0 {
+            PTY_DEFAULT_COLS
+        } else {
+            cols.min(u16::MAX as u32) as u16
+        };
+        let r = if rows == 0 {
+            PTY_DEFAULT_ROWS
+        } else {
+            rows.min(u16::MAX as u32) as u16
+        };
+        self.pty = Some(Box::new(PtyPair::new_local(c, r)));
+        self.term = term;
+        self.seen_interrupt_epoch = 0;
+    }
+
+    /// Applies an SSH `window-change` event to the backing [`PtyPair`].
+    pub fn resize_pty(&mut self, cols: u32, rows: u32) {
+        if let Some(pty) = self.pty.as_mut() {
+            let c = if cols == 0 {
+                pty.cols()
+            } else {
+                cols.min(u16::MAX as u32) as u16
+            };
+            let r = if rows == 0 {
+                pty.rows()
+            } else {
+                rows.min(u16::MAX as u32) as u16
+            };
+            let _ = pty.resize(c, r);
+        }
+    }
+
+    /// Posts an out-of-band interrupt to the backing [`PtyPair`], bumping `interrupt_epoch`.
+    pub fn post_interrupt(&mut self) {
+        if let Some(pty) = self.pty.as_mut() {
+            let _ = pty.post_interrupt();
+            self.seen_interrupt_epoch = pty.interrupt_epoch();
+        }
+    }
+
+    /// Cleanly closes both endpoints of any attached [`PtyPair`].
+    pub fn close_pty(&mut self) {
+        if let Some(pty) = self.pty.as_mut() {
+            let _ = pty.close_side(PtySide::Master);
+            let _ = pty.close_side(PtySide::Slave);
+        }
+    }
+
+    /// Formats terminal output through the backing [`PtyPair`]'s `ONLCR` output discipline
+    /// when a PTY is attached, or returns bytes verbatim for non-PTY sessions.
+    pub fn format_output(&mut self, raw: &[u8]) -> Vec<u8> {
+        match self.pty.as_mut() {
+            Some(pty) => pty.format_output(raw),
+            None => raw.to_vec(),
+        }
+    }
+
+    /// Returns a read-only view of the attached [`PtyPair`] and `TERM` name.
+    pub fn pty_info(&self) -> Option<(&PtyPair, &str)> {
+        self.pty.as_deref().map(|p| (p, self.term.as_str()))
     }
 }
 
@@ -99,23 +177,6 @@ pub fn parse_command_line(input: &str) -> Vec<String> {
     tokens
 }
 
-/// Formats output newlines: converts bare `\n` to `\r\n` only when a PTY is active.
-pub fn format_for_terminal(raw: &[u8], pty: bool) -> Vec<u8> {
-    if !pty {
-        return raw.to_vec();
-    }
-    let mut out = Vec::with_capacity(raw.len() + 32);
-    let mut prev = 0u8;
-    for &b in raw {
-        if b == b'\n' && prev != b'\r' {
-            out.push(b'\r');
-        }
-        out.push(b);
-        prev = b;
-    }
-    out
-}
-
 fn arch_name() -> &'static str {
     #[cfg(target_arch = "aarch64")]
     {
@@ -140,7 +201,12 @@ fn arch_name() -> &'static str {
 }
 
 /// Executes a command line for either SSH `exec` or interactive `shell`.
-pub fn execute_command(cmd_line: &str, user: &str, env_vars: &[(String, String)]) -> CommandOutcome {
+pub fn execute_command(
+    cmd_line: &str,
+    user: &str,
+    env_vars: &[(String, String)],
+    pty_info: Option<(&PtyPair, &str)>,
+) -> CommandOutcome {
     let tokens = parse_command_line(cmd_line.trim());
     if tokens.is_empty() {
         return CommandOutcome {
@@ -168,7 +234,8 @@ pub fn execute_command(cmd_line: &str, user: &str, env_vars: &[(String, String)]
         "help" => {
             let msg = "Cairn OS SSH built-ins:\n\
                        \x20 uname [-a]         Show OS and architecture\n\
-                       \x20 id                 Show authenticated user & capability scope\n\
+                       \x20 id                 Show authenticated Cairn identity & capabilities\n\
+                       \x20 pty | size | stty  Show active Cairn PTY geometry & discipline\n\
                        \x20 echo [args...]     Print arguments\n\
                        \x20 ls [path]          List directory entries (default /ext4)\n\
                        \x20 cat <path>         Read file or store:<object>\n\
@@ -199,8 +266,41 @@ pub fn execute_command(cmd_line: &str, user: &str, env_vars: &[(String, String)]
         }
         "id" => {
             let text = format!(
-                "uid=0({user}) gid=0(cairn) groups=0(cairn) capabilities=net,fs,store,proc\n"
+                "user={user} tier=user identity=cairn-domain caps=net,store,proc\n"
             );
+            CommandOutcome {
+                status: 0,
+                output: text.into_bytes(),
+                exit_shell: false,
+            }
+        }
+        "pty" | "size" | "stty" => {
+            let text = match pty_info {
+                Some((pty, term)) => {
+                    let st = pty.state();
+                    let mode_name = if (st.mode_flags & PTY_MODE_RAW) != 0 {
+                        "raw"
+                    } else {
+                        "cooked"
+                    };
+                    let onlcr = (st.mode_flags & PTY_MODE_ONLCR) != 0;
+                    let isig = (st.mode_flags & PTY_MODE_ISIG) != 0;
+                    let echo = (st.mode_flags & PTY_MODE_ECHO) != 0;
+                    let term_label = if term.is_empty() { "unknown" } else { term };
+                    if prog == "size" {
+                        format!(
+                            "{}x{} (cols={} rows={} resize_epoch={})\n",
+                            st.cols, st.rows, st.cols, st.rows, st.resize_epoch
+                        )
+                    } else {
+                        format!(
+                            "pty: active term={term_label} size={}x{} mode={mode_name} (onlcr={onlcr} isig={isig} echo={echo}) resize_epoch={} interrupt_epoch={}\n",
+                            st.cols, st.rows, st.resize_epoch, st.interrupt_epoch
+                        )
+                    }
+                }
+                None => String::from("pty: none (non-interactive session)\n"),
+            };
             CommandOutcome {
                 status: 0,
                 output: text.into_bytes(),

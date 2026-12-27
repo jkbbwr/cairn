@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 cairn-abi.workspace = true
+cairn-crypto.workspace = true
 cairn-fs.workspace = true

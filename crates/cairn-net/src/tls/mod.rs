@@ -6,9 +6,11 @@
 //! Cryptographic primitives and X.509v3/ASN.1 DER parsing are provided by [`cairn_crypto`]
 //! and re-exported here for backwards compatibility.
 
+pub mod cert_gen;
 mod handshake;
 mod key_schedule;
 mod record;
+pub mod server;
 #[cfg(test)]
 pub(crate) mod test_server;
 #[cfg(test)]
@@ -29,10 +31,15 @@ pub use cairn_crypto::{
     sha256, sha384, sha512, x25519, x25519_public_key,
 };
 
+pub use cert_gen::{
+    SelfSignedCertParams, generate_default_self_signed_ed25519_cert,
+    generate_self_signed_ed25519_cert,
+};
 pub use handshake::{tls13_server_cert_verify_input, tls13_server_cert_verify_input_sha384};
 pub use key_schedule::{
     derive_secret, derive_secret_sha384, hkdf_expand_label, hkdf_expand_label_sha384,
 };
+pub use server::{Ed25519Signer, ServerStepOutput, Tls13Server, TlsServerState, TlsSigner};
 
 use key_schedule::{TlsSecret, Transcript};
 use record::TrafficKeys;
@@ -181,14 +188,28 @@ pub enum TlsVerifyMode<'a> {
         root_cas_der: &'a [&'a [u8]],
         now_unix_secs: u64,
     },
+    /// Pins a single trusted DER-encoded X.509v3 leaf (or self-signed) certificate.
+    /// Enforces exact DER match, validity window against `now_unix_secs`, hostname/SAN
+    /// match against SNI, `KeyUsage`/`ExtendedKeyUsage`, self-signature (when self-issued),
+    /// and `CertificateVerify` signature verification with the pinned public key.
+    PinnedCert {
+        cert_der: &'a [u8],
+        now_unix_secs: u64,
+    },
     /// Explicit opt-in that skips certificate chain and `CertificateVerify` checks.
     /// Intended only for local/self-signed development testing.
     InsecureNoVerify,
 }
 
-struct OwnedVerifyConfig {
-    root_cas_der: Vec<Vec<u8>>,
-    now_unix_secs: u64,
+pub(super) enum OwnedVerifyConfig {
+    Strict {
+        root_cas_der: Vec<Vec<u8>>,
+        now_unix_secs: u64,
+    },
+    PinnedCert {
+        cert_der: Vec<u8>,
+        now_unix_secs: u64,
+    },
 }
 
 /// TLS 1.3 handshake lifecycle state for [`Tls13Client`].
@@ -267,6 +288,26 @@ impl Tls13Client {
         )
     }
 
+    /// Creates a [`Tls13Client`] pinned to a single trusted DER-encoded X.509v3 certificate
+    /// (for example, a self-signed Ed25519 server certificate).
+    pub fn new_pinned(
+        hostname: &str,
+        client_random: [u8; 32],
+        ephemeral_secret: [u8; 32],
+        cert_der: &[u8],
+        now_unix_secs: u64,
+    ) -> Self {
+        Self::new_with_mode(
+            hostname,
+            client_random,
+            ephemeral_secret,
+            TlsVerifyMode::PinnedCert {
+                cert_der,
+                now_unix_secs,
+            },
+        )
+    }
+
     /// Creates a [`Tls13Client`] with an explicit [`TlsVerifyMode`].
     pub fn new_with_mode(
         hostname: &str,
@@ -278,8 +319,15 @@ impl Tls13Client {
             TlsVerifyMode::Strict {
                 root_cas_der,
                 now_unix_secs,
-            } => Some(OwnedVerifyConfig {
+            } => Some(OwnedVerifyConfig::Strict {
                 root_cas_der: root_cas_der.iter().map(|c| c.to_vec()).collect(),
+                now_unix_secs,
+            }),
+            TlsVerifyMode::PinnedCert {
+                cert_der,
+                now_unix_secs,
+            } => Some(OwnedVerifyConfig::PinnedCert {
+                cert_der: cert_der.to_vec(),
                 now_unix_secs,
             }),
             TlsVerifyMode::InsecureNoVerify => None,
