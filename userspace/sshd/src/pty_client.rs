@@ -21,9 +21,6 @@ use cairn::svc::pty::{
 /// SPSC ring when `PTY_GRANT_ID` is passed by the supervisor.
 pub const PTY_RING_VA: u64 = 0x0000_0000_0D40_0000;
 
-/// Reserved CSpace slot used to claim the escrowed `pty-svc` `CapEndpoint` via `OP_CAP_RECV`.
-pub const PTY_EP_CAP: CapId = CapId(42);
-
 const DEFAULT_PTY_SLAB_SLOTS: u32 = 16;
 
 /// Claims a supervisor-escrowed `pty-svc` (`cairn.pty.v1`) `CapEndpoint` via `OP_CAP_RECV`
@@ -41,32 +38,26 @@ pub fn connect_pty_from_env() -> Option<PtyClient> {
     let seq_token = env::var::<u64>("PTY_SEQ_TOKEN").unwrap_or(0);
 
     let ring_cqe = with_vcore_sys(|sys, vc| {
-        // Ensure destination slot is vacant before claiming the escrowed endpoint capability.
-        let _ = sys.submit_sync(Sqe {
-            opcode: opcode::OP_CAP_CLOSE,
-            cap_or_grant: PTY_EP_CAP.raw(),
-            user_data: vc.alloc_ud(),
-            ..Sqe::default()
-        });
-
         let recv_cqe = sys
             .submit_sync(Sqe {
                 opcode: opcode::OP_CAP_RECV,
                 cap_or_grant: CapId::BOOTSTRAP_ENDPOINT.raw(),
                 user_data: vc.alloc_ud(),
-                args: [grant_id, PTY_EP_CAP.raw() as u64, seq_token, 0],
+                // dst_slot = 0: kernel auto-allocates any free CSpace slot.
+                args: [grant_id, 0, seq_token, 0],
                 ..Sqe::default()
             })
             .ok()?;
-        if recv_cqe.result < 0 {
+        if recv_cqe.result <= 0 {
             return None;
         }
+        let pty_ep_cap = CapId(recv_cqe.result as u32);
 
         let ring_cqe = sys
             .submit_sync(Sqe {
                 opcode: opcode::OP_RING_CREATE,
                 flags: 0,
-                cap_or_grant: PTY_EP_CAP.raw(),
+                cap_or_grant: pty_ep_cap.raw(),
                 user_data: vc.alloc_ud(),
                 // role = 1 (PRODUCER): maps producer page RW, consumer page RO, slab RW.
                 args: [PTY_RING_VA, 1, 0, 0],
@@ -76,7 +67,7 @@ pub fn connect_pty_from_env() -> Option<PtyClient> {
         if ring_cqe.result < 0 {
             let _ = sys.submit_sync(Sqe {
                 opcode: opcode::OP_CAP_CLOSE,
-                cap_or_grant: PTY_EP_CAP.raw(),
+                cap_or_grant: pty_ep_cap.raw(),
                 user_data: vc.alloc_ud(),
                 ..Sqe::default()
             });

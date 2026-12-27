@@ -80,11 +80,11 @@ const FB_DMA_VA: u64 = 0x0000_0000_0C00_0000;
 const FB_DMA_IOVA: u64 = 0x0000_0000_2C00_0000;
 const FB_MAX_BYTES: usize = 16 * 1024 * 1024;
 
-// Multi-client SPSC ring/slab mapping window (`0x0E00_0000..0x0E80_0000`, 8 × 1 MiB strides).
+// Multi-client SPSC ring/slab mapping window (`64 GiB` pool, kernel auto-allocated CapIds).
 const FB_CLIENT_SLOT_CONFIG: ClientSlotConfig = ClientSlotConfig {
-    ring_va_base: 0x0000_0000_0E00_0000,
-    ring_stride: 0x0000_0000_0010_0000,
-    ep_cap_base: 96,
+    ring_va_base: cairn_rt::RING_VA_POOL_BASE,
+    ring_stride: cairn_rt::RING_VA_POOL_STRIDE,
+    ep_cap_base: 0,
     doorbell_tag_base: SYS_UD_CLIENT_DOORBELL_BASE,
     // Attach without RING_CREATE_RESET so init's staged LaunchBlock in slot 15 remains intact.
     ring_create_flags: 0,
@@ -96,7 +96,7 @@ type FbClientTable = ClientSlotTable<TrustTier, MAX_FB_CLIENTS>;
 #[cfg(not(test))]
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
 #[cfg(not(test))]
-const HEAP_SIZE_BYTES: usize = 24 * 1024 * 1024;
+const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 
 const SYS_UD_DOORBELL_BASE: u64 = 0xFB10_0000_0000_0000;
 const SYS_UD_CLIENT_DOORBELL_BASE: u64 = 0xFB20_0000_0000_0000;
@@ -104,7 +104,7 @@ const SYS_UD_CLIENT_DOORBELL_BASE: u64 = 0xFB20_0000_0000_0000;
 const FAIL_MARKER_BASE: u64 = 0xDEAD_BEEF_0000_0C00;
 
 /// Maximum queued application launch requests buffered for the supervisor.
-const MAX_PENDING_SPAWNS: usize = 16;
+const MAX_PENDING_SPAWNS: usize = 64;
 
 /// Periodic `OP_WAIT_ANY` wakeup horizon (`50 ms`) for smooth input & live widget refreshes.
 const IDLE_WAIT_ANY_TIMEOUT_NS: u64 = 50_000_000;

@@ -52,7 +52,6 @@ use crate::{
     CAP_SHELL_TTY_QUOTA, CAP_TIME_SVC_QUOTA, CAP_USB_SVC_QUOTA, CAP_VAULT_SVC_QUOTA,
     CHILD_DOMAIN_QUOTA_BYTES, CRASH_SVC_RING_VA, DEV_SVC_RING_VA, DNS_SVC_RING_VA,
     FAIL_MARKER_MASK, FAIL_MARKER_PREFIX, FB_SVC_RING_VA, FS_SVC_RING_VA,
-    GUI_PROC_RING_VA_BASE, GUI_PROC_RING_VA_STRIDE, GUI_SH_RING_VA_BASE, GUI_SH_RING_VA_STRIDE,
     LOG_SVC_RING_VA, MAX_PCI_DEVICES, NET_SVC_RING_VA, PTY_SVC_RING_VA, SESSION_SVC_RING_VA,
     SHELL_TELEMETRY_SCRATCH_VA, STORE_SVC_RING_VA, SUCCESS_MARKER_MASK, SUCCESS_MARKER_PREFIX,
     TIME_SVC_RING_VA, TTY_SVC_RING_VA, USB_SVC_RING_VA, VAULT_SVC_RING_VA, bump_ud,
@@ -255,7 +254,7 @@ impl InitShellHost {
     }
 
     fn boot_tree_service_policy(
-        &self,
+        &mut self,
         names: &[&str],
         default_policy: RestartPolicy,
     ) -> (RestartPolicy, u64) {
@@ -270,14 +269,21 @@ impl InitShellHost {
         };
         for &name in names {
             if let Some(node) = find_boot_node(&roots, name) {
-                return (
-                    RestartPolicy::from_str(&node.restart),
-                    if node.quota_bytes > 0 {
-                        node.quota_bytes.max(4 * 1024 * 1024)
-                    } else {
-                        CHILD_DOMAIN_QUOTA_BYTES
-                    },
-                );
+                let base_quota = if node.quota_bytes > 0 {
+                    node.quota_bytes.max(4 * 1024 * 1024)
+                } else {
+                    CHILD_DOMAIN_QUOTA_BYTES
+                };
+                // Scale service physical quotas proportionally on large-RAM machines (>= 512 MiB)
+                // while preserving compact boot.tree quotas on small 198 MiB CI VMs.
+                let total_ram = self.sys_info().total_frames.saturating_mul(PAGE_SIZE as u64);
+                let scaled = if total_ram >= 512 * 1024 * 1024 {
+                    let per_svc_cap = (total_ram / 12).max(base_quota);
+                    base_quota.saturating_mul(4).min(per_svc_cap)
+                } else {
+                    base_quota
+                };
+                return (RestartPolicy::from_str(&node.restart), scaled);
             }
         }
         (default_policy, CHILD_DOMAIN_QUOTA_BYTES)
@@ -1387,6 +1393,7 @@ impl InitShellHost {
         self.revoke_cascade(pch.ep_cap);
         let sys = self.sys.as_mut().expect("SystemRing missing");
         unmap_peer_ring(sys, &mut self.next_ud, pch.ring_va);
+        self.ring_va_pool.free(pch.ring_va);
     }
 
     fn teardown_gui_sh_session(&mut self, sh: GuiShSession) {
@@ -1402,25 +1409,30 @@ impl InitShellHost {
         self.revoke_cascade(sh.quota_cap);
         let sys = self.sys.as_mut().expect("SystemRing missing");
         unmap_peer_ring(sys, &mut self.next_ud, sh.ring_va);
+        self.ring_va_pool.free(sh.ring_va);
     }
 
     /// Spawns a real `sh` (`cairn-sh`) domain wired to the slave side of `(pty_id, slave_token)`
     /// for a GUI `term` window (normal `User` shell or `System` SAK Admin Console).
     fn spawn_gui_sh_session(
         &mut self,
-        slot: usize,
+        _slot: usize,
         pty_id: u32,
         slave_token: u64,
         is_admin: bool,
     ) -> Option<GuiShSession> {
         let sh_elf = self.load_elf_bytes("sh")?;
         let pty_slave_slot = self.attach_pty_client_slot()?;
-        let ring_va = GUI_SH_RING_VA_BASE + (slot as u64) * GUI_SH_RING_VA_STRIDE;
+        let Some(ring_va) = self.ring_va_pool.alloc() else {
+            self.detach_pty_client_slot(pty_slave_slot.0, pty_slave_slot.1);
+            return None;
+        };
         let ring_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             create_consumer_ring(sys, &mut self.next_ud, ring_va)
         };
         let Ok((peer_cons, mut slab, db_cap, endpoint_cap, _)) = ring_res else {
+            self.ring_va_pool.free(ring_va);
             self.detach_pty_client_slot(pty_slave_slot.0, pty_slave_slot.1);
             return None;
         };
@@ -1442,6 +1454,7 @@ impl InitShellHost {
                 self.revoke_cascade(endpoint_cap);
                 let sys = self.sys.as_mut().expect("SystemRing missing");
                 unmap_peer_ring(sys, &mut self.next_ud, ring_va);
+                self.ring_va_pool.free(ring_va);
                 self.detach_pty_client_slot(pty_slave_slot.0, pty_slave_slot.1);
                 return None;
             }
@@ -1466,31 +1479,21 @@ impl InitShellHost {
             self.revoke_cascade(endpoint_cap);
             let sys = self.sys.as_mut().expect("SystemRing missing");
             unmap_peer_ring(sys, &mut self.next_ud, ring_va);
+            self.ring_va_pool.free(ring_va);
             self.detach_pty_client_slot(pty_slave_slot.0, pty_slave_slot.1);
             return None;
         }
 
-        let Ok(quota_cap) = self.alloc_shell_quota_slot() else {
+        let quota_bytes = proportional_child_quota(self.sys_info().total_frames);
+        let Ok(quota_cap) = self.split_quota_auto(quota_bytes) else {
             self.revoke_cascade(db_cap);
             self.revoke_cascade(endpoint_cap);
             let sys = self.sys.as_mut().expect("SystemRing missing");
             unmap_peer_ring(sys, &mut self.next_ud, ring_va);
+            self.ring_va_pool.free(ring_va);
             self.detach_pty_client_slot(pty_slave_slot.0, pty_slave_slot.1);
             return None;
         };
-        let quota_bytes = 24 * 1024 * 1024;
-        let ud_qs = self.alloc_ud();
-        if self
-            .submit(sqe_quota_split(CapId::SELF_QUOTA, quota_bytes, quota_cap, ud_qs))
-            .is_err()
-        {
-            self.revoke_cascade(db_cap);
-            self.revoke_cascade(endpoint_cap);
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            unmap_peer_ring(sys, &mut self.next_ud, ring_va);
-            self.detach_pty_client_slot(pty_slave_slot.0, pty_slave_slot.1);
-            return None;
-        }
 
         let tier = if is_admin {
             TrustTier::System
@@ -1514,6 +1517,7 @@ impl InitShellHost {
             self.revoke_cascade(endpoint_cap);
             let sys = self.sys.as_mut().expect("SystemRing missing");
             unmap_peer_ring(sys, &mut self.next_ud, ring_va);
+            self.ring_va_pool.free(ring_va);
             self.detach_pty_client_slot(pty_slave_slot.0, pty_slave_slot.1);
             return None;
         };
@@ -1567,10 +1571,16 @@ impl InitShellHost {
             return None;
         }
         // 1. Universal `cairn.proc.v1` bootstrap channel (identical to every CLI binary).
-        let proc_ring_va = GUI_PROC_RING_VA_BASE + (slot as u64) * GUI_PROC_RING_VA_STRIDE;
-        let (proc_cons, mut proc_slab, proc_db_cap, proc_ep_cap, _) = {
+        let proc_ring_va = self.ring_va_pool.alloc()?;
+        let (proc_cons, mut proc_slab, proc_db_cap, proc_ep_cap, _) = match {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            create_consumer_ring(sys, &mut self.next_ud, proc_ring_va).ok()?
+            create_consumer_ring(sys, &mut self.next_ud, proc_ring_va)
+        } {
+            Ok(v) => v,
+            Err(_) => {
+                self.ring_va_pool.free(proc_ring_va);
+                return None;
+            }
         };
         let caps = proc_caps_for_program(elf_name, tier, args);
         let grant_rights =
@@ -1589,6 +1599,7 @@ impl InitShellHost {
                 self.revoke_cascade(proc_ep_cap);
                 let sys = self.sys.as_mut().expect("SystemRing missing");
                 unmap_peer_ring(sys, &mut self.next_ud, proc_ring_va);
+                self.ring_va_pool.free(proc_ring_va);
                 return None;
             }
         };
@@ -1604,6 +1615,7 @@ impl InitShellHost {
             self.revoke_cascade(proc_ep_cap);
             let sys = self.sys.as_mut().expect("SystemRing missing");
             unmap_peer_ring(sys, &mut self.next_ud, proc_ring_va);
+            self.ring_va_pool.free(proc_ring_va);
             return None;
         }
         let fb_seq_tok = self.alloc_ud();
@@ -1791,7 +1803,9 @@ impl InitShellHost {
             return None;
         }
 
-        let Ok(quota_cap) = self.alloc_shell_quota_slot() else {
+        let quota_bytes =
+            quota_override.unwrap_or_else(|| proportional_child_quota(self.sys_info().total_frames));
+        let Ok(quota_cap) = self.split_quota_auto(quota_bytes) else {
             self.rollback_gui_spawn(
                 Some(slot),
                 Some(fb_ep_cap),
@@ -1804,25 +1818,6 @@ impl InitShellHost {
             );
             return None;
         };
-        let quota_bytes =
-            quota_override.unwrap_or_else(|| proportional_child_quota(self.sys_info().total_frames));
-        let ud_qs = self.alloc_ud();
-        if self
-            .submit(sqe_quota_split(CapId::SELF_QUOTA, quota_bytes, quota_cap, ud_qs))
-            .is_err()
-        {
-            self.rollback_gui_spawn(
-                Some(slot),
-                Some(fb_ep_cap),
-                None,
-                audio_slot_attached,
-                audio_ep_cap_owned,
-                pty_master,
-                sh_session,
-                proc_channel,
-            );
-            return None;
-        }
 
         let cfg = SpawnConfig {
             quota_cap,

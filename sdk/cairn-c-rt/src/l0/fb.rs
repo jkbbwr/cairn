@@ -138,7 +138,6 @@ fn prop_cap(view: &LaunchView<'_>, key: &str) -> Option<CapId> {
 
 fn connect_fb_from_launch(state: &mut AppState) -> Option<FbServiceClient> {
     const FB_RING_VA: u64 = 0x0000_0000_0C40_0000;
-    const FB_EP_CAP: CapId = CapId(39);
     const DEFAULT_FB_SLAB_SLOTS: u32 = 16;
 
     // 1. Unified PROC-first launch: claim `FB_GRANT_ID` over `BOOTSTRAP_ENDPOINT`.
@@ -158,13 +157,15 @@ fn connect_fb_from_launch(state: &mut AppState) -> Option<FbServiceClient> {
                 opcode: opcode::OP_CAP_RECV,
                 cap_or_grant: CapId::BOOTSTRAP_ENDPOINT.raw(),
                 user_data: ud_recv,
-                args: [grant_id, FB_EP_CAP.raw() as u64, seq_tok, 0],
+                // dst_slot = 0: kernel auto-allocates any free CSpace slot.
+                args: [grant_id, 0, seq_tok, 0],
                 ..Sqe::default()
             })
             .ok()?;
-        if recv.result < 0 {
+        if recv.result <= 0 {
             return None;
         }
+        let fb_ep_cap = CapId(recv.result as u32);
         let ud_ring = state.rt.next_user_data();
         let ring_cqe = state
             .rt
@@ -172,7 +173,7 @@ fn connect_fb_from_launch(state: &mut AppState) -> Option<FbServiceClient> {
             .submit_sync(Sqe {
                 opcode: opcode::OP_RING_CREATE,
                 flags: 0,
-                cap_or_grant: FB_EP_CAP.raw(),
+                cap_or_grant: fb_ep_cap.raw(),
                 user_data: ud_ring,
                 // role=1 (PRODUCER): maps producer page RW, consumer page RO, slab RW.
                 args: [FB_RING_VA, 1, 0, 0],
@@ -209,7 +210,7 @@ fn connect_fb_from_launch(state: &mut AppState) -> Option<FbServiceClient> {
                 DEFAULT_FB_SLAB_SLOTS,
             )
         };
-        return Some(FbServiceClient::new(ring, slab, db_cap).with_endpoint(FB_EP_CAP));
+        return Some(FbServiceClient::new(ring, slab, db_cap).with_endpoint(fb_ep_cap));
     }
 
     // 2. Legacy direct-bootstrap fallback (`FB_PROD_VA`).

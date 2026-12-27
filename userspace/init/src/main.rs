@@ -35,8 +35,9 @@ use crate::tests::run_all_tests;
 pub(crate) static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 
 // Demand-zero heap & userspace VA map (all disjoint from kernel-placed rings/slab/stack).
-pub(crate) const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-pub(crate) const HEAP_SIZE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) // Demand-zero virtual heap reservation (costs 0 physical RAM until pages are touched).
+const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
+pub(crate) const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 pub(crate) const INITRD_VA: u64 = 0x0000_0000_4000_0000;
 
 // Disjoint DMA buffer, BAR mapping, and non-identity IOVA windows for 3 concurrent
@@ -88,18 +89,8 @@ pub(crate) const SH_RING_VA: u64 = service_ring_va(6);
 pub(crate) const STORE_SVC_RING_VA: u64 = service_ring_va(7);
 pub(crate) const FB_SVC_RING_VA: u64 = service_ring_va(9);
 
-// Asynchronous background `&` program pool (`cairn.proc.v1` SPSC rings, 4 concurrent slots: 10..14).
-pub(crate) const MAX_BG_JOBS: usize = 4;
-pub(crate) const BG_RING_VA_BASE: u64 = service_ring_va(10);
-pub(crate) const BG_RING_VA_STRIDE: u64 = SERVICE_RING_VA_STRIDE;
-
-// Per-slot GUI client `cairn.proc.v1` SPSC rings (8 × 1 MiB in `0x0700_0000..0x0780_0000`).
-pub(crate) const GUI_PROC_RING_VA_BASE: u64 = 0x0000_0000_0700_0000;
-pub(crate) const GUI_PROC_RING_VA_STRIDE: u64 = SERVICE_RING_VA_STRIDE;
-
-// Per-slot GUI paired `cairn.sh.v1` SPSC rings (8 × 1 MiB in `0x0780_0000..0x0800_0000`).
-pub(crate) const GUI_SH_RING_VA_BASE: u64 = 0x0000_0000_0780_0000;
-pub(crate) const GUI_SH_RING_VA_STRIDE: u64 = SERVICE_RING_VA_STRIDE;
+// Asynchronous background `&` program pool (dynamic `RingVaPool`, up to 32 concurrent jobs).
+pub(crate) const MAX_BG_JOBS: usize = 32;
 
 pub(crate) const VAULT_SVC_RING_VA: u64 = service_ring_va(16);
 pub(crate) const PTY_SVC_RING_VA: u64 = service_ring_va(17);
@@ -147,11 +138,7 @@ pub(crate) const CAP_ESCROW_RECV_SLOT: CapId = CapId(60);
 pub(crate) const CAP_BROKER_QUOTA: CapId = CapId(61);
 pub(crate) const CAP_EXEC_TEST_QUOTA: CapId = CapId(62);
 
-// Shell child & system service quota CapId slots (placed high in init's 4096-slot CSpace,
-// well above dynamic kernel auto-allocated domain/endpoint/doorbell caps in slots 0..511
-// so `OP_QUOTA_SPLIT` can never collide with `OP_ENDPOINT_CREATE` -> `ERR_BUSY`).
-pub(crate) const SHELL_QUOTA_SLOT_START: u32 = 512;
-pub(crate) const SHELL_QUOTA_SLOT_END: u32 = 640;
+// System service quota CapId slots (child/shell quotas use kernel auto-allocation via dst_slot=0).
 const SERVICE_QUOTA_SLOT_BASE: u32 = 640;
 
 #[inline]
@@ -182,7 +169,7 @@ pub(crate) const CAP_DNS_SVC_QUOTA: CapId = service_quota_cap(25);
 pub(crate) const CAP_DEV_SVC_QUOTA: CapId = service_quota_cap(26);
 pub(crate) const CAP_AUDIO_SVC_QUOTA: CapId = service_quota_cap(27);
 
-pub(crate) const MAX_BOOT_MODULES: u32 = 16;
+pub(crate) const MAX_BOOT_MODULES: u32 = 64;
 pub(crate) const MAX_PCI_DEVICES: u32 = 32;
 pub(crate) const CHILD_DOMAIN_QUOTA_BYTES: u64 = 16 * 1024 * 1024;
 

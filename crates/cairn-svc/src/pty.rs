@@ -77,7 +77,7 @@ pub const PTY_MODE_DEFAULT: u32 = PTY_MODE_ONLCR | PTY_MODE_ISIG;
 pub const PTY_MODE_VALID_MASK: u32 = PTY_MODE_RAW | PTY_MODE_ECHO | PTY_MODE_ONLCR | PTY_MODE_ISIG;
 
 /// Maximum number of concurrent direct SPSC PTY clients attached via [`pty_op::ATTACH_CLIENT`].
-pub const MAX_PTY_CLIENTS: usize = 16;
+pub const MAX_PTY_CLIENTS: usize = 64;
 
 /// High-bit tag applied to `OP_DOORBELL_RING` `user_data` values submitted by [`PtyClient`].
 const SYS_DOORBELL_UD_TAG: u64 = 0x7510_0000_0000_0000;

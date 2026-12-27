@@ -66,15 +66,15 @@ const MAX_USER_VA_END: u64 = 0x0000_003F_FFFF_F000;
 /// Dedicated per-domain kernel-chosen auto-allocation VA window (`[4 GiB .. 32 GiB)`, 28 GiB).
 /// Completely disjoint from legacy low-VA fixed slots (`< 2 GiB`), PIE window, stacks, and heaps.
 pub(super) const AUTO_VA_BASE: u64 = 0x0000_0001_0000_0000;
-pub(super) const AUTO_VA_LIMIT: u64 = 0x0000_0008_0000_0000;
+pub(super) const AUTO_VA_LIMIT: u64 = 0x0000_0010_0000_0000;
 /// Upper bound on tracked auto-allocated VMA intervals per domain.
-const MAX_AUTO_VMAS: usize = 4096;
+const MAX_AUTO_VMAS: usize = 16384;
 /// Upper bound on concurrent pending `OP_WAIT_ANY` operations per VCore.
-const MAX_PENDING_WAIT_ANY: usize = 8;
+const MAX_PENDING_WAIT_ANY: usize = 32;
 /// Upper bound on registered demand-zero anonymous VA ranges per domain.
-pub(super) const MAX_ANON_RANGES: usize = 64;
+pub(super) const MAX_ANON_RANGES: usize = 256;
 /// Upper bound on concurrent domain-local `OP_FUTEX` waiters per domain.
-pub(super) const MAX_FUTEX_WAITERS: usize = 64;
+pub(super) const MAX_FUTEX_WAITERS: usize = 256;
 /// Upper bound on buffered console RX bytes for lossless `OP_WAIT_ANY` readiness polling.
 const MAX_CONSOLE_RX_BUF: usize = 1024;
 
@@ -146,9 +146,9 @@ fn init_pie_base_va() -> u64 {
 
 const USER_STACK_BASE_VA: u64 = 0x0000_0000_00A0_0000;
 const USER_STACK_PAGES: usize = 16; // 64 KiB eager initial stack
-/// Total per-domain user stack ceiling (1 MiB = 64 KiB eager + 960 KiB demand-zero growth).
+/// Total per-domain user stack ceiling (4 MiB = 64 KiB eager + ~3.94 MiB demand-zero growth).
 /// The 4 KiB page below `stack_top_va - USER_STACK_MAX_BYTES` stays unmapped as a guard page.
-const USER_STACK_MAX_BYTES: u64 = 1024 * 1024;
+const USER_STACK_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const USER_STACK_GROW_BYTES: u64 = USER_STACK_MAX_BYTES - (USER_STACK_PAGES * PAGE_SIZE) as u64; // 960 KiB
 const USER_STACK_ASLR_SLOTS: u64 = 256; // 1 MiB page-aligned ASLR slide window
 

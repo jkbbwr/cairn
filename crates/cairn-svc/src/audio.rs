@@ -34,7 +34,7 @@ pub const AUDIO_RESP_SLOT_IDX: u32 = 1;
 pub const AUDIO_INFO_WIRE_SIZE: usize = 56;
 
 /// Maximum number of concurrent direct SPSC audio clients attached via [`audio_op::ATTACH_CLIENT`].
-pub const MAX_AUDIO_CLIENTS: usize = 8;
+pub const MAX_AUDIO_CLIENTS: usize = 32;
 
 const SYS_DOORBELL_UD_TAG: u64 = 0x6175_0000_0000_0000;
 const SYS_CAP_SEND_UD_TAG: u64 = 0x6176_0000_0000_0000;

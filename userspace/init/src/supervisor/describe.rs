@@ -10,7 +10,6 @@ use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes};
 use cairn_svc::{BlkServiceClient, BrokerRecord, TtyServiceClient};
 use cairn_test::{
     CapId, SlabView, SystemRing, TrustTier, domain_state, errno, spawn_role, sqe_inspect_domain,
-    sqe_quota_split,
 };
 
 use super::rings::{create_producer_ring, unmap_peer_ring};
@@ -29,26 +28,22 @@ impl InitShellHost {
         prepare: impl FnOnce(&mut C, &mut SystemRing) -> Result<(), i64>,
     ) -> Result<String, i64> {
         let elf_bytes = self.archive.find(archive_elf).ok_or(errno::ERR_INVAL)?;
-        let quota_slot = self.alloc_shell_quota_slot()?;
 
         let (prod, slab, db_cap, ep_cap, ep_id) = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             create_producer_ring(sys, &mut self.next_ud, ring_va)?
         };
 
-        let ud_qs = self.alloc_ud();
-        if let Err(e) = self.submit(sqe_quota_split(
-            CapId::SELF_QUOTA,
-            CHILD_DOMAIN_QUOTA_BYTES,
-            quota_slot,
-            ud_qs,
-        )) {
-            self.revoke_cascade(ep_cap);
-            self.revoke_cascade(db_cap);
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            unmap_peer_ring(sys, &mut self.next_ud, ring_va);
-            return Err(e);
-        }
+        let quota_slot = match self.split_quota_auto(CHILD_DOMAIN_QUOTA_BYTES) {
+            Ok(q) => q,
+            Err(e) => {
+                self.revoke_cascade(ep_cap);
+                self.revoke_cascade(db_cap);
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                unmap_peer_ring(sys, &mut self.next_ud, ring_va);
+                return Err(e);
+            }
+        };
 
         let cfg = SpawnConfig {
             quota_cap: quota_slot,

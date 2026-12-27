@@ -14,7 +14,7 @@ use cairn_svc::LifecycleEvent;
 use cairn_std::{SpawnConfig, spawn_elf_from_bytes};
 use cairn_test::{
     CapId, Console, FlightRecord, TestSuite, TrustTier, enter_flags, errno, iommu_kind, ring_enter,
-    sqe_cap_revoke, sqe_flags, sqe_quota_split, sqe_sys_info, sqe_system_shutdown, sys_info_query,
+    sqe_cap_revoke, sqe_flags, sqe_sys_info, sqe_system_shutdown, sys_info_query,
 };
 
 use super::InitShellHost;
@@ -274,15 +274,7 @@ impl ShellHost for InitShellHost {
         launch_env: &[(&str, &str)],
     ) -> Result<(String, CapId, u32), i64> {
         let elf_bytes = self.load_elf_bytes(elf_name).ok_or(errno::ERR_INVAL)?;
-        let quota_slot = self.alloc_shell_quota_slot()?;
-
-        let ud_qs = self.alloc_ud();
-        let _ = self.submit(sqe_quota_split(
-            CapId::SELF_QUOTA,
-            quota_bytes,
-            quota_slot,
-            ud_qs,
-        ))?;
+        let quota_slot = self.split_quota_auto(quota_bytes)?;
 
         let cfg = SpawnConfig::standalone(quota_slot, tier);
         let spawn_res = {

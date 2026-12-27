@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use crate::error::{Error, Result};
 use crate::rt::try_with_runtime;
 
-const MAX_STREAM_READ_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STREAM_READ_BYTES: usize = 128 * 1024 * 1024;
 
 /// Read the bytes of a named `cairn-store` object, streaming across multiple slab chunks.
 pub fn get(name: &str) -> Result<Vec<u8>> {

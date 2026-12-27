@@ -1159,7 +1159,6 @@ where
     let aux_proc = if proc_ring_is_external {
         proc.as_ref().and_then(|p| {
             const AUX_PROC_RING_VA: u64 = 0x0000_0000_0C80_0000;
-            const AUX_PROC_EP_CAP: CapId = CapId(41);
             let grant_id = match p.prop_by_key("PROC_GRANT_ID") {
                 Some(cairn_svc::proc::LaunchPropValue::Int(v)) if v > 0 => v as u64,
                 _ => return None,
@@ -1180,17 +1179,18 @@ where
                     opcode: opcode::OP_CAP_RECV,
                     cap_or_grant: fb_ep.raw(),
                     user_data: 6,
-                    args: [grant_id, AUX_PROC_EP_CAP.raw() as u64, seq_tok, 0],
+                    args: [grant_id, 0, seq_tok, 0],
                     ..Sqe::default()
                 })
                 .ok()?;
-            if recv.result < 0 {
+            if recv.result <= 0 {
                 return None;
             }
+            let aux_ep_cap = CapId(recv.result as u32);
             let ring_cqe = sys
                 .submit_sync(Sqe {
                     opcode: opcode::OP_RING_CREATE,
-                    cap_or_grant: AUX_PROC_EP_CAP.raw(),
+                    cap_or_grant: aux_ep_cap.raw(),
                     user_data: 7,
                     // role=1 (PRODUCER): maps producer page RW, consumer page RO, slab RW.
                     args: [AUX_PROC_RING_VA, 1, 0, 0],
@@ -1227,7 +1227,7 @@ where
                     16,
                 )
             };
-            Some(ProcClient::new(ring, slab, db_cap, AUX_PROC_EP_CAP))
+            Some(ProcClient::new(ring, slab, db_cap, aux_ep_cap))
         })
     } else {
         None

@@ -28,7 +28,7 @@ use cairn_svc::{
 static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 4 * 1024 * 1024;
+const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 
 const HDA_BAR_VA: u64 = 0x0000_0000_0700_0000;
 const HDA_DMA_VA: u64 = 0x0000_0000_0A00_0000;
@@ -36,9 +36,9 @@ const HDA_DMA_IOVA: u64 = 0x0000_0000_2900_0000;
 
 const BOOTSTRAP_RING_VA: u64 = 0x0000_0000_0800_0000;
 const CLIENT_SLOT_CONFIG: ClientSlotConfig = ClientSlotConfig {
-    ring_va_base: 0x0000_0000_0B00_0000,
-    ring_stride: 0x0000_0000_0010_0000,
-    ep_cap_base: 32,
+    ring_va_base: cairn_rt::RING_VA_POOL_BASE,
+    ring_stride: cairn_rt::RING_VA_POOL_STRIDE,
+    ep_cap_base: 0,
     doorbell_tag_base: SYS_UD_DOORBELL_BASE,
     ring_create_flags: 0,
     default_slot_size: 0,

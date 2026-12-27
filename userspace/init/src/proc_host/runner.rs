@@ -336,8 +336,9 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
     };
 
     // Split dedicated child quota (scaled proportionally to system RAM) and spawn the child as IPC_PRODUCER.
+    // When `quota_cap == CapId::INVALID`, the kernel auto-allocates a collision-free CSpace slot.
     let child_quota_bytes = effective_child_quota(sys, next_ud);
-    if let Err(e) = submit_checked(
+    let actual_quota_cap = match submit_checked(
         sys,
         sqe_quota_split(
             CapId::SELF_QUOTA,
@@ -346,17 +347,27 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
             bump_ud(next_ud),
         ),
     ) {
-        if let Some((net_ep_cap, net_slot)) = direct_net {
-            io.detach_direct_net_client(sys, net_slot);
-            let _ = sys.submit_sync(sqe_cap_revoke(
-                net_ep_cap,
-                sqe_flags::FORCE_CASCADE,
-                bump_ud(next_ud),
-            ));
+        Ok(cqe) => {
+            if quota_cap == CapId::INVALID {
+                CapId(cqe.result as u32)
+            } else {
+                quota_cap
+            }
         }
-        cleanup_ring_and_ep(sys, next_ud, db_cap, &staged_grants);
-        return Err(e);
-    }
+        Err(e) => {
+            if let Some((net_ep_cap, net_slot)) = direct_net {
+                io.detach_direct_net_client(sys, net_slot);
+                let _ = sys.submit_sync(sqe_cap_revoke(
+                    net_ep_cap,
+                    sqe_flags::FORCE_CASCADE,
+                    bump_ud(next_ud),
+                ));
+            }
+            cleanup_ring_and_ep(sys, next_ud, db_cap, &staged_grants);
+            return Err(e);
+        }
+    };
+    let quota_cap = actual_quota_cap;
 
     let cfg = SpawnConfig {
         quota_cap,

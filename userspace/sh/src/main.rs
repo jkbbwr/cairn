@@ -39,9 +39,8 @@ use cairn_svc::sh_rpc::{
 static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 16 * 1024 * 1024;
+const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 const PTY_RING_VA: u64 = 0x0000_0000_0D40_0000;
-const PTY_EP_CAP: CapId = CapId(42);
 const DEFAULT_PTY_SLAB_SLOTS: u32 = 16;
 const RX_BUF_CAP: usize = 256;
 /// Scratch buffer capacity for `RpcShellHost` RPC responses (256 KiB, handles paginated store listings).
@@ -99,18 +98,19 @@ fn connect_pty_slave(sys: &mut SystemRing, rpc: &ShellRpcClient) -> Option<PtySl
             opcode: opcode::OP_CAP_RECV,
             cap_or_grant: CapId::BOOTSTRAP_ENDPOINT.raw(),
             user_data: 0x5348_0001,
-            args: [grant_id, PTY_EP_CAP.raw() as u64, seq_tok, 0],
+            args: [grant_id, 0, seq_tok, 0],
             ..Sqe::default()
         })
         .ok()?;
-    if recv.result < 0 {
+    if recv.result <= 0 {
         return None;
     }
+    let pty_ep_cap = CapId(recv.result as u32);
     let ring_cqe = sys
         .submit_sync(Sqe {
             opcode: opcode::OP_RING_CREATE,
             flags: 0,
-            cap_or_grant: PTY_EP_CAP.raw(),
+            cap_or_grant: pty_ep_cap.raw(),
             user_data: 0x5348_0002,
             // role=1 (PRODUCER): maps producer page RW, consumer page RO, slab RW.
             args: [PTY_RING_VA, 1, 0, 0],

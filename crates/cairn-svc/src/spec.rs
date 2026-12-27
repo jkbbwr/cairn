@@ -317,6 +317,7 @@ const KERNEL_OPS: &[OpSpec] = &[
         &[
             f("cap_or_grant", "Parent MemoryQuota CapId"),
             f("args[0]", "Limit in 4 KiB pages"),
+            f("args[1]", "Optional destination CapId slot (0 = auto-allocate)"),
         ],
         "result = child MemoryQuota CapId",
         &["ERR_BADCAP", "ERR_QUOTA", "ERR_INVAL"],

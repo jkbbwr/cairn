@@ -47,7 +47,7 @@ use cairn_svc::{
 static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 16 * 1024 * 1024;
+const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Virtual address used when attaching to `CapId::BOOTSTRAP_ENDPOINT` via `OP_RING_CREATE`.
 const BOOTSTRAP_RING_VA: u64 = 0x0000_0000_0400_0000;
@@ -63,7 +63,7 @@ const DMA_VA_BASE: u64 = 0x0000_0000_0C00_0000;
 const DMA_VA_STRIDE: u64 = 0x0001_0000; // 64 KiB per device (>= P9_DMA_LEN 36 KiB)
 const DMA_IOVA_BASE: u64 = 0x0000_0000_2400_0000;
 const DMA_IOVA_STRIDE: u64 = 0x0010_0000;
-const MAX_HW_DEVICE_SLOTS: usize = 8;
+const MAX_HW_DEVICE_SLOTS: usize = 32;
 
 /// Idle `OP_WAIT_ANY` wakeup horizon (`50 ms`) after Dekker `arm_notify_and_check_empty`.
 const IDLE_WAIT_ANY_TIMEOUT_NS: u64 = 50_000_000;

@@ -294,15 +294,23 @@ impl KernelRuntime {
         } else {
             None
         };
-        match self.insert_cap_at(
-            domain_idx,
-            dst_cap,
-            kind,
-            entry.object_id,
-            entry.rights,
-            parent_cdt,
-        ) {
-            Ok(_) => Cqe::simple(sqe.user_data, dst_cap.raw() as i64, 0),
+        // `dst_cap == 0` (or `CapId::INVALID`) auto-allocates any free CSpace slot.
+        let res = if dst_cap.raw() == 0 || dst_cap == CapId::INVALID {
+            self.alloc_cap(domain_idx, kind, entry.object_id, entry.rights, parent_cdt)
+                .map(|(slot, _)| slot)
+        } else {
+            self.insert_cap_at(
+                domain_idx,
+                dst_cap,
+                kind,
+                entry.object_id,
+                entry.rights,
+                parent_cdt,
+            )
+            .map(|_| dst_cap)
+        };
+        match res {
+            Ok(slot) => Cqe::simple(sqe.user_data, slot.raw() as i64, 0),
             Err(e) => Cqe::simple(sqe.user_data, e, 0),
         }
     }

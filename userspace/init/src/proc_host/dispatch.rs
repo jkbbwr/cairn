@@ -15,7 +15,7 @@ use super::dispatch_net::dispatch_net_sqe;
 use super::dispatch_store_fs::dispatch_store_fs_sqe;
 use super::io_trait::{ProcCaps, ProcIo};
 
-const MAX_SPAWN_ENV: usize = 32;
+const MAX_SPAWN_ENV: usize = 128;
 
 /// Dispatches one `cairn.proc.v1` SQE from a child program and returns `(reply_cqe, exited)`.
 #[allow(clippy::too_many_arguments)]
@@ -255,10 +255,10 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
                         } else if at_offset {
                             match byte_offset.checked_add(payload.len()) {
                                 None => Err(errno::ERR_OVERFLOW),
-                                Some(end) if end > 4 * 1024 * 1024 => Err(errno::ERR_OVERFLOW),
+                                Some(end) if end > 128 * 1024 * 1024 => Err(errno::ERR_OVERFLOW),
                                 Some(end) => {
                                     let mut cur = io
-                                        .fs_read(sys, next_ud, &key, 4 * 1024 * 1024)
+                                        .fs_read(sys, next_ud, &key, 128 * 1024 * 1024)
                                         .unwrap_or_default();
                                     if cur.len() < end {
                                         cur.resize(end, 0);
@@ -269,7 +269,7 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
                             }
                         } else if append {
                             let mut cur = io
-                                .fs_read(sys, next_ud, &key, 4 * 1024 * 1024)
+                                .fs_read(sys, next_ud, &key, 128 * 1024 * 1024)
                                 .unwrap_or_default();
                             cur.extend_from_slice(&payload);
                             io.fs_write(sys, next_ud, &key, &cur)

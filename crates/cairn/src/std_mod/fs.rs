@@ -21,7 +21,7 @@ pub fn max_transfer_size() -> usize {
 }
 
 /// Maximum streaming read size (`4 MiB`) to protect bounded child domain memory quotas.
-const MAX_STREAM_READ_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STREAM_READ_BYTES: usize = 128 * 1024 * 1024;
 
 /// One directory entry returned by [`read_dir`].
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -42,7 +42,7 @@ pub const MAX_SURFACE_TITLE_LEN: usize = 64;
 pub const MAX_CLIPBOARD_BYTES: usize = 4096;
 
 /// Maximum number of concurrent independent GUI client domains connected to `fb-svc`.
-pub const MAX_FB_CLIENTS: usize = 8;
+pub const MAX_FB_CLIENTS: usize = 32;
 
 /// Wire size in bytes of a packed [`FbDomainRecord`] entry (`64` bytes).
 pub const FB_DOMAIN_RECORD_SIZE: usize = 64;

@@ -37,8 +37,8 @@ pub const DEFAULT_IO_SLAB_OFFSET: u32 = 0;
 /// read-only and mappable (`READ | MAP`), with no `WRITE`, `EXEC`, `GRANT`, or `REVOKE`.
 pub const SEALED_MAP_RIGHTS: u32 = cap_rights::READ | cap_rights::MAP;
 
-/// Maximum object payload size supported by chunked `PUT_BEGIN`/`PUT_CHUNK`/`PUT_COMMIT` (4 MiB).
-pub const STORE_MAX_STAGED_PUT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum object payload size supported by chunked `PUT_BEGIN`/`PUT_CHUNK`/`PUT_COMMIT` (128 MiB).
+pub const STORE_MAX_STAGED_PUT_BYTES: usize = 128 * 1024 * 1024;
 
 /// Error code returned when an unqualified bare `name` matches more than one object across
 /// distinct `(owner, space, kind)` scopes (matches `cairn_store::ERR_AMBIGUOUS`).
@@ -1230,7 +1230,7 @@ impl StoreServiceClient {
     }
 
     /// Streams a multi-chunk `PUT_BEGIN` / `PUT_CHUNK` / `PUT_COMMIT` write into `store-svc`,
-    /// supporting payloads up to [`STORE_MAX_STAGED_PUT_BYTES`] (4 MiB).
+    /// supporting payloads up to [`STORE_MAX_STAGED_PUT_BYTES`] (128 MiB).
     pub fn put_chunked(
         &mut self,
         sys: &mut SystemRing,

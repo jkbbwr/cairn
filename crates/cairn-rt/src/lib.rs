@@ -982,6 +982,91 @@ impl InflightSlotSet {
     }
 }
 
+/// Base virtual address for dynamic userspace SPSC ring allocations (`64 GiB` mark — strictly
+/// above bootstrap/DMA/heap/PIE and kernel `OP_MEM_MAP(va=0)` auto-VMAs `4..64 GiB`, well
+/// below `MAX_USER_VA_END = 256 GiB`).
+pub const RING_VA_POOL_BASE: u64 = 0x0000_0010_0000_0000;
+
+/// Default virtual address stride per SPSC ring slot (`1 MiB` = 2 control pages + up to 254 slab pages).
+pub const RING_VA_POOL_STRIDE: u64 = 0x0000_0000_0010_0000;
+
+/// Fixed-overhead, pure `#![no_std]` O(1) reusable virtual address pool for SPSC ring mappings.
+///
+/// Tracks `1024` disjoint `stride`-aligned virtual windows (`1 GiB` total VA span by default)
+/// using a 128-byte bitset with zero heap allocation, eliminating hand-partitioned magic VA
+/// tables across supervisors and services.
+#[derive(Clone, Copy, Debug)]
+pub struct RingVaPool {
+    base: u64,
+    stride: u64,
+    used: [u64; 16],
+}
+
+impl RingVaPool {
+    /// Maximum concurrent ring slots tracked by a single pool (`1024`).
+    pub const CAPACITY: usize = 16 * 64;
+
+    /// Creates a new pool starting at [`RING_VA_POOL_BASE`] with [`RING_VA_POOL_STRIDE`] spacing.
+    pub const fn new() -> Self {
+        Self::with_range(RING_VA_POOL_BASE, RING_VA_POOL_STRIDE)
+    }
+
+    /// Creates a new pool starting at `base` with `stride` bytes per slot.
+    pub const fn with_range(base: u64, stride: u64) -> Self {
+        Self {
+            base,
+            stride,
+            used: [0u64; 16],
+        }
+    }
+
+    /// Allocates the lowest free ring virtual address in O(1), returning `None` only if all
+    /// [`Self::CAPACITY`] (`1024`) slots are concurrently mapped.
+    pub fn alloc(&mut self) -> Option<u64> {
+        for (wi, word) in self.used.iter_mut().enumerate() {
+            let free = !*word;
+            if free != 0 {
+                let bit = free.trailing_zeros() as usize;
+                *word |= 1u64 << bit;
+                let idx = (wi * 64 + bit) as u64;
+                return self.base.checked_add(idx.checked_mul(self.stride)?);
+            }
+        }
+        None
+    }
+
+    /// Releases a previously allocated ring virtual address back to the pool.
+    pub fn free(&mut self, va: u64) -> bool {
+        if self.stride == 0 || va < self.base {
+            return false;
+        }
+        let off = va - self.base;
+        if off % self.stride != 0 {
+            return false;
+        }
+        let idx = (off / self.stride) as usize;
+        if idx >= Self::CAPACITY {
+            return false;
+        }
+        let wi = idx / 64;
+        let mask = 1u64 << (idx % 64);
+        let was_used = (self.used[wi] & mask) != 0;
+        self.used[wi] &= !mask;
+        was_used
+    }
+
+    /// Returns the number of currently allocated VA slots.
+    pub fn in_use(&self) -> usize {
+        self.used.iter().map(|w| w.count_ones() as usize).sum()
+    }
+}
+
+impl Default for RingVaPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1021,6 +1106,20 @@ mod tests {
         assert!(set.release(0));
         assert!(!set.release(0));
         assert!(set.acquire(0));
+    }
+
+    #[test]
+    fn ring_va_pool_allocates_disjoint_reusable_windows() {
+        let mut pool = RingVaPool::new();
+        let a = pool.alloc().unwrap();
+        let b = pool.alloc().unwrap();
+        assert_eq!(a, RING_VA_POOL_BASE);
+        assert_eq!(b, RING_VA_POOL_BASE + RING_VA_POOL_STRIDE);
+        assert_eq!(pool.in_use(), 2);
+        assert!(pool.free(a));
+        assert!(!pool.free(a));
+        assert_eq!(pool.alloc(), Some(a));
+        assert_eq!(pool.in_use(), 2);
     }
 
     #[test]

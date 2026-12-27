@@ -22,7 +22,6 @@ pub const CAIRN_AUDIO_FMT_S16LE: u16 = 2;
 pub const CAIRN_AUDIO_FMT_F32LE: u16 = 3;
 
 const AUDIO_RING_VA: u64 = 0x0000_0000_0D00_0000;
-const AUDIO_EP_CAP: CapId = CapId(40);
 const DEFAULT_SLAB_SLOTS: u32 = 16;
 const AUDIO_REQ_SLOT_IDX: u32 = 0;
 const SYS_DOORBELL_UD_TAG: u64 = 0x6175_0000_0000_0000;
@@ -104,18 +103,19 @@ fn connect_audio_channel(state: &mut AppState) -> Result<AudioClientState, i64> 
         opcode: opcode::OP_CAP_RECV,
         cap_or_grant: fb_ep.raw(),
         user_data: ud_recv,
-        args: [grant_id, AUDIO_EP_CAP.raw() as u64, seq_tok, 0],
+        args: [grant_id, 0, seq_tok, 0],
         ..Sqe::default()
     })?;
-    if recv.result < 0 {
-        return Err(recv.result);
+    if recv.result <= 0 {
+        return Err(if recv.result < 0 { recv.result } else { errno::ERR_BADCAP });
     }
+    let audio_ep_cap = CapId(recv.result as u32);
 
     let ud_ring = state.rt.next_user_data();
     let ring = state.rt.sys().submit_sync(Sqe {
         opcode: opcode::OP_RING_CREATE,
         flags: 0,
-        cap_or_grant: AUDIO_EP_CAP.raw(),
+        cap_or_grant: audio_ep_cap.raw(),
         user_data: ud_ring,
         // role=1 (PRODUCER): maps producer page RW, consumer page RO, slab RW.
         args: [AUDIO_RING_VA, 1, 0, 0],

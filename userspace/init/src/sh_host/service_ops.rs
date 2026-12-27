@@ -786,7 +786,7 @@ impl InitShellHost {
             "play" => {
                 let target = parts.get(1).copied().ok_or(errno::ERR_INVAL)?;
                 let bytes = if target.starts_with('/') {
-                    self.fs_cat_impl(target, 4 * 1024 * 1024)?
+                    self.fs_cat_impl(target, 128 * 1024 * 1024)?
                 } else {
                     self.store_get(target)?
                 };

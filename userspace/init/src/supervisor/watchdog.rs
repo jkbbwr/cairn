@@ -7,7 +7,7 @@ use cairn_sh::ShellHost;
 use cairn_std::{SpawnConfig, spawn_elf_from_bytes};
 use cairn_svc::crash::crash_fault;
 use cairn_svc::log_svc::AuditKind;
-use cairn_test::{CapId, domain_state, sqe_inspect_domain, sqe_quota_split};
+use cairn_test::{CapId, domain_state, sqe_inspect_domain};
 
 use super::RestartPolicy;
 use super::services::detach_usb_direct_client;
@@ -355,19 +355,9 @@ impl InitShellHost {
                         self.revoke_cascade(qcap);
                     }
                     let elf_bytes = self.load_elf_bytes(&elf_name);
-                    let quota_slot = old_quota_cap.or_else(|| self.alloc_shell_quota_slot().ok());
-                    match (elf_bytes, quota_slot) {
-                        (Some(bytes), Some(qslot)) => {
-                            let ud_qs = self.alloc_ud();
-                            if self
-                                .submit(sqe_quota_split(
-                                    CapId::SELF_QUOTA,
-                                    quota_bytes,
-                                    qslot,
-                                    ud_qs,
-                                ))
-                                .is_ok()
-                            {
+                    match elf_bytes {
+                        Some(bytes) => {
+                            if let Ok(qslot) = self.split_quota_auto(quota_bytes) {
                                 let cfg = SpawnConfig::standalone(qslot, tier);
                                 let spawn_res = {
                                     let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -384,7 +374,7 @@ impl InitShellHost {
                                 None
                             }
                         }
-                        _ => None,
+                        None => None,
                     }
                 }
             };

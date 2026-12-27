@@ -25,7 +25,7 @@ use cairn_svc::{
 static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 4 * 1024 * 1024;
+const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 const BOOTSTRAP_RING_VA: u64 = 0x0000_0000_0800_0000;
 const FAIL_MARKER_BASE: u64 = 0xDEAD_BEEF_0000_0B00;
 const SYS_UD_DOORBELL_BASE: u64 = 0x7500_0000_0000_0000;
@@ -33,12 +33,12 @@ const SYS_UD_DOORBELL_BASE: u64 = 0x7500_0000_0000_0000;
 /// Multi-ring Dekker `OP_WAIT_ANY` idle park timeout (50 ms; any peer doorbell wakes immediately).
 const IDLE_WAIT_ANY_TIMEOUT_NS: u64 = 50_000_000;
 
-/// Disjoint virtual address window (`0x0B00_0000..0x0C00_0000`) and CSpace slots (`32..48`)
-/// for up to 16 direct SPSC PTY client channels.
+/// Disjoint high-VA ring pool (`64 GiB` mark) + kernel auto-allocated CSpace slots (`ep_cap_base = 0`)
+/// for up to 64 direct SPSC PTY client channels.
 const CLIENT_SLOT_CONFIG: ClientSlotConfig = ClientSlotConfig {
-    ring_va_base: 0x0000_0000_0B00_0000,
-    ring_stride: 0x0000_0000_0010_0000,
-    ep_cap_base: 32,
+    ring_va_base: cairn_rt::RING_VA_POOL_BASE,
+    ring_stride: cairn_rt::RING_VA_POOL_STRIDE,
+    ep_cap_base: 0,
     doorbell_tag_base: SYS_UD_DOORBELL_BASE,
     ring_create_flags: 0,
     default_slot_size: 0,

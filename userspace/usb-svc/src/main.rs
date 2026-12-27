@@ -55,10 +55,8 @@ const XHCI_DMA_IOVA: u64 = 0x0000_0000_2600_0000;
 const XHCI_DMA_LEN: u64 = 256 * 1024; // 64 pages = 256 KiB
 const IOMMU_MAP_CHUNK: u64 = 64 * 1024;
 
-const CLIENT_RING_BASE_VA: u64 = 0x0000_0000_0D00_0000;
-const CLIENT_RING_STRIDE: u64 = 0x0010_0000;
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 2 * 1024 * 1024;
+const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 
 const MAX_PCI_DEVICES: u64 = 32;
 const USB_IRQ_WATCH_IDX: u64 = 2;
@@ -1469,9 +1467,9 @@ fn unmap_iommu_range(
 }
 
 const CLIENT_SLOT_CONFIG: ClientSlotConfig = ClientSlotConfig {
-    ring_va_base: CLIENT_RING_BASE_VA,
-    ring_stride: CLIENT_RING_STRIDE,
-    ep_cap_base: 160,
+    ring_va_base: cairn_rt::RING_VA_POOL_BASE,
+    ring_stride: cairn_rt::RING_VA_POOL_STRIDE,
+    ep_cap_base: 0,
     doorbell_tag_base: SYS_UD_DOORBELL_BASE,
     ring_create_flags: sqe_flags::RING_CREATE_RESET,
     default_slot_size: USB_CLIENT_SLAB_SLOT_SIZE,

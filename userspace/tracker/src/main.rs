@@ -29,7 +29,6 @@ use crate::synth::{
 };
 
 const AUDIO_RING_VA: u64 = 0x0000_0000_0D00_0000;
-const AUDIO_EP_CAP: CapId = CapId(40);
 const DEFAULT_SLAB_SLOTS: u32 = 16;
 
 const DEFAULT_W: u32 = 760;
@@ -103,20 +102,21 @@ fn connect_audio(fb_ep_cap: CapId) -> Option<(AudioServiceClient, StreamId)> {
                 opcode: opcode::OP_CAP_RECV,
                 cap_or_grant: recv_ep.raw(),
                 user_data: ud_recv,
-                args: [grant_id, AUDIO_EP_CAP.raw() as u64, seq_tok, 0],
+                args: [grant_id, 0, seq_tok, 0],
                 ..Sqe::default()
             })
             .ok()?;
-        if recv.result < 0 {
+        if recv.result <= 0 {
             return None;
         }
+        let audio_ep_cap = CapId(recv.result as u32);
         let ud_ring = rt.alloc_ud();
         let ring = rt
             .sys
             .submit_sync(Sqe {
                 opcode: opcode::OP_RING_CREATE,
                 flags: 0,
-                cap_or_grant: AUDIO_EP_CAP.raw(),
+                cap_or_grant: audio_ep_cap.raw(),
                 user_data: ud_ring,
                 // role=1 (PRODUCER): maps producer page RW, consumer page RO, slab RW.
                 args: [AUDIO_RING_VA, 1, 0, 0],

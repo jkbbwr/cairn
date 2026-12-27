@@ -354,26 +354,41 @@ impl<M, const N: usize> ClientSlotTable<M, N> {
         if ring_va == 0 {
             return Err(errno::ERR_INVAL);
         }
-        let ep_cap = CapId(self.config.ep_cap_base.wrapping_add(slot as u32));
         let req_slot_size = if requested_slot_size != 0 {
             requested_slot_size
         } else {
             self.config.default_slot_size
         };
 
-        // Ensure receiver slot is clear before claiming the escrowed endpoint capability.
-        close_cap(sys, next_ud, ep_cap);
+        // When `ep_cap_base == 0`, let the kernel auto-allocate any free CSpace slot via
+        // `OP_CAP_RECV(dst = 0)` so direct client endpoints never collide with dynamic caps.
+        let auto_alloc_ep = self.config.ep_cap_base == 0;
+        let dst_arg = if auto_alloc_ep {
+            0u64
+        } else {
+            let explicit = CapId(self.config.ep_cap_base.wrapping_add(slot as u32));
+            close_cap(sys, next_ud, explicit);
+            explicit.raw() as u64
+        };
 
         let recv_cqe = sys.submit_sqe_sync(Sqe {
             opcode: opcode::OP_CAP_RECV,
             cap_or_grant: supervisor_ep_cap.raw(),
             user_data: bump_ud(next_ud),
-            args: [grant_id as u64, ep_cap.raw() as u64, escrow_seq_token, 0],
+            args: [grant_id as u64, dst_arg, escrow_seq_token, 0],
             ..Sqe::default()
         })?;
         if recv_cqe.result < 0 {
             return Err(recv_cqe.result);
         }
+        let ep_cap = if auto_alloc_ep {
+            if recv_cqe.result == 0 {
+                return Err(errno::ERR_BADCAP);
+            }
+            CapId(recv_cqe.result as u32)
+        } else {
+            CapId(dst_arg as u32)
+        };
 
         let ring_cqe = match sys.submit_sqe_sync(Sqe {
             opcode: opcode::OP_RING_CREATE,
@@ -673,6 +688,43 @@ mod tests {
         );
         assert_eq!(sys.sqes[1].args[0], base_va);
         assert_eq!(sys.sqes[1].args[1], (18 * PAGE_SIZE) as u64);
+    }
+
+    #[test]
+    fn client_slot_table_auto_allocates_endpoint_cap_when_base_is_zero() {
+        let mut backing = std::vec![0u8; 18 * PAGE_SIZE].into_boxed_slice();
+        let base_va = backing.as_mut_ptr() as u64;
+        let mut cfg = test_config();
+        cfg.ring_va_base = base_va;
+        cfg.ep_cap_base = 0;
+
+        let mut table: ClientSlotTable<u32, 4> = ClientSlotTable::new(cfg);
+        let mut sys = RecordingSys::new(Ok(ring_cqe(77, 64, PAGE_SIZE as u32)));
+        sys.cap_recv_result = Ok(Cqe::simple(0, 123, 0));
+        let mut ud = 1u64;
+
+        let slot = table
+            .attach_first_free(&mut sys, &mut ud, CapId(5), 11, 99, 0, |_, _, _| Ok(42))
+            .expect("auto-allocated attach should succeed");
+        assert_eq!(slot, 0);
+        assert_eq!(table.get(0).unwrap().endpoint_cap, CapId(123));
+        // Must NOT pre-close CapId(0) and must pass dst_slot == 0 to OP_CAP_RECV.
+        assert_eq!(sys.sqes[0].opcode, opcode::OP_CAP_RECV);
+        assert_eq!(sys.sqes[0].args[1], 0);
+        assert_eq!(sys.sqes[1].opcode, opcode::OP_RING_CREATE);
+        assert_eq!(sys.sqes[1].cap_or_grant, 123);
+
+        sys.sqes.clear();
+        assert_eq!(table.detach(0, &mut sys, &mut ud), Ok(Some(42)));
+        let ops: Vec<(u16, u32)> = sys.sqes.iter().map(|s| (s.opcode, s.cap_or_grant)).collect();
+        assert_eq!(
+            ops,
+            std::vec![
+                (opcode::OP_CAP_REVOKE, 77),
+                (opcode::OP_MEM_UNMAP, CapId::SELF_DOMAIN.raw()),
+                (opcode::OP_CAP_CLOSE, 123),
+            ]
+        );
     }
 
     #[test]

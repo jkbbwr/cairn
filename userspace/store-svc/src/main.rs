@@ -52,12 +52,12 @@ const BAR_MAP_BASE_VA: u64 = 0x0000_0000_0700_0000;
 const DMA_VA: u64 = 0x0000_0000_0A00_0000;
 const DMA_IOVA: u64 = 0x0000_0000_2600_0000;
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 16 * 1024 * 1024;
+const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 
 const STORE_DISK_INDEX: usize = 2;
 const RAM_FALLBACK_SECTORS: usize = 1024; // 512 KiB (128 x 4 KiB blocks >= MIN_VOLUME_BLOCKS=64)
-const MAX_SEALED_CACHE: usize = 32;
-const MAX_MEM_ALLOC_PAGES: usize = 512;
+const MAX_SEALED_CACHE: usize = 256;
+const MAX_MEM_ALLOC_PAGES: usize = 16_384; // 64 MiB single-object sealed mapping ceiling
 
 const SYS_UD_DOORBELL_BASE: u64 = 0x5705_0000_0000_0000;
 const FAIL_MARKER_BASE: u64 = 0xDEAD_BEEF_0000_0B00;

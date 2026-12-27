@@ -34,16 +34,13 @@ use cairn_svc::fb::{
 };
 
 /// Maximum number of concurrent tiled surfaces managed by the compositor.
-pub const MAX_SURFACES: usize = 16;
+pub const MAX_SURFACES: usize = 64;
 
 /// Number of virtual workspaces (`[1] [2] [3]`).
 pub const WORKSPACE_COUNT: u8 = 3;
 
 /// Maximum queued input events per surface before oldest events are dropped.
 pub const MAX_INPUT_QUEUE: usize = 128;
-
-/// Base CSpace slot index reserved by `fb-svc` for claimed client `MemoryObject` caps.
-pub const SURFACE_CAP_SLOT_BASE: u32 = 64;
 
 /// Height in pixels of the unspoofable top system status bar (`36px`).
 pub const TOP_BAR_HEIGHT: u32 = 36;
@@ -467,7 +464,6 @@ pub struct SurfaceEntry {
     pub content_h: u32,
     pub buf_w: u32,
     pub buf_h: u32,
-    pub cap_pool_idx: Option<usize>,
     pub mem_cap: CapId,
     pub mapped_va: u64,
     pub mapped_len: u64,
@@ -502,7 +498,6 @@ impl SurfaceEntry {
             content_h: 0,
             buf_w: req_w,
             buf_h: req_h,
-            cap_pool_idx: None,
             mem_cap: CapId::INVALID,
             mapped_va: 0,
             mapped_len: 0,
@@ -551,7 +546,6 @@ impl SurfaceEntry {
 /// Tiled Capability Compositor state owned by `fb-svc`.
 pub struct Compositor {
     surfaces: Vec<SurfaceEntry>,
-    cap_slots_in_use: [bool; MAX_SURFACES],
     next_surface_id: u32,
     active_workspace: u8,
     monocle: [bool; WORKSPACE_COUNT as usize],
@@ -576,7 +570,6 @@ impl Compositor {
     pub fn new(endpoint_cap: CapId, screen_w: u32, screen_h: u32) -> Self {
         Self {
             surfaces: Vec::with_capacity(MAX_SURFACES),
-            cap_slots_in_use: [false; MAX_SURFACES],
             next_surface_id: 1,
             active_workspace: 0,
             monocle: [false; WORKSPACE_COUNT as usize],
@@ -822,22 +815,6 @@ impl Compositor {
         self.cursor_overlay.draw(canvas, cx, cy);
     }
 
-    fn alloc_cap_slot(&mut self) -> Option<(usize, CapId)> {
-        for (i, used) in self.cap_slots_in_use.iter_mut().enumerate() {
-            if !*used {
-                *used = true;
-                return Some((i, CapId(SURFACE_CAP_SLOT_BASE + i as u32)));
-            }
-        }
-        None
-    }
-
-    fn release_cap_slot(&mut self, idx: usize) {
-        if idx < self.cap_slots_in_use.len() {
-            self.cap_slots_in_use[idx] = false;
-        }
-    }
-
     /// Creates a new tiled surface on the active workspace, enforcing unspoofable `TrustTier`
     /// clamping (`>= TrustTier::User` unless `privileged_channel` is authorized), focuses it,
     /// and re-tiles all visible surfaces.
@@ -1004,26 +981,22 @@ impl Compositor {
 
         let pos = self.check_surface_owner(owner, surface_id)?;
 
-        let (pool_idx, dst_cap) = self.alloc_cap_slot().ok_or(errno::ERR_NOMEM)?;
-
+        // Pass `dst_cap = 0` so the kernel auto-allocates a fresh CSpace slot for the
+        // claimed surface `MemoryObject` (never colliding with dynamic client endpoints).
         let recv_cqe = sys.submit_sync(Sqe {
             opcode: opcode::OP_CAP_RECV,
             cap_or_grant: ep.raw(),
             user_data: bump_ud(next_ud),
-            args: [grant_id as u64, dst_cap.raw() as u64, escrow_seq_token, 0],
+            args: [grant_id as u64, 0, escrow_seq_token, 0],
             ..Sqe::default()
         });
-        match recv_cqe {
-            Ok(c) if c.result >= 0 => {}
+        let dst_cap = match recv_cqe {
+            Ok(c) if c.result > 0 => CapId(c.result as u32),
             Ok(c) => {
-                self.release_cap_slot(pool_idx);
-                return Err(c.result);
+                return Err(if c.result < 0 { c.result } else { errno::ERR_INVAL });
             }
-            Err(e) => {
-                self.release_cap_slot(pool_idx);
-                return Err(e);
-            }
-        }
+            Err(e) => return Err(e),
+        };
 
         let map_cqe = sys.submit_sync(Sqe {
             opcode: opcode::OP_MEM_MAP,
@@ -1041,38 +1014,31 @@ impl Compositor {
             Ok(c) if c.result > 0 && c.aux64 != 0 => (c.aux64, c.result as u64),
             Ok(c) => {
                 close_cap(sys, next_ud, dst_cap);
-                self.release_cap_slot(pool_idx);
                 return Err(if c.result < 0 { c.result } else { errno::ERR_INVAL });
             }
             Err(e) => {
                 close_cap(sys, next_ud, dst_cap);
-                self.release_cap_slot(pool_idx);
                 return Err(e);
             }
         };
 
         if mapped_len < required_bytes {
             unmap_and_close(sys, next_ud, dst_cap, mapped_va, mapped_len);
-            self.release_cap_slot(pool_idx);
             return Err(errno::ERR_INVAL);
         }
 
         let prev = {
             let s = &mut self.surfaces[pos];
-            let old = (s.cap_pool_idx, s.mem_cap, s.mapped_va, s.mapped_len);
+            let old = (s.mem_cap, s.mapped_va, s.mapped_len);
             s.buf_w = width;
             s.buf_h = height;
-            s.cap_pool_idx = Some(pool_idx);
             s.mem_cap = dst_cap;
             s.mapped_va = mapped_va;
             s.mapped_len = mapped_len;
             old
         };
-        if prev.1 != CapId::INVALID || prev.2 != 0 {
-            unmap_and_close(sys, next_ud, prev.1, prev.2, prev.3);
-        }
-        if let Some(old_idx) = prev.0 {
-            self.release_cap_slot(old_idx);
+        if prev.0 != CapId::INVALID || prev.1 != 0 {
+            unmap_and_close(sys, next_ud, prev.0, prev.1, prev.2);
         }
 
         Ok(())
@@ -1101,9 +1067,6 @@ impl Compositor {
                 removed.mapped_va,
                 removed.mapped_len,
             );
-        }
-        if let Some(idx) = removed.cap_pool_idx {
-            self.release_cap_slot(idx);
         }
 
         if removed.focused {
@@ -1160,7 +1123,6 @@ impl Compositor {
                 unmap_and_close(sys, next_ud, s.mem_cap, s.mapped_va, s.mapped_len);
             }
         }
-        self.cap_slots_in_use.fill(false);
     }
 
     /// Switches input focus to `surface_id` (and switches workspace if `surface_id` lives on
@@ -3577,30 +3539,25 @@ mod tests {
     }
 
     #[test]
-    fn hidpi_16_surface_tiling_grids_and_capacity() {
-        assert_eq!(MAX_SURFACES, 16);
+    fn hidpi_surface_tiling_grids_and_capacity() {
+        assert_eq!(MAX_SURFACES, 64);
         assert_eq!(tiling_grid(1), (1, 1));
         assert_eq!(tiling_grid(2), (2, 1));
         assert_eq!(tiling_grid(3), (2, 2));
         assert_eq!(tiling_grid(4), (2, 2));
 
-        // 2560x1440 HiDPI framebuffer fits smoothly inside 16 MiB (14.06 MiB) and tiles 16 windows.
+        // 2560x1440 HiDPI framebuffer fits smoothly inside 16 MiB (14.06 MiB) and tiles 16 windows
+        // per workspace with roomy non-overlapping content regions, up to MAX_SURFACES (64) total.
         let screen_w = 2560u32;
         let screen_h = 1440u32;
         let mut comp = Compositor::new(CapId::INVALID, screen_w, screen_h);
 
-        for i in 1..=MAX_SURFACES {
+        for i in 1..=16 {
             let sid = comp
                 .create_surface(600, 300, TrustTier::User, "hidpi-win", screen_w, screen_h)
-                .expect("create up to 16 surfaces");
+                .expect("create 16 tiled surfaces on workspace 0");
             assert_eq!(sid, i as u32);
         }
-        // 17th surface rejected cleanly with ERR_NOMEM.
-        assert_eq!(
-            comp.create_surface(600, 300, TrustTier::User, "overflow", screen_w, screen_h),
-            Err(errno::ERR_NOMEM)
-        );
-        assert_eq!(comp.surface_count(), 16);
 
         // Verify all 16 tiles have valid non-zero content regions and stay within bounds.
         for s in &comp.surfaces {
@@ -3620,6 +3577,19 @@ mod tests {
                 assert!(!(overlap_x && overlap_y), "tiles {i} and {j} overlap");
             }
         }
+
+        // Continue filling up to MAX_SURFACES (64), then verify overflow returns ERR_NOMEM.
+        for i in 17..=MAX_SURFACES {
+            let sid = comp
+                .create_surface(600, 300, TrustTier::User, "hidpi-win", screen_w, screen_h)
+                .expect("create up to MAX_SURFACES surfaces");
+            assert_eq!(sid, i as u32);
+        }
+        assert_eq!(
+            comp.create_surface(600, 300, TrustTier::User, "overflow", screen_w, screen_h),
+            Err(errno::ERR_NOMEM)
+        );
+        assert_eq!(comp.surface_count(), MAX_SURFACES);
     }
 
     #[test]

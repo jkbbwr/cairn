@@ -55,7 +55,7 @@ pub const FS_WRITE_SMALL_MAX: usize = 3584;
 
 /// Maximum total payload size accepted by a streaming `WRITE_BEGIN`/`WRITE_CHUNK`/`WRITE_COMMIT`
 /// upload (16 MiB).
-pub const FS_MAX_STAGED_WRITE_BYTES: usize = 16 * 1024 * 1024;
+pub const FS_MAX_STAGED_WRITE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Maximum concurrent in-flight streaming writes tracked by [`FsRouter`].
 const MAX_ACTIVE_STAGED_WRITES: usize = 16;

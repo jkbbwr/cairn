@@ -63,7 +63,7 @@ use super::{
 };
 
 /// Maximum number of domains mirrored in the lock-free [`DOMAIN_META`] shadow table.
-pub(super) const MAX_DOMAINS: usize = 128;
+pub(super) const MAX_DOMAINS: usize = 1024;
 
 /// Sentinel stored in [`CoreState::running_domain`] while a CPU is idle.
 pub(super) const CORE_IDLE_DOMAIN: u32 = u32::MAX;

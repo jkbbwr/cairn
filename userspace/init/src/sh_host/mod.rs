@@ -44,7 +44,7 @@ use cairn_svc::{
 };
 use cairn_test::{
     CapId, Cqe, PAGE_SIZE, SlabView, Sqe, SystemRing, TrustTier, UserBootstrap, domain_state,
-    enter_flags, errno, ring_enter, spawn_role, sqe_cap_inspect, sqe_cap_revoke,
+    enter_flags, errno, ring_enter, spawn_role, sqe_cap_revoke,
     sqe_console_read_inline, sqe_flags, sqe_inspect_domain, sqe_quota_split,
 };
 
@@ -58,8 +58,7 @@ use crate::supervisor::{
     unmap_peer_ring,
 };
 use crate::{
-    BG_RING_VA_BASE, BG_RING_VA_STRIDE, FAIL_MARKER_MASK, FAIL_MARKER_PREFIX, MAX_BG_JOBS,
-    SHELL_QUOTA_SLOT_END, SHELL_QUOTA_SLOT_START, SUCCESS_MARKER_MASK, SUCCESS_MARKER_PREFIX,
+    FAIL_MARKER_MASK, FAIL_MARKER_PREFIX, MAX_BG_JOBS, SUCCESS_MARKER_MASK, SUCCESS_MARKER_PREFIX,
     bump_ud, submit_checked,
 };
 
@@ -253,6 +252,7 @@ pub(crate) struct InitShellHost {
     pub(crate) capture_output: Option<String>,
     pub(crate) pty_client_slots: [bool; cairn_svc::pty::MAX_PTY_CLIENTS],
     pub(crate) active_pty_io: Option<(u32, u64)>,
+    pub(crate) ring_va_pool: cairn_rt::RingVaPool,
 }
 
 impl InitShellHost {
@@ -337,6 +337,7 @@ impl InitShellHost {
             capture_output: None,
             pty_client_slots: [false; cairn_svc::pty::MAX_PTY_CLIENTS],
             active_pty_io: None,
+            ring_va_pool: cairn_rt::RingVaPool::new(),
         }
     }
 
@@ -459,15 +460,20 @@ impl InitShellHost {
         Err(errno::ERR_INVAL)
     }
 
-    pub(crate) fn alloc_shell_quota_slot(&mut self) -> Result<CapId, i64> {
-        for slot in SHELL_QUOTA_SLOT_START..SHELL_QUOTA_SLOT_END {
-            let ud = self.alloc_ud();
-            let cqe = self.submit(sqe_cap_inspect(CapId::SELF_DOMAIN, slot, ud))?;
-            if cqe.result == 0 {
-                return Ok(CapId(slot));
-            }
+    /// Splits `quota_bytes` from `CapId::SELF_QUOTA` using kernel CSpace auto-allocation
+    /// (`dst_slot = 0`), returning a collision-free `CapId` for the child quota.
+    pub(crate) fn split_quota_auto(&mut self, quota_bytes: u64) -> Result<CapId, i64> {
+        let ud = self.alloc_ud();
+        let cqe = self.submit(sqe_quota_split(
+            CapId::SELF_QUOTA,
+            quota_bytes,
+            CapId::INVALID,
+            ud,
+        ))?;
+        if cqe.result <= 0 {
+            return Err(errno::ERR_BADCAP);
         }
-        Err(errno::ERR_NOMEM)
+        Ok(CapId(cqe.result as u32))
     }
 
     /// Derives a monotonically attenuated `DirCap` handle from `init`'s root `DirCap` in `fs-svc`
@@ -637,7 +643,6 @@ impl InitShellHost {
             pty_slot_owned = Some((pslot, pep));
         }
 
-        let quota_slot = self.alloc_shell_quota_slot()?;
         let interactive = capture_stdout.is_none() && self.capture_output.is_none();
         let child_fs_cap = self.attenuate_child_fs_cap(caps);
         let init_dom_id = self.boot.domain_id;
@@ -680,7 +685,7 @@ impl InitShellHost {
                 args,
                 &typed_props,
                 &escrow_reqs,
-                quota_slot,
+                CapId::INVALID,
                 tier,
                 interactive,
                 caps,
@@ -739,12 +744,17 @@ impl InitShellHost {
             return Err(errno::ERR_BUSY);
         };
 
-        let ring_va = BG_RING_VA_BASE + (slot_idx as u64) * BG_RING_VA_STRIDE;
-        let quota_cap = self.alloc_shell_quota_slot()?;
+        let ring_va = self.ring_va_pool.alloc().ok_or(errno::ERR_NOMEM)?;
 
-        let (peer_cons, mut slab, db_cap, endpoint_cap, _ep_id) = {
+        let (peer_cons, mut slab, db_cap, endpoint_cap, _ep_id) = match {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            create_consumer_ring(sys, &mut self.next_ud, ring_va)?
+            create_consumer_ring(sys, &mut self.next_ud, ring_va)
+        } {
+            Ok(v) => v,
+            Err(e) => {
+                self.ring_va_pool.free(ring_va);
+                return Err(e);
+            }
         };
 
         let cleanup_channel = |host: &mut Self, db_cap: CapId, endpoint_cap: CapId| {
@@ -758,6 +768,7 @@ impl InitShellHost {
             let _ = host.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
             let sys = host.sys.as_mut().expect("SystemRing missing");
             unmap_peer_ring(sys, &mut host.next_ud, ring_va);
+            host.ring_va_pool.free(ring_va);
         };
 
         let stem = name.strip_suffix(".elf").unwrap_or(name);
@@ -839,19 +850,16 @@ impl InitShellHost {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             effective_child_quota(sys, &mut self.next_ud)
         };
-        let ud_qs = self.alloc_ud();
-        if let Err(e) = self.submit(sqe_quota_split(
-            CapId::SELF_QUOTA,
-            quota_bytes,
-            quota_cap,
-            ud_qs,
-        )) {
-            if let Some((pslot, pep)) = pty_client_slot {
-                self.detach_pty_client_slot(pslot, pep);
+        let quota_cap = match self.split_quota_auto(quota_bytes) {
+            Ok(q) => q,
+            Err(e) => {
+                if let Some((pslot, pep)) = pty_client_slot {
+                    self.detach_pty_client_slot(pslot, pep);
+                }
+                cleanup_channel(self, db_cap, endpoint_cap);
+                return Err(e);
             }
-            cleanup_channel(self, db_cap, endpoint_cap);
-            return Err(e);
-        }
+        };
 
         let cfg = SpawnConfig {
             quota_cap,
@@ -961,6 +969,7 @@ impl InitShellHost {
         }
         let sys = self.sys.as_mut().expect("SystemRing missing");
         unmap_peer_ring(sys, &mut self.next_ud, job.ring_va);
+        self.ring_va_pool.free(job.ring_va);
     }
 
     /// Services pending `cairn.proc.v1` IPC requests from all running background jobs and

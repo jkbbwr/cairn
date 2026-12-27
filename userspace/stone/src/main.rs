@@ -54,7 +54,7 @@ const KEY_PRIV_SUFFIX: &str = "-priv";
 const KEY_PUB_SUFFIX: &str = "-pub";
 const KEY_REVOKED_SUFFIX: &str = "-revoked";
 const META_SUFFIX: &str = "-meta";
-const MAX_FETCH_BYTES: usize = 32 * 1024 * 1024;
+const MAX_FETCH_BYTES: usize = 256 * 1024 * 1024;
 const SDK_INSTALL_ROOT: &str = "/ext4/sdk";
 const SRC_WORK_ROOT: &str = "/ext4/src";
 const TCC_MAX_DIRECT_ARGS: usize = 14;
@@ -115,7 +115,7 @@ fn print_help() {
     println!("  stone key import <name> <hex|file.pub>  Import a trusted external publisher key");
     println!("  stone key revoke <name>                 Revoke a trusted publisher key");
     println!("  stone keys                              List trusted publisher public keys");
-    println!("  stone repo add <name> <url|path> [--pub <key|file.pub>]");
+    println!("  stone repo add <name> <url|path> [--pub|--key <key|file.pub>]");
     println!("                                          Add HTTP(S) or /host|/ext4 package repo");
     println!("  stone repo rm <name>                    Remove a configured repository");
     println!("  stone repo list                         List configured repositories & cache state");
@@ -229,7 +229,7 @@ fn read_fs_streaming(path: &str) -> Result<Vec<u8>> {
             break;
         }
         if out.len().saturating_add(n) > MAX_FETCH_BYTES {
-            return Err(Error::msg("file exceeds maximum 32 MiB bundle limit"));
+            return Err(Error::msg("file exceeds maximum 256 MiB bundle limit"));
         }
         out.extend_from_slice(&chunk[..n]);
     }
@@ -1871,7 +1871,7 @@ fn cmd_repo_add(args: &[String]) -> Result<()> {
     if positional.len() != 2 {
         return Err(Error::exit_with(
             1,
-            "usage: stone repo add <name> <url_or_path> [--pub <key|file.pub>]",
+            "usage: stone repo add <name> <url_or_path> [--pub|--key <key|file.pub>]",
         ));
     }
 

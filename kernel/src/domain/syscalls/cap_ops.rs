@@ -39,15 +39,24 @@ impl KernelRuntime {
         };
         // A split quota is a distinct kernel object (`child_qid`); `MemoryQuotaTable`
         // tracks the parent->child budget hierarchy while its CDT root owns `child_qid`.
-        match self.insert_cap_at(
-            domain_idx,
-            dst_slot,
-            CapKind::MemoryQuota,
-            child_qid.raw() as u64,
-            cap_rights::READ | cap_rights::GRANT | cap_rights::REVOKE,
-            None,
-        ) {
-            Ok(_) => Cqe::simple(sqe.user_data, dst_slot.raw() as i64, 0),
+        // `dst_slot == 0` (or `CapId::INVALID`) auto-allocates any free CSpace slot.
+        let rights = cap_rights::READ | cap_rights::GRANT | cap_rights::REVOKE;
+        let res = if dst_slot.raw() == 0 || dst_slot == CapId::INVALID {
+            self.alloc_cap(domain_idx, CapKind::MemoryQuota, child_qid.raw() as u64, rights, None)
+                .map(|(slot, _)| slot)
+        } else {
+            self.insert_cap_at(
+                domain_idx,
+                dst_slot,
+                CapKind::MemoryQuota,
+                child_qid.raw() as u64,
+                rights,
+                None,
+            )
+            .map(|_| dst_slot)
+        };
+        match res {
+            Ok(slot) => Cqe::simple(sqe.user_data, slot.raw() as i64, 0),
             Err(e) => {
                 let _ = QUOTAS.lock().revoke(child_qid, true);
                 Cqe::simple(sqe.user_data, e, 0)
@@ -78,8 +87,15 @@ impl KernelRuntime {
         } else {
             None
         };
-        match self.insert_cap_at(domain_idx, dst_slot, kind, obj_id, new_rights, parent) {
-            Ok(_) => Cqe::simple(sqe.user_data, dst_slot.raw() as i64, 0),
+        let res = if dst_slot.raw() == 0 || dst_slot == CapId::INVALID {
+            self.alloc_cap(domain_idx, kind, obj_id, new_rights, parent)
+                .map(|(slot, _)| slot)
+        } else {
+            self.insert_cap_at(domain_idx, dst_slot, kind, obj_id, new_rights, parent)
+                .map(|_| dst_slot)
+        };
+        match res {
+            Ok(slot) => Cqe::simple(sqe.user_data, slot.raw() as i64, 0),
             Err(e) => Cqe::simple(sqe.user_data, e, 0),
         }
     }
