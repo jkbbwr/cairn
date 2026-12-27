@@ -109,6 +109,10 @@ impl ShellHost for InitShellHost {
         if s.is_empty() {
             return;
         }
+        if let Some(buf) = self.capture_output.as_mut() {
+            buf.push_str(s);
+            return;
+        }
         if let Some((tty, _, _)) = self.tty.as_mut() {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             if tty.write(sys, s.as_bytes()).is_ok() {
@@ -254,7 +258,7 @@ impl ShellHost for InitShellHost {
         quota_bytes: u64,
         launch_env: &[(&str, &str)],
     ) -> Result<(String, CapId, u32), i64> {
-        let elf_bytes = self.archive.find(elf_name).ok_or(errno::ERR_INVAL)?;
+        let elf_bytes = self.load_elf_bytes(elf_name).ok_or(errno::ERR_INVAL)?;
         let quota_slot = self.alloc_shell_quota_slot()?;
 
         let ud_qs = self.alloc_ud();
@@ -268,7 +272,7 @@ impl ShellHost for InitShellHost {
         let cfg = SpawnConfig::standalone(quota_slot, tier);
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
         };
         let (cap_id, domain_id) = match spawn_res {
             Ok(v) => v,
@@ -386,6 +390,7 @@ impl ShellHost for InitShellHost {
         {
             let db = *db_c;
             let ep = self.session_ep.take().map(|(c, _)| c);
+            self.active_session = None;
             let (mut svc, _, _) = self.session_svc.take().expect("session_svc missing");
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = svc.shutdown(sys);
@@ -533,6 +538,10 @@ impl ShellHost for InitShellHost {
         self.store_get_impl(name)
     }
 
+    fn store_get_by_id(&mut self, id: u64) -> Result<Vec<u8>, i64> {
+        self.store_get_by_id_impl(id)
+    }
+
     fn store_tag_edit(
         &mut self,
         name: &str,
@@ -576,6 +585,100 @@ impl ShellHost for InitShellHost {
 
     fn ext4_rm(&mut self, path: &str) -> Result<(), i64> {
         self.ext4_rm_impl(path)
+    }
+
+    fn fs_list_mounts(&mut self) -> Result<String, i64> {
+        self.fs_list_mounts_impl()
+    }
+
+    fn fs_mount(
+        &mut self,
+        target: &str,
+        source: &str,
+        fs_kind: &str,
+        rights: &str,
+    ) -> Result<String, i64> {
+        self.fs_mount_impl(target, source, fs_kind, rights)
+    }
+
+    fn fs_umount(&mut self, target: &str) -> Result<(), i64> {
+        self.fs_umount_impl(target)
+    }
+
+    fn audit_verify(&mut self) -> Result<String, i64> {
+        self.audit_verify_impl()
+    }
+
+    fn audit_tail(&mut self, limit: usize) -> Result<String, i64> {
+        self.audit_tail_impl(limit)
+    }
+
+    fn audit_rotate(&mut self) -> Result<String, i64> {
+        self.audit_rotate_impl()
+    }
+
+    fn time_status(&mut self) -> Result<String, i64> {
+        self.time_status_impl()
+    }
+
+    fn time_set_tz(&mut self, tz_name: &str, offset_secs: i32) -> Result<String, i64> {
+        self.time_set_tz_impl(tz_name, offset_secs)
+    }
+
+    fn session_list(&mut self) -> Result<String, i64> {
+        self.session_list_impl()
+    }
+
+    fn session_who(&mut self) -> Result<String, i64> {
+        self.session_who_impl()
+    }
+
+    fn session_lock(&mut self) -> Result<String, i64> {
+        self.session_lock_impl()
+    }
+
+    fn session_set_space(&mut self, space: &str) -> Result<String, i64> {
+        self.session_set_space_impl(space)
+    }
+
+    fn dns_stats(&mut self) -> Result<String, i64> {
+        self.dns_stats_impl()
+    }
+
+    fn dns_hosts(&mut self) -> Result<String, i64> {
+        self.dns_hosts_impl()
+    }
+
+    fn dns_add_host(&mut self, hostname: &str, ip: [u8; 4]) -> Result<String, i64> {
+        self.dns_add_host_impl(hostname, ip)
+    }
+
+    fn dns_flush(&mut self) -> Result<String, i64> {
+        self.dns_flush_impl()
+    }
+
+    fn dev_list(&mut self) -> Result<String, i64> {
+        self.dev_list_impl()
+    }
+
+    fn dev_events(&mut self) -> Result<String, i64> {
+        self.dev_events_impl()
+    }
+
+    fn dev_power(&mut self) -> Result<String, i64> {
+        self.dev_power_impl()
+    }
+
+    fn crash_list(&mut self) -> Result<String, i64> {
+        self.crash_list_impl()
+    }
+
+    fn crash_show(&mut self, crash_id: u64) -> Result<String, i64> {
+        self.crash_show_impl(crash_id)
+    }
+
+    fn crash_clear(&mut self) -> Result<String, i64> {
+        self.crash_clear_impl()
     }
 
     fn net_info(&mut self) -> Result<ShellNetInfo, i64> {

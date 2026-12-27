@@ -1,5 +1,6 @@
 //! `boot.tree` service autostart, core service spawning, broker registration, and teardown.
 
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -179,6 +180,59 @@ impl InitShellHost {
         self.archive.find(&with_ext)
     }
 
+    /// Stage-1 (`initrd.tar`) + Stage-2 (`store-svc` / `cairn-store`) ELF loader.
+    ///
+    /// 1. Checks Stage-1 `initrd.tar` first (zero-copy `Cow::Borrowed`).
+    /// 2. If not present in `initrd.tar` and `store-svc` or `cairn-store` is live:
+    ///    - Queries scoped `(owner:"sys", kind:"bin", name:<stem>)` and streams >4 KiB chunks
+    ///      via `store_get_by_id_impl` (preferring sealed objects).
+    ///    - Falls back to legacy `bin.<stem>` via chunked `store_get_impl` (for `stone`-installed
+    ///      binaries).
+    ///    - Falls back to legacy `tag=bin` matching `name` / `<stem>` / `<stem>.elf`.
+    pub(crate) fn load_elf_bytes(&mut self, name: &str) -> Option<Cow<'static, [u8]>> {
+        if let Some(bytes) = self.find_archive_elf(name) {
+            return Some(Cow::Borrowed(bytes));
+        }
+        if self.store_svc.is_none() && self.store.is_none() {
+            return None;
+        }
+        let stem = name.strip_suffix(".elf").unwrap_or(name);
+        if stem.is_empty() {
+            return None;
+        }
+        if let Ok(objs) = self.store_query_impl(&[("owner", "sys"), ("kind", "bin"), ("name", stem)])
+        {
+            let chosen = objs
+                .iter()
+                .find(|o| o.sealed)
+                .or_else(|| objs.first())
+                .map(|o| o.id);
+            if let Some(id) = chosen
+                && let Ok(bytes) = self.store_get_by_id_impl(id)
+                && bytes.starts_with(b"\x7fELF")
+            {
+                return Some(Cow::Owned(bytes));
+            }
+        }
+        let legacy_name = format!("bin.{stem}");
+        if let Ok(bytes) = self.store_get_impl(&legacy_name)
+            && bytes.starts_with(b"\x7fELF")
+        {
+            return Some(Cow::Owned(bytes));
+        }
+        let with_ext = format!("{stem}.elf");
+        if let Ok(bins) = self.store_query_impl(&[("tag", "bin")])
+            && let Some(obj) = bins
+                .into_iter()
+                .find(|m| m.name == name || m.name == stem || m.name == with_ext.as_str())
+            && let Ok(bytes) = self.store_get_by_id_impl(obj.id)
+            && bytes.starts_with(b"\x7fELF")
+        {
+            return Some(Cow::Owned(bytes));
+        }
+        None
+    }
+
     fn boot_tree_service_policy(
         &self,
         names: &[&str],
@@ -198,7 +252,7 @@ impl InitShellHost {
                 return (
                     RestartPolicy::from_str(&node.restart),
                     if node.quota_bytes > 0 {
-                        node.quota_bytes.max(CHILD_DOMAIN_QUOTA_BYTES)
+                        node.quota_bytes.max(4 * 1024 * 1024)
                     } else {
                         CHILD_DOMAIN_QUOTA_BYTES
                     },
@@ -536,7 +590,7 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
             self.broker = Some((BrokerClient::new(prod, slab, db_cap), dom_cap, db_cap));
@@ -593,7 +647,7 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
             let mut tty_client = TtyServiceClient::new(prod, slab, db_cap);
@@ -626,7 +680,7 @@ impl InitShellHost {
         None
     }
 
-    pub(super) fn spawn_store_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
+    pub(crate) fn spawn_store_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
         let elf_bytes = self.find_archive_elf("store-svc")?;
         let attach_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -660,7 +714,7 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
             let mut client = StoreServiceClient::new(prod, slab, db_cap);
@@ -705,8 +759,8 @@ impl InitShellHost {
         None
     }
 
-    pub(super) fn spawn_fs_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
-        let elf_bytes = self.find_archive_elf("fs-svc")?;
+    pub(crate) fn spawn_fs_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
+        let elf_bytes = self.load_elf_bytes("fs-svc")?;
         let attach_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             create_producer_ring(sys, &mut self.next_ud, FS_SVC_RING_VA)
@@ -739,7 +793,7 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
             let mut client = FsServiceClient::new(prod, slab, db_cap);
@@ -787,7 +841,7 @@ impl InitShellHost {
     }
 
     pub(super) fn spawn_net_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
-        let elf_bytes = self.find_archive_elf("net-svc")?;
+        let elf_bytes = self.load_elf_bytes("net-svc")?;
         let attach_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             create_producer_ring(sys, &mut self.next_ud, NET_SVC_RING_VA)
@@ -820,7 +874,7 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
             let mut client = NetServiceClient::new(prod, slab, db_cap).with_endpoint(ep_cap);
@@ -854,7 +908,7 @@ impl InitShellHost {
     }
 
     pub(super) fn spawn_vault_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
-        let elf_bytes = self.find_archive_elf("vault-svc")?;
+        let elf_bytes = self.load_elf_bytes("vault-svc")?;
         let attach_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             create_producer_ring(sys, &mut self.next_ud, VAULT_SVC_RING_VA)
@@ -887,7 +941,7 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
             let mut client = VaultClient::new(prod, slab, db_cap);
@@ -921,7 +975,7 @@ impl InitShellHost {
     }
 
     pub(super) fn spawn_pty_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
-        let elf_bytes = self.find_archive_elf("pty-svc")?;
+        let elf_bytes = self.load_elf_bytes("pty-svc")?;
         let attach_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             create_producer_ring(sys, &mut self.next_ud, PTY_SVC_RING_VA)
@@ -954,7 +1008,7 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
             let mut client = PtyClient::new(prod, slab, db_cap);
@@ -988,8 +1042,8 @@ impl InitShellHost {
         None
     }
 
-    pub(super) fn spawn_time_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
-        let elf_bytes = self.find_archive_elf("time-svc")?;
+    pub(crate) fn spawn_time_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
+        let elf_bytes = self.load_elf_bytes("time-svc")?;
         let attach_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             create_producer_ring(sys, &mut self.next_ud, TIME_SVC_RING_VA)
@@ -1022,7 +1076,7 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
             let mut client = TimeServiceClient::new(prod, slab, db_cap);
@@ -1056,8 +1110,8 @@ impl InitShellHost {
         None
     }
 
-    pub(super) fn spawn_log_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
-        let elf_bytes = self.find_archive_elf("log-svc")?;
+    pub(crate) fn spawn_log_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
+        let elf_bytes = self.load_elf_bytes("log-svc")?;
         let attach_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             create_producer_ring(sys, &mut self.next_ud, LOG_SVC_RING_VA)
@@ -1090,7 +1144,7 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
             let mut client = LogServiceClient::new(prod, slab, db_cap);
@@ -1124,8 +1178,8 @@ impl InitShellHost {
         None
     }
 
-    pub(super) fn spawn_session_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
-        let elf_bytes = self.find_archive_elf("session-svc")?;
+    pub(crate) fn spawn_session_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
+        let elf_bytes = self.load_elf_bytes("session-svc")?;
         let attach_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             create_producer_ring(sys, &mut self.next_ud, SESSION_SVC_RING_VA)
@@ -1158,7 +1212,7 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
             let mut client = SessionServiceClient::new(prod, slab, db_cap);
@@ -1192,8 +1246,8 @@ impl InitShellHost {
         None
     }
 
-    pub(super) fn spawn_crash_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
-        let elf_bytes = self.find_archive_elf("crash-svc")?;
+    pub(crate) fn spawn_crash_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
+        let elf_bytes = self.load_elf_bytes("crash-svc")?;
         let attach_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             create_producer_ring(sys, &mut self.next_ud, CRASH_SVC_RING_VA)
@@ -1226,7 +1280,7 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
             let mut client = CrashServiceClient::new(prod, slab, db_cap);
@@ -1260,8 +1314,8 @@ impl InitShellHost {
         None
     }
 
-    pub(super) fn spawn_dns_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
-        let elf_bytes = self.find_archive_elf("dns-svc")?;
+    pub(crate) fn spawn_dns_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
+        let elf_bytes = self.load_elf_bytes("dns-svc")?;
         let attach_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             create_producer_ring(sys, &mut self.next_ud, DNS_SVC_RING_VA)
@@ -1294,7 +1348,7 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
             let mut client = DnsServiceClient::new(prod, slab, db_cap);
@@ -1328,8 +1382,8 @@ impl InitShellHost {
         None
     }
 
-    pub(super) fn spawn_dev_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
-        let elf_bytes = self.find_archive_elf("dev-svc")?;
+    pub(crate) fn spawn_dev_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
+        let elf_bytes = self.load_elf_bytes("dev-svc")?;
         let attach_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             create_producer_ring(sys, &mut self.next_ud, DEV_SVC_RING_VA)
@@ -1362,7 +1416,7 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
             let mut client = DevServiceClient::new(prod, slab, db_cap);
@@ -1411,7 +1465,7 @@ impl InitShellHost {
     }
 
     pub(super) fn spawn_usb_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
-        let elf_bytes = self.find_archive_elf("usb-svc")?;
+        let elf_bytes = self.load_elf_bytes("usb-svc")?;
         let attach_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             create_producer_ring(sys, &mut self.next_ud, USB_SVC_RING_VA)
@@ -1444,7 +1498,7 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
             let mut client = UsbServiceClient::new(prod, slab, db_cap);
@@ -1479,7 +1533,7 @@ impl InitShellHost {
     }
 
     pub(super) fn spawn_hid_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
-        let elf_bytes = self.find_archive_elf("hid-svc")?;
+        let elf_bytes = self.load_elf_bytes("hid-svc")?;
         let (usb_ep_cap, _) = self.usb_ep?;
         if self.usb_svc.is_none() {
             return None;
@@ -1542,7 +1596,7 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
             self.hid_svc = Some((dom_cap, hid_ep_cap, client_slot));
@@ -1583,7 +1637,7 @@ impl InitShellHost {
     }
 
     pub(super) fn spawn_fb_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
-        let elf_bytes = self.find_archive_elf("fb-svc")?;
+        let elf_bytes = self.load_elf_bytes("fb-svc")?;
         let attach_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             create_producer_ring_full(
@@ -1628,7 +1682,7 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
             let mut client = FbServiceClient::new(prod, slab, db_cap).with_endpoint(ep_cap);
@@ -1741,7 +1795,7 @@ impl InitShellHost {
                 _ => return None,
             };
         let _ = title_owned;
-        let elf_bytes = self.find_archive_elf(elf_name)?;
+        let elf_bytes = self.load_elf_bytes(elf_name)?;
 
         // 1. Create the client's dedicated CapEndpoint + ring pair and stage LaunchBlock into slab slot 15.
         let stage_res = {
@@ -1903,7 +1957,7 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
         };
         let Ok((dom_cap, dom_id)) = spawn_res else {
             let ud_q = self.alloc_ud();
@@ -2629,6 +2683,7 @@ impl InitShellHost {
         }
 
         if let Some((mut session_svc, dom_cap, db_cap)) = self.session_svc.take() {
+            self.active_session = None;
             {
                 let sys = self.sys.as_mut().expect("SystemRing missing");
                 let _ = session_svc.shutdown(sys);

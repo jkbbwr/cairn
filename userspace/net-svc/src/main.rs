@@ -15,6 +15,7 @@
 
 extern crate alloc;
 
+mod dns_bridge;
 mod mq;
 
 use alloc::collections::VecDeque;
@@ -48,6 +49,7 @@ use cairn_svc::{
     UDP_RECV_HEADER_SIZE, UdpRecvHeader, net_op,
 };
 
+use dns_bridge::{DEFAULT_UPSTREAM_DNS_TTL_SECS, DnsCacheBridge};
 use mq::{NetSvcDevice, QueueStats};
 
 #[global_allocator]
@@ -82,6 +84,9 @@ fn write_describe(
     info: &NetInfo,
     ipv6_info: &NetIpv6Info,
     qstats: &QueueStats,
+    dns_hits: u64,
+    dns_misses: u64,
+    dns_remote: bool,
     requests_served: u64,
 ) -> usize {
     let mut w = TextWriter::new(dst);
@@ -116,6 +121,16 @@ fn write_describe(
         w.write_str("=");
         w.write_u64(qstats.tx_packets[q]);
     }
+    w.write_str("\ndns_backend          : ");
+    w.write_str(if dns_remote {
+        "dns-svc (cairn.dns.v1)"
+    } else {
+        "embedded (DnsEngine)"
+    });
+    w.write_str("\ndns_cache_hits       : ");
+    w.write_u64(dns_hits);
+    w.write_str("\ndns_cache_misses     : ");
+    w.write_u64(dns_misses);
     w.write_str("\nrequests : ");
     w.write_u64(requests_served);
     w.write_str("\n");
@@ -477,6 +492,7 @@ fn sync_readiness_pages(
 
 struct NetState {
     stack: Option<NetStack<NetSvcDevice>>,
+    dns_bridge: DnsCacheBridge,
     router: NetAcceptRouter,
     supervisor_policy: NetPolicy,
     client_policies: [NetPolicy; MAX_NET_CLIENTS],
@@ -994,8 +1010,17 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
     }
 
+    let local_v4 = stack
+        .as_ref()
+        .map(|net| net.config().ip.octets())
+        .unwrap_or([10, 0, 2, 15]);
+    let local_v6 = stack.as_ref().map(|net| net.ipv6_link_local().octets());
+    let mut dns_bridge = DnsCacheBridge::new(local_v4, local_v6);
+    dns_bridge.probe_and_attach(&boot, &mut sys, &mut next_ud);
+
     let mut state = NetState {
         stack,
+        dns_bridge,
         router: NetAcceptRouter::new(),
         supervisor_policy: NetPolicy::full(),
         client_policies: [NetPolicy::full(); MAX_NET_CLIENTS],
@@ -1280,14 +1305,42 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                         .map(String::from);
                     let _ = srv.release_slot(sqe.slot_idx);
 
-                    let res = match (st.stack.as_mut(), host_opt) {
-                        (Some(net), Some(host)) => {
-                            match net.dns_resolve(server_ip, &host, DEFAULT_NET_POLLS, yield_vcore) {
-                                Ok(ip) => ip.to_u32() as i64,
-                                Err(e) => e,
+                    let res = match host_opt {
+                        Some(host) => {
+                            let now_ns = monotonic_ns(st.vdso_va, sys, &mut st.next_ud).unwrap_or(0);
+                            // 1. Consult DnsCacheBridge (dns-svc / embedded hosts + TTL cache) FIRST.
+                            if let Some(cached_ip) = st.dns_bridge.lookup_a(sys, &host, now_ns) {
+                                Ipv4Addr(cached_ip).to_u32() as i64
+                            } else {
+                                // 2. Cache miss -> perform upstream DNS lookup via cairn-net.
+                                match st.stack.as_mut() {
+                                    Some(net) => match net.dns_resolve(
+                                        server_ip,
+                                        &host,
+                                        DEFAULT_NET_POLLS,
+                                        yield_vcore,
+                                    ) {
+                                        Ok(ip) => {
+                                            // 3. Writeback answer into DnsCacheBridge with TTL.
+                                            let write_ns =
+                                                monotonic_ns(st.vdso_va, sys, &mut st.next_ud)
+                                                    .unwrap_or(now_ns);
+                                            st.dns_bridge.insert_a(
+                                                sys,
+                                                &host,
+                                                ip.octets(),
+                                                DEFAULT_UPSTREAM_DNS_TTL_SECS,
+                                                write_ns,
+                                            );
+                                            ip.to_u32() as i64
+                                        }
+                                        Err(e) => e,
+                                    },
+                                    None => errno::ERR_INVAL,
+                                }
                             }
                         }
-                        _ => errno::ERR_INVAL,
+                        None => errno::ERR_INVAL,
                     };
                     Cqe::simple(sqe.user_data, res, 0)
                 }
@@ -1326,23 +1379,56 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                         .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
                         .and_then(|b| core::str::from_utf8(b).ok())
                         .map(String::from);
-                    let res = match (st.stack.as_mut(), host_opt) {
-                        (Some(net), Some(host)) => match net.dns_resolve_aaaa(
-                            server_ip,
-                            &host,
-                            DEFAULT_NET_POLLS,
-                            yield_vcore,
-                        ) {
-                            Ok(v6) => match srv.slab_mut().slot_slice_mut(sqe.slot_idx, 0, 16) {
-                                Some(dst) => {
-                                    dst.copy_from_slice(&v6.octets());
-                                    16
+                    let res = match host_opt {
+                        Some(host) => {
+                            let now_ns = monotonic_ns(st.vdso_va, sys, &mut st.next_ud).unwrap_or(0);
+                            // 1. Consult DnsCacheBridge (dns-svc / embedded hosts + TTL cache) FIRST.
+                            let resolved_v6 = if let Some(cached_v6) =
+                                st.dns_bridge.lookup_aaaa(sys, &host, now_ns)
+                            {
+                                Ok(cached_v6)
+                            } else {
+                                // 2. Cache miss -> perform upstream AAAA lookup via cairn-net.
+                                match st.stack.as_mut() {
+                                    Some(net) => match net.dns_resolve_aaaa(
+                                        server_ip,
+                                        &host,
+                                        DEFAULT_NET_POLLS,
+                                        yield_vcore,
+                                    ) {
+                                        Ok(v6) => {
+                                            // 3. Writeback answer into DnsCacheBridge with TTL.
+                                            let write_ns =
+                                                monotonic_ns(st.vdso_va, sys, &mut st.next_ud)
+                                                    .unwrap_or(now_ns);
+                                            st.dns_bridge.insert_aaaa(
+                                                sys,
+                                                &host,
+                                                v6.octets(),
+                                                DEFAULT_UPSTREAM_DNS_TTL_SECS,
+                                                write_ns,
+                                            );
+                                            Ok(v6.octets())
+                                        }
+                                        Err(e) => Err(e),
+                                    },
+                                    None => Err(errno::ERR_INVAL),
                                 }
-                                None => errno::ERR_INVAL,
-                            },
-                            Err(e) => e,
-                        },
-                        _ => errno::ERR_INVAL,
+                            };
+                            match resolved_v6 {
+                                Ok(v6_bytes) => {
+                                    match srv.slab_mut().slot_slice_mut(sqe.slot_idx, 0, 16) {
+                                        Some(dst) => {
+                                            dst.copy_from_slice(&v6_bytes);
+                                            16
+                                        }
+                                        None => errno::ERR_INVAL,
+                                    }
+                                }
+                                Err(e) => e,
+                            }
+                        }
+                        None => errno::ERR_INVAL,
                     };
                     let _ = srv.release_slot(sqe.slot_idx);
                     Cqe::slab(
@@ -1403,21 +1489,54 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                 } else if !policy.allows_dns() {
                                     Err(errno::ERR_PERM)
                                 } else if (policy.flags & NET_CAP_IPV4) != 0 {
-                                    net.dns_resolve(
-                                        Ipv4Addr::QEMU_DNS,
-                                        host,
-                                        DEFAULT_NET_POLLS,
-                                        yield_vcore,
-                                    )
-                                    .map(|v4| IpAddr::V4(v4.octets()))
+                                    let now_ns =
+                                        monotonic_ns(st.vdso_va, sys, &mut st.next_ud).unwrap_or(0);
+                                    if let Some(cached) = st.dns_bridge.lookup_a(sys, host, now_ns)
+                                    {
+                                        Ok(IpAddr::V4(cached))
+                                    } else {
+                                        net.dns_resolve(
+                                            Ipv4Addr::QEMU_DNS,
+                                            host,
+                                            DEFAULT_NET_POLLS,
+                                            yield_vcore,
+                                        )
+                                        .map(|v4| {
+                                            st.dns_bridge.insert_a(
+                                                sys,
+                                                host,
+                                                v4.octets(),
+                                                DEFAULT_UPSTREAM_DNS_TTL_SECS,
+                                                now_ns,
+                                            );
+                                            IpAddr::V4(v4.octets())
+                                        })
+                                    }
                                 } else if (policy.flags & NET_CAP_IPV6) != 0 {
-                                    net.dns_resolve_aaaa(
-                                        IpAddr::V4(Ipv4Addr::QEMU_DNS.octets()),
-                                        host,
-                                        DEFAULT_NET_POLLS,
-                                        yield_vcore,
-                                    )
-                                    .map(|v6| IpAddr::V6(v6.octets()))
+                                    let now_ns =
+                                        monotonic_ns(st.vdso_va, sys, &mut st.next_ud).unwrap_or(0);
+                                    if let Some(cached) =
+                                        st.dns_bridge.lookup_aaaa(sys, host, now_ns)
+                                    {
+                                        Ok(IpAddr::V6(cached))
+                                    } else {
+                                        net.dns_resolve_aaaa(
+                                            IpAddr::V4(Ipv4Addr::QEMU_DNS.octets()),
+                                            host,
+                                            DEFAULT_NET_POLLS,
+                                            yield_vcore,
+                                        )
+                                        .map(|v6| {
+                                            st.dns_bridge.insert_aaaa(
+                                                sys,
+                                                host,
+                                                v6.octets(),
+                                                DEFAULT_UPSTREAM_DNS_TTL_SECS,
+                                                now_ns,
+                                            );
+                                            IpAddr::V6(v6.octets())
+                                        })
+                                    }
                                 } else {
                                     Err(errno::ERR_PERM)
                                 };
@@ -2207,9 +2326,21 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 let info = current_net_info(st.stack.as_ref());
                 let ipv6_info = current_ipv6_info(st.stack.as_ref());
                 let qstats = current_queue_stats(st.stack.as_ref());
+                let dns_hits = st.dns_bridge.hits();
+                let dns_misses = st.dns_bridge.misses();
+                let dns_remote = st.dns_bridge.has_remote();
                 let reqs = st.requests_served;
                 srv.handle_describe(&sqe, err, DESCRIBE_MAX_LEN, |dst| {
-                    write_describe(dst, &info, &ipv6_info, &qstats, reqs)
+                    write_describe(
+                        dst,
+                        &info,
+                        &ipv6_info,
+                        &qstats,
+                        dns_hits,
+                        dns_misses,
+                        dns_remote,
+                        reqs,
+                    )
                 })
             }
 

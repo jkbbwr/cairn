@@ -1,6 +1,6 @@
 #![no_std]
 #![no_main]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! Cairn OS standalone capability-sandboxed async HTTP/1.1 server (`httpd`).
 //!
@@ -36,7 +36,7 @@ use crate::http::{
 };
 use crate::tls::{AsyncHttpStream, AsyncTlsServerStream, HttpBufReader, TlsServerConfig};
 
-const USAGE: &str = "usage: httpd [port] [--once|-1] [--quiet|-q] [--workers N] [--bench-local] [--profile] [--root <dir>] [--allow-upload] [--tls] [--cert <store_obj>] [--key <store_obj>]";
+const USAGE: &str = "usage: httpd [port] [--once|-1] [--quiet|-q] [--workers N] [--bench-local] [--profile] [--root <dir>] [--allow-upload] [--tls] [--cert <store_obj>] [--key <store_obj>] [--vault-key <key_id>]";
 const KEEPALIVE_TIMEOUT_NS: u64 = KEEPALIVE_TIMEOUT_SECS * 1_000_000_000;
 const MAX_WORKERS: usize = 4;
 
@@ -715,6 +715,7 @@ fn main() -> cairn::Result<()> {
     let mut tls_enabled = false;
     let mut cert_obj: Option<String> = None;
     let mut key_obj: Option<String> = None;
+    let mut vault_key: Option<String> = None;
 
     let args = env::args();
     let mut i = 0;
@@ -765,6 +766,32 @@ fn main() -> cairn::Result<()> {
                     return Err(Error::exit_with(1, format!("httpd: empty --key name ({USAGE})")));
                 }
                 key_obj = Some(String::from(obj));
+            }
+            "--vault-key" => {
+                i += 1;
+                let id = args.get(i).ok_or_else(|| {
+                    Error::exit_with(
+                        1,
+                        format!("httpd: --vault-key requires a vault key ID or name ({USAGE})"),
+                    )
+                })?;
+                if id.is_empty() {
+                    return Err(Error::exit_with(
+                        1,
+                        format!("httpd: empty --vault-key selector ({USAGE})"),
+                    ));
+                }
+                vault_key = Some(id.clone());
+            }
+            other if other.starts_with("--vault-key=") => {
+                let id = &other["--vault-key=".len()..];
+                if id.is_empty() {
+                    return Err(Error::exit_with(
+                        1,
+                        format!("httpd: empty --vault-key selector ({USAGE})"),
+                    ));
+                }
+                vault_key = Some(String::from(id));
             }
             "--workers" | "-w" => {
                 i += 1;
@@ -821,8 +848,19 @@ fn main() -> cairn::Result<()> {
         i += 1;
     }
 
-    let tls = if tls_enabled {
-        let (cfg, source) = TlsServerConfig::load_or_generate(cert_obj.as_deref(), key_obj.as_deref())?;
+    if vault_key.is_some() && key_obj.is_some() {
+        return Err(Error::exit_with(
+            1,
+            format!("httpd: --vault-key and --key are mutually exclusive ({USAGE})"),
+        ));
+    }
+
+    let tls = if tls_enabled || vault_key.is_some() {
+        let (cfg, source) = TlsServerConfig::load_or_generate(
+            cert_obj.as_deref(),
+            key_obj.as_deref(),
+            vault_key.as_deref(),
+        )?;
         println!("httpd: TLS 1.3 enabled (Ed25519, {source})");
         io::flush();
         Some(cfg)

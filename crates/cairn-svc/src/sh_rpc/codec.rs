@@ -208,6 +208,81 @@ pub mod sh_op {
     /// Completion: `Cqe::slab(ud, byte_len, 0, slab_slot, slab_gen, SH_RESP_SLOT_IDX, present)`
     /// where `present == 1` (`cqe.slab_extra() != 0`) when present and `0` when absent.
     pub const BOOT_TREE_SOURCE: u16 = 31;
+
+    /// Read payload bytes of a `cairn-store` object by its unique `ObjId` (`args[0] = id`,
+    /// `args[1] = max_resp`, `args[2] = byte_offset`) into slab slot 1.
+    ///
+    /// Completion: `Cqe::slab(ud, copied_bytes, 0, slab_slot, slab_gen, SH_RESP_SLOT_IDX, total_len)`.
+    pub const STORE_GET_BY_ID: u16 = 32;
+
+    /// List active `fs-svc` mounts as formatted UTF-8 text into slab slot 1 (`sqe.len = max_resp`).
+    pub const FS_LIST_MOUNTS: u16 = 33;
+
+    /// Verify `log-svc` SHA-256 hash-chained audit trail, returning UTF-8 summary in slab slot 1.
+    pub const AUDIT_VERIFY: u16 = 34;
+
+    /// Read up to `args[0]` recent audit records from `log-svc` as UTF-8 text into slab slot 1.
+    pub const AUDIT_TAIL: u16 = 35;
+
+    /// Query `time-svc` wall-clock offset, slew rate, and timezone as UTF-8 text in slab slot 1.
+    pub const TIME_STATUS: u16 = 36;
+
+    /// List active capability sessions from `session-svc` as UTF-8 text in slab slot 1.
+    pub const SESSION_LIST: u16 = 37;
+
+    /// Describe the current principal and active session from `session-svc` in slab slot 1.
+    pub const SESSION_WHO: u16 = 38;
+
+    /// Lock the current capability session via `session-svc`, returning status text in slab slot 1.
+    pub const SESSION_LOCK: u16 = 39;
+
+    /// Switch the active `session-svc` space scope (`space: str16` in slot 0, `args[0] = max_resp`),
+    /// returning status text in slab slot 1.
+    pub const SESSION_SET_SPACE: u16 = 40;
+
+    /// Query `dns-svc` LRU cache statistics as UTF-8 text in slab slot 1.
+    pub const DNS_STATS: u16 = 41;
+
+    /// List local static host overrides managed by `dns-svc` as UTF-8 text in slab slot 1.
+    pub const DNS_HOSTS: u16 = 42;
+
+    /// List PCI/USB/Platform/VirtIO hardware topology from `dev-svc` as UTF-8 text in slab slot 1.
+    pub const DEV_LIST: u16 = 43;
+
+    /// Read recent hotplug events from `dev-svc` as UTF-8 text in slab slot 1.
+    pub const DEV_EVENTS: u16 = 44;
+
+    /// Query AC/battery/thermal/power state from `dev-svc` as UTF-8 text in slab slot 1.
+    pub const DEV_POWER: u16 = 45;
+
+    /// List captured post-mortem crash dumps from `crash-svc` as UTF-8 text in slab slot 1.
+    pub const CRASH_LIST: u16 = 46;
+
+    /// Read a detailed relative-PC crash dump for `args[0] = crash_id` from `crash-svc` in slot 1.
+    pub const CRASH_SHOW: u16 = 47;
+
+    // --- Admin-Gated Opcodes (Always rejected with `ERR_PERM` on User-tier `cairn.sh.v1`) ---
+
+    /// Admin-only mount operation (rejected with `ERR_PERM` for `TrustTier::User`).
+    pub const FS_MOUNT: u16 = 48;
+
+    /// Admin-only unmount operation (rejected with `ERR_PERM` for `TrustTier::User`).
+    pub const FS_UMOUNT: u16 = 49;
+
+    /// Admin-only audit log rotation (rejected with `ERR_PERM` for `TrustTier::User`).
+    pub const AUDIT_ROTATE: u16 = 50;
+
+    /// Admin-only timezone configuration (rejected with `ERR_PERM` for `TrustTier::User`).
+    pub const TIME_SET_TZ: u16 = 51;
+
+    /// Admin-only static DNS host mutation (rejected with `ERR_PERM` for `TrustTier::User`).
+    pub const DNS_ADD_HOST: u16 = 52;
+
+    /// Admin-only DNS cache flush (rejected with `ERR_PERM` for `TrustTier::User`).
+    pub const DNS_FLUSH: u16 = 53;
+
+    /// Admin-only crash dump clearing (rejected with `ERR_PERM` for `TrustTier::User`).
+    pub const CRASH_CLEAR: u16 = 54;
 }
 
 /// Fixed 32-byte non-privileged system summary returned by [`sh_op::SYS_INFO`].

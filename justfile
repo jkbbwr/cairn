@@ -22,13 +22,13 @@ test-qemu-direct arch="all":
 build-libc arch="all":
     ./scripts/build-libc.sh {{arch}}
 
-# Launch interactive fish-like cairn-sh in QEMU (arch: aarch64 | x86_64 | riscv64)
-shell arch="aarch64":
-    ./scripts/run-shell.sh {{arch}}
+# Launch interactive fish-like cairn-sh in QEMU (arch: aarch64 | x86_64 | riscv64; optional --reseed)
+shell arch="aarch64" *ARGS:
+    ./scripts/run-shell.sh {{arch}} {{ARGS}}
 
-# Launch interactive graphical Cairn OS (VirtIO-GPU + VirtIO-Input + serial) in QEMU
-gui arch="aarch64":
-    ./scripts/run-gui.sh {{arch}}
+# Launch interactive graphical Cairn OS (VirtIO-GPU + VirtIO-Input + serial) in QEMU (optional --reseed)
+gui arch="aarch64" *ARGS:
+    ./scripts/run-gui.sh {{arch}} {{ARGS}}
 
 # Run apples-to-apples Host vs Cairn L0/L1/L2 benchmarks (HVF native speed on Apple Silicon)
 bench:
@@ -85,6 +85,58 @@ build arch="aarch64":
         exit 1
         ;;
     esac
+
+# Build kernel + all userspace ELFs with the slim size-optimized profile (`cairn-slim`)
+build-slim arch="aarch64":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{arch}}" in
+      aarch64) TARGET="aarch64-unknown-none" ;;
+      x86_64)  TARGET="x86_64-unknown-none" ;;
+      riscv64) TARGET="riscv64gc-unknown-none-elf" ;;
+      *)
+        echo "Unsupported arch: {{arch}} (expected aarch64 | x86_64 | riscv64)" >&2
+        exit 1
+        ;;
+    esac
+    RUSTFLAGS="-C relocation-model=pic" cargo build --profile cairn-slim -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-broker-svc -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig -p cairn-tar -p cairn-hexdump -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-fs-svc -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-fb-svc -p cairn-term -p cairn-linux-emu -p cairn-bench --target "$TARGET"
+
+# Build slim Stage-2 binaries and seed them into build/store-<arch>.img via cairn-store-seed
+seed-store arch="aarch64" *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{arch}}" in
+      aarch64) TARGET="aarch64-unknown-none" ;;
+      x86_64)  TARGET="x86_64-unknown-none" ;;
+      riscv64) TARGET="riscv64gc-unknown-none-elf" ;;
+      *)
+        echo "Unsupported arch: {{arch}} (expected aarch64 | x86_64 | riscv64)" >&2
+        exit 1
+        ;;
+    esac
+    RUSTFLAGS="-C relocation-model=pic" cargo build --profile cairn-slim -p cairn-net-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-httpd -p cairn-sshd -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig -p cairn-tar -p cairn-hexdump -p cairn-sh-bin -p cairn-edit -p cairn-top -p cairn-dmesg -p cairn-lspci -p cairn-stone -p cairn-bench -p cairn-term -p cairn-fb-svc -p cairn-linux-emu --target "$TARGET"
+    ./scripts/build-sdk-examples.sh "{{arch}}"
+    ./scripts/build-micropython.sh "{{arch}}"
+    ./scripts/build-linux-guest.sh "{{arch}}"
+    cargo build --quiet --release --manifest-path tools/cairn-store-seed/Cargo.toml
+    BIN_DIR="target/$TARGET/cairn-slim"
+    STAGE2_STAGE="build/stage2-stage-{{arch}}"
+    STORE_IMG="build/store-{{arch}}.img"
+    rm -rf "$STAGE2_STAGE"
+    mkdir -p "$STAGE2_STAGE" build
+    for prog in \
+      net-svc vault-svc pty-svc usb-svc hid-svc time-svc log-svc session-svc \
+      crash-svc dns-svc dev-svc httpd sshd ssh curl nc dig tar hexdump sh \
+      edit top dmesg lspci stone bench term fb-svc linux-emu; do
+      cp "$BIN_DIR/$prog" "$STAGE2_STAGE/$prog"
+    done
+    cp "build/sdk-bins-{{arch}}/hello-c.elf" "$STAGE2_STAGE/hello-c"
+    cp "build/sdk-bins-{{arch}}/hello-cpp.elf" "$STAGE2_STAGE/hello-cpp"
+    cp "build/sdk-bins-{{arch}}/hello-zig.elf" "$STAGE2_STAGE/hello-zig"
+    cp "build/sdk-bins-{{arch}}/python.elf" "$STAGE2_STAGE/python"
+    cp "build/linux-guest-{{arch}}/hello-linux.elf" "$STAGE2_STAGE/hello-linux"
+    ./tools/cairn-store-seed/target/release/cairn-store-seed pack "$STORE_IMG" --size-mb "${CAIRN_STORE_MB:-32}" {{ARGS}} "$STAGE2_STAGE"
+    ./tools/cairn-store-seed/target/release/cairn-store-seed list "$STORE_IMG"
 
 # Build kernel + all userspace ELFs for all 3 architectures
 build-all: (build "aarch64") (build "x86_64") (build "riscv64")

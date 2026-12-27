@@ -5,6 +5,8 @@ use alloc::vec::Vec;
 
 use cairn_sh::ShellHost;
 use cairn_std::{SpawnConfig, spawn_elf_from_bytes};
+use cairn_svc::crash::crash_fault;
+use cairn_svc::log_svc::AuditKind;
 use cairn_test::{
     CapId, domain_state, sqe_cap_revoke, sqe_flags, sqe_inspect_domain, sqe_quota_split,
 };
@@ -12,13 +14,14 @@ use cairn_test::{
 use super::RestartPolicy;
 use super::rings::unmap_peer_ring;
 use super::services::detach_usb_direct_client;
+use crate::proc_host::{INSPECT_QUERY_ENTRY_VA, compute_load_bias, inspect_domain_field};
 use crate::sh_host::InitShellHost;
 use crate::{
     BROKER_RING_VA, CAP_CRASH_SVC_QUOTA, CAP_DEV_SVC_QUOTA, CAP_DNS_SVC_QUOTA, CAP_FB_SVC_QUOTA,
     CAP_FS_SVC_QUOTA, CAP_HID_SVC_QUOTA, CAP_LOG_SVC_QUOTA, CAP_PTY_SVC_QUOTA,
     CAP_SESSION_SVC_QUOTA, CAP_SHELL_BROKER_QUOTA, CAP_SHELL_NET_QUOTA, CAP_SHELL_STORE_QUOTA,
     CAP_SHELL_TTY_QUOTA, CAP_TIME_SVC_QUOTA, CAP_USB_SVC_QUOTA, CAP_VAULT_SVC_QUOTA,
-    CHILD_DOMAIN_QUOTA_BYTES, CRASH_SVC_RING_VA, DEV_SVC_RING_VA, DNS_SVC_RING_VA, FB_SVC_RING_VA,
+    CRASH_SVC_RING_VA, DEV_SVC_RING_VA, DNS_SVC_RING_VA, FB_SVC_RING_VA,
     FS_SVC_RING_VA, LOG_SVC_RING_VA, NET_SVC_RING_VA, PTY_SVC_RING_VA, SESSION_SVC_RING_VA,
     STORE_SVC_RING_VA, TIME_SVC_RING_VA, TTY_SVC_RING_VA, USB_SVC_RING_VA, VAULT_SVC_RING_VA,
 };
@@ -47,6 +50,7 @@ impl InitShellHost {
             let (
                 alias,
                 dead_cap,
+                dead_dom_id,
                 tier,
                 old_quota_cap,
                 elf_name,
@@ -64,10 +68,11 @@ impl InitShellHost {
                 (
                     d.alias.clone(),
                     d.cap_id,
+                    d.domain_id,
                     d.trust_tier,
                     d.quota_cap,
                     elf.clone(),
-                    d.quota_bytes.max(CHILD_DOMAIN_QUOTA_BYTES),
+                    d.quota_bytes.max(4 * 1024 * 1024),
                     d.restart_policy,
                     d.restarts,
                     d.max_restarts,
@@ -81,6 +86,24 @@ impl InitShellHost {
             };
             if !policy.should_restart_for_state(state) {
                 continue;
+            }
+
+            if state == domain_state::FAULTED && alias != "crash0" && alias != "crash-svc" {
+                let runtime_entry = {
+                    let sys = self.sys.as_mut().expect("SystemRing missing");
+                    inspect_domain_field(sys, &mut self.next_ud, dead_cap, INSPECT_QUERY_ENTRY_VA)
+                };
+                let load_bias = self
+                    .load_elf_bytes(&elf_name)
+                    .map(|bytes| compute_load_bias(&bytes, runtime_entry))
+                    .unwrap_or(0);
+                self.record_domain_crash(
+                    dead_cap,
+                    dead_dom_id,
+                    &alias,
+                    load_bias,
+                    crash_fault::PAGE_FAULT,
+                );
             }
 
             let attempt = restarts.saturating_add(1);
@@ -455,6 +478,7 @@ impl InitShellHost {
                     self.spawn_log_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_LOG_SVC_QUOTA)))
                 } else if alias == "session0" || alias == "session-svc" {
+                    self.active_session = None;
                     if let Some((_, old_dom, old_db)) = self.session_svc.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
@@ -578,7 +602,7 @@ impl InitShellHost {
                         let ud_q = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(qcap, sqe_flags::FORCE_CASCADE, ud_q));
                     }
-                    let elf_bytes = self.find_archive_elf(&elf_name);
+                    let elf_bytes = self.load_elf_bytes(&elf_name);
                     let quota_slot = old_quota_cap.or_else(|| self.alloc_shell_quota_slot().ok());
                     match (elf_bytes, quota_slot) {
                         (Some(bytes), Some(qslot)) => {
@@ -595,7 +619,7 @@ impl InitShellHost {
                                 let cfg = SpawnConfig::standalone(qslot, tier);
                                 let spawn_res = {
                                     let sys = self.sys.as_mut().expect("SystemRing missing");
-                                    spawn_elf_from_bytes(sys, bytes, cfg, &mut self.next_ud)
+                                    spawn_elf_from_bytes(sys, &bytes, cfg, &mut self.next_ud)
                                 };
                                 match spawn_res {
                                     Ok((cap, dom_id)) => Some((cap, dom_id, Some(qslot))),
@@ -624,6 +648,11 @@ impl InitShellHost {
                     entry.quota_cap = new_quota_cap;
                     entry.restarts = attempt;
                 }
+                self.record_audit_event(
+                    AuditKind::ServiceRestart,
+                    &alias,
+                    &format!("restarted '{alias}' (attempt {attempt}/{max_restarts}, new_dom={new_dom_id})"),
+                );
                 self.write_str(&format!(
                     "[supervisor] restarted '{alias}' (attempt {attempt}/{max_restarts})\r\n"
                 ));

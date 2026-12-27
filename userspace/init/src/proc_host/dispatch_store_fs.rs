@@ -46,6 +46,7 @@ pub(super) fn dispatch_store_fs_sqe<IO: ProcIo>(
     if let Some(req) = required_store_fs_cap(sqe.opcode)
         && !caps.contains(req)
     {
+        io.on_cap_denied(sys, next_ud, sqe.opcode, req);
         return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
     }
     match sqe.opcode {

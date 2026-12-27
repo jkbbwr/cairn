@@ -146,6 +146,7 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
             let dst_max = sqe.args[1] as u32;
             let byte_offset = sqe.args[2] as usize;
             if !caps.contains(req_cap) {
+                io.on_cap_denied(sys, next_ud, sqe.opcode, req_cap);
                 Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
             } else if sqe.slab_slot != expected_slab_slot
                 || sqe.slab_gen != expected_slab_gen
@@ -227,6 +228,7 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
             let at_offset = (write_mode & 2) != 0;
             let byte_offset = sqe.args[3] as usize;
             if !caps.contains(req_cap) {
+                io.on_cap_denied(sys, next_ud, sqe.opcode, req_cap);
                 Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
             } else if sqe.slab_slot != expected_slab_slot
                 || sqe.slab_gen != expected_slab_gen
@@ -307,6 +309,7 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
             let dst_slot = sqe.args[0] as u32;
             let dst_max = (sqe.args[1] as usize).min(slab.slot_size() as usize);
             if !caps.contains(ProcCaps::SYS_INSPECT) {
+                io.on_cap_denied(sys, next_ud, sqe.opcode, ProcCaps::SYS_INSPECT);
                 Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
             } else if sqe.slab_slot != expected_slab_slot
                 || sqe.slab_gen != expected_slab_gen
@@ -354,6 +357,7 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
 
         proc_op::REVOKE_DOMAIN => {
             if !caps.contains(ProcCaps::SYS_INSPECT) {
+                io.on_cap_denied(sys, next_ud, sqe.opcode, ProcCaps::SYS_INSPECT);
                 Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
             } else {
                 let target_cap = CapId(sqe.args[0] as u32);
@@ -366,6 +370,7 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
 
         proc_op::LIFECYCLE_POST => {
             if !caps.contains(ProcCaps::SYS_INSPECT) {
+                io.on_cap_denied(sys, next_ud, sqe.opcode, ProcCaps::SYS_INSPECT);
                 Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
             } else {
                 let target_cap = CapId(sqe.args[0] as u32);
@@ -384,6 +389,7 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
 
         proc_op::NET_OPEN_CHANNEL => {
             if !caps.contains(ProcCaps::NET) {
+                io.on_cap_denied(sys, next_ud, sqe.opcode, ProcCaps::NET);
                 Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
             } else {
                 Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0)
@@ -436,6 +442,7 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
             let dst_slot = sqe.args[0] as u32;
             let dst_max = (sqe.args[1] as usize).min(slab.slot_size() as usize);
             if !caps.contains(ProcCaps::PROC_SPAWN) {
+                io.on_cap_denied(sys, next_ud, sqe.opcode, ProcCaps::PROC_SPAWN);
                 Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
             } else if sqe.slab_slot != expected_slab_slot
                 || sqe.slab_gen != expected_slab_gen

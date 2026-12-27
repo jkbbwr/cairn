@@ -231,6 +231,18 @@ pub mod fb_op {
     ///
     /// Completion: `Cqe::slab(ud, bytes_written as i64, 0, slab_slot, slab_gen, slot_idx, 0)`.
     pub const QUERY_DOMAINS: u16 = 22;
+
+    /// System-gated: inject a batch of packed 16-byte [`FbInputEvent`](super::FbInputEvent)
+    /// records from an isolated input driver (`hid-svc`) in shared `BufferSlab` slot 0:
+    /// - `args[0]`: `count: u32` (number of packed 16-byte events in the slab slice)
+    /// - `len`: `count * FB_INPUT_EVENT_SIZE`
+    ///
+    /// Strictly gated to `TrustTier::System` / bootstrap supervisor channels (`ERR_PERM` for
+    /// `User`/`Untrusted` clients). Every decoded event is fed directly into the compositor's
+    /// input pipeline (cursor update, focus click, SAK `Ctrl+]` toggle, focused delivery).
+    ///
+    /// Completion: `Cqe::slab(ud, accepted_count as i64, 0, slab_slot, slab_gen, slot_idx, 0)`.
+    pub const INJECT_INPUT: u16 = 23;
 }
 
 /// Application identifiers for [`fb_op::SPAWN_APP`] and [`fb_op::POLL_SPAWN_REQ`].
@@ -1698,6 +1710,64 @@ impl FbServiceClient {
         Ok(decode_fb_domain_records(src, out))
     }
 
+    /// System-gated: injects a batch of packed 16-byte [`FbInputEvent`] records into
+    /// `fb-svc`'s live compositor input pipeline via [`fb_op::INJECT_INPUT`] over shared
+    /// `BufferSlab` slot 0, chunking automatically if `events` exceeds one slab slot.
+    ///
+    /// Returns the total number of events accepted by `fb-svc`.
+    pub fn inject_input(
+        &mut self,
+        sys: &mut SystemRing,
+        events: &[FbInputEvent],
+    ) -> Result<u32, i64> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        let max_per_batch = slot_size / FB_INPUT_EVENT_SIZE;
+        if max_per_batch == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let mut total_accepted: u32 = 0;
+        for chunk in events.chunks(max_per_batch) {
+            let chunk_bytes = chunk.len() * FB_INPUT_EVENT_SIZE;
+            let encoded_len = {
+                let dst = self
+                    .rpc
+                    .slab_mut()
+                    .slot_slice_mut(
+                        DEFAULT_IO_SLOT_IDX,
+                        DEFAULT_IO_SLAB_OFFSET,
+                        chunk_bytes as u32,
+                    )
+                    .ok_or(errno::ERR_INVAL)?;
+                encode_fb_input_events(chunk, dst)
+            };
+            let count = (encoded_len / FB_INPUT_EVENT_SIZE) as u32;
+            if count == 0 {
+                return Err(errno::ERR_INVAL);
+            }
+
+            let ud = self.rpc.next_user_data();
+            let sqe = self.rpc.slab_sqe(
+                fb_op::INJECT_INPUT,
+                ud,
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                encoded_len as u32,
+                [count as u64, 0, 0, 0],
+            );
+            let cqe = self.rpc.submit_sqe(sys, sqe)?;
+            if cqe.result < 0 {
+                return Err(cqe.result);
+            }
+            self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+            total_accepted = total_accepted.saturating_add(cqe.result as u32);
+        }
+        Ok(total_accepted)
+    }
+
     /// Queries the service's universal self-description (`SVC_OP_DESCRIBE`) into `out`,
     /// returning the number of UTF-8 bytes written.
     pub fn describe(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
@@ -2685,5 +2755,131 @@ mod tests {
         client.detach_client(&mut client_sys, 0).expect("detach 0");
         client.shutdown_service(&mut client_sys).expect("shutdown");
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn fb_inject_input_batch_roundtrip() {
+        let mut client_sys_backing = RingBacking::new();
+        let (client_sys_prod, _) = client_sys_backing.split();
+        let mut client_sys = SystemRing::new(client_sys_prod);
+
+        let mut srv_sys_backing = RingBacking::new();
+        let (srv_sys_prod, _) = srv_sys_backing.split();
+        let mut srv_sys = SystemRing::new(srv_sys_prod);
+
+        let mut peer_backing = RingBacking::new();
+        let (peer_prod, peer_cons) = peer_backing.split();
+
+        // Small 64-byte slots (4 events per slot) to exercise multi-chunk batching too.
+        const SMALL_SLOT_SIZE: u32 = 64;
+        let mut slab_mem =
+            vec![0u8; (SMALL_SLOT_SIZE * SLAB_SLOT_COUNT) as usize].into_boxed_slice();
+        let slab_base = slab_mem.as_mut_ptr() as usize;
+        let client_slab = unsafe {
+            SlabView::new(
+                slab_base as *mut u8,
+                SLAB_SLOT,
+                SLAB_GEN,
+                SMALL_SLOT_SIZE,
+                SLAB_SLOT_COUNT,
+            )
+        };
+
+        let received = Arc::new(Mutex::new(Vec::<FbInputEvent>::new()));
+        let recv_srv = Arc::clone(&received);
+        let batch_counts = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let counts_srv = Arc::clone(&batch_counts);
+
+        let server_thread = thread::spawn(move || {
+            let srv_slab = unsafe {
+                SlabView::new(
+                    slab_base as *mut u8,
+                    SLAB_SLOT,
+                    SLAB_GEN,
+                    SMALL_SLOT_SIZE,
+                    SLAB_SLOT_COUNT,
+                )
+            };
+            let bitmap = ActiveBitmap::new();
+            let mut server = RpcServer::new(peer_cons, srv_slab, CapId::INVALID, 1);
+            let mut st = ();
+
+            server.run_loop::<DEFAULT_MAX_BATCH, ()>(
+                &mut srv_sys,
+                &bitmap,
+                &mut st,
+                |_, _| {},
+                |_, _| {},
+                |sqe, slab, inflight| match sqe.opcode {
+                    fb_op::INJECT_INPUT => RpcServer::acquire_slab_range(slab, inflight, sqe, false),
+                    _ => errno::OK,
+                },
+                |op| op == fb_op::SHUTDOWN,
+                |_, srv, _sys, sqe, err| match sqe.opcode {
+                    fb_op::INJECT_INPUT => {
+                        let res = if err != errno::OK {
+                            err
+                        } else {
+                            let declared_count = sqe.args[0] as usize;
+                            let r = match srv
+                                .slab()
+                                .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            {
+                                Some(src)
+                                    if src.len() == declared_count * FB_INPUT_EVENT_SIZE =>
+                                {
+                                    let mut tmp = vec![FbInputEvent::default(); declared_count];
+                                    let n = decode_fb_input_events(src, &mut tmp);
+                                    recv_srv.lock().unwrap().extend_from_slice(&tmp[..n]);
+                                    counts_srv.lock().unwrap().push(n as u32);
+                                    n as i64
+                                }
+                                _ => errno::ERR_INVAL,
+                            };
+                            let _ = srv.release_slot(sqe.slot_idx);
+                            r
+                        };
+                        ServerAction::Reply(Cqe::slab(
+                            sqe.user_data,
+                            res,
+                            0,
+                            sqe.slab_slot,
+                            sqe.slab_gen,
+                            sqe.slot_idx,
+                            0,
+                        ))
+                    }
+                    fb_op::SHUTDOWN => {
+                        ServerAction::Shutdown(Cqe::simple(sqe.user_data, errno::OK, 0))
+                    }
+                    _ => ServerAction::Reply(Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0)),
+                },
+            );
+        });
+
+        let mut client = FbServiceClient::new(peer_prod, client_slab, CapId::INVALID);
+
+        // Empty slice is a zero-RPC no-op.
+        assert_eq!(client.inject_input(&mut client_sys, &[]), Ok(0));
+
+        // 6 events across 64-byte slots -> 2 RPC batches (4 + 2).
+        let batch = [
+            FbInputEvent::key(30, Some(b'a'), true, false, false, false),
+            FbInputEvent::key(30, Some(b'a'), false, false, false, false),
+            FbInputEvent::pointer_move(12345, 23456, true),
+            FbInputEvent::pointer_button(0, true),
+            FbInputEvent::pointer_scroll(-3),
+            FbInputEvent::sak_toggle(),
+        ];
+        let accepted = client
+            .inject_input(&mut client_sys, &batch)
+            .expect("inject_input batch");
+        assert_eq!(accepted, 6);
+
+        client.shutdown_service(&mut client_sys).expect("shutdown");
+        server_thread.join().unwrap();
+
+        assert_eq!(batch_counts.lock().unwrap().as_slice(), &[4, 2]);
+        assert_eq!(received.lock().unwrap().as_slice(), &batch);
     }
 }

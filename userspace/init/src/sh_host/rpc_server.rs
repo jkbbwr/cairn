@@ -643,6 +643,98 @@ impl InitShellHost {
                 };
                 (cqe, false)
             }
+            sh_op::STORE_GET_BY_ID => {
+                let id = sqe.args[0];
+                let max_resp = (sqe.args[1] as usize).min(slot_size);
+                let byte_offset = sqe.args[2] as usize;
+                let cqe = match self.store_get_by_id(id) {
+                    Ok(data) => {
+                        let slice = data.get(byte_offset..).unwrap_or(&[]);
+                        let total = data.len().min(u32::MAX as usize) as u32;
+                        reply_slab_extra(&slice[..slice.len().min(max_resp)], total)
+                    }
+                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::FS_LIST_MOUNTS
+            | sh_op::AUDIT_VERIFY
+            | sh_op::AUDIT_TAIL
+            | sh_op::TIME_STATUS
+            | sh_op::SESSION_LIST
+            | sh_op::SESSION_WHO
+            | sh_op::SESSION_LOCK
+            | sh_op::DNS_STATS
+            | sh_op::DNS_HOSTS
+            | sh_op::DEV_LIST
+            | sh_op::DEV_EVENTS
+            | sh_op::DEV_POWER
+            | sh_op::CRASH_LIST
+            | sh_op::CRASH_SHOW => {
+                let max_resp = (sqe.len as usize).min(slot_size);
+                let res = match sqe.opcode {
+                    sh_op::FS_LIST_MOUNTS => self.fs_list_mounts(),
+                    sh_op::AUDIT_VERIFY => self.audit_verify(),
+                    sh_op::AUDIT_TAIL => self.audit_tail((sqe.args[0] as usize).clamp(1, 500)),
+                    sh_op::TIME_STATUS => self.time_status(),
+                    sh_op::SESSION_LIST => self.session_list(),
+                    sh_op::SESSION_WHO => self.session_who(),
+                    sh_op::SESSION_LOCK => self.session_lock(),
+                    sh_op::DNS_STATS => self.dns_stats(),
+                    sh_op::DNS_HOSTS => self.dns_hosts(),
+                    sh_op::DEV_LIST => self.dev_list(),
+                    sh_op::DEV_EVENTS => self.dev_events(),
+                    sh_op::DEV_POWER => self.dev_power(),
+                    sh_op::CRASH_LIST => self.crash_list(),
+                    sh_op::CRASH_SHOW => self.crash_show(sqe.args[0]),
+                    _ => Err(errno::ERR_NOSYS),
+                };
+                let cqe = match res {
+                    Ok(text) => {
+                        let bytes = text.as_bytes();
+                        let mut len = bytes.len().min(max_resp);
+                        while len > 0 && !text.is_char_boundary(len) {
+                            len -= 1;
+                        }
+                        reply_slab(&bytes[..len])
+                    }
+                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::SESSION_SET_SPACE => {
+                let mut r = WireReader::new(&req_bytes);
+                let max_resp = (sqe.args[0] as usize).min(slot_size);
+                let cqe = match r.read_str16() {
+                    Some(space) => match self.session_set_space(space) {
+                        Ok(text) => {
+                            let bytes = text.as_bytes();
+                            let mut len = bytes.len().min(max_resp);
+                            while len > 0 && !text.is_char_boundary(len) {
+                                len -= 1;
+                            }
+                            reply_slab(&bytes[..len])
+                        }
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    },
+                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                };
+                (cqe, false)
+            }
+            sh_op::FS_MOUNT
+            | sh_op::FS_UMOUNT
+            | sh_op::AUDIT_ROTATE
+            | sh_op::TIME_SET_TZ
+            | sh_op::DNS_ADD_HOST
+            | sh_op::DNS_FLUSH
+            | sh_op::CRASH_CLEAR => {
+                self.record_audit_event(
+                    cairn_svc::log_svc::AuditKind::CapDenied,
+                    "sh",
+                    "User sh attempted Admin-gated sh_rpc operation",
+                );
+                (Cqe::simple(sqe.user_data, errno::ERR_PERM, 0), false)
+            }
             _ => (Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0), false),
         }
     }

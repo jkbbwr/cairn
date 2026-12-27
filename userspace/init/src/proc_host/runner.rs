@@ -18,17 +18,19 @@ use cairn_svc::{
     encode_launch_block_with_props, lifecycle_mailbox_from_slab, proc_op,
 };
 use cairn_test::{
-    CapId, Cqe, SlabView, Sqe, SystemRing, TrustTier, domain_state, errno, opcode, spawn_role,
-    sqe_cap_revoke, sqe_flags, sqe_inspect_domain, sqe_quota_split, sqe_sys_info, sys_info_query,
+    CapId, Cqe, FLIGHT_RECORDER_SLOTS, FlightRecorderPage, PAGE_SIZE, SlabView, Sqe, SystemRing,
+    TrustTier, domain_state, errno, opcode, spawn_role, sqe_cap_revoke, sqe_flags,
+    sqe_flight_recorder_map, sqe_inspect_domain, sqe_quota_split, sqe_sys_info, sys_info_query,
 };
 
 use super::dispatch::dispatch_proc_sqe;
 use super::io_trait::{EscrowGrantReq, ProcCaps, ProcIo, ProcRunResult};
+use crate::sh_host::encode_flight_tail;
 use crate::supervisor::{create_consumer_ring, unmap_peer_ring};
 use crate::{
     CHILD_DOMAIN_QUOTA_BYTES, EXEC_RING_VA, FAIL_MARKER_MASK, FAIL_MARKER_PREFIX,
-    MAX_IPC_POLL_ITERS, SUCCESS_MARKER_MASK, SUCCESS_MARKER_PREFIX, bump_ud,
-    proportional_child_quota, submit_checked,
+    MAX_IPC_POLL_ITERS, SHELL_FLIGHT_SCRATCH_VA, SUCCESS_MARKER_MASK, SUCCESS_MARKER_PREFIX,
+    bump_ud, proportional_child_quota, submit_checked,
 };
 
 /// Grace period (500 ms) during which an interactive child that is actively polling
@@ -96,6 +98,38 @@ pub(crate) fn compute_load_bias(elf_bytes: &[u8], runtime_entry_va: u64) -> u64 
         }
         _ => 0,
     }
+}
+
+/// Best-effort captures the tail of a faulted domain's `FlightRecorder` page before teardown.
+fn capture_domain_flight_tail(
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+    dom_cap: CapId,
+) -> Vec<u8> {
+    if submit_checked(
+        sys,
+        sqe_flight_recorder_map(dom_cap, SHELL_FLIGHT_SCRATCH_VA, bump_ud(next_ud)),
+    )
+    .is_err()
+    {
+        return Vec::new();
+    }
+    let flight = unsafe { &*(SHELL_FLIGHT_SCRATCH_VA as *const FlightRecorderPage) };
+    let write_seq = flight.write_seq.load(Ordering::Acquire);
+    let mut cursor = write_seq.saturating_sub(FLIGHT_RECORDER_SLOTS as u64);
+    let mut records = Vec::new();
+    while let Some((rec, _dropped)) = flight.read_next(&mut cursor) {
+        if rec.event_kind != 0 {
+            records.push(rec);
+        }
+    }
+    let _ = sys.submit_sync(cairn_std::elf::sqe_mem_unmap(
+        CapId::SELF_DOMAIN,
+        SHELL_FLIGHT_SCRATCH_VA,
+        PAGE_SIZE as u64,
+        bump_ud(next_ud),
+    ));
+    encode_flight_tail(&records)
 }
 
 /// Formats a crash summary for a faulted domain, resolving `fault_pc` against `elf_bytes`
@@ -458,6 +492,7 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
             let (reply, sqe_exited) = if sqe.opcode == proc_op::NET_OPEN_CHANNEL {
                 let target_va = sqe.args[0];
                 let rep = if !caps.contains(ProcCaps::NET) {
+                    io.on_cap_denied(sys, next_ud, sqe.opcode, ProcCaps::NET);
                     Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
                 } else if target_va == 0
                     || (target_va & ((cairn_abi::PAGE_SIZE as u64) - 1)) != 0
@@ -645,6 +680,17 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
                     let runtime_entry =
                         inspect_domain_field(sys, next_ud, dom_cap, INSPECT_QUERY_ENTRY_VA);
                     load_bias = compute_load_bias(elf_bytes, runtime_entry);
+                    let flight_tail = capture_domain_flight_tail(sys, next_ud, dom_cap);
+                    io.on_domain_fault(
+                        sys,
+                        next_ud,
+                        dom_cap,
+                        dom_id,
+                        fault_pc,
+                        fault_far,
+                        load_bias,
+                        &flight_tail,
+                    );
                     done = true;
                 } else if info.result == domain_state::EXITED {
                     exit_code = 0;

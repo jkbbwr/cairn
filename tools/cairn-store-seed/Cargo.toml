@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "cairn-store-seed"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Host-side CairnStore disk image seeder and inspector CLI for Two-Stage Boot"
+
+[[bin]]
+name = "cairn-store-seed"
+path = "src/main.rs"
+
+[dependencies]
+cairn-store = { path = "../../crates/cairn-store" }
+cairn-fs = { path = "../../crates/cairn-fs" }

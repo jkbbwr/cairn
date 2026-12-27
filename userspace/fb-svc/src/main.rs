@@ -39,7 +39,7 @@ use cairn_gpu::{
     CTRL_DMA_LEN, Canvas, DEFAULT_FALLBACK_HEIGHT, DEFAULT_FALLBACK_WIDTH, DirtyRect,
     VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, VirtioGpuDriver,
 };
-use cairn_input::{INPUT_DMA_LEN, KeymapState, VirtioInputDriver};
+use cairn_input::{INPUT_DMA_LEN, InputEvent, KeymapState, VirtioInputDriver};
 use cairn_rt::{
     CapId, Cqe, InflightSlotSet, PAGE_SIZE, SlabView, Sqe, SystemRing, UserBootstrap, errno,
     opcode, sqe_clock_vdso_map,
@@ -47,8 +47,9 @@ use cairn_rt::{
 #[cfg(not(test))]
 use cairn_std::DemandZeroHeap;
 use cairn_svc::fb::{
-    FB_INFO_SIZE, FB_SVC_PROTOCOL, FB_SVC_SHUTDOWN_MARKER, FbInfo, MAX_CLIPBOARD_BYTES,
-    MAX_FB_CLIENTS, decode_draw_text_req, decode_surface_create_req, encode_fb_info, fb_op,
+    FB_INFO_SIZE, FB_INPUT_EVENT_SIZE, FB_SVC_PROTOCOL, FB_SVC_SHUTDOWN_MARKER, FbInfo,
+    FbInputEvent, MAX_CLIPBOARD_BYTES, MAX_FB_CLIENTS, decode_draw_text_req,
+    decode_fb_input_events, decode_surface_create_req, encode_fb_info, fb_input_kind, fb_op,
     fb_spawn_app, pack_u32_pair, trust_tier_from_u8, unpack_u32_pair,
 };
 use cairn_svc::{
@@ -440,6 +441,44 @@ impl ClientOrigin {
             }
         }
     }
+
+    #[inline]
+    const fn can_inject_input(self) -> bool {
+        match self {
+            Self::Supervisor => true,
+            Self::Client { max_trust_tier, .. } => {
+                matches!(max_trust_tier, TrustTier::Kernel | TrustTier::System)
+            }
+        }
+    }
+}
+
+/// Converts a wire [`FbInputEvent`] injected via [`fb_op::INJECT_INPUT`] into a canonical
+/// [`cairn_input::InputEvent`] for the compositor's unified input pipeline.
+#[inline]
+fn fb_input_event_to_input_event(ev: FbInputEvent) -> Option<InputEvent> {
+    match ev.kind {
+        fb_input_kind::KEY => Some(InputEvent::Key {
+            code: ev.code as u16,
+            ascii: ev.ascii(),
+            pressed: ev.pressed(),
+            ctrl: ev.ctrl(),
+            shift: ev.shift(),
+            alt: ev.alt(),
+        }),
+        fb_input_kind::POINTER_MOVE => Some(InputEvent::PointerMove {
+            x: ev.x,
+            y: ev.y,
+            abs: ev.is_abs(),
+        }),
+        fb_input_kind::POINTER_BUTTON => Some(InputEvent::PointerButton {
+            button: ev.ascii_or_btn,
+            pressed: ev.pressed(),
+        }),
+        fb_input_kind::POINTER_SCROLL => Some(InputEvent::PointerScroll { dy: ev.y }),
+        fb_input_kind::SAK_TOGGLE => Some(InputEvent::SakToggle),
+        _ => None,
+    }
 }
 
 /// Active per-client SPSC channel attached to `fb-svc` via [`fb_op::ATTACH_CLIENT`].
@@ -479,8 +518,8 @@ impl FbState {
         Ok(())
     }
 
-    fn poll_hardware_inputs(&mut self, sys: &mut SystemRing) {
-        if self.inputs.is_empty() {
+    fn apply_input_events(&mut self, sys: &mut SystemRing, events: &[InputEvent]) {
+        if events.is_empty() {
             return;
         }
         let Some(be) = self.backend.as_ref() else {
@@ -493,20 +532,18 @@ impl FbState {
         let mut close_ids: Vec<u32> = Vec::new();
         let mut spawn_kinds: Vec<u32> = Vec::new();
 
-        for drv in &mut self.inputs {
-            while let Some(ev) = drv.poll_event_with(&mut self.keymap) {
-                let outcome = self
-                    .compositor
-                    .handle_input_event(ev, info.width, info.height);
-                redraw_all |= outcome.redraw_all;
-                redraw_chrome |= outcome.redraw_chrome;
-                cursor_moved |= outcome.cursor_moved;
-                if let Some(cid) = outcome.close_surface_id {
-                    close_ids.push(cid);
-                }
-                if let Some(app_kind) = outcome.spawn_app_kind {
-                    spawn_kinds.push(app_kind);
-                }
+        for &ev in events {
+            let outcome = self
+                .compositor
+                .handle_input_event(ev, info.width, info.height);
+            redraw_all |= outcome.redraw_all;
+            redraw_chrome |= outcome.redraw_chrome;
+            cursor_moved |= outcome.cursor_moved;
+            if let Some(cid) = outcome.close_surface_id {
+                close_ids.push(cid);
+            }
+            if let Some(app_kind) = outcome.spawn_app_kind {
+                spawn_kinds.push(app_kind);
             }
         }
 
@@ -550,6 +587,19 @@ impl FbState {
                 }
             }
         }
+    }
+
+    fn poll_hardware_inputs(&mut self, sys: &mut SystemRing) {
+        if self.inputs.is_empty() || self.backend.is_none() {
+            return;
+        }
+        let mut events: Vec<InputEvent> = Vec::new();
+        for drv in &mut self.inputs {
+            while let Some(ev) = drv.poll_event_with(&mut self.keymap) {
+                events.push(ev);
+            }
+        }
+        self.apply_input_events(sys, &events);
     }
 
     fn tick_live_widgets(&mut self) {
@@ -757,7 +807,7 @@ fn prepare_fb_sqe(sqe: &Sqe, slab: &SlabView, inflight: &mut InflightSlotSet) ->
         | fb_op::POLL_INPUT
         | fb_op::CLIPBOARD_GET
         | fb_op::QUERY_DOMAINS => RpcServer::acquire_slab_range(slab, inflight, sqe, true),
-        fb_op::CLIPBOARD_SET | fb_op::PUBLISH_DOMAINS => {
+        fb_op::CLIPBOARD_SET | fb_op::PUBLISH_DOMAINS | fb_op::INJECT_INPUT => {
             RpcServer::acquire_slab_range(slab, inflight, sqe, false)
         }
         _ => errno::OK,
@@ -786,7 +836,7 @@ fn write_describe(
     w.write_str("protocol : ");
     w.write_str(FB_SVC_PROTOCOL);
     w.write_str(
-        "\nops      : INFO(1) CLEAR(2) FILL_RECT(3) DRAW_TEXT(4) FLUSH(5) SHUTDOWN(6) SURFACE_CREATE(7) SURFACE_ATTACH_MEM(8) SURFACE_PRESENT(9) SURFACE_DESTROY(10) POLL_INPUT(11) SET_FOCUS(12) CLIPBOARD_SET(13) CLIPBOARD_GET(14) SURFACE_RESIZE_INFO(15) TOGGLE_DASHBOARD(16) ATTACH_CLIENT(17) DETACH_CLIENT(18) POLL_SPAWN_REQ(19) SPAWN_APP(20) PUBLISH_DOMAINS(21) QUERY_DOMAINS(22) DESCRIBE(65535)\n",
+        "\nops      : INFO(1) CLEAR(2) FILL_RECT(3) DRAW_TEXT(4) FLUSH(5) SHUTDOWN(6) SURFACE_CREATE(7) SURFACE_ATTACH_MEM(8) SURFACE_PRESENT(9) SURFACE_DESTROY(10) POLL_INPUT(11) SET_FOCUS(12) CLIPBOARD_SET(13) CLIPBOARD_GET(14) SURFACE_RESIZE_INFO(15) TOGGLE_DASHBOARD(16) ATTACH_CLIENT(17) DETACH_CLIENT(18) POLL_SPAWN_REQ(19) SPAWN_APP(20) PUBLISH_DOMAINS(21) QUERY_DOMAINS(22) INJECT_INPUT(23) DESCRIBE(65535)\n",
     );
     w.write_str("backend  : ");
     w.write_str(backend_label);
@@ -1547,6 +1597,62 @@ fn dispatch_sqe(
             }
         }
 
+        fb_op::INJECT_INPUT => {
+            if err != errno::OK {
+                Cqe::slab(
+                    sqe.user_data,
+                    err,
+                    0,
+                    sqe.slab_slot,
+                    sqe.slab_gen,
+                    sqe.slot_idx,
+                    0,
+                )
+            } else {
+                let (result, events_to_apply) = if !origin.can_inject_input() {
+                    (errno::ERR_PERM, Vec::new())
+                } else if sqe.len == 0 && sqe.args[0] == 0 {
+                    (0, Vec::new())
+                } else if (sqe.len as usize) % FB_INPUT_EVENT_SIZE != 0 {
+                    (errno::ERR_INVAL, Vec::new())
+                } else {
+                    let wire_count = (sqe.len as usize) / FB_INPUT_EVENT_SIZE;
+                    let req_count = sqe.args[0] as usize;
+                    if req_count != 0 && req_count != wire_count {
+                        (errno::ERR_INVAL, Vec::new())
+                    } else {
+                        match srv.slab().slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len) {
+                            Some(src) => {
+                                let mut raw = vec![FbInputEvent::default(); wire_count];
+                                let decoded = decode_fb_input_events(src, &mut raw);
+                                let mut mapped = Vec::with_capacity(decoded);
+                                for &ev in &raw[..decoded] {
+                                    if let Some(inp) = fb_input_event_to_input_event(ev) {
+                                        mapped.push(inp);
+                                    }
+                                }
+                                (decoded as i64, mapped)
+                            }
+                            None => (errno::ERR_INVAL, Vec::new()),
+                        }
+                    }
+                };
+                let _ = srv.release_slot(sqe.slot_idx);
+                if !events_to_apply.is_empty() {
+                    st.apply_input_events(sys, &events_to_apply);
+                }
+                Cqe::slab(
+                    sqe.user_data,
+                    result,
+                    0,
+                    sqe.slab_slot,
+                    sqe.slab_gen,
+                    sqe.slot_idx,
+                    0,
+                )
+            }
+        }
+
         SVC_OP_DESCRIBE => {
             let (info, label, kind) = match st.backend.as_ref() {
                 Some(be) => (be.info(), be.label(), be.iommu_kind()),
@@ -2088,5 +2194,58 @@ mod tests {
         let src = srv.slab().slot_slice(0, 0, FB_DOMAIN_RECORD_SIZE as u32).unwrap();
         assert_eq!(decode_fb_domain_records(src, &mut decoded), 1);
         assert_eq!(decoded[0], rec);
+
+        // INJECT_INPUT: User-tier client denied (ERR_PERM); System-tier client feeds compositor!
+        use cairn_svc::fb::encode_fb_input_events;
+        let injected = [
+            FbInputEvent::pointer_move(100, 50, false),
+            FbInputEvent::sak_toggle(),
+        ];
+        let inj_bytes = {
+            let dst = srv.slab_mut().slot_slice_mut(0, 0, 4096).unwrap();
+            encode_fb_input_events(&injected, dst)
+        };
+        let inj_sqe = Sqe {
+            opcode: fb_op::INJECT_INPUT,
+            user_data: 6,
+            slab_slot: 1,
+            slab_gen: 1,
+            slot_idx: 0,
+            slab_offset: 0,
+            len: inj_bytes as u32,
+            args: [injected.len() as u64, 0, 0, 0],
+            ..Sqe::default()
+        };
+        assert_eq!(
+            prepare_fb_sqe(&inj_sqe, &slab_copy, srv.inflight_mut()),
+            errno::OK
+        );
+        let inj_user = dispatch_sqe(
+            &mut st,
+            None,
+            &mut srv,
+            user_client,
+            &mut sys,
+            inj_sqe,
+            errno::OK,
+        );
+        assert!(matches!(inj_user, ServerAction::Reply(c) if c.result == errno::ERR_PERM));
+        assert!(!st.compositor.sak_active());
+
+        assert_eq!(
+            prepare_fb_sqe(&inj_sqe, &slab_copy, srv.inflight_mut()),
+            errno::OK
+        );
+        let inj_sys = dispatch_sqe(
+            &mut st,
+            None,
+            &mut srv,
+            sys_client,
+            &mut sys,
+            inj_sqe,
+            errno::OK,
+        );
+        assert!(matches!(inj_sys, ServerAction::Reply(c) if c.result == 2));
+        assert!(st.compositor.sak_active());
     }
 }

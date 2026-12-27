@@ -349,6 +349,13 @@ impl ShellHost for RpcShellHost {
         Ok(self.scratch[..n].to_vec())
     }
 
+    fn store_get_by_id(&mut self, id: u64) -> Result<Vec<u8>, i64> {
+        let n = self
+            .rpc
+            .store_get_by_id(&mut self.sys, id, &mut self.scratch)?;
+        Ok(self.scratch[..n].to_vec())
+    }
+
     fn store_tag_edit(
         &mut self,
         name: &str,
@@ -563,6 +570,125 @@ impl ShellHost for RpcShellHost {
             Ok(Some(n)) => Some(String::from_utf8_lossy(&self.scratch[..n]).into_owned()),
             _ => None,
         }
+    }
+
+    // --- Live Service Mesh Inspection (User-Safe) & Admin-Gated Mutations (ERR_PERM) ---
+
+    fn fs_list_mounts(&mut self) -> Result<String, i64> {
+        let n = self
+            .rpc
+            .fs_list_mounts(&mut self.sys, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn fs_mount(
+        &mut self,
+        _target: &str,
+        _source: &str,
+        _fs_kind: &str,
+        _rights: &str,
+    ) -> Result<String, i64> {
+        Err(errno::ERR_PERM)
+    }
+
+    fn fs_umount(&mut self, _target: &str) -> Result<(), i64> {
+        Err(errno::ERR_PERM)
+    }
+
+    fn audit_verify(&mut self) -> Result<String, i64> {
+        let n = self.rpc.audit_verify(&mut self.sys, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn audit_tail(&mut self, limit: usize) -> Result<String, i64> {
+        let n = self
+            .rpc
+            .audit_tail(&mut self.sys, limit, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn audit_rotate(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_PERM)
+    }
+
+    fn time_status(&mut self) -> Result<String, i64> {
+        let n = self.rpc.time_status(&mut self.sys, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn time_set_tz(&mut self, _tz_name: &str, _offset_secs: i32) -> Result<String, i64> {
+        Err(errno::ERR_PERM)
+    }
+
+    fn session_list(&mut self) -> Result<String, i64> {
+        let n = self.rpc.session_list(&mut self.sys, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn session_who(&mut self) -> Result<String, i64> {
+        let n = self.rpc.session_who(&mut self.sys, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn session_lock(&mut self) -> Result<String, i64> {
+        let n = self.rpc.session_lock(&mut self.sys, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn session_set_space(&mut self, space: &str) -> Result<String, i64> {
+        let n = self
+            .rpc
+            .session_set_space(&mut self.sys, space, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn dns_stats(&mut self) -> Result<String, i64> {
+        let n = self.rpc.dns_stats(&mut self.sys, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn dns_hosts(&mut self) -> Result<String, i64> {
+        let n = self.rpc.dns_hosts(&mut self.sys, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn dns_add_host(&mut self, _hostname: &str, _ip: [u8; 4]) -> Result<String, i64> {
+        Err(errno::ERR_PERM)
+    }
+
+    fn dns_flush(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_PERM)
+    }
+
+    fn dev_list(&mut self) -> Result<String, i64> {
+        let n = self.rpc.dev_list(&mut self.sys, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn dev_events(&mut self) -> Result<String, i64> {
+        let n = self.rpc.dev_events(&mut self.sys, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn dev_power(&mut self) -> Result<String, i64> {
+        let n = self.rpc.dev_power(&mut self.sys, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn crash_list(&mut self) -> Result<String, i64> {
+        let n = self.rpc.crash_list(&mut self.sys, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn crash_show(&mut self, crash_id: u64) -> Result<String, i64> {
+        let n = self
+            .rpc
+            .crash_show(&mut self.sys, crash_id, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn crash_clear(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_PERM)
     }
 
     // --- Privileged Actions (Denied) ---

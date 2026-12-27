@@ -1,7 +1,7 @@
-//! CI integration test suite (28 tests) split into cohesive submodules:
+//! CI integration test suite (29 tests) split into cohesive submodules:
 //! - [`core`]: kernel primitives, capabilities, IPC, faults, SMP/FPU/TLS, slab/QSBR/VA hardening, IRQ/kmsg/logd
 //! - [`storage`]: PCIe/IOMMU VirtIO-blk, FAT, ext4, `cairn-store`, POSIX shim, `blk-svc`, VirtIO-net
-//! - [`services`]: `boot.tree` supervisor, `broker-svc`, standalone ELFs, `edit`/`store`, multi-language ELFs, MicroPython & `sh` SAK, `vault-svc`/`pty-svc`/`usb-svc`/`hid-svc` & TLS/SSH, isolated `fs-svc` (`DirCap` + `mounts.conf`), Wave C system services (`time-svc`/`log-svc`/`session-svc`/`crash-svc`/`dns-svc`/`dev-svc`)
+//! - [`services`]: `boot.tree` supervisor, `broker-svc`, standalone ELFs, `edit`/`store`, multi-language ELFs, MicroPython & `sh` SAK, `vault-svc`/`pty-svc`/`usb-svc`/`hid-svc` & TLS/SSH, isolated `fs-svc` (`DirCap` + `mounts.conf`), Wave C system services (`time-svc`/`log-svc`/`session-svc`/`crash-svc`/`dns-svc`/`dev-svc`), live service mesh + audit/crash streaming + Stage-2 store ELF exec
 
 mod core;
 mod services;
@@ -62,7 +62,7 @@ pub(super) fn strip_ansi(input: &str) -> String {
     out
 }
 
-pub(crate) fn run_all_tests(suite: &mut TestSuite, archive: TarArchive<'_>) {
+pub(crate) fn run_all_tests(suite: &mut TestSuite, archive: TarArchive<'static>) {
     let mut env = DiscoveredEnv::default();
 
     suite.run("sys_info_and_boot_modules", |ctx| {
@@ -158,5 +158,9 @@ pub(crate) fn run_all_tests(suite: &mut TestSuite, archive: TarArchive<'_>) {
     suite.run("system_services_time_log_session_crash_dns_dev", |ctx| {
         services::test_system_services_time_log_session_crash_dns_dev(ctx, archive)
     });
+    suite.run(
+        "live_service_mesh_audit_crash_and_stage2_store_exec",
+        |ctx| services::test_live_service_mesh_audit_crash_and_stage2_store_exec(ctx, archive),
+    );
 }
 

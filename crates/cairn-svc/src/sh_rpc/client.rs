@@ -688,4 +688,149 @@ impl ShellRpcClient {
         }
         Ok(Some(n))
     }
+
+    // --- Scoped Store Read By ObjId & Live Service Mesh Inspection ---
+
+    /// Reads up to `out.len()` bytes of `cairn-store` object `id`, automatically streaming
+    /// across slab-sized chunks via [`sh_op::STORE_GET_BY_ID`].
+    pub fn store_get_by_id(
+        &mut self,
+        sys: &mut SystemRing,
+        id: u64,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        if slot_size == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let mut written = 0usize;
+        while written < out.len() {
+            let want = (out.len() - written).min(slot_size);
+            let ud = self.rpc.next_user_data();
+            let sqe = self.rpc.slab_sqe(
+                sh_op::STORE_GET_BY_ID,
+                ud,
+                SH_RESP_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                want as u32,
+                [id, want as u64, written as u64, 0],
+            );
+            let cqe = self.rpc.submit_sqe(sys, sqe)?;
+            if cqe.result < 0 {
+                return Err(cqe.result);
+            }
+            self.rpc.verify_slab_cqe(&cqe, SH_RESP_SLOT_IDX)?;
+            let copied = (cqe.result as usize).min(want);
+            if copied > 0
+                && !self.rpc.slab().read_into(
+                    SH_RESP_SLOT_IDX,
+                    DEFAULT_IO_SLAB_OFFSET,
+                    &mut out[written..written + copied],
+                )
+            {
+                return Err(errno::ERR_INVAL);
+            }
+            written += copied;
+            let total = cqe.slab_extra() as usize;
+            if copied == 0 || written >= total.min(out.len()) {
+                break;
+            }
+        }
+        Ok(written)
+    }
+
+    /// Lists active `fs-svc` mounts as formatted UTF-8 text into `out`.
+    pub fn fs_list_mounts(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::FS_LIST_MOUNTS, [0; 4], out)
+    }
+
+    /// Verifies `log-svc` SHA-256 hash-chained audit trail, writing UTF-8 text into `out`.
+    pub fn audit_verify(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::AUDIT_VERIFY, [0; 4], out)
+    }
+
+    /// Reads up to `limit` recent audit records from `log-svc` into `out`.
+    pub fn audit_tail(
+        &mut self,
+        sys: &mut SystemRing,
+        limit: usize,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::AUDIT_TAIL, [limit as u64, 0, 0, 0], out)
+    }
+
+    /// Queries `time-svc` clock status and timezone into `out`.
+    pub fn time_status(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::TIME_STATUS, [0; 4], out)
+    }
+
+    /// Lists active capability sessions from `session-svc` into `out`.
+    pub fn session_list(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::SESSION_LIST, [0; 4], out)
+    }
+
+    /// Queries the current principal and active session from `session-svc` into `out`.
+    pub fn session_who(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::SESSION_WHO, [0; 4], out)
+    }
+
+    /// Locks the current capability session via `session-svc`, writing status text into `out`.
+    pub fn session_lock(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::SESSION_LOCK, [0; 4], out)
+    }
+
+    /// Switches the active `session-svc` space scope, writing status text into `out`.
+    pub fn session_set_space(
+        &mut self,
+        sys: &mut SystemRing,
+        space: &str,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.call_req_resp(sys, sh_op::SESSION_SET_SPACE, [0; 4], Some(0), out, |w| {
+            w.write_str16(space)
+        })
+    }
+
+    /// Queries `dns-svc` LRU cache statistics into `out`.
+    pub fn dns_stats(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::DNS_STATS, [0; 4], out)
+    }
+
+    /// Lists static host overrides managed by `dns-svc` into `out`.
+    pub fn dns_hosts(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::DNS_HOSTS, [0; 4], out)
+    }
+
+    /// Lists PCI/USB/Platform/VirtIO hardware topology from `dev-svc` into `out`.
+    pub fn dev_list(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::DEV_LIST, [0; 4], out)
+    }
+
+    /// Reads recent hotplug events from `dev-svc` into `out`.
+    pub fn dev_events(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::DEV_EVENTS, [0; 4], out)
+    }
+
+    /// Queries AC/battery/thermal/power state from `dev-svc` into `out`.
+    pub fn dev_power(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::DEV_POWER, [0; 4], out)
+    }
+
+    /// Lists captured crash dumps from `crash-svc` into `out`.
+    pub fn crash_list(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::CRASH_LIST, [0; 4], out)
+    }
+
+    /// Reads a detailed relative-PC crash dump by `crash_id` from `crash-svc` into `out`.
+    pub fn crash_show(
+        &mut self,
+        sys: &mut SystemRing,
+        crash_id: u64,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::CRASH_SHOW, [crash_id, 0, 0, 0], out)
+    }
 }

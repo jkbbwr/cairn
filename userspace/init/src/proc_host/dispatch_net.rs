@@ -22,6 +22,7 @@ pub(super) fn dispatch_net_sqe<IO: ProcIo>(
     io: &mut IO,
 ) -> Cqe {
     if !caps.contains(ProcCaps::NET) {
+        io.on_cap_denied(sys, next_ud, sqe.opcode, ProcCaps::NET);
         return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
     }
     match sqe.opcode {

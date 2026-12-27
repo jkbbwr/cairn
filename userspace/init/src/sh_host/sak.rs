@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 
 use cairn_sh::{ShellHost, domain_state_name};
 use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes};
+use cairn_svc::log_svc::AuditKind;
 use cairn_test::{
     CapId, Sqe, TrustTier, domain_state, enter_flags, opcode, ring_enter, spawn_role,
     sqe_cap_revoke, sqe_flags, sqe_inspect_domain, sqe_quota_split,
@@ -21,7 +22,7 @@ impl InitShellHost {
     /// intercepting `Ctrl+]` (`0x1D`, Secure Attention Key) upstream to toggle cleanly into
     /// `cairn_sh::run_admin_session` (Trusted Admin Console) and back.
     pub(crate) fn run_user_shell_with_sak(&mut self) -> ! {
-        let Some(sh_elf) = self.archive.find("sh") else {
+        let Some(sh_elf) = self.load_elf_bytes("sh") else {
             cairn_sh::run_shell(self);
         };
         let sh_quota_bytes = proportional_child_quota(self.sys_info().total_frames);
@@ -63,7 +64,7 @@ impl InitShellHost {
             };
             let spawn_res = {
                 let sys = self.sys.as_mut().expect("SystemRing missing");
-                spawn_elf_from_bytes(sys, sh_elf, cfg, &mut self.next_ud)
+                spawn_elf_from_bytes(sys, &sh_elf, cfg, &mut self.next_ud)
             };
             let Ok((sh_cap, sh_dom_id)) = spawn_res else {
                 let ud_q = self.alloc_ud();
@@ -132,6 +133,11 @@ impl InitShellHost {
                 }
 
                 if sak_requested {
+                    self.record_audit_event(
+                        AuditKind::SakEscalation,
+                        "init",
+                        "SAK Ctrl+] toggled Trusted Admin Console",
+                    );
                     cairn_sh::run_admin_session(self);
                     self.write_str("\x1b[32m[SAK] Returned to least-privilege User sh (press Ctrl+] anytime for Admin).\x1b[0m\r\n");
                     continue;

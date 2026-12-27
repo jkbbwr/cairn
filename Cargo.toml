@@ -127,3 +127,12 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 lto = "thin"
+
+[profile.cairn-slim]
+inherits = "release"
+opt-level = "s"
+debug = false
+strip = "debuginfo"
+lto = false
+codegen-units = 16
+panic = "abort"

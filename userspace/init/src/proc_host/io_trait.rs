@@ -597,4 +597,31 @@ pub(crate) trait ProcIo {
 
     /// Detach a previously attached direct `net-svc` client slot after child teardown.
     fn detach_direct_net_client(&mut self, _sys: &mut SystemRing, _slot: u32) {}
+
+    /// Audit hook invoked whenever a child program is denied a `cairn.proc.v1` operation
+    /// because it lacks the required [`ProcCaps`] bit.
+    fn on_cap_denied(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _opcode: u16,
+        _required: ProcCaps,
+    ) {
+    }
+
+    /// Post-mortem hook invoked when a running child program transitions to `FAULTED`,
+    /// before its domain capability is revoked.
+    #[allow(clippy::too_many_arguments)]
+    fn on_domain_fault(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _dom_cap: CapId,
+        _dom_id: u32,
+        _fault_pc: u64,
+        _fault_far: u64,
+        _load_bias: u64,
+        _flight_tail: &[u8],
+    ) {
+    }
 }

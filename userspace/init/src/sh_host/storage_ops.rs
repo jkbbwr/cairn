@@ -40,8 +40,8 @@ fn fs_svc_rel_for_ext4_op(path: &str) -> String {
 
 /// Scratch buffer capacity for `store-svc` metadata RPC responses (`query`, `tag_edit`, `snap_list`).
 const STORE_SVC_META_BUF_CAP: usize = 64 * 1024;
-/// Maximum payload budget for `store-svc` object reads (ready for chunked `get_vec`).
-const STORE_SVC_GET_BUF_CAP: usize = 2 * 1024 * 1024;
+/// Maximum payload budget for `store-svc` object reads (ready for chunked `get_vec` / Stage-2 ELFs).
+pub(crate) const STORE_SVC_GET_BUF_CAP: usize = 4 * 1024 * 1024;
 
 fn store_svc_get_all(
     svc: &mut cairn_svc::store_svc::StoreServiceClient,
@@ -50,6 +50,34 @@ fn store_svc_get_all(
     max_bytes: usize,
 ) -> Result<Vec<u8>, i64> {
     svc.get_vec(sys, name, max_bytes)
+}
+
+pub(crate) fn store_svc_get_by_id_all(
+    svc: &mut cairn_svc::store_svc::StoreServiceClient,
+    sys: &mut cairn_test::SystemRing,
+    id: u64,
+    max_bytes: usize,
+) -> Result<Vec<u8>, i64> {
+    if max_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    let chunk_cap = 4096usize;
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset < max_bytes {
+        let want = (max_bytes - offset).min(chunk_cap);
+        let prev = out.len();
+        out.resize(prev + want, 0);
+        let (copied, total_size) =
+            svc.get_by_id_chunk(sys, id, offset as u64, &mut out[prev..prev + want])?;
+        out.truncate(prev + copied);
+        offset += copied;
+        let target = total_size.min(max_bytes);
+        if copied == 0 || offset >= target {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 impl InitShellHost {
@@ -216,7 +244,7 @@ impl InitShellHost {
         Ok(buf)
     }
 
-    pub(super) fn store_query_impl(
+    pub(crate) fn store_query_impl(
         &mut self,
         filters: &[(&str, &str)],
     ) -> Result<Vec<ShellStoreObj>, i64> {
@@ -315,13 +343,23 @@ impl InitShellHost {
         store.append(id, data)
     }
 
-    pub(super) fn store_get_impl(&mut self, name: &str) -> Result<Vec<u8>, i64> {
+    pub(crate) fn store_get_impl(&mut self, name: &str) -> Result<Vec<u8>, i64> {
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             return store_svc_get_all(svc, sys, name, STORE_SVC_GET_BUF_CAP);
         }
         self.ensure_store()?;
         let id = self.resolve_store_obj_id(name)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        store.read_all(id)
+    }
+
+    pub(crate) fn store_get_by_id_impl(&mut self, id: u64) -> Result<Vec<u8>, i64> {
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return store_svc_get_by_id_all(svc, sys, id, STORE_SVC_GET_BUF_CAP);
+        }
+        self.ensure_store()?;
         let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
         store.read_all(id)
     }

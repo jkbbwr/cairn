@@ -2,11 +2,48 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ARCH="${1:-aarch64}"
+ARCH="aarch64"
+CAIRN_RESEED="${CAIRN_RESEED:-0}"
+CAIRN_PROFILE="${CAIRN_PROFILE:-cairn-slim}"
+CAIRN_STORE_MB="${CAIRN_STORE_MB:-32}"
 CAIRN_SMP="${CAIRN_SMP:-6}"
 CAIRN_MEM="${CAIRN_MEM:-4G}"
 LIMINE_DIR="$ROOT_DIR/build/limine"
 LIMINE_BRANCH="v9.x-binary"
+
+for arg in "$@"; do
+    case "$arg" in
+        --reseed)
+            CAIRN_RESEED=1
+            ;;
+        aarch64|x86_64|riscv64)
+            ARCH="$arg"
+            ;;
+        -h|--help)
+            echo "Usage: $0 [aarch64|x86_64|riscv64] [--reseed]"
+            exit 0
+            ;;
+        *)
+            echo "Usage: $0 [aarch64|x86_64|riscv64] [--reseed]" >&2
+            exit 1
+            ;;
+    esac
+done
+
+CARGO_PROFILE_ARGS=()
+PROFILE_DIR="$CAIRN_PROFILE"
+case "$CAIRN_PROFILE" in
+    debug|dev)
+        PROFILE_DIR="debug"
+        ;;
+    release)
+        CARGO_PROFILE_ARGS=(--release)
+        PROFILE_DIR="release"
+        ;;
+    *)
+        CARGO_PROFILE_ARGS=(--profile "$CAIRN_PROFILE")
+        ;;
+esac
 
 mkdir -p "$ROOT_DIR/build"
 
@@ -153,81 +190,78 @@ esac
 
 DISPLAY_BACKEND="$(select_qemu_display "$QEMU_BIN")"
 
-echo "[cairn-gui] Building kernel + userspace for arch=$ARCH ($TARGET)..."
-RUSTFLAGS="-C relocation-model=pic" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-fs-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-broker-svc -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-fb-svc -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig -p cairn-tar -p cairn-hexdump -p cairn-term -p cairn-linux-emu -p cairn-bench --target "$TARGET"
+echo "[cairn-gui] Building kernel + userspace for arch=$ARCH ($TARGET, profile=$CAIRN_PROFILE)..."
+RUSTFLAGS="-C relocation-model=pic" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" "${CARGO_PROFILE_ARGS[@]}" -p cairn-kernel -p cairn-init -p cairn-blk-svc -p cairn-fs-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-broker-svc -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-fb-svc -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig -p cairn-tar -p cairn-hexdump -p cairn-term -p cairn-linux-emu -p cairn-bench --target "$TARGET"
 "$ROOT_DIR/scripts/build-sdk-examples.sh" "$ARCH"
 "$ROOT_DIR/scripts/build-micropython.sh" "$ARCH"
 "$ROOT_DIR/scripts/build-linux-guest.sh" "$ARCH"
 
-BIN_DIR="$ROOT_DIR/target/$TARGET/debug"
+echo "[cairn-gui] Building host cairn-store-seed CLI..."
+cargo build --quiet --release --manifest-path "$ROOT_DIR/tools/cairn-store-seed/Cargo.toml"
+SEED_BIN="$ROOT_DIR/tools/cairn-store-seed/target/release/cairn-store-seed"
+
+BIN_DIR="$ROOT_DIR/target/$TARGET/$PROFILE_DIR"
 INITRD_STAGE="$ROOT_DIR/build/initrd-stage-$ARCH"
+STAGE2_STAGE="$ROOT_DIR/build/stage2-stage-$ARCH"
 INITRD_TAR="$ROOT_DIR/build/initrd-$ARCH.tar"
 ESP_DIR="$ROOT_DIR/build/esp-gui-$ARCH"
 EXT4_IMG="$ROOT_DIR/build/ext4-$ARCH.img"
 STORE_IMG="$ROOT_DIR/build/store-$ARCH.img"
 NVME_IMG="$ROOT_DIR/build/nvme-$ARCH.img"
 
-rm -rf "$INITRD_STAGE" "$INITRD_TAR" "$ESP_DIR"
-mkdir -p "$INITRD_STAGE" "$ESP_DIR/EFI/BOOT" "$ESP_DIR/boot/limine"
+rm -rf "$INITRD_STAGE" "$STAGE2_STAGE" "$INITRD_TAR" "$ESP_DIR"
+mkdir -p "$INITRD_STAGE" "$STAGE2_STAGE" "$ESP_DIR/EFI/BOOT" "$ESP_DIR/boot/limine"
 
-# Create persistent sparse disks only if absent so /ext4, cairn-store, and NVMe survive reboots.
+# Create persistent sparse disks only if absent so /ext4 and NVMe survive reboots.
 if [[ ! -f "$EXT4_IMG" ]]; then
     dd if=/dev/zero of="$EXT4_IMG" bs=1048576 count=0 seek=64 status=none
-fi
-if [[ ! -f "$STORE_IMG" ]]; then
-    dd if=/dev/zero of="$STORE_IMG" bs=1048576 count=0 seek=64 status=none
 fi
 if [[ ! -f "$NVME_IMG" ]]; then
     dd if=/dev/zero of="$NVME_IMG" bs=1048576 count=0 seek=16 status=none
 fi
 
+# Stage-1 GUI bootstrap initrd.tar (core storage/store/tty + fb-svc & term for instant GUI bring-up).
 cp "$ROOT_DIR/userspace/boot.tree" "$INITRD_STAGE/boot.tree"
-cp "$BIN_DIR/ping" "$INITRD_STAGE/ping"
-cp "$BIN_DIR/pong" "$INITRD_STAGE/pong"
-cp "$BIN_DIR/fault-probe" "$INITRD_STAGE/fault-probe"
-cp "$BIN_DIR/virtio-blk" "$INITRD_STAGE/virtio-blk"
+cp "$BIN_DIR/broker-svc" "$INITRD_STAGE/broker-svc"
 cp "$BIN_DIR/blk-svc" "$INITRD_STAGE/blk-svc"
+cp "$BIN_DIR/store-svc" "$INITRD_STAGE/store-svc"
 cp "$BIN_DIR/fs-svc" "$INITRD_STAGE/fs-svc"
 cp "$BIN_DIR/tty-svc" "$INITRD_STAGE/tty-svc"
-cp "$BIN_DIR/net-svc" "$INITRD_STAGE/net-svc"
-cp "$BIN_DIR/smp-probe" "$INITRD_STAGE/smp-probe"
-cp "$BIN_DIR/broker-svc" "$INITRD_STAGE/broker-svc"
-cp "$BIN_DIR/dmesg" "$INITRD_STAGE/dmesg"
-cp "$BIN_DIR/top" "$INITRD_STAGE/top"
-cp "$BIN_DIR/lspci" "$INITRD_STAGE/lspci"
-cp "$BIN_DIR/edit" "$INITRD_STAGE/edit"
-cp "$BIN_DIR/httpd" "$INITRD_STAGE/httpd"
-cp "$BIN_DIR/sshd" "$INITRD_STAGE/sshd"
-cp "$BIN_DIR/sh" "$INITRD_STAGE/sh"
-cp "$BIN_DIR/stone" "$INITRD_STAGE/stone"
-cp "$BIN_DIR/store-svc" "$INITRD_STAGE/store-svc"
-cp "$BIN_DIR/vault-svc" "$INITRD_STAGE/vault-svc"
-cp "$BIN_DIR/pty-svc" "$INITRD_STAGE/pty-svc"
-cp "$BIN_DIR/usb-svc" "$INITRD_STAGE/usb-svc"
-cp "$BIN_DIR/hid-svc" "$INITRD_STAGE/hid-svc"
 cp "$BIN_DIR/fb-svc" "$INITRD_STAGE/fb-svc"
-cp "$BIN_DIR/time-svc" "$INITRD_STAGE/time-svc"
-cp "$BIN_DIR/log-svc" "$INITRD_STAGE/log-svc"
-cp "$BIN_DIR/session-svc" "$INITRD_STAGE/session-svc"
-cp "$BIN_DIR/crash-svc" "$INITRD_STAGE/crash-svc"
-cp "$BIN_DIR/dns-svc" "$INITRD_STAGE/dns-svc"
-cp "$BIN_DIR/dev-svc" "$INITRD_STAGE/dev-svc"
-cp "$BIN_DIR/ssh" "$INITRD_STAGE/ssh"
-cp "$BIN_DIR/curl" "$INITRD_STAGE/curl"
-cp "$BIN_DIR/nc" "$INITRD_STAGE/nc"
-cp "$BIN_DIR/dig" "$INITRD_STAGE/dig"
-cp "$BIN_DIR/tar" "$INITRD_STAGE/tar"
-cp "$BIN_DIR/hexdump" "$INITRD_STAGE/hexdump"
 cp "$BIN_DIR/term" "$INITRD_STAGE/term"
-cp "$BIN_DIR/linux-emu" "$INITRD_STAGE/linux-emu"
-cp "$BIN_DIR/bench" "$INITRD_STAGE/bench"
-cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-c.elf" "$INITRD_STAGE/hello-c"
-cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-cpp.elf" "$INITRD_STAGE/hello-cpp"
-cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-zig.elf" "$INITRD_STAGE/hello-zig"
-cp "$ROOT_DIR/build/sdk-bins-$ARCH/python.elf" "$INITRD_STAGE/python"
-cp "$ROOT_DIR/build/linux-guest-$ARCH/hello-linux.elf" "$INITRD_STAGE/hello-linux"
 strip_initrd_debug "$INITRD_STAGE"
 COPYFILE_DISABLE=1 tar --format=ustar -cf "$INITRD_TAR" -C "$INITRD_STAGE" .
+
+# Stage-2 services & CLI tools packed into persistent CairnStore (store-$ARCH.img).
+for prog in \
+    net-svc vault-svc pty-svc usb-svc hid-svc time-svc log-svc session-svc \
+    crash-svc dns-svc dev-svc httpd sshd ssh curl nc dig tar hexdump sh \
+    edit top dmesg lspci stone bench term fb-svc linux-emu; do
+    cp "$BIN_DIR/$prog" "$STAGE2_STAGE/$prog"
+done
+cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-c.elf" "$STAGE2_STAGE/hello-c"
+cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-cpp.elf" "$STAGE2_STAGE/hello-cpp"
+cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-zig.elf" "$STAGE2_STAGE/hello-zig"
+cp "$ROOT_DIR/build/sdk-bins-$ARCH/python.elf" "$STAGE2_STAGE/python"
+cp "$ROOT_DIR/build/linux-guest-$ARCH/hello-linux.elf" "$STAGE2_STAGE/hello-linux"
+strip_initrd_debug "$STAGE2_STAGE"
+
+if [[ ! -f "$STORE_IMG" ]]; then
+    echo "[cairn-gui] Formatting & seeding Stage-2 CairnStore ($STORE_IMG, ${CAIRN_STORE_MB} MiB)..."
+    "$SEED_BIN" pack "$STORE_IMG" --size-mb "$CAIRN_STORE_MB" --format "$STAGE2_STAGE"
+elif [[ "$CAIRN_RESEED" == "1" ]]; then
+    echo "[cairn-gui] Reseeding Stage-2 binaries into $STORE_IMG..."
+    "$SEED_BIN" pack "$STORE_IMG" --size-mb "$CAIRN_STORE_MB" "$STAGE2_STAGE"
+elif ! "$SEED_BIN" list "$STORE_IMG" >/dev/null 2>&1; then
+    echo "[cairn-gui] Existing $STORE_IMG is unformatted; formatting & seeding (${CAIRN_STORE_MB} MiB)..."
+    "$SEED_BIN" pack "$STORE_IMG" --size-mb "$CAIRN_STORE_MB" --format "$STAGE2_STAGE"
+fi
+
+INITRD_BYTES="$(wc -c < "$INITRD_TAR" | tr -d ' ')"
+INITRD_MIB="$(awk -v b="$INITRD_BYTES" 'BEGIN { printf "%.2f MiB", b / 1048576 }')"
+STORE_OBJ_COUNT="$("$SEED_BIN" list "$STORE_IMG" | awk '/^Total:/ { print $2 }')"
+STORE_IMG_BYTES="$(wc -c < "$STORE_IMG" | tr -d ' ')"
+STORE_IMG_MIB="$(awk -v b="$STORE_IMG_BYTES" 'BEGIN { printf "%.2f MiB", b / 1048576 }')"
 
 cp "$EFI_SRC" "$ESP_DIR/EFI/BOOT/$EFI_DST"
 cp "$BIN_DIR/cairn-kernel" "$ESP_DIR/boot/cairn-kernel.elf"
@@ -393,10 +427,11 @@ echo ""
 echo "============================================================"
 echo "  Cairn OS Graphical Mode ($ARCH, -smp $CAIRN_SMP, -m $CAIRN_MEM, display=$DISPLAY_BACKEND)"
 echo "  VirtIO-GPU + VirtIO-Keyboard + VirtIO-Tablet ($ACCEL_LABEL)"
+echo "  Two-Stage Boot ($CAIRN_PROFILE): Stage-1 initrd.tar = $INITRD_MIB ($INITRD_BYTES B) | Stage-2 store-$ARCH.img = $STORE_OBJ_COUNT objects ($STORE_IMG_MIB)"
 if [[ -n "${CAIRN_HOST_SHARE_DIR:-}" ]]; then
     echo "  Host share: $CAIRN_HOST_SHARE_DIR -> /host (VirtIO-9P)"
 fi
-echo "  Tip: Ctrl+A X exits QEMU, Esc/Ctrl+D in GUI drops to serial cairn-sh"
+echo "  Tip: Ctrl+A X exits QEMU, Esc/Ctrl+D in GUI drops to serial cairn-sh (pass --reseed to refresh Stage-2 bins)"
 echo "============================================================"
 echo ""
 

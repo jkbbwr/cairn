@@ -5,9 +5,13 @@ mod inspect_ops;
 mod net_ops;
 mod rpc_server;
 mod sak;
+mod service_ops;
 mod shell_impl;
 pub(crate) mod storage_ops;
 
+pub(crate) use service_ops::{current_crash_arch, encode_flight_tail};
+
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -19,7 +23,7 @@ use cairn_rt::{InflightSlotSet, RingConsumer};
 use cairn_sh::ShellHost;
 use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, TarArchive, spawn_elf_from_bytes};
 use cairn_store::CairnStore;
-use cairn_svc::crash::CrashServiceClient;
+use cairn_svc::crash::{CrashServiceClient, crash_fault};
 use cairn_svc::dev::DevServiceClient;
 use cairn_svc::dns::DnsServiceClient;
 use cairn_svc::fb::FbServiceClient;
@@ -148,6 +152,8 @@ pub(crate) struct BackgroundJob {
     pub(crate) allow_sys_ops: bool,
     pub(crate) exit_code: i64,
     pub(crate) archive_elf: Option<&'static [u8]>,
+    pub(crate) elf_entry_va: u64,
+    pub(crate) elf_is_pie: bool,
 }
 
 /// Peer SPSC ring/slab geometry for the active `fb-svc` (`cairn.fb.v1`) channel.
@@ -213,6 +219,8 @@ pub(crate) struct InitShellHost {
     pub(crate) supervise_poll_ticks: u32,
     pub(crate) bg_jobs: Vec<BackgroundJob>,
     pub(crate) bg_exit_codes: Vec<(CapId, i32)>,
+    pub(crate) active_session: Option<(u64, u64)>,
+    pub(crate) capture_output: Option<String>,
 }
 
 impl InitShellHost {
@@ -291,6 +299,8 @@ impl InitShellHost {
             supervise_poll_ticks: 0,
             bg_jobs: Vec::new(),
             bg_exit_codes: Vec::new(),
+            active_session: None,
+            capture_output: None,
         }
     }
 
@@ -436,32 +446,10 @@ impl InitShellHost {
         raw_props: &[(&str, &str)],
         capture_stdout: Option<&mut String>,
     ) -> Result<Option<i64>, i64> {
-        let elf_candidate = if name.ends_with(".elf") {
-            String::from(name)
-        } else {
-            format!("{name}.elf")
+        let Some(elf_cow) = self.load_elf_bytes(name) else {
+            return Ok(None);
         };
-
-        let owned_elf: Vec<u8>;
-        let elf_slice: &[u8] = if let Some(bytes) = self
-            .archive
-            .find(name)
-            .or_else(|| self.archive.find(&elf_candidate))
-        {
-            bytes
-        } else {
-            let stem = name.strip_suffix(".elf").unwrap_or(name);
-            let bins = self.store_query(&[("tag", "bin")]).unwrap_or_default();
-            let matched_name = bins
-                .into_iter()
-                .find(|m| m.name == name || m.name == stem || m.name == elf_candidate.as_str())
-                .map(|m| m.name);
-            let Some(obj_name) = matched_name else {
-                return Ok(None);
-            };
-            owned_elf = self.store_get(&obj_name)?;
-            &owned_elf
-        };
+        let elf_slice: &[u8] = &elf_cow;
 
         let stem = name.strip_suffix(".elf").unwrap_or(name);
         let tier = match stem {
@@ -487,10 +475,15 @@ impl InitShellHost {
             .collect();
 
         let quota_slot = self.alloc_shell_quota_slot()?;
-        let interactive = capture_stdout.is_none();
+        let interactive = capture_stdout.is_none() && self.capture_output.is_none();
         let child_fs_cap = self.attenuate_child_fs_cap(caps);
+        let init_dom_id = self.boot.domain_id;
         let run_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
+            let effective_capture = match capture_stdout {
+                Some(buf) => Some(buf),
+                None => self.capture_output.as_mut(),
+            };
             let mut io = ShellProcIo {
                 slab: self.slab,
                 tty: &mut self.tty,
@@ -505,9 +498,13 @@ impl InitShellHost {
                 fs_dir_cap: child_fs_cap,
                 net: &mut self.net,
                 net_svc: &mut self.net_svc,
+                log_svc: &mut self.log_svc,
+                crash_svc: &mut self.crash_svc,
+                prog_name: stem,
+                init_dom_id,
                 tracked: &mut self.tracked,
                 allow_sys_ops: tier == TrustTier::System && caps.contains(ProcCaps::SYS_INSPECT),
-                capture_stdout,
+                capture_stdout: effective_capture,
             };
             run_proc_program_with_props(
                 sys,
@@ -553,31 +550,17 @@ impl InitShellHost {
         // Reap any finished background jobs before allocating a slot.
         let _ = self.poll_background_jobs();
 
-        let elf_candidate = if name.ends_with(".elf") {
-            String::from(name)
-        } else {
-            format!("{name}.elf")
+        let Some(elf_cow) = self.load_elf_bytes(name) else {
+            return Ok(None);
         };
-
-        let archive_elf: Option<&'static [u8]> = self
-            .archive
-            .find(name)
-            .or_else(|| self.archive.find(&elf_candidate));
-        let owned_elf: Vec<u8>;
-        let elf_slice: &[u8] = if let Some(bytes) = archive_elf {
-            bytes
-        } else {
-            let stem = name.strip_suffix(".elf").unwrap_or(name);
-            let bins = self.store_query(&[("tag", "bin")]).unwrap_or_default();
-            let matched_name = bins
-                .into_iter()
-                .find(|m| m.name == name || m.name == stem || m.name == elf_candidate.as_str())
-                .map(|m| m.name);
-            let Some(obj_name) = matched_name else {
-                return Ok(None);
-            };
-            owned_elf = self.store_get(&obj_name)?;
-            &owned_elf
+        let archive_elf: Option<&'static [u8]> = match &elf_cow {
+            Cow::Borrowed(b) => Some(*b),
+            Cow::Owned(_) => None,
+        };
+        let elf_slice: &[u8] = &elf_cow;
+        let (elf_entry_va, elf_is_pie) = match cairn_std::elf::parse_elf64(elf_slice) {
+            Ok(parsed) => (parsed.entry, parsed.is_pie()),
+            Err(_) => (0, false),
         };
 
         let Some(slot_idx) = (0..MAX_BG_JOBS)
@@ -722,6 +705,8 @@ impl InitShellHost {
             allow_sys_ops: tier == TrustTier::System && caps.contains(ProcCaps::SYS_INSPECT),
             exit_code: 0,
             archive_elf,
+            elf_entry_va,
+            elf_is_pie,
         });
 
         Ok(Some((dom_cap, dom_id)))
@@ -785,6 +770,7 @@ impl InitShellHost {
 
             {
                 let sys = self.sys.as_mut().expect("SystemRing missing");
+                let init_dom_id = self.boot.domain_id;
                 let mut io = ShellProcIo {
                     slab: self.slab,
                     tty: &mut self.tty,
@@ -799,6 +785,10 @@ impl InitShellHost {
                     fs_dir_cap: job.fs_dir_cap,
                     net: &mut self.net,
                     net_svc: &mut self.net_svc,
+                    log_svc: &mut self.log_svc,
+                    crash_svc: &mut self.crash_svc,
+                    prog_name: job.name.as_str(),
+                    init_dom_id,
                     tracked: &mut self.tracked,
                     allow_sys_ops: job.allow_sys_ops,
                     capture_stdout: None,
@@ -867,6 +857,8 @@ impl InitShellHost {
                             );
                             if let Some(elf) = job.archive_elf {
                                 load_bias = compute_load_bias(elf, runtime_entry);
+                            } else if job.elf_is_pie && runtime_entry >= job.elf_entry_va {
+                                load_bias = runtime_entry - job.elf_entry_va;
                             }
                         } else if info.result == domain_state::EXITED {
                             finished = true;
@@ -894,6 +886,13 @@ impl InitShellHost {
                 }
                 self.bg_exit_codes.push((job.dom_cap, job.exit_code as i32));
                 if faulted {
+                    self.record_domain_crash(
+                        job.dom_cap,
+                        job.dom_id,
+                        &job.name,
+                        load_bias,
+                        crash_fault::PAGE_FAULT,
+                    );
                     let res = ProcRunResult {
                         exit_code: -1,
                         faulted: true,

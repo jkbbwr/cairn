@@ -9,7 +9,7 @@ use cairn_net::tls::{
     Ed25519Signer, Tls13Client, Tls13Server, ed25519_verify,
     generate_default_self_signed_ed25519_cert,
 };
-use cairn_sh::parse_boot_tree;
+use cairn_sh::{ShellHost, ShellPrivilege, ShellState, exec_command_with_privilege, parse_boot_tree};
 use cairn_std::TarArchive;
 use cairn_store::CairnStore;
 use cairn_svc::crash::{
@@ -43,7 +43,11 @@ use cairn_test::{
 };
 
 use super::{spawn_elf_from_initrd, strip_ansi};
-use crate::proc_host::{CaptureProcIo, EscrowGrantReq, push_proc_cqe, run_proc_program};
+use crate::proc_host::{
+    CaptureProcIo, EscrowGrantReq, INSPECT_QUERY_ENTRY_VA, compute_load_bias,
+    inspect_domain_field, push_proc_cqe, run_proc_program,
+};
+use crate::sh_host::InitShellHost;
 use crate::supervisor::{
     attach_usb_direct_client, create_consumer_ring, create_endpoint, create_producer_ring,
     detach_usb_direct_client, ensure_dma_buffer_at, unmap_peer_ring,
@@ -3462,5 +3466,260 @@ pub(super) fn test_system_services_time_log_session_crash_dns_dev(
     }
 
     Ok(())
+}
+
+/// Test #29: Live end-to-end verification of:
+/// 1. Live `InitShellHost` service mesh commands (`mounts`, `audit verify`, `time status`,
+///    `session list`, `dns stats`, `dev list`, `crash list`) over real isolated daemons.
+/// 2. Live domain fault capture (`fault-probe` -> `record_domain_crash` -> `crash-svc`) and
+///    tamper-evident SHA-256 audit chain verification (`log-svc`, `valid=true`).
+/// 3. Stage-2 store-backed ELF loading & execution of a sealed `(owner:"sys", kind:"bin",
+///    name:"stage2-dmesg")` PIE binary not present in Stage-1 `initrd.tar`.
+pub(super) fn test_live_service_mesh_audit_crash_and_stage2_store_exec(
+    ctx: &mut TestCtx<'_>,
+    archive: TarArchive<'static>,
+) -> Result<(), &'static str> {
+    let boot = ctx.boot();
+    let slab = ctx.slab();
+    let (sys_ref, next_ud_ref) = ctx.sys_and_next_ud();
+    let sys = core::mem::replace(sys_ref, unsafe { boot.system_ring() });
+    let mut host = InitShellHost::new(boot, sys, slab, *next_ud_ref, archive);
+
+    let run_sh = |h: &mut InitShellHost, state: &mut ShellState, cmd: &str| -> (i64, alloc::string::String) {
+        h.capture_output = Some(alloc::string::String::new());
+        exec_command_with_privilege(h, state, ShellPrivilege::Admin, cmd);
+        let raw = h.capture_output.take().unwrap_or_default();
+        (state.last_exit_code, strip_ansi(&raw))
+    };
+
+    let test_res: Result<(), &'static str> = (|| {
+        // 1. Spawn live service mesh: store-svc, fs-svc, log-svc, time-svc, session-svc,
+        //    crash-svc, dns-svc, dev-svc (honoring compact boot.tree quotas: 8M/4M).
+        const MESH_STORAGE_QUOTA: u64 = 8 * 1024 * 1024;
+        const MESH_SVC_QUOTA: u64 = 4 * 1024 * 1024;
+        cairn_check!(
+            host.spawn_store_svc_instance(MESH_STORAGE_QUOTA).is_some(),
+            "failed to spawn live store-svc"
+        );
+        cairn_check!(
+            host.spawn_fs_svc_instance(MESH_STORAGE_QUOTA).is_some(),
+            "failed to spawn live fs-svc"
+        );
+        cairn_check!(
+            host.spawn_log_svc_instance(MESH_SVC_QUOTA).is_some(),
+            "failed to spawn live log-svc"
+        );
+        cairn_check!(
+            host.spawn_time_svc_instance(MESH_SVC_QUOTA).is_some(),
+            "failed to spawn live time-svc"
+        );
+        cairn_check!(
+            host.spawn_session_svc_instance(MESH_SVC_QUOTA).is_some(),
+            "failed to spawn live session-svc"
+        );
+        cairn_check!(
+            host.spawn_crash_svc_instance(MESH_SVC_QUOTA).is_some(),
+            "failed to spawn live crash-svc"
+        );
+        cairn_check!(
+            host.spawn_dns_svc_instance(MESH_SVC_QUOTA).is_some(),
+            "failed to spawn live dns-svc"
+        );
+        cairn_check!(
+            host.spawn_dev_svc_instance(MESH_SVC_QUOTA).is_some(),
+            "failed to spawn live dev-svc"
+        );
+
+        let mut sh_state = ShellState::default();
+
+        // Exercise live `cairn-sh` commands against all running services.
+        let (rc, out_mounts) = run_sh(&mut host, &mut sh_state, "mounts");
+        cairn_check_eq!(rc, 0, "cairn-sh 'mounts' exited non-zero");
+        cairn_check!(
+            out_mounts.contains("/tmp") && out_mounts.contains("tmpfs"),
+            "cairn-sh 'mounts' missing live /tmp tmpfs mount"
+        );
+
+        // Mutating mount + umount emits AuditKind::MountChange into log-svc.
+        let (rc, out_mnt) = run_sh(
+            &mut host,
+            &mut sh_state,
+            "mount /ci-mesh mem:1M tmpfs rw",
+        );
+        cairn_check_eq!(rc, 0, "cairn-sh 'mount /ci-mesh' failed");
+        cairn_check!(
+            out_mnt.contains("/ci-mesh"),
+            "cairn-sh 'mount /ci-mesh' missing confirmation"
+        );
+        let (rc, _) = run_sh(&mut host, &mut sh_state, "umount /ci-mesh");
+        cairn_check_eq!(rc, 0, "cairn-sh 'umount /ci-mesh' failed");
+
+        let (rc, out_time) = run_sh(&mut host, &mut sh_state, "time status");
+        cairn_check_eq!(rc, 0, "cairn-sh 'time status' exited non-zero");
+        cairn_check!(
+            out_time.contains("time-svc:") && out_time.contains("tz="),
+            "cairn-sh 'time status' missing live time-svc output"
+        );
+
+        let (rc, out_sess) = run_sh(&mut host, &mut sh_state, "session list");
+        cairn_check_eq!(rc, 0, "cairn-sh 'session list' exited non-zero");
+        cairn_check!(
+            out_sess.contains("admin") && out_sess.contains("ACTIVE"),
+            "cairn-sh 'session list' missing live active session"
+        );
+
+        let (rc, out_dns) = run_sh(&mut host, &mut sh_state, "dns stats");
+        cairn_check_eq!(rc, 0, "cairn-sh 'dns stats' exited non-zero");
+        cairn_check!(
+            out_dns.contains("dns-svc:") && out_dns.contains("hits="),
+            "cairn-sh 'dns stats' missing live dns-svc counters"
+        );
+
+        let (rc, out_dev) = run_sh(&mut host, &mut sh_state, "dev list");
+        cairn_check_eq!(rc, 0, "cairn-sh 'dev list' exited non-zero");
+        cairn_check!(
+            out_dev.contains("pci"),
+            "cairn-sh 'dev list' missing live QEMU PCI topology"
+        );
+
+        let (rc, out_crash0) = run_sh(&mut host, &mut sh_state, "crash list");
+        cairn_check_eq!(rc, 0, "cairn-sh initial 'crash list' exited non-zero");
+        cairn_check!(
+            !out_crash0.is_empty(),
+            "cairn-sh initial 'crash list' returned empty output"
+        );
+
+        // 2. Spawn `fault-probe` without a pager, let it fault, and verify `record_domain_crash`
+        //    populates `crash-svc` + `log-svc` audit chain verifies `valid=true`.
+        let fault_elf = archive
+            .find("fault-probe.elf")
+            .or_else(|| archive.find("fault-probe"))
+            .ok_or("fault-probe missing from initrd.tar")?;
+        let (_alias, fp_cap, fp_dom_id) = host
+            .spawn_from_initrd(
+                "fault-probe.elf",
+                Some("fault-probe"),
+                TrustTier::User,
+                MESH_SVC_QUOTA,
+            )
+            .map_err(|_| "spawning fault-probe via InitShellHost failed")?;
+
+        let mut faulted = false;
+        for _ in 0..MAX_FAULT_POLL_ITERS {
+            let ud = host.alloc_ud();
+            match host.submit(cairn_test::sqe_inspect_domain(fp_cap, ud)) {
+                Ok(cqe) if cqe.result == domain_state::FAULTED => {
+                    faulted = true;
+                    break;
+                }
+                _ => {
+                    let _ = cairn_test::ring_enter(cairn_test::enter_flags::YIELD, 0, 0);
+                }
+            }
+        }
+        cairn_check!(faulted, "fault-probe did not transition to FAULTED");
+
+        let runtime_entry = {
+            let sys = host.sys.as_mut().expect("SystemRing missing");
+            inspect_domain_field(sys, &mut host.next_ud, fp_cap, INSPECT_QUERY_ENTRY_VA)
+        };
+        let load_bias = compute_load_bias(fault_elf, runtime_entry);
+        host.record_domain_crash(
+            fp_cap,
+            fp_dom_id,
+            "fault-probe",
+            load_bias,
+            crash_fault::PAGE_FAULT,
+        );
+        let _ = host.revoke_cap(fp_cap);
+
+        let (rc, out_crash_list) = run_sh(&mut host, &mut sh_state, "crash list");
+        cairn_check_eq!(rc, 0, "cairn-sh 'crash list' after fault failed");
+        cairn_check!(
+            out_crash_list.contains("fault-probe") && !out_crash_list.contains("0x0000000000000000"),
+            "crash list missing fault-probe with non-zero PC"
+        );
+
+        let (rc, out_crash_show) = run_sh(&mut host, &mut sh_state, "crash show 1");
+        cairn_check_eq!(rc, 0, "cairn-sh 'crash show 1' failed");
+        cairn_check!(
+            out_crash_show.contains("fault-probe") && out_crash_show.contains("rel +0x"),
+            "crash show 1 missing fault-probe relative PC report"
+        );
+
+        let (rc, out_audit_verify) = run_sh(&mut host, &mut sh_state, "audit verify");
+        cairn_check_eq!(rc, 0, "cairn-sh 'audit verify' exited non-zero");
+        cairn_check!(
+            out_audit_verify.contains("valid=true") && !out_audit_verify.contains("0 record(s)"),
+            "audit verify must report valid=true with recorded audit events"
+        );
+
+        let (rc, out_audit_tail) = run_sh(&mut host, &mut sh_state, "audit tail 10");
+        cairn_check_eq!(rc, 0, "cairn-sh 'audit tail 10' failed");
+        cairn_check!(
+            out_audit_tail.contains("mount_change"),
+            "audit tail missing recorded mount_change audit event"
+        );
+
+        // 3. Stage-2 store-backed ELF loading & execution:
+        //    Store real `dmesg` PIE ELF into `store-svc` under scoped `(owner:"sys", kind:"bin",
+        //    name:"stage2-dmesg")` + seal, verify absent from `initrd.tar`, and execute it live!
+        cairn_check!(
+            archive.find("stage2-dmesg").is_none() && archive.find("stage2-dmesg.elf").is_none(),
+            "stage2-dmesg must not exist in Stage-1 initrd.tar"
+        );
+        let dmesg_elf = archive
+            .find("dmesg")
+            .or_else(|| archive.find("dmesg.elf"))
+            .ok_or("dmesg ELF missing from initrd.tar")?;
+
+        {
+            let (store_svc, _, _) = host
+                .store_svc
+                .as_mut()
+                .ok_or("store-svc missing during Stage-2 upload")?;
+            let sys = host.sys.as_mut().expect("SystemRing missing");
+            let _ = store_svc.unseal(sys, "stage2-dmesg");
+            let _ = store_svc.delete(sys, "stage2-dmesg");
+            store_svc
+                .put_scoped(sys, "sys", "bin", "stage2-dmesg", &[], dmesg_elf)
+                .map_err(|_| "store-svc put_scoped(sys/bin/stage2-dmesg) failed")?;
+            store_svc
+                .seal(sys, "stage2-dmesg")
+                .map_err(|_| "store-svc seal(stage2-dmesg) failed")?;
+        }
+
+        let mut stage2_out = alloc::string::String::new();
+        let exec_res = host
+            .exec_program_capture("stage2-dmesg", &["--help"], &[], &mut stage2_out)
+            .map_err(|_| "Stage-2 exec_program_capture(stage2-dmesg) errored")?;
+        cairn_check_eq!(
+            exec_res,
+            Some(0),
+            "Stage-2 stage2-dmesg --help did not execute cleanly with exit code 0"
+        );
+        let clean_stage2_out = strip_ansi(&stage2_out);
+        cairn_check!(
+            clean_stage2_out.contains("dmesg")
+                && clean_stage2_out.contains("kernel ring-buffer log reader"),
+            "Stage-2 stage2-dmesg stdout missing expected dmesg help banner"
+        );
+
+        // Clean up temporary Stage-2 binary from persistent store.
+        let _ = host.store_unseal("stage2-dmesg");
+        let _ = host.store_delete("stage2-dmesg");
+
+        Ok(())
+    })();
+
+    // 4. Cleanly shut down all spawned services and restore TestCtx SystemRing state.
+    host.shutdown_boot_tree_services();
+    host.shutdown_all_devices();
+    if let Some(sys_back) = host.sys.take() {
+        *sys_ref = sys_back;
+    }
+    *next_ud_ref = host.next_ud;
+
+    test_res
 }
 

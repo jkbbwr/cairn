@@ -369,6 +369,39 @@ impl<IO: ProcIo> ProcIo for SubCaptureProcIo<'_, IO> {
     ) -> Result<(usize, [u8; 4], u16), i64> {
         self.inner.net_udp_recv(sys, next_ud, local_port, out)
     }
+
+    fn on_cap_denied(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        opcode: u16,
+        required: ProcCaps,
+    ) {
+        self.inner.on_cap_denied(sys, next_ud, opcode, required);
+    }
+
+    fn on_domain_fault(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        dom_cap: CapId,
+        dom_id: u32,
+        fault_pc: u64,
+        fault_far: u64,
+        load_bias: u64,
+        flight_tail: &[u8],
+    ) {
+        self.inner.on_domain_fault(
+            sys,
+            next_ud,
+            dom_cap,
+            dom_id,
+            fault_pc,
+            fault_far,
+            load_bias,
+            flight_tail,
+        );
+    }
 }
 
 pub(super) fn spawn_nested_child<IO: ProcIo>(
@@ -399,7 +432,18 @@ pub(super) fn spawn_nested_child<IO: ProcIo>(
     } else {
         let stem = name.strip_suffix(".elf").unwrap_or(name);
         let with_ext = format!("{stem}.elf");
-        if let Ok(b) = io.store_get(sys, next_ud, name) {
+        let legacy_bin = format!("bin.{stem}");
+        let scoped_filter = format!("owner=sys kind=bin name={stem}");
+        let scoped_match = io
+            .store_query(sys, next_ud, Some(&scoped_filter))
+            .ok()
+            .and_then(|objs| objs.into_iter().next())
+            .and_then(|obj| io.store_get(sys, next_ud, &obj.name).ok());
+        if let Some(b) = scoped_match {
+            owned_elf = b;
+        } else if let Ok(b) = io.store_get(sys, next_ud, &legacy_bin) {
+            owned_elf = b;
+        } else if let Ok(b) = io.store_get(sys, next_ud, name) {
             owned_elf = b;
         } else if let Ok(b) = io.store_get(sys, next_ud, stem) {
             owned_elf = b;

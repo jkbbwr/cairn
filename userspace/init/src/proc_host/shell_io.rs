@@ -1,5 +1,6 @@
 //! Interactive shell `ProcIo` adapter bridging child programs to `InitShellHost` resources.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -10,7 +11,9 @@ use cairn_ext4::Ext4Volume;
 use cairn_fs::{FatVolume, VirtioBlkDriver};
 use cairn_net::{Ipv4Addr, NetStack, VirtioNetDriver};
 use cairn_store::CairnStore;
+use cairn_svc::crash::{CrashReport, CrashServiceClient, crash_fault};
 use cairn_svc::fs::FsServiceClient;
+use cairn_svc::log_svc::{AuditKind, LogServiceClient};
 use cairn_svc::store_svc::{
     StoreServiceClient, decode_kv_pair, decode_obj_record_header, decode_snap_record,
 };
@@ -18,7 +21,7 @@ use cairn_svc::{NetServiceClient, TtyServiceClient, WireReader};
 use cairn_test::{
     CapId, Console, DomainTelemetry, PAGE_SIZE, SlabView, SystemRing, domain_state, enter_flags,
     errno, ring_enter, sqe_cap_revoke, sqe_console_read_inline, sqe_flags, sqe_inspect_domain,
-    sqe_telemetry_map,
+    sqe_sys_info, sqe_telemetry_map, sys_info_query,
 };
 
 use super::io_trait::{
@@ -26,6 +29,7 @@ use super::io_trait::{
     fs_list_dir_fat, fs_stat_ext4, fs_stat_fat, store_query_objects, store_tag_object,
 };
 use super::sub_io::spawn_nested_child;
+use crate::sh_host::current_crash_arch;
 use crate::sh_host::storage_ops::is_fs_svc_mount_path;
 use crate::supervisor::{
     TrackedDomain, ensure_blk_opt, ensure_ext4_opt, ensure_net_opt, ensure_store_opt,
@@ -63,6 +67,10 @@ pub(crate) struct ShellProcIo<'a> {
     pub(crate) fs_dir_cap: Option<u32>,
     pub(crate) net: &'a mut Option<NetStack<VirtioNetDriver>>,
     pub(crate) net_svc: &'a mut Option<(NetServiceClient, CapId, CapId)>,
+    pub(crate) log_svc: &'a mut Option<(LogServiceClient, CapId, CapId)>,
+    pub(crate) crash_svc: &'a mut Option<(CrashServiceClient, CapId, CapId)>,
+    pub(crate) prog_name: &'a str,
+    pub(crate) init_dom_id: u32,
     pub(crate) tracked: &'a mut Vec<TrackedDomain>,
     pub(crate) allow_sys_ops: bool,
     pub(crate) capture_stdout: Option<&'a mut String>,
@@ -943,6 +951,75 @@ impl ProcIo for ShellProcIo<'_> {
     fn detach_direct_net_client(&mut self, sys: &mut SystemRing, slot: u32) {
         if let Some((svc, _, _)) = self.net_svc.as_mut() {
             let _ = svc.detach_client(sys, slot);
+        }
+    }
+
+    fn on_cap_denied(
+        &mut self,
+        sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        opcode: u16,
+        required: ProcCaps,
+    ) {
+        if let Some((log_svc, _, _)) = self.log_svc.as_mut() {
+            let msg = format!(
+                "denied proc_op={} (missing {})",
+                opcode,
+                required.format_summary()
+            );
+            let _ = log_svc.append_audit(
+                sys,
+                self.init_dom_id,
+                0,
+                AuditKind::CapDenied,
+                self.prog_name,
+                &msg,
+            );
+        }
+    }
+
+    fn on_domain_fault(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        _dom_cap: CapId,
+        dom_id: u32,
+        fault_pc: u64,
+        fault_far: u64,
+        load_bias: u64,
+        flight_tail: &[u8],
+    ) {
+        if let Some((crash_svc, _, _)) = self.crash_svc.as_mut() {
+            let mono_ns = match submit_checked(
+                sys,
+                sqe_sys_info(sys_info_query::BOOT_MODE_AND_CLOCK, bump_ud(next_ud)),
+            ) {
+                Ok(cqe) => cqe.aux64,
+                Err(_) => 0,
+            };
+            let mut backtrace = Vec::new();
+            if fault_pc != 0 {
+                backtrace.push(fault_pc);
+            }
+            let report = CrashReport {
+                crash_id: 0,
+                domain_id: dom_id,
+                vcore_id: 0,
+                arch: current_crash_arch(),
+                fault_kind: crash_fault::PAGE_FAULT,
+                service_name: String::from(self.prog_name),
+                mono_ns,
+                load_bias,
+                pc: fault_pc,
+                sp: 0,
+                fp: 0,
+                lr: 0,
+                far: fault_far,
+                esr: 0,
+                backtrace,
+                flight_tail: flight_tail.to_vec(),
+            };
+            let _ = crash_svc.record_crash(sys, &report);
         }
     }
 }

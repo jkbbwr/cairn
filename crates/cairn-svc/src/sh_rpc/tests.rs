@@ -636,6 +636,115 @@ fn sh_rpc_client_full_user_tier_loopback() {
                             1,
                         )
                     }
+                    sh_op::STORE_GET_BY_ID => {
+                        let id = sqe.args[0];
+                        let max_resp = (sqe.args[1] as usize).min(SLAB_SLOT_SIZE as usize);
+                        let offset = sqe.args[2] as usize;
+                        match store_objs.iter().find(|o| o.0 == id) {
+                            Some(o) => {
+                                let slice = o.2.get(offset..).unwrap_or(&[]);
+                                let n = slice.len().min(max_resp);
+                                if n > 0 {
+                                    assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, &slice[..n]));
+                                }
+                                Cqe::slab(
+                                    sqe.user_data,
+                                    n as i64,
+                                    0,
+                                    SLAB_SLOT,
+                                    SLAB_GEN,
+                                    SH_RESP_SLOT_IDX,
+                                    o.2.len() as u32,
+                                )
+                            }
+                            None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        }
+                    }
+                    sh_op::FS_LIST_MOUNTS => {
+                        let txt = b"/tmp mem:4M tmpfs rw\n";
+                        assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, txt));
+                        Cqe::slab(sqe.user_data, txt.len() as i64, 0, SLAB_SLOT, SLAB_GEN, SH_RESP_SLOT_IDX, 0)
+                    }
+                    sh_op::AUDIT_VERIFY => {
+                        let txt = b"audit chain OK: 1 record(s) verified (valid=true)";
+                        assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, txt));
+                        Cqe::slab(sqe.user_data, txt.len() as i64, 0, SLAB_SLOT, SLAB_GEN, SH_RESP_SLOT_IDX, 0)
+                    }
+                    sh_op::AUDIT_TAIL => {
+                        let txt = format!("[audit] tail limit={}", sqe.args[0]);
+                        assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, txt.as_bytes()));
+                        Cqe::slab(sqe.user_data, txt.len() as i64, 0, SLAB_SLOT, SLAB_GEN, SH_RESP_SLOT_IDX, 0)
+                    }
+                    sh_op::TIME_STATUS => {
+                        let txt = b"time-svc: tz=UTC (+0s)";
+                        assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, txt));
+                        Cqe::slab(sqe.user_data, txt.len() as i64, 0, SLAB_SLOT, SLAB_GEN, SH_RESP_SLOT_IDX, 0)
+                    }
+                    sh_op::SESSION_LIST => {
+                        let txt = b"#1 admin console default ACTIVE";
+                        assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, txt));
+                        Cqe::slab(sqe.user_data, txt.len() as i64, 0, SLAB_SLOT, SLAB_GEN, SH_RESP_SLOT_IDX, 0)
+                    }
+                    sh_op::SESSION_WHO => {
+                        let txt = b"principal=admin sid=#1 space=default state=ACTIVE";
+                        assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, txt));
+                        Cqe::slab(sqe.user_data, txt.len() as i64, 0, SLAB_SLOT, SLAB_GEN, SH_RESP_SLOT_IDX, 0)
+                    }
+                    sh_op::SESSION_LOCK => {
+                        let txt = b"session #1 locked";
+                        assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, txt));
+                        Cqe::slab(sqe.user_data, txt.len() as i64, 0, SLAB_SLOT, SLAB_GEN, SH_RESP_SLOT_IDX, 0)
+                    }
+                    sh_op::SESSION_SET_SPACE => {
+                        let req = srv_slab.slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len).unwrap().to_vec();
+                        let mut r = WireReader::new(&req);
+                        let space = r.read_str16().unwrap();
+                        let txt = format!("session space={space}");
+                        assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, txt.as_bytes()));
+                        Cqe::slab(sqe.user_data, txt.len() as i64, 0, SLAB_SLOT, SLAB_GEN, SH_RESP_SLOT_IDX, 0)
+                    }
+                    sh_op::DNS_STATS => {
+                        let txt = b"dns-svc: hits=1 misses=0";
+                        assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, txt));
+                        Cqe::slab(sqe.user_data, txt.len() as i64, 0, SLAB_SLOT, SLAB_GEN, SH_RESP_SLOT_IDX, 0)
+                    }
+                    sh_op::DNS_HOSTS => {
+                        let txt = b"10.0.2.15 cairn.local";
+                        assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, txt));
+                        Cqe::slab(sqe.user_data, txt.len() as i64, 0, SLAB_SLOT, SLAB_GEN, SH_RESP_SLOT_IDX, 0)
+                    }
+                    sh_op::DEV_LIST => {
+                        let txt = b"pci 00:01.0 virtio-blk";
+                        assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, txt));
+                        Cqe::slab(sqe.user_data, txt.len() as i64, 0, SLAB_SLOT, SLAB_GEN, SH_RESP_SLOT_IDX, 0)
+                    }
+                    sh_op::DEV_EVENTS => {
+                        let txt = b"seq=1 Attached";
+                        assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, txt));
+                        Cqe::slab(sqe.user_data, txt.len() as i64, 0, SLAB_SLOT, SLAB_GEN, SH_RESP_SLOT_IDX, 0)
+                    }
+                    sh_op::DEV_POWER => {
+                        let txt = b"power: AC=online";
+                        assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, txt));
+                        Cqe::slab(sqe.user_data, txt.len() as i64, 0, SLAB_SLOT, SLAB_GEN, SH_RESP_SLOT_IDX, 0)
+                    }
+                    sh_op::CRASH_LIST => {
+                        let txt = b"#1 fault-probe";
+                        assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, txt));
+                        Cqe::slab(sqe.user_data, txt.len() as i64, 0, SLAB_SLOT, SLAB_GEN, SH_RESP_SLOT_IDX, 0)
+                    }
+                    sh_op::CRASH_SHOW => {
+                        let txt = format!("crash #{} rel +0x1234", sqe.args[0]);
+                        assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, txt.as_bytes()));
+                        Cqe::slab(sqe.user_data, txt.len() as i64, 0, SLAB_SLOT, SLAB_GEN, SH_RESP_SLOT_IDX, 0)
+                    }
+                    sh_op::FS_MOUNT
+                    | sh_op::FS_UMOUNT
+                    | sh_op::AUDIT_ROTATE
+                    | sh_op::TIME_SET_TZ
+                    | sh_op::DNS_ADD_HOST
+                    | sh_op::DNS_FLUSH
+                    | sh_op::CRASH_CLEAR => Cqe::simple(sqe.user_data, errno::ERR_PERM, 0),
                     _ => Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0),
                 };
 
@@ -816,6 +925,64 @@ fn sh_rpc_client_full_user_tier_loopback() {
         core::str::from_utf8(&scratch[..bt_len]).unwrap(),
         "service tty0 { restart = always; }\n"
     );
+
+    // Scoped store_get_by_id + live service mesh inspection RPCs
+    let n = client.store_get_by_id(&mut sys, id, &mut scratch).unwrap();
+    assert_eq!(&scratch[..n], b"v1+v2");
+    assert_eq!(
+        client.store_get_by_id(&mut sys, 9999, &mut scratch),
+        Err(errno::ERR_INVAL)
+    );
+
+    let n = client.fs_list_mounts(&mut sys, &mut scratch).unwrap();
+    assert!(core::str::from_utf8(&scratch[..n]).unwrap().contains("/tmp"));
+
+    let n = client.audit_verify(&mut sys, &mut scratch).unwrap();
+    assert!(core::str::from_utf8(&scratch[..n]).unwrap().contains("valid=true"));
+
+    let n = client.audit_tail(&mut sys, 5, &mut scratch).unwrap();
+    assert!(core::str::from_utf8(&scratch[..n]).unwrap().contains("limit=5"));
+
+    let n = client.time_status(&mut sys, &mut scratch).unwrap();
+    assert!(core::str::from_utf8(&scratch[..n]).unwrap().contains("UTC"));
+
+    let n = client.session_list(&mut sys, &mut scratch).unwrap();
+    assert!(core::str::from_utf8(&scratch[..n]).unwrap().contains("admin"));
+
+    let n = client.session_who(&mut sys, &mut scratch).unwrap();
+    assert!(core::str::from_utf8(&scratch[..n]).unwrap().contains("principal=admin"));
+
+    let n = client.session_lock(&mut sys, &mut scratch).unwrap();
+    assert!(core::str::from_utf8(&scratch[..n]).unwrap().contains("locked"));
+
+    let n = client
+        .session_set_space(&mut sys, "work", &mut scratch)
+        .unwrap();
+    assert_eq!(
+        core::str::from_utf8(&scratch[..n]).unwrap(),
+        "session space=work"
+    );
+
+    let n = client.dns_stats(&mut sys, &mut scratch).unwrap();
+    assert!(core::str::from_utf8(&scratch[..n]).unwrap().contains("hits=1"));
+
+    let n = client.dns_hosts(&mut sys, &mut scratch).unwrap();
+    assert!(core::str::from_utf8(&scratch[..n]).unwrap().contains("cairn.local"));
+
+    let n = client.dev_list(&mut sys, &mut scratch).unwrap();
+    assert!(core::str::from_utf8(&scratch[..n]).unwrap().contains("virtio-blk"));
+
+    let n = client.dev_events(&mut sys, &mut scratch).unwrap();
+    assert!(core::str::from_utf8(&scratch[..n]).unwrap().contains("Attached"));
+
+    let n = client.dev_power(&mut sys, &mut scratch).unwrap();
+    assert!(core::str::from_utf8(&scratch[..n]).unwrap().contains("AC=online"));
+
+    let n = client.crash_list(&mut sys, &mut scratch).unwrap();
+    assert!(core::str::from_utf8(&scratch[..n]).unwrap().contains("fault-probe"));
+
+    let n = client.crash_show(&mut sys, 1, &mut scratch).unwrap();
+    assert!(core::str::from_utf8(&scratch[..n]).unwrap().contains("rel +0x1234"));
 
     stop_flag.store(true, Ordering::Release);
     server.join().expect("mock sh_rpc server panicked");

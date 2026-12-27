@@ -1,6 +1,6 @@
 #![no_std]
 #![no_main]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! Cairn OS standalone capability-sandboxed async SSH-2 server (`sshd`).
 //!
@@ -8,10 +8,11 @@
 //! RFC 8731 `curve25519-sha256` + `ssh-ed25519` + `chacha20-poly1305@openssh.com` /
 //! `aes256-gcm@openssh.com`), `cairn::svc::pty::PtyPair` (capability-scoped PTY line
 //! discipline), `cairn::task::{AsyncTcpListener, AsyncTcpStream, select2}`, `cairn::lifecycle`,
-//! and `cairn::std::{store, random, process::Command}`.
+//! `cairn::svc::vault::VaultClient` (`--vault-key <key_id>`), and
+//! `cairn::std::{store, random, process::Command}`.
 //!
 //! Usage:
-//!   `sshd [port] [--auth-keys <store_obj>] [--quiet|-q] [--once|-1] [--keygen]`
+//!   `sshd [port] [--host-key <store_obj>] [--vault-key <key_id>] [--auth-keys <store_obj>] [--quiet|-q] [--once|-1] [--keygen]`
 
 extern crate alloc;
 
@@ -19,20 +20,38 @@ mod session;
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
+use core::ptr::NonNull;
+use core::sync::atomic::{Ordering, compiler_fence};
 
+use cairn::abi::{
+    CapId, ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, RingProducer, Sqe, opcode,
+};
 use cairn::lifecycle;
+use cairn::lowlevel::SlabView;
 use cairn::prelude::*;
+use cairn::rt::{OnDemandSysRing, with_vcore_sys};
 use cairn::std::{env, io, net, random, store, sync::Mutex};
+use cairn::svc::vault::{VaultClient, VaultKeyKind};
 use cairn::task::{self, AsyncTcpListener, AsyncTcpStream, Either};
-use cairn_ssh::{AuthorizedKeys, HostKey, SshEvent, SshServer};
+use cairn_ssh::{
+    AuthorizedKeys, HostKey, SshEvent, SshServer, base64_encode, ed25519_fingerprint_sha256,
+    encode_ed25519_pubkey_blob,
+};
 
 use crate::session::{SHELL_PROMPT, ShellSession, execute_command};
 
-const USAGE: &str =
-    "usage: sshd [port] [--auth-keys <store_obj>] [--quiet|-q] [--once|-1] [--keygen]";
+const USAGE: &str = "usage: sshd [port] [--host-key <store_obj>] [--vault-key <key_id>] [--auth-keys <store_obj>] [--quiet|-q] [--once|-1] [--keygen]";
 const DEFAULT_PORT: u16 = 2222;
 const HOST_KEY_STORE_OBJ: &str = "ssh.host_ed25519";
 const AUTH_KEYS_STORE_OBJ: &str = "ssh.authorized_keys";
+
+/// Dedicated virtual address window for attaching an optional `vault-svc` (`cairn.vault.v1`)
+/// SPSC channel when granted as a `CapEndpoint` (`VAULT_ENDPOINT_CAP` / `VAULT_EP_CAP`).
+const VAULT_CLIENT_RING_VA: u64 = 0x0000_0000_0C80_0000;
+
+/// Maximum sealed ciphertext buffer size for a 32-byte Ed25519 host key envelope
+/// (`12-byte nonce + 16-byte AES-256-GCM tag + 32-byte seed = 60 bytes`).
+const MAX_SEALED_HOST_KEY_BYTES: usize = 128;
 
 struct SshdState {
     host_key: HostKey,
@@ -42,28 +61,309 @@ struct SshdState {
     once: bool,
 }
 
-/// Loads the Ed25519 host key from `cairn-store` (`ssh.host_ed25519`), or generates a fresh
-/// key using Ring-0's CSPRNG (`OP_RANDOM`), stores it, and seals it immutable.
-fn load_or_generate_host_key(quiet: bool) -> (HostKey, &'static str) {
-    if let Ok(bytes) = store::get(HOST_KEY_STORE_OBJ)
+#[allow(unsafe_code)]
+fn volatile_zeroize(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned mutable reference to a byte inside `buf`.
+        unsafe {
+            core::ptr::write_volatile(b, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+fn parse_vault_key_selector(selector: &str) -> (u64, &str) {
+    if let Ok(id) = selector.parse::<u64>()
+        && id > 0
+    {
+        (id, "")
+    } else {
+        (0, selector)
+    }
+}
+
+/// Discovers a `vault-svc` (`cairn.vault.v1`) SPSC channel from pre-mapped `LaunchBlock`
+/// properties (`VAULT_PROD_VA`..) or a granted `CapEndpoint` (`VAULT_ENDPOINT_CAP` / `VAULT_EP_CAP`).
+#[allow(unsafe_code)]
+fn connect_vault_from_env() -> Option<VaultClient> {
+    if let (
+        Some(prod_va),
+        Some(cons_va),
+        Some(sq_va),
+        Some(cq_va),
+        Some(ring_len),
+        Some(slab_va),
+        Some(slab_slot),
+        Some(slab_gen),
+        Some(slot_size),
+        Some(slot_count),
+    ) = (
+        env::var::<u64>("VAULT_PROD_VA"),
+        env::var::<u64>("VAULT_CONS_VA"),
+        env::var::<u64>("VAULT_SQ_VA"),
+        env::var::<u64>("VAULT_CQ_VA"),
+        env::var::<u64>("VAULT_RING_LEN"),
+        env::var::<u64>("VAULT_SLAB_VA"),
+        env::var::<u64>("VAULT_SLAB_SLOT"),
+        env::var::<u64>("VAULT_SLAB_GEN"),
+        env::var::<u64>("VAULT_SLAB_SLOT_SIZE"),
+        env::var::<u64>("VAULT_SLAB_SLOT_COUNT"),
+    ) {
+        let ring_len = ring_len as u32;
+        let slot_size = slot_size as u32;
+        let slot_count = slot_count as u32;
+        if prod_va != 0
+            && cons_va != 0
+            && sq_va != 0
+            && cq_va != 0
+            && ring_len >= 2
+            && ring_len.is_power_of_two()
+            && slab_va != 0
+            && slot_size > 0
+            && slot_count >= 2
+        {
+            let doorbell = env::var::<CapId>("VAULT_DOORBELL_CAP").unwrap_or(CapId::INVALID);
+            // SAFETY: LaunchBlock properties are populated by the trusted supervisor with
+            // valid mapped SPSC producer ring and BufferSlab virtual addresses.
+            let ring = unsafe {
+                RingProducer::new(
+                    NonNull::new(prod_va as usize as *mut ProducerControl)?,
+                    NonNull::new(cons_va as usize as *mut ConsumerControl)?,
+                    NonNull::new(sq_va as usize as *mut Sqe)?,
+                    ring_len,
+                    NonNull::new(cq_va as usize as *mut Cqe)?,
+                    ring_len,
+                )
+            };
+            let slab = unsafe {
+                SlabView::new(
+                    slab_va as usize as *mut u8,
+                    slab_slot as u16,
+                    slab_gen as u16,
+                    slot_size,
+                    slot_count,
+                )
+            };
+            return Some(VaultClient::new(ring, slab, doorbell));
+        }
+    }
+
+    let ep_cap =
+        env::var::<CapId>("VAULT_ENDPOINT_CAP").or_else(|| env::var::<CapId>("VAULT_EP_CAP"))?;
+    if ep_cap == CapId::INVALID {
+        return None;
+    }
+    let cqe = with_vcore_sys(|sys, vc| {
+        let ud = vc.alloc_ud();
+        sys.submit_sync(Sqe {
+            opcode: opcode::OP_RING_CREATE,
+            flags: 0,
+            cap_or_grant: ep_cap.raw(),
+            user_data: ud,
+            args: [VAULT_CLIENT_RING_VA, 0, 0, 0],
+            ..Sqe::default()
+        })
+        .ok()
+    })??;
+    if cqe.result < 0 {
+        return None;
+    }
+    let db_cap = CapId(cqe.result as u32);
+    let slab_slot = (cqe.aux32 & 0xFFFF) as u16;
+    let slab_gen = (cqe.aux32 >> 16) as u16;
+    let ring_len = (cqe.aux64 & 0xFFFF_FFFF) as u32;
+    let slot_size = (cqe.aux64 >> 32) as u32;
+    if ring_len < 2 || !ring_len.is_power_of_two() || slot_size < PAGE_SIZE as u32 {
+        return None;
+    }
+    let slot_count = if slot_size <= PAGE_SIZE as u32 { 16 } else { 8 };
+    if slot_count < 2 {
+        return None;
+    }
+    let base = VAULT_CLIENT_RING_VA as usize;
+    // SAFETY: `OP_RING_CREATE` just mapped the producer ring and shared slab at `base`.
+    let ring = unsafe {
+        RingProducer::new(
+            NonNull::new(base as *mut ProducerControl)?,
+            NonNull::new((base + PAGE_SIZE) as *mut ConsumerControl)?,
+            NonNull::new((base + 64) as *mut Sqe)?,
+            ring_len,
+            NonNull::new((base + PAGE_SIZE + 64) as *mut Cqe)?,
+            ring_len,
+        )
+    };
+    let slab = unsafe {
+        SlabView::new(
+            (base + 2 * PAGE_SIZE) as *mut u8,
+            slab_slot,
+            slab_gen,
+            slot_size,
+            slot_count,
+        )
+    };
+    Some(VaultClient::new(ring, slab, db_cap))
+}
+
+enum VaultHostKeyOutcome {
+    /// Unsealed a vault-protected Ed25519 host key envelope into a [`HostKey`] for
+    /// `cairn-ssh::SshServer` (which currently takes a concrete `HostKey` value).
+    UnsealedHostKey(HostKey, &'static str),
+    /// Verified a hardware-isolated Ed25519 oracle key held strictly inside `vault-svc`
+    /// (`vault_op::PUBLIC_KEY` + `vault_op::SIGN_ED25519`), printing its OpenSSH pubkey/fingerprint.
+    OracleVerified { public_key: [u8; 32] },
+}
+
+/// Resolves `--vault-key <selector>` against `vault-svc` (`cairn.vault.v1`).
+///
+/// Architectural note: `cairn-ssh::SshServer::new` currently requires a concrete `HostKey`
+/// value rather than a pluggable `SshHostSigner` trait (keeping `crates/cairn-ssh/` untouched).
+/// Therefore `--vault-key <selector>` supports:
+/// 1. Unsealing a vault-DEK-encrypted host key envelope stored in `cairn-store`
+///    (`ssh.vault_host_key.<selector>` or `--host-key <obj>`) via `vault_op::UNSEAL_SECRET`
+///    (and creating/sealing one via `vault_op::SEAL_SECRET` under `--keygen`) so the host
+///    key is never stored in plaintext at rest.
+/// 2. Querying & self-testing a hardware-isolated Ed25519 key managed directly inside
+///    `vault-svc` via `vault_op::PUBLIC_KEY` + `vault_op::SIGN_ED25519`.
+fn load_vault_host_key(
+    vault_key: &str,
+    explicit_host_key_obj: Option<&str>,
+    keygen: bool,
+) -> cairn::Result<VaultHostKeyOutcome> {
+    let mut vault = connect_vault_from_env().ok_or_else(|| {
+        Error::exit_with(
+            1,
+            format!(
+                "sshd: --vault-key '{vault_key}' requires a vault-svc (cairn.vault.v1) endpoint capability (VAULT_PROD_VA / VAULT_ENDPOINT_CAP)"
+            ),
+        )
+    })?;
+    let mut sys = OnDemandSysRing;
+
+    let sealed_obj = match explicit_host_key_obj {
+        Some(obj) => String::from(obj),
+        None => format!("ssh.vault_host_key.{vault_key}"),
+    };
+    let aad = format!("sshd:host_key:{vault_key}");
+
+    // 1. If a vault-sealed host key envelope exists in cairn-store, unseal it via vault-svc.
+    if let Ok(sealed_blob) = store::get(&sealed_obj) {
+        let mut seed_buf = [0u8; 64];
+        let n = vault
+            .unseal_secret(&mut sys, aad.as_bytes(), &sealed_blob, &mut seed_buf)
+            .map_err(|e| {
+                volatile_zeroize(&mut seed_buf);
+                Error::exit_with(
+                    1,
+                    format!(
+                        "sshd: vault-svc failed to unseal host key '{sealed_obj}': {}",
+                        errno_name(e)
+                    ),
+                )
+            })?;
+        if n != 32 {
+            volatile_zeroize(&mut seed_buf);
+            return Err(Error::exit_with(
+                1,
+                format!("sshd: unsealed vault host key '{sealed_obj}' has invalid length {n} (expected 32)"),
+            ));
+        }
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&seed_buf[..32]);
+        volatile_zeroize(&mut seed_buf);
+        let hk = HostKey::from_seed(seed);
+        volatile_zeroize(&mut seed);
+        return Ok(VaultHostKeyOutcome::UnsealedHostKey(
+            hk,
+            "unsealed via vault-svc",
+        ));
+    }
+
+    // 2. Otherwise check if `vault-svc` holds an isolated Ed25519 oracle key under `vault_key`.
+    let (key_id, key_name) = parse_vault_key_selector(vault_key);
+    if let Ok(pk) = vault.public_key(&mut sys, key_id, key_name)
+        && pk.kind == VaultKeyKind::Ed25519
+        && pk.public_key_len == 32
+    {
+        // Confirm the vault is unlocked and the signing oracle responds to SIGN_ED25519.
+        let _ = vault
+            .sign_ed25519(&mut sys, key_id, key_name, b"cairn-sshd-kex-oracle-probe")
+            .map_err(|e| {
+                Error::exit_with(
+                    1,
+                    format!(
+                        "sshd: vault-svc Ed25519 signing oracle rejected key '{vault_key}': {}",
+                        errno_name(e)
+                    ),
+                )
+            })?;
+        return Ok(VaultHostKeyOutcome::OracleVerified {
+            public_key: pk.public_key,
+        });
+    }
+
+    // 3. Under `--keygen --vault-key <name>`, mint a fresh Ed25519 host key, seal it under
+    //    `vault-svc`'s DEK (`SEAL_SECRET`), and persist only the authenticated ciphertext.
+    if keygen {
+        let mut seed = [0u8; 32];
+        random::fill_bytes(&mut seed);
+        let mut sealed = [0u8; MAX_SEALED_HOST_KEY_BYTES];
+        let sealed_len = vault
+            .seal_secret(&mut sys, aad.as_bytes(), &seed, &mut sealed)
+            .map_err(|e| {
+                volatile_zeroize(&mut seed);
+                Error::exit_with(
+                    1,
+                    format!(
+                        "sshd: vault-svc failed to seal new host key '{vault_key}': {}",
+                        errno_name(e)
+                    ),
+                )
+            })?;
+        let hk = HostKey::from_seed(seed);
+        volatile_zeroize(&mut seed);
+        let source = match store::put(&sealed_obj, &sealed[..sealed_len]) {
+            Ok(()) => {
+                let _ = store::seal(&sealed_obj);
+                "sealed via vault-svc in cairn-store"
+            }
+            Err(_) => "sealed via vault-svc (ephemeral; cairn-store unavailable)",
+        };
+        return Ok(VaultHostKeyOutcome::UnsealedHostKey(hk, source));
+    }
+
+    Err(Error::exit_with(
+        1,
+        format!(
+            "sshd: vault key '{vault_key}' not found in vault-svc and sealed envelope '{sealed_obj}' not found in cairn-store (run `sshd --keygen --vault-key {vault_key}`)"
+        ),
+    ))
+}
+
+/// Loads the Ed25519 host key from `cairn-store` (`host_key_obj`, default `ssh.host_ed25519`),
+/// or generates a fresh key using Ring-0's CSPRNG (`OP_RANDOM`), stores it, and seals it immutable.
+fn load_or_generate_host_key(host_key_obj: &str, quiet: bool) -> (HostKey, &'static str) {
+    if let Ok(bytes) = store::get(host_key_obj)
         && bytes.len() == 32
     {
         let mut seed = [0u8; 32];
         seed.copy_from_slice(&bytes);
-        return (HostKey::from_seed(seed), "loaded from cairn-store");
+        let hk = HostKey::from_seed(seed);
+        volatile_zeroize(&mut seed);
+        return (hk, "loaded from cairn-store");
     }
 
     let mut seed = [0u8; 32];
     random::fill_bytes(&mut seed);
     let hk = HostKey::from_seed(seed);
 
-    let source = match store::put(HOST_KEY_STORE_OBJ, &seed) {
+    let source = match store::put(host_key_obj, &seed) {
         Ok(()) => {
-            let _ = store::seal(HOST_KEY_STORE_OBJ);
+            let _ = store::seal(host_key_obj);
             "generated & sealed in cairn-store"
         }
         Err(_) => "ephemeral in-memory (cairn-store unavailable)",
     };
+    volatile_zeroize(&mut seed);
 
     if !quiet {
         println!(
@@ -503,6 +803,8 @@ async fn accept_loop(listener: AsyncTcpListener, state: Arc<SshdState>) {
 #[cairn::main]
 fn main() -> cairn::Result<()> {
     let mut port: u16 = env::var_or("SSH_PORT", DEFAULT_PORT as u32).clamp(1, 65535) as u16;
+    let mut host_key_obj: Option<String> = None;
+    let mut vault_key: Option<String> = None;
     let mut auth_keys_obj = String::from(AUTH_KEYS_STORE_OBJ);
     let mut quiet = false;
     let mut once = false;
@@ -514,6 +816,36 @@ fn main() -> cairn::Result<()> {
             "--quiet" | "-q" => quiet = true,
             "--once" | "-1" => once = true,
             "--keygen" => keygen = true,
+            "--host-key" => {
+                let Some(obj) = args_iter.next() else {
+                    return Err(Error::exit_with(
+                        1,
+                        format!("sshd: --host-key requires a cairn-store object name ({USAGE})"),
+                    ));
+                };
+                if obj.is_empty() {
+                    return Err(Error::exit_with(
+                        1,
+                        format!("sshd: --host-key object name cannot be empty ({USAGE})"),
+                    ));
+                }
+                host_key_obj = Some(obj);
+            }
+            "--vault-key" => {
+                let Some(id) = args_iter.next() else {
+                    return Err(Error::exit_with(
+                        1,
+                        format!("sshd: --vault-key requires a vault key ID or name ({USAGE})"),
+                    ));
+                };
+                if id.is_empty() {
+                    return Err(Error::exit_with(
+                        1,
+                        format!("sshd: --vault-key selector cannot be empty ({USAGE})"),
+                    ));
+                }
+                vault_key = Some(id);
+            }
             "--auth-keys" => {
                 let Some(obj) = args_iter.next() else {
                     return Err(Error::exit_with(
@@ -534,7 +866,23 @@ fn main() -> cairn::Result<()> {
                 return Ok(());
             }
             other => {
-                if let Some(obj) = other.strip_prefix("--auth-keys=") {
+                if let Some(obj) = other.strip_prefix("--host-key=") {
+                    if obj.is_empty() {
+                        return Err(Error::exit_with(
+                            1,
+                            format!("sshd: --host-key object name cannot be empty ({USAGE})"),
+                        ));
+                    }
+                    host_key_obj = Some(String::from(obj));
+                } else if let Some(id) = other.strip_prefix("--vault-key=") {
+                    if id.is_empty() {
+                        return Err(Error::exit_with(
+                            1,
+                            format!("sshd: --vault-key selector cannot be empty ({USAGE})"),
+                        ));
+                    }
+                    vault_key = Some(String::from(id));
+                } else if let Some(obj) = other.strip_prefix("--auth-keys=") {
                     if obj.is_empty() {
                         return Err(Error::exit_with(
                             1,
@@ -556,7 +904,32 @@ fn main() -> cairn::Result<()> {
         }
     }
 
-    let (host_key, key_source) = load_or_generate_host_key(quiet || keygen);
+    let (host_key, key_source) = if let Some(ref vk) = vault_key {
+        match load_vault_host_key(vk, host_key_obj.as_deref(), keygen)? {
+            VaultHostKeyOutcome::UnsealedHostKey(hk, src) => (hk, src),
+            VaultHostKeyOutcome::OracleVerified { public_key } => {
+                let fp = ed25519_fingerprint_sha256(&public_key);
+                let blob = encode_ed25519_pubkey_blob(&public_key);
+                let pub_line = format!("ssh-ed25519 {} cairn@vault", base64_encode(&blob, true));
+                if keygen {
+                    println!("sshd: host key (vault-svc Ed25519 oracle '{vk}')");
+                    println!("  fingerprint : {fp}");
+                    println!("  public key  : {pub_line}");
+                    io::flush();
+                    return Ok(());
+                }
+                return Err(Error::exit_with(
+                    1,
+                    format!(
+                        "sshd: verified vault-svc Ed25519 oracle key '{vk}' ({fp}), but cairn-ssh::SshServer currently requires a HostKey value; seal an envelope with `sshd --keygen --vault-key {vk}`"
+                    ),
+                ));
+            }
+        }
+    } else {
+        let obj = host_key_obj.as_deref().unwrap_or(HOST_KEY_STORE_OBJ);
+        load_or_generate_host_key(obj, quiet || keygen)
+    };
     if keygen {
         println!("sshd: host key ({key_source})");
         println!("  fingerprint : {}", host_key.fingerprint_sha256());
