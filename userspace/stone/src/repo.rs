@@ -551,20 +551,60 @@ pub fn best_candidates(
     best
 }
 
+/// Installed package summary used by dependency resolution & content-addressed upgrades.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledPkg {
+    pub version: String,
+    /// SHA-256 hex of the installed `.stone` bundle (from `<pkg>-meta`'s `bundle_sha256` tag).
+    pub bundle_sha256: Option<String>,
+    /// `true` when installed by `stone` (has a `<pkg>-meta` receipt in `cairn-store`).
+    pub has_meta: bool,
+}
+
+#[cfg(test)]
+impl InstalledPkg {
+    pub fn from_version(version: impl Into<String>) -> Self {
+        Self {
+            version: version.into(),
+            bundle_sha256: None,
+            has_meta: false,
+        }
+    }
+}
+
+/// Returns `true` when repository candidate `entry` is newer than `installed` OR is a
+/// content-addressed rebuild of the same version (changed `.stone` bundle SHA-256).
+#[forbid(unsafe_code)]
+pub fn candidate_needs_upgrade(entry: &RepoIndexEntry, installed: &InstalledPkg) -> bool {
+    match compare_versions(&entry.version, &installed.version) {
+        Ordering::Greater => true,
+        Ordering::Equal if installed.has_meta => {
+            let repo_hex = hex_encode(&entry.sha256);
+            installed.bundle_sha256.as_deref() != Some(repo_hex.as_str())
+        }
+        _ => false,
+    }
+}
+
 /// One planned package action in topological dependency order.
 #[derive(Clone, Debug)]
 pub struct PlannedInstall {
     pub candidate: RepoCandidate,
     pub previous_version: Option<String>,
     pub is_dependency: bool,
+    pub is_rebuild: bool,
 }
 
 /// Resolve topological dependency install order for `roots`, rejecting cycles and missing packages.
+///
+/// When `reinstall_roots` is `true`, explicitly requested roots are always included even when
+/// version and bundle SHA-256 already match.
 #[forbid(unsafe_code)]
 pub fn resolve_install_plan(
     roots: &[&str],
     candidates: &BTreeMap<String, RepoCandidate>,
-    installed: &BTreeMap<String, String>,
+    installed: &BTreeMap<String, InstalledPkg>,
+    reinstall_roots: bool,
 ) -> Result<Vec<PlannedInstall>, String> {
     let mut visiting: Vec<String> = Vec::new();
     let mut visited: BTreeSet<String> = BTreeSet::new();
@@ -574,6 +614,7 @@ pub fn resolve_install_plan(
         resolve_dfs(
             root,
             true,
+            reinstall_roots,
             candidates,
             installed,
             &mut visiting,
@@ -590,7 +631,7 @@ pub fn resolve_install_plan(
 pub fn resolve_makedepends_plan(
     makedepends: &[String],
     candidates: &BTreeMap<String, RepoCandidate>,
-    installed: &BTreeMap<String, String>,
+    installed: &BTreeMap<String, InstalledPkg>,
 ) -> Result<Vec<PlannedInstall>, String> {
     let missing: Vec<&str> = makedepends
         .iter()
@@ -600,7 +641,7 @@ pub fn resolve_makedepends_plan(
     if missing.is_empty() {
         return Ok(Vec::new());
     }
-    let mut plan = resolve_install_plan(&missing, candidates, installed)?;
+    let mut plan = resolve_install_plan(&missing, candidates, installed, false)?;
     for item in &mut plan {
         item.is_dependency = true;
     }
@@ -608,11 +649,13 @@ pub fn resolve_makedepends_plan(
 }
 
 #[forbid(unsafe_code)]
+#[allow(clippy::too_many_arguments)]
 fn resolve_dfs(
     name: &str,
     is_root: bool,
+    reinstall_roots: bool,
     candidates: &BTreeMap<String, RepoCandidate>,
-    installed: &BTreeMap<String, String>,
+    installed: &BTreeMap<String, InstalledPkg>,
     visiting: &mut Vec<String>,
     visited: &mut BTreeSet<String>,
     plan: &mut Vec<PlannedInstall>,
@@ -631,10 +674,11 @@ fn resolve_dfs(
         return Ok(());
     }
 
-    let prev_ver = installed.get(name).cloned();
+    let prev = installed.get(name);
+    let prev_ver = prev.map(|p| p.version.clone());
 
     let Some(candidate) = candidates.get(name) else {
-        if !is_root && prev_ver.is_some() {
+        if !is_root && prev.is_some() {
             visited.insert(String::from(name));
             return Ok(());
         }
@@ -643,9 +687,20 @@ fn resolve_dfs(
         ));
     };
 
-    let needs_install = match prev_ver.as_deref() {
-        None => true,
-        Some(cur) => compare_versions(&candidate.entry.version, cur) == Ordering::Greater,
+    let (needs_install, is_rebuild) = match prev {
+        None => (true, false),
+        Some(cur) => {
+            let cmp = compare_versions(&candidate.entry.version, &cur.version);
+            if cmp == Ordering::Greater {
+                (true, false)
+            } else if is_root && reinstall_roots {
+                (true, true)
+            } else if candidate_needs_upgrade(&candidate.entry, cur) {
+                (true, true)
+            } else {
+                (false, false)
+            }
+        }
     };
 
     if !needs_install {
@@ -655,7 +710,16 @@ fn resolve_dfs(
 
     visiting.push(String::from(name));
     for dep in &candidate.entry.depends {
-        resolve_dfs(dep, false, candidates, installed, visiting, visited, plan)?;
+        resolve_dfs(
+            dep,
+            false,
+            false,
+            candidates,
+            installed,
+            visiting,
+            visited,
+            plan,
+        )?;
     }
     visiting.pop();
 
@@ -664,6 +728,7 @@ fn resolve_dfs(
         candidate: candidate.clone(),
         previous_version: prev_ver,
         is_dependency: !is_root,
+        is_rebuild,
     });
     Ok(())
 }
@@ -736,7 +801,7 @@ mod tests {
         );
 
         let mut installed = BTreeMap::new();
-        installed.insert(String::from("tcc"), String::from("0.9.28"));
+        installed.insert(String::from("tcc"), InstalledPkg::from_version("0.9.28"));
 
         let plan = resolve_makedepends_plan(
             &[String::from("tcc"), String::from("cairn-sdk")],
@@ -763,7 +828,37 @@ mod tests {
             mock_candidate("b", "1.0", "bin", &["a"], &[]),
         );
         let installed = BTreeMap::new();
-        let err = resolve_install_plan(&["a"], &cands, &installed).unwrap_err();
+        let err = resolve_install_plan(&["a"], &cands, &installed, false).unwrap_err();
         assert!(err.contains("dependency cycle"), "got: {err}");
+    }
+
+    #[test]
+    fn same_version_rebuilt_sha256_and_reinstall_flag_trigger_upgrade() {
+        let mut cand = mock_candidate("doom", "1.10", "bin", &[], &[]);
+        cand.entry.sha256 = [0xABu8; 32];
+        let mut cands = BTreeMap::new();
+        cands.insert(String::from("doom"), cand);
+
+        // 1. Installed with matching SHA-256 -> up to date unless reinstall=true.
+        let mut installed = BTreeMap::new();
+        installed.insert(
+            String::from("doom"),
+            InstalledPkg {
+                version: String::from("1.10"),
+                bundle_sha256: Some(hex_encode(&[0xABu8; 32])),
+                has_meta: true,
+            },
+        );
+        assert!(resolve_install_plan(&["doom"], &cands, &installed, false).unwrap().is_empty());
+        let forced = resolve_install_plan(&["doom"], &cands, &installed, true).unwrap();
+        assert_eq!(forced.len(), 1);
+        assert!(forced[0].is_rebuild);
+
+        // 2. Installed with different SHA-256 at the same version -> automatic rebuild upgrade!
+        installed.get_mut("doom").unwrap().bundle_sha256 = Some(hex_encode(&[0x11u8; 32]));
+        let rebuilt = resolve_install_plan(&["doom"], &cands, &installed, false).unwrap();
+        assert_eq!(rebuilt.len(), 1);
+        assert!(rebuilt[0].is_rebuild);
+        assert_eq!(rebuilt[0].previous_version.as_deref(), Some("1.10"));
     }
 }

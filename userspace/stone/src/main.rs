@@ -34,10 +34,10 @@ use bundle::{
     StoneMetaReceipt, abi_layer_to_u8, hex_decode_32, hex_encode, short_hex,
 };
 use repo::{
-    LoadedRepoIndex, PlannedInstall, REPO_INDEX_SCHEMA, REPOS_CONFIG_OBJ, REPOS_CONFIG_SCHEMA,
-    RepoConfig, StoneRepoIndex, best_candidates, compare_versions, contains_ignore_case,
-    encode_repo_configs, is_safe_rel_filename, parse_repo_configs, repo_index_obj_name,
-    resolve_install_plan, resolve_makedepends_plan,
+    InstalledPkg, LoadedRepoIndex, PlannedInstall, REPO_INDEX_SCHEMA, REPOS_CONFIG_OBJ,
+    REPOS_CONFIG_SCHEMA, RepoConfig, StoneRepoIndex, best_candidates, candidate_needs_upgrade,
+    compare_versions, contains_ignore_case, encode_repo_configs, is_safe_rel_filename,
+    parse_repo_configs, repo_index_obj_name, resolve_install_plan, resolve_makedepends_plan,
 };
 use stonebuild::{StoneBuild, split_shell_words};
 
@@ -121,12 +121,12 @@ fn print_help() {
     println!("  stone repo list                         List configured repositories & cache state");
     println!("  stone update [repo] [--insecure]        Sync & Ed25519-verify repo index.stone");
     println!("  stone search [query]                    Search cached verified repo indexes");
-    println!("  stone install <pkg|file.stone> [--yes] [--seal] [--insecure] [--no-build]");
+    println!("  stone install <pkg|file.stone> [--yes] [--reinstall] [--seal] [--insecure] [--no-build]");
     println!("                                          Install binary, SDK, or build -src from source");
     println!("  stone build <dir> [--yes] [--seal] [--insecure]");
     println!("                                          Compile & install a directory with STONEBUILD");
-    println!("  stone upgrade [pkg] [--yes] [--seal] [--insecure]");
-    println!("                                          Atomically upgrade installed stones");
+    println!("  stone upgrade [pkg] [--yes] [--reinstall] [--seal] [--insecure]");
+    println!("                                          Atomically upgrade (incl. rebuilt hashes) stones");
     println!("  stone fetch <url | pkg-src> [name]      Download .stone bundle or unpack -src tree");
     println!("  stone pack <name> <ver> <src> [out]     Pack & sign ELF/data into .stone bundle");
     println!("        [--key <k>] [--caps <c>] [--desc <d>] [--entry <e>] [--depends <a,b>]");
@@ -1057,7 +1057,7 @@ fn cmd_fetch(args: &[String]) -> Result<()> {
                 "usage: stone fetch <pkg-src> [--insecure]",
             ));
         }
-        return install_from_repo(raw_target, true, false, insecure, true);
+        return install_from_repo(raw_target, true, false, insecure, true, false);
     }
 
     let raw_url = raw_target;
@@ -1441,6 +1441,7 @@ fn install_verified_bundle(
     seal_active: bool,
 ) -> Result<()> {
     let prefix_len = STONE_HEADER_LEN + (bundle.manifest_len as usize);
+    let bundle_sha_hex = hex_encode(&sha256(raw_bundle));
 
     // SDK bundle: unpack headers, static libs, and linker script into /ext4/sdk and register
     // `<pkg>` (`kind=sdk`) + `<pkg>-meta` in cairn-store.
@@ -1487,6 +1488,7 @@ fn install_verified_bundle(
                 ("role", "meta"),
                 ("pkg", &bundle.manifest.name),
                 ("version", &bundle.manifest.version),
+                ("bundle_sha256", bundle_sha_hex.as_str()),
                 ("multi", "1"),
                 ("pkg_kind", "sdk"),
             ],
@@ -1584,6 +1586,7 @@ fn install_verified_bundle(
             ("pkg", &bundle.manifest.name),
             ("version", &bundle.manifest.version),
             ("blob", actual_blob.as_str()),
+            ("bundle_sha256", bundle_sha_hex.as_str()),
             ("multi", "1"),
         ];
         if !assets_joined.is_empty() {
@@ -1638,6 +1641,7 @@ fn install_verified_bundle(
             ("pkg", &bundle.manifest.name),
             ("version", &bundle.manifest.version),
             ("blob", actual_blob.as_str()),
+            ("bundle_sha256", bundle_sha_hex.as_str()),
         ],
         meta_existed,
     )?;
@@ -1768,7 +1772,19 @@ fn is_versioned_blob(obj: &StoreObjectInfo) -> bool {
 }
 
 #[forbid(unsafe_code)]
-fn load_installed_packages() -> Result<BTreeMap<String, String>> {
+fn load_installed_packages() -> Result<BTreeMap<String, InstalledPkg>> {
+    let mut meta_by_pkg: BTreeMap<String, Option<String>> = BTreeMap::new();
+    if let Ok(metas) = store::query(Some("role=meta")) {
+        for m in &metas {
+            if let Some(pkg) = tag_val(m, "pkg") {
+                meta_by_pkg.insert(
+                    String::from(pkg),
+                    tag_val(m, "bundle_sha256").map(String::from),
+                );
+            }
+        }
+    }
+
     let mut map = BTreeMap::new();
     for filter in ["kind=bin", "kind=sdk"] {
         let Ok(objs) = store::query(Some(filter)) else {
@@ -1780,7 +1796,18 @@ fn load_installed_packages() -> Result<BTreeMap<String, String>> {
             }
             let pkg = tag_val(obj, "pkg").unwrap_or(obj.name.as_str());
             let ver = tag_val(obj, "version").unwrap_or("0.0.0");
-            map.insert(String::from(pkg), String::from(ver));
+            let (has_meta, bundle_sha256) = match meta_by_pkg.get(pkg) {
+                Some(sha) => (true, sha.clone()),
+                None => (false, None),
+            };
+            map.insert(
+                String::from(pkg),
+                InstalledPkg {
+                    version: String::from(ver),
+                    bundle_sha256,
+                    has_meta,
+                },
+            );
         }
     }
     Ok(map)
@@ -2264,11 +2291,15 @@ fn cmd_search(args: &[String]) -> Result<()> {
             }
             matches += 1;
             let status = match installed.get(&entry.pkg) {
-                Some(inst_ver) => {
-                    let label = format!("[installed v{inst_ver}]");
-                    if compare_versions(&entry.version, inst_ver) == CmpOrdering::Greater {
+                Some(inst) => {
+                    if compare_versions(&entry.version, &inst.version) == CmpOrdering::Greater {
+                        let label = format!("[installed v{}]", inst.version);
+                        format!("{YELLOW}{label:<22}{RESET}")
+                    } else if candidate_needs_upgrade(entry, inst) {
+                        let label = format!("[v{} rebuilt]", inst.version);
                         format!("{YELLOW}{label:<22}{RESET}")
                     } else {
+                        let label = format!("[installed v{}]", inst.version);
                         format!("{BOLD_GREEN}{label:<22}{RESET}")
                     }
                 }
@@ -2328,6 +2359,7 @@ fn cmd_install(args: &[String]) -> Result<()> {
     let mut assume_yes = false;
     let mut insecure = false;
     let mut no_build = false;
+    let mut reinstall = false;
 
     for arg in args {
         match arg.as_str() {
@@ -2336,6 +2368,7 @@ fn cmd_install(args: &[String]) -> Result<()> {
             "--yes" | "-y" => assume_yes = true,
             "--insecure" | "-k" => insecure = true,
             "--no-build" => no_build = true,
+            "--reinstall" | "--force" | "-f" => reinstall = true,
             other if other.starts_with('-') => {
                 return Err(Error::exit_with(
                     1,
@@ -2346,7 +2379,7 @@ fn cmd_install(args: &[String]) -> Result<()> {
                 if target_arg.is_some() {
                     return Err(Error::exit_with(
                         1,
-                        "usage: stone install <pkg_or_file.stone> [--yes] [--seal] [--insecure] [--no-build]",
+                        "usage: stone install <pkg_or_file.stone> [--yes] [--reinstall] [--seal] [--insecure] [--no-build]",
                     ));
                 }
                 target_arg = Some(other);
@@ -2357,7 +2390,7 @@ fn cmd_install(args: &[String]) -> Result<()> {
     let Some(target) = target_arg else {
         return Err(Error::exit_with(
             1,
-            "usage: stone install <pkg_or_file.stone> [--yes] [--seal] [--insecure] [--no-build]",
+            "usage: stone install <pkg_or_file.stone> [--yes] [--reinstall] [--seal] [--insecure] [--no-build]",
         ));
     };
 
@@ -2365,12 +2398,13 @@ fn cmd_install(args: &[String]) -> Result<()> {
         return install_direct_bundle(target, assume_yes, seal_active, insecure, no_build);
     }
 
-    install_from_repo(target, assume_yes, seal_active, insecure, no_build)
+    install_from_repo(target, assume_yes, seal_active, insecure, no_build, reinstall)
 }
 
 struct AppliedSummary {
     pkg: String,
     previous_version: Option<String>,
+    is_rebuild: bool,
     version: String,
     layer: String,
     payload_size: u64,
@@ -2480,6 +2514,7 @@ fn apply_planned_installs(
         summaries.push(AppliedSummary {
             pkg: pkg_name.clone(),
             previous_version: item.previous_version.clone(),
+            is_rebuild: item.is_rebuild,
             version: bundle.manifest.version.clone(),
             layer: String::from(bundle.layer_str()),
             payload_size: bundle.payload.len() as u64,
@@ -2514,6 +2549,9 @@ fn execute_atomic_plan(
             );
             for s in &summaries {
                 let ver_change = match &s.previous_version {
+                    Some(_) if s.is_rebuild => {
+                        format!("{BOLD_GREEN}v{}{RESET} {YELLOW}(rebuilt){RESET}", s.version)
+                    }
                     Some(old) => format!("v{old} -> {BOLD_GREEN}v{}{RESET}", s.version),
                     None => format!("{BOLD_GREEN}v{}{RESET}", s.version),
                 };
@@ -2548,6 +2586,7 @@ fn install_from_repo(
     seal_active: bool,
     insecure: bool,
     no_build: bool,
+    reinstall: bool,
 ) -> Result<()> {
     validate_ident("package name", pkg_name)?;
 
@@ -2590,17 +2629,18 @@ fn install_from_repo(
 
     let installed = load_installed_packages()?;
 
-    let plan = resolve_install_plan(&[pkg_name], &candidates, &installed).map_err(|msg| {
-        Error::exit_with(1, format!("{BOLD_RED}stone install:{RESET} {msg}"))
-    })?;
+    let plan =
+        resolve_install_plan(&[pkg_name], &candidates, &installed, reinstall).map_err(|msg| {
+            Error::exit_with(1, format!("{BOLD_RED}stone install:{RESET} {msg}"))
+        })?;
 
     if plan.is_empty() {
         let cur = installed
             .get(pkg_name)
-            .map(String::as_str)
+            .map(|p| p.version.as_str())
             .unwrap_or("unknown");
         println!(
-            "{BOLD_GREEN}stone install:{RESET} '{BOLD_CYAN}{pkg_name}{RESET}' v{cur} is already up to date"
+            "{BOLD_GREEN}stone install:{RESET} '{BOLD_CYAN}{pkg_name}{RESET}' v{cur} is already up to date (use --reinstall to force)"
         );
         return Ok(());
     }
@@ -2614,6 +2654,7 @@ fn install_from_repo(
     for (idx, item) in plan.iter().enumerate() {
         let role = if item.is_dependency { "dep" } else { "req" };
         let ver_str = match &item.previous_version {
+            Some(_) if item.is_rebuild => format!("v{} (rebuilt)", item.candidate.entry.version),
             Some(old) => format!("v{old} -> v{}", item.candidate.entry.version),
             None => format!("v{}", item.candidate.entry.version),
         };
@@ -3167,6 +3208,7 @@ fn cmd_upgrade(args: &[String]) -> Result<()> {
     let mut assume_yes = false;
     let mut seal_active = false;
     let mut insecure = false;
+    let mut reinstall = false;
 
     for arg in args {
         match arg.as_str() {
@@ -3174,6 +3216,7 @@ fn cmd_upgrade(args: &[String]) -> Result<()> {
             "--seal" => seal_active = true,
             "--no-seal" => seal_active = false,
             "--insecure" | "-k" => insecure = true,
+            "--reinstall" | "--force" | "-f" => reinstall = true,
             other if other.starts_with('-') => {
                 return Err(Error::exit_with(
                     1,
@@ -3184,7 +3227,7 @@ fn cmd_upgrade(args: &[String]) -> Result<()> {
                 if target_pkg.is_some() {
                     return Err(Error::exit_with(
                         1,
-                        "usage: stone upgrade [pkg] [--yes] [--seal] [--insecure]",
+                        "usage: stone upgrade [pkg] [--yes] [--reinstall] [--seal] [--insecure]",
                     ));
                 }
                 target_pkg = Some(other);
@@ -3223,26 +3266,27 @@ fn cmd_upgrade(args: &[String]) -> Result<()> {
 
     if let Some(pkg) = target_pkg {
         validate_ident("package name", pkg)?;
-        let Some(cur_ver) = installed.get(pkg) else {
+        let Some(cur) = installed.get(pkg) else {
             return Err(Error::exit_with(
                 1,
                 format!("{BOLD_RED}stone upgrade:{RESET} package '{pkg}' is not installed"),
             ));
         };
         if let Some(cand) = candidates.get(pkg)
-            && compare_versions(&cand.entry.version, cur_ver) == CmpOrdering::Greater
+            && (reinstall || candidate_needs_upgrade(&cand.entry, cur))
         {
             upgrade_roots.push(String::from(pkg));
         } else {
             println!(
-                "{BOLD_GREEN}stone upgrade:{RESET} '{BOLD_CYAN}{pkg}{RESET}' v{cur_ver} is already up to date"
+                "{BOLD_GREEN}stone upgrade:{RESET} '{BOLD_CYAN}{pkg}{RESET}' v{} is already up to date (use --reinstall to force)",
+                cur.version
             );
             return Ok(());
         }
     } else {
-        for (pkg, cur_ver) in &installed {
+        for (pkg, cur) in &installed {
             if let Some(cand) = candidates.get(pkg)
-                && compare_versions(&cand.entry.version, cur_ver) == CmpOrdering::Greater
+                && (reinstall || candidate_needs_upgrade(&cand.entry, cur))
             {
                 upgrade_roots.push(pkg.clone());
             }
@@ -3255,9 +3299,9 @@ fn cmd_upgrade(args: &[String]) -> Result<()> {
     }
 
     let root_refs: Vec<&str> = upgrade_roots.iter().map(String::as_str).collect();
-    let plan = resolve_install_plan(&root_refs, &candidates, &installed).map_err(|msg| {
-        Error::exit_with(1, format!("{BOLD_RED}stone upgrade:{RESET} {msg}"))
-    })?;
+    let plan = resolve_install_plan(&root_refs, &candidates, &installed, reinstall).map_err(
+        |msg| Error::exit_with(1, format!("{BOLD_RED}stone upgrade:{RESET} {msg}")),
+    )?;
 
     if plan.is_empty() {
         println!("{BOLD_GREEN}stone upgrade:{RESET} all installed stones are up to date");
@@ -3272,6 +3316,10 @@ fn cmd_upgrade(args: &[String]) -> Result<()> {
     );
     for (idx, item) in plan.iter().enumerate() {
         let change = match &item.previous_version {
+            Some(_) if item.is_rebuild => format!(
+                "{BOLD_GREEN}v{}{RESET} {YELLOW}(rebuilt){RESET}",
+                item.candidate.entry.version
+            ),
             Some(old) => format!("v{old} -> {BOLD_GREEN}v{}{RESET}", item.candidate.entry.version),
             None => format!("{YELLOW}(new dep){RESET} v{}", item.candidate.entry.version),
         };
@@ -4262,7 +4310,12 @@ mod tests {
             );
             assert_eq!(fs::read("/ext4/sdk/lib/libcairn_c_rt.a")?, b"!<arch>\n");
             let installed = load_installed_packages()?;
-            assert_eq!(installed.get("cairn-sdk").map(String::as_str), Some("0.1.0"));
+            assert_eq!(
+                installed.get("cairn-sdk").map(|p| p.version.as_str()),
+                Some("0.1.0")
+            );
+            assert!(installed.get("cairn-sdk").unwrap().has_meta);
+            assert!(installed.get("cairn-sdk").unwrap().bundle_sha256.is_some());
 
             // Unpack hello-src with --no-build
             install_direct_bundle("/host/hello-src.stone", true, false, false, true)?;
