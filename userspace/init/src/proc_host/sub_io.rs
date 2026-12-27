@@ -458,6 +458,16 @@ pub(super) fn spawn_nested_child<IO: ProcIo>(
         &owned_elf
     };
 
+    // Detect static non-PIE foreign Linux ELFs (ET_EXEC, e.g. `hello-linux`) before attempting
+    // native Cairn PIE execution so the user gets an immediate actionable Layer-2 hint instead
+    // of a raw page fault on Linux's stack-based `argc`/`argv` entry convention.
+    if elf_slice.len() >= 18 && u16::from_le_bytes([elf_slice[16], elf_slice[17]]) == 2 {
+        let msg = format!(
+            "\x1b[1;33m[abi]\x1b[0m '{name}' is a static Linux (ET_EXEC) ELF, not a Cairn PIE binary.\n  hint: run it under Layer-2 compatibility with: \x1b[1mlinux-emu {name}\x1b[0m\n"
+        );
+        return Ok((126, msg.into_bytes()));
+    }
+
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let prop_refs: Vec<LaunchProp<'_>> = env
         .iter()
@@ -493,5 +503,25 @@ pub(super) fn spawn_nested_child<IO: ProcIo>(
         SUB_EXEC_RING_VA,
         &mut sub_io,
     )?;
+    if res.faulted {
+        let summary = super::format_crash_summary(name, elf_slice, &res);
+        if !captured.is_empty() && !captured.ends_with(b"\n") {
+            captured.push(b'\n');
+        }
+        captured.extend_from_slice(
+            format!("\x1b[1;31m[fault]\x1b[0m {summary}\n").as_bytes(),
+        );
+    } else if res.timed_out {
+        if !captured.is_empty() && !captured.ends_with(b"\n") {
+            captured.push(b'\n');
+        }
+        captured.extend_from_slice(
+            format!(
+                "\x1b[1;33m[timeout]\x1b[0m '{name}' (dom {}) exceeded execution time limit\n",
+                res.domain_id
+            )
+            .as_bytes(),
+        );
+    }
     Ok((res.exit_code as i32, captured))
 }

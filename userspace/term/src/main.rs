@@ -342,7 +342,12 @@ fn write_output_crlf(grid: &mut TermGrid, bytes: &[u8]) {
 
 /// Executes one interactive command inside the graphical terminal.
 /// Returns `true` if the shell should exit.
-fn execute_command(grid: &mut TermGrid, line: &str, fb: Option<&mut FbServiceClient>) -> bool {
+fn execute_command(
+    grid: &mut TermGrid,
+    line: &str,
+    fb: Option<&mut FbServiceClient>,
+    sak_mode: bool,
+) -> bool {
     let mut tokens = split_shell_args(line);
     if tokens.is_empty() {
         return false;
@@ -395,16 +400,97 @@ fn execute_command(grid: &mut TermGrid, line: &str, fb: Option<&mut FbServiceCli
             grid.write_str("    ls [path]             List files/directories (default /)\r\n");
             grid.write_str("    cat <path>            Print file contents\r\n");
             grid.write_str("    store [ls|get|put|snaps]  Inspect cairn-store objects\r\n");
+            grid.write_str("    describe [svc [op]|protocol|caps]  Man-style protocol & cap reference\r\n");
             grid.write_str("    env [set K V|unset K] View or edit domain environment\r\n");
             grid.write_str("    sys                   Live Ring-0 telemetry (CPUs, RAM, traps)\r\n");
             grid.write_str("    open <app>            Launch any GUI app by name\r\n");
-            grid.write_str("    echo [args...]        Echo arguments\r\n");
-            grid.write_str("    clear / help / exit   Screen control & exit\r\n");
+            if sak_mode {
+                grid.write_str("    topple [--init]       Trigger CAIRN TOPPLED fatal screen test (SAK)\r\n");
+            }
+            grid.write_str("    echo / clear / help / exit  Utilities & exit\r\n");
             grid.write_str("  \x1b[1;32mDesktop shortcuts:\x1b[0m\r\n");
             grid.write_str("    [CAIRN] / Alt+Space   Open App Launcher / Start Menu\r\n");
             grid.write_str("    Super+Enter/A/C/M     Spawn Term / Tracker / Clock / Monitor\r\n");
             grid.write_str("    Super+HJKL / Space / F Focus / Swap Master / Fullscreen\r\n");
             grid.write_str("    Super+Q / Alt+1..3    Close window / Switch workspace\r\n");
+        }
+        "topple" => {
+            if !sak_mode {
+                grid.write_str(
+                    "\x1b[31mtopple: requires Trusted SAK Admin Console (press Ctrl+] first, then run `topple` or `topple --init`)\x1b[0m\r\n",
+                );
+            } else {
+                let mode = if rest.iter().any(|a| a == "--init") { 1 } else { 0 };
+                let res = cairn::__rt::with_runtime(|rt| match rt.proc.as_mut() {
+                    Some(proc_cli) => proc_cli.debug_topple(&mut rt.sys, mode),
+                    None => Err(cairn_abi::errno::ERR_NOSYS),
+                });
+                match res {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => {
+                        grid.write_str(&format!("\x1b[31mtopple failed (errno={e})\x1b[0m\r\n"));
+                    }
+                    None => {
+                        grid.write_str("\x1b[31mtopple: runtime unavailable\x1b[0m\r\n");
+                    }
+                }
+            }
+        }
+        "describe" => {
+            use cairn_svc::spec;
+            let text = match rest.first().map(String::as_str) {
+                None => spec::format_protocol_list(),
+                Some("protocol") | Some("protocols") if rest.len() <= 1 => {
+                    spec::format_protocol_list()
+                }
+                Some("protocol") | Some("protocols") => {
+                    let target = rest[1].as_str();
+                    match spec::find_protocol(target) {
+                        Some(p) => {
+                            if let Some(op_q) = rest.get(2) {
+                                match spec::find_op(p, op_q) {
+                                    Some(op) => spec::format_op_manpage(p, op),
+                                    None => format!(
+                                        "describe: unknown opcode '{op_q}' in protocol '{}'\n",
+                                        p.protocol_id
+                                    ),
+                                }
+                            } else {
+                                spec::format_protocol_summary(p)
+                            }
+                        }
+                        None => format!("describe: unknown protocol '{target}'\n"),
+                    }
+                }
+                Some("caps") | Some("cap") | Some("capabilities") => {
+                    let topic = rest.get(1).map(String::as_str);
+                    spec::format_caps_guide(topic).unwrap_or_else(|| {
+                        format!(
+                            "describe: unknown capability topic '{}' (try `describe caps`)\n",
+                            topic.unwrap_or("")
+                        )
+                    })
+                }
+                Some(target) => match spec::find_protocol(target) {
+                    Some(p) => {
+                        if let Some(op_q) = rest.get(1) {
+                            match spec::find_op(p, op_q) {
+                                Some(op) => spec::format_op_manpage(p, op),
+                                None => format!(
+                                    "describe: unknown opcode '{op_q}' in protocol '{}'\n",
+                                    p.protocol_id
+                                ),
+                            }
+                        } else {
+                            spec::format_protocol_summary(p)
+                        }
+                    }
+                    None => format!(
+                        "describe: unknown service/protocol '{target}' (try `describe protocol` or `describe caps`)\n"
+                    ),
+                },
+            };
+            write_output_crlf(grid, text.as_bytes());
         }
         "echo" => {
             let joined = rest.join(" ");
@@ -670,7 +756,7 @@ fn run_interactive(grid: &mut TermGrid, title: &str, sak_mode: bool) -> Result<(
     if sak_mode {
         grid.write_str("\x1b[1;31mCairn OS Trusted-Path SAK Admin Console [SYSTEM]\x1b[0m\r\n");
         grid.write_str("Untrusted desktop input is suspended. Press \x1b[1;33mCtrl+]\x1b[0m or click \x1b[1;33m[Exit SAK]\x1b[0m to resume.\r\n");
-        grid.write_str("Type 'help', 'sys', 'store ls', or 'exit' (full init admin shell also works via Ctrl+] on serial).\r\n");
+        grid.write_str("Type 'help', 'topple [--init]', 'describe', 'sys', 'store ls', or 'exit'.\r\n");
     } else {
         grid.write_str("\x1b[1;36mCairn OS VT100 Graphical Terminal\x1b[0m  (type 'help', Ctrl+D to exit)\r\n");
     }
@@ -840,7 +926,7 @@ fn run_interactive(grid: &mut TermGrid, title: &str, sak_mode: bool) -> Result<(
                         let cmd_line = editor.as_string();
                         editor.push_history(&cmd_line);
                         editor.clear_line();
-                        if execute_command(grid, &cmd_line, Some(win.fb_mut())) {
+                        if execute_command(grid, &cmd_line, Some(win.fb_mut()), sak_mode) {
                             should_exit = true;
                             break;
                         }

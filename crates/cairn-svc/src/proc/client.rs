@@ -457,6 +457,26 @@ impl ProcClient {
 
 
 
+    /// Triggers the `CAIRN TOPPLED` fatal screen test (`mode = 0` kernel, `mode = 1` init).
+    /// Requires a `TrustTier::System` SAK admin channel.
+    pub fn debug_topple(&mut self, sys: &mut SystemRing, mode: u32) -> Result<(), i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: proc_op::DEBUG_TOPPLE,
+                user_data: ud,
+                args: [mode as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Notifies the supervisor of clean program termination with `code`.
     pub fn exit(&mut self, sys: &mut SystemRing, code: i64) -> Result<(), i64> {
         let ud = self.rpc.next_user_data();

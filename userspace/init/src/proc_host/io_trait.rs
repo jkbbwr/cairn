@@ -678,4 +678,14 @@ pub(crate) trait ProcIo {
         _flight_tail: &[u8],
     ) {
     }
+
+    /// Privileged SAK admin hook: triggers `CAIRN TOPPLED` (`mode = 0` Ring-0, `1` init panic).
+    fn debug_topple(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _mode: u32,
+    ) -> Result<(), i64> {
+        Err(errno::ERR_PERM)
+    }
 }

@@ -758,6 +758,32 @@ impl ProcIo for ShellProcIo<'_> {
         spawn_nested_child(self, sys, next_ud, name, args, env, parent_caps)
     }
 
+    fn debug_topple(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        mode: u32,
+    ) -> Result<(), i64> {
+        if !self.allow_sys_ops {
+            return Err(errno::ERR_PERM);
+        }
+        if mode == 1 {
+            panic!("intentional init supervisor topple test triggered by SAK admin");
+        }
+        let ud = bump_ud(next_ud);
+        let cqe = sys.submit_sync(cairn_abi::Sqe {
+            opcode: cairn_abi::opcode::OP_DEBUG_TOPPLE,
+            user_data: ud,
+            args: [0xC41A_7099, 0, 0, 0],
+            ..cairn_abi::Sqe::default()
+        })?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
     fn list_domains(
         &mut self,
         sys: &mut SystemRing,

@@ -220,6 +220,11 @@ pub mod proc_op {
     /// Completion: `Cqe::simple(ud, seq as i64, 0)` (or negative errno such as `ERR_PERM`,
     /// `ERR_BADCAP`, `ERR_INVAL`, or `ERR_NOSYS` if the target has no lifecycle mailbox).
     pub const LIFECYCLE_POST: u16 = 32;
+
+    /// Trigger the `CAIRN TOPPLED` fatal diagnostic screen test (requires `TrustTier::System` SAK).
+    ///
+    /// `args[0] = mode` (`0` = Ring-0 `OP_DEBUG_TOPPLE`, `1` = root supervisor `init` panic).
+    pub const DEBUG_TOPPLE: u16 = 33;
 }
 
 /// Borrowed summary header for one [`proc_op::STORE_QUERY`] object record.

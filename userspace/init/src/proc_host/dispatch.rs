@@ -501,6 +501,15 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
             }
         }
 
+        proc_op::DEBUG_TOPPLE => {
+            let mode = sqe.args[0] as u32;
+            let res = match io.debug_topple(sys, next_ud, mode) {
+                Ok(()) => errno::OK,
+                Err(e) => e,
+            };
+            Cqe::simple(sqe.user_data, res, 0)
+        }
+
         proc_op::EXIT => {
             let _ = io.flush_pending_store_put(sys, next_ud);
             *exit_code = sqe.args[0] as i64;
