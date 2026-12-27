@@ -324,9 +324,10 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             }
         }
 
+        // Only use the 4 ms active DMA timer while audio is actually playing/capturing or
+        // draining; idle connected clients wake us instantaneously via doorbell in OP_WAIT_ANY.
         let park_ns = if has_play
             || has_cap
-            || clients.any_active()
             || hda.as_ref().is_some_and(HdaController::output_running)
         {
             ACTIVE_POLL_NS

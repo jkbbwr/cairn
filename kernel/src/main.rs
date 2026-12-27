@@ -96,6 +96,7 @@ fn verify_2m_huge_page_support() {
 
 fn boot_common(info: boot::BootInfo) -> ! {
     arch::early_init(info.hhdm_offset, info.kernel_phys_base, info.kernel_virt_base);
+    topple::set_kernel_virt_base(info.kernel_virt_base);
 
     kprintln!("\n==========================================");
     kprintln!("  Cairn microkernel v{} ({})", env!("CARGO_PKG_VERSION"), arch::ARCH_NAME);

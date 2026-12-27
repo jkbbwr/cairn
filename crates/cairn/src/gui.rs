@@ -641,7 +641,12 @@ impl GuiWindow {
         }
         let sid = self.surface_id;
         crate::__rt::with_runtime(|rt| {
-            self.fb.surface_present(rt.sys, sid, x, y, w, h).is_ok()
+            match self.fb.surface_present(rt.sys, sid, x, y, w, h) {
+                Ok(()) | Err(cairn_abi::errno::ERR_PERM) | Err(cairn_abi::errno::ERR_AGAIN) => {
+                    true
+                }
+                Err(_) => false,
+            }
         })
         .unwrap_or(false)
     }

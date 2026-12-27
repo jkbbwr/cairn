@@ -113,6 +113,21 @@ impl ShellHost for InitShellHost {
             buf.push_str(s);
             return;
         }
+        if let Some((pty_id, slave_tok)) = self.active_pty_io
+            && let Some((pty, _, _)) = self.pty_svc.as_mut()
+        {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let bytes = s.as_bytes();
+            let mut off = 0usize;
+            while off < bytes.len() {
+                let chunk = &bytes[off..(off + 1024).min(bytes.len())];
+                match pty.slave_write(sys, pty_id, slave_tok, chunk) {
+                    Ok(n) if n > 0 => off += n,
+                    _ => break,
+                }
+            }
+            return;
+        }
         if let Some((tty, _, _)) = self.tty.as_mut() {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             if tty.write(sys, s.as_bytes()).is_ok() {
@@ -852,6 +867,47 @@ impl ShellHost for InitShellHost {
     }
 
     fn trigger_topple(&mut self, mode: u32) -> Result<(), i64> {
+        let ns = self.monotonic_ns();
+        let secs = ns / 1_000_000_000;
+        let us = (ns % 1_000_000_000) / 1_000;
+        let si = self.sys_info();
+        let total_mib = (si.total_frames * 4096) / (1024 * 1024);
+        let free_mib = (si.free_frames * 4096) / (1024 * 1024);
+
+        let mut bt = [0u64; 8];
+        let bt_len = crate::capture_init_backtrace(&mut bt);
+        let cause = if mode == 1 {
+            "Root Supervisor (init) Panic"
+        } else {
+            "Ring-0 Kernel Panic (OP_DEBUG_TOPPLE)"
+        };
+        let detail = if mode == 1 {
+            "intentional init supervisor topple test triggered by admin"
+        } else {
+            "intentional kernel topple test triggered by admin console"
+        };
+        let mut diag = alloc::format!(
+            "Cause  : {cause}\n\
+             Detail : {detail}\n\
+             Uptime : [{secs:5}.{us:06}] s  |  Arch: {}  |  CPUs: {}  |  RAM: {free_mib}/{total_mib} MiB\n\
+             Domains: {} active  |  Mode: {}\n\
+             Stack  : (supervisor frame-pointer trace; full Ring-0 trace on serial)\n",
+            si.arch_name,
+            si.online_cpus,
+            self.tracked.len() + 1,
+            if mode == 1 { "init" } else { "kernel" },
+        );
+        for (i, &pc) in bt[..bt_len].iter().enumerate() {
+            let _ = core::fmt::Write::write_fmt(&mut diag, format_args!("  #{i:02}  {pc:#018x}\n"));
+        }
+
+        let has_gui_fb = if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            fb_svc.show_topple(sys, &diag).is_ok()
+        } else {
+            false
+        };
+
         if mode == 1 {
             panic!("intentional init supervisor topple test triggered by admin");
         }
@@ -859,7 +915,9 @@ impl ShellHost for InitShellHost {
         let sqe = cairn_abi::Sqe {
             opcode: cairn_abi::opcode::OP_DEBUG_TOPPLE,
             user_data: ud,
-            args: [0xC41A_7099, 0, 0, 0],
+            // args[1] = 1 keeps the QEMU display frozen on the graphical CAIRN TOPPLED screen
+            // instead of immediately powering off QEMU.
+            args: [0xC41A_7099, u64::from(has_gui_fb), 0, 0],
             ..cairn_abi::Sqe::default()
         };
         let _ = self.submit(sqe)?;

@@ -34,10 +34,10 @@ const DEFAULT_SLAB_SLOTS: u32 = 16;
 
 const DEFAULT_W: u32 = 760;
 const DEFAULT_H: u32 = 540;
-const MIN_W: u32 = 520;
-const MIN_H: u32 = 380;
-const MAX_W: u32 = 1280;
-const MAX_H: u32 = 800;
+const MIN_W: u32 = 300;
+const MIN_H: u32 = 260;
+const MAX_W: u32 = 1600;
+const MAX_H: u32 = 1200;
 
 /// 1024 stereo S16LE frames = 4096 bytes (~21.3 ms per audio pump slice).
 const AUDIO_CHUNK_BYTES: usize = 4096;
@@ -79,6 +79,7 @@ const ACCENT_PURPLE: u32 = 0x00A8_55F7;
 
 const CH_COLORS: [u32; NUM_CHANNELS] = [ACCENT_CYAN, ACCENT_GREEN, ACCENT_AMBER, 0x00FB_7185];
 const CH_NAMES: [&str; NUM_CHANNELS] = ["CH1 LEAD", "CH2 ARP ", "CH3 BASS", "CH4 DRUM"];
+const CH_NAMES_SHORT: [&str; NUM_CHANNELS] = ["CH1", "CH2", "CH3", "CH4"];
 
 fn connect_audio(fb_ep_cap: CapId) -> Option<(AudioServiceClient, StreamId)> {
     let grant_id = env::var::<u64>("AUDIO_GRANT_ID").unwrap_or(0);
@@ -169,14 +170,24 @@ fn connect_audio(fb_ep_cap: CapId) -> Option<(AudioServiceClient, StreamId)> {
 }
 
 struct UiLayout {
+    toolbar_h: u32,
     btn_play: Rect,
     btn_bpm_down: Rect,
+    bpm_label_x: u32,
+    bpm_label_y: u32,
+    bpm_label_w: u32,
     btn_bpm_up: Rect,
     btn_oct_down: Rect,
+    oct_label_x: u32,
+    oct_label_y: u32,
+    oct_label_w: u32,
     btn_oct_up: Rect,
     btn_pat: Rect,
     btn_song: Rect,
     btn_clear: Rect,
+    audio_badge: Rect,
+    ch_header_y: u32,
+    ch_header_h: u32,
     ch_wave: [Rect; NUM_CHANNELS],
     ch_mute: [Rect; NUM_CHANNELS],
     grid_rect: Rect,
@@ -189,43 +200,156 @@ struct UiLayout {
 
 impl UiLayout {
     fn compute(w: u32, h: u32) -> Self {
-        // Top transport toolbar (y=8..38)
-        let ty = 10u32;
-        let th = 28u32;
-        let btn_play = Rect::new(12, ty, 82, th);
-        let btn_bpm_down = Rect::new(104, ty, 24, th);
-        let btn_bpm_up = Rect::new(192, ty, 24, th);
-        let btn_oct_down = Rect::new(226, ty, 24, th);
-        let btn_oct_up = Rect::new(294, ty, 24, th);
-        let btn_pat = Rect::new(328, ty, 52, th);
-        let btn_song = Rect::new(388, ty, 128, th);
-        let btn_clear = Rect::new(524, ty, 52, th);
+        let pad = if w < 460 { 6u32 } else { 10u32 };
+        let compact_bar = w < 680;
+        let th = 26u32;
+        let ty1 = 8u32;
 
-        // Channel header strip (y=48..106)
-        let pad = 12u32;
-        let step_w = 42u32;
+        let (
+            toolbar_h,
+            btn_play,
+            btn_bpm_down,
+            bpm_label_x,
+            bpm_label_y,
+            bpm_label_w,
+            btn_bpm_up,
+            btn_oct_down,
+            oct_label_x,
+            oct_label_y,
+            oct_label_w,
+            btn_oct_up,
+            btn_pat,
+            btn_song,
+            btn_clear,
+            audio_badge,
+        ) = if !compact_bar {
+            // Single-row wide transport toolbar
+            let mut x = pad;
+            let btn_play = Rect::new(x, ty1, 78, th);
+            x += 86;
+            let btn_bpm_down = Rect::new(x, ty1, 24, th);
+            x += 28;
+            let bpm_label_x = x;
+            let bpm_label_w = 58;
+            x += bpm_label_w + 4;
+            let btn_bpm_up = Rect::new(x, ty1, 24, th);
+            x += 32;
+            let btn_oct_down = Rect::new(x, ty1, 24, th);
+            x += 28;
+            let oct_label_x = x;
+            let oct_label_w = 24;
+            x += oct_label_w + 4;
+            let btn_oct_up = Rect::new(x, ty1, 24, th);
+            x += 32;
+            let btn_pat = Rect::new(x, ty1, 44, th);
+            x += 50;
+            let badge_w = 88u32;
+            let clear_w = 46u32;
+            let right_reserve = clear_w + 8 + badge_w + pad;
+            let song_w = w.saturating_sub(x + right_reserve + 8).clamp(88, 160);
+            let btn_song = Rect::new(x, ty1, song_w, th);
+            x += song_w + 6;
+            let btn_clear = Rect::new(x, ty1, clear_w, th);
+            let audio_badge = Rect::new(w.saturating_sub(badge_w + pad), ty1, badge_w, th);
+            (
+                44u32,
+                btn_play,
+                btn_bpm_down,
+                bpm_label_x,
+                ty1 + 5,
+                bpm_label_w,
+                btn_bpm_up,
+                btn_oct_down,
+                oct_label_x,
+                ty1 + 5,
+                oct_label_w,
+                btn_oct_up,
+                btn_pat,
+                btn_song,
+                btn_clear,
+                audio_badge,
+            )
+        } else {
+            // Two-row responsive transport toolbar for half-screen / narrow tiles
+            let ty2 = ty1 + th + 6;
+            let mut x1 = pad;
+            let play_w = if w < 380 { 66 } else { 76 };
+            let btn_play = Rect::new(x1, ty1, play_w, th);
+            x1 += play_w + 6;
+            let btn_bpm_down = Rect::new(x1, ty1, 22, th);
+            x1 += 25;
+            let bpm_label_x = x1;
+            let bpm_label_w = if w < 380 { 48 } else { 56 };
+            x1 += bpm_label_w + 3;
+            let btn_bpm_up = Rect::new(x1, ty1, 22, th);
+            x1 += 28;
+            let btn_oct_down = Rect::new(x1, ty1, 22, th);
+            x1 += 25;
+            let oct_label_x = x1;
+            let oct_label_w = 22;
+            x1 += oct_label_w + 3;
+            let btn_oct_up = Rect::new(x1, ty1, 22, th);
+
+            let mut x2 = pad;
+            let btn_pat = Rect::new(x2, ty2, 38, th);
+            x2 += 44;
+            let clear_w = 40u32;
+            let badge_w = if w < 380 { 52 } else { 76 };
+            let right_reserve = clear_w + 6 + badge_w + pad;
+            let song_w = w.saturating_sub(x2 + right_reserve + 6).max(70);
+            let btn_song = Rect::new(x2, ty2, song_w, th);
+            x2 += song_w + 6;
+            let btn_clear = Rect::new(x2, ty2, clear_w, th);
+            let audio_badge = Rect::new(w.saturating_sub(badge_w + pad), ty2, badge_w, th);
+            (
+                ty2 + th + 8,
+                btn_play,
+                btn_bpm_down,
+                bpm_label_x,
+                ty1 + 5,
+                bpm_label_w,
+                btn_bpm_up,
+                btn_oct_down,
+                oct_label_x,
+                ty1 + 5,
+                oct_label_w,
+                btn_oct_up,
+                btn_pat,
+                btn_song,
+                btn_clear,
+                audio_badge,
+            )
+        };
+
+        // Channel header strip (adapts cleanly to narrow tiles with zero pill overlap)
+        let ch_header_y = toolbar_h + 6;
+        let ch_header_h = 52u32;
+        let step_w = if w < 440 { 26u32 } else { 38u32 };
         let grid_w = w.saturating_sub(pad * 2);
-        let col_w = grid_w.saturating_sub(step_w) / (NUM_CHANNELS as u32);
+        let col_w = (grid_w.saturating_sub(step_w) / (NUM_CHANNELS as u32)).max(48);
         let mut ch_wave = [Rect::default(); NUM_CHANNELS];
         let mut ch_mute = [Rect::default(); NUM_CHANNELS];
         for c in 0..NUM_CHANNELS {
-            let cx = pad + step_w + (c as u32) * col_w + 3;
-            let cw = col_w.saturating_sub(6);
-            ch_wave[c] = Rect::new(cx + 6, 74, 42, 22);
-            ch_mute[c] = Rect::new(cx + cw.saturating_sub(48), 74, 42, 22);
+            let cx = pad + step_w + (c as u32) * col_w + 2;
+            let cw = col_w.saturating_sub(4);
+            let pill_gap = 4u32;
+            let pill_w = (cw.saturating_sub(8 + pill_gap) / 2).clamp(24, 42);
+            let py = ch_header_y + 22;
+            ch_wave[c] = Rect::new(cx + 4, py, pill_w, 20);
+            ch_mute[c] = Rect::new(cx + cw.saturating_sub(pill_w + 4), py, pill_w, 20);
         }
 
-        // Bottom piano bar (height 68px) + help strip (22px)
-        let piano_h = 64u32;
-        let footer_h = 24u32;
-        let piano_y = h.saturating_sub(piano_h + footer_h + 6);
-        let grid_y = 114u32;
-        let grid_h = piano_y.saturating_sub(grid_y + 8).max(80);
-        let row_h = 20u32;
-        let visible_rows = ((grid_h / row_h) as usize).clamp(4, PATTERN_ROWS);
+        // Bottom piano bar + help strip (scales height on shorter tiles)
+        let piano_h = if h < 420 { 44u32 } else { 58u32 };
+        let footer_h = 20u32;
+        let piano_y = h.saturating_sub(piano_h + footer_h + 4);
+        let grid_y = ch_header_y + ch_header_h + 6;
+        let grid_h = piano_y.saturating_sub(grid_y + 6).max(60);
+        let row_h = if grid_h < 180 { 18u32 } else { 20u32 };
+        let visible_rows = ((grid_h / row_h) as usize).clamp(3, PATTERN_ROWS);
 
         // 8 white keys (C D E F G A B C) + 5 black keys (C# D# F# G# A#)
-        let white_w = (w.saturating_sub(pad * 2) / 8).clamp(36, 76);
+        let white_w = (w.saturating_sub(pad * 2) / 8).clamp(26, 76);
         let piano_total_w = white_w * 8;
         let px0 = (w.saturating_sub(piano_total_w)) / 2;
         let black_w = (white_w * 3) / 5;
@@ -251,14 +375,24 @@ impl UiLayout {
         ];
 
         Self {
+            toolbar_h,
             btn_play,
             btn_bpm_down,
+            bpm_label_x,
+            bpm_label_y,
+            bpm_label_w,
             btn_bpm_up,
             btn_oct_down,
+            oct_label_x,
+            oct_label_y,
+            oct_label_w,
             btn_oct_up,
             btn_pat,
             btn_song,
             btn_clear,
+            audio_badge,
+            ch_header_y,
+            ch_header_h,
             ch_wave,
             ch_mute,
             grid_rect: Rect::new(pad, grid_y, grid_w, grid_h),
@@ -317,22 +451,40 @@ impl TrackerUiState {
         let h = canvas.height();
         canvas.clear(BG_ROOT);
 
-        // --- 1. Top Transport Bar ---
-        canvas.fill_rect(0, 0, w, 46, BG_BAR);
-        canvas.fill_rect(0, 45, w, 1, BORDER_SUBTLE);
+        // --- 1. Top Transport Bar (1-row wide or 2-row compact) ---
+        canvas.fill_rect(0, 0, w, layout.toolbar_h, BG_BAR);
+        canvas.fill_rect(0, layout.toolbar_h.saturating_sub(1), w, 1, BORDER_SUBTLE);
 
         let play_bg = if self.engine.playing { ACCENT_RED } else { ACCENT_GREEN };
-        let play_lbl = if self.engine.playing { "■ STOP" } else { "▶ PLAY" };
+        let play_lbl = if self.engine.playing { "STOP" } else { "PLAY" };
         canvas.draw_pill(layout.btn_play, play_bg, BG_ROOT, play_lbl, true);
 
         canvas.draw_pill(layout.btn_bpm_down, BG_CARD, TEXT_PRIMARY, "-", true);
-        let bpm_txt = format!("{} BPM", self.engine.bpm);
-        canvas.draw_str_8x16_bold(132, 16, 58, &bpm_txt, TEXT_PRIMARY, None);
+        let bpm_txt = if layout.bpm_label_w < 54 {
+            format!("{}b", self.engine.bpm)
+        } else {
+            format!("{} BPM", self.engine.bpm)
+        };
+        canvas.draw_str_8x16_bold(
+            layout.bpm_label_x,
+            layout.bpm_label_y,
+            layout.bpm_label_w,
+            &bpm_txt,
+            TEXT_PRIMARY,
+            None,
+        );
         canvas.draw_pill(layout.btn_bpm_up, BG_CARD, TEXT_PRIMARY, "+", true);
 
         canvas.draw_pill(layout.btn_oct_down, BG_CARD, TEXT_PRIMARY, "-", true);
         let oct_txt = format!("O{}", self.octave);
-        canvas.draw_str_8x16_bold(260, 16, 30, &oct_txt, ACCENT_CYAN, None);
+        canvas.draw_str_8x16_bold(
+            layout.oct_label_x,
+            layout.oct_label_y,
+            layout.oct_label_w,
+            &oct_txt,
+            ACCENT_CYAN,
+            None,
+        );
         canvas.draw_pill(layout.btn_oct_up, BG_CARD, TEXT_PRIMARY, "+", true);
 
         let pat_txt = format!("P{}", self.engine.pattern_idx);
@@ -342,32 +494,33 @@ impl TrackerUiState {
         canvas.draw_pill(layout.btn_song, 0x002E_1065, TEXT_PRIMARY, song_name, false);
         canvas.draw_pill(layout.btn_clear, 0x003F_1D2E, TEXT_PRIMARY, "CLR", false);
 
-        // Audio status badge on right of toolbar
-        if w >= 660 {
-            let badge_w = 96u32;
-            let bx = w.saturating_sub(badge_w + 12);
-            let (abg, afg, albl) = if self.audio_connected {
-                (0x0006_4E3B, ACCENT_GREEN, "HDA 48kHz")
+        // Audio status badge (always visible, compact label on narrow tiles)
+        let (abg, afg, albl) = if self.audio_connected {
+            if layout.audio_badge.w < 72 {
+                (0x0006_4E3B, ACCENT_GREEN, "HDA")
             } else {
-                (0x0033_4155, TEXT_MUTED, "NO AUDIO")
-            };
-            canvas.draw_pill(Rect::new(bx, 10, badge_w, 28), abg, afg, albl, false);
-        }
+                (0x0006_4E3B, ACCENT_GREEN, "HDA 48k")
+            }
+        } else {
+            (0x0033_4155, TEXT_MUTED, "MUTE")
+        };
+        canvas.draw_pill(layout.audio_badge, abg, afg, albl, false);
 
         // --- 2. Channel Header Strip with Wave Selector, Mute & Live VU Meters ---
         for c in 0..NUM_CHANNELS {
-            let cx = layout.grid_rect.x + layout.grid_step_w + (c as u32) * layout.grid_col_w + 3;
-            let cw = layout.grid_col_w.saturating_sub(6);
+            let cx = layout.grid_rect.x + layout.grid_step_w + (c as u32) * layout.grid_col_w + 2;
+            let cw = layout.grid_col_w.saturating_sub(4);
             let col_accent = CH_COLORS[c];
             let card_bg = if c == self.cursor_ch { 0x0019_2742 } else { BG_CARD };
-            canvas.fill_rounded_rect(cx, 52, cw, 54, 6, card_bg);
-            canvas.fill_rect(cx + 4, 52, cw.saturating_sub(8), 2, col_accent);
+            canvas.fill_rounded_rect(cx, layout.ch_header_y, cw, layout.ch_header_h, 5, card_bg);
+            canvas.fill_rect(cx + 3, layout.ch_header_y, cw.saturating_sub(6), 2, col_accent);
 
+            let ch_lbl = if cw < 86 { CH_NAMES_SHORT[c] } else { CH_NAMES[c] };
             canvas.draw_str_8x16_bold(
-                cx + 8,
-                56,
-                cw.saturating_sub(14),
-                CH_NAMES[c],
+                cx + 6,
+                layout.ch_header_y + 4,
+                cw.saturating_sub(10),
+                ch_lbl,
                 if self.engine.muted[c] { TEXT_DIM } else { col_accent },
                 None,
             );
@@ -383,16 +536,16 @@ impl TrackerUiState {
 
             // Mute pill
             let (mbg, mfg, mlbl) = if self.engine.muted[c] {
-                (ACCENT_RED, TEXT_PRIMARY, "MUTE")
+                (ACCENT_RED, TEXT_PRIMARY, if layout.ch_mute[c].w < 36 { "M" } else { "MUTE" })
             } else {
                 (0x001E_293B, TEXT_MUTED, "ON")
             };
             canvas.draw_pill(layout.ch_mute[c], mbg, mfg, mlbl, false);
 
             // Live VU meter bar along bottom of channel card
-            let vu_x = cx + 6;
-            let vu_y = 99u32;
-            let vu_w = cw.saturating_sub(12);
+            let vu_x = cx + 4;
+            let vu_y = layout.ch_header_y + layout.ch_header_h.saturating_sub(7);
+            let vu_w = cw.saturating_sub(8);
             canvas.fill_rect(vu_x, vu_y, vu_w, 4, BG_ROOT);
             let fill = (vu_w * (self.engine.vu_level[c] as u32)) / 100;
             if fill > 0 {
@@ -434,15 +587,23 @@ impl TrackerUiState {
             } else {
                 TEXT_MUTED
             };
-            canvas.draw_str_8x16_bold(gr.x + 10, ry + 2, 28, &step_txt, step_fg, None);
+            let step_pad_x = if layout.grid_step_w < 32 { 6 } else { 10 };
+            canvas.draw_str_8x16_bold(
+                gr.x + step_pad_x,
+                ry + 1,
+                layout.grid_step_w.saturating_sub(step_pad_x),
+                &step_txt,
+                step_fg,
+                None,
+            );
             if is_play {
-                canvas.fill_rect(gr.x + 2, ry + 2, 4, layout.grid_row_h - 4, ACCENT_GREEN);
+                canvas.fill_rect(gr.x + 2, ry + 2, 3, layout.grid_row_h - 4, ACCENT_GREEN);
             }
 
             // 4 channel cells
             for c in 0..NUM_CHANNELS {
-                let cx = gr.x + layout.grid_step_w + (c as u32) * layout.grid_col_w + 3;
-                let cw = layout.grid_col_w.saturating_sub(6);
+                let cx = gr.x + layout.grid_step_w + (c as u32) * layout.grid_col_w + 2;
+                let cw = layout.grid_col_w.saturating_sub(4);
                 let is_cur = row == self.cursor_row && c == self.cursor_ch;
                 if is_cur {
                     canvas.fill_rounded_rect(cx, ry + 1, cw, layout.grid_row_h - 3, 4, BG_CURSOR);
@@ -451,12 +612,14 @@ impl TrackerUiState {
                 let cell = pat[row][c];
                 let lbl = format_note_label(cell.note, self.engine.waveforms[c]);
                 let note_str = core::str::from_utf8(&lbl).unwrap_or("---");
-                let text = if cell.note == NOTE_EMPTY {
-                    format!("{note_str}  --")
+                let text = if cw < 72 {
+                    String::from(note_str)
+                } else if cell.note == NOTE_EMPTY {
+                    format!("{note_str} --")
                 } else if cell.note == 255 {
                     format!("{note_str} OFF")
                 } else {
-                    format!("{note_str}  {:02}", cell.vol.min(99))
+                    format!("{note_str} {:02}", cell.vol.min(99))
                 };
                 let fg = if is_cur {
                     TEXT_PRIMARY
@@ -467,7 +630,15 @@ impl TrackerUiState {
                 } else {
                     CH_COLORS[c]
                 };
-                canvas.draw_str_8x16_clipped(cx + 12, ry + 2, cw.saturating_sub(16), &text, fg, None);
+                let text_pad = if cw < 86 { 4 } else { 10 };
+                canvas.draw_str_8x16_clipped(
+                    cx + text_pad,
+                    ry + 1,
+                    cw.saturating_sub(text_pad + 2),
+                    &text,
+                    fg,
+                    None,
+                );
             }
         }
 
@@ -496,15 +667,13 @@ impl TrackerUiState {
         }
 
         // --- 5. Bottom Help Strip ---
-        let hy = h.saturating_sub(22);
-        canvas.draw_str_8x16_clipped(
-            12,
-            hy,
-            w.saturating_sub(24),
-            "Space:Play  Arrows:Move  ZSXDCVGBHNJM:Notes  Bksp:Clr  W:Wave  M:Mute  S:Song  Esc:Quit",
-            TEXT_MUTED,
-            None,
-        );
+        let hy = h.saturating_sub(18);
+        let help = if w < 560 {
+            "Space:Play  Arrows:Move  ZSXDCV:Notes  W:Wave  M:Mute  S:Song"
+        } else {
+            "Space:Play  Arrows:Move  ZSXDCVGBHNJM:Notes  Bksp:Clr  W:Wave  M:Mute  S:Song  Esc:Quit"
+        };
+        canvas.draw_str_8x16_clipped(8, hy, w.saturating_sub(16), help, TEXT_MUTED, None);
     }
 }
 
@@ -789,4 +958,45 @@ fn main() -> Result<()> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+
+    fn assert_in_bounds(r: Rect, w: u32, h: u32, label: &str) {
+        assert!(
+            r.x + r.w <= w && r.y + r.h <= h,
+            "{label} ({:?}) exceeds viewport {w}x{h}",
+            r
+        );
+    }
+
+    #[test]
+    fn responsive_layout_fits_all_controls_in_narrow_and_wide_tiles() {
+        for &(w, h) in &[(360u32, 320u32), (480, 560), (640, 480), (760, 540), (1200, 760)] {
+            let l = UiLayout::compute(w, h);
+            assert_in_bounds(l.btn_play, w, h, "btn_play");
+            assert_in_bounds(l.btn_bpm_down, w, h, "btn_bpm_down");
+            assert_in_bounds(l.btn_bpm_up, w, h, "btn_bpm_up");
+            assert_in_bounds(l.btn_oct_down, w, h, "btn_oct_down");
+            assert_in_bounds(l.btn_oct_up, w, h, "btn_oct_up");
+            assert_in_bounds(l.btn_pat, w, h, "btn_pat");
+            assert_in_bounds(l.btn_song, w, h, "btn_song");
+            assert_in_bounds(l.btn_clear, w, h, "btn_clear");
+            assert_in_bounds(l.audio_badge, w, h, "audio_badge");
+            assert_in_bounds(l.grid_rect, w, h, "grid_rect");
+            for c in 0..NUM_CHANNELS {
+                assert_in_bounds(l.ch_wave[c], w, h, "ch_wave");
+                assert_in_bounds(l.ch_mute[c], w, h, "ch_mute");
+                assert!(
+                    l.ch_wave[c].x + l.ch_wave[c].w <= l.ch_mute[c].x,
+                    "channel {c} wave/mute pills overlap at {w}x{h}"
+                );
+            }
+            for &(kr, _, _) in &l.piano_keys {
+                assert_in_bounds(kr, w, h, "piano_key");
+            }
+        }
+    }
 }

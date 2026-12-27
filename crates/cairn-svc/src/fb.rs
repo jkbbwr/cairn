@@ -226,6 +226,14 @@ pub mod fb_op {
     ///
     /// Completion: `Cqe::slab(ud, count as i64, 0, slab_slot, slab_gen, slot_idx, 0)`.
     pub const PUBLISH_LAUNCHER: u16 = 24;
+
+    /// Supervisor-only: paint a full-screen graphical **CAIRN TOPPLED** fatal diagnostic screen
+    /// directly onto the active framebuffer, flush immediately to VirtIO-GPU, and freeze
+    /// compositor redraws so the panic screen remains visible on screen.
+    /// - Payload in shared `BufferSlab` slot 0: UTF-8 diagnostic lines separated by `\n`.
+    ///
+    /// Completion: `Cqe::slab(ud, OK, 0, slab_slot, slab_gen, slot_idx, 0)`.
+    pub const SHOW_TOPPLE: u16 = 25;
 }
 
 /// Action discriminants for dynamic Start Menu entries published via [`fb_op::PUBLISH_LAUNCHER`].
@@ -1633,6 +1641,37 @@ impl FbServiceClient {
         }
         self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
         Ok(cqe.result as usize)
+    }
+
+    /// Supervisor-only: renders a full-screen graphical **CAIRN TOPPLED** diagnostic screen
+    /// directly onto the live display and freezes further compositor updates.
+    pub fn show_topple(&mut self, sys: &mut SystemRing, message: &str) -> Result<(), i64> {
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        let bytes = message.as_bytes();
+        let send_len = bytes.len().min(slot_size);
+        if send_len > 0
+            && !self
+                .rpc
+                .slab_mut()
+                .write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &bytes[..send_len])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            fb_op::SHOW_TOPPLE,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            send_len as u32,
+            [0; 4],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+        Ok(())
     }
 
     /// Supervisor-only: publishes domain telemetry snapshots in shared `BufferSlab` slot 0

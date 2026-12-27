@@ -2604,3 +2604,21 @@ pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
     crate::arch::enable_interrupts();
     smp_vcore_scheduler_loop(0);
 }
+
+/// Signals all other online CPUs to halt immediately during `CAIRN TOPPLED` so no secondary
+/// core continues executing userspace or modifying memory while the panic screen is displayed.
+pub fn broadcast_shutdown_halt() {
+    let me = crate::arch::current_cpu().cpu_id;
+    state::SYSTEM_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    for cpu in 0..(MAX_CPUS as u32) {
+        if cpu != me {
+            state::CORE_STATES[cpu as usize]
+                .wake_pending
+                .store(true, Ordering::Release);
+            state::CORE_STATES[cpu as usize]
+                .need_resched
+                .store(true, Ordering::Release);
+            crate::arch::send_ipi(cpu);
+        }
+    }
+}

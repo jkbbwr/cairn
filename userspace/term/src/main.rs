@@ -113,9 +113,13 @@ struct PtyMasterChannel {
 
 fn connect_pty_master() -> Option<PtyMasterChannel> {
     let grant_id = env::var::<u64>("PTY_GRANT_ID").filter(|&v| v > 0)?;
-    let seq_tok = env::var::<u64>("PTY_SEQ_TOKEN").unwrap_or(0);
+    let seq_tok = env::var::<i64>("PTY_SEQ_TOKEN")
+        .map(|v| v as u64)
+        .unwrap_or(0);
     let pty_id = env::var::<u64>("PTY_ID").filter(|&v| v > 0)? as u32;
-    let master_token = env::var::<u64>("PTY_MASTER_TOKEN").filter(|&v| v > 0)?;
+    let master_token = env::var::<i64>("PTY_MASTER_TOKEN")
+        .map(|v| v as u64)
+        .filter(|&v| v != 0)?;
 
     cairn::__rt::with_runtime(|rt| {
         let ud_recv = rt.alloc_ud();
@@ -341,8 +345,8 @@ fn run_interactive(grid: &mut TermGrid, title: &str, sak_mode: bool) -> Result<(
                             grid.write_str(&lossy);
                         }
                     }
-                    Some(Ok(_)) => break,
-                    Some(Err(_)) | None => {
+                    Some(Err(e)) if e == cairn_abi::errno::ERR_AGAIN => break,
+                    Some(Ok(_)) | Some(Err(_)) | None => {
                         slave_eof = true;
                         break;
                     }
@@ -430,7 +434,14 @@ fn run_interactive(grid: &mut TermGrid, title: &str, sak_mode: bool) -> Result<(
             idle_ticks = 0;
         } else {
             idle_ticks = idle_ticks.saturating_add(1);
-            time::sleep_ms(8);
+            let sleep_ms = if idle_ticks < 20 {
+                8
+            } else if idle_ticks < 80 {
+                20
+            } else {
+                45
+            };
+            time::sleep_ms(sleep_ms);
         }
     }
 

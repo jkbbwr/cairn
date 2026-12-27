@@ -737,7 +737,8 @@ cairn_build_qemu_base_cmd() {
 
     if [[ -n "${CAIRN_HOST_SHARE_DIR:-}" ]]; then
         QEMU_CMD+=(
-            -virtfs "local,path=$CAIRN_HOST_SHARE_DIR,mount_tag=host,security_model=none"
+            -fsdev "local,id=hostfs,path=$CAIRN_HOST_SHARE_DIR,security_model=none"
+            -device "virtio-9p-pci,fsdev=hostfs,mount_tag=host,disable-legacy=on${iommu_opt}"
         )
     fi
 }

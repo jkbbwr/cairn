@@ -122,6 +122,8 @@ pub(super) fn nudge_idle_scheduler_core_if_sleeping(exclude_cpu: u32) {
     nudge_idle_scheduler_core_prefer_if_sleeping(exclude_cpu, None);
 }
 
+static NEXT_IDLE_WAKE_CPU: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 #[inline]
 pub(super) fn nudge_idle_scheduler_core_prefer_if_sleeping(
     exclude_cpu: u32,
@@ -140,7 +142,15 @@ pub(super) fn nudge_idle_scheduler_core_prefer_if_sleeping(
         {
             pref
         } else {
-            mask.trailing_zeros()
+            // Round-robin across idle SMP cores instead of always hammering CPU 0
+            // (`mask.trailing_zeros()`), spreading periodic wakeups evenly across cores.
+            let start = (NEXT_IDLE_WAKE_CPU.fetch_add(1, Ordering::Relaxed) as usize) % MAX_CPUS;
+            let upper = mask >> start;
+            if upper != 0 {
+                (start as u32) + upper.trailing_zeros()
+            } else {
+                mask.trailing_zeros()
+            }
         };
         if (target as usize) < MAX_CPUS {
             CORE_STATES[target as usize]

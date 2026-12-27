@@ -262,13 +262,17 @@ impl TelemetrySampler {
 
                 let busy = user.saturating_add(kern).saturating_add(sqp);
                 let total = busy.saturating_add(idle);
+                let prev_total = self.prev_cpu_total[i];
                 let d_busy = busy.saturating_sub(self.prev_cpu_busy[i]);
-                let d_total = total.saturating_sub(self.prev_cpu_total[i]);
+                let d_total = total.saturating_sub(prev_total);
                 self.prev_cpu_busy[i] = busy;
                 self.prev_cpu_total[i] = total;
 
                 let pct = if d_total > 0 {
                     ((d_busy.saturating_mul(100)) / d_total).min(100) as u8
+                } else if prev_total > 0 {
+                    // Core remained parked in WFI for the entire sample interval (0% busy).
+                    0
                 } else if total > 0 {
                     ((busy.saturating_mul(100)) / total).min(100) as u8
                 } else {
@@ -474,6 +478,7 @@ struct FbState {
     closed_client_mask: u32,
     active_client_mask: u32,
     published_domains: Vec<u8>,
+    toppled: bool,
     next_ud: u64,
     flushes: u64,
     requests_served: u64,
@@ -513,7 +518,7 @@ impl FbState {
     }
 
     fn apply_input_events(&mut self, sys: &mut SystemRing, events: &[InputEvent]) {
-        if events.is_empty() {
+        if self.toppled || events.is_empty() {
             return;
         }
         let Some(be) = self.backend.as_ref() else {
@@ -535,6 +540,15 @@ impl FbState {
             cursor_moved |= outcome.cursor_moved;
             if let Some(cid) = outcome.close_surface_id {
                 close_ids.push(cid);
+            }
+            if outcome.close_admin_surfaces {
+                for admin_sid in self.compositor.admin_surface_ids() {
+                    if !close_ids.contains(&admin_sid) {
+                        close_ids.push(admin_sid);
+                    }
+                }
+                self.pending_spawns
+                    .retain(|(kind, _)| *kind != fb_spawn_app::SAK_ADMIN);
             }
             if let Some(app_name) = outcome.spawn_app_name {
                 spawn_reqs.push((fb_spawn_app::BY_NAME, Some(app_name)));
@@ -603,6 +617,9 @@ impl FbState {
     }
 
     fn tick_live_widgets(&mut self) {
+        if self.toppled {
+            return;
+        }
         let Some(snapshot) = self.telemetry.maybe_sample(false) else {
             return;
         };
@@ -693,7 +710,8 @@ fn prepare_fb_sqe(sqe: &Sqe, slab: &SlabView, inflight: &mut InflightSlotSet) ->
         fb_op::CLIPBOARD_SET
         | fb_op::PUBLISH_DOMAINS
         | fb_op::INJECT_INPUT
-        | fb_op::PUBLISH_LAUNCHER => {
+        | fb_op::PUBLISH_LAUNCHER
+        | fb_op::SHOW_TOPPLE => {
             RpcServer::acquire_slab_range(slab, inflight, sqe, false)
         }
         _ => errno::OK,
@@ -722,7 +740,7 @@ fn write_describe(
     w.write_str("protocol : ");
     w.write_str(FB_SVC_PROTOCOL);
     w.write_str(
-        "\nops      : INFO(1) FLUSH(5) SHUTDOWN(6) SURFACE_CREATE(7) SURFACE_ATTACH_MEM(8) SURFACE_PRESENT(9) SURFACE_DESTROY(10) POLL_INPUT(11) SET_FOCUS(12) CLIPBOARD_SET(13) CLIPBOARD_GET(14) SURFACE_RESIZE_INFO(15) TOGGLE_DASHBOARD(16) ATTACH_CLIENT(17) DETACH_CLIENT(18) POLL_SPAWN_REQ(19) SPAWN_APP(20) PUBLISH_DOMAINS(21) QUERY_DOMAINS(22) INJECT_INPUT(23) PUBLISH_LAUNCHER(24) DESCRIBE(65535)\n",
+        "\nops      : INFO(1) FLUSH(5) SHUTDOWN(6) SURFACE_CREATE(7) SURFACE_ATTACH_MEM(8) SURFACE_PRESENT(9) SURFACE_DESTROY(10) POLL_INPUT(11) SET_FOCUS(12) CLIPBOARD_SET(13) CLIPBOARD_GET(14) SURFACE_RESIZE_INFO(15) TOGGLE_DASHBOARD(16) ATTACH_CLIENT(17) DETACH_CLIENT(18) POLL_SPAWN_REQ(19) SPAWN_APP(20) PUBLISH_DOMAINS(21) QUERY_DOMAINS(22) INJECT_INPUT(23) PUBLISH_LAUNCHER(24) SHOW_TOPPLE(25) DESCRIBE(65535)\n",
     );
     w.write_str("backend  : ");
     w.write_str(backend_label);
@@ -1374,6 +1392,60 @@ fn dispatch_sqe(
             }
         }
 
+        fb_op::SHOW_TOPPLE => {
+            if err != errno::OK {
+                Cqe::slab(
+                    sqe.user_data,
+                    err,
+                    0,
+                    sqe.slab_slot,
+                    sqe.slab_gen,
+                    sqe.slot_idx,
+                    0,
+                )
+            } else if !origin.is_supervisor() {
+                let _ = srv.release_slot(sqe.slot_idx);
+                Cqe::slab(
+                    sqe.user_data,
+                    errno::ERR_PERM,
+                    0,
+                    sqe.slab_slot,
+                    sqe.slab_gen,
+                    sqe.slot_idx,
+                    0,
+                )
+            } else {
+                let text = if sqe.len == 0 {
+                    String::from("Cause  : Fatal System Topple\nDetail : Halted by supervisor")
+                } else {
+                    srv.slab()
+                        .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                        .map(|s| String::from_utf8_lossy(s).into_owned())
+                        .unwrap_or_else(|| String::from("Cause  : Fatal System Topple"))
+                };
+                let _ = srv.release_slot(sqe.slot_idx);
+                st.toppled = true;
+                if let Some(be) = st.backend.as_mut() {
+                    {
+                        let mut canvas = be.canvas_mut();
+                        st.compositor.render_topple_screen(&mut canvas, &text);
+                    }
+                    if be.present().is_ok() {
+                        st.flushes = st.flushes.saturating_add(1);
+                    }
+                }
+                Cqe::slab(
+                    sqe.user_data,
+                    errno::OK,
+                    0,
+                    sqe.slab_slot,
+                    sqe.slab_gen,
+                    sqe.slot_idx,
+                    0,
+                )
+            }
+        }
+
         fb_op::PUBLISH_DOMAINS => {
             if err != errno::OK {
                 Cqe::slab(
@@ -1673,6 +1745,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         closed_client_mask: 0,
         active_client_mask: 0,
         published_domains: Vec::new(),
+        toppled: false,
         next_ud,
         flushes: initial_flushes,
         requests_served: 0,
@@ -1863,6 +1936,7 @@ mod tests {
             closed_client_mask: 0,
             active_client_mask: 0,
             published_domains: Vec::new(),
+            toppled: false,
             next_ud: 1,
             flushes: 0,
             requests_served: 0,

@@ -83,12 +83,12 @@ struct PtySlaveChannel {
 fn connect_pty_slave(sys: &mut SystemRing, rpc: &ShellRpcClient) -> Option<PtySlaveChannel> {
     let view = rpc.launch_view()?;
     let prop_u64 = |k: &str| match view.prop_by_key(k)? {
-        LaunchPropValue::Int(v) if v > 0 => Some(v as u64),
+        LaunchPropValue::Int(v) if v != 0 => Some(v as u64),
         _ => None,
     };
     let grant_id = prop_u64("PTY_GRANT_ID")?;
     let seq_tok = match view.prop_by_key("PTY_SEQ_TOKEN") {
-        Some(LaunchPropValue::Int(v)) if v >= 0 => v as u64,
+        Some(LaunchPropValue::Int(v)) => v as u64,
         _ => 0,
     };
     let pty_id = prop_u64("PTY_ID")? as u32;
@@ -206,24 +206,16 @@ impl RpcShellHost {
                     self.rx_len = n;
                     return n;
                 }
-                Ok(_) => {
-                    if let Ok(st) =
-                        pty.client
-                            .get_state(&mut self.sys, pty.pty_id, pty.slave_token)
-                        && st.master_closed
-                    {
-                        pty.closed = true;
-                        let _ = pty.client.close(&mut self.sys, pty.pty_id, pty.slave_token);
-                        // Signal clean EOF (Ctrl+D) so `cairn-sh` exits when its GUI window closes.
-                        self.rx_buf[0] = 0x04;
-                        self.rx_len = 1;
-                        return 1;
-                    }
+                Err(e) if e == cairn_abi::errno::ERR_AGAIN => {
                     return 0;
                 }
-                Err(_) => {
+                Ok(_) | Err(_) => {
                     pty.closed = true;
-                    return 0;
+                    let _ = pty.client.close(&mut self.sys, pty.pty_id, pty.slave_token);
+                    // Signal clean EOF (Ctrl+D) so `cairn-sh` exits when its GUI window closes.
+                    self.rx_buf[0] = 0x04;
+                    self.rx_len = 1;
+                    return 1;
                 }
             }
         }
@@ -303,7 +295,7 @@ impl ShellHost for RpcShellHost {
         if self.pty.is_some() {
             if self.refill_rx() == 0 {
                 let now = self.monotonic_ns();
-                let wait_ns = timeout_ms.clamp(4, 25) * 1_000_000;
+                let wait_ns = timeout_ms.clamp(12, 60) * 1_000_000;
                 let _ = ring_enter(enter_flags::WAIT, 1, now.saturating_add(wait_ns).max(1));
                 let _ = self.refill_rx();
             }

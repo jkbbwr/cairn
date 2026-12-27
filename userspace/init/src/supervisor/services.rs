@@ -2170,14 +2170,29 @@ impl InitShellHost {
                     break;
                 };
                 if poll.closed_client_mask != 0 {
-                    for (slot, entry) in gui_clients.iter_mut().enumerate() {
-                        if (poll.closed_client_mask & (1u32 << slot)) != 0 {
-                            if let Some(p) = entry.as_mut() {
-                                if p.close_grace_ticks == 0 {
-                                    p.close_grace_ticks = 1;
-                                }
-                            }
+                    let mut revoked_any = false;
+                    for slot in 0..MAX_FB_CLIENTS {
+                        if (poll.closed_client_mask & (1u32 << slot)) == 0 {
+                            continue;
                         }
+                        let is_admin_slot = gui_clients[slot].as_ref().is_some_and(|p| {
+                            p.sh_session.as_ref().is_some_and(|s| s.is_admin)
+                                || p.proc_channel.as_ref().is_some_and(|c| c.allow_sys_ops)
+                        });
+                        if is_admin_slot {
+                            // Leaving SAK immediately revokes & tears down the System admin console.
+                            if let Some(dead) = gui_clients[slot].take() {
+                                self.teardown_gui_client(dead);
+                                revoked_any = true;
+                            }
+                        } else if let Some(p) = gui_clients[slot].as_mut()
+                            && p.close_grace_ticks == 0
+                        {
+                            p.close_grace_ticks = 1;
+                        }
+                    }
+                    if revoked_any {
+                        self.publish_gui_domains();
                     }
                 }
                 if poll.app_kind == fb_spawn_app::NONE {
@@ -2400,13 +2415,16 @@ impl InitShellHost {
         self.publish_gui_domains();
             }
 
-            // 4. Periodically publish live domain telemetry (~250 ms) and check service health.
+            // 4. Periodically publish live domain telemetry (~1 s), launcher list (~3 s),
+            //    and check service health without hammering CPU 0 while idle.
             poll_ticks = poll_ticks.wrapping_add(1);
-            if poll_ticks % 10 == 0 {
-                self.publish_gui_launcher();
-        self.publish_gui_domains();
+            if poll_ticks % 28 == 0 {
+                self.publish_gui_domains();
             }
-            if poll_ticks % 16 == 0 {
+            if poll_ticks % 84 == 0 {
+                self.publish_gui_launcher();
+            }
+            if poll_ticks % 28 == 14 {
                 let restarted = self.poll_supervised_restarts();
                 if restarted > 0 {
                     let ns = self.monotonic_ns();
@@ -2440,7 +2458,9 @@ impl InitShellHost {
                 let _ = sys.drain_cq(|_| {});
             }
             let now = self.monotonic_ns();
-            let deadline = now.saturating_add(10_000_000).max(1);
+            // Wakes immediately on any client `cairn.proc.v1` / `cairn.sh.v1` doorbell via
+            // `active_bitmap`; 35 ms fallback timer polls `fb-svc` spawn/close queue cleanly.
+            let deadline = now.saturating_add(35_000_000).max(1);
             let _ = ring_enter(enter_flags::WAIT, 1, deadline);
         }
     }

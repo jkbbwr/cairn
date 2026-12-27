@@ -419,6 +419,7 @@ pub struct InputOutcome {
     pub redraw_chrome: bool,
     pub cursor_moved: bool,
     pub close_surface_id: Option<u32>,
+    pub close_admin_surfaces: bool,
     pub spawn_window_requested: bool,
     pub spawn_app_kind: Option<u32>,
     pub spawn_app_name: Option<String>,
@@ -626,6 +627,145 @@ impl Compositor {
     #[inline]
     pub const fn sak_active(&self) -> bool {
         self.sak_active
+    }
+
+    /// Returns the IDs of all privileged admin (`TrustTier::System` / `Kernel`) surfaces so
+    /// leaving SAK immediately revokes and closes every SAK admin console window.
+    pub fn admin_surface_ids(&self) -> Vec<u32> {
+        self.surfaces
+            .iter()
+            .filter(|s| s.is_admin_surface())
+            .map(|s| s.id)
+            .collect()
+    }
+
+    /// Renders the full-screen graphical **CAIRN TOPPLED** fatal diagnostic screen directly
+    /// onto `canvas` with multi-color pixel-art toppled stone cairn illustration, header bar,
+    /// diagnostic metadata, and stack trace lines.
+    pub fn render_topple_screen(&self, canvas: &mut Canvas<'_>, diag_text: &str) {
+        let w = canvas.width();
+        let h = canvas.height();
+
+        // Deep obsidian-crimson backdrop with subtle horizontal scan gradient.
+        let bg_top: u32 = 0x0016_080E;
+        let bg_bot: u32 = 0x0009_0D1A;
+        for row in 0..h {
+            let t = (row as u64 * 255) / (h.max(1) as u64);
+            let r = (((bg_top >> 16) & 0xFF) as u64 * (255 - t)
+                + ((bg_bot >> 16) & 0xFF) as u64 * t)
+                / 255;
+            let g = (((bg_top >> 8) & 0xFF) as u64 * (255 - t)
+                + ((bg_bot >> 8) & 0xFF) as u64 * t)
+                / 255;
+            let b = ((bg_top & 0xFF) as u64 * (255 - t) + (bg_bot & 0xFF) as u64 * t) / 255;
+            let color = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+            canvas.fill_rect(0, row, w, 1, color);
+        }
+
+        // Top crimson hazard header bar
+        let hdr_h = 54u32.min(h / 5);
+        canvas.fill_rect(0, 0, w, hdr_h, 0x0099_1B1B);
+        canvas.fill_rect(0, hdr_h.saturating_sub(3), w, 3, 0x00EF_4444);
+        canvas.fill_rounded_rect(18, 12, 186, 30, 6, 0x00DC_2626);
+        canvas.draw_str_8x16_bold(30, 19, 170, "!! CAIRN TOPPLED !!", 0x00FF_FFFF, None);
+        canvas.draw_str_8x16_bold(
+            218,
+            19,
+            w.saturating_sub(236),
+            "The stones have slipped - system halted safely",
+            0x00FE_F08A,
+            None,
+        );
+
+        // Multi-color pixel-art toppled stone cairn illustration card on the left/top
+        let pad = 24u32;
+        let card_y = hdr_h + 18;
+        let art_w = 320u32.min(w.saturating_sub(pad * 2));
+        let art_h = 186u32;
+        let side_by_side = w >= 840;
+        let art_x = pad;
+        canvas.fill_rounded_rect(art_x, card_y, art_w, art_h, 10, 0x0010_1829);
+        canvas.draw_rect_outline(art_x, card_y, art_w, art_h, 0x007F_1D1D);
+
+        // Stacked slate base stones + glowing cyan rune strip + tumbling golden (x_x) top pebble!
+        let cx = art_x + art_w / 2 - 20;
+        let base_y = card_y + art_h - 32;
+        // Ground wave
+        canvas.fill_rect(art_x + 18, base_y + 12, art_w.saturating_sub(36), 3, 0x0025_63EB);
+        // Bottom wide stone
+        canvas.fill_rounded_rect(cx.saturating_sub(68), base_y - 26, 136, 36, 10, 0x0047_5569);
+        canvas.fill_rounded_rect(cx.saturating_sub(64), base_y - 24, 128, 12, 6, 0x0064_748B);
+        // Middle rune stone
+        canvas.fill_rounded_rect(cx.saturating_sub(50), base_y - 62, 100, 34, 9, 0x0033_4155);
+        canvas.draw_str_8x16_bold(cx.saturating_sub(22), base_y - 58, 56, "CAIRN", 0x00E0_F2FE, None);
+        canvas.fill_rect(cx.saturating_sub(34), base_y - 36, 68, 3, 0x0038_BDF8);
+        // Upper tilted stone
+        canvas.fill_rounded_rect(cx.saturating_sub(30), base_y - 94, 68, 28, 8, 0x0064_748B);
+        // Tumbling (x_x) amber top pebble off to the right!
+        let px = cx + 48;
+        let py = base_y - 108;
+        canvas.fill_rounded_rect(px, py, 56, 40, 12, 0x00F5_9E0B);
+        canvas.fill_rounded_rect(px + 4, py + 4, 48, 12, 6, 0x00FD_E047);
+        canvas.draw_str_8x16_bold(px + 10, py + 8, 40, "x  x", 0x007F_1D1D, None);
+        canvas.draw_str_8x16_bold(px + 24, py + 22, 16, "^", 0x001E_1B4B, None);
+        // Impact sparks & *bonk!*
+        canvas.draw_str_8x16_bold(px - 2, py.saturating_sub(20), 68, "*bonk!*", 0x00F8_7171, None);
+        // Rolling small pebble on the right
+        canvas.fill_rounded_rect(cx + 88, base_y - 14, 24, 20, 7, 0x0094_A3B8);
+        canvas.fill_rounded_rect(cx + 116, base_y - 4, 14, 12, 4, 0x0064_748B);
+
+        // Diagnostic & Stack Trace panel
+        let (dx, dy, dw, dh) = if side_by_side {
+            let x = art_x + art_w + 20;
+            (x, card_y, w.saturating_sub(x + pad), h.saturating_sub(card_y + 52))
+        } else {
+            let y = card_y + art_h + 14;
+            (pad, y, w.saturating_sub(pad * 2), h.saturating_sub(y + 44))
+        };
+        canvas.fill_rounded_rect(dx, dy, dw, dh, 10, 0x000D_1424);
+        canvas.draw_rect_outline(dx, dy, dw, dh, 0x0033_4155);
+        canvas.fill_rect(dx + 1, dy + 1, dw.saturating_sub(2), 28, 0x001E_293B);
+        canvas.draw_str_8x16_bold(
+            dx + 12,
+            dy + 6,
+            dw.saturating_sub(24),
+            "DIAGNOSTICS & STACK TRACE",
+            0x0038_BDF8,
+            None,
+        );
+
+        let mut ty = dy + 38;
+        let max_y = dy + dh.saturating_sub(18);
+        let text_w = dw.saturating_sub(24);
+        for line in diag_text.lines() {
+            if ty + 16 > max_y {
+                break;
+            }
+            let fg = if line.starts_with("Cause") || line.starts_with("Detail") {
+                0x00FC_A5A5
+            } else if line.starts_with("Stack") || line.trim_start().starts_with('#') {
+                0x007D_D3FC
+            } else if line.starts_with("Uptime") || line.starts_with("Where") {
+                0x00FD_E047
+            } else {
+                0x00E2_E8F0
+            };
+            canvas.draw_str_8x16_clipped(dx + 12, ty, text_w, line, fg, None);
+            ty += 19;
+        }
+
+        // Bottom recovery/exit instructions bar
+        let foot_y = h.saturating_sub(36);
+        canvas.fill_rect(0, foot_y, w, 36, 0x0011_1827);
+        canvas.fill_rect(0, foot_y, w, 1, 0x007F_1D1D);
+        canvas.draw_str_8x16_clipped(
+            pad,
+            foot_y + 10,
+            w.saturating_sub(pad * 2),
+            "Full Ring-0 registers & stack trace also printed on serial console. Press Ctrl+A X or close QEMU to exit.",
+            0x0094_A3B8,
+            None,
+        );
     }
 
     #[inline]
@@ -2286,6 +2426,10 @@ impl Compositor {
                         out.spawn_window_requested = true;
                         out.spawn_app_kind = Some(fb_spawn_app::SAK_ADMIN);
                     }
+                } else {
+                    // Leaving SAK MUST immediately close all System/Admin SAK terminals so an
+                    // unprivileged desktop session can never retain a live admin console.
+                    out.close_admin_surfaces = true;
                 }
                 out.redraw_chrome = true;
                 out.redraw_all = true;
@@ -2736,6 +2880,7 @@ impl Compositor {
             if self.sak_active {
                 if Self::top_bar_sak_exit_rect(screen_w).contains(cx, cy) {
                     self.sak_active = false;
+                    out.close_admin_surfaces = true;
                     out.redraw_chrome = true;
                     out.redraw_all = true;
                 }
@@ -3892,6 +4037,7 @@ mod tests {
         );
         assert!(!comp.sak_active());
         assert!(sak_exit.redraw_all);
+        assert!(sak_exit.close_admin_surfaces);
     }
 
     #[test]
@@ -3942,5 +4088,10 @@ mod tests {
         assert!(comp.sak_active());
         assert!(!comp.launcher_open);
         assert_eq!(sak_on.spawn_app_kind, Some(fb_spawn_app::SAK_ADMIN));
+
+        // Pressing SAK again to exit MUST signal immediate revocation of all admin surfaces.
+        let sak_off = comp.handle_input_event(InputEvent::SakToggle, screen_w, screen_h);
+        assert!(!comp.sak_active());
+        assert!(sak_off.close_admin_surfaces);
     }
 }

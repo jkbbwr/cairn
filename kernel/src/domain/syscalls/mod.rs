@@ -177,6 +177,9 @@ impl KernelRuntime {
                     return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
                 }
                 let dom_id = self.domains[domain_idx].id;
+                if sqe.args[1] != 0 {
+                    crate::topple::set_keep_display(true);
+                }
                 panic!(
                     "intentional kernel topple test triggered by domain {} (code={:#x})",
                     dom_id, sqe.args[0]

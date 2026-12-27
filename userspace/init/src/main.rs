@@ -531,6 +531,58 @@ fn run_bench_mode(
     }
 }
 
+/// Safely captures up to `out.len()` userspace frame-pointer return addresses in `init`.
+#[inline(never)]
+pub(crate) fn capture_init_backtrace(out: &mut [u64]) -> usize {
+    let mut fp: u64;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("mov {}, x29", out(reg) fp, options(nomem, nostack, preserves_flags));
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("mov {}, rbp", out(reg) fp, options(nomem, nostack, preserves_flags));
+    }
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        core::arch::asm!("mv {}, s0", out(reg) fp, options(nomem, nostack, preserves_flags));
+    }
+
+    let mut count = 0usize;
+    let mut cur_fp = fp;
+    while count < out.len() {
+        if cur_fp < 0x10000 || (cur_fp & 7) != 0 || cur_fp >= 0x0000_8000_0000_0000 {
+            break;
+        }
+        #[cfg(target_arch = "riscv64")]
+        let (prev_fp_va, ret_va) = match (cur_fp.checked_sub(16), cur_fp.checked_sub(8)) {
+            (Some(p), Some(r)) if p >= 0x10000 => (p, r),
+            _ => break,
+        };
+        #[cfg(not(target_arch = "riscv64"))]
+        let (prev_fp_va, ret_va) = match cur_fp.checked_add(8) {
+            Some(r) => (cur_fp, r),
+            None => break,
+        };
+        let (prev_fp, ret_pc) = unsafe {
+            (
+                core::ptr::read_volatile(prev_fp_va as *const u64),
+                core::ptr::read_volatile(ret_va as *const u64),
+            )
+        };
+        if ret_pc < 0x1000 || ret_pc >= 0x0000_8000_0000_0000 {
+            break;
+        }
+        out[count] = ret_pc;
+        count += 1;
+        if prev_fp <= cur_fp || prev_fp.saturating_sub(cur_fp) > 128 * 1024 {
+            break;
+        }
+        cur_fp = prev_fp;
+    }
+    count
+}
+
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     use core::fmt::Write as _;
@@ -555,24 +607,32 @@ fn panic(info: &PanicInfo) -> ! {
                 console,
                 "\x1b[1;31m========================================================================\x1b[0m"
             );
-            let _ = writeln!(console, "\x1b[36m             .-\"\"\"-.");
-            let _ = writeln!(console, "            / x   x \\      *bonk*");
-            let _ = writeln!(console, "            \\   ^   /   . '");
-            let _ = writeln!(console, "         .---'-...-'---'");
-            let _ = writeln!(console, "       .'    _______    '.");
-            let _ = writeln!(console, "      /  .-'         '-.  \\     .-.");
-            let _ = writeln!(console, "     /__/               \\__\\   ( o )  .");
-            let _ = writeln!(console, "   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\x1b[0m");
+            let _ = writeln!(console, "                                      \x1b[1;31m*\x1b[0m \x1b[1;33m.\x1b[0m");
+            let _ = writeln!(console, "                 \x1b[1;33m.-\"\"\"-.\x1b[0m           \x1b[1;31m*bonk!*\x1b[0m");
+            let _ = writeln!(console, "                \x1b[1;33m/ \x1b[1;31mx   x\x1b[1;33m \\\x1b[0m        \x1b[1;36m. '\x1b[0m  \x1b[33m\\\x1b[0m");
+            let _ = writeln!(console, "                \x1b[1;33m\\   \x1b[1;37m^\x1b[1;33m   /\x1b[0m     \x1b[1;36m. '\x1b[0m");
+            let _ = writeln!(console, "           \x1b[37m.-----\x1b[1;33m'-...-'\x1b[37m----.\x1b[0m        \x1b[36m/\\\x1b[0m");
+            let _ = writeln!(console, "         \x1b[37m.'   \x1b[1;36m[CAIRN-OS]\x1b[37m    '.\x1b[0m     \x1b[36m/  \\\x1b[0m");
+            let _ = writeln!(console, "       \x1b[90m.'\x1b[37m   .-------------.   \x1b[90m'.\x1b[0m     \x1b[1;33m.---.\x1b[0m");
+            let _ = writeln!(console, "      \x1b[90m/   .'  \x1b[36m~ ~ ~ ~ ~ ~\x1b[90m  '.   \\\x1b[0m   \x1b[33m( \x1b[1;37mo\x1b[33m )\x1b[0m  \x1b[90m.  .\x1b[0m");
+            let _ = writeln!(console, "     \x1b[90m/__/_____________________\\__\\\x1b[0m   \x1b[33m'---'\x1b[0m   \x1b[37m(o)\x1b[0m");
+            let _ = writeln!(console, "   \x1b[1;34m~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\x1b[0m");
             if let Some(loc) = info.location() {
                 let _ = writeln!(
                     console,
-                    "  \x1b[1mWhere  :\x1b[0m {}:{}:{}",
+                    "  \x1b[1mWhere  :\x1b[0m \x1b[33m{}:{}:{}\x1b[0m",
                     loc.file(),
                     loc.line(),
                     loc.column()
                 );
             }
             let _ = writeln!(console, "  \x1b[1mDetail :\x1b[0m {}", info.message());
+            let mut bt = [0u64; 10];
+            let bt_len = capture_init_backtrace(&mut bt);
+            let _ = writeln!(console, "  \x1b[1;36mStack  :\x1b[0m \x1b[2m(init supervisor frame-pointer backtrace)\x1b[0m");
+            for (i, &pc) in bt[..bt_len].iter().enumerate() {
+                let _ = writeln!(console, "           \x1b[1;33m#{i:02}\x1b[0m  \x1b[37m{pc:#018x}\x1b[0m");
+            }
             let _ = writeln!(
                 console,
                 "\x1b[1;31m========================================================================\x1b[0m"
