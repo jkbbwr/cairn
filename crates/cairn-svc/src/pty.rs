@@ -14,8 +14,8 @@ use alloc::boxed::Box;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
-use cairn_abi::{CapId, Cqe, RingProducer, Sqe, errno};
-use cairn_rt::{InflightSlotSet, SlabView};
+use cairn_abi::{CapId, Cqe, RingProducer, Sqe, cap_rights, errno, opcode};
+use cairn_rt::{InflightSlotSet, SlabView, SystemRing, extract_grant_id};
 
 use crate::rpc::{
     DEFAULT_DESCRIBE_MAX_LEN, RpcClient, RpcServer, ServerAction, SysRingOps,
@@ -76,8 +76,15 @@ pub const PTY_MODE_DEFAULT: u32 = PTY_MODE_ONLCR | PTY_MODE_ISIG;
 /// Bitmask of all valid [`PTY_MODE_*`](PTY_MODE_RAW) flags.
 pub const PTY_MODE_VALID_MASK: u32 = PTY_MODE_RAW | PTY_MODE_ECHO | PTY_MODE_ONLCR | PTY_MODE_ISIG;
 
+/// Maximum number of concurrent direct SPSC PTY clients attached via [`pty_op::ATTACH_CLIENT`].
+pub const MAX_PTY_CLIENTS: usize = 16;
+
 /// High-bit tag applied to `OP_DOORBELL_RING` `user_data` values submitted by [`PtyClient`].
 const SYS_DOORBELL_UD_TAG: u64 = 0x7510_0000_0000_0000;
+
+/// High-bit tag applied to `OP_CAP_SEND` / `OP_CAP_CANCEL_GRANT` `user_data` values submitted by
+/// [`PtyClient::attach_client`].
+const SYS_CAP_SEND_UD_TAG: u64 = 0x7511_0000_0000_0000;
 
 /// Wire opcodes for the Cairn capability-scoped PTY service (`pty-svc`, `cairn.pty.v1`).
 pub mod pty_op {
@@ -141,6 +148,19 @@ pub mod pty_op {
 
     /// Reply `OK`, emit [`PTY_SVC_SHUTDOWN_MARKER`](super::PTY_SVC_SHUTDOWN_MARKER), and park.
     pub const SHUTDOWN: u16 = 11;
+
+    /// Supervisor-only: attach a direct SPSC PTY client `CapEndpoint` via escrow grant.
+    /// - `cap_or_grant`: escrow `grant_id`
+    /// - `args[0]`: `client_slot` (`0..MAX_PTY_CLIENTS`)
+    /// - `args[1]`: `escrow_seq_token`
+    ///
+    /// Completion: `Cqe::simple(ud, OK_or_err, 0)`.
+    pub const ATTACH_CLIENT: u16 = 12;
+
+    /// Supervisor-only: detach direct SPSC PTY client slot `args[0]` (`0..MAX_PTY_CLIENTS`).
+    ///
+    /// Completion: `Cqe::simple(ud, OK_or_err, 0)`.
+    pub const DETACH_CLIENT: u16 = 13;
 }
 
 /// Endpoint role authenticated by a PTY capability token.
@@ -1132,7 +1152,7 @@ impl PtyTable {
         w.write_str("service: pty-svc\nprotocol: ");
         w.write_str(PTY_SVC_PROTOCOL);
         w.write_str(
-            "\nops: OPEN(1) MASTER_WRITE(2) MASTER_READ(3) SLAVE_WRITE(4) SLAVE_READ(5) RESIZE(6) GET_STATE(7) SET_MODE(8) POST_INTERRUPT(9) CLOSE(10) SHUTDOWN(11) DESCRIBE(65535)\n",
+            "\nops: OPEN(1) MASTER_WRITE(2) MASTER_READ(3) SLAVE_WRITE(4) SLAVE_READ(5) RESIZE(6) GET_STATE(7) SET_MODE(8) POST_INTERRUPT(9) CLOSE(10) SHUTDOWN(11) ATTACH_CLIENT(12) DETACH_CLIENT(13) DESCRIBE(65535)\n",
         );
         w.write_str("active_ptys: ");
         w.write_u64(self.active_count() as u64);
@@ -1477,6 +1497,7 @@ impl PtyTable {
 pub struct PtyClient {
     rpc: RpcClient,
     slot_idx: u32,
+    endpoint: CapId,
 }
 
 impl PtyClient {
@@ -1486,6 +1507,22 @@ impl PtyClient {
         Self {
             rpc: RpcClient::new(ring, slab, doorbell).with_doorbell_tag(SYS_DOORBELL_UD_TAG),
             slot_idx: DEFAULT_PTY_SLOT_IDX,
+            endpoint: CapId::INVALID,
+        }
+    }
+
+    /// Creates a new [`PtyClient`] bound to the supervisor's `CapEndpoint` so it can attach
+    /// additional direct PTY clients via [`Self::attach_client`].
+    pub fn new_with_endpoint(
+        ring: RingProducer,
+        slab: SlabView,
+        doorbell: CapId,
+        endpoint: CapId,
+    ) -> Self {
+        Self {
+            rpc: RpcClient::new(ring, slab, doorbell).with_doorbell_tag(SYS_DOORBELL_UD_TAG),
+            slot_idx: DEFAULT_PTY_SLOT_IDX,
+            endpoint,
         }
     }
 
@@ -1493,6 +1530,13 @@ impl PtyClient {
     #[inline]
     pub const fn with_slot_idx(mut self, slot_idx: u32) -> Self {
         self.slot_idx = slot_idx;
+        self
+    }
+
+    /// Associates a supervisor `CapEndpoint` capability for [`Self::attach_client`] escrow.
+    #[inline]
+    pub const fn with_endpoint(mut self, endpoint: CapId) -> Self {
+        self.endpoint = endpoint;
         self
     }
 
@@ -1834,6 +1878,103 @@ impl PtyClient {
         out: &mut [u8],
     ) -> Result<usize, i64> {
         self.rpc.describe_slot(sys, self.slot_idx, out)
+    }
+
+    /// Supervisor-only: attaches a direct PTY client `CapEndpoint` already escrowed via
+    /// `OP_CAP_SEND` (`grant_id`, `escrow_seq_token`) into `pty-svc` client slot `client_slot`
+    /// (`0..MAX_PTY_CLIENTS`).
+    pub fn attach_client_grant<S: SysRingOps + ?Sized>(
+        &mut self,
+        sys: &mut S,
+        client_slot: usize,
+        grant_id: u32,
+        escrow_seq_token: u64,
+    ) -> Result<(), i64> {
+        if client_slot >= MAX_PTY_CLIENTS || grant_id == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: pty_op::ATTACH_CLIENT,
+                cap_or_grant: grant_id,
+                user_data: ud,
+                args: [client_slot as u64, escrow_seq_token, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Supervisor-only: transfers `client_endpoint_cap` via `OP_CAP_SEND` on `self.endpoint`
+    /// and attaches it to `pty-svc` client slot `client_slot` (`0..MAX_PTY_CLIENTS`).
+    pub fn attach_client(
+        &mut self,
+        sys: &mut SystemRing,
+        client_slot: usize,
+        client_endpoint_cap: CapId,
+    ) -> Result<(), i64> {
+        if client_slot >= MAX_PTY_CLIENTS {
+            return Err(errno::ERR_INVAL);
+        }
+        if self.endpoint == CapId::INVALID || client_endpoint_cap == CapId::INVALID {
+            return Err(errno::ERR_BADCAP);
+        }
+        let seq_token = self.rpc.next_user_data();
+        let send_cqe = sys.submit_sync(Sqe {
+            opcode: opcode::OP_CAP_SEND,
+            cap_or_grant: self.endpoint.raw(),
+            user_data: SYS_CAP_SEND_UD_TAG | seq_token,
+            args: [
+                client_endpoint_cap.raw() as u64,
+                (cap_rights::READ | cap_rights::WRITE | cap_rights::MAP | cap_rights::GRANT) as u64,
+                seq_token,
+                0,
+            ],
+            ..Sqe::default()
+        })?;
+        let grant_id = extract_grant_id(&send_cqe)?;
+        let res = self.attach_client_grant(sys, client_slot, grant_id, seq_token);
+        if res.is_err() {
+            let _ = sys.submit_sync(Sqe {
+                opcode: opcode::OP_CAP_CANCEL_GRANT,
+                cap_or_grant: grant_id,
+                user_data: SYS_CAP_SEND_UD_TAG | self.rpc.next_user_data(),
+                ..Sqe::default()
+            });
+        }
+        res
+    }
+
+    /// Supervisor-only: detaches direct PTY client slot `client_slot` (`0..MAX_PTY_CLIENTS`).
+    pub fn detach_client<S: SysRingOps + ?Sized>(
+        &mut self,
+        sys: &mut S,
+        client_slot: usize,
+    ) -> Result<(), i64> {
+        if client_slot >= MAX_PTY_CLIENTS {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: pty_op::DETACH_CLIENT,
+                user_data: ud,
+                args: [client_slot as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
     }
 
     /// Instructs `pty-svc` to shut down and park cleanly.
@@ -2255,5 +2396,198 @@ mod tests {
             assert_eq!(sqe.cap_or_grant, 88);
         }
         srv_sys_cons.commit_sq();
+    }
+
+    #[test]
+    fn pty_table_multi_client_token_isolation_and_handoff() {
+        let mut tbl = PtyTable::with_seed([0xA1, 0xB2, 0xC3, 0xD4]);
+        let client_a = tbl.open(80, 24, None).expect("open client A PTY");
+        let client_b = tbl.open(120, 40, None).expect("open client B PTY");
+        assert_ne!(client_a.pty_id, client_b.pty_id);
+        assert_ne!(client_a.master_token, client_b.master_token);
+        assert_ne!(client_a.slave_token, client_b.slave_token);
+        assert_eq!(tbl.active_count(), 2);
+
+        // Client B's tokens cannot touch Client A's PTY in any direction.
+        let mut scratch = [0u8; 32];
+        assert_eq!(
+            tbl.master_write(client_a.pty_id, client_b.master_token, b"hijack"),
+            Err(errno::ERR_PERM)
+        );
+        assert_eq!(
+            tbl.slave_read(client_a.pty_id, client_b.slave_token, &mut scratch),
+            Err(errno::ERR_PERM)
+        );
+        assert_eq!(
+            tbl.resize(client_a.pty_id, client_b.master_token, 200, 50),
+            Err(errno::ERR_PERM)
+        );
+        assert_eq!(
+            tbl.post_interrupt(client_a.pty_id, client_b.master_token),
+            Err(errno::ERR_PERM)
+        );
+        assert_eq!(
+            tbl.get_state(client_a.pty_id, client_b.master_token),
+            Err(errno::ERR_PERM)
+        );
+        assert_eq!(
+            tbl.close(client_a.pty_id, client_b.master_token),
+            Err(errno::ERR_PERM)
+        );
+
+        // Master (e.g. `term`) writes on client_a, slave (e.g. `sh`) holding only slave_token
+        // reads input and writes output, while remaining blocked from master-only ops.
+        assert_eq!(
+            tbl.master_write(client_a.pty_id, client_a.master_token, b"uname\r"),
+            Ok(6)
+        );
+        let n = tbl
+            .slave_read(client_a.pty_id, client_a.slave_token, &mut scratch)
+            .expect("slave reads master input");
+        assert_eq!(&scratch[..n], b"uname\n");
+        assert_eq!(
+            tbl.slave_write(client_a.pty_id, client_a.slave_token, b"Cairn\n"),
+            Ok(6)
+        );
+        let m = tbl
+            .master_read(client_a.pty_id, client_a.master_token, &mut scratch)
+            .expect("master reads slave output");
+        assert_eq!(&scratch[..m], b"Cairn\r\n");
+
+        // Closing client A leaves client B completely untouched.
+        tbl.close(client_a.pty_id, client_a.master_token).unwrap();
+        tbl.close(client_a.pty_id, client_a.slave_token).unwrap();
+        assert_eq!(tbl.active_count(), 1);
+        let st_b = tbl
+            .get_state(client_b.pty_id, client_b.master_token)
+            .expect("client B still alive");
+        assert_eq!((st_b.cols, st_b.rows), (120, 40));
+    }
+
+    #[test]
+    fn pty_client_attach_and_detach_wire_codecs() {
+        let mut client_sys_backing = RingBacking::new();
+        let (client_sys_prod, _) = client_sys_backing.split();
+        let mut client_sys = SystemRing::new(client_sys_prod);
+
+        let mut srv_sys_backing = RingBacking::new();
+        let (srv_sys_prod, _) = srv_sys_backing.split();
+        let mut srv_sys = SystemRing::new(srv_sys_prod);
+
+        let mut peer_backing = RingBacking::new();
+        let (peer_prod, peer_cons) = peer_backing.split();
+
+        let mut slab_mem =
+            vec![0u8; (SLAB_SLOT_SIZE * SLAB_SLOT_COUNT) as usize].into_boxed_slice();
+        let slab_base = slab_mem.as_mut_ptr() as usize;
+        let client_slab = unsafe {
+            SlabView::new(
+                slab_base as *mut u8,
+                SLAB_SLOT,
+                SLAB_GEN,
+                SLAB_SLOT_SIZE,
+                SLAB_SLOT_COUNT,
+            )
+        };
+
+        let server_thread = thread::spawn(move || {
+            let srv_slab = unsafe {
+                SlabView::new(
+                    slab_base as *mut u8,
+                    SLAB_SLOT,
+                    SLAB_GEN,
+                    SLAB_SLOT_SIZE,
+                    SLAB_SLOT_COUNT,
+                )
+            };
+            let bitmap = ActiveBitmap::new();
+            let mut server = RpcServer::new(peer_cons, srv_slab, CapId(88), 1);
+            let mut attached = [false; MAX_PTY_CLIENTS];
+            let mut seen_seq = [0u64; MAX_PTY_CLIENTS];
+
+            server.run_loop::<DEFAULT_MAX_BATCH, ()>(
+                &mut srv_sys,
+                &bitmap,
+                &mut (),
+                |_st, _idx| {},
+                |_st, _sys| {},
+                PtyTable::prepare_sqe,
+                |op| op == pty_op::SHUTDOWN,
+                |_st, _srv, _sys, sqe, _err| match sqe.opcode {
+                    pty_op::ATTACH_CLIENT => {
+                        let slot = sqe.args[0] as usize;
+                        let seq = sqe.args[1];
+                        let res = if slot >= MAX_PTY_CLIENTS || sqe.cap_or_grant == 0 {
+                            errno::ERR_INVAL
+                        } else if attached[slot] {
+                            errno::ERR_BUSY
+                        } else {
+                            attached[slot] = true;
+                            seen_seq[slot] = seq;
+                            errno::OK
+                        };
+                        ServerAction::Reply(Cqe::simple(sqe.user_data, res, 0))
+                    }
+                    pty_op::DETACH_CLIENT => {
+                        let slot = sqe.args[0] as usize;
+                        let res = if slot >= MAX_PTY_CLIENTS {
+                            errno::ERR_INVAL
+                        } else {
+                            attached[slot] = false;
+                            errno::OK
+                        };
+                        ServerAction::Reply(Cqe::simple(sqe.user_data, res, 0))
+                    }
+                    pty_op::SHUTDOWN => {
+                        ServerAction::Shutdown(Cqe::simple(sqe.user_data, errno::OK, 0))
+                    }
+                    _ => ServerAction::Reply(Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0)),
+                },
+            );
+            assert_eq!(seen_seq[0], 0xDEAD_BEEF_1234);
+            assert_eq!(seen_seq[3], 0xCAFE_F00D_5678);
+            assert!(!attached[0]);
+            assert!(attached[3]);
+        });
+
+        let mut client = PtyClient::new(peer_prod, client_slab, CapId(77));
+
+        // Client-side validation rejects out-of-range slots, zero grants, and missing endpoint.
+        assert_eq!(
+            client.attach_client_grant(&mut client_sys, MAX_PTY_CLIENTS, 10, 0x1),
+            Err(errno::ERR_INVAL)
+        );
+        assert_eq!(
+            client.attach_client_grant(&mut client_sys, 0, 0, 0x1),
+            Err(errno::ERR_INVAL)
+        );
+        assert_eq!(
+            client.attach_client(&mut client_sys, 0, CapId(10)),
+            Err(errno::ERR_BADCAP)
+        );
+        assert_eq!(
+            client.detach_client(&mut client_sys, MAX_PTY_CLIENTS),
+            Err(errno::ERR_INVAL)
+        );
+
+        // Wire round-trip for ATTACH_CLIENT (occupied slot -> ERR_BUSY) and DETACH_CLIENT.
+        client
+            .attach_client_grant(&mut client_sys, 0, 41, 0xDEAD_BEEF_1234)
+            .expect("attach slot 0");
+        assert_eq!(
+            client.attach_client_grant(&mut client_sys, 0, 42, 0x9999),
+            Err(errno::ERR_BUSY)
+        );
+        client
+            .attach_client_grant(&mut client_sys, 3, 43, 0xCAFE_F00D_5678)
+            .expect("attach slot 3");
+        client
+            .detach_client(&mut client_sys, 0)
+            .expect("detach slot 0");
+
+        client
+            .shutdown_service(&mut client_sys)
+            .expect("shutdown_service");
+        server_thread.join().expect("server thread panicked");
     }
 }

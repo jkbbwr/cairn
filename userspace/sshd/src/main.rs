@@ -1,5 +1,6 @@
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
+#![cfg_attr(test, allow(dead_code, unused_imports))]
 #![deny(unsafe_code)]
 
 //! Cairn OS standalone capability-sandboxed async SSH-2 server (`sshd`).
@@ -16,10 +17,12 @@
 
 extern crate alloc;
 
+mod pty_client;
 mod session;
 
 use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
+use alloc::rc::Rc;
+use core::cell::RefCell;
 use core::ptr::NonNull;
 use core::sync::atomic::{Ordering, compiler_fence};
 
@@ -29,8 +32,10 @@ use cairn::abi::{
 use cairn::lifecycle;
 use cairn::lowlevel::SlabView;
 use cairn::prelude::*;
+use cairn::println;
 use cairn::rt::{OnDemandSysRing, with_vcore_sys};
 use cairn::std::{env, io, net, random, store, sync::Mutex};
+use cairn::svc::pty::PtyClient;
 use cairn::svc::vault::{VaultClient, VaultKeyKind};
 use cairn::task::{self, AsyncTcpListener, AsyncTcpStream, Either};
 use cairn_ssh::{
@@ -38,6 +43,7 @@ use cairn_ssh::{
     encode_ed25519_pubkey_blob,
 };
 
+use crate::pty_client::connect_pty_from_env;
 use crate::session::{SHELL_PROMPT, ShellSession, execute_command};
 
 const USAGE: &str = "usage: sshd [port] [--host-key <store_obj>] [--vault-key <key_id>] [--auth-keys <store_obj>] [--quiet|-q] [--once|-1] [--keygen]";
@@ -57,6 +63,7 @@ struct SshdState {
     host_key: HostKey,
     authorized_keys: Mutex<AuthorizedKeys>,
     auth_keys_obj: String,
+    pty_client: Option<Rc<RefCell<PtyClient>>>,
     quiet: bool,
     once: bool,
 }
@@ -455,7 +462,7 @@ async fn handle_client(
     mut stream: AsyncTcpStream,
     peer_ip: net::Ipv4Addr,
     peer_port: u16,
-    state: Arc<SshdState>,
+    state: Rc<SshdState>,
 ) {
     let mut entropy = [0u8; 64];
     random::fill_bytes(&mut entropy);
@@ -510,7 +517,7 @@ async fn handle_client(
                     rows,
                 } => {
                     if let Some(ch) = channels.get_mut(&channel_id) {
-                        ch.attach_pty(term, cols, rows);
+                        ch.attach_pty(state.pty_client.as_ref(), term, cols, rows);
                     }
                 }
                 SshEvent::WindowChange {
@@ -584,27 +591,21 @@ async fn handle_client(
                     {
                         if ch.has_pty() {
                             for &b in &data {
-                                // Route master input through Cairn's real PtyPair line discipline
-                                // (`\r`/`\r\n` -> `\n` and `0x03` Ctrl+C -> `interrupt_epoch`).
-                                let intr_triggered = if let Some(pty) = ch.pty.as_mut() {
-                                    let _ = pty.master_write(&[b]);
-                                    let epoch = pty.interrupt_epoch();
-                                    if epoch != ch.seen_interrupt_epoch {
-                                        ch.seen_interrupt_epoch = epoch;
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                };
-
-                                if intr_triggered {
+                                // Forward Ctrl+C (0x03) directly to `pty_client.post_interrupt`
+                                // (or local PtyPair) to bump `interrupt_epoch` out-of-band.
+                                if b == 0x03 {
+                                    ch.post_interrupt();
                                     ch.line.clear();
                                     let msg =
                                         ch.format_output(format!("^C\n{SHELL_PROMPT}").as_bytes());
                                     let _ = srv.send_channel_data(channel_id, &msg);
                                     continue;
+                                }
+
+                                // Route master input through the active PTY backend (`pty-svc`
+                                // SPSC or local PtyPair fallback) for cooked line discipline.
+                                if let Some(pty) = ch.pty.as_mut() {
+                                    let _ = pty.master_write(&[b]);
                                 }
 
                                 let mut decoded = [0u8; 8];
@@ -750,7 +751,7 @@ async fn handle_client(
     }
 }
 
-async fn accept_loop(listener: AsyncTcpListener, state: Arc<SshdState>) {
+async fn accept_loop(listener: AsyncTcpListener, state: Rc<SshdState>) {
     loop {
         match task::select2(listener.accept(), lifecycle::next()).await {
             Either::Left(Ok((stream, peer_ip, peer_port))) => {
@@ -800,6 +801,7 @@ async fn accept_loop(listener: AsyncTcpListener, state: Arc<SshdState>) {
     }
 }
 
+#[cfg(not(test))]
 #[cairn::main]
 fn main() -> cairn::Result<()> {
     let mut port: u16 = env::var_or("SSH_PORT", DEFAULT_PORT as u32).clamp(1, 65535) as u16;
@@ -941,11 +943,18 @@ fn main() -> cairn::Result<()> {
     let (auth_keys, auth_src) = load_authorized_keys(&auth_keys_obj);
     let auth_count = auth_keys.len();
     let fp = host_key.fingerprint_sha256();
+    let pty_client = connect_pty_from_env().map(|c| Rc::new(RefCell::new(c)));
+    let pty_backend_label = if pty_client.is_some() {
+        "pty-svc"
+    } else {
+        "local-pty"
+    };
 
-    let state = Arc::new(SshdState {
+    let state = Rc::new(SshdState {
         host_key,
         authorized_keys: Mutex::new(auth_keys),
         auth_keys_obj,
+        pty_client,
         quiet,
         once,
     });
@@ -954,7 +963,7 @@ fn main() -> cairn::Result<()> {
         let listener = AsyncTcpListener::bind(port)?;
         if !state.quiet {
             println!(
-                "sshd: listening on 0.0.0.0:{port} (SSH-2.0, {fp}, {auth_count} authorized key(s) from {auth_src}; press Ctrl+C to stop)"
+                "sshd: listening on 0.0.0.0:{port} (SSH-2.0, {fp}, {auth_count} authorized key(s) from {auth_src}, pty={pty_backend_label}; press Ctrl+C to stop)"
             );
             io::flush();
         }

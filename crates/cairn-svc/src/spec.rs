@@ -3692,6 +3692,8 @@ const PTY_OPS: &[OpSpec] = &[
     op(pty_op::POST_INTERRUPT, "post_interrupt", "Master triggers out-of-band interrupt_epoch bump (bridges to LifecycleEvent::Interrupt)", "master_token", &[f("args[0..2]", "pty_id, master_token")], "Cqe::simple(result=new_interrupt_epoch)", &["ERR_PERM", "ERR_INVAL"], "pty.post_interrupt(&mut sys, id, mtok)"),
     op(pty_op::CLOSE, "close", "Close master or slave end, propagate EOF, and reclaim when both closed", "master_token or slave_token", &[f("args[0..2]", "pty_id, token")], "Cqe::simple(result=OK)", &["ERR_PERM", "ERR_INVAL"], "pty.close(&mut sys, id, tok)"),
     op(pty_op::SHUTDOWN, "shutdown", "Emit PTY_SVC_SHUTDOWN_MARKER and park pty-svc", "TrustTier::System (Supervisor)", &[], "Cqe::simple(result=OK)", &["ERR_PERM"], "pty.shutdown(&mut sys)"),
+    op(pty_op::ATTACH_CLIENT, "attach_client", "Supervisor-only: attach a direct SPSC PTY client CapEndpoint via OP_CAP_SEND escrow grant", "TrustTier::System (Supervisor)", &[f("cap_or_grant", "escrow grant_id"), f("args[0]", "client_slot (0..MAX_PTY_CLIENTS)"), f("args[1]", "escrow_seq_token")], "Cqe::simple(result=OK)", &["ERR_PERM", "ERR_INVAL", "ERR_BUSY", "ERR_GRANT_EXPIRED"], "pty.attach_client(&mut sys, 0, client_ep)"),
+    op(pty_op::DETACH_CLIENT, "detach_client", "Supervisor-only: detach a direct SPSC PTY client slot and unmap its ring", "TrustTier::System (Supervisor)", &[f("args[0]", "client_slot (0..MAX_PTY_CLIENTS)")], "Cqe::simple(result=OK)", &["ERR_PERM", "ERR_INVAL"], "pty.detach_client(&mut sys, 0)"),
     universal_describe_op("pty", "describe pty"),
 ];
 

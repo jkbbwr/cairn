@@ -112,10 +112,10 @@ fn print_help() {
     println!("{BOLD_WHITE}USAGE:{RESET}");
     println!("  stone help");
     println!("  stone keygen [name]                     Generate Ed25519 keypair (default: local)");
-    println!("  stone key import <name> <64-hex-pub>    Import a trusted external publisher key");
+    println!("  stone key import <name> <hex|file.pub>  Import a trusted external publisher key");
     println!("  stone key revoke <name>                 Revoke a trusted publisher key");
     println!("  stone keys                              List trusted publisher public keys");
-    println!("  stone repo add <name> <url|path> [--pub <key>]");
+    println!("  stone repo add <name> <url|path> [--pub <key|file.pub>]");
     println!("                                          Add HTTP(S) or /host|/ext4 package repo");
     println!("  stone repo rm <name>                    Remove a configured repository");
     println!("  stone repo list                         List configured repositories & cache state");
@@ -511,7 +511,7 @@ fn cmd_key(args: &[String]) -> Result<()> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(Error::exit_with(
             1,
-            "usage: stone key <import <name> <64-hex-pubkey> | revoke <name>>",
+            "usage: stone key <import <name> <hex|file.pub> | revoke <name>>",
         ));
     };
     let rest = &args[1..];
@@ -529,24 +529,56 @@ fn cmd_key(args: &[String]) -> Result<()> {
     }
 }
 
+/// Resolves a public key argument as either an inline 64-hex Ed25519 key or the contents
+/// of a readable filesystem path (e.g. `/host/repo.pub`) or `cairn-store` object.
+///
+/// Returns `(pubkey_bytes, source_path_opt)` where `source_path_opt` is `Some(raw)` when the
+/// key was loaded from a file or store object.
 #[forbid(unsafe_code)]
-fn cmd_key_import(args: &[String]) -> Result<()> {
-    if args.len() != 2 {
+fn resolve_pubkey_arg<'a>(raw: &'a str, cmd_label: &str) -> Result<([u8; 32], Option<&'a str>)> {
+    if let Ok(pubkey) = hex_decode_32(raw.trim()) {
+        return Ok((pubkey, None));
+    }
+
+    let content = if raw.contains('/') {
+        fs::read_to_string(raw).map_err(|e| {
+            Error::exit_with(
+                1,
+                format!(
+                    "{BOLD_RED}{cmd_label}:{RESET} failed to read public key file '{raw}' ({e})"
+                ),
+            )
+        })?
+    } else if let Ok(text) = fs::read_to_string(raw) {
+        text
+    } else if let Ok(text) = store::get_string(raw) {
+        text
+    } else {
         return Err(Error::exit_with(
             1,
-            "usage: stone key import <name> <64-hex-pubkey>",
+            format!(
+                "{BOLD_RED}{cmd_label}:{RESET} invalid public key '{raw}' (expected 64-hex Ed25519 key or path to .pub file)"
+            ),
         ));
-    }
-    let name = args[0].as_str();
-    let hex_key = args[1].as_str();
-    validate_ident("key name", name)?;
+    };
 
-    let pubkey = hex_decode_32(hex_key).map_err(|msg| {
+    let pubkey = hex_decode_32(content.trim()).map_err(|msg| {
         Error::exit_with(
             1,
-            format!("{BOLD_RED}stone key import:{RESET} invalid public key: {msg}"),
+            format!("{BOLD_RED}{cmd_label}:{RESET} invalid public key in '{raw}': {msg}"),
         )
     })?;
+    Ok((pubkey, Some(raw)))
+}
+
+#[forbid(unsafe_code)]
+fn import_trusted_key(
+    name: &str,
+    pubkey: [u8; 32],
+    from_source: Option<&str>,
+    allow_existing_same: bool,
+) -> Result<()> {
+    validate_ident("key name", name)?;
 
     let pub_obj = key_pub_obj_name(name);
     let rev_obj = key_revoked_obj_name(name);
@@ -554,6 +586,13 @@ fn cmd_key_import(args: &[String]) -> Result<()> {
     if let Some(existing) = find_store_obj(&pub_obj)? {
         let is_revoked = find_store_obj(&rev_obj)?.is_some();
         if !is_revoked {
+            if allow_existing_same
+                && let Ok(existing_bytes) = store::get(&pub_obj)
+                && existing_bytes.len() == 32
+                && ct_eq(&existing_bytes, &pubkey)
+            {
+                return Ok(());
+            }
             return Err(Error::exit_with(
                 1,
                 format!(
@@ -573,9 +612,15 @@ fn cmd_key_import(args: &[String]) -> Result<()> {
             }
             let _ = store::delete(&rev_obj);
             let pub_hex = hex_encode(&pubkey);
-            println!(
-                "{BOLD_GREEN}stone key import:{RESET} restored trusted key '{BOLD_WHITE}{name}{RESET}'"
-            );
+            if let Some(src) = from_source {
+                println!(
+                    "{BOLD_GREEN}stone key import:{RESET} restored key '{BOLD_WHITE}{name}{RESET}' from '{src}'"
+                );
+            } else {
+                println!(
+                    "{BOLD_GREEN}stone key import:{RESET} restored trusted key '{BOLD_WHITE}{name}{RESET}'"
+                );
+            }
             println!("  public:  {pub_obj} {BOLD_GREEN}[sealed]{RESET}");
             println!("  pubkey:  {BOLD_CYAN}{pub_hex}{RESET}");
             return Ok(());
@@ -600,12 +645,34 @@ fn cmd_key_import(args: &[String]) -> Result<()> {
     )?;
 
     let pub_hex = hex_encode(&pubkey);
-    println!(
-        "{BOLD_GREEN}stone key import:{RESET} imported trusted publisher key '{BOLD_WHITE}{name}{RESET}'"
-    );
+    if let Some(src) = from_source {
+        println!(
+            "{BOLD_GREEN}stone key import:{RESET} imported key '{BOLD_WHITE}{name}{RESET}' from '{src}'"
+        );
+    } else {
+        println!(
+            "{BOLD_GREEN}stone key import:{RESET} imported trusted publisher key '{BOLD_WHITE}{name}{RESET}'"
+        );
+    }
     println!("  public:  {pub_obj}");
     println!("  pubkey:  {BOLD_CYAN}{pub_hex}{RESET}");
     Ok(())
+}
+
+#[forbid(unsafe_code)]
+fn cmd_key_import(args: &[String]) -> Result<()> {
+    if args.len() != 2 {
+        return Err(Error::exit_with(
+            1,
+            "usage: stone key import <name> <hex|file.pub>",
+        ));
+    }
+    let name = args[0].as_str();
+    let key_arg = args[1].as_str();
+    validate_ident("key name", name)?;
+
+    let (pubkey, from_source) = resolve_pubkey_arg(key_arg, "stone key import")?;
+    import_trusted_key(name, pubkey, from_source, false)
 }
 
 #[forbid(unsafe_code)]
@@ -1748,7 +1815,7 @@ fn cmd_repo(args: &[String]) -> Result<()> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(Error::exit_with(
             1,
-            "usage: stone repo <add <name> <url_or_path> [--pub <key>] | rm <name> | list>",
+            "usage: stone repo <add <name> <url_or_path> [--pub <key|file.pub>] | rm <name> | list>",
         ));
     };
     let rest = &args[1..];
@@ -1768,19 +1835,24 @@ fn cmd_repo(args: &[String]) -> Result<()> {
 #[forbid(unsafe_code)]
 fn cmd_repo_add(args: &[String]) -> Result<()> {
     let mut positional: Vec<&str> = Vec::new();
-    let mut pub_key: Option<String> = None;
+    let mut pub_arg: Option<&str> = None;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let arg = args[i].as_str();
+        match arg {
             "--pub" | "--pubkey" => {
                 i += 1;
-                let key = args
-                    .get(i)
-                    .map(String::as_str)
-                    .ok_or_else(|| Error::exit_with(1, "stone repo add: --pub requires a key name"))?;
-                validate_ident("key name", key)?;
-                pub_key = Some(String::from(key));
+                let key = args.get(i).map(String::as_str).ok_or_else(|| {
+                    Error::exit_with(1, "stone repo add: --pub requires a key name, 64-hex key, or .pub file")
+                })?;
+                pub_arg = Some(key);
+            }
+            other if other.starts_with("--pub=") => {
+                pub_arg = Some(&other["--pub=".len()..]);
+            }
+            other if other.starts_with("--pubkey=") => {
+                pub_arg = Some(&other["--pubkey=".len()..]);
             }
             other if other.starts_with('-') => {
                 return Err(Error::exit_with(
@@ -1796,7 +1868,7 @@ fn cmd_repo_add(args: &[String]) -> Result<()> {
     if positional.len() != 2 {
         return Err(Error::exit_with(
             1,
-            "usage: stone repo add <name> <url_or_path> [--pub <key_name>]",
+            "usage: stone repo add <name> <url_or_path> [--pub <key|file.pub>]",
         ));
     }
 
@@ -1829,6 +1901,22 @@ fn cmd_repo_add(args: &[String]) -> Result<()> {
             )
         })?;
     }
+
+    let pub_key: Option<String> = match pub_arg {
+        Some(spec) => {
+            let is_inline_hex = hex_decode_32(spec.trim()).is_ok();
+            let is_file_like = spec.contains('/') || spec.ends_with(".pub");
+            if is_inline_hex || is_file_like {
+                let (pubkey, from_source) = resolve_pubkey_arg(spec, "stone repo add")?;
+                import_trusted_key(name, pubkey, from_source, true)?;
+                Some(String::from(name))
+            } else {
+                validate_ident("key name", spec)?;
+                Some(String::from(spec))
+            }
+        }
+        None => None,
+    };
 
     let source = if raw_source.len() > 1 {
         String::from(raw_source.trim_end_matches('/'))
@@ -1865,7 +1953,7 @@ fn cmd_repo_add(args: &[String]) -> Result<()> {
         let trusted = load_trusted_keys().unwrap_or_default();
         if !trusted.iter().any(|k| k.label == *key_name) {
             println!(
-                "  {YELLOW}note:{RESET} key '{key_name}' is not in trusted keys yet — run 'stone key import {key_name} <64-hex-pub>' before 'stone update {name}'"
+                "  {YELLOW}note:{RESET} key '{key_name}' is not in trusted keys yet — run 'stone key import {key_name} <hex|file.pub>' before 'stone update {name}'"
             );
         }
     }
@@ -4155,5 +4243,104 @@ mod tests {
             Ok(())
         });
         res.expect("sdk install & src unpack");
+    }
+
+    #[test]
+    fn mock_key_import_from_pub_file_and_store() {
+        let seed = [0x33u8; 32];
+        let pubkey = ed25519_public_key(&seed);
+        let pub_hex = hex_encode(&pubkey);
+        let file_contents = format!("  {pub_hex}\n");
+
+        let host = MockHost::new()
+            .with_file("/host/repo.pub", file_contents.as_bytes())
+            .with_file("/host/bad.pub", b"not-a-valid-hex-key\n");
+
+        let (_, res) = with_mock_runtime(host, || -> Result<()> {
+            // 1. `stone key import local /host/repo.pub`
+            cmd_key_import(&[String::from("local"), String::from("/host/repo.pub")])?;
+            let trusted = load_trusted_keys()?;
+            let found = trusted
+                .iter()
+                .find(|k| k.label == "local")
+                .expect("local key imported from /host/repo.pub");
+            assert_eq!(found.pubkey, pubkey);
+
+            // 2. Importing from a cairn-store object also works.
+            let seed2 = [0x44u8; 32];
+            let pubkey2 = ed25519_public_key(&seed2);
+            let pub_hex2 = format!("{}\n", hex_encode(&pubkey2));
+            store::put("mirror.pub", pub_hex2.as_bytes())?;
+            cmd_key_import(&[String::from("mirror"), String::from("mirror.pub")])?;
+            let trusted2 = load_trusted_keys()?;
+            let found2 = trusted2
+                .iter()
+                .find(|k| k.label == "mirror")
+                .expect("mirror key imported from store object");
+            assert_eq!(found2.pubkey, pubkey2);
+
+            // 3. Invalid key file fails cleanly.
+            assert!(cmd_key_import(&[String::from("bad"), String::from("/host/bad.pub")]).is_err());
+            Ok(())
+        });
+        res.expect("key import from file & store");
+    }
+
+    #[test]
+    fn mock_repo_add_auto_imports_pub_file() {
+        let seed = [0x88u8; 32];
+        let pubkey = ed25519_public_key(&seed);
+        let pub_hex = hex_encode(&pubkey);
+        let file_contents = format!("{pub_hex}\n");
+
+        let host = MockHost::new().with_file("/host/repo.pub", file_contents.as_bytes());
+
+        let (_, res) = with_mock_runtime(host, || -> Result<()> {
+            // One-shot `stone repo add local /host --pub /host/repo.pub` imports key 'local'
+            // and binds repo 'local' to key 'local'.
+            cmd_repo_add(&[
+                String::from("local"),
+                String::from("/host"),
+                String::from("--pub"),
+                String::from("/host/repo.pub"),
+            ])?;
+
+            let trusted = load_trusted_keys()?;
+            let key = trusted
+                .iter()
+                .find(|k| k.label == "local")
+                .expect("auto-imported key 'local'");
+            assert_eq!(key.pubkey, pubkey);
+
+            let repos = load_repo_configs()?;
+            assert_eq!(repos.len(), 1);
+            assert_eq!(repos[0].name, "local");
+            assert_eq!(repos[0].source, "/host");
+            assert_eq!(repos[0].pub_key.as_deref(), Some("local"));
+
+            // Re-running with the same key file is idempotent.
+            cmd_repo_add(&[
+                String::from("local"),
+                String::from("/host"),
+                String::from("--pub=/host/repo.pub"),
+            ])?;
+
+            // Inline 64-hex with --pub also auto-imports under repo name.
+            let seed2 = [0x99u8; 32];
+            let pubkey2 = ed25519_public_key(&seed2);
+            cmd_repo_add(&[
+                String::from("extra"),
+                String::from("/ext4/repo"),
+                String::from("--pub"),
+                hex_encode(&pubkey2),
+            ])?;
+            let trusted2 = load_trusted_keys()?;
+            assert_eq!(
+                trusted2.iter().find(|k| k.label == "extra").unwrap().pubkey,
+                pubkey2
+            );
+            Ok(())
+        });
+        res.expect("repo add auto-import pub file");
     }
 }
