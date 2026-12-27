@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use cairn::abi::errno;
 use cairn::prelude::*;
-use cairn::std::{io, net, time};
+use cairn::std::{io, net, thread, time};
 use cairn::task::{self, AsyncTcpListener, AsyncTcpStream, Either};
 
 use crate::http::{
@@ -72,29 +72,76 @@ async fn recv_http_response(
     }
 }
 
-pub(crate) async fn run_local_bench(port: u16, state: Arc<ServerState>) -> cairn::Result<()> {
-    let listener = AsyncTcpListener::bind(port)?;
+pub(crate) async fn run_local_bench(
+    port: u16,
+    state: Arc<ServerState>,
+    workers: usize,
+) -> cairn::Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
-    let stop_srv = stop.clone();
-    let state_srv = state.clone();
+    let ready = Arc::new(AtomicBool::new(false));
 
-    let server_task = task::spawn(async move {
-        let stop_fut = async {
-            while !stop_srv.load(Ordering::Acquire) {
-                task::sleep_ms(1).await;
-            }
-        };
-        let mut stop_fut = core::pin::pin!(stop_fut);
-        loop {
-            match task::select2(listener.accept(), stop_fut.as_mut()).await {
-                Either::Left(Ok((stream, ip, p))) => {
-                    task::spawn(handle_client(stream, ip, p, state_srv.clone()));
+    // When `--workers >= 2` is passed, run the HTTP server on a dedicated SMP VCore with its
+    // own lock-free direct `net-svc` channel while VCore 0 drives the 4 concurrent clients.
+    let server_vcore = if workers >= 2 {
+        let stop_srv = stop.clone();
+        let ready_srv = ready.clone();
+        let state_srv = state.clone();
+        Some(thread::spawn(move || {
+            let _ = net::open_worker_channel();
+            let Ok(listener) = AsyncTcpListener::bind(port) else {
+                ready_srv.store(true, Ordering::Release);
+                return;
+            };
+            ready_srv.store(true, Ordering::Release);
+            task::block_on(async move {
+                let stop_fut = async {
+                    while !stop_srv.load(Ordering::Acquire) {
+                        task::sleep_ms(1).await;
+                    }
+                };
+                let mut stop_fut = core::pin::pin!(stop_fut);
+                loop {
+                    match task::select2(listener.accept(), stop_fut.as_mut()).await {
+                        Either::Left(Ok((stream, ip, p))) => {
+                            task::spawn(handle_client(stream, ip, p, state_srv.clone()));
+                        }
+                        Either::Left(Err(_)) => task::yield_now().await,
+                        Either::Right(()) => break,
+                    }
                 }
-                Either::Left(Err(_)) => task::yield_now().await,
-                Either::Right(()) => break,
-            }
+            });
+        }))
+    } else {
+        None
+    };
+
+    let server_task = if let Some(Ok(_)) = server_vcore.as_ref() {
+        while !ready.load(Ordering::Acquire) {
+            thread::yield_now();
         }
-    });
+        None
+    } else {
+        let listener = AsyncTcpListener::bind(port)?;
+        let stop_fb = stop.clone();
+        let state_fb = state.clone();
+        Some(task::spawn(async move {
+            let stop_fut = async {
+                while !stop_fb.load(Ordering::Acquire) {
+                    task::sleep_ms(1).await;
+                }
+            };
+            let mut stop_fut = core::pin::pin!(stop_fut);
+            loop {
+                match task::select2(listener.accept(), stop_fut.as_mut()).await {
+                    Either::Left(Ok((stream, ip, p))) => {
+                        task::spawn(handle_client(stream, ip, p, state_fb.clone()));
+                    }
+                    Either::Left(Err(_)) => task::yield_now().await,
+                    Either::Right(()) => break,
+                }
+            }
+        }))
+    };
 
     let run_case = |label: &'static str,
                     req_bytes: &'static [u8],
@@ -224,7 +271,12 @@ pub(crate) async fn run_local_bench(port: u16, state: Arc<ServerState>) -> cairn
     .await?;
 
     stop.store(true, Ordering::Release);
-    let _ = server_task.await;
+    if let Some(Ok(h)) = server_vcore {
+        let _ = h.join();
+    }
+    if let Some(t) = server_task {
+        let _ = t.await;
+    }
     Ok(())
 }
 

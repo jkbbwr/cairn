@@ -38,7 +38,9 @@ pub const MAX_FRAME_LEN: usize = NET_BUF_SIZE - VIRTIO_NET_HDR_LEN;
 pub const DEFAULT_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
 // Feature word 0 bits (feature bits 0..31).
+const VIRTIO_NET_F_CSUM_LO: u32 = 1 << 0; // bit 0: device handles partial TX checksum offload
 const VIRTIO_NET_F_MAC_LO: u32 = 1 << 5; // bit 5
+const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1 << 0;
 
 // Split virtqueue parameters and 40-page (160 KiB) DMA layout offsets.
 // Page 0 (0x0000..0x0FFF): RX Virtqueue 0 (32 descriptors)
@@ -73,6 +75,24 @@ pub trait NetDevice {
     #[inline]
     fn stage_frame(&mut self, frame: &[u8]) -> Result<(), i64> {
         self.send_frame(frame)
+    }
+
+    /// Returns `true` if the NIC negotiated TX checksum offload (`VIRTIO_NET_F_CSUM`).
+    #[inline]
+    fn tx_csum_offload(&self) -> bool {
+        false
+    }
+
+    /// Stages a raw Ethernet II frame with VirtIO partial TX checksum offload metadata
+    /// (`csum_start` = transport header offset, `csum_offset` = checksum field offset).
+    #[inline]
+    fn stage_frame_csum(
+        &mut self,
+        frame: &[u8],
+        _csum_start: u16,
+        _csum_offset: u16,
+    ) -> Result<(), i64> {
+        self.stage_frame(frame)
     }
 
     /// Commits and notifies the NIC for all frames staged via [`Self::stage_frame`].
@@ -120,6 +140,7 @@ pub struct VirtioNetDriver {
     tx_cursor: usize,
     tx_staged: usize,
     rx_refill_pending: usize,
+    has_tx_csum: bool,
     mac: [u8; 6],
 }
 
@@ -176,7 +197,7 @@ impl VirtioNetDriver {
         )?;
 
         let init_res = unsafe { Self::init_device(&transport) };
-        let (rx_queue, tx_queue, mac) = match init_res {
+        let (rx_queue, tx_queue, mac, has_tx_csum) = match init_res {
             Ok(res) => res,
             Err(err) => {
                 transport.abort_and_unmap(sys, next_ud);
@@ -192,15 +213,19 @@ impl VirtioNetDriver {
             tx_cursor: 0,
             tx_staged: 0,
             rx_refill_pending: 0,
+            has_tx_csum,
             mac,
         })
     }
 
     unsafe fn init_device(
         transport: &VirtioPciTransport,
-    ) -> Result<(SplitVirtqueue<QUEUE_SIZE>, SplitVirtqueue<QUEUE_SIZE>, [u8; 6]), i64> {
-        let negotiated = unsafe { transport.negotiate_features(VIRTIO_NET_F_MAC_LO, 0)? };
+    ) -> Result<(SplitVirtqueue<QUEUE_SIZE>, SplitVirtqueue<QUEUE_SIZE>, [u8; 6], bool), i64> {
+        let negotiated = unsafe {
+            transport.negotiate_features(VIRTIO_NET_F_MAC_LO | VIRTIO_NET_F_CSUM_LO, 0)?
+        };
         let has_mac = (negotiated as u32 & VIRTIO_NET_F_MAC_LO) != 0;
+        let has_tx_csum = (negotiated as u32 & VIRTIO_NET_F_CSUM_LO) != 0;
 
         // Read 6-byte hardware MAC address if `VIRTIO_NET_F_MAC` was negotiated.
         let mac = if has_mac {
@@ -247,7 +272,7 @@ impl VirtioNetDriver {
             rx_queue.notify();
         }
 
-        Ok((rx_queue, tx_queue, mac))
+        Ok((rx_queue, tx_queue, mac, has_tx_csum))
     }
 
     #[inline]
@@ -292,7 +317,7 @@ impl VirtioNetDriver {
 
     /// Stages a raw Ethernet II frame into the next free TX virtqueue slot without yet
     /// ringing the MMIO doorbell (call [`Self::flush_tx`] after staging a burst).
-    pub fn stage_frame(&mut self, frame: &[u8]) -> Result<(), i64> {
+    fn stage_frame_with_hdr(&mut self, frame: &[u8], hdr: VirtioNetHdr) -> Result<(), i64> {
         if frame.is_empty() || frame.len() > MAX_FRAME_LEN {
             return Err(errno::ERR_INVAL);
         }
@@ -304,7 +329,7 @@ impl VirtioNetDriver {
 
         unsafe {
             let tx_buf = dma_va.add(slot_off);
-            ptr::write(tx_buf as *mut VirtioNetHdr, VirtioNetHdr::default());
+            ptr::write(tx_buf as *mut VirtioNetHdr, hdr);
             ptr::copy_nonoverlapping(frame.as_ptr(), tx_buf.add(VIRTIO_NET_HDR_LEN), frame.len());
 
             self.tx_queue.write_desc(
@@ -324,6 +349,31 @@ impl VirtioNetDriver {
             self.flush_tx();
         }
         Ok(())
+    }
+
+    /// Stages a raw Ethernet II frame with default zeroed `VirtioNetHdr`.
+    pub fn stage_frame(&mut self, frame: &[u8]) -> Result<(), i64> {
+        self.stage_frame_with_hdr(frame, VirtioNetHdr::default())
+    }
+
+    /// Stages a raw Ethernet II frame with VirtIO partial TX checksum offload metadata.
+    pub fn stage_frame_csum(
+        &mut self,
+        frame: &[u8],
+        csum_start: u16,
+        csum_offset: u16,
+    ) -> Result<(), i64> {
+        let hdr = if self.has_tx_csum && csum_start != 0 {
+            VirtioNetHdr {
+                flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                csum_start,
+                csum_offset,
+                ..VirtioNetHdr::default()
+            }
+        } else {
+            VirtioNetHdr::default()
+        };
+        self.stage_frame_with_hdr(frame, hdr)
     }
 
     /// Publishes all staged TX descriptors with a single DMA barrier and MMIO doorbell kick.
@@ -485,6 +535,19 @@ impl NetDevice for VirtioNetDriver {
         VirtioNetDriver::stage_frame(self, frame)
     }
 
+    fn tx_csum_offload(&self) -> bool {
+        self.has_tx_csum
+    }
+
+    fn stage_frame_csum(
+        &mut self,
+        frame: &[u8],
+        csum_start: u16,
+        csum_offset: u16,
+    ) -> Result<(), i64> {
+        VirtioNetDriver::stage_frame_csum(self, frame, csum_start, csum_offset)
+    }
+
     #[inline]
     fn flush_tx(&mut self) {
         VirtioNetDriver::flush_tx(self)
@@ -587,6 +650,7 @@ mod tests {
             tx_cursor: 0,
             tx_staged: 0,
             rx_refill_pending: 0,
+            has_tx_csum: false,
             mac: [0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC],
         }
     }

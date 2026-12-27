@@ -9,6 +9,7 @@ use cairn_abi::errno;
 use crate::proto::{
     ETH_HEADER_LEN, ETH_IPV4, IP_PROTO_TCP, IPV4_HEADER_LEN, Ipv4Addr, TCP_ACK, TCP_FIN,
     TCP_HEADER_LEN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader, checksum16, transport_checksum,
+    transport_pseudo_sum,
 };
 use crate::virtio_net::NetDevice;
 
@@ -170,8 +171,8 @@ pub(super) struct OooSegment {
 
 pub(super) struct TxUnackedSegment {
     seq: u32,
+    payload_len: u16,
     flags: u8,
-    payload: Vec<u8>,
     sent_at: u64,
     last_tx_at: u64,
     rto: u64,
@@ -180,7 +181,7 @@ pub(super) struct TxUnackedSegment {
 
 impl TxUnackedSegment {
     fn seq_len(&self) -> u32 {
-        let mut len = self.payload.len() as u32;
+        let mut len = self.payload_len as u32;
         if (self.flags & (TCP_SYN | TCP_FIN)) != 0 {
             len = len.wrapping_add(1);
         }
@@ -210,6 +211,8 @@ pub(super) struct TcpConn {
     pub(super) ooo_buf: Vec<OooSegment>,
     pub(super) ooo_bytes: usize,
     peer_fin_seq: Option<u32>,
+    /// Contiguous unacked TX payload ring (zero per-segment heap allocations on `tcp_send`).
+    pub(super) tx_buf: VecDeque<u8>,
     pub(super) tx_unacked: VecDeque<TxUnackedSegment>,
     accepted: bool,
     /// When set, this socket is paired directly with a local `127.0.0.1`/self-IP peer slot
@@ -318,10 +321,12 @@ impl TcpConn {
 
     fn ack_tx_unacked(&mut self, ack: u32, now: u64) {
         let mut advanced = false;
+        let mut drain_bytes = 0usize;
         while let Some(front) = self.tx_unacked.front_mut() {
             let end = front.end_seq();
             if ack.wrapping_sub(end) as i32 >= 0 {
                 let seg = self.tx_unacked.pop_front().unwrap();
+                drain_bytes += seg.payload_len as usize;
                 // Karn's algorithm: only sample RTT from segments that were not retransmitted.
                 if seg.retries == 0 {
                     let sample = now.saturating_sub(seg.sent_at);
@@ -331,13 +336,18 @@ impl TcpConn {
             } else {
                 // Handle partial acknowledgement of a data segment.
                 let acked = ack.wrapping_sub(front.seq) as i32;
-                if acked > 0 && (acked as usize) < front.payload.len() {
-                    front.payload.drain(..acked as usize);
+                if acked > 0 && (acked as usize) < (front.payload_len as usize) {
+                    drain_bytes += acked as usize;
+                    front.payload_len -= acked as u16;
                     front.seq = ack;
                     advanced = true;
                 }
                 break;
             }
+        }
+        if drain_bytes > 0 {
+            let actual = drain_bytes.min(self.tx_buf.len());
+            self.tx_buf.drain(..actual);
         }
         if advanced {
             if let Some(front) = self.tx_unacked.front_mut() {
@@ -425,6 +435,8 @@ impl<D: NetDevice> NetStack<D> {
         }
         // TCP header (20 + opts) + payload
         let tcp_start = ETH_HEADER_LEN + IPV4_HEADER_LEN;
+        let use_csum_offload =
+            !self.is_local_loopback(dst_ip) && self.device.tx_csum_offload() && !payload.is_empty();
         {
             let tcp = &mut frame[tcp_start..total_len];
             tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
@@ -440,11 +452,17 @@ impl<D: NetDevice> NetStack<D> {
                 tcp[TCP_HEADER_LEN..tcp_hdr_len].copy_from_slice(opts);
             }
             tcp[tcp_hdr_len..].copy_from_slice(payload);
-            let tcp_csum = transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, tcp);
+            let tcp_csum = if use_csum_offload {
+                transport_pseudo_sum(src_ip, dst_ip, IP_PROTO_TCP, tcp.len() as u16)
+            } else {
+                transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, tcp)
+            };
             tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
         }
 
-        if staged {
+        if use_csum_offload {
+            self.transmit_frame_csum(dst_ip, &frame[..total_len], tcp_start as u16, 16, staged)
+        } else if staged {
             self.transmit_frame_staged(dst_ip, &frame[..total_len])
         } else {
             self.transmit_frame(dst_ip, &frame[..total_len])
@@ -583,6 +601,7 @@ impl<D: NetDevice> NetStack<D> {
                         conn.state = TcpState::Closed;
                         conn.time_wait_since = None;
                         conn.tx_unacked.clear();
+                        conn.tx_buf.clear();
                         conn.ooo_buf.clear();
                         conn.ooo_bytes = 0;
                         conn.rx_buf.clear();
@@ -606,6 +625,7 @@ impl<D: NetDevice> NetStack<D> {
                             if seg.retries >= TCP_MAX_RETRIES {
                                 conn.state = TcpState::Closed;
                                 conn.tx_unacked.clear();
+                                conn.tx_buf.clear();
                                 conn.ooo_buf.clear();
                                 conn.ooo_bytes = 0;
                                 continue;
@@ -614,6 +634,16 @@ impl<D: NetDevice> NetStack<D> {
                             seg.retries += 1;
                             seg.rto = seg.rto.saturating_mul(2).min(max_rto);
                             timed_out = true;
+                            let plen = (seg.payload_len as usize).min(conn.tx_buf.len());
+                            let mut payload = Vec::with_capacity(plen);
+                            if plen > 0 {
+                                let (head, tail) = conn.tx_buf.as_slices();
+                                let first = plen.min(head.len());
+                                payload.extend_from_slice(&head[..first]);
+                                if first < plen {
+                                    payload.extend_from_slice(&tail[..plen - first]);
+                                }
+                            }
                             to_resend.push((
                                 conn.remote_mac,
                                 conn.remote_ip,
@@ -623,7 +653,7 @@ impl<D: NetDevice> NetStack<D> {
                                 conn.rcv_nxt,
                                 seg.flags,
                                 rcv_wnd,
-                                seg.payload.clone(),
+                                payload,
                             ));
                         }
                     }
@@ -779,7 +809,8 @@ impl<D: NetDevice> NetStack<D> {
                     ooo_buf: Vec::new(),
                     ooo_bytes: 0,
                     peer_fin_seq: None,
-                    tx_unacked: VecDeque::new(),
+                    tx_buf: VecDeque::new(),
+            tx_unacked: VecDeque::new(),
                     accepted: false,
                     loopback_peer: None,
                 };
@@ -815,6 +846,7 @@ impl<D: NetDevice> NetStack<D> {
                         if (tcp.flags & TCP_ACK) != 0 && tcp.ack == conn.snd_nxt {
                             conn.state = TcpState::Closed;
                             conn.tx_unacked.clear();
+                            conn.tx_buf.clear();
                             conn.ooo_buf.clear();
                             conn.ooo_bytes = 0;
                         }
@@ -831,6 +863,7 @@ impl<D: NetDevice> NetStack<D> {
                             conn.state = TcpState::Closed;
                             conn.time_wait_since = None;
                             conn.tx_unacked.clear();
+                            conn.tx_buf.clear();
                             conn.ooo_buf.clear();
                             conn.ooo_bytes = 0;
                         } else if rel < rcv_wnd.max(1) as u32 {
@@ -1015,6 +1048,7 @@ impl<D: NetDevice> NetStack<D> {
                     if (tcp.flags & TCP_ACK) != 0 && conn.snd_una == conn.snd_nxt {
                         conn.state = TcpState::Closed;
                         conn.tx_unacked.clear();
+                        conn.tx_buf.clear();
                         newly_closed = true;
                     }
                 }
@@ -1164,7 +1198,8 @@ impl<D: NetDevice> NetStack<D> {
                 ooo_buf: Vec::new(),
                 ooo_bytes: 0,
                 peer_fin_seq: None,
-                tx_unacked: VecDeque::new(),
+                tx_buf: VecDeque::new(),
+            tx_unacked: VecDeque::new(),
                 accepted: true,
                 loopback_peer: None,
             };
@@ -1188,7 +1223,8 @@ impl<D: NetDevice> NetStack<D> {
                 ooo_buf: Vec::new(),
                 ooo_bytes: 0,
                 peer_fin_seq: None,
-                tx_unacked: VecDeque::new(),
+                tx_buf: VecDeque::new(),
+            tx_unacked: VecDeque::new(),
                 accepted: false,
                 loopback_peer: Some(cli_id),
             };
@@ -1224,6 +1260,7 @@ impl<D: NetDevice> NetStack<D> {
             ooo_buf: Vec::new(),
             ooo_bytes: 0,
             peer_fin_seq: None,
+            tx_buf: VecDeque::new(),
             tx_unacked: VecDeque::new(),
             accepted: true,
             loopback_peer: None,
@@ -1345,7 +1382,7 @@ impl<D: NetDevice> NetStack<D> {
         }
 
         let slice = &data[..to_send];
-        let mut queued = Vec::new();
+        let start_seq = seq;
         for chunk in slice.chunks(TCP_MSS) {
             self.send_tcp_segment_inner(
                 mac,
@@ -1360,22 +1397,26 @@ impl<D: NetDevice> NetStack<D> {
                 chunk,
                 true,
             )?;
-            queued.push(TxUnackedSegment {
-                seq,
-                flags: TCP_PSH | TCP_ACK,
-                payload: chunk.to_vec(),
-                sent_at: now,
-                last_tx_at: now,
-                rto,
-                retries: 0,
-            });
             seq = seq.wrapping_add(chunk.len() as u32);
         }
         self.device.flush_tx();
 
         if let Some(conn) = self.tcp_conns[conn_id].as_mut() {
             conn.snd_nxt = seq;
-            conn.tx_unacked.extend(queued);
+            conn.tx_buf.extend(slice);
+            let mut s = start_seq;
+            for chunk in slice.chunks(TCP_MSS) {
+                conn.tx_unacked.push_back(TxUnackedSegment {
+                    seq: s,
+                    payload_len: chunk.len() as u16,
+                    flags: TCP_PSH | TCP_ACK,
+                    sent_at: now,
+                    last_tx_at: now,
+                    rto,
+                    retries: 0,
+                });
+                s = s.wrapping_add(chunk.len() as u32);
+            }
         }
         Ok(to_send)
     }
@@ -1449,8 +1490,15 @@ impl<D: NetDevice> NetStack<D> {
 
     /// Initiates a clean TCP `FIN|ACK` close on `conn_id`.
     pub fn tcp_close(&mut self, conn_id: usize) -> Result<(), i64> {
-        // Fast local loopback teardown: deliver clean EOF (`CloseWait`) to the peer immediately.
-        let loopback_peer = {
+        // Fast local loopback teardown: deliver clean EOF (`CloseWait`) to the peer immediately,
+        // and when the second side closes after its peer already detached (`loopback_peer == None`),
+        // finish closing locally without emitting a spurious Ethernet FIN|ACK.
+        let is_loopback_dst = self
+            .tcp_conns
+            .get(conn_id)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|c| self.is_local_loopback(c.remote_ip));
+        let loopback_close = {
             let conn = self
                 .tcp_conns
                 .get_mut(conn_id)
@@ -1459,15 +1507,22 @@ impl<D: NetDevice> NetStack<D> {
             if let Some(peer_id) = conn.loopback_peer.take() {
                 conn.state = TcpState::Closed;
                 conn.rx_buf.clear();
-                Some(peer_id)
+                Some(Some(peer_id))
+            } else if is_loopback_dst && matches!(conn.state, TcpState::CloseWait | TcpState::Closed)
+            {
+                conn.state = TcpState::Closed;
+                conn.rx_buf.clear();
+                Some(None)
             } else {
                 None
             }
         };
-        if let Some(peer_id) = loopback_peer {
+        if let Some(maybe_peer) = loopback_close {
             self.set_rx_ready_bit(conn_id, false);
             self.tcp_free_slots.push(conn_id);
-            if let Some(peer) = self.tcp_conns.get_mut(peer_id).and_then(|s| s.as_mut()) {
+            if let Some(peer_id) = maybe_peer
+                && let Some(peer) = self.tcp_conns.get_mut(peer_id).and_then(|s| s.as_mut())
+            {
                 if peer.loopback_peer == Some(conn_id) {
                     peer.loopback_peer = None;
                     peer.state = match peer.state {
@@ -1541,8 +1596,8 @@ impl<D: NetDevice> NetStack<D> {
             if let Some(conn) = self.tcp_conns[conn_id].as_mut() {
                 conn.tx_unacked.push_back(TxUnackedSegment {
                     seq,
+                    payload_len: 0,
                     flags: TCP_FIN | TCP_ACK,
-                    payload: Vec::new(),
                     sent_at: now,
                     last_tx_at: now,
                     rto,

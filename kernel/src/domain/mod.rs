@@ -1708,8 +1708,16 @@ impl KernelRuntime {
                 .iter()
                 .any(|&(s, e)| far >= s && far < e);
         if in_anon {
-            let qid = self.domains[dom_idx].quota_id;
             let page_va = far & !0xFFF;
+            // SMP race check: another VCore in this domain may have faulted and mapped
+            // `page_va` while we waited on the runtime lock. Never overwrite an existing
+            // demand-zero mapping with a fresh zeroed frame (would wipe sibling VCore data!).
+            if self.domains[dom_idx].vspace.translate(page_va).is_some() {
+                let asid = self.domains[dom_idx].vspace.asid();
+                VSpace::flush_asid(asid);
+                return;
+            }
+            let qid = self.domains[dom_idx].quota_id;
             if validate_user_va_range(page_va, PAGE_SIZE as u64).is_ok()
                 && self.quotas.charge(qid, PAGE_SIZE as u64).is_ok()
             {

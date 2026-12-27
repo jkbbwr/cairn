@@ -645,7 +645,7 @@ async fn main() -> cairn::Result<()> {
     let mut quiet = false;
     let mut bench_local = false;
     let mut profile = false;
-    let mut workers: usize = 1;
+    let mut workers: Option<usize> = None;
     let mut root: Option<String> = None;
     let mut allow_upload = false;
 
@@ -669,10 +669,12 @@ async fn main() -> cairn::Result<()> {
                 let n_str = args.get(i).ok_or_else(|| {
                     Error::exit_with(1, format!("httpd: --workers requires a count ({USAGE})"))
                 })?;
-                workers = n_str
-                    .parse::<usize>()
-                    .map_err(|_| Error::exit_with(1, format!("httpd: invalid --workers '{n_str}'")))?
-                    .clamp(1, MAX_WORKERS);
+                workers = Some(
+                    n_str
+                        .parse::<usize>()
+                        .map_err(|_| Error::exit_with(1, format!("httpd: invalid --workers '{n_str}'")))?
+                        .clamp(1, MAX_WORKERS),
+                );
             }
             "--root" => {
                 i += 1;
@@ -730,20 +732,22 @@ async fn main() -> cairn::Result<()> {
         bench_16k_etag,
     });
 
+    let worker_count = if once { 1 } else { workers.unwrap_or(1) };
+
     if profile {
         return bench::run_profile(port, state).await;
     }
     if bench_local {
-        return bench::run_local_bench(port, state).await;
+        return bench::run_local_bench(port, state, worker_count).await;
     }
 
     let listener = AsyncTcpListener::bind(port)?;
     let stop = Arc::new(AtomicBool::new(false));
 
-    // Optional SMP multi-VCore workers: each worker opens its own lock-free direct `net-svc`
+    // Spawn SMP multi-VCore workers: each worker opens its own lock-free direct `net-svc`
     // channel + per-VCore async executor and shares the listening port cleanly.
     let mut worker_handles = Vec::new();
-    for _ in 1..workers {
+    for _ in 1..worker_count {
         let st = state.clone();
         let stop_w = stop.clone();
         if let Ok(h) = thread::spawn(move || {

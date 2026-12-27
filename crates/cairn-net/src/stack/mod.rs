@@ -270,6 +270,30 @@ impl<D: NetDevice> NetStack<D> {
     }
 
     #[inline]
+    pub(super) fn transmit_frame_csum(
+        &mut self,
+        dst_ip: Ipv4Addr,
+        frame: &[u8],
+        csum_start: u16,
+        csum_offset: u16,
+        staged: bool,
+    ) -> Result<(), i64> {
+        if self.is_local_loopback(dst_ip) {
+            if self.loopback_rx.len() >= MAX_LOOPBACK_FRAMES {
+                self.loopback_rx.pop_front();
+            }
+            self.loopback_rx.push_back(frame.to_vec());
+            Ok(())
+        } else {
+            self.device.stage_frame_csum(frame, csum_start, csum_offset)?;
+            if !staged {
+                self.device.flush_tx();
+            }
+            Ok(())
+        }
+    }
+
+    #[inline]
     pub(super) fn transmit_frame(&mut self, dst_ip: Ipv4Addr, frame: &[u8]) -> Result<(), i64> {
         if self.is_local_loopback(dst_ip) {
             if self.loopback_rx.len() >= MAX_LOOPBACK_FRAMES {

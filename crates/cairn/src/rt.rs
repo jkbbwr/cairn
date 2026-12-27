@@ -121,6 +121,13 @@ impl RuntimeState {
         ud
     }
 
+    /// Clears pending edge-triggered `ActiveBitmap` wakeup bits so subsequent peer doorbells
+    /// (`OP_DOORBELL_RING`) transition `0 -> 1` and deliver fresh `watch_cqe` wakeups.
+    #[inline]
+    pub fn drain_active_bitmap(&self) {
+        let _ = self.active_bitmap.drain_range(1, |_| {});
+    }
+
     /// Flush buffered stdout bytes through `ProcClient::write_stdout` (or inline console fallback).
     pub fn flush_stdout(&mut self) {
         if self.stdout_pos == 0 {
@@ -456,6 +463,15 @@ pub(crate) fn unregister_vcore_stack(stack_base: usize) {
             return;
         }
     }
+}
+
+/// Returns `true` if at least one spawned worker VCore is currently registered.
+#[inline]
+pub(crate) fn has_active_worker_vcores() -> bool {
+    VCORE_STACKS
+        .iter()
+        .skip(1)
+        .any(|e| e.base.load(Ordering::Acquire) != 0)
 }
 
 /// Returns the calling VCore's slot index (`0` for the primary VCore, `1..MAX_VCORE_SLOTS`

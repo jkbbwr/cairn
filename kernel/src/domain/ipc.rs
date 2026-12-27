@@ -496,6 +496,9 @@ impl KernelRuntime {
 
         let asid = self.domains[target_idx].vspace.asid();
         VSpace::flush_asid(asid);
+        if target_child {
+            crate::arch::tlb_shootdown_all();
+        }
 
         Cqe {
             user_data: sqe.user_data,
