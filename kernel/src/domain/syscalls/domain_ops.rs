@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-use cairn_abi::{CapId, Cqe, PAGE_SIZE, Sqe, TrustTier, cap_rights, errno};
+use cairn_abi::{CapId, Cqe, PAGE_SIZE, Sqe, TrustTier, cap_rights, domain_priv, errno};
 use cairn_core::cspace::CapKind;
 use cairn_core::quota::QuotaId;
 use cairn_rt::USER_BOOTSTRAP_VA;
@@ -34,6 +34,10 @@ impl KernelRuntime {
             _ => return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
         };
         let role = sqe.args[2];
+        let priv_arg = sqe.args[3];
+        if priv_arg != 0 && (priv_arg & domain_priv::EXPLICIT_MASK) == 0 {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
 
         // Enforce one-way trust-tier narrowing.
         if !caller_tier.can_spawn(child_tier) {
@@ -45,6 +49,11 @@ impl KernelRuntime {
         {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
+        let child_priv_caps = domain_priv::derive_child(
+            self.domains[domain_idx].priv_caps,
+            child_tier,
+            priv_arg,
+        );
         let child_qid = match self.domains[domain_idx]
             .cspace
             .lookup(quota_cap, cap_rights::GRANT)
@@ -60,7 +69,13 @@ impl KernelRuntime {
             Some(ipc_group)
         };
 
-        let child_idx = match self.create_empty_domain(child_tier, child_qid, group_opt, role) {
+        let child_idx = match self.create_empty_domain(
+            child_tier,
+            child_priv_caps,
+            child_qid,
+            group_opt,
+            role,
+        ) {
             Ok(i) => i,
             Err(e) => return Cqe::simple(sqe.user_data, e, 0),
         };

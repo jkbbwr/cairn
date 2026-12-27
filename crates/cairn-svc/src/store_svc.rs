@@ -17,7 +17,7 @@ use cairn_rt::{SlabView, SystemRing, UserBootstrap};
 use crate::rpc::RpcClient;
 use crate::wire::{WireReader, WireWriter};
 
-/// Wire protocol identifier advertised by `store-svc` in `brokerd` and `SVC_OP_DESCRIBE`.
+/// Wire protocol identifier advertised by `store-svc` in `broker-svc` and `SVC_OP_DESCRIBE`.
 pub const STORE_SVC_PROTOCOL: &str = "cairn.store.v1";
 
 /// Completion marker emitted via `OP_NOP` by `store-svc` after cleanly parking

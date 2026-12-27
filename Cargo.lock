@@ -42,7 +42,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "cairn-brokerd"
+name = "cairn-broker-svc"
 version = "0.1.0"
 dependencies = [
  "cairn-abi",

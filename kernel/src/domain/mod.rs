@@ -25,7 +25,7 @@ use core::sync::atomic::{Ordering, fence};
 use cairn_abi::{
     ActiveBitmap, CapId, ConsumerControl, Cqe, DomainTelemetry, FLIGHT_RECORDER_SLOTS,
     FlightRecorderPage, PAGE_SIZE, ProducerControl, RingConsumer, Sqe, TrustTier, cap_rights,
-    cqe_flags, errno, flight_event,
+    cqe_flags, domain_priv, errno, flight_event,
 };
 use cairn_core::cdt::Cdt;
 use cairn_core::cspace::{CSpace, CapKind};
@@ -605,6 +605,7 @@ struct IpcGroup {
 struct Domain {
     id: u32,
     trust_tier: TrustTier,
+    pub(super) priv_caps: u64,
     quota_id: QuotaId,
     /// Immutable hardware activation token (`root_phys` + `asid`) for lock-free scheduling & shootdowns.
     vspace_token: VSpaceToken,
@@ -637,6 +638,11 @@ struct Domain {
 }
 
 impl Domain {
+    #[inline]
+    pub(super) fn has_priv(&self, cap_bit: u64) -> bool {
+        self.trust_tier <= TrustTier::System && (self.priv_caps & cap_bit) == cap_bit
+    }
+
     #[inline]
     pub(super) fn futex_waiter_count(&self) -> u32 {
         self.mem.futex_waiter_count()
@@ -1624,6 +1630,7 @@ impl KernelRuntime {
     fn create_empty_domain(
         &mut self,
         trust_tier: TrustTier,
+        priv_caps: u64,
         quota_id: QuotaId,
         ipc_group_id: Option<u32>,
         role: u64,
@@ -1887,6 +1894,7 @@ impl KernelRuntime {
         self.domains.push(Domain {
             id,
             trust_tier,
+            priv_caps,
             quota_id,
             vspace_token,
             mem: mem_lock,
@@ -2381,6 +2389,7 @@ pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
     let init_idx = rt
         .create_empty_domain(
             TrustTier::System,
+            domain_priv::ALL_SYSTEM,
             root_quota,
             None,
             SPAWN_ROLE_STANDALONE,

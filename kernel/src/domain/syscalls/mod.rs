@@ -10,7 +10,8 @@ mod wait_ops;
 use core::sync::atomic::Ordering;
 
 use cairn_abi::{
-    ConsumerControl, Cqe, ProducerControl, Sqe, TrustTier, errno, flight_event, opcode, sqe_flags,
+    ConsumerControl, Cqe, ProducerControl, Sqe, TrustTier, domain_priv, errno, flight_event,
+    opcode, sqe_flags,
 };
 use cairn_core::flight::emit_flight;
 
@@ -164,7 +165,7 @@ impl KernelRuntime {
             opcode::OP_CONSOLE_WRITE => self.op_console_write(domain_idx, sqe),
             opcode::OP_CONSOLE_READ => self.op_console_read(domain_idx, sqe),
             opcode::OP_SYSTEM_SHUTDOWN => {
-                if self.domains[domain_idx].trust_tier > TrustTier::System {
+                if !self.domains[domain_idx].has_priv(domain_priv::SYSTEM_POWER) {
                     return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
                 }
                 let exit_code = sqe.args[0] as u32;

@@ -89,7 +89,7 @@ run_arch() {
     echo "[cairn-test] Building & testing arch=$ARCH ($TARGET)"
     echo "============================================================"
 
-    RUSTFLAGS="-C relocation-model=pic" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-brokerd -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-fb-svc -p cairn-term -p cairn-linux-emu -p cairn-bench --target "$TARGET"
+    RUSTFLAGS="-C relocation-model=pic" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-broker-svc -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-fb-svc -p cairn-term -p cairn-linux-emu -p cairn-bench --target "$TARGET"
     "$ROOT_DIR/scripts/build-sdk-examples.sh" "$ARCH"
     "$ROOT_DIR/scripts/build-micropython.sh" "$ARCH"
     "$ROOT_DIR/scripts/build-linux-guest.sh" "$ARCH"

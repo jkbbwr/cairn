@@ -18,7 +18,7 @@
 //!   (`cairn.proc.v1`) with [`LaunchHeader`], [`LaunchGrant`], [`LaunchView`],
 //!   [`ProcClient`], [`ProcStdout`], [`StoreObjSummary`], and [`StoreSnapSummary`].
 //! - [`broker`]: Out-of-process service registry and capability broker protocol
-//!   (`brokerd.elf`, `cairn.broker.v1`) with [`BrokerRecord`] and [`BrokerClient`].
+//!   (`broker-svc.elf`, `cairn.broker.v1`) with [`BrokerRecord`] and [`BrokerClient`].
 //! - [`net`]: Out-of-process VirtIO-Net + TCP/IP/DNS/TLS network service protocol
 //!   (`net-svc`, `cairn.net.v1`) with [`NetInfo`], [`TcpAccepted`], [`UdpRecvHeader`],
 //!   and [`NetServiceClient`].

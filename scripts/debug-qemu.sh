@@ -126,7 +126,7 @@ if [[ ! -f "$INITRD_TAR" || "${CAIRN_REBUILD_INITRD:-0}" == "1" ]]; then
     echo "[cairn-debug] Building core initrd services for $ARCH..."
     RUSTFLAGS="-C relocation-model=pic" cargo build \
         --manifest-path "$ROOT_DIR/Cargo.toml" \
-        -p cairn-brokerd -p cairn-tty-svc -p cairn-blk-svc -p cairn-store-svc -p cairn-net-svc -p cairn-sh-bin \
+        -p cairn-broker-svc -p cairn-tty-svc -p cairn-blk-svc -p cairn-store-svc -p cairn-net-svc -p cairn-sh-bin \
         --target "$TARGET"
 
     INITRD_STAGE="$ROOT_DIR/build/initrd-debug-stage-$ARCH"

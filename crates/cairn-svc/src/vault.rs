@@ -45,7 +45,7 @@ use crate::rpc::{RpcClient, SysRingOps};
 use crate::wire::TextWriter;
 use crate::wire::{WireReader, WireWriter};
 
-/// Wire protocol identifier advertised by `vault-svc` in `brokerd` and `SVC_OP_DESCRIBE`.
+/// Wire protocol identifier advertised by `vault-svc` in `broker-svc` and `SVC_OP_DESCRIBE`.
 pub const VAULT_SVC_PROTOCOL: &str = "cairn.vault.v1";
 
 /// Completion marker emitted via `OP_NOP` by `vault-svc` after zeroizing all secrets and

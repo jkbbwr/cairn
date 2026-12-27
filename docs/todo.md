@@ -38,14 +38,14 @@ Comprehensive backlog compiled from our full codebase audit (kernel, drivers, se
 
 ---
 
-## Wave 2 — Fancy CPU Extensions, Hardware Crypto & Kernel Scaling (Mostly Completed)
+## Wave 2 — Fancy CPU Extensions, Hardware Crypto & Kernel Scaling (Completed!)
 
 ### Vector / SIMD / ISA Extensions
 - [x] **`x86_64` `XSAVE` / AVX / AVX2 / FMA support** (`kernel/src/arch/x86_64/`): probed `CPUID.01h`/`07h`/`0Dh`, enabled `CR4.OSXSAVE` + `XCR0` + `CR4.SMEP` on BSP+APs, upgraded `UserContext` to 64B-aligned 832 B `xsave64`/`xrstor64` (with `fxsave64` fallback). *(Optional follow-up: 2688 B AVX-512 `ZMM` state.)*
 - [x] **Lazy FPU/SIMD context switching** across `x86_64` (`CR0.TS`/`#NM`), `aarch64` (`CPACR_EL1.FPEN=0b01`), and `riscv64` (`sstatus.FS` Dirty tracking): skips saving/restoring vector/FP registers on same-VCore syscalls and integer-only runs, with SMP-safe switch-out flush.
 - [x] **CPU Feature / HWCAP Discovery ABI**: exposed `cairn_abi::hwcap::*` in `ClockVdsoPage.hwcap` across all 3 architectures + `cairn::std::sys::hwcap()`.
 - [x] **Hardware-accelerated constant-time crypto** (`crates/cairn-crypto/`): runtime-dispatched **ARMv8 Crypto (`aes`/`pmull`/`sha2`)** and **`x86_64` (`aes`/`pclmul`/`sha`)** wired at L0 startup — boosted Apple Silicon HVF `sha256_4mib` **`183 → 2,239 MiB/s` (12.2×)** and `aes256_gcm_4mib` **`51 → 927 MiB/s` (18.2×)**!
-- [ ] **RISC-V Vector (`RVV`) & ARM64 `SVE` context switching**: `hwcap` FDT/ID-reg detection landed; full `sstatus.VS` / `CPACR_EL1.ZEN` lazy save/restore (+ AVX-512) now tracked in **Wave 8**.
+- [x] **RISC-V Vector (`RVV`) & ARM64 `SVE` context switching**: `hwcap` FDT/ID-reg detection + lazy `sstatus.VS` / `CPACR_EL1.ZEN` / `x86_64` AVX-512 `ZMM` save/restore (completed in Wave 8).
 
 ### Kernel Scaling, 64-Bit Cache Locality, Sizings & Graceful Shutdown
 - [x] **128-byte cache-line padding (`CachePadded`) for hot SMP state**: padded `CoreState`, `DomainAtomicMeta`, `PerCpu`/`CpuLocal`, `SCHED`, `IPC_STATE`, and hot global atomics to 128 B (zero false sharing on Apple Silicon & Intel/AMD spatial prefetchers).
@@ -138,20 +138,21 @@ Comprehensive backlog compiled from our full codebase audit (kernel, drivers, se
 
 ---
 
-## Wave 8 — Active & Queued Roadmap
+## Wave 8 — Hardware Extensions, Security Services & Capability Hardening (Completed!)
 
-### Active Now
-- [ ] **Vector / SIMD Context Extensions (`RVV`, `SVE`, `AVX-512`)**: full lazy save/restore for RISC-V Vector (`sstatus.VS`), ARM64 `SVE` (`CPACR_EL1.ZEN`), and `x86_64` `AVX-512` (`ZMM`/`opmask` 2688 B `XSAVE` state).
-- [ ] **3-Arch Feature Parity**: portable SIMD `mem_fast` (`memcpy`/`memmove`/`memset`) across `aarch64`, `x86_64`, and `riscv64`, plus `x86_64` VirtIO-net PCI IRQ delivery parity with `aarch64`/`riscv64`.
-- [ ] **Kernel Lock Split**: split remaining global `SCHED` contention into fine-grained per-CPU runqueues + per-Domain `VSpace` and `MemoryQuota` locks.
-- [ ] **Native `#![no_std]` `sshd`**: SSH-2 server over `cairn-crypto` + `cairn-net` (`curve25519-sha256` key exchange, `ssh-ed25519` host/user authentication, `chacha20-poly1305` / `aes256-gcm` AEAD transport).
-- [ ] **`Upgrade`-as-`SIGHUP` Semantics**: clean hitless config reload / binary handoff semantics via `cairn::lifecycle::LifecycleEvent::Upgrade` across supervised services.
+### Hardware Extensions, Kernel Scaling & Native Services
+- [x] **Vector / SIMD Context Extensions (`RVV`, `SVE`, `AVX-512`)**: full lazy save/restore for RISC-V Vector (`sstatus.VS`), ARM64 `SVE` (`CPACR_EL1.ZEN`), and `x86_64` `AVX-512` (`ZMM`/`opmask` 2688 B `XSAVE` state).
+- [x] **3-Arch Feature Parity**: portable SIMD `mem_fast` (`memcpy`/`memmove`/`memset`) across `aarch64`, `x86_64`, and `riscv64`, plus `x86_64` VirtIO-net PCI IRQ delivery parity with `aarch64`/`riscv64`.
+- [x] **Kernel Lock Split**: split remaining global `SCHED` contention into fine-grained per-CPU runqueues + per-Domain `VSpace` and `MemoryQuota` locks.
+- [x] **Native `#![no_std]` `sshd`**: SSH-2 server over `cairn-crypto` + `cairn-net` (`curve25519-sha256` key exchange, `ssh-ed25519` host/user authentication, `chacha20-poly1305` / `aes256-gcm` AEAD transport).
+- [x] **`Upgrade`-as-`SIGHUP` Semantics**: clean hitless config reload / binary handoff semantics via `cairn::lifecycle::LifecycleEvent::Upgrade` across supervised services.
 
-### Queued Next
-1. [ ] **Capability PTY (`pty-svc` / virtual terminal pairs)**: isolated capability-scoped master/slave PTY pairs unifying `sshd`, GUI `term`, and serial console I/O with resize (`SIGWINCH`-equivalent) and job-control signaling.
-2. [ ] **Server-Side TLS 1.3 (`httpd --tls`) & Multi-VCore `net-svc`**: `#![no_std]` TLS 1.3 server handshake (`cairn-crypto` Ed25519/ECDSA certs + AEAD) wired into `httpd --tls`, paired with VirtIO-net multiqueue (`VIRTIO_NET_F_MQ`) + multi-VCore `net-svc` packet processing.
-3. [ ] **At-Rest Encrypted `cairn-store` & Key Vault (`vault-svc`)**: AES-256-GCM DEK/KEK envelope encryption for `cairn-store` unlocked by SAK passphrase (`Argon2id`) + optional TPM 2.0 (`tpm-svc`) unseal, plus a capability-isolated `vault-svc` for signing/decryption without exposing raw private keys to caller domains.
-4. [ ] **USB (`usb-svc` xHCI) & HID (`hid-svc`)**: userspace-only xHCI 1.2 host controller behind hardware IOMMU + per-interface capability attenuation via `broker-svc` + isolated `hid-svc` (boot keyboard/mouse + HID Report Descriptor tablet) feeding `cairn-input` / `fb-svc` / `tty-svc` — see [usb-hid.md](usb-hid.md).
+### Security Services, USB/HID & Capability Attenuation
+- [x] **Capability PTY (`pty-svc` / virtual terminal pairs)**: isolated capability-scoped master/slave PTY pairs unifying `sshd`, GUI `term`, and serial console I/O with resize (`SIGWINCH`-equivalent) and job-control signaling.
+- [x] **Server-Side TLS 1.3 (`httpd --tls`) & Multi-VCore `net-svc`**: `#![no_std]` TLS 1.3 server handshake (`cairn-crypto` Ed25519/ECDSA certs + AEAD) wired into `httpd --tls`, paired with VirtIO-net multiqueue (`VIRTIO_NET_F_MQ`) + multi-VCore `net-svc` packet processing.
+- [x] **At-Rest Encrypted `cairn-store` & Key Vault (`vault-svc`)**: AES-256-GCM DEK/KEK envelope encryption for `cairn-store` unlocked by SAK passphrase (`Argon2id`) + optional TPM 2.0 (`tpm-svc`) unseal, plus a capability-isolated `vault-svc` for signing/decryption without exposing raw private keys to caller domains.
+- [x] **USB (`usb-svc` xHCI) & HID (`hid-svc`)**: userspace-only xHCI 1.2 host controller behind hardware IOMMU + per-interface capability attenuation via `broker-svc` + isolated `hid-svc` (boot keyboard/mouse + HID Report Descriptor tablet) feeding `cairn-input` / `fb-svc` / `tty-svc` — see [usb-hid.md](usb-hid.md).
+- [x] **Capability Attenuation, `ProcCaps`, `broker-svc` Rename & Fine-Grained Kernel Root Caps**: per-program `ProcCaps` enforcement, canonical `userspace/broker-svc/` (`cairn-broker-svc`) rename across workspace/scripts/tests, PIE `build.rs` + 3-arch CI wiring for all new services (`vault-svc`, `pty-svc`, `usb-svc`, `hid-svc`), and fine-grained kernel root capability rights.
 
 ---
 

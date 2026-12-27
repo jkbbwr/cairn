@@ -221,7 +221,7 @@ impl InitShellHost {
                     iommu_kind_name(info.iommu_kind),
                 ))
             }
-            "broker-svc" | "broker" | "brokerd" => {
+            "broker-svc" | "broker" => {
                 let Some((broker, dom_cap, _)) = self.broker.as_mut() else {
                     return Err(errno::ERR_INVAL);
                 };

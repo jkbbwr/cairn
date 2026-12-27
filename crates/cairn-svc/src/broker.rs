@@ -1,5 +1,5 @@
 //! Zero-copy SPSC out-of-process service registry / capability broker protocol
-//! (`brokerd.elf`, `cairn.broker.v1`).
+//! (`broker-svc.elf`, `cairn.broker.v1`).
 //!
 //! Connects a client or supervisor domain to an isolated service broker domain
 //! over a direct SPSC `RingProducer`/`RingConsumer` pair, shared `BufferSlab`,
@@ -12,7 +12,7 @@ use cairn_rt::{SlabView, SystemRing};
 
 use crate::rpc::RpcClient;
 
-/// Completion marker emitted via `OP_NOP` by `brokerd.elf` after cleanly parking
+/// Completion marker emitted via `OP_NOP` by `broker-svc.elf` after cleanly parking
 /// on [`broker_op::SHUTDOWN`].
 pub const BROKER_SHUTDOWN_MARKER: u64 = 0xCAFE_BABE_0000_0009;
 
@@ -32,7 +32,7 @@ pub const BROKER_PROTO_MAX: usize = 32;
 /// client's `SystemRing` so they remain distinct from caller-issued opcodes.
 const SYS_DOORBELL_UD_TAG: u64 = 0xB20C_0000_0000_0000;
 
-/// Wire opcodes for the Cairn out-of-process service broker (`brokerd.elf`, `cairn.broker.v1`).
+/// Wire opcodes for the Cairn out-of-process service broker (`broker-svc.elf`, `cairn.broker.v1`).
 pub mod broker_op {
     /// Register or update a service record: payload in slab slot 0 is a 96-byte
     /// [`BrokerRecord`](super::BrokerRecord).
@@ -219,7 +219,7 @@ impl BrokerRecord {
     }
 }
 
-/// Client handle for the out-of-process Cairn service broker (`brokerd.elf`, `cairn.broker.v1`).
+/// Client handle for the out-of-process Cairn service broker (`broker-svc.elf`, `cairn.broker.v1`).
 pub struct BrokerClient {
     rpc: RpcClient,
 }
@@ -525,7 +525,7 @@ impl BrokerClient {
         self.rpc.describe_slot(sys, DEFAULT_IO_SLOT_IDX, out)
     }
 
-    /// Instructs `brokerd.elf` to emit [`BROKER_SHUTDOWN_MARKER`] and park cleanly.
+    /// Instructs `broker-svc.elf` to emit [`BROKER_SHUTDOWN_MARKER`] and park cleanly.
     pub fn shutdown_service(&mut self, sys: &mut SystemRing) -> Result<(), i64> {
         let ud = self.rpc.next_user_data();
         let cqe = self.rpc.submit_sqe(
@@ -797,7 +797,7 @@ mod tests {
                         }
                         crate::SVC_OP_DESCRIBE => {
                             let desc = format!(
-                                "service: brokerd\nprotocol: cairn.broker.v1\nops: REGISTER(1) LOOKUP(2) LIST(3) UNREGISTER(4) SHUTDOWN(5) DESCRIBE(65535)\nrecords: {}\n",
+                                "service: broker-svc\nprotocol: cairn.broker.v1\nops: REGISTER(1) LOOKUP(2) LIST(3) UNREGISTER(4) SHUTDOWN(5) DESCRIBE(65535)\nrecords: {}\n",
                                 records.len()
                             );
                             let res = match server_slab.slot_slice_mut(
@@ -910,7 +910,7 @@ mod tests {
             .describe(&mut sys, &mut desc_buf)
             .expect("describe failed");
         let desc_str = core::str::from_utf8(&desc_buf[..desc_len]).expect("describe utf8");
-        assert!(desc_str.contains("service: brokerd\n"));
+        assert!(desc_str.contains("service: broker-svc\n"));
         assert!(desc_str.contains("protocol: cairn.broker.v1\n"));
         assert!(desc_str.contains("records: 2\n"));
 
@@ -935,7 +935,7 @@ mod tests {
             .shutdown_service(&mut sys)
             .expect("shutdown_service failed");
 
-        broker_thread.join().expect("mock brokerd panicked");
+        broker_thread.join().expect("mock broker-svc panicked");
         assert!(shutdown_seen.load(Ordering::SeqCst));
 
         // Drain any doorbell notifications staged on the System SQ.
@@ -1205,7 +1205,7 @@ mod tests {
         assert_eq!(client.list_count(&mut sys), Ok(1));
 
         client.shutdown_service(&mut sys).expect("shutdown");
-        broker_thread.join().expect("mock brokerd panicked");
+        broker_thread.join().expect("mock broker-svc panicked");
         while sys_cons.pop_sqe().is_some() {}
         sys_cons.commit_sq();
     }

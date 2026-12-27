@@ -62,6 +62,62 @@ pub mod cap_rights {
     pub const ALL: u32 = (1 << 12) - 1;
 }
 
+/// Fine-grained, monotonically attenuable privilege mask splitting `TrustTier::System`.
+///
+/// The Root Supervisor (`init`, domain 1) boots with [`ALL_SYSTEM`]. Any child domain
+/// created via `OP_DOMAIN_CREATE` derives its mask monotonically from its parent:
+/// - `User` and `Untrusted` domains always receive `0`.
+/// - `System` (or `Kernel`) domains receive:
+///   - `caller.priv_caps & (args[3] & ALL_SYSTEM)` when `(args[3] & EXPLICIT_MASK) != 0`
+///   - `caller.priv_caps & DEFAULT_CHILD_SYSTEM` when `args[3] == 0` (automatically
+///     stripping [`SYSTEM_POWER`] and [`BOOT_MODULES`] so child services cannot reboot,
+///     power off, or map raw boot modules unless explicitly granted by a parent that
+///     holds those bits).
+pub mod domain_priv {
+    /// PCI enumeration, BAR mapping, IOMMU domains/mappings, and platform MMIO mapping
+    /// (`OP_PCI_ENUM_INFO`, `OP_PCI_BAR_MAP`, `OP_IOMMU_*`, `OP_PLATFORM_MMIO_MAP`).
+    pub const PCI_IOMMU: u64 = 1 << 0;
+    /// Hardware IRQ claiming (`OP_IRQ_CLAIM`).
+    pub const IRQ: u64 = 1 << 1;
+    /// Inter-domain ring creation and live ring tap attachment
+    /// (`OP_RING_CREATE`, `OP_RING_TAP_ATTACH`).
+    pub const RING_CREATE: u64 = 1 << 2;
+    /// System power-off and reboot (`OP_SYSTEM_SHUTDOWN`).
+    pub const SYSTEM_POWER: u64 = 1 << 3;
+    /// Boot module inspection and mapping (`OP_BOOT_MODULE_INFO`, `OP_BOOT_MODULE_MAP`).
+    pub const BOOT_MODULES: u64 = 1 << 4;
+    /// Full kernel root privilege mask held by the Root Supervisor (`init`, domain 1).
+    pub const ALL_SYSTEM: u64 = PCI_IOMMU | IRQ | RING_CREATE | SYSTEM_POWER | BOOT_MODULES;
+    /// Safe default mask inherited by `TrustTier::System` children when `OP_DOMAIN_CREATE`
+    /// `args[3] == 0` (strips `SYSTEM_POWER` and `BOOT_MODULES`).
+    pub const DEFAULT_CHILD_SYSTEM: u64 = ALL_SYSTEM & !(SYSTEM_POWER | BOOT_MODULES);
+    /// Bit 63 sentinel in `OP_DOMAIN_CREATE` `args[3]` selecting an explicit privilege mask
+    /// (enables explicitly granting zero privileges via `EXPLICIT_MASK | 0`).
+    pub const EXPLICIT_MASK: u64 = 1 << 63;
+
+    /// Monotonically attenuates `caller_caps` for a newly created child domain.
+    ///
+    /// Guarantees `(derive_child(caller_caps, tier, arg3) & !caller_caps) == 0` and
+    /// `(derive_child(caller_caps, tier, arg3) & !ALL_SYSTEM) == 0` for all inputs.
+    #[inline]
+    pub const fn derive_child(
+        caller_caps: u64,
+        child_tier: super::TrustTier,
+        requested_arg: u64,
+    ) -> u64 {
+        if (child_tier as u8) > (super::TrustTier::System as u8) {
+            return 0;
+        }
+        let caller_valid = caller_caps & ALL_SYSTEM;
+        let requested = if (requested_arg & EXPLICIT_MASK) != 0 {
+            requested_arg & ALL_SYSTEM
+        } else {
+            DEFAULT_CHILD_SYSTEM
+        };
+        caller_valid & requested
+    }
+}
+
 /// System SQ opcodes (fixed 16-bit namespace).
 pub mod opcode {
     pub const OP_NOP: u16 = 0x0000;
@@ -328,5 +384,102 @@ mod tests {
         assert_eq!(core::mem::offset_of!(SyscallTrapFrame, child_vcore_id), 92);
         assert_eq!(core::mem::offset_of!(SyscallTrapFrame, arch_id), 96);
         assert_eq!(core::mem::offset_of!(SyscallTrapFrame, _pad), 100);
+    }
+
+    #[test]
+    fn domain_priv_masks_and_monotonic_attenuation() {
+        let bits = [
+            domain_priv::PCI_IOMMU,
+            domain_priv::IRQ,
+            domain_priv::RING_CREATE,
+            domain_priv::SYSTEM_POWER,
+            domain_priv::BOOT_MODULES,
+        ];
+        // All individual privilege bits are single non-overlapping bits inside ALL_SYSTEM.
+        let mut combined = 0u64;
+        for b in bits {
+            assert_eq!(b.count_ones(), 1);
+            assert_eq!(combined & b, 0);
+            assert_eq!(b & domain_priv::EXPLICIT_MASK, 0);
+            combined |= b;
+        }
+        assert_eq!(combined, domain_priv::ALL_SYSTEM);
+        assert_eq!(domain_priv::EXPLICIT_MASK, 1u64 << 63);
+        assert_eq!(
+            domain_priv::DEFAULT_CHILD_SYSTEM,
+            domain_priv::PCI_IOMMU | domain_priv::IRQ | domain_priv::RING_CREATE
+        );
+        assert_eq!(
+            domain_priv::DEFAULT_CHILD_SYSTEM & domain_priv::SYSTEM_POWER,
+            0
+        );
+        assert_eq!(
+            domain_priv::DEFAULT_CHILD_SYSTEM & domain_priv::BOOT_MODULES,
+            0
+        );
+
+        // Default inheritance (args[3] == 0) from init strips SYSTEM_POWER & BOOT_MODULES.
+        let default_child =
+            domain_priv::derive_child(domain_priv::ALL_SYSTEM, TrustTier::System, 0);
+        assert_eq!(default_child, domain_priv::DEFAULT_CHILD_SYSTEM);
+
+        // Explicit zero mask grants zero kernel privileges even at TrustTier::System.
+        let zero_sys = domain_priv::derive_child(
+            domain_priv::ALL_SYSTEM,
+            TrustTier::System,
+            domain_priv::EXPLICIT_MASK,
+        );
+        assert_eq!(zero_sys, 0);
+
+        // Explicit subset mask grants exactly the requested bits held by the parent.
+        let pci_only = domain_priv::derive_child(
+            domain_priv::ALL_SYSTEM,
+            TrustTier::System,
+            domain_priv::EXPLICIT_MASK | domain_priv::PCI_IOMMU,
+        );
+        assert_eq!(pci_only, domain_priv::PCI_IOMMU);
+
+        // Root supervisor can explicitly delegate SYSTEM_POWER or BOOT_MODULES if desired.
+        let power_child = domain_priv::derive_child(
+            domain_priv::ALL_SYSTEM,
+            TrustTier::System,
+            domain_priv::EXPLICIT_MASK | domain_priv::SYSTEM_POWER | domain_priv::BOOT_MODULES,
+        );
+        assert_eq!(
+            power_child,
+            domain_priv::SYSTEM_POWER | domain_priv::BOOT_MODULES
+        );
+
+        // User and Untrusted domains ALWAYS receive 0 regardless of caller caps or args[3].
+        for tier in [TrustTier::User, TrustTier::Untrusted] {
+            assert_eq!(domain_priv::derive_child(domain_priv::ALL_SYSTEM, tier, 0), 0);
+            assert_eq!(
+                domain_priv::derive_child(
+                    domain_priv::ALL_SYSTEM,
+                    tier,
+                    domain_priv::EXPLICIT_MASK | domain_priv::ALL_SYSTEM,
+                ),
+                0
+            );
+        }
+
+        // Exhaustive monotonic attenuation invariant across all 32 caller subsets & requests:
+        // a child can NEVER acquire any bit the parent does not hold, nor any unknown bit.
+        for caller in 0u64..=domain_priv::ALL_SYSTEM {
+            let def_child = domain_priv::derive_child(caller, TrustTier::System, 0);
+            assert_eq!(def_child & !caller, 0);
+            assert_eq!(def_child & !domain_priv::ALL_SYSTEM, 0);
+            assert_eq!(def_child & domain_priv::SYSTEM_POWER, 0);
+            assert_eq!(def_child & domain_priv::BOOT_MODULES, 0);
+
+            for req in 0u64..=domain_priv::ALL_SYSTEM {
+                // Also inject undefined high bits to verify they are masked out.
+                let arg = domain_priv::EXPLICIT_MASK | req | (1u64 << 42);
+                let child = domain_priv::derive_child(caller, TrustTier::System, arg);
+                assert_eq!(child, caller & req);
+                assert_eq!(child & !caller, 0);
+                assert_eq!(child & !domain_priv::ALL_SYSTEM, 0);
+            }
+        }
     }
 }

@@ -12,7 +12,7 @@ use cairn_rt::{SlabView, SystemRing, UserBootstrap, extract_grant_id};
 use crate::rpc::RpcClient;
 use crate::wire::{WireReader, WireWriter};
 
-/// Protocol identifier registered with `brokerd` and returned in `SVC_OP_DESCRIBE`.
+/// Protocol identifier registered with `broker-svc` and returned in `SVC_OP_DESCRIBE`.
 pub const FB_SVC_PROTOCOL: &str = "cairn.fb.v1";
 
 /// Completion marker emitted via `OP_NOP` by `fb-svc` after cleanly shutting down

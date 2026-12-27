@@ -304,7 +304,7 @@ impl<'a> WireReader<'a> {
 
 /// Truncating zero-alloc UTF-8 text formatter targeting a fixed byte slice.
 ///
-/// Used by out-of-process service daemons (`blk-svc`, `tty-svc`, `net-svc`, `brokerd`)
+/// Used by out-of-process service daemons (`blk-svc`, `tty-svc`, `net-svc`, `broker-svc`)
 /// to format `SVC_OP_DESCRIBE` responses directly into shared `BufferSlab` memory.
 pub struct TextWriter<'a> {
     buf: &'a mut [u8],

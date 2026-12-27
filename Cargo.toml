@@ -34,7 +34,7 @@ members = [
     "userspace/tty-svc",
     "userspace/net-svc",
     "userspace/smp-probe",
-    "userspace/brokerd",
+    "userspace/broker-svc",
     "userspace/dmesg",
     "userspace/top",
     "userspace/lspci",

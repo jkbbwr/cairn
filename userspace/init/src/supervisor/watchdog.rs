@@ -81,7 +81,7 @@ impl InitShellHost {
 
             let attempt = restarts.saturating_add(1);
             let respawned: Option<(CapId, u32, Option<CapId>)> =
-                if alias == "broker-svc" || alias == "broker" || alias == "brokerd" {
+                if alias == "broker-svc" || alias == "broker" {
                     if let Some((_, old_dom, old_db)) = self.broker.take() {
                         let ud_d = self.alloc_ud();
                         let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));

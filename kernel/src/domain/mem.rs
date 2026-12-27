@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use cairn_abi::{
-    CapId, Cqe, PAGE_SIZE, Sqe, TrustTier, cap_rights, cqe_flags, errno, fault_reply,
+    CapId, Cqe, PAGE_SIZE, Sqe, cap_rights, cqe_flags, domain_priv, errno, fault_reply,
     flight_event, pci_query,
 };
 use cairn_core::cspace::CapKind;
@@ -132,7 +132,7 @@ impl KernelRuntime {
     }
 
     pub(super) fn op_boot_module_info(&self, domain_idx: usize, sqe: Sqe) -> Cqe {
-        if self.domains[domain_idx].trust_tier > TrustTier::System {
+        if !self.domains[domain_idx].has_priv(domain_priv::BOOT_MODULES) {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
         let idx = sqe.args[0] as usize;
@@ -149,7 +149,7 @@ impl KernelRuntime {
     }
 
     pub(super) fn op_boot_module_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
-        if self.domains[domain_idx].trust_tier > TrustTier::System {
+        if !self.domains[domain_idx].has_priv(domain_priv::BOOT_MODULES) {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
         let mod_idx = sqe.args[0] as usize;
@@ -881,7 +881,7 @@ impl KernelRuntime {
     }
 
     pub(super) fn op_pci_enum_info(&self, domain_idx: usize, sqe: Sqe) -> Cqe {
-        if self.domains[domain_idx].trust_tier > TrustTier::System {
+        if !self.domains[domain_idx].has_priv(domain_priv::PCI_IOMMU) {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
         let dev_idx = sqe.args[0] as usize;
@@ -934,7 +934,7 @@ impl KernelRuntime {
     }
 
     pub(super) fn op_platform_mmio_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
-        if self.domains[domain_idx].trust_tier > TrustTier::System {
+        if !self.domains[domain_idx].has_priv(domain_priv::PCI_IOMMU) {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
         let device_id = sqe.args[0];
@@ -971,7 +971,7 @@ impl KernelRuntime {
     }
 
     pub(super) fn op_pci_bar_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
-        if self.domains[domain_idx].trust_tier > TrustTier::System {
+        if !self.domains[domain_idx].has_priv(domain_priv::PCI_IOMMU) {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
         let dev_idx = sqe.args[0] as usize;
@@ -1019,7 +1019,7 @@ impl KernelRuntime {
     }
 
     pub(super) fn op_iommu_domain_create(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
-        if self.domains[domain_idx].trust_tier > TrustTier::System {
+        if !self.domains[domain_idx].has_priv(domain_priv::PCI_IOMMU) {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
         let dev_idx = sqe.args[0] as usize;
@@ -1081,6 +1081,9 @@ impl KernelRuntime {
     }
 
     pub(super) fn op_iommu_map(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if !self.domains[domain_idx].has_priv(domain_priv::PCI_IOMMU) {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
         let cap_id = CapId(sqe.cap_or_grant);
         let iommu_dom_id = match self.domains[domain_idx]
             .cspace
@@ -1206,6 +1209,9 @@ impl KernelRuntime {
     }
 
     pub(super) fn op_iommu_unmap(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        if !self.domains[domain_idx].has_priv(domain_priv::PCI_IOMMU) {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
         let cap_id = CapId(sqe.cap_or_grant);
         let iommu_dom_id = match self.domains[domain_idx]
             .cspace

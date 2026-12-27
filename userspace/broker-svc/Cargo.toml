@@ -1,5 +1,5 @@
 [package]
-name = "cairn-brokerd"
+name = "cairn-broker-svc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

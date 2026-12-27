@@ -1,7 +1,7 @@
 //! Generic `#![no_std]` SPSC RPC transport for Cairn out-of-process services.
 //!
 //! Encapsulates the shared SPSC client and server plumbing used across `blk-svc`,
-//! `tty-svc`, `net-svc`, `brokerd`, `cairn.proc.v1`, and `cairn.sh.v1`:
+//! `tty-svc`, `net-svc`, `broker-svc`, `cairn.proc.v1`, and `cairn.sh.v1`:
 //! - [`RpcClient`]: manages `RingProducer`, `SlabView`, peer `Doorbell`, monotonic
 //!   `user_data` allocation, Dekker `flush_sq()` wakeup, CQE matching, slab CQE validation,
 //!   and universal `SVC_OP_DESCRIBE` introspection.

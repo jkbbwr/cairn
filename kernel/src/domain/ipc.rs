@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use cairn_abi::{
-    CapId, ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, Sqe, TrustTier, cap_rights,
-    cqe_flags, errno, flight_event, sqe_flags,
+    CapId, ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, Sqe, cap_rights, cqe_flags,
+    domain_priv, errno, flight_event, sqe_flags,
 };
 use cairn_core::cdt::CdtNodeId;
 use cairn_core::cspace::{CapEntry, CapKind, L2_SLAB_BYTES, NO_CDT_NODE};
@@ -322,7 +322,7 @@ impl KernelRuntime {
     }
 
     pub(super) fn op_ring_create(&mut self, domain_idx: usize, vcore_idx: usize, sqe: Sqe) -> Cqe {
-        if self.domains[domain_idx].trust_tier > TrustTier::System {
+        if !self.domains[domain_idx].has_priv(domain_priv::RING_CREATE) {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
         let group_id = sqe.cap_or_grant;
@@ -1048,7 +1048,7 @@ impl KernelRuntime {
     }
 
     pub(super) fn op_ring_tap_attach(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
-        if self.domains[domain_idx].trust_tier > TrustTier::System {
+        if !self.domains[domain_idx].has_priv(domain_priv::RING_CREATE) {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
         let group_id = sqe.cap_or_grant;

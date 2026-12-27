@@ -23,7 +23,7 @@ use crate::SVC_OP_DESCRIBE;
 use crate::rpc::RpcClient;
 use crate::wire::{WireReader, WireWriter};
 
-/// Protocol identifier registered with `brokerd` and returned in `SVC_OP_DESCRIBE`.
+/// Protocol identifier registered with `broker-svc` and returned in `SVC_OP_DESCRIBE`.
 pub const USB_SVC_PROTOCOL: &str = "cairn.usb.v1";
 
 /// Completion marker emitted via `OP_NOP` by `usb-svc` after cleanly halting xHCI,

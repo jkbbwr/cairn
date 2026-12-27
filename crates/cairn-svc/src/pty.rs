@@ -22,7 +22,7 @@ use crate::rpc::{
 };
 use crate::wire::{TextWriter, WireReader, WireWriter};
 
-/// Canonical protocol string advertised by `pty-svc` via `SVC_OP_DESCRIBE` and `brokerd`.
+/// Canonical protocol string advertised by `pty-svc` via `SVC_OP_DESCRIBE` and `broker-svc`.
 pub const PTY_SVC_PROTOCOL: &str = "cairn.pty.v1";
 
 /// Completion marker emitted via `OP_NOP` by `pty-svc` after cleanly shutting down.

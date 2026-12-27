@@ -80,14 +80,7 @@ impl InitShellHost {
             return Some(bytes);
         }
         let with_ext = format!("{stem}.elf");
-        if let Some(bytes) = self.archive.find(&with_ext) {
-            return Some(bytes);
-        }
-        match stem {
-            "broker-svc" => self.archive.find("brokerd"),
-            "brokerd" => self.archive.find("broker-svc"),
-            _ => None,
-        }
+        self.archive.find(&with_ext)
     }
 
     fn boot_tree_service_policy(
@@ -1110,7 +1103,7 @@ impl InitShellHost {
         // 1. Autostart out-of-process broker-svc on BROKER_IPC_GROUP.
         if self.broker.is_none() {
             let (policy, quota_bytes) = self.boot_tree_service_policy(
-                &["broker", "broker-svc", "brokerd"],
+                &["broker", "broker-svc"],
                 RestartPolicy::OnFault,
             );
             if let Some((dom_cap, dom_id)) = self.spawn_broker_svc_instance(quota_bytes) {

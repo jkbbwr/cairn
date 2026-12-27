@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use cairn_abi::{
-    CapId, Cqe, PAGE_SIZE, Sqe, TrustTier, cap_rights, errno, flight_event, futex_op,
+    CapId, Cqe, PAGE_SIZE, Sqe, TrustTier, cap_rights, domain_priv, errno, flight_event, futex_op,
 };
 use cairn_core::cspace::CapKind;
 use cairn_core::flight::emit_flight;
@@ -19,7 +19,7 @@ use crate::domain::{
 
 impl KernelRuntime {
     pub(super) fn op_irq_claim(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
-        if self.domains[domain_idx].trust_tier > TrustTier::System {
+        if !self.domains[domain_idx].has_priv(domain_priv::IRQ) {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
         let hw_irq = if sqe.args[0] == 0 {

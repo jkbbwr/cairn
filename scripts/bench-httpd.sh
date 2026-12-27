@@ -143,7 +143,7 @@ echo "[bench-httpd] Building Cairn kernel & services (--release PIC)..."
 RUSTFLAGS="-C relocation-model=pic" cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" \
     -p cairn-kernel \
     -p cairn-init \
-    -p cairn-brokerd \
+    -p cairn-broker-svc \
     -p cairn-tty-svc \
     -p cairn-blk-svc \
     -p cairn-store-svc \
