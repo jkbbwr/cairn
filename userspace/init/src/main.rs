@@ -147,10 +147,12 @@ pub(crate) const CAP_ESCROW_RECV_SLOT: CapId = CapId(60);
 pub(crate) const CAP_BROKER_QUOTA: CapId = CapId(61);
 pub(crate) const CAP_EXEC_TEST_QUOTA: CapId = CapId(62);
 
-// Shell child & system service quota CapId slots (disjoint from test suite slots 32..63).
-pub(crate) const SHELL_QUOTA_SLOT_START: u32 = 64;
-pub(crate) const SHELL_QUOTA_SLOT_END: u32 = 120;
-const SERVICE_QUOTA_SLOT_BASE: u32 = 121;
+// Shell child & system service quota CapId slots (placed high in init's 4096-slot CSpace,
+// well above dynamic kernel auto-allocated domain/endpoint/doorbell caps in slots 0..511
+// so `OP_QUOTA_SPLIT` can never collide with `OP_ENDPOINT_CREATE` -> `ERR_BUSY`).
+pub(crate) const SHELL_QUOTA_SLOT_START: u32 = 512;
+pub(crate) const SHELL_QUOTA_SLOT_END: u32 = 640;
+const SERVICE_QUOTA_SLOT_BASE: u32 = 640;
 
 #[inline]
 const fn service_quota_cap(idx: u32) -> CapId {

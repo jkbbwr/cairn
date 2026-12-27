@@ -509,12 +509,18 @@ impl HidServiceState {
 
     fn next_timeout_ns(&self, now_ms: u64, next_rescan_ms: u64) -> u64 {
         let mut target_ms = next_rescan_ms;
+        let mut has_repeat = false;
         for dev in self.devices.iter().flatten() {
             if dev.repeat_key_code != 0 && dev.repeat_deadline_ms < target_ms {
                 target_ms = dev.repeat_deadline_ms;
+                has_repeat = true;
             }
         }
-        let delta_ms = target_ms.saturating_sub(now_ms).clamp(5, 50);
+        let delta_ms = if has_repeat {
+            target_ms.saturating_sub(now_ms).clamp(8, 30)
+        } else {
+            target_ms.saturating_sub(now_ms).clamp(25, 100)
+        };
         now_ms.saturating_add(delta_ms).saturating_mul(1_000_000)
     }
 }
@@ -836,6 +842,7 @@ fn discover_sinks(
 pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let boot = unsafe { UserBootstrap::from_entry_arg(boot_ptr) };
     let mut sys = unsafe { boot.system_ring() };
+    let active_bitmap = unsafe { boot.active_bitmap() };
     let mut next_ud = 1u64;
 
     if HEAP
@@ -877,6 +884,8 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
 
         if !activity {
+            let _ = active_bitmap.drain_range(1, |_| {});
+            let _ = sys.drain_cq(|_| {});
             let deadline_ns = state.next_timeout_ns(now_ms, next_rescan_ms);
             let _ = sys.wait(1, deadline_ns);
         }

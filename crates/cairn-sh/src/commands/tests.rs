@@ -1219,6 +1219,16 @@ fn command_sv_status_manifest_and_fallback() {
 
     exec_command(&mut host, "help");
     assert!(host.take_out().contains("sv"));
+
+    // Unprivileged User shell must not inspect higher-privileged System supervision tree.
+    let mut user_host = MockHost::new();
+    let mut state = ShellState::default();
+    let outcome = exec_command_internal(&mut user_host, &mut state, ShellPrivilege::User, "sv");
+    assert_eq!(outcome, ExecOutcome::Continue);
+    assert_eq!(state.last_exit_code, 1);
+    let user_out = user_host.take_out();
+    assert!(user_out.contains("Admin") || user_out.contains("Ctrl+]"));
+    assert!(!user_out.contains("stopped"));
 }
 
 #[test]

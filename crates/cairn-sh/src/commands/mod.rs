@@ -1574,8 +1574,13 @@ pub(super) fn exec_command_with_env_status<H: ShellHost>(
             0
         }
         "sv" => {
-            sys_cmds::cmd_sv(host, rest);
-            0
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "sv");
+                1
+            } else {
+                sys_cmds::cmd_sv(host, rest);
+                0
+            }
         }
         "caps" => {
             if privilege == ShellPrivilege::User {

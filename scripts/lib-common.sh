@@ -726,10 +726,17 @@ cairn_build_qemu_base_cmd() {
         fi
     fi
 
+    local hda_codec="hda-duplex"
+    if [[ "$audio_drv" == "coreaudio" && "${CAIRN_AUDIO_DUPLEX:-0}" != "1" ]]; then
+        # Avoid macOS CoreAudio `Could not create a backend for voice 'adc'` mic-permission warning
+        # on output-only interactive sessions (set CAIRN_AUDIO_DUPLEX=1 for mic capture).
+        hda_codec="hda-output"
+    fi
+
     QEMU_CMD+=(
         -audiodev "${audio_drv},id=snd0"
         -device ich9-intel-hda
-        -device hda-duplex,audiodev=snd0
+        -device "${hda_codec},audiodev=snd0"
         -device qemu-xhci,id=xhci
         -device usb-kbd,bus=xhci.0
         -device usb-tablet,bus=xhci.0
