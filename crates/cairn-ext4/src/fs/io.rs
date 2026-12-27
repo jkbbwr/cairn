@@ -158,6 +158,8 @@ impl<B: BlockDevice> Ext4Volume<B> {
         let mut blk_buf = vec![0u8; block_size];
         let mut written = 0usize;
         let mut prev_pblk_hint: Option<u64> = None;
+        let mut prealloc_pool: Vec<u64> = Vec::new();
+        let mut prealloc_idx: usize = 0;
 
         while written < src.len() {
             let file_pos = offset + (written as u64);
@@ -177,17 +179,37 @@ impl<B: BlockDevice> Ext4Volume<B> {
                     existing
                 }
                 None => {
-                    let hint = prev_pblk_hint.or_else(|| {
-                        if lblk > 0 {
-                            self.map_logical_block(&inode, lblk - 1)
-                                .ok()
-                                .flatten()
-                                .map(|b| b + 1)
-                        } else {
-                            None
+                    let new_pblk = if prealloc_idx < prealloc_pool.len() {
+                        let b = prealloc_pool[prealloc_idx];
+                        prealloc_idx += 1;
+                        b
+                    } else {
+                        let rem_blocks = (src.len() - written).div_ceil(block_size).min(64);
+                        let mut missing_run = 1usize;
+                        while missing_run < rem_blocks {
+                            let next_lblk = match lblk.checked_add(missing_run as u32) {
+                                Some(v) => v,
+                                None => break,
+                            };
+                            if self.map_logical_block(&inode, next_lblk)?.is_some() {
+                                break;
+                            }
+                            missing_run += 1;
                         }
-                    });
-                    let new_pblk = self.alloc_block(hint)?;
+                        let hint = prev_pblk_hint.or_else(|| {
+                            if lblk > 0 {
+                                self.map_logical_block(&inode, lblk - 1)
+                                    .ok()
+                                    .flatten()
+                                    .map(|b| b + 1)
+                            } else {
+                                None
+                            }
+                        });
+                        prealloc_pool = self.alloc_blocks_batch(missing_run, hint)?;
+                        prealloc_idx = 1;
+                        prealloc_pool[0]
+                    };
                     if in_blk != 0 || chunk != block_size {
                         blk_buf.fill(0);
                     }
@@ -205,6 +227,12 @@ impl<B: BlockDevice> Ext4Volume<B> {
 
             prev_pblk_hint = Some(pblk + 1);
             written += chunk;
+        }
+        // Release any unused pre-allocated blocks if an earlier overwrite/error left extras.
+        if prealloc_idx < prealloc_pool.len() {
+            for &unused in &prealloc_pool[prealloc_idx..] {
+                let _ = self.free_block(unused);
+            }
         }
 
         if end > inode.size() {
@@ -356,26 +384,14 @@ pub(super) fn read_superblock_raw<B: BlockDevice>(
     blk: &mut B,
     dst: &mut [u8; EXT4_SUPER_SIZE],
 ) -> Result<(), i64> {
-    let mut sec0 = [0u8; SECTOR_SIZE];
-    let mut sec1 = [0u8; SECTOR_SIZE];
-    blk.read_sector(EXT4_SUPER_LBA, &mut sec0)?;
-    blk.read_sector(EXT4_SUPER_LBA + 1, &mut sec1)?;
-    dst[..SECTOR_SIZE].copy_from_slice(&sec0);
-    dst[SECTOR_SIZE..].copy_from_slice(&sec1);
-    Ok(())
+    blk.read_sectors(EXT4_SUPER_LBA, dst)
 }
 
 pub(super) fn write_superblock_raw<B: BlockDevice>(
     blk: &mut B,
     src: &[u8; EXT4_SUPER_SIZE],
 ) -> Result<(), i64> {
-    let mut sec0 = [0u8; SECTOR_SIZE];
-    let mut sec1 = [0u8; SECTOR_SIZE];
-    sec0.copy_from_slice(&src[..SECTOR_SIZE]);
-    sec1.copy_from_slice(&src[SECTOR_SIZE..]);
-    blk.write_sector(EXT4_SUPER_LBA, &sec0)?;
-    blk.write_sector(EXT4_SUPER_LBA + 1, &sec1)?;
-    Ok(())
+    blk.write_sectors(EXT4_SUPER_LBA, src)
 }
 
 pub(super) fn read_block_raw<B: BlockDevice>(
@@ -389,13 +405,7 @@ pub(super) fn read_block_raw<B: BlockDevice>(
     }
     let sectors = (block_size / SECTOR_SIZE) as u64;
     let base_lba = pblk.checked_mul(sectors).ok_or(errno::ERR_OVERFLOW)?;
-    let mut sec = [0u8; SECTOR_SIZE];
-    for i in 0..sectors {
-        blk.read_sector(base_lba + i, &mut sec)?;
-        let off = (i as usize) * SECTOR_SIZE;
-        dst[off..off + SECTOR_SIZE].copy_from_slice(&sec);
-    }
-    Ok(())
+    blk.read_sectors(base_lba, dst)
 }
 
 pub(super) fn write_block_raw<B: BlockDevice>(
@@ -409,11 +419,5 @@ pub(super) fn write_block_raw<B: BlockDevice>(
     }
     let sectors = (block_size / SECTOR_SIZE) as u64;
     let base_lba = pblk.checked_mul(sectors).ok_or(errno::ERR_OVERFLOW)?;
-    let mut sec = [0u8; SECTOR_SIZE];
-    for i in 0..sectors {
-        let off = (i as usize) * SECTOR_SIZE;
-        sec.copy_from_slice(&src[off..off + SECTOR_SIZE]);
-        blk.write_sector(base_lba + i, &sec)?;
-    }
-    Ok(())
+    blk.write_sectors(base_lba, src)
 }

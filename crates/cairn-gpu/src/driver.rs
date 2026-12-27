@@ -15,7 +15,7 @@ use cairn_virtio::{
     VirtioPciTransport, count_virtio_pci_devices, dma_rmb, dma_wmb,
 };
 
-use crate::canvas::{Canvas, DirtyRect};
+use crate::canvas::{Canvas, DirtyRect, DirtyTracker, MAX_DIRTY_RECTS};
 use crate::proto::{
     VIRTIO_DEV_GPU_MODERN, VIRTIO_GPU_CMD_GET_DISPLAY_INFO, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
     VIRTIO_GPU_MAX_SCANOUTS, VIRTIO_GPU_RESP_OK_DISPLAY_INFO, VIRTIO_GPU_RESP_OK_NODATA,
@@ -190,7 +190,7 @@ pub struct VirtioGpuDriver {
     fb_va: *mut u32,
     fb_iova: u64,
     fb_mapped_len: u64,
-    dirty: Option<DirtyRect>,
+    dirty: DirtyTracker,
 }
 
 impl VirtioGpuDriver {
@@ -346,9 +346,7 @@ impl VirtioGpuDriver {
             fb_va,
             fb_iova,
             fb_mapped_len,
-            dirty: Some(VirtioGpuRect::new(0, 0, width, height)).and_then(|r| {
-                DirtyRect::new(r.x, r.y, r.width, r.height)
-            }),
+            dirty: DirtyTracker::full(width, height),
         })
     }
 
@@ -392,7 +390,7 @@ impl VirtioGpuDriver {
             fb_va,
             fb_iova,
             fb_mapped_len: align_up_page(fb_byte_len),
-            dirty: DirtyRect::new(0, 0, width, height),
+            dirty: DirtyTracker::full(width, height),
         })
     }
 
@@ -401,6 +399,8 @@ impl VirtioGpuDriver {
     ) -> Result<SplitVirtqueue<QUEUE_SIZE>, i64> {
         let _ = unsafe { transport.negotiate_features(0, 0)? };
         let controlq = unsafe { transport.setup_queue(0, DESC_OFF, AVAIL_OFF, USED_OFF)? };
+        // Polled synchronous controlq: suppress per-command completion IRQs.
+        unsafe { controlq.set_interrupts_enabled(false) };
         unsafe { transport.set_driver_ok() };
         Ok(controlq)
     }
@@ -536,46 +536,54 @@ impl VirtioGpuDriver {
     /// Current dirty bounding rectangle pending presentation, if any.
     #[inline]
     pub const fn dirty_rect(&self) -> Option<DirtyRect> {
-        self.dirty
+        self.dirty.union_rect()
     }
 
     /// Returns a [`Canvas`] view over the backing framebuffer that automatically accumulates
-    /// dirty-rectangle updates for [`Self::present`].
+    /// multi-rectangle dirty updates for [`Self::present`].
     #[inline]
     pub fn canvas_mut(&mut self) -> Canvas<'_> {
         let len = (self.width as usize) * (self.height as usize);
         let pixels = unsafe { slice::from_raw_parts_mut(self.fb_va, len) };
-        Canvas::with_dirty_tracker(self.width, self.height, self.width, pixels, &mut self.dirty)
+        Canvas::with_dirty_list(self.width, self.height, self.width, pixels, &mut self.dirty)
     }
 
-    /// Transfers and flushes the accumulated dirty bounding rectangle to the host display
+    /// Transfers and flushes each disjoint accumulated dirty rectangle to the host display
     /// (`TRANSFER_TO_HOST_2D` followed by `RESOURCE_FLUSH`).
     ///
     /// Returns `Ok(())` immediately as a no-op if no pixels have changed since the last flush.
     pub fn present(&mut self) -> Result<(), i64> {
-        let Some(rect) = self.dirty else {
+        let mut rects = [DirtyRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }; MAX_DIRTY_RECTS];
+        let count = self.dirty.take_rects(&mut rects);
+        if count == 0 {
             return Ok(());
-        };
+        }
 
         // Ensure all CPU framebuffer pixel stores are visible to PCIe DMA before submitting.
         dma_wmb();
 
-        let gpu_rect = rect.to_gpu_rect();
-        let offset = ((rect.y as u64) * (self.width as u64) + (rect.x as u64)) * 4;
+        for rect in &rects[..count] {
+            let gpu_rect = rect.to_gpu_rect();
+            let offset = ((rect.y as u64) * (self.width as u64) + (rect.x as u64)) * 4;
 
-        let transfer = VirtioGpuTransferToHost2d::new(self.resource_id, gpu_rect, offset);
-        Self::exec_nodata(&self.transport, &mut self.controlq, &transfer)?;
+            let transfer = VirtioGpuTransferToHost2d::new(self.resource_id, gpu_rect, offset);
+            Self::exec_nodata(&self.transport, &mut self.controlq, &transfer)?;
 
-        let flush = VirtioGpuResourceFlush::new(self.resource_id, gpu_rect);
-        Self::exec_nodata(&self.transport, &mut self.controlq, &flush)?;
+            let flush = VirtioGpuResourceFlush::new(self.resource_id, gpu_rect);
+            Self::exec_nodata(&self.transport, &mut self.controlq, &flush)?;
+        }
 
-        self.dirty = None;
         Ok(())
     }
 
     /// Marks the entire framebuffer dirty and presents it to the host display.
     pub fn present_full(&mut self) -> Result<(), i64> {
-        self.dirty = DirtyRect::new(0, 0, self.width, self.height);
+        self.dirty = DirtyTracker::full(self.width, self.height);
         self.present()
     }
 

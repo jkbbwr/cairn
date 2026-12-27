@@ -658,7 +658,6 @@ impl RiscvIommu {
             slot.write_volatile(0);
         }
         fence_rw();
-        self.sync_iotlb(domain_id);
         Ok(old_phys)
     }
 

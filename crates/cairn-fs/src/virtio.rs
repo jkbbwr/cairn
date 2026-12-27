@@ -21,8 +21,12 @@ use crate::fat::{BlockReader, SECTOR_SIZE};
 /// Default non-identity IOVA used for VirtIO DMA mappings.
 pub const DEFAULT_DMA_IOVA: u64 = 0x0000_0000_2000_0000;
 
-/// Size in bytes of the 2-page contiguous DMA buffer required by [`VirtioBlkDriver`].
-pub const DMA_LEN: u64 = 8192;
+/// Size in bytes of the 16-page (64 KiB) contiguous DMA buffer required by [`VirtioBlkDriver`].
+///
+/// Layout:
+/// - Page 0 (`0x0000..0x0FFF`): split virtqueue rings (`DESC`/`AVAIL`/`USED`) + header/status
+/// - Pages 1..15 (`0x1000..0xFFFF`): 60 KiB contiguous multi-sector bounce buffer (120 sectors)
+pub const DMA_LEN: u64 = 65536;
 
 /// Virtual address stride per PCI BAR slot mapped via `OP_PCI_BAR_MAP`.
 pub const BAR_MAP_STRIDE: u64 = cairn_virtio::BAR_MAP_STRIDE;
@@ -30,14 +34,16 @@ pub const BAR_MAP_STRIDE: u64 = cairn_virtio::BAR_MAP_STRIDE;
 // Feature word 0 bits (feature bits 0..31).
 const VIRTIO_BLK_F_FLUSH_LO: u32 = 1 << 9; // bit 9
 
-// Split virtqueue parameters and 2-page DMA layout offsets.
+// Split virtqueue parameters and 64 KiB DMA layout offsets.
 const QUEUE_SIZE: usize = DEFAULT_QUEUE_SIZE;
 const DESC_OFF: usize = 0x0000;
 const AVAIL_OFF: usize = 0x0200;
 const USED_OFF: usize = 0x0400;
-const REQ_HDR_OFF: usize = 0x1000;
-const DATA_BUF_OFF: usize = 0x1100;
-const STATUS_OFF: usize = 0x1400;
+const REQ_HDR_OFF: usize = 0x0800;
+const STATUS_OFF: usize = 0x0840;
+const DATA_BUF_OFF: usize = 0x1000;
+/// Maximum bytes per single VirtIO-blk multi-sector request (60 KiB = 120 × 512B sectors).
+const MAX_DATA_BYTES: usize = (DMA_LEN as usize) - DATA_BUF_OFF;
 
 const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
@@ -149,6 +155,8 @@ impl VirtioBlkDriver {
         let negotiated = unsafe { transport.negotiate_features(VIRTIO_BLK_F_FLUSH_LO, 0)? };
         let supports_flush = (negotiated as u32 & VIRTIO_BLK_F_FLUSH_LO) != 0;
         let queue = unsafe { transport.setup_queue(0, DESC_OFF, AVAIL_OFF, USED_OFF)? };
+        // Polled synchronous driver: suppress device completion IRQs to avoid per-IO traps.
+        unsafe { queue.set_interrupts_enabled(false) };
         unsafe { transport.set_driver_ok() };
         Ok((queue, supports_flush))
     }
@@ -167,98 +175,152 @@ impl VirtioBlkDriver {
         Ok(())
     }
 
-    /// Reads a single 512-byte sector at logical block address `lba` into `buf`.
+    /// Reads one or more contiguous 512-byte sectors starting at `lba` into `buf`.
     ///
-    /// Supports unlimited sequential sector reads, tracking `next_avail_idx` and
-    /// `last_used_idx` with wrapping 16-bit ring indices.
-    pub fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
-        if lba >= self.capacity_sectors {
+    /// Automatically batches up to 60 KiB (120 sectors) per VirtIO-blk command.
+    pub fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), i64> {
+        if (buf.len() % SECTOR_SIZE) != 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let total_sectors = (buf.len() / SECTOR_SIZE) as u64;
+        if lba
+            .checked_add(total_sectors)
+            .is_none_or(|end| end > self.capacity_sectors)
+        {
             return Err(errno::ERR_INVAL);
         }
 
         let dma_va = self.transport.dma_va();
         let dma_iova = self.transport.dma_iova();
+        let mut cur_lba = lba;
+        let mut offset = 0usize;
 
-        unsafe {
-            ptr::write_volatile(
-                dma_va.add(REQ_HDR_OFF) as *mut VirtioBlkReqHeader,
-                VirtioBlkReqHeader {
-                    req_type: VIRTIO_BLK_T_IN,
-                    reserved: 0,
-                    sector: lba,
-                },
-            );
-            ptr::write_volatile(dma_va.add(STATUS_OFF), 0xFFu8);
+        while offset < buf.len() {
+            let chunk_bytes = (buf.len() - offset).min(MAX_DATA_BYTES);
+            let chunk_sectors = (chunk_bytes / SECTOR_SIZE) as u64;
 
-            // 3-descriptor chain (0 -> 1 -> 2): header -> writable data -> writable status.
-            self.queue.write_chain(
-                0,
-                &[
-                    (
-                        dma_iova + REQ_HDR_OFF as u64,
-                        size_of::<VirtioBlkReqHeader>() as u32,
-                        0,
-                    ),
-                    (
-                        dma_iova + DATA_BUF_OFF as u64,
-                        SECTOR_SIZE as u32,
-                        VIRTQ_DESC_F_WRITE,
-                    ),
-                    (dma_iova + STATUS_OFF as u64, 1, VIRTQ_DESC_F_WRITE),
-                ],
-            );
+            unsafe {
+                ptr::write_volatile(
+                    dma_va.add(REQ_HDR_OFF) as *mut VirtioBlkReqHeader,
+                    VirtioBlkReqHeader {
+                        req_type: VIRTIO_BLK_T_IN,
+                        reserved: 0,
+                        sector: cur_lba,
+                    },
+                );
+                ptr::write_volatile(dma_va.add(STATUS_OFF), 0xFFu8);
 
-            self.submit_and_wait()?;
+                self.queue.write_chain(
+                    0,
+                    &[
+                        (
+                            dma_iova + REQ_HDR_OFF as u64,
+                            size_of::<VirtioBlkReqHeader>() as u32,
+                            0,
+                        ),
+                        (
+                            dma_iova + DATA_BUF_OFF as u64,
+                            chunk_bytes as u32,
+                            VIRTQ_DESC_F_WRITE,
+                        ),
+                        (dma_iova + STATUS_OFF as u64, 1, VIRTQ_DESC_F_WRITE),
+                    ],
+                );
 
-            let data_ptr = dma_va.add(DATA_BUF_OFF);
-            for (i, byte) in buf.iter_mut().enumerate() {
-                *byte = ptr::read_volatile(data_ptr.add(i));
+                self.submit_and_wait()?;
+                ptr::copy_nonoverlapping(
+                    dma_va.add(DATA_BUF_OFF),
+                    buf.as_mut_ptr().add(offset),
+                    chunk_bytes,
+                );
             }
+
+            cur_lba += chunk_sectors;
+            offset += chunk_bytes;
+        }
+
+        Ok(())
+    }
+
+    /// Reads a single 512-byte sector at logical block address `lba` into `buf`.
+    #[inline]
+    pub fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
+        self.read_sectors(lba, buf)
+    }
+
+    /// Writes one or more contiguous 512-byte sectors starting at `lba` from `buf`.
+    ///
+    /// Automatically batches up to 60 KiB (120 sectors) per VirtIO-blk command.
+    pub fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), i64> {
+        if (buf.len() % SECTOR_SIZE) != 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let total_sectors = (buf.len() / SECTOR_SIZE) as u64;
+        if lba
+            .checked_add(total_sectors)
+            .is_none_or(|end| end > self.capacity_sectors)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let dma_va = self.transport.dma_va();
+        let dma_iova = self.transport.dma_iova();
+        let mut cur_lba = lba;
+        let mut offset = 0usize;
+
+        while offset < buf.len() {
+            let chunk_bytes = (buf.len() - offset).min(MAX_DATA_BYTES);
+            let chunk_sectors = (chunk_bytes / SECTOR_SIZE) as u64;
+
+            unsafe {
+                ptr::write_volatile(
+                    dma_va.add(REQ_HDR_OFF) as *mut VirtioBlkReqHeader,
+                    VirtioBlkReqHeader {
+                        req_type: VIRTIO_BLK_T_OUT,
+                        reserved: 0,
+                        sector: cur_lba,
+                    },
+                );
+                ptr::copy_nonoverlapping(
+                    buf.as_ptr().add(offset),
+                    dma_va.add(DATA_BUF_OFF),
+                    chunk_bytes,
+                );
+                ptr::write_volatile(dma_va.add(STATUS_OFF), 0xFFu8);
+
+                self.queue.write_chain(
+                    0,
+                    &[
+                        (
+                            dma_iova + REQ_HDR_OFF as u64,
+                            size_of::<VirtioBlkReqHeader>() as u32,
+                            0,
+                        ),
+                        (dma_iova + DATA_BUF_OFF as u64, chunk_bytes as u32, 0),
+                        (dma_iova + STATUS_OFF as u64, 1, VIRTQ_DESC_F_WRITE),
+                    ],
+                );
+
+                self.submit_and_wait()?;
+            }
+
+            cur_lba += chunk_sectors;
+            offset += chunk_bytes;
         }
 
         Ok(())
     }
 
     /// Writes a single 512-byte sector at logical block address `lba` from `buf`.
+    #[inline]
     pub fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
-        if lba >= self.capacity_sectors {
-            return Err(errno::ERR_INVAL);
-        }
-
-        let dma_va = self.transport.dma_va();
-        let dma_iova = self.transport.dma_iova();
-
-        unsafe {
-            ptr::write_volatile(
-                dma_va.add(REQ_HDR_OFF) as *mut VirtioBlkReqHeader,
-                VirtioBlkReqHeader {
-                    req_type: VIRTIO_BLK_T_OUT,
-                    reserved: 0,
-                    sector: lba,
-                },
-            );
-            let data_ptr = dma_va.add(DATA_BUF_OFF);
-            for (i, &byte) in buf.iter().enumerate() {
-                ptr::write_volatile(data_ptr.add(i), byte);
-            }
-            ptr::write_volatile(dma_va.add(STATUS_OFF), 0xFFu8);
-
-            // 3-descriptor chain (0 -> 1 -> 2): header -> readable data -> writable status.
-            self.queue.write_chain(
-                0,
-                &[
-                    (
-                        dma_iova + REQ_HDR_OFF as u64,
-                        size_of::<VirtioBlkReqHeader>() as u32,
-                        0,
-                    ),
-                    (dma_iova + DATA_BUF_OFF as u64, SECTOR_SIZE as u32, 0),
-                    (dma_iova + STATUS_OFF as u64, 1, VIRTQ_DESC_F_WRITE),
-                ],
-            );
-
-            self.submit_and_wait()
-        }
+        self.write_sectors(lba, buf)
     }
 
     /// Flushes volatile device write caches (`VIRTIO_BLK_T_FLUSH`).
@@ -337,12 +399,22 @@ impl BlockReader for VirtioBlkDriver {
     fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
         VirtioBlkDriver::read_sector(self, lba, buf)
     }
+
+    #[inline]
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), i64> {
+        VirtioBlkDriver::read_sectors(self, lba, buf)
+    }
 }
 
 impl BlockDevice for VirtioBlkDriver {
     #[inline]
     fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
         VirtioBlkDriver::write_sector(self, lba, buf)
+    }
+
+    #[inline]
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), i64> {
+        VirtioBlkDriver::write_sectors(self, lba, buf)
     }
 
     #[inline]

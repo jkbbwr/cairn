@@ -1250,11 +1250,19 @@ impl KernelRuntime {
         });
 
         let end_iova = iova + len;
-        let mut unpinned_ids: Vec<u64> = Vec::new();
+        // Coalesce repeated `mem_obj_id` unpins so unmapping a 512-page MemoryObject scans
+        // `self.memory_objects` once instead of 512 times.
+        let mut unpinned_counts: Vec<(u64, u32)> = Vec::new();
         self.iommu_mappings.retain(|m| {
             if m.iommu_dom_id == iommu_dom_id && m.iova >= iova && m.iova < end_iova {
                 if m.mem_obj_id != 0 {
-                    unpinned_ids.push(m.mem_obj_id);
+                    if let Some(entry) =
+                        unpinned_counts.iter_mut().find(|(id, _)| *id == m.mem_obj_id)
+                    {
+                        entry.1 = entry.1.saturating_add(1);
+                    } else {
+                        unpinned_counts.push((m.mem_obj_id, 1));
+                    }
                 }
                 false
             } else {
@@ -1262,8 +1270,8 @@ impl KernelRuntime {
             }
         });
         let mut retired_any = false;
-        for mem_id in unpinned_ids {
-            if self.unpin_memory_object_dma(mem_id) {
+        for (mem_id, cnt) in unpinned_counts {
+            if self.unpin_memory_object_dma_count(mem_id, cnt) {
                 retired_any = true;
             }
         }

@@ -247,17 +247,15 @@ impl StoreBackend {
         }
     }
 
-    fn add_tag(&mut self, id: ObjId, key: &str, val: &str) -> Result<(), i64> {
+    fn edit_tags(
+        &mut self,
+        id: ObjId,
+        adds: &[(&str, &str)],
+        removes: &[(&str, &str)],
+    ) -> Result<(), i64> {
         match self {
-            Self::Disk(s) => s.add_tag(id, key, val),
-            Self::Ram(s) => s.add_tag(id, key, val),
-        }
-    }
-
-    fn remove_tag(&mut self, id: ObjId, key: &str, val: &str) -> Result<(), i64> {
-        match self {
-            Self::Disk(s) => s.remove_tag(id, key, val),
-            Self::Ram(s) => s.remove_tag(id, key, val),
+            Self::Disk(s) => s.edit_tags(id, adds, removes),
+            Self::Ram(s) => s.edit_tags(id, adds, removes),
         }
     }
 
@@ -1313,12 +1311,15 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                 } else if let Some(b) = st.backend.as_mut() {
                                     let edit_res: Result<Vec<(String, String)>, i64> = (|| {
                                         let id = b.resolve_id(name)?;
-                                        for (k, v) in &adds {
-                                            b.add_tag(id, k, v)?;
-                                        }
-                                        for (k, v) in &rems {
-                                            b.remove_tag(id, k, v)?;
-                                        }
+                                        let add_refs: Vec<(&str, &str)> = adds
+                                            .iter()
+                                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                                            .collect();
+                                        let rem_refs: Vec<(&str, &str)> = rems
+                                            .iter()
+                                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                                            .collect();
+                                        b.edit_tags(id, &add_refs, &rem_refs)?;
                                         let meta = b.meta(id)?;
                                         Ok(meta
                                             .tags
@@ -1497,13 +1498,12 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                         let stage_id = st.next_stage_id;
                                         st.next_stage_id =
                                             st.next_stage_id.wrapping_add(1).max(1);
-                                        let prealloc = expected_len.min(64 * 1024);
                                         st.staged_put = Some(StagedPut {
                                             id: stage_id,
                                             name: String::from(name),
                                             tags,
                                             expected_len,
-                                            data: Vec::with_capacity(prealloc),
+                                            data: Vec::with_capacity(expected_len),
                                         });
                                         Cqe::simple(sqe.user_data, stage_id as i64, 0)
                                     }

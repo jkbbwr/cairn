@@ -1367,14 +1367,18 @@ impl KernelRuntime {
     /// Decrements a `MemoryObject`'s DMA pin count and retires its frames if it was already
     /// revoked and this was the last active DMA pin.
     pub(super) fn unpin_memory_object_dma(&mut self, mem_id: u64) -> bool {
-        if mem_id == 0 {
+        self.unpin_memory_object_dma_count(mem_id, 1)
+    }
+
+    pub(super) fn unpin_memory_object_dma_count(&mut self, mem_id: u64, count: u32) -> bool {
+        if mem_id == 0 || count == 0 {
             return false;
         }
         let Some(pos) = self.memory_objects.iter().position(|m| m.id == mem_id) else {
             return false;
         };
         self.memory_objects[pos].dma_pin_count =
-            self.memory_objects[pos].dma_pin_count.saturating_sub(1);
+            self.memory_objects[pos].dma_pin_count.saturating_sub(count);
         if self.memory_objects[pos].dma_pin_count == 0 && self.memory_objects[pos].revoked {
             let mem = self.memory_objects.swap_remove(pos);
             let _ = self.unmap_memory_object_mappings(&mem.mappings);

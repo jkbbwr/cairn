@@ -5,7 +5,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use cairn_abi::errno;
-use cairn_fs::{BlockDevice, SECTOR_SIZE};
+use cairn_fs::BlockDevice;
+#[cfg(test)]
+use cairn_fs::SECTOR_SIZE;
 
 use crate::crc32c::crc32c;
 use crate::envelope::{Dek, NONCE_LEN, decrypt_object_payload, encrypt_object_payload};
@@ -472,10 +474,10 @@ impl<B: BlockDevice> CairnStore<B> {
 
         // Resolve the effective (owner, space, kind) tuple first so upsert targets the exact
         // scoped object without colliding across owners, spaces, or kinds.
-        let (sniffed_kind, _) = sniff_kind_and_format(data);
+        // Only sniff payload content when `kind` was not explicitly supplied.
         let eff_kind = match normalize_opt_tag(extra_tags, "kind") {
             Some(k) => k,
-            None => sniffed_kind,
+            None => sniff_kind_and_format(data).0,
         };
         let eff_space = match extra_tags
             .iter()
@@ -811,21 +813,41 @@ impl<B: BlockDevice> CairnStore<B> {
         let mut tx_used = self.build_pinned_bitmap();
         let mut cursor = self.sb.alloc_cursor;
 
-        // If the final extent ends mid-block, coalesce it with `data` into fresh CoW extent(s).
+        // If the final extent ends mid-block, coalesce only its trailing partial block with `data`
+        // and split the result into full 4 KiB-aligned extent(s) + at most one 1-block tail extent.
+        // Keeping the unaligned tail isolated to <= 4 KiB prevents O(S^2) snowball rewrites on
+        // repeated small appends (e.g. log lines).
         let mut updated_extents = existing_extents;
-        let payload_to_write: Vec<u8> = match updated_extents.last() {
+        let combined_tail: Vec<u8>;
+        let payload_to_write: &[u8] = match updated_extents.last() {
             Some(last) if !(last.byte_len as usize).is_multiple_of(BLOCK_SIZE) => {
                 let last_ext = updated_extents.pop().unwrap();
-                let mut combined = self.read_and_verify_extent(&last_ext)?;
-                combined.truncate(last_ext.byte_len as usize);
-                combined.extend_from_slice(data);
-                combined
+                let mut buf = self.read_and_verify_extent(&last_ext)?;
+                buf.truncate(last_ext.byte_len as usize);
+                buf.extend_from_slice(data);
+                combined_tail = buf;
+                &combined_tail
             }
-            _ => data.to_vec(),
+            _ => data,
         };
 
-        let appended = self.write_cow_data(&payload_to_write, &mut tx_used, &mut cursor)?;
-        updated_extents.extend(appended);
+        let full_bytes = (payload_to_write.len() / BLOCK_SIZE) * BLOCK_SIZE;
+        if full_bytes > 0 {
+            let full_extents = self.write_cow_data(
+                &payload_to_write[..full_bytes],
+                &mut tx_used,
+                &mut cursor,
+            )?;
+            updated_extents.extend(full_extents);
+        }
+        if full_bytes < payload_to_write.len() {
+            let tail_extents = self.write_cow_data(
+                &payload_to_write[full_bytes..],
+                &mut tx_used,
+                &mut cursor,
+            )?;
+            updated_extents.extend(tail_extents);
+        }
 
         let mut new_objects = self.objects.clone();
         let obj = &mut new_objects[idx];
@@ -841,30 +863,153 @@ impl<B: BlockDevice> CairnStore<B> {
     }
 
     /// Atomically appends `data` to object `id` and refreshes `updated_ns` and `sha256`
-    /// automatic metadata tags if present.
+    /// automatic metadata tags (if present) in a **single** catalog commit.
     pub fn append_with_ts(&mut self, id: ObjId, data: &[u8], now_ns: u64) -> Result<(), i64> {
-        self.append(id, data)?;
-        let has_auto = {
-            let meta = self.meta(id)?;
-            meta.tag_value("updated_ns").is_some() || meta.tag_value("sha256").is_some()
-        };
-        if has_auto {
-            let full = self.read_all(id)?;
-            let digest = sha256_prefix16(&full);
-            let idx = self.find_record_index(id)?;
-            let mut tx_used = self.build_pinned_bitmap();
-            let mut cursor = self.sb.alloc_cursor;
-            let mut new_objects = self.objects.clone();
-            let obj = &mut new_objects[idx];
-            if obj.meta.tag_value("updated_ns").is_some() {
-                upsert_single_tag(&mut obj.meta.tags, "updated_ns", format!("{now_ns}"));
-            }
-            if obj.meta.tag_value("sha256").is_some() {
-                upsert_single_tag(&mut obj.meta.tags, "sha256", digest);
-            }
-            self.commit_catalog(new_objects, self.sb.next_obj_id, &mut tx_used, &mut cursor)?;
+        let idx = self.find_record_index(id)?;
+        if self.objects[idx].meta.sealed {
+            return Err(errno::ERR_PERM);
         }
-        Ok(())
+        if data.is_empty() {
+            return Ok(());
+        }
+
+        let has_updated_ns = self.objects[idx].meta.tag_value("updated_ns").is_some();
+        let has_sha256 = self.objects[idx].meta.tag_value("sha256").is_some();
+        if !has_updated_ns && !has_sha256 {
+            return self.append(id, data);
+        }
+
+        let existing_extents = self.objects[idx].extents.clone();
+        let new_size = self.objects[idx]
+            .meta
+            .size
+            .checked_add(data.len() as u64)
+            .ok_or(errno::ERR_OVERFLOW)?;
+
+        let mut tx_used = self.build_pinned_bitmap();
+        let mut cursor = self.sb.alloc_cursor;
+
+        // If `sha256` tag is present, compute the new full digest before committing so we do
+        // only ONE catalog write + flush instead of two.
+        let digest = if has_sha256 {
+            let mut full = self.read_all(id)?;
+            full.extend_from_slice(data);
+            Some(sha256_prefix16(&full))
+        } else {
+            None
+        };
+
+        let mut updated_extents = existing_extents;
+        let combined_tail: Vec<u8>;
+        let payload_to_write: &[u8] = match updated_extents.last() {
+            Some(last) if !(last.byte_len as usize).is_multiple_of(BLOCK_SIZE) => {
+                let last_ext = updated_extents.pop().unwrap();
+                let mut buf = self.read_and_verify_extent(&last_ext)?;
+                buf.truncate(last_ext.byte_len as usize);
+                buf.extend_from_slice(data);
+                combined_tail = buf;
+                &combined_tail
+            }
+            _ => data,
+        };
+
+        let full_bytes = (payload_to_write.len() / BLOCK_SIZE) * BLOCK_SIZE;
+        if full_bytes > 0 {
+            let full_extents = self.write_cow_data(
+                &payload_to_write[..full_bytes],
+                &mut tx_used,
+                &mut cursor,
+            )?;
+            updated_extents.extend(full_extents);
+        }
+        if full_bytes < payload_to_write.len() {
+            let tail_extents = self.write_cow_data(
+                &payload_to_write[full_bytes..],
+                &mut tx_used,
+                &mut cursor,
+            )?;
+            updated_extents.extend(tail_extents);
+        }
+
+        let mut new_objects = self.objects.clone();
+        let obj = &mut new_objects[idx];
+        obj.extents = updated_extents;
+        obj.meta.size = new_size;
+        obj.meta.generation = obj
+            .meta
+            .generation
+            .checked_add(1)
+            .ok_or(errno::ERR_OVERFLOW)?;
+        if has_updated_ns {
+            upsert_single_tag(&mut obj.meta.tags, "updated_ns", format!("{now_ns}"));
+        }
+        if let Some(d) = digest {
+            upsert_single_tag(&mut obj.meta.tags, "sha256", d);
+        }
+
+        self.commit_catalog(new_objects, self.sb.next_obj_id, &mut tx_used, &mut cursor)
+    }
+
+    /// Atomically applies a batch of tag additions and removals to object `id` in a single
+    /// catalog commit (avoiding `K` full catalog rewrites for a `K`-tag edit).
+    pub fn edit_tags(
+        &mut self,
+        id: ObjId,
+        adds: &[(&str, &str)],
+        removes: &[(&str, &str)],
+    ) -> Result<(), i64> {
+        for &(k, v) in adds {
+            validate_tag_kv(k, v)?;
+            if k == "sealed" || k == AUDIT_UNSEALED_KEY {
+                return Err(errno::ERR_PERM);
+            }
+            if k == "space" && !is_valid_space(v) {
+                return Err(errno::ERR_INVAL);
+            }
+        }
+        for &(k, _) in removes {
+            if k == "sealed" || k == AUDIT_UNSEALED_KEY {
+                return Err(errno::ERR_PERM);
+            }
+        }
+        let idx = self.find_record_index(id)?;
+        if self.objects[idx].meta.sealed {
+            return Err(errno::ERR_PERM);
+        }
+
+        let mut tx_used = self.build_pinned_bitmap();
+        let mut cursor = self.sb.alloc_cursor;
+        let mut new_objects = self.objects.clone();
+        let obj = &mut new_objects[idx];
+        let mut changed = false;
+
+        for &(k, v) in adds {
+            if !obj.meta.has_tag(k, v) {
+                if k == "space" {
+                    upsert_single_tag(&mut obj.meta.tags, "space", v);
+                } else {
+                    obj.meta.tags.push(Tag::new(k, v));
+                }
+                changed = true;
+            }
+        }
+        for &(k, v) in removes {
+            let before = obj.meta.tags.len();
+            obj.meta.tags.retain(|t| !(t.key == k && t.val == v));
+            if obj.meta.tags.len() != before {
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+
+        obj.meta.generation = obj
+            .meta
+            .generation
+            .checked_add(1)
+            .ok_or(errno::ERR_OVERFLOW)?;
+        self.commit_catalog(new_objects, self.sb.next_obj_id, &mut tx_used, &mut cursor)
     }
 
     /// Transactional read-modify-write: reads `id`, invokes `f(&mut bytes)`, and commits
@@ -1391,17 +1536,15 @@ impl<B: BlockDevice> CairnStore<B> {
     }
 
     fn find_record(&self, id: ObjId) -> Result<&ObjectRecord, i64> {
-        self.objects
-            .iter()
-            .find(|o| o.meta.id == id)
-            .ok_or(errno::ERR_INVAL)
+        let idx = self.find_record_index(id)?;
+        Ok(&self.objects[idx])
     }
 
     fn find_record_index(&self, id: ObjId) -> Result<usize, i64> {
+        // `self.objects` is strictly ordered by monotonically increasing `ObjId`.
         self.objects
-            .iter()
-            .position(|o| o.meta.id == id)
-            .ok_or(errno::ERR_INVAL)
+            .binary_search_by_key(&id, |o| o.meta.id)
+            .map_err(|_| errno::ERR_INVAL)
     }
 
     /// Builds a bitmap of every block that MUST NOT be overwritten during the next transaction:
@@ -1448,12 +1591,25 @@ impl<B: BlockDevice> CairnStore<B> {
                 alloc_run(tx_used, cursor, total_blocks, needed_blocks)?;
 
             let chunk_bytes = (run_blocks as usize * BLOCK_SIZE).min(remaining_bytes);
-            let padded_len = run_blocks as usize * BLOCK_SIZE;
-            let mut buf = vec![0u8; padded_len];
-            buf[..chunk_bytes].copy_from_slice(&data[pos..pos + chunk_bytes]);
-
-            let data_crc32c = crc32c(&buf);
-            write_blocks(&mut self.blk, start_block, &buf)?;
+            let full_block_bytes = (chunk_bytes / BLOCK_SIZE) * BLOCK_SIZE;
+            let data_crc32c = if full_block_bytes == chunk_bytes {
+                let slice = &data[pos..pos + chunk_bytes];
+                write_blocks(&mut self.blk, start_block, slice)?;
+                crc32c(slice)
+            } else {
+                let mut crc = 0u32;
+                if full_block_bytes > 0 {
+                    let head = &data[pos..pos + full_block_bytes];
+                    write_blocks(&mut self.blk, start_block, head)?;
+                    crc = crate::crc32c::crc32c_update(crc, head);
+                }
+                let mut tail_page = [0u8; BLOCK_SIZE];
+                let rem = chunk_bytes - full_block_bytes;
+                tail_page[..rem].copy_from_slice(&data[pos + full_block_bytes..pos + chunk_bytes]);
+                let tail_block = start_block + (full_block_bytes / BLOCK_SIZE) as u64;
+                write_block(&mut self.blk, tail_block, &tail_page)?;
+                crate::crc32c::crc32c_update(crc, &tail_page)
+            };
 
             extents.push(Extent {
                 start_block,
@@ -1668,28 +1824,34 @@ fn alloc_contiguous(
     }
 
     let start_offset = (*cursor - FIRST_DATA_BLOCK) % data_span;
-    for step in 0..data_span {
+    let mut step = 0u64;
+    while step < data_span {
         let candidate = FIRST_DATA_BLOCK + ((start_offset + step) % data_span);
         if candidate + needed > total_blocks {
+            // Jump straight to wrap-around at FIRST_DATA_BLOCK.
+            step += total_blocks - candidate;
             continue;
         }
-        let mut all_free = true;
+        let mut collided_at = None;
         for b in candidate..candidate + needed {
             if used.get(b) {
-                all_free = false;
+                collided_at = Some(b);
                 break;
             }
         }
-        if all_free {
-            used.set_range(candidate, needed);
-            let next = candidate + needed;
-            *cursor = if next >= total_blocks {
-                FIRST_DATA_BLOCK
-            } else {
-                next
-            };
-            return Ok(candidate);
+        if let Some(bad) = collided_at {
+            // Skip past the occupied block in O(1) instead of re-scanning the prefix.
+            step += (bad - candidate) + 1;
+            continue;
         }
+        used.set_range(candidate, needed);
+        let next = candidate + needed;
+        *cursor = if next >= total_blocks {
+            FIRST_DATA_BLOCK
+        } else {
+            next
+        };
+        return Ok(candidate);
     }
 
     Err(errno::ERR_NOMEM)
@@ -1736,14 +1898,7 @@ fn read_block<B: BlockDevice>(
     let base_lba = block_idx
         .checked_mul(SECTORS_PER_BLOCK)
         .ok_or(errno::ERR_OVERFLOW)?;
-    for s in 0..SECTORS_PER_BLOCK {
-        let off = (s as usize) * SECTOR_SIZE;
-        let sector: &mut [u8; SECTOR_SIZE] = (&mut buf[off..off + SECTOR_SIZE])
-            .try_into()
-            .map_err(|_| errno::ERR_INVAL)?;
-        blk.read_sector(base_lba + s, sector)?;
-    }
-    Ok(())
+    blk.read_sectors(base_lba, buf)
 }
 
 fn write_block<B: BlockDevice>(
@@ -1754,14 +1909,7 @@ fn write_block<B: BlockDevice>(
     let base_lba = block_idx
         .checked_mul(SECTORS_PER_BLOCK)
         .ok_or(errno::ERR_OVERFLOW)?;
-    for s in 0..SECTORS_PER_BLOCK {
-        let off = (s as usize) * SECTOR_SIZE;
-        let sector: &[u8; SECTOR_SIZE] = (&buf[off..off + SECTOR_SIZE])
-            .try_into()
-            .map_err(|_| errno::ERR_INVAL)?;
-        blk.write_sector(base_lba + s, sector)?;
-    }
-    Ok(())
+    blk.write_sectors(base_lba, buf)
 }
 
 fn read_blocks<B: BlockDevice>(
@@ -1773,12 +1921,11 @@ fn read_blocks<B: BlockDevice>(
         .checked_mul(BLOCK_SIZE)
         .ok_or(errno::ERR_OVERFLOW)?;
     let mut out = vec![0u8; total_bytes];
-    for i in 0..block_count as u64 {
-        let off = (i as usize) * BLOCK_SIZE;
-        let page: &mut [u8; BLOCK_SIZE] = (&mut out[off..off + BLOCK_SIZE])
-            .try_into()
-            .map_err(|_| errno::ERR_INVAL)?;
-        read_block(blk, start_block + i, page)?;
+    if block_count > 0 {
+        let base_lba = start_block
+            .checked_mul(SECTORS_PER_BLOCK)
+            .ok_or(errno::ERR_OVERFLOW)?;
+        blk.read_sectors(base_lba, &mut out)?;
     }
     Ok(out)
 }
@@ -1787,13 +1934,11 @@ fn write_blocks<B: BlockDevice>(blk: &mut B, start_block: u64, data: &[u8]) -> R
     if !data.len().is_multiple_of(BLOCK_SIZE) {
         return Err(errno::ERR_INVAL);
     }
-    let count = (data.len() / BLOCK_SIZE) as u64;
-    for i in 0..count {
-        let off = (i as usize) * BLOCK_SIZE;
-        let page: &[u8; BLOCK_SIZE] = (&data[off..off + BLOCK_SIZE])
-            .try_into()
-            .map_err(|_| errno::ERR_INVAL)?;
-        write_block(blk, start_block + i, page)?;
+    if !data.is_empty() {
+        let base_lba = start_block
+            .checked_mul(SECTORS_PER_BLOCK)
+            .ok_or(errno::ERR_OVERFLOW)?;
+        blk.write_sectors(base_lba, data)?;
     }
     Ok(())
 }

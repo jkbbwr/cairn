@@ -218,28 +218,46 @@ impl Tls13Client {
 
         let mut app_out = Vec::new();
         let mut closed = false;
+        let mut pos = 0usize;
 
-        while self.rx_wire_buf.len() >= 5 {
-            let rec_type = self.rx_wire_buf[0];
-            let rec_len = u16::from_be_bytes([self.rx_wire_buf[3], self.rx_wire_buf[4]]) as usize;
+        while self.rx_wire_buf.len() - pos >= 5 {
+            let rec_type = self.rx_wire_buf[pos];
+            let rec_len = u16::from_be_bytes([
+                self.rx_wire_buf[pos + 3],
+                self.rx_wire_buf[pos + 4],
+            ]) as usize;
             if rec_len > MAX_CIPHERTEXT_RECORD {
+                if pos > 0 {
+                    self.rx_wire_buf.drain(..pos);
+                }
                 return Err(errno::ERR_INVAL);
             }
-            if self.rx_wire_buf.len() < 5 + rec_len {
+            let total = 5 + rec_len;
+            if self.rx_wire_buf.len() - pos < total {
                 break;
             }
-            let record: Vec<u8> = self.rx_wire_buf.drain(..5 + rec_len).collect();
+            let rec_start = pos;
+            pos += total;
 
             match rec_type {
                 CONTENT_CHANGE_CIPHER_SPEC => {}
                 CONTENT_APPLICATION_DATA => {
-                    let (inner_type, plaintext) = self.decrypt_record(&record)?;
+                    let rx = self.rx_keys.as_mut().ok_or(errno::ERR_INVAL)?;
+                    let dec_res = rx.decrypt_record(&self.rx_wire_buf[rec_start..pos]);
+                    let (inner_type, plaintext) = match dec_res {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.rx_wire_buf.drain(..pos);
+                            return Err(e);
+                        }
+                    };
                     match inner_type {
                         CONTENT_APPLICATION_DATA => app_out.extend_from_slice(&plaintext),
                         CONTENT_HANDSHAKE => {
                             // Post-handshake messages: NewSessionTicket / KeyUpdate (RFC 8446 §4.6).
                             self.rx_hs_buf.extend_from_slice(&plaintext);
                             if let Err(err) = self.drain_post_handshake_messages() {
+                                self.rx_wire_buf.drain(..pos);
                                 self.last_error = Some(err);
                                 return Err(err.to_errno());
                             }
@@ -251,21 +269,34 @@ impl Tls13Client {
                                 closed = true;
                                 break;
                             }
+                            self.rx_wire_buf.drain(..pos);
                             return Err(errno::ERR_INVAL);
                         }
-                        _ => return Err(errno::ERR_INVAL),
+                        _ => {
+                            self.rx_wire_buf.drain(..pos);
+                            return Err(errno::ERR_INVAL);
+                        }
                     }
                 }
                 CONTENT_ALERT => {
-                    if record.len() >= 7 && record[6] == 0 {
+                    if total >= 7 && self.rx_wire_buf[rec_start + 6] == 0 {
                         self.state = TlsState::Closed;
                         closed = true;
                         break;
                     }
+                    self.rx_wire_buf.drain(..pos);
                     return Err(errno::ERR_INVAL);
                 }
-                _ => return Err(errno::ERR_INVAL),
+                _ => {
+                    self.rx_wire_buf.drain(..pos);
+                    return Err(errno::ERR_INVAL);
+                }
             }
+        }
+        if pos == self.rx_wire_buf.len() {
+            self.rx_wire_buf.clear();
+        } else if pos > 0 {
+            self.rx_wire_buf.drain(..pos);
         }
 
         Ok((app_out, closed))

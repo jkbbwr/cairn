@@ -490,7 +490,6 @@ impl IntelVtd {
             slot.write_volatile(0);
         }
         fence(Ordering::SeqCst);
-        self.sync_iotlb(domain_id);
         Ok(old_phys)
     }
 

@@ -28,6 +28,24 @@ const MBR_PART_COUNT: usize = 4;
 pub trait BlockReader {
     /// Reads a single 512-byte sector at logical block address `lba` into `buf`.
     fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64>;
+
+    /// Reads one or more contiguous 512-byte sectors starting at `lba` into `buf`.
+    ///
+    /// `buf.len()` must be a multiple of [`SECTOR_SIZE`]. Implementations backed by
+    /// DMA-capable hardware drivers (e.g. `VirtioBlkDriver`, `NvmeDriver`) should override
+    /// this to issue batched multi-sector commands instead of 512B sector-at-a-time I/O.
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), i64> {
+        if (buf.len() % SECTOR_SIZE) != 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        let mut sec = [0u8; SECTOR_SIZE];
+        for (i, chunk) in buf.chunks_exact_mut(SECTOR_SIZE).enumerate() {
+            let cur_lba = lba.checked_add(i as u64).ok_or(errno::ERR_OVERFLOW)?;
+            self.read_sector(cur_lba, &mut sec)?;
+            chunk.copy_from_slice(&sec);
+        }
+        Ok(())
+    }
 }
 
 /// FAT filesystem variant determined by total data cluster count.

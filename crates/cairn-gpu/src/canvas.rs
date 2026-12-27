@@ -160,25 +160,232 @@ impl DirtyRect {
     }
 }
 
+/// Persistent multi-rectangle dirty tracker shared between a display driver and [`Canvas`].
+///
+/// Tracks up to [`MAX_DIRTY_RECTS`] disjoint/coalesced damage rectangles alongside their
+/// union bounding box so disjoint screen updates (e.g. top status bar + side drawer) only
+/// transfer their individual sub-regions rather than the entire screen bounding box.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirtyTracker {
+    union: Option<DirtyRect>,
+    rects: [Option<DirtyRect>; MAX_DIRTY_RECTS],
+    count: usize,
+}
+
+impl DirtyTracker {
+    /// Creates an empty [`DirtyTracker`].
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            union: None,
+            rects: [None; MAX_DIRTY_RECTS],
+            count: 0,
+        }
+    }
+
+    /// Creates a [`DirtyTracker`] initialized with a single full-frame dirty rectangle.
+    #[inline]
+    pub fn full(width: u32, height: u32) -> Self {
+        let mut tracker = Self::new();
+        if let Some(r) = DirtyRect::new(0, 0, width, height) {
+            tracker.record(r);
+        }
+        tracker
+    }
+
+    /// Returns the union bounding rectangle of all pending damage, if any.
+    #[inline]
+    pub const fn union_rect(&self) -> Option<DirtyRect> {
+        self.union
+    }
+
+    /// Returns the number of disjoint pending damage rectangles.
+    #[inline]
+    pub const fn rect_count(&self) -> usize {
+        if self.count > 0 {
+            self.count
+        } else if self.union.is_some() {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Records a clipped non-empty damage rectangle, coalescing overlapping/adjacent rects.
+    pub fn record(&mut self, mut rect: DirtyRect) {
+        self.union = Some(match self.union {
+            Some(prev) => prev.union(rect),
+            None => rect,
+        });
+
+        loop {
+            let mut merged_any = false;
+            let mut i = 0;
+            while i < self.count {
+                if let Some(existing) = self.rects[i] {
+                    if existing.can_coalesce_with(rect) {
+                        rect = existing.union(rect);
+                        self.count -= 1;
+                        self.rects[i] = self.rects[self.count];
+                        self.rects[self.count] = None;
+                        merged_any = true;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            if !merged_any {
+                break;
+            }
+        }
+
+        if self.count < MAX_DIRTY_RECTS {
+            self.rects[self.count] = Some(rect);
+            self.count += 1;
+        } else {
+            let mut best_idx = 0usize;
+            let mut best_growth = u64::MAX;
+            for i in 0..MAX_DIRTY_RECTS {
+                if let Some(existing) = self.rects[i] {
+                    let growth = existing.union(rect).area().saturating_sub(existing.area());
+                    if growth < best_growth {
+                        best_growth = growth;
+                        best_idx = i;
+                    }
+                }
+            }
+            if let Some(existing) = self.rects[best_idx] {
+                self.rects[best_idx] = Some(existing.union(rect));
+            }
+        }
+    }
+
+    /// Drains all tracked damage rectangles into `out` and clears the tracker.
+    pub fn take_rects(&mut self, out: &mut [DirtyRect; MAX_DIRTY_RECTS]) -> usize {
+        if self.count > 0 {
+            let n = self.count;
+            for i in 0..n {
+                if let Some(r) = self.rects[i].take() {
+                    out[i] = r;
+                }
+            }
+            self.count = 0;
+            self.union = None;
+            n
+        } else if let Some(u) = self.union.take() {
+            out[0] = u;
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Clears all pending damage rectangles.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.union = None;
+        self.rects = [None; MAX_DIRTY_RECTS];
+        self.count = 0;
+    }
+}
+
 enum DirtyStorage<'a> {
-    Owned(Option<DirtyRect>),
-    Shared(&'a mut Option<DirtyRect>),
+    Owned(DirtyTracker),
+    SharedUnion(&'a mut Option<DirtyRect>, DirtyTracker),
+    SharedTracker(&'a mut DirtyTracker),
 }
 
 impl DirtyStorage<'_> {
     #[inline]
-    fn get(&self) -> Option<DirtyRect> {
+    fn union_rect(&self) -> Option<DirtyRect> {
         match self {
-            Self::Owned(d) => *d,
-            Self::Shared(d) => **d,
+            Self::Owned(t) => t.union_rect(),
+            Self::SharedUnion(u, _) => **u,
+            Self::SharedTracker(t) => t.union_rect(),
         }
     }
 
     #[inline]
-    fn slot_mut(&mut self) -> &mut Option<DirtyRect> {
+    fn rect_count(&self) -> usize {
         match self {
-            Self::Owned(d) => d,
-            Self::Shared(d) => d,
+            Self::Owned(t) => t.rect_count(),
+            Self::SharedUnion(u, t) => {
+                if t.count > 0 {
+                    t.count
+                } else if u.is_some() {
+                    1
+                } else {
+                    0
+                }
+            }
+            Self::SharedTracker(t) => t.rect_count(),
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, rect: DirtyRect) {
+        match self {
+            Self::Owned(t) => t.record(rect),
+            Self::SharedUnion(u, t) => {
+                **u = Some(match **u {
+                    Some(prev) => prev.union(rect),
+                    None => rect,
+                });
+                t.record(rect);
+            }
+            Self::SharedTracker(t) => t.record(rect),
+        }
+    }
+
+    #[inline]
+    fn take_union(&mut self) -> Option<DirtyRect> {
+        match self {
+            Self::Owned(t) => {
+                let u = t.union_rect();
+                t.clear();
+                u
+            }
+            Self::SharedUnion(u, t) => {
+                t.clear();
+                u.take()
+            }
+            Self::SharedTracker(t) => {
+                let u = t.union_rect();
+                t.clear();
+                u
+            }
+        }
+    }
+
+    #[inline]
+    fn take_rects(&mut self, out: &mut [DirtyRect; MAX_DIRTY_RECTS]) -> usize {
+        match self {
+            Self::Owned(t) => t.take_rects(out),
+            Self::SharedUnion(u, t) => {
+                let n = t.take_rects(out);
+                if n > 0 {
+                    **u = None;
+                    n
+                } else if let Some(rect) = u.take() {
+                    out[0] = rect;
+                    1
+                } else {
+                    0
+                }
+            }
+            Self::SharedTracker(t) => t.take_rects(out),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        match self {
+            Self::Owned(t) => t.clear(),
+            Self::SharedUnion(u, t) => {
+                **u = None;
+                t.clear();
+            }
+            Self::SharedTracker(t) => t.clear(),
         }
     }
 }
@@ -191,8 +398,6 @@ pub struct Canvas<'a> {
     stride: u32,
     pixels: &'a mut [u32],
     dirty: DirtyStorage<'a>,
-    dirty_rects: [Option<DirtyRect>; MAX_DIRTY_RECTS],
-    dirty_count: usize,
 }
 
 impl<'a> Canvas<'a> {
@@ -207,13 +412,11 @@ impl<'a> Canvas<'a> {
             height: eff_h,
             stride: eff_stride,
             pixels,
-            dirty: DirtyStorage::Owned(None),
-            dirty_rects: [None; MAX_DIRTY_RECTS],
-            dirty_count: 0,
+            dirty: DirtyStorage::Owned(DirtyTracker::new()),
         }
     }
 
-    /// Creates a [`Canvas`] that accumulates dirty-rectangle updates directly into `dirty`.
+    /// Creates a [`Canvas`] that accumulates union dirty-rectangle updates into `dirty`.
     pub fn with_dirty_tracker(
         width: u32,
         height: u32,
@@ -227,9 +430,25 @@ impl<'a> Canvas<'a> {
             height: eff_h,
             stride: eff_stride,
             pixels,
-            dirty: DirtyStorage::Shared(dirty),
-            dirty_rects: [None; MAX_DIRTY_RECTS],
-            dirty_count: 0,
+            dirty: DirtyStorage::SharedUnion(dirty, DirtyTracker::new()),
+        }
+    }
+
+    /// Creates a [`Canvas`] that accumulates multi-rectangle dirty updates directly into `tracker`.
+    pub fn with_dirty_list(
+        width: u32,
+        height: u32,
+        stride: u32,
+        pixels: &'a mut [u32],
+        tracker: &'a mut DirtyTracker,
+    ) -> Self {
+        let (eff_w, eff_h, eff_stride) = Self::clamp_dims(width, height, stride, pixels.len());
+        Self {
+            width: eff_w,
+            height: eff_h,
+            stride: eff_stride,
+            pixels,
+            dirty: DirtyStorage::SharedTracker(tracker),
         }
     }
 
@@ -276,28 +495,20 @@ impl<'a> Canvas<'a> {
     /// Returns the accumulated union dirty bounding rectangle, if any pixels were modified.
     #[inline]
     pub fn dirty_rect(&self) -> Option<DirtyRect> {
-        self.dirty.get()
+        self.dirty.union_rect()
     }
 
     /// Returns the number of tracked disjoint damage rectangles currently queued.
     #[inline]
     pub fn dirty_rect_count(&self) -> usize {
-        if self.dirty_count > 0 {
-            self.dirty_count
-        } else if self.dirty.get().is_some() {
-            1
-        } else {
-            0
-        }
+        self.dirty.rect_count()
     }
 
     /// Takes and clears the accumulated union dirty bounding rectangle (and clears the
     /// multi-rectangle damage list).
     #[inline]
     pub fn take_dirty_rect(&mut self) -> Option<DirtyRect> {
-        self.dirty_count = 0;
-        self.dirty_rects = [None; MAX_DIRTY_RECTS];
-        self.dirty.slot_mut().take()
+        self.dirty.take_union()
     }
 
     /// Backward-compatible alias for [`Self::take_dirty_rect`], returning the union bounding
@@ -310,31 +521,13 @@ impl<'a> Canvas<'a> {
     /// Drains up to [`MAX_DIRTY_RECTS`] individual damage rectangles into `out`, returning the
     /// count written and clearing all accumulated dirty state.
     pub fn take_dirty_rects(&mut self, out: &mut [DirtyRect; MAX_DIRTY_RECTS]) -> usize {
-        let count = if self.dirty_count > 0 {
-            let n = self.dirty_count;
-            for i in 0..n {
-                if let Some(r) = self.dirty_rects[i].take() {
-                    out[i] = r;
-                }
-            }
-            self.dirty_count = 0;
-            *self.dirty.slot_mut() = None;
-            n
-        } else if let Some(union_rect) = self.dirty.slot_mut().take() {
-            out[0] = union_rect;
-            1
-        } else {
-            0
-        };
-        count
+        self.dirty.take_rects(out)
     }
 
     /// Clears all accumulated dirty tracking without modifying pixels.
     #[inline]
     pub fn clear_dirty(&mut self) {
-        self.dirty_count = 0;
-        self.dirty_rects = [None; MAX_DIRTY_RECTS];
-        *self.dirty.slot_mut() = None;
+        self.dirty.clear();
     }
 
     /// Clips `(x, y, w, h)` to the canvas bounds and merges it into the dirty tracker.
@@ -359,58 +552,8 @@ impl<'a> Canvas<'a> {
     }
 
     fn record_clipped_dirty(&mut self, x: u32, y: u32, w: u32, h: u32) {
-        let Some(mut rect) = DirtyRect::new(x, y, w, h) else {
-            return;
-        };
-
-        // Always update the union dirty bounding box.
-        let slot = self.dirty.slot_mut();
-        *slot = Some(match *slot {
-            Some(prev) => prev.union(rect),
-            None => rect,
-        });
-
-        // Coalesce `rect` with any overlapping or flush-adjacent tracked rectangles.
-        loop {
-            let mut merged_any = false;
-            let mut i = 0;
-            while i < self.dirty_count {
-                if let Some(existing) = self.dirty_rects[i] {
-                    if existing.can_coalesce_with(rect) {
-                        rect = existing.union(rect);
-                        self.dirty_count -= 1;
-                        self.dirty_rects[i] = self.dirty_rects[self.dirty_count];
-                        self.dirty_rects[self.dirty_count] = None;
-                        merged_any = true;
-                        continue;
-                    }
-                }
-                i += 1;
-            }
-            if !merged_any {
-                break;
-            }
-        }
-
-        if self.dirty_count < MAX_DIRTY_RECTS {
-            self.dirty_rects[self.dirty_count] = Some(rect);
-            self.dirty_count += 1;
-        } else {
-            // Overflow: merge into the slot producing the smallest bounding-box area growth.
-            let mut best_idx = 0usize;
-            let mut best_growth = u64::MAX;
-            for i in 0..MAX_DIRTY_RECTS {
-                if let Some(existing) = self.dirty_rects[i] {
-                    let growth = existing.union(rect).area().saturating_sub(existing.area());
-                    if growth < best_growth {
-                        best_growth = growth;
-                        best_idx = i;
-                    }
-                }
-            }
-            if let Some(existing) = self.dirty_rects[best_idx] {
-                self.dirty_rects[best_idx] = Some(existing.union(rect));
-            }
+        if let Some(rect) = DirtyRect::new(x, y, w, h) {
+            self.dirty.record(rect);
         }
     }
 

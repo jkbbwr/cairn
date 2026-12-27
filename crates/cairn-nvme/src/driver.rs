@@ -391,7 +391,6 @@ impl NvmeQueuePair {
     /// # Safety
     /// Queue pointers must remain valid for the lifetime of the queue.
     pub unsafe fn poll_cqe(&mut self) -> Option<NvmeCqe> {
-        dma_rmb();
         let slot = self.cq_head as usize;
         let cqe = unsafe { ptr::read_volatile(self.cq_va.add(slot)) };
         if cqe.phase() != self.cq_phase {
@@ -1099,10 +1098,11 @@ impl NvmeDriver {
 
             unsafe {
                 self.raw_read_blocks_to_dma(lba, chunk_blocks as u16, 0)?;
-                let src = self.dma_va.add(DATA_BUF0_OFF);
-                for (i, b) in buf[offset..offset + chunk_bytes].iter_mut().enumerate() {
-                    *b = ptr::read_volatile(src.add(i));
-                }
+                ptr::copy_nonoverlapping(
+                    self.dma_va.add(DATA_BUF0_OFF),
+                    buf.as_mut_ptr().add(offset),
+                    chunk_bytes,
+                );
             }
 
             lba += chunk_blocks as u64;
@@ -1143,10 +1143,11 @@ impl NvmeDriver {
             let chunk_bytes = chunk_blocks * lba_size;
 
             unsafe {
-                let dst = self.dma_va.add(DATA_BUF0_OFF);
-                for (i, &b) in buf[offset..offset + chunk_bytes].iter().enumerate() {
-                    ptr::write_volatile(dst.add(i), b);
-                }
+                ptr::copy_nonoverlapping(
+                    buf.as_ptr().add(offset),
+                    self.dma_va.add(DATA_BUF0_OFF),
+                    chunk_bytes,
+                );
                 self.raw_write_blocks_from_dma(lba, chunk_blocks as u16, 0)?;
             }
 
@@ -1173,10 +1174,11 @@ impl NvmeDriver {
 
         unsafe {
             self.raw_read_blocks_to_dma(native_lba, 1, 0)?;
-            let src = self.dma_va.add(DATA_BUF0_OFF + sub_off);
-            for (i, b) in buf.iter_mut().enumerate() {
-                *b = ptr::read_volatile(src.add(i));
-            }
+            ptr::copy_nonoverlapping(
+                self.dma_va.add(DATA_BUF0_OFF + sub_off),
+                buf.as_mut_ptr(),
+                SECTOR_SIZE,
+            );
         }
         Ok(())
     }
@@ -1200,10 +1202,11 @@ impl NvmeDriver {
                 // Read-modify-write for native LBA sizes larger than 512 bytes (e.g. 4096B).
                 self.raw_read_blocks_to_dma(native_lba, 1, 0)?;
             }
-            let dst = self.dma_va.add(DATA_BUF0_OFF + sub_off);
-            for (i, &b) in buf.iter().enumerate() {
-                ptr::write_volatile(dst.add(i), b);
-            }
+            ptr::copy_nonoverlapping(
+                buf.as_ptr(),
+                self.dma_va.add(DATA_BUF0_OFF + sub_off),
+                SECTOR_SIZE,
+            );
             self.raw_write_blocks_from_dma(native_lba, 1, 0)?;
         }
         Ok(())
@@ -1371,12 +1374,52 @@ impl BlockReader for NvmeDriver {
     fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
         NvmeDriver::read_sector(self, lba, buf)
     }
+
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), i64> {
+        if (buf.len() % SECTOR_SIZE) != 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let lba_size = self.namespace.lba_size as usize;
+        let sub_sectors = (lba_size / SECTOR_SIZE) as u64;
+        if (lba % sub_sectors) == 0 && (buf.len() % lba_size) == 0 {
+            return self.read_blocks(lba / sub_sectors, buf);
+        }
+        let mut sec = [0u8; SECTOR_SIZE];
+        for (i, chunk) in buf.chunks_exact_mut(SECTOR_SIZE).enumerate() {
+            self.read_sector(lba + i as u64, &mut sec)?;
+            chunk.copy_from_slice(&sec);
+        }
+        Ok(())
+    }
 }
 
 impl BlockDevice for NvmeDriver {
     #[inline]
     fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
         NvmeDriver::write_sector(self, lba, buf)
+    }
+
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), i64> {
+        if (buf.len() % SECTOR_SIZE) != 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let lba_size = self.namespace.lba_size as usize;
+        let sub_sectors = (lba_size / SECTOR_SIZE) as u64;
+        if (lba % sub_sectors) == 0 && (buf.len() % lba_size) == 0 {
+            return self.write_blocks(lba / sub_sectors, buf);
+        }
+        let mut sec = [0u8; SECTOR_SIZE];
+        for (i, chunk) in buf.chunks_exact(SECTOR_SIZE).enumerate() {
+            sec.copy_from_slice(chunk);
+            self.write_sector(lba + i as u64, &sec)?;
+        }
+        Ok(())
     }
 
     #[inline]

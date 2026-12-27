@@ -343,7 +343,6 @@ impl<const N: usize> SplitVirtqueue<N> {
     pub unsafe fn push_avail_staged(&mut self, desc_head: u16) {
         let slot = (self.next_avail_idx as usize) % N;
         unsafe {
-            ptr::write_volatile(ptr::addr_of_mut!((*self.avail).flags), 0u16);
             ptr::write_volatile(ptr::addr_of_mut!((*self.avail).ring[slot]), desc_head);
         }
         self.next_avail_idx = self.next_avail_idx.wrapping_add(1);
@@ -408,7 +407,6 @@ impl<const N: usize> SplitVirtqueue<N> {
     /// `used` must point to the device-updated used ring in DMA memory.
     #[inline]
     pub unsafe fn poll_used(&mut self) -> Option<VirtqUsedElem> {
-        dma_rmb();
         let cur_used = unsafe { ptr::read_volatile(ptr::addr_of!((*self.used).idx)) };
         if cur_used == self.last_used_idx {
             return None;

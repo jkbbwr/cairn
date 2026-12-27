@@ -37,6 +37,26 @@ pub trait BlockDevice: BlockReader {
     /// Writes a single 512-byte sector at logical block address `lba`.
     fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64>;
 
+    /// Writes one or more contiguous 512-byte sectors starting at `lba` from `buf`.
+    ///
+    /// `buf.len()` must be a multiple of [`SECTOR_SIZE`]. Implementations backed by
+    /// DMA-capable hardware drivers (e.g. `VirtioBlkDriver`, `NvmeDriver`) should override
+    /// this to issue batched multi-sector commands instead of 512B sector-at-a-time I/O.
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), i64> {
+        if (buf.len() % SECTOR_SIZE) != 0 {
+            return Err(cairn_abi::errno::ERR_INVAL);
+        }
+        let mut sec = [0u8; SECTOR_SIZE];
+        for (i, chunk) in buf.chunks_exact(SECTOR_SIZE).enumerate() {
+            let cur_lba = lba
+                .checked_add(i as u64)
+                .ok_or(cairn_abi::errno::ERR_OVERFLOW)?;
+            sec.copy_from_slice(chunk);
+            self.write_sector(cur_lba, &sec)?;
+        }
+        Ok(())
+    }
+
     /// Flushes any volatile device write caches to stable storage.
     fn flush(&mut self) -> Result<(), i64> {
         Ok(())

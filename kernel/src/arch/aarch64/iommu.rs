@@ -777,7 +777,6 @@ impl ArmSmmuV3 {
             slot.write_volatile(0);
         }
         dsb_ishst();
-        self.sync_iotlb(domain_id);
         Ok(old_phys)
     }
 

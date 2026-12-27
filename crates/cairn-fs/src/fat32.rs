@@ -414,6 +414,9 @@ pub struct Fat32Volume<B: BlockDevice> {
     blk: B,
     bpb: Fat32Bpb,
     next_free_hint: u32,
+    /// Single-sector write-through cache for the active FAT table (`lba -> 512B sector`).
+    fat_cache_lba: Option<u64>,
+    fat_cache_buf: [u8; SECTOR_SIZE],
 }
 
 impl<B: BlockDevice> Fat32Volume<B> {
@@ -447,6 +450,8 @@ impl<B: BlockDevice> Fat32Volume<B> {
                         blk,
                         bpb,
                         next_free_hint: hint,
+                        fat_cache_lba: None,
+                        fat_cache_buf: [0u8; SECTOR_SIZE],
                     });
                 }
             }
@@ -459,6 +464,8 @@ impl<B: BlockDevice> Fat32Volume<B> {
             blk,
             bpb,
             next_free_hint: hint,
+            fat_cache_lba: None,
+            fat_cache_buf: [0u8; SECTOR_SIZE],
         })
     }
 
@@ -568,9 +575,11 @@ impl<B: BlockDevice> Fat32Volume<B> {
             + active_fat * (self.bpb.fat_size_sectors as u64)
             + sec_idx;
 
-        let mut sec = [0u8; SECTOR_SIZE];
-        self.blk.read_sector(lba, &mut sec)?;
-        Ok(read_u32_le(&sec, in_sec) & FAT32_MASK)
+        if self.fat_cache_lba != Some(lba) {
+            self.blk.read_sector(lba, &mut self.fat_cache_buf)?;
+            self.fat_cache_lba = Some(lba);
+        }
+        Ok(read_u32_le(&self.fat_cache_buf, in_sec) & FAT32_MASK)
     }
 
     fn write_fat_entry(&mut self, cluster: u32, value: u32) -> Result<(), i64> {
@@ -592,12 +601,20 @@ impl<B: BlockDevice> Fat32Volume<B> {
             let lba = self.bpb.fat_start_lba
                 + (fat_idx as u64) * (self.bpb.fat_size_sectors as u64)
                 + sec_idx;
-            self.blk.read_sector(lba, &mut sec)?;
+            if self.fat_cache_lba == Some(lba) {
+                sec = self.fat_cache_buf;
+            } else {
+                self.blk.read_sector(lba, &mut sec)?;
+            }
             let old = read_u32_le(&sec, in_sec);
             // Preserve the top 4 reserved bits per FAT32 specification.
             let merged = (old & !FAT32_MASK) | (value & FAT32_MASK);
             write_u32_le(&mut sec, in_sec, merged);
             self.blk.write_sector(lba, &sec)?;
+            if self.fat_cache_lba == Some(lba) || fat_idx == 0 {
+                self.fat_cache_buf = sec;
+                self.fat_cache_lba = Some(lba);
+            }
         }
         Ok(())
     }
@@ -682,12 +699,7 @@ impl<B: BlockDevice> Fat32Volume<B> {
             return Err(errno::ERR_INVAL);
         }
         let base_lba = self.bpb.cluster_to_lba(cluster)?;
-        let mut sec = [0u8; SECTOR_SIZE];
-        for s in 0..self.bpb.sectors_per_cluster as usize {
-            self.blk.read_sector(base_lba + s as u64, &mut sec)?;
-            dst[s * SECTOR_SIZE..(s + 1) * SECTOR_SIZE].copy_from_slice(&sec);
-        }
-        Ok(())
+        self.blk.read_sectors(base_lba, dst)
     }
 
     fn write_cluster(&mut self, cluster: u32, src: &[u8]) -> Result<(), i64> {
@@ -696,12 +708,7 @@ impl<B: BlockDevice> Fat32Volume<B> {
             return Err(errno::ERR_INVAL);
         }
         let base_lba = self.bpb.cluster_to_lba(cluster)?;
-        let mut sec = [0u8; SECTOR_SIZE];
-        for s in 0..self.bpb.sectors_per_cluster as usize {
-            sec.copy_from_slice(&src[s * SECTOR_SIZE..(s + 1) * SECTOR_SIZE]);
-            self.blk.write_sector(base_lba + s as u64, &sec)?;
-        }
-        Ok(())
+        self.blk.write_sectors(base_lba, src)
     }
 
     /// Reads the 32-byte directory slot at index `slot_idx` within `chain`.

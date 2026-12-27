@@ -172,9 +172,11 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         _ => RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 1),
     }
 
-    unsafe {
-        ptr::write_volatile(DMA_VA as *mut u64, 0);
-        ptr::write_volatile((DMA_VA + PAGE_SIZE as u64) as *mut u64, 0);
+    let dma_pages = (DMA_LEN as usize) / PAGE_SIZE;
+    for page in 0..dma_pages {
+        unsafe {
+            ptr::write_volatile((DMA_VA + (page * PAGE_SIZE) as u64) as *mut u64, 0);
+        }
     }
 
     server.run_loop::<DEFAULT_MAX_BATCH, BlkState>(

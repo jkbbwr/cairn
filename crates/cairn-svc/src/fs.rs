@@ -1052,6 +1052,11 @@ pub struct FsRouter {
     mount_meta: Vec<MountInfo>,
     caps: DirCapTable,
     staged_writes: BTreeMap<u64, StagedWrite>,
+    /// Single-entry streaming read cache `(cap_id, rel_path, bytes)` for `READ_CHUNK`.
+    /// Eliminates O(N^2) full-file re-reads across sequential 4 KiB slab chunks while
+    /// re-reading on `offset == 0` (so external host/9P changes are always observed)
+    /// and invalidating on any local mutation, unmount, or sync.
+    last_read_cache: Option<(u32, String, Vec<u8>)>,
     next_stage_id: u64,
     requests_served: u64,
 }
@@ -1070,6 +1075,7 @@ impl FsRouter {
             mount_meta: Vec::new(),
             caps: DirCapTable::new(),
             staged_writes: BTreeMap::new(),
+            last_read_cache: None,
             next_stage_id: 1,
             requests_served: 0,
         }
@@ -1099,6 +1105,7 @@ impl FsRouter {
     /// any in-flight staged writes targeting revoked handles.
     pub fn umount(&mut self, mount_point: &str) -> Result<Box<dyn MountFs>, i64> {
         let prefix = canonicalize_mount_point(mount_point)?;
+        self.last_read_cache = None;
         let fs = self.mounts.unmount(&prefix)?;
         self.mount_meta.retain(|m| m.mount_point != prefix);
         let revoked = self.caps.revoke_under_mount(&prefix);
@@ -1261,19 +1268,36 @@ impl FsRouter {
         max_len: usize,
     ) -> Result<(Vec<u8>, u64), i64> {
         let cap = self.effective_cap(cap_id, rel_path)?;
-        let full = self.mounts.read_file(&cap, rel_path)?;
+        let cache_hit = offset > 0
+            && matches!(
+                self.last_read_cache.as_ref(),
+                Some((cid, p, _)) if *cid == cap_id && p == rel_path
+            );
+        if !cache_hit {
+            let full = self.mounts.read_file(&cap, rel_path)?;
+            self.last_read_cache = Some((cap_id, rel_path.to_string(), full));
+        }
+        let Some((_, _, full)) = self.last_read_cache.as_ref() else {
+            return Err(errno::ERR_INVAL);
+        };
         let total_size = full.len() as u64;
         let off = usize::try_from(offset).unwrap_or(full.len());
         if off >= full.len() || max_len == 0 {
             return Ok((Vec::new(), total_size));
         }
         let end = off.saturating_add(max_len).min(full.len());
-        Ok((full[off..end].to_vec(), total_size))
+        let chunk = full[off..end].to_vec();
+        if end >= full.len() {
+            // Reached EOF: release cached full file buffer immediately to keep heap lean.
+            self.last_read_cache = None;
+        }
+        Ok((chunk, total_size))
     }
 
     /// Writes `data` to `(cap_id, rel_path)`.
     pub fn write_file(&mut self, cap_id: u32, rel_path: &str, data: &[u8]) -> Result<(), i64> {
         let cap = self.effective_cap(cap_id, rel_path)?;
+        self.last_read_cache = None;
         self.mounts.write_file(&cap, rel_path, data)
     }
 
@@ -1301,14 +1325,13 @@ impl FsRouter {
 
         let stage_id = self.next_stage_id;
         self.next_stage_id = self.next_stage_id.wrapping_add(1).max(1);
-        let initial_cap = expected_len.min(64 * 1024);
         self.staged_writes.insert(
             stage_id,
             StagedWrite {
                 dir_cap_id: cap_id,
                 rel_path: rel_path.to_string(),
                 expected_len,
-                data: Vec::with_capacity(initial_cap),
+                data: Vec::with_capacity(expected_len),
             },
         );
         Ok(stage_id)
@@ -1359,6 +1382,7 @@ impl FsRouter {
         }
         let cap = self.effective_cap(staged.dir_cap_id, &staged.rel_path)?;
         let len = staged.data.len();
+        self.last_read_cache = None;
         self.mounts
             .write_file(&cap, &staged.rel_path, &staged.data)?;
         Ok(len)
@@ -1367,12 +1391,14 @@ impl FsRouter {
     /// Creates a directory at `(cap_id, rel_path)`.
     pub fn mkdir(&mut self, cap_id: u32, rel_path: &str) -> Result<(), i64> {
         let cap = self.effective_cap(cap_id, rel_path)?;
+        self.last_read_cache = None;
         self.mounts.mkdir(&cap, rel_path)
     }
 
     /// Removes a file or empty directory at `(cap_id, rel_path)`.
     pub fn remove(&mut self, cap_id: u32, rel_path: &str) -> Result<(), i64> {
         let cap = self.effective_cap(cap_id, rel_path)?;
+        self.last_read_cache = None;
         self.mounts.remove(&cap, rel_path)
     }
 
@@ -1382,11 +1408,13 @@ impl FsRouter {
         let cap_new = self.effective_cap(cap_id, new_rel)?;
         let eff_rights = cap_old.rights().intersection(cap_new.rights());
         let cap = DirCap::from_mount(cap_old.mount(), cap_old.subpath(), eff_rights)?;
+        self.last_read_cache = None;
         self.mounts.rename(&cap, old_rel, new_rel)
     }
 
     /// Synchronizes the mount backing `cap_id`, or all mounts when `cap_id == 0` and `is_admin`.
     pub fn sync(&mut self, cap_id: u32, is_admin: bool) -> Result<(), i64> {
+        self.last_read_cache = None;
         if cap_id == 0 {
             if !is_admin {
                 return Err(errno::ERR_PERM);
@@ -1399,6 +1427,7 @@ impl FsRouter {
 
     /// Synchronizes every mounted filesystem (used on clean service shutdown).
     pub fn sync_all(&mut self) -> Result<(), i64> {
+        self.last_read_cache = None;
         self.mounts.sync_all()
     }
 

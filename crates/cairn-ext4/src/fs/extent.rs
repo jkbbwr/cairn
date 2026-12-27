@@ -445,16 +445,13 @@ impl<B: BlockDevice> Ext4Volume<B> {
             for mut leaf in leaves {
                 let len = leaf.block_len();
                 if leaf.ee_block >= keep_blocks {
-                    for i in 0..len {
-                        self.free_block(leaf.start_phys() + (i as u64))?;
-                        freed += 1;
-                    }
+                    self.free_block_range(leaf.start_phys(), len as u64)?;
+                    freed += len as u64;
                 } else if leaf.ee_block.saturating_add(len) > keep_blocks {
                     let new_len = keep_blocks - leaf.ee_block;
-                    for i in new_len..len {
-                        self.free_block(leaf.start_phys() + (i as u64))?;
-                        freed += 1;
-                    }
+                    let drop_len = (len - new_len) as u64;
+                    self.free_block_range(leaf.start_phys() + (new_len as u64), drop_len)?;
+                    freed += drop_len;
                     leaf.ee_len = if leaf.is_unwritten() {
                         (new_len as u16) + EXT4_MAX_INIT_EXTENT_LEN
                     } else {
