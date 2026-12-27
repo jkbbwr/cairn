@@ -510,61 +510,101 @@ impl<D: NetDevice> NetStack<D> {
     }
 
     pub(super) fn tcp_retransmit_tick(&mut self) {
+        if let Some(ms) = self.monotonic_ms {
+            if self.last_retransmit_ms == Some(ms) {
+                return;
+            }
+            self.last_retransmit_ms = Some(ms);
+        }
         let now = self.now_tcp_ticks();
         let tw_dur = self.tcp_time_wait_duration();
         let mut to_resend: Vec<([u8; 6], Ipv4Addr, u16, u16, u32, u32, u8, u16, Vec<u8>)> =
             Vec::new();
 
-        for slot in &mut self.tcp_conns {
-            let Some(conn) = slot.as_mut() else {
-                continue;
-            };
-            if conn.state == TcpState::TimeWait {
-                if conn.time_wait_expired(now, tw_dur) {
-                    conn.state = TcpState::Closed;
-                    conn.time_wait_since = None;
-                    conn.tx_unacked.clear();
-                    conn.ooo_buf.clear();
-                    conn.ooo_bytes = 0;
-                    conn.rx_buf.clear();
-                }
-                continue;
-            }
-            if conn.state == TcpState::Closed {
-                continue;
-            }
-            let rcv_wnd = conn.rcv_wnd();
-            let max_rto = conn.rtt.max_rto();
-            let mut timed_out = false;
-            if let Some(seg) = conn.tx_unacked.front_mut() {
-                if now.saturating_sub(seg.last_tx_at) >= seg.rto {
-                    if seg.retries >= TCP_MAX_RETRIES {
+        for idx in 0..self.tcp_conns.len() {
+            let mut reclaim_key: Option<(u16, u32, u16)> = None;
+            {
+                let Some(conn) = self.tcp_conns[idx].as_mut() else {
+                    continue;
+                };
+                if conn.state == TcpState::TimeWait {
+                    if conn.time_wait_expired(now, tw_dur) {
                         conn.state = TcpState::Closed;
+                        conn.time_wait_since = None;
                         conn.tx_unacked.clear();
                         conn.ooo_buf.clear();
                         conn.ooo_bytes = 0;
+                        conn.rx_buf.clear();
+                        reclaim_key = Some((
+                            conn.local_port,
+                            conn.remote_ip.to_u32(),
+                            conn.remote_port,
+                        ));
+                    }
+                    if reclaim_key.is_none() {
                         continue;
                     }
-                    seg.last_tx_at = now;
-                    seg.retries += 1;
-                    seg.rto = seg.rto.saturating_mul(2).min(max_rto);
-                    timed_out = true;
-                    to_resend.push((
-                        conn.remote_mac,
-                        conn.remote_ip,
-                        conn.local_port,
-                        conn.remote_port,
-                        seg.seq,
-                        conn.rcv_nxt,
-                        seg.flags,
-                        rcv_wnd,
-                        seg.payload.clone(),
-                    ));
+                } else if conn.state == TcpState::Closed {
+                    continue;
+                } else {
+                    let rcv_wnd = conn.rcv_wnd();
+                    let max_rto = conn.rtt.max_rto();
+                    let mut timed_out = false;
+                    if let Some(seg) = conn.tx_unacked.front_mut() {
+                        if now.saturating_sub(seg.last_tx_at) >= seg.rto {
+                            if seg.retries >= TCP_MAX_RETRIES {
+                                conn.state = TcpState::Closed;
+                                conn.tx_unacked.clear();
+                                conn.ooo_buf.clear();
+                                conn.ooo_bytes = 0;
+                                continue;
+                            }
+                            seg.last_tx_at = now;
+                            seg.retries += 1;
+                            seg.rto = seg.rto.saturating_mul(2).min(max_rto);
+                            timed_out = true;
+                            to_resend.push((
+                                conn.remote_mac,
+                                conn.remote_ip,
+                                conn.local_port,
+                                conn.remote_port,
+                                seg.seq,
+                                conn.rcv_nxt,
+                                seg.flags,
+                                rcv_wnd,
+                                seg.payload.clone(),
+                            ));
+                        }
+                    }
+                    if timed_out {
+                        conn.rtt.backoff();
+                    }
+                    continue;
                 }
             }
-            if timed_out {
-                conn.rtt.backoff();
+            if let Some(key) = reclaim_key {
+                if self.tcp_index.get(&key) == Some(&idx) {
+                    self.tcp_index.remove(&key);
+                }
+                if self.tcp_conns.len() > 64 {
+                    self.tcp_conns[idx] = None;
+                }
+                self.tcp_free_slots.push(idx);
             }
+        }
+
+        // Compact trailing empty/closed slots when high-water bursts finish so future timer ticks stay O(active).
+        if self.tcp_conns.len() > 64 {
+            while self.tcp_conns.len() > 64
+                && self
+                    .tcp_conns
+                    .last()
+                    .is_some_and(|s| s.as_ref().is_none_or(|c| c.state == TcpState::Closed))
+            {
+                self.tcp_conns.pop();
+            }
+            let new_len = self.tcp_conns.len();
+            self.tcp_free_slots.retain(|&i| i < new_len);
         }
 
         for (mac, ip, sport, dport, seq, ack, flags, window, payload) in to_resend {
@@ -572,21 +612,38 @@ impl<D: NetDevice> NetStack<D> {
         }
     }
 
-    /// Allocates a slot in `tcp_conns`, reclaiming empty (`None`), `TcpState::Closed`,
-    /// or expired `TcpState::TimeWait` slots before growing the table.
+    /// Allocates a slot in `tcp_conns` in O(1) amortized time, reclaiming empty (`None`),
+    /// `TcpState::Closed`, or expired `TcpState::TimeWait` slots before growing the table.
     fn alloc_tcp_slot(&mut self, conn: TcpConn) -> usize {
+        let key = (conn.local_port, conn.remote_ip.to_u32(), conn.remote_port);
+
+        while let Some(idx) = self.tcp_free_slots.pop() {
+            if let Some(slot) = self.tcp_conns.get_mut(idx) {
+                if slot.is_none() {
+                    *slot = Some(conn);
+                    self.tcp_index.insert(key, idx);
+                    return idx;
+                }
+                if let Some(existing) = slot.as_ref()
+                    && existing.state == TcpState::Closed
+                {
+                    let old_key = (
+                        existing.local_port,
+                        existing.remote_ip.to_u32(),
+                        existing.remote_port,
+                    );
+                    if self.tcp_index.get(&old_key) == Some(&idx) {
+                        self.tcp_index.remove(&old_key);
+                    }
+                    *slot = Some(conn);
+                    self.tcp_index.insert(key, idx);
+                    return idx;
+                }
+            }
+        }
+
         let now = self.now_tcp_ticks();
         let tw_dur = self.tcp_time_wait_duration();
-
-        if let Some((idx, slot)) = self
-            .tcp_conns
-            .iter_mut()
-            .enumerate()
-            .find(|(_, s)| s.is_none())
-        {
-            *slot = Some(conn);
-            return idx;
-        }
 
         if let Some((idx, slot)) = self.tcp_conns.iter_mut().enumerate().find(|(_, s)| {
             let Some(existing) = s.as_ref() else {
@@ -594,12 +651,24 @@ impl<D: NetDevice> NetStack<D> {
             };
             existing.state == TcpState::Closed || existing.time_wait_expired(now, tw_dur)
         }) {
+            if let Some(existing) = slot.as_ref() {
+                let old_key = (
+                    existing.local_port,
+                    existing.remote_ip.to_u32(),
+                    existing.remote_port,
+                );
+                if self.tcp_index.get(&old_key) == Some(&idx) {
+                    self.tcp_index.remove(&old_key);
+                }
+            }
             *slot = Some(conn);
+            self.tcp_index.insert(key, idx);
             return idx;
         }
 
         let idx = self.tcp_conns.len();
         self.tcp_conns.push(Some(conn));
+        self.tcp_index.insert(key, idx);
         idx
     }
 
@@ -613,19 +682,17 @@ impl<D: NetDevice> NetStack<D> {
         let now = self.now_tcp_ticks();
         let tw_dur = self.tcp_time_wait_duration();
 
-        // Find an existing matching 4-tuple connection (ignoring Closed & expired TimeWait).
-        let matching_id = self.tcp_conns.iter().enumerate().find_map(|(id, slot)| {
-            let c = slot.as_ref()?;
-            if c.state != TcpState::Closed
+        // O(log N) 4-tuple lookup (ignoring Closed & expired TimeWait).
+        let lookup_key = (tcp.dst_port, src_ip.to_u32(), tcp.src_port);
+        let matching_id = self.tcp_index.get(&lookup_key).copied().filter(|&id| {
+            let Some(c) = self.tcp_conns.get(id).and_then(|s| s.as_ref()) else {
+                return false;
+            };
+            c.state != TcpState::Closed
                 && !c.time_wait_expired(now, tw_dur)
                 && c.local_port == tcp.dst_port
                 && c.remote_ip == src_ip
                 && c.remote_port == tcp.src_port
-            {
-                Some(id)
-            } else {
-                None
-            }
         });
 
         let Some(conn_id) = matching_id else {
@@ -681,6 +748,8 @@ impl<D: NetDevice> NetStack<D> {
         };
 
         let mut reply: Option<TcpControlReply> = None;
+        let mut newly_acceptable: Option<(u16, usize)> = None;
+        let mut newly_closed = false;
 
         if let Some(conn) = self.tcp_conns[conn_id].as_mut() {
             if (tcp.flags & TCP_RST) != 0 {
@@ -722,7 +791,15 @@ impl<D: NetDevice> NetStack<D> {
                         }
                     }
                 }
-                if let Some(r) = reply {
+                if newly_closed {
+            self.tcp_free_slots.push(conn_id);
+        }
+
+        if let Some(item) = newly_acceptable {
+            self.tcp_accept_queue.push_back(item);
+        }
+
+        if let Some(r) = reply {
                     let _ = self.send_tcp_segment(
                         r.dst_mac,
                         r.dst_ip,
@@ -788,6 +865,9 @@ impl<D: NetDevice> NetStack<D> {
                             conn.rtt.update(now.saturating_sub(sent_at));
                         }
                         conn.state = TcpState::Established;
+                        if !conn.accepted {
+                            newly_acceptable = Some((conn.local_port, conn_id));
+                        }
                         // Fall through to handle any piggybacked payload within receive window.
                         if !payload.is_empty() && tcp.seq == conn.rcv_nxt {
                             conn.accept_in_order_bytes(payload);
@@ -877,6 +957,7 @@ impl<D: NetDevice> NetStack<D> {
                     if (tcp.flags & TCP_ACK) != 0 && conn.snd_una == conn.snd_nxt {
                         conn.state = TcpState::Closed;
                         conn.tx_unacked.clear();
+                        newly_closed = true;
                     }
                 }
                 TcpState::TimeWait => {
@@ -897,6 +978,14 @@ impl<D: NetDevice> NetStack<D> {
                 }
                 TcpState::CloseWait | TcpState::Closed => {}
             }
+        }
+
+        if newly_closed {
+            self.tcp_free_slots.push(conn_id);
+        }
+
+        if let Some(item) = newly_acceptable {
+            self.tcp_accept_queue.push_back(item);
         }
 
         if let Some(r) = reply {
@@ -923,8 +1012,14 @@ impl<D: NetDevice> NetStack<D> {
 
     /// Accepts an established incoming TCP connection on `port`, returning its `conn_id`.
     pub fn tcp_accept(&mut self, port: u16) -> Option<usize> {
-        for (id, slot) in self.tcp_conns.iter_mut().enumerate() {
-            if let Some(conn) = slot.as_mut()
+        let qlen = self.tcp_accept_queue.len();
+        for _ in 0..qlen {
+            let (qport, id) = self.tcp_accept_queue.pop_front()?;
+            if qport != port {
+                self.tcp_accept_queue.push_back((qport, id));
+                continue;
+            }
+            if let Some(conn) = self.tcp_conns.get_mut(id).and_then(|s| s.as_mut())
                 && !conn.accepted
                 && conn.local_port == port
                 && matches!(conn.state, TcpState::Established | TcpState::CloseWait)
@@ -1040,6 +1135,7 @@ impl<D: NetDevice> NetStack<D> {
             if let Some(c) = self.tcp_conns[cli_id].as_mut() {
                 c.loopback_peer = Some(srv_id);
             }
+            self.tcp_accept_queue.push_back((dst_port, srv_id));
             return Ok(cli_id);
         }
 
@@ -1306,12 +1402,16 @@ impl<D: NetDevice> NetStack<D> {
             }
         };
         if let Some(peer_id) = loopback_peer {
+            self.tcp_free_slots.push(conn_id);
             if let Some(peer) = self.tcp_conns.get_mut(peer_id).and_then(|s| s.as_mut()) {
                 if peer.loopback_peer == Some(conn_id) {
                     peer.loopback_peer = None;
                     peer.state = match peer.state {
                         TcpState::Established => TcpState::CloseWait,
-                        _ => TcpState::Closed,
+                        _ => {
+                            self.tcp_free_slots.push(peer_id);
+                            TcpState::Closed
+                        }
                     };
                 }
             }

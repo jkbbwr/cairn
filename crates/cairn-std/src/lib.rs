@@ -31,6 +31,7 @@ pub mod cap;
 pub mod channel;
 pub mod elf;
 pub mod executor;
+mod mem_fast;
 pub mod slab;
 pub mod tar;
 

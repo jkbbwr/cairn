@@ -40,8 +40,9 @@ const MAX_PENDING_CQES: usize = 64;
 #[cfg(not(feature = "alloc"))]
 const MAX_PENDING_CQES_NO_ALLOC: usize = 16;
 
-/// Short user-space spin iterations before yielding/parking on cross-core SPSC replies.
-const CLIENT_SPIN_ITERS: u32 = 128;
+/// Short user-space spin iterations before yielding/parking on cross-core SPSC replies
+/// (~8 us on Apple Silicon HVF, eliminating kernel yield traps during 16-32 KiB slab IPCs).
+const CLIENT_SPIN_ITERS: u32 = 8192;
 
 /// Short user-space spin iterations in [`RpcServer::run_loop`] before arming Dekker idle park.
 const SERVER_SPIN_ITERS: u32 = 64;

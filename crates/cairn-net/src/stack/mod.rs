@@ -8,7 +8,7 @@ mod udp_dns;
 #[cfg(test)]
 mod tests;
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -54,12 +54,16 @@ pub struct NetStack<D: NetDevice> {
     isn_counter: u64,
     poll_ticks: u64,
     monotonic_ms: Option<u64>,
+    last_retransmit_ms: Option<u64>,
     wall_clock_unix_secs: u64,
     icmp_replies: VecDeque<(Ipv4Addr, u16, u16)>,
     udp_inbox: VecDeque<UdpDatagram>,
     loopback_rx: VecDeque<Vec<u8>>,
     tcp_listeners: Vec<u16>,
     tcp_conns: Vec<Option<TcpConn>>,
+    tcp_index: BTreeMap<(u16, u32, u16), usize>,
+    tcp_free_slots: Vec<usize>,
+    tcp_accept_queue: VecDeque<(u16, usize)>,
 }
 
 impl<D: NetDevice> NetStack<D> {
@@ -92,12 +96,16 @@ impl<D: NetDevice> NetStack<D> {
             isn_counter: 0,
             poll_ticks: 0,
             monotonic_ms: None,
+            last_retransmit_ms: None,
             wall_clock_unix_secs: DEFAULT_WALL_CLOCK_UNIX_SECS,
             icmp_replies: VecDeque::new(),
             udp_inbox: VecDeque::new(),
             loopback_rx: VecDeque::new(),
             tcp_listeners: Vec::new(),
             tcp_conns: Vec::new(),
+            tcp_index: BTreeMap::new(),
+            tcp_free_slots: Vec::new(),
+            tcp_accept_queue: VecDeque::new(),
         }
     }
 

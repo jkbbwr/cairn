@@ -550,7 +550,9 @@ mod bare_metal {
     }
 
     /// Freestanding `memcpy` (non-overlapping).
-    /// Uses volatile byte accesses so LLVM never lowers the loop into a recursive `memcpy` call.
+    /// On bare-metal `aarch64`, `cairn-std` provides the ARMv8 NEON implementation.
+    /// Uses volatile byte accesses on other arches so LLVM never lowers the loop into a recursive `memcpy` call.
+    #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
         let d = dst.cast::<u8>();
@@ -566,7 +568,9 @@ mod bare_metal {
     }
 
     /// Freestanding `memmove` (overlap-safe).
-    /// Uses volatile byte accesses so LLVM never lowers the loop into a recursive `memmove` call.
+    /// On bare-metal `aarch64`, `cairn-std` provides the ARMv8 NEON implementation.
+    /// Uses volatile byte accesses on other arches so LLVM never lowers the loop into a recursive `memmove` call.
+    #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn memmove(
         dst: *mut c_void,
@@ -594,7 +598,9 @@ mod bare_metal {
     }
 
     /// Freestanding `memset`.
-    /// Uses volatile byte stores so LLVM never lowers the loop into a recursive `memset` call.
+    /// On bare-metal `aarch64`, `cairn-std` provides the ARMv8 NEON implementation.
+    /// Uses volatile byte stores on other arches so LLVM never lowers the loop into a recursive `memset` call.
+    #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn memset(dst: *mut c_void, val: c_int, n: usize) -> *mut c_void {
         let d = dst.cast::<u8>();

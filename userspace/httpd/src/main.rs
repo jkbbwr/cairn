@@ -36,7 +36,7 @@ use crate::http::{
 };
 
 const USAGE: &str =
-    "usage: httpd [port] [--once|-1] [--quiet|-q] [--bench-local] [--root <dir>] [--allow-upload]";
+    "usage: httpd [port] [--once|-1] [--quiet|-q] [--bench-local] [--profile] [--root <dir>] [--allow-upload]";
 const IPC_WRITE_CHUNK: usize = 32 * 1024;
 const KEEPALIVE_TIMEOUT_NS: u64 = KEEPALIVE_TIMEOUT_SECS * 1_000_000_000;
 const ACCEPT_BURST_MAX: usize = 16;
@@ -101,7 +101,7 @@ async fn fast_read(
                 {
                     return ReadStatus::Timeout;
                 }
-                if quick_yields < 8 {
+                if quick_yields < 32 {
                     quick_yields += 1;
                     task::yield_now().await;
                 } else {
@@ -188,13 +188,18 @@ impl ReadBuffer {
         stream: &mut net::TcpStream,
         idle_deadline_ns: Option<u64>,
     ) -> ReadStatus {
-        let mut tmp = [0u8; 4096];
-        match fast_read(stream, &mut tmp, idle_deadline_ns).await {
+        const CHUNK: usize = 4096;
+        let old_len = self.buf.len();
+        self.buf.resize(old_len + CHUNK, 0);
+        match fast_read(stream, &mut self.buf[old_len..], idle_deadline_ns).await {
             ReadStatus::Data(n) => {
-                self.buf.extend_from_slice(&tmp[..n]);
+                self.buf.truncate(old_len + n);
                 ReadStatus::Data(n)
             }
-            other => other,
+            other => {
+                self.buf.truncate(old_len);
+                other
+            }
         }
     }
 }
@@ -645,7 +650,7 @@ async fn handle_client(
 ) {
     let _guard = ConnGuard::new(state.clone());
     let mut rbuf = ReadBuffer::new();
-    let mut wbuf = Vec::with_capacity(4096);
+    let mut wbuf = Vec::with_capacity(20 * 1024);
     let mut requests_served: usize = 0;
 
     loop {
@@ -804,7 +809,6 @@ async fn handle_client(
 async fn recv_http_response(
     stream: &mut net::TcpStream,
     buf: &mut Vec<u8>,
-    scratch: &mut [u8],
 ) -> cairn::Result<usize> {
     buf.clear();
     let mut header_end: Option<usize> = None;
@@ -832,15 +836,26 @@ async fn recv_http_response(
         {
             return Ok(hend + content_len);
         }
-        match fast_read(stream, scratch, None).await {
-            ReadStatus::Data(n) => buf.extend_from_slice(&scratch[..n]),
+        let old_len = buf.len();
+        let read_chunk = if header_end.is_some() {
+            (header_end.unwrap() + content_len)
+                .saturating_sub(old_len)
+                .clamp(4096, 32 * 1024)
+        } else {
+            20 * 1024
+        };
+        buf.resize(old_len + read_chunk, 0);
+        match fast_read(stream, &mut buf[old_len..], None).await {
+            ReadStatus::Data(n) => buf.truncate(old_len + n),
             ReadStatus::Eof => {
+                buf.truncate(old_len);
                 if let Some(hend) = header_end {
                     return Ok(buf.len().saturating_sub(hend));
                 }
                 return Err(Error::Errno(errno::ERR_AGAIN));
             }
             ReadStatus::Timeout | ReadStatus::Error => {
+                buf.truncate(old_len);
                 return Err(Error::Errno(errno::ERR_TIMEOUT));
             }
         }
@@ -850,23 +865,24 @@ async fn recv_http_response(
 async fn run_local_bench(port: u16, state: Rc<ServerState>) -> cairn::Result<()> {
     let listener = net::TcpListener::bind(port)?;
     let stop = Rc::new(Cell::new(false));
+    let expect_accepts = Rc::new(Cell::new(0usize));
     let stop_srv = stop.clone();
+    let expect_srv = expect_accepts.clone();
     let state_srv = state.clone();
 
     let server_task = task::spawn(async move {
         while !stop_srv.get() {
-            let mut got = false;
-            for _ in 0..8 {
-                if let Ok((stream, ip, p)) = listener.accept_timeout(0) {
-                    got = true;
-                    task::spawn(handle_client(stream, ip, p, state_srv.clone()));
-                } else {
-                    break;
+            if expect_srv.get() > 0 {
+                for _ in 0..8 {
+                    if let Ok((stream, ip, p)) = listener.accept_timeout(0) {
+                        expect_srv.set(expect_srv.get().saturating_sub(1));
+                        task::spawn(handle_client(stream, ip, p, state_srv.clone()));
+                    } else {
+                        break;
+                    }
                 }
             }
-            if !got {
-                task::yield_now().await;
-            }
+            task::yield_now().await;
         }
     });
 
@@ -876,6 +892,7 @@ async fn run_local_bench(port: u16, state: Rc<ServerState>) -> cairn::Result<()>
                     clients: usize,
                     keep_alive: bool| {
         let label_owned = label;
+        let expect_case = expect_accepts.clone();
         async move {
             let total_iters = iters_per_client * clients;
             let lats = Rc::new(core::cell::RefCell::new(Vec::<u64>::with_capacity(
@@ -890,10 +907,11 @@ async fn run_local_bench(port: u16, state: Rc<ServerState>) -> cairn::Result<()>
                 let lats_c = lats.clone();
                 let bytes_c = bytes_sum.clone();
                 let err_c = err_flag.clone();
+                let expect_c = expect_case.clone();
                 handles.push(task::spawn(async move {
                     let mut resp_buf = Vec::with_capacity(20 * 1024);
-                    let mut scratch = alloc::vec![0u8; 32 * 1024];
                     if keep_alive {
+                        expect_c.set(expect_c.get() + 1);
                         let Ok(mut cli) = net::TcpStream::connect(net::Ipv4Addr::LOCALHOST, port)
                         else {
                             err_c.set(true);
@@ -906,7 +924,7 @@ async fn run_local_bench(port: u16, state: Rc<ServerState>) -> cairn::Result<()>
                                 err_c.set(true);
                                 return;
                             }
-                            match recv_http_response(&mut cli, &mut resp_buf, &mut scratch).await {
+                            match recv_http_response(&mut cli, &mut resp_buf).await {
                                 Ok(n) => {
                                     bytes_c.set(bytes_c.get() + n as u64);
                                     lats_c.borrow_mut().push(time::now_ns().saturating_sub(s0));
@@ -921,6 +939,7 @@ async fn run_local_bench(port: u16, state: Rc<ServerState>) -> cairn::Result<()>
                     } else {
                         for _ in 0..iters_per_client {
                             let s0 = time::now_ns();
+                            expect_c.set(expect_c.get() + 1);
                             let Ok(mut cli) =
                                 net::TcpStream::connect(net::Ipv4Addr::LOCALHOST, port)
                             else {
@@ -932,7 +951,7 @@ async fn run_local_bench(port: u16, state: Rc<ServerState>) -> cairn::Result<()>
                                 err_c.set(true);
                                 return;
                             }
-                            match recv_http_response(&mut cli, &mut resp_buf, &mut scratch).await {
+                            match recv_http_response(&mut cli, &mut resp_buf).await {
                                 Ok(n) => {
                                     bytes_c.set(bytes_c.get() + n as u64);
                                     let _ = cli.close();
@@ -1010,12 +1029,190 @@ async fn run_local_bench(port: u16, state: Rc<ServerState>) -> cairn::Result<()>
     Ok(())
 }
 
+async fn run_profile(port: u16, state: Rc<ServerState>) -> cairn::Result<()> {
+    // 1. Pure Rust httparse + response formatting (zero IPC)
+    let raw_req = b"GET /bench/16k HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: oha/1.0\r\nAccept: */*\r\n\r\n";
+    let mut wbuf = Vec::with_capacity(20 * 1024);
+    let parse_iters: u64 = 10_000;
+    let t0 = time::now_ns();
+    for _ in 0..parse_iters {
+        let parsed = match parse_http_request(core::hint::black_box(raw_req)) {
+            ParseOutcome::Complete(p) => p,
+            _ => unreachable!(),
+        };
+        core::hint::black_box(&parsed);
+    }
+    let parse_ns = time::now_ns().saturating_sub(t0) / parse_iters;
+
+    let parsed_small = match parse_http_request(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n") {
+        ParseOutcome::Complete(p) => p,
+        _ => unreachable!(),
+    };
+    let parsed_16k = match parse_http_request(raw_req) {
+        ParseOutcome::Complete(p) => p,
+        _ => unreachable!(),
+    };
+
+    let t0 = time::now_ns();
+    for _ in 0..parse_iters {
+        let _ = write_entity_response_into(
+            &mut wbuf,
+            &parsed_small,
+            "text/plain; charset=utf-8",
+            DEFAULT_INDEX_BODY,
+            Some(&state.index_etag),
+            true,
+        );
+        core::hint::black_box(wbuf.len());
+    }
+    let fmt_small_ns = time::now_ns().saturating_sub(t0) / parse_iters;
+
+    let fmt16_iters: u64 = 2_000;
+    let t0 = time::now_ns();
+    for _ in 0..fmt16_iters {
+        let _ = write_entity_response_into(
+            &mut wbuf,
+            &parsed_16k,
+            "text/plain; charset=utf-8",
+            &state.bench_16k,
+            Some(&state.bench_16k_etag),
+            true,
+        );
+        core::hint::black_box(wbuf.len());
+    }
+    let fmt_16k_ns = time::now_ns().saturating_sub(t0) / fmt16_iters;
+
+    // 2. memcpy aligned vs unaligned (16 KiB)
+    let src_buf = alloc::vec![0x5Au8; 16 * 1024 + 16];
+    let mut dst_buf = alloc::vec![0u8; 16 * 1024 + 16];
+    let cp_iters: u64 = 5_000;
+    let t0 = time::now_ns();
+    for _ in 0..cp_iters {
+        dst_buf[..16384].copy_from_slice(core::hint::black_box(&src_buf[..16384]));
+        core::hint::black_box(dst_buf[0]);
+    }
+    let memcpy_aligned_ns = time::now_ns().saturating_sub(t0) / cp_iters;
+
+    let t0 = time::now_ns();
+    for _ in 0..cp_iters {
+        dst_buf[3..16387].copy_from_slice(core::hint::black_box(&src_buf[..16384]));
+        core::hint::black_box(dst_buf[3]);
+    }
+    let memcpy_unaligned_ns = time::now_ns().saturating_sub(t0) / cp_iters;
+
+    // 3. Executor yield_now overhead
+    let y_iters: u64 = 10_000;
+    let t0 = time::now_ns();
+    for _ in 0..y_iters {
+        task::yield_now().await;
+    }
+    let yield_ns = time::now_ns().saturating_sub(t0) / y_iters;
+
+    // 4. Direct net-svc IPC micro-timings (tcp_send + tcp_recv on 127.0.0.1 loopback)
+    let listener = net::TcpListener::bind(port)?;
+    let mut cli = net::TcpStream::connect(net::Ipv4Addr::LOCALHOST, port)?;
+    let (mut srv, _, _) = listener.accept_timeout(0)?;
+
+    let ipc_iters: u64 = 2_000;
+    let mut rx = alloc::vec![0u8; 32 * 1024];
+    let small_msg = b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+
+    let mut send_small_tot = 0u64;
+    let mut recv_small_tot = 0u64;
+    let mut eagain_tot = 0u64;
+    for _ in 0..ipc_iters {
+        let a = time::now_ns();
+        let _ = cli.write(small_msg)?;
+        let b = time::now_ns();
+        let _ = srv.try_read(&mut rx)?;
+        let c = time::now_ns();
+        let _ = srv.try_read(&mut rx); // deliberate ERR_AGAIN
+        let d = time::now_ns();
+        send_small_tot += b.saturating_sub(a);
+        recv_small_tot += c.saturating_sub(b);
+        eagain_tot += d.saturating_sub(c);
+    }
+
+    let mut send_16k_tot = 0u64;
+    let mut recv_16k_tot = 0u64;
+    let ipc16_iters: u64 = 1_000;
+    for _ in 0..ipc16_iters {
+        let a = time::now_ns();
+        let _ = srv.write(&wbuf)?;
+        let b = time::now_ns();
+        let _ = cli.try_read(&mut rx)?;
+        let c = time::now_ns();
+        send_16k_tot += b.saturating_sub(a);
+        recv_16k_tot += c.saturating_sub(b);
+    }
+
+    // 5. Measure SystemTelemetryPage CPU split across cores during a 1,000-req 16k burst
+    let telem_before = cairn::std::sys::telemetry().ok();
+    let t_burst0 = time::now_ns();
+    for _ in 0..1_000u64 {
+        let _ = cli.write(raw_req)?;
+        let n = srv.try_read(&mut rx)?;
+        let parsed = match parse_http_request(&rx[..n]) {
+            ParseOutcome::Complete(p) => p,
+            _ => unreachable!(),
+        };
+        let _ = write_entity_response_into(
+            &mut wbuf,
+            &parsed,
+            "text/plain; charset=utf-8",
+            &state.bench_16k,
+            Some(&state.bench_16k_etag),
+            true,
+        );
+        let _ = srv.write(&wbuf)?;
+        let _ = cli.try_read(&mut rx)?;
+    }
+    let burst_ns = time::now_ns().saturating_sub(t_burst0);
+    let telem_after = cairn::std::sys::telemetry().ok();
+
+    let _ = cli.close();
+    let _ = srv.close();
+
+    println!("PROFILE|httparse_ns={parse_ns}");
+    println!("PROFILE|fmt_small_ns={fmt_small_ns}");
+    println!("PROFILE|fmt_16k_ns={fmt_16k_ns}");
+    println!("PROFILE|memcpy_16k_aligned_ns={memcpy_aligned_ns}");
+    println!("PROFILE|memcpy_16k_unaligned_ns={memcpy_unaligned_ns}");
+    println!("PROFILE|executor_yield_ns={yield_ns}");
+    println!("PROFILE|ipc_send_35b_ns={}", send_small_tot / ipc_iters);
+    println!("PROFILE|ipc_recv_35b_ns={}", recv_small_tot / ipc_iters);
+    println!("PROFILE|ipc_eagain_ns={}", eagain_tot / ipc_iters);
+    println!("PROFILE|ipc_send_16k_ns={}", send_16k_tot / ipc16_iters);
+    println!("PROFILE|ipc_recv_16k_ns={}", recv_16k_tot / ipc16_iters);
+    println!(
+        "PROFILE|e2e_16k_sync_ns={} ({} req/s, {} MiB/s)",
+        burst_ns / 1_000,
+        (1_000u128 * 1_000_000_000u128) / (burst_ns.max(1) as u128),
+        (1_000u128 * 16_560u128 * 1_000_000_000u128) / ((burst_ns.max(1) as u128) * 1_048_576u128),
+    );
+    if let (Some(tb), Some(ta)) = (telem_before, telem_after) {
+        let traps = ta.trap_total_count.saturating_sub(tb.trap_total_count);
+        let sqops = ta.sqpoll_total_ops.saturating_sub(tb.sqpoll_total_ops);
+        println!("PROFILE|burst_1000_traps={traps}|sqpoll_ops={sqops}");
+        for i in 0..ta.cpus.len().min(4) {
+            let u = ta.cpus[i].user_ticks.saturating_sub(tb.cpus[i].user_ticks) / 1000;
+            let k = ta.cpus[i].kernel_ticks.saturating_sub(tb.cpus[i].kernel_ticks) / 1000;
+            let sq = ta.cpus[i].sqpoll_ticks.saturating_sub(tb.cpus[i].sqpoll_ticks) / 1000;
+            let id = ta.cpus[i].idle_ticks.saturating_sub(tb.cpus[i].idle_ticks) / 1000;
+            println!("PROFILE|cpu{i}|user_us={u}|kern_us={k}|sqpoll_us={sq}|idle_us={id}");
+        }
+    }
+    io::flush();
+    Ok(())
+}
+
 #[cairn::main]
 async fn main() -> cairn::Result<()> {
     let mut port: u16 = env::var_or("PORT", 8080u32).clamp(1, 65535) as u16;
     let mut once = false;
     let mut quiet = false;
     let mut bench_local = false;
+    let mut profile = false;
     let mut root: Option<String> = None;
     let mut allow_upload = false;
 
@@ -1027,6 +1224,10 @@ async fn main() -> cairn::Result<()> {
             "--quiet" | "-q" => quiet = true,
             "--bench-local" => {
                 bench_local = true;
+                quiet = true;
+            }
+            "--profile" => {
+                profile = true;
                 quiet = true;
             }
             "--allow-upload" => allow_upload = true,
@@ -1087,6 +1288,9 @@ async fn main() -> cairn::Result<()> {
         active_conns: Cell::new(0),
     });
 
+    if profile {
+        return run_profile(port, state).await;
+    }
     if bench_local {
         return run_local_bench(port, state).await;
     }
