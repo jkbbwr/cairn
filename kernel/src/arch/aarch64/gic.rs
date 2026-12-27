@@ -1,7 +1,8 @@
 //! Minimal ARM GICv3 driver for QEMU `virt` (`GICD = 0x0800_0000`, `GICR = 0x080a_0000`).
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::arch::common::PendingIrqBitmap;
 
 /// QEMU `virt` PL011 UART SPI 1 (`32 + 1 = INTID 33`).
 pub const PLATFORM_CONSOLE_IRQ: u32 = 33;
@@ -27,7 +28,7 @@ const SPI_MIN_INTID: u32 = 32;
 const MAX_EXT_IRQ: u32 = 256;
 
 /// Lock-free pending bitmap for external SPIs (INTIDs `0..256`).
-static PENDING_EXT_IRQS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static PENDING_EXT_IRQS: PendingIrqBitmap = PendingIrqBitmap::new();
 
 #[inline]
 unsafe fn mmio_read32(addr: usize) -> u32 {
@@ -196,29 +197,11 @@ pub fn record_external_irq(irq: u32) {
         return;
     }
     mask_external_irq(irq);
-    let word = (irq as usize) / 64;
-    let mask = 1u64 << ((irq as usize) % 64);
-    PENDING_EXT_IRQS[word].fetch_or(mask, Ordering::Release);
+    PENDING_EXT_IRQS.set(irq);
 }
 
 /// Atomically claims and returns the lowest pending external IRQ (`0..256`), if any.
 #[allow(dead_code)]
 pub fn pop_pending_external_irq() -> Option<u32> {
-    for (word_idx, slot) in PENDING_EXT_IRQS.iter().enumerate() {
-        loop {
-            let bits = slot.load(Ordering::Acquire);
-            if bits == 0 {
-                break;
-            }
-            let bit = bits.trailing_zeros();
-            let mask = 1u64 << bit;
-            if slot
-                .compare_exchange_weak(bits, bits & !mask, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Some((word_idx as u32) * 64 + bit);
-            }
-        }
-    }
-    None
+    PENDING_EXT_IRQS.take_next()
 }

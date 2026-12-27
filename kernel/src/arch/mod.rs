@@ -5,6 +5,9 @@
 
 #![allow(dead_code, unused_imports)]
 
+pub mod common;
+pub mod pt_walk;
+
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 use core::sync::atomic::{AtomicU32, AtomicU64};
 

@@ -13,6 +13,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cairn_abi::errno;
 
 use super::cpu::{EFER_NXE, IA32_EFER, rdmsr, read_cr3, write_cr3, wrmsr};
+use crate::arch::pt_walk::{self, KernelPtMem, PtConfig, PtMem, Unmap4kOutcome};
 use crate::arch::{MAX_CPUS, MapFlags};
 use crate::mm::frame::{self, PAGE_SIZE, PhysAddr};
 
@@ -171,6 +172,70 @@ pub fn ensure_nxe() {
     }
 }
 
+struct X86UserPtConfig;
+
+impl PtConfig for X86UserPtConfig {
+    #[inline]
+    fn is_valid(entry: u64) -> bool {
+        (entry & PTE_PRESENT) != 0
+    }
+    #[inline]
+    fn is_branch(entry: u64, level: usize) -> bool {
+        level > 0 && (entry & PTE_PRESENT) != 0 && (entry & PTE_PS) == 0
+    }
+    #[inline]
+    fn is_leaf(entry: u64, level: usize) -> bool {
+        match level {
+            0 => (entry & PTE_PRESENT) != 0,
+            1 => (entry & (PTE_PRESENT | PTE_PS)) == (PTE_PRESENT | PTE_PS),
+            _ => false,
+        }
+    }
+    #[inline]
+    fn entry_addr(entry: u64, level: usize) -> u64 {
+        if level == 1 && (entry & PTE_PS) != 0 {
+            entry & HUGE_PHYS_ADDR_MASK
+        } else {
+            entry & PHYS_ADDR_MASK
+        }
+    }
+    #[inline]
+    fn make_branch(next_pa: u64) -> u64 {
+        (next_pa & PHYS_ADDR_MASK) | PTE_PRESENT | PTE_WRITABLE | PTE_USER
+    }
+    #[inline]
+    fn split_2m_leaf(pde: u64, sub_pa: u64) -> u64 {
+        let leaf_flags =
+            pde & (PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_PWT | PTE_PCD | PTE_NX);
+        (sub_pa & PHYS_ADDR_MASK) | leaf_flags
+    }
+}
+
+struct X86KernelPtConfig;
+
+impl PtConfig for X86KernelPtConfig {
+    #[inline]
+    fn is_valid(entry: u64) -> bool {
+        (entry & PTE_PRESENT) != 0
+    }
+    #[inline]
+    fn is_branch(entry: u64, level: usize) -> bool {
+        level > 0 && (entry & PTE_PRESENT) != 0 && (entry & PTE_PS) == 0
+    }
+    #[inline]
+    fn is_leaf(entry: u64, level: usize) -> bool {
+        level == 0 && (entry & PTE_PRESENT) != 0
+    }
+    #[inline]
+    fn entry_addr(entry: u64, _level: usize) -> u64 {
+        entry & PHYS_ADDR_MASK
+    }
+    #[inline]
+    fn make_branch(next_pa: u64) -> u64 {
+        (next_pa & PHYS_ADDR_MASK) | PTE_PRESENT | PTE_WRITABLE
+    }
+}
+
 /// Maps a single 4 KiB kernel-only uncacheable MMIO page (`P | W | PCD | PWT | NX`)
 /// into the active kernel PML4 at higher-half virtual address `va`.
 ///
@@ -181,26 +246,19 @@ pub fn map_kernel_mmio_page(va: u64, pa: PhysAddr) -> Result<(), i64> {
     ensure_nxe();
     let va_aligned = va & !PAGE_OFFSET_MASK;
     let pa_aligned = pa.align_down();
-    let idxs = va_indices(va_aligned);
-    let mut table_pa = kernel_pml4_phys();
-
-    for &idx in &idxs[..3] {
-        let table = table_slice_mut(table_pa);
-        let entry = unsafe { (&raw const table[idx]).read_volatile() };
-        if (entry & PTE_PRESENT) == 0 {
-            let next_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-            let desc = (next_pa.0 & PHYS_ADDR_MASK) | PTE_PRESENT | PTE_WRITABLE;
-            unsafe {
-                (&raw mut table[idx]).write_volatile(desc);
-            }
-            table_pa = next_pa;
-        } else if (entry & PTE_PS) != 0 {
-            // Already mapped by a 1 GiB or 2 MiB page.
-            return Ok(());
-        } else {
-            table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
-        }
-    }
+    let mut mem = KernelPtMem;
+    let pt_pa = match pt_walk::walk_to_level_alloc::<X86KernelPtConfig, _>(
+        &mut mem,
+        kernel_pml4_phys().0,
+        4,
+        0,
+        va_aligned,
+    ) {
+        Ok(pa) => pa,
+        // Already mapped by a 1 GiB or 2 MiB large page.
+        Err(errno::ERR_BUSY) => return Ok(()),
+        Err(e) => return Err(e),
+    };
 
     let pte = (pa_aligned.0 & PHYS_ADDR_MASK)
         | PTE_PRESENT
@@ -208,10 +266,7 @@ pub fn map_kernel_mmio_page(va: u64, pa: PhysAddr) -> Result<(), i64> {
         | PTE_PCD
         | PTE_PWT
         | PTE_NX;
-    let pt = table_slice_mut(table_pa);
-    unsafe {
-        (&raw mut pt[idxs[3]]).write_volatile(pte);
-    }
+    mem.write_entry(pt_pa, pt_walk::va_level_index(va_aligned, 0), pte);
     invlpg(va_aligned);
     Ok(())
 }
@@ -230,26 +285,6 @@ fn kernel_pml4_phys() -> PhysAddr {
     } else {
         PhysAddr(read_cr3() & PHYS_ADDR_MASK)
     }
-}
-
-#[inline]
-fn table_slice_mut(pa: PhysAddr) -> &'static mut [u64; 512] {
-    unsafe { &mut *(frame::phys_to_virt(pa) as *mut [u64; 512]) }
-}
-
-#[inline]
-fn table_slice(pa: PhysAddr) -> &'static [u64; 512] {
-    unsafe { &*(frame::phys_to_virt(pa) as *const [u64; 512]) }
-}
-
-#[inline]
-fn va_indices(va: u64) -> [usize; 4] {
-    [
-        ((va >> 39) & 0x1FF) as usize, // PML4
-        ((va >> 30) & 0x1FF) as usize, // PDPT
-        ((va >> 21) & 0x1FF) as usize, // PD
-        ((va >> 12) & 0x1FF) as usize, // PT
-    ]
 }
 
 #[inline]
@@ -373,14 +408,11 @@ impl VSpace {
     pub fn new(asid: u16) -> Option<Self> {
         ensure_nxe();
         let root_phys = frame::alloc_frame()?;
-        let src_pml4 = table_slice(kernel_pml4_phys());
-        let dst_pml4 = table_slice_mut(root_phys);
-
+        let src_pa = kernel_pml4_phys().0;
+        let mut mem = KernelPtMem;
         for idx in 256..512 {
-            let entry = unsafe { (&raw const src_pml4[idx]).read_volatile() };
-            unsafe {
-                (&raw mut dst_pml4[idx]).write_volatile(entry);
-            }
+            let entry = mem.read_entry(src_pa, idx);
+            mem.write_entry(root_phys.0, idx, entry);
         }
 
         Some(Self { root_phys, asid })
@@ -425,41 +457,6 @@ impl VSpace {
         }
     }
 
-    /// Splits a 2 MiB PDE (`PTE_PS = 1`) at `(pd_pa, pd_idx)` into a 512-entry 4 KiB PT
-    /// preserving all permissions/caching bits, optionally leaving `skip_pt_idx` unmapped.
-    fn split_2m_page(
-        &mut self,
-        pd_pa: PhysAddr,
-        pd_idx: usize,
-        pde: u64,
-        va_2m_base: u64,
-        skip_pt_idx: Option<usize>,
-    ) -> Result<PhysAddr, i64> {
-        let pt_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-        let base_pa = pde & HUGE_PHYS_ADDR_MASK;
-        // Preserve Present, Writable, User, PWT, PCD, and NX; clear PS (bit 7).
-        let leaf_flags = pde & (PTE_PRESENT | PTE_WRITABLE | PTE_USER | PTE_PWT | PTE_PCD | PTE_NX);
-        let pt = table_slice_mut(pt_pa);
-        for i in 0..512usize {
-            if skip_pt_idx == Some(i) {
-                continue;
-            }
-            let pte = (base_pa + (i * PAGE_SIZE) as u64) | leaf_flags;
-            unsafe {
-                (&raw mut pt[i]).write_volatile(pte);
-            }
-        }
-
-        let pd = table_slice_mut(pd_pa);
-        let desc = (pt_pa.0 & PHYS_ADDR_MASK) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
-        unsafe {
-            (&raw mut pd[pd_idx]).write_volatile(desc);
-        }
-        invlpg(va_2m_base);
-        self.invalidate_self_pcid();
-        Ok(pt_pa)
-    }
-
     /// Maps a single 4 KiB physical frame `pa` at lower-half virtual address `va` with `flags`.
     ///
     /// Allocates intermediate PDPT/PD/PT tables on demand (cleanly splitting a 2 MiB PDE
@@ -470,40 +467,24 @@ impl VSpace {
             return Err(errno::ERR_INVAL);
         }
 
-        let idxs = va_indices(va);
-        let mut table_pa = self.root_phys;
-
-        // Walk PML4 -> PDPT -> PD, allocating missing intermediate tables (or splitting a 2 MiB PDE).
-        for (level, &idx) in idxs[..3].iter().enumerate() {
-            let table = table_slice_mut(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & PTE_PRESENT) == 0 {
-                let next_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-                let desc = (next_pa.0 & PHYS_ADDR_MASK) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
-                unsafe {
-                    (&raw mut table[idx]).write_volatile(desc);
-                }
-                table_pa = next_pa;
-            } else if (entry & PTE_PS) != 0 {
-                if level == 2 {
-                    table_pa =
-                        self.split_2m_page(table_pa, idx, entry, va & !HUGE_PAGE_MASK, None)?;
-                } else {
-                    return Err(errno::ERR_BUSY);
-                }
-            } else {
-                table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
-            }
-        }
+        let va_2m_base = va & !HUGE_PAGE_MASK;
+        let mut mem = KernelPtMem;
+        let pt_pa = pt_walk::walk_to_l0_alloc::<X86UserPtConfig, _>(
+            &mut mem,
+            self.root_phys.0,
+            4,
+            va,
+            false,
+            || {
+                invlpg(va_2m_base);
+                self.invalidate_self_pcid();
+            },
+        )?;
 
         let pte = (pa.0 & PHYS_ADDR_MASK) | Self::encode_leaf_flags(flags);
-
-        let pt = table_slice_mut(table_pa);
-        let slot = &raw mut pt[idxs[3]];
-        let old = unsafe { slot.read_volatile() };
-        unsafe {
-            slot.write_volatile(pte);
-        }
+        let pt_idx = pt_walk::va_level_index(va, 0);
+        let old = mem.read_entry(pt_pa, pt_idx);
+        mem.write_entry(pt_pa, pt_idx, pte);
         if (old & PTE_PRESENT) != 0 {
             invlpg(va);
             self.invalidate_self_pcid();
@@ -522,49 +503,25 @@ impl VSpace {
             return Err(errno::ERR_INVAL);
         }
 
-        let idxs = va_indices(va);
-        let mut table_pa = self.root_phys;
-
-        // Walk PML4 -> PDPT to reach the PD table.
-        for &idx in &idxs[..2] {
-            let table = table_slice_mut(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & PTE_PRESENT) == 0 {
-                let next_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-                let desc = (next_pa.0 & PHYS_ADDR_MASK) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
-                unsafe {
-                    (&raw mut table[idx]).write_volatile(desc);
-                }
-                table_pa = next_pa;
-            } else if (entry & PTE_PS) != 0 {
-                return Err(errno::ERR_BUSY);
-            } else {
-                table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
-            }
-        }
-
-        let pd = table_slice_mut(table_pa);
-        let slot = &raw mut pd[idxs[2]];
-        let old = unsafe { slot.read_volatile() };
-        if (old & PTE_PRESENT) != 0 && (old & PTE_PS) == 0 {
-            let old_pt_pa = PhysAddr(old & PHYS_ADDR_MASK);
-            let old_pt = table_slice(old_pt_pa);
-            if old_pt.iter().any(|&e| (e & PTE_PRESENT) != 0) {
-                return Err(errno::ERR_BUSY);
-            }
-            unsafe {
-                slot.write_volatile(0);
-            }
-            invlpg(va);
-            self.invalidate_self_pcid();
-            frame::free_frame(old_pt_pa);
-        }
+        let mut mem = KernelPtMem;
+        let pd_pa =
+            pt_walk::walk_to_level_alloc::<X86UserPtConfig, _>(&mut mem, self.root_phys.0, 4, 1, va)?;
+        let pd_idx = pt_walk::va_level_index(va, 1);
+        let old = mem.read_entry(pd_pa, pd_idx);
+        let reclaimed = pt_walk::try_reclaim_empty_l0::<X86UserPtConfig, _>(
+            &mut mem,
+            pd_pa,
+            pd_idx,
+            old,
+            || {
+                invlpg(va);
+                self.invalidate_self_pcid();
+            },
+        )?;
 
         let pde = (pa.0 & HUGE_PHYS_ADDR_MASK) | PTE_PS | Self::encode_leaf_flags(flags);
-        unsafe {
-            slot.write_volatile(pde);
-        }
-        if (old & PTE_PRESENT) != 0 {
+        mem.write_entry(pd_pa, pd_idx, pde);
+        if !reclaimed && (old & PTE_PRESENT) != 0 {
             invlpg(va);
             self.invalidate_self_pcid();
         }
@@ -577,33 +534,15 @@ impl VSpace {
         if va >= USER_VA_LIMIT || (va & HUGE_PAGE_MASK) != 0 {
             return None;
         }
-
-        let idxs = va_indices(va);
-        let mut table_pa = self.root_phys;
-
-        for &idx in &idxs[..2] {
-            let table = table_slice(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & PTE_PRESENT) == 0 || (entry & PTE_PS) != 0 {
-                return None;
-            }
-            table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
-        }
-
-        let pd = table_slice_mut(table_pa);
-        let slot = &raw mut pd[idxs[2]];
-        let entry = unsafe { slot.read_volatile() };
-        if (entry & (PTE_PRESENT | PTE_PS)) != (PTE_PRESENT | PTE_PS) {
-            return None;
-        }
-
-        let pa = PhysAddr(entry & HUGE_PHYS_ADDR_MASK);
-        unsafe {
-            slot.write_volatile(0);
-        }
+        let pa = pt_walk::unmap_2m_walk::<X86UserPtConfig, _>(
+            &mut KernelPtMem,
+            self.root_phys.0,
+            4,
+            va,
+        )?;
         invlpg(va);
         self.invalidate_self_pcid();
-        Some(pa)
+        Some(PhysAddr(pa))
     }
 
     /// Unmaps the 4 KiB page at `va`, invalidates TLB/PCID, and returns the previously mapped
@@ -612,67 +551,31 @@ impl VSpace {
         if va >= USER_VA_LIMIT || (va & PAGE_OFFSET_MASK) != 0 {
             return None;
         }
-
-        let idxs = va_indices(va);
-        let mut table_pa = self.root_phys;
-
-        for (level, &idx) in idxs[..3].iter().enumerate() {
-            let table = table_slice(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & PTE_PRESENT) == 0 {
-                return None;
+        let va_2m_base = va & !HUGE_PAGE_MASK;
+        match pt_walk::unmap_4k_walk::<X86UserPtConfig, _>(
+            &mut KernelPtMem,
+            self.root_phys.0,
+            4,
+            va,
+            false,
+            || {
+                invlpg(va_2m_base);
+                self.invalidate_self_pcid();
+            },
+        )? {
+            Unmap4kOutcome::Split2m(pa) => Some(PhysAddr(pa)),
+            Unmap4kOutcome::Cleared4k(pa) => {
+                invlpg(va);
+                self.invalidate_self_pcid();
+                Some(PhysAddr(pa))
             }
-            if (entry & PTE_PS) != 0 {
-                if level == 2 {
-                    let target_pa =
-                        PhysAddr((entry & HUGE_PHYS_ADDR_MASK) + (idxs[3] * PAGE_SIZE) as u64);
-                    self.split_2m_page(
-                        table_pa,
-                        idx,
-                        entry,
-                        va & !HUGE_PAGE_MASK,
-                        Some(idxs[3]),
-                    )
-                    .ok()?;
-                    return Some(target_pa);
-                }
-                return None;
-            }
-            table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
         }
-
-        let pt = table_slice_mut(table_pa);
-        let slot = &raw mut pt[idxs[3]];
-        let entry = unsafe { slot.read_volatile() };
-        if (entry & PTE_PRESENT) == 0 {
-            return None;
-        }
-
-        let pa = PhysAddr(entry & PHYS_ADDR_MASK);
-        unsafe {
-            slot.write_volatile(0);
-        }
-        invlpg(va);
-        self.invalidate_self_pcid();
-        Some(pa)
     }
 
     /// Unmaps `pages` contiguous 4 KiB virtual pages starting at `va`, fast-pathing aligned
     /// 2 MiB PDE huge pages via [`Self::unmap_2m_page`] without splitting.
     pub fn unmap_range(&mut self, va: u64, pages: usize) {
-        let mut i = 0usize;
-        while i < pages {
-            let cur_va = va.wrapping_add((i * PAGE_SIZE) as u64);
-            if (pages - i) >= 512
-                && (cur_va & HUGE_PAGE_MASK) == 0
-                && self.unmap_2m_page(cur_va).is_some()
-            {
-                i += 512;
-                continue;
-            }
-            let _ = self.unmap_page(cur_va);
-            i += 1;
-        }
+        pt_walk::unmap_range_2m_fast(self, va, pages, Self::unmap_2m_page, Self::unmap_page);
     }
 
     /// Translates a lower-half virtual address through this page table (supporting both
@@ -681,34 +584,8 @@ impl VSpace {
         if va >= USER_VA_LIMIT {
             return None;
         }
-
-        let idxs = va_indices(va);
-        let mut table_pa = self.root_phys;
-
-        for (level, &idx) in idxs[..3].iter().enumerate() {
-            let table = table_slice(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & PTE_PRESENT) == 0 {
-                return None;
-            }
-            if (entry & PTE_PS) != 0 {
-                if level == 2 {
-                    return Some(PhysAddr(
-                        (entry & HUGE_PHYS_ADDR_MASK) | (va & HUGE_PAGE_MASK),
-                    ));
-                }
-                return None;
-            }
-            table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
-        }
-
-        let pt = table_slice(table_pa);
-        let entry = unsafe { (&raw const pt[idxs[3]]).read_volatile() };
-        if (entry & PTE_PRESENT) == 0 {
-            return None;
-        }
-
-        Some(PhysAddr((entry & PHYS_ADDR_MASK) | (va & PAGE_OFFSET_MASK)))
+        pt_walk::translate::<X86UserPtConfig, _>(&KernelPtMem, self.root_phys.0, 4, va)
+            .map(PhysAddr)
     }
 
     /// Activates this `VSpace` on the current CPU by loading its PML4 root (and non-zero
@@ -794,32 +671,13 @@ impl VSpace {
             Self::activate_kernel();
         }
 
-        let pml4 = table_slice(self.root_phys);
-        for &pml4e in &pml4[0..256] {
-            if (pml4e & PTE_PRESENT) == 0 || (pml4e & PTE_PS) != 0 {
-                continue;
-            }
-            let pdpt_pa = PhysAddr(pml4e & PHYS_ADDR_MASK);
-            let pdpt = table_slice(pdpt_pa);
-            for &pdpte in pdpt.iter() {
-                if (pdpte & PTE_PRESENT) == 0 || (pdpte & PTE_PS) != 0 {
-                    continue;
-                }
-                let pd_pa = PhysAddr(pdpte & PHYS_ADDR_MASK);
-                let pd = table_slice(pd_pa);
-                for &pde in pd.iter() {
-                    if (pde & PTE_PRESENT) == 0 || (pde & PTE_PS) != 0 {
-                        continue;
-                    }
-                    let pt_pa = PhysAddr(pde & PHYS_ADDR_MASK);
-                    frame::free_frame(pt_pa);
-                }
-                frame::free_frame(pd_pa);
-            }
-            frame::free_frame(pdpt_pa);
-        }
-
-        frame::free_frame(self.root_phys);
+        pt_walk::free_tables_range::<X86UserPtConfig, _>(
+            &mut KernelPtMem,
+            self.root_phys.0,
+            4,
+            0,
+            256,
+        );
         self.root_phys = PhysAddr::ZERO;
     }
 }

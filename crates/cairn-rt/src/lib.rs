@@ -10,6 +10,8 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::NonNull;
 
+pub mod pci;
+
 /// Zero-overhead fail-closed [`GlobalAlloc`] for minimal no-heap bare-metal probe domains
 /// that link against workspace crates with unified `alloc` features.
 pub struct NullAlloc;

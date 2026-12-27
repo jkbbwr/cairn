@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use super::cpu::{
     IA32_APIC_BASE, outb, rdmsr, restore_interrupts, save_and_disable_interrupts, wrmsr,
 };
+use crate::arch::common::PendingIrqBitmap;
 
 /// IDT vector assigned to the Local APIC periodic timer IRQ.
 pub const TIMER_VECTOR: u8 = 32;
@@ -61,7 +62,7 @@ static APIC_MMIO_VIRT: AtomicU64 = AtomicU64::new(0);
 static USE_X2APIC: AtomicBool = AtomicBool::new(false);
 static IOAPIC_MMIO_VIRT: AtomicUsize = AtomicUsize::new(0);
 static IOAPIC_LOCK: AtomicBool = AtomicBool::new(false);
-static PENDING_EXT_IRQS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static PENDING_EXT_IRQS: PendingIrqBitmap = PendingIrqBitmap::new();
 
 /// Records the Limine HHDM base offset during `early_init`.
 pub fn set_hhdm_offset(hhdm_offset: u64) {
@@ -397,30 +398,10 @@ pub fn unmask_external_irq(irq: u32) {
 /// for asynchronous IRQ-as-CQE delivery.
 pub fn record_external_irq(irq: u32) {
     mask_external_irq(irq);
-    let idx = (irq / 64) as usize;
-    if idx < PENDING_EXT_IRQS.len() {
-        let bit = 1u64 << (irq % 64);
-        PENDING_EXT_IRQS[idx].fetch_or(bit, Ordering::Release);
-    }
+    PENDING_EXT_IRQS.set(irq);
 }
 
 /// Pops and returns the lowest pending external IRQ number, if any.
 pub fn pop_pending_external_irq() -> Option<u32> {
-    for (word_idx, word) in PENDING_EXT_IRQS.iter().enumerate() {
-        loop {
-            let bits = word.load(Ordering::Acquire);
-            if bits == 0 {
-                break;
-            }
-            let bit = bits.trailing_zeros();
-            let cleared = bits & !(1u64 << bit);
-            if word
-                .compare_exchange_weak(bits, cleared, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Some((word_idx as u32) * 64 + bit);
-            }
-        }
-    }
-    None
+    PENDING_EXT_IRQS.take_next()
 }

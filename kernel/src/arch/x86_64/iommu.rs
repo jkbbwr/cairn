@@ -12,6 +12,7 @@ use core::sync::atomic::{Ordering, fence};
 
 use cairn_abi::{errno, iommu_kind};
 
+use crate::arch::pt_walk::{self, KernelPtMem, PtConfig, PtMem, Unmap4kOutcome};
 use crate::mm::frame::{self, PAGE_SIZE, PhysAddr};
 
 const VTD_MMIO_SIZE: usize = 0x1000;
@@ -75,27 +76,29 @@ pub struct IntelVtd {
 
 unsafe impl Send for IntelVtd {}
 
-#[inline]
-fn table_slice(pa: PhysAddr) -> &'static [u64; 512] {
-    unsafe { &*(frame::phys_to_virt(pa) as *const [u64; 512]) }
-}
+struct VtdSlptConfig;
 
-#[inline]
-fn table_slice_mut(pa: PhysAddr) -> &'static mut [u64; 512] {
-    unsafe { &mut *(frame::phys_to_virt(pa) as *mut [u64; 512]) }
-}
-
-/// Recursively frees VT-d SLPT intermediate page-table frames without freeing leaf DMA data frames.
-fn free_slpt_subtree(table_pa: PhysAddr, level: usize) {
-    if level > 0 {
-        let table = table_slice(table_pa);
-        for &entry in table.iter() {
-            if (entry & (SLPT_READ | SLPT_WRITE)) != 0 && (entry & (1 << 7)) == 0 {
-                free_slpt_subtree(PhysAddr(entry & PHYS_ADDR_MASK), level - 1);
-            }
-        }
+impl PtConfig for VtdSlptConfig {
+    #[inline]
+    fn is_valid(entry: u64) -> bool {
+        (entry & (SLPT_READ | SLPT_WRITE)) != 0
     }
-    frame::free_frame(table_pa);
+    #[inline]
+    fn is_branch(entry: u64, level: usize) -> bool {
+        level > 0 && (entry & (SLPT_READ | SLPT_WRITE)) != 0 && (entry & (1 << 7)) == 0
+    }
+    #[inline]
+    fn is_leaf(entry: u64, level: usize) -> bool {
+        level == 0 && (entry & (SLPT_READ | SLPT_WRITE)) != 0
+    }
+    #[inline]
+    fn entry_addr(entry: u64, _level: usize) -> u64 {
+        entry & PHYS_ADDR_MASK
+    }
+    #[inline]
+    fn make_branch(next_pa: u64) -> u64 {
+        (next_pa & PHYS_ADDR_MASK) | SLPT_READ | SLPT_WRITE
+    }
 }
 
 impl IntelVtd {
@@ -370,7 +373,13 @@ impl IntelVtd {
         self.invalidate_iotlb_domain(domain_id);
 
         if !dom.slpt_root.is_null() {
-            free_slpt_subtree(dom.slpt_root, self.slpt_levels - 1);
+            pt_walk::free_tables_range::<VtdSlptConfig, _>(
+                &mut KernelPtMem,
+                dom.slpt_root.0,
+                self.slpt_levels,
+                0,
+                512,
+            );
         }
     }
 
@@ -425,36 +434,22 @@ impl IntelVtd {
             return Err(errno::ERR_INVAL);
         }
         let dom = self.find_domain(domain_id).ok_or(errno::ERR_INVAL)?;
-        let top_level = self.slpt_levels - 1;
-        let mut table_pa = dom.slpt_root;
+        let mut mem = KernelPtMem;
+        let l0_pa = pt_walk::walk_to_level_alloc::<VtdSlptConfig, _>(
+            &mut mem,
+            dom.slpt_root.0,
+            self.slpt_levels,
+            0,
+            iova,
+        )?;
 
-        for level in (1..=top_level).rev() {
-            let idx = ((iova >> (12 + level * 9)) & 0x1FF) as usize;
-            let table = table_slice_mut(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & (SLPT_READ | SLPT_WRITE)) == 0 {
-                let next_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-                let desc = (next_pa.0 & PHYS_ADDR_MASK) | SLPT_READ | SLPT_WRITE;
-                unsafe {
-                    (&raw mut table[idx]).write_volatile(desc);
-                }
-                table_pa = next_pa;
-            } else {
-                table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
-            }
-        }
-
-        let l0_idx = ((iova >> 12) & 0x1FF) as usize;
-        let l0 = table_slice_mut(table_pa);
         let perm = if writable {
             SLPT_READ | SLPT_WRITE
         } else {
             SLPT_READ
         };
         let pte = (phys & PHYS_ADDR_MASK) | perm;
-        unsafe {
-            (&raw mut l0[l0_idx]).write_volatile(pte);
-        }
+        mem.write_entry(l0_pa, pt_walk::va_level_index(iova, 0), pte);
         fence(Ordering::SeqCst);
         Ok(())
     }
@@ -465,32 +460,20 @@ impl IntelVtd {
             return Err(errno::ERR_INVAL);
         }
         let dom = self.find_domain(domain_id).ok_or(errno::ERR_INVAL)?;
-        let top_level = self.slpt_levels - 1;
-        let mut table_pa = dom.slpt_root;
-
-        for level in (1..=top_level).rev() {
-            let idx = ((iova >> (12 + level * 9)) & 0x1FF) as usize;
-            let table = table_slice(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & (SLPT_READ | SLPT_WRITE)) == 0 {
-                return Err(errno::ERR_INVAL);
+        match pt_walk::unmap_4k_walk::<VtdSlptConfig, _>(
+            &mut KernelPtMem,
+            dom.slpt_root.0,
+            self.slpt_levels,
+            iova,
+            false,
+            || {},
+        ) {
+            Some(Unmap4kOutcome::Cleared4k(old_phys)) => {
+                fence(Ordering::SeqCst);
+                Ok(old_phys)
             }
-            table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
+            _ => Err(errno::ERR_INVAL),
         }
-
-        let l0_idx = ((iova >> 12) & 0x1FF) as usize;
-        let l0 = table_slice_mut(table_pa);
-        let slot = &raw mut l0[l0_idx];
-        let entry = unsafe { slot.read_volatile() };
-        if (entry & (SLPT_READ | SLPT_WRITE)) == 0 {
-            return Err(errno::ERR_INVAL);
-        }
-        let old_phys = entry & PHYS_ADDR_MASK;
-        unsafe {
-            slot.write_volatile(0);
-        }
-        fence(Ordering::SeqCst);
-        Ok(old_phys)
     }
 
     /// Invalidates VT-d Context Cache and Domain-Selective IOTLB entries for `domain_id`.
@@ -505,25 +488,6 @@ impl IntelVtd {
             return None;
         }
         let dom = self.find_domain(domain_id)?;
-        let top_level = self.slpt_levels - 1;
-        let mut table_pa = dom.slpt_root;
-
-        for level in (1..=top_level).rev() {
-            let idx = ((iova >> (12 + level * 9)) & 0x1FF) as usize;
-            let table = table_slice(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & (SLPT_READ | SLPT_WRITE)) == 0 {
-                return None;
-            }
-            table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
-        }
-
-        let l0_idx = ((iova >> 12) & 0x1FF) as usize;
-        let l0 = table_slice(table_pa);
-        let entry = unsafe { (&raw const l0[l0_idx]).read_volatile() };
-        if (entry & (SLPT_READ | SLPT_WRITE)) == 0 {
-            return None;
-        }
-        Some((entry & PHYS_ADDR_MASK) | (iova & PAGE_OFFSET_MASK))
+        pt_walk::translate::<VtdSlptConfig, _>(&KernelPtMem, dom.slpt_root.0, self.slpt_levels, iova)
     }
 }

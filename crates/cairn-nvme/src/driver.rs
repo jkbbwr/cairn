@@ -3,11 +3,15 @@
 
 use core::hint::spin_loop;
 use core::ptr;
-use core::sync::atomic::{Ordering, compiler_fence};
 
-use cairn_abi::{PAGE_SIZE, cap_rights, errno, iommu_kind, opcode, pci_query};
+use cairn_abi::{PAGE_SIZE, errno};
 use cairn_fs::{BlockDevice, BlockReader, SECTOR_SIZE};
-use cairn_rt::{CapId, Sqe, SystemRing, enter_flags, ring_enter};
+use cairn_rt::pci::{
+    DmaBuffer, MmioRegion, close_cap_best_effort, count_pci_devices, create_iommu_domain,
+    find_pci_device, iommu_unmap_range, map_pci_bar, unmap_mem_best_effort,
+};
+pub use cairn_rt::pci::{IOMMU_MAP_CHUNK, MAX_PCI_DEVICES, dma_mb, dma_rmb, dma_wmb};
+use cairn_rt::{CapId, SystemRing, enter_flags, ring_enter};
 
 use crate::cmd::{
     IDENTIFY_DATA_LEN, IdentifyController, IdentifyNamespace, NvmeDsmRange, create_io_cq,
@@ -18,9 +22,6 @@ use crate::regs::{
     CapReg, CcReg, CstsReg, NvmeCqe, NvmeSqe, REG_ACQ, REG_AQA, REG_ASQ, REG_CAP, REG_CC, REG_CSTS,
     REG_INTMS, REG_VS, VsReg, cq_head_doorbell_offset, encode_aqa, sq_tail_doorbell_offset,
 };
-
-/// Maximum PCIe device slots scanned via `OP_PCI_ENUM_INFO`.
-pub const MAX_PCI_DEVICES: u64 = 32;
 
 /// PCI Class Code for Mass Storage Controller (`0x01`).
 pub const NVME_PCI_CLASS: u8 = 0x01;
@@ -35,9 +36,6 @@ pub const NVME_PCI_PACKED_CLASS: u64 = ((NVME_PCI_CLASS as u64) << 16)
 
 /// Default non-identity IOVA used for NVMe DMA mappings.
 pub const DEFAULT_DMA_IOVA: u64 = 0x0000_0000_3000_0000;
-
-/// Maximum single `OP_IOMMU_MAP` / `OP_IOMMU_UNMAP` chunk size supported by the Cairn kernel.
-pub const IOMMU_MAP_CHUNK: u64 = 64 * 1024;
 
 /// Number of contiguous 4 KiB DMA pages allocated for the data bounce buffer (16 pages = 64 KiB).
 pub const DATA_BUF_PAGES: usize = 16;
@@ -73,112 +71,6 @@ pub const MAX_IO_SPINS: usize = 10_000_000;
 /// Number of poll spins between cooperative scheduler yields.
 pub const YIELD_EVERY_SPINS: usize = 100_000;
 
-/// Orders prior DMA buffer/SQE stores before subsequent MMIO doorbell writes.
-#[inline(always)]
-pub fn dma_wmb() {
-    compiler_fence(Ordering::Release);
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        core::arch::asm!("dsb oshst", options(nostack, preserves_flags));
-    }
-    #[cfg(target_arch = "riscv64")]
-    unsafe {
-        core::arch::asm!("fence ow, ow", options(nostack, preserves_flags));
-    }
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        core::arch::asm!("sfence", options(nostack, preserves_flags));
-    }
-    #[cfg(not(any(
-        target_arch = "aarch64",
-        target_arch = "riscv64",
-        target_arch = "x86_64"
-    )))]
-    core::sync::atomic::fence(Ordering::Release);
-}
-
-/// Orders prior CQE phase reads before subsequent DMA data buffer reads.
-#[inline(always)]
-pub fn dma_rmb() {
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        core::arch::asm!("dsb oshld", options(nostack, preserves_flags));
-    }
-    #[cfg(target_arch = "riscv64")]
-    unsafe {
-        core::arch::asm!("fence ir, ir", options(nostack, preserves_flags));
-    }
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        core::arch::asm!("lfence", options(nostack, preserves_flags));
-    }
-    #[cfg(not(any(
-        target_arch = "aarch64",
-        target_arch = "riscv64",
-        target_arch = "x86_64"
-    )))]
-    core::sync::atomic::fence(Ordering::Acquire);
-    compiler_fence(Ordering::Acquire);
-}
-
-/// Full system memory and MMIO barrier for NVMe register transitions and doorbells.
-#[inline(always)]
-pub fn dma_mb() {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-    }
-    #[cfg(target_arch = "riscv64")]
-    unsafe {
-        core::arch::asm!("fence iorw, iorw", options(nostack, preserves_flags));
-    }
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        core::arch::asm!("mfence", options(nostack, preserves_flags));
-    }
-    #[cfg(not(any(
-        target_arch = "aarch64",
-        target_arch = "riscv64",
-        target_arch = "x86_64"
-    )))]
-    core::sync::atomic::fence(Ordering::SeqCst);
-    compiler_fence(Ordering::SeqCst);
-}
-
-#[inline]
-fn bump_ud(seq: &mut u64) -> u64 {
-    *seq = seq.wrapping_add(1);
-    *seq
-}
-
-#[inline]
-unsafe fn mmio_read32(base: *const u8, off: usize) -> u32 {
-    unsafe { ptr::read_volatile(base.add(off) as *const u32) }
-}
-
-#[inline]
-unsafe fn mmio_write32(base: *mut u8, off: usize, val: u32) {
-    unsafe { ptr::write_volatile(base.add(off) as *mut u32, val) }
-}
-
-#[inline]
-unsafe fn mmio_read64_split(base: *const u8, off: usize) -> u64 {
-    unsafe {
-        let lo = mmio_read32(base, off) as u64;
-        let hi = mmio_read32(base, off + 4) as u64;
-        lo | (hi << 32)
-    }
-}
-
-#[inline]
-unsafe fn mmio_write64_split(base: *mut u8, off: usize, val: u64) {
-    unsafe {
-        mmio_write32(base, off, val as u32);
-        mmio_write32(base, off + 4, (val >> 32) as u32);
-    }
-}
-
 /// Returns `true` if a packed PCI class word (`(class << 16) | (subclass << 8) | prog_if`)
 /// identifies an NVMe PCIe controller (`0x01:0x08:0x02`).
 #[inline]
@@ -189,24 +81,9 @@ pub const fn is_nvme_pci_class(packed_class: u64) -> bool {
 /// Counts NVMe PCIe controllers (`class=0x01, subclass=0x08, prog_if=0x02`) discovered across
 /// PCIe device indices `0..MAX_PCI_DEVICES`.
 pub fn count_nvme_devices(sys: &mut SystemRing, next_ud: &mut u64) -> usize {
-    let mut count = 0usize;
-    for dev_idx in 0..MAX_PCI_DEVICES {
-        let Ok(cqe) = sys.submit_sync(Sqe {
-            opcode: opcode::OP_PCI_ENUM_INFO,
-            user_data: bump_ud(next_ud),
-            args: [dev_idx, pci_query::IDENTITY, 0, 0],
-            ..Sqe::default()
-        }) else {
-            break;
-        };
-        if cqe.result < 0 {
-            break;
-        }
-        if is_nvme_pci_class(cqe.aux64) {
-            count += 1;
-        }
-    }
-    count
+    count_pci_devices(sys, next_ud, |dev| {
+        is_nvme_pci_class(dev.packed_class() as u64)
+    })
 }
 
 /// Finds the `ordinal`-th NVMe PCIe controller (`class=0x01, subclass=0x08, prog_if=0x02`)
@@ -216,28 +93,10 @@ pub fn find_nvme_device(
     next_ud: &mut u64,
     ordinal: usize,
 ) -> Result<u64, i64> {
-    let mut seen = 0usize;
-    for dev_idx in 0..MAX_PCI_DEVICES {
-        let cqe = sys.submit_sync(Sqe {
-            opcode: opcode::OP_PCI_ENUM_INFO,
-            user_data: bump_ud(next_ud),
-            args: [dev_idx, pci_query::IDENTITY, 0, 0],
-            ..Sqe::default()
-        })?;
-        if cqe.result == errno::ERR_INVAL {
-            break;
-        }
-        if cqe.result < 0 {
-            return Err(cqe.result);
-        }
-        if is_nvme_pci_class(cqe.aux64) {
-            if seen == ordinal {
-                return Ok(dev_idx);
-            }
-            seen += 1;
-        }
-    }
-    Err(errno::ERR_INVAL)
+    find_pci_device(sys, next_ud, ordinal, |dev| {
+        is_nvme_pci_class(dev.packed_class() as u64)
+    })
+    .map(|dev| dev.dev_idx)
 }
 
 /// Configuration passed to [`NvmeDriver::probe_with_config`].
@@ -456,7 +315,7 @@ pub struct NvmeDriver {
     iommu_cap: CapId,
     iommu_kind: u32,
     mem_cap: Option<CapId>,
-    bar0: *mut u8,
+    bar0: MmioRegion,
     dma_va: *mut u8,
     dma_iova: u64,
     dma_len: u64,
@@ -527,123 +386,42 @@ impl NvmeDriver {
         let dev_idx = find_nvme_device(sys, next_ud, cfg.ordinal)?;
 
         // Step 2: Map BAR0 MMIO register space via OP_PCI_BAR_MAP.
-        let bar_cqe = sys.submit_sync(Sqe {
-            opcode: opcode::OP_PCI_BAR_MAP,
-            user_data: bump_ud(next_ud),
-            args: [dev_idx, 0, cfg.bar0_map_va, 0],
-            ..Sqe::default()
-        })?;
-        if bar_cqe.result < 0 {
-            return Err(bar_cqe.result);
-        }
-        let bar_size = bar_cqe.result as usize;
-        if bar_size < 0x1010 {
+        let bar0 = map_pci_bar(sys, next_ud, dev_idx, 0, cfg.bar0_map_va)?;
+        if bar0.len() < 0x1010 {
             return Err(errno::ERR_INVAL);
         }
 
         // Step 3: Create & attach hardware IOMMU domain via OP_IOMMU_DOMAIN_CREATE.
-        let iommu_cqe = sys.submit_sync(Sqe {
-            opcode: opcode::OP_IOMMU_DOMAIN_CREATE,
-            user_data: bump_ud(next_ud),
-            args: [dev_idx, 0, 0, 0],
-            ..Sqe::default()
-        })?;
-        if iommu_cqe.result < 0 {
-            return Err(iommu_cqe.result);
-        }
-        let iommu_cap = CapId(iommu_cqe.result as u32);
-        let kind = iommu_cqe.aux32;
-        if cfg.require_hw_iommu {
-            if kind < iommu_kind::ARM_SMMUV3 || kind > iommu_kind::RISCV_IOMMU {
-                Self::close_cap_best_effort(sys, next_ud, iommu_cap);
-                return Err(errno::ERR_INVAL);
-            }
-        } else if kind > iommu_kind::RISCV_IOMMU {
-            Self::close_cap_best_effort(sys, next_ud, iommu_cap);
-            return Err(errno::ERR_INVAL);
-        }
+        let (iommu_cap, kind) = create_iommu_domain(sys, next_ud, dev_idx, cfg.require_hw_iommu)?;
 
-        // Step 4: Allocate 6 zeroed 4 KiB DMA pages via OP_MEM_ALLOC.
-        let alloc_cqe = match sys.submit_sync(Sqe {
-            opcode: opcode::OP_MEM_ALLOC,
-            cap_or_grant: CapId::SELF_QUOTA.raw(),
-            user_data: bump_ud(next_ud),
-            args: [DMA_PAGES, 0, 0, 0],
-            ..Sqe::default()
-        }) {
-            Ok(cqe) if cqe.result >= 0 => cqe,
-            Ok(cqe) => {
-                Self::close_cap_best_effort(sys, next_ud, iommu_cap);
-                return Err(cqe.result);
-            }
-            Err(e) => {
-                Self::close_cap_best_effort(sys, next_ud, iommu_cap);
-                return Err(e);
+        // Step 4-6: Allocate, user-map, and IOMMU-map DMA pages in 64 KiB chunks.
+        let dma = match DmaBuffer::alloc_and_map(
+            sys,
+            next_ud,
+            iommu_cap,
+            DMA_PAGES,
+            cfg.dma_user_va,
+            cfg.dma_iova,
+        ) {
+            Ok(buf) => buf,
+            Err(err) => {
+                close_cap_best_effort(sys, next_ud, iommu_cap);
+                return Err(err);
             }
         };
-        let mem_cap = CapId(alloc_cqe.result as u32);
-
-        // Step 5: Map DMA pages into our own address space via OP_MEM_MAP (RW).
-        let map_mem_cqe = match sys.submit_sync(Sqe {
-            opcode: opcode::OP_MEM_MAP,
-            cap_or_grant: mem_cap.raw(),
-            user_data: bump_ud(next_ud),
-            args: [
-                CapId::SELF_DOMAIN.raw() as u64,
-                cfg.dma_user_va,
-                (cap_rights::READ | cap_rights::WRITE) as u64,
-                0,
-            ],
-            ..Sqe::default()
-        }) {
-            Ok(cqe) if cqe.result >= 0 => cqe,
-            Ok(cqe) => {
-                Self::close_cap_best_effort(sys, next_ud, mem_cap);
-                Self::close_cap_best_effort(sys, next_ud, iommu_cap);
-                return Err(cqe.result);
-            }
-            Err(e) => {
-                Self::close_cap_best_effort(sys, next_ud, mem_cap);
-                Self::close_cap_best_effort(sys, next_ud, iommu_cap);
-                return Err(e);
-            }
-        };
-        let mapped_dma_va = if map_mem_cqe.aux64 != 0 {
-            map_mem_cqe.aux64
-        } else {
-            cfg.dma_user_va
-        };
-        if mapped_dma_va == 0 {
-            Self::close_cap_best_effort(sys, next_ud, mem_cap);
-            Self::close_cap_best_effort(sys, next_ud, iommu_cap);
-            return Err(errno::ERR_INVAL);
-        }
-
-        // Step 6: Map DMA pages into the hardware IOMMU domain (`mapped_dma_va` -> `dma_iova`)
-        // in kernel-sized `IOMMU_MAP_CHUNK` (64 KiB) batches.
-        if let Err(err) =
-            Self::iommu_map_range(sys, next_ud, iommu_cap, mapped_dma_va, cfg.dma_iova, DMA_LEN)
-        {
-            Self::unmap_mem_best_effort(sys, next_ud, mapped_dma_va, DMA_LEN);
-            Self::close_cap_best_effort(sys, next_ud, mem_cap);
-            Self::close_cap_best_effort(sys, next_ud, iommu_cap);
-            return Err(err);
-        }
 
         // Step 7: Bring up NVMe 1.4 controller over mapped BAR0 & DMA pages.
-        let bar0 = cfg.bar0_map_va as *mut u8;
-        let dma_va = mapped_dma_va as *mut u8;
         match unsafe {
             Self::init_from_raw(
                 dev_idx as u32,
                 iommu_cap,
                 kind,
-                Some(mem_cap),
-                bar0,
-                bar_size,
-                dma_va,
-                cfg.dma_iova,
-                DMA_LEN,
+                Some(dma.mem_cap()),
+                bar0.base(),
+                bar0.len(),
+                dma.va(),
+                dma.iova(),
+                dma.len(),
             )
         } {
             Ok(drv) => Ok(drv),
@@ -651,10 +429,8 @@ impl NvmeDriver {
                 unsafe {
                     let _ = Self::disable_bar0(bar0);
                 }
-                let _ = Self::unmap_iommu_best_effort(sys, next_ud, iommu_cap, cfg.dma_iova, DMA_LEN);
-                Self::unmap_mem_best_effort(sys, next_ud, mapped_dma_va, DMA_LEN);
-                Self::close_cap_best_effort(sys, next_ud, mem_cap);
-                Self::close_cap_best_effort(sys, next_ud, iommu_cap);
+                let _ = dma.teardown(sys, next_ud, iommu_cap);
+                close_cap_best_effort(sys, next_ud, iommu_cap);
                 Err(err)
             }
         }
@@ -701,9 +477,11 @@ impl NvmeDriver {
         }
         dma_wmb();
 
+        let bar0 = unsafe { MmioRegion::from_raw(bar0, bar_size) };
+
         // Read CAP and VS registers.
-        let cap = CapReg::new(unsafe { mmio_read64_split(bar0, REG_CAP) });
-        let version = VsReg::new(unsafe { mmio_read32(bar0, REG_VS) });
+        let cap = CapReg::new(unsafe { bar0.read64_split(REG_CAP) });
+        let version = VsReg::new(unsafe { bar0.read32(REG_VS) });
 
         if !cap.supports_nvm_cmd_set() {
             return Err(errno::ERR_INVAL);
@@ -728,7 +506,7 @@ impl NvmeDriver {
 
         // Mask all controller interrupts (driver uses polled CQ mode).
         unsafe {
-            mmio_write32(bar0, REG_INTMS, 0xFFFF_FFFF);
+            bar0.write32(REG_INTMS, 0xFFFF_FFFF);
             dma_mb();
         }
 
@@ -741,15 +519,15 @@ impl NvmeDriver {
         let asq_iova = dma_iova + ASQ_OFF as u64;
         let acq_iova = dma_iova + ACQ_OFF as u64;
         unsafe {
-            mmio_write32(bar0, REG_AQA, encode_aqa(admin_depth, admin_depth));
-            mmio_write64_split(bar0, REG_ASQ, asq_iova);
-            mmio_write64_split(bar0, REG_ACQ, acq_iova);
+            bar0.write32(REG_AQA, encode_aqa(admin_depth, admin_depth));
+            bar0.write64_split(REG_ASQ, asq_iova);
+            bar0.write64_split(REG_ACQ, acq_iova);
             dma_mb();
         }
 
         // Enable controller (EN=1, CSS=0, MPS=0 [4 KiB], AMS=0, IOSQES=6, IOCQES=4).
         unsafe {
-            mmio_write32(bar0, REG_CC, CcReg::enable_nvm_4k().raw());
+            bar0.write32(REG_CC, CcReg::enable_nvm_4k().raw());
             dma_mb();
             Self::wait_ready(bar0, true)?;
         }
@@ -763,8 +541,8 @@ impl NvmeDriver {
                 dma_va.add(ACQ_OFF) as *const NvmeCqe,
                 asq_iova,
                 acq_iova,
-                bar0.add(sq_tail_doorbell_offset(0, stride)) as *mut u32,
-                bar0.add(cq_head_doorbell_offset(0, stride)) as *mut u32,
+                bar0.base().add(sq_tail_doorbell_offset(0, stride)) as *mut u32,
+                bar0.base().add(cq_head_doorbell_offset(0, stride)) as *mut u32,
             )
         };
 
@@ -823,8 +601,8 @@ impl NvmeDriver {
                 dma_va.add(IOCQ_OFF) as *const NvmeCqe,
                 iosq_iova,
                 iocq_iova,
-                bar0.add(sq_tail_doorbell_offset(1, stride)) as *mut u32,
-                bar0.add(cq_head_doorbell_offset(1, stride)) as *mut u32,
+                bar0.base().add(sq_tail_doorbell_offset(1, stride)) as *mut u32,
+                bar0.base().add(cq_head_doorbell_offset(1, stride)) as *mut u32,
             )
         };
 
@@ -849,9 +627,9 @@ impl NvmeDriver {
         })
     }
 
-    unsafe fn wait_ready(bar0: *const u8, expect_ready: bool) -> Result<(), i64> {
+    unsafe fn wait_ready(bar0: MmioRegion, expect_ready: bool) -> Result<(), i64> {
         for spin in 0..MAX_READY_SPINS {
-            let csts = CstsReg::new(unsafe { mmio_read32(bar0, REG_CSTS) });
+            let csts = CstsReg::new(unsafe { bar0.read32(REG_CSTS) });
             if csts.cfs() {
                 return Err(errno::ERR_INVAL);
             }
@@ -867,110 +645,15 @@ impl NvmeDriver {
         Err(errno::ERR_TIMEOUT)
     }
 
-    unsafe fn disable_bar0(bar0: *mut u8) -> Result<(), i64> {
-        let cc = CcReg::new(unsafe { mmio_read32(bar0, REG_CC) });
+    unsafe fn disable_bar0(bar0: MmioRegion) -> Result<(), i64> {
+        let cc = CcReg::new(unsafe { bar0.read32(REG_CC) });
         if cc.enabled() {
             unsafe {
-                mmio_write32(bar0, REG_CC, cc.with_en(false).raw());
+                bar0.write32(REG_CC, cc.with_en(false).raw());
                 dma_mb();
             }
         }
         unsafe { Self::wait_ready(bar0, false) }
-    }
-
-    fn close_cap_best_effort(sys: &mut SystemRing, next_ud: &mut u64, cap: CapId) {
-        let _ = sys.submit_sync(Sqe {
-            opcode: opcode::OP_CAP_CLOSE,
-            cap_or_grant: cap.raw(),
-            user_data: bump_ud(next_ud),
-            ..Sqe::default()
-        });
-    }
-
-    fn unmap_mem_best_effort(sys: &mut SystemRing, next_ud: &mut u64, va: u64, len: u64) {
-        let _ = sys.submit_sync(Sqe {
-            opcode: opcode::OP_MEM_UNMAP,
-            cap_or_grant: CapId::SELF_DOMAIN.raw(),
-            user_data: bump_ud(next_ud),
-            args: [va, len, 0, 0],
-            ..Sqe::default()
-        });
-    }
-
-    fn iommu_map_range(
-        sys: &mut SystemRing,
-        next_ud: &mut u64,
-        iommu_cap: CapId,
-        user_va: u64,
-        iova: u64,
-        total_len: u64,
-    ) -> Result<(), i64> {
-        // Touch every page so demand-zero mappings are backed before OP_IOMMU_MAP.
-        let mut page_off = 0u64;
-        while page_off < total_len {
-            unsafe {
-                ptr::write_volatile((user_va + page_off) as *mut u64, 0);
-            }
-            page_off += PAGE_SIZE as u64;
-        }
-
-        let mut mapped = 0u64;
-        while mapped < total_len {
-            let chunk = (total_len - mapped).min(IOMMU_MAP_CHUNK);
-            match sys.submit_sync(Sqe {
-                opcode: opcode::OP_IOMMU_MAP,
-                cap_or_grant: iommu_cap.raw(),
-                user_data: bump_ud(next_ud),
-                args: [iova + mapped, user_va + mapped, chunk, 1],
-                ..Sqe::default()
-            }) {
-                Ok(cqe) if cqe.result >= 0 => mapped += chunk,
-                Ok(cqe) => {
-                    let _ = Self::unmap_iommu_best_effort(sys, next_ud, iommu_cap, iova, mapped);
-                    return Err(cqe.result);
-                }
-                Err(e) => {
-                    let _ = Self::unmap_iommu_best_effort(sys, next_ud, iommu_cap, iova, mapped);
-                    return Err(e);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn unmap_iommu_best_effort(
-        sys: &mut SystemRing,
-        next_ud: &mut u64,
-        iommu_cap: CapId,
-        iova: u64,
-        len: u64,
-    ) -> Result<(), i64> {
-        let mut first_err = Ok(());
-        let mut off = 0u64;
-        while off < len {
-            let chunk = (len - off).min(IOMMU_MAP_CHUNK);
-            match sys.submit_sync(Sqe {
-                opcode: opcode::OP_IOMMU_UNMAP,
-                cap_or_grant: iommu_cap.raw(),
-                user_data: bump_ud(next_ud),
-                args: [iova + off, chunk, 0, 0],
-                ..Sqe::default()
-            }) {
-                Ok(cqe) if cqe.result >= 0 => {}
-                Ok(cqe) => {
-                    if first_err.is_ok() {
-                        first_err = Err(cqe.result);
-                    }
-                }
-                Err(e) => {
-                    if first_err.is_ok() {
-                        first_err = Err(e);
-                    }
-                }
-            }
-            off += chunk;
-        }
-        first_err
     }
 
     /// Encodes `(PRP1, PRP2)` for a DMA data transfer of `byte_len` bytes starting at `buf_off`
@@ -1254,12 +937,12 @@ impl NvmeDriver {
             let _ = self.admin_q.submit_and_wait(delete_io_sq(0, 1));
             let _ = self.admin_q.submit_and_wait(delete_io_cq(0, 1));
 
-            let cc = CcReg::new(mmio_read32(self.bar0, REG_CC));
-            mmio_write32(self.bar0, REG_CC, cc.with_shn(CcReg::SHN_NORMAL).raw());
+            let cc = CcReg::new(self.bar0.read32(REG_CC));
+            self.bar0.write32(REG_CC, cc.with_shn(CcReg::SHN_NORMAL).raw());
             dma_mb();
 
             for spin in 0..MAX_READY_SPINS {
-                let csts = CstsReg::new(mmio_read32(self.bar0, REG_CSTS));
+                let csts = CstsReg::new(self.bar0.read32(REG_CSTS));
                 if csts.cfs() || csts.shst() == CstsReg::SHST_COMPLETE {
                     break;
                 }
@@ -1285,19 +968,13 @@ impl NvmeDriver {
         let _ = self.flush();
         self.shutdown_controller();
 
-        let unmap_res = Self::unmap_iommu_best_effort(
-            sys,
-            next_ud,
-            self.iommu_cap,
-            self.dma_iova,
-            self.dma_len,
-        );
+        let unmap_res = iommu_unmap_range(sys, next_ud, self.iommu_cap, self.dma_iova, self.dma_len);
 
         if let Some(mem_cap) = self.mem_cap {
-            Self::unmap_mem_best_effort(sys, next_ud, self.dma_va as u64, self.dma_len);
-            Self::close_cap_best_effort(sys, next_ud, mem_cap);
+            unmap_mem_best_effort(sys, next_ud, self.dma_va as u64, self.dma_len);
+            close_cap_best_effort(sys, next_ud, mem_cap);
         }
-        Self::close_cap_best_effort(sys, next_ud, self.iommu_cap);
+        close_cap_best_effort(sys, next_ud, self.iommu_cap);
 
         unmap_res
     }

@@ -8,8 +8,12 @@ use core::hint::spin_loop;
 use core::mem::size_of;
 use core::ptr;
 
-use cairn_abi::{errno, pci_query};
-use cairn_rt::{CapId, PAGE_SIZE, Sqe, SystemRing, enter_flags, opcode, ring_enter};
+use cairn_abi::errno;
+use cairn_rt::pci::{
+    MmioRegion, close_cap_best_effort, count_pci_devices, create_iommu_domain, find_pci_device,
+    iommu_map_range, iommu_unmap_range, map_pci_bar,
+};
+use cairn_rt::{CapId, SystemRing, enter_flags, ring_enter};
 use cairn_virtio::{dma_mb, dma_rmb, dma_wmb};
 
 // ============================================================================
@@ -53,7 +57,6 @@ const OUT_STREAM_TAG: u8 = 1;
 /// Input stream tag (`1..=15`) assigned to `ISD0` and ADC widget.
 const IN_STREAM_TAG: u8 = 2;
 
-const MAX_PCI_DEVICES: u64 = 32;
 const RESET_POLL_SPINS: usize = 2_000_000;
 const VERB_POLL_SPINS: usize = 500_000;
 const YIELD_EVERY: usize = 4096;
@@ -238,7 +241,7 @@ pub struct HdaController {
     pci_vendor_device: u32,
     iommu_cap: CapId,
     iommu_kind: u32,
-    bar0: *mut u8,
+    bar0: MmioRegion,
     dma_va: *mut u8,
     dma_iova: u64,
     iss: usize,
@@ -254,35 +257,12 @@ pub struct HdaController {
     in_read_pos: usize,
 }
 
-#[inline]
-fn bump_ud(seq: &mut u64) -> u64 {
-    *seq = seq.wrapping_add(1);
-    *seq
-}
-
 impl HdaController {
     /// Counts PCIe Intel HDA controllers (`class 0x04, subclass 0x03`) in PCI slots `0..32`.
     pub fn count_hda_devices(sys: &mut SystemRing, next_ud: &mut u64) -> usize {
-        let mut count = 0usize;
-        for dev_idx in 0..MAX_PCI_DEVICES {
-            let Ok(cqe) = sys.submit_sync(Sqe {
-                opcode: opcode::OP_PCI_ENUM_INFO,
-                user_data: bump_ud(next_ud),
-                args: [dev_idx, pci_query::IDENTITY, 0, 0],
-                ..Sqe::default()
-            }) else {
-                break;
-            };
-            if cqe.result < 0 {
-                break;
-            }
-            let base_class = ((cqe.aux64 >> 16) & 0xFF) as u8;
-            let sub_class = ((cqe.aux64 >> 8) & 0xFF) as u8;
-            if is_hda_pci_class(base_class, sub_class) {
-                count += 1;
-            }
-        }
-        count
+        count_pci_devices(sys, next_ud, |dev| {
+            is_hda_pci_class(dev.base_class, dev.sub_class)
+        })
     }
 
     /// Probes the first Intel HDA PCIe controller (`class 0x04, subclass 0x03`), maps BAR0
@@ -296,70 +276,27 @@ impl HdaController {
         dma_user_va: u64,
         dma_iova: u64,
     ) -> Result<Self, i64> {
-        let mut found: Option<(u32, u32)> = None;
-        for dev_idx in 0..MAX_PCI_DEVICES {
-            let id_cqe = sys.submit_sync(Sqe {
-                opcode: opcode::OP_PCI_ENUM_INFO,
-                user_data: bump_ud(next_ud),
-                args: [dev_idx, pci_query::IDENTITY, 0, 0],
-                ..Sqe::default()
-            })?;
-            if id_cqe.result < 0 {
-                break;
-            }
-            let base_class = ((id_cqe.aux64 >> 16) & 0xFF) as u8;
-            let sub_class = ((id_cqe.aux64 >> 8) & 0xFF) as u8;
-            if is_hda_pci_class(base_class, sub_class) {
-                found = Some((dev_idx as u32, id_cqe.result as u32));
-                break;
-            }
-        }
-
-        let (pci_dev_idx, pci_vendor_device) = found.ok_or(errno::ERR_INVAL)?;
+        let dev = find_pci_device(sys, next_ud, 0, |d| {
+            is_hda_pci_class(d.base_class, d.sub_class)
+        })?;
+        let pci_dev_idx = dev.dev_idx as u32;
+        let pci_vendor_device = dev.packed_vendor_device();
 
         // 1. Map BAR0 (HDA MMIO registers, 16 KiB) with Device-nGnRnE / UC attributes.
-        let bar_cqe = sys.submit_sync(Sqe {
-            opcode: opcode::OP_PCI_BAR_MAP,
-            user_data: bump_ud(next_ud),
-            args: [pci_dev_idx as u64, 0, bar_map_va, 0],
-            ..Sqe::default()
-        })?;
-        if bar_cqe.result < 0 {
-            return Err(bar_cqe.result);
-        }
+        let bar0 = map_pci_bar(sys, next_ud, dev.dev_idx, 0, bar_map_va)?;
 
         // 2. Create hardware IOMMU domain and attach this PCIe device.
-        let dom_cqe = sys.submit_sync(Sqe {
-            opcode: opcode::OP_IOMMU_DOMAIN_CREATE,
-            user_data: bump_ud(next_ud),
-            args: [pci_dev_idx as u64, 0, 0, 0],
-            ..Sqe::default()
-        })?;
-        if dom_cqe.result < 0 {
-            return Err(dom_cqe.result);
-        }
-        let iommu_cap = CapId(dom_cqe.result as u32);
-        let iommu_kind = dom_cqe.aux32;
+        let (iommu_cap, iommu_kind) = create_iommu_domain(sys, next_ud, dev.dev_idx, false)?;
 
         // 3. Zero the 64 KiB DMA pool (also faults in all demand-zero pages) and IOMMU-map it.
         unsafe {
             ptr::write_bytes(dma_user_va as *mut u8, 0, HDA_DMA_LEN as usize);
         }
-        let map_cqe = sys.submit_sync(Sqe {
-            opcode: opcode::OP_IOMMU_MAP,
-            cap_or_grant: iommu_cap.raw(),
-            user_data: bump_ud(next_ud),
-            args: [dma_iova, dma_user_va, HDA_DMA_LEN, 1],
-            ..Sqe::default()
-        })?;
-        if map_cqe.result < 0 {
-            let _ = sys.submit_sync(Sqe {
-                opcode: opcode::OP_CAP_CLOSE,
-                cap_or_grant: iommu_cap.raw(),
-                user_data: bump_ud(next_ud),
-                ..Sqe::default()
-            });
-            return Err(map_cqe.result);
+        if let Err(err) =
+            iommu_map_range(sys, next_ud, iommu_cap, dma_user_va, dma_iova, HDA_DMA_LEN)
+        {
+            close_cap_best_effort(sys, next_ud, iommu_cap);
+            return Err(err);
         }
 
         let mut ctrl = Self {
@@ -367,7 +304,7 @@ impl HdaController {
             pci_vendor_device,
             iommu_cap,
             iommu_kind,
-            bar0: bar_map_va as *mut u8,
+            bar0,
             dma_va: dma_user_va as *mut u8,
             dma_iova,
             iss: 0,
@@ -393,27 +330,27 @@ impl HdaController {
 
     #[inline]
     fn mmio_read8(&self, off: usize) -> u8 {
-        unsafe { ptr::read_volatile(self.bar0.add(off)) }
+        unsafe { self.bar0.read8(off) }
     }
     #[inline]
     fn mmio_write8(&self, off: usize, val: u8) {
-        unsafe { ptr::write_volatile(self.bar0.add(off), val) }
+        unsafe { self.bar0.write8(off, val) }
     }
     #[inline]
     fn mmio_read16(&self, off: usize) -> u16 {
-        unsafe { ptr::read_volatile(self.bar0.add(off) as *const u16) }
+        unsafe { self.bar0.read16(off) }
     }
     #[inline]
     fn mmio_write16(&self, off: usize, val: u16) {
-        unsafe { ptr::write_volatile(self.bar0.add(off) as *mut u16, val) }
+        unsafe { self.bar0.write16(off, val) }
     }
     #[inline]
     fn mmio_read32(&self, off: usize) -> u32 {
-        unsafe { ptr::read_volatile(self.bar0.add(off) as *const u32) }
+        unsafe { self.bar0.read32(off) }
     }
     #[inline]
     fn mmio_write32(&self, off: usize, val: u32) {
-        unsafe { ptr::write_volatile(self.bar0.add(off) as *mut u32, val) }
+        unsafe { self.bar0.write32(off, val) }
     }
 
     #[inline]
@@ -1047,19 +984,8 @@ impl HdaController {
     }
 
     fn teardown_iommu(&mut self, sys: &mut SystemRing, next_ud: &mut u64) {
-        let _ = sys.submit_sync(Sqe {
-            opcode: opcode::OP_IOMMU_UNMAP,
-            cap_or_grant: self.iommu_cap.raw(),
-            user_data: bump_ud(next_ud),
-            args: [self.dma_iova, HDA_DMA_LEN, 0, 0],
-            ..Sqe::default()
-        });
-        let _ = sys.submit_sync(Sqe {
-            opcode: opcode::OP_CAP_CLOSE,
-            cap_or_grant: self.iommu_cap.raw(),
-            user_data: bump_ud(next_ud),
-            ..Sqe::default()
-        });
+        let _ = iommu_unmap_range(sys, next_ud, self.iommu_cap, self.dma_iova, HDA_DMA_LEN);
+        close_cap_best_effort(sys, next_ud, self.iommu_cap);
     }
 
     /// Cleanly halts all DMA streams, stops CORB/RIRB, resets the HDA controller, and unmaps
@@ -1074,7 +1000,6 @@ impl HdaController {
         dma_mb();
         // Acknowledge any stray interrupt status before unmapping.
         let _ = self.mmio_read32(REG_INTSTS);
-        let _ = PAGE_SIZE;
         self.teardown_iommu(sys, next_ud);
         Ok(())
     }

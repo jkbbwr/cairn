@@ -17,6 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cairn_abi::errno;
 
 use crate::arch::MapFlags;
+use crate::arch::pt_walk::{self, KernelPtMem, PtConfig, PtMem, Unmap4kOutcome};
 use crate::mm::frame::{self, PAGE_SIZE, PhysAddr};
 
 /// Hardware 2 MiB megapage size (Sv39/Sv48 L1 leaf PTE, 512 * 4 KiB pages).
@@ -208,39 +209,18 @@ fn map_dynamic_mmio_locked(
         return Err(errno::ERR_NOMEM);
     }
 
-    let top_level = active_mode().levels() - 1;
+    let levels = active_mode().levels();
     let root_pa = kernel_root_phys();
     let pte_flags = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D;
+    let mut mem = KernelPtMem;
 
     for i in 0..pages {
         let va = va_base + (i as u64) * (PAGE_SIZE as u64);
         let pa = PhysAddr(phys_aligned + (i as u64) * (PAGE_SIZE as u64));
-        let mut table_pa = root_pa;
-
-        for level in (1..=top_level).rev() {
-            let idx = va_level_index(va, level);
-            let table = table_slice_mut(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & PTE_V) == 0 {
-                let next_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-                let branch = pa_to_pte_ppn(next_pa) | PTE_V;
-                unsafe {
-                    (&raw mut table[idx]).write_volatile(branch);
-                }
-                table_pa = next_pa;
-            } else if is_branch(entry) {
-                table_pa = pte_to_pa(entry);
-            } else {
-                return Err(errno::ERR_BUSY);
-            }
-        }
-
-        let l0_idx = va_level_index(va, 0);
-        let l0 = table_slice_mut(table_pa);
+        let l0_pa =
+            pt_walk::walk_to_level_alloc::<RiscvPtConfig, _>(&mut mem, root_pa.0, levels, 0, va)?;
         let pte = pa_to_pte_ppn(pa) | pte_flags;
-        unsafe {
-            (&raw mut l0[l0_idx]).write_volatile(pte);
-        }
+        mem.write_entry(l0_pa, pt_walk::va_level_index(va, 0), pte);
     }
 
     MMIO_DYN_NEXT.store(va_end, Ordering::Release);
@@ -273,16 +253,6 @@ fn kernel_root_phys() -> PhysAddr {
 }
 
 #[inline]
-fn table_slice_mut(pa: PhysAddr) -> &'static mut [u64; 512] {
-    unsafe { &mut *(frame::phys_to_virt(pa) as *mut [u64; 512]) }
-}
-
-#[inline]
-fn table_slice(pa: PhysAddr) -> &'static [u64; 512] {
-    unsafe { &*(frame::phys_to_virt(pa) as *const [u64; 512]) }
-}
-
-#[inline]
 fn pte_to_pa(pte: u64) -> PhysAddr {
     PhysAddr(((pte >> 10) & PTE_PPN_MASK) << 12)
 }
@@ -292,19 +262,33 @@ fn pa_to_pte_ppn(pa: PhysAddr) -> u64 {
     ((pa.0 >> 12) & PTE_PPN_MASK) << 10
 }
 
-#[inline]
-fn va_level_index(va: u64, level: usize) -> usize {
-    ((va >> (12 + level * 9)) & 0x1FF) as usize
-}
+struct RiscvPtConfig;
 
-#[inline]
-fn is_leaf(pte: u64) -> bool {
-    (pte & PTE_V) != 0 && (pte & PTE_RWX) != 0
-}
-
-#[inline]
-fn is_branch(pte: u64) -> bool {
-    (pte & PTE_V) != 0 && (pte & PTE_RWX) == 0
+impl PtConfig for RiscvPtConfig {
+    #[inline]
+    fn is_valid(entry: u64) -> bool {
+        (entry & PTE_V) != 0
+    }
+    #[inline]
+    fn is_branch(entry: u64, level: usize) -> bool {
+        level > 0 && (entry & PTE_V) != 0 && (entry & PTE_RWX) == 0
+    }
+    #[inline]
+    fn is_leaf(entry: u64, _level: usize) -> bool {
+        (entry & PTE_V) != 0 && (entry & PTE_RWX) != 0
+    }
+    #[inline]
+    fn entry_addr(entry: u64, _level: usize) -> u64 {
+        pte_to_pa(entry).0
+    }
+    #[inline]
+    fn make_branch(next_pa: u64) -> u64 {
+        pa_to_pte_ppn(PhysAddr(next_pa)) | PTE_V
+    }
+    #[inline]
+    fn split_2m_leaf(leaf_pte: u64, sub_pa: u64) -> u64 {
+        pa_to_pte_ppn(PhysAddr(sub_pa)) | (leaf_pte & 0x3FF)
+    }
 }
 
 /// Allocates the next non-zero 16-bit ASID, flushing all TLBs on generation rollover.
@@ -329,14 +313,11 @@ impl VSpace {
     /// from the active kernel root so the higher-half kernel and HHDM stay mapped across `satp` switches.
     pub fn new(asid: u16) -> Option<Self> {
         let root_phys = frame::alloc_frame()?;
-        let kernel_root = table_slice(kernel_root_phys());
-        let new_root = table_slice_mut(root_phys);
-
+        let src_pa = kernel_root_phys().0;
+        let mut mem = KernelPtMem;
         for i in 256..512 {
-            let entry = unsafe { (&raw const kernel_root[i]).read_volatile() };
-            unsafe {
-                (&raw mut new_root[i]).write_volatile(entry);
-            }
+            let entry = mem.read_entry(src_pa, i);
+            mem.write_entry(root_phys.0, i, entry);
         }
 
         Some(Self { root_phys, asid })
@@ -387,40 +368,15 @@ impl VSpace {
         Ok(pte_flags)
     }
 
-    /// Splits a 2 MiB L1 megapage leaf PTE at `(l1_pa, l1_idx)` into a 512-entry 4 KiB L0
-    /// page table preserving all PTE permissions, optionally leaving `skip_l0_idx` unmapped.
-    fn split_2m_page(
-        &mut self,
-        l1_pa: PhysAddr,
-        l1_idx: usize,
-        leaf_pte: u64,
-        skip_l0_idx: Option<usize>,
-    ) -> Result<PhysAddr, i64> {
-        let l0_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-        let base_pa = pte_to_pa(leaf_pte).0 & !HUGE_PAGE_MASK;
-        let pte_flags = leaf_pte & 0x3FF;
-        let l0 = table_slice_mut(l0_pa);
-        for i in 0..512usize {
-            if skip_l0_idx == Some(i) {
-                continue;
-            }
-            let pte = pa_to_pte_ppn(PhysAddr(base_pa + (i * PAGE_SIZE) as u64)) | pte_flags;
-            unsafe {
-                (&raw mut l0[i]).write_volatile(pte);
-            }
-        }
-
-        let l1 = table_slice_mut(l1_pa);
-        let branch = pa_to_pte_ppn(l0_pa) | PTE_V;
+    #[inline]
+    fn sfence_asid(asid: u16) {
         unsafe {
-            (&raw mut l1[l1_idx]).write_volatile(branch);
             asm!(
                 "sfence.vma zero, {asid}",
-                asid = in(reg) self.asid as u64,
+                asid = in(reg) asid as u64,
                 options(nomem, nostack),
             );
         }
-        Ok(l0_pa)
     }
 
     /// Maps a single 4 KiB physical frame `pa` at virtual address `va` with `flags`.
@@ -435,42 +391,24 @@ impl VSpace {
         }
 
         let pte_flags = Self::encode_leaf_flags(flags)?;
-        let top_level = mode.levels() - 1;
-        let mut table_pa = self.root_phys;
+        let asid = self.asid;
+        let mut mem = KernelPtMem;
+        let l0_pa = pt_walk::walk_to_l0_alloc::<RiscvPtConfig, _>(
+            &mut mem,
+            self.root_phys.0,
+            mode.levels(),
+            va,
+            false,
+            || Self::sfence_asid(asid),
+        )?;
 
-        // Walk from root level down to level 1, allocating missing intermediate tables.
-        for level in (1..=top_level).rev() {
-            let idx = va_level_index(va, level);
-            let table = table_slice_mut(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-
-            if (entry & PTE_V) == 0 {
-                let next_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-                let branch = pa_to_pte_ppn(next_pa) | PTE_V;
-                unsafe {
-                    (&raw mut table[idx]).write_volatile(branch);
-                }
-                table_pa = next_pa;
-            } else if is_branch(entry) {
-                table_pa = pte_to_pa(entry);
-            } else if level == 1 && is_leaf(entry) {
-                table_pa = self.split_2m_page(table_pa, idx, entry, None)?;
-            } else {
-                // 1 GiB gigapage leaf encountered where a next-level table was expected.
-                return Err(errno::ERR_BUSY);
-            }
-        }
-
-        let l0_idx = va_level_index(va, 0);
-        let l0 = table_slice_mut(table_pa);
         let pte = pa_to_pte_ppn(pa) | pte_flags;
-
+        mem.write_entry(l0_pa, pt_walk::va_level_index(va, 0), pte);
         unsafe {
-            (&raw mut l0[l0_idx]).write_volatile(pte);
             asm!(
                 "sfence.vma {va}, {asid}",
                 va = in(reg) va,
-                asid = in(reg) self.asid as u64,
+                asid = in(reg) asid as u64,
                 options(nomem, nostack),
             );
             if flags.contains(MapFlags::EXEC) {
@@ -495,58 +433,30 @@ impl VSpace {
         }
 
         let pte_flags = Self::encode_leaf_flags(flags)?;
-        let top_level = mode.levels() - 1;
-        let mut table_pa = self.root_phys;
-
-        // Walk from root level down to level 2 to reach the L1 table.
-        for level in (2..=top_level).rev() {
-            let idx = va_level_index(va, level);
-            let table = table_slice_mut(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & PTE_V) == 0 {
-                let next_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-                let branch = pa_to_pte_ppn(next_pa) | PTE_V;
-                unsafe {
-                    (&raw mut table[idx]).write_volatile(branch);
-                }
-                table_pa = next_pa;
-            } else if is_branch(entry) {
-                table_pa = pte_to_pa(entry);
-            } else {
-                return Err(errno::ERR_BUSY);
-            }
-        }
-
-        let l1_idx = va_level_index(va, 1);
-        let l1 = table_slice_mut(table_pa);
-        let slot = &raw mut l1[l1_idx];
-        let old = unsafe { slot.read_volatile() };
-        if is_branch(old) {
-            let old_l0_pa = pte_to_pa(old);
-            let old_l0 = table_slice(old_l0_pa);
-            if old_l0.iter().any(|&e| (e & PTE_V) != 0) {
-                return Err(errno::ERR_BUSY);
-            }
-            unsafe {
-                slot.write_volatile(0);
-                asm!(
-                    "sfence.vma zero, {asid}",
-                    asid = in(reg) self.asid as u64,
-                    options(nomem, nostack),
-                );
-            }
-            frame::free_frame(old_l0_pa);
-        }
+        let asid = self.asid;
+        let mut mem = KernelPtMem;
+        let l1_pa = pt_walk::walk_to_level_alloc::<RiscvPtConfig, _>(
+            &mut mem,
+            self.root_phys.0,
+            mode.levels(),
+            1,
+            va,
+        )?;
+        let l1_idx = pt_walk::va_level_index(va, 1);
+        let old = mem.read_entry(l1_pa, l1_idx);
+        let _ = pt_walk::try_reclaim_empty_l0::<RiscvPtConfig, _>(
+            &mut mem,
+            l1_pa,
+            l1_idx,
+            old,
+            || Self::sfence_asid(asid),
+        )?;
 
         let pte = pa_to_pte_ppn(pa) | pte_flags;
-        unsafe {
-            slot.write_volatile(pte);
-            asm!(
-                "sfence.vma zero, {asid}",
-                asid = in(reg) self.asid as u64,
-                options(nomem, nostack),
-            );
-            if flags.contains(MapFlags::EXEC) {
+        mem.write_entry(l1_pa, l1_idx, pte);
+        Self::sfence_asid(asid);
+        if flags.contains(MapFlags::EXEC) {
+            unsafe {
                 asm!("fence.i", options(nomem, nostack));
             }
         }
@@ -560,38 +470,14 @@ impl VSpace {
         if va >= mode.user_va_limit() || (va & HUGE_PAGE_MASK) != 0 {
             return None;
         }
-
-        let top_level = mode.levels() - 1;
-        let mut table_pa = self.root_phys;
-
-        for level in (2..=top_level).rev() {
-            let idx = va_level_index(va, level);
-            let table = table_slice(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if !is_branch(entry) {
-                return None;
-            }
-            table_pa = pte_to_pa(entry);
-        }
-
-        let l1_idx = va_level_index(va, 1);
-        let l1 = table_slice_mut(table_pa);
-        let slot = &raw mut l1[l1_idx];
-        let entry = unsafe { slot.read_volatile() };
-        if !is_leaf(entry) {
-            return None;
-        }
-
-        let pa = PhysAddr(pte_to_pa(entry).0 & !HUGE_PAGE_MASK);
-        unsafe {
-            slot.write_volatile(0);
-            asm!(
-                "sfence.vma zero, {asid}",
-                asid = in(reg) self.asid as u64,
-                options(nomem, nostack),
-            );
-        }
-        Some(pa)
+        let pa = pt_walk::unmap_2m_walk::<RiscvPtConfig, _>(
+            &mut KernelPtMem,
+            self.root_phys.0,
+            mode.levels(),
+            va,
+        )?;
+        Self::sfence_asid(self.asid);
+        Some(PhysAddr(pa))
     }
 
     /// Unmaps the 4 KiB page at `va`, issues `sfence.vma`, and returns the previous PA.
@@ -601,64 +487,34 @@ impl VSpace {
         if va >= mode.user_va_limit() || (va & PAGE_OFFSET_MASK) != 0 {
             return None;
         }
-
-        let top_level = mode.levels() - 1;
-        let mut table_pa = self.root_phys;
-
-        for level in (1..=top_level).rev() {
-            let idx = va_level_index(va, level);
-            let table = table_slice(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if is_branch(entry) {
-                table_pa = pte_to_pa(entry);
-            } else if level == 1 && is_leaf(entry) {
-                let l0_idx = va_level_index(va, 0);
-                let target_pa =
-                    PhysAddr((pte_to_pa(entry).0 & !HUGE_PAGE_MASK) + (l0_idx * PAGE_SIZE) as u64);
-                self.split_2m_page(table_pa, idx, entry, Some(l0_idx)).ok()?;
-                return Some(target_pa);
-            } else {
-                return None;
+        let asid = self.asid;
+        match pt_walk::unmap_4k_walk::<RiscvPtConfig, _>(
+            &mut KernelPtMem,
+            self.root_phys.0,
+            mode.levels(),
+            va,
+            false,
+            || Self::sfence_asid(asid),
+        )? {
+            Unmap4kOutcome::Split2m(pa) => Some(PhysAddr(pa)),
+            Unmap4kOutcome::Cleared4k(pa) => {
+                unsafe {
+                    asm!(
+                        "sfence.vma {va}, {asid}",
+                        va = in(reg) va,
+                        asid = in(reg) asid as u64,
+                        options(nomem, nostack),
+                    );
+                }
+                Some(PhysAddr(pa))
             }
         }
-
-        let l0_idx = va_level_index(va, 0);
-        let l0 = table_slice_mut(table_pa);
-        let slot = &raw mut l0[l0_idx];
-        let entry = unsafe { slot.read_volatile() };
-        if !is_leaf(entry) {
-            return None;
-        }
-
-        let pa = pte_to_pa(entry);
-        unsafe {
-            slot.write_volatile(0);
-            asm!(
-                "sfence.vma {va}, {asid}",
-                va = in(reg) va,
-                asid = in(reg) self.asid as u64,
-                options(nomem, nostack),
-            );
-        }
-        Some(pa)
     }
 
     /// Unmaps `pages` contiguous 4 KiB virtual pages starting at `va`, fast-pathing aligned
     /// 2 MiB L1 megapages via [`Self::unmap_2m_page`] without splitting.
     pub fn unmap_range(&mut self, va: u64, pages: usize) {
-        let mut i = 0usize;
-        while i < pages {
-            let cur_va = va.wrapping_add((i * PAGE_SIZE) as u64);
-            if (pages - i) >= 512
-                && (cur_va & HUGE_PAGE_MASK) == 0
-                && self.unmap_2m_page(cur_va).is_some()
-            {
-                i += 512;
-                continue;
-            }
-            let _ = self.unmap_page(cur_va);
-            i += 1;
-        }
+        pt_walk::unmap_range_2m_fast(self, va, pages, Self::unmap_2m_page, Self::unmap_page);
     }
 
     /// Translates a lower-half virtual address through this page table without mutating it.
@@ -667,27 +523,13 @@ impl VSpace {
         if va >= mode.user_va_limit() {
             return None;
         }
-
-        let top_level = mode.levels() - 1;
-        let mut table_pa = self.root_phys;
-
-        for level in (0..=top_level).rev() {
-            let idx = va_level_index(va, level);
-            let table = table_slice(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & PTE_V) == 0 {
-                return None;
-            }
-            if is_leaf(entry) {
-                let shift = 12 + level * 9;
-                let offset_mask = (1u64 << shift) - 1;
-                let base = pte_to_pa(entry).0 & !offset_mask;
-                return Some(PhysAddr(base | (va & offset_mask)));
-            }
-            table_pa = pte_to_pa(entry);
-        }
-
-        None
+        pt_walk::translate::<RiscvPtConfig, _>(
+            &KernelPtMem,
+            self.root_phys.0,
+            mode.levels(),
+            va,
+        )
+        .map(PhysAddr)
     }
 
     /// Activates this `VSpace` on the current hart by loading `satp` and issuing `sfence.vma`.
@@ -753,28 +595,13 @@ impl VSpace {
             Self::activate_kernel();
         }
 
-        let top_level = active_mode().levels() - 1;
-        let root = table_slice(self.root_phys);
-        for &entry in &root[0..256] {
-            if is_branch(entry) {
-                free_subtree(pte_to_pa(entry), top_level - 1);
-            }
-        }
-
-        frame::free_frame(self.root_phys);
+        pt_walk::free_tables_range::<RiscvPtConfig, _>(
+            &mut KernelPtMem,
+            self.root_phys.0,
+            active_mode().levels(),
+            0,
+            256,
+        );
         self.root_phys = PhysAddr::ZERO;
     }
-}
-
-/// Recursively frees non-leaf page-table frames below the root table down to level 0.
-fn free_subtree(table_pa: PhysAddr, level: usize) {
-    if level > 0 {
-        let table = table_slice(table_pa);
-        for &entry in table.iter() {
-            if is_branch(entry) {
-                free_subtree(pte_to_pa(entry), level - 1);
-            }
-        }
-    }
-    frame::free_frame(table_pa);
 }

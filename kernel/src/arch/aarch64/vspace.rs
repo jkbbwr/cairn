@@ -9,6 +9,7 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicU16, Ordering};
 use crate::arch::MapFlags;
+use crate::arch::pt_walk::{self, KernelPtMem, PtConfig, PtMem, Unmap4kOutcome};
 use crate::mm::frame::{self, PAGE_SIZE, PhysAddr};
 
 /// Cached hardware maximum ASID (`65535` for 16-bit ASIDs, `255` for 8-bit ASIDs).
@@ -176,24 +177,42 @@ fn device_mair_index() -> u64 {
     7
 }
 
-#[inline]
-fn table_slice_mut(pa: PhysAddr) -> &'static mut [u64; 512] {
-    unsafe { &mut *(frame::phys_to_virt(pa) as *mut [u64; 512]) }
-}
+struct AArch64PtConfig;
 
-#[inline]
-fn table_slice(pa: PhysAddr) -> &'static [u64; 512] {
-    unsafe { &*(frame::phys_to_virt(pa) as *const [u64; 512]) }
-}
-
-#[inline]
-fn va_indices(va: u64) -> [usize; 4] {
-    [
-        ((va >> 39) & 0x1FF) as usize,
-        ((va >> 30) & 0x1FF) as usize,
-        ((va >> 21) & 0x1FF) as usize,
-        ((va >> 12) & 0x1FF) as usize,
-    ]
+impl PtConfig for AArch64PtConfig {
+    #[inline]
+    fn is_valid(entry: u64) -> bool {
+        (entry & DESC_VALID) != 0
+    }
+    #[inline]
+    fn is_branch(entry: u64, level: usize) -> bool {
+        level > 0 && (entry & DESC_TYPE_MASK) == DESC_TABLE
+    }
+    #[inline]
+    fn is_leaf(entry: u64, level: usize) -> bool {
+        match level {
+            0 => (entry & DESC_TYPE_MASK) == DESC_PAGE,
+            1 => (entry & DESC_TYPE_MASK) == DESC_BLOCK,
+            _ => false,
+        }
+    }
+    #[inline]
+    fn entry_addr(entry: u64, level: usize) -> u64 {
+        if level == 1 && (entry & DESC_TYPE_MASK) == DESC_BLOCK {
+            entry & HUGE_PHYS_ADDR_MASK
+        } else {
+            entry & PHYS_ADDR_MASK
+        }
+    }
+    #[inline]
+    fn make_branch(next_pa: u64) -> u64 {
+        (next_pa & PHYS_ADDR_MASK) | DESC_TABLE
+    }
+    #[inline]
+    fn split_2m_leaf(block_entry: u64, sub_pa: u64) -> u64 {
+        let page_attrs = (block_entry & !HUGE_PHYS_ADDR_MASK & !DESC_TYPE_MASK) | DESC_PAGE;
+        (sub_pa & PHYS_ADDR_MASK) | page_attrs
+    }
 }
 
 #[inline]
@@ -288,44 +307,6 @@ impl VSpace {
         (attr_idx << 2) | ap | sh | AF | NG | xn
     }
 
-    /// Splits a 2 MiB L2 block descriptor at `(l2_pa, l2_idx)` into a 512-entry 4 KiB L3
-    /// page table preserving all attributes, optionally leaving `skip_l3_idx` unmapped.
-    fn split_2m_block(
-        &mut self,
-        l2_pa: PhysAddr,
-        l2_idx: usize,
-        block_entry: u64,
-        skip_l3_idx: Option<usize>,
-    ) -> Result<PhysAddr, i64> {
-        let l3_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-        let base_pa = block_entry & HUGE_PHYS_ADDR_MASK;
-        let page_attrs = (block_entry & !HUGE_PHYS_ADDR_MASK & !DESC_TYPE_MASK) | DESC_PAGE;
-        let l3 = table_slice_mut(l3_pa);
-        for i in 0..512usize {
-            if skip_l3_idx == Some(i) {
-                continue;
-            }
-            let pte = (base_pa + (i * PAGE_SIZE) as u64) | page_attrs;
-            unsafe {
-                (&raw mut l3[i]).write_volatile(pte);
-            }
-        }
-
-        // Break-before-make L2 block -> L2 table transition.
-        let l2 = table_slice_mut(l2_pa);
-        let slot = &raw mut l2[l2_idx];
-        unsafe {
-            slot.write_volatile(0);
-        }
-        Self::flush_asid(self.asid);
-        let desc = (l3_pa.0 & PHYS_ADDR_MASK) | DESC_TABLE;
-        unsafe {
-            slot.write_volatile(desc);
-            asm!("dsb ishst", options(nomem, nostack));
-        }
-        Ok(l3_pa)
-    }
-
     /// Maps a single 4 KiB physical frame `pa` at user virtual address `va` with `flags`.
     ///
     /// Intermediate L1/L2/L3 tables are allocated on demand from the physical frame allocator.
@@ -336,46 +317,29 @@ impl VSpace {
             return Err(errno::ERR_INVAL);
         }
 
-        let idxs = va_indices(va);
-        let mut table_pa = self.root_phys;
-
-        // Walk L0 -> L1 -> L2, allocating missing intermediate tables (or splitting a 2 MiB block).
-        for (level, &idx) in idxs[..3].iter().enumerate() {
-            let table = table_slice_mut(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & DESC_VALID) == 0 {
-                let next_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-                let desc = (next_pa.0 & PHYS_ADDR_MASK) | DESC_TABLE;
-                unsafe {
-                    (&raw mut table[idx]).write_volatile(desc);
-                }
-                table_pa = next_pa;
-            } else if (entry & DESC_TYPE_MASK) == DESC_TABLE {
-                table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
-            } else if level == 2 && (entry & DESC_TYPE_MASK) == DESC_BLOCK {
-                table_pa = self.split_2m_block(table_pa, idx, entry, None)?;
-            } else {
-                // Encountered an L1 1 GiB block descriptor where a table was expected.
-                return Err(errno::ERR_BUSY);
-            }
-        }
+        let asid = self.asid;
+        let mut mem = KernelPtMem;
+        let l3_pa = pt_walk::walk_to_l0_alloc::<AArch64PtConfig, _>(
+            &mut mem,
+            self.root_phys.0,
+            4,
+            va,
+            true,
+            || Self::flush_asid(asid),
+        )?;
 
         let pte = (pa.0 & PHYS_ADDR_MASK) | DESC_PAGE | Self::encode_leaf_attrs(flags);
-
-        let l3 = table_slice_mut(table_pa);
-        let slot = &raw mut l3[idxs[3]];
-        let old = unsafe { slot.read_volatile() };
+        let l3_idx = pt_walk::va_level_index(va, 0);
+        let old = mem.read_entry(l3_pa, l3_idx);
 
         if (old & DESC_VALID) != 0 {
             // Break-before-make when replacing an existing valid PTE.
-            unsafe {
-                slot.write_volatile(0);
-            }
-            tlbi_va(self.asid, va);
+            mem.write_entry(l3_pa, l3_idx, 0);
+            tlbi_va(asid, va);
         }
 
+        mem.write_entry(l3_pa, l3_idx, pte);
         unsafe {
-            slot.write_volatile(pte);
             asm!("dsb ishst", options(nomem, nostack));
             if flags.contains(MapFlags::EXEC) {
                 // Ensure newly mapped executable code is visible to the instruction cache.
@@ -396,53 +360,28 @@ impl VSpace {
             return Err(errno::ERR_INVAL);
         }
 
-        let idxs = va_indices(va);
-        let mut table_pa = self.root_phys;
-
-        // Walk L0 -> L1 to reach the L2 table.
-        for &idx in &idxs[..2] {
-            let table = table_slice_mut(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & DESC_VALID) == 0 {
-                let next_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-                let desc = (next_pa.0 & PHYS_ADDR_MASK) | DESC_TABLE;
-                unsafe {
-                    (&raw mut table[idx]).write_volatile(desc);
-                }
-                table_pa = next_pa;
-            } else if (entry & DESC_TYPE_MASK) == DESC_TABLE {
-                table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
-            } else {
-                return Err(errno::ERR_BUSY);
-            }
-        }
-
-        let l2 = table_slice_mut(table_pa);
-        let slot = &raw mut l2[idxs[2]];
-        let old = unsafe { slot.read_volatile() };
-        if (old & DESC_TYPE_MASK) == DESC_TABLE {
-            // Reclaim empty L3 table if all 512 entries are invalid; otherwise report busy.
-            let old_l3_pa = PhysAddr(old & PHYS_ADDR_MASK);
-            let old_l3 = table_slice(old_l3_pa);
-            if old_l3.iter().any(|&e| (e & DESC_VALID) != 0) {
-                return Err(errno::ERR_BUSY);
-            }
-            unsafe {
-                slot.write_volatile(0);
-            }
-            Self::flush_asid(self.asid);
-            frame::free_frame(old_l3_pa);
-        } else if (old & DESC_VALID) != 0 {
-            unsafe {
-                slot.write_volatile(0);
-            }
-            Self::flush_asid(self.asid);
+        let asid = self.asid;
+        let mut mem = KernelPtMem;
+        let l2_pa =
+            pt_walk::walk_to_level_alloc::<AArch64PtConfig, _>(&mut mem, self.root_phys.0, 4, 1, va)?;
+        let l2_idx = pt_walk::va_level_index(va, 1);
+        let old = mem.read_entry(l2_pa, l2_idx);
+        let reclaimed = pt_walk::try_reclaim_empty_l0::<AArch64PtConfig, _>(
+            &mut mem,
+            l2_pa,
+            l2_idx,
+            old,
+            || Self::flush_asid(asid),
+        )?;
+        if !reclaimed && (old & DESC_VALID) != 0 {
+            mem.write_entry(l2_pa, l2_idx, 0);
+            Self::flush_asid(asid);
         }
 
         let block_desc =
             (pa.0 & HUGE_PHYS_ADDR_MASK) | DESC_BLOCK | Self::encode_leaf_attrs(flags);
+        mem.write_entry(l2_pa, l2_idx, block_desc);
         unsafe {
-            slot.write_volatile(block_desc);
             asm!("dsb ishst", options(nomem, nostack));
             if flags.contains(MapFlags::EXEC) {
                 asm!("ic ialluis", "dsb ish", "isb", options(nomem, nostack));
@@ -457,32 +396,14 @@ impl VSpace {
         if va >= USER_VA_LIMIT || (va & HUGE_PAGE_MASK) != 0 {
             return None;
         }
-
-        let idxs = va_indices(va);
-        let mut table_pa = self.root_phys;
-
-        for &idx in &idxs[..2] {
-            let table = table_slice(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & DESC_TYPE_MASK) != DESC_TABLE {
-                return None;
-            }
-            table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
-        }
-
-        let l2 = table_slice_mut(table_pa);
-        let slot = &raw mut l2[idxs[2]];
-        let entry = unsafe { slot.read_volatile() };
-        if (entry & DESC_TYPE_MASK) != DESC_BLOCK {
-            return None;
-        }
-
-        let pa = PhysAddr(entry & HUGE_PHYS_ADDR_MASK);
-        unsafe {
-            slot.write_volatile(0);
-        }
+        let pa = pt_walk::unmap_2m_walk::<AArch64PtConfig, _>(
+            &mut KernelPtMem,
+            self.root_phys.0,
+            4,
+            va,
+        )?;
         Self::flush_asid(self.asid);
-        Some(pa)
+        Some(PhysAddr(pa))
     }
 
     /// Unmaps the 4 KiB page at `va`, invalidates its TLB entry, and returns the
@@ -492,56 +413,32 @@ impl VSpace {
         if va >= USER_VA_LIMIT || (va & PAGE_OFFSET_MASK) != 0 {
             return None;
         }
-
-        let idxs = va_indices(va);
-        let mut table_pa = self.root_phys;
-
-        for (level, &idx) in idxs[..3].iter().enumerate() {
-            let table = table_slice(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & DESC_TYPE_MASK) == DESC_TABLE {
-                table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
-            } else if level == 2 && (entry & DESC_TYPE_MASK) == DESC_BLOCK {
-                let target_pa =
-                    PhysAddr((entry & HUGE_PHYS_ADDR_MASK) + (idxs[3] * PAGE_SIZE) as u64);
-                self.split_2m_block(table_pa, idx, entry, Some(idxs[3])).ok()?;
-                return Some(target_pa);
-            } else {
-                return None;
+        let asid = self.asid;
+        match pt_walk::unmap_4k_walk::<AArch64PtConfig, _>(
+            &mut KernelPtMem,
+            self.root_phys.0,
+            4,
+            va,
+            true,
+            || Self::flush_asid(asid),
+        )? {
+            Unmap4kOutcome::Split2m(pa) => {
+                unsafe {
+                    asm!("dsb ishst", options(nomem, nostack));
+                }
+                Some(PhysAddr(pa))
+            }
+            Unmap4kOutcome::Cleared4k(pa) => {
+                tlbi_va(asid, va);
+                Some(PhysAddr(pa))
             }
         }
-
-        let l3 = table_slice_mut(table_pa);
-        let slot = &raw mut l3[idxs[3]];
-        let entry = unsafe { slot.read_volatile() };
-        if (entry & DESC_TYPE_MASK) != DESC_PAGE {
-            return None;
-        }
-
-        let pa = PhysAddr(entry & PHYS_ADDR_MASK);
-        unsafe {
-            slot.write_volatile(0);
-        }
-        tlbi_va(self.asid, va);
-        Some(pa)
     }
 
     /// Unmaps `pages` contiguous 4 KiB virtual pages starting at `va`, fast-pathing aligned
     /// 2 MiB L2 block descriptors via [`Self::unmap_2m_page`] without splitting.
     pub fn unmap_range(&mut self, va: u64, pages: usize) {
-        let mut i = 0usize;
-        while i < pages {
-            let cur_va = va.wrapping_add((i * PAGE_SIZE) as u64);
-            if (pages - i) >= 512
-                && (cur_va & HUGE_PAGE_MASK) == 0
-                && self.unmap_2m_page(cur_va).is_some()
-            {
-                i += 512;
-                continue;
-            }
-            let _ = self.unmap_page(cur_va);
-            i += 1;
-        }
+        pt_walk::unmap_range_2m_fast(self, va, pages, Self::unmap_2m_page, Self::unmap_page);
     }
 
     /// Translates a user virtual address through this page table (supporting both 4 KiB
@@ -550,31 +447,8 @@ impl VSpace {
         if va >= USER_VA_LIMIT {
             return None;
         }
-
-        let idxs = va_indices(va);
-        let mut table_pa = self.root_phys;
-
-        for (level, &idx) in idxs[..3].iter().enumerate() {
-            let table = table_slice(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & DESC_TYPE_MASK) == DESC_TABLE {
-                table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
-            } else if level == 2 && (entry & DESC_TYPE_MASK) == DESC_BLOCK {
-                return Some(PhysAddr(
-                    (entry & HUGE_PHYS_ADDR_MASK) | (va & HUGE_PAGE_MASK),
-                ));
-            } else {
-                return None;
-            }
-        }
-
-        let l3 = table_slice(table_pa);
-        let entry = unsafe { (&raw const l3[idxs[3]]).read_volatile() };
-        if (entry & DESC_TYPE_MASK) != DESC_PAGE {
-            return None;
-        }
-
-        Some(PhysAddr((entry & PHYS_ADDR_MASK) | (va & PAGE_OFFSET_MASK)))
+        pt_walk::translate::<AArch64PtConfig, _>(&KernelPtMem, self.root_phys.0, 4, va)
+            .map(PhysAddr)
     }
 
     /// Activates this `VSpace` on the current CPU by loading `TTBR0_EL1` with
@@ -628,33 +502,13 @@ impl VSpace {
         if self.root_phys.is_null() {
             return;
         }
-
-        let l0 = table_slice(self.root_phys);
-        for &l0e in l0.iter() {
-            if (l0e & DESC_TABLE) != DESC_TABLE {
-                continue;
-            }
-            let l1_pa = PhysAddr(l0e & PHYS_ADDR_MASK);
-            let l1 = table_slice(l1_pa);
-            for &l1e in l1.iter() {
-                if (l1e & DESC_TABLE) != DESC_TABLE {
-                    continue;
-                }
-                let l2_pa = PhysAddr(l1e & PHYS_ADDR_MASK);
-                let l2 = table_slice(l2_pa);
-                for &l2e in l2.iter() {
-                    if (l2e & DESC_TABLE) != DESC_TABLE {
-                        continue;
-                    }
-                    let l3_pa = PhysAddr(l2e & PHYS_ADDR_MASK);
-                    frame::free_frame(l3_pa);
-                }
-                frame::free_frame(l2_pa);
-            }
-            frame::free_frame(l1_pa);
-        }
-
-        frame::free_frame(self.root_phys);
+        pt_walk::free_tables_range::<AArch64PtConfig, _>(
+            &mut KernelPtMem,
+            self.root_phys.0,
+            4,
+            0,
+            512,
+        );
         self.root_phys = PhysAddr::ZERO;
     }
 }

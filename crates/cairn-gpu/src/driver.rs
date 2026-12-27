@@ -8,8 +8,9 @@ use core::mem::size_of;
 use core::ptr;
 use core::slice;
 
-use cairn_abi::{errno, opcode};
-use cairn_rt::{CapId, PAGE_SIZE, Sqe, SystemRing};
+use cairn_abi::errno;
+use cairn_rt::pci::{iommu_map_range, iommu_unmap_range};
+use cairn_rt::{PAGE_SIZE, SystemRing};
 use cairn_virtio::{
     DEFAULT_QUEUE_SIZE, DeviceCfgMode, ProbeConfig, SplitVirtqueue, VIRTQ_DESC_F_WRITE,
     VirtioPciTransport, count_virtio_pci_devices, dma_rmb, dma_wmb,
@@ -29,7 +30,7 @@ use crate::proto::{
 pub const CTRL_DMA_LEN: u64 = 16 * 1024;
 
 /// Maximum single `OP_IOMMU_MAP` / `OP_IOMMU_UNMAP` chunk size supported by the Cairn kernel.
-pub const IOMMU_MAP_CHUNK: u64 = 64 * 1024;
+pub use cairn_rt::pci::IOMMU_MAP_CHUNK;
 
 /// Fallback display width when `GET_DISPLAY_INFO` reports no active scanout dimensions.
 pub const DEFAULT_FALLBACK_WIDTH: u32 = 640;
@@ -48,100 +49,9 @@ const CMD_OFF: usize = 0x1000;
 const RESP_OFF: usize = 0x2000;
 
 #[inline]
-fn bump_ud(seq: &mut u64) -> u64 {
-    *seq = seq.wrapping_add(1);
-    *seq
-}
-
-#[inline]
 const fn align_up_page(len: u64) -> u64 {
     let mask = (PAGE_SIZE as u64) - 1;
     (len.saturating_add(mask)) & !mask
-}
-
-/// Maps `[user_va, user_va + total_len)` -> `[iova, iova + total_len)` into `iommu_cap`
-/// in kernel-sized `IOMMU_MAP_CHUNK` (64 KiB) batches, touching each page first so physical
-/// backing frames are faulted in before `OP_IOMMU_MAP`.
-fn iommu_map_range(
-    sys: &mut SystemRing,
-    next_ud: &mut u64,
-    iommu_cap: CapId,
-    user_va: u64,
-    iova: u64,
-    total_len: u64,
-) -> Result<(), i64> {
-    if (user_va & 0xFFF) != 0 || (iova & 0xFFF) != 0 || (total_len & 0xFFF) != 0 || total_len == 0 {
-        return Err(errno::ERR_INVAL);
-    }
-
-    // Touch every page so demand-zero mappings are backed by physical frames before IOMMU map.
-    let mut page_off = 0u64;
-    while page_off < total_len {
-        unsafe {
-            ptr::write_volatile((user_va + page_off) as *mut u64, 0);
-        }
-        page_off += PAGE_SIZE as u64;
-    }
-
-    let mut mapped = 0u64;
-    while mapped < total_len {
-        let chunk = (total_len - mapped).min(IOMMU_MAP_CHUNK);
-        let cqe = sys.submit_sync(Sqe {
-            opcode: opcode::OP_IOMMU_MAP,
-            cap_or_grant: iommu_cap.raw(),
-            user_data: bump_ud(next_ud),
-            args: [iova + mapped, user_va + mapped, chunk, 1],
-            ..Sqe::default()
-        });
-        match cqe {
-            Ok(c) if c.result >= 0 => mapped += chunk,
-            Ok(c) => {
-                let _ = iommu_unmap_range(sys, next_ud, iommu_cap, iova, mapped);
-                return Err(c.result);
-            }
-            Err(e) => {
-                let _ = iommu_unmap_range(sys, next_ud, iommu_cap, iova, mapped);
-                return Err(e);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Unmaps `[iova, iova + total_len)` from `iommu_cap` in `IOMMU_MAP_CHUNK` (64 KiB) batches.
-fn iommu_unmap_range(
-    sys: &mut SystemRing,
-    next_ud: &mut u64,
-    iommu_cap: CapId,
-    iova: u64,
-    total_len: u64,
-) -> Result<(), i64> {
-    let mut first_err = Ok(());
-    let mut off = 0u64;
-    while off < total_len {
-        let chunk = (total_len - off).min(IOMMU_MAP_CHUNK);
-        match sys.submit_sync(Sqe {
-            opcode: opcode::OP_IOMMU_UNMAP,
-            cap_or_grant: iommu_cap.raw(),
-            user_data: bump_ud(next_ud),
-            args: [iova + off, chunk, 0, 0],
-            ..Sqe::default()
-        }) {
-            Ok(c) if c.result >= 0 => {}
-            Ok(c) => {
-                if first_err.is_ok() {
-                    first_err = Err(c.result);
-                }
-            }
-            Err(e) => {
-                if first_err.is_ok() {
-                    first_err = Err(e);
-                }
-            }
-        }
-        off += chunk;
-    }
-    first_err
 }
 
 /// Picks the active display mode from `GET_DISPLAY_INFO`, clamping safely to `fb_max_bytes`.

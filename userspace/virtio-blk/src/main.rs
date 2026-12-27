@@ -1,9 +1,9 @@
 #![no_std]
 #![no_main]
 
-//! Cairn OS userspace VirtIO-PCI 1.0 Modern Block Driver (`virtio-blk`).
+//! Cairn OS userspace VirtIO-PCI 1.0 Modern Block Probe (`virtio-blk`).
 //!
-//! Exercises end-to-end hardware DMA isolation from userspace:
+//! Exercises end-to-end hardware DMA isolation from userspace using [`cairn_rt::pci`]:
 //! 1. Enumerates PCIe devices via `OP_PCI_ENUM_INFO` and locates `virtio-blk-pci`.
 //! 2. Maps required VirtIO-PCI MMIO BAR(s) via `OP_PCI_BAR_MAP`.
 //! 3. Creates and attaches a native hardware `IommuDomain` via `OP_IOMMU_DOMAIN_CREATE`
@@ -19,23 +19,24 @@ use core::hint::spin_loop;
 use core::mem::{offset_of, size_of};
 use core::panic::PanicInfo;
 use core::ptr;
-use core::sync::atomic::{Ordering, fence};
 
-use cairn_abi::{errno, iommu_kind, opcode, pci_query};
-use cairn_rt::{CapId, Cqe, NullAlloc, Sqe, SystemRing, UserBootstrap, enter_flags, ring_enter};
+use cairn_abi::{opcode, pci_query};
+use cairn_rt::pci::{
+    BAR_MAP_STRIDE, MmioRegion, create_iommu_domain, dma_mb, dma_rmb, dma_wmb, find_pci_device,
+    iommu_map_range, iommu_unmap_range, map_pci_bar,
+};
+use cairn_rt::{NullAlloc, Sqe, SystemRing, UserBootstrap, enter_flags, ring_enter};
 
 #[global_allocator]
 static ALLOC: NullAlloc = NullAlloc;
 
 const BAR_MAP_VA: u64 = 0x0000_0000_0700_0000;
-const BAR_MAP_STRIDE: u64 = 0x0000_0000_0010_0000;
 const DMA_IOVA_BASE: u64 = 0x0000_0000_2000_0000;
 const DMA_LEN: u64 = 8192;
 
 const VIRTIO_BLK_SUCCESS_MARKER: u64 = 0xCAFE_BABE_0000_0005;
 const VIRTIO_BLK_FAIL_BASE: u64 = 0xDEAD_BEEF_0000_5000;
 
-const MAX_PCI_DEVICES: u64 = 32;
 const VIRTIO_VENDOR_ID: u16 = 0x1AF4;
 const VIRTIO_DEV_BLK_TRANSITIONAL: u16 = 0x1001;
 const VIRTIO_DEV_BLK_MODERN: u16 = 0x1042;
@@ -165,14 +166,6 @@ fn next_ud(seq: &mut u64) -> u64 {
     *seq
 }
 
-#[inline]
-fn submit_or_fail(sys: &mut SystemRing, sqe: Sqe, fail_code: u64) -> Cqe {
-    match sys.submit_sync(sqe) {
-        Ok(cqe) => cqe,
-        Err(_) => fail_and_park(sys, fail_code),
-    }
-}
-
 fn query_virtio_cap(
     sys: &mut SystemRing,
     ud_seq: &mut u64,
@@ -202,68 +195,29 @@ fn ensure_bar_mapped(
     ud_seq: &mut u64,
     dev_idx: u64,
     bar: u8,
-    mapped: &mut [bool; 6],
-) {
+    bars: &mut [Option<MmioRegion>; 6],
+) -> MmioRegion {
     let idx = bar as usize;
     if idx >= 6 {
         fail_and_park(sys, 0x07);
     }
-    if mapped[idx] {
-        return;
+    if let Some(region) = bars[idx] {
+        return region;
     }
     let dst_va = BAR_MAP_VA + (bar as u64) * BAR_MAP_STRIDE;
-    let cqe = submit_or_fail(
-        sys,
-        Sqe {
-            opcode: opcode::OP_PCI_BAR_MAP,
-            user_data: next_ud(ud_seq),
-            args: [dev_idx, bar as u64, dst_va, 0],
-            ..Sqe::default()
-        },
-        0x07,
-    );
-    if cqe.result < 0 {
+    let Ok(region) = map_pci_bar(sys, ud_seq, dev_idx, bar, dst_va) else {
         fail_and_park(sys, 0x07);
-    }
-    mapped[idx] = true;
+    };
+    bars[idx] = Some(region);
+    region
 }
 
 #[inline]
-unsafe fn mmio_read8(base: *const u8, off: usize) -> u8 {
-    unsafe { ptr::read_volatile(base.add(off)) }
-}
-
-#[inline]
-unsafe fn mmio_write8(base: *mut u8, off: usize, val: u8) {
-    unsafe { ptr::write_volatile(base.add(off), val) }
-}
-
-#[inline]
-unsafe fn mmio_read16(base: *const u8, off: usize) -> u16 {
-    unsafe { ptr::read_volatile(base.add(off) as *const u16) }
-}
-
-#[inline]
-unsafe fn mmio_write16(base: *mut u8, off: usize, val: u16) {
-    unsafe { ptr::write_volatile(base.add(off) as *mut u16, val) }
-}
-
-#[inline]
-unsafe fn mmio_read32(base: *const u8, off: usize) -> u32 {
-    unsafe { ptr::read_volatile(base.add(off) as *const u32) }
-}
-
-#[inline]
-unsafe fn mmio_write32(base: *mut u8, off: usize, val: u32) {
-    unsafe { ptr::write_volatile(base.add(off) as *mut u32, val) }
-}
-
-#[inline]
-unsafe fn mmio_write64_split(base: *mut u8, off_lo: usize, off_hi: usize, val: u64) {
-    unsafe {
-        mmio_write32(base, off_lo, val as u32);
-        mmio_write32(base, off_hi, (val >> 32) as u32);
-    }
+fn cap_mmio(bar: MmioRegion, cap: VirtioCapLoc, sys: &mut SystemRing) -> MmioRegion {
+    let Some(ptr) = bar.ptr_at(cap.offset as usize) else {
+        fail_and_park(sys, 0x07);
+    };
+    unsafe { MmioRegion::from_raw(ptr, bar.len() - cap.offset as usize) }
 }
 
 #[unsafe(no_mangle)]
@@ -279,110 +233,66 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     }
 
     // Step 1: Discover `virtio-blk-pci` via OP_PCI_ENUM_INFO.
-    let mut found_dev: Option<u64> = None;
-    for dev_idx in 0..MAX_PCI_DEVICES {
-        let cqe = submit_or_fail(
-            &mut sys,
-            Sqe {
-                opcode: opcode::OP_PCI_ENUM_INFO,
-                user_data: next_ud(&mut ud_seq),
-                args: [dev_idx, pci_query::IDENTITY, 0, 0],
-                ..Sqe::default()
-            },
-            0x02,
-        );
-        if cqe.result == errno::ERR_INVAL {
-            break;
-        }
-        if cqe.result < 0 {
-            fail_and_park(&mut sys, 0x02);
-        }
-        let packed = cqe.result as u64;
-        let vendor = ((packed >> 16) & 0xFFFF) as u16;
-        let device = (packed & 0xFFFF) as u16;
-        if vendor == VIRTIO_VENDOR_ID
-            && (device == VIRTIO_DEV_BLK_TRANSITIONAL || device == VIRTIO_DEV_BLK_MODERN)
-        {
-            found_dev = Some(dev_idx);
-            break;
-        }
-    }
-    let Some(dev_idx) = found_dev else {
+    let Ok(dev) = find_pci_device(&mut sys, &mut ud_seq, 0, |d| {
+        d.vendor_id == VIRTIO_VENDOR_ID
+            && (d.device_id == VIRTIO_DEV_BLK_TRANSITIONAL || d.device_id == VIRTIO_DEV_BLK_MODERN)
+    }) else {
         fail_and_park(&mut sys, 0x03);
     };
+    let dev_idx = dev.dev_idx;
 
     // Query VirtIO-PCI modern capabilities (common, notify, isr, device).
-    let Some(common_cap) = query_virtio_cap(&mut sys, &mut ud_seq, dev_idx, VIRTIO_PCI_CAP_COMMON_CFG) else {
+    let Some(common_cap) =
+        query_virtio_cap(&mut sys, &mut ud_seq, dev_idx, VIRTIO_PCI_CAP_COMMON_CFG)
+    else {
         fail_and_park(&mut sys, 0x04);
     };
-    let Some(notify_cap) = query_virtio_cap(&mut sys, &mut ud_seq, dev_idx, VIRTIO_PCI_CAP_NOTIFY_CFG) else {
+    let Some(notify_cap) =
+        query_virtio_cap(&mut sys, &mut ud_seq, dev_idx, VIRTIO_PCI_CAP_NOTIFY_CFG)
+    else {
         fail_and_park(&mut sys, 0x05);
     };
     let isr_cap = query_virtio_cap(&mut sys, &mut ud_seq, dev_idx, VIRTIO_PCI_CAP_ISR_CFG);
-    let Some(device_cap) = query_virtio_cap(&mut sys, &mut ud_seq, dev_idx, VIRTIO_PCI_CAP_DEVICE_CFG) else {
+    let Some(device_cap) =
+        query_virtio_cap(&mut sys, &mut ud_seq, dev_idx, VIRTIO_PCI_CAP_DEVICE_CFG)
+    else {
         fail_and_park(&mut sys, 0x06);
     };
 
     // Step 2: Map required VirtIO-PCI MMIO BAR(s) via OP_PCI_BAR_MAP.
-    let mut bar_mapped = [false; 6];
-    ensure_bar_mapped(&mut sys, &mut ud_seq, dev_idx, common_cap.bar, &mut bar_mapped);
-    ensure_bar_mapped(&mut sys, &mut ud_seq, dev_idx, notify_cap.bar, &mut bar_mapped);
-    ensure_bar_mapped(&mut sys, &mut ud_seq, dev_idx, device_cap.bar, &mut bar_mapped);
+    let mut bars: [Option<MmioRegion>; 6] = [None; 6];
+    let common_bar = ensure_bar_mapped(&mut sys, &mut ud_seq, dev_idx, common_cap.bar, &mut bars);
+    let notify_bar = ensure_bar_mapped(&mut sys, &mut ud_seq, dev_idx, notify_cap.bar, &mut bars);
+    let device_bar = ensure_bar_mapped(&mut sys, &mut ud_seq, dev_idx, device_cap.bar, &mut bars);
     if let Some(isr) = isr_cap {
-        ensure_bar_mapped(&mut sys, &mut ud_seq, dev_idx, isr.bar, &mut bar_mapped);
+        let _ = ensure_bar_mapped(&mut sys, &mut ud_seq, dev_idx, isr.bar, &mut bars);
     }
 
-    let common_cfg = (BAR_MAP_VA
-        + (common_cap.bar as u64) * BAR_MAP_STRIDE
-        + common_cap.offset as u64) as *mut u8;
-    let notify_base = (BAR_MAP_VA
-        + (notify_cap.bar as u64) * BAR_MAP_STRIDE
-        + notify_cap.offset as u64) as *mut u8;
-    let device_cfg = (BAR_MAP_VA
-        + (device_cap.bar as u64) * BAR_MAP_STRIDE
-        + device_cap.offset as u64) as *const u8;
+    let common_cfg = cap_mmio(common_bar, common_cap, &mut sys);
+    let notify_base = cap_mmio(notify_bar, notify_cap, &mut sys);
+    let device_cfg = cap_mmio(device_bar, device_cap, &mut sys);
 
     // Sanity-check block device capacity (> 0 sectors) via device-specific config.
-    let cap_lo = unsafe { mmio_read32(device_cfg, 0) } as u64;
-    let cap_hi = unsafe { mmio_read32(device_cfg, 4) } as u64;
-    let capacity_sectors = cap_lo | (cap_hi << 32);
-    if capacity_sectors == 0 {
+    if unsafe { device_cfg.read64_split(0) } == 0 {
         fail_and_park(&mut sys, 0x08);
     }
 
-    // Step 3: Create and attach a native hardware IommuDomain.
-    let iommu_cqe = submit_or_fail(
-        &mut sys,
-        Sqe {
-            opcode: opcode::OP_IOMMU_DOMAIN_CREATE,
-            user_data: next_ud(&mut ud_seq),
-            args: [dev_idx, 0, 0, 0],
-            ..Sqe::default()
-        },
-        0x0F,
-    );
-    if iommu_cqe.result < 0 {
-        fail_and_park(&mut sys, 0x0F);
-    }
-    let iommu_cap = CapId(iommu_cqe.result as u32);
-    let kind = iommu_cqe.aux32;
-    if kind < iommu_kind::ARM_SMMUV3 || kind > iommu_kind::RISCV_IOMMU {
+    // Step 3: Create and attach a native hardware IommuDomain (no identity fallback).
+    let Ok((iommu_cap, _kind)) = create_iommu_domain(&mut sys, &mut ud_seq, dev_idx, true) else {
         fail_and_park(&mut sys, 0x10);
-    }
+    };
 
     // Step 4: Map 2-page BufferSlab into the IommuDomain at non-identity IOVA `DMA_IOVA_BASE`.
-    let map_cqe = submit_or_fail(
+    if iommu_map_range(
         &mut sys,
-        Sqe {
-            opcode: opcode::OP_IOMMU_MAP,
-            cap_or_grant: iommu_cap.raw(),
-            user_data: next_ud(&mut ud_seq),
-            args: [DMA_IOVA_BASE, boot.slab_va as u64, DMA_LEN, 1],
-            ..Sqe::default()
-        },
-        0x11,
-    );
-    if map_cqe.result < 0 {
+        &mut ud_seq,
+        iommu_cap,
+        boot.slab_va as u64,
+        DMA_IOVA_BASE,
+        DMA_LEN,
+    )
+    .is_err()
+    {
         fail_and_park(&mut sys, 0x11);
     }
 
@@ -395,11 +305,11 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     // Step 5: VirtIO-PCI 1.0 Modern Device Initialization.
     unsafe {
         // 5.1 Reset device and wait for device_status == 0.
-        mmio_write8(common_cfg, COMMON_DEVICE_STATUS, 0);
-        fence(Ordering::SeqCst);
+        common_cfg.write8(COMMON_DEVICE_STATUS, 0);
+        dma_mb();
         let mut reset_ok = false;
         for _ in 0..MAX_RESET_SPINS {
-            if mmio_read8(common_cfg, COMMON_DEVICE_STATUS) == 0 {
+            if common_cfg.read8(COMMON_DEVICE_STATUS) == 0 {
                 reset_ok = true;
                 break;
             }
@@ -410,79 +320,67 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
 
         // 5.2 ACKNOWLEDGE -> ACKNOWLEDGE | DRIVER.
-        mmio_write8(common_cfg, COMMON_DEVICE_STATUS, STATUS_ACKNOWLEDGE);
-        fence(Ordering::SeqCst);
-        mmio_write8(
-            common_cfg,
-            COMMON_DEVICE_STATUS,
-            STATUS_ACKNOWLEDGE | STATUS_DRIVER,
-        );
-        fence(Ordering::SeqCst);
+        common_cfg.write8(COMMON_DEVICE_STATUS, STATUS_ACKNOWLEDGE);
+        dma_mb();
+        common_cfg.write8(COMMON_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+        dma_mb();
 
         // 5.3 Negotiate features: require VIRTIO_F_VERSION_1 (bit 32), and
         // accept VIRTIO_F_ACCESS_PLATFORM (bit 33) when advertised by QEMU IOMMU devices.
-        mmio_write32(common_cfg, COMMON_DEVICE_FEATURE_SELECT, 1);
-        fence(Ordering::SeqCst);
-        let dev_feat_hi = mmio_read32(common_cfg, COMMON_DEVICE_FEATURE);
+        common_cfg.write32(COMMON_DEVICE_FEATURE_SELECT, 1);
+        dma_mb();
+        let dev_feat_hi = common_cfg.read32(COMMON_DEVICE_FEATURE);
         if (dev_feat_hi & VIRTIO_F_VERSION_1_HI) == 0 {
             fail_and_park(&mut sys, 0x21);
         }
         let driver_feat_hi =
             dev_feat_hi & (VIRTIO_F_VERSION_1_HI | VIRTIO_F_ACCESS_PLATFORM_HI);
 
-        mmio_write32(common_cfg, COMMON_DRIVER_FEATURE_SELECT, 0);
-        mmio_write32(common_cfg, COMMON_DRIVER_FEATURE, 0);
-        mmio_write32(common_cfg, COMMON_DRIVER_FEATURE_SELECT, 1);
-        mmio_write32(common_cfg, COMMON_DRIVER_FEATURE, driver_feat_hi);
-        fence(Ordering::SeqCst);
+        common_cfg.write32(COMMON_DRIVER_FEATURE_SELECT, 0);
+        common_cfg.write32(COMMON_DRIVER_FEATURE, 0);
+        common_cfg.write32(COMMON_DRIVER_FEATURE_SELECT, 1);
+        common_cfg.write32(COMMON_DRIVER_FEATURE, driver_feat_hi);
+        dma_mb();
 
         // 5.4 FEATURES_OK + verify device accepted feature set.
         let feat_status = STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK;
-        mmio_write8(common_cfg, COMMON_DEVICE_STATUS, feat_status);
-        fence(Ordering::SeqCst);
-        if (mmio_read8(common_cfg, COMMON_DEVICE_STATUS) & STATUS_FEATURES_OK) == 0 {
+        common_cfg.write8(COMMON_DEVICE_STATUS, feat_status);
+        dma_mb();
+        if (common_cfg.read8(COMMON_DEVICE_STATUS) & STATUS_FEATURES_OK) == 0 {
             fail_and_park(&mut sys, 0x22);
         }
 
         // 5.5 Configure Queue 0 using non-identity IOVAs.
-        mmio_write16(common_cfg, COMMON_QUEUE_SELECT, 0);
-        fence(Ordering::SeqCst);
-        let max_q = mmio_read16(common_cfg, COMMON_QUEUE_SIZE);
-        if max_q < QUEUE_SIZE as u16 {
+        common_cfg.write16(COMMON_QUEUE_SELECT, 0);
+        dma_mb();
+        if common_cfg.read16(COMMON_QUEUE_SIZE) < QUEUE_SIZE as u16 {
             fail_and_park(&mut sys, 0x23);
         }
-        mmio_write16(common_cfg, COMMON_QUEUE_SIZE, QUEUE_SIZE as u16);
-        let q_notify_off = mmio_read16(common_cfg, COMMON_QUEUE_NOTIFY_OFF);
+        common_cfg.write16(COMMON_QUEUE_SIZE, QUEUE_SIZE as u16);
+        let q_notify_off = common_cfg.read16(COMMON_QUEUE_NOTIFY_OFF);
 
-        mmio_write64_split(
-            common_cfg,
+        common_cfg.write64_split_at(
             COMMON_QUEUE_DESC_LO,
             COMMON_QUEUE_DESC_HI,
             DMA_IOVA_BASE + DESC_OFF as u64,
         );
-        mmio_write64_split(
-            common_cfg,
+        common_cfg.write64_split_at(
             COMMON_QUEUE_DRIVER_LO,
             COMMON_QUEUE_DRIVER_HI,
             DMA_IOVA_BASE + AVAIL_OFF as u64,
         );
-        mmio_write64_split(
-            common_cfg,
+        common_cfg.write64_split_at(
             COMMON_QUEUE_DEVICE_LO,
             COMMON_QUEUE_DEVICE_HI,
             DMA_IOVA_BASE + USED_OFF as u64,
         );
-        fence(Ordering::SeqCst);
-        mmio_write16(common_cfg, COMMON_QUEUE_ENABLE, 1);
-        fence(Ordering::SeqCst);
+        dma_mb();
+        common_cfg.write16(COMMON_QUEUE_ENABLE, 1);
+        dma_mb();
 
         // 5.6 DRIVER_OK.
-        mmio_write8(
-            common_cfg,
-            COMMON_DEVICE_STATUS,
-            feat_status | STATUS_DRIVER_OK,
-        );
-        fence(Ordering::SeqCst);
+        common_cfg.write8(COMMON_DEVICE_STATUS, feat_status | STATUS_DRIVER_OK);
+        dma_mb();
 
         // Step 6: Prepare 3-descriptor VIRTIO_BLK_T_IN sector 0 read request.
         ptr::write_volatile(
@@ -530,23 +428,23 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         let avail = slab_ptr.add(AVAIL_OFF) as *mut VirtqAvail;
         ptr::write_volatile(ptr::addr_of_mut!((*avail).flags), 0u16);
         ptr::write_volatile(ptr::addr_of_mut!((*avail).ring[0]), 0u16);
-        fence(Ordering::SeqCst);
+        dma_wmb();
         ptr::write_volatile(ptr::addr_of_mut!((*avail).idx), 1u16);
-        fence(Ordering::SeqCst);
+        dma_mb();
 
         // Notify Queue 0 via VirtIO notify BAR.
         let Some(notify_off) = (q_notify_off as usize).checked_mul(notify_cap.notify_mult as usize)
         else {
             fail_and_park(&mut sys, 0x24);
         };
-        ptr::write_volatile(notify_base.add(notify_off) as *mut u16, 0u16);
-        fence(Ordering::SeqCst);
+        notify_base.write16(notify_off, 0u16);
+        dma_mb();
 
         // Poll Used Ring until device writes completion.
         let used = slab_ptr.add(USED_OFF) as *const VirtqUsed;
         let mut used_idx = 0u16;
         for spin in 0..MAX_IO_SPINS {
-            fence(Ordering::Acquire);
+            dma_rmb();
             used_idx = ptr::read_volatile(ptr::addr_of!((*used).idx));
             if used_idx >= 1 {
                 break;
@@ -561,9 +459,8 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             fail_and_park(&mut sys, 0x30);
         }
 
-        fence(Ordering::Acquire);
-        let status_byte = ptr::read_volatile(slab_ptr.add(STATUS_OFF));
-        if status_byte != VIRTIO_BLK_S_OK {
+        dma_rmb();
+        if ptr::read_volatile(slab_ptr.add(STATUS_OFF)) != VIRTIO_BLK_S_OK {
             fail_and_park(&mut sys, 0x31);
         }
 
@@ -575,23 +472,12 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
 
         // Step 7: Quiesce device cleanly before unmapping DMA.
-        mmio_write8(common_cfg, COMMON_DEVICE_STATUS, 0);
-        fence(Ordering::SeqCst);
+        common_cfg.write8(COMMON_DEVICE_STATUS, 0);
+        dma_mb();
     }
 
     // Step 8: Unmap DMA region from hardware IOMMU.
-    let unmap_cqe = submit_or_fail(
-        &mut sys,
-        Sqe {
-            opcode: opcode::OP_IOMMU_UNMAP,
-            cap_or_grant: iommu_cap.raw(),
-            user_data: next_ud(&mut ud_seq),
-            args: [DMA_IOVA_BASE, DMA_LEN, 0, 0],
-            ..Sqe::default()
-        },
-        0x40,
-    );
-    if unmap_cqe.result != 0 {
+    if iommu_unmap_range(&mut sys, &mut ud_seq, iommu_cap, DMA_IOVA_BASE, DMA_LEN).is_err() {
         fail_and_park(&mut sys, 0x40);
     }
 

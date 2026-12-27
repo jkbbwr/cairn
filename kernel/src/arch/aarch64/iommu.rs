@@ -14,6 +14,7 @@ use core::hint::spin_loop;
 
 use cairn_abi::{errno, iommu_kind};
 
+use crate::arch::pt_walk::{self, KernelPtMem, PtConfig, PtMem, Unmap4kOutcome};
 use crate::mm::frame::{self, PAGE_SIZE, PhysAddr};
 
 const SMMU_MMIO_SIZE: usize = 0x20000;
@@ -122,24 +123,29 @@ fn dsb_sy() {
     }
 }
 
-#[inline]
-fn table_slice(pa: PhysAddr) -> &'static [u64; 512] {
-    unsafe { &*(frame::phys_to_virt(pa) as *const [u64; 512]) }
-}
+struct SmmuPtConfig;
 
-#[inline]
-fn table_slice_mut(pa: PhysAddr) -> &'static mut [u64; 512] {
-    unsafe { &mut *(frame::phys_to_virt(pa) as *mut [u64; 512]) }
-}
-
-#[inline]
-fn iova_indices(iova: u64) -> [usize; 4] {
-    [
-        ((iova >> 39) & 0x1FF) as usize,
-        ((iova >> 30) & 0x1FF) as usize,
-        ((iova >> 21) & 0x1FF) as usize,
-        ((iova >> 12) & 0x1FF) as usize,
-    ]
+impl PtConfig for SmmuPtConfig {
+    #[inline]
+    fn is_valid(entry: u64) -> bool {
+        (entry & DESC_VALID) != 0
+    }
+    #[inline]
+    fn is_branch(entry: u64, level: usize) -> bool {
+        level > 0 && (entry & DESC_TABLE) == DESC_TABLE
+    }
+    #[inline]
+    fn is_leaf(entry: u64, level: usize) -> bool {
+        level == 0 && (entry & DESC_PAGE) == DESC_PAGE
+    }
+    #[inline]
+    fn entry_addr(entry: u64, _level: usize) -> u64 {
+        entry & PHYS_ADDR_MASK
+    }
+    #[inline]
+    fn make_branch(next_pa: u64) -> u64 {
+        (next_pa & PHYS_ADDR_MASK) | DESC_TABLE
+    }
 }
 
 /// Allocates `pages` contiguous zeroed frames aligned to `align_bytes` (a power of two >= 4 KiB).
@@ -169,31 +175,7 @@ fn alloc_aligned_contiguous(pages: usize, align_bytes: usize) -> Option<PhysAddr
 
 /// Frees all 4-level Stage-1 SMMUv3 page-table frames (L3..L0) without freeing leaf DMA data frames.
 fn free_stage1_tables(l0_pa: PhysAddr) {
-    let l0 = table_slice(l0_pa);
-    for &l0e in l0.iter() {
-        if (l0e & DESC_TABLE) != DESC_TABLE {
-            continue;
-        }
-        let l1_pa = PhysAddr(l0e & PHYS_ADDR_MASK);
-        let l1 = table_slice(l1_pa);
-        for &l1e in l1.iter() {
-            if (l1e & DESC_TABLE) != DESC_TABLE {
-                continue;
-            }
-            let l2_pa = PhysAddr(l1e & PHYS_ADDR_MASK);
-            let l2 = table_slice(l2_pa);
-            for &l2e in l2.iter() {
-                if (l2e & DESC_TABLE) != DESC_TABLE {
-                    continue;
-                }
-                let l3_pa = PhysAddr(l2e & PHYS_ADDR_MASK);
-                frame::free_frame(l3_pa);
-            }
-            frame::free_frame(l2_pa);
-        }
-        frame::free_frame(l1_pa);
-    }
-    frame::free_frame(l0_pa);
+    pt_walk::free_tables_range::<SmmuPtConfig, _>(&mut KernelPtMem, l0_pa.0, 4, 0, 512);
 }
 
 impl ArmSmmuV3 {
@@ -718,32 +700,12 @@ impl ArmSmmuV3 {
             return Err(errno::ERR_INVAL);
         }
         let dom = self.find_domain(domain_id).ok_or(errno::ERR_INVAL)?;
-        let idxs = iova_indices(iova);
-        let mut table_pa = dom.l0_phys;
-
-        for &idx in &idxs[..3] {
-            let table = table_slice_mut(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & DESC_VALID) == 0 {
-                let next_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-                let desc = (next_pa.0 & PHYS_ADDR_MASK) | DESC_TABLE;
-                unsafe {
-                    (&raw mut table[idx]).write_volatile(desc);
-                }
-                table_pa = next_pa;
-            } else if (entry & DESC_TABLE) == DESC_TABLE {
-                table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
-            } else {
-                return Err(errno::ERR_BUSY);
-            }
-        }
+        let mut mem = KernelPtMem;
+        let l3_pa = pt_walk::walk_to_level_alloc::<SmmuPtConfig, _>(&mut mem, dom.l0_phys.0, 4, 0, iova)?;
 
         let ap = if writable { AP_RW } else { AP_RO };
         let pte = (phys & PHYS_ADDR_MASK) | DESC_PAGE | AF | SH_IS | ap | PXN | UXN;
-        let l3 = table_slice_mut(table_pa);
-        unsafe {
-            (&raw mut l3[idxs[3]]).write_volatile(pte);
-        }
+        mem.write_entry(l3_pa, pt_walk::va_level_index(iova, 0), pte);
         dsb_ishst();
         Ok(())
     }
@@ -754,30 +716,20 @@ impl ArmSmmuV3 {
             return Err(errno::ERR_INVAL);
         }
         let dom = self.find_domain(domain_id).ok_or(errno::ERR_INVAL)?;
-        let idxs = iova_indices(iova);
-        let mut table_pa = dom.l0_phys;
-
-        for &idx in &idxs[..3] {
-            let table = table_slice(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & DESC_TABLE) != DESC_TABLE {
-                return Err(errno::ERR_INVAL);
+        match pt_walk::unmap_4k_walk::<SmmuPtConfig, _>(
+            &mut KernelPtMem,
+            dom.l0_phys.0,
+            4,
+            iova,
+            false,
+            || {},
+        ) {
+            Some(Unmap4kOutcome::Cleared4k(old_phys)) => {
+                dsb_ishst();
+                Ok(old_phys)
             }
-            table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
+            _ => Err(errno::ERR_INVAL),
         }
-
-        let l3 = table_slice_mut(table_pa);
-        let slot = &raw mut l3[idxs[3]];
-        let entry = unsafe { slot.read_volatile() };
-        if (entry & DESC_PAGE) != DESC_PAGE {
-            return Err(errno::ERR_INVAL);
-        }
-        let old_phys = entry & PHYS_ADDR_MASK;
-        unsafe {
-            slot.write_volatile(0);
-        }
-        dsb_ishst();
-        Ok(old_phys)
     }
 
     /// Invalidates SMMUv3 Stage-1 IOTLB entries for `domain_id`, waits for `CMD_SYNC`,
@@ -797,23 +749,6 @@ impl ArmSmmuV3 {
             return None;
         }
         let dom = self.find_domain(domain_id)?;
-        let idxs = iova_indices(iova);
-        let mut table_pa = dom.l0_phys;
-
-        for &idx in &idxs[..3] {
-            let table = table_slice(table_pa);
-            let entry = unsafe { (&raw const table[idx]).read_volatile() };
-            if (entry & DESC_TABLE) != DESC_TABLE {
-                return None;
-            }
-            table_pa = PhysAddr(entry & PHYS_ADDR_MASK);
-        }
-
-        let l3 = table_slice(table_pa);
-        let entry = unsafe { (&raw const l3[idxs[3]]).read_volatile() };
-        if (entry & DESC_PAGE) != DESC_PAGE {
-            return None;
-        }
-        Some((entry & PHYS_ADDR_MASK) | (iova & PAGE_OFFSET_MASK))
+        pt_walk::translate::<SmmuPtConfig, _>(&KernelPtMem, dom.l0_phys.0, 4, iova)
     }
 }

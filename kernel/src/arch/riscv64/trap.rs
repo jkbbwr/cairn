@@ -15,6 +15,8 @@ use core::arch::{asm, global_asm};
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use crate::arch::common::PendingIrqBitmap;
+
 /// `scause` interrupt flag bit (bit 63 on RV64).
 pub const SCAUSE_INTERRUPT_BIT: u64 = 1u64 << 63;
 /// `scause` value for Supervisor Software Interrupt (`interrupt=1, code=1`).
@@ -47,12 +49,7 @@ static TICK_INTERVAL: AtomicU64 = AtomicU64::new(0);
 static PLIC_CTRL_BASE: AtomicUsize = AtomicUsize::new(0);
 static PLIC_CTX1_BASE: AtomicUsize = AtomicUsize::new(0);
 static PLIC_LOCK: AtomicBool = AtomicBool::new(false);
-static PENDING_EXT_IRQS: [AtomicU64; 4] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+static PENDING_EXT_IRQS: PendingIrqBitmap = PendingIrqBitmap::new();
 
 /// Full S-mode trap frame saved on the kernel stack for S-mode interrupts and exceptions.
 #[repr(C)]
@@ -367,31 +364,13 @@ fn record_external_irq(irq: u32) {
             plic_set_enable_unlocked(ctrl, irq, false);
         });
     }
-    let word = (irq / 64) as usize;
-    let bit = irq % 64;
-    PENDING_EXT_IRQS[word].fetch_or(1u64 << bit, Ordering::Release);
+    PENDING_EXT_IRQS.set(irq);
 }
 
 /// Pops one pending external IRQ number from the lock-free `PENDING_EXT_IRQS` bitmap.
 #[allow(dead_code)]
 pub fn pop_pending_external_irq() -> Option<u32> {
-    for (word_idx, slot) in PENDING_EXT_IRQS.iter().enumerate() {
-        loop {
-            let bits = slot.load(Ordering::Acquire);
-            if bits == 0 {
-                break;
-            }
-            let bit = bits.trailing_zeros();
-            let mask = 1u64 << bit;
-            if slot
-                .compare_exchange_weak(bits, bits & !mask, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Some((word_idx as u32) * 64 + bit);
-            }
-        }
-    }
-    None
+    PENDING_EXT_IRQS.take_next()
 }
 
 /// Shortens the current hart's SBI timer compare before `wfi` when an active timer or
