@@ -35,7 +35,7 @@ impl ProcCaps {
     /// `LIFECYCLE_POST`; additionally requires `TrustTier::System`).
     pub(crate) const SYS_INSPECT: Self = Self(1 << 6);
 
-    /// Convenience default for legacy/unknown user programs and self-tests (excludes `SYS_INSPECT`).
+    /// Convenience default for unknown user programs and self-tests (excludes `SYS_INSPECT`).
     pub(crate) const ALL_USER: Self = Self(
         Self::NET.0
             | Self::FS_READ.0
@@ -45,7 +45,7 @@ impl ProcCaps {
             | Self::PROC_SPAWN.0,
     );
 
-    /// Convenience default for `TrustTier::System` callers using legacy `run_proc_program`.
+    /// Convenience default for `TrustTier::System` callers using `run_proc_program`.
     pub(crate) const ALL_SYSTEM: Self = Self(Self::ALL_USER.0 | Self::SYS_INSPECT.0);
 
     #[inline]

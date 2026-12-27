@@ -147,61 +147,54 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 if err != errno::OK {
                     return ServerAction::Reply(Cqe::simple(sqe.user_data, err, 0));
                 }
-                let res = match srv
-                    .slab()
-                    .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
-                    .and_then(BrokerRecord::from_bytes)
+                let owner_domain_id = u32::try_from(sqe.args[0]).unwrap_or(0);
+                let max_client_tier_raw = sqe.args[1];
+                let res = if owner_domain_id == 0
+                    || max_client_tier_raw > (TrustTier::Untrusted as u64)
                 {
-                    Some(rec) if rec.name_len > 0 => {
-                        let caller_domain_id = sqe.args[1] as u32;
-                        let min_tier = rec.tier.min(TrustTier::Untrusted as u8);
-                        let max_client_tier = if sqe.args[0] != 0 {
-                            ((sqe.args[0] - 1).min(TrustTier::Untrusted as u64)) as u8
-                        } else {
-                            min_tier
-                        };
-                        let target_name = rec.name_str();
+                    errno::ERR_INVAL
+                } else {
+                    match srv
+                        .slab()
+                        .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                        .and_then(BrokerRecord::from_bytes)
+                    {
+                        Some(rec) if rec.name_len > 0 => {
+                            let min_tier = rec.tier.min(TrustTier::Untrusted as u8);
+                            let max_client_tier = max_client_tier_raw as u8;
+                            let target_name = rec.name_str();
 
-                        if let Some(existing) = state
-                            .services
-                            .iter_mut()
-                            .find(|e| e.record.name_str() == target_name)
-                        {
-                            if caller_domain_id != 0
-                                && caller_domain_id != existing.owner_domain_id
-                                && caller_domain_id != existing.record.domain_id
+                            if let Some(existing) = state
+                                .services
+                                .iter_mut()
+                                .find(|e| e.record.name_str() == target_name)
                             {
-                                errno::ERR_PERM
-                            } else {
-                                existing.record = rec;
-                                if caller_domain_id != 0 {
-                                    existing.owner_domain_id = caller_domain_id;
-                                } else if rec.domain_id != 0 {
-                                    existing.owner_domain_id = rec.domain_id;
+                                if owner_domain_id != existing.owner_domain_id
+                                    && owner_domain_id != existing.record.domain_id
+                                {
+                                    errno::ERR_PERM
+                                } else {
+                                    existing.record = rec;
+                                    existing.owner_domain_id = owner_domain_id;
+                                    existing.min_tier = min_tier;
+                                    existing.max_client_tier = max_client_tier;
+                                    errno::OK
                                 }
-                                existing.min_tier = min_tier;
-                                existing.max_client_tier = max_client_tier;
+                            } else if state.services.len() >= MAX_SERVICES {
+                                errno::ERR_NOMEM
+                            } else {
+                                state.services.push(ServiceEntry {
+                                    record: rec,
+                                    owner_domain_id,
+                                    min_tier,
+                                    max_client_tier,
+                                    connect_grants: 0,
+                                });
                                 errno::OK
                             }
-                        } else if state.services.len() >= MAX_SERVICES {
-                            errno::ERR_NOMEM
-                        } else {
-                            let owner = if caller_domain_id != 0 {
-                                caller_domain_id
-                            } else {
-                                rec.domain_id
-                            };
-                            state.services.push(ServiceEntry {
-                                record: rec,
-                                owner_domain_id: owner,
-                                min_tier,
-                                max_client_tier,
-                                connect_grants: 0,
-                            });
-                            errno::OK
                         }
+                        _ => errno::ERR_INVAL,
                     }
-                    _ => errno::ERR_INVAL,
                 };
                 let _ = srv.release_slot(sqe.slot_idx);
                 ServerAction::Reply(Cqe::simple(sqe.user_data, res, 0))
@@ -292,40 +285,36 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 if err != errno::OK {
                     return ServerAction::Reply(Cqe::simple(sqe.user_data, err, 0));
                 }
-                let caller_domain_id = sqe.args[0] as u32;
-                let caller_tier_arg = sqe.args[1];
-                let res = match srv
-                    .slab()
-                    .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
-                    .and_then(|bytes| core::str::from_utf8(bytes).ok())
-                {
-                    Some(name) => {
-                        if let Some(pos) = state
-                            .services
-                            .iter()
-                            .position(|e| e.record.name_str() == name)
-                        {
-                            let entry = &state.services[pos];
-                            let allowed = if caller_domain_id != 0 {
-                                caller_domain_id == entry.owner_domain_id
-                                    || caller_domain_id == entry.record.domain_id
+                let caller_domain_id = u32::try_from(sqe.args[0]).unwrap_or(0);
+                let res = if caller_domain_id == 0 {
+                    errno::ERR_INVAL
+                } else {
+                    match srv
+                        .slab()
+                        .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                        .and_then(|bytes| core::str::from_utf8(bytes).ok())
+                    {
+                        Some(name) => {
+                            if let Some(pos) = state
+                                .services
+                                .iter()
+                                .position(|e| e.record.name_str() == name)
+                            {
+                                let entry = &state.services[pos];
+                                let allowed = caller_domain_id == entry.owner_domain_id
+                                    || caller_domain_id == entry.record.domain_id;
+                                if allowed {
+                                    state.services.remove(pos);
+                                    errno::OK
+                                } else {
+                                    errno::ERR_PERM
+                                }
                             } else {
-                                // Legacy supervisor override (`args[0] == 0`); if an explicit
-                                // caller tier is provided in `args[1]`, require <= System.
-                                caller_tier_arg == 0
-                                    || (caller_tier_arg - 1) <= (TrustTier::System as u64)
-                            };
-                            if allowed {
-                                state.services.remove(pos);
-                                errno::OK
-                            } else {
-                                errno::ERR_PERM
+                                errno::ERR_INVAL
                             }
-                        } else {
-                            errno::ERR_INVAL
                         }
+                        None => errno::ERR_INVAL,
                     }
-                    None => errno::ERR_INVAL,
                 };
                 let _ = srv.release_slot(sqe.slot_idx);
                 ServerAction::Reply(Cqe::simple(sqe.user_data, res, 0))

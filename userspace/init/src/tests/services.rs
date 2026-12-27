@@ -376,6 +376,7 @@ pub(super) fn test_broker_svc_service_registry_and_escrow_cap_launch(
         }
     };
 
+    let owner_dom_id = ctx.boot().domain_id;
     let mut broker = BrokerClient::new(prod, slab, db_cap);
     let broker_res: Result<(), &'static str> = (|| {
         const TTY_EP_ID: u32 = 101;
@@ -397,11 +398,16 @@ pub(super) fn test_broker_svc_service_registry_and_escrow_cap_launch(
             1,
         );
 
+        cairn_check_eq!(
+            broker.register(ctx.sys(), &tty_rec, 0, TrustTier::User),
+            Err(errno::ERR_INVAL),
+            "broker-svc register with owner_domain_id=0 must be rejected"
+        );
         broker
-            .register(ctx.sys(), &tty_rec)
+            .register(ctx.sys(), &tty_rec, owner_dom_id, TrustTier::User)
             .map_err(|_| "broker-svc register(tty0) failed")?;
         broker
-            .register(ctx.sys(), &blk_rec)
+            .register(ctx.sys(), &blk_rec, owner_dom_id, TrustTier::System)
             .map_err(|_| "broker-svc register(blk0) failed")?;
 
         let found = broker
@@ -435,8 +441,18 @@ pub(super) fn test_broker_svc_service_registry_and_escrow_cap_launch(
             "broker-svc SVC_OP_DESCRIBE missing service/protocol fields"
         );
 
+        cairn_check_eq!(
+            broker.unregister(ctx.sys(), "blk0", 0),
+            Err(errno::ERR_INVAL),
+            "broker-svc unregister(blk0, 0) must be rejected"
+        );
+        cairn_check_eq!(
+            broker.unregister(ctx.sys(), "blk0", 999),
+            Err(errno::ERR_PERM),
+            "broker-svc unregister(blk0, non-owner) must be denied"
+        );
         broker
-            .unregister(ctx.sys(), "blk0")
+            .unregister(ctx.sys(), "blk0", owner_dom_id)
             .map_err(|_| "broker-svc unregister(blk0) failed")?;
         cairn_check!(
             broker.lookup(ctx.sys(), "blk0").is_err(),
@@ -793,15 +809,15 @@ pub(super) fn test_standalone_edit_elf_and_store_bin_execution(
             "/ext4/etc/m8_edit.txt content mismatch"
         );
 
-        // 5. Store smp-probe.elf in cairn-store tagged #bin, query & read it back, and execute it.
+        // 5. Store smp-probe.elf in cairn-store under scoped (owner:"sys", kind:"bin",
+        //    name:"my-smp"), query & read it back, and execute it.
         let _ = store
-            .put_named("my-smp", &[("tag", "bin")], smp_elf)
-            .map_err(|_| "store.put_named(my-smp, #bin) failed")?;
-        let bin_hits = store.query(&[("tag", "bin")]);
+            .put_named("my-smp", &[("owner", "sys"), ("kind", "bin")], smp_elf)
+            .map_err(|_| "store.put_named(my-smp, owner:sys kind:bin) failed")?;
+        let bin_hits = store.query(&[("owner", "sys"), ("kind", "bin"), ("name", "my-smp")]);
         let bin_id = bin_hits
-            .iter()
-            .find(|m| m.name() == Some("my-smp"))
-            .ok_or("my-smp #bin lookup failed")?
+            .first()
+            .ok_or("my-smp scoped kind:bin lookup failed")?
             .id;
         let stored_elf = store
             .read_all(bin_id)

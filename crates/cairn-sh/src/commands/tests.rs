@@ -2452,9 +2452,9 @@ fn history_builtin_help_topics_typo_suggestion_rc_and_lightweight_prompt() {
     assert!(typo_out.contains("sysinfo"));
     assert_eq!(state.last_exit_code, 127);
 
-    // `shell.rc` startup loading (`load_rc`)
+    // `sh-rc` startup loading (`load_rc`)
     host.store_put(
-        "shell.rc",
+        "sh-rc",
         &[],
         b"# Cairn startup script\n\nset GREETING=welcome\nalias ll=\"ls -a\"\nNO_COLOR=1\n",
     )

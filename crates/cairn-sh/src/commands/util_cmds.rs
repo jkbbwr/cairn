@@ -1330,7 +1330,7 @@ const CMD_DOCS: &[CmdDoc] = &[
     CmdDoc { name: "env", usage: "env [-E <cmd> | <@cap|alias>]", summary: "List session env, inherit into a command (-E), or inspect a domain.", details: "Children do not inherit env by default." },
     CmdDoc { name: "set", usage: "set [KEY=VAL | KEY VAL]", summary: "Set a session environment variable.", details: "Set NO_COLOR=1 to disable ANSI highlighting; COLUMNS=N for wrap width." },
     CmdDoc { name: "unset", usage: "unset <KEY>...", summary: "Remove one or more session environment variables.", details: "Example: unset NO_COLOR" },
-    CmdDoc { name: "alias", usage: "alias [name=cmd | name cmd...]", summary: "List or define persistent command aliases.", details: "Saved in cairn-store object 'shell.aliases'." },
+    CmdDoc { name: "alias", usage: "alias [name=cmd | name cmd...]", summary: "List or define persistent command aliases.", details: "Saved in cairn-store object 'sh-aliases'." },
     CmdDoc { name: "unalias", usage: "unalias <name>...", summary: "Remove persisted command alias(es).", details: "Example: unalias ll" },
     CmdDoc { name: "jobs", usage: "jobs", summary: "List tracked background (&) jobs and their status.", details: "Use 'fg %id' to wait, 'stop %id' for graceful stop, or 'kill %id' to revoke." },
     CmdDoc { name: "fg", usage: "fg [%id]", summary: "Wait for a background job to finish and report its exit status.", details: "Defaults to the most recent running job." },

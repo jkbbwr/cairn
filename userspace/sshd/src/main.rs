@@ -42,8 +42,8 @@ use crate::session::{SHELL_PROMPT, ShellSession, execute_command};
 
 const USAGE: &str = "usage: sshd [port] [--host-key <store_obj>] [--vault-key <key_id>] [--auth-keys <store_obj>] [--quiet|-q] [--once|-1] [--keygen]";
 const DEFAULT_PORT: u16 = 2222;
-const HOST_KEY_STORE_OBJ: &str = "ssh.host_ed25519";
-const AUTH_KEYS_STORE_OBJ: &str = "ssh.authorized_keys";
+const HOST_KEY_STORE_OBJ: &str = "host-ed25519";
+const AUTH_KEYS_STORE_OBJ: &str = "authorized-keys";
 
 /// Dedicated virtual address window for attaching an optional `vault-svc` (`cairn.vault.v1`)
 /// SPSC channel when granted as a `CapEndpoint` (`VAULT_ENDPOINT_CAP` / `VAULT_EP_CAP`).
@@ -219,7 +219,7 @@ enum VaultHostKeyOutcome {
 /// value rather than a pluggable `SshHostSigner` trait (keeping `crates/cairn-ssh/` untouched).
 /// Therefore `--vault-key <selector>` supports:
 /// 1. Unsealing a vault-DEK-encrypted host key envelope stored in `cairn-store`
-///    (`ssh.vault_host_key.<selector>` or `--host-key <obj>`) via `vault_op::UNSEAL_SECRET`
+///    (`vault-host-key-<selector>` or `--host-key <obj>`) via `vault_op::UNSEAL_SECRET`
 ///    (and creating/sealing one via `vault_op::SEAL_SECRET` under `--keygen`) so the host
 ///    key is never stored in plaintext at rest.
 /// 2. Querying & self-testing a hardware-isolated Ed25519 key managed directly inside
@@ -241,7 +241,7 @@ fn load_vault_host_key(
 
     let sealed_obj = match explicit_host_key_obj {
         Some(obj) => String::from(obj),
-        None => format!("ssh.vault_host_key.{vault_key}"),
+        None => format!("vault-host-key-{vault_key}"),
     };
     let aad = format!("sshd:host_key:{vault_key}");
 
@@ -339,7 +339,7 @@ fn load_vault_host_key(
     ))
 }
 
-/// Loads the Ed25519 host key from `cairn-store` (`host_key_obj`, default `ssh.host_ed25519`),
+/// Loads the Ed25519 host key from `cairn-store` (`host_key_obj`, default `host-ed25519`),
 /// or generates a fresh key using Ring-0's CSPRNG (`OP_RANDOM`), stores it, and seals it immutable.
 fn load_or_generate_host_key(host_key_obj: &str, quiet: bool) -> (HostKey, &'static str) {
     if let Ok(bytes) = store::get(host_key_obj)
@@ -376,7 +376,7 @@ fn load_or_generate_host_key(host_key_obj: &str, quiet: bool) -> (HostKey, &'sta
 }
 
 /// Loads authorized `ssh-ed25519` public keys strictly from `cairn-store`
-/// (`ssh.authorized_keys` by default, or overridden via `--auth-keys <store_obj>`).
+/// (`authorized-keys` by default, or overridden via `--auth-keys <store_obj>`).
 fn load_authorized_keys(store_obj: &str) -> (AuthorizedKeys, String) {
     if let Ok(text) = store::get_string(store_obj) {
         let keys = AuthorizedKeys::parse(&text);

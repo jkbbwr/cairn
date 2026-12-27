@@ -184,11 +184,9 @@ impl InitShellHost {
     ///
     /// 1. Checks Stage-1 `initrd.tar` first (zero-copy `Cow::Borrowed`).
     /// 2. If not present in `initrd.tar` and `store-svc` or `cairn-store` is live:
-    ///    - Queries scoped `(owner:"sys", kind:"bin", name:<stem>)` and streams >4 KiB chunks
-    ///      via `store_get_by_id_impl` (preferring sealed objects).
-    ///    - Falls back to legacy `bin.<stem>` via chunked `store_get_impl` (for `stone`-installed
-    ///      binaries).
-    ///    - Falls back to legacy `tag=bin` matching `name` / `<stem>` / `<stem>.elf`.
+    ///    queries scoped `(kind:"bin", name:<stem>)`, preferring `(owner:"sys", sealed:true)`,
+    ///    then `(owner:"stone", sealed:true)`, then any matching `kind:bin` object, streams
+    ///    bytes via `store_get_by_id_impl`, and verifies `\x7fELF`.
     pub(crate) fn load_elf_bytes(&mut self, name: &str) -> Option<Cow<'static, [u8]>> {
         if let Some(bytes) = self.find_archive_elf(name) {
             return Some(Cow::Borrowed(bytes));
@@ -200,11 +198,14 @@ impl InitShellHost {
         if stem.is_empty() {
             return None;
         }
-        if let Ok(objs) = self.store_query_impl(&[("owner", "sys"), ("kind", "bin"), ("name", stem)])
-        {
+        if let Ok(objs) = self.store_query_impl(&[("kind", "bin"), ("name", stem)]) {
+            let has_owner = |o: &cairn_sh::ShellStoreObj, want: &str| {
+                o.tags.iter().any(|(k, v)| k == "owner" && v == want)
+            };
             let chosen = objs
                 .iter()
-                .find(|o| o.sealed)
+                .find(|o| o.sealed && has_owner(o, "sys"))
+                .or_else(|| objs.iter().find(|o| o.sealed && has_owner(o, "stone")))
                 .or_else(|| objs.first())
                 .map(|o| o.id);
             if let Some(id) = chosen
@@ -213,22 +214,6 @@ impl InitShellHost {
             {
                 return Some(Cow::Owned(bytes));
             }
-        }
-        let legacy_name = format!("bin.{stem}");
-        if let Ok(bytes) = self.store_get_impl(&legacy_name)
-            && bytes.starts_with(b"\x7fELF")
-        {
-            return Some(Cow::Owned(bytes));
-        }
-        let with_ext = format!("{stem}.elf");
-        if let Ok(bins) = self.store_query_impl(&[("tag", "bin")])
-            && let Some(obj) = bins
-                .into_iter()
-                .find(|m| m.name == name || m.name == stem || m.name == with_ext.as_str())
-            && let Ok(bytes) = self.store_get_by_id_impl(obj.id)
-            && bytes.starts_with(b"\x7fELF")
-        {
-            return Some(Cow::Owned(bytes));
         }
         None
     }
@@ -551,7 +536,7 @@ impl InitShellHost {
             ];
             let sys = self.sys.as_mut().expect("SystemRing missing");
             for (rec, max_client_tier) in &records {
-                let _ = broker.register_with_acl(sys, rec, init_dom_id, *max_client_tier);
+                let _ = broker.register(sys, rec, init_dom_id, *max_client_tier);
             }
         }
     }
@@ -1755,7 +1740,7 @@ impl InitShellHost {
                     1,
                 );
                 let sys = self.sys.as_mut().expect("SystemRing missing");
-                let _ = broker.register_with_acl(sys, &rec, init_dom_id, TrustTier::User);
+                let _ = broker.register(sys, &rec, init_dom_id, TrustTier::User);
             }
             return true;
         }

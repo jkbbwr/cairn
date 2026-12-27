@@ -435,12 +435,10 @@ impl<'a> AutoMetaContext<'a> {
 /// Policy enforcement strictness for [`StorePolicy::enforce`] and [`stamp_auto_metadata`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyMode {
-    /// Strict policy (`put_scoped`, `PUT_SCOPED`): `kind:config` requires explicit non-empty `schema`.
+    /// Strict policy: `kind:config` requires explicit non-empty `schema`.
     Strict,
     /// Strict policy that additionally requires `kind:secret` payloads to carry encrypted envelopes.
     StrictSecret,
-    /// Backwards-compatible policy (legacy `PUT` / `PUT_COMMIT`): defaults `schema:1` on `kind:config`.
-    LegacyCompat,
 }
 
 /// Policy evaluation result returned by [`StorePolicy::enforce`].
@@ -516,14 +514,8 @@ impl StorePolicy {
                     Some(_) => {}
                     None => {
                         let existing_schema = existing.and_then(|m| m.schema());
-                        match (existing_schema, mode) {
-                            (Some(s), _) if !s.is_empty() => {}
-                            (_, PolicyMode::LegacyCompat) => {
-                                extra_tags.push(("schema", "1"));
-                            }
-                            (_, PolicyMode::Strict | PolicyMode::StrictSecret) => {
-                                return Err(errno::ERR_INVAL);
-                            }
+                        if !matches!(existing_schema, Some(s) if !s.is_empty()) {
+                            return Err(errno::ERR_INVAL);
                         }
                     }
                 }

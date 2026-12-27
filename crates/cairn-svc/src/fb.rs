@@ -31,12 +31,6 @@ pub const DEFAULT_IO_SLAB_OFFSET: u32 = 0;
 /// Wire size in bytes of an encoded [`FbInfo`] record (4 × `u32`).
 pub const FB_INFO_SIZE: usize = 16;
 
-/// Wire size in bytes of an encoded [`FbFillRectReq`] record (5 × `u32`).
-pub const FB_FILL_RECT_SIZE: usize = 20;
-
-/// Minimum wire header size in bytes of [`FbDrawTextReq`] (4 × `u32` + `u16` length prefix).
-pub const FB_DRAW_TEXT_HDR_SIZE: usize = 18;
-
 /// Minimum wire header size in bytes of [`FbSurfaceCreateReq`]
 /// (`width: u32`, `height: u32`, `trust_tier: u8`, `title_len: u16`).
 pub const FB_SURFACE_CREATE_HDR_SIZE: usize = 11;
@@ -78,25 +72,6 @@ pub mod fb_op {
     /// `(slab_slot, slab_gen, slot_idx, slab_offset)` and replies
     /// `Cqe::slab(ud, FB_INFO_SIZE as i64, 0, slab_slot, slab_gen, slot_idx, 0)`.
     pub const INFO: u16 = 1;
-
-    /// Clear the entire framebuffer to RGB color `args[0] as u32` (`0x00RRGGBB`).
-    ///
-    /// Completion: `Cqe::simple(ud, OK, 0)`.
-    pub const CLEAR: u16 = 2;
-
-    /// Fill a clipped rectangle `(x, y, width, height)` with RGB color `rgb`:
-    /// - `args[0]`: `pack_u32_pair(x, y)`
-    /// - `args[1]`: `pack_u32_pair(width, height)`
-    /// - `args[2]`: `rgb as u64` (`0x00RRGGBB`)
-    ///
-    /// Completion: `Cqe::simple(ud, OK, 0)`.
-    pub const FILL_RECT: u16 = 3;
-
-    /// Render a UTF-8 string encoded as [`FbDrawTextReq`](super::FbDrawTextReq) inside
-    /// shared `BufferSlab` `(slab_slot, slab_gen, slot_idx, slab_offset, len)`.
-    ///
-    /// Completion: `Cqe::slab(ud, OK, 0, slab_slot, slab_gen, slot_idx, 0)`.
-    pub const DRAW_TEXT: u16 = 4;
 
     /// Present accumulated dirty regions to the display backend (`TRANSFER_TO_HOST_2D` +
     /// `RESOURCE_FLUSH` on VirtIO-GPU, or no-op commit on software fallback).
@@ -335,26 +310,6 @@ pub struct FbInfo {
     pub format: u32,
 }
 
-/// Wire payload for rectangle fill requests (`x, y, width, height, rgb`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FbFillRectReq {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-    pub rgb: u32,
-}
-
-/// Wire payload for [`fb_op::DRAW_TEXT`] requests stored in a shared `BufferSlab` slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FbDrawTextReq<'a> {
-    pub x: u32,
-    pub y: u32,
-    pub fg: u32,
-    pub bg: u32,
-    pub text: &'a str,
-}
-
 /// Wire payload for [`fb_op::SURFACE_CREATE`] requests stored in shared `BufferSlab` slot 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FbSurfaceCreateReq<'a> {
@@ -559,58 +514,6 @@ pub fn decode_fb_info(src: &[u8]) -> Option<FbInfo> {
         height: r.read_u32()?,
         stride: r.read_u32()?,
         format: r.read_u32()?,
-    })
-}
-
-/// Encodes [`FbFillRectReq`] into `dst` using [`WireWriter`], returning bytes written (`20`).
-pub fn encode_fill_rect_req(req: &FbFillRectReq, dst: &mut [u8]) -> Option<usize> {
-    let mut w = WireWriter::new(dst);
-    if !w.write_u32(req.x)
-        || !w.write_u32(req.y)
-        || !w.write_u32(req.width)
-        || !w.write_u32(req.height)
-        || !w.write_u32(req.rgb)
-    {
-        return None;
-    }
-    Some(w.finish())
-}
-
-/// Decodes [`FbFillRectReq`] from `src` using [`WireReader`].
-pub fn decode_fill_rect_req(src: &[u8]) -> Option<FbFillRectReq> {
-    let mut r = WireReader::new(src);
-    Some(FbFillRectReq {
-        x: r.read_u32()?,
-        y: r.read_u32()?,
-        width: r.read_u32()?,
-        height: r.read_u32()?,
-        rgb: r.read_u32()?,
-    })
-}
-
-/// Encodes [`FbDrawTextReq`] into `dst` using [`WireWriter`], returning total bytes written.
-pub fn encode_draw_text_req(req: &FbDrawTextReq<'_>, dst: &mut [u8]) -> Option<usize> {
-    let mut w = WireWriter::new(dst);
-    if !w.write_u32(req.x)
-        || !w.write_u32(req.y)
-        || !w.write_u32(req.fg)
-        || !w.write_u32(req.bg)
-        || !w.write_str16(req.text)
-    {
-        return None;
-    }
-    Some(w.finish())
-}
-
-/// Decodes [`FbDrawTextReq`] from `src` using [`WireReader`].
-pub fn decode_draw_text_req(src: &[u8]) -> Option<FbDrawTextReq<'_>> {
-    let mut r = WireReader::new(src);
-    Some(FbDrawTextReq {
-        x: r.read_u32()?,
-        y: r.read_u32()?,
-        fg: r.read_u32()?,
-        bg: r.read_u32()?,
-        text: r.read_str16()?,
     })
 }
 
@@ -975,104 +878,6 @@ impl FbServiceClient {
             return Err(errno::ERR_INVAL);
         }
         decode_fb_info(&buf).ok_or(errno::ERR_INVAL)
-    }
-
-    /// Clears the entire framebuffer to `rgb` (`0x00RRGGBB`) via [`fb_op::CLEAR`].
-    pub fn clear(&mut self, sys: &mut SystemRing, rgb: u32) -> Result<(), i64> {
-        let ud = self.rpc.next_user_data();
-        let cqe = self.rpc.submit_sqe(
-            sys,
-            Sqe {
-                opcode: fb_op::CLEAR,
-                user_data: ud,
-                args: [rgb as u64, 0, 0, 0],
-                ..Sqe::default()
-            },
-        )?;
-        if cqe.result < 0 {
-            Err(cqe.result)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Fills rectangle `(x, y, width, height)` with `rgb` (`0x00RRGGBB`) via [`fb_op::FILL_RECT`].
-    pub fn fill_rect(
-        &mut self,
-        sys: &mut SystemRing,
-        x: u32,
-        y: u32,
-        width: u32,
-        height: u32,
-        rgb: u32,
-    ) -> Result<(), i64> {
-        let ud = self.rpc.next_user_data();
-        let cqe = self.rpc.submit_sqe(
-            sys,
-            Sqe {
-                opcode: fb_op::FILL_RECT,
-                user_data: ud,
-                args: [pack_u32_pair(x, y), pack_u32_pair(width, height), rgb as u64, 0],
-                ..Sqe::default()
-            },
-        )?;
-        if cqe.result < 0 {
-            Err(cqe.result)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Draws UTF-8 `text` at `(x, y)` with foreground `fg` and background `bg` via
-    /// [`fb_op::DRAW_TEXT`] over shared `BufferSlab` slot 0.
-    pub fn draw_text(
-        &mut self,
-        sys: &mut SystemRing,
-        x: u32,
-        y: u32,
-        fg: u32,
-        bg: u32,
-        text: &str,
-    ) -> Result<(), i64> {
-        let needed = FB_DRAW_TEXT_HDR_SIZE
-            .checked_add(text.len())
-            .ok_or(errno::ERR_INVAL)?;
-        let slot_size = self.rpc.slab().slot_size() as usize;
-        if needed > slot_size {
-            return Err(errno::ERR_INVAL);
-        }
-
-        let req = FbDrawTextReq {
-            x,
-            y,
-            fg,
-            bg,
-            text,
-        };
-        let encoded_len = {
-            let dst = self
-                .rpc
-                .slab_mut()
-                .slot_slice_mut(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, needed as u32)
-                .ok_or(errno::ERR_INVAL)?;
-            encode_draw_text_req(&req, dst).ok_or(errno::ERR_INVAL)?
-        };
-
-        let ud = self.rpc.next_user_data();
-        let sqe = self.rpc.slab_sqe(
-            fb_op::DRAW_TEXT,
-            ud,
-            DEFAULT_IO_SLOT_IDX,
-            DEFAULT_IO_SLAB_OFFSET,
-            encoded_len as u32,
-            [0; 4],
-        );
-        let cqe = self.rpc.submit_sqe(sys, sqe)?;
-        if cqe.result < 0 {
-            return Err(cqe.result);
-        }
-        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
-        Ok(())
     }
 
     /// Flushes accumulated dirty rectangles to the display output via [`fb_op::FLUSH`].
@@ -1865,38 +1670,7 @@ mod tests {
         assert_eq!(encode_fb_info(&info, &mut buf), Some(FB_INFO_SIZE));
         assert_eq!(decode_fb_info(&buf[..FB_INFO_SIZE]), Some(info));
         assert_eq!(decode_fb_info(&buf[..8]), None);
-
-        let rect = FbFillRectReq {
-            x: 10,
-            y: 20,
-            width: 300,
-            height: 150,
-            rgb: 0x38BDF8,
-        };
-        assert_eq!(encode_fill_rect_req(&rect, &mut buf[..19]), None);
-        assert_eq!(
-            encode_fill_rect_req(&rect, &mut buf),
-            Some(FB_FILL_RECT_SIZE)
-        );
-        assert_eq!(decode_fill_rect_req(&buf[..FB_FILL_RECT_SIZE]), Some(rect));
         assert_eq!(unpack_u32_pair(pack_u32_pair(10, 20)), (10, 20));
-
-        let draw = FbDrawTextReq {
-            x: 16,
-            y: 32,
-            fg: 0xF8FAFC,
-            bg: 0x0F172A,
-            text: "Cairn OS Display",
-        };
-        let n = encode_draw_text_req(&draw, &mut buf).expect("encode draw_text");
-        assert_eq!(n, FB_DRAW_TEXT_HDR_SIZE + draw.text.len());
-        assert_eq!(decode_draw_text_req(&buf[..n]), Some(draw));
-        assert_eq!(decode_draw_text_req(&buf[..n - 1]), None);
-        assert_eq!(encode_draw_text_req(&draw, &mut buf[..n - 1]), None);
-
-        // Corrupt UTF-8 bytes in encoded text must be rejected.
-        buf[FB_DRAW_TEXT_HDR_SIZE] = 0xFF;
-        assert_eq!(decode_draw_text_req(&buf[..n]), None);
 
         // SurfaceCreateReq codec.
         let create = FbSurfaceCreateReq {
@@ -1977,9 +1751,6 @@ mod tests {
 
         #[derive(Default)]
         struct MockFbLog {
-            clears: Vec<u32>,
-            rects: Vec<(u32, u32, u32, u32, u32)>,
-            texts: Vec<(u32, u32, u32, u32, String)>,
             flushes: u32,
             surfaces: Vec<(u32, u32, u32, u8, String)>,
             attaches: Vec<(u32, u32, u32, u32, u64)>,
@@ -2043,8 +1814,7 @@ mod tests {
                             RpcServer::acquire_slab_range(slab, inflight, sqe, true)
                         }
                     }
-                    fb_op::DRAW_TEXT | fb_op::SURFACE_CREATE | fb_op::POLL_INPUT
-                    | fb_op::CLIPBOARD_GET => {
+                    fb_op::SURFACE_CREATE | fb_op::POLL_INPUT | fb_op::CLIPBOARD_GET => {
                         RpcServer::acquire_slab_range(slab, inflight, sqe, true)
                     }
                     fb_op::CLIPBOARD_SET => {
@@ -2065,54 +1835,6 @@ mod tests {
                             ) {
                                 Some(dst) => match encode_fb_info(&st.info, dst) {
                                     Some(n) => n as i64,
-                                    None => errno::ERR_INVAL,
-                                },
-                                None => errno::ERR_INVAL,
-                            };
-                            let _ = srv.release_slot(sqe.slot_idx);
-                            r
-                        };
-                        ServerAction::Reply(Cqe::slab(
-                            sqe.user_data,
-                            res,
-                            0,
-                            sqe.slab_slot,
-                            sqe.slab_gen,
-                            sqe.slot_idx,
-                            0,
-                        ))
-                    }
-                    fb_op::CLEAR => {
-                        log_srv.lock().unwrap().clears.push(sqe.args[0] as u32);
-                        ServerAction::Reply(Cqe::simple(sqe.user_data, errno::OK, 0))
-                    }
-                    fb_op::FILL_RECT => {
-                        let (x, y) = unpack_u32_pair(sqe.args[0]);
-                        let (w, h) = unpack_u32_pair(sqe.args[1]);
-                        let rgb = sqe.args[2] as u32;
-                        log_srv.lock().unwrap().rects.push((x, y, w, h, rgb));
-                        ServerAction::Reply(Cqe::simple(sqe.user_data, errno::OK, 0))
-                    }
-                    fb_op::DRAW_TEXT => {
-                        let res = if err != errno::OK {
-                            err
-                        } else {
-                            let r = match srv.slab().slot_slice(
-                                sqe.slot_idx,
-                                sqe.slab_offset,
-                                sqe.len,
-                            ) {
-                                Some(src) => match decode_draw_text_req(src) {
-                                    Some(req) => {
-                                        log_srv.lock().unwrap().texts.push((
-                                            req.x,
-                                            req.y,
-                                            req.fg,
-                                            req.bg,
-                                            String::from(req.text),
-                                        ));
-                                        errno::OK
-                                    }
                                     None => errno::ERR_INVAL,
                                 },
                                 None => errno::ERR_INVAL,
@@ -2364,13 +2086,6 @@ mod tests {
             }
         );
 
-        client.clear(&mut client_sys, 0x0F172A).expect("clear");
-        client
-            .fill_rect(&mut client_sys, 12, 24, 100, 40, 0x22C55E)
-            .expect("fill_rect");
-        client
-            .draw_text(&mut client_sys, 20, 36, 0xFFFFFF, 0x0F172A, "Hello Cairn")
-            .expect("draw_text");
         client.flush(&mut client_sys).expect("flush");
 
         // Exercise capability compositor surface lifecycle + focus-gated POLL_INPUT.
@@ -2455,12 +2170,6 @@ mod tests {
         server_thread.join().unwrap();
 
         let recorded = log.lock().unwrap();
-        assert_eq!(recorded.clears, vec![0x0F172A]);
-        assert_eq!(recorded.rects, vec![(12, 24, 100, 40, 0x22C55E)]);
-        assert_eq!(
-            recorded.texts,
-            vec![(20, 36, 0xFFFFFF, 0x0F172A, String::from("Hello Cairn"))]
-        );
         assert_eq!(recorded.flushes, 1);
         assert_eq!(
             recorded.surfaces,

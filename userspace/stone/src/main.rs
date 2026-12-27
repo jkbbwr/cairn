@@ -35,12 +35,10 @@ const YELLOW: &str = "\x1b[33m";
 const DIM_GRAY: &str = "\x1b[90m";
 
 const DEFAULT_KEY_NAME: &str = "local";
-const KEY_PRIV_PREFIX: &str = "stone.key.";
-const KEY_PUB_PREFIX: &str = "stone.pub.";
-const KEY_REVOKED_PREFIX: &str = "stone.revoked.";
-const BIN_PREFIX: &str = "bin.";
-const META_PREFIX: &str = "stone.meta.";
-const BLOB_PREFIX: &str = "stone.blob.";
+const KEY_PRIV_SUFFIX: &str = "-priv";
+const KEY_PUB_SUFFIX: &str = "-pub";
+const KEY_REVOKED_SUFFIX: &str = "-revoked";
+const META_SUFFIX: &str = "-meta";
 const MAX_FETCH_BYTES: usize = 4 * 1024 * 1024;
 
 static KEYGEN_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -193,12 +191,21 @@ fn read_source(src: &str) -> Result<Vec<u8>> {
 }
 
 #[forbid(unsafe_code)]
+fn is_sys_managed_tag(key: &str) -> bool {
+    matches!(key, "owner" | "kind" | "sha256")
+}
+
+#[forbid(unsafe_code)]
 fn set_tags(obj_name: &str, pairs: &[(&str, &str)], clear_existing: bool) -> Result<()> {
     for &(k, v) in pairs {
         if clear_existing {
             let _ = store::tag(obj_name, k, None);
         }
-        store::tag(obj_name, k, Some(v))?;
+        match store::tag(obj_name, k, Some(v)) {
+            Ok(()) => {}
+            Err(Error::Errno(errno::ERR_PERM)) if is_sys_managed_tag(k) => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
 }
@@ -223,8 +230,28 @@ fn create_unique_snapshot(base_label: &str) -> Result<String> {
 }
 
 #[forbid(unsafe_code)]
+fn key_priv_obj_name(key_name: &str) -> String {
+    format!("{key_name}{KEY_PRIV_SUFFIX}")
+}
+
+#[forbid(unsafe_code)]
+fn key_pub_obj_name(key_name: &str) -> String {
+    format!("{key_name}{KEY_PUB_SUFFIX}")
+}
+
+#[forbid(unsafe_code)]
+fn key_revoked_obj_name(key_name: &str) -> String {
+    format!("{key_name}{KEY_REVOKED_SUFFIX}")
+}
+
+#[forbid(unsafe_code)]
+fn meta_obj_name(pkg_name: &str) -> String {
+    format!("{pkg_name}{META_SUFFIX}")
+}
+
+#[forbid(unsafe_code)]
 fn blob_obj_name(pkg_name: &str, version: &str) -> String {
-    format!("{BLOB_PREFIX}{pkg_name}@{version}")
+    format!("{pkg_name}@{version}")
 }
 
 #[forbid(unsafe_code)]
@@ -271,13 +298,13 @@ struct TrustedKey {
 fn load_revoked_keys() -> (Vec<String>, Vec<[u8; 32]>) {
     let mut names = Vec::new();
     let mut pubkeys = Vec::new();
-    let Ok(objs) = store::query(Some("kind=stone-revoked")) else {
+    let Ok(objs) = store::query(Some("role=stone-revoked")) else {
         return (names, pubkeys);
     };
     for obj in objs {
         if let Some(label) = tag_val(&obj, "key")
             .map(String::from)
-            .or_else(|| obj.name.strip_prefix(KEY_REVOKED_PREFIX).map(String::from))
+            .or_else(|| obj.name.strip_suffix(KEY_REVOKED_SUFFIX).map(String::from))
         {
             names.push(label);
         }
@@ -295,12 +322,9 @@ fn load_revoked_keys() -> (Vec<String>, Vec<[u8; 32]>) {
 #[forbid(unsafe_code)]
 fn load_trusted_keys() -> Result<Vec<TrustedKey>> {
     let (revoked_names, revoked_pubkeys) = load_revoked_keys();
-    let objs = store::query(Some("kind=stone-key"))?;
+    let objs = store::query(Some("role=stone-pub"))?;
     let mut keys = Vec::new();
     for obj in objs {
-        if obj.name.starts_with(KEY_PRIV_PREFIX) || tag_val(&obj, "role") == Some("private") {
-            continue;
-        }
         let Ok(raw) = store::get(&obj.name) else {
             continue;
         };
@@ -311,7 +335,7 @@ fn load_trusted_keys() -> Result<Vec<TrustedKey>> {
         pubkey.copy_from_slice(&raw);
         let label = tag_val(&obj, "key")
             .map(String::from)
-            .or_else(|| obj.name.strip_prefix(KEY_PUB_PREFIX).map(String::from))
+            .or_else(|| obj.name.strip_suffix(KEY_PUB_SUFFIX).map(String::from))
             .unwrap_or_else(|| obj.name.clone());
         if revoked_names.iter().any(|n| n == &label)
             || revoked_pubkeys.iter().any(|pk| ct_eq(pk, &pubkey))
@@ -339,8 +363,8 @@ fn find_trusted_key_name<'a>(trusted: &'a [TrustedKey], pubkey: &[u8; 32]) -> Op
 #[forbid(unsafe_code)]
 fn generate_keypair(key_name: &str) -> Result<([u8; 32], [u8; 32])> {
     validate_ident("key name", key_name)?;
-    let priv_obj = format!("{KEY_PRIV_PREFIX}{key_name}");
-    let pub_obj = format!("{KEY_PUB_PREFIX}{key_name}");
+    let priv_obj = key_priv_obj_name(key_name);
+    let pub_obj = key_pub_obj_name(key_name);
 
     if store::get(&pub_obj).is_ok() || store::get(&priv_obj).is_ok() {
         return Err(Error::exit_with(
@@ -358,8 +382,9 @@ fn generate_keypair(key_name: &str) -> Result<([u8; 32], [u8; 32])> {
     set_tags(
         &priv_obj,
         &[
-            ("kind", "stone-key"),
-            ("role", "private"),
+            ("owner", "stone"),
+            ("kind", "secret"),
+            ("role", "stone-priv"),
             ("key", key_name),
         ],
         false,
@@ -369,8 +394,9 @@ fn generate_keypair(key_name: &str) -> Result<([u8; 32], [u8; 32])> {
     set_tags(
         &pub_obj,
         &[
-            ("kind", "stone-key"),
-            ("role", "public"),
+            ("owner", "stone"),
+            ("kind", "key"),
+            ("role", "stone-pub"),
             ("key", key_name),
         ],
         false,
@@ -392,10 +418,12 @@ fn cmd_keygen(args: &[String]) -> Result<()> {
     let name = args.first().map(String::as_str).unwrap_or(DEFAULT_KEY_NAME);
     let (_, pubkey) = generate_keypair(name)?;
     let pub_hex = hex_encode(&pubkey);
+    let priv_obj = key_priv_obj_name(name);
+    let pub_obj = key_pub_obj_name(name);
 
     println!("{BOLD_GREEN}stone keygen:{RESET} generated Ed25519 keypair '{BOLD_WHITE}{name}{RESET}'");
-    println!("  private: {KEY_PRIV_PREFIX}{name} {DIM_GRAY}(32B seed){RESET}");
-    println!("  public:  {KEY_PUB_PREFIX}{name} {BOLD_GREEN}[sealed]{RESET}");
+    println!("  private: {priv_obj} {DIM_GRAY}(32B seed){RESET}");
+    println!("  public:  {pub_obj} {BOLD_GREEN}[sealed]{RESET}");
     println!("  pubkey:  {BOLD_CYAN}{pub_hex}{RESET}");
     Ok(())
 }
@@ -442,8 +470,8 @@ fn cmd_key_import(args: &[String]) -> Result<()> {
         )
     })?;
 
-    let pub_obj = format!("{KEY_PUB_PREFIX}{name}");
-    let rev_obj = format!("{KEY_REVOKED_PREFIX}{name}");
+    let pub_obj = key_pub_obj_name(name);
+    let rev_obj = key_revoked_obj_name(name);
 
     if let Some(existing) = find_store_obj(&pub_obj)? {
         let is_revoked = find_store_obj(&rev_obj)?.is_some();
@@ -484,8 +512,9 @@ fn cmd_key_import(args: &[String]) -> Result<()> {
     set_tags(
         &pub_obj,
         &[
-            ("kind", "stone-key"),
-            ("role", "public"),
+            ("owner", "stone"),
+            ("kind", "key"),
+            ("role", "stone-pub"),
             ("key", name),
             ("source", "imported"),
         ],
@@ -509,8 +538,8 @@ fn cmd_key_revoke(args: &[String]) -> Result<()> {
     let name = args[0].as_str();
     validate_ident("key name", name)?;
 
-    let pub_obj = format!("{KEY_PUB_PREFIX}{name}");
-    let rev_obj = format!("{KEY_REVOKED_PREFIX}{name}");
+    let pub_obj = key_pub_obj_name(name);
+    let rev_obj = key_revoked_obj_name(name);
 
     let Some(existing) = find_store_obj(&pub_obj)? else {
         return Err(Error::exit_with(
@@ -550,7 +579,12 @@ fn cmd_key_revoke(args: &[String]) -> Result<()> {
     store::put(&rev_obj, &raw_pub)?;
     set_tags(
         &rev_obj,
-        &[("kind", "stone-revoked"), ("key", name)],
+        &[
+            ("owner", "stone"),
+            ("kind", "key"),
+            ("role", "stone-revoked"),
+            ("key", name),
+        ],
         false,
     )?;
     println!(
@@ -853,7 +887,9 @@ fn cmd_fetch(args: &[String]) -> Result<()> {
         set_tags(
             &out_name,
             &[
-                ("kind", "stone-bundle"),
+                ("owner", "stone"),
+                ("kind", "pkg"),
+                ("role", "bundle"),
                 ("pkg", &parsed.manifest.name),
                 ("version", &parsed.manifest.version),
                 ("layer", parsed.layer_str()),
@@ -875,7 +911,11 @@ fn cmd_fetch(args: &[String]) -> Result<()> {
         );
         println!("  next:      run 'stone add {out_name}' to verify and install");
     } else {
-        set_tags(&out_name, &[("kind", "stone-bundle")], existed)?;
+        set_tags(
+            &out_name,
+            &[("owner", "stone"), ("kind", "pkg"), ("role", "bundle")],
+            existed,
+        )?;
         println!(
             "{BOLD_GREEN}stone fetch:{RESET} saved '{BOLD_WHITE}{out_name}{RESET}' ({}, {} bytes)",
             format_human_size(body.len() as u64),
@@ -1014,7 +1054,7 @@ fn cmd_pack(args: &[String]) -> Result<()> {
     let layer_str = detected_layer.as_str();
 
     // Load signing seed; auto-generate default `local` keypair if absent.
-    let priv_obj = format!("{KEY_PRIV_PREFIX}{key_name}");
+    let priv_obj = key_priv_obj_name(key_name);
     let seed: [u8; 32] = match store::get(&priv_obj) {
         Ok(bytes) => {
             if bytes.len() != 32 {
@@ -1050,7 +1090,7 @@ fn cmd_pack(args: &[String]) -> Result<()> {
 
     let entry = entry_override
         .map(String::from)
-        .unwrap_or_else(|| format!("{BIN_PREFIX}{pkg_name}"));
+        .unwrap_or_else(|| String::from(pkg_name));
 
     let manifest = StoneManifest {
         name: String::from(pkg_name),
@@ -1081,7 +1121,9 @@ fn cmd_pack(args: &[String]) -> Result<()> {
     set_tags(
         &out_name,
         &[
-            ("kind", "stone-bundle"),
+            ("owner", "stone"),
+            ("kind", "pkg"),
+            ("role", "bundle"),
             ("pkg", pkg_name),
             ("version", version),
             ("layer", layer_str),
@@ -1113,7 +1155,7 @@ fn install_verified_bundle(
     pubkey_hex: &str,
     seal_active: bool,
 ) -> Result<()> {
-    // 1. Store and permanently seal the immutable versioned content blob (`stone.blob.<pkg>@<version>`).
+    // 1. Store and permanently seal the immutable versioned content blob (`<pkg>@<version>`).
     if let Some(existing_blob) = find_store_obj(blob_obj)? {
         let existing_bytes = store::get(blob_obj)?;
         let existing_hash = sha256(&existing_bytes);
@@ -1131,7 +1173,9 @@ fn install_verified_bundle(
         set_tags(
             blob_obj,
             &[
-                ("kind", "stone-blob"),
+                ("owner", "stone"),
+                ("kind", "blob"),
+                ("role", "stone"),
                 ("pkg", &bundle.manifest.name),
                 ("version", &bundle.manifest.version),
                 ("layer", bundle.layer_str()),
@@ -1143,12 +1187,13 @@ fn install_verified_bundle(
         store::seal(blob_obj)?;
     }
 
-    // 2. Write the active binary `bin.<pkg>` (unsealed by default so upgrades and `stone rm` work cleanly).
+    // 2. Write the active executable binary `<pkg>` (unsealed by default so upgrades and `stone rm` work cleanly).
     let bin_existed = find_store_obj(bin_obj)?.is_some();
     store::put(bin_obj, bundle.payload)?;
     set_tags(
         bin_obj,
         &[
+            ("owner", "stone"),
             ("kind", "bin"),
             ("pkg", &bundle.manifest.name),
             ("version", &bundle.manifest.version),
@@ -1160,15 +1205,17 @@ fn install_verified_bundle(
         bin_existed,
     )?;
 
-    // 3. Write the active signed metadata receipt `stone.meta.<pkg>`.
+    // 3. Write the active signed metadata receipt `<pkg>-meta`.
     let prefix_len = STONE_HEADER_LEN + (bundle.manifest_len as usize);
     let meta_existed = find_store_obj(meta_obj)?.is_some();
     store::put(meta_obj, &raw_bundle[..prefix_len])?;
     set_tags(
         meta_obj,
         &[
-            ("kind", "stone-meta"),
-            ("stone", &bundle.manifest.name),
+            ("owner", "stone"),
+            ("kind", "pkg"),
+            ("role", "meta"),
+            ("pkg", &bundle.manifest.name),
             ("version", &bundle.manifest.version),
             ("blob", blob_obj),
         ],
@@ -1262,9 +1309,7 @@ fn cmd_add(args: &[String]) -> Result<()> {
     if !bundle.manifest.depends.is_empty() {
         let mut missing: Vec<&str> = Vec::new();
         for dep in &bundle.manifest.depends {
-            let dep_pkg = dep.strip_prefix(BIN_PREFIX).unwrap_or(dep.as_str());
-            let dep_bin = format!("{BIN_PREFIX}{dep_pkg}");
-            if find_store_obj(&dep_bin)?.is_none() {
+            if find_store_obj(dep)?.is_none() {
                 missing.push(dep.as_str());
             }
         }
@@ -1280,8 +1325,8 @@ fn cmd_add(args: &[String]) -> Result<()> {
     }
 
     let blob_obj = blob_obj_name(pkg_name, &bundle.manifest.version);
-    let bin_obj = format!("{BIN_PREFIX}{pkg_name}");
-    let meta_obj = format!("{META_PREFIX}{pkg_name}");
+    let bin_obj = pkg_name;
+    let meta_obj = meta_obj_name(pkg_name);
     let digest_hex = hex_encode(&bundle.sha256_digest);
     let pubkey_hex = hex_encode(&bundle.publisher_pubkey);
 
@@ -1296,7 +1341,7 @@ fn cmd_add(args: &[String]) -> Result<()> {
         &raw,
         &bundle,
         &blob_obj,
-        &bin_obj,
+        bin_obj,
         &meta_obj,
         &digest_hex,
         &pubkey_hex,
@@ -1365,7 +1410,7 @@ fn cmd_ls(args: &[String]) -> Result<()> {
     let filter = if show_all {
         "pkg"
     } else if show_bundles {
-        "kind=stone-bundle"
+        "role=bundle"
     } else {
         "kind=bin"
     };
@@ -1384,7 +1429,7 @@ fn cmd_ls(args: &[String]) -> Result<()> {
             println!("  {DIM_GRAY}(no stones or bundles in cairn-store){RESET}");
         } else {
             println!("  {DIM_GRAY}(no installed stones — use 'stone add <bundle>'){RESET}");
-            if let Ok(bundles) = store::query(Some("kind=stone-bundle"))
+            if let Ok(bundles) = store::query(Some("role=bundle"))
                 && !bundles.is_empty()
             {
                 println!(
@@ -1400,9 +1445,7 @@ fn cmd_ls(args: &[String]) -> Result<()> {
         let name = if show_bundles || show_all {
             obj.name.as_str()
         } else {
-            tag_val(obj, "pkg")
-                .or_else(|| obj.name.strip_prefix(BIN_PREFIX))
-                .unwrap_or(obj.name.as_str())
+            tag_val(obj, "pkg").unwrap_or(obj.name.as_str())
         };
         let version = tag_val(obj, "version").unwrap_or("-");
         let layer = tag_val(obj, "layer").unwrap_or("native");
@@ -1426,13 +1469,12 @@ fn cmd_ls(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Reconstruct an installed stone's signed bundle bytes from `stone.meta.<pkg>` + payload
-/// (preferring the immutable sealed `stone.blob.<pkg>@<version>` when present, and returning
+/// Reconstruct an installed stone's signed bundle bytes from `<pkg>-meta` + payload
+/// (preferring the immutable sealed `<pkg>@<version>` blob when present, and returning
 /// the sealed blob object name alongside the reconstructed bytes).
 #[forbid(unsafe_code)]
 fn reconstruct_installed_bundle(pkg_name: &str) -> Option<(Vec<u8>, Option<String>)> {
-    let meta_obj = format!("{META_PREFIX}{pkg_name}");
-    let bin_obj = format!("{BIN_PREFIX}{pkg_name}");
+    let meta_obj = meta_obj_name(pkg_name);
     let prefix = store::get(&meta_obj).ok()?;
 
     // Locate the versioned sealed content blob recorded in metadata tags (or manifest version).
@@ -1450,7 +1492,7 @@ fn reconstruct_installed_bundle(pkg_name: &str) -> Option<(Vec<u8>, Option<Strin
     {
         (blob_bytes, Some(bname.clone()))
     } else {
-        (store::get(&bin_obj).ok()?, None)
+        (store::get(pkg_name).ok()?, None)
     };
 
     let mut combined = Vec::with_capacity(prefix.len() + payload.len());
@@ -1493,25 +1535,17 @@ fn cmd_info(args: &[String]) -> Result<()> {
         return Ok(());
     }
 
-    // Case 2: Installed stone (`bin.<name>` or explicit `bin.*`).
-    let pkg_candidate = query.strip_prefix(BIN_PREFIX).unwrap_or(query);
-    let bin_name = format!("{BIN_PREFIX}{pkg_candidate}");
-    if let Some(obj) = find_store_obj(&bin_name)? {
-        if let Some((reconstructed, _)) = reconstruct_installed_bundle(pkg_candidate)
-            && let Ok(bundle) = StoneBundle::parse(&reconstructed)
-        {
-            print_bundle_info(&obj.name, Some(&obj), &bundle, &trusted);
-            return Ok(());
-        }
-        print_store_obj_info(&obj);
-        return Ok(());
-    }
-
-    // Case 3: Exact `cairn-store` object (such as a `.stone` bundle).
+    // Case 2: Installed stone (`<name>` with `<name>-meta` receipt) or exact `cairn-store` object.
     if let Some(obj) = find_store_obj(query)? {
         if let Ok(raw) = store::get(query)
             && raw.starts_with(&STONE_MAGIC)
             && let Ok(bundle) = StoneBundle::parse(&raw)
+        {
+            print_bundle_info(&obj.name, Some(&obj), &bundle, &trusted);
+            return Ok(());
+        }
+        if let Some((reconstructed, _)) = reconstruct_installed_bundle(query)
+            && let Ok(bundle) = StoneBundle::parse(&reconstructed)
         {
             print_bundle_info(&obj.name, Some(&obj), &bundle, &trusted);
             return Ok(());
@@ -1640,50 +1674,17 @@ fn cmd_verify(args: &[String]) -> Result<()> {
         && raw.starts_with(&STONE_MAGIC)
     {
         (format!("bundle '{target}'"), raw, None)
+    } else if let Some((reconstructed, blob_opt)) = reconstruct_installed_bundle(target) {
+        (
+            format!("installed stone '{target}'"),
+            reconstructed,
+            Some((String::from(target), blob_opt)),
+        )
     } else {
-        let pkg_name = target.strip_prefix(BIN_PREFIX).unwrap_or(target);
-        if let Some((reconstructed, blob_opt)) = reconstruct_installed_bundle(pkg_name) {
-            (
-                format!("installed stone '{pkg_name}'"),
-                reconstructed,
-                Some((String::from(pkg_name), blob_opt)),
-            )
-        } else if let Some(obj) = find_store_obj(&format!("{BIN_PREFIX}{pkg_name}"))? {
-            // Legacy/unreceipted installed binary: verify raw payload SHA-256 tag if present.
-            let payload = store::get(&obj.name)?;
-            let actual = hex_encode(&sha256(&payload));
-            let expected = tag_val(&obj, "sha256").unwrap_or("");
-            if expected.is_empty() {
-                return Err(Error::exit_with(
-                    1,
-                    format!(
-                        "{BOLD_RED}stone verify:{RESET} '{}' has no signed receipt or sha256 tag",
-                        obj.name
-                    ),
-                ));
-            }
-            if actual != expected {
-                return Err(Error::exit_with(
-                    1,
-                    format!(
-                        "{BOLD_RED}stone verify:{RESET} SHA-256 mismatch for '{}' (expected {expected}, got {actual})",
-                        obj.name
-                    ),
-                ));
-            }
-            return Err(Error::exit_with(
-                1,
-                format!(
-                    "{YELLOW}stone verify:{RESET} '{}' payload SHA-256 matches, but signed Ed25519 receipt '{META_PREFIX}{pkg_name}' is missing",
-                    obj.name
-                ),
-            ));
-        } else {
-            return Err(Error::exit_with(
-                1,
-                format!("{BOLD_RED}stone verify:{RESET} '{target}' not found"),
-            ));
-        }
+        return Err(Error::exit_with(
+            1,
+            format!("{BOLD_RED}stone verify:{RESET} '{target}' not found or missing signed metadata receipt"),
+        ));
     };
 
     let bundle = StoneBundle::parse(&bundle_bytes).map_err(|msg| {
@@ -1700,8 +1701,8 @@ fn cmd_verify(args: &[String]) -> Result<()> {
         ));
     }
 
-    // For installed packages, verify the active `bin.<pkg>` matches the sealed content blob
-    // (`stone.blob.<pkg>@<version>`) and that the blob is sealed immutable.
+    // For installed packages, verify the active `<pkg>` binary matches the sealed content blob
+    // (`<pkg>@<version>`) and that the blob is sealed immutable.
     let mut verified_blob_label: Option<String> = None;
     if let Some((ref pkg_name, ref blob_opt)) = installed_pkg_and_blob {
         let expected_blob = blob_opt
@@ -1727,11 +1728,10 @@ fn cmd_verify(args: &[String]) -> Result<()> {
                     ),
                 ));
             }
-            let bin_name = format!("{BIN_PREFIX}{pkg_name}");
-            let active_bin = store::get(&bin_name).map_err(|e| {
+            let active_bin = store::get(pkg_name).map_err(|e| {
                 Error::exit_with(
                     1,
-                    format!("{BOLD_RED}stone verify:{RESET} active binary '{bin_name}' missing ({e})"),
+                    format!("{BOLD_RED}stone verify:{RESET} active binary '{pkg_name}' missing ({e})"),
                 )
             })?;
             let active_hash = sha256(&active_bin);
@@ -1739,7 +1739,7 @@ fn cmd_verify(args: &[String]) -> Result<()> {
                 return Err(Error::exit_with(
                     1,
                     format!(
-                        "{BOLD_RED}stone verify:{RESET} active binary '{bin_name}' diverges from sealed blob '{expected_blob}'"
+                        "{BOLD_RED}stone verify:{RESET} active binary '{pkg_name}' diverges from sealed blob '{expected_blob}'"
                     ),
                 ));
             }
@@ -1780,14 +1780,8 @@ fn cmd_rm(args: &[String]) -> Result<()> {
         return Err(Error::exit_with(1, "usage: stone rm <name>"));
     }
     let name = args[0].as_str();
-    let pkg_name = name.strip_prefix(BIN_PREFIX).unwrap_or(name);
-    let bin_name = format!("{BIN_PREFIX}{pkg_name}");
 
-    let (target_obj, is_installed_bin) = if let Some(obj) = find_store_obj(&bin_name)? {
-        (obj, true)
-    } else if let Some(obj) = find_store_obj(name)? {
-        (obj, false)
-    } else {
+    let Some(target_obj) = find_store_obj(name)? else {
         return Err(Error::exit_with(
             1,
             format!("{BOLD_RED}stone rm:{RESET} '{name}' not found in cairn-store"),
@@ -1798,13 +1792,13 @@ fn cmd_rm(args: &[String]) -> Result<()> {
         return Err(Error::exit_with(
             1,
             format!(
-                "{YELLOW}stone rm:{RESET} '{}' is sealed immutable in cairn-store and cannot be deleted directly; use 'stone rollback pre-stone-{pkg_name}' (or 'stone snapshots') to revert",
+                "{YELLOW}stone rm:{RESET} '{}' is sealed immutable in cairn-store and cannot be deleted directly; use 'stone rollback pre-stone-{name}' (or 'stone snapshots') to revert",
                 target_obj.name
             ),
         ));
     }
 
-    let snap_label = create_unique_snapshot(&format!("pre-stone-rm-{pkg_name}")).map_err(|e| {
+    let snap_label = create_unique_snapshot(&format!("pre-stone-rm-{name}")).map_err(|e| {
         Error::exit_with(
             1,
             format!("{BOLD_RED}stone rm:{RESET} failed to create pre-removal snapshot ({e})"),
@@ -1830,13 +1824,11 @@ fn cmd_rm(args: &[String]) -> Result<()> {
         ));
     }
 
-    if is_installed_bin {
-        let meta_name = format!("{META_PREFIX}{pkg_name}");
-        if let Ok(Some(meta)) = find_store_obj(&meta_name)
-            && !meta.sealed
-        {
-            let _ = store::delete(&meta_name);
-        }
+    let meta_name = meta_obj_name(name);
+    if let Ok(Some(meta)) = find_store_obj(&meta_name)
+        && !meta.sealed
+    {
+        let _ = store::delete(&meta_name);
     }
 
     println!(

@@ -12,10 +12,10 @@
 //!   `ClockVdsoPage` (`OP_CLOCK_VDSO_MAP(0)`) at startup for zero-syscall live CPU/RAM/clock
 //!   status bar meters and the toggleable `260px` right-hand Dashboard Drawer.
 //! - Enforces unspoofable `TrustTier` chrome (clamping unprivileged `SURFACE_CREATE` to
-//!   `>= TrustTier::User`), gates legacy raw-FB RPCs against drawing over the `32px` top bar
-//!   or active managed surfaces, provides focus-gated 4 KiB clipboard (`CLIPBOARD_SET`/
-//!   `CLIPBOARD_GET`), emits `INPUT_EVENT_RESIZE` on `retile()`, and suspends non-admin input
-//!   when `Ctrl+]` `[SAK ADMIN]` is active.
+//!   `>= TrustTier::User`), isolates all client rendering to zero-copy read-only `Surface`
+//!   capabilities (`SURFACE_CREATE` + `SURFACE_ATTACH_MEM` + `SURFACE_PRESENT`), provides
+//!   focus-gated 4 KiB clipboard (`CLIPBOARD_SET`/`CLIPBOARD_GET`), emits `INPUT_EVENT_RESIZE`
+//!   on `retile()`, and suspends non-admin input when `Ctrl+]` `[SAK ADMIN]` is active.
 //! - Uses periodic 50 ms `OP_WAIT_ANY` wakeups so VirtIO-Input events, mouse cursor movement,
 //!   and live status bar telemetry/clock widgets update smoothly even with no client RPCs.
 
@@ -48,16 +48,16 @@ use cairn_rt::{
 use cairn_std::DemandZeroHeap;
 use cairn_svc::fb::{
     FB_INFO_SIZE, FB_INPUT_EVENT_SIZE, FB_SVC_PROTOCOL, FB_SVC_SHUTDOWN_MARKER, FbInfo,
-    FbInputEvent, MAX_CLIPBOARD_BYTES, MAX_FB_CLIENTS, decode_draw_text_req,
-    decode_fb_input_events, decode_surface_create_req, encode_fb_info, fb_input_kind, fb_op,
-    fb_spawn_app, pack_u32_pair, trust_tier_from_u8, unpack_u32_pair,
+    FbInputEvent, MAX_CLIPBOARD_BYTES, MAX_FB_CLIENTS, decode_fb_input_events,
+    decode_surface_create_req, encode_fb_info, fb_input_kind, fb_op, fb_spawn_app, pack_u32_pair,
+    trust_tier_from_u8, unpack_u32_pair,
 };
 use cairn_svc::{
     DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, RpcServer, SVC_OP_DESCRIBE, ServerAction,
     TextWriter,
 };
 
-use crate::compositor::{Compositor, LiveTelemetry, MAX_SURFACES, TOP_BAR_HEIGHT};
+use crate::compositor::{Compositor, LiveTelemetry, MAX_SURFACES};
 
 #[cfg(not(test))]
 #[global_allocator]
@@ -802,8 +802,7 @@ fn prepare_fb_sqe(sqe: &Sqe, slab: &SlabView, inflight: &mut InflightSlotSet) ->
                 RpcServer::acquire_slab_range(slab, inflight, sqe, true)
             }
         }
-        fb_op::DRAW_TEXT
-        | fb_op::SURFACE_CREATE
+        fb_op::SURFACE_CREATE
         | fb_op::POLL_INPUT
         | fb_op::CLIPBOARD_GET
         | fb_op::QUERY_DOMAINS => RpcServer::acquire_slab_range(slab, inflight, sqe, true),
@@ -836,7 +835,7 @@ fn write_describe(
     w.write_str("protocol : ");
     w.write_str(FB_SVC_PROTOCOL);
     w.write_str(
-        "\nops      : INFO(1) CLEAR(2) FILL_RECT(3) DRAW_TEXT(4) FLUSH(5) SHUTDOWN(6) SURFACE_CREATE(7) SURFACE_ATTACH_MEM(8) SURFACE_PRESENT(9) SURFACE_DESTROY(10) POLL_INPUT(11) SET_FOCUS(12) CLIPBOARD_SET(13) CLIPBOARD_GET(14) SURFACE_RESIZE_INFO(15) TOGGLE_DASHBOARD(16) ATTACH_CLIENT(17) DETACH_CLIENT(18) POLL_SPAWN_REQ(19) SPAWN_APP(20) PUBLISH_DOMAINS(21) QUERY_DOMAINS(22) INJECT_INPUT(23) DESCRIBE(65535)\n",
+        "\nops      : INFO(1) FLUSH(5) SHUTDOWN(6) SURFACE_CREATE(7) SURFACE_ATTACH_MEM(8) SURFACE_PRESENT(9) SURFACE_DESTROY(10) POLL_INPUT(11) SET_FOCUS(12) CLIPBOARD_SET(13) CLIPBOARD_GET(14) SURFACE_RESIZE_INFO(15) TOGGLE_DASHBOARD(16) ATTACH_CLIENT(17) DETACH_CLIENT(18) POLL_SPAWN_REQ(19) SPAWN_APP(20) PUBLISH_DOMAINS(21) QUERY_DOMAINS(22) INJECT_INPUT(23) DESCRIBE(65535)\n",
     );
     w.write_str("backend  : ");
     w.write_str(backend_label);
@@ -964,122 +963,6 @@ fn dispatch_sqe(
                             None => errno::ERR_INVAL,
                         }
                     }
-                    None => errno::ERR_INVAL,
-                };
-                let _ = srv.release_slot(sqe.slot_idx);
-                Cqe::slab(
-                    sqe.user_data,
-                    result,
-                    0,
-                    sqe.slab_slot,
-                    sqe.slab_gen,
-                    sqe.slot_idx,
-                    0,
-                )
-            }
-        }
-
-        fb_op::CLEAR => {
-            let result = match st.backend.as_mut() {
-                Some(be) => {
-                    let info = be.info();
-                    match st.compositor.legacy_drawable_bounds(info.width, info.height) {
-                        Some((bx, by, bw, bh)) => {
-                            let mut canvas = be.canvas_mut();
-                            st.compositor.begin_canvas_update(&mut canvas);
-                            canvas.fill_rect(bx, by, bw, bh, sqe.args[0] as u32);
-                            st.compositor.draw_top_bar(&mut canvas);
-                            st.compositor.draw_dashboard_drawer(&mut canvas);
-                            st.compositor.finish_canvas_update(&mut canvas);
-                            errno::OK
-                        }
-                        None => errno::ERR_PERM,
-                    }
-                }
-                None => errno::ERR_INVAL,
-            };
-            Cqe::simple(sqe.user_data, result, 0)
-        }
-
-        fb_op::FILL_RECT => {
-            let (x, y) = unpack_u32_pair(sqe.args[0]);
-            let (w, h) = unpack_u32_pair(sqe.args[1]);
-            let rgb = sqe.args[2] as u32;
-            let result = match st.backend.as_mut() {
-                Some(be) => {
-                    let info = be.info();
-                    match st.compositor.legacy_drawable_bounds(info.width, info.height) {
-                        Some((bx, by, bw, bh)) => {
-                            let x0 = x.max(bx);
-                            let y0 = y.max(by);
-                            let x1 = x.saturating_add(w).min(bx.saturating_add(bw));
-                            let y1 = y.saturating_add(h).min(by.saturating_add(bh));
-                            if x1 <= x0 || y1 <= y0 {
-                                if y < TOP_BAR_HEIGHT && y.saturating_add(h) <= TOP_BAR_HEIGHT {
-                                    errno::ERR_PERM
-                                } else {
-                                    errno::OK
-                                }
-                            } else {
-                                let mut canvas = be.canvas_mut();
-                                st.compositor.begin_canvas_update(&mut canvas);
-                                canvas.fill_rect(x0, y0, x1 - x0, y1 - y0, rgb);
-                                st.compositor.finish_canvas_update(&mut canvas);
-                                errno::OK
-                            }
-                        }
-                        None => errno::ERR_PERM,
-                    }
-                }
-                None => errno::ERR_INVAL,
-            };
-            Cqe::simple(sqe.user_data, result, 0)
-        }
-
-        fb_op::DRAW_TEXT => {
-            if err != errno::OK {
-                Cqe::slab(
-                    sqe.user_data,
-                    err,
-                    0,
-                    sqe.slab_slot,
-                    sqe.slab_gen,
-                    sqe.slot_idx,
-                    0,
-                )
-            } else {
-                let result = match srv
-                    .slab()
-                    .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
-                {
-                    Some(src) => match decode_draw_text_req(src) {
-                        Some(req) => match st.backend.as_mut() {
-                            Some(be) => {
-                                let info = be.info();
-                                match st.compositor.legacy_drawable_bounds(info.width, info.height)
-                                {
-                                    Some((_, by, bw, _)) => {
-                                        if req.y < by || req.x >= bw {
-                                            errno::ERR_PERM
-                                        } else {
-                                            let mut canvas = be.canvas_mut();
-                                            st.compositor.begin_canvas_update(&mut canvas);
-                                            canvas.draw_str(
-                                                req.x, req.y, req.text, req.fg, req.bg,
-                                            );
-                                            // Re-stamp dashboard drawer if text spilled across edge.
-                                            st.compositor.draw_dashboard_drawer(&mut canvas);
-                                            st.compositor.finish_canvas_update(&mut canvas);
-                                            errno::OK
-                                        }
-                                    }
-                                    None => errno::ERR_PERM,
-                                }
-                            }
-                            None => errno::ERR_INVAL,
-                        },
-                        None => errno::ERR_INVAL,
-                    },
                     None => errno::ERR_INVAL,
                 };
                 let _ = srv.release_slot(sqe.slot_idx);
@@ -2037,6 +1920,24 @@ mod tests {
             endpoint_cap: CapId::INVALID,
             max_trust_tier: TrustTier::System,
         };
+
+        // Removed legacy raw-FB draw opcodes (2=CLEAR, 3=FILL_RECT, 4=DRAW_TEXT) return ERR_NOSYS.
+        for legacy_op in [2u16, 3, 4] {
+            let act = dispatch_sqe(
+                &mut st,
+                None,
+                &mut srv,
+                ClientOrigin::Supervisor,
+                &mut sys,
+                Sqe {
+                    opcode: legacy_op,
+                    user_data: 99,
+                    ..Sqe::default()
+                },
+                errno::OK,
+            );
+            assert_eq!(act, ServerAction::Reply(Cqe::simple(99, errno::ERR_NOSYS, 0)));
+        }
 
         // Non-supervisor clients cannot ATTACH_CLIENT, DETACH_CLIENT, POLL_SPAWN_REQ, or SHUTDOWN.
         for op in [

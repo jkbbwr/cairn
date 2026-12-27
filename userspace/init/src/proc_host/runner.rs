@@ -667,7 +667,7 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
         let _ = sys.drain_cq(|_| {});
 
         // Periodically inspect the child domain so interactive TUIs stay snappy while
-        // still detecting faults, clean exits, and legacy marker ELFs (e.g. smp-probe).
+        // still detecting faults, clean exits, and completion-marker probes (e.g. smp-probe).
         if (idle_iters & 15) == 0 {
             if let Ok(info) = submit_checked(sys, sqe_inspect_domain(dom_cap, bump_ud(next_ud))) {
                 let mut done = false;

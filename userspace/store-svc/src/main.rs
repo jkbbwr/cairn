@@ -34,7 +34,7 @@ use cairn_store::{
     SnapshotInfo, StoreStats, is_reserved_sys_key, is_valid_space,
 };
 use cairn_svc::store_svc::{
-    PUT_BEGIN_FLAG_SCOPED_STRICT, SEALED_MAP_RIGHTS, STORE_INFO_SIZE, STORE_MAX_STAGED_PUT_BYTES,
+    SEALED_MAP_RIGHTS, STORE_INFO_SIZE, STORE_MAX_STAGED_PUT_BYTES,
     STORE_RESP_SLOT_IDX, STORE_SVC_PROTOCOL, STORE_SVC_SHUTDOWN_MARKER, StoreSvcInfo,
     decode_append_req, decode_kv_pair, decode_name_req, decode_put_begin_req_header,
     decode_put_req_header, decode_scoped_key_req, decode_scoped_put_req_header,
@@ -340,7 +340,6 @@ struct StagedPut {
     name: String,
     tags: Vec<(String, String)>,
     expected_len: usize,
-    strict_scoped: bool,
     data: Vec<u8>,
 }
 
@@ -876,7 +875,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                                 name,
                                                 &tag_refs,
                                                 data,
-                                                PolicyMode::LegacyCompat,
+                                                PolicyMode::Strict,
                                             ),
                                             None => Err(errno::ERR_INVAL),
                                         };
@@ -1469,9 +1468,6 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                             name: String::from(name),
                                             tags,
                                             expected_len,
-                                            strict_scoped: (sqe.args[1]
-                                                & PUT_BEGIN_FLAG_SCOPED_STRICT)
-                                                != 0,
                                             data: Vec::with_capacity(prealloc),
                                         });
                                         Cqe::simple(sqe.user_data, stage_id as i64, 0)
@@ -1539,18 +1535,13 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                 .iter()
                                 .map(|(k, v)| (k.as_str(), v.as_str()))
                                 .collect();
-                            let mode = if staged.strict_scoped {
-                                PolicyMode::Strict
-                            } else {
-                                PolicyMode::LegacyCompat
-                            };
                             let res = match st.backend.as_mut() {
                                 Some(b) => b.put_with_context(
                                     &ctx,
                                     &staged.name,
                                     &tag_refs,
                                     &staged.data,
-                                    mode,
+                                    PolicyMode::Strict,
                                 ),
                                 None => Err(errno::ERR_INVAL),
                             };

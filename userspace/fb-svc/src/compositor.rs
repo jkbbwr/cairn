@@ -521,11 +521,6 @@ impl Compositor {
     }
 
     #[inline]
-    pub fn has_active_surfaces(&self) -> bool {
-        !self.surfaces.is_empty()
-    }
-
-    #[inline]
     pub const fn sak_active(&self) -> bool {
         self.sak_active
     }
@@ -562,17 +557,6 @@ impl Compositor {
         } else {
             DASHBOARD_WIDTH
         }
-    }
-
-    /// Returns the safe unmanaged background region `(x, y, w, h)` for legacy raw-FB RPCs
-    /// when no managed surfaces are active, or `None` if managed surfaces exist.
-    pub fn legacy_drawable_bounds(&self, screen_w: u32, screen_h: u32) -> Option<(u32, u32, u32, u32)> {
-        if self.has_active_surfaces() {
-            return None;
-        }
-        let usable_w = screen_w.saturating_sub(self.effective_drawer_width(screen_w));
-        let usable_h = screen_h.saturating_sub(TOP_BAR_HEIGHT);
-        Some((0, TOP_BAR_HEIGHT, usable_w, usable_h))
     }
 
     /// Restores pixels underneath the cursor before drawing directly onto `canvas`.
@@ -2844,10 +2828,9 @@ mod tests {
     use cairn_svc::fb::{INPUT_EVENT_RESIZE, decode_fb_input_events};
 
     #[test]
-    fn trust_tier_clamped_and_legacy_draw_gated() {
+    fn trust_tier_clamped_on_surface_create() {
         let mut comp = Compositor::new(CapId::INVALID, 800, 600);
-        // No surfaces yet -> legacy drawing allowed strictly below TOP_BAR_HEIGHT.
-        assert_eq!(comp.legacy_drawable_bounds(800, 600), Some((0, TOP_BAR_HEIGHT, 800, 600 - TOP_BAR_HEIGHT)));
+        assert_eq!(comp.surface_count(), 0);
 
         // Unprivileged client requesting Kernel or System is clamped to User.
         let s1 = comp
@@ -2859,15 +2842,28 @@ mod tests {
         let s3 = comp
             .create_surface(400, 300, TrustTier::Untrusted, "sandbox", 800, 600)
             .unwrap();
+        // Authorized System-tier client channel is clamped to System (never Kernel).
+        let s4 = comp
+            .create_surface_for_client(
+                Some(1),
+                TrustTier::System,
+                400,
+                300,
+                TrustTier::Kernel,
+                "monitor",
+                800,
+                600,
+            )
+            .unwrap();
         assert_eq!(comp.surfaces[0].trust_tier, TrustTier::User);
         assert_eq!(comp.surfaces[1].trust_tier, TrustTier::User);
         assert_eq!(comp.surfaces[2].trust_tier, TrustTier::Untrusted);
-
-        // Once surfaces are active, legacy raw FB drawing is denied.
-        assert_eq!(comp.legacy_drawable_bounds(800, 600), None);
+        assert_eq!(comp.surfaces[3].trust_tier, TrustTier::System);
+        assert_eq!(comp.surface_count(), 4);
         assert_eq!(s1, 1);
         assert_eq!(s2, 2);
         assert_eq!(s3, 3);
+        assert_eq!(s4, 4);
     }
 
     #[test]

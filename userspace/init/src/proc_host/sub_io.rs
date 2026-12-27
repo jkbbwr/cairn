@@ -431,23 +431,26 @@ pub(super) fn spawn_nested_child<IO: ProcIo>(
         bytes
     } else {
         let stem = name.strip_suffix(".elf").unwrap_or(name);
-        let with_ext = format!("{stem}.elf");
-        let legacy_bin = format!("bin.{stem}");
-        let scoped_filter = format!("owner=sys kind=bin name={stem}");
+        if stem.is_empty() {
+            return Err(errno::ERR_INVAL);
+        }
+        let scoped_filter = format!("kind=bin name={stem}");
+        let has_owner = |o: &ProcStoreObj, want: &str| {
+            o.tags.iter().any(|(k, v)| k == "owner" && v == want)
+        };
         let scoped_match = io
             .store_query(sys, next_ud, Some(&scoped_filter))
             .ok()
-            .and_then(|objs| objs.into_iter().next())
-            .and_then(|obj| io.store_get(sys, next_ud, &obj.name).ok());
+            .and_then(|objs| {
+                objs.iter()
+                    .find(|o| o.sealed && has_owner(o, "sys"))
+                    .or_else(|| objs.iter().find(|o| o.sealed && has_owner(o, "stone")))
+                    .or_else(|| objs.first())
+                    .map(|o| o.name.clone())
+            })
+            .and_then(|obj_name| io.store_get(sys, next_ud, &obj_name).ok())
+            .filter(|b| b.starts_with(b"\x7fELF"));
         if let Some(b) = scoped_match {
-            owned_elf = b;
-        } else if let Ok(b) = io.store_get(sys, next_ud, &legacy_bin) {
-            owned_elf = b;
-        } else if let Ok(b) = io.store_get(sys, next_ud, name) {
-            owned_elf = b;
-        } else if let Ok(b) = io.store_get(sys, next_ud, stem) {
-            owned_elf = b;
-        } else if let Ok(b) = io.store_get(sys, next_ud, &with_ext) {
             owned_elf = b;
         } else {
             return Err(errno::ERR_INVAL);

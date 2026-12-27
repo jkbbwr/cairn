@@ -22,8 +22,8 @@ use cairn_net::tls::{
     ed25519_public_key, generate_self_signed_ed25519_cert,
 };
 
-pub(crate) const DEFAULT_TLS_CERT_OBJ: &str = "httpd.tls_cert";
-pub(crate) const DEFAULT_TLS_KEY_OBJ: &str = "httpd.tls_key";
+pub(crate) const DEFAULT_TLS_CERT_OBJ: &str = "tls-cert";
+pub(crate) const DEFAULT_TLS_KEY_OBJ: &str = "tls-key";
 
 /// Dedicated virtual address window for attaching an optional `vault-svc` (`cairn.vault.v1`)
 /// SPSC channel when granted as a `CapEndpoint` (`VAULT_ENDPOINT_CAP` / `VAULT_EP_CAP`).
@@ -338,7 +338,7 @@ impl TlsServerConfig {
     /// Loads TLS identity either from:
     /// 1. `vault-svc` live Ed25519 signing oracle (`--vault-key <key_id>`, private key never
     ///    leaves `vault-svc` RAM) paired with DER certificate `--cert <store_obj>` (default
-    ///    `httpd.tls_cert`),
+    ///    `tls-cert`),
     /// 2. Explicit `--cert`/`--key` objects from `cairn-store`, or
     /// 3. Cached / freshly generated self-signed Ed25519 X.509 v3 certificate.
     pub(crate) fn load_or_generate(

@@ -2600,13 +2600,25 @@ mod tests {
         assert_eq!(cfg_meta.tier(), Some("admin")); // non-admin cannot downgrade!
         assert_eq!(cfg_meta.schema(), Some("sshd.v1"));
 
-        // Legacy compat mode defaults `schema:1` on kind:config.
-        let legacy_ctx = AutoMetaContext::new("init", 20, "user", false);
-        let legacy_cfg = store
-            .put_with_context(&legacy_ctx, "legacy.cfg", &[("kind", "config")], b"k=v", PolicyMode::LegacyCompat)
-            .expect("legacy config");
-        assert_eq!(store.meta(legacy_cfg).unwrap().schema(), Some("1"));
-        assert_eq!(store.meta(legacy_cfg).unwrap().tier(), Some("admin"));
+        // PolicyMode::Strict via `put_with_context` also rejects `kind:config` without `schema`.
+        let strict_cfg_ctx = AutoMetaContext::new("init", 20, "user", false);
+        assert_eq!(
+            store.put_with_context(
+                &strict_cfg_ctx,
+                "missing-schema",
+                &[("kind", "config")],
+                b"k=v",
+                PolicyMode::Strict,
+            ),
+            Err(errno::ERR_INVAL)
+        );
+        // Updating an existing `kind:config` preserves its established `schema` cleanly.
+        let cfg_id2 = store
+            .put_scoped("sshd", "config", "main", &[], b"port=2222", 25)
+            .expect("config update preserves existing schema");
+        assert_eq!(cfg_id2, cfg_id);
+        assert_eq!(store.meta(cfg_id).unwrap().schema(), Some("sshd.v1"));
+        assert_eq!(store.meta(cfg_id).unwrap().tier(), Some("admin"));
 
         // 2. kind:secret defaults tier:admin, marks encrypted:required on plaintext, encrypted:true on CVLT.
         let sec_plain = store

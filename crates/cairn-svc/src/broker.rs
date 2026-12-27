@@ -36,8 +36,12 @@ const SYS_DOORBELL_UD_TAG: u64 = 0xB20C_0000_0000_0000;
 pub mod broker_op {
     /// Register or update a service record: payload in slab slot 0 is a 96-byte
     /// [`BrokerRecord`](super::BrokerRecord).
+    /// - `args[0]`: non-zero `owner_domain_id` (`u32`, `0` rejected with `ERR_INVAL`)
+    /// - `args[1]`: `max_client_tier` (`TrustTier` as `u64`, `0=Kernel..3=Untrusted`)
     ///
-    /// Completion: `Cqe::simple(ud, OK, 0)` (updates existing name in place or inserts new).
+    /// Completion: `Cqe::simple(ud, OK, 0)` (updates existing name in place when
+    /// `owner_domain_id` matches existing owner or `record.domain_id`, else `ERR_PERM`;
+    /// or inserts new).
     pub const REGISTER: u16 = 1;
 
     /// Look up a service by name: UTF-8 name in slab slot 0 (`len = name_len`).
@@ -53,8 +57,10 @@ pub mod broker_op {
     pub const LIST: u16 = 3;
 
     /// Unregister a service by name: UTF-8 name in slab slot 0 (`len = name_len`).
+    /// - `args[0]`: non-zero `caller_domain_id` (`u32`, `0` rejected with `ERR_INVAL`)
     ///
-    /// Completion: `Cqe::simple(ud, OK, 0)` or `ERR_INVAL` if not found.
+    /// Completion: `Cqe::simple(ud, OK, 0)`, `ERR_PERM` on owner mismatch, or `ERR_INVAL` if
+    /// not found / invalid arguments.
     pub const UNREGISTER: u16 = 4;
 
     /// Reply `OK`, emit [`BROKER_SHUTDOWN_MARKER`](super::BROKER_SHUTDOWN_MARKER), and park cleanly.
@@ -233,34 +239,22 @@ impl BrokerClient {
         }
     }
 
-    /// Registers or updates `record` in the broker registry via shared `BufferSlab` slot 0
-    /// using legacy supervisor semantics (`args = [0; 4]`).
-    pub fn register(&mut self, sys: &mut SystemRing, record: &BrokerRecord) -> Result<(), i64> {
-        self.register_raw(sys, record, [0; 4])
-    }
-
-    /// Registers or updates `record` with an explicit `caller_domain_id` owner check and
+    /// Registers or updates `record` with an explicit non-zero `owner_domain_id` and
     /// `max_client_tier` connection ACL policy (`caller_tier <= max_client_tier`).
     ///
-    /// If a service with the same name already exists and `caller_domain_id != 0` does not
-    /// match the existing owner, `broker-svc` rejects the hijack with `ERR_PERM`.
-    pub fn register_with_acl(
+    /// Returns `Err(errno::ERR_INVAL)` if `owner_domain_id == 0`. If a service with the
+    /// same name already exists and `owner_domain_id` does not match the existing owner,
+    /// `broker-svc` rejects the hijack with `ERR_PERM`.
+    pub fn register(
         &mut self,
         sys: &mut SystemRing,
         record: &BrokerRecord,
-        caller_domain_id: u32,
+        owner_domain_id: u32,
         max_client_tier: TrustTier,
     ) -> Result<(), i64> {
-        let encoded_tier = (max_client_tier as u64) + 1;
-        self.register_raw(sys, record, [encoded_tier, caller_domain_id as u64, 0, 0])
-    }
-
-    fn register_raw(
-        &mut self,
-        sys: &mut SystemRing,
-        record: &BrokerRecord,
-        args: [u64; 4],
-    ) -> Result<(), i64> {
+        if owner_domain_id == 0 {
+            return Err(errno::ERR_INVAL);
+        }
         let wire = record.to_bytes();
         if !self
             .rpc
@@ -277,7 +271,7 @@ impl BrokerClient {
             DEFAULT_IO_SLOT_IDX,
             DEFAULT_IO_SLAB_OFFSET,
             BROKER_RECORD_SIZE as u32,
-            args,
+            [owner_domain_id as u64, max_client_tier as u64, 0, 0],
         );
         let cqe = self.rpc.submit_sqe(sys, sqe)?;
 
@@ -410,24 +404,19 @@ impl BrokerClient {
         Ok(count)
     }
 
-    /// Removes the service named `name` from the broker registry using legacy supervisor
-    /// override semantics (`args[0] = 0`).
-    pub fn unregister(&mut self, sys: &mut SystemRing, name: &str) -> Result<(), i64> {
-        self.unregister_as(sys, name, 0)
-    }
-
-    /// Removes the service named `name` on behalf of `caller_domain_id`.
+    /// Removes the service named `name` on behalf of explicit non-zero `caller_domain_id`.
     ///
-    /// When `caller_domain_id != 0`, `broker-svc` requires it to match the service's
-    /// registered owner domain (returning `ERR_PERM` on mismatch).
-    pub fn unregister_as(
+    /// Returns `Err(errno::ERR_INVAL)` if `caller_domain_id == 0` or `name` is invalid/missing,
+    /// and `Err(errno::ERR_PERM)` if `caller_domain_id` does not match the service's registered
+    /// owner domain.
+    pub fn unregister(
         &mut self,
         sys: &mut SystemRing,
         name: &str,
         caller_domain_id: u32,
     ) -> Result<(), i64> {
         let name_bytes = name.as_bytes();
-        if name_bytes.is_empty() || name_bytes.len() > BROKER_NAME_MAX {
+        if caller_domain_id == 0 || name_bytes.is_empty() || name_bytes.len() > BROKER_NAME_MAX {
             return Err(errno::ERR_INVAL);
         }
         if !self
@@ -687,8 +676,12 @@ mod tests {
                     handled = true;
                     let reply = match sqe.opcode {
                         broker_op::REGISTER => {
+                            let owner_dom = u32::try_from(sqe.args[0]).unwrap_or(0);
+                            let max_tier = sqe.args[1];
                             if sqe.slab_slot != SLAB_SLOT
                                 || sqe.slab_gen != SLAB_GEN
+                                || owner_dom == 0
+                                || max_tier > (TrustTier::Untrusted as u64)
                                 || (sqe.len as usize) < BROKER_RECORD_SIZE
                                 || server_slab
                                     .validate_range(sqe.slot_idx, sqe.slab_offset, sqe.len)
@@ -776,22 +769,27 @@ mod tests {
                             }
                         }
                         broker_op::UNREGISTER => {
+                            let caller_dom = u32::try_from(sqe.args[0]).unwrap_or(0);
                             let name_copy = server_slab
                                 .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
                                 .and_then(|b| core::str::from_utf8(b).ok())
                                 .map(std::string::ToString::to_string);
-                            let res = match name_copy {
-                                Some(n) => {
-                                    if let Some(pos) =
-                                        records.iter().position(|r| r.name_str() == n)
-                                    {
-                                        records.remove(pos);
-                                        errno::OK
-                                    } else {
-                                        errno::ERR_INVAL
+                            let res = if caller_dom == 0 {
+                                errno::ERR_INVAL
+                            } else {
+                                match name_copy {
+                                    Some(n) => {
+                                        if let Some(pos) =
+                                            records.iter().position(|r| r.name_str() == n)
+                                        {
+                                            records.remove(pos);
+                                            errno::OK
+                                        } else {
+                                            errno::ERR_INVAL
+                                        }
                                     }
+                                    None => errno::ERR_INVAL,
                                 }
-                                None => errno::ERR_INVAL,
                             };
                             Cqe::simple(sqe.user_data, res, 0)
                         }
@@ -876,8 +874,16 @@ mod tests {
         )
         .with_cap_hint(11);
 
-        client.register(&mut sys, &tty_rec).expect("register tty");
-        client.register(&mut sys, &blk_rec).expect("register blk");
+        assert_eq!(
+            client.register(&mut sys, &tty_rec, 0, TrustTier::User),
+            Err(errno::ERR_INVAL)
+        );
+        client
+            .register(&mut sys, &tty_rec, 1, TrustTier::User)
+            .expect("register tty");
+        client
+            .register(&mut sys, &blk_rec, 1, TrustTier::System)
+            .expect("register blk");
 
         let tty_updated = BrokerRecord::new(
             "tty-svc",
@@ -889,7 +895,7 @@ mod tests {
         )
         .with_cap_hint(12);
         client
-            .register(&mut sys, &tty_updated)
+            .register(&mut sys, &tty_updated, 1, TrustTier::User)
             .expect("update tty in place");
 
         // 2. LOOKUP existing & missing.
@@ -915,11 +921,15 @@ mod tests {
         assert!(desc_str.contains("records: 2\n"));
 
         // 5. UNREGISTER & verify removal.
+        assert_eq!(
+            client.unregister(&mut sys, "blk-svc", 0),
+            Err(errno::ERR_INVAL)
+        );
         client
-            .unregister(&mut sys, "blk-svc")
+            .unregister(&mut sys, "blk-svc", 1)
             .expect("unregister blk");
         assert_eq!(
-            client.unregister(&mut sys, "blk-svc"),
+            client.unregister(&mut sys, "blk-svc", 1),
             Err(errno::ERR_INVAL)
         );
         assert_eq!(client.lookup(&mut sys, "blk-svc"), Err(errno::ERR_INVAL));
@@ -996,73 +1006,75 @@ mod tests {
                     handled = true;
                     let reply = match sqe.opcode {
                         broker_op::REGISTER => {
-                            let res = match server_slab
-                                .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
-                                .and_then(BrokerRecord::from_bytes)
+                            let owner_dom = u32::try_from(sqe.args[0]).unwrap_or(0);
+                            let max_tier_raw = sqe.args[1];
+                            let res = if owner_dom == 0
+                                || max_tier_raw > (TrustTier::Untrusted as u64)
                             {
-                                Some(rec) if rec.name_len > 0 => {
-                                    let caller_dom = sqe.args[1] as u32;
-                                    let max_tier = if sqe.args[0] != 0 {
-                                        ((sqe.args[0] - 1).min(TrustTier::Untrusted as u64)) as u8
-                                    } else {
-                                        rec.tier.min(TrustTier::Untrusted as u8)
-                                    };
-                                    if let Some(existing) = entries
-                                        .iter_mut()
-                                        .find(|e| e.record.name_str() == rec.name_str())
-                                    {
-                                        if caller_dom != 0
-                                            && caller_dom != existing.owner_domain_id
-                                            && caller_dom != existing.record.domain_id
+                                errno::ERR_INVAL
+                            } else {
+                                match server_slab
+                                    .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                                    .and_then(BrokerRecord::from_bytes)
+                                {
+                                    Some(rec) if rec.name_len > 0 => {
+                                        let max_tier = max_tier_raw as u8;
+                                        if let Some(existing) = entries
+                                            .iter_mut()
+                                            .find(|e| e.record.name_str() == rec.name_str())
                                         {
-                                            errno::ERR_PERM
+                                            if owner_dom != existing.owner_domain_id
+                                                && owner_dom != existing.record.domain_id
+                                            {
+                                                errno::ERR_PERM
+                                            } else {
+                                                existing.record = rec;
+                                                existing.owner_domain_id = owner_dom;
+                                                existing.max_client_tier = max_tier;
+                                                errno::OK
+                                            }
                                         } else {
-                                            existing.record = rec;
-                                            existing.max_client_tier = max_tier;
+                                            entries.push(MockEntry {
+                                                owner_domain_id: owner_dom,
+                                                record: rec,
+                                                max_client_tier: max_tier,
+                                            });
                                             errno::OK
                                         }
-                                    } else {
-                                        entries.push(MockEntry {
-                                            owner_domain_id: if caller_dom != 0 {
-                                                caller_dom
-                                            } else {
-                                                rec.domain_id
-                                            },
-                                            record: rec,
-                                            max_client_tier: max_tier,
-                                        });
-                                        errno::OK
                                     }
+                                    _ => errno::ERR_INVAL,
                                 }
-                                _ => errno::ERR_INVAL,
                             };
                             Cqe::simple(sqe.user_data, res, 0)
                         }
                         broker_op::UNREGISTER => {
+                            let caller_dom = u32::try_from(sqe.args[0]).unwrap_or(0);
                             let name_copy = server_slab
                                 .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
                                 .and_then(|b| core::str::from_utf8(b).ok())
                                 .map(std::string::ToString::to_string);
-                            let caller_dom = sqe.args[0] as u32;
-                            let res = match name_copy {
-                                Some(n) => {
-                                    if let Some(pos) =
-                                        entries.iter().position(|e| e.record.name_str() == n)
-                                    {
-                                        if caller_dom != 0
-                                            && caller_dom != entries[pos].owner_domain_id
-                                            && caller_dom != entries[pos].record.domain_id
+                            let res = if caller_dom == 0 {
+                                errno::ERR_INVAL
+                            } else {
+                                match name_copy {
+                                    Some(n) => {
+                                        if let Some(pos) =
+                                            entries.iter().position(|e| e.record.name_str() == n)
                                         {
-                                            errno::ERR_PERM
+                                            if caller_dom != entries[pos].owner_domain_id
+                                                && caller_dom != entries[pos].record.domain_id
+                                            {
+                                                errno::ERR_PERM
+                                            } else {
+                                                entries.remove(pos);
+                                                errno::OK
+                                            }
                                         } else {
-                                            entries.remove(pos);
-                                            errno::OK
+                                            errno::ERR_INVAL
                                         }
-                                    } else {
-                                        errno::ERR_INVAL
                                     }
+                                    None => errno::ERR_INVAL,
                                 }
-                                None => errno::ERR_INVAL,
                             };
                             Cqe::simple(sqe.user_data, res, 0)
                         }
@@ -1138,28 +1150,33 @@ mod tests {
         // Register a System-only service owned by domain 10, and a User-accessible service owned by domain 11.
         let blk_rec = BrokerRecord::new("blk0", "cairn.blk.v1", 2, 10, TrustTier::System as u8, 1);
         let fb_rec = BrokerRecord::new("fb0", "cairn.fb.v1", 7, 11, TrustTier::System as u8, 1);
+        assert_eq!(
+            client.register(&mut sys, &blk_rec, 0, TrustTier::System),
+            Err(errno::ERR_INVAL)
+        );
         client
-            .register_with_acl(&mut sys, &blk_rec, 10, TrustTier::System)
+            .register(&mut sys, &blk_rec, 10, TrustTier::System)
             .expect("register blk0");
         client
-            .register_with_acl(&mut sys, &fb_rec, 11, TrustTier::User)
+            .register(&mut sys, &fb_rec, 11, TrustTier::User)
             .expect("register fb0");
         assert_eq!(client.list_count(&mut sys), Ok(2));
 
         // Unauthorized hijack attempt on blk0 by domain 99 must be rejected with ERR_PERM.
         let spoof = BrokerRecord::new("blk0", "cairn.evil.v1", 99, 99, TrustTier::User as u8, 1);
         assert_eq!(
-            client.register_with_acl(&mut sys, &spoof, 99, TrustTier::Untrusted),
+            client.register(&mut sys, &spoof, 99, TrustTier::Untrusted),
             Err(errno::ERR_PERM)
         );
         // Legitimate owner (domain 10) can update blk0 cleanly.
         let blk_v2 = BrokerRecord::new("blk0", "cairn.blk.v1", 2, 10, TrustTier::System as u8, 2);
         client
-            .register_with_acl(&mut sys, &blk_v2, 10, TrustTier::System)
+            .register(&mut sys, &blk_v2, 10, TrustTier::System)
             .expect("owner update blk0");
 
-        // Unauthorized unregister by domain 99 must be rejected with ERR_PERM.
-        assert_eq!(client.unregister_as(&mut sys, "blk0", 99), Err(errno::ERR_PERM));
+        // Zero domain ID and unauthorized unregister by domain 99 must be rejected.
+        assert_eq!(client.unregister(&mut sys, "blk0", 0), Err(errno::ERR_INVAL));
+        assert_eq!(client.unregister(&mut sys, "blk0", 99), Err(errno::ERR_PERM));
 
         // GRANT_CONNECT ACL checks:
         // blk0 (System-only): System & Kernel allowed, User & Untrusted denied.
@@ -1200,7 +1217,7 @@ mod tests {
 
         // Legitimate owner can unregister blk0.
         client
-            .unregister_as(&mut sys, "blk0", 10)
+            .unregister(&mut sys, "blk0", 10)
             .expect("owner unregister blk0");
         assert_eq!(client.list_count(&mut sys), Ok(1));
 

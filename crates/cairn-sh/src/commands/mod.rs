@@ -135,9 +135,9 @@ const TRUSTED_ADMIN_HINT: &str = "requires Trusted Admin Console (press Ctrl+])"
 /// Maximum bytes read by `cat` and stream filters (1 MiB).
 pub(super) const MAX_CAT_BYTES: usize = 1024 * 1024;
 
-const SHELL_ALIASES_OBJ: &str = "shell.aliases";
-const SHELL_HISTORY_OBJ: &str = "shell.history";
-const SHELL_RC_OBJ: &str = "shell.rc";
+const SHELL_ALIASES_OBJ: &str = "sh-aliases";
+const SHELL_HISTORY_OBJ: &str = "sh-history";
+const SHELL_RC_OBJ: &str = "sh-rc";
 const MAX_PERSISTED_HISTORY: usize = MAX_HISTORY;
 
 /// Execution state of a tracked shell job.
@@ -174,7 +174,7 @@ pub struct ShellState {
     /// Session `K=V` environment variables (`set KEY=VAL`, `unset KEY`, `env`).
     /// Never inherited by child domains by default — pass inline `K=V cmd` or `env -E cmd`.
     pub env: Vec<(String, String)>,
-    /// Persistent command aliases (`alias name=cmd`, stored in `cairn-store` object `shell.aliases`).
+    /// Persistent command aliases (`alias name=cmd`, stored in `cairn-store` object `sh-aliases`).
     pub aliases: Vec<(String, String)>,
     /// Session command history (oldest first, newest last, capped at [`MAX_HISTORY`]).
     pub history: Vec<String>,
@@ -246,7 +246,7 @@ impl ShellState {
     }
 
     /// Load and execute non-empty, non-`#` comment lines from `cairn-store` object
-    /// `shell.rc` if it exists. Invoked once at shell startup; returns the number of
+    /// `sh-rc` if it exists. Invoked once at shell startup; returns the number of
     /// lines executed.
     pub fn load_rc<H: ShellHost>(&mut self, host: &mut H) -> usize {
         let Ok(bytes) = host.store_get(SHELL_RC_OBJ) else {
@@ -468,7 +468,7 @@ fn sync_editor_from_state(editor: &mut LineEditor, state: &ShellState) {
     editor.set_term_cols(state.term_cols_override().unwrap_or(DEFAULT_EDITOR_COLS));
 }
 
-/// Print the Cairn OS welcome banner, load `shell.rc`, and run the interactive REPL forever.
+/// Print the Cairn OS welcome banner, load `sh-rc`, and run the interactive REPL forever.
 pub fn run_shell<H: ShellHost>(host: &mut H) -> ! {
     let mut state = ShellState::default();
     load_persisted_aliases(host, &mut state);
@@ -1701,7 +1701,7 @@ fn cmd_help<H: ShellHost>(host: &mut H, privilege: ShellPrivilege) {
     let _ = writeln!(out, "    {BOLD_GREEN}alias{RESET} [k=v] / {BOLD_GREEN}unalias{RESET} <k>    Manage persistent shell command aliases");
     let _ = writeln!(out, "    {BOLD_GREEN}K=V <cmd>{RESET}                    Pass env var(s) inline to a single launch (no default inheritance)");
     let _ = writeln!(out, "    {BOLD_GREEN}set{RESET} K=V / {BOLD_GREEN}unset{RESET} K / {BOLD_GREEN}env{RESET}      Manage session vars ($VAR, ${{VAR:-def}}, $?); 'env -E <cmd>' inherits");
-    let _ = writeln!(out, "    {BOLD_GREEN}help{RESET} [cmd], {BOLD_GREEN}clear{RESET}, {BOLD_GREEN}echo{RESET}, {BOLD_GREEN}exit{RESET}, {BOLD_GREEN}reboot{RESET}, {BOLD_GREEN}shutdown{RESET}  (startup script: store 'shell.rc')");
+    let _ = writeln!(out, "    {BOLD_GREEN}help{RESET} [cmd], {BOLD_GREEN}clear{RESET}, {BOLD_GREEN}echo{RESET}, {BOLD_GREEN}exit{RESET}, {BOLD_GREEN}reboot{RESET}, {BOLD_GREEN}shutdown{RESET}  (startup script: store 'sh-rc')");
     if privilege == ShellPrivilege::Admin {
         let _ = writeln!(
             out,
