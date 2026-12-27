@@ -4,7 +4,7 @@
 
 //! Cairn OS native graphical Volume Mixer (`mixer`) over `cairn.fb.v1` + `cairn.audio.v1`.
 //!
-//! Zero-Slint native pixel UI built directly on `cairn::gui` + `cairn-gpu`:
+//! Native pixel UI built directly on `cairn::gui` + `cairn-gpu`:
 //! - Master volume draggable slider (`0..=100%`), `-5` / `+5` step pills, `MUTE` toggle,
 //!   and `CHIME` audio test button.
 //! - Live auto-refreshing list of active playback & capture streams (`tracker`, `doom`,

@@ -257,14 +257,14 @@ CAIRN_STAGE2_PKGS=(
     cairn-play cairn-httpd cairn-sshd cairn-ssh-bin cairn-curl
     cairn-nc cairn-dig cairn-tar cairn-hexdump cairn-sh-bin
     cairn-edit cairn-top cairn-dmesg cairn-lspci cairn-stone
-    cairn-bench cairn-term cairn-clock cairn-mixer cairn-tracker cairn-explorer cairn-fb-svc
+    cairn-bench cairn-term cairn-clock cairn-mixer cairn-tracker cairn-fb-svc
     cairn-linux-emu
 )
 
 CAIRN_STAGE2_BINS=(
     net-svc vault-svc pty-svc usb-svc hid-svc time-svc log-svc session-svc
     crash-svc dns-svc dev-svc audio-svc play httpd sshd ssh curl nc dig tar hexdump sh
-    edit top dmesg lspci stone bench term clock mixer tracker explorer fb-svc linux-emu
+    edit top dmesg lspci stone bench term clock mixer tracker fb-svc linux-emu
 )
 
 CAIRN_EXTRA_WORKSPACE_PKGS=(
@@ -460,8 +460,6 @@ cairn_build_and_seed_stage2() {
         ui=gui "label=Clock" "desc=Analog clock & stopwatch" "icon=◷" gui_args=--gui
     "$seed_bin" tag "$store_img" top \
         ui=gui "label=System Monitor" "desc=Live CPU, RAM & domains" "icon=▤" tier=system gui_args=--gui
-    "$seed_bin" tag "$store_img" explorer \
-        ui=gui "label=Cairn Explorer" "desc=Slint store & system viewer" "icon=◈" gui_args=--gui
 }
 
 # cairn_seed_store_cli <arch> [--format]

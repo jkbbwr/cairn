@@ -127,8 +127,6 @@ pub(crate) fn proc_caps_for_program(stem: &str, tier: TrustTier, args: &[&str]) 
         "tar" => ProcCaps::FS_READ | ProcCaps::FS_WRITE,
         // Binary inspector: read-only filesystem & object store, zero writes/network/spawning.
         "hexdump" => ProcCaps::FS_READ | ProcCaps::STORE_READ,
-        // Slint Store & System Explorer: read-only store access, zero writes/network/spawning.
-        "explorer" => ProcCaps::STORE_READ,
         // Terminal & shell: storage + child spawning (zero direct proc-net).
         "term" | "sh" => {
             ProcCaps::FS_READ
