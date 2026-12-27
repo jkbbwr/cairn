@@ -378,6 +378,7 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
     let mut fault_pc: u64 = 0;
     let mut fault_far: u64 = 0;
     let mut load_bias: u64 = 0;
+    let mut extra_net_slots: Vec<u32> = Vec::new();
     let mut timed_out = false;
     let mut used_proc_ipc = false;
     let mut idle_iters: usize = 0;
@@ -409,18 +410,63 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
             if sqe.opcode == proc_op::READ_STDIN {
                 *saw_stdin_read = true;
             }
-            let (reply, sqe_exited) = dispatch_proc_sqe(
-                sqe,
-                slab,
-                &mut inflight,
-                expected_slab_slot,
-                expected_slab_gen,
-                interactive,
-                sys,
-                next_ud,
-                io,
-                exit_code,
-            );
+            let (reply, sqe_exited) = if sqe.opcode == proc_op::NET_OPEN_CHANNEL {
+                let target_va = sqe.args[0];
+                let rep = if target_va == 0 || (target_va & ((cairn_abi::PAGE_SIZE as u64) - 1)) != 0 {
+                    Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                } else if let Some((net_group_id, net_slot)) =
+                    io.attach_direct_net_client(sys, next_ud)
+                {
+                    match submit_checked(
+                        sys,
+                        Sqe {
+                            opcode: opcode::OP_RING_CREATE,
+                            flags: sqe_flags::RING_CREATE_RESET
+                                | sqe_flags::RING_CREATE_TARGET_CHILD,
+                            cap_or_grant: net_group_id,
+                            user_data: bump_ud(next_ud),
+                            args: [
+                                target_va,
+                                1, // is_producer
+                                dom_cap.raw() as u64,
+                                NET_CLIENT_SLAB_SLOT_SIZE as u64,
+                            ],
+                            ..Sqe::default()
+                        },
+                    ) {
+                        Ok(cqe) => {
+                            extra_net_slots.push(net_slot);
+                            Cqe {
+                                user_data: sqe.user_data,
+                                result: cqe.result,
+                                flags: 0,
+                                aux32: cqe.aux32,
+                                aux64: cqe.aux64,
+                            }
+                        }
+                        Err(e) => {
+                            io.detach_direct_net_client(sys, net_slot);
+                            Cqe::simple(sqe.user_data, e, 0)
+                        }
+                    }
+                } else {
+                    Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0)
+                };
+                (rep, false)
+            } else {
+                dispatch_proc_sqe(
+                    sqe,
+                    slab,
+                    &mut inflight,
+                    expected_slab_slot,
+                    expected_slab_gen,
+                    interactive,
+                    sys,
+                    next_ud,
+                    io,
+                    exit_code,
+                )
+            };
             if sqe_exited {
                 exited = true;
             }
@@ -565,8 +611,11 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
         }
     }
 
-    // Clean teardown: detach direct net-svc slot, revoke child domain, doorbell, endpoint, quota.
+    // Clean teardown: detach primary + extra worker net-svc slots, revoke child resources.
     if let Some((_, net_slot)) = direct_net {
+        io.detach_direct_net_client(sys, net_slot);
+    }
+    for net_slot in extra_net_slots {
         io.detach_direct_net_client(sys, net_slot);
     }
     let _ = sys.submit_sync(sqe_cap_revoke(

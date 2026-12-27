@@ -55,6 +55,47 @@ const WAIT_ANY_YIELD_STRIDE: u32 = 128;
 #[cfg(target_os = "none")]
 const WAIT_ANY_TIMEOUT_NS: u64 = 5_000_000;
 
+/// Minimal Ring-0 `SystemRing` operations needed by [`RpcClient`] on slow paths
+/// (doorbell wakeup, cooperative yield, and periodic `OP_WAIT_ANY` park).
+///
+/// Implemented directly for [`SystemRing`], and also implementable by lazy/on-demand wrappers
+/// so multi-VCore clients avoid acquiring any shared `SystemRing` lock on the zero-trap fast path.
+pub trait SysRingOps {
+    fn drain_cq_discard(&mut self);
+    fn ring_doorbell(&mut self, doorbell: CapId, user_data: u64);
+    fn yield_vcore(&mut self);
+    fn wait_any_self(&mut self, timeout_ns: u64, user_data: u64);
+}
+
+impl SysRingOps for SystemRing {
+    #[inline]
+    fn drain_cq_discard(&mut self) {
+        let _ = self.drain_cq(|_| {});
+    }
+
+    #[inline]
+    fn ring_doorbell(&mut self, doorbell: CapId, user_data: u64) {
+        if self.push_doorbell_ring(doorbell, user_data).is_ok() {
+            let _ = self.submit();
+            let _ = self.drain_cq(|_| {});
+        }
+    }
+
+    #[inline]
+    fn yield_vcore(&mut self) {
+        let _ = self.yield_now();
+    }
+
+    #[inline]
+    fn wait_any_self(&mut self, timeout_ns: u64, user_data: u64) {
+        let _ = self.wait_any(
+            [CapId::SELF_SYSTEM_RING, CapId::INVALID, CapId::INVALID],
+            timeout_ns,
+            user_data,
+        );
+    }
+}
+
 /// Generic `#![no_std]` SPSC RPC client over a Cairn peer ring, shared `BufferSlab`,
 /// and peer wakeup `Doorbell`.
 pub struct RpcClient {
@@ -269,14 +310,14 @@ impl RpcClient {
     /// `target_ud`, checking [`Self::pending_cqes`] first and buffering any out-of-order
     /// CQEs instead of dropping them. Returns `Err(errno::ERR_TIMEOUT)` if the peer fails
     /// to respond within `self.max_wait_iters`.
-    fn wait_for_cqe_inner(
+    fn wait_for_cqe_inner<S: SysRingOps + ?Sized>(
         &mut self,
-        sys: &mut SystemRing,
+        sys: &mut S,
         mut sys_ud: Option<&mut u64>,
         target_ud: u64,
     ) -> Result<Cqe, i64> {
         if let Some(cqe) = self.pop_pending_cqe(target_ud) {
-            let _ = sys.drain_cq(|_| {});
+            sys.drain_cq_discard();
             return Ok(cqe);
         }
 
@@ -301,7 +342,7 @@ impl RpcClient {
                 }
                 if let Some(cqe) = matched {
                     self.ring.clear_cq_notify_on_empty();
-                    let _ = sys.drain_cq(|_| {});
+                    sys.drain_cq_discard();
                     return Ok(cqe);
                 }
                 if spin + 1 < spin_limit {
@@ -315,7 +356,7 @@ impl RpcClient {
                 if !self.ring.arm_cq_notify_and_check_empty() {
                     continue;
                 }
-                let _ = sys.drain_cq(|_| {});
+                sys.drain_cq_discard();
                 let wait_ud = match sys_ud.as_deref_mut() {
                     Some(seq) => {
                         *seq = seq.wrapping_add(1);
@@ -326,11 +367,7 @@ impl RpcClient {
                     }
                     None => (self.doorbell_ud_tag ^ 0x0000_8000_0000_0000) | (iter as u64),
                 };
-                let _ = sys.wait_any(
-                    [CapId::SELF_SYSTEM_RING, CapId::INVALID, CapId::INVALID],
-                    WAIT_ANY_TIMEOUT_NS,
-                    wait_ud,
-                );
+                sys.wait_any_self(WAIT_ANY_TIMEOUT_NS, wait_ud);
                 self.ring.clear_cq_notify_on_empty();
                 iter += 1;
                 continue;
@@ -339,7 +376,7 @@ impl RpcClient {
             #[cfg(not(target_os = "none"))]
             let _ = &mut sys_ud;
 
-            let _ = sys.yield_now();
+            sys.yield_vcore();
             #[cfg(test)]
             std::thread::yield_now();
             iter += 1;
@@ -351,14 +388,18 @@ impl RpcClient {
 
     /// Waits for a completion with `target_ud` (checking buffered out-of-order CQEs first).
     #[inline]
-    pub fn wait_for_cqe(&mut self, sys: &mut SystemRing, target_ud: u64) -> Result<Cqe, i64> {
+    pub fn wait_for_cqe<S: SysRingOps + ?Sized>(
+        &mut self,
+        sys: &mut S,
+        target_ud: u64,
+    ) -> Result<Cqe, i64> {
         self.wait_for_cqe_inner(sys, None, target_ud)
     }
 
     /// Core SPSC submission, Dekker doorbell ring, and bounded CQE wait loop.
-    fn submit_sqe_inner(
+    fn submit_sqe_inner<S: SysRingOps + ?Sized>(
         &mut self,
-        sys: &mut SystemRing,
+        sys: &mut S,
         mut sys_ud: Option<&mut u64>,
         sqe: Sqe,
     ) -> Result<Cqe, i64> {
@@ -371,7 +412,7 @@ impl RpcClient {
                 pushed = true;
                 break;
             }
-            let _ = sys.yield_now();
+            sys.yield_vcore();
             #[cfg(test)]
             std::thread::yield_now();
         }
@@ -391,10 +432,7 @@ impl RpcClient {
                 }
                 None => self.doorbell_ud_tag | target_ud,
             };
-            if sys.push_doorbell_ring(self.doorbell, db_ud).is_ok() {
-                let _ = sys.submit();
-                let _ = sys.drain_cq(|_| {});
-            }
+            sys.ring_doorbell(self.doorbell, db_ud);
         }
 
         self.wait_for_cqe_inner(sys, sys_ud, target_ud)
@@ -402,16 +440,20 @@ impl RpcClient {
 
     /// Submits a pre-built [`Sqe`] (including optional slab descriptors) and waits for its [`Cqe`].
     #[inline]
-    pub fn submit_sqe(&mut self, sys: &mut SystemRing, sqe: Sqe) -> Result<Cqe, i64> {
+    pub fn submit_sqe<S: SysRingOps + ?Sized>(
+        &mut self,
+        sys: &mut S,
+        sqe: Sqe,
+    ) -> Result<Cqe, i64> {
         self.submit_sqe_inner(sys, None, sqe)
     }
 
     /// Allocates a `user_data` token, submits `(opcode, flags, cap_slot, args)`, rings the
     /// peer doorbell when Dekker `flush_sq()` requires wakeup (allocating from `sys_ud`),
     /// and waits for the matching [`Cqe`].
-    pub fn submit_and_wait(
+    pub fn submit_and_wait<S: SysRingOps + ?Sized>(
         &mut self,
-        sys: &mut SystemRing,
+        sys: &mut S,
         sys_ud: &mut u64,
         opcode: u16,
         flags: u16,
@@ -430,9 +472,9 @@ impl RpcClient {
         self.submit_sqe_inner(sys, Some(sys_ud), sqe)
     }
 
-    fn describe_inner(
+    fn describe_inner<S: SysRingOps + ?Sized>(
         &mut self,
-        sys: &mut SystemRing,
+        sys: &mut S,
         sys_ud: Option<&mut u64>,
         slot_idx: u32,
         out: &mut [u8],
@@ -459,9 +501,9 @@ impl RpcClient {
 
     /// Queries the service's universal self-description (`SVC_OP_DESCRIBE`) into `out`
     /// using shared `BufferSlab` slot `slot_idx`, returning the number of UTF-8 bytes written.
-    pub fn describe_service(
+    pub fn describe_service<S: SysRingOps + ?Sized>(
         &mut self,
-        sys: &mut SystemRing,
+        sys: &mut S,
         sys_ud: &mut u64,
         slot_idx: u16,
         out: &mut [u8],
@@ -470,9 +512,9 @@ impl RpcClient {
     }
 
     /// Convenience [`Self::describe_service`] variant using the client's internal doorbell tag.
-    pub fn describe_slot(
+    pub fn describe_slot<S: SysRingOps + ?Sized>(
         &mut self,
-        sys: &mut SystemRing,
+        sys: &mut S,
         slot_idx: u32,
         out: &mut [u8],
     ) -> Result<usize, i64> {

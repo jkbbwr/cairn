@@ -222,7 +222,31 @@ fn probe_function(ecam_virt: *mut u8, bus: u8, dev: u8, func: u8) -> Option<PciD
     let prog_if = ((class_reg >> 8) & 0xFF) as u8;
 
     let header_type = unsafe { ecam_read8(ecam_virt, bus, dev, func, 0x0E) } & 0x7F;
-    let irq_line = unsafe { ecam_read8(ecam_virt, bus, dev, func, 0x3C) };
+    let raw_irq_line = unsafe { ecam_read8(ecam_virt, bus, dev, func, 0x3C) };
+    let irq_pin = unsafe { ecam_read8(ecam_virt, bus, dev, func, 0x3D) };
+    #[cfg(target_arch = "aarch64")]
+    let irq_line = if (1..=4).contains(&irq_pin) {
+        // QEMU virt PCIe INTx A..D map to GICv3 SPIs 35..38 via standard slot swizzle.
+        (35 + ((dev as u16 + irq_pin as u16 - 1) % 4)) as u8
+    } else if raw_irq_line == 0xFF {
+        0
+    } else {
+        raw_irq_line
+    };
+    #[cfg(target_arch = "riscv64")]
+    let irq_line = if (1..=4).contains(&irq_pin) {
+        // QEMU virt PCIe INTx A..D map to PLIC sources 32..35 via standard slot swizzle.
+        (32 + ((dev as u16 + irq_pin as u16 - 1) % 4)) as u8
+    } else if raw_irq_line == 0xFF {
+        0
+    } else {
+        raw_irq_line
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+    let irq_line = {
+        let _ = irq_pin;
+        if raw_irq_line == 0xFF { 0 } else { raw_irq_line }
+    };
 
     let cmd_status = unsafe { ecam_read32(ecam_virt, bus, dev, func, 0x04) };
     let orig_cmd = (cmd_status & 0xFFFF) as u16;
@@ -319,8 +343,9 @@ fn probe_function(ecam_virt: *mut u8, bus: u8, dev: u8, func: u8) -> Option<PciD
             && device_id == RISCV_IOMMU_DEVICE_ID)
             || (class == PCI_CLASS_SYSTEM_PERIPHERAL && subclass == PCI_SUBCLASS_IOMMU);
 
+        const PCI_CMD_INTX_DISABLE: u16 = 1 << 10;
         let final_cmd = if is_virtio || is_riscv_iommu {
-            orig_cmd | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER
+            (orig_cmd | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER) & !PCI_CMD_INTX_DISABLE
         } else {
             orig_cmd
         };

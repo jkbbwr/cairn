@@ -509,6 +509,57 @@ impl<D: NetDevice> NetStack<D> {
         }
     }
 
+    #[inline]
+    pub(super) fn set_rx_ready_bit(&mut self, conn_id: usize, ready: bool) {
+        let word = conn_id / 64;
+        if word >= self.tcp_rx_ready.len() {
+            return;
+        }
+        let mask = 1u64 << (conn_id % 64);
+        let old = self.tcp_rx_ready[word];
+        let new = if ready { old | mask } else { old & !mask };
+        if new != old {
+            self.tcp_rx_ready[word] = new;
+            self.tcp_readiness_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn sync_conn_rx_ready(&mut self, conn_id: usize) {
+        let ready = self
+            .tcp_conns
+            .get(conn_id)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|c| {
+                !c.rx_buf.is_empty()
+                    || matches!(
+                        c.state,
+                        TcpState::CloseWait | TcpState::TimeWait | TcpState::Closed
+                    )
+            });
+        self.set_rx_ready_bit(conn_id, ready);
+    }
+
+    /// Returns and clears whether any TCP RX readiness bit or accept queue count changed.
+    #[inline]
+    pub fn take_readiness_dirty(&mut self) -> bool {
+        let dirty = self.tcp_readiness_dirty;
+        self.tcp_readiness_dirty = false;
+        dirty
+    }
+
+    /// Returns the current 1,024-bit TCP RX/EOF readiness bitmap.
+    #[inline]
+    pub fn tcp_rx_ready_words(&self) -> &[u64; 16] {
+        &self.tcp_rx_ready
+    }
+
+    /// Returns the number of established passive TCP connections waiting for `tcp_accept`.
+    #[inline]
+    pub fn tcp_accept_pending(&self) -> u32 {
+        self.tcp_accept_queue.len() as u32
+    }
+
     pub(super) fn tcp_retransmit_tick(&mut self) {
         if let Some(ms) = self.monotonic_ms {
             if self.last_retransmit_ms == Some(ms) {
@@ -589,6 +640,7 @@ impl<D: NetDevice> NetStack<D> {
                 if self.tcp_conns.len() > 64 {
                     self.tcp_conns[idx] = None;
                 }
+                self.set_rx_ready_bit(idx, false);
                 self.tcp_free_slots.push(idx);
             }
         }
@@ -622,6 +674,7 @@ impl<D: NetDevice> NetStack<D> {
                 if slot.is_none() {
                     *slot = Some(conn);
                     self.tcp_index.insert(key, idx);
+                    self.set_rx_ready_bit(idx, false);
                     return idx;
                 }
                 if let Some(existing) = slot.as_ref()
@@ -637,6 +690,7 @@ impl<D: NetDevice> NetStack<D> {
                     }
                     *slot = Some(conn);
                     self.tcp_index.insert(key, idx);
+                    self.set_rx_ready_bit(idx, false);
                     return idx;
                 }
             }
@@ -663,12 +717,14 @@ impl<D: NetDevice> NetStack<D> {
             }
             *slot = Some(conn);
             self.tcp_index.insert(key, idx);
+            self.set_rx_ready_bit(idx, false);
             return idx;
         }
 
         let idx = self.tcp_conns.len();
         self.tcp_conns.push(Some(conn));
         self.tcp_index.insert(key, idx);
+        self.set_rx_ready_bit(idx, false);
         idx
     }
 
@@ -794,9 +850,11 @@ impl<D: NetDevice> NetStack<D> {
                 if newly_closed {
             self.tcp_free_slots.push(conn_id);
         }
+        self.sync_conn_rx_ready(conn_id);
 
         if let Some(item) = newly_acceptable {
             self.tcp_accept_queue.push_back(item);
+            self.tcp_readiness_dirty = true;
         }
 
         if let Some(r) = reply {
@@ -983,9 +1041,11 @@ impl<D: NetDevice> NetStack<D> {
         if newly_closed {
             self.tcp_free_slots.push(conn_id);
         }
+        self.sync_conn_rx_ready(conn_id);
 
         if let Some(item) = newly_acceptable {
             self.tcp_accept_queue.push_back(item);
+            self.tcp_readiness_dirty = true;
         }
 
         if let Some(r) = reply {
@@ -1025,6 +1085,7 @@ impl<D: NetDevice> NetStack<D> {
                 && matches!(conn.state, TcpState::Established | TcpState::CloseWait)
             {
                 conn.accepted = true;
+                self.tcp_readiness_dirty = true;
                 return Some(id);
             }
         }
@@ -1136,6 +1197,7 @@ impl<D: NetDevice> NetStack<D> {
                 c.loopback_peer = Some(srv_id);
             }
             self.tcp_accept_queue.push_back((dst_port, srv_id));
+            self.tcp_readiness_dirty = true;
             return Ok(cli_id);
         }
 
@@ -1243,6 +1305,7 @@ impl<D: NetDevice> NetStack<D> {
             let take = data.len().min(avail);
             if take > 0 {
                 peer.rx_buf.extend(&data[..take]);
+                self.set_rx_ready_bit(peer_id, true);
             }
             return Ok(take);
         }
@@ -1402,6 +1465,7 @@ impl<D: NetDevice> NetStack<D> {
             }
         };
         if let Some(peer_id) = loopback_peer {
+            self.set_rx_ready_bit(conn_id, false);
             self.tcp_free_slots.push(conn_id);
             if let Some(peer) = self.tcp_conns.get_mut(peer_id).and_then(|s| s.as_mut()) {
                 if peer.loopback_peer == Some(conn_id) {
@@ -1413,6 +1477,7 @@ impl<D: NetDevice> NetStack<D> {
                             TcpState::Closed
                         }
                     };
+                    self.set_rx_ready_bit(peer_id, true);
                 }
             }
             return Ok(());
@@ -1532,6 +1597,7 @@ impl<D: NetDevice> NetStack<D> {
             };
 
             if let Some((take, prev_wnd)) = taken {
+                self.sync_conn_rx_ready(conn_id);
                 self.maybe_send_window_update(conn_id, prev_wnd);
                 return Ok(take);
             }
@@ -1566,6 +1632,7 @@ impl<D: NetDevice> NetStack<D> {
             };
 
             if let Some((take, prev_wnd)) = taken {
+                self.sync_conn_rx_ready(conn_id);
                 self.maybe_send_window_update(conn_id, prev_wnd);
                 return Ok(take);
             }

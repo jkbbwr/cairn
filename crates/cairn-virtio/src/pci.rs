@@ -355,6 +355,7 @@ unsafe fn mmio_write64_split(base: *mut u8, off_lo: usize, off_hi: usize, val: u
 /// VirtIO-PCI 1.0 modern transport owning mapped BAR registers and an IOMMU-isolated DMA buffer.
 pub struct VirtioPciTransport {
     pci_dev_idx: u32,
+    irq_line: u8,
     iommu_cap: CapId,
     iommu_kind: u32,
     common_cfg: *mut u8,
@@ -384,7 +385,7 @@ impl VirtioPciTransport {
             return Err(errno::ERR_INVAL);
         }
 
-        // Step 1: Discover PCIe device and query VirtIO-PCI modern capabilities.
+        // Step 1: Discover PCIe device, read its platform IRQ line, and query VirtIO caps.
         let dev_idx = find_virtio_pci_device(
             sys,
             next_ud,
@@ -392,6 +393,17 @@ impl VirtioPciTransport {
             cfg.modern_id,
             cfg.ordinal,
         )?;
+        let irq_line = sys
+            .submit_sync(Sqe {
+                opcode: opcode::OP_PCI_ENUM_INFO,
+                user_data: bump_ud(next_ud),
+                args: [dev_idx, pci_query::IDENTITY, 0, 0],
+                ..Sqe::default()
+            })
+            .ok()
+            .filter(|c| c.result >= 0)
+            .map(|c| (c.aux32 & 0xFF) as u8)
+            .unwrap_or(0);
         let caps = query_virtio_caps(sys, next_ud, dev_idx, cfg.device_cfg)?;
 
         // Step 2: Map required BARs via OP_PCI_BAR_MAP.
@@ -496,6 +508,7 @@ impl VirtioPciTransport {
 
         Ok(Self {
             pci_dev_idx: dev_idx as u32,
+            irq_line,
             iommu_cap,
             iommu_kind: kind,
             common_cfg,
@@ -531,6 +544,7 @@ impl VirtioPciTransport {
     ) -> Self {
         Self {
             pci_dev_idx,
+            irq_line: 0,
             iommu_cap,
             iommu_kind,
             common_cfg,
@@ -764,6 +778,12 @@ impl VirtioPciTransport {
     #[inline]
     pub const fn pci_dev_idx(&self) -> u32 {
         self.pci_dev_idx
+    }
+
+    /// Returns the platform hardware IRQ line for this PCIe device (`0` if unavailable).
+    #[inline]
+    pub const fn irq_line(&self) -> u8 {
+        self.irq_line
     }
 
     /// Returns the attached IOMMU domain capability ID.

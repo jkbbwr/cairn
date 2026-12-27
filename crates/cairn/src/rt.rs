@@ -16,7 +16,10 @@ use cairn_rt::{
 };
 use cairn_std::DemandZeroHeap;
 use cairn_std::app::{SYS_INFO_BOOT_MODE_AND_CLOCK, sqe_console_read_inline, sqe_console_write_inline};
-use cairn_svc::{NetServiceClient, ProcClient};
+use cairn_svc::{
+    NET_CLIENT_CHILD_STRIDE, NET_CLIENT_CHILD_VA, NetReadinessPage, NetServiceClient, ProcClient,
+    SysRingOps,
+};
 
 use crate::error::{Error, Result, Termination};
 
@@ -40,13 +43,13 @@ fn aslr_mix(domain_id: u32, clock_ns: u64) -> u64 {
 /// Size of the built-in stdout chunk buffer used to batch formatted output into fewer IPCs.
 const STDOUT_BUF_CAP: usize = 512;
 
+/// Maximum concurrent VCore slots tracked for lock-free per-VCore executors & direct net channels.
+pub const MAX_VCORE_SLOTS: usize = 8;
+
 /// Global per-domain runtime state initialized once by `#[cairn::main]`.
 pub struct RuntimeState {
     pub sys: SystemRing,
     pub proc: Option<ProcClient>,
-    /// Optional direct SPSC channel to `net-svc` (mapped by supervisor via `OP_RING_CREATE`
-    /// with 32 KiB slab slots, bypassing `init`'s `proc_host` proxy completely).
-    pub net_direct: Option<NetServiceClient>,
     /// True when the bootstrap peer ring belongs to an external service (e.g. `fb-svc`)
     /// rather than a `cairn.proc.v1` supervisor channel.
     pub proc_ring_is_external: bool,
@@ -66,7 +69,6 @@ impl RuntimeState {
     fn new(
         sys: SystemRing,
         proc: Option<ProcClient>,
-        net_direct: Option<NetServiceClient>,
         proc_ring_is_external: bool,
         active_bitmap: &'static ActiveBitmap,
         kmsg_map_va: u64,
@@ -75,7 +77,6 @@ impl RuntimeState {
         Self {
             sys,
             proc,
-            net_direct,
             proc_ring_is_external,
             active_bitmap,
             next_ud: 5,
@@ -399,6 +400,290 @@ fn try_with_runtime_bounded<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> Option
     None
 }
 
+struct VCoreStackRange {
+    base: AtomicUsize,
+    end: AtomicUsize,
+}
+
+impl VCoreStackRange {
+    const fn empty() -> Self {
+        Self {
+            base: AtomicUsize::new(0),
+            end: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Lock-free stack-range table identifying spawned worker VCores (`slots 1..MAX_VCORE_SLOTS`);
+/// slot `0` is always the domain's primary VCore.
+static VCORE_STACKS: [VCoreStackRange; MAX_VCORE_SLOTS] = [
+    VCoreStackRange::empty(),
+    VCoreStackRange::empty(),
+    VCoreStackRange::empty(),
+    VCoreStackRange::empty(),
+    VCoreStackRange::empty(),
+    VCoreStackRange::empty(),
+    VCoreStackRange::empty(),
+    VCoreStackRange::empty(),
+];
+
+/// Registers a spawned worker VCore's stack range `[stack_base, stack_base + stack_len)` so
+/// [`current_vcore_slot`] identifies that worker in ~3 ns with zero syscalls.
+pub(crate) fn register_vcore_stack(stack_base: usize, stack_len: usize) -> usize {
+    let end = stack_base.saturating_add(stack_len);
+    for (slot, entry) in VCORE_STACKS.iter().enumerate().skip(1) {
+        if entry
+            .base
+            .compare_exchange(0, stack_base, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            entry.end.store(end, Ordering::Release);
+            return slot;
+        }
+    }
+    0
+}
+
+/// Unregisters a reclaimed worker VCore's stack range.
+pub(crate) fn unregister_vcore_stack(stack_base: usize) {
+    if stack_base == 0 {
+        return;
+    }
+    for entry in VCORE_STACKS.iter().skip(1) {
+        if entry.base.load(Ordering::Acquire) == stack_base {
+            entry.end.store(0, Ordering::Release);
+            entry.base.store(0, Ordering::Release);
+            return;
+        }
+    }
+}
+
+/// Returns the calling VCore's slot index (`0` for the primary VCore, `1..MAX_VCORE_SLOTS`
+/// for spawned SMP worker VCores). Always returns `0` on host unit tests.
+#[inline]
+pub fn current_vcore_slot() -> usize {
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+    #[cfg(target_os = "none")]
+    {
+        let sp_probe = 0usize;
+        let sp = (&sp_probe as *const usize) as usize;
+        for (slot, entry) in VCORE_STACKS.iter().enumerate().skip(1) {
+            let base = entry.base.load(Ordering::Acquire);
+            if base != 0 && sp >= base && sp < entry.end.load(Ordering::Acquire) {
+                return slot;
+            }
+        }
+        0
+    }
+}
+
+/// Lazy [`SysRingOps`] adapter used by decoupled per-VCore `NetServiceClient` channels so
+/// hot-path zero-trap SPSC RPCs NEVER touch `GLOBAL_RT`'s lock.
+pub struct OnDemandSysRing;
+
+impl SysRingOps for OnDemandSysRing {
+    #[inline]
+    fn drain_cq_discard(&mut self) {
+        // Hot-path no-op: slow-path doorbell/wait calls drain their own CQ entries.
+    }
+
+    #[inline]
+    fn ring_doorbell(&mut self, doorbell: CapId, user_data: u64) {
+        let _ = with_runtime(|rt| {
+            if rt.sys.push_doorbell_ring(doorbell, user_data).is_ok() {
+                let _ = rt.sys.submit();
+                let _ = rt.sys.drain_cq(|_| {});
+            }
+        });
+    }
+
+    #[inline]
+    fn yield_vcore(&mut self) {
+        #[cfg(target_os = "none")]
+        {
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+        }
+    }
+
+    #[inline]
+    fn wait_any_self(&mut self, timeout_ns: u64, user_data: u64) {
+        let _ = with_runtime(|rt| {
+            let _ = rt.sys.drain_cq(|_| {});
+            let _ = rt.sys.wait_any(
+                [CapId::SELF_SYSTEM_RING, CapId::INVALID, CapId::INVALID],
+                timeout_ns,
+                user_data,
+            );
+        });
+    }
+}
+
+struct NetChannelSlot {
+    initialized: AtomicBool,
+    locked: AtomicBool,
+    readiness_va: AtomicUsize,
+    client: UnsafeCell<Option<NetServiceClient>>,
+}
+
+// SAFETY: Access to `client` is serialized by per-slot `locked` spinlock; `readiness_va` points
+// to a kernel-mapped shared `NetReadinessPage` valid for the lifetime of the domain.
+unsafe impl Sync for NetChannelSlot {}
+
+impl NetChannelSlot {
+    const fn empty() -> Self {
+        Self {
+            initialized: AtomicBool::new(false),
+            locked: AtomicBool::new(false),
+            readiness_va: AtomicUsize::new(0),
+            client: UnsafeCell::new(None),
+        }
+    }
+
+    #[inline]
+    fn install(&self, client: NetServiceClient) {
+        let rva = client.readiness_ptr().map(|p| p as usize).unwrap_or(0);
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        unsafe {
+            *self.client.get() = Some(client);
+        }
+        self.readiness_va.store(rva, Ordering::Release);
+        self.initialized.store(true, Ordering::Release);
+        self.locked.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    fn with_client<R>(&self, f: impl FnOnce(&mut NetServiceClient, &mut OnDemandSysRing) -> R) -> Option<R> {
+        if !self.initialized.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut spins = 0u32;
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            if spins < RT_LOCK_SPIN_ITERS {
+                core::hint::spin_loop();
+                spins += 1;
+            } else {
+                spins = 0;
+                #[cfg(target_os = "none")]
+                let _ = ring_enter(enter_flags::YIELD, 0, 0);
+            }
+        }
+        struct SlotGuard<'a>(&'a AtomicBool);
+        impl Drop for SlotGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = SlotGuard(&self.locked);
+        // SAFETY: `self.locked` guarantees exclusive mutable access to `self.client`.
+        let slot = unsafe { &mut *self.client.get() };
+        let mut sys = OnDemandSysRing;
+        slot.as_mut().map(|cli| f(cli, &mut sys))
+    }
+}
+
+static NET_CHANNELS: [NetChannelSlot; MAX_VCORE_SLOTS] = [
+    NetChannelSlot::empty(),
+    NetChannelSlot::empty(),
+    NetChannelSlot::empty(),
+    NetChannelSlot::empty(),
+    NetChannelSlot::empty(),
+    NetChannelSlot::empty(),
+    NetChannelSlot::empty(),
+    NetChannelSlot::empty(),
+];
+
+/// Runs `f` against this VCore's dedicated direct `net-svc` channel (falling back to slot 0),
+/// completely decoupled from `GLOBAL_RT`'s lock so SMP workers run lock-free in parallel.
+#[inline]
+pub fn with_net_direct<R>(
+    f: impl FnOnce(&mut NetServiceClient, &mut OnDemandSysRing) -> R,
+) -> Option<R> {
+    let slot = current_vcore_slot();
+    if slot > 0 && NET_CHANNELS[slot].initialized.load(Ordering::Acquire) {
+        return NET_CHANNELS[slot].with_client(f);
+    }
+    NET_CHANNELS[0].with_client(f)
+}
+
+/// Lock-free (~2 ns L1 cache) lookup of the shared [`NetReadinessPage`] for the calling VCore.
+#[inline]
+pub fn net_readiness() -> Option<&'static NetReadinessPage> {
+    let slot = current_vcore_slot();
+    let va = if slot > 0 {
+        let v = NET_CHANNELS[slot].readiness_va.load(Ordering::Acquire);
+        if v != 0 {
+            v
+        } else {
+            NET_CHANNELS[0].readiness_va.load(Ordering::Acquire)
+        }
+    } else {
+        NET_CHANNELS[0].readiness_va.load(Ordering::Acquire)
+    };
+    if va == 0 {
+        return None;
+    }
+    // SAFETY: `readiness_va` points to a valid `NetReadinessPage` in the direct `net-svc` slab.
+    let page = unsafe { &*(va as *const NetReadinessPage) };
+    if page.is_valid() { Some(page) } else { None }
+}
+
+/// Opens a dedicated direct 32 KiB `net-svc` SPSC ring + shared [`NetReadinessPage`] for the
+/// calling worker VCore so it performs network I/O with zero contention against VCore 0 or
+/// `GLOBAL_RT`. Safe to call multiple times (idempotent per VCore slot).
+pub fn open_vcore_net_channel() -> Result<()> {
+    let slot = current_vcore_slot();
+    if NET_CHANNELS[slot].initialized.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let target_va = NET_CLIENT_CHILD_VA + (slot as u64) * NET_CLIENT_CHILD_STRIDE;
+    let (db_cap, slab_slot, slab_gen, slot_size, ring_len) = try_with_runtime(|rt| {
+        let proc = rt
+            .proc
+            .as_mut()
+            .ok_or(Error::NotAvailable("proc channel"))?;
+        Ok(proc.net_open_channel(&mut rt.sys, target_va)?)
+    })?;
+    if slot_size == 0 || ring_len < 2 || !ring_len.is_power_of_two() {
+        return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
+    }
+    let base_va = target_va as usize;
+    let slot_count = if slot_size <= 4096 { 16 } else { 8 };
+    let prod_ptr =
+        NonNull::new(base_va as *mut ProducerControl).ok_or(Error::Errno(cairn_abi::errno::ERR_INVAL))?;
+    let cons_ptr = NonNull::new((base_va + PAGE_SIZE) as *mut ConsumerControl)
+        .ok_or(Error::Errno(cairn_abi::errno::ERR_INVAL))?;
+    let sq_ptr =
+        NonNull::new((base_va + 64) as *mut Sqe).ok_or(Error::Errno(cairn_abi::errno::ERR_INVAL))?;
+    let cq_ptr = NonNull::new((base_va + PAGE_SIZE + 64) as *mut Cqe)
+        .ok_or(Error::Errno(cairn_abi::errno::ERR_INVAL))?;
+    let ring = unsafe { RingProducer::new(prod_ptr, cons_ptr, sq_ptr, ring_len, cq_ptr, ring_len) };
+    let slab = unsafe {
+        SlabView::new(
+            (base_va + 2 * PAGE_SIZE) as *mut u8,
+            slab_slot,
+            slab_gen,
+            slot_size,
+            slot_count,
+        )
+    };
+    NET_CHANNELS[slot].install(NetServiceClient::new(ring, slab, db_cap));
+    Ok(())
+}
+
 /// Execute a fallible closure with exclusive access to [`RuntimeState`].
 pub fn try_with_runtime<R>(f: impl FnOnce(&mut RuntimeState) -> Result<R>) -> Result<R> {
     match with_runtime(f) {
@@ -515,6 +800,11 @@ where
         }
     }
 
+    // Install primary direct `net-svc` channel into decoupled slot 0 before user `main()`.
+    if let Some(net_cli) = net_direct {
+        NET_CHANNELS[0].install(net_cli);
+    }
+
     // Install global runtime before entering user `main()`.
     {
         let _guard = acquire_runtime_lock();
@@ -523,7 +813,6 @@ where
             *GLOBAL_RT.cell.get() = Some(RuntimeState::new(
                 sys,
                 proc,
-                net_direct,
                 proc_ring_is_external,
                 active_bitmap,
                 kmsg_map_va,

@@ -205,6 +205,12 @@ pub mod proc_op {
     ///
     /// Completion: `Cqe::slab(ud, stdout_len, 0, slab_slot, slab_gen, PROC_DATA_SLOT_IDX, exit_code as u32)`.
     pub const PROC_SPAWN: u16 = 30;
+
+    /// Open an additional direct 32 KiB `net-svc` SPSC client channel mapped into the calling
+    /// child domain at `args[0] = target_va` (for lock-free per-VCore worker networking).
+    ///
+    /// Completion: `Cqe { result: child_db_cap, aux32: slab_slot | (slab_gen << 16), aux64: (slot_size << 32) | ring_len }`.
+    pub const NET_OPEN_CHANNEL: u16 = 31;
 }
 
 /// Borrowed summary header for one [`proc_op::STORE_QUERY`] object record.

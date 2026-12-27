@@ -9,11 +9,12 @@
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 use core::mem::size_of;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use cairn_abi::{CapId, RingProducer, Sqe, errno};
 use cairn_rt::{SlabView, SystemRing};
 
-use crate::rpc::RpcClient;
+use crate::rpc::{RpcClient, SysRingOps};
 
 /// Completion marker emitted via `OP_NOP` by `net-svc` after cleanly shutting down
 /// its VirtIO-PCI NIC and unmapping its hardware IOMMU DMA region on [`net_op::SHUTDOWN`].
@@ -40,16 +41,123 @@ pub const HTTP_FLAG_TLS: u64 = 1 << 0;
 pub const HTTP_FLAG_INSECURE: u64 = 1 << 1;
 
 /// Maximum concurrent direct client domains attached to `net-svc` alongside the supervisor ring.
-pub const MAX_NET_CLIENTS: usize = 4;
+pub const MAX_NET_CLIENTS: usize = 8;
 
-/// Base IPC group ID allocated to direct `net-svc` client channels (`40..44`).
+/// Base IPC group ID allocated to direct `net-svc` client channels (`40..48`).
 pub const NET_CLIENT_IPC_GROUP_BASE: u32 = 40;
 
 /// High-throughput `BufferSlab` slot size (32 KiB x 8 slots = 256 KiB) for direct `net-svc` rings.
 pub const NET_CLIENT_SLAB_SLOT_SIZE: u32 = 32 * 1024;
 
-/// Default child-domain virtual address where `init` maps a direct `net-svc` client ring + slab.
+/// Default child-domain virtual address where `init` maps the primary direct `net-svc` client ring.
 pub const NET_CLIENT_CHILD_VA: u64 = 0x0000_0000_0C00_0000;
+
+/// Virtual address stride per direct `net-svc` channel mapped into a child domain (512 KiB).
+pub const NET_CLIENT_CHILD_STRIDE: u64 = 0x0008_0000;
+
+/// Magic word identifying an initialized shared [`NetReadinessPage`] inside the reserved
+/// last slot (`slot_count - 1`) of a direct `net-svc` client `BufferSlab`.
+pub const NET_READINESS_MAGIC: u32 = 0x4E52_4459; // "NRDY"
+
+/// Number of `AtomicU64` words in [`NetReadinessPage::rx_ready`] (`16 * 64 = 1,024` connections).
+pub const NET_READINESS_WORDS: usize = 16;
+
+/// Shared lock-free socket readiness bitmap placed in the last `BufferSlab` slot
+/// (`slot_count - 1`) of every direct `net-svc` client ring.
+///
+/// Allows clients (`cairn::task::io`) to test readiness of up to 1,024 sockets in L1 cache
+/// (~2 ns, zero IPCs) and park at 0% CPU via Dekker `client_waiting` + `OP_WAIT_ANY`.
+#[repr(C, align(64))]
+pub struct NetReadinessPage {
+    pub magic: AtomicU32,
+    /// Client writes `1` before Dekker re-check + `OP_WAIT_ANY`; `net-svc` clears on doorbell wake.
+    pub client_waiting: AtomicU32,
+    /// Monotonic counter incremented whenever a listener receives a new incoming connection.
+    pub accept_epoch: AtomicU64,
+    /// Current count of established connections waiting for `TCP_ACCEPT`.
+    pub accept_pending: AtomicU32,
+    pub _pad0: [u32; 11],
+    /// Bit `conn_id` is set while `conn_id` has unread RX bytes or has reached EOF.
+    pub rx_ready: [AtomicU64; NET_READINESS_WORDS],
+}
+
+const _: () = {
+    assert!(size_of::<NetReadinessPage>() <= 4096);
+};
+
+impl NetReadinessPage {
+    /// Initializes a zeroed slab slot as a live [`NetReadinessPage`] (server side).
+    #[inline]
+    pub fn init(&self) {
+        self.client_waiting.store(0, Ordering::Relaxed);
+        self.accept_epoch.store(0, Ordering::Relaxed);
+        self.accept_pending.store(0, Ordering::Relaxed);
+        for w in &self.rx_ready {
+            w.store(0, Ordering::Relaxed);
+        }
+        self.magic.store(NET_READINESS_MAGIC, Ordering::Release);
+    }
+
+    /// Publishes updated RX readiness words and accept count (server side).
+    /// Returns `true` if the client was armed in `client_waiting` and needs a doorbell wakeup.
+    #[inline]
+    pub fn publish_and_needs_wake(&self, rx_words: &[u64; NET_READINESS_WORDS], accept_pending: u32) -> bool {
+        let mut any_ready = accept_pending > 0;
+        for (dst, &val) in self.rx_ready.iter().zip(rx_words.iter()) {
+            dst.store(val, Ordering::Release);
+            if val != 0 {
+                any_ready = true;
+            }
+        }
+        let prev_accept = self.accept_pending.swap(accept_pending, Ordering::Release);
+        if accept_pending > prev_accept {
+            self.accept_epoch.fetch_add(1, Ordering::Release);
+        }
+        if !any_ready {
+            return false;
+        }
+        fence(Ordering::SeqCst);
+        self.client_waiting.swap(0, Ordering::SeqCst) != 0
+    }
+
+    /// Returns `true` if `magic == NET_READINESS_MAGIC`.
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.magic.load(Ordering::Acquire) == NET_READINESS_MAGIC
+    }
+
+    /// Lock-free L1-cache check (~2 ns, zero IPCs) whether `conn_id` has RX data or EOF ready.
+    /// Conservatively returns `true` for `conn_id >= 1024`.
+    #[inline]
+    pub fn is_rx_ready(&self, conn_id: u32) -> bool {
+        let word = (conn_id as usize) / 64;
+        if word >= NET_READINESS_WORDS {
+            return true;
+        }
+        let mask = 1u64 << ((conn_id as usize) % 64);
+        (self.rx_ready[word].load(Ordering::Acquire) & mask) != 0
+    }
+
+    /// Lock-free L1-cache check (~2 ns, zero IPCs) whether any listener has a pending accept.
+    #[inline]
+    pub fn is_accept_ready(&self) -> bool {
+        self.accept_pending.load(Ordering::Acquire) > 0
+    }
+
+    /// Arms `client_waiting = 1` with a SeqCst fence so the caller can perform a Dekker
+    /// re-check of `is_rx_ready` / `is_accept_ready` before parking in `OP_WAIT_ANY`.
+    #[inline]
+    pub fn arm_wait(&self) {
+        self.client_waiting.store(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+    }
+
+    /// Disarms `client_waiting` after waking up.
+    #[inline]
+    pub fn disarm_wait(&self) {
+        self.client_waiting.store(0, Ordering::Release);
+    }
+}
 
 /// High-bit tag applied to `OP_DOORBELL_RING` `user_data` values submitted on the
 /// client's `SystemRing` so they remain distinct from caller-issued opcodes.
@@ -287,6 +395,32 @@ impl NetServiceClient {
         }
     }
 
+    /// Returns a reference to the shared lock-free [`NetReadinessPage`] mapped in the
+    /// reserved last `BufferSlab` slot (`slot_count - 1`), if initialized by `net-svc`.
+    #[inline]
+    pub fn readiness(&self) -> Option<&NetReadinessPage> {
+        let count = self.rpc.slab().slot_count();
+        if count < 2 || (self.rpc.slab().slot_size() as usize) < size_of::<NetReadinessPage>() {
+            return None;
+        }
+        let slice = self
+            .rpc
+            .slab()
+            .slot_slice(count - 1, 0, size_of::<NetReadinessPage>() as u32)?;
+        // SAFETY: `BufferSlab` slots are page-aligned (>= 4096 bytes) and `NetReadinessPage`
+        // contains only atomic fields with 64-byte alignment; `is_valid()` verifies initialization.
+        let page = unsafe { &*(slice.as_ptr() as *const NetReadinessPage) };
+        if page.is_valid() { Some(page) } else { None }
+    }
+
+    /// Returns a raw pointer to the shared [`NetReadinessPage`] (valid for the lifetime of the
+    /// mapped direct client ring) so async executors can test socket readiness lock-free in L1
+    /// cache without acquiring any client RPC lock.
+    #[inline]
+    pub fn readiness_ptr(&self) -> Option<*const NetReadinessPage> {
+        self.readiness().map(|p| p as *const NetReadinessPage)
+    }
+
     /// Queries NIC configuration, IPv4 parameters, link state, and hardware IOMMU kind.
     pub fn info(&mut self, sys: &mut SystemRing) -> Result<NetInfo, i64> {
         if self
@@ -359,9 +493,9 @@ impl NetServiceClient {
     /// Resolves `hostname` to an IPv4 address via `net-svc` (RFC 1035 DNS over UDP port 53).
     ///
     /// Pass `dns_server = None` to use the service's default DNS forwarder (`10.0.2.3`).
-    pub fn dns_resolve(
+    pub fn dns_resolve<S: SysRingOps + ?Sized>(
         &mut self,
-        sys: &mut SystemRing,
+        sys: &mut S,
         hostname: &str,
         dns_server: Option<[u8; 4]>,
     ) -> Result<[u8; 4], i64> {
@@ -596,7 +730,7 @@ impl NetServiceClient {
     }
 
     /// Registers `port` on `net-svc` to passively accept incoming TCP connections.
-    pub fn tcp_listen(&mut self, sys: &mut SystemRing, port: u16) -> Result<(), i64> {
+    pub fn tcp_listen<S: SysRingOps + ?Sized>(&mut self, sys: &mut S, port: u16) -> Result<(), i64> {
         let ud = self.rpc.next_user_data();
         let cqe = self.rpc.submit_sqe(
             sys,
@@ -616,9 +750,9 @@ impl NetServiceClient {
 
     /// Accepts an established incoming TCP connection on `port`, returning `Ok(None)` if no
     /// connection is ready (`ERR_AGAIN`).
-    pub fn tcp_accept(
+    pub fn tcp_accept<S: SysRingOps + ?Sized>(
         &mut self,
-        sys: &mut SystemRing,
+        sys: &mut S,
         port: u16,
         max_polls: u32,
     ) -> Result<Option<TcpAccepted>, i64> {
@@ -646,9 +780,9 @@ impl NetServiceClient {
     }
 
     /// Opens an outbound TCP connection to `(dst_ip, dst_port)` and returns its `conn_id`.
-    pub fn tcp_connect(
+    pub fn tcp_connect<S: SysRingOps + ?Sized>(
         &mut self,
-        sys: &mut SystemRing,
+        sys: &mut S,
         dst_ip: [u8; 4],
         dst_port: u16,
         max_polls: u32,
@@ -676,9 +810,9 @@ impl NetServiceClient {
     }
 
     /// Sends `data` over TCP connection `conn_id` (chunked automatically to shared slab slot size).
-    pub fn tcp_send(
+    pub fn tcp_send<S: SysRingOps + ?Sized>(
         &mut self,
-        sys: &mut SystemRing,
+        sys: &mut S,
         conn_id: u32,
         data: &[u8],
     ) -> Result<usize, i64> {
@@ -726,9 +860,9 @@ impl NetServiceClient {
     ///
     /// Returns `Ok(0)` on clean peer EOF, or `Err(ERR_AGAIN)` / `Err(ERR_TIMEOUT)` when no
     /// data arrived within `max_polls`.
-    pub fn tcp_recv(
+    pub fn tcp_recv<S: SysRingOps + ?Sized>(
         &mut self,
-        sys: &mut SystemRing,
+        sys: &mut S,
         conn_id: u32,
         max_polls: u32,
         out: &mut [u8],
@@ -774,7 +908,7 @@ impl NetServiceClient {
     }
 
     /// Initiates a clean TCP close on `conn_id`.
-    pub fn tcp_close(&mut self, sys: &mut SystemRing, conn_id: u32) -> Result<(), i64> {
+    pub fn tcp_close<S: SysRingOps + ?Sized>(&mut self, sys: &mut S, conn_id: u32) -> Result<(), i64> {
         let ud = self.rpc.next_user_data();
         let cqe = self.rpc.submit_sqe(
             sys,
@@ -793,9 +927,9 @@ impl NetServiceClient {
     }
 
     /// Sends a UDP datagram from `src_port` to `(dst_ip, dst_port)`.
-    pub fn udp_send(
+    pub fn udp_send<S: SysRingOps + ?Sized>(
         &mut self,
-        sys: &mut SystemRing,
+        sys: &mut S,
         dst_ip: [u8; 4],
         dst_port: u16,
         src_port: u16,
@@ -835,9 +969,9 @@ impl NetServiceClient {
     ///
     /// Returns `Ok(Some((src_ip, src_port, payload_len)))` on arrival, or `Ok(None)` when
     /// no datagram is pending (`ERR_AGAIN`).
-    pub fn udp_recv(
+    pub fn udp_recv<S: SysRingOps + ?Sized>(
         &mut self,
-        sys: &mut SystemRing,
+        sys: &mut S,
         local_port: u16,
         max_polls: u32,
         out: &mut [u8],

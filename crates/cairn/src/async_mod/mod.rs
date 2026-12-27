@@ -24,3 +24,4 @@ pub use executor::{
     JoinHandle, Sleep, TaskId, WaitCap, YieldNow, block_on, sleep_ms, sleep_ns, spawn, wait_cap,
     yield_now,
 };
+pub use io::{AsyncBufReader, AsyncTcpListener, AsyncTcpStream};

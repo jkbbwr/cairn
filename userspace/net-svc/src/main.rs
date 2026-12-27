@@ -29,8 +29,8 @@ use cairn_std::DemandZeroHeap;
 use cairn_svc::{
     DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, HTTP_FLAG_INSECURE, HTTP_FLAG_TLS,
     MAX_NET_CLIENTS, NET_CLIENT_IPC_GROUP_BASE, NET_CLIENT_SLAB_SLOT_SIZE, NET_INFO_SIZE,
-    NET_SVC_SHUTDOWN_MARKER, NetInfo, RpcServer, SVC_OP_DESCRIBE, ServerAction, TextWriter,
-    UDP_RECV_HEADER_SIZE, UdpRecvHeader, net_op,
+    NET_SVC_SHUTDOWN_MARKER, NetInfo, NetReadinessPage, RpcServer, SVC_OP_DESCRIBE, ServerAction,
+    TextWriter, UDP_RECV_HEADER_SIZE, UdpRecvHeader, net_op,
 };
 
 #[global_allocator]
@@ -43,7 +43,8 @@ const CLIENT_RING_BASE_VA: u64 = 0x0000_0000_0D00_0000;
 const CLIENT_RING_STRIDE: u64 = 0x0010_0000; // 1 MiB per client ring+slab slot
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
 const HEAP_SIZE_BYTES: usize = 8 * 1024 * 1024;
-const SERVER_MULTI_SPIN_ITERS: u32 = 4096;
+const SERVER_MULTI_SPIN_ITERS: u32 = 2048;
+const NET_IRQ_WATCH_IDX: u64 = 2;
 
 const DEFAULT_NET_POLLS: usize = 4096;
 const SYS_UD_DOORBELL_BASE: u64 = 0x9E00_0000_0000_0000;
@@ -246,6 +247,47 @@ struct NetClientSlot {
     map_len: u64,
     db_cap: CapId,
     group_id: u32,
+    readiness_va: u64,
+}
+
+impl NetClientSlot {
+    #[inline]
+    fn readiness(&self) -> Option<&NetReadinessPage> {
+        if self.readiness_va == 0 {
+            return None;
+        }
+        // SAFETY: `readiness_va` points to the reserved last page-aligned slab slot mapped RW
+        // for the lifetime of this `NetClientSlot`.
+        Some(unsafe { &*(self.readiness_va as *const NetReadinessPage) })
+    }
+}
+
+fn publish_readiness_to_clients(
+    st: &mut NetState,
+    clients: &mut [Option<NetClientSlot>; MAX_NET_CLIENTS],
+    sys: &mut SystemRing,
+) {
+    let Some(net) = st.stack.as_mut() else {
+        return;
+    };
+    if !net.take_readiness_dirty() {
+        return;
+    }
+    let rx_words = *net.tcp_rx_ready_words();
+    let accept_pending = net.tcp_accept_pending();
+    for client in clients.iter().flatten() {
+        if let Some(page) = client.readiness()
+            && page.publish_and_needs_wake(&rx_words, accept_pending)
+            && client.db_cap != CapId::INVALID
+        {
+            let _ = sys.submit_sync(Sqe {
+                opcode: opcode::OP_DOORBELL_RING,
+                cap_or_grant: client.db_cap.raw(),
+                user_data: bump_ud(&mut st.next_ud),
+                ..Sqe::default()
+            });
+        }
+    }
 }
 
 struct NetState {
@@ -352,6 +394,19 @@ fn attach_direct_client(
             slot_count,
         )
     };
+    let readiness_va = if slot_count >= 2
+        && (actual_slot_size as usize) >= core::mem::size_of::<NetReadinessPage>()
+    {
+        let va = base_va + 2 * PAGE_SIZE as u64 + ((slot_count - 1) as u64) * (actual_slot_size as u64);
+        let page = unsafe { &*(va as *const NetReadinessPage) };
+        page.init();
+        if let Some(net) = st.stack.as_ref() {
+            let _ = page.publish_and_needs_wake(net.tcp_rx_ready_words(), net.tcp_accept_pending());
+        }
+        va
+    } else {
+        0
+    };
     let srv = RpcServer::new(peer, slab, db_cap, 1)
         .with_doorbell_tag(SYS_UD_DOORBELL_BASE | (((slot_idx as u64) + 1) << 40));
 
@@ -361,6 +416,7 @@ fn attach_direct_client(
         map_len,
         db_cap,
         group_id,
+        readiness_va,
     });
     Ok((slot_idx as u32, group_id))
 }
@@ -501,6 +557,38 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         net.set_monotonic_ms(now_ms);
     }
 
+    #[allow(unused_mut)]
+    let mut irq_cap: Option<CapId> = None;
+    if let Some(net) = stack.as_mut() {
+        net.device().set_rx_interrupts(false);
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        {
+            let hw_irq = net.device().irq_line();
+            if hw_irq != 0 {
+                if let Ok(claim) = sys.submit_sync(Sqe {
+                    opcode: opcode::OP_IRQ_CLAIM,
+                    user_data: bump_ud(&mut next_ud),
+                    args: [hw_irq as u64, 0, 0, 0],
+                    ..Sqe::default()
+                }) && claim.result >= 0
+                {
+                    let cap = CapId(claim.result as u32);
+                    if let Ok(watch) = sys.submit_sync(Sqe {
+                        opcode: opcode::OP_WATCH_ADD,
+                        cap_or_grant: cap.raw(),
+                        user_data: bump_ud(&mut next_ud),
+                        args: [NET_IRQ_WATCH_IDX, 0, 0, 0],
+                        ..Sqe::default()
+                    }) && watch.result >= 0
+                    {
+                        let _ = net.device().ack_isr();
+                        irq_cap = Some(cap);
+                    }
+                }
+            }
+        }
+    }
+
     let mut state = NetState {
         stack,
         vdso_va,
@@ -510,7 +598,8 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         last_http_id: 0,
         last_http_body: Vec::new(),
     };
-    let mut clients: [Option<NetClientSlot>; MAX_NET_CLIENTS] = [None, None, None, None];
+    let mut clients: [Option<NetClientSlot>; MAX_NET_CLIENTS] =
+        core::array::from_fn(|_| None);
 
     fn dispatch_net_sqe(
         st: &mut NetState,
@@ -1144,16 +1233,38 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             }
         }
 
-    // Multi-ring Dekker event loop serving both the supervisor ring and up to 4 direct client rings.
+    // Multi-ring Dekker + NAPI IRQ event loop serving both the supervisor ring and direct clients.
     'service: loop {
-        server.drain_wakeups(&mut sys, active_bitmap, |_| {});
+        let mut irq_fired = false;
+        server.drain_wakeups(&mut sys, active_bitmap, |watch_idx| {
+            if watch_idx == NET_IRQ_WATCH_IDX as usize {
+                irq_fired = true;
+            }
+        });
         for client in clients.iter_mut().flatten() {
             client.server.peer_mut().clear_notify_on_empty();
         }
         sync_stack_clock(&mut state, &mut sys);
         if let Some(net) = state.stack.as_mut() {
+            if irq_cap.is_some() {
+                // Suppress NIC interrupts while actively draining (NAPI mode).
+                net.device().set_rx_interrupts(false);
+            }
             let _ = net.poll_drain(32);
+            if irq_fired {
+                // Deassert level-triggered PCI INTx before unmasking via OP_IRQ_ACK.
+                let _ = net.device().ack_isr();
+                if let Some(cap) = irq_cap {
+                    let _ = sys.submit_sync(Sqe {
+                        opcode: opcode::OP_IRQ_ACK,
+                        cap_or_grant: cap.raw(),
+                        user_data: bump_ud(&mut state.next_ud),
+                        ..Sqe::default()
+                    });
+                }
+            }
         }
+        publish_readiness_to_clients(&mut state, &mut clients, &mut sys);
 
         let mut did_work = false;
 
@@ -1214,16 +1325,42 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     };
                     client.server.push_cqe_retry(reply);
                 }
+                // Publish updated readiness bits BEFORE committing CQEs so clients observe
+                // fresh L1 readiness immediately upon receiving their CQE (zero stale bits).
+                if let Some(net) = state.stack.as_mut()
+                    && net.take_readiness_dirty()
+                {
+                    let rx_words = *net.tcp_rx_ready_words();
+                    let accept_pending = net.tcp_accept_pending();
+                    if let Some(page) = client.readiness() {
+                        let _ = page.publish_and_needs_wake(&rx_words, accept_pending);
+                    }
+                    for other in clients.iter().flatten() {
+                        if let Some(page) = other.readiness()
+                            && page.publish_and_needs_wake(&rx_words, accept_pending)
+                            && other.db_cap != CapId::INVALID
+                        {
+                            let _ = sys.submit_sync(Sqe {
+                                opcode: opcode::OP_DOORBELL_RING,
+                                cap_or_grant: other.db_cap.raw(),
+                                user_data: bump_ud(&mut state.next_ud),
+                                ..Sqe::default()
+                            });
+                        }
+                    }
+                }
                 client.server.commit_and_notify(&mut sys);
             }
             clients[idx] = Some(client);
         }
 
+        publish_readiness_to_clients(&mut state, &mut clients, &mut sys);
+
         if did_work {
             continue;
         }
 
-        // Warm user-space spin across supervisor + active client rings (~25 us) while
+        // Warm user-space spin across supervisor + active client rings (~12 us) while
         // periodically draining VirtIO-net RX so SLIRP bursts don't park/wake mid-request.
         let mut woke = false;
         for spin in 0..SERVER_MULTI_SPIN_ITERS {
@@ -1240,9 +1377,13 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             if woke {
                 break;
             }
-            if (spin & 511) == 511 {
+            if (spin & 255) == 255 {
                 if let Some(net) = state.stack.as_mut() {
-                    let _ = net.poll_drain(32);
+                    if net.poll_drain(32).unwrap_or(0) > 0 {
+                        publish_readiness_to_clients(&mut state, &mut clients, &mut sys);
+                        woke = true;
+                        break;
+                    }
                 }
             }
             core::hint::spin_loop();
@@ -1251,7 +1392,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             continue;
         }
 
-        // Arm Dekker SQ_NOTIFY_ON_EMPTY across supervisor and all active clients before parking.
+        // Arm Dekker SQ_NOTIFY_ON_EMPTY across supervisor, all active clients, and NIC RX IRQ.
         let mut all_empty = server.peer_mut().arm_notify_and_check_empty();
         if all_empty {
             for client in clients.iter_mut().flatten() {
@@ -1261,8 +1402,30 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 }
             }
         }
+        if all_empty {
+            if let (Some(_cap), Some(net)) = (irq_cap, state.stack.as_ref()) {
+                net.device().set_rx_interrupts(true);
+                if net.device().has_rx_pending() {
+                    net.device().set_rx_interrupts(false);
+                    all_empty = false;
+                }
+            }
+        }
         if all_empty && !active_bitmap.any_pending(1) {
-            let _ = sys.wait(1, 0);
+            let has_clients = clients.iter().any(Option::is_some);
+            let park_deadline = if has_clients {
+                let horizon_ns = if irq_cap.is_some() {
+                    10_000_000u64 // 10 ms TCP RTO/TIME_WAIT safety horizon (IRQ wakes immediately)
+                } else {
+                    500_000u64 // 500 us poll fallback when NIC IRQ is not claimed
+                };
+                monotonic_ms(state.vdso_va, &mut sys, &mut state.next_ud)
+                    .map(|ms| ms.saturating_mul(1_000_000).saturating_add(horizon_ns))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let _ = sys.wait(1, park_deadline);
         }
     }
 

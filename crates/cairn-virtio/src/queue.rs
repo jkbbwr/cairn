@@ -20,6 +20,8 @@ pub const VIRTQ_DESC_F_NEXT: u16 = 1 << 0;
 pub const VIRTQ_DESC_F_WRITE: u16 = 1 << 1;
 /// Buffer contains a list of indirect buffer descriptors (`VIRTQ_DESC_F_INDIRECT`).
 pub const VIRTQ_DESC_F_INDIRECT: u16 = 1 << 2;
+/// Suppresses device-to-driver used-buffer interrupts (`VIRTQ_AVAIL_F_NO_INTERRUPT`, VirtIO 1.2 §2.7.6).
+pub const VIRTQ_AVAIL_F_NO_INTERRUPT: u16 = 1 << 0;
 
 /// Maximum poll iterations before timing out a synchronous virtqueue request.
 pub const MAX_IO_SPINS: usize = 10_000_000;
@@ -260,6 +262,31 @@ impl<const N: usize> SplitVirtqueue<N> {
     #[inline]
     pub fn set_next_avail_idx(&mut self, idx: u16) {
         self.next_avail_idx = idx;
+    }
+
+    /// Enables or suppresses VirtIO device-to-driver interrupts (`VIRTQ_AVAIL_F_NO_INTERRUPT`).
+    ///
+    /// # Safety
+    /// `self.avail` must point to a valid mapped available ring.
+    #[inline]
+    pub unsafe fn set_interrupts_enabled(&self, enabled: bool) {
+        let flags = if enabled { 0 } else { VIRTQ_AVAIL_F_NO_INTERRUPT };
+        unsafe {
+            ptr::write_volatile(ptr::addr_of_mut!((*self.avail).flags), flags);
+        }
+        dma_mb();
+    }
+
+    /// Returns `true` if the device has published at least one unconsumed used-ring entry
+    /// (without consuming it — suitable for Dekker re-checks after re-enabling interrupts).
+    ///
+    /// # Safety
+    /// `self.used` must point to a valid mapped used ring.
+    #[inline]
+    pub unsafe fn has_used(&self) -> bool {
+        dma_rmb();
+        let used_idx = unsafe { ptr::read_volatile(ptr::addr_of!((*self.used).idx)) };
+        used_idx != self.last_used_idx
     }
 
     /// Writes a single descriptor at table index `idx`.

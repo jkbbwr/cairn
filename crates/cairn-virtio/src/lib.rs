@@ -23,9 +23,9 @@ pub use pci::{
     find_virtio_pci_device, is_virtio_device_identity, query_virtio_caps,
 };
 pub use queue::{
-    DEFAULT_QUEUE_SIZE, MAX_IO_SPINS, SplitVirtqueue, VIRTQ_DESC_F_INDIRECT, VIRTQ_DESC_F_NEXT,
-    VIRTQ_DESC_F_WRITE, VirtqAvail, VirtqDesc, VirtqUsed, VirtqUsedElem, YIELD_EVERY_SPINS, dma_mb,
-    dma_rmb, dma_wmb,
+    DEFAULT_QUEUE_SIZE, MAX_IO_SPINS, SplitVirtqueue, VIRTQ_AVAIL_F_NO_INTERRUPT,
+    VIRTQ_DESC_F_INDIRECT, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE, VirtqAvail, VirtqDesc, VirtqUsed,
+    VirtqUsedElem, YIELD_EVERY_SPINS, dma_mb, dma_rmb, dma_wmb,
 };
 
 #[cfg(test)]

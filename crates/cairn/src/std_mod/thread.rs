@@ -31,6 +31,7 @@ struct ReapTicket {
 static DETACHED_REAP_QUEUE: Mutex<Vec<Arc<ReapTicket>>> = Mutex::new(Vec::new());
 
 fn reclaim_vcore_resources(vcore_cap: CapId, stack_mem_cap: CapId, stack_va: u64) {
+    crate::rt::unregister_vcore_stack(stack_va as usize);
     let _ = try_with_runtime(|rt| {
         if vcore_cap != CapId::INVALID {
             let ud = rt.alloc_ud();
@@ -308,6 +309,8 @@ where
                 return Err(e);
             }
         };
+
+        let _ = crate::rt::register_vcore_stack(stack_va as usize, THREAD_STACK_BYTES as usize);
 
         let shared = Arc::new(ThreadShared {
             state: AtomicU32::new(STATE_RUNNING),

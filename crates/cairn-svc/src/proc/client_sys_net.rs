@@ -338,6 +338,36 @@ impl ProcClient {
         }
     }
 
+    /// Requests the supervisor to attach a fresh direct 32 KiB `net-svc` SPSC ring + slab
+    /// mapped at `target_va` in the caller's `VSpace` (for lock-free multi-VCore networking).
+    ///
+    /// Returns `(doorbell_cap, slab_slot, slab_gen, slot_size, ring_len)`.
+    pub fn net_open_channel(
+        &mut self,
+        sys: &mut SystemRing,
+        target_va: u64,
+    ) -> Result<(CapId, u16, u16, u32, u32), i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: proc_op::NET_OPEN_CHANNEL,
+                user_data: ud,
+                args: [target_va, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        let db_cap = CapId(cqe.result as u32);
+        let slab_slot = (cqe.aux32 & 0xFFFF) as u16;
+        let slab_gen = (cqe.aux32 >> 16) as u16;
+        let slot_size = (cqe.aux64 >> 32) as u32;
+        let ring_len = (cqe.aux64 & 0xFFFF_FFFF) as u32;
+        Ok((db_cap, slab_slot, slab_gen, slot_size, ring_len))
+    }
+
     /// Sends a UDP datagram to `dst_ip:dst_port` from `src_port`.
     pub fn net_udp_send(
         &mut self,

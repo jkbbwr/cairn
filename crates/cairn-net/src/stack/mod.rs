@@ -64,6 +64,8 @@ pub struct NetStack<D: NetDevice> {
     tcp_index: BTreeMap<(u16, u32, u16), usize>,
     tcp_free_slots: Vec<usize>,
     tcp_accept_queue: VecDeque<(u16, usize)>,
+    tcp_rx_ready: [u64; 16],
+    tcp_readiness_dirty: bool,
 }
 
 impl<D: NetDevice> NetStack<D> {
@@ -106,6 +108,8 @@ impl<D: NetDevice> NetStack<D> {
             tcp_index: BTreeMap::new(),
             tcp_free_slots: Vec::new(),
             tcp_accept_queue: VecDeque::new(),
+            tcp_rx_ready: [0u64; 16],
+            tcp_readiness_dirty: false,
         }
     }
 

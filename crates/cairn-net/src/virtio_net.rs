@@ -430,6 +430,34 @@ impl VirtioNetDriver {
         self.transport.pci_dev_idx()
     }
 
+    /// Returns the platform hardware IRQ line for this NIC (`0` if unavailable).
+    #[inline]
+    pub fn irq_line(&self) -> u8 {
+        self.transport.irq_line()
+    }
+
+    /// Enables or suppresses VirtIO RX used-buffer interrupts (NAPI suppression).
+    #[inline]
+    pub fn set_rx_interrupts(&self, enabled: bool) {
+        unsafe {
+            self.rx_queue.set_interrupts_enabled(enabled);
+            // Keep TX interrupts permanently suppressed — TX descriptors are reclaimed lazily.
+            self.tx_queue.set_interrupts_enabled(false);
+        }
+    }
+
+    /// Non-consuming check whether at least one completed RX frame is waiting in the used ring.
+    #[inline]
+    pub fn has_rx_pending(&self) -> bool {
+        unsafe { self.rx_queue.has_used() }
+    }
+
+    /// Reads and clears the VirtIO-PCI ISR status register (deasserting level-triggered INTx).
+    #[inline]
+    pub fn ack_isr(&self) -> u8 {
+        unsafe { self.transport.read_isr_status().unwrap_or(0) }
+    }
+
     /// Resets the VirtIO device (`device_status = 0`) and unmaps its 64 KiB DMA region
     /// from the IOMMU (`OP_IOMMU_UNMAP`).
     pub fn shutdown_and_unmap(

@@ -10,8 +10,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use cairn_abi::{CapId, errno};
+use cairn_svc::NetReadinessPage;
 
 use crate::error::{Error, Result};
+use crate::rt::{MAX_VCORE_SLOTS, current_vcore_slot, net_readiness};
 
 /// Default `OP_WAIT_ANY` park horizon when waiting on capability events with no active timers.
 const DEFAULT_PARK_TIMEOUT_NS: u64 = 5_000_000; // 5 ms
@@ -54,12 +56,17 @@ pub(super) struct Executor {
     next_task_id: usize,
     next_timer_id: u64,
     next_cap_wait_id: u64,
+    next_net_wait_id: u64,
     root_queued: bool,
     ready_queue: VecDeque<TaskId>,
     tasks: BTreeMap<usize, TaskSlot>,
     pub(super) timers: BTreeMap<u64, TimerEntry>,
     pub(super) cap_waits: BTreeMap<u64, CapWaitEntry>,
     completed_cap_waits: BTreeMap<u64, Result<()>>,
+    /// Socket RX readiness waiters (`wait_id -> (conn_id, waker)`), backed by `NetReadinessPage`.
+    net_rx_waiters: BTreeMap<u64, (u32, Waker)>,
+    /// Listener accept readiness waiters (`wait_id -> waker`), backed by `NetReadinessPage`.
+    net_accept_waiters: BTreeMap<u64, Waker>,
     /// Rotating cursor across unique waiting capabilities so >3 concurrent `wait_cap` tasks never starve.
     cap_wait_cursor: usize,
     /// Virtual monotonic clock used only when running outside a live Cairn domain (e.g. host tests).
@@ -72,12 +79,15 @@ impl Executor {
             next_task_id: 1,
             next_timer_id: 1,
             next_cap_wait_id: 1,
+            next_net_wait_id: 1,
             root_queued: false,
             ready_queue: VecDeque::new(),
             tasks: BTreeMap::new(),
             timers: BTreeMap::new(),
             cap_waits: BTreeMap::new(),
             completed_cap_waits: BTreeMap::new(),
+            net_rx_waiters: BTreeMap::new(),
+            net_accept_waiters: BTreeMap::new(),
             cap_wait_cursor: 0,
             sim_now_ns: 0,
         }
@@ -90,6 +100,8 @@ impl Executor {
         self.timers.clear();
         self.cap_waits.clear();
         self.completed_cap_waits.clear();
+        self.net_rx_waiters.clear();
+        self.net_accept_waiters.clear();
         self.cap_wait_cursor = 0;
         self.sim_now_ns = 0;
     }
@@ -132,6 +144,41 @@ impl Executor {
         let id = self.next_cap_wait_id;
         self.next_cap_wait_id = id.wrapping_add(1).max(1);
         id
+    }
+
+    fn alloc_net_wait_id(&mut self) -> u64 {
+        let id = self.next_net_wait_id;
+        self.next_net_wait_id = id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn has_net_waiters(&self) -> bool {
+        !self.net_rx_waiters.is_empty() || !self.net_accept_waiters.is_empty()
+    }
+
+    fn take_ready_net_wakers(&mut self, page: &NetReadinessPage) -> Vec<Waker> {
+        let mut wakers = Vec::new();
+        if !self.net_rx_waiters.is_empty() {
+            let ready_ids: Vec<u64> = self
+                .net_rx_waiters
+                .iter()
+                .filter_map(|(&wid, &(conn_id, _))| page.is_rx_ready(conn_id).then_some(wid))
+                .collect();
+            for wid in ready_ids {
+                if let Some((_, w)) = self.net_rx_waiters.remove(&wid) {
+                    wakers.push(w);
+                }
+            }
+        }
+        if !self.net_accept_waiters.is_empty() && page.is_accept_ready() {
+            let ids: Vec<u64> = self.net_accept_waiters.keys().copied().collect();
+            for wid in ids {
+                if let Some(w) = self.net_accept_waiters.remove(&wid) {
+                    wakers.push(w);
+                }
+            }
+        }
+        wakers
     }
 
     fn earliest_deadline(&self) -> Option<u64> {
@@ -222,34 +269,63 @@ struct GlobalExecutor {
 // execution so non-Send futures are created, polled, and dropped on the same execution thread.
 unsafe impl Sync for GlobalExecutor {}
 
-static EXECUTOR: GlobalExecutor = GlobalExecutor {
-    lock: AtomicBool::new(false),
-    cell: UnsafeCell::new(Executor::new()),
-};
+impl GlobalExecutor {
+    const fn new() -> Self {
+        Self {
+            lock: AtomicBool::new(false),
+            cell: UnsafeCell::new(Executor::new()),
+        }
+    }
+}
 
-/// Serializes `block_on` sessions (prevents concurrent host `#[test]` threads from interleaving
-/// on the single-domain global executor and catches accidental nested `block_on` in bare-metal).
-static BLOCK_ON_ACTIVE: AtomicBool = AtomicBool::new(false);
+static EXECUTORS: [GlobalExecutor; MAX_VCORE_SLOTS] = [
+    GlobalExecutor::new(),
+    GlobalExecutor::new(),
+    GlobalExecutor::new(),
+    GlobalExecutor::new(),
+    GlobalExecutor::new(),
+    GlobalExecutor::new(),
+    GlobalExecutor::new(),
+    GlobalExecutor::new(),
+];
 
-pub(super) fn with_executor<R>(f: impl FnOnce(&mut Executor) -> R) -> R {
-    while EXECUTOR
+/// Serializes `block_on` sessions per VCore slot (allowing multiple VCores to run independent
+/// `block_on` event loops simultaneously while catching accidental nested `block_on` on one VCore).
+static BLOCK_ON_ACTIVE: [AtomicBool; MAX_VCORE_SLOTS] = [
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
+
+fn with_executor_slot<R>(slot: usize, f: impl FnOnce(&mut Executor) -> R) -> R {
+    let g = &EXECUTORS[slot.min(MAX_VCORE_SLOTS - 1)];
+    while g
         .lock
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
         core::hint::spin_loop();
     }
-    struct Guard;
-    impl Drop for Guard {
+    struct Guard<'a>(&'a AtomicBool);
+    impl Drop for Guard<'_> {
         #[inline]
         fn drop(&mut self) {
-            EXECUTOR.lock.store(false, Ordering::Release);
+            self.0.store(false, Ordering::Release);
         }
     }
-    let _guard = Guard;
-    // SAFETY: `EXECUTOR.lock` guarantees exclusive access for the lifetime of `_guard`.
-    let exec = unsafe { &mut *EXECUTOR.cell.get() };
+    let _guard = Guard(&g.lock);
+    // SAFETY: `g.lock` guarantees exclusive access for the lifetime of `_guard`.
+    let exec = unsafe { &mut *g.cell.get() };
     f(exec)
+}
+
+pub(super) fn with_executor<R>(f: impl FnOnce(&mut Executor) -> R) -> R {
+    with_executor_slot(current_vcore_slot(), f)
 }
 
 #[inline]
@@ -260,7 +336,7 @@ fn has_live_runtime() -> bool {
 /// Returns current monotonic time in nanoseconds (live Ring-0 vDSO/syscall clock inside a Cairn
 /// domain, or deterministic virtual time during host unit tests).
 #[inline]
-fn current_time_ns() -> u64 {
+pub(super) fn current_time_ns() -> u64 {
     if let Some(now) = crate::rt::read_vdso_mono_ns() {
         return now;
     }
@@ -271,30 +347,43 @@ fn current_time_ns() -> u64 {
     }
 }
 
-fn wake_task(id: TaskId) {
-    with_executor(|exec| exec.enqueue(id));
+#[inline]
+fn encode_waker_token(slot: usize, id: TaskId) -> usize {
+    ((slot & 0xFF) << 56) | (id.0 & 0x00FF_FFFF_FFFF_FFFF)
+}
+
+fn wake_encoded(token: usize) {
+    let slot = (token >> 56) & 0xFF;
+    let id = TaskId(token & 0x00FF_FFFF_FFFF_FFFF);
+    with_executor_slot(slot, |exec| exec.enqueue(id));
 }
 
 const TASK_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
     |data| RawWaker::new(data, &TASK_WAKER_VTABLE),
-    |data| wake_task(TaskId(data.addr())),
-    |data| wake_task(TaskId(data.addr())),
+    |data| wake_encoded(data.addr()),
+    |data| wake_encoded(data.addr()),
     |_data| {},
 );
 
-fn make_waker(id: TaskId) -> Waker {
-    let raw = RawWaker::new(ptr::without_provenance(id.0), &TASK_WAKER_VTABLE);
-    // SAFETY: `TASK_WAKER_VTABLE` encodes the opaque `TaskId` integer with no dereference or allocation.
+fn make_waker(slot: usize, id: TaskId) -> Waker {
+    let raw = RawWaker::new(
+        ptr::without_provenance(encode_waker_token(slot, id)),
+        &TASK_WAKER_VTABLE,
+    );
+    // SAFETY: `TASK_WAKER_VTABLE` encodes the opaque `(slot, TaskId)` integer with no dereference.
     unsafe { Waker::from_raw(raw) }
 }
 
-struct BlockOnGuard;
+struct BlockOnGuard {
+    slot: usize,
+}
 
 impl BlockOnGuard {
     fn acquire() -> Self {
+        let slot = current_vcore_slot();
         #[cfg(test)]
         {
-            while BLOCK_ON_ACTIVE
+            while BLOCK_ON_ACTIVE[slot]
                 .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_err()
             {
@@ -303,27 +392,38 @@ impl BlockOnGuard {
         }
         #[cfg(not(test))]
         {
-            if BLOCK_ON_ACTIVE
+            if BLOCK_ON_ACTIVE[slot]
                 .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_err()
             {
-                panic!("cairn::task::block_on cannot be called re-entrantly");
+                panic!("cairn::task::block_on cannot be called re-entrantly on the same VCore");
             }
         }
-        Self
+        Self { slot }
     }
 }
 
 impl Drop for BlockOnGuard {
     fn drop(&mut self) {
-        with_executor(|exec| exec.reset());
-        BLOCK_ON_ACTIVE.store(false, Ordering::Release);
+        with_executor_slot(self.slot, |exec| exec.reset());
+        BLOCK_ON_ACTIVE[self.slot].store(false, Ordering::Release);
     }
 }
 
-/// Park the executor until a timer expires or a monitored capability becomes ready.
+/// Park the executor until a socket readiness event, timer, or capability becomes ready.
 fn park_until_event() {
-    // First check if any timers have already expired.
+    // 1. Check lock-free L1-cache socket readiness bitmap first (~2 ns, zero syscalls).
+    if let Some(page) = net_readiness() {
+        let ready = with_executor(|exec| exec.take_ready_net_wakers(page));
+        if !ready.is_empty() {
+            for w in ready {
+                w.wake();
+            }
+            return;
+        }
+    }
+
+    // 2. Check if any timers have already expired.
     let now = current_time_ns();
     let expired = with_executor(|exec| exec.take_expired_timer_wakers(now));
     if !expired.is_empty() {
@@ -333,12 +433,34 @@ fn park_until_event() {
         return;
     }
 
-    let (next_deadline, wait_caps, user_cap_count, has_more_caps) = with_executor(|exec| {
-        let (caps, count, has_more) = exec.collect_wait_caps();
-        (exec.earliest_deadline(), caps, count, has_more)
-    });
+    let (next_deadline, wait_caps, user_cap_count, has_more_caps, has_net_wait) =
+        with_executor(|exec| {
+            let (caps, count, has_more) = exec.collect_wait_caps();
+            (
+                exec.earliest_deadline(),
+                caps,
+                count,
+                has_more,
+                exec.has_net_waiters(),
+            )
+        });
 
     if has_live_runtime() {
+        // Dekker arm on shared `NetReadinessPage` before entering Ring-0 `OP_WAIT_ANY`:
+        // ensures `net-svc` rings our doorbell on any subsequent packet or loopback write.
+        let armed_net_page = if has_net_wait { net_readiness() } else { None };
+        if let Some(page) = armed_net_page {
+            page.arm_wait();
+            let ready = with_executor(|exec| exec.take_ready_net_wakers(page));
+            if !ready.is_empty() {
+                page.disarm_wait();
+                for w in ready {
+                    w.wake();
+                }
+                return;
+            }
+        }
+
         let mut caps = wait_caps;
         let mut cap_count = user_cap_count;
         if cap_count < 3 && !caps[..cap_count].contains(&CapId::SELF_SYSTEM_RING) {
@@ -361,7 +483,18 @@ fn park_until_event() {
             rt.sys.wait_any(caps, timeout_ns, ud)
         });
 
-        let mut woke_any_cap = false;
+        let mut woke_any_event = false;
+        if let Some(page) = armed_net_page {
+            page.disarm_wait();
+            let ready = with_executor(|exec| exec.take_ready_net_wakers(page));
+            if !ready.is_empty() {
+                woke_any_event = true;
+                for w in ready {
+                    w.wake();
+                }
+            }
+        }
+
         match wait_res {
             Some(Ok(mask)) => {
                 let mut wakers = Vec::new();
@@ -373,7 +506,7 @@ fn park_until_event() {
                     }
                 });
                 if !wakers.is_empty() {
-                    woke_any_cap = true;
+                    woke_any_event = true;
                     for w in wakers {
                         w.wake();
                     }
@@ -385,7 +518,7 @@ fn park_until_event() {
                     let wakers =
                         with_executor(|exec| exec.complete_all_cap_waits(Err(Error::Errno(e))));
                     if !wakers.is_empty() {
-                        woke_any_cap = true;
+                        woke_any_event = true;
                         for w in wakers {
                             w.wake();
                         }
@@ -404,9 +537,11 @@ fn park_until_event() {
             return;
         }
 
-        // If `OP_WAIT_ANY` returned early on a self-ring event with no registered cap waiters
+        // If `OP_WAIT_ANY` returned early on a self-ring event with no registered cap/net waiters
         // and the next timer hasn't arrived yet, park via Ring-0's tickless deadline sleep.
-        if !woke_any_cap {
+        // Never use `rt.sleep_ns` while `has_net_wait` is active, as `sleep_ns` does not wake on
+        // `net-svc` doorbells.
+        if !woke_any_event && !has_net_wait {
             if let Some(deadline) = next_deadline
                 && after < deadline
             {
@@ -457,20 +592,21 @@ fn park_until_event() {
 /// runnable, the executor parks at 0% CPU via `OP_WAIT_ANY` (on live Cairn domains) or advances
 /// virtual time deterministically (in host unit tests).
 pub fn block_on<F: Future>(fut: F) -> F::Output {
-    let _session = BlockOnGuard::acquire();
+    let session = BlockOnGuard::acquire();
+    let slot = session.slot;
     let mut root = pin!(fut);
-    let root_waker = make_waker(TaskId::ROOT);
+    let root_waker = make_waker(slot, TaskId::ROOT);
 
     // Enqueue the root future so it participates in the same FIFO queue as spawned tasks.
-    with_executor(|exec| exec.enqueue(TaskId::ROOT));
+    with_executor_slot(slot, |exec| exec.enqueue(TaskId::ROOT));
 
     loop {
-        let next_id = with_executor(|exec| {
+        let next_id = with_executor_slot(slot, |exec| {
             let id = exec.ready_queue.pop_front()?;
             if id == TaskId::ROOT {
                 exec.root_queued = false;
-            } else if let Some(slot) = exec.tasks.get_mut(&id.0) {
-                slot.queued = false;
+            } else if let Some(slot_entry) = exec.tasks.get_mut(&id.0) {
+                slot_entry.queued = false;
             }
             Some(id)
         });
@@ -491,24 +627,24 @@ pub fn block_on<F: Future>(fut: F) -> F::Output {
         // Take the spawned task future out of the executor before polling so it can freely
         // call `spawn`, `wake`, `sleep_ns`, or channel operations without re-locking issues.
         let maybe_task =
-            with_executor(|exec| exec.tasks.get_mut(&id.0).and_then(|s| s.future.take()));
+            with_executor_slot(slot, |exec| exec.tasks.get_mut(&id.0).and_then(|s| s.future.take()));
 
         let Some(mut task_fut) = maybe_task else {
             continue;
         };
 
-        let waker = make_waker(id);
+        let waker = make_waker(slot, id);
         let mut cx = Context::from_waker(&waker);
         match task_fut.as_mut().poll(&mut cx) {
             Poll::Ready(()) => {
-                with_executor(|exec| {
+                with_executor_slot(slot, |exec| {
                     exec.tasks.remove(&id.0);
                 });
             }
             Poll::Pending => {
-                with_executor(|exec| {
-                    if let Some(slot) = exec.tasks.get_mut(&id.0) {
-                        slot.future = Some(task_fut);
+                with_executor_slot(slot, |exec| {
+                    if let Some(slot_entry) = exec.tasks.get_mut(&id.0) {
+                        slot_entry.future = Some(task_fut);
                     }
                 });
             }
@@ -766,4 +902,143 @@ impl Drop for WaitCap {
 #[inline]
 pub fn wait_cap(cap: CapId) -> WaitCap {
     WaitCap { cap, wait_id: None }
+}
+
+/// Future waiting asynchronously for `conn_id` to have RX data or EOF in [`NetReadinessPage`].
+pub(super) struct WaitNetRx {
+    conn_id: u32,
+    wait_id: Option<u64>,
+    deadline_ns: Option<u64>,
+    timer_id: Option<u64>,
+}
+
+impl Future for WaitNetRx {
+    type Output = bool; // `true` = socket ready, `false` = deadline expired
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
+        if let Some(page) = net_readiness() {
+            if page.is_rx_ready(self.conn_id) {
+                self.cleanup();
+                return Poll::Ready(true);
+            }
+        } else {
+            self.cleanup();
+            return Poll::Ready(true);
+        }
+
+        if let Some(deadline) = self.deadline_ns {
+            if current_time_ns() >= deadline {
+                self.cleanup();
+                return Poll::Ready(false);
+            }
+        }
+
+        let waker = cx.waker().clone();
+        let conn_id = self.conn_id;
+        let existing_w = self.wait_id;
+        let existing_t = self.timer_id;
+        let deadline = self.deadline_ns;
+        let (wid, tid) = with_executor(|exec| {
+            let wid = existing_w.unwrap_or_else(|| exec.alloc_net_wait_id());
+            exec.net_rx_waiters.insert(wid, (conn_id, waker.clone()));
+            let tid = deadline.map(|d| {
+                let id = existing_t.unwrap_or_else(|| exec.alloc_timer_id());
+                exec.timers.insert(
+                    id,
+                    TimerEntry {
+                        deadline_ns: d,
+                        waker,
+                    },
+                );
+                id
+            });
+            (wid, tid)
+        });
+        self.wait_id = Some(wid);
+        self.timer_id = tid;
+        Poll::Pending
+    }
+}
+
+impl WaitNetRx {
+    fn cleanup(&mut self) {
+        let wid = self.wait_id.take();
+        let tid = self.timer_id.take();
+        if wid.is_some() || tid.is_some() {
+            with_executor(|exec| {
+                if let Some(w) = wid {
+                    exec.net_rx_waiters.remove(&w);
+                }
+                if let Some(t) = tid {
+                    exec.timers.remove(&t);
+                }
+            });
+        }
+    }
+}
+
+impl Drop for WaitNetRx {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+#[inline]
+pub(super) fn wait_net_rx(conn_id: u32, deadline_ns: Option<u64>) -> WaitNetRx {
+    WaitNetRx {
+        conn_id,
+        wait_id: None,
+        deadline_ns,
+        timer_id: None,
+    }
+}
+
+/// Future waiting asynchronously for any listening socket to have a pending incoming connection
+/// in [`NetReadinessPage`].
+pub(super) struct WaitNetAccept {
+    wait_id: Option<u64>,
+}
+
+impl Future for WaitNetAccept {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if let Some(page) = net_readiness() {
+            if page.is_accept_ready() {
+                if let Some(wid) = self.wait_id.take() {
+                    with_executor(|exec| {
+                        exec.net_accept_waiters.remove(&wid);
+                    });
+                }
+                return Poll::Ready(());
+            }
+        } else {
+            return Poll::Ready(());
+        }
+
+        let waker = cx.waker().clone();
+        let existing = self.wait_id;
+        let wid = with_executor(|exec| {
+            let id = existing.unwrap_or_else(|| exec.alloc_net_wait_id());
+            exec.net_accept_waiters.insert(id, waker);
+            id
+        });
+        self.wait_id = Some(wid);
+        Poll::Pending
+    }
+}
+
+impl Drop for WaitNetAccept {
+    fn drop(&mut self) {
+        if let Some(wid) = self.wait_id.take() {
+            with_executor(|exec| {
+                exec.net_accept_waiters.remove(&wid);
+            });
+        }
+    }
+}
+
+#[inline]
+pub(super) fn wait_net_accept() -> WaitNetAccept {
+    WaitNetAccept { wait_id: None }
 }
