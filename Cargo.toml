@@ -70,6 +70,7 @@ members = [
     "userspace/play",
     "userspace/term",
     "userspace/clock",
+    "userspace/mixer",
     "userspace/tracker",
     "userspace/explorer",
     "userspace/linux-emu",

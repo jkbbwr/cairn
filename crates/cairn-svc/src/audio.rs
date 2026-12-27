@@ -501,11 +501,17 @@ impl AudioRouter {
                 } else {
                     None
                 };
-                let res = self
-                    .mixer
-                    .control_stream(owner_slot, sid, vol, muted, paused)
-                    .err()
-                    .unwrap_or(errno::OK);
+                let res = if (channel_rights & audio_rights::MIXER_CTRL) != 0 {
+                    self.mixer
+                        .control_stream_any(sid, vol, muted, paused)
+                        .err()
+                        .unwrap_or(errno::OK)
+                } else {
+                    self.mixer
+                        .control_stream(owner_slot, sid, vol, muted, paused)
+                        .err()
+                        .unwrap_or(errno::OK)
+                };
                 ServerAction::Reply(Cqe::simple(sqe.user_data, res, 0))
             }
 
@@ -1218,5 +1224,44 @@ mod tests {
         let rendered = alloc::format!("{detail}");
         assert!(rendered.contains("rights: missing CAPTURE (held: PLAY)"));
         assert!(rendered.contains("hint:"));
+
+        // Verify MIXER_CTRL client can control a foreign client's stream while PLAY-only cannot.
+        let sid = router
+            .mixer_mut()
+            .open_stream(
+                0,
+                AudioStreamDir::Playback,
+                PcmFormat::NATIVE,
+                80,
+                "tracker",
+            )
+            .unwrap();
+        let ctrl_sqe = Sqe {
+            opcode: audio_op::STREAM_CTRL,
+            user_data: 43,
+            args: [sid as u64, 0b11, 45 | (1 << 8), 0],
+            ..Sqe::default()
+        };
+        let ServerAction::Reply(denied) =
+            router.handle_sqe(&mut srv, &ctrl_sqe, errno::OK, 1, audio_rights::PLAY, hw)
+        else {
+            panic!("expected Reply");
+        };
+        assert_eq!(denied.result, errno::ERR_INVAL);
+
+        let ServerAction::Reply(allowed) = router.handle_sqe(
+            &mut srv,
+            &ctrl_sqe,
+            errno::OK,
+            1,
+            audio_rights::PLAY | audio_rights::MIXER_CTRL,
+            hw,
+        ) else {
+            panic!("expected Reply");
+        };
+        assert_eq!(allowed.result, errno::OK);
+        let list = router.mixer().list_streams();
+        assert_eq!(list[0].volume, 45);
+        assert!(list[0].muted);
     }
 }

@@ -292,7 +292,7 @@ impl AudioMixer {
         self.streams.retain(|s| s.owner_slot != owner_slot);
     }
 
-    /// Updates volume, mute, or pause state on stream `id`.
+    /// Updates volume, mute, or pause state on stream `id` owned by `owner_slot`.
     pub fn control_stream(
         &mut self,
         owner_slot: usize,
@@ -306,20 +306,25 @@ impl AudioMixer {
             .iter_mut()
             .find(|s| s.id == id && s.owner_slot == owner_slot)
             .ok_or(errno::ERR_INVAL)?;
-        if let Some(v) = volume {
-            s.volume = v.min(100);
-        }
-        if let Some(m) = muted {
-            s.muted = m;
-        }
-        if let Some(p) = paused {
-            s.paused = p;
-            if p {
-                // Immediately flush stale queued audio on pause so pause/resume stays crisp and
-                // in sync with interactive UIs (tracker, games).
-                s.ring.clear();
-            }
-        }
+        apply_stream_control(s, volume, muted, paused);
+        Ok(())
+    }
+
+    /// Updates volume, mute, or pause state on any active stream `id` regardless of owner
+    /// (requires `audio_rights::MIXER_CTRL` at the RPC boundary).
+    pub fn control_stream_any(
+        &mut self,
+        id: StreamId,
+        volume: Option<u8>,
+        muted: Option<bool>,
+        paused: Option<bool>,
+    ) -> Result<(), i64> {
+        let s = self
+            .streams
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or(errno::ERR_INVAL)?;
+        apply_stream_control(s, volume, muted, paused);
         Ok(())
     }
 
@@ -657,5 +662,47 @@ mod tests {
         mixer.control_stream(0, sid, None, None, Some(true)).unwrap();
         assert_eq!(mixer.max_ready_playback_bytes(), 0);
         assert_eq!(mixer.active_playback_count(), 0);
+    }
+
+    #[test]
+    fn mixer_control_stream_any_adjusts_foreign_owner_while_owner_check_isolates() {
+        let mut mixer = AudioMixer::new();
+        let sid = mixer
+            .open_stream(2, AudioStreamDir::Playback, PcmFormat::NATIVE, 90, "doom")
+            .unwrap();
+        assert_eq!(
+            mixer.control_stream(5, sid, Some(40), None, None),
+            Err(errno::ERR_INVAL)
+        );
+        mixer
+            .control_stream_any(sid, Some(35), Some(true), None)
+            .unwrap();
+        let streams = mixer.list_streams();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].volume, 35);
+        assert!(streams[0].muted);
+    }
+}
+
+#[inline]
+fn apply_stream_control(
+    s: &mut AudioStream,
+    volume: Option<u8>,
+    muted: Option<bool>,
+    paused: Option<bool>,
+) {
+    if let Some(v) = volume {
+        s.volume = v.min(100);
+    }
+    if let Some(m) = muted {
+        s.muted = m;
+    }
+    if let Some(p) = paused {
+        s.paused = p;
+        if p {
+            // Immediately flush stale queued audio on pause so pause/resume stays crisp and
+            // in sync with interactive UIs (tracker, games).
+            s.ring.clear();
+        }
     }
 }

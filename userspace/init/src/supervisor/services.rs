@@ -1228,7 +1228,7 @@ impl InitShellHost {
                 &elf_bytes,
                 TrustTier::System,
                 &["--title", "SAK Admin Console", "--sak"],
-                false,
+                0,
                 None,
             );
         }
@@ -1293,8 +1293,21 @@ impl InitShellHost {
             TrustTier::User
         };
 
-        let want_audio = tag_val("audio").is_some_and(|v| v == "play" || v == "duplex")
-            || (meta_tags.is_empty() && name == "tracker");
+        let audio_rights_mask = match tag_val("audio") {
+            Some("play") => cairn_svc::audio::audio_rights::PLAY,
+            Some("mixer") => {
+                cairn_svc::audio::audio_rights::PLAY | cairn_svc::audio::audio_rights::MIXER_CTRL
+            }
+            Some("duplex") => {
+                cairn_svc::audio::audio_rights::PLAY | cairn_svc::audio::audio_rights::CAPTURE
+            }
+            Some("all") => cairn_svc::audio::audio_rights::ALL,
+            _ if meta_tags.is_empty() && name == "tracker" => cairn_svc::audio::audio_rights::PLAY,
+            _ if meta_tags.is_empty() && name == "mixer" => {
+                cairn_svc::audio::audio_rights::PLAY | cairn_svc::audio::audio_rights::MIXER_CTRL
+            }
+            _ => 0,
+        };
 
         let mut args_owned: Vec<String> = Vec::new();
         if name == "term" {
@@ -1315,7 +1328,7 @@ impl InitShellHost {
         }
 
         let quota_override = match name {
-            "clock" => Some(4 * 1024 * 1024),
+            "clock" | "mixer" => Some(4 * 1024 * 1024),
             "tracker" => Some(8 * 1024 * 1024),
             _ => None,
         };
@@ -1333,7 +1346,7 @@ impl InitShellHost {
             &elf_bytes,
             tier,
             &arg_refs,
-            want_audio,
+            audio_rights_mask,
             quota_override,
         )
         .map(|p| (p, display_label))
@@ -1564,7 +1577,7 @@ impl InitShellHost {
         elf_bytes: &[u8],
         tier: TrustTier,
         args: &[&str],
-        want_audio: bool,
+        audio_rights_mask: u32,
         quota_override: Option<u64>,
     ) -> Option<GuiClientProc> {
         if slot >= MAX_FB_CLIENTS {
@@ -1655,12 +1668,12 @@ impl InitShellHost {
             }
         };
 
-        // 3. Optional PLAY-only `audio-svc` direct grant (`audio=play`).
+        // 3. Optional attenuated `audio-svc` direct grant (`audio=play|mixer|duplex|all`).
         let mut audio_slot_attached: Option<usize> = None;
         let mut audio_ep_cap_owned: Option<CapId> = None;
         let mut audio_grant_id: i64 = 0;
         let mut audio_seq_token: i64 = 0;
-        if want_audio && self.audio_svc.is_some() {
+        if audio_rights_mask != 0 && self.audio_svc.is_some() {
             let audio_slot = slot % cairn_svc::audio::MAX_AUDIO_CLIENTS;
             let ep_ud = self.alloc_ud();
             if let Ok(ep_cqe) = self.submit(Sqe {
@@ -1673,7 +1686,7 @@ impl InitShellHost {
                 let attached = if let Some((audio_svc, _, _)) = self.audio_svc.as_mut() {
                     let sys = self.sys.as_mut().expect("SystemRing missing");
                     audio_svc
-                        .attach_client(sys, audio_slot, aep, cairn_svc::audio::audio_rights::PLAY)
+                        .attach_client(sys, audio_slot, aep, audio_rights_mask)
                         .is_ok()
                 } else {
                     false
@@ -1888,10 +1901,11 @@ impl InitShellHost {
         gui_objs.sort_by(|a, b| {
             let rank = |n: &str| match n {
                 "term" => 0u8,
-                "tracker" => 1,
-                "clock" => 2,
-                "top" => 3,
-                _ => 4,
+                "mixer" => 1,
+                "tracker" => 2,
+                "clock" => 3,
+                "top" => 4,
+                _ => 5,
             };
             rank(&a.name)
                 .cmp(&rank(&b.name))

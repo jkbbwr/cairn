@@ -770,6 +770,19 @@ name = "cairn-macros"
 version = "0.1.0"
 
 [[package]]
+name = "cairn-mixer"
+version = "0.1.0"
+dependencies = [
+ "cairn",
+ "cairn-abi",
+ "cairn-audio",
+ "cairn-build",
+ "cairn-gpu",
+ "cairn-rt",
+ "cairn-svc",
+]
+
+[[package]]
 name = "cairn-nc"
 version = "0.1.0"
 dependencies = [

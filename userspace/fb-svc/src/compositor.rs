@@ -87,6 +87,7 @@ enum LauncherAction {
 fn accent_for_app_name(name: &str) -> u32 {
     match name {
         "term" => 0x000E_7490,
+        "mixer" => 0x000F_766E,
         "tracker" => 0x007C_3AED,
         "clock" => 0x0004_7857,
         "top" | "monitor" => 0x00B4_5309,

@@ -257,14 +257,14 @@ CAIRN_STAGE2_PKGS=(
     cairn-play cairn-httpd cairn-sshd cairn-ssh-bin cairn-curl
     cairn-nc cairn-dig cairn-tar cairn-hexdump cairn-sh-bin
     cairn-edit cairn-top cairn-dmesg cairn-lspci cairn-stone
-    cairn-bench cairn-term cairn-clock cairn-tracker cairn-explorer cairn-fb-svc
+    cairn-bench cairn-term cairn-clock cairn-mixer cairn-tracker cairn-explorer cairn-fb-svc
     cairn-linux-emu
 )
 
 CAIRN_STAGE2_BINS=(
     net-svc vault-svc pty-svc usb-svc hid-svc time-svc log-svc session-svc
     crash-svc dns-svc dev-svc audio-svc play httpd sshd ssh curl nc dig tar hexdump sh
-    edit top dmesg lspci stone bench term clock tracker explorer fb-svc linux-emu
+    edit top dmesg lspci stone bench term clock mixer tracker explorer fb-svc linux-emu
 )
 
 CAIRN_EXTRA_WORKSPACE_PKGS=(
@@ -452,6 +452,8 @@ cairn_build_and_seed_stage2() {
     # Tag GUI binaries with live Start Menu & launch capability metadata in cairn-store.
     "$seed_bin" tag "$store_img" term \
         ui=gui "label=Terminal" "desc=Interactive Cairn shell" "icon=>_"
+    "$seed_bin" tag "$store_img" mixer \
+        ui=gui "label=Volume Mixer" "desc=Master & stream volume" "icon=EQ" audio=mixer gui_args=--gui
     "$seed_bin" tag "$store_img" tracker \
         ui=gui "label=MIDI Tracker" "desc=4-ch synth & sequencer" "icon=♪" audio=play gui_args=--gui
     "$seed_bin" tag "$store_img" clock \
