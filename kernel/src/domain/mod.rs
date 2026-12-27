@@ -358,6 +358,7 @@ struct VCoreSlot {
     running_on: Option<u32>,
     last_cpu: Option<u32>,
     queued_on: Option<usize>,
+    slice_used_ns: u64,
     cap_revoked: bool,
     sys_ring: Option<VCoreSysRing>,
     pending_wait_any: Vec<PendingWaitAny>,
@@ -718,6 +719,11 @@ struct KernelRuntime {
     earliest_dma_drain_deadline_ns: u64,
     /// Earliest pending escrow grant TTL deadline (`u64::MAX` when `escrow` is empty).
     earliest_escrow_expiry_ns: u64,
+    /// Set whenever a timer/waiter/domain is removed or expired so `sync_sched_fastpath_state`
+    /// only rescans `domains` when hints actually need recomputation (O(1) on syscall hot paths).
+    sched_hints_dirty: bool,
+    /// Last monotonic timestamp when `refresh_system_telemetry` scanned domain stats.
+    last_telemetry_ns: u64,
     /// Active IOMMU page mappings (tracked with backing `MemoryObject` ID for DMA pinning).
     iommu_mappings: Vec<IommuMapping>,
     /// Mapping from `iommu_dom_id` -> enumerated PCIe `dev_idx` (for forced FLR on drain timeout).
@@ -769,6 +775,8 @@ impl KernelRuntime {
                 dma_drain: DmaDrainManager::new(),
                 earliest_dma_drain_deadline_ns: u64::MAX,
                 earliest_escrow_expiry_ns: u64::MAX,
+                sched_hints_dirty: true,
+                last_telemetry_ns: 0,
                 iommu_mappings: Vec::new(),
                 iommu_devices: Vec::new(),
                 revoked_iommu_domains: Vec::new(),
@@ -805,18 +813,23 @@ impl KernelRuntime {
         crate::arch::tlb_shootdown_asid_mask(asid, target_mask);
     }
 
-    /// Enqueues an unowned runnable `(dom_idx, vcore_idx)` onto its preferred CPU runqueue
-    /// (`vc.last_cpu`, or the least-loaded online non-SQPOLL CPU when `None` or when Core 1
-    /// is dedicated to `SQPOLL`). Prevents duplicates via `vc.queued_on` and keeps
-    /// `CORE_STATES[c].local_runnable_hint`, `GLOBAL_RUNNABLE_COUNT`, and `SCHED_WAKE_SEQ`
-    /// exact. Returns the target CPU ID if enqueued.
+    /// Enqueues an unowned runnable `(dom_idx, vcore_idx)` using idle-first SMP placement:
+    /// 1. Prefer `vc.last_cpu` ONLY when that core is currently idle (warm L1/L2 cache hit).
+    /// 2. Otherwise pick any other idle online non-SQPOLL CPU via round-robin spread so waking
+    ///    services never pile onto a busy CPU 0 while sibling cores sit idle.
+    /// 3. If all CPUs are busy, prefer a core running a lower-priority tier (so `System` can
+    ///    preempt noisy `User`/`Untrusted` VCores immediately), breaking ties by lowest load.
     pub(super) fn enqueue_runnable(&mut self, dom_idx: usize, vcore_idx: usize) -> Option<u32> {
+        static NEXT_PLACE_CPU: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+
         if dom_idx >= self.domains.len()
             || self.domains[dom_idx].is_dead()
             || vcore_idx >= self.domains[dom_idx].vcores.len()
         {
             return None;
         }
+        let wake_tier = self.domains[dom_idx].trust_tier;
         let vc = &self.domains[dom_idx].vcores[vcore_idx];
         if vc.state != VCoreState::Runnable || vc.running_on.is_some() || vc.queued_on.is_some() {
             return None;
@@ -826,30 +839,64 @@ impl KernelRuntime {
         let sqpoll_active = scheduler::sqpoll_mode_active();
         let me = (crate::arch::current_cpu().cpu_id as usize).min(MAX_CPUS - 1);
 
+        let is_eligible_cpu = |c: usize| -> bool { !(sqpoll_active && c == 1 && online > 1) };
+        let is_idle_cpu = |c: usize| -> bool {
+            is_eligible_cpu(c)
+                && CORE_STATES[c].running_domain.load(Ordering::Acquire) == CORE_IDLE_DOMAIN
+                && CORE_STATES[c].local_runnable_hint.load(Ordering::Acquire) == 0
+        };
+
         let target_cpu = if let Some(pref) = last_cpu
             && (pref as usize) < online
-            && !(sqpoll_active && pref == 1 && online > 1)
+            && is_idle_cpu(pref as usize)
+            && !(online > 1 && pref as usize == me)
         {
             pref as usize
         } else {
-            let mut best_c = 0usize;
-            let mut best_load = usize::MAX;
-            for c in 0..online {
-                if sqpoll_active && c == 1 && online > 1 {
-                    continue;
-                }
-                let running_pen = usize::from(
-                    CORE_STATES[c].running_domain.load(Ordering::Acquire) != CORE_IDLE_DOMAIN
-                        || (online > 1 && c == me),
-                );
-                let qlen = CORE_STATES[c].local_runnable_hint.load(Ordering::Acquire) as usize;
-                let load = (qlen << 1) + running_pen;
-                if load < best_load {
-                    best_load = load;
-                    best_c = c;
+            // Round-robin search for an idle CPU (preferring a remote core over `me`).
+            let start = (NEXT_PLACE_CPU.fetch_add(1, Ordering::Relaxed) as usize) % online;
+            let mut idle_pick: Option<usize> = None;
+            let mut self_idle: Option<usize> = None;
+            for step in 0..online {
+                let c = (start + step) % online;
+                if is_idle_cpu(c) {
+                    if online > 1 && c == me {
+                        self_idle = Some(c);
+                    } else {
+                        idle_pick = Some(c);
+                        break;
+                    }
                 }
             }
-            best_c
+            if let Some(c) = idle_pick.or(self_idle) {
+                c
+            } else {
+                // All CPUs busy: pick least-loaded core, preferring a core currently executing
+                // a lower-priority tier when a higher-priority VCore (`Kernel`/`System`) wakes.
+                let mut best_c = 0usize;
+                let mut best_score = usize::MAX;
+                for step in 0..online {
+                    let c = (start + step) % online;
+                    if !is_eligible_cpu(c) {
+                        continue;
+                    }
+                    let qlen = CORE_STATES[c].local_runnable_hint.load(Ordering::Acquire) as usize;
+                    let run_tier = CORE_STATES[c].running_tier_opt();
+                    // Prefer preempting a lower-priority (higher enum discriminant) running VCore.
+                    let tier_pen = match run_tier {
+                        Some(rt) if (wake_tier as u8) < (rt as u8) => 0usize,
+                        Some(_) => 2usize,
+                        None => 0usize,
+                    };
+                    let self_pen = usize::from(online > 1 && c == me);
+                    let score = (qlen << 2) + (tier_pen << 1) + self_pen;
+                    if score < best_score {
+                        best_score = score;
+                        best_c = c;
+                    }
+                }
+                best_c
+            }
         };
 
         {
@@ -865,16 +912,64 @@ impl KernelRuntime {
         Some(target_cpu as u32)
     }
 
-    /// Enqueues `(dom_idx, vcore_idx)` onto its preferred CPU runqueue and wakes an idle
-    /// scheduler core (preferring that target CPU for warm cache affinity).
+    /// Enqueues `(dom_idx, vcore_idx)` onto an idle or least-loaded CPU runqueue, wakes an
+    /// idle scheduler core if available, and immediately preempts a lower-priority running
+    /// VCore (`User`/`Untrusted`) via IPI when a higher-priority (`Kernel`/`System`) VCore
+    /// wakes while all cores are busy.
     #[inline]
     pub(super) fn enqueue_and_wake(&mut self, dom_idx: usize, vcore_idx: usize) {
+        let wake_tier = self
+            .domains
+            .get(dom_idx)
+            .map_or(TrustTier::Untrusted, |d| d.trust_tier);
         if let Some(target_cpu) = self.enqueue_runnable(dom_idx, vcore_idx) {
             fence(Ordering::SeqCst);
-            nudge_idle_scheduler_core_prefer_if_sleeping(
-                crate::arch::current_cpu().cpu_id,
-                Some(target_cpu),
-            );
+            let me = crate::arch::current_cpu().cpu_id;
+            let woke_idle =
+                nudge_idle_scheduler_core_prefer_if_sleeping(me, Some(target_cpu));
+            if !woke_idle && wake_tier <= TrustTier::System {
+                // All cores busy: preempt a core running a lower-priority tier immediately so
+                // noisy User/Untrusted loops cannot add 10 ms latency to System services.
+                let online = (crate::arch::online_cpu_count() as usize).clamp(1, MAX_CPUS);
+                let sqpoll_active = scheduler::sqpoll_mode_active();
+                let mut victim: Option<usize> = None;
+                let t = target_cpu as usize;
+                if t < online
+                    && t != me as usize
+                    && !(sqpoll_active && t == 1 && online > 1)
+                    && CORE_STATES[t]
+                        .running_tier_opt()
+                        .is_some_and(|rt| (wake_tier as u8) < (rt as u8))
+                {
+                    victim = Some(t);
+                } else {
+                    for c in 0..online {
+                        if c == me as usize || (sqpoll_active && c == 1 && online > 1) {
+                            continue;
+                        }
+                        if CORE_STATES[c]
+                            .running_tier_opt()
+                            .is_some_and(|rt| (wake_tier as u8) < (rt as u8))
+                        {
+                            victim = Some(c);
+                            break;
+                        }
+                    }
+                }
+                if let Some(vcpu) = victim {
+                    CORE_STATES[vcpu].need_resched.store(true, Ordering::Release);
+                    fence(Ordering::SeqCst);
+                    crate::arch::send_ipi(vcpu as u32);
+                } else if (me as usize) < MAX_CPUS
+                    && CORE_STATES[me as usize]
+                        .running_tier_opt()
+                        .is_some_and(|rt| (wake_tier as u8) < (rt as u8))
+                {
+                    CORE_STATES[me as usize]
+                        .need_resched
+                        .store(true, Ordering::Release);
+                }
+            }
         }
     }
 
@@ -940,11 +1035,18 @@ impl KernelRuntime {
     /// Wakes ONLY `vcores[vcore_idx]` if it is currently `Parked`, preferring its `last_cpu`.
     #[inline]
     pub(super) fn wake_vcore_if_parked(&mut self, target_idx: usize, vcore_idx: usize) -> bool {
-        match self.domains[target_idx].vcores.get_mut(vcore_idx) {
-            Some(vc) if matches!(vc.state, VCoreState::Parked { .. }) => {
-                vc.state = VCoreState::Runnable;
-            }
-            _ => return false,
+        let had_deadline = match self.domains[target_idx].vcores.get_mut(vcore_idx) {
+            Some(vc) => match vc.state {
+                VCoreState::Parked { deadline_ns, .. } => {
+                    vc.state = VCoreState::Runnable;
+                    deadline_ns > 0
+                }
+                _ => return false,
+            },
+            None => return false,
+        };
+        if had_deadline {
+            self.sched_hints_dirty = true;
         }
         self.sync_domain_meta(target_idx);
         self.enqueue_and_wake(target_idx, vcore_idx);
@@ -1018,6 +1120,7 @@ impl KernelRuntime {
             vc.timer_deadline_ns = None;
             vc.running_on
         };
+        self.sched_hints_dirty = true;
         if self.domains[tidx].futex_waiter_count() > 0 {
             let mut mem = self.domains[tidx].mem.lock();
             mem.futex_waiters.retain(|w| w.vcore_idx != vidx);
@@ -1043,67 +1146,71 @@ impl KernelRuntime {
         self.sync_domain_meta(tidx);
     }
 
-    /// Publishes lock-free scheduling hints (`GLOBAL_RUNNABLE_COUNT`,
-    /// `CORE_STATES[*].local_runnable_hint`, `PENDING_WAIT_DEADLINES`,
-    /// `HAS_CONSOLE_WAITERS`, `PENDING_QSBR_RECLAIM`) from authoritative
-    /// `SCHED`-protected state. Must be called before releasing `SCHED.lock()`.
-    pub(super) fn sync_sched_fastpath_state(&self, allow_wake_idle: bool) {
-        let mut earliest_deadline: u64 = u64::MAX;
-        let mut has_console_waiters = false;
+    /// Publishes lock-free scheduling hints (`PENDING_WAIT_DEADLINES`,
+    /// `HAS_CONSOLE_WAITERS`, `PENDING_QSBR_RECLAIM`) from authoritative `SCHED`-protected
+    /// state. Only rescans `self.domains` when `self.sched_hints_dirty` is set (deadline/waiter
+    /// expired or removed), keeping normal syscall traps strictly O(1).
+    pub(super) fn sync_sched_fastpath_state(&mut self, allow_wake_idle: bool) {
+        if self.sched_hints_dirty {
+            self.sched_hints_dirty = false;
+            let mut earliest_deadline: u64 = u64::MAX;
+            let mut has_console_waiters = false;
 
-        if !self.dma_drain.is_empty() {
-            earliest_deadline = earliest_deadline.min(self.earliest_dma_drain_deadline_ns);
-        }
-        if !self.escrow.is_empty() {
-            earliest_deadline = earliest_deadline.min(self.earliest_escrow_expiry_ns);
-        }
+            if !self.dma_drain.is_empty() {
+                earliest_deadline = earliest_deadline.min(self.earliest_dma_drain_deadline_ns);
+            }
+            if !self.escrow.is_empty() {
+                earliest_deadline = earliest_deadline.min(self.earliest_escrow_expiry_ns);
+            }
 
-        let console_owned_by_user = self.console_uart_mmio_owner.is_some();
-        for dom in &self.domains {
-            if dom.is_dead() {
-                continue;
-            }
-            if dom.futex_waiter_count() > 0 {
-                let mem = dom.mem.lock();
-                for fw in &mem.futex_waiters {
-                    if fw.deadline_ns > 0 {
-                        earliest_deadline = earliest_deadline.min(fw.deadline_ns);
+            let console_owned_by_user = self.console_uart_mmio_owner.is_some();
+            for dom in &self.domains {
+                if dom.is_dead() {
+                    continue;
+                }
+                if dom.futex_waiter_count() > 0 {
+                    let mem = dom.mem.lock();
+                    for fw in &mem.futex_waiters {
+                        if fw.deadline_ns > 0 {
+                            earliest_deadline = earliest_deadline.min(fw.deadline_ns);
+                        }
+                    }
+                }
+                for (vidx, vc) in dom.vcores.iter().enumerate() {
+                    if let Some((dl, _)) = vc.timer_deadline_ns {
+                        earliest_deadline = earliest_deadline.min(dl);
+                    }
+                    for w in &vc.pending_wait_any {
+                        if w.deadline_ns > 0 {
+                            earliest_deadline = earliest_deadline.min(w.deadline_ns);
+                        }
+                        if !console_owned_by_user
+                            && vidx == 0
+                            && dom.trust_tier <= TrustTier::System
+                            && w.sources.iter().any(|s| {
+                                matches!(s, WaitSource::SelfConsole | WaitSource::SystemRing)
+                            })
+                        {
+                            has_console_waiters = true;
+                        }
+                    }
+                    if let VCoreState::Parked { deadline_ns, .. } = vc.state {
+                        if deadline_ns > 0 {
+                            earliest_deadline = earliest_deadline.min(deadline_ns);
+                        }
                     }
                 }
             }
-            for (vidx, vc) in dom.vcores.iter().enumerate() {
-                if let Some((dl, _)) = vc.timer_deadline_ns {
-                    earliest_deadline = earliest_deadline.min(dl);
-                }
-                for w in &vc.pending_wait_any {
-                    if w.deadline_ns > 0 {
-                        earliest_deadline = earliest_deadline.min(w.deadline_ns);
-                    }
-                    if !console_owned_by_user
-                        && vidx == 0
-                        && dom.trust_tier <= TrustTier::System
-                        && w.sources
-                            .iter()
-                            .any(|s| matches!(s, WaitSource::SelfConsole | WaitSource::SystemRing))
-                    {
-                        has_console_waiters = true;
-                    }
-                }
-                if let VCoreState::Parked { deadline_ns, .. } = vc.state {
-                    if deadline_ns > 0 {
-                        earliest_deadline = earliest_deadline.min(deadline_ns);
-                    }
-                }
+
+            if PENDING_WAIT_DEADLINES.load(Ordering::Relaxed) != earliest_deadline {
+                PENDING_WAIT_DEADLINES.store(earliest_deadline, Ordering::Release);
+            }
+            if HAS_CONSOLE_WAITERS.load(Ordering::Relaxed) != has_console_waiters {
+                HAS_CONSOLE_WAITERS.store(has_console_waiters, Ordering::Release);
             }
         }
 
         let global_runnable = GLOBAL_RUNNABLE_COUNT.load(Ordering::Acquire);
-        if PENDING_WAIT_DEADLINES.load(Ordering::Relaxed) != earliest_deadline {
-            PENDING_WAIT_DEADLINES.store(earliest_deadline, Ordering::Release);
-        }
-        if HAS_CONSOLE_WAITERS.load(Ordering::Relaxed) != has_console_waiters {
-            HAS_CONSOLE_WAITERS.store(has_console_waiters, Ordering::Release);
-        }
         let pending_qsbr = self.qsbr.pending_count() > 0;
         if PENDING_QSBR_RECLAIM.load(Ordering::Relaxed) != pending_qsbr {
             PENDING_QSBR_RECLAIM.store(pending_qsbr, Ordering::Release);
@@ -1111,7 +1218,7 @@ impl KernelRuntime {
 
         if allow_wake_idle && global_runnable > 0 {
             fence(Ordering::SeqCst);
-            nudge_idle_scheduler_core_if_sleeping(crate::arch::current_cpu().cpu_id);
+            let _ = nudge_idle_scheduler_core_if_sleeping(crate::arch::current_cpu().cpu_id);
         }
     }
 
@@ -1576,6 +1683,7 @@ impl KernelRuntime {
             vc.pending_wait_any.clear();
             vc.timer_deadline_ns = None;
         }
+        self.sched_hints_dirty = true;
         sqpoll::unregister_domain(did);
         if was_sqpoll {
             scheduler::on_sqpoll_domain_disabled();
@@ -1703,6 +1811,14 @@ impl KernelRuntime {
             let tel = self.domains[domain_idx].telemetry();
             tel.quota_used_bytes.store(used, Ordering::Relaxed);
             tel.quota_limit_bytes.store(limit, Ordering::Relaxed);
+        }
+    }
+
+    fn refresh_system_telemetry_if_due(&mut self, now_ns: u64) {
+        const TELEMETRY_CADENCE_NS: u64 = 25_000_000; // 40 Hz (instead of 2,000 Hz under SCHED)
+        if now_ns.saturating_sub(self.last_telemetry_ns) >= TELEMETRY_CADENCE_NS {
+            self.last_telemetry_ns = now_ns;
+            self.refresh_system_telemetry();
         }
     }
 
@@ -2070,6 +2186,7 @@ impl KernelRuntime {
                 running_on: None,
                 last_cpu: None,
                 queued_on: None,
+                slice_used_ns: 0,
                 cap_revoked: false,
                 sys_ring: Some(vcore0_sys_ring),
                 pending_wait_any: Vec::new(),

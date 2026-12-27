@@ -293,6 +293,7 @@ impl KernelRuntime {
                     running_on: None,
                     last_cpu: None,
                     queued_on: None,
+                    slice_used_ns: 0,
                     cap_revoked: false,
                     sys_ring,
                     pending_wait_any: Vec::new(),

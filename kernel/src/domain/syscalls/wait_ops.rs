@@ -10,7 +10,9 @@ use cairn_core::cspace::CapKind;
 use cairn_core::flight::emit_flight;
 use cairn_rt::ACTIVE_BITMAP_WORDS;
 
-use crate::domain::state::{IPC_STATE, NEXT_WATCH_GEN, PENDING_WAIT_DEADLINES, domain_meta};
+use crate::domain::state::{
+    HAS_CONSOLE_WAITERS, IPC_STATE, NEXT_WATCH_GEN, PENDING_WAIT_DEADLINES, domain_meta,
+};
 use crate::domain::{
     DOMAIN_STATE_EXITED, DOMAIN_STATE_FAULTED, DOMAIN_STATE_PARKED, DOMAIN_STATE_RUNNING,
     FutexWaiter, IrqWatch, KernelRuntime, MAX_FUTEX_WAITERS, MAX_PENDING_WAIT_ANY,
@@ -311,6 +313,9 @@ impl KernelRuntime {
             self.refresh_domain_wait_any_dag(domain_idx);
         }
         let woke = !completed.is_empty();
+        if woke {
+            self.sched_hints_dirty = true;
+        }
         for cqe in completed {
             self.push_system_cqe_vcore_inner(domain_idx, vcore_idx, cqe);
         }
@@ -592,6 +597,15 @@ impl KernelRuntime {
 
         let deadline_ns = crate::arch::monotonic_ns().saturating_add(timeout_ns);
         PENDING_WAIT_DEADLINES.fetch_min(deadline_ns, Ordering::AcqRel);
+        if self.console_uart_mmio_owner.is_none()
+            && vcore_idx == 0
+            && self.domains[domain_idx].trust_tier <= TrustTier::System
+            && sources
+                .iter()
+                .any(|s| matches!(s, WaitSource::SelfConsole | WaitSource::SystemRing))
+        {
+            HAS_CONSOLE_WAITERS.store(true, Ordering::Release);
+        }
         self.domains[domain_idx].vcores[vcore_idx]
             .pending_wait_any
             .push(PendingWaitAny {

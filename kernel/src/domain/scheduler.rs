@@ -25,9 +25,12 @@ use super::state::{
     domain_meta,
 };
 
-/// Off-hot-path global housekeeping cadence (500 µs) for `poll_expired_dma_drains`,
-/// `poll_external_irqs`, and `refresh_system_telemetry` on syscall traps.
-const HOUSEKEEP_CADENCE_NS: u64 = 500_000;
+/// Off-hot-path external IRQ / DMA housekeeping cadence (2 ms).
+const HOUSEKEEP_CADENCE_NS: u64 = 2_000_000;
+/// Timeslice quantum for `User` / `Untrusted` VCores before mandatory rotation (4 ms).
+const USER_SLICE_NS: u64 = 4_000_000;
+/// Timeslice quantum for `Kernel` / `System` VCores before fair rotation (8 ms).
+const SYSTEM_SLICE_NS: u64 = 8_000_000;
 
 /// Count of live domains that have enabled zero-trap `SQPOLL`.
 ///
@@ -118,8 +121,8 @@ pub(super) fn wake_sqpoll_core() {
 
 /// Lock-free wake of a single sleeping scheduler core (if any) without bumping runnable counts.
 #[inline]
-pub(super) fn nudge_idle_scheduler_core_if_sleeping(exclude_cpu: u32) {
-    nudge_idle_scheduler_core_prefer_if_sleeping(exclude_cpu, None);
+pub(super) fn nudge_idle_scheduler_core_if_sleeping(exclude_cpu: u32) -> bool {
+    nudge_idle_scheduler_core_prefer_if_sleeping(exclude_cpu, None)
 }
 
 static NEXT_IDLE_WAKE_CPU: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -128,7 +131,7 @@ static NEXT_IDLE_WAKE_CPU: core::sync::atomic::AtomicU32 = core::sync::atomic::A
 pub(super) fn nudge_idle_scheduler_core_prefer_if_sleeping(
     exclude_cpu: u32,
     prefer_cpu: Option<u32>,
-) {
+) -> bool {
     let exclude_bit = if (exclude_cpu as usize) < MAX_CPUS {
         1u64 << exclude_cpu
     } else {
@@ -159,6 +162,9 @@ pub(super) fn nudge_idle_scheduler_core_prefer_if_sleeping(
         }
         IDLE_SCHED_CORES.fetch_and(!(1u64 << target), Ordering::AcqRel);
         crate::arch::send_ipi(target);
+        true
+    } else {
+        false
     }
 }
 
@@ -299,6 +305,7 @@ impl KernelRuntime {
     }
 
     pub(super) fn poll_timers_and_deadlines(&mut self) {
+        self.sched_hints_dirty = true;
         let now = crate::arch::monotonic_ns();
         let _ = self.escrow.purge_expired(now);
         if self.escrow.is_empty() {
@@ -352,8 +359,9 @@ impl KernelRuntime {
         }
     }
 
-    /// Pops the first valid runnable, unowned `(dom_idx, vcore_idx)` from `CPU_RUNQUEUES[q_cpu]`
-    /// (Level 3 leaf lock) satisfying `is_smt_isolated` (when `require_smt_isolated` is `true`).
+    /// Pops the highest-priority (`Kernel < System < User < Untrusted`, FIFO within tier)
+    /// valid runnable, unowned `(dom_idx, vcore_idx)` from `CPU_RUNQUEUES[q_cpu]` (Level 3
+    /// leaf lock) satisfying `is_smt_isolated` (when `require_smt_isolated` is `true`).
     fn pop_eligible_from_queue<F>(
         &mut self,
         q_cpu: usize,
@@ -365,6 +373,8 @@ impl KernelRuntime {
     {
         let mut q = CPU_RUNQUEUES[q_cpu].lock();
         let mut pos = 0usize;
+        let mut best_pos: Option<usize> = None;
+        let mut best_prio: u8 = u8::MAX;
         while pos < q.entries.len() {
             let (didx, vidx) = q.entries[pos];
             let valid = didx < self.domains.len()
@@ -383,22 +393,32 @@ impl KernelRuntime {
                 decrement_global_runnable(1);
                 continue;
             }
-            if !require_smt_isolated || is_smt_isolated(self.domains[didx].trust_tier) {
-                if pos == 0 {
-                    let _ = q.entries.pop_front();
-                } else {
-                    q.entries.remove(pos);
+            let tier = self.domains[didx].trust_tier;
+            if !require_smt_isolated || is_smt_isolated(tier) {
+                let prio = tier as u8;
+                if prio < best_prio {
+                    best_prio = prio;
+                    best_pos = Some(pos);
+                    if prio <= TrustTier::System as u8 {
+                        // Fast path: Kernel/System FIFO hit, no need to scan further.
+                        break;
+                    }
                 }
-                self.domains[didx].vcores[vidx].queued_on = None;
-                CORE_STATES[q_cpu]
-                    .local_runnable_hint
-                    .store(q.entries.len() as u32, Ordering::Release);
-                decrement_global_runnable(1);
-                return Some((didx, vidx));
             }
             pos += 1;
         }
-        None
+        let chosen_pos = best_pos?;
+        let (didx, vidx) = if chosen_pos == 0 {
+            q.entries.pop_front()?
+        } else {
+            q.entries.remove(chosen_pos)?
+        };
+        self.domains[didx].vcores[vidx].queued_on = None;
+        CORE_STATES[q_cpu]
+            .local_runnable_hint
+            .store(q.entries.len() as u32, Ordering::Release);
+        decrement_global_runnable(1);
+        Some((didx, vidx))
     }
 
     /// Selects the next runnable, unowned `(dom_idx, vcore_idx)` for `cpu_id` in O(1) from
@@ -506,6 +526,7 @@ impl KernelRuntime {
         let vc = &mut dom.vcores[chosen_vidx];
         vc.running_on = Some(cpu_id);
         vc.last_cpu = Some(cpu_id);
+        vc.slice_used_ns = 0;
         if cpu_idx < MAX_CPUS {
             CORE_STATES[cpu_idx].set_running(dom_id, tier);
         }
@@ -810,11 +831,20 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 }
                 rt.sync_remote_quiescent_states();
                 rt.drain_qsbr_reclaimable();
-                LAST_HOUSEKEEP_NS.store(crate::arch::monotonic_ns(), Ordering::Relaxed);
-                rt.poll_expired_dma_drains();
-                rt.poll_timers_and_deadlines();
+                let now_hk = crate::arch::monotonic_ns();
+                LAST_HOUSEKEEP_NS.store(now_hk, Ordering::Relaxed);
+                if now_hk >= rt.earliest_dma_drain_deadline_ns {
+                    rt.poll_expired_dma_drains();
+                    rt.sched_hints_dirty = true;
+                }
+                if matches!(reason, IdleWakeReason::Deadline)
+                    || now_hk >= PENDING_WAIT_DEADLINES.load(Ordering::Acquire)
+                    || now_hk >= rt.earliest_escrow_expiry_ns
+                {
+                    rt.poll_timers_and_deadlines();
+                }
                 let _ = rt.poll_external_irqs();
-                rt.refresh_system_telemetry();
+                rt.refresh_system_telemetry_if_due(now_hk);
                 if stop_on_sqpoll && sqpoll_mode_active() {
                     rt.migrate_sqpoll_cpu_runqueue();
                     picked = None;
@@ -1223,50 +1253,66 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 }
             }
 
-            // Off-hot-path housekeeping:
-            // - On `UserExit::Irq` or when `LAST_HOUSEKEEP_NS` cadence (500 µs) expires,
-            //   run full DMA drain, timer/deadline, external IRQ, and telemetry polling.
-            // - Otherwise (e.g. `RingEnter` syscall hot path), only poll timers/deadlines
-            //   if an armed deadline has actually expired (`now >= PENDING_WAIT_DEADLINES`).
+            // Deadline-gated housekeeping (zero wasted full-domain scans under global `SCHED`):
+            // - `poll_timers_and_deadlines()` ONLY runs when a deadline actually expired.
+            // - `poll_expired_dma_drains()` ONLY runs when a DMA drain deadline actually expired.
+            // - `refresh_system_telemetry_if_due()` runs at 40 Hz (every 25 ms), not 2,000 Hz.
             let is_irq = matches!(exit, UserExit::Irq);
             let last_hk = LAST_HOUSEKEEP_NS.load(Ordering::Relaxed);
             let mut did_housekeep = false;
+            let next_dl = PENDING_WAIT_DEADLINES.load(Ordering::Acquire);
+            if exit_ns >= rt.earliest_dma_drain_deadline_ns {
+                rt.poll_expired_dma_drains();
+                rt.sched_hints_dirty = true;
+                did_housekeep = true;
+            }
+            if (next_dl != u64::MAX && exit_ns >= next_dl)
+                || exit_ns >= rt.earliest_escrow_expiry_ns
+            {
+                rt.poll_timers_and_deadlines();
+                did_housekeep = true;
+            }
             if is_irq || exit_ns.saturating_sub(last_hk) >= HOUSEKEEP_CADENCE_NS {
                 LAST_HOUSEKEEP_NS.store(exit_ns, Ordering::Relaxed);
-                rt.poll_expired_dma_drains();
-                rt.poll_timers_and_deadlines();
                 let _ = rt.poll_external_irqs();
-                rt.refresh_system_telemetry();
+                rt.refresh_system_telemetry_if_due(exit_ns);
                 did_housekeep = true;
-            } else {
-                let next_dl = PENDING_WAIT_DEADLINES.load(Ordering::Acquire);
-                if next_dl != u64::MAX {
-                    let now_ns = crate::arch::monotonic_ns();
-                    if now_ns >= next_dl {
-                        if now_ns >= rt.earliest_dma_drain_deadline_ns {
-                            rt.poll_expired_dma_drains();
-                        }
-                        rt.poll_timers_and_deadlines();
-                    }
-                }
             }
 
+            let ran_ns = exit_ns.saturating_sub(enter_ns);
             let still_runnable = !rt.domains[dom_idx].is_dead()
                 && rt.domains[dom_idx].vcores[vcore_idx].state == VCoreState::Runnable;
+            let slice_expired = if still_runnable {
+                let slice_budget = if rt.domains[dom_idx].trust_tier <= TrustTier::System {
+                    SYSTEM_SLICE_NS
+                } else {
+                    USER_SLICE_NS
+                };
+                let vc = &mut rt.domains[dom_idx].vcores[vcore_idx];
+                vc.slice_used_ns = vc.slice_used_ns.saturating_add(ran_ns);
+                vc.slice_used_ns >= slice_budget
+            } else {
+                false
+            };
+            let explicit_yield =
+                matches!(exit, UserExit::RingEnter { flags, .. } if (flags & enter_flags::YIELD) != 0);
             let wants_resched = resched_requested
                 || is_irq
-                || matches!(exit, UserExit::RingEnter { flags, .. } if (flags & enter_flags::YIELD) != 0);
+                || explicit_yield
+                || (slice_expired && GLOBAL_RUNNABLE_COUNT.load(Ordering::Acquire) > 0);
 
             if stop_on_sqpoll && sqpoll_mode_active() {
                 if still_runnable {
+                    rt.domains[dom_idx].vcores[vcore_idx].slice_used_ns = 0;
                     rt.enqueue_and_wake(dom_idx, vcore_idx);
                 }
                 rt.migrate_sqpoll_cpu_runqueue();
                 picked = None;
                 rt.sync_sched_fastpath_state(true);
             } else if still_runnable && wants_resched {
-                // Preemption or explicit `YIELD`: give other queued VCores (local or stolen)
-                // first chance before resuming the outgoing VCore.
+                // Preemption, slice expiry, or explicit `YIELD`: give other queued VCores
+                // (prioritizing Kernel/System over User/Untrusted) first chance before resuming.
+                rt.domains[dom_idx].vcores[vcore_idx].slice_used_ns = 0;
                 picked = rt.pick_next_vcore(cpu_id);
                 if picked.is_some() {
                     rt.enqueue_and_wake(dom_idx, vcore_idx);
@@ -1304,6 +1350,7 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                     }
                     picked = Some((dom_idx, vcore_idx, dom_id, tier_now, vspace_now, mem_now));
                 } else {
+                    rt.domains[dom_idx].vcores[vcore_idx].slice_used_ns = 0;
                     let _ = rt.enqueue_runnable(dom_idx, vcore_idx);
                     picked = rt.pick_next_vcore(cpu_id);
                 }
@@ -1312,11 +1359,19 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 // Outgoing VCore parked, faulted, trapped, or exited: pick next runnable VCore.
                 picked = rt.pick_next_vcore(cpu_id);
                 if picked.is_none() && !did_housekeep {
-                    LAST_HOUSEKEEP_NS.store(crate::arch::monotonic_ns(), Ordering::Relaxed);
-                    rt.poll_expired_dma_drains();
-                    rt.poll_timers_and_deadlines();
+                    let now_hk = crate::arch::monotonic_ns();
+                    LAST_HOUSEKEEP_NS.store(now_hk, Ordering::Relaxed);
+                    if now_hk >= rt.earliest_dma_drain_deadline_ns {
+                        rt.poll_expired_dma_drains();
+                        rt.sched_hints_dirty = true;
+                    }
+                    if now_hk >= PENDING_WAIT_DEADLINES.load(Ordering::Acquire)
+                        || now_hk >= rt.earliest_escrow_expiry_ns
+                    {
+                        rt.poll_timers_and_deadlines();
+                    }
                     let _ = rt.poll_external_irqs();
-                    rt.refresh_system_telemetry();
+                    rt.refresh_system_telemetry_if_due(now_hk);
                     if !(stop_on_sqpoll && sqpoll_mode_active()) {
                         picked = rt.pick_next_vcore(cpu_id);
                     }
