@@ -494,11 +494,10 @@ cairn_build_qemu_base_cmd() {
     case "$arch" in
         aarch64)
             if [[ "$use_hvf" == "1" ]]; then
-                ACCEL_LABEL="Apple Silicon HVF (-accel hvf -cpu host)"
-                iommu_opt=""
+                ACCEL_LABEL="Apple Silicon HVF + SMMUv3 (-accel hvf -cpu host)"
                 QEMU_CMD=(
                     qemu-system-aarch64
-                    -M virt,gic-version=3
+                    -M virt,gic-version=3,iommu=smmuv3
                     -accel hvf
                     -cpu host
                     -smp "$smp"

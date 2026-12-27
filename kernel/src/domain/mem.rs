@@ -961,6 +961,8 @@ impl KernelRuntime {
                 return Cqe::simple(sqe.user_data, e, 0);
             }
         }
+        self.console_uart_mmio_owner = Some(self.domains[domain_idx].id);
+        super::HAS_CONSOLE_WAITERS.store(false, Ordering::Release);
         Cqe {
             user_data: sqe.user_data,
             result: PAGE_SIZE as i64,

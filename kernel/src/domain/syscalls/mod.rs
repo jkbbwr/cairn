@@ -323,6 +323,9 @@ impl KernelRuntime {
     }
 
     fn poll_console_rx(&mut self) -> bool {
+        if self.console_uart_mmio_owner.is_some() {
+            return !self.console_rx_buf.is_empty();
+        }
         while self.console_rx_buf.len() < MAX_CONSOLE_RX_BUF {
             match crate::arch::console_read_byte() {
                 Some(b) => self.console_rx_buf.push_back(b),

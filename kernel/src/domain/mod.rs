@@ -729,6 +729,10 @@ struct KernelRuntime {
     irq_watches: Vec<IrqWatch>,
     pending_irqs: Vec<u32>,
     console_rx_buf: VecDeque<u8>,
+    /// Domain ID that currently owns direct EL0/U-mode MMIO access to the console UART
+    /// via `OP_PLATFORM_MMIO_MAP` (e.g. `tty-svc` on AArch64 PL011 / RISC-V NS16550A).
+    /// While `Some`, the kernel must never drain hardware UART RX behind userspace's back.
+    console_uart_mmio_owner: Option<u32>,
     domains: Vec<Domain>,
     next_domain_id: u32,
     next_asid: u16,
@@ -773,6 +777,7 @@ impl KernelRuntime {
                 irq_watches: Vec::new(),
                 pending_irqs: Vec::new(),
                 console_rx_buf: VecDeque::new(),
+                console_uart_mmio_owner: None,
                 domains: Vec::new(),
                 next_domain_id: 1,
                 next_asid: 1,
@@ -1053,6 +1058,7 @@ impl KernelRuntime {
             earliest_deadline = earliest_deadline.min(self.earliest_escrow_expiry_ns);
         }
 
+        let console_owned_by_user = self.console_uart_mmio_owner.is_some();
         for dom in &self.domains {
             if dom.is_dead() {
                 continue;
@@ -1073,7 +1079,8 @@ impl KernelRuntime {
                     if w.deadline_ns > 0 {
                         earliest_deadline = earliest_deadline.min(w.deadline_ns);
                     }
-                    if vidx == 0
+                    if !console_owned_by_user
+                        && vidx == 0
                         && dom.trust_tier <= TrustTier::System
                         && w.sources
                             .iter()
@@ -1479,6 +1486,9 @@ impl KernelRuntime {
         }
 
         let dead_dom_id = self.domains[didx].id;
+        if self.console_uart_mmio_owner == Some(dead_dom_id) {
+            self.console_uart_mmio_owner = None;
+        }
         let dead_asid = self.domains[didx].vspace_token.asid;
         self.shootdown_domain_tlb(dead_dom_id, dead_asid);
         let frames: Vec<PhysAddr> = {

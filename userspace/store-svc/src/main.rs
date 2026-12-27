@@ -226,13 +226,6 @@ impl StoreBackend {
         }
     }
 
-    fn read_at(&mut self, id: ObjId, offset: u64, dst: &mut [u8]) -> Result<usize, i64> {
-        match self {
-            Self::Disk(s) => s.read_at(id, offset, dst),
-            Self::Ram(s) => s.read_at(id, offset, dst),
-        }
-    }
-
     fn put_with_context(
         &mut self,
         ctx: &AutoMetaContext<'_>,
@@ -386,6 +379,9 @@ struct StoreState {
     fallback_clock_ns: u64,
     client: ClientIdentity,
     sealed_cache: Vec<SealedMapEntry>,
+    /// Single-object streaming read cache `(obj_id, generation, payload)` eliminating
+    /// O(N^2) full-extent disk re-reads during chunked `GET_CHUNK` / `GET_BY_ID` transfers.
+    last_read_cache: Option<(ObjId, u64, Vec<u8>)>,
     staged_put: Option<StagedPut>,
     next_stage_id: u64,
     next_ud: u64,
@@ -419,10 +415,43 @@ impl StoreState {
     }
 
     fn clear_sealed_cache(&mut self, sys: &mut SystemRing) {
+        self.last_read_cache = None;
         let entries = core::mem::take(&mut self.sealed_cache);
         for entry in entries {
             self.revoke_cap(sys, entry.mem_cap);
         }
+    }
+
+    /// Reads a slice `[offset..offset+dst.len())` of `(obj_id, generation)`, populating
+    /// `last_read_cache` once per object so multi-chunk streaming reads do O(1) disk I/O.
+    fn read_chunk_cached(
+        &mut self,
+        obj_id: ObjId,
+        generation: u64,
+        offset: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, i64> {
+        let hit = self
+            .last_read_cache
+            .as_ref()
+            .is_some_and(|(cid, cgen, _)| *cid == obj_id && *cgen == generation);
+        if !hit {
+            let data = match self.backend.as_mut() {
+                Some(b) => b.read_all(obj_id)?,
+                None => return Err(errno::ERR_INVAL),
+            };
+            self.last_read_cache = Some((obj_id, generation, data));
+        }
+        let Some((_, _, ref data)) = self.last_read_cache else {
+            return Err(errno::ERR_INVAL);
+        };
+        if offset >= data.len() || dst.is_empty() {
+            return Ok(0);
+        }
+        let avail = data.len() - offset;
+        let n = avail.min(dst.len());
+        dst[..n].copy_from_slice(&data[offset..offset + n]);
+        Ok(n)
     }
 
     /// Evicts and revokes any cached zero-copy `MAP_SEALED` capability for `obj_id` so
@@ -444,6 +473,7 @@ impl StoreState {
 
     /// Revalidates cached sealed objects after a snapshot rollback, revoking any invalidated caps.
     fn prune_sealed_cache_after_rollback(&mut self, sys: &mut SystemRing) {
+        self.last_read_cache = None;
         let mut stale_caps = Vec::new();
         let backend = self.backend.as_ref();
         self.sealed_cache.retain(|entry| {
@@ -704,6 +734,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         fallback_clock_ns: 0,
         client,
         sealed_cache: Vec::new(),
+        last_read_cache: None,
         staged_put: None,
         next_stage_id: 1,
         next_ud,
@@ -1061,11 +1092,13 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                             .map(<[u8]>::to_vec);
                         let res = match req.as_deref().and_then(decode_name_req) {
                             Some(name) => match st.backend.as_mut() {
-                                Some(b) => b
-                                    .resolve_id(name)
-                                    .and_then(|id| b.delete(id))
-                                    .err()
-                                    .unwrap_or(errno::OK),
+                                Some(b) => match b.resolve_id(name).and_then(|id| b.delete(id)) {
+                                    Ok(()) => {
+                                        st.last_read_cache = None;
+                                        errno::OK
+                                    }
+                                    Err(e) => e,
+                                },
                                 None => errno::ERR_INVAL,
                             },
                             None => errno::ERR_INVAL,
@@ -1368,11 +1401,11 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                 let meta_res = match st.backend.as_ref() {
                                     Some(b) => b
                                         .resolve_id(name)
-                                        .and_then(|id| b.meta(id).map(|m| (id, m.size))),
+                                        .and_then(|id| b.meta(id).map(|m| (id, m.generation, m.size))),
                                     None => Err(errno::ERR_INVAL),
                                 };
                                 match meta_res {
-                                    Ok((id, total_size)) => {
+                                    Ok((id, generation, total_size)) => {
                                         let total_u32 =
                                             total_size.min(u32::MAX as u64) as u32;
                                         let avail = total_size.saturating_sub(offset) as usize;
@@ -1388,16 +1421,18 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                                 total_u32,
                                             )
                                         } else {
-                                            match (
-                                                st.backend.as_mut(),
-                                                srv.slab_mut().slot_slice_mut(
-                                                    STORE_RESP_SLOT_IDX,
-                                                    0,
-                                                    want as u32,
-                                                ),
+                                            match srv.slab_mut().slot_slice_mut(
+                                                STORE_RESP_SLOT_IDX,
+                                                0,
+                                                want as u32,
                                             ) {
-                                                (Some(b), Some(dst)) => {
-                                                    match b.read_at(id, offset, dst) {
+                                                Some(dst) => {
+                                                    match st.read_chunk_cached(
+                                                        id,
+                                                        generation,
+                                                        offset as usize,
+                                                        dst,
+                                                    ) {
                                                         Ok(n) => Cqe::slab(
                                                             sqe.user_data,
                                                             n as i64,
@@ -1412,7 +1447,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                                         }
                                                     }
                                                 }
-                                                _ => Cqe::simple(
+                                                None => Cqe::simple(
                                                     sqe.user_data,
                                                     errno::ERR_INVAL,
                                                     0,
@@ -1691,11 +1726,11 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                         (sqe.args[2] as usize).min(slot_size)
                     };
                     let meta_res = match st.backend.as_ref() {
-                        Some(b) => b.meta(id).map(|m| m.size),
+                        Some(b) => b.meta(id).map(|m| (m.generation, m.size)),
                         None => Err(errno::ERR_INVAL),
                     };
                     match meta_res {
-                        Ok(total_size) => {
+                        Ok((generation, total_size)) => {
                             let total_u32 = total_size.min(u32::MAX as u64) as u32;
                             let avail = total_size.saturating_sub(offset) as usize;
                             let want = avail.min(max_resp);
@@ -1712,15 +1747,17 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                             } else {
                                 let slab_slot = srv.slab().slab_slot();
                                 let slab_gen = srv.slab().slab_gen();
-                                match (
-                                    st.backend.as_mut(),
-                                    srv.slab_mut().slot_slice_mut(
-                                        STORE_RESP_SLOT_IDX,
-                                        0,
-                                        want as u32,
-                                    ),
+                                match srv.slab_mut().slot_slice_mut(
+                                    STORE_RESP_SLOT_IDX,
+                                    0,
+                                    want as u32,
                                 ) {
-                                    (Some(b), Some(dst)) => match b.read_at(id, offset, dst) {
+                                    Some(dst) => match st.read_chunk_cached(
+                                        id,
+                                        generation,
+                                        offset as usize,
+                                        dst,
+                                    ) {
                                         Ok(n) => Cqe::slab(
                                             sqe.user_data,
                                             n as i64,
@@ -1732,7 +1769,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                         ),
                                         Err(e) => Cqe::simple(sqe.user_data, e, 0),
                                     },
-                                    _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
                                 }
                             }
                         }
@@ -1806,7 +1843,13 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 store_svc_op::DELETE_BY_ID => {
                     let id = sqe.args[0];
                     let res = match st.backend.as_mut() {
-                        Some(b) => b.delete(id).err().unwrap_or(errno::OK),
+                        Some(b) => match b.delete(id) {
+                            Ok(()) => {
+                                st.last_read_cache = None;
+                                errno::OK
+                            }
+                            Err(e) => e,
+                        },
                         None => errno::ERR_INVAL,
                     };
                     Cqe::simple(sqe.user_data, res, 0)
@@ -1885,6 +1928,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 store_svc_op::SHUTDOWN => {
                     is_shutdown = true;
                     st.staged_put = None;
+                    st.last_read_cache = None;
                     st.clear_sealed_cache(sys);
                     let res = match st.backend.take() {
                         Some(b) => match b.shutdown(sys, &mut st.next_ud) {

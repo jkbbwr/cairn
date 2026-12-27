@@ -2128,6 +2128,28 @@ impl InitShellHost {
         }
 
         self.publish_gui_domains();
+        if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+            let mut desc_buf = [0u8; 512];
+            let desc_len = {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                fb_svc.describe(sys, &mut desc_buf).ok()
+            };
+            if let Some(n) = desc_len {
+                if let Ok(text) = core::str::from_utf8(&desc_buf[..n]) {
+                    let mut display = "unknown";
+                    let mut backend = "unknown";
+                    for line in text.lines() {
+                        if let Some(v) = line.strip_prefix("mode     : ") {
+                            display = v.trim();
+                        } else if let Some(v) = line.strip_prefix("backend  : ") {
+                            backend = v.trim();
+                        }
+                    }
+                    let line = format!("[gui] display: {display} | backend: {backend}\r\n");
+                    self.write_str(&line);
+                }
+            }
+        }
         self.write_str(
             "\x1b[1;36m[gui] Multi-app capability desktop active (Super+Enter/+Term, Super+M/+Monitor, Super+C/+Clock, Super+Q close, Super+Space swap, Super+F monocle, Ctrl+] Admin).\x1b[0m\r\n",
         );
@@ -2261,12 +2283,14 @@ impl InitShellHost {
         let mut net_dom_id: u32 = 0;
 
         // 1. Autostart out-of-process broker-svc on its capability endpoint.
+        self.write_str("[boot] services:");
         if self.broker.is_none() {
             let (policy, quota_bytes) = self.boot_tree_service_policy(
                 &["broker", "broker-svc"],
                 RestartPolicy::OnFault,
             );
             if let Some((dom_cap, dom_id)) = self.spawn_broker_svc_instance(quota_bytes) {
+                self.write_str(" broker");
                 broker_dom_id = dom_id;
                 self.tracked.push(TrackedDomain {
                     alias: String::from("broker-svc"),
@@ -2291,6 +2315,7 @@ impl InitShellHost {
             let (policy, quota_bytes) =
                 self.boot_tree_service_policy(&["tty", "tty-svc"], RestartPolicy::OnFault);
             if let Some((dom_cap, dom_id)) = self.spawn_tty_svc_instance(quota_bytes) {
+                self.write_str(" tty");
                 tty_dom_id = dom_id;
                 self.tracked.push(TrackedDomain {
                     alias: String::from("tty"),
@@ -2317,6 +2342,7 @@ impl InitShellHost {
                 RestartPolicy::OnFault,
             );
             if let Some((dom_cap, dom_id)) = self.spawn_store_svc_instance(quota_bytes) {
+                self.write_str(" store");
                 store_dom_id = dom_id;
                 self.tracked.push(TrackedDomain {
                     alias: String::from("store"),
@@ -2341,6 +2367,7 @@ impl InitShellHost {
             let (policy, quota_bytes) =
                 self.boot_tree_service_policy(&["fs", "fs-svc"], RestartPolicy::OnFault);
             if let Some((dom_cap, dom_id)) = self.spawn_fs_svc_instance(quota_bytes) {
+                self.write_str(" fs");
                 self.tracked.push(TrackedDomain {
                     alias: String::from("fs"),
                     cap_id: dom_cap,
@@ -2364,6 +2391,7 @@ impl InitShellHost {
             let (policy, quota_bytes) =
                 self.boot_tree_service_policy(&["net", "net-svc"], RestartPolicy::OnFault);
             if let Some((dom_cap, dom_id)) = self.spawn_net_svc_instance(quota_bytes) {
+                self.write_str(" net");
                 net_dom_id = dom_id;
                 self.tracked.push(TrackedDomain {
                     alias: String::from("net"),
@@ -2388,6 +2416,7 @@ impl InitShellHost {
             let (policy, quota_bytes) =
                 self.boot_tree_service_policy(&["vault", "vault-svc"], RestartPolicy::OnFault);
             if let Some((dom_cap, dom_id)) = self.spawn_vault_svc_instance(quota_bytes) {
+                self.write_str(" vault");
                 self.tracked.push(TrackedDomain {
                     alias: String::from("vault"),
                     cap_id: dom_cap,
@@ -2606,7 +2635,10 @@ impl InitShellHost {
         self.register_core_broker_records(broker_dom_id, tty_dom_id, store_dom_id, net_dom_id);
 
         // 9. Autostart fb-svc (`cairn.fb.v1`) only when a VirtIO-GPU PCI device (`1af4:1050`) is present.
-        let _ = self.start_fb_svc_if_present();
+        if self.start_fb_svc_if_present() {
+            self.write_str(" fb");
+        }
+        self.write_str("\r\n");
     }
 
     pub(crate) fn shutdown_boot_tree_services(&mut self) {
