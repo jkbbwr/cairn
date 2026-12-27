@@ -113,7 +113,8 @@ fn connect_audio_channel(state: &mut AppState) -> Result<AudioClientState, i64> 
         flags: 0,
         cap_or_grant: AUDIO_EP_CAP.raw(),
         user_data: ud_ring,
-        args: [AUDIO_RING_VA, 0, 0, 0],
+        // role=1 (PRODUCER): maps producer page RW, consumer page RO, slab RW.
+        args: [AUDIO_RING_VA, 1, 0, 0],
         ..Sqe::default()
     })?;
     if ring.result < 0 {

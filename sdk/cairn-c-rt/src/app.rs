@@ -246,7 +246,8 @@ pub unsafe extern "C" fn cairn_app_init(boot_ptr: usize, heap_bytes: usize) -> i
                     opcode: opcode::OP_RING_CREATE,
                     cap_or_grant: AUX_PROC_EP_CAP.raw(),
                     user_data: ud_ring,
-                    args: [AUX_PROC_RING_VA, 0, 0, 0],
+                    // role=1 (PRODUCER): maps producer page RW, consumer page RO, slab RW.
+                    args: [AUX_PROC_RING_VA, 1, 0, 0],
                     ..Sqe::default()
                 })
                 .ok()?;

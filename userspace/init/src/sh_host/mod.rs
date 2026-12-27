@@ -101,8 +101,17 @@ pub(crate) fn proc_caps_for_program(stem: &str, tier: TrustTier, args: &[&str]) 
                 | ProcCaps::FS_READ
                 | ProcCaps::PROC_SPAWN
         }
-        // Package manager: network + read-only FS + store rw (zero FS write, zero spawning).
-        "stone" => ProcCaps::NET | ProcCaps::FS_READ | ProcCaps::STORE_READ | ProcCaps::STORE_WRITE,
+        // Package manager: network + FS rw (SDK/src unpack) + store rw + child spawning (tcc -src builds).
+        "stone" => {
+            ProcCaps::NET
+                | ProcCaps::FS_READ
+                | ProcCaps::FS_WRITE
+                | ProcCaps::STORE_READ
+                | ProcCaps::STORE_WRITE
+                | ProcCaps::PROC_SPAWN
+        }
+        // Pure-C L0 DOOM: read WAD from store/fs and persist CoW savegames in cairn-store.
+        "doom" => ProcCaps::FS_READ | ProcCaps::STORE_READ | ProcCaps::STORE_WRITE,
         // SSH client: network + store rw for known_hosts/keys (zero FS write, zero spawning).
         "ssh" => ProcCaps::NET | ProcCaps::STORE_READ | ProcCaps::STORE_WRITE,
         // HTTP/HTTPS client: network only unless `-o`/`--output` writes a file/object.

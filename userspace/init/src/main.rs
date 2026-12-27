@@ -96,6 +96,10 @@ pub(crate) const BG_RING_VA_STRIDE: u64 = SERVICE_RING_VA_STRIDE;
 // Multi-client GUI desktop temporary LaunchBlock staging VA (slot 15).
 pub(crate) const FB_CLIENT_STAGING_VA: u64 = service_ring_va(15);
 
+// Per-slot GUI client secondary `cairn.proc.v1` SPSC rings (8 × 1 MiB in `0x0700_0000..0x0780_0000`).
+pub(crate) const GUI_PROC_RING_VA_BASE: u64 = 0x0000_0000_0700_0000;
+pub(crate) const GUI_PROC_RING_VA_STRIDE: u64 = SERVICE_RING_VA_STRIDE;
+
 pub(crate) const VAULT_SVC_RING_VA: u64 = service_ring_va(16);
 pub(crate) const PTY_SVC_RING_VA: u64 = service_ring_va(17);
 pub(crate) const USB_SVC_RING_VA: u64 = service_ring_va(18);

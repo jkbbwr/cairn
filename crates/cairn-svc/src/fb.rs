@@ -316,6 +316,8 @@ pub mod fb_spawn_app {
     pub const CLOCK: u32 = 3;
     /// Spawn an independent graphical 4-channel MIDI/chiptune tracker (`tracker`).
     pub const TRACKER: u32 = 4;
+    /// Supervisor-only trusted-path SAK Admin Terminal (`term --sak` at `TrustTier::System`).
+    pub const SAK_ADMIN: u32 = 5;
     /// Spawn a GUI application resolved dynamically by UTF-8 name in slab slot 0.
     pub const BY_NAME: u32 = 0xFFFF;
 }

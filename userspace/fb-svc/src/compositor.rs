@@ -1418,6 +1418,9 @@ impl Compositor {
         }
         self.begin_canvas_update(canvas);
         blit_surface_region(canvas, &self.surfaces[idx], dirty_x, dirty_y, dirty_w, dirty_h);
+        if self.launcher_open && !self.sak_active {
+            self.draw_launcher_menu(canvas);
+        }
         self.finish_canvas_update(canvas);
         Ok(())
     }
@@ -1433,6 +1436,13 @@ impl Compositor {
     #[inline]
     pub const fn top_bar_start_button_rect() -> HitRect {
         HitRect::new(8, 5, 86, 26)
+    }
+
+    /// Hit rectangle for the top-right `[ Exit SAK ]` button shown while SAK Admin mode is active.
+    #[inline]
+    pub const fn top_bar_sak_exit_rect(screen_w: u32) -> HitRect {
+        let btn_w = 104u32;
+        HitRect::new(screen_w.saturating_sub(btn_w + 8), 5, btn_w, 26)
     }
 
     /// Replaces the Start Menu / App Launcher catalog with live entries published by `init`
@@ -1689,19 +1699,48 @@ impl Compositor {
         canvas.fill_rect(0, TOP_BAR_HEIGHT - 1, w, 1, COLOR_TOPBAR_BORDER);
 
         if self.sak_active {
-            // Unspoofable crimson SAK ADMIN trusted-path banner.
-            let msg = "SAK ADMIN - UNTRUSTED INPUT SUSPENDED";
-            let pill_w = ((msg.len() as u32) * 8 + 24).min(w.saturating_sub(12));
-            let pill_x = (w.saturating_sub(pill_w)) / 2;
-            canvas.fill_rounded_rect(pill_x, 5, pill_w, 26, 5, COLOR_TOPBAR_SAK_PILL);
-            canvas.draw_str_8x16_bold(
-                pill_x + 12,
-                10,
-                pill_w.saturating_sub(24),
-                msg,
-                COLOR_TEXT_PRIMARY,
-                None,
-            );
+            // Unspoofable crimson SAK ADMIN trusted-path banner + clickable [ Exit SAK ] pill.
+            let exit_rect = Self::top_bar_sak_exit_rect(w);
+            let msg = "SAK ADMIN - UNTRUSTED INPUT SUSPENDED (Ctrl+] to exit)";
+            let max_banner_w = exit_rect.x.saturating_sub(20);
+            let pill_w = ((msg.len() as u32) * 8 + 24).min(max_banner_w);
+            let pill_x = 10u32;
+            if pill_w >= 48 {
+                canvas.fill_rounded_rect(pill_x, 5, pill_w, 26, 5, COLOR_TOPBAR_SAK_PILL);
+                canvas.draw_str_8x16_bold(
+                    pill_x + 12,
+                    10,
+                    pill_w.saturating_sub(24),
+                    msg,
+                    COLOR_TEXT_PRIMARY,
+                    None,
+                );
+            }
+            if exit_rect.x > 0 && exit_rect.w > 0 {
+                canvas.fill_rounded_rect(
+                    exit_rect.x,
+                    exit_rect.y,
+                    exit_rect.w,
+                    exit_rect.h,
+                    5,
+                    0x001E_293B,
+                );
+                canvas.draw_rect_outline(
+                    exit_rect.x,
+                    exit_rect.y,
+                    exit_rect.w,
+                    exit_rect.h,
+                    COLOR_TEXT_PRIMARY,
+                );
+                canvas.draw_str_8x16_bold(
+                    exit_rect.x + 12,
+                    10,
+                    exit_rect.w.saturating_sub(16),
+                    "Exit SAK",
+                    COLOR_TEXT_PRIMARY,
+                    None,
+                );
+            }
             return;
         }
 
@@ -2232,6 +2271,21 @@ impl Compositor {
                 self.sak_active = !self.sak_active;
                 if self.sak_active {
                     self.launcher_open = false;
+                    // Focus an existing admin surface on the active workspace, or ask init to
+                    // spawn a trusted-path [SYSTEM] SAK Admin Console so the user can type!
+                    let ws = self.active_workspace;
+                    if let Some(admin_id) = self
+                        .surfaces
+                        .iter()
+                        .find(|s| s.workspace == ws && s.is_admin_surface())
+                        .map(|s| s.id)
+                    {
+                        let _ = self.set_focus(admin_id, screen_w, screen_h);
+                    } else {
+                        self.spawn_requests = self.spawn_requests.saturating_add(1);
+                        out.spawn_window_requested = true;
+                        out.spawn_app_kind = Some(fb_spawn_app::SAK_ADMIN);
+                    }
                 }
                 out.redraw_chrome = true;
                 out.redraw_all = true;
@@ -2680,6 +2734,11 @@ impl Compositor {
         // 1. Top bar clicks
         if cy < TOP_BAR_HEIGHT {
             if self.sak_active {
+                if Self::top_bar_sak_exit_rect(screen_w).contains(cx, cy) {
+                    self.sak_active = false;
+                    out.redraw_chrome = true;
+                    out.redraw_all = true;
+                }
                 return true;
             }
             // [ CAIRN ▾ ] Start Menu button
@@ -3795,8 +3854,10 @@ mod tests {
         );
         assert_eq!(sq.close_surface_id, Some(s2));
 
-        // SAK suppresses Super+Enter / Super+M / Alt+N app spawning.
+        // SAK suppresses Super+Enter / Super+M / Alt+N app spawning, focuses an existing admin
+        // surface if present, and exits cleanly when clicking [Exit SAK].
         let _ = comp.handle_input_event(InputEvent::SakToggle, screen_w, screen_h);
+        assert!(comp.sak_active());
         let sak_spawn = comp.handle_input_event(
             InputEvent::Key {
                 code: KEY_ENTER,
@@ -3810,5 +3871,76 @@ mod tests {
             screen_h,
         );
         assert_eq!(sak_spawn.spawn_app_kind, None);
+
+        let exit_rect = Compositor::top_bar_sak_exit_rect(screen_w);
+        let _ = comp.handle_input_event(
+            InputEvent::PointerMove {
+                x: (((exit_rect.x + 8) as u64 * 32_767) / screen_w as u64) as i32,
+                y: (((exit_rect.y + 8) as u64 * 32_767) / screen_h as u64) as i32,
+                abs: true,
+            },
+            screen_w,
+            screen_h,
+        );
+        let sak_exit = comp.handle_input_event(
+            InputEvent::PointerButton {
+                button: 0,
+                pressed: true,
+            },
+            screen_w,
+            screen_h,
+        );
+        assert!(!comp.sak_active());
+        assert!(sak_exit.redraw_all);
+    }
+
+    #[test]
+    fn launcher_overlay_stays_on_top_of_dirty_surface_present_and_sak_spawns_admin_term() {
+        let (screen_w, screen_h) = (800u32, 600u32);
+        let mut comp = Compositor::new(CapId::INVALID, screen_w, screen_h);
+        let sid = comp
+            .create_surface(640, 400, TrustTier::User, "term", screen_w, screen_h)
+            .expect("create surface");
+        let mut surface_px = alloc::vec![0x00FF_00FFu32; 640 * 400];
+        comp.surfaces[0].mapped_va = surface_px.as_mut_ptr() as u64;
+        comp.surfaces[0].mapped_len = (surface_px.len() * 4) as u64;
+        comp.surfaces[0].buf_w = 640;
+        comp.surfaces[0].buf_h = 400;
+
+        let mut fb = alloc::vec![0u32; (screen_w * screen_h) as usize];
+        let mut canvas = Canvas::new(screen_w, screen_h, screen_w, &mut fb);
+
+        // Open Start Menu via F1 and render full scene.
+        let _ = comp.handle_input_event(
+            InputEvent::Key {
+                code: KEY_F1,
+                ascii: None,
+                pressed: true,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
+            screen_w,
+            screen_h,
+        );
+        assert!(comp.launcher_open);
+        comp.redraw_all(&mut canvas, "test");
+
+        // Present a bright magenta dirty update from the terminal underneath the Start Menu.
+        comp.present_surface_dirty_for_client(&mut canvas, None, sid, 0, 0, 640, 400)
+            .expect("present dirty");
+
+        // A pixel inside the Start Menu overlay MUST NOT be overwritten by the client's magenta.
+        let menu = comp.launcher_menu_rect();
+        let sample_x = (menu.x + 20) as usize;
+        let sample_y = (menu.y + 20) as usize;
+        let px = fb[sample_y * (screen_w as usize) + sample_x];
+        assert_ne!(px, 0x00FF_00FF, "client surface overwrote Start Menu overlay");
+
+        // Pressing SAK (Ctrl+]) with only User surfaces open must request a trusted SAK_ADMIN term.
+        let sak_on = comp.handle_input_event(InputEvent::SakToggle, screen_w, screen_h);
+        assert!(comp.sak_active());
+        assert!(!comp.launcher_open);
+        assert_eq!(sak_on.spawn_app_kind, Some(fb_spawn_app::SAK_ADMIN));
     }
 }

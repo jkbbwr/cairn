@@ -32,16 +32,20 @@ use cairn_svc::{
     NET_CONF_STORE_SCHEMA, NET_CONF_STORE_SPACE, NetConfig as DeclarativeNetConfig,
     NetServiceClient, TtyServiceClient, encode_launch_block_with_props,
 };
+use cairn_rt::{InflightSlotSet, RingConsumer};
 use cairn_test::{
-    CapId, DomainTelemetry, PAGE_SIZE, Sqe, SystemRing, TrustTier, cap_rights, domain_state,
-    enter_flags, errno, opcode, pci_query, ring_enter, spawn_role, sqe_inspect_domain,
-    sqe_pci_enum_info, sqe_quota_split, sqe_telemetry_map,
+    CapId, DomainTelemetry, PAGE_SIZE, SlabView, Sqe, SystemRing, TrustTier, cap_rights,
+    domain_state, enter_flags, errno, opcode, pci_query, ring_enter, spawn_role,
+    sqe_inspect_domain, sqe_pci_enum_info, sqe_quota_split, sqe_telemetry_map,
 };
 
-use super::rings::{create_endpoint, create_producer_ring_full, unmap_peer_ring};
+use super::rings::{
+    create_consumer_ring, create_endpoint, create_producer_ring_full, unmap_peer_ring,
+};
 use super::slot::ServiceDesc;
 use super::{RestartPolicy, TrackedDomain};
-use crate::sh_host::{FbChannelMeta, InitShellHost};
+use crate::proc_host::{ProcCaps, ShellProcIo, dispatch_proc_sqe, push_proc_cqe};
+use crate::sh_host::{FbChannelMeta, InitShellHost, proc_caps_for_program};
 use crate::{
     AUDIO_SVC_RING_VA, BROKER_RING_VA, CAP_AUDIO_SVC_QUOTA, CAP_CRASH_SVC_QUOTA,
     CAP_DEV_SVC_QUOTA, CAP_DNS_SVC_QUOTA, CAP_FB_SVC_QUOTA,
@@ -50,10 +54,11 @@ use crate::{
     CAP_SHELL_TTY_QUOTA, CAP_TIME_SVC_QUOTA, CAP_USB_SVC_QUOTA, CAP_VAULT_SVC_QUOTA,
     CHILD_DOMAIN_QUOTA_BYTES, CRASH_SVC_RING_VA, DEV_SVC_RING_VA, DNS_SVC_RING_VA,
     FAIL_MARKER_MASK, FAIL_MARKER_PREFIX, FB_CLIENT_STAGING_VA, FB_SVC_RING_VA, FS_SVC_RING_VA,
-    LOG_SVC_RING_VA, MAX_PCI_DEVICES, NET_SVC_RING_VA, PTY_SVC_RING_VA, RING_CREATE_FLAG_RESET,
-    SESSION_SVC_RING_VA, SHELL_TELEMETRY_SCRATCH_VA, STORE_SVC_RING_VA, SUCCESS_MARKER_MASK,
-    SUCCESS_MARKER_PREFIX, TIME_SVC_RING_VA, TTY_SVC_RING_VA, USB_SVC_RING_VA, VAULT_SVC_RING_VA,
-    bump_ud, proportional_child_quota, submit_checked,
+    GUI_PROC_RING_VA_BASE, GUI_PROC_RING_VA_STRIDE, LOG_SVC_RING_VA, MAX_PCI_DEVICES,
+    NET_SVC_RING_VA, PTY_SVC_RING_VA, RING_CREATE_FLAG_RESET, SESSION_SVC_RING_VA,
+    SHELL_TELEMETRY_SCRATCH_VA, STORE_SVC_RING_VA, SUCCESS_MARKER_MASK, SUCCESS_MARKER_PREFIX,
+    TIME_SVC_RING_VA, TTY_SVC_RING_VA, USB_SVC_RING_VA, VAULT_SVC_RING_VA, bump_ud,
+    proportional_child_quota, submit_checked,
 };
 
 const VIRTIO_PCI_VENDOR: u16 = 0x1AF4;
@@ -150,6 +155,21 @@ const CHILD_PEER_SLAB_VA: u64 = 0x0000_0000_0300_0000;
 const CHILD_PEER_DOORBELL_CAP: CapId = CapId::BOOTSTRAP_DOORBELL;
 const CHILD_PEER_ENDPOINT_CAP: CapId = CapId::BOOTSTRAP_ENDPOINT;
 
+/// Secondary `cairn.proc.v1` SPSC channel serving `fs`/`store`/`spawn` RPCs for a GUI client.
+struct GuiProcChannel {
+    name: String,
+    peer_cons: RingConsumer,
+    slab: SlabView,
+    db_cap: CapId,
+    ep_cap: CapId,
+    ring_va: u64,
+    inflight: InflightSlotSet,
+    caps: ProcCaps,
+    allow_sys_ops: bool,
+    exit_code: i64,
+    pending_store_put: Option<(String, Vec<u8>)>,
+}
+
 /// Active capability-isolated GUI client domain managed in `run_gui_mode`.
 struct GuiClientProc {
     slot: usize,
@@ -159,6 +179,7 @@ struct GuiClientProc {
     endpoint_cap: CapId,
     audio_slot: Option<usize>,
     audio_ep_cap: Option<CapId>,
+    proc_channel: Option<GuiProcChannel>,
     close_grace_ticks: u8,
 }
 
@@ -1183,6 +1204,18 @@ impl InitShellHost {
         app_kind: u32,
         term_seq: &mut u32,
     ) -> Option<GuiClientProc> {
+        if app_kind == fb_spawn_app::SAK_ADMIN {
+            let elf_bytes = self.load_elf_bytes("term")?;
+            return self.spawn_gui_elf_dynamic(
+                slot,
+                "term",
+                &elf_bytes,
+                TrustTier::System,
+                &["--title", "SAK Admin Console", "--sak"],
+                false,
+                None,
+            );
+        }
         let name = match app_kind {
             fb_spawn_app::TERM => "term",
             fb_spawn_app::MONITOR => "top",
@@ -1291,7 +1324,7 @@ impl InitShellHost {
     }
 
     /// Releases every partial resource acquired during a failed [`Self::spawn_gui_elf_dynamic`]
-    /// call (`audio_slot`, `audio_ep_cap`, `fb_slot`, `quota_cap`, `fb_ep_cap`).
+    /// call (`proc_channel`, `audio_slot`, `audio_ep_cap`, `fb_slot`, `quota_cap`, `fb_ep_cap`).
     fn rollback_gui_spawn(
         &mut self,
         fb_slot: Option<usize>,
@@ -1299,7 +1332,11 @@ impl InitShellHost {
         quota_cap: Option<CapId>,
         audio_slot: Option<usize>,
         audio_ep_cap: Option<CapId>,
+        proc_channel: Option<GuiProcChannel>,
     ) {
+        if let Some(pch) = proc_channel {
+            self.teardown_gui_proc_channel(pch);
+        }
         if let Some(qcap) = quota_cap {
             self.revoke_cascade(qcap);
         }
@@ -1319,6 +1356,13 @@ impl InitShellHost {
         if let Some(aep) = audio_ep_cap {
             self.revoke_cascade(aep);
         }
+    }
+
+    fn teardown_gui_proc_channel(&mut self, pch: GuiProcChannel) {
+        self.revoke_cascade(pch.db_cap);
+        self.revoke_cascade(pch.ep_cap);
+        let sys = self.sys.as_mut().expect("SystemRing missing");
+        unmap_peer_ring(sys, &mut self.next_ud, pch.ring_va);
     }
 
     /// Spawns an arbitrary GUI ELF binary dynamically in `fb-svc` slot `slot`, optionally
@@ -1403,6 +1447,55 @@ impl InitShellHost {
             }
         }
 
+        // Provision a secondary `cairn.proc.v1` channel (`PROC_GRANT_ID`/`PROC_SEQ_TOKEN`) so
+        // GUI apps (`term`, `doom`, etc.) can access `fs`, `store`, and child `Command::new`.
+        let mut proc_channel: Option<GuiProcChannel> = None;
+        let mut proc_grant_id: i64 = 0;
+        let mut proc_seq_token: i64 = 0;
+        let proc_ring_va = GUI_PROC_RING_VA_BASE + (slot as u64) * GUI_PROC_RING_VA_STRIDE;
+        let proc_ring_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            create_consumer_ring(sys, &mut self.next_ud, proc_ring_va)
+        };
+        if let Ok((proc_cons, proc_slab, proc_db_cap, proc_ep_cap, _)) = proc_ring_res {
+            let seq_tok = self.alloc_ud();
+            let send_ud = self.alloc_ud();
+            let rights = (cairn_abi::cap_rights::READ
+                | cairn_abi::cap_rights::WRITE
+                | cairn_abi::cap_rights::MAP
+                | cairn_abi::cap_rights::GRANT) as u64;
+            if let Ok(scqe) = self.submit(cairn_abi::Sqe {
+                opcode: opcode::OP_CAP_SEND,
+                cap_or_grant: client_ep_cap.raw(),
+                user_data: send_ud,
+                args: [proc_ep_cap.raw() as u64, rights, seq_tok, 0],
+                ..cairn_abi::Sqe::default()
+            }) && scqe.result > 0
+            {
+                proc_grant_id = scqe.result;
+                proc_seq_token = seq_tok as i64;
+                let caps = proc_caps_for_program(elf_name, tier, args);
+                proc_channel = Some(GuiProcChannel {
+                    name: String::from(elf_name),
+                    peer_cons: proc_cons,
+                    slab: proc_slab,
+                    db_cap: proc_db_cap,
+                    ep_cap: proc_ep_cap,
+                    ring_va: proc_ring_va,
+                    inflight: InflightSlotSet::new(),
+                    caps,
+                    allow_sys_ops: tier == TrustTier::System,
+                    exit_code: 0,
+                    pending_store_put: None,
+                });
+            } else {
+                self.revoke_cascade(proc_db_cap);
+                self.revoke_cascade(proc_ep_cap);
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                unmap_peer_ring(sys, &mut self.next_ud, proc_ring_va);
+            }
+        }
+
         let props = [
             LaunchProp { key: "FB_PROD_VA", value: LaunchPropValue::Int(CHILD_PEER_PROD_VA as i64) },
             LaunchProp { key: "FB_CONS_VA", value: LaunchPropValue::Int(CHILD_PEER_CONS_VA as i64) },
@@ -1418,6 +1511,8 @@ impl InitShellHost {
             LaunchProp { key: "FB_ENDPOINT_CAP", value: LaunchPropValue::Cap(CHILD_PEER_ENDPOINT_CAP) },
             LaunchProp { key: "AUDIO_GRANT_ID", value: LaunchPropValue::Int(audio_grant_id) },
             LaunchProp { key: "AUDIO_SEQ_TOKEN", value: LaunchPropValue::Int(audio_seq_token) },
+            LaunchProp { key: "PROC_GRANT_ID", value: LaunchPropValue::Int(proc_grant_id) },
+            LaunchProp { key: "PROC_SEQ_TOKEN", value: LaunchPropValue::Int(proc_seq_token) },
         ];
         let slab_slot_size = stage_slab.slot_size();
         let encoded_ok = stage_slab
@@ -1439,6 +1534,7 @@ impl InitShellHost {
                 None,
                 audio_slot_attached,
                 audio_ep_cap_owned,
+                proc_channel,
             );
             return None;
         }
@@ -1455,6 +1551,7 @@ impl InitShellHost {
                 None,
                 audio_slot_attached,
                 audio_ep_cap_owned,
+                proc_channel,
             );
             return None;
         }
@@ -1465,6 +1562,7 @@ impl InitShellHost {
                 None,
                 audio_slot_attached,
                 audio_ep_cap_owned,
+                proc_channel,
             );
             return None;
         };
@@ -1481,6 +1579,7 @@ impl InitShellHost {
                 None,
                 audio_slot_attached,
                 audio_ep_cap_owned,
+                proc_channel,
             );
             return None;
         }
@@ -1502,6 +1601,7 @@ impl InitShellHost {
                 Some(quota_cap),
                 audio_slot_attached,
                 audio_ep_cap_owned,
+                proc_channel,
             );
             return None;
         };
@@ -1529,6 +1629,7 @@ impl InitShellHost {
             endpoint_cap: client_ep_cap,
             audio_slot: audio_slot_attached,
             audio_ep_cap: audio_ep_cap_owned,
+            proc_channel,
             close_grace_ticks: 0,
         })
     }
@@ -1631,8 +1732,11 @@ impl InitShellHost {
         }
     }
 
-    /// Cleanly tears down an exited or closed GUI client domain and frees its `fb-svc` & `audio-svc` slots.
+    /// Cleanly tears down an exited or closed GUI client domain and frees its `fb-svc`, `audio-svc`, and `proc` resources.
     fn teardown_gui_client(&mut self, proc: GuiClientProc) {
+        if let Some(pch) = proc.proc_channel {
+            self.teardown_gui_proc_channel(pch);
+        }
         if let Some(aslot) = proc.audio_slot
             && let Some((audio_svc, _, _)) = self.audio_svc.as_mut()
         {
@@ -1832,6 +1936,7 @@ impl InitShellHost {
                             fb_spawn_app::MONITOR => "top --gui",
                             fb_spawn_app::CLOCK => "clock --gui",
                             fb_spawn_app::TRACKER => "tracker",
+                            fb_spawn_app::SAK_ADMIN => "term --sak",
                             _ => "term",
                         };
                         self.spawn_gui_client(free_slot, poll.app_kind, &mut term_seq)
@@ -1847,6 +1952,93 @@ impl InitShellHost {
                         self.publish_gui_launcher();
         self.publish_gui_domains();
                     }
+                }
+            }
+
+            // 2b. Service active GUI clients' secondary `cairn.proc.v1` channels (`fs`, `store`, `spawn`).
+            let mut any_proc_work = false;
+            for slot in 0..MAX_FB_CLIENTS {
+                let Some(mut pch) = gui_clients[slot]
+                    .as_mut()
+                    .and_then(|p| p.proc_channel.take())
+                else {
+                    continue;
+                };
+                let expected_slot = pch.slab.slab_slot();
+                let expected_gen = pch.slab.slab_gen();
+                let mut handled = false;
+                let mut client_exited = false;
+                {
+                    let sys = self.sys.as_mut().expect("SystemRing missing");
+                    let init_dom_id = self.boot.domain_id;
+                    let pending_put = pch.pending_store_put.take();
+                    let mut io = ShellProcIo {
+                        slab: self.slab,
+                        tty: &mut self.tty,
+                        rx_buf: &mut self.rx_buf,
+                        rx_head: &mut self.rx_head,
+                        rx_len: &mut self.rx_len,
+                        blk: &mut self.blk,
+                        ext4: &mut self.ext4,
+                        store: &mut self.store,
+                        store_svc: &mut self.store_svc,
+                        fs_svc: &mut self.fs_svc,
+                        fs_dir_cap: None,
+                        net: &mut self.net,
+                        net_svc: &mut self.net_svc,
+                        log_svc: &mut self.log_svc,
+                        crash_svc: &mut self.crash_svc,
+                        prog_name: pch.name.as_str(),
+                        init_dom_id,
+                        tracked: &mut self.tracked,
+                        allow_sys_ops: pch.allow_sys_ops,
+                        capture_stdout: None,
+                        pending_store_put: pending_put,
+                    };
+                    pch.peer_cons.clear_notify_on_empty();
+                    while let Some(sqe) = pch.peer_cons.pop_sqe() {
+                        handled = true;
+                        let (reply, sqe_exited) = dispatch_proc_sqe(
+                            sqe,
+                            &mut pch.slab,
+                            &mut pch.inflight,
+                            expected_slot,
+                            expected_gen,
+                            false,
+                            pch.caps,
+                            sys,
+                            &mut self.next_ud,
+                            &mut io,
+                            &mut pch.exit_code,
+                        );
+                        if sqe_exited {
+                            client_exited = true;
+                        }
+                        push_proc_cqe(&mut pch.peer_cons, sys, reply);
+                    }
+                    pch.pending_store_put = io.pending_store_put.take();
+                    if handled {
+                        pch.peer_cons.commit_sq();
+                        let needs_notify = pch.peer_cons.flush_cq_needs_notify();
+                        if needs_notify && pch.db_cap != CapId::INVALID {
+                            let db_ud = bump_ud(&mut self.next_ud);
+                            if sys.push_doorbell_ring(pch.db_cap, db_ud).is_ok() {
+                                let _ = sys.submit();
+                                let _ = sys.drain_cq(|_| {});
+                            }
+                        }
+                    }
+                }
+                if handled {
+                    any_proc_work = true;
+                }
+                if let Some(p) = gui_clients[slot].as_mut() {
+                    if client_exited && p.close_grace_ticks == 0 {
+                        p.close_grace_ticks = 6;
+                    }
+                    p.proc_channel = Some(pch);
+                } else {
+                    self.teardown_gui_proc_channel(pch);
                 }
             }
 
@@ -1936,13 +2128,17 @@ impl InitShellHost {
                 self.run_user_shell_with_sak();
             }
 
+            if any_proc_work {
+                let _ = ring_enter(enter_flags::YIELD, 0, 0);
+                continue;
+            }
             let active_bitmap = unsafe { self.boot.active_bitmap() };
             let _ = active_bitmap.drain_range(1, |_| {});
             if let Some(sys) = self.sys.as_mut() {
                 let _ = sys.drain_cq(|_| {});
             }
             let now = self.monotonic_ns();
-            let deadline = now.saturating_add(25_000_000).max(1);
+            let deadline = now.saturating_add(10_000_000).max(1);
             let _ = ring_enter(enter_flags::WAIT, 1, deadline);
         }
     }

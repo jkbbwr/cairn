@@ -52,6 +52,9 @@ const MAX_SURFACE_H: u32 = 1200;
 /// Visual prompt prefix length (`"cairn@term:/$ "` = 14 columns).
 const PROMPT_STR: &str = "\x1b[1;32mcairn@term\x1b[0m:\x1b[1;34m/\x1b[0m$ ";
 const PROMPT_VISIBLE_COLS: usize = 14;
+/// Trusted-path SAK Admin Console prompt (`"cairn [sak] # "` = 14 columns).
+const SAK_PROMPT_STR: &str = "\x1b[1;31mcairn [sak]\x1b[0m # ";
+const SAK_PROMPT_VISIBLE_COLS: usize = 14;
 
 /// Pixel buffer backing standalone / `--demo` rendering (`SurfaceMemory` or heap fallback).
 enum DemoSurface {
@@ -269,14 +272,19 @@ impl LineEditor {
     }
 
     /// Redraws the current prompt line and positions the VT100 cursor cleanly.
-    fn render_line(&self, grid: &mut TermGrid) {
+    fn render_line_with_prompt(&self, grid: &mut TermGrid, prompt: &str, prompt_cols: usize) {
         let text = self.as_string();
         grid.write_str("\r");
-        grid.write_str(PROMPT_STR);
+        grid.write_str(prompt);
         grid.write_str(&text);
         grid.write_str("\x1b[K");
-        let target_col = (PROMPT_VISIBLE_COLS + self.cursor + 1).min(grid.cols());
+        let target_col = (prompt_cols + self.cursor + 1).min(grid.cols());
         grid.write_str(&format!("\x1b[{target_col}G"));
+    }
+
+    #[cfg(test)]
+    fn render_line(&self, grid: &mut TermGrid) {
+        self.render_line_with_prompt(grid, PROMPT_STR, PROMPT_VISIBLE_COLS);
     }
 }
 
@@ -555,40 +563,49 @@ fn execute_command(grid: &mut TermGrid, line: &str, fb: Option<&mut FbServiceCli
             Err(e) => grid.write_str(&format!("\x1b[31msys: {e}\x1b[0m\r\n")),
         },
         _ => {
-            let mut command = Command::new(cmd);
-            command.args(rest.iter().map(String::as_str));
-            match command.output() {
-                Ok(out) => {
-                    if !out.stdout.is_empty() {
-                        write_output_crlf(grid, &out.stdout);
-                    }
-                    if out.status != 0 {
-                        grid.write_str(&format!("\x1b[33m[exit {}]\x1b[0m\r\n", out.status));
-                    }
-                }
-                Err(Error::NotAvailable(_)) if fb.is_some() => {
-                    // Under fb-svc, delegate unknown app launches generically to the compositor/supervisor
-                    // without hardcoding GUI app names inside `term`.
-                    if let Some(fb_client) = fb {
-                        let res = cairn::__rt::with_runtime(|rt| {
-                            fb_client.request_spawn_named(&mut rt.sys, cmd)
-                        });
-                        match res {
-                            Some(Ok(())) => {
-                                let mode = if background { " &" } else { "" };
-                                grid.write_str(&format!("\x1b[32m[gui]\x1b[0m launching '{cmd}'{mode}\r\n"));
-                            }
-                            Some(Err(e)) => {
-                                grid.write_str(&format!("\x1b[31mterm: {cmd}: launch error ({e})\x1b[0m\r\n"));
-                            }
-                            None => {
-                                grid.write_str("\x1b[31mterm: runtime unavailable\x1b[0m\r\n");
-                            }
+            // If `cmd` is a tagged `ui=gui` app in `cairn-store` and no CLI-only flags were
+            // passed (or `--gui` was passed), launch it as a graphical window via `fb-svc`.
+            let is_gui_launch = fb.is_some()
+                && (rest.is_empty() || rest.iter().any(|a| a == "--gui"))
+                && store::query(Some("ui=gui"))
+                    .map(|objs| objs.iter().any(|o| o.name == cmd))
+                    .unwrap_or(false);
+            if is_gui_launch {
+                if let Some(fb_client) = fb {
+                    let res = cairn::__rt::with_runtime(|rt| {
+                        fb_client.request_spawn_named(&mut rt.sys, cmd)
+                    });
+                    match res {
+                        Some(Ok(())) => {
+                            let mode = if background { " &" } else { "" };
+                            grid.write_str(&format!("\x1b[32m[gui]\x1b[0m launching '{cmd}'{mode}\r\n"));
+                        }
+                        Some(Err(e)) => {
+                            grid.write_str(&format!("\x1b[31mterm: {cmd}: launch error ({e})\x1b[0m\r\n"));
+                        }
+                        None => {
+                            grid.write_str("\x1b[31mterm: runtime unavailable\x1b[0m\r\n");
                         }
                     }
                 }
-                Err(e) => {
-                    grid.write_str(&format!("\x1b[31mterm: {cmd}: {e}\x1b[0m\r\n"));
+            } else {
+                let mut command = Command::new(cmd);
+                command.args(rest.iter().map(String::as_str));
+                match command.output() {
+                    Ok(out) => {
+                        if !out.stdout.is_empty() {
+                            write_output_crlf(grid, &out.stdout);
+                        }
+                        if out.status != 0 {
+                            grid.write_str(&format!("\x1b[33m[exit {}]\x1b[0m\r\n", out.status));
+                        }
+                    }
+                    Err(Error::Errno(cairn_abi::errno::ERR_INVAL)) => {
+                        grid.write_str(&format!("\x1b[31mterm: {cmd}: command not found\x1b[0m\r\n"));
+                    }
+                    Err(e) => {
+                        grid.write_str(&format!("\x1b[31mterm: {cmd}: {e}\x1b[0m\r\n"));
+                    }
                 }
             }
         }
@@ -631,19 +648,33 @@ fn handle_resize_event(win: &mut GuiWindow, grid: &mut TermGrid, new_w_px: u32, 
     }
 }
 
-fn run_interactive(grid: &mut TermGrid, title: &str) -> Result<()> {
-    let cfg = GuiWindowConfig::new(title, TERM_PIXEL_W, TERM_PIXEL_H)
+fn run_interactive(grid: &mut TermGrid, title: &str, sak_mode: bool) -> Result<()> {
+    let mut cfg = GuiWindowConfig::new(title, TERM_PIXEL_W, TERM_PIXEL_H)
         .with_min_size(CELL_W, CELL_H)
         .with_max_size(MAX_SURFACE_W, MAX_SURFACE_H)
         .with_token_tag(0x5445_524D);
+    if sak_mode {
+        cfg = cfg.with_tier(cairn_abi::TrustTier::System);
+    }
     let mut win = GuiWindow::open(cfg)?;
 
     // Fit terminal cell grid to the compositor-assigned tile dimensions immediately.
     let (tile_w, tile_h) = win.size();
     handle_resize_event(&mut win, grid, tile_w, tile_h);
 
-    grid.write_str("\x1b[1;36mCairn OS VT100 Graphical Terminal\x1b[0m  (type 'help', Ctrl+D to exit)\r\n");
-    grid.write_str(PROMPT_STR);
+    let (prompt, prompt_cols) = if sak_mode {
+        (SAK_PROMPT_STR, SAK_PROMPT_VISIBLE_COLS)
+    } else {
+        (PROMPT_STR, PROMPT_VISIBLE_COLS)
+    };
+    if sak_mode {
+        grid.write_str("\x1b[1;31mCairn OS Trusted-Path SAK Admin Console [SYSTEM]\x1b[0m\r\n");
+        grid.write_str("Untrusted desktop input is suspended. Press \x1b[1;33mCtrl+]\x1b[0m or click \x1b[1;33m[Exit SAK]\x1b[0m to resume.\r\n");
+        grid.write_str("Type 'help', 'sys', 'store ls', or 'exit' (full init admin shell also works via Ctrl+] on serial).\r\n");
+    } else {
+        grid.write_str("\x1b[1;36mCairn OS VT100 Graphical Terminal\x1b[0m  (type 'help', Ctrl+D to exit)\r\n");
+    }
+    grid.write_str(prompt);
 
     let mut editor = LineEditor::new();
     let mut events = [FbInputEvent::default(); 16];
@@ -708,49 +739,49 @@ fn run_interactive(grid: &mut TermGrid, title: &str) -> Result<()> {
             match ev.code {
                 KEY_LEFT => {
                     if editor.move_left() {
-                        editor.render_line(grid);
+                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
                     }
                     continue;
                 }
                 KEY_RIGHT => {
                     if editor.move_right() {
-                        editor.render_line(grid);
+                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
                     }
                     continue;
                 }
                 KEY_HOME => {
                     if editor.move_home() {
-                        editor.render_line(grid);
+                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
                     }
                     continue;
                 }
                 KEY_END => {
                     if editor.move_end() {
-                        editor.render_line(grid);
+                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
                     }
                     continue;
                 }
                 KEY_UP => {
                     if editor.history_up() {
-                        editor.render_line(grid);
+                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
                     }
                     continue;
                 }
                 KEY_DOWN => {
                     if editor.history_down() {
-                        editor.render_line(grid);
+                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
                     }
                     continue;
                 }
                 KEY_DELETE => {
                     if editor.delete_at_cursor() {
-                        editor.render_line(grid);
+                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
                     }
                     continue;
                 }
                 KEY_BACKSPACE => {
                     if editor.backspace() {
-                        editor.render_line(grid);
+                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
                     }
                     continue;
                 }
@@ -763,20 +794,20 @@ fn run_interactive(grid: &mut TermGrid, title: &str) -> Result<()> {
                     0x01 if ev.ctrl() => {
                         // Ctrl+A -> Home
                         if editor.move_home() {
-                            editor.render_line(grid);
+                            editor.render_line_with_prompt(grid, prompt, prompt_cols);
                         }
                     }
                     0x05 if ev.ctrl() => {
                         // Ctrl+E -> End
                         if editor.move_end() {
-                            editor.render_line(grid);
+                            editor.render_line_with_prompt(grid, prompt, prompt_cols);
                         }
                     }
                     0x03 => {
                         // Ctrl+C -> interrupt current line
                         grid.write_str("^C\r\n");
                         editor.clear_line();
-                        grid.write_str(PROMPT_STR);
+                        grid.write_str(prompt);
                     }
                     0x04 => {
                         // Ctrl+D -> exit when line is empty, else delete-forward
@@ -784,24 +815,24 @@ fn run_interactive(grid: &mut TermGrid, title: &str) -> Result<()> {
                             should_exit = true;
                             break;
                         } else if editor.delete_at_cursor() {
-                            editor.render_line(grid);
+                            editor.render_line_with_prompt(grid, prompt, prompt_cols);
                         }
                     }
                     0x0B => {
                         // Ctrl+K -> kill to end of line
                         if editor.kill_to_end() {
-                            editor.render_line(grid);
+                            editor.render_line_with_prompt(grid, prompt, prompt_cols);
                         }
                     }
                     0x0C => {
                         // Ctrl+L -> clear screen and redraw prompt
                         grid.write_str("\x1b[2J\x1b[H");
-                        editor.render_line(grid);
+                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
                     }
                     0x15 => {
                         // Ctrl+U -> kill to start of line
                         if editor.kill_to_start() {
-                            editor.render_line(grid);
+                            editor.render_line_with_prompt(grid, prompt, prompt_cols);
                         }
                     }
                     b'\n' | b'\r' => {
@@ -813,16 +844,16 @@ fn run_interactive(grid: &mut TermGrid, title: &str) -> Result<()> {
                             should_exit = true;
                             break;
                         }
-                        grid.write_str(PROMPT_STR);
+                        grid.write_str(prompt);
                     }
                     0x08 | 0x7F => {
                         if editor.backspace() {
-                            editor.render_line(grid);
+                            editor.render_line_with_prompt(grid, prompt, prompt_cols);
                         }
                     }
                     0x20..=0x7E => {
                         editor.insert(ch as char);
-                        editor.render_line(grid);
+                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
                     }
                     _ => {}
                 }
@@ -841,14 +872,16 @@ fn run_interactive(grid: &mut TermGrid, title: &str) -> Result<()> {
 fn main() -> Result<()> {
     let args = env::args();
     let mut force_demo = false;
+    let mut sak_mode = false;
     let mut title = String::from("term");
 
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
             "--demo" => force_demo = true,
+            "--sak" => sak_mode = true,
             "--help" | "-h" => {
-                println!("Usage: term [--demo] [--title <name>]");
+                println!("Usage: term [--demo] [--sak] [--title <name>]");
                 println!(
                     "  VT100/ANSI graphical terminal emulator over cairn.fb.v1 MemoryObject surfaces."
                 );
@@ -868,7 +901,7 @@ fn main() -> Result<()> {
     let mut grid = TermGrid::new();
 
     if !force_demo && GuiWindow::has_fb_env() {
-        return run_interactive(&mut grid, &title);
+        return run_interactive(&mut grid, &title, sak_mode);
     }
 
     // Standalone / --demo verification mode: render initial ANSI frame + incremental dirty update.

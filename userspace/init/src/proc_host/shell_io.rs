@@ -39,8 +39,8 @@ use crate::{SHELL_TELEMETRY_SCRATCH_VA, bump_ud, submit_checked};
 
 /// Scratch buffer capacity for `store-svc` metadata RPC responses (`query`, `snap_list`).
 const STORE_SVC_META_BUF_CAP: usize = 64 * 1024;
-/// Maximum payload budget for `store-svc` object reads (ready for chunked `get_vec`).
-const STORE_SVC_GET_BUF_CAP: usize = 2 * 1024 * 1024;
+/// Maximum payload budget for `store-svc` object reads (handles 12.4 MiB `DOOM.wad` & bundles).
+const STORE_SVC_GET_BUF_CAP: usize = 16 * 1024 * 1024;
 /// Upper bound on TCP receive poll iterations to prevent runaway stalls.
 const MAX_TCP_RECV_POLLS: u32 = 200_000;
 

@@ -480,12 +480,13 @@ struct FbState {
 }
 
 impl FbState {
-    fn queue_spawn_app(&mut self, app_kind: u32) -> Result<(), i64> {
-        if app_kind != fb_spawn_app::TERM
-            && app_kind != fb_spawn_app::MONITOR
-            && app_kind != fb_spawn_app::CLOCK
-            && app_kind != fb_spawn_app::TRACKER
-        {
+    fn queue_spawn_app_internal(&mut self, app_kind: u32, allow_sak: bool) -> Result<(), i64> {
+        let allowed = app_kind == fb_spawn_app::TERM
+            || app_kind == fb_spawn_app::MONITOR
+            || app_kind == fb_spawn_app::CLOCK
+            || app_kind == fb_spawn_app::TRACKER
+            || (allow_sak && app_kind == fb_spawn_app::SAK_ADMIN);
+        if !allowed {
             return Err(errno::ERR_INVAL);
         }
         if self.pending_spawns.len() >= MAX_PENDING_SPAWNS {
@@ -493,6 +494,10 @@ impl FbState {
         }
         self.pending_spawns.push_back((app_kind, None));
         Ok(())
+    }
+
+    fn queue_spawn_app(&mut self, app_kind: u32) -> Result<(), i64> {
+        self.queue_spawn_app_internal(app_kind, false)
     }
 
     fn queue_spawn_named(&mut self, name: String) -> Result<(), i64> {
@@ -542,7 +547,7 @@ impl FbState {
             if let Some(name) = maybe_name {
                 let _ = self.queue_spawn_named(name);
             } else {
-                let _ = self.queue_spawn_app(app_kind);
+                let _ = self.queue_spawn_app_internal(app_kind, true);
             }
         }
 

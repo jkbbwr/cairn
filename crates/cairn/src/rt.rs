@@ -450,7 +450,7 @@ impl RuntimeState<'_> {
     /// available even when the bootstrap peer ring belongs to an external service (`fb-svc`).
     #[inline]
     pub fn proc_meta(&self) -> Option<&ProcClient> {
-        self.proc.as_ref().or(self.launch_meta)
+        self.launch_meta.or(self.proc.as_ref())
     }
 
     /// Lazily hydrate the mutable process env table from `LaunchBlock` slot 15 on first access.
@@ -459,7 +459,7 @@ impl RuntimeState<'_> {
             return;
         }
         self.shared.env_loaded = true;
-        if let Some(proc) = self.proc.as_ref().or(self.launch_meta) {
+        if let Some(proc) = self.launch_meta.or(self.proc.as_ref()) {
             let n = proc.prop_count();
             self.shared.env_entries.reserve(n);
             for i in 0..n {
@@ -1152,6 +1152,86 @@ where
                     if va as usize == boot.peer_prod_va
             )
     });
+    // When the bootstrap peer ring belongs to an external service (e.g. `fb-svc`), never
+    // send `cairn.proc.v1` RPCs over the bootstrap ring; instead, attach the optional
+    // secondary `PROC_GRANT_ID` channel provisioned by `init` while keeping read-only
+    // `launch_meta` for `env::args()` / `env::var()`.
+    let aux_proc = if proc_ring_is_external {
+        proc.as_ref().and_then(|p| {
+            const AUX_PROC_RING_VA: u64 = 0x0000_0000_0C80_0000;
+            const AUX_PROC_EP_CAP: CapId = CapId(41);
+            let grant_id = match p.prop_by_key("PROC_GRANT_ID") {
+                Some(cairn_svc::proc::LaunchPropValue::Int(v)) if v > 0 => v as u64,
+                _ => return None,
+            };
+            let seq_tok = match p.prop_by_key("PROC_SEQ_TOKEN") {
+                Some(cairn_svc::proc::LaunchPropValue::Int(v)) if v >= 0 => v as u64,
+                _ => 0,
+            };
+            let fb_ep = match p.prop_by_key("FB_ENDPOINT_CAP") {
+                Some(cairn_svc::proc::LaunchPropValue::Cap(c)) => c,
+                _ => CapId(boot.cap_endpoint_cap),
+            };
+            if fb_ep == CapId::INVALID {
+                return None;
+            }
+            let recv = sys
+                .submit_sync(Sqe {
+                    opcode: opcode::OP_CAP_RECV,
+                    cap_or_grant: fb_ep.raw(),
+                    user_data: 6,
+                    args: [grant_id, AUX_PROC_EP_CAP.raw() as u64, seq_tok, 0],
+                    ..Sqe::default()
+                })
+                .ok()?;
+            if recv.result < 0 {
+                return None;
+            }
+            let ring_cqe = sys
+                .submit_sync(Sqe {
+                    opcode: opcode::OP_RING_CREATE,
+                    cap_or_grant: AUX_PROC_EP_CAP.raw(),
+                    user_data: 7,
+                    // role=1 (PRODUCER): maps producer page RW, consumer page RO, slab RW.
+                    args: [AUX_PROC_RING_VA, 1, 0, 0],
+                    ..Sqe::default()
+                })
+                .ok()?;
+            if ring_cqe.result < 0 {
+                return None;
+            }
+            let db_cap = CapId(ring_cqe.result as u32);
+            let slab_slot = (ring_cqe.aux32 & 0xFFFF) as u16;
+            let slab_gen = (ring_cqe.aux32 >> 16) as u16;
+            let ring_len = (ring_cqe.aux64 & 0xFFFF_FFFF) as u32;
+            let slot_size = (ring_cqe.aux64 >> 32) as u32;
+            if ring_len < 2 || !ring_len.is_power_of_two() || slot_size < PAGE_SIZE as u32 {
+                return None;
+            }
+            let prod_ptr = NonNull::new(AUX_PROC_RING_VA as usize as *mut ProducerControl)?;
+            let cons_ptr = NonNull::new(
+                (AUX_PROC_RING_VA + PAGE_SIZE as u64) as usize as *mut ConsumerControl,
+            )?;
+            let sq_ptr = NonNull::new((AUX_PROC_RING_VA + 64) as usize as *mut Sqe)?;
+            let cq_ptr =
+                NonNull::new((AUX_PROC_RING_VA + PAGE_SIZE as u64 + 64) as usize as *mut Cqe)?;
+            let ring = unsafe {
+                RingProducer::new(prod_ptr, cons_ptr, sq_ptr, ring_len, cq_ptr, ring_len)
+            };
+            let slab = unsafe {
+                SlabView::new(
+                    (AUX_PROC_RING_VA + 2 * PAGE_SIZE as u64) as usize as *mut u8,
+                    slab_slot,
+                    slab_gen,
+                    slot_size,
+                    16,
+                )
+            };
+            Some(ProcClient::new(ring, slab, db_cap, AUX_PROC_EP_CAP))
+        })
+    } else {
+        None
+    };
     if !proc_ring_is_external
         && let Some(p) = proc.as_ref()
         && let Some(mb_ptr) = p.lifecycle_mailbox_ptr()
@@ -1240,11 +1320,8 @@ where
     }
 
     // Install shared domain-wide runtime state before entering user `main()`.
-    // When the bootstrap peer ring belongs to an external service (e.g. `fb-svc`), keep
-    // `proc = None` so no `cairn.proc.v1` RPC can ever corrupt the external ring, while
-    // retaining read-only `launch_meta` for `env::args()` / `env::var()`.
     let (proc_rpc, launch_meta) = if proc_ring_is_external {
-        (None, proc)
+        (aux_proc, proc)
     } else {
         (proc, None)
     };
