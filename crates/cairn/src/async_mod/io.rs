@@ -4,7 +4,7 @@ use crate::error::{Error, Result};
 use crate::std_mod::net::{Ipv4Addr, TcpListener, TcpStream};
 
 /// Maximum bytes written per chunk before yielding to sibling async tasks.
-const ASYNC_WRITE_CHUNK: usize = 4096;
+const ASYNC_WRITE_CHUNK: usize = 32 * 1024;
 
 /// Accept an incoming TCP connection asynchronously without blocking sibling tasks.
 ///

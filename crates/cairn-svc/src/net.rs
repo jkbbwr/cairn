@@ -39,6 +39,18 @@ pub const HTTP_FLAG_TLS: u64 = 1 << 0;
 /// WebPKI certificate verification (`https_get_default_strict`).
 pub const HTTP_FLAG_INSECURE: u64 = 1 << 1;
 
+/// Maximum concurrent direct client domains attached to `net-svc` alongside the supervisor ring.
+pub const MAX_NET_CLIENTS: usize = 4;
+
+/// Base IPC group ID allocated to direct `net-svc` client channels (`40..44`).
+pub const NET_CLIENT_IPC_GROUP_BASE: u32 = 40;
+
+/// High-throughput `BufferSlab` slot size (32 KiB x 8 slots = 256 KiB) for direct `net-svc` rings.
+pub const NET_CLIENT_SLAB_SLOT_SIZE: u32 = 32 * 1024;
+
+/// Default child-domain virtual address where `init` maps a direct `net-svc` client ring + slab.
+pub const NET_CLIENT_CHILD_VA: u64 = 0x0000_0000_0C00_0000;
+
 /// High-bit tag applied to `OP_DOORBELL_RING` `user_data` values submitted on the
 /// client's `SystemRing` so they remain distinct from caller-issued opcodes.
 const SYS_DOORBELL_UD_TAG: u64 = 0x9E70_0000_0000_0000;
@@ -139,6 +151,14 @@ pub mod net_op {
     /// Server writes up to `sqe.len` bytes at `(slot_idx, slab_offset)` and replies
     /// `Cqe::slab(ud, written_bytes as i64, 0, slab_slot, slab_gen, slot_idx, total_bytes as u32)`.
     pub const HTTP_READ_CHUNK: u16 = 14;
+
+    /// Supervisor-only: attach a direct multi-client SPSC ring (`args[0] = group_id`,
+    /// `args[1] = slot_size`) to `net-svc`, returning the allocated client slot index (`0..4`).
+    pub const ATTACH_CLIENT: u16 = 15;
+
+    /// Supervisor-only: detach direct client slot `args[0]` from `net-svc`, unmapping its
+    /// ring & revoking its peer doorbell.
+    pub const DETACH_CLIENT: u16 = 16;
 }
 
 /// Fixed 32-byte NIC configuration and status record returned by [`net_op::INFO`].
@@ -879,6 +899,50 @@ impl NetServiceClient {
             return Err(errno::ERR_INVAL);
         }
         Ok(Some((hdr.src_ip, hdr.src_port, copy_len)))
+    }
+
+    /// Supervisor-only: attach a direct client IPC group (`group_id`, `slot_size`) to `net-svc`.
+    /// Returns the allocated client slot index (`0..MAX_NET_CLIENTS`).
+    pub fn attach_client(
+        &mut self,
+        sys: &mut SystemRing,
+        group_id: u32,
+        slot_size: u32,
+    ) -> Result<u32, i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: net_op::ATTACH_CLIENT,
+                user_data: ud,
+                args: [group_id as u64, slot_size as u64, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe.result as u32)
+        }
+    }
+
+    /// Supervisor-only: detach direct client slot `slot` from `net-svc`.
+    pub fn detach_client(&mut self, sys: &mut SystemRing, slot: u32) -> Result<(), i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: net_op::DETACH_CLIENT,
+                user_data: ud,
+                args: [slot as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
     }
 
     /// Queries the service's universal self-description (`SVC_OP_DESCRIBE`) into `out`,

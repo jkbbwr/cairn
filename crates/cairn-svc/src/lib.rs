@@ -57,8 +57,9 @@ pub use broker::{
     BrokerClient, BrokerRecord, broker_op,
 };
 pub use net::{
-    HTTP_FLAG_INSECURE, HTTP_FLAG_TLS, NET_INFO_SIZE, NET_SVC_SHUTDOWN_MARKER, NetInfo,
-    NetServiceClient, TcpAccepted, UDP_RECV_HEADER_SIZE, UdpRecvHeader, net_op,
+    HTTP_FLAG_INSECURE, HTTP_FLAG_TLS, MAX_NET_CLIENTS, NET_CLIENT_CHILD_VA,
+    NET_CLIENT_IPC_GROUP_BASE, NET_CLIENT_SLAB_SLOT_SIZE, NET_INFO_SIZE, NET_SVC_SHUTDOWN_MARKER,
+    NetInfo, NetServiceClient, TcpAccepted, UDP_RECV_HEADER_SIZE, UdpRecvHeader, net_op,
 };
 pub use proc::{
     LAUNCH_FLAG_HAS_PROPS, LAUNCH_FLAG_INTERACTIVE, LAUNCH_MAGIC, LAUNCH_MAX_ARGS,

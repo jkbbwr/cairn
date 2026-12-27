@@ -546,7 +546,7 @@ try:
         if h["ok_200"] == 0 or c["ok_200"] == 0:
             failed = True
 
-    print("Note: 'Cairn 127.0' = native in-guest loopback TCP (cairn-net + net-svc + httpd, 1 client, zero SLIRP).")
+    print("Note: 'Cairn 127.0' = native in-guest loopback TCP (direct 32KiB net-svc + httpd, -c 4, zero SLIRP).")
     print("      'Cairn SLIRP' = macOS oha (-c 4) -> QEMU SLIRP NAT -> VirtIO-net -> net-svc -> httpd.")
     if failed:
         print("ERROR: One or more benchmark workloads recorded zero 200 OK responses!", file=sys.stderr)

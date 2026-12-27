@@ -1016,6 +1016,19 @@ pub fn spawn_elf_from_bytes(
     cfg: SpawnConfig,
     next_ud: &mut u64,
 ) -> Result<(CapId, u32), i64> {
+    spawn_elf_from_bytes_with_hook(sys, elf_bytes, cfg, next_ud, |_, _, _| Ok(()))
+}
+
+/// Variant of [`spawn_elf_from_bytes`] invoking `pre_start(sys, next_ud, child_dom_cap)`
+/// after `OP_DOMAIN_CREATE` and BEFORE starting the child VCore (e.g. to map direct
+/// service SPSC rings into the child domain's `VSpace`/`CSpace`).
+pub fn spawn_elf_from_bytes_with_hook(
+    sys: &mut SystemRing,
+    elf_bytes: &[u8],
+    cfg: SpawnConfig,
+    next_ud: &mut u64,
+    mut pre_start: impl FnMut(&mut SystemRing, &mut u64, CapId) -> Result<(), i64>,
+) -> Result<(CapId, u32), i64> {
     if cfg.loader_scratch_va == 0 || (cfg.loader_scratch_va & ((PAGE_SIZE as u64) - 1)) != 0 {
         return Err(errno::ERR_INVAL);
     }
@@ -1045,6 +1058,18 @@ pub fn spawn_elf_from_bytes(
     let create_cqe = submit_checked(sys, sqe_domain_create(cfg, next_user_data(next_ud)))?;
     let child_dom_cap = CapId(create_cqe.result as u32);
     let child_dom_id = create_cqe.aux32;
+
+    // Step 3b: Optional supervisor pre-start hook (e.g., mapping direct service rings).
+    if let Err(e) = pre_start(sys, next_ud, child_dom_cap) {
+        let _ = sys.submit_sync(Sqe {
+            opcode: opcode::OP_CAP_REVOKE,
+            flags: sqe_flags::FORCE_CASCADE,
+            cap_or_grant: child_dom_cap.raw(),
+            user_data: next_user_data(next_ud),
+            ..Sqe::default()
+        });
+        return Err(e);
+    }
 
     // Steps 4-5: Load & relocate all PT_LOAD segments and start the child VCore; revoke on failure.
     if let Err(e) = load_segments_and_start(sys, &parsed, cfg, child_dom_cap, load_bias, next_ud) {

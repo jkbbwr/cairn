@@ -810,4 +810,23 @@ impl ProcIo for ShellProcIo<'_> {
         }
         Err(errno::ERR_AGAIN)
     }
+
+    fn attach_direct_net_client(
+        &mut self,
+        sys: &mut SystemRing,
+        _next_ud: &mut u64,
+    ) -> Option<(u32, u32)> {
+        let (svc, _, _) = self.net_svc.as_mut()?;
+        let slot = svc
+            .attach_client(sys, 0, cairn_svc::NET_CLIENT_SLAB_SLOT_SIZE)
+            .ok()?;
+        let group_id = cairn_svc::NET_CLIENT_IPC_GROUP_BASE + slot;
+        Some((group_id, slot))
+    }
+
+    fn detach_direct_net_client(&mut self, sys: &mut SystemRing, slot: u32) {
+        if let Some((svc, _, _)) = self.net_svc.as_mut() {
+            let _ = svc.detach_client(sys, slot);
+        }
+    }
 }

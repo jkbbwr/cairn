@@ -17,6 +17,9 @@ use super::NetStack;
 /// Maximum per-connection receive buffer capacity and receive window ceiling (64 KiB).
 pub const TCP_MAX_RX_WINDOW: usize = 65_536;
 
+/// Fast in-memory loopback receive buffer capacity (256 KiB) for `127.0.0.1` / self-IP sockets.
+const LOOPBACK_MAX_RX_BUF: usize = 256 * 1024;
+
 const TCP_MSS: usize = 1460;
 const TCP_MAX_OOO_SEGMENTS: usize = 16;
 const TCP_MAX_OOO_BYTES: usize = 32 * 1024;
@@ -209,6 +212,9 @@ pub(super) struct TcpConn {
     peer_fin_seq: Option<u32>,
     pub(super) tx_unacked: VecDeque<TxUnackedSegment>,
     accepted: bool,
+    /// When set, this socket is paired directly with a local `127.0.0.1`/self-IP peer slot
+    /// inside this [`NetStack`] for zero-segmentation, zero-checksum loopback transfers.
+    loopback_peer: Option<usize>,
 }
 
 impl TcpConn {
@@ -652,6 +658,7 @@ impl<D: NetDevice> NetStack<D> {
                     peer_fin_seq: None,
                     tx_unacked: VecDeque::new(),
                     accepted: false,
+                    loopback_peer: None,
                 };
                 let rcv_wnd = conn.rcv_wnd();
                 self.alloc_tcp_slot(conn);
@@ -975,6 +982,67 @@ impl<D: NetDevice> NetStack<D> {
         max_polls: usize,
         mut yield_fn: impl FnMut(),
     ) -> Result<usize, i64> {
+        // Fast zero-copy local loopback connect for `127.0.0.1` and self-IP sockets:
+        // pairs client and server slots directly without synthetic Ethernet/IP/TCP wire frames.
+        if self.is_local_loopback(dst_ip) {
+            if !self.tcp_listeners.contains(&dst_port) {
+                return Err(errno::ERR_INVAL);
+            }
+            let local_port = self.alloc_ephemeral_port();
+            let our_mac = self.mac();
+            let cli_conn = TcpConn {
+                local_port,
+                remote_ip: dst_ip,
+                remote_port: dst_port,
+                remote_mac: our_mac,
+                state: TcpState::Established,
+                snd_una: 1,
+                snd_nxt: 1,
+                rcv_nxt: 1,
+                peer_window: LOOPBACK_MAX_RX_BUF as u32,
+                peer_wscale: 0,
+                rtt: self.new_rtt_estimator(),
+                syn_sent_at: None,
+                time_wait_since: None,
+                rx_buf: VecDeque::with_capacity(4096),
+                ooo_buf: Vec::new(),
+                ooo_bytes: 0,
+                peer_fin_seq: None,
+                tx_unacked: VecDeque::new(),
+                accepted: true,
+                loopback_peer: None,
+            };
+            let cli_id = self.alloc_tcp_slot(cli_conn);
+
+            let srv_conn = TcpConn {
+                local_port: dst_port,
+                remote_ip: dst_ip,
+                remote_port: local_port,
+                remote_mac: our_mac,
+                state: TcpState::Established,
+                snd_una: 1,
+                snd_nxt: 1,
+                rcv_nxt: 1,
+                peer_window: LOOPBACK_MAX_RX_BUF as u32,
+                peer_wscale: 0,
+                rtt: self.new_rtt_estimator(),
+                syn_sent_at: None,
+                time_wait_since: None,
+                rx_buf: VecDeque::with_capacity(4096),
+                ooo_buf: Vec::new(),
+                ooo_bytes: 0,
+                peer_fin_seq: None,
+                tx_unacked: VecDeque::new(),
+                accepted: false,
+                loopback_peer: Some(cli_id),
+            };
+            let srv_id = self.alloc_tcp_slot(srv_conn);
+            if let Some(c) = self.tcp_conns[cli_id].as_mut() {
+                c.loopback_peer = Some(srv_id);
+            }
+            return Ok(cli_id);
+        }
+
         let dst_mac = self.resolve_arp(dst_ip, max_polls, &mut yield_fn)?;
         let local_port = self.alloc_ephemeral_port();
         let isn = self.next_isn(local_port, dst_ip, dst_port);
@@ -1000,6 +1068,7 @@ impl<D: NetDevice> NetStack<D> {
             peer_fin_seq: None,
             tx_unacked: VecDeque::new(),
             accepted: true,
+            loopback_peer: None,
         };
         let init_wnd = conn.rcv_wnd();
         let conn_id = self.alloc_tcp_slot(conn);
@@ -1050,6 +1119,38 @@ impl<D: NetDevice> NetStack<D> {
     ///
     /// Returns the number of bytes transmitted (`0` if the peer's window is currently full).
     pub fn tcp_send(&mut self, conn_id: usize, data: &[u8]) -> Result<usize, i64> {
+        // Zero-segmentation, zero-checksum fast path for local `127.0.0.1` loopback peers.
+        if let Some(peer_id) = self
+            .tcp_conns
+            .get(conn_id)
+            .and_then(|s| s.as_ref())
+            .and_then(|c| {
+                if matches!(c.state, TcpState::Established | TcpState::CloseWait) {
+                    c.loopback_peer
+                } else {
+                    None
+                }
+            })
+        {
+            if data.is_empty() {
+                return Ok(0);
+            }
+            let Some(peer) = self.tcp_conns.get_mut(peer_id).and_then(|s| s.as_mut()) else {
+                return Err(errno::ERR_INVAL);
+            };
+            if peer.loopback_peer != Some(conn_id)
+                || !matches!(peer.state, TcpState::Established | TcpState::CloseWait)
+            {
+                return Err(errno::ERR_INVAL);
+            }
+            let avail = LOOPBACK_MAX_RX_BUF.saturating_sub(peer.rx_buf.len());
+            let take = data.len().min(avail);
+            if take > 0 {
+                peer.rx_buf.extend(&data[..take]);
+            }
+            return Ok(take);
+        }
+
         // Drain any pending ACKs before checking the peer's advertised send window so
         // in-flight bytes from prior chunks don't stall multi-segment responses.
         let _ = self.poll_drain(32);
@@ -1189,6 +1290,34 @@ impl<D: NetDevice> NetStack<D> {
 
     /// Initiates a clean TCP `FIN|ACK` close on `conn_id`.
     pub fn tcp_close(&mut self, conn_id: usize) -> Result<(), i64> {
+        // Fast local loopback teardown: deliver clean EOF (`CloseWait`) to the peer immediately.
+        let loopback_peer = {
+            let conn = self
+                .tcp_conns
+                .get_mut(conn_id)
+                .and_then(|s| s.as_mut())
+                .ok_or(errno::ERR_INVAL)?;
+            if let Some(peer_id) = conn.loopback_peer.take() {
+                conn.state = TcpState::Closed;
+                conn.rx_buf.clear();
+                Some(peer_id)
+            } else {
+                None
+            }
+        };
+        if let Some(peer_id) = loopback_peer {
+            if let Some(peer) = self.tcp_conns.get_mut(peer_id).and_then(|s| s.as_mut()) {
+                if peer.loopback_peer == Some(conn_id) {
+                    peer.loopback_peer = None;
+                    peer.state = match peer.state {
+                        TcpState::Established => TcpState::CloseWait,
+                        _ => TcpState::Closed,
+                    };
+                }
+            }
+            return Ok(());
+        }
+
         let now = self.now_tcp_ticks();
         let send_fin = {
             let conn = self

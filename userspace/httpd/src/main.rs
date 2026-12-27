@@ -37,7 +37,7 @@ use crate::http::{
 
 const USAGE: &str =
     "usage: httpd [port] [--once|-1] [--quiet|-q] [--bench-local] [--root <dir>] [--allow-upload]";
-const IPC_WRITE_CHUNK: usize = 4096;
+const IPC_WRITE_CHUNK: usize = 32 * 1024;
 const KEEPALIVE_TIMEOUT_NS: u64 = KEEPALIVE_TIMEOUT_SECS * 1_000_000_000;
 const ACCEPT_BURST_MAX: usize = 16;
 
@@ -870,48 +870,102 @@ async fn run_local_bench(port: u16, state: Rc<ServerState>) -> cairn::Result<()>
         }
     });
 
-    let run_case = |label: &'static str, req_bytes: &'static [u8], iters: usize, keep_alive: bool| {
+    let run_case = |label: &'static str,
+                    req_bytes: &'static [u8],
+                    iters_per_client: usize,
+                    clients: usize,
+                    keep_alive: bool| {
         let label_owned = label;
         async move {
-            let mut lats_ns = Vec::with_capacity(iters);
-            let mut total_bytes: u64 = 0;
-            let mut resp_buf = Vec::with_capacity(18 * 1024);
-            let mut scratch = [0u8; 4096];
+            let total_iters = iters_per_client * clients;
+            let lats = Rc::new(core::cell::RefCell::new(Vec::<u64>::with_capacity(
+                total_iters,
+            )));
+            let bytes_sum = Rc::new(Cell::new(0u64));
+            let err_flag = Rc::new(Cell::new(false));
 
             let t0 = time::now_ns();
-            if keep_alive {
-                let mut cli = net::TcpStream::connect(net::Ipv4Addr::LOCALHOST, port)?;
-                // Give server task a turn to accept the established loopback socket.
-                task::yield_now().await;
-                for _ in 0..iters {
-                    let s0 = time::now_ns();
-                    fast_write_all(&mut cli, req_bytes).await?;
-                    let n = recv_http_response(&mut cli, &mut resp_buf, &mut scratch).await?;
-                    total_bytes += n as u64;
-                    lats_ns.push(time::now_ns().saturating_sub(s0));
-                }
-                let _ = cli.close();
-            } else {
-                for _ in 0..iters {
-                    let s0 = time::now_ns();
-                    let mut cli = net::TcpStream::connect(net::Ipv4Addr::LOCALHOST, port)?;
-                    task::yield_now().await;
-                    fast_write_all(&mut cli, req_bytes).await?;
-                    let n = recv_http_response(&mut cli, &mut resp_buf, &mut scratch).await?;
-                    total_bytes += n as u64;
-                    let _ = cli.close();
-                    lats_ns.push(time::now_ns().saturating_sub(s0));
-                }
+            let mut handles = Vec::with_capacity(clients);
+            for _ in 0..clients {
+                let lats_c = lats.clone();
+                let bytes_c = bytes_sum.clone();
+                let err_c = err_flag.clone();
+                handles.push(task::spawn(async move {
+                    let mut resp_buf = Vec::with_capacity(20 * 1024);
+                    let mut scratch = alloc::vec![0u8; 32 * 1024];
+                    if keep_alive {
+                        let Ok(mut cli) = net::TcpStream::connect(net::Ipv4Addr::LOCALHOST, port)
+                        else {
+                            err_c.set(true);
+                            return;
+                        };
+                        task::yield_now().await;
+                        for _ in 0..iters_per_client {
+                            let s0 = time::now_ns();
+                            if fast_write_all(&mut cli, req_bytes).await.is_err() {
+                                err_c.set(true);
+                                return;
+                            }
+                            match recv_http_response(&mut cli, &mut resp_buf, &mut scratch).await {
+                                Ok(n) => {
+                                    bytes_c.set(bytes_c.get() + n as u64);
+                                    lats_c.borrow_mut().push(time::now_ns().saturating_sub(s0));
+                                }
+                                Err(_) => {
+                                    err_c.set(true);
+                                    return;
+                                }
+                            }
+                        }
+                        let _ = cli.close();
+                    } else {
+                        for _ in 0..iters_per_client {
+                            let s0 = time::now_ns();
+                            let Ok(mut cli) =
+                                net::TcpStream::connect(net::Ipv4Addr::LOCALHOST, port)
+                            else {
+                                err_c.set(true);
+                                return;
+                            };
+                            task::yield_now().await;
+                            if fast_write_all(&mut cli, req_bytes).await.is_err() {
+                                err_c.set(true);
+                                return;
+                            }
+                            match recv_http_response(&mut cli, &mut resp_buf, &mut scratch).await {
+                                Ok(n) => {
+                                    bytes_c.set(bytes_c.get() + n as u64);
+                                    let _ = cli.close();
+                                    lats_c.borrow_mut().push(time::now_ns().saturating_sub(s0));
+                                }
+                                Err(_) => {
+                                    err_c.set(true);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }));
             }
+            for h in handles {
+                let _ = h.await;
+            }
+            if err_flag.get() {
+                return Err(Error::Errno(errno::ERR_INVAL));
+            }
+
             let elapsed_ns = time::now_ns().saturating_sub(t0).max(1);
+            let mut lats_ns = lats.borrow_mut();
+            let completed = lats_ns.len().max(1);
             lats_ns.sort_unstable();
-            let p50_us = lats_ns[iters / 2] / 1_000;
-            let p99_us = lats_ns[(iters * 99) / 100] / 1_000;
-            let req_s_x10 = (iters as u128 * 10_000_000_000u128) / (elapsed_ns as u128);
+            let p50_us = lats_ns[completed / 2] / 1_000;
+            let p99_us = lats_ns[(completed * 99) / 100] / 1_000;
+            let total_bytes = bytes_sum.get();
+            let req_s_x10 = (completed as u128 * 10_000_000_000u128) / (elapsed_ns as u128);
             let mib_s_x100 = (total_bytes as u128 * 100_000_000_000u128)
                 / ((elapsed_ns as u128) * 1_048_576u128);
             println!(
-                "LOCAL-BENCH|{label_owned}|req_s={}.{}|p50_ms={}.{:03}|p99_ms={}.{:03}|mib_s={}.{:02}|ok={iters}",
+                "LOCAL-BENCH|{label_owned}|req_s={}.{}|p50_ms={}.{:03}|p99_ms={}.{:03}|mib_s={}.{:02}|ok={completed}",
                 req_s_x10 / 10,
                 req_s_x10 % 10,
                 p50_us / 1000,
@@ -929,21 +983,24 @@ async fn run_local_bench(port: u16, state: Rc<ServerState>) -> cairn::Result<()>
     run_case(
         "Keep-Alive GET /",
         b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-        500,
+        400,
+        4,
         true,
     )
     .await?;
     run_case(
         "Keep-Alive GET /bench/16k",
         b"GET /bench/16k HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-        200,
+        250,
+        4,
         true,
     )
     .await?;
     run_case(
         "Conn:close GET /",
         b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-        150,
+        100,
+        4,
         false,
     )
     .await?;

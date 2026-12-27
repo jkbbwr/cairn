@@ -152,6 +152,11 @@ pub mod sqe_flags {
     pub const RANDOM_INLINE: u16 = 1 << 0;
     /// Request a clean system reboot instead of power-off in `OP_SYSTEM_SHUTDOWN`.
     pub const SHUTDOWN_REBOOT: u16 = 1 << 3;
+    /// `OP_RING_CREATE`: zero `ProducerControl` & `ConsumerControl` pages on attach.
+    pub const RING_CREATE_RESET: u16 = 1 << 0;
+    /// `OP_RING_CREATE`: map the ring into a supervised child domain (`args[2]` = child `Domain` cap)
+    /// rather than the calling domain, returning the child's newly allocated peer `Doorbell` cap.
+    pub const RING_CREATE_TARGET_CHILD: u16 = 1 << 1;
 }
 
 /// `OP_FUTEX` operations (`sqe.args[1]`).

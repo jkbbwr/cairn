@@ -357,14 +357,38 @@ impl IpcRegistry {
     }
 
     pub(super) fn get_or_create_group(&mut self, group_id: u32) -> Result<usize, i64> {
+        self.get_or_create_group_sized(group_id, 0)
+    }
+
+    pub(super) fn get_or_create_group_sized(
+        &mut self,
+        group_id: u32,
+        requested_slot_size: u32,
+    ) -> Result<usize, i64> {
         if let Some(pos) = self.ipc_groups.iter().position(|g| g.group_id == group_id) {
             return Ok(pos);
         }
+        let slot_size = if requested_slot_size == 0 {
+            SLAB_SLOT_SIZE
+        } else if requested_slot_size.is_power_of_two()
+            && (PAGE_SIZE as u32..=65_536).contains(&requested_slot_size)
+        {
+            requested_slot_size
+        } else {
+            return Err(errno::ERR_INVAL);
+        };
+        // Keep slab memory compact: 16 slots for 4 KiB (64 KiB total), 8 slots for 8–64 KiB
+        // (e.g. 8 x 32 KiB = 256 KiB = 64 pages, fitting a single order-6 buddy block).
+        let slot_count = if slot_size <= SLAB_SLOT_SIZE {
+            SLAB_SLOT_COUNT
+        } else {
+            8
+        };
         let peer_prod_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
         let peer_cons_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
-        let slab_pages = ((SLAB_SLOT_SIZE as usize) * (SLAB_SLOT_COUNT as usize)) / PAGE_SIZE;
+        let slab_pages = ((slot_size as usize) * (slot_count as usize)) / PAGE_SIZE;
         let slab_pa = frame::alloc_contiguous(slab_pages).ok_or(errno::ERR_NOMEM)?;
-        let slab_meta = BufferSlabMeta::new(1, 1, slab_pa.0, SLAB_SLOT_SIZE, SLAB_SLOT_COUNT)?;
+        let slab_meta = BufferSlabMeta::new(1, 1, slab_pa.0, slot_size, slot_count)?;
 
         let ep_id = NEXT_ENDPOINT_ID.fetch_add(1, Ordering::Relaxed);
 

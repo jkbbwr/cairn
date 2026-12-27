@@ -4,13 +4,19 @@
 use core::cell::UnsafeCell;
 use core::fmt::{self, Write as _};
 use core::panic::PanicInfo;
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use cairn_abi::{ActiveBitmap, CLOCK_VDSO_MAGIC, ClockVdsoPage, Sqe, enter_flags, opcode};
-use cairn_rt::{SystemRing, UserBootstrap, ring_enter, sqe_clock_vdso_map, sqe_random_inline};
+use cairn_abi::{
+    ActiveBitmap, CLOCK_VDSO_MAGIC, CapId, ClockVdsoPage, ConsumerControl, Cqe, PAGE_SIZE,
+    ProducerControl, RingProducer, Sqe, enter_flags, opcode,
+};
+use cairn_rt::{
+    SlabView, SystemRing, UserBootstrap, ring_enter, sqe_clock_vdso_map, sqe_random_inline,
+};
 use cairn_std::DemandZeroHeap;
 use cairn_std::app::{SYS_INFO_BOOT_MODE_AND_CLOCK, sqe_console_read_inline, sqe_console_write_inline};
-use cairn_svc::ProcClient;
+use cairn_svc::{NetServiceClient, ProcClient};
 
 use crate::error::{Error, Result, Termination};
 
@@ -38,6 +44,9 @@ const STDOUT_BUF_CAP: usize = 512;
 pub struct RuntimeState {
     pub sys: SystemRing,
     pub proc: Option<ProcClient>,
+    /// Optional direct SPSC channel to `net-svc` (mapped by supervisor via `OP_RING_CREATE`
+    /// with 32 KiB slab slots, bypassing `init`'s `proc_host` proxy completely).
+    pub net_direct: Option<NetServiceClient>,
     /// True when the bootstrap peer ring belongs to an external service (e.g. `fb-svc`)
     /// rather than a `cairn.proc.v1` supervisor channel.
     pub proc_ring_is_external: bool,
@@ -57,6 +66,7 @@ impl RuntimeState {
     fn new(
         sys: SystemRing,
         proc: Option<ProcClient>,
+        net_direct: Option<NetServiceClient>,
         proc_ring_is_external: bool,
         active_bitmap: &'static ActiveBitmap,
         kmsg_map_va: u64,
@@ -65,6 +75,7 @@ impl RuntimeState {
         Self {
             sys,
             proc,
+            net_direct,
             proc_ring_is_external,
             active_bitmap,
             next_ud: 5,
@@ -411,6 +422,37 @@ where
     let mut sys = unsafe { boot.system_ring() };
     let active_bitmap = unsafe { boot.active_bitmap() };
     let proc = unsafe { ProcClient::from_bootstrap(&boot) };
+    let net_direct = proc.as_ref().and_then(|p| {
+        let prop_u64 = |k: &str| match p.prop_by_key(k) {
+            Some(cairn_svc::proc::LaunchPropValue::Int(v)) if v > 0 => Some(v as u64),
+            _ => None,
+        };
+        let base_va = prop_u64("NET_PROD_VA")? as usize;
+        let slab_slot = prop_u64("NET_SLAB_SLOT")? as u16;
+        let slab_gen = prop_u64("NET_SLAB_GEN")? as u16;
+        let slot_size = prop_u64("NET_SLAB_SLOT_SIZE")? as u32;
+        let ring_len = prop_u64("NET_RING_LEN")? as u32;
+        let db_cap = prop_u64("NET_DB_CAP")? as u32;
+        if slot_size == 0 || ring_len < 2 || !ring_len.is_power_of_two() {
+            return None;
+        }
+        let slot_count = if slot_size <= 4096 { 16 } else { 8 };
+        let prod_ptr = NonNull::new(base_va as *mut ProducerControl)?;
+        let cons_ptr = NonNull::new((base_va + PAGE_SIZE) as *mut ConsumerControl)?;
+        let sq_ptr = NonNull::new((base_va + 64) as *mut Sqe)?;
+        let cq_ptr = NonNull::new((base_va + PAGE_SIZE + 64) as *mut Cqe)?;
+        let ring = unsafe { RingProducer::new(prod_ptr, cons_ptr, sq_ptr, ring_len, cq_ptr, ring_len) };
+        let slab = unsafe {
+            SlabView::new(
+                (base_va + 2 * PAGE_SIZE) as *mut u8,
+                slab_slot,
+                slab_gen,
+                slot_size,
+                slot_count,
+            )
+        };
+        Some(NetServiceClient::new(ring, slab, CapId(db_cap)))
+    });
     let proc_ring_is_external = proc.as_ref().is_some_and(|p| {
         boot.peer_prod_va != 0
             && matches!(
@@ -481,6 +523,7 @@ where
             *GLOBAL_RT.cell.get() = Some(RuntimeState::new(
                 sys,
                 proc,
+                net_direct,
                 proc_ring_is_external,
                 active_bitmap,
                 kmsg_map_va,

@@ -52,7 +52,7 @@ pub use cap::{
 pub use channel::{ZeroCopyReceiver, ZeroCopySender};
 pub use elf::{
     DEFAULT_LOADER_SCRATCH_VA, ElfSegment, ParsedElf, SpawnConfig, parse_elf64,
-    spawn_elf_from_bytes,
+    spawn_elf_from_bytes, spawn_elf_from_bytes_with_hook,
 };
 pub use executor::{Executor, Join2, SystemOpFuture, YieldOnce, join2, yield_once};
 pub use slab::{SlabLease, SlabPool};

@@ -8,10 +8,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use cairn_rt::{InflightSlotSet, RingConsumer};
 use cairn_std::elf::{parse_elf64, resolve_elf_symbol, resolve_elf_symbol_with_bias};
-use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes};
+use cairn_std::{
+    DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes_with_hook,
+};
 use cairn_svc::{
-    LAUNCH_FLAG_INTERACTIVE, LAUNCH_SLAB_SLOT_IDX, LaunchGrant, LaunchProp,
-    encode_launch_block_with_props, proc_op,
+    LAUNCH_FLAG_INTERACTIVE, LAUNCH_SLAB_SLOT_IDX, LaunchGrant, LaunchProp, LaunchPropValue,
+    NET_CLIENT_CHILD_VA, NET_CLIENT_SLAB_SLOT_SIZE, encode_launch_block_with_props, proc_op,
 };
 use cairn_test::{
     CapId, Cqe, SlabView, Sqe, SystemRing, TrustTier, domain_state, errno, opcode, spawn_role,
@@ -255,6 +257,10 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
         return Err(e);
     }
 
+    // Optional: attach a direct 32 KiB `net-svc` client ring so child domains using
+    // `cairn::std::net` talk directly to `net-svc` with zero `init` proxy hop.
+    let direct_net = io.attach_direct_net_client(sys, next_ud);
+
     // Split dedicated child quota (scaled proportionally to system RAM) and spawn the child as IPC_PRODUCER.
     let child_quota_bytes = effective_child_quota(sys, next_ud);
     if let Err(e) = submit_checked(
@@ -266,6 +272,9 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
             bump_ud(next_ud),
         ),
     ) {
+        if let Some((_, net_slot)) = direct_net {
+            io.detach_direct_net_client(sys, net_slot);
+        }
         cleanup_ring_and_ep(sys, next_ud, db_cap, &staged_grants);
         return Err(e);
     }
@@ -277,9 +286,82 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
         role: spawn_role::IPC_PRODUCER,
         loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
     };
-    let (dom_cap, dom_id) = match spawn_elf_from_bytes(sys, elf_bytes, cfg, next_ud) {
+    let (dom_cap, dom_id) = match spawn_elf_from_bytes_with_hook(
+        sys,
+        elf_bytes,
+        cfg,
+        next_ud,
+        |sys, next_ud, child_dom_cap| {
+            if let Some((net_group_id, _)) = direct_net {
+                if let Ok(cqe) = submit_checked(
+                    sys,
+                    Sqe {
+                        opcode: opcode::OP_RING_CREATE,
+                        flags: sqe_flags::RING_CREATE_RESET | sqe_flags::RING_CREATE_TARGET_CHILD,
+                        cap_or_grant: net_group_id,
+                        user_data: bump_ud(next_ud),
+                        args: [
+                            NET_CLIENT_CHILD_VA,
+                            1, // is_producer
+                            child_dom_cap.raw() as u64,
+                            NET_CLIENT_SLAB_SLOT_SIZE as u64,
+                        ],
+                        ..Sqe::default()
+                    },
+                ) {
+                    let child_db_cap = cqe.result as i64;
+                    let slab_slot = (cqe.aux32 & 0xFFFF) as i64;
+                    let slab_gen = (cqe.aux32 >> 16) as i64;
+                    let slot_size = (cqe.aux64 >> 32) as i64;
+                    let ring_len = (cqe.aux64 & 0xFFFF_FFFF) as i64;
+                    let mut full_props: Vec<LaunchProp<'_>> =
+                        Vec::with_capacity(props.len() + 6);
+                    full_props.extend_from_slice(props);
+                    full_props.push(LaunchProp {
+                        key: "NET_PROD_VA",
+                        value: LaunchPropValue::Int(NET_CLIENT_CHILD_VA as i64),
+                    });
+                    full_props.push(LaunchProp {
+                        key: "NET_SLAB_SLOT",
+                        value: LaunchPropValue::Int(slab_slot),
+                    });
+                    full_props.push(LaunchProp {
+                        key: "NET_SLAB_GEN",
+                        value: LaunchPropValue::Int(slab_gen),
+                    });
+                    full_props.push(LaunchProp {
+                        key: "NET_SLAB_SLOT_SIZE",
+                        value: LaunchPropValue::Int(slot_size),
+                    });
+                    full_props.push(LaunchProp {
+                        key: "NET_RING_LEN",
+                        value: LaunchPropValue::Int(ring_len),
+                    });
+                    full_props.push(LaunchProp {
+                        key: "NET_DB_CAP",
+                        value: LaunchPropValue::Int(child_db_cap),
+                    });
+                    if let Some(dst) =
+                        slab.slot_slice_mut(LAUNCH_SLAB_SLOT_IDX, 0, slab.slot_size())
+                    {
+                        let _ = encode_launch_block_with_props(
+                            dst,
+                            launch_flags,
+                            args,
+                            &staged_grants,
+                            &full_props,
+                        );
+                    }
+                }
+            }
+            Ok(())
+        },
+    ) {
         Ok(v) => v,
         Err(e) => {
+            if let Some((_, net_slot)) = direct_net {
+                io.detach_direct_net_client(sys, net_slot);
+            }
             let _ = sys.submit_sync(sqe_cap_revoke(
                 quota_cap,
                 sqe_flags::FORCE_CASCADE,
@@ -466,12 +548,27 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
 
         if used_proc_ipc && idle_iters < 32 {
             core::hint::spin_loop();
+        } else if interactive && direct_net.is_some() && idle_iters >= 64 {
+            // Child has a direct `net-svc` ring and is quiet on `proc`: park cleanly via
+            // tickless `sys.wait(1, deadline)` so `init` frees its CPU core for `httpd` + `net-svc`
+            // while still waking instantly on any child `proc` doorbell (`READ_STDIN`/`EXIT`)
+            // or every 5 ms for `Ctrl+C` / fault inspection.
+            if peer_cons.arm_notify_and_check_empty() {
+                let _ = sys.drain_cq(|_| {});
+                let deadline = monotonic_ns(sys, next_ud).saturating_add(5_000_000);
+                let _ = sys.wait(1, deadline);
+                let _ = sys.drain_cq(|_| {});
+                peer_cons.clear_notify_on_empty();
+            }
         } else {
             let _ = sys.yield_now();
         }
     }
 
-    // Clean teardown: revoke child domain, doorbell, close endpoint, revoke quota, unmap ring.
+    // Clean teardown: detach direct net-svc slot, revoke child domain, doorbell, endpoint, quota.
+    if let Some((_, net_slot)) = direct_net {
+        io.detach_direct_net_client(sys, net_slot);
+    }
     let _ = sys.submit_sync(sqe_cap_revoke(
         dom_cap,
         sqe_flags::FORCE_CASCADE,

@@ -15,17 +15,20 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
-use core::ptr;
+use core::ptr::{self, NonNull};
 
-use cairn_abi::{CLOCK_VDSO_MAGIC, ClockVdsoPage, iommu_kind};
+use cairn_abi::{
+    CLOCK_VDSO_MAGIC, ClockVdsoPage, ConsumerControl, ProducerControl, RingConsumer, iommu_kind,
+};
 use cairn_net::{DMA_LEN, Ipv4Addr, NetConfig, NetStack, VirtioNetDriver, sha256};
 use cairn_rt::{
-    CapId, Cqe, PAGE_SIZE, Sqe, SystemRing, UserBootstrap, enter_flags, errno, opcode, ring_enter,
-    sqe_clock_vdso_map, sqe_flags,
+    CapId, Cqe, InflightSlotSet, PAGE_SIZE, SlabView, Sqe, SystemRing, UserBootstrap, enter_flags,
+    errno, opcode, ring_enter, sqe_clock_vdso_map, sqe_flags,
 };
 use cairn_std::DemandZeroHeap;
 use cairn_svc::{
-    DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, HTTP_FLAG_INSECURE, HTTP_FLAG_TLS, NET_INFO_SIZE,
+    DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, HTTP_FLAG_INSECURE, HTTP_FLAG_TLS,
+    MAX_NET_CLIENTS, NET_CLIENT_IPC_GROUP_BASE, NET_CLIENT_SLAB_SLOT_SIZE, NET_INFO_SIZE,
     NET_SVC_SHUTDOWN_MARKER, NetInfo, RpcServer, SVC_OP_DESCRIBE, ServerAction, TextWriter,
     UDP_RECV_HEADER_SIZE, UdpRecvHeader, net_op,
 };
@@ -36,8 +39,11 @@ static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 const BAR_MAP_BASE_VA: u64 = 0x0000_0000_0700_0000;
 const DMA_VA: u64 = 0x0000_0000_0A00_0000;
 const DMA_IOVA: u64 = 0x0000_0000_2800_0000;
+const CLIENT_RING_BASE_VA: u64 = 0x0000_0000_0D00_0000;
+const CLIENT_RING_STRIDE: u64 = 0x0010_0000; // 1 MiB per client ring+slab slot
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
 const HEAP_SIZE_BYTES: usize = 8 * 1024 * 1024;
+const SERVER_MULTI_SPIN_ITERS: u32 = 4096;
 
 const DEFAULT_NET_POLLS: usize = 4096;
 const SYS_UD_DOORBELL_BASE: u64 = 0x9E00_0000_0000_0000;
@@ -234,6 +240,14 @@ fn current_net_info(stack: Option<&NetStack<VirtioNetDriver>>) -> NetInfo {
     }
 }
 
+struct NetClientSlot {
+    server: RpcServer,
+    base_va: u64,
+    map_len: u64,
+    db_cap: CapId,
+    group_id: u32,
+}
+
 struct NetState {
     stack: Option<NetStack<VirtioNetDriver>>,
     vdso_va: usize,
@@ -242,6 +256,143 @@ struct NetState {
     requests_served: u64,
     last_http_id: u64,
     last_http_body: Vec<u8>,
+}
+
+fn prepare_net_sqe(sqe: &Sqe, slab: &SlabView, inflight: &mut InflightSlotSet) -> i64 {
+    let uses_slab = matches!(
+        sqe.opcode,
+        net_op::INFO
+            | net_op::DNS_RESOLVE
+            | net_op::HTTP_GET
+            | net_op::HTTP_READ_CHUNK
+            | net_op::TCP_SEND
+            | net_op::TCP_RECV
+            | net_op::UDP_SEND
+            | net_op::UDP_RECV
+    );
+    if !uses_slab {
+        return errno::OK;
+    }
+    let extra_valid = match sqe.opcode {
+        net_op::INFO => (sqe.len as usize) >= NET_INFO_SIZE,
+        net_op::DNS_RESOLVE | net_op::TCP_RECV | net_op::HTTP_READ_CHUNK => sqe.len > 0,
+        net_op::HTTP_GET => {
+            let max_resp = sqe.args[2] as u32;
+            sqe.len > 0
+                && max_resp > 0
+                && slab.validate_range(sqe.slot_idx, 0, max_resp).is_some()
+        }
+        net_op::TCP_SEND | net_op::UDP_SEND => true,
+        net_op::UDP_RECV => (sqe.len as usize) >= UDP_RECV_HEADER_SIZE,
+        _ => false,
+    };
+    if !extra_valid {
+        errno::ERR_INVAL
+    } else {
+        RpcServer::acquire_slab_range(slab, inflight, sqe, false)
+    }
+}
+
+fn attach_direct_client(
+    st: &mut NetState,
+    clients: &mut [Option<NetClientSlot>; MAX_NET_CLIENTS],
+    sys: &mut SystemRing,
+    requested_group: u32,
+    requested_slot_size: u32,
+) -> Result<(u32, u32), i64> {
+    let Some(slot_idx) = clients.iter().position(Option::is_none) else {
+        return Err(errno::ERR_BUSY);
+    };
+    let group_id = if requested_group != 0 {
+        requested_group
+    } else {
+        NET_CLIENT_IPC_GROUP_BASE + slot_idx as u32
+    };
+    let slot_size = if requested_slot_size != 0 {
+        requested_slot_size
+    } else {
+        NET_CLIENT_SLAB_SLOT_SIZE
+    };
+    let base_va = CLIENT_RING_BASE_VA + (slot_idx as u64) * CLIENT_RING_STRIDE;
+
+    let cqe = sys.submit_sync(Sqe {
+        opcode: opcode::OP_RING_CREATE,
+        flags: sqe_flags::RING_CREATE_RESET,
+        cap_or_grant: group_id,
+        user_data: bump_ud(&mut st.next_ud),
+        args: [base_va, 0, 0, slot_size as u64],
+        ..Sqe::default()
+    })?;
+    if cqe.result < 0 {
+        return Err(cqe.result);
+    }
+
+    let db_cap = CapId(cqe.result as u32);
+    let slab_slot = (cqe.aux32 & 0xFFFF) as u16;
+    let slab_gen = (cqe.aux32 >> 16) as u16;
+    let actual_slot_size = (cqe.aux64 >> 32) as u32;
+    let ring_len = (cqe.aux64 & 0xFFFF_FFFF) as u32;
+    let slot_count = if actual_slot_size <= 4096 { 16 } else { 8 };
+    let map_len = (2 * PAGE_SIZE as u64) + (actual_slot_size as u64) * (slot_count as u64);
+
+    let prod_ptr = NonNull::new(base_va as *mut ProducerControl).ok_or(errno::ERR_INVAL)?;
+    let cons_ptr =
+        NonNull::new((base_va + PAGE_SIZE as u64) as *mut ConsumerControl).ok_or(errno::ERR_INVAL)?;
+    let sq_ptr = NonNull::new((base_va + 64) as *mut Sqe).ok_or(errno::ERR_INVAL)?;
+    let cq_ptr =
+        NonNull::new((base_va + PAGE_SIZE as u64 + 64) as *mut Cqe).ok_or(errno::ERR_INVAL)?;
+
+    let peer = unsafe { RingConsumer::new(prod_ptr, cons_ptr, sq_ptr, ring_len, cq_ptr, ring_len) };
+    let slab = unsafe {
+        SlabView::new(
+            (base_va + 2 * PAGE_SIZE as u64) as *mut u8,
+            slab_slot,
+            slab_gen,
+            actual_slot_size,
+            slot_count,
+        )
+    };
+    let srv = RpcServer::new(peer, slab, db_cap, 1)
+        .with_doorbell_tag(SYS_UD_DOORBELL_BASE | (((slot_idx as u64) + 1) << 40));
+
+    clients[slot_idx] = Some(NetClientSlot {
+        server: srv,
+        base_va,
+        map_len,
+        db_cap,
+        group_id,
+    });
+    Ok((slot_idx as u32, group_id))
+}
+
+fn detach_direct_client(
+    st: &mut NetState,
+    clients: &mut [Option<NetClientSlot>; MAX_NET_CLIENTS],
+    sys: &mut SystemRing,
+    slot_idx: usize,
+) -> i64 {
+    if slot_idx >= MAX_NET_CLIENTS {
+        return errno::ERR_INVAL;
+    }
+    let Some(client) = clients[slot_idx].take() else {
+        return errno::OK;
+    };
+    let _ = client.group_id;
+    let _ = sys.submit_sync(Sqe {
+        opcode: opcode::OP_CAP_REVOKE,
+        flags: sqe_flags::FORCE_CASCADE,
+        cap_or_grant: client.db_cap.raw(),
+        user_data: bump_ud(&mut st.next_ud),
+        ..Sqe::default()
+    });
+    let _ = sys.submit_sync(Sqe {
+        opcode: opcode::OP_MEM_UNMAP,
+        cap_or_grant: CapId::SELF_DOMAIN.raw(),
+        user_data: bump_ud(&mut st.next_ud),
+        args: [client.base_va, client.map_len, 0, 0],
+        ..Sqe::default()
+    });
+    errno::OK
 }
 
 /// Reads monotonic milliseconds from the read-only Clock vDSO page (zero-syscall, ~2 ns),
@@ -359,59 +510,51 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         last_http_id: 0,
         last_http_body: Vec::new(),
     };
+    let mut clients: [Option<NetClientSlot>; MAX_NET_CLIENTS] = [None, None, None, None];
 
-    server.run_loop::<DEFAULT_MAX_BATCH, NetState>(
-        &mut sys,
-        active_bitmap,
-        &mut state,
-        |_st, _idx| {},
-        |st, sys| {
-            // Update real monotonic clock and drain inbound Ethernet frames in one burst.
-            sync_stack_clock(st, sys);
-            if let Some(net) = st.stack.as_mut() {
-                let _ = net.poll_drain(32);
-            }
-        },
-        |sqe, slab, inflight| {
-            let uses_slab = matches!(
-                sqe.opcode,
-                net_op::INFO
-                    | net_op::DNS_RESOLVE
-                    | net_op::HTTP_GET
-                    | net_op::HTTP_READ_CHUNK
-                    | net_op::TCP_SEND
-                    | net_op::TCP_RECV
-                    | net_op::UDP_SEND
-                    | net_op::UDP_RECV
-            );
-            if !uses_slab {
-                return errno::OK;
-            }
-            let extra_valid = match sqe.opcode {
-                net_op::INFO => (sqe.len as usize) >= NET_INFO_SIZE,
-                net_op::DNS_RESOLVE | net_op::TCP_RECV | net_op::HTTP_READ_CHUNK => sqe.len > 0,
-                net_op::HTTP_GET => {
-                    let max_resp = sqe.args[2] as u32;
-                    sqe.len > 0
-                        && max_resp > 0
-                        && slab.validate_range(sqe.slot_idx, 0, max_resp).is_some()
+    fn dispatch_net_sqe(
+        st: &mut NetState,
+        clients: &mut [Option<NetClientSlot>; MAX_NET_CLIENTS],
+        srv: &mut RpcServer,
+        sys: &mut SystemRing,
+        sqe: Sqe,
+        err: i64,
+        is_supervisor: bool,
+    ) -> ServerAction {
+        sync_stack_clock(st, sys);
+        let mut is_shutdown = false;
+        let reply = match sqe.opcode {
+            net_op::ATTACH_CLIENT => {
+                if !is_supervisor {
+                    Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+                } else {
+                    match attach_direct_client(
+                        st,
+                        clients,
+                        sys,
+                        sqe.args[0] as u32,
+                        sqe.args[1] as u32,
+                    ) {
+                        Ok((slot, grp)) => Cqe {
+                            user_data: sqe.user_data,
+                            result: slot as i64,
+                            flags: 0,
+                            aux32: grp,
+                            aux64: 0,
+                        },
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    }
                 }
-                net_op::TCP_SEND | net_op::UDP_SEND => true,
-                net_op::UDP_RECV => (sqe.len as usize) >= UDP_RECV_HEADER_SIZE,
-                _ => false,
-            };
-            if !extra_valid {
-                errno::ERR_INVAL
-            } else {
-                RpcServer::acquire_slab_range(slab, inflight, sqe, false)
             }
-        },
-        |op| op == net_op::SHUTDOWN,
-        |st, srv, sys, sqe, err| {
-            sync_stack_clock(st, sys);
-            let mut is_shutdown = false;
-            let reply = match sqe.opcode {
-                net_op::INFO => {
+            net_op::DETACH_CLIENT => {
+                if !is_supervisor {
+                    Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+                } else {
+                    let res = detach_direct_client(st, clients, sys, sqe.args[0] as usize);
+                    Cqe::simple(sqe.user_data, res, 0)
+                }
+            }
+            net_op::INFO => {
                     if err != errno::OK {
                         Cqe::slab(
                             sqe.user_data,
@@ -969,18 +1112,25 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 }
 
                 net_op::SHUTDOWN => {
-                    is_shutdown = true;
-                    st.last_http_id = 0;
-                    st.last_http_body.clear();
-                    let res = match st.stack.take() {
-                        Some(net) => match net.into_device().shutdown_and_unmap(sys, &mut st.next_ud)
-                        {
-                            Ok(()) => errno::OK,
-                            Err(e) => e,
-                        },
-                        None => errno::OK,
-                    };
-                    Cqe::simple(sqe.user_data, res, 0)
+                    if !is_supervisor {
+                        Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+                    } else {
+                        is_shutdown = true;
+                        for idx in 0..MAX_NET_CLIENTS {
+                            let _ = detach_direct_client(st, clients, sys, idx);
+                        }
+                        st.last_http_id = 0;
+                        st.last_http_body.clear();
+                        let res = match st.stack.take() {
+                            Some(net) => match net.into_device().shutdown_and_unmap(sys, &mut st.next_ud)
+                            {
+                                Ok(()) => errno::OK,
+                                Err(e) => e,
+                            },
+                            None => errno::OK,
+                        };
+                        Cqe::simple(sqe.user_data, res, 0)
+                    }
                 }
 
                 _ => Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0),
@@ -992,8 +1142,129 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             } else {
                 ServerAction::Reply(reply)
             }
-        },
-    );
+        }
+
+    // Multi-ring Dekker event loop serving both the supervisor ring and up to 4 direct client rings.
+    'service: loop {
+        server.drain_wakeups(&mut sys, active_bitmap, |_| {});
+        for client in clients.iter_mut().flatten() {
+            client.server.peer_mut().clear_notify_on_empty();
+        }
+        sync_stack_clock(&mut state, &mut sys);
+        if let Some(net) = state.stack.as_mut() {
+            let _ = net.poll_drain(32);
+        }
+
+        let mut did_work = false;
+
+        // 1. Service supervisor ring (`init`).
+        let (sup_batch, sup_len) =
+            server.poll_batch::<DEFAULT_MAX_BATCH>(|op| op == net_op::SHUTDOWN, prepare_net_sqe);
+        if sup_len > 0 {
+            did_work = true;
+            let mut should_shutdown = false;
+            for &(sqe, err) in &sup_batch[..sup_len] {
+                let reply = match dispatch_net_sqe(
+                    &mut state,
+                    &mut clients,
+                    &mut server,
+                    &mut sys,
+                    sqe,
+                    err,
+                    true,
+                ) {
+                    ServerAction::Reply(cqe) => cqe,
+                    ServerAction::Shutdown(cqe) => {
+                        should_shutdown = true;
+                        cqe
+                    }
+                };
+                server.push_cqe_retry(reply);
+                if should_shutdown {
+                    break;
+                }
+            }
+            server.commit_and_notify(&mut sys);
+            if should_shutdown {
+                break 'service;
+            }
+        }
+
+        // 2. Service direct client rings (`httpd`, `stone`, L0 apps).
+        for idx in 0..MAX_NET_CLIENTS {
+            let Some(mut client) = clients[idx].take() else {
+                continue;
+            };
+            let (cli_batch, cli_len) = client
+                .server
+                .poll_batch::<DEFAULT_MAX_BATCH>(|_| false, prepare_net_sqe);
+            if cli_len > 0 {
+                did_work = true;
+                for &(sqe, err) in &cli_batch[..cli_len] {
+                    let reply = match dispatch_net_sqe(
+                        &mut state,
+                        &mut clients,
+                        &mut client.server,
+                        &mut sys,
+                        sqe,
+                        err,
+                        false,
+                    ) {
+                        ServerAction::Reply(cqe) | ServerAction::Shutdown(cqe) => cqe,
+                    };
+                    client.server.push_cqe_retry(reply);
+                }
+                client.server.commit_and_notify(&mut sys);
+            }
+            clients[idx] = Some(client);
+        }
+
+        if did_work {
+            continue;
+        }
+
+        // Warm user-space spin across supervisor + active client rings (~25 us) while
+        // periodically draining VirtIO-net RX so SLIRP bursts don't park/wake mid-request.
+        let mut woke = false;
+        for spin in 0..SERVER_MULTI_SPIN_ITERS {
+            if server.peer_mut().has_pending_sq() || active_bitmap.any_pending(1) {
+                woke = true;
+                break;
+            }
+            for client in clients.iter_mut().flatten() {
+                if client.server.peer_mut().has_pending_sq() {
+                    woke = true;
+                    break;
+                }
+            }
+            if woke {
+                break;
+            }
+            if (spin & 511) == 511 {
+                if let Some(net) = state.stack.as_mut() {
+                    let _ = net.poll_drain(32);
+                }
+            }
+            core::hint::spin_loop();
+        }
+        if woke {
+            continue;
+        }
+
+        // Arm Dekker SQ_NOTIFY_ON_EMPTY across supervisor and all active clients before parking.
+        let mut all_empty = server.peer_mut().arm_notify_and_check_empty();
+        if all_empty {
+            for client in clients.iter_mut().flatten() {
+                if !client.server.peer_mut().arm_notify_and_check_empty() {
+                    all_empty = false;
+                    break;
+                }
+            }
+        }
+        if all_empty && !active_bitmap.any_pending(1) {
+            let _ = sys.wait(1, 0);
+        }
+    }
 
     RpcServer::shutdown_and_park(&mut sys, NET_SVC_SHUTDOWN_MARKER)
 }

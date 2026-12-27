@@ -465,4 +465,17 @@ pub(crate) trait ProcIo {
     ) -> Result<(usize, [u8; 4], u16), i64> {
         Err(errno::ERR_NOSYS)
     }
+
+    /// Optional: attach a direct 32 KiB client ring on `net-svc` for a spawned child domain.
+    /// Returns `Some((group_id, net_client_slot))` when `net-svc` is active and a slot is free.
+    fn attach_direct_net_client(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+    ) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// Detach a previously attached direct `net-svc` client slot after child teardown.
+    fn detach_direct_net_client(&mut self, _sys: &mut SystemRing, _slot: u32) {}
 }

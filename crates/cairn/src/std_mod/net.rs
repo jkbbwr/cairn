@@ -71,6 +71,9 @@ pub fn resolve(hostname: &str) -> Result<Ipv4Addr> {
         return Ok(ip);
     }
     try_with_runtime(|rt| {
+        if let Some(net) = rt.net_direct.as_mut() {
+            return Ok(Ipv4Addr(net.dns_resolve(&mut rt.sys, hostname, None)?));
+        }
         let proc = rt
             .proc
             .as_mut()
@@ -90,11 +93,15 @@ impl TcpStream {
     /// Open an outbound TCP connection to `(addr, port)`.
     pub fn connect(addr: Ipv4Addr, port: u16) -> Result<Self> {
         try_with_runtime(|rt| {
-            let proc = rt
-                .proc
-                .as_mut()
-                .ok_or(Error::NotAvailable("proc channel"))?;
-            let conn_id = proc.net_tcp_connect(&mut rt.sys, addr.0, port)?;
+            let conn_id = if let Some(net) = rt.net_direct.as_mut() {
+                net.tcp_connect(&mut rt.sys, addr.0, port, 200_000)?
+            } else {
+                let proc = rt
+                    .proc
+                    .as_mut()
+                    .ok_or(Error::NotAvailable("proc channel"))?;
+                proc.net_tcp_connect(&mut rt.sys, addr.0, port)?
+            };
             Ok(Self {
                 conn_id,
                 closed: false,
@@ -108,6 +115,12 @@ impl TcpStream {
             return Ok(0);
         }
         try_with_runtime(|rt| {
+            if let Some(net) = rt.net_direct.as_mut() {
+                return match net.tcp_recv(&mut rt.sys, self.conn_id, 0, buf) {
+                    Err(cairn_abi::errno::ERR_TIMEOUT) => Err(Error::Errno(cairn_abi::errno::ERR_AGAIN)),
+                    res => Ok(res?),
+                };
+            }
             let proc = rt
                 .proc
                 .as_mut()
@@ -128,6 +141,9 @@ impl TcpStream {
             return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
         }
         try_with_runtime(|rt| {
+            if let Some(net) = rt.net_direct.as_mut() {
+                return Ok(net.tcp_send(&mut rt.sys, self.conn_id, buf)?);
+            }
             let proc = rt
                 .proc
                 .as_mut()
@@ -159,6 +175,9 @@ impl TcpStream {
         }
         self.closed = true;
         try_with_runtime(|rt| {
+            if let Some(net) = rt.net_direct.as_mut() {
+                return Ok(net.tcp_close(&mut rt.sys, self.conn_id)?);
+            }
             let proc = rt
                 .proc
                 .as_mut()
@@ -184,6 +203,10 @@ impl TcpListener {
     /// Bind and start listening for incoming TCP connections on `port`.
     pub fn bind(port: u16) -> Result<Self> {
         try_with_runtime(|rt| {
+            if let Some(net) = rt.net_direct.as_mut() {
+                net.tcp_listen(&mut rt.sys, port)?;
+                return Ok(Self { port });
+            }
             let proc = rt
                 .proc
                 .as_mut()
@@ -203,12 +226,18 @@ impl TcpListener {
     /// Returns `(stream, peer_ip, peer_port)` or `Err(ERR_AGAIN)` if none arrived.
     pub fn accept_timeout(&self, max_polls: u32) -> Result<(TcpStream, Ipv4Addr, u16)> {
         try_with_runtime(|rt| {
-            let proc = rt
-                .proc
-                .as_mut()
-                .ok_or(Error::NotAvailable("proc channel"))?;
-            let (conn_id, ip, peer_port) =
-                proc.net_tcp_accept(&mut rt.sys, self.port, max_polls)?;
+            let (conn_id, ip, peer_port) = if let Some(net) = rt.net_direct.as_mut() {
+                match net.tcp_accept(&mut rt.sys, self.port, max_polls)? {
+                    Some(acc) => (acc.conn_id, acc.peer_ip, acc.peer_port),
+                    None => return Err(Error::Errno(cairn_abi::errno::ERR_AGAIN)),
+                }
+            } else {
+                let proc = rt
+                    .proc
+                    .as_mut()
+                    .ok_or(Error::NotAvailable("proc channel"))?;
+                proc.net_tcp_accept(&mut rt.sys, self.port, max_polls)?
+            };
             Ok((
                 TcpStream {
                     conn_id,
@@ -242,6 +271,9 @@ impl UdpSocket {
     /// Send a UDP datagram to `(addr, port)`.
     pub fn send_to(&self, buf: &[u8], addr: Ipv4Addr, port: u16) -> Result<usize> {
         try_with_runtime(|rt| {
+            if let Some(net) = rt.net_direct.as_mut() {
+                return Ok(net.udp_send(&mut rt.sys, addr.0, port, self.local_port, buf)?);
+            }
             let proc = rt
                 .proc
                 .as_mut()
@@ -250,9 +282,15 @@ impl UdpSocket {
         })
     }
 
-/// Receive a UDP datagram into `buf`, returning `(len, src_ip, src_port)`.
+    /// Receive a UDP datagram into `buf`, returning `(len, src_ip, src_port)`.
     pub fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, Ipv4Addr, u16)> {
         try_with_runtime(|rt| {
+            if let Some(net) = rt.net_direct.as_mut() {
+                return match net.udp_recv(&mut rt.sys, self.local_port, 50_000, buf)? {
+                    Some((ip, src_port, n)) => Ok((n, Ipv4Addr(ip), src_port)),
+                    None => Err(Error::Errno(cairn_abi::errno::ERR_AGAIN)),
+                };
+            }
             let proc = rt
                 .proc
                 .as_mut()

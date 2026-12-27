@@ -30,7 +30,7 @@ use super::state::{
 use super::{
     DEFAULT_ESCROW_TTL_NS, DoorbellTarget, KernelRuntime, PEER_RING_LEN,
     RESERVED_CTRL_CQ_HEADROOM, RING_CREATE_FLAG_RESET, RingTapState, SLAB_SLOT_COUNT,
-    SLAB_SLOT_SIZE, SYS_CQ_LEN, SYS_SQ_LEN, SlabMapping, StandaloneSlab, validate_user_va_range,
+    SYS_CQ_LEN, SYS_SQ_LEN, SlabMapping, StandaloneSlab, validate_user_va_range,
 };
 
 impl KernelRuntime {
@@ -307,6 +307,33 @@ impl KernelRuntime {
             _ => return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
         };
         let reset_ring = (sqe.flags & RING_CREATE_FLAG_RESET) != 0;
+        let target_child = (sqe.flags & sqe_flags::RING_CREATE_TARGET_CHILD) != 0;
+        let requested_slot_size = sqe.args[3] as u32;
+
+        // When `RING_CREATE_TARGET_CHILD` is set, `args[2]` names a child `Domain` cap
+        // owned by the System supervisor; map the ring & peer doorbell directly into that
+        // child domain so least-privilege User domains can connect directly to services.
+        let target_idx = if target_child {
+            let child_cap = CapId(sqe.args[2] as u32);
+            let child_dom_id = match self.domains[domain_idx]
+                .cspace
+                .lookup(child_cap, cap_rights::MAP)
+            {
+                Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+                Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+                Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+            };
+            match self
+                .domains
+                .iter()
+                .position(|d| !d.is_dead() && d.id == child_dom_id)
+            {
+                Some(idx) => idx,
+                None => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            }
+        } else {
+            domain_idx
+        };
 
         if group_id == 0 {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
@@ -329,7 +356,7 @@ impl KernelRuntime {
             ep_id,
         ) = {
             let mut ipc = IPC_STATE.lock();
-            let gidx = match ipc.get_or_create_group(group_id) {
+            let gidx = match ipc.get_or_create_group_sized(group_id, requested_slot_size) {
                 Ok(i) => i,
                 Err(e) => return Cqe::simple(sqe.user_data, e, 0),
             };
@@ -388,7 +415,7 @@ impl KernelRuntime {
         };
 
         let map_res: Result<(), i64> = (|| {
-            let vs = &mut self.domains[domain_idx].vspace;
+            let vs = &mut self.domains[target_idx].vspace;
             vs.map_page(base_va, prod_pa_to_map, prod_flags)?;
             vs.map_page(base_va + PAGE_SIZE as u64, cons_pa_to_map, cons_flags)?;
             for p in 0..slab_pages {
@@ -399,7 +426,7 @@ impl KernelRuntime {
             Ok(())
         })();
         if let Err(e) = map_res {
-            let vs = &mut self.domains[domain_idx].vspace;
+            let vs = &mut self.domains[target_idx].vspace;
             for p in 0..(2 + slab_pages) {
                 let _ = vs.unmap_page(base_va + (p * PAGE_SIZE) as u64);
             }
@@ -408,7 +435,7 @@ impl KernelRuntime {
 
         let peer_db_idx = if is_producer { db_to_cons } else { db_to_prod };
         let db_cap = match self.alloc_cap(
-            domain_idx,
+            target_idx,
             CapKind::Doorbell,
             peer_db_idx as u64,
             cap_rights::SIGNAL | cap_rights::GRANT | cap_rights::REVOKE,
@@ -416,7 +443,7 @@ impl KernelRuntime {
         ) {
             Ok((cap, _)) => cap,
             Err(e) => {
-                let vs = &mut self.domains[domain_idx].vspace;
+                let vs = &mut self.domains[target_idx].vspace;
                 for p in 0..(2 + slab_pages) {
                     let _ = vs.unmap_page(base_va + (p * PAGE_SIZE) as u64);
                 }
@@ -424,22 +451,22 @@ impl KernelRuntime {
             }
         };
 
-        // Optional: if args[2] != 0, also bind the IPC group's shared CapEndpoint into that slot
-        // so the supervisor can transfer capabilities via OP_CAP_SEND/OP_CAP_RECV.
-        let ep_slot_raw = sqe.args[2] as u32;
+        // Optional: if not targeting a child and args[2] != 0, also bind the IPC group's
+        // shared CapEndpoint into that slot so the supervisor can transfer capabilities.
+        let ep_slot_raw = if target_child { 0 } else { sqe.args[2] as u32 };
         if ep_slot_raw != 0 {
             let ep_slot = CapId(ep_slot_raw);
-            let _ = self.domains[domain_idx].cspace.remove(ep_slot);
+            let _ = self.domains[target_idx].cspace.remove(ep_slot);
             if let Err(e) = self.insert_cap_at(
-                domain_idx,
+                target_idx,
                 ep_slot,
                 CapKind::CapEndpoint,
                 ep_id,
                 cap_rights::READ | cap_rights::GRANT | cap_rights::REVOKE,
                 None,
             ) {
-                let _ = self.domains[domain_idx].cspace.remove(db_cap);
-                let vs = &mut self.domains[domain_idx].vspace;
+                let _ = self.domains[target_idx].cspace.remove(db_cap);
+                let vs = &mut self.domains[target_idx].vspace;
                 for p in 0..(2 + slab_pages) {
                     let _ = vs.unmap_page(base_va + (p * PAGE_SIZE) as u64);
                 }
@@ -447,27 +474,27 @@ impl KernelRuntime {
             }
         }
 
-        let caller_id = self.domains[domain_idx].id;
+        let target_dom_id = self.domains[target_idx].id;
         {
             let mut ipc = IPC_STATE.lock();
             if is_producer {
-                ipc.ipc_groups[gidx].producer_domain_id = Some(caller_id);
+                ipc.ipc_groups[gidx].producer_domain_id = Some(target_dom_id);
                 ipc.ipc_groups[gidx].producer_ring_va = base_va;
-                ipc.doorbells[db_to_prod].target_domain_id = caller_id;
+                ipc.doorbells[db_to_prod].target_domain_id = target_dom_id;
             } else {
-                ipc.ipc_groups[gidx].consumer_domain_id = Some(caller_id);
+                ipc.ipc_groups[gidx].consumer_domain_id = Some(target_dom_id);
                 ipc.ipc_groups[gidx].consumer_ring_va = base_va;
-                ipc.doorbells[db_to_cons].target_domain_id = caller_id;
+                ipc.doorbells[db_to_cons].target_domain_id = target_dom_id;
             }
         }
         if tap.is_some() {
-            self.domains[domain_idx]
+            self.domains[target_idx]
                 .telemetry()
                 .tap_active
                 .store(1, Ordering::Release);
         }
 
-        let asid = self.domains[domain_idx].vspace.asid();
+        let asid = self.domains[target_idx].vspace.asid();
         VSpace::flush_asid(asid);
 
         Cqe {
@@ -475,7 +502,7 @@ impl KernelRuntime {
             result: db_cap.raw() as i64,
             flags: 0,
             aux32: ((slab_meta.slab_gen as u32) << 16) | (slab_meta.slab_slot as u32),
-            aux64: ((SLAB_SLOT_SIZE as u64) << 32) | (PEER_RING_LEN as u64),
+            aux64: ((slab_meta.slot_size as u64) << 32) | (PEER_RING_LEN as u64),
         }
     }
 
