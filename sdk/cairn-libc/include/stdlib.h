@@ -2,6 +2,7 @@
 #define CAIRN_LIBC_STDLIB_H
 
 #include <stddef.h>
+#include <alloca.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -44,10 +45,14 @@ void *bsearch(const void *key, const void *base, size_t nmemb, size_t size,
 [[noreturn]] void exit(int status);
 [[noreturn]] void _Exit(int status);
 [[noreturn]] void abort(void);
-#else
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__TINYC__)
 _Noreturn void exit(int status);
 _Noreturn void _Exit(int status);
 _Noreturn void abort(void);
+#else
+void exit(int status);
+void _Exit(int status);
+void abort(void);
 #endif
 
 char *getenv(const char *name);

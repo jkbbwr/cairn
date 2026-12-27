@@ -3,7 +3,9 @@
 //! Exposes full L0 platform parity for standalone C11, C++20, and Zig applications
 //! over the unified `RUNTIME` (`SystemRing` + `ProcClient` `cairn.proc.v1`).
 
+mod audio;
 mod env;
+mod fb;
 mod fs;
 mod net;
 mod store;
@@ -16,8 +18,21 @@ use core::slice;
 
 use cairn_abi::errno;
 
+pub(crate) use audio::AudioClientState;
+pub use audio::{
+    CAIRN_AUDIO_FMT_F32LE, CAIRN_AUDIO_FMT_S16LE, CAIRN_AUDIO_FMT_U8, CairnAudio,
+    cairn_audio_close, cairn_audio_open, cairn_audio_write,
+};
 pub(crate) use env::env_overlay_reset;
 pub use env::{cairn_env_get, cairn_env_remove, cairn_env_set, cairn_wall_clock_unix_secs};
+pub(crate) use fb::FbClientState;
+pub use fb::{
+    CAIRN_FB_EVENT_CLOSE, CAIRN_FB_EVENT_KEY, CAIRN_FB_EVENT_NONE, CAIRN_FB_EVENT_POINTER_BUTTON,
+    CAIRN_FB_EVENT_POINTER_MOVE, CAIRN_FB_EVENT_POINTER_SCROLL, CAIRN_FB_EVENT_RESIZE,
+    CAIRN_FB_EVENT_SAK_TOGGLE, CAIRN_FB_FLAG_FIXED_SIZE, CAIRN_FB_FLAG_RESIZABLE, CairnFbEvent,
+    CairnFbWindow, cairn_fb_poll_event, cairn_fb_present, cairn_fb_window_close,
+    cairn_fb_window_open,
+};
 pub use fs::{cairn_fs_list, cairn_fs_list_dir, cairn_fs_mkdir, cairn_fs_remove, cairn_fs_stat};
 pub use net::{
     cairn_net_http_get, cairn_net_resolve, cairn_net_tcp_accept, cairn_net_tcp_close,

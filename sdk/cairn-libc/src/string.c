@@ -113,6 +113,34 @@ int strncmp(const char *a, const char *b, size_t n) {
     return (int)*pa - (int)*pb;
 }
 
+static unsigned char ascii_lower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+int strcasecmp(const char *a, const char *b) {
+    const unsigned char *pa = (const unsigned char *)a;
+    const unsigned char *pb = (const unsigned char *)b;
+    while (*pa != '\0' && ascii_lower(*pa) == ascii_lower(*pb)) {
+        ++pa;
+        ++pb;
+    }
+    return (int)ascii_lower(*pa) - (int)ascii_lower(*pb);
+}
+
+int strncasecmp(const char *a, const char *b, size_t n) {
+    const unsigned char *pa = (const unsigned char *)a;
+    const unsigned char *pb = (const unsigned char *)b;
+    while (n > 0 && *pa != '\0' && ascii_lower(*pa) == ascii_lower(*pb)) {
+        ++pa;
+        ++pb;
+        --n;
+    }
+    if (n == 0) {
+        return 0;
+    }
+    return (int)ascii_lower(*pa) - (int)ascii_lower(*pb);
+}
+
 char *strcpy(char *dst, const char *src) {
     char *d = dst;
     while ((*d++ = *src++) != '\0') {

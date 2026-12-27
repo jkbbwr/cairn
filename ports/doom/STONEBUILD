@@ -1,0 +1,84 @@
+# STONEBUILD — Declarative Cairn OS package recipe for id Software DOOM (1993)
+# Compatible with on-device `stone build` (TCC + cairn-sdk) and host cross-builds.
+
+pkgname=doom
+pkgver=1.10
+pkgrel=1
+pkgdesc="Official id Software DOOM (1993) pure-C native L0 port with OPL2/FM .MUS audio"
+arch=(aarch64 x86_64 riscv64)
+license=('DOOM-Source-License')
+makedepends=(tcc cairn-sdk)
+tags=(
+    "kind=bin"
+    "ui=gui"
+    "label=DOOM"
+    "desc=Official id Software DOOM (1993)"
+    "icon=doom"
+    "audio=play"
+)
+
+source=(
+    "upstream/linuxdoom-1.10/"
+    "cairn/"
+)
+
+doom_core_srcs=(
+    am_map.c d_items.c d_main.c d_net.c doomdef.c doomstat.c dstrings.c
+    f_finale.c f_wipe.c g_game.c hu_lib.c hu_stuff.c info.c
+    m_argv.c m_bbox.c m_cheat.c m_fixed.c m_menu.c m_misc.c m_random.c m_swap.c
+    p_ceilng.c p_doors.c p_enemy.c p_floor.c p_inter.c p_lights.c p_map.c
+    p_maputl.c p_mobj.c p_plats.c p_pspr.c p_saveg.c p_setup.c p_sight.c
+    p_spec.c p_switch.c p_telept.c p_tick.c p_user.c
+    r_bsp.c r_data.c r_draw.c r_main.c r_plane.c r_segs.c r_sky.c r_things.c
+    s_sound.c sounds.c st_lib.c st_stuff.c tables.c v_video.c w_wad.c
+    wi_stuff.c z_zone.c
+)
+
+cairn_port_srcs=(
+    cairn_start.c cairn_wad_io.c i_net.c i_sound.c i_system.c i_video.c opl_mus.c
+)
+
+cairn_libc_srcs=(
+    ctype.c errno.c math.c stdio.c stdlib.c string.c time.c
+)
+
+build() {
+    CC="${CC:-tcc}"
+    SDK_INC="${CAIRN_SDK_INC:-/sdk/include}"
+    LIBC_INC="${CAIRN_LIBC_INC:-/sdk/cairn-libc/include}"
+    LIBC_SRC="${CAIRN_LIBC_SRC:-/sdk/cairn-libc/src}"
+    RT_LIB="${CAIRN_RT_LIB:-/sdk/lib/libcairn_c_rt.a}"
+
+    CFLAGS="-DNORMALUNIX -I$LIBC_INC -I$SDK_INC -I$LIBC_SRC -Iupstream/linuxdoom-1.10 -Icairn"
+    mkdir -p build/obj
+    objs=""
+
+    for f in "${doom_core_srcs[@]}"; do
+        $CC $CFLAGS -c "upstream/linuxdoom-1.10/$f" -o "build/obj/doom_${f%.c}.o"
+        objs="$objs build/obj/doom_${f%.c}.o"
+    done
+
+    for f in "${cairn_port_srcs[@]}"; do
+        $CC $CFLAGS -c "cairn/$f" -o "build/obj/cairn_${f%.c}.o"
+        objs="$objs build/obj/cairn_${f%.c}.o"
+    done
+
+    for f in "${cairn_libc_srcs[@]}"; do
+        $CC $CFLAGS -c "$LIBC_SRC/$f" -o "build/obj/libc_${f%.c}.o"
+        objs="$objs build/obj/libc_${f%.c}.o"
+    done
+
+    $CC -o "build/doom.elf" $objs "$RT_LIB"
+}
+
+package() {
+    install_bin "build/doom.elf" "doom" \
+        "ui=gui" \
+        "label=DOOM" \
+        "desc=Official id Software DOOM (1993)" \
+        "icon=doom" \
+        "audio=play"
+    if [ -f "DOOM.wad" ]; then
+        install_asset "DOOM.wad" "DOOM.wad" "kind=asset" "app=doom"
+    fi
+}

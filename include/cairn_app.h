@@ -116,6 +116,13 @@ int64_t  cairn_flush(void);
 /* Reads named `cairn-store` object into `buf[0..cap]`. Returns bytes read or negative errno. */
 int64_t  cairn_store_get(const char *name, uint8_t *buf, size_t cap);
 
+/* Reads a slice of named `cairn-store` object starting at `offset` into `buf[0..cap]`. */
+int64_t  cairn_store_get_at(const char *name, uint64_t offset, uint8_t *buf, size_t cap);
+
+/* Explicit name-keyed aliases for `cairn_store_get` / `cairn_store_put`. */
+int64_t  cairn_store_get_by_name(const char *name, uint8_t *buf, size_t cap);
+int64_t  cairn_store_put_by_name(const char *name, const uint8_t *data, size_t len);
+
 /* Writes or creates named `cairn-store` object. Returns 0 or negative errno. */
 int64_t  cairn_store_put(const char *name, const uint8_t *data, size_t len);
 
@@ -168,6 +175,9 @@ int64_t  cairn_store_rollback(const char *label_ptr, size_t label_len);
 
 /* Reads `/ext4/...` or `/boot/...` file into `buf[0..cap]`. Returns bytes read or negative errno. */
 int64_t  cairn_fs_read(const char *path, uint8_t *buf, size_t cap);
+
+/* Reads a slice of `/ext4/...` or `/boot/...` file starting at `offset` into `buf[0..cap]`. */
+int64_t  cairn_fs_read_at(const char *path, uint64_t offset, uint8_t *buf, size_t cap);
 
 /* Writes `/ext4/...` file. Returns 0 or negative errno. */
 int64_t  cairn_fs_write(const char *path, const uint8_t *data, size_t len);
@@ -377,6 +387,12 @@ CAIRN_MAYBE_UNUSED static inline int64_t cairn_env_remove_str(const char *key) {
 uint64_t cairn_clock_ns(void);
 
 /* Returns monotonic kernel timestamp in nanoseconds (alias for `cairn_clock_ns`). */
+uint64_t cairn_time_ns(void);
+
+/* Returns monotonic kernel timestamp in milliseconds (0 if unavailable). */
+uint64_t cairn_time_ms(void);
+
+/* Returns monotonic kernel timestamp in nanoseconds (alias for `cairn_clock_ns`). */
 uint64_t cairn_sys_mono_ns(void);
 
 /* Returns wall-clock UTC Unix seconds from the platform hardware RTC (0 if unavailable). */
@@ -405,6 +421,111 @@ int64_t  cairn_proc_run(const char *prog, const char *args_nul_sep, size_t args_
 
 /* Parks the calling VCore for at least `ns` nanoseconds. */
 void     cairn_sleep_ns(uint64_t ns);
+
+/* Parks the calling VCore for at least `ms` milliseconds. */
+void     cairn_sleep_ms(uint64_t ms);
+
+/* -------------------------------------------------------------------------
+ * Native GUI framebuffer & compositor (`cairn.fb.v1`)
+ * ------------------------------------------------------------------------- */
+
+#define CAIRN_FB_FLAG_RESIZABLE       (1U << 0)
+#define CAIRN_FB_FLAG_FIXED_SIZE      (1U << 1)
+
+#define CAIRN_FB_EVENT_NONE           0U
+#define CAIRN_FB_EVENT_KEY            1U
+#define CAIRN_FB_EVENT_POINTER_MOVE   2U
+#define CAIRN_FB_EVENT_POINTER_BUTTON 3U
+#define CAIRN_FB_EVENT_SAK_TOGGLE     4U
+#define CAIRN_FB_EVENT_RESIZE         5U
+#define CAIRN_FB_EVENT_POINTER_SCROLL 6U
+#define CAIRN_FB_EVENT_CLOSE          7U
+
+#define CAIRN_FB_MOD_PRESSED          (1U << 0)
+#define CAIRN_FB_MOD_CTRL             (1U << 1)
+#define CAIRN_FB_MOD_SHIFT            (1U << 2)
+#define CAIRN_FB_MOD_ALT              (1U << 3)
+#define CAIRN_FB_MOD_ABS              (1U << 4)
+
+typedef struct cairn_fb_window {
+    uint32_t *pixels;      /* Writable ARGB8888/BGRX8888 backbuffer (`stride * height`) */
+    uint32_t  width;       /* Surface width in pixels */
+    uint32_t  height;      /* Surface height in pixels */
+    uint32_t  stride;      /* Row stride in pixels (equals `width`) */
+    uint32_t  surface_id;  /* Compositor surface ID */
+    uint32_t  mem_cap;     /* Backing `MemoryObject` capability ID */
+    uint64_t  mem_len;     /* Backing mapping length in bytes */
+    uint32_t  flags;       /* Window creation flags */
+    uint32_t  _reserved;
+} cairn_fb_window_t;
+
+typedef struct cairn_fb_event {
+    uint8_t  kind;         /* `CAIRN_FB_EVENT_*` */
+    uint8_t  flags;        /* `CAIRN_FB_MOD_*` */
+    uint8_t  ascii_or_btn; /* ASCII byte for KEY, button index (0=L,1=R,2=M) for POINTER_BUTTON */
+    uint8_t  reserved;
+    uint32_t code;         /* Linux evdev keycode for KEY */
+    int32_t  x;            /* Pointer X or resize new width */
+    int32_t  y;            /* Pointer Y, resize new height, or scroll delta */
+} cairn_fb_event_t;
+
+/*
+ * Opens a zero-copy GUI window on `fb-svc` (`cairn.fb.v1`) and maps its writable
+ * ARGB8888/BGRX8888 pixel backbuffer into `*out`. Returns 0 or negative errno.
+ */
+int64_t  cairn_fb_window_open(const char *title, uint32_t w, uint32_t h,
+                              uint32_t flags, cairn_fb_window_t *out);
+
+/*
+ * Presents dirty rectangle `(x, y, w, h)` to `fb-svc` (or full frame if `w == 0 || h == 0`).
+ * Returns 0 or negative errno.
+ */
+int64_t  cairn_fb_present(cairn_fb_window_t *win, uint32_t x, uint32_t y,
+                          uint32_t w, uint32_t h);
+
+/*
+ * Non-blocking poll of keyboard/mouse/resize/close events from `fb-svc` while
+ * acknowledging supervisor lifecycle pings. Returns 1 if an event was written
+ * to `*out`, 0 if idle, or negative errno.
+ */
+int64_t  cairn_fb_poll_event(cairn_fb_window_t *win, cairn_fb_event_t *out);
+
+/* Destroys the window surface, unmaps its backbuffer, and closes its memory cap. */
+int64_t  cairn_fb_window_close(cairn_fb_window_t *win);
+
+/* -------------------------------------------------------------------------
+ * Native audio playback (`cairn.audio.v1`)
+ * ------------------------------------------------------------------------- */
+
+#define CAIRN_AUDIO_FMT_U8    1U
+#define CAIRN_AUDIO_FMT_S16LE 2U
+#define CAIRN_AUDIO_FMT_F32LE 3U
+
+typedef struct cairn_audio {
+    uint32_t stream_id;    /* `audio-svc` stream handle */
+    uint32_t sample_rate;  /* Stream sample rate in Hz */
+    uint16_t channels;     /* 1 (mono) or 2 (stereo) */
+    uint16_t format;       /* `CAIRN_AUDIO_FMT_*` */
+    uint32_t active;       /* 1 when open, 0 when closed */
+    uint32_t _reserved;
+} cairn_audio_t;
+
+/*
+ * Opens a playback stream on `audio-svc` (`cairn.audio.v1`, `PLAY` attenuated).
+ * Passing 0 for `sample_rate`, `channels`, or `format` selects 48000 Hz stereo S16LE.
+ * Returns 0 on success or negative errno if audio is unavailable.
+ */
+int64_t  cairn_audio_open(uint32_t sample_rate, uint16_t channels, uint16_t format,
+                          cairn_audio_t *out);
+
+/*
+ * Writes `frames` interleaved PCM frames to `au`. Returns frames accepted (`>= 0`)
+ * or negative errno without blocking the caller indefinitely.
+ */
+int64_t  cairn_audio_write(cairn_audio_t *au, const int16_t *pcm, uint32_t frames);
+
+/* Closes an open audio playback stream cleanly. */
+int64_t  cairn_audio_close(cairn_audio_t *au);
 
 /* -------------------------------------------------------------------------
  * Pre-staged capability grants & slot lifecycle

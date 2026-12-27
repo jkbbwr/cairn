@@ -575,25 +575,36 @@ pub extern "C" fn cairn_lifecycle_poll() -> i32 {
         let Some(state) = slot.as_ref() else {
             return LIFECYCLE_NONE;
         };
-        let Some(mb) = state.proc.as_ref().and_then(|pc| pc.lifecycle_mailbox()) else {
+        let handle_mb = |mb: &cairn_svc::LifecycleMailbox| -> i32 {
+            let Some((seq, ev)) = mb.take_next() else {
+                return LIFECYCLE_NONE;
+            };
+            let ack_state = if ev.is_cancel() {
+                LifecycleState::Draining
+            } else {
+                LifecycleState::Running
+            };
+            mb.ack(seq, ack_state);
+            match ev {
+                LifecycleEvent::Interrupt => LIFECYCLE_INTERRUPT,
+                LifecycleEvent::Stop { .. } => LIFECYCLE_STOP,
+                LifecycleEvent::Reload { .. } => LIFECYCLE_RELOAD,
+                LifecycleEvent::Upgrade { .. } => LIFECYCLE_UPGRADE,
+                LifecycleEvent::MemoryPressure { .. } => LIFECYCLE_MEMORY_PRESSURE,
+                LifecycleEvent::Shutdown { .. } => LIFECYCLE_SHUTDOWN,
+            }
+        };
+        if let Some(mb) = state.proc.as_ref().and_then(|pc| pc.lifecycle_mailbox()) {
+            return handle_mb(mb);
+        }
+        let boot = state.rt.bootstrap();
+        if boot.slab_va == 0 || boot.slab_slot_count <= cairn_svc::LAUNCH_SLAB_SLOT_IDX {
             return LIFECYCLE_NONE;
-        };
-        let Some((seq, ev)) = mb.take_next() else {
-            return LIFECYCLE_NONE;
-        };
-        let ack_state = if ev.is_cancel() {
-            LifecycleState::Draining
-        } else {
-            LifecycleState::Running
-        };
-        mb.ack(seq, ack_state);
-        match ev {
-            LifecycleEvent::Interrupt => LIFECYCLE_INTERRUPT,
-            LifecycleEvent::Stop { .. } => LIFECYCLE_STOP,
-            LifecycleEvent::Reload { .. } => LIFECYCLE_RELOAD,
-            LifecycleEvent::Upgrade { .. } => LIFECYCLE_UPGRADE,
-            LifecycleEvent::MemoryPressure { .. } => LIFECYCLE_MEMORY_PRESSURE,
-            LifecycleEvent::Shutdown { .. } => LIFECYCLE_SHUTDOWN,
+        }
+        let slab = unsafe { boot.slab_view() };
+        match cairn_svc::lifecycle_mailbox_from_slab(&slab) {
+            Some(mb) => handle_mb(mb),
+            None => LIFECYCLE_NONE,
         }
     })
 }

@@ -8,8 +8,10 @@ extern "C" {
 
 #ifdef __cplusplus
 [[noreturn]] void __cairn_assert_fail(const char *expr, const char *file, int line, const char *func);
-#else
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__TINYC__)
 _Noreturn void __cairn_assert_fail(const char *expr, const char *file, int line, const char *func);
+#else
+void __cairn_assert_fail(const char *expr, const char *file, int line, const char *func);
 #endif
 
 #ifdef __cplusplus

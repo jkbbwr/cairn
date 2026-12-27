@@ -161,8 +161,8 @@ pub unsafe extern "C" fn cairn_app_init(boot_ptr: usize, heap_bytes: usize) -> i
     }
 
     let mut rt = unsafe { Runtime::from_bootstrap(boot) };
-    let proc = unsafe { ProcClient::from_bootstrap(rt.bootstrap()) };
-    let net_direct = proc.as_ref().and_then(|p| {
+    let raw_proc = unsafe { ProcClient::from_bootstrap(rt.bootstrap()) };
+    let net_direct = raw_proc.as_ref().and_then(|p| {
         let prop_u64 = |k: &str| match p.prop_by_key(k) {
             Some(LaunchPropValue::Int(v)) if v > 0 => Some(v as u64),
             _ => None,
@@ -195,6 +195,96 @@ pub unsafe extern "C" fn cairn_app_init(boot_ptr: usize, heap_bytes: usize) -> i
         };
         Some(NetServiceClient::new(ring, slab, CapId(db_cap)))
     });
+
+    // When the bootstrap peer ring belongs to `fb-svc` (GUI app launched via Start Menu),
+    // do not bind `ProcClient` to that ring so stdout/exit RPCs never corrupt `fb-svc`.
+    // If the supervisor also provisioned a secondary `PROC_GRANT_ID` channel, attach it.
+    let proc_ring_is_external = raw_proc.as_ref().is_some_and(|p| {
+        boot.peer_prod_va != 0
+            && matches!(
+                p.prop_by_key("FB_PROD_VA"),
+                Some(LaunchPropValue::Int(va)) if va as usize == boot.peer_prod_va
+            )
+    });
+    let proc = if proc_ring_is_external {
+        const AUX_PROC_RING_VA: u64 = 0x0000_0000_0C80_0000;
+        const AUX_PROC_EP_CAP: CapId = CapId(41);
+        raw_proc.as_ref().and_then(|p| {
+            let grant_id = match p.prop_by_key("PROC_GRANT_ID") {
+                Some(LaunchPropValue::Int(v)) if v > 0 => v as u64,
+                _ => return None,
+            };
+            let seq_tok = match p.prop_by_key("PROC_SEQ_TOKEN") {
+                Some(LaunchPropValue::Int(v)) if v >= 0 => v as u64,
+                _ => 0,
+            };
+            let fb_ep = match p.prop_by_key("FB_ENDPOINT_CAP") {
+                Some(LaunchPropValue::Cap(c)) => c,
+                _ => CapId(boot.cap_endpoint_cap),
+            };
+            if fb_ep == CapId::INVALID {
+                return None;
+            }
+            let ud_recv = rt.next_user_data();
+            let recv = rt
+                .sys()
+                .submit_sync(Sqe {
+                    opcode: opcode::OP_CAP_RECV,
+                    cap_or_grant: fb_ep.raw(),
+                    user_data: ud_recv,
+                    args: [grant_id, AUX_PROC_EP_CAP.raw() as u64, seq_tok, 0],
+                    ..Sqe::default()
+                })
+                .ok()?;
+            if recv.result < 0 {
+                return None;
+            }
+            let ud_ring = rt.next_user_data();
+            let ring_cqe = rt
+                .sys()
+                .submit_sync(Sqe {
+                    opcode: opcode::OP_RING_CREATE,
+                    cap_or_grant: AUX_PROC_EP_CAP.raw(),
+                    user_data: ud_ring,
+                    args: [AUX_PROC_RING_VA, 0, 0, 0],
+                    ..Sqe::default()
+                })
+                .ok()?;
+            if ring_cqe.result < 0 {
+                return None;
+            }
+            let db_cap = CapId(ring_cqe.result as u32);
+            let slab_slot = (ring_cqe.aux32 & 0xFFFF) as u16;
+            let slab_gen = (ring_cqe.aux32 >> 16) as u16;
+            let ring_len = (ring_cqe.aux64 & 0xFFFF_FFFF) as u32;
+            let slot_size = (ring_cqe.aux64 >> 32) as u32;
+            if ring_len < 2 || !ring_len.is_power_of_two() || slot_size < PAGE_SIZE as u32 {
+                return None;
+            }
+            let ring = unsafe {
+                RingProducer::new(
+                    NonNull::new(AUX_PROC_RING_VA as usize as *mut ProducerControl)?,
+                    NonNull::new((AUX_PROC_RING_VA + PAGE_SIZE as u64) as usize as *mut ConsumerControl)?,
+                    NonNull::new((AUX_PROC_RING_VA + 64) as usize as *mut Sqe)?,
+                    ring_len,
+                    NonNull::new((AUX_PROC_RING_VA + PAGE_SIZE as u64 + 64) as usize as *mut Cqe)?,
+                    ring_len,
+                )
+            };
+            let slab = unsafe {
+                SlabView::new(
+                    (AUX_PROC_RING_VA + (2 * PAGE_SIZE) as u64) as usize as *mut u8,
+                    slab_slot,
+                    slab_gen,
+                    slot_size,
+                    16,
+                )
+            };
+            Some(ProcClient::new(ring, slab, db_cap, AUX_PROC_EP_CAP))
+        })
+    } else {
+        raw_proc
+    };
 
     if heap_bytes > 0 && GLOBAL_HEAP.bytes_capacity() == 0 {
         let _ = rt.enable_heap(&GLOBAL_HEAP, DEFAULT_HEAP_BASE_VA, heap_bytes);
@@ -534,6 +624,143 @@ pub unsafe extern "C" fn cairn_fs_write(
     })
 }
 
+/// Reads a named `cairn-store` object slice starting at `offset` into `buf[0..cap]`
+/// via `cairn.proc.v1` (streaming across multiple slab chunks when needed).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cairn_store_get_at(
+    name: *const c_char,
+    offset: u64,
+    buf: *mut u8,
+    cap: usize,
+) -> i64 {
+    let Ok(name_str) = (unsafe { cstr_to_str(name) }) else {
+        return errno::ERR_INVAL;
+    };
+    if cap > 0 && buf.is_null() {
+        return errno::ERR_INVAL;
+    }
+    let out = if cap == 0 {
+        &mut [][..]
+    } else {
+        unsafe { slice::from_raw_parts_mut(buf, cap) }
+    };
+    RUNTIME.with_lock(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return errno::ERR_INVAL;
+        };
+        let Some(pc) = state.proc.as_mut() else {
+            return errno::ERR_NOSYS;
+        };
+        if out.is_empty() {
+            return match pc.store_get_at(state.rt.sys(), name_str, offset, &mut []) {
+                Ok(n) => n as i64,
+                Err(e) => e,
+            };
+        }
+        let slot_size = pc.slab().slot_size() as usize;
+        if slot_size == 0 {
+            return errno::ERR_INVAL;
+        }
+        let mut total = 0usize;
+        while total < out.len() {
+            let req = (out.len() - total).min(slot_size);
+            match pc.store_get_at(
+                state.rt.sys(),
+                name_str,
+                offset.saturating_add(total as u64),
+                &mut out[total..total + req],
+            ) {
+                Ok(n) => {
+                    total += n;
+                    if n < req {
+                        break;
+                    }
+                }
+                Err(e) => return e,
+            }
+        }
+        total as i64
+    })
+}
+
+/// Alias for [`cairn_store_get`] matching the explicit name-keyed store API.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cairn_store_get_by_name(
+    name: *const c_char,
+    buf: *mut u8,
+    cap: usize,
+) -> i64 {
+    unsafe { cairn_store_get(name, buf, cap) }
+}
+
+/// Alias for [`cairn_store_put`] matching the explicit name-keyed store API.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cairn_store_put_by_name(
+    name: *const c_char,
+    data: *const u8,
+    len: usize,
+) -> i64 {
+    unsafe { cairn_store_put(name, data, len) }
+}
+
+/// Reads a `/ext4/...` or `/boot/...` file slice starting at `offset` into `buf[0..cap]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cairn_fs_read_at(
+    path: *const c_char,
+    offset: u64,
+    buf: *mut u8,
+    cap: usize,
+) -> i64 {
+    let Ok(path_str) = (unsafe { cstr_to_str(path) }) else {
+        return errno::ERR_INVAL;
+    };
+    if cap > 0 && buf.is_null() {
+        return errno::ERR_INVAL;
+    }
+    let out = if cap == 0 {
+        &mut [][..]
+    } else {
+        unsafe { slice::from_raw_parts_mut(buf, cap) }
+    };
+    RUNTIME.with_lock(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return errno::ERR_INVAL;
+        };
+        let Some(pc) = state.proc.as_mut() else {
+            return errno::ERR_NOSYS;
+        };
+        if out.is_empty() {
+            return match pc.fs_read_at(state.rt.sys(), path_str, offset, &mut []) {
+                Ok(n) => n as i64,
+                Err(e) => e,
+            };
+        }
+        let slot_size = pc.slab().slot_size() as usize;
+        if slot_size == 0 {
+            return errno::ERR_INVAL;
+        }
+        let mut total = 0usize;
+        while total < out.len() {
+            let req = (out.len() - total).min(slot_size);
+            match pc.fs_read_at(
+                state.rt.sys(),
+                path_str,
+                offset.saturating_add(total as u64),
+                &mut out[total..total + req],
+            ) {
+                Ok(n) => {
+                    total += n;
+                    if n < req {
+                        break;
+                    }
+                }
+                Err(e) => return e,
+            }
+        }
+        total as i64
+    })
+}
+
 /// Returns the monotonic kernel timestamp in nanoseconds via `OP_SYS_INFO(3)`
 /// (or `0` if uninitialized / unavailable).
 #[unsafe(no_mangle)]
@@ -542,6 +769,12 @@ pub extern "C" fn cairn_clock_ns() -> u64 {
         Some(state) => state.rt.monotonic_ns(),
         None => 0,
     })
+}
+
+/// Returns the monotonic kernel timestamp in milliseconds (or `0` if unavailable).
+#[unsafe(no_mangle)]
+pub extern "C" fn cairn_time_ms() -> u64 {
+    cairn_clock_ns() / 1_000_000
 }
 
 /// Parks the calling VCore for at least `ns` nanoseconds.

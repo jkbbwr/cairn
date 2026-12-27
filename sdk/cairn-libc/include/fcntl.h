@@ -18,6 +18,9 @@ extern "C" {
 #define O_APPEND   0x0400
 #define O_NONBLOCK 0x0800
 #define O_CLOEXEC  0x80000
+#ifndef O_BINARY
+#  define O_BINARY 0x0000
+#endif
 
 int open(const char *path, int flags, ...);
 

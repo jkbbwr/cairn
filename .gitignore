@@ -8,3 +8,5 @@
 
 __pycache__/
 *.pyc
+ports/doom/*.wad
+ports/doom/*.WAD

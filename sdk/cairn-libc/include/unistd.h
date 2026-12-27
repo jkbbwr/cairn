@@ -31,6 +31,7 @@ int          isatty(int fd);
 int          access(const char *pathname, int mode);
 int          unlink(const char *pathname);
 int          rmdir(const char *pathname);
+int          mkdir(const char *path, mode_t mode);
 char        *getcwd(char *buf, size_t size);
 int          chdir(const char *path);
 pid_t        getpid(void);

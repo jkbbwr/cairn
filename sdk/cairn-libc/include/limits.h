@@ -1,6 +1,16 @@
 #ifndef CAIRN_LIBC_LIMITS_H
 #define CAIRN_LIBC_LIMITS_H
 
+#ifndef __CHAR_BIT__
+#  define __CHAR_BIT__ 8
+#endif
+#ifndef __LONG_MAX__
+#  define __LONG_MAX__ 9223372036854775807L
+#endif
+#ifndef __LONG_LONG_MAX__
+#  define __LONG_LONG_MAX__ 9223372036854775807LL
+#endif
+
 #define CHAR_BIT   __CHAR_BIT__
 
 #define SCHAR_MIN  (-128)

@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <string.h>
+#include <sys/time.h>
 #include <time.h>
 
 #include "cairn_app.h"
@@ -84,5 +85,20 @@ int nanosleep(const struct timespec *req, struct timespec *rem) {
         rem->tv_sec = 0;
         rem->tv_nsec = 0;
     }
+    return 0;
+}
+
+int gettimeofday(struct timeval *tv, void *tz) {
+    (void)tz;
+    if (tv == NULL) {
+        errno = EFAULT;
+        return -1;
+    }
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return -1;
+    }
+    tv->tv_sec = ts.tv_sec;
+    tv->tv_usec = ts.tv_nsec / 1000L;
     return 0;
 }
