@@ -19,11 +19,17 @@ use cairn_rt::{InflightSlotSet, RingConsumer};
 use cairn_sh::ShellHost;
 use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, TarArchive, spawn_elf_from_bytes};
 use cairn_store::CairnStore;
+use cairn_svc::crash::CrashServiceClient;
+use cairn_svc::dev::DevServiceClient;
+use cairn_svc::dns::DnsServiceClient;
 use cairn_svc::fb::FbServiceClient;
 use cairn_svc::fs::FsServiceClient;
+use cairn_svc::log_svc::LogServiceClient;
 use cairn_svc::proc::EXIT_INTERRUPTED;
 use cairn_svc::pty::PtyClient;
+use cairn_svc::session::SessionServiceClient;
 use cairn_svc::store_svc::StoreServiceClient;
+use cairn_svc::time::TimeServiceClient;
 use cairn_svc::usb::UsbServiceClient;
 use cairn_svc::vault::VaultClient;
 use cairn_svc::{
@@ -84,6 +90,22 @@ pub(crate) fn proc_caps_for_program(stem: &str, tier: TrustTier, args: &[&str]) 
         }
         // Package manager: network + read-only FS + store rw (zero FS write, zero spawning).
         "stone" => ProcCaps::NET | ProcCaps::FS_READ | ProcCaps::STORE_READ | ProcCaps::STORE_WRITE,
+        // SSH client: network + store rw for known_hosts/keys (zero FS write, zero spawning).
+        "ssh" => ProcCaps::NET | ProcCaps::STORE_READ | ProcCaps::STORE_WRITE,
+        // HTTP/HTTPS client: network only unless `-o`/`--output` writes a file/object.
+        "curl" => {
+            let mut c = ProcCaps::NET;
+            if args.contains(&"-o") || args.contains(&"--output") {
+                c = c | ProcCaps::FS_WRITE | ProcCaps::STORE_WRITE;
+            }
+            c
+        }
+        // Raw TCP/UDP & DNS diagnostic tools: network only, zero storage/spawning.
+        "nc" | "dig" => ProcCaps::NET,
+        // Archive tool: filesystem read/write only, zero network/spawning.
+        "tar" => ProcCaps::FS_READ | ProcCaps::FS_WRITE,
+        // Binary inspector: read-only filesystem & object store, zero writes/network/spawning.
+        "hexdump" => ProcCaps::FS_READ | ProcCaps::STORE_READ,
         // Terminal & shell: storage + child spawning (zero direct proc-net).
         "term" | "sh" => {
             ProcCaps::FS_READ
@@ -169,6 +191,18 @@ pub(crate) struct InitShellHost {
     pub(crate) hid_ep: Option<(CapId, u32)>,
     pub(crate) fb_svc: Option<(FbServiceClient, CapId, CapId, FbChannelMeta)>,
     pub(crate) fb_ep: Option<(CapId, u32)>,
+    pub(crate) time_svc: Option<(TimeServiceClient, CapId, CapId)>,
+    pub(crate) time_ep: Option<(CapId, u32)>,
+    pub(crate) log_svc: Option<(LogServiceClient, CapId, CapId)>,
+    pub(crate) log_ep: Option<(CapId, u32)>,
+    pub(crate) session_svc: Option<(SessionServiceClient, CapId, CapId)>,
+    pub(crate) session_ep: Option<(CapId, u32)>,
+    pub(crate) crash_svc: Option<(CrashServiceClient, CapId, CapId)>,
+    pub(crate) crash_ep: Option<(CapId, u32)>,
+    pub(crate) dns_svc: Option<(DnsServiceClient, CapId, CapId)>,
+    pub(crate) dns_ep: Option<(CapId, u32)>,
+    pub(crate) dev_svc: Option<(DevServiceClient, CapId, CapId)>,
+    pub(crate) dev_ep: Option<(CapId, u32)>,
     pub(crate) blk: Option<(VirtioBlkDriver, FatVolume)>,
     pub(crate) ext4: Option<Ext4Volume<VirtioBlkDriver>>,
     pub(crate) store: Option<CairnStore<VirtioBlkDriver>>,
@@ -235,6 +269,18 @@ impl InitShellHost {
             hid_ep: None,
             fb_svc: None,
             fb_ep: None,
+            time_svc: None,
+            time_ep: None,
+            log_svc: None,
+            log_ep: None,
+            session_svc: None,
+            session_ep: None,
+            crash_svc: None,
+            crash_ep: None,
+            dns_svc: None,
+            dns_ep: None,
+            dev_svc: None,
+            dev_ep: None,
             blk: None,
             ext4: None,
             store: None,

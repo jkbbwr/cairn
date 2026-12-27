@@ -6,6 +6,7 @@ mod fs_cmds;
 mod net_cmds;
 mod pipeline;
 mod store_cmds;
+mod svc_cmds;
 mod sys_cmds;
 mod util_cmds;
 
@@ -23,7 +24,7 @@ use crate::editor::{CompletionContext, DEFAULT_EDITOR_COLS, EditEvent, LineEdito
 use crate::highlight::{BOLD_CYAN, BOLD_GREEN, BOLD_RED, BOLD_WHITE, DIM_GRAY, RESET, YELLOW};
 use crate::{ShellHost, errno_name, iommu_kind_name};
 
-pub use store_cmds::{format_tag_pair, format_tags_inline, parse_tag_token};
+pub use store_cmds::{format_scope_label, format_tag_pair, format_tags_inline, parse_tag_token};
 
 /// Complete list of built-in Cairn shell commands (used for syntax highlighting and completion).
 pub const KNOWN_COMMANDS: &[&str] = &[
@@ -42,12 +43,20 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "dmesg",
     "logs",
     "sv",
+    "audit",
+    "time",
+    "session",
+    "dev",
+    "crash",
     "caps",
     "trace",
     "tap",
     "lspci",
     "iommu",
     "blk",
+    "mounts",
+    "mount",
+    "umount",
     "ls",
     "cat",
     "cp",
@@ -67,6 +76,7 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "tr",
     "tee",
     "use",
+    "store",
     "put",
     "append",
     "tag",
@@ -175,10 +185,20 @@ pub struct ShellState {
 }
 
 impl ShellState {
-    /// Render the active scope as a concise prompt label (e.g. `#config app=httpd`),
+    /// Active session tag scope (`key -> val` pairs set by `use`).
+    pub fn active_scope(&self) -> &[(String, String)] {
+        &self.scope
+    }
+
+    /// Mutable reference to the active session tag scope.
+    pub fn active_scope_mut(&mut self) -> &mut Vec<(String, String)> {
+        &mut self.scope
+    }
+
+    /// Render the active scope as a concise prompt badge label (e.g. `space:myproject kind:video`),
     /// or an empty string when no scope is active.
     pub fn scope_label(&self) -> String {
-        format_tags_inline(&self.scope)
+        format_scope_label(&self.scope)
     }
 
     /// Allocate the next monotonic 1-based job ID.
@@ -1284,7 +1304,7 @@ fn exec_stage<H: ShellHost>(
     )
 }
 
-fn write_admin_required<H: ShellHost>(host: &mut H, cmd: &str) {
+pub(super) fn write_admin_required<H: ShellHost>(host: &mut H, cmd: &str) {
     host.write_err(&format!(
         "{BOLD_RED}{cmd}:{RESET} ERR_PERM — {TRUSTED_ADMIN_HINT}\n"
     ));
@@ -1396,7 +1416,16 @@ pub(super) fn exec_command_with_env_status<H: ShellHost>(
                 fs_cmds::cmd_blk(host, rest)
             }
         }
+        "mounts" => fs_cmds::cmd_mounts(host, rest),
+        "mount" => fs_cmds::cmd_mount(host, privilege, rest),
+        "umount" => fs_cmds::cmd_umount(host, privilege, rest),
+        "audit" => svc_cmds::cmd_audit(host, privilege, rest),
+        "time" => svc_cmds::cmd_time(host, rest),
+        "session" => svc_cmds::cmd_session(host, state, rest),
+        "dev" => svc_cmds::cmd_dev(host, rest),
+        "crash" => svc_cmds::cmd_crash(host, privilege, rest),
         "ls" => store_cmds::cmd_ls(host, state, rest),
+        "store" => store_cmds::cmd_store(host, state, privilege, rest),
         "fs_ls" => fs_cmds::cmd_fs_ls_alias(host, state, rest),
         "cat" => fs_cmds::cmd_cat(host, state, rest, stdin),
         "cp" => util_cmds::cmd_cp(host, state, rest),
@@ -1497,10 +1526,7 @@ pub(super) fn exec_command_with_env_status<H: ShellHost>(
             net_cmds::cmd_net(host);
             0
         }
-        "dns" => {
-            net_cmds::cmd_dns(host, rest);
-            0
-        }
+        "dns" => net_cmds::cmd_dns(host, privilege, rest),
         "ping" => {
             net_cmds::cmd_ping(host, rest);
             0
@@ -1621,13 +1647,14 @@ fn cmd_help<H: ShellHost>(host: &mut H, privilege: ShellPrivilege) {
 
     let _ = writeln!(out, "  {BOLD_CYAN}Unified Storage (cairn-store & /ext4 Interop){RESET}");
     let _ = writeln!(out, "    {BOLD_GREEN}cd{RESET} [path] / {BOLD_GREEN}pwd{RESET}              Change or print working directory (/ext4/...)");
-    let _ = writeln!(out, "    {BOLD_GREEN}use{RESET} [#label|k=v ...|clear]   Set or clear active tag scope in prompt");
+    let _ = writeln!(out, "    {BOLD_GREEN}use{RESET} [space=x kind=y|+k=v|-k|unset k|clear] Manage active tag scope in prompt");
+    let _ = writeln!(out, "    {BOLD_GREEN}store{RESET} <find|ls|put|get|...>  Scoped pathless store commands (auto-applies active `use` scope)");
     let _ = writeln!(out, "    {BOLD_GREEN}ls{RESET} [-a|--tags|#tag|k=v|/ext4] Query store (or list /ext4/... dir; alias: fs_ls)");
     let _ = writeln!(out, "    {BOLD_GREEN}cat{RESET} <name|/ext4/...>         Print store object or /path file contents");
     let _ = writeln!(out, "    {BOLD_GREEN}cp{RESET} / {BOLD_GREEN}mv{RESET} <src> <dst>          Copy or move files/store objects");
     let _ = writeln!(out, "    {BOLD_GREEN}stat{RESET} <path> / {BOLD_GREEN}find{RESET} [dir] [-name pat] Inspect metadata or search directories");
     let _ = writeln!(out, "    {BOLD_GREEN}diff{RESET} <a> <b> / {BOLD_GREEN}less{RESET} [path]   Compare two files/objects or page interactively");
-    let _ = writeln!(out, "    {BOLD_GREEN}put{RESET} <name> <text> [tags...]  Save store object (auto-tags active scope)");
+    let _ = writeln!(out, "    {BOLD_GREEN}put{RESET} [--global] <name> <text> [tags...] Save store object (auto-tags active scope)");
     let _ = writeln!(out, "    {BOLD_GREEN}append{RESET} <name> <text>         Append text to an existing store object");
     let _ = writeln!(out, "    {BOLD_GREEN}tag{RESET} <name> [+...|-...]       Show or edit #label / k=v tags on an object");
     let _ = writeln!(out, "    {BOLD_GREEN}seal{RESET} <name>                  Seal store object immutable");
@@ -1635,6 +1662,7 @@ fn cmd_help<H: ShellHost>(host: &mut H, privilege: ShellPrivilege) {
     let _ = writeln!(out, "    {BOLD_GREEN}rm{RESET} <name|/ext4/...>          Delete store object or /ext4 entry (alias: ext4_rm)");
     let _ = writeln!(out, "    {BOLD_GREEN}snap{RESET} [ls|<name>]             List or create O(1) CoW store snapshots");
     let _ = writeln!(out, "    {BOLD_GREEN}rollback{RESET} <name>              Roll back store atomically to a snapshot");
+    let _ = writeln!(out, "    {BOLD_GREEN}mounts{RESET} / {BOLD_GREEN}mount{RESET} / {BOLD_GREEN}umount{RESET}      List, attach, or detach declarative `fs-svc` mounts");
     let _ = writeln!(out, "    {BOLD_GREEN}mkdir{RESET} </ext4/...>            Create a directory on RW /ext4 volume");
     let _ = writeln!(out, "    {BOLD_GREEN}write{RESET} </ext4/...> <text>     Write a file on RW /ext4 volume");
     let _ = writeln!(out, "    {BOLD_GREEN}edit{RESET} <name|/ext4/...>        Interactive TUI editor (standalone edit.elf)");
@@ -1650,13 +1678,21 @@ fn cmd_help<H: ShellHost>(host: &mut H, privilege: ShellPrivilege) {
     let _ = writeln!(out, "    {BOLD_GREEN}jobs{RESET} / {BOLD_GREEN}fg{RESET} [%id] / {BOLD_GREEN}kill{RESET} <%id|dom> Manage background (&) jobs and hard-revoke domains");
     let _ = writeln!(out, "    {BOLD_GREEN}stop{RESET} / {BOLD_GREEN}reload{RESET} / {BOLD_GREEN}upgrade{RESET} <target> Send graceful lifecycle events via LifecycleMailbox\n");
 
+    let _ = writeln!(out, "  {BOLD_CYAN}Core System Services{RESET}");
+    let _ = writeln!(out, "    {BOLD_GREEN}audit{RESET} [verify|tail|rotate]   Verify/tail/rotate `log-svc` SHA-256 audit trail");
+    let _ = writeln!(out, "    {BOLD_GREEN}time{RESET} [status|tz <n> <off>]   Inspect `time-svc` offset/slew or configure TZ");
+    let _ = writeln!(out, "    {BOLD_GREEN}session{RESET} [list|who|lock|space] Inspect/lock `session-svc` capability sessions");
+    let _ = writeln!(out, "    {BOLD_GREEN}dev{RESET} [list|events|power]      Inspect `dev-svc` PCI/USB topology, events & power");
+    let _ = writeln!(out, "    {BOLD_GREEN}crash{RESET} [list|show <id>|clear] Inspect relative-PC crash dumps from `crash-svc`\n");
+
     let _ = writeln!(out, "  {BOLD_CYAN}Networking & Services{RESET}");
     let _ = writeln!(out, "    {BOLD_GREEN}net{RESET}                          VirtIO-net MAC, IPv4, gateway & IOMMU status");
-    let _ = writeln!(out, "    {BOLD_GREEN}dns{RESET} <hostname>               Resolve hostname to IPv4 via UDP/53 DNS");
+    let _ = writeln!(out, "    {BOLD_GREEN}dns{RESET} <host|stats|hosts|add-host|flush> Resolve hostname or manage `dns-svc`");
     let _ = writeln!(out, "    {BOLD_GREEN}ping{RESET} [host|ip] [count]       Send ICMP Echo Requests (default: 10.0.2.2, 3)");
     let _ = writeln!(out, "    {BOLD_GREEN}http{RESET} <url|host[:port]> [path] HTTP/1.0 or TLS 1.3 HTTPS GET request");
     let _ = writeln!(out, "    {BOLD_GREEN}https{RESET} [--insecure|-k] <url>  Strict-by-default TLS 1.3 HTTPS GET request");
-    let _ = writeln!(out, "    {BOLD_GREEN}describe{RESET} <target>            Query service self-description (SVC_OP_DESCRIBE)\n");
+    let _ = writeln!(out, "    {BOLD_GREEN}describe{RESET} <target>            Query service self-description (SVC_OP_DESCRIBE)");
+    let _ = writeln!(out, "    {BOLD_GREEN}ssh{RESET} / {BOLD_GREEN}curl{RESET} / {BOLD_GREEN}nc{RESET} / {BOLD_GREEN}dig{RESET} / {BOLD_GREEN}tar{RESET}  Standalone network & archive tools\n");
 
     let _ = writeln!(out, "  {BOLD_CYAN}Shell, Pipes, Filters, Env & Keys{RESET}");
     let _ = writeln!(out, "    {BOLD_GREEN}c1 | c2{RESET} / {BOLD_GREEN};{RESET} / {BOLD_GREEN}&&{RESET} / {BOLD_GREEN}||{RESET}        Pipelines & control chaining; globs ({BOLD_GREEN}*{RESET}, {BOLD_GREEN}?{RESET}); {BOLD_GREEN}<{RESET} {BOLD_GREEN}>{RESET} {BOLD_GREEN}>>{RESET} {BOLD_GREEN}2>{RESET} {BOLD_GREEN}2>&1{RESET}");

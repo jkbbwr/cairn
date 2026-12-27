@@ -670,3 +670,65 @@ fn history_non_adjacent_dedup_and_prompt_badges_and_no_color() {
     assert_eq!(plain, "cairn /ext4/sub [#ops] [2] ▸ ");
     assert_eq!(ed.prompt_visible_width(), plain.chars().count());
 }
+
+#[test]
+fn tab_completion_for_services_mounts_store_and_external_tools() {
+    let ctx = test_ctx();
+    let mut ed = LineEditor::new();
+
+    // New built-ins and external tools (`ssh`, `curl`, `nc`, `dig`, `tar`, `hexdump`) complete cleanly.
+    for (prefix, expected) in [
+        ("aud\t", "audit "),
+        ("ses\t", "session "),
+        ("cra\t", "crash "),
+        ("umo\t", "umount "),
+        ("ss\t", "ssh "),
+        ("cur\t", "curl "),
+        ("dig\t", "dig "),
+        ("hex\t", "hexdump "),
+    ] {
+        feed(&mut ed, &[0x15], &ctx);
+        feed(&mut ed, prefix.as_bytes(), &ctx);
+        assert_eq!(ed.buffer(), expected, "prefix={prefix:?}");
+    }
+
+    // `nc` and `tar` are in command-position candidates.
+    feed(&mut ed, &[0x15], &ctx);
+    feed(&mut ed, b"nc", &ctx);
+    let (_, cands) = ed.complete_candidates(&ctx);
+    assert!(cands.contains(&"nc".to_string()));
+
+    feed(&mut ed, &[0x15], &ctx);
+    feed(&mut ed, b"ta", &ctx);
+    let (_, cands) = ed.complete_candidates(&ctx);
+    assert!(cands.contains(&"tar".to_string()));
+
+    // Subcommand completion for core services and store.
+    feed(&mut ed, &[0x15], &ctx);
+    feed(&mut ed, b"audit v\t", &ctx);
+    assert_eq!(ed.buffer(), "audit verify ");
+
+    feed(&mut ed, &[0x15], &ctx);
+    feed(&mut ed, b"time s\t", &ctx);
+    assert_eq!(ed.buffer(), "time status ");
+
+    feed(&mut ed, &[0x15], &ctx);
+    feed(&mut ed, b"session sp\t", &ctx);
+    assert_eq!(ed.buffer(), "session space ");
+
+    feed(&mut ed, &[0x15], &ctx);
+    feed(&mut ed, b"dns add\t", &ctx);
+    assert_eq!(ed.buffer(), "dns add-host ");
+
+    feed(&mut ed, &[0x15], &ctx);
+    feed(&mut ed, b"dev po\t", &ctx);
+    assert_eq!(ed.buffer(), "dev power ");
+
+    feed(&mut ed, &[0x15], &ctx);
+    feed(&mut ed, b"crash sh\t", &ctx);
+    assert_eq!(ed.buffer(), "crash show ");
+
+    feed(&mut ed, &[0x15], &ctx);
+    feed(&mut ed, b"store fi\t", &ctx);
+    assert_eq!(ed.buffer(), "store find ");
+}

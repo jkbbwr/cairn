@@ -54,13 +54,23 @@ impl InitShellHost {
             self.teardown_bg_job(job, true);
         }
 
-        let core_caps: [Option<CapId>; 6] = [
+        let core_caps: [Option<CapId>; 16] = [
             self.broker.as_ref().map(|(_, c, _)| *c),
             self.tty.as_ref().map(|(_, c, _)| *c),
             self.store_svc.as_ref().map(|(_, c, _)| *c),
             self.fs_svc.as_ref().map(|(_, c, _, _)| *c),
             self.net_svc.as_ref().map(|(_, c, _)| *c),
+            self.vault_svc.as_ref().map(|(_, c, _)| *c),
+            self.pty_svc.as_ref().map(|(_, c, _)| *c),
+            self.usb_svc.as_ref().map(|(_, c, _)| *c),
+            self.hid_svc.as_ref().map(|(c, _, _)| *c),
             self.fb_svc.as_ref().map(|(_, c, _, _)| *c),
+            self.time_svc.as_ref().map(|(_, c, _)| *c),
+            self.log_svc.as_ref().map(|(_, c, _)| *c),
+            self.session_svc.as_ref().map(|(_, c, _)| *c),
+            self.crash_svc.as_ref().map(|(_, c, _)| *c),
+            self.dns_svc.as_ref().map(|(_, c, _)| *c),
+            self.dev_svc.as_ref().map(|(_, c, _)| *c),
         ];
 
         let mut remaining = Vec::new();
@@ -353,6 +363,60 @@ impl ShellHost for InitShellHost {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = fb_svc.shutdown_service(sys);
             extra_db_unmap = Some((db, FB_SVC_RING_VA, ep));
+        } else if let Some((_, dom, db_c)) = &self.time_svc
+            && *dom == cap_id
+        {
+            let db = *db_c;
+            let ep = self.time_ep.take().map(|(c, _)| c);
+            let (mut svc, _, _) = self.time_svc.take().expect("time_svc missing");
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = svc.shutdown_service(sys);
+            extra_db_unmap = Some((db, crate::TIME_SVC_RING_VA, ep));
+        } else if let Some((_, dom, db_c)) = &self.log_svc
+            && *dom == cap_id
+        {
+            let db = *db_c;
+            let ep = self.log_ep.take().map(|(c, _)| c);
+            let (mut svc, _, _) = self.log_svc.take().expect("log_svc missing");
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = svc.shutdown_service(sys);
+            extra_db_unmap = Some((db, crate::LOG_SVC_RING_VA, ep));
+        } else if let Some((_, dom, db_c)) = &self.session_svc
+            && *dom == cap_id
+        {
+            let db = *db_c;
+            let ep = self.session_ep.take().map(|(c, _)| c);
+            let (mut svc, _, _) = self.session_svc.take().expect("session_svc missing");
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = svc.shutdown(sys);
+            extra_db_unmap = Some((db, crate::SESSION_SVC_RING_VA, ep));
+        } else if let Some((_, dom, db_c)) = &self.crash_svc
+            && *dom == cap_id
+        {
+            let db = *db_c;
+            let ep = self.crash_ep.take().map(|(c, _)| c);
+            let (mut svc, _, _) = self.crash_svc.take().expect("crash_svc missing");
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = svc.shutdown(sys);
+            extra_db_unmap = Some((db, crate::CRASH_SVC_RING_VA, ep));
+        } else if let Some((_, dom, db_c)) = &self.dns_svc
+            && *dom == cap_id
+        {
+            let db = *db_c;
+            let ep = self.dns_ep.take().map(|(c, _)| c);
+            let (mut svc, _, _) = self.dns_svc.take().expect("dns_svc missing");
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = svc.shutdown_service(sys);
+            extra_db_unmap = Some((db, crate::DNS_SVC_RING_VA, ep));
+        } else if let Some((_, dom, db_c)) = &self.dev_svc
+            && *dom == cap_id
+        {
+            let db = *db_c;
+            let ep = self.dev_ep.take().map(|(c, _)| c);
+            let (mut svc, _, _) = self.dev_svc.take().expect("dev_svc missing");
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = svc.shutdown_service(sys);
+            extra_db_unmap = Some((db, crate::DEV_SVC_RING_VA, ep));
         }
 
         if let Some(pos) = self.bg_jobs.iter().position(|j| j.dom_cap == cap_id) {

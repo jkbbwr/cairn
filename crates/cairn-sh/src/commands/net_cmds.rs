@@ -4,10 +4,14 @@ use alloc::format;
 use alloc::string::String;
 use core::fmt::Write;
 
-use crate::highlight::{BOLD_CYAN, BOLD_GREEN, BOLD_RED, BOLD_WHITE, DIM_GRAY, RESET, YELLOW};
-use crate::{ShellHost, errno_name, iommu_kind_name};
+use cairn_abi::errno;
 
-use super::{as_printable_utf8, format_hex_dump, format_uptime, parse_u64_auto};
+use crate::highlight::{BOLD_CYAN, BOLD_GREEN, BOLD_RED, BOLD_WHITE, DIM_GRAY, RESET, YELLOW};
+use crate::{ShellHost, ShellPrivilege, errno_name, iommu_kind_name};
+
+use super::{
+    as_printable_utf8, format_hex_dump, format_uptime, parse_u64_auto, write_admin_required,
+};
 
 fn format_unix_utc(unix_secs: u64) -> String {
     let days = (unix_secs / 86_400) as i64;
@@ -134,24 +138,145 @@ fn resolve_host_or_ipv4<H: ShellHost>(host: &mut H, s: &str) -> Result<[u8; 4], 
         .map_err(|e| format!("DNS lookup failed for '{s}': {} ({e})", errno_name(e)))
 }
 
-pub(super) fn cmd_dns<H: ShellHost>(host: &mut H, args: &[String]) {
-    let Some(name) = args.first().map(String::as_str) else {
-        host.write_str("usage: dns <hostname>\n");
-        return;
-    };
-    match host.net_dns_resolve(name) {
-        Ok(ip) => {
-            host.write_str(&format!(
-                "{BOLD_CYAN}{name}{RESET} -> {BOLD_GREEN}{}{RESET}\n",
-                format_ipv4(ip)
-            ));
+fn write_dns_svc_result<H: ShellHost>(
+    host: &mut H,
+    sub: &str,
+    res: Result<String, i64>,
+) -> i64 {
+    match res {
+        Ok(mut text) => {
+            if text.is_empty() {
+                host.write_str(&format!("{DIM_GRAY}(dns {sub}: ok){RESET}\n"));
+            } else {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                host.write_str(&text);
+            }
+            0
+        }
+        Err(e) if e == errno::ERR_PERM => {
+            write_admin_required(host, "dns");
+            1
         }
         Err(e) => {
-            host.write_str(&format!(
-                "{BOLD_RED}dns:{RESET} lookup '{name}' failed: {} ({e})\n",
+            host.write_err(&format!(
+                "{BOLD_RED}dns {sub}:{RESET} failed: {} ({e})\n",
                 errno_name(e)
             ));
+            1
         }
+    }
+}
+
+pub(super) fn cmd_dns<H: ShellHost>(
+    host: &mut H,
+    privilege: ShellPrivilege,
+    args: &[String],
+) -> i64 {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "{BOLD_WHITE}dns{RESET} — resolve hostnames and inspect/manage `dns-svc` cache & local hosts\n"
+        );
+        let _ = writeln!(out, "  {BOLD_CYAN}Usage:{RESET}");
+        let _ = writeln!(out, "    dns <hostname>                 Resolve hostname to IPv4 via DNS");
+        let _ = writeln!(out, "    dns stats                      Show `dns-svc` LRU cache stats & upstream");
+        let _ = writeln!(out, "    dns hosts                      List static local host overrides");
+        let _ = writeln!(out, "    dns add-host <host> <ip>       Add/update a static host override (Admin Console)");
+        let _ = writeln!(out, "    dns flush                      Flush the `dns-svc` LRU cache (Admin Console)");
+        host.write_str(&out);
+        return 0;
+    }
+
+    let Some(first) = args.first().map(String::as_str) else {
+        host.write_err("usage: dns <hostname | stats | hosts | add-host <host> <ip> | flush>\n");
+        return 1;
+    };
+
+    match first {
+        "stats" => {
+            if args.len() > 1 {
+                host.write_err("usage: dns stats\n");
+                return 1;
+            }
+            let res = host.dns_stats();
+            write_dns_svc_result(host, "stats", res)
+        }
+        "hosts" => {
+            if args.len() > 1 {
+                host.write_err("usage: dns hosts\n");
+                return 1;
+            }
+            let res = host.dns_hosts();
+            write_dns_svc_result(host, "hosts", res)
+        }
+        "add-host" => {
+            if args.len() != 3 {
+                host.write_err("usage: dns add-host <host> <ip>\n");
+                return 1;
+            }
+            let hostname = args[1].as_str();
+            if hostname.is_empty()
+                || hostname.len() > 253
+                || !hostname
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            {
+                host.write_err(&format!(
+                    "{BOLD_RED}dns add-host:{RESET} invalid hostname '{hostname}'\n"
+                ));
+                return 1;
+            }
+            let Ok(ip) = parse_ipv4(&args[2]) else {
+                host.write_err(&format!(
+                    "{BOLD_RED}dns add-host:{RESET} invalid IPv4 address '{}'\n",
+                    args[2]
+                ));
+                return 1;
+            };
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "dns add-host");
+                return 1;
+            }
+            let res = host.dns_add_host(hostname, ip);
+            write_dns_svc_result(host, "add-host", res)
+        }
+        "flush" => {
+            if args.len() > 1 {
+                host.write_err("usage: dns flush\n");
+                return 1;
+            }
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "dns flush");
+                return 1;
+            }
+            let res = host.dns_flush();
+            write_dns_svc_result(host, "flush", res)
+        }
+        flag if flag.starts_with('-') => {
+            host.write_err(&format!(
+                "{BOLD_RED}dns:{RESET} unknown option '{flag}' (try 'dns --help')\n"
+            ));
+            1
+        }
+        name => match host.net_dns_resolve(name) {
+            Ok(ip) => {
+                host.write_str(&format!(
+                    "{BOLD_CYAN}{name}{RESET} -> {BOLD_GREEN}{}{RESET}\n",
+                    format_ipv4(ip)
+                ));
+                0
+            }
+            Err(e) => {
+                host.write_err(&format!(
+                    "{BOLD_RED}dns:{RESET} lookup '{name}' failed: {} ({e})\n",
+                    errno_name(e)
+                ));
+                1
+            }
+        },
     }
 }
 

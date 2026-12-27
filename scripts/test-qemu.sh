@@ -89,7 +89,7 @@ run_arch() {
     echo "[cairn-test] Building & testing arch=$ARCH ($TARGET)"
     echo "============================================================"
 
-    RUSTFLAGS="-C relocation-model=pic" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-fs-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-broker-svc -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-fb-svc -p cairn-term -p cairn-linux-emu -p cairn-bench --target "$TARGET"
+    RUSTFLAGS="-C relocation-model=pic" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-fs-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-broker-svc -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-fb-svc -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig -p cairn-tar -p cairn-hexdump -p cairn-term -p cairn-linux-emu -p cairn-bench --target "$TARGET"
     "$ROOT_DIR/scripts/build-sdk-examples.sh" "$ARCH"
     "$ROOT_DIR/scripts/build-micropython.sh" "$ARCH"
     "$ROOT_DIR/scripts/build-linux-guest.sh" "$ARCH"
@@ -136,6 +136,18 @@ run_arch() {
     cp "$BIN_DIR/usb-svc" "$INITRD_STAGE/usb-svc"
     cp "$BIN_DIR/hid-svc" "$INITRD_STAGE/hid-svc"
     cp "$BIN_DIR/fb-svc" "$INITRD_STAGE/fb-svc"
+    cp "$BIN_DIR/time-svc" "$INITRD_STAGE/time-svc"
+    cp "$BIN_DIR/log-svc" "$INITRD_STAGE/log-svc"
+    cp "$BIN_DIR/session-svc" "$INITRD_STAGE/session-svc"
+    cp "$BIN_DIR/crash-svc" "$INITRD_STAGE/crash-svc"
+    cp "$BIN_DIR/dns-svc" "$INITRD_STAGE/dns-svc"
+    cp "$BIN_DIR/dev-svc" "$INITRD_STAGE/dev-svc"
+    cp "$BIN_DIR/ssh" "$INITRD_STAGE/ssh"
+    cp "$BIN_DIR/curl" "$INITRD_STAGE/curl"
+    cp "$BIN_DIR/nc" "$INITRD_STAGE/nc"
+    cp "$BIN_DIR/dig" "$INITRD_STAGE/dig"
+    cp "$BIN_DIR/tar" "$INITRD_STAGE/tar"
+    cp "$BIN_DIR/hexdump" "$INITRD_STAGE/hexdump"
     cp "$BIN_DIR/term" "$INITRD_STAGE/term"
     cp "$BIN_DIR/linux-emu" "$INITRD_STAGE/linux-emu"
     cp "$BIN_DIR/bench" "$INITRD_STAGE/bench"
@@ -262,8 +274,8 @@ EOF
         echo "[cairn-test] FAIL ($ARCH): one or more userspace tests failed" >&2
         return 1
     fi
-    if ! grep -q "\[TEST-SUMMARY\] passed=27 failed=0 skipped=0" "$LOG_FILE"; then
-        echo "[cairn-test] FAIL ($ARCH): expected passed=27 failed=0 skipped=0 (full SMP-4 + IOMMU + fs-svc + net-svc + vault/pty/usb/hid + multi-lang + MicroPython + User sh)" >&2
+    if ! grep -q "\[TEST-SUMMARY\] passed=28 failed=0 skipped=0" "$LOG_FILE"; then
+        echo "[cairn-test] FAIL ($ARCH): expected passed=28 failed=0 skipped=0 (full SMP-4 + IOMMU + fs-svc + net-svc + vault/pty/usb/hid + time/log/session/crash/dns/dev + multi-lang + MicroPython + User sh)" >&2
         return 1
     fi
     echo "[cairn-test] PASS ($ARCH): $(grep '\[TEST-SUMMARY\]' "$LOG_FILE" | tail -n 1)"
@@ -276,7 +288,7 @@ if [[ "$MODE" == "all" ]]; then
     run_arch x86_64
     run_arch riscv64
     echo ""
-    echo "[cairn-test] ALL HOST TESTS + AARCH64 + X86_64 + RISCV64 (ALL -smp 4 + NATIVE IOMMU, 27/27 PASS, 0 SKIP) PASSED!"
+    echo "[cairn-test] ALL HOST TESTS + AARCH64 + X86_64 + RISCV64 (ALL -smp 4 + NATIVE IOMMU, 28/28 PASS, 0 SKIP) PASSED!"
 else
     run_arch "$MODE"
 fi

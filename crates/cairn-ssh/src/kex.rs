@@ -175,15 +175,20 @@ impl KexInit {
     }
 }
 
-/// Builds the server's `SSH_MSG_KEXINIT` payload (including the leading byte `20`).
-pub fn build_server_kexinit(cookie: [u8; 16]) -> Vec<u8> {
+/// Builds an `SSH_MSG_KEXINIT` payload (including the leading byte `20`) advertising `ciphers`.
+pub fn build_kexinit(cookie: [u8; 16], ciphers: &[&str]) -> Vec<u8> {
+    let cipher_list = if ciphers.is_empty() {
+        SUPPORTED_CIPHERS
+    } else {
+        ciphers
+    };
     let mut w = SshWriter::with_capacity(256);
     w.write_u8(msg::KEXINIT);
     w.write_raw(&cookie);
     w.write_name_list(SUPPORTED_KEX_ALGS);
     w.write_name_list(SUPPORTED_HOST_KEY_ALGS);
-    w.write_name_list(SUPPORTED_CIPHERS);
-    w.write_name_list(SUPPORTED_CIPHERS);
+    w.write_name_list(cipher_list);
+    w.write_name_list(cipher_list);
     w.write_name_list(SUPPORTED_MACS);
     w.write_name_list(SUPPORTED_MACS);
     w.write_name_list(SUPPORTED_COMPRESSION);
@@ -193,6 +198,11 @@ pub fn build_server_kexinit(cookie: [u8; 16]) -> Vec<u8> {
     w.write_bool(false); // first_kex_packet_follows
     w.write_u32(0); // reserved
     w.into_vec()
+}
+
+/// Builds the server's `SSH_MSG_KEXINIT` payload (including the leading byte `20`).
+pub fn build_server_kexinit(cookie: [u8; 16]) -> Vec<u8> {
+    build_kexinit(cookie, SUPPORTED_CIPHERS)
 }
 
 /// Outcome of RFC 4253 §7.1 algorithm negotiation.
@@ -242,6 +252,58 @@ pub fn negotiate_algorithms(client: &KexInit) -> Result<NegotiatedAlgorithms, Ss
         cipher_c2s,
         cipher_s2c,
         discard_first_kex_packet: client.first_kex_packet_follows && !guess_ok,
+    })
+}
+
+fn first_client_match<'a>(client: &[&'a str], server: &[String]) -> Option<&'a str> {
+    for &c in client {
+        if server.iter().any(|s| s.as_str() == c) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// Negotiates KEX, host key, cipher, and compression algorithms from the client's perspective
+/// per RFC 4253 §7.1 (first algorithm on client's preference list also supported by server).
+pub fn negotiate_client_algorithms(
+    client_ciphers: &[&str],
+    server: &KexInit,
+) -> Result<NegotiatedAlgorithms, SshError> {
+    let ciphers = if client_ciphers.is_empty() {
+        SUPPORTED_CIPHERS
+    } else {
+        client_ciphers
+    };
+    let kex = first_client_match(SUPPORTED_KEX_ALGS, &server.kex_algorithms)
+        .ok_or(SshError::NoCommonAlgorithm("kex"))?;
+    let host_key = first_client_match(SUPPORTED_HOST_KEY_ALGS, &server.server_host_key_algorithms)
+        .ok_or(SshError::NoCommonAlgorithm("host key"))?;
+    let enc_c2s_name = first_client_match(ciphers, &server.enc_c2s)
+        .ok_or(SshError::NoCommonAlgorithm("encryption (c2s)"))?;
+    let enc_s2c_name = first_client_match(ciphers, &server.enc_s2c)
+        .ok_or(SshError::NoCommonAlgorithm("encryption (s2c)"))?;
+    let _comp_c2s = first_client_match(SUPPORTED_COMPRESSION, &server.comp_c2s)
+        .ok_or(SshError::NoCommonAlgorithm("compression (c2s)"))?;
+    let _comp_s2c = first_client_match(SUPPORTED_COMPRESSION, &server.comp_s2c)
+        .ok_or(SshError::NoCommonAlgorithm("compression (s2c)"))?;
+
+    let cipher_c2s = CipherAlgorithm::from_name(enc_c2s_name)
+        .ok_or(SshError::NoCommonAlgorithm("encryption (c2s)"))?;
+    let cipher_s2c = CipherAlgorithm::from_name(enc_s2c_name)
+        .ok_or(SshError::NoCommonAlgorithm("encryption (s2c)"))?;
+
+    let guess_ok = server.kex_algorithms.first().map(String::as_str) == Some(kex)
+        && server
+            .server_host_key_algorithms
+            .first()
+            .map(String::as_str)
+            == Some(host_key);
+
+    Ok(NegotiatedAlgorithms {
+        cipher_c2s,
+        cipher_s2c,
+        discard_first_kex_packet: server.first_kex_packet_follows && !guess_ok,
     })
 }
 

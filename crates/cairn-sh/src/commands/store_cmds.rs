@@ -5,14 +5,160 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+use cairn_abi::errno;
+
 use crate::highlight::{
     BOLD_CYAN, BOLD_GREEN, BOLD_MAGENTA, BOLD_RED, BOLD_WHITE, CYAN, DIM_GRAY, MAGENTA, RESET,
     YELLOW, split_kv_token,
 };
-use crate::{ShellHost, errno_name};
+use crate::{ShellHost, ShellPrivilege, ShellStoreObj, errno_name};
 
 use super::util_cmds::resolve_path;
-use super::{ShellState, as_printable_utf8, format_hex_dump, format_human_size, fs_cmds};
+use super::{
+    ShellState, as_printable_utf8, format_hex_dump, format_human_size, fs_cmds,
+    write_admin_required,
+};
+
+const MAX_IDENT_LEN: usize = 64;
+
+/// Validates an open `kind` tag value: lowercase ASCII `[a-z][a-z0-9_-]*` (`1..=64` bytes).
+pub(super) fn is_valid_kind(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_IDENT_LEN {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Validates a `space` (or `owner`) identifier: `[a-z0-9][a-z0-9_.-]*` (`1..=64` bytes),
+/// rejecting slashes, backslashes, whitespace, control characters, and `.`/`..`.
+pub(super) fn is_valid_space(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_IDENT_LEN || s == "." || s == ".." {
+        return false;
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..].iter().all(|&b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-' || b == b'.'
+    })
+}
+
+fn validate_scope_tag(key: &str, val: &str) -> Result<(), &'static str> {
+    if key.is_empty()
+        || val.is_empty()
+        || key.len() > MAX_IDENT_LEN
+        || val.len() > MAX_IDENT_LEN
+    {
+        return Err("tag key and value must be 1..=64 bytes");
+    }
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && b != b'/' && b != b'\\')
+    {
+        return Err("tag key must not contain whitespace, control chars, or slashes");
+    }
+    match key {
+        "space" => {
+            if !is_valid_space(val) {
+                return Err(
+                    "invalid space identifier (expected [a-z0-9][a-z0-9_.-]*, 1..=64 bytes)",
+                );
+            }
+        }
+        "kind" => {
+            if !is_valid_kind(val) {
+                return Err(
+                    "invalid kind identifier (expected [a-z][a-z0-9_-]*, 1..=64 bytes)",
+                );
+            }
+        }
+        "owner" => {
+            if !is_valid_space(val) {
+                return Err(
+                    "invalid owner identifier (expected [a-z0-9][a-z0-9_.-]*, 1..=64 bytes)",
+                );
+            }
+        }
+        _ => {
+            if !val
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b'/' && b != b'\\')
+            {
+                return Err("tag value must not contain whitespace, control chars, or slashes");
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn cmd_store<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    privilege: ShellPrivilege,
+    args: &[String],
+) -> i64 {
+    let Some(sub) = args.first().map(String::as_str) else {
+        write_store_help(host);
+        return 0;
+    };
+    let rest = &args[1..];
+    match sub {
+        "--help" | "-h" | "help" => {
+            write_store_help(host);
+            0
+        }
+        "find" => cmd_store_query_inner(host, state, rest, true, "store find"),
+        "ls" => cmd_store_query_inner(host, state, rest, false, "store ls"),
+        "put" => cmd_put(host, state, rest),
+        "get" => cmd_store_get(host, state, rest),
+        "append" => cmd_append(host, rest),
+        "tag" => cmd_tag(host, rest),
+        "seal" => cmd_seal(host, rest),
+        "unseal" => {
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "store unseal");
+                1
+            } else {
+                cmd_unseal(host, rest)
+            }
+        }
+        "rm" => cmd_rm(host, state, rest),
+        "snap" => cmd_snap(host, rest),
+        "rollback" => cmd_rollback(host, rest),
+        other => {
+            host.write_err(&format!(
+                "{BOLD_RED}store:{RESET} unknown subcommand '{other}' (try 'store --help')\n"
+            ));
+            1
+        }
+    }
+}
+
+fn write_store_help<H: ShellHost>(host: &mut H) {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{BOLD_WHITE}store{RESET} — pathless tag-indexed `cairn-store` object & snapshot operations\n"
+    );
+    let _ = writeln!(out, "  {BOLD_CYAN}Usage:{RESET}");
+    let _ = writeln!(out, "    store find [--global|--raw] [tags...]          Query objects (auto-applies active `use` scope)");
+    let _ = writeln!(out, "    store ls   [--global|--raw] [-a|--tags] [tags] List objects in active scope");
+    let _ = writeln!(out, "    store put  [--global|--raw] <name> <val> [tags] Save object (auto-stamps active scope)");
+    let _ = writeln!(out, "    store get  [--global|--raw] <name> [tags...]   Read object (disambiguates by active scope)");
+    let _ = writeln!(out, "    store append <name> <text>                     Append text to object");
+    let _ = writeln!(out, "    store tag <name> [+...|-...]                   Show or edit object tags");
+    let _ = writeln!(out, "    store seal|unseal <name>                       Seal or admin-unseal object");
+    let _ = writeln!(out, "    store rm <name...>                             Delete object(s)");
+    let _ = writeln!(out, "    store snap [ls|<name>] / store rollback <name> Manage O(1) CoW snapshots");
+    host.write_str(&out);
+}
 
 pub(super) fn cmd_ls<H: ShellHost>(host: &mut H, state: &ShellState, args: &[String]) -> i64 {
     // Path-dispatched listing: any `/...` argument routes directly to filesystem listing.
@@ -22,10 +168,11 @@ pub(super) fn cmd_ls<H: ShellHost>(host: &mut H, state: &ShellState, args: &[Str
     }
 
     // When cd'd into a filesystem directory (`/ext4/...` or `/boot/...`), bare `ls` / `ls -a`
-    // or `ls <subdir>` lists that directory unless explicit store tags (`#tag` / `k=v` / `--tags`) are passed.
+    // or `ls <subdir>` lists that directory unless explicit store tags (`#tag` / `k=v` / `--tags` / `--global`) are passed.
     if !state.cwd.is_empty() {
         let has_store_selector = args.iter().any(|a| {
-            matches!(a.as_str(), "-t" | "--tags") || parse_tag_token(a).is_some()
+            matches!(a.as_str(), "-t" | "--tags" | "--global" | "--raw")
+                || parse_tag_token(a).is_some()
         });
         if !has_store_selector {
             let rel_target = args
@@ -40,18 +187,30 @@ pub(super) fn cmd_ls<H: ShellHost>(host: &mut H, state: &ShellState, args: &[Str
         }
     }
 
-    let mut show_all = false;
+    cmd_store_query_inner(host, state, args, false, "ls")
+}
+
+fn cmd_store_query_inner<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    args: &[String],
+    show_all_default: bool,
+    verb: &str,
+) -> i64 {
+    let mut show_all = show_all_default;
     let mut show_tags_only = false;
+    let mut ignore_scope = false;
     let mut arg_filters = Vec::with_capacity(args.len());
     for arg in args {
         match arg.as_str() {
             "-a" | "--all" => show_all = true,
             "-t" | "--tags" => show_tags_only = true,
+            "--global" | "--raw" => ignore_scope = true,
             _ => match parse_tag_token(arg) {
                 Some(pair) => arg_filters.push(pair),
                 None => {
                     host.write_err(&format!(
-                        "{BOLD_RED}ls:{RESET} invalid filter '{arg}' (use -a, --tags, /path, #label, or key=val)\n"
+                        "{BOLD_RED}{verb}:{RESET} invalid filter '{arg}' (use -a, --tags, --global, /path, #label, or key=val)\n"
                     ));
                     return 1;
                 }
@@ -59,7 +218,8 @@ pub(super) fn cmd_ls<H: ShellHost>(host: &mut H, state: &ShellState, args: &[Str
         }
     }
 
-    let merged = merge_tags(&state.scope, &arg_filters);
+    let base_scope: &[(String, String)] = if ignore_scope { &[] } else { &state.scope };
+    let merged = merge_tags(base_scope, &arg_filters);
     let filter_refs: Vec<(&str, &str)> = merged
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -113,7 +273,7 @@ pub(super) fn cmd_ls<H: ShellHost>(host: &mut H, state: &ShellState, args: &[Str
 
             // Hide internal `#log` segments by default unless `-a` or explicit `#log` filter.
             let mut hidden_logs = 0usize;
-            let mut visible: Vec<&crate::ShellStoreObj> = Vec::with_capacity(all_objs.len());
+            let mut visible: Vec<&ShellStoreObj> = Vec::with_capacity(all_objs.len());
             for obj in &all_objs {
                 let is_log = obj.tags.iter().any(|(k, v)| k == "tag" && v == "log");
                 if is_log && !show_all && !explicit_log_filter {
@@ -188,7 +348,7 @@ pub(super) fn cmd_ls<H: ShellHost>(host: &mut H, state: &ShellState, args: &[Str
         }
         Err(e) => {
             host.write_err(&format!(
-                "{BOLD_RED}ls:{RESET} store query failed: {} ({e})\n",
+                "{BOLD_RED}{verb}:{RESET} store query failed: {} ({e})\n",
                 errno_name(e)
             ));
             1
@@ -196,31 +356,126 @@ pub(super) fn cmd_ls<H: ShellHost>(host: &mut H, state: &ShellState, args: &[Str
     }
 }
 
-pub(super) fn cmd_store_cat<H: ShellHost>(host: &mut H, target: &str) -> i64 {
+fn tag_val_or<'a>(tags: &'a [(String, String)], key: &str, default: &'a str) -> &'a str {
+    tags.iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .unwrap_or(default)
+}
+
+fn write_ambiguity_listing<H: ShellHost>(
+    host: &mut H,
+    verb: &str,
+    target: &str,
+    matches: &[ShellStoreObj],
+) {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{BOLD_RED}{verb}:{RESET} ambiguous object '{target}' — {} matching objects:",
+        matches.len()
+    );
+    let _ = writeln!(
+        out,
+        "  {BOLD_WHITE}{:<6} {:<12} {:<10} {:<14} {}{RESET}",
+        "ID", "OWNER", "KIND", "SPACE", "NAME"
+    );
+    for obj in matches {
+        let id_col = format!("#{}", obj.id);
+        let owner = tag_val_or(&obj.tags, "owner", "-");
+        let kind = tag_val_or(&obj.tags, "kind", "-");
+        let space = tag_val_or(&obj.tags, "space", "-");
+        let _ = writeln!(
+            out,
+            "  {BOLD_CYAN}{:<6}{RESET} {:<12} {:<10} {:<14} {}",
+            id_col, owner, kind, space, obj.name
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  {DIM_GRAY}Hint: narrow with 'use space=<name> kind=<kind>' or pass explicit tags.{RESET}"
+    );
+    host.write_err(&out);
+}
+
+fn write_store_payload<H: ShellHost>(host: &mut H, target: &str, bytes: &[u8]) {
+    if let Some(text) = as_printable_utf8(bytes) {
+        let mut out = String::with_capacity(text.len() + 1);
+        out.push_str(text);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        host.write_str(&out);
+    } else {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "{DIM_GRAY}{target} ({} binary bytes):{RESET}",
+            bytes.len()
+        );
+        format_hex_dump(bytes, 0, &mut out);
+        host.write_str(&out);
+    }
+}
+
+fn fetch_scoped_store_object<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    verb: &str,
+    target: &str,
+    extra_tags: &[(String, String)],
+    ignore_scope: bool,
+) -> i64 {
+    let base_scope: &[(String, String)] = if ignore_scope { &[] } else { &state.scope };
+    let merged = merge_tags(base_scope, extra_tags);
+    let filter_refs: Vec<(&str, &str)> = merged
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    if let Ok(objs) = host.store_query(&filter_refs) {
+        let matches: Vec<ShellStoreObj> =
+            objs.into_iter().filter(|o| o.name == target).collect();
+        if matches.len() > 1 {
+            write_ambiguity_listing(host, verb, target, &matches);
+            return 1;
+        }
+        if let Some(obj) = matches.first() {
+            let bytes_res = match host.store_get_by_id(obj.id) {
+                Err(e) if e == errno::ERR_NOSYS => host.store_get(&obj.name),
+                other => other,
+            };
+            return match bytes_res {
+                Ok(bytes) => {
+                    write_store_payload(host, target, &bytes);
+                    0
+                }
+                Err(e) => {
+                    host.write_err(&format!(
+                        "{BOLD_RED}{verb}:{RESET} '{target}' failed: {} ({e})\n",
+                        errno_name(e)
+                    ));
+                    1
+                }
+            };
+        }
+        if !merged.is_empty() {
+            host.write_err(&format!(
+                "{BOLD_RED}{verb}:{RESET} '{target}' not found in scope [{}]\n",
+                format_scope_label(&merged)
+            ));
+            return 1;
+        }
+    }
+
     match host.store_get(target) {
         Ok(bytes) => {
-            if let Some(text) = as_printable_utf8(&bytes) {
-                let mut out = String::with_capacity(text.len() + 1);
-                out.push_str(text);
-                if !out.ends_with('\n') {
-                    out.push('\n');
-                }
-                host.write_str(&out);
-            } else {
-                let mut out = String::new();
-                let _ = writeln!(
-                    out,
-                    "{DIM_GRAY}{target} ({} binary bytes):{RESET}",
-                    bytes.len()
-                );
-                format_hex_dump(&bytes, 0, &mut out);
-                host.write_str(&out);
-            }
+            write_store_payload(host, target, &bytes);
             0
         }
         Err(e) => {
             host.write_err(&format!(
-                "{BOLD_RED}cat:{RESET} '{target}' failed: {} ({e})\n",
+                "{BOLD_RED}{verb}:{RESET} '{target}' failed: {} ({e})\n",
                 errno_name(e)
             ));
             1
@@ -228,22 +483,154 @@ pub(super) fn cmd_store_cat<H: ShellHost>(host: &mut H, target: &str) -> i64 {
     }
 }
 
+pub(super) fn cmd_store_cat<H: ShellHost>(host: &mut H, state: &ShellState, target: &str) -> i64 {
+    fetch_scoped_store_object(host, state, "cat", target, &[], false)
+}
+
+pub(super) fn cmd_store_get<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    args: &[String],
+) -> i64 {
+    let mut ignore_scope = false;
+    let mut target: Option<&str> = None;
+    let mut extra_tags: Vec<(String, String)> = Vec::new();
+
+    for arg in args {
+        match arg.as_str() {
+            "--global" | "--raw" => ignore_scope = true,
+            "--help" | "-h" => {
+                host.write_str("usage: store get [--global|--raw] <name> [key=val|#label ...]\n");
+                return 0;
+            }
+            other => {
+                if target.is_none() && parse_tag_token(other).is_none() && !other.starts_with('-')
+                {
+                    target = Some(other);
+                } else if let Some(pair) = parse_tag_token(other) {
+                    extra_tags.push(pair);
+                } else {
+                    host.write_err(&format!(
+                        "{BOLD_RED}store get:{RESET} invalid argument '{other}' (usage: store get [--global|--raw] <name> [tags...])\n"
+                    ));
+                    return 1;
+                }
+            }
+        }
+    }
+
+    let Some(name) = target else {
+        host.write_err("usage: store get [--global|--raw] <name> [key=val|#label ...]\n");
+        return 1;
+    };
+
+    fetch_scoped_store_object(host, state, "store get", name, &extra_tags, ignore_scope)
+}
+
 pub(super) fn cmd_use<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) -> i64 {
-    if args.is_empty()
-        || (args.len() == 1 && matches!(args[0].as_str(), "/" | "clear" | "none"))
-    {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "{BOLD_WHITE}use{RESET} — manage Cairn's active pathless tag scope (auto-applied to `store`, `ls`, `put`)\n"
+        );
+        let _ = writeln!(out, "  {BOLD_CYAN}Usage:{RESET}");
+        let _ = writeln!(out, "    use                               Print current active scope");
+        let _ = writeln!(out, "    use space=<name> [kind=<k> ...]   Set one or more active scope tags");
+        let _ = writeln!(out, "    use +<key>=<val> [+#label ...]    Add or update tag(s) in current scope");
+        let _ = writeln!(out, "    use -<key> | use unset <key...>   Remove key(s) from current scope");
+        let _ = writeln!(out, "    use clear | use -                 Clear all active scope tags");
+        host.write_str(&out);
+        return 0;
+    }
+
+    if args.is_empty() {
+        if state.scope.is_empty() {
+            host.write_str(&format!("{DIM_GRAY}(no active scope){RESET}\n"));
+        } else {
+            host.write_str(&format!(
+                "{BOLD_GREEN}scope:{RESET} {}\n",
+                format_scope_colored(&state.scope)
+            ));
+        }
+        return 0;
+    }
+
+    if args.len() == 1 && matches!(args[0].as_str(), "/" | "-" | "clear" | "none") {
         state.scope.clear();
         host.write_str(&format!("{DIM_GRAY}scope cleared{RESET}\n"));
         return 0;
     }
 
+    if args[0] == "unset" {
+        if args.len() < 2 {
+            host.write_err("usage: use unset <key|#label> [...]\n");
+            return 1;
+        }
+        for raw_key in &args[1..] {
+            remove_scope_key(&mut state.scope, raw_key);
+        }
+        if state.scope.is_empty() {
+            host.write_str(&format!("{DIM_GRAY}(no active scope){RESET}\n"));
+        } else {
+            host.write_str(&format!(
+                "{BOLD_GREEN}scope:{RESET} {}\n",
+                format_scope_colored(&state.scope)
+            ));
+        }
+        return 0;
+    }
+
+    // Incremental update mode when all tokens start with '+' or '-' (e.g. `use +kind=doc`, `use -format`).
+    let incremental = args
+        .iter()
+        .all(|a| (a.starts_with('+') || a.starts_with('-')) && a.len() > 1);
+    if incremental {
+        let mut working = state.scope.clone();
+        for arg in args {
+            if let Some(rest) = arg.strip_prefix('+') {
+                let Some((k, v)) = parse_tag_token(rest) else {
+                    host.write_err(&format!(
+                        "{BOLD_RED}use:{RESET} invalid additive tag '{arg}' (expected +key=val, +key:val, or +#label)\n"
+                    ));
+                    return 1;
+                };
+                if let Err(msg) = validate_scope_tag(&k, &v) {
+                    host.write_err(&format!("{BOLD_RED}use:{RESET} '{arg}': {msg}\n"));
+                    return 1;
+                }
+                working = merge_tags(&working, &[(k, v)]);
+            } else if let Some(rest) = arg.strip_prefix('-') {
+                remove_scope_key(&mut working, rest);
+            }
+        }
+        state.scope = working;
+        if state.scope.is_empty() {
+            host.write_str(&format!("{DIM_GRAY}(no active scope){RESET}\n"));
+        } else {
+            host.write_str(&format!(
+                "{BOLD_GREEN}scope:{RESET} {}\n",
+                format_scope_colored(&state.scope)
+            ));
+        }
+        return 0;
+    }
+
+    // Replace mode: `use space=myproject kind=video` (or `use space:myproject`, `use #config app=httpd`).
     let mut next_scope = Vec::with_capacity(args.len());
     for arg in args {
-        match parse_tag_token(arg) {
-            Some(pair) => next_scope.push(pair),
+        let clean = arg.strip_prefix('+').unwrap_or(arg.as_str());
+        match parse_tag_token(clean) {
+            Some((k, v)) => {
+                if let Err(msg) = validate_scope_tag(&k, &v) {
+                    host.write_err(&format!("{BOLD_RED}use:{RESET} '{arg}': {msg}\n"));
+                    return 1;
+                }
+                next_scope.push((k, v));
+            }
             None => {
                 host.write_err(&format!(
-                    "{BOLD_RED}use:{RESET} invalid tag '{arg}' (expected #label or key=val)\n"
+                    "{BOLD_RED}use:{RESET} invalid tag '{arg}' (expected #label, key=val, or key:val)\n"
                 ));
                 return 1;
             }
@@ -252,27 +639,57 @@ pub(super) fn cmd_use<H: ShellHost>(host: &mut H, state: &mut ShellState, args: 
     state.scope = merge_tags(&[], &next_scope);
     host.write_str(&format!(
         "{BOLD_GREEN}scope:{RESET} {}\n",
-        format_tags_colored(&state.scope)
+        format_scope_colored(&state.scope)
     ));
     0
 }
 
+fn remove_scope_key(scope: &mut Vec<(String, String)>, spec: &str) {
+    if let Some(label) = spec.strip_prefix('#') {
+        scope.retain(|(k, v)| !(k == "tag" && v == label));
+        return;
+    }
+    if let Some((key, _, val)) = split_kv_token(spec) {
+        scope.retain(|(k, v)| !(k == key && v == val));
+        return;
+    }
+    let before = scope.len();
+    scope.retain(|(k, _)| k != spec);
+    if scope.len() == before {
+        scope.retain(|(k, v)| !(k == "tag" && v == spec));
+    }
+}
+
 pub(super) fn cmd_put<H: ShellHost>(host: &mut H, state: &ShellState, args: &[String]) -> i64 {
-    if args.len() < 2 {
-        host.write_err("usage: put <name> <text> [#label|key=val ...]\n");
+    let mut ignore_scope = false;
+    let mut positional: Vec<&str> = Vec::with_capacity(args.len());
+
+    for arg in args {
+        match arg.as_str() {
+            "--global" | "--raw" => ignore_scope = true,
+            "--help" | "-h" => {
+                host.write_str("usage: put [--global|--raw] <name> <text> [#label|key=val ...]\n");
+                return 0;
+            }
+            other => positional.push(other),
+        }
+    }
+
+    if positional.len() < 2 {
+        host.write_err("usage: put [--global|--raw] <name> <text> [#label|key=val ...]\n");
         return 1;
     }
-    let name = args[0].as_str();
+    let name = positional[0];
     if name.starts_with('/') {
         host.write_err(&format!(
             "{BOLD_RED}put:{RESET} '{name}' looks like a filesystem path (use 'write /ext4/...' for ext4 files)\n"
         ));
         return 1;
     }
-    let text = args[1].as_str();
+    let text = positional[1];
 
-    let mut inline_tags = Vec::with_capacity(args.len().saturating_sub(2));
-    for arg in &args[2..] {
+    let mut inline_tags = Vec::with_capacity(positional.len().saturating_sub(2));
+    for &arg in &positional[2..] {
         match parse_tag_token(arg) {
             Some(pair) => inline_tags.push(pair),
             None => {
@@ -284,7 +701,8 @@ pub(super) fn cmd_put<H: ShellHost>(host: &mut H, state: &ShellState, args: &[St
         }
     }
 
-    let merged = merge_tags(&state.scope, &inline_tags);
+    let base_scope: &[(String, String)] = if ignore_scope { &[] } else { &state.scope };
+    let merged = merge_tags(base_scope, &inline_tags);
     let tag_refs: Vec<(&str, &str)> = merged
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -673,7 +1091,10 @@ pub(super) fn parse_tag_edit_token(tok: &str) -> Result<TagEdit, String> {
 
 /// Merge base tags (e.g. active working scope) with overlay tags (e.g. inline args).
 /// Deduplicates bare `#label` tags and lets overlay `key=val` override matching `key`.
-fn merge_tags(base: &[(String, String)], overlay: &[(String, String)]) -> Vec<(String, String)> {
+pub(super) fn merge_tags(
+    base: &[(String, String)],
+    overlay: &[(String, String)],
+) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::with_capacity(base.len() + overlay.len());
     for (k, v) in base.iter().chain(overlay.iter()) {
         if k == "tag" {
@@ -712,6 +1133,41 @@ pub fn format_tags_inline(tags: &[(String, String)]) -> String {
             out.push_str(k);
             out.push('=');
             out.push_str(v);
+        }
+    }
+    out
+}
+
+/// Format active session scope tags compactly for the shell prompt badge
+/// (`space:myproject kind:video`, `#config app:httpd`).
+pub fn format_scope_label(tags: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (i, (k, v)) in tags.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if k == "tag" {
+            out.push('#');
+            out.push_str(v);
+        } else {
+            out.push_str(k);
+            out.push(':');
+            out.push_str(v);
+        }
+    }
+    out
+}
+
+fn format_scope_colored(tags: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (i, (k, v)) in tags.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if k == "tag" {
+            let _ = write!(out, "{BOLD_MAGENTA}#{v}{RESET}");
+        } else {
+            let _ = write!(out, "{CYAN}{k}{RESET}{DIM_GRAY}:{RESET}{v}");
         }
     }
     out

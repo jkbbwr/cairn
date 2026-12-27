@@ -12,9 +12,24 @@ use cairn_net::tls::{
 use cairn_sh::parse_boot_tree;
 use cairn_std::TarArchive;
 use cairn_store::CairnStore;
+use cairn_svc::crash::{
+    CRASH_SVC_PROTOCOL, CrashReport, CrashServiceClient, crash_arch, crash_fault,
+};
+use cairn_svc::dev::{
+    DEV_SVC_PROTOCOL, DevServiceClient, DeviceBus, DriverRule, HotplugEventKind, PowerState,
+    SystemPowerState,
+};
+use cairn_svc::dns::{DNS_SVC_PROTOCOL, DnsAddr, DnsServiceClient, DnsSource};
 use cairn_svc::fs::{FS_SVC_PROTOCOL, FsKind, FsServiceClient, RIGHTS_RO, RIGHTS_RW};
+use cairn_svc::log_svc::{
+    AuditKind, LOG_SVC_PROTOCOL, LogLevel, LogQuery, LogServiceClient, verify_audit_segment_bytes,
+};
 use cairn_svc::pty::PtyClient;
+use cairn_svc::session::{
+    SESSION_SVC_PROTOCOL, SessionServiceClient, SessionTransport, proc_cap,
+};
 use cairn_svc::store_svc::{StoreServiceClient, decode_kv_pair};
+use cairn_svc::time::{SyncSample, TIME_SVC_PROTOCOL, TimeServiceClient};
 use cairn_svc::usb::{
     USB_CLASS_ANY, USB_CLASS_MASK_HID, UsbInterfaceInfo, UsbServiceClient,
 };
@@ -36,12 +51,15 @@ use crate::supervisor::{
 use crate::{
     BLK_ATTACH_NVME_FLAG, BLK_SVC_RING_VA, BLK1_BAR_VA, BLK1_DMA_VA, BLK1_IOVA, BLK2_BAR_VA,
     BLK2_DMA_VA, BLK2_IOVA, BROKER_RING_VA, CAP_BLK_SVC_QUOTA, CAP_BROKER_QUOTA,
-    CAP_EXEC_TEST_QUOTA, CAP_FS_SVC_QUOTA, CAP_HID_SVC_QUOTA, CAP_NET_SVC_QUOTA,
-    CAP_PTY_SVC_QUOTA, CAP_RESTART_PROBE_QUOTA, CAP_SH_TEST_QUOTA, CAP_STORE_SEALED_MAP,
-    CAP_STORE_SVC_QUOTA, CAP_TTY_SVC_QUOTA, CAP_USB_SVC_QUOTA, CAP_VAULT_SVC_QUOTA,
-    CHILD_DOMAIN_QUOTA_BYTES, FAULT_PROBE_PAGER_VA, FAULT_PROBE_SUCCESS_MARKER, FS_SVC_RING_VA,
-    MAX_FAULT_POLL_ITERS, NET_SVC_RING_VA, PAGER_COOKIE, PTY_SVC_RING_VA, SH_RING_VA,
-    STORE_SVC_RING_VA, TTY_SVC_RING_VA, USB_SVC_RING_VA, VAULT_SVC_RING_VA, bump_ud,
+    CAP_CRASH_SVC_QUOTA, CAP_DEV_SVC_QUOTA, CAP_DNS_SVC_QUOTA, CAP_EXEC_TEST_QUOTA,
+    CAP_FS_SVC_QUOTA, CAP_HID_SVC_QUOTA, CAP_LOG_SVC_QUOTA, CAP_NET_SVC_QUOTA, CAP_PTY_SVC_QUOTA,
+    CAP_RESTART_PROBE_QUOTA, CAP_SESSION_SVC_QUOTA, CAP_SH_TEST_QUOTA, CAP_STORE_SEALED_MAP,
+    CAP_STORE_SVC_QUOTA, CAP_TIME_SVC_QUOTA, CAP_TTY_SVC_QUOTA, CAP_USB_SVC_QUOTA,
+    CAP_VAULT_SVC_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, CRASH_SVC_RING_VA, DEV_SVC_RING_VA,
+    DNS_SVC_RING_VA, FAULT_PROBE_PAGER_VA, FAULT_PROBE_SUCCESS_MARKER, FS_SVC_RING_VA,
+    LOG_SVC_RING_VA, MAX_FAULT_POLL_ITERS, NET_SVC_RING_VA, PAGER_COOKIE, PTY_SVC_RING_VA,
+    SESSION_SVC_RING_VA, SH_RING_VA, STORE_SVC_RING_VA, TIME_SVC_RING_VA, TTY_SVC_RING_VA,
+    USB_SVC_RING_VA, VAULT_SVC_RING_VA, bump_ud,
 };
 
 pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
@@ -93,6 +111,28 @@ pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
         .children
         .iter()
         .any(|c| c.name == "hid0" && matches!(c.elf.as_deref(), Some("hid-svc" | "hid-svc.elf")));
+    let has_time0 = root.children.iter().any(|c| {
+        c.name == "time0" && matches!(c.elf.as_deref(), Some("time-svc" | "time-svc.elf"))
+    });
+    let has_log0 = root
+        .children
+        .iter()
+        .any(|c| c.name == "log0" && matches!(c.elf.as_deref(), Some("log-svc" | "log-svc.elf")));
+    let has_session0 = root.children.iter().any(|c| {
+        c.name == "session0"
+            && matches!(c.elf.as_deref(), Some("session-svc" | "session-svc.elf"))
+    });
+    let has_crash0 = root.children.iter().any(|c| {
+        c.name == "crash0" && matches!(c.elf.as_deref(), Some("crash-svc" | "crash-svc.elf"))
+    });
+    let has_dns0 = root
+        .children
+        .iter()
+        .any(|c| c.name == "dns0" && matches!(c.elf.as_deref(), Some("dns-svc" | "dns-svc.elf")));
+    let has_dev0 = root
+        .children
+        .iter()
+        .any(|c| c.name == "dev0" && matches!(c.elf.as_deref(), Some("dev-svc" | "dev-svc.elf")));
     cairn_check!(has_broker, "boot.tree missing broker (broker-svc) service");
     cairn_check!(has_tty0, "boot.tree missing tty0 (tty-svc) service");
     cairn_check!(has_blk0, "boot.tree missing blk0 (blk-svc) service");
@@ -106,6 +146,15 @@ pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
         "boot.tree missing usb0 (usb-svc, match=pci:class:0c0330) service"
     );
     cairn_check!(has_hid0, "boot.tree missing hid0 (hid-svc) service");
+    cairn_check!(has_time0, "boot.tree missing time0 (time-svc) service");
+    cairn_check!(has_log0, "boot.tree missing log0 (log-svc) service");
+    cairn_check!(
+        has_session0,
+        "boot.tree missing session0 (session-svc) service"
+    );
+    cairn_check!(has_crash0, "boot.tree missing crash0 (crash-svc) service");
+    cairn_check!(has_dns0, "boot.tree missing dns0 (dns-svc) service");
+    cairn_check!(has_dev0, "boot.tree missing dev0 (dev-svc) service");
 
     // 2. Spawn out-of-process tty-svc.elf over SPSC ring + shared slab & exercise ATTACH_IRQ + DESCRIBE + WRITE + SHUTDOWN.
     let (prod, slab, db_cap, ep_cap, _ep_id) = {
@@ -2633,6 +2682,785 @@ mount /ro-mem  from=mem:1M fs=tmpfs rights=ro
         matches!(r_fq, Ok(n) if n >= 1),
         "revoking fs-svc quota failed"
     );
+    Ok(())
+}
+
+pub(super) fn test_system_services_time_log_session_crash_dns_dev(
+    ctx: &mut TestCtx<'_>,
+    archive: TarArchive<'_>,
+) -> Result<(), &'static str> {
+    // 1. `time-svc` (`cairn.time.v1`): DESCRIBE, NOW, RFC 5905 SYNC_SAMPLE, SET_TZ("UTC", 0), SHUTDOWN.
+    {
+        let (prod, slab, db_cap, ep_cap, _ep_id) = {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            create_producer_ring(sys, next_ud, TIME_SVC_RING_VA)
+                .map_err(|_| "OP_RING_CREATE(time-svc producer) failed")?
+        };
+        let tq = match ctx.quota_split(
+            CapId::SELF_QUOTA,
+            CHILD_DOMAIN_QUOTA_BYTES,
+            CAP_TIME_SVC_QUOTA,
+        ) {
+            Ok(cap) => cap,
+            Err(_) => {
+                let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, TIME_SVC_RING_VA);
+                return Err("splitting time-svc child quota failed");
+            }
+        };
+        cairn_check_eq!(tq, CAP_TIME_SVC_QUOTA, "unexpected time-svc quota slot");
+
+        let time_cap = match spawn_elf_from_initrd(
+            ctx,
+            archive,
+            "time-svc",
+            CAP_TIME_SVC_QUOTA,
+            TrustTier::System,
+            ep_cap,
+            spawn_role::IPC_CONSUMER,
+        ) {
+            Ok(cap) => cap,
+            Err(e) => {
+                let _ = ctx.cap_revoke(CAP_TIME_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, TIME_SVC_RING_VA);
+                return Err(e);
+            }
+        };
+
+        let mut time = TimeServiceClient::new(prod, slab, db_cap);
+        let time_res: Result<(), &'static str> = (|| {
+            let mut desc_buf = [0u8; 512];
+            let desc_len = time
+                .describe(ctx.sys(), &mut desc_buf)
+                .map_err(|_| "time-svc SVC_OP_DESCRIBE failed")?;
+            let desc = core::str::from_utf8(&desc_buf[..desc_len])
+                .map_err(|_| "time-svc describe not UTF-8")?;
+            cairn_check!(
+                desc.contains("time-svc") && desc.contains(TIME_SVC_PROTOCOL),
+                "time-svc describe missing service/protocol fields"
+            );
+
+            let snap0 = time.now(ctx.sys()).map_err(|_| "time-svc NOW failed")?;
+            cairn_check!(snap0.mono_ns > 0, "time-svc NOW returned zero mono_ns");
+
+            // RFC 5905 4-timestamp sample: server +50 ms ahead, 20 ms RTT -> smooth slew.
+            let t1 = 1_750_000_000_000_000_000u64;
+            let ms = 1_000_000u64;
+            let sample = SyncSample {
+                t1_ns: t1,
+                t2_ns: t1 + 60 * ms,
+                t3_ns: t1 + 62 * ms,
+                t4_ns: t1 + 22 * ms,
+                stratum: 1,
+            };
+            let outcome = time
+                .sync_sample(ctx.sys(), sample)
+                .map_err(|_| "time-svc SYNC_SAMPLE failed")?;
+            cairn_check!(outcome.applied, "time-svc rejected valid RFC 5905 sample");
+            cairn_check_eq!(
+                outcome.offset_ns,
+                (50 * ms) as i64,
+                "time-svc RFC 5905 offset mismatch"
+            );
+            cairn_check_eq!(
+                outcome.delay_ns,
+                (20 * ms) as i64,
+                "time-svc RFC 5905 delay mismatch"
+            );
+            cairn_check!(!outcome.stepped, "time-svc should slew < 128 ms offsets");
+
+            time.set_tz(ctx.sys(), "UTC", 0)
+                .map_err(|_| "time-svc SET_TZ(UTC, 0) failed")?;
+            let tz = time.get_tz(ctx.sys()).map_err(|_| "time-svc GET_TZ failed")?;
+            cairn_check_eq!(tz.tz_name_str(), "UTC", "time-svc tz_name mismatch");
+            cairn_check_eq!(tz.utc_offset_secs, 0, "time-svc utc_offset_secs mismatch");
+
+            let st = time
+                .get_status(ctx.sys())
+                .map_err(|_| "time-svc GET_STATUS failed")?;
+            cairn_check!(
+                st.synced && st.samples_accepted == 1,
+                "time-svc status missing accepted sync sample"
+            );
+
+            time.shutdown_service(ctx.sys())
+                .map_err(|_| "time-svc SHUTDOWN failed")?;
+            Ok(())
+        })();
+
+        let _ = ctx.cap_revoke(time_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(CAP_TIME_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+        {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, TIME_SVC_RING_VA);
+        }
+        time_res?;
+    }
+
+    // 2. `log-svc` (`cairn.log.v1`): DESCRIBE, APPEND, APPEND_AUDIT, QUERY, VERIFY_AUDIT_CHAIN, ROTATE_SEGMENT, SHUTDOWN.
+    {
+        let (prod, slab, db_cap, ep_cap, _ep_id) = {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            create_producer_ring(sys, next_ud, LOG_SVC_RING_VA)
+                .map_err(|_| "OP_RING_CREATE(log-svc producer) failed")?
+        };
+        let lq = match ctx.quota_split(
+            CapId::SELF_QUOTA,
+            CHILD_DOMAIN_QUOTA_BYTES,
+            CAP_LOG_SVC_QUOTA,
+        ) {
+            Ok(cap) => cap,
+            Err(_) => {
+                let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, LOG_SVC_RING_VA);
+                return Err("splitting log-svc child quota failed");
+            }
+        };
+        cairn_check_eq!(lq, CAP_LOG_SVC_QUOTA, "unexpected log-svc quota slot");
+
+        let log_cap = match spawn_elf_from_initrd(
+            ctx,
+            archive,
+            "log-svc",
+            CAP_LOG_SVC_QUOTA,
+            TrustTier::System,
+            ep_cap,
+            spawn_role::IPC_CONSUMER,
+        ) {
+            Ok(cap) => cap,
+            Err(e) => {
+                let _ = ctx.cap_revoke(CAP_LOG_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, LOG_SVC_RING_VA);
+                return Err(e);
+            }
+        };
+
+        let mut log = LogServiceClient::new(prod, slab, db_cap);
+        let log_res: Result<(), &'static str> = (|| {
+            let mut desc_buf = [0u8; 512];
+            let desc_len = log
+                .describe(ctx.sys(), &mut desc_buf)
+                .map_err(|_| "log-svc SVC_OP_DESCRIBE failed")?;
+            let desc = core::str::from_utf8(&desc_buf[..desc_len])
+                .map_err(|_| "log-svc describe not UTF-8")?;
+            cairn_check!(
+                desc.contains("log-svc") && desc.contains(LOG_SVC_PROTOCOL),
+                "log-svc describe missing service/protocol fields"
+            );
+
+            let seq1 = log
+                .append(
+                    ctx.sys(),
+                    LogLevel::Info,
+                    1,
+                    0,
+                    AuditKind::None,
+                    "init",
+                    "wave-c structured log smoke check",
+                )
+                .map_err(|_| "log-svc APPEND failed")?;
+            cairn_check!(seq1 >= 1, "log-svc APPEND returned seq == 0");
+
+            let receipt = log
+                .append_audit(
+                    ctx.sys(),
+                    1,
+                    0,
+                    AuditKind::SakEscalation,
+                    "init",
+                    "sak admin console opened",
+                )
+                .map_err(|_| "log-svc APPEND_AUDIT failed")?;
+            cairn_check!(receipt.seq > seq1, "log-svc audit seq not monotonic");
+            cairn_check!(
+                receipt.chain_hash != [0u8; 32],
+                "log-svc audit chain hash must be non-zero"
+            );
+
+            let (entries, total) = log
+                .query(
+                    ctx.sys(),
+                    &LogQuery {
+                        min_level: LogLevel::Info,
+                        service: Some(alloc::string::String::from("init")),
+                        since_seq: 0,
+                        max_entries: 16,
+                        audit_only: false,
+                    },
+                )
+                .map_err(|_| "log-svc QUERY failed")?;
+            cairn_check!(
+                total >= 1 && entries.iter().any(|e| e.message.contains("wave-c")),
+                "log-svc QUERY missing appended structured entry"
+            );
+
+            let verify = log
+                .verify_audit_chain(ctx.sys())
+                .map_err(|_| "log-svc VERIFY_AUDIT_CHAIN failed")?;
+            cairn_check!(verify.valid, "log-svc audit SHA-256 chain invalid");
+            cairn_check_eq!(verify.count, 1, "log-svc audit verify count mismatch");
+            cairn_check_eq!(
+                verify.head_hash,
+                receipt.chain_hash,
+                "log-svc audit verify head_hash mismatch"
+            );
+
+            let rotated = log
+                .rotate_segment(ctx.sys(), true)
+                .map_err(|_| "log-svc ROTATE_SEGMENT(audit) failed")?;
+            cairn_check!(
+                rotated.sealed && rotated.store_kind == "audit" && rotated.store_name == "audit-1",
+                "log-svc rotated audit segment metadata mismatch"
+            );
+            let (seg_epoch, seg_count, seg_head) = verify_audit_segment_bytes(&rotated.bytes)
+                .map_err(|_| "log-svc exported audit segment failed independent SHA-256 verify")?;
+            cairn_check_eq!(seg_epoch, 1, "rotated audit segment epoch mismatch");
+            cairn_check_eq!(seg_count, 1, "rotated audit segment entry count mismatch");
+            cairn_check_eq!(
+                seg_head,
+                receipt.chain_hash,
+                "rotated audit segment head hash mismatch"
+            );
+
+            log.shutdown_service(ctx.sys())
+                .map_err(|_| "log-svc SHUTDOWN failed")?;
+            Ok(())
+        })();
+
+        let _ = ctx.cap_revoke(log_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(CAP_LOG_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+        {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, LOG_SVC_RING_VA);
+        }
+        log_res?;
+    }
+
+    // 3. `session-svc` (`cairn.session.v1`): DESCRIBE, REGISTER_PRINCIPAL("kibb", space="work"),
+    //    OPEN_SESSION, VERIFY_SESSION, ATTENUATE_SESSION (monotonic), SET_ACTIVE_SPACE("cairn"),
+    //    LOCK_SESSION + denied verify + UNLOCK_SESSION, SHUTDOWN.
+    {
+        let (prod, slab, db_cap, ep_cap, _ep_id) = {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            create_producer_ring(sys, next_ud, SESSION_SVC_RING_VA)
+                .map_err(|_| "OP_RING_CREATE(session-svc producer) failed")?
+        };
+        let sq = match ctx.quota_split(
+            CapId::SELF_QUOTA,
+            CHILD_DOMAIN_QUOTA_BYTES,
+            CAP_SESSION_SVC_QUOTA,
+        ) {
+            Ok(cap) => cap,
+            Err(_) => {
+                let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, SESSION_SVC_RING_VA);
+                return Err("splitting session-svc child quota failed");
+            }
+        };
+        cairn_check_eq!(sq, CAP_SESSION_SVC_QUOTA, "unexpected session-svc quota slot");
+
+        let session_cap = match spawn_elf_from_initrd(
+            ctx,
+            archive,
+            "session-svc",
+            CAP_SESSION_SVC_QUOTA,
+            TrustTier::System,
+            ep_cap,
+            spawn_role::IPC_CONSUMER,
+        ) {
+            Ok(cap) => cap,
+            Err(e) => {
+                let _ = ctx.cap_revoke(CAP_SESSION_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, SESSION_SVC_RING_VA);
+                return Err(e);
+            }
+        };
+
+        let mut sess = SessionServiceClient::new(prod, slab, db_cap);
+        let sess_res: Result<(), &'static str> = (|| {
+            let mut desc_buf = [0u8; 512];
+            let desc_len = sess
+                .describe(ctx.sys(), &mut desc_buf)
+                .map_err(|_| "session-svc SVC_OP_DESCRIBE failed")?;
+            let desc = core::str::from_utf8(&desc_buf[..desc_len])
+                .map_err(|_| "session-svc describe not UTF-8")?;
+            cairn_check!(
+                desc.contains("session-svc") && desc.contains(SESSION_SVC_PROTOCOL),
+                "session-svc describe missing service/protocol fields"
+            );
+
+            let pid = sess
+                .register_principal(
+                    ctx.sys(),
+                    "kibb",
+                    TrustTier::User,
+                    "work",
+                    proc_cap::ALL_USER,
+                    [0x5Au8; 32],
+                )
+                .map_err(|_| "session-svc REGISTER_PRINCIPAL(kibb) failed")?;
+            cairn_check!(pid >= 1, "session-svc returned zero principal_id");
+
+            let opened = sess
+                .open_session(
+                    ctx.sys(),
+                    pid,
+                    "",
+                    SessionTransport::Console,
+                    proc_cap::ALL_USER,
+                    0,
+                    "",
+                )
+                .map_err(|_| "session-svc OPEN_SESSION failed")?;
+            let sid = opened.record.session_id;
+            let tok = opened.session_token;
+            cairn_check!(tok != 0, "session-svc returned zero bearer token");
+            cairn_check_eq!(
+                opened.record.principal_name.as_str(),
+                "kibb",
+                "session-svc principal_name mismatch"
+            );
+            cairn_check_eq!(
+                opened.record.active_space.as_str(),
+                "work",
+                "session-svc default active_space mismatch"
+            );
+
+            let v1 = sess
+                .verify_session(ctx.sys(), sid, tok)
+                .map_err(|_| "session-svc VERIFY_SESSION failed")?;
+            cairn_check!(!v1.locked, "new session unexpectedly locked");
+
+            // Monotonic attenuation: narrow to FS_READ|STORE_READ, then attempt widening.
+            let narrowed_mask = proc_cap::FS_READ | proc_cap::STORE_READ;
+            let after_narrow = sess
+                .attenuate_session(ctx.sys(), sid, tok, narrowed_mask)
+                .map_err(|_| "session-svc ATTENUATE_SESSION(narrow) failed")?;
+            cairn_check_eq!(
+                after_narrow,
+                narrowed_mask,
+                "session-svc ATTENUATE_SESSION did not narrow caps"
+            );
+            let after_widen_attempt = sess
+                .attenuate_session(ctx.sys(), sid, tok, proc_cap::ALL_USER)
+                .map_err(|_| "session-svc ATTENUATE_SESSION(monotonic check) failed")?;
+            cairn_check_eq!(
+                after_widen_attempt,
+                narrowed_mask,
+                "session-svc ATTENUATE_SESSION must be strictly monotonic (never widen)"
+            );
+
+            sess.set_active_space(ctx.sys(), sid, tok, "cairn")
+                .map_err(|_| "session-svc SET_ACTIVE_SPACE(cairn) failed")?;
+            let v2 = sess
+                .verify_session(ctx.sys(), sid, tok)
+                .map_err(|_| "session-svc VERIFY_SESSION after space switch failed")?;
+            cairn_check_eq!(
+                v2.active_space.as_str(),
+                "cairn",
+                "session-svc active_space did not update to cairn"
+            );
+
+            sess.lock_session(ctx.sys(), sid, tok)
+                .map_err(|_| "session-svc LOCK_SESSION failed")?;
+            cairn_check_eq!(
+                sess.verify_session(ctx.sys(), sid, tok),
+                Err(errno::ERR_PERM),
+                "session-svc must deny VERIFY_SESSION while locked"
+            );
+            sess.unlock_session_admin(ctx.sys(), sid, tok)
+                .map_err(|_| "session-svc UNLOCK_SESSION(admin) failed")?;
+            let v3 = sess
+                .verify_session(ctx.sys(), sid, tok)
+                .map_err(|_| "session-svc VERIFY_SESSION after unlock failed")?;
+            cairn_check!(!v3.locked, "session-svc still locked after UNLOCK_SESSION");
+
+            sess.shutdown(ctx.sys())
+                .map_err(|_| "session-svc SHUTDOWN failed")?;
+            Ok(())
+        })();
+
+        let _ = ctx.cap_revoke(session_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(CAP_SESSION_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+        {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, SESSION_SVC_RING_VA);
+        }
+        sess_res?;
+    }
+
+    // 4. `crash-svc` (`cairn.crash.v1`): DESCRIBE, RECORD_CRASH, LIST_CRASHES, GET_CRASH_TEXT, SHUTDOWN.
+    {
+        let (prod, slab, db_cap, ep_cap, _ep_id) = {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            create_producer_ring(sys, next_ud, CRASH_SVC_RING_VA)
+                .map_err(|_| "OP_RING_CREATE(crash-svc producer) failed")?
+        };
+        let cq = match ctx.quota_split(
+            CapId::SELF_QUOTA,
+            CHILD_DOMAIN_QUOTA_BYTES,
+            CAP_CRASH_SVC_QUOTA,
+        ) {
+            Ok(cap) => cap,
+            Err(_) => {
+                let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, CRASH_SVC_RING_VA);
+                return Err("splitting crash-svc child quota failed");
+            }
+        };
+        cairn_check_eq!(cq, CAP_CRASH_SVC_QUOTA, "unexpected crash-svc quota slot");
+
+        let crash_cap = match spawn_elf_from_initrd(
+            ctx,
+            archive,
+            "crash-svc",
+            CAP_CRASH_SVC_QUOTA,
+            TrustTier::System,
+            ep_cap,
+            spawn_role::IPC_CONSUMER,
+        ) {
+            Ok(cap) => cap,
+            Err(e) => {
+                let _ = ctx.cap_revoke(CAP_CRASH_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, CRASH_SVC_RING_VA);
+                return Err(e);
+            }
+        };
+
+        let mut crash = CrashServiceClient::new(prod, slab, db_cap);
+        let crash_res: Result<(), &'static str> = (|| {
+            let mut desc_buf = [0u8; 512];
+            let desc_len = crash
+                .describe(ctx.sys(), &mut desc_buf)
+                .map_err(|_| "crash-svc SVC_OP_DESCRIBE failed")?;
+            let desc = core::str::from_utf8(&desc_buf[..desc_len])
+                .map_err(|_| "crash-svc describe not UTF-8")?;
+            cairn_check!(
+                desc.contains("crash-svc") && desc.contains(CRASH_SVC_PROTOCOL),
+                "crash-svc describe missing service/protocol fields"
+            );
+
+            let load_bias = 0x0000_0000_0040_0000u64;
+            let report = CrashReport {
+                crash_id: 0,
+                domain_id: 42,
+                vcore_id: 0,
+                arch: crash_arch::AARCH64,
+                fault_kind: crash_fault::PAGE_FAULT,
+                service_name: alloc::string::String::from("probe-svc"),
+                mono_ns: 0,
+                load_bias,
+                pc: load_bias + 0x1234,
+                sp: 0x0000_0000_7fff_f000,
+                fp: 0x0000_0000_7fff_f040,
+                lr: load_bias + 0x0abc,
+                far: 0xdead_beef_0000_0010,
+                esr: 0x9200_0004,
+                backtrace: alloc::vec![load_bias + 0x1234, load_bias + 0x0abc],
+                flight_tail: alloc::vec![0xDE, 0xAD, 0xBE, 0xEF],
+            };
+            let crash_id = crash
+                .record_crash(ctx.sys(), &report)
+                .map_err(|_| "crash-svc RECORD_CRASH failed")?;
+            cairn_check_eq!(crash_id, 1, "crash-svc expected first crash_id == 1");
+
+            let list = crash
+                .list_crashes(ctx.sys())
+                .map_err(|_| "crash-svc LIST_CRASHES failed")?;
+            cairn_check_eq!(list.len(), 1, "crash-svc LIST_CRASHES expected 1 report");
+            cairn_check_eq!(
+                list[0].service_name.as_str(),
+                "probe-svc",
+                "crash-svc LIST_CRASHES service_name mismatch"
+            );
+
+            let text = crash
+                .get_crash_text(ctx.sys(), crash_id)
+                .map_err(|_| "crash-svc GET_CRASH_TEXT failed")?;
+            cairn_check!(
+                text.contains("rel +0x0000000000001234") && text.contains("deadbeef"),
+                "crash-svc GET_CRASH_TEXT missing normalized relative PC or flight_tail"
+            );
+
+            crash
+                .shutdown(ctx.sys())
+                .map_err(|_| "crash-svc SHUTDOWN failed")?;
+            Ok(())
+        })();
+
+        let _ = ctx.cap_revoke(crash_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(CAP_CRASH_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+        {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, CRASH_SVC_RING_VA);
+        }
+        crash_res?;
+    }
+
+    // 5. `dns-svc` (`cairn.dns.v1`): DESCRIBE, ADD_HOST("cairn.local", [10,0,2,15]),
+    //    RESOLVE_A("cairn.local") (Hosts), REGISTER_MDNS, CACHE_STATS, SHUTDOWN.
+    {
+        let (prod, slab, db_cap, ep_cap, _ep_id) = {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            create_producer_ring(sys, next_ud, DNS_SVC_RING_VA)
+                .map_err(|_| "OP_RING_CREATE(dns-svc producer) failed")?
+        };
+        let dq = match ctx.quota_split(
+            CapId::SELF_QUOTA,
+            CHILD_DOMAIN_QUOTA_BYTES,
+            CAP_DNS_SVC_QUOTA,
+        ) {
+            Ok(cap) => cap,
+            Err(_) => {
+                let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, DNS_SVC_RING_VA);
+                return Err("splitting dns-svc child quota failed");
+            }
+        };
+        cairn_check_eq!(dq, CAP_DNS_SVC_QUOTA, "unexpected dns-svc quota slot");
+
+        let dns_cap = match spawn_elf_from_initrd(
+            ctx,
+            archive,
+            "dns-svc",
+            CAP_DNS_SVC_QUOTA,
+            TrustTier::System,
+            ep_cap,
+            spawn_role::IPC_CONSUMER,
+        ) {
+            Ok(cap) => cap,
+            Err(e) => {
+                let _ = ctx.cap_revoke(CAP_DNS_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, DNS_SVC_RING_VA);
+                return Err(e);
+            }
+        };
+
+        let mut dns = DnsServiceClient::new(prod, slab, db_cap);
+        let dns_res: Result<(), &'static str> = (|| {
+            let mut desc_buf = [0u8; 512];
+            let desc_len = dns
+                .describe(ctx.sys(), &mut desc_buf)
+                .map_err(|_| "dns-svc SVC_OP_DESCRIBE failed")?;
+            let desc = core::str::from_utf8(&desc_buf[..desc_len])
+                .map_err(|_| "dns-svc describe not UTF-8")?;
+            cairn_check!(
+                desc.contains("dns-svc") && desc.contains(DNS_SVC_PROTOCOL),
+                "dns-svc describe missing service/protocol fields"
+            );
+
+            dns.add_host(ctx.sys(), "cairn.local", DnsAddr::V4([10, 0, 2, 15]))
+                .map_err(|_| "dns-svc ADD_HOST(cairn.local) failed")?;
+            let ans = dns
+                .resolve_a(ctx.sys(), "cairn.local")
+                .map_err(|_| "dns-svc RESOLVE_A(cairn.local) failed")?;
+            cairn_check_eq!(ans.ip, [10, 0, 2, 15], "dns-svc RESOLVE_A IP mismatch");
+            cairn_check_eq!(
+                ans.source,
+                DnsSource::Hosts,
+                "dns-svc RESOLVE_A expected DnsSource::Hosts"
+            );
+
+            dns.register_mdns(ctx.sys(), "node.local", DnsAddr::V4([10, 0, 2, 42]), 120)
+                .map_err(|_| "dns-svc REGISTER_MDNS(node.local) failed")?;
+            let mdns_ans = dns
+                .resolve_a(ctx.sys(), "node.local")
+                .map_err(|_| "dns-svc RESOLVE_A(node.local) mDNS failed")?;
+            cairn_check_eq!(mdns_ans.ip, [10, 0, 2, 42], "dns-svc mDNS IP mismatch");
+            cairn_check_eq!(
+                mdns_ans.source,
+                DnsSource::Mdns,
+                "dns-svc expected DnsSource::Mdns"
+            );
+
+            let stats = dns
+                .cache_stats(ctx.sys())
+                .map_err(|_| "dns-svc CACHE_STATS failed")?;
+            cairn_check!(
+                stats.overrides >= 1 && stats.mdns_records >= 1,
+                "dns-svc CACHE_STATS missing hosts overrides or mDNS records"
+            );
+
+            dns.shutdown_service(ctx.sys())
+                .map_err(|_| "dns-svc SHUTDOWN failed")?;
+            Ok(())
+        })();
+
+        let _ = ctx.cap_revoke(dns_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(CAP_DNS_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+        {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, DNS_SVC_RING_VA);
+        }
+        dns_res?;
+    }
+
+    // 6. `dev-svc` (`cairn.dev.v1`): DESCRIBE, LIST_DEVICES (live QEMU PCI devices!),
+    //    ADD_DRIVER_RULE, MATCH_DEVICE, UPDATE_POWER_STATE (>85C -> ThermalWarn), POLL_EVENTS, SHUTDOWN.
+    {
+        let (prod, slab, db_cap, ep_cap, _ep_id) = {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            create_producer_ring(sys, next_ud, DEV_SVC_RING_VA)
+                .map_err(|_| "OP_RING_CREATE(dev-svc producer) failed")?
+        };
+        let dvq = match ctx.quota_split(
+            CapId::SELF_QUOTA,
+            CHILD_DOMAIN_QUOTA_BYTES,
+            CAP_DEV_SVC_QUOTA,
+        ) {
+            Ok(cap) => cap,
+            Err(_) => {
+                let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, DEV_SVC_RING_VA);
+                return Err("splitting dev-svc child quota failed");
+            }
+        };
+        cairn_check_eq!(dvq, CAP_DEV_SVC_QUOTA, "unexpected dev-svc quota slot");
+
+        let dev_cap = match spawn_elf_from_initrd(
+            ctx,
+            archive,
+            "dev-svc",
+            CAP_DEV_SVC_QUOTA,
+            TrustTier::System,
+            ep_cap,
+            spawn_role::IPC_CONSUMER,
+        ) {
+            Ok(cap) => cap,
+            Err(e) => {
+                let _ = ctx.cap_revoke(CAP_DEV_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+                let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                unmap_peer_ring(sys, next_ud, DEV_SVC_RING_VA);
+                return Err(e);
+            }
+        };
+
+        let mut dev = DevServiceClient::new(prod, slab, db_cap);
+        let dev_res: Result<(), &'static str> = (|| {
+            let mut desc_buf = [0u8; 512];
+            let desc_len = dev
+                .describe(ctx.sys(), &mut desc_buf)
+                .map_err(|_| "dev-svc SVC_OP_DESCRIBE failed")?;
+            let desc = core::str::from_utf8(&desc_buf[..desc_len])
+                .map_err(|_| "dev-svc describe not UTF-8")?;
+            cairn_check!(
+                desc.contains("dev-svc") && desc.contains(DEV_SVC_PROTOCOL),
+                "dev-svc describe missing service/protocol fields"
+            );
+
+            let devices = dev
+                .list_devices(ctx.sys(), Some(DeviceBus::Pci))
+                .map_err(|_| "dev-svc LIST_DEVICES(Pci) failed")?;
+            cairn_check!(
+                !devices.is_empty(),
+                "dev-svc initial PCI enumeration saw zero QEMU devices"
+            );
+            let target = &devices[0];
+
+            // High-specificity rule (vendor + device + full 24-bit class mask) beats defaults.
+            let rule = DriverRule {
+                match_bus: DeviceBus::Pci,
+                vendor_id: target.vendor_id,
+                device_id: target.device_id,
+                class_mask: 0x00FF_FFFF,
+                class_match: target.class_code,
+                driver_elf: alloc::string::String::from("ci-probe-drv.elf"),
+                quota_bytes: 4 * 1024 * 1024,
+            };
+            let rule_count = dev
+                .add_driver_rule(ctx.sys(), &rule)
+                .map_err(|_| "dev-svc ADD_DRIVER_RULE failed")?;
+            cairn_check!(rule_count >= 1, "dev-svc ADD_DRIVER_RULE returned 0");
+
+            let matched = dev
+                .match_device(ctx.sys(), target.dev_id)
+                .map_err(|_| "dev-svc MATCH_DEVICE failed")?
+                .ok_or("dev-svc MATCH_DEVICE returned None for newly added rule")?;
+            cairn_check_eq!(
+                matched.driver_elf.as_str(),
+                "ci-probe-drv.elf",
+                "dev-svc MATCH_DEVICE returned unexpected driver_elf"
+            );
+
+            // Thermal > 85°C (90_000 m°C) must emit HotplugEventKind::ThermalWarn.
+            dev.update_power_state(
+                ctx.sys(),
+                PowerState {
+                    ac_online: true,
+                    battery_percent: 80,
+                    thermal_milli_c: 90_000,
+                    system_state: SystemPowerState::Active,
+                },
+            )
+            .map_err(|_| "dev-svc UPDATE_POWER_STATE(90C) failed")?;
+
+            let events = dev
+                .poll_events(ctx.sys(), 0)
+                .map_err(|_| "dev-svc POLL_EVENTS failed")?;
+            cairn_check!(
+                events.iter().any(|e| e.kind == HotplugEventKind::Attached),
+                "dev-svc POLL_EVENTS missing Attached event from PCI scan"
+            );
+            cairn_check!(
+                events.iter().any(|e| e.kind == HotplugEventKind::ThermalWarn),
+                "dev-svc POLL_EVENTS missing ThermalWarn event after 90C update"
+            );
+
+            dev.shutdown_service(ctx.sys())
+                .map_err(|_| "dev-svc SHUTDOWN failed")?;
+            Ok(())
+        })();
+
+        let _ = ctx.cap_revoke(dev_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+        let _ = ctx.cap_revoke(CAP_DEV_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+        {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, DEV_SVC_RING_VA);
+        }
+        dev_res?;
+    }
+
     Ok(())
 }
 

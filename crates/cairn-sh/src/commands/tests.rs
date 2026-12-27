@@ -71,6 +71,15 @@ struct MockHost {
     fs_ls_calls: Vec<String>,
     wait_domain_calls: Vec<CapId>,
     wait_domain_result: Option<Result<i32, i64>>,
+    mounts: Vec<(String, String, String, String)>,
+    mount_perm_err: bool,
+    audit_calls: Vec<String>,
+    time_tz_calls: Vec<(String, i32)>,
+    session_calls: Vec<String>,
+    dns_hosts: Vec<(String, [u8; 4])>,
+    dns_flushed: usize,
+    dev_calls: Vec<String>,
+    crash_calls: Vec<String>,
 }
 
 impl MockHost {
@@ -177,6 +186,18 @@ impl MockHost {
             fs_ls_calls: Vec::new(),
             wait_domain_calls: Vec::new(),
             wait_domain_result: None,
+            mounts: vec![
+                ("/tmp".into(), "none".into(), "tmpfs".into(), "rw".into()),
+                ("/ext4".into(), "virtio-blk0".into(), "ext4".into(), "rw".into()),
+            ],
+            mount_perm_err: false,
+            audit_calls: Vec::new(),
+            time_tz_calls: Vec::new(),
+            session_calls: Vec::new(),
+            dns_hosts: vec![("cairn.local".into(), [10, 0, 2, 15])],
+            dns_flushed: 0,
+            dev_calls: Vec::new(),
+            crash_calls: Vec::new(),
         }
     }
 
@@ -506,6 +527,14 @@ impl ShellHost for MockHost {
             .ok_or(errno::ERR_INVAL)
     }
 
+    fn store_get_by_id(&mut self, id: u64) -> Result<Vec<u8>, i64> {
+        self.store
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.data.clone())
+            .ok_or(errno::ERR_INVAL)
+    }
+
     fn store_tag_edit(
         &mut self,
         name: &str,
@@ -637,6 +666,150 @@ impl ShellHost for MockHost {
             return Ok(());
         }
         Err(errno::ERR_INVAL)
+    }
+
+    fn fs_list_mounts(&mut self) -> Result<String, i64> {
+        let mut out = String::from("TARGET  SOURCE       FS     RIGHTS\n");
+        for (target, source, fs_kind, rights) in &self.mounts {
+            out.push_str(&format!("{target:<7} {source:<12} {fs_kind:<6} {rights}\n"));
+        }
+        Ok(out)
+    }
+
+    fn fs_mount(
+        &mut self,
+        target: &str,
+        source: &str,
+        fs_kind: &str,
+        rights: &str,
+    ) -> Result<String, i64> {
+        if self.mount_perm_err {
+            return Err(errno::ERR_PERM);
+        }
+        self.mounts.push((
+            target.into(),
+            source.into(),
+            fs_kind.into(),
+            rights.into(),
+        ));
+        Ok(format!("mounted {target} from {source} ({fs_kind}, {rights})"))
+    }
+
+    fn fs_umount(&mut self, target: &str) -> Result<(), i64> {
+        if self.mount_perm_err {
+            return Err(errno::ERR_PERM);
+        }
+        let before = self.mounts.len();
+        self.mounts.retain(|(t, _, _, _)| t != target);
+        if self.mounts.len() == before {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(())
+    }
+
+    fn audit_verify(&mut self) -> Result<String, i64> {
+        self.audit_calls.push("verify".into());
+        Ok("audit chain OK: 42 records verified (sha256=deadbeef)".into())
+    }
+
+    fn audit_tail(&mut self, limit: usize) -> Result<String, i64> {
+        self.audit_calls.push(format!("tail:{limit}"));
+        Ok(format!("[audit] showing last {limit} record(s)"))
+    }
+
+    fn audit_rotate(&mut self) -> Result<String, i64> {
+        self.audit_calls.push("rotate".into());
+        Ok("audit segment rotated -> seq=2".into())
+    }
+
+    fn time_status(&mut self) -> Result<String, i64> {
+        Ok("time-svc: offset=+12us slew=0.0ppm tz=UTC (0s)".into())
+    }
+
+    fn time_set_tz(&mut self, tz_name: &str, offset_secs: i32) -> Result<String, i64> {
+        self.time_tz_calls.push((tz_name.into(), offset_secs));
+        Ok(format!("timezone set to {tz_name} ({offset_secs:+}s)"))
+    }
+
+    fn session_list(&mut self) -> Result<String, i64> {
+        self.session_calls.push("list".into());
+        Ok("SID  PRINCIPAL  SPACE    STATE\n#1   alice      default  ACTIVE".into())
+    }
+
+    fn session_who(&mut self) -> Result<String, i64> {
+        self.session_calls.push("who".into());
+        Ok("principal=alice sid=#1 space=default state=ACTIVE".into())
+    }
+
+    fn session_lock(&mut self) -> Result<String, i64> {
+        self.session_calls.push("lock".into());
+        Ok("session #1 locked".into())
+    }
+
+    fn session_set_space(&mut self, space: &str) -> Result<String, i64> {
+        self.session_calls.push(format!("space:{space}"));
+        Ok(format!("session space set to {space}"))
+    }
+
+    fn dns_stats(&mut self) -> Result<String, i64> {
+        Ok(format!(
+            "dns-svc: hits=12 misses=3 cached=4 flushes={}",
+            self.dns_flushed
+        ))
+    }
+
+    fn dns_hosts(&mut self) -> Result<String, i64> {
+        let mut out = String::new();
+        for (h, ip) in &self.dns_hosts {
+            out.push_str(&format!("{}.{}.{}.{}  {h}\n", ip[0], ip[1], ip[2], ip[3]));
+        }
+        Ok(out)
+    }
+
+    fn dns_add_host(&mut self, hostname: &str, ip: [u8; 4]) -> Result<String, i64> {
+        self.dns_hosts.retain(|(h, _)| h != hostname);
+        self.dns_hosts.push((hostname.into(), ip));
+        Ok(format!(
+            "added host {hostname} -> {}.{}.{}.{}",
+            ip[0], ip[1], ip[2], ip[3]
+        ))
+    }
+
+    fn dns_flush(&mut self) -> Result<String, i64> {
+        self.dns_flushed += 1;
+        Ok("dns cache flushed".into())
+    }
+
+    fn dev_list(&mut self) -> Result<String, i64> {
+        self.dev_calls.push("list".into());
+        Ok("BUS   ADDR      DRIVER      STATUS\npci   00:02.0   blk-svc     BOUND".into())
+    }
+
+    fn dev_events(&mut self) -> Result<String, i64> {
+        self.dev_calls.push("events".into());
+        Ok("seq=1 ATTACH pci:00:02.0 virtio-blk".into())
+    }
+
+    fn dev_power(&mut self) -> Result<String, i64> {
+        self.dev_calls.push("power".into());
+        Ok("power: AC online | temp=42C | state=S0".into())
+    }
+
+    fn crash_list(&mut self) -> Result<String, i64> {
+        self.crash_calls.push("list".into());
+        Ok("ID   DOMAIN       REL_PC      FAULT\n#3   fault-probe  +0x0012a4   PAGE_FAULT".into())
+    }
+
+    fn crash_show(&mut self, crash_id: u64) -> Result<String, i64> {
+        self.crash_calls.push(format!("show:{crash_id}"));
+        Ok(format!(
+            "crash #{crash_id}: domain=fault-probe rel_pc=+0x0012a4 fault=PAGE_FAULT"
+        ))
+    }
+
+    fn crash_clear(&mut self) -> Result<String, i64> {
+        self.crash_calls.push("clear".into());
+        Ok("cleared 1 crash dump(s)".into())
     }
 
     fn net_info(&mut self) -> Result<ShellNetInfo, i64> {
@@ -1114,7 +1287,7 @@ fn store_scope_put_ls_cat_append_tag_seal_snap_rollback_rm() {
     let out = host.take_out();
     assert!(out.contains("#config"));
     assert!(out.contains("app"));
-    assert_eq!(state.scope_label(), "#config app=httpd");
+    assert_eq!(state.scope_label(), "#config app:httpd");
 
     // `put` auto-applies active scope + inline tags.
     exec_command_with_state(
@@ -2382,4 +2555,422 @@ fn lifecycle_commands_stop_reload_upgrade_and_privilege_gate() {
     let nosys_out = host.take_out();
     assert!(nosys_out.contains("no lifecycle mailbox"), "got: {nosys_out}");
     assert!(nosys_out.contains("kill"), "got: {nosys_out}");
+}
+
+#[test]
+fn use_multitag_scope_prompt_and_store_auto_injection() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    // Bare `use` with empty scope prints `(no active scope)`.
+    exec_command_with_state(&mut host, &mut state, "use");
+    assert!(host.take_out().contains("(no active scope)"));
+    assert_eq!(state.last_exit_code, 0);
+
+    // `use space=myproject` sets active scope and renders prompt badge `[space:myproject]`.
+    exec_command_with_state(&mut host, &mut state, "use space=myproject");
+    let out = host.take_out();
+    assert!(out.contains("space"));
+    assert!(out.contains("myproject"));
+    assert_eq!(
+        state.active_scope(),
+        &[("space".to_string(), "myproject".to_string())]
+    );
+    assert_eq!(state.scope_label(), "space:myproject");
+
+    let mut ed = LineEditor::new();
+    ed.set_scope_label(state.scope_label());
+    let mut prompt = String::new();
+    ed.render_prompt(&mut prompt);
+    assert!(prompt.contains("[space:myproject] "), "prompt={prompt}");
+
+    // Colon syntax (`use space:myproject`) works identically.
+    exec_command_with_state(&mut host, &mut state, "use space:myproject");
+    let _ = host.take_out();
+    assert_eq!(state.scope_label(), "space:myproject");
+
+    // Multi-tag scope: `use space=myproject kind=video` + `use +format=mp4` + `use -format`.
+    exec_command_with_state(&mut host, &mut state, "use space=myproject kind=video");
+    let _ = host.take_out();
+    assert_eq!(state.scope_label(), "space:myproject kind:video");
+
+    ed.set_scope_label(state.scope_label());
+    prompt.clear();
+    ed.render_prompt(&mut prompt);
+    assert!(
+        prompt.contains("[space:myproject kind:video] "),
+        "prompt={prompt}"
+    );
+
+    // Incremental additive `+format=mp4` and `+owner=sshd` keep existing scope tags.
+    exec_command_with_state(&mut host, &mut state, "use +format=mp4");
+    let _ = host.take_out();
+    assert_eq!(state.scope_label(), "space:myproject kind:video format:mp4");
+
+    exec_command_with_state(&mut host, &mut state, "use +owner=sshd");
+    let _ = host.take_out();
+    assert_eq!(
+        state.scope_label(),
+        "space:myproject kind:video format:mp4 owner:sshd"
+    );
+
+    // Incremental removal `-format` and `use unset owner` drop only the targeted keys.
+    exec_command_with_state(&mut host, &mut state, "use -format");
+    let _ = host.take_out();
+    assert_eq!(
+        state.scope_label(),
+        "space:myproject kind:video owner:sshd"
+    );
+
+    exec_command_with_state(&mut host, &mut state, "use unset owner");
+    let _ = host.take_out();
+    assert_eq!(state.scope_label(), "space:myproject kind:video");
+
+    // Bare `use` prints the active scope without clearing it.
+    exec_command_with_state(&mut host, &mut state, "use");
+    let out = host.take_out();
+    assert!(out.contains("myproject"));
+    assert!(out.contains("video"));
+    assert_eq!(state.scope_label(), "space:myproject kind:video");
+
+    // Invalid `space` and `kind` identifiers are rejected without altering current scope.
+    exec_command_with_state(&mut host, &mut state, "use space=../escape");
+    assert_eq!(state.last_exit_code, 1);
+    assert!(host.take_out().contains("invalid space identifier"));
+    assert_eq!(state.scope_label(), "space:myproject kind:video");
+
+    exec_command_with_state(&mut host, &mut state, "use kind=BadKind");
+    assert_eq!(state.last_exit_code, 1);
+    assert!(host.take_out().contains("invalid kind identifier"));
+    assert_eq!(state.scope_label(), "space:myproject kind:video");
+
+    // Automatic tag injection into `store put` (and explicit override + `--global` / `--raw` bypass).
+    exec_command_with_state(&mut host, &mut state, "store put clip1 \"raw-video\"");
+    let _ = host.take_out();
+    let clip1 = host.store.iter().find(|e| e.name == "clip1").unwrap();
+    assert!(clip1.tags.contains(&("space".into(), "myproject".into())));
+    assert!(clip1.tags.contains(&("kind".into(), "video".into())));
+
+    // Explicit arg overrides matching key while retaining other active scope tags.
+    exec_command_with_state(&mut host, &mut state, "store put clip2 \"doc-text\" kind=doc");
+    let _ = host.take_out();
+    let clip2 = host.store.iter().find(|e| e.name == "clip2").unwrap();
+    assert!(clip2.tags.contains(&("space".into(), "myproject".into())));
+    assert!(clip2.tags.contains(&("kind".into(), "doc".into())));
+    assert!(!clip2.tags.contains(&("kind".into(), "video".into())));
+
+    // `--global` and `--raw` bypass active scope stamping.
+    exec_command_with_state(
+        &mut host,
+        &mut state,
+        "store put --global global.txt \"unscoped\" kind=note",
+    );
+    let _ = host.take_out();
+    let global_obj = host.store.iter().find(|e| e.name == "global.txt").unwrap();
+    assert!(!global_obj.tags.iter().any(|(k, _)| k == "space"));
+    assert!(global_obj.tags.contains(&("kind".into(), "note".into())));
+
+    exec_command_with_state(&mut host, &mut state, "store put raw.txt \"plain\" --raw");
+    let _ = host.take_out();
+    let raw_obj = host.store.iter().find(|e| e.name == "raw.txt").unwrap();
+    assert!(raw_obj.tags.is_empty());
+
+    // `store find` automatically prepends active scope tags (`space:myproject kind:video`).
+    exec_command_with_state(&mut host, &mut state, "store find");
+    let out = host.take_out();
+    assert!(out.contains("clip1"), "got: {out}");
+    assert!(!out.contains("clip2"), "got: {out}");
+    assert!(!out.contains("global.txt"), "got: {out}");
+
+    // `store find kind=doc` overrides `kind` while keeping `space:myproject`.
+    exec_command_with_state(&mut host, &mut state, "store find kind=doc");
+    let out = host.take_out();
+    assert!(out.contains("clip2"), "got: {out}");
+    assert!(!out.contains("clip1"), "got: {out}");
+
+    // `store ls` respects active scope, and `store find --global` ignores scope.
+    exec_command_with_state(&mut host, &mut state, "store ls");
+    let out = host.take_out();
+    assert!(out.contains("clip1"));
+    assert!(!out.contains("global.txt"));
+
+    exec_command_with_state(&mut host, &mut state, "store find --global");
+    let out = host.take_out();
+    assert!(out.contains("clip1"));
+    assert!(out.contains("clip2"));
+    assert!(out.contains("global.txt"));
+    assert!(out.contains("raw.txt"));
+
+    // Ambiguity listing on `store get` when multiple objects share an unqualified name.
+    host.store.push(MockStoreEntry {
+        id: 101,
+        name: "shared.md".into(),
+        generation: 1,
+        sealed: false,
+        tags: vec![
+            ("owner".into(), "alice".into()),
+            ("kind".into(), "doc".into()),
+            ("space".into(), "work".into()),
+        ],
+        data: b"alice-version".to_vec(),
+    });
+    host.store.push(MockStoreEntry {
+        id: 102,
+        name: "shared.md".into(),
+        generation: 1,
+        sealed: false,
+        tags: vec![
+            ("owner".into(), "bob".into()),
+            ("kind".into(), "doc".into()),
+            ("space".into(), "work".into()),
+        ],
+        data: b"bob-version".to_vec(),
+    });
+
+    exec_command_with_state(&mut host, &mut state, "use space=work kind=doc");
+    let _ = host.take_out();
+    exec_command_with_state(&mut host, &mut state, "store get shared.md");
+    let amb = host.take_out();
+    assert_eq!(state.last_exit_code, 1);
+    assert!(amb.contains("ambiguous"), "got: {amb}");
+    assert!(amb.contains("#101"), "got: {amb}");
+    assert!(amb.contains("alice"), "got: {amb}");
+    assert!(amb.contains("#102"), "got: {amb}");
+    assert!(amb.contains("bob"), "got: {amb}");
+    assert!(amb.contains("doc"), "got: {amb}");
+    assert!(amb.contains("work"), "got: {amb}");
+    assert!(amb.contains("shared.md"), "got: {amb}");
+
+    // Narrowing scope with `use +owner=bob` disambiguates `store get shared.md` via `store_get_by_id`.
+    exec_command_with_state(&mut host, &mut state, "use +owner=bob");
+    let _ = host.take_out();
+    exec_command_with_state(&mut host, &mut state, "store get shared.md");
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(host.take_out(), "bob-version\n");
+
+    // `use clear` and `use -` wipe the active scope cleanly.
+    exec_command_with_state(&mut host, &mut state, "use clear");
+    assert!(state.active_scope().is_empty());
+    let _ = host.take_out();
+
+    exec_command_with_state(&mut host, &mut state, "use space=temp");
+    let _ = host.take_out();
+    exec_command_with_state(&mut host, &mut state, "use -");
+    assert!(state.active_scope().is_empty());
+    let _ = host.take_out();
+
+    // `--help` outputs on `use` and `store`.
+    exec_command_with_state(&mut host, &mut state, "use --help");
+    assert!(host.take_out().contains("use space=<name>"));
+    exec_command_with_state(&mut host, &mut state, "store --help");
+    assert!(host.take_out().contains("store find"));
+}
+
+#[test]
+fn mount_umount_mounts_commands_and_privilege_hints() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    // `--help` output works in both Admin and User privileges.
+    for cmd in ["mounts --help", "mount --help", "umount --help"] {
+        exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, cmd);
+        assert_eq!(state.last_exit_code, 0);
+        let out = host.take_out();
+        assert!(out.contains("Usage:"), "cmd={cmd} out={out}");
+    }
+
+    // `mounts` and bare `mount` list current mounts.
+    exec_command_with_state(&mut host, &mut state, "mounts");
+    let out = host.take_out();
+    assert_eq!(state.last_exit_code, 0);
+    assert!(out.contains("/tmp"));
+    assert!(out.contains("/ext4"));
+
+    // Piping `mounts | grep ext4` works through `CaptureHost`.
+    exec_command_with_state(&mut host, &mut state, "mounts | grep ext4");
+    let piped = host.take_out();
+    assert!(piped.contains("/ext4"));
+    assert!(!piped.contains("/tmp"));
+
+    // `mount` attaches a new filesystem with explicit fs and rights, or defaults (`auto`, `rw`).
+    exec_command_with_state(&mut host, &mut state, "mount /mnt/share host0 9p ro");
+    let out = host.take_out();
+    assert_eq!(state.last_exit_code, 0);
+    assert!(out.contains("mounted /mnt/share"), "got: {out}");
+
+    exec_command_with_state(&mut host, &mut state, "mount /mnt/auto blk1");
+    let out = host.take_out();
+    assert_eq!(state.last_exit_code, 0);
+    assert!(out.contains("(auto, rw)"), "got: {out}");
+
+    // Validation catches relative targets and invalid rights.
+    exec_command_with_state(&mut host, &mut state, "mount relative/path blk0 ext4 rw");
+    assert_eq!(state.last_exit_code, 1);
+    assert!(host.take_out().contains("must be an absolute path"));
+
+    exec_command_with_state(&mut host, &mut state, "mount /mnt/bad blk0 ext4 badrights");
+    assert_eq!(state.last_exit_code, 1);
+    assert!(host.take_out().contains("invalid rights"));
+
+    // `umount` detaches the mount.
+    exec_command_with_state(&mut host, &mut state, "umount /mnt/share");
+    assert_eq!(state.last_exit_code, 0);
+    assert!(host.take_out().contains("unmounted"));
+
+    // User privilege & host `ERR_PERM` both emit clear SAK Admin hints (`Ctrl+]`).
+    exec_command_with_privilege(
+        &mut host,
+        &mut state,
+        ShellPrivilege::User,
+        "mount /mnt/x blk0 ext4 rw",
+    );
+    assert_eq!(state.last_exit_code, 1);
+    let user_out = host.take_out();
+    assert!(user_out.contains("ERR_PERM"), "got: {user_out}");
+    assert!(user_out.contains("Ctrl+]"), "got: {user_out}");
+
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, "umount /tmp");
+    assert_eq!(state.last_exit_code, 1);
+    assert!(host.take_out().contains("Ctrl+]"));
+
+    host.mount_perm_err = true;
+    exec_command_with_privilege(
+        &mut host,
+        &mut state,
+        ShellPrivilege::Admin,
+        "mount /mnt/y blk0 ext4 rw",
+    );
+    assert_eq!(state.last_exit_code, 1);
+    let perm_out = host.take_out();
+    assert!(perm_out.contains("ERR_PERM"), "got: {perm_out}");
+    assert!(perm_out.contains("Ctrl+]"), "got: {perm_out}");
+}
+
+#[test]
+fn core_service_commands_audit_time_session_dns_dev_crash() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    // Every service command supports `--help`.
+    for cmd in [
+        "audit --help",
+        "time --help",
+        "session --help",
+        "dns --help",
+        "dev --help",
+        "crash --help",
+    ] {
+        exec_command_with_state(&mut host, &mut state, cmd);
+        assert_eq!(state.last_exit_code, 0, "cmd={cmd}");
+        let out = host.take_out();
+        assert!(out.contains("Usage:"), "cmd={cmd} out={out}");
+    }
+
+    // `audit [verify|tail|rotate]`
+    exec_command_with_state(&mut host, &mut state, "audit");
+    assert!(host.take_out().contains("audit chain OK"));
+    exec_command_with_state(&mut host, &mut state, "audit tail 15");
+    assert!(host.take_out().contains("last 15 record(s)"));
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, "audit rotate");
+    assert_eq!(state.last_exit_code, 1);
+    assert!(host.take_out().contains("Ctrl+]"));
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::Admin, "audit rotate");
+    assert_eq!(state.last_exit_code, 0);
+    assert!(host.take_out().contains("rotated"));
+    assert_eq!(host.audit_calls, vec!["verify", "tail:15", "rotate"]);
+
+    // `time [status|tz <name> <offset_secs>]`
+    exec_command_with_state(&mut host, &mut state, "time");
+    assert!(host.take_out().contains("offset=+12us"));
+    exec_command_with_state(&mut host, &mut state, "time status");
+    assert!(host.take_out().contains("tz=UTC"));
+    exec_command_with_state(&mut host, &mut state, "time tz PST -28800");
+    assert_eq!(state.last_exit_code, 0);
+    assert!(host.take_out().contains("PST (-28800s)"));
+    assert_eq!(host.time_tz_calls, vec![("PST".into(), -28800)]);
+    exec_command_with_state(&mut host, &mut state, "time tz BAD 99999");
+    assert_eq!(state.last_exit_code, 1);
+    assert!(host.take_out().contains("invalid UTC offset"));
+
+    // `session [list|who|lock|space <name>]`
+    exec_command_with_state(&mut host, &mut state, "session");
+    assert!(host.take_out().contains("principal=alice"));
+    exec_command_with_state(&mut host, &mut state, "session list");
+    assert!(host.take_out().contains("SID"));
+    exec_command_with_state(&mut host, &mut state, "session lock");
+    assert!(host.take_out().contains("locked"));
+    exec_command_with_state(&mut host, &mut state, "session space work");
+    assert_eq!(state.last_exit_code, 0);
+    assert!(host.take_out().contains("work"));
+    assert_eq!(state.scope_label(), "space:work");
+    exec_command_with_state(&mut host, &mut state, "session space ../bad");
+    assert_eq!(state.last_exit_code, 1);
+    assert!(host.take_out().contains("invalid space identifier"));
+
+    // `dns [stats|hosts|add-host <host> <ip>|flush|<hostname>]`
+    exec_command_with_state(&mut host, &mut state, "dns stats");
+    assert!(host.take_out().contains("hits=12"));
+    exec_command_with_state(&mut host, &mut state, "dns hosts");
+    assert!(host.take_out().contains("cairn.local"));
+    exec_command_with_privilege(
+        &mut host,
+        &mut state,
+        ShellPrivilege::User,
+        "dns add-host db.local 10.0.2.50",
+    );
+    assert_eq!(state.last_exit_code, 1);
+    assert!(host.take_out().contains("Ctrl+]"));
+    exec_command_with_privilege(
+        &mut host,
+        &mut state,
+        ShellPrivilege::Admin,
+        "dns add-host db.local 10.0.2.50",
+    );
+    assert_eq!(state.last_exit_code, 0);
+    assert!(host.take_out().contains("db.local -> 10.0.2.50"));
+    exec_command_with_state(&mut host, &mut state, "dns hosts");
+    assert!(host.take_out().contains("10.0.2.50  db.local"));
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, "dns flush");
+    assert_eq!(state.last_exit_code, 1);
+    assert!(host.take_out().contains("Ctrl+]"));
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::Admin, "dns flush");
+    assert_eq!(state.last_exit_code, 0);
+    assert!(host.take_out().contains("flushed"));
+    // Backwards-compatible `dns <hostname>` resolution still works!
+    exec_command_with_state(&mut host, &mut state, "dns example.com");
+    assert_eq!(state.last_exit_code, 0);
+    assert!(host.take_out().contains("93.184.216.34"));
+
+    // `dev [list|events|power]`
+    exec_command_with_state(&mut host, &mut state, "dev");
+    assert!(host.take_out().contains("00:02.0"));
+    exec_command_with_state(&mut host, &mut state, "dev events");
+    assert!(host.take_out().contains("ATTACH"));
+    exec_command_with_state(&mut host, &mut state, "dev power");
+    assert!(host.take_out().contains("temp=42C"));
+    assert_eq!(host.dev_calls, vec!["list", "events", "power"]);
+
+    // `crash [list|show <id>|clear]`
+    exec_command_with_state(&mut host, &mut state, "crash");
+    assert!(host.take_out().contains("PAGE_FAULT"));
+    exec_command_with_state(&mut host, &mut state, "crash show #3");
+    assert_eq!(state.last_exit_code, 0);
+    assert!(host.take_out().contains("crash #3"));
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, "crash clear");
+    assert_eq!(state.last_exit_code, 1);
+    assert!(host.take_out().contains("Ctrl+]"));
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::Admin, "crash clear");
+    assert_eq!(state.last_exit_code, 0);
+    assert!(host.take_out().contains("cleared"));
+    assert_eq!(host.crash_calls, vec!["list", "show:3", "clear"]);
+
+    // `help` documents all new built-ins and external programs.
+    exec_command_with_state(&mut host, &mut state, "help");
+    let help = host.take_out();
+    for verb in [
+        "use", "store", "mounts", "mount", "umount", "audit", "time", "session", "dns", "dev",
+        "crash", "ssh", "curl", "nc", "dig", "tar", "hexdump",
+    ] {
+        assert!(help.contains(verb), "help missing '{verb}'");
+    }
 }

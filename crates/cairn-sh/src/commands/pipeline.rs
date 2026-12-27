@@ -174,6 +174,9 @@ impl<H: ShellHost> ShellHost for CaptureHost<'_, H> {
     fn store_get(&mut self, name: &str) -> Result<Vec<u8>, i64> {
         self.inner.store_get(name)
     }
+    fn store_get_by_id(&mut self, id: u64) -> Result<Vec<u8>, i64> {
+        self.inner.store_get_by_id(id)
+    }
     fn store_tag_edit(
         &mut self,
         name: &str,
@@ -205,6 +208,78 @@ impl<H: ShellHost> ShellHost for CaptureHost<'_, H> {
     }
     fn ext4_rm(&mut self, path: &str) -> Result<(), i64> {
         self.inner.ext4_rm(path)
+    }
+    fn fs_list_mounts(&mut self) -> Result<String, i64> {
+        self.inner.fs_list_mounts()
+    }
+    fn fs_mount(
+        &mut self,
+        target: &str,
+        source: &str,
+        fs_kind: &str,
+        rights: &str,
+    ) -> Result<String, i64> {
+        self.inner.fs_mount(target, source, fs_kind, rights)
+    }
+    fn fs_umount(&mut self, target: &str) -> Result<(), i64> {
+        self.inner.fs_umount(target)
+    }
+    fn audit_verify(&mut self) -> Result<String, i64> {
+        self.inner.audit_verify()
+    }
+    fn audit_tail(&mut self, limit: usize) -> Result<String, i64> {
+        self.inner.audit_tail(limit)
+    }
+    fn audit_rotate(&mut self) -> Result<String, i64> {
+        self.inner.audit_rotate()
+    }
+    fn time_status(&mut self) -> Result<String, i64> {
+        self.inner.time_status()
+    }
+    fn time_set_tz(&mut self, tz_name: &str, offset_secs: i32) -> Result<String, i64> {
+        self.inner.time_set_tz(tz_name, offset_secs)
+    }
+    fn session_list(&mut self) -> Result<String, i64> {
+        self.inner.session_list()
+    }
+    fn session_who(&mut self) -> Result<String, i64> {
+        self.inner.session_who()
+    }
+    fn session_lock(&mut self) -> Result<String, i64> {
+        self.inner.session_lock()
+    }
+    fn session_set_space(&mut self, space: &str) -> Result<String, i64> {
+        self.inner.session_set_space(space)
+    }
+    fn dns_stats(&mut self) -> Result<String, i64> {
+        self.inner.dns_stats()
+    }
+    fn dns_hosts(&mut self) -> Result<String, i64> {
+        self.inner.dns_hosts()
+    }
+    fn dns_add_host(&mut self, hostname: &str, ip: [u8; 4]) -> Result<String, i64> {
+        self.inner.dns_add_host(hostname, ip)
+    }
+    fn dns_flush(&mut self) -> Result<String, i64> {
+        self.inner.dns_flush()
+    }
+    fn dev_list(&mut self) -> Result<String, i64> {
+        self.inner.dev_list()
+    }
+    fn dev_events(&mut self) -> Result<String, i64> {
+        self.inner.dev_events()
+    }
+    fn dev_power(&mut self) -> Result<String, i64> {
+        self.inner.dev_power()
+    }
+    fn crash_list(&mut self) -> Result<String, i64> {
+        self.inner.crash_list()
+    }
+    fn crash_show(&mut self, crash_id: u64) -> Result<String, i64> {
+        self.inner.crash_show(crash_id)
+    }
+    fn crash_clear(&mut self) -> Result<String, i64> {
+        self.inner.crash_clear()
     }
     fn net_info(&mut self) -> Result<crate::ShellNetInfo, i64> {
         self.inner.net_info()

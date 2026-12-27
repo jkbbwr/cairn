@@ -14,4 +14,10 @@ supervisor init tier=system {
     service usb0   elf=usb-svc    tier=system quota=8M match=pci:class:0c0330 restart=on-fault
     service hid0   elf=hid-svc    tier=system quota=4M restart=on-fault
     service fb0    elf=fb-svc     tier=system quota=32M match=pci:1af4:1050 restart=on-fault
+    service time0    elf=time-svc    tier=system quota=4M restart=on-fault
+    service log0     elf=log-svc     tier=system quota=4M restart=on-fault
+    service session0 elf=session-svc tier=system quota=4M restart=on-fault
+    service crash0   elf=crash-svc   tier=system quota=4M restart=on-fault
+    service dns0     elf=dns-svc     tier=system quota=4M restart=on-fault
+    service dev0     elf=dev-svc     tier=system quota=4M restart=on-fault
 }

@@ -374,6 +374,13 @@ pub trait ShellHost {
         Err(cairn_abi::errno::ERR_NOSYS)
     }
 
+    /// Read full payload of a `cairn-store` object by its unique `ObjId` (used for
+    /// disambiguated scoped lookups; defaults to `ERR_NOSYS` so callers fall back to `store_get`).
+    fn store_get_by_id(&mut self, id: u64) -> Result<Vec<u8>, i64> {
+        let _ = id;
+        Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
     /// Add/remove `(key, val)` tags on a named `cairn-store` object and return updated tags.
     fn store_tag_edit(
         &mut self,
@@ -439,6 +446,134 @@ pub trait ShellHost {
     fn ext4_rm(&mut self, path: &str) -> Result<(), i64> {
         let _ = path;
         Err(cairn_abi::errno::ERR_NOSYS)
+    }
+
+    // --- Declarative Mount Management (`fs-svc`) ---
+
+    /// List currently mounted filesystems from `fs-svc`.
+    fn fs_list_mounts(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Mount a filesystem at `target` from `source` with `fs_kind` (e.g. `ext4`, `fat32`,
+    /// `9p`, `tmpfs`, `auto`) and capability `rights` (e.g. `ro`, `rw`).
+    fn fs_mount(
+        &mut self,
+        target: &str,
+        source: &str,
+        fs_kind: &str,
+        rights: &str,
+    ) -> Result<String, i64> {
+        let _ = (target, source, fs_kind, rights);
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Unmount the filesystem mounted at `target`.
+    fn fs_umount(&mut self, target: &str) -> Result<(), i64> {
+        let _ = target;
+        Err(errno::ERR_NOSYS)
+    }
+
+    // --- Core System Services (`log-svc`, `time-svc`, `session-svc`, `dns-svc`, `dev-svc`, `crash-svc`) ---
+
+    /// Verify the SHA-256 hash-chained security audit trail in `log-svc`.
+    fn audit_verify(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Read the most recent `limit` audit records from `log-svc`.
+    fn audit_tail(&mut self, limit: usize) -> Result<String, i64> {
+        let _ = limit;
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Rotate the active audit log segment in `log-svc` (Admin-gated).
+    fn audit_rotate(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Query `time-svc` wall-clock offset, slew rate, discipline status, and timezone.
+    fn time_status(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Configure `time-svc` timezone name and UTC offset in seconds.
+    fn time_set_tz(&mut self, tz_name: &str, offset_secs: i32) -> Result<String, i64> {
+        let _ = (tz_name, offset_secs);
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// List active capability sessions from `session-svc`.
+    fn session_list(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Describe the current principal and active session from `session-svc`.
+    fn session_who(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Lock the current capability session via `session-svc`.
+    fn session_lock(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Switch or report the active `session-svc` default space scope.
+    fn session_set_space(&mut self, space: &str) -> Result<String, i64> {
+        let _ = space;
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Query `dns-svc` LRU cache statistics and upstream resolver configuration.
+    fn dns_stats(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// List local static host overrides managed by `dns-svc`.
+    fn dns_hosts(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Add or update a static host override (`hostname -> IPv4`) in `dns-svc`.
+    fn dns_add_host(&mut self, hostname: &str, ip: [u8; 4]) -> Result<String, i64> {
+        let _ = (hostname, ip);
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Flush the `dns-svc` LRU resolver cache.
+    fn dns_flush(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// List PCI/USB/Platform/VirtIO hardware topology from `dev-svc`.
+    fn dev_list(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Read recent hotplug attach/detach/bind events from `dev-svc`.
+    fn dev_events(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Query AC/battery/thermal/power state from `dev-svc`.
+    fn dev_power(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// List captured post-mortem crash dumps from `crash-svc`.
+    fn crash_list(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Read a detailed relative-PC crash dump by `crash_id` from `crash-svc`.
+    fn crash_show(&mut self, crash_id: u64) -> Result<String, i64> {
+        let _ = crash_id;
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Clear captured crash dumps in `crash-svc` (Admin-gated).
+    fn crash_clear(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_NOSYS)
     }
 
     // --- Networking (`cairn-net`) & Universal Service Self-Description (`SVC_OP_DESCRIBE`) ---

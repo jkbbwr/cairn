@@ -31,6 +31,13 @@ pub const KNOWN_INITRD_PROGRAMS: &[&str] = &[
     "net-svc",
     "store-svc",
     "fb-svc",
+    "fs-svc",
+    "log-svc",
+    "time-svc",
+    "session-svc",
+    "dns-svc",
+    "dev-svc",
+    "crash-svc",
     "smp-probe",
     "fault-probe",
     "ping",
@@ -38,6 +45,12 @@ pub const KNOWN_INITRD_PROGRAMS: &[&str] = &[
     "virtio-blk",
     "term",
     "linux-emu",
+    "ssh",
+    "curl",
+    "nc",
+    "dig",
+    "tar",
+    "hexdump",
 ];
 
 /// Strip an optional `.elf` suffix from an initrd binary name to obtain its command basename.

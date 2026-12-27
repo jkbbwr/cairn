@@ -4,13 +4,15 @@ use alloc::format;
 use alloc::string::String;
 use core::fmt::Write;
 
+use cairn_abi::errno;
+
 use crate::highlight::{BOLD_CYAN, BOLD_GREEN, BOLD_RED, BOLD_WHITE, DIM_GRAY, RESET};
-use crate::{ShellHost, errno_name, iommu_kind_name};
+use crate::{ShellHost, ShellPrivilege, errno_name, iommu_kind_name};
 
 use super::util_cmds::{is_fs_target, resolve_path};
 use super::{
     MAX_CAT_BYTES, ShellState, format_hex_dump, format_human_size, parse_human_size,
-    parse_u64_auto, store_cmds,
+    parse_u64_auto, store_cmds, write_admin_required,
 };
 
 /// Default bytes dumped by `hexdump`.
@@ -194,7 +196,7 @@ pub(super) fn cmd_cat<H: ShellHost>(
                     code = 1;
                 }
             }
-        } else if store_cmds::cmd_store_cat(host, &target) != 0 {
+        } else if store_cmds::cmd_store_cat(host, state, &target) != 0 {
             code = 1;
         }
     }
@@ -351,6 +353,216 @@ pub(super) fn cmd_hexdump<H: ShellHost>(
         Err(e) => {
             host.write_err(&format!(
                 "{BOLD_RED}hexdump:{RESET} '{path}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+            1
+        }
+    }
+}
+
+// --- Declarative Mount Management (`mounts`, `mount`, `umount`) ---
+
+pub(super) fn cmd_mounts<H: ShellHost>(host: &mut H, args: &[String]) -> i64 {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "{BOLD_WHITE}mounts{RESET} — list active declarative filesystem mounts served by `fs-svc`\n"
+        );
+        let _ = writeln!(out, "  {BOLD_CYAN}Usage:{RESET}  mounts");
+        let _ = writeln!(
+            out,
+            "  {BOLD_CYAN}Notes:{RESET}  Use 'mount <target> <source> [fs] [rights]' to attach and 'umount <target>' to detach."
+        );
+        host.write_str(&out);
+        return 0;
+    }
+    if !args.is_empty() {
+        host.write_err("usage: mounts [--help]\n");
+        return 1;
+    }
+
+    match host.fs_list_mounts() {
+        Ok(mut text) => {
+            if text.is_empty() {
+                host.write_str(&format!("{DIM_GRAY}(no active mounts){RESET}\n"));
+            } else {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                host.write_str(&text);
+            }
+            0
+        }
+        Err(e) if e == errno::ERR_PERM => {
+            write_admin_required(host, "mounts");
+            1
+        }
+        Err(e) => {
+            host.write_err(&format!(
+                "{BOLD_RED}mounts:{RESET} failed: {} ({e})\n",
+                errno_name(e)
+            ));
+            1
+        }
+    }
+}
+
+pub(super) fn cmd_mount<H: ShellHost>(
+    host: &mut H,
+    privilege: ShellPrivilege,
+    args: &[String],
+) -> i64 {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "{BOLD_WHITE}mount{RESET} — attach a declarative filesystem mount via `fs-svc`\n"
+        );
+        let _ = writeln!(out, "  {BOLD_CYAN}Usage:{RESET}");
+        let _ = writeln!(out, "    mount                                List active mounts (same as 'mounts')");
+        let _ = writeln!(out, "    mount <target> <source> [fs] [rights]");
+        let _ = writeln!(
+            out,
+            "  {BOLD_CYAN}Defaults:{RESET} fs=auto (ext4|fat32|9p|tmpfs), rights=rw (ro|rw)"
+        );
+        let _ = writeln!(
+            out,
+            "  {BOLD_CYAN}Examples:{RESET} mount /mnt/data virtio-blk0 ext4 rw | mount /tmp none tmpfs rw | mount /host share0 9p ro"
+        );
+        let _ = writeln!(
+            out,
+            "  {BOLD_CYAN}Notes:{RESET}    Mutating mounts requires Trusted Admin Console (press Ctrl+])."
+        );
+        host.write_str(&out);
+        return 0;
+    }
+
+    if args.is_empty() {
+        return cmd_mounts(host, &[]);
+    }
+
+    if args.len() < 2 || args.len() > 4 {
+        host.write_err("usage: mount <target> <source> [fs] [rights]\n");
+        return 1;
+    }
+
+    let target = args[0].as_str();
+    let source = args[1].as_str();
+    let fs_kind = args.get(2).map(String::as_str).unwrap_or("auto");
+    let rights = args.get(3).map(String::as_str).unwrap_or("rw");
+
+    if !target.starts_with('/') {
+        host.write_err(&format!(
+            "{BOLD_RED}mount:{RESET} target '{target}' must be an absolute path starting with '/'\n"
+        ));
+        return 1;
+    }
+    if source.is_empty() {
+        host.write_err(&format!("{BOLD_RED}mount:{RESET} source must be non-empty\n"));
+        return 1;
+    }
+    if fs_kind.is_empty()
+        || !fs_kind
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        host.write_err(&format!(
+            "{BOLD_RED}mount:{RESET} invalid filesystem kind '{fs_kind}' (expected ext4, fat32, 9p, tmpfs, or auto)\n"
+        ));
+        return 1;
+    }
+    if !matches!(rights, "ro" | "rw" | "r" | "rx" | "rwx") {
+        host.write_err(&format!(
+            "{BOLD_RED}mount:{RESET} invalid rights '{rights}' (expected ro or rw)\n"
+        ));
+        return 1;
+    }
+
+    if privilege == ShellPrivilege::User {
+        write_admin_required(host, "mount");
+        return 1;
+    }
+
+    match host.fs_mount(target, source, fs_kind, rights) {
+        Ok(mut msg) => {
+            if msg.is_empty() {
+                host.write_str(&format!(
+                    "{BOLD_GREEN}mounted{RESET} {BOLD_CYAN}{target}{RESET} from '{source}' ({fs_kind}, {rights})\n"
+                ));
+            } else {
+                if !msg.ends_with('\n') {
+                    msg.push('\n');
+                }
+                host.write_str(&msg);
+            }
+            0
+        }
+        Err(e) if e == errno::ERR_PERM => {
+            write_admin_required(host, "mount");
+            1
+        }
+        Err(e) => {
+            host.write_err(&format!(
+                "{BOLD_RED}mount:{RESET} '{target}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+            1
+        }
+    }
+}
+
+pub(super) fn cmd_umount<H: ShellHost>(
+    host: &mut H,
+    privilege: ShellPrivilege,
+    args: &[String],
+) -> i64 {
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "{BOLD_WHITE}umount{RESET} — detach a mounted filesystem via `fs-svc`\n"
+        );
+        let _ = writeln!(out, "  {BOLD_CYAN}Usage:{RESET}  umount <target>");
+        let _ = writeln!(
+            out,
+            "  {BOLD_CYAN}Notes:{RESET}  Detaching mounts requires Trusted Admin Console (press Ctrl+])."
+        );
+        host.write_str(&out);
+        return 0;
+    }
+
+    if args.len() != 1 {
+        host.write_err("usage: umount <target>\n");
+        return 1;
+    }
+    let target = args[0].as_str();
+    if !target.starts_with('/') {
+        host.write_err(&format!(
+            "{BOLD_RED}umount:{RESET} target '{target}' must be an absolute path starting with '/'\n"
+        ));
+        return 1;
+    }
+
+    if privilege == ShellPrivilege::User {
+        write_admin_required(host, "umount");
+        return 1;
+    }
+
+    match host.fs_umount(target) {
+        Ok(()) => {
+            host.write_str(&format!(
+                "{BOLD_GREEN}unmounted{RESET} {BOLD_CYAN}{target}{RESET}\n"
+            ));
+            0
+        }
+        Err(e) if e == errno::ERR_PERM => {
+            write_admin_required(host, "umount");
+            1
+        }
+        Err(e) => {
+            host.write_err(&format!(
+                "{BOLD_RED}umount:{RESET} '{target}' failed: {} ({e})\n",
                 errno_name(e)
             ));
             1

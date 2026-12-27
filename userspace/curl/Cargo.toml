@@ -1,0 +1,13 @@
+[package]
+name = "cairn-curl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "curl"
+path = "src/main.rs"
+
+[dependencies]
+cairn.workspace = true
+cairn-net.workspace = true

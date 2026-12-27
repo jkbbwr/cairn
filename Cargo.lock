@@ -76,6 +76,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-curl"
+version = "0.1.0"
+dependencies = [
+ "cairn",
+ "cairn-net",
+]
+
+[[package]]
 name = "cairn-dev-svc"
 version = "0.1.0"
 dependencies = [
@@ -83,6 +91,14 @@ dependencies = [
  "cairn-rt",
  "cairn-std",
  "cairn-svc",
+]
+
+[[package]]
+name = "cairn-dig"
+version = "0.1.0"
+dependencies = [
+ "cairn",
+ "cairn-net",
 ]
 
 [[package]]
@@ -165,6 +181,13 @@ dependencies = [
  "cairn-abi",
  "cairn-rt",
  "cairn-virtio",
+]
+
+[[package]]
+name = "cairn-hexdump"
+version = "0.1.0"
+dependencies = [
+ "cairn",
 ]
 
 [[package]]
@@ -266,6 +289,14 @@ dependencies = [
 [[package]]
 name = "cairn-macros"
 version = "0.1.0"
+
+[[package]]
+name = "cairn-nc"
+version = "0.1.0"
+dependencies = [
+ "cairn",
+ "cairn-net",
+]
 
 [[package]]
 name = "cairn-net"
@@ -381,6 +412,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-ssh-bin"
+version = "0.1.0"
+dependencies = [
+ "cairn",
+ "cairn-crypto",
+ "cairn-ssh",
+]
+
+[[package]]
 name = "cairn-sshd"
 version = "0.1.0"
 dependencies = [
@@ -447,6 +487,13 @@ dependencies = [
  "cairn-rt",
  "cairn-std",
  "cairn-svc",
+]
+
+[[package]]
+name = "cairn-tar"
+version = "0.1.0"
+dependencies = [
+ "cairn",
 ]
 
 [[package]]

@@ -156,8 +156,35 @@ Comprehensive backlog compiled from our full codebase audit (kernel, drivers, se
 
 ---
 
-## Long-Term — Custom Rust Native Target (`*-unknown-cairn`)
+## Wave 9 — Pure Endpoint IPC, System Service Suite, Scoped Store & High-Level Userland (Completed!)
 
+### Capability-Pure IPC & Network Scaling
+- [x] **Eliminate static `IPC_GROUP` → Capability `Endpoint` IPC**: removed all ambient numeric `IPC_GROUP` IDs across kernel, ABI, runtime, `broker-svc`, `init`, and all services (`0` remaining matches); `OP_ENDPOINT_CREATE`, `OP_RING_CREATE`, `OP_DOMAIN_CREATE`, `OP_RING_TAP_*`, and `OP_CAP_REVOKE` operate exclusively on transferable `CapKind::CapEndpoint` capabilities.
+- [x] **Multi-VCore `net-svc` (`VIRTIO_NET_F_MQ`), Attenuated `NetPolicy` & Full Dual-Stack IPv6**: VirtIO-net multiqueue (`receiveq1..N`/`transmitq1..N` + `controlq`), auxiliary VCore packet workers via `split_queues()`, monotonic per-client `NetPolicy` port/CIDR/protocol attenuation, and full IPv6 TCP/UDP/NDP/SLAAC/DNS AAAA/bracketed-URL HTTP/HTTPS support.
+
+### Scoped Pathless `cairn-store`, Isolated `fs-svc` & Core System Services
+- [x] **Pathless Scoped `cairn-store` (`(owner, space, kind, name)` + Open `kind` + Unspoofable Auto-KVs)**: non-unique human `name` labels with ambiguity reporting (`ERR_AMBIGUOUS`), `space` grouping tag, open `kind` vocabulary + magic-byte sniffer + policy-bearing OS kinds (`config`, `secret`, `audit`, `bin`, `pkg`), and unspoofable `owner`/`created_ns`/`updated_ns`/`sha256`/`tier`/`sealed` stamping in `store-svc`.
+- [x] **Isolated `fs-svc` (`cairn.fs.v1`) + FAT32 + VirtIO-9p (`9P2000.L`) + `DirCap` + `mounts.conf`**: moved filesystem hosting (`ext4`, read/write VFAT `FAT32`, QEMU `9P2000.L` host-share via `CAIRN_HOST_SHARE_DIR`, and `TmpFs`) out of `init` into `fs-svc` behind cascading `DirCap` path confinement and declarative `mounts.conf`.
+- [x] **6 New Core System Services**: implemented, wired into `boot.tree` & `init` supervision, and live-tested in 3-arch QEMU CI (`28/28 PASS`):
+  - `time-svc` (`cairn.time.v1`: RFC 5905 NTP offset/delay, smooth slew vs step, timezone metadata)
+  - `log-svc` (`cairn.log.v1`: structured logs + SHA-256 hash-chained tamper-evident audit trail & rotation)
+  - `session-svc` (`cairn.session.v1`: non-Unix capability principals, idle auto-lock, monotonic cap attenuation, `space` scoping)
+  - `crash-svc` (`cairn.crash.v1`: post-mortem relative-PC backtraces + `FlightRecorder` tail capture)
+  - `dns-svc` (`cairn.dns.v1`: bounded LRU TTL cache, local hosts overrides, RFC 7858 DoT framing, `.local` mDNS)
+  - `dev-svc` (`cairn.dev.v1`: PCI/USB hotplug topology, wildcard/class driver matching, power/thermal alerts)
+- [x] **Live QEMU Integration of `vault-svc`, `pty-svc`, `usb-svc`, `hid-svc` & `sshd` PIE**: wired all into `boot.tree`, `initrd.tar`, and 3-arch `-device qemu-xhci -device usb-kbd -device usb-tablet` CI tests (`28/28 PASS`).
+
+### Everyday Native CLI Tools & Shell UX
+- [x] **Native `#![no_std]` SSH-2 Client (`userspace/ssh/`)**: full sans-I/O `SshClient` (`curve25519-sha256`, `ssh-ed25519` TOFU/pinned host-key verification, `chacha20-poly1305` / `aes256-gcm`, Ed25519 pubkey auth, PTY/exec channels) tested end-to-end against `SshServer`.
+- [x] **Everyday Native L0 CLI Tools**: `curl` (HTTP/HTTPS/IPv6/chunked/redirects), `nc` (TCP/UDP client/listen/probe), `dig` (`A`/`AAAA`/`@server`/`+tcp`/`+short`), `tar` (ustar create/extract/list with traversal protection), and `hexdump` (`-C` canonical hex+ASCII with `*` dedup), all wired with least-privilege `ProcCaps`.
+- [x] **Pathless Multi-Tag Shell UX (`cairn-sh`)**: `use space=<name> [kind=<k> ...]` + `+key=val`/`-key`/`use clear` active tag scope with prompt badge & automatic `store` filtering/stamping, `mounts`/`mount`/`umount`, and `audit`/`time`/`session`/`dns`/`dev`/`crash` commands.
+
+---
+
+## Deferred / Long-Term Backlog
+
+- [ ] **TPM 2.0 Service (`tpm-svc`)**: architecture & `swtpm` CI plan complete in [docs/tpm.md](tpm.md) — implementation deferred until requested.
 - [x] **Tier 1 — Custom Target JSON (`targets/{aarch64,x86_64,riscv64gc}-unknown-cairn.json` + `targets/README.md`)**:
   - Baked `os: "cairn"`, `relocation-model: "pic"`, `position-independent-executables: true`, Cairn linker scripts, and baseline SIMD/FP features into all 3 target specs.
 - [ ] **Tier 2 — Native Rust `std` Port (`library/std/src/sys/pal/cairn/`)**: *(upstream / `rustc` fork milestone; all Cairn kernel & runtime prerequisites — `OP_FUTEX`, `OP_RANDOM`, `ClockVdsoPage`, `OP_VCORE_CREATE`, `cairn::std::*` — are now in place!)*
+- [ ] **Additional Bare-Metal Drivers**: EFI GOP / SimpleFB display fallback, AHCI/SATA, SDHCI/eMMC, Intel `e1000e`/`igc` NICs, and `audio-svc` (VirtIO-snd).

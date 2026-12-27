@@ -60,6 +60,7 @@ pub mod disconnect {
     pub const MAC_ERROR: u32 = 5;
     pub const SERVICE_NOT_AVAILABLE: u32 = 7;
     pub const PROTOCOL_VERSION_NOT_SUPPORTED: u32 = 8;
+    pub const HOST_KEY_NOT_VERIFIABLE: u32 = 9;
     pub const BY_APPLICATION: u32 = 11;
     pub const TOO_MANY_CONNECTIONS: u32 = 12;
     pub const NO_MORE_AUTH_METHODS_AVAILABLE: u32 = 14;
@@ -95,6 +96,10 @@ pub enum SshError {
     InvalidPacket,
     /// Unexpected message received for the current protocol state.
     ProtocolError(&'static str),
+    /// Server host key was rejected by the client's `HostKeyPolicy` (possible MITM).
+    HostKeyRejected,
+    /// User authentication failed (rejected by server).
+    AuthFailed,
     /// Referenced channel ID does not exist.
     UnknownChannel(u32),
     /// Peer disconnected or session already closed.
@@ -112,6 +117,8 @@ impl fmt::Display for SshError {
             Self::BadMac => f.write_str("SSH AEAD MAC verification failed"),
             Self::InvalidPacket => f.write_str("invalid SSH binary packet"),
             Self::ProtocolError(msg) => write!(f, "SSH protocol error: {msg}"),
+            Self::HostKeyRejected => f.write_str("server host key rejected"),
+            Self::AuthFailed => f.write_str("SSH user authentication failed"),
             Self::UnknownChannel(id) => write!(f, "unknown SSH channel {id}"),
             Self::Disconnected => f.write_str("SSH session disconnected"),
         }
@@ -371,6 +378,47 @@ pub fn parse_version_banner(buf: &[u8]) -> Result<Option<(String, usize)>, SshEr
         return Err(SshError::UnsupportedVersion);
     }
     Ok(Some((String::from(text), consumed)))
+}
+
+/// Parses a server SSH-2 protocol version exchange banner from `buf` (RFC 4253 §4.2).
+///
+/// Unlike [`parse_version_banner`], permits up to 32 pre-banner identification lines that do
+/// not begin with `"SSH-"` before the server's `SSH-2.0-...` line, per RFC 4253 §4.2.
+pub fn parse_server_version_banner(buf: &[u8]) -> Result<Option<(String, usize)>, SshError> {
+    const MAX_PRE_BANNER_LINES: usize = 32;
+    let mut offset = 0usize;
+    let mut lines = 0usize;
+
+    loop {
+        let rest = &buf[offset..];
+        let Some(lf_pos) = rest.iter().position(|&b| b == b'\n') else {
+            if rest.len() > MAX_BANNER_LEN {
+                return Err(SshError::UnsupportedVersion);
+            }
+            return Ok(None);
+        };
+        let line_consumed = lf_pos + 1;
+        if line_consumed > MAX_BANNER_LEN {
+            return Err(SshError::UnsupportedVersion);
+        }
+        let line = if lf_pos > 0 && rest[lf_pos - 1] == b'\r' {
+            &rest[..lf_pos - 1]
+        } else {
+            &rest[..lf_pos]
+        };
+        if line.starts_with(b"SSH-") {
+            let text = core::str::from_utf8(line).map_err(|_| SshError::UnsupportedVersion)?;
+            if !text.starts_with("SSH-2.0-") && !text.starts_with("SSH-1.99-") {
+                return Err(SshError::UnsupportedVersion);
+            }
+            return Ok(Some((String::from(text), offset + line_consumed)));
+        }
+        offset += line_consumed;
+        lines += 1;
+        if lines > MAX_PRE_BANNER_LINES {
+            return Err(SshError::UnsupportedVersion);
+        }
+    }
 }
 
 /// Encodes an Ed25519 public key into the RFC 8709 §4 SSH public key blob:

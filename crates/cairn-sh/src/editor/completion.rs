@@ -20,6 +20,13 @@ const DEFAULT_INITRD_BINS: &[&str] = &[
     "net-svc",
     "store-svc",
     "fb-svc",
+    "fs-svc",
+    "log-svc",
+    "time-svc",
+    "session-svc",
+    "dns-svc",
+    "dev-svc",
+    "crash-svc",
     "smp-probe",
     "fault-probe",
     "ping",
@@ -28,6 +35,9 @@ const DEFAULT_INITRD_BINS: &[&str] = &[
     "term",
     "linux-emu",
 ];
+
+/// Well-known standalone external userspace tools always offered in command-position Tab completion.
+const EXTERNAL_TOOL_PROGRAMS: &[&str] = &["ssh", "curl", "nc", "dig", "tar", "hexdump"];
 
 /// Default mounted filesystem paths offered for `ls`, `cat`, `cd`, `use`, and `hexdump` completion.
 const DEFAULT_FS_PATHS: &[&str] = &["/", "/boot", "/boot/limine", "/EFI", "/ext4"];
@@ -84,6 +94,9 @@ impl LineEditor {
         } else if tok_idx == 0 {
             for &c in KNOWN_COMMANDS {
                 pool.push(c.to_string());
+            }
+            for &ext in EXTERNAL_TOOL_PROGRAMS {
+                pool.push(ext.to_string());
             }
             for a in &ctx.shell_aliases {
                 pool.push(a.clone());
@@ -234,9 +247,100 @@ impl LineEditor {
                     for t in &ctx.store_tags {
                         pool.push(t.clone());
                     }
-                    pool.push("clear".to_string());
+                    for &kw in &["clear", "unset", "space=", "kind=", "owner=", "--help"] {
+                        pool.push(kw.to_string());
+                    }
                     for &p in DEFAULT_FS_PATHS {
                         pool.push(p.to_string());
+                    }
+                }
+                "store" => {
+                    if tok_idx == 1 {
+                        for &sub in &[
+                            "find", "ls", "put", "get", "append", "tag", "seal", "unseal", "rm",
+                            "snap", "rollback", "--help",
+                        ] {
+                            pool.push(sub.to_string());
+                        }
+                    } else if matches!(prev_tok, "find" | "ls") {
+                        for t in &ctx.store_tags {
+                            pool.push(t.clone());
+                        }
+                        for &f in &["--global", "--raw", "-a", "--tags"] {
+                            pool.push(f.to_string());
+                        }
+                    } else if tok_idx == 2 {
+                        for obj in &ctx.store_objects {
+                            pool.push(obj.clone());
+                        }
+                    }
+                }
+                "mounts" => {
+                    if tok_idx == 1 {
+                        pool.push("--help".to_string());
+                    }
+                }
+                "mount" => {
+                    if tok_idx == 1 {
+                        for &p in &["/mnt", "/tmp", "/ext4", "/boot", "--help"] {
+                            pool.push(p.to_string());
+                        }
+                    } else if tok_idx == 3 {
+                        for &fs in &["ext4", "fat32", "9p", "tmpfs", "auto"] {
+                            pool.push(fs.to_string());
+                        }
+                    } else if tok_idx == 4 {
+                        pool.push("ro".to_string());
+                        pool.push("rw".to_string());
+                    }
+                }
+                "umount" => {
+                    if tok_idx == 1 {
+                        for &p in &["/mnt", "/tmp", "/ext4", "/boot", "--help"] {
+                            pool.push(p.to_string());
+                        }
+                    }
+                }
+                "audit" => {
+                    if tok_idx == 1 {
+                        for &sub in &["verify", "tail", "rotate", "--help"] {
+                            pool.push(sub.to_string());
+                        }
+                    }
+                }
+                "time" => {
+                    if tok_idx == 1 {
+                        for &sub in &["status", "tz", "--help"] {
+                            pool.push(sub.to_string());
+                        }
+                    }
+                }
+                "session" => {
+                    if tok_idx == 1 {
+                        for &sub in &["list", "who", "lock", "space", "--help"] {
+                            pool.push(sub.to_string());
+                        }
+                    }
+                }
+                "dns" => {
+                    if tok_idx == 1 {
+                        for &sub in &["stats", "hosts", "add-host", "flush", "--help"] {
+                            pool.push(sub.to_string());
+                        }
+                    }
+                }
+                "dev" => {
+                    if tok_idx == 1 {
+                        for &sub in &["list", "events", "power", "--help"] {
+                            pool.push(sub.to_string());
+                        }
+                    }
+                }
+                "crash" => {
+                    if tok_idx == 1 {
+                        for &sub in &["list", "show", "clear", "--help"] {
+                            pool.push(sub.to_string());
+                        }
                     }
                 }
                 "cat" | "less" | "stat" | "diff" | "cp" | "mv" | "sort" | "uniq" | "cut"

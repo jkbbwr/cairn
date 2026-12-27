@@ -22,6 +22,7 @@ extern crate std;
 
 pub mod auth;
 pub mod channel;
+pub mod client;
 pub mod kex;
 pub mod transport;
 pub mod wire;
@@ -34,6 +35,7 @@ use cairn_crypto::Sha256;
 
 pub use auth::{AuthorizedKey, AuthorizedKeys, parse_authorized_key_line};
 pub use channel::{CHANNEL_MAX_PACKET_SIZE, ChannelEvent, ChannelState, INITIAL_WINDOW_SIZE};
+pub use client::{ClientAuth, HostKeyPolicy, SshClient, SshClientConfig, SshClientEvent};
 pub use kex::{CipherAlgorithm, HostKey};
 pub use transport::{CipherState, PacketCodec};
 pub use wire::{
