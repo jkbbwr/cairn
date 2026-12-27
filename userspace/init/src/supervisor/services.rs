@@ -5,11 +5,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
+use cairn_fs::DirRights;
 use cairn_sh::{BootNode, SAK_BYTE, ShellHost, parse_boot_tree};
 use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes};
 use cairn_svc::fb::{
     FB_SVC_PROTOCOL, FbDomainRecord, FbServiceClient, MAX_FB_CLIENTS, fb_spawn_app,
 };
+use cairn_svc::fs::{FS_SVC_PROTOCOL, FsServiceClient};
 use cairn_svc::pty::{PTY_SVC_PROTOCOL, PtyClient};
 use cairn_svc::store_svc::StoreServiceClient;
 use cairn_svc::usb::{USB_CLASS_MASK_HID, USB_SVC_PROTOCOL, UsbServiceClient, usb_op};
@@ -30,13 +32,13 @@ use super::rings::{
 use super::{DEFAULT_MAX_SUPERVISED_RESTARTS, RestartPolicy, TrackedDomain};
 use crate::sh_host::{FbChannelMeta, InitShellHost};
 use crate::{
-    BROKER_RING_VA, CAP_FB_SVC_QUOTA, CAP_HID_SVC_QUOTA, CAP_PTY_SVC_QUOTA,
+    BROKER_RING_VA, CAP_FB_SVC_QUOTA, CAP_FS_SVC_QUOTA, CAP_HID_SVC_QUOTA, CAP_PTY_SVC_QUOTA,
     CAP_SHELL_BROKER_QUOTA, CAP_SHELL_NET_QUOTA, CAP_SHELL_STORE_QUOTA, CAP_SHELL_TTY_QUOTA,
     CAP_USB_SVC_QUOTA, CAP_VAULT_SVC_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, FAIL_MARKER_MASK,
-    FAIL_MARKER_PREFIX, FB_CLIENT_STAGING_VA, FB_SVC_RING_VA, MAX_PCI_DEVICES, NET_SVC_RING_VA,
-    PTY_SVC_RING_VA, RING_CREATE_FLAG_RESET, SHELL_TELEMETRY_SCRATCH_VA, STORE_SVC_RING_VA,
-    SUCCESS_MARKER_MASK, SUCCESS_MARKER_PREFIX, TTY_SVC_RING_VA, USB_SVC_RING_VA,
-    VAULT_SVC_RING_VA, bump_ud, proportional_child_quota, submit_checked,
+    FAIL_MARKER_PREFIX, FB_CLIENT_STAGING_VA, FB_SVC_RING_VA, FS_SVC_RING_VA, MAX_PCI_DEVICES,
+    NET_SVC_RING_VA, PTY_SVC_RING_VA, RING_CREATE_FLAG_RESET, SHELL_TELEMETRY_SCRATCH_VA,
+    STORE_SVC_RING_VA, SUCCESS_MARKER_MASK, SUCCESS_MARKER_PREFIX, TTY_SVC_RING_VA,
+    USB_SVC_RING_VA, VAULT_SVC_RING_VA, bump_ud, proportional_child_quota, submit_checked,
 };
 
 const VIRTIO_PCI_VENDOR: u16 = 0x1AF4;
@@ -228,11 +230,18 @@ impl InitShellHost {
             .find(|d| d.alias == "hid0")
             .map(|d| d.domain_id)
             .unwrap_or(0);
+        let fs_dom_id = self
+            .tracked
+            .iter()
+            .find(|d| d.alias == "fs0" || d.alias == "fs-svc")
+            .map(|d| d.domain_id)
+            .unwrap_or(0);
         if let Some((broker, _, _)) = self.broker.as_mut() {
             let init_dom_id = self.boot.domain_id;
             let broker_ep_id = self.broker_ep.map(|(_, id)| id).unwrap_or(0);
             let tty_ep_id = self.tty_ep.map(|(_, id)| id).unwrap_or(0);
             let store_ep_id = self.store_ep.map(|(_, id)| id).unwrap_or(0);
+            let fs_ep_id = self.fs_ep.map(|(_, id)| id).unwrap_or(0);
             let net_ep_id = self.net_ep.map(|(_, id)| id).unwrap_or(0);
             let vault_ep_id = self.vault_ep.map(|(_, id)| id).unwrap_or(0);
             let pty_ep_id = self.pty_ep.map(|(_, id)| id).unwrap_or(0);
@@ -282,6 +291,17 @@ impl InitShellHost {
                         1,
                     ),
                     TrustTier::System,
+                ),
+                (
+                    BrokerRecord::new(
+                        "fs0",
+                        FS_SVC_PROTOCOL,
+                        if fs_dom_id != 0 { fs_ep_id } else { 0 },
+                        fs_dom_id,
+                        TrustTier::System as u8,
+                        if fs_dom_id != 0 { 1 } else { 0 },
+                    ),
+                    TrustTier::User,
                 ),
                 (
                     BrokerRecord::new(
@@ -565,6 +585,87 @@ impl InitShellHost {
         let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
         let sys = self.sys.as_mut().expect("SystemRing missing");
         unmap_peer_ring(sys, &mut self.next_ud, STORE_SVC_RING_VA);
+        None
+    }
+
+    pub(super) fn spawn_fs_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
+        let elf_bytes = self.find_archive_elf("fs-svc")?;
+        let attach_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            create_producer_ring(sys, &mut self.next_ud, FS_SVC_RING_VA)
+        };
+        let (prod, slab, db_cap, ep_cap, ep_id) = attach_res.ok()?;
+        let ud_qs = self.alloc_ud();
+        if self
+            .submit(sqe_quota_split(
+                CapId::SELF_QUOTA,
+                quota_bytes,
+                CAP_FS_SVC_QUOTA,
+                ud_qs,
+            ))
+            .is_err()
+        {
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+            let ud_db = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut self.next_ud, FS_SVC_RING_VA);
+            return None;
+        }
+        let cfg = SpawnConfig {
+            quota_cap: CAP_FS_SVC_QUOTA,
+            trust_tier: TrustTier::System,
+            endpoint_cap: ep_cap,
+            role: spawn_role::IPC_CONSUMER,
+            loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
+        };
+        let spawn_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+        };
+        if let Ok((dom_cap, dom_id)) = spawn_res {
+            let mut client = FsServiceClient::new(prod, slab, db_cap);
+            let root_cap_res = {
+                let mut desc = [0u8; 512];
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                client
+                    .describe(sys, &mut desc)
+                    .and_then(|_| client.mint_dir_cap(sys, "/", DirRights::ALL))
+            };
+            if let Ok(root_dir_cap) = root_cap_res {
+                // Optionally apply any persisted `mounts.conf` stored in `store-svc`.
+                if let Some((store_svc, _, _)) = self.store_svc.as_mut() {
+                    let mut conf_buf = alloc::vec![0u8; 4096];
+                    let sys = self.sys.as_mut().expect("SystemRing missing");
+                    if let Ok(n) = store_svc.get(sys, "mounts.conf", &mut conf_buf)
+                        && let Ok(conf_str) = core::str::from_utf8(&conf_buf[..n])
+                    {
+                        let _ = client.load_mounts_conf(sys, conf_str);
+                    }
+                }
+                self.fs_svc = Some((client, dom_cap, db_cap, root_dir_cap));
+                self.fs_ep = Some((ep_cap, ep_id));
+                return Some((dom_cap, dom_id));
+            }
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = client.sync(sys, 0);
+            let _ = client.shutdown_service(sys);
+            let ud_d = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
+        }
+        let ud_q = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(
+            CAP_FS_SVC_QUOTA,
+            sqe_flags::FORCE_CASCADE,
+            ud_q,
+        ));
+        let ud_ep = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+        let ud_db = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+        let sys = self.sys.as_mut().expect("SystemRing missing");
+        unmap_peer_ring(sys, &mut self.next_ud, FS_SVC_RING_VA);
         None
     }
 
@@ -1656,6 +1757,29 @@ impl InitShellHost {
             }
         }
 
+        // 3b. Autostart out-of-process fs-svc (`cairn.fs.v1`) for capability-attenuated VFS mounts.
+        if self.fs_svc.is_none() && self.ext4.is_none() {
+            let (policy, quota_bytes) =
+                self.boot_tree_service_policy(&["fs0", "fs-svc"], RestartPolicy::OnFault);
+            if let Some((dom_cap, dom_id)) = self.spawn_fs_svc_instance(quota_bytes) {
+                self.tracked.push(TrackedDomain {
+                    alias: String::from("fs0"),
+                    cap_id: dom_cap,
+                    domain_id: dom_id,
+                    trust_tier: TrustTier::System,
+                    quota_cap: Some(CAP_FS_SVC_QUOTA),
+                    launch_env: Vec::new(),
+                    elf_name: Some(String::from("fs-svc")),
+                    quota_bytes,
+                    restart_policy: policy,
+                    restarts: 0,
+                    max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
+                    lifecycle_mailbox_va: 0,
+                    doorbell_cap: None,
+                });
+            }
+        }
+
         // 4. Autostart out-of-process net-svc (`cairn.net.v1`).
         if self.net_svc.is_none() && self.net.is_none() {
             let (policy, quota_bytes) =
@@ -1891,6 +2015,31 @@ impl InitShellHost {
             ));
             let sys = self.sys.as_mut().expect("SystemRing missing");
             unmap_peer_ring(sys, &mut self.next_ud, FB_SVC_RING_VA);
+            self.tracked.retain(|d| d.cap_id != dom_cap);
+        }
+
+        if let Some((mut fs_svc, dom_cap, db_cap, _root_cap)) = self.fs_svc.take() {
+            {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = fs_svc.sync(sys, 0);
+                let _ = fs_svc.shutdown_service(sys);
+            }
+            let ud_d = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
+            if let Some((ep_cap, _)) = self.fs_ep.take() {
+                let ud_ep = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
+            }
+            let ud_db = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+            let ud_q = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(
+                CAP_FS_SVC_QUOTA,
+                sqe_flags::FORCE_CASCADE,
+                ud_q,
+            ));
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut self.next_ud, FS_SVC_RING_VA);
             self.tracked.retain(|d| d.cap_id != dom_cap);
         }
 

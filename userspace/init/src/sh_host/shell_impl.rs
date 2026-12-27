@@ -23,8 +23,8 @@ use crate::supervisor::{
 };
 use crate::tests::run_all_tests;
 use crate::{
-    BROKER_RING_VA, FB_SVC_RING_VA, INPUT_POLL_SLICE_NS, NET_SVC_RING_VA, STORE_SVC_RING_VA,
-    TTY_SVC_RING_VA,
+    BROKER_RING_VA, FB_SVC_RING_VA, FS_SVC_RING_VA, INPUT_POLL_SLICE_NS, NET_SVC_RING_VA,
+    STORE_SVC_RING_VA, TTY_SVC_RING_VA,
 };
 
 impl InitShellHost {
@@ -54,10 +54,11 @@ impl InitShellHost {
             self.teardown_bg_job(job, true);
         }
 
-        let core_caps: [Option<CapId>; 5] = [
+        let core_caps: [Option<CapId>; 6] = [
             self.broker.as_ref().map(|(_, c, _)| *c),
             self.tty.as_ref().map(|(_, c, _)| *c),
             self.store_svc.as_ref().map(|(_, c, _)| *c),
+            self.fs_svc.as_ref().map(|(_, c, _, _)| *c),
             self.net_svc.as_ref().map(|(_, c, _)| *c),
             self.fb_svc.as_ref().map(|(_, c, _, _)| *c),
         ];
@@ -324,6 +325,16 @@ impl ShellHost for InitShellHost {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = store_svc.shutdown_service(sys);
             extra_db_unmap = Some((db, STORE_SVC_RING_VA, ep));
+        } else if let Some((_, fs_dom, fs_db, _)) = &self.fs_svc
+            && *fs_dom == cap_id
+        {
+            let db = *fs_db;
+            let ep = self.fs_ep.take().map(|(c, _)| c);
+            let (mut fs_svc, _, _, _) = self.fs_svc.take().expect("fs_svc missing");
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = fs_svc.sync(sys, 0);
+            let _ = fs_svc.shutdown_service(sys);
+            extra_db_unmap = Some((db, FS_SVC_RING_VA, ep));
         } else if let Some((_, net_dom, net_db)) = &self.net_svc
             && *net_dom == cap_id
         {

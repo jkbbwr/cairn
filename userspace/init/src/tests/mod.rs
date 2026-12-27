@@ -1,7 +1,7 @@
-//! CI integration test suite (26 tests) split into cohesive submodules:
+//! CI integration test suite (27 tests) split into cohesive submodules:
 //! - [`core`]: kernel primitives, capabilities, IPC, faults, SMP/FPU/TLS, slab/QSBR/VA hardening, IRQ/kmsg/logd
 //! - [`storage`]: PCIe/IOMMU VirtIO-blk, FAT, ext4, `cairn-store`, POSIX shim, `blk-svc`, VirtIO-net
-//! - [`services`]: `boot.tree` supervisor, `broker-svc`, standalone ELFs, `edit`/`store`, multi-language ELFs, MicroPython & `sh` SAK, `vault-svc`/`pty-svc`/`usb-svc`/`hid-svc` & TLS/SSH smoke checks
+//! - [`services`]: `boot.tree` supervisor, `broker-svc`, standalone ELFs, `edit`/`store`, multi-language ELFs, MicroPython & `sh` SAK, `vault-svc`/`pty-svc`/`usb-svc`/`hid-svc` & TLS/SSH, isolated `fs-svc` (`DirCap` + `mounts.conf`)
 
 mod core;
 mod services;
@@ -151,6 +151,9 @@ pub(crate) fn run_all_tests(suite: &mut TestSuite, archive: TarArchive<'_>) {
     });
     suite.run("vault_pty_usb_hid_and_tls_services", |ctx| {
         services::test_vault_pty_usb_hid_and_tls_services(ctx, archive)
+    });
+    suite.run("isolated_fs_svc_dircap_and_mounts_conf", |ctx| {
+        services::test_isolated_fs_svc_dircap_and_mounts_conf(ctx, archive)
     });
 }
 

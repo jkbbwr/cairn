@@ -59,6 +59,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-crash-svc"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-std",
+ "cairn-svc",
+]
+
+[[package]]
 name = "cairn-crypto"
 version = "0.1.0"
 dependencies = [
@@ -66,10 +76,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-dev-svc"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-std",
+ "cairn-svc",
+]
+
+[[package]]
 name = "cairn-dmesg"
 version = "0.1.0"
 dependencies = [
  "cairn",
+]
+
+[[package]]
+name = "cairn-dns-svc"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-std",
+ "cairn-svc",
 ]
 
 [[package]]
@@ -217,6 +247,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-log-svc"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-std",
+ "cairn-svc",
+]
+
+[[package]]
 name = "cairn-lspci"
 version = "0.1.0"
 dependencies = [
@@ -295,6 +335,16 @@ name = "cairn-rt"
 version = "0.1.0"
 dependencies = [
  "cairn-abi",
+]
+
+[[package]]
+name = "cairn-session-svc"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-std",
+ "cairn-svc",
 ]
 
 [[package]]
@@ -416,6 +466,16 @@ version = "0.1.0"
 dependencies = [
  "cairn-abi",
  "cairn-rt",
+]
+
+[[package]]
+name = "cairn-time-svc"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-rt",
+ "cairn-std",
+ "cairn-svc",
 ]
 
 [[package]]

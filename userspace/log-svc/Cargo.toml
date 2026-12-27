@@ -1,0 +1,15 @@
+[package]
+name = "cairn-log-svc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "log-svc"
+path = "src/main.rs"
+
+[dependencies]
+cairn-abi.workspace = true
+cairn-rt.workspace = true
+cairn-std.workspace = true
+cairn-svc.workspace = true

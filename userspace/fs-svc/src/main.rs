@@ -73,8 +73,8 @@ const FAIL_MARKER_BASE: u64 = 0xDEAD_BEEF_0000_0F00;
 /// Optional storage and host-share devices are probed without failing if absent.
 const DEFAULT_MOUNTS_CONF: &str = "\
 # Cairn fs-svc default mount configuration
-mount /ext4  from=blk0    fs=ext4   rights=rw  optional=true
-mount /fat   from=blk1    fs=fat32  rights=rw  optional=true
+mount /fat   from=blk0    fs=fat32  rights=rw  optional=true
+mount /ext4  from=blk1    fs=ext4   rights=rw  optional=true
 mount /host  from=9p:host fs=9p     rights=rw  optional=true
 ";
 

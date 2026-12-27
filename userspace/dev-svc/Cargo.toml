@@ -1,0 +1,15 @@
+[package]
+name = "cairn-dev-svc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dev-svc"
+path = "src/main.rs"
+
+[dependencies]
+cairn-abi.workspace = true
+cairn-rt.workspace = true
+cairn-std.workspace = true
+cairn-svc.workspace = true

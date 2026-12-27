@@ -6,20 +6,21 @@ mod net_ops;
 mod rpc_server;
 mod sak;
 mod shell_impl;
-mod storage_ops;
+pub(crate) mod storage_ops;
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use cairn_ext4::Ext4Volume;
-use cairn_fs::{FatVolume, VirtioBlkDriver, VirtioRngDriver};
+use cairn_fs::{DirRights, FatVolume, VirtioBlkDriver, VirtioRngDriver};
 use cairn_net::{NetStack, VirtioNetDriver};
 use cairn_rt::{InflightSlotSet, RingConsumer};
 use cairn_sh::ShellHost;
 use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, TarArchive, spawn_elf_from_bytes};
 use cairn_store::CairnStore;
 use cairn_svc::fb::FbServiceClient;
+use cairn_svc::fs::FsServiceClient;
 use cairn_svc::proc::EXIT_INTERRUPTED;
 use cairn_svc::pty::PtyClient;
 use cairn_svc::store_svc::StoreServiceClient;
@@ -121,6 +122,7 @@ pub(crate) struct BackgroundJob {
     pub(crate) slab: SlabView,
     pub(crate) inflight: InflightSlotSet,
     pub(crate) caps: ProcCaps,
+    pub(crate) fs_dir_cap: Option<u32>,
     pub(crate) allow_sys_ops: bool,
     pub(crate) exit_code: i64,
     pub(crate) archive_elf: Option<&'static [u8]>,
@@ -153,6 +155,8 @@ pub(crate) struct InitShellHost {
     pub(crate) tty_ep: Option<(CapId, u32)>,
     pub(crate) store_svc: Option<(StoreServiceClient, CapId, CapId)>,
     pub(crate) store_ep: Option<(CapId, u32)>,
+    pub(crate) fs_svc: Option<(FsServiceClient, CapId, CapId, u32)>,
+    pub(crate) fs_ep: Option<(CapId, u32)>,
     pub(crate) net_svc: Option<(NetServiceClient, CapId, CapId)>,
     pub(crate) net_ep: Option<(CapId, u32)>,
     pub(crate) vault_svc: Option<(VaultClient, CapId, CapId)>,
@@ -217,6 +221,8 @@ impl InitShellHost {
             tty_ep: None,
             store_svc: None,
             store_ep: None,
+            fs_svc: None,
+            fs_ep: None,
             net_svc: None,
             net_ep: None,
             vault_svc: None,
@@ -324,6 +330,35 @@ impl InitShellHost {
         Err(errno::ERR_NOMEM)
     }
 
+    /// Derives a monotonically attenuated `DirCap` handle from `init`'s root `DirCap` in `fs-svc`
+    /// matching `caps` (`FS_READ` -> `READ|LIST`, `FS_WRITE` -> `WRITE|CREATE|DELETE`).
+    pub(crate) fn attenuate_child_fs_cap(&mut self, caps: ProcCaps) -> Option<u32> {
+        let mut rights = DirRights::NONE;
+        if caps.contains(ProcCaps::FS_READ) {
+            rights |= DirRights::READ | DirRights::LIST;
+        }
+        if caps.contains(ProcCaps::FS_WRITE) {
+            rights |= DirRights::WRITE | DirRights::CREATE | DirRights::DELETE;
+        }
+        if rights.is_empty() {
+            return None;
+        }
+        let (fs_svc, _, _, root_cap) = self.fs_svc.as_mut()?;
+        let root_id = *root_cap;
+        let sys = self.sys.as_mut().expect("SystemRing missing");
+        fs_svc.attenuate_dir_cap(sys, root_id, "", rights).ok()
+    }
+
+    /// Revokes a previously attenuated child `DirCap` handle in `fs-svc`.
+    pub(crate) fn revoke_child_fs_cap(&mut self, child_cap: Option<u32>) {
+        if let Some(cap_id) = child_cap
+            && let Some((fs_svc, _, _, _)) = self.fs_svc.as_mut()
+        {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = fs_svc.revoke_dir_cap(sys, cap_id);
+        }
+    }
+
     pub(super) fn unique_alias(
         &self,
         requested: Option<&str>,
@@ -407,7 +442,8 @@ impl InitShellHost {
 
         let quota_slot = self.alloc_shell_quota_slot()?;
         let interactive = capture_stdout.is_none();
-        let res = {
+        let child_fs_cap = self.attenuate_child_fs_cap(caps);
+        let run_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let mut io = ShellProcIo {
                 slab: self.slab,
@@ -419,6 +455,8 @@ impl InitShellHost {
                 ext4: &mut self.ext4,
                 store: &mut self.store,
                 store_svc: &mut self.store_svc,
+                fs_svc: &mut self.fs_svc,
+                fs_dir_cap: child_fs_cap,
                 net: &mut self.net,
                 net_svc: &mut self.net_svc,
                 tracked: &mut self.tracked,
@@ -437,8 +475,10 @@ impl InitShellHost {
                 interactive,
                 caps,
                 &mut io,
-            )?
+            )
         };
+        self.revoke_child_fs_cap(child_fs_cap);
+        let res = run_res?;
 
         if res.faulted {
             let summary = format_crash_summary(name, elf_slice, &res);
@@ -618,6 +658,7 @@ impl InitShellHost {
             lifecycle_mailbox_va,
             doorbell_cap: Some(db_cap),
         });
+        let fs_dir_cap = self.attenuate_child_fs_cap(caps);
         self.bg_jobs.push(BackgroundJob {
             slot_idx,
             name: String::from(name),
@@ -631,6 +672,7 @@ impl InitShellHost {
             slab,
             inflight: InflightSlotSet::new(),
             caps,
+            fs_dir_cap,
             allow_sys_ops: tier == TrustTier::System && caps.contains(ProcCaps::SYS_INSPECT),
             exit_code: 0,
             archive_elf,
@@ -641,6 +683,7 @@ impl InitShellHost {
 
     /// Cleanly tears down a background job's ring/endpoint/doorbell (and optionally domain + quota).
     pub(super) fn teardown_bg_job(&mut self, job: BackgroundJob, revoke_dom_and_quota: bool) {
+        self.revoke_child_fs_cap(job.fs_dir_cap);
         // Invalidate any cached mailbox VA BEFORE unmapping `job.ring_va`.
         for dom in &mut self.tracked {
             if dom.cap_id == job.dom_cap {
@@ -706,6 +749,8 @@ impl InitShellHost {
                     ext4: &mut self.ext4,
                     store: &mut self.store,
                     store_svc: &mut self.store_svc,
+                    fs_svc: &mut self.fs_svc,
+                    fs_dir_cap: job.fs_dir_cap,
                     net: &mut self.net,
                     net_svc: &mut self.net_svc,
                     tracked: &mut self.tracked,

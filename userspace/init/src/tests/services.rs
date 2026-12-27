@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 
 use cairn_ext4::Ext4Volume;
-use cairn_fs::{SECTOR_SIZE, VirtioBlkDriver};
+use cairn_fs::{DirRights, SECTOR_SIZE, VirtioBlkDriver};
 use cairn_net::tls::{
     Ed25519Signer, Tls13Client, Tls13Server, ed25519_verify,
     generate_default_self_signed_ed25519_cert,
@@ -12,6 +12,7 @@ use cairn_net::tls::{
 use cairn_sh::parse_boot_tree;
 use cairn_std::TarArchive;
 use cairn_store::CairnStore;
+use cairn_svc::fs::{FS_SVC_PROTOCOL, FsKind, FsServiceClient, RIGHTS_RO, RIGHTS_RW};
 use cairn_svc::pty::PtyClient;
 use cairn_svc::store_svc::{StoreServiceClient, decode_kv_pair};
 use cairn_svc::usb::{
@@ -35,12 +36,12 @@ use crate::supervisor::{
 use crate::{
     BLK_ATTACH_NVME_FLAG, BLK_SVC_RING_VA, BLK1_BAR_VA, BLK1_DMA_VA, BLK1_IOVA, BLK2_BAR_VA,
     BLK2_DMA_VA, BLK2_IOVA, BROKER_RING_VA, CAP_BLK_SVC_QUOTA, CAP_BROKER_QUOTA,
-    CAP_EXEC_TEST_QUOTA, CAP_HID_SVC_QUOTA, CAP_NET_SVC_QUOTA, CAP_PTY_SVC_QUOTA,
-    CAP_RESTART_PROBE_QUOTA, CAP_SH_TEST_QUOTA, CAP_STORE_SEALED_MAP, CAP_STORE_SVC_QUOTA,
-    CAP_TTY_SVC_QUOTA, CAP_USB_SVC_QUOTA, CAP_VAULT_SVC_QUOTA, CHILD_DOMAIN_QUOTA_BYTES,
-    FAULT_PROBE_PAGER_VA, FAULT_PROBE_SUCCESS_MARKER, MAX_FAULT_POLL_ITERS, NET_SVC_RING_VA,
-    PAGER_COOKIE, PTY_SVC_RING_VA, SH_RING_VA, STORE_SVC_RING_VA, TTY_SVC_RING_VA,
-    USB_SVC_RING_VA, VAULT_SVC_RING_VA, bump_ud,
+    CAP_EXEC_TEST_QUOTA, CAP_FS_SVC_QUOTA, CAP_HID_SVC_QUOTA, CAP_NET_SVC_QUOTA,
+    CAP_PTY_SVC_QUOTA, CAP_RESTART_PROBE_QUOTA, CAP_SH_TEST_QUOTA, CAP_STORE_SEALED_MAP,
+    CAP_STORE_SVC_QUOTA, CAP_TTY_SVC_QUOTA, CAP_USB_SVC_QUOTA, CAP_VAULT_SVC_QUOTA,
+    CHILD_DOMAIN_QUOTA_BYTES, FAULT_PROBE_PAGER_VA, FAULT_PROBE_SUCCESS_MARKER, FS_SVC_RING_VA,
+    MAX_FAULT_POLL_ITERS, NET_SVC_RING_VA, PAGER_COOKIE, PTY_SVC_RING_VA, SH_RING_VA,
+    STORE_SVC_RING_VA, TTY_SVC_RING_VA, USB_SVC_RING_VA, VAULT_SVC_RING_VA, bump_ud,
 };
 
 pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
@@ -65,6 +66,10 @@ pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
         .children
         .iter()
         .any(|c| c.name == "blk0" && matches!(c.elf.as_deref(), Some("blk-svc" | "blk-svc.elf")));
+    let has_fs0 = root
+        .children
+        .iter()
+        .any(|c| c.name == "fs0" && matches!(c.elf.as_deref(), Some("fs-svc" | "fs-svc.elf")));
     let has_store0 = root.children.iter().any(|c| {
         c.name == "store0" && matches!(c.elf.as_deref(), Some("store-svc" | "store-svc.elf"))
     });
@@ -91,6 +96,7 @@ pub(super) fn test_boot_tree_supervisor_autostart_and_fault_restart(
     cairn_check!(has_broker, "boot.tree missing broker (broker-svc) service");
     cairn_check!(has_tty0, "boot.tree missing tty0 (tty-svc) service");
     cairn_check!(has_blk0, "boot.tree missing blk0 (blk-svc) service");
+    cairn_check!(has_fs0, "boot.tree missing fs0 (fs-svc) service");
     cairn_check!(has_store0, "boot.tree missing store0 (store-svc) service");
     cairn_check!(has_net0, "boot.tree missing net0 (net-svc) service");
     cairn_check!(has_vault0, "boot.tree missing vault0 (vault-svc) service");
@@ -2343,6 +2349,290 @@ pub(super) fn test_vault_pty_usb_hid_and_tls_services(
         );
     }
 
+    Ok(())
+}
+
+pub(super) fn test_isolated_fs_svc_dircap_and_mounts_conf(
+    ctx: &mut TestCtx<'_>,
+    archive: TarArchive<'_>,
+) -> Result<(), &'static str> {
+    // 1. Create CapEndpoint + producer SPSC ring at FS_SVC_RING_VA and spawn isolated `fs-svc`.
+    let (prod, slab, db_cap, ep_cap, _ep_id) = {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        create_producer_ring(sys, next_ud, FS_SVC_RING_VA)
+            .map_err(|_| "OP_RING_CREATE(fs-svc producer) failed")?
+    };
+
+    let fsq = match ctx.quota_split(
+        CapId::SELF_QUOTA,
+        CHILD_DOMAIN_QUOTA_BYTES,
+        CAP_FS_SVC_QUOTA,
+    ) {
+        Ok(cap) => cap,
+        Err(_) => {
+            let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, FS_SVC_RING_VA);
+            return Err("splitting fs-svc child quota failed");
+        }
+    };
+    cairn_check_eq!(fsq, CAP_FS_SVC_QUOTA, "unexpected fs-svc quota slot");
+
+    let fs_cap = match spawn_elf_from_initrd(
+        ctx,
+        archive,
+        "fs-svc",
+        CAP_FS_SVC_QUOTA,
+        TrustTier::System,
+        ep_cap,
+        spawn_role::IPC_CONSUMER,
+    ) {
+        Ok(cap) => cap,
+        Err(e) => {
+            let _ = ctx.cap_revoke(CAP_FS_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+            let _ = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            unmap_peer_ring(sys, next_ud, FS_SVC_RING_VA);
+            return Err(e);
+        }
+    };
+
+    let mut fs = FsServiceClient::new(prod, slab, db_cap);
+    let fs_res: Result<(), &'static str> = (|| {
+        // 2. Verify universal SVC_OP_DESCRIBE and default `/tmp` (`TmpFs`) mount.
+        let mut desc_buf = [0u8; 512];
+        let desc_len = fs
+            .describe(ctx.sys(), &mut desc_buf)
+            .map_err(|_| "fs-svc SVC_OP_DESCRIBE failed")?;
+        let desc = core::str::from_utf8(&desc_buf[..desc_len])
+            .map_err(|_| "fs-svc describe not UTF-8")?;
+        cairn_check!(
+            desc.contains("fs-svc") && desc.contains(FS_SVC_PROTOCOL) && desc.contains("/tmp"),
+            "fs-svc describe missing service, protocol, or /tmp mount"
+        );
+
+        let initial_mounts = fs
+            .list_mounts(ctx.sys())
+            .map_err(|_| "fs-svc LIST_MOUNTS failed")?;
+        cairn_check!(
+            initial_mounts
+                .iter()
+                .any(|m| m.mount_point == "/tmp" && m.fs == FsKind::TmpFs),
+            "fs-svc missing default /tmp TmpFs mount"
+        );
+
+        // 3. Parse and apply declarative `mounts.conf` via LOAD_MOUNTS_CONF.
+        let custom_conf = "\
+# Live mounts.conf test
+mount /scratch from=mem:2M fs=tmpfs rights=rw
+mount /ro-mem  from=mem:1M fs=tmpfs rights=ro
+";
+        let newly_mounted = fs
+            .load_mounts_conf(ctx.sys(), custom_conf)
+            .map_err(|_| "fs-svc LOAD_MOUNTS_CONF failed")?;
+        cairn_check_eq!(
+            newly_mounted,
+            2,
+            "fs-svc LOAD_MOUNTS_CONF expected 2 newly mounted entries"
+        );
+        let mounts_after = fs
+            .list_mounts(ctx.sys())
+            .map_err(|_| "fs-svc LIST_MOUNTS after mounts.conf failed")?;
+        cairn_check!(
+            mounts_after
+                .iter()
+                .any(|m| m.mount_point == "/scratch" && m.fs == FsKind::TmpFs && m.rights == RIGHTS_RW),
+            "fs-svc missing /scratch rw mount from mounts.conf"
+        );
+        cairn_check!(
+            mounts_after
+                .iter()
+                .any(|m| m.mount_point == "/ro-mem" && m.fs == FsKind::TmpFs && m.rights == RIGHTS_RO),
+            "fs-svc missing /ro-mem ro mount from mounts.conf"
+        );
+        cairn_check_eq!(
+            fs.load_mounts_conf(ctx.sys(), "invalid_directive /bad\n"),
+            Err(errno::ERR_INVAL),
+            "fs-svc must reject invalid mounts.conf syntax with ERR_INVAL"
+        );
+
+        // 4. Mint a root DirCap on `/tmp`, stream-write & stream-read a >4 KiB file,
+        //    and populate `/tmp/secret.txt` + `/tmp/www/index.html`.
+        let tmp_cap = fs
+            .mint_dir_cap(ctx.sys(), "/tmp", DirRights::ALL)
+            .map_err(|_| "fs-svc MINT_DIR_CAP(/tmp) failed")?;
+        cairn_check!(tmp_cap != 0, "fs-svc returned zero DirCap id");
+
+        let mut big_payload = alloc::vec![0u8; 10_000];
+        for (i, b) in big_payload.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31).wrapping_add(17)) & 0xFF) as u8;
+        }
+        fs.write_file(ctx.sys(), tmp_cap, "big.bin", &big_payload)
+            .map_err(|_| "fs-svc streaming write_file(>4 KiB) failed")?;
+        let big_stat = fs
+            .stat(ctx.sys(), tmp_cap, "big.bin")
+            .map_err(|_| "fs-svc STAT(big.bin) failed")?;
+        cairn_check_eq!(
+            big_stat.size,
+            big_payload.len() as u64,
+            "fs-svc big.bin stat size mismatch"
+        );
+        cairn_check!(!big_stat.is_dir, "fs-svc big.bin reported as directory");
+
+        let big_read = fs
+            .read_file(ctx.sys(), tmp_cap, "big.bin", 16_384)
+            .map_err(|_| "fs-svc streaming read_file(>4 KiB) failed")?;
+        cairn_check_eq!(
+            big_read.len(),
+            big_payload.len(),
+            "fs-svc big.bin read length mismatch"
+        );
+        cairn_check!(
+            big_read == big_payload,
+            "fs-svc big.bin streamed payload bytes mismatch"
+        );
+
+        fs.write_file(ctx.sys(), tmp_cap, "secret.txt", b"super-secret-host-token")
+            .map_err(|_| "fs-svc write_file(secret.txt) failed")?;
+        fs.mkdir(ctx.sys(), tmp_cap, "www")
+            .map_err(|_| "fs-svc mkdir(www) failed")?;
+        let index_html = b"<!doctype html><h1>Cairn fs-svc DirCap OK</h1>\n";
+        fs.write_file(ctx.sys(), tmp_cap, "www/index.html", index_html)
+            .map_err(|_| "fs-svc write_file(www/index.html) failed")?;
+
+        // 5. Attenuate a read-only DirCap strictly confined to `/tmp/www` (READ | LIST).
+        let www_ro_cap = fs
+            .attenuate_dir_cap(
+                ctx.sys(),
+                tmp_cap,
+                "www",
+                DirRights::READ | DirRights::LIST,
+            )
+            .map_err(|_| "fs-svc ATTENUATE_DIR_CAP(/tmp/www, READ|LIST) failed")?;
+
+        // Widening must be strictly denied.
+        cairn_check_eq!(
+            fs.attenuate_dir_cap(
+                ctx.sys(),
+                www_ro_cap,
+                "",
+                DirRights::READ | DirRights::WRITE,
+            ),
+            Err(errno::ERR_PERM),
+            "fs-svc must reject DirCap rights widening with ERR_PERM"
+        );
+
+        // Authorized reads & listing inside `/tmp/www` succeed.
+        let got_html = fs
+            .read_file(ctx.sys(), www_ro_cap, "index.html", 4096)
+            .map_err(|_| "attenuated www_ro_cap failed to read index.html")?;
+        cairn_check_eq!(
+            got_html.as_slice(),
+            index_html.as_slice(),
+            "attenuated www_ro_cap index.html content mismatch"
+        );
+        let www_entries = fs
+            .list_dir(ctx.sys(), www_ro_cap, "")
+            .map_err(|_| "attenuated www_ro_cap failed to list_dir")?;
+        cairn_check!(
+            www_entries.iter().any(|e| e.name == "index.html" && !e.is_dir),
+            "attenuated www_ro_cap list_dir missing index.html"
+        );
+
+        // Unauthorized writes and `../secret.txt` path-traversal escape must be denied (ERR_PERM).
+        cairn_check_eq!(
+            fs.write_file(ctx.sys(), www_ro_cap, "index.html", b"tampered"),
+            Err(errno::ERR_PERM),
+            "attenuated read-only DirCap must be denied WRITE with ERR_PERM"
+        );
+        cairn_check_eq!(
+            fs.write_file(ctx.sys(), www_ro_cap, "new.txt", b"tampered"),
+            Err(errno::ERR_PERM),
+            "attenuated read-only DirCap must be denied CREATE/WRITE with ERR_PERM"
+        );
+        cairn_check_eq!(
+            fs.read_file(ctx.sys(), www_ro_cap, "../secret.txt", 256),
+            Err(errno::ERR_PERM),
+            "attenuated DirCap must deny ../secret.txt traversal escape with ERR_PERM"
+        );
+        cairn_check_eq!(
+            fs.read_file(ctx.sys(), www_ro_cap, "/tmp/secret.txt", 256),
+            Err(errno::ERR_PERM),
+            "attenuated DirCap must deny absolute /tmp/secret.txt escape with ERR_PERM"
+        );
+
+        // 6. Cascade revocation via REVOKE_DIR_CAP invalidates both child and grandchild caps.
+        let grandchild_cap = fs
+            .attenuate_dir_cap(ctx.sys(), www_ro_cap, "", DirRights::READ)
+            .map_err(|_| "fs-svc grandchild ATTENUATE_DIR_CAP failed")?;
+        let gc_html = fs
+            .read_file(ctx.sys(), grandchild_cap, "index.html", 4096)
+            .map_err(|_| "grandchild DirCap failed to read index.html prior to revoke")?;
+        cairn_check_eq!(
+            gc_html.as_slice(),
+            index_html.as_slice(),
+            "grandchild DirCap read mismatch"
+        );
+
+        let revoked_count = fs
+            .revoke_dir_cap(ctx.sys(), www_ro_cap)
+            .map_err(|_| "fs-svc REVOKE_DIR_CAP(www_ro_cap) failed")?;
+        cairn_check_eq!(
+            revoked_count,
+            2,
+            "REVOKE_DIR_CAP expected cascade revocation count == 2"
+        );
+        cairn_check_eq!(
+            fs.read_file(ctx.sys(), www_ro_cap, "index.html", 4096),
+            Err(errno::ERR_BADCAP),
+            "revoked www_ro_cap must return ERR_BADCAP"
+        );
+        cairn_check_eq!(
+            fs.read_file(ctx.sys(), grandchild_cap, "index.html", 4096),
+            Err(errno::ERR_BADCAP),
+            "cascade-revoked grandchild_cap must return ERR_BADCAP"
+        );
+
+        // Parent root `/tmp` capability remains intact until explicitly revoked.
+        cairn_check!(
+            fs.stat(ctx.sys(), tmp_cap, "www/index.html").is_ok(),
+            "parent tmp_cap should remain valid after child revocation"
+        );
+        let root_revoked = fs
+            .revoke_dir_cap(ctx.sys(), tmp_cap)
+            .map_err(|_| "fs-svc REVOKE_DIR_CAP(tmp_cap) failed")?;
+        cairn_check_eq!(root_revoked, 1, "REVOKE_DIR_CAP(tmp_cap) expected 1");
+
+        // 7. Clean sync + shutdown.
+        fs.sync(ctx.sys(), 0)
+            .map_err(|_| "fs-svc SYNC(all) failed")?;
+        fs.shutdown_service(ctx.sys())
+            .map_err(|_| "fs-svc SHUTDOWN failed")?;
+        Ok(())
+    })();
+
+    let r_fs = ctx.cap_revoke(fs_cap, sqe_flags::FORCE_CASCADE);
+    let r_ep = ctx.cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE);
+    let r_db = ctx.cap_revoke(db_cap, sqe_flags::FORCE_CASCADE);
+    let r_fq = ctx.cap_revoke(CAP_FS_SVC_QUOTA, sqe_flags::FORCE_CASCADE);
+    {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        unmap_peer_ring(sys, next_ud, FS_SVC_RING_VA);
+    }
+
+    fs_res?;
+    cairn_check!(matches!(r_fs, Ok(n) if n >= 1), "revoking fs-svc failed");
+    cairn_check!(
+        matches!(r_ep, Ok(n) if n >= 1),
+        "revoking fs-svc endpoint failed"
+    );
+    cairn_check!(matches!(r_db, Ok(n) if n >= 1), "revoking fs-svc db failed");
+    cairn_check!(
+        matches!(r_fq, Ok(n) if n >= 1),
+        "revoking fs-svc quota failed"
+    );
     Ok(())
 }
 

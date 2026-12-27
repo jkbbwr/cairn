@@ -10,6 +10,7 @@ use cairn_ext4::Ext4Volume;
 use cairn_fs::{FatVolume, VirtioBlkDriver};
 use cairn_net::{Ipv4Addr, NetStack, VirtioNetDriver};
 use cairn_store::CairnStore;
+use cairn_svc::fs::FsServiceClient;
 use cairn_svc::store_svc::{
     StoreServiceClient, decode_kv_pair, decode_obj_record_header, decode_snap_record,
 };
@@ -25,6 +26,7 @@ use super::io_trait::{
     fs_list_dir_fat, fs_stat_ext4, fs_stat_fat, store_query_objects, store_tag_object,
 };
 use super::sub_io::spawn_nested_child;
+use crate::sh_host::storage_ops::is_fs_svc_mount_path;
 use crate::supervisor::{
     TrackedDomain, ensure_blk_opt, ensure_ext4_opt, ensure_net_opt, ensure_store_opt,
     strip_ext4_prefix,
@@ -57,6 +59,8 @@ pub(crate) struct ShellProcIo<'a> {
     pub(crate) ext4: &'a mut Option<Ext4Volume<VirtioBlkDriver>>,
     pub(crate) store: &'a mut Option<CairnStore<VirtioBlkDriver>>,
     pub(crate) store_svc: &'a mut Option<(StoreServiceClient, CapId, CapId)>,
+    pub(crate) fs_svc: &'a mut Option<(FsServiceClient, CapId, CapId, u32)>,
+    pub(crate) fs_dir_cap: Option<u32>,
     pub(crate) net: &'a mut Option<NetStack<VirtioNetDriver>>,
     pub(crate) net_svc: &'a mut Option<(NetServiceClient, CapId, CapId)>,
     pub(crate) tracked: &'a mut Vec<TrackedDomain>,
@@ -442,6 +446,13 @@ impl ProcIo for ShellProcIo<'_> {
         path: &str,
         max_len: usize,
     ) -> Result<Vec<u8>, i64> {
+        if let Some((fs, _, _, _)) = self.fs_svc.as_mut()
+            && is_fs_svc_mount_path(path)
+        {
+            let cap_id = self.fs_dir_cap.ok_or(errno::ERR_PERM)?;
+            let rel = path.trim_start_matches('/');
+            return fs.read_file(sys, cap_id, rel, max_len);
+        }
         if let Some(sub) = strip_ext4_prefix(path) {
             ensure_ext4_opt(self.ext4, sys, next_ud)?;
             let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
@@ -471,6 +482,13 @@ impl ProcIo for ShellProcIo<'_> {
         path: &str,
         data: &[u8],
     ) -> Result<(), i64> {
+        if let Some((fs, _, _, _)) = self.fs_svc.as_mut()
+            && is_fs_svc_mount_path(path)
+        {
+            let cap_id = self.fs_dir_cap.ok_or(errno::ERR_PERM)?;
+            let rel = path.trim_start_matches('/');
+            return fs.write_file(sys, cap_id, rel, data);
+        }
         let sub = strip_ext4_prefix(path).ok_or(errno::ERR_PERM)?;
         ensure_ext4_opt(self.ext4, sys, next_ud)?;
         let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
@@ -483,6 +501,45 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         path: &str,
     ) -> Result<Vec<ProcFsEntry>, i64> {
+        if let Some((fs, _, _, _)) = self.fs_svc.as_mut() {
+            if is_fs_svc_mount_path(path) {
+                let cap_id = self.fs_dir_cap.ok_or(errno::ERR_PERM)?;
+                let rel = path.trim_start_matches('/');
+                let raw = fs.list_dir(sys, cap_id, rel)?;
+                return Ok(raw
+                    .into_iter()
+                    .map(|e| ProcFsEntry {
+                        name: e.name,
+                        is_dir: e.is_dir,
+                        size: e.size,
+                    })
+                    .collect());
+            }
+            if path == "/" || path.is_empty() {
+                let mounts = fs.list_mounts(sys).unwrap_or_default();
+                let mut entries = Vec::new();
+                if ensure_blk_opt(self.blk, sys, next_ud).is_ok()
+                    && let Some((drv, vol)) = self.blk.as_mut()
+                    && let Ok(fat_entries) = fs_list_dir_fat(drv, vol, path, false)
+                {
+                    entries = fat_entries;
+                }
+                for m in mounts {
+                    let mp = m.mount_point.trim_start_matches('/');
+                    if !mp.is_empty()
+                        && !mp.contains('/')
+                        && !entries.iter().any(|e| e.name == mp)
+                    {
+                        entries.push(ProcFsEntry {
+                            name: String::from(mp),
+                            is_dir: true,
+                            size: 0,
+                        });
+                    }
+                }
+                return Ok(entries);
+            }
+        }
         if let Some(sub) = strip_ext4_prefix(path) {
             ensure_ext4_opt(self.ext4, sys, next_ud)?;
             let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
@@ -500,6 +557,13 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         path: &str,
     ) -> Result<(), i64> {
+        if let Some((fs, _, _, _)) = self.fs_svc.as_mut()
+            && is_fs_svc_mount_path(path)
+        {
+            let cap_id = self.fs_dir_cap.ok_or(errno::ERR_PERM)?;
+            let rel = path.trim_start_matches('/');
+            return fs.mkdir(sys, cap_id, rel);
+        }
         let sub = strip_ext4_prefix(path).ok_or(errno::ERR_PERM)?;
         ensure_ext4_opt(self.ext4, sys, next_ud)?;
         let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
@@ -512,6 +576,13 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         path: &str,
     ) -> Result<(), i64> {
+        if let Some((fs, _, _, _)) = self.fs_svc.as_mut()
+            && is_fs_svc_mount_path(path)
+        {
+            let cap_id = self.fs_dir_cap.ok_or(errno::ERR_PERM)?;
+            let rel = path.trim_start_matches('/');
+            return fs.remove(sys, cap_id, rel);
+        }
         let sub = strip_ext4_prefix(path).ok_or(errno::ERR_PERM)?;
         ensure_ext4_opt(self.ext4, sys, next_ud)?;
         let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
@@ -524,6 +595,25 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         path: &str,
     ) -> Result<ProcFsStat, i64> {
+        if let Some((fs, _, _, _)) = self.fs_svc.as_mut()
+            && is_fs_svc_mount_path(path)
+        {
+            let cap_id = self.fs_dir_cap.ok_or(errno::ERR_PERM)?;
+            let rel = path.trim_start_matches('/');
+            return match fs.stat(sys, cap_id, rel) {
+                Ok(st) => Ok(ProcFsStat {
+                    exists: true,
+                    is_dir: st.is_dir,
+                    size: st.size,
+                }),
+                Err(e) if e == errno::ERR_INVAL => Ok(ProcFsStat {
+                    exists: false,
+                    is_dir: false,
+                    size: 0,
+                }),
+                Err(e) => Err(e),
+            };
+        }
         if let Some(sub) = strip_ext4_prefix(path) {
             ensure_ext4_opt(self.ext4, sys, next_ud)?;
             let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;

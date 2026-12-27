@@ -14,6 +14,30 @@ use cairn_test::errno;
 use super::InitShellHost;
 use crate::supervisor::{ext4_subpath, fat_kind_name, strip_ext4_prefix};
 
+/// Returns `true` when `path` targets one of the out-of-process `fs-svc` mount namespaces
+/// (`/tmp`, `/ext4`, `/fat`, or `/host`).
+pub(crate) fn is_fs_svc_mount_path(path: &str) -> bool {
+    matches!(path, "/tmp" | "/ext4" | "/fat" | "/host")
+        || path.starts_with("/tmp/")
+        || path.starts_with("/ext4/")
+        || path.starts_with("/fat/")
+        || path.starts_with("/host/")
+}
+
+/// Converts a shell path into a relative path confined beneath `init`'s `"/"`-rooted `DirCap`.
+fn fs_svc_rel_for_ext4_op(path: &str) -> String {
+    if is_fs_svc_mount_path(path) {
+        String::from(path.trim_start_matches('/'))
+    } else {
+        let trimmed = path.trim_start_matches('/');
+        if trimmed.is_empty() {
+            String::from("ext4")
+        } else {
+            format!("ext4/{trimmed}")
+        }
+    }
+}
+
 /// Scratch buffer capacity for `store-svc` metadata RPC responses (`query`, `tag_edit`, `snap_list`).
 const STORE_SVC_META_BUF_CAP: usize = 64 * 1024;
 /// Maximum payload budget for `store-svc` object reads (ready for chunked `get_vec`).
@@ -59,6 +83,55 @@ impl InitShellHost {
     }
 
     pub(super) fn fs_ls_impl(&mut self, path: &str) -> Result<Vec<ShellFsEntry>, i64> {
+        if let Some((fs, _, _, root_cap)) = self.fs_svc.as_mut() {
+            let root_id = *root_cap;
+            if is_fs_svc_mount_path(path) {
+                let rel = path.trim_start_matches('/');
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let raw = fs.list_dir(sys, root_id, rel)?;
+                return Ok(raw
+                    .into_iter()
+                    .map(|e| ShellFsEntry {
+                        name: e.name,
+                        size: e.size.min(u32::MAX as u64) as u32,
+                        is_dir: e.is_dir,
+                    })
+                    .collect());
+            }
+            if path == "/" || path.is_empty() {
+                let mounts = {
+                    let sys = self.sys.as_mut().expect("SystemRing missing");
+                    fs.list_mounts(sys).unwrap_or_default()
+                };
+                let mut entries = Vec::new();
+                if self.ensure_blk_mounted().is_ok()
+                    && let Some((drv, vol)) = self.blk.as_mut()
+                {
+                    let _ = vol.list_dir(drv, path, |e| {
+                        entries.push(ShellFsEntry {
+                            name: String::from(e.name_str()),
+                            size: e.size,
+                            is_dir: e.is_dir,
+                        });
+                    });
+                }
+                for m in mounts {
+                    let mp = m.mount_point.trim_start_matches('/');
+                    if !mp.is_empty()
+                        && !mp.contains('/')
+                        && !entries.iter().any(|e| e.name == mp)
+                    {
+                        entries.push(ShellFsEntry {
+                            name: String::from(mp),
+                            size: 0,
+                            is_dir: true,
+                        });
+                    }
+                }
+                return Ok(entries);
+            }
+        }
+
         if let Some(sub) = strip_ext4_prefix(path) {
             self.ensure_ext4()?;
             let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
@@ -111,6 +184,15 @@ impl InitShellHost {
     }
 
     pub(super) fn fs_cat_impl(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>, i64> {
+        if let Some((fs, _, _, root_cap)) = self.fs_svc.as_mut()
+            && is_fs_svc_mount_path(path)
+        {
+            let root_id = *root_cap;
+            let rel = path.trim_start_matches('/');
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return fs.read_file(sys, root_id, rel, max_bytes);
+        }
+
         if let Some(sub) = strip_ext4_prefix(path) {
             self.ensure_ext4()?;
             let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
@@ -365,6 +447,12 @@ impl InitShellHost {
     }
 
     pub(super) fn ext4_mkdir_impl(&mut self, path: &str) -> Result<(), i64> {
+        if let Some((fs, _, _, root_cap)) = self.fs_svc.as_mut() {
+            let root_id = *root_cap;
+            let rel = fs_svc_rel_for_ext4_op(path);
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return fs.mkdir(sys, root_id, &rel);
+        }
         self.ensure_ext4()?;
         let sub = ext4_subpath(path);
         let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
@@ -372,6 +460,12 @@ impl InitShellHost {
     }
 
     pub(super) fn ext4_write_impl(&mut self, path: &str, data: &[u8]) -> Result<(), i64> {
+        if let Some((fs, _, _, root_cap)) = self.fs_svc.as_mut() {
+            let root_id = *root_cap;
+            let rel = fs_svc_rel_for_ext4_op(path);
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return fs.write_file(sys, root_id, &rel, data);
+        }
         self.ensure_ext4()?;
         let sub = ext4_subpath(path);
         let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
@@ -379,6 +473,12 @@ impl InitShellHost {
     }
 
     pub(super) fn ext4_rm_impl(&mut self, path: &str) -> Result<(), i64> {
+        if let Some((fs, _, _, root_cap)) = self.fs_svc.as_mut() {
+            let root_id = *root_cap;
+            let rel = fs_svc_rel_for_ext4_op(path);
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return fs.remove(sys, root_id, &rel);
+        }
         self.ensure_ext4()?;
         let sub = ext4_subpath(path);
         let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;

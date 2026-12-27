@@ -9,7 +9,7 @@
 //!   domain purely in userspace via [`cairn_std::elf::spawn_elf_from_bytes`]
 //!   (`OP_DOMAIN_CREATE` + `OP_MEM_ALLOC` + strict-W^X `OP_MEM_MAP` + `OP_VCORE_START`).
 //! - Queries `OP_SYS_INFO(3)` (`BOOT_MODE_AND_CLOCK`) to select between:
-//!   - `boot_mode == 0`: CI integration test suite (26 tests) followed by `OP_SYSTEM_SHUTDOWN`.
+//!   - `boot_mode == 0`: CI integration test suite (27 tests) followed by `OP_SYSTEM_SHUTDOWN`.
 //!   - `boot_mode == 1`: Interactive fish-like `cairn-sh` capability shell.
 
 extern crate alloc;
@@ -87,6 +87,7 @@ pub(crate) const FB_SVC_RING_VA: u64 = 0x0000_0000_0E90_0000;
 pub(crate) const VAULT_SVC_RING_VA: u64 = 0x0000_0000_0F00_0000;
 pub(crate) const PTY_SVC_RING_VA: u64 = 0x0000_0000_0F10_0000;
 pub(crate) const USB_SVC_RING_VA: u64 = 0x0000_0000_0F20_0000;
+pub(crate) const FS_SVC_RING_VA: u64 = 0x0000_0000_0F30_0000;
 
 // Multi-client GUI desktop temporary LaunchBlock staging VA.
 pub(crate) const FB_CLIENT_STAGING_VA: u64 = 0x0000_0000_0EF0_0000;
@@ -147,6 +148,7 @@ pub(crate) const CAP_VAULT_SVC_QUOTA: CapId = CapId(137);
 pub(crate) const CAP_PTY_SVC_QUOTA: CapId = CapId(138);
 pub(crate) const CAP_USB_SVC_QUOTA: CapId = CapId(139);
 pub(crate) const CAP_HID_SVC_QUOTA: CapId = CapId(140);
+pub(crate) const CAP_FS_SVC_QUOTA: CapId = CapId(141);
 
 pub(crate) const MAX_BOOT_MODULES: u32 = 16;
 pub(crate) const MAX_PCI_DEVICES: u32 = 32;

@@ -124,7 +124,7 @@ case "$ARCH" in
 esac
 
 echo "[cairn-sh] Building kernel + userspace for arch=$ARCH ($TARGET)..."
-RUSTFLAGS="-C relocation-model=pic" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-broker-svc -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-fb-svc -p cairn-term -p cairn-linux-emu -p cairn-bench --target "$TARGET"
+RUSTFLAGS="-C relocation-model=pic" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-fs-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-broker-svc -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-fb-svc -p cairn-term -p cairn-linux-emu -p cairn-bench --target "$TARGET"
 "$ROOT_DIR/scripts/build-sdk-examples.sh" "$ARCH"
 "$ROOT_DIR/scripts/build-micropython.sh" "$ARCH"
 "$ROOT_DIR/scripts/build-linux-guest.sh" "$ARCH"
@@ -157,6 +157,7 @@ cp "$BIN_DIR/pong" "$INITRD_STAGE/pong"
 cp "$BIN_DIR/fault-probe" "$INITRD_STAGE/fault-probe"
 cp "$BIN_DIR/virtio-blk" "$INITRD_STAGE/virtio-blk"
 cp "$BIN_DIR/blk-svc" "$INITRD_STAGE/blk-svc"
+cp "$BIN_DIR/fs-svc" "$INITRD_STAGE/fs-svc"
 cp "$BIN_DIR/tty-svc" "$INITRD_STAGE/tty-svc"
 cp "$BIN_DIR/net-svc" "$INITRD_STAGE/net-svc"
 cp "$BIN_DIR/smp-probe" "$INITRD_STAGE/smp-probe"
@@ -328,9 +329,18 @@ case "$ARCH" in
         ;;
 esac
 
+if [[ -n "${CAIRN_HOST_SHARE_DIR:-}" ]]; then
+    QEMU_CMD+=(
+        -virtfs "local,path=$CAIRN_HOST_SHARE_DIR,mount_tag=host,security_model=none"
+    )
+fi
+
 echo ""
 echo "============================================================"
 echo "  Cairn OS Interactive Shell ($ARCH, -smp $CAIRN_SMP, -m $CAIRN_MEM, $ACCEL_LABEL)"
+if [[ -n "${CAIRN_HOST_SHARE_DIR:-}" ]]; then
+    echo "  Host share: $CAIRN_HOST_SHARE_DIR -> /host (VirtIO-9P)"
+fi
 echo "  Tip: Ctrl+A X exits QEMU, or type 'reboot' / 'shutdown' in cairn-sh"
 echo "============================================================"
 echo ""

@@ -14,11 +14,11 @@ use super::rings::unmap_peer_ring;
 use super::services::detach_usb_direct_client;
 use crate::sh_host::InitShellHost;
 use crate::{
-    BROKER_RING_VA, CAP_FB_SVC_QUOTA, CAP_HID_SVC_QUOTA, CAP_PTY_SVC_QUOTA,
+    BROKER_RING_VA, CAP_FB_SVC_QUOTA, CAP_FS_SVC_QUOTA, CAP_HID_SVC_QUOTA, CAP_PTY_SVC_QUOTA,
     CAP_SHELL_BROKER_QUOTA, CAP_SHELL_NET_QUOTA, CAP_SHELL_STORE_QUOTA, CAP_SHELL_TTY_QUOTA,
     CAP_USB_SVC_QUOTA, CAP_VAULT_SVC_QUOTA, CHILD_DOMAIN_QUOTA_BYTES, FB_SVC_RING_VA,
-    NET_SVC_RING_VA, PTY_SVC_RING_VA, STORE_SVC_RING_VA, TTY_SVC_RING_VA, USB_SVC_RING_VA,
-    VAULT_SVC_RING_VA,
+    FS_SVC_RING_VA, NET_SVC_RING_VA, PTY_SVC_RING_VA, STORE_SVC_RING_VA, TTY_SVC_RING_VA,
+    USB_SVC_RING_VA, VAULT_SVC_RING_VA,
 };
 
 impl InitShellHost {
@@ -196,6 +196,35 @@ impl InitShellHost {
                     }
                     self.spawn_store_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SHELL_STORE_QUOTA)))
+                } else if alias == "fs0" || alias == "fs-svc" {
+                    if let Some((_, old_dom, old_db, _)) = self.fs_svc.take() {
+                        let ud_d = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
+                        if let Some((old_ep, _)) = self.fs_ep.take() {
+                            let ud_ep = self.alloc_ud();
+                            let _ = self.submit(sqe_cap_revoke(
+                                old_ep,
+                                sqe_flags::FORCE_CASCADE,
+                                ud_ep,
+                            ));
+                        }
+                        let ud_db = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
+                        let ud_q = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(
+                            CAP_FS_SVC_QUOTA,
+                            sqe_flags::FORCE_CASCADE,
+                            ud_q,
+                        ));
+                        let sys = self.sys.as_mut().expect("SystemRing missing");
+                        unmap_peer_ring(sys, &mut self.next_ud, FS_SVC_RING_VA);
+                    } else {
+                        let ud_d = self.alloc_ud();
+                        let _ =
+                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
+                    }
+                    self.spawn_fs_svc_instance(quota_bytes)
+                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_FS_SVC_QUOTA)))
                 } else if alias == "net0" {
                     if let Some((_, old_dom, old_db)) = self.net_svc.take() {
                         let ud_d = self.alloc_ud();
