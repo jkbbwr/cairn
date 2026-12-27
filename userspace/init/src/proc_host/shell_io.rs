@@ -14,6 +14,7 @@ use cairn_store::CairnStore;
 use cairn_svc::crash::{CrashReport, CrashServiceClient, crash_fault};
 use cairn_svc::fs::FsServiceClient;
 use cairn_svc::log_svc::{AuditKind, LogServiceClient};
+use cairn_svc::pty::PtyClient;
 use cairn_svc::store_svc::{
     StoreServiceClient, decode_kv_pair, decode_obj_record_header, decode_snap_record,
 };
@@ -69,6 +70,8 @@ pub(crate) struct ShellProcIo<'a> {
     pub(crate) net_svc: &'a mut Option<(NetServiceClient, CapId, CapId)>,
     pub(crate) log_svc: &'a mut Option<(LogServiceClient, CapId, CapId)>,
     pub(crate) crash_svc: &'a mut Option<(CrashServiceClient, CapId, CapId)>,
+    pub(crate) pty_svc: &'a mut Option<(PtyClient, CapId, CapId)>,
+    pub(crate) pty_io: Option<(u32, u64)>,
     pub(crate) prog_name: &'a str,
     pub(crate) init_dom_id: u32,
     pub(crate) tracked: &'a mut Vec<TrackedDomain>,
@@ -91,6 +94,19 @@ impl ProcIo for ShellProcIo<'_> {
             buf.push_str(&String::from_utf8_lossy(bytes));
             return Ok(bytes.len());
         }
+        if let Some((pty_id, slave_tok)) = self.pty_io
+            && let Some((pty, _, _)) = self.pty_svc.as_mut()
+        {
+            let mut written = 0usize;
+            while written < bytes.len() {
+                let chunk = &bytes[written..(written + 1024).min(bytes.len())];
+                match pty.slave_write(sys, pty_id, slave_tok, chunk) {
+                    Ok(n) if n > 0 => written += n,
+                    _ => break,
+                }
+            }
+            return Ok(written.max(bytes.len()));
+        }
         if let Some((tty, _, _)) = self.tty.as_mut() {
             if let Ok(n) = tty.write(sys, bytes) {
                 return Ok(n);
@@ -112,6 +128,11 @@ impl ProcIo for ShellProcIo<'_> {
     ) -> Result<usize, i64> {
         if out.is_empty() {
             return Ok(0);
+        }
+        if let Some((pty_id, slave_tok)) = self.pty_io
+            && let Some((pty, _, _)) = self.pty_svc.as_mut()
+        {
+            return Ok(pty.slave_read(sys, pty_id, slave_tok, out).unwrap_or(0));
         }
         let mut copied = 0usize;
         while copied < out.len() && *self.rx_head < *self.rx_len {

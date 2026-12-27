@@ -293,10 +293,18 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
     // Encode LaunchBlock (args, flags, grants, typed props + supervisor-attested CAIRN_CAPS)
     // into shared BufferSlab slot 15. Strip any caller-supplied `CAIRN_CAPS` to prevent spoofing.
     let caps_summary = caps.format_summary();
-    let mut base_props: Vec<LaunchProp<'_>> = Vec::with_capacity(props.len() + 1);
+    let mut base_props: Vec<LaunchProp<'_>> = Vec::with_capacity(props.len() + 2);
     for p in props {
         if p.key != "CAIRN_CAPS" {
             base_props.push(*p);
+        }
+    }
+    for g in &staged_grants {
+        if g.tag == 0x5054_5900 {
+            base_props.push(LaunchProp {
+                key: "PTY_GRANT_ID",
+                value: LaunchPropValue::Int(g.grant_id as i64),
+            });
         }
     }
     base_props.push(LaunchProp {

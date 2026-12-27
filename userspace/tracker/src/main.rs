@@ -86,6 +86,13 @@ fn connect_audio(fb_ep_cap: CapId) -> Option<(AudioServiceClient, StreamId)> {
     if grant_id == 0 {
         return None;
     }
+    // Under unified PROC-first launch, `AUDIO_GRANT_ID` is escrowed on `BOOTSTRAP_ENDPOINT`;
+    // under legacy FB-bootstrap launch, `fb_ep_cap` equals `BOOTSTRAP_ENDPOINT`.
+    let recv_ep = if env::var::<u64>("FB_GRANT_ID").is_some_and(|v| v > 0) {
+        CapId::BOOTSTRAP_ENDPOINT
+    } else {
+        fb_ep_cap
+    };
 
     cairn::__rt::with_runtime(|rt| {
         let ud_recv = rt.alloc_ud();
@@ -93,7 +100,7 @@ fn connect_audio(fb_ep_cap: CapId) -> Option<(AudioServiceClient, StreamId)> {
             .sys
             .submit_sync(Sqe {
                 opcode: opcode::OP_CAP_RECV,
-                cap_or_grant: fb_ep_cap.raw(),
+                cap_or_grant: recv_ep.raw(),
                 user_data: ud_recv,
                 args: [grant_id, AUDIO_EP_CAP.raw() as u64, seq_tok, 0],
                 ..Sqe::default()

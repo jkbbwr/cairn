@@ -188,6 +188,7 @@ impl TermGrid {
     }
 
     /// Current terminal width in columns.
+    #[allow(dead_code)]
     #[inline]
     pub const fn cols(&self) -> usize {
         self.cols
@@ -201,6 +202,7 @@ impl TermGrid {
     }
 
     /// Rendered pixel dimensions `(width_px, height_px)` for the current grid geometry.
+    #[allow(dead_code)]
     #[inline]
     pub const fn pixel_size(&self) -> (u32, u32) {
         ((self.cols as u32) * CELL_W, (self.rows as u32) * CELL_H)
@@ -852,6 +854,7 @@ fn parse_extended_sgr_color(rest: &[u16]) -> Option<(u32, usize)> {
 }
 
 /// Computes a deterministic 64-bit FNV-1a checksum over a BGRX pixel buffer.
+#[allow(dead_code)]
 pub fn fnv1a_pixels(pixels: &[u32]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &px in pixels {

@@ -49,6 +49,16 @@ impl ShellRpcClient {
         self.rpc.slab().slot_size() as usize
     }
 
+    /// Parses the read-only [`crate::proc::LaunchView`] from shared slab slot 15 if populated.
+    pub fn launch_view(&self) -> Option<crate::proc::LaunchView<'_>> {
+        let slot_size = self.rpc.slab().slot_size();
+        let bytes = self
+            .rpc
+            .slab()
+            .slot_slice(crate::proc::LAUNCH_SLAB_SLOT_IDX, 0, slot_size)?;
+        crate::proc::LaunchView::parse(bytes)
+    }
+
     /// Helper: encodes request into slot 0 via `encode`, submits `opcode` with `args`,
     /// and returns the raw `Cqe` (erroring on negative `result`).
     fn call_req_simple(
@@ -354,16 +364,94 @@ impl ShellRpcClient {
 
     // --- `cairn-store` Queries, CRUD & O(1) CoW Snapshots ---
 
-    /// Queries `cairn-store` objects matching `filters`, writing encoded records into `out`.
+    /// Queries `cairn-store` objects matching `filters`, transparently paging across slab
+    /// windows and writing the combined `[total_count: u16][records...]` into `out`.
     pub fn store_query_raw(
         &mut self,
         sys: &mut SystemRing,
         filters: &[(&str, &str)],
         out: &mut [u8],
     ) -> Result<usize, i64> {
-        self.call_req_resp(sys, sh_op::STORE_QUERY, [0; 4], Some(0), out, |w| {
-            w.write_kv_list(filters)
-        })
+        let slot_cap = self.rpc.slab().slot_size() as usize;
+        if out.len() < 2 || slot_cap < 4 {
+            return Err(errno::ERR_INVAL);
+        }
+        let req_len = {
+            let Some(dst) = self.rpc.slab_mut().slot_slice_mut(
+                SH_REQ_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                slot_cap as u32,
+            ) else {
+                return Err(errno::ERR_INVAL);
+            };
+            let mut w = WireWriter::new(dst);
+            if !w.write_kv_list(filters) {
+                return Err(errno::ERR_OVERFLOW);
+            }
+            w.finish() as u32
+        };
+
+        let mut total_count: u16 = 0;
+        let mut out_pos: usize = 2;
+        out[0..2].copy_from_slice(&0u16.to_le_bytes());
+        let mut cursor: u64 = 0;
+
+        loop {
+            let remaining = out.len().saturating_sub(out_pos);
+            let page_cap = slot_cap.min(remaining.saturating_add(2));
+            if page_cap < 4 {
+                break;
+            }
+            let ud = self.rpc.next_user_data();
+            let sqe = self.rpc.slab_sqe(
+                sh_op::STORE_QUERY,
+                ud,
+                SH_REQ_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                req_len,
+                [page_cap as u64, cursor, 0, 0],
+            );
+            let cqe = self.rpc.submit_sqe(sys, sqe)?;
+            if cqe.result < 0 {
+                return Err(cqe.result);
+            }
+            self.rpc.verify_slab_cqe(&cqe, SH_RESP_SLOT_IDX)?;
+            let len = (cqe.result as usize).min(page_cap);
+            if len < 2 {
+                return Err(errno::ERR_INVAL);
+            }
+            let mut hdr = [0u8; 2];
+            if !self.rpc.slab().read_into(
+                SH_RESP_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                &mut hdr,
+            ) {
+                return Err(errno::ERR_INVAL);
+            }
+            let page_count = u16::from_le_bytes(hdr);
+            let payload_len = len - 2;
+            if payload_len > out.len().saturating_sub(out_pos) {
+                break;
+            }
+            if payload_len > 0
+                && !self.rpc.slab().read_into(
+                    SH_RESP_SLOT_IDX,
+                    DEFAULT_IO_SLAB_OFFSET + 2,
+                    &mut out[out_pos..out_pos + payload_len],
+                )
+            {
+                return Err(errno::ERR_INVAL);
+            }
+            out_pos += payload_len;
+            total_count = total_count.saturating_add(page_count);
+            let next_cursor = (cqe.aux64 >> 32) as u64;
+            if next_cursor == 0 || next_cursor <= cursor || page_count == 0 {
+                break;
+            }
+            cursor = next_cursor;
+        }
+        out[0..2].copy_from_slice(&total_count.to_le_bytes());
+        Ok(out_pos)
     }
 
     /// Creates or overwrites a named `cairn-store` object, returning its assigned object ID.
@@ -844,5 +932,33 @@ impl ShellRpcClient {
         self.call_req_resp(sys, sh_op::AUDIO_CMD, [0; 4], Some(0), out, |w| {
             w.write_str16(args)
         })
+    }
+
+    /// Admin-only: triggers `CAIRN TOPPLED` (`sh_op::DEBUG_TOPPLE`, mode 0 = kernel, 1 = init).
+    pub fn debug_topple(&mut self, sys: &mut SystemRing, mode: u32) -> Result<(), i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: sh_op::DEBUG_TOPPLE,
+                user_data: ud,
+                args: [mode as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Admin-only: fetches supervisor-tracked domain records (`sh_op::LIST_DOMAINS`) into `out`.
+    pub fn list_domains_raw(
+        &mut self,
+        sys: &mut SystemRing,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::LIST_DOMAINS, [0; 4], out)
     }
 }

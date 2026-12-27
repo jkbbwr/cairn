@@ -2,39 +2,42 @@
 #![cfg_attr(not(test), no_main)]
 #![cfg_attr(test, allow(dead_code, unused_imports))]
 
-//! Cairn OS standalone VT100/ANSI graphical terminal emulator (`term`).
+//! Cairn OS pure VT100/ANSI graphical terminal emulator (`term`).
 //!
-//! Renders a dynamically resizable VT100/ANSI terminal grid (`TermGrid`) into its own
-//! `MemoryObject` pixel surface using `cairn_gpu::Canvas`:
-//! - **Interactive mode**: when connected to `fb-svc` (`cairn.fb.v1`) via launch properties,
-//!   creates a tiled `TrustTier::User` compositor surface, transfers its `MemoryObject`
-//!   read-only (`READ | MAP`) via `OP_CAP_SEND`, handles `INPUT_EVENT_RESIZE` dynamically,
-//!   presents incremental dirty rectangles via `SURFACE_PRESENT`, and runs a full
-//!   interactive Cairn shell (line editing, history, scrollback, built-ins `ls`/`cat`/
-//!   `store`/`env`/`sys`/`help`/`clear`/`exit`, and spawning any Cairn program via
-//!   `cairn::std::process::Command`).
-//! - **Standalone / `--demo` mode**: allocates a `MemoryObject` (falling back to a heap
-//!   pixel buffer when unavailable), renders a full ANSI-colored Cairn terminal session +
-//!   incremental dirty-rect update, and reports surface geometry, backing, dirty rect,
-//!   scrollback depth, and deterministic FNV-1a pixel checksum to stdout.
+//! Renders an ANSI/VT100 terminal grid (`grid.rs`) into a zero-copy `MemoryObject` pixel
+//! surface over `cairn.fb.v1` and bridges keyboard input, window resize (`SIGWINCH`), and
+//! live byte output directly to a capability-scoped `pty-svc` (`cairn.pty.v1`) master handle.
+//!
+//! All shell logic lives in Cairn's real shell (`cairn-sh` / `sh`) on the slave side of the
+//! PTY — zero duplicated shell code inside `term`.
 
 extern crate alloc;
 
 mod grid;
 
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ptr::NonNull;
+
 use cairn::gui::{
     Canvas, FbInputEvent, GuiWindow, GuiWindowConfig, SurfaceMemory, fb_input_kind,
 };
 use cairn::prelude::*;
-use cairn::std::{env, fs, process::Command, store, sys, time};
-use cairn_svc::fb::FbServiceClient;
-
-use crate::grid::{
-    CELL_H, CELL_W, TERM_COLS, TERM_PIXEL_H, TERM_PIXEL_W, TERM_ROWS, TermGrid, fnv1a_pixels,
+use cairn::std::{env, time};
+use cairn_abi::{
+    CapId, ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, RingProducer, Sqe, TrustTier, opcode,
 };
+use cairn_rt::SlabView;
+use cairn_svc::pty::PtyClient;
 
-// Evdev keycodes for line editing, history, and scrollback navigation.
+use crate::grid::{CELL_H, CELL_W, TERM_COLS, TERM_PIXEL_H, TERM_PIXEL_W, TERM_ROWS, TermGrid};
+
+// Evdev keycodes used for VT100 escape sequence translation & scrollback.
 const KEY_BACKSPACE: u32 = 14;
+const KEY_TAB: u32 = 15;
+const KEY_ENTER: u32 = 28;
+const KEY_KPENTER: u32 = 96;
 const KEY_HOME: u32 = 102;
 const KEY_UP: u32 = 103;
 const KEY_PAGEUP: u32 = 104;
@@ -43,18 +46,15 @@ const KEY_RIGHT: u32 = 106;
 const KEY_END: u32 = 107;
 const KEY_DOWN: u32 = 108;
 const KEY_PAGEDOWN: u32 = 109;
+const KEY_INSERT: u32 = 110;
 const KEY_DELETE: u32 = 111;
 
-const MAX_HISTORY: usize = 64;
 const MAX_SURFACE_W: u32 = 1920;
 const MAX_SURFACE_H: u32 = 1200;
 
-/// Visual prompt prefix length (`"cairn@term:/$ "` = 14 columns).
-const PROMPT_STR: &str = "\x1b[1;32mcairn@term\x1b[0m:\x1b[1;34m/\x1b[0m$ ";
-const PROMPT_VISIBLE_COLS: usize = 14;
-/// Trusted-path SAK Admin Console prompt (`"cairn [sak] # "` = 14 columns).
-const SAK_PROMPT_STR: &str = "\x1b[1;31mcairn [sak]\x1b[0m # ";
-const SAK_PROMPT_VISIBLE_COLS: usize = 14;
+const PTY_RING_VA: u64 = 0x0000_0000_0D40_0000;
+const PTY_EP_CAP: CapId = CapId(42);
+const DEFAULT_PTY_SLAB_SLOTS: u32 = 16;
 
 /// Pixel buffer backing standalone / `--demo` rendering (`SurfaceMemory` or heap fallback).
 enum DemoSurface {
@@ -66,17 +66,16 @@ impl DemoSurface {
     fn allocate(width: u32, height: u32) -> Self {
         let width = width.max(CELL_W);
         let height = height.max(CELL_H);
-        match SurfaceMemory::allocate(width, height) {
-            Some(mem) => Self::MemoryObject(mem),
-            None => Self::Heap {
-                width,
-                height,
-                pixels: vec![0u32; (width as usize).saturating_mul(height as usize)],
-            },
+        if let Some(mem) = SurfaceMemory::allocate(width, height) {
+            return Self::MemoryObject(mem);
+        }
+        Self::Heap {
+            width,
+            height,
+            pixels: vec![0u32; (width as usize) * (height as usize)],
         }
     }
 
-    #[inline]
     fn size(&self) -> (u32, u32) {
         match self {
             Self::MemoryObject(m) => m.size(),
@@ -84,653 +83,210 @@ impl DemoSurface {
         }
     }
 
-    fn backing_name(&self) -> &'static str {
-        match self {
-            Self::MemoryObject(_) => "MemoryObject (zero-copy)",
-            Self::Heap { .. } => "heap canvas (fallback)",
-        }
-    }
-
     fn pixels(&self) -> &[u32] {
         match self {
             Self::MemoryObject(m) => m.pixels(),
-            Self::Heap { pixels, .. } => pixels.as_slice(),
+            Self::Heap { pixels, .. } => pixels,
         }
     }
 
     fn pixels_mut(&mut self) -> &mut [u32] {
         match self {
             Self::MemoryObject(m) => m.pixels_mut(),
-            Self::Heap { pixels, .. } => pixels.as_mut_slice(),
+            Self::Heap { pixels, .. } => pixels,
+        }
+    }
+
+    fn backing_name(&self) -> &'static str {
+        match self {
+            Self::MemoryObject(_) => "MemoryObject (zero-copy)",
+            Self::Heap { .. } => "heap-fallback",
         }
     }
 }
 
-/// Interactive line editor with cursor positioning and command history.
-struct LineEditor {
-    buf: Vec<char>,
-    cursor: usize,
-    history: Vec<String>,
-    hist_idx: Option<usize>,
-    draft: String,
+struct PtyMasterChannel {
+    client: PtyClient,
+    pty_id: u32,
+    master_token: u64,
 }
 
-impl LineEditor {
-    fn new() -> Self {
-        Self {
-            buf: Vec::new(),
-            cursor: 0,
-            history: Vec::new(),
-            hist_idx: None,
-            draft: String::new(),
+fn connect_pty_master() -> Option<PtyMasterChannel> {
+    let grant_id = env::var::<u64>("PTY_GRANT_ID").filter(|&v| v > 0)?;
+    let seq_tok = env::var::<u64>("PTY_SEQ_TOKEN").unwrap_or(0);
+    let pty_id = env::var::<u64>("PTY_ID").filter(|&v| v > 0)? as u32;
+    let master_token = env::var::<u64>("PTY_MASTER_TOKEN").filter(|&v| v > 0)?;
+
+    cairn::__rt::with_runtime(|rt| {
+        let ud_recv = rt.alloc_ud();
+        let recv = rt
+            .sys
+            .submit_sync(Sqe {
+                opcode: opcode::OP_CAP_RECV,
+                cap_or_grant: CapId::BOOTSTRAP_ENDPOINT.raw(),
+                user_data: ud_recv,
+                args: [grant_id, PTY_EP_CAP.raw() as u64, seq_tok, 0],
+                ..Sqe::default()
+            })
+            .ok()?;
+        if recv.result < 0 {
+            return None;
         }
-    }
-
-    fn as_string(&self) -> String {
-        self.buf.iter().collect()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-
-    fn clear_line(&mut self) {
-        self.buf.clear();
-        self.cursor = 0;
-        self.hist_idx = None;
-        self.draft.clear();
-    }
-
-    fn insert(&mut self, ch: char) {
-        self.buf.insert(self.cursor, ch);
-        self.cursor += 1;
-    }
-
-    fn backspace(&mut self) -> bool {
-        if self.cursor > 0 {
-            self.cursor -= 1;
-            self.buf.remove(self.cursor);
-            true
-        } else {
-            false
+        let ud_ring = rt.alloc_ud();
+        let ring_cqe = rt
+            .sys
+            .submit_sync(Sqe {
+                opcode: opcode::OP_RING_CREATE,
+                flags: 0,
+                cap_or_grant: PTY_EP_CAP.raw(),
+                user_data: ud_ring,
+                // role=1 (PRODUCER): maps producer page RW, consumer page RO, slab RW.
+                args: [PTY_RING_VA, 1, 0, 0],
+                ..Sqe::default()
+            })
+            .ok()?;
+        if ring_cqe.result < 0 {
+            return None;
         }
-    }
-
-    fn delete_at_cursor(&mut self) -> bool {
-        if self.cursor < self.buf.len() {
-            self.buf.remove(self.cursor);
-            true
-        } else {
-            false
+        let db_cap = CapId(ring_cqe.result as u32);
+        let slab_slot = (ring_cqe.aux32 & 0xFFFF) as u16;
+        let slab_gen = (ring_cqe.aux32 >> 16) as u16;
+        let ring_len = (ring_cqe.aux64 & 0xFFFF_FFFF) as u32;
+        let slot_size = (ring_cqe.aux64 >> 32) as u32;
+        if ring_len < 2 || !ring_len.is_power_of_two() || slot_size < PAGE_SIZE as u32 {
+            return None;
         }
-    }
-
-    fn move_left(&mut self) -> bool {
-        if self.cursor > 0 {
-            self.cursor -= 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn move_right(&mut self) -> bool {
-        if self.cursor < self.buf.len() {
-            self.cursor += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn move_home(&mut self) -> bool {
-        if self.cursor != 0 {
-            self.cursor = 0;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn move_end(&mut self) -> bool {
-        if self.cursor != self.buf.len() {
-            self.cursor = self.buf.len();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn kill_to_start(&mut self) -> bool {
-        if self.cursor > 0 {
-            self.buf.drain(..self.cursor);
-            self.cursor = 0;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn kill_to_end(&mut self) -> bool {
-        if self.cursor < self.buf.len() {
-            self.buf.truncate(self.cursor);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn push_history(&mut self, cmd: &str) {
-        let trimmed = cmd.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        if self.history.last().map(String::as_str) != Some(trimmed) {
-            if self.history.len() >= MAX_HISTORY {
-                self.history.remove(0);
-            }
-            self.history.push(String::from(trimmed));
-        }
-        self.hist_idx = None;
-        self.draft.clear();
-    }
-
-    fn history_up(&mut self) -> bool {
-        if self.history.is_empty() {
-            return false;
-        }
-        let next = match self.hist_idx {
-            None => {
-                self.draft = self.as_string();
-                self.history.len() - 1
-            }
-            Some(0) => return false,
-            Some(i) => i - 1,
+        let ring = unsafe {
+            RingProducer::new(
+                NonNull::new(PTY_RING_VA as usize as *mut ProducerControl)?,
+                NonNull::new((PTY_RING_VA + PAGE_SIZE as u64) as usize as *mut ConsumerControl)?,
+                NonNull::new((PTY_RING_VA + 64) as usize as *mut Sqe)?,
+                ring_len,
+                NonNull::new((PTY_RING_VA + PAGE_SIZE as u64 + 64) as usize as *mut Cqe)?,
+                ring_len,
+            )
         };
-        self.hist_idx = Some(next);
-        self.buf = self.history[next].chars().collect();
-        self.cursor = self.buf.len();
-        true
-    }
-
-    fn history_down(&mut self) -> bool {
-        let Some(cur) = self.hist_idx else {
-            return false;
+        let slab = unsafe {
+            SlabView::new(
+                (PTY_RING_VA + (2 * PAGE_SIZE) as u64) as usize as *mut u8,
+                slab_slot,
+                slab_gen,
+                slot_size,
+                DEFAULT_PTY_SLAB_SLOTS,
+            )
         };
-        if cur + 1 < self.history.len() {
-            let next = cur + 1;
-            self.hist_idx = Some(next);
-            self.buf = self.history[next].chars().collect();
-            self.cursor = self.buf.len();
-        } else {
-            self.hist_idx = None;
-            self.buf = self.draft.chars().collect();
-            self.cursor = self.buf.len();
-            self.draft.clear();
-        }
-        true
-    }
-
-    /// Redraws the current prompt line and positions the VT100 cursor cleanly.
-    fn render_line_with_prompt(&self, grid: &mut TermGrid, prompt: &str, prompt_cols: usize) {
-        let text = self.as_string();
-        grid.write_str("\r");
-        grid.write_str(prompt);
-        grid.write_str(&text);
-        grid.write_str("\x1b[K");
-        let target_col = (prompt_cols + self.cursor + 1).min(grid.cols());
-        grid.write_str(&format!("\x1b[{target_col}G"));
-    }
-
-    #[cfg(test)]
-    fn render_line(&self, grid: &mut TermGrid) {
-        self.render_line_with_prompt(grid, PROMPT_STR, PROMPT_VISIBLE_COLS);
-    }
+        Some(PtyMasterChannel {
+            client: PtyClient::new(ring, slab, db_cap),
+            pty_id,
+            master_token,
+        })
+    })
+    .flatten()
 }
 
-/// Splits a shell command line into tokens, supporting single and double quotes.
-fn split_shell_args(line: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut has_token = false;
-
-    for ch in line.chars() {
-        match ch {
-            '\'' if !in_double => {
-                in_single = !in_single;
-                has_token = true;
-            }
-            '"' if !in_single => {
-                in_double = !in_double;
-                has_token = true;
-            }
-            c if c.is_whitespace() && !in_single && !in_double => {
-                if has_token {
-                    args.push(core::mem::take(&mut cur));
-                    has_token = false;
-                }
-            }
-            c => {
-                cur.push(c);
-                has_token = true;
-            }
+/// Translates a pressed [`FbInputEvent`] keyboard event into VT100/ANSI input bytes
+/// suitable for writing into a `pty-svc` master stream.
+fn encode_key_to_vt100(ev: &FbInputEvent, out: &mut [u8; 8]) -> usize {
+    match ev.code {
+        KEY_UP => {
+            out[..3].copy_from_slice(b"\x1b[A");
+            return 3;
         }
+        KEY_DOWN => {
+            out[..3].copy_from_slice(b"\x1b[B");
+            return 3;
+        }
+        KEY_RIGHT => {
+            if ev.ctrl() {
+                out[..6].copy_from_slice(b"\x1b[1;5C");
+                return 6;
+            }
+            out[..3].copy_from_slice(b"\x1b[C");
+            return 3;
+        }
+        KEY_LEFT => {
+            if ev.ctrl() {
+                out[..6].copy_from_slice(b"\x1b[1;5D");
+                return 6;
+            }
+            out[..3].copy_from_slice(b"\x1b[D");
+            return 3;
+        }
+        KEY_HOME => {
+            out[..3].copy_from_slice(b"\x1b[H");
+            return 3;
+        }
+        KEY_END => {
+            out[..3].copy_from_slice(b"\x1b[F");
+            return 3;
+        }
+        KEY_INSERT => {
+            out[..4].copy_from_slice(b"\x1b[2~");
+            return 4;
+        }
+        KEY_DELETE => {
+            out[..4].copy_from_slice(b"\x1b[3~");
+            return 4;
+        }
+        KEY_BACKSPACE => {
+            if ev.alt() {
+                out[..2].copy_from_slice(&[0x1B, 0x7F]);
+                return 2;
+            }
+            out[0] = 0x7F;
+            return 1;
+        }
+        KEY_TAB => {
+            out[0] = b'\t';
+            return 1;
+        }
+        KEY_ENTER | KEY_KPENTER => {
+            out[0] = b'\r';
+            return 1;
+        }
+        _ => {}
     }
-    if has_token {
-        args.push(cur);
+
+    if let Some(ch) = ev.ascii() {
+        if ev.alt() && (0x20..=0x7E).contains(&ch) {
+            out[0] = 0x1B;
+            out[1] = ch;
+            return 2;
+        }
+        if ch == b'\n' {
+            out[0] = b'\r';
+            return 1;
+        }
+        out[0] = ch;
+        return 1;
     }
-    args
+    0
 }
 
-/// Writes arbitrary program output to `grid`, translating bare `\n` into `\r\n`.
-fn write_output_crlf(grid: &mut TermGrid, bytes: &[u8]) {
-    let text = String::from_utf8_lossy(bytes);
-    let mut prev_cr = false;
-    for ch in text.chars() {
-        if ch == '\n' && !prev_cr {
-            grid.put_char('\r');
-        }
-        grid.put_char(ch);
-        prev_cr = ch == '\r';
-    }
-    if !text.is_empty() && !text.ends_with('\n') {
-        grid.write_str("\r\n");
-    }
-}
-
-/// Executes one interactive command inside the graphical terminal.
-/// Returns `true` if the shell should exit.
-fn execute_command(
+fn handle_resize_event(
+    win: &mut GuiWindow,
     grid: &mut TermGrid,
-    line: &str,
-    fb: Option<&mut FbServiceClient>,
-    sak_mode: bool,
-) -> bool {
-    let mut tokens = split_shell_args(line);
-    if tokens.is_empty() {
-        return false;
-    }
-    let background = if tokens.last().map(String::as_str) == Some("&") {
-        tokens.pop();
-        true
-    } else {
-        false
-    };
-    if tokens.is_empty() {
-        return false;
-    }
-    let cmd = tokens[0].as_str();
-    let rest = &tokens[1..];
-
-    match cmd {
-        "exit" | "quit" => return true,
-        "clear" => {
-            grid.write_str("\x1b[2J\x1b[H");
-        }
-        "open" => {
-            if let Some(target) = rest.first().map(String::as_str) {
-                if let Some(fb_client) = fb {
-                    let res = cairn::__rt::with_runtime(|rt| {
-                        fb_client.request_spawn_named(&mut rt.sys, target)
-                    });
-                    match res {
-                        Some(Ok(())) => {
-                            let mode = if background { " &" } else { "" };
-                            grid.write_str(&format!("\x1b[32m[gui]\x1b[0m requested '{target}'{mode}\r\n"));
-                        }
-                        Some(Err(e)) => {
-                            grid.write_str(&format!("\x1b[31m[gui] open '{target}' failed: errno {e}\x1b[0m\r\n"));
-                        }
-                        None => {
-                            grid.write_str("\x1b[31m[gui] runtime unavailable\x1b[0m\r\n");
-                        }
-                    }
-                } else {
-                    grid.write_str("\x1b[33mopen: compositor not attached\x1b[0m\r\n");
-                }
-            } else {
-                grid.write_str("\x1b[33musage: open <app>\x1b[0m\r\n");
-            }
-        }
-        "help" => {
-            grid.write_str("\x1b[1;36mCairn Graphical Terminal Shell\x1b[0m\r\n");
-            grid.write_str("  \x1b[1;32mBuilt-ins:\x1b[0m\r\n");
-            grid.write_str("    ls [path]             List files/directories (default /)\r\n");
-            grid.write_str("    cat <path>            Print file contents\r\n");
-            grid.write_str("    store [ls|get|put|snaps]  Inspect cairn-store objects\r\n");
-            grid.write_str("    describe [svc [op]|protocol|caps]  Man-style protocol & cap reference\r\n");
-            grid.write_str("    env [set K V|unset K] View or edit domain environment\r\n");
-            grid.write_str("    sys                   Live Ring-0 telemetry (CPUs, RAM, traps)\r\n");
-            grid.write_str("    open <app>            Launch any GUI app by name\r\n");
-            if sak_mode {
-                grid.write_str("    topple [--init]       Trigger CAIRN TOPPLED fatal screen test (SAK)\r\n");
-            }
-            grid.write_str("    echo / clear / help / exit  Utilities & exit\r\n");
-            grid.write_str("  \x1b[1;32mDesktop shortcuts:\x1b[0m\r\n");
-            grid.write_str("    [CAIRN] / Alt+Space   Open App Launcher / Start Menu\r\n");
-            grid.write_str("    Super+Enter/A/C/M     Spawn Term / Tracker / Clock / Monitor\r\n");
-            grid.write_str("    Super+HJKL / Space / F Focus / Swap Master / Fullscreen\r\n");
-            grid.write_str("    Super+Q / Alt+1..3    Close window / Switch workspace\r\n");
-        }
-        "topple" => {
-            if !sak_mode {
-                grid.write_str(
-                    "\x1b[31mtopple: requires Trusted SAK Admin Console (press Ctrl+] first, then run `topple` or `topple --init`)\x1b[0m\r\n",
-                );
-            } else {
-                let mode = if rest.iter().any(|a| a == "--init") { 1 } else { 0 };
-                let res = cairn::__rt::with_runtime(|rt| match rt.proc.as_mut() {
-                    Some(proc_cli) => proc_cli.debug_topple(&mut rt.sys, mode),
-                    None => Err(cairn_abi::errno::ERR_NOSYS),
-                });
-                match res {
-                    Some(Ok(())) => {}
-                    Some(Err(e)) => {
-                        grid.write_str(&format!("\x1b[31mtopple failed (errno={e})\x1b[0m\r\n"));
-                    }
-                    None => {
-                        grid.write_str("\x1b[31mtopple: runtime unavailable\x1b[0m\r\n");
-                    }
-                }
-            }
-        }
-        "describe" => {
-            use cairn_svc::spec;
-            let text = match rest.first().map(String::as_str) {
-                None => spec::format_protocol_list(),
-                Some("protocol") | Some("protocols") if rest.len() <= 1 => {
-                    spec::format_protocol_list()
-                }
-                Some("protocol") | Some("protocols") => {
-                    let target = rest[1].as_str();
-                    match spec::find_protocol(target) {
-                        Some(p) => {
-                            if let Some(op_q) = rest.get(2) {
-                                match spec::find_op(p, op_q) {
-                                    Some(op) => spec::format_op_manpage(p, op),
-                                    None => format!(
-                                        "describe: unknown opcode '{op_q}' in protocol '{}'\n",
-                                        p.protocol_id
-                                    ),
-                                }
-                            } else {
-                                spec::format_protocol_summary(p)
-                            }
-                        }
-                        None => format!("describe: unknown protocol '{target}'\n"),
-                    }
-                }
-                Some("caps") | Some("cap") | Some("capabilities") => {
-                    let topic = rest.get(1).map(String::as_str);
-                    spec::format_caps_guide(topic).unwrap_or_else(|| {
-                        format!(
-                            "describe: unknown capability topic '{}' (try `describe caps`)\n",
-                            topic.unwrap_or("")
-                        )
-                    })
-                }
-                Some(target) => match spec::find_protocol(target) {
-                    Some(p) => {
-                        if let Some(op_q) = rest.get(1) {
-                            match spec::find_op(p, op_q) {
-                                Some(op) => spec::format_op_manpage(p, op),
-                                None => format!(
-                                    "describe: unknown opcode '{op_q}' in protocol '{}'\n",
-                                    p.protocol_id
-                                ),
-                            }
-                        } else {
-                            spec::format_protocol_summary(p)
-                        }
-                    }
-                    None => format!(
-                        "describe: unknown service/protocol '{target}' (try `describe protocol` or `describe caps`)\n"
-                    ),
-                },
-            };
-            write_output_crlf(grid, text.as_bytes());
-        }
-        "echo" => {
-            let joined = rest.join(" ");
-            grid.write_str(&joined);
-            grid.write_str("\r\n");
-        }
-        "ls" => {
-            let path = rest.first().map(String::as_str).unwrap_or("/");
-            match fs::read_dir(path) {
-                Ok(entries) => {
-                    if entries.is_empty() {
-                        grid.write_str("\x1b[90m(empty directory)\x1b[0m\r\n");
-                    } else {
-                        for e in entries {
-                            if e.is_dir {
-                                grid.write_str(&format!("\x1b[1;34m{}/\x1b[0m\r\n", e.name));
-                            } else {
-                                grid.write_str(&format!(
-                                    "{:<28} \x1b[90m{:>8} B\x1b[0m\r\n",
-                                    e.name, e.size
-                                ));
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    grid.write_str(&format!("\x1b[31mls: {path}: {e}\x1b[0m\r\n"));
-                }
-            }
-        }
-        "cat" => {
-            let Some(path) = rest.first().map(String::as_str) else {
-                grid.write_str("\x1b[33musage: cat <path>\x1b[0m\r\n");
-                return false;
-            };
-            match fs::read_to_string(path) {
-                Ok(text) => write_output_crlf(grid, text.as_bytes()),
-                Err(e) => grid.write_str(&format!("\x1b[31mcat: {path}: {e}\x1b[0m\r\n")),
-            }
-        }
-        "store" => {
-            let sub = rest.first().map(String::as_str).unwrap_or("ls");
-            match sub {
-                "ls" | "list" => match store::list() {
-                    Ok(objs) => {
-                        if objs.is_empty() {
-                            grid.write_str("\x1b[90m(cairn-store empty)\x1b[0m\r\n");
-                        } else {
-                            for o in objs {
-                                let seal = if o.sealed {
-                                    "\x1b[33m[sealed]\x1b[0m"
-                                } else {
-                                    "\x1b[90m[mut]\x1b[0m"
-                                };
-                                grid.write_str(&format!(
-                                    "#{:<3} {:<24} {:>7} B {}\r\n",
-                                    o.id, o.name, o.size, seal
-                                ));
-                            }
-                        }
-                    }
-                    Err(e) => grid.write_str(&format!("\x1b[31mstore ls: {e}\x1b[0m\r\n")),
-                },
-                "get" => {
-                    let Some(name) = rest.get(1).map(String::as_str) else {
-                        grid.write_str("\x1b[33musage: store get <name>\x1b[0m\r\n");
-                        return false;
-                    };
-                    match store::get_string(name) {
-                        Ok(s) => write_output_crlf(grid, s.as_bytes()),
-                        Err(e) => grid.write_str(&format!("\x1b[31mstore get {name}: {e}\x1b[0m\r\n")),
-                    }
-                }
-                "put" => {
-                    if rest.len() < 3 {
-                        grid.write_str("\x1b[33musage: store put <name> <text...>\x1b[0m\r\n");
-                        return false;
-                    }
-                    let name = rest[1].as_str();
-                    let body = rest[2..].join(" ");
-                    match store::put(name, body.as_bytes()) {
-                        Ok(()) => grid.write_str(&format!(
-                            "\x1b[32mstored\x1b[0m '{name}' ({} B)\r\n",
-                            body.len()
-                        )),
-                        Err(e) => grid.write_str(&format!("\x1b[31mstore put {name}: {e}\x1b[0m\r\n")),
-                    }
-                }
-                "snaps" => match store::snap_list() {
-                    Ok(snaps) => {
-                        if snaps.is_empty() {
-                            grid.write_str("\x1b[90m(no snapshots)\x1b[0m\r\n");
-                        } else {
-                            for s in snaps {
-                                grid.write_str(&format!(
-                                    "snap #{:<3} {:<20} ({} objects)\r\n",
-                                    s.id, s.name, s.object_count
-                                ));
-                            }
-                        }
-                    }
-                    Err(e) => grid.write_str(&format!("\x1b[31mstore snaps: {e}\x1b[0m\r\n")),
-                },
-                _ => {
-                    grid.write_str("\x1b[33musage: store [ls|get <name>|put <name> <val>|snaps]\x1b[0m\r\n");
-                }
-            }
-        }
-        "env" => match rest.first().map(String::as_str) {
-            None => {
-                let vars = env::vars();
-                if vars.is_empty() {
-                    grid.write_str("\x1b[90m(no env vars set)\x1b[0m\r\n");
-                } else {
-                    for (k, v) in vars {
-                        grid.write_str(&format!("\x1b[36m{k}\x1b[0m={v}\r\n"));
-                    }
-                }
-            }
-            Some("set") if rest.len() >= 3 => {
-                let val = rest[2..].join(" ");
-                env::set_var(&rest[1], val);
-            }
-            Some("unset") if rest.len() >= 2 => {
-                let _ = env::remove_var(&rest[1]);
-            }
-            _ => {
-                grid.write_str("\x1b[33musage: env | env set <KEY> <VAL> | env unset <KEY>\x1b[0m\r\n");
-            }
-        },
-        "sys" => match sys::telemetry() {
-            Ok(t) => {
-                let used_frames = t.total_frames.saturating_sub(t.free_frames);
-                let used_mib = used_frames / 256;
-                let total_mib = t.total_frames / 256;
-                let up_s = t.uptime_ns / 1_000_000_000;
-                grid.write_str("\x1b[1;36mCairn Ring-0 Telemetry\x1b[0m\r\n");
-                grid.write_str(&format!(
-                    "  CPUs    : {} online  |  IOMMU: {}\r\n",
-                    t.online_cpus,
-                    sys::iommu_kind_name(t.iommu_kind)
-                ));
-                grid.write_str(&format!(
-                    "  Memory  : {} / {} MiB  (free {} frames, slab {} frames)\r\n",
-                    used_mib, total_mib, t.free_frames, t.slab_frames
-                ));
-                grid.write_str(&format!(
-                    "  Domains : {}  |  VCores: {}/{} running  |  Uptime: {}s\r\n",
-                    t.active_domains, t.running_vcores, t.active_vcores, up_s
-                ));
-                grid.write_str(&format!(
-                    "  Counters: traps={}  sqpoll_ops={}  qsbr_epoch={}\r\n",
-                    t.trap_total_count, t.sqpoll_total_ops, t.qsbr_epoch
-                ));
-            }
-            Err(e) => grid.write_str(&format!("\x1b[31msys: {e}\x1b[0m\r\n")),
-        },
-        _ => {
-            // If `cmd` is a tagged `ui=gui` app in `cairn-store` and no CLI-only flags were
-            // passed (or `--gui` was passed), launch it as a graphical window via `fb-svc`.
-            let is_gui_launch = fb.is_some()
-                && (rest.is_empty() || rest.iter().any(|a| a == "--gui"))
-                && store::query(Some("ui=gui"))
-                    .map(|objs| objs.iter().any(|o| o.name == cmd))
-                    .unwrap_or(false);
-            if is_gui_launch {
-                if let Some(fb_client) = fb {
-                    let res = cairn::__rt::with_runtime(|rt| {
-                        fb_client.request_spawn_named(&mut rt.sys, cmd)
-                    });
-                    match res {
-                        Some(Ok(())) => {
-                            let mode = if background { " &" } else { "" };
-                            grid.write_str(&format!("\x1b[32m[gui]\x1b[0m launching '{cmd}'{mode}\r\n"));
-                        }
-                        Some(Err(e)) => {
-                            grid.write_str(&format!("\x1b[31mterm: {cmd}: launch error ({e})\x1b[0m\r\n"));
-                        }
-                        None => {
-                            grid.write_str("\x1b[31mterm: runtime unavailable\x1b[0m\r\n");
-                        }
-                    }
-                }
-            } else {
-                let mut command = Command::new(cmd);
-                command.args(rest.iter().map(String::as_str));
-                match command.output() {
-                    Ok(out) => {
-                        if !out.stdout.is_empty() {
-                            write_output_crlf(grid, &out.stdout);
-                        }
-                        if out.status != 0 {
-                            grid.write_str(&format!("\x1b[33m[exit {}]\x1b[0m\r\n", out.status));
-                        }
-                    }
-                    Err(Error::Errno(cairn_abi::errno::ERR_INVAL)) => {
-                        grid.write_str(&format!("\x1b[31mterm: {cmd}: command not found\x1b[0m\r\n"));
-                    }
-                    Err(e) => {
-                        grid.write_str(&format!("\x1b[31mterm: {cmd}: {e}\x1b[0m\r\n"));
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-fn write_demo_session(grid: &mut TermGrid) {
-    grid.write_str("\x1b[1;36mCAIRN OS // Graphical Terminal Emulator (term)\x1b[0m\r\n");
-    grid.write_str(
-        "\x1b[90m------------------------------------------------------------------------\x1b[0m\r\n",
-    );
-    grid.write_str("Surface  : \x1b[32m80x25 cells\x1b[0m (\x1b[33m640x400 BGRX8888\x1b[0m)\r\n");
-    grid.write_str(
-        "Protocol : \x1b[34mcairn.fb.v1\x1b[0m zero-copy RO MemoryObject + dirty-rect present\r\n",
-    );
-    grid.write_str(
-        "Security : \x1b[1;31m[SYSTEM]\x1b[0m \x1b[1;34m[USER]\x1b[0m \x1b[1;35m[UNTRUSTED / L2]\x1b[0m  SAK: Ctrl+]\r\n\r\n",
-    );
-
-    // Emit enough lines to exercise scrollback ring buffering as well as ANSI SGR colors.
-    for i in 1..=22u32 {
-        let color = 31 + (i % 6);
-        grid.write_str(&format!(
-            "\x1b[{color}m[{i:02}]\x1b[0m cairn-term: ANSI SGR palette + dirty-rect raster check\r\n"
-        ));
-    }
-    grid.write_str(PROMPT_STR);
-}
-
-fn handle_resize_event(win: &mut GuiWindow, grid: &mut TermGrid, new_w_px: u32, new_h_px: u32) {
-    let clamped_w = new_w_px.clamp(CELL_W, MAX_SURFACE_W);
-    let clamped_h = new_h_px.clamp(CELL_H, MAX_SURFACE_H);
-    if !grid.resize(clamped_w, clamped_h) {
-        return;
-    }
-    let (pix_w, pix_h) = grid.pixel_size();
-    if (pix_w, pix_h) == win.size() || win.resize(pix_w, pix_h) {
+    pty: Option<&mut PtyMasterChannel>,
+    new_w_px: u32,
+    new_h_px: u32,
+) {
+    if win.resize(new_w_px, new_h_px) {
+        let (actual_w, actual_h) = win.size();
+        grid.resize(actual_w, actual_h);
         grid.mark_all_dirty();
+        let new_cols = (actual_w / CELL_W).max(1) as u16;
+        let new_rows = (actual_h / CELL_H).max(1) as u16;
+        if let Some(ch) = pty {
+            let _ = cairn::__rt::with_runtime(|rt| {
+                let _ = ch.client.resize(
+                    rt.sys,
+                    ch.pty_id,
+                    ch.master_token,
+                    new_cols,
+                    new_rows,
+                );
+            });
+        }
     }
 }
 
@@ -740,36 +296,74 @@ fn run_interactive(grid: &mut TermGrid, title: &str, sak_mode: bool) -> Result<(
         .with_max_size(MAX_SURFACE_W, MAX_SURFACE_H)
         .with_token_tag(0x5445_524D);
     if sak_mode {
-        cfg = cfg.with_tier(cairn_abi::TrustTier::System);
+        cfg = cfg.with_tier(TrustTier::System);
     }
     let mut win = GuiWindow::open(cfg)?;
+    let mut pty = connect_pty_master();
 
-    // Fit terminal cell grid to the compositor-assigned tile dimensions immediately.
+    // Fit terminal cell grid to the compositor-assigned tile dimensions immediately and
+    // sync the initial PTY geometry (`cols x rows`).
     let (tile_w, tile_h) = win.size();
-    handle_resize_event(&mut win, grid, tile_w, tile_h);
+    handle_resize_event(&mut win, grid, pty.as_mut(), tile_w, tile_h);
 
-    let (prompt, prompt_cols) = if sak_mode {
-        (SAK_PROMPT_STR, SAK_PROMPT_VISIBLE_COLS)
-    } else {
-        (PROMPT_STR, PROMPT_VISIBLE_COLS)
-    };
-    if sak_mode {
-        grid.write_str("\x1b[1;31mCairn OS Trusted-Path SAK Admin Console [SYSTEM]\x1b[0m\r\n");
-        grid.write_str("Untrusted desktop input is suspended. Press \x1b[1;33mCtrl+]\x1b[0m or click \x1b[1;33m[Exit SAK]\x1b[0m to resume.\r\n");
-        grid.write_str("Type 'help', 'topple [--init]', 'describe', 'sys', 'store ls', or 'exit'.\r\n");
-    } else {
-        grid.write_str("\x1b[1;36mCairn OS VT100 Graphical Terminal\x1b[0m  (type 'help', Ctrl+D to exit)\r\n");
+    if pty.is_none() {
+        grid.write_str(
+            "\x1b[1;33mterm: no pty-svc channel attached (launch from Cairn GUI supervisor)\x1b[0m\r\n",
+        );
     }
-    grid.write_str(prompt);
 
-    let mut editor = LineEditor::new();
-    let mut events = [FbInputEvent::default(); 16];
+    let mut events = [FbInputEvent::default(); 32];
+    let mut rx_buf = [0u8; 2048];
+    let mut idle_ticks: u32 = 0;
 
     loop {
         if win.handle_lifecycle() {
             break;
         }
 
+        let mut had_activity = false;
+
+        // 1. Drain output bytes from the slave shell (`cairn-sh` / `edit` / `python`) via `pty-svc`.
+        if let Some(ch) = pty.as_mut() {
+            let mut slave_eof = false;
+            for _ in 0..8 {
+                let read_res = cairn::__rt::with_runtime(|rt| {
+                    ch.client
+                        .master_read(rt.sys, ch.pty_id, ch.master_token, &mut rx_buf)
+                });
+                match read_res {
+                    Some(Ok(n)) if n > 0 => {
+                        had_activity = true;
+                        if let Ok(s) = core::str::from_utf8(&rx_buf[..n]) {
+                            grid.write_str(s);
+                        } else {
+                            let lossy = String::from_utf8_lossy(&rx_buf[..n]);
+                            grid.write_str(&lossy);
+                        }
+                    }
+                    Some(Ok(_)) => break,
+                    Some(Err(_)) | None => {
+                        slave_eof = true;
+                        break;
+                    }
+                }
+            }
+            if !had_activity && (idle_ticks & 15) == 0 {
+                let state_res = cairn::__rt::with_runtime(|rt| {
+                    ch.client.get_state(rt.sys, ch.pty_id, ch.master_token)
+                });
+                if let Some(Ok(st)) = state_res
+                    && st.slave_closed
+                {
+                    slave_eof = true;
+                }
+            }
+            if slave_eof {
+                break;
+            }
+        }
+
+        // 2. Render dirty terminal cells & present to `fb-svc`.
         let dirty = {
             let mut canvas = win.canvas();
             grid.render_to_canvas(&mut canvas)
@@ -778,21 +372,19 @@ fn run_interactive(grid: &mut TermGrid, title: &str, sak_mode: bool) -> Result<(
             let _ = win.present_dirty(r);
         }
 
+        // 3. Poll compositor keyboard, scroll, and resize events.
         let Ok(n) = win.poll_events(&mut events) else {
             // Surface was closed by compositor chrome ([x] button or Super+Q).
             break;
         };
-
-        if n == 0 {
-            time::sleep_ms(16);
-            continue;
+        if n > 0 {
+            had_activity = true;
         }
 
-        let mut should_exit = false;
         for ev in &events[..n] {
             if ev.kind == fb_input_kind::RESIZE {
                 if ev.x > 0 && ev.y > 0 {
-                    handle_resize_event(&mut win, grid, ev.x as u32, ev.y as u32);
+                    handle_resize_event(&mut win, grid, pty.as_mut(), ev.x as u32, ev.y as u32);
                 }
                 continue;
             }
@@ -807,8 +399,6 @@ fn run_interactive(grid: &mut TermGrid, title: &str, sak_mode: bool) -> Result<(
             if ev.kind != fb_input_kind::KEY || !ev.pressed() {
                 continue;
             }
-
-            // Scrollback navigation (Shift+PgUp/PgDn or plain PgUp/PgDn).
             if ev.code == KEY_PAGEUP {
                 grid.scroll_up(5);
                 continue;
@@ -818,139 +408,71 @@ fn run_interactive(grid: &mut TermGrid, title: &str, sak_mode: bool) -> Result<(
                 continue;
             }
 
-            // Any other key resets scrollback back to live bottom.
             grid.scroll_reset();
 
-            // Cursor & history navigation keys.
-            match ev.code {
-                KEY_LEFT => {
-                    if editor.move_left() {
-                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
+            let mut seq = [0u8; 8];
+            let len = encode_key_to_vt100(ev, &mut seq);
+            if len > 0
+                && let Some(ch) = pty.as_mut()
+            {
+                let _ = cairn::__rt::with_runtime(|rt| {
+                    if len == 1 && seq[0] == 0x03 {
+                        let _ = ch.client.post_interrupt(rt.sys, ch.pty_id, ch.master_token);
                     }
-                    continue;
-                }
-                KEY_RIGHT => {
-                    if editor.move_right() {
-                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
-                    }
-                    continue;
-                }
-                KEY_HOME => {
-                    if editor.move_home() {
-                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
-                    }
-                    continue;
-                }
-                KEY_END => {
-                    if editor.move_end() {
-                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
-                    }
-                    continue;
-                }
-                KEY_UP => {
-                    if editor.history_up() {
-                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
-                    }
-                    continue;
-                }
-                KEY_DOWN => {
-                    if editor.history_down() {
-                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
-                    }
-                    continue;
-                }
-                KEY_DELETE => {
-                    if editor.delete_at_cursor() {
-                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
-                    }
-                    continue;
-                }
-                KEY_BACKSPACE => {
-                    if editor.backspace() {
-                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-
-            // Control key shortcuts & printable ASCII input.
-            if let Some(ch) = ev.ascii() {
-                match ch {
-                    0x01 if ev.ctrl() => {
-                        // Ctrl+A -> Home
-                        if editor.move_home() {
-                            editor.render_line_with_prompt(grid, prompt, prompt_cols);
-                        }
-                    }
-                    0x05 if ev.ctrl() => {
-                        // Ctrl+E -> End
-                        if editor.move_end() {
-                            editor.render_line_with_prompt(grid, prompt, prompt_cols);
-                        }
-                    }
-                    0x03 => {
-                        // Ctrl+C -> interrupt current line
-                        grid.write_str("^C\r\n");
-                        editor.clear_line();
-                        grid.write_str(prompt);
-                    }
-                    0x04 => {
-                        // Ctrl+D -> exit when line is empty, else delete-forward
-                        if editor.is_empty() {
-                            should_exit = true;
-                            break;
-                        } else if editor.delete_at_cursor() {
-                            editor.render_line_with_prompt(grid, prompt, prompt_cols);
-                        }
-                    }
-                    0x0B => {
-                        // Ctrl+K -> kill to end of line
-                        if editor.kill_to_end() {
-                            editor.render_line_with_prompt(grid, prompt, prompt_cols);
-                        }
-                    }
-                    0x0C => {
-                        // Ctrl+L -> clear screen and redraw prompt
-                        grid.write_str("\x1b[2J\x1b[H");
-                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
-                    }
-                    0x15 => {
-                        // Ctrl+U -> kill to start of line
-                        if editor.kill_to_start() {
-                            editor.render_line_with_prompt(grid, prompt, prompt_cols);
-                        }
-                    }
-                    b'\n' | b'\r' => {
-                        grid.write_str("\r\n");
-                        let cmd_line = editor.as_string();
-                        editor.push_history(&cmd_line);
-                        editor.clear_line();
-                        if execute_command(grid, &cmd_line, Some(win.fb_mut()), sak_mode) {
-                            should_exit = true;
-                            break;
-                        }
-                        grid.write_str(prompt);
-                    }
-                    0x08 | 0x7F => {
-                        if editor.backspace() {
-                            editor.render_line_with_prompt(grid, prompt, prompt_cols);
-                        }
-                    }
-                    0x20..=0x7E => {
-                        editor.insert(ch as char);
-                        editor.render_line_with_prompt(grid, prompt, prompt_cols);
-                    }
-                    _ => {}
-                }
+                    let _ =
+                        ch.client
+                            .master_write(rt.sys, ch.pty_id, ch.master_token, &seq[..len]);
+                });
             }
         }
-        if should_exit {
-            break;
+
+        if had_activity {
+            idle_ticks = 0;
+        } else {
+            idle_ticks = idle_ticks.saturating_add(1);
+            time::sleep_ms(8);
         }
     }
 
+    if let Some(mut ch) = pty {
+        let _ = cairn::__rt::with_runtime(|rt| {
+            let _ = ch.client.close(rt.sys, ch.pty_id, ch.master_token);
+        });
+    }
     Ok(())
+}
+
+fn write_demo_session(grid: &mut TermGrid) {
+    grid.write_str("\x1b[1;36mCAIRN OS // Graphical Terminal Emulator (term)\x1b[0m\r\n");
+    grid.write_str(
+        "\x1b[90m------------------------------------------------------------------------\x1b[0m\r\n",
+    );
+    grid.write_str("Surface  : \x1b[32m80x25 cells\x1b[0m (\x1b[33m640x400 BGRX8888\x1b[0m)\r\n");
+    grid.write_str(
+        "Protocol : \x1b[34mcairn.fb.v1\x1b[0m + \x1b[34mcairn.pty.v1\x1b[0m (pure VT100 PTY frontend)\r\n",
+    );
+    grid.write_str(
+        "Security : \x1b[1;31m[SYSTEM]\x1b[0m \x1b[1;34m[USER]\x1b[0m \x1b[1;35m[UNTRUSTED / L2]\x1b[0m  SAK: Ctrl+]\r\n\r\n",
+    );
+
+    for i in 1..=22u32 {
+        let color = 31 + (i % 6);
+        grid.write_str(&format!(
+            "\x1b[{color}m[term]\x1b[0m capability stream line {i:02}: SPSC ring + MemoryObject OK\r\n"
+        ));
+    }
+    grid.write_str("\x1b[1;32mcairn\x1b[0m \x1b[1;36m▸\x1b[0m ");
+}
+
+fn fnv1a_pixels(pixels: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &px in pixels {
+        for b in px.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+    h
 }
 
 #[cfg(not(test))]
@@ -969,7 +491,7 @@ fn main() -> Result<()> {
             "--help" | "-h" => {
                 println!("Usage: term [--demo] [--sak] [--title <name>]");
                 println!(
-                    "  VT100/ANSI graphical terminal emulator over cairn.fb.v1 MemoryObject surfaces."
+                    "  Pure VT100/ANSI graphical terminal emulator over cairn.fb.v1 + cairn.pty.v1."
                 );
                 return Ok(());
             }
@@ -999,7 +521,6 @@ fn main() -> Result<()> {
         grid.render_to_canvas(&mut canvas)
     };
 
-    // Write one incremental command onto the prompt row to verify tight dirty-rect tracking.
     grid.write_str("uname -a");
     let incr_dirty = {
         let mut canvas = Canvas::new(surf_w, surf_h, surf_w, surface.pixels_mut());
@@ -1041,37 +562,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shell_tokenizer_and_line_editor_history() {
-        assert_eq!(
-            split_shell_args("echo \"hello world\" 'foo bar' baz"),
-            vec!["echo", "hello world", "foo bar", "baz"]
-        );
-        assert!(split_shell_args("   ").is_empty());
+    fn encodes_vt100_arrows_ctrl_alt_and_ascii_keys() {
+        let mut buf = [0u8; 8];
+        let up = FbInputEvent::key(KEY_UP as u16, None, true, false, false, false);
+        let n = encode_key_to_vt100(&up, &mut buf);
+        assert_eq!(&buf[..n], b"\x1b[A");
 
-        let mut ed = LineEditor::new();
-        for ch in "abc".chars() {
-            ed.insert(ch);
-        }
-        assert!(ed.move_left());
-        ed.insert('X');
-        assert_eq!(ed.as_string(), "abXc");
-        assert!(ed.backspace());
-        assert_eq!(ed.as_string(), "abc");
-        assert!(ed.move_home());
-        assert!(ed.delete_at_cursor());
-        assert_eq!(ed.as_string(), "bc");
-        assert!(ed.move_end());
-        ed.push_history("first");
-        ed.push_history("second");
-        ed.clear_line();
-        ed.insert('d');
-        assert!(ed.history_up());
-        assert_eq!(ed.as_string(), "second");
-        assert!(ed.history_up());
-        assert_eq!(ed.as_string(), "first");
-        assert!(ed.history_down());
-        assert_eq!(ed.as_string(), "second");
-        assert!(ed.history_down());
-        assert_eq!(ed.as_string(), "d");
+        let ctrl_left = FbInputEvent::key(KEY_LEFT as u16, None, true, true, false, false);
+        let n = encode_key_to_vt100(&ctrl_left, &mut buf);
+        assert_eq!(&buf[..n], b"\x1b[1;5D");
+
+        let alt_b = FbInputEvent::key(48, Some(b'b'), true, false, false, true);
+        let n = encode_key_to_vt100(&alt_b, &mut buf);
+        assert_eq!(&buf[..n], b"\x1bb");
+
+        let enter = FbInputEvent::key(KEY_ENTER as u16, Some(b'\n'), true, false, false, false);
+        let n = encode_key_to_vt100(&enter, &mut buf);
+        assert_eq!(&buf[..n], b"\r");
+
+        let bs = FbInputEvent::key(KEY_BACKSPACE as u16, Some(0x08), true, false, false, false);
+        let n = encode_key_to_vt100(&bs, &mut buf);
+        assert_eq!(&buf[..n], b"\x7f");
     }
 }

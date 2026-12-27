@@ -37,7 +37,18 @@ impl InitShellHost {
 
     /// Handle one `cairn.sh.v1` User-tier RPC SQE from the isolated `sh` domain.
     /// Returns `(reply_cqe, sak_triggered)`.
-    pub(super) fn handle_sh_rpc_sqe(&mut self, sqe: Sqe, mut slab: SlabView) -> (Cqe, bool) {
+    pub(super) fn handle_sh_rpc_sqe(&mut self, sqe: Sqe, slab: SlabView) -> (Cqe, bool) {
+        self.handle_sh_rpc_sqe_with_priv(sqe, slab, false)
+    }
+
+    /// Handle one `cairn.sh.v1` RPC SQE with explicit supervisor privilege (`is_admin = true`
+    /// ONLY for supervisor-spawned `TrustTier::System` SAK Admin Console sessions).
+    pub(crate) fn handle_sh_rpc_sqe_with_priv(
+        &mut self,
+        sqe: Sqe,
+        mut slab: SlabView,
+        is_admin: bool,
+    ) -> (Cqe, bool) {
         use cairn_svc::sh_rpc::{
             SH_EXEC_FLAG_CAPTURE_STDOUT, SH_HTTP_FLAG_TLS, SH_REQ_SLOT_IDX, SH_RESP_SLOT_IDX,
             ShNetInfo, ShSysInfo, WireReader, WireWriter, encode_exec_response, encode_fs_entry,
@@ -258,11 +269,12 @@ impl InitShellHost {
                             match self.store_query(&filters) {
                                 Ok(objs) => {
                                     let max_resp = (sqe.args[0] as usize).clamp(4, slot_size);
+                                    let start_idx = sqe.args[1] as usize;
                                     let mut out = vec![0u8; max_resp];
                                     let mut w = WireWriter::new(&mut out);
                                     let _ = w.write_u16(0);
                                     let mut count = 0u16;
-                                    for o in &objs {
+                                    for o in objs.iter().skip(start_idx) {
                                         let tag_refs: Vec<(&str, &str)> = o
                                             .tags
                                             .iter()
@@ -281,9 +293,15 @@ impl InitShellHost {
                                         }
                                         count = count.saturating_add(1);
                                     }
+                                    let consumed = start_idx.saturating_add(count as usize);
+                                    let next_cursor = if count > 0 && consumed < objs.len() {
+                                        consumed as u32
+                                    } else {
+                                        0
+                                    };
                                     let _ = w.patch_u16(0, count);
                                     let len = w.finish();
-                                    reply_slab(&out[..len])
+                                    reply_slab_extra(&out[..len], next_cursor)
                                 }
                                 Err(e) => Cqe::simple(sqe.user_data, e, 0),
                             }
@@ -739,6 +757,66 @@ impl InitShellHost {
                     None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
                 };
                 (cqe, false)
+            }
+            sh_op::DEBUG_TOPPLE => {
+                if !is_admin {
+                    self.record_audit_event(
+                        cairn_svc::log_svc::AuditKind::CapDenied,
+                        "sh",
+                        "User sh attempted Admin-gated DEBUG_TOPPLE",
+                    );
+                    (Cqe::simple(sqe.user_data, errno::ERR_PERM, 0), false)
+                } else {
+                    let mode = sqe.args[0] as u32;
+                    let cqe = match self.trigger_topple(mode) {
+                        Ok(()) => Cqe::simple(sqe.user_data, errno::OK, 0),
+                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                    };
+                    (cqe, false)
+                }
+            }
+            sh_op::LIST_DOMAINS => {
+                if !is_admin {
+                    (Cqe::simple(sqe.user_data, errno::ERR_PERM, 0), false)
+                } else {
+                    let domains = self.list_domains();
+                    let rec_size = core::mem::size_of::<cairn_svc::proc::ProcDomainRecord>();
+                    let max_resp = (sqe.args[0] as usize).min(slot_size);
+                    let mut out = Vec::with_capacity(max_resp);
+                    for d in domains {
+                        if out.len() + rec_size > max_resp {
+                            break;
+                        }
+                        let mut rec = cairn_svc::proc::ProcDomainRecord {
+                            cap_id: d.cap_id,
+                            domain_id: d.domain_id,
+                            trust_tier: d.trust_tier as u8,
+                            state: d.state.clamp(0, 255) as u8,
+                            tap_active: u8::from(d.tap_active),
+                            alias_len: 0,
+                            _pad: 0,
+                            ring_enters: d.ring_enters,
+                            sqes_processed: d.sqes_processed,
+                            faults_inline: d.faults_inline,
+                            faults_pager: d.faults_pager,
+                            quota_used: d.quota_used,
+                            quota_limit: d.quota_limit,
+                            alias: [0u8; 32],
+                        };
+                        let ab = d.alias.as_bytes();
+                        let alen = ab.len().min(32);
+                        rec.alias[..alen].copy_from_slice(&ab[..alen]);
+                        rec.alias_len = alen as u8;
+                        let bytes = unsafe {
+                            core::slice::from_raw_parts(
+                                (&rec as *const cairn_svc::proc::ProcDomainRecord) as *const u8,
+                                rec_size,
+                            )
+                        };
+                        out.extend_from_slice(bytes);
+                    }
+                    (reply_slab(&out), false)
+                }
             }
             sh_op::FS_MOUNT
             | sh_op::FS_UMOUNT

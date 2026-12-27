@@ -29,7 +29,7 @@ pub use boottree::{BootNode, NodeKind, parse_boot_tree, render_supervision_tree}
 pub use commands::{
     JobStatus, KNOWN_COMMANDS, ShellJob, ShellPrivilege, ShellState, exec_command,
     exec_command_with_privilege, format_hex_dump, parse_human_size, run_admin_session,
-    run_admin_shell, run_shell, run_shell_with_state,
+    run_admin_shell, run_shell, run_shell_once_with_state, run_shell_with_state,
 };
 pub use editor::{CompletionContext, EditEvent, LineEditor, MAX_HISTORY, SAK_BYTE};
 pub use highlight::{

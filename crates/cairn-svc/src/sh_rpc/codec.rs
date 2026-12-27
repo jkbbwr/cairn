@@ -286,6 +286,12 @@ pub mod sh_op {
 
     /// Execute an `audio` subcommand against `audio-svc` (`args: str16` in slot 0, `args[0] = max_resp`).
     pub const AUDIO_CMD: u16 = 55;
+
+    /// Admin-only: trigger `CAIRN TOPPLED` fatal screen test (`args[0] = mode`: 0 kernel, 1 init).
+    pub const DEBUG_TOPPLE: u16 = 56;
+
+    /// Admin-only: list supervisor-tracked domains (`args[0] = max_resp_bytes`).
+    pub const LIST_DOMAINS: u16 = 57;
 }
 
 /// Fixed 32-byte non-privileged system summary returned by [`sh_op::SYS_INFO`].

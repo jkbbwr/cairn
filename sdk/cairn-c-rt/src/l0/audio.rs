@@ -83,9 +83,13 @@ fn connect_audio_channel(state: &mut AppState) -> Result<AudioClientState, i64> 
     let launch_info = state.with_launch_view(|view| {
         let grant_id = prop_u64(&view, "AUDIO_GRANT_ID").unwrap_or(0);
         let seq_tok = prop_u64(&view, "AUDIO_SEQ_TOKEN").unwrap_or(0);
-        let fb_ep = prop_cap(&view, "FB_ENDPOINT_CAP")
-            .unwrap_or(CapId(state.rt.bootstrap().cap_endpoint_cap));
-        (grant_id, seq_tok, fb_ep)
+        let recv_ep = if prop_u64(&view, "FB_GRANT_ID").is_some_and(|v| v > 0) {
+            CapId::BOOTSTRAP_ENDPOINT
+        } else {
+            prop_cap(&view, "FB_ENDPOINT_CAP")
+                .unwrap_or(CapId(state.rt.bootstrap().cap_endpoint_cap))
+        };
+        (grant_id, seq_tok, recv_ep)
     });
 
     let Some((grant_id, seq_tok, fb_ep)) = launch_info else {

@@ -323,18 +323,95 @@ impl Drop for SurfaceMemory {
     }
 }
 
-/// Returns `true` if `fb-svc` launch environment properties (`FB_PROD_VA` or
-/// `FB_ENDPOINT_CAP`) are present in this process's `LaunchBlock`.
+/// Returns `true` if `fb-svc` launch environment properties (`FB_GRANT_ID`, `FB_PROD_VA`,
+/// or `FB_ENDPOINT_CAP`) are present in this process's `LaunchBlock`.
 pub fn has_fb_env() -> bool {
-    env::var::<u64>("FB_PROD_VA").is_some_and(|v| v != 0)
+    env::var::<u64>("FB_GRANT_ID").is_some_and(|v| v != 0)
+        || env::var::<u64>("FB_PROD_VA").is_some_and(|v| v != 0)
         || env::var::<CapId>("FB_ENDPOINT_CAP").is_some_and(|c| c != CapId::INVALID)
 }
 
 /// Connects an [`FbServiceClient`] from the standard `FB_*` launch properties populated by
 /// `init` when launching graphical applications under `fb-svc`.
 ///
+/// Prefers the unified capability-grant path (`FB_GRANT_ID` / `FB_SEQ_TOKEN` escrowed over
+/// `CapId::BOOTSTRAP_ENDPOINT` so `cairn.proc.v1` remains the universal bootstrap ring for
+/// every CLI and GUI process), falling back to legacy direct `FB_PROD_VA` mapping if present.
+///
 /// Returns `(client, endpoint_cap)` or `None` if not launched in a graphical session.
 pub fn connect_fb_from_env() -> Option<(FbServiceClient, CapId)> {
+    const FB_RING_VA: u64 = 0x0000_0000_0C40_0000;
+    const FB_EP_CAP: CapId = CapId(39);
+    const DEFAULT_FB_SLAB_SLOTS: u32 = 16;
+
+    if let Some(grant_id) = env::var::<u64>("FB_GRANT_ID").filter(|&v| v > 0) {
+        let seq_tok = env::var::<u64>("FB_SEQ_TOKEN").unwrap_or(0);
+        return crate::__rt::with_runtime(|rt| {
+            let ud_recv = rt.alloc_ud();
+            let recv = rt
+                .sys
+                .submit_sync(Sqe {
+                    opcode: opcode::OP_CAP_RECV,
+                    cap_or_grant: CapId::BOOTSTRAP_ENDPOINT.raw(),
+                    user_data: ud_recv,
+                    args: [grant_id, FB_EP_CAP.raw() as u64, seq_tok, 0],
+                    ..Sqe::default()
+                })
+                .ok()?;
+            if recv.result < 0 {
+                return None;
+            }
+            let ud_ring = rt.alloc_ud();
+            let ring_cqe = rt
+                .sys
+                .submit_sync(Sqe {
+                    opcode: opcode::OP_RING_CREATE,
+                    flags: 0,
+                    cap_or_grant: FB_EP_CAP.raw(),
+                    user_data: ud_ring,
+                    // role=1 (PRODUCER): maps producer page RW, consumer page RO, slab RW.
+                    args: [FB_RING_VA, 1, 0, 0],
+                    ..Sqe::default()
+                })
+                .ok()?;
+            if ring_cqe.result < 0 {
+                return None;
+            }
+            let db_cap = CapId(ring_cqe.result as u32);
+            let slab_slot = (ring_cqe.aux32 & 0xFFFF) as u16;
+            let slab_gen = (ring_cqe.aux32 >> 16) as u16;
+            let ring_len = (ring_cqe.aux64 & 0xFFFF_FFFF) as u32;
+            let slot_size = (ring_cqe.aux64 >> 32) as u32;
+            if ring_len < 2 || !ring_len.is_power_of_two() || slot_size < PAGE_SIZE as u32 {
+                return None;
+            }
+            let ring = unsafe {
+                RingProducer::new(
+                    NonNull::new(FB_RING_VA as usize as *mut ProducerControl)?,
+                    NonNull::new((FB_RING_VA + PAGE_SIZE as u64) as usize as *mut ConsumerControl)?,
+                    NonNull::new((FB_RING_VA + 64) as usize as *mut Sqe)?,
+                    ring_len,
+                    NonNull::new((FB_RING_VA + PAGE_SIZE as u64 + 64) as usize as *mut Cqe)?,
+                    ring_len,
+                )
+            };
+            let slab = unsafe {
+                SlabView::new(
+                    (FB_RING_VA + (2 * PAGE_SIZE) as u64) as usize as *mut u8,
+                    slab_slot,
+                    slab_gen,
+                    slot_size,
+                    DEFAULT_FB_SLAB_SLOTS,
+                )
+            };
+            Some((
+                FbServiceClient::new(ring, slab, db_cap).with_endpoint(FB_EP_CAP),
+                FB_EP_CAP,
+            ))
+        })
+        .flatten();
+    }
+
     let prod_va = env::var::<u64>("FB_PROD_VA")?;
     let cons_va = env::var::<u64>("FB_CONS_VA")?;
     let sq_va = env::var::<u64>("FB_SQ_VA")?;

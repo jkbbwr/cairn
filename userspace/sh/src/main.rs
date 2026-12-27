@@ -17,14 +17,20 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
+use core::ptr::NonNull;
 
-use cairn_abi::{CapId, FlightRecord, TrustTier, enter_flags, errno, iommu_kind};
-use cairn_rt::{SystemRing, UserBootstrap, ring_enter};
+use cairn_abi::{
+    CapId, ConsumerControl, Cqe, FlightRecord, PAGE_SIZE, ProducerControl, RingProducer, Sqe,
+    TrustTier, enter_flags, errno, iommu_kind, opcode,
+};
+use cairn_rt::{SlabView, SystemRing, UserBootstrap, ring_enter};
 use cairn_sh::{
     ShellCapEntry, ShellDomainEntry, ShellFsEntry, ShellHost, ShellNetInfo, ShellPciDev,
     ShellPrivilege, ShellStoreObj, ShellStoreSnap, ShellSysInfo, ShellTapSnapshot,
 };
 use cairn_std::DemandZeroHeap;
+use cairn_svc::proc::{LaunchPropValue, ProcDomainRecord};
+use cairn_svc::pty::PtyClient;
 use cairn_svc::sh_rpc::{
     ShellRpcClient, WireReader, decode_fs_entry, decode_initrd_entry, decode_snap_entry,
 };
@@ -34,9 +40,12 @@ static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
 const HEAP_SIZE_BYTES: usize = 16 * 1024 * 1024;
+const PTY_RING_VA: u64 = 0x0000_0000_0D40_0000;
+const PTY_EP_CAP: CapId = CapId(42);
+const DEFAULT_PTY_SLAB_SLOTS: u32 = 16;
 const RX_BUF_CAP: usize = 256;
-/// Minimum scratch buffer capacity for `RpcShellHost` RPC responses (64 KiB, well above a 4 KiB slab slot).
-const SH_SCRATCH_MIN_CAP: usize = 64 * 1024;
+/// Scratch buffer capacity for `RpcShellHost` RPC responses (256 KiB, handles paginated store listings).
+const SH_SCRATCH_MIN_CAP: usize = 256 * 1024;
 
 const ADMIN_DENIAL_MSG: &str = "ERR_PERM — requires Trusted Admin Console (press Ctrl+])\n";
 const ADMIN_HINT_MSG: &str = "(requires Admin Console — press Ctrl+] to escalate)\n";
@@ -64,9 +73,93 @@ fn arch_name() -> &'static str {
     }
 }
 
+struct PtySlaveChannel {
+    client: PtyClient,
+    pty_id: u32,
+    slave_token: u64,
+    closed: bool,
+}
+
+fn connect_pty_slave(sys: &mut SystemRing, rpc: &ShellRpcClient) -> Option<PtySlaveChannel> {
+    let view = rpc.launch_view()?;
+    let prop_u64 = |k: &str| match view.prop_by_key(k)? {
+        LaunchPropValue::Int(v) if v > 0 => Some(v as u64),
+        _ => None,
+    };
+    let grant_id = prop_u64("PTY_GRANT_ID")?;
+    let seq_tok = match view.prop_by_key("PTY_SEQ_TOKEN") {
+        Some(LaunchPropValue::Int(v)) if v >= 0 => v as u64,
+        _ => 0,
+    };
+    let pty_id = prop_u64("PTY_ID")? as u32;
+    let slave_token = prop_u64("PTY_SLAVE_TOKEN")?;
+
+    let recv = sys
+        .submit_sync(Sqe {
+            opcode: opcode::OP_CAP_RECV,
+            cap_or_grant: CapId::BOOTSTRAP_ENDPOINT.raw(),
+            user_data: 0x5348_0001,
+            args: [grant_id, PTY_EP_CAP.raw() as u64, seq_tok, 0],
+            ..Sqe::default()
+        })
+        .ok()?;
+    if recv.result < 0 {
+        return None;
+    }
+    let ring_cqe = sys
+        .submit_sync(Sqe {
+            opcode: opcode::OP_RING_CREATE,
+            flags: 0,
+            cap_or_grant: PTY_EP_CAP.raw(),
+            user_data: 0x5348_0002,
+            // role=1 (PRODUCER): maps producer page RW, consumer page RO, slab RW.
+            args: [PTY_RING_VA, 1, 0, 0],
+            ..Sqe::default()
+        })
+        .ok()?;
+    if ring_cqe.result < 0 {
+        return None;
+    }
+    let db_cap = CapId(ring_cqe.result as u32);
+    let slab_slot = (ring_cqe.aux32 & 0xFFFF) as u16;
+    let slab_gen = (ring_cqe.aux32 >> 16) as u16;
+    let ring_len = (ring_cqe.aux64 & 0xFFFF_FFFF) as u32;
+    let slot_size = (ring_cqe.aux64 >> 32) as u32;
+    if ring_len < 2 || !ring_len.is_power_of_two() || slot_size < PAGE_SIZE as u32 {
+        return None;
+    }
+    let ring = unsafe {
+        RingProducer::new(
+            NonNull::new(PTY_RING_VA as usize as *mut ProducerControl)?,
+            NonNull::new((PTY_RING_VA + PAGE_SIZE as u64) as usize as *mut ConsumerControl)?,
+            NonNull::new((PTY_RING_VA + 64) as usize as *mut Sqe)?,
+            ring_len,
+            NonNull::new((PTY_RING_VA + PAGE_SIZE as u64 + 64) as usize as *mut Cqe)?,
+            ring_len,
+        )
+    };
+    let slab = unsafe {
+        SlabView::new(
+            (PTY_RING_VA + (2 * PAGE_SIZE) as u64) as usize as *mut u8,
+            slab_slot,
+            slab_gen,
+            slot_size,
+            DEFAULT_PTY_SLAB_SLOTS,
+        )
+    };
+    Some(PtySlaveChannel {
+        client: PtyClient::new(ring, slab, db_cap),
+        pty_id,
+        slave_token,
+        closed: false,
+    })
+}
+
 struct RpcShellHost {
     sys: SystemRing,
     rpc: ShellRpcClient,
+    pty: Option<PtySlaveChannel>,
+    is_admin: bool,
     rx_buf: [u8; RX_BUF_CAP],
     rx_head: usize,
     rx_len: usize,
@@ -74,11 +167,20 @@ struct RpcShellHost {
 }
 
 impl RpcShellHost {
-    fn new(sys: SystemRing, rpc: ShellRpcClient) -> Self {
+    fn new(mut sys: SystemRing, rpc: ShellRpcClient) -> Self {
         let cap = rpc.slab_slot_size().max(SH_SCRATCH_MIN_CAP);
+        let is_admin = rpc.launch_view().is_some_and(|v| {
+            matches!(
+                v.prop_by_key("SH_ADMIN"),
+                Some(LaunchPropValue::Int(1)) | Some(LaunchPropValue::Bool(true))
+            )
+        });
+        let pty = connect_pty_slave(&mut sys, &rpc);
         Self {
             sys,
             rpc,
+            pty,
+            is_admin,
             rx_buf: [0u8; RX_BUF_CAP],
             rx_head: 0,
             rx_len: 0,
@@ -92,6 +194,39 @@ impl RpcShellHost {
         }
         self.rx_head = 0;
         self.rx_len = 0;
+        if let Some(pty) = self.pty.as_mut() {
+            if pty.closed {
+                return 0;
+            }
+            match pty
+                .client
+                .slave_read(&mut self.sys, pty.pty_id, pty.slave_token, &mut self.rx_buf)
+            {
+                Ok(n) if n > 0 => {
+                    self.rx_len = n;
+                    return n;
+                }
+                Ok(_) => {
+                    if let Ok(st) =
+                        pty.client
+                            .get_state(&mut self.sys, pty.pty_id, pty.slave_token)
+                        && st.master_closed
+                    {
+                        pty.closed = true;
+                        let _ = pty.client.close(&mut self.sys, pty.pty_id, pty.slave_token);
+                        // Signal clean EOF (Ctrl+D) so `cairn-sh` exits when its GUI window closes.
+                        self.rx_buf[0] = 0x04;
+                        self.rx_len = 1;
+                        return 1;
+                    }
+                    return 0;
+                }
+                Err(_) => {
+                    pty.closed = true;
+                    return 0;
+                }
+            }
+        }
         match self.rpc.console_read(&mut self.sys, &mut self.rx_buf) {
             Ok(n) => {
                 self.rx_len = n;
@@ -104,7 +239,11 @@ impl RpcShellHost {
 
 impl ShellHost for RpcShellHost {
     fn shell_privilege(&self) -> ShellPrivilege {
-        ShellPrivilege::User
+        if self.is_admin {
+            ShellPrivilege::Admin
+        } else {
+            ShellPrivilege::User
+        }
     }
 
     // --- Terminal I/O ---
@@ -119,13 +258,55 @@ impl ShellHost for RpcShellHost {
     }
 
     fn write_str(&mut self, s: &str) {
-        if !s.is_empty() {
-            let _ = self.rpc.console_write(&mut self.sys, s.as_bytes());
+        if s.is_empty() {
+            return;
         }
+        if let Some(pty) = self.pty.as_mut() {
+            if !pty.closed {
+                let bytes = s.as_bytes();
+                let mut off = 0usize;
+                while off < bytes.len() {
+                    let chunk = &bytes[off..(off + 1024).min(bytes.len())];
+                    match pty
+                        .client
+                        .slave_write(&mut self.sys, pty.pty_id, pty.slave_token, chunk)
+                    {
+                        Ok(n) if n > 0 => off += n,
+                        Ok(_) => {
+                            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+                            // Avoid infinite stall if master closed mid-write.
+                            if let Ok(st) =
+                                pty.client
+                                    .get_state(&mut self.sys, pty.pty_id, pty.slave_token)
+                                && st.master_closed
+                            {
+                                pty.closed = true;
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            pty.closed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let _ = self.rpc.console_write(&mut self.sys, s.as_bytes());
     }
 
     fn wait_for_input_or_timeout(&mut self, timeout_ms: u64) {
         if self.rx_head < self.rx_len {
+            return;
+        }
+        if self.pty.is_some() {
+            if self.refill_rx() == 0 {
+                let now = self.monotonic_ns();
+                let wait_ns = timeout_ms.clamp(4, 25) * 1_000_000;
+                let _ = ring_enter(enter_flags::WAIT, 1, now.saturating_add(wait_ns).max(1));
+                let _ = self.refill_rx();
+            }
             return;
         }
         self.rx_head = 0;
@@ -174,9 +355,52 @@ impl ShellHost for RpcShellHost {
     }
 
     fn list_domains(&mut self) -> Vec<ShellDomainEntry> {
-        self.write_str("ps: ");
-        self.write_str(ADMIN_HINT_MSG);
-        Vec::new()
+        if !self.is_admin {
+            self.write_str("ps: ");
+            self.write_str(ADMIN_HINT_MSG);
+            return Vec::new();
+        }
+        let Ok(n) = self.rpc.list_domains_raw(&mut self.sys, &mut self.scratch) else {
+            return Vec::new();
+        };
+        let rec_size = core::mem::size_of::<ProcDomainRecord>();
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off + rec_size <= n {
+            // SAFETY: unaligned byte copy into `#[repr(C)]` `ProcDomainRecord`.
+            let rec: ProcDomainRecord = unsafe {
+                core::ptr::read_unaligned(self.scratch.as_ptr().add(off) as *const ProcDomainRecord)
+            };
+            off += rec_size;
+            let tier = match rec.trust_tier {
+                0 => TrustTier::Kernel,
+                1 => TrustTier::System,
+                2 => TrustTier::User,
+                _ => TrustTier::Untrusted,
+            };
+            out.push(ShellDomainEntry {
+                alias: String::from(rec.alias_str()),
+                cap_id: rec.cap_id,
+                domain_id: rec.domain_id,
+                trust_tier: tier,
+                state: rec.state as i64,
+                ring_enters: rec.ring_enters,
+                sqes_processed: rec.sqes_processed,
+                faults_inline: rec.faults_inline,
+                faults_pager: rec.faults_pager,
+                quota_used: rec.quota_used,
+                quota_limit: rec.quota_limit,
+                tap_active: rec.tap_active != 0,
+            });
+        }
+        out
+    }
+
+    fn trigger_topple(&mut self, mode: u32) -> Result<(), i64> {
+        if !self.is_admin {
+            return Err(errno::ERR_PERM);
+        }
+        self.rpc.debug_topple(&mut self.sys, mode)
     }
 
     fn inspect_caps(&mut self, _target_cap: CapId) -> Result<Vec<ShellCapEntry>, i64> {
@@ -728,8 +952,38 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     };
 
     let mut host = RpcShellHost::new(sys, rpc);
+    if host.is_admin {
+        cairn_sh::run_admin_session(&mut host);
+        if let Some(pty) = host.pty.as_mut() {
+            let _ = pty.client.close(&mut host.sys, pty.pty_id, pty.slave_token);
+        }
+        let _ = host.sys.submit_sync(Sqe {
+            opcode: opcode::OP_NOP,
+            user_data: 0xCAFE_BABE_0000_0001,
+            args: [0xCAFE_BABE_0000_0000, 0, 0, 0],
+            ..Sqe::default()
+        });
+        loop {
+            let _ = ring_enter(enter_flags::WAIT, 1, 0);
+        }
+    }
     let mut state = cairn_sh::ShellState::default();
     state.load_rc(&mut host);
+    if host.pty.is_some() {
+        let code = cairn_sh::run_shell_once_with_state(&mut host, state);
+        if let Some(pty) = host.pty.as_mut() {
+            let _ = pty.client.close(&mut host.sys, pty.pty_id, pty.slave_token);
+        }
+        let _ = host.sys.submit_sync(Sqe {
+            opcode: opcode::OP_NOP,
+            user_data: 0xCAFE_BABE_0000_0001,
+            args: [0xCAFE_BABE_0000_0000 | ((code as u64) & 0xFFFF), 0, 0, 0],
+            ..Sqe::default()
+        });
+        loop {
+            let _ = ring_enter(enter_flags::WAIT, 1, 0);
+        }
+    }
     cairn_sh::run_shell_with_state(&mut host, state)
 }
 

@@ -1841,10 +1841,10 @@ fn cmd_repo_add(args: &[String]) -> Result<()> {
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
-            "--pub" | "--pubkey" => {
+            "--pub" | "--pubkey" | "--key" => {
                 i += 1;
                 let key = args.get(i).map(String::as_str).ok_or_else(|| {
-                    Error::exit_with(1, "stone repo add: --pub requires a key name, 64-hex key, or .pub file")
+                    Error::exit_with(1, "stone repo add: --pub/--key requires a key name, 64-hex key, or .pub file")
                 })?;
                 pub_arg = Some(key);
             }
@@ -1853,6 +1853,9 @@ fn cmd_repo_add(args: &[String]) -> Result<()> {
             }
             other if other.starts_with("--pubkey=") => {
                 pub_arg = Some(&other["--pubkey=".len()..]);
+            }
+            other if other.starts_with("--key=") => {
+                pub_arg = Some(&other["--key=".len()..]);
             }
             other if other.starts_with('-') => {
                 return Err(Error::exit_with(

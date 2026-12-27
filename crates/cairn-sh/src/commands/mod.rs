@@ -684,6 +684,55 @@ pub fn run_shell_with_state<H: ShellHost>(host: &mut H, mut state: ShellState) -
     }
 }
 
+/// Run one interactive shell session with `state`, returning the exit code on `exit` or EOF
+/// (used by PTY-backed GUI terminal sessions so `exit`/`Ctrl+D` closes the window cleanly).
+pub fn run_shell_once_with_state<H: ShellHost>(host: &mut H, mut state: ShellState) -> i32 {
+    let privilege = host.shell_privilege();
+    let si = host.sys_info();
+    let total_mib = (si.total_frames * 4096) / (1024 * 1024);
+    let free_mib = (si.free_frames * 4096) / (1024 * 1024);
+    let iommu = iommu_kind_name(si.iommu_kind);
+
+    let mut banner = String::new();
+    let _ = writeln!(banner);
+    let _ = writeln!(
+        banner,
+        "{BOLD_CYAN}  Cairn OS Interactive Shell{RESET}  {DIM_GRAY}({} | {} CPU | {}/{} MiB | {}){RESET}",
+        si.arch_name, si.online_cpus, free_mib, total_mib, iommu
+    );
+    let _ = writeln!(
+        banner,
+        "  {DIM_GRAY}Type '{RESET}help{DIM_GRAY}' for commands, '{RESET}describe{DIM_GRAY}' for protocols/caps, '{RESET}scope{DIM_GRAY}' for store context, {RESET}Ctrl+]{DIM_GRAY} for SAK.{RESET}\n"
+    );
+    host.write_str(&banner);
+
+    let mut editor = LineEditor::new();
+    editor.set_admin_mode(privilege == ShellPrivilege::Admin);
+    load_persisted_aliases(host, &mut state);
+    load_persisted_history(host, &mut editor, &mut state);
+
+    loop {
+        sync_editor_from_state(&mut editor, &state);
+        let ctx = build_prompt_completion_context(host, &state);
+
+        match editor.read_line(host, &ctx) {
+            EditEvent::Submit(line) => {
+                let outcome = exec_command_internal(host, &mut state, privilege, &line);
+                if state.history.is_empty() && !editor.history().is_empty() {
+                    editor.clear_history();
+                } else if !line.trim().is_empty() {
+                    save_persisted_history_entries(host, &state.history);
+                }
+                if let ExecOutcome::ExitSession(code) = outcome {
+                    return code as i32;
+                }
+            }
+            EditEvent::Cancel | EditEvent::Continue | EditEvent::Sak => {}
+            EditEvent::Eof => return 0,
+        }
+    }
+}
+
 /// Run an interactive Trusted Path Admin Console session in the root supervisor (`init`).
 ///
 /// Displays the bold red/yellow `cairn [admin] ▸ ` prompt and returns cleanly to the

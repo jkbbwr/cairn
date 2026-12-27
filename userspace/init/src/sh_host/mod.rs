@@ -178,6 +178,7 @@ pub(crate) struct BackgroundJob {
     pub(crate) fs_dir_cap: Option<u32>,
     pub(crate) allow_sys_ops: bool,
     pub(crate) exit_code: i64,
+    pub(crate) pty_client_slot: Option<(usize, CapId)>,
     pub(crate) archive_elf: Option<&'static [u8]>,
     pub(crate) elf_entry_va: u64,
     pub(crate) elf_is_pie: bool,
@@ -250,6 +251,8 @@ pub(crate) struct InitShellHost {
     pub(crate) bg_exit_codes: Vec<(CapId, i32)>,
     pub(crate) active_session: Option<(u64, u64)>,
     pub(crate) capture_output: Option<String>,
+    pub(crate) pty_client_slots: [bool; cairn_svc::pty::MAX_PTY_CLIENTS],
+    pub(crate) active_pty_io: Option<(u32, u64)>,
 }
 
 impl InitShellHost {
@@ -332,7 +335,57 @@ impl InitShellHost {
             bg_exit_codes: Vec::new(),
             active_session: None,
             capture_output: None,
+            pty_client_slots: [false; cairn_svc::pty::MAX_PTY_CLIENTS],
+            active_pty_io: None,
         }
+    }
+
+    /// Allocates a free direct client slot (`0..MAX_PTY_CLIENTS`) on `pty-svc`, creates an
+    /// endpoint capability, attaches it to `pty-svc`, and returns `(slot, ep_cap)`.
+    pub(crate) fn attach_pty_client_slot(&mut self) -> Option<(usize, CapId)> {
+        if self.pty_svc.is_none() {
+            return None;
+        }
+        let slot = self.pty_client_slots.iter().position(|&used| !used)?;
+        let ep_ud = self.alloc_ud();
+        let ep_cqe = self
+            .submit(cairn_abi::Sqe {
+                opcode: cairn_abi::opcode::OP_ENDPOINT_CREATE,
+                user_data: ep_ud,
+                ..cairn_abi::Sqe::default()
+            })
+            .ok()?;
+        if ep_cqe.result < 0 {
+            return None;
+        }
+        let ep_cap = CapId(ep_cqe.result as u32);
+        let attached = if let Some((pty_svc, _, _)) = self.pty_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            pty_svc.attach_client(sys, slot, ep_cap).is_ok()
+        } else {
+            false
+        };
+        if attached {
+            self.pty_client_slots[slot] = true;
+            Some((slot, ep_cap))
+        } else {
+            let ud_r = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_r));
+            None
+        }
+    }
+
+    /// Detaches a direct `pty-svc` client slot and revokes its endpoint capability.
+    pub(crate) fn detach_pty_client_slot(&mut self, slot: usize, ep_cap: CapId) {
+        if slot < self.pty_client_slots.len() {
+            if let Some((pty_svc, _, _)) = self.pty_svc.as_mut() {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = pty_svc.detach_client(sys, slot);
+            }
+            self.pty_client_slots[slot] = false;
+        }
+        let ud_r = self.alloc_ud();
+        let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_r));
     }
 
     #[inline]
@@ -483,13 +536,67 @@ impl InitShellHost {
         let elf_slice: &[u8] = &elf_cow;
 
         let stem = name.strip_suffix(".elf").unwrap_or(name);
+
+        // Unified GUI auto-launch: when running inside a graphical desktop (not capturing
+        // stdout, not `--help`), binaries tagged `ui=gui` in `cairn-store` open directly as
+        // compositor windows via `fb-svc` instead of failing with no display channel.
+        let want_help = args.iter().any(|a| *a == "--help" || *a == "-h");
+        if self.fb_svc.is_some()
+            && capture_stdout.is_none()
+            && self.capture_output.is_none()
+            && !want_help
+            && (args.is_empty() || args.iter().any(|a| *a == "--gui"))
+        {
+            let is_gui = self
+                .store_query_impl(&[("kind", "bin"), ("ui", "gui"), ("name", stem)])
+                .map(|objs| !objs.is_empty())
+                .unwrap_or(false);
+            if is_gui {
+                if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+                    let sys = self.sys.as_mut().expect("SystemRing missing");
+                    let _ = fb_svc.request_spawn_named(sys, stem);
+                }
+                let msg = format!("\x1b[32m[gui]\x1b[0m launching '{stem}'\r\n");
+                if let Some((pid, stok)) = self.active_pty_io
+                    && let Some((pty, _, _)) = self.pty_svc.as_mut()
+                {
+                    let sys = self.sys.as_mut().expect("SystemRing missing");
+                    let _ = pty.slave_write(sys, pid, stok, msg.as_bytes());
+                } else {
+                    self.write_str(&msg);
+                }
+                return Ok(Some(0));
+            }
+        }
+
+        // Detect static Linux ET_EXEC binaries (`hello-linux`) before faulting on Linux's
+        // stack-based entry ABI and print an actionable Layer-2 `linux-emu` hint.
+        if elf_slice.len() >= 18 && u16::from_le_bytes([elf_slice[16], elf_slice[17]]) == 2 {
+            let msg = format!(
+                "\x1b[1;33m[abi]\x1b[0m '{name}' is a static Linux (ET_EXEC) ELF, not a Cairn PIE binary.\r\n  hint: run it under Layer-2 compatibility with: \x1b[1mlinux-emu {name}\x1b[0m\r\n"
+            );
+            if let Some(buf) = capture_stdout {
+                buf.push_str(&msg);
+            } else if let Some(buf) = self.capture_output.as_mut() {
+                buf.push_str(&msg);
+            } else if let Some((pid, stok)) = self.active_pty_io
+                && let Some((pty, _, _)) = self.pty_svc.as_mut()
+            {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = pty.slave_write(sys, pid, stok, msg.as_bytes());
+            } else {
+                self.write_str(&msg);
+            }
+            return Ok(Some(126));
+        }
+
         let tier = match stem {
             "dmesg" | "lspci" | "top" => TrustTier::System,
             _ => TrustTier::User,
         };
         let caps = proc_caps_for_program(stem, tier, args);
 
-        let typed_props: Vec<LaunchProp<'_>> = raw_props
+        let mut typed_props: Vec<LaunchProp<'_>> = raw_props
             .iter()
             .map(|&(k, v)| {
                 let value = if v == "true" {
@@ -505,10 +612,36 @@ impl InitShellHost {
             })
             .collect();
 
+        // Provision a direct `pty-svc` capability channel for `sshd` so SSH sessions run on
+        // real capability-isolated PTYs (`cairn.pty.v1`).
+        let mut pty_slot_owned: Option<(usize, CapId)> = None;
+        let mut escrow_reqs: Vec<crate::proc_host::EscrowGrantReq> = Vec::new();
+        if stem == "sshd"
+            && let Some((pslot, pep)) = self.attach_pty_client_slot()
+        {
+            let pty_seq = self.alloc_ud();
+            let rights = cairn_abi::cap_rights::READ
+                | cairn_abi::cap_rights::WRITE
+                | cairn_abi::cap_rights::MAP
+                | cairn_abi::cap_rights::GRANT;
+            escrow_reqs.push(crate::proc_host::EscrowGrantReq {
+                tag: 0x5054_5900, // "PTY\0"
+                src_cap: pep,
+                rights,
+                seq_token: pty_seq,
+            });
+            typed_props.push(LaunchProp {
+                key: "PTY_SEQ_TOKEN",
+                value: LaunchPropValue::Int(pty_seq as i64),
+            });
+            pty_slot_owned = Some((pslot, pep));
+        }
+
         let quota_slot = self.alloc_shell_quota_slot()?;
         let interactive = capture_stdout.is_none() && self.capture_output.is_none();
         let child_fs_cap = self.attenuate_child_fs_cap(caps);
         let init_dom_id = self.boot.domain_id;
+        let active_pty_io = self.active_pty_io;
         let run_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let effective_capture = match capture_stdout {
@@ -531,6 +664,8 @@ impl InitShellHost {
                 net_svc: &mut self.net_svc,
                 log_svc: &mut self.log_svc,
                 crash_svc: &mut self.crash_svc,
+                pty_svc: &mut self.pty_svc,
+                pty_io: active_pty_io,
                 prog_name: stem,
                 init_dom_id,
                 tracked: &mut self.tracked,
@@ -544,7 +679,7 @@ impl InitShellHost {
                 elf_slice,
                 args,
                 &typed_props,
-                &[],
+                &escrow_reqs,
                 quota_slot,
                 tier,
                 interactive,
@@ -552,6 +687,9 @@ impl InitShellHost {
                 &mut io,
             )
         };
+        if let Some((pslot, pep)) = pty_slot_owned {
+            self.detach_pty_client_slot(pslot, pep);
+        }
         self.revoke_child_fs_cap(child_fs_cap);
         let res = run_res?;
 
@@ -651,12 +789,48 @@ impl InitShellHost {
             value: LaunchPropValue::Str(caps_summary.as_str()),
         });
 
+        // Provision a direct `pty-svc` channel when launching `sshd &` in the background.
+        let mut pty_client_slot: Option<(usize, CapId)> = None;
+        if stem == "sshd"
+            && let Some((pslot, pep)) = self.attach_pty_client_slot()
+        {
+            let pty_seq = self.alloc_ud();
+            let send_ud = self.alloc_ud();
+            let rights = (cairn_abi::cap_rights::READ
+                | cairn_abi::cap_rights::WRITE
+                | cairn_abi::cap_rights::MAP
+                | cairn_abi::cap_rights::GRANT) as u64;
+            if let Ok(scqe) = self.submit(cairn_abi::Sqe {
+                opcode: cairn_abi::opcode::OP_CAP_SEND,
+                cap_or_grant: endpoint_cap.raw(),
+                user_data: send_ud,
+                args: [pep.raw() as u64, rights, pty_seq, 0],
+                ..cairn_abi::Sqe::default()
+            }) && scqe.result > 0
+            {
+                typed_props.push(LaunchProp {
+                    key: "PTY_GRANT_ID",
+                    value: LaunchPropValue::Int(scqe.result),
+                });
+                typed_props.push(LaunchProp {
+                    key: "PTY_SEQ_TOKEN",
+                    value: LaunchPropValue::Int(pty_seq as i64),
+                });
+                pty_client_slot = Some((pslot, pep));
+            } else {
+                self.detach_pty_client_slot(pslot, pep);
+            }
+        }
+
         // Background jobs are launched non-interactively (flags = 0).
         let encode_res = match slab.slot_slice_mut(LAUNCH_SLAB_SLOT_IDX, 0, slab.slot_size()) {
             Some(dst) => encode_launch_block_with_props(dst, 0, args, &[], &typed_props),
             None => Err(errno::ERR_INVAL),
         };
         if let Err(e) = encode_res {
+            if let Some((pslot, pep)) = pty_client_slot {
+                self.detach_pty_client_slot(pslot, pep);
+            }
             cleanup_channel(self, db_cap, endpoint_cap);
             return Err(e);
         }
@@ -672,6 +846,9 @@ impl InitShellHost {
             quota_cap,
             ud_qs,
         )) {
+            if let Some((pslot, pep)) = pty_client_slot {
+                self.detach_pty_client_slot(pslot, pep);
+            }
             cleanup_channel(self, db_cap, endpoint_cap);
             return Err(e);
         }
@@ -690,6 +867,9 @@ impl InitShellHost {
         let (dom_cap, dom_id) = match spawn_res {
             Ok(v) => v,
             Err(e) => {
+                if let Some((pslot, pep)) = pty_client_slot {
+                    self.detach_pty_client_slot(pslot, pep);
+                }
                 let ud_q = self.alloc_ud();
                 let _ = self.submit(sqe_cap_revoke(quota_cap, sqe_flags::FORCE_CASCADE, ud_q));
                 cleanup_channel(self, db_cap, endpoint_cap);
@@ -736,6 +916,7 @@ impl InitShellHost {
             fs_dir_cap,
             allow_sys_ops: tier == TrustTier::System && caps.contains(ProcCaps::SYS_INSPECT),
             exit_code: 0,
+            pty_client_slot,
             archive_elf,
             elf_entry_va,
             elf_is_pie,
@@ -746,6 +927,9 @@ impl InitShellHost {
 
     /// Cleanly tears down a background job's ring/endpoint/doorbell (and optionally domain + quota).
     pub(super) fn teardown_bg_job(&mut self, job: BackgroundJob, revoke_dom_and_quota: bool) {
+        if let Some((pslot, pep)) = job.pty_client_slot {
+            self.detach_pty_client_slot(pslot, pep);
+        }
         self.revoke_child_fs_cap(job.fs_dir_cap);
         // Invalidate any cached mailbox VA BEFORE unmapping `job.ring_va`.
         for dom in &mut self.tracked {
@@ -819,6 +1003,8 @@ impl InitShellHost {
                     net_svc: &mut self.net_svc,
                     log_svc: &mut self.log_svc,
                     crash_svc: &mut self.crash_svc,
+                    pty_svc: &mut self.pty_svc,
+                    pty_io: None,
                     prog_name: job.name.as_str(),
                     init_dom_id,
                     tracked: &mut self.tracked,
