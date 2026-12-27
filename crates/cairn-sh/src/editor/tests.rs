@@ -452,8 +452,14 @@ fn tab_completion_for_aliases_env_vars_ext4_stone_and_job_control() {
     assert_eq!(ed.buffer(), "st");
     assert!(out.contains("stat"));
     assert!(out.contains("stone"));
+    assert!(out.contains("stop"));
 
-    feed(&mut ed, b"o\t", &ctx);
+    let (_, out_sto) = feed(&mut ed, b"o\t", &ctx);
+    assert_eq!(ed.buffer(), "sto");
+    assert!(out_sto.contains("stone"));
+    assert!(out_sto.contains("stop"));
+
+    feed(&mut ed, b"n\t", &ctx);
     assert_eq!(ed.buffer(), "stone ");
 
     // User-defined shell aliases complete in command position and highlight green.

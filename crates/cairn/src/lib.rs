@@ -27,6 +27,7 @@ extern crate alloc;
 
 pub mod async_mod;
 pub mod error;
+pub mod lifecycle;
 #[cfg(not(target_os = "none"))]
 pub mod mock;
 #[doc(hidden)]
@@ -97,6 +98,7 @@ macro_rules! eprintln {
 /// Common imports for Cairn OS applications (`use cairn::prelude::*;`).
 pub mod prelude {
     pub use crate::error::{Error, ExitCode, Result, Termination, errno_name};
+    pub use crate::lifecycle::{LifecycleEvent, LifecycleState};
     pub use crate::std::alloc::{Box, String, ToString, Vec, VecDeque, format, vec};
     pub use crate::std::cap::{CapId, LaunchGrant, TrustTier, cap_rights};
     pub use crate::std::env::{EnvValue, FromEnv};

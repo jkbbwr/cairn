@@ -5,6 +5,8 @@ use core::mem::size_of;
 
 use cairn_abi::{CapId, errno};
 
+use super::lifecycle::{LIFECYCLE_MAGIC, LIFECYCLE_MAILBOX_SIZE, lifecycle_mailbox_offset};
+
 /// Shared `BufferSlab` slot index carrying the read-only [`LaunchHeader`] and UTF-8 arguments.
 pub const LAUNCH_SLAB_SLOT_IDX: u32 = 15;
 
@@ -145,11 +147,17 @@ pub fn encode_launch_block_with_props(
     props: &[LaunchProp<'_>],
 ) -> Result<usize, i64> {
     let header_len = size_of::<LaunchHeader>();
-    if dst.len() < header_len || args.len() > LAUNCH_MAX_ARGS || grants.len() > LAUNCH_MAX_GRANTS {
+    let mailbox_off = lifecycle_mailbox_offset(dst.len());
+    let payload_limit = mailbox_off.unwrap_or(dst.len());
+    if payload_limit < header_len
+        || args.len() > LAUNCH_MAX_ARGS
+        || grants.len() > LAUNCH_MAX_GRANTS
+    {
         return Err(errno::ERR_INVAL);
     }
 
-    // Pre-validate that all argument offsets, lengths, and total bytes fit.
+    // Pre-validate that all argument offsets, lengths, and total bytes fit before the
+    // optional trailing 64-byte `LifecycleMailbox`.
     let mut check_cursor = header_len;
     for arg in args {
         let len = arg.len();
@@ -157,7 +165,7 @@ pub fn encode_launch_block_with_props(
             return Err(errno::ERR_INVAL);
         }
         check_cursor = check_cursor.checked_add(len).ok_or(errno::ERR_INVAL)?;
-        if check_cursor > dst.len() {
+        if check_cursor > payload_limit {
             return Err(errno::ERR_INVAL);
         }
     }
@@ -170,7 +178,7 @@ pub fn encode_launch_block_with_props(
         check_cursor = check_cursor
             .checked_add(size_of::<PropSectionHeader>())
             .ok_or(errno::ERR_INVAL)?;
-        if check_cursor > dst.len() {
+        if check_cursor > payload_limit {
             return Err(errno::ERR_INVAL);
         }
         for prop in props {
@@ -194,7 +202,7 @@ pub fn encode_launch_block_with_props(
                 .and_then(|v| v.checked_add(val_len))
                 .ok_or(errno::ERR_INVAL)?;
             check_cursor = check_cursor.checked_add(rec_len).ok_or(errno::ERR_INVAL)?;
-            if check_cursor > dst.len() {
+            if check_cursor > payload_limit {
                 return Err(errno::ERR_INVAL);
             }
         }
@@ -284,6 +292,15 @@ pub fn encode_launch_block_with_props(
                 }
             }
         }
+    }
+
+    if let Some(mb_off) = mailbox_off {
+        // Initialize the trailing 64-byte `LifecycleMailbox`: `dst.fill(0)` already zeroed
+        // `pending_mask`, `seq`, `grace_ms`, `arg`, `ack_seq`, `state` (`Running = 0`), and
+        // `_reserved`; write `LIFECYCLE_MAGIC` via native-endian bytes (alignment-safe).
+        debug_assert!(mb_off + LIFECYCLE_MAILBOX_SIZE == dst.len());
+        dst[mb_off..mb_off + 4].copy_from_slice(&LIFECYCLE_MAGIC.to_ne_bytes());
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
     }
 
     Ok(cursor)

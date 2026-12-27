@@ -257,6 +257,16 @@ impl<IO: ProcIo> ProcIo for SubCaptureProcIo<'_, IO> {
         Err(errno::ERR_PERM)
     }
 
+    fn signal_domain(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _cap_id: CapId,
+        _event: cairn_svc::LifecycleEvent,
+    ) -> Result<u32, i64> {
+        Err(errno::ERR_PERM)
+    }
+
     fn proc_spawn(
         &mut self,
         _sys: &mut SystemRing,

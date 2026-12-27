@@ -9,7 +9,10 @@ mod watchdog;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use cairn_test::{CapId, TrustTier, domain_state};
+use cairn_svc::{LifecycleEvent, LifecycleMailbox};
+use cairn_test::{CapId, SystemRing, TrustTier, domain_state, errno};
+
+use crate::bump_ud;
 
 pub(crate) use drivers::{
     ensure_blk_opt, ensure_ext4_opt, ensure_net_opt, ensure_store_opt, ext4_subpath,
@@ -61,6 +64,43 @@ pub(crate) struct TrackedDomain {
     pub(crate) restart_policy: RestartPolicy,
     pub(crate) restarts: u32,
     pub(crate) max_restarts: u32,
+    /// Optional virtual address of the child's shared [`LifecycleMailbox`] (slot 15 tail)
+    /// in `init`'s address space, valid while the domain's peer slab remains mapped.
+    pub(crate) lifecycle_mailbox_va: usize,
+    /// Optional peer wakeup `Doorbell` capability rung after posting to `lifecycle_mailbox_va`.
+    pub(crate) doorbell_cap: Option<CapId>,
+}
+
+impl TrackedDomain {
+    /// Posts `event` into this domain's [`LifecycleMailbox`] and rings its wakeup `Doorbell`.
+    /// Returns `Err(ERR_NOSYS)` if this tracked domain has no mapped lifecycle mailbox.
+    pub(crate) fn post_lifecycle_event(
+        &self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        event: LifecycleEvent,
+    ) -> Result<u32, i64> {
+        if self.lifecycle_mailbox_va == 0 {
+            return Err(errno::ERR_NOSYS);
+        }
+        // SAFETY: `lifecycle_mailbox_va` is populated only from a validated 64-byte-aligned
+        // `LifecycleMailbox` inside a slab owned by `init` and cleared before unmapping.
+        let mb = unsafe { &*(self.lifecycle_mailbox_va as *const LifecycleMailbox) };
+        if !mb.is_valid() {
+            return Err(errno::ERR_NOSYS);
+        }
+        let seq = mb.post(event);
+        if let Some(db_cap) = self.doorbell_cap
+            && db_cap != CapId::INVALID
+        {
+            let db_ud = bump_ud(next_ud);
+            if sys.push_doorbell_ring(db_cap, db_ud).is_ok() {
+                let _ = sys.submit();
+                let _ = sys.drain_cq(|_| {});
+            }
+        }
+        Ok(seq)
+    }
 }
 
 pub(crate) fn arch_name() -> &'static str {

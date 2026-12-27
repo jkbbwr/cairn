@@ -193,6 +193,17 @@ pub struct ShellKmsgEntry {
     pub text: String,
 }
 
+/// Typed capability-native lifecycle event posted by shell commands (`stop`, `reload`, `upgrade`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellLifecycleEvent {
+    Interrupt,
+    Stop { grace_ms: u32 },
+    Reload { generation: u64 },
+    Upgrade { generation: u64, grace_ms: u32 },
+    MemoryPressure { level: u32 },
+    Shutdown { deadline_ms: u32 },
+}
+
 /// Runtime host abstraction decoupling `cairn-sh` from userspace syscalls and QEMU I/O.
 ///
 /// `userspace/init` implements this trait over Cairn's asynchronous `ring_enter` ABI,
@@ -293,6 +304,17 @@ pub trait ShellHost {
             .map(|d| CapId(d.cap_id))
             .ok_or(errno::ERR_BADCAP)?;
         self.revoke_cap(cap_id)
+    }
+
+    /// Post a capability-native lifecycle event (`stop`, `reload`, `upgrade`) to a supervised
+    /// domain by its capability slot ID, returning the assigned mailbox sequence number.
+    fn send_lifecycle_event(
+        &mut self,
+        cap_id: CapId,
+        event: ShellLifecycleEvent,
+    ) -> Result<u32, i64> {
+        let _ = (cap_id, event);
+        Err(errno::ERR_NOSYS)
     }
 
     // --- Block & FAT Filesystem ---

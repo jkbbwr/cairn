@@ -211,6 +211,15 @@ pub mod proc_op {
     ///
     /// Completion: `Cqe { result: child_db_cap, aux32: slab_slot | (slab_gen << 16), aux64: (slot_size << 32) | ring_len }`.
     pub const NET_OPEN_CHANNEL: u16 = 31;
+
+    /// Deliver a typed lifecycle event to a supervisor-tracked domain (requires `TrustTier::System`).
+    ///
+    /// `args[0] = target_cap_id.raw() as u64`, `args[1] = event_bit as u64`,
+    /// `args[2] = grace_ms as u64`, `args[3] = arg`.
+    ///
+    /// Completion: `Cqe::simple(ud, seq as i64, 0)` (or negative errno such as `ERR_PERM`,
+    /// `ERR_BADCAP`, `ERR_INVAL`, or `ERR_NOSYS` if the target has no lifecycle mailbox).
+    pub const SIGNAL_DOMAIN: u16 = 32;
 }
 
 /// Borrowed summary header for one [`proc_op::STORE_QUERY`] object record.

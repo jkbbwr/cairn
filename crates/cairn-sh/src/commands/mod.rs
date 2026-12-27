@@ -86,6 +86,9 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "revoke",
     "jobs",
     "fg",
+    "stop",
+    "reload",
+    "upgrade",
     "kill",
     "stone",
     "net",
@@ -1462,6 +1465,30 @@ pub(super) fn exec_command_with_env_status<H: ShellHost>(
             0
         }
         "fg" => sys_cmds::cmd_fg(host, state, rest),
+        "stop" => {
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "stop");
+                1
+            } else {
+                sys_cmds::cmd_stop(host, state, rest)
+            }
+        }
+        "reload" => {
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "reload");
+                1
+            } else {
+                sys_cmds::cmd_reload(host, state, rest)
+            }
+        }
+        "upgrade" => {
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "upgrade");
+                1
+            } else {
+                sys_cmds::cmd_upgrade(host, state, rest)
+            }
+        }
         "kill" => {
             sys_cmds::cmd_kill(host, state, rest);
             0
@@ -1620,7 +1647,8 @@ fn cmd_help<H: ShellHost>(host: &mut H, privilege: ShellPrivilege) {
     let _ = writeln!(out, "    {BOLD_GREEN}initrd{RESET}                       List raw files bundled in initrd.tar");
     let _ = writeln!(out, "    {BOLD_GREEN}spawn{RESET} <elf> [--tier system|user|untrusted] [--quota 4M] [--as <alias>] [&]");
     let _ = writeln!(out, "    {BOLD_GREEN}revoke{RESET} <alias|@cap>          Revoke a local capability (CDT teardown)");
-    let _ = writeln!(out, "    {BOLD_GREEN}jobs{RESET} / {BOLD_GREEN}fg{RESET} [%id] / {BOLD_GREEN}kill{RESET} <%id|dom> Manage background (&) jobs and revoke domains\n");
+    let _ = writeln!(out, "    {BOLD_GREEN}jobs{RESET} / {BOLD_GREEN}fg{RESET} [%id] / {BOLD_GREEN}kill{RESET} <%id|dom> Manage background (&) jobs and hard-revoke domains");
+    let _ = writeln!(out, "    {BOLD_GREEN}stop{RESET} / {BOLD_GREEN}reload{RESET} / {BOLD_GREEN}upgrade{RESET} <target> Send graceful lifecycle events via LifecycleMailbox\n");
 
     let _ = writeln!(out, "  {BOLD_CYAN}Networking & Services{RESET}");
     let _ = writeln!(out, "    {BOLD_GREEN}net{RESET}                          VirtIO-net MAC, IPv4, gateway & IOMMU status");

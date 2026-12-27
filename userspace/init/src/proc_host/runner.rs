@@ -13,7 +13,8 @@ use cairn_std::{
 };
 use cairn_svc::{
     LAUNCH_FLAG_INTERACTIVE, LAUNCH_SLAB_SLOT_IDX, LaunchGrant, LaunchProp, LaunchPropValue,
-    NET_CLIENT_CHILD_VA, NET_CLIENT_SLAB_SLOT_SIZE, encode_launch_block_with_props, proc_op,
+    LifecycleEvent, LifecycleState, NET_CLIENT_CHILD_VA, NET_CLIENT_SLAB_SLOT_SIZE,
+    encode_launch_block_with_props, lifecycle_mailbox_from_slab, proc_op,
 };
 use cairn_test::{
     CapId, Cqe, SlabView, Sqe, SystemRing, TrustTier, domain_state, errno, opcode, spawn_role,
@@ -30,8 +31,16 @@ use crate::{
 };
 
 /// Grace period (500 ms) during which an interactive child that is actively polling
-/// `READ_STDIN` owns `Ctrl+C` (`0x03`) itself before the supervisor preemptively kills it.
+/// `READ_STDIN` owns `Ctrl+C` (`0x03`) itself before the supervisor sends a lifecycle interrupt.
 const CTRL_C_STDIN_GRACE_NS: u64 = 500_000_000;
+
+/// Grace period (1500 ms) after posting `LifecycleEvent::Interrupt` for an unacknowledged child
+/// to exit before escalating to capability revocation (`OP_CAP_REVOKE`).
+const INTERRUPT_UNACKED_GRACE_NS: u64 = 1_500_000_000;
+
+/// Extended grace period (3000 ms) once a child acknowledges `Interrupt` in `Draining` or
+/// `ReadyToExit` state before escalating to hard capability revocation.
+const INTERRUPT_DRAIN_GRACE_NS: u64 = 3_000_000_000;
 
 /// Kernel `OP_INSPECT` `args[0]` selectors for post-mortem fault diagnostics.
 pub(crate) const INSPECT_QUERY_FAULT_PC: u64 = 1;
@@ -388,6 +397,9 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
     } else {
         0
     };
+    let mut interrupt_sent_ns: Option<u64> = None;
+    let mut interrupt_seq: u32 = 0;
+    let mut parked_tick = false;
     let expected_slab_slot = slab.slab_slot();
     let expected_slab_gen = slab.slab_gen();
 
@@ -511,20 +523,60 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
             last_stdin_ns = monotonic_ns(sys, next_ud);
         }
 
-        // Preemptively check for `Ctrl+C` (0x03) periodically even when the child is
-        // actively issuing stdout/IPC SQEs:
-        // - Always active when `interactive == false`.
-        // - When `interactive == true`, active if the child has not polled `READ_STDIN`
-        //   within `CTRL_C_STDIN_GRACE_NS` (500 ms), so TUIs like `edit`/`top` continue
-        //   receiving `0x03` directly while stuck/non-interactive loops are killed cleanly.
-        if (loop_iters & 255) == 0 {
-            let allow_preempt = !interactive
-                || monotonic_ns(sys, next_ud).saturating_sub(last_stdin_ns)
-                    >= CTRL_C_STDIN_GRACE_NS;
-            if allow_preempt && io.poll_ctrl_c(sys, next_ud) {
-                exit_code = 130;
-                io.write_interrupt_notice(sys, next_ud);
-                break;
+        // Check for `Ctrl+C` (0x03) and graceful-interrupt escalation:
+        // - First `Ctrl+C` (when non-interactive or interactive child hasn't polled `READ_STDIN`
+        //   within `CTRL_C_STDIN_GRACE_NS`): post `LifecycleEvent::Interrupt` into slot 15's
+        //   `LifecycleMailbox` and ring the child's `Doorbell` so cooperative apps drain cleanly.
+        // - Second `Ctrl+C` OR grace timeout (1500 ms unacked / 3000 ms acked `Draining`):
+        //   escalate to hard-kill via `OP_CAP_REVOKE(dom_cap, FORCE_CASCADE)` with exit code 130.
+        if (loop_iters & 255) == 0
+            || parked_tick
+            || (interrupt_sent_ns.is_some() && (loop_iters & 31) == 0)
+        {
+            parked_tick = false;
+            if let Some(sent_ns) = interrupt_sent_ns {
+                if io.poll_ctrl_c(sys, next_ud) {
+                    exit_code = 130;
+                    io.write_interrupt_notice(sys, next_ud);
+                    break;
+                }
+                let grace_ns = match lifecycle_mailbox_from_slab(&slab) {
+                    Some(mb)
+                        if mb.is_acked(interrupt_seq)
+                            && matches!(
+                                mb.state(),
+                                LifecycleState::Draining | LifecycleState::ReadyToExit
+                            ) =>
+                    {
+                        INTERRUPT_DRAIN_GRACE_NS
+                    }
+                    _ => INTERRUPT_UNACKED_GRACE_NS,
+                };
+                if monotonic_ns(sys, next_ud).saturating_sub(sent_ns) >= grace_ns {
+                    exit_code = 130;
+                    break;
+                }
+            } else {
+                let allow_preempt = !interactive
+                    || monotonic_ns(sys, next_ud).saturating_sub(last_stdin_ns)
+                        >= CTRL_C_STDIN_GRACE_NS;
+                if allow_preempt && io.poll_ctrl_c(sys, next_ud) {
+                    io.write_interrupt_notice(sys, next_ud);
+                    if let Some(mb) = lifecycle_mailbox_from_slab(&slab) {
+                        interrupt_seq = mb.post(LifecycleEvent::Interrupt);
+                        if db_cap != CapId::INVALID {
+                            let db_ud = bump_ud(next_ud);
+                            if sys.push_doorbell_ring(db_cap, db_ud).is_ok() {
+                                let _ = sys.submit();
+                                let _ = sys.drain_cq(|_| {});
+                            }
+                        }
+                        interrupt_sent_ns = Some(monotonic_ns(sys, next_ud));
+                    } else {
+                        exit_code = 130;
+                        break;
+                    }
+                }
             }
         }
 
@@ -594,17 +646,20 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
 
         if used_proc_ipc && idle_iters < 32 {
             core::hint::spin_loop();
-        } else if interactive && direct_net.is_some() && idle_iters >= 64 {
-            // Child has a direct `net-svc` ring and is quiet on `proc`: park cleanly via
-            // tickless `sys.wait(1, deadline)` so `init` frees its CPU core for `httpd` + `net-svc`
-            // while still waking instantly on any child `proc` doorbell (`READ_STDIN`/`EXIT`)
-            // or every 5 ms for `Ctrl+C` / fault inspection.
+        } else if ((interactive && direct_net.is_some()) || interrupt_sent_ns.is_some())
+            && idle_iters >= 64
+        {
+            // Child has a direct `net-svc` ring (or is draining after `Interrupt`) and is quiet
+            // on `proc`: park cleanly via tickless `sys.wait(1, deadline)` so `init` frees its
+            // CPU core while waking instantly on any child `proc` doorbell (`WRITE_STDOUT`/`EXIT`)
+            // or every 5 ms for `Ctrl+C` / grace-timeout / fault inspection.
             if peer_cons.arm_notify_and_check_empty() {
                 let _ = sys.drain_cq(|_| {});
                 let deadline = monotonic_ns(sys, next_ud).saturating_add(5_000_000);
                 let _ = sys.wait(1, deadline);
                 let _ = sys.drain_cq(|_| {});
                 peer_cons.clear_notify_on_empty();
+                parked_tick = true;
             }
         } else {
             let _ = sys.yield_now();

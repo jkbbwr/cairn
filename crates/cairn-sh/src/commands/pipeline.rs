@@ -137,6 +137,13 @@ impl<H: ShellHost> ShellHost for CaptureHost<'_, H> {
     fn revoke_domain(&mut self, domain_id: u32) -> Result<u64, i64> {
         self.inner.revoke_domain(domain_id)
     }
+    fn send_lifecycle_event(
+        &mut self,
+        cap_id: CapId,
+        event: crate::ShellLifecycleEvent,
+    ) -> Result<u32, i64> {
+        self.inner.send_lifecycle_event(cap_id, event)
+    }
     fn blk_info(&mut self) -> Result<(u64, u32, String), i64> {
         self.inner.blk_info()
     }

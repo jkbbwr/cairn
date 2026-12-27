@@ -10,10 +10,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use cairn_abi::{CapId, errno};
-use cairn_svc::NetReadinessPage;
+use cairn_svc::{LifecycleMailbox, NetReadinessPage, lifecycle_flag};
 
 use crate::error::{Error, Result};
-use crate::rt::{MAX_VCORE_SLOTS, current_vcore_slot, net_readiness};
+use crate::rt::{MAX_VCORE_SLOTS, current_vcore_slot, lifecycle_mailbox, net_readiness};
 
 /// Default `OP_WAIT_ANY` park horizon when waiting on capability events with no active timers.
 const DEFAULT_PARK_TIMEOUT_NS: u64 = 5_000_000; // 5 ms
@@ -57,6 +57,7 @@ pub(super) struct Executor {
     next_timer_id: u64,
     next_cap_wait_id: u64,
     next_net_wait_id: u64,
+    next_lifecycle_wait_id: u64,
     root_queued: bool,
     ready_queue: VecDeque<TaskId>,
     tasks: BTreeMap<usize, TaskSlot>,
@@ -68,6 +69,8 @@ pub(super) struct Executor {
     net_rx_waiters: Vec<(u64, u32, u64, Waker)>,
     /// Listener accept readiness waiters `(wait_id, waker)` stored flat.
     net_accept_waiters: Vec<(u64, Waker)>,
+    /// Lifecycle event waiters `(wait_id, cancel_only, waker)` stored flat.
+    lifecycle_waiters: Vec<(u64, bool, Waker)>,
     /// Rotating cursor across unique waiting capabilities so >3 concurrent `wait_cap` tasks never starve.
     cap_wait_cursor: usize,
     /// Virtual monotonic clock used only when running outside a live Cairn domain (e.g. host tests).
@@ -81,6 +84,7 @@ impl Executor {
             next_timer_id: 1,
             next_cap_wait_id: 1,
             next_net_wait_id: 1,
+            next_lifecycle_wait_id: 1,
             root_queued: false,
             ready_queue: VecDeque::new(),
             tasks: BTreeMap::new(),
@@ -89,6 +93,7 @@ impl Executor {
             completed_cap_waits: BTreeMap::new(),
             net_rx_waiters: Vec::new(),
             net_accept_waiters: Vec::new(),
+            lifecycle_waiters: Vec::new(),
             cap_wait_cursor: 0,
             sim_now_ns: 0,
         }
@@ -103,6 +108,7 @@ impl Executor {
         self.completed_cap_waits.clear();
         self.net_rx_waiters.clear();
         self.net_accept_waiters.clear();
+        self.lifecycle_waiters.clear();
         self.cap_wait_cursor = 0;
         self.sim_now_ns = 0;
     }
@@ -153,8 +159,38 @@ impl Executor {
         id
     }
 
+    fn alloc_lifecycle_wait_id(&mut self) -> u64 {
+        let id = self.next_lifecycle_wait_id;
+        self.next_lifecycle_wait_id = id.wrapping_add(1).max(1);
+        id
+    }
+
     fn has_net_waiters(&self) -> bool {
         !self.net_rx_waiters.is_empty() || !self.net_accept_waiters.is_empty()
+    }
+
+    fn has_lifecycle_waiters(&self) -> bool {
+        !self.lifecycle_waiters.is_empty()
+    }
+
+    fn take_ready_lifecycle_wakers(&mut self, mb: &LifecycleMailbox) -> Vec<Waker> {
+        let mask = mb.pending_mask();
+        if mask == 0 || self.lifecycle_waiters.is_empty() {
+            return Vec::new();
+        }
+        let has_cancel = (mask & lifecycle_flag::CANCEL_MASK) != 0;
+        let mut wakers = Vec::new();
+        let mut i = 0;
+        while i < self.lifecycle_waiters.len() {
+            let cancel_only = self.lifecycle_waiters[i].1;
+            if !cancel_only || has_cancel {
+                let (_, _, w) = self.lifecycle_waiters.swap_remove(i);
+                wakers.push(w);
+            } else {
+                i += 1;
+            }
+        }
+        wakers
     }
 
     fn take_ready_net_wakers(&mut self, page: &NetReadinessPage, now_ns: u64) -> Vec<Waker> {
@@ -415,9 +451,20 @@ impl Drop for BlockOnGuard {
     }
 }
 
-/// Park the executor until a socket readiness event, timer, or capability becomes ready.
+/// Park the executor until a lifecycle event, socket readiness event, timer, or capability becomes ready.
 fn park_until_event() {
-    // 1. Check lock-free L1-cache socket readiness bitmap first (~2 ns, zero syscalls).
+    // 0. Check lock-free L1-cache `LifecycleMailbox` first (~2 ns, zero syscalls).
+    if let Some(mb) = lifecycle_mailbox() {
+        let ready = with_executor(|exec| exec.take_ready_lifecycle_wakers(mb));
+        if !ready.is_empty() {
+            for w in ready {
+                w.wake();
+            }
+            return;
+        }
+    }
+
+    // 1. Check lock-free L1-cache socket readiness bitmap (~2 ns, zero syscalls).
     let now = current_time_ns();
     if let Some(page) = net_readiness() {
         let ready = with_executor(|exec| exec.take_ready_net_wakers(page, now));
@@ -438,22 +485,34 @@ fn park_until_event() {
         return;
     }
 
-    let (next_deadline, wait_caps, user_cap_count, has_more_caps, has_net_wait) =
-        with_executor(|exec| {
-            let (caps, count, has_more) = exec.collect_wait_caps();
-            (
-                exec.earliest_deadline(),
-                caps,
-                count,
-                has_more,
-                exec.has_net_waiters(),
-            )
-        });
+    let (
+        next_deadline,
+        wait_caps,
+        user_cap_count,
+        has_more_caps,
+        has_net_wait,
+        has_lifecycle_wait,
+    ) = with_executor(|exec| {
+        let (caps, count, has_more) = exec.collect_wait_caps();
+        (
+            exec.earliest_deadline(),
+            caps,
+            count,
+            has_more,
+            exec.has_net_waiters(),
+            exec.has_lifecycle_waiters(),
+        )
+    });
 
     if has_live_runtime() {
         // Short lock-free L1-cache spin on `NetReadinessPage` (~1.5 us) catches cross-core
         // `net-svc` replies without starving sibling VCores on small SMP core counts.
         let armed_net_page = if has_net_wait { net_readiness() } else { None };
+        let active_mb = if has_lifecycle_wait {
+            lifecycle_mailbox()
+        } else {
+            None
+        };
         if let Some(page) = armed_net_page {
             for _ in 0..512u32 {
                 let ready = with_executor(|exec| exec.take_ready_net_wakers(page, now));
@@ -462,6 +521,17 @@ fn park_until_event() {
                         w.wake();
                     }
                     return;
+                }
+                if let Some(mb) = active_mb
+                    && mb.has_pending()
+                {
+                    let ready_lc = with_executor(|exec| exec.take_ready_lifecycle_wakers(mb));
+                    if !ready_lc.is_empty() {
+                        for w in ready_lc {
+                            w.wake();
+                        }
+                        return;
+                    }
                 }
                 core::hint::spin_loop();
             }
@@ -475,6 +545,12 @@ fn park_until_event() {
             #[cfg(target_os = "none")]
             {
                 let _ = cairn_rt::ring_enter(cairn_abi::enter_flags::YIELD, 0, 0);
+            }
+            if let Some(mb) = active_mb {
+                let ready_lc = with_executor(|exec| exec.take_ready_lifecycle_wakers(mb));
+                for w in ready_lc {
+                    w.wake();
+                }
             }
             let after = current_time_ns();
             if let Some(page) = armed_net_page {
@@ -490,12 +566,27 @@ fn park_until_event() {
             return;
         }
 
-        // Clear edge-triggered ActiveBitmap bits BEFORE Dekker arming `NetReadinessPage` so any
-        // subsequent `net-svc` doorbell transitions 0 -> 1 and wakes `OP_WAIT_ANY` immediately.
+        // Clear edge-triggered ActiveBitmap bits BEFORE Dekker checking `LifecycleMailbox` and
+        // arming `NetReadinessPage` so any subsequent supervisor or `net-svc` doorbell transitions
+        // 0 -> 1 and wakes `OP_WAIT_ANY` instantaneously.
         let _ = crate::rt::with_runtime(|rt| {
             rt.drain_active_bitmap();
             let _ = rt.sys.drain_cq(|_| {});
         });
+
+        // Dekker check on `LifecycleMailbox` after draining ActiveBitmap: if the supervisor
+        // posted a lifecycle event before we cleared ActiveBitmap, handle it without parking.
+        if let Some(mb) = active_mb
+            && mb.has_pending()
+        {
+            let ready_lc = with_executor(|exec| exec.take_ready_lifecycle_wakers(mb));
+            if !ready_lc.is_empty() {
+                for w in ready_lc {
+                    w.wake();
+                }
+                return;
+            }
+        }
 
         // Dekker arm on shared `NetReadinessPage` before entering Ring-0 `OP_WAIT_ANY`:
         // ensures `net-svc` rings our doorbell on any subsequent packet or loopback write.
@@ -537,6 +628,17 @@ fn park_until_event() {
         });
 
         let mut woke_any_event = false;
+        if let Some(mb) = active_mb
+            && mb.has_pending()
+        {
+            let ready_lc = with_executor(|exec| exec.take_ready_lifecycle_wakers(mb));
+            if !ready_lc.is_empty() {
+                woke_any_event = true;
+                for w in ready_lc {
+                    w.wake();
+                }
+            }
+        }
         if let Some(page) = armed_net_page {
             page.disarm_wait();
             let wake_now = current_time_ns();
@@ -591,11 +693,11 @@ fn park_until_event() {
             return;
         }
 
-        // If `OP_WAIT_ANY` returned early on a self-ring event with no registered cap/net waiters
-        // and the next timer hasn't arrived yet, park via Ring-0's tickless deadline sleep.
-        // Never use `rt.sleep_ns` while `has_net_wait` is active, as `sleep_ns` does not wake on
-        // `net-svc` doorbells.
-        if !woke_any_event && !has_net_wait {
+        // If `OP_WAIT_ANY` returned early on a self-ring event with no registered cap/net/lifecycle
+        // waiters and the next timer hasn't arrived yet, park via Ring-0's tickless deadline sleep.
+        // Never use `rt.sleep_ns` while `has_net_wait` or `has_lifecycle_wait` is active, as
+        // `sleep_ns` drains ActiveBitmap without re-checking readiness/mailbox state.
+        if !woke_any_event && !has_net_wait && !has_lifecycle_wait {
             if let Some(deadline) = next_deadline
                 && after < deadline
             {
@@ -1087,4 +1189,31 @@ impl Drop for WaitNetAccept {
 #[inline]
 pub(super) fn wait_net_accept() -> WaitNetAccept {
     WaitNetAccept { wait_id: None }
+}
+
+/// Registers or updates a lifecycle event waiter on the active VCore's executor.
+pub(crate) fn upsert_lifecycle_waiter(
+    existing: Option<u64>,
+    cancel_only: bool,
+    waker: Waker,
+) -> u64 {
+    with_executor(|exec| {
+        let id = existing.unwrap_or_else(|| exec.alloc_lifecycle_wait_id());
+        if let Some(entry) = exec.lifecycle_waiters.iter_mut().find(|e| e.0 == id) {
+            entry.1 = cancel_only;
+            entry.2 = waker;
+        } else {
+            exec.lifecycle_waiters.push((id, cancel_only, waker));
+        }
+        id
+    })
+}
+
+/// Removes a previously registered lifecycle event waiter from the active VCore's executor.
+pub(crate) fn remove_lifecycle_waiter(wid: u64) {
+    with_executor(|exec| {
+        if let Some(pos) = exec.lifecycle_waiters.iter().position(|e| e.0 == wid) {
+            exec.lifecycle_waiters.swap_remove(pos);
+        }
+    });
 }

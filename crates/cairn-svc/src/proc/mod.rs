@@ -13,6 +13,7 @@ mod client_storage;
 mod client_sys_net;
 mod codec;
 mod launch;
+pub mod lifecycle;
 #[cfg(test)]
 mod tests;
 
@@ -32,4 +33,9 @@ pub use launch::{
     LAUNCH_MAX_GRANTS, LAUNCH_PROP_MAGIC, LAUNCH_SLAB_SLOT_IDX, LaunchGrant, LaunchHeader,
     LaunchProp, LaunchPropValue, LaunchView, PROC_DATA_SLOT_IDX, PROC_REQ_SLOT_IDX,
     PropSectionHeader, encode_launch_block, encode_launch_block_with_props, prop_kind,
+};
+pub use lifecycle::{
+    LIFECYCLE_MAGIC, LIFECYCLE_MAILBOX_SIZE, LIFECYCLE_MIN_SLOT_LEN, LifecycleEvent,
+    LifecycleEventKind, LifecycleMailbox, LifecycleState, lifecycle_flag,
+    lifecycle_mailbox_from_slab, lifecycle_mailbox_offset,
 };

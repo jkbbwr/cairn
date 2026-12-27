@@ -8,7 +8,7 @@
 
 mod channel;
 mod combinators;
-mod executor;
+pub(crate) mod executor;
 /// Cooperative async I/O wrappers over Cairn's TCP sockets and console stdin.
 pub mod io;
 #[cfg(test)]

@@ -56,6 +56,8 @@ struct MockHost {
     sntp_calls: Vec<[u8; 4]>,
     sntp_result: Option<Result<u64, i64>>,
     revoke_domain_calls: Vec<u32>,
+    lifecycle_calls: Vec<(CapId, crate::ShellLifecycleEvent)>,
+    fail_lifecycle_nosys: bool,
     fail_ping_seq: Option<u16>,
     telemetry_frames: VecDeque<ShellSystemTelemetry>,
     auto_quit_top_after_waits: usize,
@@ -160,6 +162,8 @@ impl MockHost {
             sntp_calls: Vec::new(),
             sntp_result: Some(Ok(1_798_270_123)),
             revoke_domain_calls: Vec::new(),
+            lifecycle_calls: Vec::new(),
+            fail_lifecycle_nosys: false,
             fail_ping_seq: None,
             telemetry_frames: VecDeque::new(),
             auto_quit_top_after_waits: 0,
@@ -336,6 +340,18 @@ impl ShellHost for MockHost {
             .map(|d| CapId(d.cap_id))
             .ok_or(errno::ERR_BADCAP)?;
         self.revoke_cap(cap_id)
+    }
+
+    fn send_lifecycle_event(
+        &mut self,
+        cap_id: CapId,
+        event: crate::ShellLifecycleEvent,
+    ) -> Result<u32, i64> {
+        if self.fail_lifecycle_nosys {
+            return Err(errno::ERR_NOSYS);
+        }
+        self.lifecycle_calls.push((cap_id, event));
+        Ok(self.lifecycle_calls.len() as u32)
     }
 
     fn blk_info(&mut self) -> Result<(u64, u32, String), i64> {
@@ -2312,4 +2328,57 @@ fn unseal_requires_admin_privilege_and_unlocks_sealed_object() {
     assert_eq!(host.store[0].data, b"hello-edited");
     exec_command(&mut host, "rm doc");
     assert!(host.store.is_empty());
+}
+
+#[test]
+fn lifecycle_commands_stop_reload_upgrade_and_privilege_gate() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    // User tier is denied with a Ctrl+] Admin Console hint.
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, "stop blk0");
+    let user_out = host.take_out();
+    assert!(user_out.contains("Ctrl+]"), "got: {user_out}");
+    assert!(host.lifecycle_calls.is_empty());
+
+    // Spawn a background job [1] (@12, dom=5) and test `%1`, alias, and numeric domain_id targets.
+    exec_command_with_state(&mut host, &mut state, "spawn ping.elf --as bgapp &");
+    let _ = host.take_out();
+
+    exec_command_with_state(&mut host, &mut state, "reload %1 4");
+    let out = host.take_out();
+    assert!(out.contains("Reload (gen=4)"), "got: {out}");
+    assert_eq!(
+        host.lifecycle_calls.last(),
+        Some(&(CapId(12), crate::ShellLifecycleEvent::Reload { generation: 4 }))
+    );
+
+    exec_command_with_state(&mut host, &mut state, "upgrade blk0 7 6000");
+    let out = host.take_out();
+    assert!(out.contains("Upgrade (gen=7, grace=6000ms)"), "got: {out}");
+    assert_eq!(
+        host.lifecycle_calls.last(),
+        Some(&(
+            CapId(7),
+            crate::ShellLifecycleEvent::Upgrade {
+                generation: 7,
+                grace_ms: 6000,
+            }
+        ))
+    );
+
+    exec_command_with_state(&mut host, &mut state, "stop 2 1500");
+    let out = host.take_out();
+    assert!(out.contains("Stop (grace=1500ms)"), "got: {out}");
+    assert_eq!(
+        host.lifecycle_calls.last(),
+        Some(&(CapId(7), crate::ShellLifecycleEvent::Stop { grace_ms: 1500 }))
+    );
+
+    // ERR_NOSYS reports missing mailbox and points to `kill`.
+    host.fail_lifecycle_nosys = true;
+    exec_command_with_state(&mut host, &mut state, "stop blk0");
+    let nosys_out = host.take_out();
+    assert!(nosys_out.contains("no lifecycle mailbox"), "got: {nosys_out}");
+    assert!(nosys_out.contains("kill"), "got: {nosys_out}");
 }

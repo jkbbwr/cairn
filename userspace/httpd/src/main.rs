@@ -21,6 +21,7 @@ use alloc::sync::Arc;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use cairn::lifecycle;
 use cairn::prelude::*;
 use cairn::std::{env, fs, io, net, store, thread, time};
 use cairn::task::{self, AsyncBufReader, AsyncTcpListener, AsyncTcpStream, Either};
@@ -599,31 +600,16 @@ pub(crate) async fn handle_client(
     }
 }
 
-async fn wait_for_stop(stop: &AtomicBool, check_stdin: bool) {
+async fn accept_loop_primary(
+    listener: AsyncTcpListener,
+    state: Arc<ServerState>,
+    stop: Arc<AtomicBool>,
+) {
     loop {
         if stop.load(Ordering::Acquire) {
             return;
         }
-        if check_stdin
-            && let Some(b) = io::read_byte()
-            && matches!(b, b'q' | b'Q' | 0x03)
-        {
-            stop.store(true, Ordering::Release);
-            return;
-        }
-        task::sleep_ms(25).await;
-    }
-}
-
-async fn accept_loop(
-    listener: AsyncTcpListener,
-    state: Arc<ServerState>,
-    stop: Arc<AtomicBool>,
-    check_stdin: bool,
-) {
-    let mut stop_fut = core::pin::pin!(wait_for_stop(&stop, check_stdin));
-    loop {
-        match task::select2(listener.accept(), stop_fut.as_mut()).await {
+        match task::select2(listener.accept(), lifecycle::next()).await {
             Either::Left(Ok((stream, peer_ip, peer_port))) => {
                 let handle = task::spawn(handle_client(stream, peer_ip, peer_port, state.clone()));
                 if state.once {
@@ -631,6 +617,48 @@ async fn accept_loop(
                     stop.store(true, Ordering::Release);
                     return;
                 }
+            }
+            Either::Left(Err(_)) => task::sleep_ms(1).await,
+            Either::Right(ev) => match ev.event() {
+                LifecycleEvent::Interrupt
+                | LifecycleEvent::Stop { .. }
+                | LifecycleEvent::Upgrade { .. }
+                | LifecycleEvent::Shutdown { .. } => {
+                    ev.ack(LifecycleState::Draining);
+                    stop.store(true, Ordering::Release);
+                    return;
+                }
+                LifecycleEvent::Reload { generation } => {
+                    if !state.quiet {
+                        println!("httpd: reload (generation {generation})");
+                        io::flush();
+                    }
+                    ev.ack(LifecycleState::Running);
+                }
+                LifecycleEvent::MemoryPressure { .. } => {
+                    ev.ack(LifecycleState::Running);
+                }
+            },
+        }
+    }
+}
+
+async fn wait_worker_stop(stop: &AtomicBool) {
+    while !stop.load(Ordering::Acquire) {
+        task::sleep_ms(25).await;
+    }
+}
+
+async fn accept_loop_worker(
+    listener: AsyncTcpListener,
+    state: Arc<ServerState>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut stop_fut = core::pin::pin!(wait_worker_stop(&stop));
+    loop {
+        match task::select2(listener.accept(), stop_fut.as_mut()).await {
+            Either::Left(Ok((stream, peer_ip, peer_port))) => {
+                let _ = task::spawn(handle_client(stream, peer_ip, peer_port, state.clone()));
             }
             Either::Left(Err(_)) => task::sleep_ms(1).await,
             Either::Right(()) => return,
@@ -753,7 +781,7 @@ async fn main() -> cairn::Result<()> {
         if let Ok(h) = thread::spawn(move || {
             let _ = net::open_worker_channel();
             if let Ok(w_listener) = AsyncTcpListener::bind(port) {
-                task::block_on(accept_loop(w_listener, st, stop_w, false));
+                task::block_on(accept_loop_worker(w_listener, st, stop_w));
             }
         }) {
             worker_handles.push(h);
@@ -771,11 +799,11 @@ async fn main() -> cairn::Result<()> {
         (None, false, false) => String::from("cairn-store, /ext4"),
     };
     println!(
-        "httpd: listening on 0.0.0.0:{port} (HTTP/1.1 keep-alive, {mode_desc}; press q or Ctrl+C to stop)"
+        "httpd: listening on 0.0.0.0:{port} (HTTP/1.1 keep-alive, {mode_desc}; press Ctrl+C to stop)"
     );
     io::flush();
 
-    accept_loop(listener, state, stop.clone(), true).await;
+    accept_loop_primary(listener, state, stop.clone()).await;
     stop.store(true, Ordering::Release);
     for h in worker_handles {
         let _ = h.join();

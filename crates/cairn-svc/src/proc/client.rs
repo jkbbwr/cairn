@@ -12,6 +12,7 @@ use super::launch::{
     LAUNCH_SLAB_SLOT_IDX, LaunchGrant, LaunchProp, LaunchPropValue, LaunchView, PROC_DATA_SLOT_IDX,
     PROC_REQ_SLOT_IDX,
 };
+use super::lifecycle::{LifecycleMailbox, lifecycle_mailbox_from_slab};
 
 /// High-bit tag applied to `OP_DOORBELL_RING` `user_data` values submitted on the
 /// child's `SystemRing` so they remain distinct from caller-issued opcodes.
@@ -62,6 +63,20 @@ impl ProcClient {
     #[inline]
     pub fn slab(&self) -> &SlabView {
         self.rpc.slab()
+    }
+
+    /// Borrows the shared [`LifecycleMailbox`] at the tail of `BufferSlab` slot 15, if present.
+    #[inline]
+    pub fn lifecycle_mailbox(&self) -> Option<&LifecycleMailbox> {
+        lifecycle_mailbox_from_slab(self.rpc.slab())
+    }
+
+    /// Returns a raw pointer to the shared [`LifecycleMailbox`] at the tail of slot 15
+    /// (valid for the lifetime of the mapped process slab) so async runtimes can inspect
+    /// lifecycle events lock-free without holding any client lock.
+    #[inline]
+    pub fn lifecycle_mailbox_ptr(&self) -> Option<*const LifecycleMailbox> {
+        self.lifecycle_mailbox().map(|mb| mb as *const LifecycleMailbox)
     }
 
     /// Parses and returns the launch block view from shared `BufferSlab` slot 15.

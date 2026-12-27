@@ -64,13 +64,16 @@ pub use net::{
 };
 pub use proc::{
     LAUNCH_FLAG_HAS_PROPS, LAUNCH_FLAG_INTERACTIVE, LAUNCH_MAGIC, LAUNCH_MAX_ARGS,
-    LAUNCH_MAX_GRANTS, LAUNCH_PROP_MAGIC, LAUNCH_SLAB_SLOT_IDX, LaunchGrant, LaunchHeader,
-    LaunchProp, LaunchPropValue, LaunchView, PROC_DATA_SLOT_IDX, PROC_REQ_SLOT_IDX, ProcClient,
-    ProcStdout, PropSectionHeader, StoreObjSummary, StoreSnapSummary, decode_store_name_req,
+    LAUNCH_MAX_GRANTS, LAUNCH_PROP_MAGIC, LAUNCH_SLAB_SLOT_IDX, LIFECYCLE_MAGIC,
+    LIFECYCLE_MAILBOX_SIZE, LIFECYCLE_MIN_SLOT_LEN, LaunchGrant, LaunchHeader, LaunchProp,
+    LaunchPropValue, LaunchView, LifecycleEvent, LifecycleEventKind, LifecycleMailbox,
+    LifecycleState, PROC_DATA_SLOT_IDX, PROC_REQ_SLOT_IDX, ProcClient, ProcStdout,
+    PropSectionHeader, StoreObjSummary, StoreSnapSummary, decode_store_name_req,
     decode_store_obj_summary, decode_store_query_req, decode_store_snap_summary,
     decode_store_tag_pair, decode_store_tag_req, encode_launch_block,
     encode_launch_block_with_props, encode_store_name_req, encode_store_obj_summary,
-    encode_store_query_req, encode_store_snap_summary, encode_store_tag_req, proc_op, prop_kind,
+    encode_store_query_req, encode_store_snap_summary, encode_store_tag_req, lifecycle_flag,
+    lifecycle_mailbox_from_slab, lifecycle_mailbox_offset, proc_op, prop_kind,
 };
 pub use rpc::{
     DEFAULT_CLIENT_DOORBELL_TAG, DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH,

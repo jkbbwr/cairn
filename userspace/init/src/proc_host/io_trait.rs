@@ -376,6 +376,16 @@ pub(crate) trait ProcIo {
         Err(errno::ERR_NOSYS)
     }
 
+    fn signal_domain(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _cap_id: CapId,
+        _event: cairn_svc::LifecycleEvent,
+    ) -> Result<u32, i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
     fn net_dns_resolve(
         &mut self,
         _sys: &mut SystemRing,

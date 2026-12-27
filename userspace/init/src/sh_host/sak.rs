@@ -109,6 +109,8 @@ impl InitShellHost {
                 restart_policy: RestartPolicy::Never,
                 restarts: 0,
                 max_restarts: 0,
+                lifecycle_mailbox_va: 0,
+                doorbell_cap: None,
             });
 
             let mut idle_polls = 0u32;

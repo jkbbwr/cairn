@@ -12,8 +12,8 @@ use crate::highlight::{
     BOLD_CYAN, BOLD_GREEN, BOLD_RED, BOLD_WHITE, CYAN, DIM_GRAY, RESET, YELLOW,
 };
 use crate::{
-    ShellDomainEntry, ShellHost, cap_kind_name, domain_state_name, errno_name, flight_event_name,
-    format_cap_rights, iommu_kind_name, trust_tier_name,
+    ShellDomainEntry, ShellHost, ShellLifecycleEvent, cap_kind_name, domain_state_name,
+    errno_name, flight_event_name, format_cap_rights, iommu_kind_name, trust_tier_name,
 };
 
 use super::{
@@ -879,6 +879,205 @@ pub(super) fn cmd_fg<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &
             1
         }
     }
+}
+
+/// Default graceful stop drain window in milliseconds when omitted on `stop <target>`.
+const DEFAULT_STOP_GRACE_MS: u32 = 3000;
+/// Default hot-swap upgrade drain window in milliseconds when omitted on `upgrade <target>`.
+const DEFAULT_UPGRADE_GRACE_MS: u32 = 5000;
+
+fn resolve_lifecycle_target<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    target: &str,
+) -> Result<(String, CapId), String> {
+    if let Some(id_str) = target.strip_prefix('%') {
+        let job_id: usize = id_str
+            .parse()
+            .map_err(|_| format!("invalid job id '{target}'"))?;
+        let job = state
+            .jobs
+            .iter()
+            .find(|j| j.id == job_id)
+            .ok_or_else(|| format!("job %{job_id} not found"))?;
+        if job.status != JobStatus::Running {
+            return Err(format!("job [{job_id}] is not running"));
+        }
+        if let Some(cap) = job.cap_id {
+            return Ok((format!("[{job_id}] {}", job.command), CapId(cap)));
+        }
+        if let Some(dom_id) = job.domain_id {
+            let domains = host.list_domains();
+            if let Some(d) = domains.iter().find(|d| d.domain_id == dom_id) {
+                return Ok((d.alias.clone(), CapId(d.cap_id)));
+            }
+        }
+        return Err(format!("job [{job_id}] has no domain capability handle"));
+    }
+
+    let domains = host.list_domains();
+    if let Ok(dom_id) = target.parse::<u32>() {
+        if let Some(d) = domains.iter().find(|d| d.domain_id == dom_id) {
+            return Ok((d.alias.clone(), CapId(d.cap_id)));
+        }
+        if let Some(job) = state
+            .jobs
+            .iter()
+            .find(|j| j.domain_id == Some(dom_id) && j.status == JobStatus::Running)
+            && let Some(cap) = job.cap_id
+        {
+            return Ok((format!("domain {dom_id}"), CapId(cap)));
+        }
+        return Err(format!("unknown domain id '{dom_id}'"));
+    }
+
+    resolve_cap_target(Some(target), &domains)
+}
+
+fn send_lifecycle_cmd<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    cmd_name: &str,
+    target: &str,
+    event: ShellLifecycleEvent,
+    detail: &str,
+) -> i64 {
+    let (label, cap_id) = match resolve_lifecycle_target(host, state, target) {
+        Ok(v) => v,
+        Err(msg) => {
+            host.write_err(&format!("{BOLD_RED}{cmd_name}:{RESET} {msg}\n"));
+            return 1;
+        }
+    };
+
+    match host.send_lifecycle_event(cap_id, event) {
+        Ok(seq) => {
+            host.write_str(&format!(
+                "{BOLD_GREEN}{cmd_name}:{RESET} sent {detail} (seq={seq}) to {BOLD_CYAN}{label}{RESET} (@{})\n",
+                cap_id.raw()
+            ));
+            0
+        }
+        Err(e) if e == cairn_abi::errno::ERR_NOSYS => {
+            host.write_err(&format!(
+                "{BOLD_RED}{cmd_name}:{RESET} {label} (@{}) has no lifecycle mailbox (use 'kill' for hard capability revocation)\n",
+                cap_id.raw()
+            ));
+            1
+        }
+        Err(e) => {
+            host.write_err(&format!(
+                "{BOLD_RED}{cmd_name}:{RESET} {label} (@{}) failed: {} ({e})\n",
+                cap_id.raw(),
+                errno_name(e)
+            ));
+            1
+        }
+    }
+}
+
+pub(super) fn cmd_stop<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) -> i64 {
+    refresh_job_statuses(host, state);
+    let Some(target) = args.first().map(String::as_str) else {
+        host.write_str("usage: stop <%job_id | domain_id | alias | @cap> [grace_ms]\n");
+        return 1;
+    };
+    let grace_ms = match args.get(1) {
+        None => DEFAULT_STOP_GRACE_MS,
+        Some(raw) => match parse_u64_auto(raw) {
+            Ok(v) if v <= u32::MAX as u64 => v as u32,
+            _ => {
+                host.write_err(&format!("{BOLD_RED}stop:{RESET} invalid grace_ms '{raw}'\n"));
+                return 1;
+            }
+        },
+    };
+    let detail = format!("Stop (grace={grace_ms}ms)");
+    send_lifecycle_cmd(
+        host,
+        state,
+        "stop",
+        target,
+        ShellLifecycleEvent::Stop { grace_ms },
+        &detail,
+    )
+}
+
+pub(super) fn cmd_reload<H: ShellHost>(
+    host: &mut H,
+    state: &mut ShellState,
+    args: &[String],
+) -> i64 {
+    refresh_job_statuses(host, state);
+    let Some(target) = args.first().map(String::as_str) else {
+        host.write_str("usage: reload <%job_id | domain_id | alias | @cap> [generation]\n");
+        return 1;
+    };
+    let generation = match args.get(1) {
+        None => 1u64,
+        Some(raw) => match parse_u64_auto(raw) {
+            Ok(v) => v,
+            Err(_) => {
+                host.write_err(&format!("{BOLD_RED}reload:{RESET} invalid generation '{raw}'\n"));
+                return 1;
+            }
+        },
+    };
+    let detail = format!("Reload (gen={generation})");
+    send_lifecycle_cmd(
+        host,
+        state,
+        "reload",
+        target,
+        ShellLifecycleEvent::Reload { generation },
+        &detail,
+    )
+}
+
+pub(super) fn cmd_upgrade<H: ShellHost>(
+    host: &mut H,
+    state: &mut ShellState,
+    args: &[String],
+) -> i64 {
+    refresh_job_statuses(host, state);
+    let Some(target) = args.first().map(String::as_str) else {
+        host.write_str(
+            "usage: upgrade <%job_id | domain_id | alias | @cap> [generation] [grace_ms]\n",
+        );
+        return 1;
+    };
+    let generation = match args.get(1) {
+        None => 1u64,
+        Some(raw) => match parse_u64_auto(raw) {
+            Ok(v) => v,
+            Err(_) => {
+                host.write_err(&format!("{BOLD_RED}upgrade:{RESET} invalid generation '{raw}'\n"));
+                return 1;
+            }
+        },
+    };
+    let grace_ms = match args.get(2) {
+        None => DEFAULT_UPGRADE_GRACE_MS,
+        Some(raw) => match parse_u64_auto(raw) {
+            Ok(v) if v <= u32::MAX as u64 => v as u32,
+            _ => {
+                host.write_err(&format!("{BOLD_RED}upgrade:{RESET} invalid grace_ms '{raw}'\n"));
+                return 1;
+            }
+        },
+    };
+    let detail = format!("Upgrade (gen={generation}, grace={grace_ms}ms)");
+    send_lifecycle_cmd(
+        host,
+        state,
+        "upgrade",
+        target,
+        ShellLifecycleEvent::Upgrade {
+            generation,
+            grace_ms,
+        },
+        &detail,
+    )
 }
 
 pub(super) fn cmd_kill<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) {

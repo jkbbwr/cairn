@@ -36,8 +36,15 @@ fn launch_block_encode_and_parse() {
         written,
         size_of::<LaunchHeader>() + args.iter().map(|s| s.len()).sum::<usize>()
     );
-    // Trailing bytes are zeroed.
-    assert!(buf[written..].iter().all(|&b| b == 0));
+    // Bytes between encoded payload and trailing 64-byte LifecycleMailbox are zeroed,
+    // and the trailing mailbox carries LIFECYCLE_MAGIC with zeroed state/counters.
+    let mb_off = buf.len() - LIFECYCLE_MAILBOX_SIZE;
+    assert!(buf[written..mb_off].iter().all(|&b| b == 0));
+    assert_eq!(
+        &buf[mb_off..mb_off + 4],
+        &LIFECYCLE_MAGIC.to_ne_bytes()
+    );
+    assert!(buf[mb_off + 4..].iter().all(|&b| b == 0));
 
     let view = LaunchView::parse(&buf).expect("LaunchView::parse failed");
     assert_eq!(view.flags(), LAUNCH_FLAG_INTERACTIVE);
@@ -154,7 +161,10 @@ fn launch_block_typed_props_encode_parse_and_bounds() {
     )
     .expect("encode with props failed");
     assert!(written > size_of::<LaunchHeader>() + 3 + size_of::<PropSectionHeader>());
-    assert!(buf[written..].iter().all(|&b| b == 0));
+    let mb_off = buf.len() - LIFECYCLE_MAILBOX_SIZE;
+    assert!(buf[written..mb_off].iter().all(|&b| b == 0));
+    assert_eq!(&buf[mb_off..mb_off + 4], &LIFECYCLE_MAGIC.to_ne_bytes());
+    assert!(buf[mb_off + 4..].iter().all(|&b| b == 0));
 
     let view = LaunchView::parse(&buf).expect("parse with props failed");
     assert_eq!(
@@ -738,5 +748,168 @@ fn proc_client_full_protocol_loopback() {
     assert_eq!(recv_sqe.args[0], launch_grant.grant_id as u64);
     assert_eq!(recv_sqe.args[1], 64);
     assert_eq!(recv_sqe.args[2], launch_grant.seq_token);
+}
+
+#[test]
+fn lifecycle_mailbox_post_priority_take_and_ack() {
+    let mut mb = LifecycleMailbox::new();
+    assert!(mb.is_valid());
+    assert!(!mb.has_pending());
+    assert!(!mb.has_cancel_pending());
+    assert_eq!(mb.state(), LifecycleState::Running);
+    assert_eq!(mb.ack_seq(), 0);
+    assert!(mb.take_next().is_none());
+
+    // Post multiple events concurrently; take_next must drain in strict priority order:
+    // Shutdown > Interrupt > Stop > Upgrade > Reload > MemoryPressure.
+    let s1 = mb.post(LifecycleEvent::MemoryPressure { level: 2 });
+    let s2 = mb.post(LifecycleEvent::Reload { generation: 7 });
+    let s3 = mb.post(LifecycleEvent::Upgrade {
+        generation: 9,
+        grace_ms: 4000,
+    });
+    let s4 = mb.post(LifecycleEvent::Stop { grace_ms: 1500 });
+    let s5 = mb.post(LifecycleEvent::Interrupt);
+    let s6 = mb.post(LifecycleEvent::Shutdown { deadline_ms: 500 });
+    assert_eq!((s1, s2, s3, s4, s5, s6), (1, 2, 3, 4, 5, 6));
+    assert!(mb.has_pending());
+    assert!(mb.has_cancel_pending());
+    assert!(!mb.is_acked(s1));
+
+    // Highest priority: Shutdown
+    let (seq, ev) = mb.take_next().expect("Shutdown");
+    assert_eq!(seq, s6);
+    assert_eq!(ev, LifecycleEvent::Shutdown { deadline_ms: 500 });
+
+    // Next: Interrupt
+    let (seq, ev) = mb.take_next().expect("Interrupt");
+    assert_eq!(seq, s6);
+    assert_eq!(ev, LifecycleEvent::Interrupt);
+
+    // Next: Stop
+    let (seq, ev) = mb.take_next().expect("Stop");
+    assert_eq!(seq, s6);
+    assert_eq!(ev.kind(), LifecycleEventKind::Stop);
+    assert!(!mb.has_cancel_pending());
+    assert!(mb.has_pending());
+
+    // take_cancel ignores non-cancel events (Upgrade, Reload, MemoryPressure).
+    assert!(mb.take_cancel().is_none());
+
+    // Next: Upgrade, Reload, MemoryPressure
+    let (_, ev) = mb.take_next().expect("Upgrade");
+    assert_eq!(ev.kind(), LifecycleEventKind::Upgrade);
+    let (_, ev) = mb.take_next().expect("Reload");
+    assert_eq!(ev.kind(), LifecycleEventKind::Reload);
+    let (seq, ev) = mb.take_next().expect("MemoryPressure");
+    assert_eq!(ev.kind(), LifecycleEventKind::MemoryPressure);
+    assert!(!mb.has_pending());
+    assert!(mb.take_next().is_none());
+
+    // Acknowledge and verify supervisor-side state/ack queries.
+    mb.ack(seq, LifecycleState::Draining);
+    assert_eq!(mb.state(), LifecycleState::Draining);
+    assert_eq!(mb.ack_seq(), seq);
+    assert!(mb.is_acked(s1));
+    assert!(mb.is_acked(s6));
+
+    // Reset via init().
+    mb.init();
+    assert!(mb.is_valid());
+    assert!(!mb.has_pending());
+    assert_eq!(mb.state(), LifecycleState::Running);
+    assert_eq!(mb.ack_seq(), 0);
+    assert!(!mb.is_acked(1));
+}
+
+#[test]
+fn launch_block_reserves_and_initializes_lifecycle_mailbox() {
+    #[repr(C, align(64))]
+    struct AlignedSlot([u8; 4096]);
+
+    // 1. Oversized arg that would collide with the trailing 64-byte LifecycleMailbox is rejected.
+    let mut slot = AlignedSlot([0x55u8; 4096]);
+    let max_payload = 4096 - LIFECYCLE_MAILBOX_SIZE - size_of::<LaunchHeader>();
+    let too_long = "x".repeat(max_payload + 1);
+    assert_eq!(
+        encode_launch_block_with_props(&mut slot.0, 0, &[too_long.as_str()], &[], &[]),
+        Err(errno::ERR_INVAL)
+    );
+    // Exact fit up to `4096 - 64` succeeds and leaves the mailbox cleanly initialized.
+    let exact = "x".repeat(max_payload);
+    let written = encode_launch_block_with_props(&mut slot.0, 0, &[exact.as_str()], &[], &[])
+        .expect("exact fit before mailbox");
+    assert_eq!(written, 4096 - LIFECYCLE_MAILBOX_SIZE);
+
+    let mb_ptr = unsafe { slot.0.as_ptr().add(4096 - LIFECYCLE_MAILBOX_SIZE) };
+    assert_eq!((mb_ptr as usize) % 64, 0);
+    let mb = unsafe { &*mb_ptr.cast::<LifecycleMailbox>() };
+    assert!(mb.is_valid());
+    assert!(!mb.has_pending());
+    assert_eq!(mb.state(), LifecycleState::Running);
+
+    let seq = mb.post(LifecycleEvent::Reload { generation: 42 });
+    assert_eq!(mb.take_next(), Some((seq, LifecycleEvent::Reload { generation: 42 })));
+    mb.ack(seq, LifecycleState::Running);
+    assert!(mb.is_acked(seq));
+
+    // 2. Verify ProcClient::lifecycle_mailbox() resolves slot 15's tail directly.
+    #[repr(C, align(64))]
+    struct AlignedSlab([u8; (SLAB_SLOT_SIZE * SLAB_SLOT_COUNT) as usize]);
+
+    let mut slab_mem = std::boxed::Box::new(AlignedSlab([0u8; (SLAB_SLOT_SIZE * SLAB_SLOT_COUNT) as usize]));
+    let slab_base = slab_mem.0.as_mut_ptr() as usize;
+    {
+        let mut init_slab = unsafe {
+            SlabView::new(
+                slab_base as *mut u8,
+                SLAB_SLOT,
+                SLAB_GEN,
+                SLAB_SLOT_SIZE,
+                SLAB_SLOT_COUNT,
+            )
+        };
+        let slot15 = init_slab
+            .slot_slice_mut(LAUNCH_SLAB_SLOT_IDX, 0, SLAB_SLOT_SIZE)
+            .unwrap();
+        encode_launch_block_with_props(slot15, 0, &["httpd"], &[], &[])
+            .expect("stage launch block");
+    }
+
+    let mut peer_backing = RingBacking::new();
+    let boot = UserBootstrap {
+        sys_prod_va: 0,
+        sys_cons_va: 0,
+        sys_sq_va: 0,
+        sys_cq_va: 0,
+        sys_sq_len: 0,
+        sys_cq_len: 0,
+        active_bitmap_va: 0,
+        peer_prod_va: peer_backing.prod as usize,
+        peer_cons_va: peer_backing.cons as usize,
+        peer_sq_va: peer_backing.sq.as_mut_ptr() as usize,
+        peer_cq_va: peer_backing.cq.as_mut_ptr() as usize,
+        peer_ring_len: RING_LEN,
+        slab_va: slab_base,
+        slab_slot: SLAB_SLOT,
+        slab_gen: SLAB_GEN,
+        slab_slot_size: SLAB_SLOT_SIZE,
+        slab_slot_count: SLAB_SLOT_COUNT,
+        peer_doorbell_cap: 88,
+        cap_endpoint_cap: 44,
+        peer_watch_idx: 0,
+        domain_id: 11,
+        is_producer: 1,
+    };
+    let client = unsafe { ProcClient::from_bootstrap(&boot) }.expect("from_bootstrap");
+    let cli_mb = client
+        .lifecycle_mailbox()
+        .expect("ProcClient::lifecycle_mailbox must resolve slot 15 tail");
+    assert!(cli_mb.is_valid());
+    let seq2 = cli_mb.post(LifecycleEvent::Stop { grace_ms: 2500 });
+    assert_eq!(
+        cli_mb.take_next(),
+        Some((seq2, LifecycleEvent::Stop { grace_ms: 2500 }))
+    );
 }
 

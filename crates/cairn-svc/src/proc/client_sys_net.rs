@@ -6,6 +6,7 @@ use cairn_rt::SystemRing;
 use super::client::ProcClient;
 use super::codec::{ProcDomainRecord, encode_proc_spawn_req, proc_op};
 use super::launch::{PROC_DATA_SLOT_IDX, PROC_REQ_SLOT_IDX};
+use super::lifecycle::LifecycleEvent;
 
 impl ProcClient {
     /// Spawns a child program `name` with `args` and `env`, capturing stdout into `stdout_out`
@@ -139,6 +140,32 @@ impl ProcClient {
             Err(cqe.result)
         } else {
             Ok(cqe.result as u64)
+        }
+    }
+
+    /// Requests the supervisor to post a [`LifecycleEvent`] to a tracked domain capability
+    /// (`TrustTier::System` callers only), returning the assigned mailbox sequence number.
+    pub fn signal_domain(
+        &mut self,
+        sys: &mut SystemRing,
+        cap_id: CapId,
+        event: LifecycleEvent,
+    ) -> Result<u32, i64> {
+        let (bit, grace_ms, arg) = event.to_parts();
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: proc_op::SIGNAL_DOMAIN,
+                user_data: ud,
+                args: [cap_id.raw() as u64, bit as u64, grace_ms as u64, arg],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(cqe.result as u32)
         }
     }
 

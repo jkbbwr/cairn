@@ -623,6 +623,8 @@ impl InitShellHost {
                 restart_policy: policy,
                 restarts: 0,
                 max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
+                lifecycle_mailbox_va: 0,
+                doorbell_cap: None,
             });
             if let Some((broker, _, _)) = self.broker.as_mut() {
                 let init_dom_id = self.boot.domain_id;
@@ -840,6 +842,8 @@ impl InitShellHost {
             restart_policy: RestartPolicy::Never,
             restarts: 0,
             max_restarts: 0,
+            lifecycle_mailbox_va: 0,
+            doorbell_cap: None,
         });
 
         Some(GuiClientProc {
@@ -1123,6 +1127,8 @@ impl InitShellHost {
                     restart_policy: policy,
                     restarts: 0,
                     max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
+                    lifecycle_mailbox_va: 0,
+                    doorbell_cap: None,
                 });
             }
         }
@@ -1145,6 +1151,8 @@ impl InitShellHost {
                     restart_policy: policy,
                     restarts: 0,
                     max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
+                    lifecycle_mailbox_va: 0,
+                    doorbell_cap: None,
                 });
             }
         }
@@ -1169,6 +1177,8 @@ impl InitShellHost {
                     restart_policy: policy,
                     restarts: 0,
                     max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
+                    lifecycle_mailbox_va: 0,
+                    doorbell_cap: None,
                 });
             }
         }
@@ -1191,6 +1201,8 @@ impl InitShellHost {
                     restart_policy: policy,
                     restarts: 0,
                     max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
+                    lifecycle_mailbox_va: 0,
+                    doorbell_cap: None,
                 });
             }
         }

@@ -343,6 +343,20 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
             }
         }
 
+        proc_op::SIGNAL_DOMAIN => {
+            let target_cap = CapId(sqe.args[0] as u32);
+            let event_bit = sqe.args[1] as u32;
+            let grace_ms = sqe.args[2] as u32;
+            let arg = sqe.args[3];
+            match cairn_svc::LifecycleEvent::from_parts(event_bit, grace_ms, arg) {
+                Some(event) => match io.signal_domain(sys, next_ud, target_cap, event) {
+                    Ok(seq) => Cqe::simple(sqe.user_data, seq as i64, 0),
+                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                },
+                None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+            }
+        }
+
         proc_op::NET_DNS_RESOLVE
         | proc_op::NET_TCP_CONNECT
         | proc_op::NET_TCP_LISTEN

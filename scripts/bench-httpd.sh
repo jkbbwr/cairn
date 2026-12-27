@@ -470,10 +470,10 @@ try:
         for key, label, path, extra in workloads:
             cairn_results[key] = run_oha(f"http://127.0.0.1:{cairn_port}{path}", extra, f"Cairn {label}")
 
-        # Stop external httpd and run native in-guest 127.0.0.1 loopback benchmark (zero QEMU SLIRP NAT).
+        # Stop external httpd via Ctrl+C (LifecycleEvent::Interrupt) and run native in-guest 127.0.0.1 loopback benchmark (zero QEMU SLIRP NAT).
         local_results = {}
         try:
-            qemu_proc.stdin.write(b"q")
+            qemu_proc.stdin.write(b"\x03")
             qemu_proc.stdin.flush()
             if wait_for_serial([b"httpd: stopped"], timeout_s=5.0):
                 time.sleep(0.35)

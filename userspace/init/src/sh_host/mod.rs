@@ -22,8 +22,9 @@ use cairn_store::CairnStore;
 use cairn_svc::fb::FbServiceClient;
 use cairn_svc::store_svc::StoreServiceClient;
 use cairn_svc::{
-    BrokerClient, LAUNCH_SLAB_SLOT_IDX, LaunchProp, LaunchPropValue, NetServiceClient,
-    TtyServiceClient, encode_launch_block_with_props,
+    BrokerClient, LAUNCH_SLAB_SLOT_IDX, LaunchProp, LaunchPropValue, LifecycleEvent,
+    NetServiceClient, TtyServiceClient, encode_launch_block_with_props,
+    lifecycle_mailbox_from_slab,
 };
 use cairn_test::{
     CapId, Cqe, PAGE_SIZE, SlabView, Sqe, SystemRing, TrustTier, UserBootstrap, domain_state,
@@ -123,6 +124,8 @@ impl InitShellHost {
             restart_policy: RestartPolicy::Never,
             restarts: 0,
             max_restarts: 0,
+            lifecycle_mailbox_va: 0,
+            doorbell_cap: None,
         });
         Self {
             boot,
@@ -499,6 +502,9 @@ impl InitShellHost {
             }
         };
 
+        let lifecycle_mailbox_va = lifecycle_mailbox_from_slab(&slab)
+            .map(|mb| (mb as *const cairn_svc::LifecycleMailbox) as usize)
+            .unwrap_or(0);
         let alias = self.unique_alias(None, name, dom_id);
         self.tracked.push(TrackedDomain {
             alias,
@@ -515,6 +521,8 @@ impl InitShellHost {
             restart_policy: RestartPolicy::Never,
             restarts: 0,
             max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
+            lifecycle_mailbox_va,
+            doorbell_cap: Some(db_cap),
         });
         self.bg_jobs.push(BackgroundJob {
             slot_idx,
@@ -538,6 +546,13 @@ impl InitShellHost {
 
     /// Cleanly tears down a background job's ring/endpoint/doorbell (and optionally domain + quota).
     pub(super) fn teardown_bg_job(&mut self, job: BackgroundJob, revoke_dom_and_quota: bool) {
+        // Invalidate any cached mailbox VA BEFORE unmapping `job.ring_va`.
+        for dom in &mut self.tracked {
+            if dom.cap_id == job.dom_cap {
+                dom.lifecycle_mailbox_va = 0;
+                dom.doorbell_cap = None;
+            }
+        }
         if revoke_dom_and_quota {
             let ud_d = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(job.dom_cap, sqe_flags::FORCE_CASCADE, ud_d));
@@ -738,6 +753,7 @@ impl InitShellHost {
                 {
                     self.rx_head += pos + 1;
                     self.write_str("^C\r\n");
+                    let _ = self.send_lifecycle_event_impl(cap_id, LifecycleEvent::Interrupt);
                     return Ok(130);
                 }
             }
@@ -755,6 +771,25 @@ impl InitShellHost {
                 let _ = ring_enter(enter_flags::YIELD, 0, 0);
             }
         }
+    }
+
+    /// Post a typed [`LifecycleEvent`] into a tracked domain's [`LifecycleMailbox`] and ring
+    /// its wakeup `Doorbell`.
+    pub(super) fn send_lifecycle_event_impl(
+        &mut self,
+        cap_id: CapId,
+        event: LifecycleEvent,
+    ) -> Result<u32, i64> {
+        if cap_id == CapId::SELF_DOMAIN {
+            return Err(errno::ERR_PERM);
+        }
+        let idx = self
+            .tracked
+            .iter()
+            .position(|d| d.cap_id == cap_id)
+            .ok_or(errno::ERR_BADCAP)?;
+        let sys = self.sys.as_mut().expect("SystemRing missing");
+        self.tracked[idx].post_lifecycle_event(sys, &mut self.next_ud, event)
     }
 
     /// Execute a program strictly at `TrustTier::User` on behalf of the least-privilege `sh` domain.

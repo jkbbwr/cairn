@@ -277,6 +277,29 @@ impl RuntimeState {
 /// (`0` when unmapped, e.g. `TrustTier::Untrusted` or host unit tests).
 pub(crate) static CLOCK_VDSO_VA: AtomicUsize = AtomicUsize::new(0);
 
+/// Cached virtual address of this domain's shared [`cairn_svc::LifecycleMailbox`]
+/// at the tail of `BufferSlab` slot 15 (`0` when unavailable).
+pub(crate) static LIFECYCLE_MAILBOX_VA: AtomicUsize = AtomicUsize::new(0);
+
+/// Lock-free L1-cache lookup of this domain's shared [`cairn_svc::LifecycleMailbox`].
+#[inline]
+pub fn lifecycle_mailbox() -> Option<&'static cairn_svc::LifecycleMailbox> {
+    let va = LIFECYCLE_MAILBOX_VA.load(Ordering::Acquire);
+    if va == 0 {
+        return None;
+    }
+    // SAFETY: `LIFECYCLE_MAILBOX_VA` is only populated with a validated 64-byte-aligned
+    // `LifecycleMailbox` pointer in slot 15 (or a host test mailbox during unit tests).
+    let mb = unsafe { &*(va as *const cairn_svc::LifecycleMailbox) };
+    if mb.is_valid() { Some(mb) } else { None }
+}
+
+/// Host unit-test hook to install or clear a simulated [`cairn_svc::LifecycleMailbox`].
+#[cfg(test)]
+pub(crate) fn set_test_lifecycle_mailbox(ptr: Option<*const cairn_svc::LifecycleMailbox>) {
+    LIFECYCLE_MAILBOX_VA.store(ptr.map(|p| p as usize).unwrap_or(0), Ordering::Release);
+}
+
 /// Fast lock-free, zero-syscall monotonic timestamp read via [`ClockVdsoPage`].
 #[inline]
 pub(crate) fn read_vdso_mono_ns() -> Option<u64> {
@@ -762,6 +785,12 @@ where
                     if va as usize == boot.peer_prod_va
             )
     });
+    if !proc_ring_is_external
+        && let Some(p) = proc.as_ref()
+        && let Some(mb_ptr) = p.lifecycle_mailbox_ptr()
+    {
+        LIFECYCLE_MAILBOX_VA.store(mb_ptr as usize, Ordering::Release);
+    }
 
     // Map Ring-0's read-only Clock vDSO page once for ~15 ns zero-syscall `now_ns()`.
     // Untrusted domains receive `ERR_PERM` and cleanly keep `CLOCK_VDSO_VA == 0`.

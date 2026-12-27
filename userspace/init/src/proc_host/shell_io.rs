@@ -630,6 +630,24 @@ impl ProcIo for ShellProcIo<'_> {
         Ok(cqe.result.max(0) as u64)
     }
 
+    fn signal_domain(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        cap_id: CapId,
+        event: cairn_svc::LifecycleEvent,
+    ) -> Result<u32, i64> {
+        if !self.allow_sys_ops || cap_id == CapId::SELF_DOMAIN {
+            return Err(errno::ERR_PERM);
+        }
+        let dom = self
+            .tracked
+            .iter()
+            .find(|d| d.cap_id == cap_id)
+            .ok_or(errno::ERR_BADCAP)?;
+        dom.post_lifecycle_event(sys, next_ud, event)
+    }
+
     fn net_dns_resolve(
         &mut self,
         sys: &mut SystemRing,

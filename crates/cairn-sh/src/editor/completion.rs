@@ -156,7 +156,7 @@ impl LineEditor {
                         pool.push(j.clone());
                     }
                 }
-                "kill" => {
+                "kill" | "stop" | "reload" | "upgrade" => {
                     for j in &ctx.job_ids {
                         pool.push(j.clone());
                     }

@@ -6,10 +6,11 @@ use core::fmt::Write as _;
 
 use cairn_fs::fat::SECTOR_SIZE;
 use cairn_sh::{
-    ShellCapEntry, ShellDomainEntry, ShellFsEntry, ShellHost, ShellKmsgEntry, ShellNetInfo,
-    ShellPciDev, ShellStoreObj, ShellStoreSnap, ShellSysInfo, ShellSystemTelemetry,
+    ShellCapEntry, ShellDomainEntry, ShellFsEntry, ShellHost, ShellKmsgEntry, ShellLifecycleEvent,
+    ShellNetInfo, ShellPciDev, ShellStoreObj, ShellStoreSnap, ShellSysInfo, ShellSystemTelemetry,
     ShellTapSnapshot,
 };
+use cairn_svc::LifecycleEvent;
 use cairn_std::{SpawnConfig, spawn_elf_from_bytes};
 use cairn_test::{
     CapId, Console, FlightRecord, Sqe, TestSuite, TrustTier, enter_flags, errno, iommu_kind,
@@ -28,10 +29,27 @@ use crate::{
 };
 
 impl InitShellHost {
-    /// Gracefully revoke all tracked non-`init`, non-core-service domains (user domains,
-    /// `sh`, `term`, background spawned workloads) and their quota caps before tearing down
-    /// core `boot.tree` services and hardware devices.
+    /// Gracefully notify and revoke all tracked non-`init`, non-core-service domains (user
+    /// domains, `sh`, `term`, background spawned workloads) and their quota caps before tearing
+    /// down core `boot.tree` services and hardware devices.
     fn stop_tracked_user_domains(&mut self) {
+        // Post `LifecycleEvent::Shutdown` to background jobs with a mailbox and give them a
+        // brief drain window before forced teardown.
+        let bg_caps: Vec<CapId> = self.bg_jobs.iter().map(|j| j.dom_cap).collect();
+        if !bg_caps.is_empty() {
+            for cap in bg_caps {
+                let _ = self.send_lifecycle_event_impl(
+                    cap,
+                    LifecycleEvent::Shutdown { deadline_ms: 500 },
+                );
+            }
+            let deadline = self.monotonic_ns().saturating_add(50_000_000);
+            while !self.bg_jobs.is_empty() && self.monotonic_ns() < deadline {
+                if !self.poll_background_jobs() {
+                    let _ = ring_enter(enter_flags::YIELD, 0, 0);
+                }
+            }
+        }
         let bg_jobs = core::mem::take(&mut self.bg_jobs);
         for job in bg_jobs {
             self.teardown_bg_job(job, true);
@@ -267,6 +285,8 @@ impl ShellHost for InitShellHost {
             restart_policy: RestartPolicy::Never,
             restarts: 0,
             max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
+            lifecycle_mailbox_va: 0,
+            doorbell_cap: None,
         });
         Ok((assigned_alias, cap_id, domain_id))
     }
@@ -366,6 +386,32 @@ impl ShellHost for InitShellHost {
             .map(|d| d.cap_id)
             .ok_or(errno::ERR_BADCAP)?;
         self.revoke_cap(cap_id)
+    }
+
+    fn send_lifecycle_event(
+        &mut self,
+        cap_id: CapId,
+        event: ShellLifecycleEvent,
+    ) -> Result<u32, i64> {
+        let svc_event = match event {
+            ShellLifecycleEvent::Interrupt => LifecycleEvent::Interrupt,
+            ShellLifecycleEvent::Stop { grace_ms } => LifecycleEvent::Stop { grace_ms },
+            ShellLifecycleEvent::Reload { generation } => LifecycleEvent::Reload { generation },
+            ShellLifecycleEvent::Upgrade {
+                generation,
+                grace_ms,
+            } => LifecycleEvent::Upgrade {
+                generation,
+                grace_ms,
+            },
+            ShellLifecycleEvent::MemoryPressure { level } => {
+                LifecycleEvent::MemoryPressure { level }
+            }
+            ShellLifecycleEvent::Shutdown { deadline_ms } => {
+                LifecycleEvent::Shutdown { deadline_ms }
+            }
+        };
+        self.send_lifecycle_event_impl(cap_id, svc_event)
     }
 
     fn blk_info(&mut self) -> Result<(u64, u32, String), i64> {
