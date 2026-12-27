@@ -254,6 +254,8 @@ pub struct HdaController {
     out_running: bool,
     in_running: bool,
     out_write_pos: usize,
+    out_last_lpib: usize,
+    out_buffered: usize,
     in_read_pos: usize,
 }
 
@@ -317,6 +319,8 @@ impl HdaController {
             out_running: false,
             in_running: false,
             out_write_pos: 0,
+            out_last_lpib: 0,
+            out_buffered: 0,
             in_read_pos: 0,
         };
 
@@ -826,17 +830,63 @@ impl HdaController {
         unsafe {
             ptr::write_bytes(self.dma_va.add(OFF_PCM_OUT), 0, HDA_PCM_BUF_BYTES);
         }
+        dma_wmb();
         self.out_running = false;
-        self.out_write_pos = (self.output_lpib() as usize) % HDA_PCM_BUF_BYTES;
+        let lpib = (self.output_lpib() as usize) % HDA_PCM_BUF_BYTES;
+        self.out_write_pos = lpib;
+        self.out_last_lpib = lpib;
+        self.out_buffered = 0;
     }
 
-    /// Synchronizes `out_write_pos` to the current hardware `LPIB` while output DMA is stopped,
-    /// ensuring pre-filled PCM starts immediately at the hardware read cursor.
+    /// Synchronizes `out_write_pos` / `out_last_lpib` to the current hardware `LPIB` while
+    /// output DMA is stopped and zeroes the DMA ring so pre-filled PCM starts cleanly at `LPIB`.
     #[inline]
     pub fn sync_output_write_pos(&mut self) {
         if !self.out_running {
-            self.out_write_pos = (self.output_lpib() as usize) % HDA_PCM_BUF_BYTES;
+            unsafe {
+                ptr::write_bytes(self.dma_va.add(OFF_PCM_OUT), 0, HDA_PCM_BUF_BYTES);
+            }
+            dma_wmb();
+            let lpib = (self.output_lpib() as usize) % HDA_PCM_BUF_BYTES;
+            self.out_write_pos = lpib;
+            self.out_last_lpib = lpib;
+            self.out_buffered = 0;
         }
+    }
+
+    /// Advances the software playback tracker to the latest hardware `LPIB`, zeroes the
+    /// already-played `[out_last_lpib .. lpib)` window in the DMA ring so stalled hosts can
+    /// never loop stale audio, and recovers cleanly from underruns (`consumed >= out_buffered`).
+    ///
+    /// Returns the number of bytes consumed by hardware DMA since the previous call.
+    pub fn advance_output_lpib(&mut self) -> usize {
+        if !self.out_running {
+            return 0;
+        }
+        let lpib = (self.output_lpib() as usize) % HDA_PCM_BUF_BYTES;
+        let consumed = (lpib + HDA_PCM_BUF_BYTES - self.out_last_lpib) % HDA_PCM_BUF_BYTES;
+        if consumed > 0 {
+            let first = consumed.min(HDA_PCM_BUF_BYTES - self.out_last_lpib);
+            let second = consumed - first;
+            unsafe {
+                let base = self.dma_va.add(OFF_PCM_OUT);
+                ptr::write_bytes(base.add(self.out_last_lpib), 0, first);
+                if second > 0 {
+                    ptr::write_bytes(base, 0, second);
+                }
+            }
+            dma_wmb();
+            self.out_last_lpib = lpib;
+            if consumed >= self.out_buffered {
+                // Hardware DMA caught up to or passed `out_write_pos` (underrun, e.g. host
+                // audio stall / window switch): reset buffered count and resync write cursor.
+                self.out_buffered = 0;
+                self.out_write_pos = lpib;
+            } else {
+                self.out_buffered -= consumed;
+            }
+        }
+        consumed
     }
 
     /// Starts the hardware input (capture) DMA stream (`ISD0`) if supported and not running.
@@ -893,11 +943,11 @@ impl HdaController {
     }
 
     /// Returns how many bytes of PCM are currently queued in the cyclic output DMA buffer
-    /// ahead of the hardware `LPIB` cursor.
+    /// ahead of the hardware `LPIB` cursor (explicitly tracked to avoid modular wraparound
+    /// misclassifying underruns as full buffers).
     #[inline]
     pub fn output_buffered_bytes(&self) -> usize {
-        let lpib = (self.output_lpib() as usize) % HDA_PCM_BUF_BYTES;
-        ((self.out_write_pos + HDA_PCM_BUF_BYTES - lpib) % HDA_PCM_BUF_BYTES) & !3
+        self.out_buffered & !3
     }
 
     /// Returns how many bytes of writable headroom exist in the cyclic output DMA buffer
@@ -931,6 +981,7 @@ impl HdaController {
         }
         dma_wmb();
         self.out_write_pos = (self.out_write_pos + take) % HDA_PCM_BUF_BYTES;
+        self.out_buffered = (self.out_buffered + take).min(HDA_PCM_BUF_BYTES);
         take
     }
 

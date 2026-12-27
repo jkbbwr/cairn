@@ -28,8 +28,8 @@ pub const PTY_SVC_PROTOCOL: &str = "cairn.pty.v1";
 /// Completion marker emitted via `OP_NOP` by `pty-svc` after cleanly shutting down.
 pub const PTY_SVC_SHUTDOWN_MARKER: u64 = 0xCAFE_BABE_0000_0050;
 
-/// Bounded per-direction ring buffer capacity in bytes (4 KiB).
-pub const PTY_RING_CAP: usize = 4096;
+/// Bounded per-direction ring buffer capacity in bytes (32 KiB — absorbs large `help`/`ls`/`dmesg` bursts).
+pub const PTY_RING_CAP: usize = 32_768;
 
 /// Default terminal width in columns.
 pub const PTY_DEFAULT_COLS: u16 = 80;
@@ -2086,9 +2086,9 @@ mod tests {
     fn pty_backpressure_and_partial_reads() {
         let mut pair = PtyPair::new(1, 10, 20, 80, 24, PTY_MODE_RAW);
 
-        // Fill the 4 KiB master->slave ring completely.
+        // Fill the master->slave ring completely.
         let chunk = [b'X'; 1024];
-        for _ in 0..4 {
+        for _ in 0..(PTY_RING_CAP / 1024) {
             assert_eq!(pair.master_write(&chunk), Ok(1024));
         }
         assert_eq!(pair.slave_rx_len(), PTY_RING_CAP);
@@ -2103,7 +2103,7 @@ mod tests {
         assert_eq!(pair.master_write(b"Z"), Err(errno::ERR_AGAIN));
 
         // Same backpressure on slave->master direction.
-        for _ in 0..4 {
+        for _ in 0..(PTY_RING_CAP / 1024) {
             assert_eq!(pair.slave_write(&chunk), Ok(1024));
         }
         assert_eq!(pair.slave_write(b"!"), Err(errno::ERR_AGAIN));

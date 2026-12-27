@@ -578,15 +578,18 @@ mod tests {
         let cmds_dev = Arc::clone(&observed_cmds);
         let xfers_dev = Arc::clone(&observed_transfers);
 
-        // Simulated VirtIO-GPU device handling 10 commands across 4 init cmds +
-        // 1 single-rect pipelined present (2 cmds) + 1 two-rect pipelined present (4 cmds).
+        // Simulated VirtIO-GPU device handling 9 commands across 4 init cmds +
+        // 1 single-rect pipelined present (2 cmds) + 1 two-rect coalesced present
+        // (2 TRANSFER_TO_HOST_2D + 1 union RESOURCE_FLUSH = 3 cmds).
+        let observed_flushes: Arc<Mutex<Vec<VirtioGpuRect>>> = Arc::new(Mutex::new(Vec::new()));
+        let flushes_dev = Arc::clone(&observed_flushes);
         let dev_thread = thread::spawn(move || {
             let base = ctrl_base as *mut u8;
             let descs = base as *const VirtqDesc;
             let avail = unsafe { base.add(0x0200) as *const VirtqAvail<DEFAULT_QUEUE_SIZE> };
             let used = unsafe { base.add(0x0400) as *mut VirtqUsed<DEFAULT_QUEUE_SIZE> };
 
-            for step in 0u16..10 {
+            for step in 0u16..9 {
                 while unsafe { ptr::read_volatile(ptr::addr_of!((*avail).idx)) }
                     .wrapping_sub(step)
                     == 0
@@ -624,6 +627,19 @@ mod tests {
                             ptr::read_volatile(cmd_ptr as *const VirtioGpuTransferToHost2d)
                         };
                         xfers_dev.lock().unwrap().push((t2d.r, t2d.offset));
+                        unsafe {
+                            ptr::write_volatile(
+                                resp_ptr as *mut VirtioGpuCtrlHdr,
+                                VirtioGpuCtrlHdr::new(VIRTIO_GPU_RESP_OK_NODATA),
+                            );
+                        }
+                        size_of::<VirtioGpuCtrlHdr>() as u32
+                    }
+                    VIRTIO_GPU_CMD_RESOURCE_FLUSH => {
+                        let flush = unsafe {
+                            ptr::read_volatile(cmd_ptr as *const VirtioGpuResourceFlush)
+                        };
+                        flushes_dev.lock().unwrap().push(flush.r);
                         unsafe {
                             ptr::write_volatile(
                                 resp_ptr as *mut VirtioGpuCtrlHdr,
@@ -704,7 +720,6 @@ mod tests {
                 VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
                 VIRTIO_GPU_CMD_RESOURCE_FLUSH,
                 VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
-                VIRTIO_GPU_CMD_RESOURCE_FLUSH,
                 VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
                 VIRTIO_GPU_CMD_RESOURCE_FLUSH,
             ]
@@ -717,6 +732,15 @@ mod tests {
                 (VirtioGpuRect::new(8, 10, 12, 6), (10u64 * 64 + 8) * 4),
                 (VirtioGpuRect::new(0, 0, 8, 8), 0),
                 (VirtioGpuRect::new(40, 30, 10, 10), (30u64 * 64 + 40) * 4),
+            ]
+        );
+
+        let flushes = observed_flushes.lock().unwrap().clone();
+        assert_eq!(
+            flushes,
+            vec![
+                VirtioGpuRect::new(8, 10, 12, 6),
+                VirtioGpuRect::new(0, 0, 50, 40),
             ]
         );
     }

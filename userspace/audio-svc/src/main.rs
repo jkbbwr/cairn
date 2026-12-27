@@ -56,8 +56,6 @@ const IDLE_POLL_NS: u64 = 50_000_000;
 /// Low-latency target HDA output cushion: 6,144 B = 1,536 stereo frames (~32 ms at 48 kHz).
 /// Keeps play/pause responsive while preventing jitter underruns under QEMU CoreAudio.
 const TARGET_HDA_BUFFERED_BYTES: usize = 6144;
-/// Minimum safety cushion (~10.6 ms) below which silence is padded to avoid DMA wrap glitches.
-const UNDERRUN_GUARD_BYTES: usize = 2048;
 
 fn hw_status(hda: Option<&HdaController>) -> AudioHwStatus {
     match hda {
@@ -173,6 +171,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let mut mix_buf = [0u8; HDA_PCM_PERIOD_BYTES];
     let mut cap_buf = [0u8; HDA_PCM_PERIOD_BYTES];
     let mut silent_ticks: u32 = 0;
+    let mut stalled_ticks: u32 = 0;
 
     loop {
         server.drain_wakeups(&mut sys, active_bitmap, |_| {});
@@ -287,6 +286,24 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         let has_cap = router.mixer().open_capture_count() > 0;
 
         if let Some(ref mut ctrl) = hda {
+            if ctrl.output_running() {
+                let consumed = ctrl.advance_output_lpib();
+                if consumed == 0 {
+                    stalled_ticks = stalled_ticks.saturating_add(1);
+                    // If host audio DMA stalls completely (e.g. macOS CoreAudio suspended on
+                    // tab-out) for > ~250 ms, stop DMA cleanly so stale audio cannot loop.
+                    if stalled_ticks >= 64 {
+                        ctrl.stop_output();
+                        stalled_ticks = 0;
+                        silent_ticks = 0;
+                    }
+                } else {
+                    stalled_ticks = 0;
+                }
+            } else {
+                stalled_ticks = 0;
+            }
+
             if has_play {
                 silent_ticks = 0;
                 if !ctrl.output_running() {
@@ -320,19 +337,15 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     ctrl.stop_output();
                     silent_ticks = 0;
                 } else {
-                    // Unpaused stream briefly between chunks: keep a minimal 10 ms cushion and
-                    // stop DMA after ~40 ms if no further audio arrives.
-                    let buffered = ctrl.output_buffered_bytes();
-                    let need = UNDERRUN_GUARD_BYTES.saturating_sub(buffered) & !3;
-                    let pad = need.min(ctrl.output_writable_bytes()).min(mix_buf.len()) & !3;
-                    if pad >= 128 {
-                        mix_buf[..pad].fill(0);
-                        let _ = ctrl.write_output_pcm(&mix_buf[..pad]);
-                    }
-                    silent_ticks = silent_ticks.saturating_add(1);
-                    if silent_ticks >= 10 {
-                        ctrl.stop_output();
-                        silent_ticks = 0;
+                    // Unpaused stream finished or briefly between chunks: `advance_output_lpib`
+                    // zeroes played-out bytes behind `LPIB`, so already-queued PCM drains into
+                    // clean silence; stop DMA promptly once drained (~16 ms grace).
+                    if ctrl.output_buffered_bytes() == 0 {
+                        silent_ticks = silent_ticks.saturating_add(1);
+                        if silent_ticks >= 4 {
+                            ctrl.stop_output();
+                            silent_ticks = 0;
+                        }
                     }
                 }
             }

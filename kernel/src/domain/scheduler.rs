@@ -115,10 +115,16 @@ enum FastSqeResult {
         cqe: Cqe,
         target_domain_id: u32,
         target_vcore: usize,
+        watch_idx: u32,
+        watch_gen: u64,
+        watch_cqe_pushed: bool,
     },
     /// SQE requires Level 1 `SCHED` (leave unpopped on the SQ for `drain_system_sq`).
     FallbackToSched,
 }
+
+/// Post-Dekker wakeup target captured by the zero-`SCHED` doorbell fast path.
+type FastWakeTarget = (u32, usize, u32, u64, bool);
 
 /// Outcome of attempting to handle an entire `UserExit::RingEnter` without Level 1 `SCHED`.
 enum FastEnterOutcome {
@@ -127,7 +133,7 @@ enum FastEnterOutcome {
     Resumed,
     /// Must enter Level 1 `SCHED` (for remaining slow SQEs, parking, or post-Dekker wake).
     Fallthrough {
-        wake_target: Option<(u32, usize)>,
+        wake_target: Option<FastWakeTarget>,
     },
 }
 
@@ -391,6 +397,7 @@ fn try_fast_execute_sqe(dom_mem: &DomainMemLock, sqe: Sqe) -> FastSqeResult {
                 meta.doorbell_seq.fetch_add(1, Ordering::Release);
             }
             let transitioned = target_fast.active_bitmap().mark_active(watch_idx as usize);
+            let mut watch_cqe_pushed = false;
             if transitioned {
                 let mut ring = target_fast.lock_ring();
                 if ring.consumer.cq_free_slots() > RESERVED_CTRL_CQ_HEADROOM {
@@ -403,6 +410,7 @@ fn try_fast_execute_sqe(dom_mem: &DomainMemLock, sqe: Sqe) -> FastSqeResult {
                     );
                     let _ = ring.consumer.push_cqe(watch_cqe);
                     ring.consumer.flush_cq();
+                    watch_cqe_pushed = true;
                 }
             }
 
@@ -424,6 +432,9 @@ fn try_fast_execute_sqe(dom_mem: &DomainMemLock, sqe: Sqe) -> FastSqeResult {
                     cqe,
                     target_domain_id: target_dom_id,
                     target_vcore: target_vcore as usize,
+                    watch_idx,
+                    watch_gen,
+                    watch_cqe_pushed,
                 }
             }
         }
@@ -447,7 +458,7 @@ fn try_fast_ring_enter(
     let dom_id = dom_mem.domain_id;
     let mut drained = false;
     let mut hit_slow = false;
-    let mut wake_target: Option<(u32, usize)> = None;
+    let mut wake_target: Option<FastWakeTarget> = None;
 
     if (flags & enter_flags::SUBMIT) != 0 {
         loop {
@@ -490,6 +501,9 @@ fn try_fast_ring_enter(
                     cqe,
                     target_domain_id,
                     target_vcore,
+                    watch_idx,
+                    watch_gen,
+                    watch_cqe_pushed,
                 } => {
                     drained = true;
                     {
@@ -514,7 +528,13 @@ fn try_fast_ring_enter(
                         ud,
                         cqe.result as u64,
                     );
-                    wake_target = Some((target_domain_id, target_vcore));
+                    wake_target = Some((
+                        target_domain_id,
+                        target_vcore,
+                        watch_idx,
+                        watch_gen,
+                        watch_cqe_pushed,
+                    ));
                     hit_slow = true;
                     break;
                 }
@@ -1486,7 +1506,7 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
         // `OP_SYS_INFO`, `OP_CONSOLE_WRITE`, `OP_ANON_RANGE_ADD`, uncontended `OP_FUTEX`):
         // Drains eligible SQEs and resolves non-blocking `WAIT` without ever acquiring Level 1
         // `SCHED`, without switching `VSpace`, and without flushing live FPU/SIMD registers.
-        let mut fast_wake_target: Option<(u32, usize)> = None;
+        let mut fast_wake_target: Option<FastWakeTarget> = None;
         let slice_budget_fast = if tier <= TrustTier::System {
             SYSTEM_SLICE_NS
         } else {
@@ -1643,13 +1663,36 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 rt.drain_qsbr_reclaimable();
             }
 
-            // Complete any post-Dekker wakeup detected by the zero-`SCHED` doorbell fast path.
-            if let Some((wake_dom_id, wake_vcore)) = fast_wake_target.take() {
+            // Complete any post-Dekker wakeup detected by the zero-`SCHED` doorbell fast path,
+            // preserving exact `op_doorbell_ring` `watch_cqe` semantics for `OP_WAIT_ANY`.
+            if let Some((wake_dom_id, wake_vcore, watch_idx, watch_gen, watch_cqe_pushed)) =
+                fast_wake_target.take()
+            {
                 if let Some(tidx) = rt.find_domain_idx(wake_dom_id) {
                     if !rt.domains[tidx].is_dead() {
                         let vidx = rt.domains[tidx].resolve_live_vcore(wake_vcore);
-                        let _ = rt.poll_vcore_wait_any(tidx, vidx, exit_ns);
-                        let _ = rt.wake_vcore_if_parked(tidx, vidx);
+                        let has_wait_any = !rt.domains[tidx].vcores[vidx]
+                            .pending_wait_any
+                            .is_empty();
+                        let has_cq_room = rt.domains[tidx].vcores[vidx]
+                            .sys_ring
+                            .as_ref()
+                            .is_some_and(|sr| {
+                                sr.lock_ring().consumer.cq_free_slots() > RESERVED_CTRL_CQ_HEADROOM
+                            });
+                        if !watch_cqe_pushed && has_wait_any && has_cq_room {
+                            let watch_cqe = Cqe::watch(
+                                watch_idx as u64,
+                                errno::OK,
+                                cqe_flags::MORE,
+                                watch_idx / 64,
+                                watch_gen,
+                            );
+                            rt.push_system_cqe_vcore(tidx, vidx, watch_cqe);
+                        } else {
+                            let _ = rt.poll_vcore_wait_any(tidx, vidx, exit_ns);
+                            let _ = rt.wake_vcore_if_parked(tidx, vidx);
+                        }
                     }
                 }
                 if GLOBAL_DOORBELL_WAIT_ANY_COUNT.load(Ordering::Acquire) > 0 {

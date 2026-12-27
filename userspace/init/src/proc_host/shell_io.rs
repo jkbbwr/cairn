@@ -98,10 +98,18 @@ impl ProcIo for ShellProcIo<'_> {
             && let Some((pty, _, _)) = self.pty_svc.as_mut()
         {
             let mut written = 0usize;
+            let mut retries = 0u32;
             while written < bytes.len() {
                 let chunk = &bytes[written..(written + 1024).min(bytes.len())];
                 match pty.slave_write(sys, pty_id, slave_tok, chunk) {
-                    Ok(n) if n > 0 => written += n,
+                    Ok(n) if n > 0 => {
+                        written += n;
+                        retries = 0;
+                    }
+                    Ok(_) | Err(errno::ERR_AGAIN) if retries < 64 => {
+                        retries += 1;
+                        let _ = cairn_rt::ring_enter(cairn_abi::enter_flags::YIELD, 0, 0);
+                    }
                     _ => break,
                 }
             }

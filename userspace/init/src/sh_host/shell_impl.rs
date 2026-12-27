@@ -119,10 +119,18 @@ impl ShellHost for InitShellHost {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let bytes = s.as_bytes();
             let mut off = 0usize;
+            let mut retries = 0u32;
             while off < bytes.len() {
                 let chunk = &bytes[off..(off + 1024).min(bytes.len())];
                 match pty.slave_write(sys, pty_id, slave_tok, chunk) {
-                    Ok(n) if n > 0 => off += n,
+                    Ok(n) if n > 0 => {
+                        off += n;
+                        retries = 0;
+                    }
+                    Ok(_) | Err(errno::ERR_AGAIN) if retries < 64 => {
+                        retries += 1;
+                        let _ = ring_enter(enter_flags::YIELD, 0, 0);
+                    }
                     _ => break,
                 }
             }

@@ -20,8 +20,8 @@ use core::panic::PanicInfo;
 use core::ptr::NonNull;
 
 use cairn_abi::{
-    CapId, ConsumerControl, Cqe, FlightRecord, PAGE_SIZE, ProducerControl, RingProducer, Sqe,
-    TrustTier, enter_flags, errno, iommu_kind, opcode,
+    ActiveBitmap, CapId, ConsumerControl, Cqe, FlightRecord, PAGE_SIZE, ProducerControl,
+    RingProducer, Sqe, TrustTier, enter_flags, errno, iommu_kind, opcode,
 };
 use cairn_rt::{SlabView, SystemRing, UserBootstrap, ring_enter};
 use cairn_sh::{
@@ -157,6 +157,7 @@ fn connect_pty_slave(sys: &mut SystemRing, rpc: &ShellRpcClient) -> Option<PtySl
 
 struct RpcShellHost {
     sys: SystemRing,
+    active_bitmap: &'static ActiveBitmap,
     rpc: ShellRpcClient,
     pty: Option<PtySlaveChannel>,
     is_admin: bool,
@@ -167,7 +168,7 @@ struct RpcShellHost {
 }
 
 impl RpcShellHost {
-    fn new(mut sys: SystemRing, rpc: ShellRpcClient) -> Self {
+    fn new(mut sys: SystemRing, active_bitmap: &'static ActiveBitmap, rpc: ShellRpcClient) -> Self {
         let cap = rpc.slab_slot_size().max(SH_SCRATCH_MIN_CAP);
         let is_admin = rpc.launch_view().is_some_and(|v| {
             matches!(
@@ -178,6 +179,7 @@ impl RpcShellHost {
         let pty = connect_pty_slave(&mut sys, &rpc);
         Self {
             sys,
+            active_bitmap,
             rpc,
             pty,
             is_admin,
@@ -186,6 +188,17 @@ impl RpcShellHost {
             rx_len: 0,
             scratch: vec![0u8; cap],
         }
+    }
+
+    #[inline]
+    fn sleep_park_ns(&mut self, wait_ns: u64) {
+        let _ = self.active_bitmap.drain_range(1, |_| {});
+        let _ = self.sys.drain_cq(|_| {});
+        let now = self.monotonic_ns();
+        let deadline = now.saturating_add(wait_ns).max(1);
+        let _ = ring_enter(enter_flags::WAIT, 1, deadline);
+        let _ = self.active_bitmap.drain_range(1, |_| {});
+        let _ = self.sys.drain_cq(|_| {});
     }
 
     fn refill_rx(&mut self) -> usize {
@@ -253,33 +266,51 @@ impl ShellHost for RpcShellHost {
         if s.is_empty() {
             return;
         }
-        if let Some(pty) = self.pty.as_mut() {
-            if !pty.closed {
-                let bytes = s.as_bytes();
-                let mut off = 0usize;
-                while off < bytes.len() {
-                    let chunk = &bytes[off..(off + 1024).min(bytes.len())];
-                    match pty
-                        .client
+        if self.pty.is_some() {
+            let bytes = s.as_bytes();
+            let mut off = 0usize;
+            let mut stall_iters = 0u32;
+            while off < bytes.len() {
+                let chunk = &bytes[off..(off + 1024).min(bytes.len())];
+                let res = {
+                    let Some(pty) = self.pty.as_mut() else {
+                        break;
+                    };
+                    if pty.closed {
+                        break;
+                    }
+                    pty.client
                         .slave_write(&mut self.sys, pty.pty_id, pty.slave_token, chunk)
-                    {
-                        Ok(n) if n > 0 => off += n,
-                        Ok(_) => {
-                            let _ = ring_enter(enter_flags::YIELD, 0, 0);
-                            // Avoid infinite stall if master closed mid-write.
-                            if let Ok(st) =
-                                pty.client
-                                    .get_state(&mut self.sys, pty.pty_id, pty.slave_token)
-                                && st.master_closed
-                            {
+                };
+                match res {
+                    Ok(n) if n > 0 => {
+                        off += n;
+                        stall_iters = 0;
+                    }
+                    Ok(_) | Err(errno::ERR_AGAIN) => {
+                        stall_iters = stall_iters.saturating_add(1);
+                        let master_closed = self.pty.as_mut().is_some_and(|pty| {
+                            pty.client
+                                .get_state(&mut self.sys, pty.pty_id, pty.slave_token)
+                                .is_ok_and(|st| st.master_closed)
+                        });
+                        if master_closed {
+                            if let Some(pty) = self.pty.as_mut() {
                                 pty.closed = true;
-                                break;
                             }
-                        }
-                        Err(_) => {
-                            pty.closed = true;
                             break;
                         }
+                        if stall_iters >= 250 {
+                            // Bound worst-case backpressure (~500 ms) so a wedged reader cannot hang sh.
+                            break;
+                        }
+                        self.sleep_park_ns(2_000_000);
+                    }
+                    Err(_) => {
+                        if let Some(pty) = self.pty.as_mut() {
+                            pty.closed = true;
+                        }
+                        break;
                     }
                 }
             }
@@ -294,9 +325,8 @@ impl ShellHost for RpcShellHost {
         }
         if self.pty.is_some() {
             if self.refill_rx() == 0 {
-                let now = self.monotonic_ns();
                 let wait_ns = timeout_ms.clamp(12, 60) * 1_000_000;
-                let _ = ring_enter(enter_flags::WAIT, 1, now.saturating_add(wait_ns).max(1));
+                self.sleep_park_ns(wait_ns);
                 let _ = self.refill_rx();
             }
             return;
@@ -959,7 +989,8 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
     };
 
-    let mut host = RpcShellHost::new(sys, rpc);
+    let active_bitmap = unsafe { boot.active_bitmap() };
+    let mut host = RpcShellHost::new(sys, active_bitmap, rpc);
     if host.is_admin {
         cairn_sh::run_admin_session(&mut host);
         if let Some(pty) = host.pty.as_mut() {
