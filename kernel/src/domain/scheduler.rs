@@ -261,9 +261,10 @@ impl KernelRuntime {
                 if self.domains[tidx].is_dead() {
                     continue;
                 }
-                self.domains[tidx]
-                    .active_bitmap()
-                    .mark_active(w.watch_idx as usize);
+                let vidx = self.domains[tidx].resolve_live_vcore(w.vcore_idx as usize);
+                if let Some(bm) = self.domains[tidx].vcores[vidx].active_bitmap() {
+                    bm.mark_active(w.watch_idx as usize);
+                }
                 let cqe = Cqe::watch(
                     w.user_data,
                     hw_irq as i64,
@@ -271,7 +272,7 @@ impl KernelRuntime {
                     w.watch_idx / 64,
                     w.watch_gen,
                 );
-                self.push_system_cqe(tidx, cqe);
+                self.push_system_cqe_vcore(tidx, vidx, cqe);
                 woke_any = true;
             }
         }
@@ -306,16 +307,22 @@ impl KernelRuntime {
             if self.domains[idx].is_dead() {
                 continue;
             }
-            if let Some((dl, ud)) = self.domains[idx].timer_deadline_ns {
-                if now >= dl {
-                    self.domains[idx].timer_deadline_ns = None;
-                    let ts = self.domain_timestamp_ns(idx);
-                    let cqe = Cqe::watch(ud, errno::OK, 0, 0, ts);
-                    self.push_system_cqe(idx, cqe);
+            let vcount = self.domains[idx].vcores.len();
+            for vidx in 0..vcount {
+                if self.domains[idx].vcores[vidx].state == VCoreState::Dead {
+                    continue;
                 }
-            }
-            if !self.domains[idx].pending_wait_any.is_empty() {
-                let _ = self.poll_domain_wait_any(idx, now);
+                if let Some((dl, ud)) = self.domains[idx].vcores[vidx].timer_deadline_ns {
+                    if now >= dl {
+                        self.domains[idx].vcores[vidx].timer_deadline_ns = None;
+                        let ts = self.domain_timestamp_ns(idx);
+                        let cqe = Cqe::watch(ud, errno::OK, 0, 0, ts);
+                        self.push_system_cqe_vcore(idx, vidx, cqe);
+                    }
+                }
+                if !self.domains[idx].vcores[vidx].pending_wait_any.is_empty() {
+                    let _ = self.poll_vcore_wait_any(idx, vidx, now);
+                }
             }
             if !self.domains[idx].futex_waiters.is_empty() {
                 let _ = self.poll_domain_futex_timeouts(idx, now);
@@ -890,6 +897,16 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 }
             }
 
+            // If this secondary VCore was stopped/revoked while running on our core,
+            // reclaim its dedicated 3-page SystemRing/ActiveBitmap now that it trapped out.
+            if vcore_idx >= 1
+                && !rt.domains[dom_idx].is_dead()
+                && rt.domains[dom_idx].vcores[vcore_idx].state == VCoreState::Dead
+                && rt.domains[dom_idx].vcores[vcore_idx].sys_ring.is_some()
+            {
+                rt.reclaim_vcore_sysring(dom_idx, vcore_idx);
+            }
+
             // If this domain was killed while this VCore was running on our core, finish freeing
             // its page tables and owned frames now that no VCore is executing in its VSpace.
             if rt.domains[dom_idx].is_dead()
@@ -1024,12 +1041,19 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                                     .set_return(errno::OK);
 
                                 if (flags & enter_flags::WAIT) != 0 {
-                                    let ready = rt.domains[dom_idx].unread_cqes() as u64;
-                                    let has_pending_wait =
-                                        !rt.domains[dom_idx].pending_wait_any.is_empty()
-                                            || !rt.domains[dom_idx].futex_waiters.is_empty();
+                                    let ready =
+                                        rt.domains[dom_idx].vcores[vcore_idx].unread_cqes() as u64;
+                                    let has_pending_wait = !rt.domains[dom_idx].vcores[vcore_idx]
+                                        .pending_wait_any
+                                        .is_empty()
+                                        || rt.domains[dom_idx]
+                                            .futex_waiters
+                                            .iter()
+                                            .any(|w| w.vcore_idx == vcore_idx);
                                     let bm_pending = !has_pending_wait
-                                        && rt.domains[dom_idx].active_bitmap().any_pending(1);
+                                        && rt.domains[dom_idx].vcores[vcore_idx]
+                                            .active_bitmap()
+                                            .is_some_and(|bm| bm.any_pending(1));
                                     if ready < min_complete && !bm_pending {
                                         if deadline_ns > 0
                                             && crate::arch::monotonic_ns() >= deadline_ns

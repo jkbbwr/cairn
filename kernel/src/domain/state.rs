@@ -396,6 +396,7 @@ impl IpcRegistry {
         let gen1 = NEXT_WATCH_GEN.fetch_add(1, Ordering::Relaxed);
         self.doorbells.push(DoorbellTarget {
             target_domain_id: 0,
+            target_vcore: 0,
             watch_idx: WATCH_IDX_PEER,
             watch_gen: gen1,
             pending_signals: 0,
@@ -405,6 +406,7 @@ impl IpcRegistry {
         let gen2 = NEXT_WATCH_GEN.fetch_add(1, Ordering::Relaxed);
         self.doorbells.push(DoorbellTarget {
             target_domain_id: 0,
+            target_vcore: 0,
             watch_idx: WATCH_IDX_PEER,
             watch_gen: gen2,
             pending_signals: 0,
@@ -437,6 +439,7 @@ impl IpcRegistry {
                 group.producer_ring_va = PEER_PROD_VA;
                 if let Some(db) = self.doorbells.get_mut(group.db_to_producer) {
                     db.target_domain_id = 0;
+                    db.target_vcore = 0;
                 }
             }
             if group.consumer_domain_id == Some(domain_id) {
@@ -444,6 +447,7 @@ impl IpcRegistry {
                 group.consumer_ring_va = PEER_PROD_VA;
                 if let Some(db) = self.doorbells.get_mut(group.db_to_consumer) {
                     db.target_domain_id = 0;
+                    db.target_vcore = 0;
                 }
             }
         }

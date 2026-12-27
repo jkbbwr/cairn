@@ -1014,9 +1014,7 @@ impl KernelRuntime {
             if !frame::is_usable_ram(page_pa) {
                 return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
             }
-            if page_pa == dom.sys_prod_pa
-                || page_pa == dom.sys_cons_pa
-                || page_pa == dom.bitmap_pa
+            if dom.vcores.iter().any(|vc| vc.owns_frame(page_pa))
                 || page_pa == dom.telemetry_pa
                 || page_pa == dom.flight_pa
                 || page_pa == dom.boot_pa

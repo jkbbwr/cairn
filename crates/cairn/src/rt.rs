@@ -1,8 +1,11 @@
-//! Single-VCore runtime bootstrap and global I/O + Ring-0 state behind `#[cairn::main]`
-//! and `cairn::std::*`.
+//! Per-VCore hardware TLS runtime (`VCoreLocal`) and shared domain-wide state behind
+//! `#[cairn::main]` and `cairn::std::*`.
 
-use core::cell::UnsafeCell;
+use alloc::boxed::Box;
+use core::cell::{Cell, UnsafeCell};
 use core::fmt::{self, Write as _};
+use core::mem::MaybeUninit;
+use core::ops::{Deref, DerefMut};
 use core::panic::PanicInfo;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,7 +15,8 @@ use cairn_abi::{
     ProducerControl, RingProducer, Sqe, enter_flags, opcode,
 };
 use cairn_rt::{
-    SlabView, SystemRing, UserBootstrap, ring_enter, sqe_clock_vdso_map, sqe_random_inline,
+    SlabView, SystemRing, UserBootstrap, ring_enter, sqe_clock_vdso_map, sqe_doorbell_bind_vcore,
+    sqe_random_inline, sqe_vcore_set_tls, sqe_vcore_wake,
 };
 use cairn_std::DemandZeroHeap;
 use cairn_std::app::{SYS_INFO_BOOT_MODE_AND_CLOCK, sqe_console_read_inline, sqe_console_write_inline};
@@ -32,6 +36,10 @@ pub const KMSG_MAP_VA: u64 = 0x0000_0000_0420_0000;
 /// Base read-only virtual address where `cairn::std::sys::telemetry()` maps `SystemTelemetryPage` (ASLR slide applied).
 pub const TELEMETRY_MAP_VA: u64 = 0x0000_0000_0428_0000;
 
+/// Default Ring-0 System SQ/CQ lengths for per-VCore `SystemRing` mappings.
+const VCORE_SYS_SQ_LEN: u32 = 32;
+const VCORE_SYS_CQ_LEN: u32 = 64;
+
 #[inline]
 fn aslr_mix(domain_id: u32, clock_ns: u64) -> u64 {
     let mut z = clock_ns ^ (domain_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -43,18 +51,318 @@ fn aslr_mix(domain_id: u32, clock_ns: u64) -> u64 {
 /// Size of the built-in stdout chunk buffer used to batch formatted output into fewer IPCs.
 const STDOUT_BUF_CAP: usize = 512;
 
-/// Maximum concurrent VCore slots tracked for lock-free per-VCore executors & direct net channels.
-pub const MAX_VCORE_SLOTS: usize = 8;
+/// Maximum concurrent VCore slots tracked for per-VCore async executors (matches kernel cap).
+pub const MAX_VCORE_SLOTS: usize = 32;
 
-/// Global per-domain runtime state initialized once by `#[cairn::main]`.
-pub struct RuntimeState {
-    pub sys: SystemRing,
-    pub proc: Option<ProcClient>,
+// ============================================================================
+// Per-VCore Hardware TLS (`VCoreLocal`)
+// ============================================================================
+
+/// Published once VCore 0 has installed its `VCoreLocal` pointer in hardware TLS so `x86_64`
+/// never dereferences `fs:[0]` while `IA32_FS_BASE == 0`.
+static TLS_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Reads the calling VCore's [`VCoreLocal`] pointer directly from the hardware TLS register:
+/// - `aarch64`: `mrs reg, tpidr_el0`
+/// - `x86_64`: `mov reg, qword ptr fs:[0]` (self-pointer at offset 0, zero `rdfsbase` dependency)
+/// - `riscv64`: `mv reg, tp`
+#[inline(always)]
+fn read_tls_ptr() -> usize {
+    if !TLS_ENABLED.load(Ordering::Acquire) {
+        return 0;
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    {
+        let ptr: usize;
+        unsafe {
+            core::arch::asm!(
+                "mrs {0}, tpidr_el0",
+                out(reg) ptr,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        ptr
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        let ptr: usize;
+        unsafe {
+            core::arch::asm!(
+                "mov {0}, qword ptr fs:[0]",
+                out(reg) ptr,
+                options(readonly, nostack, preserves_flags),
+            );
+        }
+        ptr
+    }
+
+    #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+    {
+        let ptr: usize;
+        unsafe {
+            core::arch::asm!(
+                "mv {0}, tp",
+                out(reg) ptr,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        ptr
+    }
+
+    #[cfg(not(all(
+        target_os = "none",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            target_arch = "riscv64"
+        )
+    )))]
+    {
+        0
+    }
+}
+
+/// Per-VCore local runtime state pointed to directly by the hardware TLS register.
+///
+/// Each VCore owns its own `SystemRing`, `ActiveBitmap`, `next_ud` counter, and optional
+/// direct `NetServiceClient` channel with **zero locking** and **zero contention** against
+/// sibling VCores or `GLOBAL_RT`.
+#[repr(C)]
+pub struct VCoreLocal {
+    /// Offset 0: self-pointer so `x86_64` loads `&VCoreLocal` via `mov reg, qword ptr fs:[0]`.
+    self_ptr: usize,
+    /// Kernel-assigned VCore index (`0` for primary VCore, `1..` for spawned worker VCores).
+    pub vcore_idx: usize,
+    /// Non-atomic re-entrancy guard for borrowing `sys` on this VCore.
+    sys_borrowed: Cell<bool>,
+    /// This VCore's dedicated Ring-0 System SQ/CQ ring.
+    pub sys: UnsafeCell<Option<SystemRing>>,
+    /// This VCore's dedicated Ring-0 `ActiveBitmap` page.
+    active_bitmap: Cell<Option<&'static ActiveBitmap>>,
+    /// Monotonic per-VCore `user_data` counter (zero contention).
+    next_ud: Cell<u64>,
+    /// Non-atomic re-entrancy guard for borrowing `net_channel` on this VCore.
+    net_borrowed: Cell<bool>,
+    /// Dedicated direct `net-svc` channel owned exclusively by this secondary VCore (`vcore_idx >= 1`).
+    net_channel: UnsafeCell<Option<NetServiceClient>>,
+    /// Cached `NetReadinessPage` VA for this VCore's direct `net-svc` channel (`0` if unopened).
+    net_readiness_va: AtomicUsize,
+}
+
+impl VCoreLocal {
+    /// Allocates a heap-backed placeholder `VCoreLocal` whose `self_ptr` is stamped at offset 0,
+    /// ready to pass as `args[3]` (`initial_tls`) to `OP_VCORE_CREATE`.
+    pub(crate) fn alloc_placeholder() -> *mut Self {
+        let boxed = Box::new(Self {
+            self_ptr: 0,
+            vcore_idx: 0,
+            sys_borrowed: Cell::new(false),
+            sys: UnsafeCell::new(None),
+            active_bitmap: Cell::new(None),
+            next_ud: Cell::new(16),
+            net_borrowed: Cell::new(false),
+            net_channel: UnsafeCell::new(None),
+            net_readiness_va: AtomicUsize::new(0),
+        });
+        let ptr = Box::into_raw(boxed);
+        // SAFETY: `ptr` is uniquely owned; stamp `self_ptr` at offset 0 for x86_64 `fs:[0]`.
+        unsafe {
+            (*ptr).self_ptr = ptr as usize;
+        }
+        ptr
+    }
+
+    /// Completes initialization of a newly spawned secondary VCore's `VCoreLocal` (already
+    /// installed in hardware TLS by `OP_VCORE_CREATE`) from the kernel-provided `vcore_idx`
+    /// and 3-page `sysring_base_va`.
+    ///
+    /// # Safety
+    /// Must be called once at the start of a newly spawned secondary VCore with the valid
+    /// kernel-mapped 3-page `sysring_base_va` passed by Ring-0.
+    pub(crate) unsafe fn init_secondary(vcore_idx: usize, sysring_base_va: usize) {
+        let ptr = read_tls_ptr() as *mut Self;
+        if ptr.is_null() || sysring_base_va == 0 {
+            return;
+        }
+        let prod = unsafe { NonNull::new_unchecked(sysring_base_va as *mut ProducerControl) };
+        let cons = unsafe {
+            NonNull::new_unchecked((sysring_base_va + PAGE_SIZE) as *mut ConsumerControl)
+        };
+        let sq = unsafe { NonNull::new_unchecked((sysring_base_va + 64) as *mut Sqe) };
+        let cq = unsafe { NonNull::new_unchecked((sysring_base_va + PAGE_SIZE + 64) as *mut Cqe) };
+        let ring =
+            unsafe { RingProducer::new(prod, cons, sq, VCORE_SYS_SQ_LEN, cq, VCORE_SYS_CQ_LEN) };
+        let sys = SystemRing::new(ring);
+        let bm = unsafe { &*((sysring_base_va + 2 * PAGE_SIZE) as *const ActiveBitmap) };
+        let vc = unsafe { &mut *ptr };
+        vc.self_ptr = ptr as usize;
+        vc.vcore_idx = vcore_idx;
+        vc.sys = UnsafeCell::new(Some(sys));
+        vc.active_bitmap.set(Some(bm));
+        vc.next_ud.set(((vcore_idx as u64) << 48) | 16);
+    }
+
+    /// Detaches the `SystemRing` from a secondary VCore's `VCoreLocal` and frees the heap
+    /// allocation immediately prior to invoking `OP_VCORE_EXIT`.
+    ///
+    /// # Safety
+    /// Must only be called once at the end of a secondary VCore (`vcore_idx >= 1`) with no
+    /// live references to `VCoreLocal`, immediately before `OP_VCORE_EXIT`.
+    pub(crate) unsafe fn take_sys_and_free_secondary() -> Option<SystemRing> {
+        let ptr = read_tls_ptr() as *mut Self;
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: Secondary `VCoreLocal` was allocated via `Box::into_raw` in `alloc_placeholder`.
+        let mut boxed = unsafe { Box::from_raw(ptr) };
+        boxed.net_readiness_va.store(0, Ordering::Release);
+        let _ = boxed.net_channel.get_mut().take();
+        boxed.sys.get_mut().take()
+    }
+
+    /// Allocates a monotonic non-zero `user_data` cookie unique to this VCore.
+    #[inline]
+    pub fn alloc_ud(&self) -> u64 {
+        let ud = self.next_ud.get();
+        let next = ud.wrapping_add(1);
+        self.next_ud.set(if next == 0 { 1 } else { next });
+        ud
+    }
+
+    /// Returns this VCore's dedicated Ring-0 `ActiveBitmap` page.
+    #[inline]
+    pub fn active_bitmap(&self) -> Option<&'static ActiveBitmap> {
+        self.active_bitmap.get()
+    }
+
+    /// Clears pending edge-triggered `ActiveBitmap` wakeup bits for this VCore so subsequent
+    /// doorbells or `OP_VCORE_WAKE` calls transition `0 -> 1` and deliver fresh wakeups.
+    #[inline]
+    pub fn drain_active_bitmap(&self) {
+        if let Some(bm) = self.active_bitmap.get() {
+            let _ = bm.drain_range(1, |_| {});
+        }
+    }
+}
+
+struct VCore0Cell(UnsafeCell<MaybeUninit<VCoreLocal>>);
+
+// SAFETY: VCore 0 initializes `VCORE0_LOCAL` once in `run_entry()` before installing hardware TLS
+// and only VCore 0 ever accesses it via its hardware TLS pointer.
+unsafe impl Sync for VCore0Cell {}
+
+static VCORE0_LOCAL: VCore0Cell = VCore0Cell(UnsafeCell::new(MaybeUninit::uninit()));
+
+/// Returns a reference to the calling VCore's [`VCoreLocal`] from hardware TLS, or `None`
+/// on host unit tests or before runtime initialization.
+#[inline(always)]
+pub fn current_vcore_local() -> Option<&'static VCoreLocal> {
+    let ptr = read_tls_ptr() as *const VCoreLocal;
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: Hardware TLS always points to the calling VCore's live `VCoreLocal`.
+        Some(unsafe { &*ptr })
+    }
+}
+
+/// Returns `true` when running inside an initialized Cairn VCore with hardware TLS active.
+#[inline(always)]
+pub fn has_vcore_local() -> bool {
+    read_tls_ptr() != 0
+}
+
+/// Returns the calling VCore's kernel-assigned index (`0` for primary VCore, `1..` for spawned
+/// SMP worker VCores, or `0` on host unit tests).
+#[inline(always)]
+pub fn current_vcore_slot() -> usize {
+    current_vcore_local().map_or(0, |vc| vc.vcore_idx)
+}
+
+/// Executes `f` with exclusive access to the calling VCore's dedicated [`SystemRing`] and
+/// [`VCoreLocal`] — **zero locks, zero contention** against sibling VCores or `GLOBAL_RT`.
+#[inline]
+pub fn with_vcore_sys<R>(f: impl FnOnce(&mut SystemRing, &VCoreLocal) -> R) -> Option<R> {
+    let vc = current_vcore_local()?;
+    if vc.sys_borrowed.replace(true) {
+        return None;
+    }
+    struct BorrowGuard<'a>(&'a Cell<bool>);
+    impl Drop for BorrowGuard<'_> {
+        #[inline]
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+    let _guard = BorrowGuard(&vc.sys_borrowed);
+    // SAFETY: `vc` belongs exclusively to the calling VCore and `sys_borrowed` prevents aliasing.
+    let sys_opt = unsafe { &mut *vc.sys.get() };
+    sys_opt.as_mut().map(|sys| f(sys, vc))
+}
+
+/// Wakes a sibling VCore (`target_vcore_idx`) within `CapId::SELF_DOMAIN` out of
+/// `ring_enter(WAIT)` or `OP_WAIT_ANY(SELF_SYSTEM_RING)` via `OP_VCORE_WAKE`.
+#[inline]
+pub fn wake_vcore(target_vcore_idx: usize) {
+    let _ = with_vcore_sys(|sys, vc| {
+        let ud = vc.alloc_ud();
+        if sys
+            .push_sqe(sqe_vcore_wake(target_vcore_idx as u32, ud))
+            .is_ok()
+        {
+            let _ = sys.submit();
+            let _ = sys.drain_cq(|_| {});
+        }
+    });
+}
+
+/// Sleeps the calling VCore for `duration_ns` nanoseconds using Ring-0's tickless timer
+/// deadline on THIS VCore's own `SystemRing` (zero `GLOBAL_RT` lock!).
+pub fn vcore_sleep_ns(duration_ns: u64) {
+    if duration_ns == 0 {
+        return;
+    }
+    let now = read_vdso_mono_ns().unwrap_or_else(vcore_monotonic_ns_syscall);
+    let deadline = now.saturating_add(duration_ns).max(1);
+    let _ = with_vcore_sys(|sys, vc| {
+        vc.drain_active_bitmap();
+        let _ = sys.drain_cq(|_| {});
+        let _ = ring_enter(enter_flags::WAIT, 1, deadline);
+        let _ = sys.drain_cq(|_| {});
+    });
+}
+
+/// Queries monotonic nanoseconds since boot via Ring-0 `OP_SYS_INFO(2)` on THIS VCore's
+/// dedicated `SystemRing` (zero `GLOBAL_RT` lock).
+pub fn vcore_monotonic_ns_syscall() -> u64 {
+    with_vcore_sys(|sys, vc| {
+        let ud = vc.alloc_ud();
+        match sys.submit_sync(Sqe {
+            opcode: opcode::OP_SYS_INFO,
+            user_data: ud,
+            args: [2, 0, 0, 0],
+            ..Sqe::default()
+        }) {
+            Ok(cqe) if cqe.result >= 0 => cqe.result as u64,
+            _ => 0,
+        }
+    })
+    .unwrap_or(0)
+}
+
+// ============================================================================
+// Shared Domain-Wide Runtime State (`GLOBAL_RT`)
+// ============================================================================
+
+/// Domain-wide shared runtime state serialized by `GLOBAL_RT` (stdout buffer,
+/// kmsg/telemetry mappings, and process env table). `proc` lives alongside it in
+/// [`GlobalRuntimeInner`] so [`RuntimeState`] can expose disjoint `sys` and `proc` borrows.
+pub struct SharedRuntimeState {
     /// True when the bootstrap peer ring belongs to an external service (e.g. `fb-svc`)
     /// rather than a `cairn.proc.v1` supervisor channel.
     pub proc_ring_is_external: bool,
-    active_bitmap: &'static ActiveBitmap,
-    next_ud: u64,
     stdout_buf: [u8; STDOUT_BUF_CAP],
     stdout_pos: usize,
     pub kmsg_mapped: bool,
@@ -65,21 +373,15 @@ pub struct RuntimeState {
     pub env_entries: alloc::vec::Vec<(alloc::string::String, crate::std::env::EnvValue)>,
 }
 
-impl RuntimeState {
-    fn new(
-        sys: SystemRing,
-        proc: Option<ProcClient>,
-        proc_ring_is_external: bool,
-        active_bitmap: &'static ActiveBitmap,
-        kmsg_map_va: u64,
-        telem_map_va: u64,
-    ) -> Self {
+struct GlobalRuntimeInner {
+    proc: Option<ProcClient>,
+    shared: SharedRuntimeState,
+}
+
+impl SharedRuntimeState {
+    fn new(proc_ring_is_external: bool, kmsg_map_va: u64, telem_map_va: u64) -> Self {
         Self {
-            sys,
-            proc,
             proc_ring_is_external,
-            active_bitmap,
-            next_ud: 5,
             stdout_buf: [0u8; STDOUT_BUF_CAP],
             stdout_pos: 0,
             kmsg_mapped: false,
@@ -90,19 +392,51 @@ impl RuntimeState {
             env_entries: alloc::vec::Vec::new(),
         }
     }
+}
 
+/// Borrowed view handed to [`with_runtime`], pairing exclusive access to [`SharedRuntimeState`]
+/// and `proc` with the **calling VCore's own** [`SystemRing`] and [`ActiveBitmap`] from
+/// hardware TLS.
+///
+/// Any VCore can safely invoke `with_runtime` (`println!`, `fs::*`, `proc` RPCs, etc.) without
+/// ever submitting onto VCore 0's `SystemRing`.
+pub struct RuntimeState<'a> {
+    pub sys: &'a mut SystemRing,
+    pub proc: &'a mut Option<ProcClient>,
+    active_bitmap: &'static ActiveBitmap,
+    next_ud: &'a Cell<u64>,
+    shared: &'a mut SharedRuntimeState,
+}
+
+impl Deref for RuntimeState<'_> {
+    type Target = SharedRuntimeState;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.shared
+    }
+}
+
+impl DerefMut for RuntimeState<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.shared
+    }
+}
+
+impl RuntimeState<'_> {
     /// Lazily hydrate the mutable process env table from `LaunchBlock` slot 15 on first access.
     pub fn ensure_env_loaded(&mut self) {
-        if self.env_loaded {
+        if self.shared.env_loaded {
             return;
         }
-        self.env_loaded = true;
+        self.shared.env_loaded = true;
         if let Some(proc) = self.proc.as_ref() {
             let n = proc.prop_count();
-            self.env_entries.reserve(n);
+            self.shared.env_entries.reserve(n);
             for i in 0..n {
                 if let Some(p) = proc.prop(i) {
-                    self.env_entries.push((
+                    self.shared.env_entries.push((
                         alloc::string::String::from(p.key),
                         crate::std::env::EnvValue::from(p.value),
                     ));
@@ -113,16 +447,13 @@ impl RuntimeState {
 
     #[inline]
     pub fn alloc_ud(&mut self) -> u64 {
-        let ud = self.next_ud;
-        self.next_ud = ud.wrapping_add(1);
-        if self.next_ud == 0 {
-            self.next_ud = 1;
-        }
+        let ud = self.next_ud.get();
+        let next = ud.wrapping_add(1);
+        self.next_ud.set(if next == 0 { 1 } else { next });
         ud
     }
 
-    /// Clears pending edge-triggered `ActiveBitmap` wakeup bits so subsequent peer doorbells
-    /// (`OP_DOORBELL_RING`) transition `0 -> 1` and deliver fresh `watch_cqe` wakeups.
+    /// Clears pending edge-triggered `ActiveBitmap` wakeup bits for the calling VCore.
     #[inline]
     pub fn drain_active_bitmap(&self) {
         let _ = self.active_bitmap.drain_range(1, |_| {});
@@ -130,13 +461,13 @@ impl RuntimeState {
 
     /// Flush buffered stdout bytes through `ProcClient::write_stdout` (or inline console fallback).
     pub fn flush_stdout(&mut self) {
-        if self.stdout_pos == 0 {
+        if self.shared.stdout_pos == 0 {
             return;
         }
-        let len = self.stdout_pos;
+        let len = self.shared.stdout_pos;
         let mut copy = [0u8; STDOUT_BUF_CAP];
-        copy[..len].copy_from_slice(&self.stdout_buf[..len]);
-        self.stdout_pos = 0;
+        copy[..len].copy_from_slice(&self.shared.stdout_buf[..len]);
+        self.shared.stdout_pos = 0;
         let _ = self.write_direct(&copy[..len]);
     }
 
@@ -145,10 +476,10 @@ impl RuntimeState {
         if bytes.is_empty() {
             return Ok(());
         }
-        if !self.proc_ring_is_external
+        if !self.shared.proc_ring_is_external
             && let Some(proc) = self.proc.as_mut()
         {
-            proc.write_stdout(&mut self.sys, bytes)?;
+            proc.write_stdout(self.sys, bytes)?;
             Ok(())
         } else {
             for chunk in bytes.chunks(24) {
@@ -166,11 +497,12 @@ impl RuntimeState {
             let _ = self.write_direct(bytes);
             return;
         }
-        if self.stdout_pos + bytes.len() > STDOUT_BUF_CAP {
+        if self.shared.stdout_pos + bytes.len() > STDOUT_BUF_CAP {
             self.flush_stdout();
         }
-        self.stdout_buf[self.stdout_pos..self.stdout_pos + bytes.len()].copy_from_slice(bytes);
-        self.stdout_pos += bytes.len();
+        let pos = self.shared.stdout_pos;
+        self.shared.stdout_buf[pos..pos + bytes.len()].copy_from_slice(bytes);
+        self.shared.stdout_pos += bytes.len();
     }
 
     /// Non-blocking read of up to `dst.len()` bytes from stdin (or inline console fallback).
@@ -178,10 +510,10 @@ impl RuntimeState {
         if dst.is_empty() {
             return Ok(0);
         }
-        if !self.proc_ring_is_external
+        if !self.shared.proc_ring_is_external
             && let Some(proc) = self.proc.as_mut()
         {
-            Ok(proc.read_stdin(&mut self.sys, dst)?)
+            Ok(proc.read_stdin(self.sys, dst)?)
         } else {
             let ud = self.alloc_ud();
             let cqe = self
@@ -257,10 +589,10 @@ impl RuntimeState {
     /// Flush stdout, send `PROC_OP_EXIT` (if attached to a supervisor), and park forever.
     pub fn exit(&mut self, code: i64) -> ! {
         self.flush_stdout();
-        if !self.proc_ring_is_external
+        if !self.shared.proc_ring_is_external
             && let Some(proc) = self.proc.as_mut()
         {
-            let _ = proc.exit(&mut self.sys, code);
+            let _ = proc.exit(self.sys, code);
         } else {
             let marker = if code == 0 {
                 0xCAFE_BABE_0000_0000u64
@@ -334,7 +666,7 @@ pub(crate) fn clock_vdso_hwcap() -> u64 {
 struct GlobalRuntime {
     initialized: AtomicBool,
     locked: AtomicBool,
-    cell: UnsafeCell<Option<RuntimeState>>,
+    cell: UnsafeCell<Option<GlobalRuntimeInner>>,
 }
 
 // SAFETY: Access to `cell` is strictly serialized by the `locked` spin-with-yield lock.
@@ -394,24 +726,51 @@ fn acquire_runtime_lock() -> LockGuard {
     }
 }
 
-/// Execute a closure with exclusive access to the initialized [`RuntimeState`].
+/// Execute a closure with exclusive access to the shared domain runtime state paired with
+/// the calling VCore's own [`SystemRing`] and [`ActiveBitmap`].
 ///
 /// Spins briefly and yields on multi-VCore contention instead of spuriously failing.
 /// Returns `None` only when no Cairn runtime has been initialized (e.g. host unit tests).
-pub fn with_runtime<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> Option<R> {
+pub fn with_runtime<R>(f: impl FnOnce(&mut RuntimeState<'_>) -> R) -> Option<R> {
     if !GLOBAL_RT.initialized.load(Ordering::Acquire) {
         return None;
     }
+    let vc = current_vcore_local()?;
+    if vc.sys_borrowed.replace(true) {
+        return None;
+    }
+    struct BorrowGuard<'a>(&'a Cell<bool>);
+    impl Drop for BorrowGuard<'_> {
+        #[inline]
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+    let _borrow_guard = BorrowGuard(&vc.sys_borrowed);
     let _guard = acquire_runtime_lock();
-    // SAFETY: `GLOBAL_RT.locked` guarantees exclusive mutable access for the duration of `_guard`.
-    let slot = unsafe { &mut *GLOBAL_RT.cell.get() };
-    slot.as_mut().map(f)
+    // SAFETY: `GLOBAL_RT.locked` guarantees exclusive mutable access to `inner`, and
+    // `vc.sys_borrowed` guarantees exclusive mutable access to this VCore's `sys`.
+    let inner = unsafe { (&mut *GLOBAL_RT.cell.get()).as_mut()? };
+    let sys = unsafe { (&mut *vc.sys.get()).as_mut()? };
+    let active_bitmap = vc.active_bitmap.get()?;
+    let mut rt = RuntimeState {
+        sys,
+        proc: &mut inner.proc,
+        active_bitmap,
+        next_ud: &vc.next_ud,
+        shared: &mut inner.shared,
+    };
+    Some(f(&mut rt))
 }
 
 /// Best-effort bounded lock acquisition used by the panic handler so panicking while
 /// holding `GLOBAL_RT` cannot self-deadlock.
-fn try_with_runtime_bounded<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> Option<R> {
+fn try_with_runtime_bounded<R>(f: impl FnOnce(&mut RuntimeState<'_>) -> R) -> Option<R> {
     if !GLOBAL_RT.initialized.load(Ordering::Acquire) {
+        return None;
+    }
+    let vc = current_vcore_local()?;
+    if vc.sys_borrowed.get() {
         return None;
     }
     for _ in 0..256 {
@@ -421,106 +780,39 @@ fn try_with_runtime_bounded<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> Option
             .is_ok()
         {
             let _guard = LockGuard;
-            // SAFETY: `GLOBAL_RT.locked` guarantees exclusive mutable access.
-            let slot = unsafe { &mut *GLOBAL_RT.cell.get() };
-            return slot.as_mut().map(f);
+            vc.sys_borrowed.set(true);
+            struct BorrowGuard<'a>(&'a Cell<bool>);
+            impl Drop for BorrowGuard<'_> {
+                #[inline]
+                fn drop(&mut self) {
+                    self.0.set(false);
+                }
+            }
+            let _borrow_guard = BorrowGuard(&vc.sys_borrowed);
+            // SAFETY: `GLOBAL_RT.locked` and `vc.sys_borrowed` guarantee exclusive access.
+            let inner = unsafe { (&mut *GLOBAL_RT.cell.get()).as_mut()? };
+            let sys = unsafe { (&mut *vc.sys.get()).as_mut()? };
+            let active_bitmap = vc.active_bitmap.get()?;
+            let mut rt = RuntimeState {
+                sys,
+                proc: &mut inner.proc,
+                active_bitmap,
+                next_ud: &vc.next_ud,
+                shared: &mut inner.shared,
+            };
+            return Some(f(&mut rt));
         }
         core::hint::spin_loop();
     }
     None
 }
 
-struct VCoreStackRange {
-    base: AtomicUsize,
-    end: AtomicUsize,
-}
+// ============================================================================
+// Decoupled Per-VCore Direct `net-svc` Channels (Zero `GLOBAL_RT` Contention)
+// ============================================================================
 
-impl VCoreStackRange {
-    const fn empty() -> Self {
-        Self {
-            base: AtomicUsize::new(0),
-            end: AtomicUsize::new(0),
-        }
-    }
-}
-
-/// Lock-free stack-range table identifying spawned worker VCores (`slots 1..MAX_VCORE_SLOTS`);
-/// slot `0` is always the domain's primary VCore.
-static VCORE_STACKS: [VCoreStackRange; MAX_VCORE_SLOTS] = [
-    VCoreStackRange::empty(),
-    VCoreStackRange::empty(),
-    VCoreStackRange::empty(),
-    VCoreStackRange::empty(),
-    VCoreStackRange::empty(),
-    VCoreStackRange::empty(),
-    VCoreStackRange::empty(),
-    VCoreStackRange::empty(),
-];
-
-/// Registers a spawned worker VCore's stack range `[stack_base, stack_base + stack_len)` so
-/// [`current_vcore_slot`] identifies that worker in ~3 ns with zero syscalls.
-pub(crate) fn register_vcore_stack(stack_base: usize, stack_len: usize) -> usize {
-    let end = stack_base.saturating_add(stack_len);
-    for (slot, entry) in VCORE_STACKS.iter().enumerate().skip(1) {
-        if entry
-            .base
-            .compare_exchange(0, stack_base, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            entry.end.store(end, Ordering::Release);
-            return slot;
-        }
-    }
-    0
-}
-
-/// Unregisters a reclaimed worker VCore's stack range.
-pub(crate) fn unregister_vcore_stack(stack_base: usize) {
-    if stack_base == 0 {
-        return;
-    }
-    for entry in VCORE_STACKS.iter().skip(1) {
-        if entry.base.load(Ordering::Acquire) == stack_base {
-            entry.end.store(0, Ordering::Release);
-            entry.base.store(0, Ordering::Release);
-            return;
-        }
-    }
-}
-
-/// Returns `true` if at least one spawned worker VCore is currently registered.
-#[inline]
-pub(crate) fn has_active_worker_vcores() -> bool {
-    VCORE_STACKS
-        .iter()
-        .skip(1)
-        .any(|e| e.base.load(Ordering::Acquire) != 0)
-}
-
-/// Returns the calling VCore's slot index (`0` for the primary VCore, `1..MAX_VCORE_SLOTS`
-/// for spawned SMP worker VCores). Always returns `0` on host unit tests.
-#[inline]
-pub fn current_vcore_slot() -> usize {
-    #[cfg(not(target_os = "none"))]
-    {
-        0
-    }
-    #[cfg(target_os = "none")]
-    {
-        let sp_probe = 0usize;
-        let sp = (&sp_probe as *const usize) as usize;
-        for (slot, entry) in VCORE_STACKS.iter().enumerate().skip(1) {
-            let base = entry.base.load(Ordering::Acquire);
-            if base != 0 && sp >= base && sp < entry.end.load(Ordering::Acquire) {
-                return slot;
-            }
-        }
-        0
-    }
-}
-
-/// Lazy [`SysRingOps`] adapter used by decoupled per-VCore `NetServiceClient` channels so
-/// hot-path zero-trap SPSC RPCs NEVER touch `GLOBAL_RT`'s lock.
+/// Lock-free [`SysRingOps`] adapter operating directly on the calling VCore's [`VCoreLocal`]
+/// `SystemRing` so direct `NetServiceClient` RPCs NEVER touch `GLOBAL_RT`.
 pub struct OnDemandSysRing;
 
 impl SysRingOps for OnDemandSysRing {
@@ -531,10 +823,10 @@ impl SysRingOps for OnDemandSysRing {
 
     #[inline]
     fn ring_doorbell(&mut self, doorbell: CapId, user_data: u64) {
-        let _ = with_runtime(|rt| {
-            if rt.sys.push_doorbell_ring(doorbell, user_data).is_ok() {
-                let _ = rt.sys.submit();
-                let _ = rt.sys.drain_cq(|_| {});
+        let _ = with_vcore_sys(|sys, _| {
+            if sys.push_doorbell_ring(doorbell, user_data).is_ok() {
+                let _ = sys.submit();
+                let _ = sys.drain_cq(|_| {});
             }
         });
     }
@@ -549,9 +841,9 @@ impl SysRingOps for OnDemandSysRing {
 
     #[inline]
     fn wait_any_self(&mut self, timeout_ns: u64, user_data: u64) {
-        let _ = with_runtime(|rt| {
-            let _ = rt.sys.drain_cq(|_| {});
-            let _ = rt.sys.wait_any(
+        let _ = with_vcore_sys(|sys, _| {
+            let _ = sys.drain_cq(|_| {});
+            let _ = sys.wait_any(
                 [CapId::SELF_SYSTEM_RING, CapId::INVALID, CapId::INVALID],
                 timeout_ns,
                 user_data,
@@ -567,8 +859,8 @@ struct NetChannelSlot {
     client: UnsafeCell<Option<NetServiceClient>>,
 }
 
-// SAFETY: Access to `client` is serialized by per-slot `locked` spinlock; `readiness_va` points
-// to a kernel-mapped shared `NetReadinessPage` valid for the lifetime of the domain.
+// SAFETY: Access to `client` is serialized by `locked`; `readiness_va` points to a
+// kernel-mapped shared `NetReadinessPage` valid for the lifetime of the domain.
 unsafe impl Sync for NetChannelSlot {}
 
 impl NetChannelSlot {
@@ -600,7 +892,10 @@ impl NetChannelSlot {
     }
 
     #[inline]
-    fn with_client<R>(&self, f: impl FnOnce(&mut NetServiceClient, &mut OnDemandSysRing) -> R) -> Option<R> {
+    fn with_client<R>(
+        &self,
+        f: impl FnOnce(&mut NetServiceClient, &mut OnDemandSysRing) -> R,
+    ) -> Option<R> {
         if !self.initialized.load(Ordering::Acquire) {
             return None;
         }
@@ -634,43 +929,55 @@ impl NetChannelSlot {
     }
 }
 
-static NET_CHANNELS: [NetChannelSlot; MAX_VCORE_SLOTS] = [
-    NetChannelSlot::empty(),
-    NetChannelSlot::empty(),
-    NetChannelSlot::empty(),
-    NetChannelSlot::empty(),
-    NetChannelSlot::empty(),
-    NetChannelSlot::empty(),
-    NetChannelSlot::empty(),
-    NetChannelSlot::empty(),
-];
+/// Primary VCore 0 direct `net-svc` channel (also acts as a safe fallback for secondary VCores
+/// that perform networking without calling [`open_vcore_net_channel`]).
+static PRIMARY_NET_CHANNEL: NetChannelSlot = NetChannelSlot::empty();
 
-/// Runs `f` against this VCore's dedicated direct `net-svc` channel (falling back to slot 0),
-/// completely decoupled from `GLOBAL_RT`'s lock so SMP workers run lock-free in parallel.
+/// Runs `f` against this VCore's dedicated lock-free `VCoreLocal.net_channel` (when opened),
+/// falling back to VCore 0's `PRIMARY_NET_CHANNEL`.
 #[inline]
 pub fn with_net_direct<R>(
     f: impl FnOnce(&mut NetServiceClient, &mut OnDemandSysRing) -> R,
 ) -> Option<R> {
-    let slot = current_vcore_slot();
-    if slot > 0 && NET_CHANNELS[slot].initialized.load(Ordering::Acquire) {
-        return NET_CHANNELS[slot].with_client(f);
+    if let Some(vc) = current_vcore_local()
+        && vc.vcore_idx > 0
+        && vc.net_readiness_va.load(Ordering::Relaxed) != 0
+    {
+        if vc.net_borrowed.replace(true) {
+            return None;
+        }
+        struct Guard<'a>(&'a Cell<bool>);
+        impl Drop for Guard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let _guard = Guard(&vc.net_borrowed);
+        // SAFETY: `vc.net_channel` is accessed exclusively by this VCore and guarded by `net_borrowed`.
+        let slot = unsafe { &mut *vc.net_channel.get() };
+        if let Some(cli) = slot.as_mut() {
+            let mut sys = OnDemandSysRing;
+            return Some(f(cli, &mut sys));
+        }
     }
-    NET_CHANNELS[0].with_client(f)
+    PRIMARY_NET_CHANNEL.with_client(f)
 }
 
 /// Lock-free (~2 ns L1 cache) lookup of the shared [`NetReadinessPage`] for the calling VCore.
 #[inline]
 pub fn net_readiness() -> Option<&'static NetReadinessPage> {
-    let slot = current_vcore_slot();
-    let va = if slot > 0 {
-        let v = NET_CHANNELS[slot].readiness_va.load(Ordering::Acquire);
-        if v != 0 {
-            v
+    let va = if let Some(vc) = current_vcore_local()
+        && vc.vcore_idx > 0
+    {
+        let local_va = vc.net_readiness_va.load(Ordering::Acquire);
+        if local_va != 0 {
+            local_va
         } else {
-            NET_CHANNELS[0].readiness_va.load(Ordering::Acquire)
+            PRIMARY_NET_CHANNEL.readiness_va.load(Ordering::Acquire)
         }
     } else {
-        NET_CHANNELS[0].readiness_va.load(Ordering::Acquire)
+        PRIMARY_NET_CHANNEL.readiness_va.load(Ordering::Acquire)
     };
     if va == 0 {
         return None;
@@ -681,32 +988,51 @@ pub fn net_readiness() -> Option<&'static NetReadinessPage> {
 }
 
 /// Opens a dedicated direct 32 KiB `net-svc` SPSC ring + shared [`NetReadinessPage`] for the
-/// calling worker VCore so it performs network I/O with zero contention against VCore 0 or
-/// `GLOBAL_RT`. Safe to call multiple times (idempotent per VCore slot).
+/// calling worker VCore, binding its incoming doorbell directly to THIS VCore via
+/// `OP_DOORBELL_BIND_VCORE` so network wakeups wake ONLY this VCore with zero contention.
+/// Safe to call multiple times (idempotent per VCore).
 pub fn open_vcore_net_channel() -> Result<()> {
-    let slot = current_vcore_slot();
-    if NET_CHANNELS[slot].initialized.load(Ordering::Acquire) {
+    let vc = current_vcore_local().ok_or(Error::NotAvailable("cairn runtime"))?;
+    let vidx = vc.vcore_idx;
+    if vidx == 0 {
+        if PRIMARY_NET_CHANNEL.initialized.load(Ordering::Acquire) {
+            return Ok(());
+        }
+    } else if vc.net_readiness_va.load(Ordering::Acquire) != 0 {
         return Ok(());
     }
-    let target_va = NET_CLIENT_CHILD_VA + (slot as u64) * NET_CLIENT_CHILD_STRIDE;
+
+    let target_va = NET_CLIENT_CHILD_VA + (vidx as u64) * NET_CLIENT_CHILD_STRIDE;
     let (db_cap, slab_slot, slab_gen, slot_size, ring_len) = try_with_runtime(|rt| {
         let proc = rt
             .proc
             .as_mut()
             .ok_or(Error::NotAvailable("proc channel"))?;
-        Ok(proc.net_open_channel(&mut rt.sys, target_va)?)
+        Ok(proc.net_open_channel(rt.sys, target_va)?)
     })?;
     if slot_size == 0 || ring_len < 2 || !ring_len.is_power_of_two() {
         return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
     }
+
+    // Bind the newly opened channel's incoming doorbell directly to THIS VCore so `net-svc`
+    // wakes ONLY this VCore's `ActiveBitmap` & `SystemRing` without touching sibling VCores.
+    let _ = with_vcore_sys(|sys, vcore| {
+        let ud = vcore.alloc_ud();
+        let _ = sys.submit_sync(sqe_doorbell_bind_vcore(
+            db_cap,
+            vcore.vcore_idx as u32,
+            ud,
+        ));
+    });
+
     let base_va = target_va as usize;
     let slot_count = if slot_size <= 4096 { 16 } else { 8 };
-    let prod_ptr =
-        NonNull::new(base_va as *mut ProducerControl).ok_or(Error::Errno(cairn_abi::errno::ERR_INVAL))?;
+    let prod_ptr = NonNull::new(base_va as *mut ProducerControl)
+        .ok_or(Error::Errno(cairn_abi::errno::ERR_INVAL))?;
     let cons_ptr = NonNull::new((base_va + PAGE_SIZE) as *mut ConsumerControl)
         .ok_or(Error::Errno(cairn_abi::errno::ERR_INVAL))?;
-    let sq_ptr =
-        NonNull::new((base_va + 64) as *mut Sqe).ok_or(Error::Errno(cairn_abi::errno::ERR_INVAL))?;
+    let sq_ptr = NonNull::new((base_va + 64) as *mut Sqe)
+        .ok_or(Error::Errno(cairn_abi::errno::ERR_INVAL))?;
     let cq_ptr = NonNull::new((base_va + PAGE_SIZE + 64) as *mut Cqe)
         .ok_or(Error::Errno(cairn_abi::errno::ERR_INVAL))?;
     let ring = unsafe { RingProducer::new(prod_ptr, cons_ptr, sq_ptr, ring_len, cq_ptr, ring_len) };
@@ -719,12 +1045,22 @@ pub fn open_vcore_net_channel() -> Result<()> {
             slot_count,
         )
     };
-    NET_CHANNELS[slot].install(NetServiceClient::new(ring, slab, db_cap));
+    let cli = NetServiceClient::new(ring, slab, db_cap);
+    if vidx == 0 {
+        PRIMARY_NET_CHANNEL.install(cli);
+    } else {
+        let rva = cli.readiness_ptr().map(|p| p as usize).unwrap_or(0);
+        // SAFETY: `vc` belongs exclusively to the calling VCore and `net_channel` is not borrowed.
+        unsafe {
+            *vc.net_channel.get() = Some(cli);
+        }
+        vc.net_readiness_va.store(rva, Ordering::Release);
+    }
     Ok(())
 }
 
 /// Execute a fallible closure with exclusive access to [`RuntimeState`].
-pub fn try_with_runtime<R>(f: impl FnOnce(&mut RuntimeState) -> Result<R>) -> Result<R> {
+pub fn try_with_runtime<R>(f: impl FnOnce(&mut RuntimeState<'_>) -> Result<R>) -> Result<R> {
     match with_runtime(f) {
         Some(res) => res,
         None => Err(Error::NotAvailable("cairn runtime")),
@@ -765,7 +1101,8 @@ where
         let cons_ptr = NonNull::new((base_va + PAGE_SIZE) as *mut ConsumerControl)?;
         let sq_ptr = NonNull::new((base_va + 64) as *mut Sqe)?;
         let cq_ptr = NonNull::new((base_va + PAGE_SIZE + 64) as *mut Cqe)?;
-        let ring = unsafe { RingProducer::new(prod_ptr, cons_ptr, sq_ptr, ring_len, cq_ptr, ring_len) };
+        let ring =
+            unsafe { RingProducer::new(prod_ptr, cons_ptr, sq_ptr, ring_len, cq_ptr, ring_len) };
         let slab = unsafe {
             SlabView::new(
                 (base_va + 2 * PAGE_SIZE) as *mut u8,
@@ -845,24 +1182,44 @@ where
         }
     }
 
-    // Install primary direct `net-svc` channel into decoupled slot 0 before user `main()`.
+    // Install VCore 0's static `VCoreLocal` and bind hardware TLS (`TPIDR_EL0`/`FS_BASE`/`tp`)
+    // via `OP_VCORE_SET_TLS` BEFORE spawning any secondary VCores or entering user `main()`.
+    let vcore0_ptr = VCORE0_LOCAL.0.get() as *mut VCoreLocal;
+    let _ = sys.submit_sync(sqe_vcore_set_tls(vcore0_ptr as usize as u64, 5));
+    // SAFETY: VCore 0 is the sole thread running during startup; `VCORE0_LOCAL` lives for `'static`.
+    unsafe {
+        (*VCORE0_LOCAL.0.get()).write(VCoreLocal {
+            self_ptr: vcore0_ptr as usize,
+            vcore_idx: 0,
+            sys_borrowed: Cell::new(false),
+            sys: UnsafeCell::new(Some(sys)),
+            active_bitmap: Cell::new(Some(active_bitmap)),
+            next_ud: Cell::new(16),
+            net_borrowed: Cell::new(false),
+            net_channel: UnsafeCell::new(None),
+            net_readiness_va: AtomicUsize::new(0),
+        });
+    }
+    TLS_ENABLED.store(true, Ordering::Release);
+
+    // Install primary direct `net-svc` channel into `PRIMARY_NET_CHANNEL` before user `main()`.
     if let Some(net_cli) = net_direct {
-        NET_CHANNELS[0].install(net_cli);
+        PRIMARY_NET_CHANNEL.install(net_cli);
     }
 
-    // Install global runtime before entering user `main()`.
+    // Install shared domain-wide runtime state before entering user `main()`.
     {
         let _guard = acquire_runtime_lock();
         // SAFETY: Exclusive access held via `GLOBAL_RT.locked`.
         unsafe {
-            *GLOBAL_RT.cell.get() = Some(RuntimeState::new(
-                sys,
+            *GLOBAL_RT.cell.get() = Some(GlobalRuntimeInner {
                 proc,
-                proc_ring_is_external,
-                active_bitmap,
-                kmsg_map_va,
-                telem_map_va,
-            ));
+                shared: SharedRuntimeState::new(
+                    proc_ring_is_external,
+                    kmsg_map_va,
+                    telem_map_va,
+                ),
+            });
         }
         GLOBAL_RT.initialized.store(true, Ordering::Release);
     }

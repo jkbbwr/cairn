@@ -15,12 +15,11 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 const SPIN_LIMIT: u32 = 32;
 
-/// Maximum bare `ring_enter(WAIT)` fallback horizon (2 ms) to guard against any lost-wakeup
-/// window while releasing `GLOBAL_RT` before parking on a deferred `OP_FUTEX(WAIT)`.
-#[cfg(target_os = "none")]
-const FUTEX_PARK_SAFETY_NS: u64 = 2_000_000;
-
 /// Park the calling VCore while `atom.load() == expected` (for up to `timeout_ns`, `0` = indefinite).
+///
+/// Submits `OP_FUTEX(WAIT)` with `enter_flags::SUBMIT | enter_flags::WAIT` atomically in a single
+/// trap on the calling VCore's own hardware-TLS `SystemRing` — zero `GLOBAL_RT` lock contention
+/// and zero lost-wakeup window.
 #[inline]
 pub(crate) fn futex_wait(atom: &AtomicU32, expected: u32, timeout_ns: u64) {
     if atom.load(Ordering::Acquire) != expected {
@@ -32,72 +31,22 @@ pub(crate) fn futex_wait(atom: &AtomicU32, expected: u32, timeout_ns: u64) {
         use cairn_abi::{enter_flags, errno};
         use cairn_rt::{ring_enter, sqe_futex_wait};
 
-        enum SubmitOutcome {
-            Done,
-            Nosys,
-            Parked,
-        }
-
         let uaddr = (atom as *const AtomicU32) as usize as u64;
-        let outcome = crate::rt::with_runtime(|rt| {
+        let parked_ok = crate::rt::with_vcore_sys(|sys, vc| {
             if atom.load(Ordering::Acquire) != expected {
-                return SubmitOutcome::Done;
+                return true;
             }
-            let ud = rt.alloc_ud();
-            if rt
-                .sys
-                .push_sqe(sqe_futex_wait(uaddr, expected, timeout_ns, ud))
-                .is_err()
-            {
-                return SubmitOutcome::Nosys;
-            }
-            if rt.sys.submit() < 0 {
-                return SubmitOutcome::Nosys;
-            }
-            let mut matched = None;
-            let mut popped = false;
-            while let Some(cqe) = rt.sys.pop_cqe() {
-                popped = true;
-                if cqe.user_data == ud {
-                    matched = Some(cqe);
-                    break;
-                }
-            }
-            if popped {
-                rt.sys.commit_cq();
-            }
-            match matched {
-                Some(cqe) if cqe.result == errno::ERR_NOSYS => SubmitOutcome::Nosys,
-                Some(_) => SubmitOutcome::Done,
-                None => SubmitOutcome::Parked,
+            let _ = sys.drain_cq(|_| {});
+            let ud = vc.alloc_ud();
+            match sys.submit_sync(sqe_futex_wait(uaddr, expected, timeout_ns, ud)) {
+                Ok(cqe) if cqe.result == errno::ERR_NOSYS => false,
+                Ok(_) => true,
+                Err(_) => false,
             }
         });
 
-        match outcome {
-            Some(SubmitOutcome::Done) => {}
-            Some(SubmitOutcome::Nosys) | None => {
-                let _ = ring_enter(enter_flags::YIELD, 0, 0);
-            }
-            Some(SubmitOutcome::Parked) => {
-                // Park OUTSIDE `GLOBAL_RT` so another VCore can acquire `GLOBAL_RT` to call `futex_wake`.
-                if atom.load(Ordering::Acquire) == expected {
-                    let now = crate::std_mod::time::now_ns();
-                    let cap_ns = if timeout_ns > 0 {
-                        timeout_ns.min(FUTEX_PARK_SAFETY_NS)
-                    } else {
-                        FUTEX_PARK_SAFETY_NS
-                    };
-                    let deadline = if now > 0 {
-                        now.saturating_add(cap_ns)
-                    } else {
-                        0
-                    };
-                    let _ = ring_enter(enter_flags::WAIT, 1, deadline);
-                }
-                let _ = crate::rt::with_runtime(|rt| {
-                    let _ = rt.sys.drain_cq(|_| {});
-                });
-            }
+        if parked_ok != Some(true) {
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
         }
     }
 
@@ -108,15 +57,16 @@ pub(crate) fn futex_wait(atom: &AtomicU32, expected: u32, timeout_ns: u64) {
     }
 }
 
-/// Wake up to `count` VCores parked on `atom` via `OP_FUTEX(WAKE)`.
+/// Wake up to `count` VCores parked on `atom` via `OP_FUTEX(WAKE)` on the calling VCore's own
+/// hardware-TLS `SystemRing` (zero `GLOBAL_RT` lock).
 #[inline]
 pub(crate) fn futex_wake(atom: &AtomicU32, count: u32) -> u32 {
     #[cfg(target_os = "none")]
     {
         let uaddr = (atom as *const AtomicU32) as usize as u64;
-        crate::rt::with_runtime(|rt| {
-            let ud = rt.alloc_ud();
-            match rt.sys.submit_sync(cairn_rt::sqe_futex_wake(uaddr, count, ud)) {
+        crate::rt::with_vcore_sys(|sys, vc| {
+            let ud = vc.alloc_ud();
+            match sys.submit_sync(cairn_rt::sqe_futex_wake(uaddr, count, ud)) {
                 Ok(cqe) if cqe.result > 0 => cqe.result as u32,
                 _ => 0,
             }

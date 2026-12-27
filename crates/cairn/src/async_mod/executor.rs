@@ -13,7 +13,10 @@ use cairn_abi::{CapId, errno};
 use cairn_svc::{LifecycleMailbox, NetReadinessPage, lifecycle_flag};
 
 use crate::error::{Error, Result};
-use crate::rt::{MAX_VCORE_SLOTS, current_vcore_slot, lifecycle_mailbox, net_readiness};
+use crate::rt::{
+    MAX_VCORE_SLOTS, current_vcore_slot, has_vcore_local, lifecycle_mailbox, net_readiness,
+    vcore_monotonic_ns_syscall, vcore_sleep_ns, with_vcore_sys,
+};
 
 /// Default `OP_WAIT_ANY` park horizon when waiting on capability events with no active timers.
 const DEFAULT_PARK_TIMEOUT_NS: u64 = 5_000_000; // 5 ms
@@ -319,29 +322,11 @@ impl GlobalExecutor {
     }
 }
 
-static EXECUTORS: [GlobalExecutor; MAX_VCORE_SLOTS] = [
-    GlobalExecutor::new(),
-    GlobalExecutor::new(),
-    GlobalExecutor::new(),
-    GlobalExecutor::new(),
-    GlobalExecutor::new(),
-    GlobalExecutor::new(),
-    GlobalExecutor::new(),
-    GlobalExecutor::new(),
-];
+static EXECUTORS: [GlobalExecutor; MAX_VCORE_SLOTS] = [const { GlobalExecutor::new() }; MAX_VCORE_SLOTS];
 
 /// Serializes `block_on` sessions per VCore slot (allowing multiple VCores to run independent
 /// `block_on` event loops simultaneously while catching accidental nested `block_on` on one VCore).
-static BLOCK_ON_ACTIVE: [AtomicBool; MAX_VCORE_SLOTS] = [
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-];
+static BLOCK_ON_ACTIVE: [AtomicBool; MAX_VCORE_SLOTS] = [const { AtomicBool::new(false) }; MAX_VCORE_SLOTS];
 
 fn with_executor_slot<R>(slot: usize, f: impl FnOnce(&mut Executor) -> R) -> R {
     let g = &EXECUTORS[slot.min(MAX_VCORE_SLOTS - 1)];
@@ -371,7 +356,7 @@ pub(super) fn with_executor<R>(f: impl FnOnce(&mut Executor) -> R) -> R {
 
 #[inline]
 fn has_live_runtime() -> bool {
-    crate::rt::with_runtime(|_| ()).is_some()
+    has_vcore_local()
 }
 
 /// Returns current monotonic time in nanoseconds (live Ring-0 vDSO/syscall clock inside a Cairn
@@ -381,8 +366,8 @@ pub(super) fn current_time_ns() -> u64 {
     if let Some(now) = crate::rt::read_vdso_mono_ns() {
         return now;
     }
-    if let Some(now) = crate::rt::with_runtime(|rt| rt.monotonic_ns()) {
-        now
+    if has_vcore_local() {
+        vcore_monotonic_ns_syscall()
     } else {
         with_executor(|exec| exec.sim_now_ns)
     }
@@ -397,6 +382,10 @@ fn wake_encoded(token: usize) {
     let slot = (token >> 56) & 0xFF;
     let id = TaskId(token & 0x00FF_FFFF_FFFF_FFFF);
     with_executor_slot(slot, |exec| exec.enqueue(id));
+    #[cfg(target_os = "none")]
+    if slot != current_vcore_slot() && has_vcore_local() {
+        crate::rt::wake_vcore(slot);
+    }
 }
 
 const TASK_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
@@ -537,42 +526,20 @@ fn park_until_event() {
             }
         }
 
-        // In multi-VCore domains (any spawned worker VCore active), never hold `GLOBAL_RT`
-        // across a blocking `OP_WAIT_ANY` sleep (which would stall a sibling VCore trying to
-        // ring `net-svc`'s doorbell via `OnDemandSysRing`). Yield lock-free outside `GLOBAL_RT`.
-        let slot = current_vcore_slot();
-        if (slot > 0 || crate::rt::has_active_worker_vcores()) && user_cap_count == 0 {
-            #[cfg(target_os = "none")]
-            {
-                let _ = cairn_rt::ring_enter(cairn_abi::enter_flags::YIELD, 0, 0);
-            }
-            if let Some(mb) = active_mb {
-                let ready_lc = with_executor(|exec| exec.take_ready_lifecycle_wakers(mb));
-                for w in ready_lc {
-                    w.wake();
-                }
-            }
-            let after = current_time_ns();
-            if let Some(page) = armed_net_page {
-                let ready = with_executor(|exec| exec.take_ready_net_wakers(page, after));
-                for w in ready {
-                    w.wake();
-                }
-            }
-            let expired_after = with_executor(|exec| exec.take_expired_timer_wakers(after));
-            for w in expired_after {
-                w.wake();
-            }
+        // Clear edge-triggered ActiveBitmap bits on THIS VCore's dedicated ring BEFORE Dekker
+        // checking ready tasks, `LifecycleMailbox`, and arming `NetReadinessPage` so any
+        // subsequent doorbell or `OP_VCORE_WAKE` transitions 0 -> 1 and wakes `OP_WAIT_ANY`
+        // instantaneously — with zero `GLOBAL_RT` contention!
+        let _ = with_vcore_sys(|sys, vc| {
+            vc.drain_active_bitmap();
+            let _ = sys.drain_cq(|_| {});
+        });
+
+        // Dekker check on our own ready_queue: if a sibling VCore enqueued a task and called
+        // `OP_VCORE_WAKE` before we cleared ActiveBitmap, poll immediately without parking.
+        if with_executor(|exec| !exec.ready_queue.is_empty()) {
             return;
         }
-
-        // Clear edge-triggered ActiveBitmap bits BEFORE Dekker checking `LifecycleMailbox` and
-        // arming `NetReadinessPage` so any subsequent supervisor or `net-svc` doorbell transitions
-        // 0 -> 1 and wakes `OP_WAIT_ANY` instantaneously.
-        let _ = crate::rt::with_runtime(|rt| {
-            rt.drain_active_bitmap();
-            let _ = rt.sys.drain_cq(|_| {});
-        });
 
         // Dekker check on `LifecycleMailbox` after draining ActiveBitmap: if the supervisor
         // posted a lifecycle event before we cleared ActiveBitmap, handle it without parking.
@@ -589,7 +556,7 @@ fn park_until_event() {
         }
 
         // Dekker arm on shared `NetReadinessPage` before entering Ring-0 `OP_WAIT_ANY`:
-        // ensures `net-svc` rings our doorbell on any subsequent packet or loopback write.
+        // ensures `net-svc` rings our VCore-targeted doorbell on any subsequent packet or write.
         if let Some(page) = armed_net_page {
             page.arm_wait();
             let ready = with_executor(|exec| exec.take_ready_net_wakers(page, now));
@@ -616,14 +583,11 @@ fn park_until_event() {
         if has_more_caps {
             timeout_ns = timeout_ns.min(CAP_ROTATE_TIMEOUT_NS);
         }
-        if crate::rt::has_active_worker_vcores() {
-            timeout_ns = timeout_ns.min(200_000);
-        }
 
-        let wait_res = crate::rt::with_runtime(|rt| {
-            let ud = rt.alloc_ud();
-            let res = rt.sys.wait_any(caps, timeout_ns, ud);
-            rt.drain_active_bitmap();
+        let wait_res = with_vcore_sys(|sys, vc| {
+            let ud = vc.alloc_ud();
+            let res = sys.wait_any(caps, timeout_ns, ud);
+            vc.drain_active_bitmap();
             res
         });
 
@@ -695,21 +659,25 @@ fn park_until_event() {
 
         // If `OP_WAIT_ANY` returned early on a self-ring event with no registered cap/net/lifecycle
         // waiters and the next timer hasn't arrived yet, park via Ring-0's tickless deadline sleep.
-        // Never use `rt.sleep_ns` while `has_net_wait` or `has_lifecycle_wait` is active, as
-        // `sleep_ns` drains ActiveBitmap without re-checking readiness/mailbox state.
-        if !woke_any_event && !has_net_wait && !has_lifecycle_wait {
+        // Never use `vcore_sleep_ns` while `has_net_wait` or `has_lifecycle_wait` is active, as
+        // `vcore_sleep_ns` drains ActiveBitmap without re-checking readiness/mailbox state.
+        if !woke_any_event
+            && !has_net_wait
+            && !has_lifecycle_wait
+            && with_executor(|exec| exec.ready_queue.is_empty())
+        {
             if let Some(deadline) = next_deadline
                 && after < deadline
             {
                 let rem = deadline.saturating_sub(after);
-                let _ = crate::rt::with_runtime(|rt| rt.sleep_ns(rem));
+                vcore_sleep_ns(rem);
                 let now2 = current_time_ns();
                 let expired2 = with_executor(|exec| exec.take_expired_timer_wakers(now2));
                 for w in expired2 {
                     w.wake();
                 }
             } else if user_cap_count == 0 {
-                let _ = crate::rt::with_runtime(|rt| rt.sleep_ns(1_000_000));
+                vcore_sleep_ns(1_000_000);
             }
         }
         return;

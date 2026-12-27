@@ -96,6 +96,7 @@ pub mod opcode {
     pub const OP_RANDOM: u16 = 0x0039;
     pub const OP_CLOCK_VDSO_MAP: u16 = 0x003A;
     pub const OP_FUTEX: u16 = 0x003B;
+    pub const OP_DOORBELL_BIND_VCORE: u16 = 0x003C;
 
     // Domain & VCore lifecycle
     pub const OP_DOMAIN_CREATE: u16 = 0x0040;
@@ -103,6 +104,9 @@ pub mod opcode {
     pub const OP_VCORE_START: u16 = 0x0042;
     pub const OP_VCORE_STOP: u16 = 0x0043;
     pub const OP_DOMAIN_SPAWN_ELF: u16 = 0x0044;
+    pub const OP_VCORE_EXIT: u16 = 0x0045;
+    pub const OP_VCORE_SET_TLS: u16 = 0x0046;
+    pub const OP_VCORE_WAKE: u16 = 0x0047;
 
     // Hardware, IRQ & IOMMU DMA
     pub const OP_IOMMU_MAP: u16 = 0x0050;
@@ -295,6 +299,10 @@ mod tests {
     fn wait_any_opcode_value() {
         assert_eq!(opcode::OP_WAIT_ANY, 0x0038);
         assert_ne!(opcode::OP_WAIT_ANY, opcode::OP_SQPOLL_ENABLE);
+        assert_eq!(opcode::OP_DOORBELL_BIND_VCORE, 0x003C);
+        assert_eq!(opcode::OP_VCORE_EXIT, 0x0045);
+        assert_eq!(opcode::OP_VCORE_SET_TLS, 0x0046);
+        assert_eq!(opcode::OP_VCORE_WAKE, 0x0047);
     }
 
     #[test]

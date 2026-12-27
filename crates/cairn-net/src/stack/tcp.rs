@@ -1098,10 +1098,48 @@ impl<D: NetDevice> NetStack<D> {
     }
 
     /// Registers `port` to passively accept incoming TCP connections.
+    ///
+    /// Calling `tcp_listen` repeatedly for an already-listening port is cleanly idempotent,
+    /// allowing multiple worker channels to subscribe to the same port (`SO_REUSEPORT` style).
     pub fn tcp_listen(&mut self, port: u16) {
         if !self.tcp_listeners.contains(&port) {
             self.tcp_listeners.push(port);
         }
+    }
+
+    /// Stops passively listening for new incoming TCP connections on `port`.
+    ///
+    /// Existing established connections on `port` remain unaffected until explicitly closed.
+    pub fn tcp_unlisten(&mut self, port: u16) {
+        self.tcp_listeners.retain(|&p| p != port);
+    }
+
+    /// Returns `true` if `port` is currently registered as a passive TCP listener.
+    #[inline]
+    pub fn tcp_is_listening(&self, port: u16) -> bool {
+        self.tcp_listeners.contains(&port)
+    }
+
+    /// Pops the next newly established incoming TCP connection from any listening port,
+    /// returning `(local_port, conn_id, peer_ip, peer_port)` and marking it accepted.
+    ///
+    /// Used by sharded multi-channel listeners (such as `net-svc`) to drain completed
+    /// handshakes once and route each connection to a single subscriber ring.
+    pub fn tcp_pop_accepted(&mut self) -> Option<(u16, usize, Ipv4Addr, u16)> {
+        while let Some((qport, id)) = self.tcp_accept_queue.pop_front() {
+            if let Some(conn) = self.tcp_conns.get_mut(id).and_then(|s| s.as_mut())
+                && !conn.accepted
+                && conn.local_port == qport
+                && matches!(conn.state, TcpState::Established | TcpState::CloseWait)
+            {
+                conn.accepted = true;
+                let peer_ip = conn.remote_ip;
+                let peer_port = conn.remote_port;
+                self.tcp_readiness_dirty = true;
+                return Some((qport, id, peer_ip, peer_port));
+            }
+        }
+        None
     }
 
     /// Accepts an established incoming TCP connection on `port`, returning its `conn_id`.

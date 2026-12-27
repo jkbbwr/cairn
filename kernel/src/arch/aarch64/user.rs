@@ -127,6 +127,19 @@ impl UserContext {
         self.x[0] = value as u64;
     }
 
+    /// Sets the hardware TLS base register (`TPIDR_EL0`) for this VCore.
+    #[inline]
+    pub fn set_tls(&mut self, tls_base: u64) {
+        self.tpidr_el0 = tls_base;
+    }
+
+    /// Sets secondary entry arguments (`x1`, `x2`) passed to a newly spawned VCore entry point.
+    #[inline]
+    pub fn set_extra_args(&mut self, arg1: u64, arg2: u64) {
+        self.x[1] = arg1;
+        self.x[2] = arg2;
+    }
+
     /// Returns the saved EL0 stack pointer (`SP_EL0`).
     #[inline]
     pub const fn sp(&self) -> u64 {

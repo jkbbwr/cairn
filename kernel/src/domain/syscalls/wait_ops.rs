@@ -41,7 +41,7 @@ impl KernelRuntime {
         }
     }
 
-    pub(super) fn op_watch_add(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+    pub(super) fn op_watch_add(&mut self, domain_idx: usize, vcore_idx: usize, sqe: Sqe) -> Cqe {
         let irq_cap = CapId(sqe.cap_or_grant);
         let watch_idx = sqe.args[0] as u32;
         if watch_idx >= (ACTIVE_BITMAP_WORDS as u32) * 64 {
@@ -62,6 +62,7 @@ impl KernelRuntime {
         self.irq_watches.push(IrqWatch {
             hw_irq,
             domain_id: dom_id,
+            vcore_idx: vcore_idx as u32,
             watch_idx,
             watch_gen,
             user_data: sqe.user_data,
@@ -104,7 +105,12 @@ impl KernelRuntime {
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 
-    fn is_wait_source_ready(&mut self, domain_idx: usize, source: WaitSource) -> bool {
+    fn is_wait_source_ready(
+        &mut self,
+        domain_idx: usize,
+        vcore_idx: usize,
+        source: WaitSource,
+    ) -> bool {
         let dom_id = self.domains[domain_idx].id;
         match source {
             WaitSource::None => false,
@@ -117,10 +123,16 @@ impl KernelRuntime {
                 IPC_STATE.lock().is_endpoint_ring_ready(ep_id, dom_id)
             }
             WaitSource::SystemRing => {
-                if self.domains[domain_idx].unread_cqes() > 0 {
+                if self.domains[domain_idx]
+                    .vcores
+                    .get(vcore_idx)
+                    .is_some_and(|vc| vc.unread_cqes() > 0)
+                {
                     return true;
                 }
-                self.domains[domain_idx].trust_tier <= TrustTier::System && self.poll_console_rx()
+                vcore_idx == 0
+                    && self.domains[domain_idx].trust_tier <= TrustTier::System
+                    && self.poll_console_rx()
             }
             WaitSource::SelfConsole => {
                 self.domains[domain_idx].trust_tier <= TrustTier::System && self.poll_console_rx()
@@ -177,10 +189,17 @@ impl KernelRuntime {
         }
     }
 
-    fn eval_wait_any_mask(&mut self, domain_idx: usize, sources: &[WaitSource; 3]) -> u32 {
+    fn eval_wait_any_mask(
+        &mut self,
+        domain_idx: usize,
+        vcore_idx: usize,
+        sources: &[WaitSource; 3],
+    ) -> u32 {
         let mut mask = 0u32;
         for (i, &source) in sources.iter().enumerate() {
-            if source != WaitSource::None && self.is_wait_source_ready(domain_idx, source) {
+            if source != WaitSource::None
+                && self.is_wait_source_ready(domain_idx, vcore_idx, source)
+            {
                 mask |= 1u32 << i;
             }
         }
@@ -190,12 +209,13 @@ impl KernelRuntime {
         mask
     }
 
-    fn refresh_domain_wait_any_dag(&mut self, domain_idx: usize) {
+    pub(in crate::domain) fn refresh_domain_wait_any_dag(&mut self, domain_idx: usize) {
         let dom_id = self.domains[domain_idx].id;
         let caller_tier = self.domains[domain_idx].trust_tier;
         let next_target = self.domains[domain_idx]
-            .pending_wait_any
+            .vcores
             .iter()
+            .flat_map(|vc| vc.pending_wait_any.iter())
             .flat_map(|w| w.sources.iter().copied())
             .find_map(|src| match src {
                 WaitSource::OtherDomain(tid) => self
@@ -216,16 +236,29 @@ impl KernelRuntime {
         }
     }
 
-    pub(in crate::domain) fn poll_domain_wait_any(&mut self, domain_idx: usize, now_ns: u64) -> bool {
-        if self.domains[domain_idx].is_dead() || self.domains[domain_idx].pending_wait_any.is_empty()
+    pub(in crate::domain) fn poll_vcore_wait_any(
+        &mut self,
+        domain_idx: usize,
+        vcore_idx: usize,
+        now_ns: u64,
+    ) -> bool {
+        if self.domains[domain_idx].is_dead()
+            || vcore_idx >= self.domains[domain_idx].vcores.len()
+            || self.domains[domain_idx].vcores[vcore_idx].state == VCoreState::Dead
+            || self.domains[domain_idx].vcores[vcore_idx]
+                .pending_wait_any
+                .is_empty()
         {
             return false;
         }
         let mut completed: Vec<Cqe> = Vec::new();
         let mut removed_domain_wait = false;
         let mut i = 0usize;
-        while i < self.domains[domain_idx].pending_wait_any.len() {
-            let wait = self.domains[domain_idx].pending_wait_any[i];
+        while i < self.domains[domain_idx].vcores[vcore_idx]
+            .pending_wait_any
+            .len()
+        {
+            let wait = self.domains[domain_idx].vcores[vcore_idx].pending_wait_any[i];
             let has_other_domain = wait
                 .sources
                 .iter()
@@ -242,7 +275,9 @@ impl KernelRuntime {
                 }
             }
             if let Some(e) = cap_err {
-                self.domains[domain_idx].pending_wait_any.remove(i);
+                self.domains[domain_idx].vcores[vcore_idx]
+                    .pending_wait_any
+                    .remove(i);
                 if has_other_domain {
                     removed_domain_wait = true;
                 }
@@ -250,9 +285,11 @@ impl KernelRuntime {
                 continue;
             }
 
-            let mask = self.eval_wait_any_mask(domain_idx, &wait.sources);
+            let mask = self.eval_wait_any_mask(domain_idx, vcore_idx, &wait.sources);
             if mask != 0 {
-                self.domains[domain_idx].pending_wait_any.remove(i);
+                self.domains[domain_idx].vcores[vcore_idx]
+                    .pending_wait_any
+                    .remove(i);
                 if has_other_domain {
                     removed_domain_wait = true;
                 }
@@ -260,7 +297,9 @@ impl KernelRuntime {
                 continue;
             }
             if wait.deadline_ns > 0 && now_ns >= wait.deadline_ns {
-                self.domains[domain_idx].pending_wait_any.remove(i);
+                self.domains[domain_idx].vcores[vcore_idx]
+                    .pending_wait_any
+                    .remove(i);
                 if has_other_domain {
                     removed_domain_wait = true;
                 }
@@ -274,7 +313,22 @@ impl KernelRuntime {
         }
         let woke = !completed.is_empty();
         for cqe in completed {
-            self.push_system_cqe_inner(domain_idx, cqe);
+            self.push_system_cqe_vcore_inner(domain_idx, vcore_idx, cqe);
+        }
+        woke
+    }
+
+    pub(in crate::domain) fn poll_domain_wait_any(&mut self, domain_idx: usize, now_ns: u64) -> bool {
+        if self.domains[domain_idx].is_dead() || !self.domains[domain_idx].has_any_pending_wait_any()
+        {
+            return false;
+        }
+        let mut woke = false;
+        let vcount = self.domains[domain_idx].vcores.len();
+        for vidx in 0..vcount {
+            if self.poll_vcore_wait_any(domain_idx, vidx, now_ns) {
+                woke = true;
+            }
         }
         woke
     }
@@ -283,7 +337,7 @@ impl KernelRuntime {
         if !self
             .domains
             .iter()
-            .any(|d| !d.is_dead() && !d.pending_wait_any.is_empty())
+            .any(|d| !d.is_dead() && d.has_any_pending_wait_any())
         {
             return false;
         }
@@ -297,7 +351,12 @@ impl KernelRuntime {
         woke
     }
 
-    pub(super) fn op_wait_any(&mut self, domain_idx: usize, sqe: Sqe) -> Option<Cqe> {
+    pub(super) fn op_wait_any(
+        &mut self,
+        domain_idx: usize,
+        vcore_idx: usize,
+        sqe: Sqe,
+    ) -> Option<Cqe> {
         let timeout_ns = sqe.args[3];
         let dom_id = self.domains[domain_idx].id;
         let mut caps = [CapId::INVALID; 3];
@@ -400,14 +459,18 @@ impl KernelRuntime {
         }
 
         // Immediate non-blocking readiness check.
-        let mask = self.eval_wait_any_mask(domain_idx, &sources);
+        let mask = self.eval_wait_any_mask(domain_idx, vcore_idx, &sources);
         if mask != 0 {
             return Some(Cqe::simple(sqe.user_data, mask as i64, 0));
         }
         if timeout_ns == 0 {
             return Some(Cqe::simple(sqe.user_data, errno::ERR_AGAIN, 0));
         }
-        if self.domains[domain_idx].pending_wait_any.len() >= MAX_PENDING_WAIT_ANY {
+        if self.domains[domain_idx].vcores[vcore_idx]
+            .pending_wait_any
+            .len()
+            >= MAX_PENDING_WAIT_ANY
+        {
             return Some(Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0));
         }
 
@@ -463,27 +526,29 @@ impl KernelRuntime {
                         );
                         if vid != dom_id {
                             // Abort any pending OP_WAIT_ANY waiting on another domain in victim.
-                            let mut aborted_cqes: Vec<Cqe> = Vec::new();
-                            let mut wi = 0usize;
-                            while wi < self.domains[vidx].pending_wait_any.len() {
-                                let w = self.domains[vidx].pending_wait_any[wi];
-                                if w.sources
-                                    .iter()
-                                    .any(|s| matches!(s, WaitSource::OtherDomain(_)))
-                                {
-                                    self.domains[vidx].pending_wait_any.remove(wi);
-                                    aborted_cqes.push(Cqe::simple(
-                                        w.user_data,
-                                        errno::ERR_DEADLOCK,
-                                        0,
-                                    ));
-                                } else {
-                                    wi += 1;
+                            let mut aborted_cqes: Vec<(usize, Cqe)> = Vec::new();
+                            let vcount = self.domains[vidx].vcores.len();
+                            for vi in 0..vcount {
+                                let mut wi = 0usize;
+                                while wi < self.domains[vidx].vcores[vi].pending_wait_any.len() {
+                                    let w = self.domains[vidx].vcores[vi].pending_wait_any[wi];
+                                    if w.sources
+                                        .iter()
+                                        .any(|s| matches!(s, WaitSource::OtherDomain(_)))
+                                    {
+                                        self.domains[vidx].vcores[vi].pending_wait_any.remove(wi);
+                                        aborted_cqes.push((
+                                            vi,
+                                            Cqe::simple(w.user_data, errno::ERR_DEADLOCK, 0),
+                                        ));
+                                    } else {
+                                        wi += 1;
+                                    }
                                 }
                             }
                             if !aborted_cqes.is_empty() {
-                                for cqe in aborted_cqes {
-                                    self.push_system_cqe(vidx, cqe);
+                                for (vi, cqe) in aborted_cqes {
+                                    self.push_system_cqe_vcore(vidx, vi, cqe);
                                 }
                             } else {
                                 let mut woke = false;
@@ -526,22 +591,30 @@ impl KernelRuntime {
         }
 
         let deadline_ns = crate::arch::monotonic_ns().saturating_add(timeout_ns);
-        self.domains[domain_idx].pending_wait_any.push(PendingWaitAny {
-            user_data: sqe.user_data,
-            caps,
-            sources,
-            deadline_ns,
-        });
+        self.domains[domain_idx].vcores[vcore_idx]
+            .pending_wait_any
+            .push(PendingWaitAny {
+                user_data: sqe.user_data,
+                caps,
+                sources,
+                deadline_ns,
+            });
         None
     }
 
-    pub(super) fn op_timer_arm(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+    pub(super) fn op_timer_arm(
+        &mut self,
+        domain_idx: usize,
+        vcore_idx: usize,
+        sqe: Sqe,
+    ) -> Cqe {
         let deadline = if sqe.flags == 1 {
             crate::arch::monotonic_ns().saturating_add(sqe.args[0])
         } else {
             sqe.args[0]
         };
-        self.domains[domain_idx].timer_deadline_ns = Some((deadline, sqe.user_data));
+        self.domains[domain_idx].vcores[vcore_idx].timer_deadline_ns =
+            Some((deadline, sqe.user_data));
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 
@@ -613,28 +686,26 @@ impl KernelRuntime {
                         }
                     }
                 }
-                let me = crate::arch::current_cpu().cpu_id;
-                let mut woke_any_vcore = false;
                 for w in woken_waiters {
-                    // Push CQE directly onto `sys_consumer` (active inside `drain_system_sq`,
-                    // which flushes CQ right after draining).
-                    let _ = self.domains[domain_idx]
-                        .sys_consumer
-                        .push_cqe(Cqe::simple(w.user_data, errno::OK, 0));
-                    if w.vcore_idx < self.domains[domain_idx].vcores.len() {
-                        let vc = &mut self.domains[domain_idx].vcores[w.vcore_idx];
-                        if matches!(vc.state, VCoreState::Parked { .. }) {
-                            vc.state = VCoreState::Runnable;
-                            let pref = vc.last_cpu;
-                            woke_any_vcore = true;
-                            wake_idle_scheduler_core_prefer(me, pref);
-                        }
+                    if w.vcore_idx >= self.domains[domain_idx].vcores.len()
+                        || self.domains[domain_idx].vcores[w.vcore_idx].state == VCoreState::Dead
+                    {
+                        continue;
                     }
-                }
-                if woke_any_vcore {
-                    self.sync_domain_meta(domain_idx);
-                } else if woken > 0 {
-                    let _ = self.wake_domain_parked_vcores(domain_idx);
+                    let cqe = Cqe::simple(w.user_data, errno::OK, 0);
+                    if w.vcore_idx == vcore_idx {
+                        // Self-wake inside the active `drain_system_sq` batch.
+                        if let Some(sr) = self.domains[domain_idx].vcores[vcore_idx]
+                            .sys_ring
+                            .as_mut()
+                        {
+                            let _ = sr.consumer.push_cqe(cqe);
+                        }
+                    } else {
+                        // Deliver completion directly to `w.vcore_idx`'s own SystemRing and
+                        // wake ONLY `w.vcore_idx` (preferring its last CPU).
+                        self.push_system_cqe_vcore_inner(domain_idx, w.vcore_idx, cqe);
+                    }
                 }
                 Some(Cqe::simple(sqe.user_data, woken as i64, 0))
             }
@@ -665,7 +736,15 @@ impl KernelRuntime {
             return false;
         }
         for w in expired {
-            self.push_system_cqe_inner(domain_idx, Cqe::simple(w.user_data, errno::ERR_TIMEOUT, 0));
+            if w.vcore_idx < self.domains[domain_idx].vcores.len()
+                && self.domains[domain_idx].vcores[w.vcore_idx].state != VCoreState::Dead
+            {
+                self.push_system_cqe_vcore_inner(
+                    domain_idx,
+                    w.vcore_idx,
+                    Cqe::simple(w.user_data, errno::ERR_TIMEOUT, 0),
+                );
+            }
         }
         true
     }

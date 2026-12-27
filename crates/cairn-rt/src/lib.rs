@@ -663,6 +663,81 @@ pub const fn sqe_futex_wake(uaddr: u64, count: u32, user_data: u64) -> Sqe {
     }
 }
 
+/// Builds an `OP_DOORBELL_BIND_VCORE` SQE routing incoming doorbell notifications associated
+/// with `doorbell_cap` to `target_vcore_idx` (or `u32::MAX` to target the calling VCore).
+#[inline]
+pub const fn sqe_doorbell_bind_vcore(
+    doorbell_cap: CapId,
+    target_vcore_idx: u32,
+    user_data: u64,
+) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_DOORBELL_BIND_VCORE,
+        flags: 0,
+        cap_or_grant: doorbell_cap.raw(),
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [target_vcore_idx as u64, 0, 0, 0],
+    }
+}
+
+/// Builds an `OP_VCORE_EXIT` SQE cleanly terminating the calling VCore without returning to userspace.
+#[inline]
+pub const fn sqe_vcore_exit(user_data: u64) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_VCORE_EXIT,
+        flags: 0,
+        cap_or_grant: 0,
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [0; 4],
+    }
+}
+
+/// Builds an `OP_VCORE_SET_TLS` SQE updating the calling VCore's hardware TLS base register
+/// (`TPIDR_EL0` on `aarch64`, `IA32_FS_BASE` on `x86_64`, `tp` on `riscv64`).
+#[inline]
+pub const fn sqe_vcore_set_tls(tls_base: u64, user_data: u64) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_VCORE_SET_TLS,
+        flags: 0,
+        cap_or_grant: 0,
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [tls_base, 0, 0, 0],
+    }
+}
+
+/// Builds an `OP_VCORE_WAKE` SQE waking sibling `target_vcore_idx` within `CapId::SELF_DOMAIN`
+/// out of `ring_enter(WAIT)` or `OP_WAIT_ANY(SELF_SYSTEM_RING)`.
+#[inline]
+pub const fn sqe_vcore_wake(target_vcore_idx: u32, user_data: u64) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_VCORE_WAKE,
+        flags: 0,
+        cap_or_grant: CapId::SELF_DOMAIN.raw(),
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [target_vcore_idx as u64, 0, 0, 0],
+    }
+}
+
 /// Extracts the non-zero escrow `grant_id` from a successful `OP_CAP_SEND` completion `Cqe`.
 #[inline]
 pub fn extract_grant_id(cqe: &Cqe) -> Result<u32, i64> {
@@ -991,5 +1066,30 @@ mod tests {
         assert_eq!(fk.flags, 0);
         assert_eq!(fk.user_data, 105);
         assert_eq!(fk.args, [0x1000_2000, futex_op::WAKE, 1, 0]);
+    }
+
+    #[test]
+    fn per_vcore_sqe_builders() {
+        let bind = sqe_doorbell_bind_vcore(CapId(22), 3, 201);
+        assert_eq!(bind.opcode, opcode::OP_DOORBELL_BIND_VCORE);
+        assert_eq!(bind.cap_or_grant, 22);
+        assert_eq!(bind.user_data, 201);
+        assert_eq!(bind.args, [3, 0, 0, 0]);
+
+        let exit = sqe_vcore_exit(202);
+        assert_eq!(exit.opcode, opcode::OP_VCORE_EXIT);
+        assert_eq!(exit.user_data, 202);
+        assert_eq!(exit.args, [0, 0, 0, 0]);
+
+        let tls = sqe_vcore_set_tls(0x1000_4080, 203);
+        assert_eq!(tls.opcode, opcode::OP_VCORE_SET_TLS);
+        assert_eq!(tls.user_data, 203);
+        assert_eq!(tls.args, [0x1000_4080, 0, 0, 0]);
+
+        let wake = sqe_vcore_wake(5, 204);
+        assert_eq!(wake.opcode, opcode::OP_VCORE_WAKE);
+        assert_eq!(wake.cap_or_grant, CapId::SELF_DOMAIN.raw());
+        assert_eq!(wake.user_data, 204);
+        assert_eq!(wake.args, [5, 0, 0, 0]);
     }
 }

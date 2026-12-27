@@ -66,7 +66,7 @@ pub(super) const AUTO_VA_BASE: u64 = 0x0000_0001_0000_0000;
 pub(super) const AUTO_VA_LIMIT: u64 = 0x0000_0008_0000_0000;
 /// Upper bound on tracked auto-allocated VMA intervals per domain.
 const MAX_AUTO_VMAS: usize = 4096;
-/// Upper bound on concurrent pending `OP_WAIT_ANY` operations per domain.
+/// Upper bound on concurrent pending `OP_WAIT_ANY` operations per VCore.
 const MAX_PENDING_WAIT_ANY: usize = 8;
 /// Upper bound on registered demand-zero anonymous VA ranges per domain.
 pub(super) const MAX_ANON_RANGES: usize = 64;
@@ -75,8 +75,11 @@ pub(super) const MAX_FUTEX_WAITERS: usize = 64;
 /// Upper bound on buffered console RX bytes for lossless `OP_WAIT_ANY` readiness polling.
 const MAX_CONSOLE_RX_BUF: usize = 1024;
 
-/// Maximum VCores permitted per Domain (`vcores[0]` primary + up to 15 secondary VCores).
-const MAX_VCORES_PER_DOMAIN: usize = 16;
+/// Maximum VCores permitted per Domain (`vcores[0]` primary + up to 31 secondary VCores).
+const MAX_VCORES_PER_DOMAIN: usize = 32;
+
+/// Reserved `ActiveBitmap` watch index used by `OP_VCORE_WAKE` for cross-VCore wakeups.
+pub(super) const VCORE_WAKE_WATCH_IDX: u32 = 63;
 
 /// Default escrow grant TTL (30 seconds) when caller passes `args[3] == 0` to `OP_CAP_SEND`.
 const DEFAULT_ESCROW_TTL_NS: u64 = 30_000_000_000;
@@ -269,9 +272,82 @@ struct StandaloneSlab {
 struct IrqWatch {
     hw_irq: u32,
     domain_id: u32,
+    vcore_idx: u32,
     watch_idx: u32,
     watch_gen: u64,
     user_data: u64,
+}
+
+/// Dedicated 3-page System SQ/CQ + ActiveBitmap region owned by a single VCore.
+pub(super) struct VCoreSysRing {
+    pub(super) base_va: u64,
+    pub(super) prod_pa: PhysAddr,
+    pub(super) cons_pa: PhysAddr,
+    pub(super) bitmap_pa: PhysAddr,
+    pub(super) consumer: RingConsumer,
+}
+
+impl VCoreSysRing {
+    pub(super) fn new(
+        base_va: u64,
+        prod_pa: PhysAddr,
+        cons_pa: PhysAddr,
+        bitmap_pa: PhysAddr,
+    ) -> Self {
+        let consumer = Self::build_consumer(prod_pa, cons_pa);
+        Self {
+            base_va,
+            prod_pa,
+            cons_pa,
+            bitmap_pa,
+            consumer,
+        }
+    }
+
+    fn build_consumer(prod_pa: PhysAddr, cons_pa: PhysAddr) -> RingConsumer {
+        let sys_prod_ptr =
+            NonNull::new(frame::phys_to_virt(prod_pa) as *mut ProducerControl).unwrap();
+        let sys_cons_ptr =
+            NonNull::new(frame::phys_to_virt(cons_pa) as *mut ConsumerControl).unwrap();
+        let sys_sq_ptr =
+            NonNull::new(unsafe { frame::phys_to_virt(prod_pa).add(64) } as *mut Sqe).unwrap();
+        let sys_cq_ptr =
+            NonNull::new(unsafe { frame::phys_to_virt(cons_pa).add(64) } as *mut Cqe).unwrap();
+        unsafe {
+            RingConsumer::new(
+                sys_prod_ptr,
+                sys_cons_ptr,
+                sys_sq_ptr,
+                SYS_SQ_LEN,
+                sys_cq_ptr,
+                SYS_CQ_LEN,
+            )
+        }
+    }
+
+    #[inline]
+    pub(super) fn active_bitmap(&self) -> &'static ActiveBitmap {
+        unsafe { &*(frame::phys_to_virt(self.bitmap_pa) as *const ActiveBitmap) }
+    }
+
+    #[inline]
+    pub(super) fn unread_cqes(&self) -> u32 {
+        let p = unsafe { &*(frame::phys_to_virt(self.prod_pa) as *const ProducerControl) };
+        let c = unsafe { &*(frame::phys_to_virt(self.cons_pa) as *const ConsumerControl) };
+        let tail = c.cq_tail.load(Ordering::Acquire);
+        let head = p.cq_head.load(Ordering::Acquire);
+        tail.wrapping_sub(head)
+    }
+
+    #[inline]
+    pub(super) fn rebuild_consumer(&mut self) {
+        self.consumer = Self::build_consumer(self.prod_pa, self.cons_pa);
+    }
+
+    #[inline]
+    pub(super) fn owns_frame(&self, pa: PhysAddr) -> bool {
+        self.prod_pa == pa || self.cons_pa == pa || self.bitmap_pa == pa
+    }
 }
 
 struct VCoreSlot {
@@ -279,10 +355,32 @@ struct VCoreSlot {
     state: VCoreState,
     running_on: Option<u32>,
     last_cpu: Option<u32>,
+    cap_revoked: bool,
+    sys_ring: Option<VCoreSysRing>,
+    pending_wait_any: Vec<PendingWaitAny>,
+    timer_deadline_ns: Option<(u64, u64)>,
+}
+
+impl VCoreSlot {
+    #[inline]
+    pub(super) fn active_bitmap(&self) -> Option<&'static ActiveBitmap> {
+        self.sys_ring.as_ref().map(|sr| sr.active_bitmap())
+    }
+
+    #[inline]
+    pub(super) fn unread_cqes(&self) -> u32 {
+        self.sys_ring.as_ref().map_or(0, |sr| sr.unread_cqes())
+    }
+
+    #[inline]
+    pub(super) fn owns_frame(&self, pa: PhysAddr) -> bool {
+        self.sys_ring.as_ref().is_some_and(|sr| sr.owns_frame(pa))
+    }
 }
 
 struct DoorbellTarget {
     target_domain_id: u32,
+    target_vcore: u32,
     watch_idx: u32,
     watch_gen: u64,
     pending_signals: u64,
@@ -506,15 +604,11 @@ struct Domain {
     boot_module_frames: Vec<PhysAddr>,
     boot_pa: PhysAddr,
     page_tables_freed: bool,
-    sys_prod_pa: PhysAddr,
-    sys_cons_pa: PhysAddr,
-    bitmap_pa: PhysAddr,
     telemetry_pa: PhysAddr,
     flight_pa: PhysAddr,
     observer_maps: Vec<(u32, u64)>,
     slab_pa: PhysAddr,
     slab_meta: BufferSlabMeta,
-    sys_consumer: RingConsumer,
     sqpoll_enabled: bool,
     last_nop_user_data: u64,
     entry_va: u64,
@@ -526,10 +620,8 @@ struct Domain {
     pager_cookie: u64,
     syscall_trap_supervisor: Option<usize>,
     syscall_trap_frame_pa: u64,
-    timer_deadline_ns: Option<(u64, u64)>,
     stack_top_va: u64,
     vma: VmaAllocator,
-    pending_wait_any: Vec<PendingWaitAny>,
     futex_waiters: Vec<FutexWaiter>,
 }
 
@@ -553,6 +645,7 @@ impl Domain {
     pub(super) fn free_auto_va(&mut self, va: u64, len: u64) {
         self.vma.free_auto_va(va, len);
     }
+
     #[inline]
     fn is_dead(&self) -> bool {
         self.vcores.iter().all(|v| v.state == VCoreState::Dead)
@@ -563,25 +656,22 @@ impl Domain {
         self.vcores.iter().any(|v| v.running_on.is_some())
     }
 
+    /// Resolves a target `vcore_idx` to a live VCore with a `VCoreSysRing`, falling back to `0`.
     #[inline]
-    fn wake_parked_vcores(&mut self) -> (bool, Option<u32>) {
-        let mut woke = false;
-        let mut pref_cpu = None;
-        for vc in &mut self.vcores {
-            if matches!(vc.state, VCoreState::Parked { .. }) {
-                vc.state = VCoreState::Runnable;
-                if pref_cpu.is_none() {
-                    pref_cpu = vc.last_cpu;
-                }
-                woke = true;
-            }
+    pub(super) fn resolve_live_vcore(&self, target_vcore: usize) -> usize {
+        if target_vcore < self.vcores.len()
+            && self.vcores[target_vcore].state != VCoreState::Dead
+            && self.vcores[target_vcore].sys_ring.is_some()
+        {
+            target_vcore
+        } else {
+            0
         }
-        (woke, pref_cpu)
     }
 
     #[inline]
-    fn active_bitmap(&self) -> &'static ActiveBitmap {
-        unsafe { &*(frame::phys_to_virt(self.bitmap_pa) as *const ActiveBitmap) }
+    pub(super) fn has_any_pending_wait_any(&self) -> bool {
+        self.vcores.iter().any(|vc| !vc.pending_wait_any.is_empty())
     }
 
     #[inline]
@@ -592,38 +682,6 @@ impl Domain {
     #[inline]
     fn flight_page(&self) -> &'static FlightRecorderPage {
         unsafe { &*(frame::phys_to_virt(self.flight_pa) as *const FlightRecorderPage) }
-    }
-
-    #[inline]
-    fn unread_cqes(&self) -> u32 {
-        let p = unsafe { &*(frame::phys_to_virt(self.sys_prod_pa) as *const ProducerControl) };
-        let c = unsafe { &*(frame::phys_to_virt(self.sys_cons_pa) as *const ConsumerControl) };
-        let tail = c.cq_tail.load(Ordering::Acquire);
-        let head = p.cq_head.load(Ordering::Acquire);
-        tail.wrapping_sub(head)
-    }
-
-    fn rebuild_sys_consumer(&mut self) {
-        let sys_prod_ptr =
-            NonNull::new(frame::phys_to_virt(self.sys_prod_pa) as *mut ProducerControl).unwrap();
-        let sys_cons_ptr =
-            NonNull::new(frame::phys_to_virt(self.sys_cons_pa) as *mut ConsumerControl).unwrap();
-        let sys_sq_ptr =
-            NonNull::new(unsafe { frame::phys_to_virt(self.sys_prod_pa).add(64) } as *mut Sqe)
-                .unwrap();
-        let sys_cq_ptr =
-            NonNull::new(unsafe { frame::phys_to_virt(self.sys_cons_pa).add(64) } as *mut Cqe)
-                .unwrap();
-        self.sys_consumer = unsafe {
-            RingConsumer::new(
-                sys_prod_ptr,
-                sys_cons_ptr,
-                sys_sq_ptr,
-                SYS_SQ_LEN,
-                sys_cq_ptr,
-                SYS_CQ_LEN,
-            )
-        };
     }
 
     fn inspect_state(&self) -> i64 {
@@ -736,14 +794,97 @@ impl KernelRuntime {
         }
     }
 
+    /// Wakes ONLY `vcores[vcore_idx]` if it is currently `Parked`, preferring its `last_cpu`.
     #[inline]
-    pub(super) fn wake_domain_parked_vcores(&mut self, target_idx: usize) -> bool {
-        let (woke, pref_cpu) = self.domains[target_idx].wake_parked_vcores();
-        if woke {
-            self.sync_domain_meta(target_idx);
-            wake_idle_scheduler_core_prefer(crate::arch::current_cpu().cpu_id, pref_cpu);
+    pub(super) fn wake_vcore_if_parked(&mut self, target_idx: usize, vcore_idx: usize) -> bool {
+        let pref_cpu = match self.domains[target_idx].vcores.get_mut(vcore_idx) {
+            Some(vc) if matches!(vc.state, VCoreState::Parked { .. }) => {
+                vc.state = VCoreState::Runnable;
+                vc.last_cpu
+            }
+            _ => return false,
+        };
+        self.sync_domain_meta(target_idx);
+        wake_idle_scheduler_core_prefer(crate::arch::current_cpu().cpu_id, pref_cpu);
+        true
+    }
+
+    /// Reclaims a secondary VCore's dedicated 3-page `SystemRing` + `ActiveBitmap` region
+    /// (unmapping from `VSpace`, freeing auto-VA, shooting down TLB, retiring frames via QSBR,
+    /// and refunding its 3-page quota charge). Safe to call multiple times (idempotent).
+    pub(super) fn reclaim_vcore_sysring(&mut self, dom_idx: usize, vcore_idx: usize) {
+        if vcore_idx == 0 || vcore_idx >= self.domains[dom_idx].vcores.len() {
+            return;
         }
-        woke
+        let Some(sr) = self.domains[dom_idx].vcores[vcore_idx].sys_ring.take() else {
+            return;
+        };
+        let qid = self.domains[dom_idx].quota_id;
+        if !self.domains[dom_idx].page_tables_freed {
+            let asid = self.domains[dom_idx].vspace.asid();
+            self.domains[dom_idx].vspace.unmap_range(sr.base_va, 3);
+            self.domains[dom_idx].free_auto_va(sr.base_va, (3 * PAGE_SIZE) as u64);
+            crate::arch::tlb_shootdown_asid(asid);
+        }
+        self.qsbr.retire(RetiredItem::QuarantinedFrame {
+            phys: sr.prod_pa.0,
+            pages: 1,
+        });
+        self.qsbr.retire(RetiredItem::QuarantinedFrame {
+            phys: sr.cons_pa.0,
+            pages: 1,
+        });
+        self.qsbr.retire(RetiredItem::QuarantinedFrame {
+            phys: sr.bitmap_pa.0,
+            pages: 1,
+        });
+        self.quotas.refund(qid, (3 * PAGE_SIZE) as u64);
+        self.sync_domain_quota_telemetry(dom_idx);
+        self.advance_qsbr_epoch();
+        self.sync_remote_quiescent_states();
+        self.drain_qsbr_reclaimable();
+    }
+
+    /// Marks `vcores[vcore_idx]` dead, clears its pending waits/timers/futexes, IPIs any
+    /// running CPU, and immediately reclaims its secondary `sys_ring` if not currently running.
+    pub(super) fn kill_vcore(&mut self, tidx: usize, vidx: usize, cap_revoked: bool) {
+        if vidx >= self.domains[tidx].vcores.len() {
+            return;
+        }
+        let me_cpu = crate::arch::current_cpu().cpu_id;
+        let had_other_domain_wait = self.domains[tidx].vcores[vidx]
+            .pending_wait_any
+            .iter()
+            .any(|w| w.sources.iter().any(|s| matches!(s, WaitSource::OtherDomain(_))));
+        let running_on = {
+            let vc = &mut self.domains[tidx].vcores[vidx];
+            vc.state = VCoreState::Dead;
+            if cap_revoked {
+                vc.cap_revoked = true;
+            }
+            vc.pending_wait_any.clear();
+            vc.timer_deadline_ns = None;
+            vc.running_on
+        };
+        self.domains[tidx]
+            .futex_waiters
+            .retain(|w| w.vcore_idx != vidx);
+        if had_other_domain_wait {
+            self.refresh_domain_wait_any_dag(tidx);
+        }
+        if let Some(cpu) = running_on {
+            if (cpu as usize) < MAX_CPUS {
+                CORE_STATES[cpu as usize]
+                    .need_resched
+                    .store(true, Ordering::Release);
+            }
+            if cpu != me_cpu {
+                crate::arch::send_ipi(cpu);
+            }
+        } else if vidx >= 1 {
+            self.reclaim_vcore_sysring(tidx, vidx);
+        }
+        self.sync_domain_meta(tidx);
     }
 
     /// Publishes lock-free scheduling hints (`GLOBAL_RUNNABLE_COUNT`,
@@ -771,27 +912,28 @@ impl KernelRuntime {
             if dom.is_dead() {
                 continue;
             }
-            if let Some((dl, _)) = dom.timer_deadline_ns {
-                earliest_deadline = earliest_deadline.min(dl);
-            }
-            for w in &dom.pending_wait_any {
-                if w.deadline_ns > 0 {
-                    earliest_deadline = earliest_deadline.min(w.deadline_ns);
-                }
-                if dom.trust_tier <= TrustTier::System
-                    && w.sources
-                        .iter()
-                        .any(|s| matches!(s, WaitSource::SelfConsole | WaitSource::SystemRing))
-                {
-                    has_console_waiters = true;
-                }
-            }
             for fw in &dom.futex_waiters {
                 if fw.deadline_ns > 0 {
                     earliest_deadline = earliest_deadline.min(fw.deadline_ns);
                 }
             }
-            for vc in &dom.vcores {
+            for (vidx, vc) in dom.vcores.iter().enumerate() {
+                if let Some((dl, _)) = vc.timer_deadline_ns {
+                    earliest_deadline = earliest_deadline.min(dl);
+                }
+                for w in &vc.pending_wait_any {
+                    if w.deadline_ns > 0 {
+                        earliest_deadline = earliest_deadline.min(w.deadline_ns);
+                    }
+                    if vidx == 0
+                        && dom.trust_tier <= TrustTier::System
+                        && w.sources
+                            .iter()
+                            .any(|s| matches!(s, WaitSource::SelfConsole | WaitSource::SystemRing))
+                    {
+                        has_console_waiters = true;
+                    }
+                }
                 match vc.state {
                     VCoreState::Runnable if vc.running_on.is_none() => {
                         global_runnable = global_runnable.saturating_add(1);
@@ -858,7 +1000,10 @@ impl KernelRuntime {
             return true;
         }
         if self.domains.iter().any(|d| {
-            !d.is_dead() && (d.owned_frames.contains(&pa) || d.boot_module_frames.contains(&pa))
+            !d.is_dead()
+                && (d.owned_frames.contains(&pa)
+                    || d.boot_module_frames.contains(&pa)
+                    || d.vcores.iter().skip(1).any(|vc| vc.owns_frame(pa)))
         }) {
             return true;
         }
@@ -1021,6 +1166,24 @@ impl KernelRuntime {
 
         crate::arch::tlb_shootdown_all();
         self.domains[didx].vspace.free_page_tables();
+        let mut secondary_ring_pages: usize = 0;
+        for vc in self.domains[didx].vcores.iter_mut().skip(1) {
+            if let Some(sr) = vc.sys_ring.take() {
+                self.qsbr.retire(RetiredItem::QuarantinedFrame {
+                    phys: sr.prod_pa.0,
+                    pages: 1,
+                });
+                self.qsbr.retire(RetiredItem::QuarantinedFrame {
+                    phys: sr.cons_pa.0,
+                    pages: 1,
+                });
+                self.qsbr.retire(RetiredItem::QuarantinedFrame {
+                    phys: sr.bitmap_pa.0,
+                    pages: 1,
+                });
+                secondary_ring_pages += 3;
+            }
+        }
         let frames: Vec<PhysAddr> = self.domains[didx].owned_frames.drain(..).collect();
         for pa in frames {
             self.qsbr
@@ -1047,6 +1210,9 @@ impl KernelRuntime {
                     self.quotas.refund(qid, used);
                 }
             }
+        } else if secondary_ring_pages > 0 {
+            self.quotas
+                .refund(qid, (secondary_ring_pages * PAGE_SIZE) as u64);
         }
 
         self.advance_qsbr_epoch();
@@ -1059,8 +1225,11 @@ impl KernelRuntime {
         let me = crate::arch::current_cpu().cpu_id;
         let was_sqpoll = self.domains[didx].sqpoll_enabled;
         self.domains[didx].sqpoll_enabled = false;
-        self.domains[didx].pending_wait_any.clear();
         self.domains[didx].futex_waiters.clear();
+        for vc in &mut self.domains[didx].vcores {
+            vc.pending_wait_any.clear();
+            vc.timer_deadline_ns = None;
+        }
         sqpoll::unregister_domain(did);
         if was_sqpoll {
             scheduler::on_sqpoll_domain_disabled();
@@ -1516,25 +1685,7 @@ impl KernelRuntime {
             return Err(e);
         }
 
-        let sys_prod_ptr =
-            NonNull::new(frame::phys_to_virt(sys_prod_pa) as *mut ProducerControl).unwrap();
-        let sys_cons_ptr =
-            NonNull::new(frame::phys_to_virt(sys_cons_pa) as *mut ConsumerControl).unwrap();
-        let sys_sq_ptr =
-            NonNull::new(unsafe { frame::phys_to_virt(sys_prod_pa).add(64) } as *mut Sqe).unwrap();
-        let sys_cq_ptr =
-            NonNull::new(unsafe { frame::phys_to_virt(sys_cons_pa).add(64) } as *mut Cqe).unwrap();
-        let sys_consumer = unsafe {
-            RingConsumer::new(
-                sys_prod_ptr,
-                sys_cons_ptr,
-                sys_sq_ptr,
-                SYS_SQ_LEN,
-                sys_cq_ptr,
-                SYS_CQ_LEN,
-            )
-        };
-
+        let vcore0_sys_ring = VCoreSysRing::new(SYS_PROD_VA, sys_prod_pa, sys_cons_pa, bitmap_pa);
         let ctx = UserContext::new(0, stack_top_va, USER_BOOTSTRAP_VA as u64);
         let idx = self.domains.len();
         self.domains.push(Domain {
@@ -1548,20 +1699,20 @@ impl KernelRuntime {
                 state: VCoreState::Created,
                 running_on: None,
                 last_cpu: None,
+                cap_revoked: false,
+                sys_ring: Some(vcore0_sys_ring),
+                pending_wait_any: Vec::new(),
+                timer_deadline_ns: None,
             }],
             owned_frames,
             boot_module_frames: Vec::new(),
             boot_pa,
             page_tables_freed: false,
-            sys_prod_pa,
-            sys_cons_pa,
-            bitmap_pa,
             telemetry_pa,
             flight_pa,
             observer_maps: Vec::new(),
             slab_pa,
             slab_meta,
-            sys_consumer,
             sqpoll_enabled: false,
             last_nop_user_data: 0,
             entry_va: 0,
@@ -1573,10 +1724,8 @@ impl KernelRuntime {
             pager_cookie: 0,
             syscall_trap_supervisor: None,
             syscall_trap_frame_pa: 0,
-            timer_deadline_ns: None,
             stack_top_va,
             vma: VmaAllocator::new(),
-            pending_wait_any: Vec::new(),
             futex_waiters: Vec::new(),
         });
         self.sync_domain_quota_telemetry(idx);

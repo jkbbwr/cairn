@@ -1,7 +1,6 @@
 //! Capability minting, revocation, closing, inspection, and memory quota splitting handlers.
 
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
 
 use cairn_abi::{
     CapId, Cqe, PAGE_SIZE, Sqe, cap_rights, cqe_flags, errno, flight_event, sqe_flags,
@@ -13,9 +12,8 @@ use cairn_core::flight::emit_flight;
 use cairn_core::qsbr::RetiredItem;
 use cairn_core::quota::QuotaId;
 
-use crate::arch::MAX_CPUS;
-use crate::domain::state::{CORE_STATES, IPC_STATE};
-use crate::domain::{KernelRuntime, VCoreState};
+use crate::domain::state::IPC_STATE;
+use crate::domain::KernelRuntime;
 
 impl KernelRuntime {
     pub(super) fn op_quota_split(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
@@ -197,7 +195,6 @@ impl KernelRuntime {
         }
 
         let caller_id = self.domains[domain_idx].id;
-        let me_cpu = crate::arch::current_cpu().cpu_id;
         for did in revoked_domains {
             if let Some(didx) = self.find_domain_idx(did) {
                 if did != caller_id {
@@ -210,18 +207,7 @@ impl KernelRuntime {
             let vidx = (vc_obj & 0xFFFF_FFFF) as usize;
             if let Some(didx) = self.find_domain_idx(target_did) {
                 if vidx < self.domains[didx].vcores.len() {
-                    self.domains[didx].vcores[vidx].state = VCoreState::Dead;
-                    if let Some(cpu) = self.domains[didx].vcores[vidx].running_on {
-                        if (cpu as usize) < MAX_CPUS {
-                            CORE_STATES[cpu as usize]
-                                .need_resched
-                                .store(true, Ordering::Release);
-                        }
-                        if cpu != me_cpu {
-                            crate::arch::send_ipi(cpu);
-                        }
-                    }
-                    self.sync_domain_meta(didx);
+                    self.kill_vcore(didx, vidx, true);
                 }
             }
         }
@@ -393,7 +379,7 @@ impl KernelRuntime {
                     let _ = self.cdt.close_node(CdtNodeId(removed.cdt_node));
                     self.qsbr.retire(RetiredItem::CdtNode(removed.cdt_node));
                 }
-                if !self.domains[domain_idx].pending_wait_any.is_empty() {
+                if self.domains[domain_idx].has_any_pending_wait_any() {
                     let _ = self.poll_domain_wait_any(domain_idx, crate::arch::monotonic_ns());
                 }
                 Cqe::simple(sqe.user_data, errno::OK, 0)

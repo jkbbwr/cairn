@@ -5,10 +5,10 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use cairn_abi::{CapId, PAGE_SIZE, Sqe, cap_rights, enter_flags, errno, opcode};
-use cairn_rt::ring_enter;
+use cairn_rt::{ring_enter, sqe_vcore_exit};
 
 use crate::error::{Error, Result};
-use crate::rt::{try_with_runtime, with_runtime};
+use crate::rt::{VCoreLocal, with_vcore_sys};
 use crate::std_mod::sync::{Mutex, futex_wait, futex_wake};
 
 /// Dedicated stack size per spawned VCore thread (64 KiB = 16 pages).
@@ -31,18 +31,17 @@ struct ReapTicket {
 static DETACHED_REAP_QUEUE: Mutex<Vec<Arc<ReapTicket>>> = Mutex::new(Vec::new());
 
 fn reclaim_vcore_resources(vcore_cap: CapId, stack_mem_cap: CapId, stack_va: u64) {
-    crate::rt::unregister_vcore_stack(stack_va as usize);
-    let _ = try_with_runtime(|rt| {
+    let _ = with_vcore_sys(|sys, vc| {
         if vcore_cap != CapId::INVALID {
-            let ud = rt.alloc_ud();
-            let _ = rt.sys.submit_sync(Sqe {
+            let ud = vc.alloc_ud();
+            let _ = sys.submit_sync(Sqe {
                 opcode: opcode::OP_VCORE_STOP,
                 cap_or_grant: vcore_cap.raw(),
                 user_data: ud,
                 ..Sqe::default()
             });
-            let ud = rt.alloc_ud();
-            let _ = rt.sys.submit_sync(Sqe {
+            let ud = vc.alloc_ud();
+            let _ = sys.submit_sync(Sqe {
                 opcode: opcode::OP_CAP_REVOKE,
                 cap_or_grant: vcore_cap.raw(),
                 user_data: ud,
@@ -50,8 +49,8 @@ fn reclaim_vcore_resources(vcore_cap: CapId, stack_mem_cap: CapId, stack_va: u64
             });
         }
         if stack_va != 0 {
-            let ud = rt.alloc_ud();
-            let _ = rt.sys.submit_sync(Sqe {
+            let ud = vc.alloc_ud();
+            let _ = sys.submit_sync(Sqe {
                 opcode: opcode::OP_MEM_UNMAP,
                 cap_or_grant: CapId::SELF_DOMAIN.raw(),
                 user_data: ud,
@@ -60,15 +59,14 @@ fn reclaim_vcore_resources(vcore_cap: CapId, stack_mem_cap: CapId, stack_va: u64
             });
         }
         if stack_mem_cap != CapId::INVALID {
-            let ud = rt.alloc_ud();
-            let _ = rt.sys.submit_sync(Sqe {
+            let ud = vc.alloc_ud();
+            let _ = sys.submit_sync(Sqe {
                 opcode: opcode::OP_CAP_REVOKE,
                 cap_or_grant: stack_mem_cap.raw(),
                 user_data: ud,
                 ..Sqe::default()
             });
         }
-        Ok(())
     });
 }
 
@@ -116,11 +114,23 @@ struct ThreadStart<F, T> {
     shared: Arc<ThreadShared<T>>,
 }
 
-extern "C" fn thread_trampoline<F, T>(arg0: usize) -> !
+extern "C" fn thread_trampoline<F, T>(
+    arg0: usize,
+    vcore_idx: usize,
+    sysring_base_va: usize,
+) -> !
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
+    // Initialize this VCore's dedicated hardware-TLS `VCoreLocal` (pointing to our own
+    // kernel-mapped SystemRing + ActiveBitmap) before running user code.
+    // SAFETY: Ring-0 pre-installed our `VCoreLocal` pointer in hardware TLS and passed
+    // our `vcore_idx` and 3-page `sysring_base_va` in `arg1`/`arg2`.
+    unsafe {
+        VCoreLocal::init_secondary(vcore_idx, sysring_base_va);
+    }
+
     // SAFETY: `spawn` allocated `ThreadStart` via `Box::into_raw` and passed it once in `arg0`.
     let start = unsafe { Box::from_raw(arg0 as *mut ThreadStart<F, T>) };
     let ThreadStart { func, shared } = *start;
@@ -165,6 +175,14 @@ where
             drop(shared);
             drop(ticket);
         }
+    }
+
+    // Free our heap-allocated `VCoreLocal` and cleanly exit this VCore via `OP_VCORE_EXIT`
+    // (kernel marks VCore Dead, reclaims our 3-page SystemRing/ActiveBitmap, and never returns).
+    // SAFETY: All thread work and shared handles are dropped; no further TLS accesses follow.
+    if let Some(mut sys) = unsafe { VCoreLocal::take_sys_and_free_secondary() } {
+        let _ = sys.push_sqe(sqe_vcore_exit(0));
+        let _ = sys.submit();
     }
 
     loop {
@@ -247,11 +265,10 @@ where
 {
     reap_detached_threads();
 
-    try_with_runtime(|rt| {
+    with_vcore_sys(|sys, vc| {
         // 1. Allocate 64 KiB (16 pages) backing memory billed to SELF_QUOTA.
-        let ud = rt.alloc_ud();
-        let alloc_cqe = rt
-            .sys
+        let ud = vc.alloc_ud();
+        let alloc_cqe = sys
             .submit_sync(Sqe {
                 opcode: opcode::OP_MEM_ALLOC,
                 cap_or_grant: CapId::SELF_QUOTA.raw(),
@@ -266,9 +283,8 @@ where
         let stack_mem_cap = CapId(alloc_cqe.result as u32);
 
         // 2. Map RW into SELF_DOMAIN using `va = 0` so Ring-0 auto-allocates a disjoint VMA.
-        let ud = rt.alloc_ud();
-        let map_res = rt
-            .sys
+        let ud = vc.alloc_ud();
+        let map_res = sys
             .submit_sync(Sqe {
                 opcode: opcode::OP_MEM_MAP,
                 cap_or_grant: stack_mem_cap.raw(),
@@ -285,8 +301,8 @@ where
         let stack_va = match map_res {
             Ok(cqe) if cqe.result >= 0 && cqe.aux64 != 0 => cqe.aux64,
             Ok(cqe) => {
-                let ud = rt.alloc_ud();
-                let _ = rt.sys.submit_sync(Sqe {
+                let ud = vc.alloc_ud();
+                let _ = sys.submit_sync(Sqe {
                     opcode: opcode::OP_CAP_REVOKE,
                     cap_or_grant: stack_mem_cap.raw(),
                     user_data: ud,
@@ -299,8 +315,8 @@ where
                 }));
             }
             Err(e) => {
-                let ud = rt.alloc_ud();
-                let _ = rt.sys.submit_sync(Sqe {
+                let ud = vc.alloc_ud();
+                let _ = sys.submit_sync(Sqe {
                     opcode: opcode::OP_CAP_REVOKE,
                     cap_or_grant: stack_mem_cap.raw(),
                     user_data: ud,
@@ -309,8 +325,6 @@ where
                 return Err(e);
             }
         };
-
-        let _ = crate::rt::register_vcore_stack(stack_va as usize, THREAD_STACK_BYTES as usize);
 
         let shared = Arc::new(ThreadShared {
             state: AtomicU32::new(STATE_RUNNING),
@@ -323,11 +337,12 @@ where
             func: f,
             shared: Arc::clone(&shared),
         }));
+        let vcore_local_ptr = VCoreLocal::alloc_placeholder();
 
-        // 3. Create & schedule the new VCore on SELF_DOMAIN with `start_ptr` in `arg0`.
-        let ud = rt.alloc_ud();
-        let vcore_res = rt
-            .sys
+        // 3. Create & schedule the new VCore on SELF_DOMAIN with `start_ptr` in `arg0`
+        //    and `vcore_local_ptr` installed directly into hardware TLS (`args[3]`).
+        let ud = vc.alloc_ud();
+        let vcore_res = sys
             .submit_sync(Sqe {
                 opcode: opcode::OP_VCORE_CREATE,
                 cap_or_grant: CapId::SELF_DOMAIN.raw(),
@@ -336,7 +351,7 @@ where
                     thread_trampoline::<F, T> as *const () as usize as u64,
                     stack_va.wrapping_add(THREAD_STACK_BYTES),
                     start_ptr as usize as u64,
-                    0,
+                    vcore_local_ptr as usize as u64,
                 ],
                 ..Sqe::default()
             })
@@ -345,20 +360,21 @@ where
         let vcore_cap = match vcore_res {
             Ok(cqe) if cqe.result >= 0 => CapId(cqe.result as u32),
             Ok(cqe) => {
-                // SAFETY: VCore creation failed so ownership of `start_ptr` never transferred.
+                // SAFETY: VCore creation failed so ownership never transferred.
                 unsafe {
+                    drop(Box::from_raw(vcore_local_ptr));
                     drop(Box::from_raw(start_ptr));
                 }
-                let ud = rt.alloc_ud();
-                let _ = rt.sys.submit_sync(Sqe {
+                let ud = vc.alloc_ud();
+                let _ = sys.submit_sync(Sqe {
                     opcode: opcode::OP_MEM_UNMAP,
                     cap_or_grant: CapId::SELF_DOMAIN.raw(),
                     user_data: ud,
                     args: [stack_va, THREAD_STACK_BYTES, 0, 0],
                     ..Sqe::default()
                 });
-                let ud = rt.alloc_ud();
-                let _ = rt.sys.submit_sync(Sqe {
+                let ud = vc.alloc_ud();
+                let _ = sys.submit_sync(Sqe {
                     opcode: opcode::OP_CAP_REVOKE,
                     cap_or_grant: stack_mem_cap.raw(),
                     user_data: ud,
@@ -367,20 +383,21 @@ where
                 return Err(Error::Errno(cqe.result));
             }
             Err(e) => {
-                // SAFETY: VCore creation failed so ownership of `start_ptr` never transferred.
+                // SAFETY: VCore creation failed so ownership never transferred.
                 unsafe {
+                    drop(Box::from_raw(vcore_local_ptr));
                     drop(Box::from_raw(start_ptr));
                 }
-                let ud = rt.alloc_ud();
-                let _ = rt.sys.submit_sync(Sqe {
+                let ud = vc.alloc_ud();
+                let _ = sys.submit_sync(Sqe {
                     opcode: opcode::OP_MEM_UNMAP,
                     cap_or_grant: CapId::SELF_DOMAIN.raw(),
                     user_data: ud,
                     args: [stack_va, THREAD_STACK_BYTES, 0, 0],
                     ..Sqe::default()
                 });
-                let ud = rt.alloc_ud();
-                let _ = rt.sys.submit_sync(Sqe {
+                let ud = vc.alloc_ud();
+                let _ = sys.submit_sync(Sqe {
                     opcode: opcode::OP_CAP_REVOKE,
                     cap_or_grant: stack_mem_cap.raw(),
                     user_data: ud,
@@ -400,6 +417,7 @@ where
             shared,
         })
     })
+    .unwrap_or(Err(Error::NotAvailable("cairn runtime")))
 }
 
 /// Cooperatively yield the calling VCore's remaining time slice to the Ring-0 scheduler.
@@ -410,9 +428,9 @@ pub fn yield_now() {
 
 /// Return the number of online CPU cores reported by Ring-0 (`OP_SYS_INFO(0)`), clamped to `>= 1`.
 pub fn available_parallelism() -> usize {
-    with_runtime(|rt| {
-        let ud = rt.alloc_ud();
-        match rt.sys.submit_sync(Sqe {
+    with_vcore_sys(|sys, vc| {
+        let ud = vc.alloc_ud();
+        match sys.submit_sync(Sqe {
             opcode: opcode::OP_SYS_INFO,
             user_data: ud,
             args: [0, 0, 0, 0],

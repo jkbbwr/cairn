@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use cairn_rt::sqe_random_inline;
 
-use crate::rt::with_runtime;
+use crate::rt::with_vcore_sys;
 
 static HOST_FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -24,11 +24,11 @@ pub fn fill_bytes(dst: &mut [u8]) {
         return;
     }
 
-    let filled_from_kernel = with_runtime(|rt| {
+    let filled_from_kernel = with_vcore_sys(|sys, vc| {
         let mut offset = 0usize;
         while offset < dst.len() {
-            let ud = rt.alloc_ud();
-            match rt.sys.submit_sync(sqe_random_inline(ud)) {
+            let ud = vc.alloc_ud();
+            match sys.submit_sync(sqe_random_inline(ud)) {
                 Ok(cqe) if cqe.result >= 0 => {
                     let word = cqe.aux64.to_le_bytes();
                     let take = (dst.len() - offset).min(8);

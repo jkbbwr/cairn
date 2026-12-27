@@ -28,29 +28,71 @@ use crate::arch::MAX_CPUS;
 
 impl KernelRuntime {
     pub(super) fn drain_system_sq(&mut self, domain_idx: usize, vcore_idx: usize) {
-        let was_sqpoll = self.domains[domain_idx].sqpoll_enabled;
+        if vcore_idx >= self.domains[domain_idx].vcores.len()
+            || self.domains[domain_idx].vcores[vcore_idx]
+                .sys_ring
+                .is_none()
+        {
+            return;
+        }
+        let was_sqpoll = vcore_idx == 0 && self.domains[domain_idx].sqpoll_enabled;
         let dom_id = self.domains[domain_idx].id;
         if was_sqpoll {
             // Pause secondary SQPOLL core and resync shadow counters before BSP drains.
             sqpoll::unregister_domain(dom_id);
-            self.domains[domain_idx].rebuild_sys_consumer();
+            if let Some(sr) = self.domains[domain_idx].vcores[0].sys_ring.as_mut() {
+                sr.rebuild_consumer();
+            }
         }
 
         let mut drained = false;
+        let mut exited_self = false;
         loop {
-            let sqe = match self.domains[domain_idx].sys_consumer.pop_sqe() {
+            let sqe = match self.domains[domain_idx].vcores[vcore_idx]
+                .sys_ring
+                .as_mut()
+                .and_then(|sr| sr.consumer.pop_sqe())
+            {
                 Some(s) => s,
                 None => break,
             };
             drained = true;
             let op = sqe.opcode;
             let ud = sqe.user_data;
+            if op == opcode::OP_VCORE_EXIT {
+                self.domains[domain_idx]
+                    .telemetry()
+                    .sqes_processed
+                    .fetch_add(1, Ordering::Relaxed);
+                if let Some(meta) = domain_meta(dom_id) {
+                    meta.sqes_processed.fetch_add(1, Ordering::Relaxed);
+                }
+                let ts = self.domain_timestamp_ns(domain_idx);
+                emit_flight(
+                    self.domains[domain_idx].flight_page(),
+                    ts,
+                    flight_event::SQE_EXEC,
+                    dom_id,
+                    op as u32,
+                    ud,
+                    0,
+                );
+                if let Some(sr) = self.domains[domain_idx].vcores[vcore_idx]
+                    .sys_ring
+                    .as_mut()
+                {
+                    sr.consumer.commit_sq();
+                }
+                self.op_vcore_exit(domain_idx, vcore_idx);
+                exited_self = true;
+                break;
+            }
             let maybe_cqe = if op == opcode::OP_WAIT_ANY {
-                self.op_wait_any(domain_idx, sqe)
+                self.op_wait_any(domain_idx, vcore_idx, sqe)
             } else if op == opcode::OP_FUTEX {
                 self.op_futex(domain_idx, vcore_idx, sqe)
             } else {
-                Some(self.execute_sqe(domain_idx, sqe))
+                Some(self.execute_sqe(domain_idx, vcore_idx, sqe))
             };
             self.domains[domain_idx]
                 .telemetry()
@@ -70,33 +112,48 @@ impl KernelRuntime {
                 maybe_cqe.map_or(0, |c| c.result as u64),
             );
             if let Some(cqe) = maybe_cqe {
-                let _ = self.domains[domain_idx].sys_consumer.push_cqe(cqe);
+                if let Some(sr) = self.domains[domain_idx].vcores[vcore_idx]
+                    .sys_ring
+                    .as_mut()
+                {
+                    let _ = sr.consumer.push_cqe(cqe);
+                }
             }
         }
-        if drained {
+        if drained && !exited_self {
             self.sync_domain_quota_telemetry(domain_idx);
-            self.domains[domain_idx].sys_consumer.commit_sq();
-            self.domains[domain_idx].sys_consumer.flush_cq();
+            if let Some(sr) = self.domains[domain_idx].vcores[vcore_idx]
+                .sys_ring
+                .as_mut()
+            {
+                sr.consumer.commit_sq();
+                sr.consumer.flush_cq();
+            }
         }
 
-        // Re-register with SQPOLL if still enabled and domain is alive.
-        if self.domains[domain_idx].sqpoll_enabled && !self.domains[domain_idx].is_dead() {
-            let prod_pa = self.domains[domain_idx].sys_prod_pa;
-            let cons_pa = self.domains[domain_idx].sys_cons_pa;
-            let prod_ptr = frame::phys_to_virt(prod_pa) as *const ProducerControl;
-            let cons_ptr = frame::phys_to_virt(cons_pa) as *mut ConsumerControl;
-            let sq_ptr = unsafe { frame::phys_to_virt(prod_pa).add(64) } as *const Sqe;
-            let cq_ptr = unsafe { frame::phys_to_virt(cons_pa).add(64) } as *mut Cqe;
-            let _ = unsafe {
-                sqpoll::register_ring(
-                    dom_id, prod_ptr, cons_ptr, sq_ptr, SYS_SQ_LEN, cq_ptr, SYS_CQ_LEN,
-                )
-            };
-            wake_sqpoll_core();
+        // Re-register VCore 0 with SQPOLL if still enabled and domain is alive.
+        if vcore_idx == 0
+            && self.domains[domain_idx].sqpoll_enabled
+            && !self.domains[domain_idx].is_dead()
+        {
+            if let Some(sr) = self.domains[domain_idx].vcores[0].sys_ring.as_ref() {
+                let prod_pa = sr.prod_pa;
+                let cons_pa = sr.cons_pa;
+                let prod_ptr = frame::phys_to_virt(prod_pa) as *const ProducerControl;
+                let cons_ptr = frame::phys_to_virt(cons_pa) as *mut ConsumerControl;
+                let sq_ptr = unsafe { frame::phys_to_virt(prod_pa).add(64) } as *const Sqe;
+                let cq_ptr = unsafe { frame::phys_to_virt(cons_pa).add(64) } as *mut Cqe;
+                let _ = unsafe {
+                    sqpoll::register_ring(
+                        dom_id, prod_ptr, cons_ptr, sq_ptr, SYS_SQ_LEN, cq_ptr, SYS_CQ_LEN,
+                    )
+                };
+                wake_sqpoll_core();
+            }
         }
     }
 
-    fn execute_sqe(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+    fn execute_sqe(&mut self, domain_idx: usize, vcore_idx: usize, sqe: Sqe) -> Cqe {
         match sqe.opcode {
             opcode::OP_NOP => {
                 self.domains[domain_idx].last_nop_user_data = sqe.user_data;
@@ -128,19 +185,24 @@ impl KernelRuntime {
             opcode::OP_CAP_SEND => self.op_cap_send(domain_idx, sqe),
             opcode::OP_CAP_RECV => self.op_cap_recv(domain_idx, sqe),
             opcode::OP_CAP_CANCEL_GRANT => self.op_cap_cancel_grant(domain_idx, sqe),
-            opcode::OP_RING_CREATE => self.op_ring_create(domain_idx, sqe),
+            opcode::OP_RING_CREATE => self.op_ring_create(domain_idx, vcore_idx, sqe),
             opcode::OP_DOORBELL_RING => self.op_doorbell_ring(domain_idx, sqe),
-            opcode::OP_DOORBELL_CREATE => self.op_doorbell_create(domain_idx, sqe),
+            opcode::OP_DOORBELL_CREATE => self.op_doorbell_create(domain_idx, vcore_idx, sqe),
+            opcode::OP_DOORBELL_BIND_VCORE => {
+                self.op_doorbell_bind_vcore(domain_idx, vcore_idx, sqe)
+            }
             opcode::OP_ENDPOINT_CREATE => self.op_endpoint_create(domain_idx, sqe),
-            opcode::OP_WATCH_ADD => self.op_watch_add(domain_idx, sqe),
+            opcode::OP_WATCH_ADD => self.op_watch_add(domain_idx, vcore_idx, sqe),
             opcode::OP_WATCH_DEL => self.op_watch_del(domain_idx, sqe),
-            opcode::OP_TIMER_ARM => self.op_timer_arm(domain_idx, sqe),
+            opcode::OP_TIMER_ARM => self.op_timer_arm(domain_idx, vcore_idx, sqe),
             opcode::OP_RANDOM => self.op_random(domain_idx, sqe),
             opcode::OP_CLOCK_VDSO_MAP => self.op_clock_vdso_map(domain_idx, sqe),
             opcode::OP_DOMAIN_CREATE => self.op_domain_create(domain_idx, sqe),
             opcode::OP_VCORE_CREATE => self.op_vcore_create(domain_idx, sqe),
             opcode::OP_VCORE_START => self.op_vcore_start(domain_idx, sqe),
             opcode::OP_VCORE_STOP => self.op_vcore_stop(domain_idx, sqe),
+            opcode::OP_VCORE_SET_TLS => self.op_vcore_set_tls(domain_idx, vcore_idx, sqe),
+            opcode::OP_VCORE_WAKE => self.op_vcore_wake(domain_idx, vcore_idx, sqe),
             opcode::OP_INSPECT => self.op_inspect(domain_idx, sqe),
             opcode::OP_CAP_INSPECT => self.op_cap_inspect(domain_idx, sqe),
             opcode::OP_SQPOLL_ENABLE => self.op_sqpoll_enable(domain_idx, sqe),

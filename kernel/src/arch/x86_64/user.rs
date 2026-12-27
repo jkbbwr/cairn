@@ -281,6 +281,19 @@ impl UserContext {
         self.rax = value as u64;
     }
 
+    /// Sets the hardware TLS base register (`IA32_FS_BASE`) for this VCore.
+    #[inline]
+    pub fn set_tls(&mut self, tls_base: u64) {
+        self.fs_base = tls_base;
+    }
+
+    /// Sets secondary entry arguments (`rsi`, `rdx`) passed to a newly spawned VCore entry point.
+    #[inline]
+    pub fn set_extra_args(&mut self, arg1: u64, arg2: u64) {
+        self.rsi = arg1;
+        self.rdx = arg2;
+    }
+
     /// Returns the saved Ring-3 stack pointer (`rsp`).
     #[inline]
     pub const fn sp(&self) -> u64 {

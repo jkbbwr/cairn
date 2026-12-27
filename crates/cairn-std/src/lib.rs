@@ -25,6 +25,7 @@
 #[cfg(test)]
 extern crate std;
 
+mod alloc_cache;
 pub mod alloc_heap;
 pub mod app;
 pub mod cap;
@@ -44,7 +45,10 @@ pub use cairn_abi::{
 };
 pub use cairn_rt::{InflightSlotSet, SlabView, SystemRing, UserBootstrap, ring_enter};
 
-pub use alloc_heap::DemandZeroHeap;
+pub use alloc_heap::{
+    DemandZeroHeap, MAX_CACHE_CLASS_SIZE, MAX_CACHE_SLOTS, NUM_CACHE_CLASSES,
+    set_contention_yield_fn, set_vcore_slot_fn,
+};
 pub use app::{App, Clock, ConsoleOut, Runtime, write_fmt_console};
 pub use cap::{
     BufferSlab, Cap, CapEndpoint, Domain, Doorbell, IommuDomain, MemoryQuota, PciDevice,

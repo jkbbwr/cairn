@@ -34,40 +34,65 @@ use super::{
 };
 
 impl KernelRuntime {
-    pub(super) fn push_system_cqe_inner(&mut self, target_idx: usize, cqe: Cqe) {
+    pub(super) fn push_system_cqe_vcore_inner(
+        &mut self,
+        target_idx: usize,
+        target_vcore: usize,
+        cqe: Cqe,
+    ) {
         if self.domains[target_idx].is_dead() {
             return;
         }
-        let was_sqpoll = self.domains[target_idx].sqpoll_enabled;
+        let vidx = self.domains[target_idx].resolve_live_vcore(target_vcore);
+        if self.domains[target_idx].vcores[vidx].sys_ring.is_none() {
+            return;
+        }
+        let was_sqpoll = vidx == 0 && self.domains[target_idx].sqpoll_enabled;
         let dom_id = self.domains[target_idx].id;
         if was_sqpoll {
             sqpoll::unregister_domain(dom_id);
-            self.domains[target_idx].rebuild_sys_consumer();
+            if let Some(sr) = self.domains[target_idx].vcores[0].sys_ring.as_mut() {
+                sr.rebuild_consumer();
+            }
         }
-        let _ = self.domains[target_idx].sys_consumer.push_cqe(cqe);
-        self.domains[target_idx].sys_consumer.flush_cq();
+        if let Some(sr) = self.domains[target_idx].vcores[vidx].sys_ring.as_mut() {
+            let _ = sr.consumer.push_cqe(cqe);
+            sr.consumer.flush_cq();
+        }
         if was_sqpoll && !self.domains[target_idx].is_dead() {
-            let prod_pa = self.domains[target_idx].sys_prod_pa;
-            let cons_pa = self.domains[target_idx].sys_cons_pa;
-            let prod_ptr = frame::phys_to_virt(prod_pa) as *const ProducerControl;
-            let cons_ptr = frame::phys_to_virt(cons_pa) as *mut ConsumerControl;
-            let sq_ptr = unsafe { frame::phys_to_virt(prod_pa).add(64) } as *const Sqe;
-            let cq_ptr = unsafe { frame::phys_to_virt(cons_pa).add(64) } as *mut Cqe;
-            let _ = unsafe {
-                sqpoll::register_ring(
-                    dom_id, prod_ptr, cons_ptr, sq_ptr, SYS_SQ_LEN, cq_ptr, SYS_CQ_LEN,
-                )
-            };
-            wake_sqpoll_core();
+            if let Some(sr) = self.domains[target_idx].vcores[0].sys_ring.as_ref() {
+                let prod_pa = sr.prod_pa;
+                let cons_pa = sr.cons_pa;
+                let prod_ptr = frame::phys_to_virt(prod_pa) as *const ProducerControl;
+                let cons_ptr = frame::phys_to_virt(cons_pa) as *mut ConsumerControl;
+                let sq_ptr = unsafe { frame::phys_to_virt(prod_pa).add(64) } as *const Sqe;
+                let cq_ptr = unsafe { frame::phys_to_virt(cons_pa).add(64) } as *mut Cqe;
+                let _ = unsafe {
+                    sqpoll::register_ring(
+                        dom_id, prod_ptr, cons_ptr, sq_ptr, SYS_SQ_LEN, cq_ptr, SYS_CQ_LEN,
+                    )
+                };
+                wake_sqpoll_core();
+            }
         }
-        let _ = self.wake_domain_parked_vcores(target_idx);
+        let _ = self.wake_vcore_if_parked(target_idx, vidx);
+    }
+
+    pub(super) fn push_system_cqe_vcore(
+        &mut self,
+        target_idx: usize,
+        target_vcore: usize,
+        cqe: Cqe,
+    ) {
+        let vidx = self.domains[target_idx].resolve_live_vcore(target_vcore);
+        self.push_system_cqe_vcore_inner(target_idx, vidx, cqe);
+        if !self.domains[target_idx].vcores[vidx].pending_wait_any.is_empty() {
+            let _ = self.poll_vcore_wait_any(target_idx, vidx, crate::arch::monotonic_ns());
+        }
     }
 
     pub(super) fn push_system_cqe(&mut self, target_idx: usize, cqe: Cqe) {
-        self.push_system_cqe_inner(target_idx, cqe);
-        if !self.domains[target_idx].pending_wait_any.is_empty() {
-            self.poll_domain_wait_any(target_idx, crate::arch::monotonic_ns());
-        }
+        self.push_system_cqe_vcore(target_idx, 0, cqe);
     }
 
     pub(super) fn insert_cap_at(
@@ -295,7 +320,7 @@ impl KernelRuntime {
         }
     }
 
-    pub(super) fn op_ring_create(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+    pub(super) fn op_ring_create(&mut self, domain_idx: usize, vcore_idx: usize, sqe: Sqe) -> Cqe {
         if self.domains[domain_idx].trust_tier > TrustTier::System {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
@@ -475,16 +500,19 @@ impl KernelRuntime {
         }
 
         let target_dom_id = self.domains[target_idx].id;
+        let initial_target_vcore = if target_child { 0 } else { vcore_idx as u32 };
         {
             let mut ipc = IPC_STATE.lock();
             if is_producer {
                 ipc.ipc_groups[gidx].producer_domain_id = Some(target_dom_id);
                 ipc.ipc_groups[gidx].producer_ring_va = base_va;
                 ipc.doorbells[db_to_prod].target_domain_id = target_dom_id;
+                ipc.doorbells[db_to_prod].target_vcore = initial_target_vcore;
             } else {
                 ipc.ipc_groups[gidx].consumer_domain_id = Some(target_dom_id);
                 ipc.ipc_groups[gidx].consumer_ring_va = base_va;
                 ipc.doorbells[db_to_cons].target_domain_id = target_dom_id;
+                ipc.doorbells[db_to_cons].target_vcore = initial_target_vcore;
             }
         }
         if tap.is_some() {
@@ -519,13 +547,18 @@ impl KernelRuntime {
             Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
             Err(e) => return Cqe::simple(sqe.user_data, e, 0),
         };
-        let (target_domain_id, watch_idx, watch_gen) = {
+        let (target_domain_id, target_vcore, watch_idx, watch_gen) = {
             let mut ipc = IPC_STATE.lock();
             let Some(target) = ipc.doorbells.get_mut(db_id) else {
                 return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
             };
             target.pending_signals = target.pending_signals.saturating_add(1);
-            (target.target_domain_id, target.watch_idx, target.watch_gen)
+            (
+                target.target_domain_id,
+                target.target_vcore,
+                target.watch_idx,
+                target.watch_gen,
+            )
         };
 
         if let Some(meta) = domain_meta(target_domain_id) {
@@ -534,14 +567,19 @@ impl KernelRuntime {
 
         if let Some(target_idx) = self.find_domain_idx(target_domain_id) {
             if !self.domains[target_idx].is_dead() {
-                let transitioned = self.domains[target_idx]
+                let vidx = self.domains[target_idx].resolve_live_vcore(target_vcore as usize);
+                let transitioned = self.domains[target_idx].vcores[vidx]
                     .active_bitmap()
-                    .mark_active(watch_idx as usize);
+                    .is_some_and(|bm| bm.mark_active(watch_idx as usize));
+                let has_wait_any = !self.domains[target_idx].vcores[vidx]
+                    .pending_wait_any
+                    .is_empty();
+                let has_cq_room = self.domains[target_idx].vcores[vidx]
+                    .sys_ring
+                    .as_mut()
+                    .is_some_and(|sr| sr.consumer.cq_free_slots() > RESERVED_CTRL_CQ_HEADROOM);
 
-                if transitioned
-                    && self.domains[target_idx].sys_consumer.cq_free_slots()
-                        > RESERVED_CTRL_CQ_HEADROOM
-                {
+                if (transitioned || has_wait_any) && has_cq_room {
                     let watch_cqe = Cqe::watch(
                         watch_idx as u64,
                         errno::OK,
@@ -549,9 +587,9 @@ impl KernelRuntime {
                         watch_idx / 64,
                         watch_gen,
                     );
-                    self.push_system_cqe(target_idx, watch_cqe);
+                    self.push_system_cqe_vcore(target_idx, vidx, watch_cqe);
                 } else {
-                    let _ = self.wake_domain_parked_vcores(target_idx);
+                    let _ = self.wake_vcore_if_parked(target_idx, vidx);
                 }
             }
         }
@@ -559,7 +597,81 @@ impl KernelRuntime {
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 
-    pub(super) fn op_doorbell_create(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+    pub(super) fn op_doorbell_bind_vcore(
+        &mut self,
+        domain_idx: usize,
+        vcore_idx: usize,
+        sqe: Sqe,
+    ) -> Cqe {
+        let cap_id = CapId(sqe.cap_or_grant);
+        let db_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(cap_id, cap_rights::SIGNAL)
+        {
+            Ok(e) if e.kind == CapKind::Doorbell => e.object_id as usize,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let requested_vcore = if sqe.args[0] == u32::MAX as u64 || sqe.args[0] == u64::MAX {
+            vcore_idx
+        } else {
+            sqe.args[0] as usize
+        };
+        if requested_vcore >= self.domains[domain_idx].vcores.len()
+            || self.domains[domain_idx].vcores[requested_vcore].state == super::VCoreState::Dead
+            || self.domains[domain_idx].vcores[requested_vcore]
+                .sys_ring
+                .is_none()
+        {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+
+        let dom_id = self.domains[domain_idx].id;
+        let mut ipc = IPC_STATE.lock();
+        let mut bound = false;
+        if let Some(target) = ipc.doorbells.get_mut(db_id) {
+            if target.target_domain_id == dom_id {
+                target.target_vcore = requested_vcore as u32;
+                bound = true;
+            }
+        }
+        // For paired IPC rings (e.g. `net-svc` <-> client), the caller holds the outgoing
+        // doorbell cap; locate the group's incoming doorbell targeting `dom_id` and bind it.
+        if !bound {
+            let incoming_db = ipc.ipc_groups.iter().find_map(|g| {
+                if g.db_to_consumer == db_id || g.db_to_producer == db_id {
+                    if g.producer_domain_id == Some(dom_id) {
+                        Some(g.db_to_producer)
+                    } else if g.consumer_domain_id == Some(dom_id) {
+                        Some(g.db_to_consumer)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            });
+            if let Some(in_idx) = incoming_db {
+                if let Some(target) = ipc.doorbells.get_mut(in_idx) {
+                    if target.target_domain_id == dom_id {
+                        target.target_vcore = requested_vcore as u32;
+                        bound = true;
+                    }
+                }
+            }
+        }
+        if !bound {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        Cqe::simple(sqe.user_data, requested_vcore as i64, 0)
+    }
+
+    pub(super) fn op_doorbell_create(
+        &mut self,
+        domain_idx: usize,
+        vcore_idx: usize,
+        sqe: Sqe,
+    ) -> Cqe {
         let target_dom_cap = CapId(sqe.cap_or_grant);
         let watch_idx = sqe.args[0] as u32;
         if watch_idx >= (ACTIVE_BITMAP_WORDS as u32) * 64 {
@@ -584,6 +696,13 @@ impl KernelRuntime {
         if self.domains[tidx].is_dead() {
             return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
         }
+        let target_vcore = if sqe.args[1] != 0 {
+            sqe.args[1] as u32
+        } else if tidx == domain_idx {
+            vcore_idx as u32
+        } else {
+            0
+        };
 
         let watch_gen = NEXT_WATCH_GEN.fetch_add(1, Ordering::Relaxed);
         let db_idx = {
@@ -591,6 +710,7 @@ impl KernelRuntime {
             let idx = ipc.doorbells.len();
             ipc.doorbells.push(DoorbellTarget {
                 target_domain_id: target_id,
+                target_vcore,
                 watch_idx,
                 watch_gen,
                 pending_signals: 0,

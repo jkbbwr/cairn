@@ -26,11 +26,12 @@ use cairn_rt::{
     errno, opcode, ring_enter, sqe_clock_vdso_map, sqe_flags,
 };
 use cairn_std::DemandZeroHeap;
+use cairn_svc::net::{ClientKey, NetAcceptRouter, PendingAccept};
 use cairn_svc::{
     DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, HTTP_FLAG_INSECURE, HTTP_FLAG_TLS,
     MAX_NET_CLIENTS, NET_CLIENT_IPC_GROUP_BASE, NET_CLIENT_SLAB_SLOT_SIZE, NET_INFO_SIZE,
-    NET_SVC_SHUTDOWN_MARKER, NetInfo, NetReadinessPage, RpcServer, SVC_OP_DESCRIBE, ServerAction,
-    TextWriter, UDP_RECV_HEADER_SIZE, UdpRecvHeader, net_op,
+    NET_READINESS_WORDS, NET_SVC_SHUTDOWN_MARKER, NetInfo, NetReadinessPage, RpcServer,
+    SVC_OP_DESCRIBE, ServerAction, TextWriter, UDP_RECV_HEADER_SIZE, UdpRecvHeader, net_op,
 };
 
 #[global_allocator]
@@ -262,36 +263,83 @@ impl NetClientSlot {
     }
 }
 
-fn publish_readiness_to_clients(
-    st: &mut NetState,
-    clients: &mut [Option<NetClientSlot>; MAX_NET_CLIENTS],
-    sys: &mut SystemRing,
-) {
+fn distribute_pending_accepts(st: &mut NetState) {
     let Some(net) = st.stack.as_mut() else {
         return;
     };
-    if !net.take_readiness_dirty() {
+    while let Some((port, conn_id, peer_ip, peer_port)) = net.tcp_pop_accepted() {
+        let pending = PendingAccept {
+            port,
+            conn_id,
+            peer_ip: peer_ip.octets(),
+            peer_port,
+        };
+        if st.router.distribute_accept(pending).is_none() {
+            // No active subscriber on this port; close immediately so no socket leaks.
+            let _ = net.tcp_close(conn_id);
+        }
+    }
+}
+
+fn sync_single_client_readiness(
+    st: &mut NetState,
+    slot_idx: usize,
+    client: &NetClientSlot,
+    global_rx: &[u64; NET_READINESS_WORDS],
+    sys: &mut SystemRing,
+    allow_wake: bool,
+) {
+    if let Some(page) = client.readiness()
+        && st.router.sync_client_readiness(
+            ClientKey::Direct(slot_idx),
+            global_rx,
+            page,
+            allow_wake,
+        )
+        && client.db_cap != CapId::INVALID
+    {
+        let _ = sys.submit_sync(Sqe {
+            opcode: opcode::OP_DOORBELL_RING,
+            cap_or_grant: client.db_cap.raw(),
+            user_data: bump_ud(&mut st.next_ud),
+            ..Sqe::default()
+        });
+    }
+}
+
+fn sync_readiness_pages(
+    st: &mut NetState,
+    clients: &mut [Option<NetClientSlot>; MAX_NET_CLIENTS],
+    active_client: Option<(usize, &NetClientSlot)>,
+    sys: &mut SystemRing,
+) {
+    distribute_pending_accepts(st);
+    let stack_dirty = st
+        .stack
+        .as_mut()
+        .is_some_and(NetStack::take_readiness_dirty);
+    let router_dirty = st.router.take_dirty();
+    if !stack_dirty && !router_dirty {
         return;
     }
-    let rx_words = *net.tcp_rx_ready_words();
-    let accept_pending = net.tcp_accept_pending();
-    for client in clients.iter().flatten() {
-        if let Some(page) = client.readiness()
-            && page.publish_and_needs_wake(&rx_words, accept_pending)
-            && client.db_cap != CapId::INVALID
-        {
-            let _ = sys.submit_sync(Sqe {
-                opcode: opcode::OP_DOORBELL_RING,
-                cap_or_grant: client.db_cap.raw(),
-                user_data: bump_ud(&mut st.next_ud),
-                ..Sqe::default()
-            });
+    let global_rx = st
+        .stack
+        .as_ref()
+        .map_or([0u64; NET_READINESS_WORDS], |net| *net.tcp_rx_ready_words());
+
+    if let Some((active_idx, active)) = active_client {
+        sync_single_client_readiness(st, active_idx, active, &global_rx, sys, false);
+    }
+    for (idx, slot) in clients.iter().enumerate() {
+        if let Some(client) = slot.as_ref() {
+            sync_single_client_readiness(st, idx, client, &global_rx, sys, true);
         }
     }
 }
 
 struct NetState {
     stack: Option<NetStack<VirtioNetDriver>>,
+    router: NetAcceptRouter,
     vdso_va: usize,
     next_ud: u64,
     domain_id: u32,
@@ -400,13 +448,11 @@ fn attach_direct_client(
         let va = base_va + 2 * PAGE_SIZE as u64 + ((slot_count - 1) as u64) * (actual_slot_size as u64);
         let page = unsafe { &*(va as *const NetReadinessPage) };
         page.init();
-        if let Some(net) = st.stack.as_ref() {
-            let _ = page.publish_and_needs_wake(net.tcp_rx_ready_words(), net.tcp_accept_pending());
-        }
         va
     } else {
         0
     };
+    st.router.reset_direct_client(slot_idx);
     let srv = RpcServer::new(peer, slab, db_cap, 1)
         .with_doorbell_tag(SYS_UD_DOORBELL_BASE | (((slot_idx as u64) + 1) << 40));
 
@@ -433,6 +479,18 @@ fn detach_direct_client(
     let Some(client) = clients[slot_idx].take() else {
         return errno::OK;
     };
+    let cleanup = st.router.detach_client(ClientKey::Direct(slot_idx));
+    if let Some(net) = st.stack.as_mut() {
+        for port in cleanup.empty_ports {
+            net.tcp_unlisten(port);
+            while let Some(cid) = net.tcp_accept(port) {
+                let _ = net.tcp_close(cid);
+            }
+        }
+        for cid in cleanup.orphaned_conns {
+            let _ = net.tcp_close(cid);
+        }
+    }
     let _ = client.group_id;
     let _ = sys.submit_sync(Sqe {
         opcode: opcode::OP_CAP_REVOKE,
@@ -448,6 +506,7 @@ fn detach_direct_client(
         args: [client.base_va, client.map_len, 0, 0],
         ..Sqe::default()
     });
+    sync_readiness_pages(st, clients, None, sys);
     errno::OK
 }
 
@@ -591,6 +650,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
 
     let mut state = NetState {
         stack,
+        router: NetAcceptRouter::new(),
         vdso_va,
         next_ud,
         domain_id: boot.domain_id,
@@ -608,8 +668,9 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         sys: &mut SystemRing,
         sqe: Sqe,
         err: i64,
-        is_supervisor: bool,
+        caller: ClientKey,
     ) -> ServerAction {
+        let is_supervisor = caller == ClientKey::Supervisor;
         sync_stack_clock(st, sys);
         let mut is_shutdown = false;
         let reply = match sqe.opcode {
@@ -919,9 +980,11 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 }
 
                 net_op::TCP_LISTEN => {
+                    let port = sqe.args[0] as u16;
                     let res = match st.stack.as_mut() {
                         Some(net) => {
-                            net.tcp_listen(sqe.args[0] as u16);
+                            net.tcp_listen(port);
+                            st.router.subscribe(port, caller);
                             errno::OK
                         }
                         None => errno::ERR_INVAL,
@@ -932,36 +995,52 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 net_op::TCP_ACCEPT => {
                     let port = sqe.args[0] as u16;
                     let max_polls = sqe.args[1] as usize;
-                    match st.stack.as_mut() {
-                        Some(net) => {
-                            let mut accepted = None;
+                    if st.stack.is_none() {
+                        Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                    } else {
+                        let mut accepted = st.router.pop_pending_accept(caller, port);
+                        if accepted.is_none() {
                             for attempt in 0..=max_polls {
-                                let _ = net.poll_drain(32);
-                                if let Some(cid) = net.tcp_accept(port) {
-                                    accepted = Some(cid);
+                                if let Some(net) = st.stack.as_mut() {
+                                    let _ = net.poll_drain(32);
+                                }
+                                distribute_pending_accepts(st);
+                                if let Some(acc) = st.router.pop_pending_accept(caller, port) {
+                                    accepted = Some(acc);
+                                    break;
+                                }
+                                // Fallback for unsubscribed callers when no subscriber owns `port`.
+                                if st.router.subscriber_count(port) == 0
+                                    && let Some(net) = st.stack.as_mut()
+                                    && let Some(cid) = net.tcp_accept(port)
+                                {
+                                    let (peer_ip, peer_port) = net
+                                        .tcp_peer_addr(cid)
+                                        .unwrap_or((Ipv4Addr::UNSPECIFIED, 0));
+                                    st.router.set_conn_owner(cid, caller);
+                                    accepted = Some(PendingAccept {
+                                        port,
+                                        conn_id: cid,
+                                        peer_ip: peer_ip.octets(),
+                                        peer_port,
+                                    });
                                     break;
                                 }
                                 if attempt < max_polls {
                                     yield_vcore();
                                 }
                             }
-                            match accepted {
-                                Some(cid) => {
-                                    let (peer_ip, peer_port) = net
-                                        .tcp_peer_addr(cid)
-                                        .unwrap_or((Ipv4Addr::UNSPECIFIED, 0));
-                                    Cqe {
-                                        user_data: sqe.user_data,
-                                        result: cid as i64,
-                                        flags: 0,
-                                        aux32: peer_port as u32,
-                                        aux64: peer_ip.to_u32() as u64,
-                                    }
-                                }
-                                None => Cqe::simple(sqe.user_data, errno::ERR_AGAIN, 0),
-                            }
                         }
-                        None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                        match accepted {
+                            Some(acc) => Cqe {
+                                user_data: sqe.user_data,
+                                result: acc.conn_id as i64,
+                                flags: 0,
+                                aux32: acc.peer_port as u32,
+                                aux64: u32::from_be_bytes(acc.peer_ip) as u64,
+                            },
+                            None => Cqe::simple(sqe.user_data, errno::ERR_AGAIN, 0),
+                        }
                     }
                 }
 
@@ -975,7 +1054,10 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     };
                     let res = match st.stack.as_mut() {
                         Some(net) => match net.tcp_connect(dst_ip, dst_port, polls, yield_vcore) {
-                            Ok(cid) => cid as i64,
+                            Ok(cid) => {
+                                st.router.set_conn_owner(cid, caller);
+                                cid as i64
+                            }
                             Err(e) => e,
                         },
                         None => errno::ERR_INVAL,
@@ -1073,7 +1155,10 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     let conn_id = sqe.args[0] as usize;
                     let res = match st.stack.as_mut() {
                         Some(net) => match net.tcp_close(conn_id) {
-                            Ok(()) => errno::OK,
+                            Ok(()) => {
+                                st.router.clear_conn_owner(conn_id);
+                                errno::OK
+                            }
                             Err(e) => e,
                         },
                         None => errno::ERR_INVAL,
@@ -1264,7 +1349,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 }
             }
         }
-        publish_readiness_to_clients(&mut state, &mut clients, &mut sys);
+        sync_readiness_pages(&mut state, &mut clients, None, &mut sys);
 
         let mut did_work = false;
 
@@ -1282,7 +1367,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     &mut sys,
                     sqe,
                     err,
-                    true,
+                    ClientKey::Supervisor,
                 ) {
                     ServerAction::Reply(cqe) => cqe,
                     ServerAction::Shutdown(cqe) => {
@@ -1319,42 +1404,22 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                         &mut sys,
                         sqe,
                         err,
-                        false,
+                        ClientKey::Direct(idx),
                     ) {
                         ServerAction::Reply(cqe) | ServerAction::Shutdown(cqe) => cqe,
                     };
                     client.server.push_cqe_retry(reply);
                 }
-                // Publish updated readiness bits BEFORE committing CQEs so clients observe
-                // fresh L1 readiness immediately upon receiving their CQE (zero stale bits).
-                if let Some(net) = state.stack.as_mut()
-                    && net.take_readiness_dirty()
-                {
-                    let rx_words = *net.tcp_rx_ready_words();
-                    let accept_pending = net.tcp_accept_pending();
-                    if let Some(page) = client.readiness() {
-                        let _ = page.publish_and_needs_wake(&rx_words, accept_pending);
-                    }
-                    for other in clients.iter().flatten() {
-                        if let Some(page) = other.readiness()
-                            && page.publish_and_needs_wake(&rx_words, accept_pending)
-                            && other.db_cap != CapId::INVALID
-                        {
-                            let _ = sys.submit_sync(Sqe {
-                                opcode: opcode::OP_DOORBELL_RING,
-                                cap_or_grant: other.db_cap.raw(),
-                                user_data: bump_ud(&mut state.next_ud),
-                                ..Sqe::default()
-                            });
-                        }
-                    }
-                }
+                // Publish isolated per-client readiness BEFORE committing CQEs so clients observe
+                // fresh L1 readiness immediately upon receiving their CQE (zero stale bits), and
+                // ring doorbells ONLY for sibling workers whose own queues/sockets became ready.
+                sync_readiness_pages(&mut state, &mut clients, Some((idx, &client)), &mut sys);
                 client.server.commit_and_notify(&mut sys);
             }
             clients[idx] = Some(client);
         }
 
-        publish_readiness_to_clients(&mut state, &mut clients, &mut sys);
+        sync_readiness_pages(&mut state, &mut clients, None, &mut sys);
 
         if did_work {
             continue;
@@ -1380,7 +1445,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             if (spin & 255) == 255 {
                 if let Some(net) = state.stack.as_mut() {
                     if net.poll_drain(32).unwrap_or(0) > 0 {
-                        publish_readiness_to_clients(&mut state, &mut clients, &mut sys);
+                        sync_readiness_pages(&mut state, &mut clients, None, &mut sys);
                         woke = true;
                         break;
                     }

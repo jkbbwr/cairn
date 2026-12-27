@@ -893,3 +893,71 @@ fn tcp_closed_and_time_wait_slots_are_reused_across_many_connections() {
         client.tcp_slot_count()
     );
 }
+
+#[test]
+fn tcp_listen_is_idempotent_and_pop_accepted_drains_multi_port_connections() {
+    let (dev_c, dev_s, _, _) = FaultyLoopbackDevice::pair(
+        [0x52, 0x54, 0x00, 0x99, 0x11, 0x01],
+        [0x52, 0x54, 0x00, 0x99, 0x11, 0x02],
+    );
+    let mut client = NetStack::new(dev_c, NetConfig::qemu_slirp());
+    let mut server = NetStack::new(
+        dev_s,
+        NetConfig {
+            ip: Ipv4Addr::QEMU_GATEWAY,
+            mask: Ipv4Addr::new(255, 255, 255, 0),
+            gateway: Ipv4Addr::QEMU_GATEWAY,
+        },
+    );
+
+    // Repeated tcp_listen calls on the same port must remain idempotent.
+    server.tcp_listen(8080);
+    server.tcp_listen(8080);
+    server.tcp_listen(8080);
+    server.tcp_listen(8443);
+    assert!(server.tcp_is_listening(8080));
+    assert!(server.tcp_is_listening(8443));
+    assert_eq!(server.tcp_listeners.iter().filter(|&&p| p == 8080).count(), 1);
+
+    let c1 = client
+        .tcp_connect(Ipv4Addr::QEMU_GATEWAY, 8080, 32, || {
+            let _ = server.poll_once();
+        })
+        .expect("connect 8080");
+    let c2 = client
+        .tcp_connect(Ipv4Addr::QEMU_GATEWAY, 8443, 32, || {
+            let _ = server.poll_once();
+        })
+        .expect("connect 8443");
+    for _ in 0..6 {
+        let _ = server.poll_once();
+    }
+    assert_eq!(server.tcp_accept_pending(), 2);
+
+    let (p1, s1, ip1, port1) = server.tcp_pop_accepted().expect("pop first");
+    let (p2, s2, ip2, port2) = server.tcp_pop_accepted().expect("pop second");
+    assert_eq!(server.tcp_pop_accepted(), None);
+    assert_eq!(server.tcp_accept_pending(), 0);
+    assert_eq!((p1, ip1), (8080, Ipv4Addr::QEMU_GUEST));
+    assert_eq!((p2, ip2), (8443, Ipv4Addr::QEMU_GUEST));
+    assert_ne!(port1, 0);
+    assert_ne!(port2, 0);
+    assert_ne!(s1, s2);
+
+    // Unlistening stops future connections while preserving active established streams.
+    server.tcp_unlisten(8080);
+    assert!(!server.tcp_is_listening(8080));
+    assert!(server.tcp_is_listening(8443));
+    assert_eq!(client.tcp_send(c1, b"still-open"), Ok(10));
+    let got = server
+        .tcp_recv(s1, 16, || {
+            let _ = client.poll_once();
+        })
+        .expect("recv on active conn after unlisten");
+    assert_eq!(got, b"still-open");
+
+    let _ = client.tcp_close(c1);
+    let _ = client.tcp_close(c2);
+    let _ = server.tcp_close(s1);
+    let _ = server.tcp_close(s2);
+}

@@ -7,6 +7,8 @@
 //! `Doorbell`/`ActiveBitmap` wakeup channel.
 
 #[cfg(feature = "alloc")]
+use alloc::collections::{BTreeMap, VecDeque};
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
@@ -98,6 +100,37 @@ impl NetReadinessPage {
         self.magic.store(NET_READINESS_MAGIC, Ordering::Release);
     }
 
+    /// Publishes updated RX readiness words and pending accept count without touching
+    /// `client_waiting` (used when clearing bits or refreshing the currently-serviced client's
+    /// readiness page before committing its CQE).
+    #[inline]
+    pub fn publish(&self, rx_words: &[u64; NET_READINESS_WORDS], accept_pending: u32) {
+        for (dst, &val) in self.rx_ready.iter().zip(rx_words.iter()) {
+            dst.store(val, Ordering::Release);
+        }
+        let prev_accept = self.accept_pending.swap(accept_pending, Ordering::Release);
+        if accept_pending > prev_accept {
+            self.accept_epoch.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Sets whether this client has a pending incoming TCP connection ready for `TCP_ACCEPT`,
+    /// incrementing `accept_epoch` on a `false -> true` transition.
+    #[inline]
+    pub fn set_accept_ready(&self, ready: bool) {
+        let next = u32::from(ready);
+        let prev = self.accept_pending.swap(next, Ordering::Release);
+        if next > prev {
+            self.accept_epoch.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Returns the current count of pending incoming TCP connections published to this client.
+    #[inline]
+    pub fn accept_pending_count(&self) -> u32 {
+        self.accept_pending.load(Ordering::Acquire)
+    }
+
     /// Publishes updated RX readiness words and accept count (server side).
     /// Returns `true` if the client was armed in `client_waiting` and needs a doorbell wakeup.
     #[inline]
@@ -156,6 +189,385 @@ impl NetReadinessPage {
     #[inline]
     pub fn disarm_wait(&self) {
         self.client_waiting.store(0, Ordering::Release);
+    }
+}
+
+/// Identifies which `net-svc` channel owns a listener subscription or TCP connection.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ClientKey {
+    /// Legacy supervisor (`init`) proxy ring.
+    Supervisor,
+    /// Direct multi-client SPSC ring slot (`0..MAX_NET_CLIENTS`).
+    Direct(usize),
+}
+
+/// Established incoming TCP connection routed to a single subscribed client ring.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingAccept {
+    pub port: u16,
+    pub conn_id: usize,
+    pub peer_ip: [u8; 4],
+    pub peer_port: u16,
+}
+
+/// Cleanup actions returned when a client detaches from [`NetAcceptRouter`].
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DetachCleanup {
+    /// Unaccepted `conn_id`s that had no remaining subscriber on their port and must be closed.
+    pub orphaned_conns: Vec<usize>,
+    /// Listening ports whose subscriber list became empty and can be unlistened in `NetStack`.
+    pub empty_ports: Vec<u16>,
+    /// Remaining clients that inherited reassigned pending accepts.
+    pub reassigned_clients: Vec<ClientKey>,
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug, Default)]
+struct ListenerShard {
+    subscribers: Vec<ClientKey>,
+    rr_cursor: usize,
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug)]
+struct ClientRoutingState {
+    pending_accepts: VecDeque<PendingAccept>,
+    /// Bitmask of TCP `conn_id`s (`< 1,024`) owned by this client channel.
+    owner_mask: [u64; NET_READINESS_WORDS],
+    /// Last RX readiness words published to this client's `NetReadinessPage`.
+    last_published_rx: [u64; NET_READINESS_WORDS],
+    /// Last `accept_pending` count published to this client's `NetReadinessPage`.
+    last_published_accept: u32,
+}
+
+#[cfg(feature = "alloc")]
+impl ClientRoutingState {
+    fn new() -> Self {
+        Self {
+            pending_accepts: VecDeque::new(),
+            owner_mask: [0u64; NET_READINESS_WORDS],
+            last_published_rx: [0u64; NET_READINESS_WORDS],
+            last_published_accept: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pending_accepts.clear();
+        self.owner_mask = [0u64; NET_READINESS_WORDS];
+        self.last_published_rx = [0u64; NET_READINESS_WORDS];
+        self.last_published_accept = 0;
+    }
+
+    #[inline]
+    fn set_owned_bit(&mut self, conn_id: usize, owned: bool) {
+        let word = conn_id / 64;
+        if word >= NET_READINESS_WORDS {
+            return;
+        }
+        let mask = 1u64 << (conn_id % 64);
+        if owned {
+            self.owner_mask[word] |= mask;
+        } else {
+            self.owner_mask[word] &= !mask;
+        }
+    }
+}
+
+/// `SO_REUSEPORT`-style sharded accept and per-connection ownership router for `net-svc`.
+///
+/// Tracks per-port listener subscriber rings, distributes incoming TCP connections
+/// round-robin to exactly one subscriber's `pending_accepts` queue, tracks `conn_owner`,
+/// and isolates both `accept_pending` and `rx_ready` bits per `NetReadinessPage` so idle
+/// worker rings experience zero thundering-herd wakeups.
+#[cfg(feature = "alloc")]
+pub struct NetAcceptRouter {
+    shards: BTreeMap<u16, ListenerShard>,
+    supervisor: ClientRoutingState,
+    direct: [ClientRoutingState; MAX_NET_CLIENTS],
+    conn_owner: Vec<Option<ClientKey>>,
+    dirty: bool,
+}
+
+#[cfg(feature = "alloc")]
+impl Default for NetAcceptRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl NetAcceptRouter {
+    /// Creates an empty [`NetAcceptRouter`].
+    pub fn new() -> Self {
+        Self {
+            shards: BTreeMap::new(),
+            supervisor: ClientRoutingState::new(),
+            direct: core::array::from_fn(|_| ClientRoutingState::new()),
+            conn_owner: Vec::new(),
+            dirty: false,
+        }
+    }
+
+    #[inline]
+    fn client_state(&self, client: ClientKey) -> Option<&ClientRoutingState> {
+        match client {
+            ClientKey::Supervisor => Some(&self.supervisor),
+            ClientKey::Direct(idx) => self.direct.get(idx),
+        }
+    }
+
+    #[inline]
+    fn client_state_mut(&mut self, client: ClientKey) -> Option<&mut ClientRoutingState> {
+        match client {
+            ClientKey::Supervisor => Some(&mut self.supervisor),
+            ClientKey::Direct(idx) => self.direct.get_mut(idx),
+        }
+    }
+
+    /// Resets per-slot routing state when a direct client attaches to `slot_idx`.
+    pub fn reset_direct_client(&mut self, slot_idx: usize) {
+        if let Some(st) = self.direct.get_mut(slot_idx) {
+            st.reset();
+        }
+    }
+
+    /// Subscribes `client` to passively accept incoming connections on `port` (idempotent).
+    pub fn subscribe(&mut self, port: u16, client: ClientKey) {
+        if let ClientKey::Direct(idx) = client
+            && idx >= MAX_NET_CLIENTS
+        {
+            return;
+        }
+        let shard = self.shards.entry(port).or_default();
+        if !shard.subscribers.contains(&client) {
+            shard.subscribers.push(client);
+        }
+    }
+
+    /// Returns `true` if `client` is subscribed to `port`.
+    #[inline]
+    pub fn is_subscribed(&self, port: u16, client: ClientKey) -> bool {
+        self.shards
+            .get(&port)
+            .is_some_and(|s| s.subscribers.contains(&client))
+    }
+
+    /// Returns the number of active subscribers for `port`.
+    #[inline]
+    pub fn subscriber_count(&self, port: u16) -> usize {
+        self.shards.get(&port).map_or(0, |s| s.subscribers.len())
+    }
+
+    /// Assigns ownership of `conn_id` exclusively to `owner`.
+    pub fn set_conn_owner(&mut self, conn_id: usize, owner: ClientKey) {
+        if let ClientKey::Direct(idx) = owner
+            && idx >= MAX_NET_CLIENTS
+        {
+            return;
+        }
+        if let Some(prev) = self.conn_owner.get(conn_id).copied().flatten() {
+            if prev == owner {
+                return;
+            }
+            if let Some(prev_st) = self.client_state_mut(prev) {
+                prev_st.set_owned_bit(conn_id, false);
+            }
+        }
+        if self.conn_owner.len() <= conn_id {
+            self.conn_owner.resize(conn_id + 1, None);
+        }
+        self.conn_owner[conn_id] = Some(owner);
+        if let Some(st) = self.client_state_mut(owner) {
+            st.set_owned_bit(conn_id, true);
+        }
+        self.dirty = true;
+    }
+
+    /// Clears ownership of `conn_id` (e.g., on `TCP_CLOSE`).
+    pub fn clear_conn_owner(&mut self, conn_id: usize) {
+        let Some(slot) = self.conn_owner.get_mut(conn_id) else {
+            return;
+        };
+        if let Some(prev) = slot.take() {
+            if let Some(prev_st) = self.client_state_mut(prev) {
+                prev_st.set_owned_bit(conn_id, false);
+            }
+            self.dirty = true;
+        }
+    }
+
+    /// Returns the current owner of `conn_id`, if any.
+    #[inline]
+    pub fn conn_owner(&self, conn_id: usize) -> Option<ClientKey> {
+        self.conn_owner.get(conn_id).copied().flatten()
+    }
+
+    /// Distributes a newly established incoming connection to exactly one subscriber of
+    /// `accepted.port` in round-robin order, queueing it only on that subscriber and
+    /// assigning `conn_owner[conn_id] = subscriber`.
+    ///
+    /// Returns `None` if `accepted.port` has no active subscribers.
+    pub fn distribute_accept(&mut self, accepted: PendingAccept) -> Option<ClientKey> {
+        let target = {
+            let shard = self.shards.get_mut(&accepted.port)?;
+            if shard.subscribers.is_empty() {
+                return None;
+            }
+            let idx = shard.rr_cursor % shard.subscribers.len();
+            let chosen = shard.subscribers[idx];
+            shard.rr_cursor = shard.rr_cursor.wrapping_add(1);
+            chosen
+        };
+        if let Some(st) = self.client_state_mut(target) {
+            st.pending_accepts.push_back(accepted);
+        }
+        self.set_conn_owner(accepted.conn_id, target);
+        self.dirty = true;
+        Some(target)
+    }
+
+    /// Pops the oldest pending accept for `port` assigned to `client`.
+    pub fn pop_pending_accept(&mut self, client: ClientKey, port: u16) -> Option<PendingAccept> {
+        let st = self.client_state_mut(client)?;
+        let pos = st.pending_accepts.iter().position(|a| a.port == port)?;
+        let item = st.pending_accepts.remove(pos)?;
+        self.dirty = true;
+        Some(item)
+    }
+
+    /// Returns the number of pending accepts queued exclusively for `client`.
+    #[inline]
+    pub fn pending_accept_count(&self, client: ClientKey) -> u32 {
+        self.client_state(client)
+            .map_or(0, |st| st.pending_accepts.len() as u32)
+    }
+
+    /// Returns and clears whether any routing/ownership/pending-accept state changed.
+    #[inline]
+    pub fn take_dirty(&mut self) -> bool {
+        let d = self.dirty;
+        self.dirty = false;
+        d
+    }
+
+    /// Computes the isolated RX readiness bitmap for `client` by masking `global_rx`
+    /// with the exact set of connections owned by `client`.
+    #[inline]
+    pub fn client_rx_ready(
+        &self,
+        client: ClientKey,
+        global_rx: &[u64; NET_READINESS_WORDS],
+    ) -> [u64; NET_READINESS_WORDS] {
+        let mut out = [0u64; NET_READINESS_WORDS];
+        if let Some(st) = self.client_state(client) {
+            for w in 0..NET_READINESS_WORDS {
+                out[w] = global_rx[w] & st.owner_mask[w];
+            }
+        }
+        out
+    }
+
+    /// Publishes isolated `(rx_ready, accept_pending)` state to `client`'s [`NetReadinessPage`].
+    ///
+    /// Performs zero writes to `page` when `client`'s readiness has not changed since the last
+    /// publish. Returns `true` iff `allow_wake` is set, `client` gained new readiness, and
+    /// `client` was armed in `client_waiting` (requiring a doorbell wakeup).
+    pub fn sync_client_readiness(
+        &mut self,
+        client: ClientKey,
+        global_rx: &[u64; NET_READINESS_WORDS],
+        page: &NetReadinessPage,
+        allow_wake: bool,
+    ) -> bool {
+        let Some(st) = self.client_state_mut(client) else {
+            return false;
+        };
+        let mut client_rx = [0u64; NET_READINESS_WORDS];
+        let mut gained_rx = false;
+        let mut rx_changed = false;
+        for w in 0..NET_READINESS_WORDS {
+            let val = global_rx[w] & st.owner_mask[w];
+            client_rx[w] = val;
+            if val != st.last_published_rx[w] {
+                rx_changed = true;
+                if (val & !st.last_published_rx[w]) != 0 {
+                    gained_rx = true;
+                }
+            }
+        }
+        let client_accept = st.pending_accepts.len() as u32;
+        let accept_changed = client_accept != st.last_published_accept;
+        if !rx_changed && !accept_changed {
+            return false;
+        }
+        let gained_accept = client_accept > st.last_published_accept;
+        st.last_published_rx = client_rx;
+        st.last_published_accept = client_accept;
+
+        if allow_wake && (gained_rx || gained_accept) {
+            page.publish_and_needs_wake(&client_rx, client_accept)
+        } else {
+            page.publish(&client_rx, client_accept);
+            false
+        }
+    }
+
+    /// Detaches `client` from all listener shards, reassigns any unaccepted connections in its
+    /// `pending_accepts` queue to remaining subscribers on the same port (or returns them in
+    /// `orphaned_conns` when no subscribers remain), clears all `conn_owner` references to
+    /// `client`, and returns ports whose subscriber lists became empty.
+    pub fn detach_client(&mut self, client: ClientKey) -> DetachCleanup {
+        let mut cleanup = DetachCleanup::default();
+
+        for (&port, shard) in &mut self.shards {
+            if let Some(pos) = shard.subscribers.iter().position(|&c| c == client) {
+                let old_len = shard.subscribers.len();
+                let cur = shard.rr_cursor % old_len;
+                shard.subscribers.remove(pos);
+                let new_len = shard.subscribers.len();
+                if new_len == 0 {
+                    shard.rr_cursor = 0;
+                    cleanup.empty_ports.push(port);
+                } else if pos < cur {
+                    shard.rr_cursor = (cur - 1) % new_len;
+                } else {
+                    shard.rr_cursor = cur % new_len;
+                }
+            }
+        }
+        for &port in &cleanup.empty_ports {
+            self.shards.remove(&port);
+        }
+
+        let drained: Vec<PendingAccept> = self
+            .client_state_mut(client)
+            .map(|st| st.pending_accepts.drain(..).collect())
+            .unwrap_or_default();
+
+        for pending in drained {
+            if let Some(new_owner) = self.distribute_accept(pending) {
+                if !cleanup.reassigned_clients.contains(&new_owner) {
+                    cleanup.reassigned_clients.push(new_owner);
+                }
+            } else {
+                self.clear_conn_owner(pending.conn_id);
+                cleanup.orphaned_conns.push(pending.conn_id);
+            }
+        }
+
+        for slot in &mut self.conn_owner {
+            if *slot == Some(client) {
+                *slot = None;
+            }
+        }
+        if let Some(st) = self.client_state_mut(client) {
+            st.reset();
+        }
+        self.dirty = true;
+        cleanup
     }
 }
 
@@ -1685,5 +2097,274 @@ mod tests {
 
         // Drain any doorbell ring SQEs submitted to sys ring.
         while sys_cons.pop_sqe().is_some() {}
+    }
+
+    fn make_readiness_page() -> NetReadinessPage {
+        let page = NetReadinessPage {
+            magic: AtomicU32::new(0),
+            client_waiting: AtomicU32::new(0),
+            accept_epoch: AtomicU64::new(0),
+            accept_pending: AtomicU32::new(0),
+            _pad0: [0u32; 11],
+            rx_ready: core::array::from_fn(|_| AtomicU64::new(0)),
+        };
+        page.init();
+        page
+    }
+
+    #[test]
+    fn sharded_accept_round_robin_and_readiness_isolation_across_three_subscribers() {
+        let mut router = NetAcceptRouter::new();
+        let pages = [
+            make_readiness_page(),
+            make_readiness_page(),
+            make_readiness_page(),
+        ];
+
+        // Subscribe 3 direct worker rings to port 80 (idempotent duplicate subscribe ignored).
+        for idx in 0..3 {
+            router.subscribe(80, ClientKey::Direct(idx));
+            router.subscribe(80, ClientKey::Direct(idx));
+        }
+        assert_eq!(router.subscriber_count(80), 3);
+
+        let empty_rx = [0u64; NET_READINESS_WORDS];
+
+        // Arm all 3 workers as parked waiters (Dekker client_waiting = 1).
+        for p in &pages {
+            p.arm_wait();
+        }
+
+        // Distribute 6 incoming connections one by one and verify:
+        // 1. Round-robin assignment: 0, 1, 2, 0, 1, 2.
+        // 2. Zero thundering herd: ONLY the assigned worker wakes and sees accept_ready == true.
+        let mut assigned = Vec::new();
+        for conn_id in 0..6usize {
+            let target = router
+                .distribute_accept(PendingAccept {
+                    port: 80,
+                    conn_id,
+                    peer_ip: [10, 0, 2, (10 + conn_id) as u8],
+                    peer_port: 40_000 + conn_id as u16,
+                })
+                .expect("assigned");
+            assigned.push(target);
+            assert_eq!(router.conn_owner(conn_id), Some(target));
+
+            // Re-arm all idle workers before checking single-target wakeup on the first wave.
+            let expected_slot = conn_id % 3;
+            let mut woke_slots = Vec::new();
+            for slot in 0..3 {
+                if router.sync_client_readiness(
+                    ClientKey::Direct(slot),
+                    &empty_rx,
+                    &pages[slot],
+                    true,
+                ) {
+                    woke_slots.push(slot);
+                }
+            }
+            // Only the assigned worker was woken on the first wave; other parked workers stay asleep.
+            if conn_id < 3 {
+                assert_eq!(woke_slots, vec![expected_slot]);
+                for slot in 0..3 {
+                    let should_be_ready = slot <= conn_id;
+                    assert_eq!(pages[slot].is_accept_ready(), should_be_ready);
+                }
+            }
+        }
+
+        assert_eq!(
+            assigned,
+            vec![
+                ClientKey::Direct(0),
+                ClientKey::Direct(1),
+                ClientKey::Direct(2),
+                ClientKey::Direct(0),
+                ClientKey::Direct(1),
+                ClientKey::Direct(2),
+            ]
+        );
+
+        // Each worker pops its own 2 connections; accept_ready clears once its queue empties.
+        for slot in 0..3 {
+            let first = router
+                .pop_pending_accept(ClientKey::Direct(slot), 80)
+                .expect("first");
+            assert_eq!(first.conn_id, slot);
+            router.sync_client_readiness(ClientKey::Direct(slot), &empty_rx, &pages[slot], false);
+            assert!(pages[slot].is_accept_ready());
+            assert_eq!(pages[slot].accept_pending_count(), 1);
+
+            let second = router
+                .pop_pending_accept(ClientKey::Direct(slot), 80)
+                .expect("second");
+            assert_eq!(second.conn_id, slot + 3);
+            router.sync_client_readiness(ClientKey::Direct(slot), &empty_rx, &pages[slot], false);
+            assert!(!pages[slot].is_accept_ready());
+            assert_eq!(pages[slot].accept_pending_count(), 0);
+            assert_eq!(router.pop_pending_accept(ClientKey::Direct(slot), 80), None);
+        }
+
+        // RX readiness isolation: RX data on conn_id 1 (owned by worker 1) wakes ONLY worker 1.
+        for p in &pages {
+            p.arm_wait();
+        }
+        let mut global_rx = [0u64; NET_READINESS_WORDS];
+        global_rx[0] = 1u64 << 1; // conn_id = 1
+        assert!(!router.sync_client_readiness(ClientKey::Direct(0), &global_rx, &pages[0], true));
+        assert!(router.sync_client_readiness(ClientKey::Direct(1), &global_rx, &pages[1], true));
+        assert!(!router.sync_client_readiness(ClientKey::Direct(2), &global_rx, &pages[2], true));
+        assert!(!pages[0].is_rx_ready(1));
+        assert!(pages[1].is_rx_ready(1));
+        assert!(!pages[2].is_rx_ready(1));
+
+        // Closing conn_id 1 clears ownership and clears bit 1 on worker 1.
+        router.clear_conn_owner(1);
+        assert_eq!(router.conn_owner(1), None);
+        assert!(!router.sync_client_readiness(ClientKey::Direct(1), &global_rx, &pages[1], false));
+        assert!(!pages[1].is_rx_ready(1));
+    }
+
+    #[test]
+    fn sharded_accept_detach_reassigns_or_closes_without_leaks() {
+        let mut router = NetAcceptRouter::new();
+        let pages = [
+            make_readiness_page(),
+            make_readiness_page(),
+            make_readiness_page(),
+        ];
+
+        for idx in 0..3 {
+            router.subscribe(80, ClientKey::Direct(idx));
+        }
+
+        // Distribute 3 connections -> Direct(0): cid 10, Direct(1): cid 11, Direct(2): cid 12.
+        for (i, cid) in [10usize, 11, 12].into_iter().enumerate() {
+            let target = router
+                .distribute_accept(PendingAccept {
+                    port: 80,
+                    conn_id: cid,
+                    peer_ip: [10, 0, 2, 2],
+                    peer_port: 50_000 + i as u16,
+                })
+                .expect("distributed");
+            assert_eq!(target, ClientKey::Direct(i));
+        }
+
+        // Detach Direct(1) while cid 11 is still unaccepted in its queue.
+        // Remaining subscribers [Direct(0), Direct(2)] must inherit cid 11 with zero leaks.
+        let cleanup1 = router.detach_client(ClientKey::Direct(1));
+        assert!(cleanup1.empty_ports.is_empty());
+        assert!(cleanup1.orphaned_conns.is_empty());
+        assert_eq!(cleanup1.reassigned_clients.len(), 1);
+        let new_owner = cleanup1.reassigned_clients[0];
+        assert_ne!(new_owner, ClientKey::Direct(1));
+        assert_eq!(router.conn_owner(11), Some(new_owner));
+        assert_eq!(router.subscriber_count(80), 2);
+
+        // Future connections distribute cleanly across the 2 remaining subscribers [Direct(0), Direct(2)].
+        let mut future_targets = Vec::new();
+        for cid in 20..24usize {
+            let target = router
+                .distribute_accept(PendingAccept {
+                    port: 80,
+                    conn_id: cid,
+                    peer_ip: [10, 0, 2, 2],
+                    peer_port: 51_000 + cid as u16,
+                })
+                .expect("distributed");
+            assert_ne!(target, ClientKey::Direct(1));
+            future_targets.push(target);
+        }
+        assert_eq!(
+            future_targets.iter().filter(|&&c| c == ClientKey::Direct(0)).count(),
+            2
+        );
+        assert_eq!(
+            future_targets.iter().filter(|&&c| c == ClientKey::Direct(2)).count(),
+            2
+        );
+
+        // Detach Direct(0): all its pending accepts move to Direct(2).
+        let cleanup0 = router.detach_client(ClientKey::Direct(0));
+        assert!(cleanup0.empty_ports.is_empty());
+        assert!(cleanup0.orphaned_conns.is_empty());
+        assert_eq!(router.subscriber_count(80), 1);
+
+        // Detach last subscriber Direct(2): port 80 becomes empty and all 7 unaccepted
+        // connections are returned in `orphaned_conns` for immediate close (zero leaks).
+        let cleanup2 = router.detach_client(ClientKey::Direct(2));
+        assert_eq!(cleanup2.empty_ports, vec![80]);
+        assert_eq!(cleanup2.orphaned_conns.len(), 7);
+        for cid in [10usize, 11, 12, 20, 21, 22, 23] {
+            assert!(cleanup2.orphaned_conns.contains(&cid));
+            assert_eq!(router.conn_owner(cid), None);
+        }
+        assert_eq!(router.subscriber_count(80), 0);
+
+        // Sanity-check NetReadinessPage helper `set_accept_ready`.
+        pages[0].set_accept_ready(true);
+        assert!(pages[0].is_accept_ready());
+        assert_eq!(pages[0].accept_pending_count(), 1);
+        pages[0].set_accept_ready(false);
+        assert!(!pages[0].is_accept_ready());
+        assert_eq!(pages[0].accept_pending_count(), 0);
+    }
+
+    #[test]
+    fn single_subscriber_and_legacy_supervisor_proxy_unchanged() {
+        let mut router = NetAcceptRouter::new();
+        let direct_page = make_readiness_page();
+        direct_page.arm_wait();
+
+        // Legacy supervisor (`init`) proxy subscribes to port 8080; direct client 0 subscribes to 80.
+        router.subscribe(8080, ClientKey::Supervisor);
+        router.subscribe(80, ClientKey::Direct(0));
+
+        // 100% of port 8080 connections go to Supervisor, with zero wakeups on Direct(0).
+        for cid in 0..3usize {
+            assert_eq!(
+                router.distribute_accept(PendingAccept {
+                    port: 8080,
+                    conn_id: cid,
+                    peer_ip: [10, 0, 2, 2],
+                    peer_port: 30_000 + cid as u16,
+                }),
+                Some(ClientKey::Supervisor)
+            );
+        }
+        let empty_rx = [0u64; NET_READINESS_WORDS];
+        assert!(!router.sync_client_readiness(ClientKey::Direct(0), &empty_rx, &direct_page, true));
+        assert!(!direct_page.is_accept_ready());
+        assert_eq!(router.pending_accept_count(ClientKey::Supervisor), 3);
+
+        for cid in 0..3usize {
+            let acc = router
+                .pop_pending_accept(ClientKey::Supervisor, 8080)
+                .expect("supervisor accept");
+            assert_eq!(acc.conn_id, cid);
+        }
+        assert_eq!(router.pending_accept_count(ClientKey::Supervisor), 0);
+
+        // 100% of port 80 connections go to single subscriber Direct(0) and wake it.
+        assert_eq!(
+            router.distribute_accept(PendingAccept {
+                port: 80,
+                conn_id: 9,
+                peer_ip: [10, 0, 2, 2],
+                peer_port: 31_000,
+            }),
+            Some(ClientKey::Direct(0))
+        );
+        assert!(router.sync_client_readiness(ClientKey::Direct(0), &empty_rx, &direct_page, true));
+        assert!(direct_page.is_accept_ready());
+        assert_eq!(
+            router
+                .pop_pending_accept(ClientKey::Direct(0), 80)
+                .expect("direct accept")
+                .conn_id,
+            9
+        );
     }
 }

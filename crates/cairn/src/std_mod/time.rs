@@ -1,6 +1,6 @@
 use cairn_abi::{Sqe, opcode};
 
-use crate::rt::{read_vdso_mono_ns, with_runtime};
+use crate::rt::{read_vdso_mono_ns, vcore_monotonic_ns_syscall, vcore_sleep_ns, with_vcore_sys};
 
 /// Monotonic nanoseconds elapsed since kernel boot.
 ///
@@ -16,7 +16,7 @@ pub fn now_ns() -> u64 {
     if let Some(ns) = read_vdso_mono_ns() {
         return ns;
     }
-    with_runtime(|rt| rt.monotonic_ns_syscall()).unwrap_or(0)
+    vcore_monotonic_ns_syscall()
 }
 
 /// Wall-clock UTC Unix timestamp in seconds read from the platform hardware RTC
@@ -26,9 +26,9 @@ pub fn wall_clock_unix_secs() -> u64 {
     if let Some(secs) = crate::mock::with_active_mock(|m| m.wall_unix_secs) {
         return secs;
     }
-    with_runtime(|rt| {
-        let ud = rt.alloc_ud();
-        match rt.sys.submit_sync(Sqe {
+    with_vcore_sys(|sys, vc| {
+        let ud = vc.alloc_ud();
+        match sys.submit_sync(Sqe {
             opcode: opcode::OP_SYS_INFO,
             user_data: ud,
             args: [4, 0, 0, 0],
@@ -48,7 +48,7 @@ pub fn sleep_ns(duration_ns: u64) {
     if crate::mock::with_active_mock(|m| m.sleep_ns(duration_ns)).is_some() {
         return;
     }
-    let _ = with_runtime(|rt| rt.sleep_ns(duration_ns));
+    vcore_sleep_ns(duration_ns);
 }
 
 /// Sleep for `duration_ms` milliseconds.

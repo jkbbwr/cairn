@@ -1,5 +1,6 @@
 //! Domain/VCore lifecycle, inspection, SQPOLL enablement, and telemetry/kmsg mapping handlers.
 
+use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use cairn_abi::{CapId, Cqe, PAGE_SIZE, Sqe, TrustTier, cap_rights, errno};
@@ -12,9 +13,11 @@ use crate::arch::{MAX_CPUS, MapFlags};
 use crate::domain::scheduler::wake_idle_scheduler_core;
 use crate::domain::state::{CORE_STATES, DOMAIN_META_STATE_NONE, domain_meta};
 use crate::domain::{
-    KernelRuntime, MAX_USER_VA_END, MAX_VCORES_PER_DOMAIN, SPAWN_ROLE_STANDALONE, VCoreSlot,
-    VCoreState, validate_user_va_range,
+    KernelRuntime, MAX_USER_VA_END, MAX_VCORES_PER_DOMAIN, RESERVED_CTRL_CQ_HEADROOM,
+    SPAWN_ROLE_STANDALONE, VCORE_WAKE_WATCH_IDX, VCoreSlot, VCoreState, VCoreSysRing,
+    validate_user_va_range,
 };
+use crate::mm::frame;
 
 impl KernelRuntime {
     pub(super) fn op_domain_create(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
@@ -90,10 +93,12 @@ impl KernelRuntime {
         let entry_va = sqe.args[0];
         let stack_top_va = sqe.args[1];
         let arg0 = sqe.args[2];
+        let initial_tls = sqe.args[3];
 
         if entry_va == 0
             || stack_top_va < PAGE_SIZE as u64
             || stack_top_va > MAX_USER_VA_END
+            || initial_tls > MAX_USER_VA_END
         {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
         }
@@ -120,17 +125,117 @@ impl KernelRuntime {
         if self.domains[tidx].is_dead() {
             return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
         }
-        if self.domains[tidx].vcores.len() >= MAX_VCORES_PER_DOMAIN {
-            return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
-        }
 
-        let vcore_idx = self.domains[tidx].vcores.len() as u32;
-        self.domains[tidx].vcores.push(VCoreSlot {
-            ctx: UserContext::new(entry_va, stack_top_va, arg0),
-            state: VCoreState::Runnable,
-            running_on: None,
-            last_cpu: None,
-        });
+        // Reuse a dead secondary slot whose VCore cap has been revoked and whose sys_ring
+        // has been reclaimed, or append a new slot up to `MAX_VCORES_PER_DOMAIN`.
+        let reuse_slot = self.domains[tidx]
+            .vcores
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(i, vc)| {
+                (vc.state == VCoreState::Dead
+                    && vc.cap_revoked
+                    && vc.running_on.is_none()
+                    && vc.sys_ring.is_none())
+                .then_some(i)
+            });
+        let vcore_idx = match reuse_slot {
+            Some(i) => i,
+            None => {
+                if self.domains[tidx].vcores.len() >= MAX_VCORES_PER_DOMAIN {
+                    return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+                }
+                self.domains[tidx].vcores.len()
+            }
+        };
+
+        // Native Cairn domains receive a dedicated 3-page per-VCore region:
+        //   Page 0: ProducerControl + SQEs (RW)
+        //   Page 1: ConsumerControl + CQEs (RO)
+        //   Page 2: per-VCore ActiveBitmap (RW)
+        // Syscall-trapped foreign domains (e.g. Linux ABI children) never use Cairn rings.
+        let is_trapped = self.domains[tidx].syscall_trap_supervisor.is_some();
+        let qid = self.domains[tidx].quota_id;
+        let ring_bytes = (3 * PAGE_SIZE) as u64;
+        let (sys_ring, sysring_base_va) = if !is_trapped {
+            if let Err(e) = self.quotas.charge(qid, ring_bytes) {
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+            let Some(prod_pa) = frame::alloc_frame() else {
+                self.quotas.refund(qid, ring_bytes);
+                return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+            };
+            let Some(cons_pa) = frame::alloc_frame() else {
+                frame::free_frame(prod_pa);
+                self.quotas.refund(qid, ring_bytes);
+                return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+            };
+            let Some(bitmap_pa) = frame::alloc_frame() else {
+                frame::free_frame(cons_pa);
+                frame::free_frame(prod_pa);
+                self.quotas.refund(qid, ring_bytes);
+                return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+            };
+            let entropy = crate::arch::monotonic_ns()
+                ^ (target_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ ((vcore_idx as u64) << 12)
+                ^ sqe.user_data;
+            let base_va = match self.domains[tidx].alloc_auto_va(ring_bytes, entropy) {
+                Ok(va) => va,
+                Err(e) => {
+                    frame::free_frame(bitmap_pa);
+                    frame::free_frame(cons_pa);
+                    frame::free_frame(prod_pa);
+                    self.quotas.refund(qid, ring_bytes);
+                    return Cqe::simple(sqe.user_data, e, 0);
+                }
+            };
+            let map_res: Result<(), i64> = (|| {
+                let vs = &mut self.domains[tidx].vspace;
+                vs.map_page(
+                    base_va,
+                    prod_pa,
+                    MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+                )?;
+                vs.map_page(
+                    base_va + PAGE_SIZE as u64,
+                    cons_pa,
+                    MapFlags::USER | MapFlags::READ,
+                )?;
+                vs.map_page(
+                    base_va + (2 * PAGE_SIZE) as u64,
+                    bitmap_pa,
+                    MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+                )?;
+                Ok(())
+            })();
+            if let Err(e) = map_res {
+                self.domains[tidx].vspace.unmap_range(base_va, 3);
+                self.domains[tidx].free_auto_va(base_va, ring_bytes);
+                frame::free_frame(bitmap_pa);
+                frame::free_frame(cons_pa);
+                frame::free_frame(prod_pa);
+                self.quotas.refund(qid, ring_bytes);
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+            let asid = self.domains[tidx].vspace.asid();
+            crate::arch::tlb_shootdown_asid(asid);
+            (
+                Some(VCoreSysRing::new(base_va, prod_pa, cons_pa, bitmap_pa)),
+                base_va,
+            )
+        } else {
+            (None, 0)
+        };
+
+        let mut ctx = UserContext::new(entry_va, stack_top_va, arg0);
+        if sysring_base_va != 0 {
+            ctx.set_extra_args(vcore_idx as u64, sysring_base_va);
+        }
+        if initial_tls != 0 {
+            ctx.set_tls(initial_tls);
+        }
 
         let obj_id = ((target_id as u64) << 32) | (vcore_idx as u64);
         match self.alloc_cap(
@@ -141,18 +246,43 @@ impl KernelRuntime {
             None,
         ) {
             Ok((vcore_cap, _)) => {
+                let slot = VCoreSlot {
+                    ctx,
+                    state: VCoreState::Runnable,
+                    running_on: None,
+                    last_cpu: None,
+                    cap_revoked: false,
+                    sys_ring,
+                    pending_wait_any: Vec::new(),
+                    timer_deadline_ns: None,
+                };
+                if reuse_slot.is_some() {
+                    self.domains[tidx].vcores[vcore_idx] = slot;
+                } else {
+                    self.domains[tidx].vcores.push(slot);
+                }
+                self.sync_domain_quota_telemetry(tidx);
                 self.sync_domain_meta(tidx);
                 wake_idle_scheduler_core(crate::arch::current_cpu().cpu_id);
                 Cqe {
                     user_data: sqe.user_data,
                     result: vcore_cap.raw() as i64,
                     flags: 0,
-                    aux32: vcore_idx,
-                    aux64: 0,
+                    aux32: vcore_idx as u32,
+                    aux64: sysring_base_va,
                 }
             }
             Err(e) => {
-                self.domains[tidx].vcores.pop();
+                if let Some(sr) = sys_ring {
+                    let asid = self.domains[tidx].vspace.asid();
+                    self.domains[tidx].vspace.unmap_range(sr.base_va, 3);
+                    self.domains[tidx].free_auto_va(sr.base_va, ring_bytes);
+                    crate::arch::tlb_shootdown_asid(asid);
+                    frame::free_frame(sr.bitmap_pa);
+                    frame::free_frame(sr.cons_pa);
+                    frame::free_frame(sr.prod_pa);
+                    self.quotas.refund(qid, ring_bytes);
+                }
                 Cqe::simple(sqe.user_data, e, 0)
             }
         }
@@ -232,20 +362,75 @@ impl KernelRuntime {
         if vcore_idx >= self.domains[tidx].vcores.len() {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
         }
-        let me_cpu = crate::arch::current_cpu().cpu_id;
-        let vc = &mut self.domains[tidx].vcores[vcore_idx];
-        vc.state = VCoreState::Dead;
-        if let Some(cpu) = vc.running_on {
-            if (cpu as usize) < MAX_CPUS {
-                CORE_STATES[cpu as usize]
-                    .need_resched
-                    .store(true, Ordering::Release);
-            }
-            if cpu != me_cpu {
-                crate::arch::send_ipi(cpu);
-            }
+        self.kill_vcore(tidx, vcore_idx, false);
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    /// Cleanly terminates the calling VCore, reclaims its secondary SystemRing/ActiveBitmap,
+    /// clears its pending waits/futexes, and sets `need_resched` without returning to userspace.
+    pub(super) fn op_vcore_exit(&mut self, domain_idx: usize, vcore_idx: usize) {
+        let me_cpu = crate::arch::current_cpu().cpu_id as usize;
+        self.kill_vcore(domain_idx, vcore_idx, false);
+        if me_cpu < MAX_CPUS {
+            CORE_STATES[me_cpu]
+                .need_resched
+                .store(true, Ordering::Release);
         }
-        self.sync_domain_meta(tidx);
+        if self.domains[domain_idx].is_dead() {
+            self.teardown_domain(domain_idx);
+        } else {
+            self.poll_all_wait_any();
+        }
+    }
+
+    /// Updates the calling VCore's hardware TLS base register (`TPIDR_EL0`/`FS_BASE`/`tp`).
+    pub(super) fn op_vcore_set_tls(
+        &mut self,
+        domain_idx: usize,
+        vcore_idx: usize,
+        sqe: Sqe,
+    ) -> Cqe {
+        let tls_base = sqe.args[0];
+        if tls_base > MAX_USER_VA_END {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        self.domains[domain_idx].vcores[vcore_idx]
+            .ctx
+            .set_tls(tls_base);
+        Cqe::simple(sqe.user_data, errno::OK, 0)
+    }
+
+    /// Wakes a sibling VCore within `CapId::SELF_DOMAIN` out of `ring_enter(WAIT)` or
+    /// `OP_WAIT_ANY(SELF_SYSTEM_RING)` by setting bit 63 in its `ActiveBitmap` and pushing
+    /// a targeted watch CQE onto its `SystemRing`.
+    pub(super) fn op_vcore_wake(&mut self, domain_idx: usize, _vcore_idx: usize, sqe: Sqe) -> Cqe {
+        let target_vcore = sqe.args[0] as usize;
+        if target_vcore >= self.domains[domain_idx].vcores.len() {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        if self.domains[domain_idx].vcores[target_vcore].state == VCoreState::Dead
+            || self.domains[domain_idx].vcores[target_vcore]
+                .sys_ring
+                .is_none()
+        {
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        let transitioned = self.domains[domain_idx].vcores[target_vcore]
+            .active_bitmap()
+            .is_some_and(|bm| bm.mark_active(VCORE_WAKE_WATCH_IDX as usize));
+        let has_wait_any = !self.domains[domain_idx].vcores[target_vcore]
+            .pending_wait_any
+            .is_empty();
+        let has_cq_room = self.domains[domain_idx].vcores[target_vcore]
+            .sys_ring
+            .as_mut()
+            .is_some_and(|sr| sr.consumer.cq_free_slots() > RESERVED_CTRL_CQ_HEADROOM);
+        if (transitioned || has_wait_any) && has_cq_room {
+            let watch_cqe = Cqe::watch(VCORE_WAKE_WATCH_IDX as u64, errno::OK, 0, 0, 0);
+            self.push_system_cqe_vcore(domain_idx, target_vcore, watch_cqe);
+        } else {
+            let _ = self.wake_vcore_if_parked(domain_idx, target_vcore);
+        }
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 
