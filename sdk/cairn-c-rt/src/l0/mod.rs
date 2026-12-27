@@ -30,8 +30,8 @@ pub use fb::{
     CAIRN_FB_EVENT_CLOSE, CAIRN_FB_EVENT_KEY, CAIRN_FB_EVENT_NONE, CAIRN_FB_EVENT_POINTER_BUTTON,
     CAIRN_FB_EVENT_POINTER_MOVE, CAIRN_FB_EVENT_POINTER_SCROLL, CAIRN_FB_EVENT_RESIZE,
     CAIRN_FB_EVENT_SAK_TOGGLE, CAIRN_FB_FLAG_FIXED_SIZE, CAIRN_FB_FLAG_RESIZABLE, CairnFbEvent,
-    CairnFbWindow, cairn_fb_poll_event, cairn_fb_present, cairn_fb_window_close,
-    cairn_fb_window_open,
+    CairnFbWindow, cairn_fb_poll_event, cairn_fb_present, cairn_fb_set_title,
+    cairn_fb_window_close, cairn_fb_window_open,
 };
 pub use fs::{cairn_fs_list, cairn_fs_list_dir, cairn_fs_mkdir, cairn_fs_remove, cairn_fs_stat};
 pub use net::{

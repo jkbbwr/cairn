@@ -1527,6 +1527,36 @@ impl Compositor {
         Ok(())
     }
 
+    /// Updates the window title of `surface_id` (enforcing per-client ownership) and redraws
+    /// only that surface's titlebar chrome and the top status bar tab.
+    pub fn set_surface_title_for_client(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        owner: Option<usize>,
+        surface_id: u32,
+        title: &str,
+    ) -> Result<bool, i64> {
+        let idx = self.check_surface_owner(owner, surface_id)?;
+        let clean = title.trim();
+        let new_title = if clean.is_empty() { "window" } else { clean };
+        if self.surfaces[idx].title == new_title {
+            return Ok(false);
+        }
+        self.surfaces[idx].title.clear();
+        self.surfaces[idx].title.push_str(new_title);
+        if self.surfaces[idx].workspace != self.active_workspace || self.surfaces[idx].w == 0 {
+            return Ok(false);
+        }
+        self.begin_canvas_update(canvas);
+        draw_window_chrome(canvas, &self.surfaces[idx]);
+        self.draw_top_bar(canvas);
+        if self.launcher_open && !self.sak_active {
+            self.draw_launcher_menu(canvas);
+        }
+        self.finish_canvas_update(canvas);
+        Ok(true)
+    }
+
     /// Computes the horizontal start of the right-hand telemetry/clock/SAK zone in the top bar.
     fn top_bar_right_x(&self, w: u32) -> u32 {
         // Right elements: [CPU bars 46] + gap 6 + [RAM 96] + gap 6 + [HH:MM:SS 76] + gap 6 + [SAK 50] + pad 8
@@ -4161,9 +4191,11 @@ mod tests {
         comp.surfaces[0].buf_h = 200;
 
         let mut fb = alloc::vec![0x00AA_AAAAu32; (screen_w * screen_h) as usize];
-        let mut canvas = Canvas::new(screen_w, screen_h, screen_w, &mut fb);
-        comp.present_surface_dirty_for_client(&mut canvas, None, sid, 0, 0, 320, 200)
-            .expect("present scaled surface");
+        {
+            let mut canvas = Canvas::new(screen_w, screen_h, screen_w, &mut fb);
+            comp.present_surface_dirty_for_client(&mut canvas, None, sid, 0, 0, 320, 200)
+                .expect("present scaled surface");
+        }
 
         let s = &comp.surfaces[0];
         // Center of content rect MUST contain the scaled DOOM pixel (0x0012_3456).
@@ -4174,5 +4206,19 @@ mod tests {
         // Top-most row of content rect is letterboxed black (since 1004x686 is taller than 16:10).
         let top_y = s.content_y as usize;
         assert_eq!(fb[top_y * (screen_w as usize) + mid_x] & 0x00FF_FFFF, 0x0000_0000);
+
+        // Dynamic title updates enforce ownership and update the surface title cleanly.
+        {
+            let mut canvas = Canvas::new(screen_w, screen_h, screen_w, &mut fb);
+            assert_eq!(
+                comp.set_surface_title_for_client(&mut canvas, None, sid, "DOOM - 35 FPS"),
+                Ok(true)
+            );
+            assert_eq!(comp.surfaces[0].title, "DOOM - 35 FPS");
+            assert_eq!(
+                comp.set_surface_title_for_client(&mut canvas, None, sid, "DOOM - 35 FPS"),
+                Ok(false)
+            );
+        }
     }
 }

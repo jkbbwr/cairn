@@ -576,6 +576,42 @@ pub unsafe extern "C" fn cairn_fb_present(
     })
 }
 
+/// Updates the window title bar text for `win` via `fb-svc` (`SURFACE_SET_TITLE`).
+///
+/// Returns `0` (`CAIRN_OK`) on success or a negative Cairn error code.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cairn_fb_set_title(
+    win: *mut CairnFbWindow,
+    title: *const c_char,
+) -> i64 {
+    if win.is_null() || title.is_null() {
+        return errno::ERR_INVAL;
+    }
+    let wcopy = unsafe { *win };
+    if wcopy.surface_id == 0 {
+        return errno::ERR_INVAL;
+    }
+    let Ok(title_str) = (unsafe { CStr::from_ptr(title).to_str() }) else {
+        return errno::ERR_INVAL;
+    };
+
+    RUNTIME.with_lock(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return errno::ERR_INVAL;
+        };
+        let Some(fb) = state.fb.as_mut() else {
+            return errno::ERR_NOSYS;
+        };
+        match fb
+            .client
+            .surface_set_title(state.rt.sys(), wcopy.surface_id, title_str)
+        {
+            Ok(()) => errno::OK,
+            Err(e) => e,
+        }
+    })
+}
+
 /// Non-blocking poll for keyboard, mouse, resize, or lifecycle close events on `win`.
 /// Automatically acknowledges supervisor lifecycle pings so long-running GUI loops remain healthy.
 ///

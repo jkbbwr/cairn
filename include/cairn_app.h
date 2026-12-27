@@ -484,6 +484,12 @@ int64_t  cairn_fb_present(cairn_fb_window_t *win, uint32_t x, uint32_t y,
                           uint32_t w, uint32_t h);
 
 /*
+ * Updates the window title bar text on `fb-svc` (UTF-8, truncated to 64 bytes).
+ * Returns 0 or negative errno.
+ */
+int64_t  cairn_fb_set_title(cairn_fb_window_t *win, const char *title);
+
+/*
  * Non-blocking poll of keyboard/mouse/resize/close events from `fb-svc` while
  * acknowledging supervisor lifecycle pings. Returns 1 if an event was written
  * to `*out`, 0 if idle, or negative errno.

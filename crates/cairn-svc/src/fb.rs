@@ -234,6 +234,13 @@ pub mod fb_op {
     ///
     /// Completion: `Cqe::slab(ud, OK, 0, slab_slot, slab_gen, slot_idx, 0)`.
     pub const SHOW_TOPPLE: u16 = 25;
+
+    /// Update the title bar text of an existing surface owned by the calling client:
+    /// - `args[0]`: `surface_id`
+    /// - Payload in shared `BufferSlab` slot 0: UTF-8 title bytes (truncated to 64 bytes).
+    ///
+    /// Completion: `Cqe::slab(ud, OK, 0, slab_slot, slab_gen, slot_idx, 0)`.
+    pub const SURFACE_SET_TITLE: u16 = 26;
 }
 
 /// Action discriminants for dynamic Start Menu entries published via [`fb_op::PUBLISH_LAUNCHER`].
@@ -1665,6 +1672,46 @@ impl FbServiceClient {
             DEFAULT_IO_SLAB_OFFSET,
             send_len as u32,
             [0; 4],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+        Ok(())
+    }
+
+    /// Updates the title bar text of surface `surface_id` via [`fb_op::SURFACE_SET_TITLE`].
+    pub fn surface_set_title(
+        &mut self,
+        sys: &mut SystemRing,
+        surface_id: u32,
+        title: &str,
+    ) -> Result<(), i64> {
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        let max_len = MAX_SURFACE_TITLE_LEN.min(slot_size);
+        let bytes = title.as_bytes();
+        let mut send_len = bytes.len().min(max_len);
+        while send_len > 0 && !title.is_char_boundary(send_len) {
+            send_len -= 1;
+        }
+        if send_len > 0
+            && !self.rpc.slab_mut().write_from(
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                &bytes[..send_len],
+            )
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            fb_op::SURFACE_SET_TITLE,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            send_len as u32,
+            [surface_id as u64, 0, 0, 0],
         );
         let cqe = self.rpc.submit_sqe(sys, sqe)?;
         if cqe.result < 0 {

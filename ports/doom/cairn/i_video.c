@@ -29,6 +29,9 @@ static uint32_t          g_palette[256];
 static int               g_mouse_buttons = 0;
 static int               g_last_mouse_x = -1;
 static int               g_last_mouse_y = -1;
+static uint64_t          g_fps_window_start_ns = 0ULL;
+static uint32_t          g_fps_frames = 0U;
+static uint32_t          g_last_fps = 0xFFFFFFFFU;
 
 /* Translate Linux evdev keycode + optional ASCII byte into Doom KEY_* / ASCII. */
 static int translate_evdev_key(uint32_t code, uint8_t ascii) {
@@ -183,6 +186,26 @@ void I_FinishUpdate(void) {
         }
     }
     (void)cairn_fb_present(&g_win, 0U, 0U, copy_w, copy_h);
+
+    /* Update live FPS counter in the compositor window title bar every ~500 ms. */
+    g_fps_frames++;
+    uint64_t now_ns = cairn_time_ns();
+    if (g_fps_window_start_ns == 0ULL) {
+        g_fps_window_start_ns = now_ns;
+    } else if (now_ns > g_fps_window_start_ns) {
+        uint64_t dt_ns = now_ns - g_fps_window_start_ns;
+        if (dt_ns >= 500000000ULL) {
+            uint32_t fps = (uint32_t)(((uint64_t)g_fps_frames * 1000000000ULL + (dt_ns / 2ULL)) / dt_ns);
+            g_fps_frames = 0U;
+            g_fps_window_start_ns = now_ns;
+            if (fps != g_last_fps) {
+                g_last_fps = fps;
+                char title[48];
+                snprintf(title, sizeof(title), "DOOM - %u FPS", fps);
+                (void)cairn_fb_set_title(&g_win, title);
+            }
+        }
+    }
 }
 
 void I_ReadScreen(byte *scr) {

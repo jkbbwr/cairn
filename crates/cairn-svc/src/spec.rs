@@ -2118,6 +2118,26 @@ const FB_OPS: &[OpSpec] = &[
         &["ERR_PERM", "ERR_INVAL"],
         "PUBLISH_LAUNCHER (entries)",
     ),
+    op(
+        fb_op::SHOW_TOPPLE,
+        "show_topple",
+        "Paint full-screen graphical CAIRN TOPPLED diagnostic screen and freeze display",
+        "TrustTier::System (Supervisor)",
+        &[f("slab[0]", "UTF-8 diagnostic lines")],
+        "Cqe::slab(result=OK)",
+        &["ERR_PERM", "ERR_INVAL"],
+        "SHOW_TOPPLE (msg)",
+    ),
+    op(
+        fb_op::SURFACE_SET_TITLE,
+        "surface_set_title",
+        "Update title bar text of an owned compositor surface",
+        "Any GUI client (surface owner)",
+        &[f("args[0]", "surface_id"), f("slab[0]", "UTF-8 title (<= 64 B)")],
+        "Cqe::slab(result=OK)",
+        &["ERR_PERM", "ERR_INVAL"],
+        "SURFACE_SET_TITLE args=[sid]",
+    ),
     universal_describe_op("fb", "describe fb"),
 ];
 

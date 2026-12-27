@@ -711,7 +711,8 @@ fn prepare_fb_sqe(sqe: &Sqe, slab: &SlabView, inflight: &mut InflightSlotSet) ->
         | fb_op::PUBLISH_DOMAINS
         | fb_op::INJECT_INPUT
         | fb_op::PUBLISH_LAUNCHER
-        | fb_op::SHOW_TOPPLE => {
+        | fb_op::SHOW_TOPPLE
+        | fb_op::SURFACE_SET_TITLE => {
             RpcServer::acquire_slab_range(slab, inflight, sqe, false)
         }
         _ => errno::OK,
@@ -740,7 +741,7 @@ fn write_describe(
     w.write_str("protocol : ");
     w.write_str(FB_SVC_PROTOCOL);
     w.write_str(
-        "\nops      : INFO(1) FLUSH(5) SHUTDOWN(6) SURFACE_CREATE(7) SURFACE_ATTACH_MEM(8) SURFACE_PRESENT(9) SURFACE_DESTROY(10) POLL_INPUT(11) SET_FOCUS(12) CLIPBOARD_SET(13) CLIPBOARD_GET(14) SURFACE_RESIZE_INFO(15) TOGGLE_DASHBOARD(16) ATTACH_CLIENT(17) DETACH_CLIENT(18) POLL_SPAWN_REQ(19) SPAWN_APP(20) PUBLISH_DOMAINS(21) QUERY_DOMAINS(22) INJECT_INPUT(23) PUBLISH_LAUNCHER(24) SHOW_TOPPLE(25) DESCRIBE(65535)\n",
+        "\nops      : INFO(1) FLUSH(5) SHUTDOWN(6) SURFACE_CREATE(7) SURFACE_ATTACH_MEM(8) SURFACE_PRESENT(9) SURFACE_DESTROY(10) POLL_INPUT(11) SET_FOCUS(12) CLIPBOARD_SET(13) CLIPBOARD_GET(14) SURFACE_RESIZE_INFO(15) TOGGLE_DASHBOARD(16) ATTACH_CLIENT(17) DETACH_CLIENT(18) POLL_SPAWN_REQ(19) SPAWN_APP(20) PUBLISH_DOMAINS(21) QUERY_DOMAINS(22) INJECT_INPUT(23) PUBLISH_LAUNCHER(24) SHOW_TOPPLE(25) SURFACE_SET_TITLE(26) DESCRIBE(65535)\n",
     );
     w.write_str("backend  : ");
     w.write_str(backend_label);
@@ -1014,6 +1015,66 @@ fn dispatch_sqe(
                 None => errno::ERR_INVAL,
             };
             Cqe::simple(sqe.user_data, res, 0)
+        }
+
+        fb_op::SURFACE_SET_TITLE => {
+            let cqe = if err != errno::OK {
+                Cqe::simple(sqe.user_data, err, 0)
+            } else {
+                let surface_id = sqe.args[0] as u32;
+                let title_opt = srv
+                    .slab()
+                    .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                    .map(|b| {
+                        let clamped = &b[..b.len().min(cairn_svc::fb::MAX_SURFACE_TITLE_LEN)];
+                        String::from_utf8_lossy(clamped).into_owned()
+                    });
+                match (title_opt, st.backend.as_mut()) {
+                    (Some(title), Some(be)) => {
+                        let upd_res = {
+                            let mut canvas = be.canvas_mut();
+                            st.compositor.set_surface_title_for_client(
+                                &mut canvas,
+                                owner,
+                                surface_id,
+                                &title,
+                            )
+                        };
+                        match upd_res {
+                            Ok(true) => match be.present() {
+                                Ok(()) => {
+                                    st.flushes = st.flushes.saturating_add(1);
+                                    Cqe::slab(
+                                        sqe.user_data,
+                                        errno::OK,
+                                        0,
+                                        sqe.slab_slot,
+                                        sqe.slab_gen,
+                                        sqe.slot_idx,
+                                        0,
+                                    )
+                                }
+                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                            },
+                            Ok(false) => Cqe::slab(
+                                sqe.user_data,
+                                errno::OK,
+                                0,
+                                sqe.slab_slot,
+                                sqe.slab_gen,
+                                sqe.slot_idx,
+                                0,
+                            ),
+                            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                        }
+                    }
+                    _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                }
+            };
+            if err == errno::OK {
+                let _ = srv.release_slot(sqe.slot_idx);
+            }
+            cqe
         }
 
         fb_op::SURFACE_DESTROY => {
