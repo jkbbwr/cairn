@@ -30,7 +30,7 @@
 #define CAIRN_LIBC_MAX_FDS     64
 #define CAIRN_FD_FIRST_REG     3
 #define CAIRN_FD_INIT_READ_CAP (64U * 1024U)
-#define CAIRN_FD_MAX_FILE_CAP  (2U * 1024U * 1024U)
+#define CAIRN_FD_MAX_FILE_CAP  (64U * 1024U * 1024U)
 #ifndef PATH_MAX
 #  define PATH_MAX 256
 #endif

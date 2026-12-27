@@ -1381,28 +1381,42 @@ fn write_sealed_blob(
     layer: &str,
     digest_hex: &str,
     pubkey_hex: &str,
-) -> Result<()> {
-    if let Some(existing_blob) = find_store_obj(blob_obj)? {
-        let existing_bytes = store::get(blob_obj)?;
+) -> Result<String> {
+    let payload_hash = sha256(payload);
+    let mut target = String::from(blob_obj);
+    if let Some(existing_blob) = find_store_obj(&target)? {
+        let existing_bytes = store::get(&target)?;
         let existing_hash = sha256(&existing_bytes);
-        let payload_hash = sha256(payload);
-        if !ct_eq(&existing_hash, &payload_hash) {
-            return Err(Error::msg(
-                "sealed content blob already exists for this version with different payload",
-            ));
+        if ct_eq(&existing_hash, &payload_hash) {
+            if !existing_blob.sealed {
+                store::seal(&target)?;
+            }
+            return Ok(target);
         }
-        if !existing_blob.sealed {
-            store::seal(blob_obj)?;
+        // Same-version rebuild with different payload: preserve the existing immutable blob
+        // and store this build under a content-addressed `<pkg>@<ver>-<sha8>` name.
+        target = format!("{blob_obj}-{}", short_hex(digest_hex, 8));
+        if let Some(alt_blob) = find_store_obj(&target)? {
+            let alt_bytes = store::get(&target)?;
+            let alt_hash = sha256(&alt_bytes);
+            if !ct_eq(&alt_hash, &payload_hash) {
+                return Err(Error::msg(
+                    "sealed content blob already exists for this digest with different payload",
+                ));
+            }
+            if !alt_blob.sealed {
+                store::seal(&target)?;
+            }
+            return Ok(target);
         }
-        return Ok(());
     }
-    store::put(blob_obj, payload)?;
+    store::put(&target, payload)?;
     set_tags(
-        blob_obj,
+        &target,
         &[
             ("owner", "stone"),
             ("kind", "blob"),
-            ("role", "stone"),
+            ("role", "blob"),
             ("pkg", pkg_name),
             ("version", version),
             ("layer", layer),
@@ -1411,8 +1425,8 @@ fn write_sealed_blob(
         ],
         false,
     )?;
-    store::seal(blob_obj)?;
-    Ok(())
+    store::seal(&target)?;
+    Ok(target)
 }
 
 #[forbid(unsafe_code)]
@@ -1501,7 +1515,7 @@ fn install_verified_bundle(
             .ok_or_else(|| Error::msg("multi-object bin bundle missing primary binary entry"))?;
 
         let bin_digest_hex = hex_encode(&sha256(primary_bin.data));
-        write_sealed_blob(
+        let actual_blob = write_sealed_blob(
             blob_obj,
             primary_bin.data,
             &bundle.manifest.name,
@@ -1521,7 +1535,7 @@ fn install_verified_bundle(
                 ("pkg", &bundle.manifest.name),
                 ("version", &bundle.manifest.version),
                 ("layer", bundle.layer_str()),
-                ("blob", blob_obj),
+                ("blob", actual_blob.as_str()),
                 ("sha256", &bin_digest_hex),
                 ("signed_by", pubkey_hex),
             ],
@@ -1569,7 +1583,7 @@ fn install_verified_bundle(
             ("role", "meta"),
             ("pkg", &bundle.manifest.name),
             ("version", &bundle.manifest.version),
-            ("blob", blob_obj),
+            ("blob", actual_blob.as_str()),
             ("multi", "1"),
         ];
         if !assets_joined.is_empty() {
@@ -1585,7 +1599,7 @@ fn install_verified_bundle(
     }
 
     // Legacy / single-object binary bundle: 100% backwards compatible.
-    write_sealed_blob(
+    let actual_blob = write_sealed_blob(
         blob_obj,
         bundle.payload,
         &bundle.manifest.name,
@@ -1605,7 +1619,7 @@ fn install_verified_bundle(
             ("pkg", &bundle.manifest.name),
             ("version", &bundle.manifest.version),
             ("layer", bundle.layer_str()),
-            ("blob", blob_obj),
+            ("blob", actual_blob.as_str()),
             ("sha256", digest_hex),
             ("signed_by", pubkey_hex),
         ],
@@ -1623,7 +1637,7 @@ fn install_verified_bundle(
             ("role", "meta"),
             ("pkg", &bundle.manifest.name),
             ("version", &bundle.manifest.version),
-            ("blob", blob_obj),
+            ("blob", actual_blob.as_str()),
         ],
         meta_existed,
     )?;
@@ -1747,6 +1761,13 @@ fn load_verified_cached_indexes(trusted: &[TrustedKey]) -> Result<Vec<LoadedRepo
 }
 
 #[forbid(unsafe_code)]
+fn is_versioned_blob(obj: &StoreObjectInfo) -> bool {
+    obj.name.contains('@')
+        || tag_val(obj, "role") == Some("blob")
+        || tag_val(obj, "kind") == Some("blob")
+}
+
+#[forbid(unsafe_code)]
 fn load_installed_packages() -> Result<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
     for filter in ["kind=bin", "kind=sdk"] {
@@ -1754,6 +1775,9 @@ fn load_installed_packages() -> Result<BTreeMap<String, String>> {
             continue;
         };
         for obj in &objs {
+            if is_versioned_blob(obj) {
+                continue;
+            }
             let pkg = tag_val(obj, "pkg").unwrap_or(obj.name.as_str());
             let ver = tag_val(obj, "version").unwrap_or("0.0.0");
             map.insert(String::from(pkg), String::from(ver));
@@ -3452,6 +3476,7 @@ fn cmd_ls(args: &[String]) -> Result<()> {
         if let Ok(sdks) = store::query(Some("kind=sdk")) {
             combined.extend(sdks);
         }
+        combined.retain(|obj| !is_versioned_blob(obj));
         combined
     };
     objs.sort_by(|a, b| a.name.cmp(&b.name));

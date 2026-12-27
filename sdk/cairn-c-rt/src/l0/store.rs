@@ -74,14 +74,17 @@ pub(super) fn translate_tags_csv_to_filter(tags_csv: &str, dst: &mut [u8]) -> Re
     Ok(pos)
 }
 
-/// Decodes wire-encoded `STORE_QUERY` records into newline-delimited UTF-8 lines:
-/// `"<name>\t<size>\t<0|1>\t<k1=v1,k2=v2>\n"`.
-pub(super) fn format_store_query_records(raw: &[u8], out: Option<&mut [u8]>) -> Result<usize, i64> {
+/// Appends wire-encoded `STORE_QUERY` records into `w`, optionally prefixing each line with
+/// `"<id>\t"`.
+fn append_store_records(raw: &[u8], w: &mut OutWriter<'_>, with_id: bool) -> Result<(), i64> {
     let mut r = WireReader::new(raw);
     let count = r.read_u16().ok_or(errno::ERR_INVAL)? as usize;
-    let mut w = OutWriter::new(out);
     for _ in 0..count {
         let hdr = decode_store_obj_summary(&mut r).ok_or(errno::ERR_INVAL)?;
+        if with_id {
+            w.push_u64(hdr.id);
+            w.push_byte(b'\t');
+        }
         w.push_str(hdr.name);
         w.push_byte(b'\t');
         w.push_u64(hdr.size);
@@ -99,6 +102,15 @@ pub(super) fn format_store_query_records(raw: &[u8], out: Option<&mut [u8]>) -> 
         }
         w.push_byte(b'\n');
     }
+    Ok(())
+}
+
+/// Decodes wire-encoded `STORE_QUERY` records into newline-delimited UTF-8 lines:
+/// `"<name>\t<size>\t<0|1>\t<k1=v1,k2=v2>\n"`.
+#[cfg(test)]
+pub(super) fn format_store_query_records(raw: &[u8], out: Option<&mut [u8]>) -> Result<usize, i64> {
+    let mut w = OutWriter::new(out);
+    append_store_records(raw, &mut w, false)?;
     if w.overflowed {
         Err(errno::ERR_OVERFLOW)
     } else {
@@ -108,30 +120,46 @@ pub(super) fn format_store_query_records(raw: &[u8], out: Option<&mut [u8]>) -> 
 
 /// Decodes wire-encoded `STORE_QUERY` records into newline-delimited UTF-8 lines with ID:
 /// `"<id>\t<name>\t<size>\t<0|1>\t<k1=v1,k2=v2>\n"`.
+#[cfg(test)]
 pub(super) fn format_store_find_records(raw: &[u8], out: Option<&mut [u8]>) -> Result<usize, i64> {
-    let mut r = WireReader::new(raw);
-    let count = r.read_u16().ok_or(errno::ERR_INVAL)? as usize;
     let mut w = OutWriter::new(out);
-    for _ in 0..count {
-        let hdr = decode_store_obj_summary(&mut r).ok_or(errno::ERR_INVAL)?;
-        w.push_u64(hdr.id);
-        w.push_byte(b'\t');
-        w.push_str(hdr.name);
-        w.push_byte(b'\t');
-        w.push_u64(hdr.size);
-        w.push_byte(b'\t');
-        w.push_byte(if hdr.sealed { b'1' } else { b'0' });
-        w.push_byte(b'\t');
-        for t in 0..hdr.tag_count {
-            let (k, v) = decode_store_tag_pair(&mut r).ok_or(errno::ERR_INVAL)?;
-            if t > 0 {
-                w.push_byte(b',');
+    append_store_records(raw, &mut w, true)?;
+    if w.overflowed {
+        Err(errno::ERR_OVERFLOW)
+    } else {
+        Ok(w.total)
+    }
+}
+
+/// Paginates `STORE_QUERY` across all pages (`next_cursor == 0` EOF) and formats records into
+/// `out`, never truncating catalogs that span multiple 4 KiB slab pages.
+fn query_all_store_pages(
+    filter: Option<&str>,
+    out: Option<&mut [u8]>,
+    with_id: bool,
+) -> Result<usize, i64> {
+    let mut w = OutWriter::new(out);
+    let mut wire_buf = [0u8; 4096];
+    let mut cursor = 0usize;
+    loop {
+        let (n, next_cursor) = RUNTIME.with_lock(|slot| {
+            let Some(state) = slot.as_mut() else {
+                return Err(errno::ERR_INVAL);
+            };
+            let Some(pc) = state.proc.as_mut() else {
+                return Err(errno::ERR_NOSYS);
+            };
+            let max_len = (pc.slab().slot_size() as usize).min(wire_buf.len());
+            if max_len == 0 {
+                return Err(errno::ERR_INVAL);
             }
-            w.push_str(k);
-            w.push_byte(b'=');
-            w.push_str(v);
+            pc.store_query_page(state.rt.sys(), filter, cursor, &mut wire_buf[..max_len])
+        })?;
+        append_store_records(&wire_buf[..n], &mut w, with_id)?;
+        if next_cursor == 0 || next_cursor <= cursor {
+            break;
         }
-        w.push_byte(b'\n');
+        cursor = next_cursor;
     }
     if w.overflowed {
         Err(errno::ERR_OVERFLOW)
@@ -171,33 +199,13 @@ pub unsafe extern "C" fn cairn_store_query(
         Some(filter_str)
     };
 
-    let mut wire_buf = [0u8; 4096];
-    let wire_len = RUNTIME.with_lock(|slot| {
-        let Some(state) = slot.as_mut() else {
-            return Err(errno::ERR_INVAL);
-        };
-        let Some(pc) = state.proc.as_mut() else {
-            return Err(errno::ERR_NOSYS);
-        };
-        let max_len = (pc.slab().slot_size() as usize).min(wire_buf.len());
-        if max_len == 0 {
-            return Err(errno::ERR_INVAL);
-        }
-        pc.store_query(state.rt.sys(), filter, &mut wire_buf[..max_len])
-    });
-
-    let n = match wire_len {
-        Ok(n) => n,
-        Err(e) => return e,
-    };
-
     let out_opt = if out_buf.is_null() {
         None
     } else {
         Some(unsafe { slice::from_raw_parts_mut(out_buf, out_cap) })
     };
 
-    match format_store_query_records(&wire_buf[..n], out_opt) {
+    match query_all_store_pages(filter, out_opt, false) {
         Ok(written) => written as i64,
         Err(e) => e,
     }
@@ -388,33 +396,13 @@ pub unsafe extern "C" fn cairn_store_find(
         }
     };
 
-    let mut wire_buf = [0u8; 4096];
-    let wire_len = RUNTIME.with_lock(|slot| {
-        let Some(state) = slot.as_mut() else {
-            return Err(errno::ERR_INVAL);
-        };
-        let Some(pc) = state.proc.as_mut() else {
-            return Err(errno::ERR_NOSYS);
-        };
-        let max_len = (pc.slab().slot_size() as usize).min(wire_buf.len());
-        if max_len == 0 {
-            return Err(errno::ERR_INVAL);
-        }
-        pc.store_query(state.rt.sys(), filter, &mut wire_buf[..max_len])
-    });
-
-    let n = match wire_len {
-        Ok(n) => n,
-        Err(e) => return e,
-    };
-
     let out_opt = if out_buf.is_null() {
         None
     } else {
         Some(unsafe { slice::from_raw_parts_mut(out_buf, out_cap) })
     };
 
-    match format_store_find_records(&wire_buf[..n], out_opt) {
+    match query_all_store_pages(filter, out_opt, true) {
         Ok(written) => written as i64,
         Err(e) => e,
     }

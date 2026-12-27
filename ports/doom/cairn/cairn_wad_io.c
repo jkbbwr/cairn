@@ -97,44 +97,53 @@ static int lookup_store_ci(const char *query_name, char *out_name, size_t out_ca
         return 0;
     }
 
-    static uint8_t s_qbuf[4096];
-    int64_t n = cairn_store_query(NULL, 0U, s_qbuf, sizeof(s_qbuf) - 1U);
-    if (n > 0) {
-        s_qbuf[n] = '\0';
-        const char *p = (const char *)s_qbuf;
-        while (*p != '\0') {
-            const char *line = p;
-            const char *nl = strchr(p, '\n');
-            size_t line_len = nl ? (size_t)(nl - line) : strlen(line);
-            p = nl ? (nl + 1) : (line + line_len);
+    /* Probe exact formatted catalog size first so large stores (40+ objects) never truncate. */
+    int64_t need = cairn_store_query(NULL, 0U, NULL, 0U);
+    if (need > 0) {
+        size_t cap = (size_t)need + 1U;
+        uint8_t *qbuf = (uint8_t *)malloc(cap);
+        if (qbuf != NULL) {
+            int64_t n = cairn_store_query(NULL, 0U, qbuf, cap - 1U);
+            if (n > 0) {
+                qbuf[n] = '\0';
+                const char *p = (const char *)qbuf;
+                while (*p != '\0') {
+                    const char *line = p;
+                    const char *nl = strchr(p, '\n');
+                    size_t line_len = nl ? (size_t)(nl - line) : strlen(line);
+                    p = nl ? (nl + 1) : (line + line_len);
 
-            const char *t1 = (const char *)memchr(line, '\t', line_len);
-            if (t1 == NULL) {
-                continue;
-            }
-            size_t name_len = (size_t)(t1 - line);
-            if (name_len == 0U || name_len >= out_cap) {
-                continue;
-            }
-            if (strlen(base) == name_len && strncasecmp(line, base, name_len) == 0) {
-                memcpy(out_name, line, name_len);
-                out_name[name_len] = '\0';
-                /* Parse decimal byte size after first tab */
-                uint64_t sz = 0ULL;
-                const char *sp = t1 + 1;
-                while (sp < line + line_len && *sp >= '0' && *sp <= '9') {
-                    sz = sz * 10ULL + (uint64_t)(*sp - '0');
-                    ++sp;
+                    const char *t1 = (const char *)memchr(line, '\t', line_len);
+                    if (t1 == NULL) {
+                        continue;
+                    }
+                    size_t name_len = (size_t)(t1 - line);
+                    if (name_len == 0U || name_len >= out_cap) {
+                        continue;
+                    }
+                    if (strlen(base) == name_len && strncasecmp(line, base, name_len) == 0) {
+                        memcpy(out_name, line, name_len);
+                        out_name[name_len] = '\0';
+                        /* Parse decimal byte size after first tab */
+                        uint64_t sz = 0ULL;
+                        const char *sp = t1 + 1;
+                        while (sp < line + line_len && *sp >= '0' && *sp <= '9') {
+                            sz = sz * 10ULL + (uint64_t)(*sp - '0');
+                            ++sp;
+                        }
+                        if (out_size != NULL) {
+                            *out_size = sz;
+                        }
+                        free(qbuf);
+                        return 1;
+                    }
                 }
-                if (out_size != NULL) {
-                    *out_size = sz;
-                }
-                return 1;
             }
+            free(qbuf);
         }
     }
 
-    /* Direct exact probe fallback if query buffer overflowed or wasn't listed */
+    /* Direct exact probe fallback if catalog query failed: find real size via exponential + binary probe. */
     uint8_t probe[16];
     int64_t r = cairn_store_get_at(base, 0ULL, probe, sizeof(probe));
     if (r >= 0) {
@@ -143,8 +152,27 @@ static int lookup_store_ci(const char *query_name, char *out_name, size_t out_ca
             memcpy(out_name, base, blen + 1U);
         }
         if (out_size != NULL) {
-            /* Binary-search or probe end if size wasn't returned by query */
-            *out_size = (uint64_t)r;
+            uint64_t sz = (uint64_t)r;
+            if ((size_t)r == sizeof(probe)) {
+                uint8_t b = 0;
+                uint64_t lo = sz;
+                uint64_t hi = 4096ULL;
+                while (hi < (128ULL * 1024ULL * 1024ULL) &&
+                       cairn_store_get_at(base, hi, &b, 1U) == 1) {
+                    lo = hi + 1ULL;
+                    hi <<= 1;
+                }
+                while (lo < hi) {
+                    uint64_t mid = lo + ((hi - lo) >> 1);
+                    if (cairn_store_get_at(base, mid, &b, 1U) == 1) {
+                        lo = mid + 1ULL;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                sz = lo;
+            }
+            *out_size = sz;
         }
         return 1;
     }
@@ -355,7 +383,7 @@ int open(const char *path, int flags, ...) {
             int exists = f->is_fs_write
                 ? lookup_fs_ci(path, found, sizeof(found), &fsz)
                 : lookup_store_ci(path, found, sizeof(found), &fsz);
-            if (exists && fsz > 0ULL && fsz <= 4U * 1024U * 1024U) {
+            if (exists && fsz > 0ULL && fsz <= 64U * 1024U * 1024U) {
                 uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
                 if (buf != NULL) {
                     int64_t n = f->is_fs_write
