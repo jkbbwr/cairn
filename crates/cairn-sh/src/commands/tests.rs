@@ -1557,6 +1557,28 @@ fn commands_net_ping_http_describe() {
     for verb in ["net", "ping", "http", "describe"] {
         assert!(help.contains(verb), "help missing verb '{verb}'");
     }
+
+    // Declarative `net.conf` stored in cairn-store overrides default ping target/count and SNTP host.
+    host.ping_calls.clear();
+    host.fail_ping_seq = None;
+    host.store_put(
+        "net.conf",
+        &[("kind", "config"), ("role", "network"), ("space", "system")],
+        b"default_ping_ip=192.168.77.1\ndefault_ping_count=2\nsntp_host=192.168.77.2\n",
+    )
+    .expect("seed net.conf");
+    exec_command(&mut host, "ping");
+    let out = host.take_out();
+    assert!(out.contains("64 bytes from 192.168.77.1: icmp_seq=1"));
+    assert!(out.contains("64 bytes from 192.168.77.1: icmp_seq=2"));
+    assert_eq!(
+        host.ping_calls,
+        vec![([192, 168, 77, 1], 1), ([192, 168, 77, 1], 2)]
+    );
+
+    exec_command(&mut host, "date --sync");
+    let out = host.take_out();
+    assert!(out.contains("192.168.77.2"));
 }
 
 #[test]

@@ -39,8 +39,9 @@ use cairn_std::DemandZeroHeap;
 use cairn_svc::net::{
     ClientKey, NET_CAP_HTTP, NET_CAP_IPV4, NET_CAP_IPV6, NET_CAP_UDP, NET_IPV6_INFO_SIZE,
     NET_POLICY_FLAG_ATTENUATE, NET_POLICY_SELF, NET_POLICY_WIRE_SIZE, NetAcceptRouter,
-    NetIpv6Info, NetPolicy, PendingAccept, TCP_ACCEPTED_V6_WIRE_SIZE, TcpAcceptedV6,
-    UDP_RECV_V6_HEADER_SIZE, UdpRecvHeaderV6, ipv6_from_u64_pair,
+    NetConfig as DeclarativeNetConfig, NetIpv6Info, NetPolicy, PendingAccept,
+    TCP_ACCEPTED_V6_WIRE_SIZE, TcpAcceptedV6, UDP_RECV_V6_HEADER_SIZE, UdpRecvHeaderV6,
+    ipv6_from_u64_pair,
 };
 use cairn_svc::{
     DEFAULT_MAX_BATCH, HTTP_FLAG_INSECURE, HTTP_FLAG_TLS, MAX_NET_CLIENTS,
@@ -83,6 +84,7 @@ fn write_describe(
     dst: &mut [u8],
     info: &NetInfo,
     ipv6_info: &NetIpv6Info,
+    net_conf: &DeclarativeNetConfig,
     qstats: &QueueStats,
     dns_hits: u64,
     dns_misses: u64,
@@ -93,12 +95,22 @@ fn write_describe(
     w.write_str("service  : net-svc\n");
     w.write_str("protocol : cairn.net.v1\n");
     w.write_str(
-        "ops      : INFO(1) PING(2) DNS(3) HTTP(4,14) TCP(5-9,12) UDP(10-11) POLICY(17-18) IPV6(19-26) SHUTDOWN(13) DESCRIBE(65535)\n",
+        "ops      : INFO(1) PING(2) DNS(3) HTTP(4,14) TCP(5-9,12) UDP(10-11) POLICY(17-18) IPV6(19-26) CONF(27) SHUTDOWN(13) DESCRIBE(65535)\n",
     );
-    w.write_str("mac      : ");
+    w.write_str("iface    : ");
+    w.write_str(&net_conf.interface);
+    w.write_str(" (host=");
+    w.write_str(&net_conf.hostname);
+    w.write_str(" mtu=");
+    w.write_u64(net_conf.mtu as u64);
+    w.write_str(" dhcp=");
+    w.write_str(if net_conf.dhcp { "on" } else { "off" });
+    w.write_str(")\nmac      : ");
     w.write_mac(info.mac);
     w.write_str("\nip       : ");
     w.write_ipv4(info.ip);
+    w.write_str("\ndns      : ");
+    w.write_ipv4(info.dns);
     w.write_str("\nipv6     : ");
     let ll_str = format_ipv6(Ipv6Addr(ipv6_info.link_local));
     w.write_str(&ll_str);
@@ -292,7 +304,7 @@ fn yield_vcore() {
     let _ = ring_enter(enter_flags::YIELD, 0, 0);
 }
 
-fn current_net_info(stack: Option<&NetStack<NetSvcDevice>>) -> NetInfo {
+fn current_net_info(stack: Option<&NetStack<NetSvcDevice>>, dns: Ipv4Addr) -> NetInfo {
     match stack {
         Some(st) => {
             let cfg = st.config();
@@ -303,7 +315,7 @@ fn current_net_info(stack: Option<&NetStack<NetSvcDevice>>) -> NetInfo {
                 ip: cfg.ip.octets(),
                 mask: cfg.mask.octets(),
                 gateway: cfg.gateway.octets(),
-                dns: Ipv4Addr::QEMU_DNS.octets(),
+                dns: dns.octets(),
                 iommu_kind: st.device().iommu_kind(),
                 _reserved1: 0,
             }
@@ -315,7 +327,7 @@ fn current_net_info(stack: Option<&NetStack<NetSvcDevice>>) -> NetInfo {
             ip: [0; 4],
             mask: [0; 4],
             gateway: [0; 4],
-            dns: Ipv4Addr::QEMU_DNS.octets(),
+            dns: dns.octets(),
             iommu_kind: iommu_kind::IDENTITY_FALLBACK,
             _reserved1: 0,
         },
@@ -492,6 +504,8 @@ fn sync_readiness_pages(
 
 struct NetState {
     stack: Option<NetStack<NetSvcDevice>>,
+    net_conf: DeclarativeNetConfig,
+    dns_server: Ipv4Addr,
     dns_bridge: DnsCacheBridge,
     router: NetAcceptRouter,
     supervisor_policy: NetPolicy,
@@ -643,6 +657,7 @@ fn prepare_net_sqe(sqe: &Sqe, slab: &SlabView, inflight: &mut InflightSlotSet) -
             | net_op::UDP_SEND_V6
             | net_op::UDP_RECV_V6
             | net_op::TCP_ACCEPT_V6
+            | net_op::LOAD_NET_CONF
     );
     if !uses_slab {
         return errno::OK;
@@ -653,7 +668,10 @@ fn prepare_net_sqe(sqe: &Sqe, slab: &SlabView, inflight: &mut InflightSlotSet) -
             (sqe.len as usize) >= NET_POLICY_WIRE_SIZE
         }
         net_op::IPV6_INFO => (sqe.len as usize) >= NET_IPV6_INFO_SIZE,
-        net_op::DNS_RESOLVE | net_op::TCP_RECV | net_op::HTTP_READ_CHUNK => sqe.len > 0,
+        net_op::DNS_RESOLVE
+        | net_op::TCP_RECV
+        | net_op::HTTP_READ_CHUNK
+        | net_op::LOAD_NET_CONF => sqe.len > 0,
         net_op::DNS_RESOLVE_AAAA => {
             sqe.len > 0 && slab.validate_range(sqe.slot_idx, 0, 16).is_some()
         }
@@ -1018,8 +1036,11 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let mut dns_bridge = DnsCacheBridge::new(local_v4, local_v6);
     dns_bridge.probe_and_attach(&boot, &mut sys, &mut next_ud);
 
+    let default_conf = DeclarativeNetConfig::default();
     let mut state = NetState {
         stack,
+        dns_server: Ipv4Addr(default_conf.dns),
+        net_conf: default_conf,
         dns_bridge,
         router: NetAcceptRouter::new(),
         supervisor_policy: NetPolicy::full(),
@@ -1165,7 +1186,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                         0,
                     )
                 } else {
-                    let info = current_net_info(st.stack.as_ref());
+                    let info = current_net_info(st.stack.as_ref(), st.dns_server);
                     let encoded = info.to_bytes();
                     let res = match srv.slab_mut().slot_slice_mut(
                         sqe.slot_idx,
@@ -1294,7 +1315,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
                 } else {
                     let server_ip = if sqe.args[0] == 0 {
-                        Ipv4Addr::QEMU_DNS
+                        st.dns_server
                     } else {
                         Ipv4Addr::from_u32(sqe.args[0] as u32)
                     };
@@ -1370,7 +1391,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     )
                 } else {
                     let server_ip = if sqe.args[0] == 0 {
-                        IpAddr::V4(Ipv4Addr::QEMU_DNS.octets())
+                        IpAddr::V4(st.dns_server.octets())
                     } else {
                         IpAddr::V4(Ipv4Addr::from_u32(sqe.args[0] as u32).octets())
                     };
@@ -1496,7 +1517,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                         Ok(IpAddr::V4(cached))
                                     } else {
                                         net.dns_resolve(
-                                            Ipv4Addr::QEMU_DNS,
+                                            st.dns_server,
                                             host,
                                             DEFAULT_NET_POLLS,
                                             yield_vcore,
@@ -1521,7 +1542,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                         Ok(IpAddr::V6(cached))
                                     } else {
                                         net.dns_resolve_aaaa(
-                                            IpAddr::V4(Ipv4Addr::QEMU_DNS.octets()),
+                                            IpAddr::V4(st.dns_server.octets()),
                                             host,
                                             DEFAULT_NET_POLLS,
                                             yield_vcore,
@@ -2322,19 +2343,85 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 }
             }
 
+            net_op::LOAD_NET_CONF => {
+                if err != errno::OK {
+                    Cqe::slab(
+                        sqe.user_data,
+                        err,
+                        0,
+                        sqe.slab_slot,
+                        sqe.slab_gen,
+                        sqe.slot_idx,
+                        0,
+                    )
+                } else if !is_supervisor {
+                    let _ = srv.release_slot(sqe.slot_idx);
+                    Cqe::slab(
+                        sqe.user_data,
+                        errno::ERR_PERM,
+                        0,
+                        sqe.slab_slot,
+                        sqe.slab_gen,
+                        sqe.slot_idx,
+                        0,
+                    )
+                } else {
+                    let parsed = srv
+                        .slab()
+                        .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                        .and_then(|b| core::str::from_utf8(b).ok())
+                        .and_then(|s| DeclarativeNetConfig::parse(s).ok());
+                    let _ = srv.release_slot(sqe.slot_idx);
+                    let res = match parsed {
+                        Some(cfg) => {
+                            let fallback_cfg = NetConfig {
+                                ip: Ipv4Addr(cfg.fallback_ip),
+                                mask: Ipv4Addr(cfg.fallback_netmask()),
+                                gateway: Ipv4Addr(cfg.fallback_gateway),
+                            };
+                            let mut active_dns = Ipv4Addr(cfg.dns);
+                            if let Some(net) = st.stack.as_mut() {
+                                net.set_config(fallback_cfg);
+                                if cfg.dhcp
+                                    && let Ok(lease) = net.dhcp_acquire(256, yield_vcore)
+                                    && let Some(lease_dns) = lease.dns
+                                {
+                                    active_dns = lease_dns;
+                                }
+                            }
+                            st.dns_server = active_dns;
+                            st.net_conf = cfg;
+                            errno::OK
+                        }
+                        None => errno::ERR_INVAL,
+                    };
+                    Cqe::slab(
+                        sqe.user_data,
+                        res,
+                        0,
+                        sqe.slab_slot,
+                        sqe.slab_gen,
+                        sqe.slot_idx,
+                        0,
+                    )
+                }
+            }
+
             SVC_OP_DESCRIBE => {
-                let info = current_net_info(st.stack.as_ref());
+                let info = current_net_info(st.stack.as_ref(), st.dns_server);
                 let ipv6_info = current_ipv6_info(st.stack.as_ref());
                 let qstats = current_queue_stats(st.stack.as_ref());
                 let dns_hits = st.dns_bridge.hits();
                 let dns_misses = st.dns_bridge.misses();
                 let dns_remote = st.dns_bridge.has_remote();
                 let reqs = st.requests_served;
+                let net_conf = st.net_conf.clone();
                 srv.handle_describe(&sqe, err, DESCRIBE_MAX_LEN, |dst| {
                     write_describe(
                         dst,
                         &info,
                         &ipv6_info,
+                        &net_conf,
                         &qstats,
                         dns_hits,
                         dns_misses,

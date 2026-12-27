@@ -355,6 +355,9 @@ cairn_build_and_seed_stage2() {
         echo "[$tag] Reseeding Stage-2 binaries into $store_img..."
         "$seed_bin" pack "$store_img" --size-mb "$store_mb" "$stage2_stage"
     fi
+    "$seed_bin" put "$store_img" --size-mb "$store_mb" \
+        --name net.conf --kind config --space system --tag role=network --tag schema=cairn.net.v1 \
+        "$ROOT_DIR/userspace/net.conf"
 }
 
 cairn_write_limine_conf() {
@@ -389,6 +392,7 @@ cairn_stage_esp() {
 
     local dep_files=(
         "$ROOT_DIR/userspace/boot.tree"
+        "$ROOT_DIR/userspace/net.conf"
         "$EFI_SRC"
         "$bin_dir/cairn-kernel"
         "$bin_dir/init"
@@ -422,6 +426,7 @@ cairn_stage_esp() {
     mkdir -p "$initrd_stage" "$esp_dir/EFI/BOOT" "$esp_dir/boot/limine"
 
     cp "$ROOT_DIR/userspace/boot.tree" "$initrd_stage/boot.tree"
+    cp "$ROOT_DIR/userspace/net.conf" "$initrd_stage/net.conf"
     for b in "${stage1_bins[@]}"; do
         cp "$bin_dir/$b" "$initrd_stage/$b"
     done

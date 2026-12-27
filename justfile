@@ -140,6 +140,7 @@ seed-store arch="aarch64" *ARGS:
     cp "build/sdk-bins-{{arch}}/python.elf" "$STAGE2_STAGE/python"
     cp "build/linux-guest-{{arch}}/hello-linux.elf" "$STAGE2_STAGE/hello-linux"
     ./tools/cairn-store-seed/target/release/cairn-store-seed pack "$STORE_IMG" --size-mb "${CAIRN_STORE_MB:-32}" {{ARGS}} "$STAGE2_STAGE"
+    ./tools/cairn-store-seed/target/release/cairn-store-seed put "$STORE_IMG" --size-mb "${CAIRN_STORE_MB:-32}" --name net.conf --kind config --space system --tag role=network --tag schema=cairn.net.v1 userspace/net.conf
     ./tools/cairn-store-seed/target/release/cairn-store-seed list "$STORE_IMG"
 
 # Build kernel + all userspace ELFs for all 3 architectures

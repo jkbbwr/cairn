@@ -317,6 +317,154 @@ pub fn run_pack(opts: &PackOptions) -> Result<PackSummary, String> {
     })
 }
 
+/// Options for `cairn-store-seed put`.
+#[derive(Clone, Debug)]
+pub struct PutOptions {
+    pub image_path: PathBuf,
+    pub size_mb: u64,
+    pub name: String,
+    pub owner: String,
+    pub kind: String,
+    pub space: Option<String>,
+    pub tags: Vec<(String, String)>,
+    pub seal: bool,
+    pub input_file: PathBuf,
+}
+
+/// Options for `cairn-store-seed tag`.
+#[derive(Clone, Debug)]
+pub struct TagOptions {
+    pub image_path: PathBuf,
+    pub name: String,
+    pub owner: String,
+    pub kind: String,
+    pub tags: Vec<(String, String)>,
+}
+
+/// Executes `cairn-store-seed put`, inserting or updating a single named object with tags.
+pub fn run_put(opts: &PutOptions) -> Result<String, String> {
+    let data = fs::read(&opts.input_file)
+        .map_err(|e| format!("failed to read '{}': {e}", opts.input_file.display()))?;
+    let (mut store, _formatted) = open_or_format_store(&opts.image_path, opts.size_mb, false)?;
+    let now_ns = now_unix_ns();
+
+    if let Some(existing_id) = store
+        .find_scoped_in_space(&opts.owner, opts.space.as_deref(), &opts.kind, &opts.name)
+        .filter(|m| m.sealed)
+        .map(|m| m.id)
+    {
+        store.unseal(existing_id).map_err(|e| {
+            format!(
+                "failed to unseal existing '{}' (id={existing_id}): errno {e}",
+                opts.name
+            )
+        })?;
+    }
+
+    let ctx = AutoMetaContext {
+        owner: &opts.owner,
+        now_ns,
+        default_tier: "admin",
+        default_space: opts.space.as_deref(),
+        sealed: opts.seal,
+    };
+
+    let mut tag_pairs: Vec<(&str, &str)> = Vec::with_capacity(opts.tags.len() + 2);
+    tag_pairs.push(("kind", &opts.kind));
+    if let Some(sp) = opts.space.as_deref() {
+        tag_pairs.push(("space", sp));
+    }
+    for (k, v) in &opts.tags {
+        tag_pairs.push((k.as_str(), v.as_str()));
+    }
+
+    let obj_id = store
+        .put_with_context(&ctx, &opts.name, &tag_pairs, &data, PolicyMode::Strict)
+        .map_err(|e| format!("failed to write '{}' into store: errno {e}", opts.name))?;
+
+    if opts.seal {
+        store
+            .seal(obj_id)
+            .map_err(|e| format!("failed to seal '{}' (id={obj_id}): errno {e}", opts.name))?;
+    }
+
+    let dev = store.into_inner();
+    dev.sync_all()?;
+    Ok(format!(
+        "seeded '{}' (id={obj_id}, kind={}, {} bytes, sealed={}) into {}",
+        opts.name,
+        opts.kind,
+        data.len(),
+        opts.seal,
+        opts.image_path.display()
+    ))
+}
+
+/// Executes `cairn-store-seed tag`, attaching key=value metadata tags to an existing object
+/// (unsealing and re-sealing automatically when the target object is sealed).
+pub fn run_tag(opts: &TagOptions) -> Result<String, String> {
+    let dev = FileBlockDevice::open_existing(&opts.image_path)?;
+    let mut store = CairnStore::mount(dev)
+        .map_err(|e| format!("failed to mount '{}': errno {e}", opts.image_path.display()))?;
+
+    let (obj_id, was_sealed) = store
+        .find_scoped(&opts.owner, &opts.kind, &opts.name)
+        .map(|m| (m.id, m.sealed))
+        .ok_or_else(|| {
+            format!(
+                "object ({}/{}/{}) not found in '{}'",
+                opts.owner,
+                opts.kind,
+                opts.name,
+                opts.image_path.display()
+            )
+        })?;
+
+    if was_sealed {
+        store
+            .unseal(obj_id)
+            .map_err(|e| format!("failed to unseal '{}' (id={obj_id}): errno {e}", opts.name))?;
+    }
+
+    for (k, v) in &opts.tags {
+        // Remove any prior value for the same key before inserting the fresh value.
+        let existing_vals: Vec<String> = store
+            .meta(obj_id)
+            .map(|m| {
+                m.tags
+                    .iter()
+                    .filter(|t| t.key == *k && t.val != *v)
+                    .map(|t| t.val.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for old_val in existing_vals {
+            let _ = store.remove_tag(obj_id, k, &old_val);
+        }
+        store.add_tag(obj_id, k, v).map_err(|e| {
+            format!(
+                "failed to add tag {k}={v} on '{}' (id={obj_id}): errno {e}",
+                opts.name
+            )
+        })?;
+    }
+
+    if was_sealed {
+        store
+            .seal(obj_id)
+            .map_err(|e| format!("failed to re-seal '{}' (id={obj_id}): errno {e}", opts.name))?;
+    }
+
+    let dev = store.into_inner();
+    dev.sync_all()?;
+    Ok(format!(
+        "tagged '{}' (id={obj_id}, {} tag(s), sealed={was_sealed}) in {}",
+        opts.name,
+        opts.tags.len(),
+        opts.image_path.display()
+    ))
+}
+
 /// Formats [`PackSummary`] as a crisp human-readable summary line.
 pub fn format_pack_summary(image_path: &Path, summary: &PackSummary) -> String {
     let action = if summary.formatted {
@@ -405,6 +553,8 @@ Cairn OS host-side CairnStore disk image seeder & inspector
 
 Usage:
   cairn-store-seed pack <store.img> [--size-mb <N>] [--format] <dir_or_files...>
+  cairn-store-seed put  <store.img> --name <name> [--kind <kind>] [--owner <owner>] [--space <space>] [--tag k=v]... [--seal] <file>
+  cairn-store-seed tag  <store.img> <name> [--owner <owner>] [--kind <kind>] <k=v>...
   cairn-store-seed list <store.img>"
     );
 }
@@ -480,6 +630,164 @@ fn dispatch(args: &[String]) -> Result<String, String> {
             };
             let summary = run_pack(&opts)?;
             Ok(format_pack_summary(&image_path, &summary))
+        }
+        "put" => {
+            let mut image_path: Option<PathBuf> = None;
+            let mut size_mb: u64 = DEFAULT_SIZE_MB;
+            let mut name: Option<String> = None;
+            let mut owner = String::from("sys");
+            let mut kind = String::from("config");
+            let mut space: Option<String> = None;
+            let mut tags: Vec<(String, String)> = Vec::new();
+            let mut seal = false;
+            let mut input_file: Option<PathBuf> = None;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--seal" => seal = true,
+                    "--size-mb" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| String::from("put: --size-mb requires a value"))?;
+                        size_mb = val.parse::<u64>().map_err(|_| {
+                            format!("put: invalid --size-mb value '{val}'")
+                        })?;
+                    }
+                    "--name" => {
+                        i += 1;
+                        name = Some(
+                            args.get(i)
+                                .ok_or_else(|| String::from("put: --name requires a value"))?
+                                .clone(),
+                        );
+                    }
+                    "--owner" => {
+                        i += 1;
+                        owner = args
+                            .get(i)
+                            .ok_or_else(|| String::from("put: --owner requires a value"))?
+                            .clone();
+                    }
+                    "--kind" => {
+                        i += 1;
+                        kind = args
+                            .get(i)
+                            .ok_or_else(|| String::from("put: --kind requires a value"))?
+                            .clone();
+                    }
+                    "--space" => {
+                        i += 1;
+                        space = Some(
+                            args.get(i)
+                                .ok_or_else(|| String::from("put: --space requires a value"))?
+                                .clone(),
+                        );
+                    }
+                    "--tag" => {
+                        i += 1;
+                        let kv = args
+                            .get(i)
+                            .ok_or_else(|| String::from("put: --tag requires k=v"))?;
+                        let (k, v) = kv
+                            .split_once('=')
+                            .ok_or_else(|| format!("put: invalid --tag '{kv}' (expected k=v)"))?;
+                        tags.push((String::from(k), String::from(v)));
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("put: unknown flag '{flag}'"));
+                    }
+                    pos => {
+                        if image_path.is_none() {
+                            image_path = Some(PathBuf::from(pos));
+                        } else if input_file.is_none() {
+                            input_file = Some(PathBuf::from(pos));
+                        } else {
+                            return Err(format!("put: unexpected argument '{pos}'"));
+                        }
+                    }
+                }
+                i += 1;
+            }
+
+            let image_path = image_path.ok_or_else(|| String::from("put: missing <store.img>"))?;
+            let input_file = input_file.ok_or_else(|| String::from("put: missing <file>"))?;
+            let name = match name {
+                Some(n) => n,
+                None => input_file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(String::from)
+                    .ok_or_else(|| String::from("put: unable to infer object name"))?,
+            };
+            run_put(&PutOptions {
+                image_path,
+                size_mb,
+                name,
+                owner,
+                kind,
+                space,
+                tags,
+                seal,
+                input_file,
+            })
+        }
+        "tag" => {
+            let mut image_path: Option<PathBuf> = None;
+            let mut name: Option<String> = None;
+            let mut owner = String::from("sys");
+            let mut kind = String::from("bin");
+            let mut tags: Vec<(String, String)> = Vec::new();
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--owner" => {
+                        i += 1;
+                        owner = args
+                            .get(i)
+                            .ok_or_else(|| String::from("tag: --owner requires a value"))?
+                            .clone();
+                    }
+                    "--kind" => {
+                        i += 1;
+                        kind = args
+                            .get(i)
+                            .ok_or_else(|| String::from("tag: --kind requires a value"))?
+                            .clone();
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("tag: unknown flag '{flag}'"));
+                    }
+                    pos => {
+                        if image_path.is_none() {
+                            image_path = Some(PathBuf::from(pos));
+                        } else if name.is_none() {
+                            name = Some(String::from(pos));
+                        } else {
+                            let (k, v) = pos.split_once('=').ok_or_else(|| {
+                                format!("tag: expected k=v argument, got '{pos}'")
+                            })?;
+                            tags.push((String::from(k), String::from(v)));
+                        }
+                    }
+                }
+                i += 1;
+            }
+
+            let image_path = image_path.ok_or_else(|| String::from("tag: missing <store.img>"))?;
+            let name = name.ok_or_else(|| String::from("tag: missing <name>"))?;
+            if tags.is_empty() {
+                return Err(String::from("tag: at least one k=v tag is required"));
+            }
+            run_tag(&TagOptions {
+                image_path,
+                name,
+                owner,
+                kind,
+                tags,
+            })
         }
         "list" => {
             if args.len() != 2 {
@@ -748,5 +1056,75 @@ mod tests {
         let store = CairnStore::mount(dev).unwrap();
         assert!(store.find_scoped("sys", "bin", "tar").is_none());
         assert!(store.find_scoped("sys", "bin", "nc").unwrap().sealed);
+    }
+
+    #[test]
+    fn put_config_and_tag_sealed_binaries() {
+        let tmp = TempDir::new("put-and-tag");
+        let img = tmp.path.join("store.img");
+
+        let bin = tmp.path.join("tracker");
+        let elf = make_mock_elf(b"tracker-elf", 1024);
+        fs::write(&bin, &elf).unwrap();
+
+        run_pack(&PackOptions {
+            image_path: img.clone(),
+            size_mb: 2,
+            force_format: true,
+            inputs: vec![bin],
+        })
+        .expect("pack tracker");
+
+        let conf = tmp.path.join("net.conf");
+        fs::write(&conf, b"interface=eth0\nsntp_host=pool.ntp.org\n").unwrap();
+        run_put(&PutOptions {
+            image_path: img.clone(),
+            size_mb: 2,
+            name: String::from("net.conf"),
+            owner: String::from("sys"),
+            kind: String::from("config"),
+            space: Some(String::from("system")),
+            tags: vec![
+                (String::from("role"), String::from("network")),
+                (String::from("schema"), String::from("cairn.net.v1")),
+            ],
+            seal: false,
+            input_file: conf,
+        })
+        .expect("put net.conf");
+
+        run_tag(&TagOptions {
+            image_path: img.clone(),
+            name: String::from("tracker"),
+            owner: String::from("sys"),
+            kind: String::from("bin"),
+            tags: vec![
+                (String::from("ui"), String::from("gui")),
+                (String::from("label"), String::from("MIDI Tracker")),
+                (String::from("audio"), String::from("play")),
+            ],
+        })
+        .expect("tag tracker");
+
+        let dev = FileBlockDevice::open_existing(&img).unwrap();
+        let mut store = CairnStore::mount(dev).unwrap();
+
+        let net_meta = store
+            .find_scoped_in_space("sys", Some("system"), "config", "net.conf")
+            .unwrap()
+            .clone();
+        assert!(!net_meta.sealed);
+        assert_eq!(net_meta.space(), Some("system"));
+        assert_eq!(net_meta.tag_value("role"), Some("network"));
+        assert_eq!(
+            store.read_all(net_meta.id).unwrap(),
+            b"interface=eth0\nsntp_host=pool.ntp.org\n"
+        );
+
+        let trk = store.find_scoped("sys", "bin", "tracker").unwrap().clone();
+        assert!(trk.sealed);
+        assert_eq!(trk.tag_value("ui"), Some("gui"));
+        assert_eq!(trk.tag_value("label"), Some("MIDI Tracker"));
+        assert_eq!(trk.tag_value("audio"), Some("play"));
     }
 }

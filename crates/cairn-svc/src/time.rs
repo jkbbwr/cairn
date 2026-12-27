@@ -139,6 +139,15 @@ pub mod time_op {
     /// Cleanly shut down and park `time-svc`.
     pub const SHUTDOWN: u16 = 8;
 
+    /// Admin-gated: set the configured default SNTP upstream hostname (from `net.conf`).
+    /// - Request (`slot 0`): UTF-8 hostname (`len` bytes, 1..=253).
+    /// - Response: `Cqe::simple(ud, errno::OK, 0)`.
+    pub const SET_SNTP_HOST: u16 = 9;
+
+    /// Query the configured default SNTP upstream hostname.
+    /// - Response (`slot 1`): UTF-8 hostname bytes (`result = len`).
+    pub const GET_SNTP_HOST: u16 = 10;
+
     /// Universal service self-description (`0xFFFF`).
     pub const DESCRIBE: u16 = crate::SVC_OP_DESCRIBE;
 }
@@ -608,6 +617,9 @@ pub fn parse_time_config(text: &str) -> Option<TimeZoneInfo> {
     TimeZoneInfo::new(name?, offset?)
 }
 
+/// Default SNTP upstream hostname used when `net.conf` has not configured one.
+pub const DEFAULT_SNTP_HOST: &str = "pool.ntp.org";
+
 /// Pure `#![no_std]` + `alloc` Time Synchronization & Clock Discipline state machine
 /// shared by `userspace/time-svc` and host unit tests.
 pub struct TimeEngine {
@@ -619,6 +631,7 @@ pub struct TimeEngine {
     stratum: u8,
     last_sync_mono_ns: u64,
     tz: TimeZoneInfo,
+    sntp_host: String,
     max_delay_ns: i64,
     max_jitter_ns: i64,
     delay_history: Vec<i64>,
@@ -650,6 +663,7 @@ impl TimeEngine {
             stratum: 16,
             last_sync_mono_ns: 0,
             tz: TimeZoneInfo::utc(),
+            sntp_host: String::from(DEFAULT_SNTP_HOST),
             max_delay_ns: TIME_DEFAULT_MAX_DELAY_NS,
             max_jitter_ns: TIME_DEFAULT_MAX_JITTER_NS,
             delay_history: Vec::with_capacity(SAMPLE_HISTORY_CAP),
@@ -662,6 +676,27 @@ impl TimeEngine {
             slews_applied: 0,
             requests_served: 0,
         }
+    }
+
+    /// Returns the configured default SNTP upstream hostname.
+    #[inline]
+    pub fn sntp_host(&self) -> &str {
+        &self.sntp_host
+    }
+
+    /// Sets the configured default SNTP upstream hostname (e.g. from `net.conf`).
+    pub fn set_sntp_host(&mut self, host: &str) -> Result<(), i64> {
+        let trimmed = host.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 253
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        self.sntp_host = String::from(trimmed);
+        Ok(())
     }
 
     /// Seeds initial coarse wall-clock time from a boot RTC / kernel vDSO snapshot
@@ -947,13 +982,15 @@ impl TimeEngine {
         w.write_str("service  : time-svc\n");
         w.write_str("protocol : ");
         w.write_str(TIME_SVC_PROTOCOL);
-        w.write_str("\nops      : NOW(1) SET_OFFSET(2) SLEW_ADJUST(3) SYNC_SAMPLE(4) GET_TZ(5) SET_TZ(6) GET_STATUS(7) SHUTDOWN(8) DESCRIBE(65535)\n");
+        w.write_str("\nops      : NOW(1) SET_OFFSET(2) SLEW_ADJUST(3) SYNC_SAMPLE(4) GET_TZ(5) SET_TZ(6) GET_STATUS(7) SHUTDOWN(8) SET_SNTP_HOST(9) GET_SNTP_HOST(10) DESCRIBE(65535)\n");
         w.write_str("synced   : ");
         w.write_str(if snap.synced { "yes" } else { "no" });
         w.write_str("\nstratum  : ");
         w.write_u64(snap.stratum as u64);
         w.write_str("\ntz       : ");
         w.write_str(snap.tz_name_str());
+        w.write_str("\nsntp     : ");
+        w.write_str(&self.sntp_host);
         w.write_str("\nstore    : ");
         w.write_str(TIME_STORE_OWNER);
         w.write_str("/");
@@ -970,7 +1007,7 @@ impl TimeEngine {
     /// for operations that read request payloads from shared `BufferSlab` memory.
     pub fn prepare_sqe(sqe: &Sqe, slab: &SlabView, inflight: &mut InflightSlotSet) -> i64 {
         match sqe.opcode {
-            time_op::SYNC_SAMPLE | time_op::SET_TZ => {
+            time_op::SYNC_SAMPLE | time_op::SET_TZ | time_op::SET_SNTP_HOST => {
                 RpcServer::acquire_slab_range(slab, inflight, sqe, true)
             }
             _ => errno::OK,
@@ -1094,6 +1131,37 @@ impl TimeEngine {
 
             time_op::SHUTDOWN => {
                 ServerAction::Shutdown(Cqe::simple(sqe.user_data, errno::OK, 0))
+            }
+
+            time_op::SET_SNTP_HOST => {
+                let cqe = if acquire_err != errno::OK {
+                    Cqe::simple(sqe.user_data, acquire_err, 0)
+                } else if !is_admin {
+                    Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+                } else {
+                    let host_str = srv
+                        .slab()
+                        .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                        .and_then(|b| core::str::from_utf8(b).ok())
+                        .map(String::from);
+                    match host_str {
+                        Some(h) => match self.set_sntp_host(&h) {
+                            Ok(()) => Cqe::simple(sqe.user_data, errno::OK, 0),
+                            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                        },
+                        None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                    }
+                };
+                if acquire_err == errno::OK {
+                    let _ = srv.release_slot(sqe.slot_idx);
+                }
+                ServerAction::Reply(cqe)
+            }
+
+            time_op::GET_SNTP_HOST => {
+                let bytes = self.sntp_host.as_bytes().to_vec();
+                let cqe = write_slab_resp(srv, sqe.user_data, &bytes);
+                ServerAction::Reply(cqe)
             }
 
             _ => ServerAction::Reply(Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0)),
@@ -1355,6 +1423,65 @@ impl TimeServiceClient {
             return Err(errno::ERR_INVAL);
         }
         TimeStatus::from_bytes(&buf).ok_or(errno::ERR_INVAL)
+    }
+
+    /// Admin-gated: sets the default SNTP upstream hostname (`time_op::SET_SNTP_HOST`).
+    pub fn set_sntp_host<S: SysRingOps + ?Sized>(
+        &mut self,
+        sys: &mut S,
+        host: &str,
+    ) -> Result<(), i64> {
+        let bytes = host.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > 253
+            || !self.rpc.slab_mut().write_from(
+                TIME_REQ_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                bytes,
+            )
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            time_op::SET_SNTP_HOST,
+            ud,
+            TIME_REQ_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            bytes.len() as u32,
+            [0; 4],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Queries the configured default SNTP upstream hostname (`time_op::GET_SNTP_HOST`).
+    pub fn get_sntp_host<S: SysRingOps + ?Sized>(&mut self, sys: &mut S) -> Result<String, i64> {
+        let ud = self.rpc.next_user_data();
+        let sqe = Sqe {
+            opcode: time_op::GET_SNTP_HOST,
+            user_data: ud,
+            ..Sqe::default()
+        };
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, TIME_RESP_SLOT_IDX)?;
+        let len = cqe.result as usize;
+        let mut buf = alloc::vec![0u8; len];
+        if !self
+            .rpc
+            .slab()
+            .read_into(TIME_RESP_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, &mut buf)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        String::from_utf8(buf).map_err(|_| errno::ERR_INVAL)
     }
 
     /// Queries universal service self-description (`SVC_OP_DESCRIBE`).
@@ -1780,12 +1907,21 @@ mod tests {
             -TIME_MAX_SLEW_PPB
         );
 
+        // Verify SNTP host configuration round-trip (`net.conf` integration).
+        assert_eq!(client.get_sntp_host(&mut sys).expect("default SNTP host"), DEFAULT_SNTP_HOST);
+        client.set_sntp_host(&mut sys, "time.cloudflare.com").expect("SET_SNTP_HOST");
+        assert_eq!(
+            client.get_sntp_host(&mut sys).expect("updated SNTP host"),
+            "time.cloudflare.com"
+        );
+
         // SVC_OP_DESCRIBE + SHUTDOWN.
         let mut dbuf = [0u8; 512];
         let dlen = client.describe(&mut sys, &mut dbuf).expect("DESCRIBE");
         let desc = core::str::from_utf8(&dbuf[..dlen]).unwrap();
         assert!(desc.contains(TIME_SVC_PROTOCOL));
         assert!(desc.contains("America/New_York"));
+        assert!(desc.contains("time.cloudflare.com"));
 
         client.shutdown_service(&mut sys).expect("SHUTDOWN");
         srv_thread.join().unwrap();

@@ -117,16 +117,36 @@ impl InitShellHost {
         let was_none = self.store.is_none();
         let sys = self.sys.as_mut().expect("SystemRing missing");
         ensure_store_opt(&mut self.store, sys, &mut self.next_ud)?;
-        if was_none
-            && let Some(default_tree) = self.archive.find("boot.tree")
-            && let Some(store) = self.store.as_mut()
-            && store.find_by_name("boot.tree").is_none()
-        {
-            let _ = store.put_named(
-                "boot.tree",
-                &[("tag", "config"), ("tag", "system")],
-                default_tree,
-            );
+        if was_none {
+            if let Some(default_tree) = self.archive.find("boot.tree")
+                && let Some(store) = self.store.as_mut()
+                && store.find_by_name("boot.tree").is_none()
+            {
+                let _ = store.put_named(
+                    "boot.tree",
+                    &[("tag", "config"), ("tag", "system")],
+                    default_tree,
+                );
+            }
+            if let Some(store) = self.store.as_mut()
+                && store.find_by_name(cairn_svc::NET_CONF_STORE_NAME).is_none()
+            {
+                let default_net_conf: alloc::vec::Vec<u8> =
+                    match self.archive.find(cairn_svc::NET_CONF_STORE_NAME) {
+                        Some(bytes) => bytes.to_vec(),
+                        None => cairn_svc::NetConfig::default().format_conf().into_bytes(),
+                    };
+                let _ = store.put_named(
+                    cairn_svc::NET_CONF_STORE_NAME,
+                    &[
+                        ("kind", cairn_svc::NET_CONF_STORE_KIND),
+                        ("role", cairn_svc::NET_CONF_STORE_ROLE),
+                        ("space", cairn_svc::NET_CONF_STORE_SPACE),
+                        ("schema", cairn_svc::NET_CONF_STORE_SCHEMA),
+                    ],
+                    &default_net_conf,
+                );
+            }
         }
         Ok(())
     }
@@ -144,7 +164,16 @@ impl InitShellHost {
             NET_DMA_VA,
             NET_IOVA,
         )?;
-        self.net = Some(NetStack::new(drv, NetConfig::qemu_slirp()));
+        let net_cfg = self
+            .load_net_conf_text()
+            .and_then(|s| cairn_svc::NetConfig::parse(&s).ok())
+            .map(|c| NetConfig {
+                ip: cairn_net::Ipv4Addr(c.fallback_ip),
+                mask: cairn_net::Ipv4Addr(c.fallback_netmask()),
+                gateway: cairn_net::Ipv4Addr(c.fallback_gateway),
+            })
+            .unwrap_or_else(NetConfig::qemu_slirp);
+        self.net = Some(NetStack::new(drv, net_cfg));
         Ok(())
     }
 

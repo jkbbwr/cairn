@@ -27,7 +27,9 @@ use cairn_svc::usb::{USB_CLASS_MASK_HID, USB_SVC_PROTOCOL, UsbServiceClient, usb
 use cairn_svc::vault::{VAULT_SVC_PROTOCOL, VaultClient};
 use cairn_svc::{
     BrokerClient, BrokerRecord, LAUNCH_FLAG_INTERACTIVE, LAUNCH_SLAB_SLOT_IDX, LaunchProp,
-    LaunchPropValue, NetServiceClient, TtyServiceClient, encode_launch_block_with_props,
+    LaunchPropValue, NET_CONF_STORE_KIND, NET_CONF_STORE_NAME, NET_CONF_STORE_ROLE,
+    NET_CONF_STORE_SCHEMA, NET_CONF_STORE_SPACE, NetConfig as DeclarativeNetConfig,
+    NetServiceClient, TtyServiceClient, encode_launch_block_with_props,
 };
 use cairn_test::{
     CapId, DomainTelemetry, PAGE_SIZE, Sqe, SystemRing, TrustTier, cap_rights, domain_state,
@@ -670,6 +672,33 @@ impl InitShellHost {
         None
     }
 
+    /// Reads declarative `net.conf` text from `store-svc` (or embedded `cairn-store` /
+    /// `initrd.tar`), returning `None` if absent.
+    pub(crate) fn load_net_conf_text(&mut self) -> Option<String> {
+        if let Some((store_svc, _, _)) = self.store_svc.as_mut() {
+            let mut conf_buf = alloc::vec![0u8; 4096];
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            if let Ok(n) = store_svc.get(sys, NET_CONF_STORE_NAME, &mut conf_buf)
+                && let Ok(s) = core::str::from_utf8(&conf_buf[..n])
+            {
+                return Some(String::from(s));
+            }
+        }
+        if let Some(store) = self.store.as_mut()
+            && let Some(meta) = store.find_by_name(NET_CONF_STORE_NAME).cloned()
+            && let Ok(bytes) = store.read_all(meta.id)
+            && let Ok(s) = core::str::from_utf8(&bytes)
+        {
+            return Some(String::from(s));
+        }
+        if let Some(bytes) = self.archive.find(NET_CONF_STORE_NAME)
+            && let Ok(s) = core::str::from_utf8(bytes)
+        {
+            return Some(String::from(s));
+        }
+        None
+    }
+
     pub(crate) fn spawn_store_svc_instance(&mut self, quota_bytes: u64) -> Option<(CapId, u32)> {
         let elf_bytes = self.find_archive_elf("store-svc")?;
         let attach_res = {
@@ -722,6 +751,30 @@ impl InitShellHost {
                             "boot.tree",
                             &[("tag", "config"), ("tag", "system")],
                             default_tree,
+                        );
+                    }
+                }
+                {
+                    let mut probe = [0u8; 16];
+                    let sys = self.sys.as_mut().expect("SystemRing missing");
+                    if client.get(sys, NET_CONF_STORE_NAME, &mut probe).is_err() {
+                        let default_net_conf: Cow<'static, [u8]> =
+                            match self.archive.find(NET_CONF_STORE_NAME) {
+                                Some(bytes) => Cow::Borrowed(bytes),
+                                None => Cow::Owned(
+                                    DeclarativeNetConfig::default().format_conf().into_bytes(),
+                                ),
+                            };
+                        let _ = client.put(
+                            sys,
+                            NET_CONF_STORE_NAME,
+                            &[
+                                ("kind", NET_CONF_STORE_KIND),
+                                ("role", NET_CONF_STORE_ROLE),
+                                ("space", NET_CONF_STORE_SPACE),
+                                ("schema", NET_CONF_STORE_SCHEMA),
+                            ],
+                            &default_net_conf,
                         );
                     }
                 }
@@ -873,6 +926,10 @@ impl InitShellHost {
                 client.info(sys).ok().is_some_and(|i| i.link_up != 0)
             };
             if link_up {
+                if let Some(conf_text) = self.load_net_conf_text() {
+                    let sys = self.sys.as_mut().expect("SystemRing missing");
+                    let _ = client.load_net_conf(sys, &conf_text);
+                }
                 self.net_svc = Some((client, dom_cap, db_cap));
                 self.net_ep = Some((ep_cap, ep_id));
                 return Some((dom_cap, dom_id));
@@ -1076,6 +1133,12 @@ impl InitShellHost {
                 client.describe(sys, &mut desc).is_ok()
             };
             if ready {
+                if let Some(conf_text) = self.load_net_conf_text()
+                    && let Ok(cfg) = DeclarativeNetConfig::parse(&conf_text)
+                {
+                    let sys = self.sys.as_mut().expect("SystemRing missing");
+                    let _ = client.set_sntp_host(sys, &cfg.sntp_host);
+                }
                 self.time_svc = Some((client, dom_cap, db_cap));
                 self.time_ep = Some((ep_cap, ep_id));
                 return Some((dom_cap, dom_id));

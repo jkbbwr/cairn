@@ -9,7 +9,12 @@
 #[cfg(feature = "alloc")]
 use alloc::collections::{BTreeMap, VecDeque};
 #[cfg(feature = "alloc")]
+use alloc::format;
+#[cfg(feature = "alloc")]
+use alloc::string::String;
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
+use core::fmt;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
@@ -794,6 +799,325 @@ pub mod net_op {
     /// `Cqe::slab(ud, conn_id as i64, 0, slab_slot, slab_gen, slot_idx, peer_port as u32)`
     /// (or `ERR_AGAIN`).
     pub const TCP_ACCEPT_V6: u16 = 26;
+
+    /// Supervisor-only: parse and apply a declarative `net.conf` document stored in shared
+    /// `BufferSlab` (`len` UTF-8 bytes).
+    ///
+    /// Applies fallback IPv4 address/prefix/gateway, DNS server, hostname, and MTU; when
+    /// `dhcp=true`, also attempts bounded DHCPv4 acquisition before falling back cleanly.
+    /// Completion: `Cqe::slab(ud, OK, 0, slab_slot, slab_gen, slot_idx, 0)` (or `ERR_INVAL`/`ERR_PERM`).
+    pub const LOAD_NET_CONF: u16 = 27;
+}
+
+// ============================================================================
+// Declarative `net.conf` Schema, Parser & Formatter
+// ============================================================================
+
+/// Canonical `cairn-store` object name for declarative network configuration.
+pub const NET_CONF_STORE_NAME: &str = "net.conf";
+
+/// Canonical `cairn-store` `kind` tag for `net.conf`.
+pub const NET_CONF_STORE_KIND: &str = "config";
+
+/// Canonical `cairn-store` `role` tag for `net.conf`.
+pub const NET_CONF_STORE_ROLE: &str = "network";
+
+/// Canonical `cairn-store` `space` tag for `net.conf`.
+pub const NET_CONF_STORE_SPACE: &str = "system";
+
+/// Canonical `cairn-store` `schema` tag for `net.conf`.
+pub const NET_CONF_STORE_SCHEMA: &str = "cairn.net.v1";
+
+/// Minimum permitted IPv4 MTU (RFC 791).
+pub const NET_CONF_MIN_MTU: u16 = 576;
+
+/// Maximum permitted Ethernet/jumbo MTU.
+pub const NET_CONF_MAX_MTU: u16 = 9000;
+
+/// Maximum permitted `default_ping_count`.
+pub const NET_CONF_MAX_PING_COUNT: u16 = 100;
+
+/// Parse/validation error returned by [`NetConfig::parse`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetConfError {
+    /// 1-indexed source line where the error occurred.
+    pub line: usize,
+    /// Human-readable static explanation.
+    pub reason: &'static str,
+}
+
+impl fmt::Display for NetConfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "net.conf:{}: {}", self.line, self.reason)
+    }
+}
+
+/// Parses a strict dotted-quad IPv4 literal (`a.b.c.d`).
+pub fn parse_ipv4_quad(s: &str) -> Option<[u8; 4]> {
+    let mut parts = s.split('.');
+    let mut out = [0u8; 4];
+    for slot in &mut out {
+        let part = parts.next()?;
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *slot = part.parse::<u8>().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Converts an IPv4 CIDR prefix length (`0..=32`) to a 4-byte subnet mask.
+#[inline]
+pub const fn ipv4_prefix_to_mask(prefix: u8) -> [u8; 4] {
+    if prefix == 0 {
+        [0, 0, 0, 0]
+    } else if prefix >= 32 {
+        [255, 255, 255, 255]
+    } else {
+        (!0u32 << (32 - prefix)).to_be_bytes()
+    }
+}
+
+/// Declarative network configuration parsed from `net.conf` in `cairn-store`
+/// (`kind=config, role=network, space=system`).
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetConfig {
+    pub interface: String,
+    pub hostname: String,
+    pub dhcp: bool,
+    pub fallback_ip: [u8; 4],
+    pub fallback_prefix: u8,
+    pub fallback_gateway: [u8; 4],
+    pub dns: [u8; 4],
+    pub sntp_host: String,
+    pub default_ping_ip: [u8; 4],
+    pub default_ping_count: u16,
+    pub mtu: u16,
+}
+
+#[cfg(feature = "alloc")]
+impl Default for NetConfig {
+    fn default() -> Self {
+        Self {
+            interface: String::from("eth0"),
+            hostname: String::from("cairn"),
+            dhcp: true,
+            fallback_ip: [10, 0, 2, 15],
+            fallback_prefix: 24,
+            fallback_gateway: [10, 0, 2, 2],
+            dns: [10, 0, 2, 3],
+            sntp_host: String::from("pool.ntp.org"),
+            default_ping_ip: [10, 0, 2, 2],
+            default_ping_count: 3,
+            mtu: 1500,
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+fn is_valid_conf_token(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+#[cfg(feature = "alloc")]
+fn parse_conf_bool(s: &str) -> Option<bool> {
+    match s {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl NetConfig {
+    /// Returns the 4-byte IPv4 subnet mask corresponding to [`Self::fallback_prefix`].
+    #[inline]
+    pub const fn fallback_netmask(&self) -> [u8; 4] {
+        ipv4_prefix_to_mask(self.fallback_prefix)
+    }
+
+    /// Parses a declarative `net.conf` document (`key=value` lines; `#` comments and blank
+    /// lines are ignored). Omitted keys retain their sane [`Default`] values.
+    pub fn parse(src: &str) -> Result<Self, NetConfError> {
+        let mut cfg = Self::default();
+
+        for (idx, raw_line) in src.lines().enumerate() {
+            let line_no = idx + 1;
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let effective = match trimmed.find(" #").or_else(|| trimmed.find("\t#")) {
+                Some(pos) => trimmed[..pos].trim_end(),
+                None => trimmed,
+            };
+            let (raw_k, raw_v) = effective.split_once('=').ok_or(NetConfError {
+                line: line_no,
+                reason: "expected key=value entry",
+            })?;
+            let k = raw_k.trim();
+            let v = raw_v.trim();
+
+            match k {
+                "interface" => {
+                    if !is_valid_conf_token(v, 32) {
+                        return Err(NetConfError {
+                            line: line_no,
+                            reason: "invalid interface name",
+                        });
+                    }
+                    cfg.interface = String::from(v);
+                }
+                "hostname" => {
+                    if !is_valid_conf_token(v, 64) {
+                        return Err(NetConfError {
+                            line: line_no,
+                            reason: "invalid hostname",
+                        });
+                    }
+                    cfg.hostname = String::from(v);
+                }
+                "dhcp" => {
+                    cfg.dhcp = parse_conf_bool(v).ok_or(NetConfError {
+                        line: line_no,
+                        reason: "invalid boolean for dhcp",
+                    })?;
+                }
+                "fallback_ip" => {
+                    cfg.fallback_ip = parse_ipv4_quad(v).ok_or(NetConfError {
+                        line: line_no,
+                        reason: "invalid IPv4 address for fallback_ip",
+                    })?;
+                }
+                "fallback_prefix" => {
+                    let prefix = v.parse::<u8>().ok().filter(|&p| p <= 32).ok_or(NetConfError {
+                        line: line_no,
+                        reason: "invalid CIDR prefix (expected 0..=32)",
+                    })?;
+                    cfg.fallback_prefix = prefix;
+                }
+                "fallback_gateway" => {
+                    cfg.fallback_gateway = parse_ipv4_quad(v).ok_or(NetConfError {
+                        line: line_no,
+                        reason: "invalid IPv4 address for fallback_gateway",
+                    })?;
+                }
+                "dns" => {
+                    cfg.dns = parse_ipv4_quad(v).ok_or(NetConfError {
+                        line: line_no,
+                        reason: "invalid IPv4 address for dns",
+                    })?;
+                }
+                "sntp_host" => {
+                    if !is_valid_conf_token(v, 253) {
+                        return Err(NetConfError {
+                            line: line_no,
+                            reason: "invalid sntp_host",
+                        });
+                    }
+                    cfg.sntp_host = String::from(v);
+                }
+                "default_ping_ip" => {
+                    cfg.default_ping_ip = parse_ipv4_quad(v).ok_or(NetConfError {
+                        line: line_no,
+                        reason: "invalid IPv4 address for default_ping_ip",
+                    })?;
+                }
+                "default_ping_count" => {
+                    let count = v
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|&c| (1..=NET_CONF_MAX_PING_COUNT).contains(&c))
+                        .ok_or(NetConfError {
+                            line: line_no,
+                            reason: "invalid default_ping_count (expected 1..=100)",
+                        })?;
+                    cfg.default_ping_count = count;
+                }
+                "mtu" => {
+                    let mtu = v
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|&m| (NET_CONF_MIN_MTU..=NET_CONF_MAX_MTU).contains(&m))
+                        .ok_or(NetConfError {
+                            line: line_no,
+                            reason: "invalid mtu (expected 576..=9000)",
+                        })?;
+                    cfg.mtu = mtu;
+                }
+                _ => {
+                    return Err(NetConfError {
+                        line: line_no,
+                        reason: "unknown net.conf key",
+                    });
+                }
+            }
+        }
+
+        Ok(cfg)
+    }
+
+    /// Formats this configuration into canonical `net.conf` text.
+    pub fn format_conf(&self) -> String {
+        format!(
+            "# Cairn OS declarative network configuration (`net.conf`).\n\
+             interface={}\n\
+             hostname={}\n\
+             dhcp={}\n\
+             fallback_ip={}.{}.{}.{}\n\
+             fallback_prefix={}\n\
+             fallback_gateway={}.{}.{}.{}\n\
+             dns={}.{}.{}.{}\n\
+             sntp_host={}\n\
+             default_ping_ip={}.{}.{}.{}\n\
+             default_ping_count={}\n\
+             mtu={}\n",
+            self.interface,
+            self.hostname,
+            self.dhcp,
+            self.fallback_ip[0],
+            self.fallback_ip[1],
+            self.fallback_ip[2],
+            self.fallback_ip[3],
+            self.fallback_prefix,
+            self.fallback_gateway[0],
+            self.fallback_gateway[1],
+            self.fallback_gateway[2],
+            self.fallback_gateway[3],
+            self.dns[0],
+            self.dns[1],
+            self.dns[2],
+            self.dns[3],
+            self.sntp_host,
+            self.default_ping_ip[0],
+            self.default_ping_ip[1],
+            self.default_ping_ip[2],
+            self.default_ping_ip[3],
+            self.default_ping_count,
+            self.mtu,
+        )
+    }
+}
+
+/// Parses a declarative `net.conf` document into a [`NetConfig`].
+#[cfg(feature = "alloc")]
+#[inline]
+pub fn parse_net_conf(src: &str) -> Result<NetConfig, NetConfError> {
+    NetConfig::parse(src)
+}
+
+/// Formats a [`NetConfig`] into canonical `net.conf` text.
+#[cfg(feature = "alloc")]
+#[inline]
+pub fn format_net_conf(cfg: &NetConfig) -> String {
+    cfg.format_conf()
 }
 
 /// Bitmask type for per-client attenuated network capabilities ([`NetPolicy::flags`]).
@@ -2432,6 +2756,40 @@ impl NetServiceClient {
     /// returning the number of UTF-8 bytes written.
     pub fn describe(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
         self.rpc.describe_slot(sys, DEFAULT_IO_SLOT_IDX, out)
+    }
+
+    /// Supervisor-only: uploads and applies a declarative `net.conf` document (`net_op::LOAD_NET_CONF`).
+    pub fn load_net_conf<S: SysRingOps + ?Sized>(
+        &mut self,
+        sys: &mut S,
+        conf_text: &str,
+    ) -> Result<(), i64> {
+        let bytes = conf_text.as_bytes();
+        if bytes.is_empty()
+            || !self.rpc.slab_mut().write_from(
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                bytes,
+            )
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            net_op::LOAD_NET_CONF,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            bytes.len() as u32,
+            [0; 4],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+            Ok(())
+        }
     }
 
     /// Sets or monotonically attenuates the [`NetPolicy`] for `target_slot`
@@ -4333,5 +4691,77 @@ mod tests {
         client.shutdown_service(&mut sys).expect("shutdown");
         server_thread.join().expect("server thread panicked");
         while sys_cons.pop_sqe().is_some() {}
+    }
+
+    #[test]
+    fn declarative_net_conf_parse_format_and_validation() {
+        let default_cfg = NetConfig::default();
+        assert_eq!(default_cfg.interface, "eth0");
+        assert_eq!(default_cfg.hostname, "cairn");
+        assert!(default_cfg.dhcp);
+        assert_eq!(default_cfg.fallback_ip, [10, 0, 2, 15]);
+        assert_eq!(default_cfg.fallback_prefix, 24);
+        assert_eq!(default_cfg.fallback_netmask(), [255, 255, 255, 0]);
+        assert_eq!(default_cfg.fallback_gateway, [10, 0, 2, 2]);
+        assert_eq!(default_cfg.dns, [10, 0, 2, 3]);
+        assert_eq!(default_cfg.sntp_host, "pool.ntp.org");
+        assert_eq!(default_cfg.default_ping_ip, [10, 0, 2, 2]);
+        assert_eq!(default_cfg.default_ping_count, 3);
+        assert_eq!(default_cfg.mtu, 1500);
+
+        // Full custom config with comments & whitespace.
+        let custom_src = "\
+# Custom corporate network config
+interface = virt0
+hostname = cairn-lab
+dhcp = false # static only
+fallback_ip = 192.168.50.42
+fallback_prefix = 16
+fallback_gateway = 192.168.0.1
+dns = 1.1.1.1
+sntp_host = time.cloudflare.com
+default_ping_ip = 1.1.1.1
+default_ping_count = 5
+mtu = 1420
+";
+        let cfg = parse_net_conf(custom_src).expect("parse custom net.conf");
+        assert_eq!(cfg.interface, "virt0");
+        assert_eq!(cfg.hostname, "cairn-lab");
+        assert!(!cfg.dhcp);
+        assert_eq!(cfg.fallback_ip, [192, 168, 50, 42]);
+        assert_eq!(cfg.fallback_prefix, 16);
+        assert_eq!(cfg.fallback_netmask(), [255, 255, 0, 0]);
+        assert_eq!(cfg.fallback_gateway, [192, 168, 0, 1]);
+        assert_eq!(cfg.dns, [1, 1, 1, 1]);
+        assert_eq!(cfg.sntp_host, "time.cloudflare.com");
+        assert_eq!(cfg.default_ping_ip, [1, 1, 1, 1]);
+        assert_eq!(cfg.default_ping_count, 5);
+        assert_eq!(cfg.mtu, 1420);
+
+        // Canonical format -> parse round-trip.
+        let formatted = format_net_conf(&cfg);
+        let reparsed = parse_net_conf(&formatted).expect("round-trip net.conf");
+        assert_eq!(reparsed, cfg);
+
+        // Partial config retains defaults for omitted fields.
+        let partial = parse_net_conf("sntp_host=time.nist.gov\ndefault_ping_count=4\n")
+            .expect("partial net.conf");
+        assert_eq!(partial.sntp_host, "time.nist.gov");
+        assert_eq!(partial.default_ping_count, 4);
+        assert_eq!(partial.fallback_ip, [10, 0, 2, 15]);
+
+        // Validation rejections.
+        assert_eq!(parse_net_conf("fallback_ip=999.0.0.1").unwrap_err().line, 1);
+        assert_eq!(parse_net_conf("fallback_prefix=33").unwrap_err().line, 1);
+        assert_eq!(parse_net_conf("dhcp=maybe").unwrap_err().line, 1);
+        assert_eq!(parse_net_conf("mtu=128").unwrap_err().line, 1);
+        assert_eq!(parse_net_conf("default_ping_count=0").unwrap_err().line, 1);
+        assert_eq!(parse_net_conf("unknown_key=1").unwrap_err().line, 1);
+        assert_eq!(parse_net_conf("missing_equals").unwrap_err().line, 1);
+
+        // Prefix mask edge cases.
+        assert_eq!(ipv4_prefix_to_mask(0), [0, 0, 0, 0]);
+        assert_eq!(ipv4_prefix_to_mask(8), [255, 0, 0, 0]);
+        assert_eq!(ipv4_prefix_to_mask(32), [255, 255, 255, 255]);
     }
 }

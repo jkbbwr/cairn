@@ -34,7 +34,69 @@ fn format_unix_utc(unix_secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} UTC")
 }
 
-const DEFAULT_SNTP_HOST: &str = "pool.ntp.org";
+const FALLBACK_SNTP_HOST: &str = "pool.ntp.org";
+const FALLBACK_PING_IP: [u8; 4] = [10, 0, 2, 2];
+const FALLBACK_PING_COUNT: u16 = 3;
+
+struct ShellNetDefaults {
+    sntp_host: String,
+    default_ping_ip: [u8; 4],
+    default_ping_count: u16,
+}
+
+impl Default for ShellNetDefaults {
+    fn default() -> Self {
+        Self {
+            sntp_host: String::from(FALLBACK_SNTP_HOST),
+            default_ping_ip: FALLBACK_PING_IP,
+            default_ping_count: FALLBACK_PING_COUNT,
+        }
+    }
+}
+
+/// Loads declarative `net.conf` defaults from `cairn-store`, falling back cleanly to sane
+/// built-in defaults only if `net.conf` is absent or omits individual keys.
+fn load_shell_net_defaults<H: ShellHost>(host: &mut H) -> ShellNetDefaults {
+    let mut cfg = ShellNetDefaults::default();
+    let Ok(bytes) = host.store_get("net.conf") else {
+        return cfg;
+    };
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        return cfg;
+    };
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let effective = match trimmed.find(" #").or_else(|| trimmed.find("\t#")) {
+            Some(pos) => trimmed[..pos].trim_end(),
+            None => trimmed,
+        };
+        let Some((k, v)) = effective.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        let v = v.trim();
+        match k {
+            "sntp_host" if !v.is_empty() => cfg.sntp_host = String::from(v),
+            "default_ping_ip" => {
+                if let Ok(ip) = parse_ipv4(v) {
+                    cfg.default_ping_ip = ip;
+                }
+            }
+            "default_ping_count" => {
+                if let Ok(n) = v.parse::<u16>()
+                    && n >= 1
+                {
+                    cfg.default_ping_count = n;
+                }
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
 
 pub(super) fn cmd_date<H: ShellHost>(host: &mut H, args: &[String]) {
     if args.is_empty() {
@@ -56,10 +118,16 @@ pub(super) fn cmd_date<H: ShellHost>(host: &mut H, args: &[String]) {
     }
 
     if args[0] == "--sync" && args.len() <= 2 {
+        let conf_sntp = if args.len() < 2 {
+            Some(load_shell_net_defaults(host).sntp_host)
+        } else {
+            None
+        };
         let ntp_host = args
             .get(1)
             .map(String::as_str)
-            .unwrap_or(DEFAULT_SNTP_HOST);
+            .or(conf_sntp.as_deref())
+            .unwrap_or(FALLBACK_SNTP_HOST);
         let ip = match resolve_host_or_ipv4(host, ntp_host) {
             Ok(addr) => addr,
             Err(msg) => {
@@ -281,12 +349,19 @@ pub(super) fn cmd_dns<H: ShellHost>(
 }
 
 pub(super) fn cmd_ping<H: ShellHost>(host: &mut H, args: &[String]) {
-    const DEFAULT_PING_IP: [u8; 4] = [10, 0, 2, 2];
-    const DEFAULT_PING_COUNT: u16 = 3;
     const MAX_PING_COUNT: u16 = 10;
 
+    let net_defaults = if args.len() < 2 {
+        Some(load_shell_net_defaults(host))
+    } else {
+        None
+    };
+
     let ip = match args.first() {
-        None => DEFAULT_PING_IP,
+        None => net_defaults
+            .as_ref()
+            .map(|c| c.default_ping_ip)
+            .unwrap_or(FALLBACK_PING_IP),
         Some(s) => match resolve_host_or_ipv4(host, s) {
             Ok(addr) => addr,
             Err(msg) => {
@@ -297,7 +372,10 @@ pub(super) fn cmd_ping<H: ShellHost>(host: &mut H, args: &[String]) {
     };
 
     let count = match args.get(1) {
-        None => DEFAULT_PING_COUNT,
+        None => net_defaults
+            .as_ref()
+            .map(|c| c.default_ping_count.clamp(1, MAX_PING_COUNT))
+            .unwrap_or(FALLBACK_PING_COUNT),
         Some(s) => match parse_u64_auto(s) {
             Ok(v) if v >= 1 => (v as u16).min(MAX_PING_COUNT),
             _ => {
