@@ -18,8 +18,7 @@ extern crate alloc;
 
 use core::panic::PanicInfo;
 
-use cairn_abi::{CLOCK_VDSO_MAGIC, ClockVdsoPage};
-use cairn_rt::{Sqe, SystemRing, UserBootstrap, errno, opcode, sqe_flags};
+use cairn_rt::{ClockVdso, UserBootstrap, bump_ud, errno, fill_random_csprng};
 use cairn_std::DemandZeroHeap;
 use cairn_svc::vault::{VAULT_SVC_SHUTDOWN_MARKER, VaultEngine, vault_op};
 use cairn_svc::{
@@ -34,59 +33,6 @@ const HEAP_SIZE_BYTES: usize = 16 * 1024 * 1024;
 
 const SYS_UD_DOORBELL_BASE: u64 = 0x564C_0000_0000_0000;
 const FAIL_MARKER_BASE: u64 = 0xDEAD_BEEF_0000_0C00;
-
-#[inline]
-fn bump_ud(seq: &mut u64) -> u64 {
-    *seq = seq.wrapping_add(1);
-    if *seq == 0 {
-        *seq = 1;
-    }
-    *seq
-}
-
-/// Activates hardware-accelerated AES-NI / ARMv8 Crypto / PMULL / PCLMULQDQ dispatch
-/// in `cairn-crypto` when the kernel exposes a valid read-only `ClockVdsoPage`.
-fn init_crypto_hwcap(sys: &mut SystemRing, next_ud: &mut u64) {
-    let Ok(cqe) = sys.submit_sync(Sqe {
-        opcode: opcode::OP_CLOCK_VDSO_MAP,
-        user_data: bump_ud(next_ud),
-        args: [0, 0, 0, 0],
-        ..Sqe::default()
-    }) else {
-        return;
-    };
-    if cqe.result < 0 || cqe.aux64 == 0 {
-        return;
-    }
-    // SAFETY: Ring-0 mapped a read-only, page-aligned `ClockVdsoPage` at `cqe.aux64`.
-    let page = unsafe { &*(cqe.aux64 as *const ClockVdsoPage) };
-    if page.magic == CLOCK_VDSO_MAGIC {
-        cairn_crypto::set_hwcap(page.hwcap);
-    }
-}
-
-/// Fills `dst` with cryptographically strong random bytes from Ring-0's `OP_RANDOM` CSPRNG.
-///
-/// Fails closed with the kernel error code if `OP_RANDOM` is unavailable or fails.
-fn fill_random_csprng(sys: &mut SystemRing, next_ud: &mut u64, dst: &mut [u8]) -> Result<(), i64> {
-    let mut offset = 0usize;
-    while offset < dst.len() {
-        let cqe = sys.submit_sync(Sqe {
-            opcode: opcode::OP_RANDOM,
-            flags: sqe_flags::RANDOM_INLINE,
-            user_data: bump_ud(next_ud),
-            ..Sqe::default()
-        })?;
-        if cqe.result < 0 {
-            return Err(cqe.result);
-        }
-        let chunk = cqe.aux64.to_le_bytes();
-        let take = (dst.len() - offset).min(8);
-        dst[offset..offset + take].copy_from_slice(&chunk[..take]);
-        offset += take;
-    }
-    Ok(())
-}
 
 /// Returns `true` if `op` acquires a shared `BufferSlab` slot in `prepare_sqe`.
 #[inline]
@@ -139,7 +85,9 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     }
 
     // 2. Enable hardware-accelerated AES-GCM / SHA-256 via ClockVdsoPage::hwcap if exposed.
-    init_crypto_hwcap(&mut sys, &mut next_ud);
+    if let Some(hwcap) = ClockVdso::map(&mut sys, &mut next_ud).hwcap() {
+        cairn_crypto::set_hwcap(hwcap);
+    }
 
     let mut state = VaultState {
         engine: VaultEngine::new(),

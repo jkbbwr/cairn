@@ -14,16 +14,15 @@
 use core::panic::PanicInfo;
 use core::ptr::NonNull;
 
-use cairn_abi::{
-    CLOCK_VDSO_MAGIC, CapId, ClockVdsoPage, ConsumerControl, Cqe, PAGE_SIZE, ProducerControl,
-    RingProducer,
-};
+use cairn_abi::{CapId, ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, RingProducer};
 use cairn_input::InputEvent;
 use cairn_input::proto::{
     KEY_DELETE, KEY_DOWN, KEY_END, KEY_HOME, KEY_INSERT, KEY_LEFT, KEY_PAGEDOWN, KEY_PAGEUP,
     KEY_RIGHT, KEY_UP,
 };
-use cairn_rt::{SlabView, Sqe, SystemRing, UserBootstrap, errno, opcode, sqe_clock_vdso_map};
+use cairn_rt::{
+    ClockVdso, SlabView, Sqe, SystemRing, UserBootstrap, bump_ud, errno, opcode, sqe_flags,
+};
 use cairn_std::DemandZeroHeap;
 use cairn_svc::fb::{FbInputEvent, FbServiceClient};
 use cairn_svc::proc::{LAUNCH_SLAB_SLOT_IDX, LaunchPropValue, LaunchView};
@@ -76,32 +75,6 @@ const FB_SINK_RING_VA: u64 = 0x0000_0000_0C00_0000;
 
 /// Dedicated virtual address window for attaching the optional `tty-svc` sink SPSC ring.
 const TTY_SINK_RING_VA: u64 = 0x0000_0000_0C40_0000;
-
-#[inline]
-fn bump_ud(seq: &mut u64) -> u64 {
-    *seq = seq.wrapping_add(1);
-    *seq
-}
-
-/// Reads monotonic milliseconds from the read-only Clock vDSO page, falling back to `OP_SYS_INFO(3)`.
-fn monotonic_ms(vdso_va: usize, sys: &mut SystemRing, next_ud: &mut u64) -> u64 {
-    if vdso_va != 0 {
-        let page = unsafe { &*(vdso_va as *const ClockVdsoPage) };
-        if let Some(ns) = page.read_mono_ns() {
-            return ns / 1_000_000;
-        }
-    }
-    sys.submit_sync(Sqe {
-        opcode: opcode::OP_SYS_INFO,
-        user_data: bump_ud(next_ud),
-        args: [3, 0, 0, 0],
-        ..Sqe::default()
-    })
-    .ok()
-    .filter(|c| c.result >= 0)
-    .map(|c| c.aux64 / 1_000_000)
-    .unwrap_or(0)
-}
 
 /// Converts a canonical [`cairn_input::InputEvent`] into a packed 16-byte [`FbInputEvent`].
 #[inline]
@@ -683,6 +656,20 @@ fn attach_sink_endpoint(
     let ring_len = (cqe.aux64 & 0xFFFF_FFFF) as u32;
     let slot_size = (cqe.aux64 >> 32) as u32;
     if ring_len < 2 || !ring_len.is_power_of_two() || slot_size < PAGE_SIZE as u32 {
+        let _ = sys.submit_sync(Sqe {
+            opcode: opcode::OP_CAP_REVOKE,
+            flags: sqe_flags::FORCE_CASCADE,
+            cap_or_grant: db_cap.raw(),
+            user_data: bump_ud(next_ud),
+            ..Sqe::default()
+        });
+        let _ = sys.submit_sync(Sqe {
+            opcode: opcode::OP_MEM_UNMAP,
+            cap_or_grant: CapId::SELF_DOMAIN.raw(),
+            user_data: bump_ud(next_ud),
+            args: [ring_va, (18 * PAGE_SIZE) as u64, 0, 0],
+            ..Sqe::default()
+        });
         return None;
     }
     let slot_count = if slot_size <= PAGE_SIZE as u32 { 16 } else { 8 };
@@ -864,18 +851,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     }
 
     // Map Clock vDSO page for zero-syscall software key-repeat & topology rescan timing.
-    let vdso_va = match sys.submit_sync(sqe_clock_vdso_map(0, bump_ud(&mut next_ud))) {
-        Ok(cqe) if cqe.result >= 0 && cqe.aux64 != 0 => {
-            let va = cqe.aux64 as usize;
-            let page = unsafe { &*(va as *const ClockVdsoPage) };
-            if page.magic == CLOCK_VDSO_MAGIC {
-                va
-            } else {
-                0
-            }
-        }
-        _ => 0,
-    };
+    let clock = ClockVdso::map(&mut sys, &mut next_ud);
 
     let Some(mut usb) = (unsafe { UsbServiceClient::from_bootstrap(&boot) }) else {
         RpcServer::park_forever();
@@ -884,11 +860,15 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let mut state = HidServiceState::new();
     discover_sinks(&boot, &mut sys, &mut next_ud, &mut state);
     state.discover_and_claim(&mut usb, &mut sys);
-    let mut next_rescan_ms =
-        monotonic_ms(vdso_va, &mut sys, &mut next_ud).saturating_add(RESCAN_INTERVAL_MS);
+    let mut next_rescan_ms = clock
+        .mono_ms_or_sys_info(&mut sys, &mut next_ud)
+        .unwrap_or(0)
+        .saturating_add(RESCAN_INTERVAL_MS);
 
     loop {
-        let now_ms = monotonic_ms(vdso_va, &mut sys, &mut next_ud);
+        let now_ms = clock
+            .mono_ms_or_sys_info(&mut sys, &mut next_ud)
+            .unwrap_or(0);
         let activity = state.poll_devices(&mut usb, &mut sys, now_ms);
 
         if now_ms >= next_rescan_ms {

@@ -13,14 +13,15 @@ extern crate alloc;
 
 use core::panic::PanicInfo;
 
-use cairn_abi::{CLOCK_VDSO_MAGIC, CapId, ClockVdsoPage, Sqe, errno, opcode, sqe_flags};
-use cairn_rt::{SystemRing, UserBootstrap};
+use cairn_abi::errno;
+use cairn_rt::{ClockVdso, UserBootstrap, bump_ud, fill_random_csprng};
 use cairn_std::DemandZeroHeap;
 use cairn_svc::session::{
     SESSION_SVC_SHUTDOWN_MARKER, SessionEngine, init_crypto_hwcap, session_op,
 };
 use cairn_svc::{
     DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, RpcServer, SVC_OP_DESCRIBE, ServerAction,
+    park_with_wait_any,
 };
 
 #[global_allocator]
@@ -35,80 +36,10 @@ const IDLE_WAIT_ANY_TIMEOUT_NS: u64 = 50_000_000;
 const SYS_UD_DOORBELL_BASE: u64 = 0x5345_0000_0000_0000;
 const FAIL_MARKER_BASE: u64 = 0xDEAD_BEEF_0000_0E00;
 
-#[inline]
-fn bump_ud(seq: &mut u64) -> u64 {
-    *seq = seq.wrapping_add(1);
-    if *seq == 0 {
-        *seq = 1;
-    }
-    *seq
-}
-
-/// Maps Ring-0's read-only `ClockVdsoPage` for zero-syscall monotonic timestamps and
-/// hardware-accelerated crypto dispatch.
-fn map_clock_vdso(sys: &mut SystemRing, next_ud: &mut u64) -> Option<&'static ClockVdsoPage> {
-    let cqe = sys
-        .submit_sync(Sqe {
-            opcode: opcode::OP_CLOCK_VDSO_MAP,
-            user_data: bump_ud(next_ud),
-            args: [0, 0, 0, 0],
-            ..Sqe::default()
-        })
-        .ok()?;
-    if cqe.result < 0 || cqe.aux64 == 0 {
-        return None;
-    }
-    // SAFETY: Ring-0 mapped a read-only, page-aligned `ClockVdsoPage` at `cqe.aux64`.
-    let page = unsafe { &*(cqe.aux64 as *const ClockVdsoPage) };
-    if page.magic != CLOCK_VDSO_MAGIC {
-        return None;
-    }
-    init_crypto_hwcap(page.hwcap);
-    Some(page)
-}
-
-/// Fills `dst` with cryptographically strong random bytes from Ring-0's `OP_RANDOM` CSPRNG.
-fn fill_random_csprng(sys: &mut SystemRing, next_ud: &mut u64, dst: &mut [u8]) -> Result<(), i64> {
-    let mut offset = 0usize;
-    while offset < dst.len() {
-        let cqe = sys.submit_sync(Sqe {
-            opcode: opcode::OP_RANDOM,
-            flags: sqe_flags::RANDOM_INLINE,
-            user_data: bump_ud(next_ud),
-            ..Sqe::default()
-        })?;
-        if cqe.result < 0 {
-            return Err(cqe.result);
-        }
-        let chunk = cqe.aux64.to_le_bytes();
-        let take = (dst.len() - offset).min(8);
-        dst[offset..offset + take].copy_from_slice(&chunk[..take]);
-        offset += take;
-    }
-    Ok(())
-}
-
 struct SessionState {
     engine: SessionEngine,
-    clock_vdso: Option<&'static ClockVdsoPage>,
-    fallback_mono_ns: u64,
+    clock: ClockVdso,
     next_ud: u64,
-}
-
-impl SessionState {
-    fn now_mono_ns(&mut self) -> u64 {
-        if let Some(vdso) = self.clock_vdso
-            && let Some(ns) = vdso.read_mono_ns()
-            && ns > 0
-        {
-            if ns > self.fallback_mono_ns {
-                self.fallback_mono_ns = ns;
-            }
-            return ns;
-        }
-        self.fallback_mono_ns = self.fallback_mono_ns.saturating_add(1);
-        self.fallback_mono_ns
-    }
 }
 
 #[unsafe(no_mangle)]
@@ -136,12 +67,14 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     }
 
     // 2. Map read-only ClockVdsoPage for zero-syscall monotonic idle timers & crypto hwcap.
-    let clock_vdso = map_clock_vdso(&mut sys, &mut next_ud);
+    let clock = ClockVdso::map(&mut sys, &mut next_ud);
+    if let Some(hwcap) = clock.hwcap() {
+        init_crypto_hwcap(hwcap);
+    }
 
     let mut state = SessionState {
         engine: SessionEngine::new(),
-        clock_vdso,
-        fallback_mono_ns: 0,
+        clock,
         next_ud,
     };
 
@@ -176,7 +109,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     ))
                 } else {
                     let uses_slab = SessionEngine::op_uses_slab(sqe.opcode);
-                    let now_ns = state.now_mono_ns();
+                    let now_ns = state.clock.mono_ns();
                     let next_ud = &mut state.next_ud;
                     let (cqe, is_shutdown) = state.engine.handle_sqe(
                         server.slab_mut(),
@@ -214,19 +147,16 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
 
         // Periodically enforce idle auto-locks before parking in OP_WAIT_ANY.
-        let now_ns = state.now_mono_ns();
+        let now_ns = state.clock.mono_ns();
         let _ = state.engine.sweep_idle_locks(now_ns);
 
-        if server.peer_mut().arm_notify_and_check_empty()
-            && !active_bitmap.any_pending(server.watch_words())
-        {
-            let wait_ud = bump_ud(&mut state.next_ud);
-            let _ = sys.wait_any(
-                [CapId::SELF_SYSTEM_RING, CapId::INVALID, CapId::INVALID],
-                IDLE_WAIT_ANY_TIMEOUT_NS,
-                wait_ud,
-            );
-        }
+        park_with_wait_any(
+            &mut server,
+            &mut sys,
+            active_bitmap,
+            &mut state.next_ud,
+            IDLE_WAIT_ANY_TIMEOUT_NS,
+        );
     }
 
     RpcServer::shutdown_and_park(&mut sys, SESSION_SVC_SHUTDOWN_MARKER)

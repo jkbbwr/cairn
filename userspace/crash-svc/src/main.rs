@@ -13,12 +13,13 @@ extern crate alloc;
 
 use core::panic::PanicInfo;
 
-use cairn_abi::{CLOCK_VDSO_MAGIC, CapId, ClockVdsoPage, Sqe, errno, opcode};
-use cairn_rt::{SystemRing, UserBootstrap};
+use cairn_abi::errno;
+use cairn_rt::{ClockVdso, UserBootstrap, bump_ud};
 use cairn_std::DemandZeroHeap;
 use cairn_svc::crash::{CRASH_SVC_SHUTDOWN_MARKER, CrashEngine, crash_op};
 use cairn_svc::{
     DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, RpcServer, SVC_OP_DESCRIBE, ServerAction,
+    park_with_wait_any,
 };
 
 #[global_allocator]
@@ -33,57 +34,10 @@ const IDLE_WAIT_ANY_TIMEOUT_NS: u64 = 50_000_000;
 const SYS_UD_DOORBELL_BASE: u64 = 0x4352_0000_0000_0000;
 const FAIL_MARKER_BASE: u64 = 0xDEAD_BEEF_0000_0F20;
 
-#[inline]
-fn bump_ud(seq: &mut u64) -> u64 {
-    *seq = seq.wrapping_add(1);
-    if *seq == 0 {
-        *seq = 1;
-    }
-    *seq
-}
-
-/// Maps Ring-0's read-only `ClockVdsoPage` for zero-syscall monotonic timestamps.
-fn map_clock_vdso(sys: &mut SystemRing, next_ud: &mut u64) -> Option<&'static ClockVdsoPage> {
-    let cqe = sys
-        .submit_sync(Sqe {
-            opcode: opcode::OP_CLOCK_VDSO_MAP,
-            user_data: bump_ud(next_ud),
-            args: [0, 0, 0, 0],
-            ..Sqe::default()
-        })
-        .ok()?;
-    if cqe.result < 0 || cqe.aux64 == 0 {
-        return None;
-    }
-    // SAFETY: Ring-0 mapped a read-only, page-aligned `ClockVdsoPage` at `cqe.aux64`.
-    let page = unsafe { &*(cqe.aux64 as *const ClockVdsoPage) };
-    if page.magic != CLOCK_VDSO_MAGIC {
-        return None;
-    }
-    Some(page)
-}
-
 struct CrashState {
     engine: CrashEngine,
-    clock_vdso: Option<&'static ClockVdsoPage>,
-    fallback_mono_ns: u64,
+    clock: ClockVdso,
     next_ud: u64,
-}
-
-impl CrashState {
-    fn now_mono_ns(&mut self) -> u64 {
-        if let Some(vdso) = self.clock_vdso
-            && let Some(ns) = vdso.read_mono_ns()
-            && ns > 0
-        {
-            if ns > self.fallback_mono_ns {
-                self.fallback_mono_ns = ns;
-            }
-            return ns;
-        }
-        self.fallback_mono_ns = self.fallback_mono_ns.saturating_add(1);
-        self.fallback_mono_ns
-    }
 }
 
 #[unsafe(no_mangle)]
@@ -111,12 +65,11 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     }
 
     // 2. Map read-only ClockVdsoPage for zero-syscall monotonic crash timestamps.
-    let clock_vdso = map_clock_vdso(&mut sys, &mut next_ud);
+    let clock = ClockVdso::map(&mut sys, &mut next_ud);
 
     let mut state = CrashState {
         engine: CrashEngine::new(),
-        clock_vdso,
-        fallback_mono_ns: 0,
+        clock,
         next_ud,
     };
 
@@ -152,7 +105,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     ))
                 } else {
                     let uses_slab = CrashEngine::op_uses_slab(sqe.opcode);
-                    let now_ns = state.now_mono_ns();
+                    let now_ns = state.clock.mono_ns();
                     let (cqe, is_shutdown) = state.engine.handle_sqe(
                         server.slab_mut(),
                         &sqe,
@@ -188,16 +141,13 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             continue;
         }
 
-        if server.peer_mut().arm_notify_and_check_empty()
-            && !active_bitmap.any_pending(server.watch_words())
-        {
-            let wait_ud = bump_ud(&mut state.next_ud);
-            let _ = sys.wait_any(
-                [CapId::SELF_SYSTEM_RING, CapId::INVALID, CapId::INVALID],
-                IDLE_WAIT_ANY_TIMEOUT_NS,
-                wait_ud,
-            );
-        }
+        park_with_wait_any(
+            &mut server,
+            &mut sys,
+            active_bitmap,
+            &mut state.next_ud,
+            IDLE_WAIT_ANY_TIMEOUT_NS,
+        );
     }
 
     RpcServer::shutdown_and_park(&mut sys, CRASH_SVC_SHUTDOWN_MARKER)

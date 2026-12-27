@@ -4,191 +4,116 @@ use alloc::format;
 use alloc::string::String;
 use core::fmt::Write as _;
 
+use cairn_rt::RingProducer;
 use cairn_sh::{ShellHost, domain_state_name, iommu_kind_name, trust_tier_name};
 use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes};
 use cairn_svc::{BlkServiceClient, BrokerRecord, TtyServiceClient};
 use cairn_test::{
-    CapId, TrustTier, domain_state, errno, spawn_role, sqe_cap_revoke, sqe_flags,
-    sqe_inspect_domain, sqe_quota_split,
+    CapId, SlabView, SystemRing, TrustTier, domain_state, errno, spawn_role, sqe_inspect_domain,
+    sqe_quota_split,
 };
 
-use super::rings::{create_producer_ring, unmap_blk_svc_ring, unmap_peer_ring};
+use super::rings::{create_producer_ring, unmap_peer_ring};
+use super::slot::{ServiceClient, describe_live_client};
 use crate::sh_host::InitShellHost;
 use crate::{BLK_SVC_RING_VA, CHILD_DOMAIN_QUOTA_BYTES, TTY_SVC_RING_VA};
 
 impl InitShellHost {
+    /// Spawns a temporary one-shot `TrustTier::System` service from `initrd.tar`, runs
+    /// `probe_and_describe`, shuts it down, and tears down all caps & ring mappings cleanly.
+    fn describe_oneshot_svc<C: ServiceClient>(
+        &mut self,
+        archive_elf: &str,
+        ring_va: u64,
+        build: impl FnOnce(RingProducer, SlabView, CapId) -> C,
+        prepare: impl FnOnce(&mut C, &mut SystemRing) -> Result<(), i64>,
+    ) -> Result<String, i64> {
+        let elf_bytes = self.archive.find(archive_elf).ok_or(errno::ERR_INVAL)?;
+        let quota_slot = self.alloc_shell_quota_slot()?;
+
+        let (prod, slab, db_cap, ep_cap, ep_id) = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            create_producer_ring(sys, &mut self.next_ud, ring_va)?
+        };
+
+        let ud_qs = self.alloc_ud();
+        if let Err(e) = self.submit(sqe_quota_split(
+            CapId::SELF_QUOTA,
+            CHILD_DOMAIN_QUOTA_BYTES,
+            quota_slot,
+            ud_qs,
+        )) {
+            self.revoke_cascade(ep_cap);
+            self.revoke_cascade(db_cap);
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            unmap_peer_ring(sys, &mut self.next_ud, ring_va);
+            return Err(e);
+        }
+
+        let cfg = SpawnConfig {
+            quota_cap: quota_slot,
+            trust_tier: TrustTier::System,
+            endpoint_cap: ep_cap,
+            role: spawn_role::IPC_CONSUMER,
+            loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
+        };
+        let spawn_res = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+        };
+        let (dom_cap, dom_id) = match spawn_res {
+            Ok(v) => v,
+            Err(e) => {
+                self.revoke_cascade(quota_slot);
+                self.revoke_cascade(ep_cap);
+                self.revoke_cascade(db_cap);
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                unmap_peer_ring(sys, &mut self.next_ud, ring_va);
+                return Err(e);
+            }
+        };
+
+        let mut client = build(prod, slab, db_cap);
+        let desc_res: Result<String, i64> = {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            (|| {
+                prepare(&mut client, sys)?;
+                let mut desc_buf = [0u8; 512];
+                let desc_len = client.describe_svc(sys, &mut desc_buf)?;
+                let _ = client.shutdown_svc(sys);
+                let live =
+                    core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
+                Ok(format!(
+                    "{live}domain   : {dom_id} (endpoint={ep_id}, tier=system)"
+                ))
+            })()
+        };
+
+        self.teardown_ring_service_caps(dom_cap, Some((ep_cap, ep_id)), db_cap, quota_slot, ring_va);
+        desc_res
+    }
+
     pub(crate) fn describe_blk_svc_live(&mut self) -> Result<String, i64> {
         // Release any in-process blk0 mount so out-of-process blk-svc owns PCI blk0 cleanly.
         if let Some((drv, _vol)) = self.blk.take() {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = drv.shutdown_and_unmap(sys, &mut self.next_ud);
         }
-
-        let elf_bytes = self.archive.find("blk-svc.elf").ok_or(errno::ERR_INVAL)?;
-        let quota_slot = self.alloc_shell_quota_slot()?;
-
-        let (prod, slab, db_cap, ep_cap, ep_id) = {
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            create_producer_ring(sys, &mut self.next_ud, BLK_SVC_RING_VA)?
-        };
-
-        let ud_qs = self.alloc_ud();
-        if let Err(e) = self.submit(sqe_quota_split(
-            CapId::SELF_QUOTA,
-            CHILD_DOMAIN_QUOTA_BYTES,
-            quota_slot,
-            ud_qs,
-        )) {
-            let ud_ep = self.alloc_ud();
-            let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
-            let ud_db = self.alloc_ud();
-            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            unmap_blk_svc_ring(sys, &mut self.next_ud);
-            return Err(e);
-        }
-
-        let cfg = SpawnConfig {
-            quota_cap: quota_slot,
-            trust_tier: TrustTier::System,
-            endpoint_cap: ep_cap,
-            role: spawn_role::IPC_CONSUMER,
-            loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
-        };
-        let spawn_res = {
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
-        };
-        let (dom_cap, dom_id) = match spawn_res {
-            Ok(v) => v,
-            Err(e) => {
-                let ud_q = self.alloc_ud();
-                let _ = self.submit(sqe_cap_revoke(quota_slot, sqe_flags::FORCE_CASCADE, ud_q));
-                let ud_ep = self.alloc_ud();
-                let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
-                let ud_db = self.alloc_ud();
-                let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
-                let sys = self.sys.as_mut().expect("SystemRing missing");
-                unmap_blk_svc_ring(sys, &mut self.next_ud);
-                return Err(e);
-            }
-        };
-
-        let mut client = BlkServiceClient::new(prod, slab, db_cap);
-        let desc_res: Result<String, i64> = {
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            (|| {
-                let _ = client.attach(sys, 0)?;
-                let mut desc_buf = [0u8; 512];
-                let desc_len = client.describe(sys, &mut desc_buf)?;
-                let _ = client.shutdown_service(sys);
-                let live =
-                    core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
-                Ok(format!(
-                    "{}domain   : {dom_id} (endpoint={ep_id}, tier=system)",
-                    live
-                ))
-            })()
-        };
-
-        let ud_dom = self.alloc_ud();
-        let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_dom));
-        let ud_ep = self.alloc_ud();
-        let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
-        let ud_db = self.alloc_ud();
-        let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
-        let ud_q = self.alloc_ud();
-        let _ = self.submit(sqe_cap_revoke(quota_slot, sqe_flags::FORCE_CASCADE, ud_q));
-        {
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            unmap_blk_svc_ring(sys, &mut self.next_ud);
-        }
-
-        desc_res
+        self.describe_oneshot_svc(
+            "blk-svc.elf",
+            BLK_SVC_RING_VA,
+            BlkServiceClient::new,
+            |client, sys| client.attach(sys, 0).map(|_| ()),
+        )
     }
 
     pub(crate) fn describe_tty_svc_live(&mut self) -> Result<String, i64> {
-        let elf_bytes = self.archive.find("tty-svc.elf").ok_or(errno::ERR_INVAL)?;
-        let quota_slot = self.alloc_shell_quota_slot()?;
-
-        let (prod, slab, db_cap, ep_cap, ep_id) = {
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            create_producer_ring(sys, &mut self.next_ud, TTY_SVC_RING_VA)?
-        };
-
-        let ud_qs = self.alloc_ud();
-        if let Err(e) = self.submit(sqe_quota_split(
-            CapId::SELF_QUOTA,
-            CHILD_DOMAIN_QUOTA_BYTES,
-            quota_slot,
-            ud_qs,
-        )) {
-            let ud_ep = self.alloc_ud();
-            let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
-            let ud_db = self.alloc_ud();
-            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            unmap_peer_ring(sys, &mut self.next_ud, TTY_SVC_RING_VA);
-            return Err(e);
-        }
-
-        let cfg = SpawnConfig {
-            quota_cap: quota_slot,
-            trust_tier: TrustTier::System,
-            endpoint_cap: ep_cap,
-            role: spawn_role::IPC_CONSUMER,
-            loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
-        };
-        let spawn_res = {
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
-        };
-        let (dom_cap, dom_id) = match spawn_res {
-            Ok(v) => v,
-            Err(e) => {
-                let ud_q = self.alloc_ud();
-                let _ = self.submit(sqe_cap_revoke(quota_slot, sqe_flags::FORCE_CASCADE, ud_q));
-                let ud_ep = self.alloc_ud();
-                let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
-                let ud_db = self.alloc_ud();
-                let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
-                let sys = self.sys.as_mut().expect("SystemRing missing");
-                unmap_peer_ring(sys, &mut self.next_ud, TTY_SVC_RING_VA);
-                return Err(e);
-            }
-        };
-
-        let mut client = TtyServiceClient::new(prod, slab, db_cap);
-        let desc_res: Result<String, i64> = {
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            (|| {
-                let _ = client.attach_irq(sys)?;
-                let mut desc_buf = [0u8; 512];
-                let desc_len = client.describe(sys, &mut desc_buf)?;
-                let _ = client.shutdown_service(sys);
-                let live =
-                    core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
-                Ok(format!(
-                    "{}domain   : {dom_id} (endpoint={ep_id}, tier=system)",
-                    live
-                ))
-            })()
-        };
-
-        let ud_dom = self.alloc_ud();
-        let _ = self.submit(sqe_cap_revoke(dom_cap, sqe_flags::FORCE_CASCADE, ud_dom));
-        let ud_ep = self.alloc_ud();
-        let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
-        let ud_db = self.alloc_ud();
-        let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
-        let ud_q = self.alloc_ud();
-        let _ = self.submit(sqe_cap_revoke(quota_slot, sqe_flags::FORCE_CASCADE, ud_q));
-        {
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            unmap_peer_ring(sys, &mut self.next_ud, TTY_SVC_RING_VA);
-        }
-
-        desc_res
+        self.describe_oneshot_svc(
+            "tty-svc.elf",
+            TTY_SVC_RING_VA,
+            TtyServiceClient::new,
+            |client, sys| client.attach_irq(sys).map(|_| ()),
+        )
     }
 
     pub(crate) fn boot_tree_source_supervised(&mut self) -> Option<String> {
@@ -214,6 +139,17 @@ impl InitShellHost {
     }
 
     pub(crate) fn describe_service_supervised(&mut self, target: &str) -> Result<String, i64> {
+        macro_rules! describe_slot {
+            ($slot:expr, $ep:expr) => {{
+                let ep = $ep;
+                let Some((svc, dom_cap, _)) = $slot.as_mut() else {
+                    return Err(errno::ERR_INVAL);
+                };
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                describe_live_client(&self.tracked, sys, svc, *dom_cap, ep)
+            }};
+        }
+
         match target {
             "init" | "@0" => {
                 let info = self.sys_info();
@@ -231,24 +167,13 @@ impl InitShellHost {
                 ))
             }
             "broker-svc" | "broker" => {
-                let ep_cap = self.broker_ep.map(|(c, _)| c.raw()).unwrap_or(0);
+                let ep = self.broker_ep;
                 let Some((broker, dom_cap, _)) = self.broker.as_mut() else {
                     return Err(errno::ERR_INVAL);
                 };
-                let dom_cap = *dom_cap;
-                let dom_id = self
-                    .tracked
-                    .iter()
-                    .find(|d| d.cap_id == dom_cap)
-                    .map(|d| d.domain_id)
-                    .unwrap_or(0);
                 let sys = self.sys.as_mut().expect("SystemRing missing");
-                let mut desc_buf = [0u8; 512];
-                let desc_len = broker.describe(sys, &mut desc_buf)?;
-                let live =
-                    core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
-                let mut out =
-                    format!("{live}domain   : {dom_id} (ep=@{ep_cap}, tier=system)\n");
+                let mut out = describe_live_client(&self.tracked, sys, broker, *dom_cap, ep)?;
+                out.push('\n');
                 let mut recs = [BrokerRecord::default(); 32];
                 if let Ok(count) = broker.list(sys, &mut recs) {
                     out.push_str("registered:\n");
@@ -266,23 +191,9 @@ impl InitShellHost {
                 Ok(out)
             }
             "tty" | "tty-svc" => {
-                let ep_cap = self.tty_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 if let Some((tty, dom_cap, _)) = self.tty.as_mut() {
-                    let dom_cap = *dom_cap;
-                    let dom_id = self
-                        .tracked
-                        .iter()
-                        .find(|d| d.cap_id == dom_cap)
-                        .map(|d| d.domain_id)
-                        .unwrap_or(0);
                     let sys = self.sys.as_mut().expect("SystemRing missing");
-                    let mut desc_buf = [0u8; 512];
-                    let desc_len = tty.describe(sys, &mut desc_buf)?;
-                    let live = core::str::from_utf8(&desc_buf[..desc_len])
-                        .map_err(|_| errno::ERR_INVAL)?;
-                    return Ok(format!(
-                        "{live}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
-                    ));
+                    return describe_live_client(&self.tracked, sys, tty, *dom_cap, self.tty_ep);
                 }
                 self.describe_tty_svc_live()
             }
@@ -299,25 +210,12 @@ impl InitShellHost {
                 }
             },
             "fs" | "fs-svc" => {
-                let ep_cap = self.fs_ep.map(|(c, _)| c.raw()).unwrap_or(0);
+                let ep = self.fs_ep;
                 let Some((svc, dom_cap, _, _)) = self.fs_svc.as_mut() else {
                     return Err(errno::ERR_INVAL);
                 };
-                let dom_cap = *dom_cap;
-                let dom_id = self
-                    .tracked
-                    .iter()
-                    .find(|d| d.cap_id == dom_cap)
-                    .map(|d| d.domain_id)
-                    .unwrap_or(0);
                 let sys = self.sys.as_mut().expect("SystemRing missing");
-                let mut desc_buf = [0u8; 512];
-                let desc_len = svc.describe(sys, &mut desc_buf)?;
-                let live =
-                    core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
-                Ok(format!(
-                    "{live}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
-                ))
+                describe_live_client(&self.tracked, sys, svc, *dom_cap, ep)
             }
             "ext4" => {
                 if self.fs_svc.is_some() && self.ext4.is_none() {
@@ -333,23 +231,15 @@ impl InitShellHost {
                 ))
             }
             "store" | "store-svc" | "cairn-store" => {
-                let ep_cap = self.store_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 if let Some((svc, dom_cap, _)) = self.store_svc.as_mut() {
-                    let dom_cap = *dom_cap;
-                    let dom_id = self
-                        .tracked
-                        .iter()
-                        .find(|d| d.cap_id == dom_cap)
-                        .map(|d| d.domain_id)
-                        .unwrap_or(0);
                     let sys = self.sys.as_mut().expect("SystemRing missing");
-                    let mut desc_buf = [0u8; 512];
-                    let desc_len = svc.describe(sys, &mut desc_buf)?;
-                    let live = core::str::from_utf8(&desc_buf[..desc_len])
-                        .map_err(|_| errno::ERR_INVAL)?;
-                    return Ok(format!(
-                        "{live}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
-                    ));
+                    return describe_live_client(
+                        &self.tracked,
+                        sys,
+                        svc,
+                        *dom_cap,
+                        self.store_ep,
+                    );
                 }
                 self.ensure_store()?;
                 let store = self.store.as_ref().ok_or(errno::ERR_INVAL)?;
@@ -361,262 +251,28 @@ impl InitShellHost {
                      operations: put, get, append, tag, query, seal, delete, snapshot, rollback",
                 ))
             }
-            "vault" | "vault-svc" => {
-                let ep_cap = self.vault_ep.map(|(c, _)| c.raw()).unwrap_or(0);
-                let Some((svc, dom_cap, _)) = self.vault_svc.as_mut() else {
-                    return Err(errno::ERR_INVAL);
-                };
-                let dom_cap = *dom_cap;
-                let dom_id = self
-                    .tracked
-                    .iter()
-                    .find(|d| d.cap_id == dom_cap)
-                    .map(|d| d.domain_id)
-                    .unwrap_or(0);
-                let sys = self.sys.as_mut().expect("SystemRing missing");
-                let mut desc_buf = [0u8; 512];
-                let desc_len = svc.describe(sys, &mut desc_buf)?;
-                let live =
-                    core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
-                Ok(format!(
-                    "{live}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
-                ))
-            }
-            "pty" | "pty-svc" => {
-                let ep_cap = self.pty_ep.map(|(c, _)| c.raw()).unwrap_or(0);
-                let Some((svc, dom_cap, _)) = self.pty_svc.as_mut() else {
-                    return Err(errno::ERR_INVAL);
-                };
-                let dom_cap = *dom_cap;
-                let dom_id = self
-                    .tracked
-                    .iter()
-                    .find(|d| d.cap_id == dom_cap)
-                    .map(|d| d.domain_id)
-                    .unwrap_or(0);
-                let sys = self.sys.as_mut().expect("SystemRing missing");
-                let mut desc_buf = [0u8; 512];
-                let desc_len = svc.describe(sys, &mut desc_buf)?;
-                let live =
-                    core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
-                Ok(format!(
-                    "{live}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
-                ))
-            }
-            "usb" | "usb-svc" => {
-                let ep_cap = self.usb_ep.map(|(c, _)| c.raw()).unwrap_or(0);
-                let Some((svc, dom_cap, _)) = self.usb_svc.as_mut() else {
-                    return Err(errno::ERR_INVAL);
-                };
-                let dom_cap = *dom_cap;
-                let dom_id = self
-                    .tracked
-                    .iter()
-                    .find(|d| d.cap_id == dom_cap)
-                    .map(|d| d.domain_id)
-                    .unwrap_or(0);
-                let sys = self.sys.as_mut().expect("SystemRing missing");
-                let mut desc_buf = [0u8; 512];
-                let desc_len = svc.describe(sys, &mut desc_buf)?;
-                let live =
-                    core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
-                Ok(format!(
-                    "{live}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
-                ))
-            }
+            "vault" | "vault-svc" => describe_slot!(self.vault_svc, self.vault_ep),
+            "pty" | "pty-svc" => describe_slot!(self.pty_svc, self.pty_ep),
+            "usb" | "usb-svc" => describe_slot!(self.usb_svc, self.usb_ep),
             "fb" | "fb-svc" => {
-                let ep_cap = self.fb_ep.map(|(c, _)| c.raw()).unwrap_or(0);
+                let ep = self.fb_ep;
                 let Some((svc, dom_cap, _, _)) = self.fb_svc.as_mut() else {
                     return Err(errno::ERR_INVAL);
                 };
-                let dom_cap = *dom_cap;
-                let dom_id = self
-                    .tracked
-                    .iter()
-                    .find(|d| d.cap_id == dom_cap)
-                    .map(|d| d.domain_id)
-                    .unwrap_or(0);
                 let sys = self.sys.as_mut().expect("SystemRing missing");
-                let mut desc_buf = [0u8; 512];
-                let desc_len = svc.describe(sys, &mut desc_buf)?;
-                let live =
-                    core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
-                Ok(format!(
-                    "{live}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
-                ))
+                describe_live_client(&self.tracked, sys, svc, *dom_cap, ep)
             }
-            "time" | "time-svc" => {
-                let ep_cap = self.time_ep.map(|(c, _)| c.raw()).unwrap_or(0);
-                let Some((svc, dom_cap, _)) = self.time_svc.as_mut() else {
-                    return Err(errno::ERR_INVAL);
-                };
-                let dom_cap = *dom_cap;
-                let dom_id = self
-                    .tracked
-                    .iter()
-                    .find(|d| d.cap_id == dom_cap)
-                    .map(|d| d.domain_id)
-                    .unwrap_or(0);
-                let sys = self.sys.as_mut().expect("SystemRing missing");
-                let mut desc_buf = [0u8; 512];
-                let desc_len = svc.describe(sys, &mut desc_buf)?;
-                let live =
-                    core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
-                let sep = if live.ends_with('\n') { "" } else { "\n" };
-                Ok(format!(
-                    "{live}{sep}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
-                ))
-            }
-            "log" | "log-svc" => {
-                let ep_cap = self.log_ep.map(|(c, _)| c.raw()).unwrap_or(0);
-                let Some((svc, dom_cap, _)) = self.log_svc.as_mut() else {
-                    return Err(errno::ERR_INVAL);
-                };
-                let dom_cap = *dom_cap;
-                let dom_id = self
-                    .tracked
-                    .iter()
-                    .find(|d| d.cap_id == dom_cap)
-                    .map(|d| d.domain_id)
-                    .unwrap_or(0);
-                let sys = self.sys.as_mut().expect("SystemRing missing");
-                let mut desc_buf = [0u8; 512];
-                let desc_len = svc.describe(sys, &mut desc_buf)?;
-                let live =
-                    core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
-                let sep = if live.ends_with('\n') { "" } else { "\n" };
-                Ok(format!(
-                    "{live}{sep}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
-                ))
-            }
-            "session" | "session-svc" => {
-                let ep_cap = self.session_ep.map(|(c, _)| c.raw()).unwrap_or(0);
-                let Some((svc, dom_cap, _)) = self.session_svc.as_mut() else {
-                    return Err(errno::ERR_INVAL);
-                };
-                let dom_cap = *dom_cap;
-                let dom_id = self
-                    .tracked
-                    .iter()
-                    .find(|d| d.cap_id == dom_cap)
-                    .map(|d| d.domain_id)
-                    .unwrap_or(0);
-                let sys = self.sys.as_mut().expect("SystemRing missing");
-                let mut desc_buf = [0u8; 512];
-                let desc_len = svc.describe(sys, &mut desc_buf)?;
-                let live =
-                    core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
-                let sep = if live.ends_with('\n') { "" } else { "\n" };
-                Ok(format!(
-                    "{live}{sep}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
-                ))
-            }
-            "crash" | "crash-svc" => {
-                let ep_cap = self.crash_ep.map(|(c, _)| c.raw()).unwrap_or(0);
-                let Some((svc, dom_cap, _)) = self.crash_svc.as_mut() else {
-                    return Err(errno::ERR_INVAL);
-                };
-                let dom_cap = *dom_cap;
-                let dom_id = self
-                    .tracked
-                    .iter()
-                    .find(|d| d.cap_id == dom_cap)
-                    .map(|d| d.domain_id)
-                    .unwrap_or(0);
-                let sys = self.sys.as_mut().expect("SystemRing missing");
-                let mut desc_buf = [0u8; 512];
-                let desc_len = svc.describe(sys, &mut desc_buf)?;
-                let live =
-                    core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
-                let sep = if live.ends_with('\n') { "" } else { "\n" };
-                Ok(format!(
-                    "{live}{sep}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
-                ))
-            }
-            "dns" | "dns-svc" => {
-                let ep_cap = self.dns_ep.map(|(c, _)| c.raw()).unwrap_or(0);
-                let Some((svc, dom_cap, _)) = self.dns_svc.as_mut() else {
-                    return Err(errno::ERR_INVAL);
-                };
-                let dom_cap = *dom_cap;
-                let dom_id = self
-                    .tracked
-                    .iter()
-                    .find(|d| d.cap_id == dom_cap)
-                    .map(|d| d.domain_id)
-                    .unwrap_or(0);
-                let sys = self.sys.as_mut().expect("SystemRing missing");
-                let mut desc_buf = [0u8; 512];
-                let desc_len = svc.describe(sys, &mut desc_buf)?;
-                let live =
-                    core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
-                let sep = if live.ends_with('\n') { "" } else { "\n" };
-                Ok(format!(
-                    "{live}{sep}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
-                ))
-            }
-            "dev" | "dev-svc" => {
-                let ep_cap = self.dev_ep.map(|(c, _)| c.raw()).unwrap_or(0);
-                let Some((svc, dom_cap, _)) = self.dev_svc.as_mut() else {
-                    return Err(errno::ERR_INVAL);
-                };
-                let dom_cap = *dom_cap;
-                let dom_id = self
-                    .tracked
-                    .iter()
-                    .find(|d| d.cap_id == dom_cap)
-                    .map(|d| d.domain_id)
-                    .unwrap_or(0);
-                let sys = self.sys.as_mut().expect("SystemRing missing");
-                let mut desc_buf = [0u8; 512];
-                let desc_len = svc.describe(sys, &mut desc_buf)?;
-                let live =
-                    core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
-                let sep = if live.ends_with('\n') { "" } else { "\n" };
-                Ok(format!(
-                    "{live}{sep}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
-                ))
-            }
-            "audio" | "audio-svc" => {
-                let ep_cap = self.audio_ep.map(|(c, _)| c.raw()).unwrap_or(0);
-                let Some((svc, dom_cap, _)) = self.audio_svc.as_mut() else {
-                    return Err(errno::ERR_INVAL);
-                };
-                let dom_cap = *dom_cap;
-                let dom_id = self
-                    .tracked
-                    .iter()
-                    .find(|d| d.cap_id == dom_cap)
-                    .map(|d| d.domain_id)
-                    .unwrap_or(0);
-                let sys = self.sys.as_mut().expect("SystemRing missing");
-                let mut desc_buf = [0u8; 512];
-                let desc_len = svc.describe(sys, &mut desc_buf)?;
-                let live =
-                    core::str::from_utf8(&desc_buf[..desc_len]).map_err(|_| errno::ERR_INVAL)?;
-                let sep = if live.ends_with('\n') { "" } else { "\n" };
-                Ok(format!(
-                    "{live}{sep}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
-                ))
-            }
+            "time" | "time-svc" => describe_slot!(self.time_svc, self.time_ep),
+            "log" | "log-svc" => describe_slot!(self.log_svc, self.log_ep),
+            "session" | "session-svc" => describe_slot!(self.session_svc, self.session_ep),
+            "crash" | "crash-svc" => describe_slot!(self.crash_svc, self.crash_ep),
+            "dns" | "dns-svc" => describe_slot!(self.dns_svc, self.dns_ep),
+            "dev" | "dev-svc" => describe_slot!(self.dev_svc, self.dev_ep),
+            "audio" | "audio-svc" => describe_slot!(self.audio_svc, self.audio_ep),
             "net" | "net-svc" => {
-                let ep_cap = self.net_ep.map(|(c, _)| c.raw()).unwrap_or(0);
                 if let Some((svc, dom_cap, _)) = self.net_svc.as_mut() {
-                    let dom_cap = *dom_cap;
-                    let dom_id = self
-                        .tracked
-                        .iter()
-                        .find(|d| d.cap_id == dom_cap)
-                        .map(|d| d.domain_id)
-                        .unwrap_or(0);
                     let sys = self.sys.as_mut().expect("SystemRing missing");
-                    let mut desc_buf = [0u8; 512];
-                    let desc_len = svc.describe(sys, &mut desc_buf)?;
-                    let live = core::str::from_utf8(&desc_buf[..desc_len])
-                        .map_err(|_| errno::ERR_INVAL)?;
-                    return Ok(format!(
-                        "{live}domain   : {dom_id} (ep=@{ep_cap}, tier=system)"
-                    ));
+                    return describe_live_client(&self.tracked, sys, svc, *dom_cap, self.net_ep);
                 }
                 let info = self.net_info()?;
                 Ok(format!(

@@ -24,8 +24,8 @@ use core::panic::PanicInfo;
 use core::ptr::{self, NonNull};
 
 use cairn_abi::{
-    CapId, ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, RingConsumer, RingProducer, Sqe,
-    errno, opcode,
+    CapId, ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, RingProducer, Sqe, errno, opcode,
+    sqe_flags,
 };
 use cairn_ext4::Ext4Volume;
 use cairn_fs::{
@@ -33,13 +33,15 @@ use cairn_fs::{
     Virtio9pDevice, VirtioBlkDriver, virtio::DMA_LEN as BLK_DMA_LEN,
     virtio_9p::DMA_LEN as P9_DMA_LEN,
 };
-use cairn_rt::{SlabView, SystemRing, UserBootstrap};
+use cairn_rt::{SlabView, SystemRing, UserBootstrap, bump_ud};
 use cairn_std::DemandZeroHeap;
 use cairn_svc::blk::BlkServiceClient;
 use cairn_svc::fs::{
     Ext4Mount, FS_SVC_SHUTDOWN_MARKER, FsKind, FsRouter, MountSpec, RIGHTS_RW, fs_op,
 };
-use cairn_svc::{DEFAULT_MAX_BATCH, RpcServer, ServerAction};
+use cairn_svc::{
+    DEFAULT_MAX_BATCH, RpcServer, ServerAction, attach_bootstrap_or_endpoint, park_with_wait_any,
+};
 
 #[global_allocator]
 static HEAP: DemandZeroHeap = DemandZeroHeap::new();
@@ -77,15 +79,6 @@ mount /fat   from=blk0    fs=fat32  rights=rw  optional=true
 mount /ext4  from=blk1    fs=ext4   rights=rw  optional=true
 mount /host  from=9p:host fs=9p     rights=rw  optional=true
 ";
-
-#[inline]
-fn bump_ud(seq: &mut u64) -> u64 {
-    *seq = seq.wrapping_add(1);
-    if *seq == 0 {
-        *seq = 1;
-    }
-    *seq
-}
 
 /// Owned `BlockDevice` adapter backed by an out-of-process `blk-svc` SPSC endpoint.
 struct EndpointBlockDevice {
@@ -201,6 +194,21 @@ impl DeviceMountOpener {
         let ring_len = (ring_cqe.aux64 & 0xFFFF_FFFF) as u32;
         let slot_size = (ring_cqe.aux64 >> 32) as u32;
         if ring_len < 16 || slot_size < PAGE_SIZE as u32 {
+            let mut sys = self.sys.borrow_mut();
+            let _ = sys.submit_sync(Sqe {
+                opcode: opcode::OP_CAP_REVOKE,
+                flags: sqe_flags::FORCE_CASCADE,
+                cap_or_grant: db_cap.raw(),
+                user_data: bump_ud(&mut self.next_ud),
+                ..Sqe::default()
+            });
+            let _ = sys.submit_sync(Sqe {
+                opcode: opcode::OP_MEM_UNMAP,
+                cap_or_grant: CapId::SELF_DOMAIN.raw(),
+                user_data: bump_ud(&mut self.next_ud),
+                args: [base_va, ((2 + DEFAULT_SLAB_SLOTS as usize) * PAGE_SIZE) as u64, 0, 0],
+                ..Sqe::default()
+            });
             return Err(errno::ERR_INVAL);
         }
 
@@ -224,9 +232,28 @@ impl DeviceMountOpener {
             )
         };
         let mut client = BlkServiceClient::new(prod, slab, db_cap);
-        {
+        let info_res = {
             let mut sys = self.sys.borrow_mut();
-            client.info(&mut sys)?;
+            client.info(&mut sys)
+        };
+        if let Err(e) = info_res {
+            let unmap_len = (2 * PAGE_SIZE as u64) + (slot_size as u64) * (DEFAULT_SLAB_SLOTS as u64);
+            let mut sys = self.sys.borrow_mut();
+            let _ = sys.submit_sync(Sqe {
+                opcode: opcode::OP_CAP_REVOKE,
+                flags: sqe_flags::FORCE_CASCADE,
+                cap_or_grant: db_cap.raw(),
+                user_data: bump_ud(&mut self.next_ud),
+                ..Sqe::default()
+            });
+            let _ = sys.submit_sync(Sqe {
+                opcode: opcode::OP_MEM_UNMAP,
+                cap_or_grant: CapId::SELF_DOMAIN.raw(),
+                user_data: bump_ud(&mut self.next_ud),
+                args: [base_va, unmap_len, 0, 0],
+                ..Sqe::default()
+            });
+            return Err(e);
         }
         self.next_blk_client_slot += 1;
         Ok(EndpointBlockDevice {
@@ -329,78 +356,6 @@ impl DeviceMountOpener {
     }
 }
 
-/// Attaches the consumer SPSC ring either from pre-mapped `UserBootstrap` descriptors
-/// or dynamically via `OP_RING_CREATE` on `CapId::BOOTSTRAP_ENDPOINT`.
-fn attach_bootstrap_server(
-    boot: &UserBootstrap,
-    sys: &mut SystemRing,
-    next_ud: &mut u64,
-) -> Option<RpcServer> {
-    if boot.peer_prod_va != 0
-        && boot.peer_cons_va != 0
-        && boot.peer_sq_va != 0
-        && boot.peer_cq_va != 0
-        && boot.peer_ring_len > 0
-        && boot.slab_va != 0
-        && boot.slab_slot_size > 0
-        && boot.slab_slot_count >= 2
-    {
-        return Some(
-            unsafe { RpcServer::from_bootstrap(boot, 0) }.with_doorbell_tag(SYS_UD_DOORBELL_BASE),
-        );
-    }
-
-    let ep_cap = if boot.cap_endpoint_cap != 0 && boot.cap_endpoint_cap != CapId::INVALID.raw() {
-        CapId(boot.cap_endpoint_cap)
-    } else {
-        CapId::BOOTSTRAP_ENDPOINT
-    };
-
-    let ring_cqe = sys
-        .submit_sync(Sqe {
-            opcode: opcode::OP_RING_CREATE,
-            flags: 0,
-            cap_or_grant: ep_cap.raw(),
-            user_data: bump_ud(next_ud),
-            args: [BOOTSTRAP_RING_VA, 0, 0, 0], // consumer role
-            ..Sqe::default()
-        })
-        .ok()?;
-    if ring_cqe.result < 0 {
-        return None;
-    }
-
-    let db_cap = CapId(ring_cqe.result as u32);
-    let slab_slot = (ring_cqe.aux32 & 0xFFFF) as u16;
-    let slab_gen = (ring_cqe.aux32 >> 16) as u16;
-    let ring_len = (ring_cqe.aux64 & 0xFFFF_FFFF) as u32;
-    let slot_size = (ring_cqe.aux64 >> 32) as u32;
-    if ring_len < 16 || slot_size < PAGE_SIZE as u32 {
-        return None;
-    }
-
-    let cons = unsafe {
-        RingConsumer::new(
-            NonNull::new_unchecked(BOOTSTRAP_RING_VA as *mut ProducerControl),
-            NonNull::new_unchecked((BOOTSTRAP_RING_VA + PAGE_SIZE as u64) as *mut ConsumerControl),
-            NonNull::new_unchecked((BOOTSTRAP_RING_VA + 64) as *mut Sqe),
-            ring_len,
-            NonNull::new_unchecked((BOOTSTRAP_RING_VA + PAGE_SIZE as u64 + 64) as *mut Cqe),
-            ring_len,
-        )
-    };
-    let slab = unsafe {
-        SlabView::new(
-            (BOOTSTRAP_RING_VA + (2 * PAGE_SIZE) as u64) as *mut u8,
-            slab_slot,
-            slab_gen,
-            slot_size,
-            DEFAULT_SLAB_SLOTS,
-        )
-    };
-    Some(RpcServer::new(cons, slab, db_cap, 1).with_doorbell_tag(SYS_UD_DOORBELL_BASE))
-}
-
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start(boot_ptr: usize) -> ! {
@@ -423,7 +378,13 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     }
 
     // 2. Attach bootstrap SPSC ring (pre-mapped or via OP_RING_CREATE on BOOTSTRAP_ENDPOINT).
-    let Some(mut server) = attach_bootstrap_server(&boot, &mut sys_raw, &mut next_ud) else {
+    let Some(mut server) = attach_bootstrap_or_endpoint(
+        &boot,
+        &mut sys_raw,
+        &mut next_ud,
+        BOOTSTRAP_RING_VA,
+        SYS_UD_DOORBELL_BASE,
+    ) else {
         RpcServer::shutdown_and_park(&mut sys_raw, FAIL_MARKER_BASE | 2);
     };
 
@@ -484,17 +445,14 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
 
         // Race-free Dekker idle park using Ring-0 `OP_WAIT_ANY`.
-        if server.peer_mut().arm_notify_and_check_empty()
-            && !active_bitmap.any_pending(server.watch_words())
-        {
-            let wait_ud = bump_ud(&mut opener.next_ud);
-            let mut s = sys.borrow_mut();
-            let _ = s.wait_any(
-                [CapId::SELF_SYSTEM_RING, CapId::INVALID, CapId::INVALID],
-                IDLE_WAIT_ANY_TIMEOUT_NS,
-                wait_ud,
-            );
-        }
+        let mut s = sys.borrow_mut();
+        park_with_wait_any(
+            &mut server,
+            &mut s,
+            active_bitmap,
+            &mut opener.next_ud,
+            IDLE_WAIT_ANY_TIMEOUT_NS,
+        );
     }
 
     let mut s = sys.borrow_mut();

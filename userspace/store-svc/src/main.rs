@@ -22,11 +22,10 @@ use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use core::ptr;
 
-use cairn_abi::{ClockVdsoPage, ErrorDetail, ErrorKind, ErrorSubsys, cap_rights, iommu_kind};
+use cairn_abi::{ErrorDetail, ErrorKind, ErrorSubsys, cap_rights, iommu_kind};
 use cairn_fs::{BlockDevice, BlockReader, SECTOR_SIZE, VirtioBlkDriver, virtio::DMA_LEN};
 use cairn_rt::{
-    CapId, Cqe, PAGE_SIZE, Sqe, SystemRing, UserBootstrap, errno, opcode, sqe_clock_vdso_map,
-    sqe_flags,
+    CapId, ClockVdso, Cqe, PAGE_SIZE, Sqe, SystemRing, UserBootstrap, errno, opcode, sqe_flags,
 };
 use cairn_std::DemandZeroHeap;
 use cairn_store::{
@@ -373,8 +372,7 @@ impl ClientIdentity {
 struct StoreState {
     backend: Option<StoreBackend>,
     endpoint_cap: CapId,
-    clock_vdso: Option<&'static ClockVdsoPage>,
-    fallback_clock_ns: u64,
+    clock: ClockVdso,
     client: ClientIdentity,
     sealed_cache: Vec<SealedMapEntry>,
     /// Single-object streaming read cache `(obj_id, generation, payload)` eliminating
@@ -389,18 +387,9 @@ struct StoreState {
 impl StoreState {
     /// Reads monotonic nanoseconds from the kernel-mapped read-only `ClockVdsoPage`,
     /// falling back to a monotonic local counter if vDSO direct timing is unavailable.
+    #[inline]
     fn now_ns(&mut self) -> u64 {
-        if let Some(vdso) = self.clock_vdso
-            && let Some(ns) = vdso.read_mono_ns()
-            && ns > 0
-        {
-            if ns > self.fallback_clock_ns {
-                self.fallback_clock_ns = ns;
-            }
-            return ns;
-        }
-        self.fallback_clock_ns = self.fallback_clock_ns.saturating_add(1);
-        self.fallback_clock_ns
+        self.clock.mono_ns()
     }
     fn revoke_cap(&mut self, sys: &mut SystemRing, cap: CapId) {
         let _ = sys.submit_sync(Sqe {
@@ -733,13 +722,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     }
 
     // 3. Map the kernel read-only ClockVdsoPage for zero-syscall monotonic timestamps.
-    let clock_vdso: Option<&'static ClockVdsoPage> =
-        match sys.submit_sync(sqe_clock_vdso_map(0, bump_ud(&mut next_ud))) {
-            Ok(cqe) if cqe.result >= 0 && cqe.aux64 != 0 => {
-                Some(unsafe { &*(cqe.aux64 as *const ClockVdsoPage) })
-            }
-            _ => None,
-        };
+    let clock = ClockVdso::map(&mut sys, &mut next_ud);
 
     // 4. Open VirtIO-Blk disk 2 or fall back cleanly to an in-memory CairnStore volume.
     let backend = open_store_backend(&mut sys, &mut next_ud);
@@ -754,8 +737,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let mut state = StoreState {
         backend,
         endpoint_cap: CapId(boot.cap_endpoint_cap),
-        clock_vdso,
-        fallback_clock_ns: 0,
+        clock,
         client,
         sealed_cache: Vec::new(),
         last_read_cache: None,

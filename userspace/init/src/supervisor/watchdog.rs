@@ -7,21 +7,18 @@ use cairn_sh::ShellHost;
 use cairn_std::{SpawnConfig, spawn_elf_from_bytes};
 use cairn_svc::crash::crash_fault;
 use cairn_svc::log_svc::AuditKind;
-use cairn_test::{
-    CapId, domain_state, sqe_cap_revoke, sqe_flags, sqe_inspect_domain, sqe_quota_split,
-};
+use cairn_test::{CapId, domain_state, sqe_inspect_domain, sqe_quota_split};
 
 use super::RestartPolicy;
-use super::rings::unmap_peer_ring;
 use super::services::detach_usb_direct_client;
 use crate::proc_host::{INSPECT_QUERY_ENTRY_VA, compute_load_bias, inspect_domain_field};
 use crate::sh_host::InitShellHost;
 use crate::{
-    BROKER_RING_VA, CAP_CRASH_SVC_QUOTA, CAP_DEV_SVC_QUOTA, CAP_DNS_SVC_QUOTA, CAP_FB_SVC_QUOTA,
-    CAP_FS_SVC_QUOTA, CAP_HID_SVC_QUOTA, CAP_LOG_SVC_QUOTA, CAP_PTY_SVC_QUOTA,
-    CAP_SESSION_SVC_QUOTA, CAP_SHELL_BROKER_QUOTA, CAP_SHELL_NET_QUOTA, CAP_SHELL_STORE_QUOTA,
-    CAP_SHELL_TTY_QUOTA, CAP_TIME_SVC_QUOTA, CAP_USB_SVC_QUOTA, CAP_VAULT_SVC_QUOTA,
-    CRASH_SVC_RING_VA, DEV_SVC_RING_VA, DNS_SVC_RING_VA, FB_SVC_RING_VA,
+    AUDIO_SVC_RING_VA, BROKER_RING_VA, CAP_AUDIO_SVC_QUOTA, CAP_CRASH_SVC_QUOTA, CAP_DEV_SVC_QUOTA,
+    CAP_DNS_SVC_QUOTA, CAP_FB_SVC_QUOTA, CAP_FS_SVC_QUOTA, CAP_HID_SVC_QUOTA, CAP_LOG_SVC_QUOTA,
+    CAP_PTY_SVC_QUOTA, CAP_SESSION_SVC_QUOTA, CAP_SHELL_BROKER_QUOTA, CAP_SHELL_NET_QUOTA,
+    CAP_SHELL_STORE_QUOTA, CAP_SHELL_TTY_QUOTA, CAP_TIME_SVC_QUOTA, CAP_USB_SVC_QUOTA,
+    CAP_VAULT_SVC_QUOTA, CRASH_SVC_RING_VA, DEV_SVC_RING_VA, DNS_SVC_RING_VA, FB_SVC_RING_VA,
     FS_SVC_RING_VA, LOG_SVC_RING_VA, NET_SVC_RING_VA, PTY_SVC_RING_VA, SESSION_SVC_RING_VA,
     STORE_SVC_RING_VA, TIME_SVC_RING_VA, TTY_SVC_RING_VA, USB_SVC_RING_VA, VAULT_SVC_RING_VA,
 };
@@ -107,54 +104,29 @@ impl InitShellHost {
             }
 
             let attempt = restarts.saturating_add(1);
-            let respawned: Option<(CapId, u32, Option<CapId>)> =
-                if alias == "broker-svc" || alias == "broker" {
-                    if let Some((_, old_dom, old_db)) = self.broker.take() {
-                        let ud_d = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
-                        if let Some((old_ep, _)) = self.broker_ep.take() {
-                            let ud_ep = self.alloc_ud();
-                            let _ = self.submit(sqe_cap_revoke(
-                                old_ep,
-                                sqe_flags::FORCE_CASCADE,
-                                ud_ep,
-                            ));
-                        }
-                        let ud_db = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
-                        let ud_q = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            CAP_SHELL_BROKER_QUOTA,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_q,
-                        ));
-                        let sys = self.sys.as_mut().expect("SystemRing missing");
-                        unmap_peer_ring(sys, &mut self.next_ud, BROKER_RING_VA);
-                    } else {
-                        let ud_d = self.alloc_ud();
-                        let _ =
-                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
-                    }
+            let respawned: Option<(CapId, u32, Option<CapId>)> = match alias.as_str() {
+                "broker-svc" | "broker" => {
+                    let slot = self.broker.take();
+                    let ep = self.broker_ep.take();
+                    self.teardown_dead_ring_service(
+                        slot,
+                        ep,
+                        dead_cap,
+                        CAP_SHELL_BROKER_QUOTA,
+                        BROKER_RING_VA,
+                    );
                     self.spawn_broker_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| {
-                            let tty_dom_id = self
-                                .tracked
-                                .iter()
-                                .find(|d| d.alias == "tty")
-                                .map(|d| d.domain_id)
-                                .unwrap_or(0);
-                            let store_dom_id = self
-                                .tracked
-                                .iter()
-                                .find(|d| d.alias == "store")
-                                .map(|d| d.domain_id)
-                                .unwrap_or(0);
-                            let net_dom_id = self
-                                .tracked
-                                .iter()
-                                .find(|d| d.alias == "net")
-                                .map(|d| d.domain_id)
-                                .unwrap_or(0);
+                            let find_id = |name: &str| {
+                                self.tracked
+                                    .iter()
+                                    .find(|d| d.alias == name)
+                                    .map(|d| d.domain_id)
+                                    .unwrap_or(0)
+                            };
+                            let tty_dom_id = find_id("tty");
+                            let store_dom_id = find_id("store");
+                            let net_dom_id = find_id("net");
                             self.register_core_broker_records(
                                 dom_id,
                                 tty_dom_id,
@@ -163,444 +135,224 @@ impl InitShellHost {
                             );
                             (cap, dom_id, Some(CAP_SHELL_BROKER_QUOTA))
                         })
-                } else if alias == "tty" || alias == "tty-svc" {
-                    if let Some((_, old_dom, old_db)) = self.tty.take() {
-                        let ud_d = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
-                        if let Some((old_ep, _)) = self.tty_ep.take() {
-                            let ud_ep = self.alloc_ud();
-                            let _ = self.submit(sqe_cap_revoke(
-                                old_ep,
-                                sqe_flags::FORCE_CASCADE,
-                                ud_ep,
-                            ));
-                        }
-                        let ud_db = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
-                        let ud_q = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            CAP_SHELL_TTY_QUOTA,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_q,
-                        ));
-                        let sys = self.sys.as_mut().expect("SystemRing missing");
-                        unmap_peer_ring(sys, &mut self.next_ud, TTY_SVC_RING_VA);
-                    } else {
-                        let ud_d = self.alloc_ud();
-                        let _ =
-                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
-                    }
+                }
+                "tty" | "tty-svc" => {
+                    let slot = self.tty.take();
+                    let ep = self.tty_ep.take();
+                    self.teardown_dead_ring_service(
+                        slot,
+                        ep,
+                        dead_cap,
+                        CAP_SHELL_TTY_QUOTA,
+                        TTY_SVC_RING_VA,
+                    );
                     self.spawn_tty_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SHELL_TTY_QUOTA)))
-                } else if alias == "store" || alias == "store-svc" {
-                    if let Some((_, old_dom, old_db)) = self.store_svc.take() {
-                        let ud_d = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
-                        if let Some((old_ep, _)) = self.store_ep.take() {
-                            let ud_ep = self.alloc_ud();
-                            let _ = self.submit(sqe_cap_revoke(
-                                old_ep,
-                                sqe_flags::FORCE_CASCADE,
-                                ud_ep,
-                            ));
-                        }
-                        let ud_db = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
-                        let ud_q = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            CAP_SHELL_STORE_QUOTA,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_q,
-                        ));
-                        let sys = self.sys.as_mut().expect("SystemRing missing");
-                        unmap_peer_ring(sys, &mut self.next_ud, STORE_SVC_RING_VA);
-                    } else {
-                        let ud_d = self.alloc_ud();
-                        let _ =
-                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
-                    }
+                }
+                "store" | "store-svc" => {
+                    let slot = self.store_svc.take();
+                    let ep = self.store_ep.take();
+                    self.teardown_dead_ring_service(
+                        slot,
+                        ep,
+                        dead_cap,
+                        CAP_SHELL_STORE_QUOTA,
+                        STORE_SVC_RING_VA,
+                    );
                     self.spawn_store_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SHELL_STORE_QUOTA)))
-                } else if alias == "fs" || alias == "fs-svc" {
-                    if let Some((_, old_dom, old_db, _)) = self.fs_svc.take() {
-                        let ud_d = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
-                        if let Some((old_ep, _)) = self.fs_ep.take() {
-                            let ud_ep = self.alloc_ud();
-                            let _ = self.submit(sqe_cap_revoke(
-                                old_ep,
-                                sqe_flags::FORCE_CASCADE,
-                                ud_ep,
-                            ));
-                        }
-                        let ud_db = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
-                        let ud_q = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            CAP_FS_SVC_QUOTA,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_q,
-                        ));
-                        let sys = self.sys.as_mut().expect("SystemRing missing");
-                        unmap_peer_ring(sys, &mut self.next_ud, FS_SVC_RING_VA);
-                    } else {
-                        let ud_d = self.alloc_ud();
-                        let _ =
-                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
-                    }
+                }
+                "fs" | "fs-svc" => {
+                    let slot = self.fs_svc.take().map(|(c, d, db, _)| (c, d, db));
+                    let ep = self.fs_ep.take();
+                    self.teardown_dead_ring_service(
+                        slot,
+                        ep,
+                        dead_cap,
+                        CAP_FS_SVC_QUOTA,
+                        FS_SVC_RING_VA,
+                    );
                     self.spawn_fs_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_FS_SVC_QUOTA)))
-                } else if alias == "net" || alias == "net-svc" {
-                    if let Some((_, old_dom, old_db)) = self.net_svc.take() {
-                        let ud_d = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
-                        if let Some((old_ep, _)) = self.net_ep.take() {
-                            let ud_ep = self.alloc_ud();
-                            let _ = self.submit(sqe_cap_revoke(
-                                old_ep,
-                                sqe_flags::FORCE_CASCADE,
-                                ud_ep,
-                            ));
-                        }
-                        let ud_db = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
-                        let ud_q = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            CAP_SHELL_NET_QUOTA,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_q,
-                        ));
-                        let sys = self.sys.as_mut().expect("SystemRing missing");
-                        unmap_peer_ring(sys, &mut self.next_ud, NET_SVC_RING_VA);
-                    } else {
-                        let ud_d = self.alloc_ud();
-                        let _ =
-                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
-                    }
+                }
+                "net" | "net-svc" => {
+                    let slot = self.net_svc.take();
+                    let ep = self.net_ep.take();
+                    self.teardown_dead_ring_service(
+                        slot,
+                        ep,
+                        dead_cap,
+                        CAP_SHELL_NET_QUOTA,
+                        NET_SVC_RING_VA,
+                    );
                     self.spawn_net_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SHELL_NET_QUOTA)))
-                } else if alias == "vault" || alias == "vault-svc" {
-                    if let Some((_, old_dom, old_db)) = self.vault_svc.take() {
-                        let ud_d = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
-                        if let Some((old_ep, _)) = self.vault_ep.take() {
-                            let ud_ep = self.alloc_ud();
-                            let _ = self.submit(sqe_cap_revoke(
-                                old_ep,
-                                sqe_flags::FORCE_CASCADE,
-                                ud_ep,
-                            ));
-                        }
-                        let ud_db = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
-                        let ud_q = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            CAP_VAULT_SVC_QUOTA,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_q,
-                        ));
-                        let sys = self.sys.as_mut().expect("SystemRing missing");
-                        unmap_peer_ring(sys, &mut self.next_ud, VAULT_SVC_RING_VA);
-                    } else {
-                        let ud_d = self.alloc_ud();
-                        let _ =
-                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
-                    }
+                }
+                "vault" | "vault-svc" => {
+                    let slot = self.vault_svc.take();
+                    let ep = self.vault_ep.take();
+                    self.teardown_dead_ring_service(
+                        slot,
+                        ep,
+                        dead_cap,
+                        CAP_VAULT_SVC_QUOTA,
+                        VAULT_SVC_RING_VA,
+                    );
                     self.spawn_vault_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_VAULT_SVC_QUOTA)))
-                } else if alias == "pty" || alias == "pty-svc" {
-                    if let Some((_, old_dom, old_db)) = self.pty_svc.take() {
-                        let ud_d = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
-                        if let Some((old_ep, _)) = self.pty_ep.take() {
-                            let ud_ep = self.alloc_ud();
-                            let _ = self.submit(sqe_cap_revoke(
-                                old_ep,
-                                sqe_flags::FORCE_CASCADE,
-                                ud_ep,
-                            ));
-                        }
-                        let ud_db = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
-                        let ud_q = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            CAP_PTY_SVC_QUOTA,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_q,
-                        ));
-                        let sys = self.sys.as_mut().expect("SystemRing missing");
-                        unmap_peer_ring(sys, &mut self.next_ud, PTY_SVC_RING_VA);
-                    } else {
-                        let ud_d = self.alloc_ud();
-                        let _ =
-                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
-                    }
+                }
+                "pty" | "pty-svc" => {
+                    let slot = self.pty_svc.take();
+                    let ep = self.pty_ep.take();
+                    self.teardown_dead_ring_service(
+                        slot,
+                        ep,
+                        dead_cap,
+                        CAP_PTY_SVC_QUOTA,
+                        PTY_SVC_RING_VA,
+                    );
                     self.spawn_pty_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_PTY_SVC_QUOTA)))
-                } else if alias == "usb" || alias == "usb-svc" {
-                    if let Some((_, old_dom, old_db)) = self.usb_svc.take() {
-                        let ud_d = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
-                        if let Some((old_ep, _)) = self.usb_ep.take() {
-                            let ud_ep = self.alloc_ud();
-                            let _ = self.submit(sqe_cap_revoke(
-                                old_ep,
-                                sqe_flags::FORCE_CASCADE,
-                                ud_ep,
-                            ));
-                        }
-                        let ud_db = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
-                        let ud_q = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            CAP_USB_SVC_QUOTA,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_q,
-                        ));
-                        let sys = self.sys.as_mut().expect("SystemRing missing");
-                        unmap_peer_ring(sys, &mut self.next_ud, USB_SVC_RING_VA);
-                    } else {
-                        let ud_d = self.alloc_ud();
-                        let _ =
-                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
-                    }
+                }
+                "usb" | "usb-svc" => {
+                    let slot = self.usb_svc.take();
+                    let ep = self.usb_ep.take();
+                    self.teardown_dead_ring_service(
+                        slot,
+                        ep,
+                        dead_cap,
+                        CAP_USB_SVC_QUOTA,
+                        USB_SVC_RING_VA,
+                    );
                     self.spawn_usb_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_USB_SVC_QUOTA)))
-                } else if alias == "hid" || alias == "hid-svc" {
+                }
+                "hid" | "hid-svc" => {
                     if let Some((old_dom, old_ep, client_slot)) = self.hid_svc.take() {
-                        let ud_d = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
+                        self.revoke_cascade(old_dom);
                         if let Some((usb_svc, _, _)) = self.usb_svc.as_mut() {
                             let sys = self.sys.as_mut().expect("SystemRing missing");
                             let _ = detach_usb_direct_client(sys, usb_svc, client_slot);
                         }
                         let _ = self.hid_ep.take();
-                        let ud_ep = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_ep, sqe_flags::FORCE_CASCADE, ud_ep));
-                        let ud_q = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            CAP_HID_SVC_QUOTA,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_q,
-                        ));
+                        self.revoke_cascade(old_ep);
+                        self.revoke_cascade(CAP_HID_SVC_QUOTA);
                     } else {
-                        let ud_d = self.alloc_ud();
-                        let _ =
-                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
+                        self.revoke_cascade(dead_cap);
                     }
                     self.spawn_hid_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_HID_SVC_QUOTA)))
-                } else if alias == "fb" || alias == "fb-svc" {
-                    if let Some((_, old_dom, old_db, _)) = self.fb_svc.take() {
-                        let ud_d = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
-                        if let Some((old_ep, _)) = self.fb_ep.take() {
-                            let ud_ep = self.alloc_ud();
-                            let _ = self.submit(sqe_cap_revoke(
-                                old_ep,
-                                sqe_flags::FORCE_CASCADE,
-                                ud_ep,
-                            ));
-                        }
-                        let ud_db = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
-                        let ud_q = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            CAP_FB_SVC_QUOTA,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_q,
-                        ));
-                        let sys = self.sys.as_mut().expect("SystemRing missing");
-                        unmap_peer_ring(sys, &mut self.next_ud, FB_SVC_RING_VA);
-                    } else {
-                        let ud_d = self.alloc_ud();
-                        let _ =
-                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
-                    }
+                }
+                "fb" | "fb-svc" => {
+                    let slot = self.fb_svc.take().map(|(c, d, db, _)| (c, d, db));
+                    let ep = self.fb_ep.take();
+                    self.teardown_dead_ring_service(
+                        slot,
+                        ep,
+                        dead_cap,
+                        CAP_FB_SVC_QUOTA,
+                        FB_SVC_RING_VA,
+                    );
                     self.spawn_fb_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_FB_SVC_QUOTA)))
-                } else if alias == "time" || alias == "time-svc" {
-                    if let Some((_, old_dom, old_db)) = self.time_svc.take() {
-                        let ud_d = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
-                        if let Some((old_ep, _)) = self.time_ep.take() {
-                            let ud_ep = self.alloc_ud();
-                            let _ = self.submit(sqe_cap_revoke(
-                                old_ep,
-                                sqe_flags::FORCE_CASCADE,
-                                ud_ep,
-                            ));
-                        }
-                        let ud_db = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
-                        let ud_q = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            CAP_TIME_SVC_QUOTA,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_q,
-                        ));
-                        let sys = self.sys.as_mut().expect("SystemRing missing");
-                        unmap_peer_ring(sys, &mut self.next_ud, TIME_SVC_RING_VA);
-                    } else {
-                        let ud_d = self.alloc_ud();
-                        let _ =
-                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
-                    }
+                }
+                "audio" | "audio-svc" => {
+                    let slot = self.audio_svc.take();
+                    let ep = self.audio_ep.take();
+                    self.teardown_dead_ring_service(
+                        slot,
+                        ep,
+                        dead_cap,
+                        CAP_AUDIO_SVC_QUOTA,
+                        AUDIO_SVC_RING_VA,
+                    );
+                    self.spawn_audio_svc_instance(quota_bytes)
+                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_AUDIO_SVC_QUOTA)))
+                }
+                "time" | "time-svc" => {
+                    let slot = self.time_svc.take();
+                    let ep = self.time_ep.take();
+                    self.teardown_dead_ring_service(
+                        slot,
+                        ep,
+                        dead_cap,
+                        CAP_TIME_SVC_QUOTA,
+                        TIME_SVC_RING_VA,
+                    );
                     self.spawn_time_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_TIME_SVC_QUOTA)))
-                } else if alias == "log" || alias == "log-svc" {
-                    if let Some((_, old_dom, old_db)) = self.log_svc.take() {
-                        let ud_d = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
-                        if let Some((old_ep, _)) = self.log_ep.take() {
-                            let ud_ep = self.alloc_ud();
-                            let _ = self.submit(sqe_cap_revoke(
-                                old_ep,
-                                sqe_flags::FORCE_CASCADE,
-                                ud_ep,
-                            ));
-                        }
-                        let ud_db = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
-                        let ud_q = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            CAP_LOG_SVC_QUOTA,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_q,
-                        ));
-                        let sys = self.sys.as_mut().expect("SystemRing missing");
-                        unmap_peer_ring(sys, &mut self.next_ud, LOG_SVC_RING_VA);
-                    } else {
-                        let ud_d = self.alloc_ud();
-                        let _ =
-                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
-                    }
+                }
+                "log" | "log-svc" => {
+                    let slot = self.log_svc.take();
+                    let ep = self.log_ep.take();
+                    self.teardown_dead_ring_service(
+                        slot,
+                        ep,
+                        dead_cap,
+                        CAP_LOG_SVC_QUOTA,
+                        LOG_SVC_RING_VA,
+                    );
                     self.spawn_log_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_LOG_SVC_QUOTA)))
-                } else if alias == "session" || alias == "session-svc" {
+                }
+                "session" | "session-svc" => {
                     self.active_session = None;
-                    if let Some((_, old_dom, old_db)) = self.session_svc.take() {
-                        let ud_d = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
-                        if let Some((old_ep, _)) = self.session_ep.take() {
-                            let ud_ep = self.alloc_ud();
-                            let _ = self.submit(sqe_cap_revoke(
-                                old_ep,
-                                sqe_flags::FORCE_CASCADE,
-                                ud_ep,
-                            ));
-                        }
-                        let ud_db = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
-                        let ud_q = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            CAP_SESSION_SVC_QUOTA,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_q,
-                        ));
-                        let sys = self.sys.as_mut().expect("SystemRing missing");
-                        unmap_peer_ring(sys, &mut self.next_ud, SESSION_SVC_RING_VA);
-                    } else {
-                        let ud_d = self.alloc_ud();
-                        let _ =
-                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
-                    }
+                    let slot = self.session_svc.take();
+                    let ep = self.session_ep.take();
+                    self.teardown_dead_ring_service(
+                        slot,
+                        ep,
+                        dead_cap,
+                        CAP_SESSION_SVC_QUOTA,
+                        SESSION_SVC_RING_VA,
+                    );
                     self.spawn_session_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SESSION_SVC_QUOTA)))
-                } else if alias == "crash" || alias == "crash-svc" {
-                    if let Some((_, old_dom, old_db)) = self.crash_svc.take() {
-                        let ud_d = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
-                        if let Some((old_ep, _)) = self.crash_ep.take() {
-                            let ud_ep = self.alloc_ud();
-                            let _ = self.submit(sqe_cap_revoke(
-                                old_ep,
-                                sqe_flags::FORCE_CASCADE,
-                                ud_ep,
-                            ));
-                        }
-                        let ud_db = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
-                        let ud_q = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            CAP_CRASH_SVC_QUOTA,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_q,
-                        ));
-                        let sys = self.sys.as_mut().expect("SystemRing missing");
-                        unmap_peer_ring(sys, &mut self.next_ud, CRASH_SVC_RING_VA);
-                    } else {
-                        let ud_d = self.alloc_ud();
-                        let _ =
-                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
-                    }
+                }
+                "crash" | "crash-svc" => {
+                    let slot = self.crash_svc.take();
+                    let ep = self.crash_ep.take();
+                    self.teardown_dead_ring_service(
+                        slot,
+                        ep,
+                        dead_cap,
+                        CAP_CRASH_SVC_QUOTA,
+                        CRASH_SVC_RING_VA,
+                    );
                     self.spawn_crash_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_CRASH_SVC_QUOTA)))
-                } else if alias == "dns" || alias == "dns-svc" {
-                    if let Some((_, old_dom, old_db)) = self.dns_svc.take() {
-                        let ud_d = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
-                        if let Some((old_ep, _)) = self.dns_ep.take() {
-                            let ud_ep = self.alloc_ud();
-                            let _ = self.submit(sqe_cap_revoke(
-                                old_ep,
-                                sqe_flags::FORCE_CASCADE,
-                                ud_ep,
-                            ));
-                        }
-                        let ud_db = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
-                        let ud_q = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            CAP_DNS_SVC_QUOTA,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_q,
-                        ));
-                        let sys = self.sys.as_mut().expect("SystemRing missing");
-                        unmap_peer_ring(sys, &mut self.next_ud, DNS_SVC_RING_VA);
-                    } else {
-                        let ud_d = self.alloc_ud();
-                        let _ =
-                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
-                    }
+                }
+                "dns" | "dns-svc" => {
+                    let slot = self.dns_svc.take();
+                    let ep = self.dns_ep.take();
+                    self.teardown_dead_ring_service(
+                        slot,
+                        ep,
+                        dead_cap,
+                        CAP_DNS_SVC_QUOTA,
+                        DNS_SVC_RING_VA,
+                    );
                     self.spawn_dns_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_DNS_SVC_QUOTA)))
-                } else if alias == "dev" || alias == "dev-svc" {
-                    if let Some((_, old_dom, old_db)) = self.dev_svc.take() {
-                        let ud_d = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_dom, sqe_flags::FORCE_CASCADE, ud_d));
-                        if let Some((old_ep, _)) = self.dev_ep.take() {
-                            let ud_ep = self.alloc_ud();
-                            let _ = self.submit(sqe_cap_revoke(
-                                old_ep,
-                                sqe_flags::FORCE_CASCADE,
-                                ud_ep,
-                            ));
-                        }
-                        let ud_db = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(old_db, sqe_flags::FORCE_CASCADE, ud_db));
-                        let ud_q = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(
-                            CAP_DEV_SVC_QUOTA,
-                            sqe_flags::FORCE_CASCADE,
-                            ud_q,
-                        ));
-                        let sys = self.sys.as_mut().expect("SystemRing missing");
-                        unmap_peer_ring(sys, &mut self.next_ud, DEV_SVC_RING_VA);
-                    } else {
-                        let ud_d = self.alloc_ud();
-                        let _ =
-                            self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
-                    }
+                }
+                "dev" | "dev-svc" => {
+                    let slot = self.dev_svc.take();
+                    let ep = self.dev_ep.take();
+                    self.teardown_dead_ring_service(
+                        slot,
+                        ep,
+                        dead_cap,
+                        CAP_DEV_SVC_QUOTA,
+                        DEV_SVC_RING_VA,
+                    );
                     self.spawn_dev_svc_instance(quota_bytes)
                         .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_DEV_SVC_QUOTA)))
-                } else {
-                    // Standalone supervised service: revoke dead cap + old quota, then respawn from initrd.
-                    let ud_d = self.alloc_ud();
-                    let _ = self.submit(sqe_cap_revoke(dead_cap, sqe_flags::FORCE_CASCADE, ud_d));
+                }
+                _ => {
+                    // Standalone supervised service: revoke dead cap + old quota, then respawn.
+                    self.revoke_cascade(dead_cap);
                     if let Some(qcap) = old_quota_cap {
-                        let ud_q = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(qcap, sqe_flags::FORCE_CASCADE, ud_q));
+                        self.revoke_cascade(qcap);
                     }
                     let elf_bytes = self.load_elf_bytes(&elf_name);
                     let quota_slot = old_quota_cap.or_else(|| self.alloc_shell_quota_slot().ok());
@@ -624,12 +376,7 @@ impl InitShellHost {
                                 match spawn_res {
                                     Ok((cap, dom_id)) => Some((cap, dom_id, Some(qslot))),
                                     Err(_) => {
-                                        let ud_rq = self.alloc_ud();
-                                        let _ = self.submit(sqe_cap_revoke(
-                                            qslot,
-                                            sqe_flags::FORCE_CASCADE,
-                                            ud_rq,
-                                        ));
+                                        self.revoke_cascade(qslot);
                                         None
                                     }
                                 }
@@ -639,7 +386,8 @@ impl InitShellHost {
                         }
                         _ => None,
                     }
-                };
+                }
+            };
 
             if let Some((new_cap, new_dom_id, new_quota_cap)) = respawned {
                 if let Some(entry) = self.tracked.get_mut(idx) {

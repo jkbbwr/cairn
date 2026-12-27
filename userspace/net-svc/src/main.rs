@@ -22,18 +22,16 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
-use core::ptr::{self, NonNull};
+use core::ptr;
 
-use cairn_abi::{
-    CLOCK_VDSO_MAGIC, ClockVdsoPage, ConsumerControl, ProducerControl, RingConsumer, iommu_kind,
-};
+use cairn_abi::iommu_kind;
 use cairn_net::{
     IpAddr, Ipv4Addr, Ipv6Addr, MAX_NET_QUEUE_PAIRS, MQ_DMA_LEN, NetConfig, NetDevice, NetStack,
     TlsVerifyMode, VirtioNetDriver, default_root_ca_ders, format_ipv6, parse_url, sha256,
 };
 use cairn_rt::{
-    CapId, Cqe, InflightSlotSet, PAGE_SIZE, SlabView, Sqe, SystemRing, UserBootstrap, enter_flags,
-    errno, opcode, ring_enter, sqe_clock_vdso_map, sqe_flags,
+    CapId, ClockVdso, Cqe, InflightSlotSet, PAGE_SIZE, SlabView, Sqe, SystemRing, UserBootstrap,
+    bump_ud, enter_flags, errno, fill_random_csprng, opcode, ring_enter, sqe_flags,
 };
 use cairn_std::DemandZeroHeap;
 use cairn_svc::net::{
@@ -44,10 +42,10 @@ use cairn_svc::net::{
     ipv6_from_u64_pair,
 };
 use cairn_svc::{
-    DEFAULT_MAX_BATCH, HTTP_FLAG_INSECURE, HTTP_FLAG_TLS, MAX_NET_CLIENTS,
-    NET_CLIENT_SLAB_SLOT_SIZE, NET_INFO_SIZE, NET_READINESS_WORDS, NET_SVC_SHUTDOWN_MARKER,
-    NetInfo, NetReadinessPage, RpcServer, SVC_OP_DESCRIBE, ServerAction, TextWriter,
-    UDP_RECV_HEADER_SIZE, UdpRecvHeader, net_op,
+    ClientSlot, ClientSlotConfig, ClientSlotTable, DEFAULT_MAX_BATCH, HTTP_FLAG_INSECURE,
+    HTTP_FLAG_TLS, MAX_NET_CLIENTS, NET_CLIENT_SLAB_SLOT_SIZE, NET_INFO_SIZE, NET_READINESS_WORDS,
+    NET_SVC_SHUTDOWN_MARKER, NetInfo, NetReadinessPage, RpcServer, SVC_OP_DESCRIBE, ServerAction,
+    TextWriter, UDP_RECV_HEADER_SIZE, UdpRecvHeader, net_op,
 };
 
 use dns_bridge::{DEFAULT_UPSTREAM_DNS_TTL_SECS, DnsCacheBridge};
@@ -234,33 +232,7 @@ fn derive_tls_entropy(
     counter: u64,
 ) -> [u8; 64] {
     let mut raw = [0u8; 64];
-    let mut csprng_ok = true;
-    for chunk in raw.chunks_exact_mut(8) {
-        match sys.submit_sync(Sqe {
-            opcode: opcode::OP_RANDOM,
-            flags: sqe_flags::RANDOM_INLINE,
-            user_data: bump_ud(next_ud),
-            ..Sqe::default()
-        }) {
-            Ok(cqe) if cqe.result >= 0 => {
-                chunk.copy_from_slice(&cqe.aux64.to_le_bytes());
-            }
-            Ok(cqe) if cqe.result == errno::ERR_NOSYS => {
-                csprng_ok = false;
-                break;
-            }
-            Err(errno::ERR_NOSYS) => {
-                csprng_ok = false;
-                break;
-            }
-            _ => {
-                csprng_ok = false;
-                break;
-            }
-        }
-    }
-
-    if csprng_ok {
+    if fill_random_csprng(sys, next_ud, &mut raw).is_ok() {
         return raw;
     }
 
@@ -291,12 +263,6 @@ fn derive_tls_entropy(
     out[0..32].copy_from_slice(&part_a);
     out[32..64].copy_from_slice(&part_b);
     out
-}
-
-#[inline]
-fn bump_ud(seq: &mut u64) -> u64 {
-    *seq = seq.wrapping_add(1);
-    *seq
 }
 
 #[inline]
@@ -366,27 +332,26 @@ fn current_queue_stats(stack: Option<&NetStack<NetSvcDevice>>) -> QueueStats {
     }
 }
 
-const CLIENT_EP_CAP_BASE: u32 = 160;
+const CLIENT_SLOT_CONFIG: ClientSlotConfig = ClientSlotConfig {
+    ring_va_base: CLIENT_RING_BASE_VA,
+    ring_stride: CLIENT_RING_STRIDE,
+    ep_cap_base: 160,
+    doorbell_tag_base: SYS_UD_DOORBELL_BASE,
+    ring_create_flags: sqe_flags::RING_CREATE_RESET,
+    default_slot_size: NET_CLIENT_SLAB_SLOT_SIZE,
+};
 
-struct NetClientSlot {
-    server: RpcServer,
-    base_va: u64,
-    map_len: u64,
-    db_cap: CapId,
-    endpoint_cap: CapId,
-    readiness_va: u64,
-}
+type NetClientSlot = ClientSlot<u64>;
+type NetClientTable = ClientSlotTable<u64, MAX_NET_CLIENTS>;
 
-impl NetClientSlot {
-    #[inline]
-    fn readiness(&self) -> Option<&NetReadinessPage> {
-        if self.readiness_va == 0 {
-            return None;
-        }
-        // SAFETY: `readiness_va` points to the reserved last page-aligned slab slot mapped RW
-        // for the lifetime of this `NetClientSlot`.
-        Some(unsafe { &*(self.readiness_va as *const NetReadinessPage) })
+#[inline]
+fn client_readiness(client: &NetClientSlot) -> Option<&NetReadinessPage> {
+    if client.meta == 0 {
+        return None;
     }
+    // SAFETY: `meta` (`readiness_va`) points to the reserved last page-aligned slab slot
+    // mapped RW for the lifetime of this `ClientSlot`.
+    Some(unsafe { &*(client.meta as *const NetReadinessPage) })
 }
 
 #[derive(Clone, Copy)]
@@ -454,7 +419,7 @@ fn sync_single_client_readiness(
     sys: &mut SystemRing,
     allow_wake: bool,
 ) {
-    if let Some(page) = client.readiness()
+    if let Some(page) = client_readiness(client)
         && st.router.sync_client_readiness(
             ClientKey::Direct(slot_idx),
             global_rx,
@@ -474,7 +439,7 @@ fn sync_single_client_readiness(
 
 fn sync_readiness_pages(
     st: &mut NetState,
-    clients: &mut [Option<NetClientSlot>; MAX_NET_CLIENTS],
+    clients: &mut NetClientTable,
     active_client: Option<(usize, &NetClientSlot)>,
     sys: &mut SystemRing,
 ) {
@@ -495,10 +460,8 @@ fn sync_readiness_pages(
     if let Some((active_idx, active)) = active_client {
         sync_single_client_readiness(st, active_idx, active, &global_rx, sys, false);
     }
-    for (idx, slot) in clients.iter().enumerate() {
-        if let Some(client) = slot.as_ref() {
-            sync_single_client_readiness(st, idx, client, &global_rx, sys, true);
-        }
+    for (idx, client) in clients.iter_enumerated() {
+        sync_single_client_readiness(st, idx, client, &global_rx, sys, true);
     }
 }
 
@@ -513,7 +476,7 @@ struct NetState {
     supervisor_v6_accepts: VecDeque<PendingAcceptV6>,
     client_v6_accepts: [VecDeque<PendingAcceptV6>; MAX_NET_CLIENTS],
     supervisor_ep_cap: CapId,
-    vdso_va: usize,
+    clock: ClockVdso,
     next_ud: u64,
     domain_id: u32,
     requests_served: u64,
@@ -696,126 +659,55 @@ fn prepare_net_sqe(sqe: &Sqe, slab: &SlabView, inflight: &mut InflightSlotSet) -
 
 fn attach_direct_client(
     st: &mut NetState,
-    clients: &mut [Option<NetClientSlot>; MAX_NET_CLIENTS],
+    clients: &mut NetClientTable,
     sys: &mut SystemRing,
     grant_id: u32,
     escrow_seq_token: u64,
     requested_slot_size: u32,
 ) -> Result<u32, i64> {
-    if grant_id == 0 {
-        return Err(errno::ERR_INVAL);
-    }
-    let Some(slot_idx) = clients.iter().position(Option::is_none) else {
-        return Err(errno::ERR_BUSY);
-    };
-    let slot_size = if requested_slot_size != 0 {
-        requested_slot_size
-    } else {
-        NET_CLIENT_SLAB_SLOT_SIZE
-    };
-    let base_va = CLIENT_RING_BASE_VA + (slot_idx as u64) * CLIENT_RING_STRIDE;
-    let ep_cap = CapId(CLIENT_EP_CAP_BASE + slot_idx as u32);
-
-    let _ = sys.submit_sync(Sqe {
-        opcode: opcode::OP_CAP_CLOSE,
-        cap_or_grant: ep_cap.raw(),
-        user_data: bump_ud(&mut st.next_ud),
-        ..Sqe::default()
-    });
-    let recv_cqe = sys.submit_sync(Sqe {
-        opcode: opcode::OP_CAP_RECV,
-        cap_or_grant: st.supervisor_ep_cap.raw(),
-        user_data: bump_ud(&mut st.next_ud),
-        args: [grant_id as u64, ep_cap.raw() as u64, escrow_seq_token, 0],
-        ..Sqe::default()
-    })?;
-    if recv_cqe.result < 0 {
-        return Err(recv_cqe.result);
-    }
-
-    let cqe = sys.submit_sync(Sqe {
-        opcode: opcode::OP_RING_CREATE,
-        flags: sqe_flags::RING_CREATE_RESET,
-        cap_or_grant: ep_cap.raw(),
-        user_data: bump_ud(&mut st.next_ud),
-        args: [base_va, 0, 0, slot_size as u64],
-        ..Sqe::default()
-    })?;
-    if cqe.result < 0 {
-        let _ = sys.submit_sync(Sqe {
-            opcode: opcode::OP_CAP_CLOSE,
-            cap_or_grant: ep_cap.raw(),
-            user_data: bump_ud(&mut st.next_ud),
-            ..Sqe::default()
-        });
-        return Err(cqe.result);
-    }
-
-    let db_cap = CapId(cqe.result as u32);
-    let slab_slot = (cqe.aux32 & 0xFFFF) as u16;
-    let slab_gen = (cqe.aux32 >> 16) as u16;
-    let actual_slot_size = (cqe.aux64 >> 32) as u32;
-    let ring_len = (cqe.aux64 & 0xFFFF_FFFF) as u32;
-    let slot_count = if actual_slot_size <= 4096 { 16 } else { 8 };
-    let map_len = (2 * PAGE_SIZE as u64) + (actual_slot_size as u64) * (slot_count as u64);
-
-    let prod_ptr = NonNull::new(base_va as *mut ProducerControl).ok_or(errno::ERR_INVAL)?;
-    let cons_ptr =
-        NonNull::new((base_va + PAGE_SIZE as u64) as *mut ConsumerControl).ok_or(errno::ERR_INVAL)?;
-    let sq_ptr = NonNull::new((base_va + 64) as *mut Sqe).ok_or(errno::ERR_INVAL)?;
-    let cq_ptr =
-        NonNull::new((base_va + PAGE_SIZE as u64 + 64) as *mut Cqe).ok_or(errno::ERR_INVAL)?;
-
-    let peer = unsafe { RingConsumer::new(prod_ptr, cons_ptr, sq_ptr, ring_len, cq_ptr, ring_len) };
-    let slab = unsafe {
-        SlabView::new(
-            (base_va + 2 * PAGE_SIZE as u64) as *mut u8,
-            slab_slot,
-            slab_gen,
-            actual_slot_size,
-            slot_count,
-        )
-    };
-    let readiness_va = if slot_count >= 2
-        && (actual_slot_size as usize) >= core::mem::size_of::<NetReadinessPage>()
-    {
-        let va = base_va + 2 * PAGE_SIZE as u64 + ((slot_count - 1) as u64) * (actual_slot_size as u64);
-        let page = unsafe { &*(va as *const NetReadinessPage) };
-        page.init();
-        va
-    } else {
-        0
-    };
-    st.router.reset_direct_client(slot_idx);
-    st.client_policies[slot_idx] = NetPolicy::full();
-    st.client_v6_accepts[slot_idx].clear();
-
-    let srv = RpcServer::new(peer, slab, db_cap, 1)
-        .with_doorbell_tag(SYS_UD_DOORBELL_BASE | (((slot_idx as u64) + 1) << 40));
-
-    clients[slot_idx] = Some(NetClientSlot {
-        server: srv,
-        base_va,
-        map_len,
-        db_cap,
-        endpoint_cap: ep_cap,
-        readiness_va,
-    });
+    let slot_idx = clients.attach_first_free(
+        sys,
+        &mut st.next_ud,
+        st.supervisor_ep_cap,
+        grant_id,
+        escrow_seq_token,
+        requested_slot_size,
+        |slot_idx, base_va, slab| {
+            let slot_count = slab.slot_count();
+            let actual_slot_size = slab.slot_size();
+            let readiness_va = if slot_count >= 2
+                && (actual_slot_size as usize) >= core::mem::size_of::<NetReadinessPage>()
+            {
+                let va = base_va
+                    + 2 * PAGE_SIZE as u64
+                    + ((slot_count - 1) as u64) * (actual_slot_size as u64);
+                let page = unsafe { &*(va as *const NetReadinessPage) };
+                page.init();
+                va
+            } else {
+                0
+            };
+            st.router.reset_direct_client(slot_idx);
+            st.client_policies[slot_idx] = NetPolicy::full();
+            st.client_v6_accepts[slot_idx].clear();
+            Ok(readiness_va)
+        },
+    )?;
     Ok(slot_idx as u32)
 }
 
 fn detach_direct_client(
     st: &mut NetState,
-    clients: &mut [Option<NetClientSlot>; MAX_NET_CLIENTS],
+    clients: &mut NetClientTable,
     sys: &mut SystemRing,
     slot_idx: usize,
 ) -> i64 {
-    if slot_idx >= MAX_NET_CLIENTS {
+    let Ok(detached) = clients.detach(slot_idx, sys, &mut st.next_ud) else {
         return errno::ERR_INVAL;
-    }
-    let Some(client) = clients[slot_idx].take() else {
-        return errno::OK;
     };
+    if detached.is_none() {
+        return errno::OK;
+    }
     st.client_policies[slot_idx] = NetPolicy::full();
     let drained_v6: Vec<PendingAcceptV6> = st.client_v6_accepts[slot_idx].drain(..).collect();
     let cleanup = st.router.detach_client(ClientKey::Direct(slot_idx));
@@ -842,59 +734,13 @@ fn detach_direct_client(
             let _ = net.tcp_close(cid);
         }
     }
-    let _ = sys.submit_sync(Sqe {
-        opcode: opcode::OP_CAP_CLOSE,
-        cap_or_grant: client.endpoint_cap.raw(),
-        user_data: bump_ud(&mut st.next_ud),
-        ..Sqe::default()
-    });
-    let _ = sys.submit_sync(Sqe {
-        opcode: opcode::OP_CAP_REVOKE,
-        flags: sqe_flags::FORCE_CASCADE,
-        cap_or_grant: client.db_cap.raw(),
-        user_data: bump_ud(&mut st.next_ud),
-        ..Sqe::default()
-    });
-    let _ = sys.submit_sync(Sqe {
-        opcode: opcode::OP_MEM_UNMAP,
-        cap_or_grant: CapId::SELF_DOMAIN.raw(),
-        user_data: bump_ud(&mut st.next_ud),
-        args: [client.base_va, client.map_len, 0, 0],
-        ..Sqe::default()
-    });
     sync_readiness_pages(st, clients, None, sys);
     errno::OK
 }
 
-/// Reads monotonic nanoseconds from the read-only Clock vDSO page (zero-syscall, ~2 ns),
-/// falling back to `OP_SYS_INFO(3)` if the vDSO page was not mapped.
-#[inline]
-fn monotonic_ns(vdso_va: usize, sys: &mut SystemRing, next_ud: &mut u64) -> Option<u64> {
-    if vdso_va != 0 {
-        let page = unsafe { &*(vdso_va as *const ClockVdsoPage) };
-        if let Some(ns) = page.read_mono_ns() {
-            return Some(ns);
-        }
-    }
-    sys.submit_sync(Sqe {
-        opcode: opcode::OP_SYS_INFO,
-        user_data: bump_ud(next_ud),
-        args: [3, 0, 0, 0],
-        ..Sqe::default()
-    })
-    .ok()
-    .filter(|c| c.result >= 0)
-    .map(|c| c.aux64)
-}
-
-#[inline]
-fn monotonic_ms(vdso_va: usize, sys: &mut SystemRing, next_ud: &mut u64) -> Option<u64> {
-    monotonic_ns(vdso_va, sys, next_ud).map(|ns| ns / 1_000_000)
-}
-
 #[inline]
 fn sync_stack_clock(st: &mut NetState, sys: &mut SystemRing) {
-    if let Some(now_ms) = monotonic_ms(st.vdso_va, sys, &mut st.next_ud) {
+    if let Some(now_ms) = st.clock.mono_ms_or_sys_info(sys, &mut st.next_ud) {
         if let Some(net) = st.stack.as_mut() {
             net.set_monotonic_ms(now_ms);
         }
@@ -947,18 +793,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
 
     // Map the kernel's read-only Clock vDSO page so TCP RTT/RTO/TIME_WAIT timers and PING6
     // RTT measurements run on real monotonic clocks (~2 ns read, zero syscall overhead).
-    let vdso_va = match sys.submit_sync(sqe_clock_vdso_map(0, bump_ud(&mut next_ud))) {
-        Ok(cqe) if cqe.result >= 0 && cqe.aux64 != 0 => {
-            let va = cqe.aux64 as usize;
-            let page = unsafe { &*(va as *const ClockVdsoPage) };
-            if page.magic == CLOCK_VDSO_MAGIC {
-                va
-            } else {
-                0
-            }
-        }
-        _ => 0,
-    };
+    let clock = ClockVdso::map(&mut sys, &mut next_ud);
 
     // 3. Probe and initialize VirtIO-PCI modern NIC with multiqueue (`VIRTIO_NET_F_MQ`)
     //    behind an isolated hardware IommuDomain, falling back cleanly to 1 queue pair.
@@ -988,7 +823,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
 
     if let (Some(net), Some(now_ms)) = (
         stack.as_mut(),
-        monotonic_ms(vdso_va, &mut sys, &mut next_ud),
+        clock.mono_ms_or_sys_info(&mut sys, &mut next_ud),
     ) {
         net.set_monotonic_ms(now_ms);
         // Kick off IPv6 Router Solicitation so SLAAC / default router discovery begins early.
@@ -1048,18 +883,18 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         supervisor_v6_accepts: VecDeque::new(),
         client_v6_accepts: core::array::from_fn(|_| VecDeque::new()),
         supervisor_ep_cap: CapId(boot.cap_endpoint_cap),
-        vdso_va,
+        clock,
         next_ud,
         domain_id: boot.domain_id,
         requests_served: 0,
         last_http_id: 0,
         last_http_body: Vec::new(),
     };
-    let mut clients: [Option<NetClientSlot>; MAX_NET_CLIENTS] = core::array::from_fn(|_| None);
+    let mut clients = NetClientTable::new(CLIENT_SLOT_CONFIG);
 
     fn dispatch_net_sqe(
         st: &mut NetState,
-        clients: &mut [Option<NetClientSlot>; MAX_NET_CLIENTS],
+        clients: &mut NetClientTable,
         srv: &mut RpcServer,
         sys: &mut SystemRing,
         sqe: Sqe,
@@ -1284,7 +1119,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     } else {
                         sqe.args[3] as usize
                     };
-                    let start_ns = monotonic_ns(st.vdso_va, sys, &mut st.next_ud).unwrap_or(0);
+                    let start_ns = st.clock.mono_ns_or_sys_info(sys, &mut st.next_ud).unwrap_or(0);
                     let ping_res = match st.stack.as_mut() {
                         Some(net) => net.ping6(dst_ip, seq, polls, yield_vcore),
                         None => Err(errno::ERR_INVAL),
@@ -1292,7 +1127,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     match ping_res {
                         Ok(echoed) => {
                             let end_ns =
-                                monotonic_ns(st.vdso_va, sys, &mut st.next_ud).unwrap_or(start_ns);
+                                st.clock.mono_ns_or_sys_info(sys, &mut st.next_ud).unwrap_or(start_ns);
                             let rtt_us = end_ns.saturating_sub(start_ns) / 1_000;
                             Cqe {
                                 user_data: sqe.user_data,
@@ -1328,7 +1163,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
 
                     let res = match host_opt {
                         Some(host) => {
-                            let now_ns = monotonic_ns(st.vdso_va, sys, &mut st.next_ud).unwrap_or(0);
+                            let now_ns = st.clock.mono_ns_or_sys_info(sys, &mut st.next_ud).unwrap_or(0);
                             // 1. Consult DnsCacheBridge (dns-svc / embedded hosts + TTL cache) FIRST.
                             if let Some(cached_ip) = st.dns_bridge.lookup_a(sys, &host, now_ns) {
                                 Ipv4Addr(cached_ip).to_u32() as i64
@@ -1344,7 +1179,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                         Ok(ip) => {
                                             // 3. Writeback answer into DnsCacheBridge with TTL.
                                             let write_ns =
-                                                monotonic_ns(st.vdso_va, sys, &mut st.next_ud)
+                                                st.clock.mono_ns_or_sys_info(sys, &mut st.next_ud)
                                                     .unwrap_or(now_ns);
                                             st.dns_bridge.insert_a(
                                                 sys,
@@ -1402,7 +1237,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                         .map(String::from);
                     let res = match host_opt {
                         Some(host) => {
-                            let now_ns = monotonic_ns(st.vdso_va, sys, &mut st.next_ud).unwrap_or(0);
+                            let now_ns = st.clock.mono_ns_or_sys_info(sys, &mut st.next_ud).unwrap_or(0);
                             // 1. Consult DnsCacheBridge (dns-svc / embedded hosts + TTL cache) FIRST.
                             let resolved_v6 = if let Some(cached_v6) =
                                 st.dns_bridge.lookup_aaaa(sys, &host, now_ns)
@@ -1420,7 +1255,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                         Ok(v6) => {
                                             // 3. Writeback answer into DnsCacheBridge with TTL.
                                             let write_ns =
-                                                monotonic_ns(st.vdso_va, sys, &mut st.next_ud)
+                                                st.clock.mono_ns_or_sys_info(sys, &mut st.next_ud)
                                                     .unwrap_or(now_ns);
                                             st.dns_bridge.insert_aaaa(
                                                 sys,
@@ -1511,7 +1346,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                     Err(errno::ERR_PERM)
                                 } else if (policy.flags & NET_CAP_IPV4) != 0 {
                                     let now_ns =
-                                        monotonic_ns(st.vdso_va, sys, &mut st.next_ud).unwrap_or(0);
+                                        st.clock.mono_ns_or_sys_info(sys, &mut st.next_ud).unwrap_or(0);
                                     if let Some(cached) = st.dns_bridge.lookup_a(sys, host, now_ns)
                                     {
                                         Ok(IpAddr::V4(cached))
@@ -1535,7 +1370,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                     }
                                 } else if (policy.flags & NET_CAP_IPV6) != 0 {
                                     let now_ns =
-                                        monotonic_ns(st.vdso_va, sys, &mut st.next_ud).unwrap_or(0);
+                                        st.clock.mono_ns_or_sys_info(sys, &mut st.next_ud).unwrap_or(0);
                                     if let Some(cached) =
                                         st.dns_bridge.lookup_aaaa(sys, host, now_ns)
                                     {
@@ -2473,9 +2308,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 irq_fired = true;
             }
         });
-        for client in clients.iter_mut().flatten() {
-            client.server.peer_mut().clear_notify_on_empty();
-        }
+        clients.clear_all_notify_on_empty();
         sync_stack_clock(&mut state, &mut sys);
         if let Some(net) = state.stack.as_mut() {
             if irq_cap.is_some() {
@@ -2535,7 +2368,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
 
         // 2. Service direct client rings (`httpd`, `sshd`, L0 apps).
         for idx in 0..MAX_NET_CLIENTS {
-            let Some(mut client) = clients[idx].take() else {
+            let Some(mut client) = clients.take(idx) else {
                 continue;
             };
             let (cli_batch, cli_len) = client
@@ -2560,7 +2393,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 sync_readiness_pages(&mut state, &mut clients, Some((idx, &client)), &mut sys);
                 client.server.commit_and_notify(&mut sys);
             }
-            clients[idx] = Some(client);
+            clients.restore(idx, client);
         }
 
         sync_readiness_pages(&mut state, &mut clients, None, &mut sys);
@@ -2577,7 +2410,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 woke = true;
                 break;
             }
-            for client in clients.iter_mut().flatten() {
+            for client in clients.iter_mut() {
                 if client.server.peer_mut().has_pending_sq() {
                     woke = true;
                     break;
@@ -2604,12 +2437,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         // Arm Dekker SQ_NOTIFY_ON_EMPTY across supervisor, all active clients, and NIC RX IRQ.
         let mut all_empty = server.peer_mut().arm_notify_and_check_empty();
         if all_empty {
-            for client in clients.iter_mut().flatten() {
-                if !client.server.peer_mut().arm_notify_and_check_empty() {
-                    all_empty = false;
-                    break;
-                }
-            }
+            all_empty = clients.arm_all_notify_and_check_empty();
         }
         if all_empty {
             if let Some(net) = state.stack.as_ref() {
@@ -2625,7 +2453,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             }
         }
         if all_empty && !active_bitmap.any_pending(1) {
-            let has_clients = clients.iter().any(Option::is_some);
+            let has_clients = clients.any_active();
             let is_mq = state
                 .stack
                 .as_ref()
@@ -2636,7 +2464,9 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 } else {
                     500_000u64 // 500 us poll horizon for MQ auxiliary rings or IRQ-less NICs
                 };
-                monotonic_ns(state.vdso_va, &mut sys, &mut state.next_ud)
+                state
+                    .clock
+                    .mono_ns_or_sys_info(&mut sys, &mut state.next_ud)
                     .map(|ns| ns.saturating_add(horizon_ns))
                     .unwrap_or(0)
             } else {

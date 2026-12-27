@@ -29,21 +29,22 @@ use alloc::vec;
 use alloc::vec::Vec;
 #[cfg(not(test))]
 use core::panic::PanicInfo;
-use core::ptr::{self, NonNull};
+use core::ptr;
+#[cfg(test)]
+use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 
-use cairn_abi::{
-    CLOCK_VDSO_MAGIC, ClockVdsoPage, ConsumerControl, MAX_TELEMETRY_CPUS, ProducerControl,
-    RingConsumer, SystemTelemetryPage, TrustTier, iommu_kind, sqe_flags,
-};
+#[cfg(test)]
+use cairn_abi::{ConsumerControl, ProducerControl, RingConsumer};
+use cairn_abi::{MAX_TELEMETRY_CPUS, SystemTelemetryPage, TrustTier, iommu_kind};
 use cairn_gpu::{
     CTRL_DMA_LEN, Canvas, DEFAULT_FALLBACK_HEIGHT, DEFAULT_FALLBACK_WIDTH, DirtyRect,
     VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, VirtioGpuDriver,
 };
 use cairn_input::{INPUT_DMA_LEN, InputEvent, KeymapState, VirtioInputDriver};
 use cairn_rt::{
-    CapId, Cqe, InflightSlotSet, PAGE_SIZE, SlabView, Sqe, SystemRing, UserBootstrap, errno,
-    opcode, sqe_clock_vdso_map,
+    CapId, ClockVdso, Cqe, InflightSlotSet, PAGE_SIZE, SlabView, Sqe, SystemRing, UserBootstrap,
+    bump_ud, errno, opcode,
 };
 #[cfg(not(test))]
 use cairn_std::DemandZeroHeap;
@@ -54,8 +55,8 @@ use cairn_svc::fb::{
     trust_tier_from_u8, unpack_u32_pair,
 };
 use cairn_svc::{
-    DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, RpcServer, SVC_OP_DESCRIBE, ServerAction,
-    TextWriter,
+    ClientSlotConfig, ClientSlotTable, DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, RpcServer,
+    SVC_OP_DESCRIBE, ServerAction, TextWriter,
 };
 
 use crate::compositor::{Compositor, LiveTelemetry, MAX_SURFACES};
@@ -80,11 +81,17 @@ const FB_DMA_IOVA: u64 = 0x0000_0000_2C00_0000;
 const FB_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 // Multi-client SPSC ring/slab mapping window (`0x0E00_0000..0x0E80_0000`, 8 × 1 MiB strides).
-const FB_CLIENT_RING_VA_BASE: u64 = 0x0000_0000_0E00_0000;
-const FB_CLIENT_RING_STRIDE: u64 = 0x0000_0000_0010_0000;
-const FB_CLIENT_SLAB_SLOTS: u32 = 16;
-const FB_CLIENT_RING_LEN_BYTES: u64 = ((2 + FB_CLIENT_SLAB_SLOTS as usize) * PAGE_SIZE) as u64;
-const FB_CLIENT_EP_CAP_BASE: u32 = 96;
+const FB_CLIENT_SLOT_CONFIG: ClientSlotConfig = ClientSlotConfig {
+    ring_va_base: 0x0000_0000_0E00_0000,
+    ring_stride: 0x0000_0000_0010_0000,
+    ep_cap_base: 96,
+    doorbell_tag_base: SYS_UD_CLIENT_DOORBELL_BASE,
+    // Attach without RING_CREATE_RESET so init's staged LaunchBlock in slot 15 remains intact.
+    ring_create_flags: 0,
+    default_slot_size: 0,
+};
+
+type FbClientTable = ClientSlotTable<TrustTier, MAX_FB_CLIENTS>;
 
 #[cfg(not(test))]
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
@@ -105,12 +112,6 @@ const IDLE_WAIT_ANY_TIMEOUT_NS: u64 = 50_000_000;
 /// Minimum interval (`500 ms`) between live status bar / dashboard metric redraws.
 const WIDGET_REFRESH_INTERVAL_NS: u64 = 500_000_000;
 
-#[inline]
-fn bump_ud(seq: &mut u64) -> u64 {
-    *seq = seq.wrapping_add(1);
-    *seq
-}
-
 fn iommu_name(kind: u32) -> &'static str {
     match kind {
         iommu_kind::ARM_SMMUV3 => "SMMUv3",
@@ -124,7 +125,7 @@ fn iommu_name(kind: u32) -> &'static str {
 /// wall-clock seeding) to compute live per-CPU utilization, RAM usage, and `HH:MM:SS` clock.
 struct TelemetrySampler {
     telemetry_va: Option<u64>,
-    vdso_va: Option<u64>,
+    clock: ClockVdso,
     fallback_wall_unix_secs: u64,
     fallback_wall_mono_ns: u64,
     prev_cpu_busy: [u64; MAX_TELEMETRY_CPUS],
@@ -146,17 +147,7 @@ impl TelemetrySampler {
             .ok()
             .and_then(|cqe| (cqe.result > 0 && cqe.aux64 != 0).then_some(cqe.aux64));
 
-        let vdso_va = sys
-            .submit_sync(sqe_clock_vdso_map(0, bump_ud(next_ud)))
-            .ok()
-            .and_then(|cqe| {
-                if cqe.result > 0 && cqe.aux64 != 0 {
-                    let page = unsafe { &*(cqe.aux64 as *const ClockVdsoPage) };
-                    (page.magic == CLOCK_VDSO_MAGIC).then_some(cqe.aux64)
-                } else {
-                    None
-                }
-            });
+        let clock = ClockVdso::map(sys, next_ud);
 
         // Seed wall-clock Unix seconds via OP_SYS_INFO(4) (also refreshes ClockVdsoPage).
         let fallback_wall_unix_secs = sys
@@ -173,7 +164,7 @@ impl TelemetrySampler {
 
         let mut sampler = Self {
             telemetry_va,
-            vdso_va,
+            clock,
             fallback_wall_unix_secs,
             fallback_wall_mono_ns: 0,
             prev_cpu_busy: [0; MAX_TELEMETRY_CPUS],
@@ -187,15 +178,11 @@ impl TelemetrySampler {
     }
 
     fn read_mono_ns(&self) -> u64 {
-        if let Some(va) = self.vdso_va {
-            let page = unsafe { &*(va as *const ClockVdsoPage) };
-            if let Some(ns) = page.read_mono_ns() {
-                return ns;
-            }
-            let fb = page.fallback_mono_ns.load(Ordering::Acquire);
-            if fb > 0 {
-                return fb;
-            }
+        if let Some(ns) = self.clock.try_mono_ns() {
+            return ns;
+        }
+        if let Some(fb) = self.clock.kernel_fallback_mono_ns() {
+            return fb;
         }
         if let Some(va) = self.telemetry_va {
             let page = unsafe { &*(va as *const SystemTelemetryPage) };
@@ -205,14 +192,8 @@ impl TelemetrySampler {
     }
 
     fn read_wall_unix_secs(&self, now_mono_ns: u64) -> u64 {
-        if let Some(va) = self.vdso_va {
-            let page = unsafe { &*(va as *const ClockVdsoPage) };
-            let base_secs = page.wall_unix_secs.load(Ordering::Acquire);
-            if base_secs > 0 {
-                let base_mono = page.wall_mono_ns.load(Ordering::Acquire);
-                let delta_s = now_mono_ns.saturating_sub(base_mono) / 1_000_000_000;
-                return base_secs.saturating_add(delta_s);
-            }
+        if let Some(secs) = self.clock.wall_unix_secs(now_mono_ns) {
+            return secs;
         }
         if self.fallback_wall_unix_secs > 0 {
             let delta_s = now_mono_ns.saturating_sub(self.fallback_wall_mono_ns) / 1_000_000_000;
@@ -482,15 +463,6 @@ fn fb_input_event_to_input_event(ev: FbInputEvent) -> Option<InputEvent> {
     }
 }
 
-/// Active per-client SPSC channel attached to `fb-svc` via [`fb_op::ATTACH_CLIENT`].
-struct FbClientSlot {
-    server: RpcServer,
-    ring_va: u64,
-    endpoint_cap: CapId,
-    db_cap: CapId,
-    max_trust_tier: TrustTier,
-}
-
 struct FbState {
     backend: Option<FbBackend>,
     inputs: Vec<VirtioInputDriver>,
@@ -644,118 +616,23 @@ impl FbState {
 
 fn attach_client_slot(
     st: &mut FbState,
-    clients: &mut [Option<FbClientSlot>; MAX_FB_CLIENTS],
+    clients: &mut FbClientTable,
     sys: &mut SystemRing,
     slot: usize,
     grant_id: u32,
     escrow_seq_token: u64,
     max_trust_tier: TrustTier,
 ) -> Result<(), i64> {
-    if slot >= MAX_FB_CLIENTS || grant_id == 0 {
-        return Err(errno::ERR_INVAL);
-    }
-    if clients[slot].is_some() {
-        return Err(errno::ERR_BUSY);
-    }
-    let ring_va = FB_CLIENT_RING_VA_BASE + (slot as u64) * FB_CLIENT_RING_STRIDE;
-    let ep_cap = CapId(FB_CLIENT_EP_CAP_BASE + slot as u32);
-
-    // Claim the supervisor-granted client `CapEndpoint` capability via escrow.
-    let _ = sys.submit_sync(Sqe {
-        opcode: opcode::OP_CAP_CLOSE,
-        cap_or_grant: ep_cap.raw(),
-        user_data: bump_ud(&mut st.next_ud),
-        ..Sqe::default()
-    });
-    let recv_cqe = sys.submit_sync(Sqe {
-        opcode: opcode::OP_CAP_RECV,
-        cap_or_grant: st.supervisor_ep_cap.raw(),
-        user_data: bump_ud(&mut st.next_ud),
-        args: [grant_id as u64, ep_cap.raw() as u64, escrow_seq_token, 0],
-        ..Sqe::default()
-    })?;
-    if recv_cqe.result < 0 {
-        return Err(recv_cqe.result);
-    }
-
-    // Attach as IPC_CONSUMER without RING_CREATE_FLAG_RESET so init's staged LaunchBlock
-    // in slab slot 15 remains intact for the child domain.
-    let ring_cqe = sys.submit_sync(Sqe {
-        opcode: opcode::OP_RING_CREATE,
-        flags: 0,
-        cap_or_grant: ep_cap.raw(),
-        user_data: bump_ud(&mut st.next_ud),
-        args: [ring_va, 0, 0, 0],
-        ..Sqe::default()
-    })?;
-    if ring_cqe.result < 0 {
-        let _ = sys.submit_sync(Sqe {
-            opcode: opcode::OP_CAP_CLOSE,
-            cap_or_grant: ep_cap.raw(),
-            user_data: bump_ud(&mut st.next_ud),
-            ..Sqe::default()
-        });
-        return Err(ring_cqe.result);
-    }
-
-    let db_cap = CapId(ring_cqe.result as u32);
-    let slab_slot = (ring_cqe.aux32 & 0xFFFF) as u16;
-    let slab_gen = (ring_cqe.aux32 >> 16) as u16;
-    let ring_len = (ring_cqe.aux64 & 0xFFFF_FFFF) as u32;
-    let slot_size = (ring_cqe.aux64 >> 32) as u32;
-    if ring_len < 16 || slot_size < PAGE_SIZE as u32 {
-        let _ = sys.submit_sync(Sqe {
-            opcode: opcode::OP_CAP_CLOSE,
-            cap_or_grant: ep_cap.raw(),
-            user_data: bump_ud(&mut st.next_ud),
-            ..Sqe::default()
-        });
-        let _ = sys.submit_sync(Sqe {
-            opcode: opcode::OP_CAP_REVOKE,
-            flags: sqe_flags::FORCE_CASCADE,
-            cap_or_grant: db_cap.raw(),
-            user_data: bump_ud(&mut st.next_ud),
-            ..Sqe::default()
-        });
-        let _ = sys.submit_sync(Sqe {
-            opcode: opcode::OP_MEM_UNMAP,
-            cap_or_grant: CapId::SELF_DOMAIN.raw(),
-            user_data: bump_ud(&mut st.next_ud),
-            args: [ring_va, FB_CLIENT_RING_LEN_BYTES, 0, 0],
-            ..Sqe::default()
-        });
-        return Err(errno::ERR_INVAL);
-    }
-
-    let cons = unsafe {
-        RingConsumer::new(
-            NonNull::new_unchecked(ring_va as *mut ProducerControl),
-            NonNull::new_unchecked((ring_va + PAGE_SIZE as u64) as *mut ConsumerControl),
-            NonNull::new_unchecked((ring_va + 64) as *mut Sqe),
-            ring_len,
-            NonNull::new_unchecked((ring_va + PAGE_SIZE as u64 + 64) as *mut Cqe),
-            ring_len,
-        )
-    };
-    let slab = unsafe {
-        SlabView::new(
-            (ring_va + (2 * PAGE_SIZE) as u64) as *mut u8,
-            slab_slot,
-            slab_gen,
-            slot_size,
-            FB_CLIENT_SLAB_SLOTS,
-        )
-    };
-    let db_tag = SYS_UD_CLIENT_DOORBELL_BASE | ((slot as u64) << 40);
-    let server = RpcServer::new(cons, slab, db_cap, 1).with_doorbell_tag(db_tag);
-
-    clients[slot] = Some(FbClientSlot {
-        server,
-        ring_va,
-        endpoint_cap: ep_cap,
-        db_cap,
-        max_trust_tier,
-    });
+    clients.attach_at(
+        sys,
+        &mut st.next_ud,
+        st.supervisor_ep_cap,
+        slot,
+        grant_id,
+        escrow_seq_token,
+        0,
+        |_, _, _| Ok(max_trust_tier),
+    )?;
     st.active_client_mask |= 1u32 << slot;
     st.closed_client_mask &= !(1u32 << slot);
     Ok(())
@@ -763,7 +640,7 @@ fn attach_client_slot(
 
 fn detach_client_slot(
     st: &mut FbState,
-    clients: &mut [Option<FbClientSlot>; MAX_FB_CLIENTS],
+    clients: &mut FbClientTable,
     sys: &mut SystemRing,
     slot: usize,
 ) -> Result<(), i64> {
@@ -789,28 +666,7 @@ fn detach_client_slot(
         }
     }
 
-    if let Some(client) = clients[slot].take() {
-        let _ = sys.submit_sync(Sqe {
-            opcode: opcode::OP_CAP_REVOKE,
-            flags: sqe_flags::FORCE_CASCADE,
-            cap_or_grant: client.db_cap.raw(),
-            user_data: bump_ud(&mut st.next_ud),
-            ..Sqe::default()
-        });
-        let _ = sys.submit_sync(Sqe {
-            opcode: opcode::OP_CAP_CLOSE,
-            cap_or_grant: client.endpoint_cap.raw(),
-            user_data: bump_ud(&mut st.next_ud),
-            ..Sqe::default()
-        });
-        let _ = sys.submit_sync(Sqe {
-            opcode: opcode::OP_MEM_UNMAP,
-            cap_or_grant: CapId::SELF_DOMAIN.raw(),
-            user_data: bump_ud(&mut st.next_ud),
-            args: [client.ring_va, FB_CLIENT_RING_LEN_BYTES, 0, 0],
-            ..Sqe::default()
-        });
-    }
+    let _ = clients.detach(slot, sys, &mut st.next_ud)?;
     st.active_client_mask &= !(1u32 << slot);
     st.closed_client_mask &= !(1u32 << slot);
     Ok(())
@@ -948,7 +804,7 @@ fn probe_input_devices(sys: &mut SystemRing, next_ud: &mut u64) -> Vec<VirtioInp
 #[allow(clippy::too_many_arguments)]
 fn dispatch_sqe(
     st: &mut FbState,
-    mut clients: Option<&mut [Option<FbClientSlot>; MAX_FB_CLIENTS]>,
+    mut clients: Option<&mut FbClientTable>,
     srv: &mut RpcServer,
     origin: ClientOrigin,
     sys: &mut SystemRing,
@@ -1698,7 +1554,7 @@ fn dispatch_sqe(
                 is_shutdown = true;
                 if let Some(table) = clients.as_deref_mut() {
                     for slot in 0..MAX_FB_CLIENTS {
-                        if table[slot].is_some() {
+                        if table.get(slot).is_some() {
                             let _ = detach_client_slot(st, table, sys, slot);
                         }
                     }
@@ -1817,15 +1673,13 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         requests_served: 0,
     };
 
-    let mut clients: [Option<FbClientSlot>; MAX_FB_CLIENTS] = [const { None }; MAX_FB_CLIENTS];
+    let mut clients = FbClientTable::new(FB_CLIENT_SLOT_CONFIG);
 
     // 6. Multi-client event loop: polls supervisor control ring + all active client rings (0..8)
     //    + VirtIO-Input + 50 ms OP_WAIT_ANY timer with race-free Dekker idle arming.
     loop {
         server.drain_wakeups(&mut sys, active_bitmap, |_idx| {});
-        for client in clients.iter_mut().flatten() {
-            client.server.peer_mut().clear_notify_on_empty();
-        }
+        clients.clear_all_notify_on_empty();
         state.poll_hardware_inputs(&mut sys);
         state.tick_live_widgets();
 
@@ -1863,13 +1717,13 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
 
         // 6b. Poll all active independent GUI client rings (0..MAX_FB_CLIENTS).
         for slot in 0..MAX_FB_CLIENTS {
-            let Some(mut client) = clients[slot].take() else {
+            let Some(mut client) = clients.take(slot) else {
                 continue;
             };
             let origin = ClientOrigin::Client {
                 slot,
                 endpoint_cap: client.endpoint_cap,
-                max_trust_tier: client.max_trust_tier,
+                max_trust_tier: client.meta,
             };
             let (batch, batch_len) =
                 client
@@ -1893,7 +1747,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 }
                 client.server.commit_and_notify(&mut sys);
             }
-            clients[slot] = Some(client);
+            clients.restore(slot, client);
         }
 
         if any_work {
@@ -1902,20 +1756,13 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
 
         // 6c. Race-free multi-ring Dekker idle park: arm SQ_NOTIFY_ON_EMPTY on supervisor AND
         //     every active client ring before checking active_bitmap and parking in OP_WAIT_ANY.
-        let mut all_empty = server.peer_mut().arm_notify_and_check_empty();
-        for client in clients.iter_mut().flatten() {
-            if !client.server.peer_mut().arm_notify_and_check_empty() {
-                all_empty = false;
-            }
-        }
-        if all_empty && !active_bitmap.any_pending(server.watch_words()) {
-            let wait_ud = bump_ud(&mut state.next_ud);
-            let _ = sys.wait_any(
-                [CapId::SELF_SYSTEM_RING, CapId::INVALID, CapId::INVALID],
-                IDLE_WAIT_ANY_TIMEOUT_NS,
-                wait_ud,
-            );
-        }
+        clients.park_with_wait_any(
+            &mut server,
+            &mut sys,
+            active_bitmap,
+            &mut state.next_ud,
+            IDLE_WAIT_ANY_TIMEOUT_NS,
+        );
     }
 
     RpcServer::shutdown_and_park(&mut sys, FB_SVC_SHUTDOWN_MARKER)
@@ -1997,7 +1844,7 @@ mod tests {
             compositor: comp,
             telemetry: TelemetrySampler {
                 telemetry_va: None,
-                vdso_va: None,
+                clock: ClockVdso::empty(),
                 fallback_wall_unix_secs: 0,
                 fallback_wall_mono_ns: 0,
                 prev_cpu_busy: [0; MAX_TELEMETRY_CPUS],

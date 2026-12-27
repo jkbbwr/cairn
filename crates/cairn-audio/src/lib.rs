@@ -31,7 +31,6 @@ pub use mixer::{
     SampleFormat, StreamId, StreamInfo,
 };
 pub use synth::{
-    generate_boot_jingle_s16, generate_chime_s16, generate_chord_s16, generate_melody_s16,
-    generate_tone_s16,
+    generate_chime_s16, generate_chord_s16, generate_melody_s16, generate_tone_s16,
 };
 pub use wav::{WavData, encode_wav_s16, parse_wav};

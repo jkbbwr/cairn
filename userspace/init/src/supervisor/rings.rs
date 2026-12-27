@@ -200,6 +200,12 @@ pub(crate) fn attach_producer_ring_full(
     let ring_len = (ring_cqe.aux64 & 0xFFFF_FFFF) as u32;
     let slot_size = (ring_cqe.aux64 >> 32) as u32;
     if ring_len < 16 || slot_size < PAGE_SIZE as u32 {
+        let _ = sys.submit_sync(sqe_cap_revoke(
+            db_cap,
+            sqe_flags::FORCE_CASCADE,
+            bump_ud(next_ud),
+        ));
+        unmap_peer_ring(sys, next_ud, base_va);
         return Err(errno::ERR_INVAL);
     }
 
@@ -270,6 +276,12 @@ pub(crate) fn attach_consumer_ring(
     let ring_len = (ring_cqe.aux64 & 0xFFFF_FFFF) as u32;
     let slot_size = (ring_cqe.aux64 >> 32) as u32;
     if ring_len < 16 || slot_size < PAGE_SIZE as u32 {
+        let _ = sys.submit_sync(sqe_cap_revoke(
+            db_cap,
+            sqe_flags::FORCE_CASCADE,
+            bump_ud(next_ud),
+        ));
+        unmap_peer_ring(sys, next_ud, base_va);
         return Err(errno::ERR_INVAL);
     }
 

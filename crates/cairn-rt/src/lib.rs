@@ -10,7 +10,35 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::NonNull;
 
+pub mod clock;
 pub mod pci;
+pub mod rng;
+
+pub use clock::ClockVdso;
+pub use rng::fill_random_csprng;
+
+/// Increments a monotonic non-zero SQE `user_data` sequence counter.
+#[inline]
+pub fn bump_ud(seq: &mut u64) -> u64 {
+    *seq = seq.wrapping_add(1);
+    if *seq == 0 {
+        *seq = 1;
+    }
+    *seq
+}
+
+/// Minimal synchronous SQE submission interface for Ring-0 runtime helpers,
+/// implemented for [`SystemRing`] and mockable in host unit tests.
+pub trait SyncSqeRunner {
+    fn submit_sqe_sync(&mut self, sqe: Sqe) -> Result<Cqe, i64>;
+}
+
+impl SyncSqeRunner for SystemRing {
+    #[inline]
+    fn submit_sqe_sync(&mut self, sqe: Sqe) -> Result<Cqe, i64> {
+        self.submit_sync(sqe)
+    }
+}
 
 /// Zero-overhead fail-closed [`GlobalAlloc`] for minimal no-heap bare-metal probe domains
 /// that link against workspace crates with unified `alloc` features.

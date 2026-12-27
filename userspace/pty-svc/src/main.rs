@@ -11,7 +11,7 @@
 
 use core::panic::PanicInfo;
 
-use cairn_rt::{SystemRing, UserBootstrap, sqe_random_inline};
+use cairn_rt::{SystemRing, UserBootstrap, fill_random_csprng};
 use cairn_std::DemandZeroHeap;
 use cairn_svc::pty::{PTY_SVC_SHUTDOWN_MARKER, PtyTable, pty_op};
 use cairn_svc::{DEFAULT_MAX_BATCH, RpcServer};
@@ -27,16 +27,20 @@ const SYS_UD_DOORBELL_BASE: u64 = 0x7500_0000_0000_0000;
 /// Draws 256 bits of CSPRNG seed entropy from Ring-0's `OP_RANDOM` (`RANDOM_INLINE`)
 /// to mint unforgeable 64-bit PTY master/slave capability tokens.
 fn seed_from_kernel_random(sys: &mut SystemRing, boot_ptr: usize) -> [u64; 4] {
-    let mut seed = [0u64; 4];
+    let mut raw = [0u8; 32];
     let mut ud = 0x10u64;
+    if fill_random_csprng(sys, &mut ud, &mut raw).is_ok() && raw.iter().any(|&b| b != 0) {
+        let mut seed = [0u64; 4];
+        for (i, chunk) in raw.chunks_exact(8).enumerate() {
+            seed[i] = u64::from_le_bytes(chunk.try_into().unwrap());
+        }
+        return seed;
+    }
+    let mut seed = [0u64; 4];
     for (i, word) in seed.iter_mut().enumerate() {
-        ud += 1;
-        *word = match sys.submit_sync(sqe_random_inline(ud)) {
-            Ok(cqe) if cqe.result >= 0 && cqe.aux64 != 0 => cqe.aux64,
-            _ => 0x9E37_79B9_7F4A_7C15u64
-                .wrapping_mul((i as u64) + 1)
-                ^ (boot_ptr as u64).rotate_left((i as u32) * 13),
-        };
+        *word = 0x9E37_79B9_7F4A_7C15u64
+            .wrapping_mul((i as u64) + 1)
+            ^ (boot_ptr as u64).rotate_left((i as u32) * 13);
     }
     seed
 }

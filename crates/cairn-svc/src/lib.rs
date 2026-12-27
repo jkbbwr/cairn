@@ -60,6 +60,7 @@ pub mod net;
 pub mod proc;
 pub mod pty;
 pub mod rpc;
+pub mod server;
 #[cfg(feature = "alloc")]
 pub mod session;
 pub mod sh_rpc;
@@ -125,6 +126,10 @@ pub use proc::{
 pub use rpc::{
     DEFAULT_CLIENT_DOORBELL_TAG, DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH,
     DEFAULT_SERVER_DOORBELL_TAG, RpcClient, RpcServer, ServerAction, SysRingOps,
+};
+pub use server::{
+    ClientSlot, ClientSlotConfig, ClientSlotTable, DEFAULT_CONSUMER_SLAB_SLOTS,
+    attach_bootstrap_or_endpoint, park_with_wait_any, wait_any_ready,
 };
 pub use sh_rpc::{
     SH_EXEC_FLAG_CAPTURE_STDOUT, SH_HTTP_FLAG_TLS, SH_NET_INFO_SIZE, SH_REQ_SLOT_IDX,

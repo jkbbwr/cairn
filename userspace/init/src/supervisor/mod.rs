@@ -5,6 +5,7 @@ mod describe;
 mod drivers;
 mod rings;
 mod services;
+mod slot;
 mod watchdog;
 
 use alloc::string::String;

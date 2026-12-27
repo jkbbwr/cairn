@@ -19,14 +19,12 @@ extern crate alloc;
 
 use core::hint::spin_loop;
 use core::panic::PanicInfo;
-use core::ptr::{self, NonNull};
+use core::ptr;
 
-use cairn_abi::{
-    ConsumerControl, ProducerControl, RingConsumer, iommu_kind, pci_query,
-};
+use cairn_abi::{iommu_kind, pci_query};
 use cairn_rt::{
-    CapId, Cqe, InflightSlotSet, PAGE_SIZE, SlabView, Sqe, SystemRing, UserBootstrap, enter_flags,
-    errno, opcode, ring_enter, sqe_flags,
+    CapId, Cqe, InflightSlotSet, PAGE_SIZE, SlabView, Sqe, SystemRing, UserBootstrap, bump_ud,
+    enter_flags, errno, opcode, ring_enter, sqe_flags,
 };
 use cairn_std::DemandZeroHeap;
 use cairn_svc::usb::{
@@ -35,8 +33,8 @@ use cairn_svc::usb::{
     class_allowed, encode_interface_list, unpack_setup, usb_op, validate_control_request,
 };
 use cairn_svc::{
-    DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, RpcServer, SVC_OP_DESCRIBE, ServerAction,
-    TextWriter,
+    ClientSlotConfig, ClientSlotTable, DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, RpcServer,
+    SVC_OP_DESCRIBE, ServerAction, TextWriter,
 };
 use cairn_usb::{
     CapRegs, DeviceDescriptor, EndpointContext, ErstEntry, EventRing, InputControlContext,
@@ -102,12 +100,6 @@ const POLL_SPINS_CMD: usize = 2_000_000;
 const POLL_SPINS_RESET: usize = 4_000_000;
 const YIELD_STRIDE: usize = 20_000;
 const SERVER_SPIN_ITERS: u32 = 512;
-
-#[inline]
-fn bump_ud(seq: &mut u64) -> u64 {
-    *seq = seq.wrapping_add(1);
-    *seq
-}
 
 #[inline]
 fn yield_vcore() {
@@ -1476,16 +1468,16 @@ fn unmap_iommu_range(
     }
 }
 
-const CLIENT_EP_CAP_BASE: u32 = 160;
+const CLIENT_SLOT_CONFIG: ClientSlotConfig = ClientSlotConfig {
+    ring_va_base: CLIENT_RING_BASE_VA,
+    ring_stride: CLIENT_RING_STRIDE,
+    ep_cap_base: 160,
+    doorbell_tag_base: SYS_UD_DOORBELL_BASE,
+    ring_create_flags: sqe_flags::RING_CREATE_RESET,
+    default_slot_size: USB_CLIENT_SLAB_SLOT_SIZE,
+};
 
-struct UsbClientSlot {
-    server: RpcServer,
-    base_va: u64,
-    map_len: u64,
-    db_cap: CapId,
-    endpoint_cap: CapId,
-    allowed_class_mask: u32,
-}
+type UsbClientTable = ClientSlotTable<u32, MAX_USB_CLIENTS>;
 
 struct UsbState {
     ctrl: Option<XhciController>,
@@ -1587,140 +1579,43 @@ fn prepare_usb_sqe(sqe: &Sqe, slab: &SlabView, inflight: &mut InflightSlotSet) -
 
 fn attach_direct_client(
     st: &mut UsbState,
-    clients: &mut [Option<UsbClientSlot>; MAX_USB_CLIENTS],
+    clients: &mut UsbClientTable,
     sys: &mut SystemRing,
     grant_id: u32,
     escrow_seq_token: u64,
     allowed_class_mask: u32,
     requested_slot_size: u32,
 ) -> Result<u32, i64> {
-    if grant_id == 0 {
-        return Err(errno::ERR_INVAL);
-    }
-    let Some(slot_idx) = clients.iter().position(Option::is_none) else {
-        return Err(errno::ERR_BUSY);
-    };
-    let slot_size = if requested_slot_size != 0 {
-        requested_slot_size
-    } else {
-        USB_CLIENT_SLAB_SLOT_SIZE
-    };
-    let base_va = CLIENT_RING_BASE_VA + (slot_idx as u64) * CLIENT_RING_STRIDE;
-    let ep_cap = CapId(CLIENT_EP_CAP_BASE + slot_idx as u32);
-
-    let _ = sys.submit_sync(Sqe {
-        opcode: opcode::OP_CAP_CLOSE,
-        cap_or_grant: ep_cap.raw(),
-        user_data: bump_ud(&mut st.next_ud),
-        ..Sqe::default()
-    });
-    let recv_cqe = sys.submit_sync(Sqe {
-        opcode: opcode::OP_CAP_RECV,
-        cap_or_grant: st.supervisor_ep_cap.raw(),
-        user_data: bump_ud(&mut st.next_ud),
-        args: [grant_id as u64, ep_cap.raw() as u64, escrow_seq_token, 0],
-        ..Sqe::default()
-    })?;
-    if recv_cqe.result < 0 {
-        return Err(recv_cqe.result);
-    }
-
-    let cqe = sys.submit_sync(Sqe {
-        opcode: opcode::OP_RING_CREATE,
-        flags: sqe_flags::RING_CREATE_RESET,
-        cap_or_grant: ep_cap.raw(),
-        user_data: bump_ud(&mut st.next_ud),
-        args: [base_va, 0, 0, slot_size as u64],
-        ..Sqe::default()
-    })?;
-    if cqe.result < 0 {
-        let _ = sys.submit_sync(Sqe {
-            opcode: opcode::OP_CAP_CLOSE,
-            cap_or_grant: ep_cap.raw(),
-            user_data: bump_ud(&mut st.next_ud),
-            ..Sqe::default()
-        });
-        return Err(cqe.result);
-    }
-
-    let db_cap = CapId(cqe.result as u32);
-    let slab_slot = (cqe.aux32 & 0xFFFF) as u16;
-    let slab_gen = (cqe.aux32 >> 16) as u16;
-    let actual_slot_size = (cqe.aux64 >> 32) as u32;
-    let ring_len = (cqe.aux64 & 0xFFFF_FFFF) as u32;
-    let slot_count = if actual_slot_size <= 4096 { 16 } else { 8 };
-    let map_len = (2 * PAGE_SIZE as u64) + (actual_slot_size as u64) * (slot_count as u64);
-
-    let prod_ptr = NonNull::new(base_va as *mut ProducerControl).ok_or(errno::ERR_INVAL)?;
-    let cons_ptr =
-        NonNull::new((base_va + PAGE_SIZE as u64) as *mut ConsumerControl).ok_or(errno::ERR_INVAL)?;
-    let sq_ptr = NonNull::new((base_va + 64) as *mut Sqe).ok_or(errno::ERR_INVAL)?;
-    let cq_ptr =
-        NonNull::new((base_va + PAGE_SIZE as u64 + 64) as *mut Cqe).ok_or(errno::ERR_INVAL)?;
-
-    let peer = unsafe { RingConsumer::new(prod_ptr, cons_ptr, sq_ptr, ring_len, cq_ptr, ring_len) };
-    let slab = unsafe {
-        SlabView::new(
-            (base_va + 2 * PAGE_SIZE as u64) as *mut u8,
-            slab_slot,
-            slab_gen,
-            actual_slot_size,
-            slot_count,
-        )
-    };
-    let srv = RpcServer::new(peer, slab, db_cap, 1)
-        .with_doorbell_tag(SYS_UD_DOORBELL_BASE | (((slot_idx as u64) + 1) << 40));
-
-    clients[slot_idx] = Some(UsbClientSlot {
-        server: srv,
-        base_va,
-        map_len,
-        db_cap,
-        endpoint_cap: ep_cap,
-        allowed_class_mask,
-    });
+    let slot_idx = clients.attach_first_free(
+        sys,
+        &mut st.next_ud,
+        st.supervisor_ep_cap,
+        grant_id,
+        escrow_seq_token,
+        requested_slot_size,
+        |_, _, _| Ok(allowed_class_mask),
+    )?;
     Ok(slot_idx as u32)
 }
 
 fn detach_direct_client(
     st: &mut UsbState,
-    clients: &mut [Option<UsbClientSlot>; MAX_USB_CLIENTS],
+    clients: &mut UsbClientTable,
     sys: &mut SystemRing,
     slot_idx: usize,
 ) -> i64 {
-    if slot_idx >= MAX_USB_CLIENTS {
+    let Ok(detached) = clients.detach(slot_idx, sys, &mut st.next_ud) else {
         return errno::ERR_INVAL;
-    }
-    let Some(client) = clients[slot_idx].take() else {
-        return errno::OK;
     };
-    let _ = st.claims.release_owner(UsbClientId::Direct(slot_idx as u8));
-    let _ = sys.submit_sync(Sqe {
-        opcode: opcode::OP_CAP_CLOSE,
-        cap_or_grant: client.endpoint_cap.raw(),
-        user_data: bump_ud(&mut st.next_ud),
-        ..Sqe::default()
-    });
-    let _ = sys.submit_sync(Sqe {
-        opcode: opcode::OP_CAP_REVOKE,
-        flags: sqe_flags::FORCE_CASCADE,
-        cap_or_grant: client.db_cap.raw(),
-        user_data: bump_ud(&mut st.next_ud),
-        ..Sqe::default()
-    });
-    let _ = sys.submit_sync(Sqe {
-        opcode: opcode::OP_MEM_UNMAP,
-        cap_or_grant: CapId::SELF_DOMAIN.raw(),
-        user_data: bump_ud(&mut st.next_ud),
-        args: [client.base_va, client.map_len, 0, 0],
-        ..Sqe::default()
-    });
+    if detached.is_some() {
+        let _ = st.claims.release_owner(UsbClientId::Direct(slot_idx as u8));
+    }
     errno::OK
 }
 
 fn dispatch_usb_sqe(
     st: &mut UsbState,
-    clients: &mut [Option<UsbClientSlot>; MAX_USB_CLIENTS],
+    clients: &mut UsbClientTable,
     srv: &mut RpcServer,
     sys: &mut SystemRing,
     sqe: Sqe,
@@ -2200,7 +2095,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         next_ud,
         requests_served: 0,
     };
-    let mut clients: [Option<UsbClientSlot>; MAX_USB_CLIENTS] = [const { None }; MAX_USB_CLIENTS];
+    let mut clients = UsbClientTable::new(CLIENT_SLOT_CONFIG);
 
     'service: loop {
         let mut irq_fired = false;
@@ -2209,9 +2104,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 irq_fired = true;
             }
         });
-        for client in clients.iter_mut().flatten() {
-            client.server.peer_mut().clear_notify_on_empty();
-        }
+        clients.clear_all_notify_on_empty();
 
         // Drain xHCI Event Ring and observe level-triggered INTx discipline:
         // drain -> ERDP|EHB -> clear IMAN.IP & USBSTS.EINT -> OP_IRQ_ACK.
@@ -2237,7 +2130,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
         if intr_ready {
             // Wake waiting HID/class clients when new Interrupt IN reports arrive.
-            for client in clients.iter().flatten() {
+            for client in clients.iter() {
                 let _ = sys.push_doorbell_ring(client.db_cap, bump_ud(&mut state.next_ud));
             }
             let _ = sys.submit();
@@ -2282,7 +2175,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
 
         // 2. Service isolated direct client rings (`hid-svc`, etc.).
         for idx in 0..MAX_USB_CLIENTS {
-            let Some(mut client) = clients[idx].take() else {
+            let Some(mut client) = clients.take(idx) else {
                 continue;
             };
             let (cli_batch, cli_len) = client
@@ -2299,7 +2192,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                         sqe,
                         err,
                         UsbClientId::Direct(idx as u8),
-                        client.allowed_class_mask,
+                        client.meta,
                     ) {
                         ServerAction::Reply(cqe) | ServerAction::Shutdown(cqe) => cqe,
                     };
@@ -2307,7 +2200,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 }
                 client.server.commit_and_notify(&mut sys);
             }
-            clients[idx] = Some(client);
+            clients.restore(idx, client);
         }
 
         if did_work {
@@ -2321,7 +2214,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 woke = true;
                 break;
             }
-            for client in clients.iter_mut().flatten() {
+            for client in clients.iter_mut() {
                 if client.server.peer_mut().has_pending_sq() {
                     woke = true;
                     break;
@@ -2347,12 +2240,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         // Arm Dekker idle notifications across supervisor and client rings.
         let mut all_empty = server.peer_mut().arm_notify_and_check_empty();
         if all_empty {
-            for client in clients.iter_mut().flatten() {
-                if !client.server.peer_mut().arm_notify_and_check_empty() {
-                    all_empty = false;
-                    break;
-                }
-            }
+            all_empty = clients.arm_all_notify_and_check_empty();
         }
         if all_empty {
             if let Some(ctrl) = state.ctrl.as_ref() {
