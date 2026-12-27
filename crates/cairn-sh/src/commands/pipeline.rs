@@ -11,7 +11,8 @@ use cairn_abi::{CapId, TrustTier};
 use crate::highlight::{BOLD_RED, DIM_GRAY, RESET};
 use crate::{ShellDomainEntry, ShellHost, errno_name};
 
-use super::util_cmds::{is_fs_target, resolve_path};
+use super::store_cmds::{TargetSpec, classify_target, read_store_target_bytes};
+use super::util_cmds::resolve_path;
 use super::{MAX_CAT_BYTES, ShellPrivilege, ShellState, env_cmds};
 
 /// Wrapper around any [`ShellHost`] that selectively captures stdout and/or stderr
@@ -727,13 +728,14 @@ pub(super) fn read_text_source<H: ShellHost>(
         {
             return Ok(String::from(piped));
         }
-        let resolved = resolve_path(state, raw);
-        let bytes = if is_fs_target(&resolved) {
-            host.fs_cat(&resolved, MAX_CAT_BYTES)
-                .map_err(|e| format!("cannot read '{resolved}': {} ({e})", errno_name(e)))?
-        } else {
-            host.store_get(&resolved)
-                .map_err(|e| format!("cannot read '{resolved}': {} ({e})", errno_name(e)))?
+        let spec = classify_target(state, raw);
+        let bytes = match &spec {
+            TargetSpec::FsPath(resolved) => host
+                .fs_cat(resolved, MAX_CAT_BYTES)
+                .map_err(|e| format!("cannot read '{resolved}': {} ({e})", errno_name(e)))?,
+            TargetSpec::StoreId(_) | TargetSpec::StoreName { .. } => {
+                read_store_target_bytes(host, state, raw, &spec)?
+            }
         };
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     } else if let Some(piped) = stdin {

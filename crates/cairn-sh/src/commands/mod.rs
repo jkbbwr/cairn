@@ -75,7 +75,9 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "cut",
     "tr",
     "tee",
-    "use",
+    "scope",
+    "which",
+    "ref",
     "store",
     "put",
     "append",
@@ -162,13 +164,111 @@ pub struct ShellJob {
     pub status: JobStatus,
 }
 
-/// Persistent interactive shell session state (active `cairn-store` scope, `/ext4` cwd,
+/// Returns `true` if `cmd` is executed directly as an in-shell built-in command
+/// (excluding standalone programs like `stone`, `edit`, `top`, `dmesg`, `lspci` that are
+/// listed in [`KNOWN_COMMANDS`] for highlighting/completion but dispatched externally).
+pub(super) fn is_shell_builtin(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "help"
+            | "clear"
+            | "echo"
+            | "history"
+            | "cd"
+            | "pwd"
+            | "uptime"
+            | "date"
+            | "rand"
+            | "sysinfo"
+            | "ps"
+            | "logs"
+            | "sv"
+            | "caps"
+            | "trace"
+            | "tap"
+            | "iommu"
+            | "blk"
+            | "mounts"
+            | "mount"
+            | "umount"
+            | "audit"
+            | "time"
+            | "session"
+            | "dev"
+            | "crash"
+            | "audio"
+            | "ls"
+            | "store"
+            | "fs_ls"
+            | "cat"
+            | "cp"
+            | "mv"
+            | "stat"
+            | "find"
+            | "diff"
+            | "less"
+            | "hexdump"
+            | "grep"
+            | "head"
+            | "tail"
+            | "wc"
+            | "sort"
+            | "uniq"
+            | "cut"
+            | "tr"
+            | "tee"
+            | "scope"
+            | "which"
+            | "ref"
+            | "put"
+            | "append"
+            | "tag"
+            | "seal"
+            | "unseal"
+            | "rm"
+            | "ext4_rm"
+            | "snap"
+            | "rollback"
+            | "mkdir"
+            | "write"
+            | "initrd"
+            | "programs"
+            | "apps"
+            | "spawn"
+            | "revoke"
+            | "jobs"
+            | "fg"
+            | "stop"
+            | "reload"
+            | "upgrade"
+            | "kill"
+            | "net"
+            | "dns"
+            | "ping"
+            | "http"
+            | "https"
+            | "describe"
+            | "alias"
+            | "unalias"
+            | "env"
+            | "set"
+            | "unset"
+            | "test"
+            | "back"
+            | "exit"
+            | "reboot"
+            | "topple"
+            | "shutdown"
+    )
+}
+
+/// Persistent interactive shell session state (active `cairn-store` scope, mounted FS cwd,
 /// last exit code, session env vars, aliases, command history, and jobs).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShellState {
-    /// Active working scope tags set by `use` (auto-applied to `ls` queries and `put` objects).
+    /// Active working scope tags set by `scope` (auto-applied to `ls` queries and `put` objects).
     pub scope: Vec<(String, String)>,
-    /// Active filesystem working directory (empty string = root `/`; e.g. `"/ext4/sub"`).
+    /// Active working context (empty string = native `store`; e.g. `"/host"` or `"/ext4/sub"` when in a mounted FS).
     pub cwd: String,
     /// Exit status code of the most recently executed command (`$?`).
     pub last_exit_code: i64,
@@ -1013,14 +1113,42 @@ fn expand_stage_args<H: ShellHost>(
     out
 }
 
+fn build_child_launch_env(
+    state: &ShellState,
+    explicit_env: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut merged = explicit_env.to_vec();
+    if !merged.iter().any(|(k, _)| k == "CAIRN_CWD") {
+        let cwd_val = if state.cwd.is_empty() {
+            String::from("store")
+        } else {
+            state.cwd.clone()
+        };
+        merged.push((String::from("CAIRN_CWD"), cwd_val));
+    }
+    if !state.scope.is_empty() && !merged.iter().any(|(k, _)| k == "CAIRN_SCOPE") {
+        merged.push((
+            String::from("CAIRN_SCOPE"),
+            store_cmds::format_scope_env(&state.scope),
+        ));
+    }
+    merged
+}
+
 fn try_run_standalone<H: ShellHost>(
     host: &mut H,
+    state: &ShellState,
     name: &str,
     rest: &[String],
-    launch_env: &[(&str, &str)],
+    launch_env: &[(String, String)],
 ) -> Option<i64> {
     let arg_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
-    match host.exec_program_with_props(name, &arg_refs, launch_env) {
+    let effective_env = build_child_launch_env(state, launch_env);
+    let env_refs: Vec<(&str, &str)> = effective_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    match host.exec_program_with_props(name, &arg_refs, &env_refs) {
         Ok(Some(0)) => Some(0),
         Ok(Some(code)) => {
             host.write_err(&format!("{YELLOW}{name}:{RESET} exited with code {code}\n"));
@@ -1145,7 +1273,12 @@ fn exec_background<H: ShellHost>(
                 // If host supports asynchronous standalone launch, use it directly.
                 if !KNOWN_COMMANDS.contains(&cmd) {
                     let arg_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
-                    match host.spawn_background(cmd, &arg_refs, &env_refs) {
+                    let effective_env = build_child_launch_env(state, &inline_env);
+                    let bg_env_refs: Vec<(&str, &str)> = effective_env
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
+                    match host.spawn_background(cmd, &arg_refs, &bg_env_refs) {
                         Ok(Some((cap_id, domain_id))) => {
                             let id = state.alloc_job_id();
                             state.jobs.push(ShellJob {
@@ -1463,7 +1596,10 @@ pub(super) fn exec_command_with_env_status<H: ShellHost>(
         "cut" => util_cmds::cmd_cut(host, state, rest, stdin),
         "tr" => util_cmds::cmd_tr(host, state, rest, stdin),
         "tee" => util_cmds::cmd_tee(host, state, rest, stdin),
-        "use" => store_cmds::cmd_use(host, state, rest),
+        "scope" => store_cmds::cmd_scope(host, state, rest),
+        "use" => store_cmds::cmd_use_compat(host, state, rest),
+        "which" => util_cmds::cmd_which(host, state, rest),
+        "ref" => store_cmds::cmd_ref(host, state, rest),
         "put" => store_cmds::cmd_put(host, state, rest),
         "append" => store_cmds::cmd_append(host, rest),
         "tag" => store_cmds::cmd_tag(host, rest),
@@ -1634,7 +1770,7 @@ pub(super) fn exec_command_with_env_status<H: ShellHost>(
             }
         }
         unknown => {
-            if let Some(code) = try_run_standalone(host, unknown, rest, &env_refs) {
+            if let Some(code) = try_run_standalone(host, state, unknown, rest, launch_env) {
                 return (ExecOutcome::Continue, code);
             }
             let msg = if let Some(suggestion) = util_cmds::suggest_command(host, state, unknown) {
@@ -1678,21 +1814,22 @@ fn cmd_help<H: ShellHost>(host: &mut H, privilege: ShellPrivilege) {
     let _ = writeln!(out, "    {BOLD_GREEN}lspci{RESET}                        List PCIe ECAM devices & VirtIO caps");
     let _ = writeln!(out, "    {BOLD_GREEN}iommu{RESET}                        Show active hardware IOMMU isolation status\n");
 
-    let _ = writeln!(out, "  {BOLD_CYAN}Unified Storage (cairn-store & /ext4 Interop){RESET}");
-    let _ = writeln!(out, "    {BOLD_GREEN}cd{RESET} [path] / {BOLD_GREEN}pwd{RESET}              Change or print working directory (/ext4/...)");
-    let _ = writeln!(out, "    {BOLD_GREEN}use{RESET} [space=x kind=y|+k=v|-k|unset k|clear] Manage active tag scope in prompt");
-    let _ = writeln!(out, "    {BOLD_GREEN}store{RESET} <find|ls|put|get|...>  Scoped pathless store commands (auto-applies active `use` scope)");
-    let _ = writeln!(out, "    {BOLD_GREEN}ls{RESET} [-a|--tags|#tag|k=v|/ext4] Query store (or list /ext4/... dir; alias: fs_ls)");
-    let _ = writeln!(out, "    {BOLD_GREEN}cat{RESET} <name|/ext4/...>         Print store object or /path file contents");
+    let _ = writeln!(out, "  {BOLD_CYAN}Unified Storage (cairn-store Default & Mounted FS Interop){RESET}");
+    let _ = writeln!(out, "    {BOLD_GREEN}cd{RESET} [path|store] / {BOLD_GREEN}pwd{RESET}        Switch context (default: store; e.g. cd /host, cd /ext4, cd)");
+    let _ = writeln!(out, "    {BOLD_GREEN}scope{RESET} [space=x kind=y|+k=v|-k|unset k|clear] Manage active tag scope in prompt");
+    let _ = writeln!(out, "    {BOLD_GREEN}which{RESET} <cmd> / {BOLD_GREEN}ref{RESET} <query>   Locate a command or resolve an unambiguous handle (#id or /path)");
+    let _ = writeln!(out, "    {BOLD_GREEN}store{RESET} <find|ls|put|get|...>  Scoped pathless store commands (auto-applies active `scope`)");
+    let _ = writeln!(out, "    {BOLD_GREEN}ls{RESET} [-a|--tags|#tag|k=v|/path] List store objects (with mounts footer) or mounted FS dir (alias: fs_ls)");
+    let _ = writeln!(out, "    {BOLD_GREEN}cat{RESET} <name|#id|store:n|/path> Print store object or mounted FS file contents");
     let _ = writeln!(out, "    {BOLD_GREEN}cp{RESET} / {BOLD_GREEN}mv{RESET} <src> <dst>          Copy or move files/store objects");
-    let _ = writeln!(out, "    {BOLD_GREEN}stat{RESET} <path> / {BOLD_GREEN}find{RESET} [dir] [-name pat] Inspect metadata or search directories");
+    let _ = writeln!(out, "    {BOLD_GREEN}stat{RESET} <target> / {BOLD_GREEN}find{RESET} [dir] [-name pat] Inspect metadata or search directories");
     let _ = writeln!(out, "    {BOLD_GREEN}diff{RESET} <a> <b> / {BOLD_GREEN}less{RESET} [path]   Compare two files/objects or page interactively");
     let _ = writeln!(out, "    {BOLD_GREEN}put{RESET} [--global] <name> <text> [tags...] Save store object (auto-tags active scope)");
     let _ = writeln!(out, "    {BOLD_GREEN}append{RESET} <name> <text>         Append text to an existing store object");
     let _ = writeln!(out, "    {BOLD_GREEN}tag{RESET} <name> [+...|-...]       Show or edit #label / k=v tags on an object");
     let _ = writeln!(out, "    {BOLD_GREEN}seal{RESET} <name>                  Seal store object immutable");
     let _ = writeln!(out, "    {BOLD_GREEN}unseal{RESET} <name>                Unseal store object (Admin Console / Ctrl+] only)");
-    let _ = writeln!(out, "    {BOLD_GREEN}rm{RESET} <name|/ext4/...>          Delete store object or /ext4 entry (alias: ext4_rm)");
+    let _ = writeln!(out, "    {BOLD_GREEN}rm{RESET} <name|#id|/ext4/...>      Delete store object or /ext4 entry (alias: ext4_rm)");
     let _ = writeln!(out, "    {BOLD_GREEN}snap{RESET} [ls|<name>]             List or create O(1) CoW store snapshots");
     let _ = writeln!(out, "    {BOLD_GREEN}rollback{RESET} <name>              Roll back store atomically to a snapshot");
     let _ = writeln!(out, "    {BOLD_GREEN}mounts{RESET} / {BOLD_GREEN}mount{RESET} / {BOLD_GREEN}umount{RESET}      List, attach, or detach declarative `fs-svc` mounts");

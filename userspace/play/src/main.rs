@@ -7,10 +7,11 @@
 //! while live playback/mixing/capture in `cairn-sh` routes directly to `audio-svc` (`cairn.audio.v1`).
 
 use cairn::prelude::*;
-use cairn::std::{env, fs, store};
+use cairn::std::refs::ResolvedRef;
+use cairn::std::{env, fs, refs, store};
 use cairn_audio::{encode_wav_s16, generate_chime_s16, generate_chord_s16, generate_melody_s16, generate_tone_s16, parse_wav};
 
-const USAGE: &str = "usage: play [--tone <hz> [ms] | --chord | --melody | --chime | --gen-wav <path> | <file.wav>]";
+const USAGE: &str = "usage: play [--tone <hz> [ms] | --chord | --melody | --chime | --gen-wav <target> | <name|#id|/path>]";
 
 #[cfg(not(test))]
 #[cairn::main(heap = "4M")]
@@ -37,10 +38,10 @@ fn main() -> Result<()> {
                 _ => generate_melody_s16(80),
             };
             let wav = encode_wav_s16(48_000, 2, &pcm);
-            if path.starts_with('/') {
-                fs::write(path, &wav)?;
-            } else {
-                store::put(path, &wav)?;
+            match refs::resolve_write_target(path)? {
+                ResolvedRef::FsPath(fs_path) => fs::write(&fs_path, &wav)?,
+                ResolvedRef::StoreName(name) => store::put(&name, &wav)?,
+                ResolvedRef::StoreId(_) => store::put(path, &wav)?,
             }
             println!(
                 "wrote WAV '{}' ({} B, 48000 Hz stereo S16LE, {} ms)",
@@ -52,18 +53,14 @@ fn main() -> Result<()> {
         "--tone" | "--chord" | "--melody" | "--chime" => {
             println!("tip: run 'audio tone [hz] [ms]', 'audio chord', 'audio melody', or 'audio play <wav>' in cairn-sh for live HDA output.");
         }
-        path => {
-            let bytes = if path.starts_with('/') {
-                fs::read(path)?
-            } else {
-                store::get(path)?
-            };
+        target => {
+            let bytes = refs::read_bytes(target)?;
             let wav = parse_wav(&bytes).map_err(Error::Errno)?;
             let frames = wav.pcm_bytes.len() / wav.format.frame_bytes().max(1);
             let ms = (frames as u64 * 1000) / (wav.format.sample_rate.max(1) as u64);
             println!(
                 "WAV '{}': {} Hz, {} ch, {:?}, {} frames ({} ms, {} B PCM)",
-                path,
+                target,
                 wav.format.sample_rate,
                 wav.format.channels,
                 wav.format.sample_fmt,

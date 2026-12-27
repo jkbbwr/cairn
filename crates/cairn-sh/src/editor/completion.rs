@@ -102,6 +102,7 @@ impl LineEditor {
                     }
                 }
                 "cd" => {
+                    pool.push("store".to_string());
                     push_mount_paths(&mut pool, ctx);
                     for p in &ctx.ext4_paths {
                         if p.ends_with('/') {
@@ -205,14 +206,36 @@ impl LineEditor {
                         pool.push(p.clone());
                     }
                 }
-                "use" => {
+                "scope" | "use" => {
                     for t in &ctx.store_tags {
                         pool.push(t.clone());
                     }
                     for &kw in &["clear", "unset", "space=", "kind=", "owner=", "--help"] {
                         pool.push(kw.to_string());
                     }
+                }
+                "which" => {
+                    for &c in KNOWN_COMMANDS {
+                        pool.push(c.to_string());
+                    }
+                    for a in &ctx.shell_aliases {
+                        pool.push(a.clone());
+                    }
+                    for b in &ctx.initrd_bins {
+                        pool.push(initrd_program_basename(b).to_string());
+                    }
+                }
+                "ref" => {
+                    for obj in &ctx.store_objects {
+                        pool.push(obj.clone());
+                    }
+                    for t in &ctx.store_tags {
+                        pool.push(t.clone());
+                    }
                     push_mount_paths(&mut pool, ctx);
+                    for p in &ctx.ext4_paths {
+                        pool.push(p.clone());
+                    }
                 }
                 "store" => {
                     if tok_idx == 1 {
@@ -382,6 +405,9 @@ impl LineEditor {
                     }
                 }
                 "hexdump" => {
+                    for obj in &ctx.store_objects {
+                        pool.push(obj.clone());
+                    }
                     push_mount_paths(&mut pool, ctx);
                     for p in &ctx.ext4_paths {
                         pool.push(p.clone());

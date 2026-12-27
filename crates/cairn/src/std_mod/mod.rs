@@ -48,6 +48,10 @@ pub mod fs;
 /// Capability-scoped native `cairn-store` object access over `cairn.proc.v1`.
 pub mod store;
 
+/// Unified object-store and mounted-filesystem reference resolver (`#id`, `store:<name>`,
+/// `/path`, and context-aware bare names via `CAIRN_CWD` and `CAIRN_SCOPE`).
+pub mod refs;
+
 /// Monotonic clock, hardware RTC wall-clock, and tickless Ring-0 sleep helpers.
 pub mod time;
 

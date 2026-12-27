@@ -1752,9 +1752,11 @@ fn commands_dmesg_logs_top_htop_and_standalone_elf_exec() {
     assert!(env_out.contains("TABSTOP"));
     assert!(env_out.contains("SECRET"));
 
-    // 1. Default launch does NOT inherit session env!
+    // 1. Default launch does NOT inherit session env (only shell context `CAIRN_CWD`).
     exec_command_with_state(&mut host, &mut st, "edit notes");
-    assert!(host.exec_props.last().unwrap().is_empty());
+    let default_props = host.exec_props.last().unwrap();
+    assert!(!default_props.iter().any(|(k, _)| k == "TABSTOP" || k == "SECRET"));
+    assert!(default_props.iter().any(|(k, v)| k == "CAIRN_CWD" && v == "store"));
 
     // 2. Inline K=V passes ONLY the inline keys (and `$VAR` expands cleanly).
     exec_command_with_state(&mut host, &mut st, "TABSTOP=$TABSTOP COLOR=true edit notes");
@@ -2274,7 +2276,7 @@ fn cwd_cd_pwd_and_relative_path_resolution() {
     let mut state = ShellState::default();
 
     exec_command_with_state(&mut host, &mut state, "pwd");
-    assert_eq!(host.take_out(), "/\n");
+    assert_eq!(host.take_out(), "store\n");
 
     exec_command_with_state(&mut host, &mut state, "mkdir /ext4/work");
     exec_command_with_state(&mut host, &mut state, "cd /ext4/work");
@@ -2646,13 +2648,13 @@ fn use_multitag_scope_prompt_and_store_auto_injection() {
     let mut host = MockHost::new();
     let mut state = ShellState::default();
 
-    // Bare `use` with empty scope prints `(no active scope)`.
-    exec_command_with_state(&mut host, &mut state, "use");
+    // Bare `scope` with empty scope prints `(no active scope)`.
+    exec_command_with_state(&mut host, &mut state, "scope");
     assert!(host.take_out().contains("(no active scope)"));
     assert_eq!(state.last_exit_code, 0);
 
-    // `use space=myproject` sets active scope and renders prompt badge `[space:myproject]`.
-    exec_command_with_state(&mut host, &mut state, "use space=myproject");
+    // `scope space=myproject` sets active scope and renders prompt badge `[space:myproject]`.
+    exec_command_with_state(&mut host, &mut state, "scope space=myproject");
     let out = host.take_out();
     assert!(out.contains("space"));
     assert!(out.contains("myproject"));
@@ -2668,13 +2670,13 @@ fn use_multitag_scope_prompt_and_store_auto_injection() {
     ed.render_prompt(&mut prompt);
     assert!(prompt.contains("[space:myproject] "), "prompt={prompt}");
 
-    // Colon syntax (`use space:myproject`) works identically.
-    exec_command_with_state(&mut host, &mut state, "use space:myproject");
+    // Colon syntax (`scope space:myproject`) works identically.
+    exec_command_with_state(&mut host, &mut state, "scope space:myproject");
     let _ = host.take_out();
     assert_eq!(state.scope_label(), "space:myproject");
 
-    // Multi-tag scope: `use space=myproject kind=video` + `use +format=mp4` + `use -format`.
-    exec_command_with_state(&mut host, &mut state, "use space=myproject kind=video");
+    // Multi-tag scope: `scope space=myproject kind=video` + `scope +format=mp4` + `scope -format`.
+    exec_command_with_state(&mut host, &mut state, "scope space=myproject kind=video");
     let _ = host.take_out();
     assert_eq!(state.scope_label(), "space:myproject kind:video");
 
@@ -2687,43 +2689,43 @@ fn use_multitag_scope_prompt_and_store_auto_injection() {
     );
 
     // Incremental additive `+format=mp4` and `+owner=sshd` keep existing scope tags.
-    exec_command_with_state(&mut host, &mut state, "use +format=mp4");
+    exec_command_with_state(&mut host, &mut state, "scope +format=mp4");
     let _ = host.take_out();
     assert_eq!(state.scope_label(), "space:myproject kind:video format:mp4");
 
-    exec_command_with_state(&mut host, &mut state, "use +owner=sshd");
+    exec_command_with_state(&mut host, &mut state, "scope +owner=sshd");
     let _ = host.take_out();
     assert_eq!(
         state.scope_label(),
         "space:myproject kind:video format:mp4 owner:sshd"
     );
 
-    // Incremental removal `-format` and `use unset owner` drop only the targeted keys.
-    exec_command_with_state(&mut host, &mut state, "use -format");
+    // Incremental removal `-format` and `scope unset owner` drop only the targeted keys.
+    exec_command_with_state(&mut host, &mut state, "scope -format");
     let _ = host.take_out();
     assert_eq!(
         state.scope_label(),
         "space:myproject kind:video owner:sshd"
     );
 
-    exec_command_with_state(&mut host, &mut state, "use unset owner");
+    exec_command_with_state(&mut host, &mut state, "scope unset owner");
     let _ = host.take_out();
     assert_eq!(state.scope_label(), "space:myproject kind:video");
 
-    // Bare `use` prints the active scope without clearing it.
-    exec_command_with_state(&mut host, &mut state, "use");
+    // Bare `scope` prints the active scope without clearing it.
+    exec_command_with_state(&mut host, &mut state, "scope");
     let out = host.take_out();
     assert!(out.contains("myproject"));
     assert!(out.contains("video"));
     assert_eq!(state.scope_label(), "space:myproject kind:video");
 
     // Invalid `space` and `kind` identifiers are rejected without altering current scope.
-    exec_command_with_state(&mut host, &mut state, "use space=../escape");
+    exec_command_with_state(&mut host, &mut state, "scope space=../escape");
     assert_eq!(state.last_exit_code, 1);
     assert!(host.take_out().contains("invalid space identifier"));
     assert_eq!(state.scope_label(), "space:myproject kind:video");
 
-    exec_command_with_state(&mut host, &mut state, "use kind=BadKind");
+    exec_command_with_state(&mut host, &mut state, "scope kind=BadKind");
     assert_eq!(state.last_exit_code, 1);
     assert!(host.take_out().contains("invalid kind identifier"));
     assert_eq!(state.scope_label(), "space:myproject kind:video");
@@ -2811,7 +2813,7 @@ fn use_multitag_scope_prompt_and_store_auto_injection() {
         data: b"bob-version".to_vec(),
     });
 
-    exec_command_with_state(&mut host, &mut state, "use space=work kind=doc");
+    exec_command_with_state(&mut host, &mut state, "scope space=work kind=doc");
     let _ = host.take_out();
     exec_command_with_state(&mut host, &mut state, "store get shared.md");
     let amb = host.take_out();
@@ -2825,27 +2827,35 @@ fn use_multitag_scope_prompt_and_store_auto_injection() {
     assert!(amb.contains("work"), "got: {amb}");
     assert!(amb.contains("shared.md"), "got: {amb}");
 
-    // Narrowing scope with `use +owner=bob` disambiguates `store get shared.md` via `store_get_by_id`.
-    exec_command_with_state(&mut host, &mut state, "use +owner=bob");
+    // Narrowing scope with `scope +owner=bob` disambiguates `store get shared.md` via `store_get_by_id`.
+    exec_command_with_state(&mut host, &mut state, "scope +owner=bob");
     let _ = host.take_out();
     exec_command_with_state(&mut host, &mut state, "store get shared.md");
     assert_eq!(state.last_exit_code, 0);
     assert_eq!(host.take_out(), "bob-version\n");
 
-    // `use clear` and `use -` wipe the active scope cleanly.
-    exec_command_with_state(&mut host, &mut state, "use clear");
+    // `scope clear` and `scope -` wipe the active scope cleanly.
+    exec_command_with_state(&mut host, &mut state, "scope clear");
     assert!(state.active_scope().is_empty());
     let _ = host.take_out();
 
-    exec_command_with_state(&mut host, &mut state, "use space=temp");
+    exec_command_with_state(&mut host, &mut state, "scope space=temp");
     let _ = host.take_out();
-    exec_command_with_state(&mut host, &mut state, "use -");
+    exec_command_with_state(&mut host, &mut state, "scope -");
     assert!(state.active_scope().is_empty());
     let _ = host.take_out();
 
-    // `--help` outputs on `use` and `store`.
-    exec_command_with_state(&mut host, &mut state, "use --help");
-    assert!(host.take_out().contains("use space=<name>"));
+    // Compatibility alias `use` prints a gentle 1-line hint and forwards cleanly to `scope`.
+    exec_command_with_state(&mut host, &mut state, "use space=legacy");
+    let use_out = host.take_out();
+    assert!(use_out.contains("hint: 'use' is now 'scope'"), "got: {use_out}");
+    assert_eq!(state.scope_label(), "space:legacy");
+    exec_command_with_state(&mut host, &mut state, "scope clear");
+    let _ = host.take_out();
+
+    // `--help` outputs on `scope` and `store`.
+    exec_command_with_state(&mut host, &mut state, "scope --help");
+    assert!(host.take_out().contains("scope space=<name>"));
     exec_command_with_state(&mut host, &mut state, "store --help");
     assert!(host.take_out().contains("store find"));
 }
@@ -3052,11 +3062,241 @@ fn core_service_commands_audit_time_session_dns_dev_crash() {
     exec_command_with_state(&mut host, &mut state, "help");
     let help = host.take_out();
     for verb in [
-        "use", "store", "mounts", "mount", "umount", "audit", "time", "session", "dns", "dev",
-        "crash", "ssh", "curl", "nc", "dig", "tar", "hexdump",
+        "scope", "which", "ref", "store", "mounts", "mount", "umount", "audit", "time", "session",
+        "dns", "dev", "crash", "ssh", "curl", "nc", "dig", "tar", "hexdump",
     ] {
         assert!(help.contains(verb), "help missing '{verb}'");
     }
+}
+
+#[test]
+fn store_first_context_cd_pwd_ls_footer_id_refs_and_child_env() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    // Seed store objects with explicit IDs and tags.
+    host.store.push(MockStoreEntry {
+        id: 39,
+        name: "net.conf".into(),
+        generation: 2,
+        sealed: false,
+        tags: vec![("kind".into(), "config".into()), ("space".into(), "net".into())],
+        data: b"ip=10.0.2.15\n".to_vec(),
+    });
+    host.store.push(MockStoreEntry {
+        id: 40,
+        name: "hello-linux".into(),
+        generation: 1,
+        sealed: true,
+        tags: vec![("kind".into(), "bin".into()), ("space".into(), "system".into())],
+        data: b"\x7fELFdemo".to_vec(),
+    });
+    host.mounts.push(("/host".into(), "share0".into(), "9p".into(), "ro".into()));
+
+    // Default context is `store`.
+    exec_command_with_state(&mut host, &mut state, "pwd");
+    assert_eq!(host.take_out(), "store\n");
+
+    // Scoped `pwd` renders `store [space=net]`.
+    exec_command_with_state(&mut host, &mut state, "scope space=net");
+    let _ = host.take_out();
+    exec_command_with_state(&mut host, &mut state, "pwd");
+    assert_eq!(host.take_out(), "store [space=net]\n");
+
+    // `ls` in store context shows `#id`, `name`, `size`, `mut`/`SEALED`, tags, and mounts footer.
+    exec_command_with_state(&mut host, &mut state, "scope clear");
+    let _ = host.take_out();
+    exec_command_with_state(&mut host, &mut state, "ls");
+    let ls_out = host.take_out();
+    assert!(ls_out.contains("#39"), "ls_out={ls_out}");
+    assert!(ls_out.contains("net.conf"), "ls_out={ls_out}");
+    assert!(ls_out.contains("mut"), "ls_out={ls_out}");
+    assert!(ls_out.contains("#40"), "ls_out={ls_out}");
+    assert!(ls_out.contains("SEALED"), "ls_out={ls_out}");
+    assert!(ls_out.contains("mounts:"), "ls_out={ls_out}");
+    assert!(ls_out.contains("/host"), "ls_out={ls_out}");
+    assert!(ls_out.contains("/ext4"), "ls_out={ls_out}");
+
+    // `cat`, `stat`, `hexdump` work on `#<id>`, `store:<name>`, and bare names in store context.
+    exec_command_with_state(&mut host, &mut state, "cat #39");
+    assert_eq!(host.take_out(), "ip=10.0.2.15\n");
+
+    exec_command_with_state(&mut host, &mut state, "cat store:net.conf");
+    assert_eq!(host.take_out(), "ip=10.0.2.15\n");
+
+    exec_command_with_state(&mut host, &mut state, "cat net.conf");
+    assert_eq!(host.take_out(), "ip=10.0.2.15\n");
+
+    exec_command_with_state(&mut host, &mut state, "stat #40");
+    let stat_out = host.take_out();
+    assert!(stat_out.contains("hello-linux"), "stat_out={stat_out}");
+    assert!(stat_out.contains("id=#40"), "stat_out={stat_out}");
+    assert!(stat_out.contains("Sealed:  yes") || stat_out.contains("yes"), "stat_out={stat_out}");
+
+    exec_command_with_state(&mut host, &mut state, "hexdump #40 8");
+    let hex_out = host.take_out();
+    assert!(hex_out.contains("7f 45 4c 46"), "hex_out={hex_out}");
+
+    // `cd /ext4` switches to mounted FS context; `cd store` and bare `cd` return to `store`.
+    exec_command_with_state(&mut host, &mut state, "write /ext4/local.txt \"from-ext4\"");
+    let _ = host.take_out();
+    exec_command_with_state(&mut host, &mut state, "cd /ext4");
+    assert_eq!(state.last_exit_code, 0);
+    exec_command_with_state(&mut host, &mut state, "pwd");
+    assert_eq!(host.take_out(), "/ext4\n");
+
+    // In `/ext4` context, bare name reads `/ext4/local.txt`, while `#39` and `store:net.conf` still hit store.
+    exec_command_with_state(&mut host, &mut state, "cat local.txt");
+    assert_eq!(host.take_out(), "from-ext4\n");
+    exec_command_with_state(&mut host, &mut state, "cat #39");
+    assert_eq!(host.take_out(), "ip=10.0.2.15\n");
+    exec_command_with_state(&mut host, &mut state, "cat store:net.conf");
+    assert_eq!(host.take_out(), "ip=10.0.2.15\n");
+
+    // Spawned CLI programs receive `CAIRN_CWD` and `CAIRN_SCOPE`.
+    exec_command_with_state(&mut host, &mut state, "scope space=net kind=config");
+    let _ = host.take_out();
+    exec_command_with_state(&mut host, &mut state, "edit local.txt");
+    let props = host.exec_props.last().unwrap();
+    assert!(props.iter().any(|(k, v)| k == "CAIRN_CWD" && v == "/ext4"));
+    assert!(
+        props
+            .iter()
+            .any(|(k, v)| k == "CAIRN_SCOPE" && v == "space=net,kind=config")
+    );
+
+    // `cd store` returns to store context; `cd /ext4` then bare `cd` also returns to store.
+    exec_command_with_state(&mut host, &mut state, "cd store");
+    assert_eq!(state.cwd, "");
+    exec_command_with_state(&mut host, &mut state, "pwd");
+    assert_eq!(host.take_out(), "store [space=net kind=config]\n");
+
+    exec_command_with_state(&mut host, &mut state, "cd /ext4");
+    exec_command_with_state(&mut host, &mut state, "cd");
+    assert_eq!(state.cwd, "");
+
+    // `rm #39` deletes by numeric store handle.
+    exec_command_with_state(&mut host, &mut state, "rm #39");
+    assert_eq!(state.last_exit_code, 0);
+    assert!(host.take_out().contains("deleted"));
+    assert!(host.store_get("net.conf").is_err());
+}
+
+#[test]
+fn which_and_ref_resolution_and_ambiguity_reporting() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    host.store.push(MockStoreEntry {
+        id: 14,
+        name: "doom".into(),
+        generation: 1,
+        sealed: true,
+        tags: vec![
+            ("kind".into(), "bin".into()),
+            ("space".into(), "games".into()),
+            ("ui".into(), "gui".into()),
+        ],
+        data: b"\x7fELFdoom".to_vec(),
+    });
+    host.store.push(MockStoreEntry {
+        id: 51,
+        name: "dup.conf".into(),
+        generation: 1,
+        sealed: false,
+        tags: vec![("space".into(), "dev".into()), ("kind".into(), "config".into())],
+        data: b"dev".to_vec(),
+    });
+    host.store.push(MockStoreEntry {
+        id: 52,
+        name: "dup.conf".into(),
+        generation: 1,
+        sealed: false,
+        tags: vec![("space".into(), "prod".into()), ("kind".into(), "config".into())],
+        data: b"prod".to_vec(),
+    });
+    exec_command_with_state(&mut host, &mut state, "mkdir /ext4/bin");
+    exec_command_with_state(&mut host, &mut state, "write /ext4/bin/custom-cli \"#!/bin/sh\"");
+    let _ = host.take_out();
+
+    // `which`: built-in, store `kind=bin`, initrd binary, mounted FS executable, and missing.
+    exec_command_with_state(&mut host, &mut state, "which ls");
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(host.take_out(), "builtin:ls\n");
+
+    exec_command_with_state(&mut host, &mut state, "which scope");
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(host.take_out(), "builtin:scope\n");
+
+    exec_command_with_state(&mut host, &mut state, "which doom");
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(
+        host.take_out(),
+        "store:#14 (name=doom space=games ui=gui sealed)\n"
+    );
+
+    exec_command_with_state(&mut host, &mut state, "which ping.elf");
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(host.take_out(), "initrd:ping.elf\n");
+
+    exec_command_with_state(&mut host, &mut state, "which custom-cli");
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(host.take_out(), "/ext4/bin/custom-cli\n");
+
+    exec_command_with_state(&mut host, &mut state, "which /ext4/bin/custom-cli");
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(host.take_out(), "/ext4/bin/custom-cli\n");
+
+    exec_command_with_state(&mut host, &mut state, "which nonexistent-bin");
+    assert_eq!(state.last_exit_code, 1);
+    assert_eq!(host.take_out(), "which: nonexistent-bin: not found\n");
+
+    // `ref`: name, `#id`, `store:<name>`, `key=val`, `/path`, and ambiguity listing.
+    exec_command_with_state(&mut host, &mut state, "ref doom");
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(host.take_out(), "#14\n");
+
+    exec_command_with_state(&mut host, &mut state, "ref #14");
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(host.take_out(), "#14\n");
+
+    exec_command_with_state(&mut host, &mut state, "ref store:doom");
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(host.take_out(), "#14\n");
+
+    exec_command_with_state(&mut host, &mut state, "ref kind=bin space=games");
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(host.take_out(), "#14\n");
+
+    exec_command_with_state(&mut host, &mut state, "ref /ext4/bin/custom-cli");
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(host.take_out(), "/ext4/bin/custom-cli\n");
+
+    // Ambiguous bare name prints `#51` and `#52` and exits non-zero.
+    exec_command_with_state(&mut host, &mut state, "ref dup.conf");
+    assert_eq!(state.last_exit_code, 1);
+    let amb = host.take_out();
+    assert!(amb.contains("ambiguous"), "amb={amb}");
+    assert!(amb.contains("#51"), "amb={amb}");
+    assert!(amb.contains("#52"), "amb={amb}");
+
+    // Active `scope space=prod` disambiguates `ref dup.conf` to `#52`!
+    exec_command_with_state(&mut host, &mut state, "scope space=prod");
+    let _ = host.take_out();
+    exec_command_with_state(&mut host, &mut state, "ref dup.conf");
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(host.take_out(), "#52\n");
+
+    // `ref` in mounted FS context resolves relative file paths to `/abs/path`.
+    exec_command_with_state(&mut host, &mut state, "cd /ext4/bin");
+    exec_command_with_state(&mut host, &mut state, "ref custom-cli");
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(host.take_out(), "/ext4/bin/custom-cli\n");
+
+    // Missing ref returns non-zero cleanly.
+    exec_command_with_state(&mut host, &mut state, "ref #9999");
+    assert_eq!(state.last_exit_code, 1);
+    assert!(host.take_out().contains("not found"));
 }
 
 #[test]

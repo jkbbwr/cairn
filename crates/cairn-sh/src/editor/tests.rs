@@ -305,14 +305,22 @@ fn scope_prompt_width_rendering_and_store_tab_completion() {
     feed(&mut ed, b"tag not\t", &ctx);
     assert_eq!(ed.buffer(), "tag notes.md ");
 
-    // Tab completion for ls/use tags and /ext4 path.
+    // Tab completion for ls/scope/which/ref tags and /ext4 path.
     feed(&mut ed, &[0x15], &ctx);
     feed(&mut ed, b"ls #co\t", &ctx);
     assert_eq!(ed.buffer(), "ls #config ");
 
     feed(&mut ed, &[0x15], &ctx);
-    feed(&mut ed, b"use app=\t", &ctx);
-    assert_eq!(ed.buffer(), "use app=httpd ");
+    feed(&mut ed, b"scope app=\t", &ctx);
+    assert_eq!(ed.buffer(), "scope app=httpd ");
+
+    feed(&mut ed, &[0x15], &ctx);
+    feed(&mut ed, b"which sc\t", &ctx);
+    assert_eq!(ed.buffer(), "which scope ");
+
+    feed(&mut ed, &[0x15], &ctx);
+    feed(&mut ed, b"ref not\t", &ctx);
+    assert_eq!(ed.buffer(), "ref notes.md ");
 
     feed(&mut ed, &[0x15], &ctx);
     feed(&mut ed, b"ls /ex\t", &ctx);

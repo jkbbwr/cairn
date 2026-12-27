@@ -366,6 +366,19 @@ mod tests {
         out.clear();
         render_highlighted("boguscmd", &["init"], &mut out);
         assert_eq!(out, "\x1b[1;31mboguscmd\x1b[0m");
+
+        out.clear();
+        render_highlighted("scope space=work", &[], &mut out);
+        assert!(out.contains("\x1b[1;32mscope\x1b[0m"));
+        assert!(out.contains("\x1b[36mspace\x1b[90m=\x1b[1;37mwork\x1b[0m"));
+
+        out.clear();
+        render_highlighted("which play", &[], &mut out);
+        assert_eq!(out, "\x1b[1;32mwhich\x1b[0m play");
+
+        out.clear();
+        render_highlighted("ref #39", &[], &mut out);
+        assert_eq!(out, "\x1b[1;32mref\x1b[0m \x1b[1;35m#39\x1b[0m");
     }
 
     #[test]

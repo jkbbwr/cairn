@@ -16,8 +16,12 @@ use crate::highlight::{
 use crate::{ShellHost, errno_name};
 
 use super::pipeline::{Redirect, read_text_source, write_redirect_output};
+use super::store_cmds::{
+    StoreLookup, TargetSpec, classify_target, read_store_target_bytes, resolve_store_object,
+    write_ambiguity_listing,
+};
 use super::{
-    KNOWN_COMMANDS, MAX_CAT_BYTES, ShellState, format_human_size, parse_u64_auto,
+    KNOWN_COMMANDS, MAX_CAT_BYTES, ShellState, format_human_size, is_shell_builtin, parse_u64_auto,
     save_persisted_history_entries, store_cmds,
 };
 
@@ -68,7 +72,14 @@ pub(super) fn is_fs_target(resolved: &str) -> bool {
 
 pub(super) fn cmd_pwd<H: ShellHost>(host: &mut H, state: &ShellState) -> i64 {
     if state.cwd.is_empty() {
-        host.write_str("/\n");
+        if state.scope.is_empty() {
+            host.write_str("store\n");
+        } else {
+            host.write_str(&format!(
+                "store [{}]\n",
+                store_cmds::format_tags_inline(&state.scope)
+            ));
+        }
     } else {
         host.write_str(&format!("{}\n", state.cwd));
     }
@@ -81,7 +92,7 @@ pub(super) fn cmd_cd<H: ShellHost>(
     args: &[String],
 ) -> i64 {
     let raw = match args.first().map(String::as_str) {
-        None | Some("") | Some("/") | Some("~") => {
+        None | Some("") | Some("/") | Some("~") | Some("store") => {
             state.cwd.clear();
             return 0;
         }
@@ -754,12 +765,17 @@ pub(super) fn cmd_find<H: ShellHost>(
 
 fn read_bytes_target<H: ShellHost>(
     host: &mut H,
-    resolved: &str,
-) -> Result<Vec<u8>, i64> {
-    if is_fs_target(resolved) {
-        host.fs_cat(resolved, MAX_CAT_BYTES)
-    } else {
-        host.store_get(resolved)
+    state: &ShellState,
+    raw: &str,
+) -> Result<Vec<u8>, String> {
+    let spec = classify_target(state, raw);
+    match &spec {
+        TargetSpec::FsPath(resolved) => host
+            .fs_cat(resolved, MAX_CAT_BYTES)
+            .map_err(|e| format!("{} ({e})", errno_name(e))),
+        TargetSpec::StoreId(_) | TargetSpec::StoreName { .. } => {
+            read_store_target_bytes(host, state, raw, &spec)
+        }
     }
 }
 
@@ -810,12 +826,12 @@ pub(super) fn cmd_cp<H: ShellHost>(
     let dst_initial = resolve_path(state, &args[1]);
     let dst = resolve_copy_dest(host, &src, &dst_initial);
 
-    let data = match read_bytes_target(host, &src) {
+    let data = match read_bytes_target(host, state, &args[0]) {
         Ok(b) => b,
-        Err(e) => {
+        Err(msg) => {
             host.write_err(&format!(
-                "{BOLD_RED}cp:{RESET} read '{src}' failed: {} ({e})\n",
-                errno_name(e)
+                "{BOLD_RED}cp:{RESET} read '{}' failed: {msg}\n",
+                args[0]
             ));
             return 1;
         }
@@ -853,12 +869,12 @@ pub(super) fn cmd_mv<H: ShellHost>(
         return 0;
     }
 
-    let data = match read_bytes_target(host, &src) {
+    let data = match read_bytes_target(host, state, &args[0]) {
         Ok(b) => b,
-        Err(e) => {
+        Err(msg) => {
             host.write_err(&format!(
-                "{BOLD_RED}mv:{RESET} read '{src}' failed: {} ({e})\n",
-                errno_name(e)
+                "{BOLD_RED}mv:{RESET} read '{}' failed: {msg}\n",
+                args[0]
             ));
             return 1;
         }
@@ -897,102 +913,242 @@ pub(super) fn cmd_stat<H: ShellHost>(
     args: &[String],
 ) -> i64 {
     let Some(raw) = args.first().map(String::as_str) else {
-        host.write_err("usage: stat <path|object>\n");
+        host.write_err("usage: stat <name|#id|store:name|/path>\n");
         return 1;
     };
-    let target = resolve_path(state, raw);
 
-    if is_fs_target(&target) {
-        // Check if `target` is a directory first.
-        if let Ok(entries) = host.fs_list(&target) {
-            let mut out = String::new();
-            let _ = writeln!(out, "{BOLD_WHITE}Path:{RESET}    {BOLD_CYAN}{target}{RESET}");
-            let _ = writeln!(out, "{BOLD_WHITE}Type:{RESET}    directory");
-            let _ = writeln!(out, "{BOLD_WHITE}Entries:{RESET} {}", entries.len());
-            host.write_str(&out);
-            return 0;
-        }
-        // Otherwise inspect parent directory for matching entry or fall back to `fs_cat`.
-        let (parent, name) = match target.rfind('/') {
-            Some(0) => ("/", &target[1..]),
-            Some(idx) => (&target[..idx], &target[idx + 1..]),
-            None => ("/", target.as_str()),
-        };
-        if let Ok(entries) = host.fs_list(parent)
-            && let Some(entry) = entries.into_iter().find(|e| e.name == name)
-        {
-            let mut out = String::new();
-            let _ = writeln!(out, "{BOLD_WHITE}Path:{RESET}    {BOLD_CYAN}{target}{RESET}");
-            let _ = writeln!(
-                out,
-                "{BOLD_WHITE}Type:{RESET}    {}",
-                if entry.is_dir { "directory" } else { "file" }
-            );
-            let _ = writeln!(
-                out,
-                "{BOLD_WHITE}Size:{RESET}    {} bytes ({})",
-                entry.size,
-                format_human_size(u64::from(entry.size))
-            );
-            host.write_str(&out);
-            return 0;
-        }
-        if let Ok(bytes) = host.fs_cat(&target, MAX_CAT_BYTES) {
-            let mut out = String::new();
-            let _ = writeln!(out, "{BOLD_WHITE}Path:{RESET}    {BOLD_CYAN}{target}{RESET}");
-            let _ = writeln!(out, "{BOLD_WHITE}Type:{RESET}    file");
-            let _ = writeln!(
-                out,
-                "{BOLD_WHITE}Size:{RESET}    {} bytes ({})",
-                bytes.len(),
-                format_human_size(bytes.len() as u64)
-            );
-            host.write_str(&out);
-            return 0;
-        }
-        host.write_err(&format!("{BOLD_RED}stat:{RESET} '{target}' not found\n"));
-        return 1;
-    }
-
-    match host.store_query(&[]) {
-        Ok(objs) => {
-            if let Some(obj) = objs.into_iter().find(|o| o.name == target) {
+    match classify_target(state, raw) {
+        TargetSpec::FsPath(target) => {
+            // Check if `target` is a directory first.
+            if let Ok(entries) = host.fs_list(&target) {
                 let mut out = String::new();
-                let _ = writeln!(out, "{BOLD_WHITE}Object:{RESET}  {BOLD_CYAN}{}{RESET}", obj.name);
-                let _ = writeln!(out, "{BOLD_WHITE}Type:{RESET}    cairn-store object (id=#{})", obj.id);
+                let _ = writeln!(out, "{BOLD_WHITE}Path:{RESET}    {BOLD_CYAN}{target}{RESET}");
+                let _ = writeln!(out, "{BOLD_WHITE}Type:{RESET}    directory");
+                let _ = writeln!(out, "{BOLD_WHITE}Entries:{RESET} {}", entries.len());
+                host.write_str(&out);
+                return 0;
+            }
+            // Otherwise inspect parent directory for matching entry or fall back to `fs_cat`.
+            let (parent, name) = match target.rfind('/') {
+                Some(0) => ("/", &target[1..]),
+                Some(idx) => (&target[..idx], &target[idx + 1..]),
+                None => ("/", target.as_str()),
+            };
+            if let Ok(entries) = host.fs_list(parent)
+                && let Some(entry) = entries.into_iter().find(|e| e.name == name)
+            {
+                let mut out = String::new();
+                let _ = writeln!(out, "{BOLD_WHITE}Path:{RESET}    {BOLD_CYAN}{target}{RESET}");
+                let _ = writeln!(
+                    out,
+                    "{BOLD_WHITE}Type:{RESET}    {}",
+                    if entry.is_dir { "directory" } else { "file" }
+                );
                 let _ = writeln!(
                     out,
                     "{BOLD_WHITE}Size:{RESET}    {} bytes ({})",
-                    obj.size,
-                    format_human_size(obj.size)
-                );
-                let _ = writeln!(out, "{BOLD_WHITE}Gen:{RESET}     {}", obj.generation);
-                let _ = writeln!(
-                    out,
-                    "{BOLD_WHITE}Sealed:{RESET}  {}",
-                    if obj.sealed { "yes" } else { "no" }
-                );
-                let tags_str = store_cmds::format_tags_inline(&obj.tags);
-                let _ = writeln!(
-                    out,
-                    "{BOLD_WHITE}Tags:{RESET}    {}",
-                    if tags_str.is_empty() { "(none)" } else { &tags_str }
+                    entry.size,
+                    format_human_size(u64::from(entry.size))
                 );
                 host.write_str(&out);
-                0
-            } else {
-                host.write_err(&format!("{BOLD_RED}stat:{RESET} '{target}' not found\n"));
-                1
+                return 0;
             }
-        }
-        Err(e) => {
-            host.write_err(&format!(
-                "{BOLD_RED}stat:{RESET} '{target}' failed: {} ({e})\n",
-                errno_name(e)
-            ));
+            if let Ok(bytes) = host.fs_cat(&target, MAX_CAT_BYTES) {
+                let mut out = String::new();
+                let _ = writeln!(out, "{BOLD_WHITE}Path:{RESET}    {BOLD_CYAN}{target}{RESET}");
+                let _ = writeln!(out, "{BOLD_WHITE}Type:{RESET}    file");
+                let _ = writeln!(
+                    out,
+                    "{BOLD_WHITE}Size:{RESET}    {} bytes ({})",
+                    bytes.len(),
+                    format_human_size(bytes.len() as u64)
+                );
+                host.write_str(&out);
+                return 0;
+            }
+            host.write_err(&format!("{BOLD_RED}stat:{RESET} '{target}' not found\n"));
             1
         }
+        spec @ (TargetSpec::StoreId(_) | TargetSpec::StoreName { .. }) => {
+            match resolve_store_object(host, state, &spec, &[], false, true) {
+                StoreLookup::Found(obj) => {
+                    let mut out = String::new();
+                    let _ = writeln!(out, "{BOLD_WHITE}Object:{RESET}  {BOLD_CYAN}{}{RESET}", obj.name);
+                    let _ = writeln!(
+                        out,
+                        "{BOLD_WHITE}Type:{RESET}    cairn-store object (id=#{})",
+                        obj.id
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{BOLD_WHITE}Size:{RESET}    {} bytes ({})",
+                        obj.size,
+                        format_human_size(obj.size)
+                    );
+                    let _ = writeln!(out, "{BOLD_WHITE}Gen:{RESET}     {}", obj.generation);
+                    let _ = writeln!(
+                        out,
+                        "{BOLD_WHITE}Sealed:{RESET}  {}",
+                        if obj.sealed { "yes" } else { "no" }
+                    );
+                    let tags_str = store_cmds::format_tags_inline(&obj.tags);
+                    let _ = writeln!(
+                        out,
+                        "{BOLD_WHITE}Tags:{RESET}    {}",
+                        if tags_str.is_empty() { "(none)" } else { &tags_str }
+                    );
+                    host.write_str(&out);
+                    0
+                }
+                StoreLookup::Ambiguous(matches) => {
+                    write_ambiguity_listing(host, "stat", raw, &matches);
+                    1
+                }
+                StoreLookup::NotFound => {
+                    host.write_err(&format!("{BOLD_RED}stat:{RESET} '{raw}' not found\n"));
+                    1
+                }
+                StoreLookup::QueryErr(e) => {
+                    host.write_err(&format!(
+                        "{BOLD_RED}stat:{RESET} '{raw}' failed: {} ({e})\n",
+                        errno_name(e)
+                    ));
+                    1
+                }
+            }
+        }
     }
+}
+
+fn fs_file_exists<H: ShellHost>(host: &mut H, abs_path: &str) -> bool {
+    let (parent, name) = match abs_path.rfind('/') {
+        Some(0) => ("/", &abs_path[1..]),
+        Some(idx) => (&abs_path[..idx], &abs_path[idx + 1..]),
+        None => return false,
+    };
+    if name.is_empty() {
+        return false;
+    }
+    if let Ok(entries) = host.fs_list(parent)
+        && entries.iter().any(|e| !e.is_dir && e.name == name)
+    {
+        return true;
+    }
+    host.fs_cat(abs_path, 1).is_ok()
+}
+
+fn find_store_bin<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    cmd: &str,
+) -> Option<crate::ShellStoreObj> {
+    let base = initrd_program_basename(cmd);
+    for filter in [[("kind", "bin")], [("tag", "bin")]] {
+        let Ok(objs) = host.store_query(&filter) else {
+            continue;
+        };
+        let matching: Vec<crate::ShellStoreObj> = objs
+            .into_iter()
+            .filter(|o| o.name == cmd || initrd_program_basename(&o.name) == base)
+            .collect();
+        if matching.is_empty() {
+            continue;
+        }
+        if !state.scope.is_empty()
+            && let Some(scoped) = matching.iter().find(|o| {
+                state
+                    .scope
+                    .iter()
+                    .all(|(k, v)| o.tags.iter().any(|(tk, tv)| tk == k && tv == v))
+            })
+        {
+            return Some(scoped.clone());
+        }
+        return matching.into_iter().next();
+    }
+    None
+}
+
+/// `which <cmd> [...]` — resolve where a command comes from (`builtin:<cmd>`,
+/// `store:#<id> (...)`, `initrd:<bin>`, or `/mounted/path`).
+pub(super) fn cmd_which<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    args: &[String],
+) -> i64 {
+    if args.is_empty() {
+        host.write_err("usage: which <cmd> [...]\n");
+        return 1;
+    }
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "{BOLD_WHITE}which{RESET} — locate a shell built-in, `cairn-store` binary, or mounted FS executable\n"
+        );
+        let _ = writeln!(out, "  {BOLD_CYAN}Usage:{RESET}  which <cmd> [...]");
+        host.write_str(&out);
+        return 0;
+    }
+
+    let mut code = 0i64;
+    for raw in args.iter().map(String::as_str) {
+        if raw == "use" {
+            host.write_str("builtin:use (alias for scope)\n");
+            continue;
+        }
+        if is_shell_builtin(raw) {
+            host.write_str(&format!("builtin:{raw}\n"));
+            continue;
+        }
+        if let Some(obj) = find_store_bin(host, state, raw) {
+            let mut meta = format!("name={}", obj.name);
+            if let Some((_, sp)) = obj.tags.iter().find(|(k, _)| k == "space") {
+                let _ = write!(meta, " space={sp}");
+            }
+            if let Some((_, ui)) = obj.tags.iter().find(|(k, _)| k == "ui") {
+                let _ = write!(meta, " ui={ui}");
+            }
+            if obj.sealed {
+                meta.push_str(" sealed");
+            }
+            host.write_str(&format!("store:#{} ({meta})\n", obj.id));
+            continue;
+        }
+        let base = initrd_program_basename(raw);
+        if let Some((bin_name, _)) = host
+            .list_initrd()
+            .into_iter()
+            .find(|(n, _)| n == raw || initrd_program_basename(n) == base)
+        {
+            host.write_str(&format!("initrd:{bin_name}\n"));
+            continue;
+        }
+        if raw.starts_with('/') {
+            let norm = normalize_abs_path(raw);
+            if fs_file_exists(host, &norm) {
+                host.write_str(&format!("{norm}\n"));
+                continue;
+            }
+        } else {
+            if !state.cwd.is_empty() {
+                let cand = resolve_path(state, raw);
+                if fs_file_exists(host, &cand) {
+                    host.write_str(&format!("{cand}\n"));
+                    continue;
+                }
+            }
+            let ext4_bin = format!("/ext4/bin/{raw}");
+            if fs_file_exists(host, &ext4_bin) {
+                host.write_str(&format!("{ext4_bin}\n"));
+                continue;
+            }
+        }
+
+        host.write_err(&format!("which: {raw}: not found\n"));
+        code = 1;
+    }
+    code
 }
 
 pub(super) fn cmd_diff<H: ShellHost>(
@@ -1289,16 +1445,18 @@ const CMD_DOCS: &[CmdDoc] = &[
     CmdDoc { name: "clear", usage: "clear", summary: "Clear the terminal screen and home the cursor.", details: "Shortcut: Ctrl+L" },
     CmdDoc { name: "echo", usage: "echo [args...]", summary: "Print arguments separated by spaces.", details: "Supports $VAR, ${VAR:-default}, $?, 'literal', and \"interpolated\" quotes." },
     CmdDoc { name: "history", usage: "history [N | -c]", summary: "Show recorded command history (up to 512 entries) or clear it.", details: "Pass N to show last N entries; -c clears session and persisted history." },
-    CmdDoc { name: "cd", usage: "cd [path]", summary: "Change working directory (e.g. /ext4 or /ext4/sub).", details: "cd with no args or '/' returns to root. Relative paths resolve against cwd." },
-    CmdDoc { name: "pwd", usage: "pwd", summary: "Print current working directory.", details: "Displays '/' when at root or the active /ext4/... path." },
-    CmdDoc { name: "ls", usage: "ls [-a|--tags|#label|k=v|/path]", summary: "Query cairn-store objects or list a filesystem directory.", details: "When cd'd into /ext4/..., bare 'ls' lists the current directory." },
-    CmdDoc { name: "cat", usage: "cat <name|/path>", summary: "Print a cairn-store object or filesystem file.", details: "Resolves relative paths against cwd when inside /ext4/...." },
-    CmdDoc { name: "cp", usage: "cp <src> <dst>", summary: "Copy a file or cairn-store object to another path or object.", details: "Works across /ext4 and cairn-store; copies into directory if <dst> is a dir." },
+    CmdDoc { name: "cd", usage: "cd [path|store]", summary: "Switch between cairn-store (default) and mounted filesystems (e.g. /host, /ext4).", details: "cd with no args or 'cd store' returns to the native cairn-store context." },
+    CmdDoc { name: "pwd", usage: "pwd", summary: "Print current working context ('store' or mounted filesystem path).", details: "Displays 'store' (or 'store [space=...]' when scoped) in store context, or '/host' / '/ext4/...' when cd'd into a mount." },
+    CmdDoc { name: "ls", usage: "ls [-a|--tags|#label|k=v|/path]", summary: "Query cairn-store objects (default) or list a mounted filesystem directory.", details: "Shows #id, name, size, sealed/mut, tags, and a compact mounts footer in store context." },
+    CmdDoc { name: "cat", usage: "cat <name|#id|store:name|/path>", summary: "Print a cairn-store object or mounted filesystem file.", details: "Explicit /path reads fs; #<id> and store:<name> read store; bare names follow active context." },
+    CmdDoc { name: "cp", usage: "cp <src> <dst>", summary: "Copy a file or cairn-store object to another path or object.", details: "Works across mounted filesystems and cairn-store; supports #<id> and store:<name>." },
     CmdDoc { name: "mv", usage: "mv <src> <dst>", summary: "Move or rename a file or cairn-store object.", details: "Copies data to <dst> then deletes <src>." },
-    CmdDoc { name: "rm", usage: "rm <name|/ext4/...> [...]", summary: "Delete cairn-store object(s) or /ext4 files/empty directories.", details: "Supports glob expansion (e.g. rm /ext4/*.tmp)." },
+    CmdDoc { name: "rm", usage: "rm <name|#id|store:name|/ext4/...> [...]", summary: "Delete cairn-store object(s) or /ext4 files/empty directories.", details: "Supports #<id>, store:<name>, bare names in store context, and glob expansion." },
     CmdDoc { name: "mkdir", usage: "mkdir </ext4/...>", summary: "Create a directory on the RW /ext4 volume.", details: "Relative paths resolve against cwd when inside /ext4." },
     CmdDoc { name: "write", usage: "write </ext4/...> <text>", summary: "Write UTF-8 text to a file on the RW /ext4 volume.", details: "Overwrites existing file contents." },
-    CmdDoc { name: "stat", usage: "stat <path|object>", summary: "Display metadata (type, size, generation, tags) for a path or store object.", details: "Works for /ext4 files/dirs, /boot files, and cairn-store objects." },
+    CmdDoc { name: "stat", usage: "stat <name|#id|store:name|/path>", summary: "Display metadata (id, type, size, generation, tags) for a store object or FS path.", details: "Supports #<id>, store:<name>, bare names in store context, and /path on mounts." },
+    CmdDoc { name: "which", usage: "which <cmd> [...]", summary: "Locate a shell built-in, cairn-store kind=bin object, initrd binary, or mounted FS executable.", details: "Prints builtin:<cmd>, store:#<id> (...), initrd:<bin>, or /path." },
+    CmdDoc { name: "ref", usage: "ref <name|#id|store:name|key=val|/path>", summary: "Resolve an object or file reference to its canonical scriptable handle.", details: "Prints '#<id>' for cairn-store objects or '/abs/path' for mounted FS entries." },
     CmdDoc { name: "find", usage: "find [dir] [-name <glob>]", summary: "Recursively search directory entries matching optional wildcard pattern.", details: "Defaults to cwd or /ext4. Example: find /ext4 -name '*.txt'" },
     CmdDoc { name: "diff", usage: "diff <a> <b>", summary: "Show unified line-by-line differences between two files or objects.", details: "Exits 0 if identical, 1 if different, 2 on error. Pass '-' to read stdin." },
     CmdDoc { name: "less", usage: "less [path|object]", summary: "Interactive file/stream pager (or raw output when piped).", details: "Keys: Space=page down, b=page up, j/k=line down/up, g/G=top/bottom, q=quit." },
@@ -1311,9 +1469,9 @@ const CMD_DOCS: &[CmdDoc] = &[
     CmdDoc { name: "cut", usage: "cut [-d <delim>] -f <fields> [target]", summary: "Extract 1-based delimited fields from each line.", details: "Default delimiter is TAB. Supports single (-f 2), list (-f 1,3), or range (-f 2-4)." },
     CmdDoc { name: "tr", usage: "tr [-d] <from> [to] [target]", summary: "Translate or delete characters from stdin.", details: "Supports ranges like a-z A-Z and escapes \\n, \\t. Example: echo hi | tr a-z A-Z" },
     CmdDoc { name: "tee", usage: "tee [-a] <path>...", summary: "Copy stdin to stdout and one or more files/store objects.", details: "-a appends instead of overwriting." },
-    CmdDoc { name: "hexdump", usage: "hexdump <path> [bytes]", summary: "Display hex + ASCII dump of a file (default 512 bytes).", details: "Supports human sizes like 256, 4K, 0x200." },
-    CmdDoc { name: "use", usage: "use [space=x kind=y | +k=v | -k | unset k | clear]", summary: "Show, set, incrementally update, or clear the active cairn-store tag scope.", details: "Active scope displays in the prompt badge and auto-applies to store find/ls/put/get." },
-    CmdDoc { name: "store", usage: "store <find|ls|put|get|append|tag|seal|unseal|rm|snap|rollback> [args...]", summary: "Scoped pathless cairn-store object and snapshot commands.", details: "Automatically inherits active `use` scope; pass --global or --raw to bypass scope." },
+    CmdDoc { name: "hexdump", usage: "hexdump <name|#id|store:name|/path> [bytes]", summary: "Display hex + ASCII dump of a store object or file (default 512 bytes).", details: "Supports human sizes like 256, 4K, 0x200." },
+    CmdDoc { name: "scope", usage: "scope [space=x kind=y | +k=v | -k | unset k | clear]", summary: "Show, set, incrementally update, or clear the active cairn-store tag scope.", details: "Active scope displays in the prompt badge and auto-applies to store find/ls/put/get." },
+    CmdDoc { name: "store", usage: "store <find|ls|put|get|append|tag|seal|unseal|rm|snap|rollback> [args...]", summary: "Scoped pathless cairn-store object and snapshot commands.", details: "Automatically inherits active `scope`; pass --global or --raw to bypass scope." },
     CmdDoc { name: "mounts", usage: "mounts", summary: "List active declarative filesystem mounts served by fs-svc.", details: "Shows mount target, source, fs type, and capability rights." },
     CmdDoc { name: "mount", usage: "mount <target> <source> [fs] [rights]", summary: "Attach a declarative filesystem mount via fs-svc (Admin Console).", details: "Defaults: fs=auto (ext4|fat32|9p|tmpfs), rights=rw (ro|rw)." },
     CmdDoc { name: "umount", usage: "umount <target>", summary: "Detach a mounted filesystem via fs-svc (Admin Console).", details: "Requires Trusted Admin Console (press Ctrl+])." },
@@ -1389,8 +1547,12 @@ pub(super) fn cmd_help_topic<H: ShellHost>(
     state: &ShellState,
     topic: &str,
 ) -> i64 {
-    if let Some(doc) = CMD_DOCS.iter().find(|d| d.name == topic) {
+    let lookup = if topic == "use" { "scope" } else { topic };
+    if let Some(doc) = CMD_DOCS.iter().find(|d| d.name == lookup) {
         let mut out = String::new();
+        if topic == "use" {
+            let _ = writeln!(out, "{DIM_GRAY}hint: 'use' is now 'scope'{RESET}");
+        }
         let _ = writeln!(out, "{BOLD_GREEN}{}{RESET} — {}", doc.name, doc.summary);
         let _ = writeln!(out, "  {BOLD_CYAN}Usage:{RESET}   {}", doc.usage);
         let _ = writeln!(out, "  {BOLD_CYAN}Notes:{RESET}   {}", doc.details);

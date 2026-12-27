@@ -9,7 +9,8 @@ use cairn_abi::errno;
 use crate::highlight::{BOLD_CYAN, BOLD_GREEN, BOLD_RED, BOLD_WHITE, DIM_GRAY, RESET};
 use crate::{ShellHost, ShellPrivilege, errno_name, format_shell_error, iommu_kind_name};
 
-use super::util_cmds::{is_fs_target, resolve_path};
+use super::store_cmds::{TargetSpec, classify_target, read_store_target_bytes};
+use super::util_cmds::resolve_path;
 use super::{
     MAX_CAT_BYTES, ShellState, format_hex_dump, format_human_size, parse_human_size,
     parse_u64_auto, store_cmds, write_admin_required,
@@ -146,7 +147,7 @@ pub(super) fn cmd_cat<H: ShellHost>(
             host.write_str(piped);
             return 0;
         }
-        host.write_err("usage: cat <name|/path> [...]\n");
+        host.write_err("usage: cat <name|#id|store:name|/path> [...]\n");
         return 1;
     }
 
@@ -158,9 +159,8 @@ pub(super) fn cmd_cat<H: ShellHost>(
             host.write_str(piped);
             continue;
         }
-        let target = resolve_path(state, raw);
-        if is_fs_target(&target) {
-            match host.fs_cat(&target, MAX_CAT_BYTES) {
+        match classify_target(state, raw) {
+            TargetSpec::FsPath(target) => match host.fs_cat(&target, MAX_CAT_BYTES) {
                 Ok(bytes) => {
                     let mut out = String::with_capacity(bytes.len() + 1);
                     if let Ok(s) = core::str::from_utf8(&bytes) {
@@ -193,9 +193,12 @@ pub(super) fn cmd_cat<H: ShellHost>(
                     ));
                     code = 1;
                 }
+            },
+            TargetSpec::StoreId(_) | TargetSpec::StoreName { .. } => {
+                if store_cmds::cmd_store_cat(host, state, raw) != 0 {
+                    code = 1;
+                }
             }
-        } else if store_cmds::cmd_store_cat(host, state, &target) != 0 {
-            code = 1;
         }
     }
     code
@@ -313,10 +316,9 @@ pub(super) fn cmd_hexdump<H: ShellHost>(
     args: &[String],
 ) -> i64 {
     let Some(raw) = args.first().map(String::as_str) else {
-        host.write_err("usage: hexdump <path> [max_bytes]\n");
+        host.write_err("usage: hexdump <name|#id|store:name|/path> [max_bytes]\n");
         return 1;
     };
-    let path = resolve_path(state, raw);
     let max_bytes = match args.get(1) {
         None => DEFAULT_HEXDUMP_BYTES,
         Some(s) => match parse_human_size(s) {
@@ -330,29 +332,32 @@ pub(super) fn cmd_hexdump<H: ShellHost>(
         },
     };
 
-    let res = if is_fs_target(&path) {
-        host.fs_cat(&path, max_bytes)
-    } else {
-        host.store_get(&path)
-            .map(|mut v| {
+    let spec = classify_target(state, raw);
+    let (label, res): (String, Result<alloc::vec::Vec<u8>, String>) = match &spec {
+        TargetSpec::FsPath(path) => (
+            path.clone(),
+            host.fs_cat(path, max_bytes)
+                .map_err(|e| format!("{} ({e})", errno_name(e))),
+        ),
+        TargetSpec::StoreId(_) | TargetSpec::StoreName { .. } => (
+            String::from(raw),
+            read_store_target_bytes(host, state, raw, &spec).map(|mut v| {
                 v.truncate(max_bytes);
                 v
-            })
+            }),
+        ),
     };
 
     match res {
         Ok(bytes) => {
             let mut out = String::new();
-            let _ = writeln!(out, "{BOLD_WHITE}{path} ({} bytes):{RESET}", bytes.len());
+            let _ = writeln!(out, "{BOLD_WHITE}{label} ({} bytes):{RESET}", bytes.len());
             format_hex_dump(&bytes, 0, &mut out);
             host.write_str(&out);
             0
         }
-        Err(e) => {
-            host.write_err(&format!(
-                "{BOLD_RED}hexdump:{RESET} '{path}' failed: {} ({e})\n",
-                errno_name(e)
-            ));
+        Err(msg) => {
+            host.write_err(&format!("{BOLD_RED}hexdump:{RESET} '{label}' failed: {msg}\n"));
             1
         }
     }

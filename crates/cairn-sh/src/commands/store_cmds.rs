@@ -13,13 +13,202 @@ use crate::highlight::{
 };
 use crate::{ShellHost, ShellPrivilege, ShellStoreObj, errno_name, format_shell_error};
 
-use super::util_cmds::resolve_path;
+use super::util_cmds::{is_fs_target, normalize_abs_path, resolve_path};
 use super::{
     ShellState, as_printable_utf8, format_hex_dump, format_human_size, fs_cmds,
     write_admin_required,
 };
 
 const MAX_IDENT_LEN: usize = 64;
+
+/// Classified storage target combining explicit prefixes (`/path`, `#<id>`, `store:<name>`)
+/// with the active shell working context (`store` default vs mounted filesystem `cwd`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TargetSpec {
+    /// Absolute path on a mounted filesystem (`fs-svc`).
+    FsPath(String),
+    /// Numeric `cairn-store` object handle (`#<id>` or `store:#<id>`).
+    StoreId(u64),
+    /// Named `cairn-store` object (`store:<name>` or bare name in `store` context).
+    StoreName { name: String, explicit_store: bool },
+}
+
+/// Outcome of resolving a `cairn-store` target against `ShellHost::store_query`.
+pub(super) enum StoreLookup {
+    Found(ShellStoreObj),
+    Ambiguous(Vec<ShellStoreObj>),
+    NotFound,
+    QueryErr(i64),
+}
+
+/// Parse an explicit numeric store object handle (`#39` -> `Some(39)`).
+/// Returns `None` for non-numeric label tokens such as `#config` or `#notes`.
+pub(super) fn parse_store_id_token(tok: &str) -> Option<u64> {
+    let digits = tok.strip_prefix('#')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()
+}
+
+/// Classify a raw user argument into a mounted-filesystem path or a `cairn-store` reference.
+pub(super) fn classify_target(state: &ShellState, raw: &str) -> TargetSpec {
+    if raw.starts_with('/') {
+        return TargetSpec::FsPath(normalize_abs_path(raw));
+    }
+    if let Some(rest) = raw.strip_prefix("store:") {
+        if let Some(id) = parse_store_id_token(rest) {
+            return TargetSpec::StoreId(id);
+        }
+        return TargetSpec::StoreName {
+            name: String::from(rest),
+            explicit_store: true,
+        };
+    }
+    if let Some(id) = parse_store_id_token(raw) {
+        return TargetSpec::StoreId(id);
+    }
+    if !state.cwd.is_empty() {
+        return TargetSpec::FsPath(resolve_path(state, raw));
+    }
+    TargetSpec::StoreName {
+        name: String::from(raw),
+        explicit_store: false,
+    }
+}
+
+/// Read the verified payload bytes of an already-resolved [`ShellStoreObj`], preferring
+/// `store_get_by_id` for disambiguation and falling back cleanly to `store_get(&obj.name)`.
+pub(super) fn read_store_obj_bytes<H: ShellHost>(
+    host: &mut H,
+    obj: &ShellStoreObj,
+) -> Result<Vec<u8>, i64> {
+    match host.store_get_by_id(obj.id) {
+        Err(e) if e == errno::ERR_NOSYS => host.store_get(&obj.name),
+        other => other,
+    }
+}
+
+/// Resolve a `StoreId` or `StoreName` target via `host.store_query`.
+///
+/// When `fallback_unscoped` is `true` and an active scope yields zero exact-name matches,
+/// retries unscoped so bare names outside the active scope still resolve cleanly while
+/// preserving ambiguity checks with `#id`s.
+pub(super) fn resolve_store_object<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    spec: &TargetSpec,
+    extra_tags: &[(String, String)],
+    ignore_scope: bool,
+    fallback_unscoped: bool,
+) -> StoreLookup {
+    match spec {
+        TargetSpec::FsPath(_) => StoreLookup::NotFound,
+        TargetSpec::StoreId(id) => match host.store_query(&[]) {
+            Ok(objs) => match objs.into_iter().find(|o| o.id == *id) {
+                Some(obj) => StoreLookup::Found(obj),
+                None => StoreLookup::NotFound,
+            },
+            Err(e) => StoreLookup::QueryErr(e),
+        },
+        TargetSpec::StoreName { name, .. } => {
+            if name.is_empty() {
+                return StoreLookup::NotFound;
+            }
+            let base_scope: &[(String, String)] = if ignore_scope { &[] } else { &state.scope };
+            let merged = merge_tags(base_scope, extra_tags);
+
+            if !merged.is_empty() {
+                let filter_refs: Vec<(&str, &str)> = merged
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                match host.store_query(&filter_refs) {
+                    Ok(objs) => {
+                        let matches: Vec<ShellStoreObj> =
+                            objs.into_iter().filter(|o| o.name == *name).collect();
+                        if matches.len() == 1 {
+                            return StoreLookup::Found(matches.into_iter().next().unwrap());
+                        }
+                        if matches.len() > 1 {
+                            return StoreLookup::Ambiguous(matches);
+                        }
+                        if !fallback_unscoped || !extra_tags.is_empty() {
+                            return StoreLookup::NotFound;
+                        }
+                    }
+                    Err(e) => return StoreLookup::QueryErr(e),
+                }
+            }
+
+            match host.store_query(&[]) {
+                Ok(objs) => {
+                    let matches: Vec<ShellStoreObj> =
+                        objs.into_iter().filter(|o| o.name == *name).collect();
+                    if matches.len() == 1 {
+                        StoreLookup::Found(matches.into_iter().next().unwrap())
+                    } else if matches.len() > 1 {
+                        StoreLookup::Ambiguous(matches)
+                    } else {
+                        StoreLookup::NotFound
+                    }
+                }
+                Err(e) => StoreLookup::QueryErr(e),
+            }
+        }
+    }
+}
+
+/// Resolve and read bytes for a store [`TargetSpec`] (used by `hexdump`, `cp`, `mv`, and
+/// stream filters when passed `#<id>`, `store:<name>`, or a bare store object name).
+pub(super) fn read_store_target_bytes<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    raw: &str,
+    spec: &TargetSpec,
+) -> Result<Vec<u8>, String> {
+    match resolve_store_object(host, state, spec, &[], false, true) {
+        StoreLookup::Found(obj) => read_store_obj_bytes(host, &obj)
+            .map_err(|e| format!("cannot read '{raw}': {} ({e})", errno_name(e))),
+        StoreLookup::Ambiguous(matches) => {
+            let mut ids = String::new();
+            for (i, o) in matches.iter().enumerate() {
+                if i > 0 {
+                    ids.push_str(", ");
+                }
+                let _ = write!(ids, "#{}", o.id);
+            }
+            Err(format!("ambiguous store object '{raw}' (matches: {ids})"))
+        }
+        StoreLookup::NotFound => match spec {
+            TargetSpec::StoreId(id) => Err(format!("store object '#{id}' not found")),
+            TargetSpec::StoreName { name, .. } => host
+                .store_get(name)
+                .map_err(|e| format!("cannot read '{raw}': {} ({e})", errno_name(e))),
+            TargetSpec::FsPath(p) => Err(format!("'{p}' is not a store object")),
+        },
+        StoreLookup::QueryErr(_) => match spec {
+            TargetSpec::StoreName { name, .. } => host
+                .store_get(name)
+                .map_err(|e| format!("cannot read '{raw}': {} ({e})", errno_name(e))),
+            _ => Err(format!("cannot resolve '{raw}': store query unavailable")),
+        },
+    }
+}
+
+/// Format active scope tags as comma-separated `k=v` pairs for `CAIRN_SCOPE` child launch env.
+pub(super) fn format_scope_env(scope: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (i, (k, v)) in scope.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+    }
+    out
+}
 
 /// Validates an open `kind` tag value: lowercase ASCII `[a-z][a-z0-9_-]*` (`1..=64` bytes).
 pub(super) fn is_valid_kind(s: &str) -> bool {
@@ -148,14 +337,14 @@ fn write_store_help<H: ShellHost>(host: &mut H) {
         "{BOLD_WHITE}store{RESET} — pathless tag-indexed `cairn-store` object & snapshot operations\n"
     );
     let _ = writeln!(out, "  {BOLD_CYAN}Usage:{RESET}");
-    let _ = writeln!(out, "    store find [--global|--raw] [tags...]          Query objects (auto-applies active `use` scope)");
+    let _ = writeln!(out, "    store find [--global|--raw] [tags...]          Query objects (auto-applies active `scope`)");
     let _ = writeln!(out, "    store ls   [--global|--raw] [-a|--tags] [tags] List objects in active scope");
     let _ = writeln!(out, "    store put  [--global|--raw] <name> <val> [tags] Save object (auto-stamps active scope)");
-    let _ = writeln!(out, "    store get  [--global|--raw] <name> [tags...]   Read object (disambiguates by active scope)");
+    let _ = writeln!(out, "    store get  [--global|--raw] <name|#id> [tags]  Read object (disambiguates by active scope)");
     let _ = writeln!(out, "    store append <name> <text>                     Append text to object");
     let _ = writeln!(out, "    store tag <name> [+...|-...]                   Show or edit object tags");
     let _ = writeln!(out, "    store seal|unseal <name>                       Seal or admin-unseal object");
-    let _ = writeln!(out, "    store rm <name...>                             Delete object(s)");
+    let _ = writeln!(out, "    store rm <name|#id...>                         Delete object(s)");
     let _ = writeln!(out, "    store snap [ls|<name>] / store rollback <name> Manage O(1) CoW snapshots");
     host.write_str(&out);
 }
@@ -296,8 +485,8 @@ fn cmd_store_query_inner<H: ShellHost>(
             let mut out = String::new();
             let _ = writeln!(
                 out,
-                "{BOLD_WHITE}{:<20} {:>8} {:>5}  {:<7} {}{RESET}",
-                "NAME", "SIZE", "GEN", "FLAGS", "TAGS"
+                "{BOLD_WHITE}{:<6} {:<20} {:>8} {:>5}  {:<7} {}{RESET}",
+                "ID", "NAME", "SIZE", "GEN", "FLAGS", "TAGS"
             );
             if visible.is_empty() {
                 if hidden_logs > 0 {
@@ -310,23 +499,24 @@ fn cmd_store_query_inner<H: ShellHost>(
                 }
             } else {
                 for obj in &visible {
+                    let id_col = format!("#{}", obj.id);
                     let size_str = format_human_size(obj.size);
                     let flags_col = if obj.sealed {
                         format!("{YELLOW}{:<7}{RESET}", "SEALED")
                     } else {
-                        format!("{DIM_GRAY}{:<7}{RESET}", "-")
+                        format!("{DIM_GRAY}{:<7}{RESET}", "mut")
                     };
                     let tags_col = format_tags_colored(&obj.tags);
                     let _ = writeln!(
                         out,
-                        "{BOLD_CYAN}{:<20}{RESET} {:>8} {:>5}  {} {}",
-                        obj.name, size_str, obj.generation, flags_col, tags_col
+                        "{DIM_GRAY}{:<6}{RESET} {BOLD_CYAN}{:<20}{RESET} {:>8} {:>5}  {} {}",
+                        id_col, obj.name, size_str, obj.generation, flags_col, tags_col
                     );
                 }
                 if truncated > 0 {
                     let _ = writeln!(
                         out,
-                        "{DIM_GRAY}... {truncated} older object(s) omitted — narrow with 'ls #tag', 'use #tag', or 'ls -a'{RESET}"
+                        "{DIM_GRAY}... {truncated} older object(s) omitted — narrow with 'ls #tag', 'scope #tag', or 'ls -a'{RESET}"
                     );
                 }
             }
@@ -343,6 +533,9 @@ fn cmd_store_query_inner<H: ShellHost>(
                 }
                 out.push('\n');
             }
+            if verb == "ls" {
+                append_mounts_footer(host, &mut out);
+            }
             host.write_str(&out);
             0
         }
@@ -356,6 +549,35 @@ fn cmd_store_query_inner<H: ShellHost>(
     }
 }
 
+fn append_mounts_footer<H: ShellHost>(host: &mut H, out: &mut String) {
+    let Ok(mount_table) = host.fs_list_mounts() else {
+        return;
+    };
+    let mut mounts: Vec<String> = Vec::new();
+    for line in mount_table.lines() {
+        if let Some(tok) = line.split_whitespace().next()
+            && tok.starts_with('/')
+            && tok != "/"
+            && !mounts.iter().any(|m| m == tok)
+        {
+            mounts.push(tok.to_string());
+        }
+    }
+    if mounts.is_empty() {
+        return;
+    }
+    let hint = mounts
+        .iter()
+        .find(|m| m.as_str() == "/host")
+        .or_else(|| mounts.iter().find(|m| m.as_str() == "/ext4"))
+        .unwrap_or(&mounts[0]);
+    let _ = writeln!(
+        out,
+        "{DIM_GRAY}mounts: {}  (use 'ls {hint}' or 'cd {hint}'){RESET}",
+        mounts.join("  ")
+    );
+}
+
 fn tag_val_or<'a>(tags: &'a [(String, String)], key: &str, default: &'a str) -> &'a str {
     tags.iter()
         .find(|(k, _)| k == key)
@@ -363,7 +585,7 @@ fn tag_val_or<'a>(tags: &'a [(String, String)], key: &str, default: &'a str) -> 
         .unwrap_or(default)
 }
 
-fn write_ambiguity_listing<H: ShellHost>(
+pub(super) fn write_ambiguity_listing<H: ShellHost>(
     host: &mut H,
     verb: &str,
     target: &str,
@@ -393,7 +615,7 @@ fn write_ambiguity_listing<H: ShellHost>(
     }
     let _ = writeln!(
         out,
-        "  {DIM_GRAY}Hint: narrow with 'use space=<name> kind=<kind>' or pass explicit tags.{RESET}"
+        "  {DIM_GRAY}Hint: target by '#<id>' or narrow with 'scope space=<name> kind=<kind>'.{RESET}"
     );
     host.write_err(&out);
 }
@@ -422,65 +644,107 @@ fn fetch_scoped_store_object<H: ShellHost>(
     host: &mut H,
     state: &ShellState,
     verb: &str,
-    target: &str,
+    raw_target: &str,
     extra_tags: &[(String, String)],
     ignore_scope: bool,
+    fallback_unscoped: bool,
 ) -> i64 {
-    let base_scope: &[(String, String)] = if ignore_scope { &[] } else { &state.scope };
-    let merged = merge_tags(base_scope, extra_tags);
-    let filter_refs: Vec<(&str, &str)> = merged
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
+    let spec = if let Some(rest) = raw_target.strip_prefix("store:") {
+        if let Some(id) = parse_store_id_token(rest) {
+            TargetSpec::StoreId(id)
+        } else {
+            TargetSpec::StoreName {
+                name: String::from(rest),
+                explicit_store: true,
+            }
+        }
+    } else if let Some(id) = parse_store_id_token(raw_target) {
+        TargetSpec::StoreId(id)
+    } else {
+        TargetSpec::StoreName {
+            name: String::from(raw_target),
+            explicit_store: false,
+        }
+    };
 
-    if let Ok(objs) = host.store_query(&filter_refs) {
-        let matches: Vec<ShellStoreObj> =
-            objs.into_iter().filter(|o| o.name == target).collect();
-        if matches.len() > 1 {
-            write_ambiguity_listing(host, verb, target, &matches);
-            return 1;
-        }
-        if let Some(obj) = matches.first() {
-            let bytes_res = match host.store_get_by_id(obj.id) {
-                Err(e) if e == errno::ERR_NOSYS => host.store_get(&obj.name),
-                other => other,
-            };
-            return match bytes_res {
-                Ok(bytes) => {
-                    write_store_payload(host, target, &bytes);
-                    0
-                }
-                Err(e) => {
-                    let msg = format_shell_error(host, e);
-                    host.write_err(&format!("{BOLD_RED}{verb}:{RESET} '{target}' failed: {msg}\n"));
-                    1
-                }
-            };
-        }
-        if !merged.is_empty() {
-            host.write_err(&format!(
-                "{BOLD_RED}{verb}:{RESET} '{target}' not found in scope [{}]\n",
-                format_scope_label(&merged)
-            ));
-            return 1;
-        }
-    }
-
-    match host.store_get(target) {
-        Ok(bytes) => {
-            write_store_payload(host, target, &bytes);
-            0
-        }
-        Err(e) => {
-            let msg = format_shell_error(host, e);
-            host.write_err(&format!("{BOLD_RED}{verb}:{RESET} '{target}' failed: {msg}\n"));
+    match resolve_store_object(host, state, &spec, extra_tags, ignore_scope, fallback_unscoped) {
+        StoreLookup::Found(obj) => match read_store_obj_bytes(host, &obj) {
+            Ok(bytes) => {
+                write_store_payload(host, raw_target, &bytes);
+                0
+            }
+            Err(e) => {
+                let msg = format_shell_error(host, e);
+                host.write_err(&format!(
+                    "{BOLD_RED}{verb}:{RESET} '{raw_target}' failed: {msg}\n"
+                ));
+                1
+            }
+        },
+        StoreLookup::Ambiguous(matches) => {
+            write_ambiguity_listing(host, verb, raw_target, &matches);
             1
         }
+        StoreLookup::NotFound => match &spec {
+            TargetSpec::StoreId(id) => {
+                host.write_err(&format!(
+                    "{BOLD_RED}{verb}:{RESET} store object '#{id}' not found\n"
+                ));
+                1
+            }
+            TargetSpec::StoreName { name, .. } => {
+                let base_scope: &[(String, String)] = if ignore_scope { &[] } else { &state.scope };
+                let merged = merge_tags(base_scope, extra_tags);
+                if !merged.is_empty() && !fallback_unscoped {
+                    host.write_err(&format!(
+                        "{BOLD_RED}{verb}:{RESET} '{name}' not found in scope [{}]\n",
+                        format_scope_label(&merged)
+                    ));
+                    return 1;
+                }
+                match host.store_get(name) {
+                    Ok(bytes) => {
+                        write_store_payload(host, raw_target, &bytes);
+                        0
+                    }
+                    Err(e) => {
+                        let msg = format_shell_error(host, e);
+                        host.write_err(&format!(
+                            "{BOLD_RED}{verb}:{RESET} '{raw_target}' failed: {msg}\n"
+                        ));
+                        1
+                    }
+                }
+            }
+            TargetSpec::FsPath(_) => 1,
+        },
+        StoreLookup::QueryErr(e) => match &spec {
+            TargetSpec::StoreName { name, .. } => match host.store_get(name) {
+                Ok(bytes) => {
+                    write_store_payload(host, raw_target, &bytes);
+                    0
+                }
+                Err(ge) => {
+                    let msg = format_shell_error(host, ge);
+                    host.write_err(&format!(
+                        "{BOLD_RED}{verb}:{RESET} '{raw_target}' failed: {msg}\n"
+                    ));
+                    1
+                }
+            },
+            _ => {
+                let msg = format_shell_error(host, e);
+                host.write_err(&format!(
+                    "{BOLD_RED}{verb}:{RESET} '{raw_target}' failed: {msg}\n"
+                ));
+                1
+            }
+        },
     }
 }
 
 pub(super) fn cmd_store_cat<H: ShellHost>(host: &mut H, state: &ShellState, target: &str) -> i64 {
-    fetch_scoped_store_object(host, state, "cat", target, &[], false)
+    fetch_scoped_store_object(host, state, "cat", target, &[], false, true)
 }
 
 pub(super) fn cmd_store_get<H: ShellHost>(
@@ -496,18 +760,21 @@ pub(super) fn cmd_store_get<H: ShellHost>(
         match arg.as_str() {
             "--global" | "--raw" => ignore_scope = true,
             "--help" | "-h" => {
-                host.write_str("usage: store get [--global|--raw] <name> [key=val|#label ...]\n");
+                host.write_str("usage: store get [--global|--raw] <name|#id> [key=val|#label ...]\n");
                 return 0;
             }
             other => {
-                if target.is_none() && parse_tag_token(other).is_none() && !other.starts_with('-')
+                let is_store_ref = parse_store_id_token(other).is_some()
+                    || other.starts_with("store:");
+                if target.is_none()
+                    && (is_store_ref || (parse_tag_token(other).is_none() && !other.starts_with('-')))
                 {
                     target = Some(other);
                 } else if let Some(pair) = parse_tag_token(other) {
                     extra_tags.push(pair);
                 } else {
                     host.write_err(&format!(
-                        "{BOLD_RED}store get:{RESET} invalid argument '{other}' (usage: store get [--global|--raw] <name> [tags...])\n"
+                        "{BOLD_RED}store get:{RESET} invalid argument '{other}' (usage: store get [--global|--raw] <name|#id> [tags...])\n"
                     ));
                     return 1;
                 }
@@ -516,26 +783,39 @@ pub(super) fn cmd_store_get<H: ShellHost>(
     }
 
     let Some(name) = target else {
-        host.write_err("usage: store get [--global|--raw] <name> [key=val|#label ...]\n");
+        host.write_err("usage: store get [--global|--raw] <name|#id> [key=val|#label ...]\n");
         return 1;
     };
 
-    fetch_scoped_store_object(host, state, "store get", name, &extra_tags, ignore_scope)
+    fetch_scoped_store_object(host, state, "store get", name, &extra_tags, ignore_scope, false)
 }
 
-pub(super) fn cmd_use<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) -> i64 {
+pub(super) fn cmd_use_compat<H: ShellHost>(
+    host: &mut H,
+    state: &mut ShellState,
+    args: &[String],
+) -> i64 {
+    host.write_err(&format!("{DIM_GRAY}hint: 'use' is now 'scope'{RESET}\n"));
+    cmd_scope(host, state, args)
+}
+
+pub(super) fn cmd_scope<H: ShellHost>(
+    host: &mut H,
+    state: &mut ShellState,
+    args: &[String],
+) -> i64 {
     if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "{BOLD_WHITE}use{RESET} — manage Cairn's active pathless tag scope (auto-applied to `store`, `ls`, `put`)\n"
+            "{BOLD_WHITE}scope{RESET} — manage Cairn's active pathless tag scope (auto-applied to `store`, `ls`, `put`)\n"
         );
         let _ = writeln!(out, "  {BOLD_CYAN}Usage:{RESET}");
-        let _ = writeln!(out, "    use                               Print current active scope");
-        let _ = writeln!(out, "    use space=<name> [kind=<k> ...]   Set one or more active scope tags");
-        let _ = writeln!(out, "    use +<key>=<val> [+#label ...]    Add or update tag(s) in current scope");
-        let _ = writeln!(out, "    use -<key> | use unset <key...>   Remove key(s) from current scope");
-        let _ = writeln!(out, "    use clear | use -                 Clear all active scope tags");
+        let _ = writeln!(out, "    scope                               Print current active scope");
+        let _ = writeln!(out, "    scope space=<name> [kind=<k> ...]   Set one or more active scope tags");
+        let _ = writeln!(out, "    scope +<key>=<val> [+#label ...]    Add or update tag(s) in current scope");
+        let _ = writeln!(out, "    scope -<key> | scope unset <key...> Remove key(s) from current scope");
+        let _ = writeln!(out, "    scope clear | scope -               Clear all active scope tags");
         host.write_str(&out);
         return 0;
     }
@@ -560,7 +840,7 @@ pub(super) fn cmd_use<H: ShellHost>(host: &mut H, state: &mut ShellState, args: 
 
     if args[0] == "unset" {
         if args.len() < 2 {
-            host.write_err("usage: use unset <key|#label> [...]\n");
+            host.write_err("usage: scope unset <key|#label> [...]\n");
             return 1;
         }
         for raw_key in &args[1..] {
@@ -577,7 +857,7 @@ pub(super) fn cmd_use<H: ShellHost>(host: &mut H, state: &mut ShellState, args: 
         return 0;
     }
 
-    // Incremental update mode when all tokens start with '+' or '-' (e.g. `use +kind=doc`, `use -format`).
+    // Incremental update mode when all tokens start with '+' or '-' (e.g. `scope +kind=doc`, `scope -format`).
     let incremental = args
         .iter()
         .all(|a| (a.starts_with('+') || a.starts_with('-')) && a.len() > 1);
@@ -587,12 +867,12 @@ pub(super) fn cmd_use<H: ShellHost>(host: &mut H, state: &mut ShellState, args: 
             if let Some(rest) = arg.strip_prefix('+') {
                 let Some((k, v)) = parse_tag_token(rest) else {
                     host.write_err(&format!(
-                        "{BOLD_RED}use:{RESET} invalid additive tag '{arg}' (expected +key=val, +key:val, or +#label)\n"
+                        "{BOLD_RED}scope:{RESET} invalid additive tag '{arg}' (expected +key=val, +key:val, or +#label)\n"
                     ));
                     return 1;
                 };
                 if let Err(msg) = validate_scope_tag(&k, &v) {
-                    host.write_err(&format!("{BOLD_RED}use:{RESET} '{arg}': {msg}\n"));
+                    host.write_err(&format!("{BOLD_RED}scope:{RESET} '{arg}': {msg}\n"));
                     return 1;
                 }
                 working = merge_tags(&working, &[(k, v)]);
@@ -612,21 +892,21 @@ pub(super) fn cmd_use<H: ShellHost>(host: &mut H, state: &mut ShellState, args: 
         return 0;
     }
 
-    // Replace mode: `use space=myproject kind=video` (or `use space:myproject`, `use #config app=httpd`).
+    // Replace mode: `scope space=myproject kind=video` (or `scope space:myproject`, `scope #config app=httpd`).
     let mut next_scope = Vec::with_capacity(args.len());
     for arg in args {
         let clean = arg.strip_prefix('+').unwrap_or(arg.as_str());
         match parse_tag_token(clean) {
             Some((k, v)) => {
                 if let Err(msg) = validate_scope_tag(&k, &v) {
-                    host.write_err(&format!("{BOLD_RED}use:{RESET} '{arg}': {msg}\n"));
+                    host.write_err(&format!("{BOLD_RED}scope:{RESET} '{arg}': {msg}\n"));
                     return 1;
                 }
                 next_scope.push((k, v));
             }
             None => {
                 host.write_err(&format!(
-                    "{BOLD_RED}use:{RESET} invalid tag '{arg}' (expected #label, key=val, or key:val)\n"
+                    "{BOLD_RED}scope:{RESET} invalid tag '{arg}' (expected #label, key=val, or key:val)\n"
                 ));
                 return 1;
             }
@@ -894,42 +1174,287 @@ pub(super) fn cmd_unseal<H: ShellHost>(host: &mut H, args: &[String]) -> i64 {
 
 pub(super) fn cmd_rm<H: ShellHost>(host: &mut H, state: &ShellState, args: &[String]) -> i64 {
     if args.is_empty() {
-        host.write_err("usage: rm <name|/ext4/...> [...]\n");
+        host.write_err("usage: rm <name|#id|store:name|/ext4/...> [...]\n");
         return 1;
     }
     let mut code = 0i64;
     for raw in args.iter().map(String::as_str) {
-        let target = resolve_path(state, raw);
-        if target.starts_with("/ext4") {
-            if fs_cmds::cmd_ext4_rm(host, &target) != 0 {
-                code = 1;
-            }
-            continue;
-        }
-        if target.starts_with('/') {
-            host.write_err(&format!(
-                "{BOLD_RED}rm:{RESET} '{target}' is not under /ext4 (only /ext4 paths and cairn-store objects can be removed)\n"
-            ));
-            code = 1;
-            continue;
-        }
-
-        match host.store_delete(&target) {
-            Ok(()) => {
-                host.write_str(&format!(
-                    "{BOLD_GREEN}deleted{RESET} {BOLD_CYAN}{target}{RESET}\n"
-                ));
-            }
-            Err(e) => {
+        match classify_target(state, raw) {
+            TargetSpec::FsPath(target) => {
+                if target.starts_with("/ext4") {
+                    if fs_cmds::cmd_ext4_rm(host, &target) != 0 {
+                        code = 1;
+                    }
+                    continue;
+                }
                 host.write_err(&format!(
-                    "{BOLD_RED}rm:{RESET} '{target}' failed: {} ({e})\n",
-                    errno_name(e)
+                    "{BOLD_RED}rm:{RESET} '{target}' is not under /ext4 (only /ext4 paths and cairn-store objects can be removed)\n"
                 ));
                 code = 1;
+            }
+            spec @ (TargetSpec::StoreId(_) | TargetSpec::StoreName { .. }) => {
+                match resolve_store_object(host, state, &spec, &[], false, true) {
+                    StoreLookup::Found(obj) => match host.store_delete(&obj.name) {
+                        Ok(()) => {
+                            host.write_str(&format!(
+                                "{BOLD_GREEN}deleted{RESET} {BOLD_CYAN}{}{RESET} {DIM_GRAY}(#{}){RESET}\n",
+                                obj.name, obj.id
+                            ));
+                        }
+                        Err(e) => {
+                            host.write_err(&format!(
+                                "{BOLD_RED}rm:{RESET} '{raw}' failed: {} ({e})\n",
+                                errno_name(e)
+                            ));
+                            code = 1;
+                        }
+                    },
+                    StoreLookup::Ambiguous(matches) => {
+                        write_ambiguity_listing(host, "rm", raw, &matches);
+                        code = 1;
+                    }
+                    StoreLookup::NotFound => match &spec {
+                        TargetSpec::StoreId(id) => {
+                            host.write_err(&format!(
+                                "{BOLD_RED}rm:{RESET} store object '#{id}' not found\n"
+                            ));
+                            code = 1;
+                        }
+                        TargetSpec::StoreName { name, .. } => match host.store_delete(name) {
+                            Ok(()) => {
+                                host.write_str(&format!(
+                                    "{BOLD_GREEN}deleted{RESET} {BOLD_CYAN}{name}{RESET}\n"
+                                ));
+                            }
+                            Err(e) => {
+                                host.write_err(&format!(
+                                    "{BOLD_RED}rm:{RESET} '{raw}' failed: {} ({e})\n",
+                                    errno_name(e)
+                                ));
+                                code = 1;
+                            }
+                        },
+                        TargetSpec::FsPath(_) => {}
+                    },
+                    StoreLookup::QueryErr(e) => match &spec {
+                        TargetSpec::StoreName { name, .. } => match host.store_delete(name) {
+                            Ok(()) => {
+                                host.write_str(&format!(
+                                    "{BOLD_GREEN}deleted{RESET} {BOLD_CYAN}{name}{RESET}\n"
+                                ));
+                            }
+                            Err(de) => {
+                                host.write_err(&format!(
+                                    "{BOLD_RED}rm:{RESET} '{raw}' failed: {} ({de})\n",
+                                    errno_name(de)
+                                ));
+                                code = 1;
+                            }
+                        },
+                        _ => {
+                            host.write_err(&format!(
+                                "{BOLD_RED}rm:{RESET} '{raw}' failed: {} ({e})\n",
+                                errno_name(e)
+                            ));
+                            code = 1;
+                        }
+                    },
+                }
             }
         }
     }
     code
+}
+
+fn fs_path_exists<H: ShellHost>(host: &mut H, abs_path: &str) -> bool {
+    if !is_fs_target(abs_path) {
+        return false;
+    }
+    let (parent, name) = match abs_path.rfind('/') {
+        Some(0) => ("/", &abs_path[1..]),
+        Some(idx) => (&abs_path[..idx], &abs_path[idx + 1..]),
+        None => return false,
+    };
+    if name.is_empty() {
+        return host.fs_list("/").is_ok();
+    }
+    if let Ok(entries) = host.fs_list(parent)
+        && entries.iter().any(|e| e.name == name)
+    {
+        return true;
+    }
+    if host.fs_cat(abs_path, 1).is_ok() {
+        return true;
+    }
+    if abs_path.starts_with("/ext4") && host.fs_list(abs_path).is_ok() {
+        return true;
+    }
+    false
+}
+
+/// `ref <target|key=val...>` — resolve any store object or mounted FS file to its canonical,
+/// scriptable handle (`#<id>` or `/abs/path`), reporting ambiguity with `#id`s when needed.
+pub(super) fn cmd_ref<H: ShellHost>(host: &mut H, state: &ShellState, args: &[String]) -> i64 {
+    if args.is_empty() {
+        host.write_err("usage: ref <name|#id|store:name|key=val|/path>\n");
+        return 1;
+    }
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "{BOLD_WHITE}ref{RESET} — resolve an object or file to its unambiguous canonical handle\n"
+        );
+        let _ = writeln!(out, "  {BOLD_CYAN}Usage:{RESET}  ref <name | #id | store:name | key=val... | /path>");
+        let _ = writeln!(
+            out,
+            "  {BOLD_CYAN}Output:{RESET} Prints '#<id>' for cairn-store objects or '/abs/path' for mounted FS entries."
+        );
+        host.write_str(&out);
+        return 0;
+    }
+
+    // 1. Explicit single `/path` -> mounted filesystem.
+    if args.len() == 1 && args[0].starts_with('/') {
+        let norm = normalize_abs_path(&args[0]);
+        if fs_path_exists(host, &norm) {
+            host.write_str(&format!("{norm}\n"));
+            return 0;
+        }
+        host.write_err(&format!("{BOLD_RED}ref:{RESET} '{norm}' not found\n"));
+        return 1;
+    }
+
+    // 2. Explicit single `#<id>` or `store:#<id>` -> store object ID lookup.
+    if args.len() == 1 {
+        let explicit_id = parse_store_id_token(&args[0])
+            .or_else(|| args[0].strip_prefix("store:").and_then(parse_store_id_token));
+        if let Some(id) = explicit_id {
+            return match resolve_store_object(host, state, &TargetSpec::StoreId(id), &[], true, true)
+            {
+                StoreLookup::Found(obj) => {
+                    host.write_str(&format!("#{}\n", obj.id));
+                    0
+                }
+                StoreLookup::NotFound => {
+                    host.write_err(&format!("{BOLD_RED}ref:{RESET} '#{id}' not found\n"));
+                    1
+                }
+                StoreLookup::QueryErr(e) => {
+                    host.write_err(&format!(
+                        "{BOLD_RED}ref:{RESET} '#{id}' failed: {} ({e})\n",
+                        errno_name(e)
+                    ));
+                    1
+                }
+                StoreLookup::Ambiguous(m) => {
+                    write_ambiguity_listing(host, "ref", &args[0], &m);
+                    1
+                }
+            };
+        }
+    }
+
+    // 3. Pure tag query (`ref kind=audio`, `ref space=work kind=doc`, `ref #config`).
+    let all_tags = args.iter().all(|a| {
+        !a.starts_with("store:") && parse_store_id_token(a).is_none() && parse_tag_token(a).is_some()
+    });
+    if all_tags {
+        let query_tags: Vec<(String, String)> =
+            args.iter().filter_map(|a| parse_tag_token(a)).collect();
+        let query_desc = args.join(" ");
+        let merged = merge_tags(&state.scope, &query_tags);
+        let merged_refs: Vec<(&str, &str)> = merged
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let mut matches = match host.store_query(&merged_refs) {
+            Ok(v) => v,
+            Err(e) => {
+                host.write_err(&format!(
+                    "{BOLD_RED}ref:{RESET} query failed: {} ({e})\n",
+                    errno_name(e)
+                ));
+                return 1;
+            }
+        };
+        if matches.is_empty() && !state.scope.is_empty() {
+            let raw_refs: Vec<(&str, &str)> = query_tags
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            if let Ok(unscoped) = host.store_query(&raw_refs) {
+                matches = unscoped;
+            }
+        }
+        return match matches.len() {
+            0 => {
+                host.write_err(&format!(
+                    "{BOLD_RED}ref:{RESET} no object matches '{query_desc}'\n"
+                ));
+                1
+            }
+            1 => {
+                host.write_str(&format!("#{}\n", matches[0].id));
+                0
+            }
+            _ => {
+                write_ambiguity_listing(host, "ref", &query_desc, &matches);
+                1
+            }
+        };
+    }
+
+    // 4. `store:<name>` or bare `<name>` (with optional trailing tag filters).
+    let raw_target = args[0].as_str();
+    let mut extra_tags: Vec<(String, String)> = Vec::new();
+    for extra in &args[1..] {
+        match parse_tag_token(extra) {
+            Some(pair) => extra_tags.push(pair),
+            None => {
+                host.write_err(&format!(
+                    "{BOLD_RED}ref:{RESET} invalid filter '{extra}' (expected key=val or #label)\n"
+                ));
+                return 1;
+            }
+        }
+    }
+
+    // Bare name in mounted FS context checks `<cwd>/<name>` first, then falls back to store.
+    if !raw_target.starts_with("store:") && extra_tags.is_empty() && !state.cwd.is_empty() {
+        let candidate = resolve_path(state, raw_target);
+        if fs_path_exists(host, &candidate) {
+            host.write_str(&format!("{candidate}\n"));
+            return 0;
+        }
+    }
+
+    let name = raw_target.strip_prefix("store:").unwrap_or(raw_target);
+    let spec = TargetSpec::StoreName {
+        name: String::from(name),
+        explicit_store: raw_target.starts_with("store:"),
+    };
+    match resolve_store_object(host, state, &spec, &extra_tags, false, extra_tags.is_empty()) {
+        StoreLookup::Found(obj) => {
+            host.write_str(&format!("#{}\n", obj.id));
+            0
+        }
+        StoreLookup::Ambiguous(matches) => {
+            write_ambiguity_listing(host, "ref", raw_target, &matches);
+            1
+        }
+        StoreLookup::NotFound => {
+            host.write_err(&format!("{BOLD_RED}ref:{RESET} '{raw_target}' not found\n"));
+            1
+        }
+        StoreLookup::QueryErr(e) => {
+            host.write_err(&format!(
+                "{BOLD_RED}ref:{RESET} '{raw_target}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+            1
+        }
+    }
 }
 
 pub(super) fn cmd_snap<H: ShellHost>(host: &mut H, args: &[String]) -> i64 {

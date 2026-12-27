@@ -3,14 +3,16 @@
 
 //! Cairn OS canonical hexadecimal & ASCII inspector (`hexdump.elf`).
 //!
-//! Displays input from `/ext4/...`, `/tmp/...`, `/boot/...`, `store:<name>`, or stdin
-//! in canonical 16-byte `hexdump -C` format with `*` deduplication for repeated lines.
+//! Displays input from `cairn-store` (`<name>`, `#<id>`, `store:<name>`), mounted
+//! filesystems (`/ext4/...`, `/host/...`, `/tmp/...`, `/boot/...`), or stdin in
+//! canonical 16-byte `hexdump -C` format with `*` deduplication for repeated lines.
 
 use core::fmt::Write as _;
 
 use cairn::prelude::*;
 use cairn::std::fs::SeekFrom;
-use cairn::std::{env, fs, io, store, time};
+use cairn::std::refs::RefSource;
+use cairn::std::{env, fs, io, refs, time};
 
 const RESET: &str = "\x1b[0m";
 const BOLD_CYAN: &str = "\x1b[1;36m";
@@ -33,8 +35,8 @@ fn print_help() {
     println!("  -h, --help               Show this help message");
     println!();
     println!("{BOLD_WHITE}SOURCES:{RESET}");
-    println!("  /ext4/..., /tmp/..., /boot/...   Filesystem path");
-    println!("  store:<name>                     Cairn object store entry");
+    println!("  <name>, #<id>, store:<name>      Cairn object store entry (store-first default)");
+    println!("  /ext4/..., /host/..., /boot/...  Mounted filesystem path (streamed in 4 KiB chunks)");
     println!("  (omitted or '-')                 Read from standard input");
 }
 
@@ -170,10 +172,13 @@ fn dump_slice(data: &[u8], skip: u64, limit: Option<u64>, no_squeeze: bool) {
     dumper.finish();
 }
 
-fn dump_file(path: &str, skip: u64, limit: Option<u64>, no_squeeze: bool) -> Result<()> {
-    let mut file = fs::File::open(path).map_err(|e| {
-        Error::exit_with(1, format!("{BOLD_RED}hexdump:{RESET} cannot open '{path}': {e}"))
-    })?;
+fn dump_open_file(
+    path: &str,
+    mut file: fs::File,
+    skip: u64,
+    limit: Option<u64>,
+    no_squeeze: bool,
+) -> Result<()> {
     let meta = file.metadata().ok();
     if let Some(m) = meta
         && skip >= m.size
@@ -372,23 +377,18 @@ fn main() -> Result<()> {
 
     match target.as_deref() {
         None | Some("-") => dump_stdin(skip, limit, no_squeeze),
-        Some(spec) if spec.starts_with("store:") => {
-            let name = &spec["store:".len()..];
-            if name.is_empty() {
-                return Err(Error::exit_with(
-                    1,
-                    format!("{BOLD_RED}hexdump:{RESET} empty store object name"),
-                ));
+        Some(spec) => match refs::open_source(spec) {
+            Ok(RefSource::File { path, file }) => {
+                dump_open_file(&path, file, skip, limit, no_squeeze)
             }
-            let data = store::get(name).map_err(|e| {
-                Error::exit_with(
-                    1,
-                    format!("{BOLD_RED}hexdump:{RESET} cannot read store:{name}: {e}"),
-                )
-            })?;
-            dump_slice(&data, skip, limit, no_squeeze);
-            Ok(())
-        }
-        Some(path) => dump_file(path, skip, limit, no_squeeze),
+            Ok(RefSource::Bytes { data, .. }) => {
+                dump_slice(&data, skip, limit, no_squeeze);
+                Ok(())
+            }
+            Err(e) => Err(Error::exit_with(
+                1,
+                format!("{BOLD_RED}hexdump:{RESET} cannot open '{spec}': {e}"),
+            )),
+        },
     }
 }
