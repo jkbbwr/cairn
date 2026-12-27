@@ -1,0 +1,24 @@
+# STONEBUILD — Declarative Cairn OS source package recipe for `hello-src`
+# Fast-compiling L0 native C smoke test for on-device `stone install hello-src` / `stone build`.
+
+pkgname=hello-src
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Minimal L0 C smoke-test package built from source on Cairn OS"
+arch=(aarch64 x86_64 riscv64)
+license=('MIT')
+makedepends=(tcc cairn-sdk)
+tags=(
+    "kind=bin"
+    "role=example"
+    "desc=Minimal L0 C smoke-test built from source"
+)
+
+cc_sources=(
+    main.c
+)
+
+cflags=(
+    "-I$SDK_INC"
+    "-I$LIBC_INC"
+)

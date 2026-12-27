@@ -1,11 +1,12 @@
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
+#![cfg_attr(test, allow(dead_code, unused_imports))]
 
 //! `stone` — Cairn OS capability-native, signed, content-addressed package manager.
 //!
 //! Uses zero `unsafe` code and operates strictly through capability-scoped `cairn::std`
-//! APIs (`env`, `fs`, `store`, `sys`, `time`), pure `#![no_std]` cryptography (`cairn-crypto`),
-//! and ELF ABI layer inspection (`cairn_std::elf::cairn_abi_layer`).
+//! APIs (`env`, `fs`, `process`, `store`, `sys`, `time`), pure `#![no_std]` cryptography
+//! (`cairn-crypto`), and ELF ABI layer inspection (`cairn_std::elf::cairn_abi_layer`).
 
 extern crate alloc;
 
@@ -13,6 +14,8 @@ extern crate alloc;
 mod bundle;
 #[forbid(unsafe_code)]
 mod repo;
+#[forbid(unsafe_code)]
+mod stonebuild;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::cmp::Ordering as CmpOrdering;
@@ -20,21 +23,23 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use cairn::abi::errno;
 use cairn::prelude::*;
+use cairn::{print, println};
 use cairn::std::store::StoreObjectInfo;
-use cairn::std::{env, fs, io, net, random, store, sys, time};
+use cairn::std::{env, fs, io, net, process, random, store, sys, time};
 use cairn_crypto::{Sha256, ct_eq, ed25519_public_key, sha256};
 use cairn_std::elf::cairn_abi_layer;
 
 use bundle::{
-    STONE_HEADER_LEN, STONE_MAGIC, StoneBundle, StoneManifest, abi_layer_to_u8, hex_decode_32,
-    hex_encode, short_hex,
+    MultiEntryKind, PackageKind, STONE_HEADER_LEN, STONE_MAGIC, StoneBundle, StoneManifest,
+    StoneMetaReceipt, abi_layer_to_u8, hex_decode_32, hex_encode, short_hex,
 };
 use repo::{
     LoadedRepoIndex, PlannedInstall, REPO_INDEX_SCHEMA, REPOS_CONFIG_OBJ, REPOS_CONFIG_SCHEMA,
     RepoConfig, StoneRepoIndex, best_candidates, compare_versions, contains_ignore_case,
     encode_repo_configs, is_safe_rel_filename, parse_repo_configs, repo_index_obj_name,
-    resolve_install_plan,
+    resolve_install_plan, resolve_makedepends_plan,
 };
+use stonebuild::{StoneBuild, split_shell_words};
 
 const RESET: &str = "\x1b[0m";
 const BOLD_WHITE: &str = "\x1b[1;37m";
@@ -49,10 +54,14 @@ const KEY_PRIV_SUFFIX: &str = "-priv";
 const KEY_PUB_SUFFIX: &str = "-pub";
 const KEY_REVOKED_SUFFIX: &str = "-revoked";
 const META_SUFFIX: &str = "-meta";
-const MAX_FETCH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FETCH_BYTES: usize = 32 * 1024 * 1024;
+const SDK_INSTALL_ROOT: &str = "/ext4/sdk";
+const SRC_WORK_ROOT: &str = "/ext4/src";
+const TCC_MAX_DIRECT_ARGS: usize = 14;
 
 static KEYGEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(not(test))]
 #[cairn::main]
 fn main() -> Result<()> {
     run()
@@ -79,6 +88,7 @@ fn run() -> Result<()> {
         "update" => cmd_update(rest),
         "search" => cmd_search(rest),
         "fetch" => cmd_fetch(rest),
+        "build" => cmd_build(rest),
         "pack" => cmd_pack(rest),
         "add" | "install" => cmd_install(rest),
         "upgrade" => cmd_upgrade(rest),
@@ -111,11 +121,13 @@ fn print_help() {
     println!("  stone repo list                         List configured repositories & cache state");
     println!("  stone update [repo] [--insecure]        Sync & Ed25519-verify repo index.stone");
     println!("  stone search [query]                    Search cached verified repo indexes");
-    println!("  stone install <pkg|file.stone> [--yes] [--seal] [--insecure]");
-    println!("                                          Install local bundle or resolve repo deps");
+    println!("  stone install <pkg|file.stone> [--yes] [--seal] [--insecure] [--no-build]");
+    println!("                                          Install binary, SDK, or build -src from source");
+    println!("  stone build <dir> [--yes] [--seal] [--insecure]");
+    println!("                                          Compile & install a directory with STONEBUILD");
     println!("  stone upgrade [pkg] [--yes] [--seal] [--insecure]");
     println!("                                          Atomically upgrade installed stones");
-    println!("  stone fetch <http|https://...> [name]   Download a .stone bundle into cairn-store");
+    println!("  stone fetch <url | pkg-src> [name]      Download .stone bundle or unpack -src tree");
     println!("  stone pack <name> <ver> <src> [out]     Pack & sign ELF/data into .stone bundle");
     println!("        [--key <k>] [--caps <c>] [--desc <d>] [--entry <e>] [--depends <a,b>]");
     println!("  stone add <bundle> [--seal]             Verify, snapshot, install a .stone bundle");
@@ -206,9 +218,51 @@ fn find_store_obj(name: &str) -> Result<Option<StoreObjectInfo>> {
 }
 
 #[forbid(unsafe_code)]
+fn read_fs_streaming(path: &str) -> Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    let chunk_size = fs::max_transfer_size().max(4096);
+    let mut chunk = vec![0u8; chunk_size];
+    let mut out = Vec::new();
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > MAX_FETCH_BYTES {
+            return Err(Error::msg("file exceeds maximum 32 MiB bundle limit"));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(out)
+}
+
+#[forbid(unsafe_code)]
+fn ensure_dir_all(path: &str) -> Result<()> {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        return Ok(());
+    }
+    let mut cur = String::new();
+    for part in trimmed.split('/') {
+        if part.is_empty() {
+            continue;
+        }
+        cur.push('/');
+        cur.push_str(part);
+        if cur == "/ext4" || cur == "/host" || cur == "/boot" || cur == "/tmp" {
+            continue;
+        }
+        if !fs::exists(&cur) {
+            let _ = fs::create_dir(&cur);
+        }
+    }
+    Ok(())
+}
+
+#[forbid(unsafe_code)]
 fn read_source(src: &str) -> Result<Vec<u8>> {
     if src.starts_with('/') {
-        fs::read(src)
+        read_fs_streaming(src)
     } else {
         store::get(src)
     }
@@ -883,7 +937,7 @@ fn fetch_from_repo(
         http_get(&full_url, insecure, cmd_label)
     } else if repo.source.starts_with('/') {
         let full_path = format!("{base}/{rel_file}");
-        fs::read(&full_path).map_err(|e| {
+        read_fs_streaming(&full_path).map_err(|e| {
             Error::exit_with(
                 1,
                 format!(
@@ -924,11 +978,22 @@ fn cmd_fetch(args: &[String]) -> Result<()> {
     if positional.is_empty() || positional.len() > 2 {
         return Err(Error::exit_with(
             1,
-            "usage: stone fetch [--insecure] <http://...|https://...> [name]",
+            "usage: stone fetch [--insecure] <http://...|https://...|pkg-src> [name]",
         ));
     }
 
-    let raw_url = positional[0];
+    let raw_target = positional[0];
+    if !raw_target.starts_with("http://") && !raw_target.starts_with("https://") {
+        if positional.len() > 1 {
+            return Err(Error::exit_with(
+                1,
+                "usage: stone fetch <pkg-src> [--insecure]",
+            ));
+        }
+        return install_from_repo(raw_target, true, false, insecure, true);
+    }
+
+    let raw_url = raw_target;
     let url = parse_fetch_url(raw_url).map_err(|msg| {
         Error::exit_with(
             1,
@@ -1178,6 +1243,9 @@ fn cmd_pack(args: &[String]) -> Result<()> {
         description: String::from(description),
         entry,
         depends,
+        kind: PackageKind::Bin,
+        makedepends: Vec::new(),
+        tags: Vec::new(),
     };
 
     let bundle_bytes = StoneBundle::pack(&manifest, layer_u8, 0, &payload, &seed)
@@ -1222,6 +1290,65 @@ fn cmd_pack(args: &[String]) -> Result<()> {
 }
 
 #[forbid(unsafe_code)]
+fn apply_custom_tags(obj_name: &str, custom: &[(String, String)]) -> Result<()> {
+    for (k, v) in custom {
+        if matches!(k.as_str(), "owner" | "sha256" | "pkg" | "version") {
+            continue;
+        }
+        let _ = store::tag(obj_name, k, None);
+        match store::tag(obj_name, k, Some(v)) {
+            Ok(()) => {}
+            Err(Error::Errno(errno::ERR_PERM)) if is_sys_managed_tag(k) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[forbid(unsafe_code)]
+fn write_sealed_blob(
+    blob_obj: &str,
+    payload: &[u8],
+    pkg_name: &str,
+    version: &str,
+    layer: &str,
+    digest_hex: &str,
+    pubkey_hex: &str,
+) -> Result<()> {
+    if let Some(existing_blob) = find_store_obj(blob_obj)? {
+        let existing_bytes = store::get(blob_obj)?;
+        let existing_hash = sha256(&existing_bytes);
+        let payload_hash = sha256(payload);
+        if !ct_eq(&existing_hash, &payload_hash) {
+            return Err(Error::msg(
+                "sealed content blob already exists for this version with different payload",
+            ));
+        }
+        if !existing_blob.sealed {
+            store::seal(blob_obj)?;
+        }
+        return Ok(());
+    }
+    store::put(blob_obj, payload)?;
+    set_tags(
+        blob_obj,
+        &[
+            ("owner", "stone"),
+            ("kind", "blob"),
+            ("role", "stone"),
+            ("pkg", pkg_name),
+            ("version", version),
+            ("layer", layer),
+            ("sha256", digest_hex),
+            ("signed_by", pubkey_hex),
+        ],
+        false,
+    )?;
+    store::seal(blob_obj)?;
+    Ok(())
+}
+
+#[forbid(unsafe_code)]
 fn install_verified_bundle(
     raw_bundle: &[u8],
     bundle: &StoneBundle<'_>,
@@ -1232,39 +1359,175 @@ fn install_verified_bundle(
     pubkey_hex: &str,
     seal_active: bool,
 ) -> Result<()> {
-    // 1. Store and permanently seal the immutable versioned content blob (`<pkg>@<version>`).
-    if let Some(existing_blob) = find_store_obj(blob_obj)? {
-        let existing_bytes = store::get(blob_obj)?;
-        let existing_hash = sha256(&existing_bytes);
-        let payload_hash = sha256(bundle.payload);
-        if !ct_eq(&existing_hash, &payload_hash) {
-            return Err(Error::msg(
-                "sealed content blob already exists for this version with different payload",
-            ));
+    let prefix_len = STONE_HEADER_LEN + (bundle.manifest_len as usize);
+
+    // SDK bundle: unpack headers, static libs, and linker script into /ext4/sdk and register
+    // `<pkg>` (`kind=sdk`) + `<pkg>-meta` in cairn-store.
+    if bundle.manifest.kind == PackageKind::Sdk {
+        let entries = bundle
+            .parse_entries()
+            .map_err(|msg| Error::msg(msg))?;
+        ensure_dir_all(SDK_INSTALL_ROOT)?;
+        let mut manifest_list = String::new();
+        for entry in &entries {
+            let dest = format!("{SDK_INSTALL_ROOT}/{}", entry.name);
+            if let Some((parent, _)) = dest.rsplit_once('/') {
+                ensure_dir_all(parent)?;
+            }
+            fs::write(&dest, entry.data)?;
+            manifest_list.push_str(&dest);
+            manifest_list.push('\n');
         }
-        if !existing_blob.sealed {
-            store::seal(blob_obj)?;
-        }
-    } else {
-        store::put(blob_obj, bundle.payload)?;
+        let sdk_existed = find_store_obj(bin_obj)?.is_some();
+        store::put(bin_obj, manifest_list.as_bytes())?;
         set_tags(
-            blob_obj,
+            bin_obj,
             &[
                 ("owner", "stone"),
-                ("kind", "blob"),
-                ("role", "stone"),
+                ("kind", "sdk"),
                 ("pkg", &bundle.manifest.name),
                 ("version", &bundle.manifest.version),
                 ("layer", bundle.layer_str()),
+                ("sdk_root", SDK_INSTALL_ROOT),
                 ("sha256", digest_hex),
                 ("signed_by", pubkey_hex),
             ],
-            false,
+            sdk_existed,
         )?;
-        store::seal(blob_obj)?;
+        apply_custom_tags(bin_obj, &bundle.manifest.tags)?;
+
+        let meta_existed = find_store_obj(meta_obj)?.is_some();
+        store::put(meta_obj, &raw_bundle[..prefix_len])?;
+        set_tags(
+            meta_obj,
+            &[
+                ("owner", "stone"),
+                ("kind", "pkg"),
+                ("role", "meta"),
+                ("pkg", &bundle.manifest.name),
+                ("version", &bundle.manifest.version),
+                ("multi", "1"),
+                ("pkg_kind", "sdk"),
+            ],
+            meta_existed,
+        )?;
+        if seal_active {
+            store::seal(meta_obj)?;
+            store::seal(bin_obj)?;
+        }
+        return Ok(());
     }
 
-    // 2. Write the active executable binary `<pkg>` (unsealed by default so upgrades and `stone rm` work cleanly).
+    // Multi-object binary bundle (e.g. `doom.stone` containing `doom` + `DOOM.wad`).
+    if bundle.is_multi_object() {
+        let entries = bundle
+            .parse_entries()
+            .map_err(|msg| Error::msg(msg))?;
+        let primary_bin = entries
+            .iter()
+            .find(|e| e.kind == MultiEntryKind::Bin)
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|e| e.name == bundle.manifest.entry || e.name == bundle.manifest.name)
+            })
+            .ok_or_else(|| Error::msg("multi-object bin bundle missing primary binary entry"))?;
+
+        let bin_digest_hex = hex_encode(&sha256(primary_bin.data));
+        write_sealed_blob(
+            blob_obj,
+            primary_bin.data,
+            &bundle.manifest.name,
+            &bundle.manifest.version,
+            bundle.layer_str(),
+            &bin_digest_hex,
+            pubkey_hex,
+        )?;
+
+        let bin_existed = find_store_obj(bin_obj)?.is_some();
+        store::put(bin_obj, primary_bin.data)?;
+        set_tags(
+            bin_obj,
+            &[
+                ("owner", "stone"),
+                ("kind", "bin"),
+                ("pkg", &bundle.manifest.name),
+                ("version", &bundle.manifest.version),
+                ("layer", bundle.layer_str()),
+                ("blob", blob_obj),
+                ("sha256", &bin_digest_hex),
+                ("signed_by", pubkey_hex),
+            ],
+            bin_existed,
+        )?;
+        apply_custom_tags(bin_obj, &bundle.manifest.tags)?;
+
+        let mut asset_names: Vec<&str> = Vec::new();
+        for entry in &entries {
+            if entry.kind == MultiEntryKind::Bin && entry.name == primary_bin.name {
+                continue;
+            }
+            let asset_existed = find_store_obj(entry.name)?.is_some();
+            store::put(entry.name, entry.data)?;
+            set_tags(
+                entry.name,
+                &[
+                    ("owner", "stone"),
+                    ("kind", "data"),
+                    ("role", "asset"),
+                    ("pkg", &bundle.manifest.name),
+                    ("version", &bundle.manifest.version),
+                    ("signed_by", pubkey_hex),
+                ],
+                asset_existed,
+            )?;
+            let owned_entry_tags: Vec<(String, String)> = entry
+                .tags
+                .iter()
+                .map(|(k, v)| (String::from(*k), String::from(*v)))
+                .collect();
+            apply_custom_tags(entry.name, &owned_entry_tags)?;
+            if seal_active {
+                store::seal(entry.name)?;
+            }
+            asset_names.push(entry.name);
+        }
+
+        let assets_joined = asset_names.join(",");
+        let meta_existed = find_store_obj(meta_obj)?.is_some();
+        store::put(meta_obj, &raw_bundle[..prefix_len])?;
+        let mut meta_tags: Vec<(&str, &str)> = vec![
+            ("owner", "stone"),
+            ("kind", "pkg"),
+            ("role", "meta"),
+            ("pkg", &bundle.manifest.name),
+            ("version", &bundle.manifest.version),
+            ("blob", blob_obj),
+            ("multi", "1"),
+        ];
+        if !assets_joined.is_empty() {
+            meta_tags.push(("assets", &assets_joined));
+        }
+        set_tags(meta_obj, &meta_tags, meta_existed)?;
+
+        if seal_active {
+            store::seal(meta_obj)?;
+            store::seal(bin_obj)?;
+        }
+        return Ok(());
+    }
+
+    // Legacy / single-object binary bundle: 100% backwards compatible.
+    write_sealed_blob(
+        blob_obj,
+        bundle.payload,
+        &bundle.manifest.name,
+        &bundle.manifest.version,
+        bundle.layer_str(),
+        digest_hex,
+        pubkey_hex,
+    )?;
+
     let bin_existed = find_store_obj(bin_obj)?.is_some();
     store::put(bin_obj, bundle.payload)?;
     set_tags(
@@ -1281,9 +1544,8 @@ fn install_verified_bundle(
         ],
         bin_existed,
     )?;
+    apply_custom_tags(bin_obj, &bundle.manifest.tags)?;
 
-    // 3. Write the active signed metadata receipt `<pkg>-meta`.
-    let prefix_len = STONE_HEADER_LEN + (bundle.manifest_len as usize);
     let meta_existed = find_store_obj(meta_obj)?.is_some();
     store::put(meta_obj, &raw_bundle[..prefix_len])?;
     set_tags(
@@ -1299,7 +1561,6 @@ fn install_verified_bundle(
         meta_existed,
     )?;
 
-    // 4. Only seal the active pointer/binary + metadata if `--seal` was explicitly requested.
     if seal_active {
         store::seal(meta_obj)?;
         store::seal(bin_obj)?;
@@ -1420,12 +1681,16 @@ fn load_verified_cached_indexes(trusted: &[TrustedKey]) -> Result<Vec<LoadedRepo
 
 #[forbid(unsafe_code)]
 fn load_installed_packages() -> Result<BTreeMap<String, String>> {
-    let objs = store::query(Some("kind=bin"))?;
     let mut map = BTreeMap::new();
-    for obj in &objs {
-        let pkg = tag_val(obj, "pkg").unwrap_or(obj.name.as_str());
-        let ver = tag_val(obj, "version").unwrap_or("0.0.0");
-        map.insert(String::from(pkg), String::from(ver));
+    for filter in ["kind=bin", "kind=sdk"] {
+        let Ok(objs) = store::query(Some(filter)) else {
+            continue;
+        };
+        for obj in &objs {
+            let pkg = tag_val(obj, "pkg").unwrap_or(obj.name.as_str());
+            let ver = tag_val(obj, "version").unwrap_or("0.0.0");
+            map.insert(String::from(pkg), String::from(ver));
+        }
     }
     Ok(map)
 }
@@ -1894,13 +2159,18 @@ fn cmd_search(args: &[String]) -> Result<()> {
                 }
                 None => format!("{DIM_GRAY}{:<22}{RESET}", "available"),
             };
+            let kind_prefix = match entry.kind.as_str() {
+                "src" => "[src] ",
+                "sdk" => "[sdk] ",
+                _ => "",
+            };
             let desc = if entry.desc.is_empty() {
                 "-"
             } else {
                 entry.desc.as_str()
             };
             println!(
-                "{DIM_GRAY}{:<12}{RESET} {BOLD_CYAN}{:<16}{RESET} {:<10} {:<8} {:>7}  {} {}",
+                "{DIM_GRAY}{:<12}{RESET} {BOLD_CYAN}{:<16}{RESET} {:<10} {:<8} {:>7}  {} {kind_prefix}{}",
                 lr.repo.name,
                 entry.pkg,
                 entry.version,
@@ -1942,6 +2212,7 @@ fn cmd_install(args: &[String]) -> Result<()> {
     let mut seal_active = false;
     let mut assume_yes = false;
     let mut insecure = false;
+    let mut no_build = false;
 
     for arg in args {
         match arg.as_str() {
@@ -1949,6 +2220,7 @@ fn cmd_install(args: &[String]) -> Result<()> {
             "--no-seal" => seal_active = false,
             "--yes" | "-y" => assume_yes = true,
             "--insecure" | "-k" => insecure = true,
+            "--no-build" => no_build = true,
             other if other.starts_with('-') => {
                 return Err(Error::exit_with(
                     1,
@@ -1959,7 +2231,7 @@ fn cmd_install(args: &[String]) -> Result<()> {
                 if target_arg.is_some() {
                     return Err(Error::exit_with(
                         1,
-                        "usage: stone install <pkg_or_file.stone> [--yes] [--seal] [--insecure]",
+                        "usage: stone install <pkg_or_file.stone> [--yes] [--seal] [--insecure] [--no-build]",
                     ));
                 }
                 target_arg = Some(other);
@@ -1970,15 +2242,15 @@ fn cmd_install(args: &[String]) -> Result<()> {
     let Some(target) = target_arg else {
         return Err(Error::exit_with(
             1,
-            "usage: stone install <pkg_or_file.stone> [--yes] [--seal] [--insecure]",
+            "usage: stone install <pkg_or_file.stone> [--yes] [--seal] [--insecure] [--no-build]",
         ));
     };
 
     if target.ends_with(".stone") || target.starts_with('/') || is_store_bundle_object(target)? {
-        return install_direct_bundle(target, seal_active);
+        return install_direct_bundle(target, assume_yes, seal_active, insecure, no_build);
     }
 
-    install_from_repo(target, assume_yes, seal_active, insecure)
+    install_from_repo(target, assume_yes, seal_active, insecure, no_build)
 }
 
 struct AppliedSummary {
@@ -2160,6 +2432,7 @@ fn install_from_repo(
     assume_yes: bool,
     seal_active: bool,
     insecure: bool,
+    no_build: bool,
 ) -> Result<()> {
     validate_ident("package name", pkg_name)?;
 
@@ -2184,6 +2457,22 @@ fn install_from_repo(
     }
 
     let candidates = best_candidates(&loaded, current_arch());
+
+    // Paru-style `-src` source package workflow!
+    if let Some(cand) = candidates.get(pkg_name)
+        && cand.entry.kind == "src"
+    {
+        return install_src_from_candidate(
+            cand,
+            &trusted,
+            &candidates,
+            assume_yes,
+            seal_active,
+            insecure,
+            no_build,
+        );
+    }
+
     let installed = load_installed_packages()?;
 
     let plan = resolve_install_plan(&[pkg_name], &candidates, &installed).map_err(|msg| {
@@ -2237,6 +2526,524 @@ fn install_from_repo(
         seal_active,
         insecure,
     )
+}
+
+#[forbid(unsafe_code)]
+fn install_src_from_candidate(
+    cand: &repo::RepoCandidate,
+    trusted: &[TrustedKey],
+    candidates: &BTreeMap<String, repo::RepoCandidate>,
+    assume_yes: bool,
+    seal_active: bool,
+    insecure: bool,
+    no_build: bool,
+) -> Result<()> {
+    let entry = &cand.entry;
+    let repo = &cand.repo;
+    let trusted_pubkeys: Vec<[u8; 32]> = trusted.iter().map(|k| k.pubkey).collect();
+
+    println!(
+        "{BOLD_CYAN}stone:{RESET} fetching source package {BOLD_WHITE}{}{RESET} v{} ({}) from '{}'...",
+        entry.pkg,
+        entry.version,
+        format_human_size(entry.size),
+        repo.name
+    );
+
+    let raw = fetch_from_repo(repo, &entry.file, insecure, "stone install")?;
+    if raw.len() as u64 != entry.size {
+        return Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}stone install:{RESET} size mismatch for '{}' (expected {}, got {})",
+                entry.file,
+                entry.size,
+                raw.len()
+            ),
+        ));
+    }
+    let file_digest = sha256(&raw);
+    if !ct_eq(&file_digest, &entry.sha256) {
+        return Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}stone install:{RESET} SHA-256 mismatch for '{}' against signed index",
+                entry.file
+            ),
+        ));
+    }
+
+    let bundle = StoneBundle::parse(&raw).map_err(|msg| {
+        Error::exit_with(
+            1,
+            format!("{BOLD_RED}stone install:{RESET} invalid STN1 bundle '{}': {msg}", entry.file),
+        )
+    })?;
+    if let Err(msg) = bundle.verify(&trusted_pubkeys) {
+        return Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}stone install:{RESET} cryptographic verification FAILED for '{}': {msg}",
+                entry.pkg
+            ),
+        ));
+    }
+
+    let signer_label = find_trusted_key_name(trusted, &bundle.publisher_pubkey).unwrap_or("trusted");
+    println!(
+        "{BOLD_GREEN}stone:{RESET} verified {} v{} (Ed25519 OK via '{signer_label}')",
+        bundle.manifest.name, bundle.manifest.version
+    );
+
+    handle_verified_src_bundle(
+        &bundle,
+        Some((trusted, candidates)),
+        assume_yes,
+        seal_active,
+        insecure,
+        no_build,
+    )
+}
+
+#[forbid(unsafe_code)]
+fn unpack_src_bundle(bundle: &StoneBundle<'_>) -> Result<String> {
+    let entries = bundle.parse_entries().map_err(|msg| {
+        Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}stone:{RESET} source bundle '{}' has invalid STM1 payload: {msg}",
+                bundle.manifest.name
+            ),
+        )
+    })?;
+
+    let base_name = bundle
+        .manifest
+        .name
+        .strip_suffix("-src")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&bundle.manifest.name);
+    let work_dir = format!("{SRC_WORK_ROOT}/{base_name}");
+    ensure_dir_all(&work_dir)?;
+
+    for entry in &entries {
+        let dest = format!("{work_dir}/{}", entry.name);
+        if let Some((parent, _)) = dest.rsplit_once('/') {
+            ensure_dir_all(parent)?;
+        }
+        fs::write(&dest, entry.data).map_err(|e| {
+            Error::exit_with(
+                1,
+                format!("{BOLD_RED}stone:{RESET} failed to extract '{dest}' ({e})"),
+            )
+        })?;
+    }
+
+    println!(
+        "{BOLD_GREEN}stone:{RESET} unpacked {} file(s) -> {BOLD_CYAN}{work_dir}{RESET}",
+        entries.len()
+    );
+    Ok(work_dir)
+}
+
+#[forbid(unsafe_code)]
+fn ensure_makedepends(
+    makedepends: &[String],
+    repo_ctx: Option<(&[TrustedKey], &BTreeMap<String, repo::RepoCandidate>)>,
+    assume_yes: bool,
+    seal_active: bool,
+    insecure: bool,
+) -> Result<()> {
+    if makedepends.is_empty() {
+        return Ok(());
+    }
+    let installed = load_installed_packages()?;
+    let mut missing: Vec<String> = Vec::new();
+    for dep in makedepends {
+        if !installed.contains_key(dep) && find_store_obj(dep)?.is_none() {
+            missing.push(dep.clone());
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    // Resolve & auto-install missing build dependencies from synced repos (paru-style).
+    let (owned_trusted, owned_cands);
+    let (trusted, candidates) = match repo_ctx {
+        Some((t, c)) => (t, c),
+        None => {
+            owned_trusted = load_trusted_keys().unwrap_or_default();
+            let loaded = load_verified_cached_indexes(&owned_trusted)?;
+            owned_cands = best_candidates(&loaded, current_arch());
+            (&owned_trusted[..], &owned_cands)
+        }
+    };
+
+    if candidates.is_empty() {
+        return Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}stone build:{RESET} missing makedepends [{}] and no synced repos configured",
+                missing.join(", ")
+            ),
+        ));
+    }
+
+    let plan = resolve_makedepends_plan(&missing, candidates, &installed).map_err(|msg| {
+        Error::exit_with(
+            1,
+            format!("{BOLD_RED}stone build:{RESET} failed to resolve makedepends: {msg}"),
+        )
+    })?;
+
+    if plan.is_empty() {
+        return Ok(());
+    }
+
+    let total_bytes: u64 = plan.iter().map(|p| p.candidate.entry.size).sum();
+    println!(
+        "{BOLD_WHITE}Installing {} build dependenc(y/ies) ({}):{RESET}",
+        plan.len(),
+        format_human_size(total_bytes)
+    );
+    for (idx, item) in plan.iter().enumerate() {
+        println!(
+            "  {}. {BOLD_CYAN}{:<16}{RESET} v{:<12} {:>7}  [makedep] from {}",
+            idx + 1,
+            item.candidate.entry.pkg,
+            item.candidate.entry.version,
+            format_human_size(item.candidate.entry.size),
+            item.candidate.repo.name
+        );
+    }
+
+    if !confirm_proceed("Install missing makedepends?", assume_yes)? {
+        return Err(Error::exit_with(
+            1,
+            format!("{YELLOW}stone build:{RESET} aborted by user"),
+        ));
+    }
+
+    execute_atomic_plan(
+        "stone makedepends",
+        "pre-stone-makedeps",
+        &plan,
+        trusted,
+        seal_active,
+        insecure,
+    )
+}
+
+#[forbid(unsafe_code)]
+fn handle_verified_src_bundle(
+    bundle: &StoneBundle<'_>,
+    repo_ctx: Option<(&[TrustedKey], &BTreeMap<String, repo::RepoCandidate>)>,
+    assume_yes: bool,
+    seal_active: bool,
+    insecure: bool,
+    no_build: bool,
+) -> Result<()> {
+    let work_dir = unpack_src_bundle(bundle)?;
+    if no_build {
+        println!("  next: run 'stone build {work_dir}' to compile and install");
+        return Ok(());
+    }
+
+    // Collect makedepends from bundle manifest first, then merge STONEBUILD makedepends inside build_from_dir.
+    if !bundle.manifest.makedepends.is_empty() {
+        ensure_makedepends(
+            &bundle.manifest.makedepends,
+            repo_ctx,
+            assume_yes,
+            seal_active,
+            insecure,
+        )?;
+    }
+
+    build_from_dir(&work_dir, repo_ctx, assume_yes, seal_active, insecure)
+}
+
+#[forbid(unsafe_code)]
+fn run_tcc_step(work_dir: &str, args: &[String], step_label: &str) -> Result<()> {
+    let mut cmd = process::Command::new("tcc");
+    if args.len() > TCC_MAX_DIRECT_ARGS {
+        // TinyCC natively supports `@listfile` response files, cleanly bypassing Cairn's
+        // 16-argument launch limit for multi-file links like DOOM.
+        let rsp_path = format!("{}/build/tcc.rsp", work_dir.trim_end_matches('/'));
+        let mut rsp_body = String::new();
+        for a in args {
+            rsp_body.push_str(a);
+            rsp_body.push('\n');
+        }
+        fs::write(&rsp_path, rsp_body.as_bytes()).map_err(|e| {
+            Error::exit_with(
+                1,
+                format!("{BOLD_RED}stone build:{RESET} failed to write '{rsp_path}' ({e})"),
+            )
+        })?;
+        cmd.arg(format!("@{rsp_path}"));
+    } else {
+        cmd.args(args);
+    }
+
+    let out = cmd.output().map_err(|e| {
+        Error::exit_with(
+            1,
+            format!("{BOLD_RED}stone build:{RESET} failed to spawn tcc ({step_label}): {e}"),
+        )
+    })?;
+    if out.status != 0 {
+        let stderr_text = String::from_utf8_lossy(&out.stdout);
+        if !stderr_text.trim().is_empty() {
+            println!("{stderr_text}");
+        }
+        return Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}stone build:{RESET} tcc failed during {step_label} (exit status {})",
+                out.status
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[forbid(unsafe_code)]
+fn build_from_dir(
+    dir: &str,
+    repo_ctx: Option<(&[TrustedKey], &BTreeMap<String, repo::RepoCandidate>)>,
+    assume_yes: bool,
+    seal_active: bool,
+    insecure: bool,
+) -> Result<()> {
+    let work_dir = dir.trim_end_matches('/');
+    let sb_path = format!("{work_dir}/STONEBUILD");
+    let raw_sb = fs::read_to_string(&sb_path).map_err(|e| {
+        Error::exit_with(
+            1,
+            format!("{BOLD_RED}stone build:{RESET} failed to read '{sb_path}' ({e})"),
+        )
+    })?;
+
+    let sb = StoneBuild::parse(&raw_sb).map_err(|msg| {
+        Error::exit_with(
+            1,
+            format!("{BOLD_RED}stone build:{RESET} invalid '{sb_path}': {msg}"),
+        )
+    })?;
+    validate_ident("package name", &sb.pkgname)?;
+    validate_ident("version", &sb.pkgver)?;
+
+    // Merge makedepends + depends and auto-install any missing build/runtime prerequisites.
+    let mut all_deps = sb.makedepends.clone();
+    for d in &sb.depends {
+        if !all_deps.contains(d) {
+            all_deps.push(d.clone());
+        }
+    }
+    ensure_makedepends(&all_deps, repo_ctx, assume_yes, seal_active, insecure)?;
+
+    println!(
+        "{BOLD_CYAN}stone build:{RESET} building {BOLD_WHITE}{}{RESET} v{} in {work_dir}...",
+        sb.pkgname, sb.pkgver
+    );
+
+    let out_elf = if let Some(ref custom_cmd) = sb.build_cmd {
+        let parts = split_shell_words(custom_cmd);
+        let Some(prog) = parts.first() else {
+            return Err(Error::exit_with(
+                1,
+                format!("{BOLD_RED}stone build:{RESET} empty build_cmd in '{sb_path}'"),
+            ));
+        };
+        ensure_dir_all(&format!("{work_dir}/build"))?;
+        let mut cmd = process::Command::new(prog);
+        cmd.args(&parts[1..]);
+        let out = cmd.output().map_err(|e| {
+            Error::exit_with(
+                1,
+                format!("{BOLD_RED}stone build:{RESET} failed to spawn '{prog}': {e}"),
+            )
+        })?;
+        if out.status != 0 {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if !text.trim().is_empty() {
+                println!("{text}");
+            }
+            return Err(Error::exit_with(
+                1,
+                format!(
+                    "{BOLD_RED}stone build:{RESET} build_cmd '{prog}' failed (status {})",
+                    out.status
+                ),
+            ));
+        }
+        if sb.bin_output.starts_with('/') {
+            sb.bin_output.clone()
+        } else {
+            format!("{work_dir}/{}", sb.bin_output)
+        }
+    } else {
+        let plan = sb
+            .resolve_build_plan(work_dir, SDK_INSTALL_ROOT)
+            .map_err(|msg| {
+                Error::exit_with(1, format!("{BOLD_RED}stone build:{RESET} {msg}"))
+            })?;
+        ensure_dir_all(&plan.obj_dir)?;
+        let total = plan.compile_steps.len();
+        for (idx, step) in plan.compile_steps.iter().enumerate() {
+            println!(
+                "  {DIM_GRAY}[{}/{}]{RESET} cc {}",
+                idx + 1,
+                total,
+                step.src_path
+            );
+            run_tcc_step(work_dir, &step.args, &step.src_path)?;
+        }
+        println!("  {BOLD_CYAN}[link]{RESET} {}", plan.out_elf);
+        run_tcc_step(work_dir, &plan.link_args, "link")?;
+        plan.out_elf
+    };
+
+    let elf_bytes = read_fs_streaming(&out_elf).map_err(|e| {
+        Error::exit_with(
+            1,
+            format!("{BOLD_RED}stone build:{RESET} failed to read built ELF '{out_elf}' ({e})"),
+        )
+    })?;
+    let detected_layer = cairn_abi_layer(&elf_bytes).as_str();
+    let elf_digest_hex = hex_encode(&sha256(&elf_bytes));
+
+    let snap_label = create_unique_snapshot(&format!("pre-stone-build-{}", sb.pkgname)).map_err(|e| {
+        Error::exit_with(
+            1,
+            format!("{BOLD_RED}stone build:{RESET} failed to create pre-install snapshot ({e})"),
+        )
+    })?;
+
+    let install_res: Result<Vec<String>> = (|| {
+        let bin_obj = &sb.bin_name;
+        let bin_existed = find_store_obj(bin_obj)?.is_some();
+        store::put(bin_obj, &elf_bytes)?;
+        set_tags(
+            bin_obj,
+            &[
+                ("owner", "stone"),
+                ("kind", "bin"),
+                ("pkg", &sb.pkgname),
+                ("version", &sb.pkgver),
+                ("layer", detected_layer),
+                ("sha256", &elf_digest_hex),
+                ("source", "stonebuild"),
+            ],
+            bin_existed,
+        )?;
+        apply_custom_tags(bin_obj, &sb.tags)?;
+        if seal_active {
+            store::seal(bin_obj)?;
+        }
+
+        let mut installed_assets = Vec::new();
+        for asset in &sb.assets {
+            let asset_src = if asset.src.starts_with('/') {
+                asset.src.clone()
+            } else {
+                format!("{work_dir}/{}", asset.src)
+            };
+            if !fs::exists(&asset_src) {
+                continue;
+            }
+            let asset_bytes = read_fs_streaming(&asset_src)?;
+            let asset_existed = find_store_obj(&asset.dest)?.is_some();
+            store::put(&asset.dest, &asset_bytes)?;
+            set_tags(
+                &asset.dest,
+                &[
+                    ("owner", "stone"),
+                    ("kind", "data"),
+                    ("role", "asset"),
+                    ("pkg", &sb.pkgname),
+                    ("version", &sb.pkgver),
+                ],
+                asset_existed,
+            )?;
+            apply_custom_tags(&asset.dest, &asset.tags)?;
+            if seal_active {
+                store::seal(&asset.dest)?;
+            }
+            installed_assets.push(asset.dest.clone());
+        }
+        Ok(installed_assets)
+    })();
+
+    match install_res {
+        Ok(assets) => {
+            println!(
+                "{BOLD_GREEN}stone build:{RESET} installed {BOLD_WHITE}{}{RESET} v{} -> {} ({}, {}, snapshot: '{snap_label}')",
+                sb.pkgname,
+                sb.pkgver,
+                sb.bin_name,
+                detected_layer,
+                format_human_size(elf_bytes.len() as u64)
+            );
+            if !assets.is_empty() {
+                println!("  assets:    {}", assets.join(", "));
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let rb_note = match store::rollback(&snap_label) {
+                Ok(()) => format!("atomically rolled back cairn-store to '{snap_label}'"),
+                Err(rb_err) => format!("rollback to '{snap_label}' failed ({rb_err})"),
+            };
+            Err(Error::exit_with(
+                1,
+                format!("{BOLD_RED}stone build:{RESET} install failed ({err}); {rb_note}"),
+            ))
+        }
+    }
+}
+
+#[forbid(unsafe_code)]
+fn cmd_build(args: &[String]) -> Result<()> {
+    let mut dir_arg: Option<&str> = None;
+    let mut seal_active = false;
+    let mut assume_yes = false;
+    let mut insecure = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--seal" => seal_active = true,
+            "--no-seal" => seal_active = false,
+            "--yes" | "-y" => assume_yes = true,
+            "--insecure" | "-k" => insecure = true,
+            other if other.starts_with('-') => {
+                return Err(Error::exit_with(
+                    1,
+                    format!("{BOLD_RED}stone build:{RESET} unknown option '{other}'"),
+                ));
+            }
+            other => {
+                if dir_arg.is_some() {
+                    return Err(Error::exit_with(
+                        1,
+                        "usage: stone build <dir> [--yes] [--seal] [--insecure]",
+                    ));
+                }
+                dir_arg = Some(other);
+            }
+        }
+    }
+
+    let Some(dir) = dir_arg else {
+        return Err(Error::exit_with(
+            1,
+            "usage: stone build <dir> [--yes] [--seal] [--insecure]",
+        ));
+    };
+
+    build_from_dir(dir, None, assume_yes, seal_active, insecure)
 }
 
 #[forbid(unsafe_code)]
@@ -2379,7 +3186,13 @@ fn cmd_upgrade(args: &[String]) -> Result<()> {
 }
 
 #[forbid(unsafe_code)]
-fn install_direct_bundle(bundle_name: &str, seal_active: bool) -> Result<()> {
+fn install_direct_bundle(
+    bundle_name: &str,
+    assume_yes: bool,
+    seal_active: bool,
+    insecure: bool,
+    no_build: bool,
+) -> Result<()> {
 
     let raw = read_source(bundle_name).map_err(|e| {
         Error::exit_with(
@@ -2419,6 +3232,22 @@ fn install_direct_bundle(bundle_name: &str, seal_active: bool) -> Result<()> {
     }
 
     let signer_label = find_trusted_key_name(&trusted, &bundle.publisher_pubkey).unwrap_or("trusted");
+
+    if bundle.manifest.kind == PackageKind::Src {
+        println!(
+            "{BOLD_GREEN}stone add:{RESET} verified source bundle {BOLD_WHITE}{}{RESET} v{} (Ed25519 OK via '{signer_label}')",
+            bundle.manifest.name, bundle.manifest.version
+        );
+        return handle_verified_src_bundle(
+            &bundle,
+            None,
+            assume_yes,
+            seal_active,
+            insecure,
+            no_build,
+        );
+    }
+
     let pkg_name = &bundle.manifest.name;
 
     // Check optional `depends=foo,bar` prerequisites before taking snapshots or mutating store.
@@ -2523,15 +3352,18 @@ fn cmd_ls(args: &[String]) -> Result<()> {
         }
     }
 
-    let filter = if show_all {
-        "pkg"
+    let mut objs = if show_all {
+        store::query(Some("pkg"))?
     } else if show_bundles {
-        "role=bundle"
+        store::query(Some("role=bundle"))?
     } else {
-        "kind=bin"
+        let mut combined = store::query(Some("kind=bin"))?;
+        if let Ok(sdks) = store::query(Some("kind=sdk")) {
+            combined.extend(sdks);
+        }
+        combined
     };
-
-    let objs = store::query(Some(filter))?;
+    objs.sort_by(|a, b| a.name.cmp(&b.name));
 
     println!(
         "{BOLD_WHITE}{:<18} {:<10} {:<10} {:<7} {:>8}  {}{RESET}",
@@ -2692,12 +3524,25 @@ fn print_bundle_info(
 
     println!("{BOLD_WHITE}Stone:{RESET}       {BOLD_CYAN}{}{RESET} v{}", bundle.manifest.name, bundle.manifest.version);
     println!("{BOLD_WHITE}Object:{RESET}      {source_name}");
+    println!("{BOLD_WHITE}Kind:{RESET}        {}", bundle.manifest.kind.as_str());
     println!("{BOLD_WHITE}Arch:{RESET}        {}", if bundle.manifest.arch.is_empty() { "-" } else { &bundle.manifest.arch });
     println!("{BOLD_WHITE}ABI Layer:{RESET}   {} {DIM_GRAY}(ELF probe: {detected}){RESET}", bundle.layer_str());
     println!("{BOLD_WHITE}Entry:{RESET}       {}", if bundle.manifest.entry.is_empty() { "-" } else { &bundle.manifest.entry });
     println!("{BOLD_WHITE}Caps:{RESET}        {}", if bundle.manifest.caps.is_empty() { "-" } else { &bundle.manifest.caps });
     if !bundle.manifest.depends.is_empty() {
         println!("{BOLD_WHITE}Depends:{RESET}     {}", bundle.manifest.depends.join(", "));
+    }
+    if !bundle.manifest.makedepends.is_empty() {
+        println!("{BOLD_WHITE}Makedepends:{RESET} {}", bundle.manifest.makedepends.join(", "));
+    }
+    if !bundle.manifest.tags.is_empty() {
+        let tag_list: Vec<String> = bundle
+            .manifest
+            .tags
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        println!("{BOLD_WHITE}Bundle Tags:{RESET} {}", tag_list.join(", "));
     }
     println!("{BOLD_WHITE}Description:{RESET} {}", if bundle.manifest.description.is_empty() { "-" } else { &bundle.manifest.description });
     println!("{BOLD_WHITE}Sealed:{RESET}      {sealed_str}");
@@ -2707,6 +3552,22 @@ fn print_bundle_info(
         bundle.payload.len(),
         bundle.manifest_len
     );
+    if bundle.is_multi_object()
+        && let Ok(entries) = bundle.parse_entries()
+    {
+        println!("{BOLD_WHITE}Objects:{RESET}     {} embedded entry(ies)", entries.len());
+        for e in entries.iter().take(16) {
+            println!(
+                "  - [{}] {} ({})",
+                e.kind.as_str(),
+                e.name,
+                format_human_size(e.data.len() as u64)
+            );
+        }
+        if entries.len() > 16 {
+            println!("  {DIM_GRAY}... (+{} more){RESET}", entries.len() - 16);
+        }
+    }
     println!("{BOLD_WHITE}SHA-256:{RESET}     {}", hex_encode(&bundle.sha256_digest));
     println!("{BOLD_WHITE}Publisher:{RESET}   {}", hex_encode(&bundle.publisher_pubkey));
     println!("{BOLD_WHITE}Signature:{RESET}   {}", format_sig_status(bundle, trusted));
@@ -2778,8 +3639,84 @@ fn cmd_verify(args: &[String]) -> Result<()> {
     let trusted = load_trusted_keys()?;
     let trusted_pubkeys: Vec<[u8; 32]> = trusted.iter().map(|k| k.pubkey).collect();
 
+    // Check installed multi-object / SDK metadata receipt first.
+    if !target.starts_with('/') {
+        let meta_name = meta_obj_name(target);
+        if let Ok(Some(meta_info)) = find_store_obj(&meta_name)
+            && tag_val(&meta_info, "multi") == Some("1")
+        {
+            let prefix = store::get(&meta_name)?;
+            let receipt = StoneMetaReceipt::parse_and_verify(&prefix, &trusted_pubkeys).map_err(|msg| {
+                Error::exit_with(
+                    1,
+                    format!("{BOLD_RED}stone verify:{RESET} FAIL for installed stone '{target}': {msg}"),
+                )
+            })?;
+
+            let mut verified_blob_label: Option<String> = None;
+            if receipt.manifest.kind == PackageKind::Bin {
+                let expected_blob = tag_val(&meta_info, "blob")
+                    .map(String::from)
+                    .unwrap_or_else(|| blob_obj_name(target, &receipt.manifest.version));
+                if let Some(blob_info) = find_store_obj(&expected_blob)? {
+                    if !blob_info.sealed {
+                        return Err(Error::exit_with(
+                            1,
+                            format!(
+                                "{BOLD_RED}stone verify:{RESET} content blob '{expected_blob}' is NOT sealed immutable"
+                            ),
+                        ));
+                    }
+                    let blob_bytes = store::get(&expected_blob)?;
+                    let active_bytes = store::get(target)?;
+                    if !ct_eq(&sha256(&blob_bytes), &sha256(&active_bytes)) {
+                        return Err(Error::exit_with(
+                            1,
+                            format!(
+                                "{BOLD_RED}stone verify:{RESET} active binary '{target}' diverges from sealed blob '{expected_blob}'"
+                            ),
+                        ));
+                    }
+                    verified_blob_label = Some(expected_blob);
+                }
+            }
+
+            if let Some(assets_csv) = tag_val(&meta_info, "assets") {
+                for asset in assets_csv.split(',').filter(|s| !s.is_empty()) {
+                    if find_store_obj(asset)?.is_none() {
+                        return Err(Error::exit_with(
+                            1,
+                            format!(
+                                "{BOLD_RED}stone verify:{RESET} missing bundled asset '{asset}' for '{target}'"
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            let pub_hex = hex_encode(&receipt.publisher_pubkey);
+            let dig_hex = hex_encode(&receipt.sha256_digest);
+            let key_name =
+                find_trusted_key_name(&trusted, &receipt.publisher_pubkey).unwrap_or("trusted");
+            println!(
+                "{BOLD_GREEN}stone verify: OK{RESET} — installed multi-object stone '{target}' ({} v{}, {}, {})",
+                receipt.manifest.name,
+                receipt.manifest.version,
+                receipt.manifest.kind.as_str(),
+                receipt.layer_str()
+            );
+            if let Some(blob_name) = verified_blob_label {
+                println!("  blob:      {BOLD_GREEN}OK{RESET} ({blob_name}, sealed)");
+            }
+            println!("  sha256:    {BOLD_GREEN}OK{RESET} ({dig_hex})");
+            println!("  ed25519:   {BOLD_GREEN}OK{RESET} (valid RFC 8032 signature)");
+            println!("  trust:     {BOLD_GREEN}OK{RESET} (trusted key '{key_name}', {pub_hex})");
+            return Ok(());
+        }
+    }
+
     let (source_desc, bundle_bytes, installed_pkg_and_blob) = if target.starts_with('/') {
-        let bytes = fs::read(target).map_err(|e| {
+        let bytes = read_fs_streaming(target).map_err(|e| {
             Error::exit_with(
                 1,
                 format!("{BOLD_RED}stone verify:{RESET} failed to read '{target}' ({e})"),
@@ -2897,21 +3834,40 @@ fn cmd_rm(args: &[String]) -> Result<()> {
     }
     let name = args[0].as_str();
 
-    let Some(target_obj) = find_store_obj(name)? else {
+    let pkg_tagged = store::query(Some(&format!("pkg={name}"))).unwrap_or_default();
+    let primary_obj = find_store_obj(name)?;
+
+    if primary_obj.is_none() && pkg_tagged.is_empty() {
         return Err(Error::exit_with(
             1,
             format!("{BOLD_RED}stone rm:{RESET} '{name}' not found in cairn-store"),
         ));
-    };
+    }
 
-    if target_obj.sealed {
+    if let Some(ref obj) = primary_obj
+        && obj.sealed
+    {
         return Err(Error::exit_with(
             1,
             format!(
                 "{YELLOW}stone rm:{RESET} '{}' is sealed immutable in cairn-store and cannot be deleted directly; use 'stone rollback pre-stone-{name}' (or 'stone snapshots') to revert",
-                target_obj.name
+                obj.name
             ),
         ));
+    }
+
+    // If removing an installed SDK package, collect its unpacked /ext4/sdk file paths before deleting.
+    let mut sdk_files_to_remove: Vec<String> = Vec::new();
+    if let Some(ref obj) = primary_obj
+        && tag_val(obj, "kind") == Some("sdk")
+        && let Ok(list_text) = store::get_string(&obj.name)
+    {
+        for line in list_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with(SDK_INSTALL_ROOT) {
+                sdk_files_to_remove.push(String::from(trimmed));
+            }
+        }
     }
 
     let snap_label = create_unique_snapshot(&format!("pre-stone-rm-{name}")).map_err(|e| {
@@ -2921,35 +3877,55 @@ fn cmd_rm(args: &[String]) -> Result<()> {
         )
     })?;
 
-    if let Err(err) = store::delete(&target_obj.name) {
-        if err.errno() == Some(errno::ERR_PERM) {
-            return Err(Error::exit_with(
-                1,
-                format!(
-                    "{YELLOW}stone rm:{RESET} '{}' is sealed immutable and cannot be deleted; use 'stone rollback'",
-                    target_obj.name
-                ),
-            ));
-        }
-        return Err(Error::exit_with(
-            1,
-            format!(
-                "{BOLD_RED}stone rm:{RESET} failed to delete '{}' ({err})",
-                target_obj.name
-            ),
-        ));
+    // Collect all unsealed store objects belonging to `pkg=<name>` (binary, assets like DOOM.wad,
+    // metadata receipt `<name>-meta`, etc.). Sealed versioned blobs `<name>@<ver>` are skipped.
+    let mut to_delete: Vec<String> = Vec::new();
+    if let Some(ref obj) = primary_obj
+        && !obj.sealed
+    {
+        to_delete.push(obj.name.clone());
     }
-
+    for obj in &pkg_tagged {
+        if obj.sealed || tag_val(obj, "kind") == Some("blob") {
+            continue;
+        }
+        if !to_delete.iter().any(|n| n == &obj.name) {
+            to_delete.push(obj.name.clone());
+        }
+    }
     let meta_name = meta_obj_name(name);
     if let Ok(Some(meta)) = find_store_obj(&meta_name)
         && !meta.sealed
+        && !to_delete.iter().any(|n| n == &meta_name)
     {
-        let _ = store::delete(&meta_name);
+        to_delete.push(meta_name);
+    }
+
+    let mut removed: Vec<String> = Vec::new();
+    for obj_name in &to_delete {
+        if let Err(err) = store::delete(obj_name) {
+            if err.errno() == Some(errno::ERR_PERM) {
+                continue;
+            }
+            let _ = store::rollback(&snap_label);
+            return Err(Error::exit_with(
+                1,
+                format!(
+                    "{BOLD_RED}stone rm:{RESET} failed to delete '{obj_name}' ({err}); rolled back to '{snap_label}'"
+                ),
+            ));
+        }
+        removed.push(obj_name.clone());
+    }
+
+    for sdk_file in &sdk_files_to_remove {
+        let _ = fs::remove(sdk_file);
     }
 
     println!(
-        "{BOLD_GREEN}stone rm:{RESET} removed '{}' (pre-removal snapshot: '{snap_label}')",
-        target_obj.name
+        "{BOLD_GREEN}stone rm:{RESET} removed {} object(s) [{}] (pre-removal snapshot: '{snap_label}')",
+        removed.len(),
+        removed.join(", ")
     );
     Ok(())
 }
@@ -2990,4 +3966,194 @@ fn cmd_rollback(args: &[String]) -> Result<()> {
     })?;
     println!("{BOLD_GREEN}stone rollback:{RESET} atomically restored cairn-store to snapshot '{BOLD_WHITE}{label}{RESET}'");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bundle::{OwnedMultiEntry, STONE_FLAG_MULTI_OBJECT, encode_multi_payload};
+    use cairn::mock::{MockHost, with_mock_runtime};
+
+    fn seed_trusted_key(seed: &[u8; 32]) {
+        let pk = ed25519_public_key(seed);
+        let pub_obj = key_pub_obj_name("repo");
+        store::put(&pub_obj, &pk).unwrap();
+        set_tags(
+            &pub_obj,
+            &[
+                ("owner", "stone"),
+                ("kind", "key"),
+                ("role", "stone-pub"),
+                ("key", "repo"),
+            ],
+            false,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn mock_multi_object_doom_install_verify_and_rm() {
+        let seed = [0x55u8; 32];
+        let manifest = StoneManifest {
+            name: String::from("doom"),
+            version: String::from("1.10"),
+            arch: String::from("aarch64"),
+            layer: String::from("native"),
+            caps: String::from("stdio,fs,store,gui,audio"),
+            description: String::from("Official id Software DOOM (1993)"),
+            entry: String::from("doom"),
+            depends: Vec::new(),
+            kind: PackageKind::Bin,
+            makedepends: Vec::new(),
+            tags: vec![
+                (String::from("ui"), String::from("gui")),
+                (String::from("label"), String::from("DOOM")),
+                (
+                    String::from("desc"),
+                    String::from("Official id Software DOOM (1993)"),
+                ),
+                (String::from("icon"), String::from("doom")),
+                (String::from("audio"), String::from("play")),
+            ],
+        };
+        let payload = encode_multi_payload(&[
+            OwnedMultiEntry {
+                kind: MultiEntryKind::Bin,
+                name: String::from("doom"),
+                tags: Vec::new(),
+                data: b"\x7fELF-doom-bin".to_vec(),
+            },
+            OwnedMultiEntry {
+                kind: MultiEntryKind::Asset,
+                name: String::from("DOOM.wad"),
+                tags: vec![(String::from("app"), String::from("doom"))],
+                data: b"IWAD-mock-wad".to_vec(),
+            },
+        ])
+        .unwrap();
+        let raw = StoneBundle::pack(&manifest, 0, STONE_FLAG_MULTI_OBJECT, &payload, &seed).unwrap();
+
+        let host = MockHost::new().with_file("/host/doom.stone", &raw);
+        let (_, res) = with_mock_runtime(host, || -> Result<()> {
+            seed_trusted_key(&seed);
+
+            install_direct_bundle("/host/doom.stone", true, false, false, false)?;
+
+            let doom_obj = find_store_obj("doom")?.expect("doom installed");
+            assert_eq!(tag_val(&doom_obj, "ui"), Some("gui"));
+            assert_eq!(tag_val(&doom_obj, "label"), Some("DOOM"));
+            assert_eq!(tag_val(&doom_obj, "icon"), Some("doom"));
+            assert_eq!(tag_val(&doom_obj, "audio"), Some("play"));
+            assert_eq!(tag_val(&doom_obj, "pkg"), Some("doom"));
+            assert_eq!(store::get("doom")?, b"\x7fELF-doom-bin");
+
+            let wad_obj = find_store_obj("DOOM.wad")?.expect("DOOM.wad installed");
+            assert_eq!(tag_val(&wad_obj, "pkg"), Some("doom"));
+            assert_eq!(tag_val(&wad_obj, "app"), Some("doom"));
+            assert_eq!(store::get("DOOM.wad")?, b"IWAD-mock-wad");
+
+            cmd_verify(&[String::from("doom")])?;
+
+            // `stone rm doom` must remove BOTH `doom` and `DOOM.wad` + `doom-meta`.
+            cmd_rm(&[String::from("doom")])?;
+            assert!(find_store_obj("doom")?.is_none());
+            assert!(find_store_obj("DOOM.wad")?.is_none());
+            assert!(find_store_obj("doom-meta")?.is_none());
+            Ok(())
+        });
+        res.expect("multi-object doom lifecycle");
+    }
+
+    #[test]
+    fn mock_sdk_install_and_src_no_build_unpack() {
+        let seed = [0x77u8; 32];
+
+        let sdk_manifest = StoneManifest {
+            name: String::from("cairn-sdk"),
+            version: String::from("0.1.0"),
+            arch: String::from("aarch64"),
+            layer: String::from("native"),
+            caps: String::from("fs,store"),
+            description: String::from("Cairn C SDK"),
+            entry: String::from("cairn-sdk"),
+            depends: Vec::new(),
+            kind: PackageKind::Sdk,
+            makedepends: Vec::new(),
+            tags: Vec::new(),
+        };
+        let sdk_payload = encode_multi_payload(&[
+            OwnedMultiEntry {
+                kind: MultiEntryKind::SdkFile,
+                name: String::from("include/cairn_app.h"),
+                tags: Vec::new(),
+                data: b"/* cairn_app.h */\n".to_vec(),
+            },
+            OwnedMultiEntry {
+                kind: MultiEntryKind::SdkFile,
+                name: String::from("lib/libcairn_c_rt.a"),
+                tags: Vec::new(),
+                data: b"!<arch>\n".to_vec(),
+            },
+        ])
+        .unwrap();
+        let sdk_raw =
+            StoneBundle::pack(&sdk_manifest, 0, STONE_FLAG_MULTI_OBJECT, &sdk_payload, &seed)
+                .unwrap();
+
+        let src_manifest = StoneManifest {
+            name: String::from("hello-src"),
+            version: String::from("0.1.0"),
+            arch: String::from("aarch64"),
+            layer: String::from("native"),
+            caps: String::from("stdio,store"),
+            description: String::from("Hello source package"),
+            entry: String::from("hello-src"),
+            depends: Vec::new(),
+            kind: PackageKind::Src,
+            makedepends: vec![String::from("tcc"), String::from("cairn-sdk")],
+            tags: Vec::new(),
+        };
+        let src_payload = encode_multi_payload(&[
+            OwnedMultiEntry {
+                kind: MultiEntryKind::SrcFile,
+                name: String::from("STONEBUILD"),
+                tags: Vec::new(),
+                data: include_bytes!("../../../ports/hello-src/STONEBUILD").to_vec(),
+            },
+            OwnedMultiEntry {
+                kind: MultiEntryKind::SrcFile,
+                name: String::from("main.c"),
+                tags: Vec::new(),
+                data: include_bytes!("../../../ports/hello-src/main.c").to_vec(),
+            },
+        ])
+        .unwrap();
+        let src_raw =
+            StoneBundle::pack(&src_manifest, 0, STONE_FLAG_MULTI_OBJECT, &src_payload, &seed)
+                .unwrap();
+
+        let host = MockHost::new()
+            .with_file("/host/cairn-sdk.stone", &sdk_raw)
+            .with_file("/host/hello-src.stone", &src_raw);
+        let (_, res) = with_mock_runtime(host, || -> Result<()> {
+            seed_trusted_key(&seed);
+
+            // Install cairn-sdk to /ext4/sdk
+            install_direct_bundle("/host/cairn-sdk.stone", true, false, false, false)?;
+            assert_eq!(
+                fs::read("/ext4/sdk/include/cairn_app.h")?,
+                b"/* cairn_app.h */\n"
+            );
+            assert_eq!(fs::read("/ext4/sdk/lib/libcairn_c_rt.a")?, b"!<arch>\n");
+            let installed = load_installed_packages()?;
+            assert_eq!(installed.get("cairn-sdk").map(String::as_str), Some("0.1.0"));
+
+            // Unpack hello-src with --no-build
+            install_direct_bundle("/host/hello-src.stone", true, false, false, true)?;
+            assert!(fs::exists("/ext4/src/hello/STONEBUILD"));
+            assert!(fs::exists("/ext4/src/hello/main.c"));
+            Ok(())
+        });
+        res.expect("sdk install & src unpack");
+    }
 }

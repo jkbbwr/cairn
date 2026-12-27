@@ -107,6 +107,8 @@ pub struct RepoIndexEntry {
     pub sha256: [u8; 32],
     pub file: String,
     pub depends: Vec<String>,
+    pub kind: String,
+    pub makedepends: Vec<String>,
     pub desc: String,
 }
 
@@ -121,6 +123,8 @@ impl RepoIndexEntry {
         let mut digest: Option<[u8; 32]> = None;
         let mut file: Option<&str> = None;
         let mut depends: Option<Vec<String>> = None;
+        let mut kind: Option<&str> = None;
+        let mut makedepends: Option<Vec<String>> = None;
         let mut desc: Option<&str> = None;
 
         let mut rem = line;
@@ -192,6 +196,28 @@ impl RepoIndexEntry {
                         return Err("duplicate depends field in index entry");
                     }
                 }
+                "kind" => {
+                    if !matches!(v, "bin" | "sdk" | "src") {
+                        return Err("invalid kind in index entry");
+                    }
+                    if kind.replace(v).is_some() {
+                        return Err("duplicate kind field in index entry");
+                    }
+                }
+                "makedepends" => {
+                    let mut list = Vec::new();
+                    if !v.is_empty() {
+                        for dep in v.split(',') {
+                            if dep.is_empty() {
+                                return Err("empty makedepend in index entry");
+                            }
+                            list.push(String::from(dep));
+                        }
+                    }
+                    if makedepends.replace(list).is_some() {
+                        return Err("duplicate makedepends field in index entry");
+                    }
+                }
                 _ => return Err("unknown field in index entry"),
             }
         }
@@ -222,6 +248,8 @@ impl RepoIndexEntry {
             sha256,
             file: String::from(file),
             depends,
+            kind: String::from(kind.unwrap_or("bin")),
+            makedepends: makedepends.unwrap_or_default(),
             desc: String::from(desc),
         })
     }
@@ -532,10 +560,6 @@ pub struct PlannedInstall {
 }
 
 /// Resolve topological dependency install order for `roots`, rejecting cycles and missing packages.
-///
-/// Dependencies that are already installed at a version `>= candidate.version` are skipped.
-/// Root packages that are already installed at `>= candidate.version` are also skipped unless
-/// `force_roots` is set.
 #[forbid(unsafe_code)]
 pub fn resolve_install_plan(
     roots: &[&str],
@@ -556,6 +580,29 @@ pub fn resolve_install_plan(
             &mut visited,
             &mut plan,
         )?;
+    }
+    Ok(plan)
+}
+
+/// Resolve missing `makedepends` (e.g. `tcc`, `cairn-sdk`) for a source build in topological order.
+/// Dependencies already present in `installed` (at any version) are skipped.
+#[forbid(unsafe_code)]
+pub fn resolve_makedepends_plan(
+    makedepends: &[String],
+    candidates: &BTreeMap<String, RepoCandidate>,
+    installed: &BTreeMap<String, String>,
+) -> Result<Vec<PlannedInstall>, String> {
+    let missing: Vec<&str> = makedepends
+        .iter()
+        .map(String::as_str)
+        .filter(|dep| !installed.contains_key(*dep))
+        .collect();
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut plan = resolve_install_plan(&missing, candidates, installed)?;
+    for item in &mut plan {
+        item.is_dependency = true;
     }
     Ok(plan)
 }
@@ -619,4 +666,104 @@ fn resolve_dfs(
         is_dependency: !is_root,
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn mock_candidate(pkg: &str, ver: &str, kind: &str, deps: &[&str], makedeps: &[&str]) -> RepoCandidate {
+        RepoCandidate {
+            repo: RepoConfig {
+                name: String::from("cairn-core"),
+                source: String::from("/host"),
+                pub_key: None,
+            },
+            entry: RepoIndexEntry {
+                pkg: String::from(pkg),
+                version: String::from(ver),
+                arch: String::from("aarch64"),
+                size: 1024,
+                sha256: [0u8; 32],
+                file: format!("{pkg}.stone"),
+                depends: deps.iter().map(|s| String::from(*s)).collect(),
+                kind: String::from(kind),
+                makedepends: makedeps.iter().map(|s| String::from(*s)).collect(),
+                desc: format!("{pkg} description"),
+            },
+        }
+    }
+
+    #[test]
+    fn parse_index_entry_supports_legacy_and_extended_kind_makedepends() {
+        let hex64 = "00".repeat(32);
+        let legacy = format!(
+            "pkg=tcc version=0.9.28 arch=aarch64 size=12345 sha256={hex64} file=tcc.stone depends= desc=Tiny C Compiler"
+        );
+        let e1 = RepoIndexEntry::parse_line(&legacy).unwrap();
+        assert_eq!(e1.pkg, "tcc");
+        assert_eq!(e1.kind, "bin");
+        assert!(e1.makedepends.is_empty());
+
+        let extended = format!(
+            "pkg=doom-src version=1.10 arch=aarch64 size=555 sha256={hex64} file=doom-src.stone depends= kind=src makedepends=tcc,cairn-sdk desc=DOOM source package"
+        );
+        let e2 = RepoIndexEntry::parse_line(&extended).unwrap();
+        assert_eq!(e2.pkg, "doom-src");
+        assert_eq!(e2.kind, "src");
+        assert_eq!(
+            e2.makedepends,
+            vec![String::from("tcc"), String::from("cairn-sdk")]
+        );
+        assert_eq!(e2.desc, "DOOM source package");
+    }
+
+    #[test]
+    fn makedepends_resolution_skips_installed_and_orders_transitive_deps() {
+        let mut cands = BTreeMap::new();
+        cands.insert(
+            String::from("tcc"),
+            mock_candidate("tcc", "0.9.28", "bin", &[], &[]),
+        );
+        cands.insert(
+            String::from("cairn-sdk"),
+            mock_candidate("cairn-sdk", "0.1.0", "sdk", &["base-headers"], &[]),
+        );
+        cands.insert(
+            String::from("base-headers"),
+            mock_candidate("base-headers", "0.1.0", "sdk", &[], &[]),
+        );
+
+        let mut installed = BTreeMap::new();
+        installed.insert(String::from("tcc"), String::from("0.9.28"));
+
+        let plan = resolve_makedepends_plan(
+            &[String::from("tcc"), String::from("cairn-sdk")],
+            &cands,
+            &installed,
+        )
+        .unwrap();
+
+        // tcc is already installed -> skipped; base-headers installed before cairn-sdk!
+        let names: Vec<&str> = plan.iter().map(|p| p.candidate.entry.pkg.as_str()).collect();
+        assert_eq!(names, vec!["base-headers", "cairn-sdk"]);
+        assert!(plan.iter().all(|p| p.is_dependency));
+    }
+
+    #[test]
+    fn install_plan_detects_cycles() {
+        let mut cands = BTreeMap::new();
+        cands.insert(
+            String::from("a"),
+            mock_candidate("a", "1.0", "bin", &["b"], &[]),
+        );
+        cands.insert(
+            String::from("b"),
+            mock_candidate("b", "1.0", "bin", &["a"], &[]),
+        );
+        let installed = BTreeMap::new();
+        let err = resolve_install_plan(&["a"], &cands, &installed).unwrap_err();
+        assert!(err.contains("dependency cycle"), "got: {err}");
+    }
 }

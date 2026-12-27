@@ -22,6 +22,12 @@ pub const STONE_MAGIC: [u8; 4] = *b"STN1";
 /// Fixed binary header size in bytes (`4 + 12 + 32 + 32 + 64 = 144`).
 pub const STONE_HEADER_LEN: usize = 144;
 
+/// Bundle header flag indicating the payload is a multi-object `STM1` container.
+pub const STONE_FLAG_MULTI_OBJECT: u8 = 1 << 0;
+
+/// Fixed 4-byte magic identifying a version-1 multi-object `.stone` payload container.
+pub const STONE_MULTI_MAGIC: [u8; 4] = *b"STM1";
+
 /// Domain-separation prefix for Ed25519 bundle signatures.
 pub const STONE_SIG_DOMAIN: &[u8; 15] = b"cairn-stone-v1\0";
 
@@ -135,6 +141,225 @@ pub fn detect_elf_arch(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Package kind encoded in a `.stone` manifest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PackageKind {
+    #[default]
+    Bin,
+    Sdk,
+    Src,
+}
+
+impl PackageKind {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bin => "bin",
+            Self::Sdk => "sdk",
+            Self::Src => "src",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Result<Self, &'static str> {
+        match s {
+            "" | "bin" => Ok(Self::Bin),
+            "sdk" => Ok(Self::Sdk),
+            "src" => Ok(Self::Src),
+            _ => Err("unsupported package kind (expected bin, sdk, or src)"),
+        }
+    }
+}
+
+/// Per-entry payload kind inside a multi-object `STM1` container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MultiEntryKind {
+    Bin = 0,
+    Asset = 1,
+    SdkFile = 2,
+    SrcFile = 3,
+}
+
+impl MultiEntryKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bin => "bin",
+            Self::Asset => "asset",
+            Self::SdkFile => "sdk",
+            Self::SrcFile => "src",
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Result<Self, &'static str> {
+        match v {
+            0 => Ok(Self::Bin),
+            1 => Ok(Self::Asset),
+            2 => Ok(Self::SdkFile),
+            3 => Ok(Self::SrcFile),
+            _ => Err("unknown STM1 entry kind"),
+        }
+    }
+}
+
+/// Owned entry used when packing a multi-object `STM1` payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedMultiEntry {
+    pub kind: MultiEntryKind,
+    pub name: String,
+    pub tags: Vec<(String, String)>,
+    pub data: Vec<u8>,
+}
+
+/// Borrowed entry parsed from a multi-object `STM1` payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiEntry<'a> {
+    pub kind: MultiEntryKind,
+    pub name: &'a str,
+    pub tags: Vec<(&'a str, &'a str)>,
+    pub data: &'a [u8],
+}
+
+/// Validate a relative entry name/path inside an `STM1` container against traversal attacks.
+pub fn is_safe_multi_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    for comp in path.split('/') {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return false;
+        }
+    }
+    true
+}
+
+/// Encode `entries` into a deterministic `STM1` multi-object payload container.
+pub fn encode_multi_payload(entries: &[OwnedMultiEntry]) -> Result<Vec<u8>, &'static str> {
+    let count = u32::try_from(entries.len()).map_err(|_| "STM1 entry count exceeds u32")?;
+    let mut out = Vec::new();
+    out.extend_from_slice(&STONE_MULTI_MAGIC);
+    out.extend_from_slice(&count.to_le_bytes());
+
+    for e in entries {
+        if !is_safe_multi_path(&e.name) {
+            return Err("unsafe STM1 entry name/path");
+        }
+        let mut tags_str = String::new();
+        for (k, v) in &e.tags {
+            if k.is_empty()
+                || k.contains('=')
+                || k.contains('\n')
+                || k.contains('\r')
+                || k.contains('\0')
+                || v.contains('\n')
+                || v.contains('\r')
+                || v.contains('\0')
+            {
+                return Err("invalid STM1 entry tag");
+            }
+            tags_str.push_str(k);
+            tags_str.push('=');
+            tags_str.push_str(v);
+            tags_str.push('\n');
+        }
+        let name_len =
+            u16::try_from(e.name.len()).map_err(|_| "STM1 entry name exceeds u16 length")?;
+        let tags_len =
+            u16::try_from(tags_str.len()).map_err(|_| "STM1 entry tags exceed u16 length")?;
+        let data_len =
+            u32::try_from(e.data.len()).map_err(|_| "STM1 entry data exceeds u32 length")?;
+
+        out.push(e.kind as u8);
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&tags_len.to_le_bytes());
+        out.push(0u8); // reserved
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(e.name.as_bytes());
+        out.extend_from_slice(tags_str.as_bytes());
+        out.extend_from_slice(&e.data);
+    }
+    Ok(out)
+}
+
+/// Parse an `STM1` multi-object payload container into borrowed entry slices.
+pub fn parse_multi_payload(bytes: &[u8]) -> Result<Vec<MultiEntry<'_>>, &'static str> {
+    if bytes.len() < 8 {
+        return Err("STM1 payload truncated (shorter than 8-byte header)");
+    }
+    if bytes[0..4] != STONE_MULTI_MAGIC {
+        return Err("invalid STM1 payload magic");
+    }
+    let count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let mut pos = 8usize;
+    let mut entries = Vec::with_capacity(count.min(4096));
+
+    for _ in 0..count {
+        let hdr_end = pos.checked_add(10).ok_or("STM1 header offset overflow")?;
+        if hdr_end > bytes.len() {
+            return Err("STM1 entry header truncated");
+        }
+        let kind = MultiEntryKind::from_u8(bytes[pos])?;
+        let name_len = u16::from_le_bytes([bytes[pos + 1], bytes[pos + 2]]) as usize;
+        let tags_len = u16::from_le_bytes([bytes[pos + 3], bytes[pos + 4]]) as usize;
+        let data_len = u32::from_le_bytes([
+            bytes[pos + 6],
+            bytes[pos + 7],
+            bytes[pos + 8],
+            bytes[pos + 9],
+        ]) as usize;
+        pos = hdr_end;
+
+        let name_end = pos.checked_add(name_len).ok_or("STM1 name offset overflow")?;
+        let tags_end = name_end
+            .checked_add(tags_len)
+            .ok_or("STM1 tags offset overflow")?;
+        let data_end = tags_end
+            .checked_add(data_len)
+            .ok_or("STM1 data offset overflow")?;
+        if data_end > bytes.len() {
+            return Err("STM1 entry payload truncated");
+        }
+
+        let name = core::str::from_utf8(&bytes[pos..name_end])
+            .map_err(|_| "STM1 entry name is not valid UTF-8")?;
+        if !is_safe_multi_path(name) {
+            return Err("STM1 entry contains unsafe path");
+        }
+        let tags_raw = core::str::from_utf8(&bytes[name_end..tags_end])
+            .map_err(|_| "STM1 entry tags are not valid UTF-8")?;
+        let mut tags = Vec::new();
+        for line in tags_raw.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                return Err("malformed STM1 entry tag line");
+            };
+            if k.is_empty() {
+                return Err("empty key in STM1 entry tag");
+            }
+            tags.push((k, v));
+        }
+
+        entries.push(MultiEntry {
+            kind,
+            name,
+            tags,
+            data: &bytes[tags_end..data_end],
+        });
+        pos = data_end;
+    }
+
+    if pos != bytes.len() {
+        return Err("STM1 payload has unexpected trailing bytes");
+    }
+    Ok(entries)
+}
+
 /// Parsed UTF-8 `key=value\n` package manifest embedded inside a `.stone` bundle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoneManifest {
@@ -146,6 +371,9 @@ pub struct StoneManifest {
     pub description: String,
     pub entry: String,
     pub depends: String,
+    pub kind: PackageKind,
+    pub makedepends: String,
+    pub tags: Vec<(String, String)>,
 }
 
 impl StoneManifest {
@@ -166,11 +394,35 @@ impl StoneManifest {
         if !self.depends.is_empty() {
             fields.push(("depends", self.depends.as_str()));
         }
+        if self.kind != PackageKind::Bin {
+            fields.push(("kind", self.kind.as_str()));
+        }
+        if !self.makedepends.is_empty() {
+            fields.push(("makedepends", self.makedepends.as_str()));
+        }
         let mut out = String::with_capacity(192);
         for (k, v) in fields {
             if v.contains('\n') || v.contains('\r') || v.contains('\0') {
                 return Err("manifest value contains invalid control character");
             }
+            out.push_str(k);
+            out.push('=');
+            out.push_str(v);
+            out.push('\n');
+        }
+        for (k, v) in &self.tags {
+            if k.is_empty()
+                || k.contains('=')
+                || k.contains('\n')
+                || k.contains('\r')
+                || k.contains('\0')
+                || v.contains('\n')
+                || v.contains('\r')
+                || v.contains('\0')
+            {
+                return Err("manifest tag contains invalid key or control character");
+            }
+            out.push_str("tag=");
             out.push_str(k);
             out.push('=');
             out.push_str(v);
@@ -190,6 +442,9 @@ impl StoneManifest {
             description: String::new(),
             entry: String::new(),
             depends: String::new(),
+            kind: PackageKind::Bin,
+            makedepends: String::new(),
+            tags: Vec::new(),
         };
 
         for line in raw.lines() {
@@ -208,6 +463,17 @@ impl StoneManifest {
                 "description" => manifest.description = String::from(val),
                 "entry" => manifest.entry = String::from(val),
                 "depends" => manifest.depends = String::from(val),
+                "kind" => manifest.kind = PackageKind::from_str(val)?,
+                "makedepends" => manifest.makedepends = String::from(val),
+                "tag" => {
+                    let Some((tk, tv)) = val.split_once('=') else {
+                        return Err("malformed manifest tag line (expected tag=key=val)");
+                    };
+                    if tk.is_empty() {
+                        return Err("empty tag key in manifest");
+                    }
+                    manifest.tags.push((String::from(tk), String::from(tv)));
+                }
                 _ => {}
             }
         }
@@ -336,13 +602,28 @@ impl<'a> StoneBundle<'a> {
         })
     }
 
+    /// Return `true` if this bundle uses the multi-object `STM1` payload format.
+    #[inline]
+    pub const fn is_multi_object(&self) -> bool {
+        (self.flags & STONE_FLAG_MULTI_OBJECT) != 0
+    }
+
+    /// Parse multi-object `STM1` entries when `is_multi_object()` is true.
+    pub fn parse_entries(&self) -> Result<Vec<MultiEntry<'a>>, &'static str> {
+        if !self.is_multi_object() {
+            return Err("bundle is not a multi-object STM1 bundle");
+        }
+        parse_multi_payload(self.payload)
+    }
+
     /// Return the canonical ABI layer string for this bundle's header.
     #[inline]
     pub fn layer_str(&self) -> &'static str {
         abi_layer_name(self.abi_layer).unwrap_or("unknown")
     }
 
-    /// Verify SHA-256 content digest, Ed25519 signature, and manifest/header ABI layer agreement.
+    /// Verify SHA-256 content digest, Ed25519 signature, manifest/header ABI layer agreement,
+    /// and multi-object `STM1` payload structure when flagged.
     pub fn verify_integrity(&self) -> Result<(), &'static str> {
         let computed = compute_content_digest(self.manifest_raw.as_bytes(), self.payload);
         if !ct_eq(&computed, &self.sha256_digest) {
@@ -363,6 +644,10 @@ impl<'a> StoneBundle<'a> {
 
         if !self.manifest.layer.is_empty() && self.manifest.layer != self.layer_str() {
             return Err("manifest ABI layer disagrees with signed header");
+        }
+
+        if self.is_multi_object() {
+            let _ = parse_multi_payload(self.payload)?;
         }
 
         Ok(())
@@ -510,7 +795,7 @@ pub fn run_keygen(name: &str, out_dir: &Path) -> Result<(PathBuf, PathBuf, Strin
 
 #[derive(Clone, Debug)]
 pub struct PackArgs {
-    pub elf_path: PathBuf,
+    pub elf_path: Option<PathBuf>,
     pub name: String,
     pub version: String,
     pub key: String,
@@ -521,34 +806,91 @@ pub struct PackArgs {
     pub caps: String,
     pub entry: Option<String>,
     pub layer: Option<String>,
+    pub kind: PackageKind,
+    pub makedepends: String,
+    pub tags: Vec<(String, String)>,
+    pub assets: Vec<(String, PathBuf)>,
+    pub asset_tags: Vec<(String, String, String)>,
+    pub asset_dirs: Vec<(String, PathBuf)>,
+}
+
+fn collect_dir_files(
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let mut items: Vec<PathBuf> = Vec::new();
+    let rd = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory '{}': {e}", dir.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("failed to read dir entry in '{}': {e}", dir.display()))?;
+        items.push(entry.path());
+    }
+    items.sort();
+
+    for path in items {
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') {
+            continue;
+        }
+        let rel = if prefix.is_empty() || prefix == "." {
+            String::from(fname)
+        } else {
+            format!("{}/{}", prefix.trim_end_matches('/'), fname)
+        };
+        let meta = fs::metadata(&path)
+            .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
+        if meta.is_dir() {
+            collect_dir_files(&path, &rel, out)?;
+        } else if meta.is_file() {
+            out.push((rel, path));
+        }
+    }
+    Ok(())
 }
 
 /// Execute `stone pack` and return a summary line for display.
 pub fn run_pack(args: &PackArgs) -> Result<String, String> {
-    let payload = fs::read(&args.elf_path)
-        .map_err(|e| format!("failed to read payload '{}': {e}", args.elf_path.display()))?;
     let seed = load_key_32(&args.key, "signing key")?;
 
+    let elf_bytes = match &args.elf_path {
+        Some(p) => Some(
+            fs::read(p).map_err(|e| format!("failed to read payload '{}': {e}", p.display()))?,
+        ),
+        None => None,
+    };
+
+    if args.kind == PackageKind::Bin && elf_bytes.is_none() {
+        return Err(String::from("pack: --kind bin requires <elf_path>"));
+    }
+
     let arch = match args.arch.as_deref() {
-        Some(a @ ("aarch64" | "x86_64" | "riscv64")) => String::from(a),
+        Some(a @ ("aarch64" | "x86_64" | "riscv64" | "any")) => String::from(a),
         Some(other) => {
             return Err(format!(
-                "unsupported --arch '{other}' (expected aarch64, x86_64, or riscv64)"
+                "unsupported --arch '{other}' (expected aarch64, x86_64, riscv64, or any)"
             ));
         }
-        None => String::from(detect_elf_arch(&payload).unwrap_or("aarch64")),
+        None => String::from(
+            elf_bytes
+                .as_deref()
+                .and_then(detect_elf_arch)
+                .unwrap_or("aarch64"),
+        ),
     };
 
     let abi_layer = match args.layer.as_deref() {
         Some(l) => abi_layer_from_str(l)?,
-        None => detect_elf_abi_layer(&payload),
+        None => elf_bytes
+            .as_deref()
+            .map(detect_elf_abi_layer)
+            .unwrap_or(0),
     };
     let layer_str = abi_layer_name(abi_layer).map_err(String::from)?;
 
-    let entry = args
-        .entry
-        .clone()
-        .unwrap_or_else(|| args.name.clone());
+    let entry = args.entry.clone().unwrap_or_else(|| args.name.clone());
 
     let manifest = StoneManifest {
         name: args.name.clone(),
@@ -557,11 +899,80 @@ pub fn run_pack(args: &PackArgs) -> Result<String, String> {
         layer: String::from(layer_str),
         caps: args.caps.clone(),
         description: args.desc.clone(),
-        entry,
+        entry: entry.clone(),
         depends: args.depends.clone(),
+        kind: args.kind,
+        makedepends: args.makedepends.clone(),
+        tags: args.tags.clone(),
     };
 
-    let bundle_bytes = StoneBundle::pack(&manifest, abi_layer, 0, &payload, &seed)
+    let is_multi =
+        args.kind != PackageKind::Bin || !args.assets.is_empty() || !args.asset_dirs.is_empty();
+
+    let (flags, payload, entry_count) = if !is_multi {
+        let data = elf_bytes.expect("checked above for bin");
+        (0u8, data, 1usize)
+    } else {
+        let mut entries: Vec<OwnedMultiEntry> = Vec::new();
+        if let Some(elf_data) = elf_bytes {
+            entries.push(OwnedMultiEntry {
+                kind: MultiEntryKind::Bin,
+                name: entry.clone(),
+                tags: Vec::new(),
+                data: elf_data,
+            });
+        }
+
+        let extra_kind = match args.kind {
+            PackageKind::Bin => MultiEntryKind::Asset,
+            PackageKind::Sdk => MultiEntryKind::SdkFile,
+            PackageKind::Src => MultiEntryKind::SrcFile,
+        };
+
+        let mut all_files: Vec<(String, PathBuf)> = Vec::new();
+        for (asset_name, asset_path) in &args.assets {
+            all_files.push((asset_name.clone(), asset_path.clone()));
+        }
+        for (prefix, dir_path) in &args.asset_dirs {
+            if !dir_path.is_dir() {
+                return Err(format!(
+                    "pack: --asset-dir '{}' is not a directory",
+                    dir_path.display()
+                ));
+            }
+            collect_dir_files(dir_path, prefix, &mut all_files)?;
+        }
+
+        for (rel_name, file_path) in all_files {
+            let data = fs::read(&file_path)
+                .map_err(|e| format!("failed to read asset '{}': {e}", file_path.display()))?;
+            let mut tags = Vec::new();
+            for (target_name, tk, tv) in &args.asset_tags {
+                if target_name == &rel_name {
+                    tags.push((tk.clone(), tv.clone()));
+                }
+            }
+            entries.push(OwnedMultiEntry {
+                kind: extra_kind,
+                name: rel_name,
+                tags,
+                data,
+            });
+        }
+
+        if entries.is_empty() {
+            return Err(String::from(
+                "pack: multi-object bundle requires at least one --asset or --asset-dir entry",
+            ));
+        }
+
+        let count = entries.len();
+        let encoded = encode_multi_payload(&entries)
+            .map_err(|e| format!("failed to encode STM1 multi-object payload: {e}"))?;
+        (STONE_FLAG_MULTI_OBJECT, encoded, count)
+    };
+
+    let bundle_bytes = StoneBundle::pack(&manifest, abi_layer, flags, &payload, &seed)
         .map_err(|e| format!("failed to pack bundle: {e}"))?;
     let parsed = StoneBundle::parse(&bundle_bytes)
         .map_err(|e| format!("internal error validating packed bundle: {e}"))?;
@@ -578,8 +989,14 @@ pub fn run_pack(args: &PackArgs) -> Result<String, String> {
     fs::write(&args.out_path, &bundle_bytes)
         .map_err(|e| format!("failed to write '{}': {e}", args.out_path.display()))?;
 
+    let multi_note = if is_multi {
+        format!(", {}, {} entries", args.kind.as_str(), entry_count)
+    } else {
+        String::new()
+    };
+
     Ok(format!(
-        "packed {} v{} ({arch}, {layer_str}) -> {} ({} bytes, payload {} bytes)\n  sha256: {}\n  pubkey: {}",
+        "packed {} v{} ({arch}, {layer_str}{multi_note}) -> {} ({} bytes, payload {} bytes)\n  sha256: {}\n  pubkey: {}",
         manifest.name,
         manifest.version,
         args.out_path.display(),
@@ -602,11 +1019,18 @@ pub fn run_inspect(path: &Path) -> Result<String, String> {
         Err(e) => format!("INVALID ({e})"),
     };
 
+    let fmt_note = if bundle.is_multi_object() {
+        "STN1+STM1 multi-object"
+    } else {
+        "STN1"
+    };
+
     let mut out = String::new();
     out.push_str(&format!("File:        {}\n", path.display()));
-    out.push_str(&format!("Format:      STN1 (header {} bytes)\n", STONE_HEADER_LEN));
+    out.push_str(&format!("Format:      {fmt_note} (header {} bytes)\n", STONE_HEADER_LEN));
     out.push_str(&format!("Name:        {}\n", bundle.manifest.name));
     out.push_str(&format!("Version:     {}\n", bundle.manifest.version));
+    out.push_str(&format!("Kind:        {}\n", bundle.manifest.kind.as_str()));
     out.push_str(&format!(
         "Arch:        {}\n",
         if bundle.manifest.arch.is_empty() { "-" } else { &bundle.manifest.arch }
@@ -623,11 +1047,48 @@ pub fn run_inspect(path: &Path) -> Result<String, String> {
     if !bundle.manifest.depends.is_empty() {
         out.push_str(&format!("Depends:     {}\n", bundle.manifest.depends));
     }
+    if !bundle.manifest.makedepends.is_empty() {
+        out.push_str(&format!("Makedepends: {}\n", bundle.manifest.makedepends));
+    }
+    if !bundle.manifest.tags.is_empty() {
+        let joined: Vec<String> = bundle
+            .manifest
+            .tags
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        out.push_str(&format!("Tags:        {}\n", joined.join(", ")));
+    }
     if !bundle.manifest.description.is_empty() {
         out.push_str(&format!("Description: {}\n", bundle.manifest.description));
     }
     out.push_str(&format!("Manifest:    {} bytes\n", bundle.manifest_len));
     out.push_str(&format!("Payload:     {} bytes\n", bundle.payload_len));
+    if bundle.is_multi_object()
+        && let Ok(entries) = bundle.parse_entries()
+    {
+        out.push_str(&format!("Objects:     {}\n", entries.len()));
+        for e in &entries {
+            if e.tags.is_empty() {
+                out.push_str(&format!(
+                    "  - [{}] {} ({} bytes)\n",
+                    e.kind.as_str(),
+                    e.name,
+                    e.data.len()
+                ));
+            } else {
+                let tag_s: Vec<String> =
+                    e.tags.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                out.push_str(&format!(
+                    "  - [{}] {} ({} bytes) [{}]\n",
+                    e.kind.as_str(),
+                    e.name,
+                    e.data.len(),
+                    tag_s.join(", ")
+                ));
+            }
+        }
+    }
     out.push_str(&format!("SHA-256:     {}\n", hex_encode(&bundle.sha256_digest)));
     out.push_str(&format!("Pubkey:      {}\n", hex_encode(&bundle.publisher_pubkey)));
     out.push_str(&format!("Signature:   {}\n", hex_encode(&bundle.signature)));
@@ -663,13 +1124,16 @@ pub fn run_verify(path: &Path, pubkey_arg: Option<&str>) -> Result<String, Strin
 fn print_usage() {
     eprintln!(
         "\
-Cairn OS host-side .stone package CLI (STN1)
+Cairn OS host-side .stone package CLI (STN1 / STM1)
 
 Usage:
   stone keygen <name> [--out-dir <dir>]
-  stone pack <elf_path> --name <pkg> --version <ver> --key <sk_file_or_hex> --out <out.stone>
-             [--arch aarch64|x86_64|riscv64] [--desc \"...\"] [--depends a,b]
-             [--caps \"stdio,store\"] [--entry <name>] [--layer native|compat-l1|compat-l2]
+  stone pack [<elf_path>] --name <pkg> --version <ver> --key <sk_file_or_hex> --out <out.stone>
+             [--kind bin|sdk|src] [--arch aarch64|x86_64|riscv64] [--desc \"...\"]
+             [--depends a,b] [--makedepends dep1,dep2] [--caps \"stdio,store\"]
+             [--entry <name>] [--layer native|compat-l1|compat-l2]
+             [--tag key=val ...] [--asset NAME=PATH ...] [--asset-tag NAME:key=val ...]
+             [--asset-dir PREFIX=DIR ...]
   stone inspect <file.stone>
   stone verify <file.stone> [--pubkey <pk_file_or_hex>]
   stone index <repo_dir> --key <sk_file_or_hex> --repo <name> --arch <arch> [-o <index.stone>]
@@ -733,6 +1197,12 @@ fn dispatch(args: &[String]) -> Result<String, String> {
             let mut caps = String::from("stdio,store");
             let mut entry: Option<String> = None;
             let mut layer: Option<String> = None;
+            let mut kind = PackageKind::Bin;
+            let mut makedepends = String::new();
+            let mut tags: Vec<(String, String)> = Vec::new();
+            let mut assets: Vec<(String, PathBuf)> = Vec::new();
+            let mut asset_tags: Vec<(String, String, String)> = Vec::new();
+            let mut asset_dirs: Vec<(String, PathBuf)> = Vec::new();
 
             let mut i = 1;
             while i < args.len() {
@@ -790,6 +1260,96 @@ fn dispatch(args: &[String]) -> Result<String, String> {
                             .ok_or_else(|| String::from("pack: --depends requires a value"))?
                             .clone();
                     }
+                    "--kind" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| String::from("pack: --kind requires bin|sdk|src"))?;
+                        kind = PackageKind::from_str(val).map_err(String::from)?;
+                    }
+                    "--makedepends" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| String::from("pack: --makedepends requires a value"))?;
+                        if !makedepends.is_empty() && !val.is_empty() {
+                            makedepends.push(',');
+                        }
+                        makedepends.push_str(val);
+                    }
+                    "--tag" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| String::from("pack: --tag requires key=val"))?;
+                        let Some((tk, tv)) = val.split_once('=') else {
+                            return Err(format!("pack: invalid --tag '{val}' (expected key=val)"));
+                        };
+                        if tk.is_empty() {
+                            return Err(String::from("pack: --tag key cannot be empty"));
+                        }
+                        tags.push((String::from(tk), String::from(tv)));
+                    }
+                    "--asset" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| String::from("pack: --asset requires NAME=PATH"))?;
+                        let Some((aname, apath)) = val.split_once('=') else {
+                            return Err(format!(
+                                "pack: invalid --asset '{val}' (expected NAME=PATH)"
+                            ));
+                        };
+                        if aname.is_empty() || apath.is_empty() {
+                            return Err(format!(
+                                "pack: invalid --asset '{val}' (expected non-empty NAME=PATH)"
+                            ));
+                        }
+                        assets.push((String::from(aname), PathBuf::from(apath)));
+                    }
+                    "--asset-tag" => {
+                        i += 1;
+                        let val = args.get(i).ok_or_else(|| {
+                            String::from("pack: --asset-tag requires NAME:key=val")
+                        })?;
+                        let Some((aname, kv)) = val.split_once(':') else {
+                            return Err(format!(
+                                "pack: invalid --asset-tag '{val}' (expected NAME:key=val)"
+                            ));
+                        };
+                        let Some((tk, tv)) = kv.split_once('=') else {
+                            return Err(format!(
+                                "pack: invalid --asset-tag '{val}' (expected NAME:key=val)"
+                            ));
+                        };
+                        if aname.is_empty() || tk.is_empty() {
+                            return Err(format!(
+                                "pack: invalid --asset-tag '{val}' (empty name or key)"
+                            ));
+                        }
+                        asset_tags.push((
+                            String::from(aname),
+                            String::from(tk),
+                            String::from(tv),
+                        ));
+                    }
+                    "--asset-dir" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| String::from("pack: --asset-dir requires PREFIX=DIR"))?;
+                        let Some((prefix, dpath)) = val.split_once('=') else {
+                            return Err(format!(
+                                "pack: invalid --asset-dir '{val}' (expected PREFIX=DIR)"
+                            ));
+                        };
+                        if dpath.is_empty() {
+                            return Err(format!(
+                                "pack: invalid --asset-dir '{val}' (DIR cannot be empty)"
+                            ));
+                        }
+                        asset_dirs.push((String::from(prefix), PathBuf::from(dpath)));
+                    }
                     "--caps" => {
                         i += 1;
                         caps = args
@@ -827,7 +1387,7 @@ fn dispatch(args: &[String]) -> Result<String, String> {
             }
 
             let pack_args = PackArgs {
-                elf_path: elf_path.ok_or_else(|| String::from("pack: missing <elf_path>"))?,
+                elf_path,
                 name: name.ok_or_else(|| String::from("pack: missing required --name <pkg>"))?,
                 version: version
                     .ok_or_else(|| String::from("pack: missing required --version <ver>"))?,
@@ -841,6 +1401,12 @@ fn dispatch(args: &[String]) -> Result<String, String> {
                 caps,
                 entry,
                 layer,
+                kind,
+                makedepends,
+                tags,
+                assets,
+                asset_tags,
+                asset_dirs,
             };
             run_pack(&pack_args)
         }
@@ -1191,6 +1757,9 @@ mod tests {
             description: String::from("Hello app"),
             entry: String::from("hello"),
             depends: String::new(),
+            kind: PackageKind::Bin,
+            makedepends: String::new(),
+            tags: Vec::new(),
         };
 
         let expected_manifest_str = "\
@@ -1544,6 +2113,204 @@ entry=hello\n";
         ])
         .unwrap_err();
         assert!(err.contains("SHA-256 digest mismatch"), "got: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_object_bin_sdk_src_bundles_and_mixed_index() {
+        let dir = temp_test_dir("multi-object");
+        let keys_dir = dir.join("keys");
+        let repo_dir = dir.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let (sk_path, pk_path, _) = run_keygen("multi", &keys_dir).expect("keygen");
+
+        // 1. Multi-object `bin` bundle with tags + bundled asset (DOOM-style).
+        let doom_elf = dir.join("doom.elf");
+        let doom_wad = dir.join("DOOM.wad");
+        fs::write(&doom_elf, make_mock_elf(183, Some(b"CAIRN_ABI\0N0"))).unwrap();
+        fs::write(&doom_wad, b"IWAD-mock-doom-wad-payload").unwrap();
+
+        let doom_stone = repo_dir.join("doom.stone");
+        let pack_out = dispatch(&[
+            "pack".into(),
+            doom_elf.to_string_lossy().into_owned(),
+            "--name".into(),
+            "doom".into(),
+            "--version".into(),
+            "1.10".into(),
+            "--arch".into(),
+            "aarch64".into(),
+            "--key".into(),
+            sk_path.to_string_lossy().into_owned(),
+            "--out".into(),
+            doom_stone.to_string_lossy().into_owned(),
+            "--desc".into(),
+            "Official id Software DOOM (1993)".into(),
+            "--tag".into(),
+            "ui=gui".into(),
+            "--tag".into(),
+            "label=DOOM".into(),
+            "--tag".into(),
+            "desc=Official id Software DOOM (1993)".into(),
+            "--tag".into(),
+            "icon=doom".into(),
+            "--tag".into(),
+            "audio=play".into(),
+            "--asset".into(),
+            format!("DOOM.wad={}", doom_wad.display()),
+            "--asset-tag".into(),
+            "DOOM.wad:app=doom".into(),
+        ])
+        .expect("pack doom.stone");
+        assert!(pack_out.contains("2 entries"), "got: {pack_out}");
+
+        let raw_doom = fs::read(&doom_stone).unwrap();
+        let parsed_doom = StoneBundle::parse(&raw_doom).unwrap();
+        assert!(parsed_doom.is_multi_object());
+        assert_eq!(parsed_doom.manifest.kind, PackageKind::Bin);
+        assert_eq!(parsed_doom.manifest.tags.len(), 5);
+        assert_eq!(
+            parsed_doom.manifest.tags[2],
+            (
+                String::from("desc"),
+                String::from("Official id Software DOOM (1993)")
+            )
+        );
+        let doom_entries = parsed_doom.parse_entries().unwrap();
+        assert_eq!(doom_entries.len(), 2);
+        assert_eq!(doom_entries[0].kind, MultiEntryKind::Bin);
+        assert_eq!(doom_entries[0].name, "doom");
+        assert_eq!(doom_entries[1].kind, MultiEntryKind::Asset);
+        assert_eq!(doom_entries[1].name, "DOOM.wad");
+        assert_eq!(doom_entries[1].tags, vec![("app", "doom")]);
+        assert_eq!(doom_entries[1].data, b"IWAD-mock-doom-wad-payload");
+
+        let inspect_doom = run_inspect(&doom_stone).unwrap();
+        assert!(inspect_doom.contains("STN1+STM1 multi-object"));
+        assert!(inspect_doom.contains("Objects:     2"));
+        assert!(inspect_doom.contains("- [asset] DOOM.wad"));
+
+        // 2. `sdk` bundle via `--asset` + `--asset-dir` (verifies dotfile skipping + sorting).
+        let sdk_inc = dir.join("sdk_inc");
+        fs::create_dir_all(sdk_inc.join("sys")).unwrap();
+        fs::write(sdk_inc.join("stdio.h"), b"int printf(const char*, ...);\n").unwrap();
+        fs::write(sdk_inc.join("sys/stat.h"), b"struct stat { int x; };\n").unwrap();
+        fs::write(sdk_inc.join(".DS_Store"), b"ignored").unwrap();
+        let rt_lib = dir.join("libcairn_c_rt.a");
+        fs::write(&rt_lib, b"!<arch>\n").unwrap();
+
+        let sdk_stone = repo_dir.join("cairn-sdk.stone");
+        dispatch(&[
+            "pack".into(),
+            "--kind".into(),
+            "sdk".into(),
+            "--name".into(),
+            "cairn-sdk".into(),
+            "--version".into(),
+            "0.1.0".into(),
+            "--arch".into(),
+            "aarch64".into(),
+            "--key".into(),
+            sk_path.to_string_lossy().into_owned(),
+            "--out".into(),
+            sdk_stone.to_string_lossy().into_owned(),
+            "--desc".into(),
+            "Cairn C/C++ SDK".into(),
+            "--asset".into(),
+            format!("lib/libcairn_c_rt.a={}", rt_lib.display()),
+            "--asset-dir".into(),
+            format!("cairn-libc/include={}", sdk_inc.display()),
+        ])
+        .expect("pack cairn-sdk.stone");
+
+        let raw_sdk = fs::read(&sdk_stone).unwrap();
+        let parsed_sdk = StoneBundle::parse(&raw_sdk).unwrap();
+        parsed_sdk.verify(None).unwrap();
+        assert_eq!(parsed_sdk.manifest.kind, PackageKind::Sdk);
+        let sdk_entries = parsed_sdk.parse_entries().unwrap();
+        assert_eq!(sdk_entries.len(), 3);
+        assert_eq!(sdk_entries[0].name, "lib/libcairn_c_rt.a");
+        assert_eq!(sdk_entries[1].name, "cairn-libc/include/stdio.h");
+        assert_eq!(sdk_entries[2].name, "cairn-libc/include/sys/stat.h");
+
+        // 3. `src` bundle with `--makedepends`.
+        let src_dir = dir.join("hello_src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("STONEBUILD"),
+            b"pkgname=hello\npkgver=0.1.0\nmakedepends=(tcc cairn-sdk)\n",
+        )
+        .unwrap();
+        fs::write(src_dir.join("main.c"), b"int cairn_main(void){return 0;}\n").unwrap();
+
+        let src_stone = repo_dir.join("hello-src.stone");
+        dispatch(&[
+            "pack".into(),
+            "--kind".into(),
+            "src".into(),
+            "--name".into(),
+            "hello-src".into(),
+            "--version".into(),
+            "0.1.0".into(),
+            "--arch".into(),
+            "aarch64".into(),
+            "--makedepends".into(),
+            "tcc,cairn-sdk".into(),
+            "--key".into(),
+            sk_path.to_string_lossy().into_owned(),
+            "--out".into(),
+            src_stone.to_string_lossy().into_owned(),
+            "--desc".into(),
+            "Hello source package".into(),
+            "--asset-dir".into(),
+            format!(".={}", src_dir.display()),
+        ])
+        .expect("pack hello-src.stone");
+
+        let raw_src = fs::read(&src_stone).unwrap();
+        let parsed_src = StoneBundle::parse(&raw_src).unwrap();
+        parsed_src.verify(None).unwrap();
+        assert_eq!(parsed_src.manifest.kind, PackageKind::Src);
+        assert_eq!(parsed_src.manifest.makedepends, "tcc,cairn-sdk");
+        let src_entries = parsed_src.parse_entries().unwrap();
+        assert_eq!(src_entries.len(), 2);
+        assert_eq!(src_entries[0].name, "STONEBUILD");
+        assert_eq!(src_entries[1].name, "main.c");
+
+        // 4. Index & verify mixed bin/sdk/src repository.
+        dispatch(&[
+            "index".into(),
+            repo_dir.to_string_lossy().into_owned(),
+            "--key".into(),
+            sk_path.to_string_lossy().into_owned(),
+            "--repo".into(),
+            "cairn-core".into(),
+            "--arch".into(),
+            "aarch64".into(),
+        ])
+        .expect("index mixed repo");
+
+        let idx_path = repo_dir.join("index.stone");
+        run_index_verify(&idx_path, Some(pk_path.to_str().unwrap())).expect("verify mixed index");
+        let idx = index::StoneRepoIndex::parse(&fs::read_to_string(&idx_path).unwrap()).unwrap();
+        assert_eq!(idx.entries.len(), 3);
+        assert_eq!(idx.entries[0].pkg, "cairn-sdk");
+        assert_eq!(idx.entries[0].kind, "sdk");
+        assert_eq!(idx.entries[1].pkg, "doom");
+        assert_eq!(idx.entries[1].kind, "bin");
+        assert_eq!(idx.entries[2].pkg, "hello-src");
+        assert_eq!(idx.entries[2].kind, "src");
+        assert_eq!(
+            idx.entries[2].makedepends,
+            vec![String::from("tcc"), String::from("cairn-sdk")]
+        );
+
+        // 5. Reject unsafe paths in STM1 encoding.
+        assert!(!is_safe_multi_path("../escape"));
+        assert!(!is_safe_multi_path("/abs/path"));
+        assert!(!is_safe_multi_path("a/../b"));
+        assert!(is_safe_multi_path("upstream/linuxdoom-1.10/d_main.c"));
 
         let _ = fs::remove_dir_all(&dir);
     }

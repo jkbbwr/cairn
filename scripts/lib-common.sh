@@ -238,6 +238,97 @@ cairn_strip_elf_dir() {
 }
 
 # ---------------------------------------------------------------------------
+# Canonical package lists (single source of truth for scripts/ and justfile)
+# ---------------------------------------------------------------------------
+
+CAIRN_STAGE1_COMMON_PKGS=(
+    cairn-kernel cairn-init cairn-broker-svc cairn-blk-svc
+    cairn-store-svc cairn-fs-svc cairn-tty-svc
+)
+
+CAIRN_STAGE1_GUI_EXTRA_PKGS=(
+    cairn-fb-svc cairn-term cairn-clock
+)
+
+CAIRN_STAGE2_PKGS=(
+    cairn-net-svc cairn-vault-svc cairn-pty-svc cairn-usb-svc
+    cairn-hid-svc cairn-time-svc cairn-log-svc cairn-session-svc
+    cairn-crash-svc cairn-dns-svc cairn-dev-svc cairn-audio-svc
+    cairn-play cairn-httpd cairn-sshd cairn-ssh-bin cairn-curl
+    cairn-nc cairn-dig cairn-tar cairn-hexdump cairn-sh-bin
+    cairn-edit cairn-top cairn-dmesg cairn-lspci cairn-stone
+    cairn-bench cairn-term cairn-clock cairn-tracker cairn-fb-svc
+    cairn-linux-emu
+)
+
+CAIRN_STAGE2_BINS=(
+    net-svc vault-svc pty-svc usb-svc hid-svc time-svc log-svc session-svc
+    crash-svc dns-svc dev-svc audio-svc play httpd sshd ssh curl nc dig tar hexdump sh
+    edit top dmesg lspci stone bench term clock tracker fb-svc linux-emu
+)
+
+CAIRN_EXTRA_WORKSPACE_PKGS=(
+    cairn-ping cairn-pong cairn-fault-probe cairn-virtio-blk
+    cairn-smp-probe cairn-git-bin cairn-trace cairn-wg cairn-wg-svc
+)
+
+CAIRN_ALL_WORKSPACE_PKGS=(
+    "${CAIRN_STAGE1_COMMON_PKGS[@]}"
+    "${CAIRN_STAGE2_PKGS[@]}"
+    "${CAIRN_EXTRA_WORKSPACE_PKGS[@]}"
+)
+
+cairn_pkg_args() {
+    local out_var="$1"
+    shift
+    local p args=()
+    for p in "$@"; do
+        args+=(-p "$p")
+    done
+    eval "$out_var=(\"\${args[@]}\")"
+}
+
+cairn_target_for_arch() {
+    case "$1" in
+        aarch64) echo "aarch64-unknown-none" ;;
+        x86_64)  echo "x86_64-unknown-none" ;;
+        riscv64) echo "riscv64gc-unknown-none-elf" ;;
+        *)
+            echo "[cairn] Error: unsupported arch '$1' (expected aarch64, x86_64, or riscv64)" >&2
+            return 1
+            ;;
+    esac
+}
+
+# cairn_build_all <arch> [profile]
+cairn_build_all() {
+    local arch="${1:-aarch64}"
+    CAIRN_PROFILE="${2:-dev}"
+    cairn_resolve_profile
+    local target pkg_flags=()
+    target="$(cairn_target_for_arch "$arch")"
+    cairn_pkg_args pkg_flags "${CAIRN_ALL_WORKSPACE_PKGS[@]}"
+    RUSTFLAGS="-C relocation-model=pic" cargo build \
+        --manifest-path "$ROOT_DIR/Cargo.toml" \
+        ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} \
+        "${pkg_flags[@]}" \
+        --target "$target"
+}
+
+# cairn_check_all <arch>
+cairn_check_all() {
+    local arch="${1:-aarch64}"
+    local target pkg_flags=()
+    target="$(cairn_target_for_arch "$arch")"
+    cairn_pkg_args pkg_flags "${CAIRN_STAGE1_COMMON_PKGS[@]}" "${CAIRN_STAGE2_PKGS[@]}" \
+        cairn-smp-probe cairn-git-bin cairn-trace cairn-wg cairn-wg-svc
+    RUSTFLAGS="-D warnings -C relocation-model=pic" cargo check \
+        --manifest-path "$ROOT_DIR/Cargo.toml" \
+        "${pkg_flags[@]}" \
+        --target "$target"
+}
+
+# ---------------------------------------------------------------------------
 # Disk images, cairn-store-seed, Stage-2 seeding & ESP staging
 # ---------------------------------------------------------------------------
 
@@ -284,9 +375,10 @@ cairn_needs_store_seed() {
         CAIRN_STORE_NEEDS_FORMAT=1
         return 0
     fi
-    local img_bytes
+    local img_bytes expected_bytes
     img_bytes="$(wc -c < "$store_img" | tr -d ' ')"
-    if [[ "$img_bytes" -lt 16777216 ]]; then
+    expected_bytes=$(( ${CAIRN_STORE_MB:-64} * 1048576 ))
+    if [[ "$img_bytes" -lt "$expected_bytes" ]]; then
         CAIRN_STORE_NEEDS_FORMAT=1
         return 0
     fi
@@ -310,20 +402,15 @@ cairn_build_and_seed_stage2() {
     local seed_bin="$5"
     local force_format="${6:-0}"
     local tag="${CAIRN_LOG_TAG:-cairn}"
-    local store_mb="${CAIRN_STORE_MB:-32}"
+    local store_mb="${CAIRN_STORE_MB:-64}"
 
     echo "[$tag] Building Stage-2 userspace + SDK/guest payloads for arch=$arch ($target, profile=$CAIRN_PROFILE)..."
+    local stage2_pkg_flags=()
+    cairn_pkg_args stage2_pkg_flags "${CAIRN_STAGE2_PKGS[@]}"
     RUSTFLAGS="-C relocation-model=pic" cargo build \
         --manifest-path "$ROOT_DIR/Cargo.toml" \
         ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} \
-        -p cairn-net-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc \
-        -p cairn-hid-svc -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc \
-        -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-audio-svc \
-        -p cairn-play -p cairn-httpd \
-        -p cairn-sshd -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig \
-        -p cairn-tar -p cairn-hexdump -p cairn-sh-bin -p cairn-edit -p cairn-top \
-        -p cairn-dmesg -p cairn-lspci -p cairn-stone -p cairn-bench -p cairn-term \
-        -p cairn-clock -p cairn-tracker -p cairn-fb-svc -p cairn-linux-emu \
+        "${stage2_pkg_flags[@]}" \
         --target "$target"
 
     "$ROOT_DIR/scripts/build-sdk-examples.sh" "$arch"
@@ -335,10 +422,7 @@ cairn_build_and_seed_stage2() {
     mkdir -p "$stage2_stage"
 
     local prog
-    for prog in \
-        net-svc vault-svc pty-svc usb-svc hid-svc time-svc log-svc session-svc \
-        crash-svc dns-svc dev-svc audio-svc play httpd sshd ssh curl nc dig tar hexdump sh \
-        edit top dmesg lspci stone bench term clock tracker fb-svc linux-emu; do
+    for prog in "${CAIRN_STAGE2_BINS[@]}"; do
         cp "$bin_dir/$prog" "$stage2_stage/$prog"
     done
     cp "$ROOT_DIR/build/sdk-bins-$arch/hello-c.elf" "$stage2_stage/hello-c"
@@ -358,6 +442,11 @@ cairn_build_and_seed_stage2() {
     "$seed_bin" put "$store_img" --size-mb "$store_mb" \
         --name net.conf --kind config --space system --tag role=network --tag schema=cairn.net.v1 \
         "$ROOT_DIR/userspace/net.conf"
+    if [[ -f "$ROOT_DIR/assets/audio/cairn-boot-jingle.wav" ]]; then
+        "$seed_bin" put "$store_img" --size-mb "$store_mb" \
+            --name cairn-boot-jingle --kind audio --space system --tag format=wav --tag role=boot-jingle \
+            "$ROOT_DIR/assets/audio/cairn-boot-jingle.wav"
+    fi
     # Tag GUI binaries with live Start Menu & launch capability metadata in cairn-store.
     "$seed_bin" tag "$store_img" term \
         ui=gui "label=Terminal" "desc=Interactive Cairn shell" "icon=>_"
@@ -367,6 +456,43 @@ cairn_build_and_seed_stage2() {
         ui=gui "label=Clock" "desc=Analog clock & stopwatch" "icon=◷" gui_args=--gui
     "$seed_bin" tag "$store_img" top \
         ui=gui "label=System Monitor" "desc=Live CPU, RAM & domains" "icon=▤" tier=system gui_args=--gui
+}
+
+# cairn_seed_store_cli <arch> [--format]
+# Entrypoint for `just seed-store`.
+cairn_seed_store_cli() {
+    local arch="${1:-aarch64}"
+    shift || true
+    local force_format=0
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --format) force_format=1 ;;
+            *)
+                echo "[seed-store] Warning: ignoring unknown extra arg '$arg'" >&2
+                ;;
+        esac
+    done
+
+    CAIRN_LOG_TAG="${CAIRN_LOG_TAG:-seed-store}"
+    CAIRN_PROFILE="${CAIRN_PROFILE:-cairn-slim}"
+    CAIRN_STORE_MB="${CAIRN_STORE_MB:-64}"
+    cairn_resolve_profile
+    local target
+    target="$(cairn_target_for_arch "$arch")"
+    local bin_dir="$ROOT_DIR/target/$target/$PROFILE_DIR"
+    local store_img="$ROOT_DIR/build/store-$arch.img"
+    mkdir -p "$ROOT_DIR/build"
+
+    cairn_ensure_store_seed_bin "$CAIRN_LOG_TAG"
+    if [[ "$force_format" == "0" ]]; then
+        if cairn_needs_store_seed "$store_img" "$SEED_BIN" 1; then
+            force_format="$CAIRN_STORE_NEEDS_FORMAT"
+        fi
+    fi
+
+    cairn_build_and_seed_stage2 "$arch" "$target" "$bin_dir" "$store_img" "$SEED_BIN" "$force_format"
+    "$SEED_BIN" list "$store_img"
 }
 
 cairn_write_limine_conf() {
@@ -720,4 +846,115 @@ cairn_run_qemu() {
     fi
 
     "${QEMU_CMD[@]}"
+}
+
+# cairn_launch_vm <mode:shell|gui> <prog> [cli_args...]
+# Unified Stage-1/Stage-2 build, store seeding, ESP staging, banner, and QEMU launcher
+# shared by scripts/run-shell.sh and scripts/run-gui.sh.
+cairn_launch_vm() {
+    local mode="$1"
+    local prog="$2"
+    shift 2
+
+    if [[ "$mode" == "gui" ]]; then
+        CAIRN_LOG_TAG="${CAIRN_LOG_TAG:-cairn-gui}"
+    else
+        CAIRN_LOG_TAG="${CAIRN_LOG_TAG:-cairn-sh}"
+    fi
+    CAIRN_PROFILE="${CAIRN_PROFILE:-cairn-slim}"
+    CAIRN_STORE_MB="${CAIRN_STORE_MB:-64}"
+    CAIRN_SMP="${CAIRN_SMP:-6}"
+    CAIRN_MEM="${CAIRN_MEM:-4G}"
+
+    cairn_parse_run_args "$prog" "$@"
+    cairn_resolve_profile
+    cairn_ensure_limine "$CAIRN_LOG_TAG"
+    cairn_resolve_arch "$ARCH"
+
+    local bin_dir="$ROOT_DIR/target/$TARGET/$PROFILE_DIR"
+    local esp_dir="$ROOT_DIR/build/esp-$mode-$ARCH"
+    local ext4_img="$ROOT_DIR/build/ext4-$ARCH.img"
+    local store_img="$ROOT_DIR/build/store-$ARCH.img"
+    local nvme_img="$ROOT_DIR/build/nvme-$ARCH.img"
+    SEED_BIN="$ROOT_DIR/tools/cairn-store-seed/target/release/cairn-store-seed"
+
+    cairn_ensure_sparse_disks "$ext4_img" "$nvme_img"
+
+    local stage1_pkgs=("${CAIRN_STAGE1_COMMON_PKGS[@]}")
+    local stage1_bins=(broker-svc blk-svc store-svc fs-svc tty-svc)
+    local stage1_desc="core services"
+    if [[ "$mode" == "gui" ]]; then
+        stage1_pkgs+=("${CAIRN_STAGE1_GUI_EXTRA_PKGS[@]}")
+        stage1_bins+=(fb-svc term clock)
+        stage1_desc="GUI core services"
+    fi
+
+    if [[ "$CAIRN_NO_BUILD" == "1" ]]; then
+        if [[ ! -f "$store_img" ]]; then
+            echo "[$CAIRN_LOG_TAG] Error: missing $store_img (run without --no-build once to seed it)" >&2
+            exit 1
+        fi
+    else
+        cairn_ensure_store_seed_bin "$CAIRN_LOG_TAG"
+
+        local need_seed=0
+        if cairn_needs_store_seed "$store_img" "$SEED_BIN" "$CAIRN_RESEED"; then
+            need_seed=1
+        fi
+
+        if [[ "$need_seed" == "1" ]]; then
+            echo "[$CAIRN_LOG_TAG] Building Stage-1 kernel + $stage1_desc for arch=$ARCH ($TARGET, profile=$CAIRN_PROFILE)..."
+        else
+            echo "[$CAIRN_LOG_TAG] Stage-1 fast build for arch=$ARCH ($TARGET, profile=$CAIRN_PROFILE; reusing store-$ARCH.img)..."
+        fi
+
+        local stage1_pkg_flags=()
+        cairn_pkg_args stage1_pkg_flags "${stage1_pkgs[@]}"
+        RUSTFLAGS="-C relocation-model=pic" cargo build \
+            --manifest-path "$ROOT_DIR/Cargo.toml" \
+            ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} \
+            "${stage1_pkg_flags[@]}" \
+            --target "$TARGET"
+
+        if [[ "$need_seed" == "1" ]]; then
+            cairn_build_and_seed_stage2 "$ARCH" "$TARGET" "$bin_dir" "$store_img" "$SEED_BIN" "$CAIRN_STORE_NEEDS_FORMAT"
+        fi
+    fi
+
+    cairn_stage_esp "$mode" "$ARCH" "$bin_dir" "$esp_dir" "$mode" "${stage1_bins[@]}"
+
+    local initrd_bytes initrd_mib store_img_bytes store_img_mib store_obj_count
+    initrd_bytes="$(wc -c < "$esp_dir/boot/initrd.tar" | tr -d ' ')"
+    initrd_mib="$(awk -v b="$initrd_bytes" 'BEGIN { printf "%.2f MiB", b / 1048576 }')"
+    store_img_bytes="$(wc -c < "$store_img" | tr -d ' ')"
+    store_img_mib="$(awk -v b="$store_img_bytes" 'BEGIN { printf "%.2f MiB", b / 1048576 }')"
+    if [[ -x "$SEED_BIN" ]]; then
+        store_obj_count="$("$SEED_BIN" list "$store_img" 2>/dev/null | awk '/^Total:/ { print $2 }')"
+    else
+        store_obj_count="?"
+    fi
+
+    cairn_build_qemu_base_cmd "$ARCH" "$esp_dir" "$ext4_img" "$store_img" "$nvme_img" "$mode"
+
+    echo ""
+    echo "============================================================"
+    if [[ "$mode" == "gui" ]]; then
+        echo "  Cairn OS Graphical Mode ($ARCH, -smp $CAIRN_SMP, -m $CAIRN_MEM, display=$DISPLAY_BACKEND)"
+        echo "  VirtIO-GPU + VirtIO-Keyboard + VirtIO-Tablet ($ACCEL_LABEL)"
+    else
+        echo "  Cairn OS Interactive Shell ($ARCH, -smp $CAIRN_SMP, -m $CAIRN_MEM, $ACCEL_LABEL)"
+    fi
+    echo "  Two-Stage Boot ($CAIRN_PROFILE): Stage-1 initrd.tar = $initrd_mib ($initrd_bytes B) | Stage-2 store-$ARCH.img = ${store_obj_count:-?} objects ($store_img_mib)"
+    if [[ -n "${CAIRN_HOST_SHARE_DIR:-}" ]]; then
+        echo "  Host share: $CAIRN_HOST_SHARE_DIR -> /host (VirtIO-9P)"
+    fi
+    if [[ "$mode" == "gui" ]]; then
+        echo "  Tip: Ctrl+A X exits QEMU, Esc/Ctrl+D in GUI drops to serial cairn-sh (pass --reseed to refresh Stage-2 bins)"
+    else
+        echo "  Tip: Ctrl+A X exits QEMU, or type 'reboot' / 'shutdown' in cairn-sh (pass --reseed to refresh Stage-2 bins)"
+    fi
+    echo "============================================================"
+    echo ""
+
+    cairn_run_qemu
 }

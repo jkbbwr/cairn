@@ -36,6 +36,8 @@ pub struct RepoIndexEntry {
     pub sha256: [u8; 32],
     pub file: String,
     pub depends: Vec<String>,
+    pub kind: String,
+    pub makedepends: Vec<String>,
     pub desc: String,
 }
 
@@ -69,8 +71,17 @@ impl RepoIndexEntry {
         {
             return Err(format!("invalid depends list '{deps_str}' in index entry"));
         }
-        Ok(format!(
-            "pkg={} version={} arch={} size={} sha256={} file={} depends={} desc={}",
+        let makedeps_str = self.makedepends.join(",");
+        if makedeps_str
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b == b'\0')
+        {
+            return Err(format!(
+                "invalid makedepends list '{makedeps_str}' in index entry"
+            ));
+        }
+        let mut line = format!(
+            "pkg={} version={} arch={} size={} sha256={} file={} depends={}",
             self.pkg,
             self.version,
             self.arch,
@@ -78,8 +89,25 @@ impl RepoIndexEntry {
             hex_encode(&self.sha256),
             self.file,
             deps_str,
-            clean_desc,
-        ))
+        );
+        if !self.kind.is_empty() && self.kind != "bin" {
+            if self
+                .kind
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b == b'\0')
+            {
+                return Err(format!("invalid kind '{}' in index entry", self.kind));
+            }
+            line.push_str(" kind=");
+            line.push_str(&self.kind);
+        }
+        if !makedeps_str.is_empty() {
+            line.push_str(" makedepends=");
+            line.push_str(&makedeps_str);
+        }
+        line.push_str(" desc=");
+        line.push_str(&clean_desc);
+        Ok(line)
     }
 
     /// Parse a single canonical entry line.
@@ -91,6 +119,8 @@ impl RepoIndexEntry {
         let mut digest: Option<[u8; 32]> = None;
         let mut file: Option<&str> = None;
         let mut depends: Option<Vec<String>> = None;
+        let mut kind: Option<&str> = None;
+        let mut makedepends: Option<Vec<String>> = None;
         let mut desc: Option<&str> = None;
 
         let mut rem = line;
@@ -163,6 +193,28 @@ impl RepoIndexEntry {
                         return Err(String::from("duplicate depends field in index entry"));
                     }
                 }
+                "kind" => {
+                    if !matches!(v, "bin" | "sdk" | "src") {
+                        return Err(format!("invalid kind '{v}' in index entry"));
+                    }
+                    if kind.replace(v).is_some() {
+                        return Err(String::from("duplicate kind field in index entry"));
+                    }
+                }
+                "makedepends" => {
+                    let mut list = Vec::new();
+                    if !v.is_empty() {
+                        for dep in v.split(',') {
+                            if dep.is_empty() {
+                                return Err(String::from("empty makedepend in index entry"));
+                            }
+                            list.push(String::from(dep));
+                        }
+                    }
+                    if makedepends.replace(list).is_some() {
+                        return Err(String::from("duplicate makedepends field in index entry"));
+                    }
+                }
                 other => return Err(format!("unknown field '{other}' in index entry")),
             }
         }
@@ -193,6 +245,8 @@ impl RepoIndexEntry {
             sha256,
             file: String::from(file),
             depends,
+            kind: String::from(kind.unwrap_or("bin")),
+            makedepends: makedepends.unwrap_or_default(),
             desc: String::from(desc),
         })
     }
@@ -525,6 +579,14 @@ pub fn run_index(args: &IndexArgs) -> Result<String, String> {
             .filter(|s| !s.is_empty())
             .map(String::from)
             .collect();
+        let makedepends: Vec<String> = bundle
+            .manifest
+            .makedepends
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
         let entry_arch = if bundle.manifest.arch.is_empty() {
             args.arch.clone()
         } else {
@@ -539,6 +601,8 @@ pub fn run_index(args: &IndexArgs) -> Result<String, String> {
             sha256: file_sha256,
             file: String::from(fname),
             depends,
+            kind: String::from(bundle.manifest.kind.as_str()),
+            makedepends,
             desc: bundle.manifest.description.clone(),
         });
     }

@@ -66,86 +66,21 @@ sym elf load_base_hex +PC_HEX:
 stone-host *ARGS:
     cargo run --quiet --manifest-path tools/stone-cli/Cargo.toml -- {{ARGS}}
 
-# Build Ed25519-signed cairn-core .stone package repo (tcc, sqlite3, qjs, git, python, trace + index.stone)
+# Build Ed25519-signed cairn-core .stone package repo (ports, cairn-sdk, doom, -src + index.stone)
 stone-repo arch="aarch64":
     ./scripts/build-stone-repo.sh {{arch}}
 
 # Build kernel + all userspace ELFs for a single architecture
 build arch="aarch64":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    case "{{arch}}" in
-      aarch64)
-        RUSTFLAGS="-C relocation-model=pic" cargo build -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-broker-svc -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig -p cairn-tar -p cairn-hexdump -p cairn-sh-bin -p cairn-stone -p cairn-git-bin -p cairn-trace -p cairn-wg -p cairn-wg-svc -p cairn-store-svc -p cairn-fs-svc -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-fb-svc -p cairn-term -p cairn-clock -p cairn-tracker -p cairn-linux-emu -p cairn-bench --target aarch64-unknown-none
-        ;;
-      x86_64)
-        RUSTFLAGS="-C relocation-model=pic" cargo build -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-broker-svc -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig -p cairn-tar -p cairn-hexdump -p cairn-sh-bin -p cairn-stone -p cairn-git-bin -p cairn-trace -p cairn-wg -p cairn-wg-svc -p cairn-store-svc -p cairn-fs-svc -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-fb-svc -p cairn-term -p cairn-clock -p cairn-tracker -p cairn-linux-emu -p cairn-bench --target x86_64-unknown-none
-        ;;
-      riscv64)
-        RUSTFLAGS="-C relocation-model=pic" cargo build -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-broker-svc -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig -p cairn-tar -p cairn-hexdump -p cairn-sh-bin -p cairn-stone -p cairn-git-bin -p cairn-trace -p cairn-wg -p cairn-wg-svc -p cairn-store-svc -p cairn-fs-svc -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-fb-svc -p cairn-term -p cairn-clock -p cairn-tracker -p cairn-linux-emu -p cairn-bench --target riscv64gc-unknown-none-elf
-        ;;
-      *)
-        echo "Unsupported arch: {{arch}} (expected aarch64 | x86_64 | riscv64)" >&2
-        exit 1
-        ;;
-    esac
+    ROOT_DIR="$PWD" bash -euo pipefail -c 'source scripts/lib-common.sh; cairn_build_all "$1" dev' _ "{{arch}}"
 
 # Build kernel + all userspace ELFs with the slim size-optimized profile (`cairn-slim`)
 build-slim arch="aarch64":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    case "{{arch}}" in
-      aarch64) TARGET="aarch64-unknown-none" ;;
-      x86_64)  TARGET="x86_64-unknown-none" ;;
-      riscv64) TARGET="riscv64gc-unknown-none-elf" ;;
-      *)
-        echo "Unsupported arch: {{arch}} (expected aarch64 | x86_64 | riscv64)" >&2
-        exit 1
-        ;;
-    esac
-    RUSTFLAGS="-C relocation-model=pic" cargo build --profile cairn-slim -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-broker-svc -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig -p cairn-tar -p cairn-hexdump -p cairn-sh-bin -p cairn-stone -p cairn-git-bin -p cairn-trace -p cairn-wg -p cairn-wg-svc -p cairn-store-svc -p cairn-fs-svc -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-fb-svc -p cairn-term -p cairn-clock -p cairn-tracker -p cairn-linux-emu -p cairn-bench --target "$TARGET"
+    ROOT_DIR="$PWD" bash -euo pipefail -c 'source scripts/lib-common.sh; cairn_build_all "$1" cairn-slim' _ "{{arch}}"
 
-# Build slim Stage-2 binaries and seed them into build/store-<arch>.img via cairn-store-seed
+# Build slim Stage-2 binaries and seed them into build/store-<arch>.img (64 MiB default) via lib-common.sh
 seed-store arch="aarch64" *ARGS:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    case "{{arch}}" in
-      aarch64) TARGET="aarch64-unknown-none" ;;
-      x86_64)  TARGET="x86_64-unknown-none" ;;
-      riscv64) TARGET="riscv64gc-unknown-none-elf" ;;
-      *)
-        echo "Unsupported arch: {{arch}} (expected aarch64 | x86_64 | riscv64)" >&2
-        exit 1
-        ;;
-    esac
-    RUSTFLAGS="-C relocation-model=pic" cargo build --profile cairn-slim -p cairn-net-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-audio-svc -p cairn-play -p cairn-httpd -p cairn-sshd -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig -p cairn-tar -p cairn-hexdump -p cairn-sh-bin -p cairn-edit -p cairn-top -p cairn-dmesg -p cairn-lspci -p cairn-stone -p cairn-bench -p cairn-term -p cairn-clock -p cairn-tracker -p cairn-fb-svc -p cairn-linux-emu --target "$TARGET"
-    ./scripts/build-sdk-examples.sh "{{arch}}"
-    ./scripts/build-micropython.sh "{{arch}}"
-    ./scripts/build-linux-guest.sh "{{arch}}"
-    cargo build --quiet --release --manifest-path tools/cairn-store-seed/Cargo.toml
-    BIN_DIR="target/$TARGET/cairn-slim"
-    STAGE2_STAGE="build/stage2-stage-{{arch}}"
-    STORE_IMG="build/store-{{arch}}.img"
-    rm -rf "$STAGE2_STAGE"
-    mkdir -p "$STAGE2_STAGE" build
-    for prog in \
-      net-svc vault-svc pty-svc usb-svc hid-svc time-svc log-svc session-svc \
-      crash-svc dns-svc dev-svc audio-svc play httpd sshd ssh curl nc dig tar hexdump sh \
-      edit top dmesg lspci stone bench term clock tracker fb-svc linux-emu; do
-      cp "$BIN_DIR/$prog" "$STAGE2_STAGE/$prog"
-    done
-    cp "build/sdk-bins-{{arch}}/hello-c.elf" "$STAGE2_STAGE/hello-c"
-    cp "build/sdk-bins-{{arch}}/hello-cpp.elf" "$STAGE2_STAGE/hello-cpp"
-    cp "build/sdk-bins-{{arch}}/hello-zig.elf" "$STAGE2_STAGE/hello-zig"
-    cp "build/sdk-bins-{{arch}}/python.elf" "$STAGE2_STAGE/python"
-    cp "build/linux-guest-{{arch}}/hello-linux.elf" "$STAGE2_STAGE/hello-linux"
-    ./tools/cairn-store-seed/target/release/cairn-store-seed pack "$STORE_IMG" --size-mb "${CAIRN_STORE_MB:-32}" {{ARGS}} "$STAGE2_STAGE"
-    ./tools/cairn-store-seed/target/release/cairn-store-seed put "$STORE_IMG" --size-mb "${CAIRN_STORE_MB:-32}" --name net.conf --kind config --space system --tag role=network --tag schema=cairn.net.v1 userspace/net.conf
-    ./tools/cairn-store-seed/target/release/cairn-store-seed tag "$STORE_IMG" term ui=gui "label=Terminal" "desc=Interactive Cairn shell" "icon=>_"
-    ./tools/cairn-store-seed/target/release/cairn-store-seed tag "$STORE_IMG" tracker ui=gui "label=MIDI Tracker" "desc=4-ch synth & sequencer" "icon=♪" audio=play gui_args=--gui
-    ./tools/cairn-store-seed/target/release/cairn-store-seed tag "$STORE_IMG" clock ui=gui "label=Clock" "desc=Analog clock & stopwatch" "icon=◷" gui_args=--gui
-    ./tools/cairn-store-seed/target/release/cairn-store-seed tag "$STORE_IMG" top ui=gui "label=System Monitor" "desc=Live CPU, RAM & domains" "icon=▤" tier=system gui_args=--gui
-    ./tools/cairn-store-seed/target/release/cairn-store-seed list "$STORE_IMG"
+    ROOT_DIR="$PWD" bash -euo pipefail -c 'source scripts/lib-common.sh; cairn_seed_store_cli "$@"' _ "{{arch}}" {{ARGS}}
 
 # Build kernel + all userspace ELFs for all 3 architectures
 build-all: (build "aarch64") (build "x86_64") (build "riscv64")
@@ -153,9 +88,7 @@ build-all: (build "aarch64") (build "x86_64") (build "riscv64")
 # Strict -D warnings check across host tests and all 3 bare-metal targets
 check-all:
     RUSTFLAGS="-D warnings" cargo test --no-run
-    RUSTFLAGS="-D warnings -C relocation-model=pic" cargo check -p cairn-kernel -p cairn-init -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-broker-svc -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig -p cairn-tar -p cairn-hexdump -p cairn-sh-bin -p cairn-stone -p cairn-git-bin -p cairn-trace -p cairn-wg -p cairn-wg-svc -p cairn-store-svc -p cairn-fs-svc -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-fb-svc -p cairn-audio-svc -p cairn-play -p cairn-term -p cairn-clock -p cairn-tracker -p cairn-linux-emu -p cairn-bench --target aarch64-unknown-none
-    RUSTFLAGS="-D warnings -C relocation-model=pic" cargo check -p cairn-kernel -p cairn-init -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-broker-svc -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig -p cairn-tar -p cairn-hexdump -p cairn-sh-bin -p cairn-stone -p cairn-git-bin -p cairn-trace -p cairn-wg -p cairn-wg-svc -p cairn-store-svc -p cairn-fs-svc -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-fb-svc -p cairn-audio-svc -p cairn-play -p cairn-term -p cairn-clock -p cairn-tracker -p cairn-linux-emu -p cairn-bench --target x86_64-unknown-none
-    RUSTFLAGS="-D warnings -C relocation-model=pic" cargo check -p cairn-kernel -p cairn-init -p cairn-blk-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-broker-svc -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig -p cairn-tar -p cairn-hexdump -p cairn-sh-bin -p cairn-stone -p cairn-git-bin -p cairn-trace -p cairn-wg -p cairn-wg-svc -p cairn-store-svc -p cairn-fs-svc -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-fb-svc -p cairn-audio-svc -p cairn-play -p cairn-term -p cairn-clock -p cairn-tracker -p cairn-linux-emu -p cairn-bench --target riscv64gc-unknown-none-elf
+    ROOT_DIR="$PWD" bash -euo pipefail -c 'source scripts/lib-common.sh; for a in aarch64 x86_64 riscv64; do cairn_check_all "$a"; done'
 
 # Run clippy across all host-testable workspace crates
 clippy:

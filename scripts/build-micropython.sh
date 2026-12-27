@@ -12,57 +12,25 @@ cd "$REPO_ROOT"
 
 # shellcheck source=scripts/lib-common.sh
 source "$REPO_ROOT/scripts/lib-common.sh"
+# shellcheck source=scripts/lib-c-port.sh
+source "$REPO_ROOT/scripts/lib-c-port.sh"
 
 TARGET_ARG="${1:-all}"
 MPY_TAG="v1.24.1"
 MPY_DIR="$REPO_ROOT/build/micropython"
 PORT_DIR="$REPO_ROOT/ports/micropython"
-LLD=""
-NCPU=""
-ZIG_LIB_DIR=""
 
 ensure_toolchain() {
     if [[ -n "$LLD" ]]; then
         return 0
     fi
-    local tool
-    for tool in zig cargo python3 git; do
-        if ! command -v "$tool" >/dev/null 2>&1; then
-            echo "error: required tool '$tool' not found in PATH" >&2
-            exit 1
-        fi
-    done
-
-    if command -v rust-lld >/dev/null 2>&1; then
-        LLD="rust-lld"
-    else
-        local sysroot
-        sysroot="$(rustc --print sysroot)"
-        LLD="$(find "$sysroot/lib/rustlib" -name rust-lld -type f 2>/dev/null | head -n 1 || true)"
-        if [[ -z "$LLD" ]]; then
-            echo "error: rust-lld not found in PATH or rustc sysroot" >&2
-            exit 1
-        fi
-    fi
+    cairn_cport_require_tools zig cargo python3 git
+    cairn_cport_init_toolchain 1
 
     if [[ ! -d "$MPY_DIR/py" ]]; then
         echo "==> Cloning upstream MicroPython ($MPY_TAG) into build/micropython"
         mkdir -p "$REPO_ROOT/build"
         git clone --depth=1 --branch "$MPY_TAG" https://github.com/micropython/micropython.git "$MPY_DIR"
-    fi
-
-    if command -v nproc >/dev/null 2>&1; then
-        NCPU="$(nproc)"
-    elif command -v sysctl >/dev/null 2>&1; then
-        NCPU="$(sysctl -n hw.ncpu)"
-    else
-        NCPU=4
-    fi
-
-    ZIG_LIB_DIR="$(zig env | sed -n 's/.*\.lib_dir = "\([^"]*\)".*/\1/p' | head -n 1)"
-    if [[ -z "$ZIG_LIB_DIR" || ! -d "$ZIG_LIB_DIR/include" ]]; then
-        echo "error: failed to locate zig builtin include directory from 'zig env'" >&2
-        exit 1
     fi
 }
 
@@ -266,41 +234,12 @@ PORT_SRCS=(
 
 build_arch() {
     local arch="$1"
-    local rust_target zig_target linker_script
-    local cc_arch_flags=()
-    local pp_arch_flags=()
-
-    case "$arch" in
-        aarch64)
-            rust_target="aarch64-unknown-none"
-            zig_target="aarch64-freestanding-none"
-            linker_script="$REPO_ROOT/userspace/linker-aarch64.ld"
-            ;;
-        x86_64)
-            rust_target="x86_64-unknown-none"
-            zig_target="x86_64-freestanding-none"
-            linker_script="$REPO_ROOT/userspace/linker-x86_64.ld"
-            cc_arch_flags=(-mno-red-zone -mcmodel=small)
-            pp_arch_flags=(-mno-red-zone -mcmodel=small)
-            ;;
-        riscv64)
-            rust_target="riscv64gc-unknown-none-elf"
-            zig_target="riscv64-freestanding-none"
-            linker_script="$REPO_ROOT/userspace/linker-riscv64.ld"
-            cc_arch_flags=(-mcpu=generic_rv64+m+a+f+d+c -mabi=lp64d -mcmodel=medany)
-            pp_arch_flags=(-mabi=lp64d -mcmodel=medany)
-            ;;
-        *)
-            echo "error: unsupported arch '$arch' (expected aarch64, x86_64, riscv64, or all)" >&2
-            exit 1
-            ;;
-    esac
+    cairn_cport_resolve_arch "$arch"
 
     local out_dir="$REPO_ROOT/build/sdk-bins-$arch"
     local build_dir="$REPO_ROOT/build/micropython-build-$arch"
     local genhdr="$build_dir/genhdr"
     local obj_dir="$build_dir/obj"
-    local rt_target_dir="$REPO_ROOT/build/sdk-rt-target"
 
     if cairn_outputs_up_to_date \
         "$out_dir/python.elf" \
@@ -310,7 +249,7 @@ build_arch() {
         "$REPO_ROOT/sdk/cairn-c-rt/Cargo.toml" \
         "$REPO_ROOT/sdk/cairn-libc" \
         "$REPO_ROOT/include" \
-        "$linker_script" \
+        "$LINKER_SCRIPT" \
         "$REPO_ROOT/crates/cairn-abi/src" \
         "$REPO_ROOT/crates/cairn-rt/src" \
         "$REPO_ROOT/crates/cairn-std/src" \
@@ -321,23 +260,12 @@ build_arch() {
     fi
 
     ensure_toolchain
-    mkdir -p "$out_dir" "$genhdr" "$obj_dir" "$rt_target_dir"
+    mkdir -p "$out_dir" "$genhdr" "$obj_dir"
 
-    echo "==> [$arch] Building cairn-c-rt staticlib ($rust_target)"
-    RUSTFLAGS="-C relocation-model=pic" cargo build \
-        --manifest-path "$REPO_ROOT/sdk/cairn-c-rt/Cargo.toml" \
-        --target-dir "$rt_target_dir" \
-        --release \
-        --target "$rust_target"
-
-    local rt_lib="$rt_target_dir/$rust_target/release/libcairn_c_rt.a"
-    if [[ ! -f "$rt_lib" ]]; then
-        echo "error: missing staticlib $rt_lib" >&2
-        exit 1
-    fi
+    cairn_cport_build_rt "$arch" "$RUST_TARGET"
 
     local common_flags=(
-        -target "$zig_target"
+        -target "$ZIG_TARGET"
         -std=c11
         -ffreestanding
         -fno-builtin
@@ -356,11 +284,11 @@ build_arch() {
         -I"$REPO_ROOT/include"
     )
     local pp_flags=("${common_flags[@]}")
-    if [[ ${#pp_arch_flags[@]} -gt 0 ]]; then
-        pp_flags+=("${pp_arch_flags[@]}")
+    if [[ ${#PP_ARCH_FLAGS[@]} -gt 0 ]]; then
+        pp_flags+=("${PP_ARCH_FLAGS[@]}")
     fi
-    if [[ ${#cc_arch_flags[@]} -gt 0 ]]; then
-        common_flags+=("${cc_arch_flags[@]}")
+    if [[ ${#CC_ARCH_FLAGS[@]} -gt 0 ]]; then
+        common_flags+=("${CC_ARCH_FLAGS[@]}")
     fi
 
     echo "==> [$arch] Generating MicroPython headers (mpversion, qstr, moduledefs, root_pointers)"
@@ -473,30 +401,9 @@ build_arch() {
     fi
 
     echo "==> [$arch] Linking $out_dir/python.elf"
-    "$LLD" -flavor gnu \
-        -T "$linker_script" \
-        --gc-sections \
-        --strip-debug \
-        -pie \
-        --no-dynamic-linker \
-        -o "$out_dir/python.elf" \
-        "${objs[@]}" \
-        "$rt_lib"
+    cairn_cport_link_pie "$LINKER_SCRIPT" "$out_dir/python.elf" lld "${objs[@]}" "$RT_LIB"
 
     ls -lh "$out_dir/python.elf"
 }
 
-case "$TARGET_ARG" in
-    all)
-        build_arch aarch64
-        build_arch x86_64
-        build_arch riscv64
-        ;;
-    aarch64|x86_64|riscv64)
-        build_arch "$TARGET_ARG"
-        ;;
-    *)
-        echo "Usage: $0 <aarch64|x86_64|riscv64|all>" >&2
-        exit 1
-        ;;
-esac
+cairn_cport_dispatch_arch "$TARGET_ARG" build_arch "$0"

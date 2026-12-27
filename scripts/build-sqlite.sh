@@ -10,6 +10,9 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
+# shellcheck source=scripts/lib-c-port.sh
+source "$REPO_ROOT/scripts/lib-c-port.sh"
+
 TARGET_ARG="${1:-all}"
 SQLITE_VER="3490100"
 SQLITE_YEAR="2025"
@@ -17,36 +20,8 @@ SQLITE_URL="https://www.sqlite.org/${SQLITE_YEAR}/sqlite-amalgamation-${SQLITE_V
 SQLITE_DIR="$REPO_ROOT/build/sqlite"
 PORT_DIR="$REPO_ROOT/ports/sqlite"
 
-for tool in zig cargo curl unzip; do
-    if ! command -v "$tool" >/dev/null 2>&1; then
-        echo "error: required tool '$tool' not found in PATH" >&2
-        exit 1
-    fi
-done
-
-SYSROOT="$(rustc --print sysroot)"
-
-if command -v rust-lld >/dev/null 2>&1; then
-    LLD="rust-lld"
-else
-    LLD="$(find "$SYSROOT/lib/rustlib" -name rust-lld -type f 2>/dev/null | head -n 1 || true)"
-    if [[ -z "$LLD" ]]; then
-        echo "error: rust-lld not found in PATH or rustc sysroot" >&2
-        exit 1
-    fi
-fi
-
-if command -v llvm-strip >/dev/null 2>&1; then
-    LLVM_STRIP="llvm-strip"
-else
-    LLVM_STRIP="$(find "$SYSROOT/lib/rustlib" -name llvm-strip -type f 2>/dev/null | head -n 1 || true)"
-fi
-
-ZIG_LIB_DIR="$(zig env | sed -n 's/.*\.lib_dir = "\([^"]*\)".*/\1/p' | head -n 1)"
-if [[ -z "$ZIG_LIB_DIR" || ! -d "$ZIG_LIB_DIR/include" ]]; then
-    echo "error: failed to locate zig builtin include directory from 'zig env'" >&2
-    exit 1
-fi
+cairn_cport_require_tools zig cargo curl unzip
+cairn_cport_init_toolchain 1
 
 if [[ ! -f "$SQLITE_DIR/sqlite3.c" || ! -f "$SQLITE_DIR/sqlite3.h" ]]; then
     echo "==> Downloading SQLite amalgamation (${SQLITE_VER}) into build/sqlite"
@@ -71,53 +46,16 @@ SQLITE_DEFS=(
 
 build_arch() {
     local arch="$1"
-    local rust_target zig_target linker_script
-    local cc_arch_flags=()
-
-    case "$arch" in
-        aarch64)
-            rust_target="aarch64-unknown-none"
-            zig_target="aarch64-freestanding-none"
-            linker_script="$REPO_ROOT/userspace/linker-aarch64.ld"
-            ;;
-        x86_64)
-            rust_target="x86_64-unknown-none"
-            zig_target="x86_64-freestanding-none"
-            linker_script="$REPO_ROOT/userspace/linker-x86_64.ld"
-            cc_arch_flags=(-mno-red-zone -mcmodel=small)
-            ;;
-        riscv64)
-            rust_target="riscv64gc-unknown-none-elf"
-            zig_target="riscv64-freestanding-none"
-            linker_script="$REPO_ROOT/userspace/linker-riscv64.ld"
-            cc_arch_flags=(-mcpu=generic_rv64+m+a+f+d+c -mabi=lp64d -mcmodel=medany)
-            ;;
-        *)
-            echo "error: unsupported arch '$arch' (expected aarch64, x86_64, riscv64, or all)" >&2
-            exit 1
-            ;;
-    esac
+    cairn_cport_resolve_arch "$arch"
 
     local out_dir="$REPO_ROOT/build/sdk-bins-$arch"
     local obj_dir="$REPO_ROOT/build/sqlite-build-$arch/obj"
-    local rt_target_dir="$REPO_ROOT/build/sdk-rt-target"
-    mkdir -p "$out_dir" "$obj_dir" "$rt_target_dir"
+    mkdir -p "$out_dir" "$obj_dir"
 
-    echo "==> [$arch] Building cairn-c-rt staticlib ($rust_target)"
-    RUSTFLAGS="-C relocation-model=pic" cargo build \
-        --manifest-path "$REPO_ROOT/sdk/cairn-c-rt/Cargo.toml" \
-        --target-dir "$rt_target_dir" \
-        --release \
-        --target "$rust_target"
-
-    local rt_lib="$rt_target_dir/$rust_target/release/libcairn_c_rt.a"
-    if [[ ! -f "$rt_lib" ]]; then
-        echo "error: missing staticlib $rt_lib" >&2
-        exit 1
-    fi
+    cairn_cport_build_rt "$arch" "$RUST_TARGET"
 
     local common_flags=(
-        -target "$zig_target"
+        -target "$ZIG_TARGET"
         -std=c11
         -ffreestanding
         -fno-builtin
@@ -133,8 +71,8 @@ build_arch() {
         -I"$SQLITE_DIR"
         -I"$REPO_ROOT/include"
     )
-    if [[ ${#cc_arch_flags[@]} -gt 0 ]]; then
-        common_flags+=("${cc_arch_flags[@]}")
+    if [[ ${#CC_ARCH_FLAGS[@]} -gt 0 ]]; then
+        common_flags+=("${CC_ARCH_FLAGS[@]}")
     fi
 
     echo "==> [$arch] Compiling SQLite amalgamation & Cairn port sources"
@@ -168,42 +106,17 @@ build_arch() {
 
     local out_elf="$out_dir/sqlite3.elf"
     echo "==> [$arch] Linking $out_elf"
-    "$LLD" -flavor gnu \
-        -T "$linker_script" \
-        --gc-sections \
-        -pie \
-        --no-dynamic-linker \
-        -z max-page-size=0x1000 \
-        -o "$out_elf" \
-        "$obj_dir/main.o" \
-        "$obj_dir/cairn_vfs.o" \
-        "$obj_dir/cairn_libc.o" \
-        "$obj_dir/sqlite3.o" \
-        "$rt_lib"
-
-    if [[ -n "$LLVM_STRIP" ]]; then
-        "$LLVM_STRIP" --strip-debug "$out_elf"
-    fi
+    cairn_cport_link_pie "$LINKER_SCRIPT" "$out_elf" post \
+        "$obj_dir/main.o" "$obj_dir/cairn_vfs.o" "$obj_dir/cairn_libc.o" "$obj_dir/sqlite3.o" "$RT_LIB"
 
     ls -lh "$out_elf"
 }
 
-case "$TARGET_ARG" in
-    all)
-        build_arch aarch64
-        build_arch x86_64
-        build_arch riscv64
-        echo "==> Summary:"
-        ls -lh \
-            "$REPO_ROOT/build/sdk-bins-aarch64/sqlite3.elf" \
-            "$REPO_ROOT/build/sdk-bins-x86_64/sqlite3.elf" \
-            "$REPO_ROOT/build/sdk-bins-riscv64/sqlite3.elf"
-        ;;
-    aarch64|x86_64|riscv64)
-        build_arch "$TARGET_ARG"
-        ;;
-    *)
-        echo "Usage: $0 <aarch64|x86_64|riscv64|all>" >&2
-        exit 1
-        ;;
-esac
+cairn_cport_dispatch_arch "$TARGET_ARG" build_arch "$0"
+if [[ "$TARGET_ARG" == "all" ]]; then
+    echo "==> Summary:"
+    ls -lh \
+        "$REPO_ROOT/build/sdk-bins-aarch64/sqlite3.elf" \
+        "$REPO_ROOT/build/sdk-bins-x86_64/sqlite3.elf" \
+        "$REPO_ROOT/build/sdk-bins-riscv64/sqlite3.elf"
+fi

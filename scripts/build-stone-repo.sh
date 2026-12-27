@@ -2,8 +2,10 @@
 set -euo pipefail
 
 # Build Cairn OS's Ed25519-signed `.stone` package repository (`cairn-core`)
-# containing our L0 native ports (`tcc`, `sqlite3`, `qjs`, `git`, `python`, `trace`)
-# plus the signed `index.stone` + `repo.pub` into `build/stone-repo-<arch>/`.
+# containing L0 native ports (`tcc`, `sqlite3`, `qjs`, `git`, `python`, `trace`,
+# `wg`, `wg-svc`, `doom`), `cairn-sdk`, and Paru-style `-src` source packages
+# (`hello-src`, `doom-src`), plus the signed `index.stone` + `repo.pub` into
+# `build/stone-repo-<arch>/`.
 #
 # Usage:
 #   scripts/build-stone-repo.sh [aarch64|x86_64|riscv64|all]
@@ -107,14 +109,27 @@ build_arch() {
 
     local slim_dir="$ROOT_DIR/target/$target/cairn-slim"
     local sdk_dir="$ROOT_DIR/build/sdk-bins-$arch"
+    local rt_lib="$ROOT_DIR/build/sdk-rt-target/$target/release/libcairn_c_rt.a"
+    local libc_lib="$ROOT_DIR/build/libc-$arch/libcairn_libc.a"
+    local doom_elf="$ROOT_DIR/build/ports/doom-$arch.elf"
 
-    # 2. Ensure C/SDK L0 port ELFs exist (building incrementally only if missing).
+    # 2. Ensure C/SDK L0 port ELFs & SDK static libraries exist (building incrementally if missing).
     ensure_sdk_bin "$arch" "tcc" "$ROOT_DIR/scripts/build-tcc.sh"
     ensure_sdk_bin "$arch" "sqlite3" "$ROOT_DIR/scripts/build-sqlite.sh"
     ensure_sdk_bin "$arch" "qjs" "$ROOT_DIR/scripts/build-quickjs.sh"
     ensure_sdk_bin "$arch" "python" "$ROOT_DIR/scripts/build-micropython.sh"
 
-    # 3. Pack and Ed25519-sign all 6 `.stone` bundles into build/stone-repo-<arch>/.
+    if [[ ! -f "$libc_lib" || ! -f "$rt_lib" ]]; then
+        echo "[stone-repo] [$arch] Building cairn-libc + cairn-c-rt SDK libraries..."
+        "$ROOT_DIR/scripts/build-libc.sh" "$arch"
+    fi
+
+    if [[ ! -f "$doom_elf" ]]; then
+        echo "[stone-repo] [$arch] Missing doom-$arch.elf; invoking build-doom.sh $arch..."
+        "$ROOT_DIR/scripts/build-doom.sh" "$arch"
+    fi
+
+    # 3. Pack and Ed25519-sign all `.stone` bundles into build/stone-repo-<arch>/.
     local repo_dir="$ROOT_DIR/build/stone-repo-$arch"
     rm -rf "$repo_dir"
     mkdir -p "$repo_dir"
@@ -151,6 +166,83 @@ build_arch() {
         "wg-svc" "0.1.0" "net" \
         "Isolated WireGuard tunnel service (cairn.wg.v1)"
 
+    # Pack `cairn-sdk.stone` (`--kind sdk`: headers, cairn-libc, cairn-c-rt, linker script).
+    "$STONE_BIN" pack \
+        --kind sdk \
+        --name cairn-sdk \
+        --version 0.1.0 \
+        --arch "$arch" \
+        --key "$KEY_PRIV" \
+        --caps "fs,store" \
+        --desc "Cairn OS native C SDK (cairn_app.h, cairn-libc, cairn-c-rt, linker script)" \
+        --asset "include/cairn_app.h=$ROOT_DIR/include/cairn_app.h" \
+        --asset "include/cairn.h=$ROOT_DIR/include/cairn.h" \
+        --asset-dir "cairn-libc/include=$ROOT_DIR/sdk/cairn-libc/include" \
+        --asset-dir "cairn-libc/src=$ROOT_DIR/sdk/cairn-libc/src" \
+        --asset "lib/libcairn_c_rt.a=$rt_lib" \
+        --asset "lib/libcairn_libc.a=$libc_lib" \
+        --asset "lib/linker.ld=$ROOT_DIR/userspace/linker-$arch.ld" \
+        --out "$repo_dir/cairn-sdk.stone" >/dev/null
+    "$STONE_BIN" verify "$repo_dir/cairn-sdk.stone" --pubkey "$KEY_PUB" >/dev/null
+
+    # Pack `hello-src.stone` (`--kind src`, minimal fast-compiling L0 C test package).
+    "$STONE_BIN" pack \
+        --kind src \
+        --name hello-src \
+        --version 0.1.0 \
+        --arch "$arch" \
+        --makedepends "tcc,cairn-sdk" \
+        --key "$KEY_PRIV" \
+        --caps "stdio,store" \
+        --desc "Minimal L0 C smoke-test source package (STONEBUILD)" \
+        --asset-dir ".=$ROOT_DIR/ports/hello-src" \
+        --out "$repo_dir/hello-src.stone" >/dev/null
+    "$STONE_BIN" verify "$repo_dir/hello-src.stone" --pubkey "$KEY_PUB" >/dev/null
+
+    # Pack `doom.stone` (`--kind bin`, GUI Start Menu tags + bundled DOOM.wad if present).
+    local doom_wad="$ROOT_DIR/ports/doom/DOOM.wad"
+    local doom_pack_extra=()
+    if [[ -f "$doom_wad" ]]; then
+        doom_pack_extra+=(--asset "DOOM.wad=$doom_wad" --asset-tag "DOOM.wad:app=doom")
+    fi
+    "$STONE_BIN" pack "$doom_elf" \
+        --kind bin \
+        --name doom \
+        --version 1.10 \
+        --arch "$arch" \
+        --key "$KEY_PRIV" \
+        --caps "stdio,fs,store,gui,audio" \
+        --desc "Official id Software DOOM (1993)" \
+        --tag "ui=gui" \
+        --tag "label=DOOM" \
+        --tag "desc=Official id Software DOOM (1993)" \
+        --tag "icon=doom" \
+        --tag "audio=play" \
+        ${doom_pack_extra[@]+"${doom_pack_extra[@]}"} \
+        --out "$repo_dir/doom.stone" >/dev/null
+    "$STONE_BIN" verify "$repo_dir/doom.stone" --pubkey "$KEY_PUB" >/dev/null
+
+    # Pack `doom-src.stone` (`--kind src`, makedepends=tcc,cairn-sdk + full source tree + DOOM.wad if present).
+    local doom_src_extra=()
+    if [[ -f "$doom_wad" ]]; then
+        doom_src_extra+=(--asset "DOOM.wad=$doom_wad")
+    fi
+    "$STONE_BIN" pack \
+        --kind src \
+        --name doom-src \
+        --version 1.10 \
+        --arch "$arch" \
+        --makedepends "tcc,cairn-sdk" \
+        --key "$KEY_PRIV" \
+        --caps "stdio,fs,store,gui,audio" \
+        --desc "Official id Software DOOM (1993) source package (STONEBUILD)" \
+        --asset "STONEBUILD=$ROOT_DIR/ports/doom/STONEBUILD" \
+        --asset-dir "cairn=$ROOT_DIR/ports/doom/cairn" \
+        --asset-dir "upstream/linuxdoom-1.10=$ROOT_DIR/ports/doom/upstream/linuxdoom-1.10" \
+        ${doom_src_extra[@]+"${doom_src_extra[@]}"} \
+        --out "$repo_dir/doom-src.stone" >/dev/null
+    "$STONE_BIN" verify "$repo_dir/doom-src.stone" --pubkey "$KEY_PUB" >/dev/null
+
     # 4. Generate and cryptographically verify `index.stone` + `repo.pub`.
     "$STONE_BIN" index "$repo_dir" \
         --key "$KEY_PRIV" \
@@ -165,7 +257,10 @@ build_arch() {
     printf "  %-18s %12s  %10s\n" "ARTIFACT" "BYTES" "SIZE"
     local total_bytes=0
     local f name bytes human
-    for name in tcc.stone sqlite3.stone qjs.stone git.stone python.stone trace.stone wg.stone wg-svc.stone index.stone repo.pub; do
+    for name in \
+        tcc.stone sqlite3.stone qjs.stone git.stone python.stone trace.stone \
+        wg.stone wg-svc.stone cairn-sdk.stone hello-src.stone doom.stone doom-src.stone \
+        index.stone repo.pub; do
         f="$repo_dir/$name"
         bytes="$(wc -c < "$f" | tr -d ' ')"
         total_bytes=$((total_bytes + bytes))
