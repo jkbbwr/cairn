@@ -457,8 +457,10 @@ try:
 
         # Small settle delay, then pace one character per 80ms while draining serial redraws
         # so cairn-sh finishes each line-editor render and never drops a UART RX byte.
+        workers = os.environ.get("CAIRN_HTTPD_WORKERS", "1").strip() or "1"
+        worker_flag = f" --workers {workers}" if workers != "1" else ""
         time.sleep(0.5)
-        send_paced(b"httpd 8080 --quiet\r")
+        send_paced(f"httpd 8080 --quiet{worker_flag}\r".encode("ascii"))
 
         if not wait_for_serial([b"httpd: listening on 0.0.0.0:8080"], timeout_s=20.0):
             raise RuntimeError(f"Cairn httpd did not report listening (see {serial_log_path})")
@@ -476,10 +478,12 @@ try:
             qemu_proc.stdin.write(b"\x03")
             qemu_proc.stdin.flush()
             if wait_for_serial([b"httpd: stopped"], timeout_s=5.0):
-                time.sleep(0.35)
                 serial_buf.clear()
-                print("[bench-httpd] Running Cairn native in-guest 127.0.0.1 loopback benchmark (zero SLIRP)...")
-                send_paced(b"httpd 8081 --bench-local\r")
+                wait_for_serial([b"\xe2\x96\xb8"], timeout_s=5.0)
+                time.sleep(0.25)
+                serial_buf.clear()
+                print(f"[bench-httpd] Running Cairn native in-guest 127.0.0.1 loopback benchmark (zero SLIRP, workers={workers})...")
+                send_paced(f"httpd 8081 --bench-local{worker_flag}\r".encode("ascii"))
                 wait_for_serial([b"LOCAL-BENCH|Conn:close GET /"], timeout_s=25.0)
                 time.sleep(0.25)
                 fd_inner = qemu_proc.stdout.fileno()

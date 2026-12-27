@@ -7,7 +7,7 @@ use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr::addr_of_mut;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 use super::cpu::{CpuLocal, IA32_GS_BASE, IA32_KERNEL_GS_BASE, read_cr3, write_cr3, wrmsr};
 use crate::arch::{MAX_CPUS, PerCpu};
@@ -60,6 +60,8 @@ static AP_ENTRY_FN: AtomicUsize = AtomicUsize::new(0);
 static SHOOTDOWN_LOCK: AtomicBool = AtomicBool::new(false);
 /// Monotonic TLB shootdown generation incremented on each cross-core broadcast.
 static SHOOTDOWN_GEN: AtomicU64 = AtomicU64::new(0);
+/// Target logical ASID for the active shootdown (`0` = all contexts).
+static SHOOTDOWN_TARGET_ASID: AtomicU16 = AtomicU16::new(0);
 /// Per-CPU latest acknowledged TLB shootdown generation so stale ACKs from a timed-out
 /// shootdown can never prematurely satisfy a subsequent shootdown.
 static CPU_SHOOTDOWN_ACK_GEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
@@ -402,17 +404,23 @@ pub fn handle_ipi() {
 /// active shootdown generation, flushing cached PCIDs/TLB, and publishing this CPU's ack generation.
 #[inline]
 pub fn handle_tlb_shootdown() {
-    // Capture generation BEFORE flushing CR3 so this flush is only credited to shootdowns
-    // whose page-table updates were already visible when the CR3 reload executed.
+    // Capture generation and target ASID BEFORE flushing CR3 so this flush is only credited to
+    // shootdowns whose page-table updates were already visible when the invalidation executed.
     let shootdown_gen = SHOOTDOWN_GEN.load(Ordering::Acquire);
+    let target_asid = SHOOTDOWN_TARGET_ASID.load(Ordering::Acquire);
     if super::user::is_pcid_enabled() {
-        super::vspace::clear_local_cpu_pcids();
-        if super::user::is_invpcid_enabled() {
-            unsafe { super::vspace::invpcid_all_context() };
+        if target_asid != 0 && super::user::is_invpcid_enabled() {
+            let pcid = super::vspace::pcid_for_asid(target_asid);
+            unsafe { super::vspace::invpcid_single_context(pcid) };
         } else {
-            let cr3 = read_cr3() & !super::vspace::CR3_NOFLUSH;
-            unsafe {
-                write_cr3(cr3);
+            super::vspace::clear_local_cpu_pcids();
+            if super::user::is_invpcid_enabled() {
+                unsafe { super::vspace::invpcid_all_context() };
+            } else {
+                let cr3 = read_cr3() & !super::vspace::CR3_NOFLUSH;
+                unsafe {
+                    write_cr3(cr3);
+                }
             }
         }
     } else {
@@ -425,6 +433,76 @@ pub fn handle_tlb_shootdown() {
     if me < MAX_CPUS {
         CPU_SHOOTDOWN_ACK_GEN[me].fetch_max(shootdown_gen, Ordering::Release);
     }
+}
+
+/// Sends `TLB_SHOOTDOWN_VECTOR` (`0xF1`) ONLY to online remote CPUs whose bits are set in
+/// `remote_mask` and waits (bounded) for those exact targets to acknowledge the generation.
+fn send_targeted_shootdown_ipis(asid: u16, remote_mask: u64) {
+    if remote_mask == 0 || online_cpu_count() <= 1 {
+        return;
+    }
+
+    let mut lock_spins = 0u64;
+    let mut locked = false;
+    while lock_spins < SHOOTDOWN_MAX_SPINS {
+        if SHOOTDOWN_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            locked = true;
+            break;
+        }
+        core::hint::spin_loop();
+        lock_spins += 1;
+    }
+
+    if !locked {
+        return;
+    }
+
+    SHOOTDOWN_TARGET_ASID.store(asid, Ordering::Release);
+    let shootdown_gen = SHOOTDOWN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let me = super::cpu::current_cpu().cpu_id as usize;
+    let mut sent_mask = 0u32;
+
+    for cpu_id in 0..MAX_CPUS {
+        if cpu_id == me || (remote_mask & (1u64 << cpu_id)) == 0 {
+            continue;
+        }
+        if cpu_per_cpu(cpu_id).online.load(Ordering::Acquire) != 0 {
+            let lapic_id = CPU_LAPIC_ID[cpu_id].load(Ordering::Acquire);
+            sent_mask |= 1u32 << cpu_id;
+            super::apic::send_ipi_vector(lapic_id, TLB_SHOOTDOWN_VECTOR);
+        }
+    }
+
+    if sent_mask != 0 {
+        let start_ns = monotonic_ns();
+        let mut spins = 0u64;
+        loop {
+            let mut all_acked = true;
+            for cpu_id in 0..MAX_CPUS {
+                if (sent_mask & (1u32 << cpu_id)) != 0
+                    && CPU_SHOOTDOWN_ACK_GEN[cpu_id].load(Ordering::Acquire) < shootdown_gen
+                {
+                    all_acked = false;
+                    break;
+                }
+            }
+            if all_acked {
+                break;
+            }
+            core::hint::spin_loop();
+            spins += 1;
+            if monotonic_ns().saturating_sub(start_ns) >= SHOOTDOWN_TIMEOUT_NS
+                || spins >= SHOOTDOWN_MAX_SPINS
+            {
+                break;
+            }
+        }
+    }
+
+    SHOOTDOWN_LOCK.store(false, Ordering::Release);
 }
 
 /// Flushes local TLB (PCID-aware) and, when multiple CPUs are online, broadcasts
@@ -448,80 +526,57 @@ pub fn tlb_shootdown_all() {
         }
     }
 
-    if online_cpu_count() <= 1 {
-        return;
-    }
-
-    let mut lock_spins = 0u64;
-    let mut locked = false;
-    while lock_spins < SHOOTDOWN_MAX_SPINS {
-        if SHOOTDOWN_LOCK
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            locked = true;
-            break;
-        }
-        core::hint::spin_loop();
-        lock_spins += 1;
-    }
-
-    if !locked {
-        return;
-    }
-
-    let shootdown_gen = SHOOTDOWN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     let me = super::cpu::current_cpu().cpu_id as usize;
-    let mut target_mask = 0u32;
-
-    for cpu_id in 0..MAX_CPUS {
-        if cpu_id == me {
-            continue;
-        }
-        if cpu_per_cpu(cpu_id).online.load(Ordering::Acquire) != 0 {
-            let lapic_id = CPU_LAPIC_ID[cpu_id].load(Ordering::Acquire);
-            target_mask |= 1u32 << cpu_id;
-            super::apic::send_ipi_vector(lapic_id, TLB_SHOOTDOWN_VECTOR);
-        }
-    }
-
-    if target_mask != 0 {
-        let start_ns = monotonic_ns();
-        let mut spins = 0u64;
-        loop {
-            let mut all_acked = true;
-            for cpu_id in 0..MAX_CPUS {
-                if (target_mask & (1u32 << cpu_id)) != 0
-                    && CPU_SHOOTDOWN_ACK_GEN[cpu_id].load(Ordering::Acquire) < shootdown_gen
-                {
-                    all_acked = false;
-                    break;
-                }
-            }
-            if all_acked {
-                break;
-            }
-            core::hint::spin_loop();
-            spins += 1;
-            if monotonic_ns().saturating_sub(start_ns) >= SHOOTDOWN_TIMEOUT_NS
-                || spins >= SHOOTDOWN_MAX_SPINS
-            {
-                break;
-            }
-        }
-    }
-
-    SHOOTDOWN_LOCK.store(false, Ordering::Release);
+    let all_remote = if me < 64 { !(1u64 << me) } else { u64::MAX };
+    send_targeted_shootdown_ipis(0, all_remote);
 }
 
-/// Performs an ASID/PCID-targeted cross-core TLB shootdown on x86_64 via the generational
-/// `TLB_SHOOTDOWN_VECTOR` IPI protocol (marking the target PCID dirty on all CPUs first).
+/// Performs an ASID/PCID-targeted TLB shootdown restricted to the CPUs in `cpu_mask`:
+/// - Always invalidates `asid`'s PCID across all CPUs' clean bitmaps and flushes locally.
+/// - Sends ZERO cross-CPU shootdown IPIs when `cpu_mask` has no remote bits set.
+/// - Otherwise sends `TLB_SHOOTDOWN_VECTOR` IPIs ONLY to CPUs in `cpu_mask` (excluding self).
+#[inline]
+pub fn tlb_shootdown_asid_mask(asid: u16, cpu_mask: u64) {
+    if asid == 0 {
+        if cpu_mask == u64::MAX {
+            tlb_shootdown_all();
+            return;
+        }
+        if super::user::is_pcid_enabled() {
+            super::vspace::invalidate_all_pcids_all_cpus();
+            if super::user::is_invpcid_enabled() {
+                unsafe { super::vspace::invpcid_all_context() };
+            } else {
+                let cr3 = read_cr3() & !super::vspace::CR3_NOFLUSH;
+                unsafe {
+                    write_cr3(cr3);
+                }
+            }
+        } else {
+            let cr3 = read_cr3();
+            unsafe {
+                write_cr3(cr3);
+            }
+        }
+    } else {
+        // Marks `pcid` dirty on all CPUs (so non-running CPUs flush automatically on next
+        // `VSpace::activate()`) and invalidates locally via `invpcid` / `CR3`.
+        super::vspace::VSpace::flush_asid(asid);
+    }
+
+    let me = super::cpu::current_cpu().cpu_id as usize;
+    let remote_mask = if me < 64 {
+        cpu_mask & !(1u64 << me)
+    } else {
+        cpu_mask
+    };
+    send_targeted_shootdown_ipis(asid, remote_mask);
+}
+
+/// Performs an ASID/PCID-targeted cross-core TLB shootdown on x86_64 across all other online CPUs.
 #[inline]
 pub fn tlb_shootdown_asid(asid: u16) {
-    if super::user::is_pcid_enabled() {
-        super::vspace::invalidate_pcid_all_cpus(super::vspace::pcid_for_asid(asid));
-    }
-    tlb_shootdown_all();
+    tlb_shootdown_asid_mask(asid, u64::MAX);
 }
 
 /// Returns monotonic elapsed nanoseconds derived from `rdtsc` and CPUID `0x15`/`0x16`

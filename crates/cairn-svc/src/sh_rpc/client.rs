@@ -553,7 +553,9 @@ impl ShellRpcClient {
         } else {
             0
         };
-        let cqe = self.call_req_simple(
+        let prev_wait = self.rpc.max_wait_iters();
+        self.rpc.set_max_wait_iters(u32::MAX);
+        let cqe_res = self.call_req_simple(
             sys,
             sh_op::EXEC_USER_PROGRAM,
             [flags, slot_cap as u64, 0, 0],
@@ -571,7 +573,9 @@ impl ShellRpcClient {
                 }
                 w.write_kv_list(launch_env)
             },
-        )?;
+        );
+        self.rpc.set_max_wait_iters(prev_wait);
+        let cqe = cqe_res?;
         self.rpc.verify_slab_cqe(&cqe, SH_RESP_SLOT_IDX)?;
 
         let resp_len = (cqe.result as usize).min(slot_cap);

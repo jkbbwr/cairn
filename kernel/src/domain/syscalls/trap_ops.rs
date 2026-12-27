@@ -11,7 +11,6 @@ use cairn_rt::USER_BOOTSTRAP_VA;
 
 use crate::arch::MapFlags;
 use crate::arch::vspace::VSpace;
-use crate::domain::scheduler::wake_idle_scheduler_core_prefer;
 use crate::domain::state::domain_meta;
 use crate::domain::{
     ACTIVE_BITMAP_VA, KernelRuntime, SLAB_VA, SYS_CONS_VA, SYS_PROD_VA, USER_STACK_PAGES,
@@ -90,6 +89,9 @@ impl KernelRuntime {
         self.domains[domain_idx].owned_frames.push(frame_pa);
         self.domains[tidx].syscall_trap_supervisor = Some(domain_idx);
         self.domains[tidx].syscall_trap_frame_pa = frame_pa.0;
+        if let Some(meta) = domain_meta(target_id) {
+            meta.syscall_trapped.store(true, Ordering::Release);
+        }
 
         // A syscall-trapped foreign domain never accesses Cairn's native ring/bootstrap
         // mappings. Unmap them before start so unmodified foreign ELFs (e.g. static musl
@@ -174,10 +176,9 @@ impl KernelRuntime {
                         (*frame_ptr).ret = ret_val;
                     }
                 }
-                let pref = vc.last_cpu;
                 vc.state = VCoreState::Runnable;
                 self.sync_domain_meta(tidx);
-                wake_idle_scheduler_core_prefer(crate::arch::current_cpu().cpu_id, pref);
+                self.enqueue_and_wake(tidx, trapped_vidx);
                 Cqe::simple(sqe.user_data, errno::OK, 0)
             }
             syscall_reply::TERMINATE => {
@@ -265,7 +266,6 @@ impl KernelRuntime {
 
         let victims = self.dag.detect_and_break_cycles();
         if !victims.is_empty() {
-            let me = crate::arch::current_cpu().cpu_id;
             for &vid in &victims {
                 if let Some(vidx) = self.find_domain_idx(vid) {
                     if self.domains[vidx].is_dead() {
@@ -286,20 +286,20 @@ impl KernelRuntime {
                         victims.len() as u64,
                     );
                     let mut woke = false;
-                    let mut pref_cpu = None;
-                    for vc in &mut self.domains[vidx].vcores {
-                        if matches!(vc.state, VCoreState::Parked { .. }) {
-                            vc.state = VCoreState::Runnable;
-                            vc.ctx.set_return(errno::ERR_DEADLOCK);
-                            if pref_cpu.is_none() {
-                                pref_cpu = vc.last_cpu;
-                            }
+                    let vcount = self.domains[vidx].vcores.len();
+                    for vi in 0..vcount {
+                        if matches!(self.domains[vidx].vcores[vi].state, VCoreState::Parked { .. })
+                        {
+                            self.domains[vidx].vcores[vi].state = VCoreState::Runnable;
+                            self.domains[vidx].vcores[vi]
+                                .ctx
+                                .set_return(errno::ERR_DEADLOCK);
+                            self.enqueue_and_wake(vidx, vi);
                             woke = true;
                         }
                     }
                     if woke {
                         self.sync_domain_meta(vidx);
-                        wake_idle_scheduler_core_prefer(me, pref_cpu);
                     }
                 }
             }

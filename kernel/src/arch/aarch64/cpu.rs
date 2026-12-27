@@ -45,6 +45,22 @@ pub fn wait_for_interrupt() {
     }
 }
 
+/// Atomically sleeps until an interrupt is pending while IRQs are masked (`DAIF.I = 1`),
+/// then unmasks IRQs so any pending interrupt handler runs immediately without a lost-IRQ
+/// window between Dekker checks and `wfi`.
+#[inline]
+pub fn wait_for_interrupt_atomic() {
+    unsafe {
+        asm!(
+            "dsb sy",
+            "wfi",
+            "msr daifclr, #2",
+            "isb",
+            options(nomem, nostack)
+        );
+    }
+}
+
 /// Powers off QEMU `virt` cleanly via PSCI 0.2 `SYSTEM_OFF` (`0x8400_0008`).
 pub fn shutdown() -> ! {
     const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;

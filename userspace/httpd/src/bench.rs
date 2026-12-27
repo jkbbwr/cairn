@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use cairn::abi::errno;
 use cairn::prelude::*;
 use cairn::std::{io, net, thread, time};
-use cairn::task::{self, AsyncTcpListener, AsyncTcpStream, Either};
+use cairn::task::{self, AsyncTcpListener, AsyncTcpStream, Either, oneshot};
 
 use crate::http::{
     DEFAULT_INDEX_BODY, ParseOutcome, parse_http_request, write_entity_response_into,
@@ -77,42 +77,39 @@ pub(crate) async fn run_local_bench(
     state: Arc<ServerState>,
     workers: usize,
 ) -> cairn::Result<()> {
-    let stop = Arc::new(AtomicBool::new(false));
     let ready = Arc::new(AtomicBool::new(false));
 
     // When `--workers >= 2` is passed, run the HTTP server on a dedicated SMP VCore with its
     // own lock-free direct `net-svc` channel while VCore 0 drives the 4 concurrent clients.
-    let server_vcore = if workers >= 2 {
-        let stop_srv = stop.clone();
+    let (mut stop_tx, server_vcore) = if workers >= 2 {
+        let (tx, mut srv_stop_rx) = oneshot::channel::<()>();
         let ready_srv = ready.clone();
         let state_srv = state.clone();
-        Some(thread::spawn(move || {
-            let _ = net::open_worker_channel();
+        let handle = thread::spawn(move || {
+            if cairn::rt::open_vcore_net_channel().is_err() {
+                ready_srv.store(true, Ordering::Release);
+                return;
+            }
             let Ok(listener) = AsyncTcpListener::bind(port) else {
                 ready_srv.store(true, Ordering::Release);
                 return;
             };
             ready_srv.store(true, Ordering::Release);
             task::block_on(async move {
-                let stop_fut = async {
-                    while !stop_srv.load(Ordering::Acquire) {
-                        task::sleep_ms(1).await;
-                    }
-                };
-                let mut stop_fut = core::pin::pin!(stop_fut);
                 loop {
-                    match task::select2(listener.accept(), stop_fut.as_mut()).await {
+                    match task::select2(listener.accept(), &mut srv_stop_rx).await {
                         Either::Left(Ok((stream, ip, p))) => {
                             task::spawn(handle_client(stream, ip, p, state_srv.clone()));
                         }
                         Either::Left(Err(_)) => task::yield_now().await,
-                        Either::Right(()) => break,
+                        Either::Right(_) => break,
                     }
                 }
             });
-        }))
+        });
+        (Some(tx), Some(handle))
     } else {
-        None
+        (None, None)
     };
 
     let server_task = if let Some(Ok(_)) = server_vcore.as_ref() {
@@ -122,22 +119,17 @@ pub(crate) async fn run_local_bench(
         None
     } else {
         let listener = AsyncTcpListener::bind(port)?;
-        let stop_fb = stop.clone();
         let state_fb = state.clone();
+        let (fb_tx, mut fb_rx) = oneshot::channel::<()>();
+        stop_tx = Some(fb_tx);
         Some(task::spawn(async move {
-            let stop_fut = async {
-                while !stop_fb.load(Ordering::Acquire) {
-                    task::sleep_ms(1).await;
-                }
-            };
-            let mut stop_fut = core::pin::pin!(stop_fut);
             loop {
-                match task::select2(listener.accept(), stop_fut.as_mut()).await {
+                match task::select2(listener.accept(), &mut fb_rx).await {
                     Either::Left(Ok((stream, ip, p))) => {
                         task::spawn(handle_client(stream, ip, p, state_fb.clone()));
                     }
                     Either::Left(Err(_)) => task::yield_now().await,
-                    Either::Right(()) => break,
+                    Either::Right(_) => break,
                 }
             }
         }))
@@ -270,7 +262,9 @@ pub(crate) async fn run_local_bench(
     )
     .await?;
 
-    stop.store(true, Ordering::Release);
+    if let Some(tx) = stop_tx {
+        let _ = tx.send(());
+    }
     if let Some(Ok(h)) = server_vcore {
         let _ = h.join();
     }

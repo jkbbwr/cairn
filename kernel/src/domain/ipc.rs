@@ -19,13 +19,13 @@ use cairn_core::slab::BufferSlabMeta;
 use cairn_rt::ACTIVE_BITMAP_WORDS;
 
 use crate::arch::MapFlags;
-use crate::arch::vspace::VSpace;
 use crate::mm::frame::{self, PhysAddr};
 use crate::sqpoll;
 
 use super::scheduler::wake_sqpoll_core;
 use super::state::{
-    IPC_STATE, NEXT_ENDPOINT_ID, NEXT_SLAB_ID, NEXT_SLAB_SLOT, NEXT_WATCH_GEN, domain_meta,
+    IPC_STATE, NEXT_ENDPOINT_ID, NEXT_SLAB_ID, NEXT_SLAB_SLOT, NEXT_WATCH_GEN,
+    PENDING_WAIT_DEADLINES, domain_meta,
 };
 use super::{
     DEFAULT_ESCROW_TTL_NS, DoorbellTarget, KernelRuntime, PEER_RING_LEN,
@@ -253,6 +253,7 @@ impl KernelRuntime {
             Ok(gid) => {
                 self.earliest_escrow_expiry_ns =
                     self.earliest_escrow_expiry_ns.min(expires_at_ns);
+                PENDING_WAIT_DEADLINES.fetch_min(expires_at_ns, Ordering::AcqRel);
                 self.poll_all_wait_any();
                 Cqe::simple(sqe.user_data, gid.raw() as i64, 0)
             }
@@ -342,7 +343,7 @@ impl KernelRuntime {
             let child_cap = CapId(sqe.args[2] as u32);
             let child_dom_id = match self.domains[domain_idx]
                 .cspace
-                .lookup(child_cap, cap_rights::MAP)
+                .lookup(child_cap, cap_rights::GRANT)
             {
                 Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
                 Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
@@ -523,10 +524,7 @@ impl KernelRuntime {
         }
 
         let asid = self.domains[target_idx].vspace.asid();
-        VSpace::flush_asid(asid);
-        if target_child {
-            crate::arch::tlb_shootdown_all();
-        }
+        self.shootdown_domain_tlb(target_dom_id, asid);
 
         Cqe {
             user_data: sqe.user_data,
@@ -958,10 +956,7 @@ impl KernelRuntime {
                 pages,
             });
         }
-        VSpace::flush_asid(asid);
-        if tidx != domain_idx {
-            crate::arch::tlb_shootdown_all();
-        }
+        self.shootdown_domain_tlb(target_id, asid);
         Cqe {
             user_data: sqe.user_data,
             result: total_bytes as i64,
@@ -1030,8 +1025,7 @@ impl KernelRuntime {
             slab.mappings
                 .retain(|m| !(m.domain_id == target_id && m.va == va));
         }
-        VSpace::flush_asid(asid);
-        crate::arch::tlb_shootdown_all();
+        self.shootdown_domain_tlb(target_id, asid);
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 
@@ -1162,7 +1156,7 @@ impl KernelRuntime {
                     MapFlags::USER | MapFlags::READ,
                 );
                 let asid = self.domains[pidx].vspace.asid();
-                VSpace::flush_asid(asid);
+                self.shootdown_domain_tlb(pid, asid);
                 self.domains[pidx]
                     .telemetry()
                     .tap_active
@@ -1177,7 +1171,7 @@ impl KernelRuntime {
                     MapFlags::USER | MapFlags::READ,
                 );
                 let asid = self.domains[cidx].vspace.asid();
-                VSpace::flush_asid(asid);
+                self.shootdown_domain_tlb(cid, asid);
                 self.domains[cidx]
                     .telemetry()
                     .tap_active
@@ -1185,9 +1179,9 @@ impl KernelRuntime {
             }
         }
 
-        crate::arch::tlb_shootdown_all();
-
         let caller_id = self.domains[domain_idx].id;
+        let caller_asid = self.domains[domain_idx].vspace.asid();
+        self.shootdown_domain_tlb(caller_id, caller_asid);
         let resync_mode = (sqe.flags & sqe_flags::TAP_RESYNC_MODE) != 0;
         IPC_STATE.lock().ipc_groups[gidx].tap = Some(RingTapState {
             tap_domain_id: caller_id,
@@ -1293,7 +1287,7 @@ impl KernelRuntime {
                     MapFlags::USER | MapFlags::READ,
                 );
                 let asid = self.domains[pidx].vspace.asid();
-                VSpace::flush_asid(asid);
+                self.shootdown_domain_tlb(pid, asid);
                 self.domains[pidx]
                     .telemetry()
                     .tap_active
@@ -1308,7 +1302,7 @@ impl KernelRuntime {
                     MapFlags::USER | MapFlags::READ,
                 );
                 let asid = self.domains[cidx].vspace.asid();
-                VSpace::flush_asid(asid);
+                self.shootdown_domain_tlb(cid, asid);
                 self.domains[cidx]
                     .telemetry()
                     .tap_active
@@ -1323,7 +1317,8 @@ impl KernelRuntime {
             }
         }
 
-        crate::arch::tlb_shootdown_all();
+        let caller_asid = self.domains[domain_idx].vspace.asid();
+        self.shootdown_domain_tlb(caller_id, caller_asid);
 
         self.qsbr.retire(RetiredItem::QuarantinedFrame {
             phys: tap.tap_up_cons_pa.0,

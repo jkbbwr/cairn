@@ -25,13 +25,13 @@ const SSTATUS_FS_VS_MASK: u64 = (0b11 << 13) | (0b11 << 9);
 
 pub use cpu::{
     current_cpu, disable_interrupts, enable_interrupts, reboot, shutdown, timer_freq_hz,
-    wait_for_interrupt,
+    wait_for_interrupt, wait_for_interrupt_atomic,
 };
 pub use sbi::{console_read_byte, console_write_byte};
 #[allow(unused_imports)]
 pub use smp::{
     monotonic_ns, online_cpu_count, send_ipi, start_secondary_cpus, tlb_shootdown_all,
-    tlb_shootdown_asid,
+    tlb_shootdown_asid, tlb_shootdown_asid_mask,
 };
 #[allow(unused_imports)]
 pub use trap::{

@@ -23,8 +23,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use cairn::lifecycle;
 use cairn::prelude::*;
-use cairn::std::{env, fs, io, net, store, thread, time};
-use cairn::task::{self, AsyncBufReader, AsyncTcpListener, AsyncTcpStream, Either};
+use cairn::std::{env, fs, io, net, store, sync::Mutex, time};
+use cairn::task::{self, AsyncBufReader, AsyncTcpListener, AsyncTcpStream, Either, oneshot};
 
 use crate::http::{
     BodyFraming, ChunkedDecoder, ChunkedError, DEFAULT_INDEX_BODY, HEALTH_BODY, HttpMethod,
@@ -643,31 +643,38 @@ async fn accept_loop_primary(
     }
 }
 
-async fn wait_worker_stop(stop: &AtomicBool) {
-    while !stop.load(Ordering::Acquire) {
-        task::sleep_ms(25).await;
+struct ShutdownGuard {
+    stop: Arc<AtomicBool>,
+    txs: Vec<oneshot::Sender<()>>,
+}
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        for tx in self.txs.drain(..) {
+            let _ = tx.send(());
+        }
     }
 }
 
 async fn accept_loop_worker(
     listener: AsyncTcpListener,
     state: Arc<ServerState>,
-    stop: Arc<AtomicBool>,
+    mut shutdown_rx: oneshot::Receiver<()>,
 ) {
-    let mut stop_fut = core::pin::pin!(wait_worker_stop(&stop));
     loop {
-        match task::select2(listener.accept(), stop_fut.as_mut()).await {
+        match task::select2(listener.accept(), &mut shutdown_rx).await {
             Either::Left(Ok((stream, peer_ip, peer_port))) => {
                 let _ = task::spawn(handle_client(stream, peer_ip, peer_port, state.clone()));
             }
             Either::Left(Err(_)) => task::sleep_ms(1).await,
-            Either::Right(()) => return,
+            Either::Right(_) => return,
         }
     }
 }
 
 #[cairn::main]
-async fn main() -> cairn::Result<()> {
+fn main() -> cairn::Result<()> {
     let mut port: u16 = env::var_or("PORT", 8080u32).clamp(1, 65535) as u16;
     let mut once = false;
     let mut quiet = false;
@@ -763,32 +770,24 @@ async fn main() -> cairn::Result<()> {
     let worker_count = if once { 1 } else { workers.unwrap_or(1) };
 
     if profile {
-        return bench::run_profile(port, state).await;
+        return task::block_on(bench::run_profile(port, state));
     }
     if bench_local {
-        return bench::run_local_bench(port, state, worker_count).await;
+        return task::block_on(bench::run_local_bench(port, state, worker_count));
     }
 
-    let listener = AsyncTcpListener::bind(port)?;
     let stop = Arc::new(AtomicBool::new(false));
-
-    // Spawn SMP multi-VCore workers: each worker opens its own lock-free direct `net-svc`
-    // channel + per-VCore async executor and shares the listening port cleanly.
-    let mut worker_handles = Vec::new();
+    let mut tx_list = Vec::with_capacity(worker_count.saturating_sub(1));
+    let mut rx_list = Vec::with_capacity(worker_count.saturating_sub(1));
     for _ in 1..worker_count {
-        let st = state.clone();
-        let stop_w = stop.clone();
-        if let Ok(h) = thread::spawn(move || {
-            let _ = net::open_worker_channel();
-            if let Ok(w_listener) = AsyncTcpListener::bind(port) {
-                task::block_on(accept_loop_worker(w_listener, st, stop_w));
-            }
-        }) {
-            worker_handles.push(h);
-        }
+        let (tx, rx) = oneshot::channel::<()>();
+        tx_list.push(tx);
+        rx_list.push(Some(rx));
     }
+    let shutdown_txs = Arc::new(Mutex::new(tx_list));
+    let shutdown_rxs = Arc::new(Mutex::new(rx_list));
 
-    let mode_desc = match (&state.root, state.allow_upload, state.quiet) {
+    let mode_desc = Arc::new(match (&state.root, state.allow_upload, state.quiet) {
         (Some(r), true, true) => format!("root={r}, /store, /ext4, PUT uploads, quiet"),
         (Some(r), true, false) => format!("root={r}, /store, /ext4, PUT uploads enabled"),
         (Some(r), false, true) => format!("root={r}, /store, /ext4, quiet"),
@@ -797,17 +796,54 @@ async fn main() -> cairn::Result<()> {
         (None, true, false) => String::from("cairn-store, /ext4, PUT uploads enabled"),
         (None, false, true) => String::from("cairn-store, /ext4, quiet"),
         (None, false, false) => String::from("cairn-store, /ext4"),
-    };
-    println!(
-        "httpd: listening on 0.0.0.0:{port} (HTTP/1.1 keep-alive, {mode_desc}; press Ctrl+C to stop)"
-    );
-    io::flush();
+    });
 
-    accept_loop_primary(listener, state, stop.clone()).await;
-    stop.store(true, Ordering::Release);
-    for h in worker_handles {
-        let _ = h.join();
-    }
+    let run_res = task::run_workers(worker_count, move |worker_id| {
+        let state = state.clone();
+        let stop = stop.clone();
+        let shutdown_txs = shutdown_txs.clone();
+        let shutdown_rxs = shutdown_rxs.clone();
+        let mode_desc = mode_desc.clone();
+        async move {
+            if worker_id == 0 {
+                let txs = core::mem::take(&mut *shutdown_txs.lock());
+                let _shutdown_guard = ShutdownGuard {
+                    stop: stop.clone(),
+                    txs,
+                };
+                let listener = AsyncTcpListener::bind(port)?;
+                if worker_count > 1 {
+                    println!(
+                        "httpd: listening on 0.0.0.0:{port} (HTTP/1.1 keep-alive, {worker_count} workers, {mode_desc}; press Ctrl+C to stop)"
+                    );
+                } else {
+                    println!(
+                        "httpd: listening on 0.0.0.0:{port} (HTTP/1.1 keep-alive, {mode_desc}; press Ctrl+C to stop)"
+                    );
+                }
+                io::flush();
+                accept_loop_primary(listener, state, stop).await;
+                Ok(())
+            } else {
+                let shutdown_rx = shutdown_rxs
+                    .lock()
+                    .get_mut(worker_id - 1)
+                    .and_then(Option::take);
+                let Some(shutdown_rx) = shutdown_rx else {
+                    return Ok(());
+                };
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                cairn::rt::open_vcore_net_channel()?;
+                let listener = AsyncTcpListener::bind(port)?;
+                accept_loop_worker(listener, state, shutdown_rx).await;
+                Ok(())
+            }
+        }
+    });
+
+    run_res?;
 
     if !once {
         println!("httpd: stopped");

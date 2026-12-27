@@ -17,7 +17,6 @@ use crate::arch::MapFlags;
 use crate::hw;
 use crate::mm::frame::{self, PhysAddr};
 
-use super::scheduler::wake_idle_scheduler_core_prefer;
 use super::{
     IommuMapping, KernelRuntime, MAX_ANON_RANGES, MemMapping, MemoryObject, VCoreState,
     validate_user_va_range,
@@ -521,7 +520,7 @@ impl KernelRuntime {
 
         if tidx != domain_idx {
             let asid = self.domains[tidx].vspace.asid();
-            crate::arch::tlb_shootdown_asid(asid);
+            self.shootdown_domain_tlb(target_id, asid);
         }
         Cqe {
             user_data: sqe.user_data,
@@ -608,7 +607,7 @@ impl KernelRuntime {
                 .retain(|&(obs_id, obs_va)| !(obs_id == target_id && obs_va >= va && obs_va < unmap_end));
         }
 
-        crate::arch::tlb_shootdown_asid(asid);
+        self.shootdown_domain_tlb(target_id, asid);
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 
@@ -714,10 +713,9 @@ impl KernelRuntime {
         let action = sqe.args[0];
         match action {
             fault_reply::RESUME => {
-                let pref = self.domains[tidx].vcores[frozen_vidx].last_cpu;
                 self.domains[tidx].vcores[frozen_vidx].state = VCoreState::Runnable;
                 self.sync_domain_meta(tidx);
-                wake_idle_scheduler_core_prefer(crate::arch::current_cpu().cpu_id, pref);
+                self.enqueue_and_wake(tidx, frozen_vidx);
             }
             fault_reply::RESUME_MAP_ZERO => {
                 let page_va = far & !0xFFF;
@@ -743,10 +741,9 @@ impl KernelRuntime {
                 }
                 self.domains[tidx].owned_frames.push(pa);
                 self.sync_domain_quota_telemetry(tidx);
-                let pref = self.domains[tidx].vcores[frozen_vidx].last_cpu;
                 self.domains[tidx].vcores[frozen_vidx].state = VCoreState::Runnable;
                 self.sync_domain_meta(tidx);
-                wake_idle_scheduler_core_prefer(crate::arch::current_cpu().cpu_id, pref);
+                self.enqueue_and_wake(tidx, frozen_vidx);
             }
             fault_reply::TERMINATE => {
                 let ts = self.domain_timestamp_ns(tidx);

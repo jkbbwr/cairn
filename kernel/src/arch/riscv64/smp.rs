@@ -433,56 +433,84 @@ pub fn tlb_shootdown_all() {
     }
 }
 
-/// Issues a remote ASID-targeted `SFENCE.VMA zero, asid` via OpenSBI `RFNC` (`FID=2`, falling
-/// back to full-range `remote_sfence_vma` if unsupported) across all other online harts and
-/// flushes the matching ASID locally.
-pub fn tlb_shootdown_asid(asid: u16) {
-    if asid == 0 {
-        tlb_shootdown_all();
-        return;
-    }
-
+/// Issues a remote ASID-targeted `SFENCE.VMA` via OpenSBI `RFNC` ONLY to the online remote
+/// harts selected by `cpu_mask`, and always flushes the local hart's TLB for `asid`.
+/// When `cpu_mask` selects no remote harts, executes ZERO OpenSBI RFENCE ecalls.
+pub fn tlb_shootdown_asid_mask(asid: u16, cpu_mask: u64) {
     let my_cpu_id = super::cpu::current_cpu().cpu_id as usize;
-    let mut handled = 0u32;
-    for i in 0..MAX_CPUS {
-        if i == my_cpu_id || (handled & (1u32 << i)) != 0 {
-            continue;
-        }
-        if CPUS[i].online.load(Ordering::Acquire) == 0 {
-            continue;
-        }
+    let remote_mask = if my_cpu_id < 64 {
+        cpu_mask & !(1u64 << my_cpu_id)
+    } else {
+        cpu_mask
+    };
 
-        let base = CPU_HARTID[i].load(Ordering::Acquire);
-        let mut hart_mask = 1u64;
-        handled |= 1u32 << i;
-
-        for j in (i + 1)..MAX_CPUS {
-            if j == my_cpu_id || (handled & (1u32 << j)) != 0 {
+    if remote_mask != 0 {
+        let mut handled = 0u32;
+        for i in 0..MAX_CPUS {
+            if i == my_cpu_id
+                || (remote_mask & (1u64 << i)) == 0
+                || (handled & (1u32 << i)) != 0
+            {
                 continue;
             }
-            if CPUS[j].online.load(Ordering::Acquire) == 0 {
+            if CPUS[i].online.load(Ordering::Acquire) == 0 {
                 continue;
             }
-            let h = CPU_HARTID[j].load(Ordering::Acquire);
-            if let Some(delta) = h.checked_sub(base) {
-                if delta < 64 {
-                    hart_mask |= 1u64 << delta;
-                    handled |= 1u32 << j;
+
+            let base = CPU_HARTID[i].load(Ordering::Acquire);
+            let mut hart_mask = 1u64;
+            handled |= 1u32 << i;
+
+            for j in (i + 1)..MAX_CPUS {
+                if j == my_cpu_id
+                    || (remote_mask & (1u64 << j)) == 0
+                    || (handled & (1u32 << j)) != 0
+                {
+                    continue;
+                }
+                if CPUS[j].online.load(Ordering::Acquire) == 0 {
+                    continue;
+                }
+                let h = CPU_HARTID[j].load(Ordering::Acquire);
+                if let Some(delta) = h.checked_sub(base) {
+                    if delta < 64 {
+                        hart_mask |= 1u64 << delta;
+                        handled |= 1u32 << j;
+                    }
                 }
             }
-        }
 
-        if super::sbi::remote_sfence_vma_asid(hart_mask, base, 0, u64::MAX, asid as u64).is_err() {
-            let _ = super::sbi::remote_sfence_vma(hart_mask, base, 0, u64::MAX);
+            if asid == 0
+                || super::sbi::remote_sfence_vma_asid(hart_mask, base, 0, u64::MAX, asid as u64)
+                    .is_err()
+            {
+                let _ = super::sbi::remote_sfence_vma(hart_mask, base, 0, u64::MAX);
+            }
         }
     }
 
     unsafe {
-        asm!(
-            "sfence.vma zero, {0}",
-            in(reg) asid as u64,
-            options(nomem, nostack),
-        );
+        if asid == 0 {
+            asm!("sfence.vma", options(nomem, nostack));
+        } else {
+            asm!(
+                "sfence.vma zero, {0}",
+                in(reg) asid as u64,
+                options(nomem, nostack),
+            );
+        }
+    }
+}
+
+/// Issues a remote ASID-targeted `SFENCE.VMA zero, asid` via OpenSBI `RFNC` (`FID=2`, falling
+/// back to full-range `remote_sfence_vma` if unsupported) across all other online harts and
+/// flushes the matching ASID locally.
+#[inline]
+pub fn tlb_shootdown_asid(asid: u16) {
+    if asid == 0 {
+        tlb_shootdown_all();
+    } else {
+        tlb_shootdown_asid_mask(asid, u64::MAX);
     }
 }
 

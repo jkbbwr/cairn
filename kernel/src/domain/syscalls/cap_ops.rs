@@ -1,6 +1,7 @@
 //! Capability minting, revocation, closing, inspection, and memory quota splitting handlers.
 
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use cairn_abi::{
     CapId, Cqe, PAGE_SIZE, Sqe, cap_rights, cqe_flags, errno, flight_event, sqe_flags,
@@ -12,7 +13,7 @@ use cairn_core::flight::emit_flight;
 use cairn_core::qsbr::RetiredItem;
 use cairn_core::quota::QuotaId;
 
-use crate::domain::state::IPC_STATE;
+use crate::domain::state::{IPC_STATE, PENDING_WAIT_DEADLINES};
 use crate::domain::KernelRuntime;
 
 impl KernelRuntime {
@@ -211,14 +212,11 @@ impl KernelRuntime {
                 }
             }
         }
-        let mut unmapped_any = false;
         let mut retire_frames: Vec<(u64, u32)> = Vec::new();
         for mem_id in revoked_memories {
             if let Some(pos) = self.memory_objects.iter().position(|m| m.id == mem_id) {
                 let mappings = core::mem::take(&mut self.memory_objects[pos].mappings);
-                if self.unmap_memory_object_mappings(&mappings) {
-                    unmapped_any = true;
-                }
+                let _ = self.unmap_memory_object_mappings(&mappings);
                 if self.memory_objects[pos].dma_pin_count > 0 {
                     // Defer physical frame retirement until all active DMA pins drop to 0.
                     self.memory_objects[pos].revoked = true;
@@ -234,16 +232,11 @@ impl KernelRuntime {
         }
         for slab_id in revoked_slabs {
             if let Some(slab) = IPC_STATE.lock().remove_slab_by_id(slab_id) {
-                if self.unmap_slab_mappings(&slab.mappings) {
-                    unmapped_any = true;
-                }
+                let _ = self.unmap_slab_mappings(&slab.mappings);
                 let refund_bytes = (slab.pages * PAGE_SIZE) as u64;
                 retire_frames.push((slab.slab_pa.0, slab.pages as u32));
                 self.quotas.refund(slab.owner_quota, refund_bytes);
             }
-        }
-        if unmapped_any || !retire_frames.is_empty() {
-            crate::arch::tlb_shootdown_all();
         }
         for (phys, pages) in retire_frames {
             self.qsbr
@@ -336,6 +329,7 @@ impl KernelRuntime {
                     let drain_dl = now_ns.saturating_add(DEFAULT_DMA_DRAIN_WINDOW_NS);
                     self.earliest_dma_drain_deadline_ns =
                         self.earliest_dma_drain_deadline_ns.min(drain_dl);
+                    PENDING_WAIT_DEADLINES.fetch_min(drain_dl, Ordering::AcqRel);
                     if let Some(owner_idx) = self.find_domain_idx(owner_id) {
                         if !self.domains[owner_idx].is_dead() {
                             let revoke_cqe = Cqe {

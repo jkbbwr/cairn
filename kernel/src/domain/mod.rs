@@ -47,13 +47,13 @@ use crate::mm::frame::{self, PhysAddr};
 use crate::sqpoll;
 
 use scheduler::{
-    nudge_idle_scheduler_core_if_sleeping, smp_vcore_scheduler_loop,
-    wake_idle_scheduler_core_prefer,
+    nudge_idle_scheduler_core_if_sleeping, nudge_idle_scheduler_core_prefer_if_sleeping,
+    smp_vcore_scheduler_loop,
 };
 use state::{
-    CORE_STATES, GLOBAL_QSBR_EPOCH, GLOBAL_RUNNABLE_COUNT, HAS_CONSOLE_WAITERS, IDLE_SCHED_CORES,
-    IPC_GROUP_COUNT, IPC_STATE, PENDING_QSBR_RECLAIM, PENDING_WAIT_DEADLINES, SCHED, SCHED_READY,
-    SQPOLL_SLEEPING, STANDALONE_SLAB_PAGES, domain_meta,
+    CORE_IDLE_DOMAIN, CORE_STATES, GLOBAL_QSBR_EPOCH, GLOBAL_RUNNABLE_COUNT, HAS_CONSOLE_WAITERS,
+    IDLE_SCHED_CORES, IPC_GROUP_COUNT, IPC_STATE, PENDING_QSBR_RECLAIM, PENDING_WAIT_DEADLINES,
+    SCHED, SCHED_READY, SCHED_WAKE_SEQ, SQPOLL_SLEEPING, STANDALONE_SLAB_PAGES, domain_meta,
 };
 
 /// Strictly lower canonical user VA ceiling valid across Sv39, Sv48, x86_64, and AArch64.
@@ -355,6 +355,7 @@ struct VCoreSlot {
     state: VCoreState,
     running_on: Option<u32>,
     last_cpu: Option<u32>,
+    queued_on: Option<usize>,
     cap_revoked: bool,
     sys_ring: Option<VCoreSysRing>,
     pending_wait_any: Vec<PendingWaitAny>,
@@ -732,7 +733,13 @@ struct KernelRuntime {
     next_domain_id: u32,
     next_asid: u16,
     modules: Vec<&'static LimineFile>,
-    sched_cursor: usize,
+    /// Per-CPU FIFO ready queues storing unowned runnable `(dom_idx, vcore_idx)` pairs.
+    /// Strong invariant: `(d, v)` is in `cpu_runqueues[c]` iff `vcores[v].queued_on == Some(c)`,
+    /// `!domains[d].is_dead()`, `vcores[v].state == VCoreState::Runnable`, and
+    /// `vcores[v].running_on.is_none()`.
+    cpu_runqueues: [VecDeque<(usize, usize)>; MAX_CPUS],
+    /// Exact total number of queued unowned runnable VCores across all `cpu_runqueues`.
+    total_queued_runnable: u32,
 }
 
 // All raw HHDM ring pointers and static Limine module refs inside `KernelRuntime` refer
@@ -779,10 +786,144 @@ impl KernelRuntime {
                 next_domain_id: 1,
                 next_asid: 1,
                 modules,
-                sched_cursor: 0,
+                cpu_runqueues: core::array::from_fn(|_| VecDeque::new()),
+                total_queued_runnable: 0,
             },
             root_quota,
         )
+    }
+
+    /// Issues a domain-targeted TLB shootdown for `(dom_id, asid)`:
+    /// - Always invalidates the local CPU's TLB for `asid`.
+    /// - Computes `target_mask` by scanning `0..online_cpus` and setting bit `c` ONLY if
+    ///   `c != me_cpu && CORE_STATES[c].running_domain.load(Ordering::Acquire) == dom_id`.
+    /// - Sends ZERO cross-CPU shootdown IPIs when `target_mask == 0`.
+    #[inline]
+    pub(super) fn shootdown_domain_tlb(&self, dom_id: u32, asid: u16) {
+        let me_cpu = crate::arch::current_cpu().cpu_id as usize;
+        let online = (crate::arch::online_cpu_count() as usize).min(MAX_CPUS);
+        let mut target_mask = 0u64;
+        for c in 0..online {
+            if c != me_cpu && CORE_STATES[c].running_domain.load(Ordering::Acquire) == dom_id {
+                target_mask |= 1u64 << c;
+            }
+        }
+        crate::arch::tlb_shootdown_asid_mask(asid, target_mask);
+    }
+
+    /// Enqueues an unowned runnable `(dom_idx, vcore_idx)` onto its preferred CPU runqueue
+    /// (`vc.last_cpu`, or the least-loaded online non-SQPOLL CPU when `None` or when Core 1
+    /// is dedicated to `SQPOLL`). Prevents duplicates via `vc.queued_on` and keeps
+    /// `CORE_STATES[c].local_runnable_hint`, `GLOBAL_RUNNABLE_COUNT`, and `SCHED_WAKE_SEQ`
+    /// exact. Returns the target CPU ID if enqueued.
+    pub(super) fn enqueue_runnable(&mut self, dom_idx: usize, vcore_idx: usize) -> Option<u32> {
+        if dom_idx >= self.domains.len()
+            || self.domains[dom_idx].is_dead()
+            || vcore_idx >= self.domains[dom_idx].vcores.len()
+        {
+            return None;
+        }
+        let vc = &self.domains[dom_idx].vcores[vcore_idx];
+        if vc.state != VCoreState::Runnable || vc.running_on.is_some() || vc.queued_on.is_some() {
+            return None;
+        }
+        let last_cpu = vc.last_cpu;
+        let online = (crate::arch::online_cpu_count() as usize).clamp(1, MAX_CPUS);
+        let sqpoll_active = scheduler::sqpoll_mode_active();
+        let me = (crate::arch::current_cpu().cpu_id as usize).min(MAX_CPUS - 1);
+
+        let target_cpu = if let Some(pref) = last_cpu
+            && (pref as usize) < online
+            && !(sqpoll_active && pref == 1 && online > 1)
+        {
+            pref as usize
+        } else {
+            let mut best_c = 0usize;
+            let mut best_load = usize::MAX;
+            for c in 0..online {
+                if sqpoll_active && c == 1 && online > 1 {
+                    continue;
+                }
+                let running_pen = usize::from(
+                    CORE_STATES[c].running_domain.load(Ordering::Acquire) != CORE_IDLE_DOMAIN
+                        || (online > 1 && c == me),
+                );
+                let load = (self.cpu_runqueues[c].len() << 1) + running_pen;
+                if load < best_load {
+                    best_load = load;
+                    best_c = c;
+                }
+            }
+            best_c
+        };
+
+        self.cpu_runqueues[target_cpu].push_back((dom_idx, vcore_idx));
+        self.domains[dom_idx].vcores[vcore_idx].queued_on = Some(target_cpu);
+        self.total_queued_runnable = self.total_queued_runnable.saturating_add(1);
+        CORE_STATES[target_cpu]
+            .local_runnable_hint
+            .store(self.cpu_runqueues[target_cpu].len() as u32, Ordering::Release);
+        GLOBAL_RUNNABLE_COUNT.store(self.total_queued_runnable, Ordering::Release);
+        SCHED_WAKE_SEQ.fetch_add(1, Ordering::Release);
+        Some(target_cpu as u32)
+    }
+
+    /// Enqueues `(dom_idx, vcore_idx)` onto its preferred CPU runqueue and wakes an idle
+    /// scheduler core (preferring that target CPU for warm cache affinity).
+    #[inline]
+    pub(super) fn enqueue_and_wake(&mut self, dom_idx: usize, vcore_idx: usize) {
+        if let Some(target_cpu) = self.enqueue_runnable(dom_idx, vcore_idx) {
+            fence(Ordering::SeqCst);
+            nudge_idle_scheduler_core_prefer_if_sleeping(
+                crate::arch::current_cpu().cpu_id,
+                Some(target_cpu),
+            );
+        }
+    }
+
+    /// Removes `(dom_idx, vcore_idx)` from whichever CPU runqueue currently holds it (if any)
+    /// and updates `local_runnable_hint` / `GLOBAL_RUNNABLE_COUNT` atomically.
+    pub(super) fn remove_from_runqueue(&mut self, dom_idx: usize, vcore_idx: usize) {
+        if dom_idx >= self.domains.len() || vcore_idx >= self.domains[dom_idx].vcores.len() {
+            return;
+        }
+        let Some(c) = self.domains[dom_idx].vcores[vcore_idx].queued_on.take() else {
+            return;
+        };
+        if let Some(pos) = self.cpu_runqueues[c]
+            .iter()
+            .position(|&(d, v)| d == dom_idx && v == vcore_idx)
+        {
+            self.cpu_runqueues[c].remove(pos);
+            self.total_queued_runnable = self.total_queued_runnable.saturating_sub(1);
+            CORE_STATES[c]
+                .local_runnable_hint
+                .store(self.cpu_runqueues[c].len() as u32, Ordering::Release);
+            GLOBAL_RUNNABLE_COUNT.store(self.total_queued_runnable, Ordering::Release);
+        }
+    }
+
+    /// Migrates any runnable VCores queued on Core 1 to non-SQPOLL CPUs when Core 1
+    /// transitions into dedicated `SQPOLL` mode.
+    pub(super) fn migrate_sqpoll_cpu_runqueue(&mut self) {
+        if MAX_CPUS <= 1 || self.cpu_runqueues[1].is_empty() {
+            return;
+        }
+        let mut drained = Vec::new();
+        while let Some((d, v)) = self.cpu_runqueues[1].pop_front() {
+            self.total_queued_runnable = self.total_queued_runnable.saturating_sub(1);
+            if d < self.domains.len() && v < self.domains[d].vcores.len() {
+                self.domains[d].vcores[v].queued_on = None;
+                drained.push((d, v));
+            }
+        }
+        CORE_STATES[1]
+            .local_runnable_hint
+            .store(0, Ordering::Release);
+        GLOBAL_RUNNABLE_COUNT.store(self.total_queued_runnable, Ordering::Release);
+        for (d, v) in drained {
+            self.enqueue_and_wake(d, v);
+        }
     }
 
     #[inline]
@@ -797,15 +938,14 @@ impl KernelRuntime {
     /// Wakes ONLY `vcores[vcore_idx]` if it is currently `Parked`, preferring its `last_cpu`.
     #[inline]
     pub(super) fn wake_vcore_if_parked(&mut self, target_idx: usize, vcore_idx: usize) -> bool {
-        let pref_cpu = match self.domains[target_idx].vcores.get_mut(vcore_idx) {
+        match self.domains[target_idx].vcores.get_mut(vcore_idx) {
             Some(vc) if matches!(vc.state, VCoreState::Parked { .. }) => {
                 vc.state = VCoreState::Runnable;
-                vc.last_cpu
             }
             _ => return false,
-        };
+        }
         self.sync_domain_meta(target_idx);
-        wake_idle_scheduler_core_prefer(crate::arch::current_cpu().cpu_id, pref_cpu);
+        self.enqueue_and_wake(target_idx, vcore_idx);
         true
     }
 
@@ -821,10 +961,11 @@ impl KernelRuntime {
         };
         let qid = self.domains[dom_idx].quota_id;
         if !self.domains[dom_idx].page_tables_freed {
+            let dom_id = self.domains[dom_idx].id;
             let asid = self.domains[dom_idx].vspace.asid();
             self.domains[dom_idx].vspace.unmap_range(sr.base_va, 3);
             self.domains[dom_idx].free_auto_va(sr.base_va, (3 * PAGE_SIZE) as u64);
-            crate::arch::tlb_shootdown_asid(asid);
+            self.shootdown_domain_tlb(dom_id, asid);
         }
         self.qsbr.retire(RetiredItem::QuarantinedFrame {
             phys: sr.prod_pa.0,
@@ -856,6 +997,7 @@ impl KernelRuntime {
             .pending_wait_any
             .iter()
             .any(|w| w.sources.iter().any(|s| matches!(s, WaitSource::OtherDomain(_))));
+        self.remove_from_runqueue(tidx, vidx);
         let running_on = {
             let vc = &mut self.domains[tidx].vcores[vidx];
             vc.state = VCoreState::Dead;
@@ -892,8 +1034,6 @@ impl KernelRuntime {
     /// `HAS_CONSOLE_WAITERS`, `PENDING_QSBR_RECLAIM`) from authoritative
     /// `SCHED`-protected state. Must be called before releasing `SCHED.lock()`.
     pub(super) fn sync_sched_fastpath_state(&self, allow_wake_idle: bool) {
-        let mut global_runnable: u32 = 0;
-        let mut local_hints = [0u32; MAX_CPUS];
         let mut earliest_deadline: u64 = u64::MAX;
         let mut has_console_waiters = false;
 
@@ -905,10 +1045,6 @@ impl KernelRuntime {
         }
 
         for dom in &self.domains {
-            let state_code = dom.inspect_state() as u8;
-            if let Some(meta) = domain_meta(dom.id) {
-                meta.state.store(state_code, Ordering::Release);
-            }
             if dom.is_dead() {
                 continue;
             }
@@ -934,33 +1070,36 @@ impl KernelRuntime {
                         has_console_waiters = true;
                     }
                 }
-                match vc.state {
-                    VCoreState::Runnable if vc.running_on.is_none() => {
-                        global_runnable = global_runnable.saturating_add(1);
-                        if let Some(pref) = vc.last_cpu {
-                            if (pref as usize) < MAX_CPUS {
-                                local_hints[pref as usize] =
-                                    local_hints[pref as usize].saturating_add(1);
-                            }
-                        }
-                    }
-                    VCoreState::Parked { deadline_ns, .. } if deadline_ns > 0 => {
+                if let VCoreState::Parked { deadline_ns, .. } = vc.state {
+                    if deadline_ns > 0 {
                         earliest_deadline = earliest_deadline.min(deadline_ns);
                     }
-                    _ => {}
                 }
             }
         }
 
-        for (c, &hint) in local_hints.iter().enumerate() {
-            CORE_STATES[c]
-                .local_runnable_hint
-                .store(hint, Ordering::Release);
+        for c in 0..MAX_CPUS {
+            let hint = self.cpu_runqueues[c].len() as u32;
+            if CORE_STATES[c].local_runnable_hint.load(Ordering::Relaxed) != hint {
+                CORE_STATES[c]
+                    .local_runnable_hint
+                    .store(hint, Ordering::Release);
+            }
         }
-        GLOBAL_RUNNABLE_COUNT.store(global_runnable, Ordering::Release);
-        PENDING_WAIT_DEADLINES.store(earliest_deadline, Ordering::Release);
-        HAS_CONSOLE_WAITERS.store(has_console_waiters, Ordering::Release);
-        PENDING_QSBR_RECLAIM.store(self.qsbr.pending_count() > 0, Ordering::Release);
+        let global_runnable = self.total_queued_runnable;
+        if GLOBAL_RUNNABLE_COUNT.load(Ordering::Relaxed) != global_runnable {
+            GLOBAL_RUNNABLE_COUNT.store(global_runnable, Ordering::Release);
+        }
+        if PENDING_WAIT_DEADLINES.load(Ordering::Relaxed) != earliest_deadline {
+            PENDING_WAIT_DEADLINES.store(earliest_deadline, Ordering::Release);
+        }
+        if HAS_CONSOLE_WAITERS.load(Ordering::Relaxed) != has_console_waiters {
+            HAS_CONSOLE_WAITERS.store(has_console_waiters, Ordering::Release);
+        }
+        let pending_qsbr = self.qsbr.pending_count() > 0;
+        if PENDING_QSBR_RECLAIM.load(Ordering::Relaxed) != pending_qsbr {
+            PENDING_QSBR_RECLAIM.store(pending_qsbr, Ordering::Release);
+        }
 
         if allow_wake_idle && global_runnable > 0 {
             fence(Ordering::SeqCst);
@@ -1012,6 +1151,7 @@ impl KernelRuntime {
 
     pub(super) fn unmap_memory_object_mappings(&mut self, mappings: &[MemMapping]) -> bool {
         let mut unmapped_any = false;
+        let mut affected: Vec<(u32, u16)> = Vec::new();
         for m in mappings {
             if let Some(didx) = self.find_domain_idx(m.domain_id) {
                 if self.domains[didx].is_dead() {
@@ -1020,15 +1160,21 @@ impl KernelRuntime {
                 let asid = self.domains[didx].vspace.asid();
                 self.domains[didx].vspace.unmap_range(m.va, m.pages);
                 self.domains[didx].free_auto_va(m.va, (m.pages * PAGE_SIZE) as u64);
-                VSpace::flush_asid(asid);
+                if !affected.contains(&(m.domain_id, asid)) {
+                    affected.push((m.domain_id, asid));
+                }
                 unmapped_any = true;
             }
+        }
+        for (dom_id, asid) in affected {
+            self.shootdown_domain_tlb(dom_id, asid);
         }
         unmapped_any
     }
 
     pub(super) fn unmap_slab_mappings(&mut self, mappings: &[SlabMapping]) -> bool {
         let mut unmapped_any = false;
+        let mut affected: Vec<(u32, u16)> = Vec::new();
         for m in mappings {
             if let Some(didx) = self.find_domain_idx(m.domain_id) {
                 if self.domains[didx].is_dead() {
@@ -1037,9 +1183,14 @@ impl KernelRuntime {
                 let asid = self.domains[didx].vspace.asid();
                 self.domains[didx].vspace.unmap_range(m.va, m.pages);
                 self.domains[didx].free_auto_va(m.va, (m.pages * PAGE_SIZE) as u64);
-                VSpace::flush_asid(asid);
+                if !affected.contains(&(m.domain_id, asid)) {
+                    affected.push((m.domain_id, asid));
+                }
                 unmapped_any = true;
             }
+        }
+        for (dom_id, asid) in affected {
+            self.shootdown_domain_tlb(dom_id, asid);
         }
         unmapped_any
     }
@@ -1057,9 +1208,7 @@ impl KernelRuntime {
             self.memory_objects[pos].dma_pin_count.saturating_sub(1);
         if self.memory_objects[pos].dma_pin_count == 0 && self.memory_objects[pos].revoked {
             let mem = self.memory_objects.swap_remove(pos);
-            if self.unmap_memory_object_mappings(&mem.mappings) {
-                crate::arch::tlb_shootdown_all();
-            }
+            let _ = self.unmap_memory_object_mappings(&mem.mappings);
             let refund_bytes = (mem.pages.len() * PAGE_SIZE) as u64;
             for pa in mem.pages {
                 self.qsbr
@@ -1097,14 +1246,11 @@ impl KernelRuntime {
 
     fn reclaim_quota_backed_objects(&mut self, qid: QuotaId) {
         let mut i = 0usize;
-        let mut unmapped_any = false;
         let mut retire_frames: Vec<(u64, u32)> = Vec::new();
         while i < self.memory_objects.len() {
             if self.memory_objects[i].owner_quota == qid {
                 let mappings = core::mem::take(&mut self.memory_objects[i].mappings);
-                if self.unmap_memory_object_mappings(&mappings) {
-                    unmapped_any = true;
-                }
+                let _ = self.unmap_memory_object_mappings(&mappings);
                 if self.memory_objects[i].dma_pin_count > 0 {
                     // Defer physical frame reclamation until all active DMA pins release.
                     self.memory_objects[i].revoked = true;
@@ -1125,18 +1271,13 @@ impl KernelRuntime {
         if STANDALONE_SLAB_PAGES.load(Ordering::Acquire) > 0 {
             let removed_slabs = IPC_STATE.lock().take_slabs_for_quota(qid);
             for slab in removed_slabs {
-                if self.unmap_slab_mappings(&slab.mappings) {
-                    unmapped_any = true;
-                }
+                let _ = self.unmap_slab_mappings(&slab.mappings);
                 let refund_bytes = (slab.pages * PAGE_SIZE) as u64;
                 retire_frames.push((slab.slab_pa.0, slab.pages as u32));
                 self.quotas.refund(qid, refund_bytes);
             }
         }
 
-        if unmapped_any || !retire_frames.is_empty() {
-            crate::arch::tlb_shootdown_all();
-        }
         for (phys, pages) in retire_frames {
             self.qsbr
                 .retire(RetiredItem::QuarantinedFrame { phys, pages });
@@ -1151,20 +1292,28 @@ impl KernelRuntime {
         let qid = self.domains[didx].quota_id;
 
         // Unmap any observer mappings of this dead domain's telemetry/flight pages BEFORE
-        // issuing the TLB shootdown and retiring `owned_frames`.
+        // issuing domain-targeted TLB shootdowns and retiring `owned_frames`.
         let obs_maps: Vec<(u32, u64)> = self.domains[didx].observer_maps.drain(..).collect();
+        let mut affected_obs: Vec<(u32, u16)> = Vec::new();
         for (obs_dom_id, obs_va) in obs_maps {
             if let Some(obs_idx) = self.find_domain_idx(obs_dom_id) {
                 if !self.domains[obs_idx].is_dead() {
                     let _ = self.domains[obs_idx].vspace.unmap_page(obs_va);
                     self.domains[obs_idx].free_auto_va(obs_va, PAGE_SIZE as u64);
                     let asid = self.domains[obs_idx].vspace.asid();
-                    VSpace::flush_asid(asid);
+                    if !affected_obs.contains(&(obs_dom_id, asid)) {
+                        affected_obs.push((obs_dom_id, asid));
+                    }
                 }
             }
         }
+        for (obs_dom_id, asid) in affected_obs {
+            self.shootdown_domain_tlb(obs_dom_id, asid);
+        }
 
-        crate::arch::tlb_shootdown_all();
+        let dead_dom_id = self.domains[didx].id;
+        let dead_asid = self.domains[didx].vspace.asid();
+        self.shootdown_domain_tlb(dead_dom_id, dead_asid);
         self.domains[didx].vspace.free_page_tables();
         let mut secondary_ring_pages: usize = 0;
         for vc in self.domains[didx].vcores.iter_mut().skip(1) {
@@ -1279,7 +1428,10 @@ impl KernelRuntime {
                 let _ = self.unpin_memory_object_dma(m.mem_obj_id);
             }
         }
-        for vc in &mut self.domains[didx].vcores {
+        let vcount = self.domains[didx].vcores.len();
+        for vi in 0..vcount {
+            self.remove_from_runqueue(didx, vi);
+            let vc = &mut self.domains[didx].vcores[vi];
             vc.state = VCoreState::Dead;
             if let Some(cpu) = vc.running_on {
                 if (cpu as usize) < MAX_CPUS {
@@ -1699,6 +1851,7 @@ impl KernelRuntime {
                 state: VCoreState::Created,
                 running_on: None,
                 last_cpu: None,
+                queued_on: None,
                 cap_revoked: false,
                 sys_ring: Some(vcore0_sys_ring),
                 pending_wait_any: Vec::new(),
@@ -1861,6 +2014,7 @@ impl KernelRuntime {
             // SMP race check: another VCore in this domain may have faulted and mapped
             // `page_va` while we waited on the runtime lock. Never overwrite an existing
             // demand-zero mapping with a fresh zeroed frame (would wipe sibling VCore data!).
+            // Local ASID flush only — no cross-CPU shootdown IPI needed for `None -> Some`.
             if self.domains[dom_idx].vspace.translate(page_va).is_some() {
                 let asid = self.domains[dom_idx].vspace.asid();
                 VSpace::flush_asid(asid);
@@ -1871,6 +2025,9 @@ impl KernelRuntime {
                 && self.quotas.charge(qid, PAGE_SIZE as u64).is_ok()
             {
                 if let Some(pa) = frame::alloc_frame() {
+                    // Fresh demand-zero `None -> Some` PTE install: local barrier/invalidation
+                    // inside `map_page` is sufficient across all 3 architectures (invalid PTEs
+                    // are never cached in TLBs; no cross-CPU shootdown IPI required).
                     if self.domains[dom_idx]
                         .vspace
                         .map_page(
@@ -2156,6 +2313,7 @@ pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
     rt.domains[init_idx].vcores[0].ctx =
         UserContext::new(entry_va, init_sp, USER_BOOTSTRAP_VA as u64);
     rt.domains[init_idx].vcores[0].state = VCoreState::Runnable;
+    rt.enqueue_runnable(init_idx, 0);
     rt.sync_domain_meta(init_idx);
     rt.refresh_system_telemetry();
     rt.sync_sched_fastpath_state(false);

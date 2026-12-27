@@ -359,16 +359,17 @@ fn record_external_irq(irq: u32) {
     if irq == 0 || irq >= MAX_EXTERNAL_IRQS {
         return;
     }
-    let word = (irq / 64) as usize;
-    let bit = irq % 64;
-    PENDING_EXT_IRQS[word].fetch_or(1u64 << bit, Ordering::Release);
-
+    // Mask in PLIC BEFORE publishing `PENDING_EXT_IRQS` so a concurrent hart cannot pop,
+    // deliver, and `OP_IRQ_ACK` (unmask) this source before masking completes.
     let ctrl = PLIC_CTRL_BASE.load(Ordering::Acquire);
     if ctrl != 0 {
         with_plic_lock(|| unsafe {
             plic_set_enable_unlocked(ctrl, irq, false);
         });
     }
+    let word = (irq / 64) as usize;
+    let bit = irq % 64;
+    PENDING_EXT_IRQS[word].fetch_or(1u64 << bit, Ordering::Release);
 }
 
 /// Pops one pending external IRQ number from the lock-free `PENDING_EXT_IRQS` bitmap.

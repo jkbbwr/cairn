@@ -67,6 +67,16 @@ pub fn wait_for_interrupt() {
     }
 }
 
+/// Atomically sleeps in `wfi` while `sstatus.SIE = 0` (RISC-V `wfi` wakes on any pending
+/// `sie`-enabled interrupt even when `SIE = 0`), then enables `SIE` so the pending trap
+/// runs immediately with zero lost-IRQ window.
+#[inline]
+pub fn wait_for_interrupt_atomic() {
+    unsafe {
+        asm!("wfi", "csrsi sstatus, 2", options(nomem, nostack));
+    }
+}
+
 /// Powers off QEMU `virt` cleanly via OpenSBI SRST / legacy shutdown.
 pub fn shutdown() -> ! {
     disable_interrupts();

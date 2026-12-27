@@ -276,9 +276,25 @@ pub fn has_vcore_local() -> bool {
 
 /// Returns the calling VCore's kernel-assigned index (`0` for primary VCore, `1..` for spawned
 /// SMP worker VCores, or `0` on host unit tests).
+///
+/// Safe to invoke from inside `GlobalAlloc`: performs zero heap allocations and zero locks
+/// (single hardware TLS register read).
 #[inline(always)]
 pub fn current_vcore_slot() -> usize {
     current_vcore_local().map_or(0, |vc| vc.vcore_idx)
+}
+
+/// Contention-yield hook registered with `DemandZeroHeap` so central heap lock contention
+/// yields the calling VCore cleanly via Ring-0 rather than spinning indefinitely.
+fn vcore_contention_yield() {
+    #[cfg(target_os = "none")]
+    {
+        let _ = ring_enter(enter_flags::YIELD, 0, 0);
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        core::hint::spin_loop();
+    }
 }
 
 /// Executes `f` with exclusive access to the calling VCore's dedicated [`SystemRing`] and
@@ -1201,6 +1217,8 @@ where
         });
     }
     TLS_ENABLED.store(true, Ordering::Release);
+    cairn_std::set_vcore_slot_fn(current_vcore_slot);
+    cairn_std::set_contention_yield_fn(vcore_contention_yield);
 
     // Install primary direct `net-svc` channel into `PRIMARY_NET_CHANNEL` before user `main()`.
     if let Some(net_cli) = net_direct {

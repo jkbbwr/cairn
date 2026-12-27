@@ -22,6 +22,7 @@ pub const PLATFORM_UART_MMIO: Option<(u64, u32)> =
 
 pub use cpu::{
     current_cpu, disable_interrupts, enable_interrupts, reboot, shutdown, wait_for_interrupt,
+    wait_for_interrupt_atomic,
 };
 pub use gic::{
     enable_external_irq, mask_external_irq, pop_pending_external_irq, unmask_external_irq,
@@ -29,7 +30,7 @@ pub use gic::{
 pub use mm::map_kernel_mmio_region;
 pub use smp::{
     monotonic_ns, online_cpu_count, send_ipi, start_secondary_cpus, tlb_shootdown_all,
-    tlb_shootdown_asid,
+    tlb_shootdown_asid, tlb_shootdown_asid_mask,
 };
 pub use timer::{arm_timer_deadline, timer_freq_hz};
 pub use uart::{console_read_byte, console_write_byte};

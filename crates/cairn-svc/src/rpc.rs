@@ -144,6 +144,19 @@ impl RpcClient {
         self
     }
 
+    /// Returns the current bounded wait iteration limit.
+    #[inline]
+    pub const fn max_wait_iters(&self) -> u32 {
+        self.max_wait_iters
+    }
+
+    /// Updates the bounded wait iteration limit in place (e.g. `u32::MAX` for long-running
+    /// foreground interactive commands).
+    #[inline]
+    pub fn set_max_wait_iters(&mut self, max_iters: u32) {
+        self.max_wait_iters = if max_iters == 0 { 1 } else { max_iters };
+    }
+
     /// Returns the number of out-of-order CQEs currently buffered in this client.
     #[inline]
     pub fn pending_cqe_count(&self) -> usize {

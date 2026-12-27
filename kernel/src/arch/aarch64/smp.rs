@@ -661,6 +661,14 @@ pub fn tlb_shootdown_asid(asid: u16) {
     }
 }
 
+/// Invalidates EL1/EL0 TLB entries for `asid` using AArch64 hardware Inner-Shareable
+/// `tlbi aside1is` broadcast (zero software IPIs; safe even for CPUs that previously ran
+/// `asid` and retain ASID-tagged entries).
+#[inline]
+pub fn tlb_shootdown_asid_mask(asid: u16, _cpu_mask: u64) {
+    tlb_shootdown_asid(asid);
+}
+
 /// Returns monotonic elapsed nanoseconds from `CNTPCT_EL0` / `CNTFRQ_EL0`
 /// using `u128` intermediate arithmetic to avoid overflow.
 #[inline]

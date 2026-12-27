@@ -10,8 +10,7 @@ use cairn_core::cspace::CapKind;
 use cairn_core::flight::emit_flight;
 use cairn_rt::ACTIVE_BITMAP_WORDS;
 
-use crate::domain::scheduler::wake_idle_scheduler_core_prefer;
-use crate::domain::state::{IPC_STATE, NEXT_WATCH_GEN, domain_meta};
+use crate::domain::state::{IPC_STATE, NEXT_WATCH_GEN, PENDING_WAIT_DEADLINES, domain_meta};
 use crate::domain::{
     DOMAIN_STATE_EXITED, DOMAIN_STATE_FAULTED, DOMAIN_STATE_PARKED, DOMAIN_STATE_RUNNING,
     FutexWaiter, IrqWatch, KernelRuntime, MAX_FUTEX_WAITERS, MAX_PENDING_WAIT_ANY,
@@ -500,7 +499,6 @@ impl KernelRuntime {
 
             let victims = self.dag.detect_and_break_cycles();
             if !victims.is_empty() {
-                let me = crate::arch::current_cpu().cpu_id;
                 let mut caller_victim = false;
                 for &vid in &victims {
                     if vid == dom_id {
@@ -552,20 +550,22 @@ impl KernelRuntime {
                                 }
                             } else {
                                 let mut woke = false;
-                                let mut pref_cpu = None;
-                                for vc in &mut self.domains[vidx].vcores {
-                                    if matches!(vc.state, VCoreState::Parked { .. }) {
-                                        vc.state = VCoreState::Runnable;
-                                        vc.ctx.set_return(errno::ERR_DEADLOCK);
-                                        if pref_cpu.is_none() {
-                                            pref_cpu = vc.last_cpu;
-                                        }
+                                let vcount = self.domains[vidx].vcores.len();
+                                for vi in 0..vcount {
+                                    if matches!(
+                                        self.domains[vidx].vcores[vi].state,
+                                        VCoreState::Parked { .. }
+                                    ) {
+                                        self.domains[vidx].vcores[vi].state = VCoreState::Runnable;
+                                        self.domains[vidx].vcores[vi]
+                                            .ctx
+                                            .set_return(errno::ERR_DEADLOCK);
+                                        self.enqueue_and_wake(vidx, vi);
                                         woke = true;
                                     }
                                 }
                                 if woke {
                                     self.sync_domain_meta(vidx);
-                                    wake_idle_scheduler_core_prefer(me, pref_cpu);
                                 }
                             }
                         }
@@ -591,6 +591,7 @@ impl KernelRuntime {
         }
 
         let deadline_ns = crate::arch::monotonic_ns().saturating_add(timeout_ns);
+        PENDING_WAIT_DEADLINES.fetch_min(deadline_ns, Ordering::AcqRel);
         self.domains[domain_idx].vcores[vcore_idx]
             .pending_wait_any
             .push(PendingWaitAny {
@@ -615,6 +616,7 @@ impl KernelRuntime {
         };
         self.domains[domain_idx].vcores[vcore_idx].timer_deadline_ns =
             Some((deadline, sqe.user_data));
+        PENDING_WAIT_DEADLINES.fetch_min(deadline, Ordering::AcqRel);
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 
@@ -655,7 +657,9 @@ impl KernelRuntime {
                     return Some(Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0));
                 }
                 let deadline_ns = if timeout_ns > 0 {
-                    crate::arch::monotonic_ns().saturating_add(timeout_ns)
+                    let dl = crate::arch::monotonic_ns().saturating_add(timeout_ns);
+                    PENDING_WAIT_DEADLINES.fetch_min(dl, Ordering::AcqRel);
+                    dl
                 } else {
                     0
                 };

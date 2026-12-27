@@ -231,6 +231,15 @@ pub fn wait_for_interrupt() {
     }
 }
 
+/// Atomically enables interrupts and halts (`sti; hlt` in a single asm block so the x86_64
+/// one-instruction interrupt shadow prevents any lost-IRQ window before `hlt`).
+#[inline]
+pub fn wait_for_interrupt_atomic() {
+    unsafe {
+        asm!("sti", "hlt", options(nomem, nostack, preserves_flags));
+    }
+}
+
 /// Exits QEMU cleanly via ACPI S5 (`0x604` / `0xB004`) with `isa-debug-exit` (`0xF4`) fallback.
 pub fn shutdown() -> ! {
     disable_interrupts();

@@ -153,6 +153,22 @@ pub unsafe fn ecam_write32(
 }
 
 #[inline]
+unsafe fn ecam_write16(
+    ecam_virt: *mut u8,
+    bus: u8,
+    dev: u8,
+    func: u8,
+    offset: u16,
+    val: u16,
+) {
+    let aligned = offset & !3;
+    let shift = ((offset & 2) as u32) * 8;
+    let old = unsafe { ecam_read32(ecam_virt, bus, dev, func, aligned) };
+    let new = (old & !(0xFFFFu32 << shift)) | ((val as u32) << shift);
+    unsafe { ecam_write32(ecam_virt, bus, dev, func, aligned, new) };
+}
+
+#[inline]
 unsafe fn ecam_read16(ecam_virt: *mut u8, bus: u8, dev: u8, func: u8, offset: u16) -> u16 {
     let dword = unsafe { ecam_read32(ecam_virt, bus, dev, func, offset) };
     let shift = ((offset & 2) as u32) * 8;
@@ -404,6 +420,15 @@ fn probe_function(ecam_virt: *mut u8, bus: u8, dev: u8, func: u8) -> Option<PciD
                 if (dev_cap & PCIE_DEV_CAP_FLR) != 0 {
                     has_flr = true;
                     flr_cap_offset = cap_ptr;
+                }
+            } else if vendor_id == VIRTIO_VENDOR_ID && (cap_id == 0x05 || cap_id == 0x11) {
+                // Ensure UEFI firmware did not leave MSI or MSI-X enabled on VirtIO devices
+                // (PCIe spec prohibits INTx assertion while MSI/MSI-X is enabled).
+                let ctrl_off = cap_ptr as u16 + 2;
+                let ctrl = unsafe { ecam_read16(ecam_virt, bus, dev, func, ctrl_off) };
+                let disable_bit: u16 = if cap_id == 0x11 { 1 << 15 } else { 1 << 0 };
+                if (ctrl & disable_bit) != 0 {
+                    unsafe { ecam_write16(ecam_virt, bus, dev, func, ctrl_off, ctrl & !disable_bit) };
                 }
             }
 

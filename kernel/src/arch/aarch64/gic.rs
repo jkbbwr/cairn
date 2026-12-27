@@ -187,15 +187,18 @@ pub fn unmask_external_irq(irq: u32) {
     }
 }
 
-/// Records an incoming external SPI (`32..256`) as pending and masks it to prevent level-triggered storms.
+/// Masks an incoming external SPI (`32..256`) and records it as pending.
+///
+/// Masking MUST precede publishing to `PENDING_EXT_IRQS` so a concurrent SMP core cannot pop,
+/// deliver, and `OP_IRQ_ACK` (unmask) the SPI before this handler finishes masking it.
 pub fn record_external_irq(irq: u32) {
     if !(SPI_MIN_INTID..MAX_EXT_IRQ).contains(&irq) {
         return;
     }
+    mask_external_irq(irq);
     let word = (irq as usize) / 64;
     let mask = 1u64 << ((irq as usize) % 64);
     PENDING_EXT_IRQS[word].fetch_or(mask, Ordering::Release);
-    mask_external_irq(irq);
 }
 
 /// Atomically claims and returns the lowest pending external IRQ (`0..256`), if any.

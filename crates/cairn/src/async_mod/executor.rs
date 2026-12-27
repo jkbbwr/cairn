@@ -6,7 +6,7 @@ use core::cell::{RefCell, UnsafeCell};
 use core::future::Future;
 use core::pin::{Pin, pin};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering, fence};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use cairn_abi::{CapId, errno};
@@ -328,6 +328,191 @@ static EXECUTORS: [GlobalExecutor; MAX_VCORE_SLOTS] = [const { GlobalExecutor::n
 /// `block_on` event loops simultaneously while catching accidental nested `block_on` on one VCore).
 static BLOCK_ON_ACTIVE: [AtomicBool; MAX_VCORE_SLOTS] = [const { AtomicBool::new(false) }; MAX_VCORE_SLOTS];
 
+struct RemoteWakeQueue {
+    pending: AtomicBool,
+    lock: AtomicBool,
+    ids: UnsafeCell<Vec<TaskId>>,
+}
+
+// SAFETY: Access to `ids` is strictly serialized by `lock`, and `lock` is never nested with
+// `EXECUTORS[slot].lock` or held across user callbacks/syscalls.
+unsafe impl Sync for RemoteWakeQueue {}
+
+impl RemoteWakeQueue {
+    const fn new() -> Self {
+        Self {
+            pending: AtomicBool::new(false),
+            lock: AtomicBool::new(false),
+            ids: UnsafeCell::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    fn has_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn lock_guard(&self) -> RemoteQueueGuard<'_> {
+        while self
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        RemoteQueueGuard(&self.lock)
+    }
+
+    fn push(&self, id: TaskId) {
+        let _guard = self.lock_guard();
+        // SAFETY: `self.lock` guarantees exclusive access to `self.ids`.
+        let ids = unsafe { &mut *self.ids.get() };
+        if ids.last() != Some(&id) {
+            ids.push(id);
+        }
+        self.pending.store(true, Ordering::Release);
+    }
+
+    fn drain_into(&self, dst: &mut Vec<TaskId>) {
+        if !self.pending.load(Ordering::Acquire) {
+            return;
+        }
+        let _guard = self.lock_guard();
+        // SAFETY: `self.lock` guarantees exclusive access to `self.ids`.
+        let ids = unsafe { &mut *self.ids.get() };
+        if !ids.is_empty() {
+            dst.append(ids);
+        }
+        self.pending.store(false, Ordering::Release);
+    }
+
+    fn clear(&self) {
+        let _guard = self.lock_guard();
+        // SAFETY: `self.lock` guarantees exclusive access to `self.ids`.
+        let ids = unsafe { &mut *self.ids.get() };
+        ids.clear();
+        self.pending.store(false, Ordering::Release);
+    }
+}
+
+struct RemoteQueueGuard<'a>(&'a AtomicBool);
+
+impl Drop for RemoteQueueGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Per-VCore cross-VCore wake queues, strictly decoupled from `EXECUTORS[slot].lock` so a
+/// sibling VCore can wake a task without ever contending on or deadlocking with the target
+/// executor's internal lock.
+static REMOTE_WAKES: [RemoteWakeQueue; MAX_VCORE_SLOTS] =
+    [const { RemoteWakeQueue::new() }; MAX_VCORE_SLOTS];
+
+#[cfg(test)]
+host_std::thread_local! {
+    static HOST_EXEC_SLOT: core::cell::Cell<usize> = const { core::cell::Cell::new(usize::MAX) };
+}
+
+#[cfg(test)]
+mod host_park {
+    use host_std::sync::{Condvar, Mutex, OnceLock};
+    use host_std::time::{Duration, Instant};
+
+    use super::{MAX_VCORE_SLOTS, REMOTE_WAKES};
+
+    struct SlotPark {
+        notified: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    static PARKS: OnceLock<[SlotPark; MAX_VCORE_SLOTS]> = OnceLock::new();
+
+    fn parks() -> &'static [SlotPark; MAX_VCORE_SLOTS] {
+        PARKS.get_or_init(|| {
+            core::array::from_fn(|_| SlotPark {
+                notified: Mutex::new(false),
+                cv: Condvar::new(),
+            })
+        })
+    }
+
+    pub(super) fn notify(slot: usize) {
+        let p = &parks()[slot.min(MAX_VCORE_SLOTS - 1)];
+        let mut flag = p.notified.lock().unwrap();
+        *flag = true;
+        p.cv.notify_one();
+    }
+
+    pub(super) fn clear(slot: usize) {
+        let p = &parks()[slot.min(MAX_VCORE_SLOTS - 1)];
+        *p.notified.lock().unwrap() = false;
+    }
+
+    pub(super) fn wait(slot: usize) -> bool {
+        let idx = slot.min(MAX_VCORE_SLOTS - 1);
+        let p = &parks()[idx];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut flag = p.notified.lock().unwrap();
+        loop {
+            if REMOTE_WAKES[idx].has_pending() {
+                *flag = false;
+                return true;
+            }
+            *flag = false;
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = p.cv.wait_timeout(flag, deadline - now).unwrap();
+            flag = guard;
+        }
+    }
+}
+
+#[inline]
+fn current_executor_slot() -> Option<usize> {
+    #[cfg(test)]
+    {
+        if has_vcore_local() {
+            return Some(current_vcore_slot().min(MAX_VCORE_SLOTS - 1));
+        }
+        let s = HOST_EXEC_SLOT.with(|c| c.get());
+        (s < MAX_VCORE_SLOTS).then_some(s)
+    }
+    #[cfg(not(test))]
+    {
+        Some(current_vcore_slot().min(MAX_VCORE_SLOTS - 1))
+    }
+}
+
+#[inline]
+fn active_slot() -> usize {
+    current_executor_slot().unwrap_or(0)
+}
+
+/// Drains all cross-VCore remote wakeups queued for `slot` into its executor's `ready_queue`.
+/// Returns `true` if at least one task was enqueued from the remote queue.
+fn drain_remote_wakes(slot: usize) -> bool {
+    let idx = slot.min(MAX_VCORE_SLOTS - 1);
+    if !REMOTE_WAKES[idx].has_pending() {
+        return false;
+    }
+    let mut pending = Vec::new();
+    REMOTE_WAKES[idx].drain_into(&mut pending);
+    if pending.is_empty() {
+        return false;
+    }
+    with_executor_slot(idx, |exec| {
+        for id in pending {
+            exec.enqueue(id);
+        }
+    });
+    true
+}
+
 fn with_executor_slot<R>(slot: usize, f: impl FnOnce(&mut Executor) -> R) -> R {
     let g = &EXECUTORS[slot.min(MAX_VCORE_SLOTS - 1)];
     while g
@@ -351,7 +536,7 @@ fn with_executor_slot<R>(slot: usize, f: impl FnOnce(&mut Executor) -> R) -> R {
 }
 
 pub(super) fn with_executor<R>(f: impl FnOnce(&mut Executor) -> R) -> R {
-    with_executor_slot(current_vcore_slot(), f)
+    with_executor_slot(active_slot(), f)
 }
 
 #[inline]
@@ -379,13 +564,24 @@ fn encode_waker_token(slot: usize, id: TaskId) -> usize {
 }
 
 fn wake_encoded(token: usize) {
-    let slot = (token >> 56) & 0xFF;
+    let slot = ((token >> 56) & 0xFF).min(MAX_VCORE_SLOTS - 1);
     let id = TaskId(token & 0x00FF_FFFF_FFFF_FFFF);
-    with_executor_slot(slot, |exec| exec.enqueue(id));
+    if current_executor_slot() == Some(slot) {
+        with_executor_slot(slot, |exec| exec.enqueue(id));
+        return;
+    }
+    // Cross-VCore wake with strict Dekker ordering:
+    // 1. Push TaskId into the target slot's decoupled remote wake queue (never locks target's Executor).
+    // 2. SeqCst fence orders the push before `OP_VCORE_WAKE` against the target's `drain_active_bitmap()`.
+    // 3. Signal the target VCore via `OP_VCORE_WAKE(slot)` (or host Condvar in unit tests).
+    REMOTE_WAKES[slot].push(id);
+    fence(Ordering::SeqCst);
     #[cfg(target_os = "none")]
-    if slot != current_vcore_slot() && has_vcore_local() {
+    if has_vcore_local() {
         crate::rt::wake_vcore(slot);
     }
+    #[cfg(test)]
+    host_park::notify(slot);
 }
 
 const TASK_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
@@ -406,45 +602,96 @@ fn make_waker(slot: usize, id: TaskId) -> Waker {
 
 struct BlockOnGuard {
     slot: usize,
+    #[cfg(test)]
+    prev_host_slot: usize,
 }
 
 impl BlockOnGuard {
     fn acquire() -> Self {
-        let slot = current_vcore_slot();
         #[cfg(test)]
         {
-            while BLOCK_ON_ACTIVE[slot]
-                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-            {
-                core::hint::spin_loop();
+            if has_vcore_local() {
+                let slot = current_vcore_slot().min(MAX_VCORE_SLOTS - 1);
+                if BLOCK_ON_ACTIVE[slot]
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_err()
+                {
+                    panic!("cairn::task::block_on cannot be called re-entrantly on the same VCore");
+                }
+                REMOTE_WAKES[slot].clear();
+                return Self {
+                    slot,
+                    prev_host_slot: usize::MAX,
+                };
+            }
+            // Host multi-threaded tests: allocate any free slot in `1..MAX_VCORE_SLOTS` so
+            // multiple threads can run independent `block_on` executors concurrently (while
+            // slot 0 remains undisturbed for post-`block_on` assertions).
+            let slot = loop {
+                let mut acquired = None;
+                for s in 1..MAX_VCORE_SLOTS {
+                    if BLOCK_ON_ACTIVE[s]
+                        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        acquired = Some(s);
+                        break;
+                    }
+                }
+                if let Some(s) = acquired {
+                    break s;
+                }
+                host_std::thread::yield_now();
+            };
+            REMOTE_WAKES[slot].clear();
+            host_park::clear(slot);
+            let prev_host_slot = HOST_EXEC_SLOT.with(|c| c.replace(slot));
+            Self {
+                slot,
+                prev_host_slot,
             }
         }
         #[cfg(not(test))]
         {
+            let slot = current_vcore_slot().min(MAX_VCORE_SLOTS - 1);
             if BLOCK_ON_ACTIVE[slot]
                 .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_err()
             {
                 panic!("cairn::task::block_on cannot be called re-entrantly on the same VCore");
             }
+            REMOTE_WAKES[slot].clear();
+            Self { slot }
         }
-        Self { slot }
     }
 }
 
 impl Drop for BlockOnGuard {
     fn drop(&mut self) {
         with_executor_slot(self.slot, |exec| exec.reset());
+        REMOTE_WAKES[self.slot].clear();
+        #[cfg(test)]
+        {
+            host_park::clear(self.slot);
+            HOST_EXEC_SLOT.with(|c| c.set(self.prev_host_slot));
+        }
         BLOCK_ON_ACTIVE[self.slot].store(false, Ordering::Release);
     }
 }
 
-/// Park the executor until a lifecycle event, socket readiness event, timer, or capability becomes ready.
+/// Park the executor until a remote wakeup, lifecycle event, socket readiness event, timer,
+/// or capability becomes ready.
 fn park_until_event() {
+    let slot = active_slot();
+
+    // Fast check: drain any cross-VCore wakeups that arrived while polling.
+    if drain_remote_wakes(slot) {
+        return;
+    }
+
     // 0. Check lock-free L1-cache `LifecycleMailbox` first (~2 ns, zero syscalls).
     if let Some(mb) = lifecycle_mailbox() {
-        let ready = with_executor(|exec| exec.take_ready_lifecycle_wakers(mb));
+        let ready = with_executor_slot(slot, |exec| exec.take_ready_lifecycle_wakers(mb));
         if !ready.is_empty() {
             for w in ready {
                 w.wake();
@@ -456,7 +703,7 @@ fn park_until_event() {
     // 1. Check lock-free L1-cache socket readiness bitmap (~2 ns, zero syscalls).
     let now = current_time_ns();
     if let Some(page) = net_readiness() {
-        let ready = with_executor(|exec| exec.take_ready_net_wakers(page, now));
+        let ready = with_executor_slot(slot, |exec| exec.take_ready_net_wakers(page, now));
         if !ready.is_empty() {
             for w in ready {
                 w.wake();
@@ -466,7 +713,7 @@ fn park_until_event() {
     }
 
     // 2. Check if any timers have already expired.
-    let expired = with_executor(|exec| exec.take_expired_timer_wakers(now));
+    let expired = with_executor_slot(slot, |exec| exec.take_expired_timer_wakers(now));
     if !expired.is_empty() {
         for w in expired {
             w.wake();
@@ -481,7 +728,7 @@ fn park_until_event() {
         has_more_caps,
         has_net_wait,
         has_lifecycle_wait,
-    ) = with_executor(|exec| {
+    ) = with_executor_slot(slot, |exec| {
         let (caps, count, has_more) = exec.collect_wait_caps();
         (
             exec.earliest_deadline(),
@@ -504,7 +751,10 @@ fn park_until_event() {
         };
         if let Some(page) = armed_net_page {
             for _ in 0..512u32 {
-                let ready = with_executor(|exec| exec.take_ready_net_wakers(page, now));
+                if drain_remote_wakes(slot) {
+                    return;
+                }
+                let ready = with_executor_slot(slot, |exec| exec.take_ready_net_wakers(page, now));
                 if !ready.is_empty() {
                     for w in ready {
                         w.wake();
@@ -514,7 +764,8 @@ fn park_until_event() {
                 if let Some(mb) = active_mb
                     && mb.has_pending()
                 {
-                    let ready_lc = with_executor(|exec| exec.take_ready_lifecycle_wakers(mb));
+                    let ready_lc =
+                        with_executor_slot(slot, |exec| exec.take_ready_lifecycle_wakers(mb));
                     if !ready_lc.is_empty() {
                         for w in ready_lc {
                             w.wake();
@@ -527,17 +778,22 @@ fn park_until_event() {
         }
 
         // Clear edge-triggered ActiveBitmap bits on THIS VCore's dedicated ring BEFORE Dekker
-        // checking ready tasks, `LifecycleMailbox`, and arming `NetReadinessPage` so any
-        // subsequent doorbell or `OP_VCORE_WAKE` transitions 0 -> 1 and wakes `OP_WAIT_ANY`
+        // checking remote wakeups, ready tasks, `LifecycleMailbox`, and arming `NetReadinessPage`
+        // so any subsequent doorbell or `OP_VCORE_WAKE` transitions 0 -> 1 and wakes `OP_WAIT_ANY`
         // instantaneously — with zero `GLOBAL_RT` contention!
         let _ = with_vcore_sys(|sys, vc| {
             vc.drain_active_bitmap();
             let _ = sys.drain_cq(|_| {});
         });
 
-        // Dekker check on our own ready_queue: if a sibling VCore enqueued a task and called
-        // `OP_VCORE_WAKE` before we cleared ActiveBitmap, poll immediately without parking.
-        if with_executor(|exec| !exec.ready_queue.is_empty()) {
+        // Strict Dekker barrier: pair with the SeqCst fence in `wake_encoded()` so either we
+        // observe the remote wake in `REMOTE_WAKES[slot]` below (skipping `OP_WAIT_ANY`) OR the
+        // remote VCore's `OP_VCORE_WAKE` sets our freshly drained ActiveBitmap bit!
+        fence(Ordering::SeqCst);
+
+        if drain_remote_wakes(slot)
+            || with_executor_slot(slot, |exec| !exec.ready_queue.is_empty())
+        {
             return;
         }
 
@@ -546,7 +802,7 @@ fn park_until_event() {
         if let Some(mb) = active_mb
             && mb.has_pending()
         {
-            let ready_lc = with_executor(|exec| exec.take_ready_lifecycle_wakers(mb));
+            let ready_lc = with_executor_slot(slot, |exec| exec.take_ready_lifecycle_wakers(mb));
             if !ready_lc.is_empty() {
                 for w in ready_lc {
                     w.wake();
@@ -559,7 +815,7 @@ fn park_until_event() {
         // ensures `net-svc` rings our VCore-targeted doorbell on any subsequent packet or write.
         if let Some(page) = armed_net_page {
             page.arm_wait();
-            let ready = with_executor(|exec| exec.take_ready_net_wakers(page, now));
+            let ready = with_executor_slot(slot, |exec| exec.take_ready_net_wakers(page, now));
             if !ready.is_empty() {
                 page.disarm_wait();
                 for w in ready {
@@ -591,11 +847,11 @@ fn park_until_event() {
             res
         });
 
-        let mut woke_any_event = false;
+        let mut woke_any_event = drain_remote_wakes(slot);
         if let Some(mb) = active_mb
             && mb.has_pending()
         {
-            let ready_lc = with_executor(|exec| exec.take_ready_lifecycle_wakers(mb));
+            let ready_lc = with_executor_slot(slot, |exec| exec.take_ready_lifecycle_wakers(mb));
             if !ready_lc.is_empty() {
                 woke_any_event = true;
                 for w in ready_lc {
@@ -606,7 +862,7 @@ fn park_until_event() {
         if let Some(page) = armed_net_page {
             page.disarm_wait();
             let wake_now = current_time_ns();
-            let ready = with_executor(|exec| exec.take_ready_net_wakers(page, wake_now));
+            let ready = with_executor_slot(slot, |exec| exec.take_ready_net_wakers(page, wake_now));
             if !ready.is_empty() {
                 woke_any_event = true;
                 for w in ready {
@@ -618,7 +874,7 @@ fn park_until_event() {
         match wait_res {
             Some(Ok(mask)) => {
                 let mut wakers = Vec::new();
-                with_executor(|exec| {
+                with_executor_slot(slot, |exec| {
                     for (i, &cap) in caps.iter().take(cap_count).enumerate() {
                         if (mask & (1u32 << i)) != 0 && cap != CapId::INVALID {
                             wakers.extend(exec.complete_cap_waits_for(cap, Ok(())));
@@ -635,8 +891,9 @@ fn park_until_event() {
             Some(Err(e)) if e == errno::ERR_TIMEOUT || e == errno::ERR_AGAIN => {}
             Some(Err(e)) => {
                 if user_cap_count > 0 {
-                    let wakers =
-                        with_executor(|exec| exec.complete_all_cap_waits(Err(Error::Errno(e))));
+                    let wakers = with_executor_slot(slot, |exec| {
+                        exec.complete_all_cap_waits(Err(Error::Errno(e)))
+                    });
                     if !wakers.is_empty() {
                         woke_any_event = true;
                         for w in wakers {
@@ -649,11 +906,16 @@ fn park_until_event() {
         }
 
         let after = current_time_ns();
-        let expired_after = with_executor(|exec| exec.take_expired_timer_wakers(after));
+        let expired_after = with_executor_slot(slot, |exec| exec.take_expired_timer_wakers(after));
         if !expired_after.is_empty() {
             for w in expired_after {
                 w.wake();
             }
+            return;
+        }
+
+        // Re-drain remote wakes one more time before deciding whether to enter deadline sleep.
+        if drain_remote_wakes(slot) {
             return;
         }
 
@@ -664,7 +926,7 @@ fn park_until_event() {
         if !woke_any_event
             && !has_net_wait
             && !has_lifecycle_wait
-            && with_executor(|exec| exec.ready_queue.is_empty())
+            && with_executor_slot(slot, |exec| exec.ready_queue.is_empty())
         {
             if let Some(deadline) = next_deadline
                 && after < deadline
@@ -672,7 +934,8 @@ fn park_until_event() {
                 let rem = deadline.saturating_sub(after);
                 vcore_sleep_ns(rem);
                 let now2 = current_time_ns();
-                let expired2 = with_executor(|exec| exec.take_expired_timer_wakers(now2));
+                let expired2 =
+                    with_executor_slot(slot, |exec| exec.take_expired_timer_wakers(now2));
                 for w in expired2 {
                     w.wake();
                 }
@@ -686,7 +949,7 @@ fn park_until_event() {
     // Host / test mode (no live Cairn runtime): advance virtual clock deterministically with
     // zero syscalls so unit tests complete in sub-millisecond wall-clock time.
     if let Some(deadline) = next_deadline {
-        let wakers = with_executor(|exec| {
+        let wakers = with_executor_slot(slot, |exec| {
             if exec.sim_now_ns < deadline {
                 exec.sim_now_ns = deadline;
             }
@@ -700,11 +963,18 @@ fn park_until_event() {
     }
 
     if user_cap_count > 0 {
-        let wakers = with_executor(|exec| exec.complete_all_cap_waits(Ok(())));
+        let wakers = with_executor_slot(slot, |exec| exec.complete_all_cap_waits(Ok(())));
         for w in wakers {
             w.wake();
         }
         return;
+    }
+
+    #[cfg(test)]
+    {
+        if host_park::wait(slot) && drain_remote_wakes(slot) {
+            return;
+        }
     }
 
     panic!("cairn::task::block_on stalled with no ready tasks, timers, or capability waits");
@@ -725,6 +995,8 @@ pub fn block_on<F: Future>(fut: F) -> F::Output {
     with_executor_slot(slot, |exec| exec.enqueue(TaskId::ROOT));
 
     loop {
+        drain_remote_wakes(slot);
+
         let next_id = with_executor_slot(slot, |exec| {
             let id = exec.ready_queue.pop_front()?;
             if id == TaskId::ROOT {

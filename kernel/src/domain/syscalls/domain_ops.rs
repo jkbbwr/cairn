@@ -10,7 +10,6 @@ use cairn_rt::USER_BOOTSTRAP_VA;
 
 use crate::arch::user::UserContext;
 use crate::arch::{MAX_CPUS, MapFlags};
-use crate::domain::scheduler::wake_idle_scheduler_core;
 use crate::domain::state::{CORE_STATES, DOMAIN_META_STATE_NONE, domain_meta};
 use crate::domain::{
     KernelRuntime, MAX_USER_VA_END, MAX_VCORES_PER_DOMAIN, RESERVED_CTRL_CQ_HEADROOM,
@@ -220,7 +219,7 @@ impl KernelRuntime {
                 return Cqe::simple(sqe.user_data, e, 0);
             }
             let asid = self.domains[tidx].vspace.asid();
-            crate::arch::tlb_shootdown_asid(asid);
+            self.shootdown_domain_tlb(target_id, asid);
             (
                 Some(VCoreSysRing::new(base_va, prod_pa, cons_pa, bitmap_pa)),
                 base_va,
@@ -251,6 +250,7 @@ impl KernelRuntime {
                     state: VCoreState::Runnable,
                     running_on: None,
                     last_cpu: None,
+                    queued_on: None,
                     cap_revoked: false,
                     sys_ring,
                     pending_wait_any: Vec::new(),
@@ -263,7 +263,7 @@ impl KernelRuntime {
                 }
                 self.sync_domain_quota_telemetry(tidx);
                 self.sync_domain_meta(tidx);
-                wake_idle_scheduler_core(crate::arch::current_cpu().cpu_id);
+                self.enqueue_and_wake(tidx, vcore_idx);
                 Cqe {
                     user_data: sqe.user_data,
                     result: vcore_cap.raw() as i64,
@@ -277,7 +277,7 @@ impl KernelRuntime {
                     let asid = self.domains[tidx].vspace.asid();
                     self.domains[tidx].vspace.unmap_range(sr.base_va, 3);
                     self.domains[tidx].free_auto_va(sr.base_va, ring_bytes);
-                    crate::arch::tlb_shootdown_asid(asid);
+                    self.shootdown_domain_tlb(target_id, asid);
                     frame::free_frame(sr.bitmap_pa);
                     frame::free_frame(sr.cons_pa);
                     frame::free_frame(sr.prod_pa);
@@ -340,7 +340,7 @@ impl KernelRuntime {
         self.domains[tidx].vcores[0].ctx = ctx;
         self.domains[tidx].vcores[0].state = VCoreState::Runnable;
         self.sync_domain_meta(tidx);
-        wake_idle_scheduler_core(crate::arch::current_cpu().cpu_id);
+        self.enqueue_and_wake(tidx, 0);
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 
@@ -483,6 +483,7 @@ impl KernelRuntime {
         if !self.domains[domain_idx].sqpoll_enabled {
             self.domains[domain_idx].sqpoll_enabled = true;
             crate::domain::scheduler::on_sqpoll_domain_enabled();
+            self.migrate_sqpoll_cpu_runqueue();
         }
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }

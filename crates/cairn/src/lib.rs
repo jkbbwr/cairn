@@ -24,6 +24,8 @@
 //! ```
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std as host_std;
 
 pub mod async_mod;
 pub mod error;

@@ -228,6 +228,8 @@ pub(super) struct DomainAtomicMeta {
     pub(super) doorbell_seq: AtomicU64,
     /// Shadow of `Domain::inspect_state() as u8`, or [`DOMAIN_META_STATE_NONE`] if unused.
     pub(super) state: AtomicU8,
+    /// `true` once this domain is registered for foreign syscall trapping (`OP_SYSCALL_TRAP_REGISTER`).
+    pub(super) syscall_trapped: AtomicBool,
 }
 
 impl DomainAtomicMeta {
@@ -238,6 +240,7 @@ impl DomainAtomicMeta {
             sqes_processed: AtomicU64::new(0),
             doorbell_seq: AtomicU64::new(0),
             state: AtomicU8::new(DOMAIN_META_STATE_NONE),
+            syscall_trapped: AtomicBool::new(false),
         }
     }
 
@@ -248,6 +251,7 @@ impl DomainAtomicMeta {
         self.sqes_processed.store(0, Ordering::Relaxed);
         self.doorbell_seq.store(0, Ordering::Relaxed);
         self.state.store(initial_state, Ordering::Release);
+        self.syscall_trapped.store(false, Ordering::Release);
     }
 }
 
@@ -298,6 +302,10 @@ pub(super) static GLOBAL_RUNNABLE_COUNT: CachePadded<AtomicU32> =
 /// deadline in monotonic nanoseconds (`u64::MAX` when no timed waiters exist).
 pub(super) static PENDING_WAIT_DEADLINES: CachePadded<AtomicU64> =
     CachePadded::new(AtomicU64::new(u64::MAX));
+
+/// Monotonic nanosecond timestamp of the most recent global housekeeping pass
+/// (`poll_expired_dma_drains`, `poll_external_irqs`, `refresh_system_telemetry`).
+pub(super) static LAST_HOUSEKEEP_NS: CachePadded<AtomicU64> = CachePadded::new(AtomicU64::new(0));
 
 /// Monotonic wake sequence bumped whenever a VCore becomes runnable or an idle wake is issued.
 /// Used by the Dekker idle sleep protocol to prevent missed wakeups without spinning.

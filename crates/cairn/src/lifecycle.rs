@@ -234,13 +234,18 @@ mod tests {
     use super::*;
     use crate::task::{self, Either};
 
-    struct TestMailboxGuard;
+    static TEST_MAILBOX_LOCK: host_std::sync::Mutex<()> = host_std::sync::Mutex::new(());
+
+    struct TestMailboxGuard(#[allow(dead_code)] host_std::sync::MutexGuard<'static, ()>);
 
     impl TestMailboxGuard {
         fn install(mb: &LifecycleMailbox) -> Self {
+            let guard = TEST_MAILBOX_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             reset_observed_cancel();
             crate::rt::set_test_lifecycle_mailbox(Some(mb as *const LifecycleMailbox));
-            Self
+            Self(guard)
         }
     }
 

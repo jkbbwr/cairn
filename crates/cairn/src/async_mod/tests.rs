@@ -573,3 +573,192 @@ fn collect_wait_caps_rotates_across_more_than_three_caps() {
 
     assert!(with_executor(|e| e.cap_waits.is_empty()));
 }
+
+#[test]
+fn oneshot_send_recv_and_drop_semantics() {
+    fn assert_send<T: Send>() {}
+    assert_send::<oneshot::Sender<u32>>();
+    assert_send::<oneshot::Receiver<u32>>();
+
+    // 1. Send before await + try_recv transitions.
+    let (tx, mut rx) = oneshot::channel::<u32>();
+    assert_eq!(rx.try_recv(), Err(oneshot::TryRecvError::Empty));
+    assert!(!tx.is_closed());
+    assert_eq!(tx.send(123), Ok(()));
+    assert_eq!(rx.try_recv(), Ok(123));
+    assert_eq!(rx.try_recv(), Err(oneshot::TryRecvError::Closed));
+
+    // 2. Receiver awaits before Sender sends.
+    let val = block_on(async {
+        let (tx, rx) = oneshot::channel::<&'static str>();
+        let _sender = spawn(async move {
+            yield_now().await;
+            yield_now().await;
+            assert_eq!(tx.send("hello-oneshot"), Ok(()));
+        });
+        rx.await
+    });
+    assert_eq!(val, Ok("hello-oneshot"));
+
+    // 3. Dropping Sender without sending wakes Receiver with Err(RecvError).
+    let dropped_tx = block_on(async {
+        let (tx, rx) = oneshot::channel::<u64>();
+        let _dropper = spawn(async move {
+            yield_now().await;
+            drop(tx);
+        });
+        rx.await
+    });
+    assert_eq!(dropped_tx, Err(oneshot::RecvError));
+
+    // 4. Dropping Receiver causes Sender::send to return Err(val).
+    let (tx, rx) = oneshot::channel::<u32>();
+    drop(rx);
+    assert!(tx.is_closed());
+    assert_eq!(tx.send(77), Err(77));
+}
+
+#[test]
+fn mpsc_multi_producer_backpressure_and_close() {
+    fn assert_send<T: Send>() {}
+    assert_send::<mpsc::Sender<u32>>();
+    assert_send::<mpsc::Receiver<u32>>();
+
+    // Multi-producer bounded channel with capacity 1 + backpressure + close on all senders dropped.
+    let items = block_on(async {
+        let (tx1, mut rx) = mpsc::channel::<u32>(1);
+        let tx2 = tx1.clone();
+        let tx3 = tx1.clone();
+
+        // Fill capacity = 1 synchronously via try_send; second try_send must report Full.
+        assert_eq!(tx1.try_send(100), Ok(()));
+        assert_eq!(tx2.try_send(200), Err(mpsc::TrySendError::Full(200)));
+
+        let p1 = spawn(async move {
+            for v in [1u32, 2, 3] {
+                tx1.send(v).await.expect("p1 send");
+            }
+        });
+        let p2 = spawn(async move {
+            for v in [10u32, 20, 30] {
+                tx2.send(v).await.expect("p2 send");
+            }
+        });
+        let p3 = spawn(async move {
+            tx3.send(99).await.expect("p3 send");
+        });
+
+        let mut out = Vec::new();
+        while let Some(v) = rx.recv().await {
+            out.push(v);
+            yield_now().await;
+        }
+        let _ = join2(p1, join2(p2, p3)).await;
+        out
+    });
+
+    let mut sorted = items.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, vec![1, 2, 3, 10, 20, 30, 99, 100]);
+
+    // Cancelling a parked sender in `select!` must not starve another parked sender.
+    let after_cancel = block_on(async {
+        let (tx, mut rx) = mpsc::channel::<u32>(1);
+        assert_eq!(tx.try_send(1), Ok(()));
+
+        let tx_cancel = tx.clone();
+        let tx_keep = tx.clone();
+        drop(tx);
+
+        let canceller = spawn(async move {
+            let _ = select2(tx_cancel.send(2), sleep_ms(5)).await;
+        });
+        let keeper = spawn(async move {
+            tx_keep.send(3).await.expect("keeper send must succeed");
+        });
+
+        sleep_ms(10).await;
+        let a = rx.recv().await;
+        let b = rx.recv().await;
+        let c = rx.recv().await;
+        let _ = join2(canceller, keeper).await;
+        (a, b, c)
+    });
+    assert_eq!(after_cancel, (Some(1), Some(3), None));
+
+    // Dropping Receiver wakes blocked senders with SendError(val).
+    let closed_err = block_on(async {
+        let (tx, rx) = mpsc::channel::<u32>(1);
+        assert_eq!(tx.try_send(1), Ok(()));
+        let sender = spawn(async move { tx.send(2).await });
+        yield_now().await;
+        drop(rx);
+        sender.await
+    });
+    assert_eq!(closed_err, Err(mpsc::SendError(2)));
+}
+
+#[test]
+fn run_workers_single_worker_ok_and_err() {
+    let ok = run_workers(0, |id| async move {
+        assert_eq!(id, 0);
+        yield_now().await;
+        Ok(())
+    });
+    assert_eq!(ok, Ok(()));
+
+    let err = run_workers(1, |id| async move {
+        assert_eq!(id, 0);
+        Err(Error::Errno(errno::ERR_INVAL))
+    });
+    assert_eq!(err, Err(Error::Errno(errno::ERR_INVAL)));
+}
+
+#[test]
+fn cross_thread_oneshot_and_mpsc_between_executors() {
+    let (mpsc_tx, mut mpsc_rx) = mpsc::channel::<u32>(4);
+    let (done_tx, done_rx) = oneshot::channel::<u64>();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+    // Thread B: independent `block_on` executor receiving over bounded `mpsc`, replying via
+    // `oneshot`, and then parking until woken instantaneously by `shutdown_tx`.
+    let worker = host_std::thread::spawn(move || {
+        block_on(async move {
+            let mut sum = 0u64;
+            let mut count = 0u32;
+            while let Some(v) = mpsc_rx.recv().await {
+                sum += v as u64;
+                count += 1;
+            }
+            assert_eq!(count, 100);
+            assert_eq!(done_tx.send(sum), Ok(()));
+            assert_eq!(shutdown_rx.await, Ok(()));
+        });
+    });
+
+    // Thread A: independent `block_on` executor sending 100 items through a capacity-4 bounded
+    // `mpsc` (heavy cross-thread backpressure), awaiting `done_rx`, and sending `shutdown_tx`.
+    let total = block_on(async move {
+        let tx_a = mpsc_tx.clone();
+        let tx_b = mpsc_tx;
+
+        let p1 = spawn(async move {
+            for v in 1..=50u32 {
+                tx_a.send(v).await.expect("cross-thread send p1");
+            }
+        });
+        let p2 = spawn(async move {
+            for v in 51..=100u32 {
+                tx_b.send(v).await.expect("cross-thread send p2");
+            }
+        });
+        let _ = join2(p1, p2).await;
+
+        let sum = done_rx.await.expect("cross-thread oneshot reply");
+        assert_eq!(shutdown_tx.send(()), Ok(()));
+        sum
+    });
+
+    worker.join().expect("worker thread exited cleanly");
+    assert_eq!(total, (1..=100u64).sum::<u64>());
+}
