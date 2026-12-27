@@ -12,36 +12,22 @@ use crate::highlight::{BOLD_GREEN, RESET, initrd_program_basename};
 
 use super::{CompletionContext, LineEditor};
 
-/// Fallback initrd binary suggestions when the host reports an empty initrd list.
-const DEFAULT_INITRD_BINS: &[&str] = &[
-    "broker-svc",
-    "blk-svc",
-    "tty-svc",
-    "net-svc",
-    "store-svc",
-    "fb-svc",
-    "audio-svc",
-    "fs-svc",
-    "log-svc",
-    "time-svc",
-    "session-svc",
-    "dns-svc",
-    "dev-svc",
-    "crash-svc",
-    "smp-probe",
-    "fault-probe",
-    "ping",
-    "pong",
-    "virtio-blk",
-    "term",
-    "linux-emu",
-];
+/// Minimal filesystem root fallback used only when the host reports no live mounts.
+const FALLBACK_FS_PATHS: &[&str] = &["/", "/ext4"];
 
-/// Well-known standalone external userspace tools always offered in command-position Tab completion.
-const EXTERNAL_TOOL_PROGRAMS: &[&str] = &["ssh", "curl", "nc", "dig", "tar", "hexdump", "play", "tracker"];
-
-/// Default mounted filesystem paths offered for `ls`, `cat`, `cd`, `use`, and `hexdump` completion.
-const DEFAULT_FS_PATHS: &[&str] = &["/", "/boot", "/boot/limine", "/EFI", "/ext4"];
+/// Returns live mount paths from `ctx.mount_paths`, falling back to [`FALLBACK_FS_PATHS`]
+/// only when no mount table was populated (e.g. offline unit tests).
+fn push_mount_paths(pool: &mut Vec<String>, ctx: &CompletionContext) {
+    if ctx.mount_paths.is_empty() {
+        for &p in FALLBACK_FS_PATHS {
+            pool.push(p.to_string());
+        }
+    } else {
+        for p in &ctx.mount_paths {
+            pool.push(p.clone());
+        }
+    }
+}
 
 /// Subcommands offered for `stone <Tab>` completion.
 pub(super) const STONE_SUBCOMMANDS: &[&str] = &[
@@ -96,20 +82,11 @@ impl LineEditor {
             for &c in KNOWN_COMMANDS {
                 pool.push(c.to_string());
             }
-            for &ext in EXTERNAL_TOOL_PROGRAMS {
-                pool.push(ext.to_string());
-            }
             for a in &ctx.shell_aliases {
                 pool.push(a.clone());
             }
-            if ctx.initrd_bins.is_empty() {
-                for &b in DEFAULT_INITRD_BINS {
-                    pool.push(initrd_program_basename(b).to_string());
-                }
-            } else {
-                for b in &ctx.initrd_bins {
-                    pool.push(initrd_program_basename(b).to_string());
-                }
+            for b in &ctx.initrd_bins {
+                pool.push(initrd_program_basename(b).to_string());
             }
         } else if prefix.starts_with("/ext4/") {
             for p in &ctx.ext4_paths {
@@ -125,9 +102,7 @@ impl LineEditor {
                     }
                 }
                 "cd" => {
-                    for &p in DEFAULT_FS_PATHS {
-                        pool.push(p.to_string());
-                    }
+                    push_mount_paths(&mut pool, ctx);
                     for p in &ctx.ext4_paths {
                         if p.ends_with('/') {
                             pool.push(p.clone());
@@ -144,14 +119,8 @@ impl LineEditor {
                             pool.push(q.to_string());
                         }
                     } else {
-                        if ctx.initrd_bins.is_empty() {
-                            for &b in DEFAULT_INITRD_BINS {
-                                pool.push(b.to_string());
-                            }
-                        } else {
-                            for b in &ctx.initrd_bins {
-                                pool.push(b.clone());
-                            }
+                        for b in &ctx.initrd_bins {
+                            pool.push(b.clone());
                         }
                         for &f in &["--tier", "--quota", "--as"] {
                             pool.push(f.to_string());
@@ -222,14 +191,8 @@ impl LineEditor {
                                 pool.push(a.clone());
                             }
                         }
-                        if ctx.initrd_bins.is_empty() {
-                            for &b in DEFAULT_INITRD_BINS {
-                                pool.push(initrd_program_basename(b).to_string());
-                            }
-                        } else {
-                            for b in &ctx.initrd_bins {
-                                pool.push(initrd_program_basename(b).to_string());
-                            }
+                        for b in &ctx.initrd_bins {
+                            pool.push(initrd_program_basename(b).to_string());
                         }
                     }
                 }
@@ -237,9 +200,7 @@ impl LineEditor {
                     for t in &ctx.store_tags {
                         pool.push(t.clone());
                     }
-                    for &p in DEFAULT_FS_PATHS {
-                        pool.push(p.to_string());
-                    }
+                    push_mount_paths(&mut pool, ctx);
                     for p in &ctx.ext4_paths {
                         pool.push(p.clone());
                     }
@@ -251,9 +212,7 @@ impl LineEditor {
                     for &kw in &["clear", "unset", "space=", "kind=", "owner=", "--help"] {
                         pool.push(kw.to_string());
                     }
-                    for &p in DEFAULT_FS_PATHS {
-                        pool.push(p.to_string());
-                    }
+                    push_mount_paths(&mut pool, ctx);
                 }
                 "store" => {
                     if tok_idx == 1 {
@@ -283,9 +242,9 @@ impl LineEditor {
                 }
                 "mount" => {
                     if tok_idx == 1 {
-                        for &p in &["/mnt", "/tmp", "/ext4", "/boot", "--help"] {
-                            pool.push(p.to_string());
-                        }
+                        push_mount_paths(&mut pool, ctx);
+                        pool.push("/mnt".to_string());
+                        pool.push("--help".to_string());
                     } else if tok_idx == 3 {
                         for &fs in &["ext4", "fat32", "9p", "tmpfs", "auto"] {
                             pool.push(fs.to_string());
@@ -297,9 +256,8 @@ impl LineEditor {
                 }
                 "umount" => {
                     if tok_idx == 1 {
-                        for &p in &["/mnt", "/tmp", "/ext4", "/boot", "--help"] {
-                            pool.push(p.to_string());
-                        }
+                        push_mount_paths(&mut pool, ctx);
+                        pool.push("--help".to_string());
                     }
                 }
                 "audit" => {
@@ -349,18 +307,14 @@ impl LineEditor {
                     for obj in &ctx.store_objects {
                         pool.push(obj.clone());
                     }
-                    for &p in DEFAULT_FS_PATHS {
-                        pool.push(p.to_string());
-                    }
+                    push_mount_paths(&mut pool, ctx);
                     for p in &ctx.ext4_paths {
                         pool.push(p.clone());
                     }
                 }
                 "find" => {
                     pool.push("-name".to_string());
-                    for &p in DEFAULT_FS_PATHS {
-                        pool.push(p.to_string());
-                    }
+                    push_mount_paths(&mut pool, ctx);
                     for p in &ctx.ext4_paths {
                         if p.ends_with('/') {
                             pool.push(p.clone());
@@ -428,9 +382,7 @@ impl LineEditor {
                     }
                 }
                 "hexdump" => {
-                    for &p in DEFAULT_FS_PATHS {
-                        pool.push(p.to_string());
-                    }
+                    push_mount_paths(&mut pool, ctx);
                     for p in &ctx.ext4_paths {
                         pool.push(p.clone());
                     }
@@ -459,7 +411,7 @@ impl LineEditor {
         let prefix = &self.buf[tok_start..self.cursor];
         let is_arg_pos = tok_start > 0;
 
-        if prefix.starts_with("/ext4/") || prefix.starts_with("/boot/") {
+        if is_arg_pos && prefix.starts_with('/') && prefix.len() > 1 {
             let slash_pos = prefix.rfind('/').unwrap_or(0);
             let dir = &prefix[..slash_pos];
             let dir_query = if dir.is_empty() { "/" } else { dir };

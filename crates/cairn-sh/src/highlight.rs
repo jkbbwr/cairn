@@ -23,35 +23,9 @@ pub const BLUE: &str = "\x1b[34m";
 pub const DIM_GRAY: &str = "\x1b[90m";
 pub const BOLD_WHITE: &str = "\x1b[1;37m";
 
-/// Well-known bundled initrd standalone program basenames recognized in command position.
-pub const KNOWN_INITRD_PROGRAMS: &[&str] = &[
-    "broker-svc",
-    "blk-svc",
-    "tty-svc",
-    "net-svc",
-    "store-svc",
-    "fb-svc",
-    "fs-svc",
-    "log-svc",
-    "time-svc",
-    "session-svc",
-    "dns-svc",
-    "dev-svc",
-    "crash-svc",
-    "smp-probe",
-    "fault-probe",
-    "ping",
-    "pong",
-    "virtio-blk",
-    "term",
-    "linux-emu",
-    "ssh",
-    "curl",
-    "nc",
-    "dig",
-    "tar",
-    "hexdump",
-];
+/// Legacy empty fallback slice; live executables are discovered dynamically from `cairn-store`
+/// (`kind=bin`) and `initrd` via `CompletionContext::initrd_bins` and passed in `known_programs`.
+pub const KNOWN_INITRD_PROGRAMS: &[&str] = &[];
 
 /// Strip an optional `.elf` suffix from an initrd binary name to obtain its command basename.
 pub fn initrd_program_basename(name: &str) -> &str {
@@ -183,12 +157,9 @@ pub fn is_number_or_size(tok: &str) -> bool {
     )
 }
 
-/// Returns `true` if `tok` is a `/ext4` or `/boot` filesystem path.
+/// Returns `true` if `tok` looks like an absolute filesystem path (e.g. `/ext4`, `/boot`, `/tmp`).
 pub fn is_fs_path(tok: &str) -> bool {
-    tok == "/ext4"
-        || tok.starts_with("/ext4/")
-        || tok == "/boot"
-        || tok.starts_with("/boot/")
+    tok.len() >= 2 && tok.starts_with('/')
 }
 
 /// Returns `true` if `tok` is a shell variable reference (`$VAR`, `${VAR}`, `$?`).
@@ -490,6 +461,15 @@ mod tests {
         render_highlighted("logs kmsg 20", &[], &mut out);
         assert_eq!(out, "\x1b[1;32mlogs\x1b[0m kmsg \x1b[34m20\x1b[0m");
 
+        let live_progs = [
+            "smp-probe.elf",
+            "broker-svc",
+            "blk-svc",
+            "tty-svc",
+            "fault-probe",
+            "term",
+            "linux-emu",
+        ];
         for prog in [
             "smp-probe",
             "broker-svc",
@@ -500,7 +480,7 @@ mod tests {
             "linux-emu",
         ] {
             out.clear();
-            render_highlighted(prog, &[], &mut out);
+            render_highlighted_with_programs(prog, &[], &live_progs, &mut out);
             assert_eq!(out, alloc::format!("\x1b[1;32m{prog}\x1b[0m"));
         }
 

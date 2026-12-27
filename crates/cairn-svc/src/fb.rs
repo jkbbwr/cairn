@@ -219,6 +219,89 @@ pub mod fb_op {
     ///
     /// Completion: `Cqe::slab(ud, accepted_count as i64, 0, slab_slot, slab_gen, slot_idx, 0)`.
     pub const INJECT_INPUT: u16 = 23;
+
+    /// Supervisor-only: publish the dynamic Start Menu / App Launcher catalog discovered from
+    /// `cairn-store` (`ui=gui` binaries plus Dashboard toggle) in shared `BufferSlab` slot 0:
+    /// - Wire format: `[count: u16][FbLauncherEntry...]` encoded via [`encode_fb_launcher_entries`](super::encode_fb_launcher_entries).
+    ///
+    /// Completion: `Cqe::slab(ud, count as i64, 0, slab_slot, slab_gen, slot_idx, 0)`.
+    pub const PUBLISH_LAUNCHER: u16 = 24;
+}
+
+/// Action discriminants for dynamic Start Menu entries published via [`fb_op::PUBLISH_LAUNCHER`].
+pub mod fb_launcher_action {
+    /// Spawn a GUI binary dynamically by UTF-8 name (`fb_spawn_app::BY_NAME`).
+    pub const SPAWN_NAME: u8 = 1;
+    /// Toggle the compositor's right-hand live System Dashboard drawer.
+    pub const TOGGLE_DASHBOARD: u8 = 2;
+}
+
+/// Dynamic Start Menu / App Launcher entry published by `init` from `cairn-store` metadata.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FbLauncherEntry {
+    /// Action discriminant (`fb_launcher_action::*`).
+    pub action: u8,
+    /// Optional RGB accent color (`0x00RRGGBB`); `0` lets the compositor pick a crisp default.
+    pub accent_rgb: u32,
+    /// Binary name to spawn (e.g. `"term"`, `"tracker"`), or empty for `TOGGLE_DASHBOARD`.
+    pub name: alloc::string::String,
+    /// User-visible title (e.g. `"MIDI Tracker"`).
+    pub label: alloc::string::String,
+    /// Short subtitle (e.g. `"4-ch synth & sequencer"`).
+    pub desc: alloc::string::String,
+    /// Compact 1-2 glyph badge (e.g. `">_"`, `"♪"`).
+    pub icon: alloc::string::String,
+}
+
+/// Encodes a slice of [`FbLauncherEntry`] records into `dst`, returning the encoded byte length.
+#[cfg(feature = "alloc")]
+pub fn encode_fb_launcher_entries(entries: &[FbLauncherEntry], dst: &mut [u8]) -> Option<usize> {
+    let mut w = WireWriter::new(dst);
+    let count = u16::try_from(entries.len()).ok()?;
+    if !w.write_u16(count) {
+        return None;
+    }
+    for e in entries {
+        if !w.write_u8(e.action)
+            || !w.write_u32(e.accent_rgb)
+            || !w.write_str16(&e.name)
+            || !w.write_str16(&e.label)
+            || !w.write_str16(&e.desc)
+            || !w.write_str16(&e.icon)
+        {
+            return None;
+        }
+    }
+    Some(w.pos())
+}
+
+/// Decodes a packed [`fb_op::PUBLISH_LAUNCHER`] payload produced by [`encode_fb_launcher_entries`].
+#[cfg(feature = "alloc")]
+pub fn decode_fb_launcher_entries(src: &[u8]) -> Option<alloc::vec::Vec<FbLauncherEntry>> {
+    if src.is_empty() {
+        return Some(alloc::vec::Vec::new());
+    }
+    let mut r = WireReader::new(src);
+    let count = r.read_u16()? as usize;
+    let mut out = alloc::vec::Vec::with_capacity(count.min(32));
+    for _ in 0..count {
+        let action = r.read_u8()?;
+        let accent_rgb = r.read_u32()?;
+        let name = alloc::string::String::from(r.read_str16()?);
+        let label = alloc::string::String::from(r.read_str16()?);
+        let desc = alloc::string::String::from(r.read_str16()?);
+        let icon = alloc::string::String::from(r.read_str16()?);
+        out.push(FbLauncherEntry {
+            action,
+            accent_rgb,
+            name,
+            label,
+            desc,
+            icon,
+        });
+    }
+    Some(out)
 }
 
 /// Application identifiers for [`fb_op::SPAWN_APP`] and [`fb_op::POLL_SPAWN_REQ`].
@@ -1502,6 +1585,40 @@ impl FbServiceClient {
         } else {
             Ok(())
         }
+    }
+
+    /// Supervisor-only: publishes dynamic Start Menu / App Launcher entries discovered from
+    /// `cairn-store` (`ui=gui`) via [`fb_op::PUBLISH_LAUNCHER`].
+    #[cfg(feature = "alloc")]
+    pub fn publish_launcher(
+        &mut self,
+        sys: &mut SystemRing,
+        entries: &[FbLauncherEntry],
+    ) -> Result<usize, i64> {
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        let encoded_len = {
+            let dst = self
+                .rpc
+                .slab_mut()
+                .slot_slice_mut(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, slot_size as u32)
+                .ok_or(errno::ERR_INVAL)?;
+            encode_fb_launcher_entries(entries, dst).ok_or(errno::ERR_OVERFLOW)?
+        };
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            fb_op::PUBLISH_LAUNCHER,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            encoded_len as u32,
+            [0; 4],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+        Ok(cqe.result as usize)
     }
 
     /// Supervisor-only: publishes domain telemetry snapshots in shared `BufferSlab` slot 0

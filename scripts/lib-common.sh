@@ -358,6 +358,15 @@ cairn_build_and_seed_stage2() {
     "$seed_bin" put "$store_img" --size-mb "$store_mb" \
         --name net.conf --kind config --space system --tag role=network --tag schema=cairn.net.v1 \
         "$ROOT_DIR/userspace/net.conf"
+    # Tag GUI binaries with live Start Menu & launch capability metadata in cairn-store.
+    "$seed_bin" tag "$store_img" term \
+        ui=gui "label=Terminal" "desc=Interactive Cairn shell" "icon=>_"
+    "$seed_bin" tag "$store_img" tracker \
+        ui=gui "label=MIDI Tracker" "desc=4-ch synth & sequencer" "icon=♪" audio=play gui_args=--gui
+    "$seed_bin" tag "$store_img" clock \
+        ui=gui "label=Clock" "desc=Analog clock & stopwatch" "icon=◷" gui_args=--gui
+    "$seed_bin" tag "$store_img" top \
+        ui=gui "label=System Monitor" "desc=Live CPU, RAM & domains" "icon=▤" tier=system gui_args=--gui
 }
 
 cairn_write_limine_conf() {

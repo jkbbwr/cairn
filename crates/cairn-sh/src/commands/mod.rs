@@ -347,18 +347,34 @@ pub fn build_prompt_completion_context<H: ShellHost>(
         aliases.push(d.alias.clone());
         aliases.push(format!("@{}", d.cap_id));
     }
-    let initrd_bins: Vec<String> = host.list_initrd().into_iter().map(|(n, _)| n).collect();
+    let mut initrd_bins: Vec<String> = host.list_initrd().into_iter().map(|(n, _)| n).collect();
 
     let mut store_objects = Vec::new();
     let mut store_tags = Vec::new();
     if let Ok(objs) = host.store_query(&[]) {
         for obj in objs {
+            let is_bin = obj.tags.iter().any(|(k, v)| k == "kind" && v == "bin");
+            if is_bin && !initrd_bins.contains(&obj.name) {
+                initrd_bins.push(obj.name.clone());
+            }
             store_objects.push(obj.name);
             for (k, v) in &obj.tags {
                 let formatted = format_tag_pair(k, v);
                 if !store_tags.contains(&formatted) {
                     store_tags.push(formatted);
                 }
+            }
+        }
+    }
+
+    let mut mount_paths: Vec<String> = Vec::new();
+    if let Ok(mount_table) = host.fs_list_mounts() {
+        for line in mount_table.lines() {
+            if let Some(tok) = line.split_whitespace().next()
+                && tok.starts_with('/')
+                && !mount_paths.iter().any(|m| m == tok)
+            {
+                mount_paths.push(tok.to_string());
             }
         }
     }
@@ -381,6 +397,7 @@ pub fn build_prompt_completion_context<H: ShellHost>(
         shell_aliases,
         env_vars,
         ext4_paths: Vec::new(),
+        mount_paths,
         job_ids,
         cwd: state.cwd.clone(),
         no_color: state.no_color(),

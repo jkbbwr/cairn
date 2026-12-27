@@ -2043,6 +2043,8 @@ fn live_completion_context_with_state_and_host_ext4_lookup() {
     exec_command_with_state(&mut host, &mut state, "mkdir /ext4/sub");
     exec_command_with_state(&mut host, &mut state, "write /ext4/sub/hello.txt \"hi\"");
     exec_command_with_state(&mut host, &mut state, "spawn ping.elf &");
+    host.store_put("synthlab", &[("kind", "bin")], b"\x7fELF")
+        .expect("put kind=bin object");
     let _ = host.take_out();
 
     let ctx = build_completion_context_with_state(&mut host, &state);
@@ -2051,6 +2053,14 @@ fn live_completion_context_with_state_and_host_ext4_lookup() {
     assert!(ctx.ext4_paths.contains(&"/ext4/sub/".to_string()));
     assert!(ctx.ext4_paths.contains(&"/ext4/sub/hello.txt".to_string()));
     assert!(ctx.job_ids.contains(&"%1".to_string()));
+    assert!(
+        ctx.initrd_bins.contains(&"synthlab".to_string()),
+        "store kind=bin binaries must dynamically populate completion/highlight programs"
+    );
+    assert!(
+        ctx.mount_paths.contains(&"/ext4".to_string()),
+        "live fs_list_mounts() must populate mount_paths"
+    );
 
     // Verify dynamic host `fs_list` completion works even with an empty `ext4_paths`.
     let empty_ctx = CompletionContext::default();

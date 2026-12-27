@@ -122,6 +122,8 @@ pub struct CompletionContext {
     pub env_vars: Vec<String>,
     /// Discovered `/ext4/...` paths (populated on demand or explicitly).
     pub ext4_paths: Vec<String>,
+    /// Live mounted filesystem roots reported by `fs_list_mounts()` (e.g. `/`, `/boot`, `/ext4`, `/tmp`).
+    pub mount_paths: Vec<String>,
     /// Active job IDs formatted as `%1`, `%2`, ... (for `fg` and `kill` completion).
     pub job_ids: Vec<String>,
     /// Active working directory (e.g. `/ext4/sub`), empty when at `/`.

@@ -547,7 +547,7 @@ impl FbState {
         let mut redraw_chrome = false;
         let mut cursor_moved = false;
         let mut close_ids: Vec<u32> = Vec::new();
-        let mut spawn_kinds: Vec<u32> = Vec::new();
+        let mut spawn_reqs: Vec<(u32, Option<String>)> = Vec::new();
 
         for &ev in events {
             let outcome = self
@@ -559,13 +559,19 @@ impl FbState {
             if let Some(cid) = outcome.close_surface_id {
                 close_ids.push(cid);
             }
-            if let Some(app_kind) = outcome.spawn_app_kind {
-                spawn_kinds.push(app_kind);
+            if let Some(app_name) = outcome.spawn_app_name {
+                spawn_reqs.push((fb_spawn_app::BY_NAME, Some(app_name)));
+            } else if let Some(app_kind) = outcome.spawn_app_kind {
+                spawn_reqs.push((app_kind, None));
             }
         }
 
-        for app_kind in spawn_kinds {
-            let _ = self.queue_spawn_app(app_kind);
+        for (app_kind, maybe_name) in spawn_reqs {
+            if let Some(name) = maybe_name {
+                let _ = self.queue_spawn_named(name);
+            } else {
+                let _ = self.queue_spawn_app(app_kind);
+            }
         }
 
         for sid in close_ids {
@@ -823,7 +829,10 @@ fn prepare_fb_sqe(sqe: &Sqe, slab: &SlabView, inflight: &mut InflightSlotSet) ->
         | fb_op::POLL_INPUT
         | fb_op::CLIPBOARD_GET
         | fb_op::QUERY_DOMAINS => RpcServer::acquire_slab_range(slab, inflight, sqe, true),
-        fb_op::CLIPBOARD_SET | fb_op::PUBLISH_DOMAINS | fb_op::INJECT_INPUT => {
+        fb_op::CLIPBOARD_SET
+        | fb_op::PUBLISH_DOMAINS
+        | fb_op::INJECT_INPUT
+        | fb_op::PUBLISH_LAUNCHER => {
             RpcServer::acquire_slab_range(slab, inflight, sqe, false)
         }
         _ => errno::OK,
@@ -852,7 +861,7 @@ fn write_describe(
     w.write_str("protocol : ");
     w.write_str(FB_SVC_PROTOCOL);
     w.write_str(
-        "\nops      : INFO(1) FLUSH(5) SHUTDOWN(6) SURFACE_CREATE(7) SURFACE_ATTACH_MEM(8) SURFACE_PRESENT(9) SURFACE_DESTROY(10) POLL_INPUT(11) SET_FOCUS(12) CLIPBOARD_SET(13) CLIPBOARD_GET(14) SURFACE_RESIZE_INFO(15) TOGGLE_DASHBOARD(16) ATTACH_CLIENT(17) DETACH_CLIENT(18) POLL_SPAWN_REQ(19) SPAWN_APP(20) PUBLISH_DOMAINS(21) QUERY_DOMAINS(22) INJECT_INPUT(23) DESCRIBE(65535)\n",
+        "\nops      : INFO(1) FLUSH(5) SHUTDOWN(6) SURFACE_CREATE(7) SURFACE_ATTACH_MEM(8) SURFACE_PRESENT(9) SURFACE_DESTROY(10) POLL_INPUT(11) SET_FOCUS(12) CLIPBOARD_SET(13) CLIPBOARD_GET(14) SURFACE_RESIZE_INFO(15) TOGGLE_DASHBOARD(16) ATTACH_CLIENT(17) DETACH_CLIENT(18) POLL_SPAWN_REQ(19) SPAWN_APP(20) PUBLISH_DOMAINS(21) QUERY_DOMAINS(22) INJECT_INPUT(23) PUBLISH_LAUNCHER(24) DESCRIBE(65535)\n",
     );
     w.write_str("backend  : ");
     w.write_str(backend_label);
@@ -1450,6 +1459,50 @@ fn dispatch_sqe(
                 }
             };
             Cqe::simple(sqe.user_data, res, 0)
+        }
+
+        fb_op::PUBLISH_LAUNCHER => {
+            if err != errno::OK {
+                Cqe::slab(
+                    sqe.user_data,
+                    err,
+                    0,
+                    sqe.slab_slot,
+                    sqe.slab_gen,
+                    sqe.slot_idx,
+                    0,
+                )
+            } else {
+                let result = if !origin.is_supervisor() {
+                    errno::ERR_PERM
+                } else if sqe.len == 0 {
+                    st.compositor.set_launcher_items(Vec::new());
+                    0
+                } else {
+                    match srv
+                        .slab()
+                        .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                        .and_then(cairn_svc::fb::decode_fb_launcher_entries)
+                    {
+                        Some(entries) => {
+                            let count = entries.len() as i64;
+                            st.compositor.set_launcher_items(entries);
+                            count
+                        }
+                        None => errno::ERR_INVAL,
+                    }
+                };
+                let _ = srv.release_slot(sqe.slot_idx);
+                Cqe::slab(
+                    sqe.user_data,
+                    result,
+                    0,
+                    sqe.slab_slot,
+                    sqe.slab_gen,
+                    sqe.slot_idx,
+                    0,
+                )
+            }
         }
 
         fb_op::PUBLISH_DOMAINS => {
@@ -2188,6 +2241,122 @@ mod tests {
         let src = srv.slab().slot_slice(0, 0, FB_DOMAIN_RECORD_SIZE as u32).unwrap();
         assert_eq!(decode_fb_domain_records(src, &mut decoded), 1);
         assert_eq!(decoded[0], rec);
+
+        // PUBLISH_LAUNCHER: User client denied (ERR_PERM); supervisor replaces Start Menu dynamically!
+        let launcher_entries = alloc::vec![
+            cairn_svc::fb::FbLauncherEntry {
+                action: cairn_svc::fb::fb_launcher_action::SPAWN_NAME,
+                accent_rgb: 0,
+                name: String::from("synthlab"),
+                label: String::from("Synth Lab"),
+                desc: String::from("Dynamic GUI app from cairn-store"),
+                icon: String::from("SL"),
+            },
+            cairn_svc::fb::FbLauncherEntry {
+                action: cairn_svc::fb::fb_launcher_action::TOGGLE_DASHBOARD,
+                accent_rgb: 0x001D_4ED8,
+                name: String::new(),
+                label: String::from("System Dashboard"),
+                desc: String::from("Toggle telemetry drawer"),
+                icon: String::from("≡"),
+            },
+        ];
+        let launcher_len = {
+            let dst = srv.slab_mut().slot_slice_mut(0, 0, 4096).unwrap();
+            cairn_svc::fb::encode_fb_launcher_entries(&launcher_entries, dst).unwrap()
+        };
+        let pub_launch_sqe = Sqe {
+            opcode: fb_op::PUBLISH_LAUNCHER,
+            user_data: 24,
+            slab_slot: 1,
+            slab_gen: 1,
+            slot_idx: 0,
+            slab_offset: 0,
+            len: launcher_len as u32,
+            ..Sqe::default()
+        };
+        assert_eq!(
+            prepare_fb_sqe(&pub_launch_sqe, &slab_copy, srv.inflight_mut()),
+            errno::OK
+        );
+        let denied_launch = dispatch_sqe(
+            &mut st,
+            None,
+            &mut srv,
+            user_client,
+            &mut sys,
+            pub_launch_sqe,
+            errno::OK,
+        );
+        assert!(matches!(denied_launch, ServerAction::Reply(c) if c.result == errno::ERR_PERM));
+
+        assert_eq!(
+            prepare_fb_sqe(&pub_launch_sqe, &slab_copy, srv.inflight_mut()),
+            errno::OK
+        );
+        let ok_launch = dispatch_sqe(
+            &mut st,
+            None,
+            &mut srv,
+            ClientOrigin::Supervisor,
+            &mut sys,
+            pub_launch_sqe,
+            errno::OK,
+        );
+        assert!(matches!(ok_launch, ServerAction::Reply(c) if c.result == 2));
+        assert_eq!(st.compositor.launcher_item_count(), 2);
+
+        // Open Start Menu and click item 0 ("synthlab") -> queues BY_NAME("synthlab")!
+        let fb_info = st.backend.as_ref().unwrap().info();
+        let to_abs = |px: u32, max_dim: u32| -> i32 {
+            ((px as u64 * cairn_input::VIRTIO_INPUT_ABS_MAX as u64) / (max_dim.saturating_sub(1).max(1) as u64)) as i32
+        };
+        let start_btn = Compositor::top_bar_start_button_rect();
+        let item0 = st.compositor.launcher_item_rect(0);
+        let click_seq = [
+            cairn_input::InputEvent::PointerMove {
+                x: to_abs(start_btn.x + 10, fb_info.width),
+                y: to_abs(start_btn.y + 8, fb_info.height),
+                abs: true,
+            },
+            cairn_input::InputEvent::PointerButton {
+                button: 0,
+                pressed: true,
+            },
+            cairn_input::InputEvent::PointerMove {
+                x: to_abs(item0.x + 12, fb_info.width),
+                y: to_abs(item0.y + 12, fb_info.height),
+                abs: true,
+            },
+            cairn_input::InputEvent::PointerButton {
+                button: 0,
+                pressed: true,
+            },
+        ];
+        st.apply_input_events(&mut sys, &click_seq);
+        let poll_dyn = dispatch_sqe(
+            &mut st,
+            None,
+            &mut srv,
+            ClientOrigin::Supervisor,
+            &mut sys,
+            Sqe {
+                opcode: fb_op::POLL_SPAWN_REQ,
+                user_data: 25,
+                ..Sqe::default()
+            },
+            errno::OK,
+        );
+        match poll_dyn {
+            ServerAction::Reply(cqe) => {
+                assert_eq!(cqe.result, fb_spawn_app::BY_NAME as i64);
+                let name_len = (cqe.aux64 >> 32) as usize;
+                let mut name_buf = [0u8; 32];
+                assert!(srv.slab().read_into(0, 0, &mut name_buf[..name_len]));
+                assert_eq!(&name_buf[..name_len], b"synthlab");
+            }
+            _ => panic!("expected Reply for POLL_SPAWN_REQ"),
+        }
 
         // INJECT_INPUT: User-tier client denied (ERR_PERM); System-tier client feeds compositor!
         use cairn_svc::fb::encode_fb_input_events;

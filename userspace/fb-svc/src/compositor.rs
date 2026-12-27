@@ -29,8 +29,8 @@ use cairn_input::{
 };
 use cairn_rt::SystemRing;
 use cairn_svc::fb::{
-    FB_INPUT_EVENT_SIZE, FbInputEvent, MAX_CLIPBOARD_BYTES, encode_fb_input_events, fb_input_kind,
-    fb_spawn_app,
+    FB_INPUT_EVENT_SIZE, FbInputEvent, FbLauncherEntry, MAX_CLIPBOARD_BYTES,
+    encode_fb_input_events, fb_input_kind, fb_launcher_action, fb_spawn_app,
 };
 
 /// Maximum number of concurrent tiled surfaces managed by the compositor.
@@ -68,66 +68,95 @@ const KEY_F12: u16 = 88;
 const KEY_UP: u16 = 103;
 const KEY_DOWN: u16 = 108;
 
-/// Start Menu / App Launcher item descriptor.
-#[derive(Clone, Copy)]
+/// Start Menu / App Launcher item descriptor (dynamically populated from `cairn-store` via
+/// `fb_op::PUBLISH_LAUNCHER`, with a minimal built-in fallback before the first publish).
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct LauncherEntry {
-    badge: &'static str,
-    title: &'static str,
-    subtitle: &'static str,
+    badge: String,
+    title: String,
+    subtitle: String,
     accent: u32,
     action: LauncherAction,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum LauncherAction {
     Spawn(u32),
+    SpawnName(String),
     ToggleDashboard,
 }
 
-const LAUNCHER_ITEMS: [LauncherEntry; 5] = [
-    LauncherEntry {
-        badge: ">_",
-        title: "Terminal",
-        subtitle: "Interactive Cairn shell",
-        accent: 0x000E_7490,
-        action: LauncherAction::Spawn(fb_spawn_app::TERM),
-    },
-    LauncherEntry {
-        badge: "♪ ",
-        title: "MIDI Tracker",
-        subtitle: "4-ch synth & sequencer",
-        accent: 0x007C_3AED,
-        action: LauncherAction::Spawn(fb_spawn_app::TRACKER),
-    },
-    LauncherEntry {
-        badge: "◷ ",
-        title: "Clock",
-        subtitle: "Analog clock & stopwatch",
-        accent: 0x0004_7857,
-        action: LauncherAction::Spawn(fb_spawn_app::CLOCK),
-    },
-    LauncherEntry {
-        badge: "▤ ",
-        title: "System Monitor",
-        subtitle: "Live CPU, RAM & domains",
-        accent: 0x00B4_5309,
-        action: LauncherAction::Spawn(fb_spawn_app::MONITOR),
-    },
-    LauncherEntry {
-        badge: "≡ ",
-        title: "System Dashboard",
-        subtitle: "Toggle telemetry drawer",
-        accent: 0x001D_4ED8,
-        action: LauncherAction::ToggleDashboard,
-    },
-];
+/// Deterministic palette accent chosen when a published launcher entry omits `accent_rgb`.
+fn accent_for_app_name(name: &str) -> u32 {
+    match name {
+        "term" => 0x000E_7490,
+        "tracker" => 0x007C_3AED,
+        "clock" => 0x0004_7857,
+        "top" | "monitor" => 0x00B4_5309,
+        "" => 0x001D_4ED8,
+        other => {
+            const PALETTE: [u32; 6] = [
+                0x000E_7490,
+                0x007C_3AED,
+                0x0004_7857,
+                0x00B4_5309,
+                0x0025_63EB,
+                0x00BE_185D,
+            ];
+            let mut h = 2166136261u32;
+            for &b in other.as_bytes() {
+                h ^= b as u32;
+                h = h.wrapping_mul(16777619);
+            }
+            PALETTE[(h as usize) % PALETTE.len()]
+        }
+    }
+}
+
+fn default_fallback_launcher_items() -> Vec<LauncherEntry> {
+    alloc::vec![
+        LauncherEntry {
+            badge: String::from(">_"),
+            title: String::from("Terminal"),
+            subtitle: String::from("Interactive Cairn shell"),
+            accent: 0x000E_7490,
+            action: LauncherAction::Spawn(fb_spawn_app::TERM),
+        },
+        LauncherEntry {
+            badge: String::from("♪ "),
+            title: String::from("MIDI Tracker"),
+            subtitle: String::from("4-ch synth & sequencer"),
+            accent: 0x007C_3AED,
+            action: LauncherAction::Spawn(fb_spawn_app::TRACKER),
+        },
+        LauncherEntry {
+            badge: String::from("◷ "),
+            title: String::from("Clock"),
+            subtitle: String::from("Analog clock & stopwatch"),
+            accent: 0x0004_7857,
+            action: LauncherAction::Spawn(fb_spawn_app::CLOCK),
+        },
+        LauncherEntry {
+            badge: String::from("▤ "),
+            title: String::from("System Monitor"),
+            subtitle: String::from("Live CPU, RAM & domains"),
+            accent: 0x00B4_5309,
+            action: LauncherAction::Spawn(fb_spawn_app::MONITOR),
+        },
+        LauncherEntry {
+            badge: String::from("≡ "),
+            title: String::from("System Dashboard"),
+            subtitle: String::from("Toggle telemetry drawer"),
+            accent: 0x001D_4ED8,
+            action: LauncherAction::ToggleDashboard,
+        },
+    ]
+}
 
 const LAUNCHER_MENU_W: u32 = 276;
 const LAUNCHER_HEADER_H: u32 = 34;
 const LAUNCHER_ITEM_H: u32 = 44;
 const LAUNCHER_FOOTER_H: u32 = 28;
-const LAUNCHER_MENU_H: u32 =
-    LAUNCHER_HEADER_H + (LAUNCHER_ITEMS.len() as u32) * LAUNCHER_ITEM_H + LAUNCHER_FOOTER_H + 10;
 
 // Unspoofable TrustTier chrome palette (`0x00RRGGBB`).
 pub const COLOR_BORDER_KERNEL: u32 = 0x00EF_4444; // Crimson Red = Kernel
@@ -384,7 +413,7 @@ pub const fn tiling_grid(count: usize) -> (u32, u32) {
 
 /// Action requested by [`Compositor::handle_input_event`] so `fb-svc` can perform redraws,
 /// teardown a closed surface cleanly with `SystemRing` access, or enqueue a supervisor app spawn.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InputOutcome {
     pub redraw_all: bool,
     pub redraw_chrome: bool,
@@ -392,6 +421,7 @@ pub struct InputOutcome {
     pub close_surface_id: Option<u32>,
     pub spawn_window_requested: bool,
     pub spawn_app_kind: Option<u32>,
+    pub spawn_app_name: Option<String>,
     pub spawned_surface_id: Option<u32>,
 }
 
@@ -528,6 +558,7 @@ pub struct Compositor {
     dashboard_open: bool,
     launcher_open: bool,
     launcher_selected: usize,
+    launcher_items: Vec<LauncherEntry>,
     privileged_channel: bool,
     super_left_held: bool,
     super_right_held: bool,
@@ -552,6 +583,7 @@ impl Compositor {
             dashboard_open: false,
             launcher_open: false,
             launcher_selected: 0,
+            launcher_items: default_fallback_launcher_items(),
             privileged_channel: false,
             super_left_held: false,
             super_right_held: false,
@@ -1403,19 +1435,62 @@ impl Compositor {
         HitRect::new(8, 5, 86, 26)
     }
 
-    /// Hit rectangle for the floating Start Menu / App Launcher dropdown when open.
-    #[inline]
-    pub const fn launcher_menu_rect() -> HitRect {
-        HitRect::new(8, TOP_BAR_HEIGHT + 6, LAUNCHER_MENU_W, LAUNCHER_MENU_H)
+    /// Replaces the Start Menu / App Launcher catalog with live entries published by `init`
+    /// from `cairn-store` (`ui=gui`). Empty input restores the minimal built-in fallback.
+    pub fn set_launcher_items(&mut self, entries: Vec<FbLauncherEntry>) {
+        if entries.is_empty() {
+            self.launcher_items = default_fallback_launcher_items();
+        } else {
+            self.launcher_items = entries
+                .into_iter()
+                .map(|e| {
+                    let accent = if e.accent_rgb != 0 {
+                        e.accent_rgb
+                    } else {
+                        accent_for_app_name(&e.name)
+                    };
+                    let action = if e.action == fb_launcher_action::TOGGLE_DASHBOARD {
+                        LauncherAction::ToggleDashboard
+                    } else {
+                        LauncherAction::SpawnName(e.name)
+                    };
+                    LauncherEntry {
+                        badge: e.icon,
+                        title: e.label,
+                        subtitle: e.desc,
+                        accent,
+                        action,
+                    }
+                })
+                .collect();
+        }
+        if self.launcher_selected >= self.launcher_items.len() {
+            self.launcher_selected = 0;
+        }
     }
 
-    /// Hit rectangle for Start Menu / App Launcher item `idx` (`0..LAUNCHER_ITEMS.len()`).
+    /// Returns the number of entries currently in the Start Menu / App Launcher catalog.
+    #[cfg(test)]
     #[inline]
-    pub const fn launcher_item_rect(idx: usize) -> HitRect {
-        if idx >= LAUNCHER_ITEMS.len() {
+    pub fn launcher_item_count(&self) -> usize {
+        self.launcher_items.len()
+    }
+
+    /// Hit rectangle for the floating Start Menu / App Launcher dropdown when open.
+    #[inline]
+    pub fn launcher_menu_rect(&self) -> HitRect {
+        let count = self.launcher_items.len() as u32;
+        let menu_h = LAUNCHER_HEADER_H + count * LAUNCHER_ITEM_H + LAUNCHER_FOOTER_H + 10;
+        HitRect::new(8, TOP_BAR_HEIGHT + 6, LAUNCHER_MENU_W, menu_h)
+    }
+
+    /// Hit rectangle for Start Menu / App Launcher item `idx` (`0..self.launcher_items.len()`).
+    #[inline]
+    pub fn launcher_item_rect(&self, idx: usize) -> HitRect {
+        if idx >= self.launcher_items.len() {
             return HitRect::new(0, 0, 0, 0);
         }
-        let menu = Self::launcher_menu_rect();
+        let menu = self.launcher_menu_rect();
         HitRect::new(
             menu.x + 8,
             menu.y + LAUNCHER_HEADER_H + 4 + (idx as u32) * LAUNCHER_ITEM_H,
@@ -1477,7 +1552,7 @@ impl Compositor {
         if !self.launcher_open || self.sak_active {
             return;
         }
-        let menu = Self::launcher_menu_rect();
+        let menu = self.launcher_menu_rect();
         if canvas.width() < menu.x + menu.w + 4 || canvas.height() < menu.y + menu.h + 4 {
             return;
         }
@@ -1510,8 +1585,8 @@ impl Compositor {
         );
 
         // Clickable / keyboard-selectable application rows.
-        for (idx, item) in LAUNCHER_ITEMS.iter().enumerate() {
-            let r = Self::launcher_item_rect(idx);
+        for (idx, item) in self.launcher_items.iter().enumerate() {
+            let r = self.launcher_item_rect(idx);
             let selected = idx == self.launcher_selected;
             let row_bg = if selected { MENU_ROW_HOVER } else { MENU_ROW_BG };
             canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 6, row_bg);
@@ -1526,7 +1601,7 @@ impl Compositor {
                 icon_x + 6,
                 icon_y + 6,
                 20,
-                item.badge,
+                &item.badge,
                 COLOR_TEXT_PRIMARY,
                 None,
             );
@@ -1534,8 +1609,8 @@ impl Compositor {
             // Title + subtle subtitle.
             let tx = icon_x + 36;
             let tw = r.w.saturating_sub(48);
-            canvas.draw_str_8x16_bold(tx, r.y + 4, tw, item.title, COLOR_TEXT_PRIMARY, None);
-            canvas.draw_str_8x16_clipped(tx, r.y + 21, tw, item.subtitle, COLOR_TEXT_MUTED, None);
+            canvas.draw_str_8x16_bold(tx, r.y + 4, tw, &item.title, COLOR_TEXT_PRIMARY, None);
+            canvas.draw_str_8x16_clipped(tx, r.y + 21, tw, &item.subtitle, COLOR_TEXT_MUTED, None);
         }
 
         // Footer hotkey hint strip.
@@ -1566,15 +1641,23 @@ impl Compositor {
     ) {
         self.launcher_open = false;
         out.redraw_all = true;
-        let Some(item) = LAUNCHER_ITEMS.get(idx) else {
+        let Some(action) = self.launcher_items.get(idx).map(|i| i.action.clone()) else {
             return;
         };
-        match item.action {
+        match action {
             LauncherAction::Spawn(kind) => {
                 if !self.sak_active {
                     self.spawn_requests = self.spawn_requests.saturating_add(1);
                     out.spawn_window_requested = true;
                     out.spawn_app_kind = Some(kind);
+                }
+            }
+            LauncherAction::SpawnName(name) => {
+                if !self.sak_active && !name.is_empty() {
+                    self.spawn_requests = self.spawn_requests.saturating_add(1);
+                    out.spawn_window_requested = true;
+                    out.spawn_app_kind = Some(fb_spawn_app::BY_NAME);
+                    out.spawn_app_name = Some(name);
                 }
             }
             LauncherAction::ToggleDashboard => {
@@ -2196,9 +2279,9 @@ impl Compositor {
                 code: KEY_UP,
                 pressed: true,
                 ..
-            } if self.launcher_open => {
+            } if self.launcher_open && !self.launcher_items.is_empty() => {
                 self.launcher_selected = if self.launcher_selected == 0 {
-                    LAUNCHER_ITEMS.len() - 1
+                    self.launcher_items.len() - 1
                 } else {
                     self.launcher_selected - 1
                 };
@@ -2208,8 +2291,9 @@ impl Compositor {
                 code: KEY_DOWN,
                 pressed: true,
                 ..
-            } if self.launcher_open => {
-                self.launcher_selected = (self.launcher_selected + 1) % LAUNCHER_ITEMS.len();
+            } if self.launcher_open && !self.launcher_items.is_empty() => {
+                self.launcher_selected =
+                    (self.launcher_selected + 1) % self.launcher_items.len();
                 out.redraw_chrome = true;
             }
             InputEvent::Key {
@@ -2490,8 +2574,8 @@ impl Compositor {
                 let cx = self.cursor_x.max(0) as u32;
                 let cy = self.cursor_y.max(0) as u32;
                 if self.launcher_open && !self.sak_active {
-                    for idx in 0..LAUNCHER_ITEMS.len() {
-                        if Self::launcher_item_rect(idx).contains(cx, cy) {
+                    for idx in 0..self.launcher_items.len() {
+                        if self.launcher_item_rect(idx).contains(cx, cy) {
                             if self.launcher_selected != idx {
                                 self.launcher_selected = idx;
                                 out.redraw_chrome = true;
@@ -2578,9 +2662,9 @@ impl Compositor {
                 out.redraw_all = true;
                 return true;
             }
-            if Self::launcher_menu_rect().contains(cx, cy) {
-                for idx in 0..LAUNCHER_ITEMS.len() {
-                    if Self::launcher_item_rect(idx).contains(cx, cy) {
+            if self.launcher_menu_rect().contains(cx, cy) {
+                for idx in 0..self.launcher_items.len() {
+                    if self.launcher_item_rect(idx).contains(cx, cy) {
                         self.activate_launcher_item(idx, screen_w, screen_h, out);
                         return true;
                     }
@@ -3538,7 +3622,7 @@ mod tests {
                     screen_h,
                 );
             }
-            let item_rect = Compositor::launcher_item_rect(idx);
+            let item_rect = comp.launcher_item_rect(idx);
             comp.cursor_x = (item_rect.x + 20) as i32;
             comp.cursor_y = (item_rect.y + 12) as i32;
             let out_item = comp.handle_input_event(

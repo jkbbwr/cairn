@@ -13,10 +13,23 @@ fn test_ctx() -> CompletionContext {
             "pong.elf".into(),
             "fault-probe.elf".into(),
             "virtio-blk.elf".into(),
+            "ssh".into(),
+            "curl".into(),
+            "nc".into(),
+            "dig".into(),
+            "tar".into(),
+            "hexdump".into(),
         ],
         store_objects: vec!["httpd.conf".into(), "notes.md".into(), "httpd.log".into()],
         store_tags: vec!["#config".into(), "app=httpd".into(), "#notes".into()],
         store_snaps: vec!["baseline".into(), "pre-upgrade".into()],
+        mount_paths: vec![
+            "/".into(),
+            "/boot".into(),
+            "/boot/limine".into(),
+            "/ext4".into(),
+            "/tmp".into(),
+        ],
         ..CompletionContext::default()
     }
 }

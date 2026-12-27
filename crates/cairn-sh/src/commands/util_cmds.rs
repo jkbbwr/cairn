@@ -10,7 +10,7 @@ use core::cmp::Ordering;
 use core::fmt::Write;
 
 use crate::highlight::{
-    BOLD_CYAN, BOLD_GREEN, BOLD_RED, BOLD_WHITE, DIM_GRAY, KNOWN_INITRD_PROGRAMS, RESET, YELLOW,
+    BOLD_CYAN, BOLD_GREEN, BOLD_RED, BOLD_WHITE, DIM_GRAY, RESET, YELLOW,
     initrd_program_basename,
 };
 use crate::{ShellHost, errno_name};
@@ -1252,11 +1252,13 @@ pub(super) fn suggest_command<H: ShellHost>(
     for (a, _) in &state.aliases {
         candidates.push(a.clone());
     }
-    for &p in KNOWN_INITRD_PROGRAMS {
-        candidates.push(p.to_string());
-    }
     for (bin, _) in host.list_initrd() {
         candidates.push(initrd_program_basename(&bin).to_string());
+    }
+    if let Ok(store_bins) = host.store_query(&[("kind", "bin")]) {
+        for obj in store_bins {
+            candidates.push(initrd_program_basename(&obj.name).to_string());
+        }
     }
 
     let mut best: Option<(usize, String)> = None;

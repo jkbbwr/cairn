@@ -141,6 +141,10 @@ seed-store arch="aarch64" *ARGS:
     cp "build/linux-guest-{{arch}}/hello-linux.elf" "$STAGE2_STAGE/hello-linux"
     ./tools/cairn-store-seed/target/release/cairn-store-seed pack "$STORE_IMG" --size-mb "${CAIRN_STORE_MB:-32}" {{ARGS}} "$STAGE2_STAGE"
     ./tools/cairn-store-seed/target/release/cairn-store-seed put "$STORE_IMG" --size-mb "${CAIRN_STORE_MB:-32}" --name net.conf --kind config --space system --tag role=network --tag schema=cairn.net.v1 userspace/net.conf
+    ./tools/cairn-store-seed/target/release/cairn-store-seed tag "$STORE_IMG" term ui=gui "label=Terminal" "desc=Interactive Cairn shell" "icon=>_"
+    ./tools/cairn-store-seed/target/release/cairn-store-seed tag "$STORE_IMG" tracker ui=gui "label=MIDI Tracker" "desc=4-ch synth & sequencer" "icon=♪" audio=play gui_args=--gui
+    ./tools/cairn-store-seed/target/release/cairn-store-seed tag "$STORE_IMG" clock ui=gui "label=Clock" "desc=Analog clock & stopwatch" "icon=◷" gui_args=--gui
+    ./tools/cairn-store-seed/target/release/cairn-store-seed tag "$STORE_IMG" top ui=gui "label=System Monitor" "desc=Live CPU, RAM & domains" "icon=▤" tier=system gui_args=--gui
     ./tools/cairn-store-seed/target/release/cairn-store-seed list "$STORE_IMG"
 
 # Build kernel + all userspace ELFs for all 3 architectures

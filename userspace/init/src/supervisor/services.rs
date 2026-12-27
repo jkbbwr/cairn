@@ -15,7 +15,8 @@ use cairn_svc::crash::{CRASH_SVC_PROTOCOL, CrashServiceClient};
 use cairn_svc::dev::{DEV_SVC_PROTOCOL, DevServiceClient};
 use cairn_svc::dns::{DNS_SVC_PROTOCOL, DnsServiceClient};
 use cairn_svc::fb::{
-    FB_SVC_PROTOCOL, FbDomainRecord, FbServiceClient, MAX_FB_CLIENTS, fb_spawn_app,
+    FB_SVC_PROTOCOL, FbDomainRecord, FbLauncherEntry, FbServiceClient, MAX_FB_CLIENTS,
+    fb_launcher_action, fb_spawn_app,
 };
 use cairn_svc::fs::{FS_SVC_PROTOCOL, FsServiceClient};
 use cairn_svc::log_svc::{LOG_SVC_PROTOCOL, LogServiceClient};
@@ -1943,375 +1944,125 @@ impl InitShellHost {
         false
     }
 
-    /// Spawns one capability-isolated GUI client domain (`term`, `top --gui`, or `clock --gui`) in
-    /// multi-client slot `slot` (`0..MAX_FB_CLIENTS`) with its own `CapEndpoint`, `BufferSlab`,
-    /// `Doorbell`, and `MemoryQuota`, wiring the consumer end into `fb-svc`.
+    /// Spawns one capability-isolated GUI client domain in multi-client slot `slot`
+    /// (`0..MAX_FB_CLIENTS`), routing legacy hotkey IDs (`fb_spawn_app::*`) through the
+    /// unified `cairn-store` metadata-driven launcher [`Self::spawn_gui_client_by_name`].
     fn spawn_gui_client(
         &mut self,
         slot: usize,
         app_kind: u32,
         term_seq: &mut u32,
     ) -> Option<GuiClientProc> {
-        if slot >= MAX_FB_CLIENTS {
-            return None;
-        }
-        let (elf_name, tier, title_owned, args_vec, quota_override): (
-            &str,
-            TrustTier,
-            String,
-            Vec<String>,
-            Option<u64>,
-        ) = match app_kind {
-            fb_spawn_app::TERM => {
-                *term_seq = term_seq.wrapping_add(1);
-                let title = if *term_seq == 1 {
-                    String::from("Cairn Terminal")
-                } else {
-                    format!("Cairn Terminal #{}", *term_seq)
-                };
-                let args = alloc::vec![String::from("--title"), title.clone()];
-                ("term", TrustTier::User, title, args, None)
-            }
-            fb_spawn_app::MONITOR => (
-                "top",
-                TrustTier::System,
-                String::from("Cairn System Monitor"),
-                alloc::vec![String::from("--gui")],
-                None,
-            ),
-            fb_spawn_app::CLOCK => (
-                "clock",
-                TrustTier::User,
-                String::from("Cairn Clock"),
-                alloc::vec![String::from("--gui")],
-                Some(4 * 1024 * 1024),
-            ),
-            fb_spawn_app::TRACKER => (
-                "tracker",
-                TrustTier::User,
-                String::from("Cairn Tracker"),
-                alloc::vec![String::from("--gui")],
-                Some(8 * 1024 * 1024),
-            ),
+        let name = match app_kind {
+            fb_spawn_app::TERM => "term",
+            fb_spawn_app::MONITOR => "top",
+            fb_spawn_app::CLOCK => "clock",
+            fb_spawn_app::TRACKER => "tracker",
             _ => return None,
         };
-        let _ = title_owned;
-        let elf_bytes = self.load_elf_bytes(elf_name)?;
-
-        // 1. Create the client's dedicated CapEndpoint + ring pair and stage LaunchBlock into slab slot 15.
-        let stage_res = {
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            create_producer_ring_full(
-                sys,
-                &mut self.next_ud,
-                FB_CLIENT_STAGING_VA,
-                RING_CREATE_FLAG_RESET,
-            )
-        };
-        let (_, mut stage_slab, stage_db_cap, client_ep_cap, _client_ep_id, ring_len) =
-            stage_res.ok()?;
-
-        // Optional direct audio-svc channel (attenuated to PLAY-only) for audio GUI apps.
-        let mut audio_slot_attached: Option<usize> = None;
-        let mut audio_ep_cap_owned: Option<CapId> = None;
-        let mut audio_grant_id: i64 = 0;
-        let mut audio_seq_token: i64 = 0;
-        if app_kind == fb_spawn_app::TRACKER && self.audio_svc.is_some() {
-            let audio_slot = slot % cairn_svc::audio::MAX_AUDIO_CLIENTS;
-            let ep_ud = self.alloc_ud();
-            if let Ok(ep_cqe) = self.submit(cairn_abi::Sqe {
-                opcode: opcode::OP_ENDPOINT_CREATE,
-                user_data: ep_ud,
-                ..cairn_abi::Sqe::default()
-            }) && ep_cqe.result >= 0
-            {
-                let aep = CapId(ep_cqe.result as u32);
-                let attached = if let Some((audio_svc, _, _)) = self.audio_svc.as_mut() {
-                    let sys = self.sys.as_mut().expect("SystemRing missing");
-                    audio_svc
-                        .attach_client(sys, audio_slot, aep, cairn_svc::audio::audio_rights::PLAY)
-                        .is_ok()
-                } else {
-                    false
-                };
-                if attached {
-                    let seq_tok = self.alloc_ud();
-                    let send_ud = self.alloc_ud();
-                    let rights = (cairn_abi::cap_rights::READ
-                        | cairn_abi::cap_rights::WRITE
-                        | cairn_abi::cap_rights::MAP
-                        | cairn_abi::cap_rights::GRANT) as u64;
-                    if let Ok(scqe) = self.submit(cairn_abi::Sqe {
-                        opcode: opcode::OP_CAP_SEND,
-                        cap_or_grant: client_ep_cap.raw(),
-                        user_data: send_ud,
-                        args: [aep.raw() as u64, rights, seq_tok, 0],
-                        ..cairn_abi::Sqe::default()
-                    }) && scqe.result > 0
-                    {
-                        audio_slot_attached = Some(audio_slot);
-                        audio_ep_cap_owned = Some(aep);
-                        audio_grant_id = scqe.result;
-                        audio_seq_token = seq_tok as i64;
-                    } else {
-                        if let Some((audio_svc, _, _)) = self.audio_svc.as_mut() {
-                            let sys = self.sys.as_mut().expect("SystemRing missing");
-                            let _ = audio_svc.detach_client(sys, audio_slot);
-                        }
-                        let ud_r = self.alloc_ud();
-                        let _ = self.submit(sqe_cap_revoke(aep, sqe_flags::FORCE_CASCADE, ud_r));
-                    }
-                } else {
-                    let ud_r = self.alloc_ud();
-                    let _ = self.submit(sqe_cap_revoke(aep, sqe_flags::FORCE_CASCADE, ud_r));
-                }
-            }
-        }
-
-        let props = [
-            LaunchProp {
-                key: "FB_PROD_VA",
-                value: LaunchPropValue::Int(CHILD_PEER_PROD_VA as i64),
-            },
-            LaunchProp {
-                key: "FB_CONS_VA",
-                value: LaunchPropValue::Int(CHILD_PEER_CONS_VA as i64),
-            },
-            LaunchProp {
-                key: "FB_SQ_VA",
-                value: LaunchPropValue::Int((CHILD_PEER_PROD_VA + 64) as i64),
-            },
-            LaunchProp {
-                key: "FB_CQ_VA",
-                value: LaunchPropValue::Int((CHILD_PEER_CONS_VA + 64) as i64),
-            },
-            LaunchProp {
-                key: "FB_RING_LEN",
-                value: LaunchPropValue::Int(ring_len as i64),
-            },
-            LaunchProp {
-                key: "FB_SLAB_VA",
-                value: LaunchPropValue::Int(CHILD_PEER_SLAB_VA as i64),
-            },
-            LaunchProp {
-                key: "FB_SLAB_SLOT",
-                value: LaunchPropValue::Int(stage_slab.slab_slot() as i64),
-            },
-            LaunchProp {
-                key: "FB_SLAB_GEN",
-                value: LaunchPropValue::Int(stage_slab.slab_gen() as i64),
-            },
-            LaunchProp {
-                key: "FB_SLAB_SLOT_SIZE",
-                value: LaunchPropValue::Int(stage_slab.slot_size() as i64),
-            },
-            LaunchProp {
-                key: "FB_SLAB_SLOT_COUNT",
-                value: LaunchPropValue::Int(stage_slab.slot_count() as i64),
-            },
-            LaunchProp {
-                key: "FB_DOORBELL_CAP",
-                value: LaunchPropValue::Cap(CHILD_PEER_DOORBELL_CAP),
-            },
-            LaunchProp {
-                key: "FB_ENDPOINT_CAP",
-                value: LaunchPropValue::Cap(CHILD_PEER_ENDPOINT_CAP),
-            },
-            LaunchProp {
-                key: "AUDIO_GRANT_ID",
-                value: LaunchPropValue::Int(audio_grant_id),
-            },
-            LaunchProp {
-                key: "AUDIO_SEQ_TOKEN",
-                value: LaunchPropValue::Int(audio_seq_token),
-            },
-        ];
-
-        let arg_refs: Vec<&str> = args_vec.iter().map(String::as_str).collect();
-        let slab_slot_size = stage_slab.slot_size();
-        let encoded_ok = stage_slab
-            .slot_slice_mut(LAUNCH_SLAB_SLOT_IDX, 0, slab_slot_size)
-            .is_some_and(|dst| {
-                encode_launch_block_with_props(
-                    dst,
-                    LAUNCH_FLAG_INTERACTIVE,
-                    &arg_refs,
-                    &[],
-                    &props,
-                )
-                .is_ok()
-            });
-
-        // Release init's temporary staging mapping (PeerRingPair frames & slot 15 stay intact).
-        let ud_db = self.alloc_ud();
-        let _ = self.submit(sqe_cap_revoke(stage_db_cap, sqe_flags::FORCE_CASCADE, ud_db));
-        {
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            unmap_peer_ring(sys, &mut self.next_ud, FB_CLIENT_STAGING_VA);
-        }
-        if !encoded_ok {
-            let ud_ep = self.alloc_ud();
-            let _ = self.submit(sqe_cap_revoke(
-                client_ep_cap,
-                sqe_flags::FORCE_CASCADE,
-                ud_ep,
-            ));
-            return None;
-        }
-
-        // 2. Grant `client_ep_cap` to `fb-svc` and attach it as the consumer end via the supervisor control ring.
-        let attached_ok = if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            fb_svc.attach_client(sys, slot, client_ep_cap, tier).is_ok()
-        } else {
-            false
-        };
-        if !attached_ok {
-            let ud_ep = self.alloc_ud();
-            let _ = self.submit(sqe_cap_revoke(
-                client_ep_cap,
-                sqe_flags::FORCE_CASCADE,
-                ud_ep,
-            ));
-            return None;
-        }
-
-        // 3. Allocate a dedicated MemoryQuota and spawn the isolated GUI app as IPC_PRODUCER.
-        let Ok(quota_cap) = self.alloc_shell_quota_slot() else {
-            if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
-                let sys = self.sys.as_mut().expect("SystemRing missing");
-                let _ = fb_svc.detach_client(sys, slot);
-            }
-            let ud_ep = self.alloc_ud();
-            let _ = self.submit(sqe_cap_revoke(
-                client_ep_cap,
-                sqe_flags::FORCE_CASCADE,
-                ud_ep,
-            ));
-            return None;
-        };
-        let quota_bytes =
-            quota_override.unwrap_or_else(|| proportional_child_quota(self.sys_info().total_frames));
-        let ud_qs = self.alloc_ud();
-        if self
-            .submit(sqe_quota_split(
-                CapId::SELF_QUOTA,
-                quota_bytes,
-                quota_cap,
-                ud_qs,
-            ))
-            .is_err()
-        {
-            if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
-                let sys = self.sys.as_mut().expect("SystemRing missing");
-                let _ = fb_svc.detach_client(sys, slot);
-            }
-            let ud_ep = self.alloc_ud();
-            let _ = self.submit(sqe_cap_revoke(
-                client_ep_cap,
-                sqe_flags::FORCE_CASCADE,
-                ud_ep,
-            ));
-            return None;
-        }
-
-        let cfg = SpawnConfig {
-            quota_cap,
-            trust_tier: tier,
-            endpoint_cap: client_ep_cap,
-            role: spawn_role::IPC_PRODUCER,
-            loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
-        };
-        let spawn_res = {
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
-        };
-        let Ok((dom_cap, dom_id)) = spawn_res else {
-            let ud_q = self.alloc_ud();
-            let _ = self.submit(sqe_cap_revoke(quota_cap, sqe_flags::FORCE_CASCADE, ud_q));
-            if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
-                let sys = self.sys.as_mut().expect("SystemRing missing");
-                let _ = fb_svc.detach_client(sys, slot);
-            }
-            let ud_ep = self.alloc_ud();
-            let _ = self.submit(sqe_cap_revoke(
-                client_ep_cap,
-                sqe_flags::FORCE_CASCADE,
-                ud_ep,
-            ));
-            return None;
-        };
-
-        let alias = self.unique_alias(None, elf_name, dom_id);
-        self.tracked.push(TrackedDomain {
-            alias,
-            cap_id: dom_cap,
-            domain_id: dom_id,
-            trust_tier: tier,
-            quota_cap: Some(quota_cap),
-            launch_env: Vec::new(),
-            elf_name: Some(String::from(elf_name)),
-            quota_bytes,
-            restart_policy: RestartPolicy::Never,
-            restarts: 0,
-            max_restarts: 0,
-            lifecycle_mailbox_va: 0,
-            doorbell_cap: None,
-        });
-
-        Some(GuiClientProc {
-            slot,
-            dom_cap,
-            dom_id,
-            quota_cap,
-            endpoint_cap: client_ep_cap,
-            audio_slot: audio_slot_attached,
-            audio_ep_cap: audio_ep_cap_owned,
-            close_grace_ticks: 0,
-        })
+        self.spawn_gui_client_by_name(slot, name, term_seq)
+            .map(|(proc, _)| proc)
     }
 
-    /// Resolves a generic named GUI launch request (`fb_spawn_app::BY_NAME`) dynamically from
-    /// `cairn-store` / initrd so `term` never needs a hardcoded list of GUI applications.
+    /// Resolves a GUI launch request dynamically from `cairn-store` object metadata
+    /// (`tier=system`, `audio=play`, `gui_args=...`) + ELF lookup so adding new GUI apps
+    /// requires zero hardcoded matches in `init` or `term`.
     fn spawn_gui_client_by_name(
         &mut self,
         slot: usize,
         raw_name: &str,
         term_seq: &mut u32,
     ) -> Option<(GuiClientProc, String)> {
-        let name = raw_name.trim();
-        if name.is_empty() {
+        let raw = raw_name.trim();
+        if raw.is_empty() {
             return None;
         }
-        // Standard shortcuts map to built-in app descriptors, while ANY other binary in
-        // `cairn-store` / initrd (e.g. tagged `ui=gui`) spawns dynamically as a tiled window!
-        match name {
-            "term" => return self.spawn_gui_client(slot, fb_spawn_app::TERM, term_seq).map(|p| (p, String::from("term"))),
-            "top" | "monitor" => {
-                return self
-                    .spawn_gui_client(slot, fb_spawn_app::MONITOR, term_seq)
-                    .map(|p| (p, String::from("top --gui")));
+        // Normalize legacy "monitor" alias to the `top` binary name.
+        let name = if raw == "monitor" { "top" } else { raw };
+
+        // Query `cairn-store` metadata tags for this binary (if present) to drive launch policy.
+        let meta_tags: Vec<(String, String)> = self
+            .store_query_impl(&[("kind", "bin"), ("name", name)])
+            .ok()
+            .and_then(|objs| {
+                let has_owner = |o: &cairn_sh::ShellStoreObj, want: &str| {
+                    o.tags.iter().any(|(k, v)| k == "owner" && v == want)
+                };
+                objs.iter()
+                    .find(|o| o.sealed && has_owner(o, "sys"))
+                    .or_else(|| objs.iter().find(|o| o.sealed && has_owner(o, "stone")))
+                    .or_else(|| objs.first())
+                    .map(|o| o.tags.clone())
+            })
+            .unwrap_or_default();
+
+        let tag_val = |key: &str| -> Option<&str> {
+            meta_tags
+                .iter()
+                .rev()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        };
+
+        let tier = if meta_tags
+            .iter()
+            .any(|(k, v)| (k == "tier" || k == "launch_tier") && v == "system")
+            || (meta_tags.is_empty() && name == "top")
+        {
+            TrustTier::System
+        } else {
+            TrustTier::User
+        };
+
+        let want_audio = tag_val("audio").is_some_and(|v| v == "play" || v == "duplex")
+            || (meta_tags.is_empty() && name == "tracker");
+
+        let mut args_owned: Vec<String> = Vec::new();
+        if name == "term" {
+            *term_seq = term_seq.wrapping_add(1);
+            let title = if *term_seq == 1 {
+                String::from("Cairn Terminal")
+            } else {
+                format!("Cairn Terminal #{}", *term_seq)
+            };
+            args_owned.push(String::from("--title"));
+            args_owned.push(title);
+        } else if let Some(gui_args) = tag_val("gui_args") {
+            for tok in gui_args.split_whitespace() {
+                args_owned.push(String::from(tok));
             }
-            "clock" => {
-                return self
-                    .spawn_gui_client(slot, fb_spawn_app::CLOCK, term_seq)
-                    .map(|p| (p, String::from("clock --gui")));
-            }
-            "tracker" => {
-                return self
-                    .spawn_gui_client(slot, fb_spawn_app::TRACKER, term_seq)
-                    .map(|p| (p, String::from("tracker")));
-            }
-            _ => {}
+        } else {
+            args_owned.push(String::from("--gui"));
         }
-        // Dynamic lookup: load any ELF from cairn-store / initrd and spawn as a User GUI window.
+
+        let quota_override = match name {
+            "clock" => Some(4 * 1024 * 1024),
+            "tracker" => Some(8 * 1024 * 1024),
+            _ => None,
+        };
+
         let elf_bytes = self.load_elf_bytes(name)?;
-        self.spawn_gui_elf_dynamic(slot, name, &elf_bytes, TrustTier::User, &["--gui"], true)
-            .map(|p| (p, String::from(name)))
+        let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+        let display_label = if args_owned.iter().any(|a| a == "--gui") {
+            format!("{name} --gui")
+        } else {
+            String::from(name)
+        };
+        self.spawn_gui_elf_dynamic(
+            slot,
+            name,
+            &elf_bytes,
+            tier,
+            &arg_refs,
+            want_audio,
+            quota_override,
+        )
+        .map(|p| (p, display_label))
     }
 
     /// Spawns an arbitrary GUI ELF binary dynamically in `fb-svc` slot `slot`, optionally
     /// attaching a PLAY-only `audio-svc` direct channel when `want_audio` is true.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_gui_elf_dynamic(
         &mut self,
         slot: usize,
@@ -2320,6 +2071,7 @@ impl InitShellHost {
         tier: TrustTier,
         args: &[&str],
         want_audio: bool,
+        quota_override: Option<u64>,
     ) -> Option<GuiClientProc> {
         if slot >= MAX_FB_CLIENTS {
             return None;
@@ -2439,14 +2191,27 @@ impl InitShellHost {
             return None;
         }
         let Ok(quota_cap) = self.alloc_shell_quota_slot() else {
+            if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = fb_svc.detach_client(sys, slot);
+            }
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(client_ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
             return None;
         };
-        let quota_bytes = proportional_child_quota(self.sys_info().total_frames);
+        let quota_bytes =
+            quota_override.unwrap_or_else(|| proportional_child_quota(self.sys_info().total_frames));
         let ud_qs = self.alloc_ud();
         if self
             .submit(sqe_quota_split(CapId::SELF_QUOTA, quota_bytes, quota_cap, ud_qs))
             .is_err()
         {
+            if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = fb_svc.detach_client(sys, slot);
+            }
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(client_ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
             return None;
         }
         let cfg = SpawnConfig {
@@ -2461,6 +2226,14 @@ impl InitShellHost {
             spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
         };
         let Ok((dom_cap, dom_id)) = spawn_res else {
+            let ud_q = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(quota_cap, sqe_flags::FORCE_CASCADE, ud_q));
+            if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = fb_svc.detach_client(sys, slot);
+            }
+            let ud_ep = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(client_ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
             return None;
         };
         let alias = self.unique_alias(None, elf_name, dom_id);
@@ -2489,6 +2262,72 @@ impl InitShellHost {
             audio_ep_cap: audio_ep_cap_owned,
             close_grace_ticks: 0,
         })
+    }
+
+    /// Discovers all `ui=gui` binaries from `cairn-store` and publishes the live Start Menu /
+    /// App Launcher catalog (plus System Dashboard toggle) to `fb-svc` via
+    /// [`fb_op::PUBLISH_LAUNCHER`].
+    fn publish_gui_launcher(&mut self) {
+        let Ok(mut gui_objs) = self.store_query_impl(&[("kind", "bin"), ("ui", "gui")]) else {
+            return;
+        };
+        if gui_objs.is_empty() {
+            return;
+        }
+        // Keep `term` first for muscle memory, then sort remaining GUI apps deterministically.
+        gui_objs.sort_by(|a, b| {
+            let rank = |n: &str| match n {
+                "term" => 0u8,
+                "tracker" => 1,
+                "clock" => 2,
+                "top" => 3,
+                _ => 4,
+            };
+            rank(&a.name)
+                .cmp(&rank(&b.name))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        let mut entries: Vec<FbLauncherEntry> = Vec::with_capacity(gui_objs.len() + 1);
+        for obj in &gui_objs {
+            if entries.iter().any(|e| e.name == obj.name) {
+                continue;
+            }
+            let tag = |key: &str| -> Option<&str> {
+                obj.tags
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.as_str())
+            };
+            let label = String::from(tag("label").unwrap_or(&obj.name));
+            let desc = String::from(tag("desc").unwrap_or("Cairn GUI application"));
+            let icon = match tag("icon") {
+                Some(ic) if !ic.is_empty() => String::from(ic),
+                _ => obj.name.chars().take(2).collect(),
+            };
+            entries.push(FbLauncherEntry {
+                action: fb_launcher_action::SPAWN_NAME,
+                accent_rgb: 0,
+                name: obj.name.clone(),
+                label,
+                desc,
+                icon,
+            });
+        }
+        entries.push(FbLauncherEntry {
+            action: fb_launcher_action::TOGGLE_DASHBOARD,
+            accent_rgb: 0x001D_4ED8,
+            name: String::new(),
+            label: String::from("System Dashboard"),
+            desc: String::from("Toggle telemetry drawer"),
+            icon: String::from("≡ "),
+        });
+
+        if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = fb_svc.publish_launcher(sys, &entries);
+        }
     }
 
     /// Ensures the signature Cairn OS boot jingle (`cairn-boot-jingle`) exists in `cairn-store`
@@ -2670,6 +2509,7 @@ impl InitShellHost {
             }
         }
 
+        self.publish_gui_launcher();
         self.publish_gui_domains();
         if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
             let mut desc_buf = [0u8; 512];
@@ -2758,7 +2598,8 @@ impl InitShellHost {
                         );
                         self.write_str(&msg);
                         gui_clients[free_slot] = Some(proc);
-                        self.publish_gui_domains();
+                        self.publish_gui_launcher();
+        self.publish_gui_domains();
                     }
                 }
             }
@@ -2815,13 +2656,15 @@ impl InitShellHost {
                 }
             }
             if reaped_any {
-                self.publish_gui_domains();
+                self.publish_gui_launcher();
+        self.publish_gui_domains();
             }
 
             // 4. Periodically publish live domain telemetry (~250 ms) and check service health.
             poll_ticks = poll_ticks.wrapping_add(1);
             if poll_ticks % 10 == 0 {
-                self.publish_gui_domains();
+                self.publish_gui_launcher();
+        self.publish_gui_domains();
             }
             if poll_ticks % 16 == 0 {
                 let restarted = self.poll_supervised_restarts();

@@ -63,46 +63,50 @@ pub(crate) const RNG_DMA_VA: u64 = 0x0000_0000_0A12_0000;
 pub(crate) const RNG_BAR_VA: u64 = 0x0000_0000_0DE0_0000;
 pub(crate) const RNG_IOVA: u64 = 0x0000_0000_2900_0000;
 
+// Service ring VA slot allocator (`0x0E00_0000` + `slot * 1 MiB` stride, guaranteed disjoint).
+pub(crate) const SERVICE_RING_VA_BASE: u64 = 0x0000_0000_0E00_0000;
+pub(crate) const SERVICE_RING_VA_STRIDE: u64 = 0x0000_0000_0010_0000;
+
+#[inline]
+pub(crate) const fn service_ring_va(slot: u64) -> u64 {
+    SERVICE_RING_VA_BASE + slot * SERVICE_RING_VA_STRIDE
+}
+
 // Out-of-process `blk-svc` SPSC ring + 64 KiB shared BufferSlab (18 pages = 0x0E00_0000..0x0E01_2000).
-pub(crate) const BLK_SVC_RING_VA: u64 = 0x0000_0000_0E00_0000;
+pub(crate) const BLK_SVC_RING_VA: u64 = service_ring_va(0);
 pub(crate) const BLK_SVC_SLAB_SLOTS: u32 = 16;
 pub(crate) const BLK_SVC_RING_LEN_BYTES: u64 = ((2 + BLK_SVC_SLAB_SLOTS as usize) * PAGE_SIZE) as u64;
 pub(crate) const RING_CREATE_FLAG_RESET: u16 = 1;
 
-// Out-of-process `tty-svc` SPSC ring + 64 KiB shared BufferSlab (18 pages = 0x0E10_0000..0x0E11_2000).
-pub(crate) const TTY_SVC_RING_VA: u64 = 0x0000_0000_0E10_0000;
+// Out-of-process service & shell SPSC ring + shared BufferSlab virtual address windows.
+pub(crate) const TTY_SVC_RING_VA: u64 = service_ring_va(1);
+pub(crate) const TEST_SLAB_VA: u64 = service_ring_va(2);
+pub(crate) const EXEC_RING_VA: u64 = service_ring_va(3);
+pub(crate) const BROKER_RING_VA: u64 = service_ring_va(4);
+pub(crate) const NET_SVC_RING_VA: u64 = service_ring_va(5);
+pub(crate) const SH_RING_VA: u64 = service_ring_va(6);
+pub(crate) const STORE_SVC_RING_VA: u64 = service_ring_va(7);
+pub(crate) const FB_SVC_RING_VA: u64 = service_ring_va(9);
 
-// Standalone BufferSlab mapping scratch VA for slab mapping selftest.
-pub(crate) const TEST_SLAB_VA: u64 = 0x0000_0000_0E20_0000;
-
-// Standalone program `cairn.proc.v1` SPSC ring + shared BufferSlab (18 pages = 0x0E30_0000..0x0E31_2000).
-pub(crate) const EXEC_RING_VA: u64 = 0x0000_0000_0E30_0000;
-
-// Out-of-process service SPSC ring + shared BufferSlab virtual address windows.
-pub(crate) const BROKER_RING_VA: u64 = 0x0000_0000_0E40_0000;
-pub(crate) const NET_SVC_RING_VA: u64 = 0x0000_0000_0E50_0000;
-pub(crate) const SH_RING_VA: u64 = 0x0000_0000_0E60_0000;
-pub(crate) const STORE_SVC_RING_VA: u64 = 0x0000_0000_0E70_0000;
-pub(crate) const FB_SVC_RING_VA: u64 = 0x0000_0000_0E90_0000;
-pub(crate) const VAULT_SVC_RING_VA: u64 = 0x0000_0000_0F00_0000;
-pub(crate) const PTY_SVC_RING_VA: u64 = 0x0000_0000_0F10_0000;
-pub(crate) const USB_SVC_RING_VA: u64 = 0x0000_0000_0F20_0000;
-pub(crate) const FS_SVC_RING_VA: u64 = 0x0000_0000_0F30_0000;
-pub(crate) const TIME_SVC_RING_VA: u64 = 0x0000_0000_0F40_0000;
-pub(crate) const LOG_SVC_RING_VA: u64 = 0x0000_0000_0F50_0000;
-pub(crate) const SESSION_SVC_RING_VA: u64 = 0x0000_0000_0F60_0000;
-pub(crate) const CRASH_SVC_RING_VA: u64 = 0x0000_0000_0F70_0000;
-pub(crate) const DNS_SVC_RING_VA: u64 = 0x0000_0000_0F80_0000;
-pub(crate) const DEV_SVC_RING_VA: u64 = 0x0000_0000_0F90_0000;
-pub(crate) const AUDIO_SVC_RING_VA: u64 = 0x0000_0000_0FA0_0000;
-
-// Multi-client GUI desktop temporary LaunchBlock staging VA.
-pub(crate) const FB_CLIENT_STAGING_VA: u64 = 0x0000_0000_0EF0_0000;
-
-// Asynchronous background `&` program pool (`cairn.proc.v1` SPSC rings, 4 concurrent slots).
+// Asynchronous background `&` program pool (`cairn.proc.v1` SPSC rings, 4 concurrent slots: 10..14).
 pub(crate) const MAX_BG_JOBS: usize = 4;
-pub(crate) const BG_RING_VA_BASE: u64 = 0x0000_0000_0EA0_0000;
-pub(crate) const BG_RING_VA_STRIDE: u64 = 0x0000_0000_0010_0000;
+pub(crate) const BG_RING_VA_BASE: u64 = service_ring_va(10);
+pub(crate) const BG_RING_VA_STRIDE: u64 = SERVICE_RING_VA_STRIDE;
+
+// Multi-client GUI desktop temporary LaunchBlock staging VA (slot 15).
+pub(crate) const FB_CLIENT_STAGING_VA: u64 = service_ring_va(15);
+
+pub(crate) const VAULT_SVC_RING_VA: u64 = service_ring_va(16);
+pub(crate) const PTY_SVC_RING_VA: u64 = service_ring_va(17);
+pub(crate) const USB_SVC_RING_VA: u64 = service_ring_va(18);
+pub(crate) const FS_SVC_RING_VA: u64 = service_ring_va(19);
+pub(crate) const TIME_SVC_RING_VA: u64 = service_ring_va(20);
+pub(crate) const LOG_SVC_RING_VA: u64 = service_ring_va(21);
+pub(crate) const SESSION_SVC_RING_VA: u64 = service_ring_va(22);
+pub(crate) const CRASH_SVC_RING_VA: u64 = service_ring_va(23);
+pub(crate) const DNS_SVC_RING_VA: u64 = service_ring_va(24);
+pub(crate) const DEV_SVC_RING_VA: u64 = service_ring_va(25);
+pub(crate) const AUDIO_SVC_RING_VA: u64 = service_ring_va(26);
 
 /// High-bit flag passed in `BlkServiceClient::attach` ordinal to attach a PCIe NVMe 1.4
 /// controller instead of VirtIO-PCI block.
@@ -138,31 +142,38 @@ pub(crate) const CAP_ESCROW_RECV_SLOT: CapId = CapId(60);
 pub(crate) const CAP_BROKER_QUOTA: CapId = CapId(61);
 pub(crate) const CAP_EXEC_TEST_QUOTA: CapId = CapId(62);
 
-// Shell child quota slots (separate L2 range from test suite slots).
+// Shell child & system service quota CapId slots (disjoint from test suite slots 32..63).
 pub(crate) const SHELL_QUOTA_SLOT_START: u32 = 64;
 pub(crate) const SHELL_QUOTA_SLOT_END: u32 = 120;
-pub(crate) const CAP_NET_SVC_QUOTA: CapId = CapId(121);
-pub(crate) const CAP_SH_TEST_QUOTA: CapId = CapId(122);
-pub(crate) const CAP_SHELL_BROKER_QUOTA: CapId = CapId(124);
-pub(crate) const CAP_SHELL_TTY_QUOTA: CapId = CapId(125);
-pub(crate) const CAP_SHELL_USER_QUOTA: CapId = CapId(126);
-pub(crate) const CAP_STORE_SVC_QUOTA: CapId = CapId(127);
-pub(crate) const CAP_STORE_SEALED_MAP: CapId = CapId(129);
-pub(crate) const CAP_SHELL_STORE_QUOTA: CapId = CapId(130);
-pub(crate) const CAP_SHELL_NET_QUOTA: CapId = CapId(132);
-pub(crate) const CAP_FB_SVC_QUOTA: CapId = CapId(136);
-pub(crate) const CAP_VAULT_SVC_QUOTA: CapId = CapId(137);
-pub(crate) const CAP_PTY_SVC_QUOTA: CapId = CapId(138);
-pub(crate) const CAP_USB_SVC_QUOTA: CapId = CapId(139);
-pub(crate) const CAP_HID_SVC_QUOTA: CapId = CapId(140);
-pub(crate) const CAP_FS_SVC_QUOTA: CapId = CapId(141);
-pub(crate) const CAP_TIME_SVC_QUOTA: CapId = CapId(142);
-pub(crate) const CAP_LOG_SVC_QUOTA: CapId = CapId(143);
-pub(crate) const CAP_SESSION_SVC_QUOTA: CapId = CapId(144);
-pub(crate) const CAP_CRASH_SVC_QUOTA: CapId = CapId(145);
-pub(crate) const CAP_DNS_SVC_QUOTA: CapId = CapId(146);
-pub(crate) const CAP_DEV_SVC_QUOTA: CapId = CapId(147);
-pub(crate) const CAP_AUDIO_SVC_QUOTA: CapId = CapId(148);
+const SERVICE_QUOTA_SLOT_BASE: u32 = 121;
+
+#[inline]
+const fn service_quota_cap(idx: u32) -> CapId {
+    CapId(SERVICE_QUOTA_SLOT_BASE + idx)
+}
+
+pub(crate) const CAP_NET_SVC_QUOTA: CapId = service_quota_cap(0);
+pub(crate) const CAP_SH_TEST_QUOTA: CapId = service_quota_cap(1);
+pub(crate) const CAP_SHELL_BROKER_QUOTA: CapId = service_quota_cap(3);
+pub(crate) const CAP_SHELL_TTY_QUOTA: CapId = service_quota_cap(4);
+pub(crate) const CAP_SHELL_USER_QUOTA: CapId = service_quota_cap(5);
+pub(crate) const CAP_STORE_SVC_QUOTA: CapId = service_quota_cap(6);
+pub(crate) const CAP_STORE_SEALED_MAP: CapId = service_quota_cap(8);
+pub(crate) const CAP_SHELL_STORE_QUOTA: CapId = service_quota_cap(9);
+pub(crate) const CAP_SHELL_NET_QUOTA: CapId = service_quota_cap(11);
+pub(crate) const CAP_FB_SVC_QUOTA: CapId = service_quota_cap(15);
+pub(crate) const CAP_VAULT_SVC_QUOTA: CapId = service_quota_cap(16);
+pub(crate) const CAP_PTY_SVC_QUOTA: CapId = service_quota_cap(17);
+pub(crate) const CAP_USB_SVC_QUOTA: CapId = service_quota_cap(18);
+pub(crate) const CAP_HID_SVC_QUOTA: CapId = service_quota_cap(19);
+pub(crate) const CAP_FS_SVC_QUOTA: CapId = service_quota_cap(20);
+pub(crate) const CAP_TIME_SVC_QUOTA: CapId = service_quota_cap(21);
+pub(crate) const CAP_LOG_SVC_QUOTA: CapId = service_quota_cap(22);
+pub(crate) const CAP_SESSION_SVC_QUOTA: CapId = service_quota_cap(23);
+pub(crate) const CAP_CRASH_SVC_QUOTA: CapId = service_quota_cap(24);
+pub(crate) const CAP_DNS_SVC_QUOTA: CapId = service_quota_cap(25);
+pub(crate) const CAP_DEV_SVC_QUOTA: CapId = service_quota_cap(26);
+pub(crate) const CAP_AUDIO_SVC_QUOTA: CapId = service_quota_cap(27);
 
 pub(crate) const MAX_BOOT_MODULES: u32 = 16;
 pub(crate) const MAX_PCI_DEVICES: u32 = 32;
