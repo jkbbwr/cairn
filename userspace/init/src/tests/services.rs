@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 
 use cairn_ext4::Ext4Volume;
-use cairn_fs::{DirRights, SECTOR_SIZE, VirtioBlkDriver};
+use cairn_fs::{DirRights, SECTOR_SIZE, TmpFs, VirtioBlkDriver};
 use cairn_net::tls::{
     Ed25519Signer, Tls13Client, Tls13Server, ed25519_verify,
     generate_default_self_signed_ed25519_cert,
@@ -513,6 +513,7 @@ pub(super) fn test_broker_svc_service_registry_and_escrow_cap_launch(
             store: None,
             ext4: None,
             fat: None,
+            tmpfs: None,
         };
         run_proc_program(
             sys,
@@ -558,6 +559,7 @@ pub(super) fn test_standalone_elf_programs_dmesg_lspci_top_argv(
                 store: None,
                 ext4: None,
                 fat: None,
+            tmpfs: None,
             };
             run_proc_program(
                 sys,
@@ -593,6 +595,7 @@ pub(super) fn test_standalone_elf_programs_dmesg_lspci_top_argv(
                 store: None,
                 ext4: None,
                 fat: None,
+            tmpfs: None,
             };
             run_proc_program(
                 sys,
@@ -631,6 +634,7 @@ pub(super) fn test_standalone_elf_programs_dmesg_lspci_top_argv(
                 store: None,
                 ext4: None,
                 fat: None,
+            tmpfs: None,
             };
             run_proc_program(
                 sys,
@@ -710,6 +714,7 @@ pub(super) fn test_standalone_edit_elf_and_store_bin_execution(
                 store: Some(&mut store),
                 ext4: Some(&mut ext4),
                 fat: None,
+            tmpfs: None,
             };
             let res = run_proc_program(
                 sys,
@@ -736,6 +741,7 @@ pub(super) fn test_standalone_edit_elf_and_store_bin_execution(
                 store: Some(&mut store),
                 ext4: Some(&mut ext4),
                 fat: None,
+            tmpfs: None,
             };
             let res = run_proc_program(
                 sys,
@@ -780,6 +786,7 @@ pub(super) fn test_standalone_edit_elf_and_store_bin_execution(
                 store: Some(&mut store),
                 ext4: Some(&mut ext4),
                 fat: None,
+            tmpfs: None,
             };
             let res = run_proc_program(
                 sys,
@@ -830,6 +837,7 @@ pub(super) fn test_standalone_edit_elf_and_store_bin_execution(
             store: Some(&mut store),
             ext4: Some(&mut ext4),
             fat: None,
+            tmpfs: None,
         };
         let res = run_proc_program(
             sys,
@@ -883,6 +891,7 @@ pub(super) fn test_multilang_c11_cpp20_zig_and_net_svc_elf_execution(
                 store: None,
                 ext4: None,
                 fat: None,
+            tmpfs: None,
             };
             run_proc_program(
                 sys,
@@ -1004,18 +1013,57 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
 ) -> Result<(), &'static str> {
     let console_slab = ctx.slab();
 
-    // 1. Run real compiled MicroPython (`python`) proving Layer-1 C11/POSIX compatibility,
-    // bytecode compiler, bigints (MPZ), hardware FPU double (`math`), `json`, `sys`, and native NLR exceptions.
+    // 1. Run real compiled L0 Cairn-Native MicroPython (`python`) proving native ABI,
+    // bytecode compiler, bigints (MPZ), hardware FPU double (`math`), stdlib (`json`, `sys`,
+    // `hashlib`, `re`, `struct`), native NLR exceptions, and `import cairn` (`cairn.sys`,
+    // `cairn.store`, `cairn.fs`).
     let py_elf = archive
         .find("python")
         .ok_or("missing python (MicroPython) ELF in initrd.tar")?;
     cairn_check_eq!(
         cairn_std::elf::cairn_abi_layer(py_elf),
-        cairn_std::elf::CairnAbiLayer::CompatL1,
-        "python binary missing .rodata.cairn.abi compat-l1 marker"
+        cairn_std::elf::CairnAbiLayer::Native,
+        "python binary missing .rodata.cairn.abi native (N0) marker"
     );
 
-    let py_cases: [(&[&str], i64, &str); 3] = [
+    // Open cairn-store on blk2 + in-memory /tmp TmpFs so `import cairn` exercises real storage.
+    let (mut store, mut tmpfs) = {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        ensure_dma_buffer_at(sys, next_ud, BLK2_DMA_VA)
+            .map_err(|_| "OP_ANON_RANGE_ADD for python BLK2 DMA buffer failed")?;
+        let drv2 =
+            VirtioBlkDriver::probe_nth(sys, next_ud, 2, BLK2_BAR_VA, BLK2_DMA_VA, BLK2_IOVA)
+                .map_err(|_| "VirtioBlkDriver::probe_nth(blk2) for python failed")?;
+        let store = CairnStore::open_or_format(drv2)
+            .map_err(|_| "CairnStore::open_or_format(blk2) for python failed")?;
+        (store, TmpFs::new())
+    };
+
+    const L0_PY_SCRIPT: &str = concat!(
+        "import cairn, json, hashlib, re, struct; ",
+        "t0 = cairn.sys.mono_ns(); ",
+        "r1 = cairn.sys.random(16); r2 = cairn.sys.random(16); ",
+        "hw = cairn.sys.hwcap(); ",
+        "lc = cairn.sys.lifecycle(); ",
+        "assert t0 > 0 and len(r1) == 16 and r1 != r2 and isinstance(hw, int) and lc is None; ",
+        "cairn.store.put('py-note', b'hello-l0-py', kind='doc', space='pylab'); ",
+        "got = cairn.store.get('py-note'); ",
+        "assert got == b'hello-l0-py'; ",
+        "hits = cairn.store.find(space='pylab', kind='doc'); ",
+        "assert len(hits) >= 1 and any(h['name'] == 'py-note' and h['size'] == 11 and h['tags'].get('space') == 'pylab' and h['tags'].get('kind') == 'doc' for h in hits); ",
+        "cairn.fs.write('/tmp/py.txt', b'fs-ok'); ",
+        "assert cairn.fs.read('/tmp/py.txt') == b'fs-ok'; ",
+        "assert 'py.txt' in cairn.fs.ls('/tmp'); ",
+        "digest = hashlib.sha256(b'cairn').digest(); ",
+        "m = re.search('l0-([a-z]+)', 'hello-l0-py'); ",
+        "assert len(digest) == 32 and m is not None and m.group(1) == 'py' and len(struct.pack('<I', 42)) == 4; ",
+        "payload = json.dumps({'ok': True, 'store': got.decode(), 'fs': cairn.fs.read('/tmp/py.txt').decode(), 'hits': len(hits), 'rlen': len(r1), 'hw': hw}); ",
+        "parsed = json.loads(payload); ",
+        "assert parsed['ok'] and parsed['store'] == 'hello-l0-py' and parsed['fs'] == 'fs-ok'; ",
+        "print('CAIRN_L0_PY_OK', payload)",
+    );
+
+    let py_cases: [(&[&str], i64, &str); 4] = [
         (&["-c", "print(sum(x*x for x in range(10)))"], 0, "285"),
         (
             &[
@@ -1026,43 +1074,55 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
             "18446744073709551616",
         ),
         (&["-c", "1/0"], 1, "ZeroDivisionError"),
+        (&["-c", L0_PY_SCRIPT], 0, "CAIRN_L0_PY_OK"),
     ];
 
-    for (args, expected_rc, expected_sub) in py_cases {
-        let mut captured = Vec::new();
-        let res = {
-            let (sys, next_ud) = ctx.sys_and_next_ud();
-            let mut io = CaptureProcIo {
-                capture_stdout: Some(&mut captured),
-                console_slab,
-                store: None,
-                ext4: None,
-                fat: None,
+    let py_res: Result<(), &'static str> = (|| {
+        for (args, expected_rc, expected_sub) in py_cases {
+            let mut captured = Vec::new();
+            let res = {
+                let (sys, next_ud) = ctx.sys_and_next_ud();
+                let mut io = CaptureProcIo {
+                    capture_stdout: Some(&mut captured),
+                    console_slab,
+                    store: Some(&mut store),
+                    ext4: None,
+                    fat: None,
+                    tmpfs: Some(&mut tmpfs),
+                };
+                run_proc_program(
+                    sys,
+                    next_ud,
+                    py_elf,
+                    args,
+                    &[],
+                    CAP_EXEC_TEST_QUOTA,
+                    TrustTier::User,
+                    false,
+                    &mut io,
+                )
+                .map_err(|_| "failed executing python (MicroPython) ELF")?
             };
-            run_proc_program(
-                sys,
-                next_ud,
-                py_elf,
-                args,
-                &[],
-                CAP_EXEC_TEST_QUOTA,
-                TrustTier::User,
-                false,
-                &mut io,
-            )
-            .map_err(|_| "failed executing python (MicroPython) ELF")?
-        };
-        cairn_check!(
-            !res.faulted && !res.timed_out,
-            "python (MicroPython) faulted or timed out"
-        );
-        cairn_check_eq!(res.exit_code, expected_rc, "python unexpected exit code");
-        let text = core::str::from_utf8(&captured).map_err(|_| "python stdout not UTF-8")?;
-        cairn_check!(
-            text.contains(expected_sub),
-            "python stdout missing expected output"
-        );
-    }
+            cairn_check!(
+                !res.faulted && !res.timed_out,
+                "python (MicroPython) faulted or timed out"
+            );
+            cairn_check_eq!(res.exit_code, expected_rc, "python unexpected exit code");
+            let text = core::str::from_utf8(&captured).map_err(|_| "python stdout not UTF-8")?;
+            cairn_check!(
+                text.contains(expected_sub),
+                "python stdout missing expected output"
+            );
+        }
+        Ok(())
+    })();
+
+    let blk2_shutdown = {
+        let (sys, next_ud) = ctx.sys_and_next_ud();
+        store.into_inner().shutdown_and_unmap(sys, next_ud)
+    };
+    py_res?;
+    blk2_shutdown.map_err(|_| "python blk2 shutdown_and_unmap failed")?;
 
     // 2. Spawn standalone `TrustTier::User` `sh` over a capability endpoint (`cairn.sh.v1`),
     // handle its initial `SYS_INFO` + `CONSOLE_WRITE` (Cairn OS welcome banner), and verify clean teardown.
@@ -1381,6 +1441,7 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
                     store: Some(&mut store),
                     ext4: None,
                     fat: None,
+            tmpfs: None,
                 };
                 let res = run_proc_program(
                     sys,
@@ -1715,6 +1776,7 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
                     store: Some(&mut store),
                     ext4: None,
                     fat: None,
+            tmpfs: None,
                 };
                 run_proc_program(
                     sys,
@@ -1785,6 +1847,7 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
                 store: None,
                 ext4: None,
                 fat: None,
+            tmpfs: None,
             };
             run_proc_program(
                 sys,
@@ -2332,6 +2395,7 @@ pub(super) fn test_vault_pty_usb_hid_and_tls_services(
                 store: None,
                 ext4: None,
                 fat: None,
+            tmpfs: None,
             };
             run_proc_program(
                 sys,
@@ -3729,6 +3793,189 @@ pub(super) fn test_live_service_mesh_audit_crash_and_stage2_store_exec(
     })();
 
     // 4. Cleanly shut down all spawned services and restore TestCtx SystemRing state.
+    host.shutdown_boot_tree_services();
+    host.shutdown_all_devices();
+    if let Some(sys_back) = host.sys.take() {
+        *sys_ref = sys_back;
+    }
+    *next_ud_ref = host.next_ud;
+
+    test_res
+}
+
+/// Test #30: Live end-to-end signed `.stone` repository dogfooding and L0 port execution:
+/// 1. Verifies `sqlite3`, `qjs`, `git`, `tcc`, and `trace` are NOT bare binaries in `initrd.tar`.
+/// 2. Spawns live `store-svc` + `fs-svc` and stages signed `index.stone`, `repo.pub`, and all 5
+///    signed `.stone` bundles onto `/tmp/repo/`.
+/// 3. Runs `stone key import cairn-core <pubkey>`, `stone repo add`, `stone update`,
+///    `stone search`, and `stone install <pkg> --yes` for all 5 packages (real Ed25519 + SHA-256
+///    verification + CoW snapshots into `cairn-store`).
+/// 4. Executes all 5 freshly `stone`-installed binaries straight out of `cairn-store` and verifies
+///    live execution (`sqlite3`, `qjs`, `git`, `tcc`, `trace`).
+pub(super) fn test_stone_repo_dogfood_and_ports(
+    ctx: &mut TestCtx<'_>,
+    archive: TarArchive<'static>,
+) -> Result<(), &'static str> {
+    // 1. Confirm none of the 5 dogfooded ports are shipped as bare binaries in Stage-1 initrd.tar.
+    for bare in ["sqlite3", "qjs", "git", "tcc", "trace"] {
+        cairn_check!(
+            archive.find(bare).is_none(),
+            "dogfood port binary must not exist bare in initrd.tar"
+        );
+    }
+
+    let boot = ctx.boot();
+    let slab = ctx.slab();
+    let (sys_ref, next_ud_ref) = ctx.sys_and_next_ud();
+    let sys = core::mem::replace(sys_ref, unsafe { boot.system_ring() });
+    let mut host = InitShellHost::new(boot, sys, slab, *next_ud_ref, archive);
+
+    let run_bin = |h: &mut InitShellHost,
+                   name: &str,
+                   args: &[&str]|
+     -> Result<(i64, alloc::string::String), &'static str> {
+        let mut out = alloc::string::String::new();
+        let rc = h
+            .exec_program_capture(name, args, &[], &mut out)
+            .map_err(|_| "exec_program_capture failed")?
+            .ok_or("requested binary not found in initrd.tar or cairn-store")?;
+        Ok((rc, strip_ansi(&out)))
+    };
+
+    let test_res: Result<(), &'static str> = (|| {
+        // 2. Spawn live `store-svc` and `fs-svc`.
+        const DOGFOOD_SVC_QUOTA: u64 = 16 * 1024 * 1024;
+        cairn_check!(
+            host.spawn_store_svc_instance(DOGFOOD_SVC_QUOTA).is_some(),
+            "failed to spawn live store-svc for stone repo dogfooding"
+        );
+        cairn_check!(
+            host.spawn_fs_svc_instance(DOGFOOD_SVC_QUOTA).is_some(),
+            "failed to spawn live fs-svc for stone repo dogfooding"
+        );
+
+        // 3. Stage signed repository index, pubkey, and 5 signed .stone bundles onto `/tmp/repo/`.
+        host.ext4_mkdir("/tmp/repo")
+            .map_err(|_| "failed to mkdir /tmp/repo in fs-svc")?;
+        for fname in [
+            "index.stone",
+            "repo.pub",
+            "sqlite3.stone",
+            "qjs.stone",
+            "git.stone",
+            "tcc.stone",
+            "trace.stone",
+        ] {
+            let archive_path = alloc::format!("stone-repo/{fname}");
+            let bytes = archive
+                .find(&archive_path)
+                .ok_or("missing signed stone-repo artifact in initrd.tar")?;
+            let dst_path = alloc::format!("/tmp/repo/{fname}");
+            host.ext4_write(&dst_path, bytes)
+                .map_err(|_| "failed to stage stone-repo file into /tmp/repo")?;
+        }
+
+        // Read the Ed25519 repository public key from `/tmp/repo/repo.pub` via live `fs-svc`.
+        let pub_raw = host
+            .fs_cat("/tmp/repo/repo.pub", 256)
+            .map_err(|_| "failed to read /tmp/repo/repo.pub from fs-svc")?;
+        let pub_hex = core::str::from_utf8(&pub_raw)
+            .map_err(|_| "/tmp/repo/repo.pub is not valid UTF-8")?
+            .trim();
+        cairn_check_eq!(
+            pub_hex.len(),
+            64,
+            "/tmp/repo/repo.pub expected 64-char hex Ed25519 pubkey"
+        );
+
+        // 4. Dogfood `stone`: import key -> add repo -> update -> search -> install all 5 ports!
+        let (rc, _out) = run_bin(&mut host, "stone", &["key", "import", "cairn-core", pub_hex])?;
+        cairn_check_eq!(rc, 0, "stone key import cairn-core failed");
+
+        let (rc, _out) = run_bin(
+            &mut host,
+            "stone",
+            &["repo", "add", "cairn-core", "/tmp/repo", "--pub", "cairn-core"],
+        )?;
+        cairn_check_eq!(rc, 0, "stone repo add cairn-core /tmp/repo failed");
+
+        let (rc, out_update) = run_bin(&mut host, "stone", &["update"])?;
+        cairn_check_eq!(rc, 0, "stone update failed");
+        cairn_check!(
+            out_update.contains("cairn-core") && out_update.contains("Ed25519 OK"),
+            "stone update missing cairn-core Ed25519 verification confirmation"
+        );
+
+        let (rc, out_search) = run_bin(&mut host, "stone", &["search"])?;
+        cairn_check_eq!(rc, 0, "stone search failed");
+        for pkg in ["sqlite3", "qjs", "git", "tcc", "trace"] {
+            cairn_check!(
+                out_search.contains(pkg),
+                "stone search missing expected package from cairn-core index"
+            );
+        }
+        cairn_check!(
+            out_search.contains("available"),
+            "stone search expected packages to be reported as available"
+        );
+
+        for pkg in ["sqlite3", "qjs", "git", "tcc", "trace"] {
+            let (rc, out_inst) = run_bin(&mut host, "stone", &["install", pkg, "--yes"])?;
+            cairn_check_eq!(rc, 0, "stone install <pkg> --yes exited non-zero");
+            cairn_check!(
+                out_inst.contains(pkg) && out_inst.contains("Ed25519 OK"),
+                "stone install missing Ed25519 OK confirmation"
+            );
+        }
+
+        // 5. Execute ALL 5 freshly `stone`-installed binaries live straight out of `cairn-store`!
+        let (rc, out_sql) = run_bin(&mut host, "sqlite3", &[":memory:", "SELECT 6 * 7;"])?;
+        cairn_check_eq!(rc, 0, "sqlite3 :memory: SELECT 6 * 7; exited non-zero");
+        cairn_check!(
+            out_sql.contains("42"),
+            "sqlite3 :memory: SELECT 6 * 7; output missing 42"
+        );
+
+        let (rc, out_qjs) = run_bin(&mut host, "qjs", &["-e", "console.log(6 * 7)"])?;
+        cairn_check_eq!(rc, 0, "qjs -e console.log(6 * 7) exited non-zero");
+        cairn_check!(
+            out_qjs.contains("42"),
+            "qjs -e console.log(6 * 7) output missing 42"
+        );
+
+        let (rc, out_git_ver) = run_bin(&mut host, "git", &["--version"])?;
+        cairn_check_eq!(rc, 0, "git --version exited non-zero");
+        cairn_check!(
+            out_git_ver.contains("git"),
+            "git --version output missing 'git'"
+        );
+
+        let (rc, _out_git_init) = run_bin(&mut host, "git", &["init", "/tmp/gittest"])?;
+        cairn_check_eq!(rc, 0, "git init /tmp/gittest exited non-zero");
+        let head_bytes = host
+            .fs_cat("/tmp/gittest/.git/HEAD", 256)
+            .map_err(|_| "git init did not create /tmp/gittest/.git/HEAD")?;
+        let head_str = core::str::from_utf8(&head_bytes).unwrap_or("");
+        cairn_check!(
+            head_str.contains("ref: refs/heads/"),
+            "/tmp/gittest/.git/HEAD missing ref: refs/heads/"
+        );
+
+        let (rc, out_tcc) = run_bin(&mut host, "tcc", &["-v"])?;
+        cairn_check_eq!(rc, 0, "tcc -v exited non-zero");
+        cairn_check!(out_tcc.contains("tcc"), "tcc -v output missing 'tcc'");
+
+        let (rc, out_trace) = run_bin(&mut host, "trace", &["--list-protocols"])?;
+        cairn_check_eq!(rc, 0, "trace --list-protocols exited non-zero");
+        cairn_check!(
+            out_trace.contains("cairn.fs.v1") && out_trace.contains("cairn.store.v1"),
+            "trace --list-protocols missing cairn.fs.v1 or cairn.store.v1"
+        );
+
+        Ok(())
+    })();
+
+    // 6. Cleanly tear down `fs-svc` and `store-svc` and restore TestCtx SystemRing state.
     host.shutdown_boot_tree_services();
     host.shutdown_all_devices();
     if let Some(sys_back) = host.sys.take() {

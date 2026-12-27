@@ -120,6 +120,21 @@ int64_t  cairn_store_get(const char *name, uint8_t *buf, size_t cap);
 int64_t  cairn_store_put(const char *name, const uint8_t *data, size_t len);
 
 /*
+ * Writes or creates named `cairn-store` object and applies optional comma-separated
+ * `key:val` or `key=val` tags from `tags_csv` (may be NULL or empty). Returns 0 or negative errno.
+ */
+int64_t  cairn_store_put_tagged(const char *name, const uint8_t *data, size_t len,
+                                const char *tags_csv);
+
+/*
+ * Queries `cairn-store` objects matching optional comma-separated `key:val` / `key=val`
+ * tags (`tags_csv` may be NULL or empty to list all). Writes newline-delimited UTF-8
+ * records `"<id>\t<name>\t<size>\t<0|1>\t<k1=v1,k2=v2>\n"` into `out_buf[0..out_cap]`.
+ * Passing `out_buf == NULL` and `out_cap == 0` queries total byte length.
+ */
+int64_t  cairn_store_find(const char *tags_csv, uint8_t *out_buf, size_t out_cap);
+
+/*
  * Queries `cairn-store` objects matching optional `"key=value"` filter (`filter_len == 0`
  * queries all). Writes newline-delimited UTF-8 records `"name\tsize\tsealed\ttags\n"`
  * into `out_buf[0..out_cap]`. Passing `out_buf == NULL` and `out_cap == 0` queries total
@@ -144,6 +159,9 @@ int64_t  cairn_store_delete(const char *name_ptr, size_t name_len);
 
 /* Creates an O(1) CoW snapshot named `label`. Returns snapshot ID (`>= 0`) or negative errno. */
 int64_t  cairn_store_snap_create(const char *label_ptr, size_t label_len);
+
+/* Convenience NUL-terminated C-string wrapper creating an O(1) CoW snapshot. */
+int64_t  cairn_store_snapshot(const char *name);
 
 /* Atomically rolls back `cairn-store` to snapshot `label`. Returns 0 or negative errno. */
 int64_t  cairn_store_rollback(const char *label_ptr, size_t label_len);
@@ -176,6 +194,9 @@ int64_t  cairn_fs_stat(const char *path_ptr, size_t path_len,
  */
 int64_t  cairn_fs_list_dir(const char *path_ptr, size_t path_len,
                            uint8_t *out_buf, size_t out_cap);
+
+/* Convenience NUL-terminated C-string wrapper for `cairn_fs_list_dir`. */
+int64_t  cairn_fs_list(const char *path, uint8_t *out_buf, size_t out_cap);
 
 /* Convenience NUL-terminated C-string `cairn-store` inline helpers. */
 CAIRN_MAYBE_UNUSED static inline int64_t cairn_store_query_str(
@@ -256,6 +277,19 @@ int64_t  cairn_tcp_write(uint32_t conn_id, const uint8_t *data_ptr, size_t data_
 /* Closes TCP connection `conn_id`. Returns 0 or negative errno. */
 int64_t  cairn_tcp_close(uint32_t conn_id);
 
+/* Performs an HTTP/HTTPS (TLS 1.3) GET request into `out_buf[0..out_cap]`. */
+int64_t  cairn_net_http_get(const char *url, uint32_t insecure,
+                            uint8_t *out_buf, size_t out_cap);
+
+/* `cairn_net_tcp_*` aliases for `cairn_tcp_*`. */
+int64_t  cairn_net_tcp_connect(const uint8_t *ip4, uint16_t port);
+int64_t  cairn_net_tcp_listen(uint16_t port);
+int64_t  cairn_net_tcp_accept(uint16_t port, uint32_t max_polls,
+                              uint8_t *out_peer_ip4, uint16_t *out_peer_port);
+int64_t  cairn_net_tcp_send(uint32_t conn_id, const uint8_t *data_ptr, size_t data_len);
+int64_t  cairn_net_tcp_recv(uint32_t conn_id, uint8_t *out_buf, size_t out_cap);
+int64_t  cairn_net_tcp_close(uint32_t conn_id);
+
 /* Sends a UDP datagram to `(dst_ip4[0..4], dst_port)` from `src_port`. */
 int64_t  cairn_udp_send(const uint8_t *dst_ip4, uint16_t dst_port, uint16_t src_port,
                         const uint8_t *data_ptr, size_t data_len);
@@ -328,14 +362,46 @@ CAIRN_MAYBE_UNUSED static inline int64_t cairn_env_remove_str(const char *key) {
 }
 
 /* -------------------------------------------------------------------------
- * Monotonic clock, hardware RTC wall clock & sleep
+ * Monotonic clock, hardware RTC wall clock, CSPRNG, hwcap, lifecycle & proc
  * ------------------------------------------------------------------------- */
+
+#define CAIRN_LIFECYCLE_NONE            0
+#define CAIRN_LIFECYCLE_INTERRUPT       1
+#define CAIRN_LIFECYCLE_STOP            2
+#define CAIRN_LIFECYCLE_RELOAD          3
+#define CAIRN_LIFECYCLE_UPGRADE         4
+#define CAIRN_LIFECYCLE_MEMORY_PRESSURE 5
+#define CAIRN_LIFECYCLE_SHUTDOWN        6
 
 /* Returns monotonic kernel timestamp in nanoseconds (0 if unavailable). */
 uint64_t cairn_clock_ns(void);
 
+/* Returns monotonic kernel timestamp in nanoseconds (alias for `cairn_clock_ns`). */
+uint64_t cairn_sys_mono_ns(void);
+
 /* Returns wall-clock UTC Unix seconds from the platform hardware RTC (0 if unavailable). */
 uint64_t cairn_wall_clock_unix_secs(void);
+
+/* Returns wall-clock UTC Unix seconds from the platform hardware RTC (alias). */
+uint64_t cairn_sys_wall_secs(void);
+
+/* Returns the kernel-populated CPU hardware capability bitmask (`ClockVdsoPage::hwcap`). */
+uint64_t cairn_sys_hwcap(void);
+
+/* Fills `buf[0..len]` from Ring-0's hardware-backed CSPRNG (`OP_RANDOM`). */
+int64_t  cairn_random_fill(uint8_t *buf, size_t len);
+
+/* Polls this domain's shared `LifecycleMailbox`, returning `CAIRN_LIFECYCLE_*`. */
+int32_t  cairn_lifecycle_poll(void);
+
+/*
+ * Spawns child program `prog` via `cairn.proc.v1` (`PROC_SPAWN`), passing optional
+ * NUL-separated arguments `args_nul_sep[0..args_len]` and capturing stdout into
+ * `out_buf[0..out_cap]`. Writes exit code into `*exit_code_out` (when non-NULL)
+ * and returns stdout bytes written (`>= 0`) or a negative Cairn error code.
+ */
+int64_t  cairn_proc_run(const char *prog, const char *args_nul_sep, size_t args_len,
+                        uint8_t *out_buf, size_t out_cap, int32_t *exit_code_out);
 
 /* Parks the calling VCore for at least `ns` nanoseconds. */
 void     cairn_sleep_ns(uint64_t ns);
@@ -352,6 +418,31 @@ int64_t  cairn_cap_claim(size_t grant_idx, uint32_t dst_slot);
 
 /* Closes CSpace slot `cap` synchronously via `OP_CAP_CLOSE`. Returns 0 or negative errno. */
 int64_t  cairn_cap_close(uint32_t cap);
+
+/* -------------------------------------------------------------------------
+ * W^X-safe executable code memory (`OP_MEM_ALLOC` / RW -> RX / `OP_CAP_REVOKE`)
+ * ------------------------------------------------------------------------- */
+
+/*
+ * Allocates `pages` 4 KiB pages billed to `SELF_QUOTA` as a `MemoryObject`,
+ * maps them `READ | WRITE` in a dedicated W^X JIT VA window, writes the
+ * capability ID to `*out_cap`, and returns the page-aligned VA (or NULL).
+ */
+void    *cairn_mem_alloc_wx(size_t pages, uint32_t *out_cap);
+
+/*
+ * Transitions `[va, va + pages * 4096)` from `READ | WRITE` to `READ | EXEC`
+ * while strictly upholding Cairn's per-`MemoryObject` W^X invariant (`OP_MEM_UNMAP`
+ * before `OP_MEM_MAP(READ | EXEC)`). Returns 0 on success or negative errno.
+ */
+int64_t  cairn_mem_protect_rx(uint32_t mem_cap, void *va, size_t pages);
+
+/*
+ * Unmaps `[va, va + pages * 4096)` and revokes `mem_cap` (plus any split RX
+ * sub-region capabilities), reclaiming frames and memory quota cleanly.
+ * Returns 0 on success or negative errno.
+ */
+int64_t  cairn_mem_free_wx(uint32_t mem_cap, void *va, size_t pages);
 
 /* -------------------------------------------------------------------------
  * Opt-in freestanding crt0 entry helpers

@@ -35,6 +35,7 @@ extern int errno;
 #define ERANGE      34
 #define ENOSYS      38
 #define EOPNOTSUPP  95
+#define ENOBUFS    105
 #define ETIMEDOUT  110
 
 #endif /* CAIRN_LIBC_ERRNO_H */

@@ -416,31 +416,44 @@ impl Runtime {
         take
     }
 
+    /// Ensures the read-only [`ClockVdsoPage`] is mapped on bare-metal targets and returns
+    /// its virtual address (`> 1`) if valid.
+    #[cfg(target_os = "none")]
+    fn ensure_clock_vdso(&mut self) -> Option<&'static ClockVdsoPage> {
+        if self.vdso_va == 0 {
+            let ud = self.next_user_data();
+            match self.sys.submit_sync(sqe_clock_vdso_map(0, ud)) {
+                Ok(cqe) if cqe.result >= 0 && cqe.aux64 > 1 => {
+                    let va = cqe.aux64 as usize;
+                    let page = unsafe { &*(va as *const ClockVdsoPage) };
+                    self.vdso_va = if page.magic == CLOCK_VDSO_MAGIC { va } else { 1 };
+                }
+                _ => self.vdso_va = 1,
+            }
+        }
+        if self.vdso_va > 1 {
+            Some(unsafe { &*(self.vdso_va as *const ClockVdsoPage) })
+        } else {
+            None
+        }
+    }
+
     /// Queries the monotonic clock in nanoseconds using the zero-syscall read-only
     /// [`ClockVdsoPage`] when available, falling back to `OP_SYS_INFO(3)` otherwise.
     pub fn monotonic_ns(&mut self) -> u64 {
         #[cfg(target_os = "none")]
+        if let Some(page) = self.ensure_clock_vdso()
+            && let Some(ns) = page.read_mono_ns()
         {
-            if self.vdso_va == 0 {
-                let ud = self.next_user_data();
-                match self.sys.submit_sync(sqe_clock_vdso_map(0, ud)) {
-                    Ok(cqe) if cqe.result >= 0 && cqe.aux64 > 1 => {
-                        let va = cqe.aux64 as usize;
-                        let page = unsafe { &*(va as *const ClockVdsoPage) };
-                        self.vdso_va = if page.magic == CLOCK_VDSO_MAGIC { va } else { 1 };
-                    }
-                    _ => self.vdso_va = 1,
-                }
-            }
-            if self.vdso_va > 1 {
-                let page = unsafe { &*(self.vdso_va as *const ClockVdsoPage) };
-                if let Some(ns) = page.read_mono_ns() {
-                    return ns;
-                }
-            }
+            return ns;
         }
         #[cfg(not(target_os = "none"))]
-        let _ = (self.vdso_va, CLOCK_VDSO_MAGIC, core::mem::size_of::<ClockVdsoPage>(), sqe_clock_vdso_map);
+        let _ = (
+            self.vdso_va,
+            CLOCK_VDSO_MAGIC,
+            core::mem::size_of::<ClockVdsoPage>(),
+            sqe_clock_vdso_map,
+        );
         let ud = self.next_user_data();
         match self
             .sys
@@ -449,6 +462,16 @@ impl Runtime {
             Ok(cqe) if cqe.result >= 0 => cqe.aux64,
             _ => 0,
         }
+    }
+
+    /// Returns the kernel-populated CPU hardware capability bitmask (`ClockVdsoPage::hwcap`),
+    /// or `0` when the Clock vDSO page is unavailable.
+    pub fn hwcap(&mut self) -> u64 {
+        #[cfg(target_os = "none")]
+        if let Some(page) = self.ensure_clock_vdso() {
+            return page.hwcap;
+        }
+        0
     }
 
     /// Parks the calling VCore for at least `ns` nanoseconds using relative `OP_TIMER_ARM`

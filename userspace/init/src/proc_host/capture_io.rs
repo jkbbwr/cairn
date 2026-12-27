@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use cairn_ext4::Ext4Volume;
-use cairn_fs::{FatVolume, VirtioBlkDriver};
+use cairn_fs::{FatVolume, MountFs, TmpFs, VirtioBlkDriver};
 use cairn_store::CairnStore;
 use cairn_test::{Console, SlabView, SystemRing, errno};
 
@@ -17,12 +17,21 @@ use super::io_trait::{
 use super::sub_io::spawn_nested_child;
 use crate::supervisor::strip_ext4_prefix;
 
+fn strip_tmp_prefix(path: &str) -> Option<&str> {
+    if path == "/tmp" || path == "/tmp/" {
+        Some("/")
+    } else {
+        path.strip_prefix("/tmp/")
+    }
+}
+
 pub(crate) struct CaptureProcIo<'a> {
     pub(crate) capture_stdout: Option<&'a mut Vec<u8>>,
     pub(crate) console_slab: SlabView,
     pub(crate) store: Option<&'a mut CairnStore<VirtioBlkDriver>>,
     pub(crate) ext4: Option<&'a mut Ext4Volume<VirtioBlkDriver>>,
     pub(crate) fat: Option<&'a mut (VirtioBlkDriver, FatVolume)>,
+    pub(crate) tmpfs: Option<&'a mut TmpFs>,
 }
 
 impl ProcIo for CaptureProcIo<'_> {
@@ -164,6 +173,15 @@ impl ProcIo for CaptureProcIo<'_> {
         path: &str,
         max_len: usize,
     ) -> Result<Vec<u8>, i64> {
+        if let Some(sub) = strip_tmp_prefix(path)
+            && let Some(tmp) = self.tmpfs.as_mut()
+        {
+            let mut data = tmp.read_file(sub)?;
+            if data.len() > max_len {
+                data.truncate(max_len);
+            }
+            return Ok(data);
+        }
         if let Some(sub) = strip_ext4_prefix(path) {
             let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
             let mut data = ext4.read_file(sub)?;
@@ -191,6 +209,11 @@ impl ProcIo for CaptureProcIo<'_> {
         path: &str,
         data: &[u8],
     ) -> Result<(), i64> {
+        if let Some(sub) = strip_tmp_prefix(path)
+            && let Some(tmp) = self.tmpfs.as_mut()
+        {
+            return tmp.write_file(sub, data);
+        }
         let sub = strip_ext4_prefix(path).ok_or(errno::ERR_PERM)?;
         let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
         ext4.write_file(sub, data)
@@ -202,6 +225,19 @@ impl ProcIo for CaptureProcIo<'_> {
         _next_ud: &mut u64,
         path: &str,
     ) -> Result<Vec<ProcFsEntry>, i64> {
+        if let Some(sub) = strip_tmp_prefix(path)
+            && let Some(tmp) = self.tmpfs.as_mut()
+        {
+            return Ok(tmp
+                .list_dir(sub)?
+                .into_iter()
+                .map(|e| ProcFsEntry {
+                    name: e.name,
+                    is_dir: e.is_dir,
+                    size: e.size,
+                })
+                .collect());
+        }
         if let Some(sub) = strip_ext4_prefix(path) {
             let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
             return fs_list_dir_ext4(ext4, sub);
@@ -217,6 +253,11 @@ impl ProcIo for CaptureProcIo<'_> {
         _next_ud: &mut u64,
         path: &str,
     ) -> Result<(), i64> {
+        if let Some(sub) = strip_tmp_prefix(path)
+            && let Some(tmp) = self.tmpfs.as_mut()
+        {
+            return tmp.mkdir(sub);
+        }
         let sub = strip_ext4_prefix(path).ok_or(errno::ERR_PERM)?;
         let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
         ext4.mkdir(sub).map(|_| ())
@@ -228,6 +269,11 @@ impl ProcIo for CaptureProcIo<'_> {
         _next_ud: &mut u64,
         path: &str,
     ) -> Result<(), i64> {
+        if let Some(sub) = strip_tmp_prefix(path)
+            && let Some(tmp) = self.tmpfs.as_mut()
+        {
+            return tmp.remove(sub);
+        }
         let sub = strip_ext4_prefix(path).ok_or(errno::ERR_PERM)?;
         let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
         ext4.unlink(sub)
@@ -239,6 +285,23 @@ impl ProcIo for CaptureProcIo<'_> {
         _next_ud: &mut u64,
         path: &str,
     ) -> Result<ProcFsStat, i64> {
+        if let Some(sub) = strip_tmp_prefix(path)
+            && let Some(tmp) = self.tmpfs.as_mut()
+        {
+            return match tmp.stat(sub) {
+                Ok(st) => Ok(ProcFsStat {
+                    exists: true,
+                    is_dir: st.is_dir,
+                    size: st.size,
+                }),
+                Err(e) if e == errno::ERR_INVAL => Ok(ProcFsStat {
+                    exists: false,
+                    is_dir: false,
+                    size: 0,
+                }),
+                Err(e) => Err(e),
+            };
+        }
         if let Some(sub) = strip_ext4_prefix(path) {
             let ext4 = self.ext4.as_mut().ok_or(errno::ERR_INVAL)?;
             return fs_stat_ext4(ext4, sub);

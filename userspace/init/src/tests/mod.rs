@@ -1,7 +1,7 @@
-//! CI integration test suite (29 tests) split into cohesive submodules:
+//! CI integration test suite (30 tests) split into cohesive submodules:
 //! - [`core`]: kernel primitives, capabilities, IPC, faults, SMP/FPU/TLS, slab/QSBR/VA hardening, IRQ/kmsg/logd
 //! - [`storage`]: PCIe/IOMMU VirtIO-blk, FAT, ext4, `cairn-store`, POSIX shim, `blk-svc`, VirtIO-net
-//! - [`services`]: `boot.tree` supervisor, `broker-svc`, standalone ELFs, `edit`/`store`, multi-language ELFs, MicroPython & `sh` SAK, `vault-svc`/`pty-svc`/`usb-svc`/`hid-svc` & TLS/SSH, isolated `fs-svc` (`DirCap` + `mounts.conf`), Wave C system services (`time-svc`/`log-svc`/`session-svc`/`crash-svc`/`dns-svc`/`dev-svc`), live service mesh + audit/crash streaming + Stage-2 store ELF exec
+//! - [`services`]: `boot.tree` supervisor, `broker-svc`, standalone ELFs, `edit`/`store`, multi-language ELFs, MicroPython & `sh` SAK, `vault-svc`/`pty-svc`/`usb-svc`/`hid-svc` & TLS/SSH, isolated `fs-svc` (`DirCap` + `mounts.conf`), Wave C system services (`time-svc`/`log-svc`/`session-svc`/`crash-svc`/`dns-svc`/`dev-svc`), live service mesh + audit/crash streaming + Stage-2 store ELF exec, and live signed `.stone` repo dogfooding (`sqlite3`, `qjs`, `git`, `tcc`, `trace`)
 
 mod core;
 mod services;
@@ -162,5 +162,8 @@ pub(crate) fn run_all_tests(suite: &mut TestSuite, archive: TarArchive<'static>)
         "live_service_mesh_audit_crash_and_stage2_store_exec",
         |ctx| services::test_live_service_mesh_audit_crash_and_stage2_store_exec(ctx, archive),
     );
+    suite.run("stone_repo_dogfood_and_ports", |ctx| {
+        services::test_stone_repo_dogfood_and_ports(ctx, archive)
+    });
 }
 

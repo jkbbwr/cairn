@@ -23,6 +23,7 @@ members = [
     "crates/cairn-svc",
     "crates/cairn-posix",
     "crates/cairn-sh",
+    "crates/cairn-git",
     "crates/cairn-test",
     "kernel",
     "userspace/init",
@@ -65,6 +66,10 @@ members = [
     "userspace/term",
     "userspace/linux-emu",
     "userspace/bench",
+    "userspace/git",
+    "userspace/trace",
+    "userspace/wg-svc",
+    "userspace/wg",
 ]
 default-members = [
     "crates/cairn",
@@ -89,6 +94,7 @@ default-members = [
     "crates/cairn-svc",
     "crates/cairn-posix",
     "crates/cairn-sh",
+    "crates/cairn-git",
     "crates/cairn-test",
 ]
 
@@ -120,6 +126,7 @@ cairn-ssh = { path = "crates/cairn-ssh" }
 cairn-svc = { path = "crates/cairn-svc" }
 cairn-posix = { path = "crates/cairn-posix" }
 cairn-sh = { path = "crates/cairn-sh" }
+cairn-git = { path = "crates/cairn-git" }
 
 [profile.dev]
 panic = "abort"

@@ -7,6 +7,7 @@ mod env;
 mod fs;
 mod net;
 mod store;
+mod sys;
 #[cfg(test)]
 mod tests;
 
@@ -17,14 +18,22 @@ use cairn_abi::errno;
 
 pub(crate) use env::env_overlay_reset;
 pub use env::{cairn_env_get, cairn_env_remove, cairn_env_set, cairn_wall_clock_unix_secs};
-pub use fs::{cairn_fs_list_dir, cairn_fs_mkdir, cairn_fs_remove, cairn_fs_stat};
+pub use fs::{cairn_fs_list, cairn_fs_list_dir, cairn_fs_mkdir, cairn_fs_remove, cairn_fs_stat};
 pub use net::{
-    cairn_net_resolve, cairn_tcp_accept, cairn_tcp_close, cairn_tcp_connect, cairn_tcp_listen,
-    cairn_tcp_read, cairn_tcp_write, cairn_udp_recv, cairn_udp_send,
+    cairn_net_http_get, cairn_net_resolve, cairn_net_tcp_accept, cairn_net_tcp_close,
+    cairn_net_tcp_connect, cairn_net_tcp_listen, cairn_net_tcp_recv, cairn_net_tcp_send,
+    cairn_tcp_accept, cairn_tcp_close, cairn_tcp_connect, cairn_tcp_listen, cairn_tcp_read,
+    cairn_tcp_write, cairn_udp_recv, cairn_udp_send,
 };
 pub use store::{
-    cairn_store_delete, cairn_store_query, cairn_store_rollback, cairn_store_seal,
-    cairn_store_snap_create, cairn_store_tag,
+    cairn_store_delete, cairn_store_find, cairn_store_put_tagged, cairn_store_query,
+    cairn_store_rollback, cairn_store_seal, cairn_store_snap_create, cairn_store_snapshot,
+    cairn_store_tag,
+};
+pub(crate) use sys::WxState;
+pub use sys::{
+    cairn_lifecycle_poll, cairn_mem_alloc_wx, cairn_mem_free_wx, cairn_mem_protect_rx,
+    cairn_proc_run, cairn_random_fill, cairn_sys_hwcap, cairn_sys_mono_ns, cairn_sys_wall_secs,
 };
 
 // ---------------------------------------------------------------------------

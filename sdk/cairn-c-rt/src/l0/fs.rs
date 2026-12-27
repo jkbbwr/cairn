@@ -1,5 +1,6 @@
 //! Filesystem directory & metadata Layer-0 C ABI bridge (`cairn.proc.v1`).
 
+use core::ffi::{CStr, c_char};
 use core::slice;
 
 use cairn_abi::errno;
@@ -200,4 +201,18 @@ pub unsafe extern "C" fn cairn_fs_list_dir(
         Ok(written) => written as i64,
         Err(e) => e,
     }
+}
+
+/// Convenience C-string wrapper for [`cairn_fs_list_dir`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cairn_fs_list(
+    path: *const c_char,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    if path.is_null() {
+        return errno::ERR_INVAL;
+    }
+    let bytes = unsafe { CStr::from_ptr(path).to_bytes() };
+    unsafe { cairn_fs_list_dir(bytes.as_ptr(), bytes.len(), out_buf, out_cap) }
 }

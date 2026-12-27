@@ -188,6 +188,10 @@ EXT_SHARED_SRCS=(
     extmod/modjson.c
     extmod/modrandom.c
     extmod/modbinascii.c
+    extmod/modhashlib.c
+    extmod/modre.c
+    extmod/modselect.c
+    extmod/modasyncio.c
     shared/libc/printf.c
     shared/readline/readline.c
     shared/runtime/pyexec.c
@@ -242,6 +246,7 @@ LIBM_DBL_SRCS=(
 
 PORT_SRCS=(
     main.c
+    modcairn.c
     mphalport.c
     cairn_libc.c
 )
@@ -341,7 +346,7 @@ build_arch() {
     for s in "${EXT_SHARED_SRCS[@]}"; do
         qstr_sources+=("$MPY_DIR/$s")
     done
-    qstr_sources+=("$PORT_DIR/main.c")
+    qstr_sources+=("$PORT_DIR/main.c" "$PORT_DIR/modcairn.c")
 
     rm -rf "$genhdr/qstr" "$genhdr/module" "$genhdr/root_pointer"
     python3 "$MPY_DIR/py/makeqstrdefs.py" \

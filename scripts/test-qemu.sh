@@ -109,6 +109,7 @@ run_arch() {
     "$ROOT_DIR/scripts/build-sdk-examples.sh" "$ARCH"
     "$ROOT_DIR/scripts/build-micropython.sh" "$ARCH"
     "$ROOT_DIR/scripts/build-linux-guest.sh" "$ARCH"
+    "$ROOT_DIR/scripts/build-stone-repo.sh" "$ARCH"
 
     local BIN_DIR="$ROOT_DIR/target/$TARGET/$PROFILE_DIR"
     local INITRD_STAGE="$ROOT_DIR/build/initrd-stage-$ARCH"
@@ -122,9 +123,9 @@ run_arch() {
     rm -rf "$INITRD_STAGE" "$INITRD_TAR" "$ESP_DIR"
     mkdir -p "$INITRD_STAGE" "$ESP_DIR/EFI/BOOT" "$ESP_DIR/boot/limine"
 
-    # Fresh zeroed raw disks for deterministic ext4, cairn-store, and NVMe 1.4 CI tests.
+    # Fresh zeroed raw disks for deterministic ext4, cairn-store (16 MiB for live stone installs), and NVMe 1.4 CI tests.
     dd if=/dev/zero of="$EXT4_IMG" bs=1048576 count=4 status=none
-    dd if=/dev/zero of="$STORE_IMG" bs=1048576 count=4 status=none
+    dd if=/dev/zero of="$STORE_IMG" bs=1048576 count=16 status=none
     dd if=/dev/zero of="$NVME_IMG" bs=1048576 count=2 status=none
 
     cp "$ROOT_DIR/userspace/boot.tree" "$INITRD_STAGE/boot.tree"
@@ -172,6 +173,14 @@ run_arch() {
     cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-zig.elf" "$INITRD_STAGE/hello-zig"
     cp "$ROOT_DIR/build/sdk-bins-$ARCH/python.elf" "$INITRD_STAGE/python"
     cp "$ROOT_DIR/build/linux-guest-$ARCH/hello-linux.elf" "$INITRD_STAGE/hello-linux"
+
+    # Stage signed .stone repository artifacts (no bare sqlite3/qjs/git/tcc/trace ELFs in initrd!)
+    # for live QEMU dogfooding test #30 (`stone_repo_dogfood_and_ports`).
+    mkdir -p "$INITRD_STAGE/stone-repo"
+    for f in index.stone repo.pub sqlite3.stone qjs.stone git.stone tcc.stone trace.stone; do
+        cp "$ROOT_DIR/build/stone-repo-$ARCH/$f" "$INITRD_STAGE/stone-repo/$f"
+    done
+
     strip_initrd_debug "$INITRD_STAGE"
     COPYFILE_DISABLE=1 tar --format=ustar -cf "$INITRD_TAR" -C "$INITRD_STAGE" .
     local INITRD_BYTES
@@ -293,8 +302,8 @@ EOF
         echo "[cairn-test] FAIL ($ARCH): one or more userspace tests failed" >&2
         return 1
     fi
-    if ! grep -q "\[TEST-SUMMARY\] passed=29 failed=0 skipped=0" "$LOG_FILE"; then
-        echo "[cairn-test] FAIL ($ARCH): expected passed=29 failed=0 skipped=0 (full SMP-4 + IOMMU + fs-svc + net-svc + vault/pty/usb/hid + time/log/session/crash/dns/dev + multi-lang + MicroPython + User sh + Two-Stage Store)" >&2
+    if ! grep -q "\[TEST-SUMMARY\] passed=30 failed=0 skipped=0" "$LOG_FILE"; then
+        echo "[cairn-test] FAIL ($ARCH): expected passed=30 failed=0 skipped=0 (full SMP-4 + IOMMU + fs-svc + net-svc + vault/pty/usb/hid + time/log/session/crash/dns/dev + multi-lang + MicroPython + User sh + Two-Stage Store + Stone Repo Dogfood)" >&2
         return 1
     fi
     echo "[cairn-test] PASS ($ARCH): $(grep '\[TEST-SUMMARY\]' "$LOG_FILE" | tail -n 1)"
@@ -307,7 +316,7 @@ if [[ "$MODE" == "all" ]]; then
     run_arch x86_64
     run_arch riscv64
     echo ""
-    echo "[cairn-test] ALL HOST TESTS + AARCH64 + X86_64 + RISCV64 (ALL -smp 4 + NATIVE IOMMU, 29/29 PASS, 0 SKIP) PASSED!"
+    echo "[cairn-test] ALL HOST TESTS + AARCH64 + X86_64 + RISCV64 (ALL -smp 4 + NATIVE IOMMU, 30/30 PASS, 0 SKIP) PASSED!"
 else
     run_arch "$MODE"
 fi

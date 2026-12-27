@@ -1,0 +1,12 @@
+[package]
+name = "cairn-trace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "trace"
+path = "src/main.rs"
+
+[dependencies]
+cairn.workspace = true

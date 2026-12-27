@@ -1,13 +1,13 @@
-//! Full `cairn::std::net` Layer-0 C ABI bridge (DNS, TCP, UDP).
+//! Full `cairn::std::net` Layer-0 C ABI bridge (DNS, TCP, UDP, HTTP/HTTPS).
 
-use core::ffi::c_char;
+use core::ffi::{CStr, c_char};
 use core::slice;
 
 use cairn_abi::errno;
 
 use crate::RUNTIME;
 
-use super::ptr_len_to_str;
+use super::{OutWriter, ptr_len_to_str};
 
 #[inline]
 fn parse_ipv4_literal(s: &str) -> Option<[u8; 4]> {
@@ -298,4 +298,209 @@ pub unsafe extern "C" fn cairn_udp_recv(
             Err(e) => e,
         }
     })
+}
+
+fn parse_u16_ascii(bytes: &[u8]) -> Option<u16> {
+    if bytes.is_empty() || bytes.len() > 5 {
+        return None;
+    }
+    let mut acc: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc * 10 + (b - b'0') as u32;
+        if acc > u16::MAX as u32 {
+            return None;
+        }
+    }
+    Some(acc as u16)
+}
+
+/// Parses an `http://host[:port][/path]` URL into `(host, port, path)` for fallback HTTP/1.0 GET.
+pub(super) fn parse_http_url(url: &str) -> Option<(&str, u16, &str)> {
+    let bytes = url.as_bytes();
+    if bytes.len() <= 7 || &bytes[..7] != b"http://" {
+        return None;
+    }
+    let rest_bytes = &bytes[7..];
+    let (auth_bytes, path_bytes) = match rest_bytes.iter().position(|&b| b == b'/') {
+        Some(idx) => (&rest_bytes[..idx], &rest_bytes[idx..]),
+        None => (rest_bytes, &b"/"[..]),
+    };
+    if auth_bytes.is_empty() {
+        return None;
+    }
+    let (host_bytes, port) = match auth_bytes.iter().rposition(|&b| b == b':') {
+        Some(idx) if idx > 0 => {
+            let port = parse_u16_ascii(&auth_bytes[idx + 1..])?;
+            (&auth_bytes[..idx], port)
+        }
+        _ => (auth_bytes, 80u16),
+    };
+    if host_bytes.is_empty() {
+        return None;
+    }
+    // SAFETY: `url` is valid UTF-8 and we split only on ASCII bytes (`"http://"`, `'/'`, `':'`).
+    let host = unsafe { core::str::from_utf8_unchecked(host_bytes) };
+    let path = unsafe { core::str::from_utf8_unchecked(path_bytes) };
+    Some((host, port, path))
+}
+
+/// Performs an HTTP or HTTPS (TLS 1.3) GET request for `url` into `out_buf[0..out_cap]`.
+///
+/// Uses the attached direct `net-svc` ring (`HTTP_GET` + `HTTP_READ_CHUNK`, supporting both
+/// `http://` and `https://` with optional `insecure != 0` TLS verification opt-out) when
+/// available, and falls back to plain HTTP/1.0 over `cairn.proc.v1` TCP for `http://` URLs.
+/// Returns total response bytes written (`>= 0`) or a negative Cairn error code.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cairn_net_http_get(
+    url: *const c_char,
+    insecure: u32,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    if url.is_null() || out_buf.is_null() || out_cap == 0 {
+        return errno::ERR_INVAL;
+    }
+    let Ok(url_str) = (unsafe { CStr::from_ptr(url).to_str() }) else {
+        return errno::ERR_INVAL;
+    };
+    let url_bytes = url_str.as_bytes();
+    let is_https = url_bytes.len() > 8 && &url_bytes[..8] == b"https://";
+    let is_http = url_bytes.len() > 7 && &url_bytes[..7] == b"http://";
+    if !is_https && !is_http {
+        return errno::ERR_INVAL;
+    }
+    let out = unsafe { slice::from_raw_parts_mut(out_buf, out_cap) };
+
+    RUNTIME.with_lock(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return errno::ERR_INVAL;
+        };
+        if let Some(net) = state.net_direct.as_mut() {
+            return match net.http_get_opts_into(
+                state.rt.sys(),
+                url_str,
+                None,
+                is_https,
+                insecure != 0,
+                out,
+            ) {
+                Ok(n) => n as i64,
+                Err(e) => e,
+            };
+        }
+        if is_https {
+            return errno::ERR_NOSYS;
+        }
+        let Some((host, port, path)) = parse_http_url(url_str) else {
+            return errno::ERR_INVAL;
+        };
+        let Some(pc) = state.proc.as_mut() else {
+            return errno::ERR_NOSYS;
+        };
+        let ip = match parse_ipv4_literal(host) {
+            Some(ip) => ip,
+            None => match pc.net_dns_resolve(state.rt.sys(), host) {
+                Ok(ip) => ip,
+                Err(e) => return e,
+            },
+        };
+        let conn_id = match pc.net_tcp_connect(state.rt.sys(), ip, port) {
+            Ok(id) => id,
+            Err(e) => return e,
+        };
+        let mut req = [0u8; 1024];
+        let mut w = OutWriter::new(Some(&mut req));
+        w.push_str("GET ");
+        w.push_str(path);
+        w.push_str(" HTTP/1.0\r\nHost: ");
+        w.push_str(host);
+        w.push_str("\r\nUser-Agent: cairn-micropython/1.0\r\nConnection: close\r\n\r\n");
+        if w.overflowed {
+            let _ = pc.net_tcp_close(state.rt.sys(), conn_id);
+            return errno::ERR_OVERFLOW;
+        }
+        let req_len = w.total;
+        let mut sent = 0usize;
+        while sent < req_len {
+            match pc.net_tcp_send(state.rt.sys(), conn_id, &req[sent..req_len]) {
+                Ok(0) => {
+                    let _ = pc.net_tcp_close(state.rt.sys(), conn_id);
+                    return errno::ERR_INVAL;
+                }
+                Ok(n) => sent += n,
+                Err(e) => {
+                    let _ = pc.net_tcp_close(state.rt.sys(), conn_id);
+                    return e;
+                }
+            }
+        }
+        let mut total = 0usize;
+        while total < out.len() {
+            match pc.net_tcp_recv(state.rt.sys(), conn_id, &mut out[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(e) if e == errno::ERR_AGAIN => {
+                    state.rt.sleep_ms(1);
+                }
+                Err(e) => {
+                    let _ = pc.net_tcp_close(state.rt.sys(), conn_id);
+                    return if total > 0 { total as i64 } else { e };
+                }
+            }
+        }
+        let _ = pc.net_tcp_close(state.rt.sys(), conn_id);
+        total as i64
+    })
+}
+
+/// Alias for [`cairn_tcp_connect`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cairn_net_tcp_connect(ip4: *const u8, port: u16) -> i64 {
+    unsafe { cairn_tcp_connect(ip4, port) }
+}
+
+/// Alias for [`cairn_tcp_listen`].
+#[unsafe(no_mangle)]
+pub extern "C" fn cairn_net_tcp_listen(port: u16) -> i64 {
+    cairn_tcp_listen(port)
+}
+
+/// Alias for [`cairn_tcp_accept`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cairn_net_tcp_accept(
+    port: u16,
+    max_polls: u32,
+    out_peer_ip4: *mut u8,
+    out_peer_port: *mut u16,
+) -> i64 {
+    unsafe { cairn_tcp_accept(port, max_polls, out_peer_ip4, out_peer_port) }
+}
+
+/// Alias for [`cairn_tcp_write`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cairn_net_tcp_send(
+    conn_id: u32,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> i64 {
+    unsafe { cairn_tcp_write(conn_id, data_ptr, data_len) }
+}
+
+/// Alias for [`cairn_tcp_read`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cairn_net_tcp_recv(
+    conn_id: u32,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    unsafe { cairn_tcp_read(conn_id, out_buf, out_cap) }
+}
+
+/// Alias for [`cairn_tcp_close`].
+#[unsafe(no_mangle)]
+pub extern "C" fn cairn_net_tcp_close(conn_id: u32) -> i64 {
+    cairn_tcp_close(conn_id)
 }

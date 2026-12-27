@@ -36,10 +36,13 @@
 
 #define CAIRN_SCRIPT_MAX_BYTES (128U * 1024U)
 
-/* Self-describing Cairn ABI layer marker read by `cairn-std::elf` / `programs`. */
+/* Self-describing Cairn ABI layer marker read by `cairn-std::elf` / `programs`.
+ * L0 Native (`N0`): built-in `import cairn` directly bridges Cairn OS's capability-native
+ * object store, VFS, networking, hardware CSPRNG, lifecycle mailbox, and child spawning.
+ */
 __attribute__((used, section(".rodata.cairn.abi")))
 static const char CAIRN_ABI_LAYER_TAG[16] = {
-    'C', 'A', 'I', 'R', 'N', '_', 'A', 'B', 'I', '\0', 'L', '1', '\0', '\0', '\0', '\0'
+    'C', 'A', 'I', 'R', 'N', '_', 'A', 'B', 'I', '\0', 'N', '0', '\0', '\0', '\0', '\0'
 };
 
 /* -------------------------------------------------------------------------

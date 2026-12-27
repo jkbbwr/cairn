@@ -20,6 +20,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 pub mod aead;
 pub mod argon2;
+pub mod blake2s;
 pub mod ed25519;
 pub mod p256;
 pub mod p384;
@@ -117,6 +118,18 @@ pub fn zeroize_bytes(buf: &mut [u8]) {
         // SAFETY: `b` is a valid, aligned, mutable reference to an initialized `u8`.
         unsafe {
             core::ptr::write_volatile(b, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// Volatile-zeroizes every `u32` word in `buf` and emits a compiler fence.
+#[inline]
+pub fn zeroize_u32s(buf: &mut [u32]) {
+    for w in buf.iter_mut() {
+        // SAFETY: `w` is a valid, aligned, mutable reference to an initialized `u32`.
+        unsafe {
+            core::ptr::write_volatile(w, 0);
         }
     }
     core::sync::atomic::compiler_fence(Ordering::SeqCst);
@@ -269,6 +282,11 @@ pub use argon2::{
     ARGON2_MAX_LANES, ARGON2_MAX_M_COST_KIB, ARGON2_VERSION, ARGON2ID_TYPE, Argon2Params,
     BLAKE2B_BLOCK_LEN, BLAKE2B_MAX_OUT_LEN, Blake2b, argon2id_hash, argon2id_hash_full, blake2b,
     blake2b_512, blake2b_keyed,
+};
+pub use blake2s::{
+    BLAKE2S_128_LEN, BLAKE2S_256_LEN, BLAKE2S_BLOCK_LEN, BLAKE2S_MAX_KEY_LEN, BLAKE2S_MAX_OUT_LEN,
+    Blake2s, Blake2s128, Blake2s256, blake2s, blake2s_256, blake2s_keyed, blake2s_mac,
+    hmac_blake2s, kdf1, kdf2, kdf3,
 };
 pub use ed25519::{ed25519_public_key, ed25519_sign, ed25519_verify};
 pub use p256::{ecdsa_p256_verify, ecdsa_p256_verify_digest};

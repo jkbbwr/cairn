@@ -5,6 +5,8 @@
 //! `userspace/stone/src/bundle.rs` format so bundles packed on the host are directly accepted
 //! by Cairn's in-OS `stone add` and `stone verify`.
 
+mod index;
+
 use std::env;
 use std::fs;
 use std::io::Read;
@@ -12,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cairn_crypto::{Sha256, ct_eq, ed25519_public_key, ed25519_sign, ed25519_verify};
+use index::{IndexArgs, run_index, run_index_verify};
 
 /// Fixed 4-byte magic identifying a version-1 Cairn `.stone` bundle.
 pub const STONE_MAGIC: [u8; 4] = *b"STN1";
@@ -668,7 +671,9 @@ Usage:
              [--arch aarch64|x86_64|riscv64] [--desc \"...\"] [--depends a,b]
              [--caps \"stdio,store\"] [--entry <name>] [--layer native|compat-l1|compat-l2]
   stone inspect <file.stone>
-  stone verify <file.stone> [--pubkey <pk_file_or_hex>]"
+  stone verify <file.stone> [--pubkey <pk_file_or_hex>]
+  stone index <repo_dir> --key <sk_file_or_hex> --repo <name> --arch <arch> [-o <index.stone>]
+  stone index-verify <index.stone> [--pub <pk_file_or_hex>]"
     );
 }
 
@@ -878,6 +883,111 @@ fn dispatch(args: &[String]) -> Result<String, String> {
                 String::from("usage: stone verify <file.stone> [--pubkey <pk_file_or_hex>]")
             })?;
             run_verify(&file, pubkey.as_deref())
+        }
+        "index" => {
+            let mut repo_dir: Option<PathBuf> = None;
+            let mut key: Option<String> = None;
+            let mut repo: Option<String> = None;
+            let mut arch: Option<String> = None;
+            let mut out_path: Option<PathBuf> = None;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--key" => {
+                        i += 1;
+                        key = Some(
+                            args.get(i)
+                                .ok_or_else(|| String::from("index: --key requires a value"))?
+                                .clone(),
+                        );
+                    }
+                    "--repo" => {
+                        i += 1;
+                        repo = Some(
+                            args.get(i)
+                                .ok_or_else(|| String::from("index: --repo requires a value"))?
+                                .clone(),
+                        );
+                    }
+                    "--arch" => {
+                        i += 1;
+                        arch = Some(
+                            args.get(i)
+                                .ok_or_else(|| String::from("index: --arch requires a value"))?
+                                .clone(),
+                        );
+                    }
+                    "-o" | "--out" | "--output" => {
+                        i += 1;
+                        out_path = Some(PathBuf::from(
+                            args.get(i)
+                                .ok_or_else(|| String::from("index: -o/--out requires a value"))?,
+                        ));
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("index: unknown flag '{flag}'"));
+                    }
+                    pos => {
+                        if repo_dir.is_some() {
+                            return Err(format!("index: unexpected positional argument '{pos}'"));
+                        }
+                        repo_dir = Some(PathBuf::from(pos));
+                    }
+                }
+                i += 1;
+            }
+
+            let index_args = IndexArgs {
+                repo_dir: repo_dir.ok_or_else(|| {
+                    String::from(
+                        "usage: stone index <repo_dir> --key <priv.key> --repo <name> --arch <arch> [-o <index.stone>]",
+                    )
+                })?,
+                key: key
+                    .ok_or_else(|| String::from("index: missing required --key <sk_file_or_hex>"))?,
+                repo: repo.ok_or_else(|| String::from("index: missing required --repo <name>"))?,
+                arch: arch.ok_or_else(|| {
+                    String::from("index: missing required --arch <aarch64|x86_64|riscv64>")
+                })?,
+                out_path,
+            };
+            run_index(&index_args)
+        }
+        "index-verify" => {
+            let mut file: Option<PathBuf> = None;
+            let mut pubkey: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--pub" | "--pubkey" => {
+                        i += 1;
+                        pubkey = Some(
+                            args.get(i)
+                                .ok_or_else(|| {
+                                    String::from("index-verify: --pub requires a value")
+                                })?
+                                .clone(),
+                        );
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("index-verify: unknown flag '{flag}'"));
+                    }
+                    pos => {
+                        if file.is_some() {
+                            return Err(format!(
+                                "index-verify: unexpected positional argument '{pos}'"
+                            ));
+                        }
+                        file = Some(PathBuf::from(pos));
+                    }
+                }
+                i += 1;
+            }
+            let file = file.ok_or_else(|| {
+                String::from("usage: stone index-verify <index.stone> --pub <pub.key>")
+            })?;
+            run_index_verify(&file, pubkey.as_deref())
         }
         other => Err(format!("unknown subcommand '{other}' (run `stone --help`)")),
     }
@@ -1212,6 +1322,228 @@ entry=hello\n";
             assert!(run_verify(&out_path, Some(pk_path.to_str().unwrap())).is_ok());
             assert!(run_verify(&bad_path, None).is_err());
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_index_pack_dependent_bundles_verify_and_detect_tampering() {
+        let dir = temp_test_dir("repo-index");
+        let keys_dir = dir.join("keys");
+        let repo_dir = dir.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        let (sk_path, pk_path, pk_hex) = run_keygen("repo", &keys_dir).expect("keygen");
+        let (_, wrong_pk_path, _) = run_keygen("wrong", &keys_dir).expect("wrong keygen");
+
+        // Pack 2 dependent bundles: libfoo v1.0.0 and app v1.0.0 (depends=libfoo)
+        let libfoo_elf = dir.join("libfoo.elf");
+        fs::write(&libfoo_elf, make_mock_elf(183, Some(b"CAIRN_ABI\0N0"))).unwrap();
+        let libfoo_bundle = repo_dir.join("libfoo-1.0.0.stone");
+        dispatch(&[
+            "pack".into(),
+            libfoo_elf.to_string_lossy().into_owned(),
+            "--name".into(),
+            "libfoo".into(),
+            "--version".into(),
+            "1.0.0".into(),
+            "--arch".into(),
+            "aarch64".into(),
+            "--key".into(),
+            sk_path.to_string_lossy().into_owned(),
+            "--out".into(),
+            libfoo_bundle.to_string_lossy().into_owned(),
+            "--desc".into(),
+            "Core foo library".into(),
+        ])
+        .expect("pack libfoo");
+
+        let app_elf = dir.join("app.elf");
+        fs::write(&app_elf, make_mock_elf(183, Some(b"CAIRN_ABI\0N0"))).unwrap();
+        let app_bundle = repo_dir.join("app-1.0.0.stone");
+        dispatch(&[
+            "pack".into(),
+            app_elf.to_string_lossy().into_owned(),
+            "--name".into(),
+            "app".into(),
+            "--version".into(),
+            "1.0.0".into(),
+            "--arch".into(),
+            "aarch64".into(),
+            "--key".into(),
+            sk_path.to_string_lossy().into_owned(),
+            "--out".into(),
+            app_bundle.to_string_lossy().into_owned(),
+            "--depends".into(),
+            "libfoo".into(),
+            "--desc".into(),
+            "Demo app depending on libfoo".into(),
+        ])
+        .expect("pack app");
+
+        // Build signed repository index (default -o writes <repo_dir>/index.stone + repo.pub)
+        let idx_out = dispatch(&[
+            "index".into(),
+            repo_dir.to_string_lossy().into_owned(),
+            "--key".into(),
+            sk_path.to_string_lossy().into_owned(),
+            "--repo".into(),
+            "main".into(),
+            "--arch".into(),
+            "aarch64".into(),
+        ])
+        .expect("stone index");
+        assert!(idx_out.contains("indexed 2 package(s) for repo 'main' (aarch64)"));
+
+        let index_path = repo_dir.join("index.stone");
+        let repo_pub_path = repo_dir.join("repo.pub");
+        assert!(index_path.is_file());
+        assert!(repo_pub_path.is_file());
+        assert_eq!(fs::read_to_string(&repo_pub_path).unwrap().trim(), pk_hex);
+
+        // Verify canonical index content & deterministic sort order (app before libfoo)
+        let index_text = fs::read_to_string(&index_path).unwrap();
+        let parsed = index::StoneRepoIndex::parse(&index_text).expect("parse generated index");
+        assert_eq!(parsed.repo, "main");
+        assert_eq!(parsed.arch, "aarch64");
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries[0].pkg, "app");
+        assert_eq!(parsed.entries[0].depends, vec![String::from("libfoo")]);
+        assert_eq!(parsed.entries[0].desc, "Demo app depending on libfoo");
+        assert_eq!(parsed.entries[0].file, "app-1.0.0.stone");
+        assert_eq!(parsed.entries[1].pkg, "libfoo");
+        assert!(parsed.entries[1].depends.is_empty());
+        assert_eq!(parsed.entries[1].desc, "Core foo library");
+        assert_eq!(parsed.entries[1].file, "libfoo-1.0.0.stone");
+
+        // Verify via CLI with repo.pub, pk file, and inline hex
+        let ok_msg = dispatch(&[
+            "index-verify".into(),
+            index_path.to_string_lossy().into_owned(),
+            "--pub".into(),
+            repo_pub_path.to_string_lossy().into_owned(),
+        ])
+        .expect("index-verify with repo.pub");
+        assert!(ok_msg.starts_with("OK: repo 'main' (aarch64) index verified (2 package(s)"));
+
+        dispatch(&[
+            "index-verify".into(),
+            index_path.to_string_lossy().into_owned(),
+            "--pub".into(),
+            pk_path.to_string_lossy().into_owned(),
+        ])
+        .expect("index-verify with pk file");
+
+        // Wrong public key must fail
+        let wrong_err = dispatch(&[
+            "index-verify".into(),
+            index_path.to_string_lossy().into_owned(),
+            "--pub".into(),
+            wrong_pk_path.to_string_lossy().into_owned(),
+        ])
+        .unwrap_err();
+        assert!(wrong_err.contains("does not match --pub"), "got: {wrong_err}");
+
+        // Tamper 1: modify description in an entry line -> Ed25519 signature failure
+        let tampered_desc = index_text.replace("Core foo library", "Tampered library");
+        let tampered_desc_path = dir.join("tampered_desc.stone");
+        fs::write(&tampered_desc_path, &tampered_desc).unwrap();
+        let err = run_index_verify(&tampered_desc_path, Some(repo_pub_path.to_str().unwrap()))
+            .unwrap_err();
+        assert!(err.contains("invalid Ed25519 signature"), "got: {err}");
+
+        // Tamper 2: modify sha256 or depends in an entry -> Ed25519 signature failure
+        let tampered_dep = index_text.replace("depends=libfoo", "depends=evil");
+        let tampered_dep_path = dir.join("tampered_dep.stone");
+        fs::write(&tampered_dep_path, &tampered_dep).unwrap();
+        let err = run_index_verify(&tampered_dep_path, Some(repo_pub_path.to_str().unwrap()))
+            .unwrap_err();
+        assert!(err.contains("invalid Ed25519 signature"), "got: {err}");
+
+        // Tamper 3: modify header repo name -> Ed25519 signature failure
+        let tampered_hdr = index_text.replace("repo=main", "repo=evil");
+        let tampered_hdr_path = dir.join("tampered_hdr.stone");
+        fs::write(&tampered_hdr_path, &tampered_hdr).unwrap();
+        let err = run_index_verify(&tampered_hdr_path, Some(repo_pub_path.to_str().unwrap()))
+            .unwrap_err();
+        assert!(err.contains("invalid Ed25519 signature"), "got: {err}");
+
+        // Tamper 4: drop an entry line -> Ed25519 signature failure
+        let truncated: String = index_text
+            .lines()
+            .filter(|l| !l.starts_with("pkg=libfoo "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let truncated_path = dir.join("truncated_index.stone");
+        fs::write(&truncated_path, &truncated).unwrap();
+        let err = run_index_verify(&truncated_path, Some(repo_pub_path.to_str().unwrap()))
+            .unwrap_err();
+        assert!(err.contains("invalid Ed25519 signature"), "got: {err}");
+
+        // Re-running `stone index` in the same repo_dir must skip existing `index.stone`
+        // cleanly and still index only the 2 `.stone` bundles!
+        let custom_out = dir.join("custom-out").join("my-index.stone");
+        let reindex_out = dispatch(&[
+            "index".into(),
+            repo_dir.to_string_lossy().into_owned(),
+            "--key".into(),
+            sk_path.to_string_lossy().into_owned(),
+            "--repo".into(),
+            "main".into(),
+            "--arch".into(),
+            "aarch64".into(),
+            "-o".into(),
+            custom_out.to_string_lossy().into_owned(),
+        ])
+        .expect("re-run stone index with custom -o");
+        assert!(reindex_out.contains("indexed 2 package(s)"));
+        assert!(custom_out.is_file());
+        assert!(dir.join("custom-out").join("repo.pub").is_file());
+        dispatch(&[
+            "index-verify".into(),
+            custom_out.to_string_lossy().into_owned(),
+            "--pub".into(),
+            dir.join("custom-out")
+                .join("repo.pub")
+                .to_string_lossy()
+                .into_owned(),
+        ])
+        .expect("verify custom -o index");
+
+        // Tamper 5: flip a hex nibble in sig= -> Ed25519 signature failure
+        let mut tampered_sig = String::new();
+        for line in index_text.lines() {
+            if let Some(hex) = line.strip_prefix("sig=") {
+                let first = if hex.starts_with('0') { '1' } else { '0' };
+                tampered_sig.push_str(&format!("sig={first}{}\n", &hex[1..]));
+            } else {
+                tampered_sig.push_str(line);
+                tampered_sig.push('\n');
+            }
+        }
+        let tampered_sig_path = dir.join("tampered_sig.stone");
+        fs::write(&tampered_sig_path, &tampered_sig).unwrap();
+        let err = run_index_verify(&tampered_sig_path, Some(repo_pub_path.to_str().unwrap()))
+            .unwrap_err();
+        assert!(err.contains("invalid Ed25519 signature"), "got: {err}");
+
+        // Corrupt a bundle in repo_dir -> `stone index` must reject it!
+        let mut corrupt = fs::read(&libfoo_bundle).unwrap();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0x01;
+        fs::write(&libfoo_bundle, &corrupt).unwrap();
+        let err = dispatch(&[
+            "index".into(),
+            repo_dir.to_string_lossy().into_owned(),
+            "--key".into(),
+            sk_path.to_string_lossy().into_owned(),
+            "--repo".into(),
+            "main".into(),
+            "--arch".into(),
+            "aarch64".into(),
+        ])
+        .unwrap_err();
+        assert!(err.contains("SHA-256 digest mismatch"), "got: {err}");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -26,7 +26,7 @@ use cairn_abi::{CapId, Cqe, Sqe, enter_flags, errno, opcode, sqe_flags};
 use cairn_rt::{UserBootstrap, ring_enter};
 use cairn_std::app::{MAX_CONSOLE_INLINE_LEN, Runtime, sqe_console_write_inline, sqe_timer_arm};
 use cairn_std::{DemandZeroHeap, alloc_heap::anon_range_add_sqe};
-use cairn_svc::ProcClient;
+use cairn_svc::{NetServiceClient, ProcClient};
 
 /// Cairn userland C ABI version `1.0` (`0x0001_0000`).
 pub const CAIRN_ABI_VERSION: u32 = 0x0001_0000;
@@ -43,15 +43,23 @@ pub(crate) const APP_OUT_BUF_CAP: usize = 512;
 pub(crate) struct AppState {
     pub(crate) rt: Runtime,
     pub(crate) proc: Option<ProcClient>,
+    pub(crate) net_direct: Option<NetServiceClient>,
+    pub(crate) wx: l0::WxState,
     pub(crate) out_buf: [u8; APP_OUT_BUF_CAP],
     pub(crate) out_len: usize,
 }
 
 impl AppState {
-    pub(crate) fn new(rt: Runtime, proc: Option<ProcClient>) -> Self {
+    pub(crate) fn new(
+        rt: Runtime,
+        proc: Option<ProcClient>,
+        net_direct: Option<NetServiceClient>,
+    ) -> Self {
         Self {
             rt,
             proc,
+            net_direct,
+            wx: l0::WxState::new(),
             out_buf: [0; APP_OUT_BUF_CAP],
             out_len: 0,
         }
@@ -354,7 +362,7 @@ pub unsafe extern "C" fn cairn_runtime_init(boot_ptr: usize) -> i32 {
 
     l0::env_overlay_reset();
     RUNTIME.with_lock(|slot| {
-        *slot = Some(AppState::new(rt, None));
+        *slot = Some(AppState::new(rt, None, None));
     });
     0
 }

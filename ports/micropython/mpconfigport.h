@@ -64,10 +64,17 @@
 #define MICROPY_PY_RANDOM                       (1)
 #define MICROPY_PY_RANDOM_EXTRA_FUNCS           (1)
 #define MICROPY_PY_BINASCII                     (1)
-#define MICROPY_PY_RE                           (0)
+#define MICROPY_PY_HASHLIB                      (1)
+#define MICROPY_PY_HASHLIB_SHA256               (1)
+#define MICROPY_PY_STRUCT                       (1)
+#define MICROPY_PY_COLLECTIONS                  (1)
+#define MICROPY_PY_COLLECTIONS_DEQUE            (1)
+#define MICROPY_PY_COLLECTIONS_ORDEREDDICT      (1)
+#define MICROPY_PY_RE                           (1)
+#define MICROPY_PY_RE_SUB                       (1)
 #define MICROPY_PY_OS                           (0)
-#define MICROPY_PY_SELECT                       (0)
-#define MICROPY_PY_ASYNCIO                      (0)
+#define MICROPY_PY_SELECT                       (1)
+#define MICROPY_PY_ASYNCIO                      (1)
 #define MICROPY_VFS                             (0)
 #define MICROPY_MODULE_FROZEN_MPY               (0)
 #define MICROPY_MODULE_FROZEN_STR               (0)
@@ -92,7 +99,7 @@
 #define MICROPY_HW_MCU_NAME                     "unknown"
 #endif
 
-#define MICROPY_BANNER_NAME_AND_VERSION         "MicroPython on Cairn OS [Layer-1 C/POSIX compat]"
+#define MICROPY_BANNER_NAME_AND_VERSION         "MicroPython on Cairn OS [L0 Native]"
 #define MICROPY_BANNER_MACHINE                  "MicroPython " MICROPY_GIT_TAG " (" MICROPY_HW_MCU_NAME ")"
 
 /* 64-bit LP64 machine type definitions */

@@ -48,7 +48,7 @@ use cairn_test::{
 };
 
 use crate::proc_host::{
-    INSPECT_QUERY_ENTRY_VA, INSPECT_QUERY_FAULT_FAR, INSPECT_QUERY_FAULT_PC, ProcCaps,
+    INSPECT_QUERY_ENTRY_VA, INSPECT_QUERY_FAULT_FAR, INSPECT_QUERY_FAULT_PC, ProcCaps, ProcIo,
     ProcRunResult, ShellProcIo, compute_load_bias, dispatch_proc_sqe, effective_child_quota,
     format_crash_summary, inspect_domain_field, push_proc_cqe, run_proc_program_with_props,
 };
@@ -70,6 +70,14 @@ pub(crate) fn proc_caps_for_program(stem: &str, tier: TrustTier, args: &[&str]) 
     let mut caps = match stem {
         // System inspection tools: zero net, zero FS write, zero store write.
         "dmesg" | "lspci" | "top" => ProcCaps::SYS_INSPECT,
+        // Live SPSC ring tracer: minimal inspection caps; live tapping requires an explicit TAP endpoint.
+        "trace" => ProcCaps::SYS_INSPECT,
+        // Native Git client: filesystem rw + network (zero store, zero spawning).
+        "git" => ProcCaps::FS_READ | ProcCaps::FS_WRITE | ProcCaps::NET,
+        // L0 native ports (SQLite 3, QuickJS-ng, TinyCC): storage rw only (zero net, zero spawning).
+        "sqlite3" | "qjs" | "tcc" => {
+            ProcCaps::FS_READ | ProcCaps::FS_WRITE | ProcCaps::STORE_READ | ProcCaps::STORE_WRITE
+        }
         // Interactive text editor: storage only, zero net, zero child spawning.
         "edit" => {
             ProcCaps::FS_READ | ProcCaps::FS_WRITE | ProcCaps::STORE_READ | ProcCaps::STORE_WRITE
@@ -118,7 +126,16 @@ pub(crate) fn proc_caps_for_program(stem: &str, tier: TrustTier, args: &[&str]) 
                 | ProcCaps::STORE_WRITE
                 | ProcCaps::PROC_SPAWN
         }
-        // `python`, `linux-emu`, and custom user binaries from `cairn-store`/`/ext4`:
+        // L0 Cairn-Native MicroPython (`import cairn`): full user capabilities (store, fs, net, proc).
+        "python" => {
+            ProcCaps::FS_READ
+                | ProcCaps::FS_WRITE
+                | ProcCaps::STORE_READ
+                | ProcCaps::STORE_WRITE
+                | ProcCaps::NET
+                | ProcCaps::PROC_SPAWN
+        }
+        // `linux-emu` and custom user binaries from `cairn-store`/`/ext4`:
         _ => {
             ProcCaps::FS_READ
                 | ProcCaps::FS_WRITE
@@ -505,6 +522,7 @@ impl InitShellHost {
                 tracked: &mut self.tracked,
                 allow_sys_ops: tier == TrustTier::System && caps.contains(ProcCaps::SYS_INSPECT),
                 capture_stdout: effective_capture,
+                pending_store_put: None,
             };
             run_proc_program_with_props(
                 sys,
@@ -792,6 +810,7 @@ impl InitShellHost {
                     tracked: &mut self.tracked,
                     allow_sys_ops: job.allow_sys_ops,
                     capture_stdout: None,
+                    pending_store_put: None,
                 };
 
                 job.peer_cons.clear_notify_on_empty();
@@ -816,6 +835,7 @@ impl InitShellHost {
                         break;
                     }
                 }
+                let _ = io.flush_pending_store_put(sys, &mut self.next_ud);
                 if handled {
                     any_work = true;
                     job.peer_cons.commit_sq();

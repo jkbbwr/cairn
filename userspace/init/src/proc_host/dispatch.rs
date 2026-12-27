@@ -170,23 +170,17 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
                 let cqe = match key_opt {
                     Some(key) => {
                         let read_res = if sqe.opcode == proc_op::STORE_GET {
-                            io.store_get(sys, next_ud, &key)
+                            io.store_get_chunk(sys, next_ud, &key, byte_offset, dst_max as usize)
                         } else {
-                            let need = byte_offset.saturating_add(dst_max as usize);
-                            io.fs_read(sys, next_ud, &key, need)
+                            io.fs_read_chunk(sys, next_ud, &key, byte_offset, dst_max as usize)
                         };
                         match read_res {
-                            Ok(data) => {
-                                let slice = if byte_offset >= data.len() {
-                                    &[][..]
-                                } else {
-                                    &data[byte_offset..]
-                                };
-                                let copy_len = slice.len().min(dst_max as usize);
+                            Ok(chunk) => {
+                                let copy_len = chunk.len().min(dst_max as usize);
                                 let ok = if copy_len == 0 {
                                     true
                                 } else {
-                                    slab.write_from(dst_slot, 0, &slice[..copy_len])
+                                    slab.write_from(dst_slot, 0, &chunk[..copy_len])
                                 };
                                 if ok {
                                     Cqe::slab(
@@ -257,15 +251,7 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
                 let res = match (key_opt, payload_opt) {
                     (Some(key), Some(payload)) => {
                         let write_res = if sqe.opcode == proc_op::STORE_PUT {
-                            if append {
-                                let mut cur = io
-                                    .store_get(sys, next_ud, &key)
-                                    .unwrap_or_default();
-                                cur.extend_from_slice(&payload);
-                                io.store_put(sys, next_ud, &key, &cur)
-                            } else {
-                                io.store_put(sys, next_ud, &key, &payload)
-                            }
+                            io.store_put_chunk(sys, next_ud, &key, &payload, append)
                         } else if at_offset {
                             match byte_offset.checked_add(payload.len()) {
                                 None => Err(errno::ERR_OVERFLOW),
@@ -516,6 +502,7 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
         }
 
         proc_op::EXIT => {
+            let _ = io.flush_pending_store_put(sys, next_ud);
             *exit_code = sqe.args[0] as i64;
             exited = true;
             Cqe::simple(sqe.user_data, errno::OK, 0)

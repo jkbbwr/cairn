@@ -62,9 +62,13 @@ pub mod sh_rpc;
 pub mod store_svc;
 #[cfg(feature = "alloc")]
 pub mod time;
+#[cfg(feature = "alloc")]
+pub mod trace;
 pub mod tty;
 pub mod usb;
 pub mod vault;
+#[cfg(feature = "alloc")]
+pub mod wg;
 pub mod wire;
 
 #[cfg(feature = "alloc")]
@@ -114,4 +118,19 @@ pub use sh_rpc::{
     encode_store_obj_record, sh_op,
 };
 pub use tty::{TTY_SVC_SHUTDOWN_MARKER, TtyServiceClient, tty_op};
+#[cfg(feature = "alloc")]
+pub use trace::{
+    DEFAULT_MAX_INFLIGHT, HISTOGRAM_BUCKETS, HISTOGRAM_LABELS, LatencyHistogram, LatencyTracker,
+    MatchedCqe, OpcodeStat, ServiceProtocol, TraceEvent, TraceEventKind, TraceFilter, TraceStats,
+    decode_opcode_name, decode_result_name, format_trace_json, format_trace_line,
+};
+#[cfg(feature = "alloc")]
+pub use wg::{
+    WG_BASE64_KEY_LEN, WG_DEFAULT_LISTEN_PORT, WG_GEN_KEY_FLAG_EXPORT_SECRET,
+    WG_MAX_ALLOWED_IPS_PER_PEER, WG_REQ_SLOT_IDX, WG_RESP_SLOT_IDX, WG_SVC_PROTOCOL,
+    WG_SVC_SHUTDOWN_MARKER, WgGeneratedKey, WgHandshakeInit, WgInterfaceConfig,
+    WgInterfaceStatus, WgPeerStatus, WgReceiveResult, WgServiceClient, WgServiceEngine,
+    WgTimerEvent, WgTimerKind, clamp_x25519_private_key, wg_base64_decode_32,
+    wg_base64_encode_32, wg_base64_encode_string, wg_error_to_errno, wg_op,
+};
 pub use wire::{TextWriter, WireReader, WireWriter};

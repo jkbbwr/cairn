@@ -175,6 +175,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-git"
+version = "0.1.0"
+
+[[package]]
+name = "cairn-git-bin"
+version = "0.1.0"
+dependencies = [
+ "cairn",
+ "cairn-git",
+ "cairn-net",
+]
+
+[[package]]
 name = "cairn-gpu"
 version = "0.1.0"
 dependencies = [
@@ -475,6 +488,7 @@ dependencies = [
  "cairn-crypto",
  "cairn-ext4",
  "cairn-fs",
+ "cairn-net",
  "cairn-rt",
  "cairn-store",
 ]
@@ -538,6 +552,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-trace"
+version = "0.1.0"
+dependencies = [
+ "cairn",
+]
+
+[[package]]
 name = "cairn-tty-svc"
 version = "0.1.0"
 dependencies = [
@@ -593,6 +614,26 @@ version = "0.1.0"
 dependencies = [
  "cairn-abi",
  "cairn-rt",
+]
+
+[[package]]
+name = "cairn-wg"
+version = "0.1.0"
+dependencies = [
+ "cairn",
+ "cairn-crypto",
+ "cairn-net",
+]
+
+[[package]]
+name = "cairn-wg-svc"
+version = "0.1.0"
+dependencies = [
+ "cairn-abi",
+ "cairn-crypto",
+ "cairn-rt",
+ "cairn-std",
+ "cairn-svc",
 ]
 
 [[package]]

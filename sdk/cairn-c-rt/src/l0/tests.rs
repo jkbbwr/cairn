@@ -4,7 +4,8 @@ use std::boxed::Box;
 use std::vec;
 
 use cairn_abi::{
-    ActiveBitmap, CapId, ConsumerControl, Cqe, ProducerControl, RingConsumer, Sqe, errno, opcode,
+    ActiveBitmap, CapId, ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, RingConsumer, Sqe,
+    cap_rights, errno, opcode,
 };
 use cairn_rt::UserBootstrap;
 use cairn_svc::proc::encode_fs_dir_entry;
@@ -16,7 +17,14 @@ use cairn_svc::{
 use crate::{RUNTIME, cairn_app_init, cairn_domain_id};
 
 use super::fs::format_fs_list_dir_records;
-use super::store::format_store_query_records;
+use super::net::parse_http_url;
+use super::store::{
+    format_store_find_records, format_store_query_records, translate_tags_csv_to_filter,
+};
+use super::sys::{
+    WX_JIT_VA_BASE, WX_JIT_VA_LIMIT, WX_MAX_PAGES, WxState, split_nul_args, sqe_cap_revoke,
+    sqe_mem_alloc, sqe_mem_map, sqe_mem_unmap,
+};
 use super::*;
 
 #[test]
@@ -342,4 +350,179 @@ fn env_overlay_launch_props_and_wall_clock_sqe() {
         *slot = None;
     });
     env_overlay_reset();
+}
+
+#[test]
+fn store_find_csv_translation_and_record_formatting() {
+    let mut dst = [0u8; 64];
+    let n = translate_tags_csv_to_filter("space:pylab, kind:doc", &mut dst).unwrap();
+    assert_eq!(&dst[..n], b"space=pylab kind=doc");
+
+    let n2 = translate_tags_csv_to_filter("space=work,tag:a:b", &mut dst).unwrap();
+    assert_eq!(&dst[..n2], b"space=work tag=a:b");
+
+    let n3 = translate_tags_csv_to_filter("   ", &mut dst).unwrap();
+    assert_eq!(n3, 0);
+
+    let mut wire = [0u8; 256];
+    let mut w = WireWriter::new(&mut wire);
+    assert!(w.write_u16(1));
+    assert!(encode_store_obj_summary(
+        &mut w,
+        42,
+        "py-note",
+        11,
+        false,
+        &[("kind", "doc"), ("space", "pylab")],
+    ));
+    let wire_len = w.finish();
+
+    let mut out = [0u8; 128];
+    let written = format_store_find_records(&wire[..wire_len], Some(&mut out)).unwrap();
+    assert_eq!(&out[..written], b"42\tpy-note\t11\t0\tkind=doc,space=pylab\n");
+}
+
+#[test]
+fn http_url_and_proc_args_helpers_and_null_guards() {
+    assert_eq!(
+        parse_http_url("http://example.com:8080/api/v1"),
+        Some(("example.com", 8080, "/api/v1"))
+    );
+    assert_eq!(
+        parse_http_url("http://10.0.2.2"),
+        Some(("10.0.2.2", 80, "/"))
+    );
+    assert_eq!(parse_http_url("https://example.com/"), None);
+
+    let mut args = [""; cairn_svc::LAUNCH_MAX_ARGS];
+    let argc = split_nul_args(b"-c\0print(1)\0", &mut args).unwrap();
+    assert_eq!(argc, 2);
+    assert_eq!(&args[..argc], &["-c", "print(1)"]);
+
+    assert_eq!(split_nul_args(b"", &mut args).unwrap(), 0);
+
+    let mut out = [0u8; 16];
+    assert_eq!(
+        unsafe { cairn_random_fill(ptr::null_mut(), 8) },
+        errno::ERR_INVAL
+    );
+    assert_eq!(unsafe { cairn_random_fill(out.as_mut_ptr(), 0) }, 0);
+    assert_eq!(
+        unsafe { cairn_net_http_get(ptr::null(), 0, out.as_mut_ptr(), out.len()) },
+        errno::ERR_INVAL
+    );
+    assert_eq!(
+        unsafe {
+            cairn_proc_run(
+                ptr::null(),
+                ptr::null(),
+                0,
+                out.as_mut_ptr(),
+                out.len(),
+                ptr::null_mut(),
+            )
+        },
+        errno::ERR_INVAL
+    );
+}
+
+#[test]
+fn wx_memory_guards_va_allocator_and_sqe_encoding() {
+    let mut cap_out = 0u32;
+
+    // Validation guards for all 3 W^X FFI entry points.
+    assert!(unsafe { cairn_mem_alloc_wx(0, &mut cap_out) }.is_null());
+    assert!(unsafe { cairn_mem_alloc_wx(WX_MAX_PAGES + 1, &mut cap_out) }.is_null());
+    assert!(unsafe { cairn_mem_alloc_wx(1, ptr::null_mut()) }.is_null());
+
+    let aligned = WX_JIT_VA_BASE as usize as *mut core::ffi::c_void;
+    let unaligned = (WX_JIT_VA_BASE + 128) as usize as *mut core::ffi::c_void;
+    assert_eq!(
+        unsafe { cairn_mem_protect_rx(CapId::INVALID.raw(), aligned, 1) },
+        errno::ERR_INVAL
+    );
+    assert_eq!(
+        unsafe { cairn_mem_protect_rx(12, ptr::null_mut(), 1) },
+        errno::ERR_INVAL
+    );
+    assert_eq!(
+        unsafe { cairn_mem_protect_rx(12, unaligned, 1) },
+        errno::ERR_INVAL
+    );
+    assert_eq!(
+        unsafe { cairn_mem_protect_rx(12, aligned, 0) },
+        errno::ERR_INVAL
+    );
+    assert_eq!(
+        unsafe { cairn_mem_protect_rx(12, aligned, WX_MAX_PAGES + 1) },
+        errno::ERR_INVAL
+    );
+
+    assert_eq!(
+        unsafe { cairn_mem_free_wx(CapId::INVALID.raw(), aligned, 1) },
+        errno::ERR_INVAL
+    );
+    assert_eq!(
+        unsafe { cairn_mem_free_wx(12, ptr::null_mut(), 1) },
+        errno::ERR_INVAL
+    );
+    assert_eq!(
+        unsafe { cairn_mem_free_wx(12, unaligned, 1) },
+        errno::ERR_INVAL
+    );
+    assert_eq!(
+        unsafe { cairn_mem_free_wx(12, aligned, 0) },
+        errno::ERR_INVAL
+    );
+
+    // W^X VA window is disjoint from PIE, heap, stack, and kernel VmaAllocator [4 GiB..32 GiB).
+    assert!(WX_JIT_VA_BASE >= 0x0000_0008_0000_0000);
+    assert!(WX_JIT_VA_LIMIT <= 0x0000_003F_FFFF_F000);
+    assert_eq!(WX_JIT_VA_BASE & 0xFFF, 0);
+
+    // WxState VA reservation leaves a 1-page unmapped guard between allocations and resets cleanly.
+    let mut wx = WxState::new();
+    let (s0, va0) = wx.reserve_va(3).unwrap();
+    assert_eq!(va0, WX_JIT_VA_BASE);
+    wx.insert(s0, va0, 3, 20);
+
+    let (s1, va1) = wx.reserve_va(2).unwrap();
+    assert_eq!(va1, WX_JIT_VA_BASE + (4 * PAGE_SIZE) as u64);
+    wx.insert(s1, va1, 2, 21);
+
+    assert!(wx.remove_by_cap(20).is_some());
+    assert!(wx.remove_by_cap(21).is_some());
+    let (_, va_reset) = wx.reserve_va(1).unwrap();
+    assert_eq!(va_reset, WX_JIT_VA_BASE);
+
+    // Verify exact SQE encodings for strict RW -> OP_MEM_UNMAP -> RX -> OP_CAP_REVOKE flow.
+    let alloc = sqe_mem_alloc(4, 101);
+    assert_eq!(alloc.opcode, opcode::OP_MEM_ALLOC);
+    assert_eq!(alloc.cap_or_grant, CapId::SELF_QUOTA.raw());
+    assert_eq!(alloc.args[0], 4);
+
+    let map_rw = sqe_mem_map(33, va0, cap_rights::READ | cap_rights::WRITE, 102);
+    assert_eq!(map_rw.opcode, opcode::OP_MEM_MAP);
+    assert_eq!(map_rw.cap_or_grant, 33);
+    assert_eq!(map_rw.args[0], CapId::SELF_DOMAIN.raw() as u64);
+    assert_eq!(map_rw.args[1], va0);
+    assert_eq!(map_rw.args[2], (cap_rights::READ | cap_rights::WRITE) as u64);
+    assert_eq!(map_rw.args[2] & (cap_rights::EXEC as u64), 0);
+
+    let unmap = sqe_mem_unmap(va0, (4 * PAGE_SIZE) as u64, 103);
+    assert_eq!(unmap.opcode, opcode::OP_MEM_UNMAP);
+    assert_eq!(unmap.cap_or_grant, CapId::SELF_DOMAIN.raw());
+    assert_eq!(unmap.args[0], va0);
+    assert_eq!(unmap.args[1], (4 * PAGE_SIZE) as u64);
+
+    let map_rx = sqe_mem_map(33, va0, cap_rights::READ | cap_rights::EXEC, 104);
+    assert_eq!(map_rx.opcode, opcode::OP_MEM_MAP);
+    assert_eq!(map_rx.cap_or_grant, 33);
+    assert_eq!(map_rx.args[1], va0);
+    assert_eq!(map_rx.args[2], (cap_rights::READ | cap_rights::EXEC) as u64);
+    assert_eq!(map_rx.args[2] & (cap_rights::WRITE as u64), 0);
+
+    let rev = sqe_cap_revoke(33, 105);
+    assert_eq!(rev.opcode, opcode::OP_CAP_REVOKE);
+    assert_eq!(rev.cap_or_grant, 33);
 }

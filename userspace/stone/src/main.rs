@@ -11,19 +11,29 @@ extern crate alloc;
 
 #[forbid(unsafe_code)]
 mod bundle;
+#[forbid(unsafe_code)]
+mod repo;
 
+use alloc::collections::{BTreeMap, BTreeSet};
+use core::cmp::Ordering as CmpOrdering;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use cairn::abi::errno;
 use cairn::prelude::*;
 use cairn::std::store::StoreObjectInfo;
-use cairn::std::{env, fs, net, random, store, sys, time};
+use cairn::std::{env, fs, io, net, random, store, sys, time};
 use cairn_crypto::{Sha256, ct_eq, ed25519_public_key, sha256};
 use cairn_std::elf::cairn_abi_layer;
 
 use bundle::{
     STONE_HEADER_LEN, STONE_MAGIC, StoneBundle, StoneManifest, abi_layer_to_u8, hex_decode_32,
     hex_encode, short_hex,
+};
+use repo::{
+    LoadedRepoIndex, PlannedInstall, REPO_INDEX_SCHEMA, REPOS_CONFIG_OBJ, REPOS_CONFIG_SCHEMA,
+    RepoConfig, StoneRepoIndex, best_candidates, compare_versions, contains_ignore_case,
+    encode_repo_configs, is_safe_rel_filename, parse_repo_configs, repo_index_obj_name,
+    resolve_install_plan,
 };
 
 const RESET: &str = "\x1b[0m";
@@ -65,9 +75,13 @@ fn run() -> Result<()> {
         "keygen" => cmd_keygen(rest),
         "key" => cmd_key(rest),
         "keys" => cmd_keys(rest),
+        "repo" => cmd_repo(rest),
+        "update" => cmd_update(rest),
+        "search" => cmd_search(rest),
         "fetch" => cmd_fetch(rest),
         "pack" => cmd_pack(rest),
-        "add" | "install" => cmd_add(rest),
+        "add" | "install" => cmd_install(rest),
+        "upgrade" => cmd_upgrade(rest),
         "ls" | "list" => cmd_ls(rest),
         "info" => cmd_info(rest),
         "verify" => cmd_verify(rest),
@@ -91,10 +105,20 @@ fn print_help() {
     println!("  stone key import <name> <64-hex-pub>    Import a trusted external publisher key");
     println!("  stone key revoke <name>                 Revoke a trusted publisher key");
     println!("  stone keys                              List trusted publisher public keys");
+    println!("  stone repo add <name> <url|path> [--pub <key>]");
+    println!("                                          Add HTTP(S) or /host|/ext4 package repo");
+    println!("  stone repo rm <name>                    Remove a configured repository");
+    println!("  stone repo list                         List configured repositories & cache state");
+    println!("  stone update [repo] [--insecure]        Sync & Ed25519-verify repo index.stone");
+    println!("  stone search [query]                    Search cached verified repo indexes");
+    println!("  stone install <pkg|file.stone> [--yes] [--seal] [--insecure]");
+    println!("                                          Install local bundle or resolve repo deps");
+    println!("  stone upgrade [pkg] [--yes] [--seal] [--insecure]");
+    println!("                                          Atomically upgrade installed stones");
     println!("  stone fetch <http|https://...> [name]   Download a .stone bundle into cairn-store");
     println!("  stone pack <name> <ver> <src> [out]     Pack & sign ELF/data into .stone bundle");
     println!("        [--key <k>] [--caps <c>] [--desc <d>] [--entry <e>] [--depends <a,b>]");
-    println!("  stone add|install <bundle> [--seal]     Verify, snapshot, install (seals versioned blob)");
+    println!("  stone add <bundle> [--seal]             Verify, snapshot, install a .stone bundle");
     println!("  stone ls|list [--all | --bundles]       List installed stones (or bundles)");
     println!("  stone info <name>                       Show metadata, tags, layer & signature");
     println!("  stone verify <bundle_or_name>           Verify SHA-256 + Ed25519 + sealed blob + trust");
@@ -730,6 +754,156 @@ fn split_http_response(raw: &[u8]) -> core::result::Result<(u16, String, Option<
 }
 
 #[forbid(unsafe_code)]
+fn http_get(raw_url: &str, insecure: bool, cmd_label: &str) -> Result<Vec<u8>> {
+    let url = parse_fetch_url(raw_url).map_err(|msg| {
+        Error::exit_with(
+            1,
+            format!("{BOLD_RED}{cmd_label}:{RESET} invalid URL '{raw_url}': {msg}"),
+        )
+    })?;
+
+    let default_port = if url.https { 443 } else { 80 };
+    let host_header = if url.port == default_port {
+        String::from(url.host)
+    } else {
+        format!("{}:{}", url.host, url.port)
+    };
+    let req = format!(
+        "GET {} HTTP/1.0\r\nHost: {host_header}\r\nUser-Agent: cairn-stone/0.1\r\nConnection: close\r\n\r\n",
+        url.path
+    );
+
+    let raw_resp = if url.https {
+        let mut tls = if insecure {
+            net::TlsStream::connect_insecure(url.host, url.port)
+        } else {
+            net::TlsStream::connect(url.host, url.port)
+        }
+        .map_err(|e| {
+            Error::exit_with(
+                1,
+                format!(
+                    "{BOLD_RED}{cmd_label}:{RESET} TLS connect to {}:{} failed ({e})",
+                    url.host, url.port
+                ),
+            )
+        })?;
+        tls.write_all(req.as_bytes()).map_err(|e| {
+            Error::exit_with(
+                1,
+                format!("{BOLD_RED}{cmd_label}:{RESET} HTTPS request send failed ({e})"),
+            )
+        })?;
+        let resp = read_all_http(|buf| tls.read(buf)).map_err(|e| {
+            Error::exit_with(
+                1,
+                format!("{BOLD_RED}{cmd_label}:{RESET} HTTPS read failed ({e})"),
+            )
+        })?;
+        let _ = tls.close();
+        resp
+    } else {
+        let ip = net::resolve(url.host).map_err(|e| {
+            Error::exit_with(
+                1,
+                format!(
+                    "{BOLD_RED}{cmd_label}:{RESET} DNS resolve '{}' failed ({e})",
+                    url.host
+                ),
+            )
+        })?;
+        let mut stream = net::TcpStream::connect(ip, url.port).map_err(|e| {
+            Error::exit_with(
+                1,
+                format!(
+                    "{BOLD_RED}{cmd_label}:{RESET} TCP connect to {ip}:{} failed ({e})",
+                    url.port
+                ),
+            )
+        })?;
+        stream.write_all(req.as_bytes()).map_err(|e| {
+            Error::exit_with(
+                1,
+                format!("{BOLD_RED}{cmd_label}:{RESET} HTTP request send failed ({e})"),
+            )
+        })?;
+        let resp = read_all_http(|buf| stream.read(buf)).map_err(|e| {
+            Error::exit_with(
+                1,
+                format!("{BOLD_RED}{cmd_label}:{RESET} HTTP read failed ({e})"),
+            )
+        })?;
+        let _ = stream.close();
+        resp
+    };
+
+    let (status_code, status_line, content_len, body) =
+        split_http_response(&raw_resp).map_err(|msg| {
+            Error::exit_with(1, format!("{BOLD_RED}{cmd_label}:{RESET} {msg}"))
+        })?;
+
+    if status_code != 200 {
+        return Err(Error::exit_with(
+            1,
+            format!("{BOLD_RED}{cmd_label}:{RESET} remote returned '{status_line}' for '{raw_url}'"),
+        ));
+    }
+
+    if let Some(expected) = content_len
+        && body.len() < expected
+    {
+        return Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}{cmd_label}:{RESET} truncated response (got {} of {expected} bytes)",
+                body.len()
+            ),
+        ));
+    }
+
+    Ok(body.to_vec())
+}
+
+#[forbid(unsafe_code)]
+fn fetch_from_repo(
+    repo: &RepoConfig,
+    rel_file: &str,
+    insecure: bool,
+    cmd_label: &str,
+) -> Result<Vec<u8>> {
+    if !is_safe_rel_filename(rel_file) {
+        return Err(Error::exit_with(
+            1,
+            format!("{BOLD_RED}{cmd_label}:{RESET} unsafe filename '{rel_file}' in repo '{}'", repo.name),
+        ));
+    }
+    let base = repo.source.trim_end_matches('/');
+    if repo.source.starts_with("http://") || repo.source.starts_with("https://") {
+        let full_url = format!("{base}/{rel_file}");
+        http_get(&full_url, insecure, cmd_label)
+    } else if repo.source.starts_with('/') {
+        let full_path = format!("{base}/{rel_file}");
+        fs::read(&full_path).map_err(|e| {
+            Error::exit_with(
+                1,
+                format!(
+                    "{BOLD_RED}{cmd_label}:{RESET} failed to read '{full_path}' from repo '{}' ({e})",
+                    repo.name
+                ),
+            )
+        })
+    } else {
+        Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}{cmd_label}:{RESET} unsupported repository source '{}' for repo '{}'",
+                repo.source, repo.name
+            ),
+        ))
+    }
+}
+
+#[forbid(unsafe_code)]
 fn cmd_fetch(args: &[String]) -> Result<()> {
     let mut insecure = false;
     let mut positional: Vec<&str> = Vec::new();
@@ -774,114 +948,17 @@ fn cmd_fetch(args: &[String]) -> Result<()> {
         }
     };
 
-    let default_port = if url.https { 443 } else { 80 };
-    let host_header = if url.port == default_port {
-        String::from(url.host)
-    } else {
-        format!("{}:{}", url.host, url.port)
-    };
-    let req = format!(
-        "GET {} HTTP/1.0\r\nHost: {host_header}\r\nUser-Agent: cairn-stone/0.1\r\nConnection: close\r\n\r\n",
-        url.path
-    );
-
-    let raw_resp = if url.https {
-        let mut tls = if insecure {
-            net::TlsStream::connect_insecure(url.host, url.port)
-        } else {
-            net::TlsStream::connect(url.host, url.port)
-        }
-        .map_err(|e| {
-            Error::exit_with(
-                1,
-                format!(
-                    "{BOLD_RED}stone fetch:{RESET} TLS connect to {}:{} failed ({e})",
-                    url.host, url.port
-                ),
-            )
-        })?;
-        tls.write_all(req.as_bytes()).map_err(|e| {
-            Error::exit_with(
-                1,
-                format!("{BOLD_RED}stone fetch:{RESET} HTTPS request send failed ({e})"),
-            )
-        })?;
-        let resp = read_all_http(|buf| tls.read(buf)).map_err(|e| {
-            Error::exit_with(
-                1,
-                format!("{BOLD_RED}stone fetch:{RESET} HTTPS read failed ({e})"),
-            )
-        })?;
-        let _ = tls.close();
-        resp
-    } else {
-        let ip = net::resolve(url.host).map_err(|e| {
-            Error::exit_with(
-                1,
-                format!(
-                    "{BOLD_RED}stone fetch:{RESET} DNS resolve '{}' failed ({e})",
-                    url.host
-                ),
-            )
-        })?;
-        let mut stream = net::TcpStream::connect(ip, url.port).map_err(|e| {
-            Error::exit_with(
-                1,
-                format!(
-                    "{BOLD_RED}stone fetch:{RESET} TCP connect to {ip}:{} failed ({e})",
-                    url.port
-                ),
-            )
-        })?;
-        stream.write_all(req.as_bytes()).map_err(|e| {
-            Error::exit_with(
-                1,
-                format!("{BOLD_RED}stone fetch:{RESET} HTTP request send failed ({e})"),
-            )
-        })?;
-        let resp = read_all_http(|buf| stream.read(buf)).map_err(|e| {
-            Error::exit_with(
-                1,
-                format!("{BOLD_RED}stone fetch:{RESET} HTTP read failed ({e})"),
-            )
-        })?;
-        let _ = stream.close();
-        resp
-    };
-
-    let (status_code, status_line, content_len, body) =
-        split_http_response(&raw_resp).map_err(|msg| {
-            Error::exit_with(1, format!("{BOLD_RED}stone fetch:{RESET} {msg}"))
-        })?;
-
-    if status_code != 200 {
-        return Err(Error::exit_with(
-            1,
-            format!("{BOLD_RED}stone fetch:{RESET} remote returned '{status_line}'"),
-        ));
-    }
-
-    if let Some(expected) = content_len
-        && body.len() < expected
-    {
-        return Err(Error::exit_with(
-            1,
-            format!(
-                "{BOLD_RED}stone fetch:{RESET} truncated response (got {} of {expected} bytes)",
-                body.len()
-            ),
-        ));
-    }
+    let body = http_get(raw_url, insecure, "stone fetch")?;
 
     let existed = find_store_obj(&out_name)?.is_some();
-    store::put(&out_name, body).map_err(|e| {
+    store::put(&out_name, &body).map_err(|e| {
         Error::exit_with(
             1,
             format!("{BOLD_RED}stone fetch:{RESET} failed to save '{out_name}' ({e})"),
         )
     })?;
 
-    if let Ok(parsed) = StoneBundle::parse(body) {
+    if let Ok(parsed) = StoneBundle::parse(&body) {
         let digest_hex = hex_encode(&parsed.sha256_digest);
         let pubkey_hex = hex_encode(&parsed.publisher_pubkey);
         set_tags(
@@ -1231,39 +1308,1078 @@ fn install_verified_bundle(
     Ok(())
 }
 
+// ============================================================================
+// Repository Management, Sync, Search, Dependency Install & Atomic Upgrade
+// ============================================================================
+
 #[forbid(unsafe_code)]
-fn cmd_add(args: &[String]) -> Result<()> {
-    let mut bundle_arg: Option<&str> = None;
+fn load_repo_configs() -> Result<Vec<RepoConfig>> {
+    if find_store_obj(REPOS_CONFIG_OBJ)?.is_none() {
+        return Ok(Vec::new());
+    }
+    let text = store::get_string(REPOS_CONFIG_OBJ).map_err(|e| {
+        Error::exit_with(
+            1,
+            format!("{BOLD_RED}stone:{RESET} failed to read '{REPOS_CONFIG_OBJ}' ({e})"),
+        )
+    })?;
+    parse_repo_configs(&text).map_err(|msg| {
+        Error::exit_with(
+            1,
+            format!("{BOLD_RED}stone:{RESET} corrupted '{REPOS_CONFIG_OBJ}' config: {msg}"),
+        )
+    })
+}
+
+#[forbid(unsafe_code)]
+fn save_repo_configs(repos: &[RepoConfig]) -> Result<()> {
+    let encoded = encode_repo_configs(repos);
+    let existed = find_store_obj(REPOS_CONFIG_OBJ)?.is_some();
+    store::put(REPOS_CONFIG_OBJ, encoded.as_bytes()).map_err(|e| {
+        Error::exit_with(
+            1,
+            format!("{BOLD_RED}stone:{RESET} failed to write '{REPOS_CONFIG_OBJ}' ({e})"),
+        )
+    })?;
+    set_tags(
+        REPOS_CONFIG_OBJ,
+        &[
+            ("owner", "stone"),
+            ("kind", "config"),
+            ("role", "stone-repos"),
+            ("schema", REPOS_CONFIG_SCHEMA),
+        ],
+        existed,
+    )?;
+    Ok(())
+}
+
+#[forbid(unsafe_code)]
+fn allowed_pubkeys_for_repo(
+    repo: &RepoConfig,
+    trusted: &[TrustedKey],
+    cmd_label: &str,
+) -> Result<Vec<[u8; 32]>> {
+    if let Some(ref key_name) = repo.pub_key {
+        let Some(found) = trusted.iter().find(|k| k.label == *key_name) else {
+            return Err(Error::exit_with(
+                1,
+                format!(
+                    "{BOLD_RED}{cmd_label}:{RESET} trusted key '{key_name}' for repo '{}' not found or revoked (run 'stone key import {key_name} <64-hex-pub>')",
+                    repo.name
+                ),
+            ));
+        };
+        Ok(vec![found.pubkey])
+    } else {
+        Ok(trusted.iter().map(|k| k.pubkey).collect())
+    }
+}
+
+#[forbid(unsafe_code)]
+fn load_verified_cached_indexes(trusted: &[TrustedKey]) -> Result<Vec<LoadedRepoIndex>> {
+    let repos = load_repo_configs()?;
+    let mut loaded = Vec::new();
+    for repo in repos {
+        let obj_name = repo_index_obj_name(&repo.name);
+        let Ok(raw_bytes) = store::get(&obj_name) else {
+            continue;
+        };
+        let Ok(text) = core::str::from_utf8(&raw_bytes) else {
+            println!(
+                "{YELLOW}stone:{RESET} skipping non-UTF-8 cached index '{obj_name}' (re-run 'stone update {}')",
+                repo.name
+            );
+            continue;
+        };
+        let Ok(index) = StoneRepoIndex::parse(text) else {
+            println!(
+                "{YELLOW}stone:{RESET} skipping malformed cached index '{obj_name}' (re-run 'stone update {}')",
+                repo.name
+            );
+            continue;
+        };
+        let Ok(allowed) = allowed_pubkeys_for_repo(&repo, trusted, "stone") else {
+            println!(
+                "{YELLOW}stone:{RESET} skipping cached index '{}' (pinned key not trusted/revoked)",
+                repo.name
+            );
+            continue;
+        };
+        if index.verify(&allowed).is_err() {
+            println!(
+                "{YELLOW}stone:{RESET} skipping cached index '{}' (signature/trust check failed)",
+                repo.name
+            );
+            continue;
+        }
+        loaded.push(LoadedRepoIndex { repo, index });
+    }
+    Ok(loaded)
+}
+
+#[forbid(unsafe_code)]
+fn load_installed_packages() -> Result<BTreeMap<String, String>> {
+    let objs = store::query(Some("kind=bin"))?;
+    let mut map = BTreeMap::new();
+    for obj in &objs {
+        let pkg = tag_val(obj, "pkg").unwrap_or(obj.name.as_str());
+        let ver = tag_val(obj, "version").unwrap_or("0.0.0");
+        map.insert(String::from(pkg), String::from(ver));
+    }
+    Ok(map)
+}
+
+#[forbid(unsafe_code)]
+fn confirm_proceed(prompt: &str, assume_yes: bool) -> Result<bool> {
+    if assume_yes || !env::is_interactive() {
+        return Ok(true);
+    }
+    print!("{BOLD_WHITE}{prompt} [Y/n]{RESET} ");
+    io::flush();
+
+    let mut line = String::new();
+    let mut buf = [0u8; 32];
+    loop {
+        if let Ok(n) = io::read_stdin(&mut buf)
+            && n > 0
+        {
+            for &b in &buf[..n] {
+                match b {
+                    0x03 => {
+                        println!("^C");
+                        return Ok(false);
+                    }
+                    b'\r' | b'\n' => {
+                        println!();
+                        let trimmed = line.trim();
+                        return Ok(trimmed.is_empty()
+                            || trimmed.eq_ignore_ascii_case("y")
+                            || trimmed.eq_ignore_ascii_case("yes"));
+                    }
+                    0x08 | 0x7f => {
+                        if line.pop().is_some() {
+                            print!("\x08 \x08");
+                            io::flush();
+                        }
+                    }
+                    b' '..=b'~' => {
+                        if line.len() < 16 {
+                            line.push(b as char);
+                            print!("{}", b as char);
+                            io::flush();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        time::sleep_ms(10);
+    }
+}
+
+#[forbid(unsafe_code)]
+fn cmd_repo(args: &[String]) -> Result<()> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(Error::exit_with(
+            1,
+            "usage: stone repo <add <name> <url_or_path> [--pub <key>] | rm <name> | list>",
+        ));
+    };
+    let rest = &args[1..];
+    match sub {
+        "add" => cmd_repo_add(rest),
+        "rm" | "remove" | "del" | "delete" => cmd_repo_rm(rest),
+        "list" | "ls" => cmd_repo_list(rest),
+        other => Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}stone repo:{RESET} unknown subcommand '{other}' (expected add, rm, or list)"
+            ),
+        )),
+    }
+}
+
+#[forbid(unsafe_code)]
+fn cmd_repo_add(args: &[String]) -> Result<()> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut pub_key: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pub" | "--pubkey" => {
+                i += 1;
+                let key = args
+                    .get(i)
+                    .map(String::as_str)
+                    .ok_or_else(|| Error::exit_with(1, "stone repo add: --pub requires a key name"))?;
+                validate_ident("key name", key)?;
+                pub_key = Some(String::from(key));
+            }
+            other if other.starts_with('-') => {
+                return Err(Error::exit_with(
+                    1,
+                    format!("{BOLD_RED}stone repo add:{RESET} unknown option '{other}'"),
+                ));
+            }
+            other => positional.push(other),
+        }
+        i += 1;
+    }
+
+    if positional.len() != 2 {
+        return Err(Error::exit_with(
+            1,
+            "usage: stone repo add <name> <url_or_path> [--pub <key_name>]",
+        ));
+    }
+
+    let name = positional[0];
+    let raw_source = positional[1];
+    validate_ident("repo name", name)?;
+
+    if !(raw_source.starts_with("http://")
+        || raw_source.starts_with("https://")
+        || raw_source.starts_with('/'))
+    {
+        return Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}stone repo add:{RESET} source '{raw_source}' must start with http://, https://, or /"
+            ),
+        ));
+    }
+    if raw_source.contains('\t') || raw_source.contains('\n') || raw_source.contains('\r') {
+        return Err(Error::exit_with(
+            1,
+            format!("{BOLD_RED}stone repo add:{RESET} source contains invalid control characters"),
+        ));
+    }
+    if raw_source.starts_with("http://") || raw_source.starts_with("https://") {
+        let _ = parse_fetch_url(raw_source).map_err(|msg| {
+            Error::exit_with(
+                1,
+                format!("{BOLD_RED}stone repo add:{RESET} invalid URL '{raw_source}': {msg}"),
+            )
+        })?;
+    }
+
+    let source = if raw_source.len() > 1 {
+        String::from(raw_source.trim_end_matches('/'))
+    } else {
+        String::from(raw_source)
+    };
+
+    let mut repos = load_repo_configs()?;
+    let mut updated = false;
+    for r in &mut repos {
+        if r.name == name {
+            r.source = source.clone();
+            r.pub_key = pub_key.clone();
+            updated = true;
+            break;
+        }
+    }
+    if !updated {
+        repos.push(RepoConfig {
+            name: String::from(name),
+            source: source.clone(),
+            pub_key: pub_key.clone(),
+        });
+    }
+    save_repo_configs(&repos)?;
+
+    let action = if updated { "updated" } else { "added" };
+    let key_display = pub_key.as_deref().unwrap_or("any trusted");
+    println!(
+        "{BOLD_GREEN}stone repo add:{RESET} {action} repo '{BOLD_CYAN}{name}{RESET}' -> {source} (key: {key_display})"
+    );
+
+    if let Some(ref key_name) = pub_key {
+        let trusted = load_trusted_keys().unwrap_or_default();
+        if !trusted.iter().any(|k| k.label == *key_name) {
+            println!(
+                "  {YELLOW}note:{RESET} key '{key_name}' is not in trusted keys yet — run 'stone key import {key_name} <64-hex-pub>' before 'stone update {name}'"
+            );
+        }
+    }
+    println!("  next: run 'stone update {name}' to fetch and verify index.stone");
+    Ok(())
+}
+
+#[forbid(unsafe_code)]
+fn cmd_repo_rm(args: &[String]) -> Result<()> {
+    if args.len() != 1 {
+        return Err(Error::exit_with(1, "usage: stone repo rm <name>"));
+    }
+    let name = args[0].as_str();
+    validate_ident("repo name", name)?;
+
+    let mut repos = load_repo_configs()?;
+    let before = repos.len();
+    repos.retain(|r| r.name != name);
+    if repos.len() == before {
+        return Err(Error::exit_with(
+            1,
+            format!("{BOLD_RED}stone repo rm:{RESET} repository '{name}' not found"),
+        ));
+    }
+    save_repo_configs(&repos)?;
+
+    let idx_obj = repo_index_obj_name(name);
+    if let Ok(Some(obj)) = find_store_obj(&idx_obj)
+        && !obj.sealed
+    {
+        let _ = store::delete(&idx_obj);
+    }
+
+    println!(
+        "{BOLD_GREEN}stone repo rm:{RESET} removed repository '{BOLD_WHITE}{name}{RESET}' and cached index"
+    );
+    Ok(())
+}
+
+#[forbid(unsafe_code)]
+fn cmd_repo_list(args: &[String]) -> Result<()> {
+    if !args.is_empty() {
+        return Err(Error::exit_with(1, "usage: stone repo list"));
+    }
+    let repos = load_repo_configs()?;
+    let trusted = load_trusted_keys().unwrap_or_default();
+
+    println!(
+        "{BOLD_WHITE}{:<14} {:<30} {:<12} {:<9} {}{RESET}",
+        "NAME", "SOURCE", "KEY", "ARCH", "CACHE"
+    );
+    if repos.is_empty() {
+        println!(
+            "  {DIM_GRAY}(no repositories configured — run 'stone repo add <name> <url_or_path>'){RESET}"
+        );
+        return Ok(());
+    }
+
+    for r in &repos {
+        let key_col = r.pub_key.as_deref().unwrap_or("*");
+        let idx_obj = repo_index_obj_name(&r.name);
+        let (arch_col, cache_col) = match store::get(&idx_obj) {
+            Ok(bytes) => match core::str::from_utf8(&bytes).ok().and_then(|s| StoneRepoIndex::parse(s).ok()) {
+                Some(idx) => {
+                    let verified = allowed_pubkeys_for_repo(r, &trusted, "stone")
+                        .ok()
+                        .map(|allowed| idx.verify(&allowed).is_ok())
+                        .unwrap_or(false);
+                    if verified {
+                        (
+                            idx.arch,
+                            format!("{BOLD_GREEN}{} pkg(s){RESET}", idx.entries.len()),
+                        )
+                    } else {
+                        (idx.arch, format!("{BOLD_RED}untrusted{RESET}"))
+                    }
+                }
+                None => (String::from("-"), format!("{BOLD_RED}corrupt{RESET}")),
+            },
+            Err(_) => (String::from("-"), format!("{DIM_GRAY}not synced{RESET}")),
+        };
+        println!(
+            "{BOLD_CYAN}{:<14}{RESET} {:<30} {:<12} {:<9} {}",
+            r.name, r.source, key_col, arch_col, cache_col
+        );
+    }
+    Ok(())
+}
+
+#[forbid(unsafe_code)]
+fn cmd_update(args: &[String]) -> Result<()> {
+    let mut insecure = false;
+    let mut target_repo: Option<&str> = None;
+
+    for arg in args {
+        match arg.as_str() {
+            "--insecure" | "-k" => insecure = true,
+            other if other.starts_with('-') => {
+                return Err(Error::exit_with(
+                    1,
+                    format!("{BOLD_RED}stone update:{RESET} unknown option '{other}'"),
+                ));
+            }
+            other => {
+                if target_repo.is_some() {
+                    return Err(Error::exit_with(
+                        1,
+                        "usage: stone update [repo] [--insecure]",
+                    ));
+                }
+                target_repo = Some(other);
+            }
+        }
+    }
+
+    let repos = load_repo_configs()?;
+    if repos.is_empty() {
+        return Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}stone update:{RESET} no repositories configured (run 'stone repo add <name> <url_or_path>')"
+            ),
+        ));
+    }
+
+    let selected: Vec<&RepoConfig> = if let Some(name) = target_repo {
+        match repos.iter().find(|r| r.name == name) {
+            Some(r) => vec![r],
+            None => {
+                return Err(Error::exit_with(
+                    1,
+                    format!("{BOLD_RED}stone update:{RESET} repository '{name}' not found"),
+                ));
+            }
+        }
+    } else {
+        repos.iter().collect()
+    };
+
+    let trusted = load_trusted_keys()?;
+    if trusted.is_empty() {
+        return Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}stone update:{RESET} no trusted keys in cairn-store; run 'stone key import <name> <64-hex-pub>' or 'stone keygen'"
+            ),
+        ));
+    }
+
+    let mut synced = 0usize;
+    let mut failures = 0usize;
+    for r in selected {
+        let allowed = match allowed_pubkeys_for_repo(r, &trusted, "stone update") {
+            Ok(keys) => keys,
+            Err(e) => {
+                println!("{e}");
+                failures += 1;
+                continue;
+            }
+        };
+
+        let raw = match fetch_from_repo(r, "index.stone", insecure, "stone update") {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                println!("{e}");
+                failures += 1;
+                continue;
+            }
+        };
+
+        let Ok(text) = core::str::from_utf8(&raw) else {
+            println!(
+                "{BOLD_RED}stone update:{RESET} repo '{}' index.stone is not valid UTF-8",
+                r.name
+            );
+            failures += 1;
+            continue;
+        };
+
+        let index = match StoneRepoIndex::parse(text) {
+            Ok(idx) => idx,
+            Err(msg) => {
+                println!(
+                    "{BOLD_RED}stone update:{RESET} repo '{}' invalid index.stone: {msg}",
+                    r.name
+                );
+                failures += 1;
+                continue;
+            }
+        };
+
+        if let Err(msg) = index.verify(&allowed) {
+            println!(
+                "{BOLD_RED}stone update:{RESET} repo '{}' cryptographic verification FAILED: {msg}",
+                r.name
+            );
+            failures += 1;
+            continue;
+        }
+
+        let signer_hex = hex_encode(&index.signer_pubkey);
+        let signer_label =
+            find_trusted_key_name(&trusted, &index.signer_pubkey).unwrap_or("trusted");
+        let idx_obj = repo_index_obj_name(&r.name);
+        let existed = find_store_obj(&idx_obj)?.is_some();
+
+        store::put(&idx_obj, &raw).map_err(|e| {
+            Error::exit_with(
+                1,
+                format!(
+                    "{BOLD_RED}stone update:{RESET} failed to cache index '{idx_obj}' ({e})"
+                ),
+            )
+        })?;
+        set_tags(
+            &idx_obj,
+            &[
+                ("owner", "stone"),
+                ("kind", "data"),
+                ("role", "repo-index"),
+                ("repo", &r.name),
+                ("arch", &index.arch),
+                ("signer", &signer_hex),
+                ("schema", REPO_INDEX_SCHEMA),
+            ],
+            existed,
+        )?;
+
+        println!(
+            "{BOLD_GREEN}stone update:{RESET} synced '{BOLD_CYAN}{}{RESET}' ({}, {} pkg(s), Ed25519 OK via '{signer_label}') -> {idx_obj}",
+            r.name,
+            index.arch,
+            index.entries.len()
+        );
+        synced += 1;
+    }
+
+    if failures > 0 {
+        return Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}stone update:{RESET} {failures} repository sync(s) failed ({synced} succeeded)"
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
+#[forbid(unsafe_code)]
+fn cmd_search(args: &[String]) -> Result<()> {
+    if args.len() > 1 {
+        return Err(Error::exit_with(1, "usage: stone search [query]"));
+    }
+    let query_str = args.first().map(String::as_str).unwrap_or("");
+    let trusted = load_trusted_keys().unwrap_or_default();
+    let loaded = load_verified_cached_indexes(&trusted)?;
+
+    if loaded.is_empty() {
+        println!(
+            "{YELLOW}stone search:{RESET} no synced verified repository indexes (run 'stone repo add ...' and 'stone update')"
+        );
+        return Ok(());
+    }
+
+    let installed = load_installed_packages()?;
+
+    println!(
+        "{BOLD_WHITE}{:<12} {:<16} {:<10} {:<8} {:>7}  {:<22} {}{RESET}",
+        "REPO", "PACKAGE", "VERSION", "ARCH", "SIZE", "STATUS", "DESCRIPTION"
+    );
+
+    let mut matches = 0usize;
+    for lr in &loaded {
+        for entry in &lr.index.entries {
+            if !query_str.is_empty()
+                && !contains_ignore_case(&entry.pkg, query_str)
+                && !contains_ignore_case(&entry.desc, query_str)
+            {
+                continue;
+            }
+            matches += 1;
+            let status = match installed.get(&entry.pkg) {
+                Some(inst_ver) => {
+                    let label = format!("[installed v{inst_ver}]");
+                    if compare_versions(&entry.version, inst_ver) == CmpOrdering::Greater {
+                        format!("{YELLOW}{label:<22}{RESET}")
+                    } else {
+                        format!("{BOLD_GREEN}{label:<22}{RESET}")
+                    }
+                }
+                None => format!("{DIM_GRAY}{:<22}{RESET}", "available"),
+            };
+            let desc = if entry.desc.is_empty() {
+                "-"
+            } else {
+                entry.desc.as_str()
+            };
+            println!(
+                "{DIM_GRAY}{:<12}{RESET} {BOLD_CYAN}{:<16}{RESET} {:<10} {:<8} {:>7}  {} {}",
+                lr.repo.name,
+                entry.pkg,
+                entry.version,
+                entry.arch,
+                format_human_size(entry.size),
+                status,
+                desc
+            );
+        }
+    }
+
+    if matches == 0 {
+        println!(
+            "  {DIM_GRAY}(no packages matching '{query_str}'){RESET}"
+        );
+    }
+    Ok(())
+}
+
+#[forbid(unsafe_code)]
+fn is_store_bundle_object(name: &str) -> Result<bool> {
+    let Some(obj) = find_store_obj(name)? else {
+        return Ok(false);
+    };
+    if tag_val(&obj, "role") == Some("bundle") {
+        return Ok(true);
+    }
+    if let Ok(raw) = store::get(name)
+        && raw.starts_with(&STONE_MAGIC)
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[forbid(unsafe_code)]
+fn cmd_install(args: &[String]) -> Result<()> {
+    let mut target_arg: Option<&str> = None;
     let mut seal_active = false;
+    let mut assume_yes = false;
+    let mut insecure = false;
 
     for arg in args {
         match arg.as_str() {
             "--seal" => seal_active = true,
             "--no-seal" => seal_active = false,
-            other if other.starts_with("--") => {
+            "--yes" | "-y" => assume_yes = true,
+            "--insecure" | "-k" => insecure = true,
+            other if other.starts_with('-') => {
                 return Err(Error::exit_with(
                     1,
-                    format!("{BOLD_RED}stone add:{RESET} unknown option '{other}'"),
+                    format!("{BOLD_RED}stone install:{RESET} unknown option '{other}'"),
                 ));
             }
             other => {
-                if bundle_arg.is_some() {
+                if target_arg.is_some() {
                     return Err(Error::exit_with(
                         1,
-                        "usage: stone add <bundle_name> [--seal]",
+                        "usage: stone install <pkg_or_file.stone> [--yes] [--seal] [--insecure]",
                     ));
                 }
-                bundle_arg = Some(other);
+                target_arg = Some(other);
             }
         }
     }
 
-    let Some(bundle_name) = bundle_arg else {
+    let Some(target) = target_arg else {
         return Err(Error::exit_with(
             1,
-            "usage: stone add <bundle_name> [--seal]",
+            "usage: stone install <pkg_or_file.stone> [--yes] [--seal] [--insecure]",
         ));
     };
+
+    if target.ends_with(".stone") || target.starts_with('/') || is_store_bundle_object(target)? {
+        return install_direct_bundle(target, seal_active);
+    }
+
+    install_from_repo(target, assume_yes, seal_active, insecure)
+}
+
+struct AppliedSummary {
+    pkg: String,
+    previous_version: Option<String>,
+    version: String,
+    layer: String,
+    payload_size: u64,
+    signer_label: String,
+}
+
+#[forbid(unsafe_code)]
+fn apply_planned_installs(
+    plan: &[PlannedInstall],
+    trusted: &[TrustedKey],
+    seal_active: bool,
+    insecure: bool,
+    cmd_label: &str,
+) -> Result<Vec<AppliedSummary>> {
+    let trusted_pubkeys: Vec<[u8; 32]> = trusted.iter().map(|k| k.pubkey).collect();
+    let mut installed_now: BTreeSet<String> = load_installed_packages()?.into_keys().collect();
+    let mut summaries = Vec::with_capacity(plan.len());
+
+    for item in plan {
+        let entry = &item.candidate.entry;
+        let repo = &item.candidate.repo;
+
+        let raw = fetch_from_repo(repo, &entry.file, insecure, cmd_label)?;
+        if raw.len() as u64 != entry.size {
+            return Err(Error::exit_with(
+                1,
+                format!(
+                    "size mismatch for '{}' from repo '{}' (expected {} bytes, got {})",
+                    entry.file,
+                    repo.name,
+                    entry.size,
+                    raw.len()
+                ),
+            ));
+        }
+
+        let file_digest = sha256(&raw);
+        if !ct_eq(&file_digest, &entry.sha256) {
+            return Err(Error::exit_with(
+                1,
+                format!(
+                    "SHA-256 mismatch for '{}' from repo '{}' against signed index",
+                    entry.file, repo.name
+                ),
+            ));
+        }
+
+        let bundle = StoneBundle::parse(&raw).map_err(|msg| {
+            Error::exit_with(1, format!("invalid STN1 bundle '{}': {msg}", entry.file))
+        })?;
+
+        if bundle.manifest.name != entry.pkg || bundle.manifest.version != entry.version {
+            return Err(Error::exit_with(
+                1,
+                format!(
+                    "bundle manifest ({} v{}) disagrees with signed index ({} v{})",
+                    bundle.manifest.name, bundle.manifest.version, entry.pkg, entry.version
+                ),
+            ));
+        }
+
+        validate_ident("package name", &bundle.manifest.name)?;
+        validate_ident("version", &bundle.manifest.version)?;
+
+        if let Err(msg) = bundle.verify(&trusted_pubkeys) {
+            return Err(Error::exit_with(
+                1,
+                format!(
+                    "cryptographic verification FAILED for '{}' v{}: {msg}",
+                    entry.pkg, entry.version
+                ),
+            ));
+        }
+
+        for dep in &bundle.manifest.depends {
+            if !installed_now.contains(dep) && find_store_obj(dep)?.is_none() {
+                return Err(Error::exit_with(
+                    1,
+                    format!(
+                        "unsatisfied dependency '{dep}' declared in bundle '{}' v{}",
+                        bundle.manifest.name, bundle.manifest.version
+                    ),
+                ));
+            }
+        }
+
+        let pkg_name = &bundle.manifest.name;
+        let blob_obj = blob_obj_name(pkg_name, &bundle.manifest.version);
+        let meta_obj = meta_obj_name(pkg_name);
+        let digest_hex = hex_encode(&bundle.sha256_digest);
+        let pubkey_hex = hex_encode(&bundle.publisher_pubkey);
+
+        install_verified_bundle(
+            &raw,
+            &bundle,
+            &blob_obj,
+            pkg_name,
+            &meta_obj,
+            &digest_hex,
+            &pubkey_hex,
+            seal_active,
+        )?;
+
+        installed_now.insert(pkg_name.clone());
+        let signer_label =
+            find_trusted_key_name(trusted, &bundle.publisher_pubkey).unwrap_or("trusted");
+        summaries.push(AppliedSummary {
+            pkg: pkg_name.clone(),
+            previous_version: item.previous_version.clone(),
+            version: bundle.manifest.version.clone(),
+            layer: String::from(bundle.layer_str()),
+            payload_size: bundle.payload.len() as u64,
+            signer_label: String::from(signer_label),
+        });
+    }
+
+    Ok(summaries)
+}
+
+#[forbid(unsafe_code)]
+fn execute_atomic_plan(
+    cmd_label: &str,
+    snap_base: &str,
+    plan: &[PlannedInstall],
+    trusted: &[TrustedKey],
+    seal_active: bool,
+    insecure: bool,
+) -> Result<()> {
+    let snap_label = create_unique_snapshot(snap_base).map_err(|e| {
+        Error::exit_with(
+            1,
+            format!("{BOLD_RED}{cmd_label}:{RESET} failed to create CoW snapshot '{snap_base}' ({e})"),
+        )
+    })?;
+
+    match apply_planned_installs(plan, trusted, seal_active, insecure, cmd_label) {
+        Ok(summaries) => {
+            println!(
+                "{BOLD_GREEN}{cmd_label}:{RESET} committed {} package(s) atomically (snapshot: '{BOLD_CYAN}{snap_label}{RESET}')",
+                summaries.len()
+            );
+            for s in &summaries {
+                let ver_change = match &s.previous_version {
+                    Some(old) => format!("v{old} -> {BOLD_GREEN}v{}{RESET}", s.version),
+                    None => format!("{BOLD_GREEN}v{}{RESET}", s.version),
+                };
+                println!(
+                    "  {BOLD_CYAN}{:<16}{RESET} {} ({}, {}, Ed25519 OK via '{}')",
+                    s.pkg,
+                    ver_change,
+                    s.layer,
+                    format_human_size(s.payload_size),
+                    s.signer_label
+                );
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let rb_note = match store::rollback(&snap_label) {
+                Ok(()) => format!("atomically rolled back cairn-store to '{snap_label}'"),
+                Err(rb_err) => format!("rollback to '{snap_label}' failed ({rb_err})"),
+            };
+            Err(Error::exit_with(
+                1,
+                format!("{BOLD_RED}{cmd_label}:{RESET} transaction failed ({err}); {rb_note}"),
+            ))
+        }
+    }
+}
+
+#[forbid(unsafe_code)]
+fn install_from_repo(
+    pkg_name: &str,
+    assume_yes: bool,
+    seal_active: bool,
+    insecure: bool,
+) -> Result<()> {
+    validate_ident("package name", pkg_name)?;
+
+    let trusted = load_trusted_keys()?;
+    if trusted.is_empty() {
+        return Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}stone install:{RESET} no trusted keys in cairn-store; run 'stone key import <name> <64-hex-pub>' or 'stone keygen'"
+            ),
+        ));
+    }
+
+    let loaded = load_verified_cached_indexes(&trusted)?;
+    if loaded.is_empty() {
+        return Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}stone install:{RESET} '{pkg_name}' is not a local bundle and no verified repo indexes are cached (run 'stone repo add ...' and 'stone update')"
+            ),
+        ));
+    }
+
+    let candidates = best_candidates(&loaded, current_arch());
+    let installed = load_installed_packages()?;
+
+    let plan = resolve_install_plan(&[pkg_name], &candidates, &installed).map_err(|msg| {
+        Error::exit_with(1, format!("{BOLD_RED}stone install:{RESET} {msg}"))
+    })?;
+
+    if plan.is_empty() {
+        let cur = installed
+            .get(pkg_name)
+            .map(String::as_str)
+            .unwrap_or("unknown");
+        println!(
+            "{BOLD_GREEN}stone install:{RESET} '{BOLD_CYAN}{pkg_name}{RESET}' v{cur} is already up to date"
+        );
+        return Ok(());
+    }
+
+    let total_bytes: u64 = plan.iter().map(|p| p.candidate.entry.size).sum();
+    println!(
+        "{BOLD_WHITE}Install plan ({} package(s), {}):{RESET}",
+        plan.len(),
+        format_human_size(total_bytes)
+    );
+    for (idx, item) in plan.iter().enumerate() {
+        let role = if item.is_dependency { "dep" } else { "req" };
+        let ver_str = match &item.previous_version {
+            Some(old) => format!("v{old} -> v{}", item.candidate.entry.version),
+            None => format!("v{}", item.candidate.entry.version),
+        };
+        println!(
+            "  {}. {BOLD_CYAN}{:<16}{RESET} {:<18} {:>7}  [{role}] from {}",
+            idx + 1,
+            item.candidate.entry.pkg,
+            ver_str,
+            format_human_size(item.candidate.entry.size),
+            item.candidate.repo.name
+        );
+    }
+
+    if !confirm_proceed("Proceed with install?", assume_yes)? {
+        println!("{YELLOW}stone install:{RESET} aborted");
+        return Ok(());
+    }
+
+    let snap_base = format!("pre-stone-{pkg_name}");
+    execute_atomic_plan(
+        "stone install",
+        &snap_base,
+        &plan,
+        &trusted,
+        seal_active,
+        insecure,
+    )
+}
+
+#[forbid(unsafe_code)]
+fn cmd_upgrade(args: &[String]) -> Result<()> {
+    let mut target_pkg: Option<&str> = None;
+    let mut assume_yes = false;
+    let mut seal_active = false;
+    let mut insecure = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--yes" | "-y" => assume_yes = true,
+            "--seal" => seal_active = true,
+            "--no-seal" => seal_active = false,
+            "--insecure" | "-k" => insecure = true,
+            other if other.starts_with('-') => {
+                return Err(Error::exit_with(
+                    1,
+                    format!("{BOLD_RED}stone upgrade:{RESET} unknown option '{other}'"),
+                ));
+            }
+            other => {
+                if target_pkg.is_some() {
+                    return Err(Error::exit_with(
+                        1,
+                        "usage: stone upgrade [pkg] [--yes] [--seal] [--insecure]",
+                    ));
+                }
+                target_pkg = Some(other);
+            }
+        }
+    }
+
+    let trusted = load_trusted_keys()?;
+    if trusted.is_empty() {
+        return Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}stone upgrade:{RESET} no trusted keys in cairn-store; run 'stone key import <name> <64-hex-pub>' or 'stone keygen'"
+            ),
+        ));
+    }
+
+    let loaded = load_verified_cached_indexes(&trusted)?;
+    if loaded.is_empty() {
+        return Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}stone upgrade:{RESET} no synced verified repository indexes (run 'stone update')"
+            ),
+        ));
+    }
+
+    let installed = load_installed_packages()?;
+    if installed.is_empty() {
+        println!("{YELLOW}stone upgrade:{RESET} no installed stones to upgrade");
+        return Ok(());
+    }
+
+    let candidates = best_candidates(&loaded, current_arch());
+    let mut upgrade_roots: Vec<String> = Vec::new();
+
+    if let Some(pkg) = target_pkg {
+        validate_ident("package name", pkg)?;
+        let Some(cur_ver) = installed.get(pkg) else {
+            return Err(Error::exit_with(
+                1,
+                format!("{BOLD_RED}stone upgrade:{RESET} package '{pkg}' is not installed"),
+            ));
+        };
+        if let Some(cand) = candidates.get(pkg)
+            && compare_versions(&cand.entry.version, cur_ver) == CmpOrdering::Greater
+        {
+            upgrade_roots.push(String::from(pkg));
+        } else {
+            println!(
+                "{BOLD_GREEN}stone upgrade:{RESET} '{BOLD_CYAN}{pkg}{RESET}' v{cur_ver} is already up to date"
+            );
+            return Ok(());
+        }
+    } else {
+        for (pkg, cur_ver) in &installed {
+            if let Some(cand) = candidates.get(pkg)
+                && compare_versions(&cand.entry.version, cur_ver) == CmpOrdering::Greater
+            {
+                upgrade_roots.push(pkg.clone());
+            }
+        }
+    }
+
+    if upgrade_roots.is_empty() {
+        println!("{BOLD_GREEN}stone upgrade:{RESET} all installed stones are up to date");
+        return Ok(());
+    }
+
+    let root_refs: Vec<&str> = upgrade_roots.iter().map(String::as_str).collect();
+    let plan = resolve_install_plan(&root_refs, &candidates, &installed).map_err(|msg| {
+        Error::exit_with(1, format!("{BOLD_RED}stone upgrade:{RESET} {msg}"))
+    })?;
+
+    if plan.is_empty() {
+        println!("{BOLD_GREEN}stone upgrade:{RESET} all installed stones are up to date");
+        return Ok(());
+    }
+
+    let total_bytes: u64 = plan.iter().map(|p| p.candidate.entry.size).sum();
+    println!(
+        "{BOLD_WHITE}Upgrade plan ({} package(s), {}):{RESET}",
+        plan.len(),
+        format_human_size(total_bytes)
+    );
+    for (idx, item) in plan.iter().enumerate() {
+        let change = match &item.previous_version {
+            Some(old) => format!("v{old} -> {BOLD_GREEN}v{}{RESET}", item.candidate.entry.version),
+            None => format!("{YELLOW}(new dep){RESET} v{}", item.candidate.entry.version),
+        };
+        println!(
+            "  {}. {BOLD_CYAN}{:<16}{RESET} {} ({:>7}, repo: {})",
+            idx + 1,
+            item.candidate.entry.pkg,
+            change,
+            format_human_size(item.candidate.entry.size),
+            item.candidate.repo.name
+        );
+    }
+
+    if !confirm_proceed("Proceed with upgrade?", assume_yes)? {
+        println!("{YELLOW}stone upgrade:{RESET} aborted");
+        return Ok(());
+    }
+
+    execute_atomic_plan(
+        "stone upgrade",
+        "pre-stone-upgrade",
+        &plan,
+        &trusted,
+        seal_active,
+        insecure,
+    )
+}
+
+#[forbid(unsafe_code)]
+fn install_direct_bundle(bundle_name: &str, seal_active: bool) -> Result<()> {
 
     let raw = read_source(bundle_name).map_err(|e| {
         Error::exit_with(

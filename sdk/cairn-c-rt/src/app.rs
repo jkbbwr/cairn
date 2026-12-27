@@ -7,14 +7,18 @@
 
 use core::ffi::{CStr, c_char, c_int};
 use core::mem::size_of;
+use core::ptr::NonNull;
 use core::slice;
 
-use cairn_abi::{CapId, Sqe, enter_flags, errno, opcode};
-use cairn_rt::{UserBootstrap, ring_enter};
+use cairn_abi::{
+    CapId, ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, RingProducer, Sqe, enter_flags, errno,
+    opcode,
+};
+use cairn_rt::{SlabView, UserBootstrap, ring_enter};
 use cairn_std::app::Runtime;
 use cairn_svc::{
-    LAUNCH_FLAG_INTERACTIVE, LAUNCH_SLAB_SLOT_IDX, LaunchGrant, LaunchHeader, LaunchView,
-    ProcClient,
+    LAUNCH_FLAG_INTERACTIVE, LAUNCH_SLAB_SLOT_IDX, LaunchGrant, LaunchHeader, LaunchPropValue,
+    LaunchView, NetServiceClient, ProcClient,
 };
 
 use crate::{AppState, DEFAULT_HEAP_BASE_VA, GLOBAL_HEAP, RUNTIME};
@@ -158,6 +162,39 @@ pub unsafe extern "C" fn cairn_app_init(boot_ptr: usize, heap_bytes: usize) -> i
 
     let mut rt = unsafe { Runtime::from_bootstrap(boot) };
     let proc = unsafe { ProcClient::from_bootstrap(rt.bootstrap()) };
+    let net_direct = proc.as_ref().and_then(|p| {
+        let prop_u64 = |k: &str| match p.prop_by_key(k) {
+            Some(LaunchPropValue::Int(v)) if v > 0 => Some(v as u64),
+            _ => None,
+        };
+        let base_va = prop_u64("NET_PROD_VA")? as usize;
+        let slab_slot = prop_u64("NET_SLAB_SLOT")? as u16;
+        let slab_gen = prop_u64("NET_SLAB_GEN")? as u16;
+        let slot_size = prop_u64("NET_SLAB_SLOT_SIZE")? as u32;
+        let ring_len = prop_u64("NET_RING_LEN")? as u32;
+        let db_cap = prop_u64("NET_DB_CAP")? as u32;
+        if slot_size == 0 || ring_len < 2 || !ring_len.is_power_of_two() {
+            return None;
+        }
+        let slot_count = if slot_size <= 4096 { 16 } else { 8 };
+        let prod_ptr = NonNull::new(base_va as *mut ProducerControl)?;
+        let cons_ptr = NonNull::new((base_va + PAGE_SIZE) as *mut ConsumerControl)?;
+        let sq_ptr = NonNull::new((base_va + 64) as *mut Sqe)?;
+        let cq_ptr = NonNull::new((base_va + PAGE_SIZE + 64) as *mut Cqe)?;
+        // SAFETY: `NET_*` properties describe a supervisor-mapped 32 KiB `net-svc` ring/slab.
+        let ring =
+            unsafe { RingProducer::new(prod_ptr, cons_ptr, sq_ptr, ring_len, cq_ptr, ring_len) };
+        let slab = unsafe {
+            SlabView::new(
+                (base_va + 2 * PAGE_SIZE) as *mut u8,
+                slab_slot,
+                slab_gen,
+                slot_size,
+                slot_count,
+            )
+        };
+        Some(NetServiceClient::new(ring, slab, CapId(db_cap)))
+    });
 
     if heap_bytes > 0 && GLOBAL_HEAP.bytes_capacity() == 0 {
         let _ = rt.enable_heap(&GLOBAL_HEAP, DEFAULT_HEAP_BASE_VA, heap_bytes);
@@ -165,7 +202,7 @@ pub unsafe extern "C" fn cairn_app_init(boot_ptr: usize, heap_bytes: usize) -> i
 
     crate::l0::env_overlay_reset();
     RUNTIME.with_lock(|slot| {
-        *slot = Some(AppState::new(rt, proc));
+        *slot = Some(AppState::new(rt, proc, net_direct));
     });
     0
 }

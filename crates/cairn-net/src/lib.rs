@@ -15,6 +15,7 @@ pub mod sntp;
 pub mod stack;
 pub mod tls;
 pub mod virtio_net;
+pub mod wireguard;
 pub use cairn_crypto::roots;
 pub use cairn_crypto::x509;
 pub use cairn_crypto::{DEFAULT_ROOT_CAS, EmbeddedRootCa, default_root_ca_ders};
@@ -83,6 +84,17 @@ pub use virtio_net::{
     MAX_NET_QUEUE_PAIRS, MQ_DMA_LEN, NET_BUF_SIZE, NetDevice, QUEUE_PAIR_DMA_STRIDE,
     VIRTIO_NET_HDR_LEN, VirtioNet, VirtioNetControl, VirtioNetDriver, VirtioNetQueuePair,
     dma_len_for_queue_pairs,
+};
+pub use wireguard::{
+    ANTI_REPLAY_WINDOW_SIZE, AntiReplayWindow, CONSTRUCTION, COOKIE_LIFETIME_SECS,
+    COOKIE_REPLY_LEN, CookieReply, EncapsulatedPacket, HANDSHAKE_INITIATION_LEN,
+    HANDSHAKE_RESPONSE_LEN, HandshakeInitiation, HandshakeResponse, IDENTIFIER,
+    KEEPALIVE_TIMEOUT_SECS, LABEL_COOKIE, LABEL_MAC1, MAX_PEERS, MSG_COOKIE_REPLY,
+    MSG_HANDSHAKE_INITIATION, MSG_HANDSHAKE_RESPONSE, MSG_TRANSPORT_DATA, PeerConfig, PeerStats,
+    REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME_SECS, REKEY_AFTER_MESSAGES, REKEY_AFTER_TIME_SECS,
+    REKEY_TIMEOUT_SECS, TRANSPORT_HEADER_LEN, TRANSPORT_MIN_LEN, TRANSPORT_PADDING_ALIGN, Tai64n,
+    TransportHeader, WgEndpoint, WgError, WgEvent, WgInterface, WgTimerAction, compute_cookie,
+    generate_public_key, ip_matches_prefix, xchacha20_poly1305_open, xchacha20_poly1305_seal,
 };
 pub use x509::{
     DerElem, DerReader, SignatureAlgorithm, SubjectPublicKey, X509Certificate, X509Error,

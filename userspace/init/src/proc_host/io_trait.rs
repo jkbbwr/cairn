@@ -346,6 +346,21 @@ pub(crate) trait ProcIo {
         next_ud: &mut u64,
         name: &str,
     ) -> Result<Vec<u8>, i64>;
+    fn store_get_chunk(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        name: &str,
+        offset: usize,
+        max_len: usize,
+    ) -> Result<Vec<u8>, i64> {
+        let data = self.store_get(sys, next_ud, name)?;
+        if offset >= data.len() || max_len == 0 {
+            return Ok(Vec::new());
+        }
+        let end = offset.saturating_add(max_len).min(data.len());
+        Ok(data[offset..end].to_vec())
+    }
     fn store_put(
         &mut self,
         sys: &mut SystemRing,
@@ -353,6 +368,29 @@ pub(crate) trait ProcIo {
         name: &str,
         data: &[u8],
     ) -> Result<(), i64>;
+    fn store_put_chunk(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        name: &str,
+        data: &[u8],
+        append: bool,
+    ) -> Result<(), i64> {
+        if append {
+            let mut cur = self.store_get(sys, next_ud, name).unwrap_or_default();
+            cur.extend_from_slice(data);
+            self.store_put(sys, next_ud, name, &cur)
+        } else {
+            self.store_put(sys, next_ud, name, data)
+        }
+    }
+    fn flush_pending_store_put(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+    ) -> Result<(), i64> {
+        Ok(())
+    }
     fn store_query(
         &mut self,
         _sys: &mut SystemRing,
@@ -417,6 +455,22 @@ pub(crate) trait ProcIo {
         path: &str,
         max_len: usize,
     ) -> Result<Vec<u8>, i64>;
+    fn fs_read_chunk(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        path: &str,
+        offset: usize,
+        max_len: usize,
+    ) -> Result<Vec<u8>, i64> {
+        let need = offset.saturating_add(max_len);
+        let data = self.fs_read(sys, next_ud, path, need)?;
+        if offset >= data.len() || max_len == 0 {
+            return Ok(Vec::new());
+        }
+        let end = offset.saturating_add(max_len).min(data.len());
+        Ok(data[offset..end].to_vec())
+    }
     fn fs_write(
         &mut self,
         sys: &mut SystemRing,

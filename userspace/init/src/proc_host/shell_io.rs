@@ -74,6 +74,7 @@ pub(crate) struct ShellProcIo<'a> {
     pub(crate) tracked: &'a mut Vec<TrackedDomain>,
     pub(crate) allow_sys_ops: bool,
     pub(crate) capture_stdout: Option<&'a mut String>,
+    pub(crate) pending_store_put: Option<(String, Vec<u8>)>,
 }
 
 impl ProcIo for ShellProcIo<'_> {
@@ -226,6 +227,7 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         name: &str,
     ) -> Result<Vec<u8>, i64> {
+        self.flush_pending_store_put(sys, next_ud)?;
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
             return store_svc_get_all(svc, sys, name, STORE_SVC_GET_BUF_CAP);
         }
@@ -236,6 +238,43 @@ impl ProcIo for ShellProcIo<'_> {
         store.read_all(id)
     }
 
+    fn store_get_chunk(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        name: &str,
+        offset: usize,
+        max_len: usize,
+    ) -> Result<Vec<u8>, i64> {
+        self.flush_pending_store_put(sys, next_ud)?;
+        if max_len == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let mut buf = vec![0u8; max_len];
+            let (copied, _total) = svc.get_chunk(sys, name, offset as u64, &mut buf)?;
+            buf.truncate(copied);
+            return Ok(buf);
+        }
+        let data = self.store_get(sys, next_ud, name)?;
+        if offset >= data.len() {
+            return Ok(Vec::new());
+        }
+        let end = offset.saturating_add(max_len).min(data.len());
+        Ok(data[offset..end].to_vec())
+    }
+
+    fn flush_pending_store_put(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+    ) -> Result<(), i64> {
+        let Some((name, data)) = self.pending_store_put.take() else {
+            return Ok(());
+        };
+        self.store_put(sys, next_ud, &name, &data)
+    }
+
     fn store_put(
         &mut self,
         sys: &mut SystemRing,
@@ -243,6 +282,7 @@ impl ProcIo for ShellProcIo<'_> {
         name: &str,
         data: &[u8],
     ) -> Result<(), i64> {
+        self.flush_pending_store_put(sys, next_ud)?;
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
             return svc.put(sys, name, &[], data).map(|_| ());
         }
@@ -251,12 +291,49 @@ impl ProcIo for ShellProcIo<'_> {
         store.put_named(name, &[], data).map(|_| ())
     }
 
+    fn store_put_chunk(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        name: &str,
+        data: &[u8],
+        append: bool,
+    ) -> Result<(), i64> {
+        if !append {
+            self.flush_pending_store_put(sys, next_ud)?;
+            if data.len() >= PAGE_SIZE {
+                self.pending_store_put = Some((String::from(name), data.to_vec()));
+                return Ok(());
+            }
+            return self.store_put(sys, next_ud, name, data);
+        }
+
+        if let Some((pending_name, pending_buf)) = self.pending_store_put.as_mut()
+            && pending_name == name
+        {
+            pending_buf.extend_from_slice(data);
+            if data.len() < PAGE_SIZE {
+                return self.flush_pending_store_put(sys, next_ud);
+            }
+            return Ok(());
+        }
+
+        self.flush_pending_store_put(sys, next_ud)?;
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            return svc.append(sys, name, data);
+        }
+        let mut cur = self.store_get(sys, next_ud, name).unwrap_or_default();
+        cur.extend_from_slice(data);
+        self.store_put(sys, next_ud, name, &cur)
+    }
+
     fn store_query(
         &mut self,
         sys: &mut SystemRing,
         next_ud: &mut u64,
         filter: Option<&str>,
     ) -> Result<Vec<ProcStoreObj>, i64> {
+        self.flush_pending_store_put(sys, next_ud)?;
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
             let mut kv_filters: Vec<(&str, &str)> = Vec::new();
             let mut bare_keys: Vec<&str> = Vec::new();
@@ -311,6 +388,7 @@ impl ProcIo for ShellProcIo<'_> {
         key: &str,
         value: Option<&str>,
     ) -> Result<(), i64> {
+        self.flush_pending_store_put(sys, next_ud)?;
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
             let mut resp = [0u8; 512];
             return match value {
@@ -361,6 +439,7 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         name: &str,
     ) -> Result<(), i64> {
+        self.flush_pending_store_put(sys, next_ud)?;
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
             return svc.seal(sys, name);
         }
@@ -376,6 +455,7 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         name: &str,
     ) -> Result<(), i64> {
+        self.flush_pending_store_put(sys, next_ud)?;
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
             return svc.delete(sys, name);
         }
@@ -391,6 +471,7 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         label: &str,
     ) -> Result<u64, i64> {
+        self.flush_pending_store_put(sys, next_ud)?;
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
             return svc.snap_create(sys, label);
         }
@@ -404,6 +485,7 @@ impl ProcIo for ShellProcIo<'_> {
         sys: &mut SystemRing,
         next_ud: &mut u64,
     ) -> Result<Vec<ProcStoreSnap>, i64> {
+        self.flush_pending_store_put(sys, next_ud)?;
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
             let mut buf = vec![0u8; STORE_SVC_META_BUF_CAP];
             let len = svc.snap_list_raw(sys, &mut buf)?;
@@ -439,6 +521,7 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         label: &str,
     ) -> Result<(), i64> {
+        self.flush_pending_store_put(sys, next_ud)?;
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
             return svc.rollback(sys, label);
         }
@@ -481,6 +564,36 @@ impl ProcIo for ShellProcIo<'_> {
         let n = vol.read_file(drv, path, &mut buf)?;
         buf.truncate(n);
         Ok(buf)
+    }
+
+    fn fs_read_chunk(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        path: &str,
+        offset: usize,
+        max_len: usize,
+    ) -> Result<Vec<u8>, i64> {
+        if max_len == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some((fs, _, _, _)) = self.fs_svc.as_mut()
+            && is_fs_svc_mount_path(path)
+        {
+            let cap_id = self.fs_dir_cap.ok_or(errno::ERR_PERM)?;
+            let rel = path.trim_start_matches('/');
+            let mut buf = vec![0u8; max_len];
+            let (copied, _total) = fs.read_chunk(sys, cap_id, rel, offset as u64, &mut buf)?;
+            buf.truncate(copied);
+            return Ok(buf);
+        }
+        let need = offset.saturating_add(max_len);
+        let data = self.fs_read(sys, next_ud, path, need)?;
+        if offset >= data.len() {
+            return Ok(Vec::new());
+        }
+        let end = offset.saturating_add(max_len).min(data.len());
+        Ok(data[offset..end].to_vec())
     }
 
     fn fs_write(
@@ -641,6 +754,7 @@ impl ProcIo for ShellProcIo<'_> {
         env: &[(String, String)],
         parent_caps: ProcCaps,
     ) -> Result<(i32, Vec<u8>), i64> {
+        self.flush_pending_store_put(sys, next_ud)?;
         spawn_nested_child(self, sys, next_ud, name, args, env, parent_caps)
     }
 

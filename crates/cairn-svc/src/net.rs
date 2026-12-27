@@ -1935,6 +1935,20 @@ impl NetServiceClient {
         use_tls: bool,
         out: &mut [u8],
     ) -> Result<usize, i64> {
+        self.http_get_opts_into(sys, url, resolved_ip, use_tls, false, out)
+    }
+
+    /// Executes an HTTP/1.0 or HTTPS (TLS 1.3) GET request through `net-svc` into a caller-provided
+    /// buffer (`no_std` / zero-alloc compatible), with optional `insecure` TLS verification opt-out.
+    pub fn http_get_opts_into(
+        &mut self,
+        sys: &mut SystemRing,
+        url: &str,
+        resolved_ip: Option<[u8; 4]>,
+        use_tls: bool,
+        insecure: bool,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
         let url_bytes = url.as_bytes();
         let slot_size = self.rpc.slab().slot_size() as usize;
         if url_bytes.is_empty() || url_bytes.len() > slot_size || out.is_empty() || slot_size == 0 {
@@ -1950,7 +1964,10 @@ impl NetServiceClient {
 
         let first_cap = out.len().min(slot_size);
         let ip_arg = resolved_ip.map(u32::from_be_bytes).unwrap_or(0) as u64;
-        let flags_arg = if use_tls { HTTP_FLAG_TLS } else { 0 };
+        let mut flags_arg = if use_tls { HTTP_FLAG_TLS } else { 0 };
+        if insecure {
+            flags_arg |= HTTP_FLAG_INSECURE;
+        }
         let xfer_id = self.rpc.next_user_data();
         let sqe = self.rpc.slab_sqe(
             net_op::HTTP_GET,
