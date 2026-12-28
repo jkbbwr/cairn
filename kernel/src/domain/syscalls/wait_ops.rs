@@ -1,5 +1,6 @@
 //! IRQ claim/watch/ack, `OP_WAIT_ANY` readiness polling, and timer arming handlers.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -221,18 +222,26 @@ impl KernelRuntime {
     pub(in crate::domain) fn refresh_domain_wait_any_dag(&mut self, domain_idx: usize) {
         let dom_id = self.domains[domain_idx].id;
         let caller_tier = self.domains[domain_idx].trust_tier;
-        let next_target = self.domains[domain_idx]
-            .vcores
-            .iter()
-            .flat_map(|vc| vc.pending_wait_any.iter())
-            .flat_map(|w| w.sources.iter().copied())
-            .find_map(|src| match src {
-                WaitSource::OtherDomain(tid) => self
-                    .find_domain_idx(tid)
-                    .filter(|&tidx| !self.domains[tidx].is_dead())
-                    .map(|tidx| (tid, self.domains[tidx].trust_tier)),
-                _ => None,
-            });
+        let mut next_target: Option<(u32, TrustTier)> = None;
+        let vcount = self.domains[domain_idx].vcores.len();
+        'outer: for vi in 0..vcount {
+            let waits: Vec<PendingWaitAny> = {
+                let st = self.domains[domain_idx].vcores[vi].lock_sched();
+                st.pending_wait_any.clone()
+            };
+            for w in waits {
+                for src in w.sources {
+                    if let WaitSource::OtherDomain(tid) = src {
+                        if let Some(tidx) = self.find_domain_idx(tid)
+                            && !self.domains[tidx].is_dead()
+                        {
+                            next_target = Some((tid, self.domains[tidx].trust_tier));
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
         match next_target {
             Some((target_id, target_tier)) => {
                 let _ = self
@@ -253,21 +262,15 @@ impl KernelRuntime {
     ) -> bool {
         if self.domains[domain_idx].is_dead()
             || vcore_idx >= self.domains[domain_idx].vcores.len()
-            || self.domains[domain_idx].vcores[vcore_idx].state == VCoreState::Dead
-            || self.domains[domain_idx].vcores[vcore_idx]
-                .pending_wait_any
-                .is_empty()
+            || self.domains[domain_idx].vcores[vcore_idx].state() == VCoreState::Dead
+            || !self.domains[domain_idx].vcores[vcore_idx].has_pending_wait_any()
         {
             return false;
         }
         let mut completed: Vec<Cqe> = Vec::new();
         let mut removed_domain_wait = false;
         let mut i = 0usize;
-        while i < self.domains[domain_idx].vcores[vcore_idx]
-            .pending_wait_any
-            .len()
-        {
-            let wait = self.domains[domain_idx].vcores[vcore_idx].pending_wait_any[i];
+        while let Some(wait) = self.domains[domain_idx].vcores[vcore_idx].wait_any_get(i) {
             let has_other_domain = wait
                 .sources
                 .iter()
@@ -468,11 +471,7 @@ impl KernelRuntime {
         if timeout_ns == 0 {
             return Some(Cqe::simple(sqe.user_data, errno::ERR_AGAIN, 0));
         }
-        if self.domains[domain_idx].vcores[vcore_idx]
-            .pending_wait_any
-            .len()
-            >= MAX_PENDING_WAIT_ANY
-        {
+        if self.domains[domain_idx].vcores[vcore_idx].wait_any_len() >= MAX_PENDING_WAIT_ANY {
             return Some(Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0));
         }
 
@@ -531,8 +530,9 @@ impl KernelRuntime {
                             let vcount = self.domains[vidx].vcores.len();
                             for vi in 0..vcount {
                                 let mut wi = 0usize;
-                                while wi < self.domains[vidx].vcores[vi].pending_wait_any.len() {
-                                    let w = self.domains[vidx].vcores[vi].pending_wait_any[wi];
+                                while let Some(w) =
+                                    self.domains[vidx].vcores[vi].wait_any_get(wi)
+                                {
                                     if w.sources
                                         .iter()
                                         .any(|s| matches!(s, WaitSource::OtherDomain(_)))
@@ -556,7 +556,7 @@ impl KernelRuntime {
                                 let vcount = self.domains[vidx].vcores.len();
                                 for vi in 0..vcount {
                                     if matches!(
-                                        self.domains[vidx].vcores[vi].state,
+                                        self.domains[vidx].vcores[vi].state(),
                                         VCoreState::Parked { .. }
                                     ) {
                                         self.domains[vidx].vcores[vi]
@@ -619,10 +619,7 @@ impl KernelRuntime {
         // zero-`SCHED` doorbell ring cannot be missed while registering this wait.
         let mask = self.eval_wait_any_mask(domain_idx, vcore_idx, &sources);
         if mask != 0 {
-            let last = self.domains[domain_idx].vcores[vcore_idx]
-                .pending_wait_any
-                .len()
-                - 1;
+            let last = self.domains[domain_idx].vcores[vcore_idx].wait_any_len() - 1;
             let _ = self.domains[domain_idx].vcores[vcore_idx].remove_wait_any(last);
             if live_domain_target.is_some() {
                 self.refresh_domain_wait_any_dag(domain_idx);
@@ -731,11 +728,14 @@ impl KernelRuntime {
                     } else {
                         0
                     };
+                    let waiter_sched =
+                        Arc::clone(&self.domains[domain_idx].vcores[vcore_idx].sched);
                     mem.futex_waiters.push(FutexWaiter {
                         vcore_idx,
                         uaddr,
                         user_data: sqe.user_data,
                         deadline_ns,
+                        sched: waiter_sched,
                     });
                 }
                 if let Some(sr) = self.domains[domain_idx].vcores[vcore_idx].sys_ring.as_ref() {
@@ -777,7 +777,7 @@ impl KernelRuntime {
                 }
                 for w in woken_waiters {
                     if w.vcore_idx >= self.domains[domain_idx].vcores.len()
-                        || self.domains[domain_idx].vcores[w.vcore_idx].state == VCoreState::Dead
+                        || self.domains[domain_idx].vcores[w.vcore_idx].state() == VCoreState::Dead
                     {
                         continue;
                     }
@@ -816,9 +816,9 @@ impl KernelRuntime {
             let mut mem = self.domains[domain_idx].mem.lock();
             let mut i = 0usize;
             while i < mem.futex_waiters.len() {
-                let w = mem.futex_waiters[i];
-                if w.deadline_ns > 0 && now_ns >= w.deadline_ns {
-                    mem.futex_waiters.remove(i);
+                let dl = mem.futex_waiters[i].deadline_ns;
+                if dl > 0 && now_ns >= dl {
+                    let w = mem.futex_waiters.remove(i);
                     expired.push(w);
                 } else {
                     i += 1;
@@ -834,7 +834,7 @@ impl KernelRuntime {
             .sync_futex_waiter_count(remaining);
         for w in expired {
             if w.vcore_idx < self.domains[domain_idx].vcores.len()
-                && self.domains[domain_idx].vcores[w.vcore_idx].state != VCoreState::Dead
+                && self.domains[domain_idx].vcores[w.vcore_idx].state() != VCoreState::Dead
             {
                 self.push_system_cqe_vcore_inner(
                     domain_idx,

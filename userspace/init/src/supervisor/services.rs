@@ -2727,12 +2727,36 @@ impl InitShellHost {
         self.write_str(&summary);
     }
 
-    /// Gracefully shuts down `fb-svc` before user GUI client domains are revoked, ensuring
-    /// `fb-svc` unmaps all client `MemoryObject` surfaces before `FORCE_CASCADE` destroys them.
-    pub(crate) fn shutdown_fb_svc_first(&mut self) {
-        let s = self.fb_svc.take().map(|(c, d, db, _)| (c, d, db));
+    /// Gracefully stops the `fb-svc` domain before user GUI clients are revoked so `fb-svc`
+    /// unmaps all client `MemoryObject` surfaces cleanly, while deferring `CAP_FB_SVC_QUOTA`
+    /// revocation until after `stop_tracked_user_domains()` so live GUI clients never fault on
+    /// peer ring pages charged to `fb-svc`'s quota.
+    pub(crate) fn shutdown_fb_svc_first(&mut self) -> Option<(CapId, Option<(CapId, u32)>, CapId)> {
+        let (mut client, dom_cap, db_cap, _) = self.fb_svc.take()?;
         let ep = self.fb_ep.take();
-        self.shutdown_ring_service(s, ep, CAP_FB_SVC_QUOTA, FB_SVC_RING_VA);
+        let ud_ins = self.alloc_ud();
+        let is_live = matches!(
+            self.submit(cairn_test::sqe_inspect_domain(dom_cap, ud_ins)),
+            Ok(info)
+                if info.result != cairn_test::domain_state::EXITED
+                    && info.result != cairn_test::domain_state::FAULTED
+        );
+        if is_live {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = client.shutdown_service(sys);
+        }
+        self.revoke_cascade(dom_cap);
+        self.tracked.retain(|d| d.cap_id != dom_cap);
+        Some((dom_cap, ep, db_cap))
+    }
+
+    pub(crate) fn finish_fb_svc_shutdown(
+        &mut self,
+        pending: Option<(CapId, Option<(CapId, u32)>, CapId)>,
+    ) {
+        if let Some((dom_cap, ep, db_cap)) = pending {
+            self.teardown_ring_service_caps(dom_cap, ep, db_cap, CAP_FB_SVC_QUOTA, FB_SVC_RING_VA);
+        }
     }
 
     pub(crate) fn shutdown_boot_tree_services(&mut self) {

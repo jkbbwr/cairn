@@ -898,10 +898,12 @@ impl ShellHost for InitShellHost {
     }
 
     fn shutdown(&mut self, exit_code: u32) -> ! {
-        // Shut down `fb-svc` FIRST so it unmaps all shared GUI client `MemoryObject` surfaces
-        // cleanly before `stop_tracked_user_domains` revokes those clients with `FORCE_CASCADE`.
-        self.shutdown_fb_svc_first();
+        // Stop `fb-svc` FIRST so it unmaps all shared GUI client `MemoryObject` surfaces,
+        // then kill GUI clients while their `FB_RING_VA` pages stay mapped, and finally
+        // revoke `CAP_FB_SVC_QUOTA` and the remaining boot.tree services.
+        let pending_fb = self.shutdown_fb_svc_first();
         self.stop_tracked_user_domains();
+        self.finish_fb_svc_shutdown(pending_fb);
         self.shutdown_boot_tree_services();
         self.shutdown_all_devices();
         let ud = self.alloc_ud();
@@ -915,8 +917,9 @@ impl ShellHost for InitShellHost {
     }
 
     fn reboot(&mut self) -> ! {
-        self.shutdown_fb_svc_first();
+        let pending_fb = self.shutdown_fb_svc_first();
         self.stop_tracked_user_domains();
+        self.finish_fb_svc_shutdown(pending_fb);
         self.shutdown_boot_tree_services();
         self.shutdown_all_devices();
         let ud = self.alloc_ud();

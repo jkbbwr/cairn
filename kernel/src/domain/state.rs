@@ -60,9 +60,9 @@ use crate::arch::vspace::VSpace;
 use crate::mm::frame::{self, PhysAddr};
 
 use super::{
-    DoorbellTarget, FutexWaiter, KernelRuntime, PEER_PROD_VA, PeerRingPair, SLAB_SLOT_COUNT,
-    SLAB_SLOT_SIZE, SLAB_VA, SlabMapping, StandaloneSlab, VCoreState, VCoreSysRing, VSpaceToken,
-    VmaAllocator, WATCH_IDX_PEER,
+    DoorbellTarget, FutexWaiter, KernelRuntime, PEER_PROD_VA, PeerRingPair, PendingWaitAny,
+    SLAB_SLOT_COUNT, SLAB_SLOT_SIZE, SLAB_VA, SlabMapping, StandaloneSlab, VCoreState,
+    VCoreSysRing, VSpaceToken, VmaAllocator, WATCH_IDX_PEER,
 };
 
 /// Maximum number of domains mirrored in the lock-free [`DOMAIN_META`] shadow table.
@@ -562,7 +562,7 @@ impl DomainMemLock {
     }
 }
 
-/// Mutable per-VCore scheduling & register context protected by [`VCoreSchedHandle`] (Level 2).
+/// Mutable per-VCore scheduling, wait, timer & register context protected by [`VCoreSchedHandle`] (Level 2).
 pub(super) struct VCoreSchedMutable {
     pub(super) ctx: UserContext,
     pub(super) state: VCoreState,
@@ -571,6 +571,8 @@ pub(super) struct VCoreSchedMutable {
     pub(super) queued_on: Option<usize>,
     pub(super) slice_used_ns: u64,
     pub(super) dead: bool,
+    pub(super) pending_wait_any: Vec<PendingWaitAny>,
+    pub(super) timer_deadline_ns: Option<(u64, u64)>,
 }
 
 /// Per-VCore cache-line-isolated scheduling handle stored in both [`super::VCoreSlot`] and
@@ -621,6 +623,8 @@ impl VCoreSchedHandle {
                 queued_on: None,
                 slice_used_ns: 0,
                 dead: state == VCoreState::Dead,
+                pending_wait_any: Vec::new(),
+                timer_deadline_ns: None,
             }),
         }
     }
@@ -747,6 +751,9 @@ pub(super) static SQPOLL_SLEEPING: CachePadded<AtomicBool> =
 /// True while at least one System/Kernel domain has a pending `OP_WAIT_ANY` on console/self-ring.
 pub(super) static HAS_CONSOLE_WAITERS: CachePadded<AtomicBool> =
     CachePadded::new(AtomicBool::new(false));
+
+/// True while a userspace domain (`tty-svc`) owns direct MMIO access to the console UART.
+pub(super) static CONSOLE_OWNED_BY_USER: AtomicBool = AtomicBool::new(false);
 
 /// True while `KernelRuntime.qsbr.pending_count() > 0` so Core 0 drains quarantined frames.
 pub(super) static PENDING_QSBR_RECLAIM: AtomicBool = AtomicBool::new(false);
@@ -891,6 +898,7 @@ impl IpcRegistry {
             watch_gen: gen1,
             pending_signals: 0,
             target_fast: None,
+            target_sched: None,
         });
 
         let db_to_producer = self.doorbells.len();
@@ -902,6 +910,7 @@ impl IpcRegistry {
             watch_gen: gen2,
             pending_signals: 0,
             target_fast: None,
+            target_sched: None,
         });
 
         let idx = self.peer_rings.len();
@@ -944,12 +953,14 @@ impl IpcRegistry {
             db.target_vcore = 0;
             db.pending_signals = 0;
             db.target_fast = None;
+            db.target_sched = None;
         }
         if let Some(db) = self.doorbells.get_mut(ring.db_to_producer) {
             db.target_domain_id = 0;
             db.target_vcore = 0;
             db.pending_signals = 0;
             db.target_fast = None;
+            db.target_sched = None;
         }
         PEER_RING_COUNT.store(self.peer_rings.len() as u32, Ordering::Release);
         Some(ring)
@@ -982,6 +993,7 @@ impl IpcRegistry {
                     db.target_domain_id = 0;
                     db.target_vcore = 0;
                     db.target_fast = None;
+                    db.target_sched = None;
                 }
             }
             if ring.consumer_domain_id == Some(domain_id) {
@@ -992,6 +1004,7 @@ impl IpcRegistry {
                     db.target_domain_id = 0;
                     db.target_vcore = 0;
                     db.target_fast = None;
+                    db.target_sched = None;
                 }
             }
             ring.mappings.retain(|m| m.domain_id != domain_id);
@@ -999,6 +1012,7 @@ impl IpcRegistry {
         for db in &mut self.doorbells {
             if db.target_domain_id == domain_id {
                 db.target_fast = None;
+                db.target_sched = None;
             }
         }
     }

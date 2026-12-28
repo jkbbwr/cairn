@@ -739,7 +739,7 @@ impl KernelRuntime {
         // strictly AFTER the `OP_PAGER_REGISTER` completion CQE.
         if let Some((fvidx, far, pc, is_write, is_exec)) = self.domains[tidx].last_page_fault.take()
             && fvidx < self.domains[tidx].vcores.len()
-            && self.domains[tidx].vcores[fvidx].state == VCoreState::Faulted
+            && self.domains[tidx].vcores[fvidx].state() == VCoreState::Faulted
         {
             self.domains[tidx].vcores[fvidx].set_state(VCoreState::FrozenFault {
                 far,
@@ -869,7 +869,7 @@ impl KernelRuntime {
                 pc,
                 is_write,
                 is_exec,
-            } = vc.state
+            } = vc.state()
         {
             Some((req_vcore, far, pc, is_write, is_exec))
         } else if req_vcore == 0 {
@@ -877,7 +877,7 @@ impl KernelRuntime {
                 .vcores
                 .iter()
                 .enumerate()
-                .find_map(|(vi, vc)| match vc.state {
+                .find_map(|(vi, vc)| match vc.state() {
                     VCoreState::FrozenFault {
                         far,
                         pc,
@@ -1096,6 +1096,7 @@ impl KernelRuntime {
             }
         }
         self.console_uart_mmio_owner = Some(self.domains[domain_idx].id);
+        super::CONSOLE_OWNED_BY_USER.store(true, Ordering::Release);
         super::HAS_CONSOLE_WAITERS.store(false, Ordering::Release);
         Cqe {
             user_data: sqe.user_data,

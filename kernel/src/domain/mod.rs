@@ -52,13 +52,13 @@ use scheduler::{
     smp_vcore_scheduler_loop,
 };
 use state::{
-    CORE_IDLE_DOMAIN, CORE_STATES, CPU_RUNQUEUES, DomainMemLock, DomainMemState,
-    GLOBAL_DOORBELL_WAIT_ANY_COUNT, GLOBAL_PENDING_WAIT_ANY_COUNT, GLOBAL_QSBR_EPOCH,
-    GLOBAL_RUNNABLE_COUNT, HAS_CONSOLE_WAITERS, IDLE_SCHED_CORES, IPC_STATE, PEER_RING_COUNT,
-    PENDING_QSBR_RECLAIM, PENDING_WAIT_DEADLINES, QUOTAS, SCHED, SCHED_READY, SCHED_WAKE_SEQ,
-    SQPOLL_SLEEPING, STANDALONE_SLAB_PAGES, VCORE_FAST_DEAD, VCORE_FAST_OTHER, VCORE_FAST_PARKED,
-    IrqSpinLockGuard, VCORE_FAST_RUNNABLE, VCoreFastState, VCoreSchedHandle, VCoreSchedMutable,
-    decrement_global_runnable, domain_meta,
+    CONSOLE_OWNED_BY_USER, CORE_IDLE_DOMAIN, CORE_STATES, CPU_RUNQUEUES, DomainMemLock,
+    DomainMemState, GLOBAL_DOORBELL_WAIT_ANY_COUNT, GLOBAL_PENDING_WAIT_ANY_COUNT,
+    GLOBAL_QSBR_EPOCH, GLOBAL_RUNNABLE_COUNT, HAS_CONSOLE_WAITERS, IDLE_SCHED_CORES, IPC_STATE,
+    IrqSpinLockGuard, PEER_RING_COUNT, PENDING_QSBR_RECLAIM, PENDING_WAIT_DEADLINES, QUOTAS,
+    SCHED, SCHED_READY, SCHED_WAKE_SEQ, SQPOLL_SLEEPING, STANDALONE_SLAB_PAGES, VCORE_FAST_DEAD,
+    VCORE_FAST_OTHER, VCORE_FAST_PARKED, VCORE_FAST_RUNNABLE, VCoreFastState, VCoreSchedHandle,
+    VCoreSchedMutable, decrement_global_runnable, domain_meta,
 };
 
 /// Strictly lower canonical user VA ceiling valid across Sv39, Sv48, x86_64, and AArch64.
@@ -246,12 +246,13 @@ pub(super) struct IommuMapping {
     pub(super) mem_obj_id: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct FutexWaiter {
-    pub(super) vcore_idx: usize,
-    pub(super) uaddr: u64,
-    pub(super) user_data: u64,
-    pub(super) deadline_ns: u64,
+#[derive(Clone)]
+struct FutexWaiter {
+    vcore_idx: usize,
+    uaddr: u64,
+    user_data: u64,
+    deadline_ns: u64,
+    sched: Arc<VCoreSchedHandle>,
 }
 
 struct MemoryObject {
@@ -355,13 +356,10 @@ pub(super) const fn decode_vcore_obj_id(obj_id: u64) -> (u32, usize, u32) {
 }
 
 struct VCoreSlot {
-    state: VCoreState,
     sched: Arc<VCoreSchedHandle>,
     cap_revoked: bool,
     generation: u32,
     sys_ring: Option<Arc<VCoreFastState>>,
-    pending_wait_any: Vec<PendingWaitAny>,
-    timer_deadline_ns: Option<(u64, u64)>,
 }
 
 #[inline]
@@ -383,13 +381,17 @@ impl VCoreSlot {
     }
 
     #[inline]
+    pub(super) fn state(&self) -> VCoreState {
+        self.sched.lock().state
+    }
+
+    #[inline]
     pub(super) fn running_on(&self) -> Option<u32> {
         self.sched.lock().running_on
     }
 
     #[inline]
     pub(super) fn set_state(&mut self, next: VCoreState) {
-        self.state = next;
         {
             let mut st = self.sched.lock();
             st.state = next;
@@ -403,25 +405,51 @@ impl VCoreSlot {
     }
 
     #[inline]
+    pub(super) fn has_pending_wait_any(&self) -> bool {
+        if let Some(ref fast) = self.sys_ring {
+            fast.pending_wait_any_count.load(Ordering::Acquire) > 0
+        } else {
+            !self.sched.lock().pending_wait_any.is_empty()
+        }
+    }
+
+    #[inline]
+    pub(super) fn wait_any_len(&self) -> usize {
+        self.sched.lock().pending_wait_any.len()
+    }
+
+    #[inline]
+    pub(super) fn wait_any_get(&self, idx: usize) -> Option<PendingWaitAny> {
+        self.sched.lock().pending_wait_any.get(idx).copied()
+    }
+
+    #[inline]
     pub(super) fn push_wait_any(&mut self, wait: PendingWaitAny) {
         let has_db = wait
             .sources
             .iter()
             .any(|s| matches!(s, WaitSource::Doorbell(_) | WaitSource::CapEndpoint(_)));
-        self.pending_wait_any.push(wait);
+        let new_len = {
+            let mut st = self.sched.lock();
+            st.pending_wait_any.push(wait);
+            st.pending_wait_any.len() as u32
+        };
         GLOBAL_PENDING_WAIT_ANY_COUNT.fetch_add(1, Ordering::SeqCst);
         if has_db {
             GLOBAL_DOORBELL_WAIT_ANY_COUNT.fetch_add(1, Ordering::SeqCst);
         }
         if let Some(ref fast) = self.sys_ring {
-            fast.pending_wait_any_count
-                .store(self.pending_wait_any.len() as u32, Ordering::SeqCst);
+            fast.pending_wait_any_count.store(new_len, Ordering::SeqCst);
         }
     }
 
     #[inline]
     pub(super) fn remove_wait_any(&mut self, idx: usize) -> PendingWaitAny {
-        let removed = self.pending_wait_any.remove(idx);
+        let (removed, new_len) = {
+            let mut st = self.sched.lock();
+            let r = st.pending_wait_any.remove(idx);
+            (r, st.pending_wait_any.len() as u32)
+        };
         let has_db = removed
             .sources
             .iter()
@@ -432,14 +460,24 @@ impl VCoreSlot {
         }
         if let Some(ref fast) = self.sys_ring {
             fast.pending_wait_any_count
-                .store(self.pending_wait_any.len() as u32, Ordering::Release);
+                .store(new_len, Ordering::Release);
         }
         removed
     }
 
     #[inline]
+    pub(super) fn timer_deadline(&self) -> Option<(u64, u64)> {
+        if let Some(ref fast) = self.sys_ring {
+            if !fast.pending_timer.load(Ordering::Acquire) {
+                return None;
+            }
+        }
+        self.sched.lock().timer_deadline_ns
+    }
+
+    #[inline]
     pub(super) fn set_timer_deadline(&mut self, val: Option<(u64, u64)>) {
-        self.timer_deadline_ns = val;
+        self.sched.lock().timer_deadline_ns = val;
         if let Some(ref fast) = self.sys_ring {
             fast.pending_timer
                 .store(val.is_some(), Ordering::SeqCst);
@@ -448,20 +486,24 @@ impl VCoreSlot {
 
     #[inline]
     pub(super) fn clear_wait_any(&mut self) {
-        if self.pending_wait_any.is_empty() {
-            return;
-        }
-        let total = self.pending_wait_any.len() as u32;
-        let db_count = self
-            .pending_wait_any
-            .iter()
-            .filter(|w| {
-                w.sources
-                    .iter()
-                    .any(|s| matches!(s, WaitSource::Doorbell(_) | WaitSource::CapEndpoint(_)))
-            })
-            .count() as u32;
-        self.pending_wait_any.clear();
+        let (total, db_count) = {
+            let mut st = self.sched.lock();
+            if st.pending_wait_any.is_empty() {
+                return;
+            }
+            let total = st.pending_wait_any.len() as u32;
+            let db_count = st
+                .pending_wait_any
+                .iter()
+                .filter(|w| {
+                    w.sources
+                        .iter()
+                        .any(|s| matches!(s, WaitSource::Doorbell(_) | WaitSource::CapEndpoint(_)))
+                })
+                .count() as u32;
+            st.pending_wait_any.clear();
+            (total, db_count)
+        };
         GLOBAL_PENDING_WAIT_ANY_COUNT.fetch_sub(total, Ordering::AcqRel);
         if db_count > 0 {
             GLOBAL_DOORBELL_WAIT_ANY_COUNT.fetch_sub(db_count, Ordering::AcqRel);
@@ -495,6 +537,8 @@ struct DoorbellTarget {
     pending_signals: u64,
     /// Cached per-VCore fast-path handle for zero-`SCHED` `OP_DOORBELL_RING` delivery.
     target_fast: Option<Arc<VCoreFastState>>,
+    /// Cached per-VCore scheduling handle for zero-`SCHED` wakeup of parked targets.
+    target_sched: Option<Arc<VCoreSchedHandle>>,
 }
 
 #[inline]
@@ -802,7 +846,7 @@ impl Domain {
 
     #[inline]
     fn is_dead(&self) -> bool {
-        self.vcores.iter().all(|v| v.state == VCoreState::Dead)
+        self.vcores.iter().all(|v| v.state() == VCoreState::Dead)
     }
 
     #[inline]
@@ -814,7 +858,7 @@ impl Domain {
     #[inline]
     pub(super) fn resolve_live_vcore(&self, target_vcore: usize) -> usize {
         if target_vcore < self.vcores.len()
-            && self.vcores[target_vcore].state != VCoreState::Dead
+            && self.vcores[target_vcore].state() != VCoreState::Dead
             && self.vcores[target_vcore].sys_ring.is_some()
         {
             target_vcore
@@ -825,7 +869,7 @@ impl Domain {
 
     #[inline]
     pub(super) fn has_any_pending_wait_any(&self) -> bool {
-        self.vcores.iter().any(|vc| !vc.pending_wait_any.is_empty())
+        self.vcores.iter().any(|vc| vc.has_pending_wait_any())
     }
 
     #[inline]
@@ -839,20 +883,24 @@ impl Domain {
     }
 
     fn inspect_state(&self) -> i64 {
-        if self.vcores.iter().any(|v| v.state == VCoreState::Runnable) {
+        let mut any_runnable = false;
+        let mut any_parked = false;
+        let mut any_faulted = false;
+        for v in &self.vcores {
+            match v.state() {
+                VCoreState::Runnable => any_runnable = true,
+                VCoreState::Created | VCoreState::Parked { .. } | VCoreState::SyscallTrapped => {
+                    any_parked = true
+                }
+                VCoreState::Faulted | VCoreState::FrozenFault { .. } => any_faulted = true,
+                VCoreState::Dead => {}
+            }
+        }
+        if any_runnable {
             DOMAIN_STATE_RUNNING
-        } else if self.vcores.iter().any(|v| {
-            matches!(
-                v.state,
-                VCoreState::Created | VCoreState::Parked { .. } | VCoreState::SyscallTrapped
-            )
-        }) {
+        } else if any_parked {
             DOMAIN_STATE_PARKED
-        } else if self
-            .vcores
-            .iter()
-            .any(|v| matches!(v.state, VCoreState::Faulted | VCoreState::FrozenFault { .. }))
-        {
+        } else if any_faulted {
             DOMAIN_STATE_FAULTED
         } else {
             DOMAIN_STATE_EXITED
@@ -1061,6 +1109,97 @@ fn migrate_sqpoll_cpu_runqueue_lockfree() {
     }
 }
 
+/// Zero-`SCHED` wakeup of a `Parked` [`VCoreSchedHandle`].
+///
+/// Lock order: Level 2 (`handle.lock()`) -> drop -> `enqueue_and_wake_slot` (L2 -> L3).
+/// Safe to invoke concurrently from `OP_DOORBELL_RING`, `OP_FUTEX(WAKE)`, or `SCHED`-held paths.
+#[inline]
+fn wake_vcore_sched_if_parked(handle: &Arc<VCoreSchedHandle>) -> bool {
+    let (woke, need_enqueue) = {
+        let mut st = handle.lock();
+        if !st.dead && !handle.dom_mem.is_dead() && matches!(st.state, VCoreState::Parked { .. }) {
+            st.state = VCoreState::Runnable;
+            if let Some(ref vf) = handle.vcore_fast {
+                vf.state.store(VCORE_FAST_RUNNABLE, Ordering::SeqCst);
+            }
+            (true, st.running_on.is_none() && st.queued_on.is_none())
+        } else {
+            (false, false)
+        }
+    };
+    if woke {
+        if let Some(meta) = domain_meta(handle.dom_id) {
+            meta.state
+                .store(DOMAIN_STATE_RUNNING as u8, Ordering::Release);
+        }
+        if need_enqueue {
+            enqueue_and_wake_slot(handle);
+        }
+    }
+    woke
+}
+
+/// Zero-`SCHED` completion of pure `WaitSource::SystemRing` `OP_WAIT_ANY` registrations on
+/// `handle` after a CQE (e.g. doorbell watch CQE) has been flushed to its `SystemRing`.
+///
+/// Returns `true` if all pending `OP_WAIT_ANY` registrations on `handle` were satisfied (or none
+/// remained); returns `false` if a complex wait (e.g. `Irq`, `Doorbell`, `OtherDomain`) remains
+/// and requires Level 1 `SCHED` evaluation.
+fn complete_system_ring_wait_any_lockfree(handle: &Arc<VCoreSchedHandle>) -> bool {
+    let Some(ref vf) = handle.vcore_fast else {
+        return true;
+    };
+    let mut completed: [Cqe; MAX_PENDING_WAIT_ANY] = [Cqe::default(); MAX_PENDING_WAIT_ANY];
+    let mut comp_count = 0usize;
+    let remaining: usize;
+    {
+        let mut st = handle.lock();
+        if st.dead || st.pending_wait_any.is_empty() {
+            return true;
+        }
+        if vf.unread_cqes() == 0 {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < st.pending_wait_any.len() {
+            let w = st.pending_wait_any[i];
+            let pure_sysring = w
+                .sources
+                .iter()
+                .all(|s| matches!(s, WaitSource::None | WaitSource::SystemRing));
+            if pure_sysring {
+                let mut mask = 0u32;
+                for (si, &src) in w.sources.iter().enumerate() {
+                    if src == WaitSource::SystemRing {
+                        mask |= 1u32 << si;
+                    }
+                }
+                if mask != 0 && comp_count < MAX_PENDING_WAIT_ANY {
+                    st.pending_wait_any.remove(i);
+                    completed[comp_count] = Cqe::simple(w.user_data, mask as i64, 0);
+                    comp_count += 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        remaining = st.pending_wait_any.len();
+        if comp_count > 0 {
+            GLOBAL_PENDING_WAIT_ANY_COUNT.fetch_sub(comp_count as u32, Ordering::AcqRel);
+            vf.pending_wait_any_count
+                .store(remaining as u32, Ordering::Release);
+        }
+    }
+    if comp_count > 0 {
+        let mut ring = vf.lock_ring();
+        for cqe in &completed[..comp_count] {
+            let _ = ring.consumer.push_cqe(*cqe);
+        }
+        ring.consumer.flush_cq();
+    }
+    remaining == 0
+}
+
 struct KernelRuntime {
     qsbr: QsbrEngine<MAX_CPUS>,
     cdt: Cdt,
@@ -1225,21 +1364,25 @@ impl KernelRuntime {
     /// Wakes ONLY `vcores[vcore_idx]` if it is currently `Parked`, preferring its `last_cpu`.
     #[inline]
     pub(super) fn wake_vcore_if_parked(&mut self, target_idx: usize, vcore_idx: usize) -> bool {
-        let had_deadline = match self.domains[target_idx].vcores.get_mut(vcore_idx) {
-            Some(vc) => match vc.state {
-                VCoreState::Parked { deadline_ns, .. } => {
-                    vc.set_state(VCoreState::Runnable);
-                    deadline_ns > 0
+        let (handle, had_deadline) = match self.domains[target_idx].vcores.get(vcore_idx) {
+            Some(vc) => {
+                let st = vc.lock_sched();
+                match st.state {
+                    VCoreState::Parked { deadline_ns, .. } => {
+                        (Arc::clone(&vc.sched), deadline_ns > 0)
+                    }
+                    _ => return false,
                 }
-                _ => return false,
-            },
+            }
             None => return false,
         };
+        if !wake_vcore_sched_if_parked(&handle) {
+            return false;
+        }
         if had_deadline {
             self.sched_hints_dirty = true;
         }
         self.sync_domain_meta(target_idx);
-        self.enqueue_and_wake(target_idx, vcore_idx);
         true
     }
 
@@ -1297,6 +1440,7 @@ impl KernelRuntime {
         }
         let me_cpu = crate::arch::current_cpu().cpu_id;
         let had_other_domain_wait = self.domains[tidx].vcores[vidx]
+            .lock_sched()
             .pending_wait_any
             .iter()
             .any(|w| w.sources.iter().any(|s| matches!(s, WaitSource::OtherDomain(_))));
@@ -1370,10 +1514,11 @@ impl KernelRuntime {
                     }
                 }
                 for (vidx, vc) in dom.vcores.iter().enumerate() {
-                    if let Some((dl, _)) = vc.timer_deadline_ns {
+                    let st = vc.lock_sched();
+                    if let Some((dl, _)) = st.timer_deadline_ns {
                         earliest_deadline = earliest_deadline.min(dl);
                     }
-                    for w in &vc.pending_wait_any {
+                    for w in &st.pending_wait_any {
                         if w.deadline_ns > 0 {
                             earliest_deadline = earliest_deadline.min(w.deadline_ns);
                         }
@@ -1387,7 +1532,7 @@ impl KernelRuntime {
                             has_console_waiters = true;
                         }
                     }
-                    if let VCoreState::Parked { deadline_ns, .. } = vc.state {
+                    if let VCoreState::Parked { deadline_ns, .. } = st.state {
                         if deadline_ns > 0 {
                             earliest_deadline = earliest_deadline.min(deadline_ns);
                         }
@@ -1849,6 +1994,7 @@ impl KernelRuntime {
 
         if self.console_uart_mmio_owner == Some(dead_dom_id) {
             self.console_uart_mmio_owner = None;
+            CONSOLE_OWNED_BY_USER.store(false, Ordering::Release);
         }
         let dead_asid = self.domains[didx].vspace_token.asid;
         self.shootdown_domain_tlb(dead_dom_id, dead_asid);
@@ -2134,10 +2280,11 @@ impl KernelRuntime {
                 active_domains += 1;
                 slab_frames += d.slab_pages_for_telem;
                 for vc in &d.vcores {
-                    if vc.state != VCoreState::Dead {
+                    let st = vc.lock_sched();
+                    if st.state != VCoreState::Dead {
                         active_vcores += 1;
                     }
-                    if vc.running_on().is_some() {
+                    if st.running_on.is_some() {
                         running_vcores += 1;
                     }
                 }
@@ -2531,13 +2678,10 @@ impl KernelRuntime {
             mem: mem_lock,
             cspace: CSpace::new(),
             vcores: vec![VCoreSlot {
-                state: VCoreState::Created,
-                sched: vcore0_sched,
+                sched: Arc::clone(&vcore0_sched),
                 cap_revoked: false,
                 generation: 0,
-                sys_ring: Some(vcore0_sys_ring),
-                pending_wait_any: Vec::new(),
-                timer_deadline_ns: None,
+                sys_ring: Some(Arc::clone(&vcore0_sys_ring)),
             }],
             boot_module_frames: Vec::new(),
             boot_pa,
@@ -2603,6 +2747,7 @@ impl KernelRuntime {
 
             // Wire capability-backed PeerRingPair Doorbells and CDT-derived CapEndpoint.
             if let Some((ridx, ep_id, parent_rights, parent_cdt)) = peer_ring_binding {
+                vcore0_sys_ring.record_watch_idx(WATCH_IDX_PEER);
                 let (peer_db_idx, tap_active) = {
                     let mut ipc = IPC_STATE.lock();
                     let tap_active = ipc.peer_rings[ridx].tap.is_some();
@@ -2618,12 +2763,18 @@ impl KernelRuntime {
                         ipc.peer_rings[ridx].producer_ring_va = PEER_PROD_VA;
                         ipc.peer_rings[ridx].producer_slab_va = SLAB_VA;
                         ipc.doorbells[db_to_prod].target_domain_id = id;
+                        ipc.doorbells[db_to_prod].target_vcore = 0;
+                        ipc.doorbells[db_to_prod].target_fast = Some(Arc::clone(&vcore0_sys_ring));
+                        ipc.doorbells[db_to_prod].target_sched = Some(Arc::clone(&vcore0_sched));
                         (db_to_cons, tap_active)
                     } else {
                         ipc.peer_rings[ridx].consumer_domain_id = Some(id);
                         ipc.peer_rings[ridx].consumer_ring_va = PEER_PROD_VA;
                         ipc.peer_rings[ridx].consumer_slab_va = SLAB_VA;
                         ipc.doorbells[db_to_cons].target_domain_id = id;
+                        ipc.doorbells[db_to_cons].target_vcore = 0;
+                        ipc.doorbells[db_to_cons].target_fast = Some(Arc::clone(&vcore0_sys_ring));
+                        ipc.doorbells[db_to_cons].target_sched = Some(Arc::clone(&vcore0_sched));
                         (db_to_prod, tap_active)
                     }
                 };

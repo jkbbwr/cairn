@@ -50,7 +50,7 @@ impl KernelRuntime {
             return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
         }
         if self.domains[tidx].syscall_trap_supervisor.is_some()
-            || self.domains[tidx].vcores[0].state != VCoreState::Created
+            || self.domains[tidx].vcores[0].state() != VCoreState::Created
         {
             return Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0);
         }
@@ -119,7 +119,7 @@ impl KernelRuntime {
         // A syscall-trapped foreign domain never accesses Cairn's native ring/bootstrap
         // mappings. Unmap them before start so unmodified foreign ELFs (e.g. static musl
         // linked at 0x0100_0000) observe a clean, collision-free virtual address space.
-        if self.domains[tidx].vcores[0].state == VCoreState::Created {
+        if self.domains[tidx].vcores[0].state() == VCoreState::Created {
             let child = &self.domains[tidx];
             let asid = child.vspace_token.asid;
             let stack_base = child
@@ -182,7 +182,7 @@ impl KernelRuntime {
         let trapped_vidx = if sqe.args[3] != 0 {
             let explicit = (sqe.args[3] - 1) as usize;
             if explicit < self.domains[tidx].vcores.len()
-                && self.domains[tidx].vcores[explicit].state == VCoreState::SyscallTrapped
+                && self.domains[tidx].vcores[explicit].state() == VCoreState::SyscallTrapped
             {
                 explicit
             } else {
@@ -192,7 +192,7 @@ impl KernelRuntime {
             match self.domains[tidx]
                 .vcores
                 .iter()
-                .position(|vc| vc.state == VCoreState::SyscallTrapped)
+                .position(|vc| vc.state() == VCoreState::SyscallTrapped)
             {
                 Some(vi) => vi,
                 None => return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
@@ -334,8 +334,10 @@ impl KernelRuntime {
                     let mut woke = false;
                     let vcount = self.domains[vidx].vcores.len();
                     for vi in 0..vcount {
-                        if matches!(self.domains[vidx].vcores[vi].state, VCoreState::Parked { .. })
-                        {
+                        if matches!(
+                            self.domains[vidx].vcores[vi].state(),
+                            VCoreState::Parked { .. }
+                        ) {
                             self.domains[vidx].vcores[vi].set_state(VCoreState::Runnable);
                             self.domains[vidx].vcores[vi]
                                 .lock_sched()

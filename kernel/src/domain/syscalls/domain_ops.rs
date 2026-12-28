@@ -1,7 +1,6 @@
 //! Domain/VCore lifecycle, inspection, SQPOLL enablement, and telemetry/kmsg mapping handlers.
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use cairn_abi::{CapId, Cqe, PAGE_SIZE, Sqe, TrustTier, cap_rights, domain_priv, errno};
@@ -177,7 +176,7 @@ impl KernelRuntime {
             .enumerate()
             .skip(1)
             .find_map(|(i, vc)| {
-                (vc.state == VCoreState::Dead
+                (vc.state() == VCoreState::Dead
                     && vc.cap_revoked
                     && vc.running_on().is_none()
                     && vc.sys_ring.is_none())
@@ -322,13 +321,10 @@ impl KernelRuntime {
                     VCoreState::Runnable,
                 ));
                 let slot = VCoreSlot {
-                    state: VCoreState::Runnable,
                     sched,
                     cap_revoked: false,
                     generation: next_gen,
                     sys_ring,
-                    pending_wait_any: Vec::new(),
-                    timer_deadline_ns: None,
                 };
                 if reuse_slot.is_some() {
                     self.domains[tidx].vcores[vcore_idx] = slot;
@@ -389,7 +385,7 @@ impl KernelRuntime {
         let Some(tidx) = self.find_domain_idx(target_id) else {
             return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
         };
-        if self.domains[tidx].vcores[0].state != VCoreState::Created {
+        if self.domains[tidx].vcores[0].state() != VCoreState::Created {
             return Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0);
         }
 
@@ -490,7 +486,7 @@ impl KernelRuntime {
         if target_vcore >= self.domains[domain_idx].vcores.len() {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
         }
-        if self.domains[domain_idx].vcores[target_vcore].state == VCoreState::Dead
+        if self.domains[domain_idx].vcores[target_vcore].state() == VCoreState::Dead
             || self.domains[domain_idx].vcores[target_vcore]
                 .sys_ring
                 .is_none()
@@ -506,9 +502,7 @@ impl KernelRuntime {
         {
             sr.signal_wakeup(VCORE_WAKE_WATCH_IDX);
         }
-        let has_wait_any = !self.domains[domain_idx].vcores[target_vcore]
-            .pending_wait_any
-            .is_empty();
+        let has_wait_any = self.domains[domain_idx].vcores[target_vcore].has_pending_wait_any();
         let has_cq_room = self.domains[domain_idx].vcores[target_vcore]
             .sys_ring
             .as_ref()

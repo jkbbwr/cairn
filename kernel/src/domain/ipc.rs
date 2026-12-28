@@ -2,6 +2,7 @@
 //! shared buffer slabs, escrow capability transfers, ring tap interposition, and
 //! CSpace/CDT capability insertion helpers.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
@@ -99,7 +100,7 @@ impl KernelRuntime {
     ) {
         let vidx = self.domains[target_idx].resolve_live_vcore(target_vcore);
         self.push_system_cqe_vcore_inner(target_idx, vidx, cqe);
-        if !self.domains[target_idx].vcores[vidx].pending_wait_any.is_empty() {
+        if self.domains[target_idx].vcores[vidx].has_pending_wait_any() {
             let _ = self.poll_vcore_wait_any(target_idx, vidx, crate::arch::monotonic_ns());
         }
     }
@@ -637,6 +638,10 @@ impl KernelRuntime {
             .vcores
             .get(initial_target_vcore as usize)
             .and_then(|v| v.sys_ring.clone());
+        let initial_target_sched = self.domains[target_idx]
+            .vcores
+            .get(initial_target_vcore as usize)
+            .map(|v| Arc::clone(&v.sched));
         if let Some(ref tf) = initial_target_fast {
             tf.record_watch_idx(WATCH_IDX_PEER);
         }
@@ -655,6 +660,7 @@ impl KernelRuntime {
                 ipc.doorbells[db_to_prod].target_domain_id = target_dom_id;
                 ipc.doorbells[db_to_prod].target_vcore = initial_target_vcore;
                 ipc.doorbells[db_to_prod].target_fast = initial_target_fast;
+                ipc.doorbells[db_to_prod].target_sched = initial_target_sched;
             } else {
                 ipc.peer_rings[ridx].consumer_domain_id = Some(target_dom_id);
                 ipc.peer_rings[ridx].consumer_ring_va = base_va;
@@ -662,6 +668,7 @@ impl KernelRuntime {
                 ipc.doorbells[db_to_cons].target_domain_id = target_dom_id;
                 ipc.doorbells[db_to_cons].target_vcore = initial_target_vcore;
                 ipc.doorbells[db_to_cons].target_fast = initial_target_fast;
+                ipc.doorbells[db_to_cons].target_sched = initial_target_sched;
             }
         }
         if tap.is_some() {
@@ -720,9 +727,7 @@ impl KernelRuntime {
                 if let Some(sr) = self.domains[target_idx].vcores[vidx].sys_ring.as_ref() {
                     sr.signal_wakeup(watch_idx);
                 }
-                let has_wait_any = !self.domains[target_idx].vcores[vidx]
-                    .pending_wait_any
-                    .is_empty();
+                let has_wait_any = self.domains[target_idx].vcores[vidx].has_pending_wait_any();
                 let has_cq_room = self.domains[target_idx].vcores[vidx]
                     .sys_ring
                     .as_ref()
@@ -776,7 +781,7 @@ impl KernelRuntime {
             sqe.args[0] as usize
         };
         if requested_vcore >= self.domains[domain_idx].vcores.len()
-            || self.domains[domain_idx].vcores[requested_vcore].state == super::VCoreState::Dead
+            || self.domains[domain_idx].vcores[requested_vcore].state() == super::VCoreState::Dead
             || self.domains[domain_idx].vcores[requested_vcore]
                 .sys_ring
                 .is_none()
@@ -788,6 +793,9 @@ impl KernelRuntime {
         let bound_fast = self.domains[domain_idx].vcores[requested_vcore]
             .sys_ring
             .clone();
+        let bound_sched = Some(Arc::clone(
+            &self.domains[domain_idx].vcores[requested_vcore].sched,
+        ));
         let mut ipc = IPC_STATE.lock();
         let mut bound = false;
         if let Some(target) = ipc.doorbells.get_mut(db_id) {
@@ -797,6 +805,7 @@ impl KernelRuntime {
                 }
                 target.target_vcore = requested_vcore as u32;
                 target.target_fast = bound_fast.clone();
+                target.target_sched = bound_sched.clone();
                 bound = true;
             }
         }
@@ -824,6 +833,7 @@ impl KernelRuntime {
                         }
                         target.target_vcore = requested_vcore as u32;
                         target.target_fast = bound_fast;
+                        target.target_sched = bound_sched;
                         bound = true;
                     }
                 }
@@ -879,6 +889,10 @@ impl KernelRuntime {
             .vcores
             .get(resolved_vidx)
             .and_then(|v| v.sys_ring.clone());
+        let target_sched = self.domains[tidx]
+            .vcores
+            .get(resolved_vidx)
+            .map(|v| Arc::clone(&v.sched));
         if let Some(ref tf) = target_fast {
             tf.record_watch_idx(watch_idx);
         }
@@ -892,6 +906,7 @@ impl KernelRuntime {
                 watch_gen,
                 pending_signals: 0,
                 target_fast,
+                target_sched,
             });
             idx
         };
