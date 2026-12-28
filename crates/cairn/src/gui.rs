@@ -787,12 +787,19 @@ impl GuiWindow {
     /// doorbell notification arrives (zero busy-spinning).
     pub fn wait_timeout_ns(&mut self, timeout_ns: u64) {
         let _ = crate::__rt::with_runtime(|rt| {
+            // Drain stale doorbell `watch_cqe`s and `ActiveBitmap` bits left over from recent
+            // `fb-svc`/`audio-svc`/`proc` RPC replies so `OP_WAIT_ANY(SELF_SYSTEM_RING)` actually
+            // parks instead of returning immediately on an old unread CQE.
+            rt.drain_active_bitmap();
+            let _ = rt.sys.drain_cq(|_| {});
             let ud = rt.alloc_ud();
             let _ = rt.sys.wait_any(
                 [CapId::SELF_SYSTEM_RING, CapId::INVALID, CapId::INVALID],
                 timeout_ns,
                 ud,
             );
+            rt.drain_active_bitmap();
+            let _ = rt.sys.drain_cq(|_| {});
         });
     }
 

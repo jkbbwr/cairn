@@ -1327,11 +1327,9 @@ impl InitShellHost {
             args_owned.push(String::from("--gui"));
         }
 
-        let quota_override = match name {
-            "clock" | "mixer" => Some(4 * 1024 * 1024),
-            "tracker" => Some(8 * 1024 * 1024),
-            _ => None,
-        };
+        // Let all GUI apps inherit the generous default user quota so full-tile surfaces
+        // never fall back to tiny scaled/pillarboxed buffers on 1280x800+ displays.
+        let quota_override: Option<u64> = None;
 
         let elf_bytes = self.load_elf_bytes(name)?;
         let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();

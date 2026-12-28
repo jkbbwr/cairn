@@ -54,8 +54,8 @@ const DEFAULT_GUI_W: u32 = 560;
 const DEFAULT_GUI_H: u32 = 440;
 const MIN_GUI_W: u32 = 320;
 const MIN_GUI_H: u32 = 260;
-const MAX_GUI_W: u32 = 1280;
-const MAX_GUI_H: u32 = 800;
+const MAX_GUI_W: u32 = 2560;
+const MAX_GUI_H: u32 = 1600;
 
 /// Refresh interval for live `audio-svc` streams & telemetry (`250 ms`).
 const REFRESH_INTERVAL_NS: u64 = 250_000_000;
@@ -983,10 +983,8 @@ fn run_gui() -> Result<()> {
                         }
                         fb_input_kind::POINTER_BUTTON => {
                             let pressed = (ev.flags & fb_input_mod::PRESSED) != 0;
-                            if (ev.flags & fb_input_mod::ABS) != 0 || ev.x != 0 || ev.y != 0 {
-                                state.pointer_x = ev.x;
-                                state.pointer_y = ev.y;
-                            }
+                            state.pointer_x = ev.x;
+                            state.pointer_y = ev.y;
                             if !pressed {
                                 state.dragging = None;
                                 continue;

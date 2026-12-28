@@ -2806,8 +2806,8 @@ impl Compositor {
                     .find(|s| s.workspace == ws && s.contains_point(cx, cy))
                 {
                     if !sak || target.is_admin_surface() {
-                        let local_x = self.cursor_x - (target.content_x as i32);
-                        let local_y = self.cursor_y - (target.content_y as i32);
+                        let (local_x, local_y) =
+                            map_cursor_to_surface(target, self.cursor_x, self.cursor_y);
                         target.push_input(FbInputEvent::pointer_move(local_x, local_y, true));
                     }
                 }
@@ -2828,8 +2828,8 @@ impl Compositor {
                     .find(|s| s.focused && s.workspace == ws)
                 {
                     if !sak || focused.is_admin_surface() {
-                        let local_x = self.cursor_x - (focused.content_x as i32);
-                        let local_y = self.cursor_y - (focused.content_y as i32);
+                        let (local_x, local_y) =
+                            map_cursor_to_surface(focused, self.cursor_x, self.cursor_y);
                         focused.push_input(FbInputEvent::pointer_button_at(
                             button, pressed, local_x, local_y,
                         ));
@@ -3228,6 +3228,71 @@ fn draw_window_chrome(canvas: &mut Canvas<'_>, s: &SurfaceEntry) {
 }
 
 
+/// Computes the aspect-preserving destination rect `(fit_x, fit_y, fit_w, fit_h)` inside
+/// `s`'s tiled content area used by both [`blit_surface_region`] and pointer coordinate mapping.
+#[inline]
+fn surface_fit_rect(s: &SurfaceEntry) -> (u32, u32, u32, u32) {
+    if s.buf_w == 0
+        || s.buf_h == 0
+        || s.content_w == 0
+        || s.content_h == 0
+        || (s.buf_w == s.content_w && s.buf_h == s.content_h)
+    {
+        return (s.content_x, s.content_y, s.content_w, s.content_h);
+    }
+    let cw = s.content_w as u64;
+    let ch = s.content_h as u64;
+    let bw = s.buf_w as u64;
+    let bh = s.buf_h as u64;
+
+    let (fit_w, fit_h) = if cw * bh <= ch * bw {
+        let w = cw.max(1);
+        let h = ((w * bh) / bw).max(1).min(ch);
+        (w as u32, h as u32)
+    } else {
+        let h = ch.max(1);
+        let w = ((h * bw) / bh).max(1).min(cw);
+        (w as u32, h as u32)
+    };
+    let pad_x = (s.content_w.saturating_sub(fit_w)) / 2;
+    let pad_y = (s.content_h.saturating_sub(fit_h)) / 2;
+    (
+        s.content_x.saturating_add(pad_x),
+        s.content_y.saturating_add(pad_y),
+        fit_w,
+        fit_h,
+    )
+}
+
+/// Maps screen-space cursor `(cursor_x, cursor_y)` into `s`'s buffer-local pixel coordinates,
+/// inverting any aspect-preserving scaling + letterboxing/pillarboxing performed by
+/// [`blit_surface_region`].
+#[inline]
+fn map_cursor_to_surface(s: &SurfaceEntry, cursor_x: i32, cursor_y: i32) -> (i32, i32) {
+    if s.mapped_va == 0
+        || s.buf_w == 0
+        || s.buf_h == 0
+        || s.content_w == 0
+        || s.content_h == 0
+        || (s.buf_w == s.content_w && s.buf_h == s.content_h)
+    {
+        return (
+            cursor_x - (s.content_x as i32),
+            cursor_y - (s.content_y as i32),
+        );
+    }
+    let (fit_x, fit_y, fit_w, fit_h) = surface_fit_rect(s);
+    if fit_w == 0 || fit_h == 0 {
+        return (0, 0);
+    }
+    let rel_x = (cursor_x - (fit_x as i32)) as i64;
+    let rel_y = (cursor_y - (fit_y as i32)) as i64;
+    // Floor-divide so negative coordinates outside the fitted box stay strictly negative.
+    let bx = (rel_x * (s.buf_w as i64)).div_euclid(fit_w as i64) as i32;
+    let by = (rel_y * (s.buf_h as i64)).div_euclid(fit_h as i64) as i32;
+    (bx, by)
+}
+
 /// Blits a clipped dirty rectangle directly from a surface's zero-copy read-only `MemoryObject`
 /// into the compositor's [`Canvas`] strictly within the surface's content bounds.
 fn blit_surface_region(
@@ -3268,25 +3333,11 @@ fn blit_surface_region(
     // Aspect-preserving scaled blit for fixed-size surfaces (e.g. DOOM 320x200 / 640x400) whose
     // pixel buffer dimensions do not match the compositor's tiled content rect.
     if s.buf_w != s.content_w || s.buf_h != s.content_h {
-        let cw = s.content_w as u64;
-        let ch = s.content_h as u64;
         let bw = s.buf_w as u64;
         let bh = s.buf_h as u64;
-
-        let (fit_w, fit_h) = if cw * bh <= ch * bw {
-            let w = cw.max(1);
-            let h = ((w * bh) / bw).max(1).min(ch);
-            (w as u32, h as u32)
-        } else {
-            let h = ch.max(1);
-            let w = ((h * bw) / bh).max(1).min(cw);
-            (w as u32, h as u32)
-        };
-
-        let pad_x = (s.content_w.saturating_sub(fit_w)) / 2;
-        let pad_y = (s.content_h.saturating_sub(fit_h)) / 2;
-        let fit_x = s.content_x.saturating_add(pad_x);
-        let fit_y = s.content_y.saturating_add(pad_y);
+        let (fit_x, fit_y, fit_w, fit_h) = surface_fit_rect(s);
+        let pad_x = fit_x.saturating_sub(s.content_x);
+        let pad_y = fit_y.saturating_sub(s.content_y);
 
         // Clear letterbox / pillarbox bars once after layout/attach (avoid marking black
         // bars dirty on every subsequent frame of a 60 FPS fixed-size surface like DOOM).
@@ -4245,5 +4296,19 @@ mod tests {
                 Ok(false)
             );
         }
+
+        // Pointer mapping on a scaled/letterboxed surface must invert the exact fit rect:
+        // center of content rect -> center of 320x200 buffer (160, 100), and top-left of
+        // the fitted rect -> (0, 0).
+        let s = &comp.surfaces[0];
+        let (fit_x, fit_y, fit_w, fit_h) = surface_fit_rect(s);
+        assert_eq!(map_cursor_to_surface(s, fit_x as i32, fit_y as i32), (0, 0));
+        let (cx, cy) = map_cursor_to_surface(
+            s,
+            (fit_x + fit_w / 2) as i32,
+            (fit_y + fit_h / 2) as i32,
+        );
+        assert!((cx - 160).abs() <= 1, "expected ~160, got {cx}");
+        assert!((cy - 100).abs() <= 1, "expected ~100, got {cy}");
     }
 }

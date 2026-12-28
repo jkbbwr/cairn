@@ -309,12 +309,14 @@ impl<M, const N: usize> ClientSlotTable<M, N> {
         let primary_empty = primary.peer_mut().arm_notify_and_check_empty();
         let clients_empty = self.arm_all_notify_and_check_empty();
         if primary_empty && clients_empty && !active_bitmap.any_pending(primary.watch_words()) {
+            let _ = sys.drain_cq(|_| {});
             let _ = wait_any_ready(
                 sys,
                 [CapId::SELF_SYSTEM_RING, CapId::INVALID, CapId::INVALID],
                 timeout_ns,
                 next_ud,
             );
+            let _ = sys.drain_cq(|_| {});
             true
         } else {
             false
@@ -568,12 +570,14 @@ pub fn park_with_wait_any(
     if server.peer_mut().arm_notify_and_check_empty()
         && !active_bitmap.any_pending(server.watch_words())
     {
+        let _ = sys.drain_cq(|_| {});
         let _ = wait_any_ready(
             sys,
             [CapId::SELF_SYSTEM_RING, CapId::INVALID, CapId::INVALID],
             timeout_ns,
             next_ud,
         );
+        let _ = sys.drain_cq(|_| {});
         true
     } else {
         false
