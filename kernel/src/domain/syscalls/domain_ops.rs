@@ -1,5 +1,6 @@
 //! Domain/VCore lifecycle, inspection, SQPOLL enablement, and telemetry/kmsg mapping handlers.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
@@ -11,7 +12,9 @@ use cairn_rt::USER_BOOTSTRAP_VA;
 
 use crate::arch::user::UserContext;
 use crate::arch::{MAX_CPUS, MapFlags};
-use crate::domain::state::{CORE_STATES, DOMAIN_META_STATE_NONE, IPC_STATE, QUOTAS, domain_meta};
+use crate::domain::state::{
+    CORE_STATES, DOMAIN_META_STATE_NONE, IPC_STATE, QUOTAS, VCoreSchedHandle, domain_meta,
+};
 use crate::domain::{
     KernelRuntime, MAX_USER_VA_END, MAX_VCORES_PER_DOMAIN, RESERVED_CTRL_CQ_HEADROOM,
     SPAWN_ROLE_IPC_CONSUMER, SPAWN_ROLE_IPC_PRODUCER, SPAWN_ROLE_STANDALONE, VCORE_WAKE_WATCH_IDX,
@@ -176,7 +179,7 @@ impl KernelRuntime {
             .find_map(|(i, vc)| {
                 (vc.state == VCoreState::Dead
                     && vc.cap_revoked
-                    && vc.running_on.is_none()
+                    && vc.running_on().is_none()
                     && vc.sys_ring.is_none())
                 .then_some(i)
             });
@@ -304,13 +307,23 @@ impl KernelRuntime {
             None,
         ) {
             Ok((vcore_cap, _)) => {
-                let slot = VCoreSlot {
+                let tier = self.domains[tidx].trust_tier;
+                let vspace_token = self.domains[tidx].vspace_token;
+                let dom_mem = Arc::clone(&self.domains[tidx].mem);
+                let sched = Arc::new(VCoreSchedHandle::new(
+                    tidx,
+                    vcore_idx,
+                    target_id,
+                    tier,
+                    vspace_token,
+                    dom_mem,
+                    sys_ring.clone(),
                     ctx,
+                    VCoreState::Runnable,
+                ));
+                let slot = VCoreSlot {
                     state: VCoreState::Runnable,
-                    running_on: None,
-                    last_cpu: None,
-                    queued_on: None,
-                    slice_used_ns: 0,
+                    sched,
                     cap_revoked: false,
                     generation: next_gen,
                     sys_ring,
@@ -403,7 +416,7 @@ impl KernelRuntime {
             ctx.rsp = sp;
         }
         self.domains[tidx].entry_va = entry_va;
-        self.domains[tidx].vcores[0].ctx = ctx;
+        self.domains[tidx].vcores[0].lock_sched().ctx = ctx;
         self.domains[tidx].vcores[0].set_state(VCoreState::Runnable);
         self.sync_domain_meta(tidx);
         self.enqueue_and_wake(tidx, 0);
@@ -463,6 +476,7 @@ impl KernelRuntime {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
         }
         self.domains[domain_idx].vcores[vcore_idx]
+            .lock_sched()
             .ctx
             .set_tls(tls_base);
         Cqe::simple(sqe.user_data, errno::OK, 0)
@@ -565,7 +579,7 @@ impl KernelRuntime {
             // Synchronize with any concurrent zero-`SCHED` fast-path on VCore 0 or remote
             // `OP_DOORBELL_RING` targeting VCore 0 BEFORE SQPOLL activates on Core 1.
             let me_cpu = crate::arch::current_cpu().cpu_id;
-            if let Some(v0_cpu) = self.domains[domain_idx].vcores[0].running_on {
+            if let Some(v0_cpu) = self.domains[domain_idx].vcores[0].running_on() {
                 if v0_cpu != me_cpu {
                     if (v0_cpu as usize) < MAX_CPUS {
                         CORE_STATES[v0_cpu as usize]

@@ -26,7 +26,8 @@ pub use cpu::{
     wait_for_interrupt_atomic,
 };
 pub use gic::{
-    enable_external_irq, mask_external_irq, pop_pending_external_irq, unmask_external_irq,
+    enable_external_irq, has_pending_external_irq, mask_external_irq, pop_pending_external_irq,
+    unmask_external_irq,
 };
 pub use mm::map_kernel_mmio_region;
 pub use smp::{

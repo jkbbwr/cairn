@@ -36,8 +36,8 @@ pub use smp::{
 };
 #[allow(unused_imports)]
 pub use trap::{
-    arm_timer_deadline, enable_external_irq, mask_external_irq, pop_pending_external_irq,
-    unmask_external_irq,
+    arm_timer_deadline, enable_external_irq, has_pending_external_irq, mask_external_irq,
+    pop_pending_external_irq, unmask_external_irq,
 };
 pub use vspace::map_kernel_mmio_region;
 

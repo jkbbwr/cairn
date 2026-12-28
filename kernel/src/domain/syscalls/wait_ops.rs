@@ -562,6 +562,7 @@ impl KernelRuntime {
                                         self.domains[vidx].vcores[vi]
                                             .set_state(VCoreState::Runnable);
                                         self.domains[vidx].vcores[vi]
+                                            .lock_sched()
                                             .ctx
                                             .set_return(errno::ERR_DEADLOCK);
                                         self.enqueue_and_wake(vidx, vi);

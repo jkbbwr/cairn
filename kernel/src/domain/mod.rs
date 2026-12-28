@@ -57,7 +57,8 @@ use state::{
     GLOBAL_RUNNABLE_COUNT, HAS_CONSOLE_WAITERS, IDLE_SCHED_CORES, IPC_STATE, PEER_RING_COUNT,
     PENDING_QSBR_RECLAIM, PENDING_WAIT_DEADLINES, QUOTAS, SCHED, SCHED_READY, SCHED_WAKE_SEQ,
     SQPOLL_SLEEPING, STANDALONE_SLAB_PAGES, VCORE_FAST_DEAD, VCORE_FAST_OTHER, VCORE_FAST_PARKED,
-    VCORE_FAST_RUNNABLE, VCoreFastState, decrement_global_runnable, domain_meta,
+    IrqSpinLockGuard, VCORE_FAST_RUNNABLE, VCoreFastState, VCoreSchedHandle, VCoreSchedMutable,
+    decrement_global_runnable, domain_meta,
 };
 
 /// Strictly lower canonical user VA ceiling valid across Sv39, Sv48, x86_64, and AArch64.
@@ -354,12 +355,8 @@ pub(super) const fn decode_vcore_obj_id(obj_id: u64) -> (u32, usize, u32) {
 }
 
 struct VCoreSlot {
-    ctx: UserContext,
     state: VCoreState,
-    running_on: Option<u32>,
-    last_cpu: Option<u32>,
-    queued_on: Option<usize>,
-    slice_used_ns: u64,
+    sched: Arc<VCoreSchedHandle>,
     cap_revoked: bool,
     generation: u32,
     sys_ring: Option<Arc<VCoreFastState>>,
@@ -381,8 +378,25 @@ fn vcore_fast_state_code(state: VCoreState) -> u8 {
 
 impl VCoreSlot {
     #[inline]
+    pub(super) fn lock_sched(&self) -> IrqSpinLockGuard<'_, VCoreSchedMutable> {
+        self.sched.lock()
+    }
+
+    #[inline]
+    pub(super) fn running_on(&self) -> Option<u32> {
+        self.sched.lock().running_on
+    }
+
+    #[inline]
     pub(super) fn set_state(&mut self, next: VCoreState) {
         self.state = next;
+        {
+            let mut st = self.sched.lock();
+            st.state = next;
+            if next == VCoreState::Dead {
+                st.dead = true;
+            }
+        }
         if let Some(ref fast) = self.sys_ring {
             fast.state.store(vcore_fast_state_code(next), Ordering::SeqCst);
         }
@@ -793,7 +807,7 @@ impl Domain {
 
     #[inline]
     fn any_vcore_running(&self) -> bool {
-        self.vcores.iter().any(|v| v.running_on.is_some())
+        self.vcores.iter().any(|v| v.running_on().is_some())
     }
 
     /// Resolves a target `vcore_idx` to a live VCore with a `VCoreSysRing`, falling back to `0`.
@@ -843,6 +857,207 @@ impl Domain {
         } else {
             DOMAIN_STATE_EXITED
         }
+    }
+}
+
+/// Zero-`SCHED` idle-first SMP runqueue placement for an unowned runnable [`VCoreSchedHandle`].
+///
+/// Lock order: Level 2 (`handle.lock()`) -> Level 3 (`CPU_RUNQUEUES[target_cpu].lock()`).
+/// 1. Prefer `st.last_cpu` ONLY when that core is currently idle (warm L1/L2 cache hit).
+/// 2. Otherwise pick any other idle online non-SQPOLL CPU via round-robin spread so waking
+///    services never pile onto a busy CPU 0 while sibling cores sit idle.
+/// 3. If all CPUs are busy, prefer a core running a lower-priority tier (so `System` can
+///    preempt noisy `User`/`Untrusted` VCores immediately), breaking ties by lowest load.
+fn enqueue_slot_runnable(handle: &Arc<VCoreSchedHandle>) -> Option<u32> {
+    static NEXT_PLACE_CPU: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
+
+    let mut st = handle.lock();
+    if st.dead
+        || st.state != VCoreState::Runnable
+        || st.running_on.is_some()
+        || st.queued_on.is_some()
+        || handle.dom_mem.is_dead()
+    {
+        return None;
+    }
+    let wake_tier = handle.tier;
+    let last_cpu = st.last_cpu;
+    let online = (crate::arch::online_cpu_count() as usize).clamp(1, MAX_CPUS);
+    let sqpoll_active = scheduler::sqpoll_mode_active();
+    let me = (crate::arch::current_cpu().cpu_id as usize).min(MAX_CPUS - 1);
+
+    let is_eligible_cpu = |c: usize| -> bool { !(sqpoll_active && c == 1 && online > 1) };
+    let is_idle_cpu = |c: usize| -> bool {
+        is_eligible_cpu(c)
+            && CORE_STATES[c].running_domain.load(Ordering::Acquire) == CORE_IDLE_DOMAIN
+            && CORE_STATES[c].local_runnable_hint.load(Ordering::Acquire) == 0
+    };
+
+    let target_cpu = if let Some(pref) = last_cpu
+        && (pref as usize) < online
+        && is_idle_cpu(pref as usize)
+        && !(online > 1 && pref as usize == me)
+    {
+        pref as usize
+    } else {
+        // Round-robin search for an idle CPU (preferring a remote core over `me`).
+        let start = (NEXT_PLACE_CPU.fetch_add(1, Ordering::Relaxed) as usize) % online;
+        let mut idle_pick: Option<usize> = None;
+        let mut self_idle: Option<usize> = None;
+        for step in 0..online {
+            let c = (start + step) % online;
+            if is_idle_cpu(c) {
+                if online > 1 && c == me {
+                    self_idle = Some(c);
+                } else {
+                    idle_pick = Some(c);
+                    break;
+                }
+            }
+        }
+        if let Some(c) = idle_pick.or(self_idle) {
+            c
+        } else {
+            // All CPUs busy: pick least-loaded core, preferring a core currently executing
+            // a lower-priority tier when a higher-priority VCore (`Kernel`/`System`) wakes.
+            let mut best_c = 0usize;
+            let mut best_score = usize::MAX;
+            for step in 0..online {
+                let c = (start + step) % online;
+                if !is_eligible_cpu(c) {
+                    continue;
+                }
+                let qlen = CORE_STATES[c].local_runnable_hint.load(Ordering::Acquire) as usize;
+                let run_tier = CORE_STATES[c].running_tier_opt();
+                let tier_pen = match run_tier {
+                    Some(rt) if (wake_tier as u8) < (rt as u8) => 0usize,
+                    Some(_) => 2usize,
+                    None => 0usize,
+                };
+                let self_pen = usize::from(online > 1 && c == me);
+                let score = (qlen << 2) + (tier_pen << 1) + self_pen;
+                if score < best_score {
+                    best_score = score;
+                    best_c = c;
+                }
+            }
+            best_c
+        }
+    };
+
+    {
+        let mut q = CPU_RUNQUEUES[target_cpu].lock();
+        q.entries.push_back(Arc::clone(handle));
+        CORE_STATES[target_cpu]
+            .local_runnable_hint
+            .store(q.entries.len() as u32, Ordering::Release);
+        GLOBAL_RUNNABLE_COUNT.fetch_add(1, Ordering::AcqRel);
+    }
+    st.queued_on = Some(target_cpu);
+    drop(st);
+    SCHED_WAKE_SEQ.fetch_add(1, Ordering::Release);
+    Some(target_cpu as u32)
+}
+
+/// Zero-`SCHED` enqueue + idle-core wakeup + priority-tier preemption IPI for a [`VCoreSchedHandle`].
+#[inline]
+fn enqueue_and_wake_slot(handle: &Arc<VCoreSchedHandle>) {
+    let wake_tier = handle.tier;
+    if let Some(target_cpu) = enqueue_slot_runnable(handle) {
+        fence(Ordering::SeqCst);
+        let me = crate::arch::current_cpu().cpu_id;
+        let woke_idle = nudge_idle_scheduler_core_prefer_if_sleeping(me, Some(target_cpu));
+        if !woke_idle && wake_tier <= TrustTier::System {
+            // All cores busy: preempt a core running a lower-priority tier immediately so
+            // noisy User/Untrusted loops cannot add latency to System services.
+            let online = (crate::arch::online_cpu_count() as usize).clamp(1, MAX_CPUS);
+            let sqpoll_active = scheduler::sqpoll_mode_active();
+            let mut victim: Option<usize> = None;
+            let t = target_cpu as usize;
+            if t < online
+                && t != me as usize
+                && !(sqpoll_active && t == 1 && online > 1)
+                && CORE_STATES[t]
+                    .running_tier_opt()
+                    .is_some_and(|rt| (wake_tier as u8) < (rt as u8))
+            {
+                victim = Some(t);
+            } else {
+                for c in 0..online {
+                    if c == me as usize || (sqpoll_active && c == 1 && online > 1) {
+                        continue;
+                    }
+                    if CORE_STATES[c]
+                        .running_tier_opt()
+                        .is_some_and(|rt| (wake_tier as u8) < (rt as u8))
+                    {
+                        victim = Some(c);
+                        break;
+                    }
+                }
+            }
+            if let Some(vcpu) = victim {
+                CORE_STATES[vcpu].need_resched.store(true, Ordering::Release);
+                fence(Ordering::SeqCst);
+                crate::arch::send_ipi(vcpu as u32);
+            } else if (me as usize) < MAX_CPUS
+                && CORE_STATES[me as usize]
+                    .running_tier_opt()
+                    .is_some_and(|rt| (wake_tier as u8) < (rt as u8))
+            {
+                CORE_STATES[me as usize]
+                    .need_resched
+                    .store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Zero-`SCHED` removal of `handle` from whichever CPU runqueue currently holds it (if any).
+///
+/// Lock order: Level 2 (`handle.lock()`) -> Level 3 (`CPU_RUNQUEUES[c].lock()`).
+fn remove_slot_from_runqueue(handle: &Arc<VCoreSchedHandle>) {
+    let mut st = handle.lock();
+    let Some(c) = st.queued_on.take() else {
+        return;
+    };
+    let mut q = CPU_RUNQUEUES[c].lock();
+    if let Some(pos) = q.entries.iter().position(|e| Arc::ptr_eq(e, handle)) {
+        q.entries.remove(pos);
+        CORE_STATES[c]
+            .local_runnable_hint
+            .store(q.entries.len() as u32, Ordering::Release);
+        decrement_global_runnable(1);
+    }
+}
+
+/// Zero-`SCHED` migration of runnable VCores off Core 1 when Core 1 switches to `SQPOLL`.
+fn migrate_sqpoll_cpu_runqueue_lockfree() {
+    if MAX_CPUS <= 1 || CORE_STATES[1].local_runnable_hint.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let drained: Vec<Arc<VCoreSchedHandle>> = {
+        let mut q = CPU_RUNQUEUES[1].lock();
+        if q.entries.is_empty() {
+            return;
+        }
+        let count = q.entries.len() as u32;
+        let items: Vec<Arc<VCoreSchedHandle>> = q.entries.drain(..).collect();
+        CORE_STATES[1]
+            .local_runnable_hint
+            .store(0, Ordering::Release);
+        decrement_global_runnable(count);
+        items
+    };
+    for h in drained {
+        {
+            let mut st = h.lock();
+            if st.queued_on == Some(1) {
+                st.queued_on = None;
+            }
+        }
+        enqueue_and_wake_slot(&h);
     }
 }
 
@@ -954,103 +1169,16 @@ impl KernelRuntime {
         crate::arch::tlb_shootdown_asid_mask(asid, target_mask);
     }
 
-    /// Enqueues an unowned runnable `(dom_idx, vcore_idx)` using idle-first SMP placement:
-    /// 1. Prefer `vc.last_cpu` ONLY when that core is currently idle (warm L1/L2 cache hit).
-    /// 2. Otherwise pick any other idle online non-SQPOLL CPU via round-robin spread so waking
-    ///    services never pile onto a busy CPU 0 while sibling cores sit idle.
-    /// 3. If all CPUs are busy, prefer a core running a lower-priority tier (so `System` can
-    ///    preempt noisy `User`/`Untrusted` VCores immediately), breaking ties by lowest load.
+    /// Enqueues an unowned runnable `(dom_idx, vcore_idx)` using idle-first SMP placement.
     pub(super) fn enqueue_runnable(&mut self, dom_idx: usize, vcore_idx: usize) -> Option<u32> {
-        static NEXT_PLACE_CPU: core::sync::atomic::AtomicU32 =
-            core::sync::atomic::AtomicU32::new(0);
-
         if dom_idx >= self.domains.len()
             || self.domains[dom_idx].is_dead()
             || vcore_idx >= self.domains[dom_idx].vcores.len()
         {
             return None;
         }
-        let wake_tier = self.domains[dom_idx].trust_tier;
-        let vc = &self.domains[dom_idx].vcores[vcore_idx];
-        if vc.state != VCoreState::Runnable || vc.running_on.is_some() || vc.queued_on.is_some() {
-            return None;
-        }
-        let last_cpu = vc.last_cpu;
-        let online = (crate::arch::online_cpu_count() as usize).clamp(1, MAX_CPUS);
-        let sqpoll_active = scheduler::sqpoll_mode_active();
-        let me = (crate::arch::current_cpu().cpu_id as usize).min(MAX_CPUS - 1);
-
-        let is_eligible_cpu = |c: usize| -> bool { !(sqpoll_active && c == 1 && online > 1) };
-        let is_idle_cpu = |c: usize| -> bool {
-            is_eligible_cpu(c)
-                && CORE_STATES[c].running_domain.load(Ordering::Acquire) == CORE_IDLE_DOMAIN
-                && CORE_STATES[c].local_runnable_hint.load(Ordering::Acquire) == 0
-        };
-
-        let target_cpu = if let Some(pref) = last_cpu
-            && (pref as usize) < online
-            && is_idle_cpu(pref as usize)
-            && !(online > 1 && pref as usize == me)
-        {
-            pref as usize
-        } else {
-            // Round-robin search for an idle CPU (preferring a remote core over `me`).
-            let start = (NEXT_PLACE_CPU.fetch_add(1, Ordering::Relaxed) as usize) % online;
-            let mut idle_pick: Option<usize> = None;
-            let mut self_idle: Option<usize> = None;
-            for step in 0..online {
-                let c = (start + step) % online;
-                if is_idle_cpu(c) {
-                    if online > 1 && c == me {
-                        self_idle = Some(c);
-                    } else {
-                        idle_pick = Some(c);
-                        break;
-                    }
-                }
-            }
-            if let Some(c) = idle_pick.or(self_idle) {
-                c
-            } else {
-                // All CPUs busy: pick least-loaded core, preferring a core currently executing
-                // a lower-priority tier when a higher-priority VCore (`Kernel`/`System`) wakes.
-                let mut best_c = 0usize;
-                let mut best_score = usize::MAX;
-                for step in 0..online {
-                    let c = (start + step) % online;
-                    if !is_eligible_cpu(c) {
-                        continue;
-                    }
-                    let qlen = CORE_STATES[c].local_runnable_hint.load(Ordering::Acquire) as usize;
-                    let run_tier = CORE_STATES[c].running_tier_opt();
-                    // Prefer preempting a lower-priority (higher enum discriminant) running VCore.
-                    let tier_pen = match run_tier {
-                        Some(rt) if (wake_tier as u8) < (rt as u8) => 0usize,
-                        Some(_) => 2usize,
-                        None => 0usize,
-                    };
-                    let self_pen = usize::from(online > 1 && c == me);
-                    let score = (qlen << 2) + (tier_pen << 1) + self_pen;
-                    if score < best_score {
-                        best_score = score;
-                        best_c = c;
-                    }
-                }
-                best_c
-            }
-        };
-
-        {
-            let mut q = CPU_RUNQUEUES[target_cpu].lock();
-            q.entries.push_back((dom_idx, vcore_idx));
-            CORE_STATES[target_cpu]
-                .local_runnable_hint
-                .store(q.entries.len() as u32, Ordering::Release);
-            GLOBAL_RUNNABLE_COUNT.fetch_add(1, Ordering::AcqRel);
-        }
-        self.domains[dom_idx].vcores[vcore_idx].queued_on = Some(target_cpu);
-        SCHED_WAKE_SEQ.fetch_add(1, Ordering::Release);
-        Some(target_cpu as u32)
+        let handle = Arc::clone(&self.domains[dom_idx].vcores[vcore_idx].sched);
+        enqueue_slot_runnable(&handle)
     }
 
     /// Enqueues `(dom_idx, vcore_idx)` onto an idle or least-loaded CPU runqueue, wakes an
@@ -1059,59 +1187,14 @@ impl KernelRuntime {
     /// wakes while all cores are busy.
     #[inline]
     pub(super) fn enqueue_and_wake(&mut self, dom_idx: usize, vcore_idx: usize) {
-        let wake_tier = self
-            .domains
-            .get(dom_idx)
-            .map_or(TrustTier::Untrusted, |d| d.trust_tier);
-        if let Some(target_cpu) = self.enqueue_runnable(dom_idx, vcore_idx) {
-            fence(Ordering::SeqCst);
-            let me = crate::arch::current_cpu().cpu_id;
-            let woke_idle =
-                nudge_idle_scheduler_core_prefer_if_sleeping(me, Some(target_cpu));
-            if !woke_idle && wake_tier <= TrustTier::System {
-                // All cores busy: preempt a core running a lower-priority tier immediately so
-                // noisy User/Untrusted loops cannot add 10 ms latency to System services.
-                let online = (crate::arch::online_cpu_count() as usize).clamp(1, MAX_CPUS);
-                let sqpoll_active = scheduler::sqpoll_mode_active();
-                let mut victim: Option<usize> = None;
-                let t = target_cpu as usize;
-                if t < online
-                    && t != me as usize
-                    && !(sqpoll_active && t == 1 && online > 1)
-                    && CORE_STATES[t]
-                        .running_tier_opt()
-                        .is_some_and(|rt| (wake_tier as u8) < (rt as u8))
-                {
-                    victim = Some(t);
-                } else {
-                    for c in 0..online {
-                        if c == me as usize || (sqpoll_active && c == 1 && online > 1) {
-                            continue;
-                        }
-                        if CORE_STATES[c]
-                            .running_tier_opt()
-                            .is_some_and(|rt| (wake_tier as u8) < (rt as u8))
-                        {
-                            victim = Some(c);
-                            break;
-                        }
-                    }
-                }
-                if let Some(vcpu) = victim {
-                    CORE_STATES[vcpu].need_resched.store(true, Ordering::Release);
-                    fence(Ordering::SeqCst);
-                    crate::arch::send_ipi(vcpu as u32);
-                } else if (me as usize) < MAX_CPUS
-                    && CORE_STATES[me as usize]
-                        .running_tier_opt()
-                        .is_some_and(|rt| (wake_tier as u8) < (rt as u8))
-                {
-                    CORE_STATES[me as usize]
-                        .need_resched
-                        .store(true, Ordering::Release);
-                }
-            }
+        if dom_idx >= self.domains.len()
+            || self.domains[dom_idx].is_dead()
+            || vcore_idx >= self.domains[dom_idx].vcores.len()
+        {
+            return;
         }
+        let handle = Arc::clone(&self.domains[dom_idx].vcores[vcore_idx].sched);
+        enqueue_and_wake_slot(&handle);
     }
 
     /// Removes `(dom_idx, vcore_idx)` from whichever CPU runqueue currently holds it (if any)
@@ -1120,48 +1203,14 @@ impl KernelRuntime {
         if dom_idx >= self.domains.len() || vcore_idx >= self.domains[dom_idx].vcores.len() {
             return;
         }
-        let Some(c) = self.domains[dom_idx].vcores[vcore_idx].queued_on.take() else {
-            return;
-        };
-        let mut q = CPU_RUNQUEUES[c].lock();
-        if let Some(pos) = q
-            .entries
-            .iter()
-            .position(|&(d, v)| d == dom_idx && v == vcore_idx)
-        {
-            q.entries.remove(pos);
-            CORE_STATES[c]
-                .local_runnable_hint
-                .store(q.entries.len() as u32, Ordering::Release);
-            decrement_global_runnable(1);
-        }
+        let handle = Arc::clone(&self.domains[dom_idx].vcores[vcore_idx].sched);
+        remove_slot_from_runqueue(&handle);
     }
 
     /// Migrates any runnable VCores queued on Core 1 to non-SQPOLL CPUs when Core 1
     /// transitions into dedicated `SQPOLL` mode.
     pub(super) fn migrate_sqpoll_cpu_runqueue(&mut self) {
-        if MAX_CPUS <= 1 || CORE_STATES[1].local_runnable_hint.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        let drained: Vec<(usize, usize)> = {
-            let mut q = CPU_RUNQUEUES[1].lock();
-            if q.entries.is_empty() {
-                return;
-            }
-            let count = q.entries.len() as u32;
-            let items: Vec<(usize, usize)> = q.entries.drain(..).collect();
-            CORE_STATES[1]
-                .local_runnable_hint
-                .store(0, Ordering::Release);
-            decrement_global_runnable(count);
-            items
-        };
-        for (d, v) in drained {
-            if d < self.domains.len() && v < self.domains[d].vcores.len() {
-                self.domains[d].vcores[v].queued_on = None;
-                self.enqueue_and_wake(d, v);
-            }
-        }
+        migrate_sqpoll_cpu_runqueue_lockfree();
     }
 
     #[inline]
@@ -1251,7 +1300,8 @@ impl KernelRuntime {
             .pending_wait_any
             .iter()
             .any(|w| w.sources.iter().any(|s| matches!(s, WaitSource::OtherDomain(_))));
-        self.remove_from_runqueue(tidx, vidx);
+        // Mark `Dead` BEFORE removing from `CPU_RUNQUEUES` and inspecting `running_on` so no
+        // lock-free `pick_next_vcore_lockfree` on another CPU can claim this VCore concurrently.
         let running_on = {
             let vc = &mut self.domains[tidx].vcores[vidx];
             vc.set_state(VCoreState::Dead);
@@ -1260,8 +1310,9 @@ impl KernelRuntime {
             }
             vc.clear_wait_any();
             vc.set_timer_deadline(None);
-            vc.running_on
+            vc.running_on()
         };
+        self.remove_from_runqueue(tidx, vidx);
         self.sched_hints_dirty = true;
         if self.domains[tidx].futex_waiter_count() > 0 {
             let mut mem = self.domains[tidx].mem.lock();
@@ -1978,10 +2029,13 @@ impl KernelRuntime {
         }
         let vcount = self.domains[didx].vcores.len();
         for vi in 0..vcount {
+            let running_on = {
+                let vc = &mut self.domains[didx].vcores[vi];
+                vc.set_state(VCoreState::Dead);
+                vc.running_on()
+            };
             self.remove_from_runqueue(didx, vi);
-            let vc = &mut self.domains[didx].vcores[vi];
-            vc.set_state(VCoreState::Dead);
-            if let Some(cpu) = vc.running_on {
+            if let Some(cpu) = running_on {
                 if (cpu as usize) < MAX_CPUS {
                     CORE_STATES[cpu as usize]
                         .need_resched
@@ -2083,7 +2137,7 @@ impl KernelRuntime {
                     if vc.state != VCoreState::Dead {
                         active_vcores += 1;
                     }
-                    if vc.running_on.is_some() {
+                    if vc.running_on().is_some() {
                         running_vcores += 1;
                     }
                 }
@@ -2457,6 +2511,17 @@ impl KernelRuntime {
         ));
         let ctx = UserContext::new(0, stack_top_va, USER_BOOTSTRAP_VA as u64);
         let idx = self.domains.len();
+        let vcore0_sched = Arc::new(VCoreSchedHandle::new(
+            idx,
+            0,
+            id,
+            trust_tier,
+            vspace_token,
+            Arc::clone(&mem_lock),
+            Some(Arc::clone(&vcore0_sys_ring)),
+            ctx,
+            VCoreState::Created,
+        ));
         self.domains.push(Domain {
             id,
             trust_tier,
@@ -2466,12 +2531,8 @@ impl KernelRuntime {
             mem: mem_lock,
             cspace: CSpace::new(),
             vcores: vec![VCoreSlot {
-                ctx,
                 state: VCoreState::Created,
-                running_on: None,
-                last_cpu: None,
-                queued_on: None,
-                slice_used_ns: 0,
+                sched: vcore0_sched,
                 cap_revoked: false,
                 generation: 0,
                 sys_ring: Some(vcore0_sys_ring),
@@ -2745,10 +2806,10 @@ impl KernelRuntime {
         const MAX_WALK_FRAMES: usize = 8;
 
         let dom = &self.domains[dom_idx];
-        let ctx = &dom.vcores[vcore_idx].ctx;
-        let sp = ctx.sp();
-        let fp = ctx.fp();
-        let lr = ctx.lr();
+        let (sp, fp, lr) = {
+            let st = dom.vcores[vcore_idx].lock_sched();
+            (st.ctx.sp(), st.ctx.fp(), st.ctx.lr())
+        };
 
         crate::kprintln!("[FAULT] SP={:#x} FP={:#x} LR={:#x}", sp, fp, lr);
 
@@ -2997,7 +3058,7 @@ pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
     };
     let init_sp = rt.domains[init_idx].stack_top_va;
     rt.domains[init_idx].entry_va = entry_va;
-    rt.domains[init_idx].vcores[0].ctx =
+    rt.domains[init_idx].vcores[0].lock_sched().ctx =
         UserContext::new(entry_va, init_sp, USER_BOOTSTRAP_VA as u64);
     rt.domains[init_idx].vcores[0].set_state(VCoreState::Runnable);
     rt.enqueue_runnable(init_idx, 0);

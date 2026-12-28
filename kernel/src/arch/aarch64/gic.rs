@@ -205,3 +205,10 @@ pub fn record_external_irq(irq: u32) {
 pub fn pop_pending_external_irq() -> Option<u32> {
     PENDING_EXT_IRQS.take_next()
 }
+
+/// Lock-free check for whether any external IRQ is currently pending.
+#[inline]
+#[allow(dead_code)]
+pub fn has_pending_external_irq() -> bool {
+    !PENDING_EXT_IRQS.is_empty()
+}

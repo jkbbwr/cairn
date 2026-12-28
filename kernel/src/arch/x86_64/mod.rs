@@ -20,8 +20,8 @@ pub const PLATFORM_CONSOLE_IRQ: u32 = 4;
 pub const PLATFORM_UART_MMIO: Option<(u64, u32)> = None;
 
 pub use apic::{
-    enable_external_irq, mask_external_irq, pop_pending_external_irq, timer_freq_hz,
-    unmask_external_irq,
+    enable_external_irq, has_pending_external_irq, mask_external_irq, pop_pending_external_irq,
+    timer_freq_hz, unmask_external_irq,
 };
 pub use cpu::{
     current_cpu, disable_interrupts, enable_interrupts, reboot, shutdown, wait_for_interrupt,

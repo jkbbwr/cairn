@@ -18,14 +18,11 @@
 //! - **Level 1**: [`SCHED`] (`IrqSpinLock<Option<KernelRuntime>>`) — global domain table,
 //!   VCore contexts/states, CSpace/CDT, QSBR, memory objects, IOMMU/DMA drain, global
 //!   timers/IRQs, escrow, DAG watchdog, console RX buffer.
-//! - **Level 2**: Per-domain [`DomainMemLock`] (`IrqSpinLock<DomainMemState>`) — per-domain
-//!   `VSpace`, `anon_ranges`, auto-allocated VMAs (`vma`), `owned_frames`, `futex_waiters`,
-//!   and teardown flags (`dead`, `page_tables_freed`).
-//!   - Standalone Level 2 acquisitions (without holding [`SCHED`]) are valid (used by the
-//!     zero-`SCHED` demand-zero page-fault fast path).
-//!   - Never acquire [`SCHED`] while holding any [`DomainMemLock`].
-//!   - Hold at most ONE [`DomainMemLock`] at a time (if ever holding two, acquire strictly
-//!     in ascending `domain_id` order).
+//! - **Level 2**: Per-domain [`DomainMemLock`] and per-VCore [`VCoreSchedHandle`] — never
+//!   nested with each other, never holding two Level 2 locks simultaneously, and never
+//!   acquiring [`SCHED`]. Standalone Level 2 acquisitions (without holding [`SCHED`]) power
+//!   the zero-`SCHED` demand-zero fault path AND zero-`SCHED` per-CPU runqueue picking,
+//!   work-stealing, and context switching.
 //! - **Level 3 (Leaf locks — mutually non-nesting, NEVER acquire Level 1, Level 2, or
 //!   another Level 3 lock)**:
 //!   - [`QUOTAS`] (`IrqSpinLock<MemoryQuotaTable>`) — hierarchical attenuated memory quotas.
@@ -44,6 +41,7 @@
 //! 2. All Level 3 locks are strict leaves (only heap/frame allocation may occur inside).
 
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
@@ -57,13 +55,14 @@ use cairn_core::quota::{MemoryQuotaTable, QuotaId};
 use cairn_core::slab::BufferSlabMeta;
 
 use crate::arch::MAX_CPUS;
+use crate::arch::user::UserContext;
 use crate::arch::vspace::VSpace;
 use crate::mm::frame::{self, PhysAddr};
 
 use super::{
     DoorbellTarget, FutexWaiter, KernelRuntime, PEER_PROD_VA, PeerRingPair, SLAB_SLOT_COUNT,
-    SLAB_SLOT_SIZE, SLAB_VA, SlabMapping, StandaloneSlab, VCoreSysRing, VmaAllocator,
-    WATCH_IDX_PEER,
+    SLAB_SLOT_SIZE, SLAB_VA, SlabMapping, StandaloneSlab, VCoreState, VCoreSysRing, VSpaceToken,
+    VmaAllocator, WATCH_IDX_PEER,
 };
 
 /// Maximum number of domains mirrored in the lock-free [`DOMAIN_META`] shadow table.
@@ -116,6 +115,24 @@ impl<T> IrqSpinLock<T> {
             while self.locked.load(Ordering::Relaxed) {
                 core::hint::spin_loop();
             }
+        }
+    }
+
+    #[inline]
+    pub(super) fn try_lock(&self) -> Option<IrqSpinLockGuard<'_, T>> {
+        let saved_irq = crate::arch::irq_save_disable();
+        if self
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            Some(IrqSpinLockGuard {
+                lock: self,
+                saved_irq,
+            })
+        } else {
+            crate::arch::irq_restore(saved_irq);
+            None
         }
     }
 }
@@ -545,12 +562,82 @@ impl DomainMemLock {
     }
 }
 
-/// Per-CPU FIFO ready queue storing unowned runnable `(dom_idx, vcore_idx)` pairs.
+/// Mutable per-VCore scheduling & register context protected by [`VCoreSchedHandle`] (Level 2).
+pub(super) struct VCoreSchedMutable {
+    pub(super) ctx: UserContext,
+    pub(super) state: VCoreState,
+    pub(super) running_on: Option<u32>,
+    pub(super) last_cpu: Option<u32>,
+    pub(super) queued_on: Option<usize>,
+    pub(super) slice_used_ns: u64,
+    pub(super) dead: bool,
+}
+
+/// Per-VCore cache-line-isolated scheduling handle stored in both [`super::VCoreSlot`] and
+/// per-CPU [`CPU_RUNQUEUES`].
+///
+/// Immutable identity fields (`dom_idx`, `vcore_idx`, `dom_id`, `tier`, `vspace_token`,
+/// `dom_mem`, `vcore_fast`) can be inspected lock-free (e.g., for priority and SMT sibling
+/// trust-tier isolation inside Level 3 [`CPU_RUNQUEUES`]). Mutable scheduling fields live
+/// under Level 2 `inner` (`IrqSpinLock<VCoreSchedMutable>`), enabling zero-`SCHED` idle
+/// wakeup, timer-preempt/yield context switches, and busiest-first work-stealing.
+pub(super) struct VCoreSchedHandle {
+    pub(super) dom_idx: usize,
+    pub(super) vcore_idx: usize,
+    pub(super) dom_id: u32,
+    pub(super) tier: TrustTier,
+    pub(super) vspace_token: VSpaceToken,
+    pub(super) dom_mem: Arc<DomainMemLock>,
+    pub(super) vcore_fast: Option<Arc<VCoreFastState>>,
+    inner: IrqSpinLock<VCoreSchedMutable>,
+}
+
+impl VCoreSchedHandle {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        dom_idx: usize,
+        vcore_idx: usize,
+        dom_id: u32,
+        tier: TrustTier,
+        vspace_token: VSpaceToken,
+        dom_mem: Arc<DomainMemLock>,
+        vcore_fast: Option<Arc<VCoreFastState>>,
+        ctx: UserContext,
+        state: VCoreState,
+    ) -> Self {
+        Self {
+            dom_idx,
+            vcore_idx,
+            dom_id,
+            tier,
+            vspace_token,
+            dom_mem,
+            vcore_fast,
+            inner: IrqSpinLock::new(VCoreSchedMutable {
+                ctx,
+                state,
+                running_on: None,
+                last_cpu: None,
+                queued_on: None,
+                slice_used_ns: 0,
+                dead: state == VCoreState::Dead,
+            }),
+        }
+    }
+
+    #[inline]
+    pub(super) fn lock(&self) -> IrqSpinLockGuard<'_, VCoreSchedMutable> {
+        self.inner.lock()
+    }
+}
+
+/// Per-CPU FIFO ready queue storing unowned runnable [`Arc<VCoreSchedHandle>`] entries.
 ///
 /// Protected by [`CPU_RUNQUEUES`]`[cpu]` (Level 3 leaf lock). Never acquires [`SCHED`],
-/// [`DomainMemLock`], [`QUOTAS`], [`IPC_STATE`], or another CPU's runqueue lock.
+/// [`DomainMemLock`], [`VCoreSchedHandle`], [`QUOTAS`], [`IPC_STATE`], or another CPU's
+/// runqueue lock.
 pub(super) struct CpuRunQueue {
-    pub(super) entries: VecDeque<(usize, usize)>,
+    pub(super) entries: VecDeque<Arc<VCoreSchedHandle>>,
 }
 
 impl CpuRunQueue {

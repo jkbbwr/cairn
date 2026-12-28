@@ -209,9 +209,12 @@ impl KernelRuntime {
                     return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
                 }
                 let vc = &mut self.domains[tidx].vcores[trapped_vidx];
-                vc.ctx.set_return(ret_val);
-                if action == syscall_reply::RESUME_SET_TLS {
-                    vc.ctx.set_tls(new_tls_base);
+                {
+                    let mut st = vc.lock_sched();
+                    st.ctx.set_return(ret_val);
+                    if action == syscall_reply::RESUME_SET_TLS {
+                        st.ctx.set_tls(new_tls_base);
+                    }
                 }
                 if frame_pa != 0 {
                     let frame_ptr = frame::phys_to_virt(PhysAddr(frame_pa)) as *mut SyscallTrapFrame;
@@ -335,6 +338,7 @@ impl KernelRuntime {
                         {
                             self.domains[vidx].vcores[vi].set_state(VCoreState::Runnable);
                             self.domains[vidx].vcores[vi]
+                                .lock_sched()
                                 .ctx
                                 .set_return(errno::ERR_DEADLOCK);
                             self.enqueue_and_wake(vidx, vi);

@@ -390,6 +390,13 @@ pub fn pop_pending_external_irq() -> Option<u32> {
     PENDING_EXT_IRQS.take_next()
 }
 
+/// Lock-free check for whether any external IRQ is currently pending.
+#[inline]
+#[allow(dead_code)]
+pub fn has_pending_external_irq() -> bool {
+    !PENDING_EXT_IRQS.is_empty()
+}
+
 /// Shortens the current hart's SBI timer compare before `wfi` when an active timer or
 /// `OP_WAIT_ANY` deadline is closer than the periodic 10 ms tick.
 #[inline]
