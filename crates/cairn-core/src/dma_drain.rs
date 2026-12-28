@@ -158,6 +158,31 @@ impl DmaDrainManager {
     pub fn get(&self, drain_id: u64) -> Option<&DmaDrainEntry> {
         self.entries.get(&drain_id)
     }
+
+    /// Returns `true` if any pending drain entry still targets `iommu_domain_id`.
+    #[inline]
+    pub fn has_pending_for_iommu_domain(&self, iommu_domain_id: u32) -> bool {
+        self.entries
+            .values()
+            .any(|e| e.iommu_domain_id == iommu_domain_id)
+    }
+
+    /// Removes and returns all pending drain entries belonging to `driver_domain_id`
+    /// (used during driver domain teardown so hardware IOMMU slots are cleanly drained).
+    pub fn take_for_driver(&mut self, driver_domain_id: u32) -> Vec<DmaDrainEntry> {
+        let matching_ids: Vec<u64> = self
+            .entries
+            .iter()
+            .filter_map(|(&id, entry)| (entry.driver_domain_id == driver_domain_id).then_some(id))
+            .collect();
+        let mut removed = Vec::with_capacity(matching_ids.len());
+        for id in matching_ids {
+            if let Some(entry) = self.entries.remove(&id) {
+                removed.push(entry);
+            }
+        }
+        removed
+    }
 }
 
 impl Default for DmaDrainManager {

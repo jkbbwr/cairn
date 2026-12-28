@@ -742,11 +742,19 @@ impl<B: BlockDevice> CairnStore<B> {
         Ok(copied)
     }
 
+    /// Returns `true` if `meta` is an append-only `kind:audit` object that has not been
+    /// explicitly unsealed by an admin (`unsealed_by:admin`).
+    #[inline]
+    fn is_audit_mutation_blocked(meta: &ObjMeta) -> bool {
+        meta.kind() == Some("audit") && !meta.has_tag(AUDIT_UNSEALED_KEY, AUDIT_UNSEALED_VAL)
+    }
+
     /// Atomically replaces the entire payload of object `id` with fresh CoW blocks.
-    /// Rejects sealed objects with `errno::ERR_PERM`.
+    /// Rejects sealed objects and un-unsealed `kind:audit` objects with `errno::ERR_PERM`.
     pub fn write_all(&mut self, id: ObjId, data: &[u8]) -> Result<(), i64> {
         let idx = self.find_record_index(id)?;
-        if self.objects[idx].meta.sealed {
+        if self.objects[idx].meta.sealed || Self::is_audit_mutation_blocked(&self.objects[idx].meta)
+        {
             return Err(errno::ERR_PERM);
         }
 
@@ -768,10 +776,11 @@ impl<B: BlockDevice> CairnStore<B> {
     }
 
     /// Atomically overwrites bytes starting at `offset` (zero-filling any gap past EOF) via CoW.
-    /// Rejects sealed objects with `errno::ERR_PERM`.
+    /// Rejects sealed objects and un-unsealed `kind:audit` objects with `errno::ERR_PERM`.
     pub fn write_at(&mut self, id: ObjId, offset: u64, src: &[u8]) -> Result<(), i64> {
         let idx = self.find_record_index(id)?;
-        if self.objects[idx].meta.sealed {
+        if self.objects[idx].meta.sealed || Self::is_audit_mutation_blocked(&self.objects[idx].meta)
+        {
             return Err(errno::ERR_PERM);
         }
 
@@ -960,15 +969,18 @@ impl<B: BlockDevice> CairnStore<B> {
     ) -> Result<(), i64> {
         for &(k, v) in adds {
             validate_tag_kv(k, v)?;
-            if k == "sealed" || k == AUDIT_UNSEALED_KEY {
+            if matches!(k, "sealed" | "encrypted") || k == AUDIT_UNSEALED_KEY {
                 return Err(errno::ERR_PERM);
             }
             if k == "space" && !is_valid_space(v) {
                 return Err(errno::ERR_INVAL);
             }
+            if k == "name" && v.is_empty() {
+                return Err(errno::ERR_INVAL);
+            }
         }
         for &(k, _) in removes {
-            if k == "sealed" || k == AUDIT_UNSEALED_KEY {
+            if matches!(k, "sealed" | "encrypted") || k == AUDIT_UNSEALED_KEY {
                 return Err(errno::ERR_PERM);
             }
         }
@@ -985,8 +997,8 @@ impl<B: BlockDevice> CairnStore<B> {
 
         for &(k, v) in adds {
             if !obj.meta.has_tag(k, v) {
-                if k == "space" {
-                    upsert_single_tag(&mut obj.meta.tags, "space", v);
+                if k == "space" || k == "name" {
+                    upsert_single_tag(&mut obj.meta.tags, k, v);
                 } else {
                     obj.meta.tags.push(Tag::new(k, v));
                 }
@@ -1004,6 +1016,24 @@ impl<B: BlockDevice> CairnStore<B> {
             return Ok(());
         }
 
+        // Preserve scoped `(owner, space, kind, name)` uniqueness when `name` or `space` changes.
+        if let Some(new_name) = new_objects[idx].meta.name() {
+            let new_owner = new_objects[idx].meta.owner();
+            let new_space = new_objects[idx].meta.space();
+            let new_kind = new_objects[idx].meta.kind();
+            let collides = new_objects.iter().enumerate().any(|(i, other)| {
+                i != idx
+                    && other.meta.name() == Some(new_name)
+                    && other.meta.owner() == new_owner
+                    && other.meta.space() == new_space
+                    && other.meta.kind() == new_kind
+            });
+            if collides {
+                return Err(errno::ERR_DUP_SLOT);
+            }
+        }
+
+        let obj = &mut new_objects[idx];
         obj.meta.generation = obj
             .meta
             .generation
@@ -1019,7 +1049,8 @@ impl<B: BlockDevice> CairnStore<B> {
         F: FnOnce(&mut Vec<u8>) -> Result<(), i64>,
     {
         let idx = self.find_record_index(id)?;
-        if self.objects[idx].meta.sealed {
+        if self.objects[idx].meta.sealed || Self::is_audit_mutation_blocked(&self.objects[idx].meta)
+        {
             return Err(errno::ERR_PERM);
         }
 
@@ -1151,12 +1182,14 @@ impl<B: BlockDevice> CairnStore<B> {
         self.commit_catalog(new_objects, self.sb.next_obj_id, &mut tx_used, &mut cursor)
     }
 
-    /// Deletes object `id` from the live catalog. Rejects sealed objects with `errno::ERR_PERM`.
+    /// Deletes object `id` from the live catalog. Rejects sealed objects and un-unsealed
+    /// `kind:audit` objects with `errno::ERR_PERM`.
     ///
     /// Freed blocks become reclaimable on subsequent transactions unless pinned by a snapshot.
     pub fn delete(&mut self, id: ObjId) -> Result<(), i64> {
         let idx = self.find_record_index(id)?;
-        if self.objects[idx].meta.sealed {
+        if self.objects[idx].meta.sealed || Self::is_audit_mutation_blocked(&self.objects[idx].meta)
+        {
             return Err(errno::ERR_PERM);
         }
 
@@ -1316,58 +1349,22 @@ impl<B: BlockDevice> CairnStore<B> {
             }
         }
 
-        // Persist updated live catalog and updated snapshot table to fresh CoW blocks so
-        // crash recovery remains atomic against the previous superblock until commit completes.
-        let (meta_bytes, meta_crc32c) = encode_catalog(&self.objects)?;
-        let meta_block_count = (meta_bytes.len() / BLOCK_SIZE) as u32;
+        // Persist updated snapshot table to fresh CoW blocks while preserving every block
+        // referenced by the currently committed superblock (including the deleted snapshot's
+        // catalog and extents) until the new superblock is atomically committed. `self.objects`
+        // is unchanged, so we reuse `self.sb.meta_root_block` directly.
         let (snap_bytes, snap_crc32c) = encode_snapshot_table(&new_snapshots)?;
         let snap_block_count = (snap_bytes.len() / BLOCK_SIZE) as u32;
 
         let mut tx_used = self.build_pinned_bitmap();
         let mut cursor = self.sb.alloc_cursor;
-
-        // Allocate fresh metadata blocks; if the disk is nearly full because the deleted
-        // snapshot pinned almost all blocks, fall back to allocating outside the post-GC
-        // live+remaining-snapshot pin set (still protecting active superblock metadata).
-        let meta_root_block = match alloc_contiguous(
-            &mut tx_used,
-            &mut cursor,
-            self.sb.total_blocks,
-            meta_block_count as u64,
-        ) {
-            Ok(blk) => blk,
-            Err(errno::ERR_NOMEM) => {
-                tx_used = self.build_bitmap_with_pins(&new_snapshot_pins);
-                alloc_contiguous(
-                    &mut tx_used,
-                    &mut cursor,
-                    self.sb.total_blocks,
-                    meta_block_count as u64,
-                )?
-            }
-            Err(e) => return Err(e),
-        };
-        let snap_root_block = match alloc_contiguous(
+        let snap_root_block = alloc_contiguous(
             &mut tx_used,
             &mut cursor,
             self.sb.total_blocks,
             snap_block_count as u64,
-        ) {
-            Ok(blk) => blk,
-            Err(errno::ERR_NOMEM) => {
-                tx_used = self.build_bitmap_with_pins(&new_snapshot_pins);
-                tx_used.set_range(meta_root_block, meta_block_count as u64);
-                alloc_contiguous(
-                    &mut tx_used,
-                    &mut cursor,
-                    self.sb.total_blocks,
-                    snap_block_count as u64,
-                )?
-            }
-            Err(e) => return Err(e),
-        };
+        )?;
 
-        write_blocks(&mut self.blk, meta_root_block, &meta_bytes)?;
         write_blocks(&mut self.blk, snap_root_block, &snap_bytes)?;
         self.blk.flush()?;
 
@@ -1375,9 +1372,6 @@ impl<B: BlockDevice> CairnStore<B> {
         let mut new_sb = self.sb;
         new_sb.txg = new_txg;
         new_sb.alloc_cursor = cursor;
-        new_sb.meta_root_block = meta_root_block;
-        new_sb.meta_block_count = meta_block_count;
-        new_sb.meta_crc32c = meta_crc32c;
         new_sb.snap_root_block = snap_root_block;
         new_sb.snap_block_count = snap_block_count;
         new_sb.snap_crc32c = snap_crc32c;
@@ -1503,7 +1497,8 @@ impl<B: BlockDevice> CairnStore<B> {
             validate_tag_kv(k, v)?;
         }
         let idx = self.find_record_index(id)?;
-        if self.objects[idx].meta.sealed {
+        if self.objects[idx].meta.sealed || Self::is_audit_mutation_blocked(&self.objects[idx].meta)
+        {
             return Err(errno::ERR_PERM);
         }
 

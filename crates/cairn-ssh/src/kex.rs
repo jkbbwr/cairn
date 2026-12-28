@@ -5,7 +5,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use cairn_crypto::{Sha256, ed25519_public_key, ed25519_sign, x25519, x25519_public_key};
+use cairn_crypto::{
+    Sha256, ed25519_public_key, ed25519_sign, x25519, x25519_public_key, zeroize_bytes,
+};
 
 use crate::transport::CipherState;
 use crate::wire::{
@@ -15,6 +17,11 @@ use crate::wire::{
 
 /// Supported key exchange algorithms (in server preference order).
 pub const SUPPORTED_KEX_ALGS: &[&str] = &["curve25519-sha256", "curve25519-sha256@libssh.org"];
+
+/// OpenSSH strict KEX pseudo-algorithm advertised by clients in initial `KEXINIT`.
+pub const KEX_STRICT_CLIENT_EXT: &str = "kex-strict-c-v00@openssh.com";
+/// OpenSSH strict KEX pseudo-algorithm advertised by servers in initial `KEXINIT`.
+pub const KEX_STRICT_SERVER_EXT: &str = "kex-strict-s-v00@openssh.com";
 
 /// Supported host key algorithms.
 pub const SUPPORTED_HOST_KEY_ALGS: &[&str] = &["ssh-ed25519"];
@@ -74,6 +81,12 @@ impl CipherAlgorithm {
 pub struct HostKey {
     seed: [u8; 32],
     public_key: [u8; 32],
+}
+
+impl Drop for HostKey {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.seed);
+    }
 }
 
 impl HostKey {
@@ -175,17 +188,24 @@ impl KexInit {
     }
 }
 
-/// Builds an `SSH_MSG_KEXINIT` payload (including the leading byte `20`) advertising `ciphers`.
-pub fn build_kexinit(cookie: [u8; 16], ciphers: &[&str]) -> Vec<u8> {
+fn build_kexinit_inner(
+    cookie: [u8; 16],
+    ciphers: &[&str],
+    strict_ext: Option<&str>,
+) -> Vec<u8> {
     let cipher_list = if ciphers.is_empty() {
         SUPPORTED_CIPHERS
     } else {
         ciphers
     };
+    let mut kex_list: Vec<&str> = SUPPORTED_KEX_ALGS.to_vec();
+    if let Some(ext) = strict_ext {
+        kex_list.push(ext);
+    }
     let mut w = SshWriter::with_capacity(256);
     w.write_u8(msg::KEXINIT);
     w.write_raw(&cookie);
-    w.write_name_list(SUPPORTED_KEX_ALGS);
+    w.write_name_list(&kex_list);
     w.write_name_list(SUPPORTED_HOST_KEY_ALGS);
     w.write_name_list(cipher_list);
     w.write_name_list(cipher_list);
@@ -200,9 +220,24 @@ pub fn build_kexinit(cookie: [u8; 16], ciphers: &[&str]) -> Vec<u8> {
     w.into_vec()
 }
 
+/// Builds an `SSH_MSG_KEXINIT` payload (including the leading byte `20`) advertising `ciphers`.
+pub fn build_kexinit(cookie: [u8; 16], ciphers: &[&str]) -> Vec<u8> {
+    build_kexinit_inner(cookie, ciphers, None)
+}
+
+/// Builds the client's initial `SSH_MSG_KEXINIT` payload advertising strict KEX support.
+pub fn build_initial_client_kexinit(cookie: [u8; 16], ciphers: &[&str]) -> Vec<u8> {
+    build_kexinit_inner(cookie, ciphers, Some(KEX_STRICT_CLIENT_EXT))
+}
+
 /// Builds the server's `SSH_MSG_KEXINIT` payload (including the leading byte `20`).
 pub fn build_server_kexinit(cookie: [u8; 16]) -> Vec<u8> {
-    build_kexinit(cookie, SUPPORTED_CIPHERS)
+    build_kexinit_inner(cookie, SUPPORTED_CIPHERS, None)
+}
+
+/// Builds the server's initial `SSH_MSG_KEXINIT` payload advertising strict KEX support.
+pub fn build_initial_server_kexinit(cookie: [u8; 16]) -> Vec<u8> {
+    build_kexinit_inner(cookie, SUPPORTED_CIPHERS, Some(KEX_STRICT_SERVER_EXT))
 }
 
 /// Outcome of RFC 4253 §7.1 algorithm negotiation.
@@ -213,6 +248,8 @@ pub struct NegotiatedAlgorithms {
     /// True if client set `first_kex_packet_follows` with a wrong initial guess so the next
     /// KEX packet must be discarded per RFC 4253 §7.1.
     pub discard_first_kex_packet: bool,
+    /// True if peer advertised OpenSSH strict KEX (`kex-strict-*-v00@openssh.com`).
+    pub strict_kex: bool,
 }
 
 fn first_match<'a>(client: &'a [String], server: &[&str]) -> Option<&'a str> {
@@ -227,9 +264,9 @@ fn first_match<'a>(client: &'a [String], server: &[&str]) -> Option<&'a str> {
 /// Negotiates KEX, host key, cipher, and compression algorithms per RFC 4253 §7.1
 /// (first algorithm on client's list also supported by server).
 pub fn negotiate_algorithms(client: &KexInit) -> Result<NegotiatedAlgorithms, SshError> {
-    let kex = first_match(&client.kex_algorithms, SUPPORTED_KEX_ALGS)
+    let _kex = first_match(&client.kex_algorithms, SUPPORTED_KEX_ALGS)
         .ok_or(SshError::NoCommonAlgorithm("kex"))?;
-    let host_key = first_match(&client.server_host_key_algorithms, SUPPORTED_HOST_KEY_ALGS)
+    let _host_key = first_match(&client.server_host_key_algorithms, SUPPORTED_HOST_KEY_ALGS)
         .ok_or(SshError::NoCommonAlgorithm("host key"))?;
     let enc_c2s_name = first_match(&client.enc_c2s, SUPPORTED_CIPHERS)
         .ok_or(SshError::NoCommonAlgorithm("encryption (c2s)"))?;
@@ -245,13 +282,23 @@ pub fn negotiate_algorithms(client: &KexInit) -> Result<NegotiatedAlgorithms, Ss
     let cipher_s2c = CipherAlgorithm::from_name(enc_s2c_name)
         .ok_or(SshError::NoCommonAlgorithm("encryption (s2c)"))?;
 
-    let guess_ok = client.kex_algorithms.first().map(String::as_str) == Some(kex)
-        && client.server_host_key_algorithms.first().map(String::as_str) == Some(host_key);
+    let guess_ok = client.kex_algorithms.first().map(String::as_str)
+        == SUPPORTED_KEX_ALGS.first().copied()
+        && client
+            .server_host_key_algorithms
+            .first()
+            .map(String::as_str)
+            == SUPPORTED_HOST_KEY_ALGS.first().copied();
+    let strict_kex = client
+        .kex_algorithms
+        .iter()
+        .any(|a| a == KEX_STRICT_CLIENT_EXT);
 
     Ok(NegotiatedAlgorithms {
         cipher_c2s,
         cipher_s2c,
         discard_first_kex_packet: client.first_kex_packet_follows && !guess_ok,
+        strict_kex,
     })
 }
 
@@ -275,9 +322,9 @@ pub fn negotiate_client_algorithms(
     } else {
         client_ciphers
     };
-    let kex = first_client_match(SUPPORTED_KEX_ALGS, &server.kex_algorithms)
+    let _kex = first_client_match(SUPPORTED_KEX_ALGS, &server.kex_algorithms)
         .ok_or(SshError::NoCommonAlgorithm("kex"))?;
-    let host_key = first_client_match(SUPPORTED_HOST_KEY_ALGS, &server.server_host_key_algorithms)
+    let _host_key = first_client_match(SUPPORTED_HOST_KEY_ALGS, &server.server_host_key_algorithms)
         .ok_or(SshError::NoCommonAlgorithm("host key"))?;
     let enc_c2s_name = first_client_match(ciphers, &server.enc_c2s)
         .ok_or(SshError::NoCommonAlgorithm("encryption (c2s)"))?;
@@ -293,17 +340,23 @@ pub fn negotiate_client_algorithms(
     let cipher_s2c = CipherAlgorithm::from_name(enc_s2c_name)
         .ok_or(SshError::NoCommonAlgorithm("encryption (s2c)"))?;
 
-    let guess_ok = server.kex_algorithms.first().map(String::as_str) == Some(kex)
+    let guess_ok = server.kex_algorithms.first().map(String::as_str)
+        == SUPPORTED_KEX_ALGS.first().copied()
         && server
             .server_host_key_algorithms
             .first()
             .map(String::as_str)
-            == Some(host_key);
+            == SUPPORTED_HOST_KEY_ALGS.first().copied();
+    let strict_kex = server
+        .kex_algorithms
+        .iter()
+        .any(|a| a == KEX_STRICT_SERVER_EXT);
 
     Ok(NegotiatedAlgorithms {
         cipher_c2s,
         cipher_s2c,
         discard_first_kex_packet: server.first_kex_packet_follows && !guess_ok,
+        strict_kex,
     })
 }
 
@@ -311,17 +364,19 @@ pub fn negotiate_client_algorithms(
 ///
 /// Rejects all-zero shared secrets (low-order Curve25519 points) per RFC 8731 §3.1.
 pub fn curve25519_key_agreement(
-    server_secret: [u8; 32],
+    mut server_secret: [u8; 32],
     client_public: &[u8],
 ) -> Result<([u8; 32], [u8; 32]), SshError> {
     if client_public.len() != 32 {
+        zeroize_bytes(&mut server_secret);
         return Err(SshError::CryptoError("invalid X25519 public key length"));
     }
     let mut q_c = [0u8; 32];
     q_c.copy_from_slice(client_public);
 
     let q_s = x25519_public_key(server_secret);
-    let shared = x25519(server_secret, q_c);
+    let mut shared = x25519(server_secret, q_c);
+    zeroize_bytes(&mut server_secret);
 
     // Constant-time all-zero check (RFC 7748 §6.1 / RFC 8731 §3.1).
     let mut or_acc = 0u8;
@@ -329,6 +384,7 @@ pub fn curve25519_key_agreement(
         or_acc |= b;
     }
     if or_acc == 0 {
+        zeroize_bytes(&mut shared);
         return Err(SshError::CryptoError("all-zero X25519 shared secret"));
     }
     Ok((q_s, shared))
@@ -358,8 +414,10 @@ pub fn compute_exchange_hash(
     w.write_bytes(q_s);
     w.write_mpint(shared_secret);
 
+    let mut buf = w.into_vec();
     let mut h = Sha256::new();
-    h.update(w.as_slice());
+    h.update(&buf);
+    zeroize_bytes(&mut buf);
     h.finalize()
 }
 
@@ -380,7 +438,7 @@ pub fn derive_key(
     }
     let mut k_mpint = SshWriter::with_capacity(40);
     k_mpint.write_mpint(shared_secret);
-    let k_encoded = k_mpint.into_vec();
+    let mut k_encoded = k_mpint.into_vec();
 
     let mut out = Vec::with_capacity(needed.div_ceil(32) * 32);
 
@@ -400,6 +458,7 @@ pub fn derive_key(
         h.update(&out);
         out.extend_from_slice(&h.finalize());
     }
+    zeroize_bytes(&mut k_encoded);
     out.truncate(needed);
     out
 }
@@ -440,14 +499,14 @@ fn derive_one_cipher(
     key_letter: u8,
     alg: CipherAlgorithm,
 ) -> CipherState {
-    let key_bytes = derive_key(
+    let mut key_bytes = derive_key(
         shared_secret,
         exchange_hash,
         key_letter,
         session_id,
         alg.key_len(),
     );
-    match alg {
+    let state = match alg {
         CipherAlgorithm::ChaCha20Poly1305 => {
             // OpenSSH PROTOCOL.chacha20poly1305:
             // first 32 bytes = K_2 (main_ctx: payload + Poly1305 OTK)
@@ -462,7 +521,7 @@ fn derive_one_cipher(
             }
         }
         CipherAlgorithm::Aes256Gcm => {
-            let iv_bytes = derive_key(
+            let mut iv_bytes = derive_key(
                 shared_secret,
                 exchange_hash,
                 iv_letter,
@@ -483,11 +542,14 @@ fn derive_one_cipher(
                 iv_bytes[10],
                 iv_bytes[11],
             ]);
+            zeroize_bytes(&mut iv_bytes);
             CipherState::Aes256Gcm {
                 key,
                 iv_fixed,
                 iv_counter,
             }
         }
-    }
+    };
+    zeroize_bytes(&mut key_bytes);
+    state
 }

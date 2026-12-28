@@ -447,6 +447,24 @@ impl VSpace {
     }
 
     #[inline]
+    fn decode_leaf_flags(entry: u64) -> MapFlags {
+        let mut flags = MapFlags::READ;
+        if (entry & PTE_WRITABLE) != 0 {
+            flags |= MapFlags::WRITE;
+        }
+        if (entry & PTE_USER) != 0 {
+            flags |= MapFlags::USER;
+        }
+        if (entry & PTE_NX) == 0 {
+            flags |= MapFlags::EXEC;
+        }
+        if (entry & (PTE_PCD | PTE_PWT)) == (PTE_PCD | PTE_PWT) {
+            flags |= MapFlags::DEVICE;
+        }
+        flags
+    }
+
+    #[inline]
     fn invalidate_self_pcid(&self) {
         if super::user::is_pcid_enabled() {
             let pcid = pcid_for_asid(self.asid);
@@ -495,7 +513,10 @@ impl VSpace {
 
     /// Maps a 2 MiB physically contiguous, 2 MiB-aligned block `pa` at 2 MiB-aligned `va`
     /// using an x86_64 PDE leaf (`PTE_PS = 1`).
-    pub fn map_2m_page(&mut self, va: u64, pa: PhysAddr, flags: MapFlags) -> Result<(), i64> {
+    ///
+    /// If an empty L0 page table was detached from the PDE slot, returns `Ok(Some(old_l0_pa))`
+    /// so the caller can retire it via QSBR after cross-CPU TLB shootdown completes.
+    pub fn map_2m_page(&mut self, va: u64, pa: PhysAddr, flags: MapFlags) -> Result<Option<PhysAddr>, i64> {
         if (va & HUGE_PAGE_MASK) != 0
             || (pa.0 & HUGE_PAGE_MASK) != 0
             || va.checked_add(HUGE_PAGE_SIZE as u64).is_none_or(|end| end > USER_VA_LIMIT)
@@ -508,7 +529,7 @@ impl VSpace {
             pt_walk::walk_to_level_alloc::<X86UserPtConfig, _>(&mut mem, self.root_phys.0, 4, 1, va)?;
         let pd_idx = pt_walk::va_level_index(va, 1);
         let old = mem.read_entry(pd_pa, pd_idx);
-        let reclaimed = pt_walk::try_reclaim_empty_l0::<X86UserPtConfig, _>(
+        let reclaimed_l0 = pt_walk::try_reclaim_empty_l0::<X86UserPtConfig, _>(
             &mut mem,
             pd_pa,
             pd_idx,
@@ -521,11 +542,11 @@ impl VSpace {
 
         let pde = (pa.0 & HUGE_PHYS_ADDR_MASK) | PTE_PS | Self::encode_leaf_flags(flags);
         mem.write_entry(pd_pa, pd_idx, pde);
-        if !reclaimed && (old & PTE_PRESENT) != 0 {
+        if reclaimed_l0.is_none() && (old & PTE_PRESENT) != 0 {
             invlpg(va);
             self.invalidate_self_pcid();
         }
-        Ok(())
+        Ok(reclaimed_l0.map(PhysAddr))
     }
 
     /// Unmaps a 2 MiB PDE leaf (`PTE_PS = 1`) at 2 MiB-aligned `va`, invalidates TLB/PCID,
@@ -545,14 +566,14 @@ impl VSpace {
         Some(PhysAddr(pa))
     }
 
-    /// Unmaps the 4 KiB page at `va`, invalidates TLB/PCID, and returns the previously mapped
-    /// `PhysAddr`. Cleanly splits a 2 MiB PDE leaf if `va` targets a 4 KiB sub-page within it.
-    pub fn unmap_page(&mut self, va: u64) -> Option<PhysAddr> {
+    /// Unmaps the 4 KiB page at `va`, propagating `Err(ERR_NOMEM)` if splitting an enclosing
+    /// 2 MiB PDE fails under physical memory exhaustion.
+    pub fn try_unmap_page(&mut self, va: u64) -> Result<Option<PhysAddr>, i64> {
         if va >= USER_VA_LIMIT || (va & PAGE_OFFSET_MASK) != 0 {
-            return None;
+            return Ok(None);
         }
         let va_2m_base = va & !HUGE_PAGE_MASK;
-        match pt_walk::unmap_4k_walk::<X86UserPtConfig, _>(
+        match pt_walk::unmap_4k_walk_fallible::<X86UserPtConfig, _>(
             &mut KernelPtMem,
             self.root_phys.0,
             4,
@@ -563,39 +584,118 @@ impl VSpace {
                 self.invalidate_self_pcid();
             },
         )? {
-            Unmap4kOutcome::Split2m(pa) => Some(PhysAddr(pa)),
-            Unmap4kOutcome::Cleared4k(pa) => {
+            None => Ok(None),
+            Some(Unmap4kOutcome::Split2m(pa)) => Ok(Some(PhysAddr(pa))),
+            Some(Unmap4kOutcome::Cleared4k(pa)) => {
                 invlpg(va);
                 self.invalidate_self_pcid();
-                Some(PhysAddr(pa))
+                Ok(Some(PhysAddr(pa)))
             }
         }
     }
 
-    /// Unmaps `pages` contiguous 4 KiB virtual pages starting at `va`, fast-pathing aligned
-    /// 2 MiB PDE huge pages via [`Self::unmap_2m_page`] without splitting.
-    pub fn unmap_range(&mut self, va: u64, pages: usize) {
+    /// Unmaps the 4 KiB page at `va`, invalidates TLB/PCID, and returns the previously mapped
+    /// `PhysAddr`. Cleanly splits a 2 MiB PDE leaf if `va` targets a 4 KiB sub-page within it.
+    pub fn unmap_page(&mut self, va: u64) -> Option<PhysAddr> {
+        self.try_unmap_page(va).ok().flatten()
+    }
+
+    /// Atomically unmaps `pages` contiguous 4 KiB virtual pages starting at `va`.
+    ///
+    /// Pre-splits any partial start/end 2 MiB boundaries BEFORE clearing any PTEs so an
+    /// out-of-memory failure (`Err(ERR_NOMEM)`) leaves all mappings intact.
+    pub fn try_unmap_range(&mut self, va: u64, pages: usize) -> Result<(), i64> {
+        if pages == 0 {
+            return Ok(());
+        }
+        let mut mem = KernelPtMem;
+        if ((va & HUGE_PAGE_MASK) != 0 || pages < 512) && va < USER_VA_LIMIT {
+            let va_2m_base = va & !HUGE_PAGE_MASK;
+            let _ = pt_walk::ensure_split_2m::<X86UserPtConfig, _>(
+                &mut mem,
+                self.root_phys.0,
+                4,
+                va,
+                false,
+                || {
+                    invlpg(va_2m_base);
+                    self.invalidate_self_pcid();
+                },
+            )?;
+        }
+        let end_va = va.wrapping_add((pages * PAGE_SIZE) as u64);
+        let last_va = va.wrapping_add(((pages - 1) * PAGE_SIZE) as u64);
+        if (end_va & HUGE_PAGE_MASK) != 0
+            && (last_va & !HUGE_PAGE_MASK) != (va & !HUGE_PAGE_MASK)
+            && last_va < USER_VA_LIMIT
+        {
+            let last_2m_base = last_va & !HUGE_PAGE_MASK;
+            let _ = pt_walk::ensure_split_2m::<X86UserPtConfig, _>(
+                &mut mem,
+                self.root_phys.0,
+                4,
+                last_va,
+                false,
+                || {
+                    invlpg(last_2m_base);
+                    self.invalidate_self_pcid();
+                },
+            )?;
+        }
         pt_walk::unmap_range_2m_fast(self, va, pages, Self::unmap_2m_page, Self::unmap_page);
+        Ok(())
+    }
+
+    /// Unmaps `pages` contiguous 4 KiB virtual pages starting at `va`, fast-pathing aligned
+    /// 2 MiB PDE huge pages via [`Self::unmap_2m_page`] without splitting. For non-failable
+    /// revocation paths, falls back to unmapping the enclosing 2 MiB leaf on OOM split failure.
+    pub fn unmap_range(&mut self, va: u64, pages: usize) {
+        let mut i = 0usize;
+        while i < pages {
+            let cur_va = va.wrapping_add((i * PAGE_SIZE) as u64);
+            if (pages - i) >= 512
+                && (cur_va & HUGE_PAGE_MASK) == 0
+                && self.unmap_2m_page(cur_va).is_some()
+            {
+                i += 512;
+                continue;
+            }
+            if self.try_unmap_page(cur_va).is_err() {
+                let _ = self.unmap_2m_page(cur_va & !HUGE_PAGE_MASK);
+            }
+            i += 1;
+        }
     }
 
     /// Translates a lower-half virtual address through this page table (supporting both
     /// 4 KiB PT entries and 2 MiB `PTE_PS` PDE huge pages) without mutating it.
     pub fn translate(&self, va: u64) -> Option<PhysAddr> {
+        self.translate_with_flags(va).map(|(pa, _)| pa)
+    }
+
+    /// Translates `va` and returns both its physical address and decoded leaf [`MapFlags`].
+    pub fn translate_with_flags(&self, va: u64) -> Option<(PhysAddr, MapFlags)> {
         if va >= USER_VA_LIMIT {
             return None;
         }
-        pt_walk::translate::<X86UserPtConfig, _>(&KernelPtMem, self.root_phys.0, 4, va)
-            .map(PhysAddr)
+        let (pa, entry, _) =
+            pt_walk::translate_entry::<X86UserPtConfig, _>(&KernelPtMem, self.root_phys.0, 4, va)?;
+        Some((PhysAddr(pa), Self::decode_leaf_flags(entry)))
     }
 
     /// Activates this `VSpace` on the current CPU by loading its PML4 root (and non-zero
     /// 12-bit PCID with `CR3_NOFLUSH` when clean and `CR4.PCIDE` is enabled) into `CR3`.
+    ///
+    /// Masks local interrupts across the `CPU_PCID_CLEAN` check and `write_cr3` so a
+    /// concurrent `TLB_SHOOTDOWN_VECTOR` IPI cannot invalidate `pcid` between `fetch_or`
+    /// and `CR3` load and leave stale TLB entries alive.
     pub fn activate(&self) {
         if super::user::is_pcid_enabled() {
             let pcid = pcid_for_asid(self.asid);
-            let cpu_idx = (super::cpu::current_cpu().cpu_id as usize).min(MAX_CPUS - 1);
             let word = (pcid as usize) >> 6;
             let bit = 1u64 << (pcid & 63);
+            let saved_irq = super::cpu::save_and_disable_interrupts();
+            let cpu_idx = (super::cpu::current_cpu().cpu_id as usize).min(MAX_CPUS - 1);
             let was_clean =
                 (CPU_PCID_CLEAN[cpu_idx][word].fetch_or(bit, Ordering::AcqRel) & bit) != 0;
             let cr3 = (self.root_phys.0 & PHYS_ADDR_MASK)
@@ -604,6 +704,7 @@ impl VSpace {
             unsafe {
                 write_cr3(cr3);
             }
+            super::cpu::restore_interrupts(saved_irq);
         } else {
             unsafe {
                 write_cr3(self.root_phys.0 & PHYS_ADDR_MASK);
@@ -618,13 +719,17 @@ impl VSpace {
         let kroot = kernel_pml4_phys();
         if !kroot.is_null() && (read_cr3() & PHYS_ADDR_MASK) != kroot.0 {
             if super::user::is_pcid_enabled() {
-                let cpu_idx = (super::cpu::current_cpu().cpu_id as usize).min(MAX_CPUS - 1);
-                let was_clean =
-                    (CPU_PCID_CLEAN[cpu_idx][0].fetch_or(1u64, Ordering::AcqRel) & 1u64) != 0;
-                let cr3 = (kroot.0 & PHYS_ADDR_MASK) | if was_clean { CR3_NOFLUSH } else { 0 };
-                unsafe {
-                    write_cr3(cr3);
+                let saved_irq = super::cpu::save_and_disable_interrupts();
+                if (read_cr3() & PHYS_ADDR_MASK) != kroot.0 {
+                    let cpu_idx = (super::cpu::current_cpu().cpu_id as usize).min(MAX_CPUS - 1);
+                    let was_clean =
+                        (CPU_PCID_CLEAN[cpu_idx][0].fetch_or(1u64, Ordering::AcqRel) & 1u64) != 0;
+                    let cr3 = (kroot.0 & PHYS_ADDR_MASK) | if was_clean { CR3_NOFLUSH } else { 0 };
+                    unsafe {
+                        write_cr3(cr3);
+                    }
                 }
+                super::cpu::restore_interrupts(saved_irq);
             } else {
                 unsafe {
                     write_cr3(kroot.0 & PHYS_ADDR_MASK);

@@ -33,21 +33,24 @@ const SIE_STIE: u64 = 1u64 << 5;
 /// `sie.SEIE` (Supervisor External Interrupt Enable, bit 9).
 const SIE_SEIE: u64 = 1u64 << 9;
 
-// QEMU `virt` PLIC physical memory map (Hart 0 S-mode = Context 1).
+// QEMU `virt` / SiFive PLIC physical memory map (BSP S-mode context = `bsp_hartid * 2 + 1`).
 const PLIC_PHYS_BASE: u64 = 0x0C00_0000;
-const PLIC_CTRL_SIZE: usize = 0x3000;
-const PLIC_CTX1_ENABLE_OFFSET: usize = 0x2080;
-const PLIC_CTX1_PHYS_BASE: u64 = 0x0C20_1000;
-const PLIC_CTX1_SIZE: usize = 0x1000;
-const PLIC_CTX1_THRESHOLD_OFFSET: usize = 0x0000;
-const PLIC_CTX1_CLAIM_OFFSET: usize = 0x0004;
+const PLIC_CTRL_MIN_SIZE: usize = 0x3000;
+const PLIC_ENABLE_BASE: usize = 0x2000;
+const PLIC_ENABLE_STRIDE: usize = 0x80;
+const PLIC_CTX_BASE_OFFSET: u64 = 0x0020_0000;
+const PLIC_CTX_STRIDE: u64 = 0x1000;
+const PLIC_CTX_SIZE: usize = 0x1000;
+const PLIC_CTX_THRESHOLD_OFFSET: usize = 0x0000;
+const PLIC_CTX_CLAIM_OFFSET: usize = 0x0004;
 
 /// Maximum external IRQ ID supported by the lock-free pending bitmap (`4 * 64 = 256`).
 const MAX_EXTERNAL_IRQS: u32 = 256;
 
 static TICK_INTERVAL: AtomicU64 = AtomicU64::new(0);
 static PLIC_CTRL_BASE: AtomicUsize = AtomicUsize::new(0);
-static PLIC_CTX1_BASE: AtomicUsize = AtomicUsize::new(0);
+static PLIC_CTX_BASE: AtomicUsize = AtomicUsize::new(0);
+static PLIC_CTX_ENABLE_OFFSET: AtomicUsize = AtomicUsize::new(PLIC_ENABLE_BASE + PLIC_ENABLE_STRIDE);
 static PLIC_LOCK: AtomicBool = AtomicBool::new(false);
 static PENDING_EXT_IRQS: PendingIrqBitmap = PendingIrqBitmap::new();
 
@@ -190,16 +193,23 @@ pub fn install() {
     }
 }
 
-/// Configures the periodic SBI supervisor timer tick and enables `sie.STIE`.
+/// Configures the periodic SBI supervisor timer tick and enables `sie.STIE` and `sie.SEIE`
+/// on the boot hart (which receives PLIC external interrupts routed to its S-mode context).
 pub fn init_timer(period_ms: u64) {
     let ticks = (super::cpu::timer_freq_hz() * period_ms / 1000).max(1);
     TICK_INTERVAL.store(ticks, Ordering::Release);
+
+    let _ = ensure_plic_mapped();
 
     let next = super::cpu::rdtime().wrapping_add(ticks);
     super::sbi::set_timer(next);
 
     unsafe {
-        asm!("csrs sie, {0}", in(reg) SIE_STIE, options(nomem, nostack));
+        asm!(
+            "csrs sie, {0}",
+            in(reg) SIE_STIE | SIE_SEIE,
+            options(nomem, nostack)
+        );
     }
 }
 
@@ -245,19 +255,40 @@ fn with_plic_lock<F: FnOnce()>(f: F) {
     }
 }
 
-/// Lazily maps the QEMU `virt` PLIC priority/enable (`0x0C00_0000`, 3 pages) and
-/// Context 1 threshold/claim (`0x0C20_1000`, 1 page) MMIO regions and caches their VAs.
+/// Returns the PLIC S-mode context index for the boot hart (`bsp_hartid * 2 + 1`).
+#[inline]
+fn bsp_plic_context() -> usize {
+    #[cfg(not(feature = "direct-boot"))]
+    let bsp_hartid = crate::boot::MP_REQUEST
+        .response()
+        .map(|r| r.bsp_id)
+        .unwrap_or(0) as usize;
+    #[cfg(feature = "direct-boot")]
+    let bsp_hartid = crate::boot::direct::bsp_hw_id() as usize;
+    bsp_hartid.saturating_mul(2).saturating_add(1)
+}
+
+/// Lazily maps the QEMU `virt` PLIC priority/enable (`0x0C00_0000`) and BSP S-mode
+/// context threshold/claim (`0x0C20_0000 + ctx * 0x1000`) MMIO regions and caches their VAs.
 fn ensure_plic_mapped() -> Option<(usize, usize)> {
     let mut ctrl = PLIC_CTRL_BASE.load(Ordering::Acquire);
-    let mut ctx1 = PLIC_CTX1_BASE.load(Ordering::Acquire);
-    if ctrl != 0 && ctx1 != 0 {
-        return Some((ctrl, ctx1));
+    let mut ctx_va = PLIC_CTX_BASE.load(Ordering::Acquire);
+    if ctrl != 0 && ctx_va != 0 {
+        return Some((ctrl, ctx_va));
     }
     if crate::mm::frame::stats().0 == 0 {
         return None;
     }
+    let ctx_idx = bsp_plic_context();
+    let enable_off = PLIC_ENABLE_BASE + ctx_idx * PLIC_ENABLE_STRIDE;
+    let ctrl_size = (enable_off + (MAX_EXTERNAL_IRQS as usize / 8))
+        .next_multiple_of(0x1000)
+        .max(PLIC_CTRL_MIN_SIZE);
+    let ctx_phys = PLIC_PHYS_BASE + PLIC_CTX_BASE_OFFSET + (ctx_idx as u64) * PLIC_CTX_STRIDE;
+    PLIC_CTX_ENABLE_OFFSET.store(enable_off, Ordering::Release);
+
     if ctrl == 0 {
-        let ptr = super::vspace::map_kernel_mmio_region(PLIC_PHYS_BASE, PLIC_CTRL_SIZE).ok()?;
+        let ptr = super::vspace::map_kernel_mmio_region(PLIC_PHYS_BASE, ctrl_size).ok()?;
         match PLIC_CTRL_BASE.compare_exchange(
             0,
             ptr as usize,
@@ -268,25 +299,25 @@ fn ensure_plic_mapped() -> Option<(usize, usize)> {
             Err(existing) => ctrl = existing,
         }
     }
-    if ctx1 == 0 {
-        let ptr =
-            super::vspace::map_kernel_mmio_region(PLIC_CTX1_PHYS_BASE, PLIC_CTX1_SIZE).ok()?;
-        match PLIC_CTX1_BASE.compare_exchange(
+    if ctx_va == 0 {
+        let ptr = super::vspace::map_kernel_mmio_region(ctx_phys, PLIC_CTX_SIZE).ok()?;
+        match PLIC_CTX_BASE.compare_exchange(
             0,
             ptr as usize,
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => ctx1 = ptr as usize,
-            Err(existing) => ctx1 = existing,
+            Ok(_) => ctx_va = ptr as usize,
+            Err(existing) => ctx_va = existing,
         }
     }
-    Some((ctrl, ctx1))
+    Some((ctrl, ctx_va))
 }
 
 #[inline]
 unsafe fn plic_set_enable_unlocked(ctrl: usize, irq: u32, enable: bool) {
-    let reg = (ctrl + PLIC_CTX1_ENABLE_OFFSET + ((irq as usize) / 32) * 4) as *mut u32;
+    let enable_off = PLIC_CTX_ENABLE_OFFSET.load(Ordering::Acquire);
+    let reg = (ctrl + enable_off + ((irq as usize) / 32) * 4) as *mut u32;
     let bit = 1u32 << (irq % 32);
     unsafe {
         let cur = reg.read_volatile();
@@ -295,13 +326,13 @@ unsafe fn plic_set_enable_unlocked(ctrl: usize, irq: u32, enable: bool) {
     }
 }
 
-/// Enables PLIC external interrupt `irq` for Hart 0 S-mode (Context 1) and sets `sie.SEIE`.
+/// Enables PLIC external interrupt `irq` for the boot hart's S-mode context.
 #[allow(dead_code)]
 pub fn enable_external_irq(irq: u32) {
     if irq == 0 || irq >= MAX_EXTERNAL_IRQS {
         return;
     }
-    let Some((ctrl, ctx1)) = ensure_plic_mapped() else {
+    let Some((ctrl, ctx_va)) = ensure_plic_mapped() else {
         return;
     };
     if irq == super::PLATFORM_CONSOLE_IRQ {
@@ -311,18 +342,21 @@ pub fn enable_external_irq(irq: u32) {
         // Set source priority to 1 (lowest non-zero enabled priority).
         let prio_reg = (ctrl + (irq as usize) * 4) as *mut u32;
         prio_reg.write_volatile(1);
-        // Allow all non-zero priorities on Context 1 (threshold = 0).
-        let thresh_reg = (ctx1 + PLIC_CTX1_THRESHOLD_OFFSET) as *mut u32;
+        // Allow all non-zero priorities on the BSP S-mode context (threshold = 0).
+        let thresh_reg = (ctx_va + PLIC_CTX_THRESHOLD_OFFSET) as *mut u32;
         thresh_reg.write_volatile(0);
-        // Enable IRQ bit in Context 1 enable bitmap.
+        // Enable IRQ bit in the BSP S-mode context enable bitmap.
         plic_set_enable_unlocked(ctrl, irq, true);
     });
-    unsafe {
-        asm!("csrs sie, {0}", in(reg) SIE_SEIE, options(nomem, nostack));
+    // Ensure `sie.SEIE` is set if called on the boot hart (secondary harts do not receive PLIC IRQs).
+    if super::cpu::current_cpu().cpu_id == 0 {
+        unsafe {
+            asm!("csrs sie, {0}", in(reg) SIE_SEIE, options(nomem, nostack));
+        }
     }
 }
 
-/// Masks PLIC external interrupt `irq` for Context 1 (Hart 0 S-mode).
+/// Masks PLIC external interrupt `irq` for the boot hart's S-mode context.
 #[allow(dead_code)]
 pub fn mask_external_irq(irq: u32) {
     if irq == 0 || irq >= MAX_EXTERNAL_IRQS {
@@ -336,7 +370,7 @@ pub fn mask_external_irq(irq: u32) {
     });
 }
 
-/// Unmasks PLIC external interrupt `irq` for Context 1 (Hart 0 S-mode).
+/// Unmasks PLIC external interrupt `irq` for the boot hart's S-mode context.
 #[allow(dead_code)]
 pub fn unmask_external_irq(irq: u32) {
     if irq == 0 || irq >= MAX_EXTERNAL_IRQS {
@@ -348,23 +382,6 @@ pub fn unmask_external_irq(irq: u32) {
     with_plic_lock(|| unsafe {
         plic_set_enable_unlocked(ctrl, irq, true);
     });
-}
-
-/// Records a fired external IRQ in `PENDING_EXT_IRQS` and masks it in the PLIC
-/// so level-triggered sources do not storm before userspace completes the CQE.
-fn record_external_irq(irq: u32) {
-    if irq == 0 || irq >= MAX_EXTERNAL_IRQS {
-        return;
-    }
-    // Mask in PLIC BEFORE publishing `PENDING_EXT_IRQS` so a concurrent hart cannot pop,
-    // deliver, and `OP_IRQ_ACK` (unmask) this source before masking completes.
-    let ctrl = PLIC_CTRL_BASE.load(Ordering::Acquire);
-    if ctrl != 0 {
-        with_plic_lock(|| unsafe {
-            plic_set_enable_unlocked(ctrl, irq, false);
-        });
-    }
-    PENDING_EXT_IRQS.set(irq);
 }
 
 /// Pops one pending external IRQ number from the lock-free `PENDING_EXT_IRQS` bitmap.
@@ -397,20 +414,31 @@ pub fn arm_timer_deadline(now_ns: u64, deadline_ns: u64) {
     }
 }
 
-/// Claims, records/masks, and completes a Supervisor External Interrupt from PLIC Context 1.
+/// Claims, completes, masks, and records a Supervisor External Interrupt from the BSP PLIC context.
 pub fn handle_external_irq() {
     let cpu = super::cpu::current_cpu();
     cpu.irq_nesting.fetch_add(1, Ordering::Relaxed);
 
-    let ctx1 = PLIC_CTX1_BASE.load(Ordering::Acquire);
-    if ctx1 != 0 {
-        let claim_reg = (ctx1 + PLIC_CTX1_CLAIM_OFFSET) as *mut u32;
-        let irq = unsafe { claim_reg.read_volatile() };
-        if irq > 0 {
-            record_external_irq(irq);
-            unsafe {
+    let ctrl = PLIC_CTRL_BASE.load(Ordering::Acquire);
+    let ctx_va = PLIC_CTX_BASE.load(Ordering::Acquire);
+    if ctx_va != 0 {
+        let claim_reg = (ctx_va + PLIC_CTX_CLAIM_OFFSET) as *mut u32;
+        let mut claimed_irq = 0u32;
+        with_plic_lock(|| unsafe {
+            let irq = claim_reg.read_volatile();
+            if irq > 0 {
+                // Per the RISC-V PLIC specification, completion writes for disabled sources
+                // are silently ignored. Complete while the enable bit is still 1 (with
+                // `sstatus.SIE == 0`), then immediately mask before publishing `PENDING_EXT_IRQS`.
                 claim_reg.write_volatile(irq);
+                if ctrl != 0 && irq < MAX_EXTERNAL_IRQS {
+                    plic_set_enable_unlocked(ctrl, irq, false);
+                }
+                claimed_irq = irq;
             }
+        });
+        if claimed_irq > 0 && claimed_irq < MAX_EXTERNAL_IRQS {
+            PENDING_EXT_IRQS.set(claimed_irq);
         }
     }
 

@@ -9,13 +9,51 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use crate::error::{GitError, GitResult};
-use crate::index::{Index, IndexEntry};
+use crate::index::{Index, IndexEntry, is_safe_worktree_path};
 use crate::object::{
     Commit, GitObject, MODE_BLOB, MODE_TREE, ObjectKind, Signature, TreeEntry, encode_tree,
-    parse_tree,
+    is_safe_tree_entry_name, parse_tree,
 };
 use crate::pack::unpack_packfile_with_external;
 use crate::sha1::Oid;
+
+/// Validate a Git branch name (e.g. `main`, `feature/foo`) against path traversal and control bytes.
+pub fn is_safe_branch_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains("..")
+        || name.bytes().any(|b| {
+            b < 0x20
+                || b == 0x7f
+                || b == b' '
+                || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[')
+        })
+    {
+        return false;
+    }
+    name.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && !seg.starts_with('.')
+            && !seg.ends_with(".lock")
+    })
+}
+
+/// Validate a Git reference path (e.g. `refs/heads/main`, `refs/tags/v1.0`, `HEAD`) against traversal.
+pub fn is_safe_ref_name(ref_name: &str) -> bool {
+    if ref_name == "HEAD" {
+        return true;
+    }
+    if let Some(rest) = ref_name.strip_prefix("refs/") {
+        is_safe_branch_name(rest)
+    } else {
+        false
+    }
+}
 
 /// Directory entry returned by [`GitFs::list_dir`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -357,6 +395,62 @@ impl<F: GitFs> Repository<F> {
         join_path(&self.root, rel)
     }
 
+    fn safe_work_path(&self, rel: &str) -> GitResult<String> {
+        if !is_safe_worktree_path(rel) {
+            return Err(GitError::InvalidObject("unsafe working-tree path"));
+        }
+        let abs = self.work_path(rel);
+        let suffix = if self.root.is_empty() {
+            if abs.starts_with('/') {
+                return Err(GitError::InvalidObject("path escapes repository root"));
+            }
+            abs.as_str()
+        } else if self.root == "/" {
+            match abs.strip_prefix('/') {
+                Some(s) if !s.is_empty() => s,
+                _ => return Err(GitError::InvalidObject("path escapes repository root")),
+            }
+        } else {
+            let prefix = format!("{}/", self.root);
+            match abs.strip_prefix(&prefix) {
+                Some(s) if !s.is_empty() => s,
+                _ => return Err(GitError::InvalidObject("path escapes repository root")),
+            }
+        };
+        if suffix.split('/').any(|seg| seg.eq_ignore_ascii_case(".git")) {
+            return Err(GitError::InvalidObject("path targets .git directory"));
+        }
+        Ok(abs)
+    }
+
+    fn safe_ref_path(&self, ref_name: &str, require_refs_namespace: bool) -> GitResult<String> {
+        let valid = if require_refs_namespace {
+            ref_name.starts_with("refs/") && is_safe_ref_name(ref_name)
+        } else {
+            is_safe_ref_name(ref_name)
+        };
+        if !valid {
+            return Err(GitError::InvalidRef(String::from(ref_name)));
+        }
+        let path = self.git_path(ref_name);
+        let expected_base = if require_refs_namespace {
+            self.git_path("refs")
+        } else {
+            self.git_path("")
+        };
+        let prefix = if expected_base.is_empty() {
+            String::new()
+        } else if expected_base == "/" {
+            String::from("/")
+        } else {
+            format!("{expected_base}/")
+        };
+        if !path.starts_with(&prefix) || path.len() <= prefix.len() {
+            return Err(GitError::InvalidRef(String::from(ref_name)));
+        }
+        Ok(path)
+    }
+
     fn object_path(&self, oid: &Oid) -> String {
         let hex = oid.to_hex();
         self.git_path(&format!("objects/{}/{}", &hex[..2], &hex[2..]))
@@ -424,7 +518,14 @@ impl<F: GitFs> Repository<F> {
 
     /// Read a ref file like `"refs/heads/main"`. Returns `Ok(None)` if unborn.
     pub fn read_ref(&self, ref_name: &str) -> GitResult<Option<Oid>> {
-        let path = self.git_path(ref_name);
+        self.read_ref_depth(ref_name, 0)
+    }
+
+    fn read_ref_depth(&self, ref_name: &str, depth: usize) -> GitResult<Option<Oid>> {
+        if depth >= 8 {
+            return Err(GitError::InvalidRef(String::from(ref_name)));
+        }
+        let path = self.safe_ref_path(ref_name, false)?;
         if !self.fs.exists(&path) {
             return Ok(None);
         }
@@ -433,14 +534,14 @@ impl<F: GitFs> Repository<F> {
             .map_err(|_| GitError::InvalidRef(String::from(ref_name)))?
             .trim();
         if let Some(sym) = text.strip_prefix("ref:") {
-            return self.read_ref(sym.trim());
+            return self.read_ref_depth(sym.trim(), depth + 1);
         }
         Ok(Some(Oid::from_hex(text)?))
     }
 
     /// Write a ref file like `"refs/heads/main"` to point to `oid`.
     pub fn write_ref(&mut self, ref_name: &str, oid: Oid) -> GitResult<()> {
-        let path = self.git_path(ref_name);
+        let path = self.safe_ref_path(ref_name, true)?;
         if let Some(parent) = parent_dir(&path) {
             self.fs.create_dir_all(parent)?;
         }
@@ -504,15 +605,18 @@ impl<F: GitFs> Repository<F> {
 
         // Exact ref paths: `refs/...`, `refs/heads/<rev>`, `refs/tags/<rev>`.
         if rev.starts_with("refs/")
+            && is_safe_ref_name(rev)
             && let Some(oid) = self.read_ref(rev)?
         {
             return Ok(oid);
         }
-        if let Some(oid) = self.read_ref(&format!("refs/heads/{rev}"))? {
-            return Ok(oid);
-        }
-        if let Some(oid) = self.read_ref(&format!("refs/tags/{rev}"))? {
-            return Ok(oid);
+        if is_safe_branch_name(rev) {
+            if let Some(oid) = self.read_ref(&format!("refs/heads/{rev}"))? {
+                return Ok(oid);
+            }
+            if let Some(oid) = self.read_ref(&format!("refs/tags/{rev}"))? {
+                return Ok(oid);
+            }
         }
 
         // Full 40-char hex OID.
@@ -707,11 +811,17 @@ impl<F: GitFs> Repository<F> {
             return Err(GitError::InvalidObject("expected tree object"));
         }
         for entry in parse_tree(&obj.data)? {
+            if !is_safe_tree_entry_name(&entry.name) {
+                return Err(GitError::InvalidObject("unsafe tree entry name"));
+            }
             let full = if prefix.is_empty() {
                 entry.name.clone()
             } else {
                 format!("{prefix}/{}", entry.name)
             };
+            if !is_safe_worktree_path(&full) {
+                return Err(GitError::InvalidObject("unsafe tree entry path"));
+            }
             if entry.is_tree() {
                 self.flatten_tree_rec(&entry.oid, &full, out)?;
             } else {
@@ -1084,7 +1194,7 @@ impl<F: GitFs> Repository<F> {
 
     /// Create a new branch pointing to current `HEAD` (`git branch <name>`).
     pub fn create_branch(&mut self, name: &str) -> GitResult<Oid> {
-        if name.is_empty() || name.contains("..") || name.starts_with('/') {
+        if !is_safe_branch_name(name) {
             return Err(GitError::InvalidRef(String::from(name)));
         }
         let ref_name = format!("refs/heads/{name}");
@@ -1099,7 +1209,9 @@ impl<F: GitFs> Repository<F> {
     /// Switch branches or checkout a commit OID, updating working tree and `.git/index`.
     pub fn checkout(&mut self, target: &str) -> GitResult<Oid> {
         let branch_ref = format!("refs/heads/{target}");
-        let (target_oid, new_head) = if let Some(oid) = self.read_ref(&branch_ref)? {
+        let (target_oid, new_head) = if is_safe_branch_name(target)
+            && let Some(oid) = self.read_ref(&branch_ref)?
+        {
             (oid, format!("ref: {branch_ref}\n"))
         } else {
             let oid = self.resolve_rev(target)?;
@@ -1119,6 +1231,9 @@ impl<F: GitFs> Repository<F> {
         branch_name: Option<&str>,
     ) -> GitResult<()> {
         let head_content = if let Some(branch) = branch_name {
+            if !is_safe_branch_name(branch) {
+                return Err(GitError::InvalidRef(String::from(branch)));
+            }
             let ref_name = format!("refs/heads/{branch}");
             self.write_ref(&ref_name, commit_oid)?;
             format!("ref: {ref_name}\n")
@@ -1140,7 +1255,7 @@ impl<F: GitFs> Repository<F> {
         let old_index = self.read_index()?;
         for old_entry in old_index.entries() {
             if !new_tree.contains_key(&old_entry.path) {
-                let p = self.work_path(&old_entry.path);
+                let p = self.safe_work_path(&old_entry.path)?;
                 if self.fs.exists(&p) {
                     let _ = self.fs.remove_file(&p);
                 }
@@ -1151,7 +1266,7 @@ impl<F: GitFs> Repository<F> {
         let mut new_index = Index::new();
         for (rel_path, (mode, blob_oid)) in &new_tree {
             let blob = self.read_object(blob_oid)?;
-            let abs = self.work_path(rel_path);
+            let abs = self.safe_work_path(rel_path)?;
             if let Some(parent) = parent_dir(&abs) {
                 self.fs.create_dir_all(parent)?;
             }

@@ -17,7 +17,7 @@ use crate::{ShellHost, errno_name};
 
 use super::pipeline::{Redirect, read_text_source, write_redirect_output};
 use super::store_cmds::{
-    StoreLookup, TargetSpec, classify_target, read_store_target_bytes, resolve_store_object,
+    StoreLookup, TargetSpec, classify_target, read_store_obj_bytes, resolve_store_object,
     write_ambiguity_listing,
 };
 use super::{
@@ -763,37 +763,17 @@ pub(super) fn cmd_find<H: ShellHost>(
     0
 }
 
-fn read_bytes_target<H: ShellHost>(
-    host: &mut H,
-    state: &ShellState,
-    raw: &str,
-) -> Result<Vec<u8>, String> {
-    let spec = classify_target(state, raw);
-    match &spec {
-        TargetSpec::FsPath(resolved) => host
-            .fs_cat(resolved, MAX_CAT_BYTES)
-            .map_err(|e| format!("{} ({e})", errno_name(e))),
-        TargetSpec::StoreId(_) | TargetSpec::StoreName { .. } => {
-            read_store_target_bytes(host, state, raw, &spec)
-        }
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ResolvedTarget {
+    Fs(String),
+    Store(String),
 }
 
-fn write_bytes_target<H: ShellHost>(
-    host: &mut H,
-    state: &ShellState,
-    resolved: &str,
-    data: &[u8],
-) -> Result<(), i64> {
-    if is_fs_target(resolved) {
-        host.ext4_write(resolved, data)
-    } else {
-        let scope_refs: Vec<(&str, &str)> = state
-            .scope
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        host.store_put(resolved, &scope_refs, data).map(|_| ())
+impl ResolvedTarget {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Fs(p) | Self::Store(p) => p.as_str(),
+        }
     }
 }
 
@@ -804,12 +784,122 @@ fn basename_of(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-fn resolve_copy_dest<H: ShellHost>(host: &mut H, src: &str, dst: &str) -> String {
-    if is_fs_target(dst) && host.fs_list(dst).is_ok() {
-        let base = dst.trim_end_matches('/');
-        format!("{base}/{}", basename_of(src))
-    } else {
-        String::from(dst)
+fn resolve_source_target<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    raw: &str,
+) -> Result<(ResolvedTarget, Option<crate::ShellStoreObj>), String> {
+    let spec = classify_target(state, raw);
+    match &spec {
+        TargetSpec::FsPath(resolved) => Ok((ResolvedTarget::Fs(resolved.clone()), None)),
+        TargetSpec::StoreId(_) | TargetSpec::StoreName { .. } => {
+            match resolve_store_object(host, state, &spec, &[], false, true) {
+                StoreLookup::Found(obj) => {
+                    let name = obj.name.clone();
+                    Ok((ResolvedTarget::Store(name), Some(obj)))
+                }
+                StoreLookup::Ambiguous(matches) => {
+                    let mut ids = String::new();
+                    for (i, o) in matches.iter().enumerate() {
+                        if i > 0 {
+                            ids.push_str(", ");
+                        }
+                        let _ = write!(ids, "#{}", o.id);
+                    }
+                    Err(format!("ambiguous store object '{raw}' (matches: {ids})"))
+                }
+                StoreLookup::NotFound => match spec {
+                    TargetSpec::StoreId(id) => Err(format!("store object '#{id}' not found")),
+                    TargetSpec::StoreName { name, .. } => Ok((ResolvedTarget::Store(name), None)),
+                    TargetSpec::FsPath(p) => Err(format!("'{p}' is not a store object")),
+                },
+                StoreLookup::QueryErr(_) => match spec {
+                    TargetSpec::StoreName { name, .. } => Ok((ResolvedTarget::Store(name), None)),
+                    _ => Err(format!("cannot resolve '{raw}': store query unavailable")),
+                },
+            }
+        }
+    }
+}
+
+fn resolve_dest_target<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    src: &ResolvedTarget,
+    raw_dst: &str,
+) -> Result<ResolvedTarget, String> {
+    match classify_target(state, raw_dst) {
+        TargetSpec::FsPath(dst_path) => {
+            if host.fs_list(&dst_path).is_ok() {
+                let base = dst_path.trim_end_matches('/');
+                Ok(ResolvedTarget::Fs(format!(
+                    "{base}/{}",
+                    basename_of(src.as_str())
+                )))
+            } else {
+                Ok(ResolvedTarget::Fs(dst_path))
+            }
+        }
+        TargetSpec::StoreName { name, .. } => {
+            if name.is_empty() {
+                Err(format!("invalid store destination '{raw_dst}'"))
+            } else {
+                Ok(ResolvedTarget::Store(name))
+            }
+        }
+        TargetSpec::StoreId(id) => match resolve_store_object(
+            host,
+            state,
+            &TargetSpec::StoreId(id),
+            &[],
+            false,
+            true,
+        ) {
+            StoreLookup::Found(obj) => Ok(ResolvedTarget::Store(obj.name)),
+            StoreLookup::NotFound => Err(format!("store object '#{id}' not found")),
+            StoreLookup::QueryErr(_) => {
+                Err(format!("cannot resolve '{raw_dst}': store query unavailable"))
+            }
+            StoreLookup::Ambiguous(_) => Err(format!("ambiguous store destination '{raw_dst}'")),
+        },
+    }
+}
+
+fn read_resolved_target<H: ShellHost>(
+    host: &mut H,
+    target: &ResolvedTarget,
+    store_obj: Option<&crate::ShellStoreObj>,
+) -> Result<Vec<u8>, String> {
+    match target {
+        ResolvedTarget::Fs(path) => host
+            .fs_cat(path, MAX_CAT_BYTES)
+            .map_err(|e| format!("{} ({e})", errno_name(e))),
+        ResolvedTarget::Store(name) => {
+            let res = match store_obj {
+                Some(obj) => read_store_obj_bytes(host, obj),
+                None => host.store_get(name),
+            };
+            res.map_err(|e| format!("{} ({e})", errno_name(e)))
+        }
+    }
+}
+
+fn write_resolved_target<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    target: &ResolvedTarget,
+    data: &[u8],
+) -> Result<(), i64> {
+    match target {
+        ResolvedTarget::Fs(path) => host.ext4_write(path, data),
+        ResolvedTarget::Store(name) => {
+            let scope_refs: Vec<(&str, &str)> = state
+                .scope
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            host.store_put(name, &scope_refs, data).map(|_| ())
+        }
     }
 }
 
@@ -822,11 +912,28 @@ pub(super) fn cmd_cp<H: ShellHost>(
         host.write_err("usage: cp <src> <dst>\n");
         return 1;
     }
-    let src = resolve_path(state, &args[0]);
-    let dst_initial = resolve_path(state, &args[1]);
-    let dst = resolve_copy_dest(host, &src, &dst_initial);
+    let (src, src_obj) = match resolve_source_target(host, state, &args[0]) {
+        Ok(v) => v,
+        Err(msg) => {
+            host.write_err(&format!(
+                "{BOLD_RED}cp:{RESET} read '{}' failed: {msg}\n",
+                args[0]
+            ));
+            return 1;
+        }
+    };
+    let dst = match resolve_dest_target(host, state, &src, &args[1]) {
+        Ok(v) => v,
+        Err(msg) => {
+            host.write_err(&format!(
+                "{BOLD_RED}cp:{RESET} write '{}' failed: {msg}\n",
+                args[1]
+            ));
+            return 1;
+        }
+    };
 
-    let data = match read_bytes_target(host, state, &args[0]) {
+    let data = match read_resolved_target(host, &src, src_obj.as_ref()) {
         Ok(b) => b,
         Err(msg) => {
             host.write_err(&format!(
@@ -837,16 +944,19 @@ pub(super) fn cmd_cp<H: ShellHost>(
         }
     };
 
-    if let Err(e) = write_bytes_target(host, state, &dst, &data) {
+    if let Err(e) = write_resolved_target(host, state, &dst, &data) {
         host.write_err(&format!(
-            "{BOLD_RED}cp:{RESET} write '{dst}' failed: {} ({e})\n",
+            "{BOLD_RED}cp:{RESET} write '{}' failed: {} ({e})\n",
+            dst.as_str(),
             errno_name(e)
         ));
         return 1;
     }
 
     host.write_str(&format!(
-        "{BOLD_GREEN}copied{RESET} {BOLD_CYAN}{src}{RESET} -> {BOLD_CYAN}{dst}{RESET} ({} bytes)\n",
+        "{BOLD_GREEN}copied{RESET} {BOLD_CYAN}{}{RESET} -> {BOLD_CYAN}{}{RESET} ({} bytes)\n",
+        src.as_str(),
+        dst.as_str(),
         data.len()
     ));
     0
@@ -861,15 +971,32 @@ pub(super) fn cmd_mv<H: ShellHost>(
         host.write_err("usage: mv <src> <dst>\n");
         return 1;
     }
-    let src = resolve_path(state, &args[0]);
-    let dst_initial = resolve_path(state, &args[1]);
-    let dst = resolve_copy_dest(host, &src, &dst_initial);
+    let (src, src_obj) = match resolve_source_target(host, state, &args[0]) {
+        Ok(v) => v,
+        Err(msg) => {
+            host.write_err(&format!(
+                "{BOLD_RED}mv:{RESET} read '{}' failed: {msg}\n",
+                args[0]
+            ));
+            return 1;
+        }
+    };
+    let dst = match resolve_dest_target(host, state, &src, &args[1]) {
+        Ok(v) => v,
+        Err(msg) => {
+            host.write_err(&format!(
+                "{BOLD_RED}mv:{RESET} write '{}' failed: {msg}\n",
+                args[1]
+            ));
+            return 1;
+        }
+    };
 
     if src == dst {
         return 0;
     }
 
-    let data = match read_bytes_target(host, state, &args[0]) {
+    let data = match read_resolved_target(host, &src, src_obj.as_ref()) {
         Ok(b) => b,
         Err(msg) => {
             host.write_err(&format!(
@@ -880,29 +1007,33 @@ pub(super) fn cmd_mv<H: ShellHost>(
         }
     };
 
-    if let Err(e) = write_bytes_target(host, state, &dst, &data) {
+    if let Err(e) = write_resolved_target(host, state, &dst, &data) {
         host.write_err(&format!(
-            "{BOLD_RED}mv:{RESET} write '{dst}' failed: {} ({e})\n",
+            "{BOLD_RED}mv:{RESET} write '{}' failed: {} ({e})\n",
+            dst.as_str(),
             errno_name(e)
         ));
         return 1;
     }
 
-    let rm_res = if is_fs_target(&src) {
-        host.ext4_rm(&src)
-    } else {
-        host.store_delete(&src)
+    let rm_res = match &src {
+        ResolvedTarget::Fs(path) => host.ext4_rm(path),
+        ResolvedTarget::Store(name) => host.store_delete(name),
     };
     if let Err(e) = rm_res {
         host.write_err(&format!(
-            "{BOLD_RED}mv:{RESET} copied to '{dst}', but removing '{src}' failed: {} ({e})\n",
+            "{BOLD_RED}mv:{RESET} copied to '{}', but removing '{}' failed: {} ({e})\n",
+            dst.as_str(),
+            src.as_str(),
             errno_name(e)
         ));
         return 1;
     }
 
     host.write_str(&format!(
-        "{BOLD_GREEN}moved{RESET} {BOLD_CYAN}{src}{RESET} -> {BOLD_CYAN}{dst}{RESET}\n"
+        "{BOLD_GREEN}moved{RESET} {BOLD_CYAN}{}{RESET} -> {BOLD_CYAN}{}{RESET}\n",
+        src.as_str(),
+        dst.as_str()
     ));
     0
 }

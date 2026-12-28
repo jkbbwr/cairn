@@ -558,7 +558,7 @@ fn map_elf_segments(
                     if data_start < data_end {
                         let src_off = (data_start - seg_vaddr) as usize;
                         let len = (data_end - data_start) as usize;
-                        mem.write_guest(data_start, &file_slice[src_off..src_off + len])
+                        mem.write_guest_loader(data_start, &file_slice[src_off..src_off + len])
                             .map_err(|_| "failed to write overlapping PT_LOAD page")?;
                     }
                     if load_bias != 0 && !relas.is_empty() {
@@ -569,7 +569,7 @@ fn map_elf_segments(
                             let target_va = load_bias.wrapping_add(rel.r_offset);
                             if target_va >= cur && target_va + 8 <= next {
                                 let patched = (load_bias as i64).wrapping_add(rel.r_addend) as u64;
-                                mem.write_guest_u64(target_va, patched)
+                                mem.write_guest_u64_loader(target_va, patched)
                                     .map_err(|_| "failed to patch overlapping PT_LOAD reloc")?;
                             }
                         }
@@ -699,7 +699,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn build_linux_initial_stack(
-    mem: &GuestMem,
+    mem: &mut GuestMem,
     stack_top: u64,
     argv: &[&str],
     envp: &[&str],

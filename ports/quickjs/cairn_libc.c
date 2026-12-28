@@ -377,62 +377,106 @@ static int digit_val(char c) {
     return -1;
 }
 
-unsigned long long strtoull(const char *nptr, char **endptr, int base) {
+static unsigned long long parse_ull_common(
+    const char *nptr,
+    char **endptr,
+    int base,
+    int *out_neg,
+    int *out_overflow) {
     const char *p = nptr;
+    *out_neg = 0;
+    *out_overflow = 0;
+
+    if (base != 0 && (base < 2 || base > 36)) {
+        errno = EINVAL;
+        if (endptr != NULL) {
+            *endptr = (char *)nptr;
+        }
+        return 0ULL;
+    }
+
     while (isspace((unsigned char)*p)) {
         ++p;
     }
-    int neg = 0;
     if (*p == '+' || *p == '-') {
-        neg = (*p == '-');
+        *out_neg = (*p == '-');
         ++p;
     }
     if (base == 0) {
         if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
-            base = 16;
-            p += 2;
+            int d2 = digit_val(p[2]);
+            if (d2 >= 0 && d2 < 16) {
+                base = 16;
+                p += 2;
+            } else {
+                base = 8;
+            }
         } else if (p[0] == '0') {
             base = 8;
-            ++p;
         } else {
             base = 10;
         }
     } else if (base == 16 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
-        p += 2;
+        int d2 = digit_val(p[2]);
+        if (d2 >= 0 && d2 < 16) {
+            p += 2;
+        }
     }
 
-    unsigned long long acc = 0;
+    unsigned long long acc = 0ULL;
     const char *start = p;
+    unsigned long long cutoff = ULLONG_MAX / (unsigned long long)base;
+    unsigned long long cutlim = ULLONG_MAX % (unsigned long long)base;
+
     for (;;) {
         int d = digit_val(*p);
         if (d < 0 || d >= base) {
             break;
         }
-        acc = acc * (unsigned long long)base + (unsigned long long)d;
+        if (acc > cutoff || (acc == cutoff && (unsigned long long)d > cutlim)) {
+            *out_overflow = 1;
+        } else {
+            acc = acc * (unsigned long long)base + (unsigned long long)d;
+        }
         ++p;
     }
     if (endptr != NULL) {
         *endptr = (char *)(p == start ? nptr : p);
     }
+    return acc;
+}
+
+unsigned long long strtoull(const char *nptr, char **endptr, int base) {
+    int neg = 0;
+    int overflow = 0;
+    unsigned long long acc = parse_ull_common(nptr, endptr, base, &neg, &overflow);
+    if (overflow) {
+        errno = ERANGE;
+        return ULLONG_MAX;
+    }
     return neg ? (unsigned long long)(0ULL - acc) : acc;
 }
 
 long long strtoll(const char *nptr, char **endptr, int base) {
-    const char *p = nptr;
-    while (isspace((unsigned char)*p)) {
-        ++p;
-    }
     int neg = 0;
-    if (*p == '+' || *p == '-') {
-        neg = (*p == '-');
-        ++p;
+    int overflow = 0;
+    unsigned long long mag = parse_ull_common(nptr, endptr, base, &neg, &overflow);
+    if (neg) {
+        unsigned long long max_neg = (unsigned long long)LLONG_MAX + 1ULL;
+        if (overflow || mag > max_neg) {
+            errno = ERANGE;
+            return LLONG_MIN;
+        }
+        if (mag == max_neg) {
+            return LLONG_MIN;
+        }
+        return -(long long)mag;
     }
-    char *ep = NULL;
-    unsigned long long mag = strtoull(p, &ep, base);
-    if (endptr != NULL) {
-        *endptr = (ep == p) ? (char *)nptr : ep;
+    if (overflow || mag > (unsigned long long)LLONG_MAX) {
+        errno = ERANGE;
+        return LLONG_MAX;
     }
-    return neg ? -(long long)mag : (long long)mag;
+    return (long long)mag;
 }
 
 unsigned long strtoul(const char *nptr, char **endptr, int base) {
@@ -570,6 +614,17 @@ static uint64_t s_prng_state = 0;
 
 int cairn_qjs_random_bytes(void *opaque, uint8_t *buf, size_t len) {
     (void)opaque;
+    if (len == 0U) {
+        return 0;
+    }
+    if (buf == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (cairn_random_fill(buf, len) >= 0) {
+        return 0;
+    }
+    /* Fallback SplitMix64 PRNG only if hardware CSPRNG is unavailable. */
     if (s_prng_state == 0) {
         uint64_t t = cairn_clock_ns();
         uint64_t d = (uint64_t)cairn_domain_id();
@@ -580,7 +635,6 @@ int cairn_qjs_random_bytes(void *opaque, uint8_t *buf, size_t len) {
     }
     size_t i = 0;
     while (i < len) {
-        /* SplitMix64 step mixed with monotonic clock jitter */
         s_prng_state += 0x9E3779B97F4A7C15ULL;
         uint64_t z = s_prng_state;
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;

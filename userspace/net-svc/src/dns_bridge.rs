@@ -49,7 +49,8 @@ fn attach_dns_endpoint(
             flags: 0,
             cap_or_grant: ep_cap.raw(),
             user_data: bump_ud(next_ud),
-            args: [DNS_SVC_RING_VA, 0, 0, 0],
+            // role = 1 (PRODUCER): maps producer page RW, consumer page RO, slab RW.
+            args: [DNS_SVC_RING_VA, 1, 0, 0],
             ..Sqe::default()
         })
         .ok()?;

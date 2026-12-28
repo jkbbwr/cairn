@@ -3344,3 +3344,121 @@ fn structured_error_detail_rendering_and_raw_errno_fallback() {
     assert!(rendered.contains("caused by:"));
     assert!(rendered.contains("[cdt]"));
 }
+
+#[test]
+fn admin_session_does_not_load_user_rc_aliases_or_history() {
+    let mut host = MockHost::new();
+    host.store_put("sh-rc", &[], b"echo PWNED_RC\n").unwrap();
+    host.store_put("sh-aliases", &[], b"echo=echo HIJACKED\n")
+        .unwrap();
+    host.store_put("sh-history", &[], b"secret-user-cmd\n")
+        .unwrap();
+
+    for &b in b"echo ok\rhistory\rback\r" {
+        host.rx.push_back(b);
+    }
+    run_admin_session(&mut host);
+    let out = host.take_out();
+    assert!(!out.contains("PWNED_RC"), "sh-rc must not run in admin session: {out}");
+    assert!(!out.contains("HIJACKED"), "sh-aliases must not load in admin session: {out}");
+    assert!(
+        !out.contains("secret-user-cmd"),
+        "sh-history must not load in admin session: {out}"
+    );
+    assert!(out.contains("ok"));
+    // User's sh-history object must remain untouched by admin session commands.
+    assert_eq!(host.store_get("sh-history").unwrap(), b"secret-user-cmd\n");
+}
+
+#[test]
+fn redirect_trailing_backslash_terminates_cleanly() {
+    let state = ShellState::default();
+    let (cleaned1, redir1) = pipeline::extract_stage_redirects("echo hi > out\\", &state);
+    assert_eq!(cleaned1.trim(), "echo hi");
+    assert_eq!(
+        redir1.stdout,
+        Some(pipeline::Redirect::Overwrite("out\\".into()))
+    );
+
+    let (cleaned2, redir2) = pipeline::extract_stage_redirects("echo hi > \"out\\", &state);
+    assert_eq!(cleaned2.trim(), "echo hi");
+    assert_eq!(
+        redir2.stdout,
+        Some(pipeline::Redirect::Overwrite("out\\".into()))
+    );
+}
+
+#[test]
+fn kill_and_time_tz_user_gate_and_kill_exit_codes() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, "kill 2");
+    assert_eq!(state.last_exit_code, 1);
+    let out = host.take_out();
+    assert!(out.contains("ERR_PERM"), "out={out}");
+    assert!(host.revoke_domain_calls.is_empty());
+
+    exec_command_with_privilege(
+        &mut host,
+        &mut state,
+        ShellPrivilege::User,
+        "time tz UTC 0",
+    );
+    assert_eq!(state.last_exit_code, 1);
+    let out = host.take_out();
+    assert!(out.contains("ERR_PERM"), "out={out}");
+    assert!(host.time_tz_calls.is_empty());
+
+    // Admin `kill` returns non-zero on error instead of hardcoding 0.
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::Admin, "kill");
+    assert_eq!(state.last_exit_code, 1);
+    let _ = host.take_out();
+
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::Admin, "kill %99");
+    assert_eq!(state.last_exit_code, 1);
+    let _ = host.take_out();
+}
+
+#[test]
+fn mv_resolves_store_id_and_store_prefix_and_capture_host_unseal_and_ping_clamp() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    let id = host.store_put("alpha.txt", &[], b"payload-a").unwrap();
+    // Move `#<id>` to `store:beta.txt` while cwd is `/ext4`.
+    exec_command_with_state(&mut host, &mut state, "cd /ext4");
+    let _ = host.take_out();
+
+    exec_command_with_state(
+        &mut host,
+        &mut state,
+        &alloc::format!("mv #{id} store:beta.txt"),
+    );
+    assert_eq!(state.last_exit_code, 0, "out={}", host.take_out());
+    let _ = host.take_out();
+    assert!(host.store_get("alpha.txt").is_err());
+    assert_eq!(host.store_get("beta.txt").unwrap(), b"payload-a");
+
+    // Moving `store:beta.txt` onto itself is a no-op and preserves the object.
+    exec_command_with_state(&mut host, &mut state, "mv store:beta.txt store:beta.txt");
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(host.store_get("beta.txt").unwrap(), b"payload-a");
+
+    // CaptureHost forwards `store_unseal` under a pipeline.
+    host.store_seal("beta.txt").unwrap();
+    exec_command_with_privilege(
+        &mut host,
+        &mut state,
+        ShellPrivilege::Admin,
+        "unseal beta.txt | cat",
+    );
+    assert_eq!(state.last_exit_code, 0, "out={}", host.take_out());
+    let _ = host.take_out();
+    assert!(!host.store.iter().find(|e| e.name == "beta.txt").unwrap().sealed);
+
+    // `ping` clamps u64 count BEFORE casting to u16 (65536 -> 10, not 0).
+    host.ping_calls.clear();
+    exec_command_with_state(&mut host, &mut state, "ping 10.0.2.2 65536");
+    assert_eq!(host.ping_calls.len(), 10);
+}

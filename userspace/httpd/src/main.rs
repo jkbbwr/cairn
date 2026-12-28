@@ -34,7 +34,9 @@ use crate::http::{
     join_root_path, mime_type_for_path, parse_http_request, write_entity_response_into,
     write_simple_response_into,
 };
-use crate::tls::{AsyncHttpStream, AsyncTlsServerStream, HttpBufReader, TlsServerConfig};
+use crate::tls::{
+    AsyncHttpStream, AsyncTlsServerStream, DEFAULT_TLS_KEY_OBJ, HttpBufReader, TlsServerConfig,
+};
 
 const USAGE: &str = "usage: httpd [port] [--once|-1] [--quiet|-q] [--workers N] [--bench-local] [--profile] [--root <dir>] [--allow-upload] [--tls] [--cert <store_obj>] [--key <store_obj>] [--vault-key <key_id>]";
 const KEEPALIVE_TIMEOUT_NS: u64 = KEEPALIVE_TIMEOUT_SECS * 1_000_000_000;
@@ -50,6 +52,22 @@ pub(crate) struct ServerState {
     pub(crate) bench_16k: Vec<u8>,
     pub(crate) bench_16k_etag: String,
     pub(crate) tls: Option<TlsServerConfig>,
+    pub(crate) tls_key_obj: Option<String>,
+}
+
+impl ServerState {
+    pub(crate) fn is_protected_store_obj(&self, obj_name: &str) -> bool {
+        let trimmed = obj_name.trim_start_matches('/');
+        if trimmed == DEFAULT_TLS_KEY_OBJ {
+            return true;
+        }
+        if let Some(ref key_name) = self.tls_key_obj
+            && trimmed == key_name.trim_start_matches('/')
+        {
+            return true;
+        }
+        false
+    }
 }
 
 fn render_fs_dir_listing(url_path: &str, fs_path: &str, entries: &[fs::DirEntry]) -> Vec<u8> {
@@ -106,8 +124,11 @@ fn render_fs_dir_listing(url_path: &str, fs_path: &str, entries: &[fs::DirEntry]
     html.into_bytes()
 }
 
-fn render_store_listing(objs: &[store::StoreObjectInfo]) -> Vec<u8> {
-    let mut sorted: Vec<&store::StoreObjectInfo> = objs.iter().collect();
+fn render_store_listing(objs: &[store::StoreObjectInfo], state: &ServerState) -> Vec<u8> {
+    let mut sorted: Vec<&store::StoreObjectInfo> = objs
+        .iter()
+        .filter(|obj| !state.is_protected_store_obj(&obj.name))
+        .collect();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut html = String::with_capacity(512 + sorted.len() * 96);
@@ -193,10 +214,20 @@ fn serve_fs_path(
 fn serve_store_object(
     req: &ParsedRequest,
     obj_name: &str,
+    state: &ServerState,
     keep_alive: bool,
     out: &mut Vec<u8>,
 ) -> &'static str {
     let omit_body = req.method == HttpMethod::Head;
+    if state.is_protected_store_obj(obj_name) {
+        return write_text_error(
+            out,
+            "403 Forbidden",
+            "403 Forbidden: access to TLS private key object is denied\n",
+            keep_alive,
+            omit_body,
+        );
+    }
     match store::get(obj_name) {
         Ok(data) => {
             let ctype = mime_type_for_path(obj_name);
@@ -325,6 +356,18 @@ async fn handle_put(
                     out,
                     "400 Bad Request",
                     "400 Bad Request: PUT /store/<name> requires an object name\n",
+                    false,
+                    false,
+                ),
+                false,
+            );
+        }
+        if state.is_protected_store_obj(obj) {
+            return (
+                write_text_error(
+                    out,
+                    "403 Forbidden",
+                    "403 Forbidden: overwriting TLS private key object is denied\n",
                     false,
                     false,
                 ),
@@ -478,7 +521,7 @@ fn route_get_or_head(
     } else if req.path == "/store" || req.path == "/store/" {
         match store::list() {
             Ok(objs) => {
-                let body = render_store_listing(&objs);
+                let body = render_store_listing(&objs, state);
                 write_entity_response_into(
                     wbuf,
                     req,
@@ -497,7 +540,7 @@ fn route_get_or_head(
             ),
         }
     } else if let Some(obj_name) = req.path.strip_prefix("/store/") {
-        serve_store_object(req, obj_name, keep_alive, wbuf)
+        serve_store_object(req, obj_name, state, keep_alive, wbuf)
     } else if let Some(ref root) = state.root {
         let fs_path = join_root_path(root, &req.path);
         serve_fs_path(req, &fs_path, keep_alive, wbuf)
@@ -511,7 +554,7 @@ fn route_get_or_head(
             keep_alive,
         )
     } else {
-        serve_store_object(req, req.path.trim_start_matches('/'), keep_alive, wbuf)
+        serve_store_object(req, req.path.trim_start_matches('/'), state, keep_alive, wbuf)
     }
 }
 
@@ -880,6 +923,7 @@ fn main() -> cairn::Result<()> {
         bench_16k,
         bench_16k_etag,
         tls,
+        tls_key_obj: key_obj,
     });
 
     let worker_count = if once { 1 } else { workers.unwrap_or(1) };

@@ -549,9 +549,16 @@ impl HidReportParser {
         let mut usage_min: Option<u32> = None;
         let mut usage_max: Option<u32> = None;
 
-        let mut parser = Self::default();
-        let mut bit_cursor = 0u16;
-        let mut active_report_id: Option<u8> = None;
+        #[derive(Clone, Copy, Default)]
+        struct ReportCandidate {
+            used: bool,
+            report_id: Option<u8>,
+            bit_cursor: u16,
+            parser: HidReportParser,
+        }
+
+        const MAX_REPORT_CANDIDATES: usize = 8;
+        let mut candidates = [ReportCandidate::default(); MAX_REPORT_CANDIDATES];
 
         let mut i = 0usize;
         while i < desc.len() {
@@ -601,15 +608,7 @@ impl HidReportParser {
                     0x7 => global.report_size = read_item_unsigned(data),
                     0x8 => {
                         let rid = read_item_unsigned(data) as u8;
-                        if global.report_id != Some(rid) {
-                            global.report_id = Some(rid);
-                            if active_report_id.is_none() {
-                                active_report_id = Some(rid);
-                                parser.has_report_id = true;
-                                parser.report_id = rid;
-                                bit_cursor = 0;
-                            }
-                        }
+                        global.report_id = Some(rid);
                     }
                     0x9 => global.report_count = read_item_unsigned(data),
                     0xA => {
@@ -647,62 +646,104 @@ impl HidReportParser {
                         let is_var = (flags & (1 << 1)) != 0;
                         let is_rel = (flags & (1 << 2)) != 0;
 
-                        let matches_active_report = match (active_report_id, global.report_id) {
-                            (Some(active), Some(cur)) => active == cur,
-                            (None, None) => true,
-                            _ => false,
-                        };
-
                         let count = global.report_count.min(64) as usize;
                         let size = global.report_size.min(32) as u8;
 
-                        if matches_active_report && size > 0 && count > 0 {
-                            if !is_const && is_var {
-                                if global.usage_page == 0x09 && parser.button_count == 0 {
-                                    // Usage Page 0x09: Button bitfield
-                                    parser.button_bit_offset = bit_cursor;
-                                    parser.button_count = (count.min(8)) as u8;
-                                } else if global.usage_page == 0x01 {
-                                    // Usage Page 0x01: Generic Desktop (X=0x30, Y=0x31, Wheel=0x38)
-                                    for field_idx in 0..count {
-                                        let usage = if field_idx < usage_count {
-                                            usages[field_idx]
-                                        } else if let (Some(umin), Some(umax)) =
-                                            (usage_min, usage_max)
-                                        {
-                                            let u = umin.saturating_add(field_idx as u32);
-                                            if u <= umax { u } else { 0 }
-                                        } else if usage_count > 0 {
-                                            usages[usage_count - 1]
-                                        } else {
-                                            0
-                                        };
-                                        let field_bit = bit_cursor
-                                            .saturating_add((field_idx as u16) * (size as u16));
-                                        let axis = HidAxisField {
-                                            bit_offset: field_bit,
-                                            bit_size: size,
-                                            logical_min: global.logical_min,
-                                            logical_max: global.logical_max,
-                                            is_relative: is_rel,
-                                        };
-                                        match usage & 0xFFFF {
-                                            0x30 if parser.x_axis.is_none() => {
-                                                parser.x_axis = Some(axis);
-                                            }
-                                            0x31 if parser.y_axis.is_none() => {
-                                                parser.y_axis = Some(axis);
-                                            }
-                                            0x38 if parser.wheel_axis.is_none() => {
-                                                parser.wheel_axis = Some(axis);
-                                            }
-                                            _ => {}
+                        if size > 0 && count > 0 {
+                            // Find or allocate per-Report-ID candidate parser so multi-Report-ID
+                            // descriptors (e.g., Report ID 1 = keyboard, Report ID 2 = pointer)
+                            // track independent bit cursors and latch onto the pointer report.
+                            let mut cand_idx = None;
+                            for (idx, c) in candidates.iter().enumerate() {
+                                if c.used && c.report_id == global.report_id {
+                                    cand_idx = Some(idx);
+                                    break;
+                                }
+                            }
+                            if cand_idx.is_none() {
+                                for (idx, c) in candidates.iter_mut().enumerate() {
+                                    if !c.used {
+                                        c.used = true;
+                                        c.report_id = global.report_id;
+                                        c.bit_cursor = 0;
+                                        c.parser = Self::default();
+                                        if let Some(rid) = global.report_id {
+                                            c.parser.has_report_id = true;
+                                            c.parser.report_id = rid;
                                         }
+                                        cand_idx = Some(idx);
+                                        break;
                                     }
                                 }
                             }
-                            bit_cursor = bit_cursor.saturating_add((count as u16) * (size as u16));
-                            parser.total_bits = bit_cursor;
+                            if cand_idx.is_none() {
+                                // Table full: recycle a slot that has not found pointer axes yet.
+                                for (idx, c) in candidates.iter_mut().enumerate() {
+                                    if c.parser.x_axis.is_none() && c.parser.y_axis.is_none() {
+                                        c.used = true;
+                                        c.report_id = global.report_id;
+                                        c.bit_cursor = 0;
+                                        c.parser = Self::default();
+                                        if let Some(rid) = global.report_id {
+                                            c.parser.has_report_id = true;
+                                            c.parser.report_id = rid;
+                                        }
+                                        cand_idx = Some(idx);
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if let Some(idx) = cand_idx {
+                                let cand = &mut candidates[idx];
+                                if !is_const && is_var {
+                                    if global.usage_page == 0x09 && cand.parser.button_count == 0 {
+                                        // Usage Page 0x09: Button bitfield
+                                        cand.parser.button_bit_offset = cand.bit_cursor;
+                                        cand.parser.button_count = (count.min(8)) as u8;
+                                    } else if global.usage_page == 0x01 {
+                                        // Usage Page 0x01: Generic Desktop (X=0x30, Y=0x31, Wheel=0x38)
+                                        for field_idx in 0..count {
+                                            let usage = if field_idx < usage_count {
+                                                usages[field_idx]
+                                            } else if let (Some(umin), Some(umax)) =
+                                                (usage_min, usage_max)
+                                            {
+                                                let u = umin.saturating_add(field_idx as u32);
+                                                if u <= umax { u } else { 0 }
+                                            } else if usage_count > 0 {
+                                                usages[usage_count - 1]
+                                            } else {
+                                                0
+                                            };
+                                            let field_bit = cand.bit_cursor
+                                                .saturating_add((field_idx as u16) * (size as u16));
+                                            let axis = HidAxisField {
+                                                bit_offset: field_bit,
+                                                bit_size: size,
+                                                logical_min: global.logical_min,
+                                                logical_max: global.logical_max,
+                                                is_relative: is_rel,
+                                            };
+                                            match usage & 0xFFFF {
+                                                0x30 if cand.parser.x_axis.is_none() => {
+                                                    cand.parser.x_axis = Some(axis);
+                                                }
+                                                0x31 if cand.parser.y_axis.is_none() => {
+                                                    cand.parser.y_axis = Some(axis);
+                                                }
+                                                0x38 if cand.parser.wheel_axis.is_none() => {
+                                                    cand.parser.wheel_axis = Some(axis);
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                                cand.bit_cursor =
+                                    cand.bit_cursor.saturating_add((count as u16) * (size as u16));
+                                cand.parser.total_bits = cand.bit_cursor;
+                            }
                         }
                     }
 
@@ -715,11 +756,18 @@ impl HidReportParser {
             }
         }
 
-        if parser.x_axis.is_some() || parser.y_axis.is_some() {
-            Some(parser)
-        } else {
-            None
+        // Prefer a Report ID defining both X and Y pointer axes; otherwise accept either.
+        for c in &candidates {
+            if c.used && c.parser.x_axis.is_some() && c.parser.y_axis.is_some() {
+                return Some(c.parser);
+            }
         }
+        for c in &candidates {
+            if c.used && (c.parser.x_axis.is_some() || c.parser.y_axis.is_some()) {
+                return Some(c.parser);
+            }
+        }
+        None
     }
 
     /// Returns `true` if this parsed layout reports absolute pointer coordinates (e.g. `usb-tablet`).

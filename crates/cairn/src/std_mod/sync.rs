@@ -386,7 +386,7 @@ impl<T: ?Sized> RwLock<T> {
             }
 
             state = self.state.load(Ordering::Acquire);
-            if (state & RW_COUNT_MASK) == 0 {
+            if (state & RW_COUNT_MASK) == 0 || (state & RW_WRITER_WAITING) == 0 {
                 continue;
             }
             futex_wait(&self.writer_notify, notify_seq, 0);
@@ -457,20 +457,35 @@ impl<T: ?Sized> Deref for RwLockReadGuard<'_, T> {
 impl<T: ?Sized> Drop for RwLockReadGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        let prev = self.lock.state.fetch_sub(1, Ordering::Release);
-        if (prev & RW_COUNT_MASK) == 1 {
-            if (prev & RW_WRITER_WAITING) != 0 {
-                self.lock
-                    .state
-                    .fetch_and(!RW_WRITER_WAITING, Ordering::Release);
-                self.lock.writer_notify.fetch_add(1, Ordering::Release);
-                futex_wake(&self.lock.writer_notify, u32::MAX);
-            }
-            if (prev & RW_READERS_WAITING) != 0 {
-                self.lock
-                    .state
-                    .fetch_and(!RW_READERS_WAITING, Ordering::Release);
-                futex_wake(&self.lock.state, u32::MAX);
+        let mut state = self.lock.state.load(Ordering::Relaxed);
+        loop {
+            let count = state & RW_COUNT_MASK;
+            let next = if count == 1 {
+                // Last reader exiting: atomically clear both waiter bits along with `1 -> 0`
+                // so a concurrent waiter's newly set flag can never be wiped.
+                0
+            } else {
+                state - 1
+            };
+            match self.lock.state.compare_exchange_weak(
+                state,
+                next,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    if count == 1 {
+                        if (state & RW_WRITER_WAITING) != 0 {
+                            self.lock.writer_notify.fetch_add(1, Ordering::Release);
+                            futex_wake(&self.lock.writer_notify, u32::MAX);
+                        }
+                        if (state & RW_READERS_WAITING) != 0 {
+                            futex_wake(&self.lock.state, u32::MAX);
+                        }
+                    }
+                    return;
+                }
+                Err(s) => state = s,
             }
         }
     }

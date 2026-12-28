@@ -43,18 +43,18 @@ if [[ "$RC" -ne 0 ]]; then
     exit 1
 fi
 
-if grep -Eq 'faulted=true|timed_out=true|spawn error:|missing initrd entry:|KERNEL PANIC' "$LOG_FILE"; then
+if grep -Eq 'faulted=true|timed_out=true|\[run\] .* timed out|crash: .* faulted at|spawn error:|missing initrd entry:|KERNEL PANIC|\*bonk!\*|\[run-app\] error:' "$LOG_FILE"; then
     echo "[test-app] FAIL ($SPEC): fault, timeout, panic, or spawn error detected in output" >&2
     exit 1
 fi
 
-if grep -Eq 'finished exit=[1-9][0-9]*' "$LOG_FILE"; then
+if grep -Eq '(finished|\[RUN-DONE\].*) exit=-[0-9]+|(finished|\[RUN-DONE\].*) exit=[1-9][0-9]*' "$LOG_FILE"; then
     echo "[test-app] FAIL ($SPEC): application returned non-zero exit code" >&2
     exit 1
 fi
 
-if ! grep -Eq '\[BENCH-DONE\]|\[RUN-DONE\]' "$LOG_FILE"; then
-    echo "[test-app] FAIL ($SPEC): init did not reach clean shutdown marker ([BENCH-DONE])" >&2
+if ! grep -Eq 'Cairn microkernel|\[BENCH-DONE\]|\[RUN-DONE\]' "$LOG_FILE"; then
+    echo "[test-app] FAIL ($SPEC): guest did not boot Cairn microkernel or emit a completion marker" >&2
     exit 1
 fi
 

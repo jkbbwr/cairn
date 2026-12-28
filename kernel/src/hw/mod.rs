@@ -183,10 +183,23 @@ impl iommu::IommuBackend for ArchIommuAdapter {
 pub fn init(dtb_addr: Option<u64>, rsdp_addr: Option<u64>) {
     let desc = discover_firmware_hw(dtb_addr, rsdp_addr);
 
+    // Per PCI Firmware Spec §4.1.2, ACPI MCFG Base Address corresponds to Bus 0 while
+    // `start_bus..=end_bus` begins at `ecam_phys + (start_bus << 20)`.
+    let ecam_mapped_buses =
+        if desc.ecam_phys.is_some() && desc.ecam_start_bus <= desc.ecam_end_bus {
+            (desc.ecam_end_bus.saturating_sub(desc.ecam_start_bus) as usize + 1).min(4) as u8
+        } else {
+            0
+        };
     let ecam_virt = if let Some(ecam_phys) = desc.ecam_phys {
-        let buses = (desc.ecam_end_bus.saturating_sub(desc.ecam_start_bus) as usize + 1).min(4);
-        let map_bytes = buses * (1024 * 1024);
-        crate::arch::map_kernel_mmio_region(ecam_phys, map_bytes).unwrap_or(core::ptr::null_mut())
+        if ecam_mapped_buses > 0 {
+            let window_phys = ecam_phys.saturating_add((desc.ecam_start_bus as u64) << 20);
+            let map_bytes = (ecam_mapped_buses as usize) * (1024 * 1024);
+            crate::arch::map_kernel_mmio_region(window_phys, map_bytes)
+                .unwrap_or(core::ptr::null_mut())
+        } else {
+            core::ptr::null_mut()
+        }
     } else {
         core::ptr::null_mut()
     };
@@ -263,6 +276,12 @@ pub fn init(dtb_addr: Option<u64>, rsdp_addr: Option<u64>) {
     iommu::set_hardware_state(iommu::HardwareState {
         ecam_phys: desc.ecam_phys,
         ecam_virt,
+        ecam_start_bus: desc.ecam_start_bus,
+        ecam_mapped_buses: if ecam_virt.is_null() {
+            0
+        } else {
+            ecam_mapped_buses
+        },
         devices,
         iommu_kind,
         smmuv3_base,

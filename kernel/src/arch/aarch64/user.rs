@@ -481,7 +481,8 @@ global_asm!(
     "stp q30, q31, [x0, #784]",
 
     // Reset FPCR to default IEEE-754 mode for EL1, restore EL1 callee-saved d8..d15,
-    // re-arm lazy EL0 FP trap (FPEN = 0b01, ZEN = 0b00), and mark FPU_FLAG_SAVED (2).
+    // re-arm lazy EL0 FP trap (FPEN = 0b01, ZEN = 0b00), clear active bits (#1, #4),
+    // and OR in FPU_FLAG_SAVED (#2) while preserving any sticky FPU_FLAG_SVE_SAVED (#8).
     "msr fpcr, xzr",
     "ldp d8,  d9,  [sp, #96]",
     "ldp d10, d11, [sp, #112]",
@@ -493,7 +494,10 @@ global_asm!(
     "orr x6, x6, #(1 << 20)",
     "msr cpacr_el1, x6",
     "isb",
-    "mov x6, #2",
+    "ldr x6, [x0, #296]",
+    "bic x6, x6, #1",
+    "bic x6, x6, #4",
+    "orr x6, x6, #2",
     "str x6, [x0, #296]",
     "b 4f",
 
@@ -507,7 +511,7 @@ global_asm!(
     "ldr x12, [x0, #832]",
     "bl cairn_aarch64_sve_save",
     // Reset FPCR, restore EL1 callee-saved d8..d15, re-arm lazy FP/SVE trap (FPEN=0b01, ZEN=0b00),
-    // and mark FPU_FLAG_SAVED | FPU_FLAG_SVE_SAVED (10).
+    // clear active bits (#1, #4), and OR in FPU_FLAG_SAVED (#2) | FPU_FLAG_SVE_SAVED (#8).
     "msr fpcr, xzr",
     "ldp d8,  d9,  [sp, #96]",
     "ldp d10, d11, [sp, #112]",
@@ -519,7 +523,11 @@ global_asm!(
     "orr x6, x6, #(1 << 20)",
     "msr cpacr_el1, x6",
     "isb",
-    "mov x6, #10",
+    "ldr x6, [x0, #296]",
+    "bic x6, x6, #1",
+    "bic x6, x6, #4",
+    "orr x6, x6, #2",
+    "orr x6, x6, #8",
     "str x6, [x0, #296]",
 
     "4:",
@@ -769,7 +777,8 @@ pub fn decode_sync_exit(ctx: &UserContext, esr: u64, far: u64) -> UserExit {
 /// Same requirements as [`run_el0_once`].
 pub unsafe fn run_user(ctx: &mut UserContext, fpu_in_hw: &mut bool) -> UserExit {
     *fpu_in_hw = false;
-    ctx.fpu_flags = 0;
+    // Preserve sticky SAVED flags across fast-path re-entries until `commit_from_run` clears them.
+    ctx.fpu_flags &= FPU_FLAG_SAVED | FPU_FLAG_SVE_SAVED;
     ctx.sve_z_ptr = 0;
     ctx.sve_p_ptr = 0;
     ctx.sve_ffr_ptr = 0;
@@ -778,6 +787,8 @@ pub unsafe fn run_user(ctx: &mut UserContext, fpu_in_hw: &mut bool) -> UserExit 
     let mut enabled_sve_this_run = false;
 
     loop {
+        let fp_was_active = (ctx.fpu_flags & FPU_FLAG_ACTIVE) != 0;
+        let sve_was_active = (ctx.fpu_flags & FPU_FLAG_SVE_ACTIVE) != 0;
         let saved_daif: u64;
         let esr: u64;
         let far: u64;
@@ -792,19 +803,25 @@ pub unsafe fn run_user(ctx: &mut UserContext, fpu_in_hw: &mut bool) -> UserExit 
             asm!("msr daif, {0}", in(reg) saved_daif, options(nomem, nostack));
         }
 
-        if (ctx.fpu_flags & FPU_FLAG_SVE_SAVED) != 0 {
+        if sve_was_active {
             if let Some(sve) = ctx.sve_state.as_deref() {
                 sve.sync_to_neon_q(&mut ctx.q);
             }
             ctx.sve_z_ptr = 0;
             ctx.sve_p_ptr = 0;
             ctx.sve_ffr_ptr = 0;
+        } else if fp_was_active {
+            if let Some(sve) = ctx.sve_state.as_deref_mut() {
+                let q_snapshot = ctx.q;
+                sve.sync_from_neon_q(&q_snapshot);
+            }
         }
 
         if trap_kind == TRAP_SYNC {
             let ec = (esr >> 26) & 0x3F;
             if ec == EC_FP_SIMD_ACCESS && !enabled_fp_this_run {
-                ctx.fpu_flags = FPU_FLAG_ACTIVE;
+                ctx.fpu_flags =
+                    (ctx.fpu_flags & (FPU_FLAG_SAVED | FPU_FLAG_SVE_SAVED)) | FPU_FLAG_ACTIVE;
                 enabled_fp_this_run = true;
                 continue;
             }
@@ -819,7 +836,9 @@ pub unsafe fn run_user(ctx: &mut UserContext, fpu_in_hw: &mut bool) -> UserExit 
                     ctx.sve_p_ptr = sve.p_regs.as_mut_ptr() as u64;
                     ctx.sve_ffr_ptr = sve.ffr.as_mut_ptr() as u64;
                     ctx.sve_zcr = sve.zcr_el1;
-                    ctx.fpu_flags = FPU_FLAG_ACTIVE | FPU_FLAG_SVE_ACTIVE;
+                    ctx.fpu_flags = (ctx.fpu_flags & (FPU_FLAG_SAVED | FPU_FLAG_SVE_SAVED))
+                        | FPU_FLAG_ACTIVE
+                        | FPU_FLAG_SVE_ACTIVE;
                     enabled_fp_this_run = true;
                     enabled_sve_this_run = true;
                     *fpu_in_hw = true;

@@ -30,10 +30,17 @@ const REG_FSTS: usize = 0x34;
 // GCMD / GSTS bits.
 const GCMD_TE: u32 = 1 << 31;
 const GCMD_SRTP: u32 = 1 << 30;
+const GCMD_QIE: u32 = 1 << 26;
+const GCMD_IRE: u32 = 1 << 25;
 const GSTS_TES: u32 = 1 << 31;
 const GSTS_RTPS: u32 = 1 << 30;
-// Persistent enable bits in GSTS that may be preserved when writing GCMD.
-const GSTS_PERSISTENT_MASK: u32 = (1 << 31) | (1 << 28) | (1 << 26) | (1 << 25) | (1 << 23);
+const GSTS_QIES: u32 = 1 << 26;
+const GSTS_IRES: u32 = 1 << 25;
+// Persistent enable bits in GSTS preserved when writing GCMD (explicitly excludes QIE/IRE
+// because this driver uses register-based invalidation, which VT-d ignores while QIES == 1).
+const GSTS_PERSISTENT_MASK: u32 = (1 << 31) | (1 << 28) | (1 << 23);
+// Full persistent mask used only when clearing firmware-enabled IRE/QIE bits during init.
+const GSTS_ALL_ENABLE_MASK: u32 = (1 << 31) | (1 << 28) | (1 << 26) | (1 << 25) | (1 << 23);
 
 // CCMD bits.
 const CCMD_ICC: u64 = 1 << 63;
@@ -69,12 +76,81 @@ pub struct IntelVtd {
     iotlb_reg_offset: usize,
     aw_field: u64,
     slpt_levels: usize,
+    coherent: bool,
+    clflush_line_size: usize,
     max_domain_id: u32,
     next_domain_id: u32,
     domains: [Option<VtdDomain>; MAX_DOMAINS],
 }
 
 unsafe impl Send for IntelVtd {}
+
+#[inline]
+fn clflush_line(virt: *const u8) {
+    unsafe {
+        core::arch::asm!(
+            "clflush [{}]",
+            in(reg) virt,
+            options(nostack, preserves_flags)
+        );
+    }
+    fence(Ordering::SeqCst);
+}
+
+#[inline]
+fn clflush_page(pa: PhysAddr, line_size: usize) {
+    let base = frame::phys_to_virt(pa);
+    let step = line_size.max(16);
+    let mut off = 0usize;
+    while off < PAGE_SIZE {
+        unsafe {
+            core::arch::asm!(
+                "clflush [{}]",
+                in(reg) base.add(off),
+                options(nostack, preserves_flags)
+            );
+        }
+        off += step;
+    }
+    fence(Ordering::SeqCst);
+}
+
+/// [`PtMem`] adapter that flushes modified PTEs and newly allocated SLPT pages from CPU
+/// caches whenever the VT-d unit advertises non-coherent page walks (`ECAP.C == 0`).
+struct VtdPtMem {
+    coherent: bool,
+    clflush_line_size: usize,
+}
+
+impl PtMem for VtdPtMem {
+    #[inline]
+    fn read_entry(&self, table_pa: u64, idx: usize) -> u64 {
+        KernelPtMem.read_entry(table_pa, idx)
+    }
+
+    #[inline]
+    fn write_entry(&mut self, table_pa: u64, idx: usize, val: u64) {
+        KernelPtMem.write_entry(table_pa, idx, val);
+        if !self.coherent {
+            let ptr = unsafe { (frame::phys_to_virt(PhysAddr(table_pa)) as *const u64).add(idx) };
+            clflush_line(ptr as *const u8);
+        }
+    }
+
+    #[inline]
+    fn alloc_table(&mut self) -> Option<u64> {
+        let pa = KernelPtMem.alloc_table()?;
+        if !self.coherent {
+            clflush_page(PhysAddr(pa), self.clflush_line_size);
+        }
+        Some(pa)
+    }
+
+    #[inline]
+    fn free_table(&mut self, table_pa: u64) {
+        KernelPtMem.free_table(table_pa);
+    }
+}
 
 struct VtdSlptConfig;
 
@@ -131,6 +207,28 @@ impl IntelVtd {
         1u64 << (12 + self.slpt_levels * 9)
     }
 
+    #[inline]
+    fn pt_mem(&self) -> VtdPtMem {
+        VtdPtMem {
+            coherent: self.coherent,
+            clflush_line_size: self.clflush_line_size,
+        }
+    }
+
+    #[inline]
+    fn flush_line_if_noncoherent(&self, virt: *const u8) {
+        if !self.coherent {
+            clflush_line(virt);
+        }
+    }
+
+    #[inline]
+    fn flush_page_if_noncoherent(&self, pa: PhysAddr) {
+        if !self.coherent {
+            clflush_page(pa, self.clflush_line_size);
+        }
+    }
+
     fn issue_gcmd(&self, cmd_bit: u32, status_bit: u32) -> bool {
         let gsts = self.read32(REG_GSTS) & GSTS_PERSISTENT_MASK;
         self.write32(REG_GCMD, gsts | cmd_bit);
@@ -143,30 +241,47 @@ impl IntelVtd {
         false
     }
 
-    fn invalidate_context_global(&self) {
-        self.write64(REG_CCMD, CCMD_ICC | CCMD_CIRG_GLOBAL);
+    fn clear_gcmd(&self, clear_bit: u32, status_bit: u32) -> bool {
+        let gsts = self.read32(REG_GSTS) & GSTS_ALL_ENABLE_MASK;
+        if (gsts & status_bit) == 0 {
+            return true;
+        }
+        self.write32(REG_GCMD, gsts & !clear_bit);
         for _ in 0..POLL_MAX_SPINS {
-            if (self.read64(REG_CCMD) & CCMD_ICC) == 0 {
-                break;
+            if (self.read32(REG_GSTS) & status_bit) == 0 {
+                return true;
             }
             spin_loop();
         }
+        false
     }
 
-    fn invalidate_iotlb_global(&self) {
+    fn invalidate_context_global(&self) -> Result<(), i64> {
+        self.write64(REG_CCMD, CCMD_ICC | CCMD_CIRG_GLOBAL);
+        for _ in 0..POLL_MAX_SPINS {
+            if (self.read64(REG_CCMD) & CCMD_ICC) == 0 {
+                return Ok(());
+            }
+            spin_loop();
+        }
+        Err(errno::ERR_TIMEOUT)
+    }
+
+    fn invalidate_iotlb_global(&self) -> Result<(), i64> {
         self.write64(
             self.iotlb_reg_offset,
             IOTLB_IVT | IOTLB_IIRG_GLOBAL | IOTLB_DR | IOTLB_DW,
         );
         for _ in 0..POLL_MAX_SPINS {
             if (self.read64(self.iotlb_reg_offset) & IOTLB_IVT) == 0 {
-                break;
+                return Ok(());
             }
             spin_loop();
         }
+        Err(errno::ERR_TIMEOUT)
     }
 
-    fn invalidate_iotlb_domain(&self, domain_id: u32) {
+    fn invalidate_iotlb_domain(&self, domain_id: u32) -> Result<(), i64> {
         let val = IOTLB_IVT
             | IOTLB_IIRG_DOMAIN
             | IOTLB_DR
@@ -175,10 +290,11 @@ impl IntelVtd {
         self.write64(self.iotlb_reg_offset, val);
         for _ in 0..POLL_MAX_SPINS {
             if (self.read64(self.iotlb_reg_offset) & IOTLB_IVT) == 0 {
-                break;
+                return Ok(());
             }
             spin_loop();
         }
+        Err(errno::ERR_TIMEOUT)
     }
 
     /// Allocates and links a zeroed 4 KiB Context Table for `bus` if not already present.
@@ -197,6 +313,7 @@ impl IntelVtd {
 
         // Freshly allocated frame is zeroed: every Context Entry has Present = 0 (block DMA).
         let ctx_phys = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+        self.flush_page_if_noncoherent(ctx_phys);
         fence(Ordering::SeqCst);
 
         unsafe {
@@ -204,6 +321,7 @@ impl IntelVtd {
             root_ptr
                 .add(bus * 2)
                 .write_volatile((ctx_phys.0 & PHYS_ADDR_MASK) | 1);
+            self.flush_line_if_noncoherent(root_ptr.add(bus * 2) as *const u8);
         }
         fence(Ordering::SeqCst);
         Ok(ctx_phys)
@@ -252,6 +370,15 @@ impl IntelVtd {
 
         let nd = (cap & 0x7) as u32;
         let max_domain_id = (1u32 << (4 + 2 * nd.min(6))).saturating_sub(1);
+        // ECAP.C (bit 0): Page-walk Coherency. When 0, CPU caches must be flushed for VT-d tables.
+        let coherent = (ecap & 1) != 0;
+        let (_, ebx1, _, _) = super::smp::cpuid(1, 0);
+        let raw_line = (((ebx1 >> 8) & 0xFF) as usize) * 8;
+        let clflush_line_size = if (16..=256).contains(&raw_line) {
+            raw_line
+        } else {
+            64
+        };
 
         let root_table_phys = frame::alloc_frame()?;
 
@@ -261,6 +388,8 @@ impl IntelVtd {
             iotlb_reg_offset,
             aw_field,
             slpt_levels,
+            coherent,
+            clflush_line_size,
             max_domain_id,
             next_domain_id: 1,
             domains: [None; MAX_DOMAINS],
@@ -268,6 +397,16 @@ impl IntelVtd {
 
         // Leave the zeroed Root Table empty (Present = 0 for all buses) so all unattached
         // PCIe devices are blocked from DMA until explicitly attached via `attach_device`.
+        vtd.flush_page_if_noncoherent(root_table_phys);
+
+        // Disable any firmware-enabled Interrupt Remapping (IRE) and Queued Invalidation (QIE)
+        // before using register-based invalidation (Intel VT-d Spec §6.5.1 / §10.4.4.2).
+        if !vtd.clear_gcmd(GCMD_IRE, GSTS_IRES) {
+            return None;
+        }
+        if !vtd.clear_gcmd(GCMD_QIE, GSTS_QIES) {
+            return None;
+        }
 
         // Clear any latched fault status bits.
         let fsts = vtd.read32(REG_FSTS);
@@ -282,8 +421,8 @@ impl IntelVtd {
         }
 
         // 2. Global Context-Cache and IOTLB invalidation prior to enabling translation.
-        vtd.invalidate_context_global();
-        vtd.invalidate_iotlb_global();
+        vtd.invalidate_context_global().ok()?;
+        vtd.invalidate_iotlb_global().ok()?;
 
         // 3. Enable DMA translation (GCMD.TE -> GSTS.TES).
         if !vtd.issue_gcmd(GCMD_TE, GSTS_TES) {
@@ -324,6 +463,7 @@ impl IntelVtd {
         let domain_id = domain_id.ok_or(errno::ERR_NOMEM)?;
 
         let slpt_root = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
+        self.flush_page_if_noncoherent(slpt_root);
         self.next_domain_id = if domain_id >= max_id { 1 } else { domain_id + 1 };
 
         self.domains[slot] = Some(VtdDomain {
@@ -363,34 +503,55 @@ impl IntelVtd {
                         ctx_ptr.add(devfn * 2).write_volatile(0);
                         fence(Ordering::SeqCst);
                         ctx_ptr.add(devfn * 2 + 1).write_volatile(0);
+                        self.flush_line_if_noncoherent(ctx_ptr.add(devfn * 2) as *const u8);
                     }
                     fence(Ordering::SeqCst);
                 }
             }
         }
 
-        self.invalidate_context_global();
-        self.invalidate_iotlb_domain(domain_id);
+        let synced = self.invalidate_context_global().is_ok()
+            && self.invalidate_iotlb_domain(domain_id).is_ok();
 
-        if !dom.slpt_root.is_null() {
-            pt_walk::free_tables_range::<VtdSlptConfig, _>(
-                &mut KernelPtMem,
-                dom.slpt_root.0,
-                self.slpt_levels,
-                0,
-                512,
+        if synced {
+            if !dom.slpt_root.is_null() {
+                pt_walk::free_tables_range::<VtdSlptConfig, _>(
+                    &mut KernelPtMem,
+                    dom.slpt_root.0,
+                    self.slpt_levels,
+                    0,
+                    512,
+                );
+            }
+        } else {
+            crate::kbootln!(
+                "[vtd ] invalidation timeout during free_domain(dom={}); retaining SLPT frames",
+                domain_id
             );
         }
     }
 
     /// Attaches PCIe device `requester_id` (`(bus << 8) | (dev << 3) | func`) to `domain_id`.
     pub fn attach_device(&mut self, domain_id: u32, requester_id: u16) -> Result<(), i64> {
+        // Enforce strict 1:1 device-to-domain ownership: reject if `requester_id` is already
+        // attached to any active domain or if `domain_id` already owns a device.
+        if self
+            .domains
+            .iter()
+            .flatten()
+            .any(|d| d.attached_rid == Some(requester_id))
+        {
+            return Err(errno::ERR_BUSY);
+        }
         let slot = self
             .domains
             .iter()
             .position(|d| d.is_some_and(|dom| dom.id == domain_id))
             .ok_or(errno::ERR_INVAL)?;
         let dom = self.domains[slot].unwrap();
+        if dom.attached_rid.is_some() {
+            return Err(errno::ERR_BUSY);
+        }
         let bus = (requester_id >> 8) as usize;
         let devfn = (requester_id & 0xFF) as usize;
         let ctx_phys = self.ensure_bus_context_table(bus)?;
@@ -400,13 +561,23 @@ impl IntelVtd {
         let ce_lo = (dom.slpt_root.0 & PHYS_ADDR_MASK) | 1u64;
         let ce_hi = self.aw_field | (((domain_id as u64) & 0xFFFF) << 8);
 
-        unsafe {
-            // Clear present bit first if modifying an existing entry, then write hi + lo.
-            ctx_ptr.add(devfn * 2).write_volatile(0);
+        // Full break-before-make if an existing context entry was present.
+        let prev_lo = unsafe { ctx_ptr.add(devfn * 2).read_volatile() };
+        if (prev_lo & 1) != 0 {
+            unsafe {
+                ctx_ptr.add(devfn * 2).write_volatile(0);
+                self.flush_line_if_noncoherent(ctx_ptr.add(devfn * 2) as *const u8);
+            }
             fence(Ordering::SeqCst);
+            self.invalidate_context_global()?;
+            self.invalidate_iotlb_global()?;
+        }
+
+        unsafe {
             ctx_ptr.add(devfn * 2 + 1).write_volatile(ce_hi);
             fence(Ordering::SeqCst);
             ctx_ptr.add(devfn * 2).write_volatile(ce_lo);
+            self.flush_line_if_noncoherent(ctx_ptr.add(devfn * 2) as *const u8);
         }
         fence(Ordering::SeqCst);
 
@@ -414,8 +585,8 @@ impl IntelVtd {
             d.attached_rid = Some(requester_id);
         }
 
-        self.invalidate_context_global();
-        self.invalidate_iotlb_domain(domain_id);
+        self.invalidate_context_global()?;
+        self.invalidate_iotlb_domain(domain_id)?;
         Ok(())
     }
 
@@ -434,7 +605,7 @@ impl IntelVtd {
             return Err(errno::ERR_INVAL);
         }
         let dom = self.find_domain(domain_id).ok_or(errno::ERR_INVAL)?;
-        let mut mem = KernelPtMem;
+        let mut mem = self.pt_mem();
         let l0_pa = pt_walk::walk_to_level_alloc::<VtdSlptConfig, _>(
             &mut mem,
             dom.slpt_root.0,
@@ -460,8 +631,9 @@ impl IntelVtd {
             return Err(errno::ERR_INVAL);
         }
         let dom = self.find_domain(domain_id).ok_or(errno::ERR_INVAL)?;
+        let mut mem = self.pt_mem();
         match pt_walk::unmap_4k_walk::<VtdSlptConfig, _>(
-            &mut KernelPtMem,
+            &mut mem,
             dom.slpt_root.0,
             self.slpt_levels,
             iova,
@@ -478,8 +650,14 @@ impl IntelVtd {
 
     /// Invalidates VT-d Context Cache and Domain-Selective IOTLB entries for `domain_id`.
     pub fn sync_iotlb(&mut self, domain_id: u32) {
-        self.invalidate_context_global();
-        self.invalidate_iotlb_domain(domain_id);
+        if self.invalidate_context_global().is_err()
+            || self.invalidate_iotlb_domain(domain_id).is_err()
+        {
+            crate::kbootln!(
+                "[vtd ] invalidation timeout during sync_iotlb(dom={})",
+                domain_id
+            );
+        }
     }
 
     /// Walks `domain_id`'s SLPT in software to translate `iova` for diagnostics.

@@ -91,12 +91,38 @@ typedef struct {
 static cairn_wx_region_t g_wx_regions[CAIRN_MAX_WX_REGIONS];
 
 void __clear_cache(void *beginning, void *end) {
+#if defined(__aarch64__)
+    uintptr_t start = (uintptr_t)beginning;
+    uintptr_t stop = (uintptr_t)end;
+    if (start < stop) {
+        uint64_t ctr = 0;
+        __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+        uintptr_t icache_line = (uintptr_t)4U << (ctr & 0xFU);
+        uintptr_t dcache_line = (uintptr_t)4U << ((ctr >> 16) & 0xFU);
+
+        if ((ctr & (1ULL << 28)) == 0ULL) {
+            for (uintptr_t addr = start & ~(dcache_line - 1U); addr < stop; addr += dcache_line) {
+                __asm__ volatile("dc cvau, %0" :: "r"(addr) : "memory");
+            }
+        }
+        __asm__ volatile("dsb ish" ::: "memory");
+
+        if ((ctr & (1ULL << 29)) == 0ULL) {
+            for (uintptr_t addr = start & ~(icache_line - 1U); addr < stop; addr += icache_line) {
+                __asm__ volatile("ic ivau, %0" :: "r"(addr) : "memory");
+            }
+        }
+        __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+    } else {
+        __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+    }
+#elif defined(__riscv) && (__riscv_xlen == 64)
     (void)beginning;
     (void)end;
-#if defined(__aarch64__)
-    __asm__ volatile("dsb ish\n\tisb" ::: "memory");
-#elif defined(__riscv) && (__riscv_xlen == 64)
     __asm__ volatile("fence.i" ::: "memory");
+#else
+    (void)beginning;
+    (void)end;
 #endif
 }
 
@@ -643,33 +669,54 @@ static int digit_val(char c) {
     return -1;
 }
 
-unsigned long long strtoull(const char *nptr, char **endptr, int base) {
+static unsigned long long parse_ull_common(
+    const char *nptr,
+    char **endptr,
+    int base,
+    int *out_neg,
+    int *out_overflow) {
     const char *p = nptr;
+    *out_neg = 0;
+    *out_overflow = 0;
+
+    if (base != 0 && (base < 2 || base > 36)) {
+        errno = EINVAL;
+        if (endptr != NULL) {
+            *endptr = (char *)nptr;
+        }
+        return 0ULL;
+    }
+
     while (isspace((unsigned char)*p)) {
         ++p;
     }
-    int neg = 0;
     if (*p == '+' || *p == '-') {
-        neg = (*p == '-');
+        *out_neg = (*p == '-');
         ++p;
     }
     if (base == 0) {
         if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
-            base = 16;
-            p += 2;
+            int d2 = digit_val(p[2]);
+            if (d2 >= 0 && d2 < 16) {
+                base = 16;
+                p += 2;
+            } else {
+                base = 8;
+            }
         } else if (p[0] == '0') {
             base = 8;
-            ++p;
         } else {
             base = 10;
         }
     } else if (base == 16 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
-        p += 2;
+        int d2 = digit_val(p[2]);
+        if (d2 >= 0 && d2 < 16) {
+            p += 2;
+        }
     }
 
     unsigned long long acc = 0ULL;
     const char *start = p;
-    int overflow = 0;
     unsigned long long cutoff = ULLONG_MAX / (unsigned long long)base;
     unsigned long long cutlim = ULLONG_MAX % (unsigned long long)base;
 
@@ -679,7 +726,7 @@ unsigned long long strtoull(const char *nptr, char **endptr, int base) {
             break;
         }
         if (acc > cutoff || (acc == cutoff && (unsigned long long)d > cutlim)) {
-            overflow = 1;
+            *out_overflow = 1;
         } else {
             acc = acc * (unsigned long long)base + (unsigned long long)d;
         }
@@ -688,6 +735,13 @@ unsigned long long strtoull(const char *nptr, char **endptr, int base) {
     if (endptr != NULL) {
         *endptr = (char *)(p == start ? nptr : p);
     }
+    return acc;
+}
+
+unsigned long long strtoull(const char *nptr, char **endptr, int base) {
+    int neg = 0;
+    int overflow = 0;
+    unsigned long long acc = parse_ull_common(nptr, endptr, base, &neg, &overflow);
     if (overflow) {
         errno = ERANGE;
         return ULLONG_MAX;
@@ -696,28 +750,21 @@ unsigned long long strtoull(const char *nptr, char **endptr, int base) {
 }
 
 long long strtoll(const char *nptr, char **endptr, int base) {
-    const char *p = nptr;
-    while (isspace((unsigned char)*p)) {
-        ++p;
-    }
     int neg = 0;
-    if (*p == '+' || *p == '-') {
-        neg = (*p == '-');
-        ++p;
-    }
-    char *ep = NULL;
-    unsigned long long mag = strtoull(p, &ep, base);
-    if (endptr != NULL) {
-        *endptr = (ep == p) ? (char *)nptr : ep;
-    }
+    int overflow = 0;
+    unsigned long long mag = parse_ull_common(nptr, endptr, base, &neg, &overflow);
     if (neg) {
-        if (mag > (unsigned long long)LLONG_MAX + 1ULL) {
+        unsigned long long max_neg = (unsigned long long)LLONG_MAX + 1ULL;
+        if (overflow || mag > max_neg) {
             errno = ERANGE;
+            return LLONG_MIN;
+        }
+        if (mag == max_neg) {
             return LLONG_MIN;
         }
         return -(long long)mag;
     }
-    if (mag > (unsigned long long)LLONG_MAX) {
+    if (overflow || mag > (unsigned long long)LLONG_MAX) {
         errno = ERANGE;
         return LLONG_MAX;
     }
@@ -1198,15 +1245,31 @@ static uint8_t *read_cairn_store_all(const char *name, size_t *out_len, int *out
         }
         int64_t n = cairn_store_get(name, buf, cap);
         if (n >= 0) {
-            *out_len = (size_t)n;
-            return buf;
-        }
-        free(buf);
-        if (n == CAIRN_ERR_OVERFLOW) {
-            cap *= 2U;
+            if ((size_t)n < cap) {
+                *out_len = (size_t)n;
+                return buf;
+            }
+            /* Buffer filled completely: grow and retry, or probe EOF at MAX_FILE_READ. */
+            if (cap >= MAX_FILE_READ) {
+                uint8_t probe = 0;
+                if (cairn_store_get_at(name, (uint64_t)cap, &probe, 1U) > 0) {
+                    free(buf);
+                    *out_errno = EFBIG;
+                    return NULL;
+                }
+                *out_len = (size_t)n;
+                return buf;
+            }
+            free(buf);
+            cap = (cap <= MAX_FILE_READ / 2U) ? (cap * 2U) : MAX_FILE_READ;
             continue;
         }
-        *out_errno = ENOENT;
+        free(buf);
+        if (n == CAIRN_ERR_OVERFLOW && cap < MAX_FILE_READ) {
+            cap = (cap <= MAX_FILE_READ / 2U) ? (cap * 2U) : MAX_FILE_READ;
+            continue;
+        }
+        *out_errno = (n == CAIRN_ERR_OVERFLOW) ? EFBIG : ENOENT;
         return NULL;
     }
     *out_errno = EFBIG;

@@ -264,6 +264,14 @@ impl Fe {
     }
 
     #[inline]
+    pub(crate) fn cmov(cond: u64, dst: &mut Self, src: Self) {
+        let mask = 0u64.wrapping_sub(cond & 1);
+        for i in 0..5 {
+            dst.0[i] ^= mask & (dst.0[i] ^ src.0[i]);
+        }
+    }
+
+    #[inline]
     fn cswap(swap: u64, a: &mut Self, b: &mut Self) {
         let mask = 0u64.wrapping_sub(swap & 1);
         for i in 0..5 {

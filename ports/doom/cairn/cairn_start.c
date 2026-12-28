@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "cairn_app.h"
 #include "cairn_libc_internal.h"
@@ -48,18 +49,8 @@ CAIRN_START_SECTION CAIRN_NORETURN void _start(uintptr_t boot_ptr) {
         argc = 1U;
     } else {
         size_t limit = raw_argc < CAIRN_LAUNCH_MAX_ARGS ? raw_argc : CAIRN_LAUNCH_MAX_ARGS;
-        /* Check if first argument looks like a flag (e.g. "--gui" from launcher) */
-        int first_is_flag = 0;
-        {
-            char probe[8];
-            int64_t pn = cairn_app_arg(0U, probe, sizeof(probe));
-            if (pn > 0 && probe[0] == '-') {
-                first_is_flag = 1;
-            }
-        }
-        if (first_is_flag) {
-            s_argv[argc++] = "doom";
-        }
+        /* Copy args starting at slot 1, then prepend "doom" unless arg(0) is already the program name. */
+        argc = 1U;
         for (size_t i = 0U; i < limit; ++i) {
             size_t rem = sizeof(s_arg_pool) - pos;
             if (rem == 0U) {
@@ -69,6 +60,24 @@ CAIRN_START_SECTION CAIRN_NORETURN void _start(uintptr_t boot_ptr) {
             if (n >= 0 && (size_t)n < rem) {
                 s_argv[argc++] = &s_arg_pool[pos];
                 pos += (size_t)n + 1U;
+            }
+        }
+        if (argc == 1U) {
+            s_argv[0] = "doom";
+        } else {
+            const char *base = s_argv[1];
+            for (const char *p = s_argv[1]; *p != '\0'; ++p) {
+                if (*p == '/') {
+                    base = p + 1;
+                }
+            }
+            if (strcmp(base, "doom") == 0 || strcmp(base, "doom.elf") == 0) {
+                for (size_t i = 1U; i < argc; ++i) {
+                    s_argv[i - 1U] = s_argv[i];
+                }
+                --argc;
+            } else {
+                s_argv[0] = "doom";
             }
         }
     }

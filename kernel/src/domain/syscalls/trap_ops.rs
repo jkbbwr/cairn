@@ -11,10 +11,10 @@ use cairn_rt::USER_BOOTSTRAP_VA;
 
 use crate::arch::MapFlags;
 use crate::arch::vspace::VSpace;
-use crate::domain::state::domain_meta;
+use crate::domain::state::{QUOTAS, domain_meta};
 use crate::domain::{
-    ACTIVE_BITMAP_VA, KernelRuntime, SLAB_VA, SYS_CONS_VA, SYS_PROD_VA, USER_STACK_PAGES,
-    VCoreState, validate_user_va_range,
+    ACTIVE_BITMAP_VA, KernelRuntime, MAX_USER_VA_END, SLAB_VA, SYS_CONS_VA, SYS_PROD_VA,
+    USER_STACK_PAGES, VCoreState, validate_user_va_range,
 };
 use crate::mm::frame::{self, PhysAddr};
 
@@ -27,16 +27,12 @@ impl KernelRuntime {
                 return Cqe::simple(sqe.user_data, e, 0);
             }
         }
-        let target_id = match self.domains[domain_idx].cspace.lookup(target_cap, 0) {
-            Ok(e)
-                if e.kind == CapKind::Domain
-                    && (e.rights & (cap_rights::REVOKE | cap_rights::INSPECT)) != 0 =>
-            {
-                e.object_id as u32
-            }
-            Ok(e) if e.kind == CapKind::Domain => {
-                return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
-            }
+        let req_rights = cap_rights::GRANT | cap_rights::REVOKE;
+        let target_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(target_cap, req_rights)
+        {
+            Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
             Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
             Err(e) => return Cqe::simple(sqe.user_data, e, 0),
         };
@@ -46,14 +42,25 @@ impl KernelRuntime {
         if tidx == domain_idx {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
         }
+        // Enforce trust-tier dominance: lower-trust domains may never trap higher-trust domains.
+        if self.domains[domain_idx].trust_tier > self.domains[tidx].trust_tier {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
         if self.domains[tidx].is_dead() {
             return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
         }
-        if self.domains[tidx].syscall_trap_supervisor.is_some() {
+        if self.domains[tidx].syscall_trap_supervisor.is_some()
+            || self.domains[tidx].vcores[0].state != VCoreState::Created
+        {
             return Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0);
         }
 
+        let caller_qid = self.domains[domain_idx].quota_id;
+        if let Err(e) = QUOTAS.lock().charge(caller_qid, PAGE_SIZE as u64) {
+            return Cqe::simple(sqe.user_data, e, 0);
+        }
         let Some(frame_pa) = frame::alloc_frame() else {
+            QUOTAS.lock().refund(caller_qid, PAGE_SIZE as u64);
             return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
         };
 
@@ -65,6 +72,8 @@ impl KernelRuntime {
             let mut mem = self.domains[domain_idx].mem.lock();
             if mem.dead || mem.page_tables_freed {
                 frame::free_frame(frame_pa);
+                drop(mem);
+                QUOTAS.lock().refund(caller_qid, PAGE_SIZE as u64);
                 return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
             }
             let dst_va = if auto_allocated {
@@ -72,6 +81,8 @@ impl KernelRuntime {
                     Ok(va) => va,
                     Err(e) => {
                         frame::free_frame(frame_pa);
+                        drop(mem);
+                        QUOTAS.lock().refund(caller_qid, PAGE_SIZE as u64);
                         return Cqe::simple(sqe.user_data, e, 0);
                     }
                 }
@@ -88,6 +99,8 @@ impl KernelRuntime {
                 if auto_allocated {
                     mem.vma.free_auto_va(dst_va, PAGE_SIZE as u64);
                 }
+                drop(mem);
+                QUOTAS.lock().refund(caller_qid, PAGE_SIZE as u64);
                 return Cqe::simple(sqe.user_data, e, 0);
             }
 
@@ -95,6 +108,7 @@ impl KernelRuntime {
             mem.owned_frames.push(frame_pa);
             dst_va
         };
+        self.sync_domain_quota_telemetry(domain_idx);
 
         self.domains[tidx].syscall_trap_supervisor = Some(domain_idx);
         self.domains[tidx].syscall_trap_frame_pa = frame_pa.0;
@@ -108,13 +122,14 @@ impl KernelRuntime {
         if self.domains[tidx].vcores[0].state == VCoreState::Created {
             let child = &self.domains[tidx];
             let asid = child.vspace_token.asid;
-            let slab_pages = (child.slab_meta.total_bytes() as usize + PAGE_SIZE - 1) / PAGE_SIZE;
             let stack_base = child
                 .stack_top_va
                 .saturating_sub((USER_STACK_PAGES * PAGE_SIZE) as u64);
             {
                 let mut cmem = child.mem.lock();
                 if !cmem.page_tables_freed {
+                    let slab_pages =
+                        (cmem.slab_meta.total_bytes() as usize + PAGE_SIZE - 1) / PAGE_SIZE;
                     let _ = cmem.vspace.unmap_page(SYS_PROD_VA);
                     let _ = cmem.vspace.unmap_page(SYS_CONS_VA);
                     let _ = cmem.vspace.unmap_page(ACTIVE_BITMAP_VA);
@@ -142,7 +157,16 @@ impl KernelRuntime {
 
     pub(super) fn op_syscall_reply(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
         let target_cap = CapId(sqe.cap_or_grant);
-        let target_id = match self.domains[domain_idx].cspace.lookup(target_cap, 0) {
+        let action = sqe.args[0];
+        let req_rights = if action == syscall_reply::TERMINATE {
+            cap_rights::REVOKE
+        } else {
+            cap_rights::GRANT
+        };
+        let target_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(target_cap, req_rights)
+        {
             Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
             Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
             Err(e) => return Cqe::simple(sqe.user_data, e, 0),
@@ -153,36 +177,41 @@ impl KernelRuntime {
         if self.domains[tidx].syscall_trap_supervisor != Some(domain_idx) {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
-        let Some(trapped_vidx) = self.domains[tidx]
-            .vcores
-            .iter()
-            .position(|vc| vc.state == VCoreState::SyscallTrapped)
-        else {
-            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        // Optional explicit target VCore selection via `sqe.args[3]` (`vcore_id + 1` when
+        // non-zero; `0` preserves backwards-compatible first `SyscallTrapped` VCore selection).
+        let trapped_vidx = if sqe.args[3] != 0 {
+            let explicit = (sqe.args[3] - 1) as usize;
+            if explicit < self.domains[tidx].vcores.len()
+                && self.domains[tidx].vcores[explicit].state == VCoreState::SyscallTrapped
+            {
+                explicit
+            } else {
+                return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+            }
+        } else {
+            match self.domains[tidx]
+                .vcores
+                .iter()
+                .position(|vc| vc.state == VCoreState::SyscallTrapped)
+            {
+                Some(vi) => vi,
+                None => return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+            }
         };
 
-        let action = sqe.args[0];
         let ret_val = sqe.args[1] as i64;
         let new_tls_base = sqe.args[2];
         let frame_pa = self.domains[tidx].syscall_trap_frame_pa;
 
         match action {
             syscall_reply::RESUME | syscall_reply::RESUME_SET_TLS => {
+                if action == syscall_reply::RESUME_SET_TLS && new_tls_base > MAX_USER_VA_END {
+                    return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+                }
                 let vc = &mut self.domains[tidx].vcores[trapped_vidx];
                 vc.ctx.set_return(ret_val);
                 if action == syscall_reply::RESUME_SET_TLS {
-                    #[cfg(target_arch = "aarch64")]
-                    {
-                        vc.ctx.tpidr_el0 = new_tls_base;
-                    }
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        vc.ctx.fs_base = new_tls_base;
-                    }
-                    #[cfg(target_arch = "riscv64")]
-                    {
-                        vc.ctx.x[3] = new_tls_base;
-                    }
+                    vc.ctx.set_tls(new_tls_base);
                 }
                 if frame_pa != 0 {
                     let frame_ptr = frame::phys_to_virt(PhysAddr(frame_pa)) as *mut SyscallTrapFrame;

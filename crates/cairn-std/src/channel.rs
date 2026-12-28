@@ -510,4 +510,38 @@ mod tests {
             assert_eq!(u64::from_le_bytes(out), seq * 3 + 1);
         }
     }
+
+    #[test]
+    fn forged_cqe_cannot_reclaim_active_local_lease() {
+        let mut ring = LoopbackRing::new(4);
+        let mut backing = vec![0u8; 64 * 2];
+        let view = unsafe { SlabView::new(backing.as_mut_ptr(), 3, 7, 64, 2) };
+        let pool = SlabPool::new(view);
+
+        let mut sender = ZeroCopySender::new(&mut ring.producer, &pool, None);
+
+        // Hold both slots locally as active SlabLeases (neither is in-flight).
+        let mut lease0 = sender.try_acquire().unwrap();
+        let lease1 = sender.try_acquire().unwrap();
+        assert_eq!(lease0.slot_idx(), 0);
+        assert_eq!(lease1.slot_idx(), 1);
+        assert!(sender.try_acquire().is_none());
+
+        // Malicious peer forges a SLAB completion CQE for locally leased slot 0.
+        let forged = Cqe::slab(999, 0, 0, 3, 7, 0, 0);
+        ring.consumer.push_cqe(forged).unwrap();
+        ring.consumer.flush_cq();
+
+        let popped = sender.poll_completion().unwrap();
+        assert_eq!(popped.user_data, 999);
+        // Slot 0 MUST remain unavailable while lease0 is still alive!
+        assert!(!pool.is_available(0));
+        assert!(sender.try_acquire().is_none());
+        lease0.as_mut_slice()[0] = 0xAB;
+        assert_eq!(lease0.as_slice()[0], 0xAB);
+
+        drop(lease0);
+        drop(lease1);
+        assert_eq!(pool.available_count(), 2);
+    }
 }

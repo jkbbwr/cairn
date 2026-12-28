@@ -119,6 +119,7 @@ pub struct VirtioGpuDriver {
     fb_iova: u64,
     fb_mapped_len: u64,
     dirty: DirtyTracker,
+    faulted: bool,
 }
 
 impl VirtioGpuDriver {
@@ -259,6 +260,7 @@ impl VirtioGpuDriver {
             fb_byte_len as u32,
         );
         if let Err(e) = setup_res {
+            let _ = unsafe { transport.reset() };
             let _ = iommu_unmap_range(sys, next_ud, transport.iommu_cap(), fb_iova, fb_mapped_len);
             transport.abort_and_unmap(sys, next_ud);
             return Err(e);
@@ -275,6 +277,7 @@ impl VirtioGpuDriver {
             fb_iova,
             fb_mapped_len,
             dirty: DirtyTracker::full(width, height),
+            faulted: false,
         })
     }
 
@@ -319,6 +322,7 @@ impl VirtioGpuDriver {
             fb_iova,
             fb_mapped_len: align_up_page(fb_byte_len),
             dirty: DirtyTracker::full(width, height),
+            faulted: false,
         })
     }
 
@@ -476,6 +480,29 @@ impl VirtioGpuDriver {
         Canvas::with_dirty_list(self.width, self.height, self.width, pixels, &mut self.dirty)
     }
 
+    /// Resets the VirtIO-GPU PCI device and reinitializes `controlq` and the 2D scanout
+    /// resource after a `controlq` timeout or fatal error so in-flight descriptors are never
+    /// overwritten while still owned by the device.
+    pub fn reset_and_reinit(&mut self) -> Result<(), i64> {
+        let _ = unsafe { self.transport.reset() };
+        let mut controlq = unsafe { Self::init_transport(&self.transport)? };
+        let fb_byte_len = (self.width as u64) * (self.height as u64) * 4;
+        Self::setup_2d_scanout(
+            &self.transport,
+            &mut controlq,
+            self.scanout_id,
+            self.resource_id,
+            self.width,
+            self.height,
+            self.fb_iova,
+            fb_byte_len as u32,
+        )?;
+        self.controlq = controlq;
+        self.faulted = false;
+        self.dirty = DirtyTracker::full(self.width, self.height);
+        Ok(())
+    }
+
     /// Transfers each disjoint accumulated dirty rectangle (`TRANSFER_TO_HOST_2D`) and emits a
     /// **single** coalesced `RESOURCE_FLUSH` covering their union bounding box.
     ///
@@ -484,6 +511,9 @@ impl VirtioGpuDriver {
     ///
     /// Returns `Ok(())` immediately as a no-op if no pixels have changed since the last flush.
     pub fn present(&mut self) -> Result<(), i64> {
+        if self.faulted {
+            self.reset_and_reinit()?;
+        }
         let mut rects = [DirtyRect {
             x: 0,
             y: 0,
@@ -584,7 +614,13 @@ impl VirtioGpuDriver {
 
                 // Drain all completions for this pipelined batch.
                 for _ in 0..total_cmds {
-                    self.controlq.wait_used()?;
+                    if let Err(e) = self.controlq.wait_used() {
+                        // Chains remain in-flight in the device; refuse to overwrite live
+                        // descriptors or DMA buffers until reset + reinit succeeds.
+                        self.faulted = true;
+                        self.dirty = DirtyTracker::full(self.width, self.height);
+                        return Err(e);
+                    }
                 }
                 dma_rmb();
 
@@ -610,23 +646,29 @@ impl VirtioGpuDriver {
         self.present()
     }
 
-    /// Detaches the scanout/backing resource, unmaps the framebuffer and controlq DMA regions
-    /// from the hardware IOMMU domain, and resets the VirtIO-GPU PCI device.
+    /// Detaches the scanout/backing resource, resets the VirtIO-GPU PCI device, and unmaps
+    /// the framebuffer and controlq DMA regions from the hardware IOMMU domain.
     pub fn shutdown_and_unmap(
         mut self,
         sys: &mut SystemRing,
         next_ud: &mut u64,
     ) -> Result<(), i64> {
         // Best-effort VirtIO-GPU 2D resource teardown before resetting the PCI device.
-        let disable_scanout =
-            VirtioGpuSetScanout::new(self.scanout_id, 0, VirtioGpuRect::new(0, 0, 0, 0));
-        let _ = Self::exec_nodata(&self.transport, &mut self.controlq, &disable_scanout);
+        if !self.faulted {
+            let disable_scanout =
+                VirtioGpuSetScanout::new(self.scanout_id, 0, VirtioGpuRect::new(0, 0, 0, 0));
+            let _ = Self::exec_nodata(&self.transport, &mut self.controlq, &disable_scanout);
 
-        let detach = VirtioGpuResourceDetachBacking::new(self.resource_id);
-        let _ = Self::exec_nodata(&self.transport, &mut self.controlq, &detach);
+            let detach = VirtioGpuResourceDetachBacking::new(self.resource_id);
+            let _ = Self::exec_nodata(&self.transport, &mut self.controlq, &detach);
 
-        let unref = VirtioGpuResourceUnref::new(self.resource_id);
-        let _ = Self::exec_nodata(&self.transport, &mut self.controlq, &unref);
+            let unref = VirtioGpuResourceUnref::new(self.resource_id);
+            let _ = Self::exec_nodata(&self.transport, &mut self.controlq, &unref);
+        }
+
+        // Always reset the PCI device BEFORE unmapping framebuffer IOMMU pages so the device
+        // cannot perform DMA against unmapped backing pages if detach/unref failed or timed out.
+        let _ = unsafe { self.transport.reset() };
 
         let fb_unmap = iommu_unmap_range(
             sys,

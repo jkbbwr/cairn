@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -196,62 +197,106 @@ static int digit_val(char c) {
     return -1;
 }
 
-unsigned long strtoul(const char *nptr, char **endptr, int base) {
+static unsigned long parse_ul_common(
+    const char *nptr,
+    char **endptr,
+    int base,
+    int *out_neg,
+    int *out_overflow) {
     const char *p = nptr;
+    *out_neg = 0;
+    *out_overflow = 0;
+
+    if (base != 0 && (base < 2 || base > 36)) {
+        errno = EINVAL;
+        if (endptr != NULL) {
+            *endptr = (char *)nptr;
+        }
+        return 0UL;
+    }
+
     while (is_space_ascii(*p)) {
         ++p;
     }
-    int neg = 0;
     if (*p == '+' || *p == '-') {
-        neg = (*p == '-');
+        *out_neg = (*p == '-');
         ++p;
     }
     if (base == 0) {
         if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
-            base = 16;
-            p += 2;
+            int d2 = digit_val(p[2]);
+            if (d2 >= 0 && d2 < 16) {
+                base = 16;
+                p += 2;
+            } else {
+                base = 8;
+            }
         } else if (p[0] == '0') {
             base = 8;
-            ++p;
         } else {
             base = 10;
         }
     } else if (base == 16 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
-        p += 2;
+        int d2 = digit_val(p[2]);
+        if (d2 >= 0 && d2 < 16) {
+            p += 2;
+        }
     }
 
-    unsigned long acc = 0;
+    unsigned long acc = 0UL;
     const char *start = p;
+    unsigned long cutoff = ULONG_MAX / (unsigned long)base;
+    unsigned long cutlim = ULONG_MAX % (unsigned long)base;
+
     for (;;) {
         int d = digit_val(*p);
         if (d < 0 || d >= base) {
             break;
         }
-        acc = acc * (unsigned long)base + (unsigned long)d;
+        if (acc > cutoff || (acc == cutoff && (unsigned long)d > cutlim)) {
+            *out_overflow = 1;
+        } else {
+            acc = acc * (unsigned long)base + (unsigned long)d;
+        }
         ++p;
     }
     if (endptr != NULL) {
         *endptr = (char *)(p == start ? nptr : p);
     }
+    return acc;
+}
+
+unsigned long strtoul(const char *nptr, char **endptr, int base) {
+    int neg = 0;
+    int overflow = 0;
+    unsigned long acc = parse_ul_common(nptr, endptr, base, &neg, &overflow);
+    if (overflow) {
+        errno = ERANGE;
+        return ULONG_MAX;
+    }
     return neg ? (unsigned long)(0UL - acc) : acc;
 }
 
 long strtol(const char *nptr, char **endptr, int base) {
-    const char *p = nptr;
-    while (is_space_ascii(*p)) {
-        ++p;
-    }
     int neg = 0;
-    if (*p == '+' || *p == '-') {
-        neg = (*p == '-');
-        ++p;
+    int overflow = 0;
+    unsigned long mag = parse_ul_common(nptr, endptr, base, &neg, &overflow);
+    if (neg) {
+        unsigned long max_neg = (unsigned long)LONG_MAX + 1UL;
+        if (overflow || mag > max_neg) {
+            errno = ERANGE;
+            return LONG_MIN;
+        }
+        if (mag == max_neg) {
+            return LONG_MIN;
+        }
+        return -(long)mag;
     }
-    char *ep = NULL;
-    unsigned long mag = strtoul(p, &ep, base);
-    if (endptr != NULL) {
-        *endptr = (ep == p) ? (char *)nptr : ep;
+    if (overflow || mag > (unsigned long)LONG_MAX) {
+        errno = ERANGE;
+        return LONG_MAX;
     }
-    return neg ? -(long)mag : (long)mag;
+    return (long)mag;
 }
 
 int atoi(const char *s) {

@@ -27,6 +27,8 @@ const REG_CR0: usize = 0x020;
 const REG_CR0ACK: usize = 0x024;
 const REG_CR1: usize = 0x028;
 const REG_CR2: usize = 0x02C;
+const REG_GERROR: usize = 0x060;
+const REG_GERRORN: usize = 0x064;
 const REG_STRTAB_BASE: usize = 0x080;
 const REG_STRTAB_BASE_CFG: usize = 0x088;
 const REG_CMDQ_BASE: usize = 0x090;
@@ -41,6 +43,7 @@ const CR0_SMMUEN: u32 = 1 << 0;
 const CR0_EVTQEN: u32 = 1 << 2;
 const CR0_CMDQEN: u32 = 1 << 3;
 const CR0_ENABLE_ALL: u32 = CR0_SMMUEN | CR0_EVTQEN | CR0_CMDQEN;
+const GERROR_CMDQ_ERR: u32 = 1 << 0;
 
 // Queue & table sizing.
 /// 2-level Stream Table split (`2^6 = 64` STEs * 64B = 4 KiB per L2 leaf table).
@@ -67,10 +70,15 @@ const PHYS_ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 const DESC_VALID: u64 = 1 << 0;
 const DESC_TABLE: u64 = 0b11;
 const DESC_PAGE: u64 = 0b11;
-const AP_RW: u64 = 0b00 << 6;
-const AP_RO: u64 = 0b10 << 6;
+/// Stage-1 AP[2:1] encodings with AP[1] = 1 (Unprivileged + Privileged access) so non-PASID
+/// PCIe DMA transactions (which enter SMMUv3 as Unprivileged / EL0) do not fault with F_PERMISSION.
+const AP_RW: u64 = 0b01 << 6;
+const AP_RO: u64 = 0b11 << 6;
 const SH_IS: u64 = 0b11 << 8;
 const AF: u64 = 1 << 10;
+/// Non-Global (`nG`, bit 11): required so `CMD_TLBI_NH_ASID` invalidates Stage-1 entries and
+/// entries never match across different domain ASIDs.
+const NG: u64 = 1 << 11;
 const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
 
@@ -100,6 +108,7 @@ pub struct ArmSmmuV3 {
     cmdq_phys: PhysAddr,
     cmdq_log2size: u32,
     cmdq_prod: u32,
+    cmdq_faulted: bool,
     evtq_phys: PhysAddr,
     evtq_log2size: u32,
     oas_code: u64,
@@ -213,23 +222,78 @@ impl ArmSmmuV3 {
         false
     }
 
-    fn push_cmd(&mut self, dw0: u64, dw1: u64) {
+    /// Attempts spec-compliant SMMUv3 Command Queue error recovery (ARM IHI 0070 §7.1)
+    /// by overwriting the offending slot at `CMDQ_CONS` with a benign `CMD_SYNC` and
+    /// toggling `GERRORN.CMDQ_ERR` to acknowledge the error and resume processing.
+    fn recover_cmdq_error(&mut self) -> bool {
+        let gerror = self.read32(REG_GERROR);
+        let gerrorn = self.read32(REG_GERRORN);
+        let active = gerror ^ gerrorn;
+        let cons = self.read32(REG_CMDQ_CONS);
+        if (active & GERROR_CMDQ_ERR) == 0 && (cons >> 24) == 0 {
+            return true;
+        }
+
+        let q_size = 1u32 << self.cmdq_log2size;
+        let idx_mask = q_size - 1;
+        let slot = (cons & idx_mask) as usize;
+        let base = frame::phys_to_virt(self.cmdq_phys) as *mut u64;
+        unsafe {
+            // Replace offending command with a benign CMD_SYNC (CS = 0 / SIG_NONE).
+            base.add(slot * 2).write_volatile(CMD_SYNC);
+            base.add(slot * 2 + 1).write_volatile(0);
+        }
+        dsb_ishst();
+
+        if (active & GERROR_CMDQ_ERR) != 0 {
+            self.write32(REG_GERRORN, gerrorn ^ GERROR_CMDQ_ERR);
+            dsb_sy();
+        }
+
+        for _ in 0..POLL_MAX_SPINS {
+            let cur_active = self.read32(REG_GERROR) ^ self.read32(REG_GERRORN);
+            let cur_cons = self.read32(REG_CMDQ_CONS);
+            if (cur_active & GERROR_CMDQ_ERR) == 0 && (cur_cons >> 24) == 0 {
+                return true;
+            }
+            spin_loop();
+        }
+        self.cmdq_faulted = true;
+        false
+    }
+
+    fn push_cmd(&mut self, dw0: u64, dw1: u64) -> Result<(), i64> {
+        if self.cmdq_faulted {
+            return Err(errno::ERR_BUSY);
+        }
+
         let q_size = 1u32 << self.cmdq_log2size;
         let idx_mask = q_size - 1;
         let wrap_mask = (1u32 << (self.cmdq_log2size + 1)) - 1;
 
         // Wait if queue is full: same index, opposite wrap bit.
+        let mut has_space = false;
         for _ in 0..POLL_MAX_SPINS {
             let cons = self.read32(REG_CMDQ_CONS);
-            if (cons >> 24) != 0 {
-                // Hardware reported a command error; bail out safely.
-                return;
+            let active_err = (self.read32(REG_GERROR) ^ self.read32(REG_GERRORN)) & GERROR_CMDQ_ERR;
+            if (cons >> 24) != 0 || active_err != 0 {
+                if !self.recover_cmdq_error() {
+                    return Err(errno::ERR_BUSY);
+                }
+                continue;
             }
             let cons_ptr = cons & wrap_mask;
             if (self.cmdq_prod ^ cons_ptr) != q_size {
+                has_space = true;
                 break;
             }
             spin_loop();
+        }
+
+        if !has_space {
+            // Do NOT overwrite an unconsumed command slot or advance PROD past CONS on timeout.
+            self.cmdq_faulted = true;
+            return Err(errno::ERR_TIMEOUT);
         }
 
         let slot = (self.cmdq_prod & idx_mask) as usize;
@@ -242,22 +306,27 @@ impl ArmSmmuV3 {
 
         self.cmdq_prod = (self.cmdq_prod + 1) & wrap_mask;
         self.write32(REG_CMDQ_PROD, self.cmdq_prod);
+        Ok(())
     }
 
-    fn cmd_sync(&mut self) {
+    fn cmd_sync(&mut self) -> Result<(), i64> {
         // CMD_SYNC (opcode 0x46), CS = 0 (SIG_NONE), MSH = Inner Shareable.
-        self.push_cmd(CMD_SYNC | (0b11u64 << 22), 0);
+        self.push_cmd(CMD_SYNC | (0b11u64 << 22), 0)?;
         let wrap_mask = (1u32 << (self.cmdq_log2size + 1)) - 1;
         for _ in 0..POLL_MAX_SPINS {
             let cons = self.read32(REG_CMDQ_CONS);
-            if (cons >> 24) != 0 {
-                break;
+            let active_err = (self.read32(REG_GERROR) ^ self.read32(REG_GERRORN)) & GERROR_CMDQ_ERR;
+            if (cons >> 24) != 0 || active_err != 0 {
+                let _ = self.recover_cmdq_error();
+                return Err(errno::ERR_BUSY);
             }
             if (cons & wrap_mask) == self.cmdq_prod {
-                break;
+                return Ok(());
             }
             spin_loop();
         }
+        self.cmdq_faulted = true;
+        Err(errno::ERR_TIMEOUT)
     }
 
     fn find_domain(&self, domain_id: u32) -> Option<SmmuDomain> {
@@ -338,6 +407,7 @@ impl ArmSmmuV3 {
             cmdq_phys: PhysAddr::ZERO,
             cmdq_log2size: CMDQ_LOG2SIZE,
             cmdq_prod: 0,
+            cmdq_faulted: false,
             evtq_phys: PhysAddr::ZERO,
             evtq_log2size: EVTQ_LOG2SIZE,
             oas_code: 0b101,
@@ -452,10 +522,10 @@ impl ArmSmmuV3 {
         }
 
         // 6. Invalidate all cached stream configs and TLB entries.
-        smmu.push_cmd(CMD_CFGI_ALL, 31);
-        smmu.push_cmd(CMD_TLBI_NSNH_ALL, 0);
-        smmu.push_cmd(CMD_TLBI_NH_ALL, 0);
-        smmu.cmd_sync();
+        smmu.push_cmd(CMD_CFGI_ALL, 31).ok()?;
+        smmu.push_cmd(CMD_TLBI_NSNH_ALL, 0).ok()?;
+        smmu.push_cmd(CMD_TLBI_NH_ALL, 0).ok()?;
+        smmu.cmd_sync().ok()?;
 
         Some(smmu)
     }
@@ -597,6 +667,7 @@ impl ArmSmmuV3 {
             return;
         };
 
+        let mut synced = true;
         if let Some(sid) = dom.attached_sid {
             if let Ok((ste, _)) = self.resolve_ste(sid as usize, false) {
                 // Break-before-make STE revert back to Abort/Block (Config = 0b000, V = 1).
@@ -604,8 +675,13 @@ impl ArmSmmuV3 {
                     ste.add(0).write_volatile(0);
                 }
                 dsb_ishst();
-                self.push_cmd(CMD_CFGI_STE | ((sid as u64) << 32), 1);
-                self.cmd_sync();
+                if self
+                    .push_cmd(CMD_CFGI_STE | ((sid as u64) << 32), 1)
+                    .is_err()
+                    || self.cmd_sync().is_err()
+                {
+                    synced = false;
+                }
 
                 unsafe {
                     for i in 1..8 {
@@ -615,30 +691,61 @@ impl ArmSmmuV3 {
                     ste.add(0).write_volatile(STE_ABORT_DW0);
                 }
                 dsb_ishst();
-                self.push_cmd(CMD_CFGI_STE | ((sid as u64) << 32), 1);
+                if self
+                    .push_cmd(CMD_CFGI_STE | ((sid as u64) << 32), 1)
+                    .is_err()
+                {
+                    synced = false;
+                }
             }
         }
 
-        self.push_cmd(
-            CMD_TLBI_NH_ASID | (((domain_id as u64) & 0xFFFF) << 48),
-            0,
-        );
-        self.cmd_sync();
+        if self
+            .push_cmd(
+                CMD_TLBI_NH_ASID | (((domain_id as u64) & 0xFFFF) << 48),
+                0,
+            )
+            .is_err()
+            || self.cmd_sync().is_err()
+        {
+            synced = false;
+        }
         let _ = self.drain_fault_queue();
 
-        if !dom.l0_phys.is_null() {
-            free_stage1_tables(dom.l0_phys);
-        }
-        if !dom.cd_phys.is_null() {
-            frame::free_frame(dom.cd_phys);
+        // Only reclaim page-table and CD frames if hardware STE/IOTLB invalidation completed.
+        if synced {
+            if !dom.l0_phys.is_null() {
+                free_stage1_tables(dom.l0_phys);
+            }
+            if !dom.cd_phys.is_null() {
+                frame::free_frame(dom.cd_phys);
+            }
+        } else {
+            crate::kbootln!(
+                "[smmu] cmdq fault during free_domain(dom={}); retaining page-table frames",
+                domain_id
+            );
         }
     }
 
     /// Attaches PCIe stream `requester_id` (BDF) to `domain_id` by programming its STE for Stage-1 translation.
     pub fn attach_device(&mut self, domain_id: u32, requester_id: u16) -> Result<(), i64> {
+        if self.cmdq_faulted {
+            return Err(errno::ERR_BUSY);
+        }
         let sid = requester_id as usize;
         if sid >= self.strtab_entries {
             return Err(errno::ERR_INVAL);
+        }
+        // Enforce strict 1:1 device-to-domain ownership: reject if `requester_id` is already
+        // attached to any active domain or if `domain_id` already owns a device.
+        if self
+            .domains
+            .iter()
+            .flatten()
+            .any(|d| d.attached_sid == Some(requester_id))
+        {
+            return Err(errno::ERR_BUSY);
         }
         let slot = self
             .domains
@@ -646,6 +753,9 @@ impl ArmSmmuV3 {
             .position(|d| d.is_some_and(|dom| dom.id == domain_id))
             .ok_or(errno::ERR_INVAL)?;
         let dom = self.domains[slot].unwrap();
+        if dom.attached_sid.is_some() {
+            return Err(errno::ERR_BUSY);
+        }
 
         let (ste, new_l2) = self.resolve_ste(sid, true)?;
         let cfgi_leaf = if new_l2 { 0u64 } else { 1u64 };
@@ -660,8 +770,8 @@ impl ArmSmmuV3 {
             ste.add(0).write_volatile(0);
         }
         dsb_ishst();
-        self.push_cmd(CMD_CFGI_STE | ((requester_id as u64) << 32), cfgi_leaf);
-        self.cmd_sync();
+        self.push_cmd(CMD_CFGI_STE | ((requester_id as u64) << 32), cfgi_leaf)?;
+        self.cmd_sync()?;
 
         unsafe {
             // Write inactive words first, barrier, then publish valid dw0.
@@ -679,12 +789,12 @@ impl ArmSmmuV3 {
         }
 
         // Invalidate STE cache (L1+L2 if newly populated) for this stream and sync.
-        self.push_cmd(CMD_CFGI_STE | ((requester_id as u64) << 32), cfgi_leaf);
+        self.push_cmd(CMD_CFGI_STE | ((requester_id as u64) << 32), cfgi_leaf)?;
         self.push_cmd(
             CMD_TLBI_NH_ASID | (((domain_id as u64) & 0xFFFF) << 48),
             0,
-        );
-        self.cmd_sync();
+        )?;
+        self.cmd_sync()?;
         Ok(())
     }
 
@@ -696,6 +806,9 @@ impl ArmSmmuV3 {
         phys: u64,
         writable: bool,
     ) -> Result<(), i64> {
+        if self.cmdq_faulted {
+            return Err(errno::ERR_BUSY);
+        }
         if iova >= IOVA_LIMIT || (iova & PAGE_OFFSET_MASK) != 0 || (phys & PAGE_OFFSET_MASK) != 0 {
             return Err(errno::ERR_INVAL);
         }
@@ -703,9 +816,21 @@ impl ArmSmmuV3 {
         let mut mem = KernelPtMem;
         let l3_pa = pt_walk::walk_to_level_alloc::<SmmuPtConfig, _>(&mut mem, dom.l0_phys.0, 4, 0, iova)?;
 
+        let idx = pt_walk::va_level_index(iova, 0);
+        // Break-before-make when overwriting an existing valid Stage-1 leaf descriptor.
+        if (mem.read_entry(l3_pa, idx) & DESC_VALID) != 0 {
+            mem.write_entry(l3_pa, idx, 0);
+            dsb_ishst();
+            self.push_cmd(
+                CMD_TLBI_NH_ASID | (((domain_id as u64) & 0xFFFF) << 48),
+                0,
+            )?;
+            self.cmd_sync()?;
+        }
+
         let ap = if writable { AP_RW } else { AP_RO };
-        let pte = (phys & PHYS_ADDR_MASK) | DESC_PAGE | AF | SH_IS | ap | PXN | UXN;
-        mem.write_entry(l3_pa, pt_walk::va_level_index(iova, 0), pte);
+        let pte = (phys & PHYS_ADDR_MASK) | DESC_PAGE | AF | SH_IS | NG | ap | PXN | UXN;
+        mem.write_entry(l3_pa, idx, pte);
         dsb_ishst();
         Ok(())
     }
@@ -735,11 +860,20 @@ impl ArmSmmuV3 {
     /// Invalidates SMMUv3 Stage-1 IOTLB entries for `domain_id`, waits for `CMD_SYNC`,
     /// and drains any pending `EVTQ` records so the Event Queue never stalls.
     pub fn sync_iotlb(&mut self, domain_id: u32) {
-        self.push_cmd(
-            CMD_TLBI_NH_ASID | (((domain_id as u64) & 0xFFFF) << 48),
-            0,
-        );
-        self.cmd_sync();
+        if self
+            .push_cmd(
+                CMD_TLBI_NH_ASID | (((domain_id as u64) & 0xFFFF) << 48),
+                0,
+            )
+            .is_err()
+            || self.cmd_sync().is_err()
+        {
+            self.cmdq_faulted = true;
+            crate::kbootln!(
+                "[smmu] cmdq fault/timeout during sync_iotlb(dom={})",
+                domain_id
+            );
+        }
         let _ = self.drain_fault_queue();
     }
 

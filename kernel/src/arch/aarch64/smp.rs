@@ -133,6 +133,34 @@ global_asm!(
     "orr x9, x9, #3",
     "msr cnthctl_el2, x9",
     "msr cntvoff_el2, xzr",
+    // Clear CPTR_EL2.TFP (bit 10) and CPTR_EL2.TZ (bit 8) while preserving RES1 bits (0x32ff).
+    "movz x9, #0x32ff",
+    "msr cptr_el2, x9",
+    "isb",
+    // If SVE is implemented (ID_AA64PFR0_EL1.SVE != 0), unclamp ZCR_EL2.LEN for EL1.
+    "mrs x9, id_aa64pfr0_el1",
+    "ubfx x9, x9, #32, #4",
+    "cbz x9, 9f",
+    "movz x9, #0xf",
+    "msr S3_4_C1_C2_0, x9",               // ZCR_EL2
+    "isb",
+    "9:",
+    // If GICv3 system registers are implemented (ID_AA64PFR0_EL1.GIC != 0), enable
+    // ICC_SRE_EL2.SRE | Enable so EL1 ICC_SRE_EL1 accesses do not trap to EL2.
+    "mrs x9, id_aa64pfr0_el1",
+    "ubfx x9, x9, #24, #4",
+    "cbz x9, 10f",
+    "mrs x9, S3_4_C12_C9_5",              // ICC_SRE_EL2
+    "orr x9, x9, #1",                     // SRE = 1
+    "orr x9, x9, #8",                     // Enable = 1
+    "msr S3_4_C12_C9_5, x9",
+    "isb",
+    "msr S3_4_C12_C11_0, xzr",            // ICH_HCR_EL2 = 0
+    "10:",
+    // Initialize SCTLR_EL1 to a known clean MMU-off RES1 value before entering EL1.
+    "movz x9, #0x0800",
+    "movk x9, #0x30d0, lsl #16",
+    "msr sctlr_el1, x9",
     "mov x9, #0x3c5",
     "msr spsr_el2, x9",
     "adr x9, 1f",
@@ -174,15 +202,9 @@ global_asm!(
     "dsb ish",
     "isb",
 
-    // Enable MMU + caches in SCTLR_EL1.
-    "mrs x9, sctlr_el1",
-    "bic x9, x9, #(1 << 1)",
-    "bic x9, x9, #(1 << 19)",
-    "bic x9, x9, #(1 << 24)",
-    "bic x9, x9, #(1 << 25)",
-    "orr x9, x9, #(1 << 0)",
-    "orr x9, x9, #(1 << 2)",
-    "orr x9, x9, #(1 << 12)",
+    // Initialize SCTLR_EL1 cleanly: RES1 (0x30D0_0800) | M(0) | C(2) | I(12) | DZE(14) | UCT(15) | UCI(26).
+    "movz x9, #0xd805",
+    "movk x9, #0x34d0, lsl #16",
     "dsb ish",
     "isb",
     "msr sctlr_el1, x9",

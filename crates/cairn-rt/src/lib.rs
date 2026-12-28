@@ -301,14 +301,15 @@ impl SystemRing {
         self.active_bitmap
     }
 
-    /// Drains any pending watch bits in the attached `ActiveBitmap` and any stale CQEs in the
-    /// System CQ so subsequent `OP_WAIT_ANY(SELF_SYSTEM_RING)` parks cannot spin on old wakeups.
+    /// Drains any stale CQEs in the System CQ and any pending watch bits in the attached
+    /// `ActiveBitmap` (CQ first, bitmap second) so subsequent `OP_WAIT_ANY(SELF_SYSTEM_RING)`
+    /// parks neither spin on old wakeups nor leave an edge-triggered bitmap bit latched.
     #[inline]
     pub fn drain_wakeups(&mut self) {
-        if let Some(bm) = self.active_bitmap {
-            let _ = bm.drain_range(1, |_| {});
-        }
         let _ = self.drain_cq(|_| {});
+        if let Some(bm) = self.active_bitmap {
+            let _ = bm.drain_range(ACTIVE_BITMAP_WORDS, |_| {});
+        }
     }
 
     /// Direct mutable access to the underlying `RingProducer`.

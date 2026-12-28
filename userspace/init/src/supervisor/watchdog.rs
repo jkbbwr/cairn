@@ -76,16 +76,24 @@ impl InitShellHost {
                 )
             };
 
-            let ud_ins = self.alloc_ud();
-            let state = match self.submit(sqe_inspect_domain(dead_cap, ud_ins)) {
-                Ok(cqe) => cqe.result,
-                Err(_) => domain_state::EXITED,
+            let state = if dead_cap == CapId::INVALID {
+                domain_state::EXITED
+            } else {
+                let ud_ins = self.alloc_ud();
+                match self.submit(sqe_inspect_domain(dead_cap, ud_ins)) {
+                    Ok(cqe) => cqe.result,
+                    Err(_) => domain_state::EXITED,
+                }
             };
             if !policy.should_restart_for_state(state) {
                 continue;
             }
 
-            if state == domain_state::FAULTED && alias != "crash" && alias != "crash-svc" {
+            if dead_cap != CapId::INVALID
+                && state == domain_state::FAULTED
+                && alias != "crash"
+                && alias != "crash-svc"
+            {
                 let runtime_entry = {
                     let sys = self.sys.as_mut().expect("SystemRing missing");
                     inspect_domain_field(sys, &mut self.next_ud, dead_cap, INSPECT_QUERY_ENTRY_VA)
@@ -103,8 +111,10 @@ impl InitShellHost {
                 );
             }
 
-            let attempt = restarts.saturating_add(1);
-            let respawned: Option<(CapId, u32, Option<CapId>)> = match alias.as_str() {
+            // Tear down the dead instance's caps/rings first, then immediately clear the stale
+            // `TrackedDomain` capability slots BEFORE attempting respawn so failed retries never
+            // suffer CSpace slot ABA against newly allocated live capabilities.
+            match alias.as_str() {
                 "broker-svc" | "broker" => {
                     let slot = self.broker.take();
                     let ep = self.broker_ep.take();
@@ -115,26 +125,6 @@ impl InitShellHost {
                         CAP_SHELL_BROKER_QUOTA,
                         BROKER_RING_VA,
                     );
-                    self.spawn_broker_svc_instance(quota_bytes)
-                        .map(|(cap, dom_id)| {
-                            let find_id = |name: &str| {
-                                self.tracked
-                                    .iter()
-                                    .find(|d| d.alias == name)
-                                    .map(|d| d.domain_id)
-                                    .unwrap_or(0)
-                            };
-                            let tty_dom_id = find_id("tty");
-                            let store_dom_id = find_id("store");
-                            let net_dom_id = find_id("net");
-                            self.register_core_broker_records(
-                                dom_id,
-                                tty_dom_id,
-                                store_dom_id,
-                                net_dom_id,
-                            );
-                            (cap, dom_id, Some(CAP_SHELL_BROKER_QUOTA))
-                        })
                 }
                 "tty" | "tty-svc" => {
                     let slot = self.tty.take();
@@ -146,8 +136,6 @@ impl InitShellHost {
                         CAP_SHELL_TTY_QUOTA,
                         TTY_SVC_RING_VA,
                     );
-                    self.spawn_tty_svc_instance(quota_bytes)
-                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SHELL_TTY_QUOTA)))
                 }
                 "store" | "store-svc" => {
                     let slot = self.store_svc.take();
@@ -159,8 +147,6 @@ impl InitShellHost {
                         CAP_SHELL_STORE_QUOTA,
                         STORE_SVC_RING_VA,
                     );
-                    self.spawn_store_svc_instance(quota_bytes)
-                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SHELL_STORE_QUOTA)))
                 }
                 "fs" | "fs-svc" => {
                     let slot = self.fs_svc.take().map(|(c, d, db, _)| (c, d, db));
@@ -172,8 +158,6 @@ impl InitShellHost {
                         CAP_FS_SVC_QUOTA,
                         FS_SVC_RING_VA,
                     );
-                    self.spawn_fs_svc_instance(quota_bytes)
-                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_FS_SVC_QUOTA)))
                 }
                 "net" | "net-svc" => {
                     let slot = self.net_svc.take();
@@ -185,8 +169,6 @@ impl InitShellHost {
                         CAP_SHELL_NET_QUOTA,
                         NET_SVC_RING_VA,
                     );
-                    self.spawn_net_svc_instance(quota_bytes)
-                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SHELL_NET_QUOTA)))
                 }
                 "vault" | "vault-svc" => {
                     let slot = self.vault_svc.take();
@@ -198,8 +180,6 @@ impl InitShellHost {
                         CAP_VAULT_SVC_QUOTA,
                         VAULT_SVC_RING_VA,
                     );
-                    self.spawn_vault_svc_instance(quota_bytes)
-                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_VAULT_SVC_QUOTA)))
                 }
                 "pty" | "pty-svc" => {
                     let slot = self.pty_svc.take();
@@ -211,8 +191,6 @@ impl InitShellHost {
                         CAP_PTY_SVC_QUOTA,
                         PTY_SVC_RING_VA,
                     );
-                    self.spawn_pty_svc_instance(quota_bytes)
-                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_PTY_SVC_QUOTA)))
                 }
                 "usb" | "usb-svc" => {
                     let slot = self.usb_svc.take();
@@ -224,8 +202,6 @@ impl InitShellHost {
                         CAP_USB_SVC_QUOTA,
                         USB_SVC_RING_VA,
                     );
-                    self.spawn_usb_svc_instance(quota_bytes)
-                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_USB_SVC_QUOTA)))
                 }
                 "hid" | "hid-svc" => {
                     if let Some((old_dom, old_ep, client_slot)) = self.hid_svc.take() {
@@ -237,11 +213,9 @@ impl InitShellHost {
                         let _ = self.hid_ep.take();
                         self.revoke_cascade(old_ep);
                         self.revoke_cascade(CAP_HID_SVC_QUOTA);
-                    } else {
+                    } else if dead_cap != CapId::INVALID {
                         self.revoke_cascade(dead_cap);
                     }
-                    self.spawn_hid_svc_instance(quota_bytes)
-                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_HID_SVC_QUOTA)))
                 }
                 "fb" | "fb-svc" => {
                     let slot = self.fb_svc.take().map(|(c, d, db, _)| (c, d, db));
@@ -253,8 +227,6 @@ impl InitShellHost {
                         CAP_FB_SVC_QUOTA,
                         FB_SVC_RING_VA,
                     );
-                    self.spawn_fb_svc_instance(quota_bytes)
-                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_FB_SVC_QUOTA)))
                 }
                 "audio" | "audio-svc" => {
                     let slot = self.audio_svc.take();
@@ -266,8 +238,6 @@ impl InitShellHost {
                         CAP_AUDIO_SVC_QUOTA,
                         AUDIO_SVC_RING_VA,
                     );
-                    self.spawn_audio_svc_instance(quota_bytes)
-                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_AUDIO_SVC_QUOTA)))
                 }
                 "time" | "time-svc" => {
                     let slot = self.time_svc.take();
@@ -279,8 +249,6 @@ impl InitShellHost {
                         CAP_TIME_SVC_QUOTA,
                         TIME_SVC_RING_VA,
                     );
-                    self.spawn_time_svc_instance(quota_bytes)
-                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_TIME_SVC_QUOTA)))
                 }
                 "log" | "log-svc" => {
                     let slot = self.log_svc.take();
@@ -292,8 +260,6 @@ impl InitShellHost {
                         CAP_LOG_SVC_QUOTA,
                         LOG_SVC_RING_VA,
                     );
-                    self.spawn_log_svc_instance(quota_bytes)
-                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_LOG_SVC_QUOTA)))
                 }
                 "session" | "session-svc" => {
                     self.active_session = None;
@@ -306,8 +272,6 @@ impl InitShellHost {
                         CAP_SESSION_SVC_QUOTA,
                         SESSION_SVC_RING_VA,
                     );
-                    self.spawn_session_svc_instance(quota_bytes)
-                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SESSION_SVC_QUOTA)))
                 }
                 "crash" | "crash-svc" => {
                     let slot = self.crash_svc.take();
@@ -319,8 +283,6 @@ impl InitShellHost {
                         CAP_CRASH_SVC_QUOTA,
                         CRASH_SVC_RING_VA,
                     );
-                    self.spawn_crash_svc_instance(quota_bytes)
-                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_CRASH_SVC_QUOTA)))
                 }
                 "dns" | "dns-svc" => {
                     let slot = self.dns_svc.take();
@@ -332,8 +294,6 @@ impl InitShellHost {
                         CAP_DNS_SVC_QUOTA,
                         DNS_SVC_RING_VA,
                     );
-                    self.spawn_dns_svc_instance(quota_bytes)
-                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_DNS_SVC_QUOTA)))
                 }
                 "dev" | "dev-svc" => {
                     let slot = self.dev_svc.take();
@@ -345,15 +305,97 @@ impl InitShellHost {
                         CAP_DEV_SVC_QUOTA,
                         DEV_SVC_RING_VA,
                     );
-                    self.spawn_dev_svc_instance(quota_bytes)
-                        .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_DEV_SVC_QUOTA)))
                 }
                 _ => {
-                    // Standalone supervised service: revoke dead cap + old quota, then respawn.
-                    self.revoke_cascade(dead_cap);
+                    if dead_cap != CapId::INVALID {
+                        self.revoke_cascade(dead_cap);
+                    }
                     if let Some(qcap) = old_quota_cap {
                         self.revoke_cascade(qcap);
                     }
+                }
+            }
+
+            if let Some(entry) = self.tracked.get_mut(idx) {
+                entry.cap_id = CapId::INVALID;
+                entry.domain_id = 0;
+                entry.quota_cap = None;
+                entry.lifecycle_mailbox_va = 0;
+                entry.doorbell_cap = None;
+            }
+
+            let attempt = restarts.saturating_add(1);
+            let respawned: Option<(CapId, u32, Option<CapId>)> = match alias.as_str() {
+                "broker-svc" | "broker" => self
+                    .spawn_broker_svc_instance(quota_bytes)
+                    .map(|(cap, dom_id)| {
+                        let find_id = |name: &str| {
+                            self.tracked
+                                .iter()
+                                .find(|d| d.alias == name)
+                                .map(|d| d.domain_id)
+                                .unwrap_or(0)
+                        };
+                        let tty_dom_id = find_id("tty");
+                        let store_dom_id = find_id("store");
+                        let net_dom_id = find_id("net");
+                        self.register_core_broker_records(
+                            dom_id,
+                            tty_dom_id,
+                            store_dom_id,
+                            net_dom_id,
+                        );
+                        (cap, dom_id, Some(CAP_SHELL_BROKER_QUOTA))
+                    }),
+                "tty" | "tty-svc" => self
+                    .spawn_tty_svc_instance(quota_bytes)
+                    .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SHELL_TTY_QUOTA))),
+                "store" | "store-svc" => self
+                    .spawn_store_svc_instance(quota_bytes)
+                    .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SHELL_STORE_QUOTA))),
+                "fs" | "fs-svc" => self
+                    .spawn_fs_svc_instance(quota_bytes)
+                    .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_FS_SVC_QUOTA))),
+                "net" | "net-svc" => self
+                    .spawn_net_svc_instance(quota_bytes)
+                    .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SHELL_NET_QUOTA))),
+                "vault" | "vault-svc" => self
+                    .spawn_vault_svc_instance(quota_bytes)
+                    .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_VAULT_SVC_QUOTA))),
+                "pty" | "pty-svc" => self
+                    .spawn_pty_svc_instance(quota_bytes)
+                    .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_PTY_SVC_QUOTA))),
+                "usb" | "usb-svc" => self
+                    .spawn_usb_svc_instance(quota_bytes)
+                    .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_USB_SVC_QUOTA))),
+                "hid" | "hid-svc" => self
+                    .spawn_hid_svc_instance(quota_bytes)
+                    .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_HID_SVC_QUOTA))),
+                "fb" | "fb-svc" => self
+                    .spawn_fb_svc_instance(quota_bytes)
+                    .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_FB_SVC_QUOTA))),
+                "audio" | "audio-svc" => self
+                    .spawn_audio_svc_instance(quota_bytes)
+                    .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_AUDIO_SVC_QUOTA))),
+                "time" | "time-svc" => self
+                    .spawn_time_svc_instance(quota_bytes)
+                    .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_TIME_SVC_QUOTA))),
+                "log" | "log-svc" => self
+                    .spawn_log_svc_instance(quota_bytes)
+                    .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_LOG_SVC_QUOTA))),
+                "session" | "session-svc" => self
+                    .spawn_session_svc_instance(quota_bytes)
+                    .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_SESSION_SVC_QUOTA))),
+                "crash" | "crash-svc" => self
+                    .spawn_crash_svc_instance(quota_bytes)
+                    .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_CRASH_SVC_QUOTA))),
+                "dns" | "dns-svc" => self
+                    .spawn_dns_svc_instance(quota_bytes)
+                    .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_DNS_SVC_QUOTA))),
+                "dev" | "dev-svc" => self
+                    .spawn_dev_svc_instance(quota_bytes)
+                    .map(|(cap, dom_id)| (cap, dom_id, Some(CAP_DEV_SVC_QUOTA))),
+                _ => {
                     let elf_bytes = self.load_elf_bytes(&elf_name);
                     match elf_bytes {
                         Some(bytes) => {

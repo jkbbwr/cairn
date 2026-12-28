@@ -251,11 +251,23 @@ impl NvmeQueuePair {
     /// Queue pointers must remain valid for the lifetime of the queue.
     pub unsafe fn poll_cqe(&mut self) -> Option<NvmeCqe> {
         let slot = self.cq_head as usize;
-        let cqe = unsafe { ptr::read_volatile(self.cq_va.add(slot)) };
-        if cqe.phase() != self.cq_phase {
+        let slot_ptr = unsafe { self.cq_va.add(slot) };
+        let status = unsafe { ptr::read_volatile(ptr::addr_of!((*slot_ptr).status)) };
+        if ((status & 1) != 0) != self.cq_phase {
             return None;
         }
         dma_rmb();
+
+        let cqe = unsafe {
+            NvmeCqe {
+                dw0: ptr::read_volatile(ptr::addr_of!((*slot_ptr).dw0)),
+                dw1: ptr::read_volatile(ptr::addr_of!((*slot_ptr).dw1)),
+                sq_head: ptr::read_volatile(ptr::addr_of!((*slot_ptr).sq_head)),
+                sq_id: ptr::read_volatile(ptr::addr_of!((*slot_ptr).sq_id)),
+                cid: ptr::read_volatile(ptr::addr_of!((*slot_ptr).cid)),
+                status,
+            }
+        };
 
         self.cq_head += 1;
         if self.cq_head == self.depth {

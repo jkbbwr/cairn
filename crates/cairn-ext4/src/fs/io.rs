@@ -11,12 +11,24 @@ use crate::layout::{
     EXT4_SUPER_SIZE, Inode, S_IFREG,
 };
 
+use super::extent::BlockMapping;
 use super::Ext4Volume;
 
 impl<B: BlockDevice> Ext4Volume<B> {
     /// Reads the entire contents of the regular file at `path` (following symlinks).
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>, i64> {
         let ino = self.resolve_path_opts(EXT4_ROOT_INO, path, true, 0)?;
+        self.read_file_ino(ino)
+    }
+
+    /// Reads the regular file at `rel_path` strictly confined under `root_path`
+    /// (rejecting symlinks that attempt to escape above `root_path`).
+    pub fn read_file_confined(&mut self, root_path: &str, rel_path: &str) -> Result<Vec<u8>, i64> {
+        let ino = self.resolve_path_confined(root_path, rel_path, true)?;
+        self.read_file_ino(ino)
+    }
+
+    fn read_file_ino(&mut self, ino: u32) -> Result<Vec<u8>, i64> {
         let inode = self.read_inode(ino)?;
         if !inode.is_reg() {
             return Err(errno::ERR_INVAL);
@@ -99,9 +111,36 @@ impl<B: BlockDevice> Ext4Volume<B> {
     /// Writes `data` to `path`, creating the file if missing or truncating it if it exists.
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), i64> {
         let (parent_ino, name) = self.resolve_parent_and_name(path)?;
+        self.write_file_in_parent(EXT4_ROOT_INO, None, parent_ino, name, data)
+    }
+
+    /// Writes `data` to `rel_path` strictly confined under `root_path`.
+    pub fn write_file_confined(
+        &mut self,
+        root_path: &str,
+        rel_path: &str,
+        data: &[u8],
+    ) -> Result<(), i64> {
+        let root_ino = self.resolve_confined_root(root_path)?;
+        let (mut dir_stack, name) = self.resolve_parent_and_name_confined(root_ino, rel_path)?;
+        let parent_ino = *dir_stack.last().ok_or(errno::ERR_INVAL)?;
+        self.write_file_in_parent(root_ino, Some(&mut dir_stack), parent_ino, name, data)
+    }
+
+    fn write_file_in_parent(
+        &mut self,
+        root_ino: u32,
+        confined_stack: Option<&mut Vec<u32>>,
+        parent_ino: u32,
+        name: &str,
+        data: &[u8],
+    ) -> Result<(), i64> {
         let ino = match self.dir_lookup(parent_ino, name)? {
             Some(existing) => {
-                let target_ino = self.follow_if_symlink(parent_ino, existing, 0)?;
+                let target_ino = match confined_stack {
+                    Some(stack) => self.follow_if_symlink_confined(root_ino, stack, existing, 0)?,
+                    None => self.follow_if_symlink(parent_ino, existing, 0)?,
+                };
                 let inode = self.read_inode(target_ino)?;
                 if !inode.is_reg() {
                     return Err(errno::ERR_INVAL);
@@ -161,78 +200,122 @@ impl<B: BlockDevice> Ext4Volume<B> {
         let mut prealloc_pool: Vec<u64> = Vec::new();
         let mut prealloc_idx: usize = 0;
 
-        while written < src.len() {
-            let file_pos = offset + (written as u64);
-            let lblk = u32::try_from(file_pos / (block_size as u64))
-                .map_err(|_| errno::ERR_OVERFLOW)?;
-            let in_blk = (file_pos % (block_size as u64)) as usize;
-            let chunk = (block_size - in_blk).min(src.len() - written);
+        let loop_res: Result<(), i64> = (|| {
+            while written < src.len() {
+                let file_pos = offset + (written as u64);
+                let lblk = u32::try_from(file_pos / (block_size as u64))
+                    .map_err(|_| errno::ERR_OVERFLOW)?;
+                let in_blk = (file_pos % (block_size as u64)) as usize;
+                let chunk = (block_size - in_blk).min(src.len() - written);
 
-            let pblk = match self.map_logical_block(&inode, lblk)? {
-                Some(existing) => {
-                    if in_blk != 0 || chunk != block_size {
-                        self.read_block(existing, &mut blk_buf)?;
-                    }
-                    blk_buf[in_blk..in_blk + chunk]
-                        .copy_from_slice(&src[written..written + chunk]);
-                    self.write_block(existing, &blk_buf)?;
-                    existing
-                }
-                None => {
-                    let new_pblk = if prealloc_idx < prealloc_pool.len() {
-                        let b = prealloc_pool[prealloc_idx];
-                        prealloc_idx += 1;
-                        b
-                    } else {
-                        let rem_blocks = (src.len() - written).div_ceil(block_size).min(64);
-                        let mut missing_run = 1usize;
-                        while missing_run < rem_blocks {
-                            let next_lblk = match lblk.checked_add(missing_run as u32) {
-                                Some(v) => v,
-                                None => break,
-                            };
-                            if self.map_logical_block(&inode, next_lblk)?.is_some() {
-                                break;
-                            }
-                            missing_run += 1;
+                let pblk = match self.map_logical_block_state(&inode, lblk)? {
+                    BlockMapping::Mapped(existing) => {
+                        if in_blk != 0 || chunk != block_size {
+                            self.read_block(existing, &mut blk_buf)?;
                         }
-                        let hint = prev_pblk_hint.or_else(|| {
-                            if lblk > 0 {
-                                self.map_logical_block(&inode, lblk - 1)
-                                    .ok()
-                                    .flatten()
-                                    .map(|b| b + 1)
-                            } else {
-                                None
-                            }
-                        });
-                        prealloc_pool = self.alloc_blocks_batch(missing_run, hint)?;
-                        prealloc_idx = 1;
-                        prealloc_pool[0]
-                    };
-                    if in_blk != 0 || chunk != block_size {
-                        blk_buf.fill(0);
+                        blk_buf[in_blk..in_blk + chunk]
+                            .copy_from_slice(&src[written..written + chunk]);
+                        self.write_block(existing, &blk_buf)?;
+                        existing
                     }
-                    blk_buf[in_blk..in_blk + chunk]
-                        .copy_from_slice(&src[written..written + chunk]);
-                    self.write_block(new_pblk, &blk_buf)?;
-                    self.insert_extent_mapping(&mut inode, lblk, new_pblk)?;
-                    inode.blocks_lo = inode
-                        .blocks_lo
-                        .checked_add(sectors_per_block)
-                        .ok_or(errno::ERR_OVERFLOW)?;
-                    new_pblk
-                }
-            };
+                    BlockMapping::Unwritten(existing) => {
+                        if in_blk != 0 || chunk != block_size {
+                            blk_buf.fill(0);
+                        }
+                        blk_buf[in_blk..in_blk + chunk]
+                            .copy_from_slice(&src[written..written + chunk]);
+                        self.write_block(existing, &blk_buf)?;
+                        self.insert_extent_mapping(&mut inode, lblk, existing)?;
+                        existing
+                    }
+                    BlockMapping::Hole => {
+                        let new_pblk = if prealloc_idx < prealloc_pool.len() {
+                            let b = prealloc_pool[prealloc_idx];
+                            prealloc_idx += 1;
+                            b
+                        } else {
+                            let rem_blocks = (src.len() - written).div_ceil(block_size).min(64);
+                            let mut missing_run = 1usize;
+                            while missing_run < rem_blocks {
+                                let next_lblk = match lblk.checked_add(missing_run as u32) {
+                                    Some(v) => v,
+                                    None => break,
+                                };
+                                if !matches!(
+                                    self.map_logical_block_state(&inode, next_lblk)?,
+                                    BlockMapping::Hole
+                                ) {
+                                    break;
+                                }
+                                missing_run += 1;
+                            }
+                            // Reserve 2 blocks of headroom for potential extent tree promotion/splits
+                            // when batch pre-allocating so a batch does not starve extent metadata.
+                            if missing_run > 1 {
+                                let headroom_cap =
+                                    (self.sb.free_blocks_count as usize).saturating_sub(2).max(1);
+                                missing_run = missing_run.min(headroom_cap);
+                            }
+                            let hint = prev_pblk_hint.or_else(|| {
+                                if lblk > 0 {
+                                    match self.map_logical_block_state(&inode, lblk - 1).ok()? {
+                                        BlockMapping::Mapped(b) | BlockMapping::Unwritten(b) => {
+                                            Some(b + 1)
+                                        }
+                                        BlockMapping::Hole => None,
+                                    }
+                                } else {
+                                    None
+                                }
+                            });
+                            prealloc_pool = self.alloc_blocks_batch(missing_run, hint)?;
+                            prealloc_idx = 1;
+                            prealloc_pool[0]
+                        };
+                        if in_blk != 0 || chunk != block_size {
+                            blk_buf.fill(0);
+                        }
+                        blk_buf[in_blk..in_blk + chunk]
+                            .copy_from_slice(&src[written..written + chunk]);
+                        if let Err(e) = self.write_block(new_pblk, &blk_buf) {
+                            let _ = self.free_block(new_pblk);
+                            return Err(e);
+                        }
+                        if let Err(e) = self.insert_extent_mapping(&mut inode, lblk, new_pblk) {
+                            let _ = self.free_block(new_pblk);
+                            return Err(e);
+                        }
+                        inode.blocks_lo = inode
+                            .blocks_lo
+                            .checked_add(sectors_per_block)
+                            .ok_or(errno::ERR_OVERFLOW)?;
+                        new_pblk
+                    }
+                };
 
-            prev_pblk_hint = Some(pblk + 1);
-            written += chunk;
-        }
-        // Release any unused pre-allocated blocks if an earlier overwrite/error left extras.
+                prev_pblk_hint = Some(pblk + 1);
+                written += chunk;
+            }
+            Ok(())
+        })();
+
+        // Always release any unused pre-allocated blocks on both success and error paths.
         if prealloc_idx < prealloc_pool.len() {
             for &unused in &prealloc_pool[prealloc_idx..] {
                 let _ = self.free_block(unused);
             }
+        }
+
+        if let Err(e) = loop_res {
+            if written > 0 {
+                let committed_end = offset.saturating_add(written as u64);
+                if committed_end > inode.size() {
+                    inode.set_size(committed_end);
+                }
+                let _ = self.write_inode(ino, &inode);
+                let _ = self.blk.flush();
+            }
+            return Err(e);
         }
 
         if end > inode.size() {
@@ -343,6 +426,7 @@ impl<B: BlockDevice> Ext4Volume<B> {
     pub(super) fn write_superblock(&mut self) -> Result<(), i64> {
         let raw = self.sb.to_bytes();
         write_superblock_raw(&mut self.blk, &raw)?;
+        self.dirty = true;
         // Keep block cache coherent with the superblock's containing block (block 0 for 2K/4K,
         // block 1 for 1K blocks).
         let sb_block = self.sb.first_data_block as u64;
@@ -375,6 +459,7 @@ impl<B: BlockDevice> Ext4Volume<B> {
             return Err(errno::ERR_INVAL);
         }
         write_block_raw(&mut self.blk, block_size, pblk, src)?;
+        self.dirty = true;
         self.cache.put(pblk, src);
         Ok(())
     }

@@ -561,7 +561,12 @@ impl AudioRouter {
 
                 // Reuse or open a dedicated internal synth stream (owner_slot = usize::MAX).
                 let sid = match self.tone_stream_id {
-                    Some(id) => id,
+                    Some(id) => {
+                        let _ = self
+                            .mixer
+                            .control_stream(usize::MAX, id, None, None, Some(false));
+                        id
+                    }
                     None => match self.mixer.open_stream(
                         usize::MAX,
                         AudioStreamDir::Playback,
@@ -584,7 +589,11 @@ impl AudioRouter {
             }
 
             audio_op::LIST_STREAMS => {
-                let streams = self.mixer.list_streams();
+                let streams = if (channel_rights & audio_rights::MIXER_CTRL) != 0 {
+                    self.mixer.list_streams()
+                } else {
+                    self.mixer.list_streams_for_owner(owner_slot)
+                };
                 let mut buf = vec![0u8; slot_size];
                 let mut w = WireWriter::new(&mut buf);
                 let _ = w.write_u16(0);

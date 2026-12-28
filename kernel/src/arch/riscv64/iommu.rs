@@ -91,6 +91,7 @@ pub struct RiscvIommu {
     cq_phys: PhysAddr,
     fq_phys: PhysAddr,
     cqt: u32,
+    cq_faulted: bool,
     extended_dc: bool,
     pt_mode: u64,
     pt_levels: usize,
@@ -183,18 +184,83 @@ impl RiscvIommu {
         false
     }
 
-    fn push_cmd(&mut self, dw0: u64, dw1: u64) {
-        let mask = CQ_ENTRIES - 1;
-        let next_tail = (self.cqt + 1) & mask;
+    /// Attempts spec-compliant RISC-V IOMMU Command Queue error recovery by disabling the CQ,
+    /// clearing latched RW1C error bits in `CQCSR`, resetting `CQH`/`CQT` to 0, and re-enabling.
+    fn recover_cq_error(&mut self) -> bool {
+        let cqcsr = self.read32(REG_CQCSR);
+        if (cqcsr & CQCSR_ERR_MASK) == 0 {
+            return true;
+        }
 
+        // Disable CQ and wait for hardware `cqon == 0`.
+        self.write32(REG_CQCSR, cqcsr & !QCSR_EN);
+        let mut stopped = false;
         for _ in 0..POLL_MAX_SPINS {
-            if (self.read32(REG_CQCSR) & CQCSR_ERR_MASK) != 0 {
-                return;
-            }
-            if self.read32(REG_CQH) != next_tail {
+            if (self.read32(REG_CQCSR) & QCSR_ON) == 0 {
+                stopped = true;
                 break;
             }
             spin_loop();
+        }
+        if !stopped {
+            self.cq_faulted = true;
+            return false;
+        }
+
+        // Clear RW1C error bits and reset queue indices.
+        self.write32(REG_CQCSR, cqcsr & CQCSR_ERR_MASK);
+        self.write32(REG_CQH, 0);
+        self.write32(REG_CQT, 0);
+        self.cqt = 0;
+        fence_rw();
+
+        // Re-enable CQ and wait for hardware `cqon == 1`.
+        self.write32(REG_CQCSR, QCSR_EN);
+        for _ in 0..POLL_MAX_SPINS {
+            let st = self.read32(REG_CQCSR);
+            if (st & CQCSR_ERR_MASK) != 0 {
+                self.cq_faulted = true;
+                return false;
+            }
+            if (st & QCSR_ON) != 0 {
+                return true;
+            }
+            spin_loop();
+        }
+        self.cq_faulted = true;
+        false
+    }
+
+    fn push_cmd(&mut self, dw0: u64, dw1: u64) -> Result<(), i64> {
+        if self.cq_faulted {
+            return Err(errno::ERR_BUSY);
+        }
+
+        if (self.read32(REG_CQCSR) & CQCSR_ERR_MASK) != 0 && !self.recover_cq_error() {
+            return Err(errno::ERR_BUSY);
+        }
+
+        let mask = CQ_ENTRIES - 1;
+        let next_tail = (self.cqt + 1) & mask;
+
+        let mut has_space = false;
+        for _ in 0..POLL_MAX_SPINS {
+            if (self.read32(REG_CQCSR) & CQCSR_ERR_MASK) != 0 {
+                let _ = self.recover_cq_error();
+                return Err(errno::ERR_BUSY);
+            }
+            if (self.read32(REG_CQH) & mask) != next_tail {
+                has_space = true;
+                break;
+            }
+            spin_loop();
+        }
+
+        if !has_space {
+            // Queue remained full after bounded wait: DO NOT write the slot or advance CQT
+            // (writing REG_CQT == REG_CQH would collapse a full queue into an empty one!).
+            self.cq_faulted = true;
+            return Err(errno::ERR_TIMEOUT);
         }
 
         let cq_ptr = frame::phys_to_virt(self.cq_phys) as *mut u64;
@@ -207,20 +273,25 @@ impl RiscvIommu {
 
         self.cqt = next_tail;
         self.write32(REG_CQT, self.cqt);
+        Ok(())
     }
 
-    fn iofence_sync(&mut self) {
+    fn iofence_sync(&mut self) -> Result<(), i64> {
         // IOFENCE.C with PR=1 (bit 12), PW=1 (bit 13).
-        self.push_cmd(CMD_IOFENCE_C | (1u64 << 12) | (1u64 << 13), 0);
+        self.push_cmd(CMD_IOFENCE_C | (1u64 << 12) | (1u64 << 13), 0)?;
+        let mask = CQ_ENTRIES - 1;
         for _ in 0..POLL_MAX_SPINS {
             if (self.read32(REG_CQCSR) & CQCSR_ERR_MASK) != 0 {
-                break;
+                let _ = self.recover_cq_error();
+                return Err(errno::ERR_BUSY);
             }
-            if self.read32(REG_CQH) == self.cqt {
-                break;
+            if (self.read32(REG_CQH) & mask) == self.cqt {
+                return Ok(());
             }
             spin_loop();
         }
+        self.cq_faulted = true;
+        Err(errno::ERR_TIMEOUT)
     }
 
     /// Splits a 16-bit PCIe requester_id into `(ddi1, ddi0)` for 2LVL DDT.
@@ -302,6 +373,7 @@ impl RiscvIommu {
             cq_phys,
             fq_phys,
             cqt: 0,
+            cq_faulted: false,
             extended_dc,
             pt_mode,
             pt_levels,
@@ -367,9 +439,9 @@ impl RiscvIommu {
         }
 
         // 6. Flush any cached DDT / IOATC entries.
-        iommu.push_cmd(CMD_IODIR_INVAL_DDT, 0);
-        iommu.push_cmd(CMD_IOTINVAL_VMA, 0);
-        iommu.iofence_sync();
+        iommu.push_cmd(CMD_IODIR_INVAL_DDT, 0).ok()?;
+        iommu.push_cmd(CMD_IOTINVAL_VMA, 0).ok()?;
+        iommu.iofence_sync().ok()?;
 
         Some(iommu)
     }
@@ -470,6 +542,7 @@ impl RiscvIommu {
             return;
         };
 
+        let mut synced = true;
         if let Some(rid) = dom.attached_rid {
             if let Some((ddi1, ddi0)) = self.ddt_indices(rid) {
                 let ddte = KernelPtMem.read_entry(self.ddt_root.0, ddi1);
@@ -485,8 +558,9 @@ impl RiscvIommu {
                         dc.add(0).write_volatile(0);
                     }
                     fence_rw();
-                    self.push_cmd(inval_ddt, 0);
-                    self.iofence_sync();
+                    if self.push_cmd(inval_ddt, 0).is_err() || self.iofence_sync().is_err() {
+                        synced = false;
+                    }
 
                     unsafe {
                         for w in 1..dc_words {
@@ -494,36 +568,63 @@ impl RiscvIommu {
                         }
                     }
                     fence_rw();
-                    self.push_cmd(inval_ddt, 0);
+                    if self.push_cmd(inval_ddt, 0).is_err() {
+                        synced = false;
+                    }
                 }
             }
         }
 
         let inval_vma =
             CMD_IOTINVAL_VMA | (1u64 << 32) | (((domain_id as u64) & 0xF_FFFF) << 12);
-        self.push_cmd(inval_vma, 0);
-        self.iofence_sync();
+        if self.push_cmd(inval_vma, 0).is_err() || self.iofence_sync().is_err() {
+            synced = false;
+        }
         let _ = self.drain_fault_queue();
 
-        if !dom.root_pt.is_null() {
-            pt_walk::free_tables_range::<RiscvIommuPtConfig, _>(
-                &mut KernelPtMem,
-                dom.root_pt.0,
-                self.pt_levels,
-                0,
-                512,
+        // Only reclaim Sv39/Sv48 page-table frames if hardware DDT/IOATC invalidation completed.
+        if synced {
+            if !dom.root_pt.is_null() {
+                pt_walk::free_tables_range::<RiscvIommuPtConfig, _>(
+                    &mut KernelPtMem,
+                    dom.root_pt.0,
+                    self.pt_levels,
+                    0,
+                    512,
+                );
+            }
+        } else {
+            crate::kbootln!(
+                "[riom] cq fault during free_domain(dom={}); retaining page-table frames",
+                domain_id
             );
         }
     }
 
     /// Attaches PCIe device `requester_id` to `domain_id` by programming its 2LVL DDT Device Context.
     pub fn attach_device(&mut self, domain_id: u32, requester_id: u16) -> Result<(), i64> {
+        if self.cq_faulted {
+            return Err(errno::ERR_BUSY);
+        }
+        // Enforce strict 1:1 device-to-domain ownership: reject if `requester_id` is already
+        // attached to any active domain or if `domain_id` already owns a device.
+        if self
+            .domains
+            .iter()
+            .flatten()
+            .any(|d| d.attached_rid == Some(requester_id))
+        {
+            return Err(errno::ERR_BUSY);
+        }
         let slot = self
             .domains
             .iter()
             .position(|d| d.is_some_and(|dom| dom.id == domain_id))
             .ok_or(errno::ERR_INVAL)?;
         let dom = self.domains[slot].unwrap();
+        if dom.attached_rid.is_some() {
+            return Err(errno::ERR_BUSY);
+        }
         let (ddi1, ddi0) = self.ddt_indices(requester_id).ok_or(errno::ERR_INVAL)?;
         let leaf_pa = self.ensure_ddt_leaf(ddi1)?;
 
@@ -539,8 +640,8 @@ impl RiscvIommu {
             dc.add(0).write_volatile(0);
         }
         fence_rw();
-        self.push_cmd(inval_ddt, 0);
-        self.iofence_sync();
+        self.push_cmd(inval_ddt, 0)?;
+        self.iofence_sync()?;
 
         unsafe {
             // Write iohgatp=0 (Bare), ta (PSCID), fsc (IOSATP), then publish tc=V.
@@ -565,9 +666,9 @@ impl RiscvIommu {
         // Invalidate DDT cache for this device_id + IOATC for domain PSCID, then fence.
         let inval_vma =
             CMD_IOTINVAL_VMA | (1u64 << 32) | (((domain_id as u64) & 0xF_FFFF) << 12);
-        self.push_cmd(inval_ddt, 0);
-        self.push_cmd(inval_vma, 0);
-        self.iofence_sync();
+        self.push_cmd(inval_ddt, 0)?;
+        self.push_cmd(inval_vma, 0)?;
+        self.iofence_sync()?;
         Ok(())
     }
 
@@ -579,6 +680,9 @@ impl RiscvIommu {
         phys: u64,
         writable: bool,
     ) -> Result<(), i64> {
+        if self.cq_faulted {
+            return Err(errno::ERR_BUSY);
+        }
         if iova >= self.iova_limit()
             || (iova & PAGE_OFFSET_MASK) != 0
             || (phys & PAGE_OFFSET_MASK) != 0
@@ -633,8 +737,13 @@ impl RiscvIommu {
     pub fn sync_iotlb(&mut self, domain_id: u32) {
         let inval_vma =
             CMD_IOTINVAL_VMA | (1u64 << 32) | (((domain_id as u64) & 0xF_FFFF) << 12);
-        self.push_cmd(inval_vma, 0);
-        self.iofence_sync();
+        if self.push_cmd(inval_vma, 0).is_err() || self.iofence_sync().is_err() {
+            self.cq_faulted = true;
+            crate::kbootln!(
+                "[riom] cq fault/timeout during sync_iotlb(dom={})",
+                domain_id
+            );
+        }
         let _ = self.drain_fault_queue();
     }
 

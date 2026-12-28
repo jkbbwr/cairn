@@ -18,7 +18,7 @@ use cairn::lifecycle;
 use cairn::prelude::*;
 use cairn::std::{env, io, net, random, store};
 use cairn::task::{self, AsyncTcpStream, Either};
-use cairn_crypto::ct_eq;
+use cairn_crypto::{ct_eq, zeroize_bytes};
 use cairn_ssh::wire::disconnect;
 use cairn_ssh::{
     ClientAuth, HostKey, HostKeyPolicy, SshClient, SshClientConfig, SshClientEvent, SshError,
@@ -251,9 +251,13 @@ fn parse_identity_seed(raw: &[u8]) -> Option<[u8; 32]> {
 /// fresh key into `ssh.id_ed25519` if no explicit `-i` object was requested.
 fn load_identity_key(obj_name: &str, explicit: bool) -> cairn::Result<HostKey> {
     match store::get(obj_name) {
-        Ok(bytes) => {
-            if let Some(seed) = parse_identity_seed(&bytes) {
-                return Ok(HostKey::from_seed(seed));
+        Ok(mut bytes) => {
+            let parsed = parse_identity_seed(&bytes);
+            zeroize_bytes(&mut bytes);
+            if let Some(mut seed) = parsed {
+                let key = HostKey::from_seed(seed);
+                zeroize_bytes(&mut seed);
+                return Ok(key);
             }
             return Err(Error::exit_with(
                 255,
@@ -279,6 +283,7 @@ fn load_identity_key(obj_name: &str, explicit: bool) -> cairn::Result<HostKey> {
         let _ = store::tag(obj_name, "owner", Some(KNOWN_HOSTS_OWNER));
         let _ = store::tag(obj_name, "kind", Some("secret"));
     }
+    zeroize_bytes(&mut seed);
     eprintln!(
         "ssh: generated new Ed25519 identity '{obj_name}' ({})",
         key.fingerprint_sha256()
@@ -318,16 +323,19 @@ fn save_known_hosts(text: &str) {
     }
 }
 
-fn find_known_host(known_hosts: &str, spec: &str) -> Option<[u8; 32]> {
+fn find_known_hosts(known_hosts: &str, spec: &str) -> Vec<[u8; 32]> {
+    let mut matches = Vec::new();
     for raw_line in known_hosts.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let mut parts = line.split_whitespace();
-        let hosts = parts.next()?;
-        let key_type = parts.next()?;
-        let b64 = parts.next()?;
+        let (Some(hosts), Some(key_type), Some(b64)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
         if key_type != "ssh-ed25519" {
             continue;
         }
@@ -337,10 +345,10 @@ fn find_known_host(known_hosts: &str, spec: &str) -> Option<[u8; 32]> {
         if let Ok(blob) = base64_decode(b64)
             && let Ok(pk) = decode_ed25519_pubkey_blob(&blob)
         {
-            return Some(pk);
+            matches.push(pk);
         }
     }
-    None
+    matches
 }
 
 fn build_host_key_policy(host: &str, port: u16, insecure_skip: bool) -> HostKeyPolicy {
@@ -350,8 +358,9 @@ fn build_host_key_policy(host: &str, port: u16, insecure_skip: bool) -> HostKeyP
     let spec = host_spec(host, port);
     HostKeyPolicy::TofuCallback(Box::new(move |server_pk: &[u8; 32]| {
         let known = load_known_hosts();
-        if let Some(expected_pk) = find_known_host(&known, &spec) {
-            if ct_eq(&expected_pk, server_pk) {
+        let expected_keys = find_known_hosts(&known, &spec);
+        if !expected_keys.is_empty() {
+            if expected_keys.iter().any(|k| ct_eq(k, server_pk)) {
                 return true;
             }
             eprintln!("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
@@ -362,7 +371,7 @@ fn build_host_key_policy(host: &str, port: u16, insecure_skip: bool) -> HostKeyP
             );
             eprintln!(
                 "  expected: {}",
-                ed25519_fingerprint_sha256(&expected_pk)
+                ed25519_fingerprint_sha256(&expected_keys[0])
             );
             eprintln!(
                 "  received: {}",
@@ -689,6 +698,7 @@ fn main() -> cairn::Result<()> {
 
     let config = SshClientConfig::new(opts.username, ClientAuth::PublicKey(identity), host_policy);
     let client = SshClient::new(config, entropy);
+    zeroize_bytes(&mut entropy);
 
     let allocate_pty = opts.force_pty || (opts.command.is_none() && !opts.disable_pty);
     let interactive_stdin = opts.command.is_none() || opts.force_pty || env::is_interactive();

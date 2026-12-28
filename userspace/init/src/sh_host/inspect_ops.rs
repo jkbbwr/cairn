@@ -85,10 +85,14 @@ impl InitShellHost {
 
         let mut out = Vec::with_capacity(snapshot.len());
         for (alias, cap_id, domain_id, trust_tier) in snapshot {
-            let ud_ins = self.alloc_ud();
-            let state = match self.submit(sqe_inspect_domain(cap_id, ud_ins)) {
-                Ok(cqe) => cqe.result,
-                Err(_) => domain_state::EXITED,
+            let state = if cap_id == CapId::INVALID {
+                domain_state::EXITED
+            } else {
+                let ud_ins = self.alloc_ud();
+                match self.submit(sqe_inspect_domain(cap_id, ud_ins)) {
+                    Ok(cqe) => cqe.result,
+                    Err(_) => domain_state::EXITED,
+                }
             };
 
             let mut ring_enters = 0u64;
@@ -99,20 +103,22 @@ impl InitShellHost {
             let mut quota_limit = 0u64;
             let mut tap_active = false;
 
-            let ud_tel = self.alloc_ud();
-            if self
-                .submit(sqe_telemetry_map(cap_id, SHELL_TELEMETRY_SCRATCH_VA, ud_tel))
-                .is_ok()
-            {
-                let telem = unsafe { &*(SHELL_TELEMETRY_SCRATCH_VA as *const DomainTelemetry) };
-                ring_enters = telem.ring_enters.load(Ordering::Acquire);
-                sqes_processed = telem.sqes_processed.load(Ordering::Acquire);
-                faults_inline = telem.page_faults_inline.load(Ordering::Acquire);
-                faults_pager = telem.page_faults_pager.load(Ordering::Acquire);
-                quota_used = telem.quota_used_bytes.load(Ordering::Acquire);
-                quota_limit = telem.quota_limit_bytes.load(Ordering::Acquire);
-                tap_active = telem.tap_active.load(Ordering::Acquire) != 0;
-                self.unmap_self_page(SHELL_TELEMETRY_SCRATCH_VA);
+            if cap_id != CapId::INVALID {
+                let ud_tel = self.alloc_ud();
+                if self
+                    .submit(sqe_telemetry_map(cap_id, SHELL_TELEMETRY_SCRATCH_VA, ud_tel))
+                    .is_ok()
+                {
+                    let telem = unsafe { &*(SHELL_TELEMETRY_SCRATCH_VA as *const DomainTelemetry) };
+                    ring_enters = telem.ring_enters.load(Ordering::Acquire);
+                    sqes_processed = telem.sqes_processed.load(Ordering::Acquire);
+                    faults_inline = telem.page_faults_inline.load(Ordering::Acquire);
+                    faults_pager = telem.page_faults_pager.load(Ordering::Acquire);
+                    quota_used = telem.quota_used_bytes.load(Ordering::Acquire);
+                    quota_limit = telem.quota_limit_bytes.load(Ordering::Acquire);
+                    tap_active = telem.tap_active.load(Ordering::Acquire) != 0;
+                    self.unmap_self_page(SHELL_TELEMETRY_SCRATCH_VA);
+                }
             }
 
             out.push(ShellDomainEntry {

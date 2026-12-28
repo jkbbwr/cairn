@@ -272,17 +272,19 @@ pub fn checksum_add(acc: u32, data: &[u8]) -> u32 {
         let (next, carry) = sum.overflowing_add(w);
         sum = next.wrapping_add(carry as u64);
     }
-    // Fold 64-bit sum into 32 bits before processing the <8-byte tail.
+    // Fold 64-bit sum into <= 32 bits before accumulating the <8-byte tail in u64,
+    // then fold carries again so no 32-bit wraparound can drop a carry bit.
     sum = (sum & 0xFFFF_FFFF) + (sum >> 32);
-    let mut acc32 = ((sum & 0xFFFF_FFFF) + (sum >> 32)) as u32;
+    sum = (sum & 0xFFFF_FFFF) + (sum >> 32);
     let (chunks2, rem2) = rem8.as_chunks::<2>();
     for &[hi, lo] in chunks2 {
-        acc32 = acc32.wrapping_add(u16::from_be_bytes([hi, lo]) as u32);
+        sum += u16::from_be_bytes([hi, lo]) as u64;
     }
     if let [last] = rem2 {
-        acc32 = acc32.wrapping_add((*last as u32) << 8);
+        sum += (*last as u64) << 8;
     }
-    acc32
+    sum = (sum & 0xFFFF_FFFF) + (sum >> 32);
+    ((sum & 0xFFFF_FFFF) + (sum >> 32)) as u32
 }
 
 /// Folds carry bits and returns the one's-complement 16-bit checksum (RFC 1071).

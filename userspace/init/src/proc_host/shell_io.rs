@@ -16,13 +16,15 @@ use cairn_svc::fs::FsServiceClient;
 use cairn_svc::log_svc::{AuditKind, LogServiceClient};
 use cairn_svc::pty::PtyClient;
 use cairn_svc::store_svc::{
-    StoreServiceClient, decode_kv_pair, decode_obj_record_header, decode_snap_record,
+    DEFAULT_IO_SLAB_OFFSET, STORE_MAX_STAGED_PUT_BYTES, STORE_REQ_SLOT_IDX, StoreServiceClient,
+    decode_kv_pair, decode_obj_record_header, decode_snap_record, encode_put_begin_req,
+    store_svc_op,
 };
 use cairn_svc::{NetServiceClient, TtyServiceClient, WireReader};
 use cairn_test::{
-    CapId, Console, DomainTelemetry, PAGE_SIZE, SlabView, SystemRing, domain_state, enter_flags,
-    errno, ring_enter, sqe_cap_revoke, sqe_console_read_inline, sqe_flags, sqe_inspect_domain,
-    sqe_sys_info, sqe_telemetry_map, sys_info_query,
+    CapId, Console, DomainTelemetry, PAGE_SIZE, SlabView, Sqe, SystemRing, domain_state,
+    enter_flags, errno, ring_enter, sqe_cap_revoke, sqe_console_read_inline, sqe_flags,
+    sqe_inspect_domain, sqe_sys_info, sqe_telemetry_map, sys_info_query,
 };
 
 use super::io_trait::{
@@ -31,7 +33,10 @@ use super::io_trait::{
 };
 use super::sub_io::spawn_nested_child;
 use crate::sh_host::current_crash_arch;
-use crate::sh_host::storage_ops::is_fs_svc_mount_path;
+use crate::sh_host::storage_ops::{
+    is_forbidden_user_store_tag, is_fs_svc_mount_path, is_protected_system_store_object,
+    is_system_owned_in_embedded_store, is_system_owned_in_store_svc,
+};
 use crate::supervisor::{
     TrackedDomain, ensure_blk_opt, ensure_ext4_opt, ensure_net_opt, ensure_store_opt,
     strip_ext4_prefix,
@@ -44,6 +49,27 @@ const STORE_SVC_META_BUF_CAP: usize = 2 * 1024 * 1024;
 const STORE_SVC_GET_BUF_CAP: usize = 128 * 1024 * 1024;
 /// Upper bound on TCP receive poll iterations to prevent runaway stalls.
 const MAX_TCP_RECV_POLLS: u32 = 200_000;
+/// Maximum bytes buffered in `init`'s heap before promoting a multi-chunk `STORE_PUT` to
+/// streaming `store-svc` `PUT_BEGIN`/`PUT_CHUNK`/`PUT_COMMIT` (prevents `SELF_QUOTA` OOM).
+const PENDING_STORE_PUT_STREAM_THRESHOLD: usize = 64 * 1024;
+/// Hard size cap (2 MiB) for embedded-store buffered `STORE_PUT` when `store-svc` is absent.
+const MAX_EMBEDDED_STORE_PUT_BYTES: usize = 2 * 1024 * 1024;
+/// Hard per-object upload ceiling (16 MiB) for untrusted `User`-tier `STORE_PUT` streams.
+const MAX_USER_STORE_PUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Multi-chunk `proc_op::STORE_PUT` state, bounded in `init`'s heap and streamed to
+/// `store-svc` once above [`PENDING_STORE_PUT_STREAM_THRESHOLD`].
+pub(crate) enum PendingStorePut {
+    Buffered {
+        name: String,
+        buf: Vec<u8>,
+    },
+    Staged {
+        name: String,
+        stage_id: u64,
+        offset: usize,
+    },
+}
 
 fn store_svc_get_all(
     svc: &mut StoreServiceClient,
@@ -52,6 +78,117 @@ fn store_svc_get_all(
     max_bytes: usize,
 ) -> Result<Vec<u8>, i64> {
     svc.get_vec(sys, name, max_bytes)
+}
+
+fn store_svc_put_begin(
+    svc: &mut StoreServiceClient,
+    sys: &mut SystemRing,
+    name: &str,
+    tags: &[(&str, &str)],
+) -> Result<u64, i64> {
+    let slot_size = svc.rpc().slab().slot_size();
+    let req_len = {
+        let dst = svc
+            .rpc_mut()
+            .slab_mut()
+            .slot_slice_mut(STORE_REQ_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, slot_size)
+            .ok_or(errno::ERR_INVAL)?;
+        encode_put_begin_req(dst, name, tags).ok_or(errno::ERR_OVERFLOW)?
+    };
+    let ud = svc.rpc_mut().next_user_data();
+    let sqe = svc.rpc().slab_sqe(
+        store_svc_op::PUT_BEGIN,
+        ud,
+        STORE_REQ_SLOT_IDX,
+        DEFAULT_IO_SLAB_OFFSET,
+        req_len as u32,
+        [0, 0, 0, 0],
+    );
+    let cqe = svc.rpc_mut().submit_sqe(sys, sqe)?;
+    if cqe.result < 0 {
+        Err(cqe.result)
+    } else {
+        Ok(cqe.result as u64)
+    }
+}
+
+fn store_svc_put_chunk(
+    svc: &mut StoreServiceClient,
+    sys: &mut SystemRing,
+    stage_id: u64,
+    mut offset: usize,
+    data: &[u8],
+) -> Result<usize, i64> {
+    let slot_cap = svc.rpc().slab().slot_size() as usize;
+    if slot_cap == 0 {
+        return Err(errno::ERR_INVAL);
+    }
+    for chunk in data.chunks(slot_cap) {
+        if !svc
+            .rpc_mut()
+            .slab_mut()
+            .write_from(STORE_REQ_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, chunk)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = svc.rpc_mut().next_user_data();
+        let sqe = svc.rpc().slab_sqe(
+            store_svc_op::PUT_CHUNK,
+            ud,
+            STORE_REQ_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            chunk.len() as u32,
+            [stage_id, offset as u64, 0, 0],
+        );
+        let cqe = svc.rpc_mut().submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        offset = offset.saturating_add(chunk.len());
+    }
+    Ok(offset)
+}
+
+fn store_svc_put_commit(
+    svc: &mut StoreServiceClient,
+    sys: &mut SystemRing,
+    stage_id: u64,
+) -> Result<u64, i64> {
+    let ud = svc.rpc_mut().next_user_data();
+    let sqe = Sqe {
+        opcode: store_svc_op::PUT_COMMIT,
+        user_data: ud,
+        args: [stage_id, 0, 0, 0],
+        ..Sqe::default()
+    };
+    let cqe = svc.rpc_mut().submit_sqe(sys, sqe)?;
+    if cqe.result < 0 {
+        Err(cqe.result)
+    } else {
+        Ok(cqe.result as u64)
+    }
+}
+
+fn store_svc_append_chunked(
+    svc: &mut StoreServiceClient,
+    sys: &mut SystemRing,
+    name: &str,
+    data: &[u8],
+) -> Result<(), i64> {
+    let slot_cap = svc.rpc().slab().slot_size() as usize;
+    // Wire overhead of `encode_append_req`: 2-byte name len + name + 2-byte data len.
+    let overhead = name.len().saturating_add(4);
+    if slot_cap <= overhead {
+        return Err(errno::ERR_OVERFLOW);
+    }
+    let max_chunk = slot_cap - overhead;
+    if data.is_empty() {
+        return svc.append(sys, name, &[]);
+    }
+    for piece in data.chunks(max_chunk) {
+        svc.append(sys, name, piece)?;
+    }
+    Ok(())
 }
 
 pub(crate) struct ShellProcIo<'a> {
@@ -77,7 +214,70 @@ pub(crate) struct ShellProcIo<'a> {
     pub(crate) tracked: &'a mut Vec<TrackedDomain>,
     pub(crate) allow_sys_ops: bool,
     pub(crate) capture_stdout: Option<&'a mut String>,
-    pub(crate) pending_store_put: Option<(String, Vec<u8>)>,
+    pub(crate) pending_store_put: Option<PendingStorePut>,
+}
+
+impl ShellProcIo<'_> {
+    #[inline]
+    fn default_put_tags(&self) -> &'static [(&'static str, &'static str)] {
+        if self.allow_sys_ops {
+            &[]
+        } else if self.prog_name == "stone" {
+            &[("owner", "stone")]
+        } else {
+            &[("owner", "user")]
+        }
+    }
+
+    #[inline]
+    fn max_store_put_bytes(&self) -> usize {
+        if self.allow_sys_ops {
+            STORE_MAX_STAGED_PUT_BYTES
+        } else {
+            MAX_USER_STORE_PUT_BYTES
+        }
+    }
+
+    fn check_user_store_write_target(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+    ) -> Result<(), i64> {
+        if self.allow_sys_ops {
+            return Ok(());
+        }
+        if is_protected_system_store_object(name) {
+            return Err(errno::ERR_PERM);
+        }
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            if is_system_owned_in_store_svc(svc, sys, name) {
+                return Err(errno::ERR_PERM);
+            }
+            return Ok(());
+        }
+        if let Some(store) = self.store.as_ref()
+            && is_system_owned_in_embedded_store(store, name)
+        {
+            return Err(errno::ERR_PERM);
+        }
+        Ok(())
+    }
+
+    fn store_put_immediate(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        name: &str,
+        data: &[u8],
+    ) -> Result<(), i64> {
+        let tags = self.default_put_tags();
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            return svc.put(sys, name, tags, data).map(|_| ());
+        }
+        ensure_store_opt(self.store, sys, next_ud)?;
+        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
+        store.put_named(name, tags, data).map(|_| ())
+    }
 }
 
 impl ProcIo for ShellProcIo<'_> {
@@ -298,10 +498,21 @@ impl ProcIo for ShellProcIo<'_> {
         sys: &mut SystemRing,
         next_ud: &mut u64,
     ) -> Result<(), i64> {
-        let Some((name, data)) = self.pending_store_put.take() else {
+        let Some(pending) = self.pending_store_put.take() else {
             return Ok(());
         };
-        self.store_put(sys, next_ud, &name, &data)
+        match pending {
+            PendingStorePut::Buffered { name, buf } => {
+                self.store_put_immediate(sys, next_ud, &name, &buf)
+            }
+            PendingStorePut::Staged { stage_id, .. } => {
+                if let Some((svc, _, _)) = self.store_svc.as_mut() {
+                    store_svc_put_commit(svc, sys, stage_id).map(|_| ())
+                } else {
+                    Err(errno::ERR_INVAL)
+                }
+            }
+        }
     }
 
     fn store_put(
@@ -312,12 +523,11 @@ impl ProcIo for ShellProcIo<'_> {
         data: &[u8],
     ) -> Result<(), i64> {
         self.flush_pending_store_put(sys, next_ud)?;
-        if let Some((svc, _, _)) = self.store_svc.as_mut() {
-            return svc.put(sys, name, &[], data).map(|_| ());
+        self.check_user_store_write_target(sys, name)?;
+        if data.len() > self.max_store_put_bytes() {
+            return Err(errno::ERR_OVERFLOW);
         }
-        ensure_store_opt(self.store, sys, next_ud)?;
-        let store = self.store.as_mut().ok_or(errno::ERR_INVAL)?;
-        store.put_named(name, &[], data).map(|_| ())
+        self.store_put_immediate(sys, next_ud, name, data)
     }
 
     fn store_put_chunk(
@@ -328,32 +538,115 @@ impl ProcIo for ShellProcIo<'_> {
         data: &[u8],
         append: bool,
     ) -> Result<(), i64> {
+        self.check_user_store_write_target(sys, name)?;
+        let max_total = self.max_store_put_bytes();
+        let tags = self.default_put_tags();
+
         if !append {
             self.flush_pending_store_put(sys, next_ud)?;
+            if data.len() > max_total {
+                return Err(errno::ERR_OVERFLOW);
+            }
             if data.len() >= PAGE_SIZE {
-                self.pending_store_put = Some((String::from(name), data.to_vec()));
+                if self.store_svc.is_some() && data.len() > PENDING_STORE_PUT_STREAM_THRESHOLD {
+                    let (svc, _, _) = self.store_svc.as_mut().expect("store_svc checked");
+                    let stage_id = store_svc_put_begin(svc, sys, name, tags)?;
+                    let offset = store_svc_put_chunk(svc, sys, stage_id, 0, data)?;
+                    self.pending_store_put = Some(PendingStorePut::Staged {
+                        name: String::from(name),
+                        stage_id,
+                        offset,
+                    });
+                    return Ok(());
+                }
+                if self.store_svc.is_none() && data.len() > MAX_EMBEDDED_STORE_PUT_BYTES {
+                    return Err(errno::ERR_OVERFLOW);
+                }
+                self.pending_store_put = Some(PendingStorePut::Buffered {
+                    name: String::from(name),
+                    buf: data.to_vec(),
+                });
                 return Ok(());
             }
-            return self.store_put(sys, next_ud, name, data);
+            return self.store_put_immediate(sys, next_ud, name, data);
         }
 
-        if let Some((pending_name, pending_buf)) = self.pending_store_put.as_mut()
-            && pending_name == name
-        {
-            pending_buf.extend_from_slice(data);
-            if data.len() < PAGE_SIZE {
-                return self.flush_pending_store_put(sys, next_ud);
+        match self.pending_store_put.take() {
+            Some(PendingStorePut::Buffered {
+                name: pending_name,
+                mut buf,
+            }) if pending_name == name => {
+                let new_len = buf.len().saturating_add(data.len());
+                if new_len > max_total {
+                    return Err(errno::ERR_OVERFLOW);
+                }
+                if self.store_svc.is_some() && new_len > PENDING_STORE_PUT_STREAM_THRESHOLD {
+                    let (svc, _, _) = self.store_svc.as_mut().expect("store_svc checked");
+                    let stage_id = store_svc_put_begin(svc, sys, &pending_name, tags)?;
+                    let off1 = store_svc_put_chunk(svc, sys, stage_id, 0, &buf)?;
+                    drop(buf);
+                    let off2 = store_svc_put_chunk(svc, sys, stage_id, off1, data)?;
+                    if data.len() < PAGE_SIZE {
+                        return store_svc_put_commit(svc, sys, stage_id).map(|_| ());
+                    }
+                    self.pending_store_put = Some(PendingStorePut::Staged {
+                        name: pending_name,
+                        stage_id,
+                        offset: off2,
+                    });
+                    return Ok(());
+                }
+                if self.store_svc.is_none() && new_len > MAX_EMBEDDED_STORE_PUT_BYTES {
+                    return Err(errno::ERR_OVERFLOW);
+                }
+                buf.extend_from_slice(data);
+                if data.len() < PAGE_SIZE {
+                    return self.store_put_immediate(sys, next_ud, &pending_name, &buf);
+                }
+                self.pending_store_put = Some(PendingStorePut::Buffered {
+                    name: pending_name,
+                    buf,
+                });
+                return Ok(());
             }
-            return Ok(());
+            Some(PendingStorePut::Staged {
+                name: pending_name,
+                stage_id,
+                offset,
+            }) if pending_name == name => {
+                let new_offset = offset.saturating_add(data.len());
+                if new_offset > max_total {
+                    return Err(errno::ERR_OVERFLOW);
+                }
+                let Some((svc, _, _)) = self.store_svc.as_mut() else {
+                    return Err(errno::ERR_INVAL);
+                };
+                let updated_offset = store_svc_put_chunk(svc, sys, stage_id, offset, data)?;
+                if data.len() < PAGE_SIZE {
+                    return store_svc_put_commit(svc, sys, stage_id).map(|_| ());
+                }
+                self.pending_store_put = Some(PendingStorePut::Staged {
+                    name: pending_name,
+                    stage_id,
+                    offset: updated_offset,
+                });
+                return Ok(());
+            }
+            other => {
+                self.pending_store_put = other;
+            }
         }
 
         self.flush_pending_store_put(sys, next_ud)?;
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
-            return svc.append(sys, name, data);
+            return store_svc_append_chunked(svc, sys, name, data);
         }
         let mut cur = self.store_get(sys, next_ud, name).unwrap_or_default();
+        if cur.len().saturating_add(data.len()) > MAX_EMBEDDED_STORE_PUT_BYTES {
+            return Err(errno::ERR_OVERFLOW);
+        }
         cur.extend_from_slice(data);
-        self.store_put(sys, next_ud, name, &cur)
+        self.store_put_immediate(sys, next_ud, name, &cur)
     }
 
     fn store_query(
@@ -418,6 +711,12 @@ impl ProcIo for ShellProcIo<'_> {
         value: Option<&str>,
     ) -> Result<(), i64> {
         self.flush_pending_store_put(sys, next_ud)?;
+        self.check_user_store_write_target(sys, name)?;
+        if !self.allow_sys_ops
+            && is_forbidden_user_store_tag(key, value, self.prog_name == "stone")
+        {
+            return Err(errno::ERR_PERM);
+        }
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
             let mut resp = [0u8; 512];
             return match value {
@@ -469,6 +768,7 @@ impl ProcIo for ShellProcIo<'_> {
         name: &str,
     ) -> Result<(), i64> {
         self.flush_pending_store_put(sys, next_ud)?;
+        self.check_user_store_write_target(sys, name)?;
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
             return svc.seal(sys, name);
         }
@@ -485,6 +785,7 @@ impl ProcIo for ShellProcIo<'_> {
         name: &str,
     ) -> Result<(), i64> {
         self.flush_pending_store_put(sys, next_ud)?;
+        self.check_user_store_write_target(sys, name)?;
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
             return svc.delete(sys, name);
         }
@@ -551,6 +852,9 @@ impl ProcIo for ShellProcIo<'_> {
         label: &str,
     ) -> Result<(), i64> {
         self.flush_pending_store_put(sys, next_ud)?;
+        if !self.allow_sys_ops && self.prog_name != "stone" {
+            return Err(errno::ERR_PERM);
+        }
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
             return svc.rollback(sys, label);
         }
@@ -823,9 +1127,13 @@ impl ProcIo for ShellProcIo<'_> {
         }
         let mut out = Vec::with_capacity(self.tracked.len());
         for d in self.tracked.iter() {
-            let state = match submit_checked(sys, sqe_inspect_domain(d.cap_id, bump_ud(next_ud))) {
-                Ok(cqe) => cqe.result,
-                Err(_) => domain_state::EXITED,
+            let state = if d.cap_id == CapId::INVALID {
+                domain_state::EXITED
+            } else {
+                match submit_checked(sys, sqe_inspect_domain(d.cap_id, bump_ud(next_ud))) {
+                    Ok(cqe) => cqe.result,
+                    Err(_) => domain_state::EXITED,
+                }
             };
             let mut ring_enters = 0u64;
             let mut sqes_processed = 0u64;
@@ -834,11 +1142,12 @@ impl ProcIo for ShellProcIo<'_> {
             let mut quota_used = 0u64;
             let mut quota_limit = 0u64;
             let mut tap_active = false;
-            if submit_checked(
-                sys,
-                sqe_telemetry_map(d.cap_id, SHELL_TELEMETRY_SCRATCH_VA, bump_ud(next_ud)),
-            )
-            .is_ok()
+            if d.cap_id != CapId::INVALID
+                && submit_checked(
+                    sys,
+                    sqe_telemetry_map(d.cap_id, SHELL_TELEMETRY_SCRATCH_VA, bump_ud(next_ud)),
+                )
+                .is_ok()
             {
                 let telem = unsafe { &*(SHELL_TELEMETRY_SCRATCH_VA as *const DomainTelemetry) };
                 ring_enters = telem.ring_enters.load(Ordering::Acquire);
@@ -890,12 +1199,32 @@ impl ProcIo for ShellProcIo<'_> {
         if !self.allow_sys_ops || cap_id == CapId::SELF_DOMAIN {
             return Err(errno::ERR_PERM);
         }
+        if cap_id == CapId::INVALID {
+            return Err(errno::ERR_BADCAP);
+        }
+        let pos = self
+            .tracked
+            .iter()
+            .position(|d| d.cap_id == cap_id)
+            .ok_or(errno::ERR_BADCAP)?;
+        if self.tracked[pos].is_core_service {
+            return Err(errno::ERR_PERM);
+        }
         let cqe = submit_checked(
             sys,
             sqe_cap_revoke(cap_id, sqe_flags::FORCE_CASCADE, bump_ud(next_ud)),
         )?;
-        self.tracked.retain(|d| d.cap_id != cap_id);
-        Ok(cqe.result.max(0) as u64)
+        let mut total = cqe.result.max(0) as u64;
+        let removed = self.tracked.remove(pos);
+        if let Some(qcap) = removed.quota_cap
+            && let Ok(qcqe) = submit_checked(
+                sys,
+                sqe_cap_revoke(qcap, sqe_flags::FORCE_CASCADE, bump_ud(next_ud)),
+            )
+        {
+            total = total.saturating_add(qcqe.result.max(0) as u64);
+        }
+        Ok(total)
     }
 
     fn post_lifecycle_event(

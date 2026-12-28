@@ -30,8 +30,9 @@ use cairn_crypto::{Sha256, ct_eq, ed25519_public_key, sha256};
 use cairn_std::elf::cairn_abi_layer;
 
 use bundle::{
-    MultiEntryKind, PackageKind, STONE_HEADER_LEN, STONE_MAGIC, StoneBundle, StoneManifest,
-    StoneMetaReceipt, abi_layer_to_u8, hex_decode_32, hex_encode, short_hex,
+    MultiEntryKind, PackageKind, STONE_FLAG_MULTI_OBJECT, STONE_HEADER_LEN, STONE_MAGIC,
+    StoneBundle, StoneManifest, StoneMetaReceipt, abi_layer_to_u8, extract_multi_layout,
+    hex_decode_32, hex_encode, short_hex,
 };
 use repo::{
     InstalledPkg, LoadedRepoIndex, PlannedInstall, REPO_INDEX_SCHEMA, REPOS_CONFIG_OBJ,
@@ -56,6 +57,7 @@ const KEY_REVOKED_SUFFIX: &str = "-revoked";
 const META_SUFFIX: &str = "-meta";
 const MAX_FETCH_BYTES: usize = 256 * 1024 * 1024;
 const SDK_INSTALL_ROOT: &str = "/ext4/sdk";
+const SDK_STAGING_ROOT: &str = "/ext4/sdk.staging";
 const SRC_WORK_ROOT: &str = "/ext4/src";
 const TCC_MAX_DIRECT_ARGS: usize = 14;
 
@@ -166,6 +168,9 @@ fn current_arch() -> &'static str {
 #[forbid(unsafe_code)]
 fn validate_ident(label: &str, value: &str) -> Result<()> {
     if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains("..")
         || !value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -1430,6 +1435,171 @@ fn write_sealed_blob(
 }
 
 #[forbid(unsafe_code)]
+fn collect_installed_sdk_files(pkg_name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(Some(obj)) = find_store_obj(pkg_name)
+        && tag_val(&obj, "kind") == Some("sdk")
+        && let Ok(list_text) = store::get_string(&obj.name)
+    {
+        for line in list_text.lines() {
+            let trimmed = line.trim();
+            if trimmed
+                .strip_prefix(SDK_INSTALL_ROOT)
+                .is_some_and(|rest| rest.starts_with('/'))
+            {
+                out.push(String::from(trimmed));
+            }
+        }
+    }
+    out
+}
+
+/// Transactional journal for `/ext4/sdk` extractions so SDK installs and upgrades can be
+/// rolled back atomically alongside `cairn-store` CoW snapshots on any mid-transaction failure.
+#[derive(Default)]
+struct SdkFsJournal {
+    created: Vec<String>,
+    overwritten: BTreeMap<String, Vec<u8>>,
+    removed: BTreeMap<String, Vec<u8>>,
+    staged_files: Vec<String>,
+    staged_dirs: BTreeSet<String>,
+}
+
+impl SdkFsJournal {
+    #[forbid(unsafe_code)]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    #[forbid(unsafe_code)]
+    fn record_staged_dirs(&mut self, staged_path: &str) {
+        let mut cur = staged_path;
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if parent.len() < SDK_STAGING_ROOT.len() {
+                break;
+            }
+            self.staged_dirs.insert(String::from(parent));
+            if parent == SDK_STAGING_ROOT {
+                break;
+            }
+            cur = parent;
+        }
+    }
+
+    #[forbid(unsafe_code)]
+    fn cleanup_staging(&mut self) {
+        for path in self.staged_files.drain(..).rev() {
+            let _ = fs::remove(&path);
+        }
+        let mut dirs: Vec<String> = self.staged_dirs.iter().cloned().collect();
+        dirs.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| b.cmp(a)));
+        for dir in dirs {
+            let _ = fs::remove(&dir);
+        }
+        self.staged_dirs.clear();
+        let _ = fs::remove(SDK_STAGING_ROOT);
+    }
+
+    #[forbid(unsafe_code)]
+    fn stage_and_apply_sdk(
+        &mut self,
+        entries: &[bundle::MultiEntry<'_>],
+        prior_files: &[String],
+    ) -> Result<String> {
+        // Stage all new files under `/ext4/sdk.staging` first so write/space errors
+        // never partially mutate `/ext4/sdk`.
+        ensure_dir_all(SDK_STAGING_ROOT)?;
+        self.staged_dirs.insert(String::from(SDK_STAGING_ROOT));
+        for entry in entries {
+            let staged_dest = format!("{SDK_STAGING_ROOT}/{}", entry.name);
+            if let Some((parent, _)) = staged_dest.rsplit_once('/') {
+                ensure_dir_all(parent)?;
+            }
+            self.record_staged_dirs(&staged_dest);
+            fs::write(&staged_dest, entry.data)?;
+            self.staged_files.push(staged_dest);
+        }
+
+        // Apply staged entries into `/ext4/sdk`, capturing pre-images for rollback.
+        ensure_dir_all(SDK_INSTALL_ROOT)?;
+        let mut manifest_list = String::new();
+        let mut new_paths: BTreeSet<String> = BTreeSet::new();
+        for entry in entries {
+            let dest = format!("{SDK_INSTALL_ROOT}/{}", entry.name);
+            if let Some((parent, _)) = dest.rsplit_once('/') {
+                ensure_dir_all(parent)?;
+            }
+            if !self.overwritten.contains_key(&dest) && !self.created.iter().any(|p| p == &dest) {
+                if fs::exists(&dest) {
+                    let prev = read_fs_streaming(&dest)?;
+                    self.overwritten.insert(dest.clone(), prev);
+                } else {
+                    self.created.push(dest.clone());
+                }
+            }
+            fs::write(&dest, entry.data)?;
+            manifest_list.push_str(&dest);
+            manifest_list.push('\n');
+            new_paths.insert(dest);
+        }
+
+        // Remove obsolete files left over from the prior SDK version (recording pre-images).
+        for old_path in prior_files {
+            if !old_path
+                .strip_prefix(SDK_INSTALL_ROOT)
+                .is_some_and(|rest| rest.starts_with('/'))
+                || new_paths.contains(old_path)
+            {
+                continue;
+            }
+            if fs::exists(old_path) {
+                if !self.removed.contains_key(old_path)
+                    && let Ok(prev) = read_fs_streaming(old_path)
+                {
+                    self.removed.insert(old_path.clone(), prev);
+                }
+                let _ = fs::remove(old_path);
+            }
+        }
+
+        self.cleanup_staging();
+        Ok(manifest_list)
+    }
+
+    #[forbid(unsafe_code)]
+    fn rollback(&mut self) {
+        for path in self.created.drain(..).rev() {
+            let _ = fs::remove(&path);
+        }
+        let overwritten = core::mem::take(&mut self.overwritten);
+        for (path, data) in overwritten {
+            if let Some((parent, _)) = path.rsplit_once('/') {
+                let _ = ensure_dir_all(parent);
+            }
+            let _ = fs::write(&path, &data);
+        }
+        let removed = core::mem::take(&mut self.removed);
+        for (path, data) in removed {
+            if let Some((parent, _)) = path.rsplit_once('/') {
+                let _ = ensure_dir_all(parent);
+            }
+            let _ = fs::write(&path, &data);
+        }
+        self.cleanup_staging();
+    }
+}
+
+#[forbid(unsafe_code)]
+fn build_multi_meta_receipt(raw_bundle: &[u8], bundle: &StoneBundle<'_>) -> Result<Vec<u8>> {
+    let prefix_len = STONE_HEADER_LEN + (bundle.manifest_len as usize);
+    let layout = extract_multi_layout(bundle.payload).map_err(Error::msg)?;
+    let mut meta = Vec::with_capacity(prefix_len + layout.len());
+    meta.extend_from_slice(&raw_bundle[..prefix_len]);
+    meta.extend_from_slice(&layout);
+    Ok(meta)
+}
+
+#[forbid(unsafe_code)]
 fn install_verified_bundle(
     raw_bundle: &[u8],
     bundle: &StoneBundle<'_>,
@@ -1439,27 +1609,19 @@ fn install_verified_bundle(
     digest_hex: &str,
     pubkey_hex: &str,
     seal_active: bool,
+    sdk_journal: &mut SdkFsJournal,
 ) -> Result<()> {
     let prefix_len = STONE_HEADER_LEN + (bundle.manifest_len as usize);
     let bundle_sha_hex = hex_encode(&sha256(raw_bundle));
 
-    // SDK bundle: unpack headers, static libs, and linker script into /ext4/sdk and register
-    // `<pkg>` (`kind=sdk`) + `<pkg>-meta` in cairn-store.
+    // SDK bundle: stage and unpack headers, static libs, and linker script into /ext4/sdk
+    // and register `<pkg>` (`kind=sdk`) + `<pkg>-meta` (with `SML1` layout) in cairn-store.
     if bundle.manifest.kind == PackageKind::Sdk {
-        let entries = bundle
-            .parse_entries()
-            .map_err(|msg| Error::msg(msg))?;
-        ensure_dir_all(SDK_INSTALL_ROOT)?;
-        let mut manifest_list = String::new();
-        for entry in &entries {
-            let dest = format!("{SDK_INSTALL_ROOT}/{}", entry.name);
-            if let Some((parent, _)) = dest.rsplit_once('/') {
-                ensure_dir_all(parent)?;
-            }
-            fs::write(&dest, entry.data)?;
-            manifest_list.push_str(&dest);
-            manifest_list.push('\n');
-        }
+        let entries = bundle.parse_entries().map_err(Error::msg)?;
+        let meta_bytes = build_multi_meta_receipt(raw_bundle, bundle)?;
+        let prior_files = collect_installed_sdk_files(bin_obj);
+        let manifest_list = sdk_journal.stage_and_apply_sdk(&entries, &prior_files)?;
+
         let sdk_existed = find_store_obj(bin_obj)?.is_some();
         store::put(bin_obj, manifest_list.as_bytes())?;
         set_tags(
@@ -1479,7 +1641,7 @@ fn install_verified_bundle(
         apply_custom_tags(bin_obj, &bundle.manifest.tags)?;
 
         let meta_existed = find_store_obj(meta_obj)?.is_some();
-        store::put(meta_obj, &raw_bundle[..prefix_len])?;
+        store::put(meta_obj, &meta_bytes)?;
         set_tags(
             meta_obj,
             &[
@@ -1503,9 +1665,8 @@ fn install_verified_bundle(
 
     // Multi-object binary bundle (e.g. `doom.stone` containing `doom` + `DOOM.wad`).
     if bundle.is_multi_object() {
-        let entries = bundle
-            .parse_entries()
-            .map_err(|msg| Error::msg(msg))?;
+        let entries = bundle.parse_entries().map_err(Error::msg)?;
+        let meta_bytes = build_multi_meta_receipt(raw_bundle, bundle)?;
         let primary_bin = entries
             .iter()
             .find(|e| e.kind == MultiEntryKind::Bin)
@@ -1578,7 +1739,7 @@ fn install_verified_bundle(
 
         let assets_joined = asset_names.join(",");
         let meta_existed = find_store_obj(meta_obj)?.is_some();
-        store::put(meta_obj, &raw_bundle[..prefix_len])?;
+        store::put(meta_obj, &meta_bytes)?;
         let mut meta_tags: Vec<(&str, &str)> = vec![
             ("owner", "stone"),
             ("kind", "pkg"),
@@ -2411,6 +2572,12 @@ struct AppliedSummary {
     signer_label: String,
 }
 
+struct VerifiedPlanBundle<'a> {
+    item: &'a PlannedInstall,
+    raw: Vec<u8>,
+    signer_label: String,
+}
+
 #[forbid(unsafe_code)]
 fn apply_planned_installs(
     plan: &[PlannedInstall],
@@ -2421,8 +2588,10 @@ fn apply_planned_installs(
 ) -> Result<Vec<AppliedSummary>> {
     let trusted_pubkeys: Vec<[u8; 32]> = trusted.iter().map(|k| k.pubkey).collect();
     let mut installed_now: BTreeSet<String> = load_installed_packages()?.into_keys().collect();
-    let mut summaries = Vec::with_capacity(plan.len());
 
+    // Phase 1: Fetch, size-check, SHA-256 check, parse, and Ed25519-verify ALL planned
+    // bundles before mutating either `/ext4/sdk` or `cairn-store`.
+    let mut verified: Vec<VerifiedPlanBundle<'_>> = Vec::with_capacity(plan.len());
     for item in plan {
         let entry = &item.candidate.entry;
         let repo = &item.candidate.repo;
@@ -2491,35 +2660,62 @@ fn apply_planned_installs(
             }
         }
 
-        let pkg_name = &bundle.manifest.name;
-        let blob_obj = blob_obj_name(pkg_name, &bundle.manifest.version);
-        let meta_obj = meta_obj_name(pkg_name);
-        let digest_hex = hex_encode(&bundle.sha256_digest);
-        let pubkey_hex = hex_encode(&bundle.publisher_pubkey);
-
-        install_verified_bundle(
-            &raw,
-            &bundle,
-            &blob_obj,
-            pkg_name,
-            &meta_obj,
-            &digest_hex,
-            &pubkey_hex,
-            seal_active,
-        )?;
-
-        installed_now.insert(pkg_name.clone());
         let signer_label =
             find_trusted_key_name(trusted, &bundle.publisher_pubkey).unwrap_or("trusted");
-        summaries.push(AppliedSummary {
-            pkg: pkg_name.clone(),
-            previous_version: item.previous_version.clone(),
-            is_rebuild: item.is_rebuild,
-            version: bundle.manifest.version.clone(),
-            layer: String::from(bundle.layer_str()),
-            payload_size: bundle.payload.len() as u64,
+        installed_now.insert(bundle.manifest.name.clone());
+        verified.push(VerifiedPlanBundle {
+            item,
+            raw,
             signer_label: String::from(signer_label),
         });
+    }
+
+    // Phase 2: Commit all verified bundles, rolling back any `/ext4/sdk` filesystem mutations
+    // if any commit step fails (the caller rolls back the `cairn-store` CoW snapshot).
+    let mut sdk_journal = SdkFsJournal::new();
+    let mut summaries = Vec::with_capacity(verified.len());
+    let commit_res: Result<()> = (|| {
+        for vb in &verified {
+            let bundle = StoneBundle::parse(&vb.raw).map_err(|msg| {
+                Error::exit_with(
+                    1,
+                    format!("invalid STN1 bundle '{}': {msg}", vb.item.candidate.entry.file),
+                )
+            })?;
+            let pkg_name = &bundle.manifest.name;
+            let blob_obj = blob_obj_name(pkg_name, &bundle.manifest.version);
+            let meta_obj = meta_obj_name(pkg_name);
+            let digest_hex = hex_encode(&bundle.sha256_digest);
+            let pubkey_hex = hex_encode(&bundle.publisher_pubkey);
+
+            install_verified_bundle(
+                &vb.raw,
+                &bundle,
+                &blob_obj,
+                pkg_name,
+                &meta_obj,
+                &digest_hex,
+                &pubkey_hex,
+                seal_active,
+                &mut sdk_journal,
+            )?;
+
+            summaries.push(AppliedSummary {
+                pkg: pkg_name.clone(),
+                previous_version: vb.item.previous_version.clone(),
+                is_rebuild: vb.item.is_rebuild,
+                version: bundle.manifest.version.clone(),
+                layer: String::from(bundle.layer_str()),
+                payload_size: bundle.payload.len() as u64,
+                signer_label: vb.signer_label.clone(),
+            });
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = commit_res {
+        sdk_journal.rollback();
+        return Err(err);
     }
 
     Ok(summaries)
@@ -2735,6 +2931,27 @@ fn install_src_from_candidate(
             format!("{BOLD_RED}stone install:{RESET} invalid STN1 bundle '{}': {msg}", entry.file),
         )
     })?;
+    if bundle.manifest.name != entry.pkg || bundle.manifest.version != entry.version {
+        return Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}stone install:{RESET} bundle manifest ({} v{}) disagrees with signed index ({} v{})",
+                bundle.manifest.name, bundle.manifest.version, entry.pkg, entry.version
+            ),
+        ));
+    }
+    if bundle.manifest.kind != PackageKind::Src {
+        return Err(Error::exit_with(
+            1,
+            format!(
+                "{BOLD_RED}stone install:{RESET} expected source package (kind=src) for '{}', got kind={}",
+                entry.pkg,
+                bundle.manifest.kind.as_str()
+            ),
+        ));
+    }
+    validate_ident("package name", &bundle.manifest.name)?;
+    validate_ident("version", &bundle.manifest.version)?;
     if let Err(msg) = bundle.verify(&trusted_pubkeys) {
         return Err(Error::exit_with(
             1,
@@ -2763,6 +2980,7 @@ fn install_src_from_candidate(
 
 #[forbid(unsafe_code)]
 fn unpack_src_bundle(bundle: &StoneBundle<'_>) -> Result<String> {
+    validate_ident("package name", &bundle.manifest.name)?;
     let entries = bundle.parse_entries().map_err(|msg| {
         Error::exit_with(
             1,
@@ -2779,6 +2997,7 @@ fn unpack_src_bundle(bundle: &StoneBundle<'_>) -> Result<String> {
         .strip_suffix("-src")
         .filter(|s| !s.is_empty())
         .unwrap_or(&bundle.manifest.name);
+    validate_ident("source directory name", base_name)?;
     let work_dir = format!("{SRC_WORK_ROOT}/{base_name}");
     ensure_dir_all(&work_dir)?;
 
@@ -3445,6 +3664,7 @@ fn install_direct_bundle(
         )
     })?;
 
+    let mut sdk_journal = SdkFsJournal::new();
     if let Err(err) = install_verified_bundle(
         &raw,
         &bundle,
@@ -3454,7 +3674,9 @@ fn install_direct_bundle(
         &digest_hex,
         &pubkey_hex,
         seal_active,
+        &mut sdk_journal,
     ) {
+        sdk_journal.rollback();
         let rb_note = match store::rollback(&snap_label) {
             Ok(()) => format!("rolled back cairn-store to '{snap_label}'"),
             Err(rb_err) => format!("rollback to '{snap_label}' failed ({rb_err})"),
@@ -3588,6 +3810,12 @@ fn cmd_ls(args: &[String]) -> Result<()> {
 fn reconstruct_installed_bundle(pkg_name: &str) -> Option<(Vec<u8>, Option<String>)> {
     let meta_obj = meta_obj_name(pkg_name);
     let prefix = store::get(&meta_obj).ok()?;
+    if prefix.len() >= STONE_HEADER_LEN
+        && prefix[0..4] == STONE_MAGIC
+        && (prefix[13] & STONE_FLAG_MULTI_OBJECT) != 0
+    {
+        return None;
+    }
 
     // Locate the versioned sealed content blob recorded in metadata tags (or manifest version).
     let blob_name = find_store_obj(&meta_obj)
@@ -3803,26 +4031,100 @@ fn cmd_verify(args: &[String]) -> Result<()> {
     let trusted = load_trusted_keys()?;
     let trusted_pubkeys: Vec<[u8; 32]> = trusted.iter().map(|k| k.pubkey).collect();
 
-    // Check installed multi-object / SDK metadata receipt first.
+    // Check installed multi-object / SDK metadata receipt using the signed bundle header flag
+    // (`STONE_FLAG_MULTI_OBJECT`), never trusting the unsealed `multi=1` tag alone.
     if !target.starts_with('/') {
         let meta_name = meta_obj_name(target);
         if let Ok(Some(meta_info)) = find_store_obj(&meta_name)
-            && tag_val(&meta_info, "multi") == Some("1")
+            && let Ok(meta_bytes) = store::get(&meta_name)
+            && meta_bytes.len() >= STONE_HEADER_LEN
+            && meta_bytes[0..4] == STONE_MAGIC
+            && (meta_bytes[13] & STONE_FLAG_MULTI_OBJECT) != 0
         {
-            let prefix = store::get(&meta_name)?;
-            let receipt = StoneMetaReceipt::parse_and_verify(&prefix, &trusted_pubkeys).map_err(|msg| {
-                Error::exit_with(
+            let mut io_err: Option<Error> = None;
+            let receipt = StoneMetaReceipt::parse_and_verify_with(
+                &meta_bytes,
+                &trusted_pubkeys,
+                |manifest, entry, is_primary_bin| match manifest.kind {
+                    PackageKind::Sdk => {
+                        let path = format!("{SDK_INSTALL_ROOT}/{}", entry.name);
+                        read_fs_streaming(&path).map_err(|e| {
+                            io_err = Some(Error::exit_with(
+                                1,
+                                format!(
+                                    "{BOLD_RED}stone verify:{RESET} missing or unreadable SDK file '{path}' for '{target}' ({e})"
+                                ),
+                            ));
+                        })
+                    }
+                    PackageKind::Bin => {
+                        let obj_name = if is_primary_bin {
+                            target
+                        } else {
+                            entry.name.as_str()
+                        };
+                        store::get(obj_name).map_err(|e| {
+                            io_err = Some(Error::exit_with(
+                                1,
+                                format!(
+                                    "{BOLD_RED}stone verify:{RESET} missing or unreadable installed object '{obj_name}' for '{target}' ({e})"
+                                ),
+                            ));
+                        })
+                    }
+                    PackageKind::Src => {
+                        io_err = Some(Error::exit_with(
+                            1,
+                            format!(
+                                "{BOLD_RED}stone verify:{RESET} unexpected source package receipt for installed stone '{target}'"
+                            ),
+                        ));
+                        Err(())
+                    }
+                },
+            );
+
+            let receipt = match receipt {
+                Ok(r) => r,
+                Err(msg) => {
+                    if let Some(err) = io_err {
+                        return Err(err);
+                    }
+                    return Err(Error::exit_with(
+                        1,
+                        format!(
+                            "{BOLD_RED}stone verify:{RESET} FAIL for installed stone '{target}': {msg}"
+                        ),
+                    ));
+                }
+            };
+
+            let target_matches_manifest = receipt.manifest.name == target
+                || (receipt.manifest.kind == PackageKind::Bin && receipt.manifest.entry == target);
+            if !target_matches_manifest {
+                return Err(Error::exit_with(
                     1,
-                    format!("{BOLD_RED}stone verify:{RESET} FAIL for installed stone '{target}': {msg}"),
-                )
-            })?;
+                    format!(
+                        "{BOLD_RED}stone verify:{RESET} receipt manifest package '{}' does not match target '{target}'",
+                        receipt.manifest.name
+                    ),
+                ));
+            }
 
             let mut verified_blob_label: Option<String> = None;
-            if receipt.manifest.kind == PackageKind::Bin {
-                let expected_blob = tag_val(&meta_info, "blob")
-                    .map(String::from)
-                    .unwrap_or_else(|| blob_obj_name(target, &receipt.manifest.version));
-                if let Some(blob_info) = find_store_obj(&expected_blob)? {
+            match receipt.manifest.kind {
+                PackageKind::Bin => {
+                    let expected_blob = tag_val(&meta_info, "blob")
+                        .map(String::from)
+                        .unwrap_or_else(|| blob_obj_name(target, &receipt.manifest.version));
+                    let Some(blob_info) = find_store_obj(&expected_blob)? else {
+                        return Err(Error::exit_with(
+                            1,
+                            format!(
+                                "{BOLD_RED}stone verify:{RESET} missing sealed content blob '{expected_blob}' for '{target}'"
+                            ),
+                        ));
+                    };
                     if !blob_info.sealed {
                         return Err(Error::exit_with(
                             1,
@@ -3843,18 +4145,23 @@ fn cmd_verify(args: &[String]) -> Result<()> {
                     }
                     verified_blob_label = Some(expected_blob);
                 }
-            }
-
-            if let Some(assets_csv) = tag_val(&meta_info, "assets") {
-                for asset in assets_csv.split(',').filter(|s| !s.is_empty()) {
-                    if find_store_obj(asset)?.is_none() {
+                PackageKind::Sdk => {
+                    if find_store_obj(target)?.is_none() {
                         return Err(Error::exit_with(
                             1,
                             format!(
-                                "{BOLD_RED}stone verify:{RESET} missing bundled asset '{asset}' for '{target}'"
+                                "{BOLD_RED}stone verify:{RESET} missing SDK package record '{target}' in cairn-store"
                             ),
                         ));
                     }
+                }
+                PackageKind::Src => {
+                    return Err(Error::exit_with(
+                        1,
+                        format!(
+                            "{BOLD_RED}stone verify:{RESET} unexpected source package receipt for installed stone '{target}'"
+                        ),
+                    ));
                 }
             }
 
@@ -3872,6 +4179,10 @@ fn cmd_verify(args: &[String]) -> Result<()> {
             if let Some(blob_name) = verified_blob_label {
                 println!("  blob:      {BOLD_GREEN}OK{RESET} ({blob_name}, sealed)");
             }
+            println!(
+                "  entries:   {BOLD_GREEN}OK{RESET} ({} verified)",
+                receipt.entries.len()
+            );
             println!("  sha256:    {BOLD_GREEN}OK{RESET} ({dig_hex})");
             println!("  ed25519:   {BOLD_GREEN}OK{RESET} (valid RFC 8032 signature)");
             println!("  trust:     {BOLD_GREEN}OK{RESET} (trusted key '{key_name}', {pub_hex})");
@@ -3925,43 +4236,49 @@ fn cmd_verify(args: &[String]) -> Result<()> {
         let expected_blob = blob_opt
             .clone()
             .unwrap_or_else(|| blob_obj_name(pkg_name, &bundle.manifest.version));
-        if let Some(blob_info) = find_store_obj(&expected_blob)? {
-            if !blob_info.sealed {
-                return Err(Error::exit_with(
-                    1,
-                    format!(
-                        "{BOLD_RED}stone verify:{RESET} content blob '{expected_blob}' is NOT sealed immutable"
-                    ),
-                ));
-            }
-            let blob_bytes = store::get(&expected_blob)?;
-            let blob_hash = sha256(&blob_bytes);
-            let bundle_payload_hash = sha256(bundle.payload);
-            if !ct_eq(&blob_hash, &bundle_payload_hash) {
-                return Err(Error::exit_with(
-                    1,
-                    format!(
-                        "{BOLD_RED}stone verify:{RESET} sealed blob '{expected_blob}' payload SHA-256 mismatch"
-                    ),
-                ));
-            }
-            let active_bin = store::get(pkg_name).map_err(|e| {
-                Error::exit_with(
-                    1,
-                    format!("{BOLD_RED}stone verify:{RESET} active binary '{pkg_name}' missing ({e})"),
-                )
-            })?;
-            let active_hash = sha256(&active_bin);
-            if !ct_eq(&active_hash, &blob_hash) {
-                return Err(Error::exit_with(
-                    1,
-                    format!(
-                        "{BOLD_RED}stone verify:{RESET} active binary '{pkg_name}' diverges from sealed blob '{expected_blob}'"
-                    ),
-                ));
-            }
-            verified_blob_label = Some(expected_blob);
+        let Some(blob_info) = find_store_obj(&expected_blob)? else {
+            return Err(Error::exit_with(
+                1,
+                format!(
+                    "{BOLD_RED}stone verify:{RESET} missing sealed content blob '{expected_blob}' for '{pkg_name}'"
+                ),
+            ));
+        };
+        if !blob_info.sealed {
+            return Err(Error::exit_with(
+                1,
+                format!(
+                    "{BOLD_RED}stone verify:{RESET} content blob '{expected_blob}' is NOT sealed immutable"
+                ),
+            ));
         }
+        let blob_bytes = store::get(&expected_blob)?;
+        let blob_hash = sha256(&blob_bytes);
+        let bundle_payload_hash = sha256(bundle.payload);
+        if !ct_eq(&blob_hash, &bundle_payload_hash) {
+            return Err(Error::exit_with(
+                1,
+                format!(
+                    "{BOLD_RED}stone verify:{RESET} sealed blob '{expected_blob}' payload SHA-256 mismatch"
+                ),
+            ));
+        }
+        let active_bin = store::get(pkg_name).map_err(|e| {
+            Error::exit_with(
+                1,
+                format!("{BOLD_RED}stone verify:{RESET} active binary '{pkg_name}' missing ({e})"),
+            )
+        })?;
+        let active_hash = sha256(&active_bin);
+        if !ct_eq(&active_hash, &blob_hash) {
+            return Err(Error::exit_with(
+                1,
+                format!(
+                    "{BOLD_RED}stone verify:{RESET} active binary '{pkg_name}' diverges from sealed blob '{expected_blob}'"
+                ),
+            ));
+        }
+        verified_blob_label = Some(expected_blob);
     }
 
     let pub_hex = hex_encode(&bundle.publisher_pubkey);
@@ -4135,7 +4452,7 @@ fn cmd_rollback(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bundle::{OwnedMultiEntry, STONE_FLAG_MULTI_OBJECT, encode_multi_payload};
+    use bundle::{OwnedMultiEntry, encode_multi_payload};
     use cairn::mock::{MockHost, with_mock_runtime};
 
     fn seed_trusted_key(seed: &[u8; 32]) {
@@ -4216,6 +4533,20 @@ mod tests {
             assert_eq!(tag_val(&wad_obj, "app"), Some("doom"));
             assert_eq!(store::get("DOOM.wad")?, b"IWAD-mock-wad");
 
+            cmd_verify(&[String::from("doom")])?;
+
+            // Tampering bundled asset `DOOM.wad` must be caught by `stone verify`.
+            store::put("DOOM.wad", b"IWAD-tampered")?;
+            assert!(cmd_verify(&[String::from("doom")]).is_err());
+            store::put("DOOM.wad", b"IWAD-mock-wad")?;
+            cmd_verify(&[String::from("doom")])?;
+
+            // Tampering unsealed `blob` tag on `doom-meta` to a nonexistent blob must fail closed.
+            let _ = store::tag("doom-meta", "blob", None);
+            store::tag("doom-meta", "blob", Some("missing-blob"))?;
+            assert!(cmd_verify(&[String::from("doom")]).is_err());
+            let _ = store::tag("doom-meta", "blob", None);
+            store::tag("doom-meta", "blob", Some("doom@1.10"))?;
             cmd_verify(&[String::from("doom")])?;
 
             // `stone rm doom` must remove BOTH `doom` and `DOOM.wad` + `doom-meta`.
@@ -4317,10 +4648,22 @@ mod tests {
             assert!(installed.get("cairn-sdk").unwrap().has_meta);
             assert!(installed.get("cairn-sdk").unwrap().bundle_sha256.is_some());
 
+            // `stone verify cairn-sdk` verifies every installed `/ext4/sdk` file against signed SHA-256.
+            cmd_verify(&[String::from("cairn-sdk")])?;
+            fs::write("/ext4/sdk/include/cairn_app.h", b"/* tampered! */\n")?;
+            assert!(cmd_verify(&[String::from("cairn-sdk")]).is_err());
+            fs::write("/ext4/sdk/include/cairn_app.h", b"/* cairn_app.h */\n")?;
+            cmd_verify(&[String::from("cairn-sdk")])?;
+
             // Unpack hello-src with --no-build
             install_direct_bundle("/host/hello-src.stone", true, false, false, true)?;
             assert!(fs::exists("/ext4/src/hello/STONEBUILD"));
             assert!(fs::exists("/ext4/src/hello/main.c"));
+
+            // Traversal package names must be rejected by unpack_src_bundle & validate_ident.
+            assert!(validate_ident("package name", "..").is_err());
+            assert!(validate_ident("package name", "..-src").is_err());
+            assert!(validate_ident("package name", "../../ext4/sdk").is_err());
             Ok(())
         });
         res.expect("sdk install & src unpack");

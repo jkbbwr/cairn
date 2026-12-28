@@ -107,6 +107,11 @@ impl IommuBackend for IdentityIommu {
         if !self.domains.contains(&domain_id) {
             return Err(errno::ERR_INVAL);
         }
+        if self.attached.contains_key(&requester_id)
+            || self.attached.values().any(|&dom| dom == domain_id)
+        {
+            return Err(errno::ERR_BUSY);
+        }
         self.attached.insert(requester_id, domain_id);
         Ok(())
     }
@@ -157,6 +162,8 @@ impl IommuBackend for IdentityIommu {
 pub struct HardwareState {
     pub ecam_phys: Option<u64>,
     pub ecam_virt: *mut u8,
+    pub ecam_start_bus: u8,
+    pub ecam_mapped_buses: u8,
     pub devices: Vec<PciDeviceInfo>,
     pub iommu_kind: u32,
     pub smmuv3_base: Option<u64>,
@@ -173,6 +180,8 @@ impl HardwareState {
         Self {
             ecam_phys: None,
             ecam_virt: ptr::null_mut(),
+            ecam_start_bus: 0,
+            ecam_mapped_buses: 0,
             devices: Vec::new(),
             iommu_kind: iommu_kind::IDENTITY_FALLBACK,
             smmuv3_base: None,

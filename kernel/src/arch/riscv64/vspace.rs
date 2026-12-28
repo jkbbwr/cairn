@@ -369,6 +369,24 @@ impl VSpace {
     }
 
     #[inline]
+    fn decode_leaf_flags(entry: u64) -> MapFlags {
+        let mut flags = MapFlags::NONE;
+        if (entry & PTE_R) != 0 {
+            flags |= MapFlags::READ;
+        }
+        if (entry & PTE_W) != 0 {
+            flags |= MapFlags::WRITE;
+        }
+        if (entry & PTE_X) != 0 {
+            flags |= MapFlags::EXEC;
+        }
+        if (entry & PTE_U) != 0 {
+            flags |= MapFlags::USER;
+        }
+        flags
+    }
+
+    #[inline]
     fn sfence_asid(asid: u16) {
         unsafe {
             asm!(
@@ -421,7 +439,10 @@ impl VSpace {
 
     /// Maps a 2 MiB physically contiguous, 2 MiB-aligned block `pa` at 2 MiB-aligned `va`
     /// using an Sv39/Sv48 L1 megapage leaf PTE.
-    pub fn map_2m_page(&mut self, va: u64, pa: PhysAddr, flags: MapFlags) -> Result<(), i64> {
+    ///
+    /// If an empty L0 page table was detached from the L1 slot, returns `Ok(Some(old_l0_pa))`
+    /// so the caller can retire it via QSBR after cross-CPU TLB shootdown completes.
+    pub fn map_2m_page(&mut self, va: u64, pa: PhysAddr, flags: MapFlags) -> Result<Option<PhysAddr>, i64> {
         let mode = active_mode();
         if (va & HUGE_PAGE_MASK) != 0
             || (pa.0 & HUGE_PAGE_MASK) != 0
@@ -444,7 +465,7 @@ impl VSpace {
         )?;
         let l1_idx = pt_walk::va_level_index(va, 1);
         let old = mem.read_entry(l1_pa, l1_idx);
-        let _ = pt_walk::try_reclaim_empty_l0::<RiscvPtConfig, _>(
+        let reclaimed_l0 = pt_walk::try_reclaim_empty_l0::<RiscvPtConfig, _>(
             &mut mem,
             l1_pa,
             l1_idx,
@@ -460,7 +481,7 @@ impl VSpace {
                 asm!("fence.i", options(nomem, nostack));
             }
         }
-        Ok(())
+        Ok(reclaimed_l0.map(PhysAddr))
     }
 
     /// Unmaps a 2 MiB Sv39/Sv48 L1 megapage leaf PTE at 2 MiB-aligned `va`, flushes TLB,
@@ -480,15 +501,15 @@ impl VSpace {
         Some(PhysAddr(pa))
     }
 
-    /// Unmaps the 4 KiB page at `va`, issues `sfence.vma`, and returns the previous PA.
-    /// Cleanly splits a 2 MiB L1 megapage if `va` targets a 4 KiB sub-page within it.
-    pub fn unmap_page(&mut self, va: u64) -> Option<PhysAddr> {
+    /// Unmaps the 4 KiB page at `va`, propagating `Err(ERR_NOMEM)` if splitting an enclosing
+    /// 2 MiB L1 megapage fails under physical memory exhaustion.
+    pub fn try_unmap_page(&mut self, va: u64) -> Result<Option<PhysAddr>, i64> {
         let mode = active_mode();
         if va >= mode.user_va_limit() || (va & PAGE_OFFSET_MASK) != 0 {
-            return None;
+            return Ok(None);
         }
         let asid = self.asid;
-        match pt_walk::unmap_4k_walk::<RiscvPtConfig, _>(
+        match pt_walk::unmap_4k_walk_fallible::<RiscvPtConfig, _>(
             &mut KernelPtMem,
             self.root_phys.0,
             mode.levels(),
@@ -496,8 +517,9 @@ impl VSpace {
             false,
             || Self::sfence_asid(asid),
         )? {
-            Unmap4kOutcome::Split2m(pa) => Some(PhysAddr(pa)),
-            Unmap4kOutcome::Cleared4k(pa) => {
+            None => Ok(None),
+            Some(Unmap4kOutcome::Split2m(pa)) => Ok(Some(PhysAddr(pa))),
+            Some(Unmap4kOutcome::Cleared4k(pa)) => {
                 unsafe {
                     asm!(
                         "sfence.vma {va}, {asid}",
@@ -506,30 +528,96 @@ impl VSpace {
                         options(nomem, nostack),
                     );
                 }
-                Some(PhysAddr(pa))
+                Ok(Some(PhysAddr(pa)))
             }
         }
     }
 
-    /// Unmaps `pages` contiguous 4 KiB virtual pages starting at `va`, fast-pathing aligned
-    /// 2 MiB L1 megapages via [`Self::unmap_2m_page`] without splitting.
-    pub fn unmap_range(&mut self, va: u64, pages: usize) {
+    /// Unmaps the 4 KiB page at `va`, issues `sfence.vma`, and returns the previous PA.
+    /// Cleanly splits a 2 MiB L1 megapage if `va` targets a 4 KiB sub-page within it.
+    pub fn unmap_page(&mut self, va: u64) -> Option<PhysAddr> {
+        self.try_unmap_page(va).ok().flatten()
+    }
+
+    /// Atomically unmaps `pages` contiguous 4 KiB virtual pages starting at `va`.
+    ///
+    /// Pre-splits any partial start/end 2 MiB boundaries BEFORE clearing any PTEs so an
+    /// out-of-memory failure (`Err(ERR_NOMEM)`) leaves all mappings intact.
+    pub fn try_unmap_range(&mut self, va: u64, pages: usize) -> Result<(), i64> {
+        if pages == 0 {
+            return Ok(());
+        }
+        let mode = active_mode();
+        let asid = self.asid;
+        let mut mem = KernelPtMem;
+        if ((va & HUGE_PAGE_MASK) != 0 || pages < 512) && va < mode.user_va_limit() {
+            let _ = pt_walk::ensure_split_2m::<RiscvPtConfig, _>(
+                &mut mem,
+                self.root_phys.0,
+                mode.levels(),
+                va,
+                false,
+                || Self::sfence_asid(asid),
+            )?;
+        }
+        let end_va = va.wrapping_add((pages * PAGE_SIZE) as u64);
+        let last_va = va.wrapping_add(((pages - 1) * PAGE_SIZE) as u64);
+        if (end_va & HUGE_PAGE_MASK) != 0
+            && (last_va & !HUGE_PAGE_MASK) != (va & !HUGE_PAGE_MASK)
+            && last_va < mode.user_va_limit()
+        {
+            let _ = pt_walk::ensure_split_2m::<RiscvPtConfig, _>(
+                &mut mem,
+                self.root_phys.0,
+                mode.levels(),
+                last_va,
+                false,
+                || Self::sfence_asid(asid),
+            )?;
+        }
         pt_walk::unmap_range_2m_fast(self, va, pages, Self::unmap_2m_page, Self::unmap_page);
+        Ok(())
+    }
+
+    /// Unmaps `pages` contiguous 4 KiB virtual pages starting at `va`, fast-pathing aligned
+    /// 2 MiB L1 megapages via [`Self::unmap_2m_page`] without splitting. For non-failable
+    /// revocation paths, falls back to unmapping the enclosing 2 MiB leaf on OOM split failure.
+    pub fn unmap_range(&mut self, va: u64, pages: usize) {
+        let mut i = 0usize;
+        while i < pages {
+            let cur_va = va.wrapping_add((i * PAGE_SIZE) as u64);
+            if (pages - i) >= 512
+                && (cur_va & HUGE_PAGE_MASK) == 0
+                && self.unmap_2m_page(cur_va).is_some()
+            {
+                i += 512;
+                continue;
+            }
+            if self.try_unmap_page(cur_va).is_err() {
+                let _ = self.unmap_2m_page(cur_va & !HUGE_PAGE_MASK);
+            }
+            i += 1;
+        }
     }
 
     /// Translates a lower-half virtual address through this page table without mutating it.
     pub fn translate(&self, va: u64) -> Option<PhysAddr> {
+        self.translate_with_flags(va).map(|(pa, _)| pa)
+    }
+
+    /// Translates `va` and returns both its physical address and decoded leaf [`MapFlags`].
+    pub fn translate_with_flags(&self, va: u64) -> Option<(PhysAddr, MapFlags)> {
         let mode = active_mode();
         if va >= mode.user_va_limit() {
             return None;
         }
-        pt_walk::translate::<RiscvPtConfig, _>(
+        let (pa, entry, _) = pt_walk::translate_entry::<RiscvPtConfig, _>(
             &KernelPtMem,
             self.root_phys.0,
             mode.levels(),
             va,
-        )
-        .map(PhysAddr)
+        )?;
+        Some((PhysAddr(pa), Self::decode_leaf_flags(entry)))
     }
 
     /// Activates this `VSpace` on the current hart by loading `satp` and issuing `sfence.vma`.

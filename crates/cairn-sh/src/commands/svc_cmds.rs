@@ -127,7 +127,11 @@ pub(super) fn cmd_audit<H: ShellHost>(
 
 // --- `time [status|tz <name> <offset_secs>]` (`time-svc`) ---
 
-pub(super) fn cmd_time<H: ShellHost>(host: &mut H, args: &[String]) -> i64 {
+pub(super) fn cmd_time<H: ShellHost>(
+    host: &mut H,
+    privilege: ShellPrivilege,
+    args: &[String],
+) -> i64 {
     if args.iter().any(|a| is_help_flag(a)) {
         let mut out = String::new();
         let _ = writeln!(
@@ -136,7 +140,7 @@ pub(super) fn cmd_time<H: ShellHost>(host: &mut H, args: &[String]) -> i64 {
         );
         let _ = writeln!(out, "  {BOLD_CYAN}Usage:{RESET}");
         let _ = writeln!(out, "    time [status]                 Show clock offset, slew, and active TZ (default)");
-        let _ = writeln!(out, "    time tz <name> <offset_secs>  Configure timezone (e.g. time tz UTC 0, time tz PST -28800)");
+        let _ = writeln!(out, "    time tz <name> <offset_secs>  Configure timezone (Admin Console; e.g. time tz UTC 0, time tz PST -28800)");
         host.write_str(&out);
         return 0;
     }
@@ -153,6 +157,10 @@ pub(super) fn cmd_time<H: ShellHost>(host: &mut H, args: &[String]) -> i64 {
         Some("tz") => {
             if args.len() != 3 {
                 host.write_err("usage: time tz <name> <offset_secs>\n");
+                return 1;
+            }
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "time tz");
                 return 1;
             }
             let tz_name = args[1].as_str();

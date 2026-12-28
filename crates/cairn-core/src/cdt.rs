@@ -70,6 +70,10 @@ pub struct CdtNode {
     pub object_id: u64,
     pub kind_tag: u16,
     pub rights: u32,
+    /// Monotonic non-zero allocation generation preventing recycled-slot ABA.
+    pub generation: u64,
+    /// `true` iff this node is the original object-owning root authority (never inherited).
+    pub is_owner: bool,
     pub state: CdtState,
     pub parent: CdtNodeId,
     pub first_child: CdtNodeId,
@@ -85,6 +89,8 @@ impl CdtNode {
             object_id: 0,
             kind_tag: 0,
             rights: 0,
+            generation: 0,
+            is_owner: false,
             state: CdtState::Dead,
             parent: CdtNodeId::NONE,
             first_child: CdtNodeId::NONE,
@@ -102,6 +108,7 @@ pub struct RevokedTarget {
     pub cap_id: CapId,
     pub object_id: u64,
     pub kind_tag: u16,
+    pub is_owner: bool,
 }
 
 /// Restartable, zero-allocation cursor for preemptible subtree revocation.
@@ -143,11 +150,19 @@ pub enum RevokeProgress {
 }
 
 /// Arena-backed Capability Derivation Tree with recyclable node IDs.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Cdt {
     nodes: Vec<CdtNode>,
     free_list: Vec<u32>,
     live_nodes: usize,
+    next_gen: u64,
+}
+
+impl Default for Cdt {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Cdt {
@@ -158,6 +173,7 @@ impl Cdt {
             nodes: Vec::new(),
             free_list: Vec::new(),
             live_nodes: 0,
+            next_gen: 1,
         }
     }
 
@@ -188,7 +204,18 @@ impl Cdt {
         self.nodes.get(id.0 as usize)
     }
 
-    fn alloc_slot(&mut self, node: CdtNode) -> CdtNodeId {
+    /// Returns the monotonic generation of an active node, or `0` if invalid/inactive.
+    #[inline]
+    pub fn generation(&self, id: CdtNodeId) -> u64 {
+        self.get(id)
+            .filter(|n| n.state == CdtState::Active)
+            .map_or(0, |n| n.generation)
+    }
+
+    fn alloc_slot(&mut self, mut node: CdtNode) -> CdtNodeId {
+        let gen_id = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        node.generation = gen_id;
         self.live_nodes += 1;
         if let Some(idx) = self.free_list.pop() {
             self.nodes[idx as usize] = node;
@@ -238,6 +265,8 @@ impl Cdt {
             object_id,
             kind_tag,
             rights,
+            generation: 0,
+            is_owner: true,
             state: CdtState::Active,
             parent: CdtNodeId::NONE,
             first_child: CdtNodeId::NONE,
@@ -261,7 +290,41 @@ impl Cdt {
         new_rights: u32,
     ) -> Result<CdtNodeId, i64> {
         let parent_node = *self.get(parent).ok_or(errno::ERR_BADCAP)?;
+        self.derive_checked(
+            parent,
+            None,
+            parent_node.object_id,
+            parent_node.kind_tag,
+            domain_id,
+            cap_id,
+            new_rights,
+        )
+    }
+
+    /// Derive a child capability node from `parent`, verifying optional monotonic `expected_gen`
+    /// and matching `(expected_object_id, expected_kind_tag)` to prevent recycled-node ABA.
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_checked(
+        &mut self,
+        parent: CdtNodeId,
+        expected_gen: Option<u64>,
+        expected_object_id: u64,
+        expected_kind_tag: u16,
+        domain_id: u32,
+        cap_id: CapId,
+        new_rights: u32,
+    ) -> Result<CdtNodeId, i64> {
+        let parent_node = *self.get(parent).ok_or(errno::ERR_BADCAP)?;
         if !self.is_live(parent) {
+            return Err(errno::ERR_REVOKED);
+        }
+        if let Some(exp_gen) = expected_gen {
+            if exp_gen == 0 || parent_node.generation != exp_gen {
+                return Err(errno::ERR_REVOKED);
+            }
+        }
+        if parent_node.object_id != expected_object_id || parent_node.kind_tag != expected_kind_tag
+        {
             return Err(errno::ERR_REVOKED);
         }
         if (new_rights & !parent_node.rights) != 0 {
@@ -275,6 +338,8 @@ impl Cdt {
             object_id: parent_node.object_id,
             kind_tag: parent_node.kind_tag,
             rights: new_rights,
+            generation: 0,
+            is_owner: false,
             state: CdtState::Active,
             parent,
             first_child: CdtNodeId::NONE,
@@ -330,15 +395,22 @@ impl Cdt {
 
         self.unlink_from_parent(node);
 
-        // Reparent all direct children to `parent`.
+        // Reparent all direct children to `parent`. When `parent` is `NONE` (closing a root),
+        // also clear each child's sibling links so detached roots do not retain dangling lists
+        // and never become object owners (`is_owner` remains `false`).
         if first_child.is_some() {
             let mut cur = first_child;
             let mut last_child = first_child;
             while cur.is_some() {
                 let cidx = cur.0 as usize;
+                let next = self.nodes[cidx].next_sibling;
                 self.nodes[cidx].parent = parent;
+                if parent.is_none() {
+                    self.nodes[cidx].prev_sibling = CdtNodeId::NONE;
+                    self.nodes[cidx].next_sibling = CdtNodeId::NONE;
+                }
                 last_child = cur;
-                cur = self.nodes[cidx].next_sibling;
+                cur = next;
             }
 
             if parent.is_some() {
@@ -428,6 +500,7 @@ impl Cdt {
                 cap_id: node_snapshot.cap_id,
                 object_id: node_snapshot.object_id,
                 kind_tag: node_snapshot.kind_tag,
+                is_owner: node_snapshot.is_owner,
             };
 
             if cur == job.root {

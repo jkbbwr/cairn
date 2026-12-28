@@ -27,6 +27,9 @@ pub const OBJ_TAG: u8 = 4;
 pub const OBJ_OFS_DELTA: u8 = 6;
 pub const OBJ_REF_DELTA: u8 = 7;
 
+/// Upper bound on reconstructed delta output size to defend against delta bombs.
+const MAX_DELTA_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Read a little-endian base-128 varint used by Git delta headers.
 fn read_delta_varint(data: &[u8], pos: &mut usize) -> GitResult<usize> {
     let mut val: usize = 0;
@@ -37,14 +40,20 @@ fn read_delta_varint(data: &[u8], pos: &mut usize) -> GitResult<usize> {
         }
         let b = data[*pos];
         *pos += 1;
-        if shift >= usize::BITS {
+        let low = (b & 0x7F) as usize;
+        let shifted = low
+            .checked_shl(shift)
+            .ok_or(GitError::CorruptPack("delta size varint overflow"))?;
+        if (shifted >> shift) != low {
             return Err(GitError::CorruptPack("delta size varint overflow"));
         }
-        val |= ((b & 0x7F) as usize) << shift;
+        val |= shifted;
         if (b & 0x80) == 0 {
             return Ok(val);
         }
-        shift += 7;
+        shift = shift
+            .checked_add(7)
+            .ok_or(GitError::CorruptPack("delta size varint overflow"))?;
     }
 }
 
@@ -57,8 +66,11 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> GitResult<Vec<u8>> {
     if src_size != base.len() {
         return Err(GitError::CorruptPack("delta base length mismatch"));
     }
+    if dst_size > MAX_DELTA_OUTPUT_BYTES {
+        return Err(GitError::CorruptPack("delta output size exceeds maximum limit"));
+    }
 
-    let mut out = Vec::with_capacity(dst_size);
+    let mut out = Vec::with_capacity(dst_size.min(65_536));
     while pos < delta.len() {
         let cmd = delta[pos];
         pos += 1;
@@ -129,6 +141,9 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> GitResult<Vec<u8>> {
             if end > base.len() {
                 return Err(GitError::CorruptPack("delta copy out of base bounds"));
             }
+            if out.len().checked_add(cp_size).is_none_or(|n| n > dst_size) {
+                return Err(GitError::CorruptPack("delta output exceeds declared target size"));
+            }
             out.extend_from_slice(&base[cp_off..end]);
         } else if cmd != 0 {
             // INSERT instruction: copy `cmd` literal bytes from delta stream.
@@ -138,6 +153,9 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> GitResult<Vec<u8>> {
                 .ok_or(GitError::CorruptPack("delta insert overflow"))?;
             if end > delta.len() {
                 return Err(GitError::CorruptPack("truncated delta insert bytes"));
+            }
+            if out.len().checked_add(len).is_none_or(|n| n > dst_size) {
+                return Err(GitError::CorruptPack("delta output exceeds declared target size"));
             }
             out.extend_from_slice(&delta[pos..end]);
             pos = end;
@@ -295,11 +313,16 @@ where
         return Err(GitError::CorruptPack("packfile trailing SHA-1 mismatch"));
     }
 
+    // Each pack entry requires at least 1 header byte + compressed payload bytes.
+    if obj_count > (body_end - 12) / 2 {
+        return Err(GitError::CorruptPack("packfile object count exceeds body size"));
+    }
+
     let mut pos = 12usize;
     let mut by_offset: BTreeMap<usize, GitObject> = BTreeMap::new();
     let mut by_oid: BTreeMap<Oid, GitObject> = BTreeMap::new();
     let mut pending: Vec<PendingDelta> = Vec::new();
-    let mut entry_offsets: Vec<usize> = Vec::with_capacity(obj_count);
+    let mut entry_offsets: Vec<usize> = Vec::with_capacity(obj_count.min(4096));
 
     for _ in 0..obj_count {
         if pos >= body_end {
@@ -320,11 +343,17 @@ where
             }
             b = pack[pos];
             pos += 1;
-            if shift >= usize::BITS {
+            let low = (b & 0x7F) as usize;
+            let shifted = low
+                .checked_shl(shift)
+                .ok_or(GitError::CorruptPack("pack object size overflow"))?;
+            if (shifted >> shift) != low {
                 return Err(GitError::CorruptPack("pack object size overflow"));
             }
-            size |= ((b & 0x7F) as usize) << shift;
-            shift += 7;
+            size |= shifted;
+            shift = shift
+                .checked_add(7)
+                .ok_or(GitError::CorruptPack("pack object size overflow"))?;
         }
 
         match obj_type {

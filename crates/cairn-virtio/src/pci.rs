@@ -581,23 +581,47 @@ impl VirtioPciTransport {
         }
         let iommu_cap = CapId(iommu_cqe.result as u32);
         let kind = iommu_cqe.aux32;
-        if cfg.require_hw_iommu {
-            if kind < iommu_kind::ARM_SMMUV3 || kind > iommu_kind::RISCV_IOMMU {
-                return Err(errno::ERR_INVAL);
-            }
-        } else if kind > iommu_kind::RISCV_IOMMU {
+        let kind_ok = if cfg.require_hw_iommu {
+            kind >= iommu_kind::ARM_SMMUV3 && kind <= iommu_kind::RISCV_IOMMU
+        } else {
+            kind <= iommu_kind::RISCV_IOMMU
+        };
+        if !kind_ok {
+            let _ = sys.submit_sync(Sqe {
+                opcode: opcode::OP_CAP_CLOSE,
+                cap_or_grant: iommu_cap.raw(),
+                user_data: bump_ud(next_ud),
+                ..Sqe::default()
+            });
             return Err(errno::ERR_INVAL);
         }
 
         // Step 4: Map user DMA memory (`dma_user_va` -> `dma_iova`, writable).
-        let map_cqe = sys.submit_sync(Sqe {
+        let map_cqe = match sys.submit_sync(Sqe {
             opcode: opcode::OP_IOMMU_MAP,
             cap_or_grant: iommu_cap.raw(),
             user_data: bump_ud(next_ud),
             args: [cfg.dma_iova, cfg.dma_user_va, cfg.dma_len, 1],
             ..Sqe::default()
-        })?;
+        }) {
+            Ok(cqe) => cqe,
+            Err(e) => {
+                let _ = sys.submit_sync(Sqe {
+                    opcode: opcode::OP_CAP_CLOSE,
+                    cap_or_grant: iommu_cap.raw(),
+                    user_data: bump_ud(next_ud),
+                    ..Sqe::default()
+                });
+                return Err(e);
+            }
+        };
         if map_cqe.result < 0 {
+            let _ = sys.submit_sync(Sqe {
+                opcode: opcode::OP_CAP_CLOSE,
+                cap_or_grant: iommu_cap.raw(),
+                user_data: bump_ud(next_ud),
+                ..Sqe::default()
+            });
             return Err(map_cqe.result);
         }
 
@@ -917,8 +941,8 @@ impl VirtioPciTransport {
         self.dma_len
     }
 
-    /// Resets the device (`device_status = 0`) and unmaps its DMA buffer on an initialization
-    /// failure path, ignoring secondary teardown errors.
+    /// Resets the device (`device_status = 0`), unmaps its DMA buffer, and closes its
+    /// `IommuDomain` capability on an initialization failure path, ignoring secondary errors.
     pub fn abort_and_unmap(self, sys: &mut SystemRing, next_ud: &mut u64) {
         if !self.common_cfg.is_null() {
             unsafe {
@@ -933,9 +957,16 @@ impl VirtioPciTransport {
             args: [self.dma_iova, self.dma_len, 0, 0],
             ..Sqe::default()
         });
+        let _ = sys.submit_sync(Sqe {
+            opcode: opcode::OP_CAP_CLOSE,
+            cap_or_grant: self.iommu_cap.raw(),
+            user_data: bump_ud(next_ud),
+            ..Sqe::default()
+        });
     }
 
-    /// Resets the VirtIO device (`device_status = 0`) and unmaps its DMA region from the IOMMU.
+    /// Resets the VirtIO device (`device_status = 0`), unmaps its DMA region from the IOMMU,
+    /// and closes its `IommuDomain` capability.
     pub fn shutdown_and_unmap(
         self,
         sys: &mut SystemRing,
@@ -943,17 +974,27 @@ impl VirtioPciTransport {
     ) -> Result<(), i64> {
         let _ = unsafe { self.reset() };
 
-        let unmap_cqe = sys.submit_sync(Sqe {
-            opcode: opcode::OP_IOMMU_UNMAP,
+        let unmap_res = sys
+            .submit_sync(Sqe {
+                opcode: opcode::OP_IOMMU_UNMAP,
+                cap_or_grant: self.iommu_cap.raw(),
+                user_data: bump_ud(next_ud),
+                args: [self.dma_iova, self.dma_len, 0, 0],
+                ..Sqe::default()
+            })
+            .and_then(|cqe| {
+                if cqe.result < 0 {
+                    Err(cqe.result)
+                } else {
+                    Ok(())
+                }
+            });
+        let _ = sys.submit_sync(Sqe {
+            opcode: opcode::OP_CAP_CLOSE,
             cap_or_grant: self.iommu_cap.raw(),
             user_data: bump_ud(next_ud),
-            args: [self.dma_iova, self.dma_len, 0, 0],
             ..Sqe::default()
-        })?;
-        if unmap_cqe.result < 0 {
-            Err(unmap_cqe.result)
-        } else {
-            Ok(())
-        }
+        });
+        unmap_res
     }
 }

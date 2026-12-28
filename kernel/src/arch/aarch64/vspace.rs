@@ -230,6 +230,34 @@ fn tlbi_va(asid: u16, va: u64) {
     }
 }
 
+/// Cleans dirty D-cache lines for `[pa, pa + len)` via HHDM to the Point of Unification (PoU)
+/// before issuing `ic ialluis`, per ARMv8-A ARM §B2.4.4. Elides `dc cvau` only when
+/// `CTR_EL0.IDC == 1` guarantees hardware D-cache to I-cache coherency.
+#[inline]
+fn clean_dcache_to_pou(pa: PhysAddr, len: usize) {
+    let ctr: u64;
+    unsafe {
+        asm!("mrs {0}, ctr_el0", out(reg) ctr, options(nomem, nostack));
+    }
+    // CTR_EL0.IDC (bit 28) == 1: data cache clean to PoU is not required for instruction fetch.
+    if (ctr & (1u64 << 28)) == 0 {
+        let dmin_line = ((ctr >> 16) & 0xF) as usize;
+        let line_size = 4usize << dmin_line;
+        let start = frame::phys_to_virt(pa) as usize;
+        let end = start.saturating_add(len);
+        let mut addr = start & !(line_size - 1);
+        while addr < end {
+            unsafe {
+                asm!("dc cvau, {0}", in(reg) addr, options(nostack, preserves_flags));
+            }
+            addr += line_size;
+        }
+    }
+    unsafe {
+        asm!("dsb ish", options(nomem, nostack));
+    }
+}
+
 /// 4-level AArch64 user address space (`TTBR0_EL1` root + ASID).
 pub struct VSpace {
     pub root_phys: PhysAddr,
@@ -307,6 +335,34 @@ impl VSpace {
         (attr_idx << 2) | ap | sh | AF | NG | xn
     }
 
+    #[inline]
+    fn decode_leaf_flags(entry: u64) -> MapFlags {
+        let ap = entry & (0b11 << 6);
+        let is_user = ap == AP_EL1_RW_EL0_RW || ap == AP_EL1_RO_EL0_RO;
+        let is_write = ap == AP_EL1_RW_EL0_RW || ap == AP_EL1_RW_EL0_NONE;
+        let mut flags = MapFlags::READ;
+        if is_user {
+            flags |= MapFlags::USER;
+            if (entry & UXN) == 0 {
+                flags |= MapFlags::EXEC;
+            }
+        } else if (entry & PXN) == 0 {
+            flags |= MapFlags::EXEC;
+        }
+        if is_write {
+            flags |= MapFlags::WRITE;
+        }
+        let attr_idx = (entry >> 2) & 0x7;
+        let mair: u64;
+        unsafe {
+            asm!("mrs {0}, mair_el1", out(reg) mair, options(nomem, nostack));
+        }
+        if ((mair >> (attr_idx * 8)) & 0xFF) == 0x00 {
+            flags |= MapFlags::DEVICE;
+        }
+        flags
+    }
+
     /// Maps a single 4 KiB physical frame `pa` at user virtual address `va` with `flags`.
     ///
     /// Intermediate L1/L2/L3 tables are allocated on demand from the physical frame allocator.
@@ -341,8 +397,11 @@ impl VSpace {
         mem.write_entry(l3_pa, l3_idx, pte);
         unsafe {
             asm!("dsb ishst", options(nomem, nostack));
-            if flags.contains(MapFlags::EXEC) {
-                // Ensure newly mapped executable code is visible to the instruction cache.
+        }
+        if flags.contains(MapFlags::EXEC) {
+            // Clean dirty D-cache lines to PoU before invalidating instruction caches.
+            clean_dcache_to_pou(pa, PAGE_SIZE);
+            unsafe {
                 asm!("ic ialluis", "dsb ish", "isb", options(nomem, nostack));
             }
         }
@@ -352,7 +411,10 @@ impl VSpace {
 
     /// Maps a 2 MiB physically contiguous, 2 MiB-aligned block `pa` at 2 MiB-aligned `va`
     /// using an AArch64 L2 block descriptor (`0b01`).
-    pub fn map_2m_page(&mut self, va: u64, pa: PhysAddr, flags: MapFlags) -> Result<(), i64> {
+    ///
+    /// If an empty L3 page table was detached from the L2 slot, returns `Ok(Some(old_l3_pa))`
+    /// so the caller can retire it via QSBR after cross-CPU TLB shootdown completes.
+    pub fn map_2m_page(&mut self, va: u64, pa: PhysAddr, flags: MapFlags) -> Result<Option<PhysAddr>, i64> {
         if (va & HUGE_PAGE_MASK) != 0
             || (pa.0 & HUGE_PAGE_MASK) != 0
             || va.checked_add(HUGE_PAGE_SIZE as u64).is_none_or(|end| end > USER_VA_LIMIT)
@@ -366,14 +428,14 @@ impl VSpace {
             pt_walk::walk_to_level_alloc::<AArch64PtConfig, _>(&mut mem, self.root_phys.0, 4, 1, va)?;
         let l2_idx = pt_walk::va_level_index(va, 1);
         let old = mem.read_entry(l2_pa, l2_idx);
-        let reclaimed = pt_walk::try_reclaim_empty_l0::<AArch64PtConfig, _>(
+        let reclaimed_l0 = pt_walk::try_reclaim_empty_l0::<AArch64PtConfig, _>(
             &mut mem,
             l2_pa,
             l2_idx,
             old,
             || Self::flush_asid(asid),
         )?;
-        if !reclaimed && (old & DESC_VALID) != 0 {
+        if reclaimed_l0.is_none() && (old & DESC_VALID) != 0 {
             mem.write_entry(l2_pa, l2_idx, 0);
             Self::flush_asid(asid);
         }
@@ -383,11 +445,14 @@ impl VSpace {
         mem.write_entry(l2_pa, l2_idx, block_desc);
         unsafe {
             asm!("dsb ishst", options(nomem, nostack));
-            if flags.contains(MapFlags::EXEC) {
+        }
+        if flags.contains(MapFlags::EXEC) {
+            clean_dcache_to_pou(pa, HUGE_PAGE_SIZE);
+            unsafe {
                 asm!("ic ialluis", "dsb ish", "isb", options(nomem, nostack));
             }
         }
-        Ok(())
+        Ok(reclaimed_l0.map(PhysAddr))
     }
 
     /// Unmaps a 2 MiB L2 block descriptor at 2 MiB-aligned `va`, invalidates TLB entries,
@@ -406,15 +471,14 @@ impl VSpace {
         Some(PhysAddr(pa))
     }
 
-    /// Unmaps the 4 KiB page at `va`, invalidates its TLB entry, and returns the
-    /// previously mapped physical address if present. Cleanly splits a 2 MiB L2 block
-    /// if `va` targets a 4 KiB sub-page within it.
-    pub fn unmap_page(&mut self, va: u64) -> Option<PhysAddr> {
+    /// Unmaps the 4 KiB page at `va`, propagating `Err(ERR_NOMEM)` if splitting an enclosing
+    /// 2 MiB L2 block fails under physical memory exhaustion.
+    pub fn try_unmap_page(&mut self, va: u64) -> Result<Option<PhysAddr>, i64> {
         if va >= USER_VA_LIMIT || (va & PAGE_OFFSET_MASK) != 0 {
-            return None;
+            return Ok(None);
         }
         let asid = self.asid;
-        match pt_walk::unmap_4k_walk::<AArch64PtConfig, _>(
+        match pt_walk::unmap_4k_walk_fallible::<AArch64PtConfig, _>(
             &mut KernelPtMem,
             self.root_phys.0,
             4,
@@ -422,33 +486,109 @@ impl VSpace {
             true,
             || Self::flush_asid(asid),
         )? {
-            Unmap4kOutcome::Split2m(pa) => {
+            None => Ok(None),
+            Some(Unmap4kOutcome::Split2m(pa)) => {
                 unsafe {
                     asm!("dsb ishst", options(nomem, nostack));
                 }
-                Some(PhysAddr(pa))
+                Ok(Some(PhysAddr(pa)))
             }
-            Unmap4kOutcome::Cleared4k(pa) => {
+            Some(Unmap4kOutcome::Cleared4k(pa)) => {
                 tlbi_va(asid, va);
-                Some(PhysAddr(pa))
+                Ok(Some(PhysAddr(pa)))
             }
         }
     }
 
-    /// Unmaps `pages` contiguous 4 KiB virtual pages starting at `va`, fast-pathing aligned
-    /// 2 MiB L2 block descriptors via [`Self::unmap_2m_page`] without splitting.
-    pub fn unmap_range(&mut self, va: u64, pages: usize) {
+    /// Unmaps the 4 KiB page at `va`, invalidates its TLB entry, and returns the
+    /// previously mapped physical address if present. Cleanly splits a 2 MiB L2 block
+    /// if `va` targets a 4 KiB sub-page within it.
+    pub fn unmap_page(&mut self, va: u64) -> Option<PhysAddr> {
+        self.try_unmap_page(va).ok().flatten()
+    }
+
+    /// Atomically unmaps `pages` contiguous 4 KiB virtual pages starting at `va`.
+    ///
+    /// Pre-splits any partial start/end 2 MiB boundaries BEFORE clearing any PTEs so an
+    /// out-of-memory failure (`Err(ERR_NOMEM)`) leaves all mappings intact.
+    pub fn try_unmap_range(&mut self, va: u64, pages: usize) -> Result<(), i64> {
+        if pages == 0 {
+            return Ok(());
+        }
+        let asid = self.asid;
+        let mut mem = KernelPtMem;
+        if ((va & HUGE_PAGE_MASK) != 0 || pages < 512)
+            && va < USER_VA_LIMIT
+            && pt_walk::ensure_split_2m::<AArch64PtConfig, _>(
+                &mut mem,
+                self.root_phys.0,
+                4,
+                va,
+                true,
+                || Self::flush_asid(asid),
+            )?
+        {
+            unsafe {
+                asm!("dsb ishst", options(nomem, nostack));
+            }
+        }
+        let end_va = va.wrapping_add((pages * PAGE_SIZE) as u64);
+        let last_va = va.wrapping_add(((pages - 1) * PAGE_SIZE) as u64);
+        if (end_va & HUGE_PAGE_MASK) != 0
+            && (last_va & !HUGE_PAGE_MASK) != (va & !HUGE_PAGE_MASK)
+            && last_va < USER_VA_LIMIT
+            && pt_walk::ensure_split_2m::<AArch64PtConfig, _>(
+                &mut mem,
+                self.root_phys.0,
+                4,
+                last_va,
+                true,
+                || Self::flush_asid(asid),
+            )?
+        {
+            unsafe {
+                asm!("dsb ishst", options(nomem, nostack));
+            }
+        }
         pt_walk::unmap_range_2m_fast(self, va, pages, Self::unmap_2m_page, Self::unmap_page);
+        Ok(())
+    }
+
+    /// Unmaps `pages` contiguous 4 KiB virtual pages starting at `va`, fast-pathing aligned
+    /// 2 MiB L2 block descriptors via [`Self::unmap_2m_page`] without splitting. For non-failable
+    /// revocation paths, falls back to unmapping the enclosing 2 MiB block on OOM split failure.
+    pub fn unmap_range(&mut self, va: u64, pages: usize) {
+        let mut i = 0usize;
+        while i < pages {
+            let cur_va = va.wrapping_add((i * PAGE_SIZE) as u64);
+            if (pages - i) >= 512
+                && (cur_va & HUGE_PAGE_MASK) == 0
+                && self.unmap_2m_page(cur_va).is_some()
+            {
+                i += 512;
+                continue;
+            }
+            if self.try_unmap_page(cur_va).is_err() {
+                let _ = self.unmap_2m_page(cur_va & !HUGE_PAGE_MASK);
+            }
+            i += 1;
+        }
     }
 
     /// Translates a user virtual address through this page table (supporting both 4 KiB
     /// L3 pages and 2 MiB L2 block descriptors) without mutating it.
     pub fn translate(&self, va: u64) -> Option<PhysAddr> {
+        self.translate_with_flags(va).map(|(pa, _)| pa)
+    }
+
+    /// Translates `va` and returns both its physical address and decoded leaf [`MapFlags`].
+    pub fn translate_with_flags(&self, va: u64) -> Option<(PhysAddr, MapFlags)> {
         if va >= USER_VA_LIMIT {
             return None;
         }
-        pt_walk::translate::<AArch64PtConfig, _>(&KernelPtMem, self.root_phys.0, 4, va)
-            .map(PhysAddr)
+        let (pa, entry, _) =
+            pt_walk::translate_entry::<AArch64PtConfig, _>(&KernelPtMem, self.root_phys.0, 4, va)?;
+        Some((PhysAddr(pa), Self::decode_leaf_flags(entry)))
     }
 
     /// Activates this `VSpace` on the current CPU by loading `TTBR0_EL1` with

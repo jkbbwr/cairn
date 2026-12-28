@@ -165,6 +165,7 @@ pub struct Ext4Volume<B: BlockDevice> {
     groups: Vec<BlockGroupDesc>,
     label: String,
     cache: BlockCache,
+    dirty: bool,
 }
 
 impl<B: BlockDevice> Ext4Volume<B> {
@@ -465,13 +466,24 @@ impl<B: BlockDevice> Ext4Volume<B> {
             }
         }
 
+        let Some(inode_table_bytes) =
+            (sb.inodes_per_group as u64).checked_mul(sb.inode_size as u64)
+        else {
+            return Err((blk, errno::ERR_INVAL));
+        };
+        let inode_table_blocks = inode_table_bytes.div_ceil(block_size as u64);
+
         let mut groups = Vec::with_capacity(group_count as usize);
         for g in 0..(group_count as usize) {
             let off = g * desc_size;
             let desc = BlockGroupDesc::from_bytes(&bgdt_raw[off..off + desc_size], is_64bit);
+            let Some(it_end) = desc.inode_table.checked_add(inode_table_blocks) else {
+                return Err((blk, errno::ERR_INVAL));
+            };
             if desc.block_bitmap >= sb.blocks_count
                 || desc.inode_bitmap >= sb.blocks_count
                 || desc.inode_table >= sb.blocks_count
+                || it_end > sb.blocks_count
             {
                 return Err((blk, errno::ERR_INVAL));
             }
@@ -486,6 +498,7 @@ impl<B: BlockDevice> Ext4Volume<B> {
             groups,
             label,
             cache,
+            dirty: false,
         };
 
         // Validate root inode (inode 2) is a directory.
@@ -497,11 +510,14 @@ impl<B: BlockDevice> Ext4Volume<B> {
     }
 
     /// Marks the superblock cleanly unmounted (`s_state = EXT4_VALID_FS`), writes
-    /// the superblock to disk, flushes the underlying block device, and invalidates
-    /// the in-memory block cache.
+    /// the superblock to disk when dirty (or not yet marked valid), flushes the
+    /// underlying block device, and invalidates the in-memory block cache.
     pub fn sync_and_unmount(&mut self) -> Result<(), i64> {
-        self.sb.state = EXT4_VALID_FS;
-        self.write_superblock()?;
+        if self.dirty || self.sb.state != EXT4_VALID_FS {
+            self.sb.state = EXT4_VALID_FS;
+            self.write_superblock()?;
+            self.dirty = false;
+        }
         self.blk.flush()?;
         self.cache.invalidate_all();
         Ok(())
@@ -545,6 +561,13 @@ impl<B: BlockDevice> Ext4Volume<B> {
     /// Returns metadata for `path` (does not follow a final symlink so `is_symlink` is observable).
     pub fn stat(&mut self, path: &str) -> Result<Ext4Stat, i64> {
         let ino = self.resolve_path(path)?;
+        self.stat_ino(ino)
+    }
+
+    /// Returns metadata for `rel_path` strictly confined under `root_path`
+    /// (does not follow a final symlink, rejects intermediate symlinks escaping `root_path`).
+    pub fn stat_confined(&mut self, root_path: &str, rel_path: &str) -> Result<Ext4Stat, i64> {
+        let ino = self.resolve_path_confined(root_path, rel_path, false)?;
         self.stat_ino(ino)
     }
 

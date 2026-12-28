@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 
 use crate::error::{GitError, GitResult};
 use crate::pack::PACK_MAGIC;
+use crate::repo::is_safe_branch_name;
 use crate::sha1::Oid;
 
 /// `pkt-line` flush packet (`0000`).
@@ -89,31 +90,33 @@ impl RefAdvertisement {
     /// Pick the default branch name and target OID to clone.
     pub fn default_branch(&self) -> Option<(String, Oid)> {
         if let Some(ref sym) = self.head_symref {
-            if let Some((_, oid)) = self.refs.iter().find(|(name, _)| name == sym) {
-                let short = sym.strip_prefix("refs/heads/").unwrap_or(sym);
+            if let Some(short) = sym.strip_prefix("refs/heads/")
+                && is_safe_branch_name(short)
+                && let Some((_, oid)) = self.refs.iter().find(|(name, _)| name == sym)
+            {
                 return Some((String::from(short), *oid));
             }
         }
         if let Some((_, head_oid)) = self.refs.iter().find(|(name, _)| name == "HEAD") {
-            if let Some((bname, oid)) = self
-                .refs
-                .iter()
-                .find(|(name, oid)| name.starts_with("refs/heads/") && oid == head_oid)
-            {
-                let short = bname.strip_prefix("refs/heads/").unwrap_or(bname);
+            if let Some((bname, oid)) = self.refs.iter().find(|(name, oid)| {
+                name.strip_prefix("refs/heads/")
+                    .is_some_and(is_safe_branch_name)
+                    && oid == head_oid
+            }) {
+                let short = bname.strip_prefix("refs/heads/").unwrap_or("main");
                 return Some((String::from(short), *oid));
             }
             return Some((String::from("main"), *head_oid));
         }
         for preferred in ["refs/heads/main", "refs/heads/master"] {
             if let Some((bname, oid)) = self.refs.iter().find(|(name, _)| name == preferred) {
-                let short = bname.strip_prefix("refs/heads/").unwrap_or(bname);
+                let short = bname.strip_prefix("refs/heads/").unwrap_or("main");
                 return Some((String::from(short), *oid));
             }
         }
-        self.refs.first().map(|(name, oid)| {
-            let short = name.strip_prefix("refs/heads/").unwrap_or(name);
-            (String::from(short), *oid)
+        self.refs.iter().find_map(|(name, oid)| {
+            let short = name.strip_prefix("refs/heads/")?;
+            is_safe_branch_name(short).then(|| (String::from(short), *oid))
         })
     }
 }
@@ -285,7 +288,12 @@ pub fn default_clone_dir(repo_url: &str) -> String {
     let trimmed = repo_url.trim_end_matches('/');
     let last = trimmed.rsplit('/').next().unwrap_or("repo");
     let stripped = last.strip_suffix(".git").unwrap_or(last);
-    if stripped.is_empty() {
+    if stripped.is_empty()
+        || stripped == "."
+        || stripped == ".."
+        || stripped.contains('\\')
+        || stripped.contains('\0')
+    {
         String::from("repo")
     } else {
         String::from(stripped)

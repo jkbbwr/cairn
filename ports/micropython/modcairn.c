@@ -201,6 +201,19 @@ static mp_obj_t cairn_store_py_put(size_t n_args, const mp_obj_t *pos_args, mp_m
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(cairn_store_py_put_obj, 2, cairn_store_py_put);
 
+static mp_obj_t cairn_bytes_and_free(uint8_t *buf, size_t cap, size_t len) {
+    nlr_buf_t nlr;
+    if (nlr_push(&nlr) == 0) {
+        mp_obj_t res = mp_obj_new_bytes(buf, len);
+        nlr_pop();
+        cairn_free(buf, cap, 16U);
+        return res;
+    } else {
+        cairn_free(buf, cap, 16U);
+        nlr_jump(nlr.ret_val);
+    }
+}
+
 static mp_obj_t cairn_store_py_get(mp_obj_t name_obj) {
     const char *name = mp_obj_str_get_str(name_obj);
     size_t cap = CAIRN_PY_IO_INIT_CAP;
@@ -216,9 +229,7 @@ static mp_obj_t cairn_store_py_get(mp_obj_t name_obj) {
             cairn_raise_err(n, 1);
         }
         if ((size_t)n < cap || cap >= CAIRN_PY_IO_MAX_CAP) {
-            mp_obj_t res = mp_obj_new_bytes(buf, (size_t)n);
-            cairn_free(buf, cap, 16U);
-            return res;
+            return cairn_bytes_and_free(buf, cap, (size_t)n);
         }
         cairn_free(buf, cap, 16U);
         cap *= 2U;
@@ -297,55 +308,61 @@ static mp_obj_t cairn_store_py_find(size_t n_args, const mp_obj_t *pos_args, mp_
         cairn_raise_err(got, 0);
     }
 
-    const char *p = (const char *)raw;
-    size_t total = (size_t)got;
-    size_t pos = 0;
-    while (pos < total) {
-        size_t line_start = pos;
-        while (pos < total && p[pos] != '\n') {
-            ++pos;
-        }
-        size_t line_len = pos - line_start;
-        if (pos < total && p[pos] == '\n') {
-            ++pos;
-        }
-        if (line_len == 0) {
-            continue;
-        }
-
-        /* Format: "<id>\t<name>\t<size>\t<0|1>\t<k1=v1,k2=v2>" */
-        const char *line = p + line_start;
-        const char *fields[5];
-        size_t flens[5];
-        size_t fi = 0;
-        size_t fstart = 0;
-        for (size_t j = 0; j <= line_len && fi < 5; ++j) {
-            if (j == line_len || line[j] == '\t') {
-                fields[fi] = line + fstart;
-                flens[fi] = j - fstart;
-                ++fi;
-                fstart = j + 1U;
+    nlr_buf_t nlr;
+    if (nlr_push(&nlr) == 0) {
+        const char *p = (const char *)raw;
+        size_t total = (size_t)got;
+        size_t pos = 0;
+        while (pos < total) {
+            size_t line_start = pos;
+            while (pos < total && p[pos] != '\n') {
+                ++pos;
             }
-        }
-        if (fi < 4) {
-            continue;
-        }
+            size_t line_len = pos - line_start;
+            if (pos < total && p[pos] == '\n') {
+                ++pos;
+            }
+            if (line_len == 0) {
+                continue;
+            }
 
-        mp_obj_t rec = mp_obj_new_dict(5);
-        mp_obj_dict_store(rec, MP_OBJ_NEW_QSTR(MP_QSTR_id),
-            mp_obj_new_int_from_ull(parse_u64_slice(fields[0], flens[0])));
-        mp_obj_dict_store(rec, MP_OBJ_NEW_QSTR(MP_QSTR_name),
-            mp_obj_new_str(fields[1], flens[1]));
-        mp_obj_dict_store(rec, MP_OBJ_NEW_QSTR(MP_QSTR_size),
-            mp_obj_new_int_from_ull(parse_u64_slice(fields[2], flens[2])));
-        bool sealed = (flens[3] > 0 && fields[3][0] == '1');
-        mp_obj_dict_store(rec, MP_OBJ_NEW_QSTR(MP_QSTR_sealed), mp_obj_new_bool(sealed));
-        mp_obj_t tags_dict = (fi >= 5) ? parse_tags_dict(fields[4], flens[4]) : mp_obj_new_dict(0);
-        mp_obj_dict_store(rec, MP_OBJ_NEW_QSTR(MP_QSTR_tags), tags_dict);
-        mp_obj_list_append(list, rec);
+            /* Format: "<id>\t<name>\t<size>\t<0|1>\t<k1=v1,k2=v2>" */
+            const char *line = p + line_start;
+            const char *fields[5];
+            size_t flens[5];
+            size_t fi = 0;
+            size_t fstart = 0;
+            for (size_t j = 0; j <= line_len && fi < 5; ++j) {
+                if (j == line_len || line[j] == '\t') {
+                    fields[fi] = line + fstart;
+                    flens[fi] = j - fstart;
+                    ++fi;
+                    fstart = j + 1U;
+                }
+            }
+            if (fi < 4) {
+                continue;
+            }
+
+            mp_obj_t rec = mp_obj_new_dict(5);
+            mp_obj_dict_store(rec, MP_OBJ_NEW_QSTR(MP_QSTR_id),
+                mp_obj_new_int_from_ull(parse_u64_slice(fields[0], flens[0])));
+            mp_obj_dict_store(rec, MP_OBJ_NEW_QSTR(MP_QSTR_name),
+                mp_obj_new_str(fields[1], flens[1]));
+            mp_obj_dict_store(rec, MP_OBJ_NEW_QSTR(MP_QSTR_size),
+                mp_obj_new_int_from_ull(parse_u64_slice(fields[2], flens[2])));
+            bool sealed = (flens[3] > 0 && fields[3][0] == '1');
+            mp_obj_dict_store(rec, MP_OBJ_NEW_QSTR(MP_QSTR_sealed), mp_obj_new_bool(sealed));
+            mp_obj_t tags_dict = (fi >= 5) ? parse_tags_dict(fields[4], flens[4]) : mp_obj_new_dict(0);
+            mp_obj_dict_store(rec, MP_OBJ_NEW_QSTR(MP_QSTR_tags), tags_dict);
+            mp_obj_list_append(list, rec);
+        }
+        nlr_pop();
+        cairn_free(raw, cap, 16U);
+    } else {
+        cairn_free(raw, cap, 16U);
+        nlr_jump(nlr.ret_val);
     }
-
-    cairn_free(raw, cap, 16U);
     return list;
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(cairn_store_py_find_obj, 0, cairn_store_py_find);
@@ -446,9 +463,7 @@ static mp_obj_t cairn_fs_py_read(mp_obj_t path_obj) {
             cairn_raise_err(n, 1);
         }
         if ((size_t)n < cap || cap >= CAIRN_PY_IO_MAX_CAP) {
-            mp_obj_t res = mp_obj_new_bytes(buf, (size_t)n);
-            cairn_free(buf, cap, 16U);
-            return res;
+            return cairn_bytes_and_free(buf, cap, (size_t)n);
         }
         cairn_free(buf, cap, 16U);
         cap *= 2U;
@@ -494,30 +509,36 @@ static mp_obj_t cairn_fs_py_ls(size_t n_args, const mp_obj_t *args) {
         cairn_raise_err(got, 1);
     }
 
-    const char *p = (const char *)raw;
-    size_t total = (size_t)got;
-    size_t pos = 0;
-    while (pos < total) {
-        size_t line_start = pos;
-        while (pos < total && p[pos] != '\n') {
-            ++pos;
+    nlr_buf_t nlr;
+    if (nlr_push(&nlr) == 0) {
+        const char *p = (const char *)raw;
+        size_t total = (size_t)got;
+        size_t pos = 0;
+        while (pos < total) {
+            size_t line_start = pos;
+            while (pos < total && p[pos] != '\n') {
+                ++pos;
+            }
+            size_t line_len = pos - line_start;
+            if (pos < total && p[pos] == '\n') {
+                ++pos;
+            }
+            if (line_len == 0) {
+                continue;
+            }
+            const char *line = p + line_start;
+            const char *tab = (const char *)memchr(line, '\t', line_len);
+            size_t name_len = (tab != NULL) ? (size_t)(tab - line) : line_len;
+            if (name_len > 0) {
+                mp_obj_list_append(list, mp_obj_new_str(line, name_len));
+            }
         }
-        size_t line_len = pos - line_start;
-        if (pos < total && p[pos] == '\n') {
-            ++pos;
-        }
-        if (line_len == 0) {
-            continue;
-        }
-        const char *line = p + line_start;
-        const char *tab = (const char *)memchr(line, '\t', line_len);
-        size_t name_len = (tab != NULL) ? (size_t)(tab - line) : line_len;
-        if (name_len > 0) {
-            mp_obj_list_append(list, mp_obj_new_str(line, name_len));
-        }
+        nlr_pop();
+        cairn_free(raw, cap, 16U);
+    } else {
+        cairn_free(raw, cap, 16U);
+        nlr_jump(nlr.ret_val);
     }
-
-    cairn_free(raw, cap, 16U);
     return list;
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(cairn_fs_py_ls_obj, 0, 1, cairn_fs_py_ls);
@@ -601,9 +622,7 @@ static mp_obj_t cairn_net_py_http_get(size_t n_args, const mp_obj_t *pos_args, m
         cairn_free(buf, CAIRN_PY_HTTP_MAX_CAP, 16U);
         cairn_raise_err(n, 0);
     }
-    mp_obj_t res = mp_obj_new_bytes(buf, (size_t)n);
-    cairn_free(buf, CAIRN_PY_HTTP_MAX_CAP, 16U);
-    return res;
+    return cairn_bytes_and_free(buf, CAIRN_PY_HTTP_MAX_CAP, (size_t)n);
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(cairn_net_py_http_get_obj, 1, cairn_net_py_http_get);
 
@@ -711,9 +730,7 @@ static mp_obj_t cairn_tcp_stream_recv(size_t n_args, const mp_obj_t *args) {
         cairn_free(buf, (size_t)want, 16U);
         cairn_raise_err(n, 0);
     }
-    mp_obj_t res = mp_obj_new_bytes(buf, (size_t)n);
-    cairn_free(buf, (size_t)want, 16U);
-    return res;
+    return cairn_bytes_and_free(buf, (size_t)want, (size_t)n);
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(cairn_tcp_stream_recv_obj, 1, 2, cairn_tcp_stream_recv);
 
@@ -1063,8 +1080,7 @@ static mp_obj_t cairn_proc_py_run(size_t n_args, const mp_obj_t *args) {
         cairn_raise_err(n, 0);
     }
 
-    mp_obj_t stdout_bytes = mp_obj_new_bytes(out_buf, (size_t)n);
-    cairn_free(out_buf, CAIRN_PY_PROC_OUT_CAP, 16U);
+    mp_obj_t stdout_bytes = cairn_bytes_and_free(out_buf, CAIRN_PY_PROC_OUT_CAP, (size_t)n);
 
     mp_obj_t pair[2] = {
         mp_obj_new_int(exit_code),

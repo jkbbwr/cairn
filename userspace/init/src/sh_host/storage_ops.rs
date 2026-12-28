@@ -14,6 +14,144 @@ use cairn_test::errno;
 use super::InitShellHost;
 use crate::supervisor::{ext4_subpath, fat_kind_name, strip_ext4_prefix};
 
+/// Returns `true` when `name` is a protected system configuration or shell startup object
+/// that unprivileged `User`-tier callers must never create, overwrite, tag, seal, or delete.
+pub(crate) fn is_protected_system_store_object(name: &str) -> bool {
+    matches!(
+        name,
+        "sh-rc" | "sh-aliases" | "boot.tree" | "net.conf" | "mounts.conf"
+    )
+}
+
+/// Returns `true` when an untrusted `User`-tier caller attempts to set or strip a privileged
+/// store metadata tag (`owner=sys|system|root|admin` [or `stone` unless `allow_stone_owner`],
+/// `tier`/`launch_tier` = `system|admin|kernel`, or privileged `audio` rights beyond `play`).
+pub(crate) fn is_forbidden_user_store_tag(
+    key: &str,
+    val: Option<&str>,
+    allow_stone_owner: bool,
+) -> bool {
+    match key {
+        "owner" => match val {
+            None => true,
+            Some(v) => {
+                v.eq_ignore_ascii_case("sys")
+                    || v.eq_ignore_ascii_case("system")
+                    || v.eq_ignore_ascii_case("root")
+                    || v.eq_ignore_ascii_case("admin")
+                    || (!allow_stone_owner && v.eq_ignore_ascii_case("stone"))
+            }
+        },
+        "tier" | "launch_tier" => match val {
+            None => false,
+            Some(v) => {
+                v.eq_ignore_ascii_case("system")
+                    || v.eq_ignore_ascii_case("admin")
+                    || v.eq_ignore_ascii_case("kernel")
+            }
+        },
+        "audio" => match val {
+            None => false,
+            Some(v) => !v.eq_ignore_ascii_case("play"),
+        },
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_system_owner_val(val: &str) -> bool {
+    val.eq_ignore_ascii_case("sys") || val.eq_ignore_ascii_case("system")
+}
+
+/// Checks whether `name` (or `#<id>`) refers to a protected system object or any existing
+/// `owner=sys|system` object in out-of-process `store-svc`.
+pub(crate) fn is_system_owned_in_store_svc(
+    svc: &mut cairn_svc::store_svc::StoreServiceClient,
+    sys: &mut cairn_test::SystemRing,
+    name: &str,
+) -> bool {
+    if is_protected_system_store_object(name) {
+        return true;
+    }
+    let mut buf = [0u8; 4096];
+    if let Some(id_str) = name.strip_prefix('#')
+        && let Ok(id) = id_str.parse::<u64>()
+    {
+        if let Ok(len) = svc.meta_by_id_raw(sys, id, &mut buf) {
+            let mut r = WireReader::new(&buf[..len]);
+            if let Some(hdr) = decode_obj_record_header(&mut r) {
+                if is_protected_system_store_object(hdr.name) {
+                    return true;
+                }
+                for _ in 0..hdr.tag_count {
+                    if let Some((k, v)) = decode_kv_pair(&mut r) {
+                        if k == "owner" && is_system_owner_val(v) {
+                            return true;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    if let Ok(len) = svc.query_raw(sys, &[("name", name)], &mut buf) {
+        let mut r = WireReader::new(&buf[..len]);
+        if let Some(count) = r.read_u16() {
+            for _ in 0..count {
+                let Some(hdr) = decode_obj_record_header(&mut r) else {
+                    break;
+                };
+                let is_match = hdr.name == name;
+                for _ in 0..hdr.tag_count {
+                    let Some((k, v)) = decode_kv_pair(&mut r) else {
+                        return false;
+                    };
+                    if is_match && k == "owner" && is_system_owner_val(v) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether `name` (or `#<id>`) refers to a protected system object or any existing
+/// `owner=sys|system` object in an embedded `CairnStore`.
+pub(crate) fn is_system_owned_in_embedded_store(
+    store: &cairn_store::CairnStore<cairn_fs::VirtioBlkDriver>,
+    name: &str,
+) -> bool {
+    if is_protected_system_store_object(name) {
+        return true;
+    }
+    if let Some(id_str) = name.strip_prefix('#')
+        && let Ok(id) = id_str.parse::<u64>()
+    {
+        if let Ok(meta) = store.meta(id) {
+            if meta.name().is_some_and(is_protected_system_store_object) {
+                return true;
+            }
+            if meta
+                .tags
+                .iter()
+                .any(|t| t.key == "owner" && is_system_owner_val(&t.val))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    store.query(&[("name", name)]).iter().any(|m| {
+        m.name() == Some(name)
+            && m.tags
+                .iter()
+                .any(|t| t.key == "owner" && is_system_owner_val(&t.val))
+    })
+}
+
 /// Returns `true` when `path` targets one of the out-of-process `fs-svc` mount namespaces
 /// (`/tmp`, `/ext4`, `/fat`, or `/host`).
 pub(crate) fn is_fs_svc_mount_path(path: &str) -> bool {
@@ -81,6 +219,20 @@ pub(crate) fn store_svc_get_by_id_all(
 }
 
 impl InitShellHost {
+    pub(super) fn is_system_owned_store_object(&mut self, name: &str) -> bool {
+        if is_protected_system_store_object(name) {
+            return true;
+        }
+        if let Some((svc, _, _)) = self.store_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            return is_system_owned_in_store_svc(svc, sys, name);
+        }
+        if let Some(store) = self.store.as_ref() {
+            return is_system_owned_in_embedded_store(store, name);
+        }
+        false
+    }
+
     pub(super) fn blk_info_impl(&mut self) -> Result<(u64, u32, String), i64> {
         self.ensure_blk_mounted()?;
         let (drv, vol) = self.blk.as_ref().ok_or(errno::ERR_INVAL)?;

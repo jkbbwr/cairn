@@ -154,41 +154,48 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                         .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
                         .and_then(BrokerRecord::from_bytes)
                     {
-                        Some(rec) if rec.name_len > 0 => {
-                            let min_tier = rec.tier.min(TrustTier::Untrusted as u8);
-                            let max_client_tier = max_client_tier_raw as u8;
-                            let target_name = rec.name_str();
+                        Some(rec) => {
+                            let name_valid = rec.name_len > 0
+                                && core::str::from_utf8(&rec.name[..rec.name_len as usize])
+                                    .is_ok();
+                            let proto_valid =
+                                core::str::from_utf8(&rec.protocol[..rec.proto_len as usize])
+                                    .is_ok();
+                            if !name_valid || !proto_valid {
+                                errno::ERR_INVAL
+                            } else {
+                                let min_tier = rec.tier.min(TrustTier::Untrusted as u8);
+                                let max_client_tier = max_client_tier_raw as u8;
+                                let target_name = rec.name_str();
 
-                            if let Some(existing) = state
-                                .services
-                                .iter_mut()
-                                .find(|e| e.record.name_str() == target_name)
-                            {
-                                if owner_domain_id != existing.owner_domain_id
-                                    && owner_domain_id != existing.record.domain_id
+                                if let Some(existing) = state
+                                    .services
+                                    .iter_mut()
+                                    .find(|e| e.record.name_str() == target_name)
                                 {
-                                    errno::ERR_PERM
+                                    if owner_domain_id != existing.owner_domain_id {
+                                        errno::ERR_PERM
+                                    } else {
+                                        existing.record = rec;
+                                        existing.min_tier = min_tier;
+                                        existing.max_client_tier = max_client_tier;
+                                        errno::OK
+                                    }
+                                } else if state.services.len() >= MAX_SERVICES {
+                                    errno::ERR_NOMEM
                                 } else {
-                                    existing.record = rec;
-                                    existing.owner_domain_id = owner_domain_id;
-                                    existing.min_tier = min_tier;
-                                    existing.max_client_tier = max_client_tier;
+                                    state.services.push(ServiceEntry {
+                                        record: rec,
+                                        owner_domain_id,
+                                        min_tier,
+                                        max_client_tier,
+                                        connect_grants: 0,
+                                    });
                                     errno::OK
                                 }
-                            } else if state.services.len() >= MAX_SERVICES {
-                                errno::ERR_NOMEM
-                            } else {
-                                state.services.push(ServiceEntry {
-                                    record: rec,
-                                    owner_domain_id,
-                                    min_tier,
-                                    max_client_tier,
-                                    connect_grants: 0,
-                                });
-                                errno::OK
                             }
                         }
-                        _ => errno::ERR_INVAL,
+                        None => errno::ERR_INVAL,
                     }
                 };
                 let _ = srv.release_slot(sqe.slot_idx);
@@ -296,9 +303,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                 .position(|e| e.record.name_str() == name)
                             {
                                 let entry = &state.services[pos];
-                                let allowed = caller_domain_id == entry.owner_domain_id
-                                    || caller_domain_id == entry.record.domain_id;
-                                if allowed {
+                                if caller_domain_id == entry.owner_domain_id {
                                     state.services.remove(pos);
                                     errno::OK
                                 } else {

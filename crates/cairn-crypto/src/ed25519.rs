@@ -141,16 +141,23 @@ impl EdPoint {
         }
     }
 
+    #[inline]
+    fn cmov(cond: u64, dst: &mut Self, src: Self) {
+        Fe::cmov(cond, &mut dst.x, src.x);
+        Fe::cmov(cond, &mut dst.y, src.y);
+        Fe::cmov(cond, &mut dst.z, src.z);
+        Fe::cmov(cond, &mut dst.t, src.t);
+    }
+
     fn scalar_mul(self, scalar_le: &[u8; 32]) -> Self {
         let d = ed25519_d();
         let d2 = d.add(d);
         let mut acc = Self::IDENTITY;
         for bit_idx in (0..256).rev() {
             acc = acc.double();
-            let bit = (scalar_le[bit_idx / 8] >> (bit_idx % 8)) & 1;
-            if bit == 1 {
-                acc = acc.add(self, d2);
-            }
+            let sum = acc.add(self, d2);
+            let bit = ((scalar_le[bit_idx / 8] >> (bit_idx % 8)) & 1) as u64;
+            Self::cmov(bit, &mut acc, sum);
         }
         acc
     }
@@ -169,11 +176,16 @@ fn ed25519_reduce_scalar_64(input: &[u8; 64]) -> [u8; 32] {
         rem[2] = (rem[2] << 1) | (rem[1] >> 63);
         rem[1] = (rem[1] << 1) | (rem[0] >> 63);
         rem[0] = (rem[0] << 1) | bit;
-        if carry != 0 || u256_cmp(&rem, &ED25519_L) != Ordering::Less {
-            rem = u256_sub_raw(&rem, &ED25519_L).0;
+        let (diff, borrow) = u256_sub_raw(&rem, &ED25519_L);
+        let do_sub = carry | (borrow ^ 1);
+        let mask = 0u64.wrapping_sub(do_sub);
+        for j in 0..4 {
+            rem[j] ^= mask & (rem[j] ^ diff[j]);
         }
     }
-    u256_to_le_bytes(&rem)
+    let out = u256_to_le_bytes(&rem);
+    crate::zeroize_u64s(&mut rem);
+    out
 }
 
 /// Verifies an RFC 8032 Ed25519 `signature` over `message` against `public_key`.
@@ -210,32 +222,35 @@ pub fn ed25519_verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64
 
 /// Derives the 32-byte RFC 8032 Ed25519 public key from a 32-byte private `seed`.
 pub fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
-    let digest = sha512(seed);
+    let mut digest = sha512(seed);
     let mut s = [0u8; 32];
     s.copy_from_slice(&digest[..32]);
     s[0] &= 248;
     s[31] &= 127;
     s[31] |= 64;
-    EdPoint::basepoint().scalar_mul(&s).compress()
+    let pk = EdPoint::basepoint().scalar_mul(&s).compress();
+    crate::zeroize_bytes(&mut digest);
+    crate::zeroize_bytes(&mut s);
+    pk
 }
 
 /// Computes an RFC 8032 deterministic Ed25519 signature over `message` using `seed`.
 pub fn ed25519_sign(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
-    let digest = sha512(seed);
+    let mut digest = sha512(seed);
     let mut a_bytes = [0u8; 32];
     a_bytes.copy_from_slice(&digest[..32]);
     a_bytes[0] &= 248;
     a_bytes[31] &= 127;
     a_bytes[31] |= 64;
-    let prefix = &digest[32..64];
 
     let pk = EdPoint::basepoint().scalar_mul(&a_bytes).compress();
 
     // r = SHA512(prefix || message) mod L
     let mut rh = Sha512::new();
-    rh.update(prefix);
+    rh.update(&digest[32..64]);
     rh.update(message);
-    let r_scalar = ed25519_reduce_scalar_64(&rh.finalize());
+    let mut r_hash = rh.finalize();
+    let mut r_scalar = ed25519_reduce_scalar_64(&r_hash);
     let r_bytes = EdPoint::basepoint().scalar_mul(&r_scalar).compress();
 
     // k = SHA512(R || pk || message) mod L
@@ -246,9 +261,9 @@ pub fn ed25519_sign(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
     let k_scalar = ed25519_reduce_scalar_64(&kh.finalize());
 
     // S = (r + k * a) mod L
-    let r_u = u256_from_le_bytes(&r_scalar);
+    let mut r_u = u256_from_le_bytes(&r_scalar);
     let k_u = u256_from_le_bytes(&k_scalar);
-    let a_u = u256_from_le_bytes(&a_bytes);
+    let mut a_u = u256_from_le_bytes(&a_bytes);
     let mut prod = [0u64; 8];
     for i in 0..4 {
         let mut carry = 0u128;
@@ -275,6 +290,15 @@ pub fn ed25519_sign(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
         prod_bytes[i * 8..(i + 1) * 8].copy_from_slice(&prod[i].to_le_bytes());
     }
     let s_bytes = ed25519_reduce_scalar_64(&prod_bytes);
+
+    crate::zeroize_bytes(&mut digest);
+    crate::zeroize_bytes(&mut a_bytes);
+    crate::zeroize_bytes(&mut r_hash);
+    crate::zeroize_bytes(&mut r_scalar);
+    crate::zeroize_u64s(&mut r_u);
+    crate::zeroize_u64s(&mut a_u);
+    crate::zeroize_u64s(&mut prod);
+    crate::zeroize_bytes(&mut prod_bytes);
 
     let mut sig = [0u8; 64];
     sig[..32].copy_from_slice(&r_bytes);

@@ -71,6 +71,8 @@ pub(crate) struct TrackedDomain {
     pub(crate) lifecycle_mailbox_va: usize,
     /// Optional peer wakeup `Doorbell` capability rung after posting to `lifecycle_mailbox_va`.
     pub(crate) doorbell_cap: Option<CapId>,
+    /// `true` for core supervised `boot.tree` service domains owned by `InitShellHost` service slots.
+    pub(crate) is_core_service: bool,
 }
 
 impl TrackedDomain {

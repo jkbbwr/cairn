@@ -110,16 +110,14 @@ pub enum Unmap4kOutcome {
     Cleared4k(u64),
 }
 
-/// Translates `va` through a `levels`-deep radix table without mutating it.
-///
-/// Supports 4 KiB leaves as well as higher-level huge/mega/gigapage leaves whenever
-/// `C::is_leaf(entry, level)` returns `true`.
-pub fn translate<C: PtConfig, M: PtMem>(
+/// Translates `va` through a `levels`-deep radix table without mutating it, returning
+/// `(phys_addr, raw_leaf_entry, leaf_level)`.
+pub fn translate_entry<C: PtConfig, M: PtMem>(
     mem: &M,
     root_pa: u64,
     levels: usize,
     va: u64,
-) -> Option<u64> {
+) -> Option<(u64, u64, usize)> {
     let mut table_pa = root_pa;
     for level in (0..levels).rev() {
         let idx = va_level_index(va, level);
@@ -131,7 +129,7 @@ pub fn translate<C: PtConfig, M: PtMem>(
             let shift = 12 + level * 9;
             let offset_mask = (1u64 << shift) - 1;
             let base = C::entry_addr(entry, level) & !offset_mask;
-            return Some(base | (va & offset_mask));
+            return Some((base | (va & offset_mask), entry, level));
         }
         if C::is_branch(entry, level) && level > 0 {
             table_pa = C::entry_addr(entry, level);
@@ -140,6 +138,43 @@ pub fn translate<C: PtConfig, M: PtMem>(
         }
     }
     None
+}
+
+/// Translates `va` through a `levels`-deep radix table without mutating it.
+///
+/// Supports 4 KiB leaves as well as higher-level huge/mega/gigapage leaves whenever
+/// `C::is_leaf(entry, level)` returns `true`.
+pub fn translate<C: PtConfig, M: PtMem>(
+    mem: &M,
+    root_pa: u64,
+    levels: usize,
+    va: u64,
+) -> Option<u64> {
+    translate_entry::<C, M>(mem, root_pa, levels, va).map(|(pa, _, _)| pa)
+}
+
+/// If `va` currently falls inside a level-1 (2 MiB) leaf mapping, splits it into 512
+/// identical 4 KiB level-0 entries and returns `Ok(true)`. Returns `Ok(false)` if `va`
+/// is not inside a 2 MiB leaf, or `Err(ERR_NOMEM)` if allocating the new L0 table fails
+/// (leaving the existing 2 MiB leaf completely untouched).
+pub fn ensure_split_2m<C: PtConfig, M: PtMem>(
+    mem: &mut M,
+    root_pa: u64,
+    levels: usize,
+    va: u64,
+    split_bbm: bool,
+    on_split_flush: impl FnOnce(),
+) -> Result<bool, i64> {
+    let Some(l1_pa) = walk_to_level::<C, M>(mem, root_pa, levels, 1, va) else {
+        return Ok(false);
+    };
+    let l1_idx = va_level_index(va, 1);
+    let entry = mem.read_entry(l1_pa, l1_idx);
+    if !C::is_leaf(entry, 1) {
+        return Ok(false);
+    }
+    split_2m_entry::<C, M>(mem, l1_pa, l1_idx, entry, None, split_bbm, on_split_flush)?;
+    Ok(true)
 }
 
 /// Splits a level-1 (2 MiB) leaf descriptor at `(l1_pa, l1_idx)` into a newly allocated
@@ -263,17 +298,18 @@ pub fn walk_to_level<C: PtConfig, M: PtMem>(
 
 /// Inspects `old_entry` at level-1 `(l1_pa, l1_idx)` prior to installing a 2 MiB leaf:
 /// if it points to an L0 table whose 512 entries are all invalid, clears the slot, invokes
-/// `on_flush`, frees the empty L0 table, and returns `Ok(true)`. Returns `Err(ERR_BUSY)` if
-/// any L0 entry is still valid, or `Ok(false)` if `old_entry` is not a branch.
+/// `on_flush`, and returns `Ok(Some(old_l0_pa))` so the caller can retire/free the detached
+/// table AFTER cross-CPU TLB/paging-structure shootdown completes. Returns `Err(ERR_BUSY)` if
+/// any L0 entry is still valid, or `Ok(None)` if `old_entry` is not a branch.
 pub fn try_reclaim_empty_l0<C: PtConfig, M: PtMem>(
     mem: &mut M,
     l1_pa: u64,
     l1_idx: usize,
     old_entry: u64,
     on_flush: impl FnOnce(),
-) -> Result<bool, i64> {
+) -> Result<Option<u64>, i64> {
     if !C::is_branch(old_entry, 1) {
-        return Ok(false);
+        return Ok(None);
     }
     let old_l0_pa = C::entry_addr(old_entry, 1);
     for i in 0..512usize {
@@ -283,20 +319,19 @@ pub fn try_reclaim_empty_l0<C: PtConfig, M: PtMem>(
     }
     mem.write_entry(l1_pa, l1_idx, 0);
     on_flush();
-    mem.free_table(old_l0_pa);
-    Ok(true)
+    Ok(Some(old_l0_pa))
 }
 
 /// Unmaps a single 4 KiB page at `va`, cleanly splitting a 2 MiB level-1 leaf if `va` falls
-/// inside one.
-pub fn unmap_4k_walk<C: PtConfig, M: PtMem>(
+/// inside one, and propagating `Err(ERR_NOMEM)` if allocating the split L0 table fails.
+pub fn unmap_4k_walk_fallible<C: PtConfig, M: PtMem>(
     mem: &mut M,
     root_pa: u64,
     levels: usize,
     va: u64,
     split_bbm: bool,
     on_split_flush: impl FnOnce(),
-) -> Option<Unmap4kOutcome> {
+) -> Result<Option<Unmap4kOutcome>, i64> {
     let mut table_pa = root_pa;
     let l0_idx = va_level_index(va, 0);
     let mut flush_opt = Some(on_split_flush);
@@ -318,21 +353,35 @@ pub fn unmap_4k_walk<C: PtConfig, M: PtMem>(
                 Some(l0_idx),
                 split_bbm,
                 flush,
-            )
-            .ok()?;
-            return Some(Unmap4kOutcome::Split2m(target_pa));
+            )?;
+            return Ok(Some(Unmap4kOutcome::Split2m(target_pa)));
         } else {
-            return None;
+            return Ok(None);
         }
     }
 
     let entry = mem.read_entry(table_pa, l0_idx);
     if !C::is_leaf(entry, 0) {
-        return None;
+        return Ok(None);
     }
     let old_pa = C::entry_addr(entry, 0);
     mem.write_entry(table_pa, l0_idx, 0);
-    Some(Unmap4kOutcome::Cleared4k(old_pa))
+    Ok(Some(Unmap4kOutcome::Cleared4k(old_pa)))
+}
+
+/// Unmaps a single 4 KiB page at `va`, cleanly splitting a 2 MiB level-1 leaf if `va` falls
+/// inside one.
+pub fn unmap_4k_walk<C: PtConfig, M: PtMem>(
+    mem: &mut M,
+    root_pa: u64,
+    levels: usize,
+    va: u64,
+    split_bbm: bool,
+    on_split_flush: impl FnOnce(),
+) -> Option<Unmap4kOutcome> {
+    unmap_4k_walk_fallible::<C, M>(mem, root_pa, levels, va, split_bbm, on_split_flush)
+        .ok()
+        .flatten()
 }
 
 /// Unmaps a 2 MiB level-1 leaf descriptor at 2 MiB-aligned `va`, returning its base PA.
@@ -556,8 +605,9 @@ mod tests {
         let mut flushed = false;
         assert_eq!(
             try_reclaim_empty_l0::<ArmCfg, _>(&mut mem, l1, l1_idx, old, || flushed = true),
-            Ok(true)
+            Ok(Some(l0))
         );
+        mem.free_table(l0);
         assert!(flushed);
 
         let block_attrs = (1u64 << 10) | (1u64 << 53) | 0b01;

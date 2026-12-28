@@ -13,15 +13,16 @@ use cairn_core::dma_drain::DmaDrainEntry;
 use cairn_core::flight::emit_flight;
 use cairn_core::qsbr::RetiredItem;
 use cairn_core::quota::QuotaId;
+use cairn_rt::USER_BOOTSTRAP_VA;
 
 use crate::arch::MapFlags;
 use crate::hw;
 use crate::mm::frame::{self, PhysAddr};
 
-use super::state::{QUOTAS, domain_meta};
+use super::state::{IPC_STATE, QUOTAS, domain_meta};
 use super::{
-    IommuMapping, KernelRuntime, MAX_ANON_RANGES, MemMapping, MemoryObject, VCoreState,
-    validate_user_va_range,
+    IommuMapping, KernelRuntime, MAX_ANON_RANGES, MemMapping, MemoryObject, SYS_PROD_VA,
+    VCoreState, validate_user_va_range,
 };
 
 const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
@@ -102,6 +103,9 @@ impl KernelRuntime {
                 .iommu_mappings
                 .iter()
                 .any(|m| m.iommu_dom_id == entry.iommu_domain_id)
+            && !self
+                .dma_drain
+                .has_pending_for_iommu_domain(entry.iommu_domain_id)
         {
             hw::iommu::with_backend(|be| be.free_domain(entry.iommu_domain_id));
             self.iommu_devices
@@ -481,56 +485,103 @@ impl KernelRuntime {
             ^ (self.domains[tidx].id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ sqe.user_data;
         let pages = &self.memory_objects[mem_idx].pages;
-        let dst_va = {
+        let mut reclaimed_l0: Vec<PhysAddr> = Vec::new();
+        let map_outcome: Result<u64, i64> = {
             let mut mem = self.domains[tidx].mem.lock();
             if mem.dead || mem.page_tables_freed {
-                return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
-            }
-            let dst_va = if auto_allocated {
-                let alloc_res = if has_2m_buddy_block {
-                    mem.vma
-                        .alloc_auto_va_aligned(map_bytes, HUGE_PAGE_SIZE as u64, entropy)
-                } else {
-                    mem.vma.alloc_auto_va(map_bytes, entropy)
-                };
-                match alloc_res {
-                    Ok(va) => va,
-                    Err(e) => return Cqe::simple(sqe.user_data, e, 0),
-                }
+                Err(errno::ERR_REVOKED)
             } else {
-                requested_va
-            };
-
-            let mut res = Ok(());
-            let mut i = 0usize;
-            while i < count {
-                let va = dst_va + (i * PAGE_SIZE) as u64;
-                if (count - i) >= HUGE_PAGE_PAGES
-                    && (va & HUGE_PAGE_MASK) == 0
-                    && is_contiguous_2m_block(&pages[page_offset + i..page_offset + count])
-                {
-                    if let Err(e) = mem.vspace.map_2m_page(va, pages[page_offset + i], flags) {
-                        mem.vspace.unmap_range(dst_va, i);
-                        res = Err(e);
-                        break;
+                let dst_va_res = if auto_allocated {
+                    if has_2m_buddy_block {
+                        mem.vma
+                            .alloc_auto_va_aligned(map_bytes, HUGE_PAGE_SIZE as u64, entropy)
+                    } else {
+                        mem.vma.alloc_auto_va(map_bytes, entropy)
                     }
-                    i += HUGE_PAGE_PAGES;
                 } else {
-                    if let Err(e) = mem.vspace.map_page(va, pages[page_offset + i], flags) {
-                        mem.vspace.unmap_range(dst_va, i);
-                        res = Err(e);
-                        break;
+                    let mut overlap = false;
+                    for p in 0..count {
+                        if mem
+                            .vspace
+                            .translate(requested_va + (p * PAGE_SIZE) as u64)
+                            .is_some()
+                        {
+                            overlap = true;
+                            break;
+                        }
                     }
-                    i += 1;
+                    if overlap {
+                        Err(errno::ERR_BUSY)
+                    } else {
+                        mem.vma
+                            .reserve_fixed_va(requested_va, map_bytes)
+                            .map(|()| requested_va)
+                    }
+                };
+                match dst_va_res {
+                    Err(e) => Err(e),
+                    Ok(dst_va) => {
+                        let mut res = Ok(());
+                        let mut i = 0usize;
+                        while i < count {
+                            let va = dst_va + (i * PAGE_SIZE) as u64;
+                            if (count - i) >= HUGE_PAGE_PAGES
+                                && (va & HUGE_PAGE_MASK) == 0
+                                && is_contiguous_2m_block(
+                                    &pages[page_offset + i..page_offset + count],
+                                )
+                            {
+                                match mem.vspace.map_2m_page(va, pages[page_offset + i], flags) {
+                                    Ok(detached_l0) => {
+                                        if let Some(l0_pa) = detached_l0 {
+                                            reclaimed_l0.push(l0_pa);
+                                        }
+                                        i += HUGE_PAGE_PAGES;
+                                    }
+                                    Err(e) => {
+                                        mem.vspace.unmap_range(dst_va, i);
+                                        res = Err(e);
+                                        break;
+                                    }
+                                }
+                            } else {
+                                if let Err(e) =
+                                    mem.vspace.map_page(va, pages[page_offset + i], flags)
+                                {
+                                    mem.vspace.unmap_range(dst_va, i);
+                                    res = Err(e);
+                                    break;
+                                }
+                                i += 1;
+                            }
+                        }
+                        if let Err(e) = res {
+                            mem.vma.free_auto_va(dst_va, map_bytes);
+                            Err(e)
+                        } else {
+                            Ok(dst_va)
+                        }
+                    }
                 }
             }
-            if let Err(e) = res {
-                if auto_allocated {
-                    mem.vma.free_auto_va(dst_va, map_bytes);
+        };
+
+        let dst_va = match map_outcome {
+            Ok(va) => va,
+            Err(e) => {
+                if !reclaimed_l0.is_empty() {
+                    let asid = self.domains[tidx].vspace_token.asid;
+                    self.shootdown_domain_tlb(target_id, asid);
+                    for l0_pa in reclaimed_l0 {
+                        self.qsbr.retire(RetiredItem::QuarantinedFrame {
+                            phys: l0_pa.0,
+                            pages: 1,
+                        });
+                    }
+                    self.advance_qsbr_epoch();
                 }
                 return Cqe::simple(sqe.user_data, e, 0);
             }
-            dst_va
         };
 
         self.memory_objects[mem_idx].mappings.push(MemMapping {
@@ -540,9 +591,21 @@ impl KernelRuntime {
             rights: map_rights,
         });
 
-        if tidx != domain_idx {
+        let need_shootdown = tidx != domain_idx
+            || !reclaimed_l0.is_empty()
+            || self.domains[tidx].vcores.len() > 1;
+        if need_shootdown {
             let asid = self.domains[tidx].vspace_token.asid;
             self.shootdown_domain_tlb(target_id, asid);
+        }
+        if !reclaimed_l0.is_empty() {
+            for l0_pa in reclaimed_l0 {
+                self.qsbr.retire(RetiredItem::QuarantinedFrame {
+                    phys: l0_pa.0,
+                    pages: 1,
+                });
+            }
+            self.advance_qsbr_epoch();
         }
         Cqe {
             user_data: sqe.user_data,
@@ -587,7 +650,9 @@ impl KernelRuntime {
         {
             let mut mem = self.domains[tidx].mem.lock();
             if !mem.page_tables_freed {
-                mem.vspace.unmap_range(va, pages);
+                if let Err(e) = mem.vspace.try_unmap_range(va, pages) {
+                    return Cqe::simple(sqe.user_data, e, 0);
+                }
                 mem.vma.free_auto_va(va, len);
             }
         }
@@ -628,6 +693,9 @@ impl KernelRuntime {
                 }
             }
         }
+        // Also prune/trim/split overlapping StandaloneSlab mappings so auto-VA reuse
+        // followed by slab revocation can never unmap an unrelated mapping.
+        IPC_STATE.lock().prune_slab_mappings(target_id, va, len);
         // Prune any observer telemetry/flight mapping records unmapped by this domain.
         for dom in &mut self.domains {
             dom.observer_maps
@@ -754,6 +822,15 @@ impl KernelRuntime {
             return Cqe::simple(sqe.user_data, e, 0);
         }
         let end_va = start_va + len;
+        // Reject overlap with kernel-managed fixed SystemRing / ActiveBitmap / UserBootstrap pages.
+        let sys_end = SYS_PROD_VA + (3 * PAGE_SIZE) as u64;
+        let boot_va = USER_BOOTSTRAP_VA as u64;
+        let boot_end = boot_va + PAGE_SIZE as u64;
+        if (start_va < sys_end && end_va > SYS_PROD_VA)
+            || (start_va < boot_end && end_va > boot_va)
+        {
+            return Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0);
+        }
         let mut mem = self.domains[tidx].mem.lock();
         if mem.anon_ranges.len() >= MAX_ANON_RANGES {
             return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
@@ -785,7 +862,17 @@ impl KernelRuntime {
         if self.domains[tidx].pager_domain_id != Some(caller_id) {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
-        let Some((frozen_vidx, far, pc, is_write, is_exec)) =
+        let req_vcore = sqe.args[1] as usize;
+        let frozen_info = if let Some(vc) = self.domains[tidx].vcores.get(req_vcore)
+            && let VCoreState::FrozenFault {
+                far,
+                pc,
+                is_write,
+                is_exec,
+            } = vc.state
+        {
+            Some((req_vcore, far, pc, is_write, is_exec))
+        } else if req_vcore == 0 {
             self.domains[tidx]
                 .vcores
                 .iter()
@@ -799,7 +886,10 @@ impl KernelRuntime {
                     } => Some((vi, far, pc, is_write, is_exec)),
                     _ => None,
                 })
-        else {
+        } else {
+            None
+        };
+        let Some((frozen_vidx, far, pc, is_write, is_exec)) = frozen_info else {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
         };
 
@@ -815,41 +905,82 @@ impl KernelRuntime {
                 if let Err(e) = validate_user_va_range(page_va, PAGE_SIZE as u64) {
                     return Cqe::simple(sqe.user_data, e, 0);
                 }
-                let qid = self.domains[tidx].quota_id;
-                if let Err(e) = QUOTAS.lock().charge(qid, PAGE_SIZE as u64) {
-                    return Cqe::simple(sqe.user_data, e, 0);
-                }
-                let Some(pa) = frame::alloc_frame() else {
-                    QUOTAS.lock().refund(qid, PAGE_SIZE as u64);
-                    return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
-                };
-                let map_res = {
-                    let mut mem = self.domains[tidx].mem.lock();
+                let asid = self.domains[tidx].vspace_token.asid;
+                let existing = {
+                    let mem = self.domains[tidx].mem.lock();
                     if mem.dead || mem.page_tables_freed {
-                        Err(errno::ERR_REVOKED)
-                    } else {
-                        match mem.vspace.map_page(
-                            page_va,
-                            pa,
-                            MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
-                        ) {
-                            Ok(()) => {
-                                mem.owned_frames.push(pa);
-                                Ok(())
+                        return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
+                    }
+                    mem.vspace.translate_with_flags(page_va)
+                };
+                if let Some((_, existing_flags)) = existing {
+                    if (is_write && !existing_flags.contains(MapFlags::WRITE))
+                        || (is_exec && !existing_flags.contains(MapFlags::EXEC))
+                    {
+                        return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+                    }
+                    // Sibling VCore already mapped this page with sufficient permissions.
+                    self.shootdown_domain_tlb(target_id, asid);
+                    self.domains[tidx].vcores[frozen_vidx].set_state(VCoreState::Runnable);
+                    self.sync_domain_meta(tidx);
+                    self.enqueue_and_wake(tidx, frozen_vidx);
+                } else {
+                    let qid = self.domains[tidx].quota_id;
+                    if let Err(e) = QUOTAS.lock().charge(qid, PAGE_SIZE as u64) {
+                        return Cqe::simple(sqe.user_data, e, 0);
+                    }
+                    let Some(pa) = frame::alloc_frame() else {
+                        QUOTAS.lock().refund(qid, PAGE_SIZE as u64);
+                        return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
+                    };
+                    let map_res: Result<bool, i64> = {
+                        let mut mem = self.domains[tidx].mem.lock();
+                        if mem.dead || mem.page_tables_freed {
+                            Err(errno::ERR_REVOKED)
+                        } else if let Some((_, existing_flags)) =
+                            mem.vspace.translate_with_flags(page_va)
+                        {
+                            // A sibling VCore raced in via demand-zero fast path.
+                            if (is_write && !existing_flags.contains(MapFlags::WRITE))
+                                || (is_exec && !existing_flags.contains(MapFlags::EXEC))
+                            {
+                                Err(errno::ERR_PERM)
+                            } else {
+                                Ok(false)
                             }
-                            Err(e) => Err(e),
+                        } else {
+                            match mem.vspace.map_page(
+                                page_va,
+                                pa,
+                                MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+                            ) {
+                                Ok(()) => {
+                                    mem.owned_frames.push(pa);
+                                    Ok(true)
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                    };
+                    match map_res {
+                        Ok(did_map) => {
+                            if !did_map {
+                                frame::free_frame(pa);
+                                QUOTAS.lock().refund(qid, PAGE_SIZE as u64);
+                            }
+                        }
+                        Err(e) => {
+                            frame::free_frame(pa);
+                            QUOTAS.lock().refund(qid, PAGE_SIZE as u64);
+                            return Cqe::simple(sqe.user_data, e, 0);
                         }
                     }
-                };
-                if let Err(e) = map_res {
-                    frame::free_frame(pa);
-                    QUOTAS.lock().refund(qid, PAGE_SIZE as u64);
-                    return Cqe::simple(sqe.user_data, e, 0);
+                    self.shootdown_domain_tlb(target_id, asid);
+                    self.sync_domain_quota_telemetry(tidx);
+                    self.domains[tidx].vcores[frozen_vidx].set_state(VCoreState::Runnable);
+                    self.sync_domain_meta(tidx);
+                    self.enqueue_and_wake(tidx, frozen_vidx);
                 }
-                self.sync_domain_quota_telemetry(tidx);
-                self.domains[tidx].vcores[frozen_vidx].set_state(VCoreState::Runnable);
-                self.sync_domain_meta(tidx);
-                self.enqueue_and_wake(tidx, frozen_vidx);
             }
             fault_reply::TERMINATE => {
                 let ts = self.domain_timestamp_ns(tidx);
@@ -1113,22 +1244,39 @@ impl KernelRuntime {
         {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
         }
+        if self.revoked_iommu_domains.contains(&iommu_dom_id) {
+            return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
+        }
+        let end_iova = iova + len;
+        if self.iommu_mappings.iter().any(|m| {
+            m.iommu_dom_id == iommu_dom_id && m.iova >= iova && m.iova < end_iova
+        }) {
+            return Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0);
+        }
 
         let page_count = (len as usize) / PAGE_SIZE;
         let mut translated: Vec<(u64, u64, u64)> = Vec::with_capacity(page_count);
         {
             let dom = &self.domains[domain_idx];
-            let slab_start = dom.slab_pa.0;
-            let slab_end = slab_start.saturating_add(dom.slab_meta.total_bytes() as u64);
             let mem = dom.mem.lock();
             if mem.dead || mem.page_tables_freed {
                 return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
             }
             for p in 0..page_count {
                 let off = (p * PAGE_SIZE) as u64;
-                let Some(pa) = mem.vspace.translate(user_va + off) else {
+                let page_va = user_va + off;
+                let Some((pa, pte_flags)) = mem.vspace.translate_with_flags(page_va) else {
                     return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
                 };
+                if !pte_flags.contains(MapFlags::USER) || pte_flags.contains(MapFlags::DEVICE) {
+                    return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+                }
+                if writable
+                    && (!pte_flags.contains(MapFlags::WRITE)
+                        || pte_flags.contains(MapFlags::EXEC))
+                {
+                    return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+                }
                 let page_pa = PhysAddr(pa.0 & !0xFFF);
 
                 // Reject non-RAM physical addresses (PCI BAR MMIO, UART MMIO, kmsg, vDSO,
@@ -1150,10 +1298,20 @@ impl KernelRuntime {
                     .iter()
                     .find(|m| !m.revoked && m.pages.contains(&page_pa))
                 {
+                    let mapping_ok = mo.mappings.iter().any(|m| {
+                        let m_end = m.va.saturating_add((m.pages * PAGE_SIZE) as u64);
+                        m.domain_id == dom.id
+                            && page_va >= m.va
+                            && page_va < m_end
+                            && (!writable
+                                || ((m.rights & cap_rights::WRITE) != 0
+                                    && (m.rights & cap_rights::EXEC) == 0))
+                    });
+                    if !mapping_ok {
+                        return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+                    }
                     mo.id
-                } else if mem.owned_frames.contains(&page_pa)
-                    || (page_pa.0 >= slab_start && page_pa.0 < slab_end)
-                {
+                } else if mem.owned_frames.contains(&page_pa) {
                     0
                 } else {
                     return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);

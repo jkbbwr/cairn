@@ -15,8 +15,8 @@ use cairn_abi::{
     ProducerControl, RingProducer, Sqe, enter_flags, opcode,
 };
 use cairn_rt::{
-    SlabView, SystemRing, UserBootstrap, ring_enter, sqe_clock_vdso_map, sqe_doorbell_bind_vcore,
-    sqe_random_inline, sqe_vcore_set_tls, sqe_vcore_wake,
+    ACTIVE_BITMAP_WORDS, SlabView, SystemRing, UserBootstrap, ring_enter, sqe_clock_vdso_map,
+    sqe_doorbell_bind_vcore, sqe_random_inline, sqe_vcore_set_tls, sqe_vcore_wake,
 };
 use cairn_std::DemandZeroHeap;
 use cairn_std::app::{SYS_INFO_BOOT_MODE_AND_CLOCK, sqe_console_read_inline, sqe_console_write_inline};
@@ -61,6 +61,12 @@ pub const MAX_VCORE_SLOTS: usize = 32;
 /// Published once VCore 0 has installed its `VCoreLocal` pointer in hardware TLS so `x86_64`
 /// never dereferences `fs:[0]` while `IA32_FS_BASE == 0`.
 static TLS_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Safe zero-valued anchor installed into `IA32_FS_BASE` on `x86_64` when a secondary VCore
+/// detaches its `VCoreLocal` before freeing it, ensuring `mov reg, qword ptr fs:[0]` reads `0`
+/// without ever faulting on address `0` or dereferencing freed heap memory.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+static NULL_TLS_ANCHOR: usize = 0;
 
 /// Reads the calling VCore's [`VCoreLocal`] pointer directly from the hardware TLS register:
 /// - `aarch64`: `mrs reg, tpidr_el0`
@@ -147,6 +153,8 @@ pub struct VCoreLocal {
     net_borrowed: Cell<bool>,
     /// Dedicated direct `net-svc` channel owned exclusively by this secondary VCore (`vcore_idx >= 1`).
     net_channel: UnsafeCell<Option<NetServiceClient>>,
+    /// Incoming doorbell cap for `net_channel` so it can be rebound when `vcore_idx` is reused.
+    net_db_cap: Cell<CapId>,
     /// Cached `NetReadinessPage` VA for this VCore's direct `net-svc` channel (`0` if unopened).
     net_readiness_va: AtomicUsize,
 }
@@ -164,6 +172,7 @@ impl VCoreLocal {
             next_ud: Cell::new(16),
             net_borrowed: Cell::new(false),
             net_channel: UnsafeCell::new(None),
+            net_db_cap: Cell::new(CapId::INVALID),
             net_readiness_va: AtomicUsize::new(0),
         });
         let ptr = Box::into_raw(boxed);
@@ -204,12 +213,14 @@ impl VCoreLocal {
         vc.next_ud.set(((vcore_idx as u64) << 48) | 16);
     }
 
-    /// Detaches the `SystemRing` from a secondary VCore's `VCoreLocal` and frees the heap
-    /// allocation immediately prior to invoking `OP_VCORE_EXIT`.
+    /// Detaches the `SystemRing` from a secondary VCore's `VCoreLocal`, parks any opened
+    /// per-VCore `net-svc` channel for reuse when Ring-0 recycles `vcore_idx`, clears the
+    /// hardware TLS register via `OP_VCORE_SET_TLS`, and frees `Box<VCoreLocal>` cleanly before
+    /// the worker publishes completion and enters `OP_VCORE_EXIT`.
     ///
     /// # Safety
     /// Must only be called once at the end of a secondary VCore (`vcore_idx >= 1`) with no
-    /// live references to `VCoreLocal`, immediately before `OP_VCORE_EXIT`.
+    /// live references to `VCoreLocal`, immediately before exit publication and `OP_VCORE_EXIT`.
     pub(crate) unsafe fn take_sys_and_free_secondary() -> Option<SystemRing> {
         let ptr = read_tls_ptr() as *mut Self;
         if ptr.is_null() {
@@ -217,9 +228,33 @@ impl VCoreLocal {
         }
         // SAFETY: Secondary `VCoreLocal` was allocated via `Box::into_raw` in `alloc_placeholder`.
         let mut boxed = unsafe { Box::from_raw(ptr) };
+        let vidx = boxed.vcore_idx;
         boxed.net_readiness_va.store(0, Ordering::Release);
-        let _ = boxed.net_channel.get_mut().take();
-        boxed.sys.get_mut().take()
+        let net_db_cap = boxed.net_db_cap.replace(CapId::INVALID);
+        if let Some(net_cli) = boxed.net_channel.get_mut().take()
+            && vidx > 0
+            && vidx < MAX_VCORE_SLOTS
+        {
+            PARKED_NET_CHANNELS[vidx].park(net_cli, net_db_cap);
+        }
+        let mut sys = boxed.sys.get_mut().take();
+        // Clear hardware TLS BEFORE freeing `boxed` so hardware TLS never points to freed heap
+        // memory while `DemandZeroHeap::dealloc` runs.
+        if let Some(s) = sys.as_mut() {
+            let null_tls: u64 = {
+                #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+                {
+                    (&NULL_TLS_ANCHOR as *const usize) as u64
+                }
+                #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+                {
+                    0
+                }
+            };
+            let _ = s.submit_sync(sqe_vcore_set_tls(null_tls, 0x7FFF_FFFF_0000));
+        }
+        drop(boxed);
+        sys
     }
 
     /// Allocates a monotonic non-zero `user_data` cookie unique to this VCore.
@@ -242,7 +277,7 @@ impl VCoreLocal {
     #[inline]
     pub fn drain_active_bitmap(&self) {
         if let Some(bm) = self.active_bitmap.get() {
-            let _ = bm.drain_range(1, |_| {});
+            let _ = bm.drain_range(ACTIVE_BITMAP_WORDS, |_| {});
         }
     }
 }
@@ -481,7 +516,7 @@ impl RuntimeState<'_> {
     /// Clears pending edge-triggered `ActiveBitmap` wakeup bits for the calling VCore.
     #[inline]
     pub fn drain_active_bitmap(&self) {
-        let _ = self.active_bitmap.drain_range(1, |_| {});
+        let _ = self.active_bitmap.drain_range(ACTIVE_BITMAP_WORDS, |_| {});
     }
 
     /// Flush buffered stdout bytes through `ProcClient::write_stdout` (or inline console fallback).
@@ -501,9 +536,7 @@ impl RuntimeState<'_> {
         if bytes.is_empty() {
             return Ok(());
         }
-        if !self.shared.proc_ring_is_external
-            && let Some(proc) = self.proc.as_mut()
-        {
+        if let Some(proc) = self.proc.as_mut() {
             proc.write_stdout(self.sys, bytes)?;
             Ok(())
         } else {
@@ -535,9 +568,7 @@ impl RuntimeState<'_> {
         if dst.is_empty() {
             return Ok(0);
         }
-        if !self.shared.proc_ring_is_external
-            && let Some(proc) = self.proc.as_mut()
-        {
+        if let Some(proc) = self.proc.as_mut() {
             Ok(proc.read_stdin(self.sys, dst)?)
         } else {
             let ud = self.alloc_ud();
@@ -610,9 +641,7 @@ impl RuntimeState<'_> {
     /// Flush stdout, send `PROC_OP_EXIT` (if attached to a supervisor), and park forever.
     pub fn exit(&mut self, code: i64) -> ! {
         self.flush_stdout();
-        if !self.shared.proc_ring_is_external
-            && let Some(proc) = self.proc.as_mut()
-        {
+        if let Some(proc) = self.proc.as_mut() {
             let _ = proc.exit(self.sys, code);
         } else {
             let marker = if code == 0 {
@@ -841,7 +870,17 @@ pub struct OnDemandSysRing;
 impl SysRingOps for OnDemandSysRing {
     #[inline]
     fn drain_cq_discard(&mut self) {
-        // Hot-path no-op: slow-path doorbell/wait calls drain their own CQ entries.
+        let _ = with_vcore_sys(|sys, _| {
+            let _ = sys.drain_cq(|_| {});
+        });
+    }
+
+    #[inline]
+    fn prepare_wait_any(&mut self) {
+        let _ = with_vcore_sys(|sys, vc| {
+            let _ = sys.drain_cq(|_| {});
+            vc.drain_active_bitmap();
+        });
     }
 
     #[inline]
@@ -865,7 +904,6 @@ impl SysRingOps for OnDemandSysRing {
     #[inline]
     fn wait_any_self(&mut self, timeout_ns: u64, user_data: u64) {
         let _ = with_vcore_sys(|sys, _| {
-            let _ = sys.drain_cq(|_| {});
             let _ = sys.wait_any(
                 [CapId::SELF_SYSTEM_RING, CapId::INVALID, CapId::INVALID],
                 timeout_ns,
@@ -874,6 +912,72 @@ impl SysRingOps for OnDemandSysRing {
         });
     }
 }
+
+struct ParkedNetChannelSlot {
+    locked: AtomicBool,
+    entry: UnsafeCell<Option<(NetServiceClient, CapId)>>,
+}
+
+// SAFETY: Access to `entry` is strictly serialized by `locked`.
+unsafe impl Sync for ParkedNetChannelSlot {}
+
+struct ParkedNetSlotGuard<'a>(&'a AtomicBool);
+
+impl Drop for ParkedNetSlotGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl ParkedNetChannelSlot {
+    const fn empty() -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            entry: UnsafeCell::new(None),
+        }
+    }
+
+    #[inline]
+    fn lock(&self) -> ParkedNetSlotGuard<'_> {
+        let mut spins = 0u32;
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            if spins < RT_LOCK_SPIN_ITERS {
+                core::hint::spin_loop();
+                spins += 1;
+            } else {
+                spins = 0;
+                #[cfg(target_os = "none")]
+                let _ = ring_enter(enter_flags::YIELD, 0, 0);
+            }
+        }
+        ParkedNetSlotGuard(&self.locked)
+    }
+
+    fn park(&self, cli: NetServiceClient, db_cap: CapId) {
+        let _guard = self.lock();
+        // SAFETY: `self.locked` guarantees exclusive access to `self.entry`.
+        unsafe {
+            *self.entry.get() = Some((cli, db_cap));
+        }
+    }
+
+    fn take(&self) -> Option<(NetServiceClient, CapId)> {
+        let _guard = self.lock();
+        // SAFETY: `self.locked` guarantees exclusive access to `self.entry`.
+        unsafe { (*self.entry.get()).take() }
+    }
+}
+
+/// Reusable per-`vcore_idx` table preserving already-mapped secondary `net-svc` channels across
+/// worker exit/respawn so Ring-0 recycling `vcore_idx` never leaks ring pairs, doorbell caps,
+/// or `net-svc` client slots or collides on `NET_CLIENT_CHILD_VA + vidx * STRIDE`.
+static PARKED_NET_CHANNELS: [ParkedNetChannelSlot; MAX_VCORE_SLOTS] =
+    [const { ParkedNetChannelSlot::empty() }; MAX_VCORE_SLOTS];
 
 struct NetChannelSlot {
     initialized: AtomicBool,
@@ -1023,6 +1127,30 @@ pub fn open_vcore_net_channel() -> Result<()> {
         }
     } else if vc.net_readiness_va.load(Ordering::Acquire) != 0 {
         return Ok(());
+    } else if vidx < MAX_VCORE_SLOTS
+        && let Some((cli, db_cap)) = PARKED_NET_CHANNELS[vidx].take()
+    {
+        if let Some(page) = cli.readiness() {
+            page.disarm_wait();
+        }
+        if db_cap != CapId::INVALID {
+            let _ = with_vcore_sys(|sys, vcore| {
+                let ud = vcore.alloc_ud();
+                let _ = sys.submit_sync(sqe_doorbell_bind_vcore(
+                    db_cap,
+                    vcore.vcore_idx as u32,
+                    ud,
+                ));
+            });
+        }
+        let rva = cli.readiness_ptr().map(|p| p as usize).unwrap_or(0);
+        // SAFETY: `vc` belongs exclusively to the calling VCore and `net_channel` is not borrowed.
+        unsafe {
+            *vc.net_channel.get() = Some(cli);
+        }
+        vc.net_db_cap.set(db_cap);
+        vc.net_readiness_va.store(rva, Ordering::Release);
+        return Ok(());
     }
 
     let target_va = NET_CLIENT_CHILD_VA + (vidx as u64) * NET_CLIENT_CHILD_STRIDE;
@@ -1077,6 +1205,7 @@ pub fn open_vcore_net_channel() -> Result<()> {
         unsafe {
             *vc.net_channel.get() = Some(cli);
         }
+        vc.net_db_cap.set(db_cap);
         vc.net_readiness_va.store(rva, Ordering::Release);
     }
     Ok(())
@@ -1225,10 +1354,12 @@ where
     } else {
         None
     };
-    if !proc_ring_is_external
-        && let Some(p) = proc.as_ref()
-        && let Some(mb_ptr) = p.lifecycle_mailbox_ptr()
-    {
+    let mb_source = if proc_ring_is_external {
+        aux_proc.as_ref()
+    } else {
+        proc.as_ref()
+    };
+    if let Some(mb_ptr) = mb_source.and_then(|p| p.lifecycle_mailbox_ptr()) {
         LIFECYCLE_MAILBOX_VA.store(mb_ptr as usize, Ordering::Release);
     }
 
@@ -1300,6 +1431,7 @@ where
             next_ud: Cell::new(16),
             net_borrowed: Cell::new(false),
             net_channel: UnsafeCell::new(None),
+            net_db_cap: Cell::new(CapId::INVALID),
             net_readiness_va: AtomicUsize::new(0),
         });
     }

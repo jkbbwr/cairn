@@ -29,9 +29,10 @@ pub mod wire;
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use cairn_crypto::Sha256;
+use cairn_crypto::{Sha256, zeroize_bytes};
 
 pub use auth::{AuthorizedKey, AuthorizedKeys, parse_authorized_key_line};
 pub use channel::{CHANNEL_MAX_PACKET_SIZE, ChannelEvent, ChannelState, INITIAL_WINDOW_SIZE};
@@ -50,8 +51,8 @@ use auth::{
 };
 use channel::ChannelTable;
 use kex::{
-    KexInit, NegotiatedAlgorithms, build_server_kexinit, compute_exchange_hash,
-    curve25519_key_agreement, derive_cipher_states, negotiate_algorithms,
+    KexInit, NegotiatedAlgorithms, build_initial_server_kexinit, build_server_kexinit,
+    compute_exchange_hash, curve25519_key_agreement, derive_cipher_states, negotiate_algorithms,
 };
 use wire::{disconnect, msg, parse_version_banner};
 
@@ -146,7 +147,7 @@ enum AuthPhase {
 /// [`Self::send_channel_data`], [`Self::send_exit_status`], [`Self::send_channel_eof`],
 /// and [`Self::send_channel_close`].
 pub struct SshServer {
-    host_key: HostKey,
+    host_key: Arc<HostKey>,
     authorized_keys: AuthorizedKeys,
     codec: PacketCodec,
     entropy_seed: [u8; 32],
@@ -156,6 +157,8 @@ pub struct SshServer {
     session_id: Option<[u8; 32]>,
     negotiated_ciphers: Option<(CipherAlgorithm, CipherAlgorithm)>,
     saved_server_kexinit: Option<Vec<u8>>,
+    pending_rekey_kexinit: Option<Vec<u8>>,
+    initial_kex_complete: bool,
 
     kex_phase: KexPhase,
     auth_phase: AuthPhase,
@@ -170,12 +173,28 @@ pub struct SshServer {
     events: VecDeque<SshEvent>,
 }
 
+impl Drop for SshServer {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.entropy_seed);
+    }
+}
+
 impl SshServer {
     /// Creates a new SSH-2 server session, immediately queuing the `SSH-2.0-CairnSSH_0.1\r\n`
     /// banner and initial `SSH_MSG_KEXINIT` packet into the outbound buffer.
     ///
     /// `entropy` MUST be 64 fresh cryptographically strong random bytes per connection.
     pub fn new(host_key: HostKey, authorized_keys: AuthorizedKeys, entropy: [u8; 64]) -> Self {
+        Self::with_shared_host_key(Arc::new(host_key), authorized_keys, entropy)
+    }
+
+    /// Creates a new SSH-2 server session sharing an immutable [`HostKey`] via [`Arc`]
+    /// so the private seed is never cloned per TCP connection.
+    pub fn with_shared_host_key(
+        host_key: Arc<HostKey>,
+        authorized_keys: AuthorizedKeys,
+        mut entropy: [u8; 64],
+    ) -> Self {
         let mut entropy_seed = [0u8; 32];
         entropy_seed.copy_from_slice(&entropy[..32]);
 
@@ -192,6 +211,7 @@ impl SshServer {
             entropy[54],
             entropy[55],
         ]);
+        zeroize_bytes(&mut entropy);
 
         let mut tx_buf = Vec::with_capacity(512);
         // Send version banner immediately (RFC 4253 §4.2).
@@ -199,8 +219,8 @@ impl SshServer {
         tx_buf.extend_from_slice(b"\r\n");
 
         let mut codec = PacketCodec::new(pad_seed);
-        let server_kexinit = build_server_kexinit(cookie);
-        codec.encode_packet(&server_kexinit, &mut tx_buf);
+        let server_kexinit = build_initial_server_kexinit(cookie);
+        let _ = codec.encode_packet(&server_kexinit, &mut tx_buf);
 
         Self {
             host_key,
@@ -212,6 +232,8 @@ impl SshServer {
             session_id: None,
             negotiated_ciphers: None,
             saved_server_kexinit: Some(server_kexinit),
+            pending_rekey_kexinit: None,
+            initial_kex_complete: false,
             kex_phase: KexPhase::AwaitBanner,
             auth_phase: AuthPhase::AwaitServiceRequest,
             auth_failures: 0,
@@ -360,8 +382,9 @@ impl SshServer {
     pub fn send_channel_data(&mut self, channel_id: u32, data: &[u8]) -> Result<(), SshError> {
         let pkts = self.channels.queue_data(channel_id, data)?;
         for pkt in pkts {
-            self.send_packet(&pkt);
+            self.send_packet(&pkt)?;
         }
+        self.maybe_initiate_rekey()?;
         Ok(())
     }
 
@@ -376,8 +399,9 @@ impl SshServer {
             .channels
             .queue_extended_data(channel_id, data_type, data)?;
         for pkt in pkts {
-            self.send_packet(&pkt);
+            self.send_packet(&pkt)?;
         }
+        self.maybe_initiate_rekey()?;
         Ok(())
     }
 
@@ -385,7 +409,7 @@ impl SshServer {
     pub fn send_exit_status(&mut self, channel_id: u32, exit_code: u32) -> Result<(), SshError> {
         let pkts = self.channels.queue_exit_status(channel_id, exit_code)?;
         for pkt in pkts {
-            self.send_packet(&pkt);
+            self.send_packet(&pkt)?;
         }
         Ok(())
     }
@@ -394,7 +418,7 @@ impl SshServer {
     pub fn send_channel_eof(&mut self, channel_id: u32) -> Result<(), SshError> {
         let pkts = self.channels.queue_eof(channel_id)?;
         for pkt in pkts {
-            self.send_packet(&pkt);
+            self.send_packet(&pkt)?;
         }
         Ok(())
     }
@@ -403,7 +427,7 @@ impl SshServer {
     pub fn send_channel_close(&mut self, channel_id: u32) -> Result<(), SshError> {
         let pkts = self.channels.queue_close(channel_id)?;
         for pkt in pkts {
-            self.send_packet(&pkt);
+            self.send_packet(&pkt)?;
         }
         Ok(())
     }
@@ -413,8 +437,29 @@ impl SshServer {
         self.send_disconnect(reason_code, description);
     }
 
-    fn send_packet(&mut self, payload: &[u8]) {
-        self.codec.encode_packet(payload, &mut self.tx_buf);
+    fn send_packet(&mut self, payload: &[u8]) -> Result<(), SshError> {
+        if let Err(e) = self.codec.encode_packet(payload, &mut self.tx_buf) {
+            self.closed = true;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn maybe_initiate_rekey(&mut self) -> Result<(), SshError> {
+        if self.initial_kex_complete
+            && !self.closed
+            && matches!(self.kex_phase, KexPhase::Active)
+            && self.pending_rekey_kexinit.is_none()
+            && self.codec.needs_rekey()
+        {
+            let cookie_hash = self.derive_kex_entropy(b"cairn-ssh-rekey-cookie");
+            let mut cookie = [0u8; 16];
+            cookie.copy_from_slice(&cookie_hash[..16]);
+            let server_kexinit = build_server_kexinit(cookie);
+            self.send_packet(&server_kexinit)?;
+            self.pending_rekey_kexinit = Some(server_kexinit);
+        }
+        Ok(())
     }
 
     fn send_disconnect(&mut self, reason_code: u32, description: &str) {
@@ -426,7 +471,7 @@ impl SshServer {
         w.write_u32(reason_code);
         w.write_str(description);
         w.write_str("");
-        self.send_packet(w.as_slice());
+        let _ = self.codec.encode_packet(w.as_slice(), &mut self.tx_buf);
         self.closed = true;
     }
 
@@ -444,9 +489,9 @@ impl SshServer {
         let &msg_type = payload.first().ok_or(SshError::InvalidPacket)?;
         let rx_seq_of_pkt = self.codec.rx_seq().wrapping_sub(1);
 
-        // Transport-level messages valid in any state (RFC 4253 §11).
+        // DISCONNECT is valid in any state; IGNORE/DEBUG/UNIMPLEMENTED are forbidden
+        // during initial plaintext KEX prior to NEWKEYS (CVE-2023-48795 / strict KEX).
         match msg_type {
-            msg::IGNORE | msg::DEBUG | msg::UNIMPLEMENTED => return Ok(()),
             msg::DISCONNECT => {
                 let mut r = SshReader::new(&payload[1..]);
                 let reason_code = r.read_u32().unwrap_or(disconnect::BY_APPLICATION);
@@ -456,6 +501,9 @@ impl SshServer {
                     reason_code,
                     description,
                 });
+                return Ok(());
+            }
+            msg::IGNORE | msg::DEBUG | msg::UNIMPLEMENTED if self.initial_kex_complete => {
                 return Ok(());
             }
             _ => {}
@@ -469,6 +517,11 @@ impl SshServer {
             KexPhase::AwaitClientKexInit => {
                 if msg_type != msg::KEXINIT {
                     return Err(SshError::ProtocolError("expected SSH_MSG_KEXINIT"));
+                }
+                if !self.initial_kex_complete && rx_seq_of_pkt != 0 {
+                    return Err(SshError::ProtocolError(
+                        "initial KEXINIT must be sequence 0",
+                    ));
                 }
                 let client_ki = KexInit::decode(payload)?;
                 let negotiated = negotiate_algorithms(&client_ki)?;
@@ -507,21 +560,31 @@ impl SshServer {
                 } = prev
                 {
                     self.codec.set_rx_cipher(pending_rx_cipher);
+                    if !self.initial_kex_complete && negotiated.strict_kex {
+                        self.codec.reset_rx_seq();
+                    }
+                    self.initial_kex_complete = true;
                     self.negotiated_ciphers =
                         Some((negotiated.cipher_c2s, negotiated.cipher_s2c));
                 }
                 return Ok(());
             }
             KexPhase::Active => {
-                // Support client-initiated rekeying cleanly (RFC 4253 §9).
+                // Support client-initiated or simultaneous rekeying cleanly (RFC 4253 §9).
                 if msg_type == msg::KEXINIT {
                     let client_ki = KexInit::decode(payload)?;
                     let negotiated = negotiate_algorithms(&client_ki)?;
-                    let cookie_hash = self.derive_kex_entropy(b"cairn-ssh-rekey-cookie");
-                    let mut cookie = [0u8; 16];
-                    cookie.copy_from_slice(&cookie_hash[..16]);
-                    let server_kexinit = build_server_kexinit(cookie);
-                    self.send_packet(&server_kexinit);
+                    let server_kexinit = match self.pending_rekey_kexinit.take() {
+                        Some(ki) => ki,
+                        None => {
+                            let cookie_hash = self.derive_kex_entropy(b"cairn-ssh-rekey-cookie");
+                            let mut cookie = [0u8; 16];
+                            cookie.copy_from_slice(&cookie_hash[..16]);
+                            let ki = build_server_kexinit(cookie);
+                            self.send_packet(&ki)?;
+                            ki
+                        }
+                    };
                     self.kex_phase = KexPhase::AwaitEcdhInit {
                         client_kexinit: payload.to_vec(),
                         server_kexinit,
@@ -553,7 +616,7 @@ impl SshServer {
                 let mut w = SshWriter::with_capacity(1 + 4 + service.len());
                 w.write_u8(msg::SERVICE_ACCEPT);
                 w.write_str("ssh-userauth");
-                self.send_packet(w.as_slice());
+                self.send_packet(w.as_slice())?;
                 self.auth_phase = AuthPhase::AwaitUserAuth;
                 Ok(())
             }
@@ -565,7 +628,7 @@ impl SshServer {
                         let mut w = SshWriter::with_capacity(20);
                         w.write_u8(msg::SERVICE_ACCEPT);
                         w.write_str("ssh-userauth");
-                        self.send_packet(w.as_slice());
+                        self.send_packet(w.as_slice())?;
                         return Ok(());
                     }
                 }
@@ -583,16 +646,16 @@ impl SshServer {
                         pubkey_blob,
                     } => {
                         let pkt = encode_userauth_pk_ok(&pubkey_alg, &pubkey_blob);
-                        self.send_packet(&pkt);
+                        self.send_packet(&pkt)?;
                     }
                     AuthOutcome::Success { user } => {
-                        self.send_packet(&encode_userauth_success());
+                        self.send_packet(&encode_userauth_success())?;
                         self.auth_phase = AuthPhase::Authenticated { user: user.clone() };
                         self.events.push_back(SshEvent::Authenticated { user });
                     }
                     AuthOutcome::Failure => {
                         self.auth_failures += 1;
-                        self.send_packet(&encode_userauth_failure());
+                        self.send_packet(&encode_userauth_failure())?;
                         if self.auth_failures >= MAX_AUTH_FAILURES {
                             self.send_disconnect(
                                 disconnect::NO_MORE_AUTH_METHODS_AVAILABLE,
@@ -603,7 +666,10 @@ impl SshServer {
                 }
                 Ok(())
             }
-            AuthPhase::Authenticated { .. } => self.dispatch_connection_msg(msg_type, payload, rx_seq_of_pkt),
+            AuthPhase::Authenticated { .. } => {
+                self.dispatch_connection_msg(msg_type, payload, rx_seq_of_pkt)?;
+                self.maybe_initiate_rekey()
+            }
         }
     }
 
@@ -616,8 +682,10 @@ impl SshServer {
         let mut q_c = [0u8; 32];
         q_c.copy_from_slice(q_c_slice);
 
-        let eph_secret = self.derive_kex_entropy(b"cairn-ssh-x25519-ephemeral");
-        let (q_s, shared_secret) = curve25519_key_agreement(eph_secret, &q_c)?;
+        let mut eph_secret = self.derive_kex_entropy(b"cairn-ssh-x25519-ephemeral");
+        let kex_res = curve25519_key_agreement(eph_secret, &q_c);
+        zeroize_bytes(&mut eph_secret);
+        let (q_s, mut shared_secret) = kex_res?;
 
         let prev = core::mem::replace(&mut self.kex_phase, KexPhase::Active);
         let KexPhase::AwaitEcdhInit {
@@ -627,6 +695,7 @@ impl SshServer {
             ..
         } = prev
         else {
+            zeroize_bytes(&mut shared_secret);
             return Err(SshError::ProtocolError("invalid KEX phase"));
         };
 
@@ -652,15 +721,7 @@ impl SshServer {
 
         let sig_blob = self.host_key.sign_blob(&exchange_hash);
 
-        // Send SSH_MSG_KEX_ECDH_REPLY (31).
-        let mut reply = SshWriter::with_capacity(1 + 4 + host_key_blob.len() + 36 + 4 + sig_blob.len());
-        reply.write_u8(msg::KEX_ECDH_REPLY);
-        reply.write_bytes(&host_key_blob);
-        reply.write_bytes(&q_s);
-        reply.write_bytes(&sig_blob);
-        self.send_packet(reply.as_slice());
-
-        // Send SSH_MSG_NEWKEYS (21) and activate new server->client cipher immediately after.
+        // Derive new directional ciphers before scrubbing `shared_secret`.
         let (c2s_cipher, s2c_cipher) = derive_cipher_states(
             &shared_secret,
             &exchange_hash,
@@ -668,8 +729,22 @@ impl SshServer {
             negotiated.cipher_c2s,
             negotiated.cipher_s2c,
         );
-        self.send_packet(&[msg::NEWKEYS]);
+        zeroize_bytes(&mut shared_secret);
+
+        // Send SSH_MSG_KEX_ECDH_REPLY (31).
+        let mut reply = SshWriter::with_capacity(1 + 4 + host_key_blob.len() + 36 + 4 + sig_blob.len());
+        reply.write_u8(msg::KEX_ECDH_REPLY);
+        reply.write_bytes(&host_key_blob);
+        reply.write_bytes(&q_s);
+        reply.write_bytes(&sig_blob);
+        self.send_packet(reply.as_slice())?;
+
+        // Send SSH_MSG_NEWKEYS (21) and activate new server->client cipher immediately after.
+        self.send_packet(&[msg::NEWKEYS])?;
         self.codec.set_tx_cipher(s2c_cipher);
+        if !self.initial_kex_complete && negotiated.strict_kex {
+            self.codec.reset_tx_seq();
+        }
 
         self.kex_phase = KexPhase::AwaitClientNewKeys {
             pending_rx_cipher: c2s_cipher,
@@ -691,9 +766,9 @@ impl SshServer {
                 let want_reply = r.read_bool()?;
                 if want_reply {
                     if req_name == "keepalive@openssh.com" {
-                        self.send_packet(&[msg::REQUEST_SUCCESS]);
+                        self.send_packet(&[msg::REQUEST_SUCCESS])?;
                     } else {
-                        self.send_packet(&[msg::REQUEST_FAILURE]);
+                        self.send_packet(&[msg::REQUEST_FAILURE])?;
                     }
                 }
                 Ok(())
@@ -701,7 +776,7 @@ impl SshServer {
             msg::CHANNEL_OPEN..=msg::CHANNEL_FAILURE => {
                 let (replies, maybe_ev) = self.channels.handle_message(payload)?;
                 for reply in replies {
-                    self.send_packet(&reply);
+                    self.send_packet(&reply)?;
                 }
                 if let Some(ev) = maybe_ev {
                     self.events.push_back(match ev {
@@ -768,7 +843,7 @@ impl SshServer {
                 let mut w = SshWriter::with_capacity(5);
                 w.write_u8(msg::UNIMPLEMENTED);
                 w.write_u32(rx_seq);
-                self.send_packet(w.as_slice());
+                self.send_packet(w.as_slice())?;
                 Ok(())
             }
         }
@@ -930,7 +1005,9 @@ mod tests {
             let mut to_server = Vec::new();
             to_server.extend_from_slice(client_ver.as_bytes());
             to_server.extend_from_slice(b"\r\n");
-            client_codec.encode_packet(&client_kexinit_payload, &mut to_server);
+            client_codec
+                .encode_packet(&client_kexinit_payload, &mut to_server)
+                .unwrap();
 
             // 3. Send SSH_MSG_KEX_ECDH_INIT with ephemeral X25519 key.
             let c_eph_sk = [0x5Au8; 32];
@@ -938,7 +1015,9 @@ mod tests {
             let mut ecdh_init = SshWriter::new();
             ecdh_init.write_u8(msg::KEX_ECDH_INIT);
             ecdh_init.write_bytes(&q_c);
-            client_codec.encode_packet(ecdh_init.as_slice(), &mut to_server);
+            client_codec
+                .encode_packet(ecdh_init.as_slice(), &mut to_server)
+                .unwrap();
 
             server.feed(&to_server).expect("server accepts KEX");
 
@@ -987,7 +1066,9 @@ mod tests {
             let alg = CipherAlgorithm::from_name(cipher_name).unwrap();
             let (c2s, s2c) = derive_cipher_states(&shared, &h, &h, alg, alg);
             let mut nk_wire = Vec::new();
-            client_codec.encode_packet(&[msg::NEWKEYS], &mut nk_wire);
+            client_codec
+                .encode_packet(&[msg::NEWKEYS], &mut nk_wire)
+                .unwrap();
             client_codec.set_tx_cipher(c2s);
             client_codec.set_rx_cipher(s2c);
             server.feed(&nk_wire).expect("server accepts NEWKEYS");
@@ -1003,7 +1084,7 @@ mod tests {
 
         fn send(&mut self, server: &mut SshServer, payload: &[u8]) {
             let mut wire = Vec::new();
-            self.codec.encode_packet(payload, &mut wire);
+            self.codec.encode_packet(payload, &mut wire).unwrap();
             server.feed(&wire).expect("server processes encrypted pkt");
         }
 
@@ -1284,7 +1365,7 @@ mod tests {
             sr.write_u8(msg::SERVICE_REQUEST);
             sr.write_str("ssh-userauth");
             let mut wire = Vec::new();
-            client.codec.encode_packet(sr.as_slice(), &mut wire);
+            client.codec.encode_packet(sr.as_slice(), &mut wire).unwrap();
 
             // Tamper the final byte of the Poly1305 / GCM authentication tag.
             let last = wire.len() - 1;

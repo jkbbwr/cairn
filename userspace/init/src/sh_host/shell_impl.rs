@@ -19,7 +19,8 @@ use cairn_test::{
 
 use super::InitShellHost;
 use crate::supervisor::{
-    DEFAULT_MAX_SUPERVISED_RESTARTS, RestartPolicy, TrackedDomain, arch_name, unmap_peer_ring,
+    DEFAULT_MAX_SUPERVISED_RESTARTS, RestartPolicy, TrackedDomain, arch_name,
+    detach_usb_direct_client, unmap_peer_ring,
 };
 use crate::tests::run_all_tests;
 use crate::{
@@ -317,6 +318,7 @@ impl ShellHost for InitShellHost {
             max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
             lifecycle_mailbox_va: 0,
             doorbell_cap: None,
+            is_core_service: false,
         });
         Ok((assigned_alias, cap_id, domain_id))
     }
@@ -325,9 +327,13 @@ impl ShellHost for InitShellHost {
         if cap_id == CapId::SELF_DOMAIN {
             return Err(errno::ERR_PERM);
         }
+        if cap_id == CapId::INVALID {
+            return Err(errno::ERR_BADCAP);
+        }
 
-        // If revoking a live autostarted service (tty, broker-svc, store, net, or fb), detach its ring cleanly.
-        let mut extra_db_unmap: Option<(CapId, u64, Option<CapId>)> = None;
+        // If revoking a live autostarted core service, gracefully shut down and detach its
+        // client handle, endpoint, doorbell, and ring mapping cleanly.
+        let mut extra_cleanup: Option<(Option<CapId>, Option<u64>, Option<CapId>)> = None;
         if let Some((_, tty_dom, tty_db)) = &self.tty
             && *tty_dom == cap_id
         {
@@ -336,7 +342,7 @@ impl ShellHost for InitShellHost {
             let (mut tty, _, _) = self.tty.take().expect("tty missing");
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = tty.shutdown_service(sys);
-            extra_db_unmap = Some((db, TTY_SVC_RING_VA, ep));
+            extra_cleanup = Some((Some(db), Some(TTY_SVC_RING_VA), ep));
         } else if let Some((_, brk_dom, brk_db)) = &self.broker
             && *brk_dom == cap_id
         {
@@ -345,7 +351,7 @@ impl ShellHost for InitShellHost {
             let (mut broker, _, _) = self.broker.take().expect("broker missing");
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = broker.shutdown_service(sys);
-            extra_db_unmap = Some((db, BROKER_RING_VA, ep));
+            extra_cleanup = Some((Some(db), Some(BROKER_RING_VA), ep));
         } else if let Some((_, st_dom, st_db)) = &self.store_svc
             && *st_dom == cap_id
         {
@@ -354,17 +360,18 @@ impl ShellHost for InitShellHost {
             let (mut store_svc, _, _) = self.store_svc.take().expect("store_svc missing");
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = store_svc.shutdown_service(sys);
-            extra_db_unmap = Some((db, STORE_SVC_RING_VA, ep));
+            extra_cleanup = Some((Some(db), Some(STORE_SVC_RING_VA), ep));
         } else if let Some((_, fs_dom, fs_db, _)) = &self.fs_svc
             && *fs_dom == cap_id
         {
             let db = *fs_db;
             let ep = self.fs_ep.take().map(|(c, _)| c);
             let (mut fs_svc, _, _, _) = self.fs_svc.take().expect("fs_svc missing");
+            self.fs_svc_gen = self.fs_svc_gen.wrapping_add(1);
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = fs_svc.sync(sys, 0);
             let _ = fs_svc.shutdown_service(sys);
-            extra_db_unmap = Some((db, FS_SVC_RING_VA, ep));
+            extra_cleanup = Some((Some(db), Some(FS_SVC_RING_VA), ep));
         } else if let Some((_, net_dom, net_db)) = &self.net_svc
             && *net_dom == cap_id
         {
@@ -373,7 +380,46 @@ impl ShellHost for InitShellHost {
             let (mut net_svc, _, _) = self.net_svc.take().expect("net_svc missing");
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = net_svc.shutdown_service(sys);
-            extra_db_unmap = Some((db, NET_SVC_RING_VA, ep));
+            extra_cleanup = Some((Some(db), Some(NET_SVC_RING_VA), ep));
+        } else if let Some((_, dom, db_c)) = &self.vault_svc
+            && *dom == cap_id
+        {
+            let db = *db_c;
+            let ep = self.vault_ep.take().map(|(c, _)| c);
+            let (mut svc, _, _) = self.vault_svc.take().expect("vault_svc missing");
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = svc.shutdown_service(sys);
+            extra_cleanup = Some((Some(db), Some(crate::VAULT_SVC_RING_VA), ep));
+        } else if let Some((_, dom, db_c)) = &self.pty_svc
+            && *dom == cap_id
+        {
+            let db = *db_c;
+            let ep = self.pty_ep.take().map(|(c, _)| c);
+            let (mut svc, _, _) = self.pty_svc.take().expect("pty_svc missing");
+            self.pty_client_slots = [false; cairn_svc::pty::MAX_PTY_CLIENTS];
+            self.pty_svc_gen = self.pty_svc_gen.wrapping_add(1);
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = svc.shutdown_service(sys);
+            extra_cleanup = Some((Some(db), Some(crate::PTY_SVC_RING_VA), ep));
+        } else if let Some((_, dom, db_c)) = &self.usb_svc
+            && *dom == cap_id
+        {
+            let db = *db_c;
+            let ep = self.usb_ep.take().map(|(c, _)| c);
+            let (mut svc, _, _) = self.usb_svc.take().expect("usb_svc missing");
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = svc.shutdown(sys);
+            extra_cleanup = Some((Some(db), Some(crate::USB_SVC_RING_VA), ep));
+        } else if let Some((dom, _, _)) = &self.hid_svc
+            && *dom == cap_id
+        {
+            let (_, hid_ep_cap, client_slot) = self.hid_svc.take().expect("hid_svc missing");
+            let _ = self.hid_ep.take();
+            if let Some((usb_svc, _, _)) = self.usb_svc.as_mut() {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = detach_usb_direct_client(sys, usb_svc, client_slot);
+            }
+            extra_cleanup = Some((None, None, Some(hid_ep_cap)));
         } else if let Some((_, fb_dom, fb_db, _)) = &self.fb_svc
             && *fb_dom == cap_id
         {
@@ -382,7 +428,16 @@ impl ShellHost for InitShellHost {
             let (mut fb_svc, _, _, _) = self.fb_svc.take().expect("fb_svc missing");
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = fb_svc.shutdown_service(sys);
-            extra_db_unmap = Some((db, FB_SVC_RING_VA, ep));
+            extra_cleanup = Some((Some(db), Some(FB_SVC_RING_VA), ep));
+        } else if let Some((_, dom, db_c)) = &self.audio_svc
+            && *dom == cap_id
+        {
+            let db = *db_c;
+            let ep = self.audio_ep.take().map(|(c, _)| c);
+            let (mut svc, _, _) = self.audio_svc.take().expect("audio_svc missing");
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = svc.shutdown_service(sys);
+            extra_cleanup = Some((Some(db), Some(crate::AUDIO_SVC_RING_VA), ep));
         } else if let Some((_, dom, db_c)) = &self.time_svc
             && *dom == cap_id
         {
@@ -391,7 +446,7 @@ impl ShellHost for InitShellHost {
             let (mut svc, _, _) = self.time_svc.take().expect("time_svc missing");
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = svc.shutdown_service(sys);
-            extra_db_unmap = Some((db, crate::TIME_SVC_RING_VA, ep));
+            extra_cleanup = Some((Some(db), Some(crate::TIME_SVC_RING_VA), ep));
         } else if let Some((_, dom, db_c)) = &self.log_svc
             && *dom == cap_id
         {
@@ -400,7 +455,7 @@ impl ShellHost for InitShellHost {
             let (mut svc, _, _) = self.log_svc.take().expect("log_svc missing");
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = svc.shutdown_service(sys);
-            extra_db_unmap = Some((db, crate::LOG_SVC_RING_VA, ep));
+            extra_cleanup = Some((Some(db), Some(crate::LOG_SVC_RING_VA), ep));
         } else if let Some((_, dom, db_c)) = &self.session_svc
             && *dom == cap_id
         {
@@ -410,7 +465,7 @@ impl ShellHost for InitShellHost {
             let (mut svc, _, _) = self.session_svc.take().expect("session_svc missing");
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = svc.shutdown(sys);
-            extra_db_unmap = Some((db, crate::SESSION_SVC_RING_VA, ep));
+            extra_cleanup = Some((Some(db), Some(crate::SESSION_SVC_RING_VA), ep));
         } else if let Some((_, dom, db_c)) = &self.crash_svc
             && *dom == cap_id
         {
@@ -419,7 +474,7 @@ impl ShellHost for InitShellHost {
             let (mut svc, _, _) = self.crash_svc.take().expect("crash_svc missing");
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = svc.shutdown(sys);
-            extra_db_unmap = Some((db, crate::CRASH_SVC_RING_VA, ep));
+            extra_cleanup = Some((Some(db), Some(crate::CRASH_SVC_RING_VA), ep));
         } else if let Some((_, dom, db_c)) = &self.dns_svc
             && *dom == cap_id
         {
@@ -428,7 +483,7 @@ impl ShellHost for InitShellHost {
             let (mut svc, _, _) = self.dns_svc.take().expect("dns_svc missing");
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = svc.shutdown_service(sys);
-            extra_db_unmap = Some((db, crate::DNS_SVC_RING_VA, ep));
+            extra_cleanup = Some((Some(db), Some(crate::DNS_SVC_RING_VA), ep));
         } else if let Some((_, dom, db_c)) = &self.dev_svc
             && *dom == cap_id
         {
@@ -437,7 +492,7 @@ impl ShellHost for InitShellHost {
             let (mut svc, _, _) = self.dev_svc.take().expect("dev_svc missing");
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = svc.shutdown_service(sys);
-            extra_db_unmap = Some((db, crate::DEV_SVC_RING_VA, ep));
+            extra_cleanup = Some((Some(db), Some(crate::DEV_SVC_RING_VA), ep));
         }
 
         if let Some(pos) = self.bg_jobs.iter().position(|j| j.dom_cap == cap_id) {
@@ -449,15 +504,19 @@ impl ShellHost for InitShellHost {
         let cqe = self.submit(sqe_cap_revoke(cap_id, sqe_flags::FORCE_CASCADE, ud))?;
         let mut total = cqe.result as u64;
 
-        if let Some((db_cap, ring_va, ep_opt)) = extra_db_unmap {
+        if let Some((db_opt, ring_va_opt, ep_opt)) = extra_cleanup {
             if let Some(ep_cap) = ep_opt {
                 let ud_ep = self.alloc_ud();
                 let _ = self.submit(sqe_cap_revoke(ep_cap, sqe_flags::FORCE_CASCADE, ud_ep));
             }
-            let ud_db = self.alloc_ud();
-            let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
-            let sys = self.sys.as_mut().expect("SystemRing missing");
-            unmap_peer_ring(sys, &mut self.next_ud, ring_va);
+            if let Some(db_cap) = db_opt {
+                let ud_db = self.alloc_ud();
+                let _ = self.submit(sqe_cap_revoke(db_cap, sqe_flags::FORCE_CASCADE, ud_db));
+            }
+            if let Some(ring_va) = ring_va_opt {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                unmap_peer_ring(sys, &mut self.next_ud, ring_va);
+            }
         }
 
         if let Some(pos) = self.tracked.iter().position(|d| d.cap_id == cap_id) {
@@ -774,7 +833,7 @@ impl ShellHost for InitShellHost {
         args: &[&str],
         raw_props: &[(&str, &str)],
     ) -> Result<Option<i64>, i64> {
-        self.exec_program_inner(name, args, raw_props, None)
+        self.exec_program_inner(name, args, raw_props, None, true)
     }
 
     fn exec_program_capture(
@@ -784,7 +843,7 @@ impl ShellHost for InitShellHost {
         raw_props: &[(&str, &str)],
         captured_out: &mut String,
     ) -> Result<Option<i64>, i64> {
-        self.exec_program_inner(name, args, raw_props, Some(captured_out))
+        self.exec_program_inner(name, args, raw_props, Some(captured_out), true)
     }
 
     fn spawn_background(

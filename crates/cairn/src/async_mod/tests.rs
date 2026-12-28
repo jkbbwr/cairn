@@ -571,6 +571,16 @@ fn collect_wait_caps_rotates_across_more_than_three_caps() {
         assert_eq!(batch1, [CapId(10), CapId(11), CapId(12)]);
         assert_eq!(batch2, [CapId(13), CapId(14), CapId(10)]);
 
+        // Reserving 1 slot for `SELF_SYSTEM_RING` (`limit = 2`) rotates across 2 user caps
+        // and reports `has_more = true` whenever >2 distinct caps are waiting.
+        let (p1, pn1, pmore1) = with_executor(|e| e.collect_wait_caps_limit(2));
+        let (p2, pn2, pmore2) = with_executor(|e| e.collect_wait_caps_limit(2));
+        assert_eq!(pn1, 2);
+        assert_eq!(pn2, 2);
+        assert!(pmore1 && pmore2);
+        assert_eq!(p1[2], CapId::INVALID);
+        assert_eq!(p2[2], CapId::INVALID);
+
         // Drop all 5 WaitCap futures before exiting so executor cap_waits stays clean.
         drop((f1, f2, f3, f4, f5));
     });

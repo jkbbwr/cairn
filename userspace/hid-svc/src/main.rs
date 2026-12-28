@@ -647,7 +647,7 @@ fn attach_sink_endpoint(
             flags: 0,
             cap_or_grant: ep_cap.raw(),
             user_data: bump_ud(next_ud),
-            args: [ring_va, 0, 0, 0],
+            args: [ring_va, 1, 0, 0],
             ..Sqe::default()
         })
         .ok()?;
@@ -659,7 +659,11 @@ fn attach_sink_endpoint(
     let slab_gen = (cqe.aux32 >> 16) as u16;
     let ring_len = (cqe.aux64 & 0xFFFF_FFFF) as u32;
     let slot_size = (cqe.aux64 >> 32) as u32;
+    let slot_count = if slot_size <= PAGE_SIZE as u32 { 16 } else { 8 };
     if ring_len < 2 || !ring_len.is_power_of_two() || slot_size < PAGE_SIZE as u32 {
+        let unmap_bytes = (slot_count as u64)
+            .saturating_mul(slot_size as u64)
+            .saturating_add((2 * PAGE_SIZE) as u64);
         let _ = sys.submit_sync(Sqe {
             opcode: opcode::OP_CAP_REVOKE,
             flags: sqe_flags::FORCE_CASCADE,
@@ -671,12 +675,11 @@ fn attach_sink_endpoint(
             opcode: opcode::OP_MEM_UNMAP,
             cap_or_grant: CapId::SELF_DOMAIN.raw(),
             user_data: bump_ud(next_ud),
-            args: [ring_va, (18 * PAGE_SIZE) as u64, 0, 0],
+            args: [ring_va, unmap_bytes, 0, 0],
             ..Sqe::default()
         });
         return None;
     }
-    let slot_count = if slot_size <= PAGE_SIZE as u32 { 16 } else { 8 };
     let base = ring_va as usize;
     let ring = unsafe {
         RingProducer::new(

@@ -29,6 +29,7 @@ const ATTR_LFN_MASK: u8 = 0x3F;
 const FAT32_MASK: u32 = 0x0FFF_FFFF;
 const FAT32_FREE: u32 = 0x0000_0000;
 const FAT32_BAD: u32 = 0x0FFF_FFF7;
+const FAT32_MAX_CLUSTERS: u32 = FAT32_BAD - 2; // 0x0FFF_FFF5 (max valid cluster index is 0x0FFF_FFF6)
 const FAT32_EOC_MIN: u32 = 0x0FFF_FFF8;
 const FAT32_EOC: u32 = 0x0FFF_FFFF;
 
@@ -134,6 +135,9 @@ impl Fat32Bpb {
         }
 
         let ext_flags = read_u16_le(bpb, 40);
+        if (ext_flags & 0x0080) != 0 && ((ext_flags & 0x000F) as u8) >= num_fats {
+            return Err(errno::ERR_INVAL);
+        }
         let fs_version = read_u16_le(bpb, 42);
         if fs_version != 0 {
             return Err(errno::ERR_NOSYS);
@@ -154,7 +158,7 @@ impl Fat32Bpb {
 
         let data_sectors = total_sectors - first_data_sector;
         let total_clusters = data_sectors / sectors_per_cluster;
-        if total_clusters < 2 {
+        if total_clusters < 2 || total_clusters > FAT32_MAX_CLUSTERS {
             return Err(errno::ERR_INVAL);
         }
 
@@ -228,6 +232,17 @@ impl Fat32Bpb {
     #[inline]
     pub const fn max_cluster_excl(&self) -> u32 {
         self.total_clusters + 2
+    }
+
+    /// Returns the active FAT table index (clamped to `< num_fats` when mirroring is disabled).
+    #[inline]
+    pub const fn active_fat(&self) -> u8 {
+        if (self.ext_flags & 0x0080) != 0 {
+            let idx = (self.ext_flags & 0x000F) as u8;
+            if idx < self.num_fats { idx } else { 0 }
+        } else {
+            0
+        }
     }
 
     /// First sector LBA of data cluster `cluster` (`cluster >= 2`).
@@ -324,7 +339,7 @@ pub fn format_fat32_image<B: BlockDevice>(
     }
     let data_sectors = total_sectors - first_data;
     let total_clusters = data_sectors / spc;
-    if total_clusters < 4 {
+    if total_clusters < 4 || total_clusters > FAT32_MAX_CLUSTERS {
         return Err(errno::ERR_INVAL);
     }
 
@@ -417,6 +432,8 @@ pub struct Fat32Volume<B: BlockDevice> {
     /// Single-sector write-through cache for the active FAT table (`lba -> 512B sector`).
     fat_cache_lba: Option<u64>,
     fat_cache_buf: [u8; SECTOR_SIZE],
+    /// Tracks whether any sectors were modified since mount or last `sync()`.
+    dirty: bool,
 }
 
 impl<B: BlockDevice> Fat32Volume<B> {
@@ -444,6 +461,10 @@ impl<B: BlockDevice> Fat32Volume<B> {
                 let mut bpb_sec = [0u8; SECTOR_SIZE];
                 if blk.read_sector(part_lba, &mut bpb_sec).is_ok()
                     && let Ok(bpb) = Fat32Bpb::parse(part_lba, &bpb_sec)
+                    && bpb
+                        .partition_lba
+                        .checked_add(bpb.total_sectors as u64)
+                        .is_some_and(|end| end <= blk.sector_count())
                 {
                     let hint = Self::read_fsinfo_hint(&mut blk, &bpb).unwrap_or(2);
                     return Ok(Self {
@@ -452,6 +473,7 @@ impl<B: BlockDevice> Fat32Volume<B> {
                         next_free_hint: hint,
                         fat_cache_lba: None,
                         fat_cache_buf: [0u8; SECTOR_SIZE],
+                        dirty: false,
                     });
                 }
             }
@@ -459,6 +481,9 @@ impl<B: BlockDevice> Fat32Volume<B> {
 
         // Fallback: superfloppy FAT32 starting directly at LBA 0.
         let bpb = Fat32Bpb::parse(0, &sec0)?;
+        if (bpb.total_sectors as u64) > blk.sector_count() {
+            return Err(errno::ERR_INVAL);
+        }
         let hint = Self::read_fsinfo_hint(&mut blk, &bpb).unwrap_or(2);
         Ok(Self {
             blk,
@@ -466,6 +491,7 @@ impl<B: BlockDevice> Fat32Volume<B> {
             next_free_hint: hint,
             fat_cache_lba: None,
             fat_cache_buf: [0u8; SECTOR_SIZE],
+            dirty: false,
         })
     }
 
@@ -557,16 +583,7 @@ impl<B: BlockDevice> Fat32Volume<B> {
         if cluster < 2 || cluster >= self.bpb.max_cluster_excl() {
             return Err(errno::ERR_INVAL);
         }
-        let active_fat = if (self.bpb.ext_flags & 0x0080) != 0 {
-            let idx = (self.bpb.ext_flags & 0x000F) as u64;
-            if idx >= self.bpb.num_fats as u64 {
-                0
-            } else {
-                idx
-            }
-        } else {
-            0
-        };
+        let active_fat = self.bpb.active_fat() as u64;
 
         let byte_off = (cluster as u64) * 4;
         let sec_idx = byte_off / (SECTOR_SIZE as u64);
@@ -591,7 +608,7 @@ impl<B: BlockDevice> Fat32Volume<B> {
         let in_sec = (byte_off % (SECTOR_SIZE as u64)) as usize;
 
         let mirroring_disabled = (self.bpb.ext_flags & 0x0080) != 0;
-        let active_fat = (self.bpb.ext_flags & 0x000F) as u8;
+        let active_fat = self.bpb.active_fat();
         let mut sec = [0u8; SECTOR_SIZE];
 
         for fat_idx in 0..self.bpb.num_fats {
@@ -611,7 +628,8 @@ impl<B: BlockDevice> Fat32Volume<B> {
             let merged = (old & !FAT32_MASK) | (value & FAT32_MASK);
             write_u32_le(&mut sec, in_sec, merged);
             self.blk.write_sector(lba, &sec)?;
-            if self.fat_cache_lba == Some(lba) || fat_idx == 0 {
+            self.dirty = true;
+            if self.fat_cache_lba == Some(lba) || fat_idx == active_fat {
                 self.fat_cache_buf = sec;
                 self.fat_cache_lba = Some(lba);
             }
@@ -653,6 +671,7 @@ impl<B: BlockDevice> Fat32Volume<B> {
         for s in 0..self.bpb.sectors_per_cluster as u64 {
             self.blk.write_sector(base_lba + s, &zero)?;
         }
+        self.dirty = true;
         Ok(())
     }
 
@@ -662,7 +681,8 @@ impl<B: BlockDevice> Fat32Volume<B> {
         let start = self.next_free_hint.clamp(2, max_excl - 1);
 
         for offset in 0..total {
-            let candidate = 2 + ((start - 2 + offset) % total);
+            let candidate =
+                2 + ((((start - 2) as u64 + offset as u64) % (total as u64)) as u32);
             if self.read_fat_entry(candidate)? == FAT32_FREE {
                 self.write_fat_entry(candidate, FAT32_EOC)?;
                 if zero_data {
@@ -708,7 +728,9 @@ impl<B: BlockDevice> Fat32Volume<B> {
             return Err(errno::ERR_INVAL);
         }
         let base_lba = self.bpb.cluster_to_lba(cluster)?;
-        self.blk.write_sectors(base_lba, src)
+        self.blk.write_sectors(base_lba, src)?;
+        self.dirty = true;
+        Ok(())
     }
 
     /// Reads the 32-byte directory slot at index `slot_idx` within `chain`.
@@ -748,7 +770,9 @@ impl<B: BlockDevice> Fat32Volume<B> {
         let mut sec = [0u8; SECTOR_SIZE];
         self.blk.read_sector(lba, &mut sec)?;
         sec[off_in_sec..off_in_sec + 32].copy_from_slice(raw);
-        self.blk.write_sector(lba, &sec)
+        self.blk.write_sector(lba, &sec)?;
+        self.dirty = true;
+        Ok(())
     }
 
     // ========================================================================
@@ -972,6 +996,23 @@ impl<B: BlockDevice> Fat32Volume<B> {
     ) -> Result<(), i64> {
         let chain = self.follow_chain(dir_cluster)?;
         let mut raw = self.read_dir_slot(&chain, short_slot)?;
+        write_u16_le(&mut raw, 20, ((first_cluster >> 16) & 0x0FFF) as u16);
+        write_u16_le(&mut raw, 26, (first_cluster & 0xFFFF) as u16);
+        write_u32_le(&mut raw, 28, size);
+        self.write_dir_slot(&chain, short_slot, &raw)
+    }
+
+    fn update_short_entry_with_attrs(
+        &mut self,
+        dir_cluster: u32,
+        short_slot: usize,
+        attrs: u8,
+        first_cluster: u32,
+        size: u32,
+    ) -> Result<(), i64> {
+        let chain = self.follow_chain(dir_cluster)?;
+        let mut raw = self.read_dir_slot(&chain, short_slot)?;
+        raw[11] = attrs;
         write_u16_le(&mut raw, 20, ((first_cluster >> 16) & 0x0FFF) as u16);
         write_u16_le(&mut raw, 26, (first_cluster & 0xFFFF) as u16);
         write_u32_le(&mut raw, 28, size);
@@ -1251,12 +1292,13 @@ impl<B: BlockDevice> Fat32Volume<B> {
             }
         }
 
-        // Case-only or identical rename within the same directory.
+        // Case-only or identical rename within the same directory:
+        // insert the new entry BEFORE deleting the old slots so ERR_NOMEM / I/O errors
+        // never destroy the source file or leak its clusters.
         if old_parent_cluster == new_parent_cluster && names_equal_fat(&src.name, new_name) {
             if src.name == *new_name {
                 return Ok(());
             }
-            self.delete_dir_slots(old_parent_cluster, src.first_slot, src.slot_count)?;
             self.insert_dir_entry(
                 new_parent_cluster,
                 new_name,
@@ -1264,11 +1306,14 @@ impl<B: BlockDevice> Fat32Volume<B> {
                 src.first_cluster,
                 src.size,
             )?;
+            self.delete_dir_slots(old_parent_cluster, src.first_slot, src.slot_count)?;
             return Ok(());
         }
 
-        // Check destination collision.
-        if let Some(dst) = self.find_in_dir(new_parent_cluster, new_name)? {
+        // Validate destination collision without deleting or freeing it before the new
+        // mapping is safely persisted.
+        let overwritten_dst = self.find_in_dir(new_parent_cluster, new_name)?;
+        if let Some(ref dst) = overwritten_dst {
             if src.is_dir() != dst.is_dir() {
                 return Err(errno::ERR_INVAL);
             }
@@ -1278,19 +1323,47 @@ impl<B: BlockDevice> Fat32Volume<B> {
                     return Err(errno::ERR_BUSY);
                 }
             }
-            self.delete_dir_slots(new_parent_cluster, dst.first_slot, dst.slot_count)?;
-            self.free_chain(dst.first_cluster)?;
         }
 
-        // Insert the new directory entry first so the cluster chain is never orphaned on failure.
-        self.insert_dir_entry(
-            new_parent_cluster,
-            new_name,
-            src.attrs,
-            src.first_cluster,
-            src.size,
-        )?;
-        self.delete_dir_slots(old_parent_cluster, src.first_slot, src.slot_count)?;
+        // Persist the destination entry first; only remove old slots and free an
+        // overwritten destination's chain after the new entry is in place.
+        match overwritten_dst {
+            Some(ref dst) if dst.name == *new_name => {
+                // Exact-name overwrite: update the existing destination short entry in place
+                // so no extra directory slots or clusters are required.
+                self.update_short_entry_with_attrs(
+                    new_parent_cluster,
+                    dst.short_slot(),
+                    src.attrs,
+                    src.first_cluster,
+                    src.size,
+                )?;
+                self.delete_dir_slots(old_parent_cluster, src.first_slot, src.slot_count)?;
+                self.free_chain(dst.first_cluster)?;
+            }
+            Some(ref dst) => {
+                self.insert_dir_entry(
+                    new_parent_cluster,
+                    new_name,
+                    src.attrs,
+                    src.first_cluster,
+                    src.size,
+                )?;
+                self.delete_dir_slots(new_parent_cluster, dst.first_slot, dst.slot_count)?;
+                self.delete_dir_slots(old_parent_cluster, src.first_slot, src.slot_count)?;
+                self.free_chain(dst.first_cluster)?;
+            }
+            None => {
+                self.insert_dir_entry(
+                    new_parent_cluster,
+                    new_name,
+                    src.attrs,
+                    src.first_cluster,
+                    src.size,
+                )?;
+                self.delete_dir_slots(old_parent_cluster, src.first_slot, src.slot_count)?;
+            }
+        }
 
         // If moving a directory across parents, update its ".." entry.
         if src.is_dir() && old_parent_cluster != new_parent_cluster && src.first_cluster >= 2 {
@@ -1307,27 +1380,30 @@ impl<B: BlockDevice> Fat32Volume<B> {
         Ok(())
     }
 
-    /// Updates the FSInfo sector (if present) and flushes the underlying block device.
+    /// Updates the FSInfo sector (if present and dirty) and flushes the underlying block device.
     pub fn sync(&mut self) -> Result<(), i64> {
-        let sec_idx = self.bpb.fsinfo_sector as u32;
-        if sec_idx > 0 && sec_idx < self.bpb.reserved_sectors {
-            let lba = self.bpb.partition_lba + sec_idx as u64;
-            let mut buf = [0u8; SECTOR_SIZE];
-            if self.blk.read_sector(lba, &mut buf).is_ok()
-                && read_u32_le(&buf, 0) == FSINFO_LEAD_SIG
-                && read_u32_le(&buf, 484) == FSINFO_STRUCT_SIG
-                && read_u32_le(&buf, 508) == FSINFO_TRAIL_SIG
-            {
-                let mut free_count = 0u32;
-                for c in 2..self.bpb.max_cluster_excl() {
-                    if self.read_fat_entry(c)? == FAT32_FREE {
-                        free_count += 1;
+        if self.dirty {
+            let sec_idx = self.bpb.fsinfo_sector as u32;
+            if sec_idx > 0 && sec_idx < self.bpb.reserved_sectors {
+                let lba = self.bpb.partition_lba + sec_idx as u64;
+                let mut buf = [0u8; SECTOR_SIZE];
+                if self.blk.read_sector(lba, &mut buf).is_ok()
+                    && read_u32_le(&buf, 0) == FSINFO_LEAD_SIG
+                    && read_u32_le(&buf, 484) == FSINFO_STRUCT_SIG
+                    && read_u32_le(&buf, 508) == FSINFO_TRAIL_SIG
+                {
+                    let mut free_count = 0u32;
+                    for c in 2..self.bpb.max_cluster_excl() {
+                        if self.read_fat_entry(c)? == FAT32_FREE {
+                            free_count += 1;
+                        }
                     }
+                    write_u32_le(&mut buf, 488, free_count);
+                    write_u32_le(&mut buf, 492, self.next_free_hint);
+                    self.blk.write_sector(lba, &buf)?;
                 }
-                write_u32_le(&mut buf, 488, free_count);
-                write_u32_le(&mut buf, 492, self.next_free_hint);
-                self.blk.write_sector(lba, &buf)?;
             }
+            self.dirty = false;
         }
         self.blk.flush()
     }

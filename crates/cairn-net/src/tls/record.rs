@@ -9,8 +9,8 @@ use super::key_schedule::TlsSecret;
 use super::{
     AEAD_TAG_LEN, CONTENT_ALERT, CONTENT_APPLICATION_DATA, CONTENT_CHANGE_CIPHER_SPEC,
     CONTENT_HANDSHAKE, MAX_CIPHERTEXT_RECORD, MAX_PLAINTEXT_FRAG, TLS_AES_128_GCM_SHA256,
-    TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, TLS_VERSION_1_2, Tls13Client, TlsState,
-    TlsVerifyMode, aes128_gcm_open, aes128_gcm_seal, aes256_gcm_open, aes256_gcm_seal,
+    TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, TLS_VERSION_1_2, Tls13Client, TlsError,
+    TlsState, TlsVerifyMode, aes128_gcm_open, aes128_gcm_seal, aes256_gcm_open, aes256_gcm_seal,
     chacha20_poly1305_open, chacha20_poly1305_seal, zeroize_bytes,
 };
 
@@ -279,12 +279,10 @@ impl Tls13Client {
                     }
                 }
                 CONTENT_ALERT => {
-                    if total >= 7 && self.rx_wire_buf[rec_start + 6] == 0 {
-                        self.state = TlsState::Closed;
-                        closed = true;
-                        break;
-                    }
+                    // RFC 8446 §5.1 / §6.1: once application traffic keys are established,
+                    // all alerts MUST be encrypted inside TLSCiphertext.
                     self.rx_wire_buf.drain(..pos);
+                    self.last_error = Some(TlsError::UnexpectedMessage);
                     return Err(errno::ERR_INVAL);
                 }
                 _ => {

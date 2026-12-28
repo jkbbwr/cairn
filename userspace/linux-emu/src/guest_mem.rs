@@ -321,6 +321,8 @@ pub struct GuestMem {
     pub stack_bottom: u64,
     pub stack_top: u64,
     clone_trampoline_mapped: bool,
+    deferred_cqes: VecDeque<Cqe>,
+    active_vcores: usize,
 }
 
 impl GuestMem {
@@ -338,7 +340,21 @@ impl GuestMem {
             stack_bottom: GUEST_STACK_TOP,
             stack_top: GUEST_STACK_TOP,
             clone_trampoline_mapped: false,
+            deferred_cqes: VecDeque::new(),
+            active_vcores: 1,
         }
+    }
+
+    /// Update the live VCore count so partial `munmap` skips compaction while sibling VCores run.
+    #[inline]
+    pub fn set_active_vcores(&mut self, count: usize) {
+        self.active_vcores = count.max(1);
+    }
+
+    /// Move any interleaved trap/fault CQEs captured during demand-faulting into `pending`.
+    #[inline]
+    pub fn drain_deferred_cqes(&mut self, pending: &mut VecDeque<Cqe>) {
+        pending.extend(self.deferred_cqes.drain(..));
     }
 
     pub fn init_brk(&mut self, brk_start: u64) {
@@ -706,9 +722,10 @@ impl GuestMem {
         Ok(())
     }
 
-    /// Find the `GuestRegion` containing `guest_va` and return `(host_ptr, available_bytes)`.
+    /// Find any `GuestRegion` containing `guest_va` regardless of child permissions.
+    /// Exclusively for internal ELF loader writes before guest start and internal W^X cloning.
     #[inline]
-    fn locate(&self, guest_va: u64) -> Option<(*mut u8, usize)> {
+    fn locate_raw(&self, guest_va: u64) -> Option<(*mut u8, usize)> {
         for r in &self.regions {
             if guest_va >= r.guest_va && guest_va < r.guest_end() {
                 let off = (guest_va - r.guest_va) as usize;
@@ -720,33 +737,90 @@ impl GuestMem {
         None
     }
 
-    /// Translate a mapped guest virtual address to its dual-mapped host RW mirror address.
+    /// Find the mapped `GuestRegion` containing `guest_va` that grants `req_rights` to the child.
+    #[inline]
+    fn locate_with_rights(&self, guest_va: u64, req_rights: u32) -> Option<(*mut u8, usize)> {
+        for r in &self.regions {
+            if r.mapped_in_child
+                && (r.child_rights & req_rights) == req_rights
+                && guest_va >= r.guest_va
+                && guest_va < r.guest_end()
+            {
+                let off = (guest_va - r.guest_va) as usize;
+                let avail = (r.len as usize) - off;
+                let ptr = (r.host_va as *mut u8).wrapping_add(off);
+                return Some((ptr, avail));
+            }
+        }
+        None
+    }
+
+    /// Locate `guest_va` requiring child `req_rights`, demand-materializing overlapping
+    /// `lazy_rw` anonymous RW pages on first supervisor access.
+    #[inline]
+    fn locate_or_fault(&mut self, guest_va: u64, req_rights: u32) -> Option<(*mut u8, usize)> {
+        if let Some(found) = self.locate_with_rights(guest_va, req_rights) {
+            return Some(found);
+        }
+        if (req_rights & !(cap_rights::READ | cap_rights::WRITE)) == 0 {
+            let mut local_pending = VecDeque::new();
+            let faulted = matches!(self.fault_lazy_rw(guest_va, &mut local_pending), Ok(true));
+            self.deferred_cqes.extend(local_pending);
+            if faulted {
+                return self.locate_with_rights(guest_va, req_rights);
+            }
+        }
+        None
+    }
+
+    /// Translate a child-readable mapped guest virtual address to its dual-mapped host RW mirror.
     /// Useful for kernel `OP_FUTEX` which operates on the exact same physical frame.
     #[inline]
-    pub fn translate_to_host_va(&self, guest_va: u64) -> Option<u64> {
-        let (ptr, avail) = self.locate(guest_va)?;
+    pub fn translate_to_host_va(&mut self, guest_va: u64) -> Option<u64> {
+        let (ptr, avail) = self.locate_or_fault(guest_va, cap_rights::READ)?;
         if avail < 4 {
             return None;
         }
         Some(ptr as usize as u64)
     }
 
-    /// Obtain a live `AtomicU32` view of a 4-byte-aligned mapped guest word via the RW mirror.
+    /// Translate a child-readable and child-writable mapped guest virtual address to its host mirror.
     #[inline]
-    pub fn guest_atomic_u32(&self, guest_va: u64) -> Option<&AtomicU32> {
+    pub fn translate_to_host_va_rw(&mut self, guest_va: u64) -> Option<u64> {
+        let (ptr, avail) = self.locate_or_fault(guest_va, cap_rights::READ | cap_rights::WRITE)?;
+        if avail < 4 {
+            return None;
+        }
+        Some(ptr as usize as u64)
+    }
+
+    /// Obtain a live `AtomicU32` view of a 4-byte-aligned child-readable guest word.
+    #[inline]
+    pub fn guest_atomic_u32(&mut self, guest_va: u64) -> Option<&AtomicU32> {
         if (guest_va & 3) != 0 {
             return None;
         }
         let host_va = self.translate_to_host_va(guest_va)?;
+        // SAFETY: `host_va` is 4-byte aligned and points to a valid dual-mapped page.
+        Some(unsafe { &*(host_va as *const AtomicU32) })
+    }
+
+    /// Obtain a live `AtomicU32` view of a 4-byte-aligned child-writable guest word (e.g. CLEARTID).
+    #[inline]
+    pub fn guest_atomic_u32_rw(&mut self, guest_va: u64) -> Option<&AtomicU32> {
+        if (guest_va & 3) != 0 {
+            return None;
+        }
+        let host_va = self.translate_to_host_va_rw(guest_va)?;
         // SAFETY: `host_va` is 4-byte aligned and points to a valid dual-mapped RW page.
         Some(unsafe { &*(host_va as *const AtomicU32) })
     }
 
-    /// Safely copy `dst.len()` bytes out of the guest's virtual address space.
-    pub fn read_guest(&self, mut guest_va: u64, dst: &mut [u8]) -> Result<(), i64> {
+    /// Internal raw read ignoring child page protections (used when cloning regions in `mprotect`).
+    fn read_guest_raw(&self, mut guest_va: u64, dst: &mut [u8]) -> Result<(), i64> {
         let mut written = 0usize;
         while written < dst.len() {
-            let Some((ptr, avail)) = self.locate(guest_va) else {
+            let Some((ptr, avail)) = self.locate_raw(guest_va) else {
                 return Err(EFAULT);
             };
             let take = (dst.len() - written).min(avail);
@@ -763,11 +837,11 @@ impl GuestMem {
         Ok(())
     }
 
-    /// Safely copy `src` into the guest's virtual address space via `linux-emu`'s RW mirror.
-    pub fn write_guest(&self, mut guest_va: u64, src: &[u8]) -> Result<(), i64> {
+    /// Internal loader-only write bypassing child RO/RX protections for ELF loading before start.
+    pub(crate) fn write_guest_loader(&self, mut guest_va: u64, src: &[u8]) -> Result<(), i64> {
         let mut read = 0usize;
         while read < src.len() {
-            let Some((ptr, avail)) = self.locate(guest_va) else {
+            let Some((ptr, avail)) = self.locate_raw(guest_va) else {
                 return Err(EFAULT);
             };
             let take = (src.len() - read).min(avail);
@@ -780,11 +854,54 @@ impl GuestMem {
         Ok(())
     }
 
-    /// Safely read a NUL-terminated C string from `guest_va` (up to `max_len` bytes).
-    pub fn read_guest_cstr(&self, mut guest_va: u64, max_len: usize) -> Result<String, i64> {
+    #[inline]
+    pub(crate) fn write_guest_u64_loader(&self, guest_va: u64, val: u64) -> Result<(), i64> {
+        self.write_guest_loader(guest_va, &val.to_le_bytes())
+    }
+
+    /// Safely copy `dst.len()` bytes out of child-readable guest virtual memory.
+    pub fn read_guest(&mut self, mut guest_va: u64, dst: &mut [u8]) -> Result<(), i64> {
+        let mut written = 0usize;
+        while written < dst.len() {
+            let Some((ptr, avail)) = self.locate_or_fault(guest_va, cap_rights::READ) else {
+                return Err(EFAULT);
+            };
+            let take = (dst.len() - written).min(avail);
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    ptr as *const u8,
+                    dst.as_mut_ptr().add(written),
+                    take,
+                );
+            }
+            written += take;
+            guest_va = guest_va.checked_add(take as u64).ok_or(EFAULT)?;
+        }
+        Ok(())
+    }
+
+    /// Safely copy `src` into child-writable guest virtual memory via `linux-emu`'s RW mirror.
+    pub fn write_guest(&mut self, mut guest_va: u64, src: &[u8]) -> Result<(), i64> {
+        let mut read = 0usize;
+        while read < src.len() {
+            let Some((ptr, avail)) = self.locate_or_fault(guest_va, cap_rights::WRITE) else {
+                return Err(EFAULT);
+            };
+            let take = (src.len() - read).min(avail);
+            unsafe {
+                core::ptr::copy_nonoverlapping(src.as_ptr().add(read), ptr, take);
+            }
+            read += take;
+            guest_va = guest_va.checked_add(take as u64).ok_or(EFAULT)?;
+        }
+        Ok(())
+    }
+
+    /// Safely read a NUL-terminated C string from child-readable `guest_va` (up to `max_len` bytes).
+    pub fn read_guest_cstr(&mut self, mut guest_va: u64, max_len: usize) -> Result<String, i64> {
         let mut out = Vec::new();
         while out.len() < max_len {
-            let Some((ptr, avail)) = self.locate(guest_va) else {
+            let Some((ptr, avail)) = self.locate_or_fault(guest_va, cap_rights::READ) else {
                 return Err(EFAULT);
             };
             let chunk_len = avail.min(max_len - out.len());
@@ -801,26 +918,26 @@ impl GuestMem {
     }
 
     #[inline]
-    pub fn read_guest_u32(&self, guest_va: u64) -> Result<u32, i64> {
+    pub fn read_guest_u32(&mut self, guest_va: u64) -> Result<u32, i64> {
         let mut buf = [0u8; 4];
         self.read_guest(guest_va, &mut buf)?;
         Ok(u32::from_le_bytes(buf))
     }
 
     #[inline]
-    pub fn write_guest_u32(&self, guest_va: u64, val: u32) -> Result<(), i64> {
+    pub fn write_guest_u32(&mut self, guest_va: u64, val: u32) -> Result<(), i64> {
         self.write_guest(guest_va, &val.to_le_bytes())
     }
 
     #[inline]
-    pub fn read_guest_u64(&self, guest_va: u64) -> Result<u64, i64> {
+    pub fn read_guest_u64(&mut self, guest_va: u64) -> Result<u64, i64> {
         let mut buf = [0u8; 8];
         self.read_guest(guest_va, &mut buf)?;
         Ok(u64::from_le_bytes(buf))
     }
 
     #[inline]
-    pub fn write_guest_u64(&self, guest_va: u64, val: u64) -> Result<(), i64> {
+    pub fn write_guest_u64(&mut self, guest_va: u64, val: u64) -> Result<(), i64> {
         self.write_guest(guest_va, &val.to_le_bytes())
     }
 
@@ -1002,6 +1119,137 @@ impl GuestMem {
         Ok(guest_va)
     }
 
+    /// Validate that every page in `[start, start + len)` is mapped (`regions`), demand-paged
+    /// (`lazy_rw`), or reserved (`reserved`), returning the child rights if any sub-range is
+    /// mapped or lazy-RW (`None` if the entire range is `PROT_NONE`).
+    fn inspect_mremap_range(&self, start: u64, len: u64) -> Result<Option<u32>, i64> {
+        let end = start.checked_add(len).ok_or(EFAULT)?;
+        let mut cur = start;
+        let mut rights: Option<u32> = None;
+
+        while cur < end {
+            if let Some(r) = self
+                .regions
+                .iter()
+                .find(|r| cur >= r.guest_va && cur < r.guest_end())
+            {
+                if r.mapped_in_child && rights.is_none() {
+                    rights = Some(r.child_rights);
+                }
+                cur = r.guest_end().min(end);
+            } else if let Some(r) = self
+                .lazy_rw
+                .iter()
+                .find(|r| cur >= r.start && cur < r.start.saturating_add(r.len))
+            {
+                if rights.is_none() {
+                    rights = Some(cap_rights::READ | cap_rights::WRITE);
+                }
+                cur = r.start.saturating_add(r.len).min(end);
+            } else if let Some(r) = self
+                .reserved
+                .iter()
+                .find(|r| cur >= r.start && cur < r.start.saturating_add(r.len))
+            {
+                cur = r.start.saturating_add(r.len).min(end);
+            } else {
+                return Err(EFAULT);
+            }
+        }
+        Ok(rights)
+    }
+
+    /// Stream-copy materialized pages from `[old_addr, old_addr + min(old_len, new_len))`
+    /// into `[dst_va, dst_va + new_len)` without allocating a large intermediate host buffer,
+    /// preserving untouched `lazy_rw` gaps cleanly.
+    fn relocate_mremap_pages(
+        &mut self,
+        old_addr: u64,
+        old_len: u64,
+        dst_va: u64,
+        new_len: u64,
+        existing_rights: Option<u32>,
+        pending: &mut VecDeque<Cqe>,
+    ) -> Result<(), i64> {
+        let Some(rights) = existing_rights else {
+            self.reserved.push(ReservedRange {
+                start: dst_va,
+                len: new_len,
+            });
+            return Ok(());
+        };
+
+        let copy_len = old_len.min(new_len);
+        let copy_end = old_addr.saturating_add(copy_len);
+        let mut src_slices: Vec<(u64, u64, u64)> = Vec::new();
+        for r in &self.regions {
+            if r.guest_end() <= old_addr || r.guest_va >= copy_end {
+                continue;
+            }
+            let ov_start = r.guest_va.max(old_addr);
+            let ov_end = r.guest_end().min(copy_end);
+            let off_in_copy = ov_start - old_addr;
+            let src_host_va = r.host_va + (ov_start - r.guest_va);
+            src_slices.push((off_in_copy, src_host_va, ov_end - ov_start));
+        }
+        src_slices.sort_unstable_by_key(|&(off, _, _)| off);
+
+        let initial_regions = self.regions.len();
+        let initial_lazy = self.lazy_rw.len();
+        let mut cur_off = 0u64;
+
+        for (s_off, src_host_va, s_len) in src_slices {
+            if s_off > cur_off {
+                let gap_va = dst_va.checked_add(cur_off).ok_or(ENOMEM)?;
+                let gap_len = s_off - cur_off;
+                if rights == (cap_rights::READ | cap_rights::WRITE) {
+                    self.lazy_rw.push(ReservedRange {
+                        start: gap_va,
+                        len: gap_len,
+                    });
+                } else if let Err(e) = self.alloc_and_map(gap_va, gap_len, rights, pending) {
+                    self.rollback_regions(initial_regions, pending);
+                    self.lazy_rw.truncate(initial_lazy);
+                    return Err(e);
+                }
+            }
+            let piece_va = dst_va.checked_add(s_off).ok_or(ENOMEM)?;
+            if let Err(e) = self.alloc_and_map_with_init(
+                piece_va,
+                s_len,
+                rights,
+                pending,
+                |chunk_off, host_buf| {
+                    // SAFETY: `src_host_va` remains live until the caller unmaps `old_addr`,
+                    // and `chunk_off + host_buf.len() <= s_len`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            (src_host_va + chunk_off as u64) as *const u8,
+                            host_buf.as_mut_ptr(),
+                            host_buf.len(),
+                        );
+                    }
+                },
+            ) {
+                self.rollback_regions(initial_regions, pending);
+                self.lazy_rw.truncate(initial_lazy);
+                return Err(e);
+            }
+            cur_off = s_off + s_len;
+        }
+
+        if cur_off < new_len {
+            let tail_va = dst_va.checked_add(cur_off).ok_or(ENOMEM)?;
+            let tail_len = new_len - cur_off;
+            if let Err(e) = self.alloc_anon_rw_or_lazy(tail_va, tail_len, rights, pending) {
+                self.rollback_regions(initial_regions, pending);
+                self.lazy_rw.truncate(initial_lazy);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
     /// Emulate Linux `mremap(old_address, old_size, new_size, flags, new_address)`:
     /// cleanly supports shrinking, in-place growth, relocating growth (`MREMAP_MAYMOVE`),
     /// and explicit destination remapping (`MREMAP_FIXED`).
@@ -1018,7 +1266,7 @@ impl GuestMem {
         if (flags & !valid_flags) != 0 {
             return Err(EINVAL);
         }
-        if (old_addr & 0xFFF) != 0 || new_size == 0 {
+        if (old_addr & 0xFFF) != 0 || old_size == 0 || new_size == 0 {
             return Err(EINVAL);
         }
         let may_move = (flags & MREMAP_MAYMOVE) != 0;
@@ -1028,65 +1276,43 @@ impl GuestMem {
             return Err(EINVAL);
         }
 
-        let old_len = if old_size == 0 {
-            0
-        } else {
-            align_up(old_size, PAGE_SIZE as u64).ok_or(ENOMEM)?
-        };
+        let old_len = align_up(old_size, PAGE_SIZE as u64).ok_or(ENOMEM)?;
         let new_len = align_up(new_size, PAGE_SIZE as u64).ok_or(ENOMEM)?;
+        let max_mremap_len = GUEST_MMAP_LIMIT - GUEST_MMAP_BASE;
+        if new_len > max_mremap_len {
+            return Err(ENOMEM);
+        }
 
-        // Determine rights of the existing mapping at `old_addr`.
-        let existing_rights = self
-            .regions
-            .iter()
-            .find(|r| old_addr >= r.guest_va && old_addr < r.guest_end())
-            .map(|r| r.child_rights);
-        let is_reserved = existing_rights.is_none()
-            && self
-                .reserved
-                .iter()
-                .any(|r| old_addr >= r.start && old_addr < r.start.saturating_add(r.len));
-        if old_len > 0 && existing_rights.is_none() && !is_reserved {
+        let old_end = old_addr.checked_add(old_len).ok_or(EFAULT)?;
+        if old_end > GUEST_STACK_TOP {
             return Err(EFAULT);
         }
-        let rights = existing_rights.unwrap_or(cap_rights::READ | cap_rights::WRITE);
+
+        // Validate the full `[old_addr, old_end)` range (including `lazy_rw` & `reserved`).
+        let existing_rights = self.inspect_mremap_range(old_addr, old_len)?;
 
         // Explicit destination move (`MREMAP_FIXED`).
         if is_fixed {
-            if new_addr == 0 || (new_addr & 0xFFF) != 0 {
+            if new_addr < PAGE_SIZE as u64 || (new_addr & 0xFFF) != 0 {
                 return Err(EINVAL);
             }
-            let old_end = old_addr.saturating_add(old_len);
-            let new_end = new_addr.saturating_add(new_len);
+            let new_end = new_addr.checked_add(new_len).ok_or(ENOMEM)?;
+            if new_end > GUEST_STACK_TOP {
+                return Err(ENOMEM);
+            }
             if old_addr < new_end && new_addr < old_end {
                 return Err(EINVAL);
             }
-            let copy_len = old_len.min(new_len) as usize;
-            let mut saved = alloc::vec![0u8; copy_len];
-            if copy_len > 0 && existing_rights.is_some() {
-                let _ = self.read_guest(old_addr, &mut saved);
-            }
             let _ = self.munmap(new_addr, new_len, pending);
-            if existing_rights.is_some() {
-                self.alloc_and_map_with_init(
-                    new_addr,
-                    new_len,
-                    rights,
-                    pending,
-                    |chunk_off, host_buf| {
-                        if chunk_off < saved.len() {
-                            let take = (saved.len() - chunk_off).min(host_buf.len());
-                            host_buf[..take].copy_from_slice(&saved[chunk_off..chunk_off + take]);
-                        }
-                    },
-                )?;
-            } else {
-                self.reserved.push(ReservedRange {
-                    start: new_addr,
-                    len: new_len,
-                });
-            }
-            if !dont_unmap && old_len > 0 {
+            self.relocate_mremap_pages(
+                old_addr,
+                old_len,
+                new_addr,
+                new_len,
+                existing_rights,
+                pending,
+            )?;
+            if !dont_unmap {
                 let _ = self.munmap(old_addr, old_len, pending);
             }
             return Ok(new_addr);
@@ -1106,11 +1332,14 @@ impl GuestMem {
         }
 
         // Growing (`new_len > old_len`): try in-place extension first.
-        let old_end = old_addr.checked_add(old_len).ok_or(ENOMEM)?;
         let extra = new_len - old_len;
-        if old_end.saturating_add(extra) <= GUEST_MMAP_LIMIT && !self.overlaps(old_end, extra) {
-            if existing_rights.is_some() {
-                self.alloc_and_map(old_end, extra, rights, pending)?;
+        if old_end
+            .checked_add(extra)
+            .is_some_and(|e| e <= GUEST_MMAP_LIMIT)
+            && !self.overlaps(old_end, extra)
+        {
+            if let Some(rights) = existing_rights {
+                self.alloc_anon_rw_or_lazy(old_end, extra, rights, pending)?;
             } else {
                 self.reserved.push(ReservedRange {
                     start: old_end,
@@ -1124,33 +1353,17 @@ impl GuestMem {
             return Err(ENOMEM);
         }
 
-        // Relocate to a new contiguous range and copy existing bytes.
-        let copy_len = old_len as usize;
-        let mut saved = alloc::vec![0u8; copy_len];
-        if copy_len > 0 && existing_rights.is_some() {
-            self.read_guest(old_addr, &mut saved)?;
-        }
+        // Relocate to a new contiguous range, streaming pages directly without giant host Vecs.
         let dst_va = self.choose_mmap_va(0, new_len, MapFixedMode::None, pending)?;
-        if existing_rights.is_some() {
-            self.alloc_and_map_with_init(
-                dst_va,
-                new_len,
-                rights,
-                pending,
-                |chunk_off, host_buf| {
-                    if chunk_off < saved.len() {
-                        let take = (saved.len() - chunk_off).min(host_buf.len());
-                        host_buf[..take].copy_from_slice(&saved[chunk_off..chunk_off + take]);
-                    }
-                },
-            )?;
-        } else {
-            self.reserved.push(ReservedRange {
-                start: dst_va,
-                len: new_len,
-            });
-        }
-        if !dont_unmap && old_len > 0 {
+        self.relocate_mremap_pages(
+            old_addr,
+            old_len,
+            dst_va,
+            new_len,
+            existing_rights,
+            pending,
+        )?;
+        if !dont_unmap {
             let _ = self.munmap(old_addr, old_len, pending);
         }
         Ok(dst_va)
@@ -1242,11 +1455,12 @@ impl GuestMem {
                     piece_count += 1;
                 }
 
-                // If this region exclusively owns its backing `MemoryObject`, compact surviving
-                // sub-ranges into right-sized `MemoryObject`(s) to return quota immediately.
-                // If shared (from an earlier `mprotect` split), simply split the metadata views
-                // so sibling regions referencing the same backing remain intact.
-                let exclusive = Arc::strong_count(&old.backing) == 2; // `old` + `self.regions[i]`
+                // If this region exclusively owns its backing `MemoryObject` AND no sibling
+                // VCores are running concurrently, compact surviving sub-ranges into right-sized
+                // `MemoryObject`(s) to return quota immediately. When sibling VCores are active
+                // or backing is shared, use the metadata-split path so surviving pages are never
+                // unmapped out from under executing sibling VCores.
+                let exclusive = self.active_vcores <= 1 && Arc::strong_count(&old.backing) == 2;
                 if exclusive {
                     let mut new_regs: Vec<GuestRegion> = Vec::with_capacity(piece_count);
                     let mut clone_ok = true;
@@ -1524,7 +1738,7 @@ impl GuestMem {
             if needs_wx_clone {
                 let new_rights = maybe_rights.unwrap();
                 let mut saved = alloc::vec![0u8; ov_len as usize];
-                if let Err(e) = self.read_guest(ov_start, &mut saved) {
+                if let Err(e) = self.read_guest_raw(ov_start, &mut saved) {
                     return e;
                 }
                 let _ = self.munmap(ov_start, ov_len, pending);
@@ -1664,6 +1878,8 @@ impl GuestMem {
         self.rollback_regions(0, pending);
         self.reserved.clear();
         self.lazy_rw.clear();
+        self.deferred_cqes.clear();
+        self.active_vcores = 1;
         self.clone_trampoline_mapped = false;
     }
 }

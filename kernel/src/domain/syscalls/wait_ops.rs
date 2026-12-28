@@ -69,6 +69,13 @@ impl KernelRuntime {
             watch_gen,
             user_data: sqe.user_data,
         });
+        if let Some(sr) = self.domains[domain_idx]
+            .vcores
+            .get(vcore_idx)
+            .and_then(|vc| vc.sys_ring.as_ref())
+        {
+            sr.record_watch_idx(watch_idx);
+        }
         crate::arch::enable_external_irq(hw_irq);
         Cqe::simple(sqe.user_data, watch_gen as i64, 0)
     }
@@ -590,13 +597,16 @@ impl KernelRuntime {
         let deadline_ns = crate::arch::monotonic_ns().saturating_add(timeout_ns);
         PENDING_WAIT_DEADLINES.fetch_min(deadline_ns, Ordering::AcqRel);
         if self.console_uart_mmio_owner.is_none()
-            && vcore_idx == 0
             && self.domains[domain_idx].trust_tier <= TrustTier::System
-            && sources
-                .iter()
-                .any(|s| matches!(s, WaitSource::SelfConsole | WaitSource::SystemRing))
+            && sources.iter().any(|s| {
+                matches!(s, WaitSource::SelfConsole)
+                    || (vcore_idx == 0 && matches!(s, WaitSource::SystemRing))
+            })
         {
             HAS_CONSOLE_WAITERS.store(true, Ordering::Release);
+        }
+        if let Some(sr) = self.domains[domain_idx].vcores[vcore_idx].sys_ring.as_ref() {
+            sr.clear_pending_wakeup();
         }
         self.domains[domain_idx].vcores[vcore_idx].push_wait_any(PendingWaitAny {
             user_data: sqe.user_data,
@@ -613,6 +623,9 @@ impl KernelRuntime {
                 .len()
                 - 1;
             let _ = self.domains[domain_idx].vcores[vcore_idx].remove_wait_any(last);
+            if live_domain_target.is_some() {
+                self.refresh_domain_wait_any_dag(domain_idx);
+            }
             return Some(Cqe::simple(sqe.user_data, mask as i64, 0));
         }
         None
@@ -647,6 +660,9 @@ impl KernelRuntime {
                 aux64: ts,
             });
         }
+        if let Some(sr) = self.domains[domain_idx].vcores[vcore_idx].sys_ring.as_ref() {
+            sr.clear_pending_wakeup();
+        }
         self.domains[domain_idx].vcores[vcore_idx].set_timer_deadline(Some((
             deadline,
             sqe.user_data,
@@ -677,7 +693,7 @@ impl KernelRuntime {
         match op {
             futex_op::WAIT => {
                 let expected = val as u32;
-                let new_len = {
+                {
                     let mut mem = self.domains[domain_idx].mem.lock();
                     if mem.dead || mem.page_tables_freed {
                         return Some(Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0));
@@ -688,13 +704,24 @@ impl KernelRuntime {
                     if !crate::mm::frame::is_usable_ram(pa.align_down()) {
                         return Some(Cqe::simple(sqe.user_data, errno::ERR_PERM, 0));
                     }
+                    if mem.futex_waiters.len() >= MAX_FUTEX_WAITERS {
+                        return Some(Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0));
+                    }
+                    // True Dekker ordering against zero-`SCHED` `OP_FUTEX(WAKE)`: publish the
+                    // incremented `futex_waiters_count` (`SeqCst`) + `SeqCst` fence BEFORE
+                    // loading `*uaddr`, rolling back if the word already changed.
+                    let prev_len = mem.futex_waiters.len();
+                    self.domains[domain_idx]
+                        .mem
+                        .sync_futex_waiter_count(prev_len + 1);
+                    core::sync::atomic::fence(Ordering::SeqCst);
                     let atomic_ptr = crate::mm::frame::phys_to_virt(pa) as *const AtomicU32;
                     let current = unsafe { (*atomic_ptr).load(Ordering::Acquire) };
                     if current != expected {
+                        self.domains[domain_idx]
+                            .mem
+                            .sync_futex_waiter_count(prev_len);
                         return Some(Cqe::simple(sqe.user_data, errno::ERR_AGAIN, 0));
-                    }
-                    if mem.futex_waiters.len() >= MAX_FUTEX_WAITERS {
-                        return Some(Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0));
                     }
                     let deadline_ns = if timeout_ns > 0 {
                         let dl = crate::arch::monotonic_ns().saturating_add(timeout_ns);
@@ -709,11 +736,10 @@ impl KernelRuntime {
                         user_data: sqe.user_data,
                         deadline_ns,
                     });
-                    mem.futex_waiters.len()
-                };
-                self.domains[domain_idx]
-                    .mem
-                    .sync_futex_waiter_count(new_len);
+                }
+                if let Some(sr) = self.domains[domain_idx].vcores[vcore_idx].sys_ring.as_ref() {
+                    sr.clear_pending_wakeup();
+                }
                 // Defer CQE completion until `futex_op::WAKE` or timeout; the calling VCore
                 // parks cleanly when `enter_flags::WAIT` is requested (either in the same
                 // `SUBMIT | WAIT` trap or after releasing userspace ring locks).
@@ -721,6 +747,7 @@ impl KernelRuntime {
             }
             futex_op::WAKE => {
                 let max_wake = val.min(MAX_FUTEX_WAITERS as u64) as usize;
+                core::sync::atomic::fence(Ordering::SeqCst);
                 // Level 0 lock-free O(1) fast path for uncontended `Mutex::unlock` when no
                 // sibling VCores are parked on any futex in this domain.
                 if max_wake == 0 || self.domains[domain_idx].futex_waiter_count() == 0 {

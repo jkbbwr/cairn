@@ -62,7 +62,8 @@ use crate::mm::frame::{self, PhysAddr};
 
 use super::{
     DoorbellTarget, FutexWaiter, KernelRuntime, PEER_PROD_VA, PeerRingPair, SLAB_SLOT_COUNT,
-    SLAB_SLOT_SIZE, SLAB_VA, StandaloneSlab, VCoreSysRing, VmaAllocator, WATCH_IDX_PEER,
+    SLAB_SLOT_SIZE, SLAB_VA, SlabMapping, StandaloneSlab, VCoreSysRing, VmaAllocator,
+    WATCH_IDX_PEER,
 };
 
 /// Maximum number of domains mirrored in the lock-free [`DOMAIN_META`] shadow table.
@@ -324,6 +325,12 @@ pub(super) struct VCoreFastState {
     pub(super) pending_wait_any_count: AtomicU32,
     /// True while an async `OP_TIMER_ARM` deadline is armed on this VCore.
     pub(super) pending_timer: AtomicBool,
+    /// Number of 64-bit `ActiveBitmap` words (`1..=ACTIVE_BITMAP_WORDS`) with registered watches.
+    pub(super) max_watch_words: AtomicU32,
+    /// Set by doorbell/IRQ/VCore-wake senders so fresh wakeups never stall behind armed timers.
+    pub(super) pending_wakeup: AtomicBool,
+    /// True while a CPU is actively inside zero-`SCHED` `try_fast_ring_enter` on this VCore.
+    pub(super) in_fast_ring_enter: AtomicBool,
     /// Level 3 leaf lock protecting the mutable `RingConsumer` cursors of this VCore's SystemRing.
     pub(super) sys_ring: IrqSpinLock<VCoreSysRing>,
 }
@@ -342,8 +349,35 @@ impl VCoreFastState {
             state: AtomicU8::new(initial_state),
             pending_wait_any_count: AtomicU32::new(0),
             pending_timer: AtomicBool::new(false),
+            max_watch_words: AtomicU32::new(1),
+            pending_wakeup: AtomicBool::new(false),
+            in_fast_ring_enter: AtomicBool::new(false),
             sys_ring: IrqSpinLock::new(ring),
         }
+    }
+
+    #[inline]
+    pub(super) fn record_watch_idx(&self, watch_idx: u32) {
+        let words = ((watch_idx / 64) + 1).min(cairn_rt::ACTIVE_BITMAP_WORDS as u32);
+        self.max_watch_words.fetch_max(words, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn watch_word_limit(&self) -> usize {
+        self.max_watch_words
+            .load(Ordering::Acquire)
+            .clamp(1, cairn_rt::ACTIVE_BITMAP_WORDS as u32) as usize
+    }
+
+    #[inline]
+    pub(super) fn signal_wakeup(&self, watch_idx: u32) {
+        self.record_watch_idx(watch_idx);
+        self.pending_wakeup.store(true, Ordering::SeqCst);
+    }
+
+    #[inline]
+    pub(super) fn clear_pending_wakeup(&self) {
+        self.pending_wakeup.store(false, Ordering::SeqCst);
     }
 
     #[inline]
@@ -382,6 +416,13 @@ pub(super) struct DomainMemState {
     /// Mirror of live `(cap_id_raw, doorbell_id)` entries with `cap_rights::SIGNAL` in this
     /// domain's `CSpace`, enabling zero-`SCHED` `OP_DOORBELL_RING` capability lookup.
     pub(super) doorbell_caps: Vec<(u32, usize)>,
+    /// Guarded bootstrap BufferSlab physical base (`PhysAddr::ZERO` once invalidated on
+    /// peer endpoint revocation so kernel HHDM reads/writes can never UAF freed frames).
+    pub(super) slab_pa: PhysAddr,
+    /// Metadata for `slab_pa`.
+    pub(super) slab_meta: BufferSlabMeta,
+    /// `Some(endpoint_id)` when `slab_pa` is backed by a revocable `PeerRingPair`.
+    pub(super) slab_endpoint_id: Option<u64>,
     /// Set to `true` under lock during `teardown_domain` so standalone demand-zero fault
     /// fast paths immediately abort before page tables can be reclaimed.
     pub(super) dead: bool,
@@ -398,23 +439,20 @@ pub(super) struct DomainMemLock {
     pub(super) quota_id: QuotaId,
     pub(super) telemetry_pa: PhysAddr,
     pub(super) flight_pa: PhysAddr,
-    pub(super) slab_pa: PhysAddr,
-    pub(super) slab_meta: BufferSlabMeta,
     /// Lock-free mirror of `state.futex_waiters.len()` (also mirrored into [`DOMAIN_META`]).
     pub(super) futex_waiters_count: AtomicU32,
+    /// Lock-free mirror of `state.dead` checked by scheduler fast paths before QSBR publish.
+    dead: AtomicBool,
     state: IrqSpinLock<DomainMemState>,
 }
 
 impl DomainMemLock {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         domain_id: u32,
         trust_tier: TrustTier,
         quota_id: QuotaId,
         telemetry_pa: PhysAddr,
         flight_pa: PhysAddr,
-        slab_pa: PhysAddr,
-        slab_meta: BufferSlabMeta,
         state: DomainMemState,
     ) -> Self {
         Self {
@@ -423,11 +461,20 @@ impl DomainMemLock {
             quota_id,
             telemetry_pa,
             flight_pa,
-            slab_pa,
-            slab_meta,
             futex_waiters_count: AtomicU32::new(0),
+            dead: AtomicBool::new(false),
             state: IrqSpinLock::new(state),
         }
+    }
+
+    #[inline]
+    pub(super) fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn mark_dead(&self) {
+        self.dead.store(true, Ordering::SeqCst);
     }
 
     #[inline]
@@ -471,9 +518,9 @@ impl DomainMemLock {
     #[inline]
     pub(super) fn sync_futex_waiter_count(&self, count: usize) {
         let n = count as u32;
-        self.futex_waiters_count.store(n, Ordering::Release);
+        self.futex_waiters_count.store(n, Ordering::SeqCst);
         if let Some(meta) = domain_meta(self.domain_id) {
-            meta.futex_waiters_count.store(n, Ordering::Release);
+            meta.futex_waiters_count.store(n, Ordering::SeqCst);
         }
     }
 
@@ -666,22 +713,50 @@ impl IpcRegistry {
             .position(|r| r.endpoint_id == endpoint_id)
     }
 
-    pub(super) fn get_or_create_peer_ring(&mut self, endpoint_id: u64) -> Result<usize, i64> {
-        self.get_or_create_peer_ring_sized(endpoint_id, 0)
+    /// Computes total physical bytes required to allocate a new `PeerRingPair` (`2 + slab_pages`)
+    /// and validates `requested_slot_size` before touching `QUOTAS` or `IPC_STATE`.
+    pub(super) fn peer_ring_alloc_bytes(requested_slot_size: u32) -> Result<u64, i64> {
+        let slot_size = if requested_slot_size == 0 {
+            SLAB_SLOT_SIZE
+        } else if requested_slot_size.is_power_of_two()
+            && (PAGE_SIZE as u32..=65_536).contains(&requested_slot_size)
+        {
+            requested_slot_size
+        } else {
+            return Err(errno::ERR_INVAL);
+        };
+        let slot_count = if slot_size <= SLAB_SLOT_SIZE {
+            SLAB_SLOT_COUNT
+        } else {
+            8
+        };
+        let slab_pages = ((slot_size as usize) * (slot_count as usize)) / PAGE_SIZE;
+        Ok(((2 + slab_pages) * PAGE_SIZE) as u64)
+    }
+
+    pub(super) fn get_or_create_peer_ring(
+        &mut self,
+        endpoint_id: u64,
+        owner_quota: QuotaId,
+        charged_bytes: u64,
+    ) -> Result<(usize, bool), i64> {
+        self.get_or_create_peer_ring_sized(endpoint_id, 0, owner_quota, charged_bytes)
     }
 
     pub(super) fn get_or_create_peer_ring_sized(
         &mut self,
         endpoint_id: u64,
         requested_slot_size: u32,
-    ) -> Result<usize, i64> {
+        owner_quota: QuotaId,
+        charged_bytes: u64,
+    ) -> Result<(usize, bool), i64> {
         if let Some(pos) = self.find_peer_ring(endpoint_id) {
             if requested_slot_size != 0
                 && requested_slot_size != self.peer_rings[pos].slab_meta.slot_size
             {
                 return Err(errno::ERR_INVAL);
             }
-            return Ok(pos);
+            return Ok((pos, false));
         }
         let slot_size = if requested_slot_size == 0 {
             SLAB_SLOT_SIZE
@@ -749,18 +824,29 @@ impl IpcRegistry {
             peer_cons_pa,
             slab_pa,
             slab_meta,
+            owner_quota,
+            charged_bytes,
             producer_domain_id: None,
             consumer_domain_id: None,
             producer_ring_va: PEER_PROD_VA,
             producer_slab_va: SLAB_VA,
             consumer_ring_va: PEER_PROD_VA,
             consumer_slab_va: SLAB_VA,
+            mappings: Vec::new(),
             db_to_consumer,
             db_to_producer,
             tap: None,
         });
         PEER_RING_COUNT.store(self.peer_rings.len() as u32, Ordering::Release);
-        Ok(idx)
+        Ok((idx, true))
+    }
+
+    pub(super) fn peer_ring_endpoints_for_quota(&self, qid: QuotaId) -> Vec<u64> {
+        self.peer_rings
+            .iter()
+            .filter(|r| r.owner_quota == qid && r.charged_bytes > 0)
+            .map(|r| r.endpoint_id)
+            .collect()
     }
 
     pub(super) fn remove_peer_ring_by_endpoint(&mut self, endpoint_id: u64) -> Option<PeerRingPair> {
@@ -799,7 +885,7 @@ impl IpcRegistry {
         })
     }
 
-    pub(super) fn detach_domain(&mut self, domain_id: u32) {
+    pub(super) fn detach_domain_rings(&mut self, domain_id: u32) {
         for ring in &mut self.peer_rings {
             if ring.producer_domain_id == Some(domain_id) {
                 ring.producer_domain_id = None;
@@ -821,14 +907,57 @@ impl IpcRegistry {
                     db.target_fast = None;
                 }
             }
+            ring.mappings.retain(|m| m.domain_id != domain_id);
         }
         for db in &mut self.doorbells {
             if db.target_domain_id == domain_id {
                 db.target_fast = None;
             }
         }
+    }
+
+    pub(super) fn detach_domain_slabs(&mut self, domain_id: u32) {
         for slab in &mut self.standalone_slabs {
             slab.mappings.retain(|m| m.domain_id != domain_id);
+        }
+    }
+
+    /// Removes, trims, or splits any `StandaloneSlab::mappings` overlapping `[va, va + len)`
+    /// in `domain_id` when userspace unmaps pages via `OP_MEM_UNMAP`.
+    pub(super) fn prune_slab_mappings(&mut self, domain_id: u32, va: u64, len: u64) {
+        let unmap_end = va.saturating_add(len);
+        for slab in &mut self.standalone_slabs {
+            let mut i = 0usize;
+            while i < slab.mappings.len() {
+                let m = slab.mappings[i];
+                if m.domain_id != domain_id {
+                    i += 1;
+                    continue;
+                }
+                let m_end = m.va.saturating_add((m.pages * PAGE_SIZE) as u64);
+                if m_end <= va || m.va >= unmap_end {
+                    i += 1;
+                    continue;
+                }
+                if va <= m.va && unmap_end >= m_end {
+                    slab.mappings.swap_remove(i);
+                } else if va <= m.va && unmap_end < m_end {
+                    slab.mappings[i].va = unmap_end;
+                    slab.mappings[i].pages = ((m_end - unmap_end) as usize) / PAGE_SIZE;
+                    i += 1;
+                } else if va > m.va && unmap_end >= m_end {
+                    slab.mappings[i].pages = ((va - m.va) as usize) / PAGE_SIZE;
+                    i += 1;
+                } else {
+                    slab.mappings[i].pages = ((va - m.va) as usize) / PAGE_SIZE;
+                    slab.mappings.push(SlabMapping {
+                        domain_id: m.domain_id,
+                        va: unmap_end,
+                        pages: ((m_end - unmap_end) as usize) / PAGE_SIZE,
+                    });
+                    i += 1;
+                }
+            }
         }
     }
 

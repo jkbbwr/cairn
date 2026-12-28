@@ -155,11 +155,24 @@ pub(crate) fn format_crash_summary(prog: &str, elf_bytes: &[u8], res: &ProcRunRe
     }
 }
 
-pub(crate) fn push_proc_cqe(peer: &mut RingConsumer, sys: &mut SystemRing, cqe: Cqe) {
-    while peer.push_cqe(cqe).is_err() {
+/// Maximum number of SQEs drained from one peer ring per supervisor tick.
+pub(crate) const MAX_PROC_SQE_BATCH: usize = 32;
+
+/// Maximum yield retries when pushing a CQE onto a peer's full completion queue before
+/// declaring the peer stalled/misbehaving.
+const MAX_CQE_PUSH_RETRIES: usize = 1024;
+
+/// Attempts to enqueue `cqe` onto `peer`'s completion queue with a bounded retry budget.
+/// Returns `true` if enqueued, or `false` if the peer failed to drain its CQ in time.
+pub(crate) fn push_proc_cqe(peer: &mut RingConsumer, sys: &mut SystemRing, cqe: Cqe) -> bool {
+    for _ in 0..MAX_CQE_PUSH_RETRIES {
+        if peer.push_cqe(cqe).is_ok() {
+            return true;
+        }
         peer.flush_cq();
         let _ = sys.yield_now();
     }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -497,12 +510,17 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
                              exit_code: &mut i64,
                              used_proc_ipc: &mut bool,
                              saw_stdin_read: &mut bool|
-     -> (bool, bool) {
+     -> (bool, bool, bool) {
         peer_cons.clear_notify_on_empty();
         let mut handled = false;
         let mut exited = false;
+        let mut stalled = false;
+        let mut batch = 0usize;
 
-        while let Some(sqe) = peer_cons.pop_sqe() {
+        while batch < MAX_PROC_SQE_BATCH
+            && let Some(sqe) = peer_cons.pop_sqe()
+        {
+            batch += 1;
             handled = true;
             *used_proc_ipc = true;
             if sqe.opcode == proc_op::READ_STDIN {
@@ -579,7 +597,10 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
             if sqe_exited {
                 exited = true;
             }
-            push_proc_cqe(peer_cons, sys, reply);
+            if !push_proc_cqe(peer_cons, sys, reply) {
+                stalled = true;
+                break;
+            }
             if exited {
                 break;
             }
@@ -597,13 +618,13 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
             }
         }
 
-        (handled, exited)
+        (handled, exited, stalled)
     };
 
     loop {
         loop_iters = loop_iters.wrapping_add(1);
         let mut saw_stdin_read = false;
-        let (handled, exited) = drain_peer_sq(
+        let (handled, exited, stalled) = drain_peer_sq(
             &mut peer_cons,
             &mut slab,
             sys,
@@ -613,6 +634,11 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
             &mut used_proc_ipc,
             &mut saw_stdin_read,
         );
+        if stalled {
+            exit_code = -1;
+            faulted = true;
+            break;
+        }
         if exited {
             break;
         }
@@ -772,6 +798,11 @@ pub(super) fn run_proc_program_on_channel<IO: ProcIo>(
         } else {
             let _ = sys.yield_now();
         }
+    }
+
+    // Flush any buffered/staged store write if the child exited cleanly without `proc_op::EXIT`.
+    if !faulted && !timed_out {
+        let _ = io.flush_pending_store_put(sys, next_ud);
     }
 
     // Clean teardown: detach primary + extra worker net-svc slots, revoke child resources.

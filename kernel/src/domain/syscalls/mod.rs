@@ -45,6 +45,7 @@ impl KernelRuntime {
                 sr.lock_ring().rebuild_consumer();
             }
         }
+        self.active_sq_drain = Some((domain_idx, vcore_idx));
 
         let mut drained = false;
         let mut exited_self = false;
@@ -136,6 +137,7 @@ impl KernelRuntime {
                 ring.consumer.flush_cq();
             }
         }
+        self.active_sq_drain = None;
 
         // Re-register VCore 0 with SQPOLL if still enabled and domain is alive.
         if vcore_idx == 0
@@ -149,11 +151,14 @@ impl KernelRuntime {
                 let cons_ptr = frame::phys_to_virt(cons_pa) as *mut ConsumerControl;
                 let sq_ptr = unsafe { frame::phys_to_virt(prod_pa).add(64) } as *const Sqe;
                 let cq_ptr = unsafe { frame::phys_to_virt(cons_pa).add(64) } as *mut Cqe;
-                let _ = unsafe {
-                    sqpoll::register_ring(
-                        dom_id, prod_ptr, cons_ptr, sq_ptr, SYS_SQ_LEN, cq_ptr, SYS_CQ_LEN,
-                    )
-                };
+                {
+                    let _ring_guard = sr.lock_ring();
+                    let _ = unsafe {
+                        sqpoll::register_ring(
+                            dom_id, prod_ptr, cons_ptr, sq_ptr, SYS_SQ_LEN, cq_ptr, SYS_CQ_LEN,
+                        )
+                    };
+                }
                 wake_sqpoll_core();
             }
         }
@@ -322,21 +327,37 @@ impl KernelRuntime {
             return Cqe::simple(sqe.user_data, len as i64, 0);
         }
 
-        let dom = &self.domains[domain_idx];
-        let offset = match dom
-            .slab_meta
-            .validate_range(sqe.slab_gen, sqe.slot_idx, sqe.slab_offset, sqe.len)
-        {
-            Ok(off) => off,
-            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
-        };
-        let ptr = unsafe { frame::phys_to_virt(dom.slab_pa).add(offset) };
-        let bytes = unsafe { core::slice::from_raw_parts(ptr, sqe.len as usize) };
-        for &b in bytes {
-            if b == b'\n' {
-                crate::arch::console_write_byte(b'\r');
+        let total_len = sqe.len as usize;
+        let mut copied = 0usize;
+        let mut chunk = [0u8; 256];
+        while copied < total_len {
+            let step = (total_len - copied).min(chunk.len());
+            {
+                let mem = self.domains[domain_idx].mem.lock();
+                if mem.dead || mem.slab_pa.is_null() {
+                    return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
+                }
+                let offset = match mem.slab_meta.validate_range(
+                    sqe.slab_gen,
+                    sqe.slot_idx,
+                    sqe.slab_offset,
+                    sqe.len,
+                ) {
+                    Ok(off) => off,
+                    Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+                };
+                let ptr = unsafe { frame::phys_to_virt(mem.slab_pa).add(offset + copied) };
+                unsafe {
+                    core::ptr::copy_nonoverlapping(ptr, chunk.as_mut_ptr(), step);
+                }
             }
-            crate::arch::console_write_byte(b);
+            for &b in &chunk[..step] {
+                if b == b'\n' {
+                    crate::arch::console_write_byte(b'\r');
+                }
+                crate::arch::console_write_byte(b);
+            }
+            copied += step;
         }
         Cqe::simple(sqe.user_data, sqe.len as i64, 0)
     }
@@ -387,29 +408,64 @@ impl KernelRuntime {
             };
         }
 
-        let (slab_pa, offset) = {
-            let dom = &self.domains[domain_idx];
-            match dom
-                .slab_meta
-                .validate_range(sqe.slab_gen, sqe.slot_idx, sqe.slab_offset, sqe.len)
-            {
-                Ok(off) => (dom.slab_pa, off),
-                Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        let total_len = sqe.len as usize;
+        // Validate slab range first under Level 2 lock before consuming any console RX bytes.
+        {
+            let mem = self.domains[domain_idx].mem.lock();
+            if mem.dead || mem.slab_pa.is_null() {
+                return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
             }
-        };
-        let ptr = unsafe { frame::phys_to_virt(slab_pa).add(offset) };
-        let dst = unsafe { core::slice::from_raw_parts_mut(ptr, sqe.len as usize) };
-        let mut count = 0usize;
-        while count < dst.len() {
-            match self.pop_console_rx() {
-                Some(b) => {
-                    dst[count] = b;
-                    count += 1;
-                }
-                None => break,
+            if let Err(e) = mem.slab_meta.validate_range(
+                sqe.slab_gen,
+                sqe.slot_idx,
+                sqe.slab_offset,
+                sqe.len,
+            ) {
+                return Cqe::simple(sqe.user_data, e, 0);
             }
         }
-        Cqe::simple(sqe.user_data, count as i64, 0)
+        let mut written = 0usize;
+        let mut chunk = [0u8; 256];
+        while written < total_len {
+            let max_step = (total_len - written).min(chunk.len());
+            let mut got = 0usize;
+            while got < max_step {
+                match self.pop_console_rx() {
+                    Some(b) => {
+                        chunk[got] = b;
+                        got += 1;
+                    }
+                    None => break,
+                }
+            }
+            if got == 0 {
+                break;
+            }
+            {
+                let mem = self.domains[domain_idx].mem.lock();
+                if mem.dead || mem.slab_pa.is_null() {
+                    return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
+                }
+                let offset = match mem.slab_meta.validate_range(
+                    sqe.slab_gen,
+                    sqe.slot_idx,
+                    sqe.slab_offset,
+                    sqe.len,
+                ) {
+                    Ok(off) => off,
+                    Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+                };
+                let ptr = unsafe { frame::phys_to_virt(mem.slab_pa).add(offset + written) };
+                unsafe {
+                    core::ptr::copy_nonoverlapping(chunk.as_ptr(), ptr, got);
+                }
+            }
+            written += got;
+            if got < max_step {
+                break;
+            }
+        }
+        Cqe::simple(sqe.user_data, written as i64, 0)
     }
 
     fn op_random(&self, domain_idx: usize, sqe: Sqe) -> Cqe {
@@ -426,15 +482,18 @@ impl KernelRuntime {
         if sqe.len == 0 {
             return Cqe::simple(sqe.user_data, 0, 0);
         }
-        let dom = &self.domains[domain_idx];
-        let offset = match dom
+        let mem = self.domains[domain_idx].mem.lock();
+        if mem.dead || mem.slab_pa.is_null() {
+            return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
+        }
+        let offset = match mem
             .slab_meta
             .validate_range(sqe.slab_gen, sqe.slot_idx, sqe.slab_offset, sqe.len)
         {
             Ok(off) => off,
             Err(e) => return Cqe::simple(sqe.user_data, e, 0),
         };
-        let ptr = unsafe { frame::phys_to_virt(dom.slab_pa).add(offset) };
+        let ptr = unsafe { frame::phys_to_virt(mem.slab_pa).add(offset) };
         let dst = unsafe { core::slice::from_raw_parts_mut(ptr, sqe.len as usize) };
         crate::rng::fill_bytes(dst);
         Cqe::simple(sqe.user_data, sqe.len as i64, 0)

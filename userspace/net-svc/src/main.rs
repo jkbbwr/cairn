@@ -476,11 +476,26 @@ struct NetState {
     next_ud: u64,
     domain_id: u32,
     requests_served: u64,
-    last_http_id: u64,
-    last_http_body: Vec<u8>,
+    supervisor_http: (u64, Vec<u8>),
+    client_http: [(u64, Vec<u8>); MAX_NET_CLIENTS],
 }
 
 impl NetState {
+    #[inline]
+    fn http_cache(&self, caller: ClientKey) -> Option<&(u64, Vec<u8>)> {
+        match caller {
+            ClientKey::Supervisor => Some(&self.supervisor_http),
+            ClientKey::Direct(idx) => self.client_http.get(idx),
+        }
+    }
+
+    #[inline]
+    fn http_cache_mut(&mut self, caller: ClientKey) -> Option<&mut (u64, Vec<u8>)> {
+        match caller {
+            ClientKey::Supervisor => Some(&mut self.supervisor_http),
+            ClientKey::Direct(idx) => self.client_http.get_mut(idx),
+        }
+    }
     #[inline]
     fn policy_for(&self, caller: ClientKey) -> NetPolicy {
         match caller {
@@ -591,10 +606,7 @@ impl NetState {
         if caller == ClientKey::Supervisor {
             return true;
         }
-        match self.router.conn_owner(conn_id) {
-            Some(owner) => owner == caller,
-            None => true,
-        }
+        matches!(self.router.conn_owner(conn_id), Some(owner) if owner == caller)
     }
 }
 
@@ -686,6 +698,7 @@ fn attach_direct_client(
             st.router.reset_direct_client(slot_idx);
             st.client_policies[slot_idx] = NetPolicy::full();
             st.client_v6_accepts[slot_idx].clear();
+            st.client_http[slot_idx] = (0, Vec::new());
             Ok(readiness_va)
         },
     )?;
@@ -705,9 +718,16 @@ fn detach_direct_client(
         return errno::OK;
     }
     st.client_policies[slot_idx] = NetPolicy::full();
+    st.client_http[slot_idx] = (0, Vec::new());
+    let client_key = ClientKey::Direct(slot_idx);
+    let conn_cap = st.stack.as_ref().map_or(0, NetStack::tcp_conn_capacity);
+    let owned_before: Vec<usize> = (0..conn_cap)
+        .filter(|&cid| st.router.conn_owner(cid) == Some(client_key))
+        .collect();
     let drained_v6: Vec<PendingAcceptV6> = st.client_v6_accepts[slot_idx].drain(..).collect();
-    let cleanup = st.router.detach_client(ClientKey::Direct(slot_idx));
+    let cleanup = st.router.detach_client(client_key);
 
+    let mut closed_conns: Vec<usize> = Vec::new();
     for pending in drained_v6 {
         if let Some(new_owner) = st.router.pick_subscriber(pending.port) {
             if let Some(q) = st.v6_accepts_mut(new_owner) {
@@ -716,6 +736,7 @@ fn detach_direct_client(
             st.router.set_conn_owner(pending.conn_id, new_owner);
         } else if let Some(net) = st.stack.as_mut() {
             let _ = net.tcp_close(pending.conn_id);
+            closed_conns.push(pending.conn_id);
         }
     }
 
@@ -726,8 +747,17 @@ fn detach_direct_client(
                 let _ = net.tcp_close(cid);
             }
         }
-        for cid in cleanup.orphaned_conns {
-            let _ = net.tcp_close(cid);
+        for cid in &cleanup.orphaned_conns {
+            if !closed_conns.contains(cid) {
+                let _ = net.tcp_close(*cid);
+                closed_conns.push(*cid);
+            }
+        }
+        for cid in owned_before {
+            if st.router.conn_owner(cid).is_none() && !closed_conns.contains(&cid) {
+                let _ = net.tcp_close(cid);
+                closed_conns.push(cid);
+            }
         }
     }
     sync_readiness_pages(st, clients, None, sys);
@@ -875,8 +905,8 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         next_ud,
         domain_id: boot.domain_id,
         requests_served: 0,
-        last_http_id: 0,
-        last_http_body: Vec::new(),
+        supervisor_http: (0, Vec::new()),
+        client_http: core::array::from_fn(|_| (0, Vec::new())),
     };
     let mut clients = NetClientTable::new(CLIENT_SLOT_CONFIG);
 
@@ -1137,56 +1167,88 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     let _ = srv.release_slot(sqe.slot_idx);
                     Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
                 } else {
-                    let server_ip = if sqe.args[0] == 0 {
+                    let custom_server = sqe.args[0] != 0;
+                    let server_ip = if !custom_server {
                         st.dns_server
                     } else {
                         Ipv4Addr::from_u32(sqe.args[0] as u32)
                     };
-                    let host_opt = srv
-                        .slab()
-                        .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
-                        .and_then(|b| core::str::from_utf8(b).ok())
-                        .map(String::from);
-                    let _ = srv.release_slot(sqe.slot_idx);
+                    let use_custom_server = custom_server && server_ip != st.dns_server;
+                    if use_custom_server
+                        && !is_supervisor
+                        && !policy.allows_udp_v4(server_ip.octets(), 53)
+                    {
+                        let _ = srv.release_slot(sqe.slot_idx);
+                        Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+                    } else {
+                        let host_opt = srv
+                            .slab()
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .and_then(|b| core::str::from_utf8(b).ok())
+                            .map(String::from);
+                        let _ = srv.release_slot(sqe.slot_idx);
 
-                    let res = match host_opt {
-                        Some(host) => {
-                            let now_ns = st.clock.mono_ns_or_sys_info(sys, &mut st.next_ud).unwrap_or(0);
-                            // 1. Consult DnsCacheBridge (dns-svc / embedded hosts + TTL cache) FIRST.
-                            if let Some(cached_ip) = st.dns_bridge.lookup_a(sys, &host, now_ns) {
-                                Ipv4Addr(cached_ip).to_u32() as i64
-                            } else {
-                                // 2. Cache miss -> perform upstream DNS lookup via cairn-net.
-                                match st.stack.as_mut() {
-                                    Some(net) => match net.dns_resolve(
-                                        server_ip,
-                                        &host,
-                                        DEFAULT_NET_POLLS,
-                                        yield_vcore,
-                                    ) {
-                                        Ok(ip) => {
-                                            // 3. Writeback answer into DnsCacheBridge with TTL.
-                                            let write_ns =
-                                                st.clock.mono_ns_or_sys_info(sys, &mut st.next_ud)
-                                                    .unwrap_or(now_ns);
-                                            st.dns_bridge.insert_a(
-                                                sys,
+                        let res = match host_opt {
+                            Some(host) => {
+                                if use_custom_server {
+                                    // Custom caller-supplied DNS server: bypass and NEVER populate shared cache.
+                                    match st.stack.as_mut() {
+                                        Some(net) => match net.dns_resolve(
+                                            server_ip,
+                                            &host,
+                                            DEFAULT_NET_POLLS,
+                                            yield_vcore,
+                                        ) {
+                                            Ok(ip) => ip.to_u32() as i64,
+                                            Err(e) => e,
+                                        },
+                                        None => errno::ERR_INVAL,
+                                    }
+                                } else {
+                                    let now_ns = st
+                                        .clock
+                                        .mono_ns_or_sys_info(sys, &mut st.next_ud)
+                                        .unwrap_or(0);
+                                    // 1. Consult DnsCacheBridge (dns-svc / embedded hosts + TTL cache) FIRST.
+                                    if let Some(cached_ip) =
+                                        st.dns_bridge.lookup_a(sys, &host, now_ns)
+                                    {
+                                        Ipv4Addr(cached_ip).to_u32() as i64
+                                    } else {
+                                        // 2. Cache miss -> perform upstream DNS lookup via cairn-net.
+                                        match st.stack.as_mut() {
+                                            Some(net) => match net.dns_resolve(
+                                                server_ip,
                                                 &host,
-                                                ip.octets(),
-                                                DEFAULT_UPSTREAM_DNS_TTL_SECS,
-                                                write_ns,
-                                            );
-                                            ip.to_u32() as i64
+                                                DEFAULT_NET_POLLS,
+                                                yield_vcore,
+                                            ) {
+                                                Ok(ip) => {
+                                                    // 3. Writeback answer into DnsCacheBridge with TTL.
+                                                    let write_ns = st
+                                                        .clock
+                                                        .mono_ns_or_sys_info(sys, &mut st.next_ud)
+                                                        .unwrap_or(now_ns);
+                                                    st.dns_bridge.insert_a(
+                                                        sys,
+                                                        &host,
+                                                        ip.octets(),
+                                                        DEFAULT_UPSTREAM_DNS_TTL_SECS,
+                                                        write_ns,
+                                                    );
+                                                    ip.to_u32() as i64
+                                                }
+                                                Err(e) => e,
+                                            },
+                                            None => errno::ERR_INVAL,
                                         }
-                                        Err(e) => e,
-                                    },
-                                    None => errno::ERR_INVAL,
+                                    }
                                 }
                             }
-                        }
-                        None => errno::ERR_INVAL,
-                    };
-                    Cqe::simple(sqe.user_data, res, 0)
+                            None => errno::ERR_INVAL,
+                        };
+                        Cqe::simple(sqe.user_data, res, 0)
+                    }
                 }
             }
 
@@ -1213,77 +1275,115 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                         0,
                     )
                 } else {
-                    let server_ip = if sqe.args[0] == 0 {
-                        IpAddr::V4(st.dns_server.octets())
+                    let custom_server = sqe.args[0] != 0;
+                    let server_ip_v4 = if !custom_server {
+                        st.dns_server
                     } else {
-                        IpAddr::V4(Ipv4Addr::from_u32(sqe.args[0] as u32).octets())
+                        Ipv4Addr::from_u32(sqe.args[0] as u32)
                     };
-                    let host_opt = srv
-                        .slab()
-                        .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
-                        .and_then(|b| core::str::from_utf8(b).ok())
-                        .map(String::from);
-                    let res = match host_opt {
-                        Some(host) => {
-                            let now_ns = st.clock.mono_ns_or_sys_info(sys, &mut st.next_ud).unwrap_or(0);
-                            // 1. Consult DnsCacheBridge (dns-svc / embedded hosts + TTL cache) FIRST.
-                            let resolved_v6 = if let Some(cached_v6) =
-                                st.dns_bridge.lookup_aaaa(sys, &host, now_ns)
-                            {
-                                Ok(cached_v6)
-                            } else {
-                                // 2. Cache miss -> perform upstream AAAA lookup via cairn-net.
-                                match st.stack.as_mut() {
-                                    Some(net) => match net.dns_resolve_aaaa(
-                                        server_ip,
-                                        &host,
-                                        DEFAULT_NET_POLLS,
-                                        yield_vcore,
-                                    ) {
-                                        Ok(v6) => {
-                                            // 3. Writeback answer into DnsCacheBridge with TTL.
-                                            let write_ns =
-                                                st.clock.mono_ns_or_sys_info(sys, &mut st.next_ud)
-                                                    .unwrap_or(now_ns);
-                                            st.dns_bridge.insert_aaaa(
-                                                sys,
+                    let use_custom_server = custom_server && server_ip_v4 != st.dns_server;
+                    if use_custom_server
+                        && !is_supervisor
+                        && !policy.allows_udp_v4(server_ip_v4.octets(), 53)
+                    {
+                        let _ = srv.release_slot(sqe.slot_idx);
+                        Cqe::slab(
+                            sqe.user_data,
+                            errno::ERR_PERM,
+                            0,
+                            sqe.slab_slot,
+                            sqe.slab_gen,
+                            sqe.slot_idx,
+                            0,
+                        )
+                    } else {
+                        let server_ip = IpAddr::V4(server_ip_v4.octets());
+                        let host_opt = srv
+                            .slab()
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                            .and_then(|b| core::str::from_utf8(b).ok())
+                            .map(String::from);
+                        let res = match host_opt {
+                            Some(host) => {
+                                let resolved_v6 = if use_custom_server {
+                                    // Custom caller-supplied DNS server: bypass and NEVER populate shared cache.
+                                    match st.stack.as_mut() {
+                                        Some(net) => net
+                                            .dns_resolve_aaaa(
+                                                server_ip,
                                                 &host,
-                                                v6.octets(),
-                                                DEFAULT_UPSTREAM_DNS_TTL_SECS,
-                                                write_ns,
-                                            );
-                                            Ok(v6.octets())
-                                        }
-                                        Err(e) => Err(e),
-                                    },
-                                    None => Err(errno::ERR_INVAL),
-                                }
-                            };
-                            match resolved_v6 {
-                                Ok(v6_bytes) => {
-                                    match srv.slab_mut().slot_slice_mut(sqe.slot_idx, 0, 16) {
-                                        Some(dst) => {
-                                            dst.copy_from_slice(&v6_bytes);
-                                            16
-                                        }
-                                        None => errno::ERR_INVAL,
+                                                DEFAULT_NET_POLLS,
+                                                yield_vcore,
+                                            )
+                                            .map(|v6| v6.octets()),
+                                        None => Err(errno::ERR_INVAL),
                                     }
+                                } else {
+                                    let now_ns = st
+                                        .clock
+                                        .mono_ns_or_sys_info(sys, &mut st.next_ud)
+                                        .unwrap_or(0);
+                                    // 1. Consult DnsCacheBridge (dns-svc / embedded hosts + TTL cache) FIRST.
+                                    if let Some(cached_v6) =
+                                        st.dns_bridge.lookup_aaaa(sys, &host, now_ns)
+                                    {
+                                        Ok(cached_v6)
+                                    } else {
+                                        // 2. Cache miss -> perform upstream AAAA lookup via cairn-net.
+                                        match st.stack.as_mut() {
+                                            Some(net) => match net.dns_resolve_aaaa(
+                                                server_ip,
+                                                &host,
+                                                DEFAULT_NET_POLLS,
+                                                yield_vcore,
+                                            ) {
+                                                Ok(v6) => {
+                                                    // 3. Writeback answer into DnsCacheBridge with TTL.
+                                                    let write_ns = st
+                                                        .clock
+                                                        .mono_ns_or_sys_info(sys, &mut st.next_ud)
+                                                        .unwrap_or(now_ns);
+                                                    st.dns_bridge.insert_aaaa(
+                                                        sys,
+                                                        &host,
+                                                        v6.octets(),
+                                                        DEFAULT_UPSTREAM_DNS_TTL_SECS,
+                                                        write_ns,
+                                                    );
+                                                    Ok(v6.octets())
+                                                }
+                                                Err(e) => Err(e),
+                                            },
+                                            None => Err(errno::ERR_INVAL),
+                                        }
+                                    }
+                                };
+                                match resolved_v6 {
+                                    Ok(v6_bytes) => {
+                                        match srv.slab_mut().slot_slice_mut(sqe.slot_idx, 0, 16) {
+                                            Some(dst) => {
+                                                dst.copy_from_slice(&v6_bytes);
+                                                16
+                                            }
+                                            None => errno::ERR_INVAL,
+                                        }
+                                    }
+                                    Err(e) => e,
                                 }
-                                Err(e) => e,
                             }
-                        }
-                        None => errno::ERR_INVAL,
-                    };
-                    let _ = srv.release_slot(sqe.slot_idx);
-                    Cqe::slab(
-                        sqe.user_data,
-                        res,
-                        0,
-                        sqe.slab_slot,
-                        sqe.slab_gen,
-                        sqe.slot_idx,
-                        0,
-                    )
+                            None => errno::ERR_INVAL,
+                        };
+                        let _ = srv.release_slot(sqe.slot_idx);
+                        Cqe::slab(
+                            sqe.user_data,
+                            res,
+                            0,
+                            sqe.slab_slot,
+                            sqe.slab_gen,
+                            sqe.slot_idx,
+                            0,
+                        )
+                    }
                 }
             }
 
@@ -1465,8 +1565,12 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                                     };
                                                     match copy_res {
                                                         Ok(written) => {
-                                                            st.last_http_id = sqe.user_data;
-                                                            st.last_http_body = resp;
+                                                            if let Some(slot) =
+                                                                st.http_cache_mut(caller)
+                                                            {
+                                                                slot.0 = sqe.user_data;
+                                                                slot.1 = resp;
+                                                            }
                                                             written
                                                         }
                                                         Err(e) => e,
@@ -1523,26 +1627,29 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 } else {
                     let transfer_id = sqe.args[0];
                     let offset = sqe.args[1] as usize;
-                    let total = st.last_http_body.len();
+                    let (last_id, total) = st
+                        .http_cache(caller)
+                        .map_or((0, 0), |(id, body)| (*id, body.len()));
                     let total_u32 = total.min(u32::MAX as usize) as u32;
-                    let res = if st.last_http_id == 0
-                        || (transfer_id != 0 && transfer_id != st.last_http_id)
-                    {
+                    let res = if last_id == 0 || (transfer_id != 0 && transfer_id != last_id) {
                         errno::ERR_INVAL
                     } else if offset >= total {
                         0
                     } else {
                         let copy_len = (total - offset).min(sqe.len as usize);
-                        match srv.slab_mut().slot_slice_mut(
-                            sqe.slot_idx,
-                            sqe.slab_offset,
-                            copy_len as u32,
+                        match (
+                            st.http_cache(caller),
+                            srv.slab_mut().slot_slice_mut(
+                                sqe.slot_idx,
+                                sqe.slab_offset,
+                                copy_len as u32,
+                            ),
                         ) {
-                            Some(dst) => {
-                                dst.copy_from_slice(&st.last_http_body[offset..offset + copy_len]);
+                            (Some((_, body)), Some(dst)) => {
+                                dst.copy_from_slice(&body[offset..offset + copy_len]);
                                 copy_len as i64
                             }
-                            None => errno::ERR_INVAL,
+                            _ => errno::ERR_INVAL,
                         }
                     };
                     let _ = srv.release_slot(sqe.slot_idx);
@@ -2262,8 +2369,8 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     for idx in 0..MAX_NET_CLIENTS {
                         let _ = detach_direct_client(st, clients, sys, idx);
                     }
-                    st.last_http_id = 0;
-                    st.last_http_body.clear();
+                    st.supervisor_http.0 = 0;
+                    st.supervisor_http.1.clear();
                     let res = match st.stack.take() {
                         Some(net) => {
                             match net.into_device().shutdown_and_unmap(sys, &mut st.next_ud) {

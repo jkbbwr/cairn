@@ -844,11 +844,6 @@ fn is_recognized_extension_oid(oid: &[u8]) -> bool {
             | OID_EXT_SUBJECT_ALT_NAME
             | OID_EXT_KEY_USAGE
             | OID_EXT_EXTENDED_KEY_USAGE
-            | OID_EXT_SUBJECT_KEY_IDENTIFIER
-            | OID_EXT_AUTHORITY_KEY_IDENTIFIER
-            | OID_EXT_AUTHORITY_INFO_ACCESS
-            | OID_EXT_CRL_DISTRIBUTION_POINTS
-            | OID_EXT_CERTIFICATE_POLICIES
     )
 }
 
@@ -1349,6 +1344,9 @@ pub fn verify_cert_chain_detailed<'a>(
                     return Err(X509Error::InvalidKeyUsage);
                 }
             }
+            if !root.allows_server_auth() {
+                return Err(X509Error::InvalidExtendedKeyUsage);
+            }
             let intermediates_below_root =
                 if !is_exact_root && i >= 1 && cert.subject_der != cert.issuer_der {
                     non_self_issued_intermediates.saturating_add(1)
@@ -1376,6 +1374,9 @@ pub fn verify_cert_chain_detailed<'a>(
             if (ku & KEY_USAGE_KEY_CERT_SIGN) == 0 {
                 return Err(X509Error::InvalidKeyUsage);
             }
+        }
+        if !issuer.allows_server_auth() {
+            return Err(X509Error::InvalidExtendedKeyUsage);
         }
         cert.verify_signature(&issuer.spki)
             .map_err(|_| X509Error::InvalidSignature)?;

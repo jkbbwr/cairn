@@ -146,11 +146,19 @@ mp_lexer_t *mp_lexer_new_from_file(qstr filename) {
         mp_raise_OSError(MP_ENOENT);
     }
 
-    char *copy = m_new(char, (size_t)n);
-    if (n > 0) {
-        memcpy(copy, tmp, (size_t)n);
+    char *copy = NULL;
+    nlr_buf_t nlr;
+    if (nlr_push(&nlr) == 0) {
+        copy = m_new(char, (size_t)n);
+        if (n > 0) {
+            memcpy(copy, tmp, (size_t)n);
+        }
+        nlr_pop();
+        cairn_free(tmp, CAIRN_SCRIPT_MAX_BYTES, 16U);
+    } else {
+        cairn_free(tmp, CAIRN_SCRIPT_MAX_BYTES, 16U);
+        nlr_jump(nlr.ret_val);
     }
-    cairn_free(tmp, CAIRN_SCRIPT_MAX_BYTES, 16U);
 
     return mp_lexer_new_from_str_len(filename, copy, (size_t)n, (size_t)n);
 }
@@ -175,10 +183,18 @@ mp_obj_t mp_builtin_open(size_t n_args, const mp_obj_t *args, mp_map_t *kwargs) 
         mp_raise_OSError(MP_ENOENT);
     }
 
-    mp_obj_t data = is_binary
-        ? mp_obj_new_bytes(tmp, (size_t)n)
-        : mp_obj_new_str((const char *)tmp, (size_t)n);
-    cairn_free(tmp, CAIRN_SCRIPT_MAX_BYTES, 16U);
+    mp_obj_t data;
+    nlr_buf_t nlr;
+    if (nlr_push(&nlr) == 0) {
+        data = is_binary
+            ? mp_obj_new_bytes(tmp, (size_t)n)
+            : mp_obj_new_str((const char *)tmp, (size_t)n);
+        nlr_pop();
+        cairn_free(tmp, CAIRN_SCRIPT_MAX_BYTES, 16U);
+    } else {
+        cairn_free(tmp, CAIRN_SCRIPT_MAX_BYTES, 16U);
+        nlr_jump(nlr.ret_val);
+    }
 
     const mp_obj_type_t *io_type = is_binary ? &mp_type_bytesio : &mp_type_stringio;
     return mp_call_function_1(MP_OBJ_FROM_PTR(io_type), data);

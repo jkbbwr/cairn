@@ -21,10 +21,14 @@ use cairn_rt::SlabView;
 ///
 /// Tracks up to [`Self::MAX_SLOTS`] (256) slots using interior mutability (`Cell`)
 /// so multiple non-overlapping [`SlabLease`] handles can coexist safely without
-/// atomic synchronization overhead.
+/// atomic synchronization overhead. Distinguishes free slots (`free_bits`),
+/// locally leased [`SlabLease`] slots (neither bit set), and in-flight slots
+/// (`inflight_bits`) so forged or duplicate peer CQEs cannot prematurely reclaim
+/// an active local lease.
 pub struct SlabPool {
     view: SlabView,
     free_bits: Cell<[u64; 4]>,
+    inflight_bits: Cell<[u64; 4]>,
     managed_mask: [u64; 4],
 }
 
@@ -62,14 +66,15 @@ impl SlabPool {
         Self {
             view,
             free_bits: Cell::new(mask),
+            inflight_bits: Cell::new([0u64; 4]),
             managed_mask: mask,
         }
     }
 
-    /// Returns a copy of the underlying [`SlabView`].
+    /// Returns the total number of slots in the underlying slab.
     #[inline]
-    pub const fn view(&self) -> SlabView {
-        self.view
+    pub const fn slot_count(&self) -> u32 {
+        self.view.slot_count()
     }
 
     /// Returns the slab's CSpace/table slot identifier.
@@ -137,10 +142,59 @@ impl SlabPool {
         None
     }
 
+    /// Returns the number of slots currently handed off in-flight to a peer.
+    #[inline]
+    pub fn inflight_count(&self) -> u32 {
+        let bits = self.inflight_bits.get();
+        bits[0].count_ones() + bits[1].count_ones() + bits[2].count_ones() + bits[3].count_ones()
+    }
+
+    /// Returns `true` if `slot_idx` is currently in-flight with a peer.
+    #[inline]
+    pub fn is_inflight(&self, slot_idx: u32) -> bool {
+        if slot_idx >= Self::MAX_SLOTS {
+            return false;
+        }
+        let word = (slot_idx / 64) as usize;
+        let bit = 1u64 << (slot_idx % 64);
+        (self.inflight_bits.get()[word] & bit) != 0
+    }
+
+    /// Marks a locally leased slot as in-flight when consumed by [`SlabLease::into_inflight_slot`].
+    #[inline]
+    fn mark_inflight(&self, slot_idx: u32) {
+        let word = (slot_idx / 64) as usize;
+        let bit = 1u64 << (slot_idx % 64);
+        debug_assert!((self.managed_mask[word] & bit) != 0);
+        debug_assert!((self.free_bits.get()[word] & bit) == 0);
+        let mut inflight = self.inflight_bits.get();
+        debug_assert!((inflight[word] & bit) == 0);
+        inflight[word] |= bit;
+        self.inflight_bits.set(inflight);
+    }
+
+    /// Returns a locally leased slot directly to the free bitset when [`SlabLease`] is dropped.
+    #[inline]
+    fn release_local_slot(&self, slot_idx: u32) {
+        if slot_idx >= Self::MAX_SLOTS {
+            return;
+        }
+        let word = (slot_idx / 64) as usize;
+        let bit = 1u64 << (slot_idx % 64);
+        debug_assert!((self.managed_mask[word] & bit) != 0);
+        debug_assert!((self.inflight_bits.get()[word] & bit) == 0);
+        let mut free = self.free_bits.get();
+        debug_assert!((free[word] & bit) == 0);
+        free[word] |= bit;
+        self.free_bits.set(free);
+    }
+
     /// Returns a previously handed-off (`into_inflight_slot`) slot to the free pool
     /// after a peer CQE returns ownership.
     ///
-    /// Returns `false` if `slot_idx` is out of range, reserved, or already free.
+    /// Returns `false` if `slot_idx` is out of range, reserved, already free, or still
+    /// held locally by an active [`SlabLease`] (preventing forged/duplicate peer CQEs
+    /// from prematurely reclaiming leased memory).
     #[inline]
     pub fn reclaim_slot(&self, slot_idx: u32) -> bool {
         if slot_idx >= Self::MAX_SLOTS {
@@ -151,12 +205,15 @@ impl SlabPool {
         if (self.managed_mask[word] & bit) == 0 {
             return false;
         }
-        let mut bits = self.free_bits.get();
-        if (bits[word] & bit) != 0 {
+        let mut inflight = self.inflight_bits.get();
+        if (inflight[word] & bit) == 0 {
             return false;
         }
-        bits[word] |= bit;
-        self.free_bits.set(bits);
+        inflight[word] &= !bit;
+        self.inflight_bits.set(inflight);
+        let mut free = self.free_bits.get();
+        free[word] |= bit;
+        self.free_bits.set(free);
         true
     }
 }
@@ -252,14 +309,15 @@ impl<'a> SlabLease<'a> {
         self.view.read_into(self.slot_idx, offset, dst)
     }
 
-    /// Consumes this lease *without* returning the slot to [`SlabPool`], yielding
-    /// `slot_idx` for handoff across an SPSC ring.
+    /// Consumes this lease *without* returning the slot to [`SlabPool`], marking it
+    /// in-flight and yielding `slot_idx` for handoff across an SPSC ring.
     ///
     /// Ownership is restored once the peer completes the operation and the caller
     /// invokes [`SlabPool::reclaim_slot`].
     #[inline]
     pub fn into_inflight_slot(self) -> u32 {
         let idx = self.slot_idx;
+        self.pool.mark_inflight(idx);
         core::mem::forget(self);
         idx
     }
@@ -268,7 +326,7 @@ impl<'a> SlabLease<'a> {
 impl Drop for SlabLease<'_> {
     #[inline]
     fn drop(&mut self) {
-        let _ = self.pool.reclaim_slot(self.slot_idx);
+        self.pool.release_local_slot(self.slot_idx);
     }
 }
 
@@ -382,5 +440,40 @@ mod tests {
             assert!(pool.reclaim_slot(idx));
         }
         assert_eq!(pool.available_count(), 256);
+    }
+
+    #[test]
+    fn reclaim_slot_rejects_locally_leased_and_duplicate_inflight_slots() {
+        let mut backing = vec![0u8; 64 * 2];
+        let view = unsafe { SlabView::new(backing.as_mut_ptr(), 1, 2, 64, 2) };
+        let pool = SlabPool::new(view);
+
+        let mut lease_a = pool.try_acquire().unwrap();
+        assert_eq!(lease_a.slot_idx(), 0);
+        assert!(!pool.is_available(0));
+        assert!(!pool.is_inflight(0));
+        assert_eq!(pool.inflight_count(), 0);
+
+        // A forged or premature reclaim on an active local lease MUST fail!
+        assert!(!pool.reclaim_slot(0));
+        assert!(!pool.is_available(0));
+        assert_eq!(pool.available_count(), 1);
+        assert!(lease_a.write_bytes(0, b"owned"));
+
+        // Hand off slot 0 in-flight, then reclaim once; second reclaim after re-acquiring
+        // a new local lease on slot 0 MUST fail!
+        let idx = lease_a.into_inflight_slot();
+        assert_eq!(idx, 0);
+        assert!(pool.is_inflight(0));
+        assert_eq!(pool.inflight_count(), 1);
+        assert!(pool.reclaim_slot(0));
+        assert!(!pool.is_inflight(0));
+        assert_eq!(pool.inflight_count(), 0);
+
+        let lease_b = pool.try_acquire().unwrap();
+        assert_eq!(lease_b.slot_idx(), 0);
+        assert!(!pool.reclaim_slot(0));
+        drop(lease_b);
+        assert_eq!(pool.available_count(), 2);
     }
 }

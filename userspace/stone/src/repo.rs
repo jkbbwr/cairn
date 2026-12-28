@@ -437,7 +437,7 @@ fn build_signing_message(
 
 #[forbid(unsafe_code)]
 fn hex_decode_64(hex: &str) -> Result<[u8; 64], &'static str> {
-    if hex.len() != 128 {
+    if hex.len() != 128 || !hex.is_ascii() {
         return Err("expected 128 hexadecimal characters (64 bytes)");
     }
     let hi = hex_decode_32(&hex[..64])?;

@@ -200,6 +200,17 @@ pub fn encode_tree(entries: &[TreeEntry]) -> Vec<u8> {
     out
 }
 
+/// Validate a single Git tree entry name against path traversal and `.git` overwrite.
+pub fn is_safe_tree_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.eq_ignore_ascii_case(".git")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
 /// Parse a Git `tree` payload into its entries.
 pub fn parse_tree(data: &[u8]) -> GitResult<Vec<TreeEntry>> {
     let mut entries = Vec::new();
@@ -223,6 +234,9 @@ pub fn parse_tree(data: &[u8]) -> GitResult<Vec<TreeEntry>> {
             .ok_or(GitError::InvalidObject("tree entry missing NUL"))?;
         let name = core::str::from_utf8(&data[pos..nul])
             .map_err(|_| GitError::InvalidObject("tree entry name non-UTF8"))?;
+        if !is_safe_tree_entry_name(name) {
+            return Err(GitError::InvalidObject("unsafe tree entry name"));
+        }
         pos = nul + 1;
 
         if pos + 20 > data.len() {

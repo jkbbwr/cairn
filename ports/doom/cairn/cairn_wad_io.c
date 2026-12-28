@@ -148,9 +148,10 @@ static int lookup_store_ci(const char *query_name, char *out_name, size_t out_ca
     int64_t r = cairn_store_get_at(base, 0ULL, probe, sizeof(probe));
     if (r >= 0) {
         size_t blen = strlen(base);
-        if (blen < out_cap) {
-            memcpy(out_name, base, blen + 1U);
+        if (blen >= out_cap) {
+            return 0;
         }
+        memcpy(out_name, base, blen + 1U);
         if (out_size != NULL) {
             uint64_t sz = (uint64_t)r;
             if ((size_t)r == sizeof(probe)) {
@@ -405,12 +406,18 @@ int open(const char *path, int flags, ...) {
 
     /* Read-only path: try cairn-store (case-insensitive) first, then /ext4 or /boot. */
     char resolved[WAD_IO_NAME_MAX];
+    resolved[0] = '\0';
     uint64_t sz = 0ULL;
 
     if (!is_fs_prefix(path) && lookup_store_ci(path, resolved, sizeof(resolved), &sz)) {
+        size_t rlen = strlen(resolved);
+        if (rlen >= sizeof(f->target)) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
         f->in_use = 1U;
         f->backing = BACKING_STORE;
-        memcpy(f->target, resolved, strlen(resolved) + 1U);
+        memcpy(f->target, resolved, rlen + 1U);
         f->size = sz;
         f->pos = 0ULL;
         f->cache = (wad_cache_slot_t *)calloc(WAD_CACHE_BLOCKS, sizeof(wad_cache_slot_t));
@@ -418,9 +425,14 @@ int open(const char *path, int flags, ...) {
     }
 
     if (lookup_fs_ci(path, resolved, sizeof(resolved), &sz)) {
+        size_t rlen = strlen(resolved);
+        if (rlen >= sizeof(f->target)) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
         f->in_use = 1U;
         f->backing = BACKING_FS;
-        memcpy(f->target, resolved, strlen(resolved) + 1U);
+        memcpy(f->target, resolved, rlen + 1U);
         f->size = sz;
         f->pos = 0ULL;
         f->cache = (wad_cache_slot_t *)calloc(WAD_CACHE_BLOCKS, sizeof(wad_cache_slot_t));

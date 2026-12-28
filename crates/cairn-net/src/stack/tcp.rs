@@ -45,6 +45,8 @@ const TCP_GRANULARITY_MS: u64 = 10;
 const TCP_TIME_WAIT_MS: u64 = 2_000;
 
 const TCP_MAX_RETRIES: u8 = 8;
+/// Maximum concurrent half-open passive (`SynReceived`) connections across the stack.
+const TCP_MAX_SYN_RECEIVED: usize = 128;
 
 /// TCP connection lifecycle state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -660,6 +662,12 @@ impl<D: NetDevice> NetStack<D> {
         self.tcp_accept_queue.len() as u32
     }
 
+    /// Returns the upper bound (exclusive) of allocated TCP connection slot IDs.
+    #[inline]
+    pub fn tcp_conn_capacity(&self) -> usize {
+        self.tcp_conns.len()
+    }
+
     pub(super) fn tcp_retransmit_tick(&mut self) {
         if let Some(ms) = self.monotonic_ms {
             if self.last_retransmit_ms == Some(ms) {
@@ -674,6 +682,7 @@ impl<D: NetDevice> NetStack<D> {
 
         for idx in 0..self.tcp_conns.len() {
             let mut reclaim_key: Option<(u16, IpAddr, u16)> = None;
+            let mut notify_closed_key: Option<(u16, IpAddr, u16)> = None;
             {
                 let Some(conn) = self.tcp_conns[idx].as_mut() else {
                     continue;
@@ -705,44 +714,63 @@ impl<D: NetDevice> NetStack<D> {
                     if let Some(seg) = conn.tx_unacked.front_mut() {
                         if now.saturating_sub(seg.last_tx_at) >= seg.rto {
                             if seg.retries >= TCP_MAX_RETRIES {
+                                let key = (
+                                    conn.local_port,
+                                    conn.remote_ip,
+                                    conn.remote_port,
+                                );
+                                let should_reclaim = matches!(
+                                    conn.state,
+                                    TcpState::SynReceived
+                                        | TcpState::FinWait1
+                                        | TcpState::LastAck
+                                );
                                 conn.state = TcpState::Closed;
                                 conn.tx_unacked.clear();
                                 conn.tx_buf.clear();
                                 conn.ooo_buf.clear();
                                 conn.ooo_bytes = 0;
-                                continue;
-                            }
-                            seg.last_tx_at = now;
-                            seg.retries += 1;
-                            seg.rto = seg.rto.saturating_mul(2).min(max_rto);
-                            timed_out = true;
-                            let plen = (seg.payload_len as usize).min(conn.tx_buf.len());
-                            let mut payload = Vec::with_capacity(plen);
-                            if plen > 0 {
-                                let (head, tail) = conn.tx_buf.as_slices();
-                                let first = plen.min(head.len());
-                                payload.extend_from_slice(&head[..first]);
-                                if first < plen {
-                                    payload.extend_from_slice(&tail[..plen - first]);
+                                if should_reclaim {
+                                    conn.rx_buf.clear();
+                                    reclaim_key = Some(key);
+                                } else {
+                                    notify_closed_key = Some(key);
                                 }
+                            } else {
+                                seg.last_tx_at = now;
+                                seg.retries += 1;
+                                seg.rto = seg.rto.saturating_mul(2).min(max_rto);
+                                timed_out = true;
+                                let plen = (seg.payload_len as usize).min(conn.tx_buf.len());
+                                let mut payload = Vec::with_capacity(plen);
+                                if plen > 0 {
+                                    let (head, tail) = conn.tx_buf.as_slices();
+                                    let first = plen.min(head.len());
+                                    payload.extend_from_slice(&head[..first]);
+                                    if first < plen {
+                                        payload.extend_from_slice(&tail[..plen - first]);
+                                    }
+                                }
+                                to_resend.push((
+                                    conn.remote_mac,
+                                    conn.remote_ip,
+                                    conn.local_port,
+                                    conn.remote_port,
+                                    seg.seq,
+                                    conn.rcv_nxt,
+                                    seg.flags,
+                                    rcv_wnd,
+                                    payload,
+                                ));
                             }
-                            to_resend.push((
-                                conn.remote_mac,
-                                conn.remote_ip,
-                                conn.local_port,
-                                conn.remote_port,
-                                seg.seq,
-                                conn.rcv_nxt,
-                                seg.flags,
-                                rcv_wnd,
-                                payload,
-                            ));
                         }
                     }
                     if timed_out {
                         conn.rtt.backoff();
                     }
-                    continue;
+                    if reclaim_key.is_none() && notify_closed_key.is_none() {
+                        continue;
+                    }
                 }
             }
             if let Some(key) = reclaim_key {
@@ -754,6 +782,11 @@ impl<D: NetDevice> NetStack<D> {
                 }
                 self.set_rx_ready_bit(idx, false);
                 self.tcp_free_slots.push(idx);
+            } else if let Some(key) = notify_closed_key {
+                if self.tcp_index.get(&key) == Some(&idx) {
+                    self.tcp_index.remove(&key);
+                }
+                self.sync_conn_rx_ready(idx);
             }
         }
 
@@ -877,10 +910,30 @@ impl<D: NetDevice> NetStack<D> {
                 && (tcp.flags & TCP_ACK) == 0
                 && self.tcp_port_accepts_ip(tcp.dst_port, src_ip)
             {
+                let syn_rcvd_count = self
+                    .tcp_conns
+                    .iter()
+                    .filter(|s| s.as_ref().is_some_and(|c| c.state == TcpState::SynReceived))
+                    .count();
+                if syn_rcvd_count >= TCP_MAX_SYN_RECEIVED {
+                    return;
+                }
                 let isn = self.next_isn_ip(tcp.dst_port, src_ip, tcp.src_port);
                 let rcv_nxt = tcp.seq.wrapping_add(1);
                 let peer_wscale = tcp.wscale.unwrap_or(0);
                 let use_syn_opts = tcp.wscale.is_some();
+                let rtt = self.new_rtt_estimator();
+                let initial_rto = rtt.rto();
+                let mut tx_unacked = VecDeque::new();
+                tx_unacked.push_back(TxUnackedSegment {
+                    seq: isn,
+                    payload_len: 0,
+                    flags: TCP_SYN | TCP_ACK,
+                    sent_at: now,
+                    last_tx_at: now,
+                    rto: initial_rto,
+                    retries: 0,
+                });
                 let conn = TcpConn {
                     local_port: tcp.dst_port,
                     remote_ip: src_ip,
@@ -892,15 +945,15 @@ impl<D: NetDevice> NetStack<D> {
                     rcv_nxt,
                     peer_window: tcp.window as u32,
                     peer_wscale,
-                    rtt: self.new_rtt_estimator(),
-                    syn_sent_at: Some(now),
+                    rtt,
+                    syn_sent_at: None,
                     time_wait_since: None,
                     rx_buf: VecDeque::new(),
                     ooo_buf: Vec::new(),
                     ooo_bytes: 0,
                     peer_fin_seq: None,
                     tx_buf: VecDeque::new(),
-                    tx_unacked: VecDeque::new(),
+                    tx_unacked,
                     accepted: false,
                     loopback_peer: None,
                 };

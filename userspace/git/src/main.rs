@@ -16,7 +16,8 @@ use cairn::std::{env, fs, io, net, random, time};
 use cairn_git::{
     FsDirEntry, GitError, GitFs, GitResult, HeadState, ObjectKind, Repository, ShowOutput,
     build_upload_pack_request, default_clone_dir, format_unified_diff, info_refs_url,
-    parse_ref_advertisement, parse_tree, parse_upload_pack_response, upload_pack_url,
+    is_safe_branch_name, parse_ref_advertisement, parse_tree, parse_upload_pack_response,
+    upload_pack_url,
 };
 use cairn_net::{
     IpAddr, ParsedUrl, Sha256, Tls13Client, TlsState, TlsVerifyMode, default_root_ca_ders,
@@ -544,11 +545,21 @@ fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
         if chunk_len == 0 {
             return Some(out);
         }
-        if pos.checked_add(chunk_len + 2).is_none_or(|e| e > raw.len()) {
+        if chunk_len > MAX_HTTP_RESPONSE_BYTES
+            || out
+                .len()
+                .checked_add(chunk_len)
+                .is_none_or(|n| n > MAX_HTTP_RESPONSE_BYTES)
+        {
             return None;
         }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len + 2;
+        let chunk_end = pos.checked_add(chunk_len)?;
+        let next_pos = chunk_end.checked_add(2)?;
+        if next_pos > raw.len() || &raw[chunk_end..next_pos] != b"\r\n" {
+            return None;
+        }
+        out.extend_from_slice(&raw[pos..chunk_end]);
+        pos = next_pos;
     }
 }
 
@@ -1234,9 +1245,17 @@ fn cmd_clone(args: &[String]) -> Result<()> {
     // 3. Unpack Packfile v2 into loose objects and checkout default branch.
     let unpacked = repo.unpack_packfile(&upload_resp.pack).map_err(git_err)?;
     for (ref_name, oid) in &adv.refs {
-        if let Some(short) = ref_name.strip_prefix("refs/heads/") {
+        if let Some(short) = ref_name.strip_prefix("refs/heads/")
+            && is_safe_branch_name(short)
+        {
             let _ = repo.write_ref(&format!("refs/remotes/origin/{short}"), *oid);
         }
+    }
+    if !is_safe_branch_name(&branch_name) {
+        return Err(Error::exit_with(
+            1,
+            format!("{BOLD_RED}git clone:{RESET} remote advertised unsafe branch name '{branch_name}'"),
+        ));
     }
     repo.checkout_commit_tree(head_oid, Some(&branch_name))
         .map_err(git_err)?;

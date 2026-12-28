@@ -391,10 +391,38 @@ pub struct VfsDirEntry {
     pub is_dir: bool,
 }
 
+/// Joins a canonical mount-local confinement `root` (`"/"` or `"/a/b"`) with a confined
+/// relative path `rel` (`""` or `"c/d"`) into a canonical mount-local path starting with `/`.
+fn join_mount_local(root: &str, rel: &str) -> String {
+    let r = rel.trim_start_matches('/');
+    if r.is_empty() {
+        if root.is_empty() {
+            String::from("/")
+        } else {
+            root.to_string()
+        }
+    } else if root.is_empty() || root == "/" {
+        let mut out = String::with_capacity(1 + r.len());
+        out.push('/');
+        out.push_str(r);
+        out
+    } else {
+        let trimmed = root.trim_end_matches('/');
+        let mut out = String::with_capacity(trimmed.len() + 1 + r.len());
+        out.push_str(trimmed);
+        out.push('/');
+        out.push_str(r);
+        out
+    }
+}
+
 /// Unified filesystem backend interface mountable in a [`MountTable`].
 ///
 /// All `path` arguments passed to [`MountFs`] methods are mount-local canonical
 /// paths starting with `/` (e.g. `"/"`, `"/var/www/index.html"`).
+///
+/// Backends that support symbolic links MUST override the `*_confined` methods to
+/// ensure symlink resolution cannot escape above `root`.
 pub trait MountFs {
     fn list_dir(&mut self, path: &str) -> Result<Vec<VfsDirEntry>, i64>;
     fn stat(&mut self, path: &str) -> Result<VfsStat, i64>;
@@ -405,6 +433,42 @@ pub trait MountFs {
     fn rename(&mut self, old: &str, new: &str) -> Result<(), i64>;
     fn sync(&mut self) -> Result<(), i64> {
         Ok(())
+    }
+
+    fn list_dir_confined(&mut self, root: &str, rel: &str) -> Result<Vec<VfsDirEntry>, i64> {
+        let full = join_mount_local(root, rel);
+        self.list_dir(&full)
+    }
+
+    fn stat_confined(&mut self, root: &str, rel: &str) -> Result<VfsStat, i64> {
+        let full = join_mount_local(root, rel);
+        self.stat(&full)
+    }
+
+    fn read_file_confined(&mut self, root: &str, rel: &str) -> Result<Vec<u8>, i64> {
+        let full = join_mount_local(root, rel);
+        self.read_file(&full)
+    }
+
+    fn write_file_confined(&mut self, root: &str, rel: &str, data: &[u8]) -> Result<(), i64> {
+        let full = join_mount_local(root, rel);
+        self.write_file(&full, data)
+    }
+
+    fn mkdir_confined(&mut self, root: &str, rel: &str) -> Result<(), i64> {
+        let full = join_mount_local(root, rel);
+        self.mkdir(&full)
+    }
+
+    fn remove_confined(&mut self, root: &str, rel: &str) -> Result<(), i64> {
+        let full = join_mount_local(root, rel);
+        self.remove(&full)
+    }
+
+    fn rename_confined(&mut self, root: &str, old_rel: &str, new_rel: &str) -> Result<(), i64> {
+        let old_full = join_mount_local(root, old_rel);
+        let new_full = join_mount_local(root, new_rel);
+        self.rename(&old_full, &new_full)
     }
 }
 
@@ -490,12 +554,45 @@ impl MountTable {
         Err(errno::ERR_INVAL)
     }
 
+    /// Routes a canonical absolute path under `cap` to `(mount_index, root_local, rel_local)`
+    /// so backends supporting symlinks can enforce confinement strictly within `root_local`.
+    fn route_confined(&self, cap: &DirCap, abs_path: &str) -> Result<(usize, String, String), i64> {
+        let (idx, local) = self.route_path(abs_path)?;
+        let prefix = &self.mounts[idx].prefix;
+        let cap_root = cap.root_path();
+        let root_local = if prefix == "/" {
+            cap_root
+        } else if cap_root == *prefix {
+            String::from("/")
+        } else if cap_root.starts_with(prefix.as_str())
+            && cap_root.as_bytes().get(prefix.len()) == Some(&b'/')
+        {
+            cap_root[prefix.len()..].to_string()
+        } else {
+            // `cap_root` is a strict ancestor of this nested mount point.
+            String::from("/")
+        };
+
+        let rel_local = if root_local == "/" {
+            local.trim_start_matches('/').to_string()
+        } else if local == root_local {
+            String::new()
+        } else if local.starts_with(root_local.as_str())
+            && local.as_bytes().get(root_local.len()) == Some(&b'/')
+        {
+            local[root_local.len() + 1..].to_string()
+        } else {
+            return Err(errno::ERR_PERM);
+        };
+        Ok((idx, root_local, rel_local))
+    }
+
     /// Lists directory entries at `rel_path` under `cap` (requires [`DirRights::LIST`]).
     pub fn list_dir(&mut self, cap: &DirCap, rel_path: &str) -> Result<Vec<VfsDirEntry>, i64> {
         cap.require(DirRights::LIST)?;
         let abs = cap.resolve(rel_path)?;
-        let (idx, local) = self.route_path(&abs)?;
-        self.mounts[idx].fs.list_dir(&local)
+        let (idx, root_local, rel_local) = self.route_confined(cap, &abs)?;
+        self.mounts[idx].fs.list_dir_confined(&root_local, &rel_local)
     }
 
     /// Returns metadata for `rel_path` under `cap` (requires [`DirRights::READ`] or [`DirRights::LIST`]).
@@ -504,66 +601,88 @@ impl MountTable {
             return Err(errno::ERR_PERM);
         }
         let abs = cap.resolve(rel_path)?;
-        let (idx, local) = self.route_path(&abs)?;
-        self.mounts[idx].fs.stat(&local)
+        let (idx, root_local, rel_local) = self.route_confined(cap, &abs)?;
+        self.mounts[idx].fs.stat_confined(&root_local, &rel_local)
     }
 
     /// Reads file contents at `rel_path` under `cap` (requires [`DirRights::READ`]).
     pub fn read_file(&mut self, cap: &DirCap, rel_path: &str) -> Result<Vec<u8>, i64> {
         cap.require(DirRights::READ)?;
         let abs = cap.resolve(rel_path)?;
-        let (idx, local) = self.route_path(&abs)?;
-        self.mounts[idx].fs.read_file(&local)
+        let (idx, root_local, rel_local) = self.route_confined(cap, &abs)?;
+        self.mounts[idx].fs.read_file_confined(&root_local, &rel_local)
     }
 
     /// Writes `data` to `rel_path` under `cap`.
     ///
     /// Overwriting an existing file requires [`DirRights::WRITE`].
     /// Creating a new file requires [`DirRights::WRITE`] | [`DirRights::CREATE`].
+    /// Rejects mutations targeting `cap.root_path()` itself (`""` or `"."`).
     pub fn write_file(&mut self, cap: &DirCap, rel_path: &str, data: &[u8]) -> Result<(), i64> {
         cap.require(DirRights::WRITE)?;
+        if canonicalize_confined_rel(rel_path)?.is_empty() {
+            return Err(errno::ERR_PERM);
+        }
         let abs = cap.resolve(rel_path)?;
-        let (idx, local) = self.route_path(&abs)?;
-        let exists = self.mounts[idx].fs.stat(&local).is_ok();
+        let (idx, root_local, rel_local) = self.route_confined(cap, &abs)?;
+        let exists = self.mounts[idx].fs.stat_confined(&root_local, &rel_local).is_ok();
         if !exists {
             cap.require(DirRights::CREATE)?;
         }
-        self.mounts[idx].fs.write_file(&local, data)
+        self.mounts[idx]
+            .fs
+            .write_file_confined(&root_local, &rel_local, data)
     }
 
     /// Creates a directory at `rel_path` under `cap` (requires [`DirRights::CREATE`]).
+    /// Rejects mutations targeting `cap.root_path()` itself (`""` or `"."`).
     pub fn mkdir(&mut self, cap: &DirCap, rel_path: &str) -> Result<(), i64> {
         cap.require(DirRights::CREATE)?;
+        if canonicalize_confined_rel(rel_path)?.is_empty() {
+            return Err(errno::ERR_PERM);
+        }
         let abs = cap.resolve(rel_path)?;
-        let (idx, local) = self.route_path(&abs)?;
-        self.mounts[idx].fs.mkdir(&local)
+        let (idx, root_local, rel_local) = self.route_confined(cap, &abs)?;
+        self.mounts[idx].fs.mkdir_confined(&root_local, &rel_local)
     }
 
     /// Removes a file or empty directory at `rel_path` under `cap` (requires [`DirRights::DELETE`]).
+    /// Rejects mutations targeting `cap.root_path()` itself (`""` or `"."`).
     pub fn remove(&mut self, cap: &DirCap, rel_path: &str) -> Result<(), i64> {
         cap.require(DirRights::DELETE)?;
+        if canonicalize_confined_rel(rel_path)?.is_empty() {
+            return Err(errno::ERR_PERM);
+        }
         let abs = cap.resolve(rel_path)?;
-        let (idx, local) = self.route_path(&abs)?;
-        self.mounts[idx].fs.remove(&local)
+        let (idx, root_local, rel_local) = self.route_confined(cap, &abs)?;
+        self.mounts[idx].fs.remove_confined(&root_local, &rel_local)
     }
 
     /// Renames `old_rel` to `new_rel` within `cap` (requires [`DirRights::WRITE`] | [`DirRights::DELETE`]).
     ///
-    /// Both paths must resolve within the same mount.
+    /// Both paths must resolve strictly inside `cap` and within the same mount.
     pub fn rename(&mut self, cap: &DirCap, old_rel: &str, new_rel: &str) -> Result<(), i64> {
         cap.require(DirRights::WRITE | DirRights::DELETE)?;
+        if canonicalize_confined_rel(old_rel)?.is_empty()
+            || canonicalize_confined_rel(new_rel)?.is_empty()
+        {
+            return Err(errno::ERR_PERM);
+        }
         let old_abs = cap.resolve(old_rel)?;
         let new_abs = cap.resolve(new_rel)?;
-        let (old_idx, old_local) = self.route_path(&old_abs)?;
-        let (new_idx, new_local) = self.route_path(&new_abs)?;
-        if old_idx != new_idx {
+        let (old_idx, old_root, old_local) = self.route_confined(cap, &old_abs)?;
+        let (new_idx, new_root, new_local) = self.route_confined(cap, &new_abs)?;
+        if old_idx != new_idx || old_root != new_root {
             return Err(errno::ERR_NOSYS);
         }
-        self.mounts[old_idx].fs.rename(&old_local, &new_local)
+        self.mounts[old_idx]
+            .fs
+            .rename_confined(&old_root, &old_local, &new_local)
     }
 
-    /// Synchronizes the mount backing `cap`.
+    /// Synchronizes the mount backing `cap` (requires [`DirRights::WRITE`]).
     pub fn sync(&mut self, cap: &DirCap) -> Result<(), i64> {
+        cap.require(DirRights::WRITE)?;
         let abs = cap.root_path();
         let (idx, _) = self.route_path(&abs)?;
         self.mounts[idx].fs.sync()

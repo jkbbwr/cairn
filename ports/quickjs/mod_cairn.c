@@ -58,22 +58,32 @@ static int64_t read_store_alloc(const char *name, uint8_t **out_buf, size_t *out
         }
         int64_t n = cairn_store_get(name, buf, cap);
         if (n >= 0) {
-            buf[(size_t)n] = '\0';
-            *out_buf = buf;
-            *out_len = (size_t)n;
-            return 0;
+            if ((size_t)n < cap) {
+                buf[(size_t)n] = '\0';
+                *out_buf = buf;
+                *out_len = (size_t)n;
+                return 0;
+            }
+            if (cap >= CAIRN_QJS_IO_MAX_CAP) {
+                uint8_t probe = 0;
+                if (cairn_store_get_at(name, (uint64_t)cap, &probe, 1U) > 0) {
+                    free(buf);
+                    return CAIRN_ERR_OVERFLOW;
+                }
+                buf[(size_t)n] = '\0';
+                *out_buf = buf;
+                *out_len = (size_t)n;
+                return 0;
+            }
+            free(buf);
+            cap = (cap <= CAIRN_QJS_IO_MAX_CAP / 2U) ? (cap * 2U) : CAIRN_QJS_IO_MAX_CAP;
+            continue;
         }
         free(buf);
-        if (n != CAIRN_ERR_OVERFLOW) {
+        if (n != CAIRN_ERR_OVERFLOW || cap >= CAIRN_QJS_IO_MAX_CAP) {
             return n;
         }
-        if (cap == CAIRN_QJS_IO_MAX_CAP) {
-            return CAIRN_ERR_OVERFLOW;
-        }
-        cap *= 2U;
-        if (cap > CAIRN_QJS_IO_MAX_CAP) {
-            cap = CAIRN_QJS_IO_MAX_CAP;
-        }
+        cap = (cap <= CAIRN_QJS_IO_MAX_CAP / 2U) ? (cap * 2U) : CAIRN_QJS_IO_MAX_CAP;
     }
     return CAIRN_ERR_OVERFLOW;
 }
@@ -120,22 +130,32 @@ static int64_t read_fs_alloc(const char *path, uint8_t **out_buf, size_t *out_le
         }
         int64_t n = cairn_fs_read(path, buf, cap);
         if (n >= 0) {
-            buf[(size_t)n] = '\0';
-            *out_buf = buf;
-            *out_len = (size_t)n;
-            return 0;
+            if ((size_t)n < cap) {
+                buf[(size_t)n] = '\0';
+                *out_buf = buf;
+                *out_len = (size_t)n;
+                return 0;
+            }
+            if (cap >= CAIRN_QJS_IO_MAX_CAP) {
+                uint8_t probe = 0;
+                if (cairn_fs_read_at(path, (uint64_t)cap, &probe, 1U) > 0) {
+                    free(buf);
+                    return CAIRN_ERR_OVERFLOW;
+                }
+                buf[(size_t)n] = '\0';
+                *out_buf = buf;
+                *out_len = (size_t)n;
+                return 0;
+            }
+            free(buf);
+            cap = (cap <= CAIRN_QJS_IO_MAX_CAP / 2U) ? (cap * 2U) : CAIRN_QJS_IO_MAX_CAP;
+            continue;
         }
         free(buf);
-        if (n != CAIRN_ERR_OVERFLOW) {
+        if (n != CAIRN_ERR_OVERFLOW || cap >= CAIRN_QJS_IO_MAX_CAP) {
             return n;
         }
-        if (cap == CAIRN_QJS_IO_MAX_CAP) {
-            return CAIRN_ERR_OVERFLOW;
-        }
-        cap *= 2U;
-        if (cap > CAIRN_QJS_IO_MAX_CAP) {
-            cap = CAIRN_QJS_IO_MAX_CAP;
-        }
+        cap = (cap <= CAIRN_QJS_IO_MAX_CAP / 2U) ? (cap * 2U) : CAIRN_QJS_IO_MAX_CAP;
     }
     return CAIRN_ERR_OVERFLOW;
 }

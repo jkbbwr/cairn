@@ -22,6 +22,7 @@ mod session;
 
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
+use alloc::sync::Arc;
 use core::cell::RefCell;
 use core::ptr::NonNull;
 use core::sync::atomic::{Ordering, compiler_fence};
@@ -60,7 +61,7 @@ const VAULT_CLIENT_RING_VA: u64 = 0x0000_0000_0C80_0000;
 const MAX_SEALED_HOST_KEY_BYTES: usize = 128;
 
 struct SshdState {
-    host_key: HostKey,
+    host_key: Arc<HostKey>,
     authorized_keys: Mutex<AuthorizedKeys>,
     auth_keys_obj: String,
     pty_client: Option<Rc<RefCell<PtyClient>>>,
@@ -167,7 +168,8 @@ fn connect_vault_from_env() -> Option<VaultClient> {
             flags: 0,
             cap_or_grant: ep_cap.raw(),
             user_data: ud,
-            args: [VAULT_CLIENT_RING_VA, 0, 0, 0],
+            // role = 1 (PRODUCER): maps producer page RW, consumer page RO, slab RW.
+            args: [VAULT_CLIENT_RING_VA, 1, 0, 0],
             ..Sqe::default()
         })
         .ok()
@@ -181,6 +183,14 @@ fn connect_vault_from_env() -> Option<VaultClient> {
     let ring_len = (cqe.aux64 & 0xFFFF_FFFF) as u32;
     let slot_size = (cqe.aux64 >> 32) as u32;
     if ring_len < 2 || !ring_len.is_power_of_two() || slot_size < PAGE_SIZE as u32 {
+        let _ = with_vcore_sys(|sys, vc| {
+            let _ = sys.submit_sync(Sqe {
+                opcode: opcode::OP_CAP_CLOSE,
+                cap_or_grant: db_cap.raw(),
+                user_data: vc.alloc_ud(),
+                ..Sqe::default()
+            });
+        });
         return None;
     }
     let slot_count = if slot_size <= PAGE_SIZE as u32 { 16 } else { 8 };
@@ -468,7 +478,8 @@ async fn handle_client(
     random::fill_bytes(&mut entropy);
 
     let auth_keys = state.authorized_keys.lock().clone();
-    let mut srv = SshServer::new(state.host_key.clone(), auth_keys, entropy);
+    let mut srv = SshServer::with_shared_host_key(state.host_key.clone(), auth_keys, entropy);
+    volatile_zeroize(&mut entropy);
 
     if !flush_outbound(&mut stream, &mut srv).await {
         return;
@@ -951,7 +962,7 @@ fn main() -> cairn::Result<()> {
     };
 
     let state = Rc::new(SshdState {
-        host_key,
+        host_key: Arc::new(host_key),
         authorized_keys: Mutex::new(auth_keys),
         auth_keys_obj,
         pty_client,

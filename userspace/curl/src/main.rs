@@ -432,11 +432,13 @@ fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
         if chunk_len == 0 {
             return Some(out);
         }
-        if pos.checked_add(chunk_len + 2).is_none_or(|e| e > raw.len()) {
+        let data_end = pos.checked_add(chunk_len)?;
+        let next_pos = data_end.checked_add(2)?;
+        if next_pos > raw.len() || &raw[data_end..next_pos] != b"\r\n" {
             return None;
         }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len + 2;
+        out.extend_from_slice(&raw[pos..data_end]);
+        pos = next_pos;
     }
 }
 

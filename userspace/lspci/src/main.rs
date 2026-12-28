@@ -102,7 +102,7 @@ impl ClassFilter {
             .strip_prefix("0x")
             .or_else(|| raw.strip_prefix("0X"))
             .unwrap_or(raw);
-        if s.is_empty() {
+        if s.is_empty() || !s.is_ascii() {
             return None;
         }
         if s.contains(':') {

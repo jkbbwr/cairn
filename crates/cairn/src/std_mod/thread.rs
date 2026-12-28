@@ -2,14 +2,14 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use cairn_abi::{CapId, PAGE_SIZE, Sqe, cap_rights, enter_flags, errno, opcode};
-use cairn_rt::{ring_enter, sqe_vcore_exit};
+use cairn_rt::{ring_enter, sqe_futex_wake, sqe_vcore_exit};
 
 use crate::error::{Error, Result};
 use crate::rt::{VCoreLocal, with_vcore_sys};
-use crate::std_mod::sync::{Mutex, futex_wait, futex_wake};
+use crate::std_mod::sync::{Mutex, futex_wait};
 
 /// Dedicated stack size per spawned VCore thread (64 KiB = 16 pages).
 const THREAD_STACK_PAGES: u64 = 16;
@@ -17,15 +17,19 @@ const THREAD_STACK_BYTES: u64 = THREAD_STACK_PAGES * (PAGE_SIZE as u64);
 
 /// Completion state machine stored in [`ThreadShared::state`] (backed by `OP_FUTEX`).
 const STATE_RUNNING: u32 = 0;
-const STATE_FINISHED: u32 = 1;
-const STATE_DETACHED: u32 = 2;
+/// Worker has written its result and is freeing `VCoreLocal` / clearing TLS prior to exit.
+const STATE_FINISHING: u32 = 1;
+/// Worker has freed `VCoreLocal`, cleared TLS, and is entering `OP_VCORE_EXIT`.
+const STATE_FINISHED: u32 = 2;
+const STATE_DETACHED: u32 = 3;
 
-/// Ticket held by a detached worker until it exits so another VCore can safely stop it,
-/// unmap its stack, and revoke its VCore + stack capabilities without unmapping an active stack.
+/// Ticket held by a detached worker until it finishes freeing `VCoreLocal` and enters
+/// `OP_VCORE_EXIT` so another VCore can safely stop it, unmap its stack, and revoke its caps.
 struct ReapTicket {
     vcore_cap: CapId,
     stack_mem_cap: CapId,
     stack_va: u64,
+    ready: AtomicBool,
 }
 
 static DETACHED_REAP_QUEUE: Mutex<Vec<Arc<ReapTicket>>> = Mutex::new(Vec::new());
@@ -47,6 +51,9 @@ fn reclaim_vcore_resources(vcore_cap: CapId, stack_mem_cap: CapId, stack_va: u64
                 user_data: ud,
                 ..Sqe::default()
             });
+            // Yield once so any remote CPU processing the kill/exit reschedule finishes
+            // switching off the exiting VCore before its stack PTEs are unmapped.
+            yield_now();
         }
         if stack_va != 0 {
             let ud = vc.alloc_ud();
@@ -80,7 +87,7 @@ fn reap_detached_threads() {
         let mut ready = Vec::new();
         let mut i = 0;
         while i < queue.len() {
-            if Arc::strong_count(&queue[i]) == 1 {
+            if queue[i].ready.load(Ordering::Acquire) && Arc::strong_count(&queue[i]) == 1 {
                 ready.push(queue.swap_remove(i));
             } else {
                 i += 1;
@@ -140,20 +147,24 @@ where
         *shared.result.get() = Some(val);
     }
 
-    match shared.state.compare_exchange(
+    // Step 1: Claim joined vs detached path while `VCoreLocal`, heap, and futexes are still
+    // active. Detached workers enqueue a `ReapTicket` with `ready = false` and drop `shared`
+    // before freeing `VCoreLocal` so `reap_detached_threads` cannot race with cleanup.
+    enum ExitTarget<T> {
+        Joined(Arc<ThreadShared<T>>),
+        Detached(Arc<ReapTicket>),
+    }
+
+    let exit_target = match shared.state.compare_exchange(
         STATE_RUNNING,
-        STATE_FINISHED,
+        STATE_FINISHING,
         Ordering::AcqRel,
         Ordering::Acquire,
     ) {
-        Ok(_) => {
-            // Wake any joiner parked in `JoinHandle::join` via `OP_FUTEX(WAKE)`.
-            futex_wake(&shared.state, u32::MAX);
-            drop(shared);
-        }
+        Ok(_) => ExitTarget::Joined(shared),
         Err(_) => {
             // Handle was detached while we were running: drop unused return value and
-            // enqueue our resources so another VCore can safely stop & unmap our stack.
+            // enqueue a not-yet-ready ticket so another VCore reaps us only after TLS cleanup.
             // SAFETY: Handle already detached and dropped its `Arc`, so we hold exclusive access.
             unsafe {
                 *shared.result.get() = None;
@@ -167,22 +178,50 @@ where
                 vcore_cap: CapId(vcore_raw),
                 stack_mem_cap: shared.stack_mem_cap,
                 stack_va: shared.stack_va,
+                ready: AtomicBool::new(false),
             });
             {
                 let mut queue = DETACHED_REAP_QUEUE.lock();
                 queue.push(Arc::clone(&ticket));
             }
             drop(shared);
+            ExitTarget::Detached(ticket)
+        }
+    };
+
+    // Step 2: Detach `SystemRing`, park any per-VCore `net-svc` channel, clear hardware TLS
+    // (`OP_VCORE_SET_TLS`), and free `Box<VCoreLocal>` via `DemandZeroHeap` BEFORE publishing
+    // `STATE_FINISHED` / `ticket.ready`. No heap allocations, deallocations, or locks follow.
+    // SAFETY: All user work and heap-backed handles are done; no further TLS accesses follow.
+    let mut sys_opt = unsafe { VCoreLocal::take_sys_and_free_secondary() };
+
+    // Step 3: Publish completion, wake any joiner using our detached `SystemRing`, stage
+    // `OP_VCORE_EXIT` into the System SQ, and drop our final `Arc` (guaranteed strong_count >= 2,
+    // so only an atomic decrement with zero heap deallocation) right before trapping to exit.
+    match exit_target {
+        ExitTarget::Joined(shared) => {
+            shared.state.store(STATE_FINISHED, Ordering::Release);
+            if let Some(sys) = sys_opt.as_mut() {
+                let uaddr = (&shared.state as *const AtomicU32) as usize as u64;
+                let _ = sys.submit_sync(sqe_futex_wake(uaddr, u32::MAX, 0x7FFF_FFFF_0001));
+                let _ = sys.push_sqe(sqe_vcore_exit(0));
+                let _ = sys.inner_mut().flush_sq();
+            }
+            drop(shared);
+        }
+        ExitTarget::Detached(ticket) => {
+            if let Some(sys) = sys_opt.as_mut() {
+                let _ = sys.push_sqe(sqe_vcore_exit(0));
+                let _ = sys.inner_mut().flush_sq();
+            }
+            ticket.ready.store(true, Ordering::Release);
             drop(ticket);
         }
     }
 
-    // Free our heap-allocated `VCoreLocal` and cleanly exit this VCore via `OP_VCORE_EXIT`
-    // (kernel marks VCore Dead, reclaims our 3-page SystemRing/ActiveBitmap, and never returns).
-    // SAFETY: All thread work and shared handles are dropped; no further TLS accesses follow.
-    if let Some(mut sys) = unsafe { VCoreLocal::take_sys_and_free_secondary() } {
-        let _ = sys.push_sqe(sqe_vcore_exit(0));
-        let _ = sys.submit();
+    // Step 4: Enter Ring-0 immediately to execute the staged `OP_VCORE_EXIT` (never returns).
+    if sys_opt.is_some() {
+        let _ = ring_enter(enter_flags::SUBMIT, 0, 0);
     }
 
     loop {
@@ -210,9 +249,13 @@ impl<T: Send + 'static> JoinHandle<T> {
     pub fn join(mut self) -> Result<T> {
         self.joined = true;
 
-        // Park via `OP_FUTEX` outside `GLOBAL_RT` so the worker can call `cairn::std::*` safely.
-        while self.shared.state.load(Ordering::Acquire) == STATE_RUNNING {
-            futex_wait(&self.shared.state, STATE_RUNNING, 0);
+        // Park via `OP_FUTEX` outside `GLOBAL_RT` while worker is running or finishing cleanup.
+        loop {
+            let st = self.shared.state.load(Ordering::Acquire);
+            if st == STATE_FINISHED {
+                break;
+            }
+            futex_wait(&self.shared.state, st, 0);
         }
         while Arc::strong_count(&self.shared) > 1 {
             yield_now();
@@ -243,7 +286,15 @@ impl<T> Drop for JoinHandle<T> {
                 // Worker is still running and will enqueue itself on `DETACHED_REAP_QUEUE` on exit.
             }
             Err(_) => {
-                // Worker already finished: wait for it to release its `Arc` and reclaim now.
+                // Worker already transitioned to `STATE_FINISHING` or `STATE_FINISHED`:
+                // wait until it finishes freeing `VCoreLocal` and releases its `Arc`.
+                loop {
+                    let st = self.shared.state.load(Ordering::Acquire);
+                    if st == STATE_FINISHED {
+                        break;
+                    }
+                    futex_wait(&self.shared.state, st, 0);
+                }
                 while Arc::strong_count(&self.shared) > 1 {
                     yield_now();
                 }

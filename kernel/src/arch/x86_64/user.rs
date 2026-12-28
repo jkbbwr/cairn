@@ -23,6 +23,8 @@ const TRAP_EXCEPTION: u64 = 2;
 
 /// Device Not Available exception vector (`#NM`, lazy FPU/SIMD first-use trap).
 const VEC_DEVICE_NOT_AVAILABLE: u64 = 7;
+/// General Protection Fault exception vector (`#GP`).
+const VEC_GENERAL_PROTECTION: u64 = 13;
 /// Page fault exception vector (`#PF`).
 const VEC_PAGE_FAULT: u64 = 14;
 /// `#PF` error code bit 1: write access caused the fault.
@@ -69,6 +71,8 @@ static PCID_ENABLED: AtomicBool = AtomicBool::new(false);
 static INVPCID_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// `true` once `CR4.SMAP` (bit 21) has been enabled on CPUs advertising `CPUID.07h:EBX[20]`.
+#[used]
+#[unsafe(no_mangle)]
 static SMAP_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Size of the baseline 64-byte-aligned XSAVE buffer: 512B legacy FXSAVE + 64B XSAVE header + 256B YMM_Hi128.
@@ -730,6 +734,11 @@ global_asm!(
     "cairn_user_trap_from_isr:",
     "    swapgs",
     "    cld",
+    // IDT interrupt/exception gates do not clear RFLAGS.AC; re-arm CR4.SMAP before Ring-0 code runs.
+    "    cmp byte ptr [rip + SMAP_ENABLED], 0",
+    "    je 10f",
+    "    clac",
+    "10:",
     "    push rax",
     "    mov rax, gs:[88]",         // rax = ctx (*mut UserContext)
     "    mov [rax + 8],   rbx",
@@ -896,6 +905,17 @@ extern "C" fn cairn_handle_user_irq(vector: u64) {
 /// - The target `VSpace` must already be active in `CR3`.
 /// - GDT/TSS/IDT, `IA32_GS_BASE`, and `SYSCALL` MSRs must be initialized via `early_init`.
 pub unsafe fn run_user(ctx: &mut UserContext, fpu_in_hw: &mut bool) -> UserExit {
+    // Validate canonical lower-half user address before `wrmsr(IA32_FS_BASE, ...)` so
+    // unprivileged userspace cannot trigger a Ring-0 `#GP(0)` with a non-canonical TLS base.
+    if ctx.fs_base >= super::vspace::USER_VA_LIMIT {
+        return UserExit::Exception {
+            ec: VEC_GENERAL_PROTECTION,
+            esr: 0,
+            elr: ctx.rip,
+            far: ctx.fs_base,
+        };
+    }
+
     if *fpu_in_hw {
         clear_cr0_ts();
     } else {

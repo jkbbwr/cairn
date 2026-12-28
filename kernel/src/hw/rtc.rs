@@ -76,6 +76,45 @@ mod arch_rtc {
     }
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+mod rtc_lock {
+    use core::hint::spin_loop;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    static RTC_LOCK: AtomicBool = AtomicBool::new(false);
+
+    /// RAII IRQ-safe spinlock guard serializing multi-step hardware RTC accesses
+    /// (CMOS port 0x70/0x71 index+data on x86_64 and Goldfish TIME_LOW/TIME_HIGH latch on riscv64).
+    pub(super) struct RtcGuard {
+        saved_irq: u64,
+    }
+
+    #[inline]
+    pub(super) fn lock() -> RtcGuard {
+        loop {
+            let saved_irq = crate::arch::irq_save_disable();
+            if RTC_LOCK
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return RtcGuard { saved_irq };
+            }
+            crate::arch::irq_restore(saved_irq);
+            while RTC_LOCK.load(Ordering::Relaxed) {
+                spin_loop();
+            }
+        }
+    }
+
+    impl Drop for RtcGuard {
+        #[inline]
+        fn drop(&mut self) {
+            RTC_LOCK.store(false, Ordering::Release);
+            crate::arch::irq_restore(self.saved_irq);
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod arch_rtc {
     use core::hint::spin_loop;
@@ -123,19 +162,22 @@ mod arch_rtc {
     }
 
     #[inline]
-    fn wait_uip_clear() {
+    fn wait_uip_clear() -> bool {
         for _ in 0..MAX_UIP_SPINS {
             if (unsafe { cmos_read(REG_STATUS_A) } & STATUS_A_UIP) == 0 {
-                return;
+                return true;
             }
             spin_loop();
         }
+        false
     }
 
     #[inline]
-    fn read_raw_snapshot() -> RawCmos {
-        wait_uip_clear();
-        unsafe {
+    fn read_raw_snapshot() -> Option<RawCmos> {
+        if !wait_uip_clear() {
+            return None;
+        }
+        Some(unsafe {
             RawCmos {
                 sec: cmos_read(REG_SECONDS),
                 min: cmos_read(REG_MINUTES),
@@ -146,7 +188,7 @@ mod arch_rtc {
                 century: cmos_read(REG_CENTURY),
                 status_b: cmos_read(REG_STATUS_B),
             }
-        }
+        })
     }
 
     #[inline]
@@ -155,14 +197,27 @@ mod arch_rtc {
     }
 
     pub(super) fn read_unix_secs() -> u64 {
-        let mut snap = read_raw_snapshot();
-        for _ in 0..MAX_STABLE_RETRIES {
-            let next = read_raw_snapshot();
-            if next == snap {
-                break;
+        let snap = {
+            let _guard = super::rtc_lock::lock();
+            let Some(mut cur) = read_raw_snapshot() else {
+                return 0;
+            };
+            let mut stabilized = false;
+            for _ in 0..MAX_STABLE_RETRIES {
+                let Some(next) = read_raw_snapshot() else {
+                    return 0;
+                };
+                if next == cur {
+                    stabilized = true;
+                    break;
+                }
+                cur = next;
             }
-            snap = next;
-        }
+            if !stabilized {
+                return 0;
+            }
+            cur
+        };
 
         let is_binary = (snap.status_b & STATUS_B_BINARY) != 0;
         let is_24h = (snap.status_b & STATUS_B_24H) != 0;
@@ -221,12 +276,17 @@ mod arch_rtc {
         let Some(base) = super::mmio_rtc::mapped_base(GOLDFISH_RTC_PHYS_BASE) else {
             return 0;
         };
-        unsafe {
-            let low = ptr::read_volatile(base.add(GOLDFISH_TIME_LOW_OFF) as *const u32) as u64;
-            let high = ptr::read_volatile(base.add(GOLDFISH_TIME_HIGH_OFF) as *const u32) as u64;
-            let ns = (high << 32) | low;
-            ns / NS_PER_SEC
-        }
+        let (low, high) = {
+            let _guard = super::rtc_lock::lock();
+            unsafe {
+                let low = ptr::read_volatile(base.add(GOLDFISH_TIME_LOW_OFF) as *const u32) as u64;
+                let high =
+                    ptr::read_volatile(base.add(GOLDFISH_TIME_HIGH_OFF) as *const u32) as u64;
+                (low, high)
+            }
+        };
+        let ns = (high << 32) | low;
+        ns / NS_PER_SEC
     }
 }
 

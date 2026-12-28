@@ -134,15 +134,21 @@ impl UartBackend {
         }
     }
 
-    fn drain_into_fifo(self, sys: &mut SystemRing, next_ud: &mut u64, rx_fifo: &mut RxFifo) {
+    /// Drains available RX bytes from the UART into `rx_fifo`.
+    ///
+    /// Returns `true` if the underlying UART RX FIFO was completely drained (and on PL011,
+    /// `ICR` cleared), or `false` if `rx_fifo` filled up before the hardware FIFO emptied so
+    /// callers must keep the level-triggered UART IRQ masked until `tty_op::READ` frees space.
+    fn drain_into_fifo(self, sys: &mut SystemRing, next_ud: &mut u64, rx_fifo: &mut RxFifo) -> bool {
         match self {
             Self::Pl011(_) | Self::Ns16550a(_) => {
                 while rx_fifo.free_space() > 0 {
                     let Some(b) = self.read_byte_mmio() else {
-                        break;
+                        return true;
                     };
                     let _ = rx_fifo.push(b);
                 }
+                false
             }
             Self::KernelConsole => drain_console_into_fifo(sys, next_ud, rx_fifo),
         }
@@ -256,7 +262,8 @@ fn console_write_all(sys: &mut SystemRing, next_ud: &mut u64, bytes: &[u8]) -> R
 
 /// Drains available bytes from the kernel console via inline `OP_CONSOLE_READ`
 /// into `rx_fifo` while at least 8 bytes of FIFO headroom remain.
-fn drain_console_into_fifo(sys: &mut SystemRing, next_ud: &mut u64, rx_fifo: &mut RxFifo) {
+/// Returns `true` if the kernel console RX buffer was drained, `false` if `rx_fifo` ran low.
+fn drain_console_into_fifo(sys: &mut SystemRing, next_ud: &mut u64, rx_fifo: &mut RxFifo) -> bool {
     while rx_fifo.free_space() >= 8 {
         let Ok(cqe) = sys.submit_sync(Sqe {
             opcode: opcode::OP_CONSOLE_READ,
@@ -264,10 +271,10 @@ fn drain_console_into_fifo(sys: &mut SystemRing, next_ud: &mut u64, rx_fifo: &mu
             user_data: bump_ud(next_ud),
             ..Sqe::default()
         }) else {
-            break;
+            return true;
         };
         if cqe.result <= 0 {
-            break;
+            return true;
         }
         let n = (cqe.result as usize).min(8);
         let raw = cqe.aux64.to_le_bytes();
@@ -275,9 +282,10 @@ fn drain_console_into_fifo(sys: &mut SystemRing, next_ud: &mut u64, rx_fifo: &mu
             let _ = rx_fifo.push(b);
         }
         if n < 8 {
-            break;
+            return true;
         }
     }
+    false
 }
 
 /// Acknowledges the claimed platform console IRQ via `OP_IRQ_ACK`.
@@ -301,6 +309,7 @@ struct TtyState {
     bytes_rx: u64,
     rx_fifo: RxFifo,
     irq_fired: bool,
+    irq_ack_deferred: bool,
 }
 
 #[unsafe(no_mangle)]
@@ -324,6 +333,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         bytes_rx: 0,
         rx_fifo: RxFifo::new(),
         irq_fired: false,
+        irq_ack_deferred: false,
     };
 
     server.run_loop::<DEFAULT_MAX_BATCH, TtyState>(
@@ -336,11 +346,15 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             }
         },
         |st, sys| {
-            if st.irq_fired {
+            if st.irq_fired || st.irq_ack_deferred {
                 st.irq_fired = false;
                 if st.irq_cap.is_some() {
-                    st.uart.drain_into_fifo(sys, &mut st.next_ud, &mut st.rx_fifo);
-                    ack_console_irq(sys, &mut st.next_ud, st.irq_cap);
+                    if st.uart.drain_into_fifo(sys, &mut st.next_ud, &mut st.rx_fifo) {
+                        st.irq_ack_deferred = false;
+                        ack_console_irq(sys, &mut st.next_ud, st.irq_cap);
+                    } else {
+                        st.irq_ack_deferred = true;
+                    }
                 }
             }
         },
@@ -516,7 +530,21 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                 }
                             }
                         }
-                        ack_console_irq(sys, &mut st.next_ud, st.irq_cap);
+                        if st.irq_cap.is_some() {
+                            let drained = if read_err.is_some() {
+                                false
+                            } else if copied < dst.len() {
+                                true
+                            } else {
+                                st.uart.drain_into_fifo(sys, &mut st.next_ud, &mut st.rx_fifo)
+                            };
+                            if drained {
+                                st.irq_ack_deferred = false;
+                                ack_console_irq(sys, &mut st.next_ud, st.irq_cap);
+                            } else {
+                                st.irq_ack_deferred = true;
+                            }
+                        }
                         if let Some(e) = read_err {
                             if copied == 0 {
                                 e
@@ -571,6 +599,8 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     });
                 }
                 st.hw_irq = 0;
+                st.irq_fired = false;
+                st.irq_ack_deferred = false;
                 ServerAction::Shutdown(Cqe::simple(sqe.user_data, errno::OK, 0))
             }
 

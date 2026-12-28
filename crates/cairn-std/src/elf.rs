@@ -15,6 +15,30 @@ use cairn_rt::SystemRing;
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+
+#[cfg(all(
+    target_os = "none",
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "riscv64"
+    )
+))]
+const EXPECTED_ELF_MACHINE: u16 = {
+    #[cfg(target_arch = "aarch64")]
+    {
+        183 // EM_AARCH64
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        62 // EM_X86_64
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        243 // EM_RISCV
+    }
+};
 
 /// Static non-relocatable ELF64 executable (`e_type`).
 pub const ET_EXEC: u16 = 2;
@@ -211,12 +235,15 @@ pub fn resolve_elf_symbol_with_bias<'a>(
         }
 
         let mut cur = sym_off;
-        while cur + ELF64_SYM_SIZE <= sym_end {
+        while cur.checked_add(ELF64_SYM_SIZE).is_some_and(|end| end <= sym_end) {
             let st_name = usize::try_from(read_u32_le(elf_bytes, cur).ok()?).ok()?;
             let st_info = elf_bytes[cur + 4];
             let st_value = read_u64_le(elf_bytes, cur + 8).ok()?;
             let st_size = read_u64_le(elf_bytes, cur + 16).ok()?;
-            cur += sym_entsize;
+            cur = match cur.checked_add(sym_entsize) {
+                Some(next) => next,
+                None => break,
+            };
 
             let sym_type = st_info & 0x0F;
             // Match FUNC (2) or NOTYPE (0) code labels with non-zero address.
@@ -440,6 +467,7 @@ fn validate_rela_target(
     r_offset: u64,
 ) -> Result<(), i64> {
     let r_end = r_offset.checked_add(8).ok_or(errno::ERR_INVAL)?;
+    let mut covered = false;
     for i in 0..phnum {
         let off = phoff + i * phentsize;
         let p_type = read_u32_le(bytes, off)?;
@@ -457,10 +485,14 @@ fn validate_rela_target(
             if (p_flags & PF_X) != 0 {
                 return Err(errno::ERR_PERM);
             }
-            return Ok(());
+            covered = true;
         }
     }
-    Err(errno::ERR_INVAL)
+    if covered {
+        Ok(())
+    } else {
+        Err(errno::ERR_INVAL)
+    }
 }
 
 fn is_supported_rela_type(r_type: u32) -> bool {
@@ -570,13 +602,28 @@ pub fn parse_elf64<'a>(bytes: &'a [u8]) -> Result<ParsedElf<'a>, i64> {
     if bytes.len() < ELF64_EHDR_SIZE {
         return Err(errno::ERR_INVAL);
     }
-    if bytes[0..4] != ELF_MAGIC || bytes[4] != ELFCLASS64 {
+    if bytes[0..4] != ELF_MAGIC || bytes[4] != ELFCLASS64 || bytes[5] != ELFDATA2LSB {
         return Err(errno::ERR_INVAL);
     }
 
     let e_type = read_u16_le(bytes, 16)?;
     if e_type != ET_EXEC && e_type != ET_DYN {
         return Err(errno::ERR_INVAL);
+    }
+
+    #[cfg(all(
+        target_os = "none",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            target_arch = "riscv64"
+        )
+    ))]
+    {
+        let e_machine = read_u16_le(bytes, 18)?;
+        if e_machine != EXPECTED_ELF_MACHINE {
+            return Err(errno::ERR_INVAL);
+        }
     }
 
     let entry = read_u64_le(bytes, 24)?;
@@ -594,10 +641,27 @@ pub fn parse_elf64<'a>(bytes: &'a [u8]) -> Result<ParsedElf<'a>, i64> {
         return Err(errno::ERR_INVAL);
     }
 
-    // Pre-validate all PT_LOAD segments so corrupt or W+X ELFs fail before creating a domain.
+    // Pre-validate all PT_LOAD segments so corrupt, W+X, or page-overlapping ELFs fail
+    // before creating a domain.
+    let page_mask = (PAGE_SIZE as u64) - 1;
     for i in 0..phnum {
-        let off = phoff + i * phentsize;
-        let _ = decode_phdr(bytes, off)?;
+        let off_i = phoff + i * phentsize;
+        let Some(seg_i) = decode_phdr(bytes, off_i)? else {
+            continue;
+        };
+        let start_i = seg_i.vaddr & !page_mask;
+        let end_i = (seg_i.vaddr + seg_i.memsz + page_mask) & !page_mask;
+        for j in (i + 1)..phnum {
+            let off_j = phoff + j * phentsize;
+            let Some(seg_j) = decode_phdr(bytes, off_j)? else {
+                continue;
+            };
+            let start_j = seg_j.vaddr & !page_mask;
+            let end_j = (seg_j.vaddr + seg_j.memsz + page_mask) & !page_mask;
+            if start_i < end_j && start_j < end_i {
+                return Err(errno::ERR_INVAL);
+            }
+        }
     }
 
     // Pre-validate PT_DYNAMIC -> DT_RELA relocations before creating a domain.
@@ -949,14 +1013,16 @@ fn load_segments_and_start(
                     scratch_window[dst_off..dst_off + count]
                         .copy_from_slice(&seg.data[src_off..src_off + count]);
                 }
-                apply_relocations_to_window(
-                    parsed,
-                    load_bias,
-                    seg.vaddr,
-                    seg.memsz,
-                    chunk_va,
-                    scratch_window,
-                );
+                if (seg.rights & cap_rights::EXEC) == 0 {
+                    apply_relocations_to_window(
+                        parsed,
+                        load_bias,
+                        seg.vaddr,
+                        seg.memsz,
+                        chunk_va,
+                        scratch_window,
+                    );
+                }
             }
 
             // 4. Unmap the temporary scratch mapping from our own address space.
@@ -1575,6 +1641,88 @@ mod tests {
             &[0u8; 8],
         );
         assert_eq!(parse_elf64(&wx_pie).unwrap_err(), errno::ERR_PERM);
+
+        // Big-endian (EI_DATA = 2) rejected with ERR_INVAL
+        let mut be_elf = build_elf64(0x1000, &[], &[]);
+        be_elf[5] = 2;
+        assert_eq!(parse_elf64(&be_elf).unwrap_err(), errno::ERR_INVAL);
+
+        // Overlapping PT_LOAD segments (same page or shared 4 KiB boundary) rejected
+        let ov_base = (ELF64_EHDR_SIZE + 2 * ELF64_PHDR_SIZE) as u64;
+        let overlapping = build_elf64_typed(
+            ET_DYN,
+            0x1000,
+            &[
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_flags: PF_R,
+                    p_offset: ov_base,
+                    p_vaddr: 0x1000,
+                    p_filesz: 16,
+                    p_memsz: 16,
+                },
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_flags: PF_R | PF_X,
+                    p_offset: ov_base,
+                    p_vaddr: 0x1000,
+                    p_filesz: 16,
+                    p_memsz: 16,
+                },
+            ],
+            &[0u8; 16],
+        );
+        assert_eq!(parse_elf64(&overlapping).unwrap_err(), errno::ERR_INVAL);
+
+        let shared_page = build_elf64(
+            0x1000,
+            &[
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_flags: PF_R | PF_X,
+                    p_offset: ov_base,
+                    p_vaddr: 0x1000,
+                    p_filesz: 16,
+                    p_memsz: 0x800,
+                },
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_flags: PF_R,
+                    p_offset: ov_base + 16,
+                    p_vaddr: 0x1800,
+                    p_filesz: 16,
+                    p_memsz: 0x800,
+                },
+            ],
+            &[0u8; 32],
+        );
+        assert_eq!(parse_elf64(&shared_page).unwrap_err(), errno::ERR_INVAL);
+    }
+
+    #[test]
+    fn resolve_elf_symbol_handles_overflowing_sym_entsize() {
+        let mut img = std::vec![0u8; 512];
+        img[0..4].copy_from_slice(&ELF_MAGIC);
+        img[4] = ELFCLASS64;
+        img[40..48].copy_from_slice(&256u64.to_le_bytes());
+        img[58..60].copy_from_slice(&(ELF64_SHDR_SIZE as u16).to_le_bytes());
+        img[60..62].copy_from_slice(&3u16.to_le_bytes());
+
+        // Section 1: SHT_SYMTAB with crafted sh_entsize = u64::MAX (would wrap cur += sym_entsize)
+        let sh1 = 256 + ELF64_SHDR_SIZE;
+        img[sh1 + 4..sh1 + 8].copy_from_slice(&SHT_SYMTAB.to_le_bytes());
+        img[sh1 + 24..sh1 + 32].copy_from_slice(&128u64.to_le_bytes());
+        img[sh1 + 32..sh1 + 40].copy_from_slice(&48u64.to_le_bytes());
+        img[sh1 + 40..sh1 + 44].copy_from_slice(&2u32.to_le_bytes());
+        img[sh1 + 56..sh1 + 64].copy_from_slice(&u64::MAX.to_le_bytes());
+
+        // Section 2: SHT_STRTAB
+        let sh2 = 256 + 2 * ELF64_SHDR_SIZE;
+        img[sh2 + 4..sh2 + 8].copy_from_slice(&SHT_STRTAB.to_le_bytes());
+        img[sh2 + 24..sh2 + 32].copy_from_slice(&64u64.to_le_bytes());
+        img[sh2 + 32..sh2 + 40].copy_from_slice(&16u64.to_le_bytes());
+
+        assert_eq!(resolve_elf_symbol(&img, 0x40_0000), None);
     }
 
     #[test]

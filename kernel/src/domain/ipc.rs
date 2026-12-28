@@ -28,9 +28,9 @@ use super::state::{
     NEXT_WATCH_GEN, PENDING_WAIT_DEADLINES, QUOTAS, domain_meta,
 };
 use super::{
-    DEFAULT_ESCROW_TTL_NS, DoorbellTarget, KernelRuntime, PEER_RING_LEN,
+    DEFAULT_ESCROW_TTL_NS, DoorbellTarget, KernelRuntime, PEER_RING_LEN, PeerRingMapping,
     RESERVED_CTRL_CQ_HEADROOM, RING_CREATE_FLAG_RESET, RingTapState, SLAB_SLOT_COUNT,
-    SYS_CQ_LEN, SYS_SQ_LEN, SlabMapping, StandaloneSlab, validate_user_va_range,
+    SYS_CQ_LEN, SYS_SQ_LEN, SlabMapping, StandaloneSlab, WATCH_IDX_PEER, validate_user_va_range,
 };
 
 impl KernelRuntime {
@@ -47,7 +47,12 @@ impl KernelRuntime {
         if self.domains[target_idx].vcores[vidx].sys_ring.is_none() {
             return;
         }
-        let was_sqpoll = vidx == 0 && self.domains[target_idx].sqpoll_enabled;
+        // If we are currently inside `drain_system_sq` for `(target_idx, vidx)`, stage the CQE
+        // directly into the active ring consumer WITHOUT unregistering SQPOLL, rebuilding
+        // cursors (which would rewind uncommitted `sq_head`/`cq_tail`), or re-registering SQPOLL
+        // mid-batch; `drain_system_sq` commits, flushes, and re-registers on exit.
+        let in_active_drain = self.active_sq_drain == Some((target_idx, vidx));
+        let was_sqpoll = !in_active_drain && vidx == 0 && self.domains[target_idx].sqpoll_enabled;
         let dom_id = self.domains[target_idx].id;
         if was_sqpoll {
             sqpoll::unregister_domain(dom_id);
@@ -58,7 +63,9 @@ impl KernelRuntime {
         if let Some(sr) = self.domains[target_idx].vcores[vidx].sys_ring.as_ref() {
             let mut ring = sr.lock_ring();
             let _ = ring.consumer.push_cqe(cqe);
-            ring.consumer.flush_cq();
+            if !in_active_drain {
+                ring.consumer.flush_cq();
+            }
         }
         if was_sqpoll && !self.domains[target_idx].is_dead() {
             if let Some(sr) = self.domains[target_idx].vcores[0].sys_ring.as_ref() {
@@ -68,15 +75,20 @@ impl KernelRuntime {
                 let cons_ptr = frame::phys_to_virt(cons_pa) as *mut ConsumerControl;
                 let sq_ptr = unsafe { frame::phys_to_virt(prod_pa).add(64) } as *const Sqe;
                 let cq_ptr = unsafe { frame::phys_to_virt(cons_pa).add(64) } as *mut Cqe;
-                let _ = unsafe {
-                    sqpoll::register_ring(
-                        dom_id, prod_ptr, cons_ptr, sq_ptr, SYS_SQ_LEN, cq_ptr, SYS_CQ_LEN,
-                    )
-                };
+                {
+                    let _ring_guard = sr.lock_ring();
+                    let _ = unsafe {
+                        sqpoll::register_ring(
+                            dom_id, prod_ptr, cons_ptr, sq_ptr, SYS_SQ_LEN, cq_ptr, SYS_CQ_LEN,
+                        )
+                    };
+                }
                 wake_sqpoll_core();
             }
         }
-        let _ = self.wake_vcore_if_parked(target_idx, vidx);
+        if !in_active_drain {
+            let _ = self.wake_vcore_if_parked(target_idx, vidx);
+        }
     }
 
     pub(super) fn push_system_cqe_vcore(
@@ -103,7 +115,7 @@ impl KernelRuntime {
         kind: CapKind,
         object_id: u64,
         rights: u32,
-        parent_cdt: Option<CdtNodeId>,
+        parent_cdt: Option<(CdtNodeId, Option<u64>)>,
     ) -> Result<CdtNodeId, i64> {
         let domain_id = self.domains[domain_idx].id;
         let quota_id = self.domains[domain_idx].quota_id;
@@ -129,7 +141,15 @@ impl KernelRuntime {
         }
 
         let cdt_node = match parent_cdt {
-            Some(parent) => match self.cdt.derive(parent, domain_id, slot, rights) {
+            Some((parent, expected_gen)) => match self.cdt.derive_checked(
+                parent,
+                expected_gen,
+                object_id,
+                kind.tag(),
+                domain_id,
+                slot,
+                rights,
+            ) {
                 Ok(n) => n,
                 Err(e) => {
                     if needs_new_slab {
@@ -177,7 +197,7 @@ impl KernelRuntime {
         kind: CapKind,
         object_id: u64,
         rights: u32,
-        parent_cdt: Option<CdtNodeId>,
+        parent_cdt: Option<(CdtNodeId, Option<u64>)>,
     ) -> Result<(CapId, CdtNodeId), i64> {
         let domain_id = self.domains[domain_idx].id;
         let quota_id = self.domains[domain_idx].quota_id;
@@ -191,7 +211,15 @@ impl KernelRuntime {
             }
         }
         let cdt_node = match parent_cdt {
-            Some(parent) => match self.cdt.derive(parent, domain_id, slot, rights) {
+            Some((parent, expected_gen)) => match self.cdt.derive_checked(
+                parent,
+                expected_gen,
+                object_id,
+                kind.tag(),
+                domain_id,
+                slot,
+                rights,
+            ) {
                 Ok(n) => n,
                 Err(e) => {
                     let _ = self.domains[domain_idx].cspace.remove(slot);
@@ -243,6 +271,11 @@ impl KernelRuntime {
         if src_cdt != NO_CDT_NODE && !self.cdt.is_live(CdtNodeId(src_cdt)) {
             return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
         }
+        let src_cdt_gen = if src_cdt != NO_CDT_NODE {
+            self.cdt.generation(CdtNodeId(src_cdt))
+        } else {
+            0
+        };
         let sender_domain = self.domains[domain_idx].id;
         let now_ns = crate::arch::monotonic_ns();
         let ttl_ns = if sqe.args[3] > 0 {
@@ -251,7 +284,7 @@ impl KernelRuntime {
             DEFAULT_ESCROW_TTL_NS
         };
         let expires_at_ns = now_ns.saturating_add(ttl_ns);
-        match self.escrow.send(
+        match self.escrow.send_with_gen(
             ep_id,
             sender_domain,
             seq_token,
@@ -259,6 +292,7 @@ impl KernelRuntime {
             src_kind_tag,
             attenuated_rights,
             src_cdt,
+            src_cdt_gen,
             expires_at_ns,
         ) {
             Ok(gid) => {
@@ -301,7 +335,7 @@ impl KernelRuntime {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
         };
         let parent_cdt = if entry.sender_cdt_node != NO_CDT_NODE {
-            Some(CdtNodeId(entry.sender_cdt_node))
+            Some((CdtNodeId(entry.sender_cdt_node), Some(entry.sender_cdt_gen)))
         } else {
             None
         };
@@ -404,8 +438,32 @@ impl KernelRuntime {
         }
 
         let can_alloc_ring = self.domains[domain_idx].has_priv(domain_priv::RING_CREATE);
+        if reset_ring && !can_alloc_ring {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+
+        let caller_qid = self.domains[domain_idx].quota_id;
+        let ring_exists = IPC_STATE.lock().find_peer_ring(ep_id).is_some();
+        if !ring_exists && !can_alloc_ring {
+            return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+        }
+        let ring_charge = if !ring_exists {
+            let bytes = match super::state::IpcRegistry::peer_ring_alloc_bytes(requested_slot_size)
+            {
+                Ok(b) => b,
+                Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+            };
+            if let Err(e) = QUOTAS.lock().charge(caller_qid, bytes) {
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
+            bytes
+        } else {
+            0
+        };
+
         let (
             ridx,
+            created_new,
             peer_prod_pa,
             peer_cons_pa,
             slab_pa,
@@ -416,15 +474,40 @@ impl KernelRuntime {
         ) = {
             let mut ipc = IPC_STATE.lock();
             if ipc.find_peer_ring(ep_id).is_none() && !can_alloc_ring {
+                drop(ipc);
+                if ring_charge > 0 {
+                    QUOTAS.lock().refund(caller_qid, ring_charge);
+                }
                 return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
             }
-            let ridx = match ipc.get_or_create_peer_ring_sized(ep_id, requested_slot_size) {
-                Ok(i) => i,
-                Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+            let (ridx, created_new) = match ipc.get_or_create_peer_ring_sized(
+                ep_id,
+                requested_slot_size,
+                caller_qid,
+                ring_charge,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(ipc);
+                    if ring_charge > 0 {
+                        QUOTAS.lock().refund(caller_qid, ring_charge);
+                    }
+                    return Cqe::simple(sqe.user_data, e, 0);
+                }
             };
             let r = &ipc.peer_rings[ridx];
+            if (is_producer && r.producer_domain_id.is_some())
+                || (!is_producer && r.consumer_domain_id.is_some())
+            {
+                drop(ipc);
+                if ring_charge > 0 && !created_new {
+                    QUOTAS.lock().refund(caller_qid, ring_charge);
+                }
+                return Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0);
+            }
             (
                 ridx,
+                created_new,
                 r.peer_prod_pa,
                 r.peer_cons_pa,
                 r.slab_pa,
@@ -434,6 +517,9 @@ impl KernelRuntime {
                 r.db_to_producer,
             )
         };
+        if ring_charge > 0 && !created_new {
+            QUOTAS.lock().refund(caller_qid, ring_charge);
+        }
 
         let slab_pages = (slab_meta.total_bytes() as usize + PAGE_SIZE - 1) / PAGE_SIZE;
         let total_bytes = ((2 + slab_pages) as u64).saturating_mul(PAGE_SIZE as u64);
@@ -480,27 +566,45 @@ impl KernelRuntime {
             if mem.dead || mem.page_tables_freed {
                 Err(errno::ERR_REVOKED)
             } else {
-                let r: Result<(), i64> = (|| {
-                    mem.vspace.map_page(base_va, prod_pa_to_map, prod_flags)?;
-                    mem.vspace
-                        .map_page(base_va + PAGE_SIZE as u64, cons_pa_to_map, cons_flags)?;
-                    for p in 0..slab_pages {
-                        let va = base_va + ((2 + p) * PAGE_SIZE) as u64;
-                        let pa = PhysAddr(slab_pa.0 + (p * PAGE_SIZE) as u64);
-                        mem.vspace.map_page(
-                            va,
-                            pa,
-                            MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
-                        )?;
-                    }
-                    Ok(())
-                })();
-                if r.is_err() {
-                    for p in 0..(2 + slab_pages) {
-                        let _ = mem.vspace.unmap_page(base_va + (p * PAGE_SIZE) as u64);
+                let mut overlap = false;
+                for p in 0..(2 + slab_pages) {
+                    if mem
+                        .vspace
+                        .translate(base_va + (p * PAGE_SIZE) as u64)
+                        .is_some()
+                    {
+                        overlap = true;
+                        break;
                     }
                 }
-                r
+                if overlap {
+                    Err(errno::ERR_BUSY)
+                } else {
+                    let r: Result<(), i64> = (|| {
+                        mem.vspace.map_page(base_va, prod_pa_to_map, prod_flags)?;
+                        mem.vspace.map_page(
+                            base_va + PAGE_SIZE as u64,
+                            cons_pa_to_map,
+                            cons_flags,
+                        )?;
+                        for p in 0..slab_pages {
+                            let va = base_va + ((2 + p) * PAGE_SIZE) as u64;
+                            let pa = PhysAddr(slab_pa.0 + (p * PAGE_SIZE) as u64);
+                            mem.vspace.map_page(
+                                va,
+                                pa,
+                                MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+                            )?;
+                        }
+                        Ok(())
+                    })();
+                    if r.is_err() {
+                        for p in 0..(2 + slab_pages) {
+                            let _ = mem.vspace.unmap_page(base_va + (p * PAGE_SIZE) as u64);
+                        }
+                    }
+                    r
+                }
             }
         };
         if let Err(e) = map_res {
@@ -533,9 +637,17 @@ impl KernelRuntime {
             .vcores
             .get(initial_target_vcore as usize)
             .and_then(|v| v.sys_ring.clone());
+        if let Some(ref tf) = initial_target_fast {
+            tf.record_watch_idx(WATCH_IDX_PEER);
+        }
         let slab_va = base_va + (2 * PAGE_SIZE) as u64;
         {
             let mut ipc = IPC_STATE.lock();
+            ipc.peer_rings[ridx].mappings.push(PeerRingMapping {
+                domain_id: target_dom_id,
+                ring_va: base_va,
+                slab_va,
+            });
             if is_producer {
                 ipc.peer_rings[ridx].producer_domain_id = Some(target_dom_id);
                 ipc.peer_rings[ridx].producer_ring_va = base_va;
@@ -605,6 +717,9 @@ impl KernelRuntime {
                 let transitioned = self.domains[target_idx].vcores[vidx]
                     .active_bitmap()
                     .is_some_and(|bm| bm.mark_active(watch_idx as usize));
+                if let Some(sr) = self.domains[target_idx].vcores[vidx].sys_ring.as_ref() {
+                    sr.signal_wakeup(watch_idx);
+                }
                 let has_wait_any = !self.domains[target_idx].vcores[vidx]
                     .pending_wait_any
                     .is_empty();
@@ -677,6 +792,9 @@ impl KernelRuntime {
         let mut bound = false;
         if let Some(target) = ipc.doorbells.get_mut(db_id) {
             if target.target_domain_id == dom_id {
+                if let Some(ref bf) = bound_fast {
+                    bf.record_watch_idx(target.watch_idx);
+                }
                 target.target_vcore = requested_vcore as u32;
                 target.target_fast = bound_fast.clone();
                 bound = true;
@@ -701,6 +819,9 @@ impl KernelRuntime {
             if let Some(in_idx) = incoming_db {
                 if let Some(target) = ipc.doorbells.get_mut(in_idx) {
                     if target.target_domain_id == dom_id {
+                        if let Some(ref bf) = bound_fast {
+                            bf.record_watch_idx(target.watch_idx);
+                        }
                         target.target_vcore = requested_vcore as u32;
                         target.target_fast = bound_fast;
                         bound = true;
@@ -758,6 +879,9 @@ impl KernelRuntime {
             .vcores
             .get(resolved_vidx)
             .and_then(|v| v.sys_ring.clone());
+        if let Some(ref tf) = target_fast {
+            tf.record_watch_idx(watch_idx);
+        }
         let db_idx = {
             let mut ipc = IPC_STATE.lock();
             let idx = ipc.doorbells.len();

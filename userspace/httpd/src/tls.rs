@@ -165,7 +165,8 @@ impl VaultRpcBackend {
                 flags: 0,
                 cap_or_grant: ep_cap.raw(),
                 user_data: ud,
-                args: [VAULT_CLIENT_RING_VA, 0, 0, 0],
+                // role = 1 (PRODUCER): maps producer page RW, consumer page RO, slab RW.
+                args: [VAULT_CLIENT_RING_VA, 1, 0, 0],
                 ..Sqe::default()
             })
             .ok()

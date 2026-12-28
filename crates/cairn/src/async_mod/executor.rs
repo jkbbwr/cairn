@@ -244,7 +244,12 @@ impl Executor {
         wakers
     }
 
+    #[cfg(test)]
     pub(super) fn collect_wait_caps(&mut self) -> ([CapId; 3], usize, bool) {
+        self.collect_wait_caps_limit(3)
+    }
+
+    pub(super) fn collect_wait_caps_limit(&mut self, max_slots: usize) -> ([CapId; 3], usize, bool) {
         let mut unique: Vec<CapId> = Vec::new();
         for entry in self.cap_waits.values() {
             if entry.cap == CapId::INVALID {
@@ -259,14 +264,15 @@ impl Executor {
             return ([CapId::INVALID; 3], 0, false);
         }
 
+        let limit = max_slots.clamp(1, 3);
         let mut caps = [CapId::INVALID; 3];
         let total = unique.len();
         let start = self.cap_wait_cursor % total;
-        let count = total.min(3);
+        let count = total.min(limit);
         for (i, slot) in caps.iter_mut().take(count).enumerate() {
             *slot = unique[(start + i) % total];
         }
-        let has_more = total > 3;
+        let has_more = total > limit;
         if has_more {
             self.cap_wait_cursor = (start + count) % total;
         } else {
@@ -729,7 +735,10 @@ fn park_until_event() {
         has_net_wait,
         has_lifecycle_wait,
     ) = with_executor_slot(slot, |exec| {
-        let (caps, count, has_more) = exec.collect_wait_caps();
+        // Reserve 1 of the 3 `OP_WAIT_ANY` slots for `CapId::SELF_SYSTEM_RING` so cross-VCore
+        // `OP_VCORE_WAKE`, `net-svc` doorbells, and `LifecycleMailbox` wakeups are never masked
+        // even when 3 or more distinct user capabilities are awaiting concurrently.
+        let (caps, count, has_more) = exec.collect_wait_caps_limit(2);
         (
             exec.earliest_deadline(),
             caps,
@@ -777,13 +786,13 @@ fn park_until_event() {
             }
         }
 
-        // Clear edge-triggered ActiveBitmap bits on THIS VCore's dedicated ring BEFORE Dekker
-        // checking remote wakeups, ready tasks, `LifecycleMailbox`, and arming `NetReadinessPage`
-        // so any subsequent doorbell or `OP_VCORE_WAKE` transitions 0 -> 1 and wakes `OP_WAIT_ANY`
-        // instantaneously — with zero `GLOBAL_RT` contention!
+        // Drain System CQ FIRST and clear edge-triggered `ActiveBitmap` bits SECOND on THIS
+        // VCore's dedicated ring BEFORE Dekker checking remote wakeups, ready tasks,
+        // `LifecycleMailbox`, and arming `NetReadinessPage`, so a wakeup arriving between the
+        // two can never leave an `ActiveBitmap` bit latched at 1 with an empty System CQ.
         let _ = with_vcore_sys(|sys, vc| {
-            vc.drain_active_bitmap();
             let _ = sys.drain_cq(|_| {});
+            vc.drain_active_bitmap();
         });
 
         // Strict Dekker barrier: pair with the SeqCst fence in `wake_encoded()` so either we
@@ -843,6 +852,7 @@ fn park_until_event() {
         let wait_res = with_vcore_sys(|sys, vc| {
             let ud = vc.alloc_ud();
             let res = sys.wait_any(caps, timeout_ns, ud);
+            let _ = sys.drain_cq(|_| {});
             vc.drain_active_bitmap();
             res
         });
@@ -914,33 +924,160 @@ fn park_until_event() {
             return;
         }
 
-        // Re-drain remote wakes one more time before deciding whether to enter deadline sleep.
+        // Re-drain remote wakes one more time before handling a spurious self-ring wakeup.
         if drain_remote_wakes(slot) {
             return;
         }
 
-        // If `OP_WAIT_ANY` returned early on a self-ring event with no registered cap/net/lifecycle
-        // waiters and the next timer hasn't arrived yet, park via Ring-0's tickless deadline sleep.
-        // Never use `vcore_sleep_ns` while `has_net_wait` or `has_lifecycle_wait` is active, as
-        // `vcore_sleep_ns` drains ActiveBitmap without re-checking readiness/mailbox state.
+        // If `OP_WAIT_ANY` returned `Ok` early with no ready tasks/caps/net/lifecycle/timers
+        // (for instance a delayed `OP_VCORE_WAKE` for an already-polled task, or level-triggered
+        // console RX on a System-tier VCore 0), retry `OP_WAIT_ANY` once after properly draining
+        // CQ-then-ActiveBitmap. Never enter unbounded `vcore_sleep_ns(rem)` (which uses
+        // `OP_TIMER_ARM` and is deaf to `wait_cap` and `OP_VCORE_WAKE`); cap any fallback backoff
+        // to at most 1 ms and only when no user caps, net, or lifecycle waiters are active.
         if !woke_any_event
-            && !has_net_wait
-            && !has_lifecycle_wait
+            && matches!(wait_res, Some(Ok(_)))
             && with_executor_slot(slot, |exec| exec.ready_queue.is_empty())
         {
-            if let Some(deadline) = next_deadline
-                && after < deadline
+            let retry_timeout = match next_deadline {
+                Some(deadline) if after < deadline => {
+                    let rem = deadline.saturating_sub(after).max(1);
+                    if has_more_caps {
+                        rem.min(CAP_ROTATE_TIMEOUT_NS)
+                    } else {
+                        rem
+                    }
+                }
+                Some(_) => return,
+                None => {
+                    if has_more_caps {
+                        CAP_ROTATE_TIMEOUT_NS
+                    } else {
+                        DEFAULT_PARK_TIMEOUT_NS
+                    }
+                }
+            };
+
+            let _ = with_vcore_sys(|sys, vc| {
+                let _ = sys.drain_cq(|_| {});
+                vc.drain_active_bitmap();
+            });
+            fence(Ordering::SeqCst);
+            if drain_remote_wakes(slot)
+                || with_executor_slot(slot, |exec| !exec.ready_queue.is_empty())
             {
-                let rem = deadline.saturating_sub(after);
-                vcore_sleep_ns(rem);
-                let now2 = current_time_ns();
-                let expired2 =
-                    with_executor_slot(slot, |exec| exec.take_expired_timer_wakers(now2));
+                return;
+            }
+            if let Some(mb) = active_mb
+                && mb.has_pending()
+            {
+                let ready_lc =
+                    with_executor_slot(slot, |exec| exec.take_ready_lifecycle_wakers(mb));
+                if !ready_lc.is_empty() {
+                    for w in ready_lc {
+                        w.wake();
+                    }
+                    return;
+                }
+            }
+            if let Some(page) = armed_net_page {
+                page.arm_wait();
+                let check_now = current_time_ns();
+                let ready =
+                    with_executor_slot(slot, |exec| exec.take_ready_net_wakers(page, check_now));
+                if !ready.is_empty() {
+                    page.disarm_wait();
+                    for w in ready {
+                        w.wake();
+                    }
+                    return;
+                }
+            }
+
+            let retry_res = with_vcore_sys(|sys, vc| {
+                let ud = vc.alloc_ud();
+                let res = sys.wait_any(caps, retry_timeout, ud);
+                let _ = sys.drain_cq(|_| {});
+                vc.drain_active_bitmap();
+                res
+            });
+
+            let mut retry_woke = drain_remote_wakes(slot);
+            if let Some(mb) = active_mb
+                && mb.has_pending()
+            {
+                let ready_lc =
+                    with_executor_slot(slot, |exec| exec.take_ready_lifecycle_wakers(mb));
+                if !ready_lc.is_empty() {
+                    retry_woke = true;
+                    for w in ready_lc {
+                        w.wake();
+                    }
+                }
+            }
+            if let Some(page) = armed_net_page {
+                page.disarm_wait();
+                let wake_now = current_time_ns();
+                let ready =
+                    with_executor_slot(slot, |exec| exec.take_ready_net_wakers(page, wake_now));
+                if !ready.is_empty() {
+                    retry_woke = true;
+                    for w in ready {
+                        w.wake();
+                    }
+                }
+            }
+            if let Some(Ok(mask)) = retry_res {
+                let mut wakers = Vec::new();
+                with_executor_slot(slot, |exec| {
+                    for (i, &cap) in caps.iter().take(cap_count).enumerate() {
+                        if (mask & (1u32 << i)) != 0 && cap != CapId::INVALID {
+                            wakers.extend(exec.complete_cap_waits_for(cap, Ok(())));
+                        }
+                    }
+                });
+                if !wakers.is_empty() {
+                    retry_woke = true;
+                    for w in wakers {
+                        w.wake();
+                    }
+                }
+            }
+
+            let after2 = current_time_ns();
+            let expired2 =
+                with_executor_slot(slot, |exec| exec.take_expired_timer_wakers(after2));
+            if !expired2.is_empty() {
                 for w in expired2 {
                     w.wake();
                 }
-            } else if user_cap_count == 0 {
-                vcore_sleep_ns(1_000_000);
+                return;
+            }
+
+            if !retry_woke
+                && matches!(retry_res, Some(Ok(_)))
+                && user_cap_count == 0
+                && !has_net_wait
+                && !has_lifecycle_wait
+                && !drain_remote_wakes(slot)
+                && with_executor_slot(slot, |exec| exec.ready_queue.is_empty())
+            {
+                let backoff = match next_deadline {
+                    Some(deadline) if after2 < deadline => {
+                        deadline.saturating_sub(after2).min(CAP_ROTATE_TIMEOUT_NS)
+                    }
+                    Some(_) => 0,
+                    None => CAP_ROTATE_TIMEOUT_NS,
+                };
+                if backoff > 0 {
+                    vcore_sleep_ns(backoff);
+                    let now3 = current_time_ns();
+                    let expired3 =
+                        with_executor_slot(slot, |exec| exec.take_expired_timer_wakers(now3));
+                    for w in expired3 {
+                        w.wake();
+                    }
+                }
             }
         }
         return;

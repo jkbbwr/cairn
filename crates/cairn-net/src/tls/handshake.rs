@@ -529,7 +529,7 @@ impl Tls13Client {
 
             match self.state {
                 TlsState::AwaitingServerHello => {
-                    if msg_type != HS_SERVER_HELLO {
+                    if msg_type != HS_SERVER_HELLO || !self.rx_hs_buf.is_empty() {
                         return Err(TlsError::UnexpectedMessage);
                     }
                     self.process_server_hello(&msg)?;
@@ -652,8 +652,19 @@ impl Tls13Client {
                         return Err(TlsError::UnexpectedMessage);
                     }
                     self.rx_hs_buf.extend_from_slice(&record[5..]);
-                    if let Some(fin) = self.drain_handshake_messages()? {
-                        return Ok(Some(fin));
+                    if self.rx_hs_buf.len() >= 4 {
+                        let msg_type = self.rx_hs_buf[0];
+                        let msg_len = ((self.rx_hs_buf[1] as usize) << 16)
+                            | ((self.rx_hs_buf[2] as usize) << 8)
+                            | (self.rx_hs_buf[3] as usize);
+                        let total = 4 + msg_len;
+                        if self.rx_hs_buf.len() >= total {
+                            if msg_type != HS_SERVER_HELLO || self.rx_hs_buf.len() > total {
+                                return Err(TlsError::UnexpectedMessage);
+                            }
+                            let sh_msg: Vec<u8> = self.rx_hs_buf.drain(..total).collect();
+                            self.process_server_hello(&sh_msg)?;
+                        }
                     }
                 }
                 CONTENT_APPLICATION_DATA => {

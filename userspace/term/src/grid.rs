@@ -145,6 +145,9 @@ pub struct TermGrid {
     saved_cursor: (usize, usize),
     cursor_visible: bool,
     prev_cursor_row: usize,
+    prev_cursor_col: usize,
+    prev_cursor_visible: bool,
+    prev_scroll_offset: usize,
     cur_fg: u32,
     cur_bg: u32,
     bold: bool,
@@ -176,6 +179,9 @@ impl TermGrid {
             saved_cursor: (0, 0),
             cursor_visible: true,
             prev_cursor_row: 0,
+            prev_cursor_col: 0,
+            prev_cursor_visible: true,
+            prev_scroll_offset: 0,
             cur_fg: DEFAULT_FG,
             cur_bg: DEFAULT_BG,
             bold: false,
@@ -238,6 +244,9 @@ impl TermGrid {
             self.saved_cursor.1.min(new_rows - 1),
         );
         self.prev_cursor_row = self.cursor_row;
+        self.prev_cursor_col = self.cursor_col;
+        self.prev_cursor_visible = self.cursor_visible;
+        self.prev_scroll_offset = self.scroll_offset;
         self.dirty_rows = vec![true; new_rows];
         true
     }
@@ -287,7 +296,6 @@ impl TermGrid {
     }
 
     /// Takes and clears any queued terminal query replies (such as DSR `6n` `\x1b[row;colR`).
-    #[allow(dead_code)]
     pub fn take_responses(&mut self) -> Vec<u8> {
         core::mem::take(&mut self.responses)
     }
@@ -661,8 +669,11 @@ impl TermGrid {
             'n' => {
                 // DSR: Device Status Report (`6n` -> cursor position report `\x1b[row;colR`)
                 if params.first().copied() == Some(6) {
+                    const MAX_RESPONSE_BYTES: usize = 256;
                     let reply = format!("\x1b[{};{}R", self.cursor_row + 1, self.cursor_col + 1);
-                    self.responses.extend_from_slice(reply.as_bytes());
+                    if self.responses.len().saturating_add(reply.len()) <= MAX_RESPONSE_BYTES {
+                        self.responses.extend_from_slice(reply.as_bytes());
+                    }
                 }
             }
             'm' => self.dispatch_sgr(params),
@@ -798,11 +809,17 @@ impl TermGrid {
     /// returning the minimal [`DirtyRect`] covering modified pixels.
     pub fn render_to_canvas(&mut self, canvas: &mut Canvas<'_>) -> Option<DirtyRect> {
         canvas.clear_dirty();
-        if self.prev_cursor_row < self.rows && self.prev_cursor_row != self.cursor_row {
-            self.dirty_rows[self.prev_cursor_row] = true;
-        }
-        if self.cursor_row < self.rows {
-            self.dirty_rows[self.cursor_row] = true;
+        let cursor_changed = self.prev_cursor_row != self.cursor_row
+            || self.prev_cursor_col != self.cursor_col
+            || self.prev_cursor_visible != self.cursor_visible
+            || self.prev_scroll_offset != self.scroll_offset;
+        if cursor_changed {
+            if self.prev_cursor_row < self.rows {
+                self.dirty_rows[self.prev_cursor_row] = true;
+            }
+            if self.cursor_row < self.rows {
+                self.dirty_rows[self.cursor_row] = true;
+            }
         }
 
         let all_dirty = self.dirty_rows.iter().all(|&d| d);
@@ -844,6 +861,9 @@ impl TermGrid {
         }
 
         self.prev_cursor_row = self.cursor_row;
+        self.prev_cursor_col = self.cursor_col;
+        self.prev_cursor_visible = self.cursor_visible;
+        self.prev_scroll_offset = self.scroll_offset;
         canvas.take_dirty_rect()
     }
 }

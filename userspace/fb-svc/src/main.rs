@@ -500,11 +500,12 @@ impl FbState {
         if !self.frame_dirty {
             return Ok(());
         }
-        self.frame_dirty = false;
         let Some(be) = self.backend.as_mut() else {
+            self.frame_dirty = false;
             return Ok(());
         };
         be.present()?;
+        self.frame_dirty = false;
         self.flushes = self.flushes.saturating_add(1);
         Ok(())
     }
@@ -620,6 +621,9 @@ impl FbState {
         }
 
         if redraw_all || redraw_chrome || cursor_moved {
+            if redraw_all {
+                self.compositor.validate_surfaces_mem(sys, &mut self.next_ud);
+            }
             if let Some(be) = self.backend.as_mut() {
                 let label = be.label();
                 {
@@ -709,6 +713,7 @@ fn detach_client_slot(
             .compositor
             .destroy_client_surfaces(sys, &mut st.next_ud, slot, info.width, info.height)
         {
+            st.compositor.validate_surfaces_mem(sys, &mut st.next_ud);
             let label = be.label();
             {
                 let mut canvas = be.canvas_mut();
@@ -744,6 +749,13 @@ fn prepare_fb_sqe(sqe: &Sqe, slab: &SlabView, inflight: &mut InflightSlotSet) ->
         | fb_op::SHOW_TOPPLE
         | fb_op::SURFACE_SET_TITLE => {
             RpcServer::acquire_slab_range(slab, inflight, sqe, false)
+        }
+        fb_op::SPAWN_APP => {
+            if sqe.args[0] as u32 == fb_spawn_app::BY_NAME {
+                RpcServer::acquire_slab_range(slab, inflight, sqe, false)
+            } else {
+                errno::OK
+            }
         }
         _ => errno::OK,
     }
@@ -915,16 +927,22 @@ fn dispatch_sqe(
         }
 
         fb_op::FLUSH => {
-            st.frame_dirty = false;
             let result = match st.backend.as_mut() {
                 Some(be) => match be.present() {
                     Ok(()) => {
+                        st.frame_dirty = false;
                         st.flushes = st.flushes.saturating_add(1);
                         errno::OK
                     }
-                    Err(e) => e,
+                    Err(e) => {
+                        st.frame_dirty = true;
+                        e
+                    }
                 },
-                None => errno::ERR_INVAL,
+                None => {
+                    st.frame_dirty = false;
+                    errno::ERR_INVAL
+                }
             };
             Cqe::simple(sqe.user_data, result, 0)
         }
@@ -961,6 +979,7 @@ fn dispatch_sqe(
                                     info.height,
                                 ) {
                                     Ok(sid) => {
+                                        st.compositor.validate_surfaces_mem(sys, &mut st.next_ud);
                                         let label = be.label();
                                         {
                                             let mut canvas = be.canvas_mut();
@@ -1016,29 +1035,37 @@ fn dispatch_sqe(
             let surface_id = sqe.args[0] as u32;
             let (dx, dy) = unpack_u32_pair(sqe.args[1]);
             let (dw, dh) = unpack_u32_pair(sqe.args[2]);
-            let res = match st.backend.as_mut() {
-                Some(be) => {
-                    let blit_res = {
-                        let mut canvas = be.canvas_mut();
-                        st.compositor.present_surface_dirty_for_client(
-                            &mut canvas,
-                            owner,
-                            surface_id,
-                            dx,
-                            dy,
-                            dw,
-                            dh,
-                        )
-                    };
-                    match blit_res {
-                        Ok(()) => {
-                            st.mark_frame_dirty();
-                            errno::OK
+            let res = match st.compositor.validate_surface_mem_for_client(
+                sys,
+                &mut st.next_ud,
+                owner,
+                surface_id,
+            ) {
+                Err(e) => e,
+                Ok(()) => match st.backend.as_mut() {
+                    Some(be) => {
+                        let blit_res = {
+                            let mut canvas = be.canvas_mut();
+                            st.compositor.present_surface_dirty_for_client(
+                                &mut canvas,
+                                owner,
+                                surface_id,
+                                dx,
+                                dy,
+                                dw,
+                                dh,
+                            )
+                        };
+                        match blit_res {
+                            Ok(()) => {
+                                st.mark_frame_dirty();
+                                errno::OK
+                            }
+                            Err(e) => e,
                         }
-                        Err(e) => e,
                     }
-                }
-                None => errno::ERR_INVAL,
+                    None => errno::ERR_INVAL,
+                },
             };
             Cqe::simple(sqe.user_data, res, 0)
         }
@@ -1114,6 +1141,7 @@ fn dispatch_sqe(
                         info.height,
                     ) {
                         Ok(_) => {
+                            st.compositor.validate_surfaces_mem(sys, &mut st.next_ud);
                             let label = be.label();
                             {
                                 let mut canvas = be.canvas_mut();
@@ -1170,9 +1198,7 @@ fn dispatch_sqe(
 
         fb_op::SET_FOCUS => {
             let surface_id = sqe.args[0] as u32;
-            let res = if !origin.is_supervisor()
-                && st.compositor.check_surface_owner(owner, surface_id).is_err()
-            {
+            let res = if !origin.is_supervisor() {
                 errno::ERR_PERM
             } else {
                 match st.backend.as_mut() {
@@ -1180,10 +1206,14 @@ fn dispatch_sqe(
                         let info = be.info();
                         match st.compositor.set_focus(surface_id, info.width, info.height) {
                             Ok(ws_changed) => {
+                                let need_full = ws_changed || st.compositor.is_monocle();
+                                if need_full {
+                                    st.compositor.validate_surfaces_mem(sys, &mut st.next_ud);
+                                }
                                 let label = be.label();
                                 {
                                     let mut canvas = be.canvas_mut();
-                                    if ws_changed || st.compositor.is_monocle() {
+                                    if need_full {
                                         st.compositor.retile(info.width, info.height);
                                         st.compositor.redraw_all(&mut canvas, label);
                                     } else {
@@ -1305,6 +1335,7 @@ fn dispatch_sqe(
                     let open = st
                         .compositor
                         .set_dashboard_mode(mode, info.width, info.height);
+                    st.compositor.validate_surfaces_mem(sys, &mut st.next_ud);
                     let label = be.label();
                     {
                         let mut canvas = be.canvas_mut();
@@ -1382,21 +1413,22 @@ fn dispatch_sqe(
         }
 
         fb_op::SPAWN_APP => {
-            let res = if st.compositor.sak_active() {
+            let app_kind = sqe.args[0] as u32;
+            let is_by_name = app_kind == fb_spawn_app::BY_NAME;
+            let res = if !origin.is_supervisor() || st.compositor.sak_active() {
                 errno::ERR_PERM
-            } else {
-                let app_kind = sqe.args[0] as u32;
-                if app_kind == fb_spawn_app::BY_NAME {
-                    let req_len = (sqe.args[1] as usize).min(48);
-                    let mut buf = [0u8; 48];
-                    if req_len > 0
-                        && srv.slab().read_into(
-                            sqe.slot_idx,
-                            sqe.slab_offset,
-                            &mut buf[..req_len],
-                        )
+            } else if is_by_name {
+                if err != errno::OK {
+                    err
+                } else {
+                    let req_len = (sqe.len as usize).min(sqe.args[1] as usize).min(48);
+                    if req_len == 0 {
+                        errno::ERR_INVAL
+                    } else if let Some(src) =
+                        srv.slab()
+                            .slot_slice(sqe.slot_idx, sqe.slab_offset, req_len as u32)
                     {
-                        if let Ok(name) = core::str::from_utf8(&buf[..req_len]) {
+                        if let Ok(name) = core::str::from_utf8(src) {
                             let trimmed = name.trim();
                             match st.queue_spawn_named(String::from(trimmed)) {
                                 Ok(()) => errno::OK,
@@ -1408,14 +1440,29 @@ fn dispatch_sqe(
                     } else {
                         errno::ERR_INVAL
                     }
-                } else {
-                    match st.queue_spawn_app(app_kind) {
-                        Ok(()) => errno::OK,
-                        Err(e) => e,
-                    }
+                }
+            } else {
+                match st.queue_spawn_app(app_kind) {
+                    Ok(()) => errno::OK,
+                    Err(e) => e,
                 }
             };
-            Cqe::simple(sqe.user_data, res, 0)
+            if is_by_name {
+                if err == errno::OK {
+                    let _ = srv.release_slot(sqe.slot_idx);
+                }
+                Cqe::slab(
+                    sqe.user_data,
+                    res,
+                    0,
+                    sqe.slab_slot,
+                    sqe.slab_gen,
+                    sqe.slot_idx,
+                    0,
+                )
+            } else {
+                Cqe::simple(sqe.user_data, res, 0)
+            }
         }
 
         fb_op::PUBLISH_LAUNCHER => {
@@ -2088,12 +2135,29 @@ mod tests {
             assert_eq!(act, ServerAction::Reply(Cqe::simple(1, errno::ERR_PERM, 0)));
         }
 
-        // Client requests SPAWN_APP(MONITOR) and SPAWN_APP(CLOCK) -> supervisor pops them via POLL_SPAWN_REQ.
-        let sp = dispatch_sqe(
+        // Non-supervisor clients cannot invoke SPAWN_APP (prevents arbitrary binary / System-tier escalation).
+        let sp_denied = dispatch_sqe(
             &mut st,
             None,
             &mut srv,
             user_client,
+            &mut sys,
+            Sqe {
+                opcode: fb_op::SPAWN_APP,
+                user_data: 20,
+                args: [fb_spawn_app::MONITOR as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+            errno::OK,
+        );
+        assert_eq!(sp_denied, ServerAction::Reply(Cqe::simple(20, errno::ERR_PERM, 0)));
+
+        // Supervisor requests SPAWN_APP(MONITOR) and SPAWN_APP(CLOCK) -> supervisor pops them via POLL_SPAWN_REQ.
+        let sp = dispatch_sqe(
+            &mut st,
+            None,
+            &mut srv,
+            ClientOrigin::Supervisor,
             &mut sys,
             Sqe {
                 opcode: fb_op::SPAWN_APP,
@@ -2109,7 +2173,7 @@ mod tests {
             &mut st,
             None,
             &mut srv,
-            user_client,
+            ClientOrigin::Supervisor,
             &mut sys,
             Sqe {
                 opcode: fb_op::SPAWN_APP,

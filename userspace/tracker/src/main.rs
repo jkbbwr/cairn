@@ -910,8 +910,9 @@ fn main() -> Result<()> {
             }
             prev_audible = audible;
             if audible {
-                // Pre-fill one 16 ms slice immediately on play/note trigger so DMA starts crisp.
-                next_audio_ns = now;
+                // Pre-fill two 16 ms slices (32 ms) immediately on play/note trigger so the
+                // pump keeps a 16 ms cushion ahead of HDA DMA consumption.
+                next_audio_ns = now.saturating_sub(AUDIO_PUMP_NS);
             }
         }
         if audible {
@@ -966,12 +967,14 @@ fn main() -> Result<()> {
         }
 
         // 4. Park cleanly until next audio pump or input poll (zero busy-spinning!).
-        let sleep_ns = if state.engine.is_audible() {
-            next_audio_ns.saturating_sub(time::now_ns()).clamp(2_000_000, AUDIO_PUMP_NS)
+        if state.engine.is_audible() {
+            let sleep_ns = next_audio_ns.saturating_sub(time::now_ns()).min(AUDIO_PUMP_NS);
+            if sleep_ns > 0 {
+                win.wait_timeout_ns(sleep_ns);
+            }
         } else {
-            IDLE_WAIT_NS
-        };
-        win.wait_timeout_ns(sleep_ns);
+            win.wait_timeout_ns(IDLE_WAIT_NS);
+        }
     }
 
     // Clean teardown

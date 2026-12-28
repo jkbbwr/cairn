@@ -459,12 +459,16 @@ impl<'a> Canvas<'a> {
         dirty: &'a mut Option<DirtyRect>,
     ) -> Self {
         let (eff_w, eff_h, eff_stride) = Self::clamp_dims(width, height, stride, pixels.len());
+        let mut tracker = DirtyTracker::new();
+        if let Some(prev) = *dirty {
+            tracker.record(prev);
+        }
         Self {
             width: eff_w,
             height: eff_h,
             stride: eff_stride,
             pixels,
-            dirty: DirtyStorage::SharedUnion(dirty, DirtyTracker::new()),
+            dirty: DirtyStorage::SharedUnion(dirty, tracker),
         }
     }
 

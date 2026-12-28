@@ -8,6 +8,7 @@ use cairn_sh::ShellHost;
 use cairn_test::{Cqe, SlabView, Sqe, errno};
 
 use super::InitShellHost;
+use super::storage_ops::is_forbidden_user_store_tag;
 
 /// Maximum byte length serviced for chunked `sh_op::FS_CAT` / `sh_op::STORE_GET` reads.
 const MAX_SH_RPC_READ_BYTES: usize = 2 * 1024 * 1024;
@@ -326,10 +327,29 @@ impl InitShellHost {
                             }
                         }
                         match (ok, r.read_bytes16()) {
-                            (true, Some(data)) => match self.store_put(name, &tags, data) {
-                                Ok(id) => Cqe::simple(sqe.user_data, id as i64, 0),
-                                Err(e) => Cqe::simple(sqe.user_data, e, 0),
-                            },
+                            (true, Some(data)) => {
+                                let denied = !is_admin
+                                    && (self.is_system_owned_store_object(name)
+                                        || tags.iter().any(|&(k, v)| {
+                                            is_forbidden_user_store_tag(k, Some(v), false)
+                                        }));
+                                if denied {
+                                    self.record_audit_event(
+                                        cairn_svc::log_svc::AuditKind::CapDenied,
+                                        "sh",
+                                        "User sh attempted privileged STORE_PUT",
+                                    );
+                                    Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+                                } else {
+                                    if !is_admin && !tags.iter().any(|&(k, _)| k == "owner") {
+                                        tags.push(("owner", "user"));
+                                    }
+                                    match self.store_put(name, &tags, data) {
+                                        Ok(id) => Cqe::simple(sqe.user_data, id as i64, 0),
+                                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                                    }
+                                }
+                            }
                             _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
                         }
                     }
@@ -340,7 +360,18 @@ impl InitShellHost {
             sh_op::STORE_APPEND => {
                 let mut r = WireReader::new(&req_bytes);
                 let res = match (r.read_str16(), r.read_bytes16()) {
-                    (Some(n), Some(d)) => self.store_append(n, d).err().unwrap_or(errno::OK),
+                    (Some(n), Some(d)) => {
+                        if !is_admin && self.is_system_owned_store_object(n) {
+                            self.record_audit_event(
+                                cairn_svc::log_svc::AuditKind::CapDenied,
+                                "sh",
+                                "User sh attempted STORE_APPEND on system object",
+                            );
+                            errno::ERR_PERM
+                        } else {
+                            self.store_append(n, d).err().unwrap_or(errno::OK)
+                        }
+                    }
                     _ => errno::ERR_INVAL,
                 };
                 (Cqe::simple(sqe.user_data, res, 0), false)
@@ -393,6 +424,19 @@ impl InitShellHost {
                         }
                         if !ok {
                             Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                        } else if !is_admin
+                            && (self.is_system_owned_store_object(name)
+                                || add
+                                    .iter()
+                                    .any(|&(k, v)| is_forbidden_user_store_tag(k, Some(v), false))
+                                || rem.iter().any(|&(k, _)| k == "owner"))
+                        {
+                            self.record_audit_event(
+                                cairn_svc::log_svc::AuditKind::CapDenied,
+                                "sh",
+                                "User sh attempted privileged STORE_TAG_EDIT",
+                            );
+                            Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
                         } else {
                             match self.store_tag_edit(name, &add, &rem) {
                                 Ok(updated) => {
@@ -418,7 +462,18 @@ impl InitShellHost {
             sh_op::STORE_SEAL => {
                 let mut r = WireReader::new(&req_bytes);
                 let res = match r.read_str16() {
-                    Some(n) => self.store_seal(n).err().unwrap_or(errno::OK),
+                    Some(n) => {
+                        if !is_admin && self.is_system_owned_store_object(n) {
+                            self.record_audit_event(
+                                cairn_svc::log_svc::AuditKind::CapDenied,
+                                "sh",
+                                "User sh attempted STORE_SEAL on system object",
+                            );
+                            errno::ERR_PERM
+                        } else {
+                            self.store_seal(n).err().unwrap_or(errno::OK)
+                        }
+                    }
                     None => errno::ERR_INVAL,
                 };
                 (Cqe::simple(sqe.user_data, res, 0), false)
@@ -426,7 +481,18 @@ impl InitShellHost {
             sh_op::STORE_DELETE => {
                 let mut r = WireReader::new(&req_bytes);
                 let res = match r.read_str16() {
-                    Some(n) => self.store_delete(n).err().unwrap_or(errno::OK),
+                    Some(n) => {
+                        if !is_admin && self.is_system_owned_store_object(n) {
+                            self.record_audit_event(
+                                cairn_svc::log_svc::AuditKind::CapDenied,
+                                "sh",
+                                "User sh attempted STORE_DELETE on system object",
+                            );
+                            errno::ERR_PERM
+                        } else {
+                            self.store_delete(n).err().unwrap_or(errno::OK)
+                        }
+                    }
                     None => errno::ERR_INVAL,
                 };
                 (Cqe::simple(sqe.user_data, res, 0), false)
@@ -465,12 +531,21 @@ impl InitShellHost {
                 (cqe, false)
             }
             sh_op::STORE_ROLLBACK => {
-                let mut r = WireReader::new(&req_bytes);
-                let res = match r.read_str16() {
-                    Some(n) => self.store_rollback(n).err().unwrap_or(errno::OK),
-                    None => errno::ERR_INVAL,
-                };
-                (Cqe::simple(sqe.user_data, res, 0), false)
+                if !is_admin {
+                    self.record_audit_event(
+                        cairn_svc::log_svc::AuditKind::CapDenied,
+                        "sh",
+                        "User sh attempted Admin-gated STORE_ROLLBACK",
+                    );
+                    (Cqe::simple(sqe.user_data, errno::ERR_PERM, 0), false)
+                } else {
+                    let mut r = WireReader::new(&req_bytes);
+                    let res = match r.read_str16() {
+                        Some(n) => self.store_rollback(n).err().unwrap_or(errno::OK),
+                        None => errno::ERR_INVAL,
+                    };
+                    (Cqe::simple(sqe.user_data, res, 0), false)
+                }
             }
             sh_op::NET_INFO => {
                 let cqe = match self.net_info() {
@@ -573,7 +648,25 @@ impl InitShellHost {
                             Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
                         } else {
                             let mut cap_buf = String::new();
-                            let exec_res = if capture {
+                            let exec_res = if is_admin {
+                                if capture {
+                                    self.exec_program_inner(
+                                        name,
+                                        &arg_strs,
+                                        &env_pairs,
+                                        Some(&mut cap_buf),
+                                        true,
+                                    )
+                                } else {
+                                    self.exec_program_inner(
+                                        name,
+                                        &arg_strs,
+                                        &env_pairs,
+                                        None,
+                                        true,
+                                    )
+                                }
+                            } else if capture {
                                 self.exec_user_only_program(
                                     name,
                                     &arg_strs,

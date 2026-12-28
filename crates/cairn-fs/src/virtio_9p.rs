@@ -168,6 +168,12 @@ impl Qid {
     pub const fn is_dir(&self) -> bool {
         (self.qtype & QTDIR) != 0
     }
+
+    /// Returns `true` if this Qid refers to a symbolic link (`QTSYMLINK`).
+    #[inline]
+    pub const fn is_symlink(&self) -> bool {
+        (self.qtype & QTSYMLINK) != 0
+    }
 }
 
 /// File/directory attributes returned by `Rgetattr` and [`NinePFs::stat`].
@@ -1091,6 +1097,11 @@ const ROOT_FID: u32 = 1;
 /// Conservative 9P header overhead reserve when computing chunk sizes from `msize`.
 const P9_IO_HDR_OVERHEAD: u32 = 24;
 
+/// Maximum `Treaddir` pagination RPCs per `list_dir` call (guards against runaway servers).
+const P9_MAX_READDIR_PAGES: usize = 4096;
+/// Maximum directory entries accumulated per `list_dir` call.
+const P9_MAX_READDIR_ENTRIES: usize = 65_536;
+
 /// High-level `9P2000.L` filesystem client with automatic FID management & `clunk` cleanup.
 pub struct NinePFs<T: NinePTransport> {
     transport: T,
@@ -1251,10 +1262,18 @@ impl<T: NinePTransport> NinePFs<T> {
 
     /// Walks from `ROOT_FID` through `components`, returning `(new_fid, final_qid)`.
     ///
-    /// Automatically splits paths deeper than [`P9_MAXWELEM`] into multiple `Twalk` RPCs
-    /// and clunks any intermediate FIDs on error.
-    fn walk_components(&mut self, components: &[String]) -> Result<(u32, Qid), i64> {
+    /// Automatically splits paths deeper than [`P9_MAXWELEM`] into multiple `Twalk` RPCs,
+    /// rejects any symlink component (`QTSYMLINK`) unless `allow_final_symlink` is true for
+    /// the final path component, and clunks any intermediate FIDs on error.
+    fn walk_components_checked(
+        &mut self,
+        components: &[String],
+        allow_final_symlink: bool,
+    ) -> Result<(u32, Qid), i64> {
         if components.is_empty() {
+            if !allow_final_symlink && self.root_qid.is_symlink() {
+                return Err(errno::ERR_PERM);
+            }
             let newfid = self.alloc_fid();
             match self.rpc(TMessage::Walk {
                 fid: ROOT_FID,
@@ -1271,6 +1290,7 @@ impl<T: NinePTransport> NinePFs<T> {
             let mut cur_fid = ROOT_FID;
             let mut cur_qid = self.root_qid;
             let mut owned_cur = false;
+            let mut walked_so_far = 0usize;
 
             for chunk in components.chunks(P9_MAXWELEM) {
                 let next_fid = self.alloc_fid();
@@ -1289,6 +1309,14 @@ impl<T: NinePTransport> NinePFs<T> {
                             // nwqid < nwname (except nwname == 0).
                             return Err(errno::ERR_INVAL);
                         }
+                        for (i, qid) in wqids.iter().enumerate() {
+                            let is_final = walked_so_far + i + 1 == components.len();
+                            if qid.is_symlink() && (!is_final || !allow_final_symlink) {
+                                self.clunk_best_effort(next_fid);
+                                return Err(errno::ERR_PERM);
+                            }
+                        }
+                        walked_so_far += chunk.len();
                         cur_qid = *wqids.last().unwrap_or(&cur_qid);
                         cur_fid = next_fid;
                         owned_cur = true;
@@ -1323,21 +1351,30 @@ impl<T: NinePTransport> NinePFs<T> {
     /// Lists entries in the directory at `path` (excluding `.` and `..`).
     pub fn list_dir(&mut self, path: &str) -> Result<Vec<NinePDirEntry>, i64> {
         let parts = Self::split_path(path)?;
-        let (fid, _) = self.walk_components(&parts)?;
+        let (fid, _) = self.walk_components_checked(&parts, false)?;
         let res = (|| {
             match self.rpc(TMessage::Lopen {
                 fid,
                 flags: P9_O_RDONLY | P9_O_DIRECTORY,
             })? {
-                RMessage::Lopen { .. } => {}
+                RMessage::Lopen { qid, .. } => {
+                    if qid.is_symlink() {
+                        return Err(errno::ERR_PERM);
+                    }
+                }
                 _ => return Err(errno::ERR_INVAL),
             }
 
             let count = self.msize.saturating_sub(P9_IO_HDR_OVERHEAD).max(64);
             let mut offset = 0u64;
             let mut out = Vec::new();
+            let mut pages = 0usize;
 
             loop {
+                if pages >= P9_MAX_READDIR_PAGES {
+                    return Err(errno::ERR_OVERFLOW);
+                }
+                pages += 1;
                 match self.rpc(TMessage::Readdir { fid, offset, count })? {
                     RMessage::Readdir { entries } => {
                         if entries.is_empty() {
@@ -1345,13 +1382,16 @@ impl<T: NinePTransport> NinePFs<T> {
                         }
                         let mut last_off = offset;
                         for entry in entries {
+                            if entry.offset <= last_off {
+                                return Err(errno::ERR_INVAL);
+                            }
                             last_off = entry.offset;
                             if entry.name != "." && entry.name != ".." {
+                                if out.len() >= P9_MAX_READDIR_ENTRIES {
+                                    return Err(errno::ERR_OVERFLOW);
+                                }
                                 out.push(entry);
                             }
-                        }
-                        if last_off == offset {
-                            break;
                         }
                         offset = last_off;
                     }
@@ -1367,7 +1407,7 @@ impl<T: NinePTransport> NinePFs<T> {
     /// Returns file/directory attributes for `path` via `Tgetattr`.
     pub fn stat(&mut self, path: &str) -> Result<NinePStat, i64> {
         let parts = Self::split_path(path)?;
-        let (fid, _) = self.walk_components(&parts)?;
+        let (fid, _) = self.walk_components_checked(&parts, true)?;
         let res = match self.rpc(TMessage::Getattr {
             fid,
             request_mask: P9_GETATTR_BASIC,
@@ -1383,7 +1423,7 @@ impl<T: NinePTransport> NinePFs<T> {
     /// Reads the entire contents of the regular file at `path`.
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>, i64> {
         let parts = Self::split_path(path)?;
-        let (fid, qid) = self.walk_components(&parts)?;
+        let (fid, qid) = self.walk_components_checked(&parts, false)?;
         let res = (|| {
             if qid.is_dir() {
                 return Err(errno::ERR_INVAL);
@@ -1392,7 +1432,12 @@ impl<T: NinePTransport> NinePFs<T> {
                 fid,
                 flags: P9_O_RDONLY,
             })? {
-                RMessage::Lopen { iounit, .. } => self.effective_iounit(iounit),
+                RMessage::Lopen { qid: opened_qid, iounit } => {
+                    if opened_qid.is_symlink() {
+                        return Err(errno::ERR_PERM);
+                    }
+                    self.effective_iounit(iounit)
+                }
                 _ => return Err(errno::ERR_INVAL),
             };
 
@@ -1428,7 +1473,8 @@ impl<T: NinePTransport> NinePFs<T> {
         let (name, parent) = parts.split_last().ok_or(errno::ERR_INVAL)?;
 
         // If target already exists, open & truncate it; otherwise walk parent and Tlcreate.
-        let (fid, iounit) = match self.walk_components(&parts) {
+        // Never fall through to Tlcreate if a symlink traversal was rejected with ERR_PERM.
+        let (fid, iounit) = match self.walk_components_checked(&parts, false) {
             Ok((existing_fid, qid)) => {
                 if qid.is_dir() {
                     self.clunk_best_effort(existing_fid);
@@ -1438,7 +1484,11 @@ impl<T: NinePTransport> NinePFs<T> {
                     fid: existing_fid,
                     flags: P9_O_WRONLY | P9_O_TRUNC,
                 }) {
-                    Ok(RMessage::Lopen { iounit, .. }) => {
+                    Ok(RMessage::Lopen { qid: opened_qid, iounit }) => {
+                        if opened_qid.is_symlink() {
+                            self.clunk_best_effort(existing_fid);
+                            return Err(errno::ERR_PERM);
+                        }
                         (existing_fid, self.effective_iounit(iounit))
                     }
                     Ok(_) => {
@@ -1451,8 +1501,9 @@ impl<T: NinePTransport> NinePFs<T> {
                     }
                 }
             }
+            Err(errno::ERR_PERM) => return Err(errno::ERR_PERM),
             Err(_) => {
-                let (dir_fid, _) = self.walk_components(parent)?;
+                let (dir_fid, _) = self.walk_components_checked(parent, false)?;
                 // Per 9P2000.L, Tlcreate transforms `dir_fid` into the opened file FID on success.
                 match self.rpc(TMessage::Lcreate {
                     fid: dir_fid,
@@ -1481,6 +1532,7 @@ impl<T: NinePTransport> NinePFs<T> {
             let mut offset = 0usize;
             while offset < data.len() {
                 let end = (offset + chunk_cap).min(data.len());
+                let chunk_len = end - offset;
                 let slice = data[offset..end].to_vec();
                 match self.rpc(TMessage::Write {
                     fid,
@@ -1488,7 +1540,7 @@ impl<T: NinePTransport> NinePFs<T> {
                     data: slice,
                 })? {
                     RMessage::Write { count } => {
-                        if count == 0 {
+                        if count == 0 || (count as usize) > chunk_len {
                             return Err(errno::ERR_INVAL);
                         }
                         offset = offset
@@ -1509,7 +1561,7 @@ impl<T: NinePTransport> NinePFs<T> {
     pub fn mkdir(&mut self, path: &str) -> Result<(), i64> {
         let parts = Self::split_path(path)?;
         let (name, parent) = parts.split_last().ok_or(errno::ERR_INVAL)?;
-        let (dfid, _) = self.walk_components(parent)?;
+        let (dfid, _) = self.walk_components_checked(parent, false)?;
         let res = match self.rpc(TMessage::Mkdir {
             dfid,
             name: name.clone(),
@@ -1530,11 +1582,11 @@ impl<T: NinePTransport> NinePFs<T> {
         let (name, parent) = parts.split_last().ok_or(errno::ERR_INVAL)?;
 
         // Determine whether target is a directory so we pass P9_AT_REMOVEDIR appropriately.
-        let (target_fid, target_qid) = self.walk_components(&parts)?;
+        let (target_fid, target_qid) = self.walk_components_checked(&parts, true)?;
         let is_dir = target_qid.is_dir();
         self.clunk_best_effort(target_fid);
 
-        let (dfid, _) = self.walk_components(parent)?;
+        let (dfid, _) = self.walk_components_checked(parent, false)?;
         let res = match self.rpc(TMessage::Unlinkat {
             dirfd: dfid,
             name: name.clone(),
@@ -1555,8 +1607,8 @@ impl<T: NinePTransport> NinePFs<T> {
         let (old_name, old_parent) = old_parts.split_last().ok_or(errno::ERR_INVAL)?;
         let (new_name, new_parent) = new_parts.split_last().ok_or(errno::ERR_INVAL)?;
 
-        let (old_dfid, _) = self.walk_components(old_parent)?;
-        let new_dfid = match self.walk_components(new_parent) {
+        let (old_dfid, _) = self.walk_components_checked(old_parent, false)?;
+        let new_dfid = match self.walk_components_checked(new_parent, false) {
             Ok((fid, _)) => fid,
             Err(e) => {
                 self.clunk_best_effort(old_dfid);

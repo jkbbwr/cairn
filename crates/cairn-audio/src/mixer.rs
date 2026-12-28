@@ -242,6 +242,23 @@ impl AudioMixer {
             .collect()
     }
 
+    pub fn list_streams_for_owner(&self, owner_slot: usize) -> Vec<StreamInfo> {
+        self.streams
+            .iter()
+            .filter(|s| s.owner_slot == owner_slot)
+            .map(|s| StreamInfo {
+                id: s.id,
+                dir: s.dir,
+                format: s.format,
+                volume: s.volume,
+                muted: s.muted,
+                paused: s.paused,
+                buffered_frames: s.ring.len(),
+                label: s.label.clone(),
+            })
+            .collect()
+    }
+
     /// Opens a new playback or capture stream owned by `owner_slot`.
     pub fn open_stream(
         &mut self,
@@ -253,6 +270,9 @@ impl AudioMixer {
     ) -> Result<StreamId, i64> {
         if !format.validate() {
             return Err(errno::ERR_INVAL);
+        }
+        if dir == AudioStreamDir::Capture && format.sample_rate != MIXER_SAMPLE_RATE {
+            return Err(errno::ERR_NOSYS);
         }
         if self.streams.len() >= MAX_AUDIO_STREAMS {
             return Err(errno::ERR_BUSY);
@@ -343,6 +363,10 @@ impl AudioMixer {
             .find(|s| s.id == id && s.owner_slot == owner_slot && s.dir == AudioStreamDir::Playback)
             .ok_or(errno::ERR_INVAL)?;
 
+        if s.paused {
+            return Ok(0);
+        }
+
         let frame_bytes = s.format.frame_bytes();
         let src_frames = pcm_bytes.len() / frame_bytes;
         if src_frames == 0 {
@@ -382,11 +406,13 @@ impl AudioMixer {
                 if s.ring.len() >= MAX_STREAM_BUFFERED_FRAMES {
                     return Ok(consumed_src * frame_bytes);
                 }
-                let t = s.resample_frac as i32;
-                let l = prev[0] as i32 + (((cur[0] as i32 - prev[0] as i32) * t) >> 16);
-                let r = prev[1] as i32 + (((cur[1] as i32 - prev[1] as i32) * t) >> 16);
-                s.ring
-                    .push_back([l.clamp(i16::MIN as i32, i16::MAX as i32) as i16, r.clamp(i16::MIN as i32, i16::MAX as i32) as i16]);
+                let t = s.resample_frac as i64;
+                let l = prev[0] as i64 + (((cur[0] as i64 - prev[0] as i64) * t) >> 16);
+                let r = prev[1] as i64 + (((cur[1] as i64 - prev[1] as i64) * t) >> 16);
+                s.ring.push_back([
+                    l.clamp(i16::MIN as i64, i16::MAX as i64) as i16,
+                    r.clamp(i16::MIN as i64, i16::MAX as i64) as i16,
+                ]);
                 s.resample_frac = s.resample_frac.wrapping_add(step_fp);
             }
             s.resample_frac -= 0x1_0000;

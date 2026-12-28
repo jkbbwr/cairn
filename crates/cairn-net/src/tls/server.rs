@@ -838,12 +838,9 @@ impl<S: TlsSigner> Tls13Server<S> {
                         }
                     }
                     CONTENT_ALERT => {
-                        if record.len() >= 7 && record[6] == 0 {
-                            self.state = TlsServerState::Closed;
-                            out.closed = true;
-                            break;
-                        }
-                        return Err(TlsError::AlertReceived);
+                        // RFC 8446 §5.1 / §6.1: once application traffic keys are established,
+                        // all alerts MUST be encrypted inside TLSCiphertext.
+                        return Err(TlsError::UnexpectedMessage);
                     }
                     _ => return Err(TlsError::InvalidRecord),
                 },

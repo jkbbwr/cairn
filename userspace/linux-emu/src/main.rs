@@ -34,7 +34,7 @@ use cairn_abi::{
 };
 use cairn_rt::{sqe_futex_wait, sqe_futex_wake, sqe_syscall_reply, sqe_syscall_trap_register};
 
-use crate::guest_mem::{GUEST_STACK_MIN, GuestMem, submit_sys_sqe};
+use crate::guest_mem::{EFAULT, GUEST_STACK_MIN, GuestMem, submit_sys_sqe};
 use crate::linux_elf::load_linux_elf_with_interp;
 use crate::syscall_table::{EAGAIN, EINTR, ETIMEDOUT, LinuxEmuState, SyscallAction};
 
@@ -169,6 +169,20 @@ fn resolve_interpreter(interp_path: &str) -> core::result::Result<Vec<u8>, &'sta
     Err("dynamic linker (PT_INTERP) not found in /ext4, /boot, or cairn-store")
 }
 
+/// Build an `OP_SYSCALL_REPLY` SQE targeting an exact child `vcore_id` (`args[3] = vcore_id + 1`).
+#[inline]
+fn sqe_syscall_reply_for_vcore(
+    child_cap: CapId,
+    action: u64,
+    ret_val: i64,
+    new_tls_base: u64,
+    vcore_id: u32,
+) -> Sqe {
+    let mut sqe = sqe_syscall_reply(child_cap, action, ret_val, new_tls_base, 0);
+    sqe.args[3] = (vcore_id as u64) + 1;
+    sqe
+}
+
 /// Thread-safe per-guest state protected by `cairn::std::sync::Mutex`.
 /// Released before blocking in Ring-0 `OP_FUTEX(WAIT)`.
 struct SharedGuestState {
@@ -292,20 +306,37 @@ fn run_guest(
                 unsafe { core::ptr::read_volatile(trap_frame_va as *const SyscallTrapFrame) };
 
             // Detect when a concurrent sibling VCore overwrote the shared single-slot
-            // `SyscallTrapFrame` before we popped this earlier CQE: reply safely for the
-            // earlier CQE's syscall number without prematurely consuming the newer frame.
+            // `SyscallTrapFrame` before we popped this earlier CQE: reply specifically to
+            // the overwritten VCore (`args[3] = cand_vcore_id + 1`) without resuming the
+            // overwriting VCore (`frame.child_vcore_id`) whose frame is still intact.
             let cqe_nr = cqe.result as u64;
             let cqe_pc = cqe.aux64;
             if frame.nr != cqe_nr || frame.pc != cqe_pc {
-                let fallback_ret = {
+                let candidates = {
                     let g = shared.lock();
-                    g.emu
-                        .overwritten_trap_fallback(frame.arch_id, cqe_nr, frame.child_vcore_id)
+                    g.emu.overwritten_trap_candidates(
+                        frame.arch_id,
+                        cqe_nr,
+                        frame.child_vcore_id,
+                    )
                 };
-                let _ = submit_sys_sqe(
-                    sqe_syscall_reply(child_cap, syscall_reply::RESUME, fallback_ret, 0, 0),
-                    &mut pending,
-                );
+                for (cand_vcore_id, fallback_ret) in candidates {
+                    if matches!(
+                        submit_sys_sqe(
+                            sqe_syscall_reply_for_vcore(
+                                child_cap,
+                                syscall_reply::RESUME,
+                                fallback_ret,
+                                0,
+                                cand_vcore_id,
+                            ),
+                            &mut pending,
+                        ),
+                        Ok(reply_cqe) if reply_cqe.result >= 0
+                    ) {
+                        break;
+                    }
+                }
                 continue;
             }
 
@@ -318,23 +349,30 @@ fn run_guest(
             match action {
                 SyscallAction::Resume(ret) => {
                     let _ = submit_sys_sqe(
-                        sqe_syscall_reply(child_cap, syscall_reply::RESUME, ret, 0, 0),
+                        sqe_syscall_reply_for_vcore(
+                            child_cap,
+                            syscall_reply::RESUME,
+                            ret,
+                            0,
+                            frame.child_vcore_id,
+                        ),
                         &mut pending,
                     );
                 }
                 SyscallAction::ResumeSetTls { ret, tls_base } => {
                     let _ = submit_sys_sqe(
-                        sqe_syscall_reply(
+                        sqe_syscall_reply_for_vcore(
                             child_cap,
                             syscall_reply::RESUME_SET_TLS,
                             ret,
                             tls_base,
-                            0,
+                            frame.child_vcore_id,
                         ),
                         &mut pending,
                     );
                 }
                 SyscallAction::FutexWait {
+                    uaddr,
                     host_va,
                     expected,
                     timeout_ns,
@@ -352,16 +390,38 @@ fn run_guest(
                     ) {
                         FutexWaitResult::Reply(ret) => {
                             let _ = submit_sys_sqe(
-                                sqe_syscall_reply(child_cap, syscall_reply::RESUME, ret, 0, 0),
+                                sqe_syscall_reply_for_vcore(
+                                    child_cap,
+                                    syscall_reply::RESUME,
+                                    ret,
+                                    0,
+                                    vcore_id,
+                                ),
                                 &mut pending,
                             );
                         }
                         FutexWaitResult::SiblingTrapped => {
+                            // Re-validate `uaddr` under `shared.lock()` after dispatching any
+                            // sibling syscall (which may have `munmap`/`mremap`'d `host_va`).
+                            let check_waiter_ret = |pending: &mut VecDeque<Cqe>| -> i64 {
+                                let mut g = shared.lock();
+                                let ret = match g.mem.guest_atomic_u32(uaddr) {
+                                    Some(atom) => {
+                                        if atom.load(Ordering::Acquire) != expected {
+                                            0
+                                        } else {
+                                            EINTR
+                                        }
+                                    }
+                                    None => EFAULT,
+                                };
+                                g.mem.drain_deferred_cqes(pending);
+                                ret
+                            };
+
                             // A sibling VCore (`vcore_id > 0`) trapped while VCore 0 was parked
-                            // in `futex(WAIT)`. Consume its CQE, dispatch it now, and either
-                            // stop it (on `SYS_exit`) before replying to VCore 0 OR batch both
-                            // `OP_SYSCALL_REPLY` SQEs in one atomic `ring_enter(SUBMIT)` so
-                            // VCore 0 cannot re-trap and steal VCore 1's reply slot!
+                            // in `futex(WAIT)`. Consume its CQE, dispatch it now, and target
+                            // each VCore explicitly via `args[3] = vcore_id + 1`.
                             if let Some(sib_cqe) = pop_pending_syscall_trap(&mut pending) {
                                 let _ = sib_cqe;
                                 fence(Ordering::Acquire);
@@ -370,12 +430,12 @@ fn run_guest(
                                         trap_frame_va as *const SyscallTrapFrame,
                                     )
                                 };
+                                let sib_vcore_id = sib_frame.child_vcore_id;
                                 let sib_action = {
                                     let mut g = shared.lock();
                                     let SharedGuestState { mem, emu } = &mut *g;
                                     emu.dispatch(mem, &sib_frame, &mut pending)
                                 };
-                                let atom = unsafe { &*(host_va as *const AtomicU32) };
                                 match sib_action {
                                     SyscallAction::ExitThread {
                                         vcore_cap,
@@ -403,42 +463,34 @@ fn run_guest(
                                             },
                                             &mut pending,
                                         );
-                                        let v0_ret = if atom.load(Ordering::Acquire) != expected {
-                                            0
-                                        } else {
-                                            EINTR
-                                        };
+                                        let v0_ret = check_waiter_ret(&mut pending);
                                         let _ = submit_sys_sqe(
-                                            sqe_syscall_reply(
+                                            sqe_syscall_reply_for_vcore(
                                                 child_cap,
                                                 syscall_reply::RESUME,
                                                 v0_ret,
                                                 0,
-                                                0,
+                                                vcore_id,
                                             ),
                                             &mut pending,
                                         );
                                     }
                                     SyscallAction::Resume(sib_ret) => {
-                                        let v0_ret = if atom.load(Ordering::Acquire) != expected {
-                                            0
-                                        } else {
-                                            EINTR
-                                        };
+                                        let v0_ret = check_waiter_ret(&mut pending);
                                         submit_batched_replies(
-                                            sqe_syscall_reply(
+                                            sqe_syscall_reply_for_vcore(
                                                 child_cap,
                                                 syscall_reply::RESUME,
                                                 v0_ret,
                                                 0,
-                                                0,
+                                                vcore_id,
                                             ),
-                                            sqe_syscall_reply(
+                                            sqe_syscall_reply_for_vcore(
                                                 child_cap,
                                                 syscall_reply::RESUME,
                                                 sib_ret,
                                                 0,
-                                                0,
+                                                sib_vcore_id,
                                             ),
                                             &mut pending,
                                         );
@@ -447,61 +499,53 @@ fn run_guest(
                                         ret: sib_ret,
                                         tls_base,
                                     } => {
-                                        let v0_ret = if atom.load(Ordering::Acquire) != expected {
-                                            0
-                                        } else {
-                                            EINTR
-                                        };
+                                        let v0_ret = check_waiter_ret(&mut pending);
                                         submit_batched_replies(
-                                            sqe_syscall_reply(
+                                            sqe_syscall_reply_for_vcore(
                                                 child_cap,
                                                 syscall_reply::RESUME,
                                                 v0_ret,
                                                 0,
-                                                0,
+                                                vcore_id,
                                             ),
-                                            sqe_syscall_reply(
+                                            sqe_syscall_reply_for_vcore(
                                                 child_cap,
                                                 syscall_reply::RESUME_SET_TLS,
                                                 sib_ret,
                                                 tls_base,
-                                                0,
+                                                sib_vcore_id,
                                             ),
                                             &mut pending,
                                         );
                                     }
                                     SyscallAction::FutexWait { .. } => {
-                                        let v0_ret = if atom.load(Ordering::Acquire) != expected {
-                                            0
-                                        } else {
-                                            EINTR
-                                        };
+                                        let v0_ret = check_waiter_ret(&mut pending);
                                         submit_batched_replies(
-                                            sqe_syscall_reply(
+                                            sqe_syscall_reply_for_vcore(
                                                 child_cap,
                                                 syscall_reply::RESUME,
                                                 v0_ret,
                                                 0,
-                                                0,
+                                                vcore_id,
                                             ),
-                                            sqe_syscall_reply(
+                                            sqe_syscall_reply_for_vcore(
                                                 child_cap,
                                                 syscall_reply::RESUME,
                                                 EINTR,
                                                 0,
-                                                0,
+                                                sib_vcore_id,
                                             ),
                                             &mut pending,
                                         );
                                     }
                                     SyscallAction::Terminate(status) => {
                                         let _ = submit_sys_sqe(
-                                            sqe_syscall_reply(
+                                            sqe_syscall_reply_for_vcore(
                                                 child_cap,
                                                 syscall_reply::TERMINATE,
                                                 status as i64,
                                                 0,
-                                                0,
+                                                sib_vcore_id,
                                             ),
                                             &mut pending,
                                         );
@@ -509,19 +553,14 @@ fn run_guest(
                                     }
                                 }
                             } else {
-                                let atom = unsafe { &*(host_va as *const AtomicU32) };
-                                let v0_ret = if atom.load(Ordering::Acquire) != expected {
-                                    0
-                                } else {
-                                    EINTR
-                                };
+                                let v0_ret = check_waiter_ret(&mut pending);
                                 let _ = submit_sys_sqe(
-                                    sqe_syscall_reply(
+                                    sqe_syscall_reply_for_vcore(
                                         child_cap,
                                         syscall_reply::RESUME,
                                         v0_ret,
                                         0,
-                                        0,
+                                        vcore_id,
                                     ),
                                     &mut pending,
                                 );
@@ -555,12 +594,12 @@ fn run_guest(
                 }
                 SyscallAction::Terminate(status) => {
                     let _ = submit_sys_sqe(
-                        sqe_syscall_reply(
+                        sqe_syscall_reply_for_vcore(
                             child_cap,
                             syscall_reply::TERMINATE,
                             status as i64,
                             0,
-                            0,
+                            frame.child_vcore_id,
                         ),
                         &mut pending,
                     );

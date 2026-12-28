@@ -33,6 +33,7 @@ const ENOTDIR: i64 = -20;
 const EISDIR: i64 = -21;
 const EMFILE: i64 = -24;
 const ENOTTY: i64 = -25;
+const EFBIG: i64 = -27;
 const ESPIPE: i64 = -29;
 const EPIPE: i64 = -32;
 const ERANGE: i64 = -34;
@@ -106,6 +107,7 @@ const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 
 // Linux `ioctl` terminal requests used by musl/glibc stdio.
 const TCGETS: u64 = 0x5401;
+const TCGETS2: u64 = 0x802C_542A;
 const TIOCGWINSZ: u64 = 0x5413;
 
 // Linux `fcntl` commands.
@@ -204,6 +206,7 @@ const DT_REG: u8 = 8;
 
 const MAX_GUEST_FDS: usize = 1024;
 const MAX_IO_CHUNK: usize = 64 * 1024;
+const MAX_GUEST_FILE_SIZE: usize = 16 * 1024 * 1024;
 const PIPE_CAPACITY: usize = 64 * 1024;
 const EXT4_SUPER_MAGIC: i64 = 0xEF53;
 
@@ -214,6 +217,7 @@ pub enum SyscallAction {
     ResumeSetTls { ret: i64, tls_base: u64 },
     /// Park using real kernel `OP_FUTEX(WAIT)` outside the emulator mutex.
     FutexWait {
+        uaddr: u64,
         host_va: u64,
         expected: u32,
         timeout_ns: Option<u64>,
@@ -835,12 +839,16 @@ impl LinuxEmuState {
     fn thread_for_vcore(&self, vcore_id: u32) -> &ThreadState {
         self.threads
             .iter()
-            .find(|t| t.vcore_id == vcore_id)
+            .find(|t| t.alive && t.vcore_id == vcore_id)
             .unwrap_or(&self.threads[0])
     }
 
     fn thread_for_vcore_mut(&mut self, vcore_id: u32) -> &mut ThreadState {
-        if let Some(idx) = self.threads.iter().position(|t| t.vcore_id == vcore_id) {
+        if let Some(idx) = self
+            .threads
+            .iter()
+            .position(|t| t.alive && t.vcore_id == vcore_id)
+        {
             &mut self.threads[idx]
         } else {
             &mut self.threads[0]
@@ -959,37 +967,41 @@ impl LinuxEmuState {
         cairn::std::io::flush();
     }
 
-    /// Safe return value when a concurrent sibling VCore (`overwriting_vcore_id`) overwrote
-    /// the single-slot `SyscallTrapFrame` before the earlier CQE (`cqe_nr`) was consumed.
-    pub fn overwritten_trap_fallback(
+    /// Candidate `(vcore_id, fallback_ret)` pairs when a concurrent sibling VCore
+    /// (`overwriting_vcore_id`) overwrote the single-slot `SyscallTrapFrame` before an
+    /// earlier CQE (`cqe_nr`) was consumed.
+    pub fn overwritten_trap_candidates(
         &self,
         arch_id: u32,
         cqe_nr: u64,
         overwriting_vcore_id: u32,
-    ) -> i64 {
-        match decode_syscall(arch_id, cqe_nr) {
-            LinuxSyscall::RtSigprocmask
-            | LinuxSyscall::RtSigaction
-            | LinuxSyscall::SchedYield
-            | LinuxSyscall::Madvise
-            | LinuxSyscall::SetRobustList
-            | LinuxSyscall::Prctl
-            | LinuxSyscall::RiscvFlushIcache => 0,
-            LinuxSyscall::Getpid => self.pid as i64,
-            LinuxSyscall::Gettid => self
-                .threads
-                .iter()
-                .rev()
-                .find(|t| t.alive && t.vcore_id != overwriting_vcore_id)
-                .map(|t| t.tid as i64)
-                .unwrap_or(self.pid as i64),
-            LinuxSyscall::Getppid => 1,
-            LinuxSyscall::Getuid
-            | LinuxSyscall::Geteuid
-            | LinuxSyscall::Getgid
-            | LinuxSyscall::Getegid => 0,
-            _ => EINTR,
+    ) -> Vec<(u32, i64)> {
+        let decoded = decode_syscall(arch_id, cqe_nr);
+        let mut out = Vec::new();
+        for t in self.threads.iter().rev() {
+            if !t.alive || t.vcore_id == overwriting_vcore_id {
+                continue;
+            }
+            let ret = match decoded {
+                LinuxSyscall::RtSigprocmask
+                | LinuxSyscall::RtSigaction
+                | LinuxSyscall::SchedYield
+                | LinuxSyscall::Madvise
+                | LinuxSyscall::SetRobustList
+                | LinuxSyscall::Prctl
+                | LinuxSyscall::RiscvFlushIcache => 0,
+                LinuxSyscall::Getpid => self.pid as i64,
+                LinuxSyscall::Gettid => t.tid as i64,
+                LinuxSyscall::Getppid => 1,
+                LinuxSyscall::Getuid
+                | LinuxSyscall::Geteuid
+                | LinuxSyscall::Getgid
+                | LinuxSyscall::Getegid => 0,
+                _ => EINTR,
+            };
+            out.push((t.vcore_id, ret));
         }
+        out
     }
 
     /// Dispatch a trapped Linux syscall from `frame` and return the kernel reply action.
@@ -999,8 +1011,9 @@ impl LinuxEmuState {
         frame: &SyscallTrapFrame,
         pending: &mut VecDeque<Cqe>,
     ) -> SyscallAction {
+        mem.set_active_vcores(self.alive_thread_count());
         let a = frame.args;
-        match decode_syscall(frame.arch_id, frame.nr) {
+        let action = match decode_syscall(frame.arch_id, frame.nr) {
             LinuxSyscall::Read => {
                 SyscallAction::Resume(self.sys_read(mem, a[0] as i32, a[1], a[2] as usize))
             }
@@ -1352,7 +1365,9 @@ impl LinuxEmuState {
                 SyscallAction::Terminate((a[0] & 0xFF) as i32)
             }
             LinuxSyscall::Unknown(_) => SyscallAction::Resume(ENOSYS),
-        }
+        };
+        mem.drain_deferred_cqes(pending);
+        action
     }
 
     // -----------------------------------------------------------------------
@@ -1510,25 +1525,37 @@ impl LinuxEmuState {
         if (flags & CLONE_CHILD_CLEARTID) != 0 {
             child_state.clear_child_tid = ctid;
         }
+        // Drop any exited secondary thread records so reused `vcore_id` slots never shadow live entries.
+        self.threads.retain(|t| t.alive || t.vcore_id == 0);
         self.threads.push(child_state);
 
         child_tid as i64
     }
 
-    fn sys_exit(&mut self, mem: &GuestMem, vcore_id: u32, status: i32) -> SyscallAction {
-        let (was_alive, clear_tid_va, vcore_cap, init_slot) = {
-            let t = self.thread_for_vcore_mut(vcore_id);
-            let was_alive = t.alive;
+    fn sys_exit(&mut self, mem: &mut GuestMem, vcore_id: u32, status: i32) -> SyscallAction {
+        let Some(idx) = self
+            .threads
+            .iter()
+            .position(|t| t.alive && t.vcore_id == vcore_id)
+        else {
+            if vcore_id > 0 {
+                return SyscallAction::Resume(0);
+            }
+            self.flush_all();
+            return SyscallAction::Terminate(status);
+        };
+        let (clear_tid_va, vcore_cap, init_slot) = {
+            let t = &mut self.threads[idx];
             t.alive = false;
             let clear_va = t.clear_child_tid;
             t.clear_child_tid = 0;
             let cap = t.vcore_cap;
             t.vcore_cap = CapId::INVALID;
             let slot = t.init_slot.take();
-            (was_alive, clear_va, cap, slot)
+            (clear_va, cap, slot)
         };
-        if !was_alive && vcore_id > 0 {
-            return SyscallAction::Resume(0);
+        if vcore_id > 0 {
+            self.threads.remove(idx);
         }
         if let Some(slot) = init_slot {
             if slot < self.clone_slots_used.len() {
@@ -1537,12 +1564,12 @@ impl LinuxEmuState {
         }
 
         // Handle `CLONE_CHILD_CLEARTID` / `set_tid_address`: atomically zero `*clear_child_tid`
-        // and wake any `pthread_join` futex waiter via kernel `OP_FUTEX(WAKE, 1)`.
+        // (enforcing child RW permissions) and wake any `pthread_join` futex waiter via kernel `OP_FUTEX(WAKE, 1)`.
         let mut wake_futex_host_va = None;
         if clear_tid_va != 0 {
-            if let Some(atom) = mem.guest_atomic_u32(clear_tid_va) {
+            if let Some(atom) = mem.guest_atomic_u32_rw(clear_tid_va) {
                 atom.store(0, Ordering::Release);
-                wake_futex_host_va = mem.translate_to_host_va(clear_tid_va);
+                wake_futex_host_va = mem.translate_to_host_va_rw(clear_tid_va);
             }
         }
 
@@ -1560,7 +1587,7 @@ impl LinuxEmuState {
     #[allow(clippy::too_many_arguments)]
     fn sys_futex(
         &self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         frame: &SyscallTrapFrame,
         uaddr: u64,
         futex_op: u64,
@@ -1614,6 +1641,7 @@ impl LinuxEmuState {
                 };
 
                 SyscallAction::FutexWait {
+                    uaddr,
                     host_va,
                     expected: val as u32,
                     timeout_ns,
@@ -1713,7 +1741,12 @@ impl LinuxEmuState {
                 if *append {
                     *pos = file_buf.len();
                 }
-                let end = pos.saturating_add(data.len());
+                let Some(end) = pos.checked_add(data.len()) else {
+                    return EFBIG;
+                };
+                if end > MAX_GUEST_FILE_SIZE {
+                    return EFBIG;
+                }
                 if end > file_buf.len() {
                     file_buf.resize(end, 0);
                 }
@@ -1728,7 +1761,7 @@ impl LinuxEmuState {
         }
     }
 
-    fn sys_write(&mut self, mem: &GuestMem, fd_num: i32, buf_va: u64, count: usize) -> i64 {
+    fn sys_write(&mut self, mem: &mut GuestMem, fd_num: i32, buf_va: u64, count: usize) -> i64 {
         if count == 0 {
             return 0;
         }
@@ -1740,7 +1773,7 @@ impl LinuxEmuState {
         self.sys_write_bytes(fd_num, &tmp)
     }
 
-    fn sys_writev(&mut self, mem: &GuestMem, fd_num: i32, iov_va: u64, iovcnt: usize) -> i64 {
+    fn sys_writev(&mut self, mem: &mut GuestMem, fd_num: i32, iov_va: u64, iovcnt: usize) -> i64 {
         if iovcnt > 1024 {
             return EINVAL;
         }
@@ -1761,11 +1794,14 @@ impl LinuxEmuState {
                 return if total > 0 { total } else { rc };
             }
             total += rc;
+            if (rc as u64) < len {
+                break;
+            }
         }
         total
     }
 
-    fn sys_read(&mut self, mem: &GuestMem, fd_num: i32, buf_va: u64, count: usize) -> i64 {
+    fn sys_read(&mut self, mem: &mut GuestMem, fd_num: i32, buf_va: u64, count: usize) -> i64 {
         if count == 0 {
             return 0;
         }
@@ -1895,7 +1931,7 @@ impl LinuxEmuState {
         n as i64
     }
 
-    fn sys_readv(&mut self, mem: &GuestMem, fd_num: i32, iov_va: u64, iovcnt: usize) -> i64 {
+    fn sys_readv(&mut self, mem: &mut GuestMem, fd_num: i32, iov_va: u64, iovcnt: usize) -> i64 {
         if iovcnt > 1024 {
             return EINVAL;
         }
@@ -1925,7 +1961,7 @@ impl LinuxEmuState {
 
     fn sys_pread64(
         &self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         fd_num: i32,
         buf_va: u64,
         count: usize,
@@ -1958,7 +1994,7 @@ impl LinuxEmuState {
 
     fn sys_pwrite64(
         &self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         fd_num: i32,
         buf_va: u64,
         count: usize,
@@ -1995,7 +2031,12 @@ impl LinuxEmuState {
             return 0;
         }
         let off = offset as usize;
-        let end = off.saturating_add(capped);
+        let Some(end) = off.checked_add(capped) else {
+            return EFBIG;
+        };
+        if end > MAX_GUEST_FILE_SIZE {
+            return EFBIG;
+        }
         if end > data.len() {
             data.resize(end, 0);
         }
@@ -2010,6 +2051,9 @@ impl LinuxEmuState {
     fn sys_ftruncate(&self, fd_num: i32, length: i64) -> i64 {
         if length < 0 {
             return EINVAL;
+        }
+        if (length as u64) > MAX_GUEST_FILE_SIZE as u64 {
+            return EFBIG;
         }
         let file_rc = match self.get_file(fd_num) {
             Ok(f) => f,
@@ -2040,7 +2084,7 @@ impl LinuxEmuState {
     // Pipes & Polling (`pipe`/`pipe2`/`poll`/`ppoll`/`select`/`pselect6`)
     // -----------------------------------------------------------------------
 
-    fn sys_pipe2(&mut self, mem: &GuestMem, pipefd_va: u64, flags: u64) -> i64 {
+    fn sys_pipe2(&mut self, mem: &mut GuestMem, pipefd_va: u64, flags: u64) -> i64 {
         let allowed = O_CLOEXEC | O_NONBLOCK;
         if (flags & !allowed) != 0 {
             return EINVAL;
@@ -2255,7 +2299,7 @@ impl LinuxEmuState {
         }
     }
 
-    fn sys_poll(&mut self, mem: &GuestMem, fds_va: u64, nfds: usize, timeout_ms: i32) -> i64 {
+    fn sys_poll(&mut self, mem: &mut GuestMem, fds_va: u64, nfds: usize, timeout_ms: i32) -> i64 {
         if nfds > MAX_GUEST_FDS {
             return EINVAL;
         }
@@ -2267,7 +2311,7 @@ impl LinuxEmuState {
         self.run_poll_table(mem, fds_va, nfds, timeout_ns)
     }
 
-    fn sys_ppoll(&mut self, mem: &GuestMem, fds_va: u64, nfds: usize, ts_va: u64) -> i64 {
+    fn sys_ppoll(&mut self, mem: &mut GuestMem, fds_va: u64, nfds: usize, ts_va: u64) -> i64 {
         if nfds > MAX_GUEST_FDS {
             return EINVAL;
         }
@@ -2294,7 +2338,7 @@ impl LinuxEmuState {
 
     fn run_poll_table(
         &mut self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         fds_va: u64,
         nfds: usize,
         timeout_ns: Option<u64>,
@@ -2326,7 +2370,7 @@ impl LinuxEmuState {
     #[allow(clippy::too_many_arguments)]
     fn sys_select(
         &mut self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         nfds: i32,
         readfds_va: u64,
         writefds_va: u64,
@@ -2474,7 +2518,7 @@ impl LinuxEmuState {
         }
     }
 
-    fn sys_bind(&mut self, mem: &GuestMem, sockfd: i32, addr_va: u64, addrlen: u32) -> i64 {
+    fn sys_bind(&mut self, mem: &mut GuestMem, sockfd: i32, addr_va: u64, addrlen: u32) -> i64 {
         let (ip, mut port) = match read_guest_sockaddr_in(mem, addr_va, addrlen) {
             Ok(v) => v,
             Err(e) => return e,
@@ -2530,7 +2574,7 @@ impl LinuxEmuState {
 
     fn sys_accept4(
         &mut self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         sockfd: i32,
         addr_va: u64,
         addrlen_va: u64,
@@ -2611,7 +2655,7 @@ impl LinuxEmuState {
         client_fd
     }
 
-    fn sys_connect(&mut self, mem: &GuestMem, sockfd: i32, addr_va: u64, addrlen: u32) -> i64 {
+    fn sys_connect(&mut self, mem: &mut GuestMem, sockfd: i32, addr_va: u64, addrlen: u32) -> i64 {
         let (ip, port) = match read_guest_sockaddr_in(mem, addr_va, addrlen) {
             Ok(v) => v,
             Err(e) => return e,
@@ -2657,7 +2701,7 @@ impl LinuxEmuState {
     #[allow(clippy::too_many_arguments)]
     fn sys_sendto(
         &mut self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         sockfd: i32,
         buf_va: u64,
         len: usize,
@@ -2728,7 +2772,7 @@ impl LinuxEmuState {
     #[allow(clippy::too_many_arguments)]
     fn sys_recvfrom(
         &mut self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         sockfd: i32,
         buf_va: u64,
         len: usize,
@@ -2811,7 +2855,7 @@ impl LinuxEmuState {
 
     fn sys_setsockopt(
         &self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         sockfd: i32,
         level: i32,
         optname: i32,
@@ -2836,7 +2880,7 @@ impl LinuxEmuState {
 
     fn sys_getsockopt(
         &self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         sockfd: i32,
         level: i32,
         optname: i32,
@@ -2877,7 +2921,7 @@ impl LinuxEmuState {
 
     fn sys_getsockname(
         &self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         sockfd: i32,
         addr_va: u64,
         addrlen_va: u64,
@@ -2977,7 +3021,7 @@ impl LinuxEmuState {
 
     fn sys_openat(
         &mut self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         arch_id: u32,
         dirfd: i32,
         path_va: u64,
@@ -3145,7 +3189,7 @@ impl LinuxEmuState {
         }
     }
 
-    fn sys_getdents64(&self, mem: &GuestMem, fd_num: i32, dirp_va: u64, count: usize) -> i64 {
+    fn sys_getdents64(&self, mem: &mut GuestMem, fd_num: i32, dirp_va: u64, count: usize) -> i64 {
         let file_rc = match self.get_file(fd_num) {
             Ok(f) => f,
             Err(e) => return e,
@@ -3186,7 +3230,7 @@ impl LinuxEmuState {
         out.len() as i64
     }
 
-    fn sys_chdir(&mut self, mem: &GuestMem, path_va: u64) -> i64 {
+    fn sys_chdir(&mut self, mem: &mut GuestMem, path_va: u64) -> i64 {
         let raw = match mem.read_guest_cstr(path_va, 512) {
             Ok(p) => p,
             Err(e) => return e,
@@ -3219,7 +3263,7 @@ impl LinuxEmuState {
         0
     }
 
-    fn sys_mkdirat(&self, mem: &GuestMem, dirfd: i32, path_va: u64, _mode: u64) -> i64 {
+    fn sys_mkdirat(&self, mem: &mut GuestMem, dirfd: i32, path_va: u64, _mode: u64) -> i64 {
         let raw = match mem.read_guest_cstr(path_va, 512) {
             Ok(p) => p,
             Err(e) => return e,
@@ -3237,7 +3281,7 @@ impl LinuxEmuState {
         }
     }
 
-    fn sys_unlinkat(&self, mem: &GuestMem, dirfd: i32, path_va: u64, flags: u64) -> i64 {
+    fn sys_unlinkat(&self, mem: &mut GuestMem, dirfd: i32, path_va: u64, flags: u64) -> i64 {
         if (flags & !AT_REMOVEDIR) != 0 {
             return EINVAL;
         }
@@ -3277,7 +3321,7 @@ impl LinuxEmuState {
 
     fn sys_renameat2(
         &self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         olddirfd: i32,
         oldpath_va: u64,
         newdirfd: i32,
@@ -3321,7 +3365,7 @@ impl LinuxEmuState {
 
     fn sys_readlinkat(
         &self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         dirfd: i32,
         path_va: u64,
         buf_va: u64,
@@ -3451,7 +3495,7 @@ impl LinuxEmuState {
         Err(ENOENT)
     }
 
-    fn sys_fstat(&self, mem: &GuestMem, arch_id: u32, fd_num: i32, stat_va: u64) -> i64 {
+    fn sys_fstat(&self, mem: &mut GuestMem, arch_id: u32, fd_num: i32, stat_va: u64) -> i64 {
         let (ino, mode, nlink, size) = match self.stat_fd_info(fd_num) {
             Ok(v) => v,
             Err(e) => return e,
@@ -3461,7 +3505,7 @@ impl LinuxEmuState {
 
     fn sys_newfstatat(
         &self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         arch_id: u32,
         dirfd: i32,
         path_va: u64,
@@ -3488,7 +3532,7 @@ impl LinuxEmuState {
 
     fn sys_statx(
         &self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         dirfd: i32,
         path_va: u64,
         flags: u64,
@@ -3541,7 +3585,7 @@ impl LinuxEmuState {
         0
     }
 
-    fn sys_faccessat(&self, mem: &GuestMem, dirfd: i32, path_va: u64) -> i64 {
+    fn sys_faccessat(&self, mem: &mut GuestMem, dirfd: i32, path_va: u64) -> i64 {
         let raw_path = match mem.read_guest_cstr(path_va, 512) {
             Ok(p) => p,
             Err(e) => return e,
@@ -3567,7 +3611,7 @@ impl LinuxEmuState {
     // Descriptor duplication (`dup`/`dup2`/`dup3`/`fcntl`) & ioctl
     // -----------------------------------------------------------------------
 
-    fn sys_ioctl(&self, mem: &GuestMem, fd_num: i32, req: u64, arg: u64) -> i64 {
+    fn sys_ioctl(&self, mem: &mut GuestMem, fd_num: i32, req: u64, arg: u64) -> i64 {
         let file_rc = match self.get_file(fd_num) {
             Ok(f) => f,
             Err(e) => return e,
@@ -3591,17 +3635,32 @@ impl LinuxEmuState {
                 0
             }
             TCGETS => {
-                // Return standard cooked-mode Linux `struct termios` (60 bytes):
-                // c_iflag = ICRNL (0x0100) | IXON (0x0400) = 0x0500
-                // c_oflag = OPOST (0x0001) | ONLCR (0x0004) = 0x0005
-                // c_cflag = B38400 (0x000F) | CS8 (0x0030) | CREAD (0x0080) = 0x00BF
-                // c_lflag = ISIG (0x0001) | ICANON (0x0002) | ECHO (0x0008) | ECHOE (0x0010) | ECHOK (0x0020) = 0x003B
-                let mut termios = [0u8; 60];
+                // Return standard cooked-mode Linux `struct __kernel_termios` (36 bytes):
+                // c_iflag (u32) = ICRNL (0x0100) | IXON (0x0400) = 0x0500
+                // c_oflag (u32) = OPOST (0x0001) | ONLCR (0x0004) = 0x0005
+                // c_cflag (u32) = B38400 (0x000F) | CS8 (0x0030) | CREAD (0x0080) = 0x00BF
+                // c_lflag (u32) = ISIG (0x0001) | ICANON (0x0002) | ECHO (0x0008) | ECHOE (0x0010) | ECHOK (0x0020) = 0x003B
+                // c_line  (u8)  + c_cc[19] (19 bytes) = 36 bytes total on x86_64/aarch64/riscv64.
+                let mut termios = [0u8; 36];
                 termios[0..4].copy_from_slice(&0x0500u32.to_le_bytes());
                 termios[4..8].copy_from_slice(&0x0005u32.to_le_bytes());
                 termios[8..12].copy_from_slice(&0x00BFu32.to_le_bytes());
                 termios[12..16].copy_from_slice(&0x003Bu32.to_le_bytes());
                 if mem.write_guest(arg, &termios).is_err() {
+                    return EFAULT;
+                }
+                0
+            }
+            TCGETS2 => {
+                // Return Linux `struct termios2` (44 bytes = 36-byte __kernel_termios + c_ispeed + c_ospeed).
+                let mut termios2 = [0u8; 44];
+                termios2[0..4].copy_from_slice(&0x0500u32.to_le_bytes());
+                termios2[4..8].copy_from_slice(&0x0005u32.to_le_bytes());
+                termios2[8..12].copy_from_slice(&0x00BFu32.to_le_bytes());
+                termios2[12..16].copy_from_slice(&0x003Bu32.to_le_bytes());
+                termios2[36..40].copy_from_slice(&38400u32.to_le_bytes());
+                termios2[40..44].copy_from_slice(&38400u32.to_le_bytes());
+                if mem.write_guest(arg, &termios2).is_err() {
                     return EFAULT;
                 }
                 0
@@ -3706,7 +3765,7 @@ impl LinuxEmuState {
     // Process info, clocks, sleep, random, prlimit, TLS
     // -----------------------------------------------------------------------
 
-    fn sys_getcwd(&self, mem: &GuestMem, buf_va: u64, size: usize) -> i64 {
+    fn sys_getcwd(&self, mem: &mut GuestMem, buf_va: u64, size: usize) -> i64 {
         let bytes = self.cwd.as_bytes();
         let needed = bytes.len() + 1;
         if size < needed {
@@ -3717,10 +3776,10 @@ impl LinuxEmuState {
         {
             return EFAULT;
         }
-        buf_va as i64
+        needed as i64
     }
 
-    fn sys_uname(&self, mem: &GuestMem, arch_id: u32, buf_va: u64) -> i64 {
+    fn sys_uname(&self, mem: &mut GuestMem, arch_id: u32, buf_va: u64) -> i64 {
         let machine = match arch_id {
             trap_arch::AARCH64 => "aarch64",
             trap_arch::X86_64 => "x86_64",
@@ -3740,7 +3799,7 @@ impl LinuxEmuState {
         0
     }
 
-    fn sys_clock_gettime(&self, mem: &GuestMem, clk_id: u64, tp_va: u64) -> i64 {
+    fn sys_clock_gettime(&self, mem: &mut GuestMem, clk_id: u64, tp_va: u64) -> i64 {
         let mono_ns = cairn::std::time::now_ns();
         let (secs, nsecs) = match clk_id {
             CLOCK_REALTIME | CLOCK_REALTIME_COARSE => {
@@ -3774,7 +3833,7 @@ impl LinuxEmuState {
         0
     }
 
-    fn sys_nanosleep(&self, mem: &GuestMem, req_va: u64, rem_va: u64) -> i64 {
+    fn sys_nanosleep(&self, mem: &mut GuestMem, req_va: u64, rem_va: u64) -> i64 {
         let mut ts = [0u8; 16];
         if mem.read_guest(req_va, &mut ts).is_err() {
             return EFAULT;
@@ -3795,7 +3854,7 @@ impl LinuxEmuState {
         0
     }
 
-    fn sys_getrandom(&mut self, mem: &GuestMem, buf_va: u64, len: usize) -> i64 {
+    fn sys_getrandom(&mut self, mem: &mut GuestMem, buf_va: u64, len: usize) -> i64 {
         let capped = len.min(MAX_IO_CHUNK);
         let mut buf = vec![0u8; capped];
         cairn::std::random::fill_bytes(&mut buf);
@@ -3807,7 +3866,7 @@ impl LinuxEmuState {
 
     fn sys_prlimit64(
         &mut self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         pid: u32,
         resource: u64,
         new_rlim_va: u64,
@@ -3852,7 +3911,7 @@ impl LinuxEmuState {
     #[allow(clippy::too_many_arguments)]
     fn sys_prctl(
         &mut self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         vcore_id: u32,
         option: u64,
         arg2: u64,
@@ -3908,7 +3967,7 @@ impl LinuxEmuState {
 
     fn sys_get_robust_list(
         &self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         vcore_id: u32,
         pid: u32,
         head_ptr_va: u64,
@@ -3953,7 +4012,7 @@ impl LinuxEmuState {
         }
     }
 
-    fn sys_getres_id(&self, mem: &GuestMem, r_va: u64, e_va: u64, s_va: u64) -> i64 {
+    fn sys_getres_id(&self, mem: &mut GuestMem, r_va: u64, e_va: u64, s_va: u64) -> i64 {
         if (r_va != 0 && mem.write_guest_u32(r_va, 0).is_err())
             || (e_va != 0 && mem.write_guest_u32(e_va, 0).is_err())
             || (s_va != 0 && mem.write_guest_u32(s_va, 0).is_err())
@@ -3965,7 +4024,7 @@ impl LinuxEmuState {
 
     fn sys_rt_sigaction(
         &mut self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         signum: u64,
         act_va: u64,
         oldact_va: u64,
@@ -3993,7 +4052,7 @@ impl LinuxEmuState {
 
     fn sys_rt_sigprocmask(
         &mut self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         vcore_id: u32,
         how: u64,
         set_va: u64,
@@ -4025,7 +4084,7 @@ impl LinuxEmuState {
 
     fn sys_sigaltstack(
         &mut self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         vcore_id: u32,
         ss_va: u64,
         old_ss_va: u64,
@@ -4075,7 +4134,7 @@ impl LinuxEmuState {
 
     fn sys_sched_getaffinity(
         &self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         pid: i32,
         cpusetsize: usize,
         mask_va: u64,
@@ -4104,7 +4163,7 @@ impl LinuxEmuState {
         8
     }
 
-    fn sys_clock_getres(&self, mem: &GuestMem, clk_id: u64, res_va: u64) -> i64 {
+    fn sys_clock_getres(&self, mem: &mut GuestMem, clk_id: u64, res_va: u64) -> i64 {
         match clk_id {
             CLOCK_REALTIME
             | CLOCK_REALTIME_COARSE
@@ -4128,7 +4187,7 @@ impl LinuxEmuState {
 
     fn sys_clock_nanosleep(
         &self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         clk_id: u64,
         flags: u64,
         req_va: u64,
@@ -4170,7 +4229,7 @@ impl LinuxEmuState {
         0
     }
 
-    fn sys_gettimeofday(&self, mem: &GuestMem, tv_va: u64, tz_va: u64) -> i64 {
+    fn sys_gettimeofday(&self, mem: &mut GuestMem, tv_va: u64, tz_va: u64) -> i64 {
         if tv_va != 0 {
             let rt_ns = current_realtime_ns();
             let secs = (rt_ns / 1_000_000_000) as i64;
@@ -4191,7 +4250,7 @@ impl LinuxEmuState {
         0
     }
 
-    fn sys_sysinfo(&self, mem: &GuestMem, info_va: u64) -> i64 {
+    fn sys_sysinfo(&self, mem: &mut GuestMem, info_va: u64) -> i64 {
         let mono_ns = cairn::std::time::now_ns();
         let uptime = (mono_ns / 1_000_000_000) as i64;
         let (totalram, freeram, procs) = match cairn::std::sys::telemetry() {
@@ -4218,7 +4277,7 @@ impl LinuxEmuState {
         0
     }
 
-    fn sys_statfs(&self, mem: &GuestMem, path_va: u64, buf_va: u64) -> i64 {
+    fn sys_statfs(&self, mem: &mut GuestMem, path_va: u64, buf_va: u64) -> i64 {
         let raw = match mem.read_guest_cstr(path_va, 512) {
             Ok(p) => p,
             Err(e) => return e,
@@ -4233,7 +4292,7 @@ impl LinuxEmuState {
         write_linux_statfs(mem, buf_va)
     }
 
-    fn sys_fstatfs(&self, mem: &GuestMem, fd_num: i32, buf_va: u64) -> i64 {
+    fn sys_fstatfs(&self, mem: &mut GuestMem, fd_num: i32, buf_va: u64) -> i64 {
         if self.get_file(fd_num).is_err() {
             return EBADF;
         }
@@ -4242,7 +4301,7 @@ impl LinuxEmuState {
 
     fn sys_arch_prctl(
         &self,
-        mem: &GuestMem,
+        mem: &mut GuestMem,
         frame: &SyscallTrapFrame,
         code: u64,
         addr: u64,
@@ -4291,7 +4350,7 @@ fn normalize_path(path: &str) -> String {
     }
 }
 
-fn read_guest_sockaddr_in(mem: &GuestMem, addr_va: u64, addrlen: u32) -> Result<([u8; 4], u16), i64> {
+fn read_guest_sockaddr_in(mem: &mut GuestMem, addr_va: u64, addrlen: u32) -> Result<([u8; 4], u16), i64> {
     if addr_va == 0 || addrlen < 16 {
         return Err(EINVAL);
     }
@@ -4307,7 +4366,7 @@ fn read_guest_sockaddr_in(mem: &GuestMem, addr_va: u64, addrlen: u32) -> Result<
 }
 
 fn write_guest_sockaddr_in(
-    mem: &GuestMem,
+    mem: &mut GuestMem,
     addr_va: u64,
     addrlen_va: u64,
     ip: [u8; 4],
@@ -4349,7 +4408,7 @@ fn write_uts_field(dst: &mut [u8], text: &str) {
 
 /// Write architecture-accurate Linux `struct stat` into `stat_va`.
 fn write_linux_stat(
-    mem: &GuestMem,
+    mem: &mut GuestMem,
     arch_id: u32,
     stat_va: u64,
     ino: u64,
@@ -4510,7 +4569,7 @@ fn resolve_sysroot_stat(full_path: &str) -> Option<(u64, u32, u32, i64)> {
 }
 
 /// Write a 120-byte 64-bit Linux `struct statfs` (`aarch64` / `x86_64` / `riscv64`).
-fn write_linux_statfs(mem: &GuestMem, buf_va: u64) -> i64 {
+fn write_linux_statfs(mem: &mut GuestMem, buf_va: u64) -> i64 {
     let mut sfs = [0u8; 120];
     sfs[0..8].copy_from_slice(&EXT4_SUPER_MAGIC.to_le_bytes()); // f_type
     sfs[8..16].copy_from_slice(&4096i64.to_le_bytes()); // f_bsize

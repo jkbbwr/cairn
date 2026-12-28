@@ -189,6 +189,9 @@ impl<H: ShellHost> ShellHost for CaptureHost<'_, H> {
     fn store_seal(&mut self, name: &str) -> Result<(), i64> {
         self.inner.store_seal(name)
     }
+    fn store_unseal(&mut self, name: &str) -> Result<(), i64> {
+        self.inner.store_unseal(name)
+    }
     fn store_delete(&mut self, name: &str) -> Result<(), i64> {
         self.inner.store_delete(name)
     }
@@ -396,6 +399,12 @@ impl<H: ShellHost> ShellHost for CaptureHost<'_, H> {
     fn shutdown(&mut self, exit_code: u32) -> ! {
         self.inner.shutdown(exit_code)
     }
+    fn reboot(&mut self) -> ! {
+        self.inner.reboot()
+    }
+    fn trigger_topple(&mut self, mode: u32) -> Result<(), i64> {
+        self.inner.trigger_topple(mode)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -582,11 +591,15 @@ fn consume_redirect_target(
         let b = bytes[pos];
         match quote {
             Some(q) => {
-                if q == b'"' && b == b'\\' && pos + 1 < len {
+                if q == b'"' && b == b'\\' {
                     pos += 1;
-                    let ch = stage[pos..].chars().next().unwrap();
-                    out.push(ch);
-                    pos += ch.len_utf8();
+                    if pos < len {
+                        let ch = stage[pos..].chars().next().unwrap();
+                        out.push(ch);
+                        pos += ch.len_utf8();
+                    } else {
+                        out.push('\\');
+                    }
                 } else if b == q {
                     quote = None;
                     pos += 1;
@@ -616,12 +629,16 @@ fn consume_redirect_target(
                     quote = Some(b);
                     had_any = true;
                     pos += 1;
-                } else if b == b'\\' && pos + 1 < len {
+                } else if b == b'\\' {
                     pos += 1;
-                    let ch = stage[pos..].chars().next().unwrap();
-                    out.push(ch);
+                    if pos < len {
+                        let ch = stage[pos..].chars().next().unwrap();
+                        out.push(ch);
+                        pos += ch.len_utf8();
+                    } else {
+                        out.push('\\');
+                    }
                     had_any = true;
-                    pos += ch.len_utf8();
                 } else {
                     let chunk_start = pos;
                     while pos < len

@@ -377,7 +377,7 @@ pub(super) fn cmd_ping<H: ShellHost>(host: &mut H, args: &[String]) {
             .map(|c| c.default_ping_count.clamp(1, MAX_PING_COUNT))
             .unwrap_or(FALLBACK_PING_COUNT),
         Some(s) => match parse_u64_auto(s) {
-            Ok(v) if v >= 1 => (v as u16).min(MAX_PING_COUNT),
+            Ok(v) if v >= 1 => v.min(u64::from(MAX_PING_COUNT)) as u16,
             _ => {
                 host.write_str(&format!(
                     "{BOLD_RED}ping:{RESET} invalid count '{s}' (expected 1..={MAX_PING_COUNT})\n"

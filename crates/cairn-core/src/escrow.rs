@@ -49,6 +49,8 @@ pub struct EscrowEntry {
     pub kind_tag: u16,
     pub rights: u32,
     pub sender_cdt_node: u32,
+    /// Monotonic CDT node generation captured at `OP_CAP_SEND` to prevent slot-recycling ABA.
+    pub sender_cdt_gen: u64,
     /// Expiration timestamp in nanoseconds (`0` disables TTL expiration).
     pub expires_at_ns: u64,
 }
@@ -158,6 +160,33 @@ impl EscrowTable {
         sender_cdt_node: u32,
         expires_at_ns: u64,
     ) -> Result<GrantId, i64> {
+        self.send_with_gen(
+            endpoint_id,
+            sender_domain,
+            seq_token,
+            object_id,
+            kind_tag,
+            rights,
+            sender_cdt_node,
+            0,
+            expires_at_ns,
+        )
+    }
+
+    /// Enqueue a capability grant (`CAP_SEND`) recording the sender CDT node's monotonic generation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_with_gen(
+        &mut self,
+        endpoint_id: u64,
+        sender_domain: u32,
+        seq_token: u64,
+        object_id: u64,
+        kind_tag: u16,
+        rights: u32,
+        sender_cdt_node: u32,
+        sender_cdt_gen: u64,
+        expires_at_ns: u64,
+    ) -> Result<GrantId, i64> {
         let pending = self.pending_for_endpoint(endpoint_id);
         if pending >= self.max_per_endpoint {
             return Err(errno::ERR_QUOTA);
@@ -173,6 +202,7 @@ impl EscrowTable {
             kind_tag,
             rights,
             sender_cdt_node,
+            sender_cdt_gen,
             expires_at_ns,
         };
 

@@ -24,10 +24,10 @@ pub mod smart_http;
 pub mod zlib;
 
 pub use error::{GitError, GitResult};
-pub use index::{Index, IndexEntry};
+pub use index::{Index, IndexEntry, is_safe_worktree_path};
 pub use object::{
     Commit, GitObject, MODE_BLOB, MODE_BLOB_EXEC, MODE_GITLINK, MODE_SYMLINK, MODE_TREE,
-    ObjectKind, Signature, Tag, TreeEntry, encode_tree, parse_tree,
+    ObjectKind, Signature, Tag, TreeEntry, encode_tree, is_safe_tree_entry_name, parse_tree,
 };
 pub use pack::{
     OBJ_BLOB, OBJ_COMMIT, OBJ_OFS_DELTA, OBJ_REF_DELTA, OBJ_TAG, OBJ_TREE, PackBuildEntry,
@@ -35,7 +35,7 @@ pub use pack::{
 };
 pub use repo::{
     FileDiff, FsDirEntry, GitFs, HeadState, MemGitFs, RepoStatus, Repository, ShowOutput,
-    format_unified_diff,
+    format_unified_diff, is_safe_branch_name, is_safe_ref_name,
 };
 pub use sha1::{Oid, Sha1, sha1};
 pub use smart_http::{
@@ -684,5 +684,75 @@ mod tests {
         let mut err_resp = Vec::new();
         err_resp.extend_from_slice(&encode_pkt_line(b"\x03fatal: repo not found\n"));
         assert!(parse_upload_pack_response(&err_resp).is_err());
+    }
+
+    #[test]
+    fn rejects_path_traversal_and_malformed_counts() {
+        let oid = Oid::hash_object("blob", b"evil");
+
+        // 1. Tree entries with traversal or .git must be rejected by parse_tree.
+        for bad_name in ["..", ".", ".git", ".GIT", "../escape", "a/b", "a\\b", ""] {
+            let mut raw_tree = format!("100644 {bad_name}\0").into_bytes();
+            raw_tree.extend_from_slice(oid.as_bytes());
+            assert!(
+                parse_tree(&raw_tree).is_err(),
+                "parse_tree must reject '{bad_name}'"
+            );
+        }
+
+        // 2. Crafted index with traversal path must be rejected by Index::parse.
+        let mut bad_idx = Index::new();
+        bad_idx.add_or_update(IndexEntry::new(
+            String::from("../../escape.txt"),
+            oid,
+            4,
+            MODE_BLOB,
+        ));
+        let bad_idx_bytes = bad_idx.encode();
+        assert!(matches!(
+            Index::parse(&bad_idx_bytes),
+            Err(GitError::CorruptIndex(_))
+        ));
+
+        // 3. Crafted index with huge entry count (0xFFFF_FFFF) and valid SHA-1 must not panic/OOM.
+        let mut fake_idx = Vec::new();
+        fake_idx.extend_from_slice(b"DIRC");
+        fake_idx.extend_from_slice(&2u32.to_be_bytes());
+        fake_idx.extend_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        let fake_idx_sha = sha1(&fake_idx);
+        fake_idx.extend_from_slice(&fake_idx_sha);
+        assert!(matches!(
+            Index::parse(&fake_idx),
+            Err(GitError::CorruptIndex(_))
+        ));
+
+        // 4. Crafted packfile with huge obj_count (0xFFFF_FFFF) and valid SHA-1 must not panic/OOM.
+        let mut fake_pack = Vec::new();
+        fake_pack.extend_from_slice(b"PACK");
+        fake_pack.extend_from_slice(&2u32.to_be_bytes());
+        fake_pack.extend_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        let fake_pack_sha = sha1(&fake_pack);
+        fake_pack.extend_from_slice(&fake_pack_sha);
+        assert!(matches!(
+            unpack_packfile(&fake_pack),
+            Err(GitError::CorruptPack(_))
+        ));
+
+        // 5. Delta varint setting bit 63 or exceeding MAX_DELTA_OUTPUT_BYTES must fail cleanly.
+        let overflow_delta = [
+            0x00, // src_size = 0
+            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01, // dst_size = 1 << 63
+        ];
+        assert!(matches!(
+            apply_delta(b"", &overflow_delta),
+            Err(GitError::CorruptPack(_))
+        ));
+
+        // 6. Unsafe ref/branch names must be rejected by write_ref & checkout_commit_tree.
+        let mut repo = Repository::init(MemGitFs::new(), "/repo").unwrap();
+        assert!(repo.write_ref("refs/heads/../../evil", oid).is_err());
+        assert!(repo.write_ref("config", oid).is_err());
+        assert!(repo.checkout_commit_tree(oid, Some("../../evil")).is_err());
+        assert!(repo.create_branch("../escape").is_err());
     }
 }

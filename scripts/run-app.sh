@@ -138,6 +138,16 @@ find_tool() {
 CACHE_DIR="$ROOT_DIR/build/run-app"
 mkdir -p "$CACHE_DIR"
 
+TMP_DIR=""
+KERNEL_TMP=""
+INIT_TMP=""
+cleanup_tmp() {
+    [[ -n "$TMP_DIR" ]] && rm -rf "$TMP_DIR"
+    [[ -n "$KERNEL_TMP" ]] && rm -f "$KERNEL_TMP"
+    [[ -n "$INIT_TMP" ]] && rm -f "$INIT_TMP"
+}
+trap cleanup_tmp EXIT
+
 if [[ "$ARCH" == "aarch64" ]]; then
     KERNEL_IMAGE="$CACHE_DIR/direct-Image-aarch64"
     INIT_CACHE="$CACHE_DIR/init"
@@ -146,7 +156,7 @@ else
     INIT_CACHE="$CACHE_DIR/init-$ARCH"
 fi
 
-# 1. Build or reuse cached direct-boot kernel + init.elf
+# 1. Build or reuse cached direct-boot kernel + init.elf (atomic rename avoids concurrent corruption)
 if [[ "$REBUILD_KERNEL" == "1" || ! -f "$KERNEL_IMAGE" || ! -f "$INIT_CACHE" ]]; then
     echo "[run-app] Building cached direct-boot kernel & init ($ARCH, $PROFILE_DIR)..." >&2
     cargo build \
@@ -165,19 +175,25 @@ if [[ "$REBUILD_KERNEL" == "1" || ! -f "$KERNEL_IMAGE" || ! -f "$INIT_CACHE" ]];
         --quiet
 
     BIN_DIR="$ROOT_DIR/target/$TARGET/$PROFILE_DIR"
+    KERNEL_TMP="$(mktemp "$CACHE_DIR/.kernel-$ARCH.XXXXXX")"
+    INIT_TMP="$(mktemp "$CACHE_DIR/.init-$ARCH.XXXXXX")"
     if [[ "$ARCH" == "aarch64" ]]; then
         OBJCOPY="$(find_tool llvm-objcopy || find_tool rust-objcopy)" || {
             echo "[run-app] error: llvm-objcopy / rust-objcopy not found (install rustup component llvm-tools)" >&2
             exit 1
         }
-        "$OBJCOPY" -O binary "$BIN_DIR/cairn-kernel" "$KERNEL_IMAGE"
+        "$OBJCOPY" -O binary "$BIN_DIR/cairn-kernel" "$KERNEL_TMP"
     else
-        cp "$BIN_DIR/cairn-kernel" "$KERNEL_IMAGE"
+        cp "$BIN_DIR/cairn-kernel" "$KERNEL_TMP"
     fi
-    cp "$BIN_DIR/init" "$INIT_CACHE"
+    cp "$BIN_DIR/init" "$INIT_TMP"
     if STRIP_TOOL="$(find_tool llvm-strip || true)" && [[ -n "$STRIP_TOOL" ]]; then
-        "$STRIP_TOOL" --strip-debug "$INIT_CACHE" || true
+        "$STRIP_TOOL" --strip-debug "$INIT_TMP" || true
     fi
+    mv -f "$KERNEL_TMP" "$KERNEL_IMAGE"
+    KERNEL_TMP=""
+    mv -f "$INIT_TMP" "$INIT_CACHE"
+    INIT_TMP=""
 fi
 
 # 2. Resolve <pkg_or_elf> and build ONLY that single crate (or accept prebuilt ELF directly)
@@ -257,10 +273,10 @@ PY
     fi
 fi
 
-# 3. Pack minimal flat ustar initrd containing ONLY init.elf + <bin> + run.cmd
-STAGE_DIR="$CACHE_DIR/stage-$ARCH"
-BUNDLE_TAR="$CACHE_DIR/bundle-$ARCH.tar"
-rm -rf "$STAGE_DIR" "$BUNDLE_TAR"
+# 3. Pack minimal flat ustar initrd in a per-invocation temp directory
+TMP_DIR="$(mktemp -d "$CACHE_DIR/run-$ARCH.XXXXXX")"
+STAGE_DIR="$TMP_DIR/stage"
+BUNDLE_TAR="$TMP_DIR/bundle.tar"
 mkdir -p "$STAGE_DIR"
 
 cp "$INIT_CACHE" "$STAGE_DIR/init.elf"
@@ -355,5 +371,9 @@ except subprocess.TimeoutExpired:
     sys.exit(124)
 PY
 else
-    exec "${QEMU_CMD[@]}" </dev/null
+    set +e
+    "${QEMU_CMD[@]}" </dev/null
+    QEMU_RC=$?
+    set -e
+    exit "$QEMU_RC"
 fi

@@ -353,6 +353,17 @@ fn run_interactive(grid: &mut TermGrid, title: &str, sak_mode: bool) -> Result<(
                             let lossy = String::from_utf8_lossy(&rx_buf[..n]);
                             grid.write_str(&lossy);
                         }
+                        let reply = grid.take_responses();
+                        if !reply.is_empty() {
+                            let _ = cairn::__rt::with_runtime(|rt| {
+                                let _ = ch.client.master_write(
+                                    rt.sys,
+                                    ch.pty_id,
+                                    ch.master_token,
+                                    &reply,
+                                );
+                            });
+                        }
                     }
                     Some(Err(e)) if e == cairn_abi::errno::ERR_AGAIN => break,
                     Some(Ok(_)) | Some(Err(_)) | None => {

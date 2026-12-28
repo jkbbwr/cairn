@@ -660,12 +660,27 @@ impl Trb {
     /// Builds a Control Data Stage TRB (type `3`).
     #[inline]
     pub const fn data_stage(buf_iova: u64, transfer_len: u32, dir_in: bool, ioc: bool) -> Self {
+        Self::data_stage_with_isp(buf_iova, transfer_len, dir_in, ioc, false)
+    }
+
+    /// Builds a Control Data Stage TRB (type `3`) with optional Interrupt on Short Packet (`ISP`).
+    #[inline]
+    pub const fn data_stage_with_isp(
+        buf_iova: u64,
+        transfer_len: u32,
+        dir_in: bool,
+        ioc: bool,
+        isp: bool,
+    ) -> Self {
         let mut control = (trb_type::DATA_STAGE as u32) << 10;
         if dir_in {
             control |= TRB_DIR_IN;
         }
         if ioc {
             control |= TRB_IOC;
+        }
+        if isp {
+            control |= TRB_ISP;
         }
         Self {
             param: buf_iova,
@@ -1234,6 +1249,7 @@ pub struct TrbRing {
     base_iova: u64,
     capacity: usize,
     enqueue_idx: usize,
+    in_flight: usize,
     pcs: bool,
 }
 
@@ -1265,6 +1281,7 @@ impl TrbRing {
             base_iova,
             capacity,
             enqueue_idx: 0,
+            in_flight: 0,
             pcs: true,
         })
     }
@@ -1299,6 +1316,45 @@ impl TrbRing {
         self.enqueue_idx
     }
 
+    /// DMA IOVA of the next TRB slot to be written (suitable for `Set TR Dequeue Pointer`).
+    #[inline]
+    pub const fn enqueue_iova(&self) -> u64 {
+        self.base_iova + (self.enqueue_idx as u64) * (size_of::<Trb>() as u64)
+    }
+
+    /// Number of TRBs currently tracked as in-flight awaiting completion.
+    #[inline]
+    pub const fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
+    /// Number of free usable TRB slots available without overwriting in-flight TRBs.
+    #[inline]
+    pub const fn free_slots(&self) -> usize {
+        self.usable_slots().saturating_sub(self.in_flight)
+    }
+
+    /// Marks `count` in-flight TRBs as completed (reclaiming their ring slots).
+    #[inline]
+    pub fn complete(&mut self, count: usize) {
+        self.in_flight = self.in_flight.saturating_sub(count);
+    }
+
+    /// Clears in-flight tracking after advancing the hardware TR Dequeue Pointer to `enqueue_iova()`.
+    #[inline]
+    pub fn reset_in_flight(&mut self) {
+        self.in_flight = 0;
+    }
+
+    /// Enqueues `trb` only if at least one free slot is available (preventing overwrite of
+    /// uncompleted in-flight TRBs).
+    pub fn try_push(&mut self, trb: Trb) -> Option<u64> {
+        if self.in_flight >= self.usable_slots() {
+            return None;
+        }
+        Some(self.push(trb))
+    }
+
     /// Enqueues a single TRB with the active Producer Cycle State (`PCS`) and returns
     /// the DMA IOVA of the written TRB slot (for correlating completion events).
     ///
@@ -1331,6 +1387,9 @@ impl TrbRing {
             }
             self.enqueue_idx = 0;
             self.pcs = !self.pcs;
+        }
+        if self.in_flight < self.usable_slots() {
+            self.in_flight += 1;
         }
         dma_wmb();
         trb_iova

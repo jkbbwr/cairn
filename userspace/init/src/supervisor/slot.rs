@@ -204,7 +204,7 @@ impl InitShellHost {
     ) {
         if let Some((_, old_dom, old_db)) = slot {
             self.teardown_ring_service_caps(old_dom, ep, old_db, quota_cap, ring_va);
-        } else {
+        } else if dead_cap != CapId::INVALID {
             self.revoke_cascade(dead_cap);
         }
     }
@@ -235,6 +235,7 @@ impl InitShellHost {
             max_restarts: DEFAULT_MAX_SUPERVISED_RESTARTS,
             lifecycle_mailbox_va: 0,
             doorbell_cap: None,
+            is_core_service: true,
         });
     }
 

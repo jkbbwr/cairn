@@ -18,8 +18,8 @@ pub(crate) use io_trait::{
     ProcStoreSnap,
 };
 pub(crate) use runner::{
-    INSPECT_QUERY_ENTRY_VA, INSPECT_QUERY_FAULT_FAR, INSPECT_QUERY_FAULT_PC, compute_load_bias,
-    effective_child_quota, format_crash_summary, inspect_domain_field, push_proc_cqe,
-    run_proc_program, run_proc_program_with_props,
+    INSPECT_QUERY_ENTRY_VA, INSPECT_QUERY_FAULT_FAR, INSPECT_QUERY_FAULT_PC, MAX_PROC_SQE_BATCH,
+    compute_load_bias, effective_child_quota, format_crash_summary, inspect_domain_field,
+    push_proc_cqe, run_proc_program, run_proc_program_with_props,
 };
-pub(crate) use shell_io::ShellProcIo;
+pub(crate) use shell_io::{PendingStorePut, ShellProcIo};

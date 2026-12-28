@@ -40,6 +40,9 @@ pub const HDA_PCM_PERIODS: usize = 4;
 pub const HDA_PCM_PERIOD_BYTES: usize = 4096;
 /// Total cyclic PCM DMA ring size per stream (16 KiB = 4,096 stereo S16LE frames).
 pub const HDA_PCM_BUF_BYTES: usize = HDA_PCM_PERIODS * HDA_PCM_PERIOD_BYTES;
+/// Wall-clock ticks (at 24 MHz nominal) corresponding to one full `HDA_PCM_BUF_BYTES` cycle
+/// (4,096 frames / 48,000 Hz * 24,000,000 Hz = 2,048,000 ticks ≈ 85.33 ms).
+const HDA_PCM_BUF_WALCLK_TICKS: u32 = 2_048_000;
 
 // 64 KiB DMA pool offsets (128-byte aligned per Intel HDA spec §3.3.18 / §3.6.3).
 const OFF_CORB: usize = 0x0000; // 256 * 4B = 1 KiB
@@ -223,15 +226,15 @@ pub struct HdaCodecInfo {
 #[inline]
 pub const fn encode_hda_verb(cad: u8, nid: u8, verb: u32, payload: u32) -> u32 {
     let base = ((cad as u32 & 0x0F) << 28) | ((nid as u32) << 20);
-    if verb >= 0xF00 {
-        // 12-bit verb + 8-bit payload
-        base | ((verb & 0xFFF) << 8) | (payload & 0xFF)
-    } else if verb >= 0x700 {
-        // 12-bit verb + 8-bit payload
-        base | ((verb & 0xFFF) << 8) | (payload & 0xFF)
-    } else {
-        // 4-bit verb (0x200 / 0x300 / 0xA00 / 0xB00) + 16-bit payload
+    if matches!(
+        verb,
+        0x200 | 0x300 | 0x400 | 0x500 | 0xA00 | 0xB00 | 0xC00 | 0xD00
+    ) {
+        // 4-bit verb (0x200 / 0x300 / 0xA00 / 0xB00, etc.) + 16-bit payload
         base | ((verb & 0xF00) << 8) | (payload & 0xFFFF)
+    } else {
+        // 12-bit verb + 8-bit payload
+        base | ((verb & 0xFFF) << 8) | (payload & 0xFF)
     }
 }
 
@@ -255,6 +258,7 @@ pub struct HdaController {
     in_running: bool,
     out_write_pos: usize,
     out_last_lpib: usize,
+    out_last_walclk: u32,
     out_buffered: usize,
     in_read_pos: usize,
 }
@@ -320,6 +324,7 @@ impl HdaController {
             in_running: false,
             out_write_pos: 0,
             out_last_lpib: 0,
+            out_last_walclk: 0,
             out_buffered: 0,
             in_read_pos: 0,
         };
@@ -814,11 +819,13 @@ impl HdaController {
         dma_wmb();
         self.mmio_write32(base + SD_CTL, ctl);
         dma_mb();
+        self.out_last_walclk = self.wall_clock();
         self.out_running = true;
     }
 
-    /// Stops the hardware output DMA stream (`OSD0`), zeroes the DMA output ring, and
-    /// resynchronizes the software write cursor to the hardware `LPIB`.
+    /// Stops the hardware output DMA stream (`OSD0`), waits for hardware quiescence, zeroes
+    /// the DMA output ring, and resynchronizes the software write cursor to the frame-aligned
+    /// hardware `LPIB`.
     pub fn stop_output(&mut self) {
         if !self.out_running {
             return;
@@ -826,20 +833,28 @@ impl HdaController {
         let base = self.sd_offset(self.out_sd_idx());
         let ctl = (OUT_STREAM_TAG as u32) << SD_CTL_STRM_SHIFT;
         self.mmio_write32(base + SD_CTL, ctl);
+        for _ in 0..100_000 {
+            if (self.mmio_read32(base + SD_CTL) & SD_CTL_RUN) == 0 {
+                break;
+            }
+            spin_loop();
+        }
         dma_mb();
         unsafe {
             ptr::write_bytes(self.dma_va.add(OFF_PCM_OUT), 0, HDA_PCM_BUF_BYTES);
         }
         dma_wmb();
         self.out_running = false;
-        let lpib = (self.output_lpib() as usize) % HDA_PCM_BUF_BYTES;
+        let lpib = ((self.output_lpib() as usize) % HDA_PCM_BUF_BYTES) & !3;
         self.out_write_pos = lpib;
         self.out_last_lpib = lpib;
+        self.out_last_walclk = self.wall_clock();
         self.out_buffered = 0;
     }
 
-    /// Synchronizes `out_write_pos` / `out_last_lpib` to the current hardware `LPIB` while
-    /// output DMA is stopped and zeroes the DMA ring so pre-filled PCM starts cleanly at `LPIB`.
+    /// Synchronizes `out_write_pos` / `out_last_lpib` to the current frame-aligned hardware
+    /// `LPIB` while output DMA is stopped and zeroes the DMA ring so pre-filled PCM starts
+    /// cleanly at `LPIB`.
     #[inline]
     pub fn sync_output_write_pos(&mut self) {
         if !self.out_running {
@@ -847,23 +862,43 @@ impl HdaController {
                 ptr::write_bytes(self.dma_va.add(OFF_PCM_OUT), 0, HDA_PCM_BUF_BYTES);
             }
             dma_wmb();
-            let lpib = (self.output_lpib() as usize) % HDA_PCM_BUF_BYTES;
+            let lpib = ((self.output_lpib() as usize) % HDA_PCM_BUF_BYTES) & !3;
             self.out_write_pos = lpib;
             self.out_last_lpib = lpib;
+            self.out_last_walclk = self.wall_clock();
             self.out_buffered = 0;
         }
     }
 
-    /// Advances the software playback tracker to the latest hardware `LPIB`, zeroes the
-    /// already-played `[out_last_lpib .. lpib)` window in the DMA ring so stalled hosts can
-    /// never loop stale audio, and recovers cleanly from underruns (`consumed >= out_buffered`).
+    /// Advances the software playback tracker to the latest frame-aligned hardware `LPIB`,
+    /// zeroes the already-played `[out_last_lpib .. lpib)` window in the DMA ring so stalled
+    /// hosts can never loop stale audio, detects >= 1 full-ring wall-clock wrap stalls, and
+    /// recovers cleanly from underruns (`consumed >= out_buffered`).
     ///
     /// Returns the number of bytes consumed by hardware DMA since the previous call.
     pub fn advance_output_lpib(&mut self) -> usize {
         if !self.out_running {
             return 0;
         }
-        let lpib = (self.output_lpib() as usize) % HDA_PCM_BUF_BYTES;
+        let now_walclk = self.wall_clock();
+        let elapsed_walclk = now_walclk.wrapping_sub(self.out_last_walclk);
+        self.out_last_walclk = now_walclk;
+
+        let lpib = ((self.output_lpib() as usize) % HDA_PCM_BUF_BYTES) & !3;
+        if elapsed_walclk >= HDA_PCM_BUF_WALCLK_TICKS {
+            // Delay exceeded one full cyclic ring (>= 85.33 ms): modular LPIB delta aliases
+            // across wraps, so zero the entire ring and resync cleanly to `lpib`.
+            unsafe {
+                ptr::write_bytes(self.dma_va.add(OFF_PCM_OUT), 0, HDA_PCM_BUF_BYTES);
+            }
+            dma_wmb();
+            let prev_buffered = self.out_buffered;
+            self.out_last_lpib = lpib;
+            self.out_write_pos = lpib;
+            self.out_buffered = 0;
+            return prev_buffered.max(HDA_PCM_BUF_BYTES);
+        }
+
         let consumed = (lpib + HDA_PCM_BUF_BYTES - self.out_last_lpib) % HDA_PCM_BUF_BYTES;
         if consumed > 0 {
             let first = consumed.min(HDA_PCM_BUF_BYTES - self.out_last_lpib);
@@ -899,7 +934,7 @@ impl HdaController {
         }
         let base = self.sd_offset(self.in_sd_idx());
         self.mmio_write8(base + SD_STS, SD_STS_CLEAR_ALL);
-        self.in_read_pos = (self.mmio_read32(base + SD_LPIB) as usize) % HDA_PCM_BUF_BYTES;
+        self.in_read_pos = ((self.mmio_read32(base + SD_LPIB) as usize) % HDA_PCM_BUF_BYTES) & !3;
         let ctl = ((IN_STREAM_TAG as u32) << SD_CTL_STRM_SHIFT) | SD_CTL_RUN | SD_CTL_IOCE;
         dma_wmb();
         self.mmio_write32(base + SD_CTL, ctl);
@@ -908,7 +943,7 @@ impl HdaController {
         Ok(())
     }
 
-    /// Stops the hardware input DMA stream (`ISD0`).
+    /// Stops the hardware input DMA stream (`ISD0`) and waits for hardware quiescence.
     pub fn stop_input(&mut self) {
         if !self.in_running || self.iss == 0 {
             return;
@@ -916,6 +951,12 @@ impl HdaController {
         let base = self.sd_offset(self.in_sd_idx());
         let ctl = (IN_STREAM_TAG as u32) << SD_CTL_STRM_SHIFT;
         self.mmio_write32(base + SD_CTL, ctl);
+        for _ in 0..100_000 {
+            if (self.mmio_read32(base + SD_CTL) & SD_CTL_RUN) == 0 {
+                break;
+            }
+            spin_loop();
+        }
         dma_mb();
         self.in_running = false;
     }
@@ -1054,15 +1095,33 @@ impl HdaController {
         close_cap_best_effort(sys, next_ud, self.iommu_cap);
     }
 
-    /// Cleanly halts all DMA streams, stops CORB/RIRB, resets the HDA controller, and unmaps
-    /// the DMA pool from the hardware IOMMU domain.
+    /// Cleanly halts all DMA streams, stops CORB/RIRB, resets the HDA controller, waits for
+    /// hardware quiescence, and unmaps the DMA pool from the hardware IOMMU domain.
     pub fn shutdown_and_unmap(mut self, sys: &mut SystemRing, next_ud: &mut u64) -> Result<(), i64> {
         self.stop_output();
         self.stop_input();
         self.mmio_write8(REG_CORBCTL, 0);
         self.mmio_write8(REG_RIRBCTL, 0);
+        for _ in 0..100_000 {
+            if (self.mmio_read8(REG_CORBCTL) & CORBCTL_RUN) == 0
+                && (self.mmio_read8(REG_RIRBCTL) & RIRBCTL_DMAEN) == 0
+            {
+                break;
+            }
+            spin_loop();
+        }
         self.mmio_write32(REG_INTCTL, 0);
         self.mmio_write32(REG_GCTL, 0);
+        for spin in 0..RESET_POLL_SPINS {
+            if (self.mmio_read32(REG_GCTL) & GCTL_CRST) == 0 {
+                break;
+            }
+            if (spin + 1) % YIELD_EVERY == 0 {
+                let _ = ring_enter(enter_flags::YIELD, 0, 0);
+            } else {
+                spin_loop();
+            }
+        }
         dma_mb();
         // Acknowledge any stray interrupt status before unmapping.
         let _ = self.mmio_read32(REG_INTSTS);

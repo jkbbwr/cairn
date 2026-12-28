@@ -13,7 +13,7 @@
 use core::panic::PanicInfo;
 
 use cairn_abi::{CapId, Cqe, errno};
-use cairn_rt::{SystemRing, UserBootstrap, fill_random_csprng};
+use cairn_rt::{SystemRing, UserBootstrap, bump_ud, fill_random_csprng};
 use cairn_std::DemandZeroHeap;
 use cairn_svc::pty::{MAX_PTY_CLIENTS, PTY_SVC_SHUTDOWN_MARKER, PtyTable, pty_op};
 use cairn_svc::{
@@ -30,6 +30,8 @@ const SYS_UD_DOORBELL_BASE: u64 = 0x7500_0000_0000_0000;
 
 /// Multi-ring Dekker `OP_WAIT_ANY` idle park timeout (50 ms; any peer doorbell wakes immediately).
 const IDLE_WAIT_ANY_TIMEOUT_NS: u64 = 50_000_000;
+/// Short bounded poll timeout (1 ms) when at least one direct client is CQ-backpressured.
+const BACKPRESSURE_POLL_TIMEOUT_NS: u64 = 1_000_000;
 
 /// Disjoint high-VA ring pool (`64 GiB` mark) + kernel auto-allocated CSpace slots (`ep_cap_base = 0`)
 /// for up to 64 direct SPSC PTY client channels.
@@ -42,7 +44,12 @@ const CLIENT_SLOT_CONFIG: ClientSlotConfig = ClientSlotConfig {
     default_slot_size: 0,
 };
 
-type PtyClientTable = ClientSlotTable<(), MAX_PTY_CLIENTS>;
+struct ClientSlotState {
+    pending_cqe: Option<Cqe>,
+    backpressured: bool,
+}
+
+type PtyClientTable = ClientSlotTable<ClientSlotState, MAX_PTY_CLIENTS>;
 
 /// Draws 256 bits of CSPRNG seed entropy from Ring-0's `OP_RANDOM` (`RANDOM_INLINE`)
 /// to mint unforgeable 64-bit PTY master/slave capability tokens.
@@ -123,7 +130,12 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                             sqe.cap_or_grant,
                             seq_token,
                             0,
-                            |_, _, _| Ok(()),
+                            |_, _, _| {
+                                Ok(ClientSlotState {
+                                    pending_cqe: None,
+                                    backpressured: false,
+                                })
+                            },
                         ) {
                             Ok(()) => errno::OK,
                             Err(e) => e,
@@ -156,18 +168,50 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
 
         // 2. Direct client slots (`term`, `sh`, `sshd`, ...): all PTY ops enforced per-PTY via
         //    64-bit `master_token` / `slave_token`; supervisor control ops denied with ERR_PERM.
+        //    Never call unbounded `push_cqe_retry` on direct clients: bound popped SQEs to
+        //    available CQ space and stash any undeliverable reply so a stalled or malicious
+        //    client cannot deadlock other PTYs or the supervisor channel.
+        let mut any_backpressured = false;
         for slot in 0..MAX_PTY_CLIENTS {
             let Some(c) = clients.get_mut(slot) else {
                 continue;
             };
-            let (cbatch, clen) =
-                c.server
-                    .poll_batch::<DEFAULT_MAX_BATCH>(|_| false, PtyTable::prepare_sqe);
-            if clen == 0 {
+            c.meta.backpressured = false;
+
+            let mut client_did_work = false;
+            if let Some(pending) = c.meta.pending_cqe {
+                if c.server.peer_mut().push_cqe(pending).is_ok() {
+                    c.meta.pending_cqe = None;
+                    client_did_work = true;
+                } else {
+                    c.server.peer_mut().flush_cq();
+                    c.meta.backpressured = true;
+                    any_backpressured = true;
+                    continue;
+                }
+            }
+
+            let cq_free = c.server.peer_mut().cq_free_slots() as usize;
+            if cq_free == 0 {
+                if client_did_work {
+                    did_work = true;
+                    c.server.commit_and_notify(&mut sys);
+                }
+                if c.server.peer_mut().has_pending_sq() {
+                    c.meta.backpressured = true;
+                    any_backpressured = true;
+                }
                 continue;
             }
-            did_work = true;
-            for &(sqe, err) in &cbatch[..clen] {
+
+            let max_pop = cq_free.min(DEFAULT_MAX_BATCH);
+            for _ in 0..max_pop {
+                let (cbatch, clen) = c.server.poll_batch::<1>(|_| false, PtyTable::prepare_sqe);
+                if clen == 0 {
+                    break;
+                }
+                client_did_work = true;
+                let (sqe, err) = cbatch[0];
                 let reply = match sqe.opcode {
                     pty_op::ATTACH_CLIENT | pty_op::DETACH_CLIENT | pty_op::SHUTDOWN => {
                         Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
@@ -176,23 +220,48 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                         ServerAction::Reply(cqe) | ServerAction::Shutdown(cqe) => cqe,
                     },
                 };
-                c.server.push_cqe_retry(reply);
+                if c.server.peer_mut().push_cqe(reply).is_err() {
+                    c.meta.pending_cqe = Some(reply);
+                    c.meta.backpressured = true;
+                    any_backpressured = true;
+                    break;
+                }
             }
-            c.server.commit_and_notify(&mut sys);
+
+            if client_did_work {
+                did_work = true;
+                c.server.commit_and_notify(&mut sys);
+            }
         }
 
         if did_work {
             continue;
         }
 
-        // 3. Race-free multi-ring Dekker idle park across bootstrap + all active client rings.
-        clients.park_with_wait_any(
-            &mut server,
-            &mut sys,
-            active_bitmap,
-            &mut next_ud,
-            IDLE_WAIT_ANY_TIMEOUT_NS,
-        );
+        // 3. Race-free multi-ring Dekker idle park across bootstrap + active ready client rings.
+        if !any_backpressured {
+            clients.park_with_wait_any(
+                &mut server,
+                &mut sys,
+                active_bitmap,
+                &mut next_ud,
+                IDLE_WAIT_ANY_TIMEOUT_NS,
+            );
+        } else {
+            let primary_empty = server.peer_mut().arm_notify_and_check_empty();
+            let mut ready_clients_empty = true;
+            for c in clients.iter_mut() {
+                if !c.meta.backpressured && !c.server.peer_mut().arm_notify_and_check_empty() {
+                    ready_clients_empty = false;
+                }
+            }
+            if primary_empty
+                && ready_clients_empty
+                && !active_bitmap.any_pending(server.watch_words())
+            {
+                let _ = sys.park_until_wakeup(BACKPRESSURE_POLL_TIMEOUT_NS, bump_ud(&mut next_ud));
+            }
+        }
     }
 
     RpcServer::shutdown_and_park(&mut sys, PTY_SVC_SHUTDOWN_MARKER)

@@ -13,16 +13,39 @@ use crate::layout::{
 
 use super::Ext4Volume;
 
+/// Three-state logical-to-physical block mapping result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BlockMapping {
+    /// Sparse hole (no physical block allocated).
+    Hole,
+    /// Initialized data extent mapped to physical block `u64`.
+    Mapped(u64),
+    /// Preallocated unwritten extent (`ee_len > 32768`) backed by physical block `u64`.
+    Unwritten(u64),
+}
+
 impl<B: BlockDevice> Ext4Volume<B> {
-    pub(super) fn map_logical_block(&mut self, inode: &Inode, lblk: u32) -> Result<Option<u64>, i64> {
+    pub(super) fn map_logical_block_state(
+        &mut self,
+        inode: &Inode,
+        lblk: u32,
+    ) -> Result<BlockMapping, i64> {
         if inode.has_extents() {
             self.map_extent_block(&inode.block, lblk)
         } else {
             self.map_classic_block(inode, lblk)
+                .map(|opt| opt.map_or(BlockMapping::Hole, BlockMapping::Mapped))
         }
     }
 
-    fn map_extent_block(&mut self, root_buf: &[u8], lblk: u32) -> Result<Option<u64>, i64> {
+    pub(super) fn map_logical_block(&mut self, inode: &Inode, lblk: u32) -> Result<Option<u64>, i64> {
+        match self.map_logical_block_state(inode, lblk)? {
+            BlockMapping::Mapped(pblk) => Ok(Some(pblk)),
+            BlockMapping::Hole | BlockMapping::Unwritten(_) => Ok(None),
+        }
+    }
+
+    fn map_extent_block(&mut self, root_buf: &[u8], lblk: u32) -> Result<BlockMapping, i64> {
         let mut hdr = ExtentHeader::from_bytes(root_buf)?;
         let mut node_buf = root_buf.to_vec();
         let block_size = self.block_size();
@@ -37,7 +60,7 @@ impl<B: BlockDevice> Ext4Volume<B> {
 
             let entries = hdr.entries as usize;
             if entries == 0 {
-                return Ok(None);
+                return Ok(BlockMapping::Hole);
             }
 
             let mut chosen: Option<ExtentIdx> = None;
@@ -55,7 +78,7 @@ impl<B: BlockDevice> Ext4Volume<B> {
             }
 
             let Some(idx) = chosen else {
-                return Ok(None);
+                return Ok(BlockMapping::Hole);
             };
             let child_phys = idx.leaf_phys();
             node_buf.resize(block_size, 0);
@@ -77,14 +100,15 @@ impl<B: BlockDevice> Ext4Volume<B> {
             let leaf = ExtentLeaf::from_bytes(&node_buf[off..off + EXT4_EXT_ENTRY_SIZE]);
             let len = leaf.block_len();
             if lblk >= leaf.ee_block && lblk < leaf.ee_block.saturating_add(len) {
+                let pblk = leaf.start_phys() + (lblk - leaf.ee_block) as u64;
                 if leaf.is_unwritten() {
-                    return Ok(None);
+                    return Ok(BlockMapping::Unwritten(pblk));
                 }
-                return Ok(Some(leaf.start_phys() + (lblk - leaf.ee_block) as u64));
+                return Ok(BlockMapping::Mapped(pblk));
             }
         }
 
-        Ok(None)
+        Ok(BlockMapping::Hole)
     }
 
     /// Classic ext2/ext3 direct + single/double indirect block lookup (read fallback).
@@ -159,10 +183,17 @@ impl<B: BlockDevice> Ext4Volume<B> {
             }
 
             // Exceeded 4 inline extents -> promote to depth-1 extent tree!
+            let new_blocks_lo = inode
+                .blocks_lo
+                .checked_add(sectors_per_block)
+                .ok_or(errno::ERR_OVERFLOW)?;
             let leaf_pblk = self.alloc_block(Some(pblk + 1))?;
             let mut leaf_buf = vec![0u8; block_size];
             write_extent_leaves(&mut leaf_buf, &leaves, node_max, 0);
-            self.write_block(leaf_pblk, &leaf_buf)?;
+            if let Err(e) = self.write_block(leaf_pblk, &leaf_buf) {
+                let _ = self.free_block(leaf_pblk);
+                return Err(e);
+            }
 
             inode.block.fill(0);
             let root_hdr = ExtentHeader {
@@ -175,11 +206,7 @@ impl<B: BlockDevice> Ext4Volume<B> {
             root_hdr.write_to(&mut inode.block[0..EXT4_EXT_ENTRY_SIZE]);
             let root_idx = ExtentIdx::new(leaves[0].ee_block, leaf_pblk);
             root_idx.write_to(&mut inode.block[EXT4_EXT_ENTRY_SIZE..2 * EXT4_EXT_ENTRY_SIZE]);
-
-            inode.blocks_lo = inode
-                .blocks_lo
-                .checked_add(sectors_per_block)
-                .ok_or(errno::ERR_OVERFLOW)?;
+            inode.blocks_lo = new_blocks_lo;
             return Ok(());
         }
 
@@ -192,13 +219,22 @@ impl<B: BlockDevice> Ext4Volume<B> {
             }
 
             let target_idx = select_index_slot(&indices, lblk);
-            if let Some((new_left_block, right_idx)) =
-                self.insert_into_leaf_block(indices[target_idx].leaf_phys(), lblk, pblk, inode)?
-            {
-                indices[target_idx].ei_block = new_left_block;
-                indices.insert(target_idx + 1, right_idx);
+            let leaf_pblk = indices[target_idx].leaf_phys();
+            let mut leaf_buf = vec![0u8; block_size];
+            self.read_block(leaf_pblk, &mut leaf_buf)?;
+            let leaf_hdr = ExtentHeader::from_bytes(&leaf_buf)?;
+            if leaf_hdr.depth != 0 {
+                return Err(errno::ERR_INVAL);
+            }
 
-                if indices.len() <= (EXT4_INLINE_EXTENT_MAX as usize) {
+            let mut leaves = read_extent_leaves(&leaf_buf, leaf_hdr.entries as usize);
+            insert_or_coalesce_leaf(&mut leaves, lblk, pblk);
+
+            if leaves.len() <= (leaf_hdr.max as usize) {
+                write_extent_leaves(&mut leaf_buf, &leaves, leaf_hdr.max, leaf_hdr.generation);
+                self.write_block(leaf_pblk, &leaf_buf)?;
+                if indices[target_idx].ei_block != leaves[0].ee_block {
+                    indices[target_idx].ei_block = leaves[0].ee_block;
                     write_extent_indices(
                         &mut inode.block,
                         &indices,
@@ -206,16 +242,74 @@ impl<B: BlockDevice> Ext4Volume<B> {
                         1,
                         hdr.generation,
                     );
-                    return Ok(());
                 }
+                return Ok(());
+            }
 
-                // Exceeded 4 root depth-1 indices -> promote root to depth-2 extent tree!
-                let idx_pblk = self.alloc_block(Some(right_idx.leaf_phys() + 1))?;
+            // Leaf split required: pre-allocate every needed block BEFORE mutating `leaf_pblk`.
+            let need_promote = indices.len() >= (EXT4_INLINE_EXTENT_MAX as usize);
+            let extra_sectors = sectors_per_block
+                .checked_mul(if need_promote { 2 } else { 1 })
+                .ok_or(errno::ERR_OVERFLOW)?;
+            let new_blocks_lo = inode
+                .blocks_lo
+                .checked_add(extra_sectors)
+                .ok_or(errno::ERR_OVERFLOW)?;
+
+            let right_pblk = self.alloc_block(Some(leaf_pblk + 1))?;
+            let idx_pblk = if need_promote {
+                match self.alloc_block(Some(right_pblk + 1)) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        let _ = self.free_block(right_pblk);
+                        return Err(e);
+                    }
+                }
+            } else {
+                None
+            };
+
+            let mid = leaves.len() / 2;
+            let right_leaves = leaves.split_off(mid);
+            let left_leaves = leaves;
+
+            let mut right_buf = vec![0u8; block_size];
+            write_extent_leaves(&mut right_buf, &right_leaves, node_max, 0);
+            if let Err(e) = self.write_block(right_pblk, &right_buf) {
+                let _ = self.free_block(right_pblk);
+                if let Some(ipblk) = idx_pblk {
+                    let _ = self.free_block(ipblk);
+                }
+                return Err(e);
+            }
+
+            indices[target_idx].ei_block = left_leaves[0].ee_block;
+            indices.insert(
+                target_idx + 1,
+                ExtentIdx::new(right_leaves[0].ee_block, right_pblk),
+            );
+
+            if let Some(ipblk) = idx_pblk {
                 let mut idx_buf = vec![0u8; block_size];
                 write_extent_indices(&mut idx_buf, &indices, node_max, 1, 0);
-                self.write_block(idx_pblk, &idx_buf)?;
+                if let Err(e) = self.write_block(ipblk, &idx_buf) {
+                    let _ = self.free_block(right_pblk);
+                    let _ = self.free_block(ipblk);
+                    return Err(e);
+                }
+            }
 
-                let root_indices = [ExtentIdx::new(indices[0].ei_block, idx_pblk)];
+            write_extent_leaves(&mut leaf_buf, &left_leaves, node_max, leaf_hdr.generation);
+            if let Err(e) = self.write_block(leaf_pblk, &leaf_buf) {
+                let _ = self.free_block(right_pblk);
+                if let Some(ipblk) = idx_pblk {
+                    let _ = self.free_block(ipblk);
+                }
+                return Err(e);
+            }
+
+            if let Some(ipblk) = idx_pblk {
+                let root_indices = [ExtentIdx::new(indices[0].ei_block, ipblk)];
                 write_extent_indices(
                     &mut inode.block,
                     &root_indices,
@@ -223,20 +317,7 @@ impl<B: BlockDevice> Ext4Volume<B> {
                     2,
                     hdr.generation,
                 );
-                inode.blocks_lo = inode
-                    .blocks_lo
-                    .checked_add(sectors_per_block)
-                    .ok_or(errno::ERR_OVERFLOW)?;
-                return Ok(());
-            }
-
-            // No leaf split; check whether the minimum logical block of target leaf decreased.
-            let leaf_pblk = indices[target_idx].leaf_phys();
-            let mut leaf_buf = vec![0u8; block_size];
-            self.read_block(leaf_pblk, &mut leaf_buf)?;
-            let first_leaf = ExtentLeaf::from_bytes(&leaf_buf[EXT4_EXT_ENTRY_SIZE..2 * EXT4_EXT_ENTRY_SIZE]);
-            if indices[target_idx].ei_block != first_leaf.ee_block {
-                indices[target_idx].ei_block = first_leaf.ee_block;
+            } else {
                 write_extent_indices(
                     &mut inode.block,
                     &indices,
@@ -245,6 +326,7 @@ impl<B: BlockDevice> Ext4Volume<B> {
                     hdr.generation,
                 );
             }
+            inode.blocks_lo = new_blocks_lo;
             return Ok(());
         }
 
@@ -266,15 +348,30 @@ impl<B: BlockDevice> Ext4Volume<B> {
 
             let mut l1_indices = read_extent_indices(&l1_buf, l1_hdr.entries as usize);
             let l1_slot = select_index_slot(&l1_indices, lblk);
+            let leaf_pblk = l1_indices[l1_slot].leaf_phys();
 
-            if let Some((new_left_block, right_leaf_idx)) =
-                self.insert_into_leaf_block(l1_indices[l1_slot].leaf_phys(), lblk, pblk, inode)?
-            {
-                l1_indices[l1_slot].ei_block = new_left_block;
-                l1_indices.insert(l1_slot + 1, right_leaf_idx);
+            let mut leaf_buf = vec![0u8; block_size];
+            self.read_block(leaf_pblk, &mut leaf_buf)?;
+            let leaf_hdr = ExtentHeader::from_bytes(&leaf_buf)?;
+            if leaf_hdr.depth != 0 {
+                return Err(errno::ERR_INVAL);
+            }
 
-                if l1_indices.len() <= (l1_hdr.max as usize) {
-                    write_extent_indices(&mut l1_buf, &l1_indices, l1_hdr.max, 1, l1_hdr.generation);
+            let mut leaves = read_extent_leaves(&leaf_buf, leaf_hdr.entries as usize);
+            insert_or_coalesce_leaf(&mut leaves, lblk, pblk);
+
+            if leaves.len() <= (leaf_hdr.max as usize) {
+                write_extent_leaves(&mut leaf_buf, &leaves, leaf_hdr.max, leaf_hdr.generation);
+                self.write_block(leaf_pblk, &leaf_buf)?;
+                if l1_indices[l1_slot].ei_block != leaves[0].ee_block {
+                    l1_indices[l1_slot].ei_block = leaves[0].ee_block;
+                    write_extent_indices(
+                        &mut l1_buf,
+                        &l1_indices,
+                        l1_hdr.max,
+                        1,
+                        l1_hdr.generation,
+                    );
                     self.write_block(l1_pblk, &l1_buf)?;
                     if root_indices[l2_slot].ei_block != l1_indices[0].ei_block {
                         root_indices[l2_slot].ei_block = l1_indices[0].ei_block;
@@ -286,21 +383,76 @@ impl<B: BlockDevice> Ext4Volume<B> {
                             hdr.generation,
                         );
                     }
-                    return Ok(());
                 }
+                return Ok(());
+            }
 
-                // Depth-1 index block full: split into two depth-1 index blocks!
-                if root_indices.len() >= (EXT4_INLINE_EXTENT_MAX as usize) {
-                    return Err(errno::ERR_NOMEM);
+            // Leaf split required: verify depth-2 capacity and pre-allocate ALL needed blocks
+            // BEFORE modifying `leaf_pblk` or `l1_pblk` on disk.
+            let need_l1_split = l1_indices.len() >= (l1_hdr.max as usize);
+            if need_l1_split && root_indices.len() >= (EXT4_INLINE_EXTENT_MAX as usize) {
+                return Err(errno::ERR_NOMEM);
+            }
+            let extra_sectors = sectors_per_block
+                .checked_mul(if need_l1_split { 2 } else { 1 })
+                .ok_or(errno::ERR_OVERFLOW)?;
+            let new_blocks_lo = inode
+                .blocks_lo
+                .checked_add(extra_sectors)
+                .ok_or(errno::ERR_OVERFLOW)?;
+
+            let right_leaf_pblk = self.alloc_block(Some(leaf_pblk + 1))?;
+            let right_l1_pblk = if need_l1_split {
+                match self.alloc_block(Some(l1_pblk + 1)) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        let _ = self.free_block(right_leaf_pblk);
+                        return Err(e);
+                    }
                 }
-                let mid = l1_indices.len() / 2;
-                let right_l1 = l1_indices.split_off(mid);
+            } else {
+                None
+            };
+
+            let mid = leaves.len() / 2;
+            let right_leaves = leaves.split_off(mid);
+            let left_leaves = leaves;
+
+            let mut right_leaf_buf = vec![0u8; block_size];
+            write_extent_leaves(&mut right_leaf_buf, &right_leaves, node_max, 0);
+            if let Err(e) = self.write_block(right_leaf_pblk, &right_leaf_buf) {
+                let _ = self.free_block(right_leaf_pblk);
+                if let Some(rl1) = right_l1_pblk {
+                    let _ = self.free_block(rl1);
+                }
+                return Err(e);
+            }
+
+            l1_indices[l1_slot].ei_block = left_leaves[0].ee_block;
+            l1_indices.insert(
+                l1_slot + 1,
+                ExtentIdx::new(right_leaves[0].ee_block, right_leaf_pblk),
+            );
+
+            if let Some(rl1_pblk) = right_l1_pblk {
+                let l1_mid = l1_indices.len() / 2;
+                let right_l1 = l1_indices.split_off(l1_mid);
                 let left_l1 = l1_indices;
 
-                let right_l1_pblk = self.alloc_block(Some(l1_pblk + 1))?;
                 let mut right_l1_buf = vec![0u8; block_size];
                 write_extent_indices(&mut right_l1_buf, &right_l1, node_max, 1, 0);
-                self.write_block(right_l1_pblk, &right_l1_buf)?;
+                if let Err(e) = self.write_block(rl1_pblk, &right_l1_buf) {
+                    let _ = self.free_block(right_leaf_pblk);
+                    let _ = self.free_block(rl1_pblk);
+                    return Err(e);
+                }
+
+                write_extent_leaves(&mut leaf_buf, &left_leaves, node_max, leaf_hdr.generation);
+                if let Err(e) = self.write_block(leaf_pblk, &leaf_buf) {
+                    let _ = self.free_block(right_leaf_pblk);
+                    let _ = self.free_block(rl1_pblk);
+                    return Err(e);
+                }
 
                 write_extent_indices(&mut l1_buf, &left_l1, node_max, 1, l1_hdr.generation);
                 self.write_block(l1_pblk, &l1_buf)?;
@@ -308,7 +460,7 @@ impl<B: BlockDevice> Ext4Volume<B> {
                 root_indices[l2_slot].ei_block = left_l1[0].ei_block;
                 root_indices.insert(
                     l2_slot + 1,
-                    ExtentIdx::new(right_l1[0].ei_block, right_l1_pblk),
+                    ExtentIdx::new(right_l1[0].ei_block, rl1_pblk),
                 );
                 write_extent_indices(
                     &mut inode.block,
@@ -317,20 +469,13 @@ impl<B: BlockDevice> Ext4Volume<B> {
                     2,
                     hdr.generation,
                 );
-                inode.blocks_lo = inode
-                    .blocks_lo
-                    .checked_add(sectors_per_block)
-                    .ok_or(errno::ERR_OVERFLOW)?;
-                return Ok(());
-            }
+            } else {
+                write_extent_leaves(&mut leaf_buf, &left_leaves, node_max, leaf_hdr.generation);
+                if let Err(e) = self.write_block(leaf_pblk, &leaf_buf) {
+                    let _ = self.free_block(right_leaf_pblk);
+                    return Err(e);
+                }
 
-            // No leaf split; propagate minimum logical block if leaf's first entry changed.
-            let leaf_pblk = l1_indices[l1_slot].leaf_phys();
-            let mut leaf_buf = vec![0u8; block_size];
-            self.read_block(leaf_pblk, &mut leaf_buf)?;
-            let first_leaf = ExtentLeaf::from_bytes(&leaf_buf[EXT4_EXT_ENTRY_SIZE..2 * EXT4_EXT_ENTRY_SIZE]);
-            if l1_indices[l1_slot].ei_block != first_leaf.ee_block {
-                l1_indices[l1_slot].ei_block = first_leaf.ee_block;
                 write_extent_indices(&mut l1_buf, &l1_indices, l1_hdr.max, 1, l1_hdr.generation);
                 self.write_block(l1_pblk, &l1_buf)?;
                 if root_indices[l2_slot].ei_block != l1_indices[0].ei_block {
@@ -344,66 +489,11 @@ impl<B: BlockDevice> Ext4Volume<B> {
                     );
                 }
             }
+            inode.blocks_lo = new_blocks_lo;
             return Ok(());
         }
 
         Err(errno::ERR_NOSYS)
-    }
-
-    /// Inserts `(lblk -> pblk)` into the depth-0 leaf block at `leaf_pblk`.
-    ///
-    /// Returns `Ok(None)` if the entry fit without splitting, or
-    /// `Ok(Some((left_first_lblk, right_idx)))` if the leaf split into two blocks
-    /// (having already written both blocks and incremented `inode.blocks_lo`).
-    fn insert_into_leaf_block(
-        &mut self,
-        leaf_pblk: u64,
-        lblk: u32,
-        pblk: u64,
-        inode: &mut Inode,
-    ) -> Result<Option<(u32, ExtentIdx)>, i64> {
-        let block_size = self.block_size();
-        let node_max = ((block_size - EXT4_EXT_ENTRY_SIZE) / EXT4_EXT_ENTRY_SIZE) as u16;
-        let sectors_per_block = self.sb.sectors_per_block() as u32;
-
-        let mut leaf_buf = vec![0u8; block_size];
-        self.read_block(leaf_pblk, &mut leaf_buf)?;
-        let leaf_hdr = ExtentHeader::from_bytes(&leaf_buf)?;
-        if leaf_hdr.depth != 0 {
-            return Err(errno::ERR_INVAL);
-        }
-
-        let mut leaves = read_extent_leaves(&leaf_buf, leaf_hdr.entries as usize);
-        insert_or_coalesce_leaf(&mut leaves, lblk, pblk);
-
-        if leaves.len() <= (leaf_hdr.max as usize) {
-            write_extent_leaves(&mut leaf_buf, &leaves, leaf_hdr.max, leaf_hdr.generation);
-            self.write_block(leaf_pblk, &leaf_buf)?;
-            return Ok(None);
-        }
-
-        // Leaf block full: split into left and right leaf blocks.
-        let mid = leaves.len() / 2;
-        let right_leaves = leaves.split_off(mid);
-        let left_leaves = leaves;
-
-        let right_pblk = self.alloc_block(Some(leaf_pblk + 1))?;
-        let mut right_buf = vec![0u8; block_size];
-        write_extent_leaves(&mut right_buf, &right_leaves, node_max, 0);
-        self.write_block(right_pblk, &right_buf)?;
-
-        write_extent_leaves(&mut leaf_buf, &left_leaves, node_max, leaf_hdr.generation);
-        self.write_block(leaf_pblk, &leaf_buf)?;
-
-        inode.blocks_lo = inode
-            .blocks_lo
-            .checked_add(sectors_per_block)
-            .ok_or(errno::ERR_OVERFLOW)?;
-
-        Ok(Some((
-            left_leaves[0].ee_block,
-            ExtentIdx::new(right_leaves[0].ee_block, right_pblk),
-        )))
     }
 
     /// Frees all data blocks at logical block `>= keep_blocks` (and any emptied extent
@@ -563,9 +653,38 @@ fn write_extent_indices(
     }
 }
 
-/// Inserts `(lblk, pblk)` into a sorted `ExtentLeaf` vector, coalescing with adjacent
-/// contiguous initialized extents on either side (up to `EXT4_MAX_INIT_EXTENT_LEN`).
+/// Inserts `(lblk, pblk)` into a sorted `ExtentLeaf` vector, splitting any covering
+/// unwritten extent cleanly and coalescing with adjacent contiguous initialized extents
+/// on either side (up to `EXT4_MAX_INIT_EXTENT_LEN`).
 fn insert_or_coalesce_leaf(leaves: &mut Vec<ExtentLeaf>, lblk: u32, pblk: u64) {
+    if let Some(ov_idx) = leaves.iter().position(|e| {
+        e.is_unwritten() && lblk >= e.ee_block && lblk < e.ee_block.saturating_add(e.block_len())
+    }) {
+        let u = leaves.remove(ov_idx);
+        let u_start = u.ee_block;
+        let u_end = u_start + u.block_len();
+        let u_phys = u.start_phys();
+        let mut insert_at = ov_idx;
+        if lblk > u_start {
+            leaves.insert(
+                insert_at,
+                ExtentLeaf::new_unwritten(u_start, (lblk - u_start) as u16, u_phys),
+            );
+            insert_at += 1;
+        }
+        if lblk + 1 < u_end {
+            let right_off = (lblk + 1) - u_start;
+            leaves.insert(
+                insert_at,
+                ExtentLeaf::new_unwritten(
+                    lblk + 1,
+                    (u_end - (lblk + 1)) as u16,
+                    u_phys + right_off as u64,
+                ),
+            );
+        }
+    }
+
     let pos = leaves.partition_point(|e| e.ee_block < lblk);
 
     // Try extending the preceding extent.

@@ -79,7 +79,8 @@ pub struct FlightRecorderPage {
     pub write_seq: AtomicU64,
     pub capacity: u32,
     pub flags: AtomicU32,
-    pub _hdr_pad: [u8; 48],
+    writer_lock: AtomicU32,
+    pub _hdr_pad: [u8; 44],
     pub records: [FlightRecord; FLIGHT_RECORDER_SLOTS],
 }
 
@@ -89,7 +90,8 @@ impl FlightRecorderPage {
             write_seq: AtomicU64::new(0),
             capacity: FLIGHT_RECORDER_SLOTS as u32,
             flags: AtomicU32::new(0),
-            _hdr_pad: [0u8; 48],
+            writer_lock: AtomicU32::new(0),
+            _hdr_pad: [0u8; 44],
             records: [FlightRecord {
                 timestamp_ns: 0,
                 event_kind: 0,
@@ -103,10 +105,19 @@ impl FlightRecorderPage {
 
     /// Appends one record, overwriting the oldest entry if the ring wraps.
     ///
-    /// # Safety
-    /// Single-writer (kernel owning this domain's flight recorder).
+    /// Serializes concurrent multi-CPU kernel writers via `writer_lock` so
+    /// sibling VCores never race on the same 32-byte slot or clobber `write_seq`.
     #[inline]
     pub fn record(&self, rec: FlightRecord) {
+        while self
+            .writer_lock
+            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            while self.writer_lock.load(Ordering::Relaxed) != 0 {
+                core::hint::spin_loop();
+            }
+        }
         let seq = self.write_seq.load(Ordering::Relaxed);
         let idx = (seq as usize) % FLIGHT_RECORDER_SLOTS;
         unsafe {
@@ -114,6 +125,7 @@ impl FlightRecorderPage {
             slot_ptr.write_volatile(rec);
         }
         self.write_seq.store(seq.wrapping_add(1), Ordering::Release);
+        self.writer_lock.store(0, Ordering::Release);
     }
 
     /// Reads the next record at `cursor`, returning `(record, dropped_count)` if available

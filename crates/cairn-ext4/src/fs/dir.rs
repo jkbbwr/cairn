@@ -23,6 +23,20 @@ impl<B: BlockDevice> Ext4Volume<B> {
     /// Lists all directory entries inside the directory at `path`.
     pub fn list_dir(&mut self, path: &str) -> Result<Vec<Ext4DirEntry>, i64> {
         let dir_ino = self.resolve_path_opts(EXT4_ROOT_INO, path, true, 0)?;
+        self.list_dir_ino(dir_ino)
+    }
+
+    /// Lists all directory entries inside `rel_path` strictly confined under `root_path`.
+    pub fn list_dir_confined(
+        &mut self,
+        root_path: &str,
+        rel_path: &str,
+    ) -> Result<Vec<Ext4DirEntry>, i64> {
+        let dir_ino = self.resolve_path_confined(root_path, rel_path, true)?;
+        self.list_dir_ino(dir_ino)
+    }
+
+    fn list_dir_ino(&mut self, dir_ino: u32) -> Result<Vec<Ext4DirEntry>, i64> {
         let dir_inode = self.read_inode(dir_ino)?;
         if !dir_inode.is_dir() {
             return Err(errno::ERR_INVAL);
@@ -84,6 +98,18 @@ impl<B: BlockDevice> Ext4Volume<B> {
     /// Creates a new directory at `path` (with `.` and `..` entries) and returns its inode number.
     pub fn mkdir(&mut self, path: &str) -> Result<u32, i64> {
         let (parent_ino, name) = self.resolve_parent_and_name(path)?;
+        self.mkdir_in_parent(parent_ino, name)
+    }
+
+    /// Creates a new directory at `rel_path` strictly confined under `root_path`.
+    pub fn mkdir_confined(&mut self, root_path: &str, rel_path: &str) -> Result<u32, i64> {
+        let root_ino = self.resolve_confined_root(root_path)?;
+        let (dir_stack, name) = self.resolve_parent_and_name_confined(root_ino, rel_path)?;
+        let parent_ino = *dir_stack.last().ok_or(errno::ERR_INVAL)?;
+        self.mkdir_in_parent(parent_ino, name)
+    }
+
+    fn mkdir_in_parent(&mut self, parent_ino: u32, name: &str) -> Result<u32, i64> {
         if self.dir_lookup(parent_ino, name)?.is_some() {
             return Err(errno::ERR_DUP_SLOT);
         }
@@ -133,6 +159,18 @@ impl<B: BlockDevice> Ext4Volume<B> {
     /// inode once `links_count` drops to zero.
     pub fn unlink(&mut self, path: &str) -> Result<(), i64> {
         let (parent_ino, name) = self.resolve_parent_and_name(path)?;
+        self.unlink_in_parent(parent_ino, name)
+    }
+
+    /// Removes a file, symlink, or empty directory at `rel_path` strictly confined under `root_path`.
+    pub fn unlink_confined(&mut self, root_path: &str, rel_path: &str) -> Result<(), i64> {
+        let root_ino = self.resolve_confined_root(root_path)?;
+        let (dir_stack, name) = self.resolve_parent_and_name_confined(root_ino, rel_path)?;
+        let parent_ino = *dir_stack.last().ok_or(errno::ERR_INVAL)?;
+        self.unlink_in_parent(parent_ino, name)
+    }
+
+    fn unlink_in_parent(&mut self, parent_ino: u32, name: &str) -> Result<(), i64> {
         if name == "." || name == ".." {
             return Err(errno::ERR_PERM);
         }
@@ -191,7 +229,31 @@ impl<B: BlockDevice> Ext4Volume<B> {
     pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), i64> {
         let (old_parent_ino, old_name) = self.resolve_parent_and_name(old_path)?;
         let (new_parent_ino, new_name) = self.resolve_parent_and_name(new_path)?;
+        self.rename_in_parents(old_parent_ino, old_name, new_parent_ino, new_name)
+    }
 
+    /// Renames `old_rel` to `new_rel` strictly confined under `root_path`.
+    pub fn rename_confined(
+        &mut self,
+        root_path: &str,
+        old_rel: &str,
+        new_rel: &str,
+    ) -> Result<(), i64> {
+        let root_ino = self.resolve_confined_root(root_path)?;
+        let (old_stack, old_name) = self.resolve_parent_and_name_confined(root_ino, old_rel)?;
+        let (new_stack, new_name) = self.resolve_parent_and_name_confined(root_ino, new_rel)?;
+        let old_parent_ino = *old_stack.last().ok_or(errno::ERR_INVAL)?;
+        let new_parent_ino = *new_stack.last().ok_or(errno::ERR_INVAL)?;
+        self.rename_in_parents(old_parent_ino, old_name, new_parent_ino, new_name)
+    }
+
+    fn rename_in_parents(
+        &mut self,
+        old_parent_ino: u32,
+        old_name: &str,
+        new_parent_ino: u32,
+        new_name: &str,
+    ) -> Result<(), i64> {
         if old_name == "." || old_name == ".." || new_name == "." || new_name == ".." {
             return Err(errno::ERR_INVAL);
         }
@@ -433,6 +495,159 @@ impl<B: BlockDevice> Ext4Volume<B> {
         }
 
         Ok(cur)
+    }
+
+    pub(super) fn resolve_confined_root(&mut self, root_path: &str) -> Result<u32, i64> {
+        let root_ino = self.resolve_path_opts(EXT4_ROOT_INO, root_path, true, 0)?;
+        let root_inode = self.read_inode(root_ino)?;
+        if !root_inode.is_dir() {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(root_ino)
+    }
+
+    pub(super) fn follow_if_symlink_confined(
+        &mut self,
+        root_ino: u32,
+        dir_stack: &mut Vec<u32>,
+        ino: u32,
+        depth: usize,
+    ) -> Result<u32, i64> {
+        let inode = self.read_inode(ino)?;
+        if !inode.is_symlink() {
+            return Ok(ino);
+        }
+        if depth >= MAX_SYMLINK_DEPTH {
+            return Err(errno::ERR_INVAL);
+        }
+        let target = self.readlink_ino(ino)?;
+        self.resolve_confined_opts(root_ino, dir_stack, &target, true, depth + 1)
+    }
+
+    pub(super) fn resolve_path_confined(
+        &mut self,
+        root_path: &str,
+        rel_path: &str,
+        follow_final: bool,
+    ) -> Result<u32, i64> {
+        let root_ino = self.resolve_confined_root(root_path)?;
+        let mut dir_stack = vec![root_ino];
+        self.resolve_confined_opts(root_ino, &mut dir_stack, rel_path, follow_final, 0)
+    }
+
+    fn resolve_confined_opts(
+        &mut self,
+        root_ino: u32,
+        dir_stack: &mut Vec<u32>,
+        rel_path: &str,
+        follow_final: bool,
+        depth: usize,
+    ) -> Result<u32, i64> {
+        if depth > MAX_SYMLINK_DEPTH {
+            return Err(errno::ERR_INVAL);
+        }
+
+        if rel_path.starts_with('/') {
+            if root_ino != EXT4_ROOT_INO {
+                return Err(errno::ERR_PERM);
+            }
+            dir_stack.clear();
+            dir_stack.push(EXT4_ROOT_INO);
+        }
+
+        let components: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+        if components.is_empty() {
+            return dir_stack.last().copied().ok_or(errno::ERR_INVAL);
+        }
+
+        for (idx, comp) in components.iter().enumerate() {
+            let is_last = idx + 1 == components.len();
+            match *comp {
+                "." => {
+                    if is_last {
+                        return dir_stack.last().copied().ok_or(errno::ERR_INVAL);
+                    }
+                }
+                ".." => {
+                    if dir_stack.len() <= 1 {
+                        return Err(errno::ERR_PERM);
+                    }
+                    dir_stack.pop();
+                    if is_last {
+                        return dir_stack.last().copied().ok_or(errno::ERR_INVAL);
+                    }
+                }
+                name => {
+                    let cur = *dir_stack.last().ok_or(errno::ERR_INVAL)?;
+                    let cur_inode = self.read_inode(cur)?;
+                    if !cur_inode.is_dir() {
+                        return Err(errno::ERR_INVAL);
+                    }
+                    let next = self.dir_lookup(cur, name)?.ok_or(errno::ERR_INVAL)?;
+                    let next_inode = self.read_inode(next)?;
+                    if next_inode.is_symlink() && (!is_last || follow_final) {
+                        if depth >= MAX_SYMLINK_DEPTH {
+                            return Err(errno::ERR_INVAL);
+                        }
+                        let target = self.readlink_ino(next)?;
+                        let resolved = self.resolve_confined_opts(
+                            root_ino,
+                            dir_stack,
+                            &target,
+                            true,
+                            depth + 1,
+                        )?;
+                        if is_last {
+                            return Ok(resolved);
+                        }
+                        if !self.read_inode(resolved)?.is_dir() {
+                            return Err(errno::ERR_INVAL);
+                        }
+                    } else if is_last {
+                        if next_inode.is_dir() {
+                            dir_stack.push(next);
+                        }
+                        return Ok(next);
+                    } else {
+                        if !next_inode.is_dir() {
+                            return Err(errno::ERR_INVAL);
+                        }
+                        dir_stack.push(next);
+                    }
+                }
+            }
+        }
+
+        dir_stack.last().copied().ok_or(errno::ERR_INVAL)
+    }
+
+    pub(super) fn resolve_parent_and_name_confined<'a>(
+        &mut self,
+        root_ino: u32,
+        rel_path: &'a str,
+    ) -> Result<(Vec<u32>, &'a str), i64> {
+        let trimmed = rel_path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Err(errno::ERR_INVAL);
+        }
+        let (parent_rel, name) = match trimmed.rfind('/') {
+            Some(pos) => (&trimmed[..pos], &trimmed[pos + 1..]),
+            None => ("", trimmed),
+        };
+        if name.is_empty() || name.len() > EXT4_NAME_MAX || name.contains('\0') {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let mut dir_stack = vec![root_ino];
+        if !parent_rel.is_empty() {
+            let parent_ino =
+                self.resolve_confined_opts(root_ino, &mut dir_stack, parent_rel, true, 0)?;
+            let parent_inode = self.read_inode(parent_ino)?;
+            if !parent_inode.is_dir() {
+                return Err(errno::ERR_INVAL);
+            }
+        }
+        Ok((dir_stack, name))
     }
 
     pub(super) fn resolve_parent_and_name<'a>(

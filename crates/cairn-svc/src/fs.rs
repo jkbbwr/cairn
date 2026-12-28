@@ -863,6 +863,56 @@ impl<B: BlockDevice> MountFs for Ext4Mount<B> {
     fn sync(&mut self) -> Result<(), i64> {
         self.vol.sync_and_unmount()
     }
+
+    fn list_dir_confined(&mut self, root: &str, rel: &str) -> Result<Vec<VfsDirEntry>, i64> {
+        let entries = self.vol.list_dir_confined(root, rel)?;
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if entry.name == "." || entry.name == ".." {
+                continue;
+            }
+            let size = if entry.is_dir {
+                0
+            } else {
+                self.vol.stat_ino(entry.ino).map(|st| st.size).unwrap_or(0)
+            };
+            out.push(VfsDirEntry {
+                name: entry.name,
+                size,
+                is_dir: entry.is_dir,
+            });
+        }
+        Ok(out)
+    }
+
+    fn stat_confined(&mut self, root: &str, rel: &str) -> Result<VfsStat, i64> {
+        let st = self.vol.stat_confined(root, rel)?;
+        Ok(VfsStat {
+            size: st.size,
+            is_dir: st.is_dir,
+            mode: st.mode as u32,
+        })
+    }
+
+    fn read_file_confined(&mut self, root: &str, rel: &str) -> Result<Vec<u8>, i64> {
+        self.vol.read_file_confined(root, rel)
+    }
+
+    fn write_file_confined(&mut self, root: &str, rel: &str, data: &[u8]) -> Result<(), i64> {
+        self.vol.write_file_confined(root, rel, data)
+    }
+
+    fn mkdir_confined(&mut self, root: &str, rel: &str) -> Result<(), i64> {
+        self.vol.mkdir_confined(root, rel).map(|_| ())
+    }
+
+    fn remove_confined(&mut self, root: &str, rel: &str) -> Result<(), i64> {
+        self.vol.unlink_confined(root, rel)
+    }
+
+    fn rename_confined(&mut self, root: &str, old_rel: &str, new_rel: &str) -> Result<(), i64> {
+        self.vol.rename_confined(root, old_rel, new_rel)
+    }
 }
 
 // ============================================================================
@@ -1357,6 +1407,9 @@ impl FsRouter {
         }
         let cap = self.effective_cap(cap_id, rel_path)?;
         cap.require(DirRights::WRITE)?;
+        if cap.resolve(rel_path)? == cap.root_path() {
+            return Err(errno::ERR_PERM);
+        }
         // Check if target already exists; if not, require CREATE up front.
         let exists = self.mounts.stat(&cap, rel_path).is_ok();
         if !exists {
@@ -1461,7 +1514,7 @@ impl FsRouter {
             }
             return self.mounts.sync_all();
         }
-        let cap = self.caps.get(cap_id)?.clone();
+        let cap = self.effective_cap(cap_id, "")?;
         self.mounts.sync(&cap)
     }
 

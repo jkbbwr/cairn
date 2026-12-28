@@ -11,11 +11,12 @@ use cairn_rt::USER_BOOTSTRAP_VA;
 
 use crate::arch::user::UserContext;
 use crate::arch::{MAX_CPUS, MapFlags};
-use crate::domain::state::{CORE_STATES, DOMAIN_META_STATE_NONE, QUOTAS, domain_meta};
+use crate::domain::state::{CORE_STATES, DOMAIN_META_STATE_NONE, IPC_STATE, QUOTAS, domain_meta};
 use crate::domain::{
     KernelRuntime, MAX_USER_VA_END, MAX_VCORES_PER_DOMAIN, RESERVED_CTRL_CQ_HEADROOM,
     SPAWN_ROLE_IPC_CONSUMER, SPAWN_ROLE_IPC_PRODUCER, SPAWN_ROLE_STANDALONE, VCORE_WAKE_WATCH_IDX,
-    VCoreSlot, VCoreState, VCoreSysRing, validate_user_va_range,
+    VCoreSlot, VCoreState, VCoreSysRing, decode_vcore_obj_id, encode_vcore_obj_id,
+    validate_user_va_range,
 };
 use crate::mm::frame;
 
@@ -84,13 +85,20 @@ impl KernelRuntime {
             if ep_cdt != NO_CDT_NODE && !self.cdt.is_live(CdtNodeId(ep_cdt)) {
                 return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
             }
+            if IPC_STATE.lock().find_peer_ring(ep_id).is_none()
+                && !self.domains[domain_idx].has_priv(domain_priv::RING_CREATE)
+            {
+                return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
+            }
             Some((ep_id, ep_rights, ep_cdt))
         };
 
+        let caller_qid = self.domains[domain_idx].quota_id;
         let child_idx = match self.create_empty_domain(
             child_tier,
             child_priv_caps,
             child_qid,
+            caller_qid,
             endpoint_binding,
             role,
         ) {
@@ -281,7 +289,13 @@ impl KernelRuntime {
             ctx.set_tls(initial_tls);
         }
 
-        let obj_id = ((target_id as u64) << 32) | (vcore_idx as u64);
+        let next_gen = if let Some(i) = reuse_slot {
+            let g = self.domains[tidx].vcores[i].generation.wrapping_add(1) & 0x00FF_FFFF;
+            if g == 0 { 1 } else { g }
+        } else {
+            1
+        };
+        let obj_id = encode_vcore_obj_id(target_id, vcore_idx, next_gen);
         match self.alloc_cap(
             domain_idx,
             CapKind::VCore,
@@ -298,6 +312,7 @@ impl KernelRuntime {
                     queued_on: None,
                     slice_used_ns: 0,
                     cap_revoked: false,
+                    generation: next_gen,
                     sys_ring,
                     pending_wait_any: Vec::new(),
                     timer_deadline_ns: None,
@@ -405,13 +420,15 @@ impl KernelRuntime {
             Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
             Err(e) => return Cqe::simple(sqe.user_data, e, 0),
         };
-        let target_id = (obj_id >> 32) as u32;
-        let vcore_idx = (obj_id & 0xFFFF_FFFF) as usize;
+        let (target_id, vcore_idx, cap_gen) = decode_vcore_obj_id(obj_id);
         let Some(tidx) = self.find_domain_idx(target_id) else {
             return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
         };
         if vcore_idx >= self.domains[tidx].vcores.len() {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+        }
+        if self.domains[tidx].vcores[vcore_idx].generation != cap_gen {
+            return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
         }
         self.kill_vcore(tidx, vcore_idx, false);
         Cqe::simple(sqe.user_data, errno::OK, 0)
@@ -469,6 +486,12 @@ impl KernelRuntime {
         let transitioned = self.domains[domain_idx].vcores[target_vcore]
             .active_bitmap()
             .is_some_and(|bm| bm.mark_active(VCORE_WAKE_WATCH_IDX as usize));
+        if let Some(sr) = self.domains[domain_idx].vcores[target_vcore]
+            .sys_ring
+            .as_ref()
+        {
+            sr.signal_wakeup(VCORE_WAKE_WATCH_IDX);
+        }
         let has_wait_any = !self.domains[domain_idx].vcores[target_vcore]
             .pending_wait_any
             .is_empty();
@@ -537,6 +560,26 @@ impl KernelRuntime {
             self.domains[domain_idx].sqpoll_enabled = true;
             if let Some(meta) = domain_meta(self.domains[domain_idx].id) {
                 meta.sqpoll_enabled.store(true, Ordering::SeqCst);
+            }
+            core::sync::atomic::fence(Ordering::SeqCst);
+            // Synchronize with any concurrent zero-`SCHED` fast-path on VCore 0 or remote
+            // `OP_DOORBELL_RING` targeting VCore 0 BEFORE SQPOLL activates on Core 1.
+            let me_cpu = crate::arch::current_cpu().cpu_id;
+            if let Some(v0_cpu) = self.domains[domain_idx].vcores[0].running_on {
+                if v0_cpu != me_cpu {
+                    if (v0_cpu as usize) < MAX_CPUS {
+                        CORE_STATES[v0_cpu as usize]
+                            .need_resched
+                            .store(true, Ordering::Release);
+                    }
+                    crate::arch::send_ipi(v0_cpu);
+                }
+            }
+            if let Some(sr) = self.domains[domain_idx].vcores[0].sys_ring.as_ref() {
+                while sr.in_fast_ring_enter.load(Ordering::Acquire) {
+                    core::hint::spin_loop();
+                }
+                let _ring_barrier = sr.lock_ring();
             }
             crate::domain::scheduler::on_sqpoll_domain_enabled();
             self.migrate_sqpoll_cpu_runqueue();

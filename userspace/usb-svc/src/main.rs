@@ -161,6 +161,7 @@ impl Default for IntrReport {
 /// Active Interrupt IN endpoint with pre-posted TRB and completion ring buffer.
 struct IntrEndpointState {
     slot_id: u8,
+    iface_num: u8,
     ep_addr: u8,
     dci: u8,
     ring_idx: u8,
@@ -205,6 +206,7 @@ impl IntrEndpointState {
 #[derive(Clone, Copy)]
 struct BulkEndpointState {
     slot_id: u8,
+    iface_num: u8,
     ep_addr: u8,
     dci: u8,
     ring_idx: u8,
@@ -216,7 +218,7 @@ struct UsbSlotState {
     port_id: u8,
     vid: u16,
     pid: u16,
-    ep0_ring_idx: u8,
+    ep0_ring_idx: Option<u8>,
     ep0_mps: u16,
 }
 
@@ -227,7 +229,7 @@ impl Default for UsbSlotState {
             port_id: 0,
             vid: 0,
             pid: 0,
-            ep0_ring_idx: 0,
+            ep0_ring_idx: None,
             ep0_mps: 8,
         }
     }
@@ -251,6 +253,8 @@ struct XhciController {
     ifaces: [Option<UsbInterfaceInfo>; MAX_DISCOVERED_IFACES],
     intr_eps: [Option<IntrEndpointState>; MAX_INTR_ENDPOINTS],
     bulk_eps: [Option<BulkEndpointState>; 16],
+    pending_ports: u64,
+    pending_intr_recover_mask: u32,
     irq_count: u64,
     intr_data_ready: bool,
 }
@@ -383,18 +387,23 @@ impl XhciController {
                     port_id: 0,
                     vid: 0,
                     pid: 0,
-                    ep0_ring_idx: 0,
+                    ep0_ring_idx: None,
                     ep0_mps: 8,
                 }
             }; MAX_SLOTS + 1],
             ifaces: [None; MAX_DISCOVERED_IFACES],
             intr_eps: [const { None }; MAX_INTR_ENDPOINTS],
             bulk_eps: [None; 16],
+            pending_ports: 0,
+            pending_intr_recover_mask: 0,
             irq_count: 0,
             intr_data_ready: false,
         };
 
-        ctrl.bring_up()?;
+        if let Err(e) = ctrl.bring_up() {
+            unmap_iommu_range(sys, next_ud, ctrl.iommu_cap, ctrl.dma_iova, XHCI_DMA_LEN);
+            return Err(e);
+        }
         Ok(ctrl)
     }
 
@@ -492,7 +501,10 @@ impl XhciController {
         unsafe {
             ptr::write_bytes(self.dma_va.add(OFF_DCBAA), 0, PAGE_SIZE);
         }
-        let num_scratch = (self.cap.max_scratchpad_bufs() as usize).min(MAX_SCRATCHPADS);
+        let num_scratch = self.cap.max_scratchpad_bufs() as usize;
+        if num_scratch > MAX_SCRATCHPADS {
+            return Err(errno::ERR_NOMEM);
+        }
         if num_scratch > 0 {
             let arr_va = unsafe { self.dma_va.add(OFF_SCRATCHPAD_ARRAY) as *mut u64 };
             for i in 0..num_scratch {
@@ -616,13 +628,14 @@ impl XhciController {
 
     /// Submits a command TRB on the Command Ring and waits for its matching `CommandCompletion`.
     fn submit_command(&mut self, trb: Trb) -> Result<(u8, u8), i64> {
-        let cmd_iova = self.cmd_ring.push(trb);
+        let cmd_iova = self.cmd_ring.try_push(trb).ok_or(errno::ERR_BUSY)?;
         self.ring_doorbell(0, 0);
 
         for spin in 0..POLL_SPINS_CMD {
             while let Some(ev_trb) = self.event_ring.pop() {
                 match ev_trb.parse_event() {
                     XhciEvent::CommandCompletion(cc_ev) if cc_ev.trb_ptr == cmd_iova => {
+                        self.cmd_ring.complete(1);
                         self.ack_event_ring();
                         if cc_ev.is_ok() {
                             return Ok((cc_ev.slot_id, cc_ev.completion_code));
@@ -642,6 +655,72 @@ impl XhciController {
         Err(errno::ERR_TIMEOUT)
     }
 
+    /// Recovers a halted xHCI endpoint via `Reset Endpoint` followed by `Set TR Dequeue Pointer`
+    /// pointing to the ring's current enqueue position (skipping any remaining TRBs of the failed TD).
+    fn recover_halted_endpoint(&mut self, slot_id: u8, dci: u8, ring_idx: usize) {
+        let _ = self.submit_command(Trb::reset_endpoint(slot_id, dci));
+        let Some((next_iova, pcs)) = self.xfer_rings[ring_idx].as_mut().map(|r| {
+            r.reset_in_flight();
+            (r.enqueue_iova(), r.pcs())
+        }) else {
+            return;
+        };
+        let _ = self.submit_command(Trb::set_tr_dequeue(slot_id, dci, next_iova, pcs));
+    }
+
+    /// Stops an endpoint after a transfer timeout and advances its TR Dequeue Pointer past the
+    /// timed-out TRB(s) so the host controller can no longer DMA into/from a shared bounce buffer.
+    fn cancel_endpoint_on_timeout(&mut self, slot_id: u8, dci: u8, ring_idx: usize) {
+        let _ = self.submit_command(Trb::stop_endpoint(slot_id, dci, false));
+        // Drain any raced Transfer Event emitted by Stop Endpoint before advancing dequeue.
+        let mut drained = false;
+        while let Some(ev_trb) = self.event_ring.pop() {
+            drained = true;
+            match ev_trb.parse_event() {
+                XhciEvent::TransferEvent(te) if te.slot_id == slot_id && te.ep_id == dci => {}
+                other => self.handle_async_event(other),
+            }
+        }
+        if drained {
+            self.ack_event_ring();
+        }
+        let Some((next_iova, pcs)) = self.xfer_rings[ring_idx].as_mut().map(|r| {
+            r.reset_in_flight();
+            (r.enqueue_iova(), r.pcs())
+        }) else {
+            return;
+        };
+        let _ = self.submit_command(Trb::set_tr_dequeue(slot_id, dci, next_iova, pcs));
+    }
+
+    /// Returns `true` if `ep_addr` is an Interrupt or Bulk endpoint owned by `(slot_id, iface_num)`.
+    fn endpoint_belongs_to_iface(&self, slot_id: u8, iface_num: u8, ep_addr: u8) -> bool {
+        if ep_addr == 0 {
+            return false;
+        }
+        if self
+            .intr_eps
+            .iter()
+            .flatten()
+            .any(|e| e.slot_id == slot_id && e.iface_num == iface_num && e.ep_addr == ep_addr)
+        {
+            return true;
+        }
+        if self
+            .bulk_eps
+            .iter()
+            .flatten()
+            .any(|e| e.slot_id == slot_id && e.iface_num == iface_num && e.ep_addr == ep_addr)
+        {
+            return true;
+        }
+        self.ifaces.iter().flatten().any(|i| {
+            i.slot_id == slot_id
+                && i.iface_num == iface_num
+                && (i.ep_in == ep_addr || i.ep_out == ep_addr)
+        })
+    }
+
     /// Executes an EP0 Control transfer using the private EP0 bounce buffer (`OFF_EP0_BOUNCE`).
     fn control_transfer(
         &mut self,
@@ -653,18 +732,28 @@ impl XhciController {
         if s_idx == 0 || s_idx > MAX_SLOTS || !self.slots[s_idx].active {
             return Err(errno::ERR_REVOKED);
         }
-        let ring_idx = self.slots[s_idx].ep0_ring_idx as usize;
+        let ring_idx = self.slots[s_idx].ep0_ring_idx.ok_or(errno::ERR_INVAL)? as usize;
         let len = data.len().min(EP0_BOUNCE_LEN);
         let dir_in = setup.is_in();
+        let trbs_needed = if len > 0 { 3 } else { 2 };
 
-        if len > 0 && !dir_in {
-            unsafe {
-                let dst = self.dma_va.add(OFF_EP0_BOUNCE);
-                for (i, &b) in data[..len].iter().enumerate() {
-                    ptr::write_volatile(dst.add(i), b);
+        if len > 0 {
+            if dir_in {
+                // Zero the shared EP0 bounce buffer prior to Control IN so short packets can
+                // never leak stale bytes from previous transfers.
+                unsafe {
+                    ptr::write_bytes(self.dma_va.add(OFF_EP0_BOUNCE), 0, len);
                 }
+                dma_wmb();
+            } else {
+                unsafe {
+                    let dst = self.dma_va.add(OFF_EP0_BOUNCE);
+                    for (i, &b) in data[..len].iter().enumerate() {
+                        ptr::write_volatile(dst.add(i), b);
+                    }
+                }
+                dma_wmb();
             }
-            dma_wmb();
         }
 
         let trt = if len == 0 {
@@ -675,44 +764,74 @@ impl XhciController {
             setup_trt::OUT_DATA
         };
 
-        let status_iova = {
+        let (setup_iova, data_iova, status_iova) = {
             let ring = self.xfer_rings[ring_idx].as_mut().ok_or(errno::ERR_INVAL)?;
-            let _ = ring.push(Trb::setup_stage(setup.to_le_u64(), trt));
-            if len > 0 {
-                let _ = ring.push(Trb::data_stage(
+            if ring.free_slots() < trbs_needed {
+                return Err(errno::ERR_BUSY);
+            }
+            let s_iova = ring.push(Trb::setup_stage(setup.to_le_u64(), trt));
+            let d_iova = if len > 0 {
+                // Enable ISP on Control IN Data Stage so short packets report exact residual_len.
+                Some(ring.push(Trb::data_stage_with_isp(
                     self.dma_iova + OFF_EP0_BOUNCE as u64,
                     len as u32,
                     dir_in,
                     false,
-                ));
-            }
+                    dir_in,
+                )))
+            } else {
+                None
+            };
             // Status stage direction is opposite to data stage (or IN when no data stage).
             let status_in = len == 0 || !dir_in;
-            ring.push(Trb::status_stage(status_in, true))
+            let st_iova = ring.push(Trb::status_stage(status_in, true));
+            (s_iova, d_iova, st_iova)
         };
 
         self.ring_doorbell(slot_id, 1); // DCI 1 = EP0
 
+        let mut data_actual: Option<usize> = None;
         for spin in 0..POLL_SPINS_CMD {
             while let Some(ev_trb) = self.event_ring.pop() {
                 match ev_trb.parse_event() {
                     XhciEvent::TransferEvent(te)
-                        if te.slot_id == slot_id && te.ep_id == 1 && te.trb_ptr == status_iova =>
+                        if te.slot_id == slot_id
+                            && te.ep_id == 1
+                            && (te.trb_ptr == setup_iova
+                                || data_iova == Some(te.trb_ptr)
+                                || te.trb_ptr == status_iova) =>
                     {
+                        if data_iova == Some(te.trb_ptr) && te.is_ok() {
+                            // Short packet (or data stage completion) on IN Data Stage: record
+                            // exact transferred byte count and wait for Status Stage completion.
+                            data_actual = Some(len.saturating_sub(te.residual_len as usize));
+                            continue;
+                        }
                         self.ack_event_ring();
+                        if let Some(ring) = self.xfer_rings[ring_idx].as_mut() {
+                            ring.complete(trbs_needed);
+                        }
                         if !te.is_ok() {
+                            // Setup, Data, or Status stage error halts EP0 per xHCI §4.10.2.3:
+                            // reset EP0 and advance dequeue past the failed TD before returning.
+                            self.recover_halted_endpoint(slot_id, 1, ring_idx);
                             return Err(errno::ERR_AGAIN);
                         }
-                        if len > 0 && dir_in {
+                        let actual_len = if len > 0 && dir_in {
+                            data_actual.unwrap_or(len).min(len)
+                        } else {
+                            len
+                        };
+                        if actual_len > 0 && dir_in {
                             dma_rmb();
                             unsafe {
                                 let src = self.dma_va.add(OFF_EP0_BOUNCE);
-                                for (i, b) in data[..len].iter_mut().enumerate() {
+                                for (i, b) in data[..actual_len].iter_mut().enumerate() {
                                     *b = ptr::read_volatile(src.add(i));
                                 }
                             }
                         }
-                        return Ok(len);
+                        return Ok(actual_len);
                     }
                     other => self.handle_async_event(other),
                 }
@@ -724,11 +843,19 @@ impl XhciController {
             }
         }
         self.ack_event_ring();
+        self.cancel_endpoint_on_timeout(slot_id, 1, ring_idx);
         Err(errno::ERR_TIMEOUT)
     }
 
-    /// Executes a synchronous Bulk IN/OUT transfer using the private Bulk bounce buffer.
-    fn bulk_transfer(&mut self, slot_id: u8, ep_addr: u8, data: &mut [u8]) -> Result<usize, i64> {
+    /// Executes a synchronous Bulk IN/OUT transfer using the private Bulk bounce buffer,
+    /// enforcing that `ep_addr` belongs to `(slot_id, iface_num)`.
+    fn bulk_transfer(
+        &mut self,
+        slot_id: u8,
+        iface_num: u8,
+        ep_addr: u8,
+        data: &mut [u8],
+    ) -> Result<usize, i64> {
         let len = data.len().min(BULK_BOUNCE_LEN);
         if len == 0 {
             return Ok(0);
@@ -740,9 +867,17 @@ impl XhciController {
             .copied()
             .find(|e| e.slot_id == slot_id && e.ep_addr == ep_addr)
             .ok_or(errno::ERR_INVAL)?;
+        if ep.iface_num != iface_num {
+            return Err(errno::ERR_PERM);
+        }
         let is_in = (ep_addr & 0x80) != 0;
 
-        if !is_in {
+        if is_in {
+            unsafe {
+                ptr::write_bytes(self.dma_va.add(OFF_BULK_BOUNCE), 0, len);
+            }
+            dma_wmb();
+        } else {
             unsafe {
                 let dst = self.dma_va.add(OFF_BULK_BOUNCE);
                 for (i, &b) in data[..len].iter().enumerate() {
@@ -756,12 +891,13 @@ impl XhciController {
             let ring = self.xfer_rings[ep.ring_idx as usize]
                 .as_mut()
                 .ok_or(errno::ERR_INVAL)?;
-            ring.push(Trb::normal(
+            ring.try_push(Trb::normal(
                 self.dma_iova + OFF_BULK_BOUNCE as u64,
                 len as u32,
                 true,
                 is_in,
             ))
+            .ok_or(errno::ERR_BUSY)?
         };
         self.ring_doorbell(slot_id, ep.dci as u32);
 
@@ -774,7 +910,11 @@ impl XhciController {
                             && te.trb_ptr == trb_iova =>
                     {
                         self.ack_event_ring();
+                        if let Some(ring) = self.xfer_rings[ep.ring_idx as usize].as_mut() {
+                            ring.complete(1);
+                        }
                         if !te.is_ok() {
+                            self.recover_halted_endpoint(slot_id, ep.dci, ep.ring_idx as usize);
                             return Err(if te.completion_code == cc::STALL_ERROR {
                                 errno::ERR_AGAIN
                             } else {
@@ -803,6 +943,7 @@ impl XhciController {
             }
         }
         self.ack_event_ring();
+        self.cancel_endpoint_on_timeout(slot_id, ep.dci, ep.ring_idx as usize);
         Err(errno::ERR_TIMEOUT)
     }
 
@@ -852,14 +993,80 @@ impl XhciController {
         }
 
         let speed = portsc::speed(ps);
-        let mut ep0_mps = port_speed::default_ep0_mps(speed);
 
         // 1. Enable Slot command.
         let (slot_id, _) = self.submit_command(Trb::enable_slot(0))?;
         let s_idx = slot_id as usize;
         if s_idx == 0 || s_idx > MAX_SLOTS {
+            if slot_id != 0 {
+                let _ = self.submit_command(Trb::disable_slot(slot_id));
+            }
             return Err(errno::ERR_INVAL);
         }
+
+        if let Err(e) = self.enumerate_enabled_slot(slot_id, port_id, speed) {
+            self.rollback_slot(slot_id);
+            return Err(e);
+        }
+        Ok(slot_id)
+    }
+
+    /// Cleans up a partially enumerated or disconnected slot: disables the xHCI slot,
+    /// zeroes `DCBAA[slot_id]`, and frees EP0/Interrupt/Bulk transfer rings & interfaces.
+    fn rollback_slot(&mut self, slot_id: u8) {
+        let s_idx = slot_id as usize;
+        if s_idx == 0 || s_idx > MAX_SLOTS {
+            return;
+        }
+        let _ = self.submit_command(Trb::disable_slot(slot_id));
+        unsafe {
+            let dcbaa = self.dma_va.add(OFF_DCBAA) as *mut u64;
+            ptr::write_volatile(dcbaa.add(s_idx), 0);
+        }
+        dma_wmb();
+        if let Some(ep0_ring) = self.slots[s_idx].ep0_ring_idx {
+            let r = ep0_ring as usize;
+            if r < MAX_XFER_RINGS {
+                self.xfer_rings[r] = None;
+            }
+        }
+        self.slots[s_idx] = UsbSlotState::default();
+
+        for slot in &mut self.ifaces {
+            if let Some(info) = *slot
+                && info.slot_id == slot_id
+            {
+                *slot = None;
+            }
+        }
+        for (idx, ep_slot) in self.intr_eps.iter_mut().enumerate() {
+            if let Some(ep) = ep_slot.as_ref()
+                && ep.slot_id == slot_id
+            {
+                let r = ep.ring_idx as usize;
+                if r < MAX_XFER_RINGS {
+                    self.xfer_rings[r] = None;
+                }
+                self.pending_intr_recover_mask &= !(1u32 << idx);
+                *ep_slot = None;
+            }
+        }
+        for ep_slot in &mut self.bulk_eps {
+            if let Some(ep) = *ep_slot
+                && ep.slot_id == slot_id
+            {
+                let r = ep.ring_idx as usize;
+                if r < MAX_XFER_RINGS {
+                    self.xfer_rings[r] = None;
+                }
+                *ep_slot = None;
+            }
+        }
+    }
+
+    fn enumerate_enabled_slot(&mut self, slot_id: u8, port_id: u8, speed: u8) -> Result<(), i64> {
+        let s_idx = slot_id as usize;
+        let mut ep0_mps = port_speed::default_ep0_mps(speed);
 
         // 2. Zero Device Context & install in DCBAA[slot_id].
         let csz64 = self.cap.context_size_64();
@@ -872,6 +1079,7 @@ impl XhciController {
 
         // 3. Allocate EP0 Transfer Ring & populate Input Context (Slot + EP0).
         let (ep0_ring_idx, ep0_ring_iova) = self.alloc_xfer_ring().ok_or(errno::ERR_NOMEM)?;
+        self.slots[s_idx].ep0_ring_idx = Some(ep0_ring_idx);
         unsafe {
             let ic = self.dma_va.add(OFF_INPUT_CTX);
             ptr::write_bytes(ic, 0, input_ctx_size(csz64));
@@ -902,7 +1110,7 @@ impl XhciController {
             port_id,
             vid: 0,
             pid: 0,
-            ep0_ring_idx,
+            ep0_ring_idx: Some(ep0_ring_idx),
             ep0_mps,
         };
 
@@ -956,7 +1164,15 @@ impl XhciController {
         let parsed = parse_config_interfaces(&cfg_buf[..cfg_len]).ok_or(errno::ERR_INVAL)?;
 
         // 8. Configure discovered Interrupt IN & Bulk endpoints via Configure Endpoint command.
-        self.configure_device_endpoints(slot_id, port_id, speed, dev_desc, &parsed)?;
+        let mut staged_ifaces = [None; MAX_DISCOVERED_IFACES];
+        let staged_count = self.configure_device_endpoints(
+            slot_id,
+            port_id,
+            speed,
+            dev_desc,
+            &parsed,
+            &mut staged_ifaces,
+        )?;
 
         // 9. SET_CONFIGURATION(bConfigurationValue).
         let _ = self.control_transfer(
@@ -964,6 +1180,11 @@ impl XhciController {
             SetupPacket::set_configuration(parsed.config.configuration_value),
             &mut [],
         )?;
+
+        // Only publish interfaces after both Configure Endpoint and SET_CONFIGURATION succeed.
+        for info in staged_ifaces[..staged_count].iter().flatten() {
+            self.publish_interface_info(*info);
+        }
 
         // 10. Pre-post initial Interrupt IN TRBs for all Interrupt IN endpoints on this slot.
         for idx in 0..MAX_INTR_ENDPOINTS {
@@ -974,7 +1195,15 @@ impl XhciController {
             }
         }
 
-        Ok(slot_id)
+        Ok(())
+    }
+
+    fn has_free_intr_ep_slot(&self) -> bool {
+        self.intr_eps.iter().any(|s| s.is_none())
+    }
+
+    fn has_free_bulk_ep_slot(&self) -> bool {
+        self.bulk_eps.iter().any(|s| s.is_none())
     }
 
     fn configure_device_endpoints(
@@ -984,10 +1213,12 @@ impl XhciController {
         speed: u8,
         dev_desc: DeviceDescriptor,
         parsed: &cairn_usb::ParsedConfig,
-    ) -> Result<(), i64> {
+        staged_ifaces: &mut [Option<UsbInterfaceInfo>; MAX_DISCOVERED_IFACES],
+    ) -> Result<usize, i64> {
         let csz64 = self.cap.context_size_64();
         let mut add_flags = 1u32 << 0; // Always include Slot Context (A0)
         let mut max_dci = 1u8;
+        let mut staged_count = 0usize;
 
         // Clear Input Context before populating endpoints.
         unsafe {
@@ -995,47 +1226,67 @@ impl XhciController {
         }
 
         for iface in parsed.iter() {
-            let mut primary_in: Option<ParsedEndpoint> = iface.find_intr_in().or_else(|| iface.find_bulk_in());
-            let mut primary_out: Option<ParsedEndpoint> = iface.find_bulk_out().or_else(|| iface.find_intr_out());
+            let mut primary_in: Option<ParsedEndpoint> = None;
+            let mut primary_out: Option<ParsedEndpoint> = None;
 
-            // Configure Interrupt IN endpoint if present.
+            // Configure Interrupt IN endpoint if present and MPS fits in the 256 B bounce slot.
             if let Some(ep) = iface.find_intr_in() {
-                if let Some((dci, ring_idx, ring_iova)) = self.setup_endpoint_context(csz64, speed, ep) {
-                    add_flags |= 1u32 << dci;
-                    if dci > max_dci {
-                        max_dci = dci;
+                let mps = ep.max_packet.max(8) as usize;
+                if mps <= INTR_BOUNCE_STRIDE && self.has_free_intr_ep_slot() {
+                    if let Some((dci, ring_idx, _)) = self.setup_endpoint_context(csz64, speed, ep)
+                    {
+                        add_flags |= 1u32 << dci;
+                        if dci > max_dci {
+                            max_dci = dci;
+                        }
+                        self.register_intr_endpoint(slot_id, iface.iface_num, ep, dci, ring_idx);
+                        primary_in = Some(ep);
                     }
-                    let _ = ring_iova;
-                    self.register_intr_endpoint(slot_id, ep, dci, ring_idx);
-                    primary_in = Some(ep);
                 }
             }
 
             // Configure Bulk IN / OUT endpoints if present.
             if let Some(ep) = iface.find_bulk_in() {
-                if let Some((dci, ring_idx, _)) = self.setup_endpoint_context(csz64, speed, ep) {
-                    add_flags |= 1u32 << dci;
-                    if dci > max_dci {
-                        max_dci = dci;
-                    }
-                    self.register_bulk_endpoint(slot_id, ep, dci, ring_idx);
-                    if primary_in.is_none() {
-                        primary_in = Some(ep);
+                if self.has_free_bulk_ep_slot() {
+                    if let Some((dci, ring_idx, _)) = self.setup_endpoint_context(csz64, speed, ep)
+                    {
+                        add_flags |= 1u32 << dci;
+                        if dci > max_dci {
+                            max_dci = dci;
+                        }
+                        self.register_bulk_endpoint(slot_id, iface.iface_num, ep, dci, ring_idx);
+                        if primary_in.is_none() {
+                            primary_in = Some(ep);
+                        }
                     }
                 }
             }
             if let Some(ep) = iface.find_bulk_out() {
-                if let Some((dci, ring_idx, _)) = self.setup_endpoint_context(csz64, speed, ep) {
-                    add_flags |= 1u32 << dci;
-                    if dci > max_dci {
-                        max_dci = dci;
+                if self.has_free_bulk_ep_slot() {
+                    if let Some((dci, ring_idx, _)) = self.setup_endpoint_context(csz64, speed, ep)
+                    {
+                        add_flags |= 1u32 << dci;
+                        if dci > max_dci {
+                            max_dci = dci;
+                        }
+                        self.register_bulk_endpoint(slot_id, iface.iface_num, ep, dci, ring_idx);
+                        primary_out = Some(ep);
                     }
-                    self.register_bulk_endpoint(slot_id, ep, dci, ring_idx);
-                    primary_out = Some(ep);
                 }
             }
 
-            self.publish_interface(slot_id, port_id, speed, dev_desc, iface, primary_in, primary_out);
+            if staged_count < staged_ifaces.len() {
+                staged_ifaces[staged_count] = Some(Self::build_interface_info(
+                    slot_id,
+                    port_id,
+                    speed,
+                    dev_desc,
+                    iface,
+                    primary_in,
+                    primary_out,
+                ));
+                staged_count += 1;
+            }
         }
 
         if add_flags != (1u32 << 0) {
@@ -1057,7 +1308,7 @@ impl XhciController {
                 false,
             ))?;
         }
-        Ok(())
+        Ok(staged_count)
     }
 
     fn setup_endpoint_context(
@@ -1110,16 +1361,25 @@ impl XhciController {
         Some((dci, ring_idx, ring_iova))
     }
 
-    fn register_intr_endpoint(&mut self, slot_id: u8, ep: ParsedEndpoint, dci: u8, ring_idx: u8) {
+    fn register_intr_endpoint(
+        &mut self,
+        slot_id: u8,
+        iface_num: u8,
+        ep: ParsedEndpoint,
+        dci: u8,
+        ring_idx: u8,
+    ) {
+        let mps = ep.max_packet.max(8).min(INTR_BOUNCE_STRIDE as u16);
         for idx in 0..MAX_INTR_ENDPOINTS {
             if self.intr_eps[idx].is_none() {
                 self.intr_eps[idx] = Some(IntrEndpointState {
                     slot_id,
+                    iface_num,
                     ep_addr: ep.ep_addr,
                     dci,
                     ring_idx,
                     bounce_idx: idx as u8,
-                    mps: ep.max_packet.clamp(1, INTR_MAX_REPORT_LEN as u16),
+                    mps,
                     pending_trb_iova: 0,
                     queue: [IntrReport::default(); INTR_QUEUE_DEPTH],
                     head: 0,
@@ -1131,11 +1391,19 @@ impl XhciController {
         }
     }
 
-    fn register_bulk_endpoint(&mut self, slot_id: u8, ep: ParsedEndpoint, dci: u8, ring_idx: u8) {
+    fn register_bulk_endpoint(
+        &mut self,
+        slot_id: u8,
+        iface_num: u8,
+        ep: ParsedEndpoint,
+        dci: u8,
+        ring_idx: u8,
+    ) {
         for slot in &mut self.bulk_eps {
             if slot.is_none() {
                 *slot = Some(BulkEndpointState {
                     slot_id,
+                    iface_num,
                     ep_addr: ep.ep_addr,
                     dci,
                     ring_idx,
@@ -1145,8 +1413,7 @@ impl XhciController {
         }
     }
 
-    fn publish_interface(
-        &mut self,
+    fn build_interface_info(
         slot_id: u8,
         port_id: u8,
         speed: u8,
@@ -1154,29 +1421,33 @@ impl XhciController {
         iface: &ParsedInterface,
         ep_in: Option<ParsedEndpoint>,
         ep_out: Option<ParsedEndpoint>,
-    ) {
+    ) -> UsbInterfaceInfo {
+        UsbInterfaceInfo {
+            slot_id,
+            port_id,
+            speed,
+            iface_num: iface.iface_num,
+            class: iface.class,
+            subclass: iface.subclass,
+            protocol: iface.protocol,
+            claimed: 0,
+            vid: dev_desc.vendor_id,
+            pid: dev_desc.product_id,
+            ep_in: ep_in.map(|e| e.ep_addr).unwrap_or(0),
+            ep_in_interval: ep_in.map(|e| e.interval).unwrap_or(0),
+            ep_in_mps: ep_in.map(|e| e.max_packet).unwrap_or(0),
+            ep_out: ep_out.map(|e| e.ep_addr).unwrap_or(0),
+            ep_out_interval: ep_out.map(|e| e.interval).unwrap_or(0),
+            ep_out_mps: ep_out.map(|e| e.max_packet).unwrap_or(0),
+            hid_report_len: iface.hid_report_len,
+            reserved: 0,
+        }
+    }
+
+    fn publish_interface_info(&mut self, info: UsbInterfaceInfo) {
         for slot in &mut self.ifaces {
             if slot.is_none() {
-                *slot = Some(UsbInterfaceInfo {
-                    slot_id,
-                    port_id,
-                    speed,
-                    iface_num: iface.iface_num,
-                    class: iface.class,
-                    subclass: iface.subclass,
-                    protocol: iface.protocol,
-                    claimed: 0,
-                    vid: dev_desc.vendor_id,
-                    pid: dev_desc.product_id,
-                    ep_in: ep_in.map(|e| e.ep_addr).unwrap_or(0),
-                    ep_in_interval: ep_in.map(|e| e.interval).unwrap_or(0),
-                    ep_in_mps: ep_in.map(|e| e.max_packet).unwrap_or(0),
-                    ep_out: ep_out.map(|e| e.ep_addr).unwrap_or(0),
-                    ep_out_interval: ep_out.map(|e| e.interval).unwrap_or(0),
-                    ep_out_mps: ep_out.map(|e| e.max_packet).unwrap_or(0),
-                    hid_report_len: iface.hid_report_len,
-                    reserved: 0,
-                });
+                *slot = Some(info);
                 return;
             }
         }
@@ -1193,9 +1464,12 @@ impl XhciController {
         let mps = ep.mps as u32;
 
         if let Some(ring) = self.xfer_rings[ring_idx].as_mut() {
-            let trb_iova = ring.push(Trb::normal(self.dma_iova + bounce_off as u64, mps, true, true));
-            ep.pending_trb_iova = trb_iova;
-            self.ring_doorbell(slot_id, dci as u32);
+            if let Some(trb_iova) =
+                ring.try_push(Trb::normal(self.dma_iova + bounce_off as u64, mps, true, true))
+            {
+                ep.pending_trb_iova = trb_iova;
+                self.ring_doorbell(slot_id, dci as u32);
+            }
         }
     }
 
@@ -1213,6 +1487,11 @@ impl XhciController {
                     }
                 }
                 if let Some(idx) = matched_idx {
+                    if let Some(ep) = self.intr_eps[idx].as_ref() {
+                        if let Some(ring) = self.xfer_rings[ep.ring_idx as usize].as_mut() {
+                            ring.complete(1);
+                        }
+                    }
                     if te.is_ok() {
                         if let Some(ep) = self.intr_eps[idx].as_mut() {
                             let expected = ep.mps as usize;
@@ -1234,6 +1513,16 @@ impl XhciController {
                             }
                         }
                         self.repost_intr_ep(idx);
+                    } else if matches!(
+                        te.completion_code,
+                        cc::STALL_ERROR
+                            | cc::USB_TRANSACTION_ERROR
+                            | cc::BABBLE_DETECTED
+                            | cc::DATA_BUFFER_ERROR
+                            | cc::TRB_ERROR
+                    ) {
+                        // Defer Reset Endpoint + Set TR Dequeue + repost outside the event loop.
+                        self.pending_intr_recover_mask |= 1u32 << idx;
                     }
                 }
             }
@@ -1244,27 +1533,23 @@ impl XhciController {
                         op_reg::portsc(psc.port_id),
                         portsc::write_clear(ps, portsc::CHANGE_BITS),
                     );
+                    if psc.port_id <= 64 {
+                        self.pending_ports |= 1u64 << (psc.port_id - 1);
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    /// Drains all ready Event Ring TRBs, handling Interrupt IN completions and hot-plug events.
+    /// Drains all ready Event Ring TRBs, handling Interrupt IN completions, halted endpoint
+    /// recovery, and hot-plug connect/disconnect/hot-swap transitions.
     fn drain_events(&mut self, claims: &mut UsbClaimTable) -> usize {
         let mut drained = 0usize;
-        let mut port_events = [0u8; 8];
-        let mut port_event_count = 0usize;
 
         while let Some(trb) = self.event_ring.pop() {
             drained += 1;
             let ev = trb.parse_event();
-            if let XhciEvent::PortStatusChange(psc) = ev {
-                if port_event_count < port_events.len() {
-                    port_events[port_event_count] = psc.port_id;
-                    port_event_count += 1;
-                }
-            }
             self.handle_async_event(ev);
         }
 
@@ -1272,19 +1557,47 @@ impl XhciController {
             self.ack_event_ring();
         }
 
-        // Process deferred hot-plug connect/disconnect transitions cleanly outside event-pop loop.
-        for &port_id in &port_events[..port_event_count] {
-            if port_id == 0 || port_id > self.cap.max_ports() {
-                continue;
-            }
-            let ps = self.op_read32(op_reg::portsc(port_id));
-            let existing_slot = self.find_slot_by_port(port_id);
-            if (ps & portsc::CCS) == 0 {
-                if let Some(slot_id) = existing_slot {
-                    self.disconnect_slot(slot_id, claims);
+        // Recover any halted Interrupt IN endpoints outside the event-pop loop.
+        let recover_mask = self.pending_intr_recover_mask;
+        if recover_mask != 0 {
+            self.pending_intr_recover_mask = 0;
+            for idx in 0..MAX_INTR_ENDPOINTS {
+                if (recover_mask & (1u32 << idx)) == 0 {
+                    continue;
                 }
-            } else if existing_slot.is_none() {
-                let _ = self.enumerate_port(port_id);
+                if let Some((slot_id, dci, ring_idx)) =
+                    self.intr_eps[idx].as_ref().map(|e| (e.slot_id, e.dci, e.ring_idx as usize))
+                {
+                    if self.slots[slot_id as usize].active {
+                        self.recover_halted_endpoint(slot_id, dci, ring_idx);
+                        self.repost_intr_ep(idx);
+                    }
+                }
+            }
+        }
+
+        // Process deferred hot-plug connect/disconnect/hot-swap transitions (including events
+        // observed during synchronous commands or transfers).
+        let pending_ports = self.pending_ports;
+        if pending_ports != 0 {
+            self.pending_ports = 0;
+            let max_ports = self.cap.max_ports().min(64);
+            for port_id in 1..=max_ports {
+                if (pending_ports & (1u64 << (port_id - 1))) == 0 {
+                    continue;
+                }
+                let ps = self.op_read32(op_reg::portsc(port_id));
+                let existing_slot = self.find_slot_by_port(port_id);
+                if let Some(slot_id) = existing_slot {
+                    if (ps & portsc::CCS) == 0 || (ps & portsc::PED) == 0 {
+                        self.disconnect_slot(slot_id, claims);
+                        if (ps & portsc::CCS) != 0 {
+                            let _ = self.enumerate_port(port_id);
+                        }
+                    }
+                } else if (ps & portsc::CCS) != 0 {
+                    let _ = self.enumerate_port(port_id);
+                }
             }
         }
 
@@ -1305,50 +1618,8 @@ impl XhciController {
         if s_idx == 0 || s_idx > MAX_SLOTS || !self.slots[s_idx].active {
             return;
         }
-
-        let _ = self.submit_command(Trb::disable_slot(slot_id));
         claims.revoke_slot(slot_id);
-
-        // Clear DCBAA[slot_id] and release transfer rings & endpoints.
-        unsafe {
-            let dcbaa = self.dma_va.add(OFF_DCBAA) as *mut u64;
-            ptr::write_volatile(dcbaa.add(s_idx), 0);
-        }
-        let ep0_ring = self.slots[s_idx].ep0_ring_idx as usize;
-        if ep0_ring < MAX_XFER_RINGS {
-            self.xfer_rings[ep0_ring] = None;
-        }
-        self.slots[s_idx] = UsbSlotState::default();
-
-        for slot in &mut self.ifaces {
-            if let Some(info) = *slot
-                && info.slot_id == slot_id
-            {
-                *slot = None;
-            }
-        }
-        for ep_slot in &mut self.intr_eps {
-            if let Some(ep) = ep_slot.as_ref()
-                && ep.slot_id == slot_id
-            {
-                let r = ep.ring_idx as usize;
-                if r < MAX_XFER_RINGS {
-                    self.xfer_rings[r] = None;
-                }
-                *ep_slot = None;
-            }
-        }
-        for ep_slot in &mut self.bulk_eps {
-            if let Some(ep) = *ep_slot
-                && ep.slot_id == slot_id
-            {
-                let r = ep.ring_idx as usize;
-                if r < MAX_XFER_RINGS {
-                    self.xfer_rings[r] = None;
-                }
-                *ep_slot = None;
-            }
-        }
+        self.rollback_slot(slot_id);
     }
 
     fn find_interface(&self, slot_id: u8, iface_num: u8) -> Option<UsbInterfaceInfo> {
@@ -1359,13 +1630,22 @@ impl XhciController {
             .find(|i| i.slot_id == slot_id && i.iface_num == iface_num)
     }
 
-    fn pop_intr_report(&mut self, slot_id: u8, ep_addr: u8, out: &mut [u8]) -> Result<usize, i64> {
+    fn pop_intr_report(
+        &mut self,
+        slot_id: u8,
+        iface_num: u8,
+        ep_addr: u8,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
         let s_idx = slot_id as usize;
         if s_idx == 0 || s_idx > MAX_SLOTS || !self.slots[s_idx].active {
             return Err(errno::ERR_REVOKED);
         }
         for ep in self.intr_eps.iter_mut().flatten() {
             if ep.slot_id == slot_id && ep.ep_addr == ep_addr {
+                if ep.iface_num != iface_num {
+                    return Err(errno::ERR_PERM);
+                }
                 return Ok(ep.pop_report(out));
             }
         }
@@ -1732,55 +2012,80 @@ fn dispatch_usb_sqe(
             } else {
                 let token = sqe.args[0];
                 let (bm_req, b_req, w_val, w_idx, w_len) = unpack_setup(sqe.args[1], sqe.args[2]);
-                let is_in = (sqe.args[3] & 1) != 0 || (bm_req & 0x80) != 0;
+                let setup = SetupPacket::new(bm_req, b_req, w_val, w_idx, w_len);
+                let arg_is_in = (sqe.args[3] & 1) != 0;
+                let is_in = setup.is_in();
 
-                let res = match st.claims.validate(caller, token) {
-                    Ok(claim) => match validate_control_request(&claim, bm_req, b_req, w_val, w_idx)
-                    {
-                        Ok(()) => {
-                            let setup = SetupPacket::new(bm_req, b_req, w_val, w_idx, w_len);
-                            let xfer_len = (sqe.len as usize).min(w_len as usize).min(EP0_BOUNCE_LEN);
-                            let mut tmp = alloc::vec![0u8; xfer_len];
-                            let mut copy_ok = true;
-                            if xfer_len > 0 && !is_in {
-                                if let Some(src) =
-                                    srv.slab().slot_slice(sqe.slot_idx, sqe.slab_offset, xfer_len as u32)
-                                {
-                                    tmp.copy_from_slice(src);
-                                } else {
-                                    copy_ok = false;
-                                }
-                            }
-                            if !copy_ok {
-                                errno::ERR_INVAL
-                            } else if let Some(ctrl) = st.ctrl.as_mut() {
-                                match ctrl.control_transfer(claim.slot_id, setup, &mut tmp) {
-                                    Ok(n) => {
-                                        if n > 0 && is_in {
-                                            match srv.slab_mut().slot_slice_mut(
-                                                sqe.slot_idx,
-                                                sqe.slab_offset,
-                                                n as u32,
-                                            ) {
-                                                Some(dst) => {
-                                                    dst.copy_from_slice(&tmp[..n]);
-                                                    n as i64
-                                                }
-                                                None => errno::ERR_INVAL,
-                                            }
+                let res = if (w_len as usize) != (sqe.len as usize) || arg_is_in != is_in {
+                    errno::ERR_INVAL
+                } else {
+                    match st.claims.validate(caller, token) {
+                        Ok(claim) => {
+                            match validate_control_request(&claim, bm_req, b_req, w_val, w_idx) {
+                                Ok(()) => {
+                                    let xfer_len = (sqe.len as usize).min(EP0_BOUNCE_LEN);
+                                    let mut tmp = alloc::vec![0u8; xfer_len];
+                                    let mut copy_ok = true;
+                                    if xfer_len > 0 && !is_in {
+                                        if let Some(src) = srv.slab().slot_slice(
+                                            sqe.slot_idx,
+                                            sqe.slab_offset,
+                                            xfer_len as u32,
+                                        ) {
+                                            tmp.copy_from_slice(src);
                                         } else {
-                                            n as i64
+                                            copy_ok = false;
                                         }
                                     }
-                                    Err(e) => e,
+                                    if !copy_ok {
+                                        errno::ERR_INVAL
+                                    } else if let Some(ctrl) = st.ctrl.as_mut() {
+                                        let ep_recipient_ok = if (bm_req & 0x1F) == 0x02 {
+                                            ctrl.endpoint_belongs_to_iface(
+                                                claim.slot_id,
+                                                claim.iface_num,
+                                                (w_idx & 0xFF) as u8,
+                                            )
+                                        } else {
+                                            true
+                                        };
+                                        if !ep_recipient_ok {
+                                            errno::ERR_PERM
+                                        } else {
+                                            match ctrl.control_transfer(
+                                                claim.slot_id,
+                                                setup,
+                                                &mut tmp,
+                                            ) {
+                                                Ok(n) => {
+                                                    if n > 0 && is_in {
+                                                        match srv.slab_mut().slot_slice_mut(
+                                                            sqe.slot_idx,
+                                                            sqe.slab_offset,
+                                                            n as u32,
+                                                        ) {
+                                                            Some(dst) => {
+                                                                dst.copy_from_slice(&tmp[..n]);
+                                                                n as i64
+                                                            }
+                                                            None => errno::ERR_INVAL,
+                                                        }
+                                                    } else {
+                                                        n as i64
+                                                    }
+                                                }
+                                                Err(e) => e,
+                                            }
+                                        }
+                                    } else {
+                                        errno::ERR_INVAL
+                                    }
                                 }
-                            } else {
-                                errno::ERR_INVAL
+                                Err(e) => e,
                             }
                         }
                         Err(e) => e,
-                    },
-                    Err(e) => e,
+                    }
                 };
 
                 if has_slab {
@@ -1819,7 +2124,12 @@ fn dispatch_usb_sqe(
                         let req_len = (sqe.len as usize).min(INTR_MAX_REPORT_LEN);
                         let mut tmp = [0u8; INTR_MAX_REPORT_LEN];
                         if let Some(ctrl) = st.ctrl.as_mut() {
-                            match ctrl.pop_intr_report(claim.slot_id, ep_addr, &mut tmp[..req_len]) {
+                            match ctrl.pop_intr_report(
+                                claim.slot_id,
+                                claim.iface_num,
+                                ep_addr,
+                                &mut tmp[..req_len],
+                            ) {
                                 Ok(0) => 0,
                                 Ok(n) => match srv.slab_mut().slot_slice_mut(
                                     sqe.slot_idx,
@@ -1885,7 +2195,12 @@ fn dispatch_usb_sqe(
                         if !copy_ok {
                             errno::ERR_INVAL
                         } else if let Some(ctrl) = st.ctrl.as_mut() {
-                            match ctrl.bulk_transfer(claim.slot_id, ep_addr, &mut tmp) {
+                            match ctrl.bulk_transfer(
+                                claim.slot_id,
+                                claim.iface_num,
+                                ep_addr,
+                                &mut tmp,
+                            ) {
                                 Ok(n) => {
                                     if is_in && n > 0 {
                                         match srv.slab_mut().slot_slice_mut(

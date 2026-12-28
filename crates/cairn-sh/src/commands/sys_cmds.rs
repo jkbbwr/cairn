@@ -1089,10 +1089,10 @@ pub(super) fn cmd_upgrade<H: ShellHost>(
     )
 }
 
-pub(super) fn cmd_kill<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) {
+pub(super) fn cmd_kill<H: ShellHost>(host: &mut H, state: &mut ShellState, args: &[String]) -> i64 {
     let Some(target) = args.first().map(String::as_str) else {
         host.write_str("usage: kill <%job_id | domain_id | alias | @cap>\n");
-        return;
+        return 1;
     };
 
     // 1. `%<job_id>` — kill a tracked shell job.
@@ -1101,18 +1101,18 @@ pub(super) fn cmd_kill<H: ShellHost>(host: &mut H, state: &mut ShellState, args:
             host.write_str(&format!(
                 "{BOLD_RED}kill:{RESET} invalid job id '{target}'\n"
             ));
-            return;
+            return 1;
         };
         let Some(idx) = state.jobs.iter().position(|j| j.id == job_id) else {
             host.write_str(&format!("{BOLD_RED}kill:{RESET} job %{job_id} not found\n"));
-            return;
+            return 1;
         };
         if state.jobs[idx].status != JobStatus::Running {
             host.write_str(&format!(
                 "{YELLOW}kill:{RESET} job [{}] is not running\n",
                 job_id
             ));
-            return;
+            return 1;
         }
         let dom_opt = state.jobs[idx].domain_id;
         let cap_opt = state.jobs[idx].cap_id;
@@ -1128,21 +1128,22 @@ pub(super) fn cmd_kill<H: ShellHost>(host: &mut H, state: &mut ShellState, args:
             (None, None) => Ok(0),
         };
 
-        match res {
+        return match res {
             Ok(nodes) => {
                 state.jobs[idx].status = JobStatus::Killed;
                 host.write_str(&format!(
                     "{BOLD_GREEN}killed{RESET} {BOLD_CYAN}[{job_id}]{RESET} {cmd_str} ({nodes} CDT node(s) torn down)\n"
                 ));
+                0
             }
             Err(e) => {
                 host.write_str(&format!(
                     "{BOLD_RED}kill:{RESET} [{job_id}] failed: {} ({e})\n",
                     errno_name(e)
                 ));
+                1
             }
-        }
-        return;
+        };
     }
 
     // 2. Numeric `<domain_id>` — invoke `host.revoke_domain(domain_id)` directly.
@@ -1159,7 +1160,7 @@ pub(super) fn cmd_kill<H: ShellHost>(host: &mut H, state: &mut ShellState, args:
             },
             other => other,
         };
-        match res {
+        return match res {
             Ok(nodes) => {
                 for job in &mut state.jobs {
                     if job.domain_id == Some(dom_id) && job.status == JobStatus::Running {
@@ -1169,15 +1170,16 @@ pub(super) fn cmd_kill<H: ShellHost>(host: &mut H, state: &mut ShellState, args:
                 host.write_str(&format!(
                     "{BOLD_GREEN}killed{RESET} domain {BOLD_CYAN}{dom_id}{RESET} ({nodes} CDT node(s) torn down)\n"
                 ));
+                0
             }
             Err(e) => {
                 host.write_str(&format!(
                     "{BOLD_RED}kill:{RESET} domain {dom_id} failed: {} ({e})\n",
                     errno_name(e)
                 ));
+                1
             }
-        }
-        return;
+        };
     }
 
     // 3. Domain alias or `@cap` handle.
@@ -1186,7 +1188,7 @@ pub(super) fn cmd_kill<H: ShellHost>(host: &mut H, state: &mut ShellState, args:
         Ok(v) => v,
         Err(msg) => {
             host.write_str(&format!("{BOLD_RED}kill:{RESET} {msg}\n"));
-            return;
+            return 1;
         }
     };
     let dom_match = domains
@@ -1210,6 +1212,7 @@ pub(super) fn cmd_kill<H: ShellHost>(host: &mut H, state: &mut ShellState, args:
                 "{BOLD_GREEN}killed{RESET} {BOLD_CYAN}{label}{RESET} (@{}): {nodes} CDT node(s) torn down\n",
                 cap_id.raw()
             ));
+            0
         }
         Err(e) => {
             host.write_str(&format!(
@@ -1217,6 +1220,7 @@ pub(super) fn cmd_kill<H: ShellHost>(host: &mut H, state: &mut ShellState, args:
                 cap_id.raw(),
                 errno_name(e)
             ));
+            1
         }
     }
 }

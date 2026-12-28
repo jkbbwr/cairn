@@ -13,7 +13,7 @@ use core::ptr;
 
 use cairn_abi::{cap_rights, errno, iommu_kind};
 use cairn_audio::{HDA_DMA_LEN, HDA_PCM_PERIOD_BYTES, HdaController};
-use cairn_rt::{CapId, Cqe, PAGE_SIZE, Sqe, UserBootstrap, bump_ud, opcode};
+use cairn_rt::{CapId, ClockVdso, Cqe, PAGE_SIZE, Sqe, UserBootstrap, bump_ud, opcode};
 use cairn_std::DemandZeroHeap;
 use cairn_svc::audio::{
     AUDIO_SVC_SHUTDOWN_MARKER, AudioHwStatus, AudioRouter, MAX_AUDIO_CLIENTS, audio_backend,
@@ -54,6 +54,10 @@ const IDLE_POLL_NS: u64 = 50_000_000;
 /// Low-latency target HDA output cushion: 6,144 B = 1,536 stereo frames (~32 ms at 48 kHz).
 /// Keeps play/pause responsive while preventing jitter underruns under QEMU CoreAudio.
 const TARGET_HDA_BUFFERED_BYTES: usize = 6144;
+/// Maximum wall-time without HDA LPIB progress before stopping DMA to avoid stale audio loops.
+const STALL_TIMEOUT_NS: u64 = 250_000_000;
+/// Grace window after hardware output buffer drains to 0 before stopping DMA.
+const IDLE_DRAIN_GRACE_NS: u64 = 16_000_000;
 
 fn hw_status(hda: Option<&HdaController>) -> AudioHwStatus {
     match hda {
@@ -157,11 +161,12 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         None
     };
 
+    let mut clock = ClockVdso::map(&mut sys, &mut next_ud).with_fallback(1_000_000, 1_000);
     let mut router = AudioRouter::new();
     let mut mix_buf = [0u8; HDA_PCM_PERIOD_BYTES];
     let mut cap_buf = [0u8; HDA_PCM_PERIOD_BYTES];
-    let mut silent_ticks: u32 = 0;
-    let mut stalled_ticks: u32 = 0;
+    let mut last_lpib_advance_ns: u64 = 0;
+    let mut drained_since_ns: u64 = 0;
 
     loop {
         server.drain_wakeups(&mut sys, active_bitmap, |_| {});
@@ -276,37 +281,39 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         let has_cap = router.mixer().open_capture_count() > 0;
 
         if let Some(ref mut ctrl) = hda {
+            let now_ns = clock.mono_ns();
             if ctrl.output_running() {
                 let consumed = ctrl.advance_output_lpib();
-                if consumed == 0 {
-                    stalled_ticks = stalled_ticks.saturating_add(1);
+                if consumed > 0 || last_lpib_advance_ns == 0 {
+                    last_lpib_advance_ns = now_ns;
+                } else if now_ns.saturating_sub(last_lpib_advance_ns) >= STALL_TIMEOUT_NS {
                     // If host audio DMA stalls completely (e.g. macOS CoreAudio suspended on
-                    // tab-out) for > ~250 ms, stop DMA cleanly so stale audio cannot loop.
-                    if stalled_ticks >= 64 {
-                        ctrl.stop_output();
-                        stalled_ticks = 0;
-                        silent_ticks = 0;
-                    }
-                } else {
-                    stalled_ticks = 0;
+                    // tab-out) for > 250 ms, stop DMA cleanly so stale audio cannot loop.
+                    ctrl.stop_output();
+                    last_lpib_advance_ns = 0;
+                    drained_since_ns = 0;
                 }
             } else {
-                stalled_ticks = 0;
+                last_lpib_advance_ns = 0;
+                drained_since_ns = 0;
             }
 
             if has_play {
-                silent_ticks = 0;
+                drained_since_ns = 0;
                 if !ctrl.output_running() {
                     ctrl.sync_output_write_pos();
                     let prefill = ready_bytes
                         .min(TARGET_HDA_BUFFERED_BYTES)
                         .min(mix_buf.len())
                         & !3;
-                    if prefill >= 256 {
+                    if prefill >= 4 {
                         let _ = router.mixer_mut().mix_output(&mut mix_buf[..prefill]);
-                        let _ = ctrl.write_output_pcm(&mix_buf[..prefill]);
+                        let written = ctrl.write_output_pcm(&mix_buf[..prefill]);
+                        if written > 0 {
+                            ctrl.start_output();
+                            last_lpib_advance_ns = now_ns;
+                        }
                     }
-                    ctrl.start_output();
                 } else {
                     let buffered = ctrl.output_buffered_bytes();
                     let need = TARGET_HDA_BUFFERED_BYTES.saturating_sub(buffered) & !3;
@@ -315,7 +322,9 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                         .min(ctrl.output_writable_bytes())
                         .min(mix_buf.len())
                         & !3;
-                    if take >= 128 {
+                    if take >= 128
+                        || (take >= 4 && (ready_bytes < 128 || buffered < HDA_PCM_PERIOD_BYTES))
+                    {
                         let _ = router.mixer_mut().mix_output(&mut mix_buf[..take]);
                         let _ = ctrl.write_output_pcm(&mix_buf[..take]);
                     }
@@ -325,17 +334,22 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     // All playback streams are paused or closed -> stop DMA immediately for crisp
                     // zero-lag Pause response in interactive apps (tracker, games).
                     ctrl.stop_output();
-                    silent_ticks = 0;
+                    last_lpib_advance_ns = 0;
+                    drained_since_ns = 0;
                 } else {
                     // Unpaused stream finished or briefly between chunks: `advance_output_lpib`
                     // zeroes played-out bytes behind `LPIB`, so already-queued PCM drains into
                     // clean silence; stop DMA promptly once drained (~16 ms grace).
                     if ctrl.output_buffered_bytes() == 0 {
-                        silent_ticks = silent_ticks.saturating_add(1);
-                        if silent_ticks >= 4 {
+                        if drained_since_ns == 0 {
+                            drained_since_ns = now_ns;
+                        } else if now_ns.saturating_sub(drained_since_ns) >= IDLE_DRAIN_GRACE_NS {
                             ctrl.stop_output();
-                            silent_ticks = 0;
+                            last_lpib_advance_ns = 0;
+                            drained_since_ns = 0;
                         }
+                    } else {
+                        drained_since_ns = 0;
                     }
                 }
             }

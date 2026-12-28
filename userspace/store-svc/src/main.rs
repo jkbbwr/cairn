@@ -456,23 +456,10 @@ impl StoreState {
         }
     }
 
-    /// Revalidates cached sealed objects after a snapshot rollback, revoking any invalidated caps.
-    fn prune_sealed_cache_after_rollback(&mut self, sys: &mut SystemRing) {
-        self.last_read_cache = None;
-        let mut stale_caps = Vec::new();
-        let backend = self.backend.as_ref();
-        self.sealed_cache.retain(|entry| {
-            let still_valid = backend
-                .and_then(|b| b.meta(entry.obj_id).ok())
-                .is_some_and(|m| m.sealed && m.generation == entry.generation);
-            if !still_valid {
-                stale_caps.push(entry.mem_cap);
-            }
-            still_valid
-        });
-        for cap in stale_caps {
-            self.revoke_cap(sys, cap);
-        }
+    /// Unconditionally revokes and clears all cached sealed mappings after a snapshot rollback
+    /// because `(obj_id, generation)` pairs can collide across divergent snapshot branches.
+    fn clear_sealed_cache_after_rollback(&mut self, sys: &mut SystemRing) {
+        self.clear_sealed_cache(sys);
     }
 
     /// Allocates (or fetches from cache) a page-aligned `MemoryObject` containing the immutable
@@ -1194,7 +1181,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                             Some(label) => match st.backend.as_mut() {
                                 Some(b) => match b.rollback(label) {
                                     Ok(()) => {
-                                        st.prune_sealed_cache_after_rollback(sys);
+                                        st.clear_sealed_cache_after_rollback(sys);
                                         errno::OK
                                     }
                                     Err(e) => e,
@@ -1307,9 +1294,13 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                                 }
                                 if !ok {
                                     Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
-                                } else if adds.iter().any(|(k, _)| is_reserved_sys_key(k))
-                                    || rems.iter().any(|(k, _)| is_reserved_sys_key(k))
-                                {
+                                } else if adds.iter().any(|(k, _)| {
+                                    is_reserved_sys_key(k)
+                                        || matches!(k.as_str(), "encrypted" | "unsealed_by")
+                                }) || rems.iter().any(|(k, _)| {
+                                    is_reserved_sys_key(k)
+                                        || matches!(k.as_str(), "encrypted" | "unsealed_by")
+                                }) {
                                     Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
                                 } else if adds
                                     .iter()

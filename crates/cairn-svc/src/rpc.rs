@@ -37,6 +37,11 @@ pub const DEFAULT_DESCRIBE_MAX_LEN: u32 = 512;
 /// [`errno::ERR_TIMEOUT`] (prevents permanent deadlock if a peer service dies).
 pub const DEFAULT_RPC_MAX_WAIT_ITERS: u32 = 200_000;
 
+/// Default bounded yield retry cap for [`RpcServer::push_cqe_retry`] /
+/// [`RpcServer::push_cqe_retry_with_sys`] when the peer CQ is full so a dead or wedged
+/// client cannot permanently hang a single-threaded service daemon.
+pub const DEFAULT_CQE_PUSH_MAX_RETRIES: u32 = 8192;
+
 /// Maximum number of out-of-order CQEs buffered inside [`RpcClient::pending_cqes`].
 #[cfg(feature = "alloc")]
 const MAX_PENDING_CQES: usize = 64;
@@ -67,6 +72,12 @@ const WAIT_ANY_TIMEOUT_NS: u64 = 5_000_000;
 /// so multi-VCore clients avoid acquiring any shared `SystemRing` lock on the zero-trap fast path.
 pub trait SysRingOps {
     fn drain_cq_discard(&mut self);
+    /// Prepares the VCore's wakeup state before arming Dekker CQ notification and parking in
+    /// [`Self::wait_any_self`] (drains stale System CQ entries first, then clears `ActiveBitmap`).
+    #[inline]
+    fn prepare_wait_any(&mut self) {
+        self.drain_cq_discard();
+    }
     fn ring_doorbell(&mut self, doorbell: CapId, user_data: u64);
     fn yield_vcore(&mut self);
     fn wait_any_self(&mut self, timeout_ns: u64, user_data: u64);
@@ -76,6 +87,11 @@ impl SysRingOps for SystemRing {
     #[inline]
     fn drain_cq_discard(&mut self) {
         let _ = self.drain_cq(|_| {});
+    }
+
+    #[inline]
+    fn prepare_wait_any(&mut self) {
+        self.drain_wakeups();
     }
 
     #[inline]
@@ -438,11 +454,13 @@ impl RpcClient {
 
             #[cfg(target_os = "none")]
             if iter > 0 && (iter % WAIT_ANY_YIELD_STRIDE) == 0 {
-                // Symmetric Dekker park: only park if CQ is confirmed empty after arming notify.
+                // Drain stale System CQ entries & ActiveBitmap bits BEFORE arming Dekker CQ
+                // notify so any server doorbell WATCH CQE raised after arming is preserved for
+                // `OP_WAIT_ANY(SELF_SYSTEM_RING)`.
+                sys.prepare_wait_any();
                 if !self.ring.arm_cq_notify_and_check_empty() {
                     continue;
                 }
-                sys.drain_cq_discard();
                 let wait_ud = match sys_ud.as_deref_mut() {
                     Some(seq) => {
                         *seq = seq.wrapping_add(1);
@@ -639,6 +657,7 @@ pub struct RpcServer {
     doorbell_ud_tag: u64,
     doorbell_seq: u64,
     watch_words: usize,
+    max_cqe_push_retries: u32,
 }
 
 impl RpcServer {
@@ -659,6 +678,7 @@ impl RpcServer {
             doorbell_ud_tag: DEFAULT_SERVER_DOORBELL_TAG,
             doorbell_seq: 0,
             watch_words,
+            max_cqe_push_retries: DEFAULT_CQE_PUSH_MAX_RETRIES,
         }
     }
 
@@ -686,6 +706,14 @@ impl RpcServer {
     #[inline]
     pub const fn with_doorbell_tag(mut self, tag: u64) -> Self {
         self.doorbell_ud_tag = tag;
+        self
+    }
+
+    /// Customizes the bounded retry cap used by [`Self::push_cqe_retry`] and
+    /// [`Self::push_cqe_retry_with_sys`] when the peer CQ is full.
+    #[inline]
+    pub const fn with_max_cqe_push_retries(mut self, max_retries: u32) -> Self {
+        self.max_cqe_push_retries = max_retries;
         self
     }
 
@@ -861,14 +889,61 @@ impl RpcServer {
         }
     }
 
-    /// Pushes `cqe` onto the peer CQ, flushing and yielding until space is available.
-    pub fn push_cqe_retry(&mut self, cqe: Cqe) {
+    /// Pushes `cqe` onto the peer CQ, flushing, ringing the peer doorbell if the client armed
+    /// `PRODUCER_FLAG_CQ_NOTIFY_ON_EMPTY`, and yielding up to `self.max_cqe_push_retries` times
+    /// before returning `Err(errno::ERR_TIMEOUT)` so a dead/wedged client cannot hang the daemon.
+    pub fn push_cqe_retry_with_sys(
+        &mut self,
+        sys: &mut SystemRing,
+        cqe: Cqe,
+    ) -> Result<(), i64> {
+        let mut retries = 0u32;
         while self.peer.push_cqe(cqe).is_err() {
-            self.peer.flush_cq();
+            if self.peer.flush_cq_needs_notify() && self.doorbell != CapId::INVALID {
+                self.doorbell_seq = self.doorbell_seq.wrapping_add(1);
+                if sys
+                    .push_doorbell_ring(self.doorbell, self.doorbell_ud_tag | self.doorbell_seq)
+                    .is_ok()
+                {
+                    let _ = sys.submit();
+                    let _ = sys.drain_cq(|_| {});
+                }
+            }
+            if retries >= self.max_cqe_push_retries {
+                return Err(errno::ERR_TIMEOUT);
+            }
+            retries += 1;
             let _ = ring_enter(enter_flags::YIELD, 0, 0);
             #[cfg(test)]
             std::thread::yield_now();
         }
+        Ok(())
+    }
+
+    /// Bounded variant of [`Self::push_cqe_retry`] without a [`SystemRing`] handle, returning
+    /// `Err(errno::ERR_TIMEOUT)` if the peer CQ remains full past `self.max_cqe_push_retries`.
+    pub fn try_push_cqe_retry(&mut self, cqe: Cqe) -> Result<(), i64> {
+        let mut retries = 0u32;
+        while self.peer.push_cqe(cqe).is_err() {
+            let _ = self.peer.flush_cq_needs_notify();
+            if retries >= self.max_cqe_push_retries {
+                return Err(errno::ERR_TIMEOUT);
+            }
+            retries += 1;
+            let _ = ring_enter(enter_flags::YIELD, 0, 0);
+            #[cfg(test)]
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
+
+    /// Pushes `cqe` onto the peer CQ, flushing and yielding up to a bounded retry limit so a
+    /// dead/wedged client cannot hang the service indefinitely.
+    ///
+    /// Prefer [`Self::push_cqe_retry_with_sys`] when a [`SystemRing`] is available so a parked
+    /// client can also be woken via its doorbell while waiting for CQ space.
+    pub fn push_cqe_retry(&mut self, cqe: Cqe) {
+        let _ = self.try_push_cqe_retry(cqe);
     }
 
     /// Commits consumed SQEs, flushes produced CQEs, and rings the peer wakeup doorbell
@@ -991,7 +1066,7 @@ impl RpcServer {
                             cqe
                         }
                     };
-                    self.push_cqe_retry(reply);
+                    let _ = self.push_cqe_retry_with_sys(sys, reply);
                 }
 
                 self.commit_and_notify(sys);
@@ -1409,5 +1484,48 @@ mod tests {
         assert_eq!(client.last_error(), None);
 
         srv_thread.join().expect("server thread cleanly joined");
+    }
+
+    #[test]
+    fn rpc_server_push_cqe_retry_bounds_full_cq_and_rings_doorbell() {
+        let mut srv_sys_backing = RingBacking::new();
+        let (srv_sys_prod, mut srv_sys_cons) = srv_sys_backing.split();
+        let mut srv_sys = SystemRing::new(srv_sys_prod);
+
+        let mut peer_backing = RingBacking::new();
+        let (mut peer_prod, peer_cons) = peer_backing.split();
+
+        let mut slab_mem = [0u8; 512];
+        let slab = unsafe { SlabView::new(slab_mem.as_mut_ptr(), 1, 1, 128, 4) };
+        let mut server =
+            RpcServer::new(peer_cons, slab, CapId(77), 1).with_max_cqe_push_retries(8);
+
+        // Arm client CQ notify before filling the peer CQ so flush_cq_needs_notify() returns true.
+        assert!(peer_prod.arm_cq_notify_and_check_empty());
+        for i in 0..RING_LEN {
+            assert_eq!(
+                server.push_cqe_retry_with_sys(&mut srv_sys, Cqe::simple(i as u64 + 1, 0, 0)),
+                Ok(())
+            );
+        }
+
+        // Peer CQ is now full and no client drains it: push_cqe_retry_with_sys must ring the
+        // client doorbell and return ERR_TIMEOUT instead of looping forever.
+        assert_eq!(
+            server.push_cqe_retry_with_sys(&mut srv_sys, Cqe::simple(999, 0, 0)),
+            Err(errno::ERR_TIMEOUT)
+        );
+
+        let mut db_rings = 0usize;
+        while let Some(sqe) = srv_sys_cons.pop_sqe() {
+            assert_eq!(sqe.opcode, cairn_abi::opcode::OP_DOORBELL_RING);
+            assert_eq!(sqe.cap_or_grant, 77);
+            db_rings += 1;
+        }
+        srv_sys_cons.commit_sq();
+        assert!(db_rings >= 1, "expected doorbell wakeup while peer CQ was full");
+
+        // Legacy push_cqe_retry must also terminate cleanly on a full CQ.
+        server.push_cqe_retry(Cqe::simple(1000, 0, 0));
     }
 }

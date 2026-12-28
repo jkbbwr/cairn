@@ -4,8 +4,21 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::error::{GitError, GitResult};
-use crate::object::MODE_BLOB;
+use crate::object::{MODE_BLOB, is_safe_tree_entry_name};
 use crate::sha1::{Oid, sha1};
+
+/// Validate a repository-relative working-tree / index path against traversal and `.git` access.
+pub fn is_safe_worktree_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+    {
+        return false;
+    }
+    path.split('/').all(is_safe_tree_entry_name)
+}
 
 pub const INDEX_MAGIC: &[u8; 4] = b"DIRC";
 pub const INDEX_VERSION_2: u32 = 2;
@@ -129,8 +142,14 @@ impl Index {
             return Err(GitError::CorruptIndex("index SHA-1 checksum mismatch"));
         }
 
+        // Each v2/v3 index entry is at least 64 bytes (62-byte fixed header + path + NUL, 8-byte padded).
+        let max_entries = (body_end - 12) / 64;
+        if count > max_entries {
+            return Err(GitError::CorruptIndex("index entry count exceeds file size"));
+        }
+
         let mut pos = 12usize;
-        let mut entries = Vec::with_capacity(count);
+        let mut entries = Vec::with_capacity(count.min(4096));
         for _ in 0..count {
             let entry_start = pos;
             if pos + 62 > body_end {
@@ -167,6 +186,9 @@ impl Index {
                 .ok_or(GitError::CorruptIndex("missing NUL after index entry path"))?;
             let path = core::str::from_utf8(&data[pos..nul])
                 .map_err(|_| GitError::CorruptIndex("non-UTF8 index entry path"))?;
+            if !is_safe_worktree_path(path) {
+                return Err(GitError::CorruptIndex("unsafe index entry path"));
+            }
             let path = String::from(path);
 
             let entry_raw_len = (nul - entry_start) + 1;

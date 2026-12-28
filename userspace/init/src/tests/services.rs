@@ -1213,7 +1213,10 @@ pub(super) fn test_micropython_layer1_and_user_sh_sak_isolation(
                     }
                     _ => Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0),
                 };
-                push_proc_cqe(&mut peer_cons, ctx.sys(), reply);
+                cairn_check!(
+                    push_proc_cqe(&mut peer_cons, ctx.sys(), reply),
+                    "push_proc_cqe(sh) stalled"
+                );
             }
             if handled {
                 peer_cons.commit_sq();

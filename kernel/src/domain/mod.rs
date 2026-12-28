@@ -334,6 +334,25 @@ impl VCoreSysRing {
     }
 }
 
+/// Encodes `(domain_id, vcore_idx, generation)` into a `CapKind::VCore` `object_id` so
+/// recycling a secondary VCore slot can never alias stale derived `VCore` capabilities.
+#[inline]
+pub(super) const fn encode_vcore_obj_id(domain_id: u32, vcore_idx: usize, generation: u32) -> u64 {
+    ((domain_id as u64) << 32)
+        | (((generation & 0x00FF_FFFF) as u64) << 8)
+        | ((vcore_idx as u64) & 0xFF)
+}
+
+/// Decodes a `CapKind::VCore` `object_id` into `(domain_id, vcore_idx, generation)`.
+#[inline]
+pub(super) const fn decode_vcore_obj_id(obj_id: u64) -> (u32, usize, u32) {
+    (
+        (obj_id >> 32) as u32,
+        (obj_id & 0xFF) as usize,
+        ((obj_id >> 8) & 0x00FF_FFFF) as u32,
+    )
+}
+
 struct VCoreSlot {
     ctx: UserContext,
     state: VCoreState,
@@ -342,6 +361,7 @@ struct VCoreSlot {
     queued_on: Option<usize>,
     slice_used_ns: u64,
     cap_revoked: bool,
+    generation: u32,
     sys_ring: Option<Arc<VCoreFastState>>,
     pending_wait_any: Vec<PendingWaitAny>,
     timer_deadline_ns: Option<(u64, u64)>,
@@ -373,7 +393,7 @@ impl VCoreSlot {
         let has_db = wait
             .sources
             .iter()
-            .any(|s| matches!(s, WaitSource::Doorbell(_)));
+            .any(|s| matches!(s, WaitSource::Doorbell(_) | WaitSource::CapEndpoint(_)));
         self.pending_wait_any.push(wait);
         GLOBAL_PENDING_WAIT_ANY_COUNT.fetch_add(1, Ordering::SeqCst);
         if has_db {
@@ -391,7 +411,7 @@ impl VCoreSlot {
         let has_db = removed
             .sources
             .iter()
-            .any(|s| matches!(s, WaitSource::Doorbell(_)));
+            .any(|s| matches!(s, WaitSource::Doorbell(_) | WaitSource::CapEndpoint(_)));
         GLOBAL_PENDING_WAIT_ANY_COUNT.fetch_sub(1, Ordering::AcqRel);
         if has_db {
             GLOBAL_DOORBELL_WAIT_ANY_COUNT.fetch_sub(1, Ordering::AcqRel);
@@ -424,7 +444,7 @@ impl VCoreSlot {
             .filter(|w| {
                 w.sources
                     .iter()
-                    .any(|s| matches!(s, WaitSource::Doorbell(_)))
+                    .any(|s| matches!(s, WaitSource::Doorbell(_) | WaitSource::CapEndpoint(_)))
             })
             .count() as u32;
         self.pending_wait_any.clear();
@@ -585,6 +605,40 @@ impl VmaAllocator {
         Ok(chosen)
     }
 
+    /// Reserves any portion of a fixed-VA mapping `[va, va + len)` that intersects
+    /// `[AUTO_VA_BASE, AUTO_VA_LIMIT)` so future `alloc_auto_va` calls never collide with it.
+    pub(super) fn reserve_fixed_va(&mut self, va: u64, len: u64) -> Result<(), i64> {
+        if len == 0 {
+            return Ok(());
+        }
+        let page_mask = (PAGE_SIZE - 1) as u64;
+        let va_start = va & !page_mask;
+        let aligned_len = len.checked_add(page_mask).ok_or(errno::ERR_INVAL)? & !page_mask;
+        let va_end = va_start.checked_add(aligned_len).ok_or(errno::ERR_INVAL)?;
+        if va_end <= AUTO_VA_BASE || va_start >= AUTO_VA_LIMIT {
+            return Ok(());
+        }
+        let clamped_start = va_start.max(AUTO_VA_BASE);
+        let clamped_end = va_end.min(AUTO_VA_LIMIT);
+        let clamped_len = clamped_end - clamped_start;
+        for &(b, l) in &self.ranges {
+            let e = b.saturating_add(l);
+            if e <= clamped_start {
+                continue;
+            }
+            if b >= clamped_end {
+                break;
+            }
+            return Err(errno::ERR_BUSY);
+        }
+        if self.ranges.len() >= MAX_AUTO_VMAS {
+            return Err(errno::ERR_NOMEM);
+        }
+        let idx = self.ranges.partition_point(|&(b, _)| b < clamped_start);
+        self.ranges.insert(idx, (clamped_start, clamped_len));
+        Ok(())
+    }
+
     pub(super) fn free_auto_va(&mut self, va: u64, len: u64) {
         if len == 0 {
             return;
@@ -659,18 +713,28 @@ struct RingTapState {
     resync_mode: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PeerRingMapping {
+    pub(super) domain_id: u32,
+    pub(super) ring_va: u64,
+    pub(super) slab_va: u64,
+}
+
 struct PeerRingPair {
     endpoint_id: u64,
     peer_prod_pa: PhysAddr,
     peer_cons_pa: PhysAddr,
     slab_pa: PhysAddr,
     slab_meta: BufferSlabMeta,
+    owner_quota: QuotaId,
+    charged_bytes: u64,
     producer_domain_id: Option<u32>,
     consumer_domain_id: Option<u32>,
     producer_ring_va: u64,
     producer_slab_va: u64,
     consumer_ring_va: u64,
     consumer_slab_va: u64,
+    mappings: Vec<PeerRingMapping>,
     db_to_consumer: usize,
     db_to_producer: usize,
     tap: Option<RingTapState>,
@@ -693,8 +757,8 @@ struct Domain {
     telemetry_pa: PhysAddr,
     flight_pa: PhysAddr,
     observer_maps: Vec<(u32, u64)>,
-    slab_pa: PhysAddr,
-    slab_meta: BufferSlabMeta,
+    /// Page count of the domain's bootstrap slab for system telemetry (zeroed on revocation).
+    slab_pages_for_telem: u64,
     sqpoll_enabled: bool,
     last_nop_user_data: u64,
     entry_va: u64,
@@ -816,6 +880,9 @@ struct KernelRuntime {
     next_domain_id: u32,
     next_asid: u16,
     modules: Vec<&'static LimineFile>,
+    /// Tracks `(domain_idx, vcore_idx)` currently inside `drain_system_sq` so self-targeted
+    /// `push_system_cqe_vcore_inner` never rewinds ring cursors or re-registers SQPOLL mid-batch.
+    active_sq_drain: Option<(usize, usize)>,
 }
 
 // All raw HHDM ring pointers and static Limine module refs inside `KernelRuntime` refer
@@ -863,6 +930,7 @@ impl KernelRuntime {
                 next_domain_id: 1,
                 next_asid: 1,
                 modules,
+                active_sq_drain: None,
             },
             root_quota,
         )
@@ -1259,10 +1327,10 @@ impl KernelRuntime {
                             earliest_deadline = earliest_deadline.min(w.deadline_ns);
                         }
                         if !console_owned_by_user
-                            && vidx == 0
                             && dom.trust_tier <= TrustTier::System
                             && w.sources.iter().any(|s| {
-                                matches!(s, WaitSource::SelfConsole | WaitSource::SystemRing)
+                                matches!(s, WaitSource::SelfConsole)
+                                    || (vidx == 0 && matches!(s, WaitSource::SystemRing))
                             })
                         {
                             has_console_waiters = true;
@@ -1320,6 +1388,9 @@ impl KernelRuntime {
     }
 
     fn is_frame_still_owned(&self, pa: PhysAddr) -> bool {
+        if self.iommu_mappings.iter().any(|m| m.phys == pa.0) {
+            return true;
+        }
         if self.memory_objects.iter().any(|m| m.pages.contains(&pa)) {
             return true;
         }
@@ -1347,7 +1418,7 @@ impl KernelRuntime {
         let mut affected: Vec<(u32, u16)> = Vec::new();
         for m in mappings {
             if let Some(didx) = self.find_domain_idx(m.domain_id) {
-                if self.domains[didx].is_dead() {
+                if self.domains[didx].is_dead() && !self.domains[didx].any_vcore_running() {
                     continue;
                 }
                 let asid = self.domains[didx].vspace_token.asid;
@@ -1370,14 +1441,33 @@ impl KernelRuntime {
         unmapped_any
     }
 
-    /// Safely unmaps any pages of a revoked [`PeerRingPair`] that are still mapped at
-    /// `(ring_va, slab_va)` in `dom_id`, verifying each translated PA matches the ring's
-    /// physical frames so reused VAs are never disturbed.
+    /// Safely unmaps any pages of a revoked [`PeerRingPair`] that are still mapped across all
+    /// tracked mappings, invalidates any domain's guarded `DomainMemState::slab_pa` referencing
+    /// this ring's slab, shoots down TLBs, retires physical frames to QSBR, and refunds quota.
     pub(super) fn teardown_peer_ring_by_endpoint(&mut self, ep_id: u64) {
         let Some(ring) = IPC_STATE.lock().remove_peer_ring_by_endpoint(ep_id) else {
             return;
         };
         let slab_pages = (ring.slab_meta.total_bytes() as usize + PAGE_SIZE - 1) / PAGE_SIZE;
+
+        // Immediately invalidate any DomainMemState.slab_pa referencing this peer ring's slab
+        // under Level 2 DomainMemLock BEFORE retiring ring.slab_pa to QSBR.
+        for dom in &mut self.domains {
+            let mut invalidated = false;
+            {
+                let mut mem = dom.mem.lock();
+                if mem.slab_endpoint_id == Some(ep_id)
+                    || (!ring.slab_pa.is_null() && mem.slab_pa == ring.slab_pa)
+                {
+                    mem.slab_pa = PhysAddr::ZERO;
+                    mem.slab_endpoint_id = None;
+                    invalidated = true;
+                }
+            }
+            if invalidated {
+                dom.slab_pages_for_telem = 0;
+            }
+        }
 
         let unmap_endpoint_side =
             |domains: &[Domain],
@@ -1387,7 +1477,9 @@ impl KernelRuntime {
              clear_tap: bool,
              tap: Option<RingTapState>|
              -> Option<(u32, u16)> {
-                let didx = domains.iter().position(|d| !d.is_dead() && d.id == dom_id)?;
+                let didx = domains.iter().position(|d| {
+                    d.id == dom_id && !(d.is_dead() && !d.any_vcore_running())
+                })?;
                 let asid = domains[didx].vspace_token.asid;
                 let mut unmapped = false;
                 {
@@ -1422,13 +1514,27 @@ impl KernelRuntime {
                         }
                     }
                 }
-                if clear_tap {
+                if clear_tap && !domains[didx].is_dead() {
                     domains[didx].telemetry().tap_active.store(0, Ordering::Release);
                 }
                 unmapped.then_some((dom_id, asid))
             };
 
         let mut shootdowns: Vec<(u32, u16)> = Vec::new();
+        for m in &ring.mappings {
+            if let Some(sd) = unmap_endpoint_side(
+                &self.domains,
+                m.domain_id,
+                m.ring_va,
+                m.slab_va,
+                ring.tap.is_some(),
+                ring.tap,
+            ) {
+                if !shootdowns.contains(&sd) {
+                    shootdowns.push(sd);
+                }
+            }
+        }
         if let Some(pid) = ring.producer_domain_id {
             if let Some(sd) = unmap_endpoint_side(
                 &self.domains,
@@ -1438,7 +1544,9 @@ impl KernelRuntime {
                 ring.tap.is_some(),
                 ring.tap,
             ) {
-                shootdowns.push(sd);
+                if !shootdowns.contains(&sd) {
+                    shootdowns.push(sd);
+                }
             }
         }
         if let Some(cid) = ring.consumer_domain_id {
@@ -1457,7 +1565,7 @@ impl KernelRuntime {
         }
         if let Some(tap) = ring.tap {
             if let Some(tidx) = self.find_domain_idx(tap.tap_domain_id) {
-                if !self.domains[tidx].is_dead() {
+                if !(self.domains[tidx].is_dead() && !self.domains[tidx].any_vcore_running()) {
                     let asid = self.domains[tidx].vspace_token.asid;
                     let mut unmapped = false;
                     {
@@ -1515,6 +1623,9 @@ impl KernelRuntime {
             phys: ring.slab_pa.0,
             pages: slab_pages as u32,
         });
+        if ring.charged_bytes > 0 {
+            QUOTAS.lock().refund(ring.owner_quota, ring.charged_bytes);
+        }
     }
 
     pub(super) fn unmap_slab_mappings(&mut self, mappings: &[SlabMapping]) -> bool {
@@ -1522,7 +1633,7 @@ impl KernelRuntime {
         let mut affected: Vec<(u32, u16)> = Vec::new();
         for m in mappings {
             if let Some(didx) = self.find_domain_idx(m.domain_id) {
-                if self.domains[didx].is_dead() {
+                if self.domains[didx].is_dead() && !self.domains[didx].any_vcore_running() {
                     continue;
                 }
                 let asid = self.domains[didx].vspace_token.asid;
@@ -1632,6 +1743,13 @@ impl KernelRuntime {
             }
         }
 
+        if PEER_RING_COUNT.load(Ordering::Acquire) > 0 {
+            let quota_endpoints = IPC_STATE.lock().peer_ring_endpoints_for_quota(qid);
+            for ep_id in quota_endpoints {
+                self.teardown_peer_ring_by_endpoint(ep_id);
+            }
+        }
+
         for (phys, pages) in retire_frames {
             self.qsbr
                 .retire(RetiredItem::QuarantinedFrame { phys, pages });
@@ -1644,6 +1762,14 @@ impl KernelRuntime {
         }
         self.domains[didx].page_tables_freed = true;
         let qid = self.domains[didx].quota_id;
+        let dead_dom_id = self.domains[didx].id;
+
+        // Now that no VCore of this dead domain is running on any CPU, strip it from shared
+        // MemoryObject and StandaloneSlab mapping trackers.
+        for mem in &mut self.memory_objects {
+            mem.mappings.retain(|m| m.domain_id != dead_dom_id);
+        }
+        IPC_STATE.lock().detach_domain_slabs(dead_dom_id);
 
         // Unmap any observer mappings of this dead domain's telemetry/flight pages BEFORE
         // issuing domain-targeted TLB shootdowns and retiring `owned_frames`.
@@ -1670,15 +1796,17 @@ impl KernelRuntime {
             self.shootdown_domain_tlb(obs_dom_id, asid);
         }
 
-        let dead_dom_id = self.domains[didx].id;
         if self.console_uart_mmio_owner == Some(dead_dom_id) {
             self.console_uart_mmio_owner = None;
         }
         let dead_asid = self.domains[didx].vspace_token.asid;
         self.shootdown_domain_tlb(dead_dom_id, dead_asid);
+        self.domains[didx].mem.mark_dead();
         let frames: Vec<PhysAddr> = {
             let mut mem = self.domains[didx].mem.lock();
             mem.dead = true;
+            mem.slab_pa = PhysAddr::ZERO;
+            mem.slab_endpoint_id = None;
             if !mem.page_tables_freed {
                 mem.page_tables_freed = true;
                 mem.vspace.free_page_tables();
@@ -1751,6 +1879,7 @@ impl KernelRuntime {
         }
         // Mark dead and clear futex waiters & doorbell cap mirrors under Level 2 lock BEFORE
         // tearing down page tables so any concurrent standalone fast path immediately aborts.
+        self.domains[didx].mem.mark_dead();
         {
             let mut mem = self.domains[didx].mem.lock();
             mem.dead = true;
@@ -1767,13 +1896,19 @@ impl KernelRuntime {
         if was_sqpoll {
             scheduler::on_sqpoll_domain_disabled();
         }
-        for mem in &mut self.memory_objects {
-            mem.mappings.retain(|m| m.domain_id != did);
-        }
         for dom in &mut self.domains {
             if dom.id != did {
                 dom.observer_maps.retain(|&(obs_id, _)| obs_id != did);
             }
+        }
+        // Forcibly finish any pending graceful DMA drains owned by this dying driver before
+        // tearing down its remaining IOMMU mappings so IOMMU domain slots are never freed early.
+        let dying_drains = self.dma_drain.take_for_driver(did);
+        for drain_entry in dying_drains {
+            self.finish_dma_drain_unmap(drain_entry, true);
+        }
+        if self.dma_drain.is_empty() {
+            self.earliest_dma_drain_deadline_ns = u64::MAX;
         }
         // Unmap and unpin any IOMMU mappings owned by this dying domain so pinned
         // `MemoryObject`s can drain cleanly once the driver exits.
@@ -1802,6 +1937,7 @@ impl KernelRuntime {
             for dom_id in synced_doms {
                 if self.revoked_iommu_domains.contains(&dom_id)
                     && !self.iommu_mappings.iter().any(|m| m.iommu_dom_id == dom_id)
+                    && !self.dma_drain.has_pending_for_iommu_domain(dom_id)
                 {
                     hw::iommu::with_backend(|be| be.free_domain(dom_id));
                     self.iommu_devices.retain(|&(dom, _)| dom != dom_id);
@@ -1811,6 +1947,34 @@ impl KernelRuntime {
             for m in owned_iommu {
                 let _ = self.unpin_memory_object_dma(m.mem_obj_id);
             }
+        }
+        // Release any `IommuDomain` capabilities owned by this dying domain so its attached
+        // PCIe devices can be cleanly re-attached by a respawned or subsequent driver.
+        let mut owned_iommu_caps: Vec<CapId> = Vec::new();
+        for slot in 0..4096u32 {
+            let cap_id = CapId(slot);
+            if let Some(entry) = self.domains[didx].cspace.get_raw(cap_id) {
+                if entry.kind == CapKind::IommuDomain {
+                    owned_iommu_caps.push(cap_id);
+                }
+            }
+        }
+        if !owned_iommu_caps.is_empty() {
+            let mut doms_to_teardown: Vec<u32> = Vec::new();
+            for cap_id in owned_iommu_caps {
+                if let Ok(removed) = self.domains[didx].cspace.remove(cap_id) {
+                    if removed.cdt_node != NO_CDT_NODE {
+                        let _ = self.escrow.purge_cdt_node(removed.cdt_node);
+                        if let Ok(closed) = self.cdt.close_node(CdtNodeId(removed.cdt_node)) {
+                            if closed.is_owner {
+                                doms_to_teardown.push(removed.object_id as u32);
+                            }
+                        }
+                        self.qsbr.retire(RetiredItem::CdtNode(removed.cdt_node));
+                    }
+                }
+            }
+            self.teardown_iommu_domains(doms_to_teardown);
         }
         let vcount = self.domains[didx].vcores.len();
         for vi in 0..vcount {
@@ -1835,7 +1999,7 @@ impl KernelRuntime {
                 .store(DOMAIN_STATE_EXITED as u8, Ordering::Release);
         }
         self.dag.remove_domain(did);
-        IPC_STATE.lock().detach_domain(did);
+        IPC_STATE.lock().detach_domain_rings(did);
         let _ = self.escrow.purge_sender(did);
         if self.escrow.is_empty() {
             self.earliest_escrow_expiry_ns = u64::MAX;
@@ -1914,8 +2078,7 @@ impl KernelRuntime {
         for d in &self.domains {
             if !d.is_dead() {
                 active_domains += 1;
-                slab_frames += (d.slab_meta.total_bytes() as u64 + PAGE_SIZE as u64 - 1)
-                    / PAGE_SIZE as u64;
+                slab_frames += d.slab_pages_for_telem;
                 for vc in &d.vcores {
                     if vc.state != VCoreState::Dead {
                         active_vcores += 1;
@@ -1992,6 +2155,7 @@ impl KernelRuntime {
         trust_tier: TrustTier,
         priv_caps: u64,
         quota_id: QuotaId,
+        peer_ring_quota_id: QuotaId,
         endpoint_binding: Option<(u64, u32, u32)>,
         role: u64,
     ) -> Result<usize, i64> {
@@ -2101,10 +2265,40 @@ impl KernelRuntime {
         let ipc_setup_res = (|| -> Result<_, i64> {
             if let Some((ep_id, parent_rights, parent_cdt)) = endpoint_binding {
                 let is_prod = role == SPAWN_ROLE_IPC_PRODUCER;
-                let (ridx, peer_prod_pa, peer_cons_pa, slab_pa, slab_meta) = {
+                let ring_exists = IPC_STATE.lock().find_peer_ring(ep_id).is_some();
+                let ring_charge = if !ring_exists {
+                    let bytes = state::IpcRegistry::peer_ring_alloc_bytes(0)?;
+                    QUOTAS.lock().charge(peer_ring_quota_id, bytes)?;
+                    bytes
+                } else {
+                    0
+                };
+                let (ridx, created_new, peer_prod_pa, peer_cons_pa, slab_pa, slab_meta) = {
                     let mut ipc = IPC_STATE.lock();
-                    let ridx = ipc.get_or_create_peer_ring(ep_id)?;
+                    let (ridx, created_new) = match ipc.get_or_create_peer_ring(
+                        ep_id,
+                        peer_ring_quota_id,
+                        ring_charge,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            drop(ipc);
+                            if ring_charge > 0 {
+                                QUOTAS.lock().refund(peer_ring_quota_id, ring_charge);
+                            }
+                            return Err(e);
+                        }
+                    };
                     let r = &ipc.peer_rings[ridx];
+                    if (is_prod && r.producer_domain_id.is_some())
+                        || (!is_prod && r.consumer_domain_id.is_some())
+                    {
+                        drop(ipc);
+                        if created_new && ring_charge > 0 {
+                            QUOTAS.lock().refund(peer_ring_quota_id, ring_charge);
+                        }
+                        return Err(errno::ERR_BUSY);
+                    }
                     let tap = r.tap;
                     let prod_pa = if !is_prod {
                         tap.map(|t| t.tap_dn_prod_pa).unwrap_or(r.peer_prod_pa)
@@ -2116,8 +2310,11 @@ impl KernelRuntime {
                     } else {
                         r.peer_cons_pa
                     };
-                    (ridx, prod_pa, cons_pa, r.slab_pa, r.slab_meta)
+                    (ridx, created_new, prod_pa, cons_pa, r.slab_pa, r.slab_meta)
                 };
+                if ring_charge > 0 && !created_new {
+                    QUOTAS.lock().refund(peer_ring_quota_id, ring_charge);
+                }
                 let (prod_flags, cons_flags) = if is_prod {
                     (
                         MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
@@ -2141,6 +2338,7 @@ impl KernelRuntime {
                     PEER_RING_LEN,
                     slab_pa,
                     slab_meta,
+                    Some(ep_id),
                     is_prod,
                     CAP_PEER_DOORBELL.raw(),
                     CAP_ENDPOINT.raw(),
@@ -2152,7 +2350,7 @@ impl KernelRuntime {
                 owned_frames.push(slab_pa);
                 owned_frames.push(PhysAddr(slab_pa.0 + PAGE_SIZE as u64));
                 let slab_meta = BufferSlabMeta::new(1, 1, slab_pa.0, SLAB_SLOT_SIZE, 2)?;
-                Ok((0, 0, 0, 0, 0, slab_pa, slab_meta, false, 0, 0, None))
+                Ok((0, 0, 0, 0, 0, slab_pa, slab_meta, None, false, 0, 0, None))
             }
         })();
         let (
@@ -2163,6 +2361,7 @@ impl KernelRuntime {
             peer_ring_len,
             slab_pa,
             slab_meta,
+            slab_endpoint_id,
             is_producer,
             peer_db_cap,
             ep_cap,
@@ -2237,8 +2436,6 @@ impl KernelRuntime {
             quota_id,
             telemetry_pa,
             flight_pa,
-            slab_pa,
-            slab_meta,
             DomainMemState {
                 vspace,
                 anon_ranges: vec![(stack_base_va - USER_STACK_GROW_BYTES, stack_base_va)],
@@ -2246,6 +2443,9 @@ impl KernelRuntime {
                 owned_frames,
                 futex_waiters: Vec::new(),
                 doorbell_caps: Vec::new(),
+                slab_pa,
+                slab_meta,
+                slab_endpoint_id,
                 dead: false,
                 page_tables_freed: false,
             },
@@ -2273,6 +2473,7 @@ impl KernelRuntime {
                 queued_on: None,
                 slice_used_ns: 0,
                 cap_revoked: false,
+                generation: 0,
                 sys_ring: Some(vcore0_sys_ring),
                 pending_wait_any: Vec::new(),
                 timer_deadline_ns: None,
@@ -2283,8 +2484,7 @@ impl KernelRuntime {
             telemetry_pa,
             flight_pa,
             observer_maps: Vec::new(),
-            slab_pa,
-            slab_meta,
+            slab_pages_for_telem: slab_pages as u64,
             sqpoll_enabled: false,
             last_nop_user_data: 0,
             entry_va: 0,
@@ -2347,6 +2547,11 @@ impl KernelRuntime {
                     let tap_active = ipc.peer_rings[ridx].tap.is_some();
                     let db_to_prod = ipc.peer_rings[ridx].db_to_producer;
                     let db_to_cons = ipc.peer_rings[ridx].db_to_consumer;
+                    ipc.peer_rings[ridx].mappings.push(PeerRingMapping {
+                        domain_id: id,
+                        ring_va: PEER_PROD_VA,
+                        slab_va: SLAB_VA,
+                    });
                     if is_producer {
                         ipc.peer_rings[ridx].producer_domain_id = Some(id);
                         ipc.peer_rings[ridx].producer_ring_va = PEER_PROD_VA;
@@ -2380,7 +2585,7 @@ impl KernelRuntime {
                         | cap_rights::MAP
                         | cap_rights::GRANT);
                 let ep_parent = if parent_cdt != NO_CDT_NODE {
-                    Some(CdtNodeId(parent_cdt))
+                    Some((CdtNodeId(parent_cdt), None))
                 } else {
                     None
                 };
@@ -2698,8 +2903,12 @@ fn try_handle_demand_zero_fault(
     let asid = mem.vspace.asid();
     // SMP race check: another VCore in this domain may have faulted and mapped `page_va`
     // while we waited on `dom_mem`. Never overwrite an existing mapping with a fresh zero
-    // frame (would wipe sibling VCore writes!).
-    if mem.vspace.translate(page_va).is_some() {
+    // frame (would wipe sibling VCore writes!), and never swallow write-permission faults
+    // on read-only pages inside an `anon_range`.
+    if let Some((_, existing_flags)) = mem.vspace.translate_with_flags(page_va) {
+        if is_write && !existing_flags.contains(MapFlags::WRITE) {
+            return false;
+        }
         VSpace::flush_asid(asid);
         return true;
     }
@@ -2768,6 +2977,7 @@ pub fn boot_root_supervisor(init_elf: &[u8]) -> ! {
         .create_empty_domain(
             TrustTier::System,
             domain_priv::ALL_SYSTEM,
+            root_quota,
             root_quota,
             None,
             SPAWN_ROLE_STANDALONE,

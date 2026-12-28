@@ -19,6 +19,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::panic::PanicInfo;
 use core::ptr::{self, NonNull};
@@ -29,8 +30,8 @@ use cairn_abi::{
 };
 use cairn_ext4::Ext4Volume;
 use cairn_fs::{
-    BlockDevice, BlockReader, DirRights, Fat32Volume, MountFs, NinePFs, SECTOR_SIZE, TmpFs,
-    Virtio9pDevice, VirtioBlkDriver, virtio::DMA_LEN as BLK_DMA_LEN,
+    BlockDevice, BlockReader, DirRights, Fat32Volume, MountFs, NinePFs, NinePTransport,
+    SECTOR_SIZE, TmpFs, Virtio9pDevice, VirtioBlkDriver, virtio::DMA_LEN as BLK_DMA_LEN,
     virtio_9p::DMA_LEN as P9_DMA_LEN,
 };
 use cairn_rt::{SlabView, SystemRing, UserBootstrap, bump_ud};
@@ -51,17 +52,26 @@ static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 const BOOTSTRAP_RING_VA: u64 = 0x0000_0000_0400_0000;
 /// Base VA for attaching optional out-of-process `blk-svc` endpoint rings (`from=blk-ep:<cap>`).
 const BLK_CLIENT_RING_VA_BASE: u64 = 0x0000_0000_0500_0000;
-const BLK_CLIENT_RING_STRIDE: u64 = 0x0002_0000;
-const DEFAULT_SLAB_SLOTS: u32 = 16;
+const BLK_CLIENT_RING_STRIDE: u64 = 0x0004_0000; // 256 KiB per blk-svc client ring + slab
+const MAX_BLK_CLIENT_SLOTS: usize = 64;
 
-/// Non-overlapping virtual address windows for up to 8 VirtIO-PCI devices.
+/// Non-overlapping virtual address windows for up to 32 VirtIO-PCI devices.
 const BAR_MAP_BASE_VA: u64 = 0x0000_0000_0700_0000;
 const BAR_MAP_DEV_STRIDE: u64 = 0x0080_0000;
-const DMA_VA_BASE: u64 = 0x0000_0000_0C00_0000;
+const DMA_VA_BASE: u64 = 0x0000_0000_2000_0000;
 const DMA_VA_STRIDE: u64 = 0x0001_0000; // 64 KiB per device (>= P9_DMA_LEN 36 KiB)
 const DMA_IOVA_BASE: u64 = 0x0000_0000_2400_0000;
 const DMA_IOVA_STRIDE: u64 = 0x0010_0000;
 const MAX_HW_DEVICE_SLOTS: usize = 32;
+
+const _: () = {
+    assert!(
+        BLK_CLIENT_RING_VA_BASE + (MAX_BLK_CLIENT_SLOTS as u64) * BLK_CLIENT_RING_STRIDE
+            <= BAR_MAP_BASE_VA
+    );
+    assert!(BAR_MAP_BASE_VA + (MAX_HW_DEVICE_SLOTS as u64) * BAR_MAP_DEV_STRIDE <= DMA_VA_BASE);
+    assert!(BLK_DMA_LEN <= DMA_VA_STRIDE && P9_DMA_LEN <= DMA_VA_STRIDE);
+};
 
 /// Idle `OP_WAIT_ANY` wakeup horizon (`50 ms`) after Dekker `arm_notify_and_check_empty`.
 const IDLE_WAIT_ANY_TIMEOUT_NS: u64 = 50_000_000;
@@ -79,9 +89,38 @@ mount /host  from=9p:host fs=9p     rights=rw  optional=true
 ";
 
 /// Owned `BlockDevice` adapter backed by an out-of-process `blk-svc` SPSC endpoint.
+/// Releases its doorbell capability, ring/slab mapping, and VA slot automatically on drop.
 struct EndpointBlockDevice {
     client: BlkServiceClient,
     sys: Rc<RefCell<SystemRing>>,
+    next_ud: Rc<RefCell<u64>>,
+    blk_slots: Rc<RefCell<[bool; MAX_BLK_CLIENT_SLOTS]>>,
+    slot: usize,
+    db_cap: CapId,
+    base_va: u64,
+    mapped_len: u64,
+}
+
+impl Drop for EndpointBlockDevice {
+    fn drop(&mut self) {
+        let mut sys = self.sys.borrow_mut();
+        let mut ud = self.next_ud.borrow_mut();
+        let _ = sys.submit_sync(Sqe {
+            opcode: opcode::OP_CAP_REVOKE,
+            flags: sqe_flags::FORCE_CASCADE,
+            cap_or_grant: self.db_cap.raw(),
+            user_data: bump_ud(&mut ud),
+            ..Sqe::default()
+        });
+        let _ = sys.submit_sync(Sqe {
+            opcode: opcode::OP_MEM_UNMAP,
+            cap_or_grant: CapId::SELF_DOMAIN.raw(),
+            user_data: bump_ud(&mut ud),
+            args: [self.base_va, self.mapped_len, 0, 0],
+            ..Sqe::default()
+        });
+        self.blk_slots.borrow_mut()[self.slot] = false;
+    }
 }
 
 impl BlockReader for EndpointBlockDevice {
@@ -107,44 +146,161 @@ impl BlockDevice for EndpointBlockDevice {
     }
 }
 
+/// Owned `VirtioBlkDriver` wrapper that resets the device, unmaps IOMMU & DMA VA, and
+/// frees its hardware window slot automatically on mount failure or unmount.
+struct ManagedVirtioBlk {
+    drv: Option<VirtioBlkDriver>,
+    sys: Rc<RefCell<SystemRing>>,
+    next_ud: Rc<RefCell<u64>>,
+    hw_slots: Rc<RefCell<[bool; MAX_HW_DEVICE_SLOTS]>>,
+    slot: usize,
+    dma_va: u64,
+    dma_len: u64,
+}
+
+impl Drop for ManagedVirtioBlk {
+    fn drop(&mut self) {
+        let mut sys = self.sys.borrow_mut();
+        let mut ud = self.next_ud.borrow_mut();
+        if let Some(drv) = self.drv.take() {
+            let _ = drv.shutdown_and_unmap(&mut sys, &mut ud);
+        }
+        let _ = sys.submit_sync(Sqe {
+            opcode: opcode::OP_MEM_UNMAP,
+            cap_or_grant: CapId::SELF_DOMAIN.raw(),
+            user_data: bump_ud(&mut ud),
+            args: [self.dma_va, self.dma_len, 0, 0],
+            ..Sqe::default()
+        });
+        self.hw_slots.borrow_mut()[self.slot] = false;
+    }
+}
+
+impl BlockReader for ManagedVirtioBlk {
+    fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
+        self.drv.as_mut().ok_or(errno::ERR_INVAL)?.read_sector(lba, buf)
+    }
+
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), i64> {
+        self.drv.as_mut().ok_or(errno::ERR_INVAL)?.read_sectors(lba, buf)
+    }
+}
+
+impl BlockDevice for ManagedVirtioBlk {
+    fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+        self.drv.as_mut().ok_or(errno::ERR_INVAL)?.write_sector(lba, buf)
+    }
+
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), i64> {
+        self.drv.as_mut().ok_or(errno::ERR_INVAL)?.write_sectors(lba, buf)
+    }
+
+    fn flush(&mut self) -> Result<(), i64> {
+        self.drv.as_mut().ok_or(errno::ERR_INVAL)?.flush()
+    }
+
+    fn sector_count(&self) -> u64 {
+        self.drv.as_ref().map_or(0, BlockDevice::sector_count)
+    }
+}
+
+/// Owned `Virtio9pDevice` wrapper that resets the device, unmaps IOMMU & DMA VA, and
+/// frees its hardware window slot automatically on mount failure or unmount.
+struct ManagedVirtio9p {
+    dev: Option<Virtio9pDevice>,
+    sys: Rc<RefCell<SystemRing>>,
+    next_ud: Rc<RefCell<u64>>,
+    hw_slots: Rc<RefCell<[bool; MAX_HW_DEVICE_SLOTS]>>,
+    slot: usize,
+    dma_va: u64,
+    dma_len: u64,
+}
+
+impl Drop for ManagedVirtio9p {
+    fn drop(&mut self) {
+        let mut sys = self.sys.borrow_mut();
+        let mut ud = self.next_ud.borrow_mut();
+        if let Some(dev) = self.dev.take() {
+            let _ = dev.shutdown_and_unmap(&mut sys, &mut ud);
+        }
+        let _ = sys.submit_sync(Sqe {
+            opcode: opcode::OP_MEM_UNMAP,
+            cap_or_grant: CapId::SELF_DOMAIN.raw(),
+            user_data: bump_ud(&mut ud),
+            args: [self.dma_va, self.dma_len, 0, 0],
+            ..Sqe::default()
+        });
+        self.hw_slots.borrow_mut()[self.slot] = false;
+    }
+}
+
+impl NinePTransport for ManagedVirtio9p {
+    fn max_message_size(&self) -> u32 {
+        self.dev
+            .as_ref()
+            .map_or(0, NinePTransport::max_message_size)
+    }
+
+    fn transact(&mut self, request: &[u8]) -> Result<Vec<u8>, i64> {
+        self.dev.as_mut().ok_or(errno::ERR_INVAL)?.transact(request)
+    }
+}
+
 /// Device & mount-backend allocator used by `fs-svc` for `mounts.conf` and `MOUNT` RPCs.
 struct DeviceMountOpener {
     sys: Rc<RefCell<SystemRing>>,
-    next_ud: u64,
-    next_hw_slot: usize,
-    next_blk_client_slot: usize,
+    next_ud: Rc<RefCell<u64>>,
+    hw_slots: Rc<RefCell<[bool; MAX_HW_DEVICE_SLOTS]>>,
+    blk_slots: Rc<RefCell<[bool; MAX_BLK_CLIENT_SLOTS]>>,
 }
 
 impl DeviceMountOpener {
     fn new(sys: Rc<RefCell<SystemRing>>, next_ud: u64) -> Self {
         Self {
             sys,
-            next_ud,
-            next_hw_slot: 0,
-            next_blk_client_slot: 0,
+            next_ud: Rc::new(RefCell::new(next_ud)),
+            hw_slots: Rc::new(RefCell::new([false; MAX_HW_DEVICE_SLOTS])),
+            blk_slots: Rc::new(RefCell::new([false; MAX_BLK_CLIENT_SLOTS])),
         }
     }
 
-    fn alloc_hw_window(&mut self, dma_len: u64) -> Result<(u64, u64, u64), i64> {
-        if self.next_hw_slot >= MAX_HW_DEVICE_SLOTS || dma_len > DMA_VA_STRIDE {
+    fn alloc_hw_window(&mut self, dma_len: u64) -> Result<(usize, u64, u64, u64), i64> {
+        if dma_len > DMA_VA_STRIDE {
             return Err(errno::ERR_NOMEM);
         }
-        let slot = self.next_hw_slot;
+        let slot = {
+            let mut slots = self.hw_slots.borrow_mut();
+            let Some(idx) = slots.iter().position(|&used| !used) else {
+                return Err(errno::ERR_NOMEM);
+            };
+            slots[idx] = true;
+            idx
+        };
+
         let bar_va = BAR_MAP_BASE_VA + (slot as u64) * BAR_MAP_DEV_STRIDE;
         let dma_va = DMA_VA_BASE + (slot as u64) * DMA_VA_STRIDE;
         let dma_iova = DMA_IOVA_BASE + (slot as u64) * DMA_IOVA_STRIDE;
 
-        {
+        let map_res = {
             let mut sys = self.sys.borrow_mut();
-            let cqe = sys.submit_sync(Sqe {
+            let mut ud = self.next_ud.borrow_mut();
+            sys.submit_sync(Sqe {
                 opcode: opcode::OP_ANON_RANGE_ADD,
                 cap_or_grant: CapId::SELF_DOMAIN.raw(),
-                user_data: bump_ud(&mut self.next_ud),
+                user_data: bump_ud(&mut ud),
                 args: [dma_va, dma_len, 0, 0],
                 ..Sqe::default()
-            })?;
-            if cqe.result < 0 {
+            })
+        };
+        match map_res {
+            Ok(cqe) if cqe.result >= 0 => {}
+            Ok(cqe) => {
+                self.hw_slots.borrow_mut()[slot] = false;
                 return Err(cqe.result);
+            }
+            Err(e) => {
+                self.hw_slots.borrow_mut()[slot] = false;
+                return Err(e);
             }
         }
 
@@ -156,57 +312,118 @@ impl DeviceMountOpener {
             }
         }
 
-        self.next_hw_slot += 1;
-        Ok((bar_va, dma_va, dma_iova))
+        Ok((slot, bar_va, dma_va, dma_iova))
     }
 
-    fn open_virtio_blk(&mut self, ordinal: usize) -> Result<VirtioBlkDriver, i64> {
-        let (bar_va, dma_va, dma_iova) = self.alloc_hw_window(BLK_DMA_LEN)?;
-        let mut sys = self.sys.borrow_mut();
-        VirtioBlkDriver::probe_nth(&mut sys, &mut self.next_ud, ordinal, bar_va, dma_va, dma_iova)
+    fn release_hw_window(&mut self, slot: usize, dma_va: u64, dma_len: u64) {
+        {
+            let mut sys = self.sys.borrow_mut();
+            let mut ud = self.next_ud.borrow_mut();
+            let _ = sys.submit_sync(Sqe {
+                opcode: opcode::OP_MEM_UNMAP,
+                cap_or_grant: CapId::SELF_DOMAIN.raw(),
+                user_data: bump_ud(&mut ud),
+                args: [dma_va, dma_len, 0, 0],
+                ..Sqe::default()
+            });
+        }
+        self.hw_slots.borrow_mut()[slot] = false;
+    }
+
+    fn open_virtio_blk(&mut self, ordinal: usize) -> Result<ManagedVirtioBlk, i64> {
+        let (slot, bar_va, dma_va, dma_iova) = self.alloc_hw_window(BLK_DMA_LEN)?;
+        let probe_res = {
+            let mut sys = self.sys.borrow_mut();
+            let mut ud = self.next_ud.borrow_mut();
+            VirtioBlkDriver::probe_nth(&mut sys, &mut ud, ordinal, bar_va, dma_va, dma_iova)
+        };
+        match probe_res {
+            Ok(drv) => Ok(ManagedVirtioBlk {
+                drv: Some(drv),
+                sys: Rc::clone(&self.sys),
+                next_ud: Rc::clone(&self.next_ud),
+                hw_slots: Rc::clone(&self.hw_slots),
+                slot,
+                dma_va,
+                dma_len: BLK_DMA_LEN,
+            }),
+            Err(e) => {
+                self.release_hw_window(slot, dma_va, BLK_DMA_LEN);
+                Err(e)
+            }
+        }
     }
 
     fn open_blk_endpoint(&mut self, ep_cap_raw: u32) -> Result<EndpointBlockDevice, i64> {
         if ep_cap_raw == 0 || ep_cap_raw == CapId::INVALID.raw() {
             return Err(errno::ERR_BADCAP);
         }
-        let base_va =
-            BLK_CLIENT_RING_VA_BASE + (self.next_blk_client_slot as u64) * BLK_CLIENT_RING_STRIDE;
+        let slot = {
+            let mut slots = self.blk_slots.borrow_mut();
+            let Some(idx) = slots.iter().position(|&used| !used) else {
+                return Err(errno::ERR_NOMEM);
+            };
+            slots[idx] = true;
+            idx
+        };
+        let base_va = BLK_CLIENT_RING_VA_BASE + (slot as u64) * BLK_CLIENT_RING_STRIDE;
         let ring_cqe = {
             let mut sys = self.sys.borrow_mut();
+            let mut ud = self.next_ud.borrow_mut();
             sys.submit_sync(Sqe {
                 opcode: opcode::OP_RING_CREATE,
                 flags: 0,
                 cap_or_grant: ep_cap_raw,
-                user_data: bump_ud(&mut self.next_ud),
+                user_data: bump_ud(&mut ud),
                 args: [base_va, 1, 0, 0], // producer role
                 ..Sqe::default()
-            })?
+            })
         };
-        if ring_cqe.result < 0 {
-            return Err(ring_cqe.result);
-        }
+        let ring_cqe = match ring_cqe {
+            Ok(cqe) if cqe.result >= 0 => cqe,
+            Ok(cqe) => {
+                self.blk_slots.borrow_mut()[slot] = false;
+                return Err(cqe.result);
+            }
+            Err(e) => {
+                self.blk_slots.borrow_mut()[slot] = false;
+                return Err(e);
+            }
+        };
+
         let db_cap = CapId(ring_cqe.result as u32);
         let slab_slot = (ring_cqe.aux32 & 0xFFFF) as u16;
         let slab_gen = (ring_cqe.aux32 >> 16) as u16;
         let ring_len = (ring_cqe.aux64 & 0xFFFF_FFFF) as u32;
         let slot_size = (ring_cqe.aux64 >> 32) as u32;
-        if ring_len < 16 || slot_size < PAGE_SIZE as u32 {
-            let mut sys = self.sys.borrow_mut();
-            let _ = sys.submit_sync(Sqe {
-                opcode: opcode::OP_CAP_REVOKE,
-                flags: sqe_flags::FORCE_CASCADE,
-                cap_or_grant: db_cap.raw(),
-                user_data: bump_ud(&mut self.next_ud),
-                ..Sqe::default()
-            });
-            let _ = sys.submit_sync(Sqe {
-                opcode: opcode::OP_MEM_UNMAP,
-                cap_or_grant: CapId::SELF_DOMAIN.raw(),
-                user_data: bump_ud(&mut self.next_ud),
-                args: [base_va, ((2 + DEFAULT_SLAB_SLOTS as usize) * PAGE_SIZE) as u64, 0, 0],
-                ..Sqe::default()
-            });
+        let slab_slots: u32 = if slot_size <= PAGE_SIZE as u32 { 16 } else { 8 };
+        let mapped_len = (2u64 * PAGE_SIZE as u64).saturating_add(
+            (slot_size as u64).saturating_mul(slab_slots as u64),
+        );
+
+        if ring_len < 16 || slot_size < PAGE_SIZE as u32 || mapped_len > BLK_CLIENT_RING_STRIDE {
+            let unmap_len = mapped_len
+                .max((2 + slab_slots as u64) * PAGE_SIZE as u64)
+                .min(BLK_CLIENT_RING_STRIDE);
+            {
+                let mut sys = self.sys.borrow_mut();
+                let mut ud = self.next_ud.borrow_mut();
+                let _ = sys.submit_sync(Sqe {
+                    opcode: opcode::OP_CAP_REVOKE,
+                    flags: sqe_flags::FORCE_CASCADE,
+                    cap_or_grant: db_cap.raw(),
+                    user_data: bump_ud(&mut ud),
+                    ..Sqe::default()
+                });
+                let _ = sys.submit_sync(Sqe {
+                    opcode: opcode::OP_MEM_UNMAP,
+                    cap_or_grant: CapId::SELF_DOMAIN.raw(),
+                    user_data: bump_ud(&mut ud),
+                    args: [base_va, unmap_len, 0, 0],
+                    ..Sqe::default()
+                });
+            }
+            self.blk_slots.borrow_mut()[slot] = false;
             return Err(errno::ERR_INVAL);
         }
 
@@ -226,67 +443,73 @@ impl DeviceMountOpener {
                 slab_slot,
                 slab_gen,
                 slot_size,
-                DEFAULT_SLAB_SLOTS,
+                slab_slots,
             )
         };
-        let mut client = BlkServiceClient::new(prod, slab, db_cap);
+        let mut dev = EndpointBlockDevice {
+            client: BlkServiceClient::new(prod, slab, db_cap),
+            sys: Rc::clone(&self.sys),
+            next_ud: Rc::clone(&self.next_ud),
+            blk_slots: Rc::clone(&self.blk_slots),
+            slot,
+            db_cap,
+            base_va,
+            mapped_len,
+        };
         let info_res = {
             let mut sys = self.sys.borrow_mut();
-            client.info(&mut sys)
+            dev.client.info(&mut sys)
         };
         if let Err(e) = info_res {
-            let unmap_len = (2 * PAGE_SIZE as u64) + (slot_size as u64) * (DEFAULT_SLAB_SLOTS as u64);
-            let mut sys = self.sys.borrow_mut();
-            let _ = sys.submit_sync(Sqe {
-                opcode: opcode::OP_CAP_REVOKE,
-                flags: sqe_flags::FORCE_CASCADE,
-                cap_or_grant: db_cap.raw(),
-                user_data: bump_ud(&mut self.next_ud),
-                ..Sqe::default()
-            });
-            let _ = sys.submit_sync(Sqe {
-                opcode: opcode::OP_MEM_UNMAP,
-                cap_or_grant: CapId::SELF_DOMAIN.raw(),
-                user_data: bump_ud(&mut self.next_ud),
-                args: [base_va, unmap_len, 0, 0],
-                ..Sqe::default()
-            });
+            // Dropping `dev` revokes `db_cap`, unmaps `(base_va, mapped_len)`, and frees `slot`.
             return Err(e);
         }
-        self.next_blk_client_slot += 1;
-        Ok(EndpointBlockDevice {
-            client,
-            sys: Rc::clone(&self.sys),
-        })
+        Ok(dev)
     }
 
-    fn open_virtio_9p(&mut self, desired_tag: &str) -> Result<NinePFs<Virtio9pDevice>, i64> {
+    fn open_virtio_9p(&mut self, desired_tag: &str) -> Result<NinePFs<ManagedVirtio9p>, i64> {
         let count = {
             let mut sys = self.sys.borrow_mut();
-            Virtio9pDevice::count_9p_devices(&mut sys, &mut self.next_ud)
+            let mut ud = self.next_ud.borrow_mut();
+            Virtio9pDevice::count_9p_devices(&mut sys, &mut ud)
         };
         if count == 0 {
             return Err(errno::ERR_INVAL);
         }
         for ordinal in 0..count {
-            let (bar_va, dma_va, dma_iova) = self.alloc_hw_window(P9_DMA_LEN)?;
+            let (slot, bar_va, dma_va, dma_iova) = self.alloc_hw_window(P9_DMA_LEN)?;
             let probe_res = {
                 let mut sys = self.sys.borrow_mut();
+                let mut ud = self.next_ud.borrow_mut();
                 Virtio9pDevice::probe_nth(
                     &mut sys,
-                    &mut self.next_ud,
+                    &mut ud,
                     ordinal,
                     bar_va,
                     dma_va,
                     dma_iova,
                 )
             };
-            if let Ok(dev) = probe_res {
-                if desired_tag.is_empty() || dev.mount_tag() == desired_tag {
-                    return NinePFs::mount(dev, "");
+            match probe_res {
+                Ok(dev) => {
+                    let matches = desired_tag.is_empty() || dev.mount_tag() == desired_tag;
+                    let managed = ManagedVirtio9p {
+                        dev: Some(dev),
+                        sys: Rc::clone(&self.sys),
+                        next_ud: Rc::clone(&self.next_ud),
+                        hw_slots: Rc::clone(&self.hw_slots),
+                        slot,
+                        dma_va,
+                        dma_len: P9_DMA_LEN,
+                    };
+                    if matches {
+                        return NinePFs::mount(managed, "");
+                    }
+                    // Dropping `managed` resets the device, unmaps IOMMU + DMA VA, and frees `slot`.
                 }
-                let mut sys = self.sys.borrow_mut();
-                let _ = dev.shutdown_and_unmap(&mut sys, &mut self.next_ud);
+                Err(_) => {
+                    self.release_hw_window(slot, dma_va, P9_DMA_LEN);
+                }
             }
         }
         Err(errno::ERR_INVAL)
@@ -436,11 +659,12 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
 
         // Race-free Dekker idle park using Ring-0 `OP_WAIT_ANY`.
         let mut s = sys.borrow_mut();
+        let mut ud = opener.next_ud.borrow_mut();
         park_with_wait_any(
             &mut server,
             &mut s,
             active_bitmap,
-            &mut opener.next_ud,
+            &mut ud,
             IDLE_WAIT_ANY_TIMEOUT_NS,
         );
     }

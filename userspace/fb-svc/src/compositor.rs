@@ -20,7 +20,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::slice;
 
-use cairn_abi::{CapId, MAX_TELEMETRY_CPUS, Sqe, TrustTier, cap_rights, errno, opcode};
+use cairn_abi::{CapId, MAX_TELEMETRY_CPUS, Sqe, TrustTier, cap_rights, cqe_flags, errno, opcode};
 use cairn_gpu::{CURSOR_SPRITE_H, CURSOR_SPRITE_W, Canvas};
 use cairn_input::{
     InputEvent, KEY_1, KEY_2, KEY_3, KEY_C, KEY_D, KEY_ENTER, KEY_F, KEY_H, KEY_J, KEY_K, KEY_L,
@@ -35,6 +35,12 @@ use cairn_svc::fb::{
 
 /// Maximum number of concurrent tiled surfaces managed by the compositor.
 pub const MAX_SURFACES: usize = 64;
+
+/// Maximum concurrent surfaces a single non-supervisor client slot may own.
+const MAX_SURFACES_PER_CLIENT: usize = 4;
+
+/// Surface slots reserved exclusively for privileged (`Kernel` / `System` / SAK) surfaces.
+const RESERVED_ADMIN_SURFACES: usize = 4;
 
 /// Number of virtual workspaces (`[1] [2] [3]`).
 pub const WORKSPACE_COUNT: u8 = 3;
@@ -466,6 +472,8 @@ pub struct SurfaceEntry {
     pub buf_w: u32,
     pub buf_h: u32,
     pub mem_cap: CapId,
+    pub mem_cap_kind: i64,
+    pub mem_cap_identity: u64,
     pub mapped_va: u64,
     pub mapped_len: u64,
     pub focused: bool,
@@ -501,6 +509,8 @@ impl SurfaceEntry {
             buf_w: req_w,
             buf_h: req_h,
             mem_cap: CapId::INVALID,
+            mem_cap_kind: 0,
+            mem_cap_identity: 0,
             mapped_va: 0,
             mapped_len: 0,
             focused: false,
@@ -866,17 +876,60 @@ impl Compositor {
             return Err(errno::ERR_NOMEM);
         }
         let tier = clamp_tier_to_ceiling(requested_tier, max_trust_tier);
+        let is_admin = matches!(tier, TrustTier::Kernel | TrustTier::System);
+
+        if owner_client.is_some() {
+            if self.sak_active && !is_admin {
+                return Err(errno::ERR_PERM);
+            }
+            let owned_count = self
+                .surfaces
+                .iter()
+                .filter(|s| s.owner_client == owner_client)
+                .count();
+            if owned_count >= MAX_SURFACES_PER_CLIENT {
+                return Err(errno::ERR_NOMEM);
+            }
+            if !is_admin
+                && self.surfaces.len() >= MAX_SURFACES.saturating_sub(RESERVED_ADMIN_SURFACES)
+            {
+                return Err(errno::ERR_NOMEM);
+            }
+        }
+
         let id = self.next_surface_id;
         self.next_surface_id = self.next_surface_id.wrapping_add(1).max(1);
 
         let ws = self.active_workspace;
-        for s in &mut self.surfaces {
-            if s.workspace == ws {
-                s.focused = false;
+        let owned_count = owner_client
+            .map(|slot| {
+                self.surfaces
+                    .iter()
+                    .filter(|s| s.owner_client == Some(slot))
+                    .count()
+            })
+            .unwrap_or(0);
+        let has_focused = self.surfaces.iter().any(|s| s.workspace == ws && s.focused);
+        let focused_same_owner = owner_client.is_some()
+            && self
+                .surfaces
+                .iter()
+                .any(|s| s.workspace == ws && s.focused && s.owner_client == owner_client);
+        let should_focus = owner_client.is_none()
+            || !has_focused
+            || focused_same_owner
+            || is_admin
+            || (owned_count == 0 && !self.sak_active && tier != TrustTier::Untrusted);
+
+        if should_focus {
+            for s in &mut self.surfaces {
+                if s.workspace == ws {
+                    s.focused = false;
+                }
             }
         }
         let mut entry = SurfaceEntry::new(id, owner_client, title, tier, ws, width, height);
-        entry.focused = true;
+        entry.focused = should_focus;
         self.surfaces.push(entry);
         self.retile(screen_w, screen_h);
         Ok(id)
@@ -1001,6 +1054,15 @@ impl Compositor {
             Err(e) => return Err(e),
         };
 
+        let Some((cap_kind, cap_flags, cap_identity)) = inspect_cap(sys, next_ud, dst_cap) else {
+            close_cap(sys, next_ud, dst_cap);
+            return Err(errno::ERR_BADCAP);
+        };
+        if cap_kind <= 0 || (cap_flags & cqe_flags::REVOKED) != 0 {
+            close_cap(sys, next_ud, dst_cap);
+            return Err(errno::ERR_BADCAP);
+        }
+
         let map_cqe = sys.submit_sync(Sqe {
             opcode: opcode::OP_MEM_MAP,
             cap_or_grant: dst_cap.raw(),
@@ -1026,26 +1088,72 @@ impl Compositor {
         };
 
         if mapped_len < required_bytes {
-            unmap_and_close(sys, next_ud, dst_cap, mapped_va, mapped_len);
+            unmap_and_close(
+                sys,
+                next_ud,
+                dst_cap,
+                cap_kind,
+                cap_identity,
+                mapped_va,
+                mapped_len,
+            );
             return Err(errno::ERR_INVAL);
         }
 
         let prev = {
             let s = &mut self.surfaces[pos];
-            let old = (s.mem_cap, s.mapped_va, s.mapped_len);
+            let old = (
+                s.mem_cap,
+                s.mem_cap_kind,
+                s.mem_cap_identity,
+                s.mapped_va,
+                s.mapped_len,
+            );
             s.buf_w = width;
             s.buf_h = height;
             s.mem_cap = dst_cap;
+            s.mem_cap_kind = cap_kind;
+            s.mem_cap_identity = cap_identity;
             s.mapped_va = mapped_va;
             s.mapped_len = mapped_len;
             s.letterbox_dirty = true;
             old
         };
-        if prev.0 != CapId::INVALID || prev.1 != 0 {
-            unmap_and_close(sys, next_ud, prev.0, prev.1, prev.2);
+        if prev.0 != CapId::INVALID || prev.3 != 0 {
+            unmap_and_close(sys, next_ud, prev.0, prev.1, prev.2, prev.3, prev.4);
         }
 
         Ok(())
+    }
+
+    /// Validates capability liveness for all attached surface `MemoryObject`s before blitting,
+    /// clearing any revoked surface mapping metadata without touching stale/reused auto-VAs.
+    pub fn validate_surfaces_mem(&mut self, sys: &mut SystemRing, next_ud: &mut u64) {
+        for s in &mut self.surfaces {
+            let _ = validate_surface_mem_entry(sys, next_ud, s);
+        }
+    }
+
+    /// Validates capability liveness for `surface_id` (enforcing ownership) before a
+    /// `SURFACE_PRESENT` blit. Returns `Err(ERR_BADCAP)` if an attached `MemoryObject` was
+    /// revoked by its owner.
+    pub fn validate_surface_mem_for_client(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        owner: Option<usize>,
+        surface_id: u32,
+    ) -> Result<(), i64> {
+        let idx = self.check_surface_owner(owner, surface_id)?;
+        let s = &mut self.surfaces[idx];
+        if s.mapped_va == 0 {
+            return Ok(());
+        }
+        if validate_surface_mem_entry(sys, next_ud, s) {
+            Ok(())
+        } else {
+            Err(errno::ERR_BADCAP)
+        }
     }
 
     /// Destroys `surface_id`, unmaps & closes its `MemoryObject`, reassigns focus if needed,
@@ -1068,6 +1176,8 @@ impl Compositor {
                 sys,
                 next_ud,
                 removed.mem_cap,
+                removed.mem_cap_kind,
+                removed.mem_cap_identity,
                 removed.mapped_va,
                 removed.mapped_len,
             );
@@ -1124,7 +1234,15 @@ impl Compositor {
     pub fn destroy_all(&mut self, sys: &mut SystemRing, next_ud: &mut u64) {
         for s in self.surfaces.drain(..) {
             if s.mem_cap != CapId::INVALID || s.mapped_va != 0 {
-                unmap_and_close(sys, next_ud, s.mem_cap, s.mapped_va, s.mapped_len);
+                unmap_and_close(
+                    sys,
+                    next_ud,
+                    s.mem_cap,
+                    s.mem_cap_kind,
+                    s.mem_cap_identity,
+                    s.mapped_va,
+                    s.mapped_len,
+                );
             }
         }
     }
@@ -3009,7 +3127,10 @@ impl Compositor {
             }
             if let Some(sid) = clicked_sid {
                 if let Ok(ws_changed) = self.set_focus(sid, screen_w, screen_h) {
-                    if ws_changed {
+                    if ws_changed || self.is_monocle() {
+                        if !ws_changed {
+                            self.retile(screen_w, screen_h);
+                        }
                         out.redraw_all = true;
                     } else {
                         out.redraw_chrome = true;
@@ -3439,6 +3560,64 @@ fn blit_surface_region(
     canvas.mark_dirty(dst_x, dst_y, clipped_w as u32, clipped_h as u32);
 }
 
+fn inspect_cap(sys: &mut SystemRing, next_ud: &mut u64, cap: CapId) -> Option<(i64, u32, u64)> {
+    if cap == CapId::INVALID {
+        return None;
+    }
+    let cqe = sys
+        .submit_sync(Sqe {
+            opcode: opcode::OP_CAP_INSPECT,
+            cap_or_grant: CapId::SELF_DOMAIN.raw(),
+            user_data: bump_ud(next_ud),
+            args: [cap.raw() as u64, 0, 0, 0],
+            ..Sqe::default()
+        })
+        .ok()?;
+    if cqe.result < 0 {
+        None
+    } else {
+        Some((cqe.result, cqe.flags, cqe.aux64))
+    }
+}
+
+fn cap_is_live(
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+    cap: CapId,
+    expected_kind: i64,
+    expected_identity: u64,
+) -> bool {
+    let Some((kind, flags, identity)) = inspect_cap(sys, next_ud, cap) else {
+        return false;
+    };
+    if kind <= 0 || (flags & cqe_flags::REVOKED) != 0 {
+        return false;
+    }
+    expected_kind == 0 || (kind == expected_kind && identity == expected_identity)
+}
+
+fn validate_surface_mem_entry(
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+    s: &mut SurfaceEntry,
+) -> bool {
+    if s.mapped_va == 0 {
+        return false;
+    }
+    if s.mem_cap == CapId::INVALID {
+        return true;
+    }
+    if cap_is_live(sys, next_ud, s.mem_cap, s.mem_cap_kind, s.mem_cap_identity) {
+        return true;
+    }
+    s.mem_cap = CapId::INVALID;
+    s.mem_cap_kind = 0;
+    s.mem_cap_identity = 0;
+    s.mapped_va = 0;
+    s.mapped_len = 0;
+    false
+}
+
 fn close_cap(sys: &mut SystemRing, next_ud: &mut u64, cap: CapId) {
     if cap == CapId::INVALID {
         return;
@@ -3455,10 +3634,25 @@ fn unmap_and_close(
     sys: &mut SystemRing,
     next_ud: &mut u64,
     cap: CapId,
+    cap_kind: i64,
+    cap_identity: u64,
     mapped_va: u64,
     mapped_len: u64,
 ) {
-    if mapped_va != 0 && mapped_len != 0 {
+    if cap == CapId::INVALID {
+        return;
+    }
+    let Some((kind, flags, identity)) = inspect_cap(sys, next_ud, cap) else {
+        return;
+    };
+    let matches_identity =
+        kind > 0 && (cap_kind == 0 || (kind == cap_kind && identity == cap_identity));
+    if !matches_identity {
+        // Capability was already revoked (slot empty or reused by another object): never unmap
+        // a potentially reused auto-VA and never close a reused CSpace slot.
+        return;
+    }
+    if (flags & cqe_flags::REVOKED) == 0 && mapped_va != 0 && mapped_len != 0 {
         let _ = sys.submit_sync(Sqe {
             opcode: opcode::OP_MEM_UNMAP,
             cap_or_grant: CapId::SELF_DOMAIN.raw(),

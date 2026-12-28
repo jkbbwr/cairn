@@ -79,6 +79,19 @@ pub const EXT4_FEATURE_INCOMPAT_UNSUPPORTED: u32 = EXT4_FEATURE_INCOMPAT_COMPRES
 // Read-only compatible feature flags (`s_feature_ro_compat`).
 pub const EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER: u32 = 0x0001;
 pub const EXT4_FEATURE_RO_COMPAT_LARGE_FILE: u32 = 0x0002;
+pub const EXT4_FEATURE_RO_COMPAT_HUGE_FILE: u32 = 0x0008;
+pub const EXT4_FEATURE_RO_COMPAT_GDT_CSUM: u32 = 0x0010;
+pub const EXT4_FEATURE_RO_COMPAT_DIR_NLINK: u32 = 0x0020;
+pub const EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE: u32 = 0x0040;
+pub const EXT4_FEATURE_RO_COMPAT_QUOTA: u32 = 0x0100;
+pub const EXT4_FEATURE_RO_COMPAT_BIGALLOC: u32 = 0x0200;
+pub const EXT4_FEATURE_RO_COMPAT_METADATA_CSUM: u32 = 0x0400;
+pub const EXT4_FEATURE_RO_COMPAT_READONLY: u32 = 0x1000;
+pub const EXT4_FEATURE_RO_COMPAT_VERITY: u32 = 0x8000;
+
+/// Bitmask of `s_feature_ro_compat` flags safely maintained by Cairn's read-write ext4 driver.
+pub const EXT4_FEATURE_RO_COMPAT_SUPPORTED: u32 =
+    EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER | EXT4_FEATURE_RO_COMPAT_LARGE_FILE;
 
 // Inode mode type bits (`i_mode & S_IFMT`).
 pub const S_IFMT: u16 = 0xF000;
@@ -251,6 +264,15 @@ impl Superblock {
         if (inode_size as usize) > block_size || !inode_size.is_power_of_two() {
             return Err(errno::ERR_INVAL);
         }
+        let max_bitmap_bits = block_size * 8;
+        if (blocks_per_group as usize) > max_bitmap_bits
+            || (inodes_per_group as usize) > max_bitmap_bits
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        if (desc_size as usize) > block_size || !desc_size.is_power_of_two() {
+            return Err(errno::ERR_INVAL);
+        }
 
         Ok(Self {
             inodes_count,
@@ -286,9 +308,13 @@ impl Superblock {
         write_le32(&mut buf, 16, self.free_inodes_count);
         write_le32(&mut buf, 20, self.first_data_block);
         write_le32(&mut buf, 24, self.log_block_size);
-        write_le32(&mut buf, 28, self.log_block_size); // s_log_cluster_size
+        if (self.feature_ro_compat & EXT4_FEATURE_RO_COMPAT_BIGALLOC) == 0 {
+            write_le32(&mut buf, 28, self.log_block_size); // s_log_cluster_size
+        }
         write_le32(&mut buf, 32, self.blocks_per_group);
-        write_le32(&mut buf, 36, self.blocks_per_group); // s_clusters_per_group
+        if (self.feature_ro_compat & EXT4_FEATURE_RO_COMPAT_BIGALLOC) == 0 {
+            write_le32(&mut buf, 36, self.blocks_per_group); // s_clusters_per_group
+        }
         write_le32(&mut buf, 40, self.inodes_per_group);
         write_le16(&mut buf, 56, self.magic);
         write_le16(&mut buf, 58, self.state);
@@ -345,12 +371,18 @@ impl Superblock {
         rem.min(self.blocks_per_group as u64) as u32
     }
 
-    /// Validates that `s_feature_incompat` contains no unsupported incompatible features.
+    /// Validates that `s_feature_incompat` and `s_feature_ro_compat` contain only flags
+    /// safely supported by Cairn's read-write ext4 driver.
     ///
-    /// Rejects `COMPRESSION`, `JOURNAL_DEV`, `META_BG`, `INLINE_DATA`, `ENCRYPT`, `CASEFOLD`,
-    /// and any other unrecognized incompatible feature flag with `errno::ERR_NOSYS`.
+    /// Rejects unsupported incompatible features (`COMPRESSION`, `JOURNAL_DEV`, `META_BG`,
+    /// `INLINE_DATA`, `ENCRYPT`, `CASEFOLD`, etc.) and unsupported read-only compatible
+    /// features (`METADATA_CSUM`, `GDT_CSUM`, `BIGALLOC`, `HUGE_FILE`, `QUOTA`, `VERITY`,
+    /// etc.) with `errno::ERR_NOSYS`.
     pub fn validate_supported_features(&self) -> Result<(), i64> {
         if (self.feature_incompat & !EXT4_FEATURE_INCOMPAT_SUPPORTED) != 0 {
+            return Err(errno::ERR_NOSYS);
+        }
+        if (self.feature_ro_compat & !EXT4_FEATURE_RO_COMPAT_SUPPORTED) != 0 {
             return Err(errno::ERR_NOSYS);
         }
         Ok(())
@@ -630,7 +662,8 @@ impl ExtentHeader {
         let max = read_le16(buf, 4);
         let depth = read_le16(buf, 6);
         let generation = read_le32(buf, 8);
-        if entries > max {
+        let max_cap = (buf.len() - EXT4_EXT_ENTRY_SIZE) / EXT4_EXT_ENTRY_SIZE;
+        if (max as usize) > max_cap || entries > max {
             return Err(errno::ERR_INVAL);
         }
         Ok(Self {
@@ -665,6 +698,15 @@ impl ExtentLeaf {
         Self {
             ee_block: logical_block,
             ee_len: len,
+            ee_start_hi: (start_phys >> 32) as u16,
+            ee_start_lo: start_phys as u32,
+        }
+    }
+
+    pub fn new_unwritten(logical_block: u32, len: u16, start_phys: u64) -> Self {
+        Self {
+            ee_block: logical_block,
+            ee_len: len + EXT4_MAX_INIT_EXTENT_LEN,
             ee_start_hi: (start_phys >> 32) as u16,
             ee_start_lo: start_phys as u32,
         }

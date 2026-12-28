@@ -31,6 +31,9 @@ pub const STONE_FLAG_MULTI_OBJECT: u8 = 1 << 0;
 /// Fixed 4-byte magic identifying a version-1 multi-object `.stone` payload container.
 pub const STONE_MULTI_MAGIC: [u8; 4] = *b"STM1";
 
+/// Fixed 4-byte magic identifying a detached `STM1` entry layout trailer stored inside `<pkg>-meta`.
+pub const STONE_MULTI_LAYOUT_MAGIC: [u8; 4] = *b"SML1";
+
 /// Domain-separation prefix for Ed25519 bundle signatures.
 pub const STONE_SIG_DOMAIN: &[u8; 15] = b"cairn-stone-v1\0";
 
@@ -134,6 +137,18 @@ pub struct MultiEntry<'a> {
     pub name: &'a str,
     pub tags: Vec<(&'a str, &'a str)>,
     pub data: &'a [u8],
+}
+
+/// Metadata-only entry descriptor stored inside a detached `<pkg>-meta` `SML1` trailer so
+/// `stone verify` can reconstruct and SHA-256-verify the exact signed `STM1` payload against
+/// live installed store objects and `/ext4/sdk` files without duplicating payload data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiEntryLayout {
+    pub kind: MultiEntryKind,
+    pub name: String,
+    pub tags_raw: String,
+    pub data_len: u32,
+    pub pad_byte: u8,
 }
 
 /// Validate a relative entry name/path inside an `STM1` container against traversal attacks.
@@ -274,6 +289,158 @@ pub fn parse_multi_payload(bytes: &[u8]) -> Result<Vec<MultiEntry<'_>>, &'static
 
     if pos != bytes.len() {
         return Err("STM1 payload has unexpected trailing bytes");
+    }
+    Ok(entries)
+}
+
+/// Extract a compact `SML1` entry layout trailer from a verified `STM1` multi-object payload.
+///
+/// Preserves the exact entry headers, names, raw tag bytes, and data lengths without copying
+/// entry payload bytes.
+pub fn extract_multi_layout(stm1_bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if stm1_bytes.len() < 8 {
+        return Err("STM1 payload truncated (shorter than 8-byte header)");
+    }
+    if stm1_bytes[0..4] != STONE_MULTI_MAGIC {
+        return Err("invalid STM1 payload magic");
+    }
+    let count = u32::from_le_bytes([stm1_bytes[4], stm1_bytes[5], stm1_bytes[6], stm1_bytes[7]])
+        as usize;
+    let mut pos = 8usize;
+    let mut out = Vec::new();
+    out.extend_from_slice(&STONE_MULTI_LAYOUT_MAGIC);
+    out.extend_from_slice(&stm1_bytes[4..8]);
+
+    for _ in 0..count {
+        let hdr_end = pos.checked_add(10).ok_or("STM1 header offset overflow")?;
+        if hdr_end > stm1_bytes.len() {
+            return Err("STM1 entry header truncated");
+        }
+        let _ = MultiEntryKind::from_u8(stm1_bytes[pos])?;
+        let name_len = u16::from_le_bytes([stm1_bytes[pos + 1], stm1_bytes[pos + 2]]) as usize;
+        let tags_len = u16::from_le_bytes([stm1_bytes[pos + 3], stm1_bytes[pos + 4]]) as usize;
+        let data_len = u32::from_le_bytes([
+            stm1_bytes[pos + 6],
+            stm1_bytes[pos + 7],
+            stm1_bytes[pos + 8],
+            stm1_bytes[pos + 9],
+        ]) as usize;
+
+        let name_end = hdr_end
+            .checked_add(name_len)
+            .ok_or("STM1 name offset overflow")?;
+        let tags_end = name_end
+            .checked_add(tags_len)
+            .ok_or("STM1 tags offset overflow")?;
+        let data_end = tags_end
+            .checked_add(data_len)
+            .ok_or("STM1 data offset overflow")?;
+        if data_end > stm1_bytes.len() {
+            return Err("STM1 entry payload truncated");
+        }
+
+        let name = core::str::from_utf8(&stm1_bytes[hdr_end..name_end])
+            .map_err(|_| "STM1 entry name is not valid UTF-8")?;
+        if !is_safe_multi_path(name) {
+            return Err("STM1 entry contains unsafe path");
+        }
+        let tags_raw = core::str::from_utf8(&stm1_bytes[name_end..tags_end])
+            .map_err(|_| "STM1 entry tags are not valid UTF-8")?;
+        for line in tags_raw.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let Some((k, _)) = line.split_once('=') else {
+                return Err("malformed STM1 entry tag line");
+            };
+            if k.is_empty() {
+                return Err("empty key in STM1 entry tag");
+            }
+        }
+
+        out.extend_from_slice(&stm1_bytes[pos..tags_end]);
+        pos = data_end;
+    }
+
+    if pos != stm1_bytes.len() {
+        return Err("STM1 payload has unexpected trailing bytes");
+    }
+    Ok(out)
+}
+
+/// Parse an `SML1` entry layout trailer stored inside a detached `<pkg>-meta` receipt.
+pub fn parse_multi_layout(bytes: &[u8]) -> Result<Vec<MultiEntryLayout>, &'static str> {
+    if bytes.len() < 8 {
+        return Err("SML1 layout truncated (shorter than 8-byte header)");
+    }
+    if bytes[0..4] != STONE_MULTI_LAYOUT_MAGIC {
+        return Err("invalid SML1 layout magic");
+    }
+    let count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if count > (bytes.len() - 8) / 10 {
+        return Err("SML1 entry count exceeds layout size");
+    }
+
+    let mut pos = 8usize;
+    let mut entries = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        let hdr_end = pos.checked_add(10).ok_or("SML1 header offset overflow")?;
+        if hdr_end > bytes.len() {
+            return Err("SML1 entry header truncated");
+        }
+        let kind = MultiEntryKind::from_u8(bytes[pos])?;
+        let name_len = u16::from_le_bytes([bytes[pos + 1], bytes[pos + 2]]) as usize;
+        let tags_len = u16::from_le_bytes([bytes[pos + 3], bytes[pos + 4]]) as usize;
+        let pad_byte = bytes[pos + 5];
+        let data_len = u32::from_le_bytes([
+            bytes[pos + 6],
+            bytes[pos + 7],
+            bytes[pos + 8],
+            bytes[pos + 9],
+        ]);
+        pos = hdr_end;
+
+        let name_end = pos
+            .checked_add(name_len)
+            .ok_or("SML1 name offset overflow")?;
+        let tags_end = name_end
+            .checked_add(tags_len)
+            .ok_or("SML1 tags offset overflow")?;
+        if tags_end > bytes.len() {
+            return Err("SML1 entry metadata truncated");
+        }
+
+        let name = core::str::from_utf8(&bytes[pos..name_end])
+            .map_err(|_| "SML1 entry name is not valid UTF-8")?;
+        if !is_safe_multi_path(name) {
+            return Err("SML1 entry contains unsafe path");
+        }
+        let tags_raw = core::str::from_utf8(&bytes[name_end..tags_end])
+            .map_err(|_| "SML1 entry tags are not valid UTF-8")?;
+        for line in tags_raw.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let Some((k, _)) = line.split_once('=') else {
+                return Err("malformed SML1 entry tag line");
+            };
+            if k.is_empty() {
+                return Err("empty key in SML1 entry tag");
+            }
+        }
+
+        entries.push(MultiEntryLayout {
+            kind,
+            name: String::from(name),
+            tags_raw: String::from(tags_raw),
+            data_len,
+            pad_byte,
+        });
+        pos = tags_end;
+    }
+
+    if pos != bytes.len() {
+        return Err("SML1 layout has unexpected trailing bytes");
     }
     Ok(entries)
 }
@@ -634,21 +801,28 @@ impl<'a> StoneBundle<'a> {
     }
 }
 
-/// Parsed view of a detached signed bundle header + manifest receipt (`<pkg>-meta`).
+/// Parsed view of a detached signed multi-object bundle receipt (`<pkg>-meta`).
 #[derive(Clone, Debug)]
 pub struct StoneMetaReceipt {
     pub abi_layer: u8,
     pub sha256_digest: [u8; 32],
     pub publisher_pubkey: [u8; 32],
     pub manifest: StoneManifest,
+    pub entries: Vec<MultiEntryLayout>,
 }
 
 impl StoneMetaReceipt {
-    /// Parse a detached `<pkg>-meta` header + manifest prefix and verify its Ed25519 signature.
-    pub fn parse_and_verify(
+    /// Parse a detached `<pkg>-meta` (`header || manifest || SML1`) receipt, verify its
+    /// Ed25519 signature and publisher trust, and verify the signed `SHA-256(manifest || STM1)`
+    /// digest against live installed entry bytes returned by `read_entry`.
+    pub fn parse_and_verify_with<F, E>(
         bytes: &[u8],
         trusted_pubkeys: &[[u8; 32]],
-    ) -> Result<Self, &'static str> {
+        mut read_entry: F,
+    ) -> Result<Self, &'static str>
+    where
+        F: FnMut(&StoneManifest, &MultiEntryLayout, bool) -> Result<Vec<u8>, E>,
+    {
         if bytes.len() < STONE_HEADER_LEN {
             return Err("metadata receipt truncated");
         }
@@ -660,14 +834,18 @@ impl StoneMetaReceipt {
         let abi_layer = bytes[12];
         let flags = bytes[13];
         let reserved = u16::from_le_bytes([bytes[14], bytes[15]]);
-        let _ = abi_layer_name(abi_layer)?;
+        let layer_name = abi_layer_name(abi_layer)?;
+
+        if (flags & STONE_FLAG_MULTI_OBJECT) == 0 {
+            return Err("metadata receipt is not a signed multi-object bundle");
+        }
 
         let m_len = usize::try_from(manifest_len).map_err(|_| "manifest length overflow")?;
-        let expected_len = STONE_HEADER_LEN
+        let manifest_end = STONE_HEADER_LEN
             .checked_add(m_len)
             .ok_or("manifest offset overflow")?;
-        if bytes.len() != expected_len {
-            return Err("metadata receipt length mismatch");
+        if manifest_end > bytes.len() {
+            return Err("metadata receipt manifest truncated");
         }
 
         let mut sha256_digest = [0u8; 32];
@@ -677,9 +855,15 @@ impl StoneMetaReceipt {
         let mut signature = [0u8; 64];
         signature.copy_from_slice(&bytes[80..144]);
 
-        let manifest_raw = core::str::from_utf8(&bytes[STONE_HEADER_LEN..expected_len])
+        let manifest_raw = core::str::from_utf8(&bytes[STONE_HEADER_LEN..manifest_end])
             .map_err(|_| "manifest is not valid UTF-8")?;
         let manifest = StoneManifest::parse(manifest_raw)?;
+        if manifest.kind == PackageKind::Src {
+            return Err("source packages are not valid installed metadata receipts");
+        }
+        if !manifest.layer.is_empty() && manifest.layer != layer_name {
+            return Err("manifest ABI layer disagrees with signed header");
+        }
 
         let header_fields =
             encode_header_fields(manifest_len, payload_len, abi_layer, flags, reserved);
@@ -694,11 +878,79 @@ impl StoneMetaReceipt {
             return Err("publisher public key is not trusted");
         }
 
+        let layout_bytes = &bytes[manifest_end..];
+        if layout_bytes.is_empty() {
+            return Err("metadata receipt missing SML1 entry layout for SHA-256 verification");
+        }
+        let entries = parse_multi_layout(layout_bytes)?;
+        let entry_count =
+            u32::try_from(entries.len()).map_err(|_| "STM1 layout entry count exceeds u32")?;
+
+        let primary_bin_idx = entries
+            .iter()
+            .position(|e| e.kind == MultiEntryKind::Bin)
+            .or_else(|| {
+                entries
+                    .iter()
+                    .position(|e| e.name == manifest.entry || e.name == manifest.name)
+            });
+
+        let mut hasher = Sha256::new();
+        hasher.update(manifest_raw.as_bytes());
+        hasher.update(&STONE_MULTI_MAGIC);
+        hasher.update(&entry_count.to_le_bytes());
+        let mut reconstructed_payload_len: u64 = 8;
+
+        for (idx, entry) in entries.iter().enumerate() {
+            let is_primary_bin = primary_bin_idx == Some(idx);
+            let data = read_entry(&manifest, entry, is_primary_bin)
+                .map_err(|_| "failed to read installed content for SHA-256 verification")?;
+            let expected_len =
+                usize::try_from(entry.data_len).map_err(|_| "STM1 entry length overflow")?;
+            if data.len() != expected_len {
+                return Err("installed entry size mismatch against signed STM1 layout");
+            }
+            let name_len = u16::try_from(entry.name.len())
+                .map_err(|_| "STM1 layout entry name exceeds u16")?;
+            let tags_len = u16::try_from(entry.tags_raw.len())
+                .map_err(|_| "STM1 layout entry tags exceed u16")?;
+
+            let mut hdr = [0u8; 10];
+            hdr[0] = entry.kind as u8;
+            hdr[1..3].copy_from_slice(&name_len.to_le_bytes());
+            hdr[3..5].copy_from_slice(&tags_len.to_le_bytes());
+            hdr[5] = entry.pad_byte;
+            hdr[6..10].copy_from_slice(&entry.data_len.to_le_bytes());
+
+            hasher.update(&hdr);
+            hasher.update(entry.name.as_bytes());
+            hasher.update(entry.tags_raw.as_bytes());
+            hasher.update(&data);
+
+            let entry_wire_len = 10u64
+                .checked_add(u64::from(name_len))
+                .and_then(|n| n.checked_add(u64::from(tags_len)))
+                .and_then(|n| n.checked_add(u64::from(entry.data_len)))
+                .ok_or("STM1 reconstructed payload size overflow")?;
+            reconstructed_payload_len = reconstructed_payload_len
+                .checked_add(entry_wire_len)
+                .ok_or("STM1 reconstructed payload size overflow")?;
+        }
+
+        if reconstructed_payload_len != u64::from(payload_len) {
+            return Err("reconstructed STM1 payload length disagrees with signed header");
+        }
+        let computed = hasher.finalize();
+        if !ct_eq(&computed, &sha256_digest) {
+            return Err("SHA-256 digest mismatch (tampered manifest or installed content)");
+        }
+
         Ok(Self {
             abi_layer,
             sha256_digest,
             publisher_pubkey,
             manifest,
+            entries,
         })
     }
 
@@ -877,10 +1129,81 @@ mod tests {
         assert_eq!(parsed_entries[1].name, "DOOM.wad");
         assert_eq!(parsed_entries[1].tags, vec![("app", "doom")]);
 
-        // Detached metadata receipt verification works too.
+        // Detached metadata receipt with SML1 layout verifies manifest + every entry's SHA-256.
         let prefix_len = STONE_HEADER_LEN + bundle.manifest_len as usize;
-        let receipt = StoneMetaReceipt::parse_and_verify(&raw[..prefix_len], &[pk]).unwrap();
+        let layout = extract_multi_layout(bundle.payload).unwrap();
+        let mut meta_bytes = Vec::with_capacity(prefix_len + layout.len());
+        meta_bytes.extend_from_slice(&raw[..prefix_len]);
+        meta_bytes.extend_from_slice(&layout);
+
+        let receipt = StoneMetaReceipt::parse_and_verify_with(
+            &meta_bytes,
+            &[pk],
+            |_manifest, entry, _is_primary| match entry.name.as_str() {
+                "doom" => Ok::<Vec<u8>, ()>(b"\x7fELF-doom".to_vec()),
+                "DOOM.wad" => Ok(b"IWAD-data".to_vec()),
+                _ => Err(()),
+            },
+        )
+        .unwrap();
         assert_eq!(receipt.manifest.name, "doom");
+        assert_eq!(receipt.entries.len(), 2);
+
+        // Missing SML1 layout trailer must be rejected (cannot skip content hash verification).
+        assert!(
+            StoneMetaReceipt::parse_and_verify_with(
+                &raw[..prefix_len],
+                &[pk],
+                |_, _, _| Ok::<Vec<u8>, ()>(Vec::new()),
+            )
+            .is_err()
+        );
+
+        // Same-length tamper inside manifest_raw must be rejected by SHA-256 verification.
+        let mut tampered_manifest = meta_bytes.clone();
+        let desc_pos = tampered_manifest
+            .windows(4)
+            .position(|w| w == b"DOOM")
+            .unwrap();
+        tampered_manifest[desc_pos..desc_pos + 4].copy_from_slice(b"HACK");
+        assert!(
+            StoneMetaReceipt::parse_and_verify_with(
+                &tampered_manifest,
+                &[pk],
+                |_manifest, entry, _is_primary| match entry.name.as_str() {
+                    "doom" => Ok::<Vec<u8>, ()>(b"\x7fELF-doom".to_vec()),
+                    "DOOM.wad" => Ok(b"IWAD-data".to_vec()),
+                    _ => Err(()),
+                },
+            )
+            .is_err()
+        );
+
+        // Tampered asset data must be rejected.
+        assert!(
+            StoneMetaReceipt::parse_and_verify_with(
+                &meta_bytes,
+                &[pk],
+                |_manifest, entry, _is_primary| match entry.name.as_str() {
+                    "doom" => Ok::<Vec<u8>, ()>(b"\x7fELF-doom".to_vec()),
+                    "DOOM.wad" => Ok(b"IWAD-evil".to_vec()),
+                    _ => Err(()),
+                },
+            )
+            .is_err()
+        );
+
+        // Single-object receipt (without STONE_FLAG_MULTI_OBJECT) must be rejected.
+        let single_raw = StoneBundle::pack(&manifest, 0, 0, b"\x7fELF-single", &seed).unwrap();
+        let single_prefix = STONE_HEADER_LEN + StoneBundle::parse(&single_raw).unwrap().manifest_len as usize;
+        assert!(
+            StoneMetaReceipt::parse_and_verify_with(
+                &single_raw[..single_prefix],
+                &[pk],
+                |_, _, _| Ok::<Vec<u8>, ()>(Vec::new()),
+            )
+            .is_err()
+        );
 
         // Unsafe paths are rejected.
         assert!(!is_safe_multi_path("../etc/passwd"));

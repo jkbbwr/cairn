@@ -765,9 +765,9 @@ pub fn run_admin_session<H: ShellHost>(host: &mut H) {
     let mut state = ShellState::default();
     let mut editor = LineEditor::new();
     editor.set_admin_mode(true);
-    load_persisted_aliases(host, &mut state);
-    state.load_rc(host);
-    load_persisted_history(host, &mut editor, &mut state);
+    // Deliberately do not load or persist user-writable `sh-rc`, `sh-aliases`, or
+    // `sh-history` in the Trusted Admin Console so unprivileged User domains cannot
+    // inject Admin commands/aliases or read Admin command history via `cairn-store`.
 
     loop {
         sync_editor_from_state(&mut editor, &state);
@@ -778,8 +778,6 @@ pub fn run_admin_session<H: ShellHost>(host: &mut H) {
                 let outcome = exec_command_internal(host, &mut state, ShellPrivilege::Admin, &line);
                 if state.history.is_empty() && !editor.history().is_empty() {
                     editor.clear_history();
-                } else if !line.trim().is_empty() {
-                    save_persisted_history_entries(host, &state.history);
                 }
                 match outcome {
                     ExecOutcome::Continue => {}
@@ -1625,7 +1623,7 @@ pub(super) fn exec_command_with_env_status<H: ShellHost>(
         "mount" => fs_cmds::cmd_mount(host, privilege, rest),
         "umount" => fs_cmds::cmd_umount(host, privilege, rest),
         "audit" => svc_cmds::cmd_audit(host, privilege, rest),
-        "time" => svc_cmds::cmd_time(host, rest),
+        "time" => svc_cmds::cmd_time(host, privilege, rest),
         "session" => svc_cmds::cmd_session(host, state, rest),
         "dev" => svc_cmds::cmd_dev(host, rest),
         "crash" => svc_cmds::cmd_crash(host, privilege, rest),
@@ -1728,8 +1726,12 @@ pub(super) fn exec_command_with_env_status<H: ShellHost>(
             }
         }
         "kill" => {
-            sys_cmds::cmd_kill(host, state, rest);
-            0
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "kill");
+                1
+            } else {
+                sys_cmds::cmd_kill(host, state, rest)
+            }
         }
         "net" => {
             net_cmds::cmd_net(host);
