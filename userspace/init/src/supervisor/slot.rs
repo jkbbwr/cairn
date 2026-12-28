@@ -177,7 +177,14 @@ impl InitShellHost {
         let Some((mut client, dom_cap, db_cap)) = slot else {
             return;
         };
-        {
+        let ud_ins = self.alloc_ud();
+        let is_live = matches!(
+            self.submit(cairn_test::sqe_inspect_domain(dom_cap, ud_ins)),
+            Ok(info)
+                if info.result != cairn_test::domain_state::EXITED
+                    && info.result != cairn_test::domain_state::FAULTED
+        );
+        if is_live {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = client.shutdown_svc(sys);
         }

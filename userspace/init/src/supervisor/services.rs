@@ -2657,6 +2657,14 @@ impl InitShellHost {
         self.write_str(&summary);
     }
 
+    /// Gracefully shuts down `fb-svc` before user GUI client domains are revoked, ensuring
+    /// `fb-svc` unmaps all client `MemoryObject` surfaces before `FORCE_CASCADE` destroys them.
+    pub(crate) fn shutdown_fb_svc_first(&mut self) {
+        let s = self.fb_svc.take().map(|(c, d, db, _)| (c, d, db));
+        let ep = self.fb_ep.take();
+        self.shutdown_ring_service(s, ep, CAP_FB_SVC_QUOTA, FB_SVC_RING_VA);
+    }
+
     pub(crate) fn shutdown_boot_tree_services(&mut self) {
         let s = self.audio_svc.take();
         let ep = self.audio_ep.take();

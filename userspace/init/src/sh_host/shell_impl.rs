@@ -54,7 +54,7 @@ impl InitShellHost {
             self.teardown_bg_job(job, true);
         }
 
-        let core_caps: [Option<CapId>; 16] = [
+        let core_caps: [Option<CapId>; 17] = [
             self.broker.as_ref().map(|(_, c, _)| *c),
             self.tty.as_ref().map(|(_, c, _)| *c),
             self.store_svc.as_ref().map(|(_, c, _)| *c),
@@ -65,6 +65,7 @@ impl InitShellHost {
             self.usb_svc.as_ref().map(|(_, c, _)| *c),
             self.hid_svc.as_ref().map(|(c, _, _)| *c),
             self.fb_svc.as_ref().map(|(_, c, _, _)| *c),
+            self.audio_svc.as_ref().map(|(_, c, _)| *c),
             self.time_svc.as_ref().map(|(_, c, _)| *c),
             self.log_svc.as_ref().map(|(_, c, _)| *c),
             self.session_svc.as_ref().map(|(_, c, _)| *c),
@@ -838,6 +839,9 @@ impl ShellHost for InitShellHost {
     }
 
     fn shutdown(&mut self, exit_code: u32) -> ! {
+        // Shut down `fb-svc` FIRST so it unmaps all shared GUI client `MemoryObject` surfaces
+        // cleanly before `stop_tracked_user_domains` revokes those clients with `FORCE_CASCADE`.
+        self.shutdown_fb_svc_first();
         self.stop_tracked_user_domains();
         self.shutdown_boot_tree_services();
         self.shutdown_all_devices();
@@ -852,6 +856,7 @@ impl ShellHost for InitShellHost {
     }
 
     fn reboot(&mut self) -> ! {
+        self.shutdown_fb_svc_first();
         self.stop_tracked_user_domains();
         self.shutdown_boot_tree_services();
         self.shutdown_all_devices();
