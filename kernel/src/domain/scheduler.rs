@@ -558,6 +558,7 @@ fn try_fast_ring_enter(
     if (flags & enter_flags::WAIT) != 0 {
         let ready = vcore_fast.unread_cqes() as u64;
         let has_pending_wait = vcore_fast.pending_wait_any_count.load(Ordering::Acquire) > 0
+            || vcore_fast.pending_timer.load(Ordering::Acquire)
             || dom_mem.futex_waiter_count() > 0;
         let bm_pending = !has_pending_wait && vcore_fast.active_bitmap().any_pending(1);
         if ready < min_complete && !bm_pending {
@@ -820,9 +821,15 @@ impl KernelRuntime {
                 }
                 if let Some((dl, ud)) = self.domains[idx].vcores[vidx].timer_deadline_ns {
                     if now >= dl {
-                        self.domains[idx].vcores[vidx].timer_deadline_ns = None;
+                        self.domains[idx].vcores[vidx].set_timer_deadline(None);
                         let ts = self.domain_timestamp_ns(idx);
-                        let cqe = Cqe::watch(ud, errno::OK, 0, 0, ts);
+                        let cqe = Cqe {
+                            user_data: ud,
+                            result: errno::OK,
+                            flags: 0,
+                            aux32: 0,
+                            aux64: ts,
+                        };
                         self.push_system_cqe_vcore(idx, vidx, cqe);
                     }
                 }
@@ -1835,6 +1842,9 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                                     let has_pending_wait = !rt.domains[dom_idx].vcores[vcore_idx]
                                         .pending_wait_any
                                         .is_empty()
+                                        || rt.domains[dom_idx].vcores[vcore_idx]
+                                            .timer_deadline_ns
+                                            .is_some()
                                         || (rt.domains[dom_idx].futex_waiter_count() > 0
                                             && rt.domains[dom_idx]
                                                 .mem

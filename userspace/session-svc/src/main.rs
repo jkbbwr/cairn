@@ -14,7 +14,7 @@ extern crate alloc;
 use core::panic::PanicInfo;
 
 use cairn_abi::errno;
-use cairn_rt::{ClockVdso, UserBootstrap, bump_ud, fill_random_csprng};
+use cairn_rt::{ClockVdso, UserBootstrap, fill_random_csprng};
 use cairn_std::DemandZeroHeap;
 use cairn_svc::session::{
     SESSION_SVC_SHUTDOWN_MARKER, SessionEngine, init_crypto_hwcap, session_op,
@@ -27,8 +27,6 @@ use cairn_svc::{
 #[global_allocator]
 static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 
-const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Idle `OP_WAIT_ANY` wakeup horizon (`50 ms`) after Dekker `arm_notify_and_check_empty`.
 const IDLE_WAIT_ANY_TIMEOUT_NS: u64 = 50_000_000;
@@ -54,15 +52,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let mut next_ud: u64 = 1;
 
     // 1. Initialize lazy demand-zero heap before allocating engine tables.
-    if HEAP
-        .init_via_system_ring(
-            &mut sys,
-            HEAP_BASE_VA,
-            HEAP_SIZE_BYTES,
-            bump_ud(&mut next_ud),
-        )
-        .is_err()
-    {
+    if HEAP.init_default(&mut sys).is_err() {
         RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 1);
     }
 

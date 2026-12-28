@@ -322,6 +322,8 @@ pub(super) struct VCoreFastState {
     pub(super) state: AtomicU8,
     /// Exact count of `pending_wait_any` entries on this VCore.
     pub(super) pending_wait_any_count: AtomicU32,
+    /// True while an async `OP_TIMER_ARM` deadline is armed on this VCore.
+    pub(super) pending_timer: AtomicBool,
     /// Level 3 leaf lock protecting the mutable `RingConsumer` cursors of this VCore's SystemRing.
     pub(super) sys_ring: IrqSpinLock<VCoreSysRing>,
 }
@@ -339,6 +341,7 @@ impl VCoreFastState {
             bitmap_pa,
             state: AtomicU8::new(initial_state),
             pending_wait_any_count: AtomicU32::new(0),
+            pending_timer: AtomicBool::new(false),
             sys_ring: IrqSpinLock::new(ring),
         }
     }

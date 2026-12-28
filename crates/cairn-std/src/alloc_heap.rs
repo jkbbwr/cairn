@@ -32,6 +32,19 @@ use crate::alloc_cache::{
     contention_yield, current_vcore_slot, refill_batch_size,
 };
 
+/// Canonical virtual base address for Cairn userspace demand-zero heaps (`128 GiB`).
+///
+/// Placed cleanly above ELF/stack/DMA/initrd/PIE-ASLR (`< 4 GiB`), kernel `AUTO_VA_BASE`
+/// (`4 GiB`), and `RING_VA_POOL_BASE` (`64 GiB`), while remaining strictly below `MAX_USER_VA_END`
+/// (`256 GiB`, compatible with `aarch64`, `x86_64`, and `riscv64` Sv39).
+pub const DEFAULT_HEAP_BASE_VA: usize = 0x0000_0020_0000_0000;
+
+/// Default demand-zero virtual address reservation (`4 GiB`).
+///
+/// Untouched pages consume **zero** physical frames and **zero** leaf page tables; actual
+/// physical memory usage is bounded solely by the domain's kernel `MemoryQuota` capability.
+pub const DEFAULT_HEAP_VA_SIZE: usize = 4 * 1024 * 1024 * 1024;
+
 /// Number of segregated power-of-two size classes (`16` ..= `65536` bytes).
 pub const NUM_SIZE_CLASSES: usize = 13;
 
@@ -603,6 +616,19 @@ impl DemandZeroHeap {
                 }
             }
         }
+    }
+
+    /// Registers Cairn's canonical lazy demand-zero virtual address reservation
+    /// (`[DEFAULT_HEAP_BASE_VA .. +DEFAULT_HEAP_VA_SIZE)`) via `OP_ANON_RANGE_ADD` and
+    /// activates this heap — no per-service `HEAP_BASE_VA` or `HEAP_SIZE_BYTES` constants
+    /// required. Physical memory remains strictly governed by the domain's `MemoryQuota`.
+    pub fn init_default(&self, sys: &mut SystemRing) -> Result<(), i64> {
+        self.init_via_system_ring(
+            sys,
+            DEFAULT_HEAP_BASE_VA,
+            DEFAULT_HEAP_VA_SIZE,
+            0x4845_4150_0000_0001,
+        )
     }
 
     /// Registers `[base_va, base_va + size_bytes)` as a kernel-approved demand-zero

@@ -11,9 +11,10 @@ extern crate proc_macro;
 
 use proc_macro::{Delimiter, TokenStream, TokenTree};
 
-/// Default demand-zero virtual heap size (64 MiB, faulted lazily by Ring-0 — zero physical
-/// frames are charged until pages are actually touched).
-const DEFAULT_HEAP_BYTES: usize = 256 * 1024 * 1024;
+/// Default demand-zero virtual heap reservation (4 GiB, faulted lazily by Ring-0 — zero
+/// physical frames are charged until pages are actually touched; physical memory is governed
+/// by the domain's kernel `MemoryQuota` capability).
+const DEFAULT_HEAP_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 enum HeapConfig {

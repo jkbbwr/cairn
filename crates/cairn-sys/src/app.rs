@@ -753,12 +753,10 @@ mod tests {
         assert_eq!(tsqe.args[0], 3);
 
         cairn_sleep_ns(2_500_000);
-        let sleep_sqe = sys_cons.pop_sqe().expect("expected pure timer OP_WAIT_ANY");
-        assert_eq!(sleep_sqe.opcode, opcode::OP_WAIT_ANY);
-        assert_eq!(sleep_sqe.args[0], CapId::INVALID.raw() as u64);
-        assert_eq!(sleep_sqe.args[1], CapId::INVALID.raw() as u64);
-        assert_eq!(sleep_sqe.args[2], CapId::INVALID.raw() as u64);
-        assert_eq!(sleep_sqe.args[3], 2_500_000);
+        let sleep_sqe = sys_cons.pop_sqe().expect("expected async OP_TIMER_ARM");
+        assert_eq!(sleep_sqe.opcode, opcode::OP_TIMER_ARM);
+        assert_eq!(sleep_sqe.flags, 1);
+        assert_eq!(sleep_sqe.args[0], 2_500_000);
 
         assert_eq!(cairn_cap_close(CapId::INVALID.raw()), errno::ERR_BADCAP);
         assert_eq!(cairn_cap_close(17), errno::ERR_NOSYS);

@@ -34,10 +34,7 @@ use crate::tests::run_all_tests;
 #[global_allocator]
 pub(crate) static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 
-// Demand-zero heap & userspace VA map (all disjoint from kernel-placed rings/slab/stack).
-pub(crate) // Demand-zero virtual heap reservation (costs 0 physical RAM until pages are touched).
-const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-pub(crate) const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
+// Userspace VA map (all disjoint from kernel-placed rings/slab/stack & default 128 GiB heap).
 pub(crate) const INITRD_VA: u64 = 0x0000_0000_4000_0000;
 
 // Disjoint DMA buffer, BAR mapping, and non-identity IOVA windows for 3 concurrent
@@ -238,8 +235,8 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let mut sys = unsafe { boot.system_ring() };
     let slab = unsafe { boot.slab_view() };
 
-    // Install 8 MiB demand-zero anonymous heap backed by inline demand-zero faults.
-    let _ = HEAP.init_via_system_ring(&mut sys, HEAP_BASE_VA, HEAP_SIZE_BYTES, 1);
+    // Install default lazy demand-zero anonymous heap (bounded by kernel MemoryQuota).
+    let _ = HEAP.init_default(&mut sys);
 
     let mut next_ud = 0x1000u64;
 

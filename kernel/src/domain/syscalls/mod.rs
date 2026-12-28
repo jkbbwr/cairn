@@ -92,6 +92,8 @@ impl KernelRuntime {
                 self.op_wait_any(domain_idx, vcore_idx, sqe)
             } else if op == opcode::OP_FUTEX {
                 self.op_futex(domain_idx, vcore_idx, sqe)
+            } else if op == opcode::OP_TIMER_ARM {
+                self.op_timer_arm(domain_idx, vcore_idx, sqe)
             } else if op == opcode::OP_PAGER_REGISTER {
                 self.op_pager_register(domain_idx, vcore_idx, sqe)
             } else {
@@ -215,7 +217,6 @@ impl KernelRuntime {
             opcode::OP_ENDPOINT_CREATE => self.op_endpoint_create(domain_idx, sqe),
             opcode::OP_WATCH_ADD => self.op_watch_add(domain_idx, vcore_idx, sqe),
             opcode::OP_WATCH_DEL => self.op_watch_del(domain_idx, sqe),
-            opcode::OP_TIMER_ARM => self.op_timer_arm(domain_idx, vcore_idx, sqe),
             opcode::OP_RANDOM => self.op_random(domain_idx, sqe),
             opcode::OP_CLOCK_VDSO_MAP => self.op_clock_vdso_map(domain_idx, sqe),
             opcode::OP_DOMAIN_CREATE => self.op_domain_create(domain_idx, sqe),

@@ -38,8 +38,6 @@ use cairn_svc::sh_rpc::{
 #[global_allocator]
 static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 
-const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 const PTY_RING_VA: u64 = 0x0000_0000_0D40_0000;
 const DEFAULT_PTY_SLAB_SLOTS: u32 = 16;
 const RX_BUF_CAP: usize = 256;
@@ -1000,7 +998,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let boot = unsafe { UserBootstrap::from_entry_arg(boot_ptr) };
     let mut sys = unsafe { boot.system_ring() };
 
-    let _ = HEAP.init_via_system_ring(&mut sys, HEAP_BASE_VA, HEAP_SIZE_BYTES, 1);
+    let _ = HEAP.init_default(&mut sys);
 
     let Some(rpc) = (unsafe { ShellRpcClient::from_bootstrap(&boot) }) else {
         loop {

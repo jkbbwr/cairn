@@ -57,8 +57,6 @@ static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 const BAR_MAP_BASE_VA: u64 = 0x0000_0000_0700_0000;
 const DMA_VA: u64 = 0x0000_0000_0A00_0000;
 const DMA_IOVA: u64 = 0x0000_0000_2800_0000;
-const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 const SERVER_MULTI_SPIN_ITERS: u32 = 2048;
 const NET_IRQ_WATCH_IDX: u64 = 2;
 const DESCRIBE_MAX_LEN: u32 = 1024;
@@ -757,15 +755,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let mut next_ud: u64 = 1;
 
     // 1. Initialize lazy demand-zero heap for `cairn-net` (`alloc::vec::Vec`, DNS, TLS 1.3, MQ rings).
-    if HEAP
-        .init_via_system_ring(
-            &mut sys,
-            HEAP_BASE_VA,
-            HEAP_SIZE_BYTES,
-            bump_ud(&mut next_ud),
-        )
-        .is_err()
-    {
+    if HEAP.init_default(&mut sys).is_err() {
         RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 1);
     }
 

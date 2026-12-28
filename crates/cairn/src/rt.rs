@@ -28,7 +28,7 @@ use cairn_svc::{
 use crate::error::{Error, Result, Termination};
 
 /// Base virtual address for `DemandZeroHeap` installed by `#[cairn::main]` (ASLR slide applied per domain).
-pub const DEFAULT_HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
+pub const DEFAULT_HEAP_BASE_VA: usize = cairn_std::alloc_heap::DEFAULT_HEAP_BASE_VA;
 
 /// Base read-only virtual address where `cairn::std::sys::kmsg()` maps `KernelLogPage` (ASLR slide applied).
 pub const KMSG_MAP_VA: u64 = 0x0000_0000_0420_0000;

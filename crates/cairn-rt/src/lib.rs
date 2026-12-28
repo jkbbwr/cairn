@@ -553,10 +553,10 @@ impl SystemRing {
         }
     }
 
-    /// Pure kernel timer sleep for `timeout_ns` nanoseconds (`OP_WAIT_ANY([INVALID; 3], timeout_ns)`).
+    /// Pure kernel timer sleep for `timeout_ns` nanoseconds via async `OP_TIMER_ARM`.
     ///
-    /// Physically immune to stale doorbell `watch_cqe`s or `ActiveBitmap` bits — never busy-spins
-    /// even when peer services have recently rung this VCore's doorbell.
+    /// Physically immune to stale doorbell `watch_cqe`s or `ActiveBitmap` bits — the kernel
+    /// defers the completion CQE until the tickless deadline expires.
     #[inline]
     pub fn sleep_ns(&mut self, timeout_ns: u64, user_data: u64) {
         if timeout_ns == 0 {
@@ -564,7 +564,7 @@ impl SystemRing {
             return;
         }
         let _ = self.drain_cq(|_| {});
-        let _ = self.submit_sync(sqe_sleep_ns(timeout_ns, user_data));
+        let _ = self.submit_sync(sqe_timer_arm(timeout_ns, true, user_data));
     }
 
     /// Safe idle park waiting for any doorbell/IRQ/lifecycle wakeup on `SELF_SYSTEM_RING` or
@@ -636,6 +636,27 @@ impl SystemRing {
     }
 }
 
+/// `Sqe.flags` bit selecting relative nanosecond delay for `OP_TIMER_ARM`.
+pub const TIMER_FLAG_RELATIVE: u16 = 1;
+
+/// Builds an async `OP_TIMER_ARM` SQE whose completion CQE is delivered when the deadline
+/// expires (`relative = true` -> `now + delay_ns`; `relative = false` -> absolute monotonic ns).
+#[inline]
+pub const fn sqe_timer_arm(delay_ns: u64, relative: bool, user_data: u64) -> Sqe {
+    Sqe {
+        opcode: opcode::OP_TIMER_ARM,
+        flags: if relative { TIMER_FLAG_RELATIVE } else { 0 },
+        cap_or_grant: 0,
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: 0,
+        args: [delay_ns, 0, 0, 0],
+    }
+}
+
 /// Builds an `OP_WAIT_ANY` SQE monitoring up to 3 capabilities simultaneously.
 ///
 /// Encoding:
@@ -645,8 +666,6 @@ impl SystemRing {
 ///   - `0`: non-blocking instant readiness check returning ready bitmask `(1 << i)` or `ERR_AGAIN`
 ///   - `> 0`: wait up to `timeout_ns` nanoseconds until any listed capability is ready,
 ///     returning ready bitmask `(1 << i)` in `Cqe.result` or `ERR_TIMEOUT` on expiry.
-///     Passing `[CapId::INVALID; 3]` with `timeout_ns > 0` performs a pure timer sleep
-///     that ignores `SystemRing` watch CQEs and `ActiveBitmap` bits.
 #[inline]
 pub const fn sqe_wait_any(caps: [CapId; 3], timeout_ns: u64, user_data: u64) -> Sqe {
     Sqe {
@@ -666,14 +685,6 @@ pub const fn sqe_wait_any(caps: [CapId; 3], timeout_ns: u64, user_data: u64) -> 
             timeout_ns,
         ],
     }
-}
-
-/// Builds a pure timer sleep SQE (`OP_WAIT_ANY([CapId::INVALID; 3], timeout_ns)`).
-///
-/// Ignores `SystemRing` watch CQEs and `ActiveBitmap` bits so sleeps cannot spuriously wake.
-#[inline]
-pub const fn sqe_sleep_ns(timeout_ns: u64, user_data: u64) -> Sqe {
-    sqe_wait_any([CapId::INVALID; 3], timeout_ns, user_data)
 }
 
 /// Builds an `OP_SYSCALL_TRAP_REGISTER` SQE registering the calling domain as the
@@ -1272,12 +1283,10 @@ mod tests {
         assert_eq!(poll_sqe.args[3], 0);
         assert_eq!(poll_sqe.user_data, 7);
 
-        let sleep_sqe = sqe_sleep_ns(12_500_000, 99);
-        assert_eq!(sleep_sqe.opcode, opcode::OP_WAIT_ANY);
-        assert_eq!(sleep_sqe.args[0], CapId::INVALID.raw() as u64);
-        assert_eq!(sleep_sqe.args[1], CapId::INVALID.raw() as u64);
-        assert_eq!(sleep_sqe.args[2], CapId::INVALID.raw() as u64);
-        assert_eq!(sleep_sqe.args[3], 12_500_000);
+        let sleep_sqe = sqe_timer_arm(12_500_000, true, 99);
+        assert_eq!(sleep_sqe.opcode, opcode::OP_TIMER_ARM);
+        assert_eq!(sleep_sqe.flags, TIMER_FLAG_RELATIVE);
+        assert_eq!(sleep_sqe.args[0], 12_500_000);
         assert_eq!(sleep_sqe.user_data, 99);
     }
 

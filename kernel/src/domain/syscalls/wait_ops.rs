@@ -418,7 +418,7 @@ impl KernelRuntime {
             };
         }
 
-        if active_count == 0 && timeout_ns == 0 {
+        if active_count == 0 {
             return Some(Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0));
         }
 
@@ -618,21 +618,41 @@ impl KernelRuntime {
         None
     }
 
+    /// Arms a tickless per-VCore timer whose completion CQE is deferred until `deadline`
+    /// expires (io_uring `IORING_OP_TIMEOUT` style).
+    ///
+    /// - `flags & 1 != 0`: relative delay in nanoseconds (`now + args[0]`).
+    /// - `flags & 1 == 0`: absolute monotonic deadline (`args[0]`).
+    /// - If `deadline <= now`, completes immediately with `errno::OK`.
     pub(super) fn op_timer_arm(
         &mut self,
         domain_idx: usize,
         vcore_idx: usize,
         sqe: Sqe,
-    ) -> Cqe {
-        let deadline = if sqe.flags == 1 {
-            crate::arch::monotonic_ns().saturating_add(sqe.args[0])
+    ) -> Option<Cqe> {
+        let now = crate::arch::monotonic_ns();
+        let deadline = if (sqe.flags & 1) != 0 {
+            now.saturating_add(sqe.args[0])
         } else {
             sqe.args[0]
         };
-        self.domains[domain_idx].vcores[vcore_idx].timer_deadline_ns =
-            Some((deadline, sqe.user_data));
+        if now >= deadline {
+            self.domains[domain_idx].vcores[vcore_idx].set_timer_deadline(None);
+            let ts = self.domain_timestamp_ns(domain_idx);
+            return Some(Cqe {
+                user_data: sqe.user_data,
+                result: errno::OK,
+                flags: 0,
+                aux32: 0,
+                aux64: ts,
+            });
+        }
+        self.domains[domain_idx].vcores[vcore_idx].set_timer_deadline(Some((
+            deadline,
+            sqe.user_data,
+        )));
         PENDING_WAIT_DEADLINES.fetch_min(deadline, Ordering::AcqRel);
-        Cqe::simple(sqe.user_data, errno::OK, 0)
+        None
     }
 
     pub(super) fn op_futex(

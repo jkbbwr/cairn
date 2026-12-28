@@ -404,6 +404,15 @@ impl VCoreSlot {
     }
 
     #[inline]
+    pub(super) fn set_timer_deadline(&mut self, val: Option<(u64, u64)>) {
+        self.timer_deadline_ns = val;
+        if let Some(ref fast) = self.sys_ring {
+            fast.pending_timer
+                .store(val.is_some(), Ordering::SeqCst);
+        }
+    }
+
+    #[inline]
     pub(super) fn clear_wait_any(&mut self) {
         if self.pending_wait_any.is_empty() {
             return;
@@ -1182,7 +1191,7 @@ impl KernelRuntime {
                 vc.cap_revoked = true;
             }
             vc.clear_wait_any();
-            vc.timer_deadline_ns = None;
+            vc.set_timer_deadline(None);
             vc.running_on
         };
         self.sched_hints_dirty = true;
@@ -1751,7 +1760,7 @@ impl KernelRuntime {
         self.domains[didx].mem.sync_futex_waiter_count(0);
         for vc in &mut self.domains[didx].vcores {
             vc.clear_wait_any();
-            vc.timer_deadline_ns = None;
+            vc.set_timer_deadline(None);
         }
         self.sched_hints_dirty = true;
         sqpoll::unregister_domain(did);

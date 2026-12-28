@@ -927,14 +927,12 @@ mod tests {
         assert_eq!(sqe_time.opcode, opcode::OP_SYS_INFO);
         assert_eq!(sqe_time.args[0], SYS_INFO_BOOT_MODE_AND_CLOCK);
 
-        // sleep_ms -> pure timer OP_WAIT_ANY([INVALID; 3], 25_000_000)
+        // sleep_ms -> async OP_TIMER_ARM(relative, 25_000_000)
         rt.sleep_ms(25);
-        let sqe_sleep = fx.consumer.pop_sqe().expect("pure timer OP_WAIT_ANY SQE");
-        assert_eq!(sqe_sleep.opcode, opcode::OP_WAIT_ANY);
-        assert_eq!(sqe_sleep.args[0], cairn_abi::CapId::INVALID.raw() as u64);
-        assert_eq!(sqe_sleep.args[1], cairn_abi::CapId::INVALID.raw() as u64);
-        assert_eq!(sqe_sleep.args[2], cairn_abi::CapId::INVALID.raw() as u64);
-        assert_eq!(sqe_sleep.args[3], 25_000_000);
+        let sqe_sleep = fx.consumer.pop_sqe().expect("async OP_TIMER_ARM SQE");
+        assert_eq!(sqe_sleep.opcode, opcode::OP_TIMER_ARM);
+        assert_eq!(sqe_sleep.flags, TIMER_FLAG_RELATIVE);
+        assert_eq!(sqe_sleep.args[0], 25_000_000);
 
         // read_console_byte -> OP_CONSOLE_READ inline
         assert_eq!(rt.read_console_byte(), None);

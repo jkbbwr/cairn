@@ -29,8 +29,6 @@ use cairn_svc::{
 #[global_allocator]
 static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 
-const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 const FAIL_MARKER_BASE: u64 = 0xDEAD_BEEF_0000_0900;
 
 const MAX_SERVICES: usize = 128;
@@ -93,10 +91,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let mut server = unsafe { RpcServer::from_bootstrap(&boot, 0) }
         .with_doorbell_tag(SYS_UD_DOORBELL_BASE);
 
-    if HEAP
-        .init_via_system_ring(&mut sys, HEAP_BASE_VA, HEAP_SIZE_BYTES, 1)
-        .is_err()
-    {
+    if HEAP.init_default(&mut sys).is_err() {
         RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 1);
     }
 

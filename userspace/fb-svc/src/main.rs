@@ -93,10 +93,6 @@ const FB_CLIENT_SLOT_CONFIG: ClientSlotConfig = ClientSlotConfig {
 
 type FbClientTable = ClientSlotTable<TrustTier, MAX_FB_CLIENTS>;
 
-#[cfg(not(test))]
-const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-#[cfg(not(test))]
-const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 
 const SYS_UD_DOORBELL_BASE: u64 = 0xFB10_0000_0000_0000;
 const SYS_UD_CLIENT_DOORBELL_BASE: u64 = 0xFB20_0000_0000_0000;
@@ -1758,15 +1754,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let mut next_ud: u64 = 1;
 
     // 1. Initialize demand-zero heap (used for compositor tables & software framebuffer fallback).
-    if HEAP
-        .init_via_system_ring(
-            &mut sys,
-            HEAP_BASE_VA,
-            HEAP_SIZE_BYTES,
-            bump_ud(&mut next_ud),
-        )
-        .is_err()
-    {
+    if HEAP.init_default(&mut sys).is_err() {
         RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 1);
     }
 

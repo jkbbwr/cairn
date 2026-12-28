@@ -46,8 +46,6 @@ use cairn_svc::{
 #[global_allocator]
 static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 
-const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Virtual address used when attaching to `CapId::BOOTSTRAP_ENDPOINT` via `OP_RING_CREATE`.
 const BOOTSTRAP_RING_VA: u64 = 0x0000_0000_0400_0000;
@@ -365,15 +363,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let mut next_ud: u64 = 1;
 
     // 1. Initialize lazy demand-zero heap before any `alloc` structures are created.
-    if HEAP
-        .init_via_system_ring(
-            &mut sys_raw,
-            HEAP_BASE_VA,
-            HEAP_SIZE_BYTES,
-            bump_ud(&mut next_ud),
-        )
-        .is_err()
-    {
+    if HEAP.init_default(&mut sys_raw).is_err() {
         RpcServer::shutdown_and_park(&mut sys_raw, FAIL_MARKER_BASE | 1);
     }
 

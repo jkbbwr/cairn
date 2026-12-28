@@ -37,8 +37,6 @@ use cairn_usb::{
 #[global_allocator]
 static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 
-const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum simultaneous claimed USB HID interfaces managed by `hid-svc`.
 const MAX_HID_DEVICES: usize = 8;
@@ -844,15 +842,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let mut sys = unsafe { boot.system_ring() };
     let mut next_ud = 1u64;
 
-    if HEAP
-        .init_via_system_ring(
-            &mut sys,
-            HEAP_BASE_VA,
-            HEAP_SIZE_BYTES,
-            bump_ud(&mut next_ud),
-        )
-        .is_err()
-    {
+    if HEAP.init_default(&mut sys).is_err() {
         RpcServer::park_forever();
     }
 

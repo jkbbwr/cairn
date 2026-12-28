@@ -55,8 +55,6 @@ const XHCI_DMA_IOVA: u64 = 0x0000_0000_2600_0000;
 const XHCI_DMA_LEN: u64 = 256 * 1024; // 64 pages = 256 KiB
 const IOMMU_MAP_CHUNK: u64 = 64 * 1024;
 
-const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 
 const MAX_PCI_DEVICES: u64 = 32;
 const USB_IRQ_WATCH_IDX: u64 = 2;
@@ -2038,15 +2036,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         .with_doorbell_tag(SYS_UD_DOORBELL_BASE);
 
     let mut next_ud = 1u64;
-    if HEAP
-        .init_via_system_ring(
-            &mut sys,
-            HEAP_BASE_VA,
-            HEAP_SIZE_BYTES,
-            bump_ud(&mut next_ud),
-        )
-        .is_err()
-    {
+    if HEAP.init_default(&mut sys).is_err() {
         RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 1);
     }
 
